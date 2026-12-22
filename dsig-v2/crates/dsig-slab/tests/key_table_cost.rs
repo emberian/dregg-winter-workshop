@@ -296,6 +296,8 @@ fn key_held_by_verifier() {
         for (co, p) in plan.call_cos.iter().zip(&proof.call_proofs) {
             match (co, p) {
                 (CallCo::KeccakF(k), CallProof::KeccakF(p)) => v.run_hidden(k, p, &mut t).expect("keccak"),
+                (CallCo::Mem(m), CallProof::Mem(p)) => v.run_hidden(m, p, &mut t).expect("memory"),
+                _ => panic!("a call proof of another coprocessor"),
             };
         }
         mark(4, &mut lap);

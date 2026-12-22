@@ -92,7 +92,7 @@ impl Dense {
                 mle_eval(&to_field(&bits), &claim.point)
             }
             // The one-address row table is not a column of the two-address argument.
-            ColumnId::Row => return false,
+            ColumnId::Row | ColumnId::Entry(_) => return false,
         };
         value == claim.value
     }

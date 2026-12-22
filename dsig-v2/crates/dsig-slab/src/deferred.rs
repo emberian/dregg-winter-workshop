@@ -139,6 +139,10 @@ use crate::slab_circuit::{CallCo, LoadedSlabCircuit, SlabCircuitError, SlabCircu
 use crate::wiring::WiringProof;
 use crate::word_ops::WordAndProof;
 
+/// A deferred proof's plan has no page table to make a memory call with
+/// ([`LoadedSlabCircuit::build_deferred_plan`] refuses the circuit).
+const NO_MEMORY_CALL: &str = "a memory call in a deferred proof";
+
 const TABLE_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/deferred-arx/table/v1";
 const MAIN_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/deferred-arx/main/v1";
 const TABLE_STATEMENT_TAG: &[u8] = b"dsig-slab/deferred-arx/table-statement/v1";
@@ -795,6 +799,7 @@ pub fn prove_deferred_block_unchecked(
         for co in &plan.call_cos {
             match co {
                 CallCo::KeccakF(k) => calls.push(prover.run(k, rng, &mut t).map_err(step_err(s, SlabCircuitError::Keccak))?),
+                CallCo::Mem(_) => return Err(DeferredError::Step(s, SlabCircuitError::Unsupported(NO_MEMORY_CALL))),
             }
         }
         let wiring = prover.run(&plan.wiring, rng, &mut t).map_err(step_err(s, SlabCircuitError::Wiring))?;
@@ -886,6 +891,7 @@ pub fn verify_deferred_block(
         for (co, p) in plan.call_cos.iter().zip(&mp_proof.calls) {
             match co {
                 CallCo::KeccakF(k) => v.run(k, p, &mut t).map_err(step_err(s, SlabCircuitError::Keccak))?,
+                CallCo::Mem(_) => return Err(DeferredError::Step(s, SlabCircuitError::Unsupported(NO_MEMORY_CALL))),
             }
         }
         v.run(&plan.wiring, &mp_proof.wiring, &mut t).map_err(step_err(s, SlabCircuitError::Wiring))?;

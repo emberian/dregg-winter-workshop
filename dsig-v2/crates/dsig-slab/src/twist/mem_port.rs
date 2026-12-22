@@ -5,24 +5,26 @@
 //! word it reads and the word it writes (a load writes back the word it read: the same position).
 //! Access `j` is cycle `j`; the cycles past the last access read the last access's cell again, which
 //! holds the word it wrote, so they name words of the host too. The memory is the `2^log_k` cells of
-//! a [`KeyMap`], an affine map over `GF(2)` from Twist's index to an address (one aligned range is the
-//! vectors `8 2^t`; one more vector joins a second range), and its initial words are public.
+//! a [`PageMap`], a page table: the low digits of Twist's index are a cell of a page, the top digit
+//! is the page. Its initial words are public.
 //!
 //! Twist's row of a cycle is its increment, here `read ^ written` of the host's words and committed
-//! nowhere, then its index's one-hot digits, the word of the `digits` segment. Twist's claims become:
+//! nowhere, then its index's one-hot digits, the word of the `digits` segment. Twist runs without
+//! links to index bits ([`TwistParams::without_links`]) and its claims become:
 //!
 //! 1. `Rv~(lane, r')`: the gather `sum_j eq(r', j) read_j~(lane)`;
-//! 2. the index bits `v_t` at `r'`: with `z` drawn after them, `sum_j eq(r', j) key_j~(z) = base~(z) +
-//!    sum_t v_t dir_t~(z)`, which at a drawn `z` is the 64 equations "bit `u` of every key is bit `u`
-//!    of its index's address" at `r'` (a pivot bit of the map is an index bit, plus a constant);
+//! 2. the keys: every bit of the address of an index is a sum of its digits' indicators (a digit of
+//!    the cell's number gives its own bits, the page's digit the bits of its page's address, whatever
+//!    the table), and the prover has sent the indicators at `r_6` with Twist's row, so with `z` drawn
+//!    last, `sum_j eq(r_6, j) key_j~(z) = sum_(digit c, value v) full_c(v) address_c(v)~(z)`;
 //! 3. `Row~((b, s), r_6) = (1 + s) Inc~(b, r_6) + s Digits~(b, r_6)`: the prover sends the digits'
 //!    value, one point claim, and the rest is the gather of `read_j + written_j` at `b` weighted by
 //!    `(1 + s) eq(r_6, j)`, where a load's two terms cancel.
 //!
 //! The three gathers are one batch ([`prove_lane_gathers_in`]), so the host has one claim.
 //!
-//! Lean: the instance is `Dsig.Piop.Twist.Shared.SInst` with those virtual columns
-//! (`twist_shared_reads_field`), the map `RvLift.Arx.KeyMap` (`portValid_of_reads`).
+//! Lean: `Dsig.Piop.Twist.Shared.MemPort` (`claims`, `memPort_sound`), the page table and its check
+//! `RvLift.Arx.PageMap`, the whole `RvLift.Arx.portValid_of_accepted`.
 
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript};
@@ -39,114 +41,149 @@ use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 const LABEL: &[u8] = b"dsig-spine/mem-port/v1";
 const LABEL_DIGITS: &[u8] = b"dsig-spine/mem-port/digits";
 
-/// The affine map of a memory's indices to addresses: index `k` at `base ^ xor_t k_t dirs[t]`
-/// (Lean `RvLift.Arx.KeyMap`). Bit `pivots[t]` is in `dirs[t]` and in no other vector, so the map is
-/// injective and an address's index is read off it.
+/// A page table (Lean `RvLift.Arx.PageMap`): pages of `2^low` cells, `2^high` of them, each at a
+/// multiple of its size and no two alike. Index `k` is cell `k mod 2^low` of page `k / 2^low`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyMap {
-    base: u64,
-    dirs: Vec<u64>,
-    pivots: Vec<u32>,
+pub struct PageMap {
+    low: usize,
+    high: usize,
+    pages: Vec<u64>,
 }
 
-impl KeyMap {
-    /// The least map holding `keys` (at least one): the affine span of them, its vectors reduced
-    /// (each pivot in one vector), lowest pivot first. A span of one point gets the vector `8`, and
-    /// one of dimension 1 a second vector, since Twist's digits have at least two bits.
-    pub fn spanning(keys: impl IntoIterator<Item = u64>) -> Option<Self> {
-        let mut keys = keys.into_iter();
-        let base = keys.next()?;
-        let mut m = Self { base, dirs: Vec::new(), pivots: Vec::new() };
-        for k in keys {
-            m.insert(k ^ base);
+impl PageMap {
+    /// The table of the fewest cells, then the largest pages, holding every key, among those whose
+    /// pages `free(first byte, bytes)` lets the memory hold and whose digits fit one word; filled up
+    /// with free pages from address 0. `None` when no page size serves: a key's page has a byte the
+    /// memory may not hold.
+    pub fn covering(keys: impl IntoIterator<Item = u64>, free: impl Fn(u64, u64) -> bool) -> Option<Self> {
+        let cells: std::collections::BTreeSet<u64> = keys.into_iter().map(|k| k >> 3).collect();
+        if cells.is_empty() {
+            return None;
         }
-        for bit in 3..64 {
-            if m.dirs.len() >= 2 {
-                break;
-            }
-            m.insert(1 << bit);
-        }
-        let mut order: Vec<usize> = (0..m.dirs.len()).collect();
-        order.sort_unstable_by_key(|&i| m.pivots[i]);
-        m.dirs = order.iter().map(|&i| m.dirs[i]).collect();
-        m.pivots = order.iter().map(|&i| m.pivots[i]).collect();
-        m.base = m.pivots.iter().zip(&m.dirs).fold(m.base, |b, (&p, &d)| if (base >> p) & 1 == 1 { b ^ d } else { b });
-        Some(m)
-    }
-
-    fn insert(&mut self, v: u64) {
-        let v = self.dirs.iter().zip(&self.pivots).fold(v, |v, (&d, &p)| if (v >> p) & 1 == 1 { v ^ d } else { v });
-        if v != 0 {
-            let p = v.trailing_zeros();
-            for d in &mut self.dirs {
-                if (*d >> p) & 1 == 1 {
-                    *d ^= v;
-                }
-            }
-            self.dirs.push(v);
-            self.pivots.push(p);
-        }
+        (2..=16usize)
+            .rev()
+            .filter_map(|low| {
+                let size = 8u64 << low;
+                let mut pages: Vec<u64> = cells.iter().map(|&c| (c >> low) * size).collect();
+                pages.dedup();
+                let high = (pages.len().next_power_of_two().trailing_zeros() as usize).max(2);
+                (digits_of(low, high).is_some() && pages.iter().all(|&p| free(p, size))).then_some((low, high, pages))
+            })
+            .min_by_key(|(low, high, _)| low + high)
+            .and_then(|(low, high, mut pages)| {
+                let size = 8u64 << low;
+                let held: std::collections::BTreeSet<u64> = pages.iter().copied().collect();
+                pages.extend((0..u64::MAX / size).map(|i| i * size).filter(|p| !held.contains(p) && free(*p, size)).take((1 << high) - held.len()));
+                let m = Self { low, high, pages };
+                m.ok(&free).then_some(m)
+            })
     }
 
     /// `log_k`.
     pub fn index_bits(&self) -> usize {
-        self.dirs.len()
+        self.low + self.high
     }
 
     pub fn address(&self, index: usize) -> u64 {
-        self.dirs.iter().enumerate().fold(self.base, |a, (t, &d)| if (index >> t) & 1 == 1 { a ^ d } else { a })
+        self.pages[index >> self.low] ^ (8 * (index & ((1 << self.low) - 1)) as u64)
     }
 
     /// Every address, by index.
-    pub fn addresses(&self) -> Vec<u64> {
-        let mut out = vec![self.base];
-        for &d in &self.dirs {
-            out.extend_from_within(..);
-            let half = out.len() / 2;
-            out[half..].iter_mut().for_each(|a| *a ^= d);
-        }
-        out
+    pub fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..1 << self.index_bits()).map(|k| self.address(k))
     }
 
-    /// The index at `address`, if the map has it.
-    pub fn index(&self, address: u64) -> Option<usize> {
-        let off = address ^ self.base;
-        let k = self.pivots.iter().enumerate().fold(0usize, |k, (t, &p)| k | (((off >> p) & 1) as usize) << t);
-        (self.address(k) == address).then_some(k)
+    /// The page number of each page, by its first cell.
+    fn page_numbers(&self) -> std::collections::HashMap<u64, usize> {
+        self.pages.iter().enumerate().map(|(p, &a)| (a, p)).collect()
     }
 
-    /// Whether each pivot is a bit of its own vector only.
-    fn ok(&self) -> bool {
-        self.dirs.len() == self.pivots.len()
-            && (2..=30).contains(&self.dirs.len())
-            && self.pivots.iter().enumerate().all(|(t, &p)| p < 64 && self.dirs.iter().enumerate().all(|(s, &d)| ((d >> p) & 1 == 1) == (s == t)))
+    /// The receiver's check (Lean `PageMap.ok`): all `2^high` pages, aligned, distinct, and holding no
+    /// byte the memory may not (`free(first byte, bytes)`).
+    pub fn ok(&self, free: impl Fn(u64, u64) -> bool) -> bool {
+        let size = 8u64 << self.low;
+        self.shape_ok() && self.pages.iter().all(|&p| free(p, size))
     }
 
-    /// The map as the prover sends it: the count, the base, then each vector with its pivot.
+    fn shape_ok(&self) -> bool {
+        digits_of(self.low, self.high).is_some()
+            && self.pages.len() == 1 << self.high
+            && self.pages.iter().all(|p| p % (8 << self.low) == 0)
+            && self.page_numbers().len() == self.pages.len()
+    }
+
+    /// The table as the prover sends it: `low`, `high`, then the pages.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.count(self.dirs.len());
-        w.part(&self.base.to_le_bytes());
-        for (&d, &p) in self.dirs.iter().zip(&self.pivots) {
-            w.part(&d.to_le_bytes());
-            w.flag(p as u8);
+        w.count(self.low);
+        w.count(self.high);
+        for p in &self.pages {
+            w.part(&p.to_le_bytes());
         }
         w.finish()
     }
 
-    /// The inverse of [`Self::to_bytes`], refusing a vector with no pivot of its own. Whether the
-    /// memory may hold the map's addresses is the caller's check.
+    /// The inverse of [`Self::to_bytes`], refusing a table with a page misplaced or repeated. Whether
+    /// the memory may hold its pages is the caller's check ([`Self::ok`]).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let n = r.count()?;
-        let word = |r: &mut Reader<'_>| Some(u64::from_le_bytes(r.part(8)?.try_into().ok()?));
-        let mut m = Self { base: word(&mut r)?, dirs: Vec::new(), pivots: Vec::new() };
-        for _ in 0..n {
-            m.dirs.push(word(&mut r)?);
-            m.pivots.push(u32::from(r.flag()?));
-        }
+        let (low, high) = (r.count()?, r.count()?);
+        digits_of(low, high)?;
+        let pages = (0..1usize << high).map(|_| Some(u64::from_le_bytes(r.part(8)?.try_into().ok()?))).collect::<Option<Vec<_>>>()?;
         r.finish()?;
-        m.ok().then_some(m)
+        let m = Self { low, high, pages };
+        m.shape_ok().then_some(m)
+    }
+}
+
+/// The bytes a memory starts with and which of them it may write, from a call's parameters (Lean
+/// `RvLift.Arx.memParams`): per segment its address, size and flags, then its file bytes, zeros after
+/// them up to its size and outside every segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemImage {
+    segments: Vec<ImageSegment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImageSegment {
+    at: u64,
+    len: u64,
+    writable: bool,
+    data: Vec<u8>,
+}
+
+impl MemImage {
+    /// `PF_W` of an ELF segment's flags.
+    const WRITABLE: u32 = 2;
+
+    pub fn from_params(mut bytes: &[u8]) -> Option<Self> {
+        let mut segments = Vec::new();
+        while !bytes.is_empty() {
+            let (head, rest) = bytes.split_at_checked(28)?;
+            let word = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().expect("eight bytes"));
+            let flags = u32::from_le_bytes(head[16..20].try_into().expect("four bytes"));
+            let (data, rest) = rest.split_at_checked(usize::try_from(word(20)).ok()?)?;
+            segments.push(ImageSegment { at: word(0), len: word(8), writable: flags & Self::WRITABLE != 0, data: data.to_vec() });
+            bytes = rest;
+        }
+        Some(Self { segments })
+    }
+
+    /// Lean `Elf.imageByte`: the first segment holding the byte gives it.
+    fn byte(&self, a: u64) -> u8 {
+        let s = self.segments.iter().find(|s| a.checked_sub(s.at).is_some_and(|o| o < s.len));
+        s.and_then(|s| s.data.get((a - s.at) as usize).copied()).unwrap_or(0)
+    }
+
+    /// Lean `Elf.cell`.
+    pub fn cell(&self, a: u64) -> u64 {
+        u64::from_le_bytes(core::array::from_fn(|i| self.byte(a.wrapping_add(i as u64))))
+    }
+
+    /// Lean `Elf.pageFree`: none of the `len` bytes from `a` is in a segment that is not writable.
+    pub fn free(&self, a: u64, len: u64) -> bool {
+        let end = |at: u64, len: u64| u128::from(at) + u128::from(len);
+        self.segments.iter().all(|s| s.writable || end(a, len) <= u128::from(s.at) || end(s.at, s.len) <= u128::from(a))
     }
 }
 
@@ -158,13 +195,22 @@ pub struct MemAccess {
     pub written: usize,
 }
 
-/// The fewest digits of an index of `log_k` bits, as even as possible, whose stored indicators fit
-/// one word, each digit of at least two bits.
-fn digits_of(log_k: usize) -> Option<Vec<usize>> {
-    (1..=log_k / 2).find_map(|d| {
-        let digits: Vec<usize> = (0..d).map(|i| log_k / d + usize::from(i < log_k % d)).collect();
+/// Twist's digits, low first: the fewest for the `low` bits of a cell's number, as even as possible,
+/// then the page's of `high` bits; each of at least two bits, their stored indicators in one word.
+fn digits_of(low: usize, high: usize) -> Option<Vec<usize>> {
+    if !(2..=6).contains(&high) || !(2..=24).contains(&low) {
+        return None;
+    }
+    (1..=low / 2).find_map(|d| {
+        let digits: Vec<usize> = (0..d).map(|i| low / d + usize::from(i < low % d)).chain([high]).collect();
         (digits.iter().map(|&w| (1usize << w) - 1).sum::<usize>() <= 64).then_some(digits)
     })
+}
+
+/// Twist's parameters on the table `map` for `2^log_t` cycles.
+fn port_params(map: &PageMap, log_t: usize) -> Result<TwistParams, TwistError> {
+    let widths = digits_of(map.low, map.high).ok_or(TwistError::Params("the index's digits fit one word"))?;
+    Ok(TwistParams::with_digits(map.index_bits(), log_t, widths)?.without_links())
 }
 
 /// Cycles' variables for `accesses` accesses.
@@ -180,15 +226,21 @@ pub fn digits_vars(accesses: usize) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemPortCo {
     params: TwistParams,
-    map: KeyMap,
+    map: PageMap,
     init: Init,
     host: SegId,
     digits: SegId,
     accesses: Vec<MemAccess>,
 }
 
+/// A memory port's proof with the page table and the cycle count that fix its shape, so a receiver
+/// decodes it before it has the port: the table is the prover's choice, checked by the caller
+/// ([`PageMap::ok`]) and absorbed with the statement. In a hiding proof it is public: it says which
+/// pages the run's accesses are in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemPortProof {
+    pub(crate) map: PageMap,
+    pub(crate) log_t: usize,
     pub(crate) twist: SharedProof,
     /// `Digits~(b, r_6)`.
     pub(crate) digits: BinExt,
@@ -196,6 +248,14 @@ pub struct MemPortProof {
 }
 
 impl MemPortProof {
+    pub fn map(&self) -> &PageMap {
+        &self.map
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.to_bytes().len()
+    }
+
     /// Field elements of the proof.
     pub fn field_count(&self) -> usize {
         self.twist.field_count() + 2 + self.batch.rounds.iter().map(Vec::len).sum::<usize>()
@@ -203,7 +263,10 @@ impl MemPortProof {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        let twist = self.twist.to_bytes();
+        let (map, twist) = (self.map.to_bytes(), self.twist.to_bytes());
+        w.count(map.len());
+        w.part(&map);
+        w.count(self.log_t);
         w.count(twist.len());
         w.part(&twist);
         w.ext(self.digits);
@@ -212,35 +275,39 @@ impl MemPortProof {
         w.finish()
     }
 
-    /// A proof of the coprocessor `co`, whose parameters fix its shape.
-    pub fn from_bytes(co: &MemPortCo, bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let len = r.count()?;
-        let twist = SharedProof::from_bytes(&co.params, r.part(len)?)?;
+        let map = PageMap::from_bytes(r.part(len)?)?;
+        let log_t = r.count()?;
+        let params = port_params(&map, log_t).ok()?;
+        let len = r.count()?;
+        let twist = SharedProof::from_bytes(&params, r.part(len)?)?;
         let digits = r.ext()?;
         let batch = ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? };
         r.finish()?;
-        Some(Self { twist, digits, batch })
+        Some(Self { map, log_t, twist, digits, batch })
     }
 }
 
-/// Twist's claims by column: `Row` as `(point, value)`, `Rv` as `(point, value)`, the index bits.
+/// Twist's claims by column: `Row` as `(point, value)`, `Rv` as `(point, value)`, the digits' stored
+/// indicators at `r_6`.
 type TwistClaims<V> = ((Vec<BinExt>, V), (Vec<BinExt>, V), Vec<V>);
 
 impl MemPortCo {
-    /// The accesses of `host` on the memory `map` places, `image` its initial words by index. The
-    /// caller has checked that the memory may hold every address of the map.
-    pub fn new(layout: &Layout, host: SegId, digits: SegId, map: KeyMap, image: Vec<u64>, accesses: Vec<MemAccess>) -> Result<Self, TwistError> {
-        if !map.ok() || accesses.is_empty() {
-            return Err(TwistError::Params("a memory port has accesses and a map with a pivot for each vector"));
+    /// The accesses of `host` on the memory `map` places, `cell` its initial word at an address. The
+    /// caller has checked that the memory may hold every page of the map ([`PageMap::ok`]).
+    pub fn new(layout: &Layout, host: SegId, digits: SegId, map: PageMap, cell: impl Fn(u64) -> u64, accesses: Vec<MemAccess>) -> Result<Self, TwistError> {
+        if accesses.is_empty() {
+            return Err(TwistError::Params("a memory port has accesses"));
         }
-        let widths = digits_of(map.index_bits()).ok_or(TwistError::Params("the index's digits fit one word"))?;
-        let params = TwistParams::with_digits(map.index_bits(), cycle_vars(accesses.len()), widths)?.with_shared_address();
+        let params = port_params(&map, cycle_vars(accesses.len()))?;
+        let image: Vec<u64> = map.addresses().map(cell).collect();
         let segs = layout.segments();
         let words = segs.get(host.0).map_or(0, |s| 1usize << s.vars.saturating_sub(BIT_VARS));
         if params.row_vars() != BIT_VARS + 1
             || segs.get(digits.0).map(|s| s.vars) != Some(digits_vars(accesses.len()))
-            || image.len() != 1 << params.log_k
             || accesses.iter().any(|a| a.key.max(a.read).max(a.written) >= words)
         {
             return Err(TwistError::Shape);
@@ -276,10 +343,16 @@ impl MemPortCo {
     /// map.
     fn witness(&self, host: &[u64]) -> Result<TwistWitness, TwistError> {
         let n = 1usize << self.params.log_t;
+        let numbers = self.map.page_numbers();
+        let in_page = (8u64 << self.map.low) - 1;
+        let index = |key: u64| -> Option<u32> {
+            let p = *numbers.get(&(key & !in_page))?;
+            (key % 8 == 0).then_some(((p << self.map.low) | ((key & in_page) >> 3) as usize) as u32)
+        };
         let mut w = TwistWitness { ra: Vec::with_capacity(n), wa: Vec::new(), rv: Vec::with_capacity(n), wv: Vec::with_capacity(n), inc: Vec::with_capacity(n) };
         for j in 0..n {
             let a = self.access(j);
-            w.ra.push(self.map.index(host[a.key]).ok_or(TwistError::Address)? as u32);
+            w.ra.push(index(host[a.key]).ok_or(TwistError::Address)?);
             w.rv.push(host[a.read]);
             w.wv.push(host[a.written]);
             w.inc.push(host[a.read] ^ host[a.written]);
@@ -305,17 +378,17 @@ impl MemPortCo {
     }
 
     fn split<V>(&self, claims: Vec<(ColumnId, Vec<BinExt>, V)>) -> Result<TwistClaims<V>, TwistError> {
-        let (mut row, mut rv, mut bits) = (None, None, Vec::new());
+        let (mut row, mut rv, mut digits) = (None, None, Vec::new());
         for (column, point, value) in claims {
             match column {
                 ColumnId::Row => row = Some((point, value)),
                 ColumnId::Rv => rv = Some((point, value)),
-                ColumnId::RaBit(b) if b == bits.len() => bits.push(value),
+                ColumnId::Entry(e) if e == self.params.row_offset(0) + digits.len() => digits.push(value),
                 _ => return Err(TwistError::Shape),
             }
         }
         match (row, rv) {
-            (Some(row), Some(rv)) if bits.len() == self.params.log_k => Ok((row, rv, bits)),
+            (Some(row), Some(rv)) if digits.len() == self.params.row_used() - self.params.row_offset(0) => Ok((row, rv, digits)),
             _ => Err(TwistError::Shape),
         }
     }
@@ -334,24 +407,38 @@ impl MemPortCo {
         out
     }
 
-    /// The gathers on the host of Twist's claims and the digits' value `digits` ([module docs](self)).
-    fn host_claims<V: Val>(&self, layout: &Layout, (row, rv, bits): &TwistClaims<V>, digits: V, z: &[BinExt]) -> SegClaims<V, Gather> {
+    /// The bits of an index's address that digit `i` of value `v` gives (Lean `RvLift.Arx.pageTabs`).
+    fn digit_address(&self, i: usize, v: usize) -> u64 {
+        if i + 1 == self.params.d() { self.map.pages[v] } else { (v as u64) << (3 + self.params.digit_offset(i)) }
+    }
+
+    /// The gathers on the host of Twist's claims and the digits' value `value` ([module docs](self)).
+    fn host_claims<V: Val>(&self, layout: &Layout, (row, rv, digits): &TwistClaims<V>, value: V, z: &[BinExt]) -> SegClaims<V, Gather> {
         let vars = layout.segment(self.host).vars;
         let (lane, r_prime) = rv.0.split_at(BIT_VARS);
         let (b, rest) = row.0.split_at(BIT_VARS);
         let (s, r6) = (rest[0], &rest[1..]);
         let eq_z = eq_table(z);
         let at_z = |word: u64| (0..64).fold(BinExt::ZERO, |a, u| if (word >> u) & 1 == 1 { a ^ eq_z[u] } else { a });
-        let key = bits.iter().zip(&self.map.dirs).fold(V::from(at_z(self.map.base)), |a, (v, &d)| a + v.clone() * at_z(d));
+        // `full_c(0) = 1 + sum of the stored`, so value 0's address is a constant and part of every other's weight.
+        let mut stored = digits.iter();
+        let mut key = V::from(BinExt::ZERO);
+        for i in 0..self.params.d() {
+            let zero = at_z(self.digit_address(i, 0));
+            key = key + V::from(zero);
+            for v in 1..=self.params.row_stride(i) {
+                key = key + stored.next().expect("one value per stored indicator").clone() * (zero ^ at_z(self.digit_address(i, v)));
+            }
+        }
         let claims = vec![
             (Gather { low: lane.to_vec(), terms: self.terms(r_prime, BinExt::ONE, |a| [Some(a.read), None]) }, rv.1.clone()),
-            (Gather { low: z.to_vec(), terms: self.terms(r_prime, BinExt::ONE, |a| [Some(a.key), None]) }, key),
+            (Gather { low: z.to_vec(), terms: self.terms(r6, BinExt::ONE, |a| [Some(a.key), None]) }, key),
             (
                 Gather {
                     low: b.to_vec(),
                     terms: self.terms(r6, BinExt::ONE ^ s, |a| if a.read == a.written { [None; 2] } else { [Some(a.read), Some(a.written)] }),
                 },
-                row.1.clone() + digits * s,
+                row.1.clone() + value * s,
             ),
         ];
         SegClaims { seg: self.host, vars, lo: vars, shared: Vec::new(), claims }
@@ -391,7 +478,7 @@ impl Coprocessor for MemPortCo {
         let z = tx.draw_challenges(BIT_VARS);
         let g = self.host_claims(table.layout, &claims, value, &z);
         let (batch, claim) = prove_lane_gathers_in(table, &g, tx);
-        Ok((MemPortProof { twist, digits, batch }, vec![claim, (table.layout.lift(self.digits, &point), value)]))
+        Ok((MemPortProof { map: self.map.clone(), log_t: self.params.log_t, twist, digits, batch }, vec![claim, (table.layout.lift(self.digits, &point), value)]))
     }
 
     fn verify_in<A: Algebra>(
@@ -401,6 +488,9 @@ impl Coprocessor for MemPortCo {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, TwistError> {
+        if proof.map != self.map || proof.log_t != self.params.log_t {
+            return Err(TwistError::Shape);
+        }
         self.bind_header(&mut PublicHeader::new(t))?;
         let claims = dsig_twist::verify_shared_with_algebra(&self.params, &self.init, None, &proof.twist, &mut AlgebraBridge(a), t)?;
         let claims = self.split(claims)?;
@@ -462,10 +552,9 @@ mod tests {
             }
             accesses.push(a);
         }
-        let map = KeyMap::spanning((0..16).flat_map(|i| [DATA + 8 * i, STACK + 8 * i])).unwrap();
-        assert_eq!(map.index_bits(), 5);
-        let image = map.addresses().into_iter().map(first).collect();
-        let co = MemPortCo::new(&layout, host, digits, map, image, accesses.clone()).unwrap();
+        let map = PageMap::covering((0..16).flat_map(|i| [DATA + 8 * i, STACK + 8 * i]), |_, _| true).unwrap();
+        assert_eq!((map.low, map.high), (3, 2));
+        let co = MemPortCo::new(&layout, host, digits, map, first, accesses.clone()).unwrap();
         change(&mut host_words, &accesses);
         let mut words = vec![0u64; layout.words()];
         words[layout.word_range(host)].copy_from_slice(&host_words);
@@ -478,7 +567,7 @@ mod tests {
         let mut t = BinTranscript::new(b"mem-port");
         let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
         let proof = p.run(&co, &mut XofRng::from_seed([5; 32]), &mut t).map_err(|e| format!("prove {e:?}"))?;
-        let proof = MemPortProof::from_bytes(&co, &proof.to_bytes()).expect("the encoding decodes");
+        let proof = MemPortProof::from_bytes(&proof.to_bytes()).expect("the encoding decodes");
         assert_eq!(proof.field_count(), co.hidden_shape(&layout).sends);
         let opening = p.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let mut t = BinTranscript::new(b"mem-port");
@@ -503,19 +592,22 @@ mod tests {
         assert!(run(34, |w, a| w[a[8].key] ^= 8).is_err(), "a key");
     }
 
+    /// The shape of the `framebuffer` guest: read-only bytes up to `0x200b19`, a picture on the pages
+    /// from `0x201000`, a few stack slots. With the picture at `0x200b20`, where it shares a page with
+    /// them, there is a table only of pages small enough to part the two, and here none fits.
     #[test]
-    fn the_map_spans_its_keys_and_reads_indices_back() {
-        let keys = [DATA + 24, DATA + 64, STACK, STACK + 8, DATA + 24];
-        let m = KeyMap::spanning(keys).unwrap();
-        assert!(m.ok());
-        for k in keys {
-            assert_eq!(m.address(m.index(k).unwrap()), k);
-        }
-        assert_eq!(KeyMap::from_bytes(&m.to_bytes()), Some(m.clone()));
-        for (i, a) in m.addresses().into_iter().enumerate() {
-            assert_eq!((m.address(i), m.index(a)), (a, Some(i)));
-        }
-        assert_eq!(m.index(DATA + 1), None);
-        assert!((2..=27).all(|k| digits_of(k).is_some()));
+    fn a_table_holds_the_keys_and_no_read_only_byte() {
+        let free = |at: u64, len: u64| at + len <= 0x20_0000 || 0x20_0b19 <= at;
+        let stack = [0x7fef_fff0u64, 0x7fef_fff8];
+        let m = PageMap::covering((0..4096).map(|i| 0x20_1000 + 8 * i).chain(stack), free).unwrap();
+        assert!(m.ok(free) && m.index_bits() == 13, "{} {}", m.low, m.high);
+        assert_eq!(PageMap::from_bytes(&m.to_bytes()), Some(m.clone()));
+        let addresses: std::collections::HashSet<u64> = m.addresses().collect();
+        assert_eq!(addresses.len(), 1 << 13);
+        assert!(stack.iter().all(|k| addresses.contains(k)));
+        assert!(PageMap::covering((0..4096).map(|i| 0x20_0b20 + 8 * i).chain(stack), free).is_none());
+        let mut twice = m;
+        twice.pages[1] = twice.pages[0];
+        assert!(!twice.ok(free));
     }
 }

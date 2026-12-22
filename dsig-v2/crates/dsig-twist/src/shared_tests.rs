@@ -348,6 +348,29 @@ fn traces_verify<F: ChallengeField>() {
     }
 }
 
+/// Without links no bit values are sent, and the claims are the row's, `Rv`'s and the digits' stored
+/// columns' at `r_6`; an address other than the digits' is then the consumer's to refuse.
+#[test]
+fn unlinked_traces_verify_and_return_the_digits_columns() {
+    for params in [TwistParams::with_digits(8, 5, vec![3, 1, 4]).unwrap(), TwistParams::new(6, 4, 2).unwrap().with_ports(1)] {
+        let linked = params.clone().with_ports(params.port_vars);
+        let params = params.without_links();
+        assert_ne!(params.descriptor(), linked.descriptor());
+        let init = random_init(&params, 31);
+        let w = trace(&params, &init, 32);
+        let (proof, claims) = prove_shared::<BinExt>(&params, &init, &w, &mut BinTranscript::new(b"test")).unwrap();
+        assert_eq!(proof.field_count(), crate::shared::shared_hidden_sends(&params, None));
+        assert_eq!(verify_shared(&params, &init, &proof, &mut BinTranscript::new(b"test")).unwrap(), claims);
+        assert_eq!(claims.len(), 2 + params.row_used() - 64 * params.port_words());
+        assert!(claims.iter().all(|c| claim_holds(&params, &w, c)));
+        let mut stale = w.clone();
+        stale.rv[7] ^= 1 << 20;
+        let (proof, claims) = prove_shared::<BinExt>(&params, &init, &stale, &mut BinTranscript::new(b"test")).unwrap();
+        let ok = verify_shared(&params, &init, &proof, &mut BinTranscript::new(b"test")).is_ok();
+        assert!(!(ok && claims.iter().all(|c| claim_holds(&params, &stale, c))), "a stale read");
+    }
+}
+
 #[test]
 fn shared_fast_prover_matches_the_reference_prover() {
     fast_matches_reference::<BinExt>();

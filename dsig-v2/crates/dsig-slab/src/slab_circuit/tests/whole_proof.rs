@@ -247,13 +247,23 @@ trait Whole: Clone + Sync {
     fn digest_bytes(&self) -> usize;
 }
 
+/// The circuits here call Keccak-f and arx programs only.
+const NO_MEM: &str = "no circuit of these tests has a memory call";
+
+fn plain_keccak(p: &mut CallTransparentProof) -> &mut KeccakInPlaceProof {
+    match p {
+        CallTransparentProof::KeccakF(p) => p,
+        CallTransparentProof::Mem(_) => unreachable!("{NO_MEM}"),
+    }
+}
+
 impl Whole for SlabCircuitTransparentProof {
     fn visit(&mut self, v: &mut Visit<'_>) {
         visit_word(&mut self.word_proof, v);
         self.mul_proofs.iter_mut().for_each(|p| visit_mul(p, v));
         self.shout_proofs.iter_mut().for_each(|p| visit_lookup(p, v));
         self.arx_proofs.iter_mut().for_each(|p| visit_arx(p, v));
-        self.call_proofs.iter_mut().for_each(|p| visit_keccak(p, v));
+        self.call_proofs.iter_mut().for_each(|p| visit_keccak(plain_keccak(p), v));
         visit_wiring(&mut self.wiring_proof, v);
         let o = &mut self.opening;
         visit_opening(&mut o.commitment.root, o.batch.as_mut(), &mut o.pcs, v);
@@ -262,7 +272,10 @@ impl Whole for SlabCircuitTransparentProof {
         self.to_bytes()
     }
     fn gkr(&self) -> Vec<Vec<u8>> {
-        self.call_proofs.iter().map(|p| p.gkr.to_bytes()).collect()
+        self.call_proofs.iter().map(|p| match p {
+            CallTransparentProof::KeccakF(p) => p.gkr.to_bytes(),
+            CallTransparentProof::Mem(_) => unreachable!("{NO_MEM}"),
+        }).collect()
     }
     fn digest_bytes(&self) -> usize {
         self.opening.pcs.digest_width.bytes()
@@ -275,7 +288,10 @@ impl Whole for SlabCircuitProof {
         self.mul_proofs.iter_mut().for_each(|p| visit_hidden(p, v, visit_mul));
         self.shout_proofs.iter_mut().for_each(|p| visit_hidden(p, v, visit_lookup));
         self.arx_proofs.iter_mut().for_each(|p| visit_hidden(p, v, visit_arx));
-        self.call_proofs.iter_mut().for_each(|CallProof::KeccakF(p)| visit_hidden(p, v, visit_keccak));
+        self.call_proofs.iter_mut().for_each(|p| match p {
+            CallProof::KeccakF(p) => visit_hidden(p, v, visit_keccak),
+            CallProof::Mem(_) => unreachable!("{NO_MEM}"),
+        });
         visit_hidden(&mut self.wiring_proof, v, visit_wiring);
         let ZkSlabOpening::Uniform(o) = &mut self.opening;
         visit_opening(&mut o.commitment.root, Some(&mut o.batch), &mut o.pcs, v);
@@ -284,7 +300,10 @@ impl Whole for SlabCircuitProof {
         self.to_bytes()
     }
     fn gkr(&self) -> Vec<Vec<u8>> {
-        self.call_proofs.iter().map(|CallProof::KeccakF(p)| p.inner().gkr.to_bytes()).collect()
+        self.call_proofs.iter().map(|p| match p {
+            CallProof::KeccakF(p) => p.inner().gkr.to_bytes(),
+            CallProof::Mem(_) => unreachable!("{NO_MEM}"),
+        }).collect()
     }
     fn digest_bytes(&self) -> usize {
         let ZkSlabOpening::Uniform(o) = &self.opening;

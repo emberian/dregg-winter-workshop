@@ -1568,6 +1568,14 @@ pub fn claim_holds<F: ChallengeField>(params: &TwistParams, witness: &TwistWitne
                 acc + eq_cycle[j] * row
             })
         }
+        ColumnId::Entry(e) => {
+            let words = params.port_words();
+            let set = |j: usize| match (0..params.d()).rev().find(|&i| e >= params.row_offset(i)) {
+                None => (witness.inc[j * words + e / 64] >> (e % 64)) & 1 == 1,
+                Some(i) => params.digit_of(i, witness.ra[j]) == e - params.row_offset(i) + 1,
+            };
+            (0..1usize << tau).filter(|&j| set(j)).fold(F::ZERO, |a, j| a + eq_cycle[j])
+        }
         ColumnId::RaBit(b) | ColumnId::WaBit(b) => {
             let addrs = if matches!(claim.column, ColumnId::RaBit(_)) { &witness.ra } else { &witness.wa };
             (0..1usize << tau).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(F::ZERO, |a, j| a + eq_cycle[j])

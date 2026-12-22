@@ -49,6 +49,10 @@ pub struct TwistParams {
     /// With [`TwistParams::shared`]: a cycle is a port of `2^port_vars` consecutive words from one
     /// base address (at most the low digit's radix); `0` is one word.
     pub port_vars: usize,
+    /// Whether the digits are tied to binary address bits of the consumer's ([`ColumnId::RaBit`]). Without
+    /// ([`TwistParams::without_links`], one address per cycle only) the consumer ties its own address
+    /// to the digits from the claims on their indicators at `r_6` ([`ColumnId::Entry`]).
+    pub links: bool,
 }
 
 /// A committed bit column of the Twist argument.
@@ -79,6 +83,10 @@ pub enum ColumnId {
     /// [`TwistParams::row_offset`]: indicators `1..2^w` of a one-hot digit (value 0 implicit),
     /// the bit of a one-bit digit; the rest of the row is zero.
     Row,
+    /// Entry `e` of the row table, `log_t` variables: one of its columns by itself. Without
+    /// [`TwistParams::links`] the argument returns its claims on the digits' stored columns, whose
+    /// values the verifier has already received and the claim on [`ColumnId::Row`] covers.
+    Entry(usize),
 }
 
 /// The claim `column~(point) = value` on the multilinear extension of a committed bit column,
@@ -114,7 +122,7 @@ impl TwistParams {
         if digits.iter().any(|&c| c == 0 || c > MAX_DIGIT_BITS) {
             return Err(TwistError::Params("digit width out of range"));
         }
-        Ok(Self { log_k, log_t, digits, shared: false, port_vars: 0 })
+        Ok(Self { log_k, log_t, digits, shared: false, port_vars: 0, links: true })
     }
 
     /// The same shape with one address per cycle ([`TwistParams::shared`]).
@@ -127,6 +135,11 @@ impl TwistParams {
         Self { shared: true, port_vars, ..self }
     }
 
+    /// The same shape with one address per cycle and no binary address bits ([`TwistParams::links`]).
+    pub fn without_links(self) -> Self {
+        Self { shared: true, links: false, ..self }
+    }
+
     /// Words a cycle reads and writes: `2^port_vars`.
     pub fn port_words(&self) -> usize {
         1 << self.port_vars
@@ -135,6 +148,9 @@ impl TwistParams {
     /// The checks of [`TwistParams::with_digits`], for parameters built field by field.
     pub fn check(&self) -> Result<(), TwistError> {
         Self::with_digits(self.log_k, self.log_t, self.digits.clone())?;
+        if !self.links && !self.shared {
+            return Err(TwistError::Params("digits without links need one address per cycle"));
+        }
         if self.port_vars > 0 && (!self.shared || self.port_vars > self.digits[0]) {
             return Err(TwistError::Params("ports need one address per cycle and at most the low digit's radix of words"));
         }
@@ -180,8 +196,11 @@ impl TwistParams {
     }
 
 
-    /// Address bits that lie in a one-hot digit, low first.
+    /// Address bits that lie in a one-hot digit, low first; none without [`TwistParams::links`].
     pub fn wide_bits(&self) -> Vec<usize> {
+        if !self.links {
+            return Vec::new();
+        }
         (0..self.d()).filter(|&i| self.is_wide(i)).flat_map(|i| self.digit_offset(i)..self.digit_offset(i) + self.digits[i]).collect()
     }
 
@@ -253,7 +272,7 @@ impl TwistParams {
             }
             // A port's words are `j 2^port_vars + l`.
             ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.port_vars + self.log_t,
-            ColumnId::RaBit(_) | ColumnId::WaBit(_) => self.log_t,
+            ColumnId::RaBit(_) | ColumnId::WaBit(_) | ColumnId::Entry(_) => self.log_t,
             ColumnId::Row => self.row_vars() + self.log_t,
         }
     }
@@ -287,6 +306,9 @@ impl TwistParams {
         let mut out = if self.shared { b"dsig-twist/v1/shared".to_vec() } else { b"dsig-twist/v1".to_vec() };
         if self.shared {
             out.extend_from_slice(&(self.port_vars as u64).to_le_bytes());
+            if !self.links {
+                out.extend_from_slice(b"/unlinked");
+            }
         }
         for v in [self.log_k, self.log_t, self.d()].into_iter().chain(self.digits.iter().copied()) {
             out.extend_from_slice(&(v as u64).to_le_bytes());

@@ -38,6 +38,11 @@
 //! row point: one claim. A lane reduction turns the word claim `rv^(rho, r')` into a bit-column
 //! claim for the consumer.
 //!
+//! Without links ([`TwistParams::without_links`]) the consumer has no binary address bits: no bit
+//! values are sent, and the claims include the digits' stored columns at `r_6`, whose values are in
+//! the row already, from which the consumer ties an address of its own through a table a digit
+//! (Lean `Dsig.Piop.TwistSharedKeys`).
+//!
 //! # Modes
 //!
 //! One prover ([`prove_shared_with_channel`]) and one verifier ([`verify_shared_with_algebra`])
@@ -466,8 +471,11 @@ pub(crate) fn reduction_summand<F: ChallengeField, V: Val<F>>(
 
 /// The link form `sum_b lambda_b bit_b` from the base's digits' full vectors.
 pub(crate) fn link_of<F: ChallengeField, V: Val<F>>(params: &TwistParams, full: &[Vec<V>], lambda: &[F]) -> V {
-    let mut lambdas = lambda.iter();
     let mut out = V::from(F::ZERO);
+    if !params.links {
+        return out;
+    }
+    let mut lambdas = lambda.iter();
     for i in (0..params.d()).filter(|&i| params.is_wide(i)) {
         for t in 0..params.digits[i] {
             let l = *lambdas.next().expect("one weight per bit");
@@ -506,7 +514,8 @@ pub(crate) struct Points<F> {
 
 /// The claims both sides derive: the row table at `(row_point, r_6)`, from the sent row (the
 /// unused entries are zero); and the external ones, `Rv` at `(lane, rho, r')` and each bit of a
-/// one-hot digit of the base at `r'`.
+/// one-hot digit of the base at `r'`, or, without [`TwistParams::links`], the digits' stored columns
+/// at `r_6`, read off the row.
 pub(crate) fn claims_in<F: ChallengeField, V: Val<F>>(
     params: &TwistParams,
     pts: &Points<F>,
@@ -520,6 +529,9 @@ pub(crate) fn claims_in<F: ChallengeField, V: Val<F>>(
     out.push((ColumnId::Rv, [&pts.lane[..], &pts.rho[..], &pts.r_prime[..]].concat(), lane_eval));
     for (&b, value) in params.wide_bits().iter().zip(link_evals) {
         out.push((ColumnId::RaBit(b), pts.r_prime.clone(), value.clone()));
+    }
+    if !params.links {
+        out.extend((params.row_offset(0)..params.row_used()).map(|e| (ColumnId::Entry(e), pts.r6.clone(), row[e].clone())));
     }
     out
 }

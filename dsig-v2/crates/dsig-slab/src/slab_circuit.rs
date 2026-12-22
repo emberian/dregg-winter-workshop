@@ -75,6 +75,15 @@
 //!   port wired by one 64-bit copy to its two adjacent slot words. Proved inline only: the
 //!   deferred table's link ([`crate::deferred`]) is stated for `arx` ports.
 //!
+//! * `rvmem` with a program image as parameters (Lean `RvLift.Arx.memParams`): one instance whose input
+//!   words are a run's accesses to one memory in order, three words each (address, word read, word
+//!   written), and no outputs; the accesses are consistent memory from the image, at aligned cells
+//!   with no byte in a segment that is not writable (Lean `RvLift.Arx.PortValid`). One
+//!   [`MemPortCo`] on the word segment, with one committed word an access in the segment
+//!   `rvmem_digits`. The memory's page table is the prover's and travels in the proof
+//!   ([`MemPortProof::map`]), so a plan of such a circuit is made with it. Lean
+//!   `RvLift.Arx.portValid_of_accepted`.
+//!
 //! A coprocessor new to the format is an arm of [`CallCo`], of [`CallProof`] and of the loader.
 //! The digest is of the whole `SLCL` bytes. Proofs of a circuit with call proofs are `SLPC`
 //! (an `SLP1` with the call proofs after the arx proofs).
@@ -128,7 +137,9 @@ use crate::flat_lean::FlatRun;
 use crate::hidden::{Coprocessor, HiddenProof, Recorder};
 use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulField, MulShape, ProdShape, SumShape, Weight, mask_vars_in};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
+use crate::twist::mem_port::{self, MemAccess, MemImage, MemPortCo, MemPortProof, PageMap};
 use dsig_keccak_gkr::Variant;
+use dsig_twist::TwistError;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
 use crate::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
 use crate::wiring::{CopyFamily, Wiring, WiringError, WiringProof};
@@ -216,6 +227,8 @@ pub enum SlabCircuitError {
     /// developer and never part of the verdict.
     Unsatisfied { at: Option<Location> },
     Keccak(KeccakInPlaceError),
+    /// The memory call's coprocessor ([`MemPortCo`]).
+    Memory(TwistError),
     /// The proof does not have this circuit's coprocessors.
     ProofShape,
     Layout(LayoutError),
@@ -830,26 +843,31 @@ fn masked_carries(x: u64, y: u64, mask: u64, k: u64) -> u64 {
 enum CallBlock {
     /// `keccak-f1600`: per instance its 25 input and 25 output words.
     KeccakF(Vec<PermPort>),
+    /// `rvmem`: the image and the accesses' words, in order. At most one a circuit.
+    Mem(MemImage, Vec<MemAccess>),
 }
 
 /// Where the instances of one call block of the `SLCL` bytes went: `count` ports of the merged
-/// Keccak block from `start`, or arx block `.0`.
+/// Keccak block from `start`, arx block `.0`, or the memory call (which has no outputs to run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallIndex {
     KeccakF { start: usize, count: usize },
     Arx(usize),
+    Mem,
 }
 
 /// A called coprocessor of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallCo {
     KeccakF(KeccakInPlaceCo),
+    Mem(MemPortCo),
 }
 
 impl CallCo {
     fn hidden_shape(&self, layout: &Layout) -> crate::hidden::HiddenShape {
         match self {
             CallCo::KeccakF(co) => co.hidden_shape(layout),
+            CallCo::Mem(co) => co.hidden_shape(layout),
         }
     }
 }
@@ -858,12 +876,62 @@ impl CallCo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallProof {
     KeccakF(HiddenProof<KeccakInPlaceProof>),
+    Mem(HiddenProof<MemPortProof>),
+}
+
+/// The transparent proof of one [`CallCo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallTransparentProof {
+    KeccakF(KeccakInPlaceProof),
+    Mem(MemPortProof),
+}
+
+impl CallTransparentProof {
+    pub fn byte_len(&self) -> usize {
+        1 + match self {
+            CallTransparentProof::KeccakF(p) => p.byte_len(),
+            CallTransparentProof::Mem(p) => p.byte_len(),
+        }
+    }
+
+    /// The proof in its own wire form, then a kind byte.
+    fn to_bytes(&self) -> Vec<u8> {
+        let (mut bytes, kind) = match self {
+            CallTransparentProof::KeccakF(p) => (p.to_bytes(), 0),
+            CallTransparentProof::Mem(p) => (p.to_bytes(), 1),
+        };
+        bytes.push(kind);
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.split_last()? {
+            (0, p) => KeccakInPlaceProof::from_bytes(p).map(Self::KeccakF),
+            (1, p) => MemPortProof::from_bytes(p).map(Self::Mem),
+            _ => None,
+        }
+    }
+
+    fn page_map(&self) -> Option<&PageMap> {
+        match self {
+            CallTransparentProof::KeccakF(_) => None,
+            CallTransparentProof::Mem(p) => Some(p.map()),
+        }
+    }
 }
 
 impl CallProof {
     pub fn byte_len(&self) -> usize {
         match self {
             CallProof::KeccakF(p) => p.inner().byte_len() + p.added_bytes(),
+            CallProof::Mem(p) => p.inner().byte_len() + p.added_bytes(),
+        }
+    }
+
+    fn page_map(&self) -> Option<&PageMap> {
+        match self {
+            CallProof::KeccakF(_) => None,
+            CallProof::Mem(p) => Some(p.inner().map()),
         }
     }
 
@@ -874,12 +942,17 @@ impl CallProof {
                 w.flag(0);
                 p.write_with(w, &p.inner().to_bytes());
             }
+            CallProof::Mem(p) => {
+                w.flag(1);
+                p.write_with(w, &p.inner().to_bytes());
+            }
         }
     }
 
     fn read(r: &mut WireReader<'_>) -> Option<Self> {
         match r.flag()? {
             0 => Some(CallProof::KeccakF(HiddenProof::read_with(r, KeccakInPlaceProof::from_bytes)?)),
+            1 => Some(CallProof::Mem(HiddenProof::read_with(r, MemPortProof::from_bytes)?)),
             _ => None,
         }
     }
@@ -1292,8 +1365,12 @@ impl LoadedSlabCircuit {
                     }
                     let count = instances.len();
                     let ports = instances.into_iter().map(|(in_words, out_words)| PermPort { in_words, out_words });
-                    match c.calls.iter_mut().next() {
-                        Some(CallBlock::KeccakF(all)) => {
+                    let merged = c.calls.iter_mut().find_map(|b| match b {
+                        CallBlock::KeccakF(all) => Some(all),
+                        CallBlock::Mem(..) => None,
+                    });
+                    match merged {
+                        Some(all) => {
                             c.call_index.push(CallIndex::KeccakF { start: all.len(), count });
                             all.extend(ports);
                         }
@@ -1319,11 +1396,24 @@ impl LoadedSlabCircuit {
                     c.call_index.push(CallIndex::Arx(c.arx.len()));
                     c.arx.push(SlabArxBlock { program, instances, families, packed });
                 }
+                b"rvmem" => {
+                    let image = MemImage::from_params(&bytes[params]).ok_or(SlabCircuitError::Malformed("rvmem takes an image"))?;
+                    if ins == 0 || ins % 3 != 0 || outs != 0 || instances.len() != 1 {
+                        return Err(SlabCircuitError::Malformed("rvmem is one instance of three words an access and no outputs"));
+                    }
+                    if c.memory_call().is_some() {
+                        return Err(SlabCircuitError::Unsupported("a circuit has one rvmem call"));
+                    }
+                    let accesses = instances[0].0.chunks_exact(3).map(|w| MemAccess { key: w[0], read: w[1], written: w[2] });
+                    c.call_index.push(CallIndex::Mem);
+                    c.calls.push(CallBlock::Mem(image, accesses.collect()));
+                }
                 _ => return Err(SlabCircuitError::Unsupported("unknown coprocessor tag")),
             }
         }
         c.calls.retain(|b| match b {
             CallBlock::KeccakF(ports) => !ports.is_empty(),
+            CallBlock::Mem(..) => true,
         });
         if r.pos != bytes.len() {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
@@ -1470,7 +1560,11 @@ impl LoadedSlabCircuit {
                     let out_of_range = SlabCircuitError::Malformed("run call out of range");
                     match self.call_index.get(block) {
                         Some(&CallIndex::KeccakF { start, count }) if instance < count => {
-                            let Some(CallBlock::KeccakF(ports)) = self.calls.first() else { return Err(out_of_range) };
+                            let ports = self.calls.iter().find_map(|b| match b {
+                                CallBlock::KeccakF(ports) => Some(ports),
+                                CallBlock::Mem(..) => None,
+                            });
+                            let Some(ports) = ports else { return Err(out_of_range) };
                             let p = &ports[start + instance];
                             let state = keccak_f_of(&w, p);
                             for (&o, v) in p.out_words.iter().zip(state) {
@@ -1496,15 +1590,18 @@ impl LoadedSlabCircuit {
     pub fn call_instances(&self) -> usize {
         self.calls.iter().map(|b| match b {
             CallBlock::KeccakF(ports) => ports.len(),
+            CallBlock::Mem(..) => 1,
         }).sum()
     }
 
     /// Every output word of the non-arx call blocks, in order. No row defines these words:
     /// [`Self::fill_calls`] computes them.
     pub fn call_output_words(&self) -> Vec<usize> {
-        self.calls.iter().flat_map(|b| match b {
-            CallBlock::KeccakF(ports) => ports.iter().flat_map(|p| p.out_words.iter().copied()),
-        }).collect()
+        let ports = self.calls.iter().flat_map(|b| match b {
+            CallBlock::KeccakF(ports) => ports.as_slice(),
+            CallBlock::Mem(..) => &[],
+        });
+        ports.flat_map(|p| p.out_words.iter().copied()).collect()
     }
 
     /// Run every non-arx call instance in order on its input words and write its output words.
@@ -1519,12 +1616,31 @@ impl LoadedSlabCircuit {
                         }
                     }
                 }
+                CallBlock::Mem(..) => {}
             }
         }
     }
 
-    /// The called coprocessors of the instance whose word segment `layout` names under `prefix`.
-    fn lower_calls(&self, layout: &Layout, prefix: &str) -> Result<Vec<CallCo>, SlabCircuitError> {
+    /// The memory call's image and accesses, if the circuit has one.
+    fn memory_call(&self) -> Option<(&MemImage, &[MemAccess])> {
+        self.calls.iter().find_map(|b| match b {
+            CallBlock::KeccakF(_) => None,
+            CallBlock::Mem(image, accesses) => Some((image, accesses.as_slice())),
+        })
+    }
+
+    /// The page table a prover of `witness` takes for the circuit's memory call
+    /// ([`PageMap::covering`]); `None` for a circuit without one.
+    pub fn page_map(&self, witness: &[u64]) -> Result<Option<PageMap>, SlabCircuitError> {
+        let Some((image, accesses)) = self.memory_call() else { return Ok(None) };
+        PageMap::covering(accesses.iter().map(|a| witness[a.key]), |at, len| image.free(at, len))
+            .map(Some)
+            .ok_or(SlabCircuitError::Unsupported("no page table holds the accesses' cells and no byte of a segment that is not writable"))
+    }
+
+    /// The called coprocessors of the instance whose word segment `layout` names under `prefix`, the
+    /// memory call's on the page table `map`, which is checked here against the call's image.
+    fn lower_calls(&self, layout: &Layout, prefix: &str, map: Option<&PageMap>) -> Result<Vec<CallCo>, SlabCircuitError> {
         let seg = layout.id(&format!("{prefix}words")).ok_or(SlabCircuitError::ProofShape)?;
         self.calls.iter().map(|b| match b {
             CallBlock::KeccakF(ports) => {
@@ -1533,6 +1649,16 @@ impl LoadedSlabCircuit {
                 KeccakInPlaceCo::new(layout, Variant::Keccak24, vec![host])
                     .map(|co| CallCo::KeccakF(co.bound()))
                     .map_err(SlabCircuitError::Keccak)
+            }
+            CallBlock::Mem(image, accesses) => {
+                let map = map.ok_or(SlabCircuitError::Unsupported("a circuit with a memory call is planned with its page table"))?;
+                if !map.ok(|at, len| image.free(at, len)) {
+                    return Err(SlabCircuitError::ProofShape);
+                }
+                let digits = layout.id(&format!("{prefix}rvmem_digits")).ok_or(SlabCircuitError::ProofShape)?;
+                MemPortCo::new(layout, seg, digits, map.clone(), |a| image.cell(a), accesses.clone())
+                    .map(CallCo::Mem)
+                    .map_err(SlabCircuitError::Memory)
             }
         }).collect()
     }
@@ -1772,7 +1898,8 @@ impl LoadedSlabCircuit {
     /// replaced, so measure and release builds leave it out; the arx slot fill still names an arx
     /// instance whose outputs are not its program's.
     pub fn prover_check(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
-        if cfg!(debug_assertions) { self.check_witness(pub_io, witness) } else { self.check_framing(pub_io, witness) }
+        // The compiled check knows no `rvmem` relation: it refuses every circuit with that call.
+        if cfg!(debug_assertions) && self.memory_call().is_none() { self.check_witness(pub_io, witness) } else { self.check_framing(pub_io, witness) }
     }
 
     /// The first failing constraint of a witness the check refused, as Lean's `locateAt` /
@@ -1828,10 +1955,15 @@ impl LoadedSlabCircuit {
             segments.push((format!("{prefix}shout_arena_{k}"), self.tables[batch.table].arena_vars()));
             segments.push((format!("{prefix}shout_ptrs_{k}"), 6 + batch.port_vars()));
         }
+        if let Some((_, accesses)) = self.memory_call() {
+            segments.push((format!("{prefix}rvmem_digits"), mem_port::digits_vars(accesses.len())));
+        }
         segments
     }
 
-    /// The layout, coprocessors and public wiring shared by prover and verifier.
+    /// The layout, coprocessors and public wiring shared by prover and verifier. A circuit with a
+    /// memory call is refused: its plan needs the proof's page table, which the provers and the
+    /// verifiers here pass themselves.
     pub fn build_plan(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
         self.build_instance_plan(pub_io, false)
     }
@@ -1839,7 +1971,7 @@ impl LoadedSlabCircuit {
     /// [`Self::build_plan`] over the challenge field `E`: the multipliers' masks and the
     /// coprocessors are `E`'s, the rest of the layout and the wiring are the same.
     pub fn build_plan_at<E: MulField>(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
-        self.build_plan_in(pub_io, false)
+        self.build_plan_in(pub_io, false, None)
     }
 
     /// As [`Self::build_plan`], omitting the zero tail of the word segment from the commitment.
@@ -1850,11 +1982,11 @@ impl LoadedSlabCircuit {
     }
 
     fn build_instance_plan(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
-        self.build_plan_in(pub_io, tile_words)
+        self.build_plan_in(pub_io, tile_words, None)
     }
 
     /// [`Self::build_instance_plan`] over the challenge field `E`.
-    fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+    fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -1870,7 +2002,7 @@ impl LoadedSlabCircuit {
         }
         let mut wiring = Wiring::default();
         let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
-        let call_cos = self.lower_calls(&layout, "")?;
+        let call_cos = self.lower_calls(&layout, "", map)?;
         Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos, call_cos, wiring })
     }
 
@@ -1963,7 +2095,7 @@ impl LoadedSlabCircuit {
         let layout = layout_of(&segments)?;
         let mut wiring = Wiring::default();
         let (word_co, mul_cos, shout_cos) = self.lower_base(&layout, "", pub_io, &mut wiring)?;
-        let call_cos = self.lower_calls(&layout, "")?;
+        let call_cos = self.lower_calls(&layout, "", None)?;
         Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos: Vec::new(), call_cos, wiring })
     }
 
@@ -2088,7 +2220,7 @@ impl LoadedSlabCircuit {
     /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
     /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
     pub fn fill_table_words<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Result<Vec<u64>, SlabCircuitError> {
-        let mut data = self.fill_host_words(plan, witness, statement, rng);
+        let mut data = self.fill_host_words(plan, witness, statement, rng)?;
         let mut laps = crate::slab::PhaseTimer::start();
         fill_arx_slots(&[self], &[witness], &plan.arx_cos, &plan.layout, &mut data)?;
         laps.lap("table words: arx slots");
@@ -2096,14 +2228,20 @@ impl LoadedSlabCircuit {
     }
 
     /// The table's words other than its arx slots ([`Self::fill_table_words`]).
-    fn fill_host_words<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
+    fn fill_host_words<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Result<Vec<u64>, SlabCircuitError> {
         let mut laps = crate::slab::PhaseTimer::start();
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         laps.lap("table words: prover randomness bound to the witness");
         let mut data = vec![0u64; plan.layout.words()];
         self.fill_instance(&plan.layout, &plan.word_co, &plan.mul_cos, &plan.shout_cos, witness, rng, &mut data);
         laps.lap("table words: words, multipliers and lookups");
-        data
+        for co in &plan.call_cos {
+            match co {
+                CallCo::KeccakF(_) => {}
+                CallCo::Mem(m) => m.fill(&plan.layout, &mut data).map_err(SlabCircuitError::Memory)?,
+            }
+        }
+        Ok(data)
     }
 
     /// [`Self::fill_table_words`] inside a GPU scope: once its other segments are written the
@@ -2125,7 +2263,7 @@ impl LoadedSlabCircuit {
         rng: &mut XofRng,
         direct: bool,
     ) -> Result<(Vec<u64>, Option<crate::gpu::ResidentGuard>), SlabCircuitError> {
-        let mut data = self.fill_host_words(plan, witness, statement, rng);
+        let mut data = self.fill_host_words(plan, witness, statement, rng)?;
         let mut laps = crate::slab::PhaseTimer::start();
         if !plan.layout.is_tiled()
             && !plan.arx_cos.is_empty()
@@ -2357,7 +2495,8 @@ fn prove_slab_circuit_layout<E: MulField>(
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     circuit.prover_check(pub_io, witness)?;
-    let plan = circuit.build_plan_in::<E>(pub_io, tiled)?;
+    let map = circuit.page_map(witness)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, tiled, map.as_ref())?;
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
@@ -2425,6 +2564,7 @@ fn prove_fixed_hidden<E: MulField>(
             CallCo::KeccakF(k) => {
                 CallProof::KeccakF(prover.run_hidden(k, rng, t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?)
             }
+            CallCo::Mem(m) => CallProof::Mem(prover.run_hidden(m, rng, t).map_err(|e| slab_err(e, SlabCircuitError::Memory))?),
         });
     }
     Ok((shout_proofs, arx_proofs, call_proofs))
@@ -2483,7 +2623,7 @@ fn verify_slab_circuit_layout<E: MulField>(
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_plan_in::<E>(pub_io, tiled)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, tiled, proof.call_proofs.iter().find_map(CallProof::page_map))?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -2651,6 +2791,10 @@ fn verify_hiding_rust<E: MulField>(
                 (CallCo::KeccakF(k), CallProof::KeccakF(p)) => {
                     fixed.run_hidden(k, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Keccak))?;
                 }
+                (CallCo::Mem(m), CallProof::Mem(p)) => {
+                    fixed.run_hidden(m, p, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Memory))?;
+                }
+                _ => return Err(SlabCircuitError::ProofShape),
             }
         }
     }
@@ -2683,7 +2827,7 @@ pub struct SlabCircuitTransparentProof<E: MulField = BinExt> {
     /// One per arx program.
     pub arx_proofs: Vec<ArxProof>,
     /// One per called coprocessor other than arx.
-    pub call_proofs: Vec<KeccakInPlaceProof>,
+    pub call_proofs: Vec<CallTransparentProof>,
     pub wiring_proof: WiringProof<E>,
     pub opening: SlabOpening<E>,
 }
@@ -2701,7 +2845,7 @@ impl<E: MulField> SlabCircuitTransparentProof<E> {
             + list(&mut self.mul_proofs.iter().map(IntMulProof::<E>::byte_len))
             + list(&mut self.shout_proofs.iter().map(|p| p.to_bytes().len()))
             + list(&mut self.arx_proofs.iter().map(|p| p.to_bytes().len()))
-            + list(&mut self.call_proofs.iter().map(KeccakInPlaceProof::byte_len))
+            + list(&mut self.call_proofs.iter().map(CallTransparentProof::byte_len))
             + framed(self.wiring_proof.wire_len())
             + framed(self.opening.byte_len())
     }
@@ -2724,7 +2868,7 @@ impl<E: MulField> SlabCircuitTransparentProof<E> {
         list(&mut w, &self.mul_proofs, IntMulProof::<E>::to_bytes);
         list(&mut w, &self.shout_proofs, PointerLinkProof::<E>::to_bytes);
         list(&mut w, &self.arx_proofs, ArxProof::to_bytes);
-        list(&mut w, &self.call_proofs, KeccakInPlaceProof::to_bytes);
+        list(&mut w, &self.call_proofs, CallTransparentProof::to_bytes);
         part(&mut w, &self.wiring_proof.to_bytes());
         part(&mut w, &self.opening.to_bytes());
         w.finish()
@@ -2748,7 +2892,7 @@ impl SlabCircuitTransparentProof {
         let mul_proofs = list(&mut r, IntMulProof::from_bytes)?;
         let shout_proofs = list(&mut r, PointerLinkProof::from_bytes)?;
         let arx_proofs = list(&mut r, ArxProof::from_bytes)?;
-        let call_proofs = list(&mut r, KeccakInPlaceProof::from_bytes)?;
+        let call_proofs = list(&mut r, CallTransparentProof::from_bytes)?;
         let wiring_proof = WiringProof::from_bytes(part(&mut r)?)?;
         let opening_bytes = part(&mut r)?;
         let opening = SlabOpening::from_bytes(opening_bytes)?;
@@ -2852,7 +2996,7 @@ fn prove_fixed_cos<E: MulField>(
     plan: &SlabCircuitPlan<'_, E>,
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<(Vec<PointerLinkProof<E>>, Vec<ArxProof>, Vec<KeccakInPlaceProof>), SlabCircuitError> {
+) -> Result<(Vec<PointerLinkProof<E>>, Vec<ArxProof>, Vec<CallTransparentProof>), SlabCircuitError> {
     let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
     for co in &plan.shout_cos {
         shout_proofs.push(p.run(co, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Shout))?);
@@ -2867,9 +3011,10 @@ fn prove_fixed_cos<E: MulField>(
     }
     let mut call_proofs = Vec::with_capacity(plan.call_cos.len());
     for co in &plan.call_cos {
-        match co {
-            CallCo::KeccakF(k) => call_proofs.push(p.run(k, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
-        }
+        call_proofs.push(match co {
+            CallCo::KeccakF(k) => CallTransparentProof::KeccakF(p.run(k, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?),
+            CallCo::Mem(m) => CallTransparentProof::Mem(p.run(m, rng, t).map_err(|e| tr_err(e, SlabCircuitError::Memory))?),
+        });
     }
     Ok((shout_proofs, arx_proofs, call_proofs))
 }
@@ -2889,7 +3034,8 @@ fn prove_transparent_at<E: MulField>(
     let mut laps = crate::slab::PhaseTimer::start();
     circuit.prover_check(pub_io, witness)?;
     laps.lap("transparent: witness checked");
-    let plan = circuit.build_plan_in::<E>(pub_io, false)?;
+    let map = circuit.page_map(witness)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, false, map.as_ref())?;
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
@@ -2990,7 +3136,7 @@ fn verify_transparent_at<E: MulField>(
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
     // parts under `DSIG_PCS_TRACE=1`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_plan_in::<E>(pub_io, false)?;
+    let plan = circuit.build_plan_in::<E>(pub_io, false, proof.call_proofs.iter().find_map(CallTransparentProof::page_map))?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -3146,8 +3292,10 @@ fn verify_transparent_rust<E: MulField>(
             v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Arx))?;
         }
         for (co, x) in plan.call_cos.iter().zip(&proof.call_proofs) {
-            match co {
-                CallCo::KeccakF(k) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
+            match (co, x) {
+                (CallCo::KeccakF(k), CallTransparentProof::KeccakF(x)) => v.run(k, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Keccak))?,
+                (CallCo::Mem(m), CallTransparentProof::Mem(x)) => v.run(m, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Memory))?,
+                _ => return Err(SlabCircuitError::ProofShape),
             }
         }
     }
@@ -3676,6 +3824,7 @@ mod tests {
     use super::*;
 
     mod whole_proof;
+    mod mem_call;
 
     fn lin(constant: u64, terms: &[(u32, u8, u8)]) -> Vec<u8> {
         let mut out = constant.to_le_bytes().to_vec();
