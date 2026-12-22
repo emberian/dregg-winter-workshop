@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use dsig_binfield::{BinExt, BinZkProfile};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome};
 use panzk_zkvm::sbpf_zk_exec::{
-    LiftedSettlementLane, SBPF_MM_INPUT_START, SBPF_MM_RODATA_START, SBPF_MM_STACK_START,
-    SbpfShardInput, SbpfVersion, adversarial, build_defi_amm_token2022_swap_workload,
-    build_sharded_defi_wave, build_spl_token_transfer_checked_workload, execute_sbpf_shard_semvm,
-    insn, pinned_sbpf_zk_exec_program, prove_lifted_settlement_batch_zk, prove_sbpf_merge_node_zk,
-    prove_sbpf_shard_zk, prove_sbpf_wave_zk, verify_lifted_settlement_batch_zk,
-    verify_sbpf_shard_zk, verify_sbpf_wave_zk,
+    LiftedSettlementLane, SBPF_FRAME_SIZE, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START,
+    SBPF_MM_RODATA_START, SBPF_MM_STACK_START, SbpfExecutionTrace, SbpfLayout, SbpfShardInput,
+    SbpfSysCfg, SbpfVersion, SbpfZkError, adversarial, build_defi_amm_token2022_swap_workload,
+    build_sharded_defi_wave, build_spl_token_transfer_checked_workload, compute_sbpf_prog_digest,
+    execute_sbpf_shard_semvm, insn, pinned_sbpf_zk_exec_program, prove_lifted_settlement_batch_zk,
+    prove_sbpf_merge_node_zk, prove_sbpf_shard_zk, prove_sbpf_wave_zk, sbpf_raw, trace_sbpf_shard,
+    verify_lifted_settlement_batch_zk, verify_sbpf_shard_zk, verify_sbpf_wave_zk,
 };
 
 /// 1. Verify full `sBPF v0..v3` ISA coverage: SPL Token `TransferChecked` across all 4 sBPF ISA
@@ -72,6 +73,8 @@ fn sbpf_v0_to_v3_spl_token_and_isa_matrix_prove_and_verify() {
         rodata: vec![0xAA, 0xBB, 0xEF, 0xBE, 0xAD, 0xDE, 0xCC, 0xDD],
         initial_regs: regs,
         initial_ram: cross_ram,
+        layout: SbpfLayout::for_version(SbpfVersion::V2, 16),
+        sys: SbpfSysCfg::default(),
         fuel_budget: 128,
     };
     assert_eq!(SBPF_MM_RODATA_START, 1u64 << 32);
@@ -375,4 +378,240 @@ fn mandatory_five_adversarial_1bit_attacks_are_100_percent_refused() {
             "Attack 5 ({label}) MUST be refused by cryptographic settled_root binding!"
         );
     }
+}
+
+const VERSIONS: [SbpfVersion; 4] =
+    [SbpfVersion::V0, SbpfVersion::V1, SbpfVersion::V2, SbpfVersion::V3];
+
+/// A program with no input and no read-only data, `r10` at the end of the first stack frame.
+fn program(version: SbpfVersion, code_slots: Vec<u64>) -> SbpfShardInput {
+    let mut initial_regs = [0u64; 10];
+    initial_regs[9] = SBPF_MM_STACK_START + SBPF_FRAME_SIZE;
+    SbpfShardInput {
+        shard_index: 0,
+        version,
+        code_slots,
+        entry_pc: 0,
+        rodata: Vec::new(),
+        initial_regs,
+        initial_ram: BTreeMap::new(),
+        layout: SbpfLayout::for_version(version, 0),
+        sys: SbpfSysCfg::default(),
+        fuel_budget: 64,
+    }
+}
+
+/// `reg = val` in two slots, in any version.
+fn set64(version: SbpfVersion, reg: u8, val: u64) -> [u64; 2] {
+    if version == SbpfVersion::V2 {
+        [insn::mov32_imm(reg, val as i32), insn::hor64_imm(reg, (val >> 32) as u32)]
+    } else {
+        insn::lddw(reg, val)
+    }
+}
+
+/// `r2 = addr; r0 = <access through r2>; exit`.
+fn access(version: SbpfVersion, addr: u64, insn_word: u64) -> SbpfShardInput {
+    let mut code = set64(version, 2, addr).to_vec();
+    code.extend([insn_word, insn::exit()]);
+    program(version, code)
+}
+
+/// The exit code the book reaches on `input`; the settled root it computes must be the specified one.
+fn exit_code(input: &SbpfShardInput) -> u64 {
+    execute_sbpf_shard_semvm(input, [1, 2, 3, 4]).expect("the book runs the program").0.exit_code
+}
+
+fn prove_and_verify(input: &SbpfShardInput) -> SbpfExecutionTrace {
+    let (proof, trace, _) =
+        prove_sbpf_shard_zk(input, BinZkProfile::Everyday80, [0x71; 32]).expect("prove");
+    verify_sbpf_shard_zk(&proof.public_io, &proof, BinZkProfile::Everyday80).expect("verify");
+    trace
+}
+
+fn assert_refused(input: &SbpfShardInput) {
+    let got = trace_sbpf_shard(input).map(|t| t.exit_code);
+    assert!(matches!(got, Err(SbpfZkError::ExecutionFault(_))), "{got:?}");
+}
+
+/// The outcome of the book on `input` with a witness made under `traced`.
+fn book_outcome(input: &SbpfShardInput, traced: SbpfLayout) -> SemOutcome {
+    let arena = adversarial::arena_traced_under(input, traced).expect("traces under the other layout");
+    adversarial::run_arena(arena).expect("the book halts")
+}
+
+#[test]
+fn alu32_results_extend_by_version() {
+    let (max, neg) = (i32::MAX, i32::MIN);
+    for ver in VERSIONS {
+        let is_v2 = ver == SbpfVersion::V2;
+        let ext = |r: u32| if is_v2 { r as u64 } else { r as i32 as i64 as u64 };
+        let mul32_reg = sbpf_raw(if is_v2 { 0x8e } else { 0x2c }, 0, 2, 0, 0);
+        for (a, b, op, want) in [
+            (max, 1, insn::add32_reg(0, 2), ext(0x8000_0000)),
+            (0, 1, insn::sub32_reg(0, 2), ext(0xFFFF_FFFF)),
+            (0x4000_0000, 2, mul32_reg, ext(0x8000_0000)),
+            (0, neg, insn::mov32_reg(0, 2), if is_v2 { 0xFFFF_FFFF_8000_0000 } else { 0x8000_0000 }),
+            (0, neg, insn::mov32_imm(0, neg), 0x8000_0000),
+        ] {
+            let code = vec![insn::mov32_imm(0, a), insn::mov32_imm(2, b), op, insn::exit()];
+            assert_eq!(exit_code(&program(ver, code)), want, "{ver:?} {op:#x}");
+        }
+    }
+    // The four cases the two extensions differ in, proved.
+    for (ver, op, b, want) in [
+        (SbpfVersion::V3, insn::add32_reg(0, 2), 1, 0xFFFF_FFFF_8000_0000u64),
+        (SbpfVersion::V2, insn::add32_reg(0, 2), 1, 0x8000_0000),
+        (SbpfVersion::V3, insn::mov32_reg(0, 2), neg, 0x8000_0000),
+        (SbpfVersion::V2, insn::mov32_reg(0, 2), neg, 0xFFFF_FFFF_8000_0000),
+    ] {
+        let code = vec![insn::mov32_imm(0, max), insn::mov32_imm(2, b), op, insn::exit()];
+        assert_eq!(prove_and_verify(&program(ver, code)).exit_code, want, "{ver:?} {op:#x}");
+    }
+}
+
+#[test]
+fn callx_takes_an_address_and_calls_move_the_frame_by_layout() {
+    // Slot 5 is the callee: it returns its own frame pointer. Slot 4 is the wrong landing place.
+    let calls = |ver: SbpfVersion, addr: u64| {
+        let mut code = set64(ver, 2, addr).to_vec();
+        code.extend([insn::callx(ver, 2), insn::exit(), insn::exit()]);
+        code.extend([insn::mov64_reg(0, 10), insn::exit()]);
+        program(ver, code)
+    };
+    let text = SBPF_MM_RODATA_START;
+    let r10 = SBPF_MM_STACK_START + SBPF_FRAME_SIZE;
+    for ver in VERSIONS {
+        for gaps in [false, true] {
+            let mut inp = calls(ver, text + 8 * 5);
+            inp.layout.gaps = gaps;
+            let bump = match (ver, gaps) {
+                (SbpfVersion::V1 | SbpfVersion::V2, _) => 0,
+                (_, true) => 8192,
+                (_, false) => 4096,
+            };
+            assert_eq!(exit_code(&inp), r10 + bump, "{ver:?} gaps={gaps}");
+        }
+    }
+    assert_eq!(prove_and_verify(&calls(SbpfVersion::V3, text + 8 * 5)).exit_code, r10 + 4096);
+
+    // Below the text and past its end; the book refuses both when the witness counts slots from
+    // elsewhere.
+    for addr in [text - 8, text + 8 * 7] {
+        let inp = calls(SbpfVersion::V3, addr);
+        assert_refused(&inp);
+        let traced = SbpfLayout { text_vaddr: addr - 8 * 5, ..inp.layout };
+        assert_eq!(book_outcome(&inp, traced), SemOutcome::Trap, "{addr:#x}");
+    }
+}
+
+#[test]
+fn accesses_past_the_end_of_a_region_are_refused() {
+    let v3 = SbpfVersion::V3;
+    let base = program(v3, vec![insn::exit()]).layout;
+    let layout = SbpfLayout { input_len: 24, ..base };
+    let longer = SbpfLayout {
+        stack_len: layout.stack_len + 8,
+        heap_len: layout.heap_len + 8,
+        input_len: layout.input_len + 8,
+        ..layout
+    };
+    for end in [
+        SBPF_MM_STACK_START + layout.stack_len,
+        SBPF_MM_HEAP_START + layout.heap_len,
+        SBPF_MM_INPUT_START + layout.input_len,
+    ] {
+        let at = |word: u64| SbpfShardInput { layout, ..access(v3, end, word) };
+        for last in [
+            insn::ldxb(v3, 0, 2, -1),
+            insn::stxb(v3, 2, 0, -1),
+            insn::ldxdw(v3, 0, 2, -8),
+            insn::stxdw(v3, 2, 0, -8),
+        ] {
+            assert_eq!(exit_code(&at(last)), 0);
+            assert_eq!(book_outcome(&at(last), longer), SemOutcome::Ok, "{end:#x} {last:#x}");
+        }
+        for past in [
+            insn::ldxb(v3, 0, 2, 0),
+            insn::stxb(v3, 2, 0, 0),
+            insn::ldxdw(v3, 0, 2, -7),
+            insn::stxdw(v3, 2, 0, -7),
+        ] {
+            assert_refused(&at(past));
+            assert_eq!(book_outcome(&at(past), longer), SemOutcome::Trap, "{end:#x} {past:#x}");
+        }
+    }
+    let heap_end = SBPF_MM_HEAP_START + layout.heap_len;
+    prove_and_verify(&access(v3, heap_end, insn::stxdw(v3, 2, 2, -8)));
+}
+
+#[test]
+fn a_gapped_stack_maps_even_frames_only() {
+    let v0 = SbpfVersion::V0;
+    let at = |frame: u64, word: u64| {
+        let mut inp = access(v0, SBPF_MM_STACK_START + frame * SBPF_FRAME_SIZE, word);
+        inp.layout.gaps = true;
+        inp.layout.stack_len = 4 * SBPF_FRAME_SIZE;
+        inp
+    };
+    let flat = |inp: &SbpfShardInput| SbpfLayout {
+        gaps: false,
+        stack_len: 64 * SBPF_FRAME_SIZE,
+        ..inp.layout
+    };
+    // The first and last mapped words: physical frames 0..4 are virtual frames 0, 2, 4, 6.
+    for inp in [at(0, insn::stxdw(v0, 2, 2, 0)), at(7, insn::stxdw(v0, 2, 2, -8))] {
+        assert_eq!(exit_code(&inp), 0);
+        assert_eq!(book_outcome(&inp, flat(&inp)), SemOutcome::Ok);
+    }
+    for inp in [
+        at(1, insn::ldxb(v0, 0, 2, 0)),    // an odd frame
+        at(2, insn::ldxb(v0, 0, 2, -1)),   // its last byte
+        at(1, insn::stxdw(v0, 2, 2, -4)),  // across a frame's end
+        at(8, insn::ldxb(v0, 0, 2, 0)),    // past the last frame
+    ] {
+        assert_refused(&inp);
+        assert_eq!(book_outcome(&inp, flat(&inp)), SemOutcome::Trap);
+    }
+    prove_and_verify(&at(2, insn::stxdw(v0, 2, 2, 0)));
+}
+
+#[test]
+fn read_only_data_is_bound_to_the_program_digest() {
+    let v3 = SbpfVersion::V3;
+    let rodata: Vec<u8> = (0..21).map(|i| 0xA0 + i).collect();
+    let load = |off: u64, word: u64| SbpfShardInput { rodata: rodata.clone(), ..access(v3, off, word) };
+
+    let inp = load(20, insn::ldxb(v3, 0, 2, 0));
+    let (proof, trace, _) =
+        prove_sbpf_shard_zk(&inp, BinZkProfile::Everyday80, [0x72; 32]).expect("prove");
+    verify_sbpf_shard_zk(&proof.public_io, &proof, BinZkProfile::Everyday80).expect("verify");
+    assert_eq!(trace.exit_code, 0xB4);
+    assert_eq!(exit_code(&load(5, insn::ldxdw(v3, 0, 2, 0))), 0xACAB_AAA9_A8A7_A6A5);
+    assert_refused(&load(21, insn::ldxb(v3, 0, 2, 0)));
+    assert_refused(&load(14, insn::ldxdw(v3, 0, 2, 0)));
+
+    // A byte the program never reads still changes the digest, and the proof does not carry over.
+    let mut other = inp.clone();
+    other.rodata[3] ^= 1;
+    let digest = |i: &SbpfShardInput| {
+        compute_sbpf_prog_digest(i.version, &i.code_slots, i.entry_pc, &i.rodata, &i.layout)
+    };
+    assert_eq!(digest(&inp), proof.public_io.prog_digest);
+    assert_ne!(digest(&inp), digest(&other));
+    let mut swapped = proof.clone();
+    swapped.public_io.prog_digest = digest(&other);
+    assert!(
+        verify_sbpf_shard_zk(&swapped.public_io, &swapped, BinZkProfile::Everyday80).is_err()
+    );
+
+    // Read-only cells anywhere but behind the code are outside the hash chain (`ro_base`, word 5).
+    let honest = adversarial::arena_traced_under(&inp, inp.layout).expect("arena");
+    assert_eq!(adversarial::run_arena(honest.clone()), Ok(SemOutcome::Ok));
+    let mut moved = honest;
+    let ro = 2 * moved[5] as usize;
+    let copy = moved[ro..ro + 4].to_vec();
+    moved[5] = moved.len() as u64 / 2;
+    moved.extend(copy);
+    assert_eq!(adversarial::run_arena(moved), Ok(SemOutcome::Trap));
 }

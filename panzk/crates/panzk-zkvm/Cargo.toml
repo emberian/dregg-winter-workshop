@@ -24,6 +24,7 @@ required-features = ["full", "lean-native"]
 # Hardware & GPU benchmark CLI for full stateful sBPF v0..v3 execution ZK (`sbpf_zk_exec`).
 [[bin]]
 name = "sbpf-zk-bench"
+required-features = ["full"]
 
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
@@ -49,6 +50,10 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], 
 # for the receiver's own H.
 dsig-sidecar = { workspace = true, optional = true }
 blst = { version = "0.3.17", optional = true }
+# The receiver of a slot's shared fields (`solana_slot::rust_receive`): the CPU's SHA-256.
+sha2 = { workspace = true, optional = true }
+# The curve decision of the sBPF interpreter's program address derivations (`sbpf_zk_exec`).
+curve25519-dalek = { version = "4.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["custom"] }
@@ -89,6 +94,8 @@ full = [
     "dep:panzk-zktls",
     "dep:dsig-sidecar",
     "dep:blst",
+    "dep:sha2",
+    "dep:curve25519-dalek",
 ]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["full", "dep:qsag-cred"]

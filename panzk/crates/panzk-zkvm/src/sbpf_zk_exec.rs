@@ -60,6 +60,14 @@ use crate::simd_jit::{CompiledWordWitness, SimdJitError};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{fresh_zk_seed, ts12};
 
+mod syscalls;
+
+use syscalls::{GuestRam, Machine};
+pub use syscalls::{
+    SYSVAR_CLOCK_ID, SYSVAR_RENT_ID, SbpfSliceAccess, SbpfSysCfg, SbpfSyscall, number as syscall_number,
+    syscall_ram_ops,
+};
+
 /// Single-source Lean-emitted 8-region `sbpf_zk_exec.sembook` (`SVB7`).
 pub const SBPF_ZK_EXEC_SEMBOOK: &[u8] =
     include_bytes!("../artifacts/sbpf/sbpf_zk_exec.sembook");
@@ -83,6 +91,8 @@ pub const SBPF_MM_STACK_START: u64 = 0x0000_0002_0000_0000;
 pub const SBPF_MM_HEAP_START: u64 = 0x0000_0003_0000_0000;
 /// Guest virtual base of serialized Solana account / instruction input (`0x4_0000_0000`).
 pub const SBPF_MM_INPUT_START: u64 = 0x0000_0004_0000_0000;
+/// Bytes in one stack frame.
+pub const SBPF_FRAME_SIZE: u64 = 4096;
 
 const LIFTED_PROTOCOL_TAG: &[u8] = b"panzk-zkvm/sbpf-lifted-settlement/zk/v1";
 
@@ -176,7 +186,7 @@ impl SbpfVersion {
 
     #[inline]
     pub const fn explicit_sign_ext(self) -> bool {
-        matches!(self, Self::V2 | Self::V3)
+        matches!(self, Self::V2)
     }
 
     #[inline]
@@ -184,13 +194,94 @@ impl SbpfVersion {
         matches!(self, Self::V2)
     }
 
+    /// Whether the program moves its own frame pointer, so that a call leaves `r10` alone.
     #[inline]
-    pub const fn call_frame_bump(self) -> u64 {
-        match self {
-            Self::V0 => 8192,
-            Self::V1 | Self::V2 => 0,
-            Self::V3 => 4096,
+    pub const fn manual_stack_frame_bump(self) -> bool {
+        matches!(self, Self::V1 | Self::V2)
+    }
+}
+
+/// Where a run's text, read-only data, stack, heap and input lie in guest memory: the six layout
+/// words in arena cells `18..=20` (`PanZk.Zkvm.SbpfZkExec.sbpfCfgCell`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SbpfLayout {
+    /// Address `callx` counts 8-byte slots from.
+    pub text_vaddr: u64,
+    /// Address of the read-only data.
+    pub ro_vaddr: u64,
+    /// Whether every stack frame is followed by an unmapped frame.
+    pub gaps: bool,
+    /// Byte lengths of the stack, heap and input regions.
+    pub stack_len: u64,
+    pub heap_len: u64,
+    pub input_len: u64,
+}
+
+impl SbpfLayout {
+    /// 64 stack frames without gaps, a 32 KiB heap, text at `0x1_0000_0000`, and read-only data at
+    /// the same address in `v0..v2` and at `0` in `v3`.
+    pub const fn for_version(version: SbpfVersion, input_len: u64) -> Self {
+        Self {
+            text_vaddr: SBPF_MM_RODATA_START,
+            ro_vaddr: if matches!(version, SbpfVersion::V3) { 0 } else { SBPF_MM_RODATA_START },
+            gaps: false,
+            stack_len: 64 * SBPF_FRAME_SIZE,
+            heap_len: 32 * 1024,
+            input_len,
         }
+    }
+
+    /// The advance of `r10` on an internal call.
+    pub const fn call_frame_bump(&self, version: SbpfVersion) -> u64 {
+        if version.manual_stack_frame_bump() {
+            0
+        } else if self.gaps {
+            2 * SBPF_FRAME_SIZE
+        } else {
+            SBPF_FRAME_SIZE
+        }
+    }
+
+    /// The size bounds the entry region `R_0` puts on the layout.
+    fn check(&self, num_slots: usize, ro_len: usize) -> Result<(), SbpfZkError> {
+        let stack_cap = if self.gaps { 1u64 << 31 } else { 1 << 32 };
+        let ro_cap = 1u64 << 33;
+        if num_slots as u64 >= 1 << 32
+            || self.stack_len > stack_cap
+            || (self.gaps && !self.stack_len.is_multiple_of(SBPF_FRAME_SIZE))
+            || self.heap_len > 1 << 32
+            || self.input_len > 1 << 32
+            || self.ro_vaddr > ro_cap
+            || ro_len as u64 > ro_cap
+            || self.ro_vaddr + ro_len as u64 > ro_cap
+        {
+            return Err(SbpfZkError::InvalidBytecode("sBPF memory layout out of range"));
+        }
+        Ok(())
+    }
+
+    /// Whether the `width > 0` bytes at `vaddr` lie in the stack, the heap or the input
+    /// (`SbpfWordSem.ramOk`).
+    fn in_ram(&self, vaddr: u64, width: u64) -> bool {
+        let lo32 = vaddr & 0xFFFF_FFFF;
+        match vaddr >> 32 {
+            2 if self.gaps => {
+                lo32 < 2 * self.stack_len
+                    && lo32 & SBPF_FRAME_SIZE == 0
+                    && width <= SBPF_FRAME_SIZE - lo32 % SBPF_FRAME_SIZE
+            }
+            2 => lo32.saturating_add(width) <= self.stack_len,
+            3 => lo32.saturating_add(width) <= self.heap_len,
+            4 => lo32.saturating_add(width) <= self.input_len,
+            _ => false,
+        }
+    }
+
+    /// The offset into the read-only data of `width` bytes at `vaddr`, if they lie in it
+    /// (`SbpfWordSem.roOk`).
+    fn ro_offset(&self, vaddr: u64, width: u64, ro_len: usize) -> Option<usize> {
+        let off = vaddr.checked_sub(self.ro_vaddr)?;
+        (off.checked_add(width)? <= ro_len as u64).then_some(off as usize)
     }
 }
 
@@ -359,6 +450,8 @@ pub mod insn {
             SbpfVersion::V3 => sbpf_raw(0x8d, reg, 0, 0, 0),
         }
     }
+    /// Syscall by number (`0x85`, source field `0`).
+    pub const fn syscall(number: u32) -> u64 { sbpf_raw(0x85, 0, 0, 0, number as i32) }
     pub const fn exit() -> u64 { sbpf_raw(0x95, 0, 0, 0, 0) }
 }
 
@@ -386,7 +479,9 @@ pub struct SbpfShardInput {
     pub initial_regs: [u64; 10],
     /// Initial mutable 64-bit aligned RAM words (`addr & 7 == 0`, `addr >= SBPF_MM_STACK_START`).
     pub initial_ram: BTreeMap<u64, u64>,
-    /// Maximum instruction step budget (`cu_limit`).
+    pub layout: SbpfLayout,
+    pub sys: SbpfSysCfg,
+    /// Compute-unit limit.
     pub fuel_budget: u64,
 }
 
@@ -400,42 +495,69 @@ pub struct SbpfExecutionTrace {
     pub final_regs: [u64; 11],
     pub exit_code: u64,
     pub cu_used: u64,
+    /// Advice tape: one `(quotient, remainder)` entry per executed instruction, zero where unused.
     pub div_hints: Vec<[u64; 2]>,
+    /// Word accesses of loads and stores. A syscall's are in `syscalls`.
     pub ram_ops: Vec<SparseRamOp>,
+    pub syscalls: Vec<SbpfSyscall>,
+    /// The return data the run leaves.
+    pub return_data: Vec<u8>,
+    /// Every word touched by a load, a store or a syscall.
     pub slots: Vec<SparseBoundarySlot>,
     pub post_ram: BTreeMap<u64, u64>,
     pub pre_dict_digest: [u64; 4],
     pub post_dict_digest: [u64; 4],
 }
 
-/// Compute `prog_digest` matching `PanZk.Zkvm.SbpfZkExec` (`R_0` + `R_7`).
+/// The read-only data as little-endian 64-bit words, zero padded to a whole number of 2-word cells.
+fn rodata_words(rodata: &[u8]) -> Vec<u64> {
+    let mut words: Vec<u64> = rodata
+        .chunks(8)
+        .map(|chunk| {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(buf)
+        })
+        .collect();
+    if !words.len().is_multiple_of(2) {
+        words.push(0);
+    }
+    words
+}
+
+/// Compute `prog_digest` matching `PanZk.Zkvm.SbpfZkExec` (`R_0` + `R_7`): version, sizes, entry
+/// slot, the layout's addresses and `gaps`, then one hash chain over the code's cells and the
+/// read-only data's.
 pub fn compute_sbpf_prog_digest(
     version: SbpfVersion,
     code_slots: &[u64],
     entry_pc: usize,
-    rodata_len: usize,
+    rodata: &[u8],
+    layout: &SbpfLayout,
 ) -> [u64; 4] {
-    let mut h = ts12([
+    let seed = ts12([
         DOM_SBPF_PROG,
         version.as_u64(),
         code_slots.len() as u64,
         entry_pc as u64,
-        rodata_len as u64,
-        0,
-        0,
-        0,
+        rodata.len() as u64,
+        layout.text_vaddr,
+        layout.ro_vaddr,
+        layout.gaps as u64,
     ]);
-    let num_pairs = code_slots.len().div_ceil(2);
-    for idx in 0..num_pairs {
-        let cw0 = code_slots[2 * idx];
-        let cw1 = code_slots.get(2 * idx + 1).copied().unwrap_or(0);
-        h = ts12([h[0], h[1], h[2], h[3], cw0, cw1, idx as u64, 1]);
-    }
-    h
+    code_slots
+        .chunks(2)
+        .chain(rodata_words(rodata).chunks(2))
+        .enumerate()
+        .fold(seed, |h, (idx, cell)| {
+            let w1 = cell.get(1).copied().unwrap_or(0);
+            ts12([h[0], h[1], h[2], h[3], cell[0], w1, idx as u64, 1])
+        })
 }
 
-/// Compute `init_regs_digest` over `r1..r10` matching `PanZk.Zkvm.SbpfZkExec`.
-pub fn compute_sbpf_init_regs_digest(r1_10: &[u64; 10]) -> [u64; 4] {
+/// Compute `init_regs_digest` over `r1..r10` and the stack, heap and input lengths, matching
+/// `PanZk.Zkvm.SbpfZkExec`.
+pub fn compute_sbpf_init_regs_digest(r1_10: &[u64; 10], layout: &SbpfLayout) -> [u64; 4] {
     let h0 = ts12([
         DOM_SBPF_REGS,
         r1_10[0],
@@ -446,7 +568,11 @@ pub fn compute_sbpf_init_regs_digest(r1_10: &[u64; 10]) -> [u64; 4] {
         r1_10[5],
         r1_10[6],
     ]);
-    ts12([h0[0], h0[1], h0[2], h0[3], r1_10[7], r1_10[8], r1_10[9], 0])
+    let h1 = ts12([h0[0], h0[1], h0[2], h0[3], r1_10[7], r1_10[8], r1_10[9], 0]);
+    ts12([
+        h1[0], h1[1], h1[2], h1[3],
+        layout.stack_len, layout.heap_len, layout.input_len, 0,
+    ])
 }
 
 /// Compute `sbpfSettledRoot` matching `PanZk.Zkvm.SbpfZkExec.sbpfSettledRoot`.
@@ -541,8 +667,9 @@ fn eval_jcc32(hi4: u8, a: u64, b: u64) -> Result<bool, SbpfZkError> {
     })
 }
 
-/// Trace an `sBPF v0..v3` shard deterministically, recording all division/modulo magnitude hints
-/// and local mutable-RAM RMW operations (`0` global `(addr, timestamp)` sort).
+/// Trace an `sBPF v0..v3` shard deterministically (`PanZk.Zkvm.SbpfWordSem.run`), recording all
+/// division/modulo magnitude hints and local mutable-RAM RMW operations (`0` global
+/// `(addr, timestamp)` sort).
 pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, SbpfZkError> {
     if input.code_slots.is_empty() || input.entry_pc >= input.code_slots.len() {
         return Err(SbpfZkError::InvalidBytecode("empty sBPF bytecode or entry_pc out of bounds"));
@@ -550,20 +677,24 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
     if input.initial_ram.keys().any(|&a| (a & 7) != 0 || a < SBPF_MM_STACK_START) {
         return Err(SbpfZkError::ExecutionFault("initial_ram keys must be 8-byte aligned >= 0x2_0000_0000"));
     }
+    let layout = &input.layout;
+    layout.check(input.code_slots.len(), input.rodata.len())?;
 
     let ver = input.version;
     let mut regs = [0u64; 11];
     regs[1..11].copy_from_slice(&input.initial_regs);
     let mut pc = input.entry_pc;
     let mut frames: Vec<([u64; 5], usize)> = Vec::new();
-    let mut live_ram = input.initial_ram.clone();
-    let mut touched_pre: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut ram = GuestRam::new(input.initial_ram.clone());
+    let mut syscalls: Vec<SbpfSyscall> = Vec::new();
+    let mut return_data: Vec<u8> = Vec::new();
     let mut ram_ops: Vec<SparseRamOp> = Vec::new();
     let mut div_hints: Vec<[u64; 2]> = Vec::new();
-    let mut steps = 0u64;
+    // Compute units consumed; the advice tape is indexed by instructions executed (`div_hints.len()`).
+    let mut cu = 0u64;
 
     loop {
-        if steps >= input.fuel_budget {
+        if cu >= input.fuel_budget {
             return Err(SbpfZkError::ExecutionFault("out of compute fuel budget"));
         }
         if pc >= input.code_slots.len() {
@@ -587,12 +718,12 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
         let dst_val = regs[dst];
         let src_val = regs[src];
         let rhs = if is_reg { src_val } else { imm64s };
-        let mut step_hint = [0u64, 0u64];
-        steps += 1;
+        cu += 1;
+        div_hints.push([0, 0]);
+        let step_hint = div_hints.last_mut().expect("just pushed");
 
         // 1. EXIT (0x95):
         if opc == 0x95 {
-            div_hints.push(step_hint);
             if let Some((saved, ret_pc)) = frames.pop() {
                 regs[6..11].copy_from_slice(&saved);
                 pc = ret_pc;
@@ -612,7 +743,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 return Err(SbpfZkError::InvalidBytecode("invalid LDDW second slot"));
             }
             regs[dst] = (imm32u as u64) | (raw2 & 0xFFFF_FFFF_0000_0000);
-            div_hints.push(step_hint);
             pc += 2;
             continue;
         }
@@ -630,15 +760,59 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 if r_idx >= 10 {
                     return Err(SbpfZkError::InvalidBytecode("invalid CALLX register"));
                 }
-                regs[r_idx] as usize
+                let slot = regs[r_idx]
+                    .checked_sub(layout.text_vaddr)
+                    .ok_or(SbpfZkError::ExecutionFault("CALLX target below the text"))?
+                    >> 3;
+                slot as usize
             };
             if target_pc >= input.code_slots.len() || frames.len() + 1 >= 64 {
                 return Err(SbpfZkError::ExecutionFault("call target OOB or call depth >= 64"));
             }
             frames.push(([regs[6], regs[7], regs[8], regs[9], regs[10]], pc + 1));
-            regs[10] = regs[10].wrapping_add(ver.call_frame_bump());
-            div_hints.push(step_hint);
+            regs[10] = regs[10].wrapping_add(layout.call_frame_bump(ver));
             pc = target_pc;
+            continue;
+        }
+
+        // 3b. Syscall (0x85 with source field 0, or any but 1 before V3):
+        if opc == 0x85 && (src == 0 || ver != SbpfVersion::V3) {
+            let number = imm32u;
+            let args: [u64; 5] = regs[1..6].try_into().expect("five registers");
+            if matches!(
+                number,
+                syscall_number::MEMCPY
+                    | syscall_number::MEMMOVE
+                    | syscall_number::MEMSET
+                    | syscall_number::MEMCMP
+            ) {
+                *step_hint = [args[2] / 250, args[2] % 250];
+            }
+            let before = cu;
+            let mut machine = Machine {
+                layout,
+                cfg: &input.sys,
+                rodata: &input.rodata,
+                budget: input.fuel_budget,
+                args,
+                cu: &mut cu,
+                ram: &mut ram,
+                return_data: &mut return_data,
+                accesses: Vec::new(),
+            };
+            let r0 = machine.run(number)?;
+            let accesses = machine.accesses;
+            regs[0] = r0;
+            syscalls.push(SbpfSyscall {
+                insn: div_hints.len() - 1,
+                ram_ops_before: ram_ops.len(),
+                number,
+                args,
+                charge: cu - before,
+                r0,
+                accesses,
+            });
+            pc += 1;
             continue;
         }
 
@@ -685,24 +859,21 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
             let store_val = if is_stx { src_val } else { imm64s };
             let width_mask = if width_bytes == 8 { u64::MAX } else { (1u64 << (8 * width_bytes)) - 1 };
 
-            if vaddr >= SBPF_MM_STACK_START {
+            if matches!(vaddr >> 32, 2..=4) {
+                if !layout.in_ram(vaddr, width_bytes as u64) {
+                    return Err(SbpfZkError::ExecutionFault("access outside the stack, heap and input"));
+                }
                 let aligned = vaddr & !7;
                 let byte_off = (vaddr & 7) as usize;
                 let sh = 8 * byte_off;
                 let crosses = byte_off + width_bytes > 8;
                 let masked_store = store_val & width_mask;
 
-                let cur0 = if let Some(&v) = live_ram.get(&aligned) {
-                    touched_pre.entry(aligned).or_insert(v);
-                    v
-                } else {
-                    touched_pre.entry(aligned).or_insert(0);
-                    0
-                };
+                let cur0 = ram.read_word(aligned);
                 if is_store {
                     let lo_mask = width_mask << sh;
                     let new0 = (cur0 & !lo_mask) | ((masked_store << sh) & lo_mask);
-                    live_ram.insert(aligned, new0);
+                    ram.write_word(aligned, new0);
                     ram_ops.push(SparseRamOp::Write { addr: aligned, val: new0 });
                 } else {
                     ram_ops.push(SparseRamOp::Read { addr: aligned, val: cur0 });
@@ -712,17 +883,11 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 if crosses {
                     let aligned1 = aligned.wrapping_add(8);
                     let hi_sh = 64 - sh;
-                    cur1 = if let Some(&v) = live_ram.get(&aligned1) {
-                        touched_pre.entry(aligned1).or_insert(v);
-                        v
-                    } else {
-                        touched_pre.entry(aligned1).or_insert(0);
-                        0
-                    };
+                    cur1 = ram.read_word(aligned1);
                     if is_store {
                         let hi_mask = width_mask >> hi_sh;
                         let new1 = (cur1 & !hi_mask) | ((masked_store >> hi_sh) & hi_mask);
-                        live_ram.insert(aligned1, new1);
+                        ram.write_word(aligned1, new1);
                         ram_ops.push(SparseRamOp::Write { addr: aligned1, val: new1 });
                     } else {
                         ram_ops.push(SparseRamOp::Read { addr: aligned1, val: cur1 });
@@ -738,22 +903,13 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 if is_store {
                     return Err(SbpfZkError::ExecutionFault("store to read-only memory"));
                 }
-                let ro_vaddr = if vaddr >= SBPF_MM_RODATA_START {
-                    SBPF_MM_RODATA_START
-                } else if ver == SbpfVersion::V3 {
-                    0
-                } else {
-                    return Err(SbpfZkError::ExecutionFault("unmapped low read"));
-                };
-                let ro_off = (vaddr - ro_vaddr) as usize;
-                if ro_off.saturating_add(width_bytes) > input.rodata.len() {
-                    return Err(SbpfZkError::ExecutionFault("rodata out of bounds"));
-                }
+                let ro_off = layout
+                    .ro_offset(vaddr, width_bytes as u64, input.rodata.len())
+                    .ok_or(SbpfZkError::ExecutionFault("load outside mapped memory"))?;
                 let mut buf = [0u8; 8];
                 buf[..width_bytes].copy_from_slice(&input.rodata[ro_off..ro_off + width_bytes]);
                 regs[dst] = u64::from_le_bytes(buf);
             }
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -769,7 +925,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
             } else {
                 eval_jcc32(hi4, dst_val, rhs)?
             };
-            div_hints.push(step_hint);
             pc = if taken {
                 (pc as u64).wrapping_add(1).wrapping_add(off64s) as usize
             } else {
@@ -800,7 +955,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 (true, 64) => dst_val.swap_bytes(),
                 _ => return Err(SbpfZkError::InvalidBytecode("invalid endian immediate")),
             };
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -820,7 +974,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     if d == 0 {
                         return Err(SbpfZkError::ExecutionFault("DIV64/MOD64 by zero"));
                     }
-                    step_hint = [dst_val / d, dst_val % d];
+                    *step_hint = [dst_val / d, dst_val % d];
                     if hi4 == 0x5 { step_hint[0] } else { step_hint[1] }
                 }
                 0x4 | 0x6 => {
@@ -828,7 +982,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     if b32 == 0 {
                         return Err(SbpfZkError::ExecutionFault("DIV32/MOD32 by zero"));
                     }
-                    step_hint = [a32 / b32, a32 % b32];
+                    *step_hint = [a32 / b32, a32 % b32];
                     if hi4 == 0x4 { step_hint[0] } else { step_hint[1] }
                 }
                 0xd | 0xf => {
@@ -837,7 +991,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     }
                     let abs_a = (dst_val as i64).unsigned_abs();
                     let abs_b = (rhs as i64).unsigned_abs();
-                    step_hint = [abs_a / abs_b, abs_a % abs_b];
+                    *step_hint = [abs_a / abs_b, abs_a % abs_b];
                     if hi4 == 0xd {
                         ((dst_val as i64).wrapping_div(rhs as i64)) as u64
                     } else {
@@ -851,7 +1005,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     }
                     let abs_a = (a32 as i32).unsigned_abs() as u64;
                     let abs_b = (b32 as i32).unsigned_abs() as u64;
-                    step_hint = [abs_a / abs_b, abs_a % abs_b];
+                    *step_hint = [abs_a / abs_b, abs_a % abs_b];
                     if hi4 == 0xc {
                         ((a32 as i32).wrapping_div(b32 as i32) as u32) as u64
                     } else {
@@ -861,7 +1015,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 _ => return Err(SbpfZkError::InvalidBytecode("invalid V2 PQR opcode")),
             };
             regs[dst] = res;
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -869,7 +1022,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
         // 8. ALU64 (cls == 0x07) & ALU32 (cls == 0x04):
         if opc == 0xf7 && ver == SbpfVersion::V2 {
             regs[dst] = dst_val | ((imm32u as u64) << 32);
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -888,7 +1040,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     if rhs == 0 {
                         return Err(SbpfZkError::ExecutionFault("DIV64/MOD64 by zero"));
                     }
-                    step_hint = [dst_val / rhs, dst_val % rhs];
+                    *step_hint = [dst_val / rhs, dst_val % rhs];
                     if hi4 == 0x3 { step_hint[0] } else { step_hint[1] }
                 }
                 0x4 => dst_val | rhs,
@@ -902,7 +1054,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 _ => return Err(SbpfZkError::InvalidBytecode("invalid ALU64 opcode")),
             };
             regs[dst] = res;
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -926,7 +1077,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                     if b32 == 0 {
                         return Err(SbpfZkError::ExecutionFault("DIV32/MOD32 by zero"));
                     }
-                    step_hint = [(a32 / b32) as u64, (a32 % b32) as u64];
+                    *step_hint = [(a32 / b32) as u64, (a32 % b32) as u64];
                     if hi4 == 0x3 { step_hint[0] } else { step_hint[1] }
                 }
                 0x4 => (a32 | b32) as u64,
@@ -946,7 +1097,6 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 _ => return Err(SbpfZkError::InvalidBytecode("invalid ALU32 opcode")),
             };
             regs[dst] = res;
-            div_hints.push(step_hint);
             pc += 1;
             continue;
         }
@@ -954,9 +1104,10 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
         return Err(SbpfZkError::InvalidBytecode("unrecognized sBPF opcode"));
     }
 
-    let mut slots = Vec::with_capacity(touched_pre.len());
-    for (&addr, &pre_val) in &touched_pre {
-        let post_val = live_ram.get(&addr).copied().unwrap_or(0);
+    let GuestRam { words: post_ram, touched } = ram;
+    let mut slots = Vec::with_capacity(touched.len());
+    for (&addr, &pre_val) in &touched {
+        let post_val = post_ram.get(&addr).copied().unwrap_or(0);
         slots.push(SparseBoundarySlot { addr, pre_val, post_val });
     }
     let (pre_dict_digest, post_dict_digest) = if slots.is_empty() {
@@ -972,16 +1123,19 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
             input.version,
             &input.code_slots,
             input.entry_pc,
-            input.rodata.len(),
+            &input.rodata,
+            layout,
         ),
-        init_regs_digest: compute_sbpf_init_regs_digest(&input.initial_regs),
+        init_regs_digest: compute_sbpf_init_regs_digest(&input.initial_regs, layout),
         final_regs: regs,
         exit_code: regs[0],
-        cu_used: steps,
+        cu_used: cu,
         div_hints,
         ram_ops,
+        syscalls,
+        return_data,
         slots,
-        post_ram: live_ram,
+        post_ram,
         pre_dict_digest,
         post_dict_digest,
     })
@@ -1060,7 +1214,9 @@ pub fn build_shard_rmw_records(
     Ok((op_records, first_ops))
 }
 
-/// Public input/output statement of an `sBPF v0..v3` execution shard.
+/// Public input/output statement of an `sBPF v0..v3` execution shard. `prog_digest` covers the
+/// code, the read-only data, their addresses and `gaps`; `init_regs_digest` covers `r1..r10` and the
+/// stack, heap and input lengths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbpfPublicIo {
     pub shard_index: usize,
@@ -1157,8 +1313,8 @@ pub(crate) fn build_sbpf_shard_arena(
         &export_bus_port.commit,
     );
 
-    // Reserve header words `0..40` (`cells 0..20`).
-    let mut arena = vec![0u64; 40];
+    // Header words `0..42` (cells `0..=20`).
+    let mut arena = vec![0u64; 42];
 
     let code_base = pad_even_cell(&mut arena);
     for &slot in &input.code_slots {
@@ -1168,17 +1324,9 @@ pub(crate) fn build_sbpf_shard_arena(
         arena.push(0);
     }
 
-    let ro_base = pad_even_cell(&mut arena);
-    for chunk in input.rodata.chunks(8) {
-        let mut buf = [0u8; 8];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        arena.push(u64::from_le_bytes(buf));
-    }
-    if arena.len() % 4 != 0 {
-        while !arena.len().is_multiple_of(4) {
-            arena.push(0);
-        }
-    }
+    // The read-only data's cells follow the code's: `R_7` hashes both in one chain.
+    let ro_base = arena.len() / 2;
+    arena.extend(rodata_words(&input.rodata));
 
     let tape_base = pad_even_cell(&mut arena);
     for &[q, r] in &trace.div_hints {
@@ -1226,6 +1374,14 @@ pub(crate) fn build_sbpf_shard_arena(
     ]);
     arena[26..30].copy_from_slice(&export_salt);
     arena[30..36].copy_from_slice(&digest48_to_words(&export_bus_port.commit));
+    arena[36..42].copy_from_slice(&[
+        input.layout.text_vaddr,
+        input.layout.ro_vaddr,
+        input.layout.gaps as u64,
+        input.layout.stack_len,
+        input.layout.heap_len,
+        input.layout.input_len,
+    ]);
     arena.resize(arena.len() + 32, 0);
 
     let public_io = SbpfPublicIo {
@@ -1267,10 +1423,18 @@ pub fn execute_sbpf_shard_semvm(
     export_salt: [u64; 4],
 ) -> Result<(SbpfExecutionTrace, BuiltSbpfArena, SemExecution), SbpfZkError> {
     let trace = trace_sbpf_shard(input)?;
+    if !trace.syscalls.is_empty() {
+        return Err(SbpfZkError::InvalidBytecode("the execution book has no syscall regions"));
+    }
     let (op_records, first_ops) = build_shard_rmw_records(&trace.slots, &trace.ram_ops)?;
     let built = build_sbpf_shard_arena(input, &trace, &op_records, &first_ops, export_salt)?;
     let prog = pinned_sbpf_zk_exec_program()?;
-    let sem_fuel = (trace.cu_used * 6 + trace.slots.len() as u64 * 4 + input.code_slots.len() as u64 * 2 + 1024).max(1 << 16);
+    let sem_fuel = (trace.div_hints.len() as u64 * 6
+        + trace.slots.len() as u64 * 4
+        + input.code_slots.len() as u64 * 2
+        + input.rodata.len() as u64 / 8
+        + 1024)
+        .max(1 << 16);
     let exec = prog.execute(0, 0, 0, sem_fuel, [0; 4], built.arena.clone())?;
     if exec.statement.outcome != SemOutcome::Ok {
         return Err(SbpfZkError::CircuitTrapped(exec.statement.outcome));
@@ -2232,6 +2396,11 @@ pub fn build_spl_token_transfer_checked_workload(
         rodata: Vec::new(),
         initial_regs,
         initial_ram,
+        layout: SbpfLayout::for_version(
+            version,
+            (account_base + 0x30).saturating_sub(SBPF_MM_INPUT_START),
+        ),
+        sys: SbpfSysCfg::default(),
         fuel_budget: 256,
     }
 }
@@ -2463,6 +2632,11 @@ pub fn build_defi_amm_token2022_swap_workload(
         rodata: Vec::new(),
         initial_regs,
         initial_ram,
+        layout: SbpfLayout::for_version(
+            version,
+            (pool_and_user_base + 0x58).saturating_sub(SBPF_MM_INPUT_START),
+        ),
+        sys: SbpfSysCfg::default(),
         fuel_budget: ticks.saturating_mul(128) + 512,
     }
 }
@@ -2493,6 +2667,7 @@ pub fn build_sharded_defi_wave(
         // Isolate each transaction's stack frame (`OnlyL` / `OnlyR` disjoint dictionary keys),
         // while sharing the hot AMM pool + trader accounts across all shards (`BothLR` handoff cancellation!):
         inp.initial_regs[9] = SBPF_MM_STACK_START + 0x10_000 * ((s + 1) as u64);
+        inp.layout.stack_len = inp.layout.stack_len.max(0x10_000 * (num_shards as u64 + 1));
         if let Some(prev_post) = &running_ram {
             for (&addr, &val) in prev_post {
                 if addr >= shared_pool_base && addr <= shared_pool_base + 0x50 {
@@ -2514,6 +2689,32 @@ pub fn build_sharded_defi_wave(
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod adversarial {
     use super::*;
+
+    /// The arena of `input` whose witness was traced under `traced` instead of `input.layout`, with
+    /// the digests of `input` itself: what a prover can build for a run whose accesses only `traced`
+    /// maps.
+    pub fn arena_traced_under(
+        input: &SbpfShardInput,
+        traced: SbpfLayout,
+    ) -> Result<Vec<u64>, SbpfZkError> {
+        let mut trace = trace_sbpf_shard(&SbpfShardInput { layout: traced, ..input.clone() })?;
+        trace.prog_digest = compute_sbpf_prog_digest(
+            input.version,
+            &input.code_slots,
+            input.entry_pc,
+            &input.rodata,
+            &input.layout,
+        );
+        trace.init_regs_digest = compute_sbpf_init_regs_digest(&input.initial_regs, &input.layout);
+        let (op_records, first_ops) = build_shard_rmw_records(&trace.slots, &trace.ram_ops)?;
+        Ok(build_sbpf_shard_arena(input, &trace, &op_records, &first_ops, [0xAA; 4])?.arena)
+    }
+
+    /// The outcome of the execution book on `arena`.
+    pub fn run_arena(arena: Vec<u64>) -> Result<SemOutcome, SbpfZkError> {
+        let exec = pinned_sbpf_zk_exec_program()?.execute(0, 0, 0, 1 << 18, [0; 4], arena)?;
+        Ok(exec.statement.outcome)
+    }
 
     /// **Attack 3 Helper (Stale RAM Read-Over-Write Arena Forgery)**:
     /// Constructs a raw `sbpf_zk_exec.sembook` arena where a `LDXDW` following a `STXDW` debit is
@@ -2539,8 +2740,6 @@ pub mod adversarial {
             op_records[0][3] ^= 1;
         }
         let built = build_sbpf_shard_arena(input, &trace, &op_records, &first_ops, [0xAA; 4])?;
-        let prog = pinned_sbpf_zk_exec_program()?;
-        let exec = prog.execute(0, 0, 0, 1 << 18, [0; 4], built.arena)?;
-        Ok(exec.statement.outcome)
+        run_arena(built.arena)
     }
 }
