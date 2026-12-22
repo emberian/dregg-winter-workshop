@@ -43,6 +43,13 @@ pub trait WordChannel {
     #[cfg(feature = "std")]
     fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64;
 
+    /// How a protocol expands a 32-byte seed drawn from this channel into public randomness (a
+    /// projection matrix sampled after a message). The channel decides, so a protocol run on a
+    /// transcript an EVM verifier replays also expands its seeds with the EVM's `KECCAK256`.
+    fn seed_expansion(&self) -> SeedExpansion {
+        SeedExpansion::TurboShake
+    }
+
     /// Four drawn words as 32 little-endian bytes (a seed or a salt).
     fn challenge_bytes32(&mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -76,6 +83,25 @@ pub trait WordChannel {
     {
         C::from_channel(self)
     }
+}
+
+/// The stream a 32-byte seed drawn from a [`WordChannel`] expands into
+/// ([`WordChannel::seed_expansion`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedExpansion {
+    /// [`crate::rng::XofRng`]: counter-mode TurboSHAKE256 over `Keccak-p[1600, 12]`.
+    TurboShake,
+    /// Block `i` is `keccak256(seed || i)`, `i` a 32-byte big-endian word ([`keccak256_block`]):
+    /// one `KECCAK256` of 64 bytes per 32 bytes of stream on the EVM.
+    Keccak256,
+}
+
+/// `keccak256(seed || index)` with `index` a 32-byte big-endian word.
+pub fn keccak256_block(seed: &[u8; 32], index: u64) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(seed);
+    buf[56..].copy_from_slice(&index.to_be_bytes());
+    crate::keccak::keccak256(&buf)
 }
 
 #[derive(Clone)]

@@ -26,7 +26,7 @@ use dsig_field::fp::{Fp, reduce122};
 use dsig_field::par;
 use dsig_field::poly::eq_table;
 use dsig_field::rng::XofRng;
-use dsig_field::transcript::WordChannel;
+use dsig_field::transcript::{SeedExpansion, WordChannel, keccak256_block};
 
 use crate::ring71::centered_fp;
 
@@ -269,6 +269,29 @@ fn sample_ternary_word(rng: &mut XofRng) -> (u64, u64) {
     (r0, r0 & r1)
 }
 
+/// Column `k` of the core `(chain, layer)` under [`SeedExpansion::Keccak256`]: one half of
+/// `keccak256(proj_seed || (chain << 40 | layer << 32 | k >> 1))` read big-endian, the high half for
+/// even `k`. Row `u` takes bits `2u` (nonzero) and `2u + 1` (negative when nonzero), so every entry
+/// is `-1, 0, +1` with probabilities `(1/4, 1/2, 1/4)` as under [`sample_ternary_word`], and an EVM
+/// verifier reads the `<= 43` rows of a column as the bytes of one word.
+#[inline]
+pub fn keccak_column(proj_seed: &[u8; 32], chain: usize, layer: usize, k: usize) -> u128 {
+    let index = ((chain as u64) << 40) | ((layer as u64) << 32) | ((k as u64) >> 1);
+    let block = keccak256_block(proj_seed, index);
+    let half: [u8; 16] = if k % 2 == 0 { block[..16].try_into().unwrap() } else { block[16..].try_into().unwrap() };
+    u128::from_be_bytes(half)
+}
+
+/// The entry of row `u` in a [`keccak_column`].
+#[inline(always)]
+fn column_entry(col: u128, u: usize) -> i8 {
+    match (col >> (2 * u)) & 3 {
+        1 => 1,
+        3 => -1,
+        _ => 0,
+    }
+}
+
 /// Layer-1 ternary core for one chain: `c_1 = 43` rows of `d_1 / 64` packed `u64` `(nz, neg)` words.
 #[derive(Clone, Debug)]
 pub struct Layer1Core {
@@ -284,26 +307,46 @@ pub struct Layer1Core {
 }
 
 impl Layer1Core {
-    pub fn sample(proj_seed: &[u8; 32], chain: usize, d1: usize) -> Self {
+    pub fn sample(proj_seed: &[u8; 32], chain: usize, d1: usize, expansion: SeedExpansion) -> Self {
         debug_assert!(d1 >= 64 && d1.is_multiple_of(64));
         let d1_words = d1 / 64;
         let c1 = FASTBOOL_WIDTHS[0];
-        let mut rng = XofRng::from_seed(core_seed(proj_seed, chain, 0));
         let mut nz = vec![0u64; c1 * d1_words];
         let mut neg = vec![0u64; c1 * d1_words];
+        match expansion {
+            SeedExpansion::TurboShake => {
+                let mut rng = XofRng::from_seed(core_seed(proj_seed, chain, 0));
+                for u in 0..c1 {
+                    for w in 0..d1_words {
+                        let (m_nz, m_neg) = sample_ternary_word(&mut rng);
+                        nz[u * d1_words + w] = m_nz;
+                        neg[u * d1_words + w] = m_neg;
+                    }
+                }
+            }
+            SeedExpansion::Keccak256 => {
+                for a1 in 0..d1 {
+                    let col = keccak_column(proj_seed, chain, 0, a1);
+                    let (w, bit) = (a1 / 64, 1u64 << (a1 % 64));
+                    for u in 0..c1 {
+                        match column_entry(col, u) {
+                            1 => nz[u * d1_words + w] |= bit,
+                            -1 => {
+                                nz[u * d1_words + w] |= bit;
+                                neg[u * d1_words + w] |= bit;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         let mut neg_pop = [0i32; 43];
         let mut fits_i16 = true;
         for u in 0..c1 {
-            let mut np = 0u32;
-            let mut pp = 0u32;
-            let base = u * d1_words;
-            for w in 0..d1_words {
-                let (m_nz, m_neg) = sample_ternary_word(&mut rng);
-                nz[base + w] = m_nz;
-                neg[base + w] = m_neg;
-                np += m_neg.count_ones();
-                pp += (m_nz & !m_neg).count_ones();
-            }
+            let row = u * d1_words..(u + 1) * d1_words;
+            let np: u32 = neg[row.clone()].iter().map(|m| m.count_ones()).sum();
+            let pp: u32 = nz[row.clone()].iter().zip(&neg[row]).map(|(a, b)| (a & !b).count_ones()).sum();
             neg_pop[u] = np as i32;
             if np > i16::MAX as u32 || pp > i16::MAX as u32 {
                 fits_i16 = false;
@@ -432,10 +475,27 @@ pub struct UpperCore {
 }
 
 impl UpperCore {
-    pub fn sample(proj_seed: &[u8; 32], chain: usize, layer: usize, c_out: usize, c_in: usize, radix: usize) -> Self {
+    pub fn sample(
+        proj_seed: &[u8; 32],
+        chain: usize,
+        layer: usize,
+        c_out: usize,
+        c_in: usize,
+        radix: usize,
+        expansion: SeedExpansion,
+    ) -> Self {
         let fan_in = radix * c_in;
-        let mut rng = XofRng::from_seed(core_seed(proj_seed, chain, layer));
         let mut entries = vec![0i8; c_out * fan_in];
+        if expansion == SeedExpansion::Keccak256 {
+            for k in 0..fan_in {
+                let col = keccak_column(proj_seed, chain, layer, k);
+                for u in 0..c_out {
+                    entries[u * fan_in + k] = column_entry(col, u);
+                }
+            }
+            return Self { c_out, c_in, radix, fan_in, entries };
+        }
+        let mut rng = XofRng::from_seed(core_seed(proj_seed, chain, layer));
         let mut rem = 0usize;
         let mut cur_nz = 0u64;
         let mut cur_neg = 0u64;
@@ -503,9 +563,10 @@ pub struct FastBoolCores {
 }
 
 impl FastBoolCores {
-    pub fn sample(params: FastBoolParams, proj_seed: &[u8; 32]) -> Self {
+    /// The cores of `proj_seed`, expanded as the channel that drew it says ([`SeedExpansion`]).
+    pub fn sample(params: FastBoolParams, proj_seed: &[u8; 32], expansion: SeedExpansion) -> Self {
         let ds = params.radices();
-        let layer1 = core::array::from_fn(|j| Layer1Core::sample(proj_seed, j, ds[0]));
+        let layer1 = core::array::from_fn(|j| Layer1Core::sample(proj_seed, j, ds[0], expansion));
         let upper = core::array::from_fn(|j| {
             core::array::from_fn(|idx| {
                 let layer = idx + 1;
@@ -516,6 +577,7 @@ impl FastBoolCores {
                     FASTBOOL_WIDTHS[layer],
                     FASTBOOL_WIDTHS[layer - 1],
                     ds[layer],
+                    expansion,
                 )
             })
         });
@@ -683,7 +745,7 @@ pub fn forward_packed_bits<T: WordChannel + Clone>(
         let mut cand_tr = tr.clone();
         cand_tr.absorb_bytes(b"fastbool/retry", &[retry]);
         let proj_seed = cand_tr.challenge_bytes32();
-        let cores = FastBoolCores::sample(params, &proj_seed);
+        let cores = FastBoolCores::sample(params, &proj_seed, cand_tr.seed_expansion());
 
         let mut y_out = [0i32; FASTBOOL_OUT_LEN];
         let mut max_chain_sq = 0u128;
@@ -885,7 +947,7 @@ pub fn forward_fp_exact<T: WordChannel + Clone>(
         let mut cand_tr = tr.clone();
         cand_tr.absorb_bytes(b"fastbool/retry", &[retry]);
         let proj_seed = cand_tr.challenge_bytes32();
-        let cores = FastBoolCores::sample(params, &proj_seed);
+        let cores = FastBoolCores::sample(params, &proj_seed, cand_tr.seed_expansion());
 
         let mut y_out = [0i32; FASTBOOL_OUT_LEN];
         let mut max_chain_sq = 0u128;
@@ -1236,7 +1298,7 @@ pub fn verifier_absorb_and_sample<T: WordChannel>(
     tr.absorb_bytes(b"fastbool/retry", &[proj.retry]);
     let proj_seed = tr.challenge_bytes32();
     proj.absorb_outputs(tr);
-    let cores = FastBoolCores::sample(params, &proj_seed);
+    let cores = FastBoolCores::sample(params, &proj_seed, tr.seed_expansion());
     let lambda = sample_fastbool_lambda(tr);
     Some((cores, lambda))
 }
@@ -1370,6 +1432,41 @@ mod tests {
         }
     }
 
+    /// A `Bit` opening on the EVM's `KeccakChannel` expands its cores with `KECCAK256`
+    /// ([`keccak_column`]) and verifies; the same seed under the other expansion gives other cores.
+    #[test]
+    fn keccak256_expansion_opens_and_follows_the_column_rule() {
+        use crate::commit::commit_bits_packed;
+        use crate::params::{ColumnKind, OuterLab71Params};
+        use crate::prover::prove_open;
+        use crate::verifier::verify_open;
+        use dsig_whir::evm::KeccakChannel;
+        let nv = 12;
+        let p = OuterLab71Params::setup_norm1(nv, [7; 32]).unwrap();
+        let mut rng = SplitMix64::new(77);
+        let words: Vec<u64> = (0..p.shape.num_rings()).map(|_| rng.next_u64()).collect();
+        let st = commit_bits_packed(&p, &words, [8; 32]);
+        let point: Vec<Ext5> = (0..nv).map(|_| rng.ext5()).collect();
+        let ch = || KeccakChannel::new(b"fastbool-test");
+        let (v, pf) = prove_open(&p, &st, &point, &mut ch()).unwrap();
+        verify_open(&p, &st.root, &point, v, ColumnKind::Bit, None, &pf, &mut ch()).unwrap();
+        let mut other = Transcript::new(b"fastbool-test");
+        assert!(verify_open(&p, &st.root, &point, v, ColumnKind::Bit, None, &pf, &mut other).is_err());
+
+        let params = FastBoolParams::for_num_vars(nv).unwrap();
+        let seed = [0x5au8; 32];
+        let k = FastBoolCores::sample(params, &seed, SeedExpansion::Keccak256);
+        for (u, a1) in [(0, 0), (5, 33), (42, 63)] {
+            assert_eq!(k.layer1[2].entry(u, a1), column_entry(keccak_column(&seed, 2, 0, a1), u));
+        }
+        let up = &k.upper[1][2];
+        for (u, col) in [(0, 0), (7, 81), (42, up.fan_in - 1)] {
+            assert_eq!(up.entries[u * up.fan_in + col], column_entry(keccak_column(&seed, 1, 3, col), u));
+        }
+        let t = FastBoolCores::sample(params, &seed, SeedExpansion::TurboShake);
+        assert_ne!(k.layer1[0].nz, t.layer1[0].nz);
+    }
+
     #[test]
     fn fastbool_rejects_high_norm_wraparound_and_exact_zero_check_catches_non_trit_two() {
         let m = 12usize;
@@ -1393,7 +1490,7 @@ mod tests {
         // `g(w)[0] = 6 != 0 (mod P)` -> `T · g(w) != 0` with probability `>= 1 - 2^-157.6`!
         let mut g_bad = vec![Fp::ZERO; n];
         g_bad[0] = Fp::new(2) * (Fp::new(4) - Fp::ONE); // 6
-        let cores = FastBoolCores::sample(params, &[0x33u8; 32]);
+        let cores = FastBoolCores::sample(params, &[0x33u8; 32], SeedExpansion::TurboShake);
         let y_g = cores.apply_fp(&g_bad);
         assert!(y_g.iter().any(|&v| v != Fp::ZERO), "5-layer ternary projection must reject non-ternary g(w) = [6, 0, ...]");
     }

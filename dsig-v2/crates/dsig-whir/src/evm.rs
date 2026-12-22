@@ -20,6 +20,10 @@
 //! Each step hashes the whole history through `h`, and the three input lengths keep the step kinds
 //! apart (an absorb hashes at least 64 bytes, a squeeze exactly 32).
 //!
+//! A protocol that expands a drawn seed into public randomness (`FastBool`'s ternary cores) asks the
+//! channel how ([`WordChannel::seed_expansion`]); this one answers
+//! [`SeedExpansion::Keccak256`], block `i` of seed `s` being `keccak256(s || i)`.
+//!
 //! # Calldata
 //!
 //! `statement || body`, every integer big-endian:
@@ -51,6 +55,7 @@
 //! mode's tag, [`WhirParams::descriptor_for`]) is the verifying key digest.
 
 use dsig_field::keccak::keccak256;
+use dsig_field::transcript::SeedExpansion;
 use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::merkle::{Digest32, Keccak256, ext5_be, fp_be};
@@ -143,6 +148,10 @@ impl WordChannel for KeccakChannel {
 
     fn draw_word(&mut self) -> u64 {
         self.next_word()
+    }
+
+    fn seed_expansion(&self) -> SeedExpansion {
+        SeedExpansion::Keccak256
     }
 
     fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
