@@ -17,8 +17,11 @@ def main (args : List String) : IO UInt32 := do
     | .ok code =>
       IO.FS.writeBinFile (outDir / s!"{name}.bin") code
       IO.println s!"{name}: {code.size} B runtime"
+    -- `--debug`: measurement builds that return the registers after stage `k` (`k = 8`: at the
+    -- final check, the values `dovetail_n<log_n>_debug.txt` lists).
     if args.contains "--debug" then
-      match (OuterLabDovetail.progFor p true).compile with
-      | .error e => throw (IO.userError s!"{name} debug: {e}")
-      | .ok code => IO.FS.writeBinFile (outDir / s!"OuterLabDovetailDebugN{p.numVars}.bin") code
+      for k in [1, 2, 3, 4, 5, 6, 7, 8] do
+        match (OuterLabDovetail.progFor p k).compile with
+        | .error e => throw (IO.userError s!"{name} stage {k}: {e}")
+        | .ok code => IO.FS.writeBinFile (outDir / s!"OuterLabDovetailStage{k}N{p.numVars}.bin") code
   return 0

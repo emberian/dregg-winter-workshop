@@ -718,10 +718,13 @@ def nibbleTables : EvmStmt :=
     sv vPTR (eAdd (c NL) (eShl (gv vQ) (c 10))),
     mstore (gv vPTR) (c 0), mstore (eAdd (gv vPTR) (c 32)) (c 0)] ++ (List.range 4).map bit))
 
-def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
+def fVerify (s : Shape) (dbg : Nat := 0) : EvmFn :=
   let formDesc : List UInt8 :=
     (s.chunks.flatMap le64) ++ le64 s.wordMax ++ le64 s.numWords
   let mRowsLog := Nat.log2 s.mRows
+  -- `dbg = k > 0` (a measurement build, never deployed): return the registers after stage `k`.
+  let stage (k : Nat) : EvmStmt :=
+    if dbg = k then whenDo (c 1) (seqList [c 0x1100, c 0x1800, .halt .returnOp]) else .skip
   { name := "_verify"
     body := seqList [
       -- `dovetail_lift::verify`: the balance, then `C'`
@@ -731,6 +734,7 @@ def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
       sv vGA (gv (vPAR0 + 2)), .callFn fnGfTab, sv vT (c 0x87), .callFn fnGfMulTab,
       sv vGA (eXor (gv vGC) (gv (vPAR0 + 1))), .callFn fnGfTab, sv vT (c 0x87), .callFn fnGfMulTab,
       require (eEq (eXor (gv vGC) (gv vPAR0)) (eAnd (cdLE256 (c s.oVh)) (c M128))) "Parity()",
+      stage 1,
       -- the transcript of the statement and the lift
       st TB (c chanH0), sv vUSED (c 4),
       absorbCd "dovetail/root" (c s.oRoot) (c s.rootBytes),
@@ -747,6 +751,7 @@ def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
       forUp vI (c 0) (c 128) (ops (pack85 (eAdd (c XPU) (eMul (gv vI) (c 160))) false ++
         [eAdd (c (XP85 + 32)) (eShl (gv vI) (c 6)), opMstore, eAdd (c XP85) (eShl (gv vI) (c 6)), opMstore])),
       nibbleTables,
+      stage 2,
       -- `v = C'(ξ) + ρ S`, `C'(ξ) = A0 + ξ^128 (A1 + ξ^128 A2)`
       liftBlock 0 128 0 T1, liftBlock 128 256 128 T2, liftBlock 256 liftCoeffs 256 T3,
       xMul (c T3) (c T3) (c XI128), xAdd (c T2) (c T2) (c T3),
@@ -771,6 +776,7 @@ def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
       st (TB + 64) (eShl (eAnd (gv vWT) (c mask64)) (c 192)),
       st (TB + 72) (eShl (eShr (gv vWT) (c 64)) (c 192)),
       absorbBuf "outerlab71/weight" (c 16),
+      stage 3,
       -- `FastBool`: retry and norms, then seed, outputs, `λ`
       require (eLt (eShr (eCalldataLoad (c s.oFb)) (c 248)) (c 4)) "FastBoolNormBound()",
       sv vNORM (c 0),
@@ -799,6 +805,7 @@ def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
         sv vT (eMload (eAdd (c YV) (eShl (gv vI) (c 5)))),
         limbs fun l => st (ACC + 32 * l) (eAdd (ld (ACC + 32 * l)) (eMul (xld (gv vU) l) (gv vT)))]),
       limbs fun l => st (LAMY + 32 * l) (eMod (ld (ACC + 32 * l)) (c P)),
+      stage 4,
       -- opening terms and the sumcheck
       drawExt (c CSQ), drawExt (c CEV), drawExt (c CZE),
       xMulB (c CLAIM) (c CSQ) (gv vWT),
@@ -807,18 +814,21 @@ def fVerify (s : Shape) (dbg : Bool := false) : EvmFn :=
       sv vBAD (c 0),
       forUp vRI (c 0) (c s.n) (.callFn fnRound),
       require (eIsZero (gv vBAD)) "NonCanonical()",
+      stage 5,
       -- the final check
       forUp vI (c 0) (c s.h) (mstore (eAdd (c RHB) (eShl (gv vI) (c 5)))
         (eAnd (cdLE256 (eAdd (c s.oRh) (eShl (gv vI) (c 4)))) (c M128))),
       .callFn fnWeightAt,
+      stage 6,
       .callFn fnFastBool,
+      stage 7,
       loadExtLE (c SCF) (c s.oScf) (c (TB + 64)),
       require (eIsZero (gv vBAD)) "NonCanonical()",
       xAdd (c T1) (c CSQ) (c CZE), xMul (c T2) (c SCF) (c SCF), xMul (c T1) (c T1) (c T2),
       xMul (c T2) (c CEV) (c WZ), xAdd (c T2) (c T2) (c AUX), xSub (c T2) (c T2) (c CZE),
       xMul (c T2) (c T2) (c SCF), xAdd (c T1) (c T1) (c T2),
-      if dbg then whenDo (c 1) (seqList [c 0x1100, c 0x1800, .halt .returnOp])
-      else require (xEq (c T1) (c CLAIM)) "SumcheckFinalMismatch()",
+      stage 8,
+      require (xEq (c T1) (c CLAIM)) "SumcheckFinalMismatch()",
       absorbBuf "outerlab71/sc_final" (c 40),
       -- the row evaluations
       sv vPT (c (ZST + 160 * (6 + s.lCol))), sv vNK (c mRowsLog), sv vDT (c ROWE), .callFn fnEqTable,
@@ -845,7 +855,7 @@ def decodeArgs (s : Shape) : EvmStmt :=
     require (eLe (c (s.frontEnd - 68)) (gv vLEN)) "InvalidTerms()",
     require (eLe (eAdd (gv vLEN) (c 68)) eCalldataSize) "InvalidTerms()"]
 
-def progFor (p : Kat.Profile) (dbg : Bool := false) : EvmProg :=
+def progFor (p : Kat.Profile) (dbg : Nat := 0) : EvmProg :=
   let s := Shape.ofProfile p
   { fns := #[fExtMul, fDrawWord, fDrawFp, fDrawExt, fAbsorbBuf, fAbsorbCd, fLoadExtLE, fGfTab,
       fGfMulTab, fEqTable, fMleFold, fLutEval, fBuildLut, fUpper, fLayer1, fFastBool s, fLift s,
@@ -922,7 +932,7 @@ def columnModel (seed : List UInt8) (chain layer k : Nat) : Nat :=
 
 /-- **The emitted bytecode runs the program.** For every shape, the code `EvmProg.compile` returns
 and `(progFor p).eval` exit observationally equal under Jaune from every state with an empty stack. -/
-theorem progFor_refines (p : Kat.Profile) (dbg : Bool) (code : ByteArray)
+theorem progFor_refines (p : Kat.Profile) (dbg : Nat) (code : ByteArray)
     (hComp : (progFor p dbg).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :

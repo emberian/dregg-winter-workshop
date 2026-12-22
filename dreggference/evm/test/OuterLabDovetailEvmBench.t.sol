@@ -127,8 +127,9 @@ contract OuterLabDovetailEvmBench {
     }
 }
 
-/// @notice Debugging aid: the `--debug` emission of the n=16 verifier returns its `Ext5` registers
-///         at the final check instead of deciding it (compare `dovetail_n16_debug.txt`).
+/// @notice Measurement builds (`emit-outerlab-dovetail-evm <dir> --debug`): stage `k` returns the
+///         verifier's registers after its `k`-th part, so the gas of each part is a difference;
+///         stage 8 stops at the final check (compare `dovetail_n16_debug.txt`).
 contract OuterLabDovetailDebug {
     event log_string(string val);
 
@@ -146,7 +147,7 @@ contract OuterLabDovetailDebug {
 
     function test_debug_registers() public {
         address d = address(0xdeb0916);
-        vm.etch(d, vm.readFileBinary("artifacts/OuterLabDovetailDebugN16.bin"));
+        vm.etch(d, vm.readFileBinary("artifacts/OuterLabDovetailStage8N16.bin"));
         bytes memory data = vm.readFileBinary("test/fixtures/dovetail/dovetail_n16_ok.bin");
         (bool ok, bytes memory ret) = d.call(abi.encodeWithSignature("verifyDovetail(bytes)", data));
         require(ok, "debug run reverted");
@@ -171,5 +172,34 @@ contract OuterLabDovetailDebug {
             z = string.concat(z, " ", _hex(w));
         }
         emit log_string(z);
+    }
+
+    function test_stage_gas() public {
+        string[8] memory part = ["balance, lift decode, parity", "transcript, xi powers, nibble tables",
+            "C'(xi), header, weight", "FastBool norms, seed, y, lambda", "opening sumcheck",
+            "DovetailForm weight_at", "FastBool eval_weight_at", "final check inputs"];
+        for (uint256 n = 16; n <= 22; n += 2) {
+            bytes memory data = vm.readFileBinary(
+                string.concat("test/fixtures/dovetail/dovetail_n", vm.toString(n), "_ok.bin"));
+            bytes memory cd = abi.encodeWithSignature("verifyDovetail(bytes)", data);
+            uint256 prev;
+            for (uint256 k = 1; k <= 8; k++) {
+                address d = address(uint160(0xdeb1000 + 16 * n + k));
+                vm.etch(d, vm.readFileBinary(string.concat("artifacts/OuterLabDovetailStage", vm.toString(k), "N",
+                    vm.toString(n), ".bin")));
+                uint256 g0;
+                uint256 g1;
+                bool ok;
+                assembly {
+                    g0 := gas()
+                    ok := call(gas(), d, 0, add(cd, 32), mload(cd), 0, 0)
+                    g1 := gas()
+                }
+                require(ok, "stage reverted");
+                emit log_string(string.concat("n", vm.toString(n), " stage ", vm.toString(k), " ", part[k - 1], ": ",
+                    vm.toString(g0 - g1 - prev), " (cumulative ", vm.toString(g0 - g1), ")"));
+                prev = g0 - g1;
+            }
+        }
     }
 }
