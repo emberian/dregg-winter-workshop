@@ -92,9 +92,9 @@ inductive Cmd where
   | pay (to amt : Exp) (err : Nat)
   /-- `CALL` (value 0) or `STATICCALL` of `to` with a selector, ABI words and optionally a call-data
   range (shorter than `2^64` bytes) as the tail of a `bytes` argument; the reply words go to `out`. A
-  failed call or a short reply reverts with `err`. -/
+  failed call or a short reply reverts with the selector `err` and the words `ea`. -/
   | call (static : Bool) (to : Exp) (sel : Nat) (a : Args) (tail : Option (Exp × Exp))
-      (out : List (Fin 48)) (err : Nat)
+      (out : List (Fin 48)) (err : Nat) (ea : Args := .nil)
 
 /-- Go on when `c` is not zero, revert otherwise. -/
 def Cmd.require (c : Exp) (sel : Nat) (a : Args := .nil) : Cmd := .ite c .skip (.revert sel a)
@@ -154,7 +154,7 @@ def revertS (sel : Nat) (a : Args) : EvmStmt :=
     (.seq (pushNat (4 + 32 * a.size)) (.seq (pushNat 0xe00) (.halt .revertOp))))))
 
 /-- Go on when the top word is not zero, revert otherwise. -/
-def orRevert (err : Nat) : EvmStmt := .ifNz .skip (revertS err .nil)
+def orRevert (err : Nat) (ea : Args := .nil) : EvmStmt := .ifNz .skip (revertS err ea)
 
 def loadOut : Nat → List (Fin 48) → EvmStmt
   | _, [] => .skip
@@ -173,9 +173,9 @@ def inputS (sel n : Nat) (tail : Bool) : EvmStmt :=
 
 /-- After a call and `RETURNDATASIZE`: the reply's length and the status word are on top of three
 spent words. -/
-def afterCall (n err : Nat) (out : List (Fin 48)) : EvmStmt :=
-  .seq (.seq (pushNat (32 * n)) (.seq (opS 0x90) (.seq (opS 0x10) (opS 0x15)))) (.seq (orRevert err)
-    (.seq (orRevert err) (.seq (.seq (opS 0x50) (.seq (opS 0x50) (opS 0x50))) (loadOut 0xc00 out))))
+def afterCall (n err : Nat) (ea : Args) (out : List (Fin 48)) : EvmStmt :=
+  .seq (.seq (pushNat (32 * n)) (.seq (opS 0x90) (.seq (opS 0x10) (opS 0x15)))) (.seq (orRevert err ea)
+    (.seq (orRevert err ea) (.seq (.seq (opS 0x50) (.seq (opS 0x50) (opS 0x50))) (loadOut 0xc00 out))))
 
 def Cmd.comp : Cmd → EvmStmt
   | .skip => .skip
@@ -191,16 +191,16 @@ def Cmd.comp : Cmd → EvmStmt
       (.seq (pushNat (32 * d.size)) (.seq (pushNat 0xc00) (opS (UInt8.ofNat (0xa0 + t.size)))))))
   | .pay to amt err => .seq to.comp (.seq amt.comp (.seq (pushNat 0) (.seq
       (seqList [pushNat 0, pushNat 0xc00, opS 0x82, pushNat 0x1000, opS 0x85, opS 0x87])
-      (.seq (opS 0x5a) (.seq (.seq (opS 0xf1) (opS 0x3d)) (afterCall 0 err []))))))
-  | .call st to sel a tail out err =>
+      (.seq (opS 0x5a) (.seq (.seq (opS 0xf1) (opS 0x3d)) (afterCall 0 err .nil []))))))
+  | .call st to sel a tail out err ea =>
     .seq to.comp (.seq (pushNat 0) (.seq
       (match tail with
-        | some (o, l) => .seq l.comp (.seq (.seq (pushNat (2 ^ 64)) (.seq (opS 0x81) (opS 0x10))) (.seq (orRevert err) o.comp))
+        | some (o, l) => .seq l.comp (.seq (.seq (pushNat (2 ^ 64)) (.seq (opS 0x81) (opS 0x10))) (.seq (orRevert err ea) o.comp))
         | none => .skip)
       (.seq a.comp (.seq (inputS sel a.size tail.isSome) (.seq
         (seqList ([pushNat (32 * out.length), pushNat 0xc00, opS 0x82, pushNat 0x1000] ++
           if st then [opS 0x86] else [opS 0x85, opS 0x87]))
-        (.seq (opS 0x5a) (.seq (.seq (opS (if st then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err out))))))))
+        (.seq (opS 0x5a) (.seq (.seq (opS (if st then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err ea out))))))))
 
 /-! ## Meaning -/
 
@@ -295,7 +295,7 @@ def Cmd.ok : Cmd → Bool
   | .ret a => a.ok && decide (a.size ≤ 16)
   | .log t d => t.ok && d.ok && decide (t.size ≤ 4) && decide (d.size ≤ 16)
   | .pay a b _ => a.ok && b.ok
-  | .call _ to _ a tail out _ => to.ok && a.ok && decide (a.size ≤ 16) && decide (out.length ≤ 8) &&
+  | .call _ to _ a tail out _ ea => to.ok && a.ok && decide (a.size ≤ 16) && decide (out.length ≤ 8) && ea.ok && decide (ea.size ≤ 8) &&
       (match tail with | some (o, l) => o.ok && l.ok | none => true)
 
 /-- `ceil (n / 32) * 32`. -/
@@ -337,7 +337,7 @@ def wp (Z : List Nat → World → Prop) (Rv : Prop) : Cmd → (St → Prop) →
   | .ret a, _, σ => Z (a.ev ctx σ) σ.w
   | .log _ _, Q, σ => Q σ
   | .pay to amt _, Q, σ => Rv ∧ ∀ w', Ran ctx false σ.w w' (to.ev ctx σ) (amt.ev ctx σ) [] [] → Q { σ with w := w' }
-  | .call st to sel a tail out _, Q, σ => Rv ∧ ∀ w' outs, outs.length = out.length →
+  | .call st to sel a tail out _ _, Q, σ => Rv ∧ ∀ w' outs, outs.length = out.length →
       (match tail with
         | none => Ran ctx st σ.w w' (to.ev ctx σ) 0 (callInput sel (a.ev ctx σ) []) outs
         | some (o, l) => l.ev ctx σ < 2 ^ 64 ∧

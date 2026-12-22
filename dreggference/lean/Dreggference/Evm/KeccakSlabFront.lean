@@ -224,10 +224,8 @@ def srcBitCode : EvmStmt :=
   let b := eAnd dst (pushNat 31)
   let h := eAnd dst (pushNat 32)
   let set (ok src : EvmStmt) := seqList [sw fOk ok, sw fSrc src]
-  -- tags 0, 1, 2 and 5 take the closed forms in `fShiftBil`
+  -- tags 0, 1, 2, 3 and 5 take the closed forms in `fShiftBil`
   let byTag : List (Nat × EvmStmt) := [
-    (3, seqList [sw fOk (pushNat 1), sw fSrc (eAdd dst a),
-        whenDo (eGt (ld fSrc) (pushNat 63)) (sw fSrc (pushNat 63))]),
     (4, set (pushNat 1) (eAdd h (eAnd (eAdd b a) (pushNat 31)))),
     (6, set (eGe b a) (eSub (eAdd h b) a)),
     (7, set (eLt (eAdd b a) (pushNat 32)) (eAdd (eAdd h b) a))]
@@ -267,8 +265,8 @@ def fDp : EvmFn := {
 }
 
 /-- `fSB := sum_{dst, src = op.src_bit(dst)} eq(r_j, dst) eq(rho_j, src)` for the op `(fTag, fArg)`:
-closed forms for the identity, logical shifts and 64-bit rotations (`shift_bilinear_scratch`),
-the 64-term sum otherwise. -/
+closed forms for the identity, logical shifts, 64-bit rotations (`shift_bilinear_scratch`) and arithmetic shifts,
+the 64-term sum otherwise. An arithmetic right shift by `a` is the logical one, and bit 63 at the `a` top positions. -/
 def fShiftBil : EvmFn := {
   name := "_shift_bilinear"
   body :=
@@ -287,6 +285,13 @@ def fShiftBil : EvmFn := {
             (ifThenElse (eEq (ld fTag) (pushNat 5))
               (seqList [sw dpA (pushNat mRho), sw dpB (pushNat mROut), sw dpS (ld fArg), .callFn fnDp,
                 sw fSB (eXor (ld dpNC) (ld dpC))])
+              (ifThenElse (eEq (ld fTag) (pushNat 3))
+                (seqList [sw dpA (pushNat mRho), sw dpB (pushNat mROut), sw dpS (ld fArg), .callFn fnDp,
+                  sw fT0 (pushNat 0), sw fDst (eSub (pushNat 64) (ld fArg)),
+                  whileDo (eLt (ld fDst) (pushNat 64)) (seqList [
+                    sw fT0 (eXor (ld fT0) (ldI mEqRJ (ld fDst))), inc fDst]),
+                  emul fT0 (ld fT0) (eMload (pushNat (mEqRhoJ + 63 * 32))),
+                  sw fSB (eXor (ld dpNC) (ld fT0))])
               (seqList [
                 sw fSB (pushNat 0), sw fDst (pushNat 0),
                 whileDo (eLt (ld fDst) (pushNat 64)) (seqList [
@@ -294,7 +299,7 @@ def fShiftBil : EvmFn := {
                   whenDo (ld fOk) (seqList [
                     emul fT0 (ldI mEqRJ (ld fDst)) (ldI mEqRhoJ (ld fSrc)),
                     sw fSB (eXor (ld fSB) (ld fT0))]),
-                  inc fDst])]))))]
+                  inc fDst])])))))]
 }
 
 /-- Proof byte `i` (`0 ≤ i < 32`, absolute). -/
@@ -437,7 +442,7 @@ def fOuter : EvmFn := {
     emul fT0 (ld fT0) (eXor (ld fT1) (ld rVc)),
     emul fT1 (ld fOutLam) (ld hoZkGOut),
     needF (eEq (ld rClaim) (eXor (ld fT0) (ld fT1))) errOuter,
-    sw rEqDst (pushNat mEqRJ), sw rEqR (pushNat mROut), sw rEqN (pushNat 6), .callFn fnEqFill,
+    eqFill (pushNat mEqRJ) (pushNat mROut) (pushNat 6),
     emul fGamma2 (ld hoGamma) (ld hoGamma),
     emul fT0 (ld hoGamma) (ld rVb),
     emul fT1 (ld fGamma2) (ld rVc),
@@ -456,7 +461,7 @@ def fOuter : EvmFn := {
 def fConst : EvmFn := {
   name := "_outer_const"
   body := seqList ([
-    sw rEqDst (ld rEqRI), sw rEqR (pushNat (mROut + 6 * 32)), sw rEqN (ld hoRv), .callFn fnEqFill,
+    eqFill (ld rEqRI) (pushNat (mROut + 6 * 32)) (ld hoRv),
     sw fS0 (pushNat 0), sw fS1 (pushNat 0), sw fS2 (pushNat 0),
     sw rI (pushNat 0),
     whileDo (eLt (ld rI) (ld rRows)) (seqList ([
@@ -474,6 +479,12 @@ def fConst : EvmFn := {
     sw rWordT (eXor (ld rWordT) (ld fT0))])
 }
 
+/-- `prod_{k in [lo, hi)} (1 + v_k)` over the word array `arr` into `dst` (registers `rTi`). -/
+def prodOneMinus (dst arr : Nat) (lo hi : EvmStmt) : EvmStmt := seqList [
+  sw dst (pushNat 1), sw rTi lo,
+  whileDo (eLt (ld rTi) hi) (seqList [
+    emul dst (ld dst) (eXor (pushNat 1) (ldI arr (ld rTi))), inc rTi])]
+
 /-- `STEP_PUB_AND_INNER` + `STEP_INNER_EQ`: public-I/O target, the masked inner sumcheck, and the
 `eq(rho_j)`, `eq(rho_w)` tables. -/
 def fPubInner : EvmFn := {
@@ -482,7 +493,7 @@ def fPubInner : EvmFn := {
     fillChallenges mTauJPub (pushNat 6),
     .callFn fnTrChalNZ, sw fEtaPub (ld rCh),
     .callFn fnTrChalNZ,                                   -- eta_batch (one instance)
-    sw rEqDst (pushNat mEqRhoJ), sw rEqR (pushNat mTauJPub), sw rEqN (pushNat 6), .callFn fnEqFill,
+    eqFill (pushNat mEqRhoJ) (pushNat mTauJPub) (pushNat 6),
     sw fPubTarget (pushNat 0), sw fEtaPow (pushNat 1), sw rI (pushNat 0),
     whileDo (eLt (ld rI) (ld fNPub)) (seqList [
       sw fW (pLe 8 (eAdd (pushNat 48) (eMul (pushNat 10) (ld rI)))),
@@ -515,8 +526,12 @@ def fPubInner : EvmFn := {
     sw hoInnerClaim (ld rClaim),
     mcopy (pushNat hoRhoJ) (pushNat mRho) (pushNat (6 * 32)),
     mcopy (pushNat hoRhoW) (pushNat (mRho + 6 * 32)) (eShl (ld hoWv) (pushNat 5)),
-    sw rEqDst (pushNat mEqRhoJ), sw rEqR (pushNat mRho), sw rEqN (pushNat 6), .callFn fnEqFill,
-    sw rEqDst (ld rEqRW), sw rEqR (pushNat (mRho + 6 * 32)), sw rEqN (ld hoWv), .callFn fnEqFill]
+    eqFill (pushNat mEqRhoJ) (pushNat mRho) (pushNat 6),
+    -- only words below `num_words` are ever read: the variables above theirs are bound to zero in the first entry
+    sw fT1 (pushNat 0),
+    whileDo (eLt (eShl (pushNat 1) (ld fT1)) (ld fNumWords)) (inc fT1),
+    prodOneMinus rA2 (mRho + 6 * 32) (ld fT1) (ld hoWv),
+    eqFill (ld rEqRW) (pushNat (mRho + 6 * 32)) (ld fT1) (ld rA2)]
 }
 
 /-- Clear `n` words at the address held in register `base`. -/
@@ -546,25 +561,32 @@ def fWeights : EvmFn := {
         sw fHi (csrAt (eAdd (ld rS) (pushNat 1))),
         needF (eLe (ld fLo) (ld fHi)) errVk,
         needF (eLe (ld fHi) (ld rTerms)) errVk,
-        sw rTi (ld fLo),
-        whileDo (eLt (ld rTi) (ld fHi)) (seqList [
-          sw fW (cd (eAdd (ld rTermsB) (eMul (ld rTi) (pushNat 6)))),
-          sw fTag (eAnd (eShr (ld fW) (pushNat 216)) (pushNat 0xff)),
-          sw fArg (eAnd (eShr (ld fW) (pushNat 208)) (pushNat 0xff)),
-          sw fW (leOfTop 4 (ld fW)),
+        sw rTi (eAdd (ld rTermsB) (eMul (ld fLo) (pushNat 6))),
+        sw fDst (eAdd (ld rTermsB) (eMul (ld fHi) (pushNat 6))),
+        sw fSrc (eMul (ld fT2) (pushNat 512)),
+        whileDo (eLt (ld rTi) (ld fDst)) (seqList [
+          sw fSlot (cd (ld rTi)),
+          -- the word index is below `2^14`, so its two upper bytes are zero
+          needF (isZ (eAnd (eShr (ld fSlot) (pushNat 224)) (pushNat 0xffff))) errVk,
+          sw fW (eOr (eShr (ld fSlot) (pushNat 248)) (eAnd (eShr (ld fSlot) (pushNat 232)) (pushNat 0xff00))),
           needF (eLt (ld fW) (ld fNumWords)) errVk,
+          -- `tag << 8 | arg`; `fOk = 0` when the op maps every word to zero
+          sw fArg (eAnd (eShr (ld fSlot) (pushNat 208)) (pushNat 0xffff)),
+          sw fTag (eShr (ld fArg) (pushNat 8)),
+          sw fArg (eAnd (ld fArg) (pushNat 0xff)),
           needF (eLe (ld fTag) (pushNat 7)) errVk,
-          needF (eOr (ld fTag) (isZ (ld fArg))) errVk,
-          -- canonical amount (`bucket_amount`), fOk = 0 when the op maps every word to zero
           sw fOk (pushNat 1),
-          whenDo (eOr (eEq (ld fTag) (pushNat 1)) (eEq (ld fTag) (pushNat 2)))
-            (whenDo (eGt (ld fArg) (pushNat 63)) (sw fOk (pushNat 0))),
-          whenDo (eEq (ld fTag) (pushNat 3)) (whenDo (eGt (ld fArg) (pushNat 63)) (sw fArg (pushNat 63))),
-          whenDo (eEq (ld fTag) (pushNat 4)) (sw fArg (eAnd (ld fArg) (pushNat 31))),
-          whenDo (eEq (ld fTag) (pushNat 5)) (sw fArg (eAnd (ld fArg) (pushNat 63))),
-          whenDo (eGt (ld fTag) (pushNat 5)) (whenDo (eGt (ld fArg) (pushNat 31)) (sw fOk (pushNat 0))),
+          -- canonical amount (`bucket_amount`): nothing to do for tags 1, 2, 3 and 5 with an amount below 64
+          unlessDo (eAnd (eLt (ld fArg) (pushNat 64)) (eAnd (eShr (pushNat 0b101110) (ld fTag)) (pushNat 1))) (seqList [
+            needF (eOr (ld fTag) (isZ (ld fArg))) errVk,
+            whenDo (eOr (eEq (ld fTag) (pushNat 1)) (eEq (ld fTag) (pushNat 2)))
+              (whenDo (eGt (ld fArg) (pushNat 63)) (sw fOk (pushNat 0))),
+            whenDo (eEq (ld fTag) (pushNat 3)) (whenDo (eGt (ld fArg) (pushNat 63)) (sw fArg (pushNat 63))),
+            whenDo (eEq (ld fTag) (pushNat 4)) (sw fArg (eAnd (ld fArg) (pushNat 31))),
+            whenDo (eEq (ld fTag) (pushNat 5)) (sw fArg (eAnd (ld fArg) (pushNat 63))),
+            whenDo (eGt (ld fTag) (pushNat 5)) (whenDo (eGt (ld fArg) (pushNat 31)) (sw fOk (pushNat 0)))]),
           whenDo (ld fOk) (seqList [
-            sw fSlot (xorList [eMul (ld fT2) (pushNat 512), eShl (ld fTag) (pushNat 6), ld fArg]),
+            sw fSlot (xorList [ld fSrc, eShl (ld fTag) (pushNat 6), ld fArg]),
             sw fT0 (eAdd (ld fRT) (eShl (ld fSlot) (pushNat 5))),
             mstore (ld fT0) (eXor (eMload (ld fT0)) (eMload (eAdd (ld rEqRW) (eShl (ld fW) (pushNat 5))))),
             sw fT1 (eAdd (ld fSeen) (eShl (ld fSlot) (pushNat 5))),
@@ -572,7 +594,7 @@ def fWeights : EvmFn := {
               mstore (ld fT1) (eAdd (ld rI) (pushNat 1)),
               mstore (eAdd (ld fTouched) (eShl (ld fNT) (pushNat 5))) (ld fSlot),
               inc fNT])]),
-          inc rTi]),
+          sw rTi (eAdd (ld rTi) (pushNat 6))]),
         sw fPrev (ld fHi),
         inc rS, inc fT2]),
       -- bucket[slot] += eq(r_i, i) * row[slot]
@@ -610,12 +632,6 @@ def fFold : EvmFn := {
       inc rI]),
     emul fWData (ld rScale) (ld fAcc)]
 }
-
-/-- `prod_{k in [lo, hi)} (1 + v_k)` over the word array `arr` into `dst` (registers `rTi`). -/
-def prodOneMinus (dst arr : Nat) (lo hi : EvmStmt) : EvmStmt := seqList [
-  sw dst (pushNat 1), sw rTi lo,
-  whileDo (eLt (ld rTi) hi) (seqList [
-    emul dst (ld dst) (eXor (pushNat 1) (ldI arr (ld rTi))), inc rTi])]
 
 /-- `STEP_INNER_FINAL`: the inner sumcheck's last claim against the data, public and blinding
 weights and the ZK mask term. -/

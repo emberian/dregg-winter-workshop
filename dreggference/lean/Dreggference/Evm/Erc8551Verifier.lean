@@ -9,9 +9,11 @@ setting: the proof verifier, the three verifying keys, the model, the policy, th
 are constants of its code, so nothing an action was queued under can change (the gap the draft's
 discussion raises about mutable signer sets). A claim is established in one of three ways:
 
-* **`ValidityProof` (1)**: a proof of the circuit `claimVk` whose public words are the claim's digest, checked
-  by `verifyReceipt(claimVk, statement digest, envelope)` in the same call, or once by `settleProof` and
-  then read from storage;
+* **`ValidityProof` (1)**: a proof of the withdrawal screen `claimVk` (`PanZk.Zkvm.WithdrawalScreen`), a circuit with
+  the pinned model's weights as constants. The evidence opens the claim: the contract hashes the withdrawal, the
+  verdict and the context itself and compares with the digest, then asks for a proof whose public words are the
+  digest, that withdrawal and that verdict (`screenRoot`). It is checked in the same call, or once by `settleProof`
+  and then read from storage;
 * **`WrappedValidityProof` (2)**: membership in a batch of 1,024 claims whose root was settled by one proof of the
   circuit `batchVk` (a recursion, so the draft's class 2 and not 1);
 * **`Optimistic` (3)**: an assertion bonded in `$DREGG` that nobody refuted in `period` seconds.
@@ -46,6 +48,8 @@ structure Params where
   stepVk : Nat
   model : Nat
   policy : Nat
+  /-- The word of the circuit `claimVk` that holds the verdict. -/
+  verdictWord : Nat
   /-- Layers of the model: an assertion carries `layers + 1` commitments. -/
   layers : Nat
   token : Nat
@@ -55,6 +59,7 @@ structure Params where
   proofVerifier_lt : proofVerifier < 2 ^ 160
   token_lt : token < 2 ^ 160
   keys_lt : claimVk < 2 ^ 256 ∧ batchVk < 2 ^ 256 ∧ stepVk < 2 ^ 256 ∧ model < 2 ^ 256 ∧ policy < 2 ^ 256
+  verdictWord_lt : verdictWord < 2 ^ 16
   layers_lt : layers < 2 ^ 16
   layers_pos : 0 < layers
   bond_lt : bond < 2 ^ 128
@@ -72,6 +77,33 @@ def statement (d : Exp) : Exp :=
     .lit (0x0300 * 2 ^ 240) + shl (band d (.lit (2 ^ 64 - 1))) 176])
   .hash 34 (.ofList [.lit (0x0100 * 2 ^ 240) + shr inner 16, shl inner 240])
 
+/-! ## The statement of the screen
+
+Its public words are eleven pairs of a word index and eight bytes, lowest first: the digest (words `0 .. 3`), the
+last 24 bytes of the recipient's word (`4 .. 6`), the amount and the balance in units of `2^40` wei, the flag of a new
+recipient as all ones, and the verdict. The four words below are those 112 bytes. -/
+
+/-- A word index as the two bytes the statement has. -/
+def le16 (i : Nat) : Nat := i % 256 * 256 + i / 256
+
+/-- Bits `[40, 96)` of `x`, the lowest byte first, in eight bytes. -/
+def swapE (x : Exp) : Exp :=
+  ((List.range 7).map fun t => shl (field x (40 + 8 * t) 8) (8 * (7 - t))).foldl (· + ·) (.lit 0)
+
+def limbE (x : Exp) (k : Nat) : Exp := field x (64 * k) 64
+
+/-- The four words, for the digest `d` and the opened withdrawal. -/
+def screenWords (last : Nat) (d recipient amount balance isNew verdict : Exp) : List Exp := [
+  .lit (le16 11 * 2 ^ 240 + le16 0 * 2 ^ 224 + le16 1 * 2 ^ 144 + le16 2 * 2 ^ 64) + shl (limbE d 3) 160 + shl (limbE d 2) 80 + limbE d 1,
+  .lit (le16 3 * 2 ^ 240 + le16 4 * 2 ^ 160 + le16 5 * 2 ^ 80 + le16 6) + shl (limbE d 0) 176 + shl (limbE recipient 2) 96 +
+    shl (limbE recipient 1) 16,
+  .lit (le16 7 * 2 ^ 176 + le16 8 * 2 ^ 96 + le16 9 * 2 ^ 16) + shl (limbE recipient 0) 192 + shl (swapE amount) 112 +
+    shl (swapE balance) 32 + isNew * .lit (2 ^ 16 - 1),
+  .lit (le16 last * 2 ^ 192) + shl (isNew * .lit (2 ^ 48 - 1)) 208 + shl verdict 184]
+
+/-- The statement digest of `KeccakSlabFront` for one block of public words with the given hash. -/
+def rootE (inner : Exp) : Exp := .hash 34 (.ofList [.lit (0x0100 * 2 ^ 240) + shr inner 16, shl inner 240])
+
 def batchTag : Nat := 0x01
 def stepTag : Nat := 0x02
 def leafTag : Nat := 0x03
@@ -84,10 +116,34 @@ Keyed by `keccak (key ‖ map)`: `1` the class a digest was settled in, `2` the 
 
 def mapSlot (k : Exp) (m : Nat) : Exp := .hash 64 (.ofList [k, .lit m])
 
-/-- `verifyReceipt(vk, statement d, envelope)` on the pinned verifier returned `true`. -/
-def checkProof (p : Params) (vk : Nat) (d : Exp) (off len ok : Fin 48) : List Cmd := [
-  .call true (.lit p.proofVerifier) Sel.verifyReceipt (.ofList [.lit vk, statement d, 96, v len]) (some (v off, v len)) [ok] Err.ProofRejected,
+/-- `verifyReceipt(vk, root, envelope)` on the pinned verifier returned `true`. -/
+def checkRoot (p : Params) (vk : Nat) (root : Exp) (off len ok : Fin 48) : List Cmd := [
+  .call true (.lit p.proofVerifier) Sel.verifyReceipt (.ofList [.lit vk, root, 96, v len]) (some (v off, v len)) [ok] Err.ProofRejected,
   .require (eq (v ok) 1) Err.ProofRejected]
+
+/-- The same for a circuit whose public words are one digest. -/
+def checkProof (p : Params) (vk : Nat) (d : Exp) (off len ok : Fin 48) : List Cmd := checkRoot p vk (statement d) off len ok
+
+/-- A proof of the screen for the digest `v 1`. The evidence at `v 2`, `v 3` bytes long, is `abi (recipient, amount,
+balance, isNew, verdict, context)` and then the envelope: the words open the digest, as the gate computed it, and
+the envelope is a proof on them. -/
+def checkScreen (p : Params) : List Cmd := [
+  .require (le 192 (v 3)) Err.InvalidInput,
+  .set 20 (.cd (v 2)),
+  .set 21 (.cd (v 2 + 32)),
+  .set 22 (.cd (v 2 + 64)),
+  .set 23 (.cd (v 2 + 96)),
+  .set 24 (.cd (v 2 + 128)),
+  .require (lt (v 20) (.lit (2 ^ 160))) Err.InvalidInput,
+  .require (lt (v 21) (.lit (2 ^ 96))) Err.InvalidInput,
+  .require (lt (v 22) (.lit (2 ^ 96))) Err.InvalidInput,
+  .require (lt (v 23) 2) Err.InvalidInput,
+  .require (lt (v 24) 256) Err.InvalidInput,
+  .require (eq (v 1) (.hash 192 (.ofList [.lit claimTypehash, .lit p.model, .hash 128 (.ofList [v 20, v 21, v 22, v 23]),
+    .hash 1 (.ofList [shl (v 24) 248]), .lit p.policy, .cd (v 2 + 160)]))) Err.InvalidInput,
+  .set 25 (.hash 112 (.ofList (screenWords p.verdictWord (v 1) (v 20) (v 21) (v 22) (v 23) (v 24)))),
+  .set 26 (v 2 + 192),
+  .set 27 (v 3 - 192)] ++ checkRoot p p.claimVk (rootE (v 25)) 26 27 8
 
 /-- `v 1` the digest, `v 2, v 3` the evidence. -/
 def digestAndBytes (min : Nat) : List Cmd := [
@@ -107,14 +163,14 @@ section
 variable (p : Params)
 
 /-- The class of the digest `v 1` on the evidence `v 2, v 3`, in `v 4`; `0` when it is not established. With
-no evidence, what is settled; with 384 bytes, a batch root, an index and ten siblings; else a proof. -/
+no evidence, what is settled; with 384 bytes, a batch root, an index and ten siblings; else an opened claim and its proof. -/
 def classCmds : List Cmd := [
   .ite (v 3)
     (.ite (eq (v 3) 384)
       (.block ([.set 5 (.hash 64 (.ofList [.lit leafTag, v 1])), .set 6 (.cd (v 2 + 32))] ++
         (List.range 10).flatMap climb ++ [
         .ite (eq (v 5) (.cd (v 2))) (.set 4 (.sload (mapSlot (v 5) 2))) (.set 4 0)]))
-      (.block (checkProof p p.claimVk (v 1) 2 3 8 ++ [.set 4 1])))
+      (.block (checkScreen p ++ [.set 4 1])))
     (.block [
       .set 4 (.sload (mapSlot (v 1) 1)),
       .ite (v 4) .skip (.block [
@@ -130,8 +186,8 @@ def statusC : Cmd := .block (digestAndBytes 100 ++ classCmds p ++ [
   .ite (v 4) (.ret (.ofList [3, v 4, .bin .mul (eq (v 4) 3) (field (v 9) 160 64)]))
     (.ite (v 3) (.ret (.ofList [0, 0, 0])) (.ret (.ofList [shr (v 9) 224, 0, field (v 9) 160 64])))])
 
-/-- `settleProof(bytes32 claimDigest, bytes envelope)`: anyone; the claim can then be read with no evidence. -/
-def settleProofC : Cmd := .block (digestAndBytes 100 ++ checkProof p p.claimVk (v 1) 2 3 8 ++ [
+/-- `settleProof(bytes32 claimDigest, bytes evidence)`: anyone; the claim can then be read with no evidence. -/
+def settleProofC : Cmd := .block (digestAndBytes 100 ++ checkScreen p ++ [
   .sstore (mapSlot (v 1) 1) 1,
   .log (.ofList [.lit Ev.ClaimSettled, v 1, 1, v 1]) .nil,
   .stop])

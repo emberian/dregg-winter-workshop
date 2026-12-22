@@ -138,14 +138,14 @@ theorem revertS_sound (hR : HaltOk R) (hRev : ∀ o, IsRevertOrHalt o → R o) {
   refine hp hR (storeArgs_run _ st _ _ _ (by omega)) (hp hR (push_run _ _ _ (by omega)) (hp hR (push_run _ _ _ (by omega))
     (hoare_halt fun s _ => hRev _ (P3AirFinish.revert_any s))))
 
-theorem orRevert_sound (hR : HaltOk R) {err c : Nat} (hRev : c = 0 → ∀ o, IsRevertOrHalt o → R o) {w : World}
+theorem orRevert_sound (hR : HaltOk R) {err c : Nat} {ea : Args} (hea : ea.ok = true) (hes : ea.size ≤ 8) (hRev : c = 0 → ∀ o, IsRevertOrHalt o → R o) {w : World}
     {F : Nat → UInt8} (st : List Nat) :
-    EvmHoare fns ctx rank hidden (Line w F (c :: st)) (fun t => c ≠ 0 ∧ Line w F st t) R (orRevert err) := by
+    EvmHoare fns ctx rank hidden (Line w F (c :: st)) (fun t => c ≠ 0 ∧ Line w F st t) R (orRevert err ea) := by
   refine hoare_weaken (P := Branch (fun t => c ≠ 0 ∧ Line w F st t) (fun t => c = 0 ∧ Line w F st t))
     (fun s hs => branch_st (fun hc t ht => ⟨hc, ht⟩) (fun hc t ht => ⟨hc, ht⟩) hs) (fun _ h => h) (fun _ h => h)
     (hoare_if hR (fun s t ⟨hc, h⟩ k e => ⟨hc, line_stable w F st s t h k e⟩) (hoare_skip fun _ h => h) ?_)
   intro s ⟨hc, hs⟩
-  exact revertS_sound (a := .nil) hR (hRev hc) rfl (by decide) ⟨fun i => val F (32 * i.val), w⟩ st s
+  exact revertS_sound hR (hRev hc) hea hes ⟨fun i => val F (32 * i.val), w⟩ st s
     ⟨F, fun _ => rfl, hs⟩
 
 #assert_std_axioms Exp.sound Args.sound revertS_sound orRevert_sound

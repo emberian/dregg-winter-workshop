@@ -55,3 +55,11 @@ required-features = ["std"]
 [[example]]
 name = "evm_joinsplit_keccak256"
 required-features = ["std"]
+
+[[example]]
+name = "erc8551_screen"
+required-features = ["std"]
+
+[[example]]
+name = "evm_random_circuits"
+required-features = ["std"]

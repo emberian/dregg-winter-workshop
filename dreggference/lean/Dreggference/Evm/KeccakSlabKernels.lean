@@ -293,12 +293,12 @@ def fMleU64 : EvmFn := {
       sw rKt (eAdd (ld rKt) (pushNat 32))])]
 }
 
-/-- `eq` table: `mem[rEqDst + 32 x] := eq(r, x)` for `x < 2^rEqN`, `r` the words at
+/-- `eq` table: `mem[rEqDst + 32 x] := rEqOut * eq(r, x)` for `x < 2^rEqN`, `r` the words at
 `rEqR` (bit `k` of `x` binds `r[k]`, `fill_eq_table`). Uses `rKi`, `rKj`, `rKt`, `rKu`. -/
 def fEqFill : EvmFn := {
   name := "_eq_fill"
   body := seqList [
-    mstore (ld rEqDst) (pushNat 1),
+    mstore (ld rEqDst) (ld rEqOut),
     sw rKi (pushNat 0),
     whileDo (eLt (ld rKi) (ld rEqN)) (seqList [
       sw rEB (eMload (eAdd (ld rEqR) (eShl (ld rKi) (pushNat 5)))),
@@ -338,6 +338,10 @@ def kernelFns : Array EvmFn :=
 /-- `dst := a * b` (`Ext3`, polynomial basis). -/
 def emul (dst : Nat) (a b : EvmStmt) : EvmStmt :=
   seqList [sw rEA a, sw rEB b, .callFn fnExtMul, sw dst (ld rER)]
+
+/-- The table `start * eq(r, x)`, `x < 2^n`, at `dst`. -/
+def eqFill (dst r n : EvmStmt) (start : EvmStmt := pushNat 1) : EvmStmt :=
+  seqList [sw rEqOut start, sw rEqDst dst, sw rEqR r, sw rEqN n, .callFn fnEqFill]
 
 /-- Absorb `n` proof `Ext3` elements at the cursor under `tag` and advance the cursor. -/
 def absorbProofExts (tag n : Nat) : EvmStmt := seqList [

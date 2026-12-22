@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Erc8551Verifier
+import Dreggference.Evm.Erc8551Screen
 import Dreggference.Evm.Erc8551GateMain
 
 /-!
@@ -10,7 +10,8 @@ Of the compiled bytes of `verifier p`:
 * `verify_established`: an answer `(true, cls)` of `verifyInference` for the digest `d` has one of four grounds
   (`Established`), and `cls` is never `Unverified`;
 * `settled_by_proof`, `batch_by_proof`: what `settleProof` and `settleBatch` store, they stored after the pinned
-  proof verifier accepted a proof of the pinned circuit on that digest or root;
+  proof verifier accepted a proof of the pinned circuit: for a claim, on the public words of an opening of that digest
+  (`Screened`);
 * `refuted_by_step`: a finishing `refuteStep` was in the window, named a layer of the trace the assertion had
   committed to, gave a next commitment other than the asserted one, and carried a proof of the step circuit
   bound to the caller; it then paid a tenth of the bond to the caller and the rest to `burnAddress`.
@@ -38,8 +39,6 @@ def statementOf (d : Nat) : Nat :=
   let block := [4, 0, 0, 0] ++ b.take 8 ++ [1, 0] ++ (b.drop 8).take 8 ++ [2, 0] ++ (b.drop 16).take 8 ++ [3, 0] ++ b.drop 24
   block.length == 42 && statementOf d == keccakNat ([1, 0] ++ (Bytes.keccak block).toBytes)
 
-theorem keccak_lt (b : Bytes) : keccakNat b < 2 ^ 256 := U256.toNat_lt _
-
 /-- A slot of map `m`. -/
 def at_ (k m : Nat) : Nat := keccakNat (abi [k, m])
 
@@ -53,11 +52,17 @@ inductive Under (d : Nat) : Nat → Prop where
   | left {h : Nat} (s : Nat) : Under d h → Under d (node h s)
   | right {h : Nat} (s : Nat) : Under d h → Under d (node s h)
 
+/-- **A screened claim**: an opening of the digest `d`, as a claim of the pinned model and policy about a withdrawal, and
+an accepted proof of the screen circuit whose public words are `d`, that withdrawal and that verdict. -/
+def Screened (p : Params) (ctx : CallContext) (w : World) (d : Nat) : Prop :=
+  ∃ (o : Opening) (envelope : Bytes) (w' : World), o.Ok ∧ d = (o.claim p.model p.policy).digest ∧
+    Ran ctx true w w' p.proofVerifier 0 (callInput Sel.verifyReceipt
+      [p.claimVk, rootOf (blockBytes (publicPairs p.verdictWord d o)), 96, envelope.length] envelope) [1]
+
 /-- **The grounds of an answer** for the digest `d` in the world `w`. -/
 inductive Established (p : Params) (ctx : CallContext) (w : World) (d : Nat) : Nat → Prop where
-  /-- The pinned verifier accepted this evidence as a proof of the claim circuit on `d`, in this call. -/
-  | proof (evidence : Bytes) (w' : World) (accepted : Ran ctx true w w' p.proofVerifier 0
-      (callInput Sel.verifyReceipt [p.claimVk, statementOf d, 96, evidence.length] evidence) [1]) : Established p ctx w d 1
+  /-- The evidence opens `d` and the pinned verifier accepted its proof, in this call. -/
+  | proof (h : Screened p ctx w d) : Established p ctx w d 1
   /-- `d` was settled before. -/
   | settled (cls : Nat) (h : slot ctx w (at_ d 1) = cls) (h0 : cls ≠ 0) : Established p ctx w d cls
   /-- `d` is a leaf under a settled batch root. -/
@@ -99,13 +104,12 @@ theorem mapSlot_ev (e : Exp) (m : Nat) (σ : St) (hm : m < 2 ^ 256) : (mapSlot e
 
 /-! ## The proof check -/
 
-/-- `checkProof` goes on when the pinned verifier accepted the range as a proof of the circuit `vk` on `d`. -/
-theorem checkProof_wp {τ : St} {Q : St → Prop} {c : Cmd} {vk d : Nat} {i off len ok : Fin 48} (hvk : vk < 2 ^ 256) (hd : d < 2 ^ 256)
-    (ti : τ.v i = d)
-    (h : ∀ w', Ran ctx true τ.w w' p.proofVerifier 0 (callInput Sel.verifyReceipt [vk, statementOf d, 96, τ.v len]
+/-- `checkRoot` goes on when the pinned verifier accepted the range as a proof of the circuit `vk` on `root`. -/
+theorem checkRoot_wp {τ : St} {Q : St → Prop} {c : Cmd} {vk : Nat} {root : Exp} {off len ok : Fin 48} (hvk : vk < 2 ^ 256)
+    (h : ∀ w', Ran ctx true τ.w w' p.proofVerifier 0 (callInput Sel.verifyReceipt [vk, root.ev ctx τ, 96, τ.v len]
       (cdRange ctx (τ.v off) (τ.v len))) [1] → wp ctx Z True c Q (St.set { τ with w := w' } ok 1)) :
-    wp ctx Z True ((checkProof p vk (v i) off len ok).foldr .seq c) Q τ := by
-  simp only [checkProof, List.foldr]
+    wp ctx Z True ((checkRoot p vk root off len ok).foldr .seq c) Q τ := by
+  simp only [checkRoot, List.foldr]
   refine ⟨trivial, fun w' outs ho hr => ?_⟩
   obtain ⟨x, rfl⟩ : ∃ x, outs = [x] := List.length_eq_one_iff.mp ho
   simp only [St.sets]
@@ -116,8 +120,56 @@ theorem checkProof_wp {τ : St} {Q : St → Prop} {c : Cmd} {vk d : Nat} {i off 
   subst h1
   obtain ⟨-, hr⟩ := hr
   simp only [Args.ofList, Args.ev] at hr
-  rw [ev_lit, Nat.mod_eq_of_lt (Nat.lt_trans p.proofVerifier_lt (by decide)), ev_lit, Nat.mod_eq_of_lt hvk, statement_ev ti hd] at hr
+  rw [ev_lit, Nat.mod_eq_of_lt (Nat.lt_trans p.proofVerifier_lt (by decide)), ev_lit, Nat.mod_eq_of_lt hvk] at hr
   exact h w' hr
+
+/-- `checkProof` goes on when the pinned verifier accepted the range as a proof of the circuit `vk` on `d`. -/
+theorem checkProof_wp {τ : St} {Q : St → Prop} {c : Cmd} {vk d : Nat} {i off len ok : Fin 48} (hvk : vk < 2 ^ 256) (hd : d < 2 ^ 256)
+    (ti : τ.v i = d)
+    (h : ∀ w', Ran ctx true τ.w w' p.proofVerifier 0 (callInput Sel.verifyReceipt [vk, statementOf d, 96, τ.v len]
+      (cdRange ctx (τ.v off) (τ.v len))) [1] → wp ctx Z True c Q (St.set { τ with w := w' } ok 1)) :
+    wp ctx Z True ((checkProof p vk (v i) off len ok).foldr .seq c) Q τ :=
+  checkRoot_wp hvk fun w' hr => h w' (by rwa [statement_ev ti hd] at hr)
+
+theorem one_byte {n : Nat} (h : n < 256) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 = [UInt8.ofNat n] := by
+  have t : Bytes.toNat ([UInt8.ofNat n] ++ List.replicate 31 0) = n * 2 ^ 248 % 2 ^ 256 := by
+    rw [Dreggference.Evm.P3OrdinaryRun.toNat_append, show Bytes.toNat (List.replicate 31 0) = 0 by decide]
+    simp only [Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat', List.length_replicate]; omega
+  rw [← t]
+  simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  rw [word_toNat (by simp)]; rfl
+
+/-- **`checkScreen` goes on only with a screened claim.** -/
+theorem checkScreen_wp {τ : St} {Q : St → Prop} {c : Cmd} {d : Nat} (hd : d < 2 ^ 256) (t1 : τ.v 1 = d)
+    (h : ∀ τ' : St, τ'.v 1 = d → Screened p ctx τ.w d → wp ctx Z True c Q τ') :
+    wp ctx Z True ((checkScreen p).foldr .seq c) Q τ := by
+  unfold checkScreen
+  rw [List.foldr_append]
+  simp only [List.foldr]
+  refine wp_req (fun _ => trivial) fun _ => wp_set fun a _ => wp_set fun b _ => wp_set fun e _ => wp_set fun n _ => wp_set fun vd _ => ?_
+  refine wp_req (fun _ => trivial) fun r1 => wp_req (fun _ => trivial) fun r2 => wp_req (fun _ => trivial) fun r3 =>
+    wp_req (fun _ => trivial) fun r4 => wp_req (fun _ => trivial) fun r5 => wp_req (fun _ => trivial) fun r6 => ?_
+  hold r1; hold r2; hold r3; hold r4; hold r5
+  refine wp_set fun k hk => wp_set fun off _ => wp_set fun len _ => ?_
+  let o : Opening := ⟨a, b, e, n, vd, Bytes.toNat (cdRange ctx ((v 2 + 160 : Exp).ev ctx τ) 32)⟩
+  have ok : o.Ok := ⟨r1, r2, r3, r4, r5⟩
+  have hdig : d = (o.claim p.model p.policy).digest := by
+    have q := bit_ne.mp r6
+    rw [ev_hash] at q
+    simp only [Args.ofList, Args.ev] at q
+    rw [abi_take (by simp), ev_hash, ev_hash] at q
+    simp only [Args.ev] at q
+    rw [abi_take (by simp), ev_shl _ _ (by omega)] at q
+    simp only [ev_v, St.set_v, Fin.isValue, Fin.reduceEq, ite_true, ite_false, ev_lit] at q
+    rw [t1, one_byte r5, Nat.mod_eq_of_lt p.keys_lt.2.2.2.1, Nat.mod_eq_of_lt p.keys_lt.2.2.2.2] at q
+    exact q
+  have hk' : k = keccakNat (blockBytes (publicPairs p.verdictWord d o)) := by
+    rw [hk, ev_hash]
+    exact congrArg keccakNat (screenWords_bytes p.verdictWord_lt ok (by simpa [Exp.ev, v] using t1) hd rfl rfl rfl rfl rfl)
+  refine checkRoot_wp p.keys_lt.1 fun w' hr => h _ t1 ⟨o, cdRange ctx off len, w', ok, hdig, ?_⟩
+  rw [rootE_ev (e := v 25) (b := blockBytes (publicPairs p.verdictWord d o)) (by exact hk')] at hr
+  rw [cdRange_length]
+  exact hr
 
 /-! ## The front of every entry point -/
 
@@ -180,10 +232,8 @@ theorem class_wp {τ : St} {Q : St → Prop} {c : Cmd} {d : Nat} (t1 : τ.v 1 = 
       exact .batch _ (τ'.v 5) h5 e.symm h0
   · -- a proof
     show wp ctx Z True (Cmd.block _) _ _
-    rw [show checkProof p p.claimVk (v 1) 2 3 8 ++ [Cmd.set 4 1] = checkProof p p.claimVk (v 1) 2 3 8 ++ Cmd.set 4 1 :: [] from rfl, block_append]
-    refine checkProof_wp p.keys_lt.1 hd t1 fun w' hr => ?_
-    refine h _ 1 rfl fun _ => .proof (cdRange ctx (τ.v 2) (τ.v 3)) w' ?_
-    rw [cdRange_length]; exact hr
+    rw [show checkScreen p ++ [Cmd.set 4 1] = checkScreen p ++ Cmd.set 4 1 :: [] from rfl, block_append]
+    exact checkScreen_wp hd t1 fun τ' _ hr => h _ 1 rfl fun _ => .proof hr
   · simp only [Cmd.block]
     refine wp_set fun x hx => ⟨fun hn => ?_, fun hn => ?_⟩
     · refine h _ x rfl fun h0 => .settled x ?_ h0
@@ -220,21 +270,20 @@ theorem slot_after {w : World} {k x : Nat} (hx : x < 2 ^ 256) : slot ctx (write 
 
 theorem at_lt (k m : Nat) : at_ k m < 2 ^ 256 := keccak_lt _
 
-theorem settleProof_wp {σ : St} {Q : St → Prop} (hZ : ∀ evidence w1 w', Ran ctx true σ.w w1 p.proofVerifier 0
-      (callInput Sel.verifyReceipt [p.claimVk, statementOf (asked ctx), 96, evidence.length] evidence) [1] →
+theorem settleProof_wp {σ : St} {Q : St → Prop} (hZ : ∀ w', Screened p ctx σ.w (asked ctx) →
       slot ctx w' (at_ (asked ctx) 1) = 1 → Z [] w') : wp ctx Z True (settleProofC p) Q σ := by
   unfold settleProofC
-  rw [List.append_assoc, show ∀ r, checkProof p p.claimVk (v 1) 2 3 8 ++ r = _ :: (_ :: r) from fun _ => rfl, block_append]
+  rw [block_append, List.foldr_append]
   refine front_wp fun τ hw t1 => ?_
-  refine checkProof_wp (c := .block [.sstore (mapSlot (v 1) 1) 1, .log (.ofList [.lit Ev.ClaimSettled, v 1, 1, v 1]) .nil, .stop])
-    (i := 1) (off := 2) (len := 3) (ok := 8) p.keys_lt.1 asked_lt t1 fun w' hr => ?_
+  refine checkScreen_wp (c := .block [.sstore (mapSlot (v 1) 1) 1, .log (.ofList [.lit Ev.ClaimSettled, v 1, 1, v 1]) .nil, .stop])
+    asked_lt t1 fun τ' t1' hr => ?_
   refine wp_sstore fun k x hk hx => ?_
   rw [hw] at hr
-  refine hZ (cdRange ctx (τ.v 2) (τ.v 3)) w' _ (by rw [cdRange_length]; exact hr) ?_
+  refine hZ _ hr ?_
   rw [mapSlot_ev _ _ _ (by omega)] at hk
-  have hk : k = at_ (asked ctx) 1 := by rw [hk, ← t1]; rfl
+  have hk : k = at_ (asked ctx) 1 := by rw [hk, ← t1']; rfl
   have hx : x = 1 := hx
-  show slot ctx (write ctx w' k x) _ = 1
+  show slot ctx (write ctx τ'.w k x) _ = 1
   rw [hk, hx]; exact slot_after (by decide)
 
 theorem settleBatch_wp {σ : St} {Q : St → Prop} (hZ : ∀ evidence w1 w', Ran ctx true σ.w w1 p.proofVerifier 0
@@ -406,14 +455,11 @@ theorem verify_established {s t : Frame.State} {o : Bytes} (r : Runs p ctx s) (h
   · exact .inl ho
   · exact .inr ⟨cls, ho, h1, h2⟩
 
-/-- `settleProof(d, evidence)` stores class 1 for `d` only after the pinned verifier accepted the evidence. -/
+/-- `settleProof(d, evidence)` stores class 1 for `d` only for a screened claim (`Screened`). -/
 theorem settled_by_proof {s t : Frame.State} {o : Bytes} (r : Runs p ctx s) (hs : selector ctx = Sel.settleProof)
-    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : slot ctx t.world (at_ (asked ctx) 1) = 1 ∧
-    ∃ evidence w1, Ran ctx true s.world w1 p.proofVerifier 0
-      (callInput Sel.verifyReceipt [p.claimVk, statementOf (asked ctx), 96, evidence.length] evidence) [1] := by
-  have g := run_at (Z := fun _ w' => slot ctx w' (at_ (asked ctx) 1) = 1 ∧ ∃ evidence w1, Ran ctx true s.world w1 p.proofVerifier 0
-      (callInput Sel.verifyReceipt [p.claimVk, statementOf (asked ctx), 96, evidence.length] evidence) [1]) r (by rw [hs]; rfl)
-    fun τ hτ => settleProof_wp (p := p) fun ev w1 w' h1 h2 => ⟨h2, ev, w1, hτ ▸ h1⟩
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : slot ctx t.world (at_ (asked ctx) 1) = 1 ∧ Screened p ctx s.world (asked ctx) := by
+  have g := run_at (Z := fun _ w' => slot ctx w' (at_ (asked ctx) 1) = 1 ∧ Screened p ctx s.world (asked ctx)) r (by rw [hs]; rfl)
+    fun τ hτ => settleProof_wp (p := p) fun w' h1 h2 => ⟨h2, hτ ▸ h1⟩
   rw [h] at g
   obtain ⟨l, -, -, hz⟩ := g; exact hz
 

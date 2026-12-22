@@ -82,7 +82,7 @@ theorem wp_dispatch_at {Q : St → Prop} {σ : St} {n : Nat} (hn : σ.v 0 = n) :
 def reads : Cmd → Bool
   | .skip | .stop | .set _ _ | .revert _ _ | .ret _ | .log _ _ => true
   | .seq a b | .ite _ a b => reads a && reads b
-  | .sstore _ _ | .pay _ _ _ | .call _ _ _ _ _ _ _ => false
+  | .sstore _ _ | .pay _ _ _ | .call _ _ _ _ _ _ _ _ => false
 
 theorem reads_wp {w : World} (hr : Rv) (hZ : ∀ l, Z l w) : ∀ (c : Cmd), reads c = true → ∀ (Q : St → Prop) (σ : St), σ.w = w →
     (∀ τ : St, τ.w = w → Q τ) → wp ctx Z Rv c Q σ

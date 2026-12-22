@@ -157,7 +157,7 @@ def verdictC : Cmd := .ite (eq (v 14) 1)
 `v 10, v 11`; `v 15, v 16` are the epoch's verifier word and mask, `v 12` the action's first word. -/
 def askC : Cmd := .block [
   .call true (field (v 15) 0 160) Sel.verifyInference (.ofList [v 9, 64, v 11]) (some (v 10, v 11)) [17, 18]
-    Err.InvalidInferenceVerification,
+    Err.InvalidInferenceVerification (.ofList [v 9]),
   .require (eq (v 17) 1) Err.InvalidInferenceVerification (.ofList [v 9]),
   .require (v 18) Err.DisallowedAssuranceClass (.ofList [v 18, v 16]),
   .require (band (.bin .shr (v 16) (v 18)) 1) Err.DisallowedAssuranceClass (.ofList [v 18, v 16]),
@@ -238,7 +238,7 @@ def proposeC : Cmd := .block [
   .require (lt (v 5) (.lit (2 ^ 32))) Err.InvalidInput,
   .require (lt now (.lit (2 ^ 63))) Err.InvalidInput,
   .set 6 (now + .lit p.delay),
-  .call true (v 1) Sel.supportedAssuranceClasses .nil none [7] Err.InvalidVerifierContract,
+  .call true (v 1) Sel.supportedAssuranceClasses .nil none [7] Err.InvalidVerifierContract (.ofList [v 1]),
   .require (.isz (band (v 7) 1)) Err.InvalidVerifierContract (.ofList [v 1]),
   .require (band (v 7) (v 2)) Err.InvalidVerifierContract (.ofList [v 1]),
   .sstore (cfgSlot (v 5) 0) (v 1 + shl (v 4) 160),

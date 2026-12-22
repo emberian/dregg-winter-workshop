@@ -114,24 +114,24 @@ theorem loadOut_run (cd : Bytes) (st : List Nat) : ∀ (is : List (Fin 48)) (a :
 
 /-- **From the call to the end of its statement.** -/
 theorem call_tail (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hRev : ∀ o, IsRevertOrHalt o → R o) (stc : Bool)
-    {σ : St} {F : Nat → UInt8} (hv : Vars F σ.v) (g to v : Nat) (input : Bytes) (out : List (Fin 48)) (err : Nat)
-    (z1 z2 z3 : Nat) (st : List Nat) (ho : out.length ≤ 8) (hin : rd F 0x1000 input.length = input)
+    {σ : St} {F : Nat → UInt8} (hv : Vars F σ.v) (g to v : Nat) (input : Bytes) (out : List (Fin 48)) (err : Nat) {ea : Args}
+    (hea : ea.ok = true) (hes : ea.size ≤ 8) (z1 z2 z3 : Nat) (st : List Nat) (ho : out.length ≤ 8) (hin : rd F 0x1000 input.length = input)
     {Q : St → Prop}
     (hQ : ∀ w' outs, outs.length = out.length → Ran ctx stc σ.w w' to v input outs → Q ({ σ with w := w' }.sets out outs)) :
     EvmHoare fns ctx rank hidden
       (Line σ.w F (g :: to :: ((if stc then [] else [v]) ++ 0x1000 :: input.length :: 0xc00 :: 32 * out.length :: z1 :: z2 :: z3 :: st)))
       (fun s => ∃ σ', Q σ' ∧ Rel σ' st s) R
-      (.seq (.seq (opS (if stc then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err out)) := by
+      (.seq (.seq (opS (if stc then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err ea out)) := by
   refine hoare_seq (line_msg hR hE stc g to v input.length out.length (z1 :: z2 :: z3 :: st)) ?_
   refine hoare_ex fun w' => hoare_ex fun bytes => hoare_ex fun f => hoare_ex fun r => ?_
   intro s ⟨_, hs, hran⟩
   have hvG : Vars (upd F 0xc00 bytes) σ.v := hv.upd (by omega) _
   refine (hp hR (F' := upd F 0xc00 bytes) (st' := (if (if r < 32 * out.length then 1 else 0) = 0 then 1 else 0) :: f :: z1 :: z2 :: z3 :: st) ?_
-    (hoare_seq (orRevert_sound hR (fun _ => hRev) _) ?_)) s hs
+    (hoare_seq (orRevert_sound hR hea hes (fun _ => hRev) _) ?_)) s hs
   · simp only [prun]
     rw [push_run _ _ _ (by omega), Option.bind_some, swap1, Option.bind_some]; rfl
   · intro s ⟨h1, hs⟩
-    refine (hoare_seq (orRevert_sound hR (fun _ => hRev) _) ?_) s hs
+    refine (hoare_seq (orRevert_sound hR hea hes (fun _ => hRev) _) ?_) s hs
     intro s ⟨h2, hs⟩
     have hlen : 32 * out.length ≤ r := by
       by_cases h : r < 32 * out.length
@@ -241,13 +241,13 @@ theorem Cmd.sound : ∀ (c : Cmd), c.ok = true → ∀ (Q : St → Prop) (σ : S
       (hoare_seq (P3OrdinaryFetch.line_gas good_halt _) (hoare_ex fun g => ?_)))
     · simp only [seqList, prun, push_run _ _ _ (show 0 < 2 ^ 256 by omega), push_run _ _ _ (show 0xc00 < 2 ^ 256 by omega),
         push_run _ _ _ (show 0x1000 < 2 ^ 256 by omega), Option.bind_some, dup3, dup6, dup8]
-    · exact call_tail good_halt good_err (good_rev h.1) false hv g _ _ [] [] err _ _ _ [] (by simp) rfl
+    · exact call_tail good_halt good_err (good_rev h.1) false hv g _ _ [] [] err rfl (by decide) _ _ _ [] (by simp) rfl
         (Q := Q) fun w' outs ho hr => by
           obtain rfl : outs = [] := List.length_eq_zero_iff.mp ho
           exact h.2 w' hr
-  | .call stc to sel a tail out err, hk, Q, σ, h => by
+  | .call stc to sel a tail out err ea, hk, Q, σ, h => by
     simp only [Cmd.ok, Bool.and_eq_true, decide_eq_true_eq] at hk
-    obtain ⟨⟨⟨⟨hto, ha⟩, has⟩, hout⟩, ht⟩ := hk
+    obtain ⟨⟨⟨⟨⟨⟨hto, ha⟩, has⟩, hout⟩, hea⟩, hes⟩, ht⟩ := hk
     have hl := Args.length_ev (ctx := ctx) σ a
     -- the window and the operands, from the size of the input down
     have fin : ∀ (input : Bytes) (F : Nat → UInt8), Vars F σ.v → rd F 0x1000 input.length = input →
@@ -255,7 +255,7 @@ theorem Cmd.sound : ∀ (c : Cmd), c.ok = true → ∀ (Q : St → Prop) (σ : S
         EvmHoare fns ctx rank hidden (Line σ.w F (input.length :: 0 :: to.ev ctx σ :: [])) (Rep Q []) (Good Z Rv)
           (.seq (seqList ([pushNat (32 * out.length), pushNat 0xc00, opS 0x82, pushNat 0x1000] ++
               if stc then [opS 0x86] else [opS 0x85, opS 0x87]))
-            (.seq (opS 0x5a) (.seq (.seq (opS (if stc then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err out)))) := by
+            (.seq (opS 0x5a) (.seq (.seq (opS (if stc then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err ea out)))) := by
       intro input F hv hin hQ
       refine hp good_halt (F' := F) (st' := to.ev ctx σ :: ((if stc then [] else [0]) ++
         0x1000 :: input.length :: 0xc00 :: 32 * out.length :: input.length :: 0 :: to.ev ctx σ :: [])) ?_
@@ -263,7 +263,7 @@ theorem Cmd.sound : ∀ (c : Cmd), c.ok = true → ∀ (Q : St → Prop) (σ : S
       · cases stc <;> simp only [List.cons_append, List.nil_append, ite_true, Bool.false_eq_true, ite_false, seqList, prun,
           push_run _ _ _ (show 32 * out.length < 2 ^ 256 by omega), push_run _ _ _ (show 0xc00 < 2 ^ 256 by omega),
           push_run _ _ _ (show 0x1000 < 2 ^ 256 by omega), Option.bind_some, dup3, dup6, dup7, dup8]
-      · exact call_tail good_halt good_err (good_rev h.1) stc hv g _ _ input out err _ _ _ [] hout hin hQ
+      · exact call_tail good_halt good_err (good_rev h.1) stc hv g _ _ input out err hea hes _ _ _ [] hout hin hQ
     refine hoare_seq (to.sound good_halt hto σ []) ?_
     refine hoare_seq (rel_run good_halt (st' := 0 :: to.ev ctx σ :: []) fun F hv => ⟨F, push_run _ _ _ (by omega), hv⟩) ?_
     cases tail with
@@ -280,7 +280,7 @@ theorem Cmd.sound : ∀ (c : Cmd), c.ok = true → ∀ (Q : St → Prop) (σ : S
       have ht : o.ok = true ∧ l.ok = true := by simpa using ht
       refine hoare_seq (hoare_seq (l.sound good_halt ht.2 σ _) (relOf fun F hv => hp good_halt (F' := F)
         (st' := (if l.ev ctx σ < 2 ^ 64 then 1 else 0) :: l.ev ctx σ :: 0 :: to.ev ctx σ :: []) ?_
-        (hoare_seq (orRevert_sound good_halt (fun _ => good_rev h.1) _) (hoare_weaken
+        (hoare_seq (orRevert_sound good_halt hea hes (fun _ => good_rev h.1) _) (hoare_weaken
           (P := fun s => l.ev ctx σ < 2 ^ 64 ∧ Rel σ (l.ev ctx σ :: 0 :: to.ev ctx σ :: []) s)
           (Q := fun s => l.ev ctx σ < 2 ^ 64 ∧ Rel σ (o.ev ctx σ :: l.ev ctx σ :: 0 :: to.ev ctx σ :: []) s)
           (fun s ⟨hc, hs⟩ => ⟨by by_cases q : l.ev ctx σ < 2 ^ 64; exact q; simp [q] at hc, F, hv, hs⟩) (fun _ h => h) (fun _ h => h)
