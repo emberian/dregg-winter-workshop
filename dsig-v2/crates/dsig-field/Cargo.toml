@@ -21,8 +21,9 @@ memstat = ["std"]
 # `DSIG_THREADS` threads (the host sets it). Off, every wasm32 build is single-threaded.
 wasm-threads = ["std"]
 
-# `par` pins its workers to physical cores (`sched_getaffinity` / `sched_setaffinity`).
-[target.'cfg(target_os = "linux")'.dependencies]
+# `par` pins its workers to physical cores (`sched_getaffinity` / `sched_setaffinity`) on Linux;
+# `arena` maps its blocks (`mmap`).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [lints]

@@ -1,18 +1,20 @@
 //! A global allocator for prover binaries that puts every large heap block on transparent huge
 //! pages: [`HugeAlloc`], installed by [`crate::huge_pages_allocator!`].
 //!
-//! Where transparent huge pages are in `madvise` mode (persvati, hbox), a fresh heap block is
+//! Where transparent huge pages are in `madvise` mode, a fresh heap block is
 //! backed by `4 KiB` pages unless it is advised `MADV_HUGEPAGE`, and the first touch of each page
-//! faults into the kernel, which zeroes and maps it. A proof touches gigabytes of fresh tables:
-//! measured on persvati (2^30-bit lane proof, 1 and 3 threads), 4 * 10^5 faults and 9 to 12% of
+//! faults into the kernel, which zeroes and maps it. A block given back to the system is faulted
+//! again by the next table, and a fragmented host has no huge page to give. A proof touches
+//! gigabytes of fresh tables: measured on a 2^30-bit lane proof (1 and 3 threads), 4 * 10^5 faults and 9 to 12% of
 //! the cycles in the kernel, and the faults of concurrent workers contend in the kernel, so the
 //! share grows with threads. [`crate::par::fill_vec`] and [`crate::arena`] already advise the
 //! buffers they make; tables made by `vec!`, `collect`, `to_vec` or `Vec::with_capacity` are not.
-//! This allocator advises every block of at least [`MIN_BYTES`]: it is allocated aligned to a
-//! huge page and advised whole, so its first touch faults once per `2 MiB`. Smaller blocks go to
-//! the system allocator unchanged. Measured on `fail_lanes` (65,536 lanes, 2^30 bits, persvati
-//! bench cores, two proofs): page faults 727,000 -> 249,000, proving time 6,025-6,061 ->
-//! 5,702-5,754 ms at 1 thread and 2,647-2,669 -> 2,481-2,560 ms at 3 threads, the proof unchanged.
+//! This allocator cuts every block of at least [`MIN_BYTES`] from the pool of [`crate::arena`]:
+//! aligned to a huge page, advised whole, and its pages kept resident for later tables, of
+//! whatever size. Smaller blocks go to the system allocator unchanged. The advice alone, before the
+//! pool, measured on `fail_lanes` (65,536 lanes, 2^30 bits, two proofs): page faults 727,000 ->
+//! 249,000, proving time 6,025-6,061 -> 5,702-5,754 ms at 1 thread and 2,647-2,669 -> 2,481-2,560 ms
+//! at 3 threads, the proof unchanged.
 //!
 //! `DSIG_HUGE_PAGES=0` turns the advice off (the blocks keep their alignment), for comparing a
 //! binary with and without it.
@@ -29,110 +31,80 @@ const HUGE: usize = 1 << 21;
 /// Blocks of at least this many bytes are aligned to a huge page and advised.
 pub const MIN_BYTES: usize = 2 * HUGE;
 
-/// The system allocator, with blocks of [`MIN_BYTES`] or more aligned to `2 MiB` and advised
-/// `MADV_HUGEPAGE` on Linux.
+/// The system allocator, with blocks of [`MIN_BYTES`] or more from the arena's pool on Linux.
 pub struct HugeAlloc;
 
-/// The layout a block of `l` takes: `l` below [`MIN_BYTES`], else aligned to a huge page.
+/// The pool block a heap block of `l` takes, if it takes one.
 #[inline]
-fn block(l: Layout) -> Layout {
-    if cfg!(target_os = "linux") && l.size() >= MIN_BYTES {
-        // `HUGE` is a power of two and `l.size()` already fits a valid layout's size bound at
-        // `l.align()`; rounding the alignment up keeps the size, which is below `isize::MAX`
-        // minus `HUGE` for any block the system allocator can give.
-        Layout::from_size_align(l.size(), l.align().max(HUGE)).unwrap_or(l)
-    } else {
-        l
+fn pooled(l: Layout) -> Option<usize> {
+    (cfg!(target_os = "linux") && l.size() >= MIN_BYTES && l.align() <= HUGE).then(|| crate::arena::capacity(l.size()))
+}
+
+/// Whether the environment variable `name` is anything but `0`. Read with `getenv`, which does not
+/// allocate: this runs inside the allocator.
+#[cfg(target_os = "linux")]
+fn on_unless_zero(name: &core::ffi::CStr) -> bool {
+    // SAFETY: a NUL-terminated name; the result is read before any call that could change the
+    // environment from this thread.
+    unsafe {
+        let v = libc::getenv(name.as_ptr());
+        v.is_null() || *v != b'0' as libc::c_char || *v.add(1) != 0
     }
 }
 
-/// Whether `DSIG_HUGE_PAGES` leaves the advice on (unset or anything but `0`), read once. The
-/// environment is read with `getenv`, which does not allocate: this runs inside the allocator.
+/// Whether `DSIG_HUGE_PAGES` leaves the advice on (unset or anything but `0`), read once.
 #[cfg(target_os = "linux")]
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static STATE: AtomicU8 = AtomicU8::new(0);
     match STATE.load(Relaxed) {
         1 => true,
         2 => false,
         _ => {
-            // SAFETY: a NUL-terminated name; the result is read before any call that could
-            // change the environment from this thread.
-            let off = unsafe {
-                let v = libc::getenv(c"DSIG_HUGE_PAGES".as_ptr());
-                !v.is_null() && *v == b'0' as libc::c_char && *v.add(1) == 0
-            };
-            STATE.store(if off { 2 } else { 1 }, Relaxed);
-            !off
+            let on = on_unless_zero(c"DSIG_HUGE_PAGES");
+            STATE.store(if on { 1 } else { 2 }, Relaxed);
+            on
         }
     }
 }
 
-#[inline]
-fn advise(p: *mut u8, l: Layout) {
-    #[cfg(target_os = "linux")]
-    if !p.is_null() && l.size() >= MIN_BYTES && enabled() {
-        let len = l.size().next_multiple_of(HUGE);
-        // SAFETY: `p` starts a block of at least `l.size()` bytes aligned to `HUGE`; the advice
-        // covers whole huge pages from it and changes how they are backed, not their contents
-        // (a range past the block's end that is not mapped makes the call fail, harmlessly).
-        unsafe { libc::madvise(p.cast(), len, libc::MADV_HUGEPAGE) };
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (p, l);
-}
-
-/// Advise the whole huge pages inside `size` bytes from `p` (an unaligned block).
-#[inline]
-fn advise_interior(p: *mut u8, size: usize) {
-    #[cfg(target_os = "linux")]
-    if !p.is_null() && enabled() {
-        let start = (p as usize).next_multiple_of(HUGE);
-        let end = (p as usize + size) & !(HUGE - 1);
-        if end > start {
-            // SAFETY: `start .. end` lies inside the block; the advice changes how its pages are
-            // backed, not their contents.
-            unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (p, size);
-}
-
-// SAFETY: every block comes from `System`, with the layout `block(l)` (or, zeroed, with `l`), and
-// is given back to `System` with `block(l)` (`block` depends only on `l`, which the caller passes
-// again); on Unix `System` frees both with `free`.
+// SAFETY: a layout decides by itself ([`pooled`]) whether its block is the system allocator's or
+// one of the pool's, whose size is a function of the layout; the caller passes the same layout
+// back. A pool block holds `capacity(l.size()) >= l.size()` bytes aligned to `HUGE >= l.align()`.
 unsafe impl GlobalAlloc for HugeAlloc {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let b = block(l);
-        // SAFETY: `b` has `l`'s nonzero size.
-        let p = unsafe { System.alloc(b) };
-        advise(p, b);
-        p
+        match pooled(l) {
+            // SAFETY: the caller's contract.
+            None => unsafe { System.alloc(l) },
+            Some(cap) => crate::arena::take_block(cap).map_or(core::ptr::null_mut(), |(b, _)| b.as_ptr()),
+        }
     }
 
-    /// A large zeroed block keeps the system allocator's own layout: `calloc` maps fresh zero
-    /// pages without writing them, where an aligned allocation would be zeroed by one pass on the
-    /// calling thread before the advice could apply. Its whole huge pages are advised; it is given
-    /// back through the same `free` as an aligned block (`System`'s `dealloc` on Unix frees any
-    /// alignment with `free`).
+    /// A block cut from the pool is zeroed here, by the caller: a pass over resident pages costs
+    /// less than dropping them and faulting them in again.
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        if block(l) == l {
-            // SAFETY: as in `alloc`.
+        let Some(cap) = pooled(l) else {
+            // SAFETY: the caller's contract.
             return unsafe { System.alloc_zeroed(l) };
+        };
+        let Some((block, fresh)) = crate::arena::take_block(cap) else { return core::ptr::null_mut() };
+        if !fresh {
+            // SAFETY: the block holds `l.size()` bytes and is this call's alone.
+            unsafe { core::ptr::write_bytes(block.as_ptr(), 0, l.size()) };
         }
-        // SAFETY: as in `alloc`.
-        let p = unsafe { System.alloc_zeroed(l) };
-        advise_interior(p, l.size());
-        p
+        block.as_ptr()
     }
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        // SAFETY: `p` came from `System` with `block(l)`.
-        unsafe { System.dealloc(p, block(l)) }
+        match pooled(l) {
+            // SAFETY: the caller's contract: `p` came from `System` with `l`.
+            None => unsafe { System.dealloc(p, l) },
+            // SAFETY: `p` is not null: it is a block of `take_block(cap)`.
+            Some(cap) => crate::arena::give_block(unsafe { core::ptr::NonNull::new_unchecked(p) }, cap),
+        }
     }
 
     #[inline]
@@ -140,21 +112,20 @@ unsafe impl GlobalAlloc for HugeAlloc {
         // SAFETY: the caller's contract for `realloc`: `new_size` is nonzero and fits a layout at
         // `l.align()`.
         let nl = unsafe { Layout::from_size_align_unchecked(new_size, l.align()) };
-        let (b, nb) = (block(l), block(nl));
-        if b == l && nb == nl {
-            // SAFETY: both layouts are the caller's: the system allocator's own resize.
-            return unsafe { System.realloc(p, l, new_size) };
-        }
-        // SAFETY: `nb` has a nonzero size; on success both blocks are live and distinct, and the
-        // old one came from `System` with `b`.
-        unsafe {
-            let q = System.alloc(nb);
-            if !q.is_null() {
-                core::ptr::copy_nonoverlapping(p, q, l.size().min(new_size));
-                System.dealloc(p, b);
-                advise(q, nb);
-            }
-            q
+        match (pooled(l), pooled(nl)) {
+            // SAFETY: both layouts are the system allocator's: its own resize.
+            (None, None) => unsafe { System.realloc(p, l, new_size) },
+            (Some(a), Some(b)) if a == b => p,
+            // SAFETY: on success both blocks are live and distinct, and `p` came from this
+            // allocator with `l`.
+            _ => unsafe {
+                let q = self.alloc(nl);
+                if !q.is_null() {
+                    core::ptr::copy_nonoverlapping(p, q, l.size().min(new_size));
+                    self.dealloc(p, l);
+                }
+                q
+            },
         }
     }
 }
@@ -209,9 +180,13 @@ mod tests {
         // SAFETY: as above.
         unsafe {
             let l = Layout::from_size_align(MIN_BYTES + 3, 64).unwrap();
-            let z = a.alloc_zeroed(l);
-            assert!((0..l.size()).step_by(4093).all(|i| *z.add(i) == 0));
-            a.dealloc(z, l);
+            // The second time the block is the pool's, with the first one's bytes in it.
+            for _ in 0..2 {
+                let z = a.alloc_zeroed(l);
+                assert!((0..l.size()).step_by(4093).all(|i| *z.add(i) == 0));
+                core::ptr::write_bytes(z, 0xA5, l.size());
+                a.dealloc(z, l);
+            }
         }
     }
 }

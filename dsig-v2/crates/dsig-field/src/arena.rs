@@ -2,12 +2,21 @@
 //! buffer of a size a prover used before comes back without new pages, and filled by the worker
 //! threads ([`crate::par`]) that use each range, never by one serial pass on the caller.
 //!
-//! A buffer of `2 MiB` or more takes a block of the next power-of-two size, aligned to `2 MiB`;
-//! on Linux each new block is advised `MADV_HUGEPAGE`, so where transparent huge pages are in
-//! `madvise` mode (persvati, hbox) its first touch maps `2 MiB` pages: one fault and one zeroing
-//! per `2 MiB` instead of 512 of each. A block given back stays in the pool (its pages resident,
-//! never zeroed again) while the pool holds at most `DSIG_ARENA_RETAIN_MB` (default 8192) MiB;
-//! past that it is freed. Smaller buffers go to the allocator and back.
+//! A buffer of `2 MiB` or more takes a block of whole `2 MiB` pages, aligned to one. The pool holds
+//! what was given back as ranges of addresses, neighbours joined, and a block is cut from the
+//! shortest range that holds it, so tables of one phase use the pages of another phase's tables of
+//! other sizes, their pages resident and never zeroed again. Only when no range is long enough is
+//! memory mapped; on Linux it is advised `MADV_HUGEPAGE`, so where transparent huge pages are in
+//! `madvise` mode its first touch maps `2 MiB` pages: one fault and one zeroing per `2 MiB` instead
+//! of 512 of each, when the host has such pages to give (one with fragmented memory has few, and
+//! then each fault may also stall in compaction: the reason not to fault a page twice).
+//!
+//! The pool does not raise the process's peak: before it maps, it unmaps what would take the blocks
+//! in use and the pool together past the most that were ever in use at once. It keeps at most
+//! `DSIG_ARENA_RETAIN_MB` (default 8192) MiB. Smaller buffers go to the allocator and back.
+//!
+//! In a binary with [`crate::huge_alloc::HugeAlloc`] the large blocks of the global allocator
+//! (`Vec`s) come from the same pool.
 //!
 //! [`fill`], [`fill_aligned`] and [`map`] are [`crate::par::fill_vec`],
 //! [`crate::par::fill_vec_aligned`] and [`crate::par::map_range`] into a [`Buf`]: the same chunks,
@@ -17,7 +26,9 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::OnceLock;
 
 use crate::par;
 
@@ -26,17 +37,78 @@ const HUGE: usize = 1 << 21;
 /// Alignment of the buffers below [`HUGE`] (a cache line).
 const SMALL_ALIGN: usize = 64;
 
-struct Block(NonNull<u8>, usize);
-// SAFETY: a free block is plain memory owned by the pool.
-unsafe impl Send for Block {}
-
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 struct Pool {
-    free: Vec<Block>,
+    /// The free ranges `(address, bytes)` in order of address, no two of them adjacent.
+    free: Vec<(usize, usize)>,
     retained: usize,
+    /// Bytes of the blocks in use, and the most there ever were.
+    live: usize,
+    peak: usize,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), retained: 0 });
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+impl Pool {
+    /// `cap` bytes of the shortest free range that holds them, now in use.
+    fn cut(&mut self, cap: usize) -> Option<usize> {
+        let (i, _) = self.free.iter().enumerate().filter(|(_, r)| r.1 >= cap).min_by_key(|(_, r)| r.1)?;
+        let (at, len) = self.free[i];
+        if len == cap {
+            self.free.remove(i);
+        } else {
+            self.free[i] = (at + cap, len - cap);
+        }
+        self.retained -= cap;
+        self.live += cap;
+        self.peak = self.peak.max(self.live);
+        Some(at)
+    }
 
+    /// Put a range back, joined with the free ranges it touches.
+    fn put(&mut self, at: usize, cap: usize) {
+        self.live -= cap;
+        self.retained += cap;
+        let i = self.free.partition_point(|r| r.0 < at);
+        let (mut from, mut len) = (at, cap);
+        if self.free.get(i).is_some_and(|r| r.0 == at + cap) {
+            len += self.free.remove(i).1;
+        }
+        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == at {
+            from = self.free[i - 1].0;
+            len += self.free.remove(i - 1).1;
+            self.free.insert(i - 1, (from, len));
+        } else {
+            self.free.insert(i, (from, len));
+        }
+    }
+
+    /// Take ranges out of the pool, the shortest first, until it holds at most `keep` bytes.
+    fn shed(&mut self, keep: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        while self.retained > keep {
+            let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, r)| r.1) else { break };
+            let (at, len) = self.free[i];
+            let part = len.min(self.retained - keep);
+            if part == len {
+                self.free.remove(i);
+            } else {
+                self.free[i].1 -= part;
+            }
+            self.retained -= part;
+            out.push((at + len - part, part));
+        }
+        out
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), retained: 0, live: 0, peak: 0 });
+
+fn pool() -> std::sync::MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Read with [`std::env::var`], which allocates (a few bytes): never called with the pool locked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn retain_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -44,9 +116,9 @@ fn retain_limit() -> usize {
     })
 }
 
-/// The block size a buffer of `bytes` takes.
-fn capacity(bytes: usize) -> usize {
-    if bytes < HUGE { bytes.max(1) } else { bytes.next_power_of_two() }
+/// The block size a buffer of `bytes` takes: from [`HUGE`] on, whole huge pages.
+pub(crate) fn capacity(bytes: usize) -> usize {
+    if bytes < HUGE { bytes.max(1) } else { bytes.next_multiple_of(HUGE) }
 }
 
 fn layout(cap: usize) -> Layout {
@@ -54,52 +126,111 @@ fn layout(cap: usize) -> Layout {
     Layout::from_size_align(cap, align).expect("arena block layout")
 }
 
-/// A block of `cap` bytes ([`capacity`]): a free one from the pool, or a new one.
-fn take(cap: usize) -> NonNull<u8> {
-    if cap >= HUGE {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = pool.free.iter().position(|b| b.1 == cap) {
-            let block = pool.free.swap_remove(i);
-            pool.retained -= cap;
-            return block.0;
+/// `cap` bytes ([`capacity`], at least [`HUGE`]) from the system, aligned to [`HUGE`] and advised.
+/// Any whole number of huge pages of it can be given back by itself ([`unmap_pages`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_pages(cap: usize) -> Option<usize> {
+    let len = cap.checked_add(HUGE)?;
+    // SAFETY: a new private mapping of `len` bytes; the parts outside the aligned block are given
+    // back whole pages at a time (`HUGE` is a multiple of the page size); the advice changes only
+    // how the block's pages are backed.
+    unsafe {
+        let p = libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        if p == libc::MAP_FAILED {
+            return None;
         }
+        let base = p as usize;
+        let start = base.next_multiple_of(HUGE);
+        if start > base {
+            libc::munmap(p, start - base);
+        }
+        let (end, block_end) = (base + len, start + cap);
+        if end > block_end {
+            libc::munmap(block_end as *mut libc::c_void, end - block_end);
+        }
+        #[cfg(target_os = "linux")]
+        if crate::huge_alloc::enabled() {
+            libc::madvise(start as *mut libc::c_void, cap, libc::MADV_HUGEPAGE);
+        }
+        Some(start)
     }
-    let l = layout(cap);
-    // SAFETY: `l` has a nonzero size.
-    let Some(ptr) = NonNull::new(unsafe { alloc(l) }) else { handle_alloc_error(l) };
-    if cap >= HUGE {
-        advise_huge(ptr, cap);
+}
+
+/// Give `len` bytes at `at`, a range of the pool nothing uses, back to the system.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unmap_pages(at: usize, len: usize) {
+    // SAFETY: whole pages of private mappings of [`map_pages`] that were taken out of the pool.
+    unsafe { libc::munmap(at as *mut libc::c_void, len) };
+}
+
+/// A block of `cap` bytes ([`capacity`], at least [`HUGE`]) and whether it is a fresh mapping, all
+/// zero: cut from the pool, or a new one. `None` when the system gives none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
+    let mut pool = pool();
+    if let Some(at) = pool.cut(cap) {
+        return Some((NonNull::new(at as *mut u8)?, false));
     }
-    ptr
+    pool.live += cap;
+    pool.peak = pool.peak.max(pool.live);
+    let keep = pool.peak - pool.live;
+    let old = pool.shed(keep);
+    drop(pool);
+    old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
+    let block = map_pages(cap);
+    if block.is_none() {
+        self::pool().live -= cap;
+    }
+    Some((NonNull::new(block? as *mut u8)?, true))
+}
+
+/// Give a block of [`take_block`] back.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
+    let limit = retain_limit();
+    let mut pool = pool();
+    pool.put(ptr.as_ptr() as usize, cap);
+    let old = pool.shed(limit);
+    drop(pool);
+    old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
+}
+
+/// Elsewhere (no `mmap`) a block is the system allocator's and goes back to it: nothing is pooled.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
+    // SAFETY: the layout has a nonzero size.
+    NonNull::new(unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout(cap)) }).map(|b| (b, true))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
+    // SAFETY: `ptr` came from `take_block(cap)`.
+    unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr.as_ptr(), layout(cap)) }
+}
+
+/// A block of `cap` bytes ([`capacity`]).
+fn take(cap: usize) -> NonNull<u8> {
+    let block = if cap >= HUGE {
+        take_block(cap).map(|(b, _)| b)
+    } else {
+        // SAFETY: the layout has a nonzero size.
+        NonNull::new(unsafe { alloc(layout(cap)) })
+    };
+    block.unwrap_or_else(|| handle_alloc_error(layout(cap)))
 }
 
 /// Give a block from [`take`] back.
 fn give(ptr: NonNull<u8>, cap: usize) {
     if cap >= HUGE {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.retained + cap <= retain_limit() {
-            pool.retained += cap;
-            pool.free.push(Block(ptr, cap));
-            return;
-        }
+        return give_block(ptr, cap);
     }
     // SAFETY: `ptr` came from `alloc(layout(cap))` in `take`.
     unsafe { dealloc(ptr.as_ptr(), layout(cap)) };
 }
 
-#[cfg(target_os = "linux")]
-fn advise_huge(ptr: NonNull<u8>, cap: usize) {
-    // SAFETY: `ptr .. ptr + cap` is one allocation, `2 MiB`-aligned; the advice changes only how
-    // its pages are backed.
-    unsafe { libc::madvise(ptr.as_ptr().cast(), cap, libc::MADV_HUGEPAGE) };
-}
-
-#[cfg(not(target_os = "linux"))]
-fn advise_huge(_ptr: NonNull<u8>, _cap: usize) {}
-
 /// The bytes the pool holds in free blocks.
 pub fn retained_bytes() -> usize {
-    POOL.lock().unwrap_or_else(|e| e.into_inner()).retained
+    pool().retained
 }
 
 /// A buffer of `len` values in an arena block, given back to the pool when dropped.
@@ -285,6 +416,46 @@ mod tests {
             assert_eq!(&map(n, 1 << 10, g)[..], &par::map_range(n, 1 << 10, g)[..]);
             let m = map(n, 1 << 10, g);
             assert_eq!(m.clone(), m);
+        }
+    }
+
+    /// Ranges cut from a pool never overlap, go back joined, and the pool sheds to a bound, against
+    /// a map of who holds each page; on addresses only, no memory behind them.
+    #[test]
+    fn the_pool_cuts_and_joins_ranges() {
+        let mut rng = crate::rng::SplitMix64::new(0xA7E4A);
+        let page = HUGE;
+        let mut p = Pool { free: Vec::new(), retained: 0, live: 0, peak: 0 };
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        let mut next = page;
+        for step in 0..4000 {
+            let r = rng.next_u64() as usize;
+            if r % 5 < 3 {
+                let cap = page * (1 + (r >> 8) % 40);
+                let at = p.cut(cap).unwrap_or_else(|| {
+                    // A new mapping, now and then beside the last one.
+                    next += page * ((r >> 20) % 2);
+                    p.live += cap;
+                    p.peak = p.peak.max(p.live);
+                    next += cap;
+                    next - cap
+                });
+                assert!(held.iter().all(|&(a, n)| at + cap <= a || a + n <= at), "step {step}: a block of its own");
+                held.push((at, cap));
+            } else if !held.is_empty() {
+                let (at, cap) = held.swap_remove((r >> 8) % held.len());
+                p.put(at, cap);
+            }
+            if r % 97 == 0 {
+                let keep = p.retained / 2 / page * page;
+                let out = p.shed(keep);
+                assert!(p.retained <= keep);
+                assert!(out.iter().all(|&(a, n)| held.iter().chain(&p.free).all(|&(b, m)| a + n <= b || b + m <= a)), "only free pages leave");
+            }
+            assert_eq!(p.live, held.iter().map(|h| h.1).sum::<usize>());
+            assert_eq!(p.retained, p.free.iter().map(|f| f.1).sum::<usize>());
+            assert!(p.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "step {step}: in order, neighbours joined");
+            assert!(p.free.iter().all(|&(a, n)| held.iter().all(|&(b, m)| a + n <= b || b + m <= a)), "free or held");
         }
     }
 

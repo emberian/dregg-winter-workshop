@@ -53,6 +53,51 @@ impl<S, F: Fn(usize, &mut S) + Sync> Kernel<S> for Step<F> {
     }
 }
 
+/// Copy `src` to `dst` past the caches, for a table that is written once and read by a later pass:
+/// the lines are not first read from memory to be overwritten, nor do they push the tile's scratch
+/// out. On `x86_64` with both 16-byte aligned; elsewhere a plain copy. Another thread may read `dst`
+/// only after the writer's [`stream_fence`].
+#[inline]
+pub fn stream_copy<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+        let bytes = core::mem::size_of_val(src);
+        if (dst.as_ptr() as usize).is_multiple_of(16) && bytes.is_multiple_of(16) {
+            let (d, s) = (dst.as_mut_ptr().cast::<__m128i>(), src.as_ptr().cast::<__m128i>());
+            for i in 0..bytes / 16 {
+                // SAFETY: SSE2 is part of `x86_64`; both slices hold `bytes` bytes, `d` is aligned.
+                unsafe { _mm_stream_si128(d.add(i), _mm_loadu_si128(s.add(i))) };
+            }
+            return;
+        }
+    }
+    dst.copy_from_slice(src);
+}
+
+/// Order this thread's [`stream_copy`] writes before what it writes next (the end of its task).
+#[inline]
+pub fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of `x86_64`.
+    unsafe {
+        core::arch::x86_64::_mm_sfence()
+    };
+}
+
+/// Ask for the cache line at `src`, any address.
+#[inline(always)]
+pub fn prefetch<T>(src: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch does not access memory architecturally, whatever the address.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(src.cast())
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = src;
+}
+
 /// Run `chain` on the tiles `0..tiles`: each worker (one per `min_tiles` tiles at most) makes one
 /// `scratch()` and runs every kernel in order on each tile it takes. Workers take contiguous runs
 /// of tiles, about a quarter of an even share each, from one counter, so a worker on a slower core
