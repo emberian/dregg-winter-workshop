@@ -4894,6 +4894,32 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
     Ok(())
 }
 
+/// The final codeword's symbol at `pos` without the rest of the code: the additive transform of
+/// [`crank_final_check`] read back through the cone above `pos`, `2^final_vars - 1` butterflies
+/// over the `2^final_vars` coefficients. `stage` is the transform's stage (`final_vars - 1` first),
+/// `i` the index into that stage's output.
+fn final_code_at<F: SlabExt>(params: &BaseFoldParams, coeffs: &[F], stage: usize, i: usize) -> F {
+    let m = params.final_vars;
+    let d_final = params.d_final();
+    let step = params.total_folds() + stage;
+    if stage + 1 == m {
+        let half_bits = d_final - m;
+        let group = i >> (half_bits + 1);
+        let j = (i >> 1) & ((1 << half_bits) - 1);
+        let even = coeffs[bit_reverse(2 * group, m)];
+        let odd = coeffs[bit_reverse(2 * group + 1, m)];
+        let lo = even ^ odd.mul_twiddle(dom_twiddle(params.d0(), step, j).0 as u32);
+        return if i & 1 == 1 { lo ^ odd } else { lo };
+    }
+    let p = i >> 1;
+    let half_bits = d_final - stage - 1;
+    let j = p & ((1 << half_bits) - 1);
+    let base = (p >> half_bits) << (half_bits + 1);
+    let o = final_code_at(params, coeffs, stage + 1, base + (1 << half_bits) + j);
+    let lo = final_code_at(params, coeffs, stage + 1, base + j) ^ o.mul_twiddle(dom_twiddle(params.d0(), step, j).0 as u32);
+    if i & 1 == 1 { lo ^ o } else { lo }
+}
+
 #[inline(never)]
 fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
@@ -4910,9 +4936,6 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     let d_final = params.d_final();
     let code_len = 1usize << d_final;
     let code_bytes = code_len * L::F::BYTES;
-    if code_bytes > L::SCR_DOM_TW - L::SCR_FINAL_A || code_bytes > L::SCR_ROOTS - L::SCR_FINAL_B {
-        return Err(ERR_PROOF_FORMAT);
-    }
     let mut final_coeffs = [L::F::ZERO; MAX_FINAL_COEFFS];
     for i in 0..n_final {
         final_coeffs[i] = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + i * L::F::BYTES);
@@ -4920,6 +4943,25 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     // The affine folds' high coefficient: its basis polynomial is the coordinate of step
     // `code_word_vars`, one value on each block of `2^final_vars` final points.
     let high = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + n_final * L::F::BYTES);
+    if count == 0 {
+        return Err(ERR_FINAL_POLY_FAILED);
+    }
+    // A final code larger than the transform buffers (rate `1/32` and `1/64` settlement shapes)
+    // is read at the queried points only.
+    if code_bytes > L::SCR_DOM_TW - L::SCR_FINAL_A || code_bytes > L::SCR_ROOTS - L::SCR_FINAL_B {
+        for i in 0..count {
+            let pos = rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * i) as usize;
+            if pos >= code_len {
+                return Err(ERR_FINAL_POLY_FAILED);
+            }
+            let y = dom_point(params.d0(), params.code_word_vars, pos >> params.final_vars);
+            let expected = final_code_at(&params, &final_coeffs[..n_final], 0, pos) ^ high.mul_twiddle(y.0 as u32);
+            if L::F::read_le(scratch, L::SCR_ACTIVE_VAL + i * L::F::BYTES) != expected {
+                return Err(ERR_FINAL_POLY_FAILED);
+            }
+        }
+        return Ok(());
+    }
 
     let m = params.final_vars;
     let start_step = params.total_folds();
@@ -4963,9 +5005,6 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     }
     let final_off = if in_code { L::SCR_FINAL_A } else { L::SCR_FINAL_B };
 
-    if count == 0 {
-        return Err(ERR_FINAL_POLY_FAILED);
-    }
     for i in 0..count {
         let pos = rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * i) as usize;
         if pos >= code_len {
@@ -4980,6 +5019,54 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
         }
     }
     Ok(())
+}
+
+/// [`final_code_at`] is the full transform of [`crank_final_check`] at every position, on the
+/// `Everyday80` shapes and the settlement shapes whose final code exceeds the transform buffers.
+#[test]
+fn final_code_at_a_point_is_the_full_transform() {
+    let mut seed = 0x5e77_1e00u64;
+    let mut draw = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        Ext3::from_challenge_bytes(&seed.to_le_bytes().repeat(4))
+    };
+    for tier in [SolanaSecurityTier::Everyday80, SolanaSecurityTier::SettleCommon128] {
+        for wv in [9, 10, 13, 14] {
+            let p = BaseFoldParams::for_tier(tier, wv).unwrap();
+            let (m, d_final) = (p.final_vars, p.d_final());
+            let mut coeffs = [Ext3::ZERO; MAX_FINAL_COEFFS];
+            coeffs.iter_mut().take(1 << m).for_each(|c| *c = draw());
+            let coeffs = &coeffs[..1 << m];
+            // The full transform, as crank_final_check runs it.
+            let half = 1 << (d_final - m);
+            let len = 1usize << d_final;
+            assert!(len <= 512);
+            let mut code = [Ext3::ZERO; 512];
+            for group in 0..(1 << m) / 2 {
+                let (even, odd) = (coeffs[bit_reverse(2 * group, m)], coeffs[bit_reverse(2 * group + 1, m)]);
+                for j in 0..half {
+                    let lo = even ^ odd.mul_twiddle(dom_twiddle(p.d0(), p.total_folds() + m - 1, j).0 as u32);
+                    code[2 * (group * half + j)] = lo;
+                    code[2 * (group * half + j) + 1] = lo ^ odd;
+                }
+            }
+            for s in (0..m - 1).rev() {
+                let half_bits = d_final - s - 1;
+                let mut next = [Ext3::ZERO; 512];
+                for q in 0..len / 2 {
+                    let (j, base) = (q & ((1 << half_bits) - 1), (q >> half_bits) << (half_bits + 1));
+                    let o = code[base + (1 << half_bits) + j];
+                    let lo = code[base + j] ^ o.mul_twiddle(dom_twiddle(p.d0(), p.total_folds() + s, j).0 as u32);
+                    next[2 * q] = lo;
+                    next[2 * q + 1] = lo ^ o;
+                }
+                code = next;
+            }
+            for (pos, &want) in code[..len].iter().enumerate() {
+                assert_eq!(final_code_at(&p, coeffs, 0, pos), want, "{tier:?} wv {wv} pos {pos}");
+            }
+        }
+    }
 }
 
 #[test]
