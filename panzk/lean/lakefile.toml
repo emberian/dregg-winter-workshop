@@ -63,6 +63,12 @@ root = "TransparentRunsEmit"
 name = "ssq-fold-emit"
 root = "SsqFoldEmit"
 
+# The verifier of a batch's transparent proof as straight-line programs, for the L1 program's key:
+# `lake exe ssq-l1-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_l1/<form>>`.
+[[lean_exe]]
+name = "ssq-l1-emit"
+root = "SsqL1Emit"
+
 [[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"

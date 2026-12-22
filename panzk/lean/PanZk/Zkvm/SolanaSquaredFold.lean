@@ -154,11 +154,17 @@ def foldBook (at_ : Places) (child : SemBook) : SemBook :=
 
 /-! ## Emission -/
 
+/-- The verifier of a batch's transparent proof, from the shape of the batch in a directory. -/
+structure Shape where
+  verifier : TransparentEmit.Built
+  places : Places
+  /-- The exports word the bits of the varying statement words start at. -/
+  bitsAt : Nat
+
 open PanZk.Zkvm.TransparentEmit in
-/-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir` (`panzk-zkvm`
-`solana_squared::fold::shape_files`), the fold's state book and the plans of a child's opening. -/
-def emit (dir : String) : IO Unit := do
-  let bad (s : String) : IO Unit := throw (IO.userError s)
+/-- The verifier of a batch of the shape in `dir` (`panzk-zkvm` `solana_squared::fold::shape_files`), for any statement. -/
+def shape (dir : String) : IO Shape := do
+  let bad {α : Type} (s : String) : IO α := throw (IO.userError s)
   let shape := rows (← IO.FS.readFile s!"{dir}/shape.txt")
   let some [stAt, _] := shapeLine shape ["header", "statement"] | bad "shape.txt: expected header statement <first word> <count>"
   -- One word of length and eight of the program come first.
@@ -181,16 +187,23 @@ def emit (dir : String) : IO Unit := do
   unless W.fixedWords.all (fun (w, _) => (W.fixedWords.filter (·.1 == w)).length == 1) do bad "a word pinned twice"
   let B ← build_ dir (fun i => varying.any fun j => header + j == i)
     fun fam ps => if fam == "wiring" then ps ++ close.epos :: free.map (·.2) else ps
-  let (child, _) ← B.checked
   -- The run absorbs its index and the header's length before the header's words.
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
+  return { verifier := B, places := at_, bitsAt := close.epos }
+
+/-- `ssq-fold-emit <dir>`: from the shape of a batch's transparent proof in `dir`, the fold's state book and the plans of
+a child's opening. -/
+def emit (dir : String) : IO Unit := do
+  let { verifier := B, places := at_, bitsAt } ← shape dir
+  let (child, _) ← B.checked
   let book := foldBook at_ child
   let regs := book.regions
-  unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do bad "the widths of the fold's ports do not agree"
+  unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
+    throw (IO.userError "the widths of the fold's ports do not agree")
   IO.FS.writeBinFile s!"{dir}/solana_squared_fold.semstate" (encodeStateBook book foldAbi)
   B.writePlans dir
-  IO.println s!"fold: {book.srcs.length} regions, {free.length} statement words of each child, bits from exports word {close.epos}"
+  IO.println s!"fold: {book.srcs.length} regions, {at_.wiring.length} statement words of each child, bits from exports word {bitsAt}"
 
-#assert_std_axioms foldProg foldBook emit
+#assert_std_axioms foldProg foldBook shape emit
 
 end PanZk.Zkvm.SolanaSquared.Fold

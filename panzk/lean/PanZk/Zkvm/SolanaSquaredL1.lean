@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredFold
+
+/-!
+# The programs an L1 program runs to check a batch's proof
+
+A transparent proof of the step book is a list of words, which the transcript absorbs, and the openings of its table. L1
+replays the transcript over the words, runs the verifier of each coprocessor and of the claim batch on the absorbed and the
+drawn words, and checks the opening. Those verifiers are the straight-line programs (`TransparentRun.VOp`) that
+`TransparentEmit` compiles to regions of a parent book; here they are written as they are, one step after another.
+
+`panzk-zkvm` `solana_squared::l1` reads the file, makes the key L1 holds out of it, and checks that the key's program and
+these are one function.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.L1
+
+open PanZk.Zkvm.TransparentRun
+open Dsig.BinField
+
+set_option autoImplicit false
+
+def u8 (b : ByteArray) (n : Nat) : ByteArray := b.push n.toUInt8
+def u32 (b : ByteArray) (n : Nat) : ByteArray := (List.range 4).foldl (fun b i => u8 b (n >>> (8 * i))) b
+def u64 (b : ByteArray) (n : Nat) : ByteArray := (List.range 8).foldl (fun b i => u8 b (n >>> (8 * i))) b
+
+/-- A field value: whether it is one, and its five words when it is not. -/
+def ext (b : ByteArray) (x : BinExt320) : ByteArray :=
+  if x = 1 then u8 b 1 else
+    x.val.foldl (fun b limb => u64 b limb.val) (u8 b 0)
+
+def op (b : ByteArray) : VOp → ByteArray
+  | .input s off => u32 (u8 (u8 b 0) s) off
+  | .const c => ext (u8 b 1) c
+  | .lin c ts => ts.foldl (fun b (i, k) => ext (u32 b i) k) (u32 (ext (u8 b 2) c) ts.length)
+  | .mul x y => u32 (u32 (u8 b 3) x) y
+  | .zero x => u32 (u8 b 4) x
+  | .word s off w => u64 (u32 (u8 (u8 b 5) s) off) w.toNat
+
+/-- `ssq-l1-emit <dir>`: `verifier.vops`, from the shape of a batch in `dir`. The number of steps, and of each its first
+absorbed word, one past its last, and its operations; the header's step, which L1 has from the receiver, is not among them.
+Then of each varying statement word its places in the header and in the wiring run, and the exports word its bits are from. -/
+def emit (dir : String) : IO Unit := do
+  let { verifier := B, places, bitsAt } ← Fold.shape dir
+  let steps := B.steps.filter (·.name != "header")
+  let mut b := u32 ByteArray.empty steps.length
+  for s in steps do
+    b := u32 (u32 (u32 b s.first) s.last) s.prog.length
+    b := s.prog.foldl op b
+  b := u32 b places.wiring.length
+  for ((i, w), j) in places.wiring.zipIdx do
+    b := u32 (u32 (u32 b (places.header + i)) w) (bitsAt + TransparentVm.exportWords * 64 * j)
+  IO.FS.writeBinFile s!"{dir}/verifier.vops" b
+  IO.println s!"{steps.length} steps, {(steps.map (·.prog.length)).sum} operations, {b.size} bytes"
+
+#assert_std_axioms op emit
+
+end PanZk.Zkvm.SolanaSquared.L1
