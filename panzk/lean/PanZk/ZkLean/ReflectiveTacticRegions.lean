@@ -1,7 +1,7 @@
 import PanZk.ZkLean.ReflectiveTacticSpecs
 
 /-!
-# `PanZk.ZkLean.ReflectiveTacticRegions`: 15-Region `reflectiveTacticsSemBook`, `sem_vcgen_log`, & Emitter
+# `PanZk.ZkLean.ReflectiveTacticRegions`: 16-Region `reflectiveTacticsSemBook`, `sem_vcgen_log`, & Emitter
 -/
 
 namespace PanZk.ZkLean.ReflectiveTacticBooks
@@ -16,7 +16,7 @@ open PanZk.ZkLean.SemVmBook
 
 set_option autoImplicit false
 
-/-! ## 3. Pre-Verified Reflective `SemDsl` Regions (`R_0 .. R_14`) & `reflectiveTacticsSemBook` -/
+/-! ## 3. Pre-Verified Reflective `SemDsl` Regions (`R_0 .. R_15`) & `reflectiveTacticsSemBook` -/
 
 def domDrglinkA   : BitVec 64 := 0x2F4B_4E49_4C47_5244#64 -- "DRGLINK/"
 def domDrglinkB   : BitVec 64 := 0x0000_3176_2F53_5542#64 -- "BUS/v1\0\0"
@@ -885,27 +885,47 @@ def stmtFoldProg : SemM (W .u64) := do
 
 def stmtFoldSrc : SemSrc := SemM.regionC 12 "stmt_fold" 1 4 stmtFoldProg
 
-/-- **`R_11: bus_export`** (`cost = 1`, `ncarry = 0`). -/
+/-- **`R_15: stmt_digest`** (`cost = 1`, `ncarry = 4`): the digest of the problem a run is about.
+
+The first block is `(REFLSTMT, mode, subMode, stmtCells, h0, h1, h2, h3)`; `R_12` then absorbs the
+statement cells `2 .. 2 + stmtCells`. `h0..h3` are the header words that say how the checking region
+reads those cells (`R_0` takes them from the cells the checker takes them from). The base cell is
+fixed at `2`, so a pointer inside the statement is an offset into the statement. -/
+def stmtDigestProg : SemM (W .u64) := do
+  let msWord    ← arg0W .u64
+  let tacticPtr ← arg1W .u64
+  let h0        ← carryInW 0
+  let h1        ← carryInW 1
+  let h2        ← carryInW 2
+  let h3        ← carryInW 3
+  let z         ← constW 0#64
+  let two       ← constW 2#64
+  let foldId    ← constW 12#64
+  let (mode, subMode) ← split32W msWord
+  let (stmtBase, stmtCells) ← consReadW ⟨tacticPtr.id⟩
+  requireEqW stmtBase two
+  requireLtW z stmtCells
+  let dStmt ← constW domReflStmt
+  let (i0, i1, i2, i3) ← hash8W dStmt mode subMode stmtCells h0 h1 h2 h3
+  let bcWord ← pack32W stmtBase stmtCells
+  callW foldId z bcWord [i0, i1, i2, i3]
+
+def stmtDigestSrc : SemSrc := SemM.regionC 15 "stmt_digest" 1 4 stmtDigestProg
+
+/-- **`R_11: bus_export`** (`cost = 1`, `ncarry = 0`): the salted `DRGLINK/BUS/v1` commitment to
+`App⁴(Const(predConstId, []), Lit d0, Lit d1, Lit d2, Lit d3)` for the digest `d` stored at
+`digPtr`. -/
 def busExportProg : SemM (W .u64) := do
   let msWord ← arg0W .u64
-  let tbWord ← arg1W .u64
+  let dbWord ← arg1W .u64
   let z      ← constW 0#64
-  let two    ← constW 2#64
   let three  ← constW 3#64
   let four   ← constW 4#64
   let five   ← constW 5#64
   let six    ← constW 6#64
   let eight  ← constW 8#64
-  let foldId ← constW 12#64
   let (mode, subMode)     ← split32W msWord
-  let (tacticPtr, busPtr) ← split32W tbWord
-  let (stmtBase, stmtCells) ← consReadW ⟨tacticPtr.id⟩
-  requireEqW stmtBase two
-  requireLtW z stmtCells
-  let dStmt ← constW domReflStmt
-  let (i0, i1, i2, i3) ← hash8W dStmt mode subMode stmtCells z z z z
-  let bcWord ← pack32W stmtBase stmtCells
-  let digPtr ← callW foldId z bcWord [i0, i1, i2, i3]
+  let (digPtr, busPtr)    ← split32W dbWord
   let (d0, d1, d2, d3) ← hashReadW ⟨digPtr.id⟩
   let (schema, predConstId) ← consReadW ⟨busPtr.id⟩
   let bp1 ← addKW busPtr 1#64
@@ -944,56 +964,73 @@ def busExportProg : SemM (W .u64) := do
 
 def busExportSrc : SemSrc := SemM.region 11 "bus_export" 1 busExportProg
 
-/-- **`R_0: reflective_root`** (`cost = 1`, `ncarry = 0`). -/
+/-- **`R_0: reflective_root`** (`cost = 1`, `ncarry = 0`).
+
+Runs the checker of `mode`, then `R_15` on the same tactic header. With `useBus = 0` the settled
+root is the problem digest; with `useBus = 1` it is the root `R_11` settles for the exported port.
+
+Header words bound by the digest: LRAT `(mOrig, origLitCount, 0, 0)`, Farkas `(nVars, kIneqs, 0, 0)`,
+PAC `(numGens, goalPolyPtr - 2, goalPolyLen, evalR)` with `evalR = 0` in the sparse mode, congruence
+closure `(numNodes, numHyps, 0, 0)`. -/
 def reflectiveRootProg : SemM (W .u64) := do
   let reqPtr    ← arg0W .consPtr
   let packedHdr ← arg1W .u64
   let z         ← constW 0#64
   let one       ← constW 1#64
-  let lim32     ← constW 0x1_0000_0000#64
+  let two       ← constW 2#64
   let lratId    ← constW 1#64
   let farkasId  ← constW 5#64
   let pacId     ← constW 7#64
   let ccId      ← constW 10#64
   let busId     ← constW 11#64
+  let digId     ← constW 15#64
   let hdr ← ReflReqHdr.unpackW packedHdr
   let (tacticPtr, busPtr) ← consReadW reqPtr
-  requireLtW tacticPtr lim32
-  requireLtW busPtr lim32
-  let (stmtBase, stmtCells) ← consReadW ⟨tacticPtr.id⟩
-  sem_match_tag hdr.mode with
+  let tp1 ← addKW tacticPtr 1#64
+  let (hdrFst, hdrSnd) ← consReadW ⟨tp1.id⟩
+  let (fstLo, fstHi) ← split32W hdrFst
+  let (sndLo, _)     ← split32W hdrSnd
+  let ((h0, h1), (h2, h3)) ← sem_match_tag hdr.mode with
   | 0#64 => do
       requireEqW hdr.subMode z
       let r ← callW lratId tacticPtr z []
       requireEqW r one
+      return ((fstLo, sndLo), (z, z))
   | 1#64 => do
       requireEqW hdr.subMode z
-      let tp1 ← addKW tacticPtr 1#64
-      let (nkWord, _) ← consReadW ⟨tp1.id⟩
-      let r ← callW farkasId z tacticPtr [z, nkWord]
+      let r ← callW farkasId z tacticPtr [z, hdrFst]
       requireEqW r one
+      return ((fstLo, fstHi), (z, z))
   | 2#64 => do
       let r ← callW pacId hdr.subMode tacticPtr []
       requireEqW r one
+      let goalOff ← subW fstHi two
+      let isCrt ← (hdr.subMode === one)
+      let evalR ← sem_if isCrt then do
+        let tp2 ← addKW tacticPtr 2#64
+        let (_, crt4Ptr) ← consReadW ⟨tp2.id⟩
+        let (r, _) ← consReadW ⟨crt4Ptr.id⟩
+        return r
+      else pure z
+      return ((fstLo, goalOff), (sndLo, evalR))
   | 3#64 => do
       requireEqW hdr.subMode z
-      let tp1 ← addKW tacticPtr 1#64
-      let (nhWord, ccTbl) ← consReadW ⟨tp1.id⟩
-      let scWord ← pack32W stmtBase ccTbl
-      let r ← callW ccId z tacticPtr [nhWord, scWord]
+      let (stmtBase, _) ← consReadW ⟨tacticPtr.id⟩
+      let scWord ← pack32W stmtBase hdrSnd
+      let r ← callW ccId z tacticPtr [hdrFst, scWord]
       requireEqW r one
+      return ((fstLo, fstHi), (z, z))
+  let msWord ← pack32W hdr.mode hdr.subMode
+  let digPtr ← callW digId msWord tacticPtr [h0, h1, h2, h3]
   let useBusFlag ← (hdr.useBus === one)
   sem_if useBusFlag then do
-    let msWord ← pack32W hdr.mode hdr.subMode
-    let tbWord ← pack32W tacticPtr busPtr
-    callW busId msWord tbWord []
-  else do
-    let hp ← hashAllocW one hdr.mode stmtBase stmtCells
-    return ⟨hp.id⟩
+    let dbWord ← pack32W digPtr busPtr
+    callW busId msWord dbWord []
+  else pure digPtr
 
 def reflectiveRootSrc : SemSrc := SemM.region 0 "reflective_root" 1 reflectiveRootProg
 
-/-- **The Single-Source 15-Region Reflective Tactic `SemBook` (`reflectiveTacticsSemBook`).** -/
+/-- **The Single-Source 16-Region Reflective Tactic `SemBook` (`reflectiveTacticsSemBook`).** -/
 def reflectiveTacticsSemBook : SemBook :=
   { name := "reflective_tactics"
     hashKind := .turboShake12
@@ -1014,6 +1051,7 @@ def reflectiveTacticsSemBook : SemBook :=
       , stmtFoldSrc         -- R_12
       , pacMergeDriverSrc   -- R_13
       , pacCrt4SumSrc       -- R_14
+      , stmtDigestSrc       -- R_15
       ] }
 
 /-- Emit `reflective_tactics.sembook` and `reflective_tactics_digest.txt` into `outDir`. -/
@@ -1656,7 +1694,7 @@ theorem reflectiveTacticsSemBook_costs :
     ∀ s ∈ reflectiveTacticsSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
   intro s hs
   simp only [reflectiveTacticsSemBook, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [reflectiveRootSrc, SemM.region, (semRegionC_no_slots 0 "reflective_root" 1 0 reflectiveRootProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [lratRootSrc, SemM.region, (semRegionC_no_slots 1 "lrat_root" 1 0 lratRootProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [rupAssignSrc, (semRegionC_no_slots 2 "rup_assign" 1 2 rupAssignProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
@@ -1672,6 +1710,7 @@ theorem reflectiveTacticsSemBook_costs :
   · rw [stmtFoldSrc, (semRegionC_no_slots 12 "stmt_fold" 1 4 stmtFoldProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [pacMergeDriverSrc, (semRegionC_no_slots 13 "pac_merge_driver" 1 2 pacMergeDriverProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
   · rw [pacCrt4SumSrc, (semRegionC_no_slots 14 "pac_crt4_sum" 1 4 pacCrt4SumProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
+  · rw [stmtDigestSrc, (semRegionC_no_slots 15 "stmt_digest" 1 4 stmtDigestProg).1]; exact ⟨Nat.le_refl 1, by decide⟩
 
 /-- **Characteristic-2 Impossibility Structural Guarantee:**
 ZERO operations in ANY region of `reflectiveTacticsSemBook` touch `GF(2^320)` (`op.noField = true`). -/
@@ -1679,7 +1718,7 @@ theorem reflectiveTacticsSemBook_zero_char2_field_ops :
     ∀ s ∈ reflectiveTacticsSemBook.srcs, ∀ op ∈ s.ops, op.noField = true := by
   intro s hs
   simp only [reflectiveTacticsSemBook, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [reflectiveRootSrc, SemM.region, (semRegionC_no_slots 0 "reflective_root" 1 0 reflectiveRootProg).1]; exact (semRegionC_no_slots 0 "reflective_root" 1 0 reflectiveRootProg).2.1
   · rw [lratRootSrc, SemM.region, (semRegionC_no_slots 1 "lrat_root" 1 0 lratRootProg).1]; exact (semRegionC_no_slots 1 "lrat_root" 1 0 lratRootProg).2.1
   · rw [rupAssignSrc, (semRegionC_no_slots 2 "rup_assign" 1 2 rupAssignProg).1]; exact (semRegionC_no_slots 2 "rup_assign" 1 2 rupAssignProg).2.1
@@ -1695,6 +1734,7 @@ theorem reflectiveTacticsSemBook_zero_char2_field_ops :
   · rw [stmtFoldSrc, (semRegionC_no_slots 12 "stmt_fold" 1 4 stmtFoldProg).1]; exact (semRegionC_no_slots 12 "stmt_fold" 1 4 stmtFoldProg).2.1
   · rw [pacMergeDriverSrc, (semRegionC_no_slots 13 "pac_merge_driver" 1 2 pacMergeDriverProg).1]; exact (semRegionC_no_slots 13 "pac_merge_driver" 1 2 pacMergeDriverProg).2.1
   · rw [pacCrt4SumSrc, (semRegionC_no_slots 14 "pac_crt4_sum" 1 4 pacCrt4SumProg).1]; exact (semRegionC_no_slots 14 "pac_crt4_sum" 1 4 pacCrt4SumProg).2.1
+  · rw [stmtDigestSrc, (semRegionC_no_slots 15 "stmt_digest" 1 4 stmtDigestProg).1]; exact (semRegionC_no_slots 15 "stmt_digest" 1 4 stmtDigestProg).2.1
 
 def isNoHashOp : SOp → Bool
   | .hash _ _ => false
@@ -1706,14 +1746,14 @@ def isNoMulOp : SOp → Bool
   | .block _ _ => false
   | _ => true
 
-/-- **0-Hash Core Reflective Regions Theorem (`reflectiveTacticsSemBook_core_zero_hashes`):**
-All 13 non-bus regions (`R_0 .. R_10`, `R_13`, `R_14`) contain ZERO sponge hash instructions! -/
+/-- The checking regions (`R_0 .. R_10`, `R_13`, `R_14`) contain no sponge hash instruction: only the
+statement digest (`R_12`, `R_15`) and the export (`R_11`) hash. -/
 theorem reflectiveTacticsSemBook_core_zero_hashes :
-    ∀ s ∈ reflectiveTacticsSemBook.srcs, s.regionId ≠ 11 → s.regionId ≠ 12 →
+    ∀ s ∈ reflectiveTacticsSemBook.srcs, s.regionId ≠ 11 → s.regionId ≠ 12 → s.regionId ≠ 15 →
       s.ops.all isNoHashOp = true := by
-  intro s hs h11 h12
+  intro s hs h11 h12 h15
   simp only [reflectiveTacticsSemBook, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [reflectiveRootSrc, SemM.region, (semRegionC_no_slots 0 "reflective_root" 1 0 reflectiveRootProg).1]; decide +kernel
   · rw [lratRootSrc, SemM.region, (semRegionC_no_slots 1 "lrat_root" 1 0 lratRootProg).1]; decide +kernel
   · rw [rupAssignSrc, (semRegionC_no_slots 2 "rup_assign" 1 2 rupAssignProg).1]; decide +kernel
@@ -1729,6 +1769,7 @@ theorem reflectiveTacticsSemBook_core_zero_hashes :
   · rw [stmtFoldSrc, (semRegionC_no_slots 12 "stmt_fold" 1 4 stmtFoldProg).1] at h12; exact absurd rfl h12
   · rw [pacMergeDriverSrc, (semRegionC_no_slots 13 "pac_merge_driver" 1 2 pacMergeDriverProg).1]; decide +kernel
   · rw [pacCrt4SumSrc, (semRegionC_no_slots 14 "pac_crt4_sum" 1 4 pacCrt4SumProg).1]; decide +kernel
+  · rw [stmtDigestSrc, (semRegionC_no_slots 15 "stmt_digest" 1 4 stmtDigestProg).1] at h15; exact absurd rfl h15
 
 /-- **`IntMul` Isolation Theorem (`reflectiveTacticsSemBook_mul_isolation`):**
 Only `R_6`, `R_8`, `R_9`, and `R_14` emit `IntMulCo` rows; `R_lrat_rup` and `R_cc_node` emit `0`. -/
@@ -1738,7 +1779,7 @@ theorem reflectiveTacticsSemBook_mul_isolation :
       s.ops.all isNoMulOp = true := by
   intro s hs h6 h8 h9 h14
   simp only [reflectiveTacticsSemBook, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [reflectiveRootSrc, SemM.region, (semRegionC_no_slots 0 "reflective_root" 1 0 reflectiveRootProg).1]; decide +kernel
   · rw [lratRootSrc, SemM.region, (semRegionC_no_slots 1 "lrat_root" 1 0 lratRootProg).1]; decide +kernel
   · rw [rupAssignSrc, (semRegionC_no_slots 2 "rup_assign" 1 2 rupAssignProg).1]; decide +kernel
@@ -1754,6 +1795,7 @@ theorem reflectiveTacticsSemBook_mul_isolation :
   · rw [stmtFoldSrc, (semRegionC_no_slots 12 "stmt_fold" 1 4 stmtFoldProg).1]; decide +kernel
   · rw [pacMergeDriverSrc, (semRegionC_no_slots 13 "pac_merge_driver" 1 2 pacMergeDriverProg).1]; decide +kernel
   · rw [pacCrt4SumSrc, (semRegionC_no_slots 14 "pac_crt4_sum" 1 4 pacCrt4SumProg).1] at h14; exact absurd rfl h14
+  · rw [stmtDigestSrc, (semRegionC_no_slots 15 "stmt_digest" 1 4 stmtDigestProg).1]; decide +kernel
 
 /-- **`SP.look` Presence Witness (`lratRup_has_static_look`):**
 `R_4: lrat_rup` contains a keyed static read (`SOp.look`) targeting `R_2: rup_assign` at `.shift 1`. -/
@@ -1786,7 +1828,8 @@ theorem src_of_regionId {src : SemSrc} (hmem : src ∈ reflectiveTacticsSemBook.
     (BitVec.ofNat 64 src.regionId = 11#64 → src = busExportSrc) ∧
     (BitVec.ofNat 64 src.regionId = 12#64 → src = stmtFoldSrc) ∧
     (BitVec.ofNat 64 src.regionId = 13#64 → src = pacMergeDriverSrc) ∧
-    (BitVec.ofNat 64 src.regionId = 14#64 → src = pacCrt4SumSrc) := by
+    (BitVec.ofNat 64 src.regionId = 14#64 → src = pacCrt4SumSrc) ∧
+    (BitVec.ofNat 64 src.regionId = 15#64 → src = stmtDigestSrc) := by
   simp only [reflectiveTacticsSemBook, List.mem_cons, List.not_mem_nil, or_false] at hmem
   have hr0 : reflectiveRootSrc.regionId = 0 := regionId_eq_of_semM 0 _ _ _ _
   have hr1 : lratRootSrc.regionId = 1 := regionId_eq_of_semM 1 _ _ _ _
@@ -1803,126 +1846,263 @@ theorem src_of_regionId {src : SemSrc} (hmem : src ∈ reflectiveTacticsSemBook.
   have hr12 : stmtFoldSrc.regionId = 12 := regionId_eq_of_semM 12 _ _ _ _
   have hr13 : pacMergeDriverSrc.regionId = 13 := regionId_eq_of_semM 13 _ _ _ _
   have hr14 : pacCrt4SumSrc.regionId = 14 := regionId_eq_of_semM 14 _ _ _ _
-  rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · refine ⟨fun _ => rfl, fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
-      fun h => by rw [hr0] at h; exact absurd h (by decide), fun h => by rw [hr0] at h; exact absurd h (by decide),
+  have hr15 : stmtDigestSrc.regionId = 15 := regionId_eq_of_semM 15 _ _ _ _
+  rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact ⟨fun _ => rfl,
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
+      fun h => by rw [hr0] at h; exact absurd h (by decide),
       fun h => by rw [hr0] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr1] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
-      fun h => by rw [hr1] at h; exact absurd h (by decide), fun h => by rw [hr1] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
+      fun h => by rw [hr1] at h; exact absurd h (by decide),
       fun h => by rw [hr1] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
-      fun h => by rw [hr2] at h; exact absurd h (by decide), fun h => by rw [hr2] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
+      fun h => by rw [hr2] at h; exact absurd h (by decide),
       fun h => by rw [hr2] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
-      fun h => by rw [hr3] at h; exact absurd h (by decide), fun h => by rw [hr3] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
+      fun h => by rw [hr3] at h; exact absurd h (by decide),
       fun h => by rw [hr3] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
-      fun h => by rw [hr4] at h; exact absurd h (by decide), fun h => by rw [hr4] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
+      fun h => by rw [hr4] at h; exact absurd h (by decide),
       fun h => by rw [hr4] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
-      fun h => by rw [hr5] at h; exact absurd h (by decide), fun h => by rw [hr5] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
+      fun h => by rw [hr5] at h; exact absurd h (by decide),
       fun h => by rw [hr5] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
-      fun h => by rw [hr6] at h; exact absurd h (by decide), fun h => by rw [hr6] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
+      fun h => by rw [hr6] at h; exact absurd h (by decide),
       fun h => by rw [hr6] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
-      fun h => by rw [hr7] at h; exact absurd h (by decide), fun h => by rw [hr7] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
+      fun h => by rw [hr7] at h; exact absurd h (by decide),
       fun h => by rw [hr7] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
-      fun h => by rw [hr8] at h; exact absurd h (by decide), fun h => by rw [hr8] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
+      fun h => by rw [hr8] at h; exact absurd h (by decide),
       fun h => by rw [hr8] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
-      fun h => by rw [hr9] at h; exact absurd h (by decide), fun h => by rw [hr9] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
+      fun h => by rw [hr9] at h; exact absurd h (by decide),
       fun h => by rw [hr9] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr10] at h; exact absurd h (by decide),
-      fun h => by rw [hr10] at h; exact absurd h (by decide), fun h => by rw [hr10] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
+      fun h => by rw [hr10] at h; exact absurd h (by decide),
       fun h => by rw [hr10] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun _ => rfl,
-      fun h => by rw [hr11] at h; exact absurd h (by decide), fun h => by rw [hr11] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
+      fun h => by rw [hr11] at h; exact absurd h (by decide),
       fun h => by rw [hr11] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun h => by rw [hr12] at h; exact absurd h (by decide), fun h => by rw [hr12] at h; exact absurd h (by decide),
-      fun _ => rfl, fun h => by rw [hr12] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
+      fun h => by rw [hr12] at h; exact absurd h (by decide),
       fun h => by rw [hr12] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun h => by rw [hr13] at h; exact absurd h (by decide),
-      fun h => by rw [hr13] at h; exact absurd h (by decide), fun _ => rfl,
+  · exact ⟨fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr13] at h; exact absurd h (by decide),
       fun h => by rw [hr13] at h; exact absurd h (by decide)⟩
-  · refine ⟨fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
-      fun h => by rw [hr14] at h; exact absurd h (by decide), fun h => by rw [hr14] at h; exact absurd h (by decide),
+  · exact ⟨fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun h => by rw [hr14] at h; exact absurd h (by decide),
+      fun _ => rfl,
+      fun h => by rw [hr14] at h; exact absurd h (by decide)⟩
+  · exact ⟨fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
+      fun h => by rw [hr15] at h; exact absurd h (by decide),
       fun _ => rfl⟩
 
 theorem bv64_pack32_lo {a b : BitVec 64} (ha : a.toNat < 2 ^ 32) :

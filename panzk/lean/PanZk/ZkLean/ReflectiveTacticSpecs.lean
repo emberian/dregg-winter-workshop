@@ -15,18 +15,20 @@ for four reflective theorem-proving certificate checkers targeting `sem_vm`:
 2. **`R_farkas_lia` + `R_farkas_col` (`R_5..R_6`):** Integer Linear Arithmetic Farkas refutation
    checker verifying non-negative multipliers `λ_i ≥ 0` via `IntMulCo` (`mulW`) and overflow-safe
    split unsigned accumulators (`farkasLiaBook_sound : LinSystem.Unsat`).
-3. **`R_pac_grobner` (`R_7..R_9`, `R_13..R_14`):** Characteristic-safe `ℤ[x_0..x_3]` CommRing /
-   ideal-membership checker supporting both:
-   - exact canonical sorted sparse-monomial merge (`subMode = 0`, 0 soundness error), and
-   - 4-prime odd-modulus CRT Horner fast-path (`subMode = 1`: `M61 = 2^61 - 1`, `2^61 - 31`,
-     `2^61 - 45`, `2^61 - 229`) with explicit `ℓ₁`-norm bound `< p₀·p₁·p₂·p₃ > 2^243`.
-   Zero characteristic-2 `GF(2^320)` operations anywhere in the book (`tooth_pac_two_x_ne_zero`).
+3. **`R_pac_grobner` (`R_7..R_9`, `R_13..R_14`):** polynomials with integer coefficients, in two modes:
+   - `subMode = 0`: sorted sparse merges in `ℤ[x_0..x_3]`, which give ideal membership with explicit
+     cofactors (`pacMergeBook_sound : PolyIdeal.Mem`), and
+   - `subMode = 1`: a univariate identity at one evaluation point, modulo four odd 61-bit primes
+     (`2^61 - 1`, `2^61 - 31`, `2^61 - 45`, `2^61 - 229`) with an `ℓ₁` bound below their product
+     (`pacCrt4Book_sound`). This is an identity of integers at that point, not ideal membership.
+   No operation of the book uses characteristic-2 field arithmetic (`tooth_pac_two_x_ne_zero`).
 4. **`R_cc_node` (`R_10`):** 0-hash ranked Union-Find congruence closure certifying
    `(u, rep[u], ccRank[u], why)` with strict `ccRank` descent (`ccBook_sound : EquivRel` and
    `ccBook_defEq_sound : DefEq`).
-5. **`DRGLINK/BUS/v1` Bridge (`R_0`, `R_11`, `R_12`):** Optional statement-fold and salted 48-byte
-   `DRGLINK/BUS/v1` export (`useBus = 1`) linking reflective proofs directly into `.zolean`
-   theorem certificates while keeping standalone core verification (`useBus = 0`) strictly 0-hash.
+5. **Statement digest and export (`R_0`, `R_11`, `R_12`, `R_15`):** every run hashes the problem its
+   checker read, header words included. A standalone run (`useBus = 0`) settles that digest; a run
+   with `useBus = 1` settles a salted 48-byte `DRGLINK/BUS/v1` commitment to a proposition carrying it.
+   `PanZk.ZkLean.ReflectiveTacticReceipt` proves what either says about the receiver's problem.
 -/
 
 namespace PanZk.ZkLean.ReflectiveTacticBooks
@@ -1128,9 +1130,56 @@ def SPoly.eval (env : Fin 4 → Int) : SPoly → Int
   | [] => 0
   | (m, c) :: rest => c * monEval env m + SPoly.eval env rest
 
-/-- Ideal membership in `ℤ[x₀, x₁, x₂, x₃]`: every common integer root of `gens` is a root of `g`. -/
+/-- `∑_j cs_j · gens_j` evaluated at an integer point. -/
+def SPoly.linComb (env : Fin 4 → Int) : List SPoly → List SPoly → Int
+  | c :: cs, p :: ps => c.eval env * p.eval env + SPoly.linComb env cs ps
+  | _, _ => 0
+
+/-- Ideal membership: there are integer cofactor polynomials, one per generator, with
+`g = ∑_j cs_j · gens_j` at every integer point. Integer polynomials that agree at every integer
+point have the same coefficients, so this is membership in the ideal of `ℤ[x₀, x₁, x₂, x₃]` that
+`gens` generate. -/
 def PolyIdeal.Mem (gens : List SPoly) (g : SPoly) : Prop :=
-  ∀ env : Fin 4 → Int, (∀ p ∈ gens, p.eval env = 0) → g.eval env = 0
+  ∃ cs : List SPoly, cs.length = gens.length ∧
+    ∀ env : Fin 4 → Int, g.eval env = SPoly.linComb env cs gens
+
+theorem SPoly.linComb_replicate_nil (env : Fin 4 → Int) :
+    ∀ gens : List SPoly, SPoly.linComb env (List.replicate gens.length []) gens = 0
+  | [] => rfl
+  | _ :: ps => by
+    simp [List.replicate_succ, SPoly.linComb, SPoly.eval, SPoly.linComb_replicate_nil env ps]
+
+/-- Adding the term `c · m` to the cofactor of generator `j` adds `c · m · gens_j`. -/
+theorem SPoly.linComb_modify (env : Fin 4 → Int) (m : BitVec 64) (c : Int) :
+    ∀ (cs gens : List SPoly) (j : Nat), cs.length = gens.length → j < gens.length →
+      SPoly.linComb env (cs.modify j ((m, c) :: ·)) gens =
+        SPoly.linComb env cs gens + c * monEval env m * (gens.getD j []).eval env
+  | [], p :: ps, _, h, _ => by simp at h
+  | _, [], _, _, hj => by simp at hj
+  | a :: cs, p :: ps, 0, _, _ => by
+    simp only [List.modify_zero_cons, SPoly.linComb, SPoly.eval, List.getD_cons_zero, Int.add_mul]
+    omega
+  | a :: cs, p :: ps, j + 1, h, hj => by
+    simp only [List.modify_succ_cons, SPoly.linComb, List.getD_cons_succ]
+    rw [SPoly.linComb_modify env m c cs ps j (by simpa using h) (by simpa using hj)]
+    omega
+
+/-- A member of the ideal vanishes at every common integer zero of the generators. The converse
+fails: `x` vanishes wherever `x²` does. -/
+theorem PolyIdeal.Mem.vanishes {gens : List SPoly} {g : SPoly} (h : PolyIdeal.Mem gens g)
+    (env : Fin 4 → Int) (hzero : ∀ p ∈ gens, p.eval env = 0) : g.eval env = 0 := by
+  obtain ⟨cs, hl, hg⟩ := h
+  rw [hg env]
+  clear hg hl
+  induction gens generalizing cs with
+  | nil => cases cs <;> rfl
+  | cons p ps ih =>
+    cases cs with
+    | nil => rfl
+    | cons c cs =>
+      simp only [SPoly.linComb]
+      rw [hzero p List.mem_cons_self, Int.mul_zero, Int.zero_add]
+      exact ih (fun q hq => hzero q (List.mem_cons_of_mem _ hq)) cs
 
 /-- Exact signed-integer multiplication of two `SignedCoeff` values. -/
 theorem signedCoeff_mul_eval (a b : SignedCoeff) (ha : a.WF) (hb : b.WF) :

@@ -410,15 +410,15 @@ theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
         dsimp only [ptrA, ptrB, ptrO, iAW, iBW, iOW, lenA, lenB, lenO, aMon, aCoeff, rawBMon, rawBCoeff, tMon, tCoeff, tCoeffW, cfg] at hsum0 ⊢
         omega
 
-/-- **Soundness of `R_13: pac_merge_driver` (`pacMergeDriver_sound`):** -/
+/-- **Soundness of `R_13: pac_merge_driver` (`pacMergeDriver_sound`):** if the accumulator is in the
+ideal, so is the goal. Each step adds its term to the cofactor of the generator it names. -/
 theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     {sponge : List (BitVec 64) → Prop} {r : SRec} {gens : List SPoly} {g : SPoly}
     (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
     (hreg : r.region = 13#64) (hst : r.status = 0#64)
     (hprob : PacMergeProblemAt heap r.arg1 gens g)
-    (env : Fin 4 → Int) (hzero : ∀ p ∈ gens, p.eval env = 0)
-    (hacc : (SPolySlice heap (r.carry.getD 0 0#64) 0 (r.carry.getD 1 0#64).toNat).eval env = 0) :
-    g.eval env = 0 := by
+    (hacc : PolyIdeal.Mem gens (SPolySlice heap (r.carry.getD 0 0#64) 0 (r.carry.getD 1 0#64).toNat)) :
+    PolyIdeal.Mem gens g := by
   induction hbook with
   | mk r0 calls hruns hsub ih =>
     obtain ⟨src, hsrc, hreg', hcl, rs, _, _, hst', hcalls, hrep⟩ := hruns
@@ -427,13 +427,13 @@ theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     let Pcall : SRec → Prop := fun c =>
       BookSem reflectiveTacticsSemBook heap sponge c ∧
       (c.region = 13#64 → c.status = 0#64 → PacMergeProblemAt heap c.arg1 gens g →
-        (SPolySlice heap (c.carry.getD 0 0#64) 0 (c.carry.getD 1 0#64).toNat).eval env = 0 →
-        g.eval env = 0)
+        PolyIdeal.Mem gens (SPolySlice heap (c.carry.getD 0 0#64) 0 (c.carry.getD 1 0#64).toNat) →
+        PolyIdeal.Mem gens g)
     have hlogOk : LogOk heap Pcall (evalSrc pacMergeDriverSrc r0.arg0 r0.arg1 r0.fuelIn r0.carry rs).log :=
       logOk_of_book hrep (fun c hc => ⟨hsub c (hcalls ▸ hc), fun hr hs hp ha => ih c (hcalls ▸ hc) hr hs hp ha⟩)
     refine evalSrc_wpLogC 13 "pac_merge_driver" 1 2 pacMergeDriverProg heap Pcall
       r0.arg0 r0.arg1 r0.fuelIn r0.carry hcl rs
-      (fun _ => g.eval env = 0)
+      (fun _ => PolyIdeal.Mem gens g)
       (fun V _ hV0 hV1 hVc => ?_) (hst'.trans hst) hlogOk
     dsimp only [pacMergeDriverProg]
     sem_vcgen_log
@@ -456,6 +456,9 @@ theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
       have hCallM : ∃ fIn fOut, Pcall ⟨8#64, 0#64, 0#64, fIn, 1#64, fOut, 0#64, [fCfg, 0#64, fPlan, 0#64]⟩ := by
         dsimp only [fCfg, fPlan, stepsPtr, numSteps, gnWord]; assumption
       obtain ⟨_, _, hBM, _⟩ := hCallM
+      obtain ⟨cs, hcsLen, hcs⟩ := hacc
+      refine ⟨cs, hcsLen, fun env => ?_⟩
+      have hacc := hcs env
       have hM := pacMerge_sound hBM rfl rfl env
       simp only [List.getD_eq_getElem?_getD, List.getElem?_cons_zero, Option.getD_some,
         show extractField64 0 32 0#64 = 0#64 by decide, show extractField64 32 32 0#64 = 0#64 by decide,
@@ -471,7 +474,7 @@ theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
       have hZeroO : (SPolySlice heap (heap (fCfg + 2#64)).1 0 (0#64 : BitVec 64).toNat).eval env = 0 := by
         rw [SPolySlice_empty _ _ _ _ (by simp)]; rfl
       have hNeg1 : (SignedCoeff.unpack 0x0000_0003#64).toInt = -1 := by decide
-      rw [hZeroO, hNeg1, Int.mul_one, Int.zero_add, ← hprob.2.2] at hM
+      rw [hZeroO, hNeg1, Int.mul_one, ← hprob.2.2] at hM
       omega
     · dsimp only [numSteps, gnWord] at hfin
       simp only [hfin] at *
@@ -484,7 +487,7 @@ theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
       have hCallM : ∃ fIn fOut, Pcall ⟨8#64, 0#64, 0#64, fIn, 1#64, fOut, 0#64, [mCfg, 0#64, sPlan, 0#64]⟩ := by
         dsimp only [mCfg, sPlan, sCell, stepsPtr]; assumption
       obtain ⟨_, _, hBM, _⟩ := hCallM
-      have hM := pacMerge_sound hBM rfl rfl env
+      have hM := pacMerge_sound hBM rfl rfl
       simp only [List.getD_eq_getElem?_getD, List.getElem?_cons_zero, Option.getD_some,
         show extractField64 0 32 0#64 = 0#64 by decide, show extractField64 32 32 0#64 = 0#64 by decide,
         bv64_zero_toNat] at hM
@@ -499,22 +502,24 @@ theorem pacMergeDriver_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
           SPolySlice heap (heap (stmtBase + genIdx)).1 0 (heap (stmtBase + genIdx)).2.toNat := by
         have := hprob.2.1 genIdx.toNat hgenLt
         rwa [hgenBv] at this
-      have hGenMem : gens.getD genIdx.toNat [] ∈ gens := by
-        have hlt : genIdx.toNat < gens.length := by rw [hprob.1]; exact hgenLt
-        have heq : gens.getD genIdx.toNat [] = gens[genIdx.toNat] := by simp [List.getD_eq_getElem?_getD, hlt]
-        rw [heq]; exact List.getElem_mem hlt
-      have hGenZero : (SPolySlice heap (heap (stmtBase + genIdx)).1 0 (heap (stmtBase + genIdx)).2.toNat).eval env = 0 := by
-        rw [← hGenEq]; exact hzero _ hGenMem
-      rw [hA1, hA2, hB1, hB2, hacc, hGenZero, Int.mul_zero, Int.add_zero] at hM
+      have hjLt : genIdx.toNat < gens.length := by rw [hprob.1]; exact hgenLt
+      rw [hA1, hA2, hB1, hB2, ← hGenEq] at hM
+      have hNextMem : PolyIdeal.Mem gens
+          (SPolySlice heap (heap (mCfg + 2#64)).1 0 (heap (mCfg + 2#64)).2.toNat) := by
+        obtain ⟨cs, hcsLen, hcs⟩ := hacc
+        refine ⟨cs.modify genIdx.toNat (((heap (mCfg + 3#64)).1,
+          (SignedCoeff.unpack (heap (mCfg + 3#64)).2).toInt) :: ·), by simpa using hcsLen, fun env => ?_⟩
+        rw [SPoly.linComb_modify env _ _ cs gens _ hcsLen hjLt, ← hcs env]
+        exact hM env
       have hCallNext : ∃ fIn fOut, Pcall ⟨13#64, r0.arg0 + 1#64, r0.arg1, fIn, 1#64, fOut, 0#64,
           [(heap (mCfg + 2#64)).1, (heap (mCfg + 2#64)).2]⟩ := by
         dsimp only [mCfg, sCell, stepsPtr]; assumption
       obtain ⟨_, _, _, hihNext⟩ := hCallNext
-      exact hihNext rfl rfl hprob (by simpa [List.getD_eq_getElem?_getD] using hM)
+      exact hihNext rfl rfl hprob (by simpa [List.getD_eq_getElem?_getD] using hNextMem)
 
 /-- **Master Theorem 3A (`pacMergeBook_sound` — Mode 0 Sparse Merge):**
 Any accepted `BookSem` execution of `R_7: pac_grobner` with `r.arg0 = 0#64` (`subMode = 0`)
-proves exact commutative-ring ideal membership `PolyIdeal.Mem gens g` in `ℤ[x₀, x₁, x₂, x₃]`! -/
+gives cofactors with `g = ∑_j cs_j · gens_j` in `ℤ[x₀, x₁, x₂, x₃]` (`PolyIdeal.Mem gens g`). -/
 theorem pacMergeBook_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     {sponge : List (BitVec 64) → Prop} {r : SRec} {gens : List SPoly} {g : SPoly}
     (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
@@ -540,10 +545,10 @@ theorem pacMergeBook_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
           sem_elim_wires; assumption)
         (hst'.trans hst) hlogOk
     obtain ⟨_, _, hB13⟩ := hDrv
-    intro env hzero
-    exact pacMergeDriver_sound hB13 rfl rfl hprob env hzero (by
-      simp only [List.getD_eq_getElem?_getD, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some]
-      rw [SPolySlice_empty _ _ _ _ (by simp)]; rfl)
+    exact pacMergeDriver_sound hB13 rfl rfl hprob
+      ⟨List.replicate gens.length [], by simp, fun env => by
+        simp only [List.getD_eq_getElem?_getD, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some]
+        rw [SPolySlice_empty _ _ _ _ (by simp), SPoly.linComb_replicate_nil]; rfl⟩
 
 /-- Univariate coefficient slice decoded from `heap` at `[ptr + start, ptr + len)`. -/
 def UniPolySlice (heap : BitVec 64 → BitVec 64 × BitVec 64) (ptr : BitVec 64) (start len : Nat) : List Int :=
@@ -1156,7 +1161,7 @@ theorem pacCrt4Sum_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
   induction hbook generalizing zAcc with
   | mk r0 calls hruns hsub ih =>
     obtain ⟨src, hsrc, hreg', hcl, rs, _, _, hst', hcalls, hrep⟩ := hruns
-    have heqSrc : src = pacCrt4SumSrc := (src_of_regionId hsrc).2.2.2.2.2.2.2.2.2.2.2.2.2.2 (hreg'.trans hreg)
+    have heqSrc : src = pacCrt4SumSrc := (src_of_regionId hsrc).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (hreg'.trans hreg)
     subst heqSrc
     let Pcall : SRec → Prop := fun c =>
       BookSem reflectiveTacticsSemBook heap sponge c ∧
@@ -1311,7 +1316,7 @@ theorem tooth_pac_two_x_ne_zero_merge (heap : BitVec 64 → BitVec 64 × BitVec 
     (hreg : r.region = 7#64) (hmode : r.arg0 = 0#64) :
     r.status ≠ 0#64 := by
   intro hok
-  have hmem := pacMergeBook_sound hbook hreg hok hmode hprob (fun _ => 1) (fun _ h => nomatch h)
+  have hmem := (pacMergeBook_sound hbook hreg hok hmode hprob).vanishes (fun _ => 1) (fun _ h => nomatch h)
   have h2 : SPoly.eval (fun _ => 1) [(1#64, (2 : Int))] = 2 := by decide
   rw [h2] at hmem; omega
 
@@ -1340,7 +1345,7 @@ theorem tooth_pac_nonmember_rejected (heap : BitVec 64 → BitVec 64 × BitVec 6
     (hreg : r.region = 7#64) (hmode : r.arg0 = 0#64) :
     r.status ≠ 0#64 := by
   intro hok
-  have hmem := pacMergeBook_sound hbook hreg hok hmode hprob (fun _ => 1) (by
+  have hmem := (pacMergeBook_sound hbook hreg hok hmode hprob).vanishes (fun _ => 1) (by
     intro p hp
     simp only [List.mem_singleton] at hp; subst hp; decide)
   have h2 : SPoly.eval (fun _ => 1) [(2#64, (1 : Int)), (0#64, (1 : Int))] = 2 := by decide

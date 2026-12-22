@@ -21,7 +21,7 @@ use panzk_zkvm::reflective_tactics::{
     build_cc_run, build_farkas_lia_run, build_lrat_rup_run, build_pac_crt4_run, build_pac_merge_run,
     build_u64_roundtrip_forall_lrat_cnf_and_steps, neg_lit, pack_monomial4, reflective_tactics_program,
     verify_pac_ideal_membership_zk, verify_reflective_zk, CcNodeWitness, CcTermNode, CcWhy,
-    PreparedReflectiveRun, ReflectiveMode,
+    PreparedReflectiveRun, ReflectiveProblem, SparsePolyZ,
 };
 use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemVmZkProof};
 use panzk_zkvm::zolean::{
@@ -113,13 +113,23 @@ pub fn handle_prove(body: &Value) -> (u16, Value) {
 // Reflective tactics (`reflective_tactics.sembook`)
 // ------------------------------------------------------------------------------------------------
 
-/// Which verifier the honest proof goes to.
-#[derive(Clone, Copy)]
+/// Which verifier the honest proof goes to. Both check it against the instance's own problem.
+#[derive(Clone)]
 enum ReflectiveVerifier {
     /// `verify_reflective_zk`.
     Plain,
-    /// `verify_pac_ideal_membership_zk` (accepts only exact sparse-merge `subMode = 0` proofs).
-    PacIdeal { sub_mode: u8 },
+    /// `verify_pac_ideal_membership_zk`, for the claim that `goal` is in the ideal of `gens`.
+    PacIdeal { gens: Vec<SparsePolyZ>, goal: SparsePolyZ },
+}
+
+impl ReflectiveVerifier {
+    /// The membership claim of a sparse-merge run.
+    fn ideal_of(run: &PreparedReflectiveRun) -> Self {
+        let ReflectiveProblem::PolyIdeal { gens, goal } = &run.problem else {
+            unreachable!("a sparse-merge run is about ideal membership")
+        };
+        Self::PacIdeal { gens: gens.clone(), goal: goal.clone() }
+    }
 }
 
 struct ReflectiveInstance {
@@ -221,11 +231,14 @@ fn reflective_instance(tactic: &str, trap: Option<&str>) -> ReflectiveInstance {
                     rule: "R_pac_grobner subMode 1 (R_9, R_14 CRT4 Horner)",
                     run: build_pac_crt4_run(2, &[vec![1, 0]], &[vec![2]], &[1, 2], None),
                     fuel: 8192,
-                    verifier: ReflectiveVerifier::PacIdeal { sub_mode: 1 },
+                    verifier: ReflectiveVerifier::PacIdeal {
+                        gens: vec![vec![(m_x, 1)]],
+                        goal: vec![(pack_monomial4([0; 4]), 2), (m_x, 1)],
+                    },
                     notes: vec![
                         "the single-point evaluation identity proves and verifies as a plain \
-                         reflective proof (plain_verify_accepted); the ideal-membership verifier \
-                         refuses subMode 1"
+                         reflective proof of that identity (plain_verify_accepted); the \
+                         ideal-membership verifier refuses it"
                             .into(),
                     ],
                 },
@@ -233,26 +246,28 @@ fn reflective_instance(tactic: &str, trap: Option<&str>) -> ReflectiveInstance {
                     // `(x + y)·x + (x + y)·y = x² + 2xy + y²`, which equals `x² + y²` only mod 2.
                     let mut goal = vec![(m_xx, 1i64), (m_yy, 1i64)];
                     goal.sort_by_key(|t| t.0);
+                    let run = build_pac_merge_run(&[g0], &goal, &[(0, m_x, 1), (0, m_y, 1)], None);
                     ReflectiveInstance {
                         statement: "x² + y² ∈ ⟨x + y⟩ in ℤ[x, y] via cofactors (x, y) \
                                     (holds only in characteristic 2: the 2xy residual survives over ℤ)"
                             .into(),
                         rule: "R_pac_grobner subMode 0 (R_7..R_8, R_13 exact sparse merge)",
-                        run: build_pac_merge_run(&[g0], &goal, &[(0, m_x, 1), (0, m_y, 1)], None),
+                        verifier: ReflectiveVerifier::ideal_of(&run),
+                        run,
                         fuel: 8192,
-                        verifier: ReflectiveVerifier::PacIdeal { sub_mode: 0 },
                         notes: Vec::new(),
                     }
                 }
                 _ => {
                     let mut goal = vec![(m_xx, 1i64), (m_xy, 2i64), (m_yy, 1i64)];
                     goal.sort_by_key(|t| t.0);
+                    let run = build_pac_merge_run(&[g0], &goal, &[(0, m_x, 1), (0, m_y, 1)], None);
                     ReflectiveInstance {
                         statement: "x² + 2xy + y² ∈ ⟨x + y⟩ in ℤ[x, y] via cofactors (x, y)".into(),
                         rule: "R_pac_grobner subMode 0 (R_7..R_8, R_13 exact sparse merge)",
-                        run: build_pac_merge_run(&[g0], &goal, &[(0, m_x, 1), (0, m_y, 1)], None),
+                        verifier: ReflectiveVerifier::ideal_of(&run),
+                        run,
                         fuel: 8192,
-                        verifier: ReflectiveVerifier::PacIdeal { sub_mode: 0 },
                         notes: Vec::new(),
                     }
                 }
@@ -427,20 +442,16 @@ fn run_reflective(
     let mut bytes = pf.to_bytes();
     out.insert("proof_bytes".into(), json!(bytes.len()));
 
-    let verify = |stmt, pf: &SemVmZkProof| match inst.verifier {
-        ReflectiveVerifier::Plain => verify_reflective_zk(stmt, profile, pf).map_err(|e| format!("{e:?}")),
-        ReflectiveVerifier::PacIdeal { sub_mode } => verify_pac_ideal_membership_zk(
-            stmt,
-            ReflectiveMode::PacGrobner,
-            sub_mode,
-            profile,
-            pf,
-        )
-        .map_err(|e| format!("{e:?}")),
-    };
+    let verify = |stmt, pf: &SemVmZkProof| match &inst.verifier {
+        ReflectiveVerifier::Plain => verify_reflective_zk(&inst.run.problem, stmt, profile, pf),
+        ReflectiveVerifier::PacIdeal { gens, goal } => {
+            verify_pac_ideal_membership_zk(gens, goal, stmt, profile, pf)
+        }
+    }
+    .map_err(|e| format!("{e:?}"));
 
     if trap == Some("single_point") {
-        let plain = verify_reflective_zk(&exec_p.statement, profile, &pf);
+        let plain = verify_reflective_zk(&inst.run.problem, &exec_p.statement, profile, &pf);
         out.insert("plain_verify_accepted".into(), json!(plain.is_ok()));
     }
 
@@ -888,7 +899,7 @@ mod tests {
         let proof = SemVmZkProof::from_bytes(&wire).unwrap();
         let inst = reflective_instance("farkas_lia", None);
         let statement = inst.run.execute(inst.fuel).unwrap().statement;
-        verify_reflective_zk(&statement, BinZkProfile::Standard128, &proof).unwrap();
+        verify_reflective_zk(&inst.run.problem, &statement, BinZkProfile::Standard128, &proof).unwrap();
         for trap in ["sat", "nonpositive"] {
             let v = prove(json!({"tactic": "farkas_lia", "trap": trap, "include_artifacts": true}));
             assert_refused(&v, "prove");

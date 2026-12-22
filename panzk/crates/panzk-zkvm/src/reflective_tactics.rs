@@ -1,20 +1,20 @@
 //! Pre-Verified Reflective Tactic Checkers (`reflective_tactics.sembook`) & `.zolean` `DRGLINK/BUS/v1` Bridge.
 //!
-//! Single-source Lean 4 `SemDsl` circuits, `sem_packed` layouts, and `#assert_std_axioms` soundness
-//! theorems live in `panzk/lean/PanZk/ZkLean/ReflectiveTacticBooks.lean` and its modular sub-libraries:
-//! * `R_1..R_4` (`R_lrat_rup` + `R_rup_assign` + `R_rup_clause_scan`): 0-hash, 0-mutable-RAM
-//!   generation-stamped LRAT RUP refutation checker (`lratRupBook_sound`,
-//!   `lratRupBook_u64_roundtrip_forall_sound`);
-//! * `R_5..R_6` (`R_farkas_lia` + `R_farkas_col`): Integer Linear Arithmetic Farkas refutation
-//!   checker (`farkasLiaBook_sound`);
-//! * `R_7..R_9, R_13..R_14` (`R_pac_grobner`): Characteristic-safe `ℤ[x_0..x_3]` polynomial ideal
-//!   membership checker in exact sparse-merge (`subMode = 0`, `pacMergeBook_sound`) and 4-prime
-//!   61-bit odd CRT Horner (`subMode = 1`, `pacCrt4Book_sound`) modes;
-//! * `R_10` (`R_cc_node`): 0-hash ranked Union-Find congruence closure (`ccBook_sound`,
-//!   `ccBook_defEq_sound`);
-//! * `R_0, R_11..R_12` (`reflective_root` + `bus_export` + `stmt_fold`): Statement folding over
-//!   `arena[2 .. 2 + stmtCells]` and salted 48-byte `DRGLINK/BUS/v1` commitment export linking
-//!   reflective proofs into `.zolean` theorem certificates (`reflective_zolean_bus_bridge_sound_on`).
+//! The regions, their emitter and their soundness proofs are Lean
+//! (`panzk/lean/PanZk/ZkLean/ReflectiveTacticBooks.lean` and the modules it imports):
+//! * `R_1..R_4`: LRAT RUP refutations (`lratRupBook_sound`);
+//! * `R_5..R_6`: Farkas refutations of integer linear systems (`farkasLiaBook_sound`);
+//! * `R_7..R_9, R_13..R_14`: ideal membership in `ℤ[x_0..x_3]` by sparse merges (`subMode = 0`,
+//!   `pacMergeBook_sound`), and an identity at one evaluation point modulo four 61-bit primes
+//!   (`subMode = 1`, `pacCrt4Book_sound`), which is not ideal membership;
+//! * `R_10`: congruence closure by a ranked union-find forest (`ccBook_sound`);
+//! * `R_0, R_11, R_12, R_15`: the root, which settles the digest of the problem the checker read
+//!   (`R_15`, `R_12`), or with `useBus = 1` a salted 48-byte `DRGLINK/BUS/v1` commitment to a
+//!   proposition carrying that digest (`R_11`).
+//!
+//! A receiver holds a [`ReflectiveProblem`] and checks a receipt against it: the public words of an
+//! accepted proof determine the problem (`PanZk.ZkLean.ReflectiveTacticReceipt`:
+//! `reflectiveReceipt_sound` for a standalone receipt, `reflectiveExport_sound` for an export).
 
 use std::sync::OnceLock;
 
@@ -28,7 +28,7 @@ use crate::zolean::{
 };
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
-/// Embedded Lean-emitted 15-region `reflective_tactics.sembook` binary.
+/// Embedded Lean-emitted 16-region `reflective_tactics.sembook` binary.
 pub const REFLECTIVE_TACTICS_SEMBOOK: &[u8] =
     include_bytes!("../artifacts/zolean/reflective_tactics.sembook");
 
@@ -188,7 +188,7 @@ impl PairArena {
 }
 
 /// Bus-export configuration read by `R_11: bus_export` when `useBus = 1`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReflectiveBusConfig {
     pub schema: u64,
     pub pred_const_id: u64,
@@ -212,43 +212,156 @@ impl ReflectiveBusConfig {
             salt,
         })
     }
+
+    /// The port commitment this opens to for a problem digest.
+    pub fn commit48(&self, stmt_digest: [u64; 4]) -> BinDigest {
+        drglink_bus_commit48(
+            self.schema,
+            compute_reflective_pred_expr_hash(self.pred_const_id, stmt_digest),
+            self.salt,
+        )
+    }
 }
 
-/// Compute the 256-bit statement digest `(d0, d1, d2, d3)` folded by `R_11: bus_export` + `R_12: stmt_fold`
-/// over `arena_words[4 .. 4 + 2 * stmt_cells]` (`cells[2 .. 2 + stmt_cells]`).
-pub fn compute_reflective_stmt_digest(
-    mode: ReflectiveMode,
-    sub_mode: u8,
-    arena_words: &[u64],
-    stmt_cells: usize,
-) -> [u64; 4] {
-    assert!(stmt_cells > 0, "stmt_cells must be positive");
-    let mut acc = ts12([
-        DOM_REFL_STMT,
-        mode as u64,
-        sub_mode as u64,
-        stmt_cells as u64,
-        0,
-        0,
-        0,
-        0,
-    ]);
-    for idx in 0..stmt_cells {
-        let off = (2 + idx) * 2;
-        let fst = arena_words[off];
-        let snd = arena_words[off + 1];
-        acc = ts12([
-            acc[0],
-            acc[1],
-            acc[2],
-            acc[3],
-            fst,
-            snd,
-            idx as u64,
-            stmt_cells as u64,
-        ]);
+/// First arena cell of the statement (`R_15` requires it).
+const STMT_BASE: u64 = 2;
+
+/// The statement a digest commits to: `PanZk.ZkLean.ReflectiveTacticBooks.TacticStatement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflectiveStatement {
+    pub mode: ReflectiveMode,
+    pub sub_mode: u8,
+    /// The header words that say how the checking region reads the cells.
+    pub header: [u64; 4],
+    /// The cells `2, 3, ..` of the arena.
+    pub cells: Vec<[u64; 2]>,
+}
+
+impl ReflectiveStatement {
+    /// The 256-bit problem digest of `R_15` and `R_12`.
+    pub fn digest(&self) -> [u64; 4] {
+        let n = self.cells.len() as u64;
+        let h = self.header;
+        let first = ts12([DOM_REFL_STMT, self.mode as u64, self.sub_mode as u64, n, h[0], h[1], h[2], h[3]]);
+        self.cells.iter().enumerate().fold(first, |a, (k, c)| {
+            ts12([a[0], a[1], a[2], a[3], c[0], c[1], k as u64, n])
+        })
     }
-    acc
+
+    /// The request header a root call on this statement carries as public `arg1`.
+    pub fn request_header(&self, use_bus: bool) -> u64 {
+        pack_refl_req_hdr(self.mode, use_bus, self.sub_mode)
+    }
+}
+
+/// A problem a receipt can be about, as a receiver writes it down:
+/// `PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem`. Its statement cells and header words are a
+/// function of the problem alone, and the test `reflective_stmt_digests_match_lean_statements`
+/// compares their digests with the ones Lean evaluates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReflectiveProblem {
+    /// A CNF, literals `2 * var + sign`. A receipt says it is unsatisfiable.
+    Cnf(Vec<Vec<u32>>),
+    /// Rows `a · x <= b` in `n_vars` unknowns. A receipt says no integer point satisfies them.
+    Linear { n_vars: usize, rows: Vec<(Vec<i64>, i64)> },
+    /// A receipt says `goal` is in the ideal of `ℤ[x_0..x_3]` that `gens` generate.
+    PolyIdeal { gens: Vec<SparsePolyZ>, goal: SparsePolyZ },
+    /// Univariate polynomials, highest degree first. A receipt says `goal(point)` is an integer
+    /// combination of the `gens(point)`; it says nothing about other points.
+    PolyPoint { point: u32, gens: Vec<Vec<i64>>, goal: Vec<i64> },
+    /// A receipt says `query.0 = query.1` follows from `hyps` by congruence over `nodes`.
+    Congruence { nodes: Vec<CcTermNode>, hyps: Vec<(u32, u32)>, query: (u32, u32) },
+}
+
+fn coeff_word(c: i64) -> Result<u64, SemVmError> {
+    if c.unsigned_abs() >= 1 << 31 {
+        return Err(SemVmError::InvalidStatement("a coefficient does not fit in 31 bits".into()));
+    }
+    Ok(pack_signed_coeff(c))
+}
+
+/// Descriptors `(pointer, length)`, the generators' cells, the goal's cells; and the header words
+/// `(number of generators, goal offset from the statement base, goal length)`.
+#[allow(clippy::type_complexity)]
+fn poly_cells<T: Copy>(
+    gens: &[Vec<T>],
+    goal: &[T],
+    cell: impl Fn(T) -> Result<[u64; 2], SemVmError>,
+) -> Result<([u64; 3], Vec<[u64; 2]>), SemVmError> {
+    let mut cells = Vec::new();
+    let mut off = gens.len() as u64;
+    for g in gens {
+        cells.push([STMT_BASE + off, g.len() as u64]);
+        off += g.len() as u64;
+    }
+    for &t in gens.iter().flatten().chain(goal) {
+        cells.push(cell(t)?);
+    }
+    Ok(([gens.len() as u64, off, goal.len() as u64], cells))
+}
+
+impl ReflectiveProblem {
+    /// The statement cells and header words, refused when a size does not fit the encoding
+    /// (Lean `TacticProblem.WF`).
+    pub fn statement(&self) -> Result<ReflectiveStatement, SemVmError> {
+        let bad = |what: &str| SemVmError::InvalidStatement(what.into());
+        let (mode, sub_mode, header, cells) = match self {
+            Self::Cnf(cnf) => {
+                let lits: usize = cnf.iter().map(Vec::len).sum();
+                let mut cells = Vec::with_capacity(lits + cnf.len());
+                let mut table = Vec::with_capacity(cnf.len());
+                for cl in cnf {
+                    let base = STMT_BASE + cells.len() as u64;
+                    table.push([if cl.is_empty() { 0 } else { base }, 0]);
+                    for (i, &lit) in cl.iter().enumerate() {
+                        let next = if i + 1 < cl.len() { base + i as u64 + 1 } else { 0 };
+                        cells.push([lit as u64, next]);
+                    }
+                }
+                cells.append(&mut table);
+                (ReflectiveMode::LratRup, 0, [cnf.len() as u64, lits as u64, 0, 0], cells)
+            }
+            Self::Linear { n_vars, rows } => {
+                if rows.iter().any(|(a, _)| a.len() != *n_vars) {
+                    return Err(bad("a row does not have one coefficient per unknown"));
+                }
+                let mut cells = Vec::with_capacity((n_vars + 1) * rows.len());
+                for col in 0..=*n_vars {
+                    for (a, b) in rows {
+                        cells.push([coeff_word(*a.get(col).unwrap_or(b))?, 0]);
+                    }
+                }
+                (ReflectiveMode::FarkasLia, 0, [*n_vars as u64, rows.len() as u64, 0, 0], cells)
+            }
+            Self::PolyIdeal { gens, goal } => {
+                let (h, cells) = poly_cells(gens, goal, |(m, c)| Ok([m, coeff_word(c)?]))?;
+                (ReflectiveMode::PacGrobner, 0, [h[0], h[1], h[2], 0], cells)
+            }
+            Self::PolyPoint { point, gens, goal } => {
+                let (h, cells) = poly_cells(gens, goal, |c| Ok([coeff_word(c)?, 0]))?;
+                (ReflectiveMode::PacGrobner, 1, [h[0], h[1], h[2], *point as u64], cells)
+            }
+            Self::Congruence { nodes, hyps, query } => {
+                let n = nodes.len() as u64;
+                if query.0 as u64 >= n || query.1 as u64 >= n {
+                    return Err(bad("the query names a node outside the DAG"));
+                }
+                let mut cells: Vec<[u64; 2]> = nodes
+                    .iter()
+                    .map(|nd| match *nd {
+                        CcTermNode::Atom(sym) => [pack32(0, sym), 0],
+                        CcTermNode::App(f, a) => [pack32(1, f), a as u64],
+                    })
+                    .collect();
+                cells.extend(hyps.iter().chain([query]).map(|&(l, r)| [l as u64, r as u64]));
+                (ReflectiveMode::UnionFindCc, 0, [n, hyps.len() as u64, 0, 0], cells)
+            }
+        };
+        if cells.is_empty() || cells.len() >= 1 << 32 {
+            return Err(bad("the statement has no cells, or 2^32 or more"));
+        }
+        Ok(ReflectiveStatement { mode, sub_mode, header, cells })
+    }
 }
 
 /// Compute the exact `zkLean` `exprHash` of `App^4(Const(pred_const_id, []), Lit(d0), Lit(d1), Lit(d2), Lit(d3))`
@@ -307,6 +420,7 @@ pub fn compute_reflective_bus_settled_root(
 /// Prepared `reflective_tactics.sembook` arena ready for native execution and hiding ZK proving.
 #[derive(Clone, Debug)]
 pub struct PreparedReflectiveRun {
+    pub problem: ReflectiveProblem,
     pub mode: ReflectiveMode,
     pub sub_mode: u8,
     pub stmt_cells: usize,
@@ -318,15 +432,25 @@ pub struct PreparedReflectiveRun {
 }
 
 impl PreparedReflectiveRun {
+    /// The arena with a problem's statement cells, before the checker's witness cells.
+    fn begin(problem: &ReflectiveProblem) -> (PairArena, ReflectiveStatement) {
+        let stmt = problem.statement().expect("the problem fits the statement encoding");
+        let mut ar = PairArena::with_reserved_header();
+        assert_eq!(ar.next_cell() as u64, STMT_BASE);
+        for c in &stmt.cells {
+            ar.push_cell(c[0], c[1]);
+        }
+        (ar, stmt)
+    }
+
     fn finalize(
         mut ar: PairArena,
-        mode: ReflectiveMode,
-        sub_mode: u8,
-        stmt_cells: usize,
+        problem: ReflectiveProblem,
+        stmt: ReflectiveStatement,
         tactic_ptr: u32,
         bus_cfg: Option<ReflectiveBusConfig>,
     ) -> Self {
-        let stmt_digest = compute_reflective_stmt_digest(mode, sub_mode, &ar.words, stmt_cells);
+        let stmt_digest = stmt.digest();
         let (bus_ptr, bus_export) = match bus_cfg {
             None => (0u32, None),
             Some(cfg) => {
@@ -334,18 +458,17 @@ impl PreparedReflectiveRun {
                 ar.push_cell(cfg.salt[0], cfg.salt[1]);
                 ar.push_cell(cfg.salt[2], cfg.salt[3]);
                 let eh = compute_reflective_pred_expr_hash(cfg.pred_const_id, stmt_digest);
-                let c48 = drglink_bus_commit48(cfg.schema, eh, cfg.salt);
-                (bp, Some((cfg, eh, c48)))
+                (bp, Some((cfg, eh, cfg.commit48(stmt_digest))))
             }
         };
         ar.set_cell(1, tactic_ptr as u64, bus_ptr as u64);
-        let packed_hdr = pack_refl_req_hdr(mode, bus_export.is_some(), sub_mode);
         Self {
-            mode,
-            sub_mode,
-            stmt_cells,
+            problem,
+            mode: stmt.mode,
+            sub_mode: stmt.sub_mode,
+            stmt_cells: stmt.cells.len(),
             req_ptr: 1,
-            packed_hdr,
+            packed_hdr: stmt.request_header(bus_export.is_some()),
             arena_words: ar.words,
             stmt_digest,
             bus_export,
@@ -364,15 +487,11 @@ impl PreparedReflectiveRun {
             self.arena_words.clone(),
         )?;
         if exec.statement.outcome == SemOutcome::Ok {
-            if let Some((_, _, ref c48)) = self.bus_export {
-                let want = compute_reflective_bus_settled_root(self.mode, self.sub_mode, c48);
-                assert_eq!(exec.statement.settled_root, want);
-            } else {
-                assert_eq!(
-                    exec.statement.settled_root,
-                    [1, self.mode as u64, 2, self.stmt_cells as u64]
-                );
-            }
+            let want = match &self.bus_export {
+                Some((_, _, c48)) => compute_reflective_bus_settled_root(self.mode, self.sub_mode, c48),
+                None => self.stmt_digest,
+            };
+            assert_eq!(exec.statement.settled_root, want);
         }
         Ok(exec)
     }
@@ -416,16 +535,52 @@ impl PreparedReflectiveRun {
     }
 }
 
-/// Verify a standalone or bus-exporting `reflective_tactics.sembook` ZK proof (`ZKU1`).
+/// Verify that a proof is a receipt for the receiver's own `problem`.
+///
+/// The request header fixes the mode and that there is no export, and the settled root has to be the
+/// digest computed here from `problem` (Lean `reflectiveReceipt_sound`).
 pub fn verify_reflective_zk(
+    problem: &ReflectiveProblem,
     stmt: &SemVmStatement,
     profile: BinZkProfile,
     proof: &SemVmZkProof,
 ) -> Result<(), SemVmError> {
+    let want = problem.statement()?;
+    verify_reflective_root(want.request_header(false), want.digest(), stmt, profile, proof)
+}
+
+/// Verify that a proof exports the port commitment `opening` opens for the receiver's own `problem`,
+/// and return that commitment (Lean `reflectiveExport_sound`).
+pub fn verify_reflective_export_zk(
+    problem: &ReflectiveProblem,
+    opening: &ReflectiveBusConfig,
+    stmt: &SemVmStatement,
+    profile: BinZkProfile,
+    proof: &SemVmZkProof,
+) -> Result<BinDigest, SemVmError> {
+    let want = problem.statement()?;
+    let commit48 = opening.commit48(want.digest());
+    let root = compute_reflective_bus_settled_root(want.mode, want.sub_mode, &commit48);
+    verify_reflective_root(want.request_header(true), root, stmt, profile, proof)?;
+    Ok(commit48)
+}
+
+fn verify_reflective_root(
+    request_header: u64,
+    settled_root: [u64; 4],
+    stmt: &SemVmStatement,
+    profile: BinZkProfile,
+    proof: &SemVmZkProof,
+) -> Result<(), SemVmError> {
+    let refuse = |what: &str| Err(SemVmError::InvalidStatement(what.into()));
     if stmt.outcome != SemOutcome::Ok || stmt.entry_region != 0 {
-        return Err(SemVmError::InvalidStatement(
-            "reflective proof must settle entry_region=0 with Ok".into(),
-        ));
+        return refuse("reflective proof must settle entry_region=0 with Ok");
+    }
+    if stmt.arg1 != request_header {
+        return refuse("the request header is not the one of the receiver's problem");
+    }
+    if stmt.settled_root != settled_root {
+        return refuse("the settled root is not the one of the receiver's problem");
     }
     if !matches!(proof.opening, ZkSlabOpening::Uniform(_)) {
         return Err(SemVmError::Opening(
@@ -468,26 +623,13 @@ pub fn build_lrat_rup_run(
     bus_cfg: Option<ReflectiveBusConfig>,
 ) -> PreparedReflectiveRun {
     assert!(!orig_clauses.is_empty() && !steps.is_empty());
-    let mut ar = PairArena::with_reserved_header();
-    assert_eq!(ar.next_cell(), 2, "stmtBase must be 2");
-
-    // 1. Allocate original CNF literal lists in `[2 .. 2 + orig_lit_count)`:
-    let mut orig_ptrs = Vec::with_capacity(orig_clauses.len());
-    for cl in orig_clauses {
-        let words: Vec<u64> = cl.iter().map(|&l| l as u64).collect();
-        orig_ptrs.push(ar.alloc_word_list(&words));
-    }
-    let orig_lit_count = (ar.next_cell() - 2) as usize;
+    let problem = ReflectiveProblem::Cnf(orig_clauses.to_vec());
+    // 1-2. The literal lists, then `clauseTbl[0 .. m_orig]`:
+    let (mut ar, stmt) = PreparedReflectiveRun::begin(&problem);
     let m_orig = orig_clauses.len();
     let n_steps = steps.len();
-
-    // 2. Allocate `clauseTbl[0 .. m_orig]` in `[2 + orig_lit_count .. 2 + orig_lit_count + m_orig)`:
-    let clause_tbl = ar.next_cell();
-    for &p in &orig_ptrs {
-        ar.push_cell(p as u64, 0);
-    }
-    let stmt_cells = orig_lit_count + m_orig;
-    assert_eq!(ar.next_cell() as usize, 2 + stmt_cells);
+    let orig_lit_count = stmt.cells.len() - m_orig;
+    let clause_tbl = STMT_BASE as u32 + orig_lit_count as u32;
 
     // 3. Immediately follow `clauseTbl` with `n_steps` slots `clauseTbl[m_orig .. m_orig + n_steps]`
     //    (outside `stmt_cells`, then fill in learned clause literal-list pointers):
@@ -609,7 +751,7 @@ pub fn build_lrat_rup_run(
         ar.push_cell(pm, 0);
     }
 
-    let tactic_ptr = ar.push_cell(2, stmt_cells as u64);
+    let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
     ar.push_cell(
         pack32(m_orig as u32, n_steps as u32),
         pack32(orig_lit_count as u32, total_rows),
@@ -617,14 +759,7 @@ pub fn build_lrat_rup_run(
     ar.push_cell(assign_tbl as u64, conflict_tbl as u64);
     ar.push_cell(rup_plan_tbl as u64, 0);
 
-    PreparedReflectiveRun::finalize(
-        ar,
-        ReflectiveMode::LratRup,
-        0,
-        stmt_cells,
-        tactic_ptr,
-        bus_cfg,
-    )
+    PreparedReflectiveRun::finalize(ar, problem, stmt, tactic_ptr, bus_cfg)
 }
 
 /// Construct the exact 258-variable, 643-clause Tseitin bitblasted CNF `u64RoundtripNegCnf`
@@ -722,16 +857,13 @@ pub fn build_u64_roundtrip_forall_lrat_run(
     build_lrat_rup_run(&cnf, &steps, bus_cfg)
 }
 
-/// Self-verifying two-proof `DRGLINK/BUS/v1` bundle linking a `reflective_tactics.sembook` proof
-/// (`R_lrat_rup` + `R_11: bus_export`) into a `.zolean` theorem certificate (`zklean_semvm.sembook`)
-/// with **zero synthetic `Axiom`s in `EnvRoot`**.
+/// A `reflective_tactics.sembook` proof that exports a proposition on a `DRGLINK/BUS/v1` port, and a
+/// `.zolean` theorem certificate (`zklean_semvm.sembook`) that imports it.
 #[derive(Clone, Debug)]
 pub struct ReflectiveLinkedZoleanBundle {
-    pub mode: ReflectiveMode,
-    pub sub_mode: u8,
-    pub pred_const_id: u64,
-    pub stmt_digest: [u64; 4],
-    pub bus_commit48: BinDigest,
+    /// The opening of the port commitment. The receiver holds the problem the commitment names, so
+    /// the salt hides nothing from it, and with the salt it recomputes the commitment.
+    pub opening: ReflectiveBusConfig,
     pub reflective_stmt: SemVmStatement,
     pub reflective_proof: SemVmZkProof,
     pub zolean_cert: ZoleanCert,
@@ -743,32 +875,31 @@ impl ReflectiveLinkedZoleanBundle {
         self.reflective_proof.to_bytes().len() + self.zolean_cert.to_bytes().len()
     }
 
-    /// **Conditional** verification (`REVIEW_06 H-3`): checks `reflective_proof` and binds slot 1
-    /// (`bus_commit48`), while slot 0 (`expected_bridge_commit48`) remains an undischarged open
-    /// import (`verify_with_open_imports`). For a closed theorem check discharging slot 0 with a
-    /// real proof certificate, call [`Self::verify_with_bridge_cert`].
+    /// Verify the tactic proof for the receiver's own `problem` and that its export is import slot 1
+    /// of the theorem certificate. Import slot 0, the implication from the exported proposition to
+    /// the goal, stays an assumption: `expected_bridge_commit48` is the commitment the receiver
+    /// accepts for it. [`Self::verify_with_bridge_cert`] discharges it with a proof.
     pub fn verify_conditional(
         &self,
         expected_env_root: &BinDigest,
         expected_goal_hash: &BinDigest,
-        expected_stmt_digest: [u64; 4],
+        problem: &ReflectiveProblem,
         expected_bridge_commit48: &BinDigest,
         profile: BinZkProfile,
         target: BinTarget,
     ) -> Result<(), ZoleanError> {
-        if self.stmt_digest != expected_stmt_digest {
+        if self.opening.schema != ZOLEAN_PROP_BUS_SCHEMA {
             return Err(ZoleanError::StatementMismatch(
-                "reflective statement digest mismatch",
+                "the tactic export is not a proposition port",
             ));
         }
-        let want_settled =
-            compute_reflective_bus_settled_root(self.mode, self.sub_mode, &self.bus_commit48);
-        if self.reflective_stmt.settled_root != want_settled {
-            return Err(ZoleanError::StatementMismatch(
-                "reflective settled_root does not bind bus_commit48",
-            ));
-        }
-        verify_reflective_zk(&self.reflective_stmt, profile, &self.reflective_proof)?;
+        let bus_commit48 = verify_reflective_export_zk(
+            problem,
+            &self.opening,
+            &self.reflective_stmt,
+            profile,
+            &self.reflective_proof,
+        )?;
 
         if self.zolean_cert.env_root != *expected_env_root {
             return Err(ZoleanError::StatementMismatch(
@@ -792,7 +923,7 @@ impl ReflectiveLinkedZoleanBundle {
         {
             return Err(ZoleanError::Codec);
         }
-        if p_hyp.commit != self.bus_commit48 {
+        if p_hyp.commit != bus_commit48 {
             return Err(ZoleanError::StatementMismatch(
                 "zolean ImportHyp slot 1 commit48 does not match reflective_tactics bus_export",
             ));
@@ -813,8 +944,8 @@ impl ReflectiveLinkedZoleanBundle {
         self.zolean_cert.verify_with_open_imports(profile, target)
     }
 
-    /// Closed end-to-end verification discharging BOTH open imports of `zolean_cert` (`REVIEW_06 H-3`):
-    /// slot 0 via a closed `bridge_imp_cert` exporting `P -> Q`, and slot 1 via `reflective_proof`.
+    /// Verify with both imports discharged: slot 0 by a closed `bridge_imp_cert` exporting `P -> Q`,
+    /// slot 1 by the tactic proof exporting `P`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_with_bridge_cert(
         &self,
@@ -822,7 +953,7 @@ impl ReflectiveLinkedZoleanBundle {
         expected_env_root: &BinDigest,
         expected_bridge_goal_hash: &BinDigest,
         expected_goal_hash: &BinDigest,
-        expected_stmt_digest: [u64; 4],
+        problem: &ReflectiveProblem,
         profile: BinZkProfile,
         target: BinTarget,
     ) -> Result<(), ZoleanError> {
@@ -844,7 +975,7 @@ impl ReflectiveLinkedZoleanBundle {
         self.verify_conditional(
             expected_env_root,
             expected_goal_hash,
-            expected_stmt_digest,
+            problem,
             &bridge_exp.commit,
             profile,
             target,
@@ -1092,7 +1223,6 @@ pub fn prove_u64_roundtrip_forall_lrat_linked_zolean(
     };
 
     let run = build_u64_roundtrip_forall_lrat_run(Some(bus_cfg));
-    let (_, _, bus_commit48) = run.bus_export.expect("bus_export enabled");
     let (refl_exec, refl_pf) = match refl_seed_opt {
         None => run.prove_zk(1 << 20, profile, [0u8; 32])?,
         #[cfg(any(test, feature = "deterministic-testing"))]
@@ -1114,11 +1244,7 @@ pub fn prove_u64_roundtrip_forall_lrat_linked_zolean(
 
     Ok((
         ReflectiveLinkedZoleanBundle {
-            mode: ReflectiveMode::LratRup,
-            sub_mode: 0,
-            pred_const_id,
-            stmt_digest: run.stmt_digest,
-            bus_commit48,
+            opening: bus_cfg,
             reflective_stmt: refl_exec.statement,
             reflective_proof: refl_pf,
             zolean_cert,
@@ -1133,17 +1259,9 @@ pub fn prove_u64_roundtrip_forall_lrat_linked_zolean(
 
 /// Build a `PreparedReflectiveRun` for `R_farkas_lia` (`mode = 1`).
 ///
-/// `ineqs` is a list of `k` inequalities `a_{i,0} x_0 + ... + a_{i,n-1} x_{n-1} + c_i <= 0`
-/// represented as `(coeffs: Vec<i64>, rhs_const: i64)`, and `multipliers` are non-negative Farkas
-/// weights `lambda_i < 2^30` such that `sum_i lambda_i a_{i,j} = 0` for all `j < n` and
-/// `sum_i lambda_i c_i > 0` (`posSum < negSum` on negated RHS, i.e., `c_i` stored with negated sign
-/// so `posNext < negNext` in `R_6: farkas_col`!).
-///
-/// Specifically, `R_6: farkas_col` checks `posNext == negNext` on variable columns `0..n-1` and
-/// `posNext < negNext` on column `n` (`isRhs = 1`), proving `sum_i lambda_i * col_n[i] < 0`, i.e.,
-/// `A x <= b` (`A x - b <= 0`, where `col_n[i] = -b_i`) has `sum_i lambda_i (-b_i) < 0`? Wait:
-/// `A x >= b` / `A x + c >= 0`: when `sum_i lambda_i a_{i,j} = 0` and `sum_i lambda_i b_i < 0` for
-/// `A x >= 0` (`<= b_i`), `0 <= A x` yet `lambda^T A x = 0 <= lambda^T b < 0`, contradiction!
+/// `ineq_rows` are the inequalities `a_i · x <= b_i`, and `multipliers` are Farkas weights
+/// `0 <= lambda_i < 2^30` with `sum_i lambda_i a_{i,j} = 0` for every unknown `j` and
+/// `sum_i lambda_i b_i < 0`: a common solution would give `0 <= sum_i lambda_i b_i < 0`.
 pub fn build_farkas_lia_run(
     n_vars: usize,
     ineq_rows: &[(Vec<i64>, i64)],
@@ -1152,21 +1270,8 @@ pub fn build_farkas_lia_run(
 ) -> PreparedReflectiveRun {
     let k_ineqs = ineq_rows.len();
     assert!(k_ineqs > 0 && multipliers.len() == k_ineqs);
-    let mut ar = PairArena::with_reserved_header();
-    assert_eq!(ar.next_cell(), 2);
-
-    // Column-major statement layout in `arena[2 .. 2 + (n_vars + 1) * k_ineqs]`:
-    for col in 0..n_vars {
-        for (coeffs, _) in ineq_rows {
-            assert_eq!(coeffs.len(), n_vars);
-            ar.push_cell(pack_signed_coeff(coeffs[col]), 0);
-        }
-    }
-    for &(_, rhs_b) in ineq_rows {
-        ar.push_cell(pack_signed_coeff(rhs_b), 0);
-    }
-    let stmt_cells = (n_vars + 1) * k_ineqs;
-    assert_eq!(ar.next_cell() as usize, 2 + stmt_cells);
+    let problem = ReflectiveProblem::Linear { n_vars, rows: ineq_rows.to_vec() };
+    let (mut ar, stmt) = PreparedReflectiveRun::begin(&problem);
 
     let lam_tbl = ar.next_cell();
     for &lam in multipliers {
@@ -1174,17 +1279,10 @@ pub fn build_farkas_lia_run(
         ar.push_cell(lam as u64, 0);
     }
 
-    let tactic_ptr = ar.push_cell(2, stmt_cells as u64);
+    let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
     ar.push_cell(pack32(n_vars as u32, k_ineqs as u32), lam_tbl as u64);
 
-    PreparedReflectiveRun::finalize(
-        ar,
-        ReflectiveMode::FarkasLia,
-        0,
-        stmt_cells,
-        tactic_ptr,
-        bus_cfg,
-    )
+    PreparedReflectiveRun::finalize(ar, problem, stmt, tactic_ptr, bus_cfg)
 }
 
 // ============================================================================
@@ -1257,26 +1355,10 @@ pub fn build_pac_merge_run(
     bus_cfg: Option<ReflectiveBusConfig>,
 ) -> PreparedReflectiveRun {
     assert!(!gens.is_empty());
-    let mut ar = PairArena::with_reserved_header();
-    assert_eq!(ar.next_cell(), 2);
-
-    // Reserve `[2 .. 2 + num_gens)` for generator descriptors `(genPtr, genLen)`:
+    let problem = ReflectiveProblem::PolyIdeal { gens: gens.to_vec(), goal: goal.clone() };
+    let (mut ar, stmt) = PreparedReflectiveRun::begin(&problem);
     let num_gens = gens.len();
-    for _ in 0..num_gens {
-        ar.push_cell(0, 0);
-    }
-    for (gi, g) in gens.iter().enumerate() {
-        let g_ptr = ar.next_cell();
-        for &(mon, c) in g {
-            ar.push_cell(mon, pack_signed_coeff(c));
-        }
-        ar.set_cell(2 + (gi as u32), g_ptr as u64, g.len() as u64);
-    }
-    let goal_ptr = ar.next_cell();
-    for &(mon, c) in goal {
-        ar.push_cell(mon, pack_signed_coeff(c));
-    }
-    let stmt_cells = (ar.next_cell() - 2) as usize;
+    let goal_ptr = (STMT_BASE + stmt.header[1]) as u32;
 
     // Build intermediate merge steps:
     let mut acc: SparsePolyZ = Vec::new();
@@ -1364,39 +1446,28 @@ pub fn build_pac_merge_run(
     ar.push_cell(final_cfg_ptr as u64, final_plan_ptr as u64);
     ar.push_cell(0, 0);
 
-    let tactic_ptr = ar.push_cell(2, stmt_cells as u64);
+    let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
     ar.push_cell(
         pack32(num_gens as u32, goal_ptr),
         pack32(goal.len() as u32, term_steps.len() as u32),
     );
     ar.push_cell(steps_ptr as u64, 0);
 
-    PreparedReflectiveRun::finalize(
-        ar,
-        ReflectiveMode::PacGrobner,
-        0,
-        stmt_cells,
-        tactic_ptr,
-        bus_cfg,
-    )
+    PreparedReflectiveRun::finalize(ar, problem, stmt, tactic_ptr, bus_cfg)
 }
 
-/// Verify a PAC polynomial ideal-membership ZK proof (`REVIEW_06 C-1`): strictly requires
-/// `mode == ReflectiveMode::PacGrobner && sub_mode == 0` (exact sparse-monomial merge over
-/// `ℤ[x_0..x_3]`), rejecting single-point `subMode = 1` CRT4 evaluation identities as ideal proofs.
+/// Verify that the receiver's own `goal` is in the ideal of `ℤ[x_0..x_3]` its own `gens` generate
+/// (Lean `pacReceipt_mem`). A proof of the one-point identity (`subMode = 1`) has another request
+/// header and is refused.
 pub fn verify_pac_ideal_membership_zk(
+    gens: &[SparsePolyZ],
+    goal: &SparsePolyZ,
     stmt: &SemVmStatement,
-    mode: ReflectiveMode,
-    sub_mode: u8,
     profile: BinZkProfile,
     proof: &SemVmZkProof,
-) -> Result<(), ZoleanError> {
-    if mode != ReflectiveMode::PacGrobner || sub_mode != 0 {
-        return Err(ZoleanError::StatementMismatch(
-            "PAC ideal membership requires exact sparse-merge mode (subMode = 0); single-point CRT4 (subMode = 1) is not an ideal proof",
-        ));
-    }
-    Ok(verify_reflective_zk(stmt, profile, proof)?)
+) -> Result<(), SemVmError> {
+    let problem = ReflectiveProblem::PolyIdeal { gens: gens.to_vec(), goal: goal.clone() };
+    verify_reflective_zk(&problem, stmt, profile, proof)
 }
 
 /// Build a **single-point** 4-prime 61-bit odd CRT Horner evaluation identity (`mode = 2, subMode = 1`)
@@ -1412,24 +1483,9 @@ pub fn build_pac_crt4_run(
 ) -> PreparedReflectiveRun {
     assert!(eval_r < 0x8000 && gens.len() == cofactors.len());
     let num_gens = gens.len();
-    let mut ar = PairArena::with_reserved_header();
-    assert_eq!(ar.next_cell(), 2);
-
-    for _ in 0..num_gens {
-        ar.push_cell(0, 0);
-    }
-    for (j, g) in gens.iter().enumerate() {
-        let gp = ar.next_cell();
-        for &c in g {
-            ar.push_cell(pack_signed_coeff(c), 0);
-        }
-        ar.set_cell(2 + (j as u32), gp as u64, g.len() as u64);
-    }
-    let goal_ptr = ar.next_cell();
-    for &c in goal {
-        ar.push_cell(pack_signed_coeff(c), 0);
-    }
-    let stmt_cells = (ar.next_cell() - 2) as usize;
+    let problem = ReflectiveProblem::PolyPoint { point: eval_r, gens: gens.to_vec(), goal: goal.to_vec() };
+    let (mut ar, stmt) = PreparedReflectiveRun::begin(&problem);
+    let goal_ptr = (STMT_BASE + stmt.header[1]) as u32;
 
     let mut cof_descs = Vec::with_capacity(num_gens);
     for cf in cofactors {
@@ -1448,21 +1504,14 @@ pub fn build_pac_crt4_run(
     ar.push_cell(2, goal_ptr as u64);
     ar.push_cell(cof_tbl_ptr as u64, 0);
 
-    let tactic_ptr = ar.push_cell(2, stmt_cells as u64);
+    let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
     ar.push_cell(
         pack32(num_gens as u32, goal_ptr),
         pack32(goal.len() as u32, 0),
     );
     ar.push_cell(0, crt4_ptr as u64);
 
-    PreparedReflectiveRun::finalize(
-        ar,
-        ReflectiveMode::PacGrobner,
-        1,
-        stmt_cells,
-        tactic_ptr,
-        bus_cfg,
-    )
+    PreparedReflectiveRun::finalize(ar, problem, stmt, tactic_ptr, bus_cfg)
 }
 
 /// Exact `ℤ[t]` polynomial-identity check + Fiat-Shamir multi-point CRT4 certificate builder
@@ -1568,26 +1617,8 @@ pub fn build_cc_run(
     bus_cfg: Option<ReflectiveBusConfig>,
 ) -> PreparedReflectiveRun {
     assert!(!nodes.is_empty() && nodes.len() == witnesses.len());
-    let mut ar = PairArena::with_reserved_header();
-    assert_eq!(ar.next_cell(), 2);
-
-    // Statement in `arena[2 .. 2 + num_nodes + num_hyps + 1]`:
-    for &nd in nodes {
-        match nd {
-            CcTermNode::Atom(sym) => {
-                ar.push_cell(pack32(0, sym), 0);
-            }
-            CcTermNode::App(f, a) => {
-                ar.push_cell(pack32(1, f), a as u64);
-            }
-        }
-    }
-    for &(lhs, rhs) in hyps {
-        ar.push_cell(lhs as u64, rhs as u64);
-    }
-    ar.push_cell(query.0 as u64, query.1 as u64);
-    let stmt_cells = nodes.len() + hyps.len() + 1;
-    assert_eq!(ar.next_cell() as usize, 2 + stmt_cells);
+    let problem = ReflectiveProblem::Congruence { nodes: nodes.to_vec(), hyps: hyps.to_vec(), query };
+    let (mut ar, stmt) = PreparedReflectiveRun::begin(&problem);
 
     let cc_tbl = ar.next_cell();
     for w in witnesses {
@@ -1599,20 +1630,13 @@ pub fn build_cc_run(
         ar.push_cell(pack_cc_witness_hdr(w.rep, w.rank, why_kind), why_arg);
     }
 
-    let tactic_ptr = ar.push_cell(2, stmt_cells as u64);
+    let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
     ar.push_cell(
         pack32(nodes.len() as u32, hyps.len() as u32),
         cc_tbl as u64,
     );
 
-    PreparedReflectiveRun::finalize(
-        ar,
-        ReflectiveMode::UnionFindCc,
-        0,
-        stmt_cells,
-        tactic_ptr,
-        bus_cfg,
-    )
+    PreparedReflectiveRun::finalize(ar, problem, stmt, tactic_ptr, bus_cfg)
 }
 
 #[cfg(test)]
@@ -1623,14 +1647,14 @@ mod tests {
 
     #[test]
     fn test_lrat_forall_u64_roundtrip_standard128_under_half_second_and_zolean_link() {
-        // 1. Standalone 0-hash `R_lrat_rup` ZK proof of `∀ (x : UInt64), u64_roundtrip x`:
+        // 1. Standalone `R_lrat_rup` proof that `u64RoundtripNegCnf` is unsatisfiable:
         let run_standalone = build_u64_roundtrip_forall_lrat_run(None);
         let t0 = Instant::now();
         let (exec0, pf0) = run_standalone
             .prove_zk(1 << 20, BinZkProfile::Standard128, [0x11; 32])
             .expect("prove R_lrat_rup forall u64_roundtrip in hiding Standard128 ZK");
         let standalone_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        verify_reflective_zk(&exec0.statement, BinZkProfile::Standard128, &pf0)
+        verify_reflective_zk(&run_standalone.problem, &exec0.statement, BinZkProfile::Standard128, &pf0)
             .expect("verify R_lrat_rup Standard128 ZK proof");
         eprintln!(
             "[R_lrat_rup forall u64_roundtrip] standalone Standard128 Uniform ZK: prove={standalone_ms:.2} ms, bytes={}, activations={:?}",
@@ -1648,6 +1672,10 @@ mod tests {
             bad_exec.statement.outcome,
             SemOutcome::Ok,
             "SAT formula must be rejected by R_lrat_rup"
+        );
+        assert!(
+            verify_reflective_zk(&bad_run.problem, &exec0.statement, BinZkProfile::Standard128, &pf0).is_err(),
+            "the proof is about u64RoundtripNegCnf, not about the satisfiable formula"
         );
 
         // 3. Full `DRGLINK/BUS/v1` link into `.zolean` (`ZoleanDomain::ZkLean`) with ZERO synthetic
@@ -1695,47 +1723,50 @@ mod tests {
             .verify_conditional(
                 &expected_env_root,
                 &expected_goal_hash,
-                run_standalone.stmt_digest,
+                &run_standalone.problem,
                 &bridge_commit48,
                 BinZkProfile::Standard128,
                 BinTarget::Qrom128,
             )
             .expect("verify linked R_lrat_rup + .zolean bundle conditionally");
 
-        // Negative bus-tamper tooth: wrong expected statement digest MUST fail bundle verification!
-        let mut wrong_digest = run_standalone.stmt_digest;
-        wrong_digest[0] ^= 1;
+        // Another problem, or another opening of the port, is not what the proof exports.
+        let verify = |b: &ReflectiveLinkedZoleanBundle, problem: &ReflectiveProblem| {
+            b.verify_conditional(
+                &expected_env_root,
+                &expected_goal_hash,
+                problem,
+                &bridge_commit48,
+                BinZkProfile::Standard128,
+                BinTarget::Qrom128,
+            )
+        };
+        assert!(verify(&bundle, &bad_run.problem).is_err(), "a different CNF");
+        let mut reopened = bundle.clone();
+        reopened.opening.salt[0] ^= 1;
+        assert!(verify(&reopened, &run_standalone.problem).is_err(), "a different opening");
+        // An exporting proof is not a standalone receipt.
         assert!(
-            bundle
-                .verify_conditional(
-                    &expected_env_root,
-                    &expected_goal_hash,
-                    wrong_digest,
-                    &bridge_commit48,
-                    BinZkProfile::Standard128,
-                    BinTarget::Qrom128,
-                )
-                .is_err(),
-            "forged statement digest must be rejected"
+            verify_reflective_zk(
+                &run_standalone.problem,
+                &bundle.reflective_stmt,
+                BinZkProfile::Standard128,
+                &bundle.reflective_proof,
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn test_farkas_lia_zk_and_consistent_tooth() {
-        // UNSAT system over `(x, y)`:
-        //   (1)  x - y <= -2   -> `x - y + 2 <= 0`? Wait: `R_6` checks `posSum == negSum` on vars
-        //        and `posSum < negSum` on `isRhs = 1` (`sum lambda_i * col_n[i] < 0`).
-        //        For `A x >= 0` vs `A x <= b` (`(-A) x + b >= 0` with `lambda >= 0`):
-        //        Row 0: ` 1*x - 1*y`, `rhs = -2` (`x - y <= -2`)
-        //        Row 1: `-1*x + 1*y`, `rhs = -1` (`-x + y <= -1`)
-        //        With `lambda = [1, 1]`: var0 sum `1 - 1 = 0`, var1 sum `-1 + 1 = 0`,
-        //        rhs sum `-2 + (-1) = -3 < 0` (`posSum = 0 < negSum = 3`) -> `0 <= -3` UNSAT!
+        // `x - y <= -2` and `-x + y <= -1`: with weights (1, 1) the left sides cancel and `0 <= -3`.
         let unsat_rows = vec![(vec![1, -1], -2), (vec![-1, 1], -1)];
         let run = build_farkas_lia_run(2, &unsat_rows, &[1, 1], None);
         let (exec, pf) = run
             .prove_zk(4096, BinZkProfile::Standard128, [0x22; 32])
             .expect("prove Farkas LIA UNSAT in Standard128 ZK");
-        verify_reflective_zk(&exec.statement, BinZkProfile::Standard128, &pf)
+        let unsat = ReflectiveProblem::Linear { n_vars: 2, rows: unsat_rows };
+        verify_reflective_zk(&unsat, &exec.statement, BinZkProfile::Standard128, &pf)
             .expect("verify Farkas LIA ZK proof");
 
         // Negative tooth: consistent system `x - y <= 2, -x + y <= 1` (`rhs sum = +3 >= 0`) MUST trap!
@@ -1743,6 +1774,143 @@ mod tests {
         let bad_run = build_farkas_lia_run(2, &sat_rows, &[1, 1], None);
         let bad_exec = bad_run.execute(4096).expect("execute consistent Farkas");
         assert_ne!(bad_exec.statement.outcome, SemOutcome::Ok);
+
+        // The cells of the consistent system, read as six right-hand sides of a system without
+        // unknowns, have a certificate (`0 <= -1`). The receipt names that system, and no other.
+        let sat = ReflectiveProblem::Linear { n_vars: 2, rows: sat_rows };
+        let reread_rows: Vec<(Vec<i64>, i64)> = [1, -1, -1, 1, 2, 1].map(|b| (vec![], b)).to_vec();
+        let reread_run = build_farkas_lia_run(0, &reread_rows, &[0, 1, 0, 0, 0, 0], None);
+        assert_eq!(sat.statement().unwrap().cells, reread_run.problem.statement().unwrap().cells);
+        let (exec, pf) = reread_run
+            .prove_zk(4096, BinZkProfile::Standard128, [0x23; 32])
+            .expect("prove the reread system");
+        let verify = |p: &ReflectiveProblem| verify_reflective_zk(p, &exec.statement, BinZkProfile::Standard128, &pf);
+        verify(&reread_run.problem).expect("verify the reread system");
+        assert!(verify(&sat).is_err(), "not a receipt for the consistent system");
+        assert!(verify(&unsat).is_err(), "not a receipt for another system");
+        // Nor with the statement edited to the one the receiver expects.
+        let mut relabelled = exec.statement.clone();
+        relabelled.settled_root = sat.statement().unwrap().digest();
+        assert!(verify_reflective_zk(&sat, &relabelled, BinZkProfile::Standard128, &pf).is_err());
+    }
+
+    /// The statement cells of a problem under a second header that the checker accepts, as in
+    /// `PanZk.ZkLean.ReflectiveTacticReceiptExamples` (the Farkas instance is in
+    /// `test_farkas_lia_zk_and_consistent_tooth`). Under its own header the problem has no
+    /// certificate, and the proof made under the second one is not a receipt for it.
+    #[test]
+    fn a_proof_under_a_second_header_is_not_a_receipt_for_the_problem() {
+        type Cells = Vec<(u64, u64)>;
+        let run = |problem: &ReflectiveProblem, witness: &Cells, header: &Cells| {
+            let (mut ar, stmt) = PreparedReflectiveRun::begin(problem);
+            for &(a, b) in witness {
+                ar.push_cell(a, b);
+            }
+            let tactic_ptr = ar.push_cell(STMT_BASE, stmt.cells.len() as u64);
+            for &(a, b) in header {
+                ar.push_cell(a, b);
+            }
+            ar.set_cell(1, tactic_ptr as u64, 0);
+            reflective_tactics_program()
+                .execute(0, 1, stmt.request_header(false), 1 << 16, [0; 4], ar.words)
+                .expect("execute the tactic book")
+        };
+        let minus_one = pack_signed_coeff(-1);
+
+        // `(x0)`: its literal cell read as the pointer of an empty clause.
+        let lrat: Cells = vec![
+            (0, 0), (pack_rup_assign_meta(1, 0, 0, 1), 1), (12, 0), (pack_rup_assign_meta(1, 0, 0, 2), 1),
+            (0, 0), (0, 0), (0, 0), (2, 0), (0, 0),
+        ];
+        let lrat_header = |clauses, lits| vec![(pack32(clauses, 1), pack32(lits, 2)), (5, 9), (10, 0)];
+        // The goal `1` over the generator `x0`: the goal read with length zero.
+        let pac = |len| vec![(0, 0), (4, len), (0, 0), (0, minus_one), (5, 11), (0, 0), (1, 0)];
+        let pac_header = |len| vec![(pack32(1, 4), pack32(len, 0)), (9, 0)];
+        // Two atoms, `app 0 0` and the query `0 = 1`: the application read as the hypothesis `1 = 0`.
+        let cc: Cells = vec![(pack_cc_witness_hdr(0, 0, 0), 0), (pack_cc_witness_hdr(0, 1, 1), 0)];
+        let cc_own: Cells = cc.iter().copied().chain([(pack_cc_witness_hdr(2, 0, 0), 0)]).collect();
+
+        use CcTermNode::{App, Atom};
+        for (name, problem, own, second) in [
+            (
+                "LRAT",
+                ReflectiveProblem::Cnf(vec![vec![0]]),
+                (lrat.clone(), lrat_header(1, 1)),
+                (lrat, lrat_header(2, 0)),
+            ),
+            (
+                "PAC",
+                ReflectiveProblem::PolyIdeal {
+                    gens: vec![vec![(pack_monomial4([1, 0, 0, 0]), 1)]],
+                    goal: vec![(pack_monomial4([0; 4]), 1)],
+                },
+                (pac(1), pac_header(1)),
+                (pac(0), pac_header(0)),
+            ),
+            (
+                "CC",
+                ReflectiveProblem::Congruence { nodes: vec![Atom(0), Atom(1), App(0, 0)], hyps: vec![], query: (0, 1) },
+                (cc_own, vec![(pack32(3, 0), 6)]),
+                (cc, vec![(pack32(2, 1), 6)]),
+            ),
+        ] {
+            assert_ne!(run(&problem, &own.0, &own.1).statement.outcome, SemOutcome::Ok, "{name}: its own header");
+            let exec = run(&problem, &second.0, &second.1);
+            assert_eq!(exec.statement.outcome, SemOutcome::Ok, "{name}: the second header");
+            let policy = SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain);
+            let pf = reflective_tactics_program()
+                .prove(&exec, &SemProveOptions::new(policy, [0x66; 32]))
+                .unwrap_or_else(|e| panic!("{name}: prove under the second header: {e:?}"));
+            let verify = |stmt: &SemVmStatement| verify_reflective_zk(&problem, stmt, BinZkProfile::Standard128, &pf);
+            let refused = verify(&exec.statement).expect_err(name);
+            assert!(format!("{refused:?}").contains("settled root"), "{name}: {refused:?}");
+            // Nor with the statement edited to the one the receiver expects.
+            let mut relabelled = exec.statement.clone();
+            relabelled.settled_root = problem.statement().unwrap().digest();
+            assert!(verify(&relabelled).is_err(), "{name}: a relabelled statement");
+        }
+    }
+
+    /// The digests of `PanZk.ZkLean.ReflectiveTacticReceiptExamples`, which Lean evaluates from
+    /// `TacticProblem.statement`, are the ones computed here.
+    #[test]
+    fn reflective_stmt_digests_match_lean_statements() {
+        const LEAN: &str = include_str!("../../../lean/PanZk/ZkLean/ReflectiveTacticReceiptExamples.lean");
+        let pinned = |name: &str| {
+            let head = format!("def {name} : String := \"");
+            let at = LEAN.find(&head).unwrap_or_else(|| panic!("{name} is not defined")) + head.len();
+            LEAN[at..at + 64].to_owned()
+        };
+        let term = |e: [u16; 4], c: i64| (pack_monomial4(e), c);
+        let square = ReflectiveProblem::PolyIdeal {
+            gens: vec![vec![term([1, 0, 0, 0], 1), term([0, 1, 0, 0], 1)]],
+            goal: vec![term([2, 0, 0, 0], 1), term([1, 1, 0, 0], 2), term([0, 2, 0, 0], 1)],
+        };
+        use CcTermNode::{App, Atom};
+        for (name, problem) in [
+            ("u64RoundtripDigestHex", ReflectiveProblem::Cnf(build_u64_roundtrip_forall_lrat_cnf_and_steps().0)),
+            (
+                "farkasUnsatDigestHex",
+                ReflectiveProblem::Linear { n_vars: 2, rows: vec![(vec![1, -1], -2), (vec![-1, 1], -1)] },
+            ),
+            ("pacSquareDigestHex", square),
+            (
+                "crtPointDigestHex",
+                ReflectiveProblem::PolyPoint { point: 17, gens: vec![vec![1, 1]], goal: vec![1, 2, 1] },
+            ),
+            (
+                "ccEntailedDigestHex",
+                ReflectiveProblem::Congruence {
+                    nodes: vec![Atom(0), Atom(1), Atom(2), Atom(3), Atom(4), App(1, 2), App(1, 4), App(0, 5), App(0, 3)],
+                    hyps: vec![(2, 4), (6, 3)],
+                    query: (7, 8),
+                },
+            ),
+        ] {
+            let digest = problem.statement().unwrap().digest();
+            let hex: String = digest.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, pinned(name), "{name}");
+        }
     }
 
     #[test]
@@ -1765,14 +1933,12 @@ mod tests {
         let (m_exec, m_pf) = merge_run
             .prove_zk(8192, BinZkProfile::Standard128, [0x33; 32])
             .expect("prove PAC sparse merge over Z[x,y] in Standard128 ZK");
-        verify_pac_ideal_membership_zk(
-            &m_exec.statement,
-            ReflectiveMode::PacGrobner,
-            0,
-            BinZkProfile::Standard128,
-            &m_pf,
-        )
-        .expect("subMode = 0 exact sparse-merge passes PAC ideal-membership verification");
+        let gens = [g0.clone()];
+        let ideal = |goal: &SparsePolyZ, stmt: &SemVmStatement, pf: &SemVmZkProof| {
+            verify_pac_ideal_membership_zk(&gens, goal, stmt, BinZkProfile::Standard128, pf)
+        };
+        ideal(&goal, &m_exec.statement, &m_pf).expect("the sparse merge shows ideal membership");
+        assert!(ideal(&vec![(m_xx, 1i64)], &m_exec.statement, &m_pf).is_err(), "another goal");
 
         // Characteristic-2 impossibility tooth (`2 * x != 0` in `ℤ[x]`!):
         // Claiming `goal = 2*x` is `0` (`term_steps = []`) MUST trap!
@@ -1787,19 +1953,20 @@ mod tests {
         let (c_exec, c_pf) = crt_run
             .prove_zk(8192, BinZkProfile::Standard128, [0x44; 32])
             .expect("prove PAC 4-prime CRT4 Horner in Standard128 ZK");
-        verify_reflective_zk(&c_exec.statement, BinZkProfile::Standard128, &c_pf)
+        verify_reflective_zk(&crt_run.problem, &c_exec.statement, BinZkProfile::Standard128, &c_pf)
             .expect("verify PAC 4-prime CRT4 single-point ZK proof");
-        // REVIEW_06 C-1 guard: `subMode = 1` single-point CRT4 MUST NOT pass ideal-membership verify!
+        let elsewhere = ReflectiveProblem::PolyPoint { point: 18, gens: vec![vec![1, 1]], goal: vec![1, 2, 1] };
         assert!(
-            verify_pac_ideal_membership_zk(
-                &c_exec.statement,
-                ReflectiveMode::PacGrobner,
-                1,
-                BinZkProfile::Standard128,
-                &c_pf,
-            )
-            .is_err(),
-            "subMode = 1 CRT4 single-point evaluation must be rejected by verify_pac_ideal_membership_zk"
+            verify_reflective_zk(&elsewhere, &c_exec.statement, BinZkProfile::Standard128, &c_pf).is_err(),
+            "the identity is at 17, not at 18"
+        );
+        // A one-point identity is not a membership proof.
+        let (one, t1) = (pack_monomial4([0; 4]), m_x);
+        let (t_plus_1, square) = (vec![(one, 1i64), (t1, 1)], vec![(one, 1i64), (t1, 2), (m_xx, 1)]);
+        assert!(
+            verify_pac_ideal_membership_zk(&[t_plus_1], &square, &c_exec.statement, BinZkProfile::Standard128, &c_pf)
+                .is_err(),
+            "a CRT4 single-point identity must not pass as ideal membership"
         );
         // REVIEW_06 C-1 exploit counterexamples rejected by multi-point FS ideal builder:
         // 1. `gens = [t], cof = [2], goal = t + 2` (`t + 2 ∉ ⟨t⟩`, passes at `r = 2` only!):
@@ -1853,9 +2020,14 @@ mod tests {
         let cc_run = build_cc_run(&nodes, &hyps, (7, 8), &witnesses, None);
         let (exec, pf) = cc_run
             .prove_zk(4096, BinZkProfile::Standard128, [0x55; 32])
-            .expect("prove 0-hash Union-Find CC in Standard128 ZK");
-        verify_reflective_zk(&exec.statement, BinZkProfile::Standard128, &pf)
-            .expect("verify 0-hash Union-Find CC ZK proof");
+            .expect("prove Union-Find CC in Standard128 ZK");
+        let problem = |query| ReflectiveProblem::Congruence { nodes: nodes.clone(), hyps: hyps.clone(), query };
+        verify_reflective_zk(&problem((7, 8)), &exec.statement, BinZkProfile::Standard128, &pf)
+            .expect("verify Union-Find CC ZK proof");
+        assert!(
+            verify_reflective_zk(&problem((0, 1)), &exec.statement, BinZkProfile::Standard128, &pf).is_err(),
+            "another query"
+        );
 
         // Negative tooth 1: cyclic rank (`rank[2] == rank[4] == 1`) MUST trap (`Fable T1`)!
         let mut cyclic = witnesses.clone();

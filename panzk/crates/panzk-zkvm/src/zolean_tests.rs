@@ -15,8 +15,8 @@ fn seed(tag: u8) -> [u8; 32] {
     [tag; 32]
 }
 
-/// The Lean module holding the two book digests as literals. Lean refuses to build it unless each
-/// literal is the digest of the book as `PanZk.ZkLean.SemVmBook` defines it now.
+/// The Lean module holding the book digests as literals. Lean refuses to build it unless each
+/// literal is the digest of the book as the Lean sources define it now.
 const LEAN_BOOK_PINS: &str = include_str!("../../../lean/PanZk/ZkLean/SemVmBookPins.lean");
 
 /// The hex literal of `def <name> : String := "<hex>"` in [`LEAN_BOOK_PINS`].
@@ -33,11 +33,12 @@ fn lean_pinned_digest(name: &str) -> &'static str {
 
 /// The embedded book bytes are the books the Lean source defines: the digest this crate computes
 /// from the embedded bytes equals the literal Lean checked against its own definitions. The
-/// emitter's digest file, written beside the bytes, has to agree too.
+/// emitters' digest files, written beside the bytes, have to agree too.
 #[test]
 fn zolean_book_digests_match_lean_emitter() {
     let mut emitted: BTreeMap<&str, String> = BTreeMap::new();
-    for line in ZOLEAN_BOOK_DIGESTS_TXT.lines() {
+    let tactics = crate::reflective_tactics::REFLECTIVE_TACTICS_DIGEST_TXT;
+    for line in ZOLEAN_BOOK_DIGESTS_TXT.lines().chain(tactics.lines()) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -49,13 +50,18 @@ fn zolean_book_digests_match_lean_emitter() {
     for (file, pin, digest) in [
         ("zklean_semvm.sembook", "zkLeanSemBookDigestHex", zklean_semvm_program().book_digest()),
         ("zkhol_semvm.sembook", "zkHolSemBookDigestHex", zkhol_semvm_program().book_digest()),
+        (
+            "reflective_tactics.sembook",
+            "reflectiveTacticsSemBookDigestHex",
+            crate::reflective_tactics::reflective_tactics_program().book_digest(),
+        ),
     ] {
         assert_eq!(
             hex(digest),
             lean_pinned_digest(pin),
-            "embedded {file} is not the book PanZk.ZkLean.SemVmBook defines ({pin})"
+            "embedded {file} is not the book the Lean sources define ({pin})"
         );
-        assert_eq!(hex(digest), emitted[file], "{file} disagrees with zolean_book_digests.txt");
+        assert_eq!(hex(digest), emitted[file], "{file} disagrees with the digest its emitter wrote");
     }
 }
 

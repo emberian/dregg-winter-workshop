@@ -22,7 +22,8 @@ values of `x : UInt64`:
 Composing `u64RoundtripNegCnf_unsat_implies_forall_u64` with `lratRupBook_sound` yields
 `lratRupBook_u64_roundtrip_forall_sound`: any non-trapping `BookSem reflectiveTacticsSemBook`
 execution of `R_1: lrat_root` on `u64RoundtripNegCnf` proves the universally quantified `∀ x : UInt64`
-theorem!
+theorem. The CNF is true of the operator bit by bit (`testBit_u64RoundtripLhs`), so for this small
+example the conclusion also has that direct proof; the example shows how the pieces compose.
 -/
 
 namespace PanZk.ZkLean.ReflectiveTacticBooks
