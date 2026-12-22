@@ -312,8 +312,14 @@ partial def segOf (e : Elf) (c' : DCache) (pub : List (BitVec 8)) (A : AState) (
     | .inr (A', insts) => return (g, L, A', insts)
     | .inl c =>
       let i := c.insts.size
-      let best := if i > (best.elim 0 fun b => b.1.reps) then some ({ g with reps := i }, L, c.at_, c.insts) else best
-      segOf e c' pub A s pc n reps dirs k (dReg ++ c.regs) (dByte ++ c.bytes) (cr ++ c.carry) (dSrc ++ c.srcs) best
+      -- of two prefixes of one length the later one: it made more of its accesses through the port, so the
+      -- instances after it find the stores there
+      let best := if i > 0 && i ≥ (best.elim 0 fun b => b.1.reps) then some ({ g with reps := i }, L, c.at_, c.insts) else best
+      -- what a clash says of memory was found with the registers taken as constants (a store through a
+      -- constant pointer has an address to carry), so it is dropped when one of them no longer is
+      if c.regs.isEmpty then
+        segOf e c' pub A s pc n reps dirs k dReg (dByte ++ c.bytes) (cr ++ c.carry) (dSrc ++ c.srcs) best
+      else segOf e c' pub A s pc n reps dirs k (dReg ++ c.regs) [] [] [] best
 
 /-! ## The free words' values, for the prover -/
 
