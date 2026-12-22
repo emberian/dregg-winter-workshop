@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A span of consecutive Solana mainnet slots under one certificate
+//! (`panzk_zkvm::solana_slot::span`, prototype; the Lean receiver linked, feature `lean-native`):
+//! proved from the slots' captured data ([`SpanCapture`]), written as bytes and received from them
+//! by one receiver from what it holds (the epoch's stake rows, the bank hash and last blockhash of
+//! the block before the span) and the bank keys it computes from the receipt's shapes; then the
+//! receiver's answer when one block, one seam or one byte no longer agrees with the rest.
+//!
+//! Inputs: under `$SOLANA_SPAN_ROOT` (the repository by default) [`SpanCapture`]'s files, for a
+//! span of `$SOLANA_SPAN_SLOTS` blocks (3 by default) ending at slot 482,658,308, certified in
+//! block 482,658,310's footer: every block's `consensus/solcap/mainnet/block-<slot>.{wire,entries}`,
+//! the tip's `opening.json`, the footer of the block before the span, the carrier's footer and
+//! stakes, the epoch's key copies; and every block's bank step under a directory of
+//! `$SOLANA_BLOCK_DIR` (`solana-consensus-emit <dir>/<slot> replay block-<slot>.bank`).
+//!
+//! ```sh
+//! DSIG_THREADS=1 SOLANA_SPAN_ROOT=... SOLANA_BLOCK_DIR=... cargo test --locked -p panzk-zkvm --features lean-native \
+//!     --test solana_span -- --ignored --exact span_receipt_binds_its_blocks --nocapture
+//! ```
+#![cfg(feature = "lean-native")]
+use dsig_field::rng::XofRng;
+use panzk_zkvm::solana_slot::span::{SpanCapture, SpanParts, SpanReceiver};
+use panzk_zkvm::solana_slot::{Everyday80, Level, Standard128};
+use std::path::PathBuf;
+use std::time::Instant;
+
+const TIP: u64 = 482_658_308;
+const CARRIER: u64 = 482_658_310;
+
+fn capture() -> SpanCapture {
+    let root = std::env::var("SOLANA_SPAN_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+    let slots: usize = std::env::var("SOLANA_SPAN_SLOTS").map_or(3, |n| n.parse().expect("SOLANA_SPAN_SLOTS is a count"));
+    assert!(slots >= 3, "the refusals below move two links");
+    SpanCapture {
+        root,
+        first: TIP + 1 - slots as u64,
+        slots,
+        carrier: CARRIER,
+        bank_dirs: std::env::var("SOLANA_BLOCK_DIR").expect("SOLANA_BLOCK_DIR holding <slot>/solana_bank_step_open.* of every block"),
+    }
+}
+
+/// Where the first transaction of a block's entries (`Solana.SlotReceipt.entry`'s layout) begins,
+/// and its length: the first entry that holds one.
+fn first_transaction(entries: &[u8]) -> (usize, usize) {
+    let le = |at: usize, n: usize| entries[at..at + n].iter().rev().fold(0usize, |a, &x| a << 8 | x as usize);
+    let mut at = 4;
+    for _ in 0..le(0, 4) {
+        at += 8 + 32;
+        let txs = le(at, 4);
+        at += 4;
+        if txs > 0 {
+            return (at + 2, le(at, 2));
+        }
+    }
+    panic!("a block with no transaction");
+}
+
+/// The span proved as one receipt and received from its bytes on one thread and on several; then,
+/// with the same keys, the receiver refuses it whenever a link's claimed bank hash, a seam, a
+/// block's entries, a transaction's bytes or the frame no longer agrees with the rest.
+#[test]
+#[ignore = "proves the epoch's 644 key copies and three mainnet blocks; needs SOLANA_SPAN_ROOT, SOLANA_BLOCK_DIR and scripts/emit-all panzk/alpenglow-cert"]
+fn span_receipt_binds_its_blocks() {
+    binds_its_blocks::<Everyday80, Standard128>();
+}
+
+/// The same at `Standard128`.
+#[test]
+#[ignore = "as span_receipt_binds_its_blocks, at Standard128"]
+fn span_receipt_binds_its_blocks_at_standard128() {
+    binds_its_blocks::<Standard128, Everyday80>();
+}
+
+fn binds_its_blocks<L: Level, Other: Level>() {
+    let span = capture();
+    let ranks = span.ranks().unwrap();
+    let cert = span.certificate(ranks).unwrap();
+    let held = span.held(cert.shred_version.into()).unwrap();
+
+    let t = Instant::now();
+    let prover = span.prover::<L>().unwrap();
+    println!("{}: prover's layouts and inputs {:.1} s", L::name(), t.elapsed().as_secs_f64());
+    let t = Instant::now();
+    let (receipt, ms) = prover.prove(&mut XofRng::from_seed([0x5b; 32])).unwrap();
+    let bytes = prover.receipt_bytes(&receipt);
+    println!("span {}..={TIP} proved in {:.1} s: {} bytes; {ms:?}", span.first, t.elapsed().as_secs_f64(), bytes.len());
+    assert_eq!(receipt.links.len(), span.slots - 1);
+
+    let receiver = SpanReceiver::<L>::new(held.clone(), ranks).unwrap();
+    let first = receiver.receive_bytes(&bytes, 1).expect("the span is received");
+    let st = &first.statement;
+    println!("received on one thread, the keys computed from the shapes: {:?}", first.ms);
+    println!("bytes by part: {:?} (total {})", first.bytes, first.bytes.total());
+    assert_eq!(first.bytes.total(), bytes.len());
+    assert_eq!((st.blocks(), st.tip.slot), (span.slots, TIP));
+    // The chain the receiver read: each link ends at the bank hash it claims, the next begins there.
+    for (k, l) in st.links.iter().enumerate() {
+        assert_eq!(l.bank, receipt.links[k].bank);
+    }
+    // Received again (the keys kept), on four threads: the same statement.
+    let again = receiver.receive_bytes(&bytes, 4).expect("the span is received on four threads");
+    println!("received on four threads, the keys kept: {:?}", again.ms);
+    assert_eq!(again.statement, *st);
+    assert!(again.ms.keys.iter().sum::<f64>() < first.ms.keys.iter().sum::<f64>(), "the second receive computes no key");
+
+    // A next receiver holds the tip's bank hash and last blockhash; this one, holding them, has
+    // the wrong parent for the span's first block.
+    let mut next = held.clone();
+    (next.parent, next.parent_last) = (st.tip.bank, st.tip.last);
+    let refused = |what: &str, r: &SpanReceiver<L>, bytes: &[u8], want: &[&str]| {
+        let e = r.receive_bytes(bytes, 2).expect_err(what);
+        println!("refused ({what}): {e}");
+        assert!(want.iter().any(|w| e.contains(w)), "{what}: refused with {e:?}, not one of {want:?}");
+    };
+    let moved = SpanReceiver::<L>::new(next, ranks).unwrap();
+    refused("a receiver holding the span's own end as its parent", &moved, &bytes, &["Lean receiver"]);
+
+    let parts = SpanParts::read(&bytes).unwrap();
+
+    // A link's claimed bank hash moved by one bit: its own bank step no longer ends there (and
+    // the next no longer begins there).
+    let mut bank = parts.links[0].bank.to_vec();
+    bank[7] ^= 1;
+    refused("a link's claimed bank hash moved", &receiver, &with(&parts, |p| p.links[0].bank = &bank), &["bank step of block 0"]);
+
+    // The seam between two links broken another way: the second link's bank proof on the first.
+    refused("two links' bank proofs exchanged", &receiver, &with(&parts, |p| {
+        let (a, b) = (p.links[0].proof, p.links[1].proof);
+        (p.links[0].proof, p.links[1].proof) = (b, a);
+    }), &["bank step of block 0"]);
+
+    // The links in another order: the second's entries do not chain from the held last blockhash.
+    refused("the links exchanged", &receiver, &with(&parts, |p| p.links.swap(0, 1)), &["Lean receiver"]);
+
+    // A link left out: the next block's entries do not chain from the block before it.
+    refused("the first link left out", &receiver, &with(&parts, |p| {
+        p.links.remove(0);
+    }), &["Lean receiver", "span: it counts"]);
+
+    // A transaction left out of a link: its entry counts one more than it holds.
+    let (tx, len) = first_transaction(parts.links[1].entries);
+    let missing = [&parts.links[1].entries[..tx - 2], &parts.links[1].entries[tx + len..]].concat();
+    refused("a transaction left out of a link", &receiver, &with(&parts, |p| p.links[1].entries = &missing), &["Lean receiver"]);
+
+    // A signature forged: one bit of a transaction's first signature. The proof of history mixes
+    // the signatures in, so the entry's hash no longer follows.
+    let mut forged = parts.links[1].entries.to_vec();
+    forged[tx + 1] ^= 1;
+    refused("a signature's bit moved", &receiver, &with(&parts, |p| p.links[1].entries = &forged), &["Lean receiver"]);
+
+    // A signed message forged: the last byte of that transaction. The proof of history does not
+    // see it (it mixes signatures only); the signature no longer verifies on it.
+    let mut message = parts.links[1].entries.to_vec();
+    message[tx + len - 1] ^= 1;
+    refused("a signed message's bit moved", &receiver, &with(&parts, |p| p.links[1].entries = &message), &["signatures"]);
+
+    // The frame: a link more than the receipt holds, the signature count moved, a slot receipt's
+    // tag, a byte appended.
+    let mut more = bytes.clone();
+    more[24..32].copy_from_slice(&(parts.links.len() as u64 + 1).to_le_bytes());
+    refused("the link count moved", &receiver, &more, &["span:"]);
+    refused("the signature count moved", &receiver, &with(&parts, |p| p.signatures -= 1), &["the span counts", "span:"]);
+    let mut slot = bytes.clone();
+    slot[..8].copy_from_slice(b"SLOTRCP2");
+    refused("a slot receipt's tag", &receiver, &slot, &["not SPANRCP1"]);
+    refused("a byte appended", &receiver, &[&bytes[..], &[0]].concat(), &["span:"]);
+
+    // The other level's receiver.
+    let other = SpanReceiver::<Other>::new(held, ranks).unwrap();
+    let e = other.receive_bytes(&bytes, 1).expect_err("the other level's receiver");
+    println!("refused (the other level's receiver): {e}");
+    assert!(e.contains("level word"), "{e}");
+
+    // The untouched span is still received.
+    receiver.receive_bytes(&with(&parts, |_| ()), 1).expect("the span written back from its parts is received");
+}
+
+/// The bytes of `parts` after `edit`.
+fn with<'a>(parts: &SpanParts<'a>, edit: impl FnOnce(&mut SpanParts<'a>)) -> Vec<u8> {
+    let mut p = parts.clone();
+    edit(&mut p);
+    p.write()
+}

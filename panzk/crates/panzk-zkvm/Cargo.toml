@@ -15,6 +15,12 @@ required-features = ["full"]
 name = "slot-receipt"
 required-features = ["full", "lean-native"]
 
+# A span of consecutive Solana slots under one certificate as a file, and its receiver
+# (`solana_slot::span`, the Lean receiver linked).
+[[bin]]
+name = "span-receipt"
+required-features = ["full", "lean-native"]
+
 # Hardware & GPU benchmark CLI for full stateful sBPF v0..v3 execution ZK (`sbpf_zk_exec`).
 [[bin]]
 name = "sbpf-zk-bench"

@@ -78,6 +78,8 @@ use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
 use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
+pub mod span;
+
 /// The bank step's proof context.
 pub const CONTEXT: &[u8] = b"panzk-zkvm/solana_slot";
 const DST_POP: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
@@ -349,6 +351,14 @@ pub fn shared_from_capture(
         o.extend_from_slice(&body);
         o.extend_from_slice(&unhex_exact(s[2], 32 + 6 * 20, "a shred's chained root and siblings")?);
     }
+    entries_from_capture(entries, wire, &mut o)?;
+    Ok(o)
+}
+
+/// A block's entries in the Lean receiver's layout (`Solana.SlotReceipt.entry`: `u32` count, each
+/// `num_hashes` `u64`, hash 32, `u32` transaction count, each transaction `u16` length and bytes),
+/// appended to `o`, from the block's `SOLENT01` entries and its `SVMWIRE1` transactions.
+pub fn entries_from_capture(entries: &[u8], wire: &[u8], o: &mut Vec<u8>) -> Result<(), String> {
     if entries.get(..8) != Some(b"SOLENT01") {
         return Err("not SOLENT01".into());
     }
@@ -373,7 +383,7 @@ pub fn shared_from_capture(
     if k != txs.len() {
         return Err("the wire holds transactions no entry counts".into());
     }
-    Ok(o)
+    Ok(())
 }
 
 /// What `Solana.SlotReceipt.receive` returns: the target and every proof's public input.
@@ -459,6 +469,7 @@ mod lean {
         fn dww_slot_init() -> i32;
         fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
         fn dww_slot_key(shape: *const u8, n: usize, limit: u64) -> *mut c_void;
+        fn dww_span_run(input: *const u8, n: usize) -> *mut c_void;
         fn dww_slot_len(out: *const c_void) -> usize;
         fn dww_slot_bytes(out: *const c_void) -> *const u8;
         fn dww_slot_free(out: *mut c_void);
@@ -490,6 +501,12 @@ mod lean {
     pub fn open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
         // SAFETY: `shape` outlives the call, which copies it.
         answer(|| unsafe { dww_slot_key(shape.as_ptr(), shape.len(), limit) })
+    }
+
+    /// The span receiver's answer (`Solana.SpanReceipt.receiveBytes`).
+    pub fn span(input: &[u8]) -> Result<Vec<u8>, String> {
+        // SAFETY: `input` outlives the call, which copies it.
+        answer(|| unsafe { dww_span_run(input.as_ptr(), input.len()) })
     }
 }
 

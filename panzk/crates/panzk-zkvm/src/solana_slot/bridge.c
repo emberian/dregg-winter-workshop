@@ -9,7 +9,9 @@
 extern void lean_initialize(void);
 extern lean_object *initialize_Solana_SlotReceive(uint8_t);
 extern lean_object *initialize_PanZk_Solana_BankOpenKey(uint8_t);
+extern lean_object *initialize_Solana_SpanReceive(uint8_t);
 extern lean_object *dww_slot_receive(lean_obj_arg);
+extern lean_object *dww_span_receive(lean_obj_arg);
 extern lean_object *dww_slot_open_key(uint64_t, lean_obj_arg);
 
 // Initialize the runtime and both entries' modules, as a Lean executable's `main` does (once per
@@ -25,6 +27,11 @@ int dww_slot_init(void) {
         ok = !lean_io_result_is_error(res);
         lean_dec(res);
     }
+    if (ok) {
+        res = initialize_Solana_SpanReceive(1);
+        ok = !lean_io_result_is_error(res);
+        lean_dec(res);
+    }
     lean_io_mark_end_initialization();
     return ok;
 }
@@ -37,6 +44,10 @@ static lean_object *bytes_of(const uint8_t *input, size_t n) {
 
 // The receiver's answer to the `n` bytes at `input`, which are copied.
 lean_object *dww_slot_run(const uint8_t *input, size_t n) { return dww_slot_receive(bytes_of(input, n)); }
+
+// The span receiver's answer (`Solana.SpanReceipt.receiveBytes`, panzk/lean/Solana/SpanReceive.lean)
+// to the `n` bytes at `input`, which are copied.
+lean_object *dww_span_run(const uint8_t *input, size_t n) { return dww_span_receive(bytes_of(input, n)); }
 
 // The key of the `n` shape bytes at `shape`, which are copied, for a circuit of at most `limit` words.
 lean_object *dww_slot_key(const uint8_t *shape, size_t n, uint64_t limit) {

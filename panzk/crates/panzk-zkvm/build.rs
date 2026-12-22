@@ -178,7 +178,7 @@ fn slot_receiver(prefix: &Path, roots: [&Path; 2], out: &Path) -> Vec<PathBuf> {
         found.push((m.to_string(), base.to_path_buf()));
         l
     }
-    for m in ["Solana.SlotReceive", "PanZk.Solana.BankOpenKey"] {
+    for m in ["Solana.SlotReceive", "PanZk.Solana.BankOpenKey", "Solana.SpanReceive"] {
         visit(m, roots, &mut level, &mut found);
     }
     let top = found.iter().map(|(m, _)| level[m]).max().unwrap_or(0);
