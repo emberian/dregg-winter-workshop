@@ -311,6 +311,20 @@ The two benchmark inputs are generated independently. A joint opening authentica
 
 A succinct proof of the sampled generation would also have to rule out the negated head input. It would need to enforce the shared normalized feed-forward input, the rounded SiLU product, the rotation and quantization at the down matrix, the residual and every state transition through the vocabulary head. Bounds on a floating approximation would have to guarantee identical integer masses. Changing a single mass can change the tree root and hence the draw.
 
+=== A release read one tile at a time <sec-segmented-release>
+
+A checkpoint table holds every matrix it commits, so its prover needs memory in proportion to the model. `segmented` cuts each matrix into row tiles instead and commits to the release with a Merkle tree over the tiles. A leaf fixes the matrix (layer, slot, expert), its shape and tiling, the tile's place, digests of its `PTQ1_0` blocks and scales, and, where made, a WHIR root for the tile and a ZODA commitment to its bytes.
+
+Split the row point as $bold(r)_n = (bold(r)_"lo", bold(r)_"hi")$, with $bold(r)_"lo"$ the variables inside a tile. Then
+$ tilde(W)(bold(r)_n, bold(r)_k) = sum_i "eq"(bold(r)_"hi", i) thin tilde(W)_i (bold(r)_"lo", bold(r)_k), $
+so one sumcheck covers the projection, the proof carries one value per tile, and prover and verifier each hold one tile at a time. The verifier checks a tile's value by recomputing it from the published bytes, or by a WHIR opening against the tile's root.
+
+Measured on the 5.9 GB Ternary-Bonsai-2.5-27B file, every `PTQ1_0` projection of the 64 trunk layers and the output head (401 matrices, 25,598,361,600 weights, 10,021 tiles of at most $2^22$ padded cells), one token, verifier recomputing from the bytes: the manifest took 115 s, all proofs 163 s, all checks 163 s. The proofs total 2,469,518 bytes and the activations 56 MB at eight bytes each. The process, holding prover and verifier, peaked at 109 MiB. A layer took about 2 s each way, and layer 0 at 64 tokens took 2.0 s and 2.1 s. The 24-thread workstation was shared, at a load of 33 to 65, so these times are upper estimates. The weights are real and the activations are generated 8-bit integers.
+
+Weight openings are the expensive choice. A tile of $2^22$ cells commits in 0.5 s, opens in 2.0 s and costs 394 KB on a 16-thread server. At that rate the 10,021 tiles would take about 7 hours to open and 3.9 GB of proof, so a verifier who can read the release should recompute. These proofs cover the projections. The activations between them are inputs, and the nonlinear steps that produce them are checked elsewhere or not at all.
+
+A mixture-of-experts router needs one more argument. Rank experts by logit, ties to the smaller index. A set $S$ of $k$ distinct experts is the top $k$ exactly when some $t in S$ makes all $E$ integers $(g_e - g_t) E + (t - e)$ for $e in S$, and $(g_t - g_e) E + (e - t) - 1$ otherwise, nonnegative (`threshold_characterizes_topK`), and that set is unique (`topK_routing_sound`). The verifier checks the logits as a projection, checks each token's $E$ integers, and then checks only the experts used. On generated weights with $E = 128$, one token at the shape of Qwen3-30B-A3B ($k = 8$, $2048 times 768$) proved in 43.5 ms against 850 ms for all experts, and one at the shape of Llama 4 Maverick (one shared and one routed expert, $5120 times 8192$) in 334 ms against 22.2 s. Each covers the router and the two projections of an expert that read its input. The saving is per distinct expert: eight tokens at the first shape used 54 experts and saved a factor of 3.
+
 == Making public weights available
 
 Before an auditor can rerun any of these checks, someone must serve the release. A file hash tells a downloader when it has the right bytes. A Merkle root adds range authentication. Neither arrangement by itself gives a short evaluation proof for a multilinear extension or a way to recover withheld pieces. Storing a multi-gigabyte ternary model in a prunable transaction history leaves future readers dependent on archives.
@@ -322,6 +336,8 @@ Before an auditor can rerun any of these checks, someone must serve the release.
 `TensorZoda` (`dsig-binfield/src/zoda.rs`, after ePrint 2025/034 and the follow-up *The Accidental Computer*, ePrint 2025/918) combines encoding and evaluation. Treat the data as a matrix $tilde(X) in "GF"(2^64)^(n_r times n_c)$ with $n_r = 2^(k_r)$ and $n_c = 2^(k_c)$. Encode it twice with the additive Lin–Chung–Han Reed–Solomon code on the `BinPcs` coset domains (#link(<appB-rs-whir>)[Appendix B.2]): column-wise by a code $G$ of length $m_r = 2^(k_r + R_r)$, and row-wise by $G'$ of length $m_c = 2^(k_c + R_c)$. Encoding produces three matrices.
 $ X_"enc" = G tilde(X) quad (m_r times n_c), quad quad Y_"enc" = tilde(X) G'^top quad (n_r times m_c), quad quad Z = G tilde(X) G'^top quad (m_r times m_c). $
 Each is committed into a 48-byte addressed Merkle tree with its own tree identifier (`TREE_ZODA_X = 0xD0`, `0xD1`, `0xD2`). The commitment $(r t_x, r t_y, r t_z)$ is exactly `144 B` (`ZODA_COMMITMENT_BYTES`). It involves no pairings and no verifier challenge, so it can be frozen into a block header before any proof work begins.
+
+The field decides what an evaluation is good for. Weights packed as bytes in $"GF"(2^64)$ have an extension over that field, which is not the $tilde(W)$ over $FF_p$ that a projection proof claims, so a ZODA check of a tile authenticates and recovers its bytes and the verifier recomputes $tilde(W)_i$ from them. The sample proof is also not short at this size: for a tile of 573,440 bytes it is 1.19 MB at `Das80`, 1.83 MB at `Das128` and 3.15 MB at `Qrom128`.
 
 #figure(
   cetz.canvas(length: 1cm, {
