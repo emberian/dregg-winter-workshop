@@ -578,12 +578,12 @@ pub fn transparent_target() -> BinTarget {
     }
 }
 
-/// Commit `words`, run `co`, the multipliers, the link (prover's, verifier's) and the wiring when
+/// Commit `words`, run `cos`, the multipliers, the link (prover's, verifier's) and the wiring when
 /// there are, open, verify.
 pub fn run<C>(
     layout: &Layout,
     words: Vec<u64>,
-    co: &C,
+    cos: &[C],
     bytes: impl Fn(&<C as CoProver>::Proof) -> usize,
     mul: &[IntMulCo],
     link: Option<(&AdjacentLinkCo, &AdjacentLinkCo)>,
@@ -602,7 +602,7 @@ where
     let mut sp = SlabProver::commit(layout.clone(), words, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut t).map_err(|e| format!("commit {e:?}"))?;
     cost.commit = s.elapsed();
     let s = Instant::now();
-    let lanes = sp.run(co, &mut rng, &mut t).map_err(|e| format!("lanes {e:?}"))?;
+    let lanes = cos.iter().map(|co| sp.run(co, &mut rng, &mut t)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("lanes {e:?}"))?;
     cost.lanes = s.elapsed();
     let s = Instant::now();
     let muls = mul.iter().map(|m| sp.run(m, &mut rng, &mut t)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("mul {e:?}"))?;
@@ -623,7 +623,7 @@ where
     let opening = sp.open(&mut t).map_err(|e| format!("open {e:?}"))?;
     cost.open = s.elapsed();
     cost.fingerprint = u64::from_le_bytes(t.challenge_bytes32()[..8].try_into().unwrap());
-    cost.lanes_bytes = bytes(&lanes);
+    cost.lanes_bytes = lanes.iter().map(bytes).sum();
     cost.mul_bytes = muls.iter().map(|m| m.byte_len()).sum();
     cost.links_bytes = links.as_ref().map_or(0, |l| l.byte_len());
     cost.wiring_bytes = wired.as_ref().map_or(0, |w| w.byte_len());
@@ -632,7 +632,9 @@ where
     let s = Instant::now();
     let mut tv = BinTranscript::new(STATEMENT);
     let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dsig_binfield::Destination::Offchain, STATEMENT, &mut tv).map_err(|e| format!("verify {e:?}"))?;
-    sv.run(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
+    for (co, lanes) in cos.iter().zip(&lanes) {
+        sv.run(co, lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
+    }
     for (m, proof) in mul.iter().zip(&muls) {
         sv.run(m, proof, &mut tv).map_err(|e| format!("verify mul {e:?}"))?;
     }
@@ -717,19 +719,19 @@ pub fn prove_in(
     match (form, mode) {
         (Form::Simd, Mode::Transparent) => {
             let co = SimdWordAndCo::new(&layout, SEG, &tpl.system, lane_vars).unwrap();
-            run(&layout, words, &co, |p| p.byte_len(), mul, link, wiring)
+            run(&layout, words, &[co], |p| p.byte_len(), mul, link, wiring)
         }
         (Form::Simd, Mode::Hiding) => {
             let co = SimdWordAndCo::new(&layout, SEG, &tpl.system, lane_vars).unwrap();
-            run_hiding(&layout, words, &co, mul, link, wiring)
+            run_hiding(&layout, words, &[co], mul, link, wiring)
         }
         (Form::Ragged, mode) => {
             let seg = layout.id(SEG).unwrap();
             assert_eq!(seg, SegId(0));
             let co = RaggedSimdWordAndCo::new(&layout, &[RaggedRegionSpec::new(seg, lane_vars, &tpl.system)]).unwrap();
             match mode {
-                Mode::Transparent => run(&layout, words, &co, |p| p.byte_len(), mul, link, wiring),
-                Mode::Hiding => run_hiding(&layout, words, &co, mul, link, wiring),
+                Mode::Transparent => run(&layout, words, &[co], |p| p.byte_len(), mul, link, wiring),
+                Mode::Hiding => run_hiding(&layout, words, &[co], mul, link, wiring),
             }
         }
     }
@@ -745,7 +747,7 @@ fn hidden_bytes<P: ApprovedHidingPayload>(p: &HiddenProof<P>) -> usize {
 pub fn run_hiding<C: Coprocessor>(
     layout: &Layout,
     words: Vec<u64>,
-    co: &C,
+    cos: &[C],
     mul: &[IntMulCo],
     link: Option<(&AdjacentLinkCo, &AdjacentLinkCo)>,
     wiring: Option<&Wiring>,
@@ -753,7 +755,7 @@ pub fn run_hiding<C: Coprocessor>(
 where
     C::Error: std::fmt::Debug,
 {
-    let mut shapes = vec![co.hidden_shape(layout).mask_shape()];
+    let mut shapes: Vec<_> = cos.iter().map(|co| co.hidden_shape(layout).mask_shape()).collect();
     for m in mul {
         shapes.push(m.hidden_shape(layout).mask_shape());
     }
@@ -771,7 +773,7 @@ where
     drop(words);
     cost.commit = s.elapsed();
     let s = Instant::now();
-    let lanes = zp.run_hidden(co, &mut rng, &mut t).map_err(|e| format!("lanes {e:?}"))?;
+    let lanes = cos.iter().map(|co| zp.run_hidden(co, &mut rng, &mut t)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("lanes {e:?}"))?;
     cost.lanes = s.elapsed();
     let s = Instant::now();
     let muls = mul.iter().map(|m| zp.run_hidden(m, &mut rng, &mut t)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("mul {e:?}"))?;
@@ -792,7 +794,7 @@ where
     let opening = zp.open_uniform(&mut t).map_err(|e| format!("open {e:?}"))?;
     cost.open = s.elapsed();
     cost.fingerprint = u64::from_le_bytes(t.challenge_bytes32()[..8].try_into().unwrap());
-    cost.lanes_bytes = hidden_bytes(&lanes);
+    cost.lanes_bytes = lanes.iter().map(hidden_bytes).sum();
     cost.mul_bytes = muls.iter().map(hidden_bytes).sum();
     cost.links_bytes = links.as_ref().map_or(0, hidden_bytes);
     cost.wiring_bytes = wired.as_ref().map_or(0, hidden_bytes);
@@ -801,7 +803,9 @@ where
     let s = Instant::now();
     let mut tv = BinTranscript::new(STATEMENT);
     let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, STATEMENT, dsig_binfield::BinZkProfile::Everyday80, &dsig_slab::zk::PlanChoice::Table(dsig_binfield::Destination::Offchain), &mut tv).map_err(|e| format!("verify {e:?}"))?;
-    zv.run_hidden(co, &lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
+    for (co, lanes) in cos.iter().zip(&lanes) {
+        zv.run_hidden(co, lanes, &mut tv).map_err(|e| format!("verify lanes {e:?}"))?;
+    }
     for (m, proof) in mul.iter().zip(&muls) {
         zv.run_hidden(m, proof, &mut tv).map_err(|e| format!("verify mul {e:?}"))?;
     }
@@ -982,8 +986,8 @@ impl PathLane {
     }
 }
 
-/// Several templates in one proof: template `i`'s `2^lane_vars` lanes fill segment `lanes{i}`, one
-/// [`RaggedSimdWordAndCo`] proves every template's rows, one [`IntMulCo`] each template's
+/// Several templates in one proof: template `i`'s `2^lane_vars` lanes fill segment `lanes{i}`, a
+/// [`SimdWordAndCo`] each (or one [`RaggedSimdWordAndCo`]) proves the templates' rows, one [`IntMulCo`] each template's
 /// multiplication rows, one [`AdjacentLinkCo`] (a host per template) the words the receiver knows,
 /// and a [`Wiring`] the words two templates share: a strided copy per pair, so lane `u` of one
 /// template is tied to lane `u` of the other.
@@ -1089,18 +1093,31 @@ impl<'a> Joint<'a> {
 
     /// Prove `words` ([`Joint::table`]) in `mode` for the prover's known words and verify against the
     /// receiver's.
-    pub fn prove(&self, mode: Mode, words: Vec<u64>, prover: &Known, receiver: &Known) -> Result<Cost, String> {
-        let regions: Vec<RaggedRegionSpec<'_>> =
-            self.tpls.iter().enumerate().map(|(i, t)| RaggedRegionSpec::new(self.layout.id(&seg_of(i)).unwrap(), self.lane_vars, &t.system)).collect();
-        let co = RaggedSimdWordAndCo::new(&self.layout, &regions).unwrap();
+    pub fn prove(&self, form: Form, mode: Mode, words: Vec<u64>, prover: &Known, receiver: &Known) -> Result<Cost, String> {
         let mul: Vec<IntMulCo> =
             self.tpls.iter().enumerate().filter_map(|(i, t)| t.mul_co_in(&self.layout, &seg_of(i), &mask_of(i), self.lane_vars)).collect();
         let (p, v) = (self.link(prover)?, self.link(receiver)?);
+        let link = Some((&p, &v));
         let wiring = self.wiring();
         let wiring = (wiring != Wiring::default()).then_some(&wiring);
-        match mode {
-            Mode::Transparent => run(&self.layout, words, &co, |p| p.byte_len(), &mul, Some((&p, &v)), wiring),
-            Mode::Hiding => run_hiding(&self.layout, words, &co, &mul, Some((&p, &v)), wiring),
+        match form {
+            Form::Simd => {
+                let cos: Vec<SimdWordAndCo> =
+                    self.tpls.iter().enumerate().map(|(i, t)| SimdWordAndCo::new(&self.layout, &seg_of(i), &t.system, self.lane_vars).unwrap()).collect();
+                match mode {
+                    Mode::Transparent => run(&self.layout, words, &cos, |p| p.byte_len(), &mul, link, wiring),
+                    Mode::Hiding => run_hiding(&self.layout, words, &cos, &mul, link, wiring),
+                }
+            }
+            Form::Ragged => {
+                let regions: Vec<RaggedRegionSpec<'_>> =
+                    self.tpls.iter().enumerate().map(|(i, t)| RaggedRegionSpec::new(self.layout.id(&seg_of(i)).unwrap(), self.lane_vars, &t.system)).collect();
+                let cos = [RaggedSimdWordAndCo::new(&self.layout, &regions).unwrap()];
+                match mode {
+                    Mode::Transparent => run(&self.layout, words, &cos, |p| p.byte_len(), &mul, link, wiring),
+                    Mode::Hiding => run_hiding(&self.layout, words, &cos, &mul, link, wiring),
+                }
+            }
         }
     }
 }

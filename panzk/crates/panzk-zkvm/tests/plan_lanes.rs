@@ -22,6 +22,29 @@
 //!
 //! The activations here are copies of the one recorded run.
 //!
+//! Lane forms of 8, 9, 15 and 58 words and 10, 12, 8 and 63 AND rows, one multiplication row in the
+//! last: 90 committed words for the 508 instructions (0.177 each), 104 with strides (0.205). Three
+//! hand-off words.
+//!
+//! Measured 2026-12-21 20:17-20:20 on persvati, `measure` profile, one thread, bench mode on CPU 1 at
+//! 4.0 GHz (other cores at load 25-34), best of three, `Everyday80`:
+//!
+//! | shape, mode, activations | prove | per activation | per instruction | proof | verify |
+//! |---|---|---|---|---|---|
+//! | joint, transparent, 4,096 | 169 ms | 41.3 us | 0.081 us | 285,560 B | 11.3 ms |
+//! | joint, transparent, 65,536 | 2,481 ms | 37.9 us | 0.075 us | 668,696 B | 56.7 ms |
+//! | each, transparent, 4,096 | 192 ms | 46.9 us | 0.092 us | 580,704 B | 14.9 ms |
+//! | each, transparent, 65,536 | 2,428 ms | 37.1 us | 0.073 us | 1,659,608 B | 72.6 ms |
+//! | joint, hiding, 4,096 | 253 ms | 61.8 us | 0.122 us | 459,704 B | 21.8 ms |
+//! | joint, hiding, 65,536 | 3,258 ms | 49.7 us | 0.098 us | 742,856 B | 68.7 ms |
+//! | each, hiding, 4,096 | 417 ms | 101.8 us | 0.200 us | 673,680 B | 25.4 ms |
+//!
+//! Of the joint transparent proof at 65,536: commitment 239 ms, AND rows 793, the one
+//! multiplication row 764 (11.7 us an activation), links 172, the hand-offs' wiring 188, opening
+//! 324; 1.3 GB peak. One ragged word system over the four templates instead of one each takes 1,301
+//! ms for the rows and saves 3 KB (`PLAN_LANES_FORM=ragged`). The proving times do not include the
+//! witness: 20 us per activation, every instance's definitions run and its circuit checked.
+//!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test plan_lanes -- --nocapture
 //! PLAN_LANES=4096,65536 PLAN_LANES_SHAPE=joint \
@@ -299,9 +322,11 @@ fn plan_proved_in_one_proof() {
     let ok = plan.lanes(16);
     let (result, widths) = (plan.result(), plan.widths());
     let public = plan.links.known(&plan.input, &result, &widths, 16).unwrap();
-    for mode in [Mode::Transparent, Mode::Hiding] {
-        let cost = joint.prove(mode, joint.table(&ok), &public, &public).unwrap();
-        eprintln!("one proof, 16 activations, {mode:?}, 2^{} bits: {cost:?}", joint.layout.bit_vars());
+    for form in [Form::Simd, Form::Ragged] {
+        for mode in [Mode::Transparent, Mode::Hiding] {
+            let cost = joint.prove(form, mode, joint.table(&ok), &public, &public).unwrap();
+            eprintln!("one proof, 16 activations, {form:?}, {mode:?}, 2^{} bits: {cost:?}", joint.layout.bit_vars());
+        }
     }
     for ([a, (k, p)], x, lane) in plan.moved_hand_offs() {
         // The result as the changed instances give it, so that only the hand-off is wrong.
@@ -312,9 +337,9 @@ fn plan_proved_in_one_proof() {
                 *at = at.map(|_| *v);
             }
         }
-        let e = joint.prove(Mode::Transparent, joint.table(&changed), &claimed, &claimed).unwrap_err();
+        let e = joint.prove(Form::Simd, Mode::Transparent, joint.table(&changed), &claimed, &claimed).unwrap_err();
         assert!(e.contains("wiring"), "hand-off {a:?} -> ({k}, {p}): {e}");
-        let e = joint.prove(Mode::Hiding, joint.table(&changed), &claimed, &claimed).unwrap_err();
+        let e = joint.prove(Form::Simd, Mode::Hiding, joint.table(&changed), &claimed, &claimed).unwrap_err();
         assert!(e.contains("wiring"), "hand-off {a:?} -> ({k}, {p}), hiding: {e}");
     }
     // Another result: a value the receiver reads itself is refused before the proof, a published one
@@ -324,7 +349,7 @@ fn plan_proved_in_one_proof() {
         let mut other = result.clone();
         other[i] ^= 1;
         if let Ok(claimed) = plan.links.known(&plan.input, &other, &widths, 16) {
-            let e = joint.prove(Mode::Transparent, joint.table(&ok), &public, &claimed).unwrap_err();
+            let e = joint.prove(Form::Simd, Mode::Transparent, joint.table(&ok), &public, &claimed).unwrap_err();
             assert!(e.starts_with("verify links") || e.starts_with("receiver"), "result word {i}: {e}");
             links += 1;
         }
@@ -344,21 +369,30 @@ fn plan_proved_in_one_proof() {
         let mut l = lane.clone();
         l[w] ^= 1;
         let changed = with_lane(&ok, k, 5, &ok[k].public[5], &l);
-        let e = joint.prove(Mode::Transparent, joint.table(&changed), &public, &public).unwrap_err();
+        let e = joint.prove(Form::Simd, Mode::Transparent, joint.table(&changed), &public, &public).unwrap_err();
         assert!(e.starts_with("verify lanes") || e.starts_with("mul"), "word {w} of instance {k}: {e}");
     }
 }
 
 /// Cost per activation of the plan (one lane of each template) and per instruction: `PLAN_LANES`
 /// (comma-separated powers of two, default `16,256,4096`), `PLAN_LANES_SHAPE` (`joint`, the
-/// default, or `each`: a proof per template, their sum on the `PLAN` line), `CHECKED_LANES_REPS`
+/// default, or `each`: a proof per template, their sum on the `PLAN` line), `PLAN_LANES_FORM=ragged`
+/// for one ragged word system over the templates of the joint proof, `CHECKED_LANES_REPS`
 /// (default 3; the best of them), `LANES_HIDING=1` for the hiding prover.
 #[test]
 #[ignore = "measurement"]
 fn plan_lanes_cost() {
     let plan = Plan::load();
     let each = std::env::var("PLAN_LANES_SHAPE").as_deref() == Ok("each");
+    let form = if std::env::var("PLAN_LANES_FORM").as_deref() == Ok("ragged") { Form::Ragged } else { Form::Simd };
     let mode = Mode::from_env();
+    let s = Instant::now();
+    for _ in 0..1000 {
+        for i in &plan.insts {
+            std::hint::black_box(i.solve(&i.runs[0]).unwrap());
+        }
+    }
+    eprintln!("witness: {:.3} us per activation (each instance's definitions run on its atoms and the lane checked)", s.elapsed().as_secs_f64() * 1e3);
     let (mut words, mut stride) = (0, 0);
     for (k, i) in plan.insts.iter().enumerate() {
         eprintln!("instance {k}: {}", i.tpl.describe());
@@ -392,8 +426,8 @@ fn plan_lanes_cost() {
             let s = Instant::now();
             let words = joint.table(&lanes);
             let fill = s.elapsed();
-            vec![print_cost("tx14-run0", "joint", n, joint.layout.bit_vars(), solve, fill, reps(), || {
-                joint.prove(mode, words.clone(), &public, &public).unwrap()
+            vec![print_cost("tx14-run0", &format!("joint-{form:?}"), n, joint.layout.bit_vars(), solve, fill, reps(), || {
+                joint.prove(form, mode, words.clone(), &public, &public).unwrap()
             })]
         };
         let prove_us: f64 = costs.iter().map(|c| c.prove().as_secs_f64() * 1e6).sum();
