@@ -893,8 +893,7 @@ impl PublicMatrixOracle for ClaimBatchTilingOracle<'_> {
 
     fn eval(&self, point: &[BinExt]) -> BinExt {
         let (z, r) = point.split_at(self.layout.bit_vars());
-        crate::claim_batch_lean::TilingWeight::new(crate::claim_batch::ClaimView::shape_words(self.layout))
-            .and_then(|mut w| w.each(r, &[z]))
+        crate::native::flat::tiling_weights(&crate::claim_batch::ClaimView::shape_words(self.layout), r, &[z])
             .expect("a built layout's words are accepted and the point splits into its claim and committed variables")[0]
     }
 

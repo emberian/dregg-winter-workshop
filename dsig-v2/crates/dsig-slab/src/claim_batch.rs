@@ -57,7 +57,7 @@ use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::par;
 
 use crate::bit_stream::ByteLut;
-use crate::claim_batch_lean::{Padded, TilingWeight};
+use crate::claim_batch_lean::Padded;
 use crate::hidden::{Hid, Plain, Tx};
 use crate::intmul::MulField;
 
@@ -686,7 +686,7 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized, E: MulField
     let words = shaped(view, n, claims.iter().map(|(z, _)| z.len()), proof)?;
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
     let mut alg = Padded::new(batch_base);
-    let r = crate::claim_batch_lean::receive(&mut alg, t, &words, &points, claims.iter().map(|(_, h)| h.clone()).collect(), None, &sent(proof))
+    let r = crate::native::flat::claim_batch(&mut alg, t, &words, &points, claims.iter().map(|(_, h)| h.clone()).collect(), None, &sent(proof))
         .ok_or(ClaimBatchError::FinalCheck)?;
     if alg.bad() || alg.queries.len() > 1 {
         return Err(ClaimBatchError::FinalCheck);
@@ -697,7 +697,7 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized, E: MulField
 /// The view's words for claims of logical variables `n` with points of the lengths `lens` and a
 /// proof of `proof.rounds` rounds: a shape refusal unless the points are the view's, the tables
 /// have more than the word's six variables, the proof has one round per committed variable and
-/// the compiled code takes the words (`ClaimBatchC.wordsOk`).
+/// the receiver takes the words (`ClaimBatchC.wordsOk`).
 fn shaped<V: ClaimView + ?Sized, E: ChallengeField>(
     view: &V,
     n: usize,
@@ -711,7 +711,7 @@ fn shaped<V: ClaimView + ?Sized, E: ChallengeField>(
         || nc <= LANE_VARS
         || proof.rounds.len() != nc
         || lens.any(|l| l != n)
-        || !crate::claim_batch_lean::words_ok(&words)
+        || !crate::native::flat::words_ok(&words)
     {
         return Err(ClaimBatchError::Shape);
     }
@@ -1101,13 +1101,13 @@ pub fn verify_claim_batch_bound_in<V: ClaimView + ?Sized, E: MulField>(
     let n = shape(claims)?;
     let words = shaped(view, n, claims.iter().map(|(z, _)| z.len()), proof)?;
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
-    let r = crate::claim_batch_lean::receive(&mut Plain, t, &words, &points, claims.iter().map(|(_, v)| *v).collect(), None, &sent(proof))
+    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, claims.iter().map(|(_, v)| *v).collect(), None, &sent(proof))
         .ok_or(ClaimBatchError::FinalCheck)?;
     Ok((r.point, r.value))
 }
 
 /// Prover-side tiling-weight advice: each claim's tiling weight `t_i` at the sum-check endpoint
-/// `r` (the compiled Lean over the view's words, `crate::claim_batch_lean`).
+/// `r` (`ClaimBatchC.claimWeight` over the view's words, [`crate::native::flat`]).
 pub fn collect_tiling_advice<V: ClaimView + ?Sized, E: MulField>(
     view: &V,
     claims: &[BinClaim<E>],
@@ -1119,7 +1119,7 @@ pub fn collect_tiling_advice<V: ClaimView + ?Sized, E: MulField>(
         return Err(ClaimBatchError::Shape);
     }
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
-    TilingWeight::new(view.shape_words()).and_then(|mut w| w.each(r, &points)).ok_or(ClaimBatchError::Shape)
+    crate::native::flat::tiling_weights(&view.shape_words(), r, &points).ok_or(ClaimBatchError::Shape)
 }
 
 /// Deferred/holographic [`verify_claim_batch_in`]: replays the exact same Fiat-Shamir transcript
@@ -1165,7 +1165,7 @@ pub fn verify_claim_batch_bound_deferred(
     // no segments, whose weight it never evaluates.
     let words = [1, claim_vars as u64, committed_vars as u64, 0, 0, 0];
     let points: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
-    let (point, value) = crate::claim_batch_lean::receive(
+    let (point, value) = crate::native::flat::claim_batch(
         &mut Plain,
         t,
         &words,
@@ -1248,7 +1248,7 @@ pub fn verify_claim_batch_linear<E: MulField>(
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).chain(linear.iter().map(|_| zero.as_slice())).collect();
     let values: Vec<E> = claims.iter().map(|(_, v)| *v).chain(linear.iter().map(|(_, v)| *v)).collect();
     let words = [1, nc as u64, nc as u64, 0, 0, 0];
-    let r = crate::claim_batch_lean::receive(&mut Plain, t, &words, &points, values, Some(weights), &sent(proof)).ok_or(ClaimBatchError::FinalCheck)?;
+    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, values, Some(weights), &sent(proof)).ok_or(ClaimBatchError::FinalCheck)?;
     let own = claims.iter().map(|(z, _)| Some(dsig_binfield::poly::eq_eval(z, &r.point))).chain(linear.iter().map(|(w, _)| w(&r.point)));
     if own.zip(weights).any(|(o, &w)| o != Some(w)) {
         return Err(ClaimBatchError::FinalCheck);

@@ -32,10 +32,10 @@
 //!   bank query kept, in order; its one query, on slots below `nm`, is what the opening proves;
 //! * `fl_fail(t)`.
 //!
-//! The word rows' and the wiring's runs are made by [`crate::native`]'s receivers, and the sequence
-//! itself by [`Flat::sequence`], which does what `FlatC.verify` does on the same operations
-//! ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every compiled
-//! receiver, the oracle the Rust ones are tested against.
+//! Every verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and
+//! the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same
+//! operations ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every
+//! compiled receiver, the oracle the Rust ones are tested against.
 //!
 //! No index is computed here: every count, offset, bank slot and claim descriptor is a word of the
 //! flat statement, read by the compiled code. A failure is a refusal; nothing is retried.
@@ -51,7 +51,7 @@ use std::sync::Arc;
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
-use crate::claim_batch_lean::Padded;
+use crate::claim_batch_lean::{Padded, Received};
 use crate::hidden::{Algebra, HiddenShape, Plain, Recorder};
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels};
@@ -108,7 +108,7 @@ impl ClaimAt {
     }
 }
 
-/// Who runs the sequence and the receivers of the word rows and the wiring.
+/// Who runs the sequence and the receivers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Receivers {
     /// [`crate::native`]: what every verifier runs.
@@ -139,8 +139,10 @@ impl Statement {
     }
 }
 
-/// A receiver's compiled export run on an arena of the mode `A`: the arena, the statement words it
-/// was made with, and the record's `a`, `b`; the token after it.
+/// A receiver run on an arena of the mode `A`: the arena, the statement's words, and the record's
+/// `a`, `b`; the token after it. The multiplier's and the arx programs' run in Rust on a native
+/// arena ([`Arena::is_native`]) and compiled on any other; the word rows' and the wiring's are the
+/// compiled ones, [`Statement`] holding what the Rust ones read.
 pub(crate) type Receive<A, E = BinExt> = fn(&mut Arena<'_, A, E>, &[u64], u64, u64) -> u64;
 
 /// A hiding run's bank block and the proof's values of its product check: the record's `base`,
@@ -259,12 +261,13 @@ pub(crate) trait Mode<'p, E: MulField = BinExt>: Algebra<E> + Sized {
     /// The algebra of `run`'s receiver, for the record's `base`, `sends`, `prods`.
     fn for_run(run: &FlatRun<'p, Self, E>, base: u64, sends: u64, prods: u64) -> Option<Self>;
     /// The product check after `run`: the bank queries of the run and of the check, in order.
-    fn seal(self, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>>;
+    fn seal(self, by: Receivers, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>>;
     /// The claim batch on `claims` (ending `1`).
-    fn batch(claims: &[(Vec<E>, Self::V)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>>;
+    fn batch(by: Receivers, claims: &[(Vec<E>, Self::V)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>>;
     /// The hiding claim batch on `claims` from the bank slot `base` (ending `2`): the reduced
     /// claim and its bank query.
     fn hbatch(
+        by: Receivers,
         claims: &[(Vec<E>, Self::V)],
         words: &[u64],
         sent: &[E],
@@ -273,7 +276,7 @@ pub(crate) trait Mode<'p, E: MulField = BinExt>: Algebra<E> + Sized {
     ) -> Option<(Claim<E>, Option<SparseQuery<E>>)>;
     /// The bank fold of every bank query kept (ending `2`): its one query, or none when every
     /// query folded to a public zero.
-    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>>;
+    fn fold(by: Receivers, tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>>;
 }
 
 impl<'p, E: MulField> Mode<'p, E> for Plain {
@@ -281,21 +284,28 @@ impl<'p, E: MulField> Mode<'p, E> for Plain {
         (base == 0 && sends == 0 && prods == 0).then_some(Plain)
     }
 
-    fn seal(self, _: &FlatRun<'p, Self, E>, _: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
+    fn seal(self, _: Receivers, _: &FlatRun<'p, Self, E>, _: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
         Some(Vec::new())
     }
 
-    fn batch(claims: &[(Vec<E>, E)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>> {
+    fn batch(by: Receivers, claims: &[(Vec<E>, E)], words: &[u64], sent: &[E], tx: &mut BinTranscript) -> Option<Claim<E>> {
         let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let values = claims.iter().map(|(_, v)| *v).collect();
-        crate::claim_batch_lean::receive(&mut Plain, tx, words, &points, values, None, sent).map(|r| (r.point, r.value))
+        claim_batch(by, &mut Plain, tx, words, &points, values, sent).map(|r| (r.point, r.value))
     }
 
-    fn hbatch(_: &[(Vec<E>, E)], _: &[u64], _: &[E], _: usize, _: &mut BinTranscript) -> Option<(Claim<E>, Option<SparseQuery<E>>)> {
+    fn hbatch(
+        _: Receivers,
+        _: &[(Vec<E>, E)],
+        _: &[u64],
+        _: &[E],
+        _: usize,
+        _: &mut BinTranscript,
+    ) -> Option<(Claim<E>, Option<SparseQuery<E>>)> {
         None
     }
 
-    fn fold(_: &mut BinTranscript, _: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
+    fn fold(_: Receivers, _: &mut BinTranscript, _: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
         None
     }
 }
@@ -306,15 +316,16 @@ impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
         Some(Recorder::verifier(usize::try_from(base).ok()?, shape, run.hid.products))
     }
 
-    fn seal(self, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
-        self.seal_verifier(run.hid.cross, run.hid.opened, tx)
+    fn seal(self, by: Receivers, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
+        self.seal_verifier_by(by, run.hid.cross, run.hid.opened, tx)
     }
 
-    fn batch(_: &[(Vec<E>, Self::V)], _: &[u64], _: &[E], _: &mut BinTranscript) -> Option<Claim<E>> {
+    fn batch(_: Receivers, _: &[(Vec<E>, Self::V)], _: &[u64], _: &[E], _: &mut BinTranscript) -> Option<Claim<E>> {
         None
     }
 
     fn hbatch(
+        by: Receivers,
         claims: &[(Vec<E>, Self::V)],
         words: &[u64],
         sent: &[E],
@@ -324,15 +335,34 @@ impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
         let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let values = claims.iter().map(|(_, v)| v.clone()).collect();
         let mut alg = Padded::<E>::new(base);
-        let r = crate::claim_batch_lean::receive(&mut alg, tx, words, &points, values, None, sent)?;
+        let r = claim_batch(by, &mut alg, tx, words, &points, values, sent)?;
         if alg.bad() || alg.queries.len() > 1 {
             return None;
         }
         Some(((r.point, r.value), alg.queries.pop()))
     }
 
-    fn fold(tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
-        crate::seal_lean::fold(tx, queries)
+    fn fold(by: Receivers, tx: &mut BinTranscript, queries: &[SparseQuery<E>]) -> Option<Option<SparseQuery<E>>> {
+        match by {
+            Receivers::Rust => crate::native::flat::fold(tx, queries),
+            Receivers::Lean => crate::seal_lean::fold(tx, queries),
+        }
+    }
+}
+
+/// The claim batch's receiver, not deferred, by `by`.
+fn claim_batch<E: MulField, A: Algebra<E>>(
+    by: Receivers,
+    alg: &mut A,
+    tx: &mut BinTranscript,
+    words: &[u64],
+    points: &[&[E]],
+    values: Vec<A::V>,
+    sent: &[E],
+) -> Option<Received<A::V, E>> {
+    match by {
+        Receivers::Rust => crate::native::flat::claim_batch(alg, tx, words, points, values, None, sent),
+        Receivers::Lean => crate::claim_batch_lean::receive(alg, tx, words, points, values, None, sent),
     }
 }
 
@@ -527,14 +557,18 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             return;
         };
         let start = crate::slab::Span::now();
-        // The words the compiled receiver reads: none for a receiver of `crate::native`.
-        let native = *receivers == Receivers::Rust && !matches!(run.statement, Statement::Words(_));
-        let words = if native { Some(Cow::Borrowed(&[][..])) } else { run.statement.words() };
+        let native = *receivers == Receivers::Rust;
+        // The words the receiver reads: the word rows' and the wiring's in Rust read their programs.
+        let words = if native && !matches!(run.statement, Statement::Words(_)) { Some(Cow::Borrowed(&[][..])) } else { run.statement.words() };
         let Some(words) = words else {
             *failed = true;
             return;
         };
-        let mut arena = Arena::new(&mut alg, tx, run.labels, &run.sent, &words);
+        let mut arena = if native {
+            Arena::new_native(&mut alg, tx, run.labels, &run.sent)
+        } else {
+            Arena::new(&mut alg, tx, run.labels, &run.sent, &words)
+        };
         let t = match &run.statement {
             Statement::Rows(rows) if native => crate::native::word_rows::receive(rows.program(), 0, &mut arena),
             Statement::Wiring { key, public, .. } if native => crate::native::wiring::receive(key.program(), public, &mut arena),
@@ -575,7 +609,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         let Some((k, alg)) = self.last.take() else {
             return self.fail();
         };
-        match alg.seal(&self.runs[k], &mut self.tx) {
+        match alg.seal(self.receivers, &self.runs[k], &mut self.tx) {
             Some(q) => self.queries.extend(q),
             None => self.fail(),
         }
@@ -600,7 +634,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         if self.failed {
             return;
         }
-        match A::batch(&self.claims, words, sent, &mut self.tx) {
+        match A::batch(self.receivers, &self.claims, words, sent, &mut self.tx) {
             Some(r) => self.reduced = Some(r),
             None => self.fail(),
         }
@@ -616,7 +650,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         if self.failed || self.claims.is_empty() {
             return self.fail();
         }
-        match A::hbatch(&self.claims, words, sent, base, &mut self.tx) {
+        match A::hbatch(self.receivers, &self.claims, words, sent, base, &mut self.tx) {
             Some((r, q)) => {
                 self.reduced = Some(r);
                 self.queries.extend(q);
@@ -629,7 +663,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         if self.failed || !matches!(self.ending, Ending::Hiding { .. }) {
             return self.fail();
         }
-        match A::fold(&mut self.tx, &self.queries) {
+        match A::fold(self.receivers, &mut self.tx, &self.queries) {
             Some(q) if q.as_ref().is_none_or(|q| q.terms.iter().all(|&(s, _)| (s as u64) < slots)) => self.bank = q,
             _ => self.fail(),
         }

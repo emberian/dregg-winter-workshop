@@ -191,7 +191,7 @@ pub enum ArxError {
     InstanceCount,
     /// The proof's messages are not of the lengths the statement gives them.
     ProofShape,
-    /// The receiver compiled from Lean (`ArxC`) did not accept: the statement's words are not a
+    /// The receiver (`ArxC`) did not accept: the statement's words are not a
     /// program (`wordsOk`), or one of its checks did not hold.
     Refused,
 }
@@ -1312,7 +1312,7 @@ impl<'a> ArxCo<'a> {
     }
 
     /// The public header: the layout checked, the program and the parts' segments absorbed.
-    fn absorb_header(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(), ArxError> {
+    pub(crate) fn absorb_header(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(), ArxError> {
         self.check_layout(layout)?;
         h.absorb_header(LABEL_PROGRAM, self.program.bytes());
         h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.parts.len() as u8]);
@@ -1581,9 +1581,8 @@ impl Coprocessor for ArxCo<'_> {
         Ok((proof, self.claims(table.layout, &rho, s_g, &values)))
     }
 
-    /// The public header, then the receiver compiled from Lean (`ArxC.receive`, the `lean`
-    /// module): a statement it does not accept, or an evaluation it marks failed, is
-    /// [`ArxError::Refused`].
+    /// The public header, then the receiver (`ArxC.receive`, by [`crate::native::arx`]): a statement
+    /// it does not accept, or an evaluation it marks failed, is [`ArxError::Refused`].
     fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
@@ -1592,7 +1591,7 @@ impl Coprocessor for ArxCo<'_> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
         self.absorb_header(layout, &mut PublicHeader::new(t))?;
-        self.receive(layout, proof, a, t)
+        self.receive(crate::flat_lean::Receivers::Rust, layout, proof, a, t)
     }
 }
 
@@ -1680,7 +1679,7 @@ impl SendPtr {
 }
 
 mod lanes;
-mod lean;
+pub(crate) mod lean;
 
 #[cfg(test)]
 mod tests;

@@ -1,26 +1,37 @@
-//! The word rows' and the wiring's receivers in Rust, on unboxed field elements.
+//! The slab verifier's receivers in Rust, on unboxed field elements.
 //!
-//! [`word_rows`] and [`wiring`] compute what `Dsig.Verifier.WordRowsC.receive` and
-//! `Dsig.Verifier.WiringC.receive` compute: the same draws, messages and checks in the same order
-//! on the same arena, so transcripts, claims and the hiding mode's queries are those of the
-//! compiled Lean. What differs is how the public values are found. The compiled code evaluates a
-//! statement's weight one handle at a time through `extern "C"` operations; here a statement is
-//! read once into a [`bands::Bands`] program (runs of consecutive indices against consecutive
-//! positions), which is then evaluated at the drawn point by the field's slice kernels, for all of
-//! the wiring's touched blocks in one pass, across the pool.
+//! [`word_rows`], [`wiring`], [`intmul`], [`arx`] and [`flat`] (the claim batch, the hiding product
+//! check and the bank fold) compute what `Dsig.Verifier.WordRowsC.receive`, `WiringC.receive`,
+//! `IntMulC.receive`, `ArxC.receive`, `ClaimBatchC.receive`, `SealC.check` and `SealC.fold` compute:
+//! the same draws, messages, products and checks in the same order, so transcripts, claims and the
+//! hiding mode's queries are those of the compiled Lean. What differs is how the public values are
+//! found. The compiled code evaluates a statement's weight one handle at a time through
+//! `extern "C"` operations; here the word rows and the wiring are read once into a
+//! [`bands::Bands`] program (runs of consecutive indices against consecutive positions), which is
+//! then evaluated at the drawn point by the field's slice kernels, for all of the wiring's touched
+//! blocks in one pass, across the pool, and the other receivers hold field elements and use the
+//! closed forms their modules state.
 //!
 //! **Obligation.** No theorem covers this module: its specification is the Lean code, whose
-//! meaning is proved (`Dsig.Verifier.WordRowsCEval`, `WiringCEval`, `WiringCRun.receive_model`).
+//! meaning is proved (`Dsig.Verifier.WordRowsCEval`, `WiringCEval`, `WiringCRun.receive_model`,
+//! `IntMulCReceiveSound`, `ArxCSound`, `ClaimBatchCSound`).
 //! The compiled Lean stays linked and is the oracle of this crate's tests
-//! ([`crate::flat_lean::Receivers::Lean`], `slab_circuit::verify_transparent_with`): the weights
-//! and targets must be equal field elements, and whole receives must leave equal transcripts,
-//! claims and verdicts.
+//! ([`crate::flat_lean::Receivers::Lean`], `slab_circuit::verify_transparent_with`, `parity`): the
+//! weights and targets must be equal field elements, and whole receives must leave equal
+//! transcripts, claims and verdicts.
+pub(crate) mod arx;
 pub(crate) mod bands;
+pub(crate) mod flat;
+pub(crate) mod intmul;
+#[cfg(test)]
+mod parity;
 pub(crate) mod wiring;
 pub(crate) mod word_rows;
 
 use dsig_binfield::ChallengeField;
 use dsig_binfield::poly::eq_table;
+
+use crate::hidden::Val;
 
 /// `ceil(log2 x)`, `0` for `x <= 1` (Lean `clog`).
 #[inline]
@@ -63,6 +74,18 @@ impl<E: ChallengeField> Eq<E> {
 /// `eq(point, i)` by its product, the point's bits of `i` only (`i`'s bits from 64 on are zero).
 pub(crate) fn eq_at<E: ChallengeField>(point: &[E], i: u64) -> E {
     point.iter().enumerate().fold(E::ONE, |v, (u, &x)| v * if u < 64 && (i >> u) & 1 == 1 { x } else { E::ONE ^ x })
+}
+
+/// `prod_i (1 + a_i + b_i)`: `eq(a, b)` in characteristic two.
+pub(crate) fn eq_points<E: ChallengeField>(a: &[E], b: &[E]) -> E {
+    a.iter().zip(b).fold(E::ONE, |v, (&x, &y)| v * (E::ONE ^ x ^ y))
+}
+
+/// The claim after a round `[c0, c2]` of degree two at `r`, whose linear coefficient is
+/// `claim + c2`.
+pub(crate) fn quad_next<E: ChallengeField, V: Val<E>>(claim: V, msg: Vec<V>, r: E) -> V {
+    let [c0, c2]: [V; 2] = msg.try_into().unwrap_or_else(|_| unreachable!("a round of two values"));
+    c0 + (claim + c2.clone() + c2 * r) * r
 }
 
 /// `sum_{x < end} eq(point, x)` for `end <= 2^point.len()`: every bit of `end` that is set closes the
@@ -131,20 +154,20 @@ fn affine<E: ChallengeField>(z: &[E], w: &[E], base: u64, s: u64, count: u64) ->
     row.iter().enumerate().filter(|(_, x)| **x != E::ZERO).fold(E::ZERO, |v, (c, &x)| v ^ x * eq_at(hi, (base >> bits) + c as u64))
 }
 
+/// Whether [`stride_sum`] has its closed form for `z` of `zn` coordinates and `w` of `wn`.
+pub(crate) fn stride_closed(zn: usize, wn: usize, base: u64, stride: u64, count: u64) -> bool {
+    let tz = if stride == 0 { 0 } else { stride.trailing_zeros() as usize };
+    let s = stride >> tz;
+    zn < 64 && tz <= wn && zn <= wn - tz && count <= 1 << zn && base < 1 << 62 && s < 1 << 32 && (s <= 256 || s <= count / 4)
+}
+
 /// `sum_{k < count} eq(z, k) eq(w, base + k stride)` (`WiringC.strideSum`), `w` at most 64
 /// coordinates: the stride's low zero bits factored out and the automaton on the rest, or term by
 /// term where its conditions fail or the stride's odd part is wide and the count small.
 pub(crate) fn stride_sum<E: ChallengeField>(z: &[E], w: &[E], base: u64, stride: u64, count: u64) -> E {
     let tz = if stride == 0 { 0 } else { stride.trailing_zeros() as usize };
     let s = stride >> tz;
-    if z.len() < 64
-        && tz <= w.len()
-        && z.len() <= w.len() - tz
-        && count <= 1 << z.len()
-        && base < 1 << 62
-        && s < 1 << 32
-        && (s <= 256 || s <= count / 4)
-    {
+    if stride_closed(z.len(), w.len(), base, stride, count) {
         return eq_at(&w[..tz], base) * affine(z, &w[tz..], base >> tz, s, count);
     }
     (0..count).fold(E::ZERO, |v, k| {

@@ -1206,7 +1206,7 @@ impl<E: MulField> ZkSlabVerifier<E> {
             self.sparse.push(q);
         }
         laps.lap("verify: claim batch");
-        let word_claim = match crate::seal_lean::fold(t, &self.sparse) {
+        let word_claim = match crate::native::flat::fold(t, &self.sparse) {
             Some(Some(q)) if q.terms.iter().all(|&(slot, _)| slot < self.num_masks) => Some(bank_word_claim(&u.reserved, q)),
             Some(None) => None,
             _ => return Err(ZkSlabError::Masks),

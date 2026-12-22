@@ -1,7 +1,9 @@
 //! The claim batch's verifier: the Lean definition `Dsig.Verifier.ClaimBatchC.receive` compiled
 //! to C (`dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean`, linked by `build.rs`), run over the
 //! multiplier's [`Arena`] in the mode of an [`Algebra`], so one compiled receiver serves the
-//! transparent verifiers ([`crate::hidden::Plain`]) and the hiding one ([`Padded`]).
+//! transparent verifiers ([`crate::hidden::Plain`]) and the hiding one ([`Padded`]). Every verifier
+//! runs [`crate::native::flat::claim_batch`]; the compiled code is what
+//! `crate::flat_lean::Receivers::Lean` runs and the tests hold that equal to.
 //!
 //! The kernel contract is `crate::intmul_lean`'s for the operations the two share (`mul`, `add`,
 //! `is_zero`, `zero`, `one`, `word`, `push`, `get`, `recv`, `draw`, `assert_zero`), with the labels
@@ -31,12 +33,16 @@
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
-use crate::hidden::{Algebra, Hid, Plain, lagrange_at};
+#[cfg(test)]
+use crate::hidden::Plain;
+use crate::hidden::{Algebra, Hid, lagrange_at};
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 
 unsafe extern "C" {
+    #[cfg(test)]
     fn cb_words_ok(cx: u64) -> u64;
+    #[cfg(test)]
     fn cb_claim_weight(cx: u64, t: u64, zb: u64, rb: u64) -> u64;
     fn cb_receive(cx: u64, t: u64, k: u64, defer: u64) -> u64;
     #[cfg(test)]
@@ -53,7 +59,9 @@ pub(crate) const LABELS: Labels = &[
     Some((crate::claim_batch::LABEL_FINAL, true)),
 ];
 
-/// Whether the compiled code takes the words `words` (`ClaimBatchC.wordsOk`).
+/// Whether the compiled code takes the words `words` (`ClaimBatchC.wordsOk`), the oracle of
+/// [`crate::native::flat::words_ok`].
+#[cfg(test)]
 pub(crate) fn words_ok(words: &[u64]) -> bool {
     let mut alg = Plain;
     let mut tx = BinTranscript::new(b"dsig-slab/claim-batch-lean/words");
@@ -179,14 +187,16 @@ impl<E: ChallengeField> Algebra<E> for Padded<E> {
     }
 }
 
-/// The compiled tiling weight of one view's words, for the prover's advice
-/// ([`crate::claim_batch::collect_tiling_advice`]) and the deferred tiling oracle.
+/// The compiled tiling weight of one view's words, the oracle of
+/// [`crate::native::flat::tiling_weights`].
+#[cfg(test)]
 pub(crate) struct TilingWeight {
     words: Vec<u64>,
     claim_vars: usize,
     committed_vars: usize,
 }
 
+#[cfg(test)]
 impl TilingWeight {
     /// The evaluator for a view's words; `None` unless the compiled code accepts them
     /// (`ClaimBatchC.wordsOk`).

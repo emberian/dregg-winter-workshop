@@ -2,7 +2,9 @@
 //! `build.rs` as `slab_arx`. This module writes the statement's words (`ArxC`'s module doc, "The
 //! statement's words") and supplies the operations the compiled code calls (`ax_mul`, ...,
 //! `ax_assert_zero`) over the multiplier's [`Arena`] in the mode of an [`Algebra`], so one
-//! compiled receiver serves the transparent and the hiding mode.
+//! compiled receiver serves the transparent and the hiding mode. Every verifier runs
+//! [`crate::native::arx`]; the compiled code is what `crate::flat_lean::Receivers::Lean` runs and the
+//! tests hold that equal to.
 //!
 //! The kernel contract is `crate::intmul_lean`'s for the operations the two share (`mul`, `add`,
 //! `sub`, `zero`, `one`, `eq_idx`, `word`, `push`, `get`, `recv`, `draw`, `assert_zero`), and:
@@ -43,8 +45,8 @@ use dsig_field::field::Field as _;
 use super::{
     ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh, mask,
 };
-use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
-use crate::hidden::{Algebra, Plain, PublicHeader};
+use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind, Receivers};
+use crate::hidden::{Algebra, PublicHeader};
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 use crate::layout::Layout;
 use crate::skip;
@@ -55,7 +57,7 @@ unsafe extern "C" {
 }
 
 /// The messages by tag (`ArxC`'s `recv` tags), all carried by the mode.
-const LABELS: Labels = &[
+pub(crate) const LABELS: Labels = &[
     Some((LABEL_SKIP, false)),
     Some((LABEL_ROWS, false)),
     Some((LABEL_FINALS, false)),
@@ -125,13 +127,13 @@ impl ArxCo<'_> {
         out
     }
 
-    /// The receiver compiled from Lean (`ArxC.receive`), run after the public header on the
-    /// statement's words and the proof's values in the order it receives them: the claims of the
-    /// positions step ([`ArxCo::claims`]) at the point and values it leaves. Statement words
-    /// `ArxC.wordsOk` does not accept, or an evaluation it marks failed, are
-    /// [`ArxError::Refused`].
+    /// `ArxC.receive` by `receivers`, run after the public header on the statement's words and the
+    /// proof's values in the order it receives them: the claims of the positions step
+    /// ([`ArxCo::claims`]) at the point and values it leaves. Statement words `ArxC.wordsOk` does
+    /// not accept, or an evaluation it marks failed, are [`ArxError::Refused`].
     pub(super) fn receive<A: Algebra>(
         &self,
+        receivers: Receivers,
         layout: &Layout,
         proof: &ArxProof,
         a: &mut A,
@@ -144,14 +146,11 @@ impl ArxCo<'_> {
         let per = self.values_per_part();
         let sent = self.sent(proof)?;
         let words = self.statement_words();
-        let mut arena = Arena::new(a, t, LABELS, &sent, &words);
-        // SAFETY: the compiled code reaches the arena only through the operations below, each
-        // given `cx`; the arena is not otherwise used until the call returns.
-        if call(&mut arena, &words, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
-            return Err(ArxError::Refused);
-        }
-        // SAFETY: as above.
-        let tk = call(&mut arena, &words, |cx| unsafe { ax_receive(cx, 0) }) as usize;
+        let mut arena = match receivers {
+            Receivers::Rust => Arena::new_native(a, t, LABELS, &sent),
+            Receivers::Lean => Arena::new(a, t, LABELS, &sent, &words),
+        };
+        let tk = receive_raw(&mut arena, &words, 0, 0) as usize;
         let tail = vars + positions + per * parts;
         if arena.failed() || !arena.all_received() || tk != arena.scratch().len() || tk < tail {
             return Err(ArxError::Refused);
@@ -167,12 +166,31 @@ impl ArxCo<'_> {
     }
 }
 
-/// `ArxC.receive` (`ax_receive`) on `arena` made with the statement `words`: the token after it.
-/// The flat verifier's run of an `ArxCo` (`crate::flat_lean::Receive`).
+/// `ArxC.receive` for the statement `words` on `arena`, compiled (`ax_receive`) or, on a native
+/// arena, in Rust ([`crate::native::arx::receive`]): the token after it; words `ArxC.wordsOk` does
+/// not accept fail the evaluation. The flat verifier's run of an `ArxCo`
+/// (`crate::flat_lean::Receive`).
 pub(crate) fn receive_raw<A: Algebra>(arena: &mut Arena<'_, A>, words: &[u64], _a: u64, _b: u64) -> u64 {
+    if arena.is_native() {
+        return crate::native::arx::receive(words, arena);
+    }
     // SAFETY: the compiled code reaches the arena only through the operations below, each given
     // `cx`; the arena is not otherwise used until the call returns.
+    if call(arena, words, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 {
+        return arena.fail();
+    }
+    // SAFETY: as above.
     call(arena, words, |cx| unsafe { ax_receive(cx, 0) })
+}
+
+/// `ArxC.wordsOk` of `words`, compiled: the oracle of [`crate::native::arx::words_ok`].
+#[cfg(test)]
+pub(crate) fn words_ok(words: &[u64]) -> bool {
+    let mut alg = crate::hidden::Plain;
+    let mut tx = BinTranscript::new(b"dsig-slab/arx-lean/words");
+    let mut arena = Arena::new(&mut alg, &mut tx, LABELS, &[], words);
+    // SAFETY: as in `receive_raw`.
+    call(&mut arena, words, |cx| u64::from(unsafe { ax_words_ok(cx) })) == 1 && !arena.failed()
 }
 
 impl ArxCo<'_> {
@@ -213,13 +231,6 @@ impl ArxCo<'_> {
         }
         let sent = self.sent(proof)?;
         let words = self.statement_words();
-        let mut alg = Plain;
-        let mut tx = BinTranscript::new(b"dsig-slab/arx-lean/words");
-        let mut arena = Arena::new(&mut alg, &mut tx, LABELS, &[], &words);
-        // SAFETY: as in `receive`.
-        if call(&mut arena, &words, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
-            return Err(ArxError::Refused);
-        }
         let p = self.program;
         let (v, rho) = (self.row_vars(), p.sub.0 + p.half_vars());
         let per = self.values_per_part();

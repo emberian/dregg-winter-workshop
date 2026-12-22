@@ -15,6 +15,10 @@
 //! * `se_query(i)`: a handle of the bank query `i` (`c + Σ coeff bank[slot]` as a [`Hid`]) in the
 //!   bank fold ([`fold`]); the product check has none and fails the evaluation.
 //!
+//! `crate::flat_lean::Receivers::Lean` runs these; every verifier runs
+//! [`crate::hidden::Recorder::seal_verifier`]'s check and [`crate::native::flat::fold`], which the tests
+//! hold equal to them.
+//!
 //! A failed evaluation, a proof value left unread or a token that is not the scratch list's
 //! length is a refusal.
 //!

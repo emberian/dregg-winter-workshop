@@ -1717,8 +1717,8 @@ impl<'a, E: crate::intmul::MulField> Recorder<'a, E> {
         Hid::padded(self.products[j], self.product_slots(j)[0])
     }
 
-    /// The product check's two linear queries per product, with `e` drawn after `w'` and `t'`:
-    /// the prover's replay of what the verifier's compiled check ([`crate::seal_lean`]) states.
+    /// The product check's two linear queries per product, with `e` drawn after `w'` and `t'`
+    /// (`Dsig.Verifier.SealC.checkFrom`): the verifier's, and the prover's replay of it.
     fn check_products(&mut self, cross: &[E], opened: &[E], e: E) {
         for j in 0..self.factors.len() {
             let [_, s_alpha, s_t] = self.product_slots(j);
@@ -1765,11 +1765,22 @@ impl<'a, E: crate::intmul::MulField> Recorder<'a, E> {
         Some(((core::mem::take(&mut self.products), cross, opened), self.queries))
     }
 
-    /// Verifier: finish after the coprocessor's verifier: the product check compiled from Lean
-    /// (`Dsig.Verifier.SealC.check`, [`crate::seal_lean`]) on the proof's products, cross terms and
-    /// opened values. The block's linear queries, or `None` when the proof does not have the
-    /// declared shape or a public check failed.
-    pub fn seal_verifier(mut self, cross: &[E], opened: &[E], t: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
+    /// Verifier: finish after the coprocessor's verifier: the product check
+    /// (`Dsig.Verifier.SealC.check`) on the proof's products, cross terms and opened values. The
+    /// block's linear queries, or `None` when the proof does not have the declared shape or a
+    /// public check failed.
+    pub fn seal_verifier(self, cross: &[E], opened: &[E], t: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
+        self.seal_verifier_by(crate::flat_lean::Receivers::Rust, cross, opened, t)
+    }
+
+    /// [`Self::seal_verifier`] by `receivers`: here, or compiled from Lean ([`crate::seal_lean`]).
+    pub(crate) fn seal_verifier_by(
+        mut self,
+        receivers: crate::flat_lean::Receivers,
+        cross: &[E],
+        opened: &[E],
+        t: &mut BinTranscript,
+    ) -> Option<Vec<SparseQuery<E>>> {
         let n = self.shape.products;
         if self.bad || self.sent != self.shape.sends || self.factors.len() != n || cross.len() != n || opened.len() != n {
             return None;
@@ -1778,9 +1789,24 @@ impl<'a, E: crate::intmul::MulField> Recorder<'a, E> {
         if products.len() != n {
             return None;
         }
-        let words = [self.base as u64, self.shape.sends as u64, n as u64];
-        let sent: Vec<E> = products.iter().chain(cross).chain(opened).copied().collect();
-        (crate::seal_lean::check(&mut self, t, &words, &sent) && !self.bad).then_some(self.queries)
+        let held = match receivers {
+            crate::flat_lean::Receivers::Lean => {
+                let words = [self.base as u64, self.shape.sends as u64, n as u64];
+                let sent: Vec<E> = products.iter().chain(cross).chain(opened).copied().collect();
+                crate::seal_lean::check(&mut self, t, &words, &sent)
+            }
+            crate::flat_lean::Receivers::Rust => {
+                if n > 0 {
+                    t.absorb_ext(LABEL_PRODUCTS, products);
+                    t.absorb_ext(LABEL_PRODUCTS, cross);
+                    let e = t.challenge_field::<E>();
+                    t.absorb_ext(LABEL_OPENED, opened);
+                    self.check_products(cross, opened, e);
+                }
+                true
+            }
+        };
+        (held && !self.bad).then_some(self.queries)
     }
 
     /// Factor `i` (`0` or `1`) of product `j`, in the order the run multiplied.

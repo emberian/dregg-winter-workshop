@@ -96,8 +96,10 @@
 //! group of the committed segment does not hold, the challenge tuples on which the receiver
 //! accepts with true evaluation claims on the segment and the mask are at most
 //! `errorNumerator / |S|` of them. `verify_in` binds the public header
-//! and runs the receiver compiled from Lean, `Dsig.Verifier.IntMulC.receive` (`crate::intmul_lean`),
-//! on the groups' statement words and the proof's values in the order it takes them; its kernels
+//! and runs the receiver `Dsig.Verifier.IntMulC.receive`
+//! on the groups' statement words and the proof's values in the order it takes them, in Rust
+//! (`crate::native::intmul`), which no theorem covers and the tests hold equal to the compiled Lean
+//! (`crate::intmul_lean`); the Lean definition's kernels
 //! are proved equal to their sums at the ring model (`Dsig.Verifier.IntMulCSound`) and its
 //! sum-check rounds equal to `Plan.chain`'s (`Dsig.Verifier.IntMulCDyn`). Over either field the
 //! count is `chain_count_field` and `Dsig.Verifier.IntMulCReceiveSound.receive_count_field` (`|S| =
@@ -120,6 +122,7 @@ use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+use crate::flat_lean::Receivers;
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::intmul_lean::{self, GroupRows, GroupWords, Labels};
 use crate::layout::{Layout, SegId};
@@ -145,7 +148,7 @@ const LABEL_MASK_VAL: &[u8] = b"dsig-spine/intmul/mask/val";
 
 /// The transcript label of each message tag of the compiled receiver (`IntMulC.receive`, tags as
 /// `Dsig.Spine.IntMulSound.Plan.chain`), and whether the message is public: only the columns.
-const LABELS: Labels = &[
+pub(crate) const LABELS: Labels = &[
     Some((LABEL_ROOT, false)),
     None,
     None,
@@ -1364,9 +1367,9 @@ impl<E: MulField> IntMulCo<E> {
         dsig_field::keccak::turboshake256(&digest_input, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
         let kb = tree_vars(cols.len());
         let co = Self { seg, mask, groups, log_n, digest, cols, prods, kb, field: PhantomData };
-        // A statement the compiled receiver does not take (`IntMulC.planOk`: run widths up to
+        // A statement the receiver does not take (`IntMulC.planOk`: run widths up to
         // 320 bits, sizes far from `2^64`) could never be verified.
-        if !intmul_lean::plan_ok(&co.statement_words(seg_vars - 6)) {
+        if !crate::native::intmul::plan_ok(&co.statement_words(seg_vars - 6)) {
             return Err(IntMulError::Segment);
         }
         Ok(co)
@@ -1398,7 +1401,7 @@ impl<E: MulField> IntMulCo<E> {
         }
     }
 
-    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), IntMulError> {
+    pub(crate) fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), IntMulError> {
         let ok = |id: SegId, vars: Option<usize>| layout.segments().get(id.0).is_some_and(|s| vars.is_none_or(|v| s.vars == v));
         if !ok(self.seg, None) || !ok(self.mask, Some(mask_vars_in::<E>(self.shapes()))) {
             return Err(IntMulError::Segment);
@@ -2812,12 +2815,26 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
         ))
     }
 
-    /// The receiver compiled from Lean (`Dsig.Verifier.IntMulC.receive`, run by
-    /// [`intmul_lean::receive`]) on this coprocessor's statement words and the proof's values in
-    /// the order it takes them, after the public header. It accepts exactly when every check of
-    /// the protocol holds and the proof has exactly the values it reads.
+    /// [`IntMulCo::verify_by`] in Rust ([`crate::native::intmul`]).
     fn verify_in<A: Algebra<E>>(
         &self,
+        layout: &Layout,
+        proof: &IntMulProof<E>,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<E>, A::V)>, IntMulError> {
+        self.verify_by(Receivers::Rust, layout, proof, a, t)
+    }
+}
+
+impl<E: MulField> IntMulCo<E> {
+    /// The public header, then `Dsig.Verifier.IntMulC.receive` by `receivers`
+    /// ([`intmul_lean::receive`]) on this coprocessor's statement words and the proof's values in
+    /// the order it takes them. It accepts exactly when every check of the protocol holds and the
+    /// proof has exactly the values it reads.
+    pub(crate) fn verify_by<A: Algebra<E>>(
+        &self,
+        receivers: Receivers,
         layout: &Layout,
         proof: &IntMulProof<E>,
         a: &mut A,
@@ -2826,12 +2843,10 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
         self.bind(layout, &mut PublicHeader::new(t))?;
         let (m, mm) = (layout.segment(self.seg).vars - 6, layout.segment(self.mask).vars - 6);
         let words = self.statement_words(m);
-        let got = intmul_lean::receive(a, t, LABELS, &words, &proof.received_values(), m, mm).ok_or(IntMulError::Rejected)?;
+        let got = intmul_lean::receive(receivers, a, t, LABELS, &words, &proof.received_values(), m, mm).ok_or(IntMulError::Rejected)?;
         Ok(vec![(layout.lift(self.seg, &got.seg_point), got.seg_val), (layout.lift(self.mask, &got.mask_point), got.mask_val)])
     }
-}
 
-impl<E: MulField> IntMulCo<E> {
     /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
     /// the two claims of [`Coprocessor::verify_in`], described from the end of the receiver's
     /// draws, which are the bit batching's six (`theta`), the segment gather's `m` (`rho_w`) and

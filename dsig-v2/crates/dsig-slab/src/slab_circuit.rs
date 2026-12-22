@@ -3500,8 +3500,8 @@ pub fn verify_slab_circuit_transparent_at<E: MulField>(
 /// coprocessor's receiver in order on one transcript, collects their claims at the
 /// points its statement words describe, and ends with the claim batch (`!direct` with two claims
 /// or more) or the claims as they are; the `BinPcs` opening is then checked on what it hands on.
-/// The sequence and the receivers of the word rows and the wiring run in Rust ([`crate::native`],
-/// [`Receivers::Rust`]), the multiplier's, the arx programs' and the claim batch's as compiled Lean.
+/// The sequence, every receiver and the claim batch run in Rust ([`crate::native`],
+/// [`Receivers::Rust`]).
 /// A plan with lookups or Keccak-f calls, whose receivers are coprocessors' own, runs the Rust
 /// sequence [`verify_transparent_rust`].
 #[cfg(test)]

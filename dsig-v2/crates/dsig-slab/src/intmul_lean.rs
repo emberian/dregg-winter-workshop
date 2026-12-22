@@ -1,8 +1,10 @@
 //! The multiplier's receiver compiled from Lean: `dsig-v2/lean/Dsig/Verifier/IntMulC.lean`,
 //! linked by `build.rs` as `slab_intmul`. This module supplies the operations the compiled code
 //! calls (`im_mul`, ..., `im_assert_zero`) over an [`Arena`] in the mode of an [`Algebra`], so
-//! that one compiled receiver serves the transparent and the hiding mode. [`receive`] runs it for
-//! `IntMulCo::verify_in` on the statement words of [`plan_words`]. The [`Arena`] serves the
+//! that one compiled receiver serves the transparent and the hiding mode. Every verifier runs
+//! [`crate::native::intmul`]; the compiled code is what [`Receivers::Lean`] runs and the tests hold
+//! that equal to. [`receive`] runs either for `IntMulCo::verify_by` on the statement words of
+//! [`plan_words`]. The [`Arena`] serves the
 //! compiled `ArxCo` receiver as well (`crate::arx`'s `lean` module), whose operations are these
 //! and a few public constants, and the claim batch's receiver (`crate::claim_batch_lean`), which
 //! also reads a point ([`Arena::coord`], [`Arena::coord_eq`]: its input coordinates, then every
@@ -39,6 +41,7 @@
 use std::collections::HashMap;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
+use crate::flat_lean::Receivers;
 use crate::hidden::{Algebra, Val};
 use crate::intmul::{MulField, frobenius, pow_weight};
 
@@ -114,6 +117,8 @@ where
     sent: &'a [E],
     at: usize,
     words: &'a [u64],
+    /// Whether [`crate::native`]'s receiver runs on the arena, and not the compiled one.
+    native: bool,
     pubs: Vec<E>,
     hids: Vec<A::V>,
     scratch: Vec<u64>,
@@ -189,6 +194,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             sent,
             at: 0,
             words,
+            native: false,
             pubs: {
                 let mut pubs = Vec::with_capacity(pubs_reserve(words.len()));
                 pubs.extend([E::ZERO, E::ONE]);
@@ -211,6 +217,90 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             public_ops: 0,
             #[cfg(test)]
             carried_ops: 0,
+        }
+    }
+
+    /// The arena for a receiver of [`crate::native`], which reads the statement itself.
+    pub(crate) fn new_native(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [E]) -> Self {
+        Self { native: true, ..Self::new(alg, tx, labels, sent, &[]) }
+    }
+
+    /// Whether [`crate::native`]'s receiver runs on this arena.
+    pub(crate) fn is_native(&self) -> bool {
+        self.native
+    }
+
+    /// The next `k` values of the proof and the label of message `tag`, with whether it is public;
+    /// a tag the receiver does not use or a proof of too few values fails the evaluation.
+    fn next_sent(&mut self, tag: u64, k: usize) -> Option<(&'static [u8], bool, &'a [E])> {
+        let label = self.labels.get(tag as usize).copied().flatten();
+        let msg = self.at.checked_add(k).and_then(|end| self.sent.get(self.at..end));
+        let (Some((label, public)), Some(msg)) = (label, msg) else {
+            self.failed = true;
+            return None;
+        };
+        self.at += k;
+        Some((label, public, msg))
+    }
+
+    // What follows is for the receivers of [`crate::native`], which hold their values themselves: the
+    // same messages, draws and checks as `recv`, `draw` and `assert_zero`, on no handle.
+
+    /// The next `k` values of the proof, absorbed as message `tag`, as the mode carries them; zeros
+    /// when that fails the evaluation.
+    pub(crate) fn take(&mut self, tag: u64, k: usize) -> Vec<A::V> {
+        match self.next_sent(tag, k) {
+            Some((label, false, msg)) => self.alg.recv(self.tx, label, msg),
+            Some((label, true, msg)) => {
+                self.tx.absorb_ext(label, msg);
+                msg.iter().map(|&x| A::V::from(x)).collect()
+            }
+            None => vec![A::V::from(E::ZERO); k],
+        }
+    }
+
+    /// The next `k` values of the public message `tag`, absorbed; zeros when that fails the
+    /// evaluation, as a message the mode carries does.
+    pub(crate) fn take_public(&mut self, tag: u64, k: usize) -> Vec<E> {
+        match self.next_sent(tag, k) {
+            Some((label, true, msg)) => {
+                self.tx.absorb_ext(label, msg);
+                msg.to_vec()
+            }
+            _ => {
+                self.failed = true;
+                vec![E::ZERO; k]
+            }
+        }
+    }
+
+    /// The transcript's next challenge, on the point.
+    pub(crate) fn challenge(&mut self) -> E {
+        let r = self.tx.challenge_field::<E>();
+        self.coords.push(r);
+        self.coord_h.push(NO_H);
+        r
+    }
+
+    /// The product of two carried values.
+    pub(crate) fn product(&mut self, u: A::V, v: A::V) -> A::V {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ReceivedMul, 1);
+        self.alg.mul(u, v)
+    }
+
+    /// State that the carried value `v` is zero; the evaluation failed when it is known not to be.
+    pub(crate) fn check(&mut self, v: A::V) {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ZeroCheck, 1);
+        if !self.alg.zero(v) {
+            self.failed = true;
+        }
+    }
+
+    /// Absorb `x` under the label of message `tag`.
+    pub(crate) fn bind(&mut self, tag: u64, x: E) {
+        match self.labels.get(tag as usize).copied().flatten() {
+            Some((label, _)) => self.tx.absorb_ext(label, &[x]),
+            None => self.failed = true,
         }
     }
 
@@ -798,6 +888,12 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
         self.at == self.sent.len()
     }
 
+    /// How many of the proof's values were received.
+    #[cfg(test)]
+    pub(crate) fn received(&self) -> usize {
+        self.at
+    }
+
     /// The scratch list's handles.
     pub(crate) fn scratch(&self) -> &[u64] {
         &self.scratch
@@ -834,6 +930,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
 unsafe extern "C" {
     fn im_receive(cx: u64, t: u64) -> u64;
+    #[cfg(test)]
     fn im_plan_ok(cx: u64) -> u8;
 }
 
@@ -892,7 +989,9 @@ pub(crate) fn plan_words(d: usize, n: usize, m: usize, groups: &[GroupWords<'_>]
     out
 }
 
-/// `planOk` of the statement `words` (`IntMulC.planOk`): whether the compiled receiver takes it.
+/// `planOk` of the statement `words` (`IntMulC.planOk`): whether the compiled receiver takes it, the
+/// oracle of [`crate::native::intmul::plan_ok`].
+#[cfg(test)]
 pub(crate) fn plan_ok(words: &[u64]) -> bool {
     let mut alg = crate::hidden::Plain;
     let mut tx = BinTranscript::new(b"dsig-slab/intmul-lean/plan");
@@ -912,11 +1011,14 @@ pub(crate) struct Received<E, V> {
     pub mask_point: Vec<E>,
 }
 
-/// Run the compiled receiver (`IntMulC.receive`) on the statement `words` and the proof's values
-/// `sent` in the order it receives them, absorbing and drawing on `tx` in the mode of `alg`.
-/// `None` when the evaluation failed: a check did not hold, the proof had too few or too many
-/// values, or the code broke the operations' contract.
+/// Run the receiver of the statement `words` (`IntMulC.receive`: the compiled definition, or
+/// [`crate::native::intmul`]'s) on the proof's values `sent` in the order it receives them,
+/// absorbing and drawing on `tx` in the mode of `alg`. `None` when the evaluation failed: a check
+/// did not hold, the proof had too few or too many values, or the code broke the operations'
+/// contract.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn receive<E: MulField, A: Algebra<E>>(
+    receivers: Receivers,
     alg: &mut A,
     tx: &mut BinTranscript,
     labels: Labels,
@@ -925,7 +1027,10 @@ pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     m: usize,
     mm: usize,
 ) -> Option<Received<E, A::V>> {
-    let mut arena = Arena::new(alg, tx, labels, sent, words);
+    let mut arena = match receivers {
+        Receivers::Rust => Arena::new_native(alg, tx, labels, sent),
+        Receivers::Lean => Arena::new(alg, tx, labels, sent, words),
+    };
     let t = receive_raw(&mut arena, words, 0, 0);
     let tail = 2 + 12 + m + mm;
     if arena.failed || arena.at != sent.len() || t != arena.scratch.len() as u64 || (t as usize) < tail {
@@ -938,13 +1043,17 @@ pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     (!arena.failed).then_some(Received { seg_val, mask_val, seg_point, mask_point })
 }
 
-/// `IntMulC.receive` (`im_receive`) on `arena`: the token after it. The flat verifier's run of a
+/// `IntMulC.receive` on `arena`, compiled (`im_receive`) or, on a native arena, in Rust
+/// ([`crate::native::intmul::receive`]): the token after it. The flat verifier's run of a
 /// multiplier (`crate::flat_lean::Receive`).
 pub(crate) fn receive_raw<A: Algebra<E>, E: MulField>(arena: &mut Arena<'_, A, E>, words: &[u64], _a: u64, _b: u64) -> u64 {
-    // The statement's width word must be this field's: the compiled code reads `d` words a mask
+    // The statement's width word must be this field's: the receiver reads `d` words a mask
     // column and `64 d` basis elements.
     if words.get(3).copied() != Some(E::WORDS as u64) {
         return arena.fail();
+    }
+    if arena.is_native() {
+        return crate::native::intmul::receive(words, arena);
     }
     // SAFETY: the compiled code reaches the arena only through the operations below, each given
     // `cx`; the arena is not otherwise used until the call returns.
