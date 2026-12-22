@@ -108,7 +108,7 @@ theorem extractField64_toNat (off width : Nat) (w : BitVec 64)
 theorem estep_log_prefix (es : ESt) (op : SOp) :
     ∃ extra, (estep es op).log = es.log ++ extra := by
   cases op <;> simp only [estep, trapOp, readOp, allocOp, hashReadOp, hashOp, hashAlOp,
-    callOp, lookOp, peekOp, treadOp, blockOp, ESt.push, ESt.pushAll, ESt.ask]
+    callOp, lookOp, peekOp, treadOp, blockOp, twistRdOp, twistWrOp, ESt.push, ESt.pushAll, ESt.ask]
   all_goals try split
   all_goals first
     | exact ⟨[], (List.append_nil _).symm⟩

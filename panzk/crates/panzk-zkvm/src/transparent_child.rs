@@ -186,6 +186,9 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<TransparentChildTrace, SemVmError> {
+        // The child verifier book has no family for a Twist run: a recording with one would be
+        // a transcript the book does not replay.
+        self.refuse_twist(&proof.trace_shape, "the transparent child recorder")?;
         let ((verified, log), tap) = with_duplex_tap(|| {
             with_run_log(|| {
                 // The tap holds permuted blocks only: closing the transcript permutes whatever

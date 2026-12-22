@@ -364,6 +364,20 @@ theorem step_ok (op : SOp) (es : ESt) (xs : List BinExt320)
   | block c ins =>
     exact ⟨hst, fun q hq => hlog q (by simp [estepX, estep, blockOp, ESt.ask, ESt.pushAll, hq]), _, rfl, by simp [SOp.outs],
       fun _ _ _ => trivial⟩
+  | twistRd p cell c a =>
+    change (twistRdOp (es.runs (es.v c)) p cell (es.v a) es).status = 0#64 at hst
+    change ∀ q ∈ (twistRdOp (es.runs (es.v c)) p cell (es.v a) es).log, _ at hlog
+    change StepOk heap sponge call es (twistRdOp (es.runs (es.v c)) p cell (es.v a) es) _
+    cases hr : es.runs (es.v c) with
+    | true =>
+      rw [hr] at hst hlog
+      exact ⟨status_of_runs hr, fun q hq => hlog q (by simp [twistRdOp, ESt.ask, ESt.push, ESt.pushAll, hq]), _, rfl,
+        by simp [SOp.outs], fun _ _ _ => trivial⟩
+    | false => rw [hr] at hst hlog; exact ⟨hst, hlog, _, rfl, by simp [SOp.outs], fun _ _ _ => trivial⟩
+  | twistWr cell v =>
+    exact ⟨hst, fun q hq => hlog q (by simp [estepX, estep, twistWrOp, ESt.ask, hq]), [], (List.append_nil _).symm, rfl,
+      fun _ _ _ => trivial⟩
+  | reserve n => exact ⟨hst, hlog, [], (List.append_nil _).symm, rfl, fun _ _ _ => trivial⟩
   | extToWords a => exact stepOk_pure (limbs (xv xs a)) hst hlog (by simp [limbs, SOp.outs]) fun _ _ _ => trivial
   | extLin c ts => exact ⟨hst, hlog, [], (List.append_nil _).symm, rfl, fun _ _ _ => trivial⟩
   | extMul a b => exact ⟨hst, hlog, [], (List.append_nil _).symm, rfl, fun _ _ _ => trivial⟩
@@ -389,7 +403,7 @@ theorem run_eqs : ∀ (ops : List SOp) (es : ESt) (xs : List BinExt320),
       have : e1 = (estepX (es, xs) op).1 := by rw [he]
       rw [this]
       cases op <;> simp only [estepX, estep, trapOp, readOp, allocOp, hashReadOp, hashOp, hashAlOp, callOp, lookOp, peekOp,
-        treadOp, blockOp, SOp.outs] <;> (try split) <;> simp [ESt.push, ESt.pushAll, ESt.ask, limbs]
+        treadOp, blockOp, twistRdOp, twistWrOp, SOp.outs] <;> (try split) <;> simp [ESt.push, ESt.pushAll, ESt.ask, limbs]
     obtain ⟨s1, l1, p1, eq1⟩ := run_eqs ops e1 x1 (by rw [hlen]; exact hwf.2) hst hlog
     have he1 : (estepX (es, xs) op).1 = e1 := by rw [he]
     obtain ⟨s0, l0, V, hV, hVl, hop⟩ := step_ok (heap := heap) (sponge := sponge) (call := call) op es xs hwf.1

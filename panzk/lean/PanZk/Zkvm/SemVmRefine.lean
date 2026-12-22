@@ -85,6 +85,12 @@ inductive Query where
   | table (tbl : List (List (BitVec 64))) (key : BitVec 64)
   /-- A hosted circuit `c` on the input words `ins`, answered by its output words. -/
   | block (c : WordCircuit) (ins : List (BitVec 64))
+  /-- The read of an access of memory port `p` at the cell `cell` and the address `addr`,
+  answered by the word read. -/
+  | twistRd (p : TwistPort) (cell : Nat) (addr : BitVec 64)
+  /-- The write of the access at `cell` with the word `v`: no reply. It takes effect when the
+  access was read (`SemVmTwist.walk`). -/
+  | twistWr (cell : Nat) (v : BitVec 64)
   deriving DecidableEq, Repr
 
 /-- A reply: `(ret0, fuel_out, status)` to a call, `(fst, snd)` to a read, the pointer to an
@@ -180,6 +186,13 @@ def trapOp (en : Bool) (es : ESt) : ESt := if en then { es with status := 2#64 }
 def blockOp (c : WordCircuit) (ins : List (BitVec 64)) (es : ESt) : ESt :=
   (es.ask (.block c ins)).pushAll ((List.range c.outputWords).map fun i => es.reply.getD i 0#64)
 
+/-- The read of a memory access: asked when it runs; its value is the reply's word. -/
+def twistRdOp (en : Bool) (p : TwistPort) (cell : Nat) (a : BitVec 64) (es : ESt) : ESt :=
+  if en then (es.ask (.twistRd p cell a)).push (es.reply.getD 0 0#64) else es.push 0#64
+
+/-- The write of a memory access: asked in every lane, whatever the status. -/
+def twistWrOp (cell : Nat) (v : BitVec 64) (es : ESt) : ESt := es.ask (.twistWr cell v)
+
 def estep (es : ESt) : SOp → ESt
   | .const c => es.push c
   | .xor a b => es.push (es.v a ^^^ es.v b)
@@ -213,6 +226,9 @@ def estep (es : ESt) : SOp → ESt
   | .extFromWords .. => es
   | .extToWords .. => es
   | .block c ins => blockOp c.val ((List.range c.val.inputWords).map fun i => (ins.map es.v).getD i 0#64) es
+  | .twistRd p cell c a => twistRdOp (es.runs (es.v c)) p cell (es.v a) es
+  | .twistWr cell v => twistWrOp cell (es.v v) es
+  | .reserve _ => es
 
 /-- The five 64-bit limbs of a field element. -/
 def limbs (x : BinExt320) : List (BitVec 64) := (List.range 5).map fun k => BitVec.ofNat 64 (limbOf x k)
@@ -273,6 +289,8 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
       else none
   | .tread p => if w p.en = BitVec.allOnes 64 then some (.table p.tbl (w p.key), p.vals.map w) else none
   | .block c ins outs => some (.block c (ins.map w), outs.map w)
+  | .twistRd p cell en a => if w en = BitVec.allOnes 64 then some (.twistRd p cell (w a), [w (twRv cell)]) else none
+  | .twistWr cell v => some (.twistWr cell (w v), [])
 
 /-! ## 2. Value facts of the compiler's helpers -/
 
@@ -1450,6 +1468,87 @@ theorem sim_tread (w : Nat → BitVec 64) (c key : WordLin) (tbl : List (List (B
     · simp [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
     · simp [treadOp, ESt.pushAll, ESt.ask, hrs]
 
+theorem sim_twistRd (w : Nat → BitVec 64) (p : TwistPort) (cell : Nat) (c a : WordLin) (st : RSt)
+    (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opTwistRd p cell c a st) ∧ (RowsSat (opTwistRd p cell c a st).rows w →
+      StepSim w st (opTwistRd p cell c a st) (twistRdOp (runsW w st c) p cell (a.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨_, g2, v2⟩ := materialize_spec a _ i1
+  have hk := (enable_keep c st).trans (materialize_keep a (enable c st).2)
+  have g := g1.trans g2
+  have hev := en_runs c st hinv w hen
+  unfold opTwistRd
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize a s1 = r2 at *
+  obtain ⟨aw, S⟩ := r2
+  try dsimp only at *
+  try dsimp only at g1 g2 v2 hk g hev ⊢
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono g2 hS)
+  have haw := v2 w hS
+  have p0 : (pinRow enL (twRv cell) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  refine ⟨[Effect.twistRd p cell en aw], by simp [pushVal, g.effects], fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hn := pinRow_sat0 p0 henL
+    have hq : portQR w (Effect.twistRd p cell en aw) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel [Effect.twistRd p cell en aw] (by simp [pushVal, g.effects]) [0#64] ?_
+      (by simp [twistRdOp, ESt.push, ESt.pushAll])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, pushVal, g.fuel, hrel.fuel])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, hn]
+    · simp [twistRdOp, ESt.push, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.twistRd p cell en aw) = some (.twistRd p cell (a.eval w), [w (twRv cell)]) := by
+      simp [portQR, hen1, maskOf_true, haw]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w (twRv cell)] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel [Effect.twistRd p cell en aw] (by simp [pushVal, g.effects]) [w (twRv cell)] ?_
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, ESt.ask, hrep])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [twistRdOp, ESt.push, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [twistRdOp, ESt.push, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_twistWr (w : Nat → BitVec 64) (cell : Nat) (v : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opTwistWr cell v st) ∧ (RowsSat (opTwistWr cell v st).rows w →
+      StepSim w st (opTwistWr cell v st) (twistWrOp cell (v.eval w))) := by
+  obtain ⟨_, g, v2⟩ := materialize_spec v st hinv
+  have hk := materialize_keep v st
+  unfold opTwistWr
+  generalize materialize v st = r at *
+  obtain ⟨vw, S⟩ := r
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have hvw := v2 w hS
+  have hq : portQR w (Effect.twistWr cell vw) = some (.twistWr cell (v.eval w), []) := by
+    simp [portQR, hvw]
+  refine ⟨[Effect.twistWr cell vw], by simp [g.effects], fun es T hrel hrs => ?_⟩
+  simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+    List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+  have hrep : es.reply = [] := by simp [ESt.reply, hrs]
+  refine ⟨rel_mk hrel [Effect.twistWr cell vw] (by simp [g.effects]) [] ?_
+    (by simp [twistWrOp, ESt.ask])
+    (by simp [twistWrOp, ESt.ask, g.status, hrel.status])
+    (by simp [twistWrOp, ESt.ask, g.fuel, hrel.fuel])
+    (by simp [twistWrOp, ESt.ask, hq, hrep]), ?_⟩
+  · simp [hk.1]
+  · simp [twistWrOp, ESt.ask, hrs]
+
 theorem lift {w : Nat → BitVec 64} {st s' : RSt} {f g : ESt → ESt}
     (h : Mono st s' ∧ (RowsSat s'.rows w → StepSim w st s' f)) (hfg : ∀ es, Rel w st es → f es = g es) :
     Mono st s' ∧ (RowsSat s'.rows w → MulsSat s'.muls w → StepSim w st s' g) :=
@@ -1513,6 +1612,12 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
       apply List.map_congr_left
       intro a _
       exact hrel.val a
+  | twistRd p cell c a =>
+    exact lift (sim_twistRd w p cell _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | twistWr cell v => exact lift (sim_twistWr w cell _ st hinv) fun es hrel => by simp only [estep, hrel.val]
+  | reserve n =>
+    exact ⟨⟨fun _ h => h, fun _ h => h⟩, fun _ _ =>
+      ⟨[], by simp [stepOp], fun es T hrel hrs => ⟨⟨hrel.vals, hrel.status, hrel.fuel, hrel.log⟩, by simpa [estep] using hrs⟩⟩⟩
 
 /-- **A program.** The fold of the compiler and the fold of the evaluator agree. -/
 theorem fold_sim (w : Nat → BitVec 64) (hen : w wEn = BitVec.allOnes 64) :
@@ -2129,6 +2234,8 @@ def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec
   | (.table tbl k, r) => ∃ j < tbl.length, k = BitVec.ofNat 64 j ∧ r = tbl.getD j []
   | (.block c ins, r) => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = ins.getD i 0#64) ∧
       r = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
+  | (.twistRd .., _) => True
+  | (.twistWr .., _) => True
 
 /-- A reply of four words is its four words. -/
 theorem reply_eq_four {r : Reply} (h : r.length = 4) :
@@ -2225,6 +2332,13 @@ theorem calls_of_ports (w : Nat → BitVec 64) :
       · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
         simpa [Effect.execPorts] using ih
     | block c ins outs => simp [List.filterMap_cons, portQR, callRec, Effect.execPorts, ih]
+    | twistRd p cell en a =>
+      by_cases hc : w en = BitVec.allOnes 64
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
+        simpa [Effect.execPorts] using ih
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
+        simpa [Effect.execPorts] using ih
+    | twistWr cell v => simp [List.filterMap_cons, portQR, callRec, Effect.execPorts, ih]
 
 /-- Every logged query's reply is one the heap and the sponge allow, when every enabled arena port
 reads the heap and every enabled hash port is a sponge instance. -/
@@ -2292,6 +2406,13 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
     cases hqe
     obtain ⟨v, hv, hin, hout⟩ := compile_effOk src h1 h64 w hsat _ he
     exact ⟨v, hv, hin, hout⟩
+  | twistRd p cell en a =>
+    simp only [portQR] at hqe; split at hqe
+    · cases hqe; trivial
+    · cases hqe
+  | twistWr cell v =>
+    simp only [portQR] at hqe
+    cases hqe; trivial
 
 /-- **A logged block's reply is its circuit's.** Whatever the region, a hosted circuit's
 `(query, reply)` in a satisfying lane's log is one its circuit allows: no link and no hypothesis,
@@ -2317,6 +2438,8 @@ theorem log_block_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 
   | hashAl _ _ => simp [portQR] at hqe
   | look _ => simp only [portQR] at hqe; split at hqe <;> (try split at hqe) <;> simp at hqe
   | tread _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | twistRd _ _ _ _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | twistWr _ _ => simp [portQR] at hqe
 
 /-- The words of a lane's record. -/
 theorem recOfVals_record (r : CompiledSemRegion) (w : Nat → BitVec 64) :

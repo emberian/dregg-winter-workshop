@@ -245,7 +245,9 @@ impl SuccessorPlan {
             }};
         }
         visit_hidden!(proof, without_messages, check);
-        if runs.next().is_some() {
+        // A successor's runs are of the families the visit walks: a proof with Twist runs has
+        // runs this plan does not name.
+        if runs.next().is_some() || !proof.twists.is_empty() {
             return Err(hidden_shape_mismatch());
         }
         let ZkSlabOpening::Uniform(op) = &proof.opening;

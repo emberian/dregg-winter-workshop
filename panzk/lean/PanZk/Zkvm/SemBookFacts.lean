@@ -155,6 +155,13 @@ private theorem stepOp_anchorEff (st : RSt) (op : SOp) :
       SOp.anchorEff]
   case block c ins =>
     simp [stepOp, opBlock, List.filterMap, Effect.anchorEff, matList_effects, SOp.anchorEff]
+  case twistRd p cell c a =>
+    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+      SOp.anchorEff]
+  case twistWr cell v =>
+    simp [stepOp, opTwistWr, List.filterMap, Effect.anchorEff, materialize_effects, SOp.anchorEff]
+  case reserve n =>
+    simp [stepOp, SOp.anchorEff]
 
 private theorem stepX_anchorEff (sb : Nat) (p : RSt × XSt) (op : SOp) :
     (stepX sb p op).1.effects.filterMap Effect.anchorEff =

@@ -43,6 +43,9 @@ private def uses (op : SOp) (moveBase : Bool) : List Nat × Option Nat :=
   | .call c dst a b carry _ => (c :: dst :: a :: b :: carry, none)
   | .callRow0 c _ a b carry | .look c _ _ a b carry => (c :: a :: b :: carry, none)
   | .tread c key .. => ([c,key], none)
+  | .twistRd _ _ c a => ([c,a], none)
+  | .twistWr _ v => ([v], none)
+  | .reserve _ => ([], none)
 
 /-- Uses follow their definitions. Walking backwards, each definition
 therefore sees all consumers, including mixed address and ordinary uses. -/
@@ -62,7 +65,16 @@ private def addressOnly (src : SemSrc) : Std.HashSet Nat := Id.run do
     if let some p := cell then addresses := addresses.insert p
   return moved
 
-private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) (addresses : Std.HashMap Nat Nat) : SP Nat := do
+/-- How far a region's memory-access cells move: the appended carry takes the first free word,
+so every cell moves up by the largest block size, a multiple of each port's (block sizes are
+`4 * slots`, powers of two), which keeps every block aligned. `0` without memory accesses. -/
+private def twistShift (src : SemSrc) : Nat :=
+  let cells := src.ops.filterMap fun op => match op with
+    | .twistRd p _ _ _ => some p
+    | _ => none
+  cells.foldl (fun m p => max m (4 * (cells.filter (· == p)).length)) 0
+
+private def remap (op : SOp) (ids : Array Nat) (offset base tw : Nat) (addresses : Std.HashMap Nat Nat) : SP Nat := do
   let w := fun (i : Nat) => ids[i]!
   let reloc := fun id => SP.addK (w id) (BitVec.ofNat 64 offset)
   let relative := fun en ptr => do
@@ -102,12 +114,16 @@ private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) (addresses : 
   | .extFromWords ws => SP.extFromWords (ws.map w)
   | .extToWords a => SP.emit (.extToWords a)
   | .block circuit xs => SP.emit (.block circuit (xs.map w))
+  | .twistRd p cell c a => SP.emit (.twistRd p (cell + tw) (w c) (w a))
+  | .twistWr cell v => SP.emit (.twistWr (cell + tw) (w v))
+  | .reserve n => SP.emit (.reserve (if tw = 0 then n else n + tw - 1))
 
 /-- Recompute the slot layout after inserting the new operations. -/
 def region (offset : Nat) (src : SemSrc) : SemSrc :=
     SP.regionC (offset + src.regionId) s!"pcs{offset}_{src.name}" src.cost (src.ncarry + 1) do
   let base ← SP.carryIn src.ncarry
   let moved := addressOnly src
+  let tw := twistShift src
   let mut ids := (List.range (2 + src.ncarry)).toArray
   let mut addresses : Std.HashMap Nat Nat := {}
   for op in src.ops do
@@ -121,7 +137,7 @@ def region (offset : Nat) (src : SemSrc) : SemSrc :=
     let out ← match op with
       | .add a b => SP.add (if moveBase then addresses[a]! else ids[a]!) ids[b]!
       | .sub a b => SP.sub (if moveBase then addresses[a]! else ids[a]!) ids[b]!
-      | _ => remap op ids offset base addresses
+      | _ => remap op ids offset base tw addresses
     if moveBase then addresses := addresses.insert i out
     for j in List.range op.outs do
       ids := ids.push (out + j)

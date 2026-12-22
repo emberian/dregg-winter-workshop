@@ -1007,6 +1007,26 @@ theorem normRow_idem (n : Nat) (row : List (BitVec 64)) : normRow n (normRow n r
 theorem normTbl_idem (n : Nat) (tbl : List (List (BitVec 64))) : normTbl n (normTbl n tbl) = normTbl n tbl := by
   simp [normTbl, List.map_map, Function.comp_def, normRow_idem]
 
+/-- A mutable memory port of a region: `2 ^ logK` 64-bit words, zero before the region's first
+lane, read and written by the region's lanes in the order of its table (`SOp.twistRd`,
+`SOp.twistWr`; the one-address Twist argument of `dsig-twist` on the cells of the lanes). `digits`
+are the one-hot digit widths of the argument's address, low first: the address is the `logK` low
+bits of the access's address and, above them, the null flag of a disabled access. -/
+structure TwistPort where
+  id : Nat
+  digits : List Nat
+  deriving DecidableEq, Repr
+
+/-- The memory of a port has `2 ^ logK` words. -/
+def TwistPort.logK (p : TwistPort) : Nat := p.digits.sum - 1
+
+/-- The words of an access's cell: the increment, the digits' stored indicators, the read value
+and the gated address. A cell starts at a multiple of four. -/
+def twInc (cell : Nat) : Nat := cell
+def twOh (cell : Nat) : Nat := cell + 1
+def twRv (cell : Nat) : Nat := cell + 2
+def twT (cell : Nat) : Nat := cell + 3
+
 /-- An effect of a region: what the native executor performs between stages of solving the rows,
 and the ports the pointer links check. `en` is a mask word; `alloc`'s cells are `(addr, fst, snd)`. -/
 inductive Effect where
@@ -1029,6 +1049,12 @@ inductive Effect where
   and its output words `outs`. Always performed; the executor performs nothing for it (the
   staged solver solves its words with the region's other rows), and no port reads it. -/
   | block (c : WordCircuit) (ins outs : List Nat)
+  /-- The read of a memory access (`SOp.twistRd`): under `en`, the cell's read word is the word of
+  port `p` at the address word `a`; the cell's gated address word holds `a` and the null flag. -/
+  | twistRd (p : TwistPort) (cell en a : Nat)
+  /-- The write of a memory access (`SOp.twistWr`): the cell's increment is the read word plus
+  the word `v`, when its read was enabled, and zero otherwise. -/
+  | twistWr (cell v : Nat)
   deriving DecidableEq, Repr
 
 /-- The enable word of an effect (a multiplication or a field row has none: it always runs). -/
@@ -1043,6 +1069,8 @@ def Effect.enWord? : Effect → Option Nat
   | .look p => some p.en
   | .tread p => some p.en
   | .block .. => none
+  | .twistRd _ _ en _ => some en
+  | .twistWr .. => none
 
 /-- The values a disabled effect's oracle words hold. -/
 def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
@@ -1056,6 +1084,8 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .look p => ∀ o ∈ p.oracles, w o = 0#64
   | .tread p => ∀ o ∈ p.vals, w o = 0#64
   | .block .. => True
+  | .twistRd _ cell _ _ => w (twRv cell) = 0#64
+  | .twistWr .. => True
 
 /-- Fixed words of every region. -/
 def wEn : Nat := 0
@@ -1101,6 +1131,9 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .tread p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
   | .block c ins outs => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = (ins.map w).getD i 0#64) ∧
       outs.map w = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
+  | .twistRd _ cell en a => EnOk w en ∧ (w en = 0#64 → w (twRv cell) = 0#64) ∧
+      w (twT cell) = ((w en >>> 1) &&& w a) ^^^ ((~~~(w en)) <<< 63)
+  | .twistWr cell v => w (twInc cell) = ~~~((w (twT cell)).sshiftRight 63) &&& (w (twRv cell) ^^^ w v)
 
 /-- What an enabled call or static read says of the running fuel `f` of every later point of its
 lane: a call's reply `fuel_out` is at least `f` (the running fuel only falls), a static read's
@@ -1280,6 +1313,15 @@ inductive SOp where
   `0 .. c.inputWords` are the values `ins` (missing ones `0`), its other words fresh words of the
   lane, and its `c.outputWords` output words the values it appends. Performed in every lane. -/
   | block (c : HostedCircuit) (ins : List Nat)
+  /-- The read of an access of memory port `p` at the cell `cell` under condition `c`: its value is
+  the port's word at `addr` (the low `p.logK` bits of it), `0` when the access does not run. -/
+  | twistRd (p : TwistPort) (cell c addr : Nat)
+  /-- The write of the access at `cell`: if its read ran, the word it read becomes `wv`. It runs
+  whatever the status is by then; no value. -/
+  | twistWr (cell wv : Nat)
+  /-- Set `n` words of the lane aside: the operations after it take later words. A region's
+  memory-access cells are words set aside at its start. No value, no row. -/
+  | reserve (n : Nat)
   deriving DecidableEq, Repr
 
 /-- Word values an operation appends. -/
@@ -1298,6 +1340,8 @@ def SOp.outs : SOp → Nat
   | .extFromWords .. => 0
   | .extToWords .. => 5
   | .block c _ => c.val.outputWords
+  | .twistWr .. => 0
+  | .reserve .. => 0
   | _ => 1
 
 structure SemSrc where
@@ -1519,6 +1563,8 @@ theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
     | look _ => simp [Effect.arenaPorts] at hp
     | tread _ => simp [Effect.arenaPorts] at hp
     | block _ _ _ => simp [Effect.arenaPorts] at hp
+    | twistRd _ _ _ _ => simp [Effect.arenaPorts] at hp
+    | twistWr _ _ => simp [Effect.arenaPorts] at hp
   · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
     · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
     · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
@@ -2082,6 +2128,56 @@ def opTrap (c : WordLin) (st : RSt) : RSt :=
   let r1 := enable c st
   trapState r1.2 r1.1.2
 
+/-! ### Memory accesses (`SOp.twistRd`, `SOp.twistWr`)
+
+An access of a port is a cell of four words of the lane (`twInc`, `twOh`, `twRv`, `twT`). The read
+commits the gated address `T`: its low 63 bits are the address word under the enable, and bit 63
+is the null flag `!en`. The write commits the increment `inc = en & (rv ^ v)`, with `en` read off
+the null flag. The stored indicators `twOh` are an oracle no row names: the Twist argument on the
+lanes' cells holds them to the digits of `T` (its mirror test and its link). -/
+
+theorem eval_srl1 (v : BitVec 64) : (ShiftOp.srl 1).eval v = v >>> 1 := rfl
+
+theorem shiftOp_sll63_xor (a b : BitVec 64) :
+    (ShiftOp.sll 63).eval (a ^^^ b) = (ShiftOp.sll 63).eval a ^^^ (ShiftOp.sll 63).eval b := by
+  change (a ^^^ b) <<< 63 = (a <<< 63) ^^^ (b <<< 63)
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_xor, hi, decide_true, Bool.true_and]
+  by_cases h1 : i < 63 <;> simp [h1]
+
+/-- The null flag of an access whose enable word is `en`: `(~en) << 63`. -/
+def twNull (en : Nat) : WordLin := shiftLinId (WordLin.word en).notC (.sll 63)
+
+theorem twNull_eval (en : Nat) (w : Nat → BitVec 64) : (twNull en).eval w = (~~~(w en)) <<< 63 := by
+  unfold twNull
+  rw [shiftLinId_eval shiftOp_sll63_xor (WordLin.allId_notC (WordLin.allId_word en)), WordLin.eval_notC,
+    WordLin.eval_word, eval_sll63]
+
+/-- The read of the access at `cell` under condition `c` at address `a`: the row
+`(en >> 1) & a = T ^ null`, and the read word, pinned to `0` when the access is disabled. -/
+def opTwistRd (p : TwistPort) (cell : Nat) (c a : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize a r1.2
+  let s := r2.2
+  pushVal (WordLin.word (twRv cell))
+    { s with next := s.next,
+             rows := [⟨WordLin.shift r1.1.1 (.srl 1), WordLin.word r2.1,
+                        (WordLin.word (twT cell)).xorC (twNull r1.1.1)⟩,
+                      pinRow r1.1.2 (twRv cell) WordLin.zero] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.twistRd p cell r1.1.1 r2.1] ++ s.effects }
+
+/-- The write of the access at `cell` with the value `v`: the row `~sar63(T) & (rv ^ v) = inc`. -/
+def opTwistWr (cell : Nat) (v : WordLin) (st : RSt) : RSt :=
+  let r := materialize v st
+  let s := r.2
+  { s with next := s.next,
+           rows := [⟨(WordLin.shift (twT cell) (.sar 63)).notC,
+                      (WordLin.word (twRv cell)).xorC (WordLin.word r.1), WordLin.word (twInc cell)⟩] ++ s.rows,
+           muls := s.muls,
+           effects := [Effect.twistWr cell r.1] ++ s.effects }
+
 /-- Where a hosted circuit's word `j` lives in the lane: input `j` is the word `ins[j]`, any other
 word is the fresh word `n + (j - c.inputWords)`. -/
 def blockWord (c : WordCircuit) (ins : List Nat) (n j : Nat) : Nat :=
@@ -2530,6 +2626,37 @@ theorem good_trap (c : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opTr
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
   exact good_trap_core st _ _ _ hi1 hg1 hf1
 
+theorem good_twistRd (p : TwistPort) (cell : Nat) (c a : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opTwistRd p cell c a st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec a _ hi1
+  refine inv_pushVal _ (inv_effect hi2 _ _ _ _ ?_ (by intro e he w f; simp only [List.mem_singleton] at he; subst he; trivial))
+  intro w hw e he
+  have hs : RowsSat (materialize a (enable c st).2).2.rows w := fun r hr => hw r (List.mem_append_right _ hr)
+  simp only [List.mem_singleton] at he
+  subst he
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 => ?_, ?_⟩
+  · exact pinRow_sat0 (hw _ (by simp)) (en_zero hf1 hg2 hs h0)
+  · have hrow := (WordAndRow.sat_iff ⟨WordLin.shift (enable c st).1.1 (.srl 1),
+        WordLin.word (materialize a (enable c st).2).1,
+        (WordLin.word (twT cell)).xorC (twNull (enable c st).1.1)⟩ w).mp (hw _ (by simp))
+    simp only [WordLin.eval_shift, eval_srl1, WordLin.eval_word, WordLin.eval_xorC, twNull_eval] at hrow
+    show w (twT cell) = _
+    rw [hrow, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+theorem good_twistWr (cell : Nat) (v : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opTwistWr cell v st) := by
+  obtain ⟨hi, _, _⟩ := materialize_spec v st hinv
+  refine inv_effect hi _ _ _ _ ?_ (by intro e he w f; simp only [List.mem_singleton] at he; subst he; trivial)
+  intro w hw e he
+  simp only [List.mem_singleton] at he
+  subst he
+  have hrow := (WordAndRow.sat_iff ⟨(WordLin.shift (twT cell) (.sar 63)).notC,
+      (WordLin.word (twRv cell)).xorC (WordLin.word (materialize v st).1), WordLin.word (twInc cell)⟩ w).mp
+    (hw _ (by simp))
+  simp only [WordLin.eval_notC, WordLin.eval_shift, eval_sar63, WordLin.eval_word, WordLin.eval_xorC] at hrow
+  exact hrow.symm
+
 theorem matList_length : ∀ (ls : List WordLin) (st : RSt), (matList ls st).1.length = ls.length
   | [], _ => rfl
   | l :: ls, st => by simp only [matList, List.length_cons, matList_length ls]
@@ -2593,6 +2720,9 @@ def stepOp (st : RSt) : SOp → RSt
   | .extFromWords .. => st
   | .extToWords .. => st
   | .block c ins => opBlock c (ins.map (val st)) st
+  | .twistRd p cell c a => opTwistRd p cell (val st c) (val st a) st
+  | .twistWr cell v => opTwistWr cell (val st v) st
+  | .reserve n => { st with next := st.next + n }
 
 theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st op) := by
   cases op with
@@ -2627,6 +2757,9 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | extFromWords _ => exact h
   | extToWords _ => exact h
   | block c ins => exact good_block _ _ _ h
+  | twistRd p cell c a => exact good_twistRd _ _ _ _ _ h
+  | twistWr cell v => exact good_twistWr _ _ _ h
+  | reserve n => exact inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl
 
 /-! ### Field operations -/
 
@@ -3302,6 +3435,27 @@ def opBlockF (c : HostedCircuit) (ins : List WordLin) (st : FSt) : FSt :=
            env := s.env ++ (outs.map WordLin.word).toArray,
            effects := [Effect.block c.val r.1 outs] ++ s.effects }
 
+def opTwistRdF (p : TwistPort) (cell : Nat) (c a : WordLin) (st : FSt) : FSt :=
+  let r1 := enableF c st
+  let r2 := materializeF a r1.2
+  let s := r2.2
+  pushValF (WordLin.word (twRv cell))
+    { s with next := s.next,
+             rows := [⟨WordLin.shift r1.1.1 (.srl 1), WordLin.word r2.1,
+                        (WordLin.word (twT cell)).xorC (twNull r1.1.1)⟩,
+                      pinRow r1.1.2 (twRv cell) WordLin.zero] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.twistRd p cell r1.1.1 r2.1] ++ s.effects }
+
+def opTwistWrF (cell : Nat) (v : WordLin) (st : FSt) : FSt :=
+  let r := materializeF v st
+  let s := r.2
+  { s with next := s.next,
+           rows := [⟨(WordLin.shift (twT cell) (.sar 63)).notC,
+                      (WordLin.word (twRv cell)).xorC (WordLin.word r.1), WordLin.word (twInc cell)⟩] ++ s.rows,
+           muls := s.muls,
+           effects := [Effect.twistWr cell r.1] ++ s.effects }
+
 def stepOpF (st : FSt) : SOp → FSt
   | .const c => pushValF (WordLin.const c) st
   | .xor a b => pushValF ((valF st a).xorC (valF st b)) st
@@ -3336,6 +3490,9 @@ def stepOpF (st : FSt) : SOp → FSt
   | .extFromWords .. => st
   | .extToWords .. => st
   | .block c ins => opBlockF c (ins.map (valF st)) st
+  | .twistRd p cell c a => opTwistRdF p cell (valF st c) (valF st a) st
+  | .twistWr cell v => opTwistWrF cell (valF st v) st
+  | .reserve n => { st with next := st.next + n }
 
 /-! #### Each operation on `FSt` is the operation on the state it stands for -/
 
@@ -3366,7 +3523,7 @@ theorem stepOp_toR {f : FSt} (h : f.HOk) (op : SOp) :
       opLtu, opLtuF, opZero, opZeroF, opBit0, opBit0F, opMux, opMuxF, opMul, opMulF, opRead, opReadF,
       opAlloc, opAllocF, opHashRead, opHashReadF, opHashAlloc, opHashAllocF, opHash, opHashF,
       opCall, opCallF, opHashAl, opHashAlF, opPeek, opPeekF, opLook, opLookF,
-      opTread, opTreadF, opTrap, opTrapF, opBlock, opBlockF]
+      opTread, opTreadF, opTrap, opTrapF, opBlock, opBlockF, opTwistRd, opTwistRdF, opTwistWr, opTwistWrF]
     try simp (maxDischargeDepth := 32) only [materialize_toR, hok_materializeF, enable_toR, hok_enableF, asMask_toR, hok_asMaskF,
       asId_toR, hok_asIdF, matList_eq, hok_matListF, hok_pushValF, hok_pushValsF, hok_foldl_push, hok_mk,
       trapState_toR, hok_trapStateF, callState_toR, hok_callStateF, pushVal_toR, h, and_true]
@@ -3677,6 +3834,10 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | block _ _ _ => cases hen
+  | twistRd p cell en' a =>
+    cases hen
+    exact h.2.1 ((mask_bit0_false h.1.1).mp hb)
+  | twistWr _ _ => cases hen
 
 /-- **Every port of a compiled region reads what its link needs.** At a satisfying assignment every
 port's `en` is a mask set only in an enabled lane (so bit 0 set means `en = !0` in an enabled
@@ -4559,6 +4720,8 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
     let tbl := normTbl p.vals.length p.tbl
     tbl.foldl (fun acc row => row.foldl (fun a x => pushU64Nat a x.toNat) acc) (pushU32 ba tbl.length)
   | .block .. => ba
+  | .twistRd p cell en a => pushU32List (pushU32s (ba.push 9) [p.id, cell, en, a]) p.digits
+  | .twistWr cell v => pushU32s (ba.push 10) [cell, v]
 
 private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
   (ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))
@@ -4903,6 +5066,10 @@ private theorem toL_encodeEffect' (ba : ByteArray) (e : Effect) :
         toL_empty, List.append_assoc]
   | block _ _ _ =>
     simp [encodeEffect, toL_empty]
+  | twistRd p cell en a =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_pushU32List', toL_empty, List.append_assoc]
+  | twistWr cell v =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_empty, List.append_assoc]
 
 private theorem toL_encodeSemRegion' (ba : ByteArray) (r : CompiledSemRegion) :
     toL (encodeSemRegion ba r) = toL ba ++ toL (encodeSemRegion ByteArray.empty r) := by
@@ -5089,6 +5256,12 @@ private theorem stepOp_withEffects (st : RSt) (es : List Effect) (op : SOp) :
     rfl
   case block =>
     unfold opBlock; simp only [matList_withEffects]; rfl
+  case twistRd =>
+    unfold opTwistRd; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case twistWr =>
+    unfold opTwistWr; simp only [materialize_withEffects]; rfl
+  case reserve =>
+    rfl
 
 private theorem stepX_withEffects (sb : Nat) (p : RSt × XSt) (es : List Effect) (op : SOp) :
     stepX sb (withEffects es p.1, p.2) op =

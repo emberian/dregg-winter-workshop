@@ -84,6 +84,7 @@ use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as Ke
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::twist::{LANE_CELL_INC, LANE_CELL_OH, LANE_CELL_RV, LANE_CELL_T, LANE_CELL_WORDS, TwistLaneCo, TwistLaneProof, lane_oh_word, lane_params};
 use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::word_ops::{
     RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
@@ -700,6 +701,16 @@ pub enum SemEffect {
     Look(LookPort),
     /// A public table read: oracles the row the key names; disabled zeros.
     TableRead(TableReadPort),
+    /// The read of a Twist port's access (Lean `Effect.twistRd`), on the cell at the lane words
+    /// `cell ..= cell + 3` (`inc, oh, rv, T`: [`dsig_slab::twist::TwistLaneCo`]). Always
+    /// performed: oracles `rv` (the port's memory at the low bits of the address word when bit 0
+    /// of `en` is set, else `0`) and `oh` (the one-hot indicators of the digits of the access's
+    /// Twist address, which for a disabled access is the null address).
+    TwistRd { port: usize, digits: Vec<usize>, cell: usize, en_word: usize, addr_word: usize },
+    /// The write of the access of `cell` (Lean `Effect.twistWr`): if that access's read was
+    /// enabled (bit 63 of the cell's `T` is clear), the port's memory at its address becomes the
+    /// value word. Always performed; it has no oracle.
+    TwistWr { cell: usize, val_word: usize },
 }
 
 impl SemEffect {
@@ -712,6 +723,8 @@ impl SemEffect {
             SemEffect::Look(p) => Some(p.en_word),
             SemEffect::TableRead(p) => Some(p.en_word),
             SemEffect::Mul(_) | SemEffect::Field { .. } | SemEffect::HashAl { .. } => None,
+            // A Twist effect is performed in every lane; it reads its enable itself.
+            SemEffect::TwistRd { .. } | SemEffect::TwistWr { .. } => None,
         }
     }
 
@@ -727,6 +740,8 @@ impl SemEffect {
             SemEffect::HashAl { out_words, .. } => out_words.clone(),
             SemEffect::Look(p) => p.oracle_words().to_vec(),
             SemEffect::TableRead(p) => p.val_words.clone(),
+            SemEffect::TwistRd { cell, .. } => vec![cell + LANE_CELL_RV, cell + LANE_CELL_OH],
+            SemEffect::TwistWr { .. } => Vec::new(),
         }
     }
 
@@ -746,6 +761,8 @@ impl SemEffect {
             SemEffect::HashAl { in_words, .. } => in_words.clone(),
             SemEffect::Look(p) => core::iter::once(p.en_word).chain(p.key_words()).collect(),
             SemEffect::TableRead(p) => vec![p.en_word, p.key_word],
+            SemEffect::TwistRd { en_word, addr_word, .. } => vec![*en_word, *addr_word],
+            SemEffect::TwistWr { cell, val_word } => vec![*val_word, cell + LANE_CELL_T],
         }
     }
 
@@ -816,6 +833,157 @@ impl FieldBlock {
     }
 }
 
+/// A Twist port of a region (Lean `TwistPort`, with where its cells lie): one mutable memory of
+/// `2^log_k` 64-bit words, zero at the start of a proof, whose cycle table is the region's own
+/// lane table. Cycle `s + S j` is the cell at words `base + 4 s ..` of lane `j`, `S = 2^slot_vars`
+/// the accesses of a lane in program order, lanes in the table's row order
+/// ([`dsig_slab::twist::TwistLaneCo`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemTwistPort {
+    pub port: usize,
+    /// One-hot digit widths of the Twist address, low first: one bit more than the memory's
+    /// address, the top bit the null flag of a disabled access.
+    pub digits: Vec<usize>,
+    /// First word of the port's block of cells in a lane, a multiple of the block's size.
+    pub base: usize,
+    pub slot_vars: usize,
+    /// The one-address parameters of the digits (at one cycle variable).
+    params: dsig_twist::TwistParams,
+}
+
+impl SemTwistPort {
+    /// The memory has `2^log_k` words.
+    pub fn log_k(&self) -> usize {
+        self.params.log_k - 1
+    }
+
+    /// The lane words of the port's cells.
+    pub fn cells(&self) -> core::ops::Range<usize> {
+        self.base..self.base + (LANE_CELL_WORDS << self.slot_vars)
+    }
+
+    /// The `oh` word of an access at Twist address `address`.
+    fn oh(&self, address: u32) -> u64 {
+        lane_oh_word(&self.params, address)
+    }
+
+    /// The `oh` word of a disabled access: the null address, memory address zero.
+    fn null_oh(&self) -> u64 {
+        self.oh(1 << self.log_k())
+    }
+}
+
+/// The Twist ports of a region, read off its effects, with the shape Lean's `twistWF` states:
+/// every read of an access is followed by the write of its cell before any other Twist effect,
+/// and a port's cells are `base + 4 s`, `s = 0 .. S`, in program order, `S` a power of two at
+/// least 2 and `base` a multiple of `4 S`. A region whose Twist effects have another shape is
+/// refused: the port's coprocessor reads the cells as one cycle table in that order.
+fn load_twist_ports(effects: &[SemEffect], wc: usize, name: &str) -> Result<Vec<SemTwistPort>, SemVmError> {
+    let bad = |what: String| SemVmError::InvalidProgram(format!("region '{name}': {what}"));
+    let mut open: Option<usize> = None;
+    let mut by_port: BTreeMap<usize, (&[usize], Vec<usize>)> = BTreeMap::new();
+    for e in effects {
+        match e {
+            SemEffect::TwistRd { port, digits, cell, .. } => {
+                if open.is_some() {
+                    return Err(bad("a Twist read before the write of the access before it".into()));
+                }
+                if !cell.is_multiple_of(LANE_CELL_WORDS) || cell + LANE_CELL_WORDS > wc {
+                    return Err(bad("a Twist cell not aligned inside the lane".into()));
+                }
+                let entry = by_port.entry(*port).or_insert_with(|| (digits.as_slice(), Vec::new()));
+                if entry.0 != digits.as_slice() {
+                    return Err(bad(format!("Twist port {port} with two digit splits")));
+                }
+                entry.1.push(*cell);
+                open = Some(*cell);
+            }
+            SemEffect::TwistWr { cell, .. } => {
+                if open.take() != Some(*cell) {
+                    return Err(bad("a Twist write that does not follow the read of its cell".into()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if open.is_some() {
+        return Err(bad("a Twist read without its write".into()));
+    }
+    let mut ports: Vec<SemTwistPort> = Vec::with_capacity(by_port.len());
+    for (port, (digits, cells)) in by_port {
+        let params = lane_params(digits, 1).map_err(|e| bad(format!("Twist port {port}: {e:?}")))?;
+        let slots = cells.len();
+        let aligned = slots >= 2
+            && slots.is_power_of_two()
+            && cells[0].is_multiple_of(LANE_CELL_WORDS * slots)
+            && cells.iter().enumerate().all(|(s, &c)| c == cells[0] + LANE_CELL_WORDS * s);
+        if !aligned {
+            return Err(bad(format!("Twist port {port}: its cells are not one aligned block in program order")));
+        }
+        let tp = SemTwistPort { port, digits: digits.to_vec(), base: cells[0], slot_vars: slots.trailing_zeros() as usize, params };
+        if ports.iter().any(|o| o.cells().start < tp.cells().end && tp.cells().start < o.cells().end) {
+            return Err(bad(format!("Twist port {port}: its cells overlap another port's")));
+        }
+        ports.push(tp);
+    }
+    Ok(ports)
+}
+
+#[cfg(test)]
+mod twist_port_shape_tests {
+    use super::*;
+
+    fn rd(port: usize, digits: &[usize], cell: usize) -> SemEffect {
+        SemEffect::TwistRd { port, digits: digits.to_vec(), cell, en_word: 0, addr_word: 1 }
+    }
+    fn wr(cell: usize) -> SemEffect {
+        SemEffect::TwistWr { cell, val_word: 2 }
+    }
+    /// The accesses `(port, cell)` in order, each a read followed by its write.
+    fn accesses(cells: &[(usize, usize)]) -> Vec<SemEffect> {
+        cells.iter().flat_map(|&(p, c)| [rd(p, &[3, 2], c), wr(c)]).collect()
+    }
+
+    /// The loader accepts the shape Lean's `twistWF` states and names each port's block.
+    #[test]
+    fn a_well_formed_region_gives_its_ports() {
+        let mul = SemEffect::Mul(WordMulBinding { a_word: 0, b_word: 1, lo_word: 2, hi_word: 3 });
+        let mut effects = accesses(&[(7, 16), (0, 8), (7, 20), (0, 12), (7, 24), (7, 28)]);
+        // Another effect between an access's read and its write is the computation of the value.
+        effects.insert(1, mul);
+        let ports = load_twist_ports(&effects, 32, "r").unwrap();
+        assert_eq!(ports.len(), 2);
+        assert_eq!((ports[0].port, ports[0].base, ports[0].slot_vars, ports[0].log_k()), (0, 8, 1, 4));
+        assert_eq!((ports[1].port, ports[1].base, ports[1].slot_vars), (7, 16, 2));
+        assert_eq!(ports[1].cells(), 16..32);
+        // The null address has digit 0 zero and digit 1 (two bits, indicators at bits 7..10) at 2.
+        assert_eq!(ports[0].null_oh(), 1 << 8);
+        assert!(load_twist_ports(&[], 32, "r").unwrap().is_empty());
+    }
+
+    /// Every other shape is refused: the port's coprocessor would read the cells as another
+    /// cycle table than the one the region's accesses make.
+    #[test]
+    fn other_shapes_are_refused() {
+        let refused = |effects: Vec<SemEffect>, what: &str| assert!(load_twist_ports(&effects, 32, "r").is_err(), "{what}");
+        refused(vec![rd(0, &[3, 2], 8), wr(8), rd(0, &[3, 2], 12)], "a read without its write");
+        refused(vec![rd(0, &[3, 2], 8), rd(0, &[3, 2], 12), wr(8), wr(12)], "two reads before a write");
+        refused(vec![rd(0, &[3, 2], 8), wr(12), rd(0, &[3, 2], 12), wr(8)], "a write of another cell");
+        refused(vec![wr(8)], "a write without a read");
+        refused(accesses(&[(0, 8)]), "one cell");
+        refused(accesses(&[(0, 0), (0, 4), (0, 8)]), "three cells");
+        refused(accesses(&[(0, 4), (0, 8)]), "a block not aligned to its size");
+        refused(accesses(&[(0, 8), (0, 16)]), "cells that are not consecutive");
+        refused(accesses(&[(0, 12), (0, 8)]), "cells out of program order");
+        refused(accesses(&[(0, 9), (0, 13)]), "a cell not aligned to four words");
+        refused(accesses(&[(0, 24), (0, 28), (0, 32), (0, 36)]), "a cell past the lane");
+        refused(accesses(&[(0, 8), (0, 12), (1, 8), (1, 12)]), "two ports on the same cells");
+        refused(vec![rd(0, &[3, 2], 8), wr(8), rd(0, &[5], 12), wr(12)], "two digit splits of one port");
+        refused(vec![rd(0, &[4, 1], 8), wr(8), rd(0, &[4, 1], 12), wr(12)], "a one-bit digit");
+        refused(vec![rd(0, &[6, 2], 8), wr(8), rd(0, &[6, 2], 12), wr(12)], "indicators past one word");
+    }
+}
+
 /// One compiled straight-line 64-bit word region inside a [`SemVmProgram`] book.
 #[derive(Clone, Debug)]
 pub struct SemRegion {
@@ -856,6 +1024,8 @@ pub struct SemRegion {
     pub muls: Vec<WordMulBinding>,
     /// The field system, when the region computes in `GF(2^320)`.
     pub field: Option<FieldBlock>,
+    /// The Twist ports, in order of port id ([`load_twist_ports`]).
+    pub twist_ports: Vec<SemTwistPort>,
     /// Word indices fed as inputs to `jit.eval_batch`: `[en, arg0, arg1, fuel_in]`, the carried
     /// inputs, then every effect's oracle words in program order.
     jit_inputs: Vec<usize>,
@@ -871,6 +1041,16 @@ impl SemRegion {
     /// The carried inputs' words (the record past its eight).
     pub fn carry_words(&self) -> &[usize] {
         &self.record[8..]
+    }
+
+    /// The Twist port `port` of this region.
+    fn twist_port(&self, port: usize) -> Result<&SemTwistPort, SemVmError> {
+        self.twist_ports.iter().find(|p| p.port == port).ok_or(SemVmError::Codec)
+    }
+
+    /// The Twist port whose block holds the cell at word `cell`.
+    fn twist_port_of_cell(&self, cell: usize) -> Result<&SemTwistPort, SemVmError> {
+        self.twist_ports.iter().find(|p| p.cells().contains(&cell)).ok_or(SemVmError::Codec)
     }
 
     /// Run one lane on inputs `(en, arg0, arg1, fuel_in, carry..)`: solve the rows stage by stage,
@@ -1014,6 +1194,9 @@ impl SemRegion {
                 let p = mul_u64_to_u128(words[m.a_word], words[m.b_word]);
                 Ok(vec![p as u64, (p >> 64) as u64])
             }
+            // A disabled access reads zero at the null address and writes nothing.
+            SemEffect::TwistRd { port, en_word, .. } if words[*en_word] & 1 == 0 => Ok(vec![0, self.twist_port(*port)?.null_oh()]),
+            SemEffect::TwistWr { cell, .. } if words[cell + LANE_CELL_T] >> 63 == 1 => Ok(Vec::new()),
             _ => Err(SemVmError::InvalidProgram("an effect of a disabled lane is enabled".into())),
         })?;
         if !self.system.eval_check(&words) {
@@ -1878,6 +2061,8 @@ struct ExecState {
     fixed_rows: Vec<bool>,
     /// Per region, the ended lanes of chains whose head is still running.
     pending: Vec<Vec<Option<EndedLane>>>,
+    /// The memory of each Twist port `(region, port)` that an access has touched, zero before.
+    twist_mem: BTreeMap<(usize, usize), Vec<u64>>,
 }
 
 impl ExecState {
@@ -2253,6 +2438,10 @@ struct HiddenCoprocessors<'a> {
     aligned: Option<AlignedLinkCo>,
     wiring: Wiring,
     channels: Vec<ChannelCo>,
+    /// The Twist ports' coprocessors, run after every family [`visit_hidden!`] visits (which the
+    /// fixed-point verifier's chain row admits; a Twist run it does not). Empty from
+    /// [`SemVmProgram::hidden_coprocessors`], which refuses a shape with Twist runs.
+    twists: Vec<TwistLaneCo>,
 }
 
 fn hidden_shape_mismatch() -> SemVmError {
@@ -2325,6 +2514,12 @@ impl HiddenCoprocessors<'_> {
             }};
         }
         visit_hidden!(self, proof, collect_shape);
+        if self.twists.len() != proof.twists.len() {
+            return Err(hidden_shape_mismatch());
+        }
+        for co in &self.twists {
+            shapes.push(co.hidden_shape(layout).mask_shape());
+        }
         Ok(shapes)
     }
 }
@@ -2702,10 +2897,25 @@ impl SemVmProgram {
                         let table = std::sync::Arc::new(PublicTable { lane_vars: nrows.next_power_of_two().trailing_zeros() as usize, rows });
                         SemEffect::TableRead(TableReadPort { en_word: en, key_word: key, val_words, target, table })
                     }
+                    9 => {
+                        let (port, cell) = (rd.u32()?, rd.u32()?);
+                        let [en, addr] = rd.words::<2>(wc)?;
+                        let n = rd.u32()?;
+                        if n.saturating_mul(4) > rd.b.len() - rd.pos {
+                            return Err(SemVmError::Codec);
+                        }
+                        let digits = (0..n).map(|_| rd.u32()).collect::<Result<Vec<_>, _>>()?;
+                        SemEffect::TwistRd { port, digits, cell, en_word: en, addr_word: addr }
+                    }
+                    10 => {
+                        let cell = rd.u32()?;
+                        SemEffect::TwistWr { cell, val_word: rd.word(wc)? }
+                    }
                     _ => return Err(SemVmError::Codec),
                 };
                 effects.push(eff);
             }
+            let twist_ports = load_twist_ports(&effects, wc, &name)?;
             let effect_muls: Vec<WordMulBinding> =
                 effects.iter().filter_map(|e| if let SemEffect::Mul(m) = e { Some(*m) } else { None }).collect();
             if effect_muls != muls {
@@ -2810,6 +3020,7 @@ impl SemVmProgram {
                 hash_kind,
                 muls,
                 field,
+                twist_ports,
                 jit_inputs,
                 oracle_offsets,
                 execution_ends,
@@ -3229,6 +3440,7 @@ impl SemVmProgram {
             region_records: vec![Vec::new(); self.regions.len()],
             fixed_rows: vec![false; self.regions.len()],
             pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
+            twist_mem: BTreeMap::new(),
         };
         let carry: Vec<u64> = if abi.is_some() { pre_root.iter().chain(args).copied().collect() } else { Vec::new() };
         let (ret0, fuel_out, outcome) = self.exec_region(entry_region, arg0, arg1, &carry, fuel_limit, &mut st)?;
@@ -3486,7 +3698,101 @@ impl SemVmProgram {
             SemEffect::Field { .. } | SemEffect::HashAl { .. } => {
                 Err(SemVmError::Execution("a field row or an aligned hash is solved by its lane".into()))
             }
+            SemEffect::TwistRd { port, en_word, addr_word, .. } => {
+                let tp = self.regions[reader].twist_port(*port)?;
+                let k = tp.log_k();
+                if words[*en_word] & 1 == 0 {
+                    return Ok(vec![0, tp.null_oh()]);
+                }
+                let a = (words[*addr_word] & ((1u64 << k) - 1)) as usize;
+                let mem = st.twist_mem.entry((reader, *port)).or_insert_with(|| vec![0u64; 1 << k]);
+                #[allow(unused_mut)]
+                let mut rv = mem[a];
+                #[cfg(test)]
+                if let Some((r, p, nth, x)) = TWIST_LIE.with(|l| l.get())
+                    && (r, p) == (reader, *port)
+                {
+                    if nth == 0 {
+                        rv ^= x;
+                    }
+                    TWIST_LIE.with(|l| l.set(nth.checked_sub(1).map(|nth| (r, p, nth, x))));
+                }
+                Ok(vec![rv, tp.oh(a as u32)])
+            }
+            SemEffect::TwistWr { cell, val_word } => {
+                let t = words[cell + LANE_CELL_T];
+                if t >> 63 == 0 {
+                    let tp = self.regions[reader].twist_port_of_cell(*cell)?;
+                    let k = tp.log_k();
+                    let mem = st.twist_mem.entry((reader, tp.port)).or_insert_with(|| vec![0u64; 1 << k]);
+                    mem[(t & ((1u64 << k) - 1)) as usize] = words[*val_word];
+                }
+                Ok(Vec::new())
+            }
         }
+    }
+
+    /// The Twist ports' coprocessors of a proof of `shape`: one per port of each active region,
+    /// in order of region then port id, each on the cells of its region's own segment.
+    fn twist_cos(&self, layout: &Layout, shape: &SemTraceShape) -> Result<Vec<TwistLaneCo>, SemVmError> {
+        if skip_check("twist") {
+            return Ok(Vec::new());
+        }
+        let mut cos = Vec::new();
+        for (k, (r, opt_lv)) in self.regions.iter().zip(&shape.region_lane_vars).enumerate() {
+            let Some(lv) = *opt_lv else { continue };
+            for tp in &r.twist_ports {
+                let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
+                let co = TwistLaneCo::new(layout, seg, r.system.transparent_word_vars(), lv, tp.base, tp.slot_vars, &tp.digits, dsig_twist::Init::Zero)
+                    .map_err(|e| SemVmError::Layout(format!("r{k} Twist port {}: {e:?}", tp.port)))?;
+                cos.push(co);
+            }
+        }
+        Ok(cos)
+    }
+
+    /// Refuse a proof shape with Twist runs on a path that has no verifier for them (the
+    /// fixed-point recursion's recorders and the deferred transparent verifier).
+    pub(crate) fn refuse_twist(&self, shape: &SemTraceShape, path: &str) -> Result<(), SemVmError> {
+        match self.regions.iter().zip(&shape.region_lane_vars).find(|(r, lv)| lv.is_some() && !r.twist_ports.is_empty()) {
+            Some((r, _)) => Err(SemVmError::InvalidProgram(format!("region '{}' has Twist ports, which {path} does not verify", r.name))),
+            None => Ok(()),
+        }
+    }
+
+    /// Replay region `k`'s Twist ports over its filled lanes in the order their coprocessors
+    /// read them (lane, then slot), from zero memory. The native execution performed the
+    /// accesses in its own order; when that is another order (a port accessed after its lane's
+    /// adjacent call, or from two interleaved chains), a read here differs from its cell's
+    /// `rv`, and no proof of this table would be accepted.
+    fn check_twist_order(&self, k: usize, num_lanes: usize, lanes: &[u64]) -> Result<(), SemVmError> {
+        #[cfg(test)]
+        if TWIST_REPLAY_OFF.with(|c| c.get()) {
+            return Ok(());
+        }
+        let r = &self.regions[k];
+        let stride = r.jit.lane_stride();
+        for tp in &r.twist_ports {
+            let mask = (1u64 << tp.log_k()) - 1;
+            let mut mem = vec![0u64; 1 << tp.log_k()];
+            for l in 0..num_lanes {
+                for s in 0..1usize << tp.slot_vars {
+                    let c = l * stride + tp.base + LANE_CELL_WORDS * s;
+                    let (inc, rv, t) = (lanes[c + LANE_CELL_INC], lanes[c + LANE_CELL_RV], lanes[c + LANE_CELL_T]);
+                    let a = (t & mask) as usize;
+                    if (t >> 63 == 1 && (inc, rv) != (0, 0)) || (t >> 63 == 0 && rv != mem[a]) {
+                        return Err(SemVmError::Execution(format!(
+                            "region '{}': Twist port {} accessed out of table order (lane {l}, access {s})",
+                            r.name, tp.port
+                        )));
+                    }
+                    if t >> 63 == 0 {
+                        mem[a] = rv ^ inc;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compute the canonical dynamic [`SemTraceShape`] for an execution under `zk` / `outerlab` flags.
@@ -4746,6 +5052,7 @@ impl SemVmProgram {
             }
             let seg_slice = &mut words[layout.word_range(seg)];
             r.jit.eval_batch(&lane_refs, seg_slice);
+            self.check_twist_order(k, num_lanes, seg_slice)?;
 
             if !r.muls.is_empty() {
                 let stride = r.jit.lane_stride();
@@ -4867,6 +5174,10 @@ impl SemVmProgram {
         for co in self.channel_cos(layout, shape)? {
             channels.push(sp.run_co("channel", &co, rng, t)?);
         }
+        let mut twists = Vec::new();
+        for co in self.twist_cos(layout, shape)? {
+            twists.push(sp.run_co("twist", &co, rng, t)?);
+        }
         Ok(SemTransparentInner {
             regions,
             fields,
@@ -4881,6 +5192,7 @@ impl SemVmProgram {
             aligned,
             wiring,
             channels,
+            twists,
         })
     }
 
@@ -4906,6 +5218,7 @@ impl SemVmProgram {
         let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
         let channel_cos = self.channel_cos(layout, shape)?;
+        let twist_cos = self.twist_cos(layout, shape)?;
 
         inner.check_components([
             1 + shape.region_lane_vars.iter().flatten().count(),
@@ -4920,6 +5233,7 @@ impl SemVmProgram {
             companions.len(),
             usize::from(aligned_co.is_some()),
             channel_cos.len(),
+            twist_cos.len(),
         ])?;
 
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
@@ -4970,6 +5284,9 @@ impl SemVmProgram {
         crate::transparent_child::run_shape("wiring", || Some(wiring_co.transparent_shape(layout)));
         for (co, p) in channel_cos.iter().zip(&inner.channels) {
             sv.run_co("channel", co, p, t)?;
+        }
+        for (co, p) in twist_cos.iter().zip(&inner.twists) {
+            sv.run_co("twist", co, p, t)?;
         }
         Ok(())
     }
@@ -5204,7 +5521,7 @@ impl SemVmProgram {
         let shape = self.compute_shape(exec, true, false);
         self.validate_shape(&shape, true)?;
         let plan = self.build_zk_systems_and_layout(&shape, false)?;
-        let cos = self.hidden_coprocessors(&plan, &exec.statement, &shape, None)?;
+        let cos = self.hidden_coprocessors_all(&plan, &exec.statement, &shape, None)?;
         let mut costs = Vec::new();
         macro_rules! collect_slots {
             ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
@@ -5213,6 +5530,9 @@ impl SemVmProgram {
             }};
         }
         visit_hidden!(cos, without_messages, collect_slots);
+        for co in &cos.twists {
+            collect_slots!(0, co, (), "twist");
+        }
         Ok(costs)
     }
 
@@ -5227,7 +5547,7 @@ impl SemVmProgram {
         self.validate_shape(&shape, true)?;
         let oblivious = matches!(policy, SemHidingPolicy::Standard { envelope: Some(_), .. });
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
-        let cos = self.hidden_coprocessors(&plan, &exec.statement, &shape, None)?;
+        let cos = self.hidden_coprocessors_all(&plan, &exec.statement, &shape, None)?;
         let mut cop_slots = 0usize;
         macro_rules! count {
             ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
@@ -5235,6 +5555,9 @@ impl SemVmProgram {
             }};
         }
         visit_hidden!(cos, without_messages, count);
+        for co in &cos.twists {
+            count!(0, co, (), "twist");
+        }
         let opening = schedule.opening_plan(&plan.layout, cop_slots)?;
         Ok(SemOpeningShape {
             caller_words: opening.plan.data_words(),
@@ -5464,6 +5787,7 @@ impl SemVmProgram {
             }
             let seg_slice = &mut data_words[layout.word_range(seg)];
             r.jit.eval_batch(&lane_refs, seg_slice);
+            self.check_twist_order(k, num_lanes, seg_slice)?;
 
             if !r.muls.is_empty() {
                 let stride = r.jit.lane_stride();
@@ -5559,6 +5883,10 @@ impl SemVmProgram {
         for cc in &channel_cos {
             shapes.push(cc.hidden_shape(layout).mask_shape());
         }
+        let twist_cos = self.twist_cos(layout, &shape)?;
+        for tc in &twist_cos {
+            shapes.push(tc.hidden_shape(layout).mask_shape());
+        }
 
         let mut stmt_bytes = self.statement_bytes(pub_stmt, &shape);
         if let Some(fe) = fuel_envelope {
@@ -5624,6 +5952,10 @@ impl SemVmProgram {
             for cc in &channel_cos {
                 channels_p.push(sp.run_hidden(cc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("channel zk: {e:?}")))?);
             }
+            let mut twists_p = Vec::with_capacity(twist_cos.len());
+            for tc in &twist_cos {
+                twists_p.push(sp.run_hidden(tc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("twist zk: {e:?}")))?);
+            }
             let opening = match sp.open_uniform_encoded(opening_plan.wire, &mut t) {
                 Ok(o) => ZkSlabOpening::Uniform(o),
                 // Restart cleanly from the header (item #7): `rng` has advanced, so the next
@@ -5646,6 +5978,7 @@ impl SemVmProgram {
                 aligned: aligned_p,
                 wiring: wiring_p,
                 channels: channels_p,
+                twists: twists_p,
             });
         }
         Err(SemVmError::Prove("zk open: exceeded GeneralPosition retry limit".into()))
@@ -5680,7 +6013,22 @@ impl SemVmProgram {
         }
     }
 
+    /// The hiding coprocessors of the families [`visit_hidden!`] visits, for the paths that walk
+    /// exactly those (the fixed-point recursion's recorders and ordinals). A shape with Twist
+    /// runs is refused here; the hiding verifier and the size reports take
+    /// [`Self::hidden_coprocessors_all`].
     fn hidden_coprocessors<'a>(
+        &'a self,
+        plan: &'a ZkPlan,
+        stmt: &SemVmStatement,
+        shape: &SemTraceShape,
+        fuel_envelope: Option<u64>,
+    ) -> Result<HiddenCoprocessors<'a>, SemVmError> {
+        self.refuse_twist(shape, "the fixed-point recursion")?;
+        self.hidden_coprocessors_all(plan, stmt, shape, fuel_envelope)
+    }
+
+    fn hidden_coprocessors_all<'a>(
         &'a self,
         plan: &'a ZkPlan,
         stmt: &SemVmStatement,
@@ -5716,6 +6064,7 @@ impl SemVmProgram {
             aligned: aligned_co,
             wiring,
             channels: channel_cos,
+            twists: self.twist_cos(layout, shape)?,
         })
     }
 
@@ -5741,7 +6090,7 @@ impl SemVmProgram {
         let plan = verify_traced("layout", || self.build_zk_systems_and_layout(shape, oblivious))?;
         let layout = &plan.layout;
 
-        let cos = verify_traced("coprocessors", || self.hidden_coprocessors(&plan, stmt, shape, fuel_envelope))?;
+        let cos = verify_traced("coprocessors", || self.hidden_coprocessors_all(&plan, stmt, shape, fuel_envelope))?;
         let shapes = cos.mask_shapes(layout, proof)?;
         let mut t = BinTranscript::new(schedule.protocol);
         let mut stmt_bytes = self.statement_bytes(stmt, shape);
@@ -5774,6 +6123,9 @@ impl SemVmProgram {
             }};
         }
         visit_hidden!(cos, proof, verify);
+        for (co, message) in cos.twists.iter().zip(&proof.twists) {
+            verify!(0, co, message, "twist");
+        }
         verify_traced("opening", || sv.finish_uniform_encoded(opening, opening_plan.wire, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
@@ -5789,6 +6141,7 @@ impl SemVmProgram {
     ) -> Result<(SemVmDeferredAdvice, Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
+        self.refuse_twist(shape, "the deferred transparent verifier")?;
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
@@ -5816,6 +6169,7 @@ impl SemVmProgram {
             companions.len(),
             usize::from(aligned_co.is_some()),
             channel_cos.len(),
+            0,
         ])?;
 
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
@@ -5918,6 +6272,7 @@ impl SemVmProgram {
     ) -> Result<([u64; 4], Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
+        self.refuse_twist(shape, "the deferred transparent verifier")?;
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let entry = self.entry_system(false);
@@ -5948,6 +6303,7 @@ impl SemVmProgram {
             companions.len(),
             usize::from(aligned_co.is_some()),
             channel_cos.len(),
+            0,
         ])?;
 
         if perm_co.is_some() != advice.perm.is_some() {
@@ -6553,6 +6909,13 @@ thread_local! {
     /// A test's lie in the native executor: every table read of row `.0` has word `.1` of its
     /// values XORed with `.2`.
     pub(crate) static TABLE_LIE: core::cell::Cell<Option<(usize, usize, u64)>> = const { core::cell::Cell::new(None) };
+    /// A test's lie in the native executor: the enabled read number `.2` (from 0) of Twist port
+    /// `.1` of region `.0` returns its word XORed with `.3`, and the run goes on from there (a
+    /// table whose rows all hold and whose port is not a memory).
+    pub(crate) static TWIST_LIE: core::cell::Cell<Option<(usize, usize, usize, u64)>> = const { core::cell::Cell::new(None) };
+    /// A test switches off the prover's replay of the Twist ports in table order, to hand the
+    /// verifier a table the replay would stop.
+    pub(crate) static TWIST_REPLAY_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn skip_check(name: &str) -> bool {
@@ -6975,13 +7338,15 @@ pub struct SemTransparentInner {
     pub wiring: WiringProof,
     /// Optional zero-column linear capability multiset channels ([`ChannelCo`]).
     pub channels: Vec<ChannelProof>,
+    /// The Twist ports of the active regions, in order of region then port id ([`TwistLaneCo`]).
+    pub twists: Vec<TwistLaneProof>,
 }
 
 impl SemTransparentInner {
     /// The proofs carried per coprocessor family, in the order the coprocessors run (the wiring,
     /// always one, left out).
-    fn components(&self) -> [usize; 12] {
-        let Self { regions, fields, arena_link, keccak, hash_link, intmul, exec_links, adjacent, perm, companions, aligned, wiring: _, channels } = self;
+    fn components(&self) -> [usize; 13] {
+        let Self { regions, fields, arena_link, keccak, hash_link, intmul, exec_links, adjacent, perm, companions, aligned, wiring: _, channels, twists } = self;
         [
             regions.num_regions(),
             fields.len(),
@@ -6995,13 +7360,14 @@ impl SemTransparentInner {
             companions.len(),
             usize::from(aligned.is_some()),
             channels.len(),
+            twists.len(),
         ]
     }
 
     /// The proof carries exactly the coprocessors `expected` that the program and the trace shape
     /// name, in the order of [`Self::components`]: every transparent verifier asks this before it
     /// pairs coprocessors with proofs, since a pairing passes over a coprocessor without one.
-    fn check_components(&self, expected: [usize; 12]) -> Result<(), SemVmError> {
+    fn check_components(&self, expected: [usize; 13]) -> Result<(), SemVmError> {
         if self.components() != expected {
             return Err(SemVmError::Rejected {
                 coprocessor: "shape".into(),
@@ -7076,9 +7442,17 @@ impl SemTransparentInner {
         }
         write_opt_blob(out, self.aligned.as_ref().map(AlignedLinkProof::to_bytes));
         write_blob(out, &self.wiring.to_bytes());
-        if !self.channels.is_empty() {
+        // Two trailing sections, each absent when empty: the channels, then the Twist runs. With
+        // Twist runs and no channel, the channels' count is written as zero.
+        if !self.channels.is_empty() || !self.twists.is_empty() {
             out.extend_from_slice(&u32::try_from(self.channels.len()).expect("channel proofs fit u32").to_le_bytes());
             for c in &self.channels {
+                write_blob(out, &c.to_bytes());
+            }
+        }
+        if !self.twists.is_empty() {
+            out.extend_from_slice(&u32::try_from(self.twists.len()).expect("Twist proofs fit u32").to_le_bytes());
+            for c in &self.twists {
                 write_blob(out, &c.to_bytes());
             }
         }
@@ -7138,20 +7512,28 @@ impl SemTransparentInner {
         let aligned = decode_opt(alb, AlignedLinkProof::from_bytes)?;
         let (wb, mut rem) = read_blob(rest)?;
         let wiring = WiringProof::from_bytes(wb)?;
-        let channels = if rem.is_empty() {
-            Vec::new()
+        let (channels, twists) = if rem.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let n = count(&mut rem)?;
-            if n == 0 {
-                return None;
-            }
             let mut chs = Vec::with_capacity(n.min(64));
             for _ in 0..n {
                 let (cb, next) = read_blob(rem)?;
                 rem = next;
                 chs.push(ChannelProof::from_bytes(cb)?);
             }
-            chs
+            // A zero count of channels is written only before Twist runs.
+            let m = if rem.is_empty() { 0 } else { count(&mut rem)? };
+            if m == 0 && (n == 0 || !rem.is_empty()) {
+                return None;
+            }
+            let mut tws = Vec::with_capacity(m.min(64));
+            for _ in 0..m {
+                let (tb, next) = read_blob(rem)?;
+                rem = next;
+                tws.push(TwistLaneProof::from_bytes(tb)?);
+            }
+            (chs, tws)
         };
         Some((
             Self {
@@ -7168,6 +7550,7 @@ impl SemTransparentInner {
                 aligned,
                 wiring,
                 channels,
+                twists,
             },
             rem,
         ))
@@ -7274,6 +7657,9 @@ pub struct SemVmZkProof {
     pub wiring: HiddenProof<WiringProof>,
     /// Optional zero-column linear capability multiset channels ([`ChannelCo`], run hiding).
     pub channels: Vec<HiddenProof<ChannelProof>>,
+    /// The Twist ports of the active regions, in order of region then port id ([`TwistLaneCo`],
+    /// run hiding).
+    pub twists: Vec<HiddenProof<TwistLaneProof>>,
 }
 
 impl SemVmZkProof {
@@ -7303,6 +7689,7 @@ impl SemVmZkProof {
             + self.wiring.inner().byte_len()
             + self.wiring.added_bytes()
             + self.channels.iter().map(|c| c.inner().byte_len() + c.added_bytes()).sum::<usize>()
+            + self.twists.iter().map(|c| c.inner().byte_len() + c.added_bytes()).sum::<usize>()
     }
 
     /// Encode this hiding [`SemVmZkProof`] onto [`dsig_binfield::wire::Writer`] words.
@@ -7397,13 +7784,22 @@ impl SemVmZkProof {
         end("aligned", w.len());
         self.wiring.write_with(&mut w, &self.wiring.inner().to_bytes());
         end("wiring", w.len());
-        if !self.channels.is_empty() {
+        // Two trailing sections, each absent when empty: the channels, then the Twist runs. With
+        // Twist runs and no channel, the channels' count is written as zero.
+        if !self.channels.is_empty() || !self.twists.is_empty() {
             w.count(self.channels.len());
             for c in &self.channels {
                 c.write_with(&mut w, &c.inner().to_bytes());
             }
         }
         end("channels", w.len());
+        if !self.twists.is_empty() {
+            w.count(self.twists.len());
+            for c in &self.twists {
+                c.write_with(&mut w, &c.inner().to_bytes());
+            }
+        }
+        end("twists", w.len());
         w.finish()
     }
 
@@ -7474,18 +7870,24 @@ impl SemVmZkProof {
             _ => return None,
         };
         let wiring = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
-        let channels = if r.remaining() == 0 {
-            Vec::new()
+        let (channels, twists) = if r.remaining() == 0 {
+            (Vec::new(), Vec::new())
         } else {
             let n_ch = r.count_within(64, 1)?;
-            if n_ch == 0 {
-                return None;
-            }
             let mut chs = Vec::with_capacity(n_ch);
             for _ in 0..n_ch {
                 chs.push(HiddenProof::read_with(&mut r, ChannelProof::from_bytes)?);
             }
-            chs
+            // A zero count of channels is written only before Twist runs.
+            let n_tw = if r.remaining() == 0 { 0 } else { r.count_within(64, 1)? };
+            if n_tw == 0 && (n_ch == 0 || r.remaining() != 0) {
+                return None;
+            }
+            let mut tws = Vec::with_capacity(n_tw);
+            for _ in 0..n_tw {
+                tws.push(HiddenProof::read_with(&mut r, TwistLaneProof::from_bytes)?);
+            }
+            (chs, tws)
         };
         r.finish()?;
         Some(Self {
@@ -7502,6 +7904,7 @@ impl SemVmZkProof {
             aligned,
             wiring,
             channels,
+            twists,
         })
     }
 }
@@ -7598,6 +8001,10 @@ fn fresh_zk_seed(caller_entropy: [u8; 32]) -> Result<[u8; 32], SemVmError> {
 #[cfg(test)]
 #[path = "sem_vm_virtual_calls.rs"]
 mod virtual_calls;
+
+#[cfg(test)]
+#[path = "sem_vm_twist_tests.rs"]
+mod twist_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8675,6 +9082,7 @@ mod tests {
             region_records: Vec::new(),
             fixed_rows: Vec::new(),
             pending: Vec::new(),
+            twist_mem: BTreeMap::new(),
         };
         assert_eq!(st.read_cell(0).unwrap(), [11, 22]);
         assert_eq!(st.read_cell(1).unwrap(), [33, 44]);

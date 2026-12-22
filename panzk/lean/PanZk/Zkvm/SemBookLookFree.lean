@@ -109,6 +109,12 @@ private theorem stepOp_asLook (st : RSt) (op : SOp) (h : sopNoLook op = true) :
     simp [stepOp, opTread, pushVals, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
   case block c ins =>
     simp [stepOp, opBlock, List.filterMap, Effect.asLook, matList_effects]
+  case twistRd p cell c a =>
+    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+  case twistWr cell v =>
+    simp [stepOp, opTwistWr, List.filterMap, Effect.asLook, materialize_effects]
+  case reserve n =>
+    simp [stepOp]
 
 private theorem stepX_asLook (sb : Nat) (p : RSt × XSt) (op : SOp) (h : sopNoLook op = true) :
     (stepX sb p op).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook := by

@@ -28,7 +28,7 @@ set_option autoImplicit false
 theorem estepX_log (p : ESt × List Dsig.BinField.BinExt320) (op : SOp) : p.1.log <+: (estepX p op).1.log := by
   obtain ⟨es, xs⟩ := p
   cases op <;> simp only [estepX, estep, readOp, allocOp, hashReadOp, hashOp, hashAlOp, callOp, lookOp, peekOp,
-    treadOp, trapOp, blockOp, ESt.ask, ESt.push, ESt.pushAll] <;> (try split) <;> (try split) <;>
+    treadOp, trapOp, blockOp, twistRdOp, twistWrOp, ESt.ask, ESt.push, ESt.pushAll] <;> (try split) <;> (try split) <;>
     simp [List.prefix_append]
 
 theorem estepX_status (p : ESt × List Dsig.BinField.BinExt320) (op : SOp) (h : p.1.status ≠ 0#64) :
@@ -36,7 +36,7 @@ theorem estepX_status (p : ESt × List Dsig.BinField.BinExt320) (op : SOp) (h : 
   obtain ⟨es, xs⟩ := p
   have hr : ∀ c, es.runs c = false := fun c => by simp [ESt.runs, h]
   cases op <;> simp [estepX, estep, readOp, allocOp, hashReadOp, hashOp, hashAlOp, callOp, lookOp, peekOp,
-    treadOp, trapOp, blockOp, ESt.ask, ESt.push, ESt.pushAll, hr]
+    treadOp, trapOp, blockOp, twistRdOp, twistWrOp, ESt.ask, ESt.push, ESt.pushAll, hr]
 
 theorem foldl_log : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.BinExt320), p.1.log <+: (ops.foldl estepX p).1.log
   | [], _ => List.prefix_refl _

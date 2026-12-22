@@ -41,6 +41,12 @@ root = "ZkvmEmit"
 name = "panzk-semstate-emit"
 root = "SemStateEmit"
 
+# The sem_vm books with memory ports (twist_vm.sembook, twist_vm_mux.sembook; PanZk.Zkvm.SemVmTwistBooks),
+# loaded by panzk-zkvm's tests/sem_vm_twist_ports.rs: `lake exe semvm-twist-emit <panzk-zkvm/artifacts/sem_vm>`.
+[[lean_exe]]
+name = "semvm-twist-emit"
+root = "SemVmTwistEmit"
+
 [[lean_exe]]
 name = "panzk-xorand-emit"
 root = "XorAndEmit"

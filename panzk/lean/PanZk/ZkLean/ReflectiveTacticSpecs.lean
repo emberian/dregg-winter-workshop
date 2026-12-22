@@ -171,6 +171,13 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
     · exact LogExtends.refl es
   | block c ins =>
     exact ⟨[(.block c.val ((List.range c.val.inputWords).map fun i => (ins.map es.v).getD i 0#64), es.reply)], rfl⟩
+  | twistRd p cell c a =>
+    simp only [estep, twistRdOp]; split
+    · exact ⟨[(.twistRd p cell (es.v a), es.reply)], rfl⟩
+    · exact LogExtends.refl es
+  | twistWr cell v =>
+    exact ⟨[(.twistWr cell (es.v v), es.reply)], rfl⟩
+  | reserve _ => exact LogExtends.refl es
   | extLin _ _ | extMul _ _ | extFromWords _ | extToWords _ =>
     simp [SOp.noField] at h
 

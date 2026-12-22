@@ -383,6 +383,13 @@ theorem estep_vals_len_and_extends (es : ESt) (op : SOp) (h : op.noField = true)
     split <;> exact ⟨by simp [ESt.pushAll, ESt.ask], ⟨_, rfl⟩⟩
   | block c ins =>
     exact ⟨by simp [estep, blockOp, ESt.pushAll, ESt.ask, SOp.outs], ⟨_, rfl⟩⟩
+  | twistRd p cell c a =>
+    simp only [estep, twistRdOp, SOp.outs]
+    split <;> exact ⟨by simp [ESt.push, ESt.pushAll, ESt.ask], ⟨[_], rfl⟩⟩
+  | twistWr cell v =>
+    exact ⟨by simp [estep, twistWrOp, ESt.ask, SOp.outs], ⟨[], by simp [estep, twistWrOp, ESt.ask]⟩⟩
+  | reserve n =>
+    exact ⟨by simp [estep, SOp.outs], ⟨[], by simp [estep]⟩⟩
   | extLin _ _ => simp [SOp.noField] at h
   | extMul _ _ => simp [SOp.noField] at h
   | extFromWords _ => simp [SOp.noField] at h
@@ -403,7 +410,7 @@ theorem estep_status_zero (es : ESt) (op : SOp) (h : (estep es op).status = 0#64
   · have hruns : ∀ c, es.runs c = false := by
       intro c; simp [ESt.runs, hs]
     cases op <;> simp [estep, trapOp, readOp, allocOp, hashReadOp, hashOp, hashAlOp,
-      callOp, lookOp, peekOp, treadOp, blockOp, ESt.push, ESt.pushAll, ESt.ask, hruns] at h <;>
+      callOp, lookOp, peekOp, treadOp, blockOp, twistRdOp, twistWrOp, ESt.push, ESt.pushAll, ESt.ask, hruns] at h <;>
       exact h
 
 theorem evalSOps_status_zero : ∀ (ops : List SOp) (es : ESt),
@@ -730,6 +737,44 @@ def callNextW (callee a0 a1 : W .u64) (carry : List (W .u64) := []) : SemM (W .u
 def callRow0W (src : Nat) (a0 a1 : W .u64) (carry : List (W .u64) := []) : SemM (W .u64) := fun g => do
   let r ← CertSP.emitOp (.callRow0 g.id src a0.id a1.id (carry.map W.id)) rfl
   return ⟨r⟩
+
+/-- The read of the memory access at `cell` of port `p` (`SOp.twistRd`), enabled by the guard: the
+word read at `addr` (its low `p.logK` bits), `0` when the guard is off. The cell comes from the
+region's layout (`SemVmTwistBooks.TwistLayout.cell`); every read is followed by `twistWrW` of the
+same cell before the region's next memory access. -/
+def twistRdW (p : TwistPort) (cell : Nat) (addr : W .u64) : SemM (W .u64) := fun g => do
+  let r ← CertSP.emitOp (.twistRd p cell g.id addr.id) rfl
+  return ⟨r⟩
+
+/-- The write of the access at `cell` (`SOp.twistWr`): if its read ran, the word read becomes `v`. -/
+def twistWrW (cell : Nat) (v : W .u64) : SemM Unit := fun _ => do
+  let _ ← CertSP.emitOp (.twistWr cell v.id) rfl
+  return ()
+
+/-- A read of port `p` at `addr`: the access writes back what it read. -/
+def twistReadW (p : TwistPort) (cell : Nat) (addr : W .u64) : SemM (W .u64) := do
+  let rv ← twistRdW p cell addr
+  twistWrW cell rv
+  pure rv
+
+/-- A write of `v` to port `p` at `addr`. -/
+def twistWriteW (p : TwistPort) (cell : Nat) (addr v : W .u64) : SemM Unit := do
+  let _ ← twistRdW p cell addr
+  twistWrW cell v
+
+/-- A read-modify-write of port `p` at `addr` in one access: `f` computes the new word from the
+old one, and must make no memory access of its own. Returns `(old, new)`. -/
+def twistRmwW (p : TwistPort) (cell : Nat) (addr : W .u64) (f : W .u64 → SemM (W .u64)) :
+    SemM (W .u64 × W .u64) := do
+  let old ← twistRdW p cell addr
+  let new ← f old
+  twistWrW cell new
+  pure (old, new)
+
+/-- Set `n` words of the lane aside (`SOp.reserve`): the region's memory-access cells. -/
+def reserveW (n : Nat) : SemM Unit := fun _ => do
+  let _ ← CertSP.emitOp (.reserve n) rfl
+  return ()
 
 /-- Guarded positional read of public table `tbl` (`SOp.tread`), returning `n` words. -/
 def treadW (key : W .u64) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) :
@@ -1784,6 +1829,64 @@ theorem wp_consAllocW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : N
       simp only [ESt.push, ESt.pushAll, ESt.v, List.getD_eq_getElem?_getD]
       rw [List.getElem?_append_right (by omega), show n - es.vals.length = 0 by omega]; rfl
     exact ⟨by change es'.log = es.log; rw [hes'F]; rfl, hv⟩⟩
+
+/-- The read of a memory access (`twistRdW`): a fresh value. When the guard holds, the log gains
+the read with its reply, whose word the value is; when it does not, the value is `0`. What the
+reply is comes from the region's table: `SemVmTwist.twist_table_evalSrc`. -/
+theorem wp_twistRdW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
+    {p : TwistPort} {cell : Nat} {addr : W .u64} (ha : addr.id < n) :
+    SemWP V g gVal n es (twistRdW p cell addr) (fun out n' es' =>
+      n < n' ∧ out.id < n' ∧
+      (gVal = true →
+        es'.log = es.log ++ [(.twistRd p cell (V addr.id), es.reply)] ∧
+        V out.id = es.reply.getD 0 0#64) ∧
+      (gVal = false → es'.log = es.log ∧ V out.id = 0#64)) := ⟨by
+  intro hlen hg hgVal hAg hSt
+  dsimp only [runSem, twistRdW] at hAg hSt ⊢
+  let es' := estep es (.twistRd p cell g.id addr.id)
+  change Agree V es' at hAg
+  change es'.status = 0#64 at hSt
+  have hext : es.Extends es' := (estep_vals_len_and_extends es (.twistRd p cell g.id addr.id) rfl).2
+  have hSt₀ : es.status = 0#64 := estep_status_zero es (.twistRd p cell g.id addr.id) hSt
+  have hvg := agree_lookup hext hAg (hlen ▸ hg)
+  have hva := agree_lookup hext hAg (hlen ▸ ha)
+  have hruns : es.runs (es.v g.id) = gVal := by
+    unfold ESt.runs; simp only [hSt₀, decide_true, Bool.true_and, hvg, hgVal]
+  have hlen' : es'.vals.length = n + 1 := by
+    rw [(estep_vals_len_and_extends es (.twistRd p cell g.id addr.id) rfl).1, hlen]; rfl
+  refine ⟨by show n < n + 1; omega, by show n < n + 1; omega, fun hgT => ?_, fun hgF => ?_⟩
+  · have hrT : es.runs (es.v g.id) = true := hruns.trans hgT
+    have hes' : es' = (es.ask (.twistRd p cell (V addr.id))).push (es.reply.getD 0 0#64) := by
+      simp only [es', estep, twistRdOp, hrT, ↓reduceIte, hva]
+    have hv : V n = es.reply.getD 0 0#64 := by
+      rw [hAg n (by omega), hes']
+      simp only [ESt.push, ESt.pushAll, ESt.ask, ESt.v, List.getD_eq_getElem?_getD]
+      rw [List.getElem?_append_right (by omega), show n - es.vals.length = 0 by omega]; rfl
+    exact ⟨by change es'.log = _; rw [hes']; rfl, hv⟩
+  · have hrF : es.runs (es.v g.id) = false := hruns.trans hgF
+    have hes'F : es' = es.push 0#64 := by
+      simp only [es', estep, twistRdOp, hrF, Bool.false_eq_true, ↓reduceIte]
+    have hv : V n = 0#64 := by
+      rw [hAg n (by omega), hes'F]
+      simp only [ESt.push, ESt.pushAll, ESt.v, List.getD_eq_getElem?_getD]
+      rw [List.getElem?_append_right (by omega), show n - es.vals.length = 0 by omega]; rfl
+    exact ⟨by change es'.log = es.log; rw [hes'F]; rfl, hv⟩⟩
+
+/-- The write of a memory access (`twistWrW`): no value; the log gains the write of `v` at `cell`,
+whatever the guard and the status. -/
+theorem wp_twistWrW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
+    {cell : Nat} {v : W .u64} (hv : v.id < n) :
+    SemWP V g gVal n es (twistWrW cell v) (fun _ n' es' =>
+      n' = n ∧ es'.log = es.log ++ [(.twistWr cell (V v.id), es.reply)]) := ⟨by
+  intro hlen _ _ hAg _
+  dsimp only [runSem, twistWrW] at hAg ⊢
+  let es' := estep es (.twistWr cell v.id)
+  change Agree V es' at hAg
+  have hext : es.Extends es' := (estep_vals_len_and_extends es (.twistWr cell v.id) rfl).2
+  have hvv := agree_lookup hext hAg (hlen ▸ hv)
+  have hes' : es' = es.ask (.twistWr cell (V v.id)) := by
+    simp only [es', estep, twistWrOp, hvv]
+  exact ⟨rfl, by change es'.log = _; rw [hes']; rfl⟩⟩
 
 /-- Guarded 4-word hash record read WP rule (`hashReadW`). -/
 theorem wp_hashReadW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}

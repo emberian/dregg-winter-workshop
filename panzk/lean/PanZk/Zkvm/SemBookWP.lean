@@ -139,6 +139,15 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
     · exact ⟨[], hnil es.log⟩
   | block c ins =>
     exact ⟨[(.block c.val ((List.range c.val.inputWords).map fun i => (ins.map es.v).getD i 0#64), es.reply)], rfl⟩
+  | twistRd p cell c a =>
+    simp only [estep, twistRdOp]
+    split
+    · exact ⟨[(.twistRd p cell (es.v a), es.reply)], rfl⟩
+    · exact ⟨[], hnil es.log⟩
+  | twistWr cell v =>
+    exact ⟨[(.twistWr cell (es.v v), es.reply)], rfl⟩
+  | reserve n =>
+    exact ⟨[], hnil es.log⟩
   | extLin _ _ => simp [SOp.noField] at h
   | extMul _ _ => simp [SOp.noField] at h
   | extFromWords _ => simp [SOp.noField] at h
@@ -2342,6 +2351,9 @@ def _root_.PanZk.Zkvm.SemVmRegionsEmit.SOp.litCode : SOp → List Nat
   | .extFromWords ws => [28] ++ natsLitCode ws
   | .extToWords a => [29, a]
   | .block _ ins => [30] ++ natsLitCode ins
+  | .twistRd p cell c a => [31, p.id] ++ natsLitCode p.digits ++ [cell, c, a]
+  | .twistWr cell v => [32, cell, v]
+  | .reserve n => [33, n]
 
 /-- Numbers below `2 ^ 64` packed into one: the first is the lowest 64-bit limb, and a `1` above
 the last marks the end. `0` when some number does not fit. -/

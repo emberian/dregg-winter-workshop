@@ -137,6 +137,10 @@ import PanZk.Zkvm.SemVmFuelDescent
 import PanZk.Zkvm.ExecLookup
 import PanZk.Zkvm.SemVmRefine
 import PanZk.Zkvm.SemVmRefineCanaries
+import PanZk.Zkvm.SemVmTwist
+import PanZk.Zkvm.SemVmTwistBooks
+import PanZk.Zkvm.SemVmTwistCanaries
+import PanZk.Zkvm.SemVmTwistProtocol
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.PortChecks
 import PanZk.Zkvm.SemVmTranscript
