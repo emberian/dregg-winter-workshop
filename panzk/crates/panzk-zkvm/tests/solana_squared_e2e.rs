@@ -28,9 +28,11 @@ use panzk_zkvm::solana_squared::batch::{
     Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix,
 };
 use panzk_zkvm::solana_squared::evidence::{
-    BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, Verifier, VkDesc, World, cell_commitment,
+    BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, StepChain, StepProof, Verifier, VkDesc, World,
+    cell_commitment,
     deposit_data, exit_data, handover_tx, message, SolanaProof, tx_digest,
 };
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, Ledger as StepLedger, Moves, Root, StepError, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::operator::{Bond, Certificate, Fault, Lease, Step, certified, follow, judge};
 use panzk_zkvm::solana_squared::*;
 use panzk_zkvm::vk_refine::{CanonProg, CircuitDesc, compile_vk};
@@ -444,6 +446,11 @@ impl L1 {
 
     /// The vault of an instance in state `genesis`, its operator bonded.
     fn open(genesis: &Digest) -> Self {
+        Self::open_with(genesis, [0; 32])
+    }
+
+    /// The same, settling only on proofs of execution under the key with the digest `execution`, if any.
+    fn open_with(genesis: &Digest, execution: [u8; 32]) -> Self {
         let mut svm = LiteSVM::new();
         let so = std::env::var_os("DSIG_SOLANA_SBF_SO")
             .map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
@@ -465,7 +472,7 @@ impl L1 {
         let roster = roster_of(&vault, 0, &committee, 1);
         let mut l = L1 { svm, payer, operator, vault, committee, roster };
         let numbers = [LEASE_SLOTS, 50, BOND].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &[wire::TIER]].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         l.bond().unwrap();
@@ -478,9 +485,13 @@ impl L1 {
 
     /// One transaction of `instructions`, paid by the payer, or by the operator.
     fn send(&mut self, instructions: &[L1Instruction], operator: bool) -> TransactionResult {
+        self.send_in(instructions, operator, 400_000)
+    }
+
+    fn send_in(&mut self, instructions: &[L1Instruction], operator: bool, units: u32) -> TransactionResult {
         self.svm.expire_blockhash();
         let by = if operator { &self.operator } else { &self.payer };
-        let config = v1::TransactionConfig::empty().with_compute_unit_limit(400_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(units).with_loaded_accounts_data_size_limit(64 << 20);
         let m = v1::Message::try_compile_with_config(&by.pubkey(), instructions, self.svm.latest_blockhash(), config).unwrap();
         let tx = VersionedTransaction::try_new(VersionedMessage::V1(m), &[by]).unwrap();
         self.svm.send_transaction(tx)
@@ -563,12 +574,17 @@ impl L1 {
     }
 
     fn settle(&mut self, h: &Header, cert: &Certificate, operator: bool) -> TransactionResult {
+        self.settle_with(h, cert, operator, &[])
+    }
+
+    fn settle_with(&mut self, h: &Header, cert: &Certificate, operator: bool, proof: &[Pubkey]) -> TransactionResult {
         let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
         let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
         let batch = self.record(l1::BATCH_SEED, h.seq);
-        let accounts =
+        let mut accounts =
             vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
+        accounts.extend(proof.iter().map(|k| ro(*k)));
         let sigs = Self::signed(cert, &cert_message(&h.digest(&H)));
         self.send(&[sigs, self.ix(accounts, data)], operator)
     }
@@ -610,7 +626,9 @@ impl L1 {
 
 /// The program's own error, which is the last instruction's.
 fn error_of(r: TransactionResult) -> String {
-    format!("{:?}", r.expect_err("refused").err)
+    let e = r.expect_err("refused");
+    println!("refused after {:?}", e.meta.logs.last());
+    format!("{:?}", e.err)
 }
 
 /// No signature, or no quorum of them, allows it.
@@ -1251,4 +1269,288 @@ fn nothing_is_done_twice() {
     let m = message(&other.chains[&foreign_chain], 0, &addr(&u.alice), &[transfer(addr(&u.alice), true, addr(&u.bob), 1)]);
     let signature = u.alice.sign(&m).to_bytes();
     assert_eq!(refused(p.transaction(m, vec![signature], Vec::new(), [0; 32])), Refused::Evidence);
+}
+
+// --- A child as one proof ---
+
+/// A ledger of two accounts under keys, `a` and `b`, and the instance it is.
+struct Child {
+    chain: StepChain,
+    ledger: StepLedger,
+    keys: [Keys; 2],
+    salt: u64,
+}
+
+fn root_of(address: &Address) -> Root {
+    step::narrow(&solana_key(address)).unwrap()
+}
+
+/// Addresses in the child.
+const A: Address = [0xA1; 32];
+const B: Address = [0xB2; 32];
+
+fn step_child() -> Child {
+    let keys = [21, 22].map(|n| Keys::new([n; 32]));
+    let accounts = [A, B].iter().zip(&keys).map(|(k, v)| (root_of(k), step::account(&v.vk(), &[1, 0, 0, 0]))).collect();
+    Child { chain: StepChain { id: solana_key(&CHILD), profile: E80 }, ledger: StepLedger::genesis(accounts, &[]).unwrap(), keys, salt: 0 }
+}
+
+impl Child {
+    fn batch(&self) -> Batch {
+        Batch::new(self.chain.instance(), &self.ledger)
+    }
+
+    /// A transaction in which each named account (`0` is `a`) takes its lamports, all signed.
+    fn transaction(&mut self, b: &Batch, moves: &[(usize, i64)], exits: Vec<(Root, u64)>) -> Transaction {
+        self.salt += 1;
+        let salt = [self.salt, 7, 0, 0];
+        let key = |i: usize| root_of(&[A, B][i]);
+        let tx = tx_of(&salt, moves.iter().map(|m| key(m.0)));
+        let com = [self.salt, 1, 0, 0];
+        let leg = |&(i, n): &(usize, i64)| {
+            let (key, moves) = (key(i), Moves::lamports(n));
+            let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
+            let s = self.keys[i].sign(nonce, &b.leg_digest(&tx, &key, &com, &moves).unwrap()).unwrap();
+            StepLeg { key, commitment: com, moves, auth: Auth::Signed(s) }
+        };
+        Transaction { salt, legs: moves.iter().map(leg).collect(), exits, ..Transaction::default() }
+    }
+
+    /// Take in 500,000 for `a`, make `n` transfers of 1,000 to `b`, and pay 120,000 to `to` above.
+    fn busy(&mut self, n: usize, to: Address) -> (BatchZk, std::time::Duration) {
+        let mut b = self.batch();
+        b.deposit(root_of(&A), 500_000).unwrap();
+        for _ in 0..n {
+            let t = self.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]);
+            b.transaction(&t).unwrap();
+        }
+        let t = self.transaction(&b, &[(0, -120_000)], vec![(root_of(&to), 120_000)]);
+        b.transaction(&t).unwrap();
+        let t = Instant::now();
+        let (z, after) = b.prove(E80, [6; 32]).unwrap();
+        self.ledger = after;
+        (z, t.elapsed())
+    }
+}
+
+/// The parent, with 10,000,000 lamports of alice and an account CHILD of the child's instance.
+fn with_step_child(c: &Child) -> (World, Node) {
+    let (mut w, chain, _) = world(&[0x11; 32], Vec::new());
+    let vk = VkDesc::Step(w.add_step(c.chain)).digest();
+    let (mut n, u) = (parent_node(&w, chain), users());
+    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000_000, to: solana_key(&addr(&u.alice)) }]);
+    p.act(Action::Deposit).unwrap();
+    p.act(Action::Register(vk)).unwrap();
+    p.act(Action::Create { key: solana_key(&CHILD), vk, floor: None, commitment: c.ledger.commitment(), admission: None }).unwrap();
+    p.finish();
+    (w, n)
+}
+
+fn step_leg(c: &Child, m: &[u8], batch: BatchZk, after: Digest, delta: i64) -> Vec<Leg<Proof>> {
+    let proof = Proof::Step(Box::new(StepProof { chain: c.chain.digest(), message: m.to_vec(), batch }));
+    vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
+}
+
+/// A child's batch of many transactions settles in its parent as one proof: the parent holds none of its
+/// actions. Eight times the child's transactions leave the parent's check about what it was.
+#[test]
+fn a_child_settles_as_one_proof() {
+    let (u, mut cost) = (users(), Vec::new());
+    let (alice, bob) = (addr(&u.alice), addr(&u.bob));
+    for n in [1, 8] {
+        let mut c = step_child();
+        let (w, mut parent) = with_step_child(&c);
+        let (before, (z, proving)) = (c.ledger.commitment(), c.busy(n, bob));
+        let after = c.ledger.commitment();
+        assert_eq!((z.acts, z.claims.len()), (n as u64 + 2, 0));
+        let asked = [into_child(alice, 500_000, A), transfer(CHILD, false, bob, 120_000)];
+        let mut p = parent.propose(&w, Vec::new());
+        let mut run = |z: BatchZk, after, delta| send_with(&mut p, &u.alice, &asked, |_, m| step_leg(&c, m, z, after, delta));
+        let with = |f: &dyn Fn(&mut BatchZk)| {
+            let mut z = z.clone();
+            f(&mut z);
+            z
+        };
+        if n == 1 {
+            // Another state after, in the leg or in the proof's statement too.
+            let mut forged = after;
+            forged[0] ^= 1;
+            assert_eq!(refused(run(z.clone(), forged, 380_000)), Refused::Leg);
+            assert_eq!(refused(run(with(&|z| z.post[0] ^= 1), forged, 380_000)), Refused::Leg);
+            // More into the child's port than the message pays it, and a batch that left something unchecked.
+            assert!(matches!(run(z.clone(), after, 380_001), Err(BatchError::Message(m)) if m.starts_with("the legs do not move")));
+            assert_eq!(refused(run(with(&|z| z.claims.push(vec![[1; 4]])), after, 380_000)), Refused::Leg);
+        }
+        run(z.clone(), after, 380_000).unwrap();
+        if n == 1 {
+            assert_eq!(refused(run(z.clone(), after, 380_000)), Refused::Done);
+        }
+        let batch = p.finish();
+        assert_eq!((port(&parent, &CHILD), balance(&parent, &bob)), (380_000, 120_000));
+        assert_eq!(parent.state.accounts.get(&solana_key(&CHILD)).unwrap().unwrap().as_vk().unwrap().commitment, after);
+        // A receiver of the parent's batch.
+        receive(&w, &w.chains[&parent.chain], &batch, &batch.pre.commitment()).unwrap();
+        let exits = [Exit { recipient: bob, amount: 120_000 }];
+        let deposits = [Deposit { asset: NATIVE, amount: 500_000, to: solana_key(&A) }];
+        let took = (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                c.chain.verify(&before, &after, &deposits, &exits, &z).unwrap();
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
+        println!("child of {} actions: proved in {proving:?}, {} bytes, checked by its parent in {took:?}", z.acts, z.proof.byte_len());
+        cost.push(z.proof.byte_len());
+    }
+    assert!(cost[1] < 2 * cost[0], "{cost:?}");
+}
+
+/// The parent's port is what a child can take, whatever ledger it proves things about.
+#[test]
+fn a_proved_child_takes_no_more_than_its_port() {
+    let u = users();
+    let bob = addr(&u.bob);
+    let mut c = step_child();
+    // The child's own operator starts it from a ledger that claims a million nobody put in.
+    let mut b = c.batch();
+    b.deposit(root_of(&A), 1_000_000).unwrap();
+    c.ledger = b.ledger().clone();
+    let (w, mut parent) = with_step_child(&c);
+    let pay = |c: &mut Child, n: u64| {
+        let mut b = c.batch();
+        let t = c.transaction(&b, &[(0, -(n as i64))], vec![(root_of(&bob), n)]);
+        b.transaction(&t).unwrap();
+        b.prove(E80, [8; 32]).unwrap()
+    };
+    let mut p = parent.propose(&w, Vec::new());
+    let mut claim = |c: &mut Child, n: u64| {
+        let (z, after) = pay(c, n);
+        send_with(&mut p, &u.alice, &[transfer(CHILD, false, bob, n)], |_, m| step_leg(c, m, z, after.commitment(), -(n as i64)))
+    };
+    assert_eq!(refused(claim(&mut c, 1_000)), Refused::Port, "the proof is good and the port is empty");
+    p.finish();
+    assert_eq!(balance(&parent, &bob), 0);
+    // From a ledger as its parent knows it, the program does not run a payment its vault does not hold.
+    let mut c = step_child();
+    let mut b = c.batch();
+    let t = c.transaction(&b, &[(0, -1_000)], vec![(root_of(&bob), 1_000)]);
+    assert!(matches!(b.transaction(&t), Err(StepError::Shape(_) | StepError::Refused)));
+}
+
+// --- Execution on L1 ---
+
+/// Names of the on-chain verifier's accounts and instructions.
+mod wire {
+    pub use dsig_solana_wire::wire::*;
+    /// The tier these tests prove at.
+    pub const TIER: u8 = dsig_solana_wire::pcs::TIER_EVERYDAY80;
+}
+
+/// A circuit whose first four words are free, and a witness with `words` there. It stands where a circuit
+/// that checks a batch's execution would: this vault's rule is about its key and its public words.
+fn stand_in(words: [u64; 4]) -> (Vec<u8>, Vec<u64>) {
+    use dsig_solana_wire::prover::{LeanWprgBuilder, encode_vk_payload};
+    use dsig_solana_wire::wprg::LeanShiftOp::Id;
+    let mut b = LeanWprgBuilder::new(4);
+    let mut w = words.to_vec();
+    for r in 4..260 {
+        let out = b.alloc_word();
+        assert_eq!(out, r);
+        w.push((!w[r - 1] & w[r - 2]) ^ w[r - 4]);
+        b.push_row(u64::MAX, vec![(r - 1, Id)], 0, vec![(r - 2, Id)], 0, vec![(r - 4, Id), (r, Id)]);
+    }
+    b.output_words = 4;
+    (encode_vk_payload(&b.encode(), &[], &[]).0, w)
+}
+
+impl L1 {
+    fn pda(&self, seed: &[u8], salt: u8) -> Pubkey {
+        Pubkey::find_program_address(&[seed, self.payer.pubkey().as_ref(), &[salt; 32]], &PROGRAM).0
+    }
+
+    fn payer_ix(&mut self, accounts: Vec<AccountMeta>, data: Vec<u8>) {
+        let mut all = vec![AccountMeta::new(self.payer.pubkey(), true)];
+        all.extend(accounts);
+        self.send_in(&[self.ix(all, data)], false, 1_400_000).unwrap();
+    }
+
+    fn write(&mut self, op: u8, account: Pubkey, bytes: &[u8]) {
+        for (i, c) in bytes.chunks(3_000).enumerate() {
+            self.payer_ix(vec![rw(account)], [&[op][..], &(3_000 * i as u32).to_le_bytes(), c].concat());
+        }
+    }
+
+    fn upload_key(&mut self, vk: &[u8]) -> Pubkey {
+        let k = self.pda(wire::VK_SEED, 1);
+        let init = [&[wire::OP_INIT_VK][..], &[1; 32], &(vk.len() as u32).to_le_bytes()].concat();
+        self.payer_ix(vec![rw(k), ro(Pubkey::default())], init);
+        self.write(wire::OP_WRITE_VK, k, vk);
+        self.payer_ix(vec![rw(k)], vec![wire::OP_FREEZE_VK]);
+        k
+    }
+
+    /// Have the program verify a proof of the stand-in circuit on `words`.
+    fn verify_on_chain(&mut self, key: Pubkey, vk: &[u8], words: [u64; 4], salt: u8) -> Pubkey {
+        use dsig_solana_wire::{pcs::SolanaSecurityTier, prover::prove_solana_slab_batch_for_sbf};
+        let io: Vec<(u16, u64)> = (0..4).map(|i| (i as u16, words[i])).collect();
+        let p = prove_solana_slab_batch_for_sbf(vk, &[&stand_in(words).1], &[&io], SolanaSecurityTier::Everyday80, &[salt; 32]);
+        assert_eq!(p.statements_root, l1::execution_root(&H, &words));
+        let s = self.pda(wire::STAGE_SEED, salt);
+        let len = (p.proof_bytes.len() as u32).to_le_bytes();
+        let init = [&[wire::OP_INIT_STAGE][..], &[salt; 32], &p.statements_root, &1u16.to_le_bytes(), &[wire::TIER], &len].concat();
+        self.payer_ix(vec![ro(key), rw(s), ro(Pubkey::default())], init);
+        // The account grows by 10 KB a transaction.
+        let size = |l: &L1| l.svm.get_account(&s).unwrap().data.len();
+        let mut was = 0;
+        while size(self) != was {
+            was = size(self);
+            self.payer_ix(vec![rw(s)], [&[wire::OP_WRITE_STAGE][..], &u32::MAX.to_le_bytes()].concat());
+        }
+        self.write(wire::OP_WRITE_STAGE, s, &p.proof_bytes);
+        self.payer_ix(vec![ro(key), rw(s)], vec![wire::OP_FREEZE_STAGE]);
+        while self.svm.get_account(&s).unwrap().data[wire::STAGE_PHASE] != wire::PHASE_VERIFIED {
+            let crank = [&[wire::OP_VERIFY_CRANK, 255][..], &600_000u32.to_le_bytes()].concat();
+            let ix = self.ix(vec![ro(key), rw(s)], crank);
+            self.send_in(&[ix], false, 1_400_000).unwrap();
+        }
+        s
+    }
+}
+
+const DENIED: &str = "InstructionError(1, MissingRequiredSignature)";
+
+/// A vault that names an execution circuit settles on the committee's quorum and a proof under its key,
+/// verified by the program, of this very batch.
+#[test]
+fn a_vault_can_ask_for_a_proof_of_execution() {
+    let (w, chain, _) = world(&L1::vault_address().to_bytes(), Vec::new());
+    let mut n = parent_node(&w, chain);
+    let vk = stand_in([0; 4]).0;
+    let digest = dsig_solana_wire::keccak::sbf_vk_digest(&H, &vk);
+    let mut l = L1::open_with(&n.state.commitment(), digest);
+    let key = l.upload_key(&vk);
+    let (s, cert) = tick(&w, &mut n, &l);
+    let h = s.header;
+    let words = l1::execution_words(&H, &h, 0, &[0; 32]);
+    // The quorum alone; a proof of another state after; an account that is no proof.
+    assert!(error_of(l.settle(&h, &cert, true)).contains("InvalidInstructionData"));
+    let other = l1::execution_words(&H, &Header { post_state: [9; 50], ..h }, 0, &[0; 32]);
+    let wrong = l.verify_on_chain(key, &vk, other, 2);
+    assert_eq!(error_of(l.settle_with(&h, &cert, true, &[wrong])), DENIED);
+    assert_eq!(error_of(l.settle_with(&h, &cert, true, &[key])), DENIED);
+    let proof = l.verify_on_chain(key, &vk, words, 3);
+    // The proof without the quorum.
+    let two = l.certificate(&h, &[0, 1]);
+    assert!(denied(l.settle_with(&h, &two, true, &[proof])));
+    let done = l.settle_with(&h, &cert, true, &[proof]).unwrap();
+    println!("settled on L1 with a proof of execution: {} units", done.compute_units_consumed);
+    // It is of that step alone.
+    let (s, cert) = tick(&w, &mut n, &l);
+    assert!(denied(l.settle_with(&s.header, &cert, true, &[proof])));
+    // A vault that names no circuit takes no such account.
+    let (w, mut n, mut l) = plain();
+    let (s, cert) = tick(&w, &mut n, &l);
+    assert!(l.settle_with(&s.header, &cert, true, &[key]).is_err());
+    l.settle(&s.header, &cert, true).unwrap();
 }

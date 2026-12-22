@@ -13,6 +13,8 @@
 //!   whole batch of a child instance;
 //! * [`batch`]: a batch proved and received, its published data under a 144-byte ZODA header, and
 //!   what a light client checks;
+//! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
+//!   `solanaSquaredStepBook`;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
 //!   (`FractalSolanaSquared.lean`, sections 4 and 5).
 //!
@@ -24,6 +26,7 @@
 pub mod batch;
 pub mod evidence;
 pub mod operator;
+pub mod step;
 pub mod tree;
 
 use std::collections::BTreeMap;

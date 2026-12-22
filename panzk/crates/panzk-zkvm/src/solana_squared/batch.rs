@@ -3,9 +3,10 @@
 //!
 //! A [`BatchProof`] carries the part of the state its actions touch, the actions with their proofs, and
 //! the accounts they leave. [`receive`] runs the kernel on that part: the state's commitment before and
-//! after is all a receiver holds of the rest. The kernel itself is executed, not proved: there is no
-//! circuit for `apply`, so receiving a batch takes time in the number of its actions, and a child's
-//! batch is received inside its parent's.
+//! after is all a receiver holds of the rest. This kernel is executed, not proved, so receiving a batch
+//! takes time in the number of its actions, and a child's batch is received inside its parent's. A child
+//! whose accounts are all under keys can be an instance of [`step`](super::step) instead: its batch is one
+//! proof, and its parent runs none of it.
 //!
 //! **Published data** ([`published`]): every action without its proofs and signatures, every account
 //! the batch wrote, and the same of each child batch settled in it. The bytes, as a matrix of 64-bit

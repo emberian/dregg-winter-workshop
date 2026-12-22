@@ -22,7 +22,12 @@
 //! * an instance of SolanaSquared, by its configuration ([`Chain::digest`]). The commitment is its
 //!   state, a leg is a batch of it ([`InstanceProof`]), and the lamports the leg moves are the change
 //!   of the child's vault. The parent's message must pay the child's exits to the accounts they name,
-//!   and its deposits are the ones the child took in.
+//!   and its deposits are the ones the child took in. The parent runs the child's actions again;
+//! * an instance whose batches are one proof ([`StepChain::digest`], [`step`](super::step)). The leg is a
+//!   [`StepProof`], held to the same lamports, deposits and exits. The parent sees none of the child's
+//!   actions, and checks a proof whose size does not follow their number. It does not publish the
+//!   child's data either: whoever holds an account there needs the child's operator, or its own copy, to
+//!   learn the ledger's siblings.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +38,7 @@ use dsig_slab::SlabCircuitProof;
 
 use super::batch::{BatchProof, receive};
 use super::operator::signed_by;
+use super::step::{self, BatchZk, Root};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
 use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
@@ -156,6 +162,7 @@ pub enum VkDesc {
     Signer(Address),
     Program { prog: Digest, circuit: Digest, owner: Address },
     Instance(Digest),
+    Step(Digest),
 }
 
 impl VkDesc {
@@ -164,6 +171,7 @@ impl VkDesc {
             VkDesc::Signer(pk) => digest50(b"solana-squared.vk.signer/v1", &[pk]),
             VkDesc::Program { prog, circuit, owner } => digest50(b"solana-squared.vk.program/v1", &[prog, circuit, owner]),
             VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
+            VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
         }
     }
 
@@ -171,7 +179,7 @@ impl VkDesc {
     fn authority(&self) -> Option<&Address> {
         match self {
             VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
-            VkDesc::Instance(_) => None,
+            VkDesc::Instance(_) | VkDesc::Step(_) => None,
         }
     }
 }
@@ -194,6 +202,7 @@ pub enum Proof {
     Signed { desc: VkDesc, signature: [u8; 64] },
     Program(Box<ProgramProof>),
     Instance(Box<InstanceProof>),
+    Step(Box<StepProof>),
     /// `desc` is a circuit admitted for the floor. The statement's public words and its `.zolean`
     /// certificate, unless the receiver's registry has the circuit already.
     Floor { desc: VkDesc, admission: Option<(Vec<u64>, Vec<u8>)> },
@@ -229,6 +238,52 @@ pub struct InstanceProof {
     /// The parent's transaction.
     pub message: Vec<u8>,
     pub batch: BatchProof,
+}
+
+/// The configuration of an instance whose batches are one proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepChain {
+    /// The parent's account, or the L1 vault.
+    pub id: Digest,
+    pub profile: BinZkProfile,
+}
+
+impl StepChain {
+    /// Names the program too: an instance of another program is another instance.
+    pub fn digest(&self) -> Digest {
+        digest50(b"solana-squared.step-chain/v1", &[&self.id, step::step_book().book_digest(), &[self.profile.id()]])
+    }
+
+    /// The instance's name in what its accounts' owners sign.
+    pub fn instance(&self) -> Root {
+        step::instance_of(&self.id)
+    }
+
+    /// Check a batch that takes in `deposits` and pays `exits` and leaves nothing else to be checked.
+    pub fn verify(&self, before: &Digest, after: &Digest, deposits: &[Deposit], exits: &[Exit], b: &BatchZk) -> Result<(), String> {
+        let root = |d: &Digest| step::narrow(d).ok_or("a digest of more than 32 bytes");
+        let deposits = deposits
+            .iter()
+            .map(|d| if d.asset == NATIVE { Ok((root(&d.to)?, d.amount)) } else { Err("a deposit of tokens") })
+            .collect::<Result<Vec<_>, _>>()?;
+        let exits = exits.iter().map(|e| Ok((root(&solana_key(&e.recipient))?, e.amount))).collect::<Result<Vec<_>, &str>>()?;
+        if !b.claims.is_empty() {
+            return Err("the batch leaves claims".into());
+        }
+        if step::wide(&b.post) != *after {
+            return Err("the child's state after".into());
+        }
+        step::verify_batch_zk(&self.instance(), &root(before)?, &deposits, &exits, self.profile, b).map_err(|e| format!("the child's batch: {e:?}"))
+    }
+}
+
+/// A batch of a child instance as one proof.
+#[derive(Clone, Debug)]
+pub struct StepProof {
+    pub chain: Digest,
+    /// The parent's transaction.
+    pub message: Vec<u8>,
+    pub batch: BatchZk,
 }
 
 // --- Messages ---
@@ -631,6 +686,8 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 pub struct World {
     pub chains: BTreeMap<Digest, Chain>,
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
+    /// The instances whose batches are one proof.
+    pub steps: BTreeMap<Digest, StepChain>,
 }
 
 impl World {
@@ -638,6 +695,13 @@ impl World {
     pub fn add(&mut self, chain: Chain) -> Digest {
         let d = chain.digest();
         self.chains.insert(d, chain);
+        d
+    }
+
+    /// Know `chain`, whose batches are one proof, and return the digest it goes by.
+    pub fn add_step(&mut self, chain: StepChain) -> Digest {
+        let d = chain.digest();
+        self.steps.insert(d, chain);
         d
     }
 }
@@ -704,6 +768,25 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
+    fn check_step(&self, vk: &Digest, st: &LegStatement, p: &StepProof) -> Result<(), String> {
+        if VkDesc::Step(p.chain).digest() != *vk {
+            return Err("a batch of another instance".into());
+        }
+        if tx_digest(&p.message) != st.tx {
+            return Err("a batch settled in another transaction".into());
+        }
+        let child = self.world.steps.get(&p.chain).ok_or("an instance this receiver does not know")?;
+        let address: Address = st.key[..32].try_into().expect("32 bytes");
+        // The parent's own message is what the child took in and paid.
+        let (deposits, exits) = bridged_with(&p.message, &address)?;
+        let sum = |l: &mut dyn Iterator<Item = u64>| l.map(|n| n as i128).sum::<i128>();
+        let gained = sum(&mut deposits.iter().map(|d| d.amount)) - sum(&mut exits.iter().map(|e| e.amount));
+        if st.deltas.iter().any(|d| d.asset != NATIVE) || st.deltas.iter().map(|d| d.delta as i128).sum::<i128>() != gained {
+            return Err("the leg does not move what the child's vault gained".into());
+        }
+        child.verify(&st.before, &st.after, &deposits, &exits, &p.batch)
+    }
+
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
         let Some(Proof::Floor { desc: desc @ VkDesc::Program { prog, circuit, .. }, admission }) = p else {
             return Err("no proof of the floor".into());
@@ -741,6 +824,7 @@ impl Backend<Proof> for Verifier<'_> {
             }
             Proof::Program(p) => self.check_program(vk, st, p),
             Proof::Instance(p) => self.check_instance(vk, st, p),
+            Proof::Step(p) => self.check_step(vk, st, p),
             _ => Err("not a proof under the account's key".into()),
         })
     }

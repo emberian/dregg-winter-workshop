@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
-//! certificate, exits, and the operator's `$DREGG` bond. Layouts and signed bytes are
-//! [`crate::bridge_vault`]'s.
+//! certificate, and on a proof of their execution where the vault names a circuit, exits, and the
+//! operator's `$DREGG` bond. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use super::{BAD, STATE, create_pda_funded, credit, rd_u64};
-use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}};
+use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}, wire::*};
 use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer, invoke_signed},
@@ -147,6 +147,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_LEASE_SLOTS, lease);
     wr_u64(&mut v, V_UNBOND_WINDOW, window);
     wr_u64(&mut v, V_MIN_BOND, least);
+    v[V_EXECUTION..VAULT_LEN].copy_from_slice(&rest[24..]);
     Ok(())
 }
 
@@ -183,12 +184,34 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     Ok(())
 }
 
+/// `stage` holds a proof this program verified, under the key and at the tier the vault names, of the
+/// batch's execution. Whoever wrote it, it is not used up: its statement is of this one step of the vault.
+fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, stage: &AccountView) -> ProgramResult {
+    if !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
+        return Err(DENIED);
+    }
+    let s = stage.try_borrow()?;
+    let words = execution_words(&H, h, rd_u64(v, V_INBOX), &digest_at(v, V_INBOX_CHAIN));
+    if &s[..8] != STAGE_MAGIC
+        || s[STAGE_KIND] != STAGE_KIND_SLAB
+        || s[STAGE_PHASE] != PHASE_VERIFIED
+        || s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != v[V_EXECUTION..V_EXECUTION_TIER]
+        || s[STAGE_TIER] != v[V_EXECUTION_TIER]
+        || s[STAGE_BATCH_COUNT..STAGE_BATCH_COUNT + 2] != 1u16.to_le_bytes()
+        || s[STAGE_STATEMENTS_ROOT..STAGE_TIER] != execution_root(&H, &words)
+    {
+        return Err(DENIED);
+    }
+    Ok(())
+}
+
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
 /// record, the record of the last deposit taken (any account when the batch takes none),
-/// instructions sysvar, system program.
+/// instructions sysvar, system program; and the verified proof of the batch's execution when the vault
+/// names a circuit for it.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [prover, vault, batch, last, sysvar, system] = a else { return Err(BAD) };
+    let [prover, vault, batch, last, sysvar, system, proof @ ..] = a else { return Err(BAD) };
     if data.len() <= HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
@@ -207,6 +230,11 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let digest = h.digest(&H);
     certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
+    match (v[V_EXECUTION..V_EXECUTION_TIER] == [0; 32], proof) {
+        (true, []) => {}
+        (false, [stage]) => executed(id, &v, &h, stage)?,
+        _ => return Err(BAD),
+    }
     // The seat's lease.
     let now = Clock::get()?.slot;
     let seated = v[V_SEATED] == 1;
