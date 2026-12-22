@@ -5,7 +5,7 @@ import PanZk.Zkvm.SemBookLookFree
 # `PanZk.Zkvm.Rv64ImGptMmap` — `SemDsl` Ragged `RV64IM + GptCNode + Mmap` Regions, Static Lifter & Soundness
 
 Imports `PanZk.Zkvm.Rv64ImGptSpec` (`rv64Step`, `gptTranslate`, `gptTranslate_guard_skip_sound`,
-`gptTranslate_capability_no_ambient_authority`) and compiles the 9-region `rv64ImGptBook` (`SVB6`
+`gptTranslate_capability_no_ambient_authority`) and compiles the 10-region `rv64ImGptBook` (`SVB6`
 `rv64im_gpt_mmap.sembook`), proves `mmap_verified_proof_object_bus_sound`,
 `liftRv64BasicBlock_refines_steps`, whole-book `rv64ImGptBook` soundness, and negative `#tooth`
 circuit refuters.
@@ -1069,16 +1069,28 @@ def emitRv64ImGptSemBook (outPath : String) : IO Unit := do
 
 /-! ## 5. Mechanized Soundness Theorems, Static Lifter Refinement, & Circuit `#tooth` Refuters -/
 
+-- The DSL guarantees that no field slots are emitted. Erase the probe
+-- compilation from projections before evaluating the book or a concrete run.
+private def directSrc {α : SemTy} (id : Nat) (name : String) (cost carry : Nat)
+    (prog : SemM (W α)) : SemSrc :=
+  let out := (SemM.toSP prog).run { nvals := 2 + carry, nexts := 0, ops := [] }
+  { regionId := id, name, cost, ncarry := carry, ops := out.2.ops.reverse,
+    ret := out.1, slotBase := 0 }
+
+private theorem region_eq_direct {α : SemTy} (id : Nat) (name : String) (cost carry : Nat)
+    (prog : SemM (W α)) :
+    SemM.regionC id name cost carry prog = directSrc id name cost carry prog :=
+  (semRegionC_no_slots id name cost carry prog).1
+
 /-- Structural & row-0 anchor gate check for `rv64ImGptBook` from `R_0` (`rv64_boot_entry`) and
 `R_8` (`rv64_static_lifted_bb`). -/
 theorem rv64ImGptBook_anchors_ok :
     checkBookAnchors rv64ImGptBook 0 = true ∧
     checkBookAnchors rv64ImGptBook 8 = true := by
-  have ⟨hCh, hPk⟩ := PanZk.Zkvm.SemBookLookFree.chainedRegions_nil_of_noLook rv64ImGptBook
-    (by decide +kernel)
-  unfold checkBookAnchors
-  rw [hCh, hPk]
-  decide +kernel
+  simp only [rv64ImGptBook, rv64BootEntrySrc, rv64StepSrc, rv64AluBitImmSrc,
+    rv64AddSubBranchSrc, rv64MulDivSrc, rv64GptLoadStoreSrc, rv64PortalCallSrc,
+    rv64PortalAccelSrc, rv64StaticBbDemoSrc, rv64GptCodeHashSrc, SemM.region, region_eq_direct]
+  constructor <;> apply PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
 
 /-! ### Compositional `SemWP` Lemmas & Static Basic-Block Lifter Refinement (`liftRv64BasicBlock_refines_steps`) -/
 
@@ -1582,6 +1594,7 @@ theorem tooth_sem_divu_remainder_overflow_traps :
     let forgedOut := evalSrc rv64MulDivSrc instDivu 0#64 10#64 [] [[17#64, 5#64], [2#64, 7#64]]
     honestOut.status = 0#64 ∧ honestOut.ret = 3#64 ∧
     forgedOut.status = 2#64 := by
+  simp only [rv64MulDivSrc, SemM.region, region_eq_direct]
   decide +kernel
 
 /-- Concrete arena oracle replies representing `sampleGptSpace` at `gptRootPtr = 10`, leaf table
@@ -1632,6 +1645,111 @@ def mmapLoadBadGuardReplies : List Reply :=
   , [0x42#64, 20#64], [12#64, protRead ||| mapVerifiedData]
   , [1#64, 128#64], [8#64, 40#64] ]
 
+-- The source evaluator appends to a list and then looks up old wires by
+-- absolute index. Replaying the 919 instructions of the load/store region
+-- literally keeps all those list prefixes in the kernel's reduction cache.
+-- Keep the same ESt and a base-2^64 index of its wires alongside it.
+namespace WireCache
+
+private def pack : List (BitVec 64) → Nat
+  | [] => 0
+  | x :: xs => x.toNat + 2^64 * pack xs
+
+private theorem pack_append (xs ys : List (BitVec 64)) :
+    pack (xs ++ ys) = pack xs + (2^64)^xs.length * pack ys := by
+  induction xs with
+  | nil => simp [pack]
+  | cons x xs ih =>
+    simp only [List.cons_append, pack, ih, Nat.mul_add, List.length_cons,
+      Nat.pow_succ', Nat.mul_assoc, Nat.add_assoc]
+
+private theorem get_pack (xs : List (BitVec 64)) (i : Nat) :
+    BitVec.ofNat 64 (pack xs / (2^64)^i) = xs.getD i 0#64 := by
+  induction xs generalizing i with
+  | nil => simp [pack]
+  | cons x xs ih =>
+    cases i with
+    | zero =>
+      apply BitVec.eq_of_toNat_eq
+      simp [pack, Nat.mod_eq_of_lt x.isLt]
+    | succ i =>
+      rw [List.getD_cons_succ, ← ih, Nat.pow_succ', ← Nat.div_div_eq_div_mul, pack,
+        Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt x.isLt, Nat.zero_add]
+
+private structure Cache where
+  es : ESt
+  n : Nat
+  words : Nat
+
+private def cache (es : ESt) : Cache := ⟨es, es.vals.length, pack es.vals⟩
+
+private def read (s : Cache) (i : Nat) := BitVec.ofNat 64 (s.words / (2^64)^i)
+
+private def extend (s : Cache) (d : ESt) : Cache :=
+  ⟨{d with vals := s.es.vals ++ d.vals}, s.n + d.vals.length, s.words + (2^64)^s.n * pack d.vals⟩
+
+private theorem extend_cache (es d : ESt) :
+    extend (cache es) d = cache {d with vals := es.vals ++ d.vals} := by
+  simp only [extend, cache, pack_append, List.length_append]
+
+private theorem read_cache (es : ESt) (i : Nat) : read (cache es) i = es.v i :=
+  get_pack es.vals i
+
+-- Run effect primitives on an empty output buffer and append just the
+-- new words. Operations outside the fragment fall back to the evaluator.
+private def step (s : Cache) (op : SOp) : Cache :=
+  let v := read s
+  let e := {s.es with vals := []}
+  match op with
+  | .const c => extend s (e.push c)
+  | .xor a b => extend s (e.push (v a ^^^ v b))
+  | .not a => extend s (e.push (~~~v a))
+  | .and a b => extend s (e.push (v a &&& v b))
+  | .or a b => extend s (e.push (v a ||| v b))
+  | .shift a sh => extend s (e.push (sh.eval (v a)))
+  | .add a b => extend s (e.push (v a + v b))
+  | .sub a b => extend s (e.push (v a - v b))
+  | .ltu a b => extend s (e.push (maskOf (decide ((v a).toNat < (v b).toNat))))
+  | .isZero a => extend s (e.push (maskOf (decide (v a = 0#64))))
+  | .neZero a => extend s (e.push (maskOf (decide (v a ≠ 0#64))))
+  | .bit0 a => extend s (e.push (maskOf ((v a).getLsbD 0)))
+  | .mux m t f => extend s (e.push (if (v m).getLsbD 0 then v t else v f))
+  | .trap c => extend s (trapOp (e.runs (v c)) e)
+  | .consRead c p => extend s (readOp (e.runs (v c)) (v p) e)
+  | .consAlloc c f g => extend s (allocOp (e.runs (v c)) [(v f, v g)] e)
+  | .hashRead c p => extend s (hashReadOp (e.runs (v c)) (v p) e)
+  | .hashAlloc c a b d f => extend s (allocOp (e.runs (v c)) [(v a, v b), (v d, v f)] e)
+  | .hash c ins => extend s (hashOp (e.runs (v c)) (ins.map v) e)
+  | op => cache (estep s.es op)
+
+private theorem step_cache (es : ESt) (op : SOp) :
+    step (cache es) op = cache (estep es op) := by
+  have h : read (cache es) = es.v := funext (read_cache es)
+  cases op <;> simp only [step, h, extend_cache] <;> try rfl
+  case trap c | consRead c _ | consAlloc c _ _ | hashRead c _ |
+       hashAlloc c _ _ _ _ | hash c _ =>
+    have hr : ESt.runs {es with vals := []} (es.v c) = es.runs (es.v c) := rfl
+    simp only [estep, show (cache es).es = es from rfl, hr]
+    cases es.runs (es.v c) <;>
+      simp only [trapOp, readOp, allocOp, hashReadOp, hashOp, ESt.push, ESt.pushAll,
+        ESt.ask, ESt.reply, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.append_nil]
+
+private theorem replay (ops : List SOp) (es : ESt) :
+    ops.foldl step (cache es) = cache (evalSOps ops es) := by
+  induction ops generalizing es with
+  | nil => rfl
+  | cons op ops ih => rw [List.foldl_cons, step_cache, ih, evalSOps_cons]
+
+private theorem status_eq (src : SemSrc) (a b f : BitVec 64) (cs : List (BitVec 64)) (rs : List Reply)
+    (h : src.ops.all SOp.noField = true) :
+    (evalSrc src a b f cs rs).status =
+    (src.ops.foldl step (cache (einit src a b f cs rs))).es.status := by
+  unfold evalSrc
+  rw [foldl_estepX_eq_evalSOps src.ops (List.all_eq_true.mp h), replay]
+  rfl
+
+end WireCache
+
 set_option maxRecDepth 32768
 
 /-- **Circuit Negative Tooth 2 (`tooth_sem_guard_mismatch_traps`):**
@@ -1641,7 +1759,8 @@ On `rv64GptLoadStoreSrc` (`R_5` of `rv64ImGptBook`), `LD` from `0x0000_7F03_0004
 theorem tooth_sem_guard_mismatch_traps :
     (evalSrc rv64GptLoadStoreSrc instLd0 0#64 10#64 [] mmapLoadOkReplies).status = 0#64 ∧
     (evalSrc rv64GptLoadStoreSrc instLd0 2#64 10#64 [] mmapLoadBadGuardReplies).status = 2#64 := by
-  decide +kernel
+  simp only [rv64GptLoadStoreSrc, SemM.region, region_eq_direct]
+  constructor <;> rw [WireCache.status_eq] <;> decide +kernel
 
 /-- **Circuit Tooth 3 (`tooth_sem_x0_overwrite_immune`):**
 Running `rv64StaticBbDemoSrc` (`R_8`, whose first instruction is `ADDI x0, a0, 999` followed by
@@ -1652,6 +1771,7 @@ theorem tooth_sem_x0_overwrite_immune :
     readReg regsOut 0 = 0#64 ∧
     out.status = 0#64 ∧
     out.log = [(.alloc [(readReg regsOut 10, readReg regsOut 11), (readReg regsOut 12, pcOut)], [200#64])] := by
+  simp only [rv64StaticBbDemoSrc, SemM.region, region_eq_direct]
   decide +kernel
 
 end PanZk.Zkvm.Rv64ImGptMmap
