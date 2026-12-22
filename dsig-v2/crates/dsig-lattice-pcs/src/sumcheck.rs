@@ -116,10 +116,41 @@ pub enum OpeningWeights<'a> {
         hi: Vec<Ext5>,
         slice_sums: Vec<Ext5>,
     },
-    /// Factored linear form `W(x_lo, x_hi) = hi[x_hi] * lo[x_lo]` (e.g. `BridgeClaim`).
-    Factored { lo: Vec<Ext5>, hi: Vec<Ext5>, slice_sums: Option<Vec<Ext5>> },
+    /// Factored linear form `W(x_lo, x_hi) = Σ_j hi_j[x_hi] * lo_j[x_lo]`, every term split at
+    /// the same bit (one term for `BridgeClaim`, three for a Dovetail form).
+    Factored(Vec<FactoredTerm>),
     /// Arbitrary dense weight table `W[0..N]`.
     Dense(Vec<Ext5>),
+}
+
+/// One rank-one term `hi[x_hi] * lo[x_lo]` of [`OpeningWeights::Factored`], with its slice sums
+/// `S[u] = Σ_z lo[z] w(u, z)` when the prover already has them.
+pub struct FactoredTerm {
+    pub lo: Vec<Ext5>,
+    pub hi: Vec<Ext5>,
+    pub slice_sums: Option<Vec<Ext5>>,
+}
+
+/// `W[x_hi · |lo| + x_lo] = Σ_j hi_j[x_hi] lo_j[x_lo]`, the dense table of factored terms.
+pub(crate) fn expand_factored<'a>(terms: impl IntoIterator<Item = (&'a [Ext5], &'a [Ext5])>) -> Vec<Ext5> {
+    let mut full: Vec<Ext5> = Vec::new();
+    for (lo, hi) in terms {
+        if full.is_empty() {
+            full = vec![Ext5::ZERO; lo.len() * hi.len()];
+        }
+        assert_eq!(full.len(), lo.len() * hi.len(), "factored terms split at one bit");
+        par::for_each_aligned_chunk_mut(&mut full, lo.len(), (4096 / lo.len()).max(1), |off, part| {
+            for (b, row) in part.chunks_exact_mut(lo.len()).enumerate() {
+                let h = hi[off / lo.len() + b];
+                if h != Ext5::ZERO {
+                    for (o, &l) in row.iter_mut().zip(lo) {
+                        *o += h * l;
+                    }
+                }
+            }
+        });
+    }
+    full
 }
 
 /// Choose the packed-word early-round depth `k` for `PointEq` `FastBool` bit columns.
@@ -169,30 +200,35 @@ pub fn prepare_point_eq_ternary<'a>(
     (v_claim, OpeningWeights::PreparedPointEq { point, k, lo, hi, slice_sums })
 }
 
-/// Evaluate `v_claim = sum_{u, z} hi[u] * lo[z] * w(u, z)` on a packed bit column and return
-/// reusable `OpeningWeights::Factored` with precomputed `slice_sums`.
-pub fn prepare_factored_bits<'a>(
-    words: &[u64],
-    lo: Vec<Ext5>,
-    hi: Vec<Ext5>,
-) -> (Ext5, OpeningWeights<'a>) {
-    let k_hi = hi.len().trailing_zeros() as usize;
-    let slice_sums = dot_lo_bits(words, &lo, k_hi);
-    let v_claim: Ext5 = hi.iter().zip(&slice_sums).map(|(&h, &s)| h * s).sum();
-    (v_claim, OpeningWeights::Factored { lo, hi, slice_sums: Some(slice_sums) })
+/// Evaluate `v_claim = Σ_j Σ_{u, z} hi_j[u] * lo_j[z] * w(u, z)` on a packed bit column and
+/// return reusable `OpeningWeights::Factored` with precomputed `slice_sums`.
+pub fn prepare_factored_bits<'a>(words: &[u64], terms: Vec<(Vec<Ext5>, Vec<Ext5>)>) -> (Ext5, OpeningWeights<'a>) {
+    prepare_factored(terms, |lo, k_hi| dot_lo_bits(words, lo, k_hi))
 }
 
-/// Evaluate `v_claim = sum_{u, z} hi[u] * lo[z] * w(u, z)` on a packed ternary column.
+/// Evaluate `v_claim = Σ_j Σ_{u, z} hi_j[u] * lo_j[z] * w(u, z)` on a packed ternary column.
 pub fn prepare_factored_ternary<'a>(
     pos: &[u64],
     neg: &[u64],
-    lo: Vec<Ext5>,
-    hi: Vec<Ext5>,
+    terms: Vec<(Vec<Ext5>, Vec<Ext5>)>,
 ) -> (Ext5, OpeningWeights<'a>) {
-    let k_hi = hi.len().trailing_zeros() as usize;
-    let slice_sums = dot_lo_ternary(pos, neg, &lo, k_hi);
-    let v_claim: Ext5 = hi.iter().zip(&slice_sums).map(|(&h, &s)| h * s).sum();
-    (v_claim, OpeningWeights::Factored { lo, hi, slice_sums: Some(slice_sums) })
+    prepare_factored(terms, |lo, k_hi| dot_lo_ternary(pos, neg, lo, k_hi))
+}
+
+fn prepare_factored<'a>(
+    terms: Vec<(Vec<Ext5>, Vec<Ext5>)>,
+    dot_lo: impl Fn(&[Ext5], usize) -> Vec<Ext5>,
+) -> (Ext5, OpeningWeights<'a>) {
+    let mut v_claim = Ext5::ZERO;
+    let terms = terms
+        .into_iter()
+        .map(|(lo, hi)| {
+            let slice_sums = dot_lo(&lo, hi.len().trailing_zeros() as usize);
+            v_claim += hi.iter().zip(&slice_sums).map(|(&h, &s)| h * s).sum::<Ext5>();
+            FactoredTerm { lo, hi, slice_sums: Some(slice_sums) }
+        })
+        .collect();
+    (v_claim, OpeningWeights::Factored(terms))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -759,13 +795,12 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
 
     // Resolve linear-form weight strategy and early-round depth `k_mat`.
     enum WState {
-        /// Factored `hi[u] * lo[z]` (`hi.len() == 2^{k_hi}`). For `PointEq`, `k_hi == k_mat` so
-        /// `W` stays factored for the entire packed phase (`0` `N`-sized table!).
+        /// Factored `Σ_j hi_j[u] * lo_j[z]` (`hi_j.len() == 2^{k_hi}`), terms `(hi, slice_sums, lo)`.
+        /// For `PointEq`, `k_hi == k_mat` so `W` stays factored for the entire packed phase (`0`
+        /// `N`-sized table!).
         Factored {
             k_hi: usize,
-            hi: Vec<Ext5>,
-            slice_sums: Vec<Ext5>,
-            lo: Vec<Ext5>,
+            terms: Vec<(Vec<Ext5>, Vec<Ext5>, Vec<Ext5>)>,
         },
         /// Dense `W_cur` active once `rnd >= k_hi`.
         Dense(Vec<Ext5>),
@@ -774,14 +809,14 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
     let (k_mat, mut w_state) = match weights {
         OpeningWeights::PreparedPointEq { point, k, lo, hi, slice_sums } => {
             if k <= upper {
-                (k, WState::Factored { k_hi: k, hi, slice_sums, lo })
+                (k, WState::Factored { k_hi: k, terms: vec![(hi, slice_sums, lo)] })
             } else {
                 // A prepared opening can be reused with a shallower projection
                 // schedule. Its original slice sums are tied to the old split.
                 let lo = eq_table(&point[..m - upper]);
                 let hi = eq_table(&point[m - upper..]);
                 let slice_sums = dot_lo_bits(words, &lo, upper);
-                (upper, WState::Factored { k_hi: upper, hi, slice_sums, lo })
+                (upper, WState::Factored { k_hi: upper, terms: vec![(hi, slice_sums, lo)] })
             }
         }
         OpeningWeights::PointEq(pt) => {
@@ -789,23 +824,24 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
             let lo = eq_table(&pt[..m - k]);
             let hi = eq_table(&pt[m - k..]);
             let slice_sums = dot_lo_bits(words, &lo, k);
-            (k, WState::Factored { k_hi: k, hi, slice_sums, lo })
+            (k, WState::Factored { k_hi: k, terms: vec![(hi, slice_sums, lo)] })
         }
-        OpeningWeights::Factored { lo, hi, slice_sums } => {
-            let k_hi = hi.len().trailing_zeros() as usize;
+        OpeningWeights::Factored(terms) => {
+            let k_hi = terms[0].hi.len().trailing_zeros() as usize;
             let k_mat = upper.min(5usize.max(k_hi)).min(m - 6);
-            if k_hi == 0 {
-                let mut w_dense = lo;
-                let scale = hi[0];
-                if scale != Ext5::ONE {
-                    for x in &mut w_dense {
-                        *x *= scale;
-                    }
-                }
-                (k_mat, WState::Dense(w_dense))
+            if k_hi == 0 || k_hi > k_mat {
+                // A split above the packed phase cannot stay factored through it.
+                let k_mat = upper.min(5).min(m - 6);
+                (k_mat, WState::Dense(expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..])))))
             } else {
-                let ss = slice_sums.unwrap_or_else(|| dot_lo_bits(words, &lo, k_hi));
-                (k_mat, WState::Factored { k_hi, hi, slice_sums: ss, lo })
+                let terms = terms
+                    .into_iter()
+                    .map(|t| {
+                        let ss = t.slice_sums.unwrap_or_else(|| dot_lo_bits(words, &t.lo, k_hi));
+                        (t.hi, ss, t.lo)
+                    })
+                    .collect();
+                (k_mat, WState::Factored { k_hi, terms })
             }
         }
         OpeningWeights::Dense(w) => {
@@ -862,17 +898,19 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
 
         // 2. Linear-form `c_eval * W(x) * w(x)` contribution.
         let [e0, e2] = match &w_state {
-            WState::Factored { hi, slice_sums, .. } => {
-                let half = hi.len() / 2;
+            WState::Factored { terms, .. } => {
                 let mut a0 = Ext5::ZERO;
                 let mut a2 = Ext5::ZERO;
-                for i in 0..half {
-                    let h0 = hi[i];
-                    let h1 = hi[half + i];
-                    let s0 = slice_sums[i];
-                    let s1 = slice_sums[half + i];
-                    a0 += h0 * s0;
-                    a2 += (h1 + h1 - h0) * (s1 + s1 - s0);
+                for (hi, slice_sums, _) in terms.iter() {
+                    let half = hi.len() / 2;
+                    for i in 0..half {
+                        let h0 = hi[i];
+                        let h1 = hi[half + i];
+                        let s0 = slice_sums[i];
+                        let s1 = slice_sums[half + i];
+                        a0 += h0 * s0;
+                        a2 += (h1 + h1 - h0) * (s1 + s1 - s0);
+                    }
                 }
                 [a0, a2]
             }
@@ -901,26 +939,28 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
 
         // Bind `WState`.
         match &mut w_state {
-            WState::Factored { k_hi, hi, slice_sums, lo } => {
-                fold_msb_in_place(hi, r);
-                fold_msb_in_place(slice_sums, r);
+            WState::Factored { k_hi, terms } => {
+                for (hi, slice_sums, _) in terms.iter_mut() {
+                    fold_msb_in_place(hi, r);
+                    fold_msb_in_place(slice_sums, r);
+                }
                 if rnd + 1 == *k_hi {
+                    // `W_cur = Σ_j hi_j(r) lo_j`, every `hi_j` now one entry.
+                    let mut terms = core::mem::take(terms).into_iter();
+                    let (hi, _, mut w_dense) = terms.next().expect("a factored form has a term");
+                    let rest: Vec<(Ext5, Vec<Ext5>)> = terms.map(|(h, _, lo)| (h[0], lo)).collect();
                     let scale = hi[0];
-                    let mut w_dense = core::mem::take(lo);
-                    if scale != Ext5::ONE {
-                        if w_dense.len() >= 4096 {
-                            let grain = (w_dense.len() / (par::threads() * 4)).max(1024);
-                            par::for_each_chunk_mut(&mut w_dense, grain, |_, ch| {
-                                for x in ch.iter_mut() {
-                                    *x *= scale;
-                                }
-                            });
-                        } else {
-                            for x in &mut w_dense {
+                    let grain = (w_dense.len() / (par::threads() * 4)).max(1024);
+                    par::for_each_chunk_mut(&mut w_dense, grain, |off, ch| {
+                        for (i, x) in ch.iter_mut().enumerate() {
+                            if scale != Ext5::ONE {
                                 *x *= scale;
                             }
+                            for (s, lo) in &rest {
+                                *x += *s * lo[off + i];
+                            }
                         }
-                    }
+                    });
                     w_state = WState::Dense(w_dense);
                 }
             }
@@ -1207,19 +1247,14 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
                 eval_scale: Ext5::ONE,
             }
         }
-        OpeningWeights::Factored { lo, hi, slice_sums } if hi.len() == 16 => {
+        OpeningWeights::Factored(mut terms) if terms.len() == 1 && terms[0].hi.len() == 16 => {
+            let FactoredTerm { lo, hi, slice_sums } = terms.pop().unwrap();
             let slice_sums = slice_sums.unwrap_or_else(|| dot_lo_ternary(pos, neg, &lo, 4));
             WTernState::Split { hi, slice_sums, lo }
         }
-        OpeningWeights::Factored { lo, hi, .. } => {
+        OpeningWeights::Factored(terms) => {
             // Expand to dense (`Ternary` is opened via `PointEq` in production).
-            let mut full = Vec::with_capacity(lo.len() * hi.len());
-            for &h in &hi {
-                for &l in &lo {
-                    full.push(h * l);
-                }
-            }
-            WTernState::Dense(full)
+            WTernState::Dense(expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..]))))
         }
         OpeningWeights::Dense(v) => WTernState::Dense(v),
     };
@@ -1842,15 +1877,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
     let m = w_base.len().trailing_zeros() as usize;
     let mut w_eval = match weights {
         OpeningWeights::PointEq(pt) | OpeningWeights::PreparedPointEq { point: pt, .. } => eq_table(pt),
-        OpeningWeights::Factored { lo, hi, .. } => {
-            let mut full = Vec::with_capacity(lo.len() * hi.len());
-            for &h in &hi {
-                for &l in &lo {
-                    full.push(h * l);
-                }
-            }
-            full
-        }
+        OpeningWeights::Factored(terms) => expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..]))),
         OpeningWeights::Dense(v) => v,
     };
     let mut eq_tau = if terms.zero == ZeroCheck::Trit { eq_table(tau) } else { Vec::new() };
@@ -2121,7 +2148,7 @@ mod tests {
                 dense.push(h * l);
             }
         }
-        let (v_fac, fac_w) = prepare_factored_bits(&words, lo, hi);
+        let (v_fac, fac_w) = prepare_factored_bits(&words, vec![(lo, hi)]);
         let v_direct: Ext5 = dense.iter().zip(&evals).map(|(&w, &b)| w.mul_base(b)).sum();
         assert_eq!(v_fac, v_direct);
         let claim_fac = terms.c_sq.mul_base(Fp::new(wt)) + terms.c_eval * v_fac + fwd.proof.dot_lambda(&lambda);
@@ -2153,7 +2180,7 @@ mod tests {
         );
 
         // 3. Factored with `k_hi == 0` (`l2 = 0`, mimicking `DEFAULT_SLAB_BRIDGE_L2 = 0`)!
-        let (v_f0, fac0_w) = prepare_factored_bits(&words, dense.clone(), vec![Ext5::ONE]);
+        let (v_f0, fac0_w) = prepare_factored_bits(&words, vec![(dense.clone(), vec![Ext5::ONE])]);
         assert_eq!(v_f0, v_direct);
         let (msgs_f0, z_f0, fin_f0) = prove_opening_sumcheck(
             &mut Transcript::new(b"sc-fac"),
@@ -2167,6 +2194,36 @@ mod tests {
         assert_eq!(msgs_f0, msgs_dref, "l2=0 Factored FastBool packed msgs must match exact fallback");
         assert_eq!(z_f0, z_dref);
         assert_eq!(fin_f0, fin_dref);
+
+        // 4. Three-term factored forms, split inside the packed phase (`k_hi = 3`), at its end
+        // (`k_hi = 6 = k_mat`) and above it (`k_hi = 7`, expanded), each against the dense table.
+        for k_hi in [3usize, 6, 7] {
+            let terms_w: Vec<(Vec<Ext5>, Vec<Ext5>)> = (0..3)
+                .map(|j| {
+                    let lo: Vec<Ext5> = (0..n >> k_hi).map(|_| rng.ext5()).collect();
+                    // A zero half in one term, as the Dovetail hash and word terms have.
+                    let hi: Vec<Ext5> =
+                        (0..1usize << k_hi).map(|u| if j == 1 && u < 1 << (k_hi - 1) { Ext5::ZERO } else { rng.ext5() }).collect();
+                    (lo, hi)
+                })
+                .collect();
+            let dense3 = expand_factored(terms_w.iter().map(|(lo, hi)| (&lo[..], &hi[..])));
+            let w3 = if k_hi <= m - 6 {
+                let (v3, w3) = prepare_factored_bits(&words, terms_w);
+                assert_eq!(v3, dense3.iter().zip(&evals).map(|(&w, &b)| w.mul_base(b)).sum::<Ext5>());
+                w3
+            } else {
+                // Slices narrower than a word: no slice sums, the sumcheck expands the terms.
+                OpeningWeights::Factored(terms_w.into_iter().map(|(lo, hi)| FactoredTerm { lo, hi, slice_sums: None }).collect())
+            };
+            let fac3 = prove_opening_sumcheck(
+                &mut Transcript::new(b"sc-fac3"), &evals, &packed, w3, &terms, Some((&fwd, &lambda)), &[],
+            );
+            let ref3 = prove_opening_sumcheck_fp_fallback(
+                &mut Transcript::new(b"sc-fac3"), &evals, OpeningWeights::Dense(dense3), &terms, Some((&fwd, &lambda)), &[],
+            );
+            assert_eq!(fac3, ref3, "three-term factored msgs at k_hi = {k_hi}");
+        }
     }
 
     #[test]
@@ -2232,7 +2289,7 @@ mod tests {
         let lo: Vec<_> = (0..n/16).map(|_| rng.ext5()).collect();
         let hi: Vec<_> = (0..16).map(|_| rng.ext5()).collect();
         let dense: Vec<_> = hi.iter().flat_map(|h| lo.iter().map(move |l| *h * *l)).collect();
-        let (_, factors) = prepare_factored_ternary(&pos, &neg, lo, hi);
+        let (_, factors) = prepare_factored_ternary(&pos, &neg, vec![(lo, hi)]);
         let factored = prove_opening_sumcheck(
             &mut Transcript::new(b"sc-fac"), &evals, &packed, factors, &terms, None, &tau,
         );

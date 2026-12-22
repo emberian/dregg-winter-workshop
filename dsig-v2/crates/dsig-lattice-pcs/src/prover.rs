@@ -30,7 +30,7 @@ use crate::ring71::{
     sample_uniform71,
 };
 use crate::sumcheck::{
-    OpeningSumcheckMsgs, OpeningTerms, OpeningWeights, ZeroCheck, fastbool_point_eq_k,
+    OpeningSumcheckMsgs, OpeningTerms, OpeningWeights, ZeroCheck, expand_factored, fastbool_point_eq_k,
     prepare_factored_bits, prepare_factored_ternary, prepare_point_eq_bits,
     prepare_point_eq_ternary, prove_opening_sumcheck,
 };
@@ -91,9 +91,10 @@ pub trait LinearForm {
     fn weights(&self) -> Vec<Ext5>;
     fn weight_at(&self, z: &[Ext5]) -> Ext5;
 
-    /// Optional factored weights `(lo, hi)` where `W(x_lo, x_hi) = hi[x_hi] * lo[x_lo]`,
-    /// allowing packed-word openings to avoid expanding an `N`-entry dense weight vector.
-    fn factored_weights(&self) -> Option<(Vec<Ext5>, Vec<Ext5>)> {
+    /// Optional factored weights: terms `(lo_j, hi_j)`, all of one split, with
+    /// `W(x_lo, x_hi) = Σ_j hi_j[x_hi] * lo_j[x_lo]` (`x = x_hi · |lo| + x_lo`), so packed-word
+    /// openings never expand an `N`-entry dense weight vector.
+    fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
         None
     }
 }
@@ -255,17 +256,16 @@ pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
     assert!(mask_claim.is_none_or(|m| m.eta_powers.len() == params.shape.mask_counts));
     absorb_linear_header(tr, params, state.kind, &state.root, form, mask_claim);
 
-    let (v_claim, weights) = if let Some((lo, hi)) = form.factored_weights() {
+    let (v_claim, weights) = if let Some(terms) = form.factored_weights() {
+        assert!(!terms.is_empty() && terms.iter().all(|(lo, hi)| lo.len() * hi.len() == form.num_weights()));
+        // Packed slices are whole words: `|lo|` a multiple of 64.
+        let word_slices = terms[0].0.len().is_multiple_of(64);
         match &state.packed {
-            PackedWitness::Bits(words) => prepare_factored_bits(words, lo, hi),
-            PackedWitness::Ternary { pos, neg } => prepare_factored_ternary(pos, neg, lo, hi),
-            PackedWitness::None => {
-                let mut full = Vec::with_capacity(lo.len() * hi.len());
-                for &h in &hi {
-                    for &l in &lo {
-                        full.push(h * l);
-                    }
-                }
+            PackedWitness::Bits(words) if word_slices => prepare_factored_bits(words, terms),
+            PackedWitness::Ternary { pos, neg } if word_slices => prepare_factored_ternary(pos, neg, terms),
+            _ => {
+                let full = expand_factored(terms.iter().map(|(lo, hi)| (&lo[..], &hi[..])));
+                assert_eq!(state.evals.len(), full.len(), "a factored split below one word needs the dense column");
                 let v = par::fold_range(
                     full.len(),
                     4096,
