@@ -927,7 +927,8 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
   let cfg ← SP.hashAlloc one dec numSlots textVaddr bump
   let cfg1 ← SP.hashAlloc one tapeBase recBase roBase roLen
   let cfg2 ← SP.consAlloc one roVaddr z
-  SP.trapIf (← neqWordsSP [cfg1, cfg2] [← SP.addK cfg 2#64, ← SP.addK cfg 4#64])
+  -- A pair of cells is allocated at `p` and `p ^ 1`; the configuration is read at `cfg + 1` and `cfg + 3`.
+  SP.trapIf (← neqWordsSP [cfg1, cfg2, ← SP.and cfg one] [← SP.addK cfg 2#64, ← SP.addK cfg 4#64, z])
 
   let opBase ← SP.add recBase (← SP.shl nDict 1)
   let recEnd ← SP.add opBase (← SP.shl nOps 1)
