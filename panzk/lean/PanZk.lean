@@ -149,6 +149,7 @@ import PanZk.Zkvm.SemVmHiddenLinks
 import PanZk.Zkvm.SemVmHiddenAligned
 import PanZk.Zkvm.SemVmHiddenPointer
 import PanZk.Zkvm.SemVmHiddenAdjacent
+import PanZk.Zkvm.SemVmHiddenLinkRuns
 import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTwistBookLinks
 import PanZk.Zkvm.SemVmTranscript
