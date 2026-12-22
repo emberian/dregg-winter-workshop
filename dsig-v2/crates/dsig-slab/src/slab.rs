@@ -648,6 +648,16 @@ impl<E: ChallengeField> SlabProver<E> {
     /// weight at each claim's point. Not for a tiled layout, whose claims are linear claims on
     /// the committed table ([`BinPcsError::Claims`]). Checked by [`SlabVerifier::finish_direct`].
     pub fn open_direct(self, t: &mut BinTranscript) -> Result<SlabOpening<E>, BinPcsError> {
+        self.open_direct_retaining_table(t).map(|(opening, _)| opening)
+    }
+
+    /// [`Self::open_direct`], returning the committed table words and [`BinProverState`] alongside
+    /// the opening so secondary word-opening proofs (such as partial-execution conservation and
+    /// RPC account openings) can open subsets of the same [`BinCommitment`] without recommitting.
+    pub fn open_direct_retaining_table(
+        self,
+        t: &mut BinTranscript,
+    ) -> Result<(SlabOpening<E>, RetainedSlabTable), BinPcsError> {
         if self.layout.is_tiled() || self.claims.is_empty() || self.claims.len() > pcs::MAX_CLAIMS || !self.lin.is_empty() {
             return Err(BinPcsError::Claims);
         }
@@ -657,7 +667,20 @@ impl<E: ChallengeField> SlabProver<E> {
         if trace_enabled() {
             trace("open", start, format_args!("{} claims, no claim batch", self.claims.len()));
         }
-        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch: None, pcs })
+        let opening = SlabOpening { commitment: self.state.commitment().clone(), batch: None, pcs };
+        let retained = RetainedSlabTable {
+            params: self.params,
+            words: self.words,
+            state: self.state,
+            #[cfg(feature = "vulkan")]
+            _resident: self._resident,
+        };
+        Ok((opening, retained))
+    }
+
+    /// The claims the runs so far have left on the committed table, in run order.
+    pub fn collected_claims(&self) -> &[Claim<E>] {
+        &self.claims
     }
 
     /// Append externally produced table claims (for example from a batch reduction), absorbing
@@ -682,6 +705,33 @@ impl<E: ChallengeField> SlabProver<E> {
     /// Read-only access to the logical table's words.
     pub fn words(&self) -> &[u64] {
         &self.words
+    }
+}
+
+/// The committed untiled table retained from [`SlabProver::open_direct_retaining_table`].
+pub struct RetainedSlabTable {
+    params: BinPcsParams,
+    words: Vec<u64>,
+    state: BinProverState,
+    #[cfg(feature = "vulkan")]
+    _resident: Option<crate::gpu::ResidentGuard>,
+}
+
+impl RetainedSlabTable {
+    pub fn params(&self) -> &BinPcsParams {
+        &self.params
+    }
+
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    pub fn state(&self) -> &BinProverState {
+        &self.state
+    }
+
+    pub fn commitment(&self) -> &BinCommitment {
+        self.state.commitment()
     }
 }
 

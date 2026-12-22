@@ -130,7 +130,20 @@ fn binds_its_blocks<L: Level, Other: Level>() {
     refused("two links' bank proofs exchanged", &receiver, &with(&parts, |p| {
         let (a, b) = (p.links[0].proof, p.links[1].proof);
         (p.links[0].proof, p.links[1].proof) = (b, a);
-    }), &["bank step of block 0"]);
+    }), &["bank step of block 0", "seam: "]);
+
+    // The old sides the second and third blocks read: without the seam proof, with a word of it moved,
+    // and with a record's place in the shape moved (another key, whose proof this is not).
+    assert!(!parts.seam.is_empty(), "consecutive mainnet slots rewrite accounts, so later steps read earlier ones' records");
+    println!("the seam: {} bytes", parts.seam.len());
+    refused("the seam proof left out", &receiver, &with(&parts, |p| p.seam = b""), &["seam: a block reads"]);
+    let mut seam = parts.seam.to_vec();
+    *seam.last_mut().unwrap() ^= 1;
+    refused("a seam value moved", &receiver, &with(&parts, |p| p.seam = &seam), &["seam", "bank step"]);
+    let mut shape = parts.links[1].shape.to_vec();
+    // The last pick's number, its last digit: another record of the step before.
+    *shape.last_mut().unwrap() ^= 1;
+    refused("a read record's source moved", &receiver, &with(&parts, |p| p.links[1].shape = &shape), &["seam", "bank step", "bank key"]);
 
     // The links in another order: the second's entries do not chain from the held last blockhash.
     refused("the links exchanged", &receiver, &with(&parts, |p| p.links.swap(0, 1)), &["the receiver: "]);
@@ -165,7 +178,7 @@ fn binds_its_blocks<L: Level, Other: Level>() {
     refused("the signature count moved", &receiver, &with(&parts, |p| p.signatures -= 1), &["the span counts", "span:"]);
     let mut slot = bytes.clone();
     slot[..8].copy_from_slice(b"SLOTRCP2");
-    refused("a slot receipt's tag", &receiver, &slot, &["not SPANRCP1"]);
+    refused("a slot receipt's tag", &receiver, &slot, &["not SPANRCP2"]);
     refused("a byte appended", &receiver, &[&bytes[..], &[0]].concat(), &["span:"]);
 
     // The other level's receiver.

@@ -81,6 +81,7 @@ use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
 pub mod rust_receive;
+pub mod seam;
 pub mod span;
 
 #[cfg(feature = "lean-native")]

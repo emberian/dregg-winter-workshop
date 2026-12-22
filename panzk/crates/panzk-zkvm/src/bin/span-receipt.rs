@@ -24,8 +24,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zkvm::solana_slot::span::{SpanCapture, SpanReceiver};
+use panzk_zkvm::solana_slot::span::{SpanCapture, SpanReceiver, StepKey};
 use panzk_zkvm::solana_slot::{Everyday80, Level, Standard128};
 
 fn hex(b: &[u8]) -> String {
@@ -120,6 +119,7 @@ fn prove<L: Level>(a: &Args) -> Result<(), String> {
     for (name, m) in once {
         println!("  {name:<30} {m:>10.1} ms");
     }
+    println!("  {:<30} {:>10.1} ms", "seam of the records read", ms.seam);
     for (k, (run, step)) in ms.banks.iter().enumerate() {
         println!("  block {:<24} {run:>10.1} ms witness, {step:>10.1} ms bank step", a.span.first + k as u64);
     }
@@ -141,11 +141,12 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
         a.threads.max(1),
         if a.threads > 1 { "s" } else { "" }
     );
-    let emitted: Option<Vec<Arc<LoadedSlabCircuit>>> = if a.emitted_keys {
+    let emitted: Option<Vec<Arc<StepKey>>> = if a.emitted_keys {
         let keys = (a.span.first..=a.span.tip_slot())
             .map(|slot| {
                 let c = panzk_zkvm::solana_slot::Capture { root: a.span.root.clone(), slot, carrier: a.span.carrier, bank_dirs: a.span.bank_dirs.clone() };
-                LoadedSlabCircuit::from_slcl_bytes(&c.bank()?.slcl).map(Arc::new).map_err(|e| format!("{e:?}"))
+                let b = c.bank()?;
+                StepKey::emitted(&b.shape, b.slcl).map(Arc::new)
             })
             .collect::<Result<_, String>>()?;
         println!("  bank keys read from --bank-dir (--emitted-keys): NOT computed from the receipt's shapes, so the banks are not checked against the receiver's own keys");
@@ -190,6 +191,7 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
         row("epoch key table proof (once)", b.epoch, ms.epoch);
         row("certificate proofs (+ H) (once)", b.certificate, ms.certificate);
         row("Ed25519 batches (+ k)", b.signatures, ms.signatures);
+        row("seam of the records read (once)", b.seam, ms.seam);
         for (k, (bytes, m)) in b.banks.iter().zip(&ms.banks).enumerate() {
             row(&format!("bank step, block {k}"), *bytes, *m);
         }

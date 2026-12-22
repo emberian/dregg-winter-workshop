@@ -1985,6 +1985,36 @@ impl LoadedSlabCircuit {
         Location::of_code(crate::witness_proof::lean_locate(&self.source, slcl, pub_io, &full))
     }
 
+    /// Of every family of every packed (`arx2`) call block, in block and family order: the word of
+    /// its first instance's first input port, its instances, and how far the port moves from one to
+    /// the next.
+    pub fn packed_arx_family_runs(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let packed = self.arx.iter().filter(|b| b.packed);
+        packed.flat_map(|b| b.families.iter().filter_map(|(n, ports)| ports.first().map(|&(off, stride)| (off, *n, stride))))
+    }
+
+    /// Canonical [`BinPcsParams`] and committed-table word offset of witness word `0` (`"words"`
+    /// segment) for a transparent proof of this circuit at `(target, dest)`.
+    pub fn transparent_words_placement(
+        &self,
+        target: BinTarget,
+        dest: Destination,
+    ) -> Result<(BinPcsParams, usize), SlabCircuitError> {
+        let layout = layout_of(&self.plan_segments::<BinExt>(""))?;
+        let params = transparent_params(&layout, target, dest)?;
+        let seg = layout.id("words").ok_or(SlabCircuitError::Malformed("missing words segment"))?;
+        Ok((params, layout.word_range(seg).start))
+    }
+
+    /// The committed table of a transparent proof of this circuit at `(target, dest)`, and where its
+    /// witness words are.
+    pub fn transparent_table(&self, target: BinTarget, dest: Destination) -> Result<TransparentTable, SlabCircuitError> {
+        let layout = layout_of(&self.plan_segments::<BinExt>(""))?;
+        let params = transparent_params(&layout, target, dest)?;
+        let words = layout.id("words").ok_or(SlabCircuitError::Malformed("missing words segment"))?;
+        Ok(TransparentTable { layout, params, words })
+    }
+
     /// The circuit's multiplication rows by shape, as word indices of the word segment: the
     /// 64-bit rows, then the sum rows of each shape.
     fn mul_rows(&self) -> Vec<(SumShape, Vec<u32>)> {
@@ -3040,6 +3070,15 @@ fn first_failing(n: usize, min_chunk: usize, holds: impl Fn(usize) -> bool + Syn
     par::fold_range(n, min_chunk, || None, |found: Option<usize>, i| found.or_else(|| (!holds(i)).then_some(i)), |a, b| a.or(b))
 }
 
+/// Committed table retained alongside [`prove_slab_circuit_transparent_with_table`].
+pub struct CommittedSlabTable {
+    pub table: crate::slab::RetainedSlabTable,
+    /// Word offset of witness word `w[0]` inside `table.words()`.
+    pub words_word_offset: usize,
+    /// The word receiver's claim of the proof ([`verify_slab_circuit_transparent_words_claim`]).
+    pub words_claim: crate::slab::Claim,
+}
+
 /// Prove `circuit` on `witness` transparently at `target` with `dest`'s rows. Refuses an
 /// unsatisfying witness.
 #[allow(clippy::too_many_arguments)]
@@ -3053,6 +3092,22 @@ pub fn prove_slab_circuit_transparent(
     rng: &mut XofRng,
 ) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
     prove_slab_circuit_transparent_at(circuit, pub_io, witness, context, target, dest, rng)
+}
+
+/// [`prove_slab_circuit_transparent`], also returning the committed table so secondary word
+/// openings against `proof.opening.commitment` do not recommit the table.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_slab_circuit_transparent_with_table(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+) -> Result<(SlabCircuitTransparentProof, CommittedSlabTable), SlabCircuitError> {
+    let (proof, table) = prove_transparent_inner::<BinExt>(circuit, pub_io, witness, context, target, dest, rng, true, true)?;
+    Ok((proof, table.expect("retained table requested")))
 }
 
 /// [`prove_slab_circuit_transparent`] over the challenge field `E`: the word rows, the
@@ -3090,6 +3145,10 @@ fn prove_transparent_opened(
 
 /// What a plan at a field other than `GF(2^320)` cannot run yet.
 pub const FIXED_COS: &str = "arx programs, Keccak-f calls and a transparent proof's batched opening run over GF(2^320) only";
+
+/// What a proof with [`ExtraClaims`] cannot have: lookups or Keccak-f calls, whose receivers are
+/// not in the compiled sequence.
+pub const EXTRA_CLAIMS: &str = "extra claims are opened with proofs that have no lookups and no Keccak-f calls";
 
 /// What a plan at a field other than `GF(2^320)` refuses of a circuit's multiplication rows: a
 /// row of the circuit holds modulo `2^320 - 1` (Lean `SlabCircuit.Sat`, `SumRow.Sat 320`), and
@@ -3151,14 +3210,187 @@ fn prove_transparent_at<E: MulField>(
     rng: &mut XofRng,
     direct: bool,
 ) -> Result<SlabCircuitTransparentProof<E>, SlabCircuitError> {
+    prove_transparent_inner(circuit, pub_io, witness, context, target, dest, rng, direct, false).map(|(p, _)| p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_transparent_inner<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+    direct: bool,
+    retain_table: bool,
+) -> Result<(SlabCircuitTransparentProof<E>, Option<CommittedSlabTable>), SlabCircuitError> {
+    let mut pending = begin_transparent::<E>(circuit, pub_io, witness, context, target, dest, rng, direct)?;
+    let words_word_offset = pending.table.layout.word_range(pending.table.words).start;
+    let words_claim = pending.prover.collected_claims().first().cloned().filter(|_| retain_table).and_then(|c| same_type(c).ok());
+    let (p, t) = (pending.prover, &mut pending.t);
+    let (opening, retained) = if direct && retain_table {
+        let (op, table) = p.open_direct_retaining_table(t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+        (op, words_claim.map(|words_claim| CommittedSlabTable { table, words_word_offset, words_claim }))
+    } else if direct {
+        (p.open_direct(t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?, None)
+    } else {
+        let p: SlabProver = same_type(p).map_err(|_| SlabCircuitError::Unsupported(FIXED_COS))?;
+        (crate::hidden::from_320(p.open(t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?), None)
+    };
+    Ok((pending.parts.with_opening(opening), retained))
+}
+
+/// The coprocessors' proofs of a transparent proof, before its opening.
+struct TransparentParts<E: MulField = BinExt> {
+    word_proof: WordAndProof<E>,
+    mul_proofs: Vec<IntMulProof<E>>,
+    shout_proofs: Vec<PointerLinkProof<E>>,
+    arx_proofs: Vec<ArxProof>,
+    call_proofs: Vec<CallTransparentProof>,
+    wiring_proof: WiringProof<E>,
+}
+
+impl<E: MulField> TransparentParts<E> {
+    fn with_opening(self, opening: SlabOpening<E>) -> SlabCircuitTransparentProof<E> {
+        let Self { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof } = self;
+        SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening }
+    }
+}
+
+/// Where a transparent proof of a circuit keeps its witness words: the committed table's layout and
+/// opening parameters, and the segment holding the words. A function of the circuit and the
+/// opening's row ([`LoadedSlabCircuit::transparent_table`]).
+#[derive(Clone, Debug)]
+pub struct TransparentTable {
+    pub layout: Layout,
+    pub params: BinPcsParams,
+    pub words: SegId,
+}
+
+/// Claims on a transparent proof's committed table that another protocol over the same commitment
+/// left, to be opened in the proof's one opening beside its own. `bound` is what that protocol's
+/// transcript ended on; it is absorbed with the claims before the opening's first challenge.
+///
+/// One opening speaks of one codeword, so the claims are about the words the proof is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraClaims {
+    pub bound: [u8; 32],
+    pub claims: Vec<crate::slab::Claim>,
+}
+
+impl ExtraClaims {
+    /// Absorb `bound` at the block boundary where a proof without extra claims starts its opening.
+    fn absorb_bound(&self, t: &mut BinTranscript) {
+        t.align();
+        t.absorb_header(b"dsig-slab/extra-claims", &self.bound);
+    }
+
+    /// Absorb `bound`, then the claims' count, points and values ([`SlabProver::push_claims`]).
+    fn absorb(&self, t: &mut BinTranscript) {
+        self.absorb_bound(t);
+        crate::claim_batch::BoundClaims::empty().bind_external(&self.claims, t);
+        t.align();
+    }
+}
+
+/// A transparent proof whose table is committed and whose coprocessors have run, waiting for its
+/// opening: a protocol over several proofs' commitments runs between the two and hands each proof
+/// the claims it left ([`Self::finish`]). Holds the committed table and the commitment's tree.
+pub struct PendingTransparentProof<E: MulField = BinExt> {
+    parts: TransparentParts<E>,
+    prover: SlabProver<E>,
+    t: BinTranscript,
+    table: TransparentTable,
+    #[cfg(feature = "vulkan")]
+    _reservation: Option<crate::gpu::ProofReservation>,
+}
+
+impl PendingTransparentProof {
+    pub fn commitment(&self) -> &dsig_binfield::pcs::BinCommitment {
+        self.prover.commitment()
+    }
+
+    pub fn table(&self) -> &TransparentTable {
+        &self.table
+    }
+
+    /// The committed words segment: the witness from word `0`, then zeros.
+    pub fn words(&self) -> &[u64] {
+        &self.prover.words()[self.table.layout.word_range(self.table.words)]
+    }
+
+    /// The claims the coprocessors left on the committed table.
+    pub fn claims(&self) -> &[crate::slab::Claim] {
+        self.prover.collected_claims()
+    }
+
+    /// Open the proof's claims, and `extra`'s with them, in one opening. With `None` the proof is
+    /// the one [`prove_slab_circuit_transparent`] makes.
+    pub fn finish(mut self, extra: Option<&ExtraClaims>) -> Result<SlabCircuitTransparentProof, SlabCircuitError> {
+        self.push_extra(extra)?;
+        let opening = self.prover.open_direct(&mut self.t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+        Ok(self.parts.with_opening(opening))
+    }
+
+    /// [`Self::finish`], also returning the committed table for later openings of its words.
+    pub fn finish_with_table(mut self, extra: Option<&ExtraClaims>) -> Result<(SlabCircuitTransparentProof, CommittedSlabTable), SlabCircuitError> {
+        let words_word_offset = self.table.layout.word_range(self.table.words).start;
+        // The word receiver runs first, so its claim is the first collected.
+        let words_claim = self.prover.collected_claims()[0].clone();
+        self.push_extra(extra)?;
+        let (opening, table) =
+            self.prover.open_direct_retaining_table(&mut self.t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?;
+        Ok((self.parts.with_opening(opening), CommittedSlabTable { table, words_word_offset, words_claim }))
+    }
+
+    fn push_extra(&mut self, extra: Option<&ExtraClaims>) -> Result<(), SlabCircuitError> {
+        if let Some(extra) = extra {
+            extra.absorb_bound(&mut self.t);
+            self.prover.push_claims(extra.claims.iter().cloned(), &mut self.t).map_err(|e| tr_err(e, |x| match x {}))?;
+        }
+        Ok(())
+    }
+}
+
+/// [`prove_slab_circuit_transparent`] up to its opening.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_slab_circuit_transparent(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+) -> Result<PendingTransparentProof, SlabCircuitError> {
+    begin_transparent(circuit, pub_io, witness, context, target, dest, rng, true)
+}
+
+/// [`begin_slab_circuit_transparent`] over the challenge field `E`. `direct` (no claim batch) decides
+/// only what stays on the device.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
+fn begin_transparent<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    rng: &mut XofRng,
+    direct: bool,
+) -> Result<PendingTransparentProof<E>, SlabCircuitError> {
     let mut laps = crate::slab::PhaseTimer::start();
     circuit.prover_check(pub_io, witness)?;
     laps.lap("transparent: witness checked");
     let map = circuit.page_map(witness)?;
     let plan = circuit.build_plan_in::<E>(pub_io, false, map.as_ref())?;
+    let words = plan.layout.id("words").ok_or(SlabCircuitError::Malformed("missing words segment"))?;
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
+    let table = TransparentTable { layout: plan.layout.clone(), params: params.clone(), words };
     // The table's ARX slots are written on the device, so the reservation starts before it.
     #[cfg(feature = "vulkan")]
     let _reservation = crate::gpu::reserve_proof("slab transparent proof");
@@ -3189,13 +3421,14 @@ fn prove_transparent_at<E: MulField>(
     // of `pub_io`, which the statement absorbed with the commitment carries: the transcript holds
     // the header word `WIREGEN2` in place of the constraint lists.
     let wiring_proof = p.run(&plan.wiring.generated().over::<E>(), rng, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
-    let opening = if direct {
-        p.open_direct(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?
-    } else {
-        let p: SlabProver = same_type(p).map_err(|_| SlabCircuitError::Unsupported(FIXED_COS))?;
-        crate::hidden::from_320(p.open(&mut t).map_err(|e| SlabCircuitError::Transparent(SlabError::Pcs(e)))?)
-    };
-    Ok(SlabCircuitTransparentProof { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening })
+    Ok(PendingTransparentProof {
+        parts: TransparentParts { word_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof },
+        prover: p,
+        t,
+        table,
+        #[cfg(feature = "vulkan")]
+        _reservation,
+    })
 }
 
 /// Verify a [`SlabCircuitTransparentProof`] of `circuit` on `pub_io` under `context`, `target`
@@ -3211,6 +3444,43 @@ pub fn verify_slab_circuit_transparent(
     verify_slab_circuit_transparent_at(circuit, pub_io, context, target, dest, proof)
 }
 
+/// [`verify_slab_circuit_transparent`], returning the word receiver's claim: the value of the
+/// committed table's multilinear extension at the end of the inner word sum-check, a point whose
+/// coordinates inside the `words` segment were all drawn after the commitment (the others are the
+/// segment's selector bits).
+///
+/// The opening is analysed inside the Johnson radius (`dsig_binfield::accounting`), where a
+/// commitment has a list of codewords near it and each opening speaks of one of them. A later
+/// opening of the same commitment is of this proof's codeword, on the `words` segment, when it
+/// also opens this claim: two members that differ there agree at the point with probability at
+/// most the segment's variables over `|E|`, for each pair of the list.
+pub fn verify_slab_circuit_transparent_words_claim(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+) -> Result<crate::slab::Claim, SlabCircuitError> {
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None)
+}
+
+/// [`verify_slab_circuit_transparent`] of a proof finished with `extra`'s claims
+/// ([`PendingTransparentProof::finish`]): its one opening is of the proof's claims and of `extra`'s.
+/// The caller made `extra` by verifying the protocol that left the claims, on this proof's
+/// commitment; `None` is [`verify_slab_circuit_transparent`].
+pub fn verify_slab_circuit_transparent_with_claims(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+    extra: Option<&ExtraClaims>,
+) -> Result<crate::slab::Claim, SlabCircuitError> {
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, extra)
+}
+
 /// [`verify_slab_circuit_transparent`] over the challenge field `E`
 /// ([`prove_slab_circuit_transparent_at`]): the receivers and the opening at `E`.
 pub fn verify_slab_circuit_transparent_at<E: MulField>(
@@ -3221,7 +3491,7 @@ pub fn verify_slab_circuit_transparent_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitTransparentProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true)
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None).map(|_| ())
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
@@ -3244,10 +3514,12 @@ fn verify_transparent_opened(
     proof: &SlabCircuitTransparentProof,
     direct: bool,
 ) -> Result<(), SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, direct)
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, direct, None).map(|_| ())
 }
 
-/// [`verify_transparent_opened`] over the challenge field `E`.
+/// [`verify_transparent_opened`] over the challenge field `E`, returning the first claim, the word
+/// receiver's ([`verify_slab_circuit_transparent_words_claim`]).
+#[allow(clippy::too_many_arguments)]
 fn verify_transparent_at<E: MulField>(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -3256,7 +3528,8 @@ fn verify_transparent_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitTransparentProof<E>,
     direct: bool,
-) -> Result<(), SlabCircuitError> {
+    extra: Option<&ExtraClaims>,
+) -> Result<crate::slab::Claim<E>, SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>` (with the
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
     // parts under `DSIG_PCS_TRACE=1`.
@@ -3277,6 +3550,9 @@ fn verify_transparent_at<E: MulField>(
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+        if extra.is_some() {
+            return Err(SlabCircuitError::Unsupported(EXTRA_CLAIMS));
+        }
         return verify_transparent_rust(&plan, &statement, params, proof, direct);
     }
     let key = match cell.get() {
@@ -3292,10 +3568,18 @@ fn verify_transparent_at<E: MulField>(
     laps.lap("verify: plan");
     let (mut t, verdict) = crate::flat_lean::verify(&flat.binding, flat.runs, flat.batch).ok_or(SlabCircuitError::Refused)?;
     laps.lap("verify: sequence");
-    let claims = match verdict.reduced {
+    let words_claim = verdict.claims.first().cloned().ok_or(SlabCircuitError::Refused)?;
+    let mut claims = match verdict.reduced {
         Some(reduced) => vec![reduced],
         None => verdict.claims,
     };
+    if let Some(extra) = extra {
+        if !direct || claims.len() + extra.claims.len() > dsig_binfield::pcs::MAX_CLAIMS || extra.claims.iter().any(|(z, _)| z.len() != plan.layout.bit_vars()) {
+            return Err(SlabCircuitError::ProofShape);
+        }
+        extra.absorb(&mut t);
+        claims.extend(crate::hidden::from_320::<_, Vec<crate::slab::Claim<E>>>(extra.claims.clone()));
+    }
     // The opening's parameters and root are among the binding words the compiled sequence
     // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
     let commitment = &proof.opening.commitment;
@@ -3303,7 +3587,7 @@ fn verify_transparent_at<E: MulField>(
     dsig_binfield::pcs::verify_bound(&bound, commitment, &claims, &proof.opening.pcs, &mut t)
         .map_err(|e| SlabCircuitError::Opening(OpeningError::Pcs(e)))?;
     laps.lap("verify: opening");
-    Ok(())
+    Ok(words_claim)
 }
 
 pub use crate::flat_lean::{ReceiverRun, Receivers};
@@ -3445,12 +3729,13 @@ fn verify_transparent_rust<E: MulField>(
     params: BinPcsParams,
     proof: &SlabCircuitTransparentProof<E>,
     direct: bool,
-) -> Result<(), SlabCircuitError> {
+) -> Result<crate::slab::Claim<E>, SlabCircuitError> {
     let mut t = BinTranscript::new(TRANSPARENT_TRANSCRIPT_TAG);
     let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &proof.opening.commitment, params, statement, &mut t)
         .map_err(SlabCircuitError::Transparent)?
         .over::<E>();
     v.run(&plan.word_co, &proof.word_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::WordOps))?;
+    let words_claim = v.collected_claims().first().cloned().ok_or(SlabCircuitError::Refused)?;
     for (co, x) in plan.mul_cos.iter().zip(&proof.mul_proofs) {
         v.run(co, x, &mut t).map_err(|e| tr_err(e, SlabCircuitError::IntMul))?;
     }
@@ -3472,11 +3757,11 @@ fn verify_transparent_rust<E: MulField>(
     }
     v.run(&plan.wiring.generated().over::<E>(), &proof.wiring_proof, &mut t).map_err(|e| tr_err(e, SlabCircuitError::Wiring))?;
     if direct {
-        return v.finish_direct(&proof.opening, &mut t).map_err(SlabCircuitError::Opening);
+        return v.finish_direct(&proof.opening, &mut t).map(|()| words_claim).map_err(SlabCircuitError::Opening);
     }
     let v: SlabVerifier = same_type(v).map_err(|_| SlabCircuitError::Unsupported(FIXED_COS))?;
     let opening = (&proof.opening as &dyn core::any::Any).downcast_ref::<SlabOpening>().ok_or(SlabCircuitError::Unsupported(FIXED_COS))?;
-    v.finish(opening, &mut t).map_err(SlabCircuitError::Opening)
+    v.finish(opening, &mut t).map(|()| words_claim).map_err(SlabCircuitError::Opening)
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -398,3 +398,5 @@ semvm-twist	panzk-zkvm	lib	-	sem_vm::twist_tests sem_vm::twist_port_shape_tests	
 semvm-twist	panzk-zkvm	test:sem_vm_twist_ports	-	-	light	-	--nocapture
 purerust	dsig-slab	lib	-	native:: slab_circuit::tests::rust_receivers	light	-	-
 purerust	panzk-zkvm	test:slot_receive	lean-native	a_ altered_receipts random_alterations	light	-	--nocapture
+bankstep-seam	dsig-slab	lib	-	window::tests	light	-	-
+bankstep-seam	panzk-zkvm	lib	-	solana_slot::seam::tests	light	-	--nocapture
