@@ -27,7 +27,8 @@
 //!   lookup and wiring coprocessors.
 //! * [`deferred`]: a block of slab circuits whose arx call instances are proved once, in a table
 //!   proof of their own, linked to each circuit's port words (`Dsig.Compiler.SlabCallDefer`).
-//! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table.
+//! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table, and
+//!   "at most one bit of a field is set" from two evaluations ([`twist::one_hot`]).
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
 //!

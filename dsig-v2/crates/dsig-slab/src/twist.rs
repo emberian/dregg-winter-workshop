@@ -1263,6 +1263,7 @@ pub fn verify_umem_chain(
 }
 
 pub mod mem_port;
+pub mod one_hot;
 
 #[cfg(test)]
 mod cutclaim;

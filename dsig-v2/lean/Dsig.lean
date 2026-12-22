@@ -57,6 +57,8 @@ import Dsig.Piop.TwistWideVerifier
 import Dsig.Piop.TwistWideStages
 import Dsig.Piop.TwistWideEndToEnd
 import Dsig.Piop.TwistWideChar2
+import Dsig.Piop.TwistFrobeniusOneHot
+import Dsig.Piop.BinaryRouter
 import Dsig.Piop.PointerLinkMirror
 import Dsig.Piop.PointerLinkBatch
 import Dsig.Piop.PointerLinkSound

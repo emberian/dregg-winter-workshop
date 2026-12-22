@@ -442,3 +442,4 @@ ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_batch_is_proved_over
 hiding-memory	dsig-binfield	lib	-	pcs::tests::a_code_made_by_parts_commits_and_opens_as_the_kept_one	light	-	-
 hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-
 hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-
+mag-router	dsig-slab	lib	-	twist::one_hot::tests	light	-	-

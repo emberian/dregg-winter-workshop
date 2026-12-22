@@ -890,6 +890,21 @@ impl ApprovedHidingPayload for crate::twist::TwistLaneProof {
     }
 }
 
+impl<E: ChallengeField> payload_seal::Sealed for crate::twist::one_hot::FrobeniusOneHotProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::twist::one_hot::FrobeniusOneHotProof<E> {
+    fn payload_field_count(&self) -> Option<usize> {
+        if !self.rounds.iter().all(|r| r.len() == 4) {
+            return None;
+        }
+        self.rounds.len().checked_mul(4)?.checked_add(self.evals.len().checked_mul(2)?)
+    }
+
+    /// Two products a field: its cube.
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        self.evals.len().checked_mul(2) == Some(shape.products) && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
 impl payload_seal::Sealed for crate::aligned_link::AlignedLinkProof {}
 impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
     fn payload_field_count(&self) -> Option<usize> {
