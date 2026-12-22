@@ -23,8 +23,9 @@ with `M = Prop`, `x = Type`, `y = False` neither side has a type, and a typed eq
 * `typed_bridge_accepted`, `typed_bridgeAt_accepted`: the same certificate with a motive
   `TwoProp → Prop` is accepted. The conclusion relates two proofs of one proposition.
 
-That no certificate whatever proves `False` over `Teeth.E` is consistency of the judgment on that
-environment. It is not claimed here; it needs a model.
+That no derivation whatever proves `False` over `Teeth.E` needs a model, and is
+`PanZk.ZkLean.KernelConsistency`: with no hypothesis for derivations that type only the sorts below
+three, and with set models of every finite height for all of them.
 -/
 import PanZk.ZkLean.Teeth
 import Dsig.Tactics.StdAxioms
