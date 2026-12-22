@@ -11,11 +11,15 @@ The widths are visible in the operations. A region's record is its eight words a
 carried inputs (`CompiledSemRegion.record`); a call port reads the callee's eight words and the
 `carry` the call passes (`CallPort.vals`); a hash port of the lookup is its inputs and four outputs.
 `wfOp b src` asks, of one operation of region `src`: a hash takes eight words; an adjacent call
-passes `src.ncarry` words; a call anchored at row 0 of region `t` names a region of the book, and
-every region of the book with that id carries as many words as the call passes; and there is no
-static read, table, block or memory port. Aligned hashes, pointer calls and the extension-field
-operations ask nothing. `linksWF_of_ops` concludes `LinksWF` from a linear scan of the operation
-lists: no region is compiled.
+passes `src.ncarry` words; a call anchored at row 0 of region `t`, and a static read of region `t`
+(keyed with carried inputs `cs`, or by position with `n` carried words), names a region of the
+book, and every region of the book with that id carries as many words as the port reads
+(`carriesAt`). A public table read asks nothing: the region normalizes the table to the width of
+its oracle words (`normTbl`). Aligned hashes, pointer calls, hosted circuits (`block`), the read and
+write of a memory access (`twistRd`, `twistWr`) and the extension-field operations ask nothing:
+no port whose width `LinksWF` constrains reads their effects (a Twist port's lane width is its
+own digit layout, checked by the Twist argument). `linksWF_of_ops` concludes `LinksWF` from a
+linear scan of the operation lists: no region is compiled.
 -/
 
 namespace PanZk.Zkvm.SemVmLinks
@@ -27,14 +31,26 @@ open PanZk.Zkvm.SemVmRefine
 
 set_option autoImplicit false
 
+/-- Some region of `b` has id `t`, and every region of `b` with that id carries `n` words: the
+condition under which a port that reads a lane of region `t` with `n` carried words has the width
+of that region's record. -/
+def carriesAt (b : SemBook) (t n : Nat) : Bool :=
+  b.srcs.any (fun s => s.regionId == t) && b.srcs.all (fun s => s.regionId != t || s.ncarry == n)
+
+theorem carriesAt_spec {b : SemBook} {t n : Nat} (h : carriesAt b t n = true) :
+    (∃ s ∈ b.srcs, s.regionId = t) ∧ ∀ s ∈ b.srcs, s.regionId = t → s.ncarry = n := by
+  simp only [carriesAt, Bool.and_eq_true, List.any_eq_true, List.all_eq_true, beq_iff_eq, Bool.or_eq_true,
+    bne_iff_ne, ne_eq] at h
+  obtain ⟨⟨s, hs, hst⟩, hall⟩ := h
+  exact ⟨⟨s, hs, hst⟩, fun s' hs' hst' => (hall s' hs').resolve_left (fun hn => hn hst')⟩
+
 /-- An operation of region `src` of book `b` whose ports have their links' widths. -/
 def wfOp (b : SemBook) (src : SemSrc) : SOp → Bool
   | .hash _ ins => ins.length == 8
   | .call _ _ _ _ cs adj => !adj || cs.length == src.ncarry
-  | .callRow0 _ t _ _ cs => b.srcs.any (fun s => s.regionId == t) &&
-      b.srcs.all (fun s => s.regionId != t || s.ncarry == cs.length)
-  | .look .. | .peek .. | .tread .. => false
-  | .block .. | .twistRd .. | .twistWr .. => false
+  | .callRow0 _ t _ _ cs => carriesAt b t cs.length
+  | .look _ t _ _ _ cs => carriesAt b t cs.length
+  | .peek _ t _ n => carriesAt b t n
   | _ => true
 
 /-- The same property of a compiled effect. -/
@@ -43,7 +59,8 @@ def WfEffect (b : SemBook) (src : SemSrc) : Effect → Prop
       (p.adj = false → ∀ t, p.row0 = some t →
         (∃ s ∈ b.srcs, s.regionId = t) ∧ ∀ s ∈ b.srcs, s.regionId = t → s.ncarry = p.carry.length)
   | .hash _ ins outs => ins.length + outs.length = 12
-  | .look _ | .tread _ => False
+  | .look p => (∃ s ∈ b.srcs, s.regionId = p.src) ∧ ∀ s ∈ b.srcs, s.regionId = p.src → 6 + s.ncarry = p.vals.length
+  | .tread p => ∀ row ∈ p.tbl, row.length = p.vals.length
   | _ => True
 
 section Wf
@@ -141,14 +158,38 @@ theorem wfSt_stepOp {b : SemBook} {src : SemSrc} (st : RSt) (op : SOp) (hop : wf
     intro e he
     rw [List.mem_singleton] at he
     subst he
-    simp only [wfOp, Bool.and_eq_true, List.any_eq_true, List.all_eq_true, beq_iff_eq, Bool.or_eq_true,
-      bne_iff_ne, ne_eq] at hop
-    obtain ⟨⟨s, hs, hst⟩, hall⟩ := hop
+    obtain ⟨hex, hall⟩ := carriesAt_spec hop
     refine ⟨fun hadj => by simp at hadj, fun _ t' ht => ?_⟩
     simp only [Option.some.injEq] at ht
     subst ht
     simp only [matList_length, List.length_map]
-    exact ⟨⟨s, hs, hst⟩, fun s' hs' hst' => (hall s' hs').resolve_left (fun hn => hn hst')⟩
+    exact ⟨hex, hall⟩
+  case look c t pos a0 a1 cs =>
+    refine h.cons (es := [_]) (by simp only [stepOp, opLook, pushVals, M, L, E]; rfl) ?_
+    intro e he
+    rw [List.mem_singleton] at he
+    subst he
+    obtain ⟨hex, hall⟩ := carriesAt_spec hop
+    refine ⟨hex, fun s hs hst => ?_⟩
+    simp only [List.length_append, List.length_cons, List.length_nil, matList_length, List.length_map,
+      hall s hs hst]
+  case peek c t pos n =>
+    refine h.cons (es := [_]) (by simp only [stepOp, opPeek, pushVals, M, E]; rfl) ?_
+    intro e he
+    rw [List.mem_singleton] at he
+    subst he
+    obtain ⟨hex, hall⟩ := carriesAt_spec hop
+    refine ⟨hex, fun s hs hst => ?_⟩
+    simp only [List.length_map, List.length_range, hall s hs hst]
+  case tread c key tbl pos n =>
+    refine h.cons (es := [_]) (by simp only [stepOp, opTread, pushVals, M, E]; rfl) ?_
+    intro e he
+    rw [List.mem_singleton] at he
+    subst he
+    intro row hrow
+    simp only [normTbl, List.mem_map] at hrow
+    obtain ⟨r, _, rfl⟩ := hrow
+    simp only [normRow_length, List.length_map, List.length_range]
   case hashAl ins nout =>
     exact h.cons (es := [_]) (by simp only [stepOp, opHashAl, L]; rfl) (by simp [WfEffect])
   case mul a c =>
@@ -161,6 +202,12 @@ theorem wfSt_stepOp {b : SemBook} {src : SemSrc} (st : RSt) (op : SOp) (hop : wf
     exact h.cons (es := [_, _]) (by simp only [stepOp, opHashRead, pushVal, M, E]; rfl) (by simp [WfEffect])
   case hashAlloc c v0 v1 v2 v3 =>
     exact h.cons (es := [_]) (by simp only [stepOp, opHashAlloc, pushVal, L, E]; rfl) (by simp [WfEffect])
+  case block c ins =>
+    exact h.cons (es := [_]) (by simp only [stepOp, opBlock, L]; rfl) (by simp [WfEffect])
+  case twistRd p cell c a =>
+    exact h.cons (es := [_]) (by simp only [stepOp, opTwistRd, pushVal, M, E]; rfl) (by simp [WfEffect])
+  case twistWr cell v =>
+    exact h.cons (es := [_]) (by simp only [stepOp, opTwistWr, M]; rfl) (by simp [WfEffect])
   all_goals
     exact h.of_eq (by simp only [stepOp, opAnd, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
       trapState, pushVal, A, I, E])
@@ -245,6 +292,16 @@ theorem regionWF_of_ops (b : SemBook) (src : SemSrc) (hops : src.ops.all (wfOp b
           refine ⟨hex, fun s hs hst => ?_⟩
           show (compile s).record.length = cp.vals.length
           rw [record_length, callPort_vals_length, hall s hs hst]
+    case look lp =>
+      simp only [staticPortOf, Option.mem_def, Option.some.injEq] at hkp
+      subst hkp
+      obtain ⟨hex, hall⟩ := hW
+      refine ⟨hex, fun s hs hst => ?_⟩
+      show (compile s).record.length = lp.portVals.length
+      have := hall s hs hst
+      rw [record_length]
+      simp only [LookPort.portVals, List.length_append, List.length_cons, List.length_nil]
+      omega
     all_goals simp_all [staticPortOf, WfEffect]
 
 /-- **A book whose operations pass the scan meets `LinksWF`**, `trace_sound`'s `hwf`. -/
