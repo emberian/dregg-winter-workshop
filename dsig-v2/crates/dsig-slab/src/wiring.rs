@@ -1968,6 +1968,24 @@ impl<E: MulField> Coprocessor<E> for ExplicitWiring<'_, E> {
     }
 }
 
+impl<E: MulField> CoProver<E> for ExplicitWiring<'_, E> {
+    type Proof = WiringProof<E>;
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof<E>, Vec<Claim<E>>), WiringError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl<E: MulField> CoVerifier<E> for ExplicitWiring<'_, E> {
+    type Proof = WiringProof<E>;
+    type Error = WiringError;
+
+    fn verify(&self, layout: &Layout, proof: &WiringProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, WiringError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
 /// The header word of a generated wiring ([`Wiring::generated`]): `"WIREGEN2"` read as a
 /// little-endian word.
 pub const WIREGEN2: u64 = u64::from_le_bytes(*b"WIREGEN2");
@@ -3708,6 +3726,39 @@ mod compact_wiring_tests {
         let mut oob3 = Wiring::default();
         oob3.equal_strided(0, usize::MAX, 0, 64, 3, 64);
         assert!(matches!(oob3.weights(&layout, &mut BinTranscript::new(b"oob")), Err(WiringError::Position)));
+    }
+
+    /// The wiring's transparent run over `GF(2^192)` as over `GF(2^320)`: the same constraints prove and verify at either with
+    /// a shorter proof at three words a value, and a table with one bit changed is refused at either.
+    #[test]
+    fn explicit_wiring_proves_transparently_at_192_as_at_320() {
+        fn at<E: MulField>() -> usize {
+            let (layout, w, words, tamper_bits) = rich_fixture();
+            let co = w.explicit().over::<E>();
+            let (target, dest) = (BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+            let run = |words: Vec<u64>| -> Result<usize, ()> {
+                let mut rng = XofRng::from_seed([0xA5; 32]);
+                let mut tp = BinTranscript::new(b"explicit-widths");
+                let mut sp = SlabProver::commit(layout.clone(), words, target, dest, b"cw", &mut tp).unwrap().over::<E>();
+                let proof = sp.run(&co, &mut rng, &mut tp).map_err(|_| ())?;
+                let open = sp.open_direct(&mut tp).map_err(|_| ())?;
+                let mut tv = BinTranscript::new(b"explicit-widths");
+                let mut sv = SlabVerifier::new(layout.clone(), &open.commitment, target, dest, b"cw", &mut tv).unwrap().over::<E>();
+                sv.run(&co, &proof, &mut tv).map_err(|_| ())?;
+                sv.finish_direct(&open, &mut tv).map_err(|_| ())?;
+                Ok(proof.to_bytes().len())
+            };
+            let len = run(words.clone()).expect("the constraints hold");
+            for (i, &bit) in tamper_bits.iter().enumerate() {
+                let mut bad = words.clone();
+                let flipped = !get_bit(&bad, bit);
+                set_bit(&mut bad, bit, flipped);
+                assert!(run(bad).is_err(), "bit {i} changed");
+            }
+            len
+        }
+        let (narrow, wide) = (at::<dsig_binfield::BinExt192>(), at::<BinExt>());
+        assert!(narrow < wide, "{narrow} bytes at three words, {wide} at five");
     }
 }
 

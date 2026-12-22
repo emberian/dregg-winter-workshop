@@ -671,8 +671,8 @@ impl ApprovedHidingPayload for crate::word_ops::SimdWordAndProof {
     }
 }
 
-impl payload_seal::Sealed for crate::word_ops::RaggedSimdWordAndProof {}
-impl ApprovedHidingPayload for crate::word_ops::RaggedSimdWordAndProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::word_ops::RaggedSimdWordAndProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::word_ops::RaggedSimdWordAndProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         let k = self.finals.len();
         if k == 0 || self.inners.len() != k || self.seg_vals.len() != k {

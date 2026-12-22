@@ -5519,18 +5519,18 @@ impl<'a> RaggedRegionSpec<'a> {
 
 /// Transparent multi-region ragged proof produced by [`RaggedSimdWordAndCo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RaggedSimdWordAndProof {
+pub struct RaggedSimdWordAndProof<E: ChallengeField = BinExt> {
     /// `W = max_m (6 + row_vars_m + lane_vars_m)` shared degree-3 zerocheck rounds (`3` elements per round).
-    pub outer: Vec<Vec<BinExt>>,
+    pub outer: Vec<Vec<E>>,
     /// Per-region `[A_m~(r_m), B_m~(r_m), C_m~(r_m)]` at `r_m = r_outer[..w_m]`.
-    pub finals: Vec<[BinExt; 3]>,
+    pub finals: Vec<[E; 3]>,
     /// Per-region `6 + word_vars_m` degree-2 rank-1 collapsed inner sumcheck rounds.
-    pub inners: Vec<Vec<[BinExt; 2]>>,
+    pub inners: Vec<Vec<[E; 2]>>,
     /// Per-region final committed segment evaluation `m_{seg,m}~(rho_{step,m} || rho_{lane,m})`.
-    pub seg_vals: Vec<BinExt>,
+    pub seg_vals: Vec<E>,
 }
 
-impl RaggedSimdWordAndProof {
+impl<E: ChallengeField> RaggedSimdWordAndProof<E> {
     /// Number of active regions proved in this ragged batch.
     #[inline]
     pub fn num_regions(&self) -> usize {
@@ -5542,7 +5542,7 @@ impl RaggedSimdWordAndProof {
         let outer_elems: usize = self.outer.iter().map(Vec::len).sum();
         let inner_rounds: usize = self.inners.iter().map(Vec::len).sum();
         let k = self.finals.len();
-        BIN_EXT_BYTES * (outer_elems + 4 * k + 2 * inner_rounds)
+        E::BYTES * (outer_elems + 4 * k + 2 * inner_rounds)
     }
 
     /// Canonical little-endian binary serialization.
@@ -5562,31 +5562,39 @@ impl RaggedSimdWordAndProof {
         w.finish()
     }
 
-    /// Canonical little-endian binary decoder; rejects empty region lists, truncated/trailing bytes,
-    /// and oversized headers prior to buffer allocation.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Canonical little-endian binary decoder over `E`; rejects empty region lists, truncated/trailing
+    /// bytes, and oversized headers prior to buffer allocation. [`RaggedSimdWordAndProof::from_bytes`]
+    /// is its form at `GF(2^320)`, which callers name without a field.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let outer = r.rounds()?;
-        let k = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES + COUNT_BYTES)?;
+        let outer = r.field_rounds()?;
+        let k = r.count_within(usize::MAX, 4 * E::BYTES + COUNT_BYTES)?;
         if k == 0 {
             return None;
         }
-        let flat_finals = r.exts(k.checked_mul(3)?)?;
-        let finals: Vec<[BinExt; 3]> = flat_finals.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let flat_finals: Vec<E> = r.fields(k.checked_mul(3)?)?;
+        let finals: Vec<[E; 3]> = flat_finals.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let mut inners = Vec::with_capacity(k);
         for _ in 0..k {
             inners.push(read_quad_rounds(&mut r)?);
         }
-        let seg_vals = r.exts(k)?;
+        let seg_vals = r.fields(k)?;
         r.finish()?;
         Some(Self { outer, finals, inners, seg_vals })
+    }
+}
+
+impl RaggedSimdWordAndProof {
+    /// [`RaggedSimdWordAndProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
 /// Ragged characteristic-2 multi-region SIMD 64-bit word `BitAnd`/`Shift` coprocessor.
 ///
 /// Batches `K >= 1` active regions of arbitrary heterogeneous `(lane_vars, row_vars, word_vars)`
-/// dimensions into **one** shared `W = max_m w_m`-round degree-3 outer sumcheck over `GF(2^320)`
+/// dimensions into **one** shared `W = max_m w_m`-round degree-3 outer sumcheck over the challenge field
 /// (`w_m = 6 + row_vars_m + lane_vars_m`) weighted by batching power `alpha^m` and the degree-1
 /// characteristic-2 zero-suffix selector `chi_m(x_{w_m..W}) = prod_{j=w_m}^{W-1} (1 + x_j)`.
 ///
@@ -5598,12 +5606,14 @@ impl RaggedSimdWordAndProof {
 /// * **Rank-1 collapsed inner sumchecks:** each region `m` runs only `6 + word_vars_m` quadratic
 ///   inner rounds independent of `B_m = 2^{lane_vars_m}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RaggedSimdWordAndCo<'a> {
+pub struct RaggedSimdWordAndCo<'a, E: MulField = BinExt> {
     pub regions: Vec<RaggedRegionSpec<'a>>,
     max_outer_vars: usize,
     /// The digest of the regions' descriptions, which `bind` absorbs; none when the caller has
     /// bound them.
     digest: Option<[u8; 32]>,
+    /// The challenge field the proof runs over ([`Self::over`]).
+    field: core::marker::PhantomData<E>,
 }
 
 impl<'a> RaggedSimdWordAndCo<'a> {
@@ -5647,7 +5657,7 @@ impl<'a> RaggedSimdWordAndCo<'a> {
             dsig_field::keccak::turboshake256(&desc_bytes, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
             digest
         });
-        Ok(Self { regions: regions.to_vec(), max_outer_vars, digest })
+        Ok(Self { regions: regions.to_vec(), max_outer_vars, digest, field: core::marker::PhantomData })
     }
 
     /// Construct from named layout segments `(seg_name, lane_vars, system)`.
@@ -5658,6 +5668,14 @@ impl<'a> RaggedSimdWordAndCo<'a> {
             resolved.push(RaggedRegionSpec::new(seg, lane_vars, system));
         }
         Self::new(layout, &resolved)
+    }
+}
+
+impl<'a, E: MulField> RaggedSimdWordAndCo<'a, E> {
+    /// The same coprocessor over the challenge field `F` (made over `GF(2^320)` by
+    /// [`RaggedSimdWordAndCo::new`] and [`RaggedSimdWordAndCo::bound`]).
+    pub fn over<F: MulField>(self) -> RaggedSimdWordAndCo<'a, F> {
+        RaggedSimdWordAndCo { regions: self.regions, max_outer_vars: self.max_outer_vars, digest: self.digest, field: core::marker::PhantomData }
     }
 
     #[inline]
@@ -5742,7 +5760,7 @@ impl<'a> RaggedSimdWordAndCo<'a> {
         layout.position(r.seg, (lane << (BIT_VARS + wv)) | (word_idx << BIT_VARS) | bit_idx)
     }
 
-    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<BinExt>), WordOpsError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<E>, Vec<E>), WordOpsError> {
         if self.regions.is_empty() {
             return Err(WordOpsError::Segment);
         }
@@ -5756,10 +5774,10 @@ impl<'a> RaggedSimdWordAndCo<'a> {
             None => t.absorb_words(LABEL_RAGGED, &[]),
         }
         t.absorb_count(LABEL_RAGGED, self.regions.len());
-        let tau = t.draw_challenges(self.max_outer_vars);
-        let alpha = t.draw_challenge();
+        let tau: Vec<E> = t.draw_fields(self.max_outer_vars);
+        let alpha: E = t.draw_field();
         let mut alpha_pow = Vec::with_capacity(self.regions.len());
-        let mut cur = BinExt::ONE;
+        let mut cur = E::ONE;
         for idx in 0..self.regions.len() {
             alpha_pow.push(cur);
             if idx + 1 < self.regions.len() {
@@ -5770,20 +5788,20 @@ impl<'a> RaggedSimdWordAndCo<'a> {
     }
 }
 
-impl CoProver for RaggedSimdWordAndCo<'_> {
-    type Proof = RaggedSimdWordAndProof;
+impl<E: MulField> CoProver<E> for RaggedSimdWordAndCo<'_, E> {
+    type Proof = RaggedSimdWordAndProof<E>;
     type Error = WordOpsError;
 
-    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(RaggedSimdWordAndProof<E>, Vec<Claim<E>>), WordOpsError> {
         self.prove_in(table, rng, &mut Tx::plain(t))
     }
 }
 
-impl CoVerifier for RaggedSimdWordAndCo<'_> {
-    type Proof = RaggedSimdWordAndProof;
+impl<E: MulField> CoVerifier<E> for RaggedSimdWordAndCo<'_, E> {
+    type Proof = RaggedSimdWordAndProof<E>;
     type Error = WordOpsError;
 
-    fn verify(&self, layout: &Layout, proof: &RaggedSimdWordAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WordOpsError> {
+    fn verify(&self, layout: &Layout, proof: &RaggedSimdWordAndProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, WordOpsError> {
         self.verify_in(layout, proof, &mut Plain, t)
     }
 }
@@ -5791,8 +5809,8 @@ impl CoVerifier for RaggedSimdWordAndCo<'_> {
 /// One implementation for both modes. In the hiding mode the shared outer rounds, every region's
 /// finals, inner rounds and segment value are padded, and each region's gate `A_m B_m + C_m` is
 /// one product of hidden values.
-impl Coprocessor for RaggedSimdWordAndCo<'_> {
-    type Proof = RaggedSimdWordAndProof;
+impl<E: MulField> Coprocessor<E> for RaggedSimdWordAndCo<'_, E> {
+    type Proof = RaggedSimdWordAndProof<E>;
     type Error = WordOpsError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
@@ -5800,7 +5818,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
         HiddenShape { sends: 3 * self.max_outer_vars + per_region, products: self.regions.len() }
     }
 
-    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(RaggedSimdWordAndProof<E>, Vec<Claim<E>>), WordOpsError> {
         let (tau, alpha_pow) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let k_reg = self.regions.len();
 
@@ -5829,7 +5847,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
 
         let (outer, r_outer, finals) =
             prove_outer_zerocheck(self.max_outer_vars, &tau, packed_regions, LABEL_RAGGED_OUTER, tx);
-        let finals: Vec<[BinExt; 3]> =
+        let finals: Vec<[E; 3]> =
             finals.iter().map(|fin| tx.send(LABEL_RAGGED_FINALS, fin).try_into().expect("three finals sent")).collect();
         let gamma = tx.draw_challenge();
 
@@ -5851,7 +5869,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
                 r.system,
                 &eq_r_j,
                 r_i,
-                BinExt::ONE,
+                E::ONE,
                 gamma,
                 seg_words,
                 eq_lane.as_deref(),
@@ -5872,13 +5890,13 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
         Ok((RaggedSimdWordAndProof { outer, finals, inners, seg_vals }, claims))
     }
 
-    fn verify_in<A: Algebra>(
+    fn verify_in<A: Algebra<E>>(
         &self,
         layout: &Layout,
-        proof: &RaggedSimdWordAndProof,
+        proof: &RaggedSimdWordAndProof<E>,
         a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
+    ) -> Result<Vec<(Vec<E>, A::V)>, WordOpsError> {
         let (tau, alpha_pow) = self.bind(layout, &mut PublicHeader::new(t))?;
         let k_reg = self.regions.len();
         if proof.finals.len() != k_reg || proof.inners.len() != k_reg || proof.seg_vals.len() != k_reg {
@@ -5887,7 +5905,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
 
         let w_max = self.max_outer_vars;
         let (r_outer, f_outer) =
-            hidden::verify_rounds(a, t, LABEL_RAGGED_OUTER, A::V::from(BinExt::ZERO), &proof.outer, w_max, 3)
+            hidden::verify_rounds(a, t, LABEL_RAGGED_OUTER, A::V::from(E::ZERO), &proof.outer, w_max, 3)
                 .ok_or(WordOpsError::ProofShape)?;
         let mut fins = Vec::with_capacity(k_reg);
         let mut gates = Vec::with_capacity(k_reg);
@@ -5896,16 +5914,16 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             fins.push(fin);
             gates.push(gate);
         }
-        let gamma = t.challenge_ext();
+        let gamma: E = t.challenge_field();
 
         // Suffix zero-selector products `suf_chi[w] = prod_{j = w .. W - 1} (1 + r_outer[j])`.
-        let mut suf_chi = vec![BinExt::ONE; w_max + 1];
+        let mut suf_chi = vec![E::ONE; w_max + 1];
         for j in (0..w_max).rev() {
-            suf_chi[j] = suf_chi[j + 1] * (BinExt::ONE ^ r_outer[j]);
+            suf_chi[j] = suf_chi[j + 1] * (E::ONE ^ r_outer[j]);
         }
         // Note: `eq(tau[..w_m], r_outer[..w_m]) * prod_{j = w_m .. W - 1} eq(tau[j], r_outer[j]) == eq(tau, r_outer)`.
         let eq_tau_rho = eq_eval(&tau, &r_outer);
-        let mut weighted_gate_sum = A::V::from(BinExt::ZERO);
+        let mut weighted_gate_sum = A::V::from(E::ZERO);
         for ((r, gate), &weight) in self.regions.iter().zip(gates).zip(&alpha_pow) {
             weighted_gate_sum = weighted_gate_sum + gate * (weight * suf_chi[r.outer_vars()]);
         }
@@ -6824,6 +6842,68 @@ mod tests {
             assert_eq!(*fin, abc.each_ref().map(|v| mle_eval(v, &point[..vars])));
         }
         assert_eq!(a.challenge_ext(), b.challenge_ext());
+    }
+
+    /// The ragged batch over `GF(2^192)` as over `GF(2^320)`: two regions of unequal lanes prove, decode and verify at either,
+    /// the proof at three words a value is three fifths of the other, and a changed value is refused where it is checked.
+    #[test]
+    fn ragged_rows_prove_at_192_as_at_320() {
+        fn at<E: MulField>() -> usize {
+            let mut one = WordSystem::new(3);
+            one.push(BitAndEntry {
+                a: WordLin::word(0),
+                b: WordLin::shifted(1, ShiftOp::Rotr64(19)),
+                c: WordLin::word(2).xor_with(&WordLin::from_const(0xCAFE_BABE_DEAD_BEEF)),
+            });
+            let mut many = WordSystem::from_entries(5, WordSystem::add32_pair(0, 1, 2, 3));
+            many.push(BitAndEntry {
+                a: WordLin::word(2),
+                b: WordLin::shifted(0, ShiftOp::Rotr64(13)),
+                c: WordLin::word(4).xor_with(&WordLin::from_const(0x1357_9BDF_2468_ACE0)),
+            });
+            let lv = 4usize;
+            let layout = Layout::new(&[("r0", SimdWordAndCo::segment_vars(&one, 0)), ("r1", SimdWordAndCo::segment_vars(&many, lv))]).unwrap();
+            let co = RaggedSimdWordAndCo::from_named(&layout, &[("r0", 0, &one), ("r1", lv, &many)]).unwrap().over::<E>();
+            let mut rng = XofRng::from_seed([0x19; 32]);
+            let (a, b) = (rng.next_u64(), rng.next_u64());
+            let lanes0 = vec![vec![a, b, (a & b.rotate_right(19)) ^ 0xCAFE_BABE_DEAD_BEEF]];
+            let lanes1: Vec<Vec<u64>> = (0..1usize << lv)
+                .map(|_| {
+                    let (a, b) = (rng.next_u64(), rng.next_u64());
+                    let (sum, carry) = add32_pair_witness(a, b);
+                    let w = vec![a, b, sum, carry, (sum & a.rotate_right(13)) ^ 0x1357_9BDF_2468_ACE0];
+                    assert!(many.eval_check(&w));
+                    w
+                })
+                .collect();
+            let mut words = vec![0u64; layout.words()];
+            co.fill_region(&layout, 0, &lanes0, &mut words);
+            co.fill_region(&layout, 1, &lanes1, &mut words);
+            let (target, dest) = (BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+            let mut tp = BinTranscript::new(b"test-ragged-widths");
+            let mut sp = SlabProver::commit(layout.clone(), words, target, dest, b"ragged", &mut tp).unwrap().over::<E>();
+            let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
+            let opening = sp.open_direct(&mut tp).unwrap();
+            assert_eq!(RaggedSimdWordAndProof::<E>::decode(&proof.to_bytes()).as_ref(), Some(&proof));
+            let verifier = |t: &mut BinTranscript| SlabVerifier::new(layout.clone(), &opening.commitment, target, dest, b"ragged", t).unwrap().over::<E>();
+            let mut tv = BinTranscript::new(b"test-ragged-widths");
+            let mut sv = verifier(&mut tv);
+            sv.run(&co, &proof, &mut tv).unwrap();
+            sv.finish_direct(&opening, &mut tv).unwrap();
+            for m in 0..2 {
+                let mut bad = proof.clone();
+                bad.finals[m][2] ^= E::ONE;
+                let mut t = BinTranscript::new(b"test-ragged-widths");
+                assert_eq!(verifier(&mut t).run(&co, &bad, &mut t), Err(SlabError::Coprocessor(WordOpsError::OuterFinal)));
+                let mut bad = proof.clone();
+                bad.seg_vals[m] ^= E::ONE;
+                let mut t = BinTranscript::new(b"test-ragged-widths");
+                assert_eq!(verifier(&mut t).run(&co, &bad, &mut t), Err(SlabError::Coprocessor(WordOpsError::InnerFinal)));
+            }
+            proof.byte_len()
+        }
+        let (narrow, wide) = (at::<dsig_binfield::BinExt192>(), at::<BinExt>());
+        assert_eq!(5 * narrow, 3 * wide);
     }
 
     #[test]
