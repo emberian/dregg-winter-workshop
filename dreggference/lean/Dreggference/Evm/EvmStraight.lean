@@ -12,9 +12,12 @@ states that `evalStmt` of the same statement, at every hidden stack depth and
 from every frame state whose world is `w`, whose memory bytes are `F` and whose
 local stack reads `st`, either halts exceptionally or continues with world `w`,
 memory bytes `F'` and stack `st'`, where `prun` returned `(F', st')`. The
-operations are the pushes, `DUP`, `SWAP`, `POP`, `ADD`, `MULMOD`, `LT`, `GT`,
-`EQ`, `ISZERO`, `AND`, `OR`, `XOR`, `SHL`, `SHR`, `CALLDATALOAD`, `MLOAD` and
-`MSTORE`; any other statement makes `prun` return `none`. Since `prun` is a
+operations are the pushes, `DUP`, `SWAP`, `POP`, `ADD`, `MUL`, `SUB`, `DIV`,
+`MOD`, `ADDMOD`, `MULMOD`, `LT`, `GT`, `EQ`, `ISZERO`, `AND`, `OR`, `XOR`, `SHL`,
+`SHR`, `KECCAK256`, `CALLDATALOAD`, `CALLDATASIZE`, `CALLDATACOPY`, `MLOAD`,
+`MSTORE`, `MSTORE8` and `MCOPY`; any other statement makes `prun` return `none`.
+`CALLVALUE` reads the context rather than the call data, so it is not in `prun`;
+`line_callvalue_eq` gives its exact word. Since `prun` is a
 plain recursive function, a run over symbolic words reduces by unfolding, so a
 fixed straight-line routine gets its exact word-level meaning by `rfl`.
 
@@ -339,6 +342,9 @@ def pcore (cd : Bytes) (n : Nat) (F : Nat → UInt8) (st : List Nat) : Option PS
   | 0x01, a :: c :: r => some (F, (a + c) % 2 ^ 256 :: r)
   | 0x02, a :: c :: r => some (F, (a * c) % 2 ^ 256 :: r)
   | 0x03, a :: c :: r => some (F, (2 ^ 256 + a - c) % 2 ^ 256 :: r)
+  | 0x04, a :: c :: r => some (F, a / c :: r)
+  | 0x06, a :: c :: r => some (F, (if c = 0 then 0 else a % c) :: r)
+  | 0x08, a :: c :: m :: r => some (F, (if m = 0 then 0 else (a + c) % m) :: r)
   | 0x09, a :: c :: m :: r => some (F, (if m = 0 then 0 else a * c % m) :: r)
   | 0x10, a :: c :: r => some (F, (if a < c then 1 else 0) :: r)
   | 0x11, a :: c :: r => some (F, (if c < a then 1 else 0) :: r)
@@ -351,10 +357,12 @@ def pcore (cd : Bytes) (n : Nat) (F : Nat → UInt8) (st : List Nat) : Option PS
   | 0x1c, a :: c :: r => some (F, (c >>> a) :: r)
   | 0x20, a :: c :: r => some (F, (Bytes.keccak (rd F a c)).toNat :: r)
   | 0x35, a :: r => some (F, Bytes.toNat (cd.sliceD a 32 0) :: r)
+  | 0x36, r => some (F, cd.length % 2 ^ 256 :: r)
   | 0x37, d :: o :: n :: r => some (upd F d (cd.sliceD o n 0), r)
   | 0x50, _ :: r => some (F, r)
   | 0x51, a :: r => some (F, Bytes.toNat (rd F a 32) :: r)
   | 0x52, a :: v :: r => some (upd F a (Nat.toU256 v).toBytes, r)
+  | 0x53, a :: v :: r => some (upd F a [UInt8.ofNat v], r)
   | 0x5e, d :: o :: n :: r => some (upd F d (rd F o n), r)
   | _, _ => none
 
@@ -407,6 +415,90 @@ theorem mulmod_toNat (x y z : U256) :
   by_cases h : z = 0
   · subst h; rw [U256.mulmod, ite_eq_left rfl]; rfl
   · rw [U256.toNat_mulmod h, ite_eq_right (U256.toNat_ne_zero h)]
+
+theorem div_toNat (x y : U256) : (x / y).toNat = x.toNat / y.toNat := by
+  by_cases hy : y = 0
+  · subst hy
+    show (U256.divMod x 0).fst.toNat = _
+    rw [U256.divMod, ite_eq_left rfl, U256.toNat_zero, Nat.div_zero]
+  · exact U256.toNat_div hy
+
+theorem mod_toNat (x y : U256) :
+    (x % y).toNat = if y.toNat = 0 then 0 else x.toNat % y.toNat := by
+  by_cases hy : y = 0
+  · subst hy
+    show (U256.divMod x 0).snd.toNat = _
+    rw [U256.divMod, ite_eq_left rfl, U256.toNat_zero, ite_eq_left rfl]
+  · rw [U256.toNat_mod hy, ite_eq_right (U256.toNat_ne_zero hy)]
+
+theorem addmod_toNat (x y z : U256) :
+    (U256.addmod x y z).toNat = if z.toNat = 0 then 0 else (x.toNat + y.toNat) % z.toNat := by
+  by_cases h : z = 0
+  · subst h; rw [U256.addmod, ite_eq_left rfl]; rfl
+  · rw [U256.toNat_addmod h, ite_eq_right (U256.toNat_ne_zero h)]
+
+/-- The byte `MSTORE8` writes is the word's low byte. -/
+theorem mstore8_byte (y : U256) : (y : U128 × U128).2.2.toUInt8 = UInt8.ofNat y.toNat := by
+  apply UInt8.toNat_inj.mp
+  rw [UInt8.toNat_ofNat', UInt64.toNat_toUInt8]
+  show _ = ((Prod.fst (y : U128 × U128)).toNat <<< 128 ||| U128.toNat (Prod.snd (y : U128 × U128))) % 2 ^ 8
+  unfold U128.toNat
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [Nat.testBit_mod_two_pow, Nat.testBit_or, Nat.testBit_shiftLeft]
+  by_cases h : i < 8
+  · simp [h, show ¬ (128 ≤ i) by omega, show ¬ (64 ≤ i) by omega]
+  · simp [h]
+
+/-- A word read from the context (`CALLVALUE`, `CALLDATASIZE`, ...): it pushes `n` and keeps world
+and memory. -/
+theorem line_context_eq (hR : HaltOk R) {b : UInt8} {op : PlainOp} {read : Word.View → U256}
+    {cost : Nat} (hdec : primOpToNextOp (.coreOp b) = some (.plain op))
+    (hf : PlainOp.family op = .word (WordRow.context cost read)) {n : Nat}
+    (hn : ∀ (pc ms : Nat) (rd : Bytes) (gl : Nat), (read ⟨⟨pc, ctx⟩, ms, rd, gl⟩).toNat = n)
+    (st : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F st) (Line w F (n :: st)) R (.prim (.coreOp b)) :=
+  hoare_plainH hR hdec fun s hs s' hst => by
+    obtain ⟨x, rest', hst', hout, hmem, hw⟩ := word_post hf hst
+    simp only [WordRow.context, Words.toList, List.nil_append] at hst' hout
+    rw [← hst', pad_stack] at hout
+    have := line_post hs ⟨hw, by rw [hmem]⟩ (read _ :: s.machine.stack) (by rw [hout]; rfl)
+    simpa [hs.2.2, hn] using this
+
+/-- `CALLVALUE` pushes the call's value. -/
+theorem line_callvalue_eq (hR : HaltOk R) (st : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F st) (Line w F (ctx.value.toNat :: st)) R
+      (.prim (.coreOp 0x34)) :=
+  line_context_eq hR (op := .callvalue) (by decide) rfl (fun _ _ _ _ => rfl) st
+
+/-- `CALLDATASIZE` pushes the length of the call data. -/
+theorem line_calldatasize_eq (hR : HaltOk R) (st : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F st) (Line w F (ctx.calldata.length % 2 ^ 256 :: st)) R
+      (.prim (.coreOp 0x36)) :=
+  line_context_eq hR (op := .calldatasize) (by decide) rfl
+    (fun _ _ _ _ => by rw [U256.toNat_toU256]; rfl) st
+
+/-- `MSTORE8` writes the low byte of `v` at `a` and keeps the world. -/
+theorem line_mstore8 (hR : HaltOk R) (a v : Nat) (r : List Nat) :
+    EvmHoare fns ctx rank hidden (Line w F (a :: v :: r)) (Line w (upd F a [UInt8.ofNat v]) r) R
+      (.prim (.coreOp 0x53)) :=
+  hoare_plainH hR (op := .mstore8) (by decide) fun s0 hs s' hst => by
+    obtain ⟨x, y, rest, hl, hx, hy, hr⟩ := map_cons2 hs.2.2
+    obtain ⟨m', hm, rfl⟩ := mem_ok rfl hst
+    obtain ⟨_, ⟨a, b⟩, rest', pushed, hstk, _, happ, hout, _, _⟩ := MemoryRow.step_ok hm
+    have e : x :: y :: (rest ++ List.replicate hidden 0) = (a : U256) :: (b : U256) :: rest' := by
+      rw [← List.cons_append, ← List.cons_append, ← hl]; exact hstk
+    injection e with e1 e2
+    injection e2 with e2 e3
+    subst e1; subst e2; subst e3
+    simp only [MemoryEffect.apply, Option.some.injEq, Prod.mk.injEq] at happ
+    obtain ⟨hmem, hp⟩ := happ
+    subst hp
+    refine ⟨hs.1, ?_, ?_⟩
+    · show mb m'.memory = _
+      rw [← hmem, mb_write', show mb (padHiddenStack hidden s0).machine.memory = F from hs.2.1, hx,
+        mstore8_byte, hy]
+    · rw [strip_stack hidden _ rest (by show m'.stack = _; rw [hout]; rfl), hr]
 
 /-- `KECCAK256` pushes the hash of the bytes it reads and keeps world and memory. -/
 theorem line_keccak256 (hR : HaltOk R) (a n : Nat) (r : List Nat) :
@@ -500,6 +592,12 @@ theorem pcore_sound (hR : HaltOk R) (b : UInt8) {F : Nat → UInt8} {st : List N
           (g := fun a c => (a * c) % 2 ^ 256) (fun x y => by rw [U256.toNat_mul]; rfl) _ _ _
       · exact line_binary hR (b := UInt8.ofNat 0x03) (op := .sub) (by decide) rfl
           (g := fun a c => (2 ^ 256 + a - c) % 2 ^ 256) (fun x y => by rw [U256.toNat_sub]; rfl) _ _ _
+      · exact line_binary hR (b := UInt8.ofNat 0x04) (op := .div) (by decide) rfl
+          (g := fun a c => a / c) (fun x y => div_toNat x y) _ _ _
+      · exact line_binary hR (b := UInt8.ofNat 0x06) (op := .mod) (by decide) rfl
+          (g := fun a c => if c = 0 then 0 else a % c) (fun x y => mod_toNat x y) _ _ _
+      · exact line_ternary hR (b := UInt8.ofNat 0x08) (op := .addmod) (by decide) rfl
+          (g := fun a c m => if m = 0 then 0 else (a + c) % m) (fun x y z => addmod_toNat x y z) _ _ _ _
       · exact line_ternary hR (b := UInt8.ofNat 0x09) (op := .mulmod) (by decide) rfl
           (g := fun a c m => if m = 0 then 0 else a * c % m) (fun x y z => mulmod_toNat x y z) _ _ _ _
       · exact line_binary hR (b := UInt8.ofNat 0x10) (op := .lt) (by decide) rfl
@@ -524,10 +622,12 @@ theorem pcore_sound (hR : HaltOk R) (b : UInt8) {F : Nat → UInt8} {st : List N
       · exact line_unary hR (b := UInt8.ofNat 0x35) (op := .calldataload) (by decide) rfl
           (g := fun a => Bytes.toNat (ctx.calldata.sliceD a 32 0))
           (fun x _ _ _ _ => Sym.Bytes.toU256_toNat _ (by simp [List.sliceD])) _ _
+      · exact line_calldatasize_eq hR _
       · exact line_cdcopy hR _ _ _ _
       · exact line_pop hR _ _
       · exact line_mload hR _ _
       · exact line_mstore hR _ _ _
+      · exact line_mstore8 hR _ _ _
       · exact line_memcopy hR _ _ _ _
 
 theorem pstep_sound (hR : HaltOk R) (p : PrimOp) {F : Nat → UInt8} {st : List Nat} {σ : PS}
@@ -565,11 +665,13 @@ theorem prun_sound (hR : HaltOk R) : ∀ (stmt : EvmStmt) {F : Nat → UInt8} {s
 theorem set_keep (s : Frame.State) (l : List U256) : Keep s (setStateStack s l) := ⟨rfl, rfl⟩
 
 /-- A call: the body, run on an empty local stack below which the caller's words are hidden,
-goes from `F` to `F'`; the caller's stack comes back unchanged. -/
-theorem hoare_callFn (hR : HaltOk R) {idx : Nat} {fn : EvmFn} (hidx : idx < rank)
-    (hfn : fns[idx]? = some fn) {F F' : Nat → UInt8} {st : List Nat}
-    (hbody : ∀ h, EvmHoare fns ctx idx h (Line w F []) (Line w F' []) R fn.body) :
-    EvmHoare fns ctx rank hidden (Line w F st) (Line w F' st) R (.callFn idx) := by
+goes from `F` to some memory `G` with `Pg G`; the caller's stack comes back unchanged. -/
+theorem hoare_callFn_ex (hR : HaltOk R) {idx : Nat} {fn : EvmFn} (hidx : idx < rank)
+    (hfn : fns[idx]? = some fn) {F : Nat → UInt8} {Pg : (Nat → UInt8) → Prop} {st : List Nat}
+    (hbody : ∀ h, EvmHoare fns ctx idx h (Line w F [])
+      (fun t => ∃ G, Pg G ∧ Line w G [] t) R fn.body) :
+    EvmHoare fns ctx rank hidden (Line w F st) (fun t => ∃ G, Pg G ∧ Line w G st t) R
+      (.callFn idx) := by
   intro s hs
   obtain ⟨r, rfl⟩ : ∃ r, rank = r + 1 := ⟨rank - 1, by omega⟩
   simp only [evalStmt, show idx < r + 1 from hidx, ↓reduceIte, hfn]
@@ -614,7 +716,17 @@ theorem hoare_callFn (hR : HaltOk R) {idx : Nat} {fn : EvmFn} (hidx : idx < rank
               | ok s6 =>
                 obtain ⟨_, k6⟩ := glue_jumpdest_ok h6
                 have k' := (pad_keep _ sRet).trans (k5.trans (k6.trans (set_keep s6 s.machine.stack)))
-                exact ⟨k'.1.trans spec.1, k'.2.trans spec.2.1, hs.2.2⟩
+                obtain ⟨G, hg, hl⟩ := spec
+                exact ⟨G, hg, k'.1.trans hl.1, k'.2.trans hl.2.1, hs.2.2⟩
+
+/-- A call whose body goes from `F` to `F'`. -/
+theorem hoare_callFn (hR : HaltOk R) {idx : Nat} {fn : EvmFn} (hidx : idx < rank)
+    (hfn : fns[idx]? = some fn) {F F' : Nat → UInt8} {st : List Nat}
+    (hbody : ∀ h, EvmHoare fns ctx idx h (Line w F []) (Line w F' []) R fn.body) :
+    EvmHoare fns ctx rank hidden (Line w F st) (Line w F' st) R (.callFn idx) :=
+  Tactics.hoare_weaken (fun _ h => h) (fun _ ⟨_, hg, hl⟩ => hg ▸ hl) (fun _ h => h)
+    (hoare_callFn_ex (Pg := fun G => G = F') hR hidx hfn fun h =>
+      Tactics.hoare_weaken (fun _ h => h) (fun _ ht => ⟨F', rfl, ht⟩) (fun _ h => h) (hbody h))
 
 /-! ## Loops -/
 
@@ -870,6 +982,6 @@ theorem hoare_if (hR : HaltOk R) {Pt Pe Q : Frame.State → Prop} (sQ : Stable Q
                 obtain ⟨k', e'⟩ := keep_pad_strip k5 (l := sE.machine.stack) (by rw [e5, pad_stack])
                 exact sQ _ _ spec k' e'
 
-#assert_std_axioms prun_sound hoare_callFn hoare_while hoare_if prun_pushNat
+#assert_std_axioms prun_sound line_callvalue_eq line_calldatasize_eq line_mstore8 hoare_callFn_ex hoare_callFn hoare_while hoare_if prun_pushNat
 
 end Dreggference.Evm.Straight

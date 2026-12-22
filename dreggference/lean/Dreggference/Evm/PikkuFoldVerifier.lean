@@ -119,7 +119,7 @@ def swarReduce4Spec (s : Nat) : Nat :=
 
 /-! ## 2. Kernel-Checked SWAR Algebraic Soundness Theorems & Negative Teeth -/
 
-private theorem land_bit49_lane (x : Nat) :
+theorem land_bit49_lane (x : Nat) :
     x &&& (1 <<< 49) = if (x / (1 <<< 49)) % 2 = 1 then (1 <<< 49) else 0 := by
   have hsh : (1 <<< 49 : Nat) = 2 ^ 49 := by decide
   rw [hsh]
@@ -170,7 +170,7 @@ private theorem testBit_add_mul_two_pow (a b k i : Nat) (ha : a < 2 ^ k) :
     rw [hsplit, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k),
         Nat.div_eq_of_lt ha, Nat.zero_add]
 
-private theorem pack4_testBit (a0 a1 a2 a3 : Nat)
+theorem pack4_testBit (a0 a1 a2 a3 : Nat)
     (h0 : a0 < 1 <<< 64) (h1 : a1 < 1 <<< 64) (h2 : a2 < 1 <<< 64) (h3 : a3 < 1 <<< 64) (i : Nat) :
     (swarPack4 a0 a1 a2 a3).testBit i =
       if i < 64 then a0.testBit i
@@ -203,7 +203,7 @@ private theorem pack4_testBit (a0 a1 a2 a3 : Nat)
         · rw [ite_eq_right h256]
           exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h3 (Nat.pow_le_pow_right (by omega : 0 < 2) (by omega)))
 
-private theorem pack4_land_rep4 (x0 x1 x2 x3 m : Nat)
+theorem pack4_land_rep4 (x0 x1 x2 x3 m : Nat)
     (hx0 : x0 < 1 <<< 64) (hx1 : x1 < 1 <<< 64) (hx2 : x2 < 1 <<< 64) (hx3 : x3 < 1 <<< 64)
     (hm : m < 1 <<< 64) :
     swarPack4 x0 x1 x2 x3 &&& swarRep4 m =
@@ -227,7 +227,7 @@ private theorem pack4_land_rep4 (x0 x1 x2 x3 m : Nat)
         · simp [h64, h128, h192, h256, Nat.testBit_and]
         · simp [h64, h128, h192, h256]
 
-private theorem swarPack4_add (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) :
+theorem swarPack4_add (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) :
     swarPack4 a0 a1 a2 a3 + swarPack4 b0 b1 b2 b3 =
       swarPack4 (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) := by
   unfold swarPack4; simp only [Nat.shiftLeft_eq]; omega
@@ -507,12 +507,12 @@ private def memCrtScale    : Nat := 0x99c0 -- 128 * 32 = 4096 B
 private def memCrtScaleInv : Nat := 0xa9c0 -- 128 * 32 = 4096 B
 private def memChalPerm    : Nat := 0xb9c0 -- 256 B
 private def memChalItems   : Nat := 0xbac0 -- 80 * 32 = 2560 B
-private def memCosQuarter  : Nat := 0xc4c0 -- 129 * 32 = 4128 B
+def memCosQuarter  : Nat := 0xc4c0 -- 129 * 32 = 4128 B
 private def memCosSin      : Nat := 0xd500 -- 512 * 32 = 16384 B -> 0x11500
-private def memFsScratch   : Nat := 0x11600 -- variable-length FS absorb buffer
+def memFsScratch   : Nat := 0x11600 -- variable-length FS absorb buffer
 
 -- Subroutine DAG indices (`fns[i]` only calls `j < i`)
-private def fnIdxBswap64   : Nat := 0
+def fnIdxBswap64   : Nat := 0
 private def fnIdxAdd4      : Nat := 1
 private def fnIdxSub4      : Nat := 2
 private def fnIdxReduce4   : Nat := 3
@@ -522,8 +522,8 @@ private def fnIdxFsAbsorb  : Nat := 6
 private def fnIdxFsNextU64 : Nat := 7
 private def fnIdxFsChalFq  : Nat := 8
 private def fnIdxFsChalK8  : Nat := 9
-private def fnIdxBswap256  : Nat := 10
-private def fnIdxUnpackK8  : Nat := 11
+def fnIdxBswap256  : Nat := 10
+def fnIdxUnpackK8  : Nat := 11
 private def fnIdxDft16     : Nat := 12
 private def fnIdxInitTbls  : Nat := 13
 private def fnIdxRingToK8  : Nat := 14
@@ -532,7 +532,7 @@ private def fnIdxDotK8_32  : Nat := 16
 private def fnIdxChalOp18  : Nat := 17
 
 /-- Call `fn[0] = bswap64(x)` -> `var 43`. -/
-private def callBswap64 (x : EvmStmt) : EvmStmt :=
+def callBswap64 (x : EvmStmt) : EvmStmt :=
   seqList [setVar 42 x, .callFn fnIdxBswap64]
 
 /-- Call `fn[1] = swarAdd4(a, b)` -> `var 43`. -/
@@ -561,11 +561,11 @@ private def eSwarLane (w : EvmStmt) (k : Nat) : EvmStmt :=
   else eAnd (eShr w (pushNat (64 * k))) (pushNat pkfMask64)
 
 /-- Pack 4 expressions `(l0, l1, l2, l3)` into a 4-lane SWAR word. -/
-private def ePack4 (l0 l1 l2 l3 : EvmStmt) : EvmStmt :=
+def ePack4 (l0 l1 l2 l3 : EvmStmt) : EvmStmt :=
   eOr l0 (eOr (eShl l1 (pushNat 64)) (eOr (eShl l2 (pushNat 128)) (eShl l3 (pushNat 192))))
 
 /-- `fn[0] = _bswap64`: `var 42` (low 64 bits) -> `var 43` byte-reversed 64-bit unsigned integer. -/
-private def pkfFnBswap64 : EvmFn := {
+def pkfFnBswap64 : EvmFn := {
   name := "_bswap64"
   body := seqList [
     setVar 43 (eAnd (getVar 42) (pushNat pkfMask64)),
@@ -763,7 +763,7 @@ private def pkfFnFsChalK8 : EvmFn := {
 
 /-- `fn[10] = _bswap256` reverses a calldata word held in variable 42.
     Keep adjacent groups on the stack throughout the five swaps. -/
-private def pkfFnBswap256 : EvmFn :=
+def pkfFnBswap256 : EvmFn :=
   let op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
   let swap (k : Nat) :=
     let lo := pushNat ((2^256-1)/(2^k+1))
@@ -775,7 +775,7 @@ private def pkfFnBswap256 : EvmFn :=
 /-- `fn[11] = _unpackK8` reads two overlapping 25-byte windows. The
     two 196-bit halves start respectively at bit 0 and 4 of these windows.
     An addition of 2911 sets bit 49 exactly on a noncanonical limb. -/
-private def pkfFnUnpackK8 : EvmFn :=
+def pkfFnUnpackK8 : EvmFn :=
   let unpack (j : Nat) :=
     let lane (k : Nat) :=
       eAnd (eShr (getVar 43) (pushNat (4*j+49*k))) (pushNat pkfQ49Mask)
@@ -1177,7 +1177,7 @@ private def pkfFnChalOp18 : EvmFn :=
 
 /-- Helper: write `descriptor_bytes` (`16 B`) for `Standard128` (`projMode`, `vRings`, `kappa`,
     `g=17`, `n_tr=6`, `t_max=64`, `b_fresh_max`) at memory address `dst`. -/
-private def writeDescriptor16 (dst : Nat) (projMode vRings kappa bFreshMax : EvmStmt) : EvmStmt :=
+def writeDescriptor16 (dst : Nat) (projMode vRings kappa bFreshMax : EvmStmt) : EvmStmt :=
   seqList [
     mstore8 (pushNat dst) (pushNat 1),                   -- tier = Standard128 (1)
     mstore8 (pushNat (dst + 1)) projMode,
@@ -1233,28 +1233,29 @@ private def fsSqueeze32 (domain : String) : EvmStmt :=
     setVar 47 (eKeccakMem (pushNat 0x0600) (pushNat (1 + dLen + 56)))
   ]
 
-private def pkfReturnFalse : EvmStmt := returnWords [pushNat 0]
+def pkfReturnFalse : EvmStmt := returnWords [pushNat 0]
 
 -- Reuse the future trigonometric buffer and its immediate successor
 -- for 544 sign-adjusted JL entries. It is dead before _initTables.
-private def memJl := memCosQuarter
+def memJl := memCosQuarter
 
 -- Eight i32 values per reversed calldata word. The intermediate
 -- square of a signed value is exact modulo 2^256 since it fits in
 -- 63 bits. Adding q keeps the cache positive for both possible signs.
-private def jlCache8 : EvmStmt :=
-  let unpack (j : Nat) :=
+def pkfJlEntry (j : Nat) : EvmStmt :=
     let raw := eAnd (eShr (getVar 43) (pushNat (32*j))) (pushNat pkfMask32)
     let signed := eSub (eXor raw (pushNat (2^31))) (pushNat (2^31))
     seqList [
       setVar 25 signed,
       setVar 22 (eAdd (getVar 22) (eMul (getVar 25) (getVar 25))),
       mstore (eAdd (getVar 27) (pushNat (32*j))) (eAdd (getVar 25) (pushNat pkfQ49))]
+
+def jlCache8 : EvmStmt :=
   seqList ([
     setVar 42 (eCalldataLoad (eAdd (getVar 13) (eShl (getVar 23) (pushNat 2)))),
     .callFn fnIdxBswap256,
     setVar 27 (eAdd (pushNat memJl) (eShl (getVar 23) (pushNat 5)))] ++
-    (List.range 8).map unpack)
+    (List.range 8).map pkfJlEntry)
 
 theorem pkf_jl_cache_bounds : 32 * pkfQ49 * (pkfQ49 + 2^31) < 2^104 ∧
     544 * (2^31)^2 < 2^72 ∧ memJl + 544*32 ≤ memFsScratch := by decide
@@ -1309,10 +1310,10 @@ private def signedCore (half : Nat) : EvmStmt :=
     callSub4 (pushNat (if half = 0 then 1 else 0)) (getVar 43),
     mstore (pushNat (memTrace + half*32)) (getVar 43)]
 
-/-- Complete single-tx `Standard128` `PikkuFoldKeccak` verifier body for
-    `verifyReceipt(bytes32 vkDigest, bytes32 statementsRoot, bytes proof) returns (bool)`. -/
-private def pkfVerifyReceipt : EvmStmt :=
-  seqList [
+/-- The calldata guards of `verifyReceipt`: the ABI frame, the nonzero sentinels, the rank probe,
+    the header fields, the verifying key, the `cm_fresh` digest and the header binding.
+    `PikkuFoldSeam.head_spec` gives their meaning. -/
+def pkfReceiptHead : List EvmStmt := [
     require (eIsZero eCallvalue) "TransferFailed()",
     requireCalldataMin 132,
     setVar 1 (eCalldataLoad (pushNat 4)),    -- vkDigest
@@ -1397,8 +1398,12 @@ private def pkfVerifyReceipt : EvmStmt :=
     whenDo
       (eNe (eShr (eCalldataLoad (eAdd (getVar 10) (pushNat 52))) (pushNat 160))
            (eShr (getVar 2) (pushNat 160)))
-      pkfReturnFalse,
+      pkfReturnFalse
+  ]
 
+/-- The two range checks before the first transcript operation. -/
+def pkfRangeChecks : EvmStmt :=
+  seqList [
     -- W5_09 M8: canonical-validate ALL `kappa * 256` 49-bit limbs (`< pkfQ49`) of `cm_fresh_packed`!
     -- Keep `var 24` (`bFreshMax`) and `var 26` (`cm_fresh_dig`) intact for Fiat-Shamir absorption.
     setVar 22 (eAdd (getVar 3) (pushNat 32)),
@@ -1422,8 +1427,11 @@ private def pkfVerifyReceipt : EvmStmt :=
       jlCache8,
       setVar 23 (eAdd (getVar 23) (pushNat 8))
     ]),
-    whenDo (eGt (getVar 22) (eMul (pushNat 544) (eMul (getVar 8) (getVar 8)))) pkfReturnFalse,
+    whenDo (eGt (getVar 22) (eMul (pushNat 544) (eMul (getVar 8) (getVar 8)))) pkfReturnFalse
+  ]
 
+def pkfTranscriptAndFinal : EvmStmt :=
+  seqList [
     -- Initialize 384-bit dual-Keccak256 `FsTranscript`
     mstore (pushNat memFsSt0) (pushWord pkfFsInitH0Word),
     mstore (pushNat memFsSt1) (pushWord pkfFsInitH1Top16Word),
@@ -1756,6 +1764,16 @@ private def pkfVerifyReceipt : EvmStmt :=
     .callFn fnIdxChalOp18,
     returnWords [getVar 45]
   ]
+
+/-- The rest of `verifyReceipt`: limb canonicality, the JL norm, the transcript, the sumcheck and
+    the spectral check. -/
+def pkfReceiptBody : EvmStmt :=
+  .seq pkfRangeChecks pkfTranscriptAndFinal
+
+/-- Complete single-tx `Standard128` `PikkuFoldKeccak` verifier body for
+    `verifyReceipt(bytes32 vkDigest, bytes32 statementsRoot, bytes proof) returns (bool)`. -/
+def pkfVerifyReceipt : EvmStmt :=
+  .seq (seqList pkfReceiptHead) pkfReceiptBody
 
 /-- Helper view `pkfkVkDigest(bytes32 crsSeed, uint8 projMode, uint8 vRings) returns (bytes32)`. -/
 private def pkfVkDigestView : EvmStmt :=
