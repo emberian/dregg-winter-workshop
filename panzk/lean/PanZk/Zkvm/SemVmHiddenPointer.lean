@@ -2,6 +2,7 @@
 import PanZk.Zkvm.SemVmHiddenAligned
 import PanZk.Zkvm.SemVmHiddenPointerTables
 import Dsig.Crypto.HiddenShared
+import PanZk.Zkvm.SemVmLinkChecks
 
 /-! # `PanZk.Zkvm.SemVmHiddenPointer` — the pointer link's verifier as a program, and its bound
 
@@ -21,6 +22,28 @@ committed table, in its order:
   the mirrors, one for `en`); the check `reduced + summand · eq(τ_k, point) = 0`; its host and
   pointer `SegClaims` (`row_claims`);
 * `shared::verify` on the hosts' pairs (`Dsig.Crypto.HiddenRun.sharedProg`).
+
+`entry_eval` takes the parts in their placement (the same linear form); `eq` evaluations are
+computed as the extensions they equal; a gather's weight is written as the sum of its ports' point
+weights (the table `Gather::add_to` writes).
+
+## What is proved
+
+The committed table is the bit table of 64-bit words `W` (`One.bits W`), and a returned claim is
+judged against its extension (`hQ`). `tabLink L W` is the link those words hold.
+
+* `pointer_bound`: if an enabled port of a real lane holds a tuple other than the entry that every
+  one-hot reading of its pointer chunks names, `pointerProg` is accepted, on any strategy, on at
+  most `PLay.X / |S|` of its `PLay.coins` coins. When every chunk is one-hot the lookup defect over
+  rows is nonzero except on few bind coins (`rows_lookup_rejects`, `count_toTab`) and the index sum
+  misses the hosts' `R_k` (`index_defect`); otherwise a mirror sum is nonzero except on few bind coins
+  and index points together (`PLink.Ok_rejects`, `count_joint`, `Bound.joint`). Either way some
+  value is false: the index final, `access` or a part's column (`index_tail`, `mle_mTab`,
+  `partsProg_bad`), a share (`shares_bound`, `lam_bound`), a row claim (`hosts_bound`,
+  `row_final_true`) or a row value (`shared_bad`, `Dsig.Crypto.HiddenRun.Bound.shared`).
+* `pointer_checked`: a SemVM `Link` checked by a run that is `pointerProg` on a layout whose words
+  hold the link (`PtrHolds`, `PtrRun`) satisfies `Checked`; `exec_checked`, `arena_checked`,
+  `hash_checked` are the `exec`, `arena` and `hash` fields of `SemVmLinks.LinkRuns`.
 -/
 
 namespace PanZk.Zkvm.HiddenPointer
@@ -1950,7 +1973,8 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
     (k₀ p₀ u₀ : Nat) (hk : k₀ < L.K) (hp : p₀ < (L.host k₀).P) (hu : u₀ < 2 ^ (L.host k₀).m)
     (hen : (tabLink (R := R) L W).en k₀ p₀ u₀ ≠ zero) (hlp : ((tabLink (R := R) L W).port k₀ p₀ u₀).length = L.C)
     (hle : ∀ j, ((tabLink (R := R) L W).entry j).length = L.C)
-    (hwp : ∀ x ∈ (tabLink (R := R) L W).port k₀ p₀ u₀, x < 2 ^ 64) (hwe : ∀ j, ∀ x ∈ (tabLink (R := R) L W).entry j, x < 2 ^ 64)
+    (hwp : ∀ x ∈ (tabLink (R := R) L W).port k₀ p₀ u₀, x < 2 ^ 64)
+    (hwe : ∀ j, j < 2 ^ L.w → ∀ x ∈ (tabLink (R := R) L W).entry j, x < 2 ^ 64)
     (hbad : ∀ σ₀, σ₀ < 2 ^ L.w → (∀ i, i < L.d → ∀ v, v < 2 ^ L.wd i →
         (tabLink (R := R) L W).chunk k₀ i (p₀ + 2 ^ (L.host k₀).pv * u₀) v = ind (σ₀ / 2 ^ L.sh i % 2 ^ L.wd i) v) →
       (tabLink (R := R) L W).entry σ₀ ≠ (tabLink (R := R) L W).port k₀ p₀ u₀) :
@@ -2007,7 +2031,11 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
       rw [hσ k p u ⟨hk', hp', hu'⟩]
       exact Classical.choose_spec (hdec k p u hk' hp' hu')
     have hrows := rows_lookup_rejects S hS TL.K TL.pv TL.m TL.P TL.C TL.en (TL.σr σ) TL.port TL.entry k₀ p₀ u₀ hk hp
-      (hv.fit k₀ hk) hu hen hlp (hle _) hwp (hwe _) (by
+      (hv.fit k₀ hk) hu hen hlp (hle _) hwp (hwe _ (Classical.choose_spec (hdec k₀ p₀ u₀ hk hp hu)).1 |> fun h => by
+        have : TL.σr σ k₀ p₀ u₀ = Classical.choose (hdec k₀ p₀ u₀ hk hp hu) := by
+          show (if p₀ < (L.host k₀).P ∧ u₀ < 2 ^ (L.host k₀).m then σ k₀ p₀ u₀ else 0) = _
+          rw [if_pos ⟨hp, hu⟩, hσ k₀ p₀ u₀ ⟨hk, hp, hu⟩]
+        rw [this]; exact h) (by
         have hs := Classical.choose_spec (hdec k₀ p₀ u₀ hk hp hu)
         have : TL.σr σ k₀ p₀ u₀ = Classical.choose (hdec k₀ p₀ u₀ hk hp hu) := by
           show (if p₀ < (L.host k₀).P ∧ u₀ < 2 ^ (L.host k₀).m then σ k₀ p₀ u₀ else 0) = _
@@ -2097,9 +2125,113 @@ theorem pointer_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
 
 end Top
 
+/-! ## 14. The exec, arena and hash links of a `sem_vm` trace -/
+
+section Trace
+
+open PanZk.Zkvm.SemVmLinks PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRegionsEmit.SemReg PanZk.Zkvm.SemVmRefine
+
+variable {R : Type} [LawfulField R] [DecidableEq R]
+
+/-- **The committed words hold a pointer link of a trace**: the hosts and ports are the link's, every
+lane of a host is a lane of the table, the table's `en` bits and coordinate words of each real lane
+are the link's lane words, a one-hot reading of a real row's pointer chunks is the link's pointer,
+and the table's entries are the link's. -/
+structure PtrHolds (PL : PLay) (W : Nat → Nat) (Lk : Link) : Prop where
+  K : PL.K = Lk.hosts.length
+  C : PL.C = Lk.C
+  ports : ∀ k (hk : k < Lk.hosts.length), (PL.host k).P = Lk.hosts[k].ports.length
+  lanes : ∀ k (hk : k < Lk.hosts.length), Lk.hosts[k].lanes.length ≤ 2 ^ (PL.host k).m
+  en : ∀ k (hk : k < Lk.hosts.length) p (hp : p < Lk.hosts[k].ports.length) u (hu : u < Lk.hosts[k].lanes.length),
+    (tabLink (R := R) PL W).en k p u = bitVal ((Lk.hosts[k].lanes[u] Lk.hosts[k].ports[p].en).getLsbD 0)
+  port : ∀ k (hk : k < Lk.hosts.length) p (hp : p < Lk.hosts[k].ports.length) u (hu : u < Lk.hosts[k].lanes.length),
+    (tabLink (R := R) PL W).port k p u = portWords Lk.hosts[k].ports[p] Lk.hosts[k].lanes[u]
+  ptr : ∀ k (hk : k < Lk.hosts.length) p (hp : p < Lk.hosts[k].ports.length) u (hu : u < Lk.hosts[k].lanes.length),
+    ∀ σ₀, σ₀ < 2 ^ PL.w → (∀ i, i < PL.d → ∀ v, v < 2 ^ PL.wd i →
+      (tabLink (R := R) PL W).chunk k i (p + 2 ^ (PL.host k).pv * u) v = ind (σ₀ / 2 ^ PL.sh i % 2 ^ PL.wd i) v) →
+    σ₀ = Lk.ptr k p u
+  entry : ∀ j, j < 2 ^ PL.w → (tabLink (R := R) PL W).entry j = Lk.entry j
+
+/-- Run `i` of the proof is the pointer link's verifier on a layout whose committed words hold `Lk`. -/
+def PtrRun (Q : List R → R → Bool) (cs : List (Co R (List R))) (X : Nat) (W : Nat → Nat) (Lk : Link) : Prop :=
+  ∃ (PL : PLay) (node : Nat → R) (i : Nat) (hi : i < cs.length), cs[i].prog = pointerProg PL node ∧
+    cs[i].n = PLay.coins (R := R) PL ∧ PLay.X (R := R) PL ≤ X ∧ node 0 = zero ∧ node 1 = one ∧
+    NodesDistinct node 3 ∧ NodesDistinct node (PL.D + 1) ∧ PL.RowValid ∧ PL.PartsValid ∧ PL.EntryValid ∧
+    PtrHolds (R := R) PL W Lk
+
+theorem entry_length' (PL : PLay) (W : Nat → Nat) (j : Nat) : ((tabLink (R := R) PL W).entry j).length = PL.C := by
+  show (entryAt PL.pws (recOf PL W) PL.nc PL.place j ++ if PL.indexed then [j] else []).length = PL.C
+  rw [List.length_append, entryAt_length]
+  unfold PLay.C
+  cases PL.indexed <;> rfl
+
+/-- **A pointer link checked by a run of the proof**: when it does not hold, that run is sound. -/
+theorem pointer_checked {S : List R} (h2 : Char2 R) (hS : S.Nodup) (Q : List R → R → Bool) (cs : List (Co R (List R)))
+    (X : Nat) (W : Nat → Nat) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (Lk : Link) (hwf : Lk.WF)
+    (hrun : PtrRun Q cs X W Lk) : Checked S Q cs X Lk.Ok := by
+  intro hbad
+  obtain ⟨PL, node, i, hi, hprog, hn, hX, h0, h1, hnd, hndD, hv, hpv, hev, hold⟩ := hrun
+  have hno : ∃ (k : Nat) (hk : k < Lk.hosts.length) (p : Nat) (hp : p < Lk.hosts[k].ports.length)
+      (u : Nat) (hu : u < Lk.hosts[k].lanes.length),
+      (Lk.hosts[k].lanes[u] Lk.hosts[k].ports[p].en).getLsbD 0 = true ∧
+        Lk.entry (Lk.ptr k p u) ≠ portWords Lk.hosts[k].ports[p] Lk.hosts[k].lanes[u] := by
+    apply Classical.byContradiction
+    intro hn'
+    apply hbad
+    intro k hk p hp u hu hen
+    apply Classical.byContradiction
+    intro hne
+    exact hn' ⟨k, hk, p, hp, u, hu, hen, hne⟩
+  obtain ⟨k, hk, p, hp, u, hu, hen, hne⟩ := hno
+  refine ⟨i, hi, fun msg => ?_⟩
+  have hP := hold.ports k hk
+  have hB := pointer_bound (Q := Q) (msg := msg) PL W h2 hS node h0 h1 hnd hndD hQ hv hpv hev k p u
+    (by rw [hold.K]; exact hk) (by rw [hP]; exact hp) (Nat.lt_of_lt_of_le hu (hold.lanes k hk))
+    (by rw [hold.en k hk p hp u hu, hen]; exact fun h => LawfulIntegralDomain.zero_ne_one (R := R) h.symm)
+    (by rw [hold.port k hk p hp u hu, portWords_length, hold.C]
+        exact hwf.1 _ (List.getElem_mem hk) (fun h => by rw [h] at hu; exact absurd hu (Nat.not_lt_zero _)) _
+          (List.getElem_mem hp))
+    (entry_length' PL W) (by rw [hold.port k hk p hp u hu]; exact portWords_lt _ _)
+    (fun j hj => by rw [hold.entry j hj]; exact (hwf.2 j).2)
+    (fun σ₀ hσ hd => by
+      rw [hold.entry σ₀ hσ, hold.port k hk p hp u hu, hold.ptr k hk p hp u hu σ₀ hσ hd]
+      exact hne)
+  rw [hprog, hn]
+  exact Nat.le_trans hB (Nat.mul_le_mul_right _ hX)
+
+/-- **`LinkRuns.exec`**: every exec link with a host is checked by a pointer-link run. -/
+theorem exec_checked {S : List R} (h2 : Char2 R) (hS : S.Nodup) (Q : List R → R → Bool) (cs : List (Co R (List R)))
+    (X : Nat) (W : Nat → Nat) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (T : Trace)
+    (hrun : ∀ W', (execLink T W').hosts ≠ [] → PtrRun Q cs X W (execLink T W')) :
+    ∀ W', Checked S Q cs X (execLink T W').Ok := by
+  intro W'
+  by_cases hh : (execLink T W').hosts = []
+  · intro hbad; exact absurd (Link.ok_of_no_hosts hh) hbad
+  · exact pointer_checked h2 hS Q cs X W hQ _ (execLink_wf T W') (hrun W' hh)
+
+/-- **`LinkRuns.arena`**. -/
+theorem arena_checked {S : List R} (h2 : Char2 R) (hS : S.Nodup) (Q : List R → R → Bool) (cs : List (Co R (List R)))
+    (X : Nat) (W : Nat → Nat) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (T : Trace)
+    (hrun : (arenaLink T).hosts ≠ [] → PtrRun Q cs X W (arenaLink T)) : Checked S Q cs X (arenaLink T).Ok := by
+  by_cases hh : (arenaLink T).hosts = []
+  · intro hbad; exact absurd (Link.ok_of_no_hosts hh) hbad
+  · exact pointer_checked h2 hS Q cs X W hQ _ (arenaLink_wf T) (hrun hh)
+
+/-- **`LinkRuns.hash`**, for a book whose links are well formed. -/
+theorem hash_checked {S : List R} (h2 : Char2 R) (hS : S.Nodup) (Q : List R → R → Bool) (cs : List (Co R (List R)))
+    (X : Nat) (W : Nat → Nat) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (b : SemBook) (hwfb : LinksWF b)
+    (T : Trace) (hSrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs)
+    (hrun : (hashLink T).hosts ≠ [] → PtrRun Q cs X W (hashLink T)) : Checked S Q cs X (hashLink T).Ok := by
+  by_cases hh : (hashLink T).hosts = []
+  · intro hbad; exact absurd (Link.ok_of_no_hosts hh) hbad
+  · exact pointer_checked h2 hS Q cs X W hQ _ (hashLink_wf b hwfb T hSrc) (hrun hh)
+
+end Trace
+
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
   row_final_true hosts_bound lam_bound shares_bound partsProg_any partsProg_bad partsForm_val mle_compress_index
   compress_entryAt mle_mTab part_truth index_tail decode_exists Bound.joint count_joint n0_eq pointer_bound
+  pointer_checked exec_checked arena_checked hash_checked
 
 end PanZk.Zkvm.HiddenPointer
