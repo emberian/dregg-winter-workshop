@@ -4,7 +4,7 @@
 //! ```sh
 //! slot-receipt prove   --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs> -o <file>
 //!                      [--level everyday-80|standard-128] [--deterministic-seed N]
-//! slot-receipt receive <file> --root <repo> --slot 482658308 --carrier 482658310 --bank-dir <dirs>
+//! slot-receipt receive <file> --root <repo> --slot 482658308 --carrier 482658310
 //!                      [--level everyday-80|standard-128] [--repeat N]
 //! ```
 //!
@@ -18,9 +18,9 @@
 //! `prove` reads the slot's captured data ([`Capture`]) and writes the receipt's bytes
 //! ([`SlotReceipt::to_bytes`]). `receive` reads only what a receiver holds from the same capture
 //! (the epoch's stake rows and the shred version from the carrier's footer, the parent's bank hash
-//! and last blockhash, the slot's bank key) and the file, and prints the statement or the refusal,
-//! with the file's bytes and the receive's milliseconds by part. `--repeat` receives the file that
-//! many times in one process.
+//! and last blockhash) and the file, computes the bank step's key from the shape in the file, and
+//! prints the statement or the refusal, with the file's bytes and the receive's milliseconds by part.
+//! `--repeat` receives the file that many times in one process; the key is computed the first time.
 //!
 //! One `prove` is one process, so it builds each elliptic-curve FFT domain its sidecar proofs
 //! commit on (`dsig_sidecar::field`'s per-process cache: about 1.5 s each for the epoch table's and
@@ -117,14 +117,11 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
     let cert = c.certificate(c.carrier, ranks)?;
     let held = c.held(cert.shred_version.into())?;
     let held_bytes = held.byte_len();
-    let slcl = c.bank()?.slcl;
-    let receiver = Receiver::<L>::new(held, ranks, &slcl)?;
+    let receiver = Receiver::<L>::new(held, ranks)?;
     let setup = t.elapsed().as_secs_f64() * 1e3;
     println!(
-        "receiver at {}: {held_bytes} B of schedule and checkpoint ({ranks} ranked voters), the bank key {} B (read from --bank-dir, \
-         not derived from the block's shape here); layouts {setup:.0} ms",
-        L::name(),
-        slcl.len()
+        "receiver at {}: {held_bytes} B of schedule and checkpoint ({ranks} ranked voters); layouts {setup:.0} ms",
+        L::name()
     );
     let receipt = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     for run in 1..=a.repeat {
@@ -144,7 +141,7 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
                 );
                 println!("  {:<40} {:>10} {:>10} {:>16}", "part", "bytes", "ms", "instructions");
                 let i = ms.instructions;
-                let rows: [(&str, usize, f64, Option<u64>); 10] = [
+                let rows: [(&str, usize, f64, Option<u64>); 11] = [
                     ("frame (tag, counts, lengths)", b.frame, f64::NAN, None),
                     ("decode (read and decode the proofs)", 0, ms.decode, Some(i[0])),
                     ("certificate and BlockId opening", b.certificate_and_opening, f64::NAN, None),
@@ -153,14 +150,15 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
                     ("epoch key table proof", b.epoch, ms.epoch, Some(i[2])),
                     ("certificate proofs (+ H)", b.certificate, ms.certificate, Some(i[3])),
                     ("Ed25519 batches (+ k)", b.signatures, ms.signatures, Some(i[4])),
-                    ("bank step", b.bank, ms.bank, Some(i[5])),
-                    ("whole receipt", b.total(), ms.total(), Some(i[..6].iter().sum())),
+                    ("bank step's shape, its key computed", b.shape, ms.key, Some(i[5])),
+                    ("bank step", b.bank, ms.bank, Some(i[6])),
+                    ("whole receipt", b.total(), ms.total(), Some(i[..7].iter().sum())),
                 ];
                 for (part, bytes, m, n) in rows {
                     let n = n.map_or(String::new(), |n| n.to_string());
                     println!("  {part:<40} {bytes:>10} {m:>10.1} {n:>16}");
                 }
-                println!("  signature batch layouts (not in the total): {:.1} ms, {} instructions", ms.setup, ms.instructions[6]);
+                println!("  signature batch layouts (not in the total): {:.1} ms, {} instructions", ms.setup, ms.instructions[7]);
             }
         }
     }

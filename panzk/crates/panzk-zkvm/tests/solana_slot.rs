@@ -1,7 +1,8 @@
 //! One receipt for Solana mainnet slot 482,658,308 (`panzk_zkvm::solana_slot`, prototype; the
 //! Lean receiver linked, feature `lean-native`): proved from the slot's captured data ([`Capture`]),
 //! written as bytes and received from them by one receiver from what it holds (the epoch's stake
-//! rows, the parent's bank hash and last blockhash, the slot's bank key), its bytes and receive
+//! rows, the parent's bank hash and last blockhash) and the bank key it computes from the receipt's
+//! shape, its bytes and receive
 //! time by part; the bytes read back to the same receipt; and the receiver's answer when one byte,
 //! one length or one shared field no longer agrees with the rest. Once at each security level
 //! (`solana_slot::Level`): a receipt of one level is refused by the other level's receiver.
@@ -17,7 +18,9 @@
 #![cfg(feature = "lean-native")]
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zkvm::solana_slot::{Capture, Everyday80, Level, ProveMs, ReceiptParts, Receiver, SlotReceipt, Standard128};
+use panzk_zkvm::solana_slot::{
+    BANK_WORDS, Capture, Everyday80, Level, ProveMs, ReceiptParts, Receiver, SlotReceipt, Standard128, lean_open_key,
+};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -34,7 +37,7 @@ const LEVEL_AT: usize = 8;
 const COUNT_AT: usize = 16;
 
 /// The offsets of a receipt's length words: the shared fields', the epoch proof's, the
-/// certificate proofs', each signature proof's and the bank proof's.
+/// certificate proofs', each signature proof's, the shape's and the bank proof's.
 fn length_words(bytes: &[u8]) -> Vec<usize> {
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
     let mut at = 24;
@@ -45,12 +48,42 @@ fn length_words(bytes: &[u8]) -> Vec<usize> {
     }
     let batches = word(at);
     at += 8;
-    for _ in 0..batches + 1 {
+    for _ in 0..batches + 2 {
         out.push(at);
         at += 8 + word(at);
     }
     assert_eq!(at, bytes.len());
     out
+}
+
+/// Where the first change of a shape (`PanZk.Solana.BankOpen.encode`) has its differing word and,
+/// after it, the flag of its record index. The change must be a pair: another word is then another
+/// circuit.
+fn first_diff_at(shape: &[u8]) -> usize {
+    let number = |at: &mut usize| {
+        let (mut n, mut k) = (0usize, 0);
+        loop {
+            let b = shape[*at];
+            *at += 1;
+            n |= ((b & 127) as usize) << (7 * k);
+            k += 1;
+            if b < 128 {
+                return n;
+            }
+        }
+    };
+    let mut at = 0;
+    number(&mut at);
+    let mut side = || {
+        assert_eq!(shape[at], 1);
+        at += 1;
+        number(&mut at)
+    };
+    assert_eq!(side(), side(), "the first change is a pair");
+    for _ in 0..number(&mut at) {
+        number(&mut at);
+    }
+    at
 }
 
 /// Slot 482,658,308 proved as one receipt, written as bytes and received from them by one
@@ -115,7 +148,7 @@ fn binds_its_parts<L: Level, Other: Level>() {
 
     // The receiver, from the bytes.
     let t = Instant::now();
-    let receiver = Receiver::<L>::new(held.clone(), n, &slcl).unwrap();
+    let receiver = Receiver::<L>::new(held.clone(), n).unwrap();
     let rsetup = t.elapsed().as_secs_f64() * 1e3;
     let (st, ms, b) = receiver.receive_bytes(&bytes).unwrap();
     let (st2, ms2, _) = receiver.receive_bytes(&bytes).unwrap();
@@ -139,6 +172,7 @@ fn binds_its_parts<L: Level, Other: Level>() {
         ("epoch key table proof", b.epoch, ms.epoch, ms2.epoch),
         ("certificate proofs (+ H)", b.certificate, ms.certificate, ms2.certificate),
         ("Ed25519 batches (+ k)", b.signatures, ms.signatures, ms2.signatures),
+        ("bank step's shape (its key computed)", b.shape, ms.key, ms2.key),
         ("bank step (off-chain rows)", b.bank, ms.bank, ms2.bank),
     ] {
         println!("{part:<44} {by:>10} {m:>9.1} ({m2:>6.1})");
@@ -153,12 +187,20 @@ fn binds_its_parts<L: Level, Other: Level>() {
         ms.setup
     );
     println!(
-        "the receiver holds: {} B of schedule and checkpoint ({} stake rows, parent bank hash and last blockhash), the slot's bank key \
-         ({} B SLCL); signatures {}, transactions' bytes inside the receipt",
+        "the receiver holds: {} B of schedule and checkpoint ({} stake rows, parent bank hash and last blockhash); signatures {}, \
+         transactions' bytes inside the receipt",
         held.byte_len(),
         held.rows.len() / 121,
-        slcl.len(),
         st.signatures
+    );
+    // The key the receiver computed is, byte for byte, the one the prover's emitter wrote.
+    let t = Instant::now();
+    assert!(lean_open_key(&receipt.shape, BANK_WORDS).unwrap() == slcl, "the shape's key is the emitted key");
+    println!(
+        "the bank key: {} B SLCL from {} B of shape in {:.0} ms, equal to the emitted one",
+        slcl.len(),
+        receipt.shape.len(),
+        t.elapsed().as_secs_f64() * 1e3
     );
 
     // One byte more or less, or one length word moved, and the bytes are not one receipt: refused
@@ -198,18 +240,18 @@ fn binds_its_parts<L: Level, Other: Level>() {
         println!("refused, the signature count moved by {}: {e}", d as i64);
     }
     // The other level's receiver refuses these bytes before any check.
-    let other = Receiver::<Other>::new(held.clone(), n, &slcl).unwrap();
+    let other = Receiver::<Other>::new(held.clone(), n).unwrap();
     let e = other.receive_bytes(&bytes).expect_err("a receipt of another level");
     assert!(e.starts_with("receipt: its level word"), "{e}");
     println!("refused by the {} receiver: {e}", Other::name());
 
     // One field changed at a time: the parts no longer agree and the receiver refuses.
     let refuse = |r: &SlotReceipt<L>, h: &panzk_zkvm::solana_slot::Held, what: &str| {
-        let rx = Receiver::<L>::new(h.clone(), n, &slcl).unwrap();
+        let rx = Receiver::<L>::new(h.clone(), n).unwrap();
         let e = rx.receive_bytes(&prover.receipt_bytes(r)).expect_err(what);
         println!("refused, {what}: {e}");
     };
-    let with_shared = |shared: Vec<u8>| SlotReceipt { shared, proofs: receipt.proofs.clone() };
+    let with_shared = |shared: Vec<u8>| SlotReceipt { shared, ..receipt.clone() };
     // Another slot's certificate (482,658,395, same epoch) with this slot's opening.
     refuse(&with_shared(capture.shared(&capture.certificate(OTHER, n).unwrap(), |_, _| ()).unwrap()), &held, "another slot's certificate");
     // One signature of the block changed (a byte of the first transaction's first signature): its
@@ -232,6 +274,29 @@ fn binds_its_parts<L: Level, Other: Level>() {
         })
         .unwrap();
     refuse(&with_shared(dropped), &held, "an entry and its transactions dropped");
+    // The bank step's shape changed: another key, no key, or too much work.
+    let with_shape = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut shape = receipt.shape.clone();
+        edit(&mut shape);
+        let e = receiver.receive_bytes(&prover.receipt_bytes(&SlotReceipt { shape, ..receipt.clone() })).expect_err("another shape");
+        println!("refused, the shape changed: {e}");
+        e
+    };
+    let at = first_diff_at(&receipt.shape);
+    let e = with_shape(&|s| s[at] = (s[at] + 1) % 24);
+    assert!(e.starts_with("bank: "), "one differing word moved is another circuit, which the proof is not for: {e}");
+    let e = with_shape(&|s| {
+        s[at + 1] = 1;
+        s.insert(at + 2, 0);
+    });
+    assert!(e.contains("does not check"), "an old side read from a record: {e}");
+    let e = with_shape(&|s| s[at] = 24);
+    assert!(e.contains("does not check"), "a differing word past the root output: {e}");
+    let e = with_shape(&|s| s.push(0));
+    assert!(e.contains("not one shape"), "a byte after the shape: {e}");
+    // 2,000 closed accounts of 10 MiB each: refused by the count of their chunks.
+    let e = with_shape(&|s| *s = [&[0xd0, 15][..], &[1, 0x80, 0x80, 0x80, 5, 0, 0, 0, 0, 0, 0].repeat(2000)[..]].concat());
+    assert!(e.contains("chunks, past the limit"), "a shape past the limit: {e}");
     // A different parent bank hash held: the bank step's public words move.
     let mut h = held.clone();
     h.parent[31] ^= 1;

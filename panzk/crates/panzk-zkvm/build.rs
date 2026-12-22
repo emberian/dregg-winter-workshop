@@ -141,8 +141,8 @@ fn imports(src: &str) -> Vec<String> {
     out
 }
 
-/// The slot receiver `Solana.SlotReceive` (`solana_slot`) and its import closure under the
-/// panzk and dsig sources, compiled to C in `out` level by level (a module after its imports).
+/// The slot receiver's two entries, `Solana.SlotReceive` and `PanZk.Solana.BankOpenKey`
+/// (`solana_slot`), and their import closure under the panzk and dsig sources, compiled to C in `out` level by level (a module after its imports).
 /// The toolchain's own libraries (`Init`, `Std`, `Lean`) are linked from its archives. Returns the C
 /// files.
 fn slot_receiver(prefix: &Path, roots: [&Path; 2], out: &Path) -> Vec<PathBuf> {
@@ -178,7 +178,9 @@ fn slot_receiver(prefix: &Path, roots: [&Path; 2], out: &Path) -> Vec<PathBuf> {
         found.push((m.to_string(), base.to_path_buf()));
         l
     }
-    visit("Solana.SlotReceive", roots, &mut level, &mut found);
+    for m in ["Solana.SlotReceive", "PanZk.Solana.BankOpenKey"] {
+        visit(m, roots, &mut level, &mut found);
+    }
     let top = found.iter().map(|(m, _)| level[m]).max().unwrap_or(0);
     let mut cfiles = Vec::new();
     for l in 1..=top {

@@ -20,12 +20,13 @@
 //! its bytes.
 //!
 //! The bank step's key is the receiver's own. Its circuit is a function of the block's change
-//! table (`Solana.BankKey.openKey` of the table's shape, which `openShapeOk` must accept), and what
-//! a proof under it gives (`BankKey.openCanon`, `receive_sound`'s `hs` and `hr`) holds of a key the
-//! receiver computed that way. [`Receiver::new`] takes the key's `SLCL` bytes and does not check
-//! where they came from: a receiver that takes them from the prover has checked nothing about the
-//! bank. Until a receipt carries the shape and the receiver derives the key from it (or the key no
-//! longer depends on the slot), the caller of [`Receiver::new`] owns that derivation.
+//! table, through the table's shape: per changed account, the length of each image, the chunks its
+//! opening opens and a word where its two root outputs differ. A receipt carries the shape
+//! ([`SlotReceipt::shape`], `PanZk.Solana.BankOpen.encode`), and the receiver computes the key from
+//! those bytes with the compiled Lean ([`lean_open_key`]) for a circuit of at most [`BANK_WORDS`]
+//! words; it reads no key from anyone. `Solana.BankKey.openKeyBytes_sound` is why a proof under that
+//! key is a proof of the bank step (`receive_sound`'s `hs` and `hr`), given that the Rust reads the
+//! `SLCL` as the circuit Lean encoded.
 //!
 //! [`Receiver::receive_bytes`] reads the bytes (a receipt that is not exactly one is refused there,
 //! before any check), then runs the Lean receiver `Solana.SlotReceipt.receive`, compiled and
@@ -54,6 +55,8 @@
 //! (`Statement::decode`).
 use core::marker::PhantomData;
 use std::path::Path;
+#[cfg(feature = "lean-native")]
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dsig_binfield::BinTarget;
@@ -449,37 +452,77 @@ impl Statement {
     }
 }
 
+#[cfg(feature = "lean-native")]
+mod lean {
+    use core::ffi::c_void;
+    unsafe extern "C" {
+        fn dww_slot_init() -> i32;
+        fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
+        fn dww_slot_key(shape: *const u8, n: usize, limit: u64) -> *mut c_void;
+        fn dww_slot_len(out: *const c_void) -> usize;
+        fn dww_slot_bytes(out: *const c_void) -> *const u8;
+        fn dww_slot_free(out: *mut c_void);
+    }
+
+    /// The byte array `f` returns, on a Lean thread, after the linked modules' initialization.
+    fn answer(f: impl FnOnce() -> *mut c_void) -> Result<Vec<u8>, String> {
+        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: once per process, before any call, serialized by the lock.
+        if !*INIT.get_or_init(|| unsafe { dww_slot_init() } == 1) {
+            return Err("the Lean receiver's modules did not initialize".into());
+        }
+        Ok(crate::zolean::lean_ffi::on_lean_thread(|| {
+            let out = f();
+            // SAFETY: `out` is a byte array this call owns: read within its length, freed once.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(dww_slot_bytes(out), dww_slot_len(out)).to_vec();
+                dww_slot_free(out);
+                bytes
+            }
+        }))
+    }
+
+    pub fn receive(input: &[u8]) -> Result<Vec<u8>, String> {
+        // SAFETY: `input` outlives the call, which copies it.
+        answer(|| unsafe { dww_slot_run(input.as_ptr(), input.len()) })
+    }
+
+    pub fn open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+        // SAFETY: `shape` outlives the call, which copies it.
+        answer(|| unsafe { dww_slot_key(shape.as_ptr(), shape.len(), limit) })
+    }
+}
+
 /// The compiled Lean receiver, linked (`Solana.SlotReceipt.receiveBytes`, `src/solana_slot/bridge.c`,
 /// compiled from `panzk/lean/Solana/SlotReceive.lean` and its imports by `build.rs`): its answer
 /// to what `held` holds and the shared fields `shared`.
 #[cfg(feature = "lean-native")]
 pub fn lean_receive(held: &Held, shared: &[u8]) -> Result<Statement, String> {
-    use core::ffi::c_void;
-    unsafe extern "C" {
-        fn dww_slot_init() -> i32;
-        fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
-        fn dww_slot_len(out: *const c_void) -> usize;
-        fn dww_slot_bytes(out: *const c_void) -> *const u8;
-        fn dww_slot_free(out: *mut c_void);
-    }
-    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // SAFETY: once per process, before any receive, serialized by the lock.
-    if !*INIT.get_or_init(|| unsafe { dww_slot_init() } == 1) {
-        return Err("the Lean receiver's modules did not initialize".into());
-    }
     let mut input = held.lean_prefix()?;
     input.extend_from_slice(shared);
-    let answer = crate::zolean::lean_ffi::on_lean_thread(|| {
-        // SAFETY: `input` outlives the call, which copies it; the answer is a byte array read
-        // within its length and freed once, here.
-        unsafe {
-            let out = dww_slot_run(input.as_ptr(), input.len());
-            let bytes = std::slice::from_raw_parts(dww_slot_bytes(out), dww_slot_len(out)).to_vec();
-            dww_slot_free(out);
-            bytes
+    Statement::decode(&lean::receive(&input)?)
+}
+
+/// The most witness words a received shape's bank circuit may have. The shape is the prover's, and
+/// the work of computing its key and checking a proof under it grows with the circuit, so a larger
+/// one is refused before it is built. Slot 482,658,308 (1,654 changes) has 3,724,332 words.
+pub const BANK_WORDS: u64 = 1 << 24;
+
+/// The bank step's key from the bytes of the block's change-table shape, computed by the compiled
+/// Lean (`PanZk.Solana.BankOpen.openKeyBytes`, `panzk/lean/PanZk/Solana/BankOpenKey.lean`): the
+/// `SLCL` of the shape's circuit, or why there is none (the bytes are not one shape, a change does
+/// not check, or the circuit passes `limit` words).
+#[cfg(feature = "lean-native")]
+pub fn lean_open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    let mut answer = lean::open_key(shape, limit)?;
+    match answer.first() {
+        Some(1) => {
+            answer.remove(0);
+            Ok(answer)
         }
-    });
-    Statement::decode(&answer)
+        Some(0) => Err(String::from_utf8_lossy(&answer[1..]).into_owned()),
+        _ => Err("the Lean key's answer has no status byte".into()),
+    }
 }
 
 /// The four proofs of a slot at level `L`.
@@ -491,10 +534,14 @@ pub struct SlotProofs<L: Level> {
     pub bank: SlabCircuitTransparentProof,
 }
 
-/// One slot's receipt at level `L`: its shared fields and its proofs.
+/// One slot's receipt at level `L`: its shared fields, the shape of its bank step and its four
+/// proofs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotReceipt<L: Level> {
     pub shared: Vec<u8>,
+    /// The shape of the block's change table (`PanZk.Solana.BankOpen.encode`), from which the
+    /// receiver computes the bank step's key.
+    pub shape: Vec<u8>,
     pub proofs: SlotProofs<L>,
 }
 
@@ -509,7 +556,7 @@ impl<L: Level> SlotReceipt<L> {
     /// The receipt's bytes (`SLOTRCP2`, words little-endian): the tag, the level ([`Level::tag`]),
     /// the block's signature count, then each part after its length: the shared fields, the epoch
     /// proof, the certificate proofs, the count of signature batches and each batch's proof, the
-    /// bank step. Each proof is its own wire form at the layout given (`epoch`, `cert`, `batches`,
+    /// bank step's shape and proof. Each proof is its own wire form at the layout given (`epoch`, `cert`, `batches`,
     /// one per signature proof: [`batch_layouts`] of the signature count). Every length is a whole
     /// word and every part's own form is read to its exact end, so two receipts with the same
     /// bytes are the same receipt.
@@ -523,6 +570,7 @@ impl<L: Level> SlotReceipt<L> {
             epoch: &self.proofs.epoch.to_bytes(&epoch.keys),
             cert: &self.proofs.cert.to_bytes(cert),
             sigs: sigs.iter().map(|s| &s[..]).collect(),
+            shape: &self.shape,
             bank: &self.proofs.bank.to_bytes(),
         }
         .write()
@@ -554,7 +602,7 @@ impl<L: Level> SlotReceipt<L> {
                 .ok_or("receipt: a signature proof does not decode")?,
             bank: SlabCircuitTransparentProof::from_bytes(parts.bank).ok_or("receipt: the bank proof does not decode")?,
         };
-        Ok(SlotReceipt { shared: parts.shared.to_vec(), proofs })
+        Ok(SlotReceipt { shared: parts.shared.to_vec(), shape: parts.shape.to_vec(), proofs })
     }
 
     /// The inverse of [`Self::to_bytes`]: the receipt and its signature batches' layouts.
@@ -580,6 +628,8 @@ pub struct ReceiptParts<'a> {
     pub epoch: &'a [u8],
     pub cert: &'a [u8],
     pub sigs: Vec<&'a [u8]>,
+    /// The bank step's shape.
+    pub shape: &'a [u8],
     pub bank: &'a [u8],
 }
 
@@ -605,9 +655,10 @@ impl<'a> ReceiptParts<'a> {
         let cert = part(&mut r, "certificate proofs")?;
         let n = r.count_within(usize::MAX, COUNT_BYTES).ok_or("receipt: the signature batch count passes the end")?;
         let sigs = (0..n).map(|_| part(&mut r, "signature proof")).collect::<Result<_, _>>()?;
+        let shape = part(&mut r, "bank step's shape")?;
         let bank = part(&mut r, "bank proof")?;
         r.finish().ok_or("receipt: bytes after the bank proof")?;
-        Ok(ReceiptParts { level, signatures, shared, epoch, cert, sigs, bank })
+        Ok(ReceiptParts { level, signatures, shared, epoch, cert, sigs, shape, bank })
     }
 
     /// The bytes [`Self::read`] reads these parts from.
@@ -627,6 +678,7 @@ impl<'a> ReceiptParts<'a> {
         for s in &self.sigs {
             part(&mut w, s);
         }
+        part(&mut w, self.shape);
         part(&mut w, self.bank);
         w.finish()
     }
@@ -643,6 +695,7 @@ impl<'a> ReceiptParts<'a> {
             epoch: self.epoch.len(),
             certificate: self.cert.len(),
             signatures: self.sigs.iter().map(|s| s.len()).sum(),
+            shape: self.shape.len(),
             bank: self.bank.len(),
         };
         Ok(Bytes { frame: total - b.total(), ..b })
@@ -683,23 +736,33 @@ pub struct Bytes {
     pub epoch: usize,
     pub certificate: usize,
     pub signatures: usize,
+    pub shape: usize,
     pub bank: usize,
 }
 
 impl Bytes {
     pub fn total(&self) -> usize {
-        self.frame + self.certificate_and_opening + self.entries + self.epoch + self.certificate + self.signatures + self.bank
+        self.frame
+            + self.certificate_and_opening
+            + self.entries
+            + self.epoch
+            + self.certificate
+            + self.signatures
+            + self.shape
+            + self.bank
     }
 }
 
-/// The receiver of a slot's receipts at level `L`: what it holds, its proof layouts and the slot's
-/// bank key.
+/// The receiver of a slot's receipts at level `L`: what it holds, its proof layouts and the last
+/// bank key it computed.
 #[cfg(feature = "lean-native")]
 pub struct Receiver<L: Level> {
     pub held: Held,
     epoch: BlsEpoch,
     cert: BlsCertificate,
-    bank: LoadedSlabCircuit,
+    /// The last shape whose key was computed, and the key: a receipt received again, or another
+    /// receipt of one shape, does not pay for it twice.
+    bank: Mutex<Option<(Vec<u8>, Arc<LoadedSlabCircuit>)>>,
     level: PhantomData<L>,
 }
 
@@ -716,34 +779,49 @@ pub struct ReceiveMs {
     pub certificate: f64,
     /// The challenges `k = SHA-512(R ‖ A ‖ M) mod L` and the batches.
     pub signatures: f64,
+    /// The bank step's key computed from the shape and loaded (near zero for the shape of the
+    /// receiver's last receipt).
+    pub key: f64,
     pub bank: f64,
     /// The signature batches' layouts, built for the receipt's count.
     pub setup: f64,
     /// User-mode instructions of each part, in the order above (Linux; 0 elsewhere).
-    pub instructions: [u64; 7],
+    pub instructions: [u64; 8],
 }
 
 impl ReceiveMs {
     /// Every part but `setup`, which a receiver holding the layouts for the count would not pay.
     pub fn total(&self) -> f64 {
-        self.decode + self.lean + self.epoch + self.certificate + self.signatures + self.bank
+        self.decode + self.lean + self.epoch + self.certificate + self.signatures + self.key + self.bank
     }
 }
 
 #[cfg(feature = "lean-native")]
 impl<L: Level> Receiver<L> {
-    /// A receiver holding `held`, the epoch's `ranks` voters' layouts and the slot's bank key (its
-    /// `SLCL` bytes). The key must be the receiver's own: `Solana.BankKey.openKey` of the block's
-    /// change table's shape (see the module's note on the bank step's key). Nothing here checks
-    /// that.
-    pub fn new(held: Held, ranks: usize, bank_slcl: &[u8]) -> Result<Self, String> {
+    /// A receiver holding `held` and the epoch's `ranks` voters' layouts. The bank step's key is
+    /// computed from each receipt's shape ([`lean_open_key`]).
+    pub fn new(held: Held, ranks: usize) -> Result<Self, String> {
         Ok(Receiver {
             held,
             epoch: BlsEpoch::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
             cert: BlsCertificate::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(|e| format!("{e:?}"))?,
-            bank: LoadedSlabCircuit::from_slcl_bytes(bank_slcl).map_err(|e| format!("{e:?}"))?,
+            bank: Mutex::new(None),
             level: PhantomData,
         })
+    }
+
+    /// The bank step's circuit of `shape`, for at most [`BANK_WORDS`] words.
+    fn bank_key(&self, shape: &[u8]) -> Result<Arc<LoadedSlabCircuit>, String> {
+        let mut last = self.bank.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((held, key)) = &*last
+            && held == shape
+        {
+            return Ok(key.clone());
+        }
+        let slcl = lean_open_key(shape, BANK_WORDS)?;
+        let key = Arc::new(LoadedSlabCircuit::from_slcl_bytes(&slcl).map_err(|e| format!("{e:?}"))?);
+        *last = Some((shape.to_vec(), key.clone()));
+        Ok(key)
     }
 
     /// Receive the receipt `receipt` ([`SlotReceipt::to_bytes`]): its parts read and its proofs
@@ -761,7 +839,7 @@ impl<L: Level> Receiver<L> {
             return Err(format!("receipt: its level word is {}, the receiver's is {} ({})", parts.level, L::tag(), L::name()));
         }
         let batches = batch_layouts::<L>(parts.signatures).map_err(|e| format!("receipt: {e}"))?;
-        (ms.setup, ms.instructions[6]) = lap.next();
+        (ms.setup, ms.instructions[7]) = lap.next();
         let r = SlotReceipt::<L>::from_parts(&parts, &self.epoch, &self.cert, &batches)?;
         let decode = lap.next();
         (ms.decode, ms.instructions[0]) = (read.0 + decode.0, read.1 + decode.1);
@@ -799,9 +877,12 @@ impl<L: Level> Receiver<L> {
         }
         (ms.signatures, ms.instructions[4]) = lap.next();
 
-        verify_slab_circuit_transparent(&self.bank, &st.pub_io, CONTEXT, L::BANK, Destination::Offchain, &r.proofs.bank)
+        // The key from the receipt's shape, after the checks that cost less than computing it.
+        let bank = self.bank_key(&r.shape).map_err(|e| format!("bank key: {e}"))?;
+        (ms.key, ms.instructions[5]) = lap.next();
+        verify_slab_circuit_transparent(&bank, &st.pub_io, CONTEXT, L::BANK, Destination::Offchain, &r.proofs.bank)
             .map_err(|e| format!("bank: {e:?}"))?;
-        (ms.bank, ms.instructions[5]) = lap.next();
+        (ms.bank, ms.instructions[6]) = lap.next();
         Ok((st, ms, bytes))
     }
 }
@@ -842,8 +923,8 @@ fn shared_entries_at(s: &[u8]) -> Option<usize> {
 }
 
 /// A slot's prover: the epoch's key copies, the certificate's bits, signature and `H`, the
-/// block's signatures (signer, signature, message) and the bank step's key, vector values and run
-/// order, at level `L`. Each proof computes its input vectors and witness again, as a prover pays
+/// block's signatures (signer, signature, message) and the bank step's shape, key, vector values and
+/// run order, at level `L`. Each proof computes its input vectors and witness again, as a prover pays
 /// every slot.
 pub struct Prover<L: Level> {
     pub epoch: BlsEpoch,
@@ -853,6 +934,7 @@ pub struct Prover<L: Level> {
     pub cert_sig: [u8; 96],
     pub cert_h: G2Coords,
     pub sigs: Vec<(Sidecar<Fp25519>, Vec<([u8; 32], [u8; 64], Vec<u8>)>)>,
+    pub bank_shape: Vec<u8>,
     pub bank: LoadedSlabCircuit,
     pub bank_values: Vec<u64>,
     pub bank_slrn: Vec<u8>,
@@ -909,7 +991,8 @@ impl<L: Level> Prover<L> {
         let bank = prove_slab_circuit_transparent(&self.bank, &io, &witness, CONTEXT, L::BANK, Destination::Offchain, rng)
             .map_err(|e| format!("{e:?}"))?;
         ms[6] = t.elapsed().as_secs_f64() * 1e3;
-        Ok((SlotReceipt { shared, proofs: SlotProofs { epoch, cert, sigs, bank } }, ProveMs(ms)))
+        let proofs = SlotProofs { epoch, cert, sigs, bank };
+        Ok((SlotReceipt { shared, shape: self.bank_shape.clone(), proofs }, ProveMs(ms)))
     }
 }
 
@@ -944,7 +1027,7 @@ fn quoted_after<'a>(json: &'a str, from: &str, key: &str) -> Result<&'a str, Str
 /// `block-<slot - 1>.footer.json`, the certificate and the epoch's stakes in the carrier's
 /// `consensus/helius/mainnet/block-<carrier>.footer.{json,solcap}`, the epoch's key copies
 /// `dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_<epoch>.wit` (`scripts/emit-all
-/// panzk/alpenglow-cert`), and the bank step `<dir>/<slot>/solana_bank_step_open.{slcl,vec,slrn}`
+/// panzk/alpenglow-cert`), and the bank step `<dir>/<slot>/solana_bank_step_open.{shape,slcl,vec,slrn}`
 /// for the first directory of `bank_dirs` (`:`-separated) that holds it.
 #[derive(Clone, Debug)]
 pub struct Capture {
@@ -954,9 +1037,10 @@ pub struct Capture {
     pub bank_dirs: String,
 }
 
-/// The bank step's inputs: its key (`SLCL`), vector values and run order, and the bank hash it
-/// records.
+/// The bank step's inputs: its shape, its key (`SLCL`), vector values and run order, and the bank
+/// hash it records.
 pub struct BankInputs {
+    pub shape: Vec<u8>,
     pub slcl: Vec<u8>,
     pub values: Vec<u64>,
     pub slrn: Vec<u8>,
@@ -1030,6 +1114,7 @@ impl Capture {
         let vec = at("solana_bank_step_open.vec")?;
         let (_, values, frozen) = placed(&vec);
         Ok(BankInputs {
+            shape: at("solana_bank_step_open.shape")?,
             slcl: at("solana_bank_step_open.slcl")?,
             values,
             slrn: at("solana_bank_step_open.slrn")?,
@@ -1066,6 +1151,7 @@ impl Capture {
             cert_sig: cert.sig,
             cert_h: hash_to_g2(&cert.payload()),
             sigs: batches,
+            bank_shape: bank.shape,
             bank: LoadedSlabCircuit::from_slcl_bytes(&bank.slcl).map_err(|e| format!("{e:?}"))?,
             bank_values: bank.values,
             bank_slrn: bank.slrn,
@@ -1079,7 +1165,7 @@ mod tests {
     use super::*;
 
     fn parts<'a>(signatures: usize, shared: &'a [u8], sigs: Vec<&'a [u8]>) -> ReceiptParts<'a> {
-        ReceiptParts { level: Standard128::tag(), signatures, shared, epoch: b"epoch", cert: b"", sigs, bank: b"bank step" }
+        ReceiptParts { level: Standard128::tag(), signatures, shared, epoch: b"epoch", cert: b"", sigs, shape: b"shape", bank: b"bank step" }
     }
 
     /// A receipt's frame reads back to the parts it was written from, whatever their lengths
@@ -1104,7 +1190,7 @@ mod tests {
             // the batch count. A word moved by one in either direction is no longer this frame.
             let mut words = vec![0, 8, 16];
             let mut at = 24;
-            for k in 0..3 + p.sigs.len() + 1 {
+            for k in 0..3 + p.sigs.len() + 2 {
                 if k == 3 {
                     words.push(at);
                     at += 8;
@@ -1185,6 +1271,87 @@ mod tests {
         assert_eq!(<<Standard128 as Level>::Bls as Scalar>::BYTES, 96);
         assert_eq!(<<Standard128 as Level>::Ed as Scalar>::BYTES, 64);
         assert_ne!(Everyday80::tag(), Standard128::tag());
+    }
+
+    /// The bytes of a shape of `n` changes, each of two images of `len` bytes, `edit` applied to one
+    /// change's fields: old, new, opened, differing word, read, parts, graft
+    /// (`PanZk.Solana.BankOpen.encode`).
+    #[cfg(feature = "lean-native")]
+    fn shape(n: usize, len: usize, edit: impl FnOnce(&mut [Vec<u8>; 7])) -> Vec<u8> {
+        fn number(mut n: usize) -> Vec<u8> {
+            let mut o = Vec::new();
+            while n >= 128 {
+                o.push((n % 128 + 128) as u8);
+                n /= 128;
+            }
+            o.push(n as u8);
+            o
+        }
+        let image = [vec![1], number(len)].concat();
+        let mut change = [image.clone(), image, vec![0], vec![0], vec![0], vec![0], vec![0]];
+        edit(&mut change);
+        [number(n), change.concat().repeat(n)].concat()
+    }
+
+    /// The key is computed for a shape that reads as exactly one, checks and has at most the limit's
+    /// words, and refused otherwise with the reason; the refusals past the limit name what was
+    /// counted before the circuit was built.
+    #[cfg(feature = "lean-native")]
+    #[test]
+    fn bank_key_is_computed_from_a_shape_that_checks_within_the_limit() {
+        let ok = shape(3, 174, |_| ());
+        let t = Instant::now();
+        let key = lean_open_key(&ok, BANK_WORDS).unwrap();
+        println!("first key of a process (the Lean modules' initialization in it): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let words = LoadedSlabCircuit::from_slcl_bytes(&key).unwrap().num_words() as u64;
+        assert_eq!(lean_open_key(&ok, words).as_ref(), Ok(&key), "a circuit of exactly the limit");
+        let refused = |b: &[u8], limit: u64, why: &str| {
+            let e = lean_open_key(b, limit).unwrap_err();
+            assert!(e.contains(why), "{e:?} does not say {why:?}");
+        };
+        refused(&ok, words - 1, &format!("circuit is {words} words"));
+        // Another differing word is another key.
+        assert_ne!(lean_open_key(&shape(3, 174, |c| c[3] = vec![1]), BANK_WORDS).unwrap(), key);
+        // Changes that do not check: an old side read from a record, no side, an image too short or
+        // too long, a differing word past the root output.
+        for edit in [
+            (|c: &mut [Vec<u8>; 7]| c[4] = vec![1, 0]) as fn(&mut [Vec<u8>; 7]),
+            |c| (c[0], c[1]) = (vec![0], vec![0]),
+            |c| c[0] = vec![1, 72],
+            |c| c[1] = vec![1, 0xff, 0xff, 0xff, 0x7f],
+            |c| c[3] = vec![24],
+        ] {
+            refused(&shape(3, 174, edit), BANK_WORDS, "does not check");
+        }
+        // Bytes that are not one shape: a flag that is not 0 or 1, a number with a zero last
+        // digit, a byte more, a byte less, a count past the end.
+        refused(&shape(3, 174, |c| c[6] = vec![2]), BANK_WORDS, "not one shape");
+        refused(&shape(3, 174, |c| c[3] = vec![0x80, 0]), BANK_WORDS, "not one shape");
+        refused(&[&ok[..], &[0]].concat(), BANK_WORDS, "not one shape");
+        refused(&ok[..ok.len() - 1], BANK_WORDS, "not one shape");
+        refused(&[&[4], &ok[1..]].concat(), BANK_WORDS, "not one shape");
+        refused(b"", BANK_WORDS, "not one shape");
+        // Past the limit before the circuit is laid out: the bytes, a number's digits, the chunks
+        // of the images.
+        refused(&vec![0; BANK_WORDS as usize / 16 + 1], BANK_WORDS, "the shape is 1048577 bytes");
+        refused(&[&[0xff; 10][..], &[1]].concat(), BANK_WORDS, "more than ten digits");
+        refused(&shape(1000, 10 << 20, |_| ()), BANK_WORDS, "20480000 chunks");
+    }
+
+    /// The key's computation needs no stack in proportion to the shape, which is the prover's: a
+    /// slot's worth of changes on a thread with a quarter of the default stack.
+    #[cfg(feature = "lean-native")]
+    #[test]
+    fn bank_key_of_a_large_shape_needs_little_stack() {
+        let large = shape(2000, 3835, |c| c[2] = vec![4, 0, 1, 2, 3]);
+        let key = std::thread::Builder::new()
+            .stack_size(512 << 10)
+            .spawn(move || lean_open_key(&large, BANK_WORDS))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&key[..4], b"SLCL");
     }
 
     fn certificate() -> dsig_sidecar::bls12381::alpenglow::FastCertificate {
