@@ -1,6 +1,12 @@
 //! 100% Post-Quantum, Dealer-Free `(t, N)` Condition & Theorem-Gated Release (`SecGatedRelease`)
 //! over Fixed-Degree Module-LWE (`Ring71 = Z_{p61}[X] / Phi_71(X)`).
 //!
+//! **Status, 2026-12-22: the `DRGWIBE1` mode in this file is retired.** Its partial decryptions
+//! leak information about the master secret (see the note at its section), its noise budget was
+//! never proved, and it is not identity-based. It is superseded by the threshold slot-key
+//! encapsulation `pqtr-tske`. Do not build on it. The bounded `SecGatedRelease` mode is not
+//! affected by that leak.
+//!
 //! # Cryptographic Architecture
 //!
 //! 1. **Post-Quantum Module-Rank Scaling (`Ring71`, `d = 70`, `q = p61 = 2^61 - 2^54 + 1`):**
@@ -3778,6 +3784,12 @@ fn compute_siv_tag(sym_key: &[u8; 32], header_digest: &[u8; 32], plaintext: &[u8
 // ===============================================================================================
 // Unbounded-User (`Q = inf`) `(t, N)` Threshold Blind Witness-KEM (`DRGWIBE1`)
 // ===============================================================================================
+//
+// RETIRED, 2026-12-22. `DRGWIBE1` is kept for reference only and is superseded by `pqtr-tske`.
+// Known defects, none of them fixed here: a seat's partial decryption gives the secret-dependent
+// term modulo the numerator of its Lagrange coefficient (stated by the test
+// `drgwibe1_a_partial_decryption_gives_the_secret_term_modulo_its_lagrange_numerator`); the
+// decoding noise has no proof; and the scheme is not identity-based. Do not build on it.
 //
 // Switches from bounded `m_s = 256` noise-free column projection (`Q <= 25`, public key release)
 // to 1-column Dual-Regev smudged partial decryption (`d^{(i)} = <s^{(i)}, U_hat> + p_dec^{(i)}`,

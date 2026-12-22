@@ -7,6 +7,11 @@ import Dsig.Crypto.SecGatedRelease
 /-!
 # `Dsig.Crypto.WitnessKemAndPolicyRabe` — Mechanized `DRGWIBE1` Unbounded Threshold Blind Witness-KEM & `< 4 KB` Zero-PKG `DRGRABE1` Policy KEM
 
+**Status, 2026-12-22: `DRGWIBE1` is retired.** The Rust mode this file models is kept for reference
+only: its partial decryptions leak information about the master secret, its noise budget was never
+proved, and it is not identity-based. It is superseded by the threshold slot-key encapsulation
+`pqtr-tske`. Nothing below is a statement about a scheme in use.
+
 **Status, 2026-12-21: items 1 and 2 model a design the Rust no longer has.**
 `sec_gated_release.rs` shares the `DRGWIBE1` master secret by Shamir over `F_{p61}` with uniform
 coefficients, so a seat's share `s^{(i)}` is a uniform element of `R_q^k` and there is no abort key
