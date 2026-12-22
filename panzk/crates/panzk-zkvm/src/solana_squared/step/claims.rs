@@ -8,7 +8,8 @@
 //!   the built-in programs, or runs of deployed bytecode (Lean `callBook`, `settles_with_callbook`);
 //! * [`Claim::Leg`]: a leg under a key the program does not read. An Ed25519 key, a program's circuit with its owner's signature, or a
 //!   wallet of ML-DSA-65 devices, whose signatures are in the bundle or in one [`Aggregate`] of all of them; or a move of a
-//!   withdrawal gate with its language model's receipt ([`qwen_gate`](super::super::qwen_gate));
+//!   withdrawal gate with its language model's receipt ([`qwen_gate`](super::super::qwen_gate)); or the orders one pool took, with a
+//!   leg by its order of each owner ([`fission`](super::super::fission));
 //! * [`Claim::Consent`] and [`Claim::Floor`]: the present key agrees to an account's next one, and the next one refines its floor.
 //!
 //! **A message is done once.** The program knows a transaction by a digest of a salt, its exits and the accounts it touches, in an
@@ -224,6 +225,7 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         check(&v, solana, c, p).map_err(|e| format!("claim {i}: {e}"))?;
     }
+    v.orders.settle()?;
     let Stripped::Collect(left) = v.stripped else { unreachable!("a collecting verifier") };
     Ok(left.into_inner())
 }

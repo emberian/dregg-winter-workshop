@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The book of orders on what it must take and what it must not.
+use super::*;
+
+const E80: BinZkProfile = BinZkProfile::Everyday80;
+
+fn key() -> PoolKey {
+    // 30 parts in ten thousand for the pool, one in a hundred up to 5,000 for the token.
+    PoolKey { terms: Terms { fee: Rate { parts: 30, cap: LIMIT }, transfer: Rate { parts: 100, cap: 5_000 } }, asset: 7 }
+}
+
+fn pool() -> Pool {
+    Pool { lamports: 1_000_000_007, tokens: 3_000_000_019, fees: 11, withheld: 5 }
+}
+
+/// `n` orders, of which `probes` in 1,000 ask more than the pool pays.
+pub(super) fn orders(n: u64, probes: u64) -> Vec<Ask> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    (0..n)
+        .map(|i| {
+            x = x.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(i | 1);
+            let least = if (x >> 20) % 1_000 < probes { LIMIT } else { 1 };
+            Ask { sell: x >> 40 & 1 == 1, amount: 1_000 + (x >> 44) % 900_000, least }
+        })
+        .collect()
+}
+
+/// The outcome of the book on the blocks `f` leaves of honest ones.
+fn with(asks: &[Ask], f: impl FnOnce(&mut Vec<[Root; 2]>)) -> SemOutcome {
+    let mut p = pool();
+    let mut blocks = asks.iter().map(|o| p.take(&key().terms, o).unwrap().1).collect();
+    f(&mut blocks);
+    execute(&key(), &pool(), &blocks).unwrap().statement.outcome
+}
+
+#[test]
+fn the_book_takes_orders_as_the_pool_does() {
+    for (n, probes) in [(1, 0), (1, 1_000), (2, 500), (16, 965), (64, 965), (64, 0), (256, 1_000)] {
+        let asks = orders(n, probes);
+        let (o, exec) = run(&key(), &pool(), &asks).unwrap();
+        let s = &exec.statement;
+        assert_eq!(s.outs[..3], [n, o.gained[0] as u64, o.gained[1] as u64]);
+        assert_eq!(s.outs[3..], chain(&asks.iter().zip(&o.paid).map(|(a, p)| block(a, *p)).collect::<Vec<_>>()));
+        let k = |p: &Pool| p.lamports as u128 * p.tokens as u128;
+        assert!(k(&o.after) >= k(&pool()));
+        assert_eq!(o.paid.iter().filter(|p| **p == 0).count() as u64, asks.iter().filter(|a| a.least == LIMIT).count() as u64);
+        if probes == 1_000 {
+            assert_eq!(o.after, pool());
+        }
+    }
+    // The fee's cap, the ends of the range and an order for nothing.
+    let small = Pool { lamports: 1, tokens: LIMIT - 1, fees: 0, withheld: 0 };
+    for amount in [0, 1, LIMIT - 1] {
+        for sell in [false, true] {
+            run(&key(), &small, &[Ask { sell, amount, least: 0 }]).unwrap();
+        }
+    }
+    assert!(run(&key(), &pool(), &[Ask { sell: false, amount: LIMIT, least: 0 }]).is_err());
+    assert!(run(&key(), &pool(), &[]).is_err());
+}
+
+/// The quotients are advice: a lane with another traps.
+#[test]
+fn wrong_quotients_are_refused() {
+    let asks = orders(4, 0);
+    assert_eq!(with(&asks, |_| ()), SemOutcome::Ok);
+    // One unit more for the trader, whose remainder is then negative; one less, whose remainder is the divisor or more.
+    for d in [1u64, u64::MAX] {
+        assert_ne!(with(&asks, |b| b[2][1][0] = b[2][1][0].wrapping_add(d)), SemOutcome::Ok, "the quote");
+        assert_ne!(with(&asks, |b| b[1][0][3] = b[1][0][3].wrapping_add(d)), SemOutcome::Ok, "the fee on what comes in");
+        assert_ne!(with(&asks, |b| b[3][1][1] = b[3][1][1].wrapping_add(d)), SemOutcome::Ok, "the fee on what goes out");
+    }
+    assert_ne!(with(&asks, |b| b[0][0][1] = LIMIT), SemOutcome::Ok, "an amount over the limit");
+    // An order quoted against the reserves before the last order.
+    let mut stale = pool();
+    let first = stale.take(&key().terms, &asks[0]).unwrap().1;
+    assert_ne!(first, stale.take(&key().terms, &asks[0]).unwrap().1);
+    assert_ne!(with(&[asks[0], asks[0]], |b| b[1] = first), SemOutcome::Ok, "a quote of stale reserves");
+}
+
+#[test]
+fn a_proof_is_of_its_statement_alone() {
+    let asks = orders(16, 500);
+    let (o, leg) = prove(&key(), &pool(), &asks, E80, [3; 32]).unwrap();
+    let (before, after) = (pool().commitment(), o.after.commitment());
+    leg.verify(&before, &after, &o.gained, E80).unwrap();
+    let refused = |leg: &PoolLeg, before: &Root, after: &Root, gained: &[i64; 2]| assert!(leg.verify(before, after, gained, E80).is_err());
+    // More out of the pool than the orders were paid.
+    refused(&leg, &before, &after, &[o.gained[0] - 1, o.gained[1]]);
+    refused(&leg, &before, &after, &[o.gained[0], o.gained[1] - 1]);
+    // Another pool before or after.
+    refused(&leg, &Pool { lamports: pool().lamports + 1, ..pool() }.commitment(), &after, &o.gained);
+    refused(&leg, &before, &Pool { fees: o.after.fees + 1, ..o.after }.commitment(), &o.gained);
+    refused(&leg, &before, &before, &o.gained);
+    // Other terms.
+    let mut other = leg.clone();
+    other.key.terms.fee.parts -= 1;
+    refused(&other, &before, &after, &o.gained);
+    // An order fewer, and a probe that was paid.
+    other = PoolLeg { orders: leg.orders - 1, ..leg.clone() };
+    refused(&other, &before, &after, &o.gained);
+    let probe = o.paid.iter().position(|p| *p == 0).unwrap();
+    let mut paid = o.paid.clone();
+    paid[probe] = 1;
+    other = PoolLeg { fills: chain(&asks.iter().zip(&paid).map(|(a, p)| block(a, *p)).collect::<Vec<_>>()), ..leg.clone() };
+    refused(&other, &before, &after, &o.gained);
+}
+
+/// A probe leaves the reserves, so its proof says the pool did not move and was paid nothing.
+#[test]
+fn probes_leave_the_pool() {
+    let asks = orders(16, 1_000);
+    let (o, leg) = prove(&key(), &pool(), &asks, E80, [4; 32]).unwrap();
+    assert_eq!((o.after, o.gained), (pool(), [0, 0]));
+    leg.verify(&pool().commitment(), &pool().commitment(), &[0, 0], E80).unwrap();
+    let moved = Pool { lamports: pool().lamports - 1, ..pool() };
+    assert!(leg.verify(&pool().commitment(), &moved.commitment(), &[-1, 0], E80).is_err());
+}
+
+/// Lanes that are not the run's, given to the prover: what each lane checks by itself, or what links it to its neighbours, refuses.
+#[test]
+fn lanes_that_were_changed_have_no_proof() {
+    let asks = [orders(3, 0), vec![Ask { sell: false, amount: 5_000, least: LIMIT - 1 }], orders(4, 0)].concat();
+    let (o, exec) = run(&key(), &pool(), &asks).unwrap();
+    // The pool before each order, and after all.
+    let mut p = pool();
+    let mut pools = vec![p];
+    for a in &asks {
+        p.take(&key().terms, a).unwrap();
+        pools.push(p);
+    }
+    assert_eq!(pools[3], pools[4], "the fourth order is not filled");
+    let policy = SemHidingPolicy::new(E80, Destination::Offchain);
+    let proves = |exec: &SemExecution| {
+        let made = std::panic::catch_unwind(|| book().prove(exec, &SemProveOptions::new(policy.clone(), [8; 32])));
+        matches!(made, Ok(Ok(proof)) if book().verify(&exec.statement, &proof, &policy).is_ok())
+    };
+    assert!(proves(&exec));
+    // `now` wherever lane `i` has the word `was`.
+    let changed = |i: usize, was: u64, now: u64| {
+        let mut e = exec.clone();
+        let lane = &mut e.region_lane_inputs[1][i];
+        let at: Vec<usize> = (0..lane.len()).filter(|&j| lane[j] == was).collect();
+        assert!(!at.is_empty() && was != now, "a word to change");
+        at.iter().for_each(|&j| lane[j] = now);
+        e
+    };
+    let quote = |i: usize| pools[i].clone().take(&key().terms, &asks[i]).unwrap().1[1][0];
+    assert!(!proves(&changed(2, pools[2].lamports, pools[1].lamports)), "reserves of an order before the last one");
+    assert!(!proves(&changed(4, pools[4].tokens, pools[4].tokens - 1)), "an order that is not filled takes a token with it");
+    assert!(!proves(&changed(5, quote(5), quote(5) + 1)), "a quote rounded up");
+    assert!(!proves(&changed(5, quote(5), quote(5) - 1)), "a quote rounded down twice");
+    assert!(!proves(&changed(3, LIMIT - 1, 1)), "an order without its owner's limit");
+    assert!(!proves(&changed(7, pool().holds()[0], pool().holds()[0] + 1)), "what the pool held at first");
+    assert_eq!(o.after, pools[8]);
+}

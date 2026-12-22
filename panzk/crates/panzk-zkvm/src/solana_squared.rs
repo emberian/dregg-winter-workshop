@@ -30,6 +30,7 @@
 
 pub mod batch;
 pub mod evidence;
+pub mod fission;
 pub mod gate;
 pub mod operator;
 pub mod pq_wallet;

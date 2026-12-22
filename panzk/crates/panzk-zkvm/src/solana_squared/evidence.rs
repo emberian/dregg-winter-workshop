@@ -35,7 +35,9 @@
 //! * a gate's three circuits ([`gate`]): the commitment is a withdrawal, and a leg is a proof of one move of the gate
 //!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest;
 //! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
-//!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks.
+//!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks;
+//! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
+//!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +47,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
 
 use super::batch::{BatchProof, receive};
+use super::fission::{self, Filled, PoolKey, PoolLeg};
 use super::gate::{self, GateProof};
 use super::operator::signed_by;
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
@@ -197,6 +200,7 @@ pub enum VkDesc {
     PqWallet(Keyset),
     Gate,
     QwenGate(GateKey),
+    FissionedPool(PoolKey),
 }
 
 impl VkDesc {
@@ -209,6 +213,7 @@ impl VkDesc {
             VkDesc::PqWallet(keyset) => keyset.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
+            VkDesc::FissionedPool(key) => key.digest(),
         }
     }
 
@@ -217,7 +222,12 @@ impl VkDesc {
     fn authority(&self) -> Option<&Address> {
         match self {
             VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
-            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) | VkDesc::Gate | VkDesc::QwenGate(_) => None,
+            VkDesc::Instance(_)
+            | VkDesc::Step(_)
+            | VkDesc::PqWallet(_)
+            | VkDesc::Gate
+            | VkDesc::QwenGate(_)
+            | VkDesc::FissionedPool(_) => None,
         }
     }
 }
@@ -252,6 +262,10 @@ pub enum Proof {
     Gate(Box<GateProof>),
     /// A move of a gate under a language model.
     QwenGate(Box<GateLeg>),
+    /// The orders a pool took.
+    FissionedPool(Box<PoolLeg>),
+    /// The leg of a signature key's account by an order its owner signed.
+    Filled(Box<Filled>),
 }
 
 #[derive(Clone, Debug)]
@@ -788,6 +802,8 @@ pub struct Verifier<'a> {
     /// Why the last proof was refused.
     pub why: RefCell<Option<String>>,
     pub stripped: Stripped,
+    /// The orders seen so far, which whoever uses the verifier of a step ledger settles.
+    pub orders: fission::Book,
 }
 
 /// Whose ledger the statements are of.
@@ -820,7 +836,7 @@ impl<'a> Verifier<'a> {
     }
 
     pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
-        Verifier { world, form, why: RefCell::default(), stripped }
+        Verifier { world, form, why: RefCell::default(), stripped, orders: Default::default() }
     }
 
     /// A digest of the engine as the ledger names it.
@@ -844,6 +860,14 @@ impl<'a> Verifier<'a> {
         match self.form {
             Form::Kernel(_) => *tx,
             Form::Step(of) => step_consent(&of.instance(), tx),
+        }
+    }
+
+    /// The step ledger whose claims these are: only there are orders settled.
+    fn step_ledger(&self) -> Result<&'a StepChain, String> {
+        match self.form {
+            Form::Step(of) => Ok(of),
+            Form::Kernel(_) => Err("orders are settled with a step ledger's claims".into()),
         }
     }
 
@@ -1026,6 +1050,10 @@ impl Backend<Proof> for Verifier<'_> {
                 Form::Step(_) => Err("a step ledger's transactions have no message for a gate to pay by".into()),
             },
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
+            Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
+            Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {
+                self.step_ledger().and_then(|of| self.orders.filled(&step::wide(&of.instance()), st, f))
+            }
             Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
                 pq_wallet::check_signed(&self.world.devices, keyset, &self.usage(vk, st), approval)
             }

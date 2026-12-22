@@ -73,7 +73,7 @@ pub fn step_book() -> &'static SemVmProgram {
     })
 }
 
-fn h(a: Root, b: Root) -> Root {
+pub(super) fn h(a: Root, b: Root) -> Root {
     HashSpongeKind::TurboShake12.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
 }
 
