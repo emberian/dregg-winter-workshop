@@ -284,6 +284,9 @@ import Dsig.Crypto.CosetPads
 import Dsig.Crypto.OpeningShipped
 import Dsig.Crypto.RowRank
 import Dsig.Crypto.HiddenAlgebra
+import Dsig.Crypto.HiddenRun
+import Dsig.Crypto.HiddenRunView
+import Dsig.Crypto.HiddenRounds
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
 import Dsig.Crypto.BitzZkHvzk
