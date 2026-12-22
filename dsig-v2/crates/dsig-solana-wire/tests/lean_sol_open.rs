@@ -6,7 +6,7 @@
 //! output. This test requires every shape the wire uses, at every tier, to be one of those rows
 //! (target, size, rate, final size, grinding, queries) and every row to be a shape the wire uses.
 
-use dsig_solana_wire::pcs::{BaseFoldParams, SolanaSecurityTier};
+use dsig_solana_wire::pcs::{BaseFoldParams, SolanaSecurityTier, TIER_SETTLE_EVERYDAY80};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/SolanaOpening.lean");
 
@@ -54,9 +54,9 @@ fn fields(line: &str) -> (&str, usize, usize, usize, u32, usize) {
 /// The Lean target (`Target.tag`) a tier claims.
 fn target(tier: SolanaSecurityTier) -> &'static str {
     match tier {
-        SolanaSecurityTier::Everyday80 | SolanaSecurityTier::EvmUnique80 => "e80",
+        SolanaSecurityTier::Everyday80 | SolanaSecurityTier::EvmUnique80 | SolanaSecurityTier::SettleEveryday80 => "e80",
         SolanaSecurityTier::Standard128 => "s128",
-        SolanaSecurityTier::EvmJohnson128 => "c128",
+        SolanaSecurityTier::EvmJohnson128 | SolanaSecurityTier::SettleCommon128 => "c128",
         SolanaSecurityTier::EvmJohnson106 => "c106",
     }
 }
@@ -65,13 +65,14 @@ fn target(tier: SolanaSecurityTier) -> &'static str {
 fn every_tiers_shapes_are_the_lean_rows() {
     let rows: Vec<_> = guarded_lines(LEAN).into_iter().map(fields).collect();
     let mut used = vec![false; rows.len()];
-    for tag in 1..=5 {
+    for tag in 1..=TIER_SETTLE_EVERYDAY80 {
         let tier = SolanaSecurityTier::from_tag(tag).unwrap();
         let mut shapes = 0;
         for p in (0..=20).filter_map(|wv| BaseFoldParams::for_tier(tier, wv)) {
             let shape = (target(tier), p.code_word_vars, p.log_inv_rate, p.final_vars, p.pow_bits, p.queries);
-            let at = rows.iter().position(|r| *r == shape).unwrap_or_else(|| panic!("{tier:?}: {shape:?} is no Lean row"));
-            used[at] = true;
+            // One row may serve two tiers (`SettleEveryday80` at `m = 16` is `EvmUnique80`'s row there).
+            assert!(rows.contains(&shape), "{tier:?}: {shape:?} is no Lean row");
+            rows.iter().zip(used.iter_mut()).filter(|(r, _)| **r == shape).for_each(|(_, u)| *u = true);
             shapes += 1;
             assert!(p.queries <= tier.queries(), "{tier:?}");
             assert_eq!(p.fold_schedule[0], 1, "first tree folds once (the mask join is the other fold)");

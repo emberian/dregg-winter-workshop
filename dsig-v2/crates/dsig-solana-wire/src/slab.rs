@@ -3,9 +3,10 @@
 //! Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold) over both:
 //! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, rate `1/16`, `98` queries at an
 //!   even code size and `109` at an odd one, `16` PoW bits),
-//! * [`TIER_EVM_UNIQUE80`] / [`TIER_EVM_JOHNSON128`] / [`TIER_EVM_JOHNSON106`] (the `Everyday80` layout at
+//! * `EvmUnique80` / `EvmJohnson128` / `EvmJohnson106` (the `Everyday80` layout at
 //!   `rho = 1/16`; `97` / `66` / `52` queries at an even code size and `108` / `74` / `57` at an odd one;
-//!   `20` / `20` / `22` PoW bits), and
+//!   `20` / `20` / `22` PoW bits), `SettleCommon128` / `SettleEveryday80` (the same layout at
+//!   `rho = 2^-min(6, 20 - m)`, `22` / `20` PoW bits), and
 //! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, rate `1/8`, `223` queries
 //!   at an even code size and `255` at an odd one, `20` PoW bits).
 //!
@@ -23,9 +24,8 @@ use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256O
 use crate::meter::{CONST_UNIT, EQ_UNIT, METER, Units};
 use crate::pcs::{
     BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_QUERIES_S128, MAX_TREES, STAGE0_SALT_BYTES,
-    STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON106,
-    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128, affine_coeff, affine_fold_pair,
-    hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node, hash_merkle_node_s128,
+    STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128, affine_coeff,
+    affine_fold_pair, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node, hash_merkle_node_s128,
     hash_stage0_leaf, hash_stage0_leaf_s128, mask_join,
 };
 use crate::slbc::{
@@ -673,7 +673,7 @@ pub const PROOF_HEADER_BYTES_S128: usize = 60;
 #[inline]
 pub const fn proof_header_bytes_for_tier(tier: u8) -> Option<usize> {
     match tier {
-        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
+        t if SolanaSecurityTier::is_ext3_tag(t) => {
             Some(PROOF_HEADER_BYTES)
         }
         TIER_STANDARD128 => Some(PROOF_HEADER_BYTES_S128),
@@ -1359,8 +1359,7 @@ pub enum Crank {
 }
 
 /// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step for
-/// [`TIER_EVERYDAY80`], [`TIER_STANDARD128`], [`TIER_EVM_UNIQUE80`], [`TIER_EVM_JOHNSON128`] or
-/// [`TIER_EVM_JOHNSON106`], with each phase stopped at its fixed chunk (`row_chunk` weight rows,
+/// [`TIER_STANDARD128`] or a tier on the `Ext3` layout ([`SolanaSecurityTier::is_ext3_tag`]), with each phase stopped at its fixed chunk (`row_chunk` weight rows,
 /// `0` for the default).
 pub fn verify_crank_step<H: Keccak256Oracle>(
     h: &H,
@@ -1402,7 +1401,7 @@ pub fn verify_crank<H: Keccak256Oracle>(
         #[cfg(all(feature = "meter-log", target_os = "solana"))]
         let before = meter_mark(stage, &units);
         let done = match tier {
-            TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
+            t if SolanaSecurityTier::is_ext3_tag(t) => {
                 verify_crank_step_tier::<TierE80, H>(h, vk, stage, row_chunk, &mut units)?
             }
             TIER_STANDARD128 => {
@@ -1462,10 +1461,7 @@ fn starts_in_crank(vk: &VkView<'_>, stage: &[u8]) -> Result<bool, u32> {
     if stage[STAGE_PHASE] == PHASE_VERIFIED || step == STEP_FINAL_CHECK || step == STEP_DONE {
         return Ok(false);
     }
-    let e80 = matches!(
-        tier,
-        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106
-    );
+    let e80 = SolanaSecurityTier::is_ext3_tag(tier);
     if step == STEP_INNER_TREES && (vk.wprg.needs_scratch_tail() || !e80) {
         let layout_tier = if e80 { TierE80::TIER } else { TierS128::TIER };
         let vars = vk.wprg.word_vars_for_tier(layout_tier) + stage_log_b(stage)?;

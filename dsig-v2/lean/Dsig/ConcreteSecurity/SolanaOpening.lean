@@ -39,16 +39,24 @@ full credit:
 
 * `everyday80` (ember, 2026-12-17: its own definition): `qrom 40 ≤ 2^-80` and
   `classical ≤ 2^-104`, over `GF(2^192)` with 32-byte digests. The tier `Everyday80` meets it with
-  16 grinding bits, the tier `EvmUnique80` with 20;
+  16 grinding bits, the tier `EvmUnique80` with 20, the tier `SettleEveryday80` with 20 at the
+  settlement rates;
 * `standard128`: `qrom 64 ≤ 2^-128` and `classical ≤ 2^-210`, over `GF(2^320)` with 48-byte
   digests: the tier `Standard128`;
 * `common128`: the round-by-round error at the full credit at most `2^-128`, no query budget, over
-  `GF(2^192)`: the tier `EvmJohnson128`;
+  `GF(2^192)`: the tiers `EvmJohnson128` and `SettleCommon128`;
 * `common106`: the same at `2^-106`: the tier `EvmJohnson106`.
 
-`Row.shapeOk` is what the verifier runs today: rate `1/8` or `1/16`, at most `8` final coefficients,
-trees of fold `1` then `2` in the committed view, at most `Target.queryCap` queries
-(`TierLayout::Q_CAP`). `rows_check`: every row of `rows` meets its target and misses it with one
+`Row.shapeOk` is what the verifier runs today: rate `1/8` to `1/64` with the domain within `20`
+variables (`MAX_COSET_D`), at most `8` final coefficients, trees of fold `1` then `2` in the
+committed view, at most `Target.queryCap` queries (`TierLayout::Q_CAP`).
+
+The settlement rows (`settleCommon128Rows`, `settleEveryday80Rows`) are for a proof checked once per
+batch: the `Everyday80` shapes at rate `2^-min(6, 20 - m)`, where each query carries
+`log2 (1 / theta) ≈ 2.4` bits (`theta = 196609 / 2^20`) against `1.5` at `1/16`
+(`theta = 376833 / 2^20`). `common128` needs `44` and `41` queries
+there against `74` and `66` (`22` grinding bits; `20` would add one), `everyday80` `66` and `62`
+against `109` and `98`. `rows_check`: every row of `rows` meets its target and misses it with one
 query fewer.
 -/
 
@@ -144,7 +152,7 @@ def rbr (r : Row) (credit : Nat) : Frac :=
 
 /-- What the verifier runs today (`slab.rs`, `pcs.rs`). -/
 def shapeOk (r : Row) : Bool :=
-  decide (r.logInvRate = 3 ∨ r.logInvRate = 4) && decide (1 ≤ r.finalVars) && decide (r.finalVars ≤ 3)
+  decide (3 ≤ r.logInvRate) && decide (r.logInvRate ≤ 6) && decide (1 ≤ r.finalVars) && decide (r.finalVars ≤ 3)
     && decide (r.finalVars + 1 ≤ r.codeVars) && r.folds % 2 == 1
     && decide (r.codeVars + r.logInvRate ≤ 20) && decide (r.powBits ≤ 63)
     && decide (0 < r.queries) && decide (r.queries ≤ r.target.queryCap)
@@ -218,9 +226,29 @@ def evmJohnson128Rows : List Row := evmRows 20 .common128 66 74
 /-- The `EvmJohnson106` rows. -/
 def evmJohnson106Rows : List Row := evmRows 22 .common106 52 57
 
+/-- The `SettleCommon128` rows (`BaseFoldParams::settle`): `everyday80Rows`' shapes at rate
+`2^-min(6, 20 - m)` and 22 grinding bits, each witness `Dsig.Cost.leastProximity (m + 1) rate f`. -/
+def settleCommon128Rows : List Row :=
+  [ ⟨11, 6, 2, 22, .common128, 196609, 51, 624, 44⟩,
+    ⟨12, 6, 3, 22, .common128, 174081, 38, 464, 41⟩,
+    ⟨13, 6, 2, 22, .common128, 196609, 51, 624, 44⟩,
+    ⟨14, 6, 3, 22, .common128, 174081, 38, 464, 41⟩,
+    ⟨15, 5, 2, 22, .common128, 278529, 16, 139, 56⟩,
+    ⟨16, 4, 3, 22, .common128, 335873, 142, 842, 65⟩ ]
+
+/-- The `SettleEveryday80` rows: the same shapes and rates at 20 grinding bits. -/
+def settleEveryday80Rows : List Row :=
+  [ ⟨11, 6, 2, 20, .everyday80, 196609, 51, 624, 66⟩,
+    ⟨12, 6, 3, 20, .everyday80, 174081, 38, 464, 62⟩,
+    ⟨13, 6, 2, 20, .everyday80, 196609, 51, 624, 66⟩,
+    ⟨14, 6, 3, 20, .everyday80, 174081, 38, 464, 62⟩,
+    ⟨15, 5, 2, 20, .everyday80, 278529, 16, 139, 83⟩,
+    ⟨16, 4, 3, 20, .everyday80, 335873, 142, 842, 97⟩ ]
+
 /-- Every tier's rows. -/
 def rows : List Row :=
-  everyday80Rows ++ standard128Rows ++ evmUnique80Rows ++ evmJohnson128Rows ++ evmJohnson106Rows
+  everyday80Rows ++ standard128Rows ++ evmUnique80Rows ++ evmJohnson128Rows ++ evmJohnson106Rows ++
+    settleCommon128Rows ++ settleEveryday80Rows
 
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 8000000 in
@@ -266,6 +294,18 @@ solopen m=13 target=c106 rate=4 final=2 pow=22 theta=376833 mcaM=133 mcaD=797 q=
 solopen m=14 target=c106 rate=4 final=3 pow=22 theta=335873 mcaM=142 mcaD=842 q=52
 solopen m=15 target=c106 rate=4 final=2 pow=22 theta=376833 mcaM=133 mcaD=797 q=57
 solopen m=16 target=c106 rate=4 final=3 pow=22 theta=335873 mcaM=142 mcaD=842 q=52
+solopen m=11 target=c128 rate=6 final=2 pow=22 theta=196609 mcaM=51 mcaD=624 q=44
+solopen m=12 target=c128 rate=6 final=3 pow=22 theta=174081 mcaM=38 mcaD=464 q=41
+solopen m=13 target=c128 rate=6 final=2 pow=22 theta=196609 mcaM=51 mcaD=624 q=44
+solopen m=14 target=c128 rate=6 final=3 pow=22 theta=174081 mcaM=38 mcaD=464 q=41
+solopen m=15 target=c128 rate=5 final=2 pow=22 theta=278529 mcaM=16 mcaD=139 q=56
+solopen m=16 target=c128 rate=4 final=3 pow=22 theta=335873 mcaM=142 mcaD=842 q=65
+solopen m=11 target=e80 rate=6 final=2 pow=20 theta=196609 mcaM=51 mcaD=624 q=66
+solopen m=12 target=e80 rate=6 final=3 pow=20 theta=174081 mcaM=38 mcaD=464 q=62
+solopen m=13 target=e80 rate=6 final=2 pow=20 theta=196609 mcaM=51 mcaD=624 q=66
+solopen m=14 target=e80 rate=6 final=3 pow=20 theta=174081 mcaM=38 mcaD=464 q=62
+solopen m=15 target=e80 rate=5 final=2 pow=20 theta=278529 mcaM=16 mcaD=139 q=83
+solopen m=16 target=e80 rate=4 final=3 pow=20 theta=335873 mcaM=142 mcaD=842 q=97
 -/
 #guard_msgs in
 #eval do for r in rows do IO.println r.line

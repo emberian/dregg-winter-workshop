@@ -28,10 +28,16 @@
 //! | `EvmUnique80` | `Everyday80`'s | `1/16` | `20` | `97` / `108` |
 //! | `EvmJohnson128` | round-by-round classical `<= 2^-128` | `1/16` | `20` | `66` / `74` |
 //! | `EvmJohnson106` | round-by-round classical `<= 2^-106` | `1/16` | `22` | `52` / `57` |
+//! | `SettleCommon128` | `EvmJohnson128`'s | `2^-min(6, 20 - m)` | `22` | `44` / `41`; `56` at `m = 15`, `65` at `m = 16` |
+//! | `SettleEveryday80` | `Everyday80`'s | `2^-min(6, 20 - m)` | `20` | `66` / `62`; `83` at `m = 15`, `97` at `m = 16` |
 //!
 //! An even `code_word_vars` ends at `final_vars = 3`, an odd one at `2`. `Standard128` works over
 //! `Ext5 = GF(2^320)` with `48 B` digests; the others over `Ext3` with `32 B` digests, and the three
 //! EVM tiers keep `Everyday80`'s field, hashes, salts, transcript, wire format and fold shapes.
+//! The two settlement tiers keep them too and lower the rate to `1/64` (`1/32` at `m = 15`, `1/16`
+//! at `m = 16`, so that the domain stays within `MAX_COSET_D = 20` variables): a proof checked once
+//! per batch of transactions, where the prover's fourfold larger code costs less than the bytes and
+//! the verifier's work the queries it saves.
 //! `EvmUnique80` is `Everyday80`'s claim with four more grinding bits, which save one query. The two
 //! round-by-round targets have no query budget and make no post-quantum claim: this is the notion
 //! of "128-bit" and "106-bit" FRI/STARK deployments, not `Everyday80`'s.
@@ -56,6 +62,10 @@ pub const TIER_EVM_JOHNSON128: u8 = 4;
 /// `EvmJohnson106` comparison tier ID (round-by-round classical error `<= 2^-106`, the level of
 /// `~106`-bit STARK deployments).
 pub const TIER_EVM_JOHNSON106: u8 = 5;
+/// `SettleCommon128` security tier ID (`EvmJohnson128`'s target at the settlement rates).
+pub const TIER_SETTLE_COMMON128: u8 = 6;
+/// `SettleEveryday80` security tier ID (`Everyday80`'s target at the settlement rates).
+pub const TIER_SETTLE_EVERYDAY80: u8 = 7;
 
 /// Explicit security tier for on-chain `SolanaKeccakSlab` proofs, receipts, and MMR leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,6 +87,12 @@ pub enum SolanaSecurityTier {
     /// `Everyday80`'s layout, `52` or `57` queries, `22` PoW bits: round-by-round classical error
     /// `<= 2^-106`.
     EvmJohnson106 = TIER_EVM_JOHNSON106,
+    /// `EvmJohnson128`'s target and layout at rate `2^-min(6, 20 - m)` and `22` PoW bits: `44` or
+    /// `41` queries up to `m = 14`, `56` at `m = 15`, `65` at `m = 16`.
+    SettleCommon128 = TIER_SETTLE_COMMON128,
+    /// `Everyday80`'s target and layout at rate `2^-min(6, 20 - m)` and `20` PoW bits: `66` or `62`
+    /// queries up to `m = 14`, `83` at `m = 15`, `97` at `m = 16`.
+    SettleEveryday80 = TIER_SETTLE_EVERYDAY80,
 }
 
 impl SolanaSecurityTier {
@@ -93,6 +109,8 @@ impl SolanaSecurityTier {
             TIER_EVM_UNIQUE80 => Some(Self::EvmUnique80),
             TIER_EVM_JOHNSON128 => Some(Self::EvmJohnson128),
             TIER_EVM_JOHNSON106 => Some(Self::EvmJohnson106),
+            TIER_SETTLE_COMMON128 => Some(Self::SettleCommon128),
+            TIER_SETTLE_EVERYDAY80 => Some(Self::SettleEveryday80),
             _ => None,
         }
     }
@@ -106,13 +124,16 @@ impl SolanaSecurityTier {
             Self::EvmUnique80 => "EvmUnique80",
             Self::EvmJohnson128 => "EvmJohnson128",
             Self::EvmJohnson106 => "EvmJohnson106",
+            Self::SettleCommon128 => "SettleCommon128",
+            Self::SettleEveryday80 => "SettleEveryday80",
         }
     }
 
     /// Returns `true` iff a proof at `self` may stand in where `min_required` is demanded: every
-    /// tier satisfies itself, `Standard128` satisfies `Everyday80`, and `EvmJohnson128` satisfies
-    /// `EvmJohnson106` (it dominates on every axis). A receipt or Stage PDA pinned to `Everyday80`
-    /// refuses every EVM profile.
+    /// tier satisfies itself, `Standard128` satisfies `Everyday80`, and `EvmJohnson128` and
+    /// `SettleCommon128` satisfy `EvmJohnson106` (they dominate on every axis). Tiers of one target
+    /// and different parameters refuse each other: a receipt or Stage PDA pinned to `Everyday80`
+    /// refuses every EVM and settlement profile.
     #[inline]
     pub const fn satisfies(self, min_required: Self) -> bool {
         matches!(
@@ -122,6 +143,8 @@ impl SolanaSecurityTier {
                 | (Self::EvmUnique80, Self::EvmUnique80)
                 | (Self::EvmJohnson128, Self::EvmJohnson128 | Self::EvmJohnson106)
                 | (Self::EvmJohnson106, Self::EvmJohnson106)
+                | (Self::SettleCommon128, Self::SettleCommon128 | Self::EvmJohnson106)
+                | (Self::SettleEveryday80, Self::SettleEveryday80)
         )
     }
 
@@ -129,6 +152,15 @@ impl SolanaSecurityTier {
     #[inline]
     pub const fn is_ext3_layout(self) -> bool {
         !matches!(self, Self::Standard128)
+    }
+
+    /// `true` for a wire tag of a tier on the `Ext3` layout ([`Self::is_ext3_layout`]).
+    #[inline]
+    pub const fn is_ext3_tag(tier: u8) -> bool {
+        match Self::from_tag(tier) {
+            Some(t) => t.is_ext3_layout(),
+            None => false,
+        }
     }
 
     #[inline]
@@ -156,6 +188,8 @@ impl SolanaSecurityTier {
             Self::EvmUnique80 => NUM_QUERIES_EVM_UNIQUE80_ODD,
             Self::EvmJohnson128 => NUM_QUERIES_EVM_JOHNSON128_ODD,
             Self::EvmJohnson106 => NUM_QUERIES_EVM_JOHNSON106_ODD,
+            Self::SettleCommon128 => NUM_QUERIES_SETTLE_C128[5],
+            Self::SettleEveryday80 => NUM_QUERIES_SETTLE_E80[5],
         }
     }
 
@@ -166,15 +200,23 @@ impl SolanaSecurityTier {
             Self::Standard128 => POW_BITS_S128,
             Self::EvmUnique80 | Self::EvmJohnson128 => POW_BITS_EVM,
             Self::EvmJohnson106 => POW_BITS_EVM_JOHNSON106,
+            Self::SettleCommon128 => POW_BITS_SETTLE_C128,
+            Self::SettleEveryday80 => POW_BITS_SETTLE_E80,
         }
     }
 
+    /// `log2(1 / rho)` at code size `m = code_word_vars`: one rate a tier, but for the settlement
+    /// tiers' `min(6, 20 - m)` ([`LOG_INV_RATE_SETTLE`]).
     #[inline]
-    pub const fn log_inv_rate(self) -> usize {
+    pub const fn log_inv_rate(self, m: usize) -> usize {
         match self {
             Self::Standard128 => LOG_INV_RATE,
             Self::Everyday80 => LOG_INV_RATE_E80,
             Self::EvmUnique80 | Self::EvmJohnson128 | Self::EvmJohnson106 => LOG_INV_RATE_EVM,
+            Self::SettleCommon128 | Self::SettleEveryday80 => {
+                let room = crate::field::MAX_COSET_D - m;
+                if room < LOG_INV_RATE_SETTLE { room } else { LOG_INV_RATE_SETTLE }
+            }
         }
     }
 }
@@ -208,6 +250,14 @@ pub const NUM_QUERIES_EVM_JOHNSON128_ODD: usize = 74;
 pub const POW_BITS_EVM_JOHNSON106: u32 = 22;
 pub const NUM_QUERIES_EVM_JOHNSON106: usize = 52;
 pub const NUM_QUERIES_EVM_JOHNSON106_ODD: usize = 57;
+
+/// The settlement tiers' rate at the sizes it fits (`rho = 1/64`; [`SolanaSecurityTier::log_inv_rate`]).
+pub const LOG_INV_RATE_SETTLE: usize = 6;
+pub const POW_BITS_SETTLE_C128: u32 = 22;
+pub const POW_BITS_SETTLE_E80: u32 = 20;
+/// Queries at `code_word_vars = 11 ..= 16` (Lean `settleCommon128Rows`, `settleEveryday80Rows`).
+pub const NUM_QUERIES_SETTLE_C128: [usize; 6] = [44, 41, 44, 41, 56, 65];
+pub const NUM_QUERIES_SETTLE_E80: [usize; 6] = [66, 62, 66, 62, 83, 97];
 
 pub const MAX_TREES: usize = 7;
 pub const MAX_FINAL_COEFFS: usize = 8;
@@ -421,6 +471,28 @@ impl BaseFoldParams {
         }
     }
 
+    /// Construct the settlement tiers' parameters (`SettleCommon128`, `SettleEveryday80`) for
+    /// `word_vars in 8..=14`: the `Everyday80` shape at rate `2^-min(6, 20 - m)`
+    /// ([`SolanaSecurityTier::log_inv_rate`]) with the tier's PoW bits and its query count at that
+    /// size.
+    pub const fn settle(tier: SolanaSecurityTier, word_vars: usize) -> Option<Self> {
+        let counts = match tier {
+            SolanaSecurityTier::SettleCommon128 => NUM_QUERIES_SETTLE_C128,
+            SolanaSecurityTier::SettleEveryday80 => NUM_QUERIES_SETTLE_E80,
+            _ => return None,
+        };
+        match Self::everyday80(word_vars) {
+            Some(p) => Some(Self {
+                security_tier: tier.tag(),
+                log_inv_rate: tier.log_inv_rate(p.code_word_vars),
+                queries: counts[p.code_word_vars - 11],
+                pow_bits: tier.pow_bits(),
+                ..p
+            }),
+            None => None,
+        }
+    }
+
     /// Construct canonical BaseFold parameters for `tier` and `word_vars in 8..=14`.
     #[inline]
     pub const fn for_tier(tier: SolanaSecurityTier, word_vars: usize) -> Option<Self> {
@@ -430,6 +502,7 @@ impl BaseFoldParams {
             SolanaSecurityTier::EvmUnique80
             | SolanaSecurityTier::EvmJohnson128
             | SolanaSecurityTier::EvmJohnson106 => Self::evm(tier, word_vars),
+            SolanaSecurityTier::SettleCommon128 | SolanaSecurityTier::SettleEveryday80 => Self::settle(tier, word_vars),
         }
     }
 
@@ -905,6 +978,40 @@ mod tests {
         }
     }
 
+    /// The settlement tiers keep every `Everyday80` shape but the rate, which is `1/64` while the
+    /// domain fits `MAX_COSET_D` and the largest that fits after; their queries are fewer than their
+    /// rate-`1/16` twins' at every size, and receipts of one target and other parameters refuse them.
+    #[test]
+    fn settlement_tiers_lower_the_rate_and_the_queries() {
+        use SolanaSecurityTier::*;
+        for wv in 8..=14 {
+            let e = BaseFoldParams::everyday80(wv).unwrap();
+            for (tier, twin) in [(SettleCommon128, EvmJohnson128), (SettleEveryday80, Everyday80)] {
+                let p = BaseFoldParams::for_tier(tier, wv).unwrap();
+                let t = BaseFoldParams::for_tier(twin, wv).unwrap();
+                assert_eq!(p.tier(), tier);
+                assert_eq!(
+                    (p.code_word_vars, p.pad_vars, p.final_vars, p.num_trees, p.fold_schedule),
+                    (e.code_word_vars, e.pad_vars, e.final_vars, e.num_trees, e.fold_schedule),
+                );
+                assert_eq!(p.log_inv_rate, LOG_INV_RATE_SETTLE.min(crate::field::MAX_COSET_D - p.code_word_vars));
+                assert!(p.d0() <= crate::field::MAX_COSET_D);
+                assert!(p.log_inv_rate >= t.log_inv_rate && p.queries < t.queries, "{tier:?} {wv}");
+                assert!(2 * p.queries < (1usize << p.pad_vars));
+                assert!(p.queries <= tier.queries() && tier.queries() <= MAX_QUERIES);
+                assert_ne!(p.descriptor(), t.descriptor());
+            }
+        }
+        for t in [SettleCommon128, SettleEveryday80] {
+            assert_eq!(SolanaSecurityTier::from_tag(t.tag()), Some(t));
+            assert!(SolanaSecurityTier::is_ext3_tag(t.tag()));
+            assert!(t.satisfies(t) && !t.satisfies(Everyday80) && !t.satisfies(Standard128));
+        }
+        assert!(SettleCommon128.satisfies(EvmJohnson106) && !SettleCommon128.satisfies(EvmJohnson128));
+        assert!(!EvmJohnson128.satisfies(SettleCommon128) && !Everyday80.satisfies(SettleEveryday80));
+        assert!(!SolanaSecurityTier::is_ext3_tag(TIER_STANDARD128) && !SolanaSecurityTier::is_ext3_tag(0));
+    }
+
     #[test]
     fn evm_tiers_keep_the_everyday80_shapes_and_the_tier_order() {
         use SolanaSecurityTier::*;
@@ -934,7 +1041,7 @@ mod tests {
         assert!(!EvmUnique80.satisfies(EvmJohnson128) && !EvmJohnson128.satisfies(EvmUnique80));
         assert!(EvmJohnson128.satisfies(EvmJohnson106) && !EvmJohnson106.satisfies(EvmJohnson128));
         assert!(!EvmJohnson106.satisfies(EvmUnique80) && !EvmUnique80.satisfies(EvmJohnson106));
-        assert_eq!(SolanaSecurityTier::from_tag(6), None);
+        assert_eq!(SolanaSecurityTier::from_tag(TIER_SETTLE_EVERYDAY80 + 1), None);
     }
 
     #[test]

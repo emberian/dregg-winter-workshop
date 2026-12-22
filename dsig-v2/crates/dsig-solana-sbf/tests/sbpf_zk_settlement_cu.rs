@@ -6,13 +6,18 @@
 //! sizes, and 100% stage-rent refund across:
 //! - `SolanaSecurityTier::Everyday80` (`GF(2^192)` Wiedemann tower, `B = 1` & `B = 4` batched),
 //! - `SolanaSecurityTier::Standard128` (`GF(2^320)` Wiedemann tower, 48B double-Keccak, `B = 1`),
+//! - `SolanaSecurityTier::EvmJohnson128` (`Common128`'s round-by-round `2^-128` at rate `1/16`) and the
+//!   settlement tiers `SettleCommon128` (`B = 1` & `B = 4`) and `SettleEveryday80` (rate `1/64`),
 //! plus on-chain `SBPFv3` refusal of a 1-bit mutated proof byte.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use dsig_solana_sbf::keccak::Digest;
-use dsig_solana_sbf::pcs::{SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128};
+use dsig_solana_sbf::pcs::{
+    SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON128, TIER_SETTLE_COMMON128, TIER_SETTLE_EVERYDAY80,
+    TIER_STANDARD128,
+};
 use dsig_solana_sbf::prover::{
     encode_vk_payload, prove_solana_slab_batch_with_tier, prove_solana_slab_with_tier,
 };
@@ -340,11 +345,16 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
 
-    // Measure Everyday80 (B = 1 & B = 4 batched) and Standard128 (B = 1):
+    // Measure Everyday80 (B = 1 & B = 4 batched), Standard128 (B = 1), Common128 at rate 1/16
+    // (EvmJohnson128) and the settlement tiers at rate 1/64:
     for (label, tier, tier_u8, batch_b, seed_base) in [
         ("Everyday80", SolanaSecurityTier::Everyday80, TIER_EVERYDAY80, 1usize, 0x10u8),
         ("Everyday80 (Batched B=4)", SolanaSecurityTier::Everyday80, TIER_EVERYDAY80, 4usize, 0x30u8),
         ("Standard128", SolanaSecurityTier::Standard128, TIER_STANDARD128, 1usize, 0x50u8),
+        ("EvmJohnson128 (Common128, 1/16)", SolanaSecurityTier::EvmJohnson128, TIER_EVM_JOHNSON128, 1usize, 0x60u8),
+        ("SettleCommon128 (1/64)", SolanaSecurityTier::SettleCommon128, TIER_SETTLE_COMMON128, 1usize, 0x70u8),
+        ("SettleCommon128 (1/64, Batched B=4)", SolanaSecurityTier::SettleCommon128, TIER_SETTLE_COMMON128, 4usize, 0x90u8),
+        ("SettleEveryday80 (1/64)", SolanaSecurityTier::SettleEveryday80, TIER_SETTLE_EVERYDAY80, 1usize, 0xB0u8),
     ] {
         let mut witnesses = Vec::with_capacity(batch_b);
         let mut pub_vecs = Vec::with_capacity(batch_b);
@@ -440,14 +450,14 @@ fn litesvm_sbfv3_sbpf_lifted_settlement_cu_benchmark() {
         eprintln!("#   [{label} substep breakdown (freeze={freeze_cu} CU, finalize={} CU)]: {:?}",
             fin_meta.compute_units_consumed, substep_names);
 
-        // On-chain 1-bit adversarial proof corruption check on Everyday80 B=1:
-        if batch_b == 1 && tier_u8 == TIER_EVERYDAY80 {
+        // A changed proof bit is refused on chain, at Everyday80 and at both settlement tiers (B = 1):
+        if batch_b == 1 && matches!(tier_u8, TIER_EVERYDAY80 | TIER_SETTLE_COMMON128 | TIER_SETTLE_EVERYDAY80) {
             let mut bad_bytes = proved.proof_bytes.clone();
             let mid = bad_bytes.len() / 2;
             bad_bytes[mid] ^= 1;
             let (st_bad, _, _, _) = h.upload_and_freeze_stage(
                 vk_pda,
-                [0xFE; 32],
+                [seed_base + 3; 32],
                 proved.statements_root,
                 1,
                 tier_u8,
