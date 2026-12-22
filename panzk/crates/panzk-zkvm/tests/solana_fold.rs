@@ -11,6 +11,12 @@
 //! `FoldJoin.joinCircuit_jact` that every Join application performs a `Fold.JAct` (concatenate two
 //! runs of changes, close a bank on a chain, chain two chains), on the registers `Fold.dec` reads.
 //!
+//! A Step node of the recursion applies the Step program [`COPIES`] times (`Program::repeated`), a
+//! Join node the Join program once. `FoldBlocksCycle.stepBlocked_node_acts` says a Step node of any
+//! number of copies takes its child's state to its own by a sequence of `Fold.Act`s. A sequence may
+//! be empty, and a Step in which no part acts (`solana_fold_step_idle.vec`) returns the registers
+//! it was given, so the last node of a line of Steps is filled with idle ones.
+//!
 //! A script (`SolanaLift.Consensus.Fold`, written by `solana-consensus-emit`) lists the
 //! applications of a fold: for each, its kind, the applications whose output states it starts
 //! from (the registered start state of zero words for a line's first Step), and a vector of the
@@ -20,13 +26,16 @@
 //! state's registers as the bank says they are; an accumulator word is compared on its low 16
 //! bits, the coordinate `Fold.dec` reads.
 //!
-//! * `light_fold_of_two_captured_changes` (committed script): the smallest change of the bank
+//! * `light_fold_of_two_captured_changes`: the smallest change of the bank
 //!   `fill.json` of a private Agave 4.5.0 chain and its smallest change with an image of more than
 //!   two chunks, each a line of Steps, joined by one Join into a run of two changes whose number,
-//!   addresses and lattice contribution are the bank's.
+//!   addresses and lattice contribution are the bank's. Every node is checked as the prover checks
+//!   it, and an idle Step is checked from every state a Step leaves.
 //! * `light_fold_into_one_receipt` (ignored): the same script (12 Step and 1 Join applications)
 //!   folded through `Cycle::register_tree` into one receipt that a fresh receiver accepts. The
 //!   small run to time a change to the fold's prover with.
+//! * `light_line_priced_with_several_steps_to_a_node` (ignored): the measurement [`COPIES`] rests
+//!   on.
 //! * `captured_bank_folds_into_one_receipt` (ignored, reads `solana_fold_1.script`, written by
 //!   `solana-consensus-emit DIR CHANGES_JSON fold rollback.json`): the capture's smallest bank,
 //!   `rollback.json` (479 Step and 8 Join applications), folded through `Cycle::register_tree`
@@ -66,6 +75,14 @@ const JOIN_SLBC: &[u8] = include_bytes!("../descriptors/solana_fold_join.slbc");
 const STEP_FROM: &[u8] = include_bytes!("../descriptors/solana_fold_step.from");
 const JOIN_FROM: &[u8] = include_bytes!("../descriptors/solana_fold_join.from");
 const LIGHT: &[u8] = include_bytes!("../descriptors/solana_fold_light.script");
+/// The vector of a Step in which no part acts (`SolanaLift.Consensus.emitFoldIdle`).
+const STEP_IDLE: &[u8] = include_bytes!("../descriptors/solana_fold_step_idle.vec");
+/// Step applications to a node, a parameter of the fold's registration. A node's table is mostly
+/// its child's verifier, which it holds once however many applications it makes: at 1, 2, 4 and 8 to
+/// a node `light_line_priced_with_several_steps_to_a_node` took 1,099, 576, 290 and 152 ms an
+/// application (Zen 5, 8 threads). 8 is the most `Program::repeated` takes of this program: 2^19
+/// words, 2^16 to an application.
+const COPIES: usize = 8;
 /// `Fold.stateWords`.
 const STATE: usize = 1294;
 /// `Fold.accAt`: the 1024 accumulator words.
@@ -114,6 +131,51 @@ fn script(bytes: &[u8]) -> (Vec<Record<'_>>, &[u8]) {
     }
 }
 
+/// The lines of a script, in the order they start, and the line each application is on. A line
+/// starts at a Step from the registered start or at a Join, and runs through the Steps that consume
+/// its last output. Every output is consumed at most once.
+fn lines(records: &[Record]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let mut consumer = vec![usize::MAX; records.len()];
+    for (i, r) in records.iter().enumerate() {
+        let ins = if r.join { vec![r.left, r.right] } else { vec![r.left] };
+        for j in ins.into_iter().filter(|&j| j != LEAF) {
+            assert_eq!(consumer[j as usize], usize::MAX, "an output consumed twice");
+            consumer[j as usize] = i;
+        }
+        assert!(r.join || r.right == 0);
+    }
+    let (mut lines, mut line_of) = (Vec::<Vec<usize>>::new(), vec![usize::MAX; records.len()]);
+    for (i, r) in records.iter().enumerate() {
+        if !(r.join || r.left == LEAF) {
+            continue;
+        }
+        let mut line = vec![i];
+        while let Some(&next) = consumer.get(*line.last().unwrap()).filter(|&&c| c != usize::MAX && !records[c].join) {
+            line.push(next);
+        }
+        for &j in &line {
+            line_of[j] = lines.len();
+        }
+        lines.push(line);
+    }
+    assert!(line_of.iter().all(|&l| l != usize::MAX), "an application on no line");
+    (lines, line_of)
+}
+
+/// The nodes of a line: its Join alone, then its Steps, [`COPIES`] to a node.
+fn nodes<'l>(records: &[Record], line: &'l [usize]) -> Vec<&'l [usize]> {
+    let (join, steps) = line.split_at(usize::from(records[line[0]].join));
+    join.chunks(1).chain(steps.chunks(COPIES)).collect()
+}
+
+/// The fold's programs, as its keys register them.
+fn programs() -> (Program, Program) {
+    (
+        Program::from_lean_slbc(STEP_SLBC, STATE).unwrap().repeated(COPIES).unwrap(),
+        Program::join_from_lean_slbc(JOIN_SLBC, STATE).unwrap(),
+    )
+}
+
 /// A program, and its solver for the words every vector of the script places.
 struct Solver {
     blocked: Blocked,
@@ -147,6 +209,23 @@ impl Solver {
     fn output(&self, witness: &[u64]) -> Vec<u64> {
         witness[self.inputs..self.inputs + STATE].to_vec()
     }
+
+    /// A Step node of `copies` applications from `state`: those `vectors` name in order, then idle
+    /// ones. The trace of every application, and the state after the last.
+    fn step_node<'v>(
+        &self,
+        state: &[u64],
+        vectors: impl Iterator<Item = &'v [u8]>,
+        copies: usize,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let (mut witness, mut state) = (Vec::new(), state.to_vec());
+        for vector in vectors.chain(std::iter::repeat(STEP_IDLE)).take(copies) {
+            let trace = self.solve(&[&state], vector);
+            state = self.output(&trace);
+            witness.extend(trace);
+        }
+        (witness, state)
+    }
 }
 
 /// The root's state against the words the bank fixes.
@@ -168,46 +247,50 @@ fn light_fold_of_two_captured_changes() {
     let (records, expected) = script(LIGHT);
     let step = Solver::new(STEP_SLBC, STEP_FROM, 1);
     let join = Solver::new(JOIN_SLBC, JOIN_FROM, 2);
-    let step_program = Program::from_lean_slbc(STEP_SLBC, STATE).unwrap();
-    let join_program = Program::join_from_lean_slbc(JOIN_SLBC, STATE).unwrap();
-    let start = vec![0u64; STATE];
-    let mut outputs: Vec<Option<Vec<u64>>> = Vec::with_capacity(records.len());
-    let take = |outputs: &mut Vec<Option<Vec<u64>>>, i: u64| {
-        if i == LEAF {
-            start.clone()
-        } else {
-            outputs[i as usize]
-                .take()
-                .expect("an output consumed twice")
-        }
-    };
-    let (mut steps, mut joins) = (0, 0);
-    for r in &records {
-        let out = if r.join {
-            let (l, rt) = (take(&mut outputs, r.left), take(&mut outputs, r.right));
-            let witness = join.solve(&[&l, &rt], r.vector);
-            let old: Vec<u64> = l.iter().chain(&rt).copied().collect();
-            join_program.check(&old, &witness).unwrap();
-            joins += 1;
-            join.output(&witness)
-        } else {
-            assert_eq!(r.right, 0);
-            let input = take(&mut outputs, r.left);
-            let witness = step.solve(&[&input], r.vector);
-            step_program.check(&input, &witness).unwrap();
-            steps += 1;
-            step.output(&witness)
+    let (step_program, join_program) = programs();
+    let idle_program = Program::from_lean_slbc(STEP_SLBC, STATE).unwrap();
+    // An idle Step from `state` satisfies every row and returns the registers `Fold.dec` reads.
+    let idles = |state: &[u64]| {
+        let trace = step.solve(&[state], STEP_IDLE);
+        idle_program.check(state, &trace).unwrap();
+        let low = |s: &[u64]| -> Vec<u64> {
+            s.iter().enumerate().map(|(i, w)| if i < ACC_AT { *w } else { w & 0xffff }).collect()
         };
-        outputs.push(Some(out));
+        assert_eq!(low(&step.output(&trace)), low(state), "an idle Step changed a register");
+    };
+    let start = vec![0u64; STATE];
+    idles(&start);
+    let (lines, line_of) = lines(&records);
+    let mut ends: Vec<Option<Vec<u64>>> = lines.iter().map(|_| None).collect();
+    let (mut steps, mut step_nodes, mut joins) = (0, 0, 0);
+    for (l, line) in lines.iter().enumerate() {
+        let mut state = start.clone();
+        for node in nodes(&records, line) {
+            let r = &records[node[0]];
+            if r.join {
+                let [a, b] = [r.left, r.right].map(|j| ends[line_of[j as usize]].take().expect("a line joined twice"));
+                let witness = join.solve(&[&a, &b], r.vector);
+                join_program.check(&[a, b].concat(), &witness).unwrap();
+                state = join.output(&witness);
+                joins += 1;
+            } else {
+                let (witness, end) = step.step_node(&state, node.iter().map(|&i| records[i].vector), COPIES);
+                step_program.check(&state, &witness).unwrap();
+                for copy in 0..node.len() {
+                    idles(&step.output(step_program.trace(&witness, copy)));
+                }
+                state = end;
+                steps += node.len();
+                step_nodes += 1;
+            }
+        }
+        ends[l] = Some(state);
     }
-    let root = outputs.pop().unwrap().unwrap();
-    assert!(
-        outputs.iter().all(Option::is_none),
-        "an application's output is not consumed"
-    );
+    let root = ends[line_of[records.len() - 1]].take().unwrap();
+    assert!(ends.iter().all(Option::is_none), "a line's output is not consumed");
     compare(&root, expected);
     println!(
-        "light fold: {steps} Step and {joins} Join applications, every row holds; the run is the bank's"
+        "light fold: {steps} Steps on {step_nodes} nodes of {COPIES} and {joins} Join, every row holds; the run is the bank's"
     );
 }
 
@@ -245,8 +328,8 @@ fn light_fold_into_one_receipt() {
 /// (`Program::repeated`): the first Steps of the light script's long line, `$SOLANA_FOLD_COPIES`
 /// (default 8) to a node, from the registered start. A node's table is mostly its child's
 /// verifier, which a node pays once however many applications it holds; this prints the time of
-/// a node and of an application at that many to a node, to set beside `light_fold_into_one_receipt`'s
-/// one to a node. The state after the nodes is the script's after the same applications.
+/// a node and of an application at that many to a node, the measurement [`COPIES`] rests on. The
+/// state after the nodes is the script's after the same applications.
 #[test]
 #[ignore = "measurement: proves the light script's first line with several applications to a node"]
 fn light_line_priced_with_several_steps_to_a_node() {
@@ -269,12 +352,8 @@ fn light_line_priced_with_several_steps_to_a_node() {
     let (mut size, mut receipt, mut state) = (count(0), tree.leaf([0; 32]).unwrap(), vec![0u64; STATE]);
     let mut proving = Duration::ZERO;
     for (n, group) in line.chunks_exact(copies).enumerate() {
-        let mut witness = Vec::new();
-        for r in group {
-            let trace = step.solve(&[&state], r.vector);
-            state = step.output(&trace);
-            witness.extend(trace);
-        }
+        let (witness, end) = step.step_node(&state, group.iter().map(|r| r.vector), copies);
+        state = end;
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
         let t = Instant::now();
@@ -300,14 +379,14 @@ fn captured_bank_folds_into_one_receipt() {
     fold_into_one_receipt(&script_file("solana_fold_1.script"), None);
 }
 
-/// The first `$SOLANA_FOLD_STEPS` (default 4) Steps of every line of the one-bank fold. A few
-/// minutes' run that has the bank's lines side by side, to time the fold's prover with; it ends
-/// before any Join, so nothing is received.
+/// The first `$SOLANA_FOLD_NODES` (default 1) nodes of every line of the one-bank fold. A short run
+/// that has the bank's lines side by side, to time the fold's prover with; it ends before any Join,
+/// so nothing is received.
 #[test]
-#[ignore = "measurement: proves the first Steps of each line of one bank's fold; reads solana_fold_1.script from $SOLANA_FOLD_DIR"]
-fn captured_bank_fold_first_steps() {
-    let steps = std::env::var("SOLANA_FOLD_STEPS").map_or(4, |v| v.parse().unwrap());
-    fold_into_one_receipt(&script_file("solana_fold_1.script"), Some(steps));
+#[ignore = "measurement: proves the first nodes of each line of one bank's fold; reads solana_fold_1.script from $SOLANA_FOLD_DIR"]
+fn captured_bank_fold_first_nodes() {
+    let nodes = std::env::var("SOLANA_FOLD_NODES").map_or(1, |v| v.parse().unwrap());
+    fold_into_one_receipt(&script_file("solana_fold_1.script"), Some(nodes));
 }
 
 #[test]
@@ -325,27 +404,24 @@ fn fnv(bytes: &[u8]) -> u64 {
 ///
 /// A script is lines: a line starts at a Step from the registered start or at a Join, and runs
 /// through the Steps that each consume the one before. A line depends on no other line unless it
-/// starts at a Join, which takes the ends of two. So the lines are proved by levels (the lines
+/// starts at a Join, which takes the ends of two. A node holds a Join or [`COPIES`] of a line's
+/// Steps, idle ones after the line's last. So the lines are proved by levels (the lines
 /// from the start, then the lines whose Join takes two proved ends, and so on), and the lines of
-/// a level are tasks of the worker pool: each solves and proves its applications in order, and
+/// a level are tasks of the worker pool: each solves and proves its nodes in order, and
 /// the provers inside take whatever workers are idle. A bank's fold is a few long lines of Steps
-/// joined at the end. The seed of an application is its place in the script, so the receipts are
+/// joined at the end. The seed of a node is its first application's place in the script, so the receipts are
 /// the ones a pass in script order makes. `$SOLANA_FOLD_SERIAL` proves the lines of a level one
 /// after another instead, each with the whole pool: the run to price the levels against.
 ///
-/// With `first` the run proves that many applications of every line from the start and prints
+/// With `first` the run proves that many nodes of every line from the start and prints
 /// their times; nothing is received.
 fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
     let (records, expected) = script(bytes);
     let step = Solver::new(STEP_SLBC, STEP_FROM, 1);
     let join = Solver::new(JOIN_SLBC, JOIN_FROM, 2);
     let register = || {
-        Cycle::register_tree(
-            Program::from_lean_slbc(STEP_SLBC, STATE).unwrap(),
-            Program::join_from_lean_slbc(JOIN_SLBC, STATE).unwrap(),
-            Start::Constant(vec![0; STATE]),
-        )
-        .unwrap()
+        let (step, join) = programs();
+        Cycle::register_tree(step, join, Start::Constant(vec![0; STATE])).unwrap()
     };
     let started = Instant::now();
     let tree = register();
@@ -355,32 +431,7 @@ fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
         receipt: tree.leaf([0; 32]).unwrap(),
         state: vec![0; STATE],
     };
-    // The lines: a line starts at a Step from the registered start or at a Join, and runs through
-    // the Steps that consume its last output. Every output is consumed once.
-    let mut consumer = vec![usize::MAX; records.len()];
-    for (i, r) in records.iter().enumerate() {
-        let ins = if r.join { vec![r.left, r.right] } else { vec![r.left] };
-        for j in ins.into_iter().filter(|&j| j != LEAF) {
-            assert_eq!(consumer[j as usize], usize::MAX, "an output consumed twice");
-            consumer[j as usize] = i;
-        }
-        assert!(r.join || r.right == 0);
-    }
-    let (mut lines, mut line_of) = (Vec::<Vec<usize>>::new(), vec![usize::MAX; records.len()]);
-    for (i, r) in records.iter().enumerate() {
-        if !(r.join || r.left == LEAF) {
-            continue;
-        }
-        let mut line = vec![i];
-        while let Some(&next) = consumer.get(*line.last().unwrap()).filter(|&&c| c != usize::MAX && !records[c].join) {
-            line.push(next);
-        }
-        for &j in &line {
-            line_of[j] = lines.len();
-        }
-        lines.push(line);
-    }
-    assert!(line_of.iter().all(|&l| l != usize::MAX), "an application on no line");
+    let (lines, line_of) = lines(&records);
     // A line that starts at a Join is one level above the later of the two lines it joins.
     let mut level = vec![0usize; lines.len()];
     for (l, line) in lines.iter().enumerate() {
@@ -400,9 +451,10 @@ fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
         step: Duration,
         join: Duration,
         steps: u32,
+        step_nodes: u32,
         joins: u32,
     }
-    let mut times = Times { solve: Duration::ZERO, step: Duration::ZERO, join: Duration::ZERO, steps: 0, joins: 0 };
+    let mut times = Times { solve: Duration::ZERO, step: Duration::ZERO, join: Duration::ZERO, steps: 0, step_nodes: 0, joins: 0 };
     let serial = std::env::var_os("SOLANA_FOLD_SERIAL").is_some();
     let proved_levels = if first.is_some() { 1 } else { levels.len() };
     let proving = Instant::now();
@@ -420,15 +472,14 @@ fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
             })
             .collect();
         let prove = |k: usize| {
-            let line = &lines[wave[k]];
-            let line = &line[..first.map_or(line.len(), |n| n.min(line.len()))];
-            let mut t = Times { solve: Duration::ZERO, step: Duration::ZERO, join: Duration::ZERO, steps: 0, joins: 0 };
+            let nodes = nodes(&records, &lines[wave[k]]);
+            let mut t = Times { solve: Duration::ZERO, step: Duration::ZERO, join: Duration::ZERO, steps: 0, step_nodes: 0, joins: 0 };
             let mut node: Option<Node> = None;
-            for &i in line {
-                let r = &records[i];
+            for &applied in &nodes[..first.map_or(nodes.len(), |n| n.min(nodes.len()))] {
+                let r = &records[applied[0]];
                 let seed = {
                     let mut s = [0u8; 32];
-                    s[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                    s[..8].copy_from_slice(&(applied[0] as u64 + 1).to_le_bytes());
                     s
                 };
                 let start = Instant::now();
@@ -445,13 +496,15 @@ fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
                     Node { count: count(l.count[0] + rt.count[0] + 1), receipt, state: join.output(&witness) }
                 } else {
                     let input = node.as_ref().unwrap_or_else(|| &heads[k][0]);
-                    let witness = step.solve(&[&input.state], r.vector);
+                    let (witness, state) =
+                        step.step_node(&input.state, applied.iter().map(|&i| records[i].vector), COPIES);
                     let solved = start.elapsed();
                     let receipt = tree.advance(input.count, &input.receipt, &witness, seed).unwrap();
                     t.solve += solved;
                     t.step += start.elapsed() - solved;
-                    t.steps += 1;
-                    Node { count: count(input.count[0] + 1), receipt, state: step.output(&witness) }
+                    t.steps += applied.len() as u32;
+                    t.step_nodes += 1;
+                    Node { count: count(input.count[0] + 1), receipt, state }
                 });
             }
             (node.unwrap(), t)
@@ -466,23 +519,24 @@ fn fold_into_one_receipt(bytes: &[u8], first: Option<usize>) {
             times.step += t.step;
             times.join += t.join;
             times.steps += t.steps;
+            times.step_nodes += t.step_nodes;
             times.joins += t.joins;
             ends[l] = Some(node);
         }
     }
     let proving = proving.elapsed();
     let times = format!(
-        "{} applications ({} Step, {} Join) on {} lines in {proved_levels} levels proved in {proving:?} on {} threads{}; \
-         as each ran: {:?} per Step, {:?} per Join, {:?} per witness",
-        times.steps + times.joins,
+        "{} Steps on {} nodes of {COPIES} and {} Joins, {} lines in {proved_levels} levels proved in {proving:?} on {} threads{}; \
+         as each ran: {:?} per Step node, {:?} per Join, {:?} per witness",
         times.steps,
+        times.step_nodes,
         times.joins,
         lines.len(),
         par::threads(),
         if serial { ", one line at a time" } else { ", a level's lines side by side" },
-        times.step / times.steps.max(1),
+        times.step / times.step_nodes.max(1),
         times.join / times.joins.max(1),
-        times.solve / (times.steps + times.joins).max(1),
+        times.solve / (times.step_nodes + times.joins).max(1),
     );
     if first.is_some() {
         println!("{times}; total {:?}", started.elapsed());

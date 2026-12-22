@@ -38,6 +38,12 @@ hold their coordinates in the low 16 bits only; the Join reads exactly those (`F
 so every word a vector places here follows from the bank: coordinates are lanes of lattice
 vectors, addresses little-endian words, bank hashes big-endian words.
 
+**The idle Step.** `Fold.Acts` holds of no action, and a Step in which no part acts satisfies
+every row and returns its input registers. `emitFoldIdle` writes that Step's vector. A recursion
+node applies the Step program a fixed number of times (`Program::repeated`); the prover groups a
+line's Steps into nodes and fills the last one with idle Steps, so a script names only the Steps
+that act and does not depend on the number to a node.
+
 ## Script format
 
 Little-endian `u64`s. The header: `magic` (`"SOLFOLD1"`), `Fold.stateWords`. Then one record per
@@ -380,6 +386,12 @@ def emitFoldLight (dir : System.FilePath) (b : Bank) : IO Unit := do
   writeScript (dir / "solana_fold_light.script") do
     let (_, r) ← runFold picked
     return expectRun r
+
+/-- The idle Step's vector: no part acts. It places the words every Step vector places. -/
+def emitFoldIdle (dir : System.FilePath) : IO Unit := do
+  let v := ({} : Step).vec (unread PanZk.Solana.FoldStep.stepCircuit (2 * stateWords))
+  IO.FS.writeBinFile (dir / "solana_fold_step_idle.vec") v
+  IO.println s!"solana_fold_step_idle.vec: {v.size} bytes"
 
 /-- The fold of consecutive banks into one chain, written to `solana_fold_<k>.script` for `k`
 banks. -/

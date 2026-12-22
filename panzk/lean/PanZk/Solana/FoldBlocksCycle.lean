@@ -18,6 +18,9 @@ relation of `CycleWork.withBlocks`.
   `Fold.JAct`, as `FoldJoin.joinCircuit_jact` states for the program written out.
 * `stepBlocked_acts`: every application for the blocked Step performs `Fold.Acts`, as
   `FoldStep.stepCircuit_acts` states.
+* `stepBlocked_node_acts`: a Step node of any positive number of copies of the blocked Step
+  (`Program::repeated`) takes its child's state to its own by `Fold.Acts`. `Acts` holds of no
+  action at all, so copies that do nothing may fill a node.
 -/
 
 namespace PanZk.Solana.FoldJoin
@@ -123,6 +126,11 @@ namespace PanZk.Solana.FoldStep
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall
 open PanZk.Solana.Fold (Word dec Acts stateWords)
+open PanZk.Zkvm.CycleSound (Executed)
+open PanZk.Zkvm.CycleLanes (step_iff)
+open PanZk.Zkvm.CycleWork (Layout PBlock blocksReg withBlocks flatOf slbcPorts pblockOf pinFrame
+  statementFrame ops step_sound_blocks)
+open Dsig.Sheetpan (Seg)
 
 set_option autoImplicit false
 
@@ -141,6 +149,16 @@ theorem slbcPorts_step (s : Nat) (f : Nat → Nat) :
   · rw [show s + s - s = s by omega, List.drop_left' (by simp)]
   · rw [show s + s - s - s = 0 by omega, List.take_zero]
 
+/-- The ports `Program::from_lean_slbc` reads off the blocked circuit: the placed state in, the
+placed state out, nothing published. -/
+theorem stepBlocked_ports {c : Circuit} (h : stepBlocked = some c) :
+    PanZk.Zkvm.CycleWork.slbcPorts c.base stateWords stateWords =
+      ⟨(List.range stateWords).map stepLayout.place, ((List.range stateWords).map (· + outB)).map stepLayout.place,
+        [], []⟩ := by
+  obtain ⟨_, hpub⟩ := gather_andOnly h stepSlab_andOnly
+  rw [show outB = stateWords from rfl, ← slbcPorts_step stateWords stepLayout.place]
+  simp only [PanZk.Zkvm.CycleWork.slbcPorts, hpub, stepSlab, outB]
+
 /-- **The blocked Step program, registered, performs `Fold.Acts`.** If a Step key registers the
 blocked circuit as `Program::from_lean_slbc` reads it (its flat rows, one program block per
 uniform block, ports `slbcPorts` from its public words), every application of the registered
@@ -155,13 +173,8 @@ theorem stepBlocked_acts {c : Circuit} (h : stepBlocked = some c) (Ps : List Pan
       (PanZk.Zkvm.CycleWork.withBlocks (PanZk.Zkvm.CycleWork.flatOf c.base) Ps)
       (PanZk.Zkvm.CycleWork.slbcPorts c.base stateWords stateWords) [] s x t) :
     Acts (dec s) (dec t) := by
-  obtain ⟨hand, hpub⟩ := gather_andOnly h stepSlab_andOnly
-  have hports : PanZk.Zkvm.CycleWork.slbcPorts c.base stateWords stateWords =
-      ⟨(List.range stateWords).map stepLayout.place, ((List.range stateWords).map (· + outB)).map stepLayout.place,
-        [], []⟩ := by
-    rw [show outB = stateWords from rfl, ← slbcPorts_step stateWords stepLayout.place]
-    simp only [PanZk.Zkvm.CycleWork.slbcPorts, hpub, stepSlab, outB]
-  rw [hports] at hrel
+  obtain ⟨hand, _⟩ := gather_andOnly h stepSlab_andOnly
+  rw [stepBlocked_ports h] at hrel
   obtain ⟨w, ⟨hsat, _, _⟩, hin, _, hout⟩ := hrel
   have hrows := PanZk.Zkvm.CycleWork.slab_program_rows c.base Ps hPs w hsat
   have hj := stepBlocked_sound h _ w (hand.sat w hrows)
@@ -172,6 +185,49 @@ theorem stepBlocked_acts {c : Circuit} (h : stepBlocked = some c) (Ps : List Pan
   · rw [← hin]; simp [stepPorts, List.map_map, Function.comp_def]
   · rw [← hout]; simp [stepPorts, List.map_map, Function.comp_def]
 
+/-- Applications that each perform `Acts` perform `Acts` together, however many they are. -/
+theorem executed_acts {R : List Word → List Word → List Word → Prop}
+    (hR : ∀ s x t, R s x t → Acts (dec s) (dec t)) {s t : List Word} {es : List PanZk.Zkvm.CycleSound.Entry}
+    (run : Executed R s es t) : Acts (dec s) (dec t) := by
+  induction run with
+  | nil => exact Acts.refl _
+  | push _ rel ih => exact Acts.trans ih (hR _ _ _ rel)
+
+/-- **A Step node of `y.copies` applications performs `Fold.Acts`.** The key is the one
+`Program::from_lean_slbc(..).repeated(copies)` registers for the blocked Step: `Work.template` at the
+flat rows and ports of the circuit `stepBlocked` returns, and `Blocks.template` at its blocks, over
+the layout `y`. A table that satisfies both takes the state in the child's pins to the state in the
+node's statement by a sequence of the fold's actions. The number of copies is the registration's
+alone: the statement says the same of a node of one application and of eight, and a copy that
+performs no action is `Acts.refl`. Who discharges what: `h` and `hPs` as in `stepBlocked_acts`;
+`hk` by `Program::repeated`, which refuses zero copies; the rest as in
+`CycleWork.step_sound_blocks`. -/
+theorem stepBlocked_node_acts {c : Circuit} (h : stepBlocked = some c) (Ps : List PBlock)
+    (hPs : ∀ b ∈ c.base.blocks, ∃ P ∈ Ps, ∃ k s0, pblockOf k s0 b = some P)
+    (perm : List UInt64 → List UInt64) (y : Layout) (seg : Nat → Seg) (x : Nat → UInt64)
+    (hk : 0 < y.copies) (hkb : ∀ P ∈ Ps, P.k ≤ y.wordVars) :
+    let R := PanZk.Zkvm.CycleWork.reg (flatOf c.base) (slbcPorts c.base stateWords stateWords) [] false y
+    (Dsig.Sheetpan.Work.template.piece R.params).WordsHold ops seg →
+    (Dsig.Sheetpan.Work.template.piece R.params).Linked seg →
+    (Dsig.Sheetpan.Work.template.piece R.params).Permuted perm seg →
+    (Dsig.Sheetpan.Work.template.piece R.params).Published seg x →
+    (Dsig.Sheetpan.Blocks.template.piece (blocksReg Ps y).params).WordsHold ops seg →
+    Acts (dec (pinFrame (seg 2) y.pinWord y.pos stateWords 0 y.pad).state)
+      (dec (statementFrame x y.pos stateWords 0 y.pad).state) := by
+  intro R hW hL hP hX hB
+  have hin : (slbcPorts c.base stateWords stateWords).stateIn.length = stateWords := by
+    rw [stepBlocked_ports h]; simp
+  have hout : (slbcPorts c.base stateWords stateWords).stateOut.length = stateWords := by
+    rw [stepBlocked_ports h]; simp
+  have hpub : (slbcPorts c.base stateWords stateWords).pub.length = 0 := by
+    rw [stepBlocked_ports h]; rfl
+  have step := (step_sound_blocks perm (flatOf c.base) (slbcPorts c.base stateWords stateWords) [] Ps y seg x
+    rfl hk (by rw [hout]; decide) (hin.trans hout.symm) (fun q hq => by cases hq) hkb hW hL hP hX hB).1
+  rw [hout, hpub] at step
+  obtain ⟨es, _, run, _, _⟩ := (step_iff _ _ _ (hin.trans hout.symm) hk _ _).1 step
+  exact executed_acts (fun _ _ _ rel => stepBlocked_acts h Ps hPs _ rel) run
+
 end PanZk.Solana.FoldStep
 
 #assert_std_axioms PanZk.Solana.FoldJoin.joinBlocked_jact PanZk.Solana.FoldStep.stepBlocked_acts
+  PanZk.Solana.FoldStep.stepBlocked_node_acts

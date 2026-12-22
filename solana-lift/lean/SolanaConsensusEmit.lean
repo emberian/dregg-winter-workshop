@@ -15,8 +15,8 @@ import SolanaLift.Consensus.Block
 writes what `panzk-zkvm/tests/solana_lattice_term.rs`, `solana_fold_join.rs` and `solana_fold.rs`
 include, from the bank `fill.json` of the capture (a private Agave 4.5.0 chain): the lattice term
 of the funded order's outcome marker (the first new image of 174 bytes), the bank hash, a close of
-the bank for the fold's Join program, and the light fold script (two changes of the bank,
-`SolanaLift.Consensus.Fold`). The fold's programs themselves are written by `solana-fold-blocks`. With `bank` it writes instead what the ignored
+the bank for the fold's Join program, the light fold script (two changes of the bank,
+`SolanaLift.Consensus.Fold`) and the vector of a Step that performs no action. The fold's programs themselves are written by `solana-fold-blocks`. With `bank` it writes instead what the ignored
 tests read from a directory: `BankStep.stepCircuit` of the bank's whole change table,
 `BankOpen.stepCircuit` of it with images hashed by BLAKE3 tree openings, and the
 lattice term of its largest new image. With `fold` it writes `solana_fold_<k>.script`, the fold
@@ -88,4 +88,5 @@ def main (args : List String) : IO UInt32 := do
     emitBankHash dir bank
     emitJoin dir bank
     emitFoldLight dir bank
+    emitFoldIdle dir
   return 0
