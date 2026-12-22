@@ -335,14 +335,14 @@ theorem map_sum_eq (d : Nat) : ∀ ns : List Nat, (ns.map fun n => n + 1 + d).su
   | [] => by simp
   | n :: ns => by simp only [List.map_cons, List.sum_cons, List.length_cons, map_sum_eq d ns, Nat.succ_mul]; omega
 
-/-- **The tables' order of the bind coins is a reordering of Rust's**: a count over the coins in
-one order is the count over the other. -/
-theorem count_toTab [DecidableEq R] (S : List R) (hS : S.Nodup) (p d : Nat) (ns : List Nat) (A : List R → Bool) :
-    ((tuples S (p + (ns.map fun n => n + 1 + d).sum)).filter fun z => A (toTab p d ns z)).length
-      = ((tuples S (p + (ns.map fun n => n + 1 + d).sum)).filter A).length := by
+/-- `toTab` and `fromTab` are inverse bijections of the coin tuples. -/
+theorem toTab_bij (S : List R) (p d : Nat) (ns : List Nat) :
+    (∀ z ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum), toTab p d ns z ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum)) ∧
+    (∀ t ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum), fromTab p d ns t ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum)) ∧
+    (∀ z ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum), fromTab p d ns (toTab p d ns z) = z) ∧
+    (∀ t ∈ tuples S (p + (ns.map fun n => n + 1 + d).sum), toTab p d ns (fromTab p d ns t) = t) := by
   have hsum := map_sum_eq d ns
-  refine count_perm S hS _ (toTab p d ns) (fromTab p d ns) (fun z hz => ?_) (fun t ht => ?_) (fun z hz => ?_)
-    (fun t ht => ?_) A
+  refine ⟨fun z hz => ?_, fun t ht => ?_, fun z hz => ?_, fun t ht => ?_⟩
   · obtain ⟨hl, hm⟩ := (mem_tuples_iff' S _ z).mp hz
     obtain ⟨h1, h2, h3⟩ := unzip3_lengths d ns (z.drop p) (by simp [hl])
     refine (mem_tuples_iff' S _ _).mpr ⟨?_, fun x hx => hm x ?_⟩
@@ -378,6 +378,57 @@ theorem count_toTab [DecidableEq R] (S : List R) (hS : S.Nodup) (p d : Nat) (ns 
     rw [List.take_left' hp, List.drop_left' hp, unzip3_zip3 d ns _ _ _ (by simp; omega) (by simp; omega)
       (by simp; omega)]
     simp only [List.append_assoc, List.take_append_drop]
+
+/-- **The tables' order of the bind coins is a reordering of Rust's**: a count over the coins in
+one order is the count over the other. -/
+theorem count_toTab [DecidableEq R] (S : List R) (hS : S.Nodup) (p d : Nat) (ns : List Nat) (A : List R → Bool) :
+    ((tuples S (p + (ns.map fun n => n + 1 + d).sum)).filter fun z => A (toTab p d ns z)).length
+      = ((tuples S (p + (ns.map fun n => n + 1 + d).sum)).filter A).length :=
+  have h := toTab_bij S p d ns
+  count_perm S hS _ (toTab p d ns) (fromTab p d ns) h.1 h.2.1 h.2.2.1 h.2.2.2 A
+
+theorem take_drop_mem {S : List R} {a b : Nat} {u : List R} (h : u ∈ tuples S (a + b)) :
+    u.take a ∈ tuples S a ∧ u.drop a ∈ tuples S b := by
+  obtain ⟨hl, hm⟩ := (mem_tuples_iff' S _ u).mp h
+  exact ⟨(mem_tuples_iff' S _ _).mpr ⟨by simp; omega, fun x hx => hm x (List.mem_of_mem_take hx)⟩,
+    (mem_tuples_iff' S _ _).mpr ⟨by simp; omega, fun x hx => hm x (List.mem_of_mem_drop hx)⟩⟩
+
+theorem append_mem {S : List R} {a b : Nat} {u v : List R} (hu : u ∈ tuples S a) (hv : v ∈ tuples S b) :
+    u ++ v ∈ tuples S (a + b) := by
+  obtain ⟨h1, h2⟩ := (mem_tuples_iff' S _ u).mp hu
+  obtain ⟨h3, h4⟩ := (mem_tuples_iff' S _ v).mp hv
+  exact (mem_tuples_iff' S _ _).mpr ⟨by simp [h1, h3], fun x hx => by
+    rcases List.mem_append.mp hx with hx | hx
+    · exact h2 x hx
+    · exact h4 x hx⟩
+
+/-- **The bind coins in Rust's order, then the index point**, against the index point then the bind
+coins in the tables' order (`PLink.Ok_rejects`). -/
+theorem count_joint [DecidableEq R] (S : List R) (hS : S.Nodup) (p d : Nat) (ns : List Nat) (w : Nat) (B : List R → Bool) :
+    ((tuples S ((p + (ns.map fun n => n + 1 + d).sum) + w)).filter fun u =>
+        B (u.drop (p + (ns.map fun n => n + 1 + d).sum) ++ toTab p d ns (u.take (p + (ns.map fun n => n + 1 + d).sum)))).length
+      = ((tuples S (w + (p + (ns.map fun n => n + 1 + d).sum))).filter B).length := by
+  generalize hN : p + (ns.map fun n => n + 1 + d).sum = N
+  have hb := toTab_bij S p d ns
+  rw [hN] at hb
+  obtain ⟨b1, b2, b3, b4⟩ := hb
+  rw [Nat.add_comm w N]
+  refine count_perm S hS _ (fun u => u.drop N ++ toTab p d ns (u.take N)) (fun v => fromTab p d ns (v.drop w) ++ v.take w)
+    (fun u hu => ?_) (fun v hv => ?_) (fun u hu => ?_) (fun v hv => ?_) B
+  · obtain ⟨h1, h2⟩ := take_drop_mem hu
+    rw [Nat.add_comm]; exact append_mem h2 (b1 _ h1)
+  · rw [Nat.add_comm] at hv
+    obtain ⟨h1, h2⟩ := take_drop_mem hv
+    exact append_mem (b2 _ h2) h1
+  · obtain ⟨h1, h2⟩ := take_drop_mem hu
+    have hl := tuples_length S w _ h2
+    show fromTab p d ns ((u.drop N ++ toTab p d ns (u.take N)).drop w) ++ (u.drop N ++ toTab p d ns (u.take N)).take w = u
+    rw [List.drop_left' hl, List.take_left' hl, b3 _ h1, List.take_append_drop]
+  · rw [Nat.add_comm] at hv
+    obtain ⟨h1, h2⟩ := take_drop_mem hv
+    have hl := tuples_length S N _ (b2 _ h2)
+    show (fromTab p d ns (v.drop w) ++ v.take w).drop N ++ toTab p d ns ((fromTab p d ns (v.drop w) ++ v.take w).take N) = v
+    rw [List.drop_left' hl, List.take_left' hl, b4 _ h2, List.take_append_drop]
 
 end Coins
 
@@ -1791,6 +1842,74 @@ theorem index_tail (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
   · exact hany (Or.inr (Or.inr hb))
 
 end Index
+
+/-! ## 13. The whole verifier -/
+
+section Top
+
+variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} {msg : Nat → List R → R} {S : List R}
+
+/-- Digits within their widths are the digits of one number. -/
+theorem decode_exists : ∀ (ws : List Nat) (a : Nat → Nat), (∀ i, i < ws.length → a i < 2 ^ ws.getD i 0) →
+    ∃ σ, σ < 2 ^ ws.sum ∧ ∀ i, i < ws.length → σ / 2 ^ (ws.take i).sum % 2 ^ ws.getD i 0 = a i
+  | [], _, _ => ⟨0, by simp, fun i hi => by simp at hi⟩
+  | w :: ws, a, ha => by
+    obtain ⟨σ', hσ', hd⟩ := decode_exists ws (fun i => a (i + 1)) fun i hi => by
+      simpa using ha (i + 1) (by simp; omega)
+    have ha0 : a 0 < 2 ^ w := by simpa using ha 0 (by simp)
+    have hp := Nat.two_pow_pos w
+    refine ⟨a 0 + 2 ^ w * σ', ?_, fun i hi => ?_⟩
+    · rw [List.sum_cons, Nat.pow_add]
+      calc a 0 + 2 ^ w * σ' < 2 ^ w + 2 ^ w * σ' := by omega
+        _ = 2 ^ w * (σ' + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
+        _ ≤ 2 ^ w * 2 ^ ws.sum := Nat.mul_le_mul_left _ hσ'
+    · cases i with
+      | zero =>
+        simp only [List.take_zero, List.sum_nil, Nat.pow_zero, Nat.div_one, List.getD_cons_zero]
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt ha0]
+      | succ i =>
+        simp only [List.take_succ_cons, List.sum_cons, List.getD_cons_succ, Nat.pow_add]
+        rw [← Nat.div_div_eq_div_mul, Nat.add_mul_div_left _ _ hp, Nat.div_eq_of_lt ha0, Nat.zero_add]
+        exact hd i (by simp at hi; omega)
+
+/-- **A bad event over the bind coins and the index point together.** -/
+theorem Bound.joint (h2 : Char2 R) (node : Nat → R) {deg v a n X Y : Nat} (hd : 0 < deg)
+    {K : List R → Nat → List R → Lin R → VProg R (List R)} (E : List R → Bool)
+    (hE : ((tuples S (a + v)).filter E).length * S.length ≤ X * S.length ^ (a + v))
+    (h : ∀ z ∈ tuples S a, ∀ ρ ∈ tuples S v, E (z ++ ρ) = false → ∀ ext f' c', ext.length = deg * v →
+      Val ([msg 0 z] ++ ext) f' c' →
+      Bound Q msg S (K z ([msg 0 z] ++ ext).length ρ f') (1 + deg * v) (z ++ ρ) ([msg 0 z] ++ ext) n Y) :
+    Bound Q msg S (coins a fun z => .recv (rounds node deg v 1 (Lin.at' 0) [] (K z))) 0 [] [] (a + (v + n)) (X + Y) := by
+  unfold Bound
+  rw [← Nat.add_assoc]
+  refine count_compose S (a + v) n X Y E _ hE fun pre hpre hEp => ?_
+  obtain ⟨hl, hm⟩ := (mem_tuples_iff' S _ pre).mp hpre
+  obtain ⟨z, ρ, rfl, hz, hρ⟩ : ∃ z ρ, pre = z ++ ρ ∧ z ∈ tuples S a ∧ ρ ∈ tuples S v :=
+    ⟨pre.take a, pre.drop a, (List.take_append_drop _ _).symm,
+      (mem_tuples_iff' S _ _).mpr ⟨by simp; omega, fun x hx => hm x (List.mem_of_mem_take hx)⟩,
+      (mem_tuples_iff' S _ _).mpr ⟨by simp; omega, fun x hx => hm x (List.mem_of_mem_drop hx)⟩⟩
+  have hzl : z.length = a := tuples_length S a z hz
+  have hρl : ρ.length = v := tuples_length S v ρ hρ
+  have hv0 : Val [msg 0 z] (Lin.at' 0) (msg 0 z) := by
+    have := Val.at (env := [msg 0 z]) (i := 0) (by simp); simpa using this
+  obtain ⟨ext, f', c', h1, h3, -, h6⟩ := clear_rounds Q msg h2 node deg hd (K z) 1 z ρ [] [msg 0 z] (Lin.at' 0) (msg 0 z) [] hv0
+  have hB := h z hz ρ hρ hEp ext f' c' (by rw [h1, hρl]) h3
+  unfold Bound at hB
+  refine Nat.le_trans (Nat.le_of_eq ?_) hB
+  congr 2
+  refine List.filter_congr fun s _ => ?_
+  rw [List.append_assoc]
+  have hc := clear_coins Q msg z (fun z => VProg.recv (rounds node deg v 1 (Lin.at' 0) [] (K z))) 0 [] [] (ρ ++ s)
+  rw [hzl] at hc
+  rw [hc]
+  show clear Q msg (rounds node deg v 1 (Lin.at' 0) [] (K z)) (0 + 1) ([] ++ z) ([] ++ [msg 0 ([] ++ z)]) (ρ ++ s) = _
+  simp only [List.nil_append, Nat.zero_add]
+  have e1 := h6 s
+  simp only [List.length_nil, Nat.mul_zero, Nat.add_zero, List.nil_append, List.append_nil, Nat.zero_add, hρl,
+    List.length_singleton] at e1
+  exact e1
+
+end Top
 
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
