@@ -14,14 +14,14 @@
 //!   sequence number, or a lapsed lease, take the whole bond: nine tenths burned, a tenth to whoever
 //!   showed it ([`burn_and_bounty`]).
 //!
-//! * A vault may name the key of an execution circuit ([`V_EXECUTION`]). A batch then settles only with
-//!   the quorum and a proof under that key which this program verified, of the batch's own statement
-//!   ([`execution_words`]): the two states, the deposits taken and the exits.
+//! * A vault may name a step ledger ([`V_EXECUTION`]): the instance as its accounts' signatures name it.
+//!   A batch then settles only with the quorum and a run of its items by this program
+//!   ([`crate::ledger_run`]), from the vault's state to the header's, taking the header's deposits and
+//!   paying its exits. The quorum still says that the batch's data was published; it cannot say what the
+//!   batch did.
 //!
-//! A vault without such a key checks no proof of a batch's execution, and trusts a quorum to have
-//! verified it. What a vault with one trusts besides is the circuit. The engine's batch proofs
-//! (`panzk_zkvm::solana_squared::step`) are not in the form this program verifies; a circuit that checks
-//! one and states [`execution_words`] is what the key is for.
+//! A vault that names none runs nothing, and trusts a quorum to have verified the batch. That is the one
+//! for an instance whose batches are too long to run on L1: a run costs L1 work for every action.
 
 use crate::keccak::{Digest, Keccak256Oracle};
 
@@ -35,6 +35,10 @@ pub const UNBOND: u8 = 38;
 pub const RELEASE: u8 = 39;
 pub const SLASH_EQUIVOCATION: u8 = 40;
 pub const SLASH_LEASE: u8 = 41;
+/// Begin a run at the vault's state, add items to it, and give its rent back.
+pub const RUN_OPEN: u8 = 42;
+pub const RUN_ITEMS: u8 = 43;
+pub const RUN_CLOSE: u8 = 44;
 
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
@@ -83,11 +87,10 @@ pub const V_BONDED: usize = V_MIN_BOND + 8;
 pub const V_UNBONDING: usize = V_BONDED + 8;
 pub const V_UNBOND_WINDOW: usize = V_UNBONDING + 8;
 pub const V_RELEASE_SLOT: usize = V_UNBOND_WINDOW + 8;
-/// The digest of the execution circuit's key and the security tier its proofs must have. A zero digest:
-/// the vault asks for none.
+/// The step ledger's name as its signatures have it (Lean `Cx.inst`), whose batches this program runs before
+/// they settle. Zero: the vault runs none.
 pub const V_EXECUTION: usize = V_RELEASE_SLOT + 8;
-pub const V_EXECUTION_TIER: usize = V_EXECUTION + 32;
-pub const VAULT_LEN: usize = V_EXECUTION_TIER + 1;
+pub const VAULT_LEN: usize = V_EXECUTION + 32;
 
 // A deposit's record, at `[DEPOSIT_SEED, vault, index]`.
 pub const D_INDEX: usize = 8;
@@ -112,8 +115,8 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, the execution circuit's key digest and tier.
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 24 + 33;
+/// unbonding window, least bond, the step ledger's name.
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 24 + 32;
 
 fn put<const N: usize>(out: &mut [u8], at: &mut usize, bytes: [u8; N]) {
     out[*at..*at + N].copy_from_slice(&bytes);
@@ -271,40 +274,6 @@ impl Header {
     pub fn digest(&self, h: &impl Keccak256Oracle) -> Digest {
         h.keccak256_slices(&[b"SSQHEAD1", &self.to_bytes()])
     }
-}
-
-/// What a proof of a batch's execution states, as the first four words of its circuit: that the instance
-/// goes from one state to the other, taking the deposits after the first `taken`, whose chain was `chain`,
-/// and paying the exits.
-pub fn execution_words(h: &impl Keccak256Oracle, batch: &Header, taken: u64, chain: &Digest) -> [u64; 4] {
-    let mut counts = [0; 24];
-    for (c, n) in counts.chunks_exact_mut(8).zip([taken, batch.inbox, batch.exits_total]) {
-        c.copy_from_slice(&n.to_le_bytes());
-    }
-    // The chain's hash takes eight pieces at most.
-    let d = h.keccak256_slices(&[
-        b"SSQEXEC1",
-        &batch.instance,
-        &batch.prev_state,
-        &batch.post_state,
-        &counts,
-        chain,
-        &batch.inbox_chain,
-        &batch.exits_root,
-    ]);
-    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
-}
-
-/// The statements' root of a verified proof whose only statement is `words` as circuit words `0..4`
-/// (`prover::encode_batched_statements` of one statement).
-pub fn execution_root(h: &impl Keccak256Oracle, words: &[u64; 4]) -> Digest {
-    let mut io = [0; 42];
-    io[0] = 4;
-    for (i, (slot, w)) in io[2..].chunks_exact_mut(10).zip(words).enumerate() {
-        slot[0] = i as u8;
-        slot[2..].copy_from_slice(&w.to_le_bytes());
-    }
-    h.keccak256_slices(&[&1u16.to_le_bytes(), &h.keccak256(&io)])
 }
 
 /// What a member signs of a batch.

@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch of a step ledger, run by the L1 program itself.
+//!
+//! The items are those of Lean's `solanaSquaredStepBook` (`PanZk.Zkvm.SolanaSquaredBook.Program`), and
+//! [`Run::item`] is its `Step` relation, field by field: each record is opened against the tree's root
+//! under the siblings given, what a transaction moves comes to nothing, no balance goes below zero, no
+//! transaction is done twice, and a leg is signed by the account's own one-time key (`SigOk`). A proof of
+//! the book and a run here from one root over one tape end in one root.
+//!
+//! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, and a leg
+//! without a signature. A finished run therefore needs nobody's word, a quorum's included.
+//!
+//! A run is the bytes of an account ([`RUN_LEN`]) that takes as many transactions as its items need. It
+//! holds the ledger's counters, the transaction under way, the signature being read, and what L1 compares
+//! with a batch's header: the deposit chain, and the exits as an append-only tree.
+
+use dsig_field::keccak::keccak_p12;
+
+use crate::bridge_vault::{Digest50, EXIT_DEPTH, MAX_EXITS, deposit_link, exit_leaf, exit_node};
+use crate::keccak::{Digest, Keccak256Oracle};
+
+/// Lean `Dg`: four words.
+pub type Dg = [u64; 4];
+
+pub const ZERO: Dg = [0; 4];
+/// Levels of the ledger's trees (Lean `depth`), and of the tree of one-time keys (`keyDepth`).
+pub const DEPTH: usize = 32;
+pub const KEY_DEPTH: usize = 10;
+const LIMIT: u64 = 1 << 62;
+const TAG_PLAIN: u64 = 5;
+const TAG_FLOOR: u64 = 6;
+
+// The items' tags: the book's regions, and the two parts of a signature.
+pub const TICK: u8 = 4;
+pub const DEPOSIT: u8 = 5;
+pub const BEGIN: u8 = 6;
+pub const LEG: u8 = 8;
+pub const EXIT: u8 = 9;
+pub const END: u8 = 10;
+/// Pairs of the signature under way: how many, then `(preimage, other hash)` each.
+pub const PAIRS: u8 = 12;
+/// The siblings of its one-time key.
+pub const KEY_PATH: u8 = 13;
+
+/// The compression function (Lean `Comp` of the book): one block of TurboSHAKE256 with domain `0x1F`.
+pub fn compress(a: &Dg, b: &Dg) -> Dg {
+    let mut s = [0; 25];
+    s[..4].copy_from_slice(a);
+    s[4..8].copy_from_slice(b);
+    s[8] = 0x1F;
+    s[16] = 1 << 63;
+    keccak_p12(&mut s);
+    [s[0], s[1], s[2], s[3]]
+}
+
+fn chain_from(x: Dg, l: &[Dg]) -> Dg {
+    l.iter().fold(x, |x, y| compress(&x, y))
+}
+
+/// The engine's digest that these four words are (Lean `wide`).
+pub fn wide(x: &Dg) -> Digest50 {
+    let mut d = [0; 50];
+    d[..32].copy_from_slice(&bytes(x));
+    d
+}
+
+fn bytes(x: &Dg) -> [u8; 32] {
+    let mut d = [0; 32];
+    x.iter().zip(d.chunks_exact_mut(8)).for_each(|(w, c)| c.copy_from_slice(&w.to_le_bytes()));
+    d
+}
+
+/// Why an item is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Not an item, or cut short.
+    Shape,
+    /// Not in its place: inside a transaction or outside one, or before a signature is read.
+    Order,
+    /// Not an account of a key.
+    Kind,
+    /// An amount, a balance, the vault or a counter out of range.
+    Amount,
+    /// A record or a transaction that is not in the tree where it is said to be.
+    Opening,
+    /// What the transaction moved does not come to nothing.
+    Unbalanced,
+    /// The transaction is not of the accounts it touched.
+    Names,
+    /// Not the account's signature.
+    Signature,
+    /// More exits than a batch may have.
+    Exits,
+}
+
+/// Lean `Small`: a signed amount.
+fn small(x: u64) -> bool {
+    x.wrapping_add(LIMIT) < 1 << 63
+}
+
+/// The words at the front of an item.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn word(&mut self) -> Result<u64, Refused> {
+        let (w, rest) = self.0.split_first_chunk().ok_or(Refused::Shape)?;
+        self.0 = rest;
+        Ok(u64::from_le_bytes(*w))
+    }
+
+    fn dg(&mut self) -> Result<Dg, Refused> {
+        Ok([self.word()?, self.word()?, self.word()?, self.word()?])
+    }
+}
+
+/// Lean `Put`: under the siblings read next, leaf `v` at the place of `key` gives the root `*r`, and with `w`
+/// there the root is the new `*r`.
+fn put(b: &mut Reader<'_>, levels: usize, place: u64, mut v: Dg, mut w: Dg, r: &mut Dg) -> Result<(), Refused> {
+    for l in 0..levels {
+        let s = b.dg()?;
+        (v, w) = if place >> l & 1 == 1 { (compress(&s, &v), compress(&s, &w)) } else { (compress(&v, &s), compress(&w, &s)) };
+    }
+    if v != *r {
+        return Err(Refused::Opening);
+    }
+    *r = w;
+    Ok(())
+}
+
+fn place(k: &Dg) -> u64 {
+    k[0] & 0xFFFF_FFFF
+}
+
+/// Lean `PortAdd`.
+fn port_add(p: &Dg, d0: u64, a: u64, d1: u64) -> Result<Dg, Refused> {
+    let b = p[1].wrapping_add(d0);
+    if !small(d0) || b >= LIMIT {
+        return Err(Refused::Amount);
+    }
+    if a == 0 {
+        return Ok([if p[0] == 2 { 2 } else { 1 }, b, p[2], p[3]]);
+    }
+    let d = p[3].wrapping_add(d1);
+    if (p[0] == 2 && p[2] != a) || !small(d1) || d >= LIMIT {
+        return Err(Refused::Amount);
+    }
+    Ok([2, b, a, d])
+}
+
+/// Bytes of a run's account.
+pub const RUN_LEN: usize = 8 + 32 + 32 + size_of::<Counters>() + 32 + (EXIT_DEPTH + 1) * 32;
+pub const RUN_SEED: &[u8; 8] = b"SSQRUN01";
+
+/// The words of a run: Lean `Cx`, what the signature under way still needs, and L1's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Counters {
+    /// The root the run began at.
+    pub pre: Dg,
+    pub acc: Dg,
+    pub done: Dg,
+    pub reg: Dg,
+    /// The instance's name in the statements its accounts sign.
+    pub inst: Dg,
+    tx: Dg,
+    nm: Dg,
+    /// The statement being signed, less the bits read; the one-time key so far; the account's key.
+    sig_m: Dg,
+    sig_acc: Dg,
+    sig_vk: Dg,
+    pub vault: u64,
+    pub fees: u64,
+    pub inbox: u64,
+    pub slot: u64,
+    pub bond: u64,
+    moved: u64,
+    asset: u64,
+    moved_asset: u64,
+    /// `0` between transactions, `1` in one, `2` once it has a leg.
+    op: u64,
+    sig_nonce: u64,
+    /// Pairs still to be read, and one for the path; `0`: no signature is under way.
+    sig_left: u64,
+    pub acts: u64,
+    pub seq: u64,
+    pub exits: u64,
+    pub exits_total: u64,
+}
+
+const COUNTER_WORDS: usize = size_of::<Counters>() / 8;
+
+/// A run between two of its transactions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Who may add to it.
+    pub payer: Digest,
+    /// The vault whose batch it is.
+    pub vault: Digest,
+    pub c: Counters,
+    /// The deposit chain with the deposits taken in.
+    pub inbox_chain: Digest,
+    /// Roots of the full subtrees of the exits so far, by level.
+    frontier: [Digest; EXIT_DEPTH + 1],
+}
+
+impl Counters {
+    fn words(&self) -> [u64; COUNTER_WORDS] {
+        // SAFETY: `repr(C)` of `u64`s and arrays of them alone, so of this many words with no padding.
+        unsafe { core::mem::transmute(*self) }
+    }
+
+    fn of(w: [u64; COUNTER_WORDS]) -> Self {
+        // SAFETY: as in `words`; every word is a value of its field.
+        unsafe { core::mem::transmute(w) }
+    }
+
+    /// Lean `rootOf`, of the counters.
+    pub fn root(&self) -> Dg {
+        let a = chain_from(ZERO, &[self.acc, self.done, [self.fees, self.inbox, 0, 0]]);
+        chain_from(ZERO, &[a, self.reg, [self.vault, self.slot, self.bond, 0]])
+    }
+
+    /// Whether nothing is under way.
+    pub fn idle(&self) -> bool {
+        self.op == 0 && self.sig_left == 0
+    }
+}
+
+impl Run {
+    /// Begin at the counters `c`, whose root is `c.pre` of the run.
+    pub fn new(payer: Digest, vault: Digest, inbox_chain: Digest, mut c: Counters) -> Self {
+        c.pre = c.root();
+        Run { payer, vault, c, inbox_chain, frontier: [[0; 32]; EXIT_DEPTH + 1] }
+    }
+
+    pub fn write(&self, out: &mut [u8; RUN_LEN]) {
+        out[..8].copy_from_slice(RUN_SEED);
+        out[8..40].copy_from_slice(&self.payer);
+        out[40..72].copy_from_slice(&self.vault);
+        let (words, rest) = out[72..].split_at_mut(8 * COUNTER_WORDS);
+        words.chunks_exact_mut(8).zip(self.c.words()).for_each(|(c, w)| c.copy_from_slice(&w.to_le_bytes()));
+        rest[..32].copy_from_slice(&self.inbox_chain);
+        rest[32..].copy_from_slice(self.frontier.as_flattened());
+    }
+
+    pub fn read(b: &[u8; RUN_LEN]) -> Option<Self> {
+        let at = |i: usize| -> Digest { b[i..i + 32].try_into().expect("32 bytes") };
+        if &b[..8] != RUN_SEED {
+            return None;
+        }
+        let mut w = [0; COUNTER_WORDS];
+        w.iter_mut().zip(b[72..].chunks_exact(8)).for_each(|(w, c)| *w = u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        let end = 72 + 8 * COUNTER_WORDS;
+        Some(Run {
+            payer: at(8),
+            vault: at(40),
+            c: Counters::of(w),
+            inbox_chain: at(end),
+            frontier: core::array::from_fn(|i| at(end + 32 + 32 * i)),
+        })
+    }
+
+    /// Run the items of `b`, one after another.
+    pub fn items(&mut self, h: &impl Keccak256Oracle, b: &[u8]) -> Result<(), Refused> {
+        let mut b = Reader(b);
+        while let Some((&tag, rest)) = b.0.split_first() {
+            b.0 = rest;
+            self.item(h, tag, &mut b)?;
+        }
+        Ok(())
+    }
+
+    /// One item, by the rule of its region (Lean `Step`).
+    fn item(&mut self, h: &impl Keccak256Oracle, tag: u8, b: &mut Reader<'_>) -> Result<(), Refused> {
+        // A signature is read whole before anything else happens.
+        match (self.c.sig_left, tag) {
+            (0, PAIRS | KEY_PATH) => return Err(Refused::Order),
+            (0, _) | (2.., PAIRS) | (1, KEY_PATH) => {}
+            _ => return Err(Refused::Order),
+        }
+        match tag {
+            TICK => self.tick(),
+            DEPOSIT => self.deposit(h, b),
+            BEGIN => self.begin(b),
+            LEG => self.leg(b),
+            PAIRS => self.pairs(b),
+            KEY_PATH => self.key_path(b),
+            EXIT => self.exit(h, b),
+            END => self.end(b),
+            _ => Err(Refused::Shape),
+        }
+    }
+
+    fn between(&self) -> Result<(), Refused> {
+        if self.c.op == 0 { Ok(()) } else { Err(Refused::Order) }
+    }
+
+    fn inside(&self) -> Result<(), Refused> {
+        if self.c.op != 0 { Ok(()) } else { Err(Refused::Order) }
+    }
+
+    #[inline(never)]
+    fn tick(&mut self) -> Result<(), Refused> {
+        self.between()?;
+        self.c.slot = self.c.slot.checked_add(1).ok_or(Refused::Amount)?;
+        self.c.acts += 1;
+        Ok(())
+    }
+
+    /// The record's six blocks, the amount, the siblings.
+    #[inline(never)]
+    fn deposit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let [k, vk, m, fl, cm, pt] = record(b)?;
+        let n = b.word()?;
+        if n >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        let new = port_add(&pt, n, 0, 0)?;
+        let head = chain_from(ZERO, &[k, vk, m, fl, cm]);
+        put(b, DEPTH, place(&k), compress(&head, &pt), compress(&head, &new), &mut self.c.acc)?;
+        let c = &mut self.c;
+        self.inbox_chain = deposit_link(h, &self.inbox_chain, c.inbox, n, &wide(&k));
+        c.inbox = c.inbox.checked_add(1).ok_or(Refused::Amount)?;
+        c.vault = c.vault.checked_add(n).filter(|v| *v < LIMIT).ok_or(Refused::Amount)?;
+        c.acts += 1;
+        Ok(())
+    }
+
+    /// The transaction's digest and its salt.
+    #[inline(never)]
+    fn begin(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let c = &mut self.c;
+        c.tx = b.dg()?;
+        c.nm = compress(&ZERO, &b.dg()?);
+        (c.moved, c.asset, c.moved_asset, c.op) = (0, 0, 0, 1);
+        Ok(())
+    }
+
+    /// The record, the commitment after, `(lamports, asset, amount)`, the siblings. Its signature follows.
+    #[inline(never)]
+    fn leg(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.inside()?;
+        let [k, vk, m, fl, cm, pt] = record(b)?;
+        let com = b.dg()?;
+        let (d0, a, d1) = (b.word()?, b.word()?, b.word()?);
+        let nonce = m[1].checked_add(1).ok_or(Refused::Amount)?;
+        let new = port_add(&pt, d0, a, d1)?;
+        self.flow(d0, a, d1)?;
+        let head = chain_from(ZERO, &[k, vk]);
+        let old = chain_from(head, &[m, fl, cm, pt]);
+        put(b, DEPTH, place(&k), old, chain_from(head, &[[m[0], nonce, m[2], m[3]], fl, com, new]), &mut self.c.acc)?;
+        let c = &mut self.c;
+        c.nm = compress(&c.nm, &k);
+        c.op = 2;
+        c.sig_m = chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, m[1], c.slot, 0]]);
+        (c.sig_acc, c.sig_vk, c.sig_nonce, c.sig_left) = (ZERO, vk, m[1], 257);
+        Ok(())
+    }
+
+    /// What the transaction moves in all, with `d0` lamports and `v` of `a` more (Lean `FlowAdd`).
+    fn flow(&mut self, d0: u64, a: u64, v: u64) -> Result<(), Refused> {
+        let c = &mut self.c;
+        c.moved = c.moved.wrapping_add(d0);
+        if !small(c.moved) {
+            return Err(Refused::Amount);
+        }
+        if a != 0 && v != 0 {
+            if c.asset != 0 && c.asset != a {
+                return Err(Refused::Unbalanced);
+            }
+            c.moved_asset = c.moved_asset.wrapping_add(v);
+            if !small(v) || !small(c.moved_asset) {
+                return Err(Refused::Amount);
+            }
+            c.asset = a;
+        }
+        Ok(())
+    }
+
+    /// Lean `openKey`, some bits of it.
+    #[inline(never)]
+    fn pairs(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        let (&n, rest) = b.0.split_first().ok_or(Refused::Shape)?;
+        b.0 = rest;
+        let c = &mut self.c;
+        if n == 0 || n as u64 >= c.sig_left {
+            return Err(Refused::Shape);
+        }
+        for _ in 0..n {
+            let (x, y) = (compress(&b.dg()?, &ZERO), b.dg()?);
+            let (l, r) = if c.sig_m[0] & 1 == 1 { (y, x) } else { (x, y) };
+            c.sig_acc = compress(&compress(&c.sig_acc, &l), &r);
+            c.sig_m = core::array::from_fn(|i| c.sig_m[i] >> 1 | c.sig_m.get(i + 1).map_or(0, |w| w << 63));
+        }
+        c.sig_left -= n as u64;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn key_path(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        let c = &mut self.c;
+        // The account's nonce says which of the key's one-time keys signs, once.
+        if c.sig_nonce >> KEY_DEPTH != 0 {
+            return Err(Refused::Signature);
+        }
+        let mut v = c.sig_acc;
+        for l in 0..KEY_DEPTH {
+            let s = b.dg()?;
+            v = if c.sig_nonce >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
+        }
+        if v != c.sig_vk {
+            return Err(Refused::Signature);
+        }
+        c.sig_left = 0;
+        Ok(())
+    }
+
+    /// The recipient on L1 and the lamports.
+    #[inline(never)]
+    fn exit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.inside()?;
+        let (to, n) = (b.dg()?, b.word()?);
+        if n >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        self.flow(n, 0, 0)?;
+        let c = &mut self.c;
+        c.vault = c.vault.checked_sub(n).ok_or(Refused::Amount)?;
+        if c.exits as usize >= MAX_EXITS {
+            return Err(Refused::Exits);
+        }
+        let i = c.exits as u32;
+        let mut x = exit_leaf(h, &self.vault, c.seq, i, &bytes(&to), n);
+        // The leaf ends every full subtree whose size divides the new count.
+        let level = (i + 1).trailing_zeros() as usize;
+        for l in 0..level {
+            x = exit_node(h, &self.frontier[l], &x);
+        }
+        self.frontier[level] = x;
+        c.exits += 1;
+        c.exits_total = c.exits_total.checked_add(n).ok_or(Refused::Amount)?;
+        Ok(())
+    }
+
+    /// The fee and the siblings of the transaction among those done.
+    #[inline(never)]
+    fn end(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        let c = &mut self.c;
+        // With no writes here, a transaction has a leg.
+        if c.op != 2 {
+            return Err(Refused::Order);
+        }
+        let fee = b.word()?;
+        if fee >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        if c.moved.wrapping_add(fee) != 0 || c.moved_asset != 0 {
+            return Err(Refused::Unbalanced);
+        }
+        if c.nm != c.tx {
+            return Err(Refused::Names);
+        }
+        put(b, DEPTH, place(&c.tx), ZERO, c.tx, &mut c.done)?;
+        c.fees = c.fees.checked_add(fee).filter(|v| *v < LIMIT).ok_or(Refused::Amount)?;
+        c.op = 0;
+        c.acts += 1;
+        Ok(())
+    }
+
+    /// The root of the exits as a batch's header has it: the leaves in order, then zeros.
+    pub fn exits_root(&self, h: &impl Keccak256Oracle) -> Digest {
+        let n = self.c.exits as usize;
+        if n == MAX_EXITS {
+            return self.frontier[EXIT_DEPTH];
+        }
+        // `x` is the root of the subtree of level `l` that holds leaf `n`, `z` that of zeros alone.
+        let (mut x, mut z) = ([0; 32], [0; 32]);
+        for l in 0..EXIT_DEPTH {
+            x = if n >> l & 1 == 1 { exit_node(h, &self.frontier[l], &x) } else { exit_node(h, &x, &z) };
+            z = exit_node(h, &z, &z);
+        }
+        x
+    }
+}
+
+/// A key's account at the front of `b`.
+fn record(b: &mut Reader<'_>) -> Result<[Dg; 6], Refused> {
+    let r = [b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?];
+    if r[2][0] == TAG_PLAIN || r[2][0] == TAG_FLOOR { Ok(r) } else { Err(Refused::Kind) }
+}

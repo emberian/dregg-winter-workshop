@@ -18,6 +18,9 @@
 //!   check (Lean `Meaning`). [`BatchZk::claims`] lists them. A child instance settles in its parent only
 //!   without any.
 //!
+//! * L1 cannot verify such a proof. A vault for a ledger of this kind runs the batch itself
+//!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
+//!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
 use std::collections::{BTreeMap, HashMap};
@@ -324,6 +327,12 @@ impl Ledger {
         chain(&[a, self.registry.root(), [self.vault, self.slot, self.bond_pool, 0]])
     }
 
+    /// What a run of the next batch on L1 begins with ([`dsig_solana_wire::bridge_vault::RUN_OPEN`]).
+    pub fn l1_opening(&self) -> Vec<u8> {
+        let words = [self.acc.root(), self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
+        words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
     /// The root as the engine's commitment.
     pub fn commitment(&self) -> Digest {
         wide(&self.root())
@@ -600,6 +609,53 @@ impl Batch {
         }
         self.acts += 1;
         Ok(())
+    }
+
+    /// The tape as the L1 program reads it, item by item: [`ledger_run`]'s bytes, a signature in as many items
+    /// as `pairs` at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it.
+    pub fn l1_items(&self, pairs: usize) -> Option<Vec<Vec<u8>>> {
+        use dsig_solana_wire::ledger_run as l1;
+        let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let far = |at: u64, n: usize| self.far[at as usize..at as usize + n].as_flattened();
+        let item = |tag: u8, parts: &[&[u64]]| [&[tag][..], &le(&parts.concat())].concat();
+        // Past the header's cells.
+        let (mut t, mut out) = (&self.tape[20..], Vec::new());
+        while let Some(&tag) = t.first() {
+            let (words, body) = (&t[4..], tag as u8);
+            let len = match body {
+                l1::TICK => {
+                    out.push(vec![l1::TICK]);
+                    0
+                }
+                l1::DEPOSIT => {
+                    out.push(item(l1::DEPOSIT, &[&words[..25], far(words[25], DEPTH)]));
+                    28
+                }
+                l1::BEGIN => {
+                    out.push(item(l1::BEGIN, &[&words[..8]]));
+                    8
+                }
+                l1::LEG if words[31] == 1 => {
+                    out.push(item(l1::LEG, &[&words[..31], far(words[32], DEPTH)]));
+                    for some in far(words[33], 512).chunks(8 * pairs) {
+                        out.push([&[l1::PAIRS, (some.len() / 8) as u8][..], &le(some)].concat());
+                    }
+                    out.push(item(l1::KEY_PATH, &[far(words[34], KEY_DEPTH)]));
+                    36
+                }
+                l1::EXIT => {
+                    out.push(item(l1::EXIT, &[&words[..5]]));
+                    8
+                }
+                l1::END => {
+                    out.push(item(l1::END, &[&words[..1], far(words[1], DEPTH)]));
+                    4
+                }
+                _ => return None,
+            };
+            t = &words[len..];
+        }
+        Some(out)
     }
 
     /// The run's arena: every pointer is to a cell after the tape.

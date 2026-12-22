@@ -260,7 +260,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     ) {
         return vault::process(id, accounts, op, data);
     }
-    if (crate::bridge_vault::OPEN..=crate::bridge_vault::SLASH_LEASE).contains(&op) {
+    if (crate::bridge_vault::OPEN..=crate::bridge_vault::RUN_CLOSE).contains(&op) {
         return bridge::process(id, accounts, op, data);
     }
     match (op, accounts) {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
-//! certificate, and on a proof of their execution where the vault names a circuit, exits, and the
+//! certificate, and on this program's own run of them where the vault names a step ledger, exits, and the
 //! operator's `$DREGG` bond. Layouts and signed bytes are [`crate::bridge_vault`]'s.
-use super::{BAD, STATE, create_pda_funded, credit, rd_u64};
-use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}, wire::*};
+use super::{BAD, STATE, create_pda_funded, credit, rd_u64, wipe_close_and_refund};
+use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}, ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run}};
 use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer, invoke_signed},
@@ -147,7 +147,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_LEASE_SLOTS, lease);
     wr_u64(&mut v, V_UNBOND_WINDOW, window);
     wr_u64(&mut v, V_MIN_BOND, least);
-    v[V_EXECUTION..VAULT_LEN].copy_from_slice(&rest[24..]);
+    v[V_EXECUTION..].copy_from_slice(&rest[24..]);
     Ok(())
 }
 
@@ -184,21 +184,82 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// `stage` holds a proof this program verified, under the key and at the tier the vault names, of the
-/// batch's execution. Whoever wrote it, it is not used up: its statement is of this one step of the vault.
-fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, stage: &AccountView) -> ProgramResult {
-    if !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
+// --- Running a batch ---
+
+fn run_of(id: &Address, run: &AccountView) -> Result<Run, ProgramError> {
+    if !run.owned_by(id) {
         return Err(DENIED);
     }
-    let s = stage.try_borrow()?;
-    let words = execution_words(&H, h, rd_u64(v, V_INBOX), &digest_at(v, V_INBOX_CHAIN));
-    if &s[..8] != STAGE_MAGIC
-        || s[STAGE_KIND] != STAGE_KIND_SLAB
-        || s[STAGE_PHASE] != PHASE_VERIFIED
-        || s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != v[V_EXECUTION..V_EXECUTION_TIER]
-        || s[STAGE_TIER] != v[V_EXECUTION_TIER]
-        || s[STAGE_BATCH_COUNT..STAGE_BATCH_COUNT + 2] != 1u16.to_le_bytes()
-        || s[STAGE_STATEMENTS_ROOT..STAGE_TIER] != execution_root(&H, &words)
+    <&[u8; RUN_LEN]>::try_from(&run.try_borrow()?[..]).ok().and_then(Run::read).ok_or(DENIED)
+}
+
+fn save(run: &mut AccountView, r: &Run) -> ProgramResult {
+    r.write((&mut run.try_borrow_mut()?[..]).try_into().map_err(|_| STATE)?);
+    Ok(())
+}
+
+fn words<const N: usize>(b: &[u8]) -> [u64; N] {
+    core::array::from_fn(|i| rd_u64(b, 8 * i))
+}
+
+/// Begin a run of the vault's next batch. Data: salt; the ledger's three roots, its vault's balance, fees,
+/// slot and bond pool, which must be the vault's state. Accounts: payer (signer), vault, run, system
+/// program.
+#[inline(never)]
+fn run_open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, run, system] = a else { return Err(BAD) };
+    if data.len() != 8 + 3 * 32 + 4 * 8 || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let v = vault_of(id, vault)?;
+    let mut c = Counters::default();
+    (c.acc, c.done, c.reg) = (words(&data[8..]), words(&data[40..]), words(&data[72..]));
+    (c.vault, c.fees, c.slot, c.bond) = (rd_u64(data, 104), rd_u64(data, 112), rd_u64(data, 120), rd_u64(data, 128));
+    c.inst = words(&v[V_EXECUTION..]);
+    (c.inbox, c.seq) = (rd_u64(&v, V_INBOX), rd_u64(&v, V_SEQ));
+    let r = Run::new(*payer.address().as_array(), *vault.address().as_array(), digest_at(&v, V_INBOX_CHAIN), c);
+    if r.c.inst == [0; 4] || ledger_run::wide(&r.c.pre)[..] != v[V_STATE..V_LAST_BATCH] {
+        return Err(STATE);
+    }
+    let seeds: [&[u8]; 4] = [RUN_SEED, vault.address().as_ref(), payer.address().as_ref(), &data[..8]];
+    create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
+    save(run, &r)
+}
+
+/// Data: items. Accounts: the run's payer (signer), run.
+#[inline(never)]
+fn run_items(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, run] = a else { return Err(BAD) };
+    let mut r = run_of(id, run)?;
+    if !payer.is_signer() || payer.address().as_array() != &r.payer {
+        return Err(DENIED);
+    }
+    r.items(&H, data).map_err(|e| ProgramError::Custom(e as u32))?;
+    save(run, &r)
+}
+
+/// Accounts: the run's payer (signer), run.
+#[inline(never)]
+fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [payer, run] = a else { return Err(BAD) };
+    if !payer.is_signer() || payer.address().as_array() != &run_of(id, run)?.payer {
+        return Err(DENIED);
+    }
+    wipe_close_and_refund(run, payer)
+}
+
+/// `run` is this program's of the vault's next batch, it is finished, and what it did is the header's.
+/// Whoever made it, it is not used up: it is of this one step of the vault.
+fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> ProgramResult {
+    let r = run_of(id, run)?;
+    let c = &r.c;
+    if r.vault != h.instance
+        || c.seq != h.seq
+        || !c.idle()
+        || ledger_run::wide(&c.pre)[..] != v[V_STATE..V_LAST_BATCH]
+        || ledger_run::wide(&c.root()) != h.post_state
+        || (c.inbox, r.inbox_chain) != (h.inbox, h.inbox_chain)
+        || (c.exits_total, r.exits_root(&H)) != (h.exits_total, h.exits_root)
     {
         return Err(DENIED);
     }
@@ -207,11 +268,10 @@ fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, stage: &AccountView) 
 
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
 /// record, the record of the last deposit taken (any account when the batch takes none),
-/// instructions sysvar, system program; and the verified proof of the batch's execution when the vault
-/// names a circuit for it.
+/// instructions sysvar, system program; and the run of the batch when the vault names a step ledger.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [prover, vault, batch, last, sysvar, system, proof @ ..] = a else { return Err(BAD) };
+    let [prover, vault, batch, last, sysvar, system, run @ ..] = a else { return Err(BAD) };
     if data.len() <= HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
@@ -230,9 +290,9 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let digest = h.digest(&H);
     certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
-    match (v[V_EXECUTION..V_EXECUTION_TIER] == [0; 32], proof) {
+    match (v[V_EXECUTION..] == [0; 32], run) {
         (true, []) => {}
-        (false, [stage]) => executed(id, &v, &h, stage)?,
+        (false, [run]) => executed(id, &v, &h, run)?,
         _ => return Err(BAD),
     }
     // The seat's lease.
@@ -505,6 +565,9 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         UNBOND if data.is_empty() => unbond(id, a),
         RELEASE if data.is_empty() => release(id, a),
         SLASH_EQUIVOCATION | SLASH_LEASE => slash(id, a, op, data),
+        RUN_OPEN => run_open(id, a, data),
+        RUN_ITEMS => run_items(id, a, data),
+        RUN_CLOSE if data.is_empty() => run_close(id, a),
         _ => Err(BAD),
     }
 }

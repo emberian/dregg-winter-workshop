@@ -132,6 +132,41 @@ fn batch(from: &Ledger) -> (Batch, Vec<Transaction>, Vec<Action<Option<Signature
     (b, vec![a, c], acts)
 }
 
+/// The batch run as the L1 program runs it.
+fn on_l1(from: &Ledger, b: &Batch) -> Result<dsig_solana_wire::ledger_run::Run, dsig_solana_wire::ledger_run::Refused> {
+    use dsig_solana_wire::ledger_run::{Counters, RUN_LEN, Run};
+    let mut c = Counters::default();
+    (c.acc, c.done, c.reg) = (from.acc.root(), from.done.root(), from.registry.root());
+    (c.vault, c.fees, c.inbox, c.slot, c.bond, c.inst) = (from.vault, from.fees, from.inbox, from.slot, from.bond_pool, b.inst);
+    // The header's cells as the batch has them, which a test may have changed.
+    c.fees = b.tape[13];
+    let mut r = Run::new([1; 32], [2; 32], [0; 32], c);
+    for i in b.l1_items(60).expect("a batch without claims") {
+        r.items(&dsig_solana_wire::keccak::HostKeccak256, &i)?;
+        // Through the account's bytes between any two items.
+        let mut bytes = [0; RUN_LEN];
+        r.write(&mut bytes);
+        assert_eq!(Run::read(&bytes).as_ref(), Some(&r));
+    }
+    Ok(r)
+}
+
+/// A batch the program runs and one it refuses are run and refused on L1: one root, one count of actions.
+fn both(from: &Ledger, b: &Batch) -> Result<(), StepError> {
+    let (book, l1) = (b.run(), on_l1(from, b));
+    match (&book, &l1) {
+        (Ok(e), Ok(r)) => {
+            assert!(r.c.idle() && r.c.pre == e.statement.pre_root && r.c.root() == e.statement.settled_root);
+            assert_eq!((r.c.acts, r.c.exits, r.c.exits_total), (e.statement.outs[0], b.exits.len() as u64, b.exits.iter().map(|e| e.1).sum()));
+        }
+        // The book opens its root in the same run; on L1 the vault does before one begins.
+        (Err(_), Ok(r)) => assert_ne!(r.c.pre, b.pre, "L1 runs what the program refuses"),
+        (Err(_), Err(_)) => {}
+        (Ok(_), Err(e)) => panic!("L1 refuses what the program runs: {e:?}"),
+    }
+    book.map(|_| ())
+}
+
 #[test]
 fn the_program_is_leans() {
     let hex: String = step_book().book_digest().iter().map(|b| format!("{b:02x}")).collect();
@@ -143,6 +178,7 @@ fn the_program_is_leans() {
 fn a_batch_is_the_kernels() {
     let from = ledger();
     let (b, txs, acts) = batch(&from);
+    both(&from, &b).unwrap();
     let exec = b.run().unwrap();
     println!("activations {:?}, arena words {}, hashes {}", exec.activation_counts, exec.arena_words.len(), exec.hash_ops.len());
     assert_eq!(exec.statement.settled_root, b.ledger.root());
@@ -226,7 +262,7 @@ fn the_program_refuses() {
     };
     let run = |t: &Transaction| {
         let mut b = Batch::new(INST, &from);
-        b.transaction(t).and_then(|()| b.run().map(|_| ()))
+        b.transaction(t).and_then(|()| if b.claims.is_empty() { both(&from, &b) } else { b.run().map(|_| ()) })
     };
     let make = |a: i64, c: i64, exits: Vec<(Root, u64)>, fee| {
         let mut b = Batch::new(INST, &from);
@@ -253,10 +289,11 @@ fn the_program_refuses() {
     let mut b = Batch::new(INST, &from);
     b.transaction(&claimed).unwrap();
     assert_ne!(b.run().unwrap().statement.outs[1..5], ZERO);
+    assert_eq!(b.l1_items(60), None, "L1 has nobody to check a claim");
     // The other instance of a signed transaction, and the same one twice.
     let mut b = Batch::new([1; 4], &from);
     b.transaction(&good).unwrap();
-    assert!(matches!(b.run(), Err(StepError::Refused)));
+    assert!(matches!(both(&from, &b), Err(StepError::Refused)));
     let mut b = Batch::new(INST, &from);
     b.transaction(&good).unwrap();
     assert_eq!(b.transaction(&good), Err(StepError::Place));
@@ -264,7 +301,7 @@ fn the_program_refuses() {
     let mut b = Batch::new(INST, &from);
     b.tick();
     b.tape[13] = 1_000_000;
-    assert!(matches!(b.run(), Err(StepError::Refused)));
+    assert!(matches!(both(&from, &b), Err(StepError::Refused)));
     // A mint of lamports.
     let bad = Transaction { salt: r(1), writes: vec![(r(5), Account::Mint { lamports: 5, asset: USD, supply: 0, data: wide(&r(8)) })], ..Transaction::default() };
     assert_eq!(run(&bad), refused);
