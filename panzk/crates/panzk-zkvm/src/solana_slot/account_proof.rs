@@ -581,14 +581,11 @@ impl LightClientSlotAnchor {
         r.tag(ANCHOR_TAG).ok_or("anchor: not SOLANCH1")?;
         let slot = r.count().ok_or("anchor: missing slot")? as u64;
         let bank_hash: [u8; 32] = r.part(32).ok_or("anchor: missing bank hash")?.try_into().unwrap();
-        let target = match r.count().ok_or("anchor: missing target")? {
-            0 => BinTarget::Classical128,
-            1 => BinTarget::Qrom128,
-            3 => BinTarget::Qrom148,
-            4 => BinTarget::Common128,
-            5 => BinTarget::Everyday80,
-            other => return Err(format!("anchor: unknown BinTarget tag {other}")),
-        };
+        let tag = r.count().ok_or("anchor: missing target")?;
+        let target = u8::try_from(tag)
+            .ok()
+            .and_then(BinTarget::from_transcript_tag)
+            .ok_or_else(|| format!("anchor: unknown BinTarget tag {tag}"))?;
         let root = r
             .digest_at(target.digest_width())
             .ok_or("anchor: missing commitment root")?;

@@ -822,6 +822,19 @@ impl BinZkProfile {
         }
     }
 
+    /// The profile whose uniform opening enforces `target` ([`Self::bin_target`]); `None` at
+    /// `Classical128`, which no hiding profile runs.
+    #[inline]
+    pub const fn for_target(target: crate::pcs::BinTarget) -> Option<Self> {
+        match target {
+            crate::pcs::BinTarget::Everyday80 => Some(Self::Everyday80),
+            crate::pcs::BinTarget::Qrom128 => Some(Self::Standard128),
+            crate::pcs::BinTarget::Qrom148 => Some(Self::Qrom148),
+            crate::pcs::BinTarget::Common128 => Some(Self::Common128),
+            _ => None,
+        }
+    }
+
     /// The profile's descriptor in the unique-decoding hiding accounting ([`hiding_meets`]);
     /// `Common128` charges no query budget and has none.
     #[inline]
@@ -1065,6 +1078,26 @@ mod tests {
             assert!(theta > sqrt_rho && theta < sqrt_rho + 0.02, "{shape:?}: theta {theta}");
             assert!(p.mca.log2() - 2.0 * (LOG_FIELD as f64) < -300.0);
         }
+    }
+
+    /// The wire codes of targets and hiding profiles invert: `from_transcript_tag` takes every
+    /// deployable target's tag back to it and no other byte to anything; `for_target` takes every
+    /// profile's target back to the profile, and `Classical128` to none.
+    #[test]
+    fn target_tags_and_profile_ids_round_trip() {
+        use crate::pcs::BinTarget;
+        let targets = [BinTarget::Classical128, BinTarget::Qrom128, BinTarget::Qrom148, BinTarget::Common128, BinTarget::Everyday80];
+        for t in targets {
+            assert_eq!(BinTarget::from_transcript_tag(t.transcript_tag()), Some(t));
+        }
+        assert_eq!((0u8..=255).filter_map(BinTarget::from_transcript_tag).count(), targets.len());
+        for p in [BinZkProfile::Everyday80, BinZkProfile::Standard128, BinZkProfile::Qrom148, BinZkProfile::Common128] {
+            assert_eq!(BinZkProfile::for_target(p.bin_target()), Some(p));
+            assert_eq!(BinZkProfile::from_id(p.id()), Some(p));
+            assert_eq!(p.digest_bytes(), p.bin_target().digest_width().bytes());
+        }
+        assert_eq!(BinZkProfile::for_target(BinTarget::Classical128), None);
+        assert_eq!(BinZkProfile::from_id(4), None);
     }
 
     /// `+20`-bit QROM headroom (`BinTarget::Qrom148`): every tested size (`bit_vars = 18..=26`)

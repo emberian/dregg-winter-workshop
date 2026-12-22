@@ -154,6 +154,19 @@ impl BinTarget {
         }
     }
 
+    /// The deployable target whose [`Self::transcript_tag`] is `tag`; `None` for any other byte,
+    /// the comparison-only target's included.
+    pub const fn from_transcript_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(BinTarget::Classical128),
+            1 => Some(BinTarget::Qrom128),
+            3 => Some(BinTarget::Qrom148),
+            4 => Some(BinTarget::Common128),
+            5 => Some(BinTarget::Everyday80),
+            _ => None,
+        }
+    }
+
     /// The least `log2 |E|` of a challenge field the tier's openings may run in (Lean
     /// `Target.fieldBits`): 192 ([`crate::BinExt192`]) at `Everyday80` and `Common128`, 320
     /// ([`crate::BinExt`]) at the others, where the claim batch alone keeps 192 and 256 bits from the

@@ -1043,14 +1043,9 @@ fn put_nft_proof(out: &mut WireWriter, proof: &NftBatchProof) {
             out.u8(2);
             out.raw(post_nft_root);
             put_nft_slab_proof(out, proof);
-            // Only the security targets have a wire code; any other target (the comparison-only
-            // parameters) is written as a byte the decoder refuses.
-            out.u8(match target {
-                BinTarget::Qrom128 => 0,
-                BinTarget::Classical128 => 1,
-                BinTarget::Everyday80 => 2,
-                _ => 0xFF,
-            });
+            // The target's transcript tag; the comparison-only target is written as a byte the
+            // decoder refuses.
+            out.u8(if target.is_deployable() { target.transcript_tag() } else { 0xFF });
         }
     }
 }
@@ -1062,11 +1057,8 @@ fn get_nft_proof(r: &mut WireReader<'_>) -> Result<NftBatchProof, WireError> {
         2 => {
             let post_nft_root = r.arr()?;
             let proof = Box::new(get_nft_slab_proof(r)?);
-            let target = match r.u8()? {
-                0 => BinTarget::Qrom128,
-                1 => BinTarget::Classical128,
-                2 => BinTarget::Everyday80,
-                _ => return invalid("NFT proof target"),
+            let Some(target) = BinTarget::from_transcript_tag(r.u8()?) else {
+                return invalid("NFT proof target");
             };
             Ok(NftBatchProof::SlabProof { post_nft_root, proof, target })
         }

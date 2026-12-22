@@ -1414,11 +1414,10 @@ pub fn verify_batched_conservation_zk(ports: &[Ports], banks: &[&BinCommitment],
     sv.finish_slab(&proof.opening, &mut t).map_err(|e| format!("conservation finish: {e:?}"))
 }
 
+/// The hiding profile of `target` ([`BinZkProfile::for_target`]); `Classical128`, which no hiding
+/// profile runs, is proved at `Standard128`.
 fn zk_profile(target: BinTarget) -> BinZkProfile {
-    match target {
-        BinTarget::Everyday80 => BinZkProfile::Everyday80,
-        _ => BinZkProfile::Standard128,
-    }
+    BinZkProfile::for_target(target).unwrap_or(BinZkProfile::Standard128)
 }
 
 // --- Proving and receiving a section ---
