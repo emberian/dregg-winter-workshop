@@ -88,10 +88,10 @@ def keccakSlabVerifierProg (tier queriesEven queriesOdd pow : Nat) : EvmProg := 
   fns := kernelFns ++ frontFns tier queriesEven queriesOdd pow
   main := selectorDispatch [
     ("verifyReceipt(bytes32,bytes32,bytes)", seqList [
-      parseEnvelope, frontRun, callPcs, returnWords [pushNat 1]]),
+      parseEnvelope, bindEnvelope, frontRun, callPcs, returnWords [pushNat 1]]),
     -- the commitment contract's state after the constraint phases (laid out above every register)
     ("frontState(bytes32,bytes32,bytes)", seqList [
-      parseEnvelope, frontRun,
+      parseEnvelope, bindEnvelope, frontRun,
       stateAt mFrontBig,
       pushNat (32 * stateWords), pushNat mFrontBig, .halt .returnOp]),
     ("initialize(address)", seqList [

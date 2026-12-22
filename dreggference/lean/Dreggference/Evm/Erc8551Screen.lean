@@ -103,6 +103,33 @@ theorem toNat_idx {i : Nat} (h : i < 2 ^ 16) : Bytes.toNat (idx i) = le16 i := b
   simp only [idx, Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat', le16]
   omega
 
+/-- The two words whose first 34 bytes are `01 00 ‖ keccak b`. -/
+theorem root_words (b : Bytes) : keccakNat ((abi [0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16, keccakNat b * 2 ^ 240 % 2 ^ 256]).take 34) = rootOf b := by
+  have k := keccak_lt b
+  let p0 : Bytes := [1, 0] ++ (word (keccakNat b)).take 30
+  let p1 : Bytes := (word (keccakNat b)).drop 30 ++ List.replicate 30 0
+  have wl : (word (keccakNat b)).length = 32 := rfl
+  have wn : Bytes.toNat (word (keccakNat b)) = keccakNat b := by
+    show Bytes.toNat (Nat.toU256 (keccakNat b)).toBytes = _
+    rw [Sym.toNat_toBytes, Sym.toNat_lit_small k]
+  have hd : ((word (keccakNat b)).drop 30).length = 2 := by rw [List.length_drop, wl]
+  have ht : ((word (keccakNat b)).take 30).length = 30 := by rw [List.length_take, wl]; rfl
+  have cut := wn
+  rw [← List.take_append_drop 30 (word (keccakNat b)), toNat_append, hd] at cut
+  have m1 := Bytes.toNat_lt ((word (keccakNat b)).drop 30)
+  rw [hd] at m1
+  have e0 : 0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16 = Bytes.toNat p0 := by
+    simp only [p0]; rw [toNat_append, ht, show Bytes.toNat [1, 0] = 256 by decide, show 0x0100 * 2 ^ 240 = 256 * 256 ^ 30 by decide]
+    generalize Bytes.toNat ((word (keccakNat b)).take 30) = x at cut ⊢
+    generalize Bytes.toNat ((word (keccakNat b)).drop 30) = y at cut m1 ⊢
+    congr 1; omega
+  have e1 : keccakNat b * 2 ^ 240 % 2 ^ 256 = Bytes.toNat p1 := by
+    simp only [p1]; rw [toNat_append, List.length_replicate, show Bytes.toNat (List.replicate 30 0) = 0 by decide]; omega
+  rw [e0, e1]
+  simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  rw [word_toNat (b := p0) (by simp [p0, ht]), word_toNat (b := p1) (by simp [p1, hd])]
+  unfold rootOf; congr 1
+
 /-! ## The four words -/
 
 section
@@ -237,30 +264,9 @@ theorem screenWords_bytes {last : Nat} (hl : last < 2 ^ 16) {d : Nat} {o : Openi
 theorem rootE_ev {e : Exp} {b : Bytes} (h : e.ev ctx σ = keccakNat b) : (rootE e).ev ctx σ = rootOf b := by
   have k := keccak_lt b
   show keccakNat ((abi [(Exp.lit (0x0100 * 2 ^ 240) + shr e 16).ev ctx σ, (shl e 240).ev ctx σ]).take 34) = _
-  rw [ev_add, ev_lit, ev_shr _ _ (by omega), ev_shl _ _ (by omega), h]
-  let p0 : Bytes := [1, 0] ++ (word (keccakNat b)).take 30
-  let p1 : Bytes := (word (keccakNat b)).drop 30 ++ List.replicate 30 0
-  have wl : (word (keccakNat b)).length = 32 := rfl
-  have wn : Bytes.toNat (word (keccakNat b)) = keccakNat b := by
-    show Bytes.toNat (Nat.toU256 (keccakNat b)).toBytes = _
-    rw [Sym.toNat_toBytes, Sym.toNat_lit_small k]
-  have hd : ((word (keccakNat b)).drop 30).length = 2 := by simp [wl]
-  have ht : ((word (keccakNat b)).take 30).length = 30 := by simp [wl]
-  have cut := wn
-  rw [← List.take_append_drop 30 (word (keccakNat b)), toNat_append, hd] at cut
-  have m1 := Bytes.toNat_lt ((word (keccakNat b)).drop 30)
-  rw [hd] at m1
-  have e0 : (0x0100 * 2 ^ 240 % 2 ^ 256 + keccakNat b / 2 ^ 16) % 2 ^ 256 = Bytes.toNat p0 := by
-    simp only [p0]; rw [toNat_append, ht, show Bytes.toNat [1, 0] = 256 by decide]; omega
-  have e1 : keccakNat b * 2 ^ 240 % 2 ^ 256 = Bytes.toNat p1 := by
-    simp only [p1]; rw [toNat_append, List.length_replicate, show Bytes.toNat (List.replicate 30 0) = 0 by decide]; omega
-  rw [e0, e1]
-  simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-  rw [word_toNat (b := p0) (by simp [p0, ht]), word_toNat (b := p1) (by simp [p1, hd])]
-  have t : p0 ++ p1 = ([1, 0] ++ word (keccakNat b)) ++ List.replicate 30 0 := by
-    simp only [p0, p1]
-    rw [List.append_assoc, ← List.append_assoc (List.take 30 _), List.take_append_drop, ← List.append_assoc]
-  rw [t, List.take_left' (by simp [wl])]; rfl
+  rw [ev_add, ev_lit, ev_shr _ _ (by omega), ev_shl _ _ (by omega), h,
+    show (0x0100 * 2 ^ 240 % 2 ^ 256 + keccakNat b / 2 ^ 16) % 2 ^ 256 = 0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16 by omega]
+  exact root_words b
 
 end
 
@@ -281,12 +287,8 @@ def screenVk (m : Model) : Nat := keccakNat (vkPayload (screenWprg m))
 
 theorem policy_words : (screenCircuit policy).pubIoWords = List.range 10 ++ [screenVerdict policy] ∧ screenVerdict policy = 59 := by decide
 
-/-- The commitment to the weights: `keccak` of every number of the model as a signed 32-byte word, each list behind its length. -/
-def modelCommitment (m : Model) : Nat :=
-  let int (z : Int) : List Nat := [(z % 2 ^ 256).toNat]
-  let list {α : Type} (f : α → List Nat) (l : List α) : List Nat := l.length :: l.flatMap f
-  keccakNat (abi (list (list fun s => [s.val]) m.drain ++ list (fun t => [t]) m.sizes ++ list (fun s => [s.val]) m.hashMul ++
-    list (fun b => [b.val]) m.hashBits ++ list (fun u => list int u.1 ++ int u.2) m.hidden ++ list (list fun d => [d.1.toNat, d.2.val]) m.out ++ int m.bias))
+/-- The commitment to the weights: `keccak` of every number of the model as a signed 32-byte word. -/
+def modelCommitment (m : Model) : Nat := keccakNat (abi (m.numbers.map fun z => (z % 2 ^ 256).toNat))
 
 /-- What the words mean, which the numbers do not say. -/
 def policyText : String := "dregg withdrawal screen v1: a withdrawal of `amount` from a free balance `balance`, both in units of 2^40 wei; \

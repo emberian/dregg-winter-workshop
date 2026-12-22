@@ -310,16 +310,29 @@ fold schedule `1, 2, 2, ...` over `num_trees` trees). -/
 def evmParams : List (Nat × Nat × Nat × Nat) :=
   [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
 
-/-- Validate the envelope's VK and the proof prefix; fill the hand-off parameters, `rRows`,
+/-- The envelope is of this key and this statement: `keccak256(vkPayload) = vkDigest` and `keccak256(u16_le(1) ||
+keccak256(block)) = statementsRoot`, for the proof's public block of `fTp` bytes. Each is copied above every other
+region, hashed, and then dead. Straight-line, and before any function runs: `KeccakSlabBinding` reads it off the bytes. -/
+def bindEnvelope : EvmStmt := seqList [
+  calldataCopy (pushNat mFrontBig) (ld rVK) (ld rVKLEN),
+  needF (eEq (eKeccakMem (pushNat mFrontBig) (ld rVKLEN)) (ld rVKD)) errVk,
+  needF (eGe (ld rPLEN) (pushNat 46)) errProofFormat,
+  sw fTp (pLe 2 (pushNat 10)),
+  needF (eLe (eAdd (pushNat 44) (ld fTp)) (ld rPLEN)) errProofFormat,
+  calldataCopy (pushNat mFrontBig) (pAt (pushNat 44)) (ld fTp),
+  mstore (pushNat mFrontBig) (eKeccakMem (pushNat mFrontBig) (ld fTp)),
+  -- the 34 bytes `01 00 ‖ hash`, as two words
+  mstore (pushNat (mFrontBig + 32)) (eShl (eMload (pushNat mFrontBig)) (pushNat 240)),
+  mstore (pushNat mFrontBig) (eOr (pushNat (0x0100 <<< 240)) (eShr (eMload (pushNat mFrontBig)) (pushNat 16))),
+  needF (eEq (eKeccakMem (pushNat mFrontBig) (pushNat 34)) (ld rSTR)) errPublicIo]
+
+/-- Validate the envelope's VK and the proof prefix, once `bindEnvelope` bound both; fill the hand-off parameters, `rRows`,
 `rTerms`, the WPRG section offsets and `fNumWords`; the proof cursor `rCUR` ends after the
 public I/O. `tier`, `queriesEven` and `queriesOdd` (at an even and an odd `code_word_vars`, below
 `256`) and `pow` are the contract's fixed tier. -/
 def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
   name := "_prefix"
   body := seqList [
-    -- VK payload: keccak256 = vkDigest (copied above every other region, hashed, then dead)
-    calldataCopy (pushNat mFrontBig) (ld rVK) (ld rVKLEN),
-    needF (eEq (eKeccakMem (pushNat mFrontBig) (ld rVKLEN)) (ld rVKD)) errVk,
     needF (eGe (ld rVKLEN) (pushNat (4 + 36 + 4))) errVk,
     -- `[wprg_len u32 le][WPRG][shout spec]`; an `SLBC` payload has `SLBC` at bytes 4..8
     sw fT0 (vLe 4 (pushNat 0)),
@@ -347,7 +360,6 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
     sw hoRv (pushNat 4),
     whileDo (eLt (eShl (pushNat 1) (ld hoRv)) (ld rRows)) (inc hoRv),
     -- proof header: "SLAB", format 3, tier, wv, rv, log_b = 0, reserved 0
-    needF (eGe (ld rPLEN) (pushNat 46)) errProofFormat,
     needF (eEq (eShr (cd (ld rP0)) (pushNat 224)) (pushNat 0x534c4142)) errProofFormat,
     needF (eEq (pByte 4) (pushNat 3)) errProofFormat,
     needF (eEq (pByte 5) (pushNat tier)) errTier,
@@ -355,8 +367,6 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
     needF (eEq (pByte 7) (ld hoRv)) errProofFormat,
     needF (isZ (pByte 8)) errProofFormat,
     needF (isZ (pByte 9)) errProofFormat,
-    sw fTp (pLe 2 (pushNat 10)),
-    needF (eLe (eAdd (pushNat 44) (ld fTp)) (ld rPLEN)) errProofFormat,
     sw hoRoot0 (cd (pAt (pushNat 12))),
     -- the single public block: u16 n (<= 64), n x (u16 word < num_words, u64 value)
     sw fNPub (pLe 2 (pushNat 44)),
@@ -366,11 +376,6 @@ def fPrefix (tier queriesEven queriesOdd pow : Nat) : EvmFn := {
     whileDo (eLt (ld rI) (ld fNPub)) (seqList [
       needF (eLt (pLe 2 (eAdd (pushNat 46) (eMul (pushNat 10) (ld rI)))) (ld fNumWords)) errProofFormat,
       inc rI]),
-    -- statements_root = keccak256(u16_le(1) || keccak256(block))
-    calldataCopy (pushNat mFrontBig) (pAt (pushNat 44)) (ld fTp),
-    mstore (pushNat (mFrontBig + 2)) (eKeccakMem (pushNat mFrontBig) (ld fTp)),
-    mstore8 (pushNat mFrontBig) (pushNat 1), mstore8 (pushNat (mFrontBig + 1)) (pushNat 0),
-    needF (eEq (eKeccakMem (pushNat mFrontBig) (pushNat 34)) (ld rSTR)) errPublicIo,
     sw rCUR (eAdd (pushNat 44) (ld fTp)),
     -- BaseFoldParams::evm(wv)
     sw hoTier (pushNat tier), sw hoPow (pushNat pow),
