@@ -787,7 +787,8 @@ example and walkthrough says nothing was recorded.
   altered proofs, stage metadata and signatures; with the cache it recovers
   every upload again and refuses a missing one.
   `node scripts/proof-layout-check.mjs` checks the statement and proof byte
-  layouts of the recorded proofs.
+  layouts of the SLAB format 3 proofs in `../evm/test/fixtures` against the
+  Rust verifier's parameters and cursors, and of the recorded proofs.
 
 ### Ethereum settlement explorer
 

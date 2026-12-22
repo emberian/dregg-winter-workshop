@@ -414,7 +414,7 @@ export function mountExplorer(root: HTMLElement, signature = examples.transfer) 
       write("word-meaning", fieldMeaning(field.label, raw, p, f) ?? field.detail);
       el("word-bytes").replaceChildren(link("/" + p.kind + "/statement", bytesToHex(raw), field.start));
 
-      // A SLAB v2 header occupies 44 bytes. Its public inputs begin with a
+      // A SLAB header occupies 44 bytes. Its public inputs begin with a
       // two-byte word count followed by (u16 index, u64 value) pairs.
       const start = 46 + 10 * (field.start / 8), end = 46 + 10 * (field.end / 8);
       const row = p.archive?.rows.findIndex(r => r.end >= end) ?? -1;

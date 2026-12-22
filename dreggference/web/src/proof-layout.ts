@@ -12,6 +12,8 @@ export type ProofPart = {
   queries?: readonly number[];
   /** Tree coordinate of a leaf, path level or sibling node. */
   index?: number;
+  /** Fiat–Shamir challenges drawn after this round message, in hex. */
+  challenges?: readonly string[];
 };
 
 function group(label: string, detail: string, children: ProofPart[]): ProofPart {
@@ -71,41 +73,74 @@ export function statementLayout(bytes: Uint8Array, base = 0): ProofPart[] {
 }
 
 const FIELD = 24; // Ext3 over GF(2^64)
-const DRAWS = 195;
+const VERSION = 3; // dsig-solana-wire/src/slab.rs::PROOF_VERSION
+
+// dsig-solana-wire/src/pcs.rs, the tiers over Ext3 with 32-byte digests and rate 1/16, keyed by
+// their tag: the draws at an even and an odd code size, and the grinding bits.
+const tiers: Record<number, { name: string; draws: [even: number, odd: number]; pow: number }> = {
+  1: { name: "Everyday80", draws: [98, 109], pow: 16 },
+  3: { name: "EvmUnique80", draws: [97, 108], pow: 20 },
+  4: { name: "EvmJohnson128", draws: [66, 74], pow: 20 },
+  5: { name: "EvmJohnson106", draws: [52, 57], pow: 22 },
+};
+
+/** pcs.rs::BaseFoldParams::for_tier for one statement of 2^w words. */
+export function proofShape(tag: number, w: number) {
+  const tier = tiers[tag];
+  if (!tier || w < 8 || w > 14) return;
+  const codeVars = Math.max(w + 2, 11), odd = codeVars % 2;
+  const finalVars = odd ? 2 : 3, folds = codeVars - finalVars, trees = (folds + 1) / 2;
+  const draws = tier.draws[odd]!;
+  const schedule = [1, 2, 3, 4, 5, 6].map(tree => tree === 1 ? 1 : tree <= trees ? 2 : 0);
+  return {
+    tier: tier.name, codeVars, finalVars, folds, trees, draws, pow: tier.pow,
+    /** Levels of tree 0. Each later tree has two fewer. */
+    height: codeVars + 3,
+    descriptor: Uint8Array.of(tag, w, codeVars, 9, 4, finalVars, trees, ...schedule, draws, 0, tier.pow),
+  };
+}
 
 // dsig-solana-wire/src/transcript.rs. Squeezing challenges increments a
 // counter, leaving the state unchanged. Every absorb resets that counter.
-function queryIndices(state: Uint8Array, height: number) {
-  const indices = new Set<number>();
-  for (let counter = 0, n = 0; n < DRAWS; counter++) {
-    const block = view(hash(state, Uint8Array.of(0xff), u32le(counter)));
-    for (let i = 0; i < 32 && n < DRAWS; i += 4, n++) {
-      indices.add(block.getUint32(i, true) & ((1 << height) - 1));
+const squeeze = (state: Uint8Array, counter: number) => hash(state, Uint8Array.of(0xff), u32le(counter));
+
+// One draw is two bytes in a tree of up to 2^16 leaves and four above that.
+function queryIndices(state: Uint8Array, height: number, draws: number) {
+  const indices = new Set<number>(), width = height <= 16 ? 2 : 4;
+  for (let counter = 0, n = 0; n < draws; counter++) {
+    const block = view(squeeze(state, counter));
+    for (let i = 0; i < 32 && n < draws; i += width, n++) {
+      const raw = width === 2 ? block.getUint16(i, true) : block.getUint32(i, true);
+      indices.add(raw & ((1 << height) - 1));
     }
   }
   return [...indices].sort((a, b) => a - b);
 }
 
 /**
- * D12 Pool5 · SLAB v2 · Everyday80 · one statement · no ShoutRead.
- * Mirror prove_solana_slab_batch_tier in dsig-solana-wire/src/prover.rs.
+ * SLAB format 3 · Everyday80 and the three EVM tiers · one Pool5 statement · no ShoutRead.
+ * The reads and absorbs are those of crank_outer, crank_pub_and_inner, crank_ring_switch,
+ * crank_bf_sumcheck, crank_tree0_* and crank_inner_tree in dsig-solana-wire/src/slab.rs.
  * Check framing, statement digest and transcript work to recover the query
  * schedule. Only verifier replay with the frozen key checks the proof.
  */
 export function proofLayout(proof: Uint8Array, receipt: string | Uint8Array): ProofPart[] {
   const r = typeof receipt === "string" ? hexToBytes(receipt, 80) : receipt;
   if (r.length !== 80 || !startsWith(r, "PQVERF02") ||
-      view(r).getUint16(72, true) !== 1 || r[74] !== 1 || r[75] !== 0) {
-    throw Error("Expected a single Everyday80 PQVERF02 receipt");
+      view(r).getUint16(72, true) !== 1 || !tiers[r[74]!] || r[75] !== 0) {
+    throw Error("Expected a PQVERF02 receipt for one statement at Everyday80 or an EVM tier");
   }
   if (view(r).getUint32(76, true) !== proof.length) throw Error("Receipt and SLAB proof lengths differ");
   const data = view(proof);
-  if (proof.length < 46 || !startsWith(proof, "SLAB") || proof[4] !== 2 || proof[5] !== 1 ||
-      proof[8] !== 0 || proof[9] !== 0) throw Error("Expected a single Everyday80 SLAB v2 proof");
+  if (proof.length < 46 || !startsWith(proof, "SLAB") || proof[4] !== VERSION ||
+      proof[8] !== 0 || proof[9] !== 0) throw Error(`Expected a SLAB format ${VERSION} proof of one statement`);
+  if (proof[5] !== r[74]) throw Error("Receipt and SLAB proof tiers differ");
   const w = proof[6]!, rows = proof[7]!, size = data.getUint16(10, true);
   const count = data.getUint16(44, true);
   if (size !== 2 + 10 * count || !schemas[count] || 44 + size > proof.length) throw Error("Invalid public input size");
-  if (w !== (count === 50 ? 13 : 14) || rows !== w) throw Error("Unexpected D12 circuit dimensions");
+  const shape = proofShape(proof[5]!, w);
+  if (!shape || rows > 14) throw Error("Unexpected circuit dimensions");
+  const { finalVars, folds, trees, draws, height } = shape;
   const block = proof.subarray(44, 44 + size);
   const fields = statementLayout(block, 44);
   const root = hash(Uint8Array.of(1, 0), keccak_256(block));
@@ -118,8 +153,8 @@ export function proofLayout(proof: Uint8Array, receipt: string | Uint8Array): Pr
     if (offset > proof.length) throw Error(`Truncated ${label} at byte ${start}`);
     return { start, end: offset, label, detail };
   }
-  const header = group("SLAB header", "Version 2 · one Everyday80 proof", [
-    take(4, "Format", "SLAB"), take(1, "Version", "2"), take(1, "Profile", "Everyday80"),
+  const header = group("SLAB header", `Format ${VERSION} · one ${shape.tier} proof`, [
+    take(4, "Magic", "SLAB"), take(1, "Format", String(VERSION)), take(1, "Profile", shape.tier),
     take(1, "Word variables", `${w} bits address ${2 ** w} padded circuit words`),
     take(1, "Row variables", `${rows} bits address ${2 ** rows} padded circuit rows`),
     take(1, "Batch exponent", "0 · one statement"), take(1, "Reserved", "Must be zero"),
@@ -137,67 +172,77 @@ export function proofLayout(proof: Uint8Array, receipt: string | Uint8Array): Pr
     absorb(tag, proof.subarray(part.start, part.end));
     return part;
   }
-  // pcs.rs::BaseFoldParams::everyday80 and descriptor for w = 13 or 14.
-  const m = w + 2, finalVars = m - 13, height = m + 3 - 1;
   absorb(0x01, r.subarray(8, 40));
   absorb(0x02, root);
   absorb(0x05, u64le(1));
-  absorb(0x03, Uint8Array.of(1, w, m, 9, 3, finalVars, 7, 1, 2, 2, 2, 2, 2, DRAWS, 0, 16));
+  absorb(0x03, shape.descriptor);
   absorb(0x04, proof.subarray(12, 44));
 
-  function round(tag: number, label: string) {
-    // field.rs::deg3_next_claim_f interpolates evaluations, whereas
-    // quad_next_claim_f takes the constant and quadratic coefficients.
-    const values = tag === 0x10
-      ? ["g(0)", "g(X₀)", "g(X₀ + 1)"].map(name => take(FIELD, name, "Cubic evaluation · the claim fixes g(1)"))
-      : ["c₀", "c₂"].map(name => take(FIELD, name, "Quadratic coefficient · the claim fixes c₁"));
-    const result = message(tag, group(label, "", values));
-    const challenge = hash(state, Uint8Array.of(0xff), u32le(0)).subarray(0, FIELD);
-    result.detail = `Fiat–Shamir challenge · ${bytesToHex(challenge)}`;
+  // field.rs::deg3_next_claim_f interpolates evaluations, whereas
+  // quad_next_claim_f takes the constant and quadratic coefficients.
+  type Values = [name: string, detail: string][];
+  const cubic: Values = ["g(0)", "g(X₀)", "g(X₀ + 1)"].map(name => [name, "Cubic evaluation · the claim fixes g(1)"]);
+  const quadratic: Values = ["c₀", "c₂"].map(name => [name, "Quadratic coefficient · the claim fixes c₁"]);
+  // The affine fold's second message: the weight against low(Y p₁), linear in r and scaled by β.
+  const affine: Values = [...quadratic,
+    ["e₀", "Constant coefficient of the term the challenge β scales"],
+    ["e₁", "Linear coefficient of the term the challenge β scales"]];
+  function round(tag: number, label: string, values: Values, names = ["r"]) {
+    const result = message(tag, group(label, "", values.map(([name, detail]) => take(FIELD, name, detail))));
+    result.challenges = names.map((_, i) => bytesToHex(squeeze(state, i).subarray(0, FIELD)));
+    result.detail = "Fiat–Shamir challenge" + (names.length > 1 ? "s " : " ") +
+      names.map((name, i) => `${name} = ${result.challenges![i]}`).join(" · ");
     return result;
   }
-  const rounds = (tag: number, axis: string, n: number) => Array.from({ length: n }, (_, i) =>
-    round(tag, i < 6 ? `Bit ${i}` : i === n - 1 ? "Blinding selector" : `${axis} ${i - 6}`));
+  const rounds = (tag: number, axis: string, n: number, values: Values) => Array.from({ length: n }, (_, i) =>
+    round(tag, i < 6 ? `Bit ${i}` : i === n - 1 ? "Blinding selector" : `${axis} ${i - 6}`, values));
   const elements = (n: number, name: string) => Array.from({ length: n }, (_, i) =>
     take(FIELD, `${name} ${i}`, "Ext3 · three 64-bit field limbs"));
   parts.push(group("Outer sumcheck", `${7 + rows} cubic rounds reduce all gate rows to one point`, [
-    ...rounds(0x10, "Row", 7 + rows),
+    message(0x12, take(FIELD, "Mask sum", "Sum of the outer hiding polynomial on the Boolean cube")),
+    ...rounds(0x10, "Row", 7 + rows, cubic),
     message(0x11, group("Gate evaluations", "The verifier checks the weighted residual A × B + C at the final point",
       ["A", "B", "C"].map(name => take(FIELD, name, "Masked gate evaluation")))),
+    message(0x13, take(FIELD, "Mask evaluation", "Outer hiding polynomial at the final point")),
   ]));
   parts.push(group("Inner sumcheck", `${7 + w} quadratic rounds link the gate evaluations and public inputs to circuit words`, [
     message(0x32, take(FIELD, "Mask sum", "Sum of the hiding polynomial on the Boolean cube")),
-    ...rounds(0x30, "Word", 7 + w),
+    ...rounds(0x30, "Word", 7 + w, quadratic),
     message(0x31, take(FIELD, "Segment evaluation", "Evaluation over data and blinding words")),
     message(0x33, take(FIELD, "Mask evaluation", "Hiding polynomial at the final point")),
   ]));
   parts.push(message(0x40, group("Ring switch", "One evaluation per bit position links the bit claim to packed 64-bit words",
     elements(64, "Bit"))));
-  const folds = [message(0x50, take(FIELD, "Mask claim", "Inner product of the mask with the ring-switch weights"))];
-  for (let i = 1; i <= 13; i++) {
-    folds.push(round(0x51, `Fold ${i}`));
-    if (i % 2 === 1 && i < 13) {
-      folds.push(message(0x52, take(32, `Tree ${(i + 1) / 2} root`, `Keccak commitment after fold ${i}`)));
+  const fold = [message(0x50, group("Mask join", "The mask ω joins the word as m + (γ + δY)ω", [
+    take(FIELD, "⟨ω, w⟩", "Inner product of the mask with the ring-switch weights · scaled by γ"),
+    take(FIELD, "⟨low(Yω), w⟩", "Inner product of the mask times the coordinate Y · scaled by δ"),
+  ]))];
+  for (let i = 1; i <= folds; i++) {
+    fold.push(round(0x51, `Fold ${i}`, affine, ["r", "β"]));
+    if (i % 2 === 1 && i < folds) {
+      fold.push(message(0x52, take(32, `Tree ${(i + 1) / 2} root`, `Keccak commitment after fold ${i}`)));
     }
   }
-  folds.push(message(0x53, group("Final coefficients", "Coefficients of the remaining polynomial",
-    elements(1 << finalVars, "Coefficient"))));
-  parts.push(group("BaseFold", "13 folds and six further commitments reduce the masked codeword", folds));
+  fold.push(message(0x53, group("Final coefficients", "Coefficients of the remaining polynomial, then the high coefficient", [
+    ...elements(1 << finalVars, "Coefficient"),
+    take(FIELD, "High coefficient", "The sum of the affine folds’ coefficients past the end"),
+  ])));
+  parts.push(group("BaseFold", `${folds} folds and ${trees - 1} further commitments reduce the masked codeword`, fold));
   const nonce = take(8, "Proof of work", "");
   const work = hash(state, textBytes("POW1"), proof.subarray(nonce.start, nonce.end));
-  if (view(work).getUint16(0, true) !== 0) {
+  if (view(work).getUint32(0, true) & ((1 << shape.pow) - 1)) {
     throw Error("SLAB transcript failed the proof-of-work check");
   }
-  nonce.detail = `Nonce ${data.getBigUint64(nonce.start, true)} · 16 low zero bits in POW1 digest ${bytesToHex(work)}`;
+  nonce.detail = `Nonce ${data.getBigUint64(nonce.start, true)} · ${shape.pow} low zero bits in POW1 digest ${bytesToHex(work)}`;
   parts.push(message(0xf0, nonce));
 
   // No query IDs, lengths or presence flags are serialized. Tree 0 opens
   // sorted distinct draws. Each inner tree sends only missing slots of a
   // four-element fiber, then the Octopus siblings needed at each level.
-  let active = queryIndices(state, height);
-  for (let tree = 0; tree < 7; tree++) {
+  let active = queryIndices(state, height, draws);
+  for (let tree = 0; tree < trees; tree++) {
     const opened: ProofPart[] = [];
-    const destination = (i: number) => tree === 6 ? `Final codeword at index ${i}` :
+    const destination = (i: number) => tree === trees - 1 ? `Final codeword at index ${i}` :
       `Tree ${tree + 1}, leaf ${i >>> 2}, slot ${i & 3}`;
     if (tree === 0) {
       for (const index of active) {
@@ -232,7 +277,7 @@ export function proofLayout(proof: Uint8Array, receipt: string | Uint8Array): Pr
       nodes = new Set([...nodes].map(i => i >>> 1));
     }
     if (layers.length) parts.push({ ...group(`Tree ${tree} openings`,
-      `${active.length} distinct leaves from ${DRAWS} transcript queries · ${1 << (height - 2 * tree)} possible leaves`, layers),
+      `${active.length} distinct leaves from ${draws} transcript queries · ${1 << (height - 2 * tree)} possible leaves`, layers),
       queries: active });
   }
   if (offset !== proof.length) throw Error(`Unexpected trailing proof bytes at ${offset}`);

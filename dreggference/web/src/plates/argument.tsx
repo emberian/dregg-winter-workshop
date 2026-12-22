@@ -2,7 +2,7 @@ import { watchWidth } from "./measure";
 import { createEffect, createMemo, createSignal, createUniqueId, onMount, For, Show } from "solid-js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, u32le } from "../encoding";
-import { proofLayout, type ProofPart } from "../proof-layout";
+import { proofLayout, proofShape, type ProofPart } from "../proof-layout";
 import { ids, type PlateProps } from "./types";
 import { CodeRef, repoCode } from "./code-ref";
 
@@ -158,22 +158,23 @@ const treeTime = (i:number) => .73 + (i+.5)*.27/7;
 function decode(props: PlateProps) {
   const { proof, receipt, vk } = props.proof;
   if (!proof) return;
-  const parts = proofLayout(proof, receipt);
+  const parts = proofLayout(proof, receipt), shape = proofShape(proof[5]!, proof[6]!)!;
   const [header, inputs, outer, inner, ring, fold, work] = parts;
   const roots = [header!.children!.at(-1)!, ...fold!.children!.filter(p => p.label.endsWith(" root"))];
   const trees = parts.filter(p => p.queries).map((p, i) => {
-    const height = proof[6]! + 4 - 2 * i;
+    const height = shape.height - 2 * i;
     const leaves = p.children!.find(layer => layer.label === "Leaf openings");
     const data = leaves ? size(leaves) : 0;
     return { p, height, leaves, data, siblings: size(p) - data, root: roots[i]!,
       ...branches(p.queries!, height) };
   });
   return {
-    proof, parts, trees, program: wiring(vk), header: header!, inputs: inputs!, work: work!,
+    proof, parts, shape, trees, program: wiring(vk), header: header!, inputs: inputs!, work: work!,
     outer: outer!, inner: inner!, ring: ring!, fold: fold!,
     folds: fold!.children!.filter(p => p.label.startsWith("Fold ")),
-    final: fold!.children!.at(-1)!, outerRounds: outer!.children!.slice(0,-1),
-    innerRounds: inner!.children!.slice(1,-2), triple: outer!.children!.at(-1)!.children!,
+    final: fold!.children!.at(-1)!, outerRounds: outer!.children!.slice(1,-2),
+    innerRounds: inner!.children!.slice(1,-2), triple: outer!.children!.at(-2)!.children!,
+    outerMask: [outer!.children![0]!, outer!.children!.at(-1)!],
     mask: [inner!.children![0]!, ...inner!.children!.slice(-2)],
   };
 }
@@ -373,7 +374,7 @@ function Diagram(props: PlateProps & {model: Model}) {
   const rounds = [...outer,...inner,...m.folds];
   const round = createMemo(() => rounds.find(p=>hit(p,current())) ?? outer[0]!);
   const pass = () => outer.includes(round()) ? "Outer" : inner.includes(round()) ? "Inner" : "BaseFold";
-  const challenge = () => round().detail.split(" · ").at(-1);
+  const challenge = () => round().challenges!.join(" · ");
   const replay = climb(m.trees[0]!,m.proof);
   const [level, setLevel] = createSignal(0);
   createEffect(() => {
@@ -424,10 +425,10 @@ function Diagram(props: PlateProps & {model: Model}) {
         return <div class="ar-message ar-glass">
           <strong>{name}</strong> · {message().label}
           <div><For each={message().children}>{p=>contact(p,when(),p.label)}</For></div>
-          <span>Challenge rₖ</span><code>{message().detail.split(" · ").at(-1)}</code>
-          <span>{j()?"Mask sum, segment and mask value":"Final gate values"}</span>
-          <div><For each={j()?m.mask:m.triple}>{(p,i)=>
-            contact(p,j()?(i()===0 ? .29 : .459):.289,j()?["ΣM","z","M(ρ)"][i()]!:p.label)
+          <span>Challenge rₖ</span><code>{message().challenges![0]}</code>
+          <span>{j()?"Mask sum, segment and mask value":"Mask sum, gate and mask values"}</span>
+          <div><For each={j()?m.mask:[m.outerMask[0]!,...m.triple,m.outerMask[1]!]}>{(p,i)=>
+            contact(p,(j()?.29:.12)+(i()===0 ? 0 : .169),(j()?["ΣM","z","M(ρ)"]:["ΣG","A","B","C","G(r)"])[i()]!)
           }</For></div>
         </div>;
       }}</For>
@@ -563,7 +564,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       </linearGradient></defs>
     </svg>
     <div class="ar-bar">
-      <b>SLAB v2 · {fmt(m.proof.length)} B</b>
+      <b>SLAB format 3 · {fmt(m.proof.length)} B</b>
       {socket(m.header,0,"Header")}{socket(m.inputs,.06,"Public inputs")}
       <button type="button" onClick={()=>props.select(id.receipt)}>Receipt ↗</button>
     </div>
@@ -667,6 +668,13 @@ function Diagram(props: PlateProps & {model: Model}) {
               {byteCell(p,x,y,gold,j() ? (i() === 0 ? .29 : .459) : .289,p.label,42)}
             </>;
           }}</For>}</For>
+          <For each={m.outerMask}>{(p,i) => {
+            const x = 806+94*i();
+            return <>
+              <text x={x+21} y="110" text-anchor="middle" fill={gold}>{["ΣG","G(r)"][i()]}</text>
+              {byteCell(p,x,119,gold,i() ? .289 : .12,"Outer "+p.label.toLowerCase(),42)}
+            </>;
+          }}</For>
         </svg>
         <div class="ar-meter"><span>{pass()} · {round().label} → rₖ</span><code>{challenge()}</code></div>
       </Show>
@@ -699,11 +707,11 @@ function Diagram(props: PlateProps & {model: Model}) {
       <div>
         {cap("04","BaseFold","folding")}
         <p>Every fold combines pairs and halves the coefficient count. The first commitment covers the data and mask. Six more follow odd rounds through fold 11.</p>
-        <div class="ar-formula">u′ = u + (r + τ)(u + v)</div>
-        <p>Each pair u, v shares a challenge r with the rest of its round. The position sets the weight τ.</p>
+        <div class="ar-formula">u′ = u + (τ + r + βτ′)(u + v)</div>
+        <p>Each pair u, v shares the challenges r and β with the rest of its round. The position sets τ, and the next layer’s position sets τ′.</p>
         <div class="ar-bar">
-          {socket(m.fold.children![0]!,.57,"Mask claim")}
-          <b>{fmt(2**(m.proof[6]!+2))} → {m.final.children!.length} coeffs</b>
+          {socket(m.fold.children![0]!,.57,"Mask join")}
+          <b>{fmt(2**m.shape.codeVars)} → {2**m.shape.finalVars} coeffs + 1 high</b>
         </div>
       </div>
     </div>
@@ -711,9 +719,9 @@ function Diagram(props: PlateProps & {model: Model}) {
       {cap("05","Seven Merkle trees","slabQueries")}
       <p><b>Do the sampled values match what the prover committed to?</b> The prover sends leaf values and sibling hashes. The verifier rebuilds each root and checks that folding the sampled values gives the next layer.</p>
       <div class="ar-bar">
-        {socket(m.work,.726,"16-bit work")}
+        {socket(m.work,.726,m.shape.pow+"-bit work")}
         <svg class="im-art" width="97" height="28" viewBox="0 0 97 28"><CodeRef topic="work" x={48} y={14}/></svg>
-        <span>195 draws → {queries.length} distinct leaves</span>
+        <span>{m.shape.draws} draws → {queries.length} distinct leaves</span>
         <div class="ar-query"><button type="button" aria-label="Previous query" onClick={()=>turn(-1)}>−</button>
         <output>q = {focusedQuery()}</output>
         <button type="button" aria-label="Next query" onClick={()=>turn(1)}>+</button></div>
@@ -754,7 +762,7 @@ function Diagram(props: PlateProps & {model: Model}) {
             <path d="M886 89H914" stroke={gold} stroke-width="2"/>
             <text x="928" y="48" text-anchor="middle" fill={gold}>Final</text>
             <For each={m.final.children}>{(p,i) => {
-              const h = 48 / (m.final.children!.length/2);
+              const h = 48 / Math.ceil(m.final.children!.length/2);
               return <rect x={910+i()%2*18} y={65+Math.floor(i()/2)*h} width="16" height={h-2} rx="3" fill={gold} fill-opacity={hit(p,current())?1:.24+.7*m.proof[p.start]!/255}/>;
             }}</For>
           </g>
@@ -762,7 +770,7 @@ function Diagram(props: PlateProps & {model: Model}) {
         </svg>
       </Show>
       <Show when={pass()==="BaseFold"}>
-        <div class="ar-meter"><span>{round().label} → r</span><code>{challenge()}</code></div>
+        <div class="ar-meter"><span>{round().label} → r · β</span><code>{challenge()}</code></div>
       </Show>
       <div class="ar-meter"><span>■ Leaf values</span><span>■ Sibling hashes</span>
         <span>{fmt(m.work.end)} B before openings · {((1-m.work.end/m.proof.length)*100).toFixed(1)}% openings</span>
