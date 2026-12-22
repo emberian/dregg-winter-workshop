@@ -1,6 +1,7 @@
 import SolanaLift.LatticeStep
 import SolanaLift.CheckedRows
 import SolanaLift.CheckedElim
+import SolanaLift.PartialConservation
 
 /-! Write the bytes of `SolanaLift.Transfer.transferStep`,
 `SolanaLift.Transfer.latticeStep` and `SolanaLift.Checked.checkedStep`, and `checkedStep` after
@@ -16,6 +17,8 @@ def main (args : List String) : IO Unit := do
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_lattice.wprg" (encodeWordCircuitWprg latticeStep)
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked.wprg"
     (encodeWordCircuitWprg SolanaLift.Checked.checkedStep)
+  IO.FS.writeBinFile s!"{dir}/solana_partial_token_conservation.wprg"
+    (encodeWordCircuitWprg SolanaLift.PartialConservation.partialConservationStep)
   let some (slbc, keep) := SolanaLift.Checked.checkedElimBytes
     | throw (IO.userError "linear elimination of checkedStep did not apply")
   IO.FS.writeBinFile s!"{dir}/spl_token_transfer_checked_elim.slbc" slbc
