@@ -250,7 +250,7 @@ theorem halt_world (hs : ctx.isStatic = true) (hsg : ctx.block.rules.stateGas = 
     refine rests_value rfl fun _ _ h1 => ?_
     refine rests_machine (w := s.world) ?_ fun _ h3 => rests_dynamic hs
     simp only [Frame.State.recordAccountRead, Frame.State.withTrail]
-    (repeat' split) <;> first | assumption | (trace_state; sorry)
+    (repeat' split) <;> assumption
 
 /-- A static frame's step to its next instruction keeps the world; the frame it opens is a static call from
 that world; and it finishes in that world. -/

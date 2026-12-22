@@ -52,6 +52,12 @@ root = "Dreggference.Evm.BlockReplay"
 name = "evm-census"
 root = "Dreggference.Evm.CensusMain"
 
+# The ERC-8551 gate and verifier run by Jaune through every route, with each call's gas; exits 1 naming a
+# failing check. `evm-erc8551 emit <dir>` writes the runtime bytes at the scenario's parameters.
+[[lean_exe]]
+name = "evm-erc8551"
+root = "Dreggference.Evm.Erc8551Run"
+
 # Research and gate modules outside Dreggference/, under their own module names.
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
 [[lean_lib]]

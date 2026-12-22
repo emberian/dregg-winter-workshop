@@ -6,7 +6,7 @@ import Dreggference.Evm.Erc8551GateSound
 -/
 
 namespace Dreggference.Evm.Erc8551.Gate
-open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 PanZk.Zkvm PanZk.Zkvm.InferenceGate
 set_option autoImplicit false
 
 variable {ctx : CallContext} {Z : List Nat → World → Prop}
@@ -102,7 +102,7 @@ theorem propose_wp {p : Params} {σ : St} {Q : St → Prop} (inv : Inv (view ctx
   have l3 : x3 < 2 ^ 256 := by rw [hx3]; have := Bytes.toNat_lt (cdRange ctx 68 32); simpa [cdRange, List.sliceD] using this
   rw [m2] at r7
   have hv : view ctx (write ctx (write ctx (write ctx (write ctx w' k1 x1) k2 x2) k3 x3) k4 x4) =
-      { view ctx σ.w with config := Gate.set (view ctx σ.w).config a5 (decodeConfig x1 x2 x3 x4) } := by
+      { view ctx σ.w with config := InferenceGate.set (view ctx σ.w).config a5 (decodeConfig x1 x2 x3 x4) } := by
     rw [hk1, hk2, hk3, hk4, ← hvw]
     exact view_write_config r8 (by omega) l2 l3 (by omega)
   refine hZ _ (by omega) fun bal => ?_
@@ -170,7 +170,7 @@ theorem queue_wp {p : Params} {σ : St} {Q : St → Prop} (inv : Inv (view ctx �
     rw [t10] at hx3
     have hin : inp < 2 ^ 256 := by rw [e10]; exact U256.toNat_lt _
     have hw : view ctx (write ctx (write ctx (write ctx τ.w k1 x1) k2 x2) k3 x3) =
-        { view ctx τ.w with action := Gate.set (view ctx τ.w).action id (decodeAction x1 x2 x3) } := by
+        { view ctx τ.w with action := InferenceGate.set (view ctx τ.w).action id (decodeAction x1 x2 x3) } := by
       rw [hk1, hk2, hk3]; exact view_write_act r7 (by omega) (by omega) (by omega)
     have x2e : x2 = ctx.block.timestamp.toNat + dl * 2 ^ 64 + ep * 2 ^ 192 + 2 ^ 224 := by omega
     have x1e : x1 = rc + am * 2 ^ 160 := by omega

@@ -6,7 +6,7 @@ import Dreggference.Evm.Erc8551GateModel
 -/
 
 namespace Dreggference.Evm.Erc8551.Gate
-open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 PanZk.Zkvm PanZk.Zkvm.InferenceGate
 set_option autoImplicit false
 
 variable (ctx : CallContext)
@@ -103,7 +103,7 @@ theorem view_write_known {a x : Nat} (ha : a < 2 ^ 160) : view ctx (write ctx w 
 theorem view_write_act1 {id x : Nat} (hid : id < 2 ^ 64) (hx : x < 2 ^ 256) :
     view ctx (write ctx w (actBase + 1 + 4 * id) x) =
       { view ctx w with
-        action := Gate.set (view ctx w).action id (decodeAction (slot ctx w (actBase + 0 + 4 * id)) x (slot ctx w (actBase + 2 + 4 * id))) } := by
+        action := InferenceGate.set (view ctx w).action id (decodeAction (slot ctx w (actBase + 0 + 4 * id)) x (slot ctx w (actBase + 2 + 4 * id))) } := by
   refine view_ext ?_ ?_ ?_ (fun e => ?_) fun i => ?_ <;> simp only [view]
   · slots
   · slots
@@ -122,7 +122,7 @@ theorem view_write_act1 {id x : Nat} (hid : id < 2 ^ 64) (hx : x < 2 ^ 256) :
 /-- The three words of an action. -/
 theorem view_write_act {id a b c : Nat} (hid : id < 2 ^ 64) (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hc : c < 2 ^ 256) :
     view ctx (write ctx (write ctx (write ctx w (actBase + 0 + 4 * id) a) (actBase + 1 + 4 * id) b) (actBase + 2 + 4 * id) c) =
-      { view ctx w with action := Gate.set (view ctx w).action id (decodeAction a b c) } := by
+      { view ctx w with action := InferenceGate.set (view ctx w).action id (decodeAction a b c) } := by
   refine view_ext ?_ ?_ ?_ (fun e => ?_) fun i => ?_ <;> simp only [view]
   · slots
   · slots
@@ -141,7 +141,7 @@ theorem view_write_act {id a b c : Nat} (hid : id < 2 ^ 64) (ha : a < 2 ^ 256) (
 /-- The four words of a configuration. -/
 theorem view_write_config {e a b c d : Nat} (he : e < 2 ^ 32) (ha : a < 2 ^ 256) (hb : b < 2 ^ 256) (hc : c < 2 ^ 256) (hd : d < 2 ^ 256) :
     view ctx (write ctx (write ctx (write ctx (write ctx w (cfgBase + 0 + 4 * e) a) (cfgBase + 1 + 4 * e) b) (cfgBase + 2 + 4 * e) c)
-      (cfgBase + 3 + 4 * e) d) = { view ctx w with config := Gate.set (view ctx w).config e (decodeConfig a b c d) } := by
+      (cfgBase + 3 + 4 * e) d) = { view ctx w with config := InferenceGate.set (view ctx w).config e (decodeConfig a b c d) } := by
   refine view_ext ?_ ?_ ?_ (fun i => ?_) fun i => ?_ <;> simp only [view]
   · slots
   · slots

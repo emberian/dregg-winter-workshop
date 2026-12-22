@@ -24,7 +24,7 @@ The four properties of the draft's gate:
 -/
 
 namespace Dreggference.Evm.Erc8551.Gate
-open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 PanZk.Zkvm PanZk.Zkvm.InferenceGate
 set_option autoImplicit false
 
 variable {ctx : CallContext} {Z : List Nat → World → Prop} {Rv : Prop} {p : Params}
@@ -260,11 +260,6 @@ theorem queue_snapshot_prevents_toctou_drain {s t : Frame.State} {o : Bytes} (r 
   obtain ⟨l, ho, -, id, rfl, h1, h3, h4, h5, h6, h7⟩ := g
   rw [← inv.sum, ← h7.sum]
   exact ⟨id, ho, h1, h3, h4, h5, h6.1, h6.2⟩
-
-/-- What a fallback leaves. -/
-def fallen (p : Params) (now : Nat) (s : View) (id : Nat) : View :=
-  { s with action := Gate.set s.action id { s.action id with
-      status := 3, unlockAt := max ((s.action id).queuedAt + p.lock) (now + p.review) } }
 
 /-- **3. No frozen funds.** `triggerFallback` of a pending action after its deadline, from any caller, with no value:
 the call never reverts; and when it finishes (it has gas), the action is in review until

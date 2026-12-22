@@ -7,7 +7,7 @@ import Dreggference.Evm.StaticWorld
 -/
 
 namespace Dreggference.Evm.Erc8551.Gate
-open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 PanZk.Zkvm PanZk.Zkvm.InferenceGate
 set_option autoImplicit false
 
 variable {ctx : CallContext} {Z : List Nat → World → Prop}
@@ -109,7 +109,7 @@ theorem fallback_wp {p : Params} {σ : St} {Q : St → Prop} {Rv : Prop} (inv : 
         ((view ctx σ.w).action id).deadline < ctx.block.timestamp.toNat) → Rv)
     (hZ : ∀ id v', id = Bytes.toNat (cdRange ctx 4 32) → ((view ctx σ.w).action id).status = 1 →
       ((view ctx σ.w).action id).deadline < ctx.block.timestamp.toNat →
-      v' = { view ctx σ.w with action := Gate.set (view ctx σ.w).action id { (view ctx σ.w).action id with
+      v' = { view ctx σ.w with action := InferenceGate.set (view ctx σ.w).action id { (view ctx σ.w).action id with
         status := 3, unlockAt := max (((view ctx σ.w).action id).queuedAt + p.lock) (ctx.block.timestamp.toNat + p.review) } } →
       ∀ w', view ctx w' = v' → Z [] w') :
     wp ctx Z Rv (fallbackC p) Q σ := by
@@ -165,7 +165,7 @@ theorem fallback_wp {p : Params} {σ : St} {Q : St → Prop} {Rv : Prop} (inv : 
     refine hZ _ (by omega) (by omega) rfl _ ?_
     show view ctx (write ctx τ.w a x) = _
     rw [ha, t0, view_write_act1 h2 (by omega)]
-    refine congrArg (fun x : Action => ({ view ctx σ.w with action := Gate.set (view ctx σ.w).action id x } : View)) ?_
+    refine congrArg (fun x : Action => ({ view ctx σ.w with action := InferenceGate.set (view ctx σ.w).action id x } : View)) ?_
     simp only [decodeAction, Action.mk.injEq, true_and, and_true]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
   refine ⟨fun h => fin _ rfl rfl rfl ?_, fun h => fin _ rfl rfl rfl ?_⟩
@@ -191,7 +191,7 @@ theorem pay_wp {τ : St} {Q : St → Prop} {id b flag : Nat} (hid : id < 2 ^ 64)
     (hamt : slot ctx τ.w (actBase + 0 + 4 * id) / 2 ^ 160 ≤ slot ctx τ.w sReserved) (hb : b + flag < 2 ^ 256)
     (hZ : ∀ w1 w', view ctx w1 = { view ctx τ.w with
         reserved := slot ctx τ.w sReserved - slot ctx τ.w (actBase + 0 + 4 * id) / 2 ^ 160
-        action := Gate.set (view ctx τ.w).action id (decodeAction (slot ctx τ.w (actBase + 0 + 4 * id)) (b + flag) (slot ctx τ.w (actBase + 2 + 4 * id))) } →
+        action := InferenceGate.set (view ctx τ.w).action id (decodeAction (slot ctx τ.w (actBase + 0 + 4 * id)) (b + flag) (slot ctx τ.w (actBase + 2 + 4 * id))) } →
       Ran ctx false w1 w' (slot ctx τ.w (actBase + 0 + 4 * id) % 2 ^ 160) (slot ctx τ.w (actBase + 0 + 4 * id) / 2 ^ 160) [] [] → Z [] w') :
     wp ctx Z True (Cmd.block (payCmds flag)) Q τ := by
   have hA := slot_lt ctx τ.w (actBase + 0 + 4 * id)

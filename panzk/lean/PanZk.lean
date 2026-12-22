@@ -266,6 +266,7 @@ import PanZk.Zkvm.DagPcdAndMegacircuit
 import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FractalSolanaSquared
+import PanZk.Zkvm.InferenceActionGate
 import PanZk.Zkvm.GigacircuitSparseRamAlgebra
 import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.Zkvm.SbpfZkExec

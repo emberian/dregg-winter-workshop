@@ -6,7 +6,7 @@ import Dreggference.Evm.Erc8551GateSound
 -/
 
 namespace Dreggference.Evm.Erc8551.Gate
-open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 Dreggference.Evm.P3OrdinaryRun
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 Dreggference.Evm.P3OrdinaryRun PanZk.Zkvm PanZk.Zkvm.InferenceGate
 set_option autoImplicit false
 
 variable {ctx : CallContext} {Z : List Nat → World → Prop}
@@ -140,10 +140,10 @@ theorem verdict_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd : Nat} (inv
     (t12 : τ.v 12 = slot ctx τ.w (actBase + 0 + 4 * id)) (t13 : τ.v 13 = slot ctx τ.w sReserved) (t14 : τ.v 14 = vd)
     (clean : ∀ w1 w', vd = 1 → view ctx w1 = { view ctx τ.w with
         reserved := (view ctx τ.w).reserved - ((view ctx τ.w).action id).amount
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
       Ran ctx false w1 w' ((view ctx τ.w).action id).recipient ((view ctx τ.w).action id).amount [] [] → Z [] w')
     (flagged : ∀ w', vd = 2 → view ctx w' = { view ctx τ.w with
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
           status := 2, unlockAt := ctx.block.timestamp.toNat + p.lock } } → Z [] w') :
     wp ctx Z True (verdictC p) Q τ := by
   have hl := p.lock_lt
@@ -161,7 +161,7 @@ theorem verdict_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd : Nat} (inv
     rw [hw]
     refine congrArg (fun x : Action => ({ view ctx τ.w with
       reserved := slot ctx τ.w sReserved - slot ctx τ.w (actBase + 0 + 4 * id) / 2 ^ 160
-      action := Gate.set (view ctx τ.w).action id x } : View)) ?_
+      action := InferenceGate.set (view ctx τ.w).action id x } : View)) ?_
     simp only [decodeAction, Action.mk.injEq, true_and, and_true]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
   · have hv2 : vd = 2 := by
@@ -179,7 +179,7 @@ theorem verdict_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd : Nat} (inv
     refine flagged _ hv2 ?_
     show view ctx (write ctx τ.w a x) = _
     rw [ha, view_write_act1 hid (by omega)]
-    refine congrArg (fun x : Action => ({ view ctx τ.w with action := Gate.set (view ctx τ.w).action id x } : View)) ?_
+    refine congrArg (fun x : Action => ({ view ctx τ.w with action := InferenceGate.set (view ctx τ.w).action id x } : View)) ?_
     simp only [decodeAction, Action.mk.injEq, true_and, and_true]
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
 
@@ -196,10 +196,10 @@ theorem ask_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd o eo en : Nat} 
     (t16 : τ.v 16 = slot ctx τ.w (cfgBase + 3 + 4 * (b / 2 ^ 192 % 2 ^ 32)) % 2 ^ 8)
     (clean : ∀ evidence cls w1 w', Verified ctx τ.w id [1] evidence cls → view ctx w1 = { view ctx τ.w with
         reserved := (view ctx τ.w).reserved - ((view ctx τ.w).action id).amount
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
       Ran ctx false w1 w' ((view ctx τ.w).action id).recipient ((view ctx τ.w).action id).amount [] [] → Z [] w')
     (flagged : ∀ evidence cls w', Verified ctx τ.w id [2] evidence cls → view ctx w' = { view ctx τ.w with
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
           status := 2, unlockAt := ctx.block.timestamp.toNat + p.lock } } → Z [] w') :
     wp ctx Z True (askC p) Q τ := by
   have A := view_action' hid hb
@@ -241,12 +241,12 @@ theorem ask_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd o eo en : Nat} 
     t1 t2 (t12.trans (hs _).symm) (t13.trans (hs _).symm) t14 (fun w1 w2 e hv hr => ?_) fun w2 e hv => ?_
   · change view ctx w1 = { view ctx w' with
         reserved := (view ctx w').reserved - ((view ctx w').action id).amount
-        action := Gate.set (view ctx w').action id { (view ctx w').action id with status := 2, released := 1 } } at hv
+        action := InferenceGate.set (view ctx w').action id { (view ctx w').action id with status := 2, released := 1 } } at hv
     change Ran ctx false w1 w2 ((view ctx w').action id).recipient ((view ctx w').action id).amount [] [] at hr
     rw [hvw] at hv hr
     exact clean _ cls w1 w2 (V 1 e) hv hr
   · change view ctx w2 = { view ctx w' with
-        action := Gate.set (view ctx w').action id { (view ctx w').action id with
+        action := InferenceGate.set (view ctx w').action id { (view ctx w').action id with
           status := 2, unlockAt := ctx.block.timestamp.toNat + p.lock } } at hv
     rw [hvw] at hv
     exact flagged _ cls w2 (V 2 e) hv
@@ -261,10 +261,10 @@ theorem words_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd o eo en : Nat
     (t14 : τ.v 14 = vd) (t7 : τ.v 7 = b / 2 ^ 192 % 2 ^ 32)
     (clean : ∀ evidence cls w1 w', Verified ctx τ.w id [1] evidence cls → view ctx w1 = { view ctx τ.w with
         reserved := (view ctx τ.w).reserved - ((view ctx τ.w).action id).amount
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with status := 2, released := 1 } } →
       Ran ctx false w1 w' ((view ctx τ.w).action id).recipient ((view ctx τ.w).action id).amount [] [] → Z [] w')
     (flagged : ∀ evidence cls w', Verified ctx τ.w id [2] evidence cls → view ctx w' = { view ctx τ.w with
-        action := Gate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
+        action := InferenceGate.set (view ctx τ.w).action id { (view ctx τ.w).action id with
           status := 2, unlockAt := ctx.block.timestamp.toNat + p.lock } } → Z [] w') :
     wp ctx Z True (.seq (.set 12 (.sload (actSlot (v 1) 0))) (.seq (.set 13 (.sload (.lit sReserved)))
       (.seq (.set 15 (.sload (cfgSlot (v 7) 0))) (.seq (.set 16 (field (.sload (cfgSlot (v 7) 3)) 0 8)) (askC p))))) Q τ := by
@@ -287,11 +287,11 @@ theorem settle_wp {p : Params} {σ : St} {Q : St → Prop} (inv : Inv (view ctx 
     (clean : ∀ id evidence cls w1 w', id = Bytes.toNat (cdRange ctx 4 32) → Verified ctx σ.w id [1] evidence cls →
       view ctx w1 = { view ctx σ.w with
         reserved := (view ctx σ.w).reserved - ((view ctx σ.w).action id).amount
-        action := Gate.set (view ctx σ.w).action id { (view ctx σ.w).action id with status := 2, released := 1 } } →
+        action := InferenceGate.set (view ctx σ.w).action id { (view ctx σ.w).action id with status := 2, released := 1 } } →
       Ran ctx false w1 w' ((view ctx σ.w).action id).recipient ((view ctx σ.w).action id).amount [] [] → Z [] w')
     (flagged : ∀ id evidence cls w', id = Bytes.toNat (cdRange ctx 4 32) → Verified ctx σ.w id [2] evidence cls →
       view ctx w' = { view ctx σ.w with
-        action := Gate.set (view ctx σ.w).action id { (view ctx σ.w).action id with
+        action := InferenceGate.set (view ctx σ.w).action id { (view ctx σ.w).action id with
           status := 2, unlockAt := ctx.block.timestamp.toNat + p.lock } } → Z [] w') :
     wp ctx Z True (settleC p) Q σ := by
   simp only [settleC, settleFront, reqPending, reqId, List.cons_append, List.nil_append, bytesArg, digestCmds, List.foldr]
