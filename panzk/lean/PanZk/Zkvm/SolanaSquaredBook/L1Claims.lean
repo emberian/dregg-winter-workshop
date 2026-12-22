@@ -1,0 +1,259 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.Sound
+
+/-!
+# Claims the L1 program establishes itself
+
+A proof of the step book names what it does not check by one digest. Off chain a receiver checks a bundle of statements with
+their proofs (`settles_with_claims`). L1 is given no statement: a call holds evidence, the program finds out what the evidence
+shows (`Call.finds`) and chains the digest of that (`established`). It settles a batch when the chain is the digest in the proof.
+
+`l1_claims_chain_settles`: then some actions of the kernel take the vault's state to the header's, under the verifiers `l1Backend`,
+which accept what the program saw and nothing else. No quorum is in the hypothesis. `corrupt_committee_cannot_settle_unverified_claim`
+says it the other way about: a batch with one claim the calls did not establish is refused, whoever signed its header.
+
+`Native` is what the program computes or asks the runtime for: the Ed25519 precompile, the digests of keys, a key's program run on a
+state, and a transaction's message carried out on the accounts given with it. The theorems hold for any such functions. That `carries` is
+the runtime's own execution is a statement about the interpreter (`dsig_solana_wire::claim_run`) and is not made here; it is
+compared with the executor of the sBPF book in tests.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.Book
+
+set_option autoImplicit false
+
+variable {H : Comp} {Q : Asked}
+
+/-- What the program computes or is told by the runtime. `M` is a signed message with the accounts it names as they were. -/
+structure Native (M : Type) where
+  /-- The precompile accepted a signature by this key of this message. -/
+  signs : Digest → Digest → Bool
+  /-- The verifier key of an Ed25519 signer, and of a program with its circuit and owner. -/
+  signerVk : Digest → Dg
+  programVk : Dg → Digest → Digest → Dg
+  /-- The program with this digest, run on a state. -/
+  runs : Dg → Nat → Option Nat
+  /-- The commitment to a state. -/
+  cell : Nat → Dg
+  /-- What the holder of a key signs to consent to the change with this digest. -/
+  consentTo : Dg → Digest
+  /-- A message carried out: its transaction's digest, its fee and what it did. -/
+  carries : M → Option (Dg × Word × List EvItem)
+
+/-- What L1 saw. -/
+inductive Seen (M : Type) where
+  | signer (pk : Digest)
+  | program (prog : Dg) (circuit owner : Digest) (before after : Nat)
+  | tx (m : M)
+  /-- A one-time signature, which the book itself checks. -/
+  | oneTime (pairs : List (Dg × Dg)) (path : List Dg)
+
+variable {M : Type}
+
+/-- The keys L1 reads, given who signs. -/
+def Native.vkOf (N : Native M) : Seen M → Option (Dg × Digest)
+  | .signer pk => some (N.signerVk pk, pk)
+  | .program prog circuit owner _ _ => some (N.programVk prog circuit owner, owner)
+  | _ => none
+
+open Classical in
+/-- The kernel's verifiers as L1 has them. A leg under a program's key is the program's run, not a proof of a circuit, so the key refines
+its program as its floor whatever its circuit is. -/
+noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : Backend (Seen M) where
+  builtin _ _ := false
+  bytecode st p := match p with
+    | .tx m => decide (∃ tx fee items slot, N.carries m = some (tx, fee, items) ∧ st = stOf tx slot fee items)
+    | _ => false
+  leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
+    st = legSt tx key com d0 a d1 before nonce slot ∧
+    match p with
+    | .signer pk => v = N.signerVk pk ∧ N.signs pk (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
+    | .program prog circuit owner i o => v = N.programVk prog circuit owner ∧ N.runs prog i = some o ∧ before = N.cell i ∧ com = N.cell o ∧
+        N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
+    | .oneTime ps path => SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path
+    | .tx _ => False)
+  handover vk u _ _ _ p := decide (∃ v pk, N.vkOf p = some (v, pk) ∧ vk = wide v ∧ N.signs pk (N.consentTo (nar u)) = true)
+  floor f vk p := match p with
+    | .program prog circuit owner _ _ => decide (f = wide prog ∧ vk = wide (N.programVk prog circuit owner))
+    | _ => false
+
+theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst :=
+  fun tx key com d0 a d1 before vk nonce slot ps path h => ⟨.oneTime ps path, by
+    classical
+    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, h⟩⟩
+
+/-- One call: evidence, and no statement of what it shows. -/
+inductive Call (M : Type) where
+  | leg (tx key com : Dg) (d0 a d1 : Word) (nonce slot : Word) (before : Dg) (pk : Digest)
+  | programLeg (tx key : Dg) (d0 a d1 : Word) (nonce slot : Word) (prog : Dg) (circuit owner : Digest) (i o : Nat)
+  | consent (by_ : Seen M) (key next : Dg) (nonce : Word)
+  | floor (prog : Dg) (circuit owner : Digest)
+  | transaction (m : M) (slot : Word)
+
+/-- What the program finds a call to show, or `none`: it refuses. -/
+def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discharge (Seen M))
+  | .leg tx key com d0 a d1 nonce slot before pk =>
+    if N.signs pk (wide (chain H (legOf tx key com d0 a d1 before (N.signerVk pk) inst nonce slot))) = true then
+      some (.leg tx key com d0 a d1 before (N.signerVk pk) nonce slot (.signer pk)) else none
+  | .programLeg tx key d0 a d1 nonce slot prog circuit owner i o =>
+    if N.runs prog i = some o ∧
+        N.signs owner (wide (chain H (legOf tx key (N.cell o) d0 a d1 (N.cell i) (N.programVk prog circuit owner) inst nonce slot))) = true then
+      some (.leg tx key (N.cell o) d0 a d1 (N.cell i) (N.programVk prog circuit owner) nonce slot (.program prog circuit owner i o)) else none
+  | .consent p key next nonce =>
+    match N.vkOf p with
+    | some (vk, pk) => if N.signs pk (N.consentTo (chain H (handoverOf key next nonce))) = true then some (.consent vk key next nonce p) else none
+    | none => none
+  | .floor prog circuit owner => some (.floor prog (N.programVk prog circuit owner) (.program prog circuit owner 0 0))
+  | .transaction m slot =>
+    match N.carries m with
+    | some (tx, fee, items) =>
+      if ((items.filterMap EvItem.write?).map (·.1)).Nodup ∧ items.all EvItem.good = true then some (.evidence tx slot fee items (.bytecode (.tx m))) else none
+    | none => none
+
+/-- **What a call shows holds**, for the verifiers that are L1's own sight. -/
+theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Seen M)} (h : c.finds H N inst = some d) :
+    d.ok (H := H) (l1Backend H Q N inst) = true := by
+  classical
+  cases c with
+  | leg tx key com d0 a d1 nonce slot before pk =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, rfl, rfl, rfl, s⟩
+    · cases h
+  | programLeg tx key d0 a d1 nonce slot prog circuit owner i o =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i s; cases h
+      exact decide_eq_true ⟨tx, key, _, d0, a, d1, _, _, nonce, slot, rfl, rfl, rfl, s.1, rfl, rfl, s.2⟩
+    · cases h
+  | consent p key next nonce =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i vk pk e
+      split at h
+      · rename_i s; cases h
+        exact decide_eq_true ⟨vk, pk, e, rfl, by rw [nar_wide]; exact s⟩
+      · cases h
+    · cases h
+  | floor prog circuit owner =>
+    cases h
+    exact decide_eq_true ⟨rfl, rfl⟩
+  | transaction m slot =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i tx fee items e
+      split at h
+      · rename_i g; cases h
+        simp only [Discharge.ok, evidenceOk, l1Backend, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨g, tx, fee, items, slot, e, rfl⟩
+      · cases h
+    · cases h
+
+/-- The statements the calls show, in order; `none` when one is refused. -/
+def found (H : Comp) (N : Native M) (inst : Dg) : List (Call M) → Option (List (Discharge (Seen M)))
+  | [] => some []
+  | c :: cs => do return (← c.finds H N inst) :: (← found H N inst cs)
+
+/-- The digest in the account of claims after the calls (`claim_run::Head::claims`), begun at `x`. -/
+def established (H : Comp) (N : Native M) (inst : Dg) (x : Dg) : List (Call M) → Option Dg
+  | [] => some x
+  | c :: cs => do established H N inst (H x ((← c.finds H N inst).claim H inst)) cs
+
+/-- **The account's digest is the chain of what was found**, one link a call. -/
+theorem established_eq {N : Native M} {inst : Dg} : ∀ {cs : List (Call M)} {x y : Dg}, established H N inst x cs = some y →
+    ∃ ds, found H N inst cs = some ds ∧ ds.length = cs.length ∧ y = chainFrom H x (ds.map (Discharge.claim H inst))
+  | [], x, y, h => ⟨[], rfl, rfl, (Option.some.inj h).symm⟩
+  | c :: cs, x, y, h => by
+    simp only [established, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨d, e, h⟩ := h
+    obtain ⟨ds, e', len, q⟩ := established_eq h
+    exact ⟨d :: ds, by simp [found, e, e'], by simp [len], q⟩
+
+theorem found_ok {N : Native M} {inst : Dg} : ∀ {cs : List (Call M)} {ds : List (Discharge (Seen M))}, found H N inst cs = some ds →
+    ds.all (Discharge.ok (H := H) (l1Backend H Q N inst)) = true
+  | [], ds, h => by cases h; rfl
+  | c :: cs, ds, h => by
+    simp only [found, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
+    obtain ⟨d, e, ds', e', rfl⟩ := h
+    simp only [List.all_cons, Bool.and_eq_true]
+    exact ⟨Call.finds_ok e, found_ok e'⟩
+
+/-- L1 hashed the blocks of what the calls show. -/
+def Hashing (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) (cs : List (Call M)) : Prop :=
+  ∀ ds, found H N inst cs = some ds → (∀ d ∈ ds, d.Hashed H Q inst) ∧ ChainIn H Q Dg.zero (ds.map (Discharge.claim H inst))
+
+/-- What L1 has when it is asked to settle: who signed the header, the outputs of the proof it checked, and the account of claims beside
+it. It settles when a quorum signed, and the proof leaves no claim or those the account established. -/
+def settlesOnL1 (quorum : Nat) (signers : List Nat) (claims : Dg) (account : Option Dg) : Prop :=
+  quorum ≤ signers.length ∧ (claims = Dg.zero ∨ account = some claims)
+
+/-- **A batch L1 settles is the kernel's.** L1 checked a proof of the step book whose outputs name the claims `claims`, the deposits `ds`
+and the exits `es`; it carried out the calls `cs`; and it settled. Then some `n` actions of the kernel take the vault's state to the one
+under `post`, and what each action rests on is what L1 saw. Nothing is assumed of the signers. -/
+theorem l1_claims_chain_settles {cfg : Config} (bc : BookCfg H Q cfg) (N : Native M) {pre inst post claims : Dg} {x : Left} (h : BookStep H Q pre inst post x)
+    (hin : zeroAc.In H Q x) {n : Word} {ds es : List (Dg × Word)} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (outs : (zeroAc.after H x).words = n :: (claims.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
+    {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat} (settled : settlesOnL1 quorum signers claims (established H N inst Dg.zero cs))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits cfg s.inbox ds) :
+    Broken H Q ∨ ∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧
+      RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat) := by
+  haveI : Nonempty (Seen M) := ⟨.oneTime [] []⟩
+  rcases settled.2 with rfl | a
+  · exact settles bc (l1Backend_sigs N inst) h hin hd he outs g w ri e nd
+  · obtain ⟨bundle, f, _, rfl⟩ := established_eq a
+    exact (settles_with_claims bc (l1Backend_sigs N inst) h hin (found_ok f) (hq _ f).1 (hq _ f).2 hd he outs g w ri e nd).imp id (·.2)
+
+/-- **A corrupt committee settles no claim L1 did not establish.** Let the whole committee sign. If a batch's proof leaves a claim whose
+statement does not hold for L1's own sight, L1 does not settle it, whatever calls are made: or two different blocks it hashed collide. -/
+theorem corrupt_committee_cannot_settle_unverified_claim (N : Native M) {inst claims y : Dg} {x : Left} (hc : ChainIn H Q Dg.zero x.claims)
+    (outs : claims = chain H x.claims) (m : y ∈ x.claims) (no : ¬ Held H Q (l1Backend H Q N inst) inst y) {cs : List (Call M)}
+    (hq : Hashing H Q N inst cs) (quorum : Nat) (signers : List Nat) :
+    Broken H Q ∨ ¬ settlesOnL1 quorum signers claims (established H N inst Dg.zero cs) := by
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  refine .inr fun st => ?_
+  rcases st.2 with z | a
+  · refine absurd (outs.symm.trans z) (chain_ne_zero nb hc ?_)
+    rintro q; rw [q] at m; cases m
+  · obtain ⟨bundle, f, _, q⟩ := established_eq a
+    have e : x.claims = bundle.map (Discharge.claim H inst) := chain_eq nb hc (hq _ f).2 (outs.symm.trans q)
+    rw [e] at m
+    obtain ⟨d, hd, rfl⟩ := List.mem_map.1 m
+    exact no (Discharge.held (List.all_eq_true.1 (found_ok f) d hd) ((hq _ f).1 d hd))
+
+/-- **A theft the whole committee signs.** A batch claims that the transaction `tx` of the message `m` did `lie`. L1 carries `m` out and
+finds it did something else. The claim is then not the one established, so with every member's signature, and with `m` shown, L1
+refuses the batch. -/
+#tooth tooth_committee_signs_a_false_write : ∀ (N : Native M) {inst tx : Dg} {fee slot : Word} {did lie : List EvItem} {m : M},
+    N.carries m = some (tx, fee, did) → lie ≠ did → (∀ i ∈ lie, i.In H Q tx) → (∀ i ∈ did, i.In H Q tx) →
+    ChainIn H Q Dg.zero (evBlocks H tx slot fee lie) → ChainIn H Q Dg.zero (evBlocks H tx slot fee did) →
+    Q Dg.zero (chain H (evBlocks H tx slot fee lie)) → Q Dg.zero (chain H (evBlocks H tx slot fee did)) → ∀ (n : Nat),
+    Broken H Q ∨ ¬ settlesOnL1 n (List.range n) (chain H [chain H (evBlocks H tx slot fee lie)])
+      (established H N inst Dg.zero [.transaction m slot]) := by
+  intro N inst tx fee slot did lie m c ne hl hd ql qd al ad n
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  refine .inr fun st => ?_
+  rcases st.2 with z | a
+  · exact chain_ne_zero (l := [_]) nb ⟨al, trivial⟩ (by simp) z
+  · simp only [established, Call.finds, c, Option.bind_eq_bind] at a
+    split at a
+    · have a := Option.some.inj a
+      have e := chain_eq (l := [chain H (evBlocks H tx slot fee did)]) (m := [chain H (evBlocks H tx slot fee lie)]) nb ⟨ad, trivial⟩ ⟨al, trivial⟩ a
+      have e := chain_eq nb qd ql (List.cons.inj e).1
+      simp only [evBlocks, List.cons.injEq, true_and] at e
+      exact ne (items_inj nb hl hd (List.append_inj' e rfl).1.symm)
+    · cases a
+
+/-- **No signatures stand for a claim**: a proof that leaves one, beside no account of claims, is refused with the whole committee's. -/
+#tooth tooth_a_quorum_is_no_evidence : ∀ {claims : Dg}, claims ≠ Dg.zero → ∀ n : Nat, ¬ settlesOnL1 n (List.range n) claims none :=
+  fun ne _ st => st.2.elim ne (fun h => by cases h)
+
+/-- And a batch with no claims asks for no account. -/
+theorem a_quorum_and_no_claims (n : Nat) : settlesOnL1 n (List.range n) Dg.zero none := ⟨by simp, .inl rfl⟩
+
+#assert_std_axioms l1Backend_sigs Call.finds_ok established_eq found_ok l1_claims_chain_settles corrupt_committee_cannot_settle_unverified_claim
+  tooth_committee_signs_a_false_write tooth_a_quorum_is_no_evidence a_quorum_and_no_claims
+
+end PanZk.Zkvm.SolanaSquared.Book

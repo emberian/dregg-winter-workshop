@@ -616,6 +616,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_fold/opening.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_fold/opening.txplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_fold/solana_squared_fold.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/claims-192/verifier.vops
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/claims/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/huge-192/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/huge/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/large-192/verifier.vops

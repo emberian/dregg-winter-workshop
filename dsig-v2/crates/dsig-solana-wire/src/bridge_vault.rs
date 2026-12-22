@@ -22,8 +22,15 @@
 //! * Or it may name a step ledger and the keys of its proofs ([`crate::semvm::settle::name`]). A batch then
 //!   settles with a proof this program has checked under one of them. A run costs L1 work for every action;
 //!   a check costs nearly the same for three actions and for twenty.
+//! * What such a proof leaves to be checked, this program establishes itself ([`crate::claim_run`]), or the batch does not settle:
+//!   the quorum's word is not taken for it.
 //!
 //! A vault that names neither trusts a quorum to have verified the batch.
+//!
+//! * A vault of a step ledger ends when its committee is gone ([`WIND_OUT`]): once no batch has settled for the lease and
+//!   [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The deposits no batch took
+//!   go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave with a path to
+//!   it under the settled state ([`ESCAPE`], [`crate::wind_out`]).
 
 use crate::keccak::{Digest, Keccak256Oracle};
 
@@ -52,6 +59,26 @@ pub const CHECK_CLOSE: u8 = 48;
 pub const CHECK_FLOWS: u8 = 49;
 pub const CHECK_SETTLE: u8 = 50;
 
+/// The claims of a batch, established by this program ([`crate::claim_run`]): an account for them made, a transaction and its accounts
+/// written into it, a leg, a consent or a floor shown, a transaction begun and carried on, the account closed, and a program
+/// hashed so that ledgers may name it.
+pub const CLAIMS_OPEN: u8 = 51;
+pub const CLAIMS_WRITE: u8 = 52;
+pub const CLAIMS_LEG: u8 = 53;
+pub const CLAIMS_CONSENT: u8 = 54;
+pub const CLAIMS_FLOOR: u8 = 55;
+pub const CLAIMS_BEGIN: u8 = 56;
+pub const CLAIMS_GO: u8 = 57;
+pub const CLAIMS_CLOSE: u8 = 58;
+pub const CLAIMS_PROGRAM: u8 = 59;
+
+/// The end of a vault whose committee is gone.
+pub const WIND_OUT: u8 = 60;
+pub const RECLAIM: u8 = 61;
+pub const ESCAPE: u8 = 62;
+/// Begin to read the one-time signature of the holder of an account on where its lamports go.
+pub const ESCAPE_CONSENT: u8 = 63;
+
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
 
@@ -61,6 +88,10 @@ pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
 /// An operator convicted of equivocation, at `[CONVICTED_SEED, vault, operator]`. It takes no seat again,
 /// so its two promises, which stay valid for good, cost one bond.
 pub const CONVICTED_SEED: &[u8; 8] = b"SSQCONVD";
+/// The places of the ledger whose accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
+pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
+pub const ESCAPE_BITS: u32 = 11;
+pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;
 
 // The vault account. Integers are little-endian.
 pub const V_AUTHORITY: usize = 8;
@@ -99,9 +130,18 @@ pub const V_BONDED: usize = V_MIN_BOND + 8;
 pub const V_UNBONDING: usize = V_BONDED + 8;
 pub const V_UNBOND_WINDOW: usize = V_UNBONDING + 8;
 pub const V_RELEASE_SLOT: usize = V_UNBOND_WINDOW + 8;
+/// Slots past the lease without a settled batch after which the vault may be frozen; zero for a vault of no step ledger, whose state
+/// L1 cannot open.
+pub const V_WIND_SLOTS: usize = V_RELEASE_SLOT + 8;
+/// The slot of the last settled batch, or of the opening. Taking the seat does not move it.
+pub const V_SETTLED: usize = V_WIND_SLOTS + 8;
+pub const V_FROZEN: usize = V_SETTLED + 8;
+/// Paid back of the deposits no batch took, and paid to accounts of the last state.
+pub const V_RECLAIMED: usize = V_FROZEN + 1;
+pub const V_ESCAPED: usize = V_RECLAIMED + 8;
 /// The step ledger's name as its signatures have it (Lean `Cx.inst`), whose batches this program runs before
 /// they settle; or the name of that and the keys of its proofs. Zero: neither.
-pub const V_EXECUTION: usize = V_RELEASE_SLOT + 8;
+pub const V_EXECUTION: usize = V_ESCAPED + 8;
 pub const VAULT_LEN: usize = V_EXECUTION + 32;
 
 // A deposit's record, at `[DEPOSIT_SEED, vault, index]`.
@@ -111,7 +151,9 @@ pub const D_TO: usize = 24;
 /// The chain and the sum with this deposit.
 pub const D_CHAIN: usize = D_TO + 50;
 pub const D_SUM: usize = D_CHAIN + 32;
-pub const DEPOSIT_LEN: usize = D_SUM + 8;
+/// Who gets it back from a frozen vault: whom the depositor named, or the address it was for.
+pub const D_BACK: usize = D_SUM + 8;
+pub const DEPOSIT_LEN: usize = D_BACK + 32;
 
 // A settled batch, at `[BATCH_SEED, vault, seq]`.
 pub const B_DIGEST: usize = 8;
@@ -127,8 +169,11 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, the step ledger's name.
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 24 + 32;
+/// unbonding window, least bond, slots to the wind-out, the step ledger's name.
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32;
+/// The most slots a vault of a step ledger may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
+/// that never ends.
+pub const MAX_WIND_SLOTS: u64 = 1 << 26;
 
 fn put<const N: usize>(out: &mut [u8], at: &mut usize, bytes: [u8; N]) {
     out[*at..*at + N].copy_from_slice(&bytes);
@@ -363,6 +408,11 @@ pub fn lapsed(deadline: Option<u64>, settled_at: Option<u64>, now: u64) -> bool 
 /// there is no lease.
 pub fn may_prove(holder: Option<&[u8; 32]>, prover: &[u8; 32], lapsed: bool) -> bool {
     lapsed || holder.is_none_or(|h| h == prover)
+}
+
+/// Whether a vault whose last batch settled in slot `settled` may be frozen at `now` (Lean `Vault.windOut`).
+pub fn abandoned(settled: u64, lease: u64, wind: u64, now: u64) -> bool {
+    wind != 0 && now > settled.saturating_add(lease).saturating_add(wind)
 }
 
 /// What a slash of `s` burns and pays (Lean `burnOf`, `bountyOf`).

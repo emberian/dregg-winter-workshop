@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
 //! certificate, and on this program's own run of them or its check of their proof where the vault names a
-//! step ledger, exits, and the operator's `$DREGG` bond. Layouts and signed bytes are [`crate::bridge_vault`]'s.
+//! step ledger, exits, the operator's `$DREGG` bond, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use super::{BAD, STATE, create_pda_funded, credit, rd_u64, wipe_close_and_refund};
-use crate::{bridge_vault::*, keccak::{Digest, SolKeccak256 as H}, ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run}};
+use crate::{
+    bridge_vault::*,
+    claim_run::Reader,
+    keccak::{Digest, SolKeccak256 as H},
+    ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run},
+    wind_out::{self, Escape},
+};
 use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer, invoke_signed},
@@ -32,6 +38,11 @@ fn wr_u64(b: &mut [u8], at: usize, v: u64) {
 
 fn digest_at(b: &[u8], at: usize) -> Digest {
     b[at..at + 32].try_into().expect("32 bytes")
+}
+
+/// The vault's bytes, unless it is frozen.
+fn live(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+    vault_of(id, vault).and_then(|v| if v[V_FROZEN] == 0 { Ok(v) } else { Err(STATE) })
 }
 
 /// The vault's bytes, of an account this program made.
@@ -63,7 +74,7 @@ fn signs_with_vault(v: &[u8; VAULT_LEN], call: impl FnOnce(&[Signer]) -> Program
 
 /// The signatures of the transaction's Ed25519 instruction at `index`: each signer and message, all
 /// carried in that instruction. The transaction fails unless the precompile accepted every one.
-fn signatures(sysvar: &AccountView, index: u8, mut each: impl FnMut(&Digest, &[u8]) -> ProgramResult) -> ProgramResult {
+pub(super) fn signatures(sysvar: &AccountView, index: u8, mut each: impl FnMut(&Digest, &[u8]) -> ProgramResult) -> ProgramResult {
     let all = Instructions::try_from(sysvar)?;
     let ix = all.load_instruction_at(index as usize)?;
     if ix.get_program_id() != &ED25519 {
@@ -114,8 +125,13 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (state, rest) = rest.split_at(50);
     let (body, rest) = rest.split_at(HANDOFF_BODY);
     let c = Handoff::from_body(*vault.address().as_array(), body.try_into().expect("a committee"));
-    let (lease, window, least) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16));
+    let (lease, window, least, wind) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16), rd_u64(rest, 24));
     if !c.numbers_sound() || c.committee_size as usize > MAX_MEMBERS || c.epoch != 0 || lease == 0 || least == 0 {
+        return Err(BAD);
+    }
+    // A vault of a step ledger ends some day without its committee; another's state is not one this program opens.
+    let ends = wind != 0 && lease.checked_add(wind).is_some_and(|n| n <= MAX_WIND_SLOTS);
+    if (rest[32..] == [0; 32]) != (wind == 0) || (wind != 0 && !ends) {
         return Err(BAD);
     }
     // The bond's account: of the mint, the vault's alone.
@@ -147,19 +163,23 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_LEASE_SLOTS, lease);
     wr_u64(&mut v, V_UNBOND_WINDOW, window);
     wr_u64(&mut v, V_MIN_BOND, least);
-    v[V_EXECUTION..].copy_from_slice(&rest[24..]);
+    wr_u64(&mut v, V_WIND_SLOTS, wind);
+    wr_u64(&mut v, V_SETTLED, Clock::get()?.slot);
+    v[V_EXECUTION..].copy_from_slice(&rest[32..]);
     Ok(())
 }
 
-/// Data: amount, the engine's account. Accounts: payer (signer), vault, record, system program. A step ledger's
+/// Data: amount, the engine's account, and the address that gets it back should the vault be frozen before a batch takes it: without
+/// one, the address the deposit is for. An account of a key has no holder at its address here. Accounts: payer (signer), vault, record, system program. A step ledger's
 /// addresses are 32 bytes: a deposit to a longer one could never be taken in, and the ones behind it would wait.
 #[inline(never)]
 fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, record, system] = a else { return Err(BAD) };
-    if data.len() != 58 || system.address() != &pinocchio_system::ID {
+    if !matches!(data.len(), 58 | 90) || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
-    let v = vault_of(id, vault)?;
+    let (data, back) = data.split_at(58);
+    let v = live(id, vault)?;
     let (amount, to): (u64, &Digest50) = (rd_u64(data, 0), data[8..].try_into().expect("50 bytes"));
     if amount == 0 || (v[V_EXECUTION..] != [0; 32] && to[32..] != [0; 18]) {
         return Err(BAD);
@@ -177,6 +197,7 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         r[D_AMOUNT..D_CHAIN].copy_from_slice(data);
         r[D_CHAIN..D_SUM].copy_from_slice(&chain);
         wr_u64(&mut r, D_SUM, sum);
+        r[D_BACK..].copy_from_slice(if back.is_empty() { &to[..32] } else { back });
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
@@ -298,7 +319,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let (head, rest) = data.split_at(HEADER_BYTES);
     let h = Header::from_bytes(head.try_into().expect("a header"));
-    let v = vault_of(id, vault)?;
+    let v = live(id, vault)?;
     let c = committee(vault, &v);
     let (seq, taken) = (rd_u64(&v, V_SEQ), rd_u64(&v, V_INBOX));
     if &h.instance != vault.address().as_array()
@@ -365,6 +386,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     v[V_LATE] |= u8::from(late);
     let lease = rd_u64(&v, V_LEASE_SLOTS);
     wr_u64(&mut v, V_DEADLINE, now.saturating_add(lease));
+    wr_u64(&mut v, V_SETTLED, now);
     Ok(())
 }
 
@@ -411,7 +433,7 @@ fn hand_off(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let (body, rest) = data.split_at(HANDOFF_BODY);
-    let v = vault_of(id, vault)?;
+    let v = live(id, vault)?;
     let c = committee(vault, &v);
     let next = Handoff::from_body(c.instance, body.try_into().expect("a committee"));
     if !c.followed_by(&H, &next, &digest_at(&v, V_LAST_BATCH)) || next.committee_size as usize > MAX_MEMBERS {
@@ -444,7 +466,7 @@ fn token(tag: u8, debited: &AccountView, other: &AccountView, authority: &Accoun
 #[inline(never)]
 fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [operator, vault, from, bond, _token, convicted] = a else { return Err(BAD) };
-    let v = vault_of(id, vault)?;
+    let v = live(id, vault)?;
     if data.len() != 8 || !operator.is_signer() || bond.address().as_ref() != &v[V_BOND_ACCOUNT..V_COMMITTEE] {
         return Err(BAD);
     }
@@ -575,6 +597,140 @@ fn slash(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramRes
     clear_seat(vault)
 }
 
+// --- The end of a vault ---
+
+/// Freeze a vault no batch of which settled in time. Accounts: vault.
+#[inline(never)]
+fn wind_out(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [vault] = a else { return Err(BAD) };
+    let v = live(id, vault)?;
+    if !abandoned(rd_u64(&v, V_SETTLED), rd_u64(&v, V_LEASE_SLOTS), rd_u64(&v, V_WIND_SLOTS), Clock::get()?.slot) {
+        return Err(STATE);
+    }
+    vault.try_borrow_mut()?[V_FROZEN] = 1;
+    Ok(())
+}
+
+fn frozen(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN], ProgramError> {
+    vault_of(id, vault).and_then(|v| if v[V_FROZEN] == 1 { Ok(v) } else { Err(STATE) })
+}
+
+/// Pay `amount` more of the `most` lamports the vault has for what the counter at `at` counts.
+fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
+    let paid = rd_u64(v, at).checked_add(amount).ok_or(OVERFLOW)?;
+    if paid > most {
+        return Err(ProgramError::InsufficientFunds);
+    }
+    wr_u64(&mut vault.try_borrow_mut()?, at, paid);
+    vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
+    credit(to, amount)
+}
+
+/// Give a deposit no batch took back, with its record's rent; the record goes, and a frozen vault makes no other. Accounts: vault, the
+/// record, whom the record names.
+#[inline(never)]
+fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [vault, record, to] = a else { return Err(BAD) };
+    let v = frozen(id, vault)?;
+    let amount = {
+        if !record.owned_by(id) {
+            return Err(STATE);
+        }
+        let r = record.try_borrow()?;
+        if r.len() != DEPOSIT_LEN || &r[..8] != DEPOSIT_SEED {
+            return Err(STATE);
+        }
+        // The record is this vault's: its address says so.
+        let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &r[D_INDEX..D_AMOUNT]], id).0;
+        if record.address() != &own || rd_u64(&r, D_INDEX) < rd_u64(&v, V_INBOX) || to.address().as_ref() != &r[D_BACK..] {
+            return Err(STATE);
+        }
+        rd_u64(&r, D_AMOUNT)
+    };
+    if to.address() == vault.address() {
+        return Err(BAD);
+    }
+    let most = rd_u64(&v, V_DEPOSITED).checked_sub(rd_u64(&v, V_TAKEN)).ok_or(OVERFLOW)?;
+    pay(vault, to, &v, V_RECLAIMED, amount, most)?;
+    wipe_close_and_refund(record, to)
+}
+
+/// Begin to read a one-time signature ([`wind_out::consent`]). Data: salt; the account's key in the ledger, its verifier key, and where
+/// its lamports go. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
+#[inline(never)]
+fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, run, system] = a else { return Err(BAD) };
+    if data.len() != 8 + 3 * 32 || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    frozen(id, vault)?;
+    let vault = vault.address().as_array();
+    let m = wind_out::consent(vault, &words(&data[8..]), &digest_at(data, 72));
+    let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
+    create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
+    save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..])))
+}
+
+/// Pay an account of the last settled state its lamports, once. Data: [`Escape::read`]'s; for an Ed25519 key the index of the
+/// signature's instruction, and for a program's owner the digests of the program and the circuit. Accounts: payer (signer), vault, the
+/// record of the places paid, the recipient, system program; and the run that read a one-time signature, or the instructions sysvar.
+#[inline(never)]
+fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, paid, to, system, shown @ ..] = a else { return Err(BAD) };
+    if system.address() != &pinocchio_system::ID || to.address() == vault.address() || to.address() == paid.address() {
+        return Err(BAD);
+    }
+    let v = frozen(id, vault)?;
+    let mut r = Reader(data);
+    let e = Escape::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(|e| ProgramError::Custom(e as u32))?;
+    let may = match (e.by, shown, r.0) {
+        (wind_out::SELF, [], []) => to.address().as_array() == crate::claim_run::bytes(&e.key),
+        (wind_out::ONE_TIME, [run], []) => {
+            let m = wind_out::consent(vault.address().as_array(), &e.key, to.address().as_array());
+            run_of(id, run)?.consents(vault.address().as_array(), &m, &e.vk)
+        }
+        (wind_out::SIGNER | wind_out::OWNER, [sysvar], [index, of @ ..]) => {
+            let of = match (e.by, of.len()) {
+                (wind_out::SIGNER, 0) => None,
+                (wind_out::OWNER, 100) => Some(of.split_at(50)),
+                _ => return Err(BAD),
+            };
+            let m = ledger_run::wide(&wind_out::consent(vault.address().as_array(), &e.key, to.address().as_array()));
+            let mut ok = false;
+            signatures(sysvar, *index, |k, said| {
+                ok |= said == m && wind_out::holder_vk(k, of) == e.vk;
+                Ok(())
+            })?;
+            ok
+        }
+        _ => return Err(BAD),
+    };
+    if !may {
+        return Err(DENIED);
+    }
+    let chunk = (e.place >> ESCAPE_BITS).to_le_bytes();
+    let seeds: [&[u8]; 3] = [ESCAPE_SEED, vault.address().as_ref(), &chunk];
+    if paid.owned_by(id) {
+        if paid.address() != &Address::find_program_address(&seeds, id).0 {
+            return Err(STATE);
+        }
+    } else {
+        create_pda_funded(id, payer, paid, &seeds, ESCAPE_LEN, ESCAPE_LEN)?;
+        paid.try_borrow_mut()?[..8].copy_from_slice(ESCAPE_SEED);
+    }
+    {
+        let mut b = paid.try_borrow_mut()?;
+        let i = (e.place & ((1 << ESCAPE_BITS) - 1)) as usize;
+        if b[8 + i / 8] >> (i % 8) & 1 == 1 {
+            return Err(STATE);
+        }
+        b[8 + i / 8] |= 1 << (i % 8);
+    }
+    // The state's accounts are paid out of what batches took in and did not pay: never out of an exit or a deposit no batch took.
+    let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
+    pay(vault, to, &v, V_ESCAPED, e.lamports, most)
+}
+
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
         OPEN => open(id, a, data),
@@ -589,6 +745,10 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         RUN_OPEN => run_open(id, a, data),
         RUN_ITEMS => run_items(id, a, data),
         RUN_CLOSE if data.is_empty() => run_close(id, a),
+        WIND_OUT if data.is_empty() => wind_out(id, a),
+        RECLAIM if data.is_empty() => reclaim(id, a),
+        ESCAPE => escape(id, a, data),
+        ESCAPE_CONSENT => escape_consent(id, a, data),
         _ => Err(BAD),
     }
 }

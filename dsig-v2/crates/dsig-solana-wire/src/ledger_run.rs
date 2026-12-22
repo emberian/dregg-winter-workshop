@@ -57,7 +57,8 @@ pub fn owed(exits: &[(Dg, u64)]) -> Dg {
     exits.iter().rfold(ZERO, |rest, (to, n)| owe(to, *n, &rest))
 }
 
-fn owe(to: &Dg, n: u64, rest: &Dg) -> Dg {
+/// What is owed when `n` goes to `to` and `rest` is owed after it.
+pub fn owe(to: &Dg, n: u64, rest: &Dg) -> Dg {
     compress(to, &compress(&[8, n, 0, 0], rest))
 }
 
@@ -197,7 +198,7 @@ pub struct Counters {
     moved: u64,
     asset: u64,
     moved_asset: u64,
-    /// `0` between transactions, `1` in one, `2` once it has a leg.
+    /// `0` between transactions, `1` in one, `2` once it has a leg; [`CONSENT`]: no batch's run, but a signature alone.
     op: u64,
     sig_nonce: u64,
     /// Pairs still to be read, and one for the path; `0`: no signature is under way.
@@ -207,6 +208,11 @@ pub struct Counters {
     pub exits: u64,
     pub exits_total: u64,
 }
+
+/// The one-time key of an account that signs where its lamports go when its ledger ends ([`crate::wind_out`]): the last, which no
+/// leg but the account's very last uses.
+pub const LAST_KEY: u64 = (1 << KEY_DEPTH) - 1;
+const CONSENT: u64 = 3;
 
 const COUNTER_WORDS: usize = size_of::<Counters>() / 8;
 
@@ -254,6 +260,18 @@ impl Run {
         Run { payer, vault, c, inbox_chain, frontier: [[0; 32]; EXIT_DEPTH + 1] }
     }
 
+    /// Begin to read a signature of `m` by the last one-time key of `vk`: [`PAIRS`] and a [`KEY_PATH`], and nothing else.
+    pub fn consent(payer: Digest, vault: Digest, m: Dg, vk: Dg) -> Self {
+        let c = Counters { op: CONSENT, tx: m, sig_m: m, sig_vk: vk, sig_nonce: LAST_KEY, sig_left: 257, ..Counters::default() };
+        Run { payer, vault, c, inbox_chain: [0; 32], frontier: [[0; 32]; EXIT_DEPTH + 1] }
+    }
+
+    /// Whether the holder of `vk` signed `m` for `vault`.
+    pub fn consents(&self, vault: &Digest, m: &Dg, vk: &Dg) -> bool {
+        let c = &self.c;
+        c.op == CONSENT && c.sig_left == 0 && self.vault == *vault && c.tx == *m && c.sig_vk == *vk
+    }
+
     pub fn write(&self, out: &mut [u8; RUN_LEN]) {
         out[..8].copy_from_slice(RUN_SEED);
         out[8..40].copy_from_slice(&self.payer);
@@ -293,6 +311,9 @@ impl Run {
 
     /// One item, by the rule of its region (Lean `Step`).
     fn item(&mut self, h: &impl Keccak256Oracle, tag: u8, b: &mut Reader<'_>) -> Result<(), Refused> {
+        if self.c.op == CONSENT && !matches!(tag, PAIRS | KEY_PATH) {
+            return Err(Refused::Order);
+        }
         // A signature is read whole before anything else happens.
         match (self.c.sig_left, tag) {
             (0, PAIRS | KEY_PATH) => return Err(Refused::Order),

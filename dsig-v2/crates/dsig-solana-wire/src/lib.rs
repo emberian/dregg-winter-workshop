@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod bridge_vault;
+pub mod claim_run;
 pub mod field;
 pub mod keccak;
 pub mod lattice;
@@ -26,6 +27,8 @@ pub mod slbc;
 pub mod transcript;
 pub mod wire;
 pub mod wprg;
+
+pub mod wind_out;
 
 pub mod row_order;
 pub mod row_service;

@@ -24,7 +24,8 @@
 //!   entries of one id, so no two mints share an asset (Lean `one_mint_an_asset`).
 //!
 //! * [`fold`] makes one proof of two consecutive batches.
-//! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch. A short batch is cheaper run there
+//! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch, and [`l1_claims`] what L1 establishes the batch's
+//!   claims from. A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
@@ -32,6 +33,7 @@
 pub mod claims;
 pub mod fold;
 pub mod l1;
+pub mod l1_claims;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -367,6 +369,15 @@ impl Ledger {
     pub fn l1_opening(&self) -> Vec<u8> {
         let words = [self.acc.root(), self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
         words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// The data with which the account at `k` leaves a frozen vault ([`dsig_solana_wire::wind_out::Escape::read`]), its recipient
+    /// known by `by`.
+    pub fn escape(&self, k: &Root, by: u8) -> Option<Vec<u8>> {
+        let rec = record(k, self.accounts.get(k)?)?;
+        let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
+        let words = [&state[..], &rec, &self.acc.siblings(place(k))].concat();
+        Some([by].into_iter().chain(words.as_flattened().iter().flat_map(|w| w.to_le_bytes())).collect())
     }
 
     /// The root as the engine's commitment.

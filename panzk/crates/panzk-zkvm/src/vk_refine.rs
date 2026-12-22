@@ -434,12 +434,17 @@ impl CanonProg {
         self.run(input).map(|r| r.steps)
     }
 
-    /// A digest of the program term, independent of the constants' ids.
-    pub fn digest(&self) -> Digest50 {
+    /// The program term as a prefix code, independent of the constants' ids.
+    pub fn code(&self) -> Vec<u8> {
         let mut b = Vec::new();
         self.body.bytes(&mut b);
         self.out.bytes(&mut b);
-        digest50(b"panzk.vk-refine.program", &[&b])
+        b
+    }
+
+    /// The digest of [`Self::code`].
+    pub fn digest(&self) -> Digest50 {
+        digest50(b"panzk.vk-refine.program", &[&self.code()])
     }
 }
 

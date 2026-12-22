@@ -139,13 +139,14 @@ fn pieces<E: SemField>(opening: Opening1) {
         let sizes: &[u64] = match name {
             "small" => &[0, 1],
             "large" | "open" => &[1, 10],
+            "claims" => &[1, 3],
             _ => &[42],
         };
         let mut key = None;
         for (i, n) in sizes.iter().enumerate() {
             let t = std::time::Instant::now();
             // In the room for every item, once with each and once with none of the others.
-            let b = batch_of(*n, name == "open" && i == 0);
+            let b = batch_of(*n, matches!(name, "open" | "claims") && i == 0);
             let acts = b.acts;
             let (p, _) = b.prove_l1_in::<E>(opening, &counts, [i as u8; 32]).unwrap();
             let proved = t.elapsed();

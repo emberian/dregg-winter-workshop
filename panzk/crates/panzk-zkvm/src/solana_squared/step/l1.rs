@@ -15,7 +15,8 @@ use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
 
 use super::fold::shape_files_of;
 use crate::transparent_child::TransparentChild;
-use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, step_book, tx_of};
+use super::super::Account;
+use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, mint_entry, step_book, tx_of};
 use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemField, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
 /// The opening of a proof for L1: its target, and its shape.
@@ -52,24 +53,35 @@ pub struct Room {
     /// No more than one when nothing is registered.
     pub creates: usize,
     pub transactions: usize,
-    /// Of all transactions together, each of which has one or more.
+    /// Of all transactions together, each of which has one or more. A leg that leaves a claim takes the room of one that is signed.
     pub legs: usize,
     pub exits: usize,
+    /// Solana accounts written, and how many of them may be mints.
+    pub writes: usize,
+    pub mints: usize,
+    /// Of `creates`, accounts with a floor; and changes of key, of those at most.
+    pub floors: usize,
+    pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
 ///
 /// Each kind of item a room has costs every check in it, so these three have none that makes or registers an account. `open` is
 /// `large` with every kind of item L1 takes: a vault names its key beside the others', and then no deposit, wherever it goes, is
-/// one that its proofs cannot take in.
-pub const ROOMS: [(&str, Room); 4] = [
+/// one that its proofs cannot take in. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
+/// does not read, floors and changes of key. L1 settles a batch of it with an account of the claims ([`super::l1_claims`]).
+pub const ROOMS: [(&str, Room); 5] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16 }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("claims", Room {
+        ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        floors: 2, upgrades: 2,
+    }),
 ];
 
 /// Where a room's shape and its programs for proofs over `E` are, under `artifacts/sem_vm/solana_squared_l1`: the room's name for
@@ -85,7 +97,9 @@ impl Room {
         // One transaction has the legs the others leave, each of its own account.
         let most = (self.legs + 1).checked_sub(self.transactions).filter(|n| *n > 0).ok_or(StepError::Shape("a transaction without a leg"))?;
         let who = |i: usize| -> Root { [i as u64 + 1, 0, 0, 0] };
-        let ledger = Ledger::genesis((0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).collect(), &[])?;
+        let mint = |i: usize| -> Root { [1 << 22 | i as u64, 0, 0, 0] };
+        let registry: Vec<Root> = (0..self.mints).map(|i| mint_entry(&mint(i))).collect();
+        let ledger = Ledger::genesis((0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).collect(), &registry)?;
         let mut b = Batch::new([1; 4], &ledger);
         (0..self.ticks).for_each(|_| b.tick());
         (0..self.deposits).try_for_each(|_| b.deposit(who(0), self.exits as u64))?;
@@ -93,12 +107,22 @@ impl Room {
         (0..self.credits).try_for_each(|_| b.deposit([u32::MAX as u64, 0, 0, 0], 1))?;
         (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
-        (0..self.creates as u64).try_for_each(|i| b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], None, ZERO))?;
+        (0..self.creates as u64).try_for_each(|i| {
+            b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO)
+        })?;
+        (0..self.upgrades as u64).try_for_each(|i| b.upgrade([1 << 21 | i, 0, 0, 0], [1 << 20 | i, 1, 0, 0]))?;
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];
             let paid = vec![(who(0), 1); exits];
-            let tx = tx_of(&salt, &paid, (0..n).map(who));
+            // Accounts of nothing, made in the first.
+            let writes: Vec<(Root, Account)> = (0..if t == 0 { self.writes } else { 0 })
+                .map(|i| match i.checked_sub(self.mints) {
+                    None => (mint(i), Account::Mint { lamports: 0, asset: asset_of(&mint(i)), supply: 0, data: [0; 50] }),
+                    Some(i) => ([1 << 23 | i as u64, 0, 0, 0], Account::Svm { lamports: 0, token: None, data: [0; 50] }),
+                })
+                .collect();
+            let tx = tx_of(&salt, &paid, writes.iter().map(|w| w.0).chain((0..n).map(who)));
             let legs = (0..n)
                 .map(|i| {
                     let (key, moves) = (who(i), Moves::lamports(if i == 0 { -(exits as i64) } else { 0 }));
@@ -108,7 +132,7 @@ impl Room {
                     Ok(StepLeg { key, commitment: ZERO, moves, auth })
                 })
                 .collect::<Result<_, StepError>>()?;
-            b.transaction(&Transaction { salt, legs, exits: paid, ..Transaction::default() })?;
+            b.transaction(&Transaction { salt, writes, legs, exits: paid, ..Transaction::default() })?;
         }
         Ok(b)
     }
@@ -147,8 +171,9 @@ pub struct L1Proof<E: SemField = BinExt> {
 }
 
 impl Batch {
-    /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. L1 has nobody to check a claim for it, so a batch that leaves
-    /// one has no such proof.
+    /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. The proof names the claims the
+    /// batch leaves, and L1 settles by it only when it has established them itself: [`super::l1_claims::script`] of [`Batch::claims`]
+    /// says how, or which claim it cannot.
     pub fn prove_l1(self, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
         self.prove_l1_with(Opening1::EVERYDAY, room, entropy)
     }
@@ -160,9 +185,6 @@ impl Batch {
 
     /// [`Self::prove_l1_with`] over the challenge field `E`.
     pub fn prove_l1_in<E: SemField>(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof<E>, Ledger), StepError> {
-        if !self.claims.is_empty() {
-            return Err(StepError::Shape("a batch that leaves claims"));
-        }
         let exec = self.run()?;
         let table = step_book().assemble_with_room(&exec, room)?;
         let options = SemProveOptions::new(opening.policy().over::<E>(), entropy);

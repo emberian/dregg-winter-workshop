@@ -113,6 +113,11 @@ pub(in super::super) fn leg_usage(inst: &Root, vk: &Digest, st: &LegStatement) -
     wide(&claim.digest(inst).expect("a leg has a digest"))
 }
 
+/// What the holder of a leg's key signs, of the leg's claim.
+pub(super) fn leg_usage_of(inst: &Root, leg: &Claim) -> Option<Digest> {
+    leg.digest(inst).map(|d| wide(&d))
+}
+
 /// The salt of a message's transaction.
 pub fn message_salt(message: &[u8]) -> Root {
     short(&tx_digest(message))

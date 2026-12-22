@@ -423,6 +423,9 @@ ssq19-l1-machine	dsig-solana-wire	lib	std	semvm::machine::tests::	light	-	-
 ssq19-l1-machine	dsig-slab	lib	-	ragged_rows_prove_at_192_as_at_320 explicit_wiring_proves_transparently_at_192_as_at_320	light	-	-
 ssq19-l1-machine	panzk-zkvm	test:solana_squared_e2e	-	the_prices_of_a_check	light	-	--nocapture
 ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
+ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims l1_finds_out a_dead_committee	heavy	-	--nocapture
 ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child l1_runs l1_takes	light	-	--nocapture
 vfhe1	dsig-lattice-pcs	lib	-	conf_transfer lnp_lite	light	-	-
 ssq9-mldsa-dovetail	dsig-lattice-pcs	lib	keccak	dovetail	light	-	-

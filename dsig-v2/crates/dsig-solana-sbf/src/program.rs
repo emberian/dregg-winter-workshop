@@ -11,7 +11,7 @@
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
 //! * Fixed-size `1,680 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
 //!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
-//! * The bridge vault of a SolanaSquared instance (`bridge`, opcodes 32 to 41).
+//! * The bridge vault of a SolanaSquared instance (`bridge`, opcodes 32 to 63).
 //! * Rent reclaim: the VK's writer closes it (`OP_CLOSE_VK`), the MMR's authority closes it
 //!   (`OP_CLOSE_MMR`).
 
@@ -222,6 +222,9 @@ mod bridge;
 #[path = "semvm.rs"]
 mod semvm;
 
+#[path = "claims.rs"]
+mod claims;
+
 // These phases cannot be written to or used as a verifying key. Start
 // hashing only after all source and lowered bytes have been checked.
 const VK_HASH_LEFT: u8 = 4;
@@ -263,11 +266,17 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     ) {
         return vault::process(id, accounts, op, data);
     }
-    if (crate::bridge_vault::OPEN..=crate::bridge_vault::RUN_CLOSE).contains(&op) {
+    if matches!(
+        op, crate::bridge_vault::OPEN..=crate::bridge_vault::RUN_CLOSE
+            | crate::bridge_vault::WIND_OUT..=crate::bridge_vault::ESCAPE_CONSENT
+    ) {
         return bridge::process(id, accounts, op, data);
     }
     if (crate::bridge_vault::CHECK_OPEN..=crate::bridge_vault::CHECK_SETTLE).contains(&op) {
         return semvm::process(id, accounts, op, data);
+    }
+    if (crate::bridge_vault::CLAIMS_OPEN..=crate::bridge_vault::CLAIMS_PROGRAM).contains(&op) {
+        return claims::process(id, accounts, op, data);
     }
     match (op, accounts) {
         // OP_INIT_VK: data = [vk_salt: 32 B][total_vk_len: u32]
@@ -388,7 +397,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
 
             // The key of a `SemVm` proof is whatever its digest says: whoever trusts a check has pinned that, and a check
             // under any key writes nothing outside itself (`semvm::machine`).
-            if payload.get(4..12) == Some(&crate::semvm::machine::KEY_MAGIC.to_le_bytes()[..]) {
+            // So is a program a step ledger's transactions run (`claim_run`): its digest is in the ledger's name.
+            if [crate::semvm::machine::KEY_MAGIC, crate::claim_run::PROGRAM_MAGIC].iter().any(|m| payload.get(4..12) == Some(&m.to_le_bytes()[..])) {
                 if payload[..4] != [0xFF; 4] || total_len % 8 != 4 {
                     return Err(bad());
                 }

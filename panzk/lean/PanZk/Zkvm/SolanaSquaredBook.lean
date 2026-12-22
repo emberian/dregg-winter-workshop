@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredBook.Liveness
+import PanZk.Zkvm.SolanaSquaredBook.L1Claims
+import PanZk.Zkvm.SolanaSquaredBook.WindOut
 import PanZk.Zkvm.SolanaSquaredBook.Pays
 
 /-!
@@ -11,5 +12,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 * `Accounts`, `Meaning`, `Refine`, `RefineExec`: a `Run` is `applyAll` of some actions of the kernel.
 * `Sound`: what an accepted proof says, for one batch, with the claims it leaves discharged, and for a recursion over batches.
 * `Liveness`: a deposit is an item of the book wherever it goes, so none holds up the queue.
+* `L1Claims`: the claims L1 establishes itself, on nobody's word, and the batches it settles by them.
+* `WindOut`: the end of a vault whose committee is gone: it pays everybody, once, and locks nothing.
 * `Pays`: whom a batch pays is what its transactions' digests name.
 -/

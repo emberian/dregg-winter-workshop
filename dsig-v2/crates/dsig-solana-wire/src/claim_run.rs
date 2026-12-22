@@ -1,0 +1,1686 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The claims of a step ledger's batch, established by the L1 program itself.
+//!
+//! A batch's proof names by one digest the statements it does not check: the accounts a Solana transaction
+//! wrote, a leg under a key the program does not read, a key's consent to its successor, a key's floor (Lean
+//! `Meaning`). Here nobody states a claim. Each call is given evidence, finds out what the evidence shows, and
+//! chains the digest of *that* statement ([`Head::claims`]); a vault settles a proof with claims only beside a
+//! run of these whose chain is the proof's. A claim left out, changed or without evidence leaves another chain.
+//!
+//! What counts as evidence (Lean `PanZk.Zkvm.SolanaSquared.Book.L1Sees`):
+//!
+//! * **a leg or a consent** under an Ed25519 key: the precompile accepted the holder's signature of the
+//!   statement ([`leg`], [`consent`]);
+//! * **a leg under a program's key**: the owner's signature, and the program's run here from the state before to
+//!   the state after ([`canon`]). Off chain a circuit stands for the program; here the program runs, so no
+//!   circuit has to be trusted, and the key refines its floor when the floor is that program ([`floor`]);
+//! * **a Solana transaction**: its signatures, and its message carried out here ([`Tx`]): the fee, lamports
+//!   moved by the System program and the ledger's bridge, and the deployed bytecode of every other
+//!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
+//!   (de)serialization, which the off-chain prover has.
+//!
+//! What is not known here is refused: another key's leg, a program that invokes another, a syscall the
+//! execution book does not have. Then the batch does not settle; it is never settled on somebody's word.
+
+use dsig_field::keccak::{Sponge, digest50_framed};
+
+use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
+
+pub type Key = [u8; 32];
+type D50 = [u8; 50];
+
+pub const MAGIC: u64 = u64::from_le_bytes(*b"SSQCLM01");
+/// The first word of a sealed program ([`Prog`]).
+pub const PROGRAM_MAGIC: u64 = u64::from_le_bytes(*b"SSQPROG1");
+pub const RECORD_SEED: &[u8; 8] = b"SSQPRGRC";
+
+/// Programs a ledger may have here, Solana accounts a transaction may write, and accounts with a leg in it.
+pub const MAX_PROGRAMS: usize = 4;
+pub const MAX_IMAGES: usize = 16;
+pub const MAX_CALLS: usize = 8;
+/// Accounts an instruction may name.
+const MAX_IX_ACCOUNTS: usize = 32;
+/// Bytes of a book's digest.
+const BOOK: usize = 48;
+/// Bytes kept for a message.
+pub const MESSAGE: usize = 1_280;
+/// The stack and the heap a run may have; an account of claims may keep less, and a run that needs more is refused.
+pub const STACK: usize = 64 * FRAME as usize;
+pub const HEAP: usize = 32 * 1024;
+const FRAME: u64 = 4_096;
+const FRAMES: usize = 64;
+/// Units an instruction of a transaction may use, growth of an account in one, and instructions run in one transaction.
+const UNITS: u64 = 200_000;
+const GROWTH: usize = 10_240;
+const MAX_DATA: usize = 10 << 20;
+const MAX_TRACE: u64 = 64;
+
+const SYSTEM: Key = [0; 32];
+pub const BRIDGE: Key = *b"SolanaSquared bridge program v1.";
+const TOKEN: Key = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140,
+    245, 133, 126, 255, 0, 169,
+];
+const TOKEN_2022: Key = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77, 131, 185, 13, 39, 254, 189,
+    249, 40, 216, 161, 139, 252,
+];
+const COMPUTE_BUDGET: Key = [
+    3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155,
+    58, 64, 0, 0, 0,
+];
+/// The precompiles: a message that pays for one's signatures has a fee this does not know.
+const PRECOMPILES: [Key; 3] = [
+    [3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39, 244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0],
+    [4, 198, 252, 32, 240, 80, 204, 240, 85, 132, 215, 33, 28, 159, 140, 245, 158, 193, 71, 133, 187, 22, 106, 30, 40, 48, 232, 18, 32, 0, 0, 0],
+    [6, 146, 13, 236, 47, 234, 113, 181, 183, 35, 129, 77, 116, 45, 169, 3, 28, 131, 231, 95, 219, 121, 93, 86, 142, 117, 71, 128, 32, 0, 0, 0],
+];
+
+/// Why a claim is not established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Refused {
+    /// The account is not one of claims, or not in the state for the call.
+    State = 300,
+    /// Data cut short, or of no known form.
+    Shape,
+    /// No signature of the statement by the key.
+    Signature,
+    /// Not this ledger's configuration, or a program it does not have.
+    Chain,
+    /// The program of a key does not take the state before to the state after.
+    Program,
+    /// A message, or an instruction, that is not carried out here.
+    Message,
+    /// An account the transaction does not write, or not as it is described.
+    Account,
+    /// Lamports or tokens out of range, or that do not add up.
+    Amount,
+    /// The bytecode faults, runs out of units, or returns an error.
+    Fault,
+    /// The run needs more memory than the account has.
+    Memory,
+    /// The bytecode calls what the execution book does not have.
+    Syscall,
+    /// The runtime does not let the instruction leave an account so.
+    Rule,
+}
+
+type Res<T = ()> = Result<T, Refused>;
+
+// What the account is doing.
+pub const IDLE: u64 = 0;
+/// Reading the accounts as they were, one by one.
+const BEFORE: u64 = 1;
+/// Between two instructions.
+const WALK: u64 = 2;
+/// Inside the bytecode of one.
+const RUN: u64 = 3;
+/// Reading the accounts as they are left.
+const AFTER: u64 = 4;
+
+/// Compute units of the work, over what it costs.
+pub mod price {
+    pub const CALL: u64 = 12_000;
+    /// A block of the sponge.
+    pub const BLOCK: u64 = 6_600;
+    /// One instruction of the bytecode, and a syscall.
+    pub const STEP: u64 = 190;
+    pub const SYSCALL: u64 = 900;
+    pub const INSTRUCTION: u64 = 20_000;
+}
+
+/// An account with a leg in the transaction.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Call {
+    key: Dg,
+    commitment: Dg,
+    /// Lamports the leg moves in, and those the message moved so far, both signed.
+    lamports: u64,
+    flow: u64,
+}
+
+/// A Solana account the transaction writes, as it now is.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Image {
+    /// Its place among the message's keys.
+    index: u64,
+    lamports: u64,
+    owner: Dg,
+    /// Its data in the memory after the head: where, how many bytes, and how many there may be.
+    at: u64,
+    len: u64,
+    cap: u64,
+    there: u64,
+    /// The digest of its record before, zero where nothing was; and after.
+    old: Dg,
+    new: Dg,
+}
+
+/// The words an account of claims begins with. The message, the stack, the heap, the accounts' data and the input follow.
+#[repr(C)]
+pub struct Head {
+    pub magic: u64,
+    pub payer: Dg,
+    pub vault: Dg,
+    /// The instance's name (Lean `Cx.inst`), which the opening showed to be of the vault and of the configuration `chain`.
+    pub inst: Dg,
+    /// The digest of the claims so far, in order (Lean `chain` of `Discharge.claim`s).
+    pub claims: Dg,
+    pub count: u64,
+    pub phase: u64,
+    chain: [u64; 7],
+    /// Whether the ledger runs Solana transactions, and its programs.
+    solana: u64,
+    programs: u64,
+    program: [Dg; MAX_PROGRAMS],
+    sealed: [Dg; MAX_PROGRAMS],
+    // The transaction.
+    message: u64,
+    slot: u64,
+    fee: u64,
+    /// Where the next instruction is in the message, and how many are left.
+    next: u64,
+    left: u64,
+    calls: u64,
+    images: u64,
+    at: u64,
+    trace: u64,
+    call: [Call; MAX_CALLS],
+    image: [Image; MAX_IMAGES],
+    // The run.
+    stack: u64,
+    heap: u64,
+    data: u64,
+    input: u64,
+    input_len: u64,
+    start: [u64; 2],
+    regs: [u64; 11],
+    pc: u64,
+    spent: u64,
+    depth: u64,
+    frame: [[u64; 6]; FRAMES],
+}
+
+pub const HEAD: usize = size_of::<Head>();
+/// Bytes of an account of claims with this much stack, heap, account data and input.
+pub const fn space(stack: usize, heap: usize, data: usize, input: usize) -> usize {
+    HEAD + MESSAGE + stack + heap + data + input
+}
+
+/// The head of an account's bytes, and the memory after it.
+pub fn split(b: &mut [u8]) -> Option<(&mut Head, &mut [u8])> {
+    if b.as_ptr() as usize % 8 != 0 || b.len() < HEAD + MESSAGE {
+        return None;
+    }
+    let (h, m) = b.split_at_mut(HEAD);
+    // SAFETY: aligned, of its size, and any bytes are words.
+    Some((unsafe { &mut *h.as_mut_ptr().cast() }, m))
+}
+
+/// The head alone, to read.
+pub fn head(b: &[u8]) -> Option<&Head> {
+    // SAFETY: as in `split`.
+    (b.as_ptr() as usize % 8 == 0 && b.len() >= HEAD).then(|| unsafe { &*b.as_ptr().cast() })
+}
+
+pub fn dg(b: &[u8]) -> Dg {
+    core::array::from_fn(|i| u64_at(b, 8 * i))
+}
+
+pub fn bytes(x: &Dg) -> &Key {
+    // SAFETY: words are bytes, and the target is little-endian.
+    unsafe { &*x.as_ptr().cast() }
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn short(d: &D50) -> Dg {
+    dg(&d[..32])
+}
+
+fn chain(l: &[Dg]) -> Dg {
+    chain_from(ZERO, l)
+}
+
+/// Data of a call, read from the front.
+pub struct Reader<'a>(pub &'a [u8]);
+
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, n: usize) -> Res<&'a [u8]> {
+        let (a, b) = self.0.split_at_checked(n).ok_or(Refused::Shape)?;
+        self.0 = b;
+        Ok(a)
+    }
+    pub fn u8(&mut self) -> Res<u8> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn u32(&mut self) -> Res<u32> {
+        Ok(u32_at(self.take(4)?, 0))
+    }
+    pub fn u64(&mut self) -> Res<u64> {
+        Ok(u64_at(self.take(8)?, 0))
+    }
+    pub fn dg(&mut self) -> Res<Dg> {
+        Ok(dg(self.take(32)?))
+    }
+    fn short(&mut self) -> Res<usize> {
+        let mut v = 0;
+        for shift in [0, 7, 14] {
+            let b = self.u8()? as usize;
+            v |= (b & 0x7F) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(Refused::Message)
+    }
+    fn long(&mut self) -> Res<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+}
+
+// --- Programs ---
+
+/// A deployed program, sealed on L1: words `[PROGRAM_MAGIC, key (4), version, entry, instructions, bytes of read-only data]`, the
+/// instructions, the read-only data.
+#[derive(Clone, Copy)]
+pub struct Prog<'a> {
+    pub key: Dg,
+    version: u64,
+    entry: u64,
+    code: &'a [u64],
+    ro: &'a [u8],
+}
+
+const PROG_HEAD: usize = 9;
+
+impl<'a> Prog<'a> {
+    pub fn read(w: &'a [u64]) -> Option<Self> {
+        let h = w.get(..PROG_HEAD)?;
+        let (code, ro) = (h[7] as usize, h[8] as usize);
+        let rest = &w[PROG_HEAD..];
+        // The versions before the third have their read-only data from the text's address on. The second moves the memory
+        // instructions; no cluster runs it.
+        if h[0] != PROGRAM_MAGIC || !matches!(h[5], 0 | 1 | 3) || code == 0 || code > rest.len() || h[6] >= h[7] || ro.div_ceil(8) != rest.len() - code {
+            return None;
+        }
+        let (code, tail) = rest.split_at(code);
+        // SAFETY: words are bytes.
+        let tail = unsafe { core::slice::from_raw_parts(tail.as_ptr().cast::<u8>(), 8 * tail.len()) };
+        Some(Prog { key: h[1..5].try_into().expect("4 words"), version: h[5], entry: h[6], code, ro: &tail[..ro] })
+    }
+}
+
+/// What is known of a sealed program once it is hashed: its digest as a ledger's configuration has it.
+#[repr(C)]
+pub struct Record {
+    pub magic: u64,
+    pub sealed: Dg,
+    pub key: Dg,
+    state: [u64; 25],
+    /// Bytes taken in.
+    at: u64,
+    pub done: u64,
+    digest: [u64; 7],
+}
+
+pub const RECORD: usize = size_of::<Record>();
+const RECORD_MAGIC: u64 = u64::from_le_bytes(*RECORD_SEED);
+const RATE: usize = 136;
+
+pub fn record_mut(b: &mut [u8]) -> Option<&mut Record> {
+    // SAFETY: as in `split`.
+    (b.as_ptr() as usize % 8 == 0 && b.len() == RECORD).then(|| unsafe { &mut *b.as_mut_ptr().cast() })
+}
+
+pub fn record(b: &[u8]) -> Option<&Record> {
+    // SAFETY: as in `split`.
+    (b.as_ptr() as usize % 8 == 0 && b.len() == RECORD).then(|| unsafe { &*b.as_ptr().cast() })
+}
+
+impl Record {
+    pub fn begin(&mut self, sealed: Dg, p: &Prog) {
+        (self.magic, self.sealed, self.key) = (RECORD_MAGIC, sealed, p.key);
+    }
+
+    /// A hashed program: its key, the digest it is sealed under, and the one a configuration has.
+    pub fn hashed(&self) -> Option<(Dg, Dg, D50)> {
+        (self.magic == RECORD_MAGIC && self.done == 1).then(|| (self.key, self.sealed, bytes50(&self.digest)))
+    }
+
+    /// Go on for `budget` units with `digest50("solana-squared.program/v1", [key, version and entry, code, read-only data])`.
+    pub fn hash(&mut self, p: &Prog, budget: u64) -> Res<bool> {
+        if self.magic != RECORD_MAGIC || self.key != p.key {
+            return Err(Refused::State);
+        }
+        if self.done == 1 {
+            return Ok(true);
+        }
+        // SAFETY: words are bytes.
+        let code = unsafe { core::slice::from_raw_parts(p.code.as_ptr().cast::<u8>(), 8 * p.code.len()) };
+        const LABEL: &[u8; 25] = b"solana-squared.program/v1";
+        let mut front = [0; 8 + 25 + 8 + 32 + 8 + 16 + 8];
+        let mut at = 0;
+        for part in [&25u64.to_le_bytes()[..], LABEL, &32u64.to_le_bytes(), bytes(&p.key), &16u64.to_le_bytes(), &p.version.to_le_bytes(), &p.entry.to_le_bytes(), &(code.len() as u64).to_le_bytes()] {
+            front[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        let ro = (p.ro.len() as u64).to_le_bytes();
+        let parts: [&[u8]; 4] = [&front, code, &ro, p.ro];
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let mut s = Sponge::from_raw_parts(self.state, 0, 12).ok_or(Refused::State)?;
+        for _ in 0..budget / price::BLOCK {
+            let from = self.at as usize;
+            let to = (from + RATE).min(total);
+            let mut start = 0;
+            for part in parts {
+                let (a, b) = (from.max(start), to.min(start + part.len()));
+                if a < b {
+                    s.absorb(&part[a - start..b - start]);
+                }
+                start += part.len();
+            }
+            self.at = to as u64;
+            if to - from < RATE {
+                let mut d = [0; 50];
+                s.finalize_into(0x1F, &mut d);
+                self.digest = words50(&d);
+                self.done = 1;
+                return Ok(true);
+            }
+        }
+        self.state = s.raw_parts().0;
+        Ok(false)
+    }
+}
+
+fn words50(d: &D50) -> [u64; 7] {
+    let mut w = [0; 7];
+    for (w, c) in w.iter_mut().zip(d.chunks(8)) {
+        let mut b = [0; 8];
+        b[..c.len()].copy_from_slice(c);
+        *w = u64::from_le_bytes(b);
+    }
+    w
+}
+
+fn bytes50(w: &[u64; 7]) -> D50 {
+    let mut d = [0; 50];
+    d.chunks_mut(8).zip(w).for_each(|(c, w)| c.copy_from_slice(&w.to_le_bytes()[..c.len()]));
+    d
+}
+
+// --- Opening ---
+
+/// Begin the claims of the ledger of `vault`: whose they are is computed from its configuration, and a vault compares it with the
+/// instance in its proof. Data: stack and heap to keep (`u32` each), the step book's digest, and for a ledger that runs Solana
+/// transactions a 1, its assets, its bridged assets (each with a `u32` length), the token program and the profile's id, as
+/// `evidence::Chain::digest` has them; its programs are the `records` that `record_at` gives, in order ([`Record::hashed`]).
+pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], records: usize, record_at: impl Fn(usize) -> Option<(Dg, Dg, D50)>) -> Res {
+    if h.magic != 0 {
+        return Err(Refused::State);
+    }
+    let mut r = Reader(data);
+    let (stack, heap) = (r.u32()? as usize, r.u32()? as usize);
+    if stack % 8 != 0 || heap % 8 != 0 || stack > STACK || heap > HEAP || MESSAGE + stack + heap > m.len() {
+        return Err(Refused::Memory);
+    }
+    let book = r.take(BOOK)?;
+    let mut id = wide(&dg(vault));
+    if r.u8()? == 1 {
+        let (assets, bridged, token, profile) = (r.long()?, r.long()?, r.take(32)?, r.take(1)?);
+        if records > MAX_PROGRAMS {
+            return Err(Refused::Chain);
+        }
+        let mut programs = [0; 50 * MAX_PROGRAMS];
+        for i in 0..records {
+            let d;
+            (h.program[i], h.sealed[i], d) = record_at(i).ok_or(Refused::Chain)?;
+            programs[50 * i..50 * i + 50].copy_from_slice(&d);
+        }
+        let chain = digest50_framed(b"solana-squared.chain/v1", &[&id, assets, bridged, &programs[..50 * records], token, profile]);
+        (h.chain, h.solana, h.programs) = (words50(&chain), 1, records as u64);
+        id = digest50_framed(b"solana-squared.step-solana/v1", &[&id, &chain]);
+    } else if records != 0 {
+        return Err(Refused::Chain);
+    }
+    if !r.0.is_empty() {
+        return Err(Refused::Shape);
+    }
+    (h.payer, h.vault, h.stack, h.heap) = (dg(payer), dg(vault), stack as u64, heap as u64);
+    h.inst = short(&digest50_framed(b"solana-squared.step-instance/v1", &[&id, book]));
+    h.magic = MAGIC;
+    Ok(())
+}
+
+/// Whether `h` is of `vault`'s ledger `inst`, has nothing under way, and established the claims with the digest `claims`.
+pub fn shows(h: &Head, vault: &Dg, inst: &Dg, claims: &Dg) -> bool {
+    h.magic == MAGIC && h.phase == IDLE && h.vault == *vault && h.inst == *inst && h.claims == *claims && h.count != 0
+}
+
+impl Head {
+    /// The statement whose blocks are `l` holds.
+    fn holds(&mut self, l: &[Dg]) {
+        self.claims = compress(&self.claims, &chain(l));
+        self.count += 1;
+    }
+
+    fn idle(&self) -> Res {
+        if self.magic == MAGIC && self.phase == IDLE { Ok(()) } else { Err(Refused::State) }
+    }
+}
+
+// --- Keys ---
+
+const SIGNER: u8 = 0;
+const PROGRAM: u8 = 1;
+
+/// The digest a program's key goes by.
+fn program_vk(prog: &[u8], circuit: &[u8], owner: &Key) -> Dg {
+    short(&digest50_framed(b"solana-squared.vk.program/v1", &[prog, circuit, owner]))
+}
+
+/// The key of an Ed25519 signer.
+fn signer_vk(pk: &Key) -> Dg {
+    short(&digest50_framed(b"solana-squared.vk.signer/v1", &[pk]))
+}
+
+/// The commitment of a program account in state `v`.
+fn cell(v: u64) -> Dg {
+    short(&digest50_framed(b"solana-squared.cell/v1", &[&v.to_le_bytes()]))
+}
+
+/// A leg (Lean `legOf`). Data: 0 for the key of a signer or 1 for a program's; the signer or the owner; the transaction, the account,
+/// its commitment after, lamports, asset and amount moved in, the nonce, the slot. A signer's: the commitment before. A program's:
+/// the circuit's digest, the states before and after, and the program. `signed` says whether a key signed a message.
+pub fn leg(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
+    h.idle()?;
+    let mut r = Reader(data);
+    let kind = r.u8()?;
+    let pk: &Key = r.take(32)?.try_into().expect("32 bytes");
+    let (tx, key, com) = (r.dg()?, r.dg()?, r.dg()?);
+    let moves = [r.u64()?, r.u64()?, r.u64()?, 0];
+    let (nonce, slot) = (r.u64()?, r.u64()?);
+    let (before, vk) = match kind {
+        SIGNER => {
+            let before = r.dg()?;
+            if !r.0.is_empty() {
+                return Err(Refused::Shape);
+            }
+            (before, signer_vk(pk))
+        }
+        PROGRAM => {
+            let circuit = r.take(50)?;
+            let (from, to) = (r.u64()?, r.u64()?);
+            if canon(r.0, from)? != to || cell(to) != com {
+                return Err(Refused::Program);
+            }
+            (cell(from), program_vk(&canon_digest(r.0), circuit, pk))
+        }
+        _ => return Err(Refused::Shape),
+    };
+    let blocks = [tx, key, com, moves, before, vk, h.inst, [1, nonce, slot, 0]];
+    if !signed(pk, &wide(&chain(&blocks))) {
+        return Err(Refused::Signature);
+    }
+    h.holds(&blocks);
+    Ok(())
+}
+
+/// A key's consent to its successor (Lean `consentOf`). Data: the kind of the present key and who signs for it, the account, the next
+/// key, the nonce; for a program's key the digests of the program and the circuit.
+pub fn consent(h: &mut Head, data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
+    h.idle()?;
+    let mut r = Reader(data);
+    let kind = r.u8()?;
+    let pk: &Key = r.take(32)?.try_into().expect("32 bytes");
+    let (key, next, nonce) = (r.dg()?, r.dg()?, r.u64()?);
+    let vk = match kind {
+        SIGNER => signer_vk(pk),
+        PROGRAM => program_vk(r.take(50)?, r.take(50)?, pk),
+        _ => return Err(Refused::Shape),
+    };
+    let to = chain(&[key, next, [3, nonce, 0, 0]]);
+    if !r.0.is_empty() {
+        return Err(Refused::Shape);
+    }
+    if !signed(pk, &digest50_framed(b"solana-squared.step-consent/v1", &[&wide(&h.inst), &wide(&to)])) {
+        return Err(Refused::Signature);
+    }
+    h.holds(&[vk, to, [4, 0, 0, 0]]);
+    Ok(())
+}
+
+/// That a program's key refines the floor that is the program (Lean `floorOf`): a leg under the key runs the program ([`leg`]), so
+/// the two are one. Data: the digests of the program and the circuit, the owner.
+pub fn floor(h: &mut Head, data: &[u8]) -> Res {
+    h.idle()?;
+    if data.len() != 132 {
+        return Err(Refused::Shape);
+    }
+    let (prog, rest) = data.split_at(50);
+    let (circuit, owner) = rest.split_at(50);
+    h.holds(&[dg(&prog[..32]), program_vk(prog, circuit, owner.try_into().expect("32 bytes")), [5, 0, 0, 0]]);
+    Ok(())
+}
+
+// --- A key's program ---
+
+fn canon_digest(b: &[u8]) -> D50 {
+    digest50_framed(b"panzk.vk-refine.program", &[b])
+}
+
+/// Nesting of a program's commands and expressions.
+const NEST: usize = 24;
+
+/// Lean `ExecCanon`, of the program with the prefix code `b` on `input`. A failed assertion and a value past 64 bits are refused.
+pub fn canon(b: &[u8], input: u64) -> Res<u64> {
+    let mut at = 0;
+    let mut regs = [input, 0, 0];
+    cmd(b, &mut at, &mut regs, true, NEST)?;
+    let out = exp(b, &mut at, &regs, NEST)?;
+    if at == b.len() { Ok(out) } else { Err(Refused::Shape) }
+}
+
+fn byte(b: &[u8], at: &mut usize) -> Res<u8> {
+    let x = *b.get(*at).ok_or(Refused::Shape)?;
+    *at += 1;
+    Ok(x)
+}
+
+/// The value of the expression at `at`, which is passed over.
+fn exp(b: &[u8], at: &mut usize, regs: &[u64; 3], nest: usize) -> Res<u64> {
+    let nest = nest.checked_sub(1).ok_or(Refused::Shape)?;
+    let op = byte(b, at)?;
+    match op {
+        0 => regs.get(byte(b, at)? as usize).copied().ok_or(Refused::Shape),
+        1 => {
+            let w = b.get(*at..*at + 8).ok_or(Refused::Shape)?;
+            *at += 8;
+            Ok(u64_at(w, 0))
+        }
+        2..=4 => {
+            let (x, y) = (exp(b, at, regs, nest)?, exp(b, at, regs, nest)?);
+            match op {
+                2 => x.checked_add(y),
+                3 => x.checked_mul(y),
+                _ => Some(x.saturating_sub(y)),
+            }
+            .ok_or(Refused::Program)
+        }
+        _ => Err(Refused::Shape),
+    }
+}
+
+/// Pass over the expression at `at`.
+fn skip(b: &[u8], at: &mut usize, nest: usize) -> Res {
+    let nest = nest.checked_sub(1).ok_or(Refused::Shape)?;
+    match byte(b, at)? {
+        0 => drop(byte(b, at)?),
+        1 => *at += 8,
+        2..=4 => {
+            skip(b, at, nest)?;
+            skip(b, at, nest)?;
+        }
+        _ => return Err(Refused::Shape),
+    }
+    Ok(())
+}
+
+/// Run the command at `at`, or with `on` unset pass over it.
+fn cmd(b: &[u8], at: &mut usize, regs: &mut [u64; 3], on: bool, nest: usize) -> Res {
+    let nest = nest.checked_sub(1).ok_or(Refused::Shape)?;
+    let value = |at: &mut usize, regs: &[u64; 3]| if on { exp(b, at, regs, nest) } else { skip(b, at, nest).map(|()| 0) };
+    match byte(b, at)? {
+        0 => {}
+        1 => {
+            let r = byte(b, at)? as usize;
+            let v = value(at, regs)?;
+            let r = regs.get_mut(r).ok_or(Refused::Shape)?;
+            if on {
+                *r = v;
+            }
+        }
+        2 => {
+            cmd(b, at, regs, on, nest)?;
+            cmd(b, at, regs, on, nest)?;
+        }
+        3 => {
+            let (x, y) = (value(at, regs)?, value(at, regs)?);
+            cmd(b, at, regs, on && x <= y, nest)?;
+            cmd(b, at, regs, on && x > y, nest)?;
+        }
+        4 => {
+            let (x, y) = (value(at, regs)?, value(at, regs)?);
+            if on && x > y {
+                return Err(Refused::Program);
+            }
+        }
+        5 => {
+            let n = value(at, regs)?;
+            let from = *at;
+            cmd(b, at, regs, false, nest)?;
+            let to = *at;
+            for _ in 0..n {
+                *at = from;
+                cmd(b, at, regs, true, nest)?;
+            }
+            *at = to;
+        }
+        _ => return Err(Refused::Shape),
+    }
+    Ok(())
+}
+
+// --- Messages ---
+
+/// A legacy message.
+struct Message<'a> {
+    signers: usize,
+    ro_signed: usize,
+    ro_unsigned: usize,
+    keys: &'a [Key],
+    lifetime: &'a [u8],
+    /// Where its instructions are, after their number.
+    body: usize,
+    instructions: usize,
+}
+
+struct Ix<'a> {
+    program: usize,
+    accounts: &'a [u8],
+    data: &'a [u8],
+}
+
+impl<'a> Message<'a> {
+    fn read(b: &'a [u8]) -> Res<Self> {
+        let mut r = Reader(b);
+        let head = r.take(3)?;
+        if head[0] & 0x80 != 0 {
+            return Err(Refused::Message);
+        }
+        let n = r.short()?;
+        let keys = r.take(32 * n)?.as_chunks::<32>().0;
+        let lifetime = r.take(32)?;
+        let instructions = r.short()?;
+        let m = Message {
+            signers: head[0] as usize,
+            ro_signed: head[1] as usize,
+            ro_unsigned: head[2] as usize,
+            keys,
+            lifetime,
+            body: b.len() - r.0.len(),
+            instructions,
+        };
+        if n > 64 || m.signers == 0 || m.signers > n { Err(Refused::Message) } else { Ok(m) }
+    }
+
+    fn writable(&self, i: usize) -> bool {
+        if i < self.signers { i + self.ro_signed < self.signers } else { i + self.ro_unsigned < self.keys.len() }
+    }
+
+    fn key(&self, i: usize) -> Res<&'a Key> {
+        self.keys.get(i).ok_or(Refused::Message)
+    }
+}
+
+/// The instruction at `at` of the message `b`, and where the next is.
+fn instruction(b: &[u8], at: usize) -> Res<(Ix<'_>, usize)> {
+    let mut r = Reader(b.get(at..).ok_or(Refused::Message)?);
+    let program = r.u8()? as usize;
+    let n = r.short()?;
+    let accounts = r.take(n)?;
+    let n = r.short()?;
+    let data = r.take(n)?;
+    Ok((Ix { program, accounts, data }, b.len() - r.0.len()))
+}
+
+/// Lamports an instruction of the System program or the bridge moves: from its first account, to its second or, as an exit, above.
+fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
+    Ok(match ix.data {
+        [2, 0, 0, 0, n @ ..] if *program == SYSTEM && n.len() == 8 => Some((u64_at(n, 0), None)),
+        [0, n @ ..] if *program == BRIDGE && n.len() == 58 => Some((u64_at(n, 0), None)),
+        [1, n @ ..] if *program == BRIDGE && n.len() == 40 => Some((u64_at(n, 0), Some(dg(&n[8..])))),
+        _ if *program == BRIDGE => return Err(Refused::Message),
+        _ => None,
+    })
+}
+
+/// An account of claims with a transaction under way.
+pub struct Tx<'a> {
+    h: &'a mut Head,
+    m: &'a mut [u8],
+    left: u64,
+}
+
+/// Write into the memory of claims with nothing under way: a message, and at [`data_at`] the accounts as they were.
+pub fn write(h: &Head, m: &mut [u8], at: usize, b: &[u8]) -> Res {
+    h.idle()?;
+    m.get_mut(at..at + b.len()).ok_or(Refused::Memory)?.copy_from_slice(b);
+    Ok(())
+}
+
+/// Where the accounts' data begins in the memory.
+pub fn data_at(stack: usize, heap: usize) -> usize {
+    MESSAGE + stack + heap
+}
+
+/// Bytes before the data of an account written into the memory: whether it is there, lamports, owner, bytes, room.
+pub const IMAGE_HEAD: usize = 64;
+
+/// Begin the evidence of a transaction (Lean `evBlocks`). Data: the message's bytes (`u16`), those the accounts take (`u32`), the
+/// slot, and for each account of a key with a leg in it, in the message's order, the key, its commitment after and the lamports
+/// it takes in.
+pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
+    h.idle()?;
+    if h.solana != 1 {
+        return Err(Refused::Chain);
+    }
+    let mut r = Reader(data);
+    let n = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
+    let len = r.u32()? as usize;
+    h.slot = r.u64()?;
+    if n > MESSAGE || r.0.len() % 72 != 0 || r.0.len() / 72 > MAX_CALLS {
+        return Err(Refused::Shape);
+    }
+    h.calls = (r.0.len() / 72) as u64;
+    for c in &mut h.call[..h.calls as usize] {
+        *c = Call { key: r.dg()?, commitment: r.dg()?, lamports: r.u64()?, flow: 0 };
+    }
+    let b = &m[..n];
+    let msg = Message::read(b)?;
+    // Written for this ledger, and signed by all who must.
+    if msg.lifetime[..24] != bytes50(&h.chain)[..24] {
+        return Err(Refused::Chain);
+    }
+    if !msg.keys[..msg.signers].iter().all(|k| signed(k, b)) {
+        return Err(Refused::Signature);
+    }
+    for (i, k) in msg.keys.iter().enumerate() {
+        if msg.keys[..i].contains(k) {
+            return Err(Refused::Message);
+        }
+    }
+    // Its instructions, the programs they run, and the fee.
+    let (mut at, mut programs, mut priced, mut limit) = (msg.body, 0u64, 0, None);
+    for _ in 0..msg.instructions {
+        let (ix, next) = instruction(b, at)?;
+        let p = msg.key(ix.program)?;
+        programs |= 1 << ix.program;
+        if PRECOMPILES.contains(p) || ix.accounts.len() > MAX_IX_ACCOUNTS || ix.accounts.iter().any(|a| *a as usize >= msg.keys.len()) {
+            return Err(Refused::Message);
+        }
+        if *p == COMPUTE_BUDGET {
+            match ix.data {
+                [2, l @ ..] if l.len() == 4 => limit = Some(u32_at(l, 0).min(1_400_000) as u128),
+                [3, l @ ..] if l.len() == 8 => priced = u64_at(l, 0) as u128,
+                _ => return Err(Refused::Message),
+            }
+        }
+        at = next;
+    }
+    if at != n {
+        return Err(Refused::Message);
+    }
+    let priority = if priced == 0 { 0 } else { (priced * limit.ok_or(Refused::Message)?).div_ceil(1_000_000) };
+    h.fee = u64::try_from(priority + 5_000 * msg.signers as u128).map_err(|_| Refused::Amount)?;
+    // The legs are of the message's accounts, each once, in its order; every other account that is no program is written.
+    let (mut calls, mut images) = (0, 0);
+    let end = m.len();
+    let start = data_at(h.stack as usize, h.heap as usize);
+    let mut at = start;
+    for (i, k) in msg.keys.iter().enumerate() {
+        let k = dg(k);
+        if calls < h.calls as usize && h.call[calls].key == k {
+            calls += 1;
+            continue;
+        }
+        if programs >> i & 1 == 1 || *bytes(&k) == SYSTEM || h.program[..h.programs as usize].contains(&k) {
+            continue;
+        }
+        let head = m.get(at..at + IMAGE_HEAD).ok_or(Refused::Account)?;
+        let w = |j: usize| u64_at(head, 8 * j);
+        let (there, lamports, owner, len, cap) = (w(0), w(1), dg(&head[16..48]), w(6), w(7));
+        at += IMAGE_HEAD;
+        if images == MAX_IMAGES
+            || there > 1
+            || (there == 0 && (lamports, owner, len) != (0, ZERO, 0))
+            || len > cap
+            || cap % 8 != 0
+            || cap > (end - at) as u64
+        {
+            return Err(Refused::Account);
+        }
+        h.image[images] = Image { index: i as u64, lamports, owner, at: at as u64, len, cap, there, old: ZERO, new: ZERO };
+        at += cap as usize;
+        images += 1;
+    }
+    if calls != h.calls as usize || at - start != len {
+        return Err(Refused::Account);
+    }
+    (h.message, h.next, h.left, h.images) = (n as u64, msg.body as u64, msg.instructions as u64, images as u64);
+    (h.data, h.input, h.at, h.trace) = (start as u64, at as u64, 0, 0);
+    h.phase = BEFORE;
+    Ok(())
+}
+
+/// The digest of an account's record in the ledger (`step_account`, Lean `chain (enc k a)`).
+fn leaf(m: &[u8], key: &Dg, i: &Image) -> Res<Dg> {
+    let data = &m[i.at as usize..(i.at + i.len) as usize];
+    let owner = bytes(&i.owner);
+    let token = *owner == TOKEN || *owner == TOKEN_2022;
+    let asset = |mint: Dg| chain(&[mint, [2, 0, 0, 0]])[0];
+    // The amount a mint or a token account has beside its data, and the block that says what the account is.
+    let (hole, block) = match data.len() {
+        _ if !token => (0, [1, i.lamports, 0, 0]),
+        82 => (36, [3, i.lamports, asset(*key), u64_at(data, 36)]),
+        165 => {
+            let option = |at: usize| if u32_at(data, at) > 1 { Err(Refused::Account) } else { Ok(u32_at(data, at) == 1) };
+            let (_, native, _) = (option(72)?, option(109)?, option(129)?);
+            if data[108] == 0 || native { (0, [1, i.lamports, 0, 0]) } else { (64, [2, i.lamports, asset(dg(data)), u64_at(data, 64)]) }
+        }
+        // An account of a token program with extensions, or of several signers.
+        _ => return Err(Refused::Account),
+    };
+    if block[1] >= LIMIT || block[3] >= LIMIT || (block[0] == 1) != (block[2] == 0) {
+        return Err(Refused::Amount);
+    }
+    let mut s = Sponge::new(12);
+    let label = b"solana-squared.account/v1";
+    s.absorb_u64(label.len() as u64).absorb(label).absorb_u64(32).absorb(owner).absorb_u64(1).absorb(&[0]).absorb_u64(data.len() as u64);
+    if hole == 0 {
+        s.absorb(data);
+    } else {
+        s.absorb(&data[..hole]).absorb(&[0; 8]).absorb(&data[hole + 8..]);
+    }
+    let mut d = [0; 50];
+    s.finalize_into(0x1F, &mut d);
+    Ok(chain(&[*key, short(&d), block, ZERO, ZERO, ZERO]))
+}
+
+impl<'a> Tx<'a> {
+    pub fn of(h: &'a mut Head, m: &'a mut [u8]) -> Self {
+        Tx { h, m, left: 0 }
+    }
+
+    /// The program the next instruction runs, or the one that is running, as its place among the ledger's: whoever goes on gives it.
+    pub fn wants(&self) -> Option<usize> {
+        if self.h.magic != MAGIC || !matches!(self.h.phase, WALK | RUN) || self.h.left == 0 {
+            return None;
+        }
+        let b = &self.m[..self.h.message as usize];
+        let (ix, _) = instruction(b, self.h.next as usize).ok()?;
+        let key = dg(Message::read(b).ok()?.key(ix.program).ok()?);
+        self.h.program[..self.h.programs as usize].iter().position(|p| *p == key)
+    }
+
+    /// Whether the ledger has the program sealed under `digest`.
+    pub fn knows(&self, digest: &Dg) -> bool {
+        self.h.sealed[..self.h.programs as usize].contains(digest)
+    }
+
+    /// Go on for `budget` compute units, with the program [`Self::wants`] when it wants one; whether the transaction is done, and
+    /// its claim chained.
+    pub fn go(&mut self, prog: Option<&Prog>, budget: u64) -> Res<bool> {
+        if self.h.magic != MAGIC || self.h.phase == IDLE {
+            return Err(Refused::State);
+        }
+        self.left = budget.saturating_sub(price::CALL);
+        loop {
+            let on = match self.h.phase {
+                BEFORE => self.leaves(false)?,
+                WALK => self.walk(prog)?,
+                RUN => self.run(prog.ok_or(Refused::Chain)?)?,
+                AFTER => self.leaves(true)?,
+                _ => return Ok(true),
+            };
+            if !on {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn take(&mut self, n: u64) -> bool {
+        let ok = self.left >= n;
+        if ok {
+            self.left -= n;
+        }
+        ok
+    }
+
+    fn message(&self) -> &[u8] {
+        &self.m[..self.h.message as usize]
+    }
+
+    fn leaves(&mut self, after: bool) -> Res<bool> {
+        while self.h.at < self.h.images {
+            let j = self.h.at as usize;
+            if !self.take(price::BLOCK * (11 + self.h.image[j].len / RATE as u64)) {
+                return Ok(false);
+            }
+            let i = self.h.image[j];
+            let key = dg(Message::read(self.message())?.key(i.index as usize)?);
+            let x = if after || i.there == 1 { leaf(self.m, &key, &i)? } else { ZERO };
+            if after {
+                self.h.image[j].new = x;
+            } else {
+                self.h.image[j].old = x;
+            }
+            self.h.at += 1;
+        }
+        if after {
+            return self.finish();
+        }
+        // The fee, from the first signer.
+        let msg = Message::read(self.message())?;
+        if !msg.writable(0) {
+            return Err(Refused::Message);
+        }
+        self.pay(dg(&msg.keys[0]), 0, self.h.fee)?;
+        self.h.phase = WALK;
+        Ok(true)
+    }
+
+    /// `amount` out of the account at place `index` of the message: a key's, which its leg has to answer for, or a Solana account
+    /// without data that the System program owns.
+    fn pay(&mut self, key: Dg, index: usize, amount: u64) -> Res {
+        if let Some(c) = self.call(&key) {
+            c.flow = signed_add(c.flow, amount, true)?;
+            return Ok(());
+        }
+        let i = self.image(index).ok_or(Refused::Account)?;
+        if i.owner != ZERO || i.len != 0 {
+            return Err(Refused::Rule);
+        }
+        i.lamports = i.lamports.checked_sub(amount).ok_or(Refused::Amount)?;
+        Ok(())
+    }
+
+    fn call(&mut self, key: &Dg) -> Option<&mut Call> {
+        let n = self.h.calls as usize;
+        self.h.call[..n].iter_mut().find(|c| c.key == *key)
+    }
+
+    fn image(&mut self, index: usize) -> Option<&mut Image> {
+        let n = self.h.images as usize;
+        self.h.image[..n].iter_mut().find(|i| i.index == index as u64)
+    }
+
+    fn walk(&mut self, prog: Option<&Prog>) -> Res<bool> {
+        if self.h.left == 0 {
+            // Every leg moves what the message moved.
+            if self.h.call[..self.h.calls as usize].iter().any(|c| c.flow != c.lamports) {
+                return Err(Refused::Amount);
+            }
+            (self.h.phase, self.h.at) = (AFTER, 0);
+            return Ok(true);
+        }
+        if !self.take(price::INSTRUCTION) {
+            return Ok(false);
+        }
+        let b = self.message();
+        let msg = Message::read(b)?;
+        let (ix, next) = instruction(b, self.h.next as usize)?;
+        let program = msg.key(ix.program)?;
+        if let Some((amount, exit)) = moved(program, &ix)? {
+            let [from, rest @ ..] = ix.accounts else { return Err(Refused::Message) };
+            let from = *from as usize;
+            let (src, may) = (dg(msg.key(from)?), from < msg.signers && msg.writable(from));
+            let to = match (exit, rest) {
+                (Some(_), _) => None,
+                (None, [to, ..]) if msg.writable(*to as usize) && *to as usize != from => Some((*to as usize, dg(msg.key(*to as usize)?))),
+                _ => return Err(Refused::Message),
+            };
+            let bridged = *program == BRIDGE;
+            // Whoever pays signs, or has a leg that names this transaction.
+            if self.call(&src).is_none() && !may {
+                return Err(Refused::Signature);
+            }
+            self.pay(src, from, amount)?;
+            if let Some((index, key)) = to {
+                if let Some(c) = self.call(&key) {
+                    c.flow = signed_add(c.flow, amount, false)?;
+                } else if bridged {
+                    return Err(Refused::Message);
+                } else {
+                    let i = self.image(index).ok_or(Refused::Account)?;
+                    i.lamports = i.lamports.checked_add(amount).ok_or(Refused::Amount)?;
+                }
+            }
+        } else if *program == COMPUTE_BUDGET {
+            // Read with the fee.
+        } else {
+            if self.h.program[..self.h.programs as usize].iter().all(|p| *bytes(p) != *program) {
+                return Err(Refused::Chain);
+            }
+            // Whoever goes on has to bring the program.
+            return match prog.filter(|p| *bytes(&p.key) == *program) {
+                Some(p) => self.enter(p),
+                None => Ok(false),
+            };
+        }
+        (self.h.next, self.h.left) = (next as u64, self.h.left - 1);
+        Ok(true)
+    }
+
+    /// Every write's digests, every leg and every exit, in order: the transaction's digest and its claim.
+    fn finish(&mut self) -> Res<bool> {
+        if !self.take(price::BLOCK * (8 + 3 * self.h.images + 7 * self.h.calls + 5 * self.exits()?)) {
+            return Ok(false);
+        }
+        let b = &self.m[..self.h.message as usize];
+        let msg = Message::read(b)?;
+        let salt = short(&digest50_framed(b"solana-squared.tx/v1", &[b]));
+        let (images, calls) = (&self.h.image[..self.h.images as usize], &self.h.call[..self.h.calls as usize]);
+        // What is owed is chained from the last exit back.
+        let mut owed = ZERO;
+        for n in (0..self.exits()?).rev() {
+            let (to, amount) = exit_at(b, &msg, n)?;
+            owed = owe(&to, amount, &owed);
+        }
+        let mut tx = compress(&ZERO, &compress(&salt, &owed));
+        for i in images {
+            tx = compress(&tx, &dg(msg.key(i.index as usize)?));
+        }
+        for c in calls {
+            tx = compress(&tx, &c.key);
+        }
+        let mut x = compress(&ZERO, &tx);
+        for i in images {
+            x = chain_from(x, &[[6, 0, 0, 0], chain(&[i.old, i.new])]);
+        }
+        for c in calls {
+            x = chain_from(x, &[[7, 0, 0, 0], chain(&[tx, c.key, c.commitment, [c.lamports, 0, 0, 0]])]);
+        }
+        for n in 0..self.exits()? {
+            let (to, amount) = exit_at(b, &msg, n)?;
+            x = chain_from(x, &[[8, amount, 0, 0], to]);
+        }
+        x = compress(&x, &[9, self.h.fee, self.h.slot, 0]);
+        self.h.claims = compress(&self.h.claims, &x);
+        self.h.count += 1;
+        self.h.phase = IDLE;
+        Ok(true)
+    }
+
+    fn exits(&self) -> Res<u64> {
+        let b = self.message();
+        let msg = Message::read(b)?;
+        let mut n = 0;
+        while exit_at(b, &msg, n).is_ok() {
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    // --- Bytecode ---
+
+    /// Lay out the input of the next instruction as the loader does (`cpi::serialize`), and start.
+    fn enter(&mut self, p: &Prog) -> Res<bool> {
+        self.h.trace += 1;
+        if self.h.trace > MAX_TRACE {
+            return Err(Refused::Message);
+        }
+        let input = self.h.input as usize;
+        let len = self.input_len()?;
+        if input + len > self.m.len() {
+            return Err(Refused::Memory);
+        }
+        if !self.take(price::INSTRUCTION + len as u64 / 100) {
+            self.h.trace -= 1;
+            return Ok(false);
+        }
+        let (front, back) = self.m.split_at_mut(input);
+        let (message, rest) = front.split_at_mut(self.h.message as usize);
+        let message = &*message;
+        rest[MESSAGE - self.h.message as usize..][..(self.h.stack + self.h.heap) as usize].fill(0);
+        let data = |i: &Image| &rest[i.at as usize - message.len()..][..i.len as usize];
+        let b = &mut back[..len];
+        b.fill(0);
+        let msg = Message::read(message)?;
+        let (ix, _) = instruction(message, self.h.next as usize)?;
+        let mut w = Writer { b, at: 0 };
+        w.put(&(ix.accounts.len() as u64).to_le_bytes());
+        let mut sum = 0u128;
+        for (n, &a) in ix.accounts.iter().enumerate() {
+            if let Some(j) = ix.accounts[..n].iter().position(|e| *e == a) {
+                w.put(&(j as u64).to_le_bytes());
+                continue;
+            }
+            let i = a as usize;
+            let key = msg.key(i)?;
+            let flags = |executable: bool| [0xFF, u8::from(i < msg.signers), u8::from(msg.writable(i)), u8::from(executable), 0, 0, 0, 0];
+            let image = self.h.image[..self.h.images as usize].iter().find(|x| x.index == i as u64);
+            let (executable, owner, lamports, held) = match image {
+                Some(x) => (false, *bytes(&x.owner), x.lamports, data(x)),
+                // A program, as the off-chain walk has it.
+                None => (true, [2; 32], 1, &[][..]),
+            };
+            if image.is_none() && *key != SYSTEM && !self.h.program[..self.h.programs as usize].contains(&dg(key)) {
+                return Err(Refused::Account);
+            }
+            sum += lamports as u128;
+            w.put(&flags(executable));
+            w.put(key);
+            w.put(&owner);
+            w.put(&lamports.to_le_bytes());
+            w.put(&(held.len() as u64).to_le_bytes());
+            w.put(held);
+            w.at += held.len().next_multiple_of(8) - held.len() + GROWTH;
+            w.put(&u64::MAX.to_le_bytes());
+        }
+        w.put(&(ix.data.len() as u64).to_le_bytes());
+        w.put(ix.data);
+        w.put(bytes(&p.key));
+        let h = &mut *self.h;
+        h.start = [sum as u64, (sum >> 64) as u64];
+        h.input_len = len as u64;
+        h.regs = [0; 11];
+        h.regs[1] = 4 << 32;
+        h.regs[10] = (2 << 32) + if p.version == 1 { 64 * FRAME } else { FRAME };
+        (h.pc, h.spent, h.depth, h.phase) = (p.entry, 0, 0, RUN);
+        Ok(true)
+    }
+
+    /// Bytes of the next instruction's input.
+    fn input_len(&self) -> Res<usize> {
+        let b = self.message();
+        let (ix, _) = instruction(b, self.h.next as usize)?;
+        let mut n = 8 + 8 + ix.data.len() + 32;
+        for (j, a) in ix.accounts.iter().enumerate() {
+            let len = self.h.image[..self.h.images as usize].iter().find(|x| x.index == *a as u64).map_or(0, |x| x.len as usize);
+            n += if ix.accounts[..j].contains(a) { 8 } else { 96 + len.next_multiple_of(8) + GROWTH };
+        }
+        Ok(n)
+    }
+
+    /// What the program left in its input is what the accounts are (`cpi::deserialize`, `Txn::pop`).
+    fn leave(&mut self) -> Res {
+        let program = {
+            let b = self.message();
+            let (ix, _) = instruction(b, self.h.next as usize)?;
+            dg(Message::read(b)?.key(ix.program)?)
+        };
+        let (front, back) = self.m.split_at_mut(self.h.input as usize);
+        let (message, rest) = front.split_at_mut(MESSAGE);
+        let message = &message[..self.h.message as usize];
+        let msg = Message::read(message)?;
+        let (ix, next) = instruction(message, self.h.next as usize)?;
+        let mut at = 8;
+        let mut sum = 0u128;
+        for (n, &a) in ix.accounts.iter().enumerate() {
+            if ix.accounts[..n].contains(&a) {
+                at += 8;
+                continue;
+            }
+            let (owner, lamports, len) = (dg(&back[at + 40..]), u64_at(back, at + 72), u64_at(back, at + 80) as usize);
+            let from = at + 88;
+            sum += lamports as u128;
+            let Some(i) = self.h.image[..self.h.images as usize].iter_mut().find(|x| x.index == a as u64) else {
+                // A program's account stays as it is.
+                if (owner, lamports, len) != (dg(&[2; 32]), 1, 0) {
+                    return Err(Refused::Rule);
+                }
+                at = from + GROWTH + 8;
+                continue;
+            };
+            let was = i.len as usize;
+            at = from + was.next_multiple_of(8) + GROWTH + 8;
+            let (owned, may) = (i.owner == program, msg.writable(a as usize));
+            if lamports != i.lamports && (!may || (!owned && lamports < i.lamports)) {
+                return Err(Refused::Rule);
+            }
+            i.lamports = lamports;
+            if len > MAX_DATA || len > was + GROWTH {
+                return Err(Refused::Rule);
+            }
+            let new = &back[from..from + len];
+            let old = &mut rest[i.at as usize - MESSAGE..];
+            if may && owned {
+                if len as u64 > i.cap {
+                    return Err(Refused::Memory);
+                }
+                old[..len].copy_from_slice(new);
+                i.len = len as u64;
+            } else if len != was || old[..was] != *new {
+                return Err(Refused::Rule);
+            }
+            if owner != i.owner {
+                if !may || !owned || new.iter().any(|b| *b != 0) {
+                    return Err(Refused::Rule);
+                }
+                i.owner = owner;
+            }
+        }
+        if [sum as u64, (sum >> 64) as u64] != self.h.start {
+            return Err(Refused::Amount);
+        }
+        (self.h.next, self.h.left, self.h.phase) = (next as u64, self.h.left - 1, WALK);
+        Ok(())
+    }
+
+    /// Run the bytecode (`sbpf_zk_exec::trace_sbpf_shard`, Lean `SbpfWordSem`).
+    fn run(&mut self, p: &Prog) -> Res<bool> {
+        // The one it was entered with: nobody goes on with another.
+        {
+            let b = &self.m[..self.h.message as usize];
+            let (ix, _) = instruction(b, self.h.next as usize)?;
+            if *bytes(&p.key) != *Message::read(b)?.key(ix.program)? {
+                return Err(Refused::Chain);
+            }
+        }
+        let h = &mut *self.h;
+        let base = self.m.as_mut_ptr();
+        // SAFETY: the regions lie in the memory one after another ([`open`], [`Self::enter`]).
+        let mem = unsafe {
+            Memory {
+                stack: (base.add(MESSAGE), h.stack),
+                heap: (base.add(MESSAGE + h.stack as usize), h.heap),
+                input: (base.add(h.input as usize), h.input_len),
+                ro: p.ro,
+                ro_at: if p.version == 3 { 0 } else { 1 << 32 },
+            }
+        };
+        let (mut r, mut pc, mut spent) = (h.regs, h.pc as usize, h.spent);
+        let mut left = self.left;
+        let v3 = p.version == 3;
+        let mut done = false;
+        loop {
+            if left < price::STEP {
+                break;
+            }
+            left -= price::STEP;
+            if spent >= UNITS {
+                return Err(Refused::Fault);
+            }
+            let raw = *p.code.get(pc).ok_or(Refused::Fault)?;
+            let op = raw as u8;
+            let (dst, src) = ((raw >> 8 & 15) as usize, (raw >> 12 & 15) as usize);
+            let off = (raw >> 16) as i16 as i64 as u64;
+            let imm = (raw >> 32) as u32;
+            let simm = imm as i32 as i64 as u64;
+            if dst > 10 || src > 10 {
+                return Err(Refused::Fault);
+            }
+            spent += 1;
+            let rhs = if op & 8 != 0 { r[src] } else { simm };
+            let a = r[dst];
+            match op & 7 {
+                // Loads.
+                1 if matches!(op, 0x61 | 0x69 | 0x71 | 0x79) && dst < 10 => {
+                    r[dst] = mem.load(r[src].wrapping_add(off), op)?;
+                    pc += 1;
+                }
+                // Stores of a register or an immediate.
+                2 | 3 if matches!(op, 0x62 | 0x63 | 0x6a | 0x6b | 0x72 | 0x73 | 0x7a | 0x7b) => {
+                    mem.store(a.wrapping_add(off), op, if op & 1 == 1 { r[src] } else { simm })?;
+                    pc += 1;
+                }
+                0 if op == 0x18 => {
+                    let next = *p.code.get(pc + 1).ok_or(Refused::Fault)?;
+                    if dst == 10 || next as u8 != 0 {
+                        return Err(Refused::Fault);
+                    }
+                    r[dst] = imm as u64 | next >> 32 << 32;
+                    pc += 2;
+                }
+                5 => match op {
+                    0x95 => {
+                        if h.depth == 0 {
+                            done = true;
+                            break;
+                        }
+                        h.depth -= 1;
+                        let f = &h.frame[h.depth as usize];
+                        r[6..11].copy_from_slice(&f[..5]);
+                        pc = f[5] as usize;
+                    }
+                    0x85 if src == 1 => {
+                        push(h, &mut r, pc, p)?;
+                        pc = (pc as u64).wrapping_add(1).wrapping_add(simm) as usize;
+                    }
+                    0x8d => {
+                        let at = if v3 { dst } else { imm as usize };
+                        let to = r[..10].get(at).ok_or(Refused::Fault)?.checked_sub(1 << 32).ok_or(Refused::Fault)? >> 3;
+                        push(h, &mut r, pc, p)?;
+                        pc = to as usize;
+                    }
+                    0x85 if src == 0 || !v3 => {
+                        let price = syscall_price(imm, &r);
+                        if left < price {
+                            // Not begun: the next call begins it.
+                            spent -= 1;
+                            break;
+                        }
+                        left -= price;
+                        r[0] = syscall(&mem, imm, &r, &mut spent)?;
+                        pc += 1;
+                    }
+                    _ => {
+                        let taken = match op >> 4 {
+                            0 if op == 5 => true,
+                            c => compare(c, a, rhs, a as i64, rhs as i64)?,
+                        };
+                        pc = if taken { (pc as u64).wrapping_add(1).wrapping_add(off) as usize } else { pc + 1 };
+                    }
+                },
+                6 if v3 => {
+                    let taken = compare(op >> 4, a as u32 as u64, rhs as u32 as u64, a as i32 as i64, rhs as i32 as i64)?;
+                    pc = if taken { (pc as u64).wrapping_add(1).wrapping_add(off) as usize } else { pc + 1 };
+                }
+                c @ (4 | 7) => {
+                    if dst == 10 && !(p.version == 1 && op == 0x07 && imm & 63 == 0) {
+                        return Err(Refused::Fault);
+                    }
+                    r[dst] = if c == 7 { alu64(op, a, rhs)? } else { alu32(op, a, rhs, imm)? };
+                    pc += 1;
+                }
+                _ => return Err(Refused::Fault),
+            }
+        }
+        (h.regs, h.pc, h.spent) = (r, pc as u64, spent);
+        self.left = left;
+        if !done {
+            self.left = 0;
+            return Ok(false);
+        }
+        if r[0] != 0 {
+            return Err(Refused::Fault);
+        }
+        self.leave()?;
+        Ok(true)
+    }
+}
+
+/// An input being written over zeros.
+struct Writer<'a> {
+    b: &'a mut [u8],
+    at: usize,
+}
+
+impl Writer<'_> {
+    fn put(&mut self, part: &[u8]) {
+        self.b[self.at..self.at + part.len()].copy_from_slice(part);
+        self.at += part.len();
+    }
+}
+
+/// The `n`-th exit the message asks for: to whom above, and lamports.
+fn exit_at(b: &[u8], msg: &Message<'_>, n: u64) -> Res<(Dg, u64)> {
+    let (mut at, mut n) = (msg.body, n);
+    for _ in 0..msg.instructions {
+        let (ix, next) = instruction(b, at)?;
+        if let Some((amount, Some(to))) = moved(msg.key(ix.program)?, &ix)? {
+            if n == 0 {
+                return Ok((to, amount));
+            }
+            n -= 1;
+        }
+        at = next;
+    }
+    Err(Refused::Shape)
+}
+
+/// `x + y` or `x - y` of a signed `x`, both small.
+fn signed_add(x: u64, y: u64, out: bool) -> Res<u64> {
+    let z = if out { x.wrapping_sub(y) } else { x.wrapping_add(y) };
+    if y < LIMIT && z.wrapping_add(LIMIT) < 1 << 63 { Ok(z) } else { Err(Refused::Amount) }
+}
+
+fn push(h: &mut Head, r: &mut [u64; 11], pc: usize, p: &Prog) -> Res {
+    let d = h.depth as usize;
+    if d + 1 >= FRAMES {
+        return Err(Refused::Fault);
+    }
+    h.frame[d] = [r[6], r[7], r[8], r[9], r[10], pc as u64 + 1];
+    h.depth += 1;
+    if p.version != 1 {
+        r[10] = r[10].wrapping_add(FRAME);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn compare(op: u8, a: u64, b: u64, sa: i64, sb: i64) -> Res<bool> {
+    Ok(match op {
+        1 => a == b,
+        2 => a > b,
+        3 => a >= b,
+        4 => a & b != 0,
+        5 => a != b,
+        6 => sa > sb,
+        7 => sa >= sb,
+        10 => a < b,
+        11 => a <= b,
+        12 => sa < sb,
+        13 => sa <= sb,
+        _ => return Err(Refused::Fault),
+    })
+}
+
+#[inline(always)]
+fn alu64(op: u8, a: u64, b: u64) -> Res<u64> {
+    Ok(match op >> 4 {
+        0 => a.wrapping_add(b),
+        1 => a.wrapping_sub(b),
+        2 => a.wrapping_mul(b),
+        3 => a.checked_div(b).ok_or(Refused::Fault)?,
+        4 => a | b,
+        5 => a & b,
+        6 => a << (b & 63),
+        7 => a >> (b & 63),
+        8 if op & 8 == 0 => a.wrapping_neg(),
+        9 => a.checked_rem(b).ok_or(Refused::Fault)?,
+        10 => a ^ b,
+        11 => b,
+        12 => ((a as i64) >> (b & 63)) as u64,
+        _ => return Err(Refused::Fault),
+    })
+}
+
+#[inline(always)]
+fn alu32(op: u8, wide_a: u64, wide_b: u64, imm: u32) -> Res<u64> {
+    let (a, b) = (wide_a as u32, wide_b as u32);
+    // Sums and products keep their sign; quotients and the rest have none.
+    let signed = |x: u32| x as i32 as i64 as u64;
+    Ok(match op >> 4 {
+        0 => signed(a.wrapping_add(b)),
+        1 => signed(a.wrapping_sub(b)),
+        2 => signed(a.wrapping_mul(b)),
+        3 => a.checked_div(b).ok_or(Refused::Fault)? as u64,
+        4 => (a | b) as u64,
+        5 => (a & b) as u64,
+        6 => (a << (b & 31)) as u64,
+        7 => (a >> (b & 31)) as u64,
+        8 if op & 8 == 0 => a.wrapping_neg() as u64,
+        9 => a.checked_rem(b).ok_or(Refused::Fault)? as u64,
+        10 => (a ^ b) as u64,
+        11 => b as u64,
+        12 => ((a as i32) >> (b & 31)) as u32 as u64,
+        // The bytes' order.
+        13 => match (op & 8 != 0, imm) {
+            (false, 16) => wide_a & 0xFFFF,
+            (false, 32) => wide_a & 0xFFFF_FFFF,
+            (false, 64) => wide_a,
+            (true, 16) => (wide_a as u16).swap_bytes() as u64,
+            (true, 32) => a.swap_bytes() as u64,
+            (true, 64) => wide_a.swap_bytes(),
+            _ => return Err(Refused::Fault),
+        },
+        _ => return Err(Refused::Fault),
+    })
+}
+
+/// The memory of a run: its regions, each where it is and how long.
+struct Memory<'a> {
+    stack: (*mut u8, u64),
+    heap: (*mut u8, u64),
+    input: (*mut u8, u64),
+    ro: &'a [u8],
+    ro_at: u64,
+}
+
+impl Memory<'_> {
+    /// `n` bytes at `at` that may be written.
+    #[inline(always)]
+    fn ram(&self, at: u64, n: u64) -> Res<*mut u8> {
+        let (r, most) = match at >> 32 {
+            2 => (self.stack, STACK as u64),
+            3 => (self.heap, HEAP as u64),
+            4 => (self.input, self.input.1),
+            _ => return Err(Refused::Fault),
+        };
+        let lo = at & 0xFFFF_FFFF;
+        if n > r.1 || lo > r.1 - n {
+            return Err(if n <= most && lo <= most - n { Refused::Memory } else { Refused::Fault });
+        }
+        // SAFETY: inside the region.
+        Ok(unsafe { r.0.add(lo as usize) })
+    }
+
+    /// `n` bytes at `at` that may be read.
+    #[inline(always)]
+    fn any(&self, at: u64, n: u64) -> Res<*const u8> {
+        if matches!(at >> 32, 2..=4) {
+            return self.ram(at, n).map(|p| p.cast_const());
+        }
+        let off = at.wrapping_sub(self.ro_at);
+        let len = self.ro.len() as u64;
+        if at < self.ro_at || n > len || off > len - n { Err(Refused::Fault) } else { Ok(self.ro[off as usize..].as_ptr()) }
+    }
+
+    /// `n` bytes at `at`, in order to read them.
+    fn slice(&self, at: u64, n: u64) -> Res<&[u8]> {
+        if n == 0 {
+            return Ok(&[]);
+        }
+        // SAFETY: mapped, and not written while it is held.
+        self.any(at, n).map(|p| unsafe { core::slice::from_raw_parts(p, n as usize) })
+    }
+
+    #[inline(always)]
+    fn load(&self, at: u64, op: u8) -> Res<u64> {
+        // SAFETY: mapped.
+        unsafe {
+            Ok(match op {
+                0x79 => self.any(at, 8)?.cast::<u64>().read_unaligned(),
+                0x61 => self.any(at, 4)?.cast::<u32>().read_unaligned() as u64,
+                0x69 => self.any(at, 2)?.cast::<u16>().read_unaligned() as u64,
+                _ => self.any(at, 1)?.read() as u64,
+            })
+        }
+    }
+
+    #[inline(always)]
+    fn store(&self, at: u64, op: u8, v: u64) -> Res {
+        // SAFETY: mapped.
+        unsafe {
+            match op & 0x18 {
+                0x18 => self.ram(at, 8)?.cast::<u64>().write_unaligned(v),
+                0x00 => self.ram(at, 4)?.cast::<u32>().write_unaligned(v as u32),
+                0x08 => self.ram(at, 2)?.cast::<u16>().write_unaligned(v as u16),
+                _ => self.ram(at, 1)?.write(v as u8),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The syscalls the execution book has, by the hashes of their names.
+mod sys {
+    pub const LOG: u32 = 0x2075_59bd;
+    pub const LOG_64: u32 = 0x5c2a_3178;
+    pub const LOG_UNITS: u32 = 0x52ba_5096;
+    pub const MEMCPY: u32 = 0x717c_c4a3;
+    pub const MEMMOVE: u32 = 0x4343_71f8;
+    pub const MEMSET: u32 = 0x3770_fb22;
+    pub const MEMCMP: u32 = 0x5fdc_de31;
+    pub const STACK_HEIGHT: u32 = 0x8553_2d94;
+}
+
+/// What a syscall costs here.
+fn syscall_price(number: u32, r: &[u64; 11]) -> u64 {
+    // More than any run may ask for: refused when it is made.
+    let n = |x: u64| x.min(1 << 16);
+    price::SYSCALL
+        + match number {
+            sys::LOG => 20 * n(r[2]),
+            sys::MEMCMP => 10 * n(r[3]),
+            _ => n(r[3]) / 100,
+        }
+}
+
+fn syscall(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64) -> Res<u64> {
+    let mut units = |n: u64| {
+        *spent = spent.checked_add(n).filter(|s| *s <= UNITS).ok_or(Refused::Fault)?;
+        Ok(())
+    };
+    let bulk = |n: u64| (n / 250).max(10);
+    let (a, b, n) = (r[1], r[2], r[3]);
+    match number {
+        sys::LOG => {
+            units(b.max(100))?;
+            core::str::from_utf8(m.slice(a, b)?).map_err(|_| Refused::Fault)?;
+        }
+        sys::LOG_64 | sys::LOG_UNITS => units(100)?,
+        sys::STACK_HEIGHT => {
+            units(100)?;
+            return Ok(1);
+        }
+        sys::MEMCPY | sys::MEMMOVE => {
+            units(bulk(n))?;
+            if number == sys::MEMCPY && n != 0 && a.abs_diff(b) < n {
+                return Err(Refused::Fault);
+            }
+            if n != 0 {
+                let (from, to) = (m.any(b, n)?, m.ram(a, n)?);
+                // SAFETY: both mapped for `n` bytes.
+                unsafe { core::ptr::copy(from, to, n as usize) };
+            }
+        }
+        sys::MEMSET => {
+            units(bulk(n))?;
+            if n != 0 {
+                // SAFETY: mapped for `n` bytes.
+                unsafe { core::ptr::write_bytes(m.ram(a, n)?, b as u8, n as usize) };
+            }
+        }
+        sys::MEMCMP => {
+            units(bulk(n))?;
+            let (x, y) = (m.slice(a, n)?, m.slice(b, n)?);
+            let d = x.iter().zip(y).find(|(x, y)| x != y).map_or(0, |(x, y)| *x as i32 - *y as i32);
+            if r[4] % 4 != 0 {
+                return Err(Refused::Fault);
+            }
+            // SAFETY: mapped for 4 bytes.
+            unsafe { m.ram(r[4], 4)?.cast::<i32>().write_unaligned(d) };
+        }
+        _ => return Err(Refused::Syscall),
+    }
+    Ok(0)
+}
+
+/// The words of a sealed program ([`Prog`]), after the four bytes of `0xFF` a key's payload begins with.
+#[cfg(feature = "std")]
+pub fn program_words(key: &Key, version: u64, entry: usize, code: &[u64], ro: &[u8]) -> alloc::vec::Vec<u64> {
+    let mut w = alloc::vec![PROGRAM_MAGIC];
+    w.extend(dg(key));
+    w.extend([version, entry as u64, code.len() as u64, ro.len() as u64]);
+    w.extend(code);
+    w.extend(ro.chunks(8).map(|c| {
+        let mut b = [0; 8];
+        b[..c.len()].copy_from_slice(c);
+        u64::from_le_bytes(b)
+    }));
+    w
+}

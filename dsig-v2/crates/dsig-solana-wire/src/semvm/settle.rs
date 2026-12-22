@@ -6,9 +6,13 @@
 //! the digests, and what the vault compares with a batch's header is made of the same ones: its chain of deposits, and the tree of exits.
 //!
 //! A vault that settles by proof is opened with a [`name`]: the instance, and the keys whose checks count.
+//!
+//! A proof also names what it does not check, by the digest of the claims. L1 takes nobody's word for them: a batch that leaves any
+//! settles only beside an account in which this program established the same claims, in the same order ([`crate::claim_run`]).
 
 use super::machine::{Refused, SETTLED, STATEMENT_WORDS, c, bytes};
 use crate::bridge_vault::{EXIT_DEPTH, deposit_link, exit_leaf};
+use crate::claim_run::{Head, shows};
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
 
@@ -113,10 +117,14 @@ impl Batch {
         Ok(())
     }
 
-    /// Everything is told, nothing is left to be claimed, and the vault named `is` settles by the key `key`, one of `keys`.
-    pub fn is_whole(&self, h: &impl Keccak256Oracle, is: &[u8], key: &[u64], keys: &[u8]) -> Result<(), Refused> {
-        if self.begun != 1 || self.told != [self.deposits, self.exits] || self.claims != ZERO {
+    /// Everything is told, whatever the proof leaves to be claimed `claims` established, and the vault named `is` settles by the key
+    /// `key`, one of `keys`.
+    pub fn is_whole(&self, h: &impl Keccak256Oracle, is: &[u8], key: &[u64], keys: &[u8], claims: Option<&Head>) -> Result<(), Refused> {
+        if self.begun != 1 || self.told != [self.deposits, self.exits] {
             return Err(Refused::Flows);
+        }
+        if self.claims != ZERO && !claims.is_some_and(|c| shows(c, &self.vault, &self.instance, &self.claims)) {
+            return Err(Refused::Claims);
         }
         if keys.len() > 32 * MAX_KEYS || keys.len() % 32 != 0 || !keys.chunks_exact(32).any(|k| k == bytes(key)) || name(h, &self.instance, keys) != is {
             return Err(Refused::Key);

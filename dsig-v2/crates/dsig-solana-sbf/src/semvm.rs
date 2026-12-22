@@ -32,14 +32,14 @@ fn words_mut(b: &mut [u8]) -> Result<&mut [u64], ProgramError> {
 }
 
 /// The words of a sealed key, given its account's data.
-fn key(v: &[u8]) -> Result<&[u64], ProgramError> {
+pub(super) fn key(v: &[u8]) -> Result<&[u64], ProgramError> {
     if v.len() < KEY_AT || &v[..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {
         return Err(STATE);
     }
     words(v.get(KEY_AT..VK_HEADER_BYTES + rd_u32(v, VK_TOTAL_LEN) as usize).ok_or(STATE)?)
 }
 
-fn digest_words(d: &[u8; 32]) -> [u64; 4] {
+pub(super) fn digest_words(d: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| rd_u64(d, 8 * i))
 }
 
@@ -129,8 +129,9 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             }
             b.flows(&SolKeccak256, data[0], &data[1..]).map_err(|e| ProgramError::Custom(e as u32))
         }
-        // Data: the digests of the keys the vault settles by. Accounts: payer (signer), vault, check.
-        (CHECK_SETTLE, [payer, vault, check]) => {
+        // Data: the digests of the keys the vault settles by. Accounts: payer (signer), vault, check; and when the proof leaves claims,
+        // the account in which this program established them, whoever's it is.
+        (CHECK_SETTLE, [payer, vault, check, claims @ ..]) if claims.len() < 2 => {
             let v = super::bridge::vault_of(id, vault)?;
             let owned = check.owned_by(id);
             let mut d = check.try_borrow_mut()?;
@@ -143,7 +144,16 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             if bytes_of(&b.vault) != vault.address().as_ref() {
                 return Err(STATE);
             }
-            b.is_whole(&SolKeccak256, &v[V_EXECUTION..], &key, data).map_err(|e| ProgramError::Custom(e as u32))?;
+            let shown = match claims {
+                [c] if c.owned_by(id) => Some(c.try_borrow()?),
+                [] => None,
+                _ => return Err(STATE),
+            };
+            let shown = match &shown {
+                Some(c) => Some(crate::claim_run::head(c).ok_or(STATE)?),
+                None => None,
+            };
+            b.is_whole(&SolKeccak256, &v[V_EXECUTION..], &key, data, shown).map_err(|e| ProgramError::Custom(e as u32))?;
             w[c::PHASE] = SETTLED;
             Ok(())
         }

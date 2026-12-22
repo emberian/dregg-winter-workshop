@@ -362,6 +362,8 @@ const SYSVAR_INSTRUCTIONS: Pubkey = Pubkey::from_str_const("Sysvar1nstructions11
 const DREGG: Pubkey = Pubkey::new_from_array([0xD9; 32]);
 const LEASE_SLOTS: u64 = 100;
 const BOND: u64 = 1_000;
+/// Slots past the lease after which a vault of a step ledger may be frozen.
+const WIND_SLOTS: u64 = 500;
 
 /// The Ed25519 precompile's decision, for instructions that carry all their data. LiteSVM has the
 /// real one behind a feature that needs OpenSSL. A builtin has to cost a unit; the precompile is free.
@@ -478,7 +480,8 @@ impl L1 {
         let committee: Vec<SigningKey> = (100..104).map(user).collect();
         let roster = roster_of(&vault, 0, &committee, 1);
         let mut l = L1 { svm, payer, operator, vault, committee, roster };
-        let numbers = [LEASE_SLOTS, 50, BOND].map(u64::to_le_bytes).concat();
+        let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
+        let numbers = [LEASE_SLOTS, 50, BOND, wind].map(u64::to_le_bytes).concat();
         let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
@@ -546,10 +549,15 @@ impl L1 {
     }
 
     fn deposit(&mut self, amount: u64, to: Address) {
-        let data = [&[l1::DEPOSIT][..], &amount.to_le_bytes(), &solana_key(&to)].concat();
+        self.deposit_for(amount, to, &[]).unwrap();
+    }
+
+    /// The same, with the address that gets it back from a frozen vault, if it is another.
+    fn deposit_for(&mut self, amount: u64, to: Address, back: &[u8]) -> TransactionResult {
+        let data = [&[l1::DEPOSIT][..], &amount.to_le_bytes(), &solana_key(&to), back].concat();
         let record = self.record(l1::DEPOSIT_SEED, self.vault_u64(l1::V_DEPOSITS));
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(record), ro(Pubkey::default())];
-        self.send(&[self.ix(accounts, data)], false).unwrap();
+        self.send(&[self.ix(accounts, data)], false)
     }
 
     /// The deposits recorded and not taken in, read from L1's accounts.
@@ -2555,4 +2563,510 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
             println!("{limbs} words, {what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());
         }
     }
+}
+
+// --- Claims L1 establishes itself ---
+
+use dsig_solana_wire::claim_run::{self as claimed, Refused as Unshown};
+use dsig_solana_wire::wind_out;
+use panzk_zkvm::solana_squared::step::l1_claims::{self, Script, Show};
+
+/// Units a call that carries a transaction on may spend, by its count and by the validator's: so few that it stops inside the bytecode.
+const GO: u32 = 250_000;
+
+fn unshown(e: Unshown) -> String {
+    format!(", Custom({}))", e as u32)
+}
+
+impl L1 {
+    /// Seal the programs of `chain`, and have L1 hash each: the sealed accounts, their records, and what it cost.
+    fn seal_programs(&mut self, chain: &Chain) -> (Vec<Pubkey>, Vec<Pubkey>, Spent) {
+        let (mut sealed, mut records, mut spent) = (Vec::new(), Vec::new(), Spent::default());
+        for w in l1_claims::programs(chain) {
+            let k = self.seal_words(w);
+            let record = Pubkey::find_program_address(&[claimed::RECORD_SEED, &k.digest], &PROGRAM).0;
+            let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(k.account), rw(record), ro(Pubkey::default())];
+            loop {
+                let ix = self.ix(accounts.clone(), [&[l1::CLAIMS_PROGRAM][..], &1_200_000u32.to_le_bytes()].concat());
+                spent.add(self.send_in(&[ix], false, 1_400_000)).unwrap();
+                if claimed::record(&self.svm.get_account(&record).unwrap().data).is_some_and(|r| r.done == 1) {
+                    break;
+                }
+            }
+            (sealed.push(k.account), records.push(record));
+        }
+        (sealed, records, spent)
+    }
+
+    /// Make an account of claims for `script`.
+    fn open_claims(&mut self, opening: &[u8], script: &Script, records: &[Pubkey], salt: u8) -> (Pubkey, TransactionResult) {
+        let new = Keypair::new_from_array([salt; 32]);
+        let lamports = self.svm.minimum_balance_for_rent_exemption(script.space);
+        let data = [&0u32.to_le_bytes()[..], &lamports.to_le_bytes(), &(script.space as u64).to_le_bytes(), PROGRAM.as_ref()].concat();
+        let payer = AccountMeta::new(self.payer.pubkey(), true);
+        let make = L1Instruction { program_id: Pubkey::default(), accounts: vec![payer.clone(), AccountMeta::new(new.pubkey(), true)], data };
+        let mut accounts = vec![payer, ro(self.vault), rw(new.pubkey())];
+        accounts.extend(records.iter().map(|r| ro(*r)));
+        let open = self.ix(accounts, [&[l1::CLAIMS_OPEN][..], opening].concat());
+        self.svm.expire_blockhash();
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(400_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&self.payer.pubkey(), &[make, open], self.svm.latest_blockhash(), config).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(m), &[&self.payer, &new]).unwrap();
+        (new.pubkey(), self.svm.send_transaction(tx))
+    }
+
+    /// Show one claim.
+    fn show(&mut self, claims: Pubkey, s: &Script, show: &Show, sealed: &[Pubkey]) -> Result<Spent, String> {
+        let mut spent = Spent::default();
+        let payer = AccountMeta::new(self.payer.pubkey(), true);
+        let signed = |l: &Self, op: u8, data: &[u8], by: &[l1_claims::Signed]| {
+            let accounts = vec![payer.clone(), rw(claims), ro(SYSVAR_INSTRUCTIONS)];
+            [ed25519_ix(by), l.ix(accounts, [&[op, 0][..], data].concat())]
+        };
+        match show {
+            Show::Call { op, data, signed: by } if by.is_empty() => {
+                spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], [&[*op][..], data].concat())], false))?;
+            }
+            Show::Call { op, data, signed: by } => spent.add(self.send(&signed(self, *op, data, by), false))?,
+            Show::Transaction { message, accounts, begin, signed: by } => {
+                for (at, bytes) in [(0, message), (claimed::data_at(s.stack, s.heap), accounts)] {
+                    for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+                        let data = [&[l1::CLAIMS_WRITE][..], &((at + i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+                        spent.add(self.send(&[self.ix(vec![payer.clone(), rw(claims)], data)], false))?;
+                    }
+                }
+                spent.add(self.send(&signed(self, l1::CLAIMS_BEGIN, begin, by), false))?;
+                loop {
+                    let mut d = self.svm.get_account(&claims).unwrap().data;
+                    let h = claimed::split(&mut d).unwrap().0;
+                    if h.phase == claimed::IDLE {
+                        break;
+                    }
+                    let mut accounts = vec![payer.clone(), rw(claims)];
+                    accounts.extend(sealed.iter().map(|k| ro(*k)));
+                    let data = [&[l1::CLAIMS_GO][..], &GO.to_le_bytes()].concat();
+                    spent.add(self.send_in(&[self.ix(accounts, data)], false, GO))?;
+                }
+            }
+        }
+        Ok(spent)
+    }
+
+    /// Whether the batch of `check` is the vault's, given an account of claims or none.
+    fn settle_check(&mut self, check: Pubkey, keys: &[[u8; 32]], claims: Option<Pubkey>) -> Result<Spent, String> {
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(check)];
+        accounts.extend(claims.map(ro));
+        let mut spent = Spent::default();
+        spent.add(self.send(&[self.ix(accounts, [&[l1::CHECK_SETTLE][..], keys.as_flattened()].concat())], false))?;
+        Ok(spent)
+    }
+}
+
+/// A vault's ledger that runs mainnet's token program, and a batch of it that leaves eight claims, each with its proof: a floor; a
+/// run of the token program with a transfer and an exit; an Ed25519 key's leg and the transaction that spends it; two legs alone,
+/// under the Ed25519 key and under a program's circuit; and a change of key with its consent and floor. With `stolen`, the run's
+/// evidence says that all of alice's tokens went to bob.
+struct Claimed {
+    world: World,
+    of: StepChain,
+    chain: Chain,
+    genesis: StepLedger,
+    deposits: Vec<(Root, u64)>,
+    exits: Vec<(Root, u64)>,
+    batch: Batch,
+    proofs: Vec<Proof>,
+}
+
+fn claiming(vault: &Address, stolen: bool) -> Claimed {
+    let (u, holder) = (users(), user(66));
+    let (alice, bob, carol) = (addr(&u.alice), addr(&u.bob), addr(&u.carol));
+    let (naive, one_row) = (&admissions()[0], &admissions()[1]);
+    let short = claims::vk_of;
+    let commitment = |v: u64| step::short(&cell_commitment(v));
+    let mut w = World { registry: registry(), ..World::default() };
+    let id = solana_key(vault);
+    let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
+    let programs = Programs { deployed: programs, token: TOKEN, reserved: Reserved::runtime() };
+    let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
+    let of = StepChain { id, profile: E80, solana: Some(w.add(chain.clone())) };
+    let images = [
+        of_token(USD_MINT, mint_bytes(1_000)),
+        of_token(ata(&u.alice), token_bytes(&USD_MINT, &alice, 1_000)),
+        of_token(ata(&u.bob), token_bytes(&USD_MINT, &bob, 0)),
+    ];
+    let accounts = images.iter().map(|a| (root_of(&a.pubkey), step_account(a).unwrap())).collect();
+    let genesis = StepLedger::genesis(accounts, &[step::mint_entry(&root_of(&USD_MINT))]).unwrap();
+    let images = images.into_iter().map(|a| (a.pubkey, a)).collect();
+    let mut c = Claiming { b: Batch::new(of.instance(), &genesis), chain: chain.clone(), images, proofs: Vec::new() };
+    let signer = VkDesc::Signer(addr(&holder));
+    for vk in [short(&signer), short(&naive.desc(&u.carol)), short(&one_row.desc(&u.carol))] {
+        c.b.register(vk).unwrap();
+    }
+    c.b.create(root_of(&HOLDER), short(&signer), None, [1; 4]).unwrap();
+    c.b.create(root_of(&CELL), short(&naive.desc(&u.carol)), Some(step::short(&naive.prog.digest())), commitment(1_000)).unwrap();
+    c.proofs.push(naive.proof(&u.carol));
+    let deposits = [(alice, 100_000), (HOLDER, 20_000)];
+    deposits.iter().for_each(|(to, n)| c.deposit(*to, *n));
+    let run = [token_transfer(&u.alice, &u.bob, 250), transfer(alice, true, bob, 7), exit_to(alice, 30_000, carol)];
+    if stolen {
+        // The message moves 250 dollars. The writes, which balance, move them all.
+        let m = message(&c.chain, 0, &alice, &run);
+        let before = message_accounts(&m).unwrap().iter().filter_map(|k| c.images.get(k).cloned()).collect();
+        let signature = u.alice.sign(&m).to_bytes();
+        let (mut t, p, _) = claims::solana_transaction(&c.chain, m, vec![signature], before, vec![], [4; 32]).unwrap();
+        for (k, a) in &mut t.writes {
+            if let Account::Svm { token: Some((_, n)), .. } = a {
+                *n = if *k == root_of(&ata(&u.bob)) { 1_000 } else { 0 };
+            }
+        }
+        c.b.transaction(&t).unwrap();
+        c.proofs.push(p);
+        let (batch, proofs) = (c.b, c.proofs);
+        let deposits = deposits.map(|(to, n)| (root_of(&to), n)).to_vec();
+        return Claimed { world: w, of, chain, genesis, deposits, exits: vec![(root_of(&carol), 30_000)], batch, proofs };
+    }
+    c.send(&u.alice, &run, None);
+    let signed = |d: Digest| Proof::Signed { desc: signer.clone(), signature: holder.sign(&d).to_bytes() };
+    c.send(&u.alice, &[transfer(HOLDER, false, bob, 3_000)], Some((HOLDER, [2; 4], -3_000, &signed)));
+    let (tx, com, moves) = (tx_of(&[5; 4], &[], [HOLDER, CELL].iter().map(root_of)), [[4; 4], commitment(1_000 - DEBIT)], [-9i64, 9].map(Moves::lamports));
+    let usage = |i: usize| step::wide(&c.b.leg_digest(&tx, &root_of(&[HOLDER, CELL][i]), &com[i], &moves[i]).unwrap());
+    let both = [signed(usage(0)), naive.leg_for(&u.carol, &usage(1), 1_000)];
+    c.proofs.extend(both);
+    let legs = (0..2).map(|i| StepLeg { key: root_of(&[HOLDER, CELL][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
+    c.b.transaction(&Transaction { salt: [5; 4], legs, ..Transaction::default() }).unwrap();
+    let next = short(&one_row.desc(&u.carol));
+    c.b.upgrade(root_of(&CELL), next).unwrap();
+    let agreed = claims::consent_digest(&of.instance(), &root_of(&CELL), &next, 1);
+    c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
+    c.proofs.push(one_row.proof(&u.carol));
+    let deposits = deposits.map(|(to, n)| (root_of(&to), n)).to_vec();
+    Claimed { world: w, of, chain, genesis, deposits, exits: vec![(root_of(&carol), 30_000)], batch: c.b, proofs: c.proofs }
+}
+
+/// The L1 code, run here, finds out the claims the batch's proof names, from what the bundle's proofs are of: the run of the token
+/// program among them ends as the execution book's does. Of a transaction that did something else it finds what it did do.
+#[test]
+fn l1_finds_out_what_a_batch_claims() {
+    let vault = L1::vault_address().to_bytes();
+    let c = claiming(&vault, false);
+    let made = c.batch.claims().to_vec();
+    assert_eq!((made.len(), c.proofs.len()), (8, 8));
+    claims::discharge(&c.world, &c.of, &made, &ClaimBundle { proofs: c.proofs.clone(), pq: None }).unwrap();
+    let s = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
+    assert_eq!(l1_claims::rehearse(&c.world, &c.of, &s).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
+    // Every prefix is another digest.
+    let mut fewer = s.clone();
+    fewer.shows.pop();
+    assert_ne!(l1_claims::rehearse(&c.world, &c.of, &fewer).unwrap(), l1_claims::digest(&c.of, &made).unwrap());
+    let false_one = claiming(&vault, true);
+    let made = false_one.batch.claims().to_vec();
+    let s = l1_claims::script(&false_one.world, &false_one.of, &made, &false_one.proofs).unwrap();
+    assert_ne!(l1_claims::rehearse(&false_one.world, &false_one.of, &s).unwrap(), l1_claims::digest(&false_one.of, &made).unwrap());
+}
+
+/// L1 settles a batch that leaves claims, on nobody's word: it establishes each by running it. The whole committee signs every
+/// header here, and L1 refuses the batch without its claims, with one left out, with one bit of what shows one changed, and a batch
+/// whose claimed writes are not what the transaction's bytecode does.
+#[test]
+fn l1_settles_claims_whoever_signs() {
+    let (vault, carol) = (L1::vault_address(), addr(&users().carol));
+    let c = claiming(&vault.to_bytes(), false);
+    let made = c.batch.claims().to_vec();
+    // The circuits are admitted by their proofs off chain; on L1 their programs run.
+    claims::discharge(&c.world, &c.of, &made, &ClaimBundle { proofs: c.proofs.clone(), pq: None }).unwrap();
+    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
+    let opening = l1_claims::opening(&c.world, &c.of, &script).unwrap();
+    let (counts, programs) = room::<BinExt192>("claims");
+    let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let words = proof.words().unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let name = settle::name(&H, &c.of.instance(), &digest);
+    let mut l = L1::open_with(&c.genesis.commitment(), name);
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    for (to, n) in &c.deposits {
+        l.deposit(*n, *claimed::bytes(to));
+    }
+    let key = l.seal(&proof, &programs);
+    assert_eq!(key.digest, digest);
+    let (check, _) = l.upload(&key, &words, 50);
+    let (checked, _) = l.check(&key, check, &words).unwrap();
+    // The flows, which `tell` follows by a settlement without claims: refused.
+    assert_eq!(l.tell(check, &c.deposits, &c.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
+    let above = [Exit { recipient: carol, amount: 30_000 }];
+    let h = Header { inbox: 2, ..header_of(&l, &c.genesis.commitment(), after.commitment(), &above) };
+    let all = [0, 1, 2, 3];
+    assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
+
+    let (sealed, records, hashed) = l.seal_programs(&c.chain);
+    println!("the token program hashed on L1, once: {} units in {} transactions", hashed.units, hashed.calls);
+    // Each claim shown, but the last.
+    let (a, opened) = l.open_claims(&opening, &script, &records, 70);
+    opened.unwrap();
+    let mut spent = Spent::default();
+    let (last, first) = script.shows.split_last().unwrap();
+    for (show, claim) in first.iter().zip(&made) {
+        let s = l.show(a, &script, show, &sealed).unwrap();
+        println!("  {}: {} units in {} transactions", format!("{claim:?}").split(' ').next().unwrap(), s.units, s.calls);
+        spent = Spent { calls: spent.calls + s.calls, units: spent.units + s.units, most: spent.most.max(s.most) };
+    }
+    assert_eq!(l.settle_check(check, &[digest], Some(a)).unwrap_err(), no(Unchecked::Claims), "one left out");
+    // One bit of the evidence: of an account before, which leaves another claim, and of the message, a signature's leg, the state a
+    // program leaves and the circuit of a floor.
+    let bent = |l: &mut L1, salt: u8, which: usize, f: &dyn Fn(&mut Show)| -> Result<Pubkey, String> {
+        let (b, r) = l.open_claims(&opening, &script, &records, salt);
+        r.unwrap();
+        let mut shows = script.shows.clone();
+        f(&mut shows[which]);
+        for s in &shows {
+            l.show(b, &script, s, &sealed)?;
+        }
+        Ok(b)
+    };
+    let at = |of: fn(&Claim) -> bool| made.iter().position(of).unwrap();
+    let (evidence, leg) = (at(|c| matches!(c, Claim::Evidence { .. })), at(|c| matches!(c, Claim::Leg { .. })));
+    let of_program = made.iter().rposition(|c| matches!(c, Claim::Leg { .. })).unwrap();
+    let floor = bent(&mut l, 71, 0, &|s| if let Show::Call { data, .. } = s { data[60] ^= 1 }).unwrap();
+    assert_eq!(l.settle_check(check, &[digest], Some(floor)).unwrap_err(), no(Unchecked::Claims));
+    // Lamports of the first account written, which is alice's.
+    let richer = bent(&mut l, 72, evidence, &|s| if let Show::Transaction { accounts, .. } = s { accounts[8] ^= 1 }).unwrap();
+    assert_eq!(l.settle_check(check, &[digest], Some(richer)).unwrap_err(), no(Unchecked::Claims));
+    for (salt, which, why, f) in [
+        (73, evidence, Unshown::Signature, &(|s: &mut Show| if let Show::Transaction { message, .. } = s { *message.last_mut().unwrap() ^= 1 }) as &dyn Fn(&mut Show)),
+        (74, leg, Unshown::Signature, &|s| if let Show::Call { data, .. } = s { data[70] ^= 1 }),
+        (75, of_program, Unshown::Program, &|s| if let Show::Call { data, .. } = s { data[1 + 32 + 96 + 40 + 50 + 8] ^= 1 }),
+    ] {
+        let e = bent(&mut l, salt, which, f).unwrap_err();
+        assert!(e.ends_with(&unshown(why)), "{e} for {why:?}");
+    }
+    // Another ledger's configuration is none of this vault's.
+    let mut other = opening.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let (b, r) = l.open_claims(&other, &script, &records, 76);
+    r.unwrap();
+    for s in &script.shows {
+        if l.show(b, &script, s, &sealed).is_err() {
+            break;
+        }
+    }
+    assert_eq!(l.settle_check(check, &[digest], Some(b)).unwrap_err(), no(Unchecked::Claims));
+
+    // All of them, and the batch settles.
+    let s = l.show(a, &script, last, &sealed).unwrap();
+    println!("{} claims established on L1 in {} transactions, {} units, at most {}; the proof checked in {}, {} units", made.len(), spent.calls + s.calls, spent.units + s.units, spent.most, checked.calls, checked.units);
+    l.settle_check(check, &[digest], Some(a)).unwrap();
+    l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap();
+    // An exit of less than an account's rent goes to one that is there.
+    l.svm.airdrop(&Pubkey::new_from_array(carol), 1_000_000).unwrap();
+    l.claim(&h, &above, 0, 30_000).unwrap();
+    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(carol)), Some(1_030_000));
+    let was = l.svm.get_balance(&l.payer.pubkey()).unwrap();
+    let close = l.ix(vec![AccountMeta::new(l.payer.pubkey(), true), rw(a)], vec![l1::CLAIMS_CLOSE]);
+    l.send(&[close], false).unwrap();
+    assert!(l.svm.get_balance(&l.payer.pubkey()).unwrap() > was);
+
+    // The false batch has a proof, and all four sign its header. What L1 establishes of its message is not what it claims.
+    let c = claiming(&vault.to_bytes(), true);
+    let made = c.batch.claims().to_vec();
+    let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs).unwrap();
+    let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let words = proof.words().unwrap();
+    let mut l = L1::open_with(&c.genesis.commitment(), name);
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    for (to, n) in &c.deposits {
+        l.deposit(*n, *claimed::bytes(to));
+    }
+    let key = l.seal(&proof, &programs);
+    assert_eq!(key.digest, digest, "one key, true or false");
+    let (check, _) = l.upload(&key, &words, 50);
+    l.check(&key, check, &words).unwrap();
+    assert_eq!(l.tell(check, &c.deposits, &c.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
+    let (sealed, records, _) = l.seal_programs(&c.chain);
+    let (a, r) = l.open_claims(&l1_claims::opening(&c.world, &c.of, &script).unwrap(), &script, &records, 70);
+    r.unwrap();
+    for s in &script.shows {
+        l.show(a, &script, s, &sealed).unwrap();
+    }
+    assert_eq!(l.settle_check(check, &[digest], Some(a)).unwrap_err(), no(Unchecked::Claims), "a theft");
+    let h = Header { inbox: 2, ..header_of(&l, &c.genesis.commitment(), after.commitment(), &above) };
+    assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
+}
+
+// --- The end of a vault ---
+
+impl L1 {
+    fn wind_out(&mut self) -> TransactionResult {
+        self.send(&[self.ix(vec![rw(self.vault)], vec![l1::WIND_OUT])], false)
+    }
+
+    fn reclaim(&mut self, i: u64, to: Address) -> TransactionResult {
+        let accounts = vec![rw(self.vault), rw(self.record(l1::DEPOSIT_SEED, i)), rw(Pubkey::new_from_array(to))];
+        self.send(&[self.ix(accounts, vec![l1::RECLAIM])], false)
+    }
+
+    /// Ask for the lamports of the account whose place is `place`, for `to`: `data` from [`StepLedger::escape`], and what shows the
+    /// holder's consent.
+    fn escape(&mut self, place: u32, to: Address, data: &[u8], signed: Option<(l1_claims::Signed, Vec<u8>)>, run: Option<Pubkey>) -> TransactionResult {
+        let chunk = place >> l1::ESCAPE_BITS;
+        let paid = Pubkey::find_program_address(&[l1::ESCAPE_SEED, self.vault.as_ref(), &chunk.to_le_bytes()], &PROGRAM).0;
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(paid), rw(Pubkey::new_from_array(to)), ro(Pubkey::default())];
+        let mut data = [&[l1::ESCAPE][..], data].concat();
+        accounts.extend(run.map(ro));
+        let mut all = Vec::new();
+        if let Some((s, of)) = signed {
+            accounts.push(ro(SYSVAR_INSTRUCTIONS));
+            data.push(0);
+            data.extend(of);
+            all.push(ed25519_ix(&[s]));
+        }
+        all.push(self.ix(accounts, data));
+        self.send_in(&all, false, 1_000_000)
+    }
+
+    /// Have L1 read the one-time signature of `keys` that sends the account at `key` to `to`.
+    fn consent(&mut self, salt: u64, key: &Root, keys: &Keys, to: Address) -> Result<Pubkey, String> {
+        let run = self.run_address(salt);
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(run), ro(Pubkey::default())];
+        let vk = keys.vk();
+        let data = [&[l1::ESCAPE_CONSENT][..], &salt.to_le_bytes(), claimed::bytes(key), claimed::bytes(&vk), &to].concat();
+        if let r @ Err(_) = self.send(&[self.ix(accounts, data)], false) {
+            return Err(error_of(r));
+        }
+        let s = keys.sign(dsig_solana_wire::ledger_run::LAST_KEY, &wind_out::consent(&self.vault.to_bytes(), key, &to)).unwrap();
+        let le = |l: &[Root]| l.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let pairs: Vec<Root> = s.pairs.iter().flat_map(|(x, y)| [*x, *y]).collect();
+        let mut items: Vec<Vec<u8>> = pairs.chunks(2 * PAIRS).map(|c| [&[dsig_solana_wire::ledger_run::PAIRS, (c.len() / 2) as u8][..], &le(c)].concat()).collect();
+        items.push([&[dsig_solana_wire::ledger_run::KEY_PATH][..], &le(&s.path)].concat());
+        self.run_batch(run, &items).map(|_| run)
+    }
+}
+
+/// The operator and the committee are gone, with accounts in the settled ledger, an exit nobody claimed and deposits no batch took. Once
+/// the slots are over anybody freezes the vault, and everything in it goes to whose it is, once: the vault is left with its rent.
+#[test]
+fn a_dead_committee_locks_nothing() {
+    let (u, vault) = (users(), L1::vault_address());
+    let (bob, carol, holder, owner) = (addr(&u.bob), addr(&u.carol), user(66), user(67));
+    let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    let genesis = c.ledger.clone();
+    let name: Vec<u8> = c.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
+    let rent = l.svm.get_balance(&l.vault).unwrap();
+    let of = |k: &Address| root_of(k);
+    // Four accounts: of one-time keys, of an Ed25519 key, of a program's owner, and a Solana account.
+    let (prog, circuit) = ([1; 50], [2; 50]);
+    let (signer, program) = (claims::vk_of(&VkDesc::Signer(addr(&holder))), claims::vk_of(&VkDesc::Program { prog, circuit, owner: addr(&owner) }));
+    let taken = [(A, 5_000_000), (HOLDER, 700_000), (CELL, 60_000), (carol, 900_000)];
+    taken.iter().for_each(|(to, n)| l.deposit(*n, *to));
+    let mut b = c.batch();
+    for (k, vk) in [(HOLDER, signer), (CELL, program)] {
+        b.register(vk).unwrap();
+        b.create(of(&k), vk, None, [1; 4]).unwrap();
+    }
+    taken.iter().for_each(|(to, n)| b.deposit(of(to), *n).unwrap());
+    let t = c.transaction(&b, &[(0, -1_000_000), (1, 1_000_000)], vec![]);
+    b.transaction(&t).unwrap();
+    let t = c.transaction(&b, &[(0, -1_200_000)], vec![(of(&bob), 1_200_000)]);
+    b.transaction(&t).unwrap();
+    let r = l.open_run(1, &genesis).unwrap();
+    l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    let exits = [Exit { recipient: bob, amount: 1_200_000 }];
+    let last = b.ledger().clone();
+    let h = Header { inbox: 4, ..header_of(&l, &genesis.commitment(), last.commitment(), &exits) };
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
+
+    // Three more deposits. The second is for an account of a key, and its maker names an address of its own.
+    let maker = [0x5A; 32];
+    l.deposit(2_000_000, carol);
+    l.deposit_for(3_000_000, A, &maker).unwrap();
+    l.deposit(1_500_000, bob);
+    // The next batch is run and signed by all, and never sent.
+    let mut next = Batch::new(c.chain.instance(), &last);
+    next.tick();
+    let r = l.open_run(2, &last).unwrap();
+    l.run_batch(r, &next.l1_items(PAIRS).unwrap()).unwrap();
+    let late = Header { seq: 1, inbox: 4, inbox_chain: l.vault_32(l1::V_INBOX_CHAIN), ..header_of(&l, &last.commitment(), next.ledger().commitment(), &[]) };
+
+    // Not a slot early, and nothing leaves a vault that is not frozen. The seat's changes do not put it off.
+    let place = |k: &Address| of(k)[0] as u32;
+    let to_itself = last.escape(&of(&carol), wind_out::SELF).unwrap();
+    assert!(bad_state(l.wind_out()));
+    l.warp(LEASE_SLOTS + WIND_SLOTS);
+    assert!(bad_state(l.wind_out()));
+    assert!(bad_state(l.reclaim(4, carol)));
+    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None)));
+    l.slash(l1::SLASH_LEASE, None).unwrap();
+    l.bond().unwrap();
+    l.warp(1);
+    l.wind_out().unwrap();
+
+    // Frozen for good: no deposit, no seat, no hand-off, no second freeze, and no batch, whoever signs it.
+    assert!(bad_state(l.wind_out()));
+    assert!(bad_state(l.deposit_for(1, bob, &[])));
+    assert!(bad_state(l.settle_with(&late, &l.certificate(&late, &[0, 1, 2, 3]), true, &[r])));
+    l.slash(l1::SLASH_LEASE, None).unwrap_err();
+    let heir = Handoff { epoch: 1, prev_entry: l.roster.digest(&H), prev_closing_batch: l.vault_32(l1::V_LAST_BATCH), ..l.roster };
+    assert!(bad_state(l.hand_off(&heir, &heir.to_bytes(), &[0, 1, 2, 3])));
+
+    // The deposits no batch took, each once, to whom its record names; the ones a batch took are the ledger's.
+    assert!(bad_state(l.reclaim(3, carol)));
+    assert!(bad_state(l.reclaim(5, bob)));
+    let kept = l.svm.minimum_balance_for_rent_exemption(l1::DEPOSIT_LEN);
+    for (i, to, n) in [(5, maker, 3_000_000), (4, carol, 2_000_000), (6, bob, 1_500_000)] {
+        let was = l.svm.get_balance(&Pubkey::new_from_array(to)).unwrap_or(0);
+        l.reclaim(i, to).unwrap();
+        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(to)), Some(was + n + kept));
+        assert!(bad_state(l.reclaim(i, to)));
+    }
+    // The settled exit, once.
+    l.claim(&h, &exits, 0, 1_200_000).unwrap();
+    assert!(bad_state(l.claim(&h, &exits, 0, 1_200_000)));
+
+    // The Solana account to its own address and no other; not with more in its record, another sibling, or another state.
+    let custom = |r: TransactionResult, e: Unshown| assert!(error_of(r).ends_with(&unshown(e)));
+    let thief = [0x7E; 32];
+    assert!(denied(l.escape(place(&carol), thief, &to_itself, None, None)));
+    for at in [1 + 96 + 64 + 8, 1 + 96 + 192 + 40, 1 + 64] {
+        let mut bad = to_itself.clone();
+        bad[at] ^= 1;
+        custom(l.escape(place(&carol), carol, &bad, None, None), Unshown::Account);
+    }
+    let paid_to = |l: &L1, k: Address| l.svm.get_balance(&Pubkey::new_from_array(k)).unwrap_or(0);
+    let was = paid_to(&l, carol);
+    let r = l.escape(place(&carol), carol, &to_itself, None, None).unwrap();
+    println!("an account leaves for {} units", r.compute_units_consumed);
+    assert_eq!(paid_to(&l, carol), was + 900_000);
+    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None)));
+
+    // An account of a key goes where its holder signs, by each kind of key.
+    let homes = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32]];
+    let message = |k: &Address, to: &Address| l1_claims::escape_message(&vault.to_bytes(), &of(k), to).to_vec();
+    let sign = |by: &SigningKey, k: &Address, to: &Address| (addr(by), by.sign(&message(k, to)).to_bytes(), message(k, to));
+    let data = last.escape(&of(&HOLDER), wind_out::SIGNER).unwrap();
+    custom(l.escape(place(&HOLDER), HOLDER, &last.escape(&of(&HOLDER), wind_out::SELF).unwrap(), None, None), Unshown::Rule);
+    assert!(denied(l.escape(place(&HOLDER), thief, &data, Some((sign(&owner, &HOLDER, &thief), vec![])), None)));
+    assert!(denied(l.escape(place(&HOLDER), thief, &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None)));
+    l.escape(place(&HOLDER), homes[0], &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None).unwrap();
+    assert!(bad_state(l.escape(place(&HOLDER), homes[0], &data, Some((sign(&holder, &HOLDER, &homes[0]), vec![])), None)));
+    let data = last.escape(&of(&CELL), wind_out::OWNER).unwrap();
+    let desc = [prog, circuit].concat();
+    assert!(denied(l.escape(place(&CELL), thief, &data, Some((sign(&holder, &CELL, &thief), desc.clone())), None)));
+    // Less than an account's rent makes no new account here: it goes to one that is there, and the refusal spends nothing.
+    let small = error_of(l.escape(place(&CELL), homes[1], &data, Some((sign(&owner, &CELL, &homes[1]), desc.clone())), None));
+    assert!(small.contains("InsufficientFundsForRent"), "{small}");
+    drop(l.svm.airdrop(&Pubkey::new_from_array(homes[1]), 1_000_000).unwrap());
+    l.escape(place(&CELL), homes[1], &data, Some((sign(&owner, &CELL, &homes[1]), desc)), None).unwrap();
+    for (i, (k, to)) in [(A, homes[2]), (B, homes[3])].into_iter().enumerate() {
+        let data = last.escape(&of(&k), wind_out::ONE_TIME).unwrap();
+        // Another's keys sign for another's account; and no run that is unfinished, or of a batch, is a consent.
+        assert!(l.consent(20 + i as u64, &of(&k), &Keys::new([99; 32]), to).is_ok());
+        let wrong = l.run_address(20 + i as u64);
+        assert!(denied(l.escape(place(&k), to, &data, None, Some(wrong))));
+        let run = l.consent(30 + i as u64, &of(&k), &c.keys[i], to).unwrap();
+        assert!(denied(l.escape(place(&k), thief, &data, None, Some(run))));
+        l.escape(place(&k), to, &data, None, Some(run)).unwrap();
+        assert!(bad_state(l.escape(place(&k), to, &data, None, Some(run))));
+    }
+    assert_eq!(homes.map(|k| paid_to(&l, k)), [700_000, 1_060_000, 2_800_000, 1_000_000]);
+    // All of it left: the vault holds what it was made with.
+    assert_eq!(l.svm.get_balance(&l.vault), Some(rent));
 }

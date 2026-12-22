@@ -149,7 +149,8 @@ const FACTOR_VARS: usize = 40;
 
 /// Compute units of the work that is no field's, over what it costs at most.
 pub mod price {
-    pub const CALL: u64 = 8_000;
+    /// The instruction, and the one beside it that writes the next words of the proof.
+    pub const CALL: u64 = 12_000;
     /// A drawn block of the transcript, and each word absorbed into it.
     pub const BLOCK: u64 = 900;
     pub const BLOCK_WORD: u64 = 5;
@@ -278,6 +279,8 @@ pub enum Refused {
     Key,
     /// The deposits or exits told are not those of the proof.
     Flows,
+    /// The proof leaves claims that nothing given with it established.
+    Claims,
 }
 
 #[repr(C, align(8))]
