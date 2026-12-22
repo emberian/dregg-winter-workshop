@@ -1099,12 +1099,12 @@ pub(crate) fn encrypt_shared_v<const K: usize, const DV: usize>(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Canonical `DRGWIBE1` Ephemeral One-Time `ML-KEM` Merkle Tree Verifier (Single-Source Shared Core).
+// Canonical Ephemeral One-Time `ML-KEM` Merkle Tree Verifier (Single-Source Shared Core).
 // ---------------------------------------------------------------------------------------------
 
-/// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`) used by `DRGWIBE1` `eph_root` trees.
+/// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`) used by `eph_root` trees.
 const WIBE_EPH_TURBOSHAKE_DOMAIN: u8 = 0x1F;
-/// Maximum cohort seat count supported by canonical `DRGWIBE1` `eph_root` Merkle trees (`1..=64`).
+/// Maximum cohort seat count supported by canonical `eph_root` Merkle trees (`1..=64`).
 pub const WIBE_EPH_MAX_SEATS: usize = 64;
 
 /// Compute canonical `eph_root` binary Merkle leaf digest:

@@ -322,10 +322,6 @@ marker `["DRGNULL1", nullifier]`. A relay on an empty ledger rebuilds its
 whole ledger from these logs before it serves, and the wallet can find its
 notes from them with no relay.
 
-The WIBE `sweep_and_graduate` action uses this same ordered pair and
-memo hash in the claim body, an SBF-form proof, the bound `recipient`
-and it settles with opcode 103 like a send. Its recipient directory and escrow checks also apply.
-
 Each association proof has `depth`, `profile: "Qrom128"`, `statement`, `proof_bytes`, `proof_encoding: "base64"`, and `locally_verified: true`. Its statement includes `pool_scope`, `bus_schema`, `poi_link_commit`, `clean_assoc_root`, `bad_gap_root`, and `mode`.
 
 The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. The sender binds the two ordered outputs; the relay assigns the real positions after inclusion. Every JoinSplit settles on chain with opcode 103 and spends only `DRGPOOL5` notes, whose nullifiers the program records as markers. The relay sends no `ZkSpineVault` instruction.
@@ -388,16 +384,12 @@ The method exposes neither an alias lookup nor a contact list. Manual entry, a c
 
 `capabilities().routes` includes `selected_contact` when the wallet provides selection support, independent of whether any contact is pinned. Test the bridge with `node scripts/bridge-check.mjs`. Add `--vault` to exercise the local Wasm vault and session contact book using public test identities.
 
-## Cipherclerk and WIBE recovery
+## Cipherclerk
 
 The browser installs [`window.cipherclerk`](src/cipherclerk.ts). Its route names describe the client surface. They do not guarantee that the configured daemon is reachable or that a request can settle. The bridge forwards wallet-built artifacts and exposes no signing keys.
 
 | Method | HTTP contract |
 | --- | --- |
-| `wibe.cohort()` | Read the `wibe_cohort` metadata on `GET /v1/status`. Expect `format: "DRGWIBE1"`. The response contains the public key digest and length, not the full key. |
-| `wibe.deposit(request)` | `POST /v1/wibe/deposit` with the condition, asset and amount. Preserve the returned escrow ID when the deposit uses WIBE. |
-| `wibe.claim(request)` | `POST /v1/wibe/claim`. Use `action: "extract_blinded_shares"`, the escrow ID, condition, witness and seat requests. The response includes blinded shares and a path to the escrow. Extraction leaves settlement outstanding. |
-| `wibe.sweepAndGraduate(request)` | The same claim endpoint with `action: "sweep_and_graduate"`. The bridge sets this action and refuses a conflicting one. Include the escrow ID, the gate condition, recipient directory entry, `out0_note_preimage_b64` and JoinSplit artifacts. The daemon checks the escrow nullifier, recipient, amount, asset and tier, and that the condition is the escrow's. It keys the directory record by the condition, not by the `gate_id` the escrow list shows, so only those who know the condition find the record. Verify the response and rescan the Spine outputs. |
 | `inferenceStatus()` | Read `GET /v1/inference/status`. No channel payment is issued. |
 | `pickupReceipt(token)` | Explicit direct retrieval of a deferred onion reply from the configured daemon. Pass only the 64 lowercase hex characters in `pickup_token`. |
 
@@ -428,7 +420,7 @@ A fiat escrow is decided on chain by opcode 124 ([`dreggference_wire::fiat_escro
 
 ## `POST /v1/onion/submit`
 
-Submits a gasless `Pool5JoinSplit`, `ShieldedCoReceipt` swap, `PqtlsnFiatCoReceipt`, or `WibeClaim` request through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`reply_payload_len <= 2048`, `0` IP-to-nullifier correlation) with bounded multi-tick sliding replay protection:
+Submits a gasless `Pool5JoinSplit`, `ShieldedCoReceipt` swap or `PqtlsnFiatCoReceipt` request through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`reply_payload_len <= 2048`, `0` IP-to-nullifier correlation) with bounded multi-tick sliding replay protection:
 
 ```json
 {
@@ -472,7 +464,7 @@ Changes on the daemon remain in place.
 | `#lab/prover` | The browser benchmarks WebAssembly proofs on synthetic or dummy inputs. No daemon or wallet is needed. |
 | `#lab/vault` | The browser reads Ethereum logs and vault state through the selected wallet provider. The leaf index stays in the browser. |
 | `#lab/zkml` | The selected endpoint supplies the latest inference report through `GET /v1/inference/status`. |
-| `#lab/requests`, `#lab/bounty` | Live POST requests for WIBE, RABE, onion submission and bounty proof verification can change daemon state. The Flappy bounty route records a claim locally. Payment requires an independent sponsor. |
+| `#lab/requests`, `#lab/bounty` | Live POST requests for RABE, onion submission and bounty proof verification can change daemon state. The Flappy bounty route records a claim locally. Payment requires an independent sponsor. |
 
 The [public gateway](../crates/dreggference-lease/src/bin/gateway.rs) sends the catalog and the three role
 traces to the standalone lab. Other lab routes run on the Devnet relay.

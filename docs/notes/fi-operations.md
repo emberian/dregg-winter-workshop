@@ -570,7 +570,7 @@ The relay keeps only fees and staging. A relay started on an empty ledger
 rebuilds the ledger from the chain before it serves (`native_history`), and
 starts only if the rebuilt root is the pool's. A second relay needs its own
 funded relayer key and a copy of `config.json` whose `relayer_pubkey` is
-that key. Its WIBE, admin and note key files are created on first start;
+that key. Its admin and note key files are created on first start;
 if `config.json` pins a pqtlsn committee, the committee files come with it. The wallet's "Rebuild
 from Devnet without the relay" (in Recover) reads the same history, rebuilds
 the tree in the vault, checks the root against the pool account and lists
@@ -607,10 +607,9 @@ Steps, after the bring-up created the program and pool:
 
 What changed. The relay settles every JoinSplit of `DRGPOOL5` notes with
 opcode 103 (proof consumed on chain, both nullifier markers created, both
-outputs appended), the WIBE sweep included. It creates no `ZkSpineVault`
+outputs appended). It creates no `ZkSpineVault`
 and sends none of its instructions; that program is the operatorless
-agent's. A sweep request carries an SBF-form proof and its bound
-`recipient`. The relay keeps no ledger of its own: the spine tree, the
+agent's. The relay keeps no ledger of its own: the spine tree, the
 `layerless_spine` route and `/v1/sync` `spine_tree` are gone, and so are
 `ledger.json`'s `spine_leaves`, `fiat_escrows` and cross-layer nullifiers
 (old ledgers load; those fields are ignored). The relay's Dark CoW order book is retired:
@@ -954,8 +953,8 @@ Names: a scoped name's record pins one of these keys
 (`owner_cap_commit = principal_pin(public_key)`), and a reader checks the
 offer key, or the buyer's and agent's keys, against the name it resolved.
 Registering the operator's, buyer's and agent's names needs a published
-name directory. None is deployed: the relay's directory holds only WIBE
-gate names, and the lab directory registers only its own keys. So there is
+name directory. None is deployed: the relay's directory
+is empty, and the lab directory registers only its own keys. So there is
 no registration step yet.
 
 ### Sepolia redeploy

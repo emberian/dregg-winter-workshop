@@ -223,11 +223,11 @@ A reply ticket must never seal two replies, since two packets under the same eva
 
 == The blind relayer ingress
 
-The relayer side of the path is `OnionBlindRelayerIngress` in the DreggFi router. The first byte after the magic selects `JoinSplit` (1), `CoReceiptSwap` (2), `PqTlsnFiatCoReceipt` (3) or `WibeClaim` (4). The worker opens the sealed body before dispatch. The SDK callback receives only the route and body. A process that hosts several hops or also accepts the initial HTTP connection has more information than the callback.
+The relayer side of the path is `OnionBlindRelayerIngress` in the DreggFi router. The first byte after the magic selects `JoinSplit` (1), `CoReceiptSwap` (2) or `PqTlsnFiatCoReceipt` (3). The worker opens the sealed body before dispatch. The SDK callback receives only the route and body. A process that hosts several hops or also accepts the initial HTTP connection has more information than the callback.
 
 `decode_onion_blind_frame` validates everything that sizes an allocation before any handler runs. It checks the magic, the route byte, and the mode byte (only `180 B` and `276 B` tickets are accepted). It requires the reply length to lie between `20` and `2,048` bytes and the request length to match the decrypted payload exactly. Finally it checks that the ticket's cohort identifier equals the forward packet's, so a ticket lifted from one cohort cannot steer a reply into another. Replays are caught across ticks by a sliding ring. The gateway records a `TurboSHAKE` digest of `("DRG/ONION-WS-DEDUP/v1", tick, cohort, sealed bytes)` for every worker-sealed payload, keeps `ONION_REPLAY_WINDOW_TICKS = 64` ticks of history, caps each tick at `4,096` digests, and rejects anything older than the window outright. A full round trip, `process_blind_3hop`, unwraps three hops, calls the handler, pads, seals into the ticket, and routes the reply back through $R_3 -> R_2 -> R_1$.
 
-In `dreggfi-devnetd` an answer that exceeds the available reply body produces a `deferred_receipt` with a pickup token. The claimant in #link(<ch-naming>)[Chapter 9] must retrieve the full object separately. The bounded response cache lives in memory. Save the returned material before a restart and protect the pickup route separately.
+In `dreggfi-devnetd` an answer that exceeds the available reply body produces a `deferred_receipt` with a pickup token. The caller must retrieve the full object separately. The bounded response cache lives in memory. Save the returned material before a restart and protect the pickup route separately.
 
 == Paying relays without naming the client
 

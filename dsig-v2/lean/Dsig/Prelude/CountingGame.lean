@@ -571,8 +571,8 @@ theorem modEqQInt_iff_modEqQNat {q : Nat} (_hq : 0 < q) (a b : Int) :
 /-- Strict 4-bit-per-coefficient threshold decoding radius `floor(q / 32) - 1`. -/
 def nibble4DecodeRadius (q : Nat) : Nat := q / 32 - 1
 
-/-- Canonical 4-bit nibble encoding `round(nib * q / 16) = (nib * q + 8) / 16` shared by
-`DRGWIBE1` (`sec_gated_release.rs`) and `DRGBLE1` (`cuckoo_module_ble.rs`) (`AUDIT_W5_02 X-01`). -/
+/-- Canonical 4-bit nibble encoding `round(nib * q / 16) = (nib * q + 8) / 16` of
+`DRGBLE1` (`cuckoo_module_ble.rs`) and of the retired model in `WitnessKemAndPolicyRabe`. -/
 def encodeNibble4 (q : Nat) (nib : Fin 16) : Int :=
   (((nib.val * q + 8) / 16 : Nat) : Int)
 

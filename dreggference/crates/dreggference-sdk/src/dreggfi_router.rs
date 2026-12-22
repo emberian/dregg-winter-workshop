@@ -4309,8 +4309,6 @@ pub enum OnionBlindRouteKind {
     CoReceiptSwap = 2,
     /// Non-custodial `pqtlsn` Web2/Fiat HTTPS -> shielded `CoReceipt` settlement submission.
     PqtlsnFiatCoReceipt = 3,
-    /// Blinded 1-round `DRGWIBE1` Witness-KEM claim & `PrfDirectoryEntry` graduation submission.
-    WibeClaim = 4,
 }
 
 impl OnionBlindRouteKind {
@@ -4319,7 +4317,6 @@ impl OnionBlindRouteKind {
             1 => Some(Self::JoinSplit),
             2 => Some(Self::CoReceiptSwap),
             3 => Some(Self::PqtlsnFiatCoReceipt),
-            4 => Some(Self::WibeClaim),
             _ => None,
         }
     }

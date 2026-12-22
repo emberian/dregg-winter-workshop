@@ -506,11 +506,9 @@ class ProtocolLab {
   }
 
   private requestsPanel(): HTMLElement {
-    return this.daemonConsole("Escrow and messaging",
-      "These requests change the daemon’s state; a sweep_and_graduate claim adds its recipient to the directory. The standalone lab server refuses them.",
+    return this.daemonConsole("Messaging",
+      "These requests change the daemon’s state. The standalone lab server refuses them.",
       [
-        ["/v1/wibe/deposit", { asset: "usdc", amount: "1", condition: {}, rabe1_memo_b64: "", auth_grant_b64: "", force_wibe: false }],
-        ["/v1/wibe/claim", { action: "extract_blinded_shares", escrow_id: "", condition: {}, witness: {}, seat_requests: [], drgdisc2_memos: [] }],
         ["/v1/rabe/memo", { rabe1_memo_b64: "" }],
         ["/v1/onion/submit", { mode: "", cohort_id: "", tick_id: 0, envelope_b64: "", packet_wire_b64: "" }],
       ]);

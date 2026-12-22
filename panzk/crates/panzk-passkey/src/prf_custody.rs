@@ -23,7 +23,7 @@
 //!    (fits in one compact QR code).
 //! 4. **Streaming `PayWord` Generator (`DTIK0001`):**
 //!    `sk_payword = TurboSHAKE256("DRGPOOL5/PAYWORD/v1" || s_prf)[0..32]`.
-//! 5. **Direct Post-Quantum Signer Seed (`qsag` `JortsKeccak256`):**
+//! 5. **Direct Post-Quantum Signer Seed (Jorts):**
 //!    `sk_jorts = TurboSHAKE256("DRGPOOL5/JORTS/v1" || s_prf)[0..32]`.
 //!
 //! # Two-Branch `owner_root`
@@ -101,7 +101,7 @@ pub const NOTE_DISCOVERY_MAC_TAG: &[u8] = b"DRGPOOL5/DISCOVER-MAC/v2";
 pub const PAYWORD_KEY_TAG: &[u8] = b"DRGPOOL5/PAYWORD/v1";
 /// Domain tag for per-tab `PayWord` root seed derivation from `sk_payword`.
 pub const TAB_PAYSEED_PQ_TAG: &[u8] = b"DRGPOOL5/TAB-PAYSEED/v1";
-/// Domain tag for `sk_jorts` (`qsag` `JortsKeccak256` PQ signer seed).
+/// Domain tag for `sk_jorts` (the Jorts signer seed).
 pub const JORTS_KEY_TAG: &[u8] = b"DRGPOOL5/JORTS/v1";
 /// Domain tag for two-branch `owner_root` (`9 B + 32 B + 32 B = 73 B`, 1-block `Keccak-p[1600,12]`).
 pub const OWNER_ROOT_TAG: &[u8; 9] = b"DRGOWN/v1";
@@ -1160,7 +1160,7 @@ impl FaceIdPrfCustody {
         &self.sk_payword
     }
 
-    /// Direct post-quantum `qsag` `JortsKeccak256` signer seed.
+    /// Direct post-quantum Jorts signer seed.
     #[inline]
     pub fn sk_jorts(&self) -> &[u8; 32] {
         &self.sk_jorts
@@ -1457,7 +1457,7 @@ impl GuardianVendor {
 /// A guardian may carry:
 /// * a `DRGCRED2` `ZK-Passkey` credential commitment `passkey_key_commitment` (ES256, proving
 ///   WebAuthn assertion knowledge without exposing the public key),
-/// * a post-quantum `qsag` `JortsKeccak256` / `Baggy` key identifier `pq_key_id`, or
+/// * a post-quantum key identifier `pq_key_id`, or
 /// * **both** (conjunctive `DRGCRED2` + PQ authorization, where recovery requires both legs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuardianMember {
@@ -1724,7 +1724,7 @@ pub struct GuardianRecoveryApproval {
     pub member_index: u16,
     /// Optional `DRGCRED2` zero-knowledge WebAuthn assertion proof (`statement`, `proof`).
     pub passkey_proof: Option<(Statement, ZkSpinePasskeyProof)>,
-    /// Optional post-quantum signature bytes (`qsag` `JortsKeccak256` / `Baggy`) over
+    /// Optional post-quantum signature bytes  over
     /// [`guardian_recovery_challenge`].
     pub pq_signature: Option<Vec<u8>>,
 }
@@ -1909,7 +1909,7 @@ pub fn scrub_bytes(buf: &mut [u8]) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// `DRGWIBE1` Ephemeral One-Time `ML-KEM-1024` Key Tree (`eph_root`) &
+// Ephemeral One-Time `ML-KEM-1024` Key Tree (`eph_root`) &
 // Zero-PKG `< 4 KB` Registered Multi-Slot `Authmesh` Policy KEM (`DRGRABE1`)
 // ------------------------------------------------------------------------------------------------
 
@@ -1945,8 +1945,8 @@ pub const AUTHMESH_RABE1_STREAM_TAG: &[u8] = b"DRG/RABE/STREAM/v1";
 /// Domain tag deriving the full-envelope key-committing `DRGRABE1` SIV authentication tag.
 pub const AUTHMESH_RABE1_SIV_TAG: &[u8] = b"DRG/RABE/SIV/v1";
 
-/// Flag bit indicating that `m_rand` is also mirrored to a `DRGWIBE1` `GateCondition::AuthmeshPolicy`
-/// cohort fallback slot for dynamically delegated future child `AuthGrant`s.
+/// Flag bit indicating that `m_rand` is also escrowed to a committee slot gated on `GateCondition::AuthmeshPolicy`
+/// for dynamically delegated future child `AuthGrant`s.
 pub const RABE1_FLAG_HAS_WIBE_FALLBACK: u16 = 0x0001;
 /// Maximum registered policy slots `S` fitting with a `512 B` bucket inside `<= 4,096 B` (`3,940 B`).
 pub const AUTHMESH_RABE1_MAX_SLOTS: usize = 12;
@@ -1977,8 +1977,8 @@ pub fn verify_wibe_eph_merkle_proof(
     mlkem1024::verify_wibe_eph_merkle_proof(eph_root, seat_idx, n_seats, ek_eph, merkle_path)
 }
 
-/// Recipient's one-time per-seat FIPS 203 `ML-KEM-1024` ephemeral key tree for a single `DRGWIBE1`
-/// blinded cohort extraction (`seed_0..N-1` zeroized on drop; `reveal_fault_seed(i)` exposes ONLY
+/// Recipient's one-time per-seat FIPS 203 `ML-KEM-1024` ephemeral key tree for a single claim
+/// on a committee slot (`seed_0..N-1` zeroized on drop; `reveal_fault_seed(i)` exposes ONLY
 /// culprit seat `i`'s `64 B` seed while keeping every honest seat `j != i` unexposed).
 pub struct WibeEphemeralKemTree {
     pub claim_nonce: [u8; 32],
@@ -2396,8 +2396,8 @@ fn rabe1_envelope_header_digest(
 /// `Authmesh` role public keys (`DRGRABE1`, `2,158..3,940 B <= 4,096 B`, `0` PKG, `beta > 850`),
 /// drawing fresh OS CSPRNG entropy for `m_rand`.
 ///
-/// Returns `(envelope, m_rand)` so the caller can optionally mirror `m_rand` into a `DRGWIBE1`
-/// `GateCondition::AuthmeshPolicy` cohort fallback slot for dynamically delegated future child
+/// Returns `(envelope, m_rand)` so the caller can optionally escrow `m_rand` in a committee slot
+/// gated on `GateCondition::AuthmeshPolicy` for dynamically delegated future child
 /// `AuthGrant`s (when `enable_wibe_fallback == true`).
 pub fn seal_authmesh_rabe1(
     policy_id: &[u8; 32],
@@ -2633,8 +2633,8 @@ pub fn open_authmesh_rabe1(
     })
 }
 
-/// Open a `DRGRABE1` envelope using the `32 B` `m_rand` secret unlocked via a `DRGWIBE1`
-/// `GateCondition::AuthmeshPolicy` cohort fallback (for dynamically delegated future child
+/// Open a `DRGRABE1` envelope using the `32 B` `m_rand` secret released from a committee slot
+/// gated on `GateCondition::AuthmeshPolicy` (for dynamically delegated future child
 /// `AuthGrant`s not enumerated in static slots `0..S-1`).
 pub fn open_authmesh_rabe1_with_fallback_secret(
     m_rand: &[u8; 32],
@@ -2643,7 +2643,7 @@ pub fn open_authmesh_rabe1_with_fallback_secret(
     if (env.flags & RABE1_FLAG_HAS_WIBE_FALLBACK) == 0 {
         return Err(PasskeyError::Rejected {
             coprocessor: "authmesh-rabe1",
-            reason: "DRGRABE1 envelope does not enable DRGWIBE1 AuthmeshPolicy fallback".into(),
+            reason: "DRGRABE1 envelope does not enable the committee fallback".into(),
         });
     }
     let s = env.slots.len();
@@ -2659,7 +2659,7 @@ pub fn open_authmesh_rabe1_with_fallback_secret(
     if !mlkem1024::ct_eq_full_bytes(&u_check, &env.shared_u) {
         return Err(PasskeyError::Rejected {
             coprocessor: "authmesh-rabe1",
-            reason: "DRGWIBE1 fallback secret failed FO shared-U verification".into(),
+            reason: "committee fallback secret failed FO shared-U verification".into(),
         });
     }
     open_rabe1_payload_with_key(&k_cap, env)
@@ -3235,7 +3235,7 @@ mod tests {
             // Unauthorized outsider fails closed.
             assert!(open_authmesh_rabe1(&outsider, &decoded).is_err());
 
-            // Dynamic future-delegate `DRGWIBE1` fallback using unlocked `m_rand` opens cleanly!
+            // Dynamic future-delegate committee fallback using unlocked `m_rand` opens cleanly!
             let pt_fb = open_authmesh_rabe1_with_fallback_secret(&m_rand, &decoded).unwrap();
             assert_eq!(pt_fb.as_slice(), payload);
 

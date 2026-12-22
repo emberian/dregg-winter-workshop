@@ -75,7 +75,7 @@ An Authmesh principal is the commitment of a verifying key (`PrincipalGenesis::o
 
 The directory itself cannot open a scoped record, so each scoped entry also publishes a *controller*, $"TS256"("DRGNAME/CONTROLLER/v1" || "directory_scope" || "name_key" || "pin")_[0..32]$. Mixing in the name key keeps two names of one owner from publishing the same value. A resolver refuses an entry whose controller its record does not pin. A scoped record is replaced through `update_scoped`, which enrolls the presented keys, takes as owner the one whose pin matches the controller, and runs the Authmesh verifier on the update. The name is the object `(NAMING_BUSHEL, first 8 bytes of name_key)` and the directory scope is the verifier's deployment, so a tag made for one directory is not a tag in another. Replacing the record needs operation `NAME_UPDATE` done for the controller. Changing the controller, which is how a key is rotated or a name handed over, needs `NAME_ROTATE`. The owner acting alone presents an empty chain. A delegate presents the owner's link, and also needs the name's opening secret to seal the new record. The record sequence must be the current one, so a presentation is good once. After a rotation, links from the old key no longer reach the name, and a grant issued to the old key is not the new principal's.
 
-The other namespaces name no principal. A global handle's `owner_cap_commit` is the guardian policy root inside its `owner_root`, and its registration and every update are authorized by the zero-knowledge proof of the owner's spending secret against the pinned circuit. A web-attested domain is authorized by its `pqtlsn` attestation, and a graduated gate by its escrow. No grant governs who may resolve a name: a `ScopedSecret` name is readable by whoever holds its salt, and the mirror cannot tell which name a query asks for. A graduated gate's record is readable by whoever knows the gate's condition: its directory key and record key come from the condition, not from the public `gate_id` that heads every `DRGWIBE1` ciphertext. Registration of a scoped name is first come, checked only by its fee nullifier. What the reader still trusts is its own: the `DirectoryRoot` it resolves against, the era it passes as the clock for leases and grant expiry, and its `PetnameBook`, whose minimum sequence and epoch make it refuse a name resolved at a root older than one it has already seen.
+The other namespaces name no principal. A global handle's `owner_cap_commit` is the guardian policy root inside its `owner_root`, and its registration and every update are authorized by the zero-knowledge proof of the owner's spending secret against the pinned circuit. A web-attested domain is authorized by its `pqtlsn` attestation, and a graduated gate by its escrow. No grant governs who may resolve a name: a `ScopedSecret` name is readable by whoever holds its salt, and the mirror cannot tell which name a query asks for. A graduated gate's record is readable by whoever knows the gate's condition: its directory key and record key come from the condition, not from the public `gate_id` that the seats sign. Registration of a scoped name is first come, checked only by its fee nullifier. What the reader still trusts is its own: the `DirectoryRoot` it resolves against, the era it passes as the clock for leases and grant expiry, and its `PetnameBook`, whose minimum sequence and epoch make it refuse a name resolved at a root older than one it has already seen.
 
 #spec-card(
   "One-step zero-reveal ObliviousNaming",
@@ -100,7 +100,7 @@ The Lean result `pir_lookup_gap_verifies_existence_and_nonexistence` establishes
 
 The browser Lab sends the name and mode to the daemon. The daemon constructs both the PIR client and a mirror. Use example names there. In Send, paste a receiving descriptor, choose *Review and pin*, then compare the owner fingerprint and directory ID over an independent channel. A changed descriptor blocks a pinned send. Local aliases last until lock or reload. #link(<ch-browser>)[Chapter 19] follows the wallet.
 
-The SDK's `UnifiedAddressResolver` checks a verified hit against any existing pin before sealing a direct envelope. An eligible web domain can select DNS-origin witness encryption after a verified gap and with a supplied fallback policy. A timeout supplies no gap proof. The GitHub example below supplies a gate explicitly. Offline operation needs its own accumulator and delivery context.
+The SDK's `UnifiedAddressResolver` checks a verified hit against any existing pin before sealing a direct envelope. An eligible web domain can select a committee slot assigned to its DNS-origin gate after a verified gap. A timeout supplies no gap proof. Offline operation needs its own accumulator and delivery context.
 
 For a known contact, use the stricter `named_recipient` path. Supply the exact petname, authenticated directory scope, discovery key ID, guardian root and trusted era. A missing entry, expired lease or unconfirmed owner change stops delivery. Store the updated `PetnameBook` privately after advancing the minimum sequence and epoch. Keep its latest digest and the delivery key pins independently. Restoring an old book together with its old digest loses the evidence of a newer binding.
 
@@ -110,7 +110,7 @@ The workshop uses `lwe_estimator.rs` to estimate the cost of a particular lattic
 
 #counterexample-box(
   "A 61-bit modulus with dimension 560 and small noise",
-  [The estimator's test suite includes a parameter set with dimension 560, the NTT-friendly prime $p_(61) = 2^(61) - 2^(54) + 1$, and secrets and errors drawn with $eta = 2$ (standard deviation about $sqrt(2)$). It looks generous—a 61-bit modulus—and it fails both tiers, with the attack succeeding at $beta < 30$. The reason is the ratio of modulus to noise. The primal attack wins when the hidden vector, of length about $sigma sqrt(d)$, is shorter than what BKZ-$beta$ finds in a lattice whose volume grows like $q^(m slash d)$. With $q approx 2^(61)$ and $sigma approx 1.4$, the hidden vector is extraordinarily short relative to that volume, and even a weak reduction exposes it. A large modulus calls for a large dimension. The shipped `DRGWIBE1` profile uses $k = 43$ columns of the 70-coefficient ring $"Ring"_(71)$, 3,010 dimensions, with $eta = 4$, and needs $beta = 500$, which gives $0.265 dot 500 = 132.5$ bits.],
+  [The estimator's test suite includes a parameter set with dimension 560, the NTT-friendly prime $p_(61) = 2^(61) - 2^(54) + 1$, and secrets and errors drawn with $eta = 2$ (standard deviation about $sqrt(2)$). It looks generous—a 61-bit modulus—and it fails both tiers, with the attack succeeding at $beta < 30$. The reason is the ratio of modulus to noise. The primal attack wins when the hidden vector, of length about $sigma sqrt(d)$, is shorter than what BKZ-$beta$ finds in a lattice whose volume grows like $q^(m slash d)$. With $q approx 2^(61)$ and $sigma approx 1.4$, the hidden vector is extraordinarily short relative to that volume, and even a weak reduction exposes it. A large modulus calls for a large dimension. The `Standard128` profile of `SecGatedRelease` uses $k = 43$ columns of the 70-coefficient ring $"Ring"_(71)$, 3,010 dimensions, with $eta = 4$, and needs $beta = 500$, which gives $0.265 dot 500 = 132.5$ bits.],
   src: "dsig-dark-coord/src/lwe_estimator.rs · dsig-dark-coord/src/sec_gated_release.rs",
 )
 
@@ -125,7 +125,7 @@ Choose the envelope separately from the namespace (@fig-authmesh-4regimes). A ve
   [*Regime*], [*Recipient*], [*Setup*], [*Size*], [*Mechanism*],
   [`DRGDISC2`], [Registered, sender online], [None beyond the directory], [`2,126 B`], [`ML-KEM-1024` envelope with a 2-byte ephemeral discovery hint and a `512 B` padded body.],
   [`DRGRABE1`], [1 to 12 roles of one owner], [None, zero rounds], [`2,158` to `3,940 B`], [One shared `ML-KEM-1024` matrix and `1,408 B` vector $U$, `162 B` per role, `32 B` key-committing SIV tag.],
-  [`DRGWIBE1`], [Unregistered handle, or a policy], [Dealer-free $(t, N)$ committee], [`18,212 B` header, `64 B` on L1], [One-column $"Ring"_(71)$ threshold witness encryption, smudged partial decryptions, blinded shares, deterministic fault proofs.],
+  [Gate slot], [Unregistered handle, or a policy], [$(t, N)$ seats with committed keys], [`1,120 B` per seat plus the payload], [`ML-KEM-768` key per seat and slot, secret-shared payload key, seeds released to the claimant's one-time keys.],
   [`DRGBLE1`], [Registered, sender air-gapped], [Transparent Cuckoo registry], [`96 B` on L1], [Depth-12 ternary 3-choice Cuckoo Module-BLE over $"Ring"_(71)$ with erasure-coded availability.],
 ))
 
@@ -143,8 +143,8 @@ Choose the envelope separately from the namespace (@fig-authmesh-4regimes). A ve
     ],
     node((0, 1), fill: rgb("#fcf6f6"), inset: 6pt, corner-radius: 4pt, width: 136pt)[
       #set par(justify: false, leading: 0.42em)
-      *`DRGWIBE1`*\
-      #text(size: 7.1pt)[unregistered handle or policy\ $(t, N)$ blinded shares,\ 64 B L1 anchor]
+      *Gate slot*\
+      #text(size: 7.1pt)[unregistered handle or policy\ $(t, N)$ sealed releases,\ one slot per gate]
     ],
     node((2, 1), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 146pt)[
       #set par(justify: false, leading: 0.42em)
@@ -202,31 +202,21 @@ Because `kem_ct` is fresh for every envelope, two hints to the same recipient ar
 
 An owner who controls several roles—a treasury, an auditor, and a signer, say, or several keys of one `PrefixRadixUmem` subtree—should not need separate envelopes per role. `DRGRABE1` encrypts to up to twelve role keys at once with no online round. All slots share one deterministic `ML-KEM-1024` matrix $A$ and one `1,408 B` ciphertext vector $U$. Each role adds only its `160 B` compressed value $v$ and a 2-byte hint. Together with a `44 B` fixed header and a 32-byte key-committing SIV tag (domain `"DRG/RABE/SIV/v1"`), the base is `1,484 B` and each slot adds `162 B`. With the `512 B` payload, Lean gives exact wire sizes of `2,158`, `2,644`, `3,292`, and `3,940 B` for 1, 4, 8, and 12 roles (`rabe1_wire_bytes_exact_and_le_4096`). A thirteenth slot would exceed the `4,096 B` packet ceiling and is refused. The SIV tag commits to the key, so a malicious sender cannot craft one ciphertext that decrypts to different plaintexts for different roles.
 
-=== Conditional release with DRGWIBE1
+=== Conditional release through a committee slot <sec-gate-slot>
 
-A conventional identity-based scheme lets Alice encrypt to a string and trusts a master key generator to release the decryption key. `DRGWIBE1` distributes one master-key column over $"Ring"_(71)$ across a $(t, N)$ committee. The Standard128 parameters use $k = 43$, $eta = 4$ and estimated $beta = 500$. The master public key takes `22,984 B` and the compressed ciphertext header `18,212 B`. A `GateCondition` can refer to a GitHub handle, DNS or PDS identity, or an Authmesh policy. For an identity, the custodian checks the supplied witness against a pinned anchor, and the application must decide which evidence that anchor authenticates. For an Authmesh policy, each seat verifies a presented grant (#link(<sec-mesh-release>)[below]).
+A conventional identity-based scheme lets Alice encrypt to a string and trusts a master key generator to release the decryption key. A gate slot (`gate_slot.rs`, over `pqtr-sched`) needs no master key. For every epoch each of $N$ seats commits one `ML-KEM-768` key per slot under one root. A slot is assigned to one `GateCondition`, which can refer to a GitHub handle, a DNS origin, an email or an Authmesh policy, and every seat signs the assignment. Alice checks all $N$ assignments and key openings, then seals her payload so that any $t$ of the seats' slot seeds open it. For an identity, a seat checks the supplied receipt against a pinned anchor, and the application must decide which evidence that anchor authenticates. For an Authmesh policy, each seat verifies a presented grant (#link(<sec-mesh-release>)[below]).
 
-Four attacks shape the construction (#link(<appC-threshold-lwe>)[Appendix C.3]).
+Four points shape the construction.
 
-The first is Sybil key extraction. If committee members answered each claim with a noise-free projection of their secret onto the claimant's identity, $S dot phi("id")$, then a claimant who registered enough fake identities could solve the resulting linear system. With an invertible selection of $m_s = 256$ queries, the answers reveal $Delta dot S$, the whole master secret. `WitnessKemAndPolicyRabe.lean` proves this recovery as a counterexample theorem. An earlier design limited the damage by capping claims at 25. `DRGWIBE1` instead answers every claim with a partial decryption of that specific ciphertext's fresh syndrome, $d_i = chevron.l s_i, hat(U) chevron.r + p_"dec,i"$, plus smudging noise at a certified ratio of 64 to the decryption noise. The per-ciphertext construction drops the earlier fixed query cap. Its privacy argument depends on the distribution of the syndromes and the smudging assumption. The noise budget is proved to stay below $p_(61) slash 32$ for committees $(2, 2)$, $(2, 3)$, $(3, 5)$, and $(5, 8)$ (`shipped_wibe1_ring71_noise_lt_p61_div_32`).
+The first is that a slot serves one gate. A slot's seeds open every ciphertext sealed to that slot. If two gates shared one, whoever met either would read both. A seat therefore assigns a slot once and releases it only for that gate, and a sender requires every seat's assignment, not $t$ of them. The assignment has to exist before Alice seals, so she cannot address an arbitrary string with no prior step: that would need an identity-based scheme.
 
-The second is a chosen-ciphertext oracle. If a sender could submit an arbitrary $hat(U)$, the committee's partial decryptions would become an oracle on chosen inputs. Every ciphertext therefore carries a `Phi71LnpLiteZk` well-formedness proof $Pi_"wf"$ that $hat(U) = A^T r_c + e_"eff"$ for short $r_c$ and $e_"eff"$.
+The second is a share thief. Releases travel through relays. If they travelled in the clear, any relay could combine them and take the payment. Each seat instead seals its release to a one-time `ML-KEM-1024` key that the claimant derived for that seat from their passkey using a per-seat 64-byte seed under `"DRG/WIBE/EPH/v1"`, committed together as `eph_root`. The receipt or the claimant's tag names `eph_root`.
 
-The third is a share thief. Partial decryptions travel through relays and the settlement daemon. If they travelled in the clear, any relay could combine them and take the payment. Each seat instead encrypts its `2,170 B` share to a one-time `ML-KEM-1024` key that the claimant derived for that seat from their passkey using a per-seat 64-byte seed under `"DRG/WIBE/EPH/v1"`, committed together as `eph_root`.
+The third is a lying seat. A release is checked against the seat's public commitment, so nothing is decoded from noise and a seat has no proof to give. When a signed release does not open or does not match, the claimant shows that seat's 64-byte KEM seed. Anyone can then open the seat's message and repeat the check (`judge_release`). An unsigned message convicts nobody. A seat that stays silent leaves no evidence.
 
-The fourth is a lying seat. A seat that returns garbage would block the claim, and a claimant who could accuse seats freely could frame honest ones. When a share fails to decrypt or verify, the claimant publishes that seat's 64-byte KEM seed, `seed_i`. Anyone can then re-derive the seat's key, decapsulate its ciphertext, and check its share against the seat's commitment, with no zero-knowledge proof involved. The check convicts a bad share or a bad encapsulation with certainty (`bad_share_deterministically_convicted`, `bad_kem_deterministically_convicted`), never convicts an honest seat (`honest_seat_never_slashed`), and reveals nothing about the other seats' keys (`fault_seed_isolation`). A seat that withholds its opening is not exonerated by silence (`missing_opening_never_exonerates`).
+The fourth is the difference from `SecGatedRelease`, which publishes one key per condition. That key opens every payload under the condition for everyone. It suits an announcement that becomes public when a theorem is proved or an epoch ends, and never a bearer secret such as an escrow opening.
 
-#example-box([Alice pays `github:bob` before Bob enrolls])[
-  *Deposit.* Alice submits a GitHub condition to `/v1/wibe/deposit`. For a new gate the daemon draws `claim_seed`, derives the escrow spending key, creates a Pool5 escrow note and encrypts the recovery data under `DRGWIBE1`. The reported `64 B` footprint counts the note commitment and memo hash. The ciphertext and its proof need separate storage.
-
-  *Release.* Bob derives three one-time seat keys from his passkey and supplies their root with the attested handle. At `/v1/wibe/claim` the action `extract_blinded_shares` requests two shares. The daemon test signs a sample transcript with a fixture key. It runs all three Standard128 seats locally and creates the escrow secret itself. Independent custody and live account verification require separate evidence.
-
-  *Pickup.* The compact reply cell holds at most `2,048 B`. Even one `2,170 B` share exceeds it. The daemon returns a pickup token for the larger response in its memory cache. Bob needs to retrieve the ciphertext, signed shares and escrow opening while they are available. A direct pickup also reveals the connection to the daemon.
-
-  *Sweep.* Bob verifies the share signatures, unblinds the shares and recovers the note. He submits `sweep_and_graduate` with a Standard128 JoinSplit. The fixture checks the escrow nullifier, asset and amount, refuses an unrelated spend and a lower profile, and registers the gate. The output goes to the Layerless Spine tree. The test checks its opening with chain submission disabled.
-
-  *Next payment.* After a directory reload, a sender can use the same gate to obtain a direct `DRGDISC2` envelope. Bob still needs the right tree, a current opening and a supported spend path for the earlier note.
-]
+As in any threshold escrow, $t$ colluding seats open what was sealed to them. The seats' assignments and answered claims are held in memory, so a host that restarts a seat has to restore them first. No theorem covers this construction yet. The tests are `gate_slot::tests` and `mesh_release.rs`.
 
 #figure(
   kind: image,
@@ -234,31 +224,27 @@ The fourth is a lying seat. A seat that returns garbage would block the claim, a
   sequence-ladder(
     (
       ("Alice", "sender", rgb("#eef4fa")),
-      ("Daemon", "escrow + directory", rgb("#fdf8f2")),
       ("Committee", "(2, 3) seats", rgb("#f6f2fa")),
       ("Bob", "new passkey", rgb("#f3f7ee")),
     ),
     (
-      ("msg", 0, 1, "1. deposit to github:bob", "64 B anchor, 18,212 B header"),
-      ("note", 3, "PRF -> keys, eph_root\nsigned fixture receipt"),
-      ("msg", 3, 1, "2. claim over blind SURB", "receipt + eph_root"),
-      ("msg", 1, 2, "3. extract blinded shares", "seats 0 and 2"),
-      ("msg", 2, 1, "4. two sealed shares", "2,170 B each"),
-      ("msg", 1, 3, "5. pickup token", "retrieve cached response"),
-      ("msg", 3, 1, "6. sweep_and_graduate", "join-split + register_wibe_graduated"),
-      ("msg", 0, 3, "7. direct DRGDISC2", "2,126 B, no committee"),
+      ("msg", 1, 0, "1. slot keys + assignments", "signed by all three seats"),
+      ("msg", 0, 2, "2. sealed payload", "any two seats open it"),
+      ("note", 2, "PRF -> keys, eph_root\nreceipt names eph_root"),
+      ("msg", 2, 1, "3. claim", "receipt + eph_root"),
+      ("msg", 1, 2, "4. two sealed releases", "each to its own one-time key"),
     ),
     col-spacing: 3.9,
     row-step: 0.92,
   ),
-  caption: [The daemon's local GitHub fixture with Bob as claimant. The seat column identifies a protocol role. All three seats run in the daemon. The compact return path carries a locator for the full response.],
-) <fig-wibe-claim>
+  caption: [A payment to a name that is not registered yet. Bob checks each release against the seat's commitment and opens the payload with two.],
+) <fig-gate-slot-claim>
 
 === Reading an encrypted grant and exercising it <sec-mesh-release>
 
 Suppose the payload is a grant to settle up to 500 units on tab `(71, 42)` through era 50. Alice wants an auditor to read it. She wants only the payee to settle. The SDK test `mesh_release.rs` seals the payer's instruction, a settle call for tick 350 without its authority or the caller's signature. The payee holds the payer's tagged delegation link separately: a `2,420 B` ML-DSA-44 tag beside the call would not fit the `4,096 B` envelope.
 
-The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret through seats 0 and 2 of a three-seat `DRGWIBE1` committee. Both recover exactly the same bytes. The role policy ID binds the root, canonical region, operation mask and expiry. The WIBE gate pins the commitment of the payer's ML-DSA-44 key, the host's deployment id, the tab as its scope, the settle operation and a last era. The payee claims with the payer's tagged link and tags a message that names the gate, the ciphertext and the root of its one-time seat keys, so a claim made for one ciphertext or one key root is not a claim for another. Each seat checks the claim with `Verifier::authorize` of `dregg-authmesh` at the seat's own era, decides it with `PolicyGate::admits`, and consumes the one-shot discharges the claim uses once per seat. These are the compiled decisions of `PanZk.Authmesh.Decision`.
+The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret through seats 0 and 2 of a three-seat committee. Both recover exactly the same bytes. The role policy ID binds the root, canonical region, operation mask and expiry. The gate pins the commitment of the payer's ML-DSA-44 key, the host's deployment id, the tab as its scope, the settle operation and a last era. The payee claims with the payer's tagged link and tags a message that names the gate, the slot and the root of its one-time seat keys, so a claim made for one slot or one key root is not a claim for another. Each seat checks the claim with `Verifier::authorize` of `dregg-authmesh` at the seat's own era, decides it with `PolicyGate::admits`, and consumes the one-shot discharges the claim uses once per seat. These are the compiled decisions of `PanZk.Authmesh.Decision`.
 
 #block(breakable: false, manual-table(
   (130pt, 114pt, 1fr),
@@ -363,12 +349,12 @@ The security proof is a chain of $3 L + 5$ hybrids that telescopes from the root
 An air-gapped ciphertext along three depth-12 paths is large, and a sender could grief a recipient by posting one that does not decrypt. `DRGBLE1` therefore puts only a `96 B` `OnChainBleAnchor` on chain, a 48-byte note commitment and a 48-byte data-availability root, keeps the ciphertext in `TensorZoda` erasure-coded storage, and attaches a hiding `Phi71LnpLiteZk` proof that the stored ciphertext decrypts correctly for the registered recipient.
 
 #spec-card(
-  "Threshold witness encryption (DRGWIBE1) and air-gapped Module-BLE (DRGBLE1)",
-  tag: "DRGWIBE1 · 64 B L1 / DRGBLE1 · 96 B L1",
+  "Committee slots and air-gapped Module-BLE (DRGBLE1)",
+  tag: "gate slot / DRGBLE1 · 96 B L1",
   purpose: [Encrypt to unregistered handles, policies, or registered users reached by an air-gapped sender, under a threshold or accumulator policy.],
-  inputs: [`DRGWIBE1` takes a gate condition, $Pi_"wf"$, claimant receipt with `eph_root`. `DRGBLE1` takes `(crs_seed, root_y)`, recipient identity, availability root.],
-  outputs: [`DRGWIBE1` yields blinded `2,170 B` shares, combined claim, directory graduation. `DRGBLE1` yields a three-path ciphertext with `96 B` anchor.],
-  law: [`shipped_wibe1_ring71_noise_lt_p61_div_32`, `honest_seat_never_slashed`, `bad_share_deterministically_convicted`, `fault_seed_isolation`, `cuckoo_ble_ind_cpa_security_bound`, `ble_arity_cost_minimized_at_ternary`.],
-  refusals: [Missing or invalid $Pi_"wf"$, corrupted share (convicted via `seed_i`), graduation to a different root, repeated graduation of one gate, Cuckoo insertion beyond 512 kicks (rolled back), invalid availability proof.],
-  proof: [Dsig/Crypto/{SecGatedRelease,WitnessKemAndPolicyRabe,CuckooModuleBleRbe}.lean · dsig-dark-coord/src/{sec_gated_release,cuckoo_module_ble}.rs],
+  inputs: [A slot takes a gate condition, every seat's assignment and key opening, and a claimant receipt with `eph_root`. `DRGBLE1` takes `(crs_seed, root_y)`, recipient identity, availability root.],
+  outputs: [A slot yields sealed releases and the payload. `DRGBLE1` yields a three-path ciphertext with `96 B` anchor.],
+  law: [`cuckoo_ble_ind_cpa_security_bound`, `ble_arity_cost_minimized_at_ternary`.],
+  refusals: [Slot assigned to another gate, release that misses its commitment (convicted via the one-time seed), graduation to a different root, repeated graduation of one gate, Cuckoo insertion beyond 512 kicks (rolled back), invalid availability proof.],
+  proof: [Dsig/Crypto/{SecGatedRelease,CuckooModuleBleRbe}.lean · dsig-dark-coord/src/{gate_slot,sec_gated_release,cuckoo_module_ble}.rs],
 )

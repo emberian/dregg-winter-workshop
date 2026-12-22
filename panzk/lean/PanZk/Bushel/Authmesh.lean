@@ -976,10 +976,10 @@ grief-burning. -/
 
 end AuthCtx
 
-/-! ## `DRGRABE1` / `DRGWIBE1` Policy-Gate Binding & Non-Amplification -/
+/-! ## `DRGRABE1` / Committee-Slot Policy-Gate Binding & Non-Amplification -/
 
-/-- Canonical `Authmesh` policy gate bound into a `DRGRABE1` header (`policy_id`) and optional
-`DRGWIBE1` `GateCondition::AuthmeshPolicy` cohort fallback slot: authorizes decryption iff the
+/-- Canonical `Authmesh` policy gate bound into a `DRGRABE1` header (`policy_id`) and an optional
+committee slot gated on `GateCondition::AuthmeshPolicy`: authorizes decryption iff the
 claimant presents a live, self-bound `AuthCtx` acting for `root` on `reqTarget` covered by `scope`
 for every operation bit in `requiredOpsMask`, with `verifiedEra ≤ maxEra` and fresh unconsumed
 discharges. -/

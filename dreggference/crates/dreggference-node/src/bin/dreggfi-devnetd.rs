@@ -2,10 +2,9 @@
 //! Live Solana Devnet daemon (`dreggfi-devnetd`) for the post-quantum `DreggFi` stack:
 //! - Strictly targets Solana Devnet (pinning exact Devnet genesis hash, refusing Mainnet/Testnet/localnet).
 //! - Serves loopback-default (`127.0.0.1:47920`) CORS-scoped JSON routes (`API.md` + blind onion ingress +
-//!   `DRGWIBE1` -> `ObliviousDirectory` + `DRGRABE1` + `PqtlsnFiatCoReceipt`):
+//!   `ObliviousDirectory` + `DRGRABE1` + `PqtlsnFiatCoReceipt`):
 //!   `GET /health`, `GET /v1/status`, `GET /v1/sync?after=&limit=`, `POST /v1/devnet/faucet`,
 //!   `POST /v1/intent/swap`, `POST /v1/relay/joinsplit`, `GET /v1/inference/status`,
-//!   `POST /v1/wibe/deposit`, `POST /v1/wibe/claim`,
 //!   `GET /v1/receipt/<token>`, `POST /v1/rabe/memo`, `POST /v1/fiat/escrow`, `POST /v1/fiat/reclaim`,
 //!   `POST /v1/admin/sanction`, and `POST /v1/onion/submit` (`dregg-onion` 3-hop Sphinx + `180 B` SURB).
 //! - Executes real atomic `FLASH_BEGIN_CORECEIPT_FILL (99) -> SPL Token-Swap (wSOL <-> USDC) ->
@@ -15,7 +14,7 @@
 //!   `DREGGFI_MIN_SECURITY_TIER=Standard128` to require that stronger profile.
 //! - Settles every JoinSplit of `DRGPOOL5` notes on chain: `dsig_solana_sbf` stages its proof and
 //!   `EXECUTE_POOL5_JOINSPLIT` (opcode 103) consumes it, creates both nullifier markers and appends
-//!   both outputs; the WIBE sweep too. The relay creates and sends no `ZkSpineVault` (that program
+//!   both outputs. The relay creates and sends no `ZkSpineVault` (that program
 //!   is the operatorless agent's).
 //! - Funds, endorses and releases fiat escrows on chain (opcode 124, [`fiat`]) as the fee payer and
 //!   the operator of the devnet notary seats; it keeps no escrow state.
@@ -78,7 +77,7 @@ use pool_deployment::Registration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dregg_onion::hornet::{
-    AffineSurbMode, CompactForwardPacket, SURB_E2E_TAG_LEN,
+    CompactForwardPacket, SURB_E2E_TAG_LEN,
 };
 use dreggference_node::chain::{
     derive_ata, missing_ata_ixs, ChainClient, ChainError, RpcChainClient, MAINNET_GENESIS_HASH,
@@ -93,7 +92,7 @@ use dreggference_sdk::dreggfi_router::{
     verify_fiat_payment_receipt, OnionBlindRouteKind, PqtlsnFiatPaymentSpec,
     ONION_MAX_REPLY_PAYLOAD_LEN, ONION_SURB_BYTES_1MAC,
 };
-use dreggference_sdk::oblivious_naming::{NamingRecord, ObliviousDirectory};
+use dreggference_sdk::oblivious_naming::ObliviousDirectory;
 use dreggference_sdk::pool_tab::{
     build_zk_tx_v1, ix_zk_close_stage, ix_zk_freeze_vk, ix_zk_verify_crank_auto, zk_stage_packets_v1,
     zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_packets_v1, zk_vk_pda, SOLANA_V1_TX_MAX_BYTES,
@@ -112,7 +111,7 @@ use dreggference_wire::coreceipt_flash::{
 };
 use dreggference_wire::pool5::{
     pool5_nullifier, pool5_owner_root, pool5_pk_prf, pool5_scope, pool5_spend_binding, DrgPool5Note, Pool5SpendPublic,
-    Pool5State, SparsePool5Tree, POOL5_NOTE_PREIMAGE_LEN,
+    Pool5State, SparsePool5Tree,
 };
 use dreggference_wire::pool5_discovery::{v3_envelope, TREE_POOL5_L1};
 use dreggference_wire::pool5_joinsplit::{
@@ -126,28 +125,15 @@ use dreggference_wire::protocol::{
     InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS,
 };
 use dreggference_wire::tab_voucher::keccak256_parts;
-use dsig_dark_coord::authmesh_gate::{
-    Amplification, AmplifyRule, AuthGrant, AuthmeshClaim, AuthmeshGate, CallAuthority,
-    CallEvidence, DelegationLink, DischargeToken, GrantScope, SignedDischarge, ThirdPartyCaveat,
-    MLDSA44_PK_LEN,
-};
-use dsig_dark_coord::pq_adaptor_sig::{PqPublicKey, PqSignature};
-use dsig_dark_coord::sec_gated_release::{
-    encrypt_witness_kem_os, extract_blinded_partial_os, wibe_dkg_deal_seat_with_rng,
-    wibe_dkg_derive_master_pk, wibe_dkg_finalize_seat, GateCondition, GatePredicateWitness,
-    SecAccessPolicy, SecGatedProfile, WitnessKemCiphertext, WitnessKemDkgPrivatePackage,
-    WitnessKemMasterPk, WitnessKemParams, WitnessKemSeatShare, WIBE_BLINDED_SHARE_PAYLOAD_BYTES,
-};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::mlkem1024::EK_BYTES as MLKEM1024_EK_BYTES;
 use dsig_slab::micro_voleith::{MicroVoleithProfile, MicroVoleithProof, MicroVoleithProver};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::{verify_solana_slab_host_min_tier, ProvedSlab};
 use dsig_solana_wire::wprg::VkView;
 use panzk_passkey::prf_custody::{
-    compute_owner_root, AuthmeshRabe1Envelope, PrfDirectoryEntry,
+    AuthmeshRabe1Envelope,
     RABE1_FLAG_HAS_WIBE_FALLBACK,
 };
 use panzk_passkey_wasm::pool5::{
@@ -400,45 +386,6 @@ impl DiscoveryPair {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct WibeEscrowRecord {
-    escrow_id_hex: String,
-    gate_id_hex: String,
-    asset: String,
-    #[serde(default)]
-    escrow_asset_mint_hex: String,
-    amount: u64,
-    escrow_leaf_index: u32,
-    escrow_note_cm_hex: String,
-    #[serde(default)]
-    expected_escrow_nf_hex: String,
-    wibe_memo_hash_hex: String,
-    l1_anchor_64b_hex: String,
-    wibe_ct_b64: String,
-    claimed: bool,
-    /// Pool indices of the sweep outputs.
-    claimed_leaf_indices: Vec<u32>,
-}
-
-/// Persisted replay log entry used to rebuild `ObliviousDirectory` graduated slots across restarts
-/// (replacing the legacy unverified `graduated_directory` map; `#4`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedWibeGraduation {
-    gate_id_hex: String,
-    /// The gate's condition as the claimant stated it: the directory keys its record by the
-    /// condition, never by the public `gate_id`, so a replay needs it.
-    #[serde(default)]
-    condition: Value,
-    owner_root_hex: String,
-    pk_prf_hex: String,
-    ek_1024_b64: String,
-    guardian_policy_root_hex: String,
-    escrow_nullifier_hex: String,
-    intro_surb_b64: String,
-    sealed_nonce: [u8; 24],
-    lease_era: u64,
-}
-
 /// Persisted Flappy challenge and optional local proof acknowledgement
 /// (`POST /v1/flappy/bounty`, `W5_10 #36`, `FD-04`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -462,13 +409,9 @@ struct PersistedLedger {
     spent_nullifiers_hex: Vec<String>,
     recent_txs: Vec<RecentTx>,
     #[serde(default)]
-    wibe_escrows: Vec<WibeEscrowRecord>,
-    #[serde(default)]
     drgrabe1_memos_b64: Vec<String>,
     #[serde(default)]
     drgrabe1_digests_hex: Vec<String>,
-    #[serde(default)]
-    wibe_graduations: Vec<PersistedWibeGraduation>,
     #[serde(default)]
     sanctioned_leaves: Vec<u64>,
     /// A sanction is recorded but the publisher has not yet revoked the earlier roots on chain;
@@ -484,20 +427,6 @@ struct PersistedLedger {
     flappy_bounties: Vec<PersistedFlappyBountyEscrow>,
     #[serde(default)]
     flappy_claimed_nullifiers_hex: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct WibeCohortPublicFile {
-    crs_seed_hex: String,
-    mpk_hash_hex: String,
-    threshold: usize,
-    num_seats: usize,
-}
-
-struct WibeCohortState {
-    params: WitnessKemParams,
-    mpk: WitnessKemMasterPk,
-    shares: Vec<WitnessKemSeatShare>,
 }
 
 fn write_secret_keyfile_0600(path: &Path, secret_bytes: &[u8]) -> Result<(), String> {
@@ -571,108 +500,6 @@ fn relayer_note_owner_root(state_dir: &Path) -> Result<[u8; 32], String> {
         s
     };
     Ok(pool5_owner_root(&pool5_pk_prf(&sk), &[0u8; 32]))
-}
-
-impl WibeCohortState {
-    /// Load or initialize an OS-CSPRNG `(2, 3)` `DRGWIBE1` cohort whose independent seat seeds
-    /// are persisted in separate `0600` keyfiles (`wibe_seat_{0,1,2}.key`) and zeroized in RAM
-    /// (zero derivation from the public `pool_id`).
-    fn load_or_init_os_keyfiles(state_dir: &Path) -> Result<Self, String> {
-        let pub_path = state_dir.join("wibe_cohort_public.json");
-        let num_seats = 3usize;
-        let threshold = 2usize;
-
-        let (crs_seed, expected_mpk_hash, seat_seeds): ([u8; 32], Option<[u8; 32]>, Vec<Zeroizing<[u8; 32]>>) =
-            if pub_path.exists() {
-                let raw = fs::read_to_string(&pub_path)
-                    .map_err(|e| format!("read {}: {e}", pub_path.display()))?;
-                let meta: WibeCohortPublicFile = serde_json::from_str(&raw)
-                    .map_err(|e| format!("corrupt {}: {e}", pub_path.display()))?;
-                if meta.threshold != threshold || meta.num_seats != num_seats {
-                    return Err("unsupported persisted WIBE cohort geometry".into());
-                }
-                let crs = hex_decode_fixed::<32>(&meta.crs_seed_hex)?;
-                let mpk_h = hex_decode_fixed::<32>(&meta.mpk_hash_hex)?;
-                let mut seeds = Vec::with_capacity(num_seats);
-                for i in 0..num_seats {
-                    let seat_path = state_dir.join(format!("wibe_seat_{i}.key"));
-                    seeds.push(read_secret_keyfile_0600(&seat_path)?);
-                }
-                (crs, Some(mpk_h), seeds)
-            } else {
-                let mut crs = [0u8; 32];
-                OsRng.fill_bytes(&mut crs);
-                let mut seeds = Vec::with_capacity(num_seats);
-                for i in 0..num_seats {
-                    let mut s = Zeroizing::new([0u8; 32]);
-                    OsRng.fill_bytes(&mut s[..]);
-                    let seat_path = state_dir.join(format!("wibe_seat_{i}.key"));
-                    write_secret_keyfile_0600(&seat_path, &s[..])?;
-                    seeds.push(s);
-                }
-                (crs, None, seeds)
-            };
-
-        let params = WitnessKemParams::setup(
-            SecGatedProfile::Standard128,
-            SecAccessPolicy::ExactThreshold {
-                threshold,
-                num_seats,
-            },
-            crs_seed,
-        )
-        .map_err(|e| format!("WitnessKemParams::setup: {e:?}"))?;
-
-        let mut broadcasts = Vec::with_capacity(num_seats);
-        let mut all_pkgs = Vec::with_capacity(num_seats);
-        for (i, seed_i) in seat_seeds.iter().enumerate() {
-            let mut seat_rng = XofRng::from_seed(**seed_i);
-            let (b_i, pkgs_i) = wibe_dkg_deal_seat_with_rng(&params, i, &mut seat_rng)
-                .map_err(|e| format!("wibe_dkg_deal_seat_with_rng({i}): {e:?}"))?;
-            broadcasts.push(b_i);
-            all_pkgs.push(pkgs_i);
-        }
-        drop(seat_seeds);
-
-        let mpk = wibe_dkg_derive_master_pk(&params, &broadcasts)
-            .map_err(|e| format!("wibe_dkg_derive_master_pk: {e:?}"))?;
-        let mut shares = Vec::with_capacity(num_seats);
-        for j in 0..num_seats {
-            let incoming_j: Vec<WitnessKemDkgPrivatePackage> =
-                (0..num_seats).map(|i| all_pkgs[i][j].clone()).collect();
-            shares.push(
-                wibe_dkg_finalize_seat(&params, j, &broadcasts, &incoming_j)
-                    .map_err(|e| format!("wibe_dkg_finalize_seat({j}): {e:?}"))?,
-            );
-        }
-
-        let actual_mpk_hash = mpk.mpk_hash();
-        if let Some(exp) = expected_mpk_hash {
-            if actual_mpk_hash != exp {
-                return Err(
-                    "reconstructed WIBE cohort mpk_hash does not match wibe_cohort_public.json"
-                        .into(),
-                );
-            }
-        } else {
-            let pub_meta = WibeCohortPublicFile {
-                crs_seed_hex: hex_encode(&crs_seed),
-                mpk_hash_hex: hex_encode(&actual_mpk_hash),
-                threshold,
-                num_seats,
-            };
-            let bytes = serde_json::to_vec_pretty(&pub_meta).map_err(|e| e.to_string())?;
-            let tmp = pub_path.with_extension("json.tmp");
-            fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            fs::rename(&tmp, &pub_path)
-                .map_err(|e| format!("rename {}: {e}", pub_path.display()))?;
-        }
-        Ok(Self {
-            params,
-            mpk,
-            shares,
-        })
-    }
 }
 
 /// Insert `cm` into a pool tree and its clean-association tree, prechecking both capacities so a
@@ -787,7 +614,6 @@ struct DaemonState {
     bad_gap: BadDepositGapTree,
     oblivious_dir: ObliviousDirectory,
     onion_ingress: OnionBlindRelayerIngress,
-    wibe_cohort: WibeCohortState,
     reconciliation: Option<Value>,
     pqtlsn_seats: PinnedPqtlsnSeats,
     /// The devnet notary seats this relay operates for fiat escrows ([`fiat`]).
@@ -795,12 +621,9 @@ struct DaemonState {
     receipt_pickup_cache: BTreeMap<String, Value>,
     faucet_rate_log: BTreeMap<String, Vec<Instant>>,
     submit_deposits_onchain: bool,
-    /// Before an off-`DRGPOOL5` settlement spends `DRGPOOL5` notes, refuse it if `DRGPOOL5` already
-    /// holds a nullifier PDA for either input (a spend made directly on chain, past the daemon).
-    probe_l1_nullifiers_onchain: bool,
 }
 
-const PENDING_DEPOSIT: &str = "pending-wibe-deposit.json";
+const PENDING_DEPOSIT: &str = "pending-deposit.json";
 const RECOVERY_MARKER: &str = "reconciliation-required.json";
 
 fn sync_directory(dir: &Path) -> Result<(), String> {
@@ -1099,7 +922,7 @@ fn dispatch_error(operation: &str, err: ChainError) -> (u16, Value) {
     (502, body)
 }
 
-/// Called after confirmation (or a local-only WIBE operation). Rewinding
+/// Called after confirmation. Rewinding
 /// the local ledger cannot undo a confirmed transaction. Never return a
 /// successful placement or imply finality while recovery is outstanding.
 fn mirror_error(status: u16, confirmed_sig: Option<&str>, reason: String) -> (u16, Value) {
@@ -2474,12 +2297,6 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
         worker_id,
         worker_mlkem,
         worker_decaf,
-        bkz_beta,
-        threshold,
-        num_seats,
-        mpk_core_bytes,
-        mpk_hash,
-        pending_escrows,
         oblivious_dir_count,
         oblivious_dir_root,
         drgrabe1_count,
@@ -2516,12 +2333,6 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             st.onion_ingress.worker_id(),
             st.onion_ingress.worker_public_key().mlkem768_ek,
             st.onion_ingress.worker_public_key().decaf448_pk.compress().0,
-            st.wibe_cohort.params.bkz_beta,
-            st.wibe_cohort.params.sharing.policy.min_active_seats(),
-            st.wibe_cohort.params.sharing.policy.num_seats(),
-            st.wibe_cohort.mpk.to_mpk_core_bytes().len(),
-            st.wibe_cohort.mpk.mpk_hash(),
-            st.ledger.wibe_escrows.iter().filter(|e| !e.claimed).count(),
             st.oblivious_dir.registered_count(),
             st.oblivious_dir.directory_root().root_digest,
             st.ledger.drgrabe1_memos_b64.len(),
@@ -2585,15 +2396,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
                 "surb_bytes": ONION_SURB_BYTES_1MAC,
                 "max_reply_payload_len": ONION_MAX_REPLY_PAYLOAD_LEN,
             },
-            "wibe_cohort": {
-                "format": "DRGWIBE1",
-                "profile": "Ring71-WitnessKem128",
-                "bkz_beta": bkz_beta,
-                "threshold": threshold,
-                "num_seats": num_seats,
-                "mpk_core_bytes": mpk_core_bytes,
-                "mpk_hash": hex_encode(&mpk_hash),
-                "pending_escrows": pending_escrows,
+            "directory": {
                 "oblivious_directory_count": oblivious_dir_count,
                 "oblivious_directory_root": hex_encode(&oblivious_dir_root),
                 "drgrabe1_memos": drgrabe1_count,
@@ -2736,18 +2539,11 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
         worker_id,
         worker_mlkem,
         worker_decaf,
-        bkz_beta,
-        threshold,
-        num_seats,
-        mpk_core_bytes,
-        mpk_hash,
-        pending_escrows,
         oblivious_dir_count,
         oblivious_dir_root,
         drgrabe1_total,
         memos_page,
         rabe_page,
-        escrows_page,
         nfs_page,
         l1_page,
         has_more,
@@ -2777,14 +2573,6 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             .take(page_limit)
             .cloned()
             .collect();
-        let escrows_page: Vec<WibeEscrowRecord> = st
-            .ledger
-            .wibe_escrows
-            .iter()
-            .skip(after.min(st.ledger.wibe_escrows.len()))
-            .take(page_limit)
-            .cloned()
-            .collect();
         let nfs_page: Vec<String> = st
             .ledger
             .spent_nullifiers_hex
@@ -2799,7 +2587,6 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             .len()
             .max(st.ledger.drgdisc2_memos_b64.len())
             .max(st.ledger.drgrabe1_memos_b64.len())
-            .max(st.ledger.wibe_escrows.len())
             .max(st.ledger.spent_nullifiers_hex.len());
         let has_more = after.saturating_add(page_limit) < max_len;
         (
@@ -2813,18 +2600,11 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             st.onion_ingress.worker_id(),
             st.onion_ingress.worker_public_key().mlkem768_ek,
             st.onion_ingress.worker_public_key().decaf448_pk.compress().0,
-            st.wibe_cohort.params.bkz_beta,
-            st.wibe_cohort.params.sharing.policy.min_active_seats(),
-            st.wibe_cohort.params.sharing.policy.num_seats(),
-            st.wibe_cohort.mpk.to_mpk_core_bytes().len(),
-            st.wibe_cohort.mpk.mpk_hash(),
-            st.ledger.wibe_escrows.iter().filter(|e| !e.claimed).count(),
             st.oblivious_dir.registered_count(),
             st.oblivious_dir.directory_root().root_digest,
             st.ledger.drgrabe1_memos_b64.len(),
             memos_page,
             rabe_page,
-            escrows_page,
             nfs_page,
             l1_page,
             has_more,
@@ -2856,15 +2636,7 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
                 "surb_bytes": ONION_SURB_BYTES_1MAC,
                 "max_reply_payload_len": ONION_MAX_REPLY_PAYLOAD_LEN,
             },
-            "wibe_cohort": {
-                "format": "DRGWIBE1",
-                "profile": "Ring71-WitnessKem128",
-                "bkz_beta": bkz_beta,
-                "threshold": threshold,
-                "num_seats": num_seats,
-                "mpk_core_bytes": mpk_core_bytes,
-                "mpk_hash": hex_encode(&mpk_hash),
-                "pending_escrows": pending_escrows,
+            "directory": {
                 "oblivious_directory_count": oblivious_dir_count,
                 "oblivious_directory_root": hex_encode(&oblivious_dir_root),
                 "drgrabe1_memos": drgrabe1_total,
@@ -2872,7 +2644,6 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             "drgdisc3_pairs": pairs,
             "drgdisc2_memos": memos_page,
             "drgrabe1_memos": rabe_page,
-            "wibe_escrows": escrows_page,
             "paths": paths_json,
             "spent_nullifiers": nfs_page,
             "association_witnesses": assoc_witnesses,
@@ -4448,7 +4219,6 @@ fn handle_onion_submit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         OnionBlindRouteKind::JoinSplit => handle_relay_joinsplit(state, &inner_json),
         OnionBlindRouteKind::CoReceiptSwap => handle_intent_swap(state, &inner_json),
         OnionBlindRouteKind::PqtlsnFiatCoReceipt => fiat::handle_settlement(state, &inner_json),
-        OnionBlindRouteKind::WibeClaim => handle_wibe_claim(state, &inner_json),
     };
 
     let full_reply_envelope = json!({
@@ -4511,330 +4281,8 @@ fn handle_onion_submit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
 }
 
 // -------------------------------------------------------------------------------------------------
-// `DRGWIBE1` Pre-Onboarding Escrow Deposit / Blinded Claim / Auto-`DRGDISC2` Graduation & `DRGRABE1`
+// Pool deposits & `DRGRABE1`
 // -------------------------------------------------------------------------------------------------
-
-/// A pqtlsn gate's notary as a condition names it: `seat_pins_hex` (SHA3-256 of each seat's
-/// ML-DSA-87 key, in seat order) and `trust_anchors_der_b64` (the DER roots the server's
-/// certificate chain must validate to).
-fn parse_pinned_notary_json(val: &Value) -> Result<(Vec<[u8; 32]>, Vec<Vec<u8>>), String> {
-    let list = |k: &str| val.get(k).and_then(Value::as_array).ok_or(format!("condition.{k} missing"));
-    let seat_pins = list("seat_pins_hex")?
-        .iter()
-        .map(|v| v.as_str().ok_or("a seat pin is not a string".to_string()).and_then(hex_decode_fixed::<32>))
-        .collect::<Result<Vec<_>, _>>()?;
-    let trust_anchors = list("trust_anchors_der_b64")?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .ok_or("a trust anchor is not a string".to_string())
-                .and_then(|s| BASE64.decode(s).map_err(|e| format!("invalid trust anchor base64: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((seat_pins, trust_anchors))
-}
-
-fn parse_gate_condition_json(val: &Value) -> Result<GateCondition, String> {
-    let kind = val
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or("condition.kind missing")?;
-    match kind {
-        "pqtlsn_github" => {
-            let handle_lc = val
-                .get("handle_lc")
-                .and_then(Value::as_str)
-                .ok_or("condition.handle_lc missing")?
-                .to_ascii_lowercase();
-            let (seat_pins, trust_anchors) = parse_pinned_notary_json(val)?;
-            Ok(GateCondition::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors })
-        }
-        "pqtlsn_dns" => {
-            let domain_lc = val
-                .get("domain_lc")
-                .and_then(Value::as_str)
-                .ok_or("condition.domain_lc missing")?
-                .to_ascii_lowercase();
-            let well_known_path = json_str(val, "well_known_path", "condition")?.to_string();
-            let (seat_pins, trust_anchors) = parse_pinned_notary_json(val)?;
-            Ok(GateCondition::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors })
-        }
-        "dkim_email" => {
-            let email_lc = val
-                .get("email_lc")
-                .and_then(Value::as_str)
-                .ok_or("condition.email_lc missing")?
-                .to_ascii_lowercase();
-            let selector_domain_root = hex_decode_fixed::<32>(
-                val.get("selector_domain_root")
-                    .and_then(Value::as_str)
-                    .ok_or("condition.selector_domain_root missing")?,
-            )?;
-            Ok(GateCondition::DkimEmail {
-                email_lc,
-                selector_domain_root,
-            })
-        }
-        "authmesh_policy" => Ok(GateCondition::AuthmeshPolicy(AuthmeshGate {
-            host_id: hex_decode_fixed::<32>(json_str(val, "host_id", "condition")?)?,
-            root_commit: hex_decode_fixed::<50>(json_str(val, "root_commit", "condition")?)?,
-            scope: parse_grant_scope_json(val, "scope", "condition")?,
-            required_ops_mask: json_u64(val, "required_ops", "condition")?,
-            max_era: json_u64(val, "max_era", "condition")?,
-        })),
-        other => Err(format!("unsupported GateCondition kind '{other}'")),
-    }
-}
-
-fn json_field<'a>(val: &'a Value, field: &str, what: &str) -> Result<&'a Value, String> {
-    val.get(field).ok_or_else(|| format!("{what}.{field} missing"))
-}
-
-fn json_str<'a>(val: &'a Value, field: &str, what: &str) -> Result<&'a str, String> {
-    json_field(val, field, what)?
-        .as_str()
-        .ok_or_else(|| format!("{what}.{field} must be a string"))
-}
-
-/// A 64-bit word as a JSON number or a decimal string. Principal indices are the low 64 bits of
-/// a key commitment, which a JSON number in a browser does not hold exactly.
-fn json_u64(val: &Value, field: &str, what: &str) -> Result<u64, String> {
-    let v = json_field(val, field, what)?;
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        .ok_or_else(|| format!("{what}.{field} must be a 64-bit unsigned integer"))
-}
-
-fn json_b64(val: &Value, field: &str, what: &str) -> Result<Vec<u8>, String> {
-    BASE64
-        .decode(json_str(val, field, what)?)
-        .map_err(|e| format!("invalid {what}.{field} base64: {e}"))
-}
-
-fn json_array<'a>(val: &'a Value, field: &str, what: &str) -> Result<&'a [Value], String> {
-    match val.get(field) {
-        None => Ok(&[]),
-        Some(v) => v
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| format!("{what}.{field} must be an array")),
-    }
-}
-
-/// `{"kind":"any"}`, `{"kind":"bushel","bushel":b}`, `{"kind":"object","bushel":b,"instance":i}`
-/// for a compact instance index, or `{"kind":"object","bushel":b,"name":"<hex>"}` for an object
-/// named by up to 50 bytes.
-fn parse_grant_scope_json(val: &Value, field: &str, what: &str) -> Result<GrantScope, String> {
-    let scope = json_field(val, field, what)?;
-    let what = format!("{what}.{field}");
-    match json_str(scope, "kind", &what)? {
-        "any" => Ok(GrantScope::Any),
-        "bushel" => Ok(GrantScope::Bushel(json_u64(scope, "bushel", &what)?)),
-        "object" => {
-            let bushel = json_u64(scope, "bushel", &what)?;
-            let name = match scope.get("name") {
-                Some(_) => {
-                    let bytes = hex_decode_vec_bounded(json_str(scope, "name", &what)?, dregg_authmesh::OBJECT_NAME_LEN)?;
-                    dregg_authmesh::ObjectName::from_bytes(&bytes).ok_or_else(|| format!("{what}.name longer than 50 bytes"))?
-                }
-                None => dregg_authmesh::ObjectName::index(json_u64(scope, "instance", &what)?),
-            };
-            Ok(GrantScope::Object(bushel, name))
-        }
-        other => Err(format!("unsupported {what}.kind '{other}'")),
-    }
-}
-
-fn parse_auth_grant_json(val: &Value, what: &str) -> Result<AuthGrant, String> {
-    let mut caveats = Vec::new();
-    for caveat in json_array(val, "caveats", what)? {
-        caveats.push(ThirdPartyCaveat {
-            verifier: json_u64(caveat, "verifier", "caveat")?,
-            caveat_id: json_u64(caveat, "caveat_id", "caveat")?,
-        });
-    }
-    Ok(AuthGrant {
-        root: json_u64(val, "root", what)?,
-        holder: json_u64(val, "holder", what)?,
-        scope: parse_grant_scope_json(val, "scope", what)?,
-        ops_mask: json_u64(val, "ops_mask", what)?,
-        offset: json_u64(val, "offset", what)?,
-        cap: json_u64(val, "cap", what)?,
-        expiry_era: json_u64(val, "expiry_era", what)?,
-        caveats,
-    })
-}
-
-/// A delegation chain: `[{"grant": {...}, "tag_b64": "..."}]`, from the root's link on.
-fn parse_delegation_chain_json(
-    val: &Value,
-    field: &str,
-    what: &str,
-) -> Result<Vec<DelegationLink>, String> {
-    let mut links = Vec::new();
-    for link in json_array(val, field, what)? {
-        links.push(DelegationLink {
-            grant: parse_auth_grant_json(json_field(link, "grant", "link")?, "link.grant")?,
-            tag: json_b64(link, "tag_b64", "link")?,
-        });
-    }
-    Ok(links)
-}
-
-/// The claim of an `authmesh_presentation` witness: a signed chain, its evidence and the
-/// claimant's tag. A seat of this daemon holds no capability table and no folded authenticator,
-/// so the authority is always a chain.
-fn parse_authmesh_claim_json(
-    val: &Value,
-) -> Result<AuthmeshClaim<core::convert::Infallible>, String> {
-    let what = "witness";
-    let target = json_field(val, "target", what)?;
-    let amplifier = match val.get("amplifier") {
-        None | Some(Value::Null) => None,
-        Some(amp) => {
-            let rule = json_field(amp, "rule", "amplifier")?;
-            let bit = |field: &str| -> Result<u32, String> {
-                u32::try_from(json_u64(rule, field, "amplifier.rule")?)
-                    .map_err(|_| format!("amplifier.rule.{field} is not an operation bit"))
-            };
-            Some(Amplification {
-                rule: AmplifyRule {
-                    root: json_u64(rule, "root", "amplifier.rule")?,
-                    sealer: bit("sealer")?,
-                    unsealer: bit("unsealer")?,
-                    yields: bit("yields")?,
-                },
-                rule_tag: json_b64(amp, "rule_tag_b64", "amplifier")?,
-                companion: parse_delegation_chain_json(amp, "companion", "amplifier")?,
-            })
-        }
-    };
-    let mut discharges = Vec::new();
-    for discharge in json_array(val, "discharges", what)? {
-        let token = json_field(discharge, "token", "discharge")?;
-        let call_bind = match token.get("call_bind") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(hex_decode_fixed::<50>(json_str(token, "call_bind", "discharge.token")?)?),
-        };
-        discharges.push(SignedDischarge {
-            token: DischargeToken {
-                verifier: json_u64(token, "verifier", "discharge.token")?,
-                caveat_id: json_u64(token, "caveat_id", "discharge.token")?,
-                subject: json_u64(token, "subject", "discharge.token")?,
-                target_scope: parse_grant_scope_json(token, "target_scope", "discharge.token")?,
-                discharge_nonce: json_u64(token, "discharge_nonce", "discharge.token")?,
-                call_bind,
-                expiry_era: json_u64(token, "expiry_era", "discharge.token")?,
-            },
-            tag: json_b64(discharge, "tag_b64", "discharge")?,
-            transcript: None,
-        });
-    }
-    Ok(AuthmeshClaim {
-        caller: json_u64(val, "caller", what)?,
-        target: dregg_authmesh::Target::index(
-            json_u64(target, "bushel", "witness.target")?,
-            json_u64(target, "instance", "witness.target")?,
-        ),
-        authority: CallAuthority::Chain(parse_delegation_chain_json(val, "chain", what)?),
-        evidence: CallEvidence { amplifier, discharges },
-        tag: json_b64(val, "tag_b64", what)?,
-    })
-}
-
-fn parse_optional_pq_attestation(
-    val: &Value,
-    pk_field: &str,
-    sig_field: &str,
-) -> Result<Option<(PqPublicKey, PqSignature)>, String> {
-    match (
-        val.get(pk_field).and_then(Value::as_str),
-        val.get(sig_field).and_then(Value::as_str),
-    ) {
-        (Some(pk_b64), Some(sig_b64)) => {
-            let pk_bytes = BASE64
-                .decode(pk_b64)
-                .map_err(|e| format!("invalid {pk_field} base64: {e}"))?;
-            let sig_bytes = BASE64
-                .decode(sig_b64)
-                .map_err(|e| format!("invalid {sig_field} base64: {e}"))?;
-            let pk = PqPublicKey::from_bytes(&pk_bytes)
-                .map_err(|e| format!("invalid PqPublicKey: {e:?}"))?;
-            let sig = PqSignature::from_bytes(&sig_bytes)
-                .map_err(|e| format!("invalid PqSignature: {e:?}"))?;
-            Ok(Some((pk, sig)))
-        }
-        (None, None) => Ok(None),
-        _ => Err(format!("must supply both {pk_field} and {sig_field}, or neither")),
-    }
-}
-
-fn parse_gate_witness_json(val: &Value) -> Result<GatePredicateWitness, String> {
-    let kind = val
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or("witness.kind missing")?;
-    // An identity receipt states the claimant's `eph_root`, which its attestation covers. An
-    // Authmesh presentation states none: the claimant's tag covers the one in the request.
-    let eph_root =
-        || -> Result<[u8; 32], String> { hex_decode_fixed::<32>(json_str(val, "eph_root", "witness")?) };
-    let witness_receipt = || -> Result<Vec<u8>, String> {
-        BASE64.decode(json_str(val, "receipt_b64", "witness")?).map_err(|e| format!("invalid receipt_b64: {e}"))
-    };
-    match kind {
-        "pqtlsn_github" => Ok(GatePredicateWitness::PqtlsnGithubReceipt { receipt: witness_receipt()?, eph_root: eph_root()? }),
-        "pqtlsn_dns" => Ok(GatePredicateWitness::PqtlsnDnsReceipt { receipt: witness_receipt()?, eph_root: eph_root()? }),
-        "dkim_email" => {
-            let email_lc = val
-                .get("email_lc")
-                .and_then(Value::as_str)
-                .ok_or("witness.email_lc missing")?
-                .to_ascii_lowercase();
-            let dkim_header_bytes = BASE64
-                .decode(
-                    val.get("dkim_header_b64")
-                        .and_then(Value::as_str)
-                        .ok_or("witness.dkim_header_b64 missing")?,
-                )
-                .map_err(|e| format!("invalid dkim_header_b64: {e}"))?;
-            let dkim_attestation =
-                parse_optional_pq_attestation(val, "dkim_pk_b64", "dkim_sig_b64")?;
-            Ok(GatePredicateWitness::DkimEmailReceipt {
-                email_lc,
-                dkim_header_bytes,
-                eph_root: eph_root()?,
-                dkim_attestation,
-            })
-        }
-        "authmesh_presentation" => {
-            let mut keys = Vec::new();
-            for key in json_array(val, "keys_b64", "witness")? {
-                let bytes = BASE64
-                    .decode(key.as_str().ok_or("witness.keys_b64 entries must be strings")?)
-                    .map_err(|e| format!("invalid witness.keys_b64 entry: {e}"))?;
-                keys.push(
-                    <[u8; MLDSA44_PK_LEN]>::try_from(bytes)
-                        .map_err(|_| format!("a witness key is not {MLDSA44_PK_LEN} bytes"))?,
-                );
-            }
-            Ok(GatePredicateWitness::AuthmeshPresentation {
-                keys,
-                claim: parse_authmesh_claim_json(val)?,
-            })
-        }
-        other => Err(format!("unsupported GatePredicateWitness kind '{other}'")),
-    }
-}
-
-fn derive_wibe_escrow_spend_key(claim_seed: &[u8; 32], gate_id: &[u8; 32]) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(22 + 64);
-    pre.extend_from_slice(b"DRG/WIBE/ESCROW-SK/v1|");
-    pre.extend_from_slice(claim_seed);
-    pre.extend_from_slice(gate_id);
-    let mut out = [0u8; 32];
-    turboshake256(&pre, 0x1F, &mut out);
-    out
-}
 
 /// The relayer authenticates both ledger versions and the target pool. Only the
 /// signed transaction's identifier is persisted, never its wire or note opening.
@@ -4868,7 +4316,7 @@ fn deposit_seal(
         &cfg.pool_id_hex, &cfg.pool_scope_hex, &cfg.relayer_pubkey,
     ]).map_err(|e| e.to_string())?;
     let digest = keccak256_parts(&[
-        b"DRGPOOL5/PENDING-WIBE/v2", &target, previous, candidate,
+        b"DRGPOOL5/PENDING-DEPOSIT/v3", &target, previous, candidate,
         &lifetime.last_valid_height.to_le_bytes(), lifetime.blockhash.as_bytes(),
     ]);
     Ok(relayer.sign_message(&digest).to_string())
@@ -4944,8 +4392,7 @@ fn reconcile_pending_deposit<D: AsRef<[u8]>>(
     let candidate: PersistedLedger = serde_json::from_str(&pending.candidate)
         .map_err(|e| format!("invalid candidate ledger: {e}"))?;
     let receipt = candidate.recent_txs.last().ok_or("missing pending transaction")?;
-    if !matches!(receipt.kind.as_str(), "wibe_escrow_deposit" | "wibe_graduated_drgdisc2"
-        | "faucet_sol" | "faucet_wsol" | "faucet_usdc" | "faucet_dregg"
+    if !matches!(receipt.kind.as_str(), "faucet_sol" | "faucet_wsol" | "faucet_usdc" | "faucet_dregg"
         | "flash_swap_usdc_to_wsol" | "flash_swap_wsol_to_usdc") {
         return Err("unexpected pending transaction kind".into());
     }
@@ -5193,719 +4640,6 @@ fn commit_pool_transaction(
     Ok(tx_sig)
 }
 
-/// `POST /v1/wibe/deposit`: pre-onboarding shielded `DRGPOOL5` escrow locked to a `DRGWIBE1`
-/// `gate_id` (`64 B` L1 footprint: `note_cm(32) || wibe_memo_hash(32)`), OR automatic `0`-cohort
-/// `2,126 B` `DRGDISC2` graduation if `gate_id` already published a verified [`PrfDirectoryEntry`].
-fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    let cond_val = match body.get("condition") {
-        Some(v) => v,
-        None => return (400, json!({"error": "missing condition"})),
-    };
-    let condition = match parse_gate_condition_json(cond_val) {
-        Ok(c) => c,
-        Err(e) => return (400, json!({"error": format!("invalid condition: {e}")})),
-    };
-    let gate_id = condition.gate_id();
-    let gate_id_hex = hex_encode(&gate_id);
-
-    let asset_key = body.get("asset").and_then(Value::as_str).unwrap_or("usdc");
-    let amount: u64 = match body
-        .get("amount")
-        .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()))
-    {
-        Some(a) if a > 0 => a,
-        _ => return (400, json!({"error": "amount must be a positive integer"})),
-    };
-    let force_wibe = body
-        .get("force_wibe")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let auth_grant_b64 = body
-        .get("auth_grant_b64")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    // Optional attached `DRGRABE1` multi-slot policy envelope (`<= 4,096 B`) stored alongside sync memos.
-    let attached_rabe1 = if body.get("rabe1_memo_b64").is_some() {
-        match parse_rabe_memo(body) {
-            Ok(memo) => Some(memo),
-            Err(response) => return response,
-        }
-    } else {
-        None
-    };
-
-    let mut st = state.lock().unwrap();
-    if let Some(memo) = &attached_rabe1 {
-        if let Err(response) = memo.admit(&st.ledger) {
-            return response;
-        }
-    }
-    let asset = match st.asset_cfg(asset_key) {
-        Ok(a) => a.clone(),
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let mint = Address::from_str(&asset.mint).unwrap();
-
-    // Auto-graduation fast path: look up recipient directly in `ObliviousDirectory` (`SortedGapTree`
-    // + `SlotRecordMerkleTree`, `#4`) — bypasses `(t, N)` cohort and emits `0`-cohort `2,126 B` `DRGDISC2`!
-    let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
-    if !force_wibe {
-        if let Some((slot_idx, owner_root, naming_rec)) = st.oblivious_dir.lookup_wibe_graduated(&condition) {
-            let dir_id = naming_rec.dir_id();
-            let ek_1024 = naming_rec.ek_mlkem1024;
-            let mut salt = [0u8; 24];
-            OsRng.fill_bytes(&mut salt);
-            let note = DrgPool5Note::standard(mint.to_bytes(), amount, owner_root, salt);
-
-            let cm = note.commitment();
-            let leaf_idx = st.tree.len();
-            let mut memo_seed = [0u8; 32];
-            OsRng.fill_bytes(&mut memo_seed);
-            let env_bytes = match seal_pool5_discovery_memo_scoped(
-                &ek_1024,
-                &dir_id,
-                &pool_scope,
-                &note,
-                u64::from(leaf_idx),
-                b"wibe-graduated",
-                &memo_seed,
-            ) {
-                Ok(b) => b,
-                Err(e) => return mirror_error(500, None, format!("DRGDISC2 seal failed: {e:?}")),
-            };
-            let memo_b64 = BASE64.encode(&env_bytes);
-            let snapshot = st.snapshot_mirror();
-            st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
-            if let Some(memo) = &attached_rabe1 {
-                memo.store(&mut st.ledger);
-            }
-            let (tx_sig, pool_root) = match commit_deposit(
-                &mut st, snapshot, note, asset_key, &asset, "wibe_graduated_drgdisc2",
-            ) {
-                Ok(v) => v,
-                Err(response) => return response,
-            };
-            return (
-                200,
-                json!({
-                    "graduated": true,
-                    "cohort_rounds": 0,
-                    "oblivious_directory_slot": slot_idx,
-                    "oblivious_directory_root": hex_encode(&st.oblivious_dir.directory_root().root_digest),
-                    "memo_format": "DRGDISC2",
-                    "memo_bytes": env_bytes.len(),
-                    "drgdisc2_memo": memo_b64,
-                    "gate_id": gate_id_hex,
-                    "dir_id": hex_encode(&dir_id),
-                    "leaf_index": leaf_idx.to_string(),
-                    "note_cm": hex_encode(&cm),
-                    "pool_root": hex_encode(&pool_root),
-                    "tx_signature": tx_sig,
-                }),
-            );
-        }
-    }
-
-    // Pre-onboarding `DRGWIBE1` escrow path: lock shielded `DRGPOOL5` note under temporary
-    // `claim_seed`-derived `escrow_owner_root`, encrypt opening under `DRGWIBE1` `gate_id`, and
-    // anchor strictly `64 B` (`note_cm || wibe_memo_hash`) on L1!
-    let mut claim_seed = Zeroizing::new([0u8; 32]);
-    let mut salt = [0u8; 24];
-    OsRng.fill_bytes(&mut claim_seed[..]);
-    OsRng.fill_bytes(&mut salt);
-    let sk_escrow = Zeroizing::new(derive_wibe_escrow_spend_key(&claim_seed, &gate_id));
-    let pk_escrow = pool5_pk_prf(&sk_escrow);
-    let escrow_owner_root = pool5_owner_root(&pk_escrow, &[0u8; 32]);
-    let escrow_note = DrgPool5Note::standard(mint.to_bytes(), amount, escrow_owner_root, salt);
-
-    let cm = escrow_note.commitment();
-    let leaf_idx = st.tree.len();
-    let expected_escrow_nf = pool5_nullifier(&sk_escrow, &cm, u64::from(leaf_idx), &pool_scope);
-
-    let escrow_secret_json = json!({
-        "claim_seed": hex_encode(&*claim_seed),
-        "sk_escrow": hex_encode(&*sk_escrow),
-        "escrow_leaf_index": leaf_idx,
-        "asset": asset_key,
-        "amount": amount.to_string(),
-        "note_preimage_b64": BASE64.encode(escrow_note.preimage()),
-        "auth_grant_b64": auth_grant_b64,
-    });
-    let secret_bytes = Zeroizing::new(serde_json::to_vec(&escrow_secret_json).unwrap());
-    let ct = match encrypt_witness_kem_os(
-        &st.wibe_cohort.params,
-        &st.wibe_cohort.mpk,
-        &condition,
-        &secret_bytes,
-    ) {
-        Ok(c) => c,
-        Err(e) => return mirror_error(500, None, format!("DRGWIBE1 encrypt failed: {e:?}")),
-    };
-    drop(secret_bytes);
-    drop(sk_escrow);
-    drop(claim_seed);
-    let wibe_memo_hash = ct.wibe_memo_hash();
-    let mut l1_anchor_64b = [0u8; 64];
-    l1_anchor_64b[..32].copy_from_slice(&cm);
-    l1_anchor_64b[32..64].copy_from_slice(&wibe_memo_hash);
-    let escrow_id_hex = hex_encode(&wibe_memo_hash);
-    let wibe_header_bytes = ct.header_wire_bytes().len();
-    let wibe_ct_b64 = BASE64.encode(ct.encode());
-
-    let snapshot = st.snapshot_mirror();
-    st.ledger.wibe_escrows.push(WibeEscrowRecord {
-        escrow_id_hex: escrow_id_hex.clone(),
-        gate_id_hex: gate_id_hex.clone(),
-        asset: asset_key.to_string(),
-        escrow_asset_mint_hex: hex_encode(&mint.to_bytes()),
-        amount,
-        escrow_leaf_index: leaf_idx,
-        escrow_note_cm_hex: hex_encode(&cm),
-        expected_escrow_nf_hex: hex_encode(&expected_escrow_nf),
-        wibe_memo_hash_hex: hex_encode(&wibe_memo_hash),
-        l1_anchor_64b_hex: hex_encode(&l1_anchor_64b),
-        wibe_ct_b64: wibe_ct_b64.clone(),
-        claimed: false,
-        claimed_leaf_indices: Vec::new(),
-    });
-    if let Some(memo) = &attached_rabe1 {
-        memo.store(&mut st.ledger);
-    }
-    let (tx_sig, pool_root) = match commit_deposit(
-        &mut st, snapshot, escrow_note, asset_key, &asset, "wibe_escrow_deposit",
-    ) {
-        Ok(v) => v,
-        Err(response) => return response,
-    };
-
-    (
-        200,
-        json!({
-            "graduated": false,
-            "format": "DRGWIBE1",
-            "escrow_id": escrow_id_hex,
-            "gate_id": gate_id_hex,
-            "leaf_index": leaf_idx.to_string(),
-            "note_cm": hex_encode(&cm),
-            "wibe_memo_hash": hex_encode(&wibe_memo_hash),
-            "l1_footprint_bytes": 64,
-            "l1_anchor_64b": hex_encode(&l1_anchor_64b),
-            "wibe_header_bytes": wibe_header_bytes,
-            "wibe_ct_b64": wibe_ct_b64,
-            "pool_root": hex_encode(&pool_root),
-            "attached_rabe1": attached_rabe1.map(|m| json!({"slot_count": m.slots, "wire_bytes": m.bytes})),
-            "tx_signature": tx_sig,
-        }),
-    )
-}
-
-/// `POST /v1/wibe/claim`:
-/// - `action = "extract_blinded_shares"`: 1-round `eph_root`-blinded `(t, N)` cohort partial
-///   decryption (`2,170 B` + PQ sig per seat; `0` bits leaked to daemon/observers!).
-/// - `action = "sweep_and_graduate"`: verifies the recipient's `Pool5JoinSplit` sweep of the
-///   escrow note into their newly onboarded `FaceIdPrfCustody` `DRGPOOL5` note, settles it with
-///   `EXECUTE_POOL5_JOINSPLIT` (103, proof in SBF form, recipient bound), stores their `2,126 B` `DRGDISC2` memo,
-///   and graduates their verified `PrfDirectoryEntry` so all subsequent sends use `0`-cohort `DRGDISC2`.
-///   The request states the gate's condition: the directory keys the record by it.
-fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    let action = body
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("extract_blinded_shares");
-    let escrow_id_hex = match body.get("escrow_id").and_then(Value::as_str) {
-        Some(v) => v,
-        None => return (400, json!({"error": "missing escrow_id"})),
-    };
-
-    match action {
-        "extract_blinded_shares" => {
-            let cond_val = match body.get("condition") {
-                Some(v) => v,
-                None => return (400, json!({"error": "missing condition"})),
-            };
-            let wit_val = match body.get("witness") {
-                Some(v) => v,
-                None => return (400, json!({"error": "missing witness"})),
-            };
-            let condition = match parse_gate_condition_json(cond_val) {
-                Ok(c) => c,
-                Err(e) => return (400, json!({"error": format!("invalid condition: {e}")})),
-            };
-            let witness = match parse_gate_witness_json(wit_val) {
-                Ok(w) => w,
-                Err(e) => return (400, json!({"error": format!("invalid witness: {e}")})),
-            };
-            let eph_root = match body
-                .get("eph_root")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing eph_root".to_string())
-                .and_then(hex_decode_fixed::<32>)
-            {
-                Ok(r) => r,
-                Err(e) => return (400, json!({"error": e})),
-            };
-            let seat_reqs = match body.get("seat_requests").and_then(Value::as_array) {
-                Some(arr) if !arr.is_empty() => arr,
-                _ => return (400, json!({"error": "missing non-empty seat_requests"})),
-            };
-
-            let mut st = state.lock().unwrap();
-            if matches!(condition, GateCondition::AuthmeshPolicy(_)) {
-                // The seats check an Authmesh claim at their own era, which for this daemon is
-                // the chain slot. A claim states no era.
-                let era = if st.probe_l1_nullifiers_onchain {
-                    match st.rpc.get_slot() {
-                        Ok(slot) => slot,
-                        Err(e) => {
-                            return (502, json!({"error": format!("cannot read the era of an Authmesh claim: {e}")}));
-                        }
-                    }
-                } else {
-                    // Only the offline fixture disables chain probes.
-                    1
-                };
-                st.wibe_cohort.params.era = Some(era);
-            }
-            let escrow = match st
-                .ledger
-                .wibe_escrows
-                .iter()
-                .find(|e| e.escrow_id_hex == escrow_id_hex)
-            {
-                Some(e) => e.clone(),
-                None => return (404, json!({"error": "unknown WIBE escrow_id"})),
-            };
-            if escrow.claimed {
-                return (409, json!({"error": "WIBE escrow already claimed"}));
-            }
-            if escrow.gate_id_hex != hex_encode(&condition.gate_id()) {
-                return (400, json!({"error": "condition gate_id does not match escrow"}));
-            }
-            let ct_raw = match BASE64.decode(&escrow.wibe_ct_b64) {
-                Ok(b) => b,
-                Err(e) => return (500, json!({"error": format!("corrupt stored wibe_ct: {e}")})),
-            };
-            let ct = match WitnessKemCiphertext::decode(&ct_raw) {
-                Ok(c) => c,
-                Err(e) => return (500, json!({"error": format!("corrupt DRGWIBE1 ct: {e:?}")})),
-            };
-
-            let mut blinded_shares_json = Vec::with_capacity(seat_reqs.len());
-            for req in seat_reqs {
-                let seat_idx = match req.get("seat_idx").and_then(Value::as_u64) {
-                    Some(s) if (s as usize) < st.wibe_cohort.shares.len() => s as usize,
-                    _ => return (400, json!({"error": "invalid seat_idx in seat_requests"})),
-                };
-                let ek_bytes = match req
-                    .get("ek_eph_b64")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing ek_eph_b64".to_string())
-                    .and_then(|s| BASE64.decode(s).map_err(|e| e.to_string()))
-                {
-                    Ok(b) if b.len() == MLKEM1024_EK_BYTES => b,
-                    _ => return (400, json!({"error": "invalid 1,568 B ek_eph_b64"})),
-                };
-                let ek_eph: [u8; MLKEM1024_EK_BYTES] = ek_bytes.try_into().unwrap();
-                let path_arr = match req.get("merkle_path").and_then(Value::as_array) {
-                    Some(p) => p,
-                    None => return (400, json!({"error": "missing merkle_path"})),
-                };
-                let mut merkle_path = Vec::with_capacity(path_arr.len());
-                for node in path_arr {
-                    let h = match node
-                        .as_str()
-                        .ok_or_else(|| "merkle_path entry must be hex".to_string())
-                        .and_then(hex_decode_fixed::<32>)
-                    {
-                        Ok(v) => v,
-                        Err(e) => return (400, json!({"error": e})),
-                    };
-                    merkle_path.push(h);
-                }
-
-                let partial = match extract_blinded_partial_os(
-                    &st.wibe_cohort.params,
-                    &st.wibe_cohort.shares[seat_idx],
-                    &condition,
-                    &witness,
-                    &ct,
-                    &eph_root,
-                    &ek_eph,
-                    &merkle_path,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return (
-                            400,
-                            json!({"error": format!("seat {seat_idx} blinded extraction rejected: {e:?}")}),
-                        );
-                    }
-                };
-                blinded_shares_json.push(json!({
-                    "seat_idx": partial.seat_idx,
-                    "gate_id": hex_encode(&partial.gate_id),
-                    "eph_root": hex_encode(&partial.eph_root),
-                    "ek_eph_b64": BASE64.encode(partial.ek_eph_i),
-                    "ct_u_hash": hex_encode(&partial.ct_u_hash),
-                    "kem_ct_b64": BASE64.encode(partial.kem_ct),
-                    "encrypted_share_b64": BASE64.encode(partial.encrypted_share),
-                    "siv_tag": hex_encode(&partial.siv_tag),
-                    "auth_sig_b64": BASE64.encode(partial.auth_sig.to_bytes()),
-                    "blinded_payload_bytes": WIBE_BLINDED_SHARE_PAYLOAD_BYTES,
-                }));
-            }
-
-            let escrow_path = st
-                .tree
-                .opening(escrow.escrow_leaf_index)
-                .map(|(steps, _)| quad_steps_to_json(&steps));
-            (
-                200,
-                json!({
-                    "action": "extract_blinded_shares",
-                    "escrow_id": escrow.escrow_id_hex,
-                    "gate_id": escrow.gate_id_hex,
-                    "cohort_rounds": 1,
-                    "payload_bits_leaked_to_cohort": 0,
-                    "escrow_leaf_index": escrow.escrow_leaf_index,
-                    "escrow_note_cm": escrow.escrow_note_cm_hex,
-                    "pool_root": hex_encode(&st.tree.root()),
-                    "escrow_merkle_path": escrow_path,
-                    "wibe_ct_b64": escrow.wibe_ct_b64,
-                    "blinded_shares": blinded_shares_json,
-                }),
-            )
-        }
-        "sweep_and_graduate" => {
-            // 1. Validate recipient's `PrfDirectoryEntry` (FIPS 203 §7.2 + `dir_id` content-addressing).
-            let dir_val = match body.get("recipient_directory_entry") {
-                Some(v) => v,
-                None => return (400, json!({"error": "missing recipient_directory_entry"})),
-            };
-            let dir_id = match dir_val
-                .get("dir_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing dir_id".to_string())
-                .and_then(hex_decode_fixed::<32>)
-            {
-                Ok(v) => v,
-                Err(e) => return (400, json!({"error": e})),
-            };
-            let pk_prf = match dir_val
-                .get("pk_prf")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing pk_prf".to_string())
-                .and_then(hex_decode_fixed::<32>)
-            {
-                Ok(v) => v,
-                Err(e) => return (400, json!({"error": e})),
-            };
-            let guardian_policy_root = match dir_val
-                .get("guardian_policy_root")
-                .and_then(Value::as_str)
-                .map(hex_decode_fixed::<32>)
-                .transpose()
-            {
-                Ok(v) => v.unwrap_or([0u8; 32]),
-                Err(e) => return (400, json!({"error": format!("invalid guardian_policy_root: {e}")})),
-            };
-            let ek_raw = match dir_val
-                .get("ek_1024_b64")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing ek_1024_b64".to_string())
-                .and_then(|s| BASE64.decode(s).map_err(|e| e.to_string()))
-            {
-                Ok(b) if b.len() == MLKEM1024_EK_BYTES => b,
-                _ => return (400, json!({"error": "invalid 1,568 B ek_1024_b64"})),
-            };
-            let ek_1024: [u8; MLKEM1024_EK_BYTES] = ek_raw.try_into().unwrap();
-            let dir_entry = PrfDirectoryEntry {
-                dir_id,
-                pk_prf,
-                ek_1024,
-            };
-            if let Err(e) = dir_entry.verify() {
-                return (
-                    400,
-                    json!({"error": format!("recipient PrfDirectoryEntry verification failed: {e:?}")}),
-                );
-            }
-            let recipient_owner_root = compute_owner_root(&pk_prf, &guardian_policy_root);
-
-            // The payment and graduation paths share the same proof envelope,
-            // ordered discovery pair and append logic. The escrow authorizes this
-            // sweep through its registered nullifier and recipient below.
-            let (req, pair) = match parse_relay_request(body, None) {
-                Ok(parsed) => parsed,
-                Err(e) => return e,
-            };
-            let (depth, tier, stmt, memo_hash) = (req.depth, req.tier, req.stmt, req.memo_hash);
-            if req.recipient == [0u8; 32] {
-                return (400, json!({"error": "the sweep settles through opcode 103 and needs its bound recipient"}));
-            }
-            let (relayer_pk_bytes, daemon_pool_scope, min_tier, pool_depth) = {
-                let st = state.lock().unwrap();
-                (
-                    st.relayer.pubkey().to_bytes(),
-                    hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap(),
-                    st.min_tier,
-                    st.cfg.pool_depth,
-                )
-            };
-            if depth != pool_depth {
-                return (
-                    400,
-                    json!({"error": format!("sweep joinsplit depth {depth} != pool_depth {pool_depth}")}),
-                );
-            }
-            if tier.tag() < min_tier.tag() {
-                return (
-                    400,
-                    json!({"error": format!("sweep joinsplit security_tier {tier:?} below daemon minimum {min_tier:?}")}),
-                );
-            }
-            if stmt.pool_scope != daemon_pool_scope {
-                return (400, json!({"error": "sweep joinsplit pool_scope does not match daemon pool_scope"}));
-            }
-            if stmt.public_withdraw_amount != 0 || stmt.relayer_fee != 0 {
-                return (400, json!({"error": "WIBE graduation sweep must conserve full escrow value privately (public_withdraw_amount=0, relayer_fee=0)"}));
-            }
-            // Cryptographically bind `cm_out0` to an output note paying `recipient_owner_root` (`#4`)!
-            let out0_raw = match body
-                .get("out0_note_preimage_b64")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing required out0_note_preimage_b64 binding swept output note to recipient_owner_root".to_string())
-                .and_then(|s| BASE64.decode(s).map_err(|e| e.to_string()))
-            {
-                Ok(b) if b.len() == POOL5_NOTE_PREIMAGE_LEN => b,
-                Ok(_) => return (400, json!({"error": "out0_note_preimage_b64 must decode to 135 bytes"})),
-                Err(e) => return (400, json!({"error": e})),
-            };
-            let out0_note = match DrgPool5Note::from_preimage(out0_raw.as_slice().try_into().unwrap()) {
-                Some(n) => n,
-                None => return (400, json!({"error": "malformed out0 DRGPN5 note preimage"})),
-            };
-            if out0_note.commitment() != stmt.cm_out0 {
-                return (400, json!({"error": "out0_note_preimage commitment does not match joinsplit cm_out0"}));
-            }
-            if out0_note.owner_root != recipient_owner_root {
-                return (400, json!({"error": "swept out0 note does not pay recipient_directory_entry owner_root"}));
-            }
-
-            let relayer_terms = Pool5JoinSplitRelayerTerms {
-                recipient: req.recipient,
-                relayer: relayer_pk_bytes,
-                relayer_fee: stmt.relayer_fee,
-                public_withdraw_amount: stmt.public_withdraw_amount,
-                target_chain_scope: daemon_pool_scope,
-                memo_hash,
-            };
-            if relayer_terms.binding() != stmt.relayer_recipient_binding {
-                return (400, json!({"error": "sweep relayer_recipient_binding mismatch"}));
-            }
-            if let Err(e) = verify_pool5_joinsplit_sbf(depth, POOL5_JOINSPLIT_SOLANA_FORM, &stmt, &relayer_terms, min_tier, &req.proved) {
-                return (
-                    400,
-                    json!({"error": format!("Pool5JoinSplit sweep verification failed: {e:?}")}),
-                );
-            }
-
-            // 3. Cryptographically bind the verified JoinSplit to `escrow_id`'s EXACT escrow nullifier,
-            //    escrow asset, and escrow amount (`#4`), settle it on chain (opcode 103),
-            //    and register directly into `ObliviousDirectory`!
-            let st = state.lock().unwrap();
-            let escrow_pos = match st
-                .ledger
-                .wibe_escrows
-                .iter()
-                .position(|e| e.escrow_id_hex == escrow_id_hex)
-            {
-                Some(idx) => idx,
-                None => return (404, json!({"error": "unknown WIBE escrow_id"})),
-            };
-            let escrow_rec = st.ledger.wibe_escrows[escrow_pos].clone();
-            if escrow_rec.claimed {
-                return (409, json!({"error": "WIBE escrow already claimed"}));
-            }
-            let expected_escrow_nf = match hex_decode_fixed::<32>(&escrow_rec.expected_escrow_nf_hex) {
-                Ok(v) => v,
-                Err(_) => return (500, json!({"error": "escrow missing expected_escrow_nf binding"})),
-            };
-            if stmt.nf0 != expected_escrow_nf && stmt.nf1 != expected_escrow_nf {
-                return (
-                    400,
-                    json!({"error": "JoinSplit does not consume this escrow_id's cryptographic escrow nullifier (unrelated JoinSplit rejected)"}),
-                );
-            }
-            let expected_asset_mint = match hex_decode_fixed::<32>(&escrow_rec.escrow_asset_mint_hex) {
-                Ok(v) => v,
-                Err(_) => return (500, json!({"error": "escrow missing escrow_asset_mint binding"})),
-            };
-            if out0_note.asset_id != expected_asset_mint || out0_note.amount != escrow_rec.amount {
-                return (
-                    400,
-                    json!({"error": "swept out0 note asset or amount does not match locked escrow"}),
-                );
-            }
-            // The escrow note was deposited into `DRGPOOL5` and the sweep spends it there.
-            if !st.known_roots.contains(&stmt.pool_root) {
-                return (400, json!({"error": "joinsplit pool_root unknown"}));
-            }
-            if let Err(e) = st.check_local_inputs_unspent([stmt.nf0, stmt.nf1]) {
-                return e;
-            }
-
-            // The directory keys the graduated record by the gate's condition, which the claimant
-            // knows and the escrow list does not show.
-            let cond_val = match body.get("condition") {
-                Some(v) => v.clone(),
-                None => return (400, json!({"error": "missing condition"})),
-            };
-            let condition = match parse_gate_condition_json(&cond_val) {
-                Ok(c) => c,
-                Err(e) => return (400, json!({"error": format!("invalid condition: {e}")})),
-            };
-            if escrow_rec.gate_id_hex != hex_encode(&condition.gate_id()) {
-                return (400, json!({"error": "condition gate_id does not match escrow"}));
-            }
-            // Construct a valid intro SURB + `NamingRecord` and register directly into `ObliviousDirectory`!
-            let intro_surb_bytes = match st.onion_ingress.setup_client_circuit(1, 1, 1024) {
-                Ok(c) => {
-                    let (env, _) = c.build_affine_surb_envelope(
-                        AffineSurbMode::SingleMac,
-                        1,
-                        ONION_MAX_REPLY_PAYLOAD_LEN,
-                    );
-                    env.to_bytes()
-                }
-                Err(e) => return mirror_error(500, None, format!("build graduation intro SURB failed: {e:?}")),
-            };
-            // The era of a graduation record is the chain slot, as for an Authmesh claim; only the
-            // offline fixture, which never probes the chain, uses era 1.
-            let lease_era = if st.probe_l1_nullifiers_onchain {
-                match st.rpc.get_slot() {
-                    Ok(slot) => slot,
-                    Err(e) => return (502, json!({"error": format!("cannot read the graduation era: {e}")})),
-                }
-            } else {
-                1
-            };
-            let naming_rec = NamingRecord {
-                ek_mlkem1024: ek_1024,
-                pk_prf,
-                onion_intro_surb: intro_surb_bytes,
-                onion_surb_mode: AffineSurbMode::SingleMac,
-                owner_cap_commit: guardian_policy_root,
-                lease_era,
-                record_seq: match st.oblivious_dir.next_wibe_record_seq(&condition) {
-                    Ok(seq) => seq,
-                    Err(e) => return (409, json!({"error": format!("graduation sequence: {e:?}")})),
-                },
-            };
-
-            // What must still hold when the settlement is sent: the escrow unclaimed, both
-            // nullifiers unspent, and the graduation admissible. Checked now, and again by
-            // `settle_joinsplit_on_l1` under the lock it sends the transaction under.
-            let recheck = |st: &DaemonState| -> Result<(), (u16, Value)> {
-                match st.ledger.wibe_escrows.get(escrow_pos) {
-                    Some(e) if e.escrow_id_hex == escrow_id_hex && !e.claimed => {}
-                    _ => return Err((409, json!({"error": "WIBE escrow claimed or changed during settlement"}))),
-                }
-                st.check_local_inputs_unspent([stmt.nf0, stmt.nf1])?;
-                st.oblivious_dir
-                    .clone()
-                    .register_wibe_graduated(&condition, recipient_owner_root, &naming_rec, expected_escrow_nf)
-                    .map(|_| ())
-                    .map_err(|e| (409, json!({"error": format!("graduation rejected: {e:?}")})))
-            };
-            if let Err(e) = recheck(&*st) {
-                return e;
-            }
-            let (mut st, tx_sig) = if st.submit_deposits_onchain {
-                match settle_joinsplit_on_l1(state, st, &req, &pair.memos, &recheck, &|_| Vec::new()) {
-                    Ok(settled) => settled,
-                    Err(e) => return e,
-                }
-            } else {
-                // Only the offline fixture, which never reaches the chain, skips the transaction.
-                (st, String::new())
-            };
-            let sig = (!tx_sig.is_empty()).then_some(tx_sig.as_str());
-
-            let mirror_snap = st.snapshot_mirror();
-            let mut next_dir = st.oblivious_dir.clone();
-            // The outputs are `DRGPOOL5` leaves and the escrow note's nullifier is `DRGPOOL5`'s.
-            let commit_res = (|| -> Result<(u32, u32, [u8; 32], u64, [u8; 32]), String> {
-                let (dir_slot, dir_root) = next_dir
-                    .register_wibe_graduated(&condition, recipient_owner_root, &naming_rec, expected_escrow_nf)
-                    .map_err(|e| format!("graduation rejected: {e:?}"))?;
-                let (idx0, idx1, root) = st.append_discovery_pair([stmt.cm_out0, stmt.cm_out1], pair, &tx_sig)?;
-                st.mark_nullifier_spent(stmt.nf0);
-                st.mark_nullifier_spent(stmt.nf1);
-                if !tx_sig.is_empty() {
-                    st.record_tx(&tx_sig, "wibe_sweep_and_graduate");
-                }
-                st.ledger.wibe_escrows[escrow_pos].claimed = true;
-                st.ledger.wibe_escrows[escrow_pos].claimed_leaf_indices = vec![idx0, idx1];
-                st.ledger.wibe_graduations.push(PersistedWibeGraduation {
-                    gate_id_hex: escrow_rec.gate_id_hex.clone(),
-                    condition: cond_val.clone(),
-                    owner_root_hex: hex_encode(&recipient_owner_root),
-                    pk_prf_hex: hex_encode(&pk_prf),
-                    ek_1024_b64: BASE64.encode(ek_1024),
-                    guardian_policy_root_hex: hex_encode(&guardian_policy_root),
-                    escrow_nullifier_hex: hex_encode(&expected_escrow_nf),
-                    intro_surb_b64: BASE64.encode(&naming_rec.onion_intro_surb),
-                    sealed_nonce: next_dir.entry_at_slot(dir_slot)
-                        .ok_or("missing newly registered directory slot")?.sealed_record.nonce,
-                    lease_era,
-                });
-                st.save_ledger()?;
-                Ok((idx0, idx1, root, dir_slot, dir_root.root_digest))
-            })();
-            match commit_res {
-                Ok((idx0, idx1, root, dir_slot, dir_root_digest)) => {
-                    st.oblivious_dir = next_dir;
-                    (
-                        200,
-                        json!({
-                            "action": "sweep_and_graduate",
-                            "swept": true,
-                            "graduated": true,
-                            "escrow_id": escrow_id_hex,
-                            "gate_id": escrow_rec.gate_id_hex,
-                            "dir_id": hex_encode(&dir_id),
-                            "owner_root": hex_encode(&recipient_owner_root),
-                            "oblivious_directory_slot": dir_slot,
-                            "oblivious_directory_root": hex_encode(&dir_root_digest),
-                            "out0_leaf_index": idx0.to_string(),
-                            "out1_leaf_index": idx1.to_string(),
-                            "output_tree_root": hex_encode(&root),
-                            "tx_signature": sig,
-                            "explorer_url": sig.map(explorer_url),
-                            "settled_on_chain": sig.is_some(),
-                            "subsequent_send_mode": "DRGDISC2_0_COHORT_2126B",
-                        }),
-                    )
-                }
-                Err(e) => {
-                    st.restore_mirror(mirror_snap);
-                    let failed = mirror_error(500, sig, format!("atomic sweep_and_graduate failed: {e}"));
-                    if sig.is_some() {
-                        st.quarantine(failed.1.clone());
-                    }
-                    failed
-                }
-            }
-        }
-        other => (
-            400,
-            json!({"error": format!("unsupported WIBE claim action '{other}' (expected extract_blinded_shares or sweep_and_graduate)")}),
-        ),
-    }
-}
-
 struct RabeMemo<'a> {
     b64: &'a str,
     digest: String,
@@ -5997,7 +4731,7 @@ fn handle_rabe_memo(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Valu
             "policy_id": memo.policy_id,
             "slot_count": memo.slots,
             "wire_bytes": memo.bytes,
-            "has_wibe_fallback": memo.fallback,
+            "has_committee_fallback": memo.fallback,
         }),
     )
 }
@@ -6608,7 +5342,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
     }
     if matches!((method, path), ("GET", "/v1/status" | "/v1/sync")
         | ("POST", "/v1/devnet/faucet" | "/v1/intent/swap" | "/v1/relay/joinsplit"
-            | "/v1/wibe/deposit" | "/v1/wibe/claim" | "/v1/fiat/escrow" | "/v1/fiat/reclaim" | "/v1/onion/submit"))
+            | "/v1/fiat/escrow" | "/v1/fiat/reclaim" | "/v1/onion/submit"))
     {
         if let Err(e) = native_history::refresh(&mut state.lock().unwrap()) {
             write_http_json(&mut stream, 503, &allowed_origin, &json!({"error": format!("pool synchronization: {e}")}));
@@ -6659,8 +5393,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         ("POST", "/v1/devnet/faucet")
         | ("POST", "/v1/intent/swap")
         | ("POST", "/v1/relay/joinsplit")
-        | ("POST", "/v1/wibe/deposit")
-        | ("POST", "/v1/wibe/claim")
         | ("POST", "/v1/rabe/memo")
         | ("POST", "/v1/fiat/escrow")
         | ("POST", "/v1/fiat/reclaim")
@@ -6671,8 +5403,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
                 "/v1/devnet/faucet" => handle_faucet(&state, &body),
                 "/v1/intent/swap" => handle_intent_swap(&state, &body),
                 "/v1/relay/joinsplit" => handle_relay_joinsplit(&state, &body),
-                "/v1/wibe/deposit" => handle_wibe_deposit(&state, &body),
-                "/v1/wibe/claim" => handle_wibe_claim(&state, &body),
                 "/v1/rabe/memo" => handle_rabe_memo(&state, &body),
                 "/v1/fiat/escrow" => fiat::handle_escrow(&state, &body),
                 "/v1/fiat/reclaim" => fiat::handle_reclaim(&state, &body),
@@ -6733,41 +5463,8 @@ fn rebuild_state_from_ledger(
     }
 
     let pool_scope = hex_decode_fixed::<32>(&cfg.pool_scope_hex)?;
-    let mut oblivious_dir =
+    let oblivious_dir =
         ObliviousDirectory::new(pool_scope, 8, 64).map_err(|e| format!("ObliviousDirectory::new: {e:?}"))?;
-    for g in &ledger.wibe_graduations {
-        let condition = parse_gate_condition_json(&g.condition).map_err(|e| {
-            format!("graduation of gate {} has no usable condition ({e}); its record is keyed by the condition", g.gate_id_hex)
-        })?;
-        if hex_encode(&condition.gate_id()) != g.gate_id_hex {
-            return Err(format!("graduation of gate {} records another gate's condition", g.gate_id_hex));
-        }
-        let owner_root = hex_decode_fixed::<32>(&g.owner_root_hex)?;
-        let pk_prf = hex_decode_fixed::<32>(&g.pk_prf_hex)?;
-        let guard_root = hex_decode_fixed::<32>(&g.guardian_policy_root_hex)?;
-        let escrow_nf = hex_decode_fixed::<32>(&g.escrow_nullifier_hex)?;
-        let ek_raw = BASE64
-            .decode(&g.ek_1024_b64)
-            .map_err(|e| format!("corrupt graduation ek_1024_b64: {e}"))?;
-        let ek_1024: [u8; MLKEM1024_EK_BYTES] = ek_raw
-            .try_into()
-            .map_err(|_| "corrupt graduation ek_1024 length".to_string())?;
-        let rec = NamingRecord {
-            ek_mlkem1024: ek_1024,
-            pk_prf,
-            onion_intro_surb: BASE64.decode(&g.intro_surb_b64)
-                .map_err(|e| format!("corrupt graduation intro SURB: {e}"))?,
-            onion_surb_mode: AffineSurbMode::SingleMac,
-            owner_cap_commit: guard_root,
-            lease_era: g.lease_era,
-            record_seq: oblivious_dir.next_wibe_record_seq(&condition)
-                .map_err(|e| format!("replay graduation sequence: {e:?}"))?,
-        };
-        oblivious_dir
-            .replay_wibe_graduated(&condition, owner_root, &rec, escrow_nf, g.sealed_nonce)
-            .map_err(|e| format!("replay ObliviousDirectory graduation: {e:?}"))?;
-    }
-
     let mut onion_entries = Vec::with_capacity(ledger.onion_worker_replay_entries.len());
     for (tick, dig_hex) in &ledger.onion_worker_replay_entries {
         onion_entries.push((*tick, hex_decode_fixed::<32>(dig_hex)?));
@@ -6877,7 +5574,6 @@ fn cmd_serve(
         hex_encode(&ps.current_root()),
     );
 
-    let wibe_cohort = WibeCohortState::load_or_init_os_keyfiles(state_dir)?;
     let pqtlsn_seats = PinnedPqtlsnSeats::load(state_dir, cfg.pqtlsn_seat_pins_hex.as_deref())?;
     let fiat_committee = fiat::FiatCommittee::load(state_dir, &pqtlsn_seats, cfg.pqtlsn_seat_pins_hex.is_some())?;
     let admin_token = load_or_init_admin_token(state_dir)?;
@@ -6918,14 +5614,12 @@ fn cmd_serve(
         bad_gap,
         oblivious_dir,
         onion_ingress,
-        wibe_cohort,
         reconciliation: None,
         pqtlsn_seats,
         fiat_committee,
         receipt_pickup_cache: BTreeMap::new(),
         faucet_rate_log: BTreeMap::new(),
         submit_deposits_onchain: true,
-        probe_l1_nullifiers_onchain: true,
     }));
 
     let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
@@ -7335,96 +6029,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf;
     use panzk_passkey_wasm::pool5::{Pool5SpendRequest, Pool5VaultInput};
     use dregg_onion::hornet::{AffineBackwardPacket, AffineSurbMode};
     use dreggference_sdk::dreggfi_router::{
         open_onion_blind_reply, seal_onion_blind_submission,
     };
-    use dsig_dark_coord::pq_adaptor_sig::{sign as pq_sign, PqAdaptorParams, PqSecretKey};
-    use dsig_dark_coord::sec_gated_release::{
-        combine_and_decrypt_witness_kem, unblind_partial_decryption, verify_blinded_partial_signature,
-        BlindedPartialDecryption,
-    };
-    use dsig_lattice_pcs::ring71::{SecurityTier, RING71_WIRE_BYTES};
-    use dsig_realcrypto::mlkem1024::CT_BYTES as MLKEM1024_CT_BYTES;
     use panzk_passkey::prf_custody::{
-        compute_authmesh_policy_id, derive_wibe_ephemeral_kem_tree, open_authmesh_rabe1,
+        compute_authmesh_policy_id, open_authmesh_rabe1,
         open_authmesh_rabe1_with_fallback_secret, seal_authmesh_rabe1, FaceIdPrfCustody,
         NoteDiscoveryEnvelope,
     };
-
-    /// The JSON of an Authmesh gate and of a presentation decode to what a seat checks: the
-    /// pinned key commitment and deployment, the policy words, the chain, the discharges and
-    /// the claimant's tag. A witness names no era.
-    #[test]
-    fn authmesh_gate_and_presentation_json_decode_to_the_seat_shapes() {
-        let root_key = [7u8; MLDSA44_PK_LEN];
-        let gate = AuthmeshGate::of_root_key(
-            [0x4D; 32],
-            &root_key,
-            GrantScope::Object(71, dregg_authmesh::ObjectName::index(42)),
-            1 << 3,
-            50,
-        );
-        let cond = parse_gate_condition_json(&json!({
-            "kind": "authmesh_policy",
-            "host_id": hex_encode(&gate.host_id),
-            "root_commit": hex_encode(&gate.root_commit),
-            "scope": {"kind": "object", "bushel": 71, "instance": "42"},
-            "required_ops": 8,
-            "max_era": 50,
-        }))
-        .unwrap();
-        assert_eq!(cond, GateCondition::AuthmeshPolicy(gate));
-        let grant = json!({
-            "root": gate.root().to_string(), "holder": 9, "scope": {"kind": "bushel", "bushel": 71},
-            "ops_mask": 8, "offset": 0, "cap": 500, "expiry_era": 50,
-            "caveats": [{"verifier": 11, "caveat_id": 4}],
-        });
-        let wit = parse_gate_witness_json(&json!({
-            "kind": "authmesh_presentation",
-            "keys_b64": [BASE64.encode(root_key)],
-            "caller": 9,
-            "target": {"bushel": 71, "instance": 42},
-            "chain": [{"grant": grant, "tag_b64": BASE64.encode([1u8; 4])}],
-            "discharges": [{
-                "token": {
-                    "verifier": 11, "caveat_id": 4, "subject": 9,
-                    "target_scope": {"kind": "any"}, "discharge_nonce": 77,
-                    "call_bind": null, "expiry_era": 50,
-                },
-                "tag_b64": BASE64.encode([2u8; 4]),
-            }],
-            "tag_b64": BASE64.encode([3u8; 4]),
-        }))
-        .unwrap();
-        let GatePredicateWitness::AuthmeshPresentation { keys, claim } = wit else {
-            panic!("an authmesh_presentation witness");
-        };
-        assert_eq!(keys, vec![root_key]);
-        assert_eq!((claim.caller, claim.target, claim.tag.as_slice()), (9, dregg_authmesh::Target::index(71, 42), &[3u8; 4][..]));
-        let CallAuthority::Chain(links) = &claim.authority else {
-            panic!("a chain");
-        };
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].grant.root, gate.root());
-        assert_eq!(links[0].grant.scope, GrantScope::Bushel(71));
-        assert_eq!(links[0].grant.caveats, vec![ThirdPartyCaveat { verifier: 11, caveat_id: 4 }]);
-        assert_eq!(claim.evidence.discharges[0].token.discharge_nonce, 77);
-        assert_eq!(claim.evidence.discharges[0].token.call_bind, None);
-        // A key of the wrong length, and a scope kind that is not one.
-        let mut short = json!({"kind": "authmesh_presentation", "keys_b64": [BASE64.encode([0u8; 4])]});
-        assert!(parse_gate_witness_json(&short).is_err());
-        short["keys_b64"] = json!([]);
-        assert!(parse_gate_witness_json(&short).is_err());
-        assert!(parse_gate_condition_json(&json!({
-            "kind": "authmesh_policy", "host_id": hex_encode(&[0u8; 32]),
-            "root_commit": hex_encode(&[0u8; 50]), "scope": {"kind": "region"},
-            "required_ops": 1, "max_era": 1,
-        }))
-        .is_err());
-    }
 
     pub(super) fn test_daemon_state() -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
         let dir = tempfile::tempdir().unwrap();
@@ -7495,7 +6109,6 @@ mod tests {
         let tree = SparsePool5Tree::new(POOL_DEPTH).unwrap();
         let mut known_roots = BTreeSet::new();
         known_roots.insert(tree.root());
-        let wibe_cohort = WibeCohortState::load_or_init_os_keyfiles(dir.path()).unwrap();
         let admin_token = load_or_init_admin_token(dir.path()).unwrap();
         let oblivious_dir = ObliviousDirectory::new(pool_scope, 8, 64).unwrap();
         let rpc = RpcChainClient::new(DEFAULT_RPC_URL).unwrap();
@@ -7520,14 +6133,12 @@ mod tests {
             bad_gap: BadDepositGapTree::new(POI_DEPTH).unwrap(),
             oblivious_dir,
             onion_ingress: OnionBlindRelayerIngress::new(777),
-            wibe_cohort,
             reconciliation: None,
             pqtlsn_seats,
             fiat_committee,
             receipt_pickup_cache: BTreeMap::new(),
             faucet_rate_log: BTreeMap::new(),
             submit_deposits_onchain: false,
-            probe_l1_nullifiers_onchain: false,
         }));
         (dir, state)
     }
@@ -7659,549 +6270,11 @@ mod tests {
         assert!(relay_tier(1, Some("Standard12")).is_err());
     }
 
+    /// A `DRGRABE1` policy memo (4 roles, 2,644 B) is stored once, bounded before it is decoded, and
+    /// synced so that every role and the fallback secret open it.
     #[test]
-    fn e2e_wibe_deposit_onion_claim_joinsplit_sweep_graduation_and_drgrabe1_policy() {
-        let (tmp, state) = test_daemon_state();
-
-        // Verify `#3`: OS-CSPRNG per-seat WIBE keyfiles persisted with `0600` mode and reload identically.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for seat in 0..3 {
-                let p = tmp.path().join(format!("wibe_seat_{seat}.key"));
-                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "WIBE seat {seat} keyfile must be 0600");
-            }
-        }
-        let reloaded = WibeCohortState::load_or_init_os_keyfiles(tmp.path()).unwrap();
-        {
-            let st = state.lock().unwrap();
-            assert_eq!(
-                reloaded.mpk.to_mpk_core_bytes(),
-                st.wibe_cohort.mpk.to_mpk_core_bytes(),
-                "reloaded OS WIBE keyfiles must produce identical master PK"
-            );
-        }
-
-        // 0. Create the DKIM attester's PQ keypair. (The pqtlsn identity gates are claimed with a
-        //    real receipt whose statement context is the claimant's eph_root; dsig-dark-coord tests
-        //    them against such receipts.)
-        let mut notary_rng = XofRng::from_seed([0x99u8; 32]);
-        let (notary_pk, notary_sk) = PqSecretKey::keygen_with_rng(
-            PqAdaptorParams::new(SecurityTier::Everyday80),
-            &mut notary_rng,
-        )
-        .unwrap();
-        let notary_anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
-        let gate_cond_json = json!({
-            "kind": "dkim_email",
-            "email_lc": "emberian@dregg.org",
-            "selector_domain_root": hex_encode(&notary_anchor),
-        });
-
-        // 1. Pre-onboarding `POST /v1/wibe/deposit` (50 USDC to `emberian@dregg.org` BEFORE onboarding!).
-        let auth_grant_sample = b"AuthGrant(root=org7,scope=prefix:101,ops=read+spend)";
-        let (st1, dep1) = handle_wibe_deposit(
-            &state,
-            &json!({
-                "condition": gate_cond_json,
-                "asset": "usdc",
-                "amount": "50000000",
-                "auth_grant_b64": BASE64.encode(auth_grant_sample),
-            }),
-        );
-        assert_eq!(st1, 200, "wibe deposit failed: {dep1}");
-        assert_eq!(dep1["graduated"], json!(false));
-        assert_eq!(dep1["l1_footprint_bytes"], json!(64));
-        assert_eq!(dep1["wibe_header_bytes"], json!(18_212));
-        let escrow_id = dep1["escrow_id"].as_str().unwrap().to_string();
-        let gate_condition = parse_gate_condition_json(&gate_cond_json).unwrap();
-        assert_eq!(dep1["gate_id"], json!(hex_encode(&gate_condition.gate_id())));
-
-        // 2. Bob onboards with FaceID WebAuthn PRF, derives one-time `eph_root` (N=3 seats),
-        //    and submits `POST /v1/wibe/claim` (`extract_blinded_shares`) OVER 3-hop `dregg-onion` SURB
-        //    bounded strictly to `<= 2048 B` (`#7`)!
-        let bob_prf = [0xB0u8; 32];
-        let bob_custody = FaceIdPrfCustody::from_prf_secret(bob_prf).unwrap();
-        let bob_dir = bob_custody.directory_entry();
-        let bob_guard_root = [0u8; 32];
-        let bob_owner_root = bob_custody.owner_root(&bob_guard_root);
-        let eph_tree = derive_wibe_ephemeral_kem_tree(&bob_prf, &[0xC1u8; 32], 3).unwrap();
-
-        let dkim_header = b"DKIM-Signature: v=1; d=dregg.org".to_vec();
-        let dkim_digest = GatePredicateWitness::dkim_receipt_digest(
-            &notary_anchor,
-            "emberian@dregg.org",
-            &eph_tree.eph_root,
-            &dkim_header,
-        );
-        let dkim_sig = pq_sign(&notary_sk, &dkim_digest).unwrap();
-
-        let seat_reqs: Vec<Value> = [0usize, 2usize]
-            .iter()
-            .map(|&s| {
-                json!({
-                    "seat_idx": s,
-                    "ek_eph_b64": BASE64.encode(eph_tree.encapsulation_key(s).unwrap()),
-                    "merkle_path": eph_tree
-                        .merkle_path(s)
-                        .unwrap()
-                        .iter()
-                        .map(|h| hex_encode(h))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        let claim_extract_req = json!({
-            "action": "extract_blinded_shares",
-            "escrow_id": escrow_id,
-            "condition": gate_cond_json,
-            "eph_root": hex_encode(&eph_tree.eph_root),
-            "witness": {
-                "kind": "dkim_email",
-                "email_lc": "emberian@dregg.org",
-                "eph_root": hex_encode(&eph_tree.eph_root),
-                "dkim_header_b64": BASE64.encode(&dkim_header),
-                "dkim_pk_b64": BASE64.encode(notary_pk.to_bytes()),
-                "dkim_sig_b64": BASE64.encode(dkim_sig.to_bytes()),
-            },
-            "seat_requests": seat_reqs,
-        });
-
-        let (circuit, worker_pk) = {
-            let st = state.lock().unwrap();
-            (
-                st.onion_ingress.setup_client_circuit(7, 1, 256).unwrap(),
-                st.onion_ingress.worker_public_key().clone(),
-            )
-        };
-        let req_bytes = serde_json::to_vec(&claim_extract_req).unwrap();
-        // `#7`: Oversized `reply_payload_len > 2048` MUST be rejected!
-        assert!(
-            seal_onion_blind_submission(
-                &circuit,
-                &worker_pk,
-                1,
-                OnionBlindRouteKind::WibeClaim,
-                196_608,
-                &req_bytes,
-            )
-            .is_err(),
-            "reply_payload_len > 2048 must be rejected"
-        );
-        // Valid 3-hop Sphinx + 180 B SURB with `reply_payload_len = 2048`!
-        let onion_env = seal_onion_blind_submission(
-            &circuit,
-            &worker_pk,
-            1,
-            OnionBlindRouteKind::WibeClaim,
-            ONION_MAX_REPLY_PAYLOAD_LEN,
-            &req_bytes,
-        )
-        .unwrap();
-        let (onion_st, onion_resp) = handle_onion_submit(
-            &state,
-            &json!({
-                "mode": "compact_forward_3hop",
-                "packet_wire_b64": BASE64.encode(onion_env.packet.to_wire()),
-            }),
-        );
-        assert_eq!(onion_st, 200, "onion wibe claim failed: {onion_resp}");
-        assert_eq!(onion_resp["ip_correlation"], json!("zero"));
-        let bwd_wire = BASE64
-            .decode(onion_resp["reply_packet_wire_b64"].as_str().unwrap())
-            .unwrap();
-        let bwd_pkt = AffineBackwardPacket::from_wire(AffineSurbMode::SingleMac, &bwd_wire).unwrap();
-        let reply_raw = open_onion_blind_reply(&circuit, &onion_env.surb_state, &bwd_pkt).unwrap();
-        let reply_compact: Value = serde_json::from_slice(&reply_raw).unwrap();
-        let full_reply_env = if reply_compact.get("deferred_receipt") == Some(&json!(true)) {
-            let token = reply_compact["pickup_token"].as_str().unwrap();
-            let st = state.lock().unwrap();
-            st.receipt_pickup_cache.get(token).cloned().unwrap()
-        } else {
-            reply_compact
-        };
-        assert_eq!(full_reply_env["http_status"], json!(200), "inner claim: {full_reply_env}");
-        let claim_resp = &full_reply_env["body"];
-        assert_eq!(claim_resp["cohort_rounds"], json!(1));
-        assert_eq!(claim_resp["payload_bits_leaked_to_cohort"], json!(0));
-
-        // 3. Bob locally unblinds the 2 shares with `eph_tree` and decrypts `claim_seed` + `AuthGrant`!
-        let ct_bytes = BASE64
-            .decode(claim_resp["wibe_ct_b64"].as_str().unwrap())
-            .unwrap();
-        let ct = WitnessKemCiphertext::decode(&ct_bytes).unwrap();
-        let (wibe_params, wibe_mpk, pool_scope, relayer_pk_bytes, usdc_id) = {
-            let st = state.lock().unwrap();
-            (
-                st.wibe_cohort.params.clone(),
-                st.wibe_cohort.mpk.clone(),
-                hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap(),
-                st.relayer.pubkey().to_bytes(),
-                Address::from_str(&st.cfg.usdc.mint).unwrap().to_bytes(),
-            )
-        };
-        let mut unblinded = Vec::new();
-        for sh in claim_resp["blinded_shares"].as_array().unwrap() {
-            let seat_idx = sh["seat_idx"].as_u64().unwrap() as u32;
-            assert_eq!(sh["blinded_payload_bytes"], json!(2_170));
-            let partial = BlindedPartialDecryption {
-                seat_idx,
-                gate_id: hex_decode_fixed::<32>(sh["gate_id"].as_str().unwrap()).unwrap(),
-                eph_root: hex_decode_fixed::<32>(sh["eph_root"].as_str().unwrap()).unwrap(),
-                ek_eph_i: BASE64
-                    .decode(sh["ek_eph_b64"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                ct_u_hash: hex_decode_fixed::<32>(sh["ct_u_hash"].as_str().unwrap()).unwrap(),
-                kem_ct: {
-                    let b = BASE64.decode(sh["kem_ct_b64"].as_str().unwrap()).unwrap();
-                    let arr: [u8; MLKEM1024_CT_BYTES] = b.try_into().unwrap();
-                    arr
-                },
-                encrypted_share: {
-                    let b = BASE64
-                        .decode(sh["encrypted_share_b64"].as_str().unwrap())
-                        .unwrap();
-                    let arr: [u8; RING71_WIRE_BYTES] = b.try_into().unwrap();
-                    arr
-                },
-                siv_tag: hex_decode_fixed::<32>(sh["siv_tag"].as_str().unwrap()).unwrap(),
-                auth_sig: PqSignature::from_bytes(
-                    &BASE64.decode(sh["auth_sig_b64"].as_str().unwrap()).unwrap(),
-                )
-                .unwrap(),
-            };
-            verify_blinded_partial_signature(&wibe_params, &wibe_mpk, &partial).unwrap();
-            let d_i = unblind_partial_decryption(
-                eph_tree.decapsulation_key(seat_idx as usize).unwrap(),
-                &partial,
-            )
-            .unwrap();
-            unblinded.push((seat_idx as usize, d_i));
-        }
-        let opening =
-            combine_and_decrypt_witness_kem(&wibe_params, &wibe_mpk, &ct, &unblinded).unwrap();
-        let secret_val: Value = serde_json::from_slice(&opening.plaintext).unwrap();
-        assert_eq!(
-            BASE64
-                .decode(secret_val["auth_grant_b64"].as_str().unwrap())
-                .unwrap(),
-            auth_grant_sample
-        );
-
-        // 4. Bob builds a REAL `Standard128` `Pool5JoinSplit` sweeping `escrow_note` -> Bob's note!
-        let sk_escrow = hex_decode_fixed::<32>(secret_val["sk_escrow"].as_str().unwrap()).unwrap();
-        let escrow_leaf_idx = secret_val["escrow_leaf_index"].as_u64().unwrap();
-        let escrow_note_raw = BASE64
-            .decode(secret_val["note_preimage_b64"].as_str().unwrap())
-            .unwrap();
-        let escrow_note =
-            DrgPool5Note::from_preimage(escrow_note_raw.as_slice().try_into().unwrap()).unwrap();
-        let pool_root = hex_decode_fixed::<32>(claim_resp["pool_root"].as_str().unwrap()).unwrap();
-        let path0 = parse_sync_path(&claim_resp["escrow_merkle_path"]).unwrap();
-
-        let inp0 = Pool5JoinSplitInput {
-            is_dummy: false,
-            sk_spend: sk_escrow,
-            guardian_policy_root: [0u8; 32],
-            note: escrow_note,
-            leaf_idx: escrow_leaf_idx,
-            path: path0,
-            bus_salt: [0x51u8; 32],
-        };
-        let mut inp1 =
-            Pool5JoinSplitInput::dummy_from_os(POOL_DEPTH, sk_escrow, [0u8; 32], usdc_id).unwrap();
-        inp1.bus_salt = [0x52u8; 32];
-        let bob_out0 = DrgPool5Note::standard(usdc_id, 50_000_000, bob_owner_root, [0x61u8; 24]);
-        let bob_out1 = DrgPool5Note::standard(usdc_id, 0, bob_owner_root, [0x62u8; 24]);
-        use dreggference_sdk::dreggfi_router::{seal_dreggfi_joinsplit_memo, DreggFiClientWallet};
-        let bob_wallet = DreggFiClientWallet::from_webauthn_prf(bob_prf, None).unwrap();
-        let [env0, env1] = [0, 1].map(|slot| {
-            seal_dreggfi_joinsplit_memo(
-                &bob_wallet.descriptor(), &pool_scope, &[bob_out0, bob_out1], TREE_POOL5_L1, slot,
-            ).unwrap()
-        });
-        let memo_hash = pool5_joinsplit_memo_hash(&[&env0, &env1]);
-        let relayer_terms = Pool5JoinSplitRelayerTerms {
-            recipient: relayer_pk_bytes,
-            relayer: relayer_pk_bytes,
-            relayer_fee: 0,
-            public_withdraw_amount: 0,
-            target_chain_scope: pool_scope,
-            memo_hash,
-        };
-
-        // `#4` Negative refuter: Mallory tries to hijack `emberian@dregg.org` graduation with an
-        // UNRELATED valid Standard128 JoinSplit (consuming Mallory's own 50 USDC note, NOT `escrow_id`)!
-        let mallory_custody = FaceIdPrfCustody::from_prf_secret([0xEEu8; 32]).unwrap();
-        let mallory_dir = mallory_custody.directory_entry();
-        let mallory_owner = mallory_custody.owner_root(&[0u8; 32]);
-        let mallory_note = DrgPool5Note::standard(usdc_id, 50_000_000, mallory_owner, [0x91u8; 24]);
-        let (mallory_idx, mallory_root, mallory_path) = {
-            let mut st = state.lock().unwrap();
-            let (idx, rt) = st.record_leaf(mallory_note.commitment()).unwrap();
-            let (path, _) = st.tree.opening(idx).unwrap();
-            (idx, rt, path)
-        };
-        let mal_out0 = DrgPool5Note::standard(usdc_id, 50_000_000, mallory_owner, [0x92u8; 24]);
-        let mal_out1 = DrgPool5Note::standard(usdc_id, 0, mallory_owner, [0x93u8; 24]);
-        let mal_wallet = DreggFiClientWallet::from_webauthn_prf([0xEE; 32], None).unwrap();
-        let [mal_env0, mal_env1] = [0, 1].map(|slot| {
-            seal_dreggfi_joinsplit_memo(
-                &mal_wallet.descriptor(), &pool_scope, &[mal_out0, mal_out1], TREE_POOL5_L1, slot,
-            ).unwrap()
-        });
-        let mal_hash = pool5_joinsplit_memo_hash(&[&mal_env0, &mal_env1]);
-        let mal_wit = Pool5JoinSplitWitness {
-            depth: POOL_DEPTH,
-            pool_root: mallory_root,
-            pool_scope,
-            tx_asset_id: usdc_id,
-            inputs: [
-                Pool5JoinSplitInput {
-                    is_dummy: false,
-                    sk_spend: *mallory_custody.sk_spend(),
-                    guardian_policy_root: [0u8; 32],
-                    note: mallory_note,
-                    leaf_idx: u64::from(mallory_idx),
-                    path: mallory_path,
-                    bus_salt: [0x94u8; 32],
-                },
-                Pool5JoinSplitInput::dummy_from_os(
-                    POOL_DEPTH,
-                    *mallory_custody.sk_spend(),
-                    [0u8; 32],
-                    usdc_id,
-                )
-                .unwrap(),
-            ],
-            out_note0: mal_out0,
-            out_note1: mal_out1,
-            relayer_terms: Pool5JoinSplitRelayerTerms { memo_hash: mal_hash, ..relayer_terms.clone() },
-        };
-        let (mal_stmt, _, mal_proved) =
-            prove_pool5_joinsplit_sbf(&mal_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Standard128, &[0x71; 32]).unwrap();
-        let (hijack_st, hijack_resp) = handle_wibe_claim(
-            &state,
-            &json!({
-                "action": "sweep_and_graduate",
-                "escrow_id": escrow_id,
-                "condition": gate_cond_json,
-                "out0_note_preimage_b64": BASE64.encode(mal_out0.preimage()),
-                "recipient_directory_entry": {
-                    "dir_id": hex_encode(&mallory_dir.dir_id),
-                    "pk_prf": hex_encode(&mallory_dir.pk_prf),
-                    "ek_1024_b64": BASE64.encode(mallory_dir.ek_1024),
-                    "guardian_policy_root": hex_encode(&[0u8; 32]),
-                },
-                "joinsplit": {
-                    "depth": POOL_DEPTH,
-                    "security_tier": "Standard128",
-                    "vk_digest": hex_encode(&mal_proved.vk_digest),
-                    "statements_root": hex_encode(&mal_proved.statements_root),
-                    "batch_count": mal_proved.batch_count,
-                    "statement": {
-                        "pool_root": hex_encode(&mal_stmt.pool_root),
-                        "pool_scope": hex_encode(&mal_stmt.pool_scope),
-                        "nf0": hex_encode(&mal_stmt.nf0),
-                        "nf1": hex_encode(&mal_stmt.nf1),
-                        "cm_out0": hex_encode(&mal_stmt.cm_out0),
-                        "cm_out1": hex_encode(&mal_stmt.cm_out1),
-                        "pub_asset": hex_encode(&mal_stmt.pub_asset),
-                        "public_withdraw_amount": mal_stmt.public_withdraw_amount.to_string(),
-                        "relayer_fee": mal_stmt.relayer_fee.to_string(),
-                        "relayer_recipient_binding": hex_encode(&mal_stmt.relayer_recipient_binding),
-                        "poi_link_commit0": hex_encode(&mal_stmt.poi_link_commit0),
-                        "poi_link_commit1": hex_encode(&mal_stmt.poi_link_commit1),
-                    },
-                    "proof_bytes": BASE64.encode(&mal_proved.proof_bytes),
-                },
-                "memo_hash": hex_encode(&mal_hash),
-                "output_tree": "pool5_l1",
-                "recipient": hex_encode(&relayer_pk_bytes),
-                "drgdisc3_memos": [BASE64.encode(&mal_env0), BASE64.encode(&mal_env1)],
-            }),
-        );
-        assert_eq!(
-            hijack_st, 400,
-            "unrelated JoinSplit MUST NOT hijack sweep_and_graduate: {hijack_resp}"
-        );
-
-        assert!(hijack_resp["error"].as_str().unwrap().contains("does not consume this escrow_id"),
-            "wrong rejection: {hijack_resp}");
-
-        let js_wit = Pool5JoinSplitWitness {
-            depth: POOL_DEPTH,
-            pool_root,
-            pool_scope,
-            tx_asset_id: usdc_id,
-            inputs: [inp0, inp1],
-            out_note0: bob_out0,
-            out_note1: bob_out1,
-            relayer_terms,
-        };
-        // `#10`: Everyday80 downgrade MUST be rejected!
-        let (ev_stmt, _, ev_proved) =
-            prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Everyday80, &[0x72; 32]).unwrap();
-        let (ev_st, _) = handle_wibe_claim(
-            &state,
-            &json!({
-                "action": "sweep_and_graduate",
-                "escrow_id": escrow_id,
-                "condition": gate_cond_json,
-                "out0_note_preimage_b64": BASE64.encode(bob_out0.preimage()),
-                "recipient_directory_entry": {
-                    "dir_id": hex_encode(&bob_dir.dir_id),
-                    "pk_prf": hex_encode(&bob_dir.pk_prf),
-                    "ek_1024_b64": BASE64.encode(bob_dir.ek_1024),
-                    "guardian_policy_root": hex_encode(&bob_guard_root),
-                },
-                "joinsplit": {
-                    "depth": POOL_DEPTH,
-                    "security_tier": "Everyday80",
-                    "vk_digest": hex_encode(&ev_proved.vk_digest),
-                    "statements_root": hex_encode(&ev_proved.statements_root),
-                    "batch_count": ev_proved.batch_count,
-                    "statement": {
-                        "pool_root": hex_encode(&ev_stmt.pool_root),
-                        "pool_scope": hex_encode(&ev_stmt.pool_scope),
-                        "nf0": hex_encode(&ev_stmt.nf0),
-                        "nf1": hex_encode(&ev_stmt.nf1),
-                        "cm_out0": hex_encode(&ev_stmt.cm_out0),
-                        "cm_out1": hex_encode(&ev_stmt.cm_out1),
-                        "pub_asset": hex_encode(&ev_stmt.pub_asset),
-                        "public_withdraw_amount": ev_stmt.public_withdraw_amount.to_string(),
-                        "relayer_fee": ev_stmt.relayer_fee.to_string(),
-                        "relayer_recipient_binding": hex_encode(&ev_stmt.relayer_recipient_binding),
-                        "poi_link_commit0": hex_encode(&ev_stmt.poi_link_commit0),
-                        "poi_link_commit1": hex_encode(&ev_stmt.poi_link_commit1),
-                    },
-                    "proof_bytes": BASE64.encode(&ev_proved.proof_bytes),
-                },
-                "memo_hash": hex_encode(&memo_hash),
-                "output_tree": "pool5_l1",
-                "recipient": hex_encode(&relayer_pk_bytes),
-                "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
-            }),
-        );
-        assert_eq!(ev_st, 400, "Everyday80 downgrade must be rejected on sweep_and_graduate");
-
-        let (js_stmt, _, js_proved) =
-            prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Standard128, &[0x73; 32]).unwrap();
-
-        let sweep_body = json!({
-            "action": "sweep_and_graduate",
-            "escrow_id": escrow_id,
-            "condition": gate_cond_json,
-            "out0_note_preimage_b64": BASE64.encode(bob_out0.preimage()),
-            "recipient_directory_entry": {
-                "dir_id": hex_encode(&bob_dir.dir_id),
-                "pk_prf": hex_encode(&bob_dir.pk_prf),
-                "ek_1024_b64": BASE64.encode(bob_dir.ek_1024),
-                "guardian_policy_root": hex_encode(&bob_guard_root),
-            },
-            "joinsplit": {
-                "depth": POOL_DEPTH,
-                "security_tier": "Standard128",
-                "vk_digest": hex_encode(&js_proved.vk_digest),
-                "statements_root": hex_encode(&js_proved.statements_root),
-                "batch_count": js_proved.batch_count,
-                "statement": {
-                    "pool_root": hex_encode(&js_stmt.pool_root),
-                    "pool_scope": hex_encode(&js_stmt.pool_scope),
-                    "nf0": hex_encode(&js_stmt.nf0),
-                    "nf1": hex_encode(&js_stmt.nf1),
-                    "cm_out0": hex_encode(&js_stmt.cm_out0),
-                    "cm_out1": hex_encode(&js_stmt.cm_out1),
-                    "pub_asset": hex_encode(&js_stmt.pub_asset),
-                    "public_withdraw_amount": js_stmt.public_withdraw_amount.to_string(),
-                    "relayer_fee": js_stmt.relayer_fee.to_string(),
-                    "relayer_recipient_binding": hex_encode(&js_stmt.relayer_recipient_binding),
-                    "poi_link_commit0": hex_encode(&js_stmt.poi_link_commit0),
-                    "poi_link_commit1": hex_encode(&js_stmt.poi_link_commit1),
-                },
-                "proof_bytes": BASE64.encode(&js_proved.proof_bytes),
-            },
-            "memo_hash": hex_encode(&memo_hash),
-            "output_tree": "pool5_l1",
-            "recipient": hex_encode(&relayer_pk_bytes),
-            "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
-        });
-        // The record is keyed by the condition, so the sweep must state the escrow's own.
-        let mut other_gate = sweep_body.clone();
-        other_gate["condition"]["email_lc"] = json!("someone-else@dregg.org");
-        let (other_st, other_resp) = handle_wibe_claim(&state, &other_gate);
-        assert_eq!(other_st, 400, "a sweep under another gate's condition: {other_resp}");
-        let (sweep_st, sweep_resp) = handle_wibe_claim(&state, &sweep_body);
-        assert_eq!(sweep_st, 200, "sweep_and_graduate failed: {sweep_resp}");
-        assert_eq!(sweep_resp["swept"], json!(true));
-        assert_eq!(sweep_resp["graduated"], json!(true));
-        let first: usize = sweep_resp["out0_leaf_index"].as_str().unwrap().parse().unwrap();
-        let (_, sync) = handle_sync(&state, first, 1);
-        let pair = &sync["drgdisc3_pairs"][0];
-        assert_eq!(pair["first_leaf_index"], sweep_resp["out0_leaf_index"]);
-        assert_eq!(pair["memo_hash"], hex_encode(&memo_hash));
-        let opened = bob_wallet.scan_joinsplit_memos(
-            &pool_scope, TREE_POOL5_L1,
-            &hex_decode_fixed::<32>(sweep_resp["output_tree_root"].as_str().unwrap()).unwrap(),
-            first as u64, &[js_stmt.cm_out0, js_stmt.cm_out1],
-            [
-                &parse_sync_path(&sync["paths"][first.to_string()]).unwrap(),
-                &parse_sync_path(&sync["paths"][(first + 1).to_string()]).unwrap(),
-            ],
-            &memo_hash, [&env0, &env1],
-        ).unwrap();
-        assert_eq!(opened.len(), 2);
-        assert_eq!(opened[0].note, bob_out0);
-        assert_eq!(opened[0].leaf_idx, first as u64);
-        // The sweep spends the escrow note on `DRGPOOL5`, which records the nullifiers itself.
-        {
-            let st = state.lock().unwrap();
-            assert!(st.spent_nullifiers.contains(&js_stmt.nf0) && st.spent_nullifiers.contains(&js_stmt.nf1));
-        }
-        // `#4`: Verify registration landed directly inside `ObliviousDirectory`!
-        {
-            let st = state.lock().unwrap();
-            let (_dir_slot, owner, rec) = st
-                .oblivious_dir
-                .lookup_wibe_graduated(&gate_condition)
-                .expect("graduated record must be in ObliviousDirectory");
-            assert_eq!(owner, bob_owner_root);
-            assert_eq!(rec.pk_prf, bob_dir.pk_prf);
-            let mut onion = OnionBlindRelayerIngress::new(777);
-            let rebuilt = rebuild_state_from_ledger(&st.cfg, &st.ledger, &mut onion).unwrap();
-            let (_, replay_owner, replay) = rebuilt.oblivious_dir.lookup_wibe_graduated(&gate_condition).unwrap();
-            assert_eq!(replay_owner, owner);
-            assert_eq!(replay.onion_intro_surb, rec.onion_intro_surb);
-            assert_eq!(replay.record_seq, rec.record_seq);
-            assert_eq!(rebuilt.oblivious_dir.directory_root().root_digest,
-                st.oblivious_dir.directory_root().root_digest);
-        }
-
-        // 5. Subsequent send to `emberian@dregg.org` AUTOMATICALLY graduates to `0`-cohort `2,126 B` scoped `DRGDISC2`!
-        let (st2, dep2) = handle_wibe_deposit(
-            &state,
-            &json!({
-                "condition": gate_cond_json,
-                "asset": "usdc",
-                "amount": "25000000",
-            }),
-        );
-        assert_eq!(st2, 200, "graduated send failed: {dep2}");
-        assert_eq!(dep2["graduated"], json!(true));
-        assert_eq!(dep2["cohort_rounds"], json!(0));
-        assert_eq!(dep2["memo_format"], json!("DRGDISC2"));
-        assert_eq!(dep2["memo_bytes"], json!(2_126));
-        let grad_memo_raw = BASE64
-            .decode(dep2["drgdisc2_memo"].as_str().unwrap())
-            .unwrap();
-        let grad_env = NoteDiscoveryEnvelope::decode(&grad_memo_raw).unwrap();
-        let opened_grad = bob_custody.open_note_discovery(&grad_env).unwrap();
-        assert!(opened_grad.len() >= 8 && &opened_grad[..8] == b"DRGPM5\x02\0");
-
-        // 6. `DRGRABE1` `< 4 KB` Multi-Slot Policy Memo (S=4 roles, 2,644 B) + `DRGWIBE1` fallback + dedup/size cap (`M-21`)!
+    fn rabe_memo_is_stored_once_and_opens_from_the_sync_feed() {
+        let (_dir, state) = test_daemon_state();
         let policy_id = compute_authmesh_policy_id(77, b"bushel=1/inst=2/pfx=101", 0b11, 1_000).unwrap();
         let role_kps: Vec<_> = (0..4u8)
             .map(|i| {
@@ -8225,28 +6298,13 @@ mod tests {
         assert_eq!(rabe_st, 200, "handle_rabe_memo failed: {rabe_resp}");
         assert_eq!(rabe_resp["slot_count"], json!(4));
         assert_eq!(rabe_resp["wire_bytes"], json!(2_644));
-        assert_eq!(rabe_resp["has_wibe_fallback"], json!(true));
+        assert_eq!(rabe_resp["has_committee_fallback"], json!(true));
         // Duplicate RABE memo rejected (409) and oversized base64 rejected pre-decode (413)!
         let (dup_st, _) = handle_rabe_memo(
             &state,
             &json!({"rabe1_memo_b64": BASE64.encode(&rabe_wire)}),
         );
         assert_eq!(dup_st, 409);
-        let before = state.lock().unwrap().tree.len();
-        for (attached, expected) in [
-            (BASE64.encode(&rabe_wire), 409),
-            ("A".repeat(MAX_RABE_B64_CHARS + 4), 413),
-            (BASE64.encode([0u8; 4097]), 413),
-        ] {
-            for force in [false, true] {
-                let (status, _) = handle_wibe_deposit(&state, &json!({
-                    "condition": gate_cond_json, "amount": 1, "force_wibe": force,
-                    "rabe1_memo_b64": attached,
-                }));
-                assert_eq!(status, expected);
-                assert_eq!(state.lock().unwrap().tree.len(), before);
-            }
-        }
         let (big_st, _) = handle_rabe_memo(
             &state,
             &json!({"rabe1_memo_b64": "A".repeat(MAX_RABE_B64_CHARS + 4)}),
@@ -8994,7 +7052,7 @@ mod tests {
         let mut st = state.lock().unwrap();
         let mut before = st.ledger.clone();
         st.record_leaf([1; 32]).unwrap();
-        st.record_tx("unbroadcast", "wibe_graduated_drgdisc2");
+        st.record_tx("unbroadcast", "faucet_usdc");
         journal_deposit(&st, &before, fixture_lifetime()).unwrap();
         let mut changed = onchain_pool5_stand_in();
         changed.insert_leaf([1; 32]).unwrap();
@@ -9021,22 +7079,22 @@ mod tests {
     fn pending_deposit_lost_reply_replays_real_ciphertext_exactly_once() {
         let (dir, state) = test_daemon_state();
         let before = state.lock().unwrap().ledger.clone();
-        let (status, response) = handle_wibe_deposit(&state, &json!({
-            "condition": {
-                "kind": "pqtlsn_github",
-                "handle_lc": "emberian",
-                "seat_pins_hex": [hex_encode(&[0x51; 32])],
-                "trust_anchors_der_b64": [BASE64.encode([0x30, 0x00])],
-            },
+        let vault = WasmPool5Vault::open([41; 32], None).unwrap();
+        let desc = vault.descriptor();
+        let (status, response) = handle_faucet(&state, &json!({
+            "ownerRoot5": hex_encode(&desc.owner_root),
+            "receive_descriptor": BASE64.encode(desc.encode()),
+            "note_salt": hex_encode(&[0x5A; 24]),
             "asset": "usdc", "amount": "50000000",
         }));
         assert_eq!(status, 200, "{response}");
         let mut st = state.lock().unwrap();
-        let escrow = st.ledger.wibe_escrows[0].clone();
-        let cm = hex_decode_fixed::<32>(&escrow.escrow_note_cm_hex).unwrap();
+        let memo = st.ledger.drgdisc2_memos_b64[0].clone();
+        let cm = hex_decode_fixed::<32>(&st.ledger.leaves[0].note_cm_hex).unwrap();
         let mut chain = onchain_pool5_stand_in();
         chain.insert_leaf(cm).unwrap();
-        st.record_tx("pre-signed", "wibe_escrow_deposit");
+        st.ledger.recent_txs.clear();
+        st.record_tx("pre-signed", "faucet_usdc");
         journal_deposit(&st, &before, fixture_lifetime()).unwrap();
         assert!(journal_deposit(&st, &before, fixture_lifetime()).is_err());
         let pending = dir.path().join(PENDING_DEPOSIT);
@@ -9074,7 +7132,7 @@ mod tests {
             assert_eq!(ledger.leaves.len(), 1);
             assert_eq!(ledger.recent_txs.len(), 1);
             assert_eq!(ledger.recent_txs[0].tx_signature, "pre-signed");
-            assert_eq!(ledger.wibe_escrows[0].wibe_ct_b64, escrow.wibe_ct_b64);
+            assert_eq!(ledger.drgdisc2_memos_b64, [memo.clone()]);
         }
     }
 
@@ -9084,7 +7142,7 @@ mod tests {
         let mut st = state.lock().unwrap();
         let mut ledger = st.ledger.clone();
         st.record_leaf([1; 32]).unwrap();
-        st.record_tx("rejected", "wibe_graduated_drgdisc2");
+        st.record_tx("rejected", "faucet_usdc");
         journal_deposit(&st, &ledger, fixture_lifetime()).unwrap();
         let chain = onchain_pool5_stand_in();
         let failure = |_: &str, _: &DepositLifetime| Ok(DepositObservation::Status(json!({"value":[{

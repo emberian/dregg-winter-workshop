@@ -19,6 +19,7 @@ pub mod committee;
 pub mod cuckoo_module_ble;
 pub mod dark_dispatch;
 pub mod dark_fba;
+pub mod gate_slot;
 pub mod gr128_flow_fba;
 pub mod lwe_estimator;
 pub mod pq_adaptor_sig;

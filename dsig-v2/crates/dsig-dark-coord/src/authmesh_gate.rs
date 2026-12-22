@@ -148,21 +148,17 @@ pub enum ReleaseRequest<'a> {
     /// The condition key of the gate (`SecGatedRelease`). Once a quorum releases it, it opens
     /// every payload under the gate for everyone.
     ConditionKey,
-    /// A share of one ciphertext, sealed to the one-time keys committed in `eph_root`
-    /// (`DRGWIBE1`). `ciphertext` is the digest of the whole ciphertext
-    /// (`WitnessKemCiphertext::wibe_memo_hash`).
-    BlindedShare {
-        eph_root: &'a [u8; 32],
-        ciphertext: &'a [u8; 32],
-    },
+    /// A seat's release of one slot, sealed to the one-time keys committed in `eph_root`
+    /// ([`crate::gate_slot`]). `slot` is the encoded slot tag.
+    Slot { eph_root: &'a [u8; 32], slot: &'a [u8] },
 }
 
 /// The action digest of a claim ([`Presentation::action`]): the gate and what is asked of it.
 pub fn claim_action(gate_id: &[u8; 32], request: ReleaseRequest<'_>) -> Digest50 {
     match request {
         ReleaseRequest::ConditionKey => digest50(b"DRG/GATE/AUTHMESH-CLAIM/v1/key", &[gate_id]),
-        ReleaseRequest::BlindedShare { eph_root, ciphertext } => {
-            digest50(b"DRG/GATE/AUTHMESH-CLAIM/v1/share", &[gate_id, eph_root, ciphertext])
+        ReleaseRequest::Slot { eph_root, slot } => {
+            digest50(b"DRG/GATE/AUTHMESH-CLAIM/v1/slot", &[gate_id, eph_root, slot])
         }
     }
 }

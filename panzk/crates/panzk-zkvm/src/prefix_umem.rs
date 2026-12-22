@@ -177,7 +177,7 @@ impl RegionScope {
         }
     }
 
-    /// Canonical byte serialization of `self` for `DRGRABE1` / `DRGWIBE1` policy ID binding.
+    /// Canonical byte serialization of `self` for `DRGRABE1` and gate policy ID binding.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {

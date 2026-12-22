@@ -23,6 +23,8 @@ panzk-zktls = { workspace = true }
 dregg-authmesh = { workspace = true }
 dreggference-wire = { workspace = true }
 num-bigint = "0.4"
+# The committed ML-KEM slot keys of `gate_slot`.
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
 num-integer = "0.1"
 num-rational = "0.4"
 num-traits = "0.2"

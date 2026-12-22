@@ -10,12 +10,12 @@ use dsig_dark_coord::authmesh_gate::{
     CallEvidence as ClaimEvidence, DischargeToken, PrincipalGenesis, ReleaseRequest,
     SignedDischarge, MLDSA44_PK_LEN,
 };
+use dsig_dark_coord::gate_slot::{
+    EphemeralKey, GateSeat, GateSlot, Kind, Master, SeatPolicy, Slot, Tag,
+};
+use dsig_dark_coord::pq_adaptor_sig::{PqAdaptorParams, PqSecretKey};
 use dsig_dark_coord::sec_gated_release::{
-    combine_and_decrypt_witness_kem, encrypt_witness_kem_os, extract_blinded_partial_os,
-    extract_blinded_partial_presented_with_rng, run_wibe_dealer_free_dkg_os,
-    unblind_partial_decryption, verify_blinded_partial_signature, GateCondition,
-    GatePredicateWitness, GateReleaseError, SecAccessPolicy, SecGatedProfile,
-    WitnessKemCiphertext, WitnessKemParams, WitnessKemSeatShare,
+    GateCondition, GatePredicateWitness, GateReleaseError, SecGatedProfile,
 };
 use dsig_field::rng::XofRng;
 use panzk_passkey::prf_custody::{
@@ -34,9 +34,9 @@ use panzk_zkvm::{
     prefix_umem::{BitPrefix, RegionScope},
     spined::{decode_signed_call, encode_signed_call, Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
-use qsag_cred::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, CapRegistry};
-use qsag_cred::tab::{PqVerifierKey, TabSigner};
-use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+use panzk_zkvm::cap_fold::{CapChain, CapFoldCircuit, CapPresentation, CapRecord, CapRegistry};
+use panzk_zkvm::tab::{PqVerifierKey, TabSigner};
+use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 const TAB_BUSHEL: u64 = 71;
 const TAB_INSTANCE: u64 = 42;
@@ -45,6 +45,24 @@ const OPS: u64 = 1 << TAB_SETTLE_BIT;
 const EXPIRY: u64 = 50;
 const PAYEE_PRF: [u8; 32] = [0xA2; 32];
 const HOST: HostId = [0x4D; 32];
+const SLOT: Tag = Tag::new(Kind::Packets, Slot { chain_id: 1, epoch: 0, round: 9, outcome: 0 });
+
+/// Three seats, and `SLOT` assigned by all of them to `condition`, any two of which release it.
+fn committee(condition: &GateCondition, rng: &mut XofRng) -> (Vec<GateSeat>, GateSlot) {
+    let tier = SecGatedProfile::Standard128.security_tier();
+    let seats: Vec<GateSeat> = (0..3)
+        .map(|i| {
+            let keys = PqSecretKey::keygen_with_rng(PqAdaptorParams::new(tier), rng).unwrap();
+            GateSeat::new(i, 3, Master::generate().unwrap(), &[SLOT], keys).unwrap()
+        })
+        .collect();
+    let assigned = seats
+        .iter()
+        .map(|s| (s.record(), s.publish(SLOT).unwrap(), s.assign(SLOT, condition, rng).unwrap()))
+        .collect();
+    let slot = GateSlot::new(condition, SLOT, 2, assigned).unwrap();
+    (seats, slot)
+}
 
 #[test]
 fn policy_ids_differ_by_scope_and_a_policy_requires_an_operation() {
@@ -191,7 +209,7 @@ fn link(host: &Host, p: &Parties, holder: PrincipalId, ops: u64) -> DelegationLi
     DelegationLink { grant, tag }
 }
 
-/// A claim on `gate` by `caller` with `link`, tagged by `signer` for a share of `ct` sealed to
+/// A claim on `gate` by `caller` with `link`, tagged by `signer` for a release of `SLOT` sealed to
 /// `eph_root`. The witness shows the keys of the payer and the caller.
 fn presentation(
     gate: &AuthmeshGate,
@@ -199,7 +217,6 @@ fn presentation(
     caller: &Principal,
     signer: &Principal,
     link: DelegationLink,
-    ct: &WitnessKemCiphertext,
     eph_root: &[u8; 32],
 ) -> GatePredicateWitness {
     let mut claim = AuthmeshClaim {
@@ -209,10 +226,8 @@ fn presentation(
         evidence: ClaimEvidence::default(),
         tag: vec![],
     };
-    let request = ReleaseRequest::BlindedShare {
-        eph_root,
-        ciphertext: &ct.wibe_memo_hash(),
-    };
+    let slot = SLOT.encode();
+    let request = ReleaseRequest::Slot { eph_root, slot: &slot };
     let gate_id = GateCondition::AuthmeshPolicy(*gate).gate_id();
     claim.tag = signer.sign(&gate.signing_message(&gate_id, &claim, request));
     GatePredicateWitness::AuthmeshPresentation {
@@ -272,17 +287,6 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     assert!(open_authmesh_rabe1(&payee.derive_authmesh_role_key(b"audit"), &envelope).is_err());
     let tree = derive_wibe_ephemeral_kem_tree(&PAYEE_PRF, &[9; 32], 3).unwrap();
     let other = derive_wibe_ephemeral_kem_tree(&PAYEE_PRF, &[8; 32], 3).unwrap();
-    let params = WitnessKemParams::setup(
-        SecGatedProfile::Standard128,
-        SecAccessPolicy::ExactThreshold {
-            threshold: 2,
-            num_seats: 3,
-        },
-        [7; 32],
-    )
-    .unwrap()
-    .with_era(EXPIRY);
-    let (mpk, seats) = run_wibe_dealer_free_dkg_os(&params).unwrap();
     let gate = AuthmeshGate::of_root_key(
         *host.host_id(),
         &p.payer.public,
@@ -292,86 +296,79 @@ fn role_and_two_seats_deliver_one_bounded_delegation() {
     );
     assert_eq!(gate.root(), p.payer.id);
     let condition = GateCondition::AuthmeshPolicy(gate);
-    // The RABE secret is the WIBE plaintext. WIBE draws independent coins.
-    let encrypted = encrypt_witness_kem_os(&params, &mpk, &condition, fallback.as_slice()).unwrap();
+    // The RABE secret is what the committee escrows.
+    let mut rng = XofRng::from_seed([0x16; 32]);
+    let (seats, slot) = committee(&condition, &mut rng);
+    let ct = slot.seal(fallback.as_slice()).unwrap();
     drop(fallback);
-    let ct = WitnessKemCiphertext::decode(&encrypted.encode_checked().unwrap()).unwrap();
-    let extract = |params: &WitnessKemParams,
-                   seat: &WitnessKemSeatShare,
-                   witness: &GatePredicateWitness,
-                   recipient: &WibeEphemeralKemTree| {
-        let i = seat.seat_idx;
-        extract_blinded_partial_os(
-            params,
-            seat,
-            &condition,
-            witness,
-            &ct,
-            &recipient.eph_root,
-            recipient.encapsulation_key(i).unwrap(),
-            &recipient.merkle_path(i).unwrap(),
-        )
+    let now = SeatPolicy::at_era(EXPIRY);
+    let mut extract = |policy: &SeatPolicy,
+                       seat: &GateSeat,
+                       witness: &GatePredicateWitness,
+                       recipient: &WibeEphemeralKemTree| {
+        let i = seat.index();
+        let to = EphemeralKey {
+            eph_root: &recipient.eph_root,
+            ek: recipient.encapsulation_key(i).unwrap(),
+            path: &recipient.merkle_path(i).unwrap(),
+        };
+        seat.release(policy, &condition, witness, SLOT, to, &mut rng)
     };
     let refused =
         |r: AuthmeshRefusal| Err::<_, GateReleaseError>(GateReleaseError::Authmesh(r));
     let claim = |caller: &Principal, signer: &Principal, link: DelegationLink, root: &[u8; 32]| {
-        presentation(&gate, &p, caller, signer, link, &ct, root)
+        presentation(&gate, &p, caller, signer, link, root)
     };
     let payee_claim = claim(&p.payee, &p.payee, settle_link.clone(), &tree.eph_root);
 
     // Each of these is refused by a seat, and none of them uses up its query.
     let by_auditor = claim(&p.auditor, &p.auditor, settle_link.clone(), &tree.eph_root);
     assert_eq!(
-        extract(&params, &seats[0], &by_auditor, &tree).map(|_| ()),
+        extract(&now, &seats[0], &by_auditor, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadLinkTag))
     );
     let audit_link = link(&host, &p, p.auditor.id, OPS);
     let foreign_link = claim(&p.payee, &p.payee, audit_link, &tree.eph_root);
     assert_eq!(
-        extract(&params, &seats[0], &foreign_link, &tree).map(|_| ()),
+        extract(&now, &seats[0], &foreign_link, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadLinkTag))
     );
     assert_eq!(
-        extract(&params, &seats[0], &payee_claim, &other).map(|_| ()),
+        extract(&now, &seats[0], &payee_claim, &other).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadCallTag))
     );
     let expire_only = link(&host, &p, p.payee.id, 1 << TabOp::Expire.bit());
     let no_settle = claim(&p.payee, &p.payee, expire_only, &tree.eph_root);
     assert_eq!(
-        extract(&params, &seats[0], &no_settle, &tree).map(|_| ()),
+        extract(&now, &seats[0], &no_settle, &tree).map(|_| ()),
         refused(AuthmeshRefusal::PolicyNotSatisfied)
     );
-    let later = params.clone().with_era(EXPIRY + 1);
+    let later = SeatPolicy::at_era(EXPIRY + 1);
     assert_eq!(
         extract(&later, &seats[0], &payee_claim, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::GrantExpired))
     );
-    let mut unclocked = params.clone();
-    unclocked.era = None;
+    let unclocked = SeatPolicy::default();
     assert_eq!(
         extract(&unclocked, &seats[0], &payee_claim, &tree).map(|_| ()),
         refused(AuthmeshRefusal::NoEra)
     );
 
-    let shares = [0, 2].map(|i| {
-        let partial = extract(&params, &seats[i], &payee_claim, &tree).unwrap();
-        verify_blinded_partial_signature(&params, &mpk, &partial).unwrap();
-        (
-            i,
-            unblind_partial_decryption(tree.decapsulation_key(i).unwrap(), &partial).unwrap(),
-        )
+    let releases = [0, 2].map(|i| {
+        let sealed = extract(&now, &seats[i], &payee_claim, &tree).unwrap();
+        sealed.open(&slot, tree.decapsulation_key(i).unwrap()).unwrap()
     });
     assert_eq!(
-        extract(&params, &seats[0], &payee_claim, &tree).map(|_| ()),
+        extract(&now, &seats[0], &payee_claim, &tree).map(|_| ()),
         Err(GateReleaseError::ReplayOrDuplicateQuery)
     );
-    assert!(matches!(
-        combine_and_decrypt_witness_kem(&params, &mpk, &ct, &shares[..1]),
+    assert_eq!(
+        slot.open(&ct, &releases[..1]),
         Err(GateReleaseError::InsufficientOrInvalidQuorum)
-    ));
-    let opened = combine_and_decrypt_witness_kem(&params, &mpk, &ct, &shares).unwrap();
+    );
+    let opened = slot.open(&ct, &releases).unwrap();
     let recovered = open_authmesh_rabe1_with_fallback_secret(
-        opened.plaintext.as_slice().try_into().unwrap(),
+        opened.as_slice().try_into().unwrap(),
         &envelope,
     )
     .unwrap();
@@ -433,19 +430,18 @@ fn admit(registry: &mut CapRegistry, grantor: &mut TabSigner, parent: &CapRecord
         .unwrap();
 }
 
-/// A gate on the payer's key, the registry of the payer's capabilities, and the ciphertext the
-/// claims are for.
+/// A gate on the payer's key, the registry of the payer's capabilities, and the grants the
+/// claims present.
 struct FoldedMesh {
     gate: AuthmeshGate,
     circuit: CapFoldCircuit,
     registry: CapRegistry,
     root: CapRecord,
     hop: CapRecord,
-    ct_digest: [u8; 32],
 }
 
 impl FoldedMesh {
-    /// What `caller` tags to claim a share of the ciphertext sealed to `eph_root` with a folded
+    /// What `caller` tags to claim a release of `SLOT` sealed to `eph_root` with a folded
     /// proof and `evidence`. The message commits to the folded mode, not to the proof.
     fn message(&self, caller: PrincipalId, evidence: &ClaimEvidence, eph_root: &[u8; 32]) -> Digest50 {
         let draft = AuthmeshClaim {
@@ -455,10 +451,8 @@ impl FoldedMesh {
             evidence: evidence.clone(),
             tag: vec![],
         };
-        let request = ReleaseRequest::BlindedShare {
-            eph_root,
-            ciphertext: &self.ct_digest,
-        };
+        let slot = SLOT.encode();
+        let request = ReleaseRequest::Slot { eph_root, slot: &slot };
         let gate_id = GateCondition::AuthmeshPolicy(self.gate).gate_id();
         self.gate.signing_message(&gate_id, &draft, request)
     }
@@ -549,20 +543,9 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
     let auditor_id = auth.enroll(auditor.verifier_key()).unwrap();
 
     let condition = GateCondition::AuthmeshPolicy(gate);
-    let params = WitnessKemParams::setup(
-        SecGatedProfile::Standard128,
-        SecAccessPolicy::ExactThreshold {
-            threshold: 2,
-            num_seats: 3,
-        },
-        [0x17; 32],
-    )
-    .unwrap()
-    .with_era(EXPIRY);
-    let (mpk, seats) = run_wibe_dealer_free_dkg_os(&params).unwrap();
-    let encrypted =
-        encrypt_witness_kem_os(&params, &mpk, &condition, b"settle tick 350 for the payer").unwrap();
-    let ct = WitnessKemCiphertext::decode(&encrypted.encode_checked().unwrap()).unwrap();
+    let mut rng = XofRng::from_seed([0x18; 32]);
+    let (seats, slot) = committee(&condition, &mut rng);
+    let ct = slot.seal(b"settle tick 350 for the payer").unwrap();
     let tree = derive_wibe_ephemeral_kem_tree(&PAYEE_PRF, &[9; 32], 3).unwrap();
     let other = derive_wibe_ephemeral_kem_tree(&PAYEE_PRF, &[8; 32], 3).unwrap();
     let m = FoldedMesh {
@@ -571,27 +554,20 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
         registry,
         root,
         hop,
-        ct_digest: ct.wibe_memo_hash(),
     };
-    let mut rng = XofRng::from_seed([0x18; 32]);
-    let mut extract = |params: &WitnessKemParams,
+    let now = SeatPolicy::at_era(EXPIRY);
+    let mut extract = |policy: &SeatPolicy,
                        auth: &ZkCapFoldAuthenticator,
-                       seat: &WitnessKemSeatShare,
+                       seat: &GateSeat,
                        claim: &AuthmeshClaim<CapPresentation>,
                        recipient: &WibeEphemeralKemTree| {
-        let i = seat.seat_idx;
-        extract_blinded_partial_presented_with_rng(
-            params,
-            seat,
-            &gate,
-            auth,
-            claim,
-            &ct,
-            &recipient.eph_root,
-            recipient.encapsulation_key(i).unwrap(),
-            &recipient.merkle_path(i).unwrap(),
-            &mut rng,
-        )
+        let i = seat.index();
+        let to = EphemeralKey {
+            eph_root: &recipient.eph_root,
+            ek: recipient.encapsulation_key(i).unwrap(),
+            path: &recipient.merkle_path(i).unwrap(),
+        };
+        seat.release_presented(policy, &gate, auth, claim, SLOT, to, &mut rng)
     };
     let refused =
         |r: AuthmeshRefusal| Err::<(), GateReleaseError>(GateReleaseError::Authmesh(r));
@@ -617,25 +593,25 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
     let not_held = m.prove(&mut payee, auditor_id, settle_leaf, &none, &tree.eph_root);
     let by_auditor = m.claim(&mut auditor, not_held, none.clone(), &tree.eph_root);
     assert_eq!(
-        extract(&params, &auth, &seats[0], &by_auditor, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[0], &by_auditor, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadAuthorityProof))
     );
     // The payee's tag is for another recipient's keys.
     let retagged = m.claim(&mut payee, proof.clone(), none.clone(), &other.eph_root);
     assert_eq!(
-        extract(&params, &auth, &seats[0], &retagged, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[0], &retagged, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadCallTag))
     );
     // Tag and request agree, and the proof was made over the other request's message.
     assert_eq!(
-        extract(&params, &auth, &seats[0], &retagged, &other).map(|_| ()),
+        extract(&now, &auth, &seats[0], &retagged, &other).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadAuthorityProof))
     );
     // A leaf without the settle operation verifies and does not satisfy the gate.
     let expire_only = m.prove(&mut payee, payee_id, expire_leaf, &none, &tree.eph_root);
     let no_settle = m.claim(&mut payee, expire_only, none.clone(), &tree.eph_root);
     assert_eq!(
-        extract(&params, &auth, &seats[0], &no_settle, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[0], &no_settle, &tree).map(|_| ()),
         refused(AuthmeshRefusal::PolicyNotSatisfied)
     );
     // A folded grant carries no third-party caveat, so a discharge presented beside it is one
@@ -665,17 +641,16 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
     let with_discharge = m.prove(&mut payee, payee_id, settle_leaf, &discharged, &tree.eph_root);
     let unused = m.claim(&mut payee, with_discharge, discharged, &tree.eph_root);
     assert_eq!(
-        extract(&params, &auth, &seats[0], &unused, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[0], &unused, &tree).map(|_| ()),
         refused(AuthmeshRefusal::PolicyNotSatisfied)
     );
     // Past the leaf's expiry era, and at a seat without a clock.
-    let later = params.clone().with_era(EXPIRY + 1);
+    let later = SeatPolicy::at_era(EXPIRY + 1);
     assert_eq!(
         extract(&later, &auth, &seats[0], &good, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::GrantExpired))
     );
-    let mut unclocked = params.clone();
-    unclocked.era = None;
+    let unclocked = SeatPolicy::default();
     assert_eq!(
         extract(&unclocked, &auth, &seats[0], &good, &tree).map(|_| ()),
         refused(AuthmeshRefusal::NoEra)
@@ -684,30 +659,28 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
     let mut unpinned = ZkCapFoldAuthenticator::new(m.registry.root()).unwrap();
     unpinned.enroll(payee.verifier_key()).unwrap();
     assert_eq!(
-        extract(&params, &unpinned, &seats[0], &good, &tree).map(|_| ()),
+        extract(&now, &unpinned, &seats[0], &good, &tree).map(|_| ()),
         refused(AuthmeshRefusal::RootKeyNotPinned)
     );
     // A seat with a predicate hook releases only through witnesses the hook sees.
-    let hooked = params.clone().with_predicate_verifier(Arc::new(|_, _| true));
+    let hooked = SeatPolicy {
+        predicate_verifier: Some(Arc::new(|_, _| true)),
+        ..now.clone()
+    };
     assert_eq!(
         extract(&hooked, &auth, &seats[0], &good, &tree).map(|_| ()),
         refused(AuthmeshRefusal::HookNotConsulted)
     );
 
-    let shares = [0, 2].map(|i| {
-        let partial = extract(&params, &auth, &seats[i], &good, &tree).unwrap();
-        verify_blinded_partial_signature(&params, &mpk, &partial).unwrap();
-        (
-            i,
-            unblind_partial_decryption(tree.decapsulation_key(i).unwrap(), &partial).unwrap(),
-        )
+    let releases = [0, 2].map(|i| {
+        let sealed = extract(&now, &auth, &seats[i], &good, &tree).unwrap();
+        sealed.open(&slot, tree.decapsulation_key(i).unwrap()).unwrap()
     });
     assert_eq!(
-        extract(&params, &auth, &seats[0], &good, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[0], &good, &tree).map(|_| ()),
         Err(GateReleaseError::ReplayOrDuplicateQuery)
     );
-    let opened = combine_and_decrypt_witness_kem(&params, &mpk, &ct, &shares).unwrap();
-    assert_eq!(opened.plaintext, b"settle tick 350 for the payer");
+    assert_eq!(slot.open(&ct, &releases).unwrap(), b"settle tick 350 for the payer");
 
     // The intermediate holder revokes the payee's grant and the seats move to the new registry
     // root: the proof made against the old root no longer releases, and no new one can be made.
@@ -719,7 +692,7 @@ fn a_folded_claim_releases_through_two_seats_without_showing_its_chain() {
         .unwrap();
     auth.set_registry_root(m.registry.root());
     assert_eq!(
-        extract(&params, &auth, &seats[1], &good, &tree).map(|_| ()),
+        extract(&now, &auth, &seats[1], &good, &tree).map(|_| ()),
         refused(AuthmeshRefusal::Auth(AuthFailure::BadAuthorityProof))
     );
     let chain = CapChain {

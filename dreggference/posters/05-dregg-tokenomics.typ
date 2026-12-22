@@ -97,12 +97,12 @@
 #card(
   x: 44pt, y: 550pt, w: 416pt, h: 176pt,
   title: "3. Private Naming & Pre-Onboarding Pay",
-  tag: "AUTHMESH · WIBE",
+  tag: "AUTHMESH · GATE SLOTS",
   accent: c-emerald,
   pad-y: 9pt,
   {
     text(size: 10.1pt, fill: c-body, [
-      1-step zero-reveal private handles (`ObliviousNaming`) and sending USDC/SOL to `github:user` or web domains *before* the recipient even installs a wallet (`DRGWIBE1` + `pqtlsn`).
+      1-step zero-reveal private handles (`ObliviousNaming`) and sending USDC/SOL to `github:user` or web domains *before* the recipient even installs a wallet (a `(t, N)` gate slot + `pqtlsn`).
     ])
     v(5pt)
     bullet-item(accent: c-emerald, lead: [Who gets paid:])[

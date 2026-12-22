@@ -195,7 +195,7 @@ sp-join	panzk-zkvm	test:cycle_bundle	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=
 sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header line_quotient	light	-	-
 sp-join	panzk-zkvm	test:cycle_shared	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-join	dsig-sheetpan	lib	-	pooled_transcript_matches_native_forest_order pooled_sumcheck_holds_on_a_consistent_opening_of_two_tables folds_of_two_tables_combine_by_the_index_weights	light	-	-
-wibe	dreggference-node	bin:dreggfi-devnetd	-	authmesh_gate_and_presentation_json_decode_to_the_seat_shapes	light	-	-
+wibe	dreggference-node	bin:dreggfi-devnetd	-	rabe_memo_is_stored_once_and_opens_from_the_sync_feed pending_deposit	light	-	-
 mesh-market	path:dreggference/crates/dreggference-fiat	lib	-	linked_decisions_match_the_lean_evaluation	light	-	-
 certcall-records	panzk-zkvm	test:witnessed_call_records	-	one_direction_opens_in_a_hiding_proof_and_verifies a_statement_for_other_records_or_another_secret_is_not_this_proofs the_notarized_call_opens_in_both_directions_against_its_signed_commitments one_call_opens_both_directions_and_checks_the_request_in_one_hiding_proof a_json_body_call_is_checked_in_one_hiding_proof_under_its_shape a_content_length_body_call_is_checked_under_the_json_shape	heavy	-	--nocapture
 hashco	panzk-zkvm	test:hash_cost	-	-	heavy	HASH_COST_DIR=/home/hbox/lanes/dww-integ/hash-cost DSIG_THREADS=16 RAYON_NUM_THREADS=16	--ignored --nocapture --test-threads=1
@@ -242,7 +242,7 @@ solcons-fold	panzk-zkvm	test:solana_fold	-	captured_bank_folds_into_one_receipt	
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
 zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
-certcall-receipt-zkvm	dsig-dark-coord	lib	-	drgwibe1_	heavy	-	-
+wibe	dsig-dark-coord	lib	-	gate_slot	light	-	-
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_small_stack	heavy	-	--ignored --nocapture
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_tiny_stack	heavy	-	--ignored --nocapture
 semvm-cost	panzk-zkvm	lib	-	dag_pcd_reconvergent_diamond_cone_hiding_standard128_and_refusal_teeth in_circuit_recursive_claim_fold_reduces_k_children_and_refuses_tampering horizontal_megacircuit_sharding_associative_boundary_and_tree_folded_matrices successor_matches_verified_opening sem_vm_uniform_zkpcs_roundtrip_tiled_refusals_and_gp_restart	light	DSIG_THREADS=4	--test-threads=1 --nocapture

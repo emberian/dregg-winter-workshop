@@ -58,12 +58,6 @@ export interface CipherclerkBridge {
   pickupReceipt(token: string): Promise<JsonObject>;
   submitSwap(intent: JsonObject): Promise<JsonObject>;
   submitJoinSplit(request: JsonObject): Promise<JsonObject>;
-  readonly wibe: {
-    cohort(): Promise<JsonObject>;
-    deposit(request: JsonObject): Promise<JsonObject>;
-    claim(request: JsonObject): Promise<JsonObject>;
-    sweepAndGraduate(request: JsonObject): Promise<JsonObject>;
-  };
   readonly rabe: {
     postMemo(request: JsonObject): Promise<JsonObject>;
   };
@@ -110,7 +104,6 @@ const ROUTES = Object.freeze([
   "intent_swap",
   "fiat_coreceipt",
   "relay_joinsplit",
-  "wibe",
   "rabe",
   "inference_status",
 ] as const);
@@ -148,13 +141,6 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
       }
     }
   };
-
-  const wibe = Object.freeze({
-    cohort: () => bindings.api.wibeCohort(),
-    deposit: (request: JsonObject) => bindings.api.wibeDeposit(request),
-    claim: (request: JsonObject) => bindings.api.wibeClaim(request),
-    sweepAndGraduate: (request: JsonObject) => bindings.api.wibeSweepAndGraduate(request),
-  });
 
   const rabe = Object.freeze({
     postMemo: (request: JsonObject) => bindings.api.rabeMemo(request),
@@ -313,7 +299,6 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
       return bindings.api.relayJoinSplit(request);
     },
 
-    wibe,
     rabe,
 
     lock(): void {

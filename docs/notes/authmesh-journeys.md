@@ -24,14 +24,14 @@ An agent with access to [Cipherclerk](../../dreggference/web/API.md) can call `r
 
 * Choose a [name scope](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L1645) independently of the delivery method. A scoped secret uses a private salt. Publicly guessable handles remain guessable even when their syntax was proved privately.
 * A verified hit checks local [petname pins and sequence](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L3764) before sealing a direct envelope. Persist that book across wallet restarts. Require explicit confirmation for an owner change.
-* A verified gap for an eligible web domain can select DNS-origin WIBE under a supplied policy. A failed lookup or timeout supplies no such proof. The GitHub route in the daemon test uses a separately specified gate.
+* A verified gap for an eligible web domain can select a committee slot assigned to its DNS-origin gate. A failed lookup or timeout supplies no such proof.
 * With an explicit offline context the resolver can build a DRGBLE1 escrow for a note key. Track who retains the ciphertext, receipt and directory state needed for that path.
 
 ## Where authority begins
 
 [Bushel's Lean model](../../panzk/lean/PanZk/Bushel/Authmesh.lean#L6) gives grants a target scope, operation mask, budget interval, expiry and caveats. Its guarantees assume a host authenticated the caller, target and issuers. [BushelHost](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2826) constructs the call context. The [folded authenticators](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs) use a pinned root scope and current registry root. The hidden hops encode no third-party caveats. A host can require evidence independently of the route taken by the delegate.
 
-The [WIBE policy check](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L908) checks the root, region, operation subset, upper era bound, claimed fresh discharges and a digest bound to the ephemeral key root and proof bytes. The [anchor check](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L744) uses an exact digest or a signature from a pinned key. A separate predicate verifier can be installed. The daemon cohort setup shown above uses the default parameters. This path alone cannot establish that a particular Bushel consumed a discharge or still permits an action. The [daemon fixture](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L8019) transports an example string as `auth_grant_b64`.
+A seat of a [committee slot](../../dsig-v2/crates/dsig-dark-coord/src/gate_slot.rs) checks the root, region, operation subset, era bound, discharges and a tag over the slot and the claimant's ephemeral key root. A separate predicate verifier can be installed. This path alone cannot establish that a particular Bushel consumed a discharge or still permits an action.
 
 ## A privately delegated API call
 
@@ -79,9 +79,8 @@ Sixteen additional checks passed from existing compiled test executables in this
 | dreggference-sdk · [oblivious_naming::tests](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L4133) | 6 |
 | panzk-zkvm · [bushel_cap_fold::tests](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs#L373) | 4 |
 | panzk-zkvm · [third-party caveat](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L7675) and [target-bound discharge](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L7986) | 2 |
-| panzk-passkey · [role KEM](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L3195) and WIBE ephemeral tree | 2 |
-| dsig-dark-coord · [Standard128 WIBE gate conditions](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L5544) | 1 |
-| dreggfi-devnetd · [deposit, claim, sweep, graduation, direct send and role opening](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L7981) with chain submission disabled | 1 |
+| panzk-passkey · [role KEM](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L3195) and the one-time seat key tree | 2 |
+| dsig-dark-coord · [gate_slot::tests](../../dsig-v2/crates/dsig-dark-coord/src/gate_slot.rs) | 4 |
 
 ## Receiving a grant, exercising it and recovering the answer
 
@@ -90,8 +89,8 @@ gives an auditor and a payee access to the same owner-authorized grant.
 The auditor reads the encrypted envelope. Two seats out of three release
 the payee's copy. Only the designated holder can sign the operation.
 Bushel enforces the 500-unit ceiling and expiry even while the release
-anchor still verifies. This SDK fixture uses Standard128 for WIBE, an
-exact ciphertext and claimant anchor, a local keyring and a test floor.
+anchor still verifies. This SDK fixture uses Standard128 seat keys, a claim
+tagged for one slot and one key root, a local keyring and a test floor.
 It exercises a different delivery path from the private folded proof.
 
 A third permission matters after execution. In the [lost reply design](lost-reply.md),

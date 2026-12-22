@@ -16,7 +16,7 @@ The factorization of $Phi_m$ modulo $q$ determines which products and inverses a
 1. *Power-of-two transforms.* For $m=2^(k+1)$, $Phi_m(X)=X^(2^k)+1$. When the prime $q equiv 1 mod 2^(k+1)$, evaluating at the odd powers of a primitive $2^(k+1)$-th root gives
    $ ZZ_q [X] slash (X^(2^k) + 1) tilde.equiv product_(i=0)^(2^k - 1) FF_q. $
    A number-theoretic transform (NTT) computes these evaluations in $O(n log n)$ operations for $n=2^k$. Multiplication in the transformed representation takes $n$ field products. An element with a zero in any slot has no inverse. At $n=256$, the ML-DSA modulus $8380417$ admits this full split. The ML-KEM modulus $3329$ has $3328=13 dot 256$, so the transform stops at 128 quadratic factors.
-2. *Irreducible prime cyclotomics (`Ring71` in `DRGWIBE1`, `DRGBLE1`, `pq_ptlc`, `RLWE-IPFE`):* When $m = 71$ is prime, $Phi_(71)(X) = 1 + X + X^2 + ... + X^(70)$ has degree $70$. Modulo DreggOS's prime $p_(61) = 2^(61) - 2^(54) + 1 = 2,287,828,610,704,211,969$, we have $p_(61) equiv 67 mod 71$, and the multiplicative order of $67$ modulo $71$ is the full $70$ ($67$ is a primitive root mod $71$). By elementary cyclotomic theory, $Phi_(71)(X)$ is therefore *completely irreducible* over $FF_(p_(61))$, making
+2. *Irreducible prime cyclotomics (`Ring71` in `SecGatedRelease`, `DRGBLE1`, `pq_ptlc`, `RLWE-IPFE`):* When $m = 71$ is prime, $Phi_(71)(X) = 1 + X + X^2 + ... + X^(70)$ has degree $70$. Modulo DreggOS's prime $p_(61) = 2^(61) - 2^(54) + 1 = 2,287,828,610,704,211,969$, we have $p_(61) equiv 67 mod 71$, and the multiplicative order of $67$ modulo $71$ is the full $70$ ($67$ is a primitive root mod $71$). By elementary cyclotomic theory, $Phi_(71)(X)$ is therefore *completely irreducible* over $FF_(p_(61))$, making
    $ "Ring"_(71) = ZZ_(p_(61))[X] slash (Phi_(71)(X)) tilde.equiv FF_(p_(61)^(70)) $
    a *finite field*. Every nonzero element has an inverse. For the roommate argument of Chapter 9, one first needs a nonzero coordinate in the difference of the gadget decompositions of two distinct tags. Exact reconstruction proves this by contradiction. If every coordinate agreed, multiplying by the gadget would recover equal tags. The field property then supplies an inverse for the chosen nonzero coordinate.
 
@@ -77,15 +77,15 @@ Thus $bold(G)^(-1)(bold(u))$ converts any large uniform ring vector $bold(u)$ in
 
 == Threshold LWE decryption, smudging, and well-formedness <appC-threshold-lwe>
 
-Suppose a $(t, N)$ threshold committee (as in `DRGWIBE1`, Chapter 9) shares an LWE master secret $bold(s) in R_q^k$ via linear shares $bold(s)_i$ satisfying $sum_(i in S) lambda_i bold(s)_i = bold(s)$, and decrypts ciphertexts $(bold(u), v)$ where $bold(u) in R_q^k$ and $v approx bold(u)^top bold(s) + "Encode"(mu)$.
+Suppose a $(t, N)$ threshold committee shares an LWE master secret $bold(s) in R_q^k$ via linear shares $bold(s)_i$ satisfying $sum_(i in S) lambda_i bold(s)_i = bold(s)$, and decrypts ciphertexts $(bold(u), v)$ where $bold(u) in R_q^k$ and $v approx bold(u)^top bold(s) + "Encode"(mu)$.
 
 A naive implementation has each committee member compute and return its exact partial inner product $d_i = bold(u)^top bold(s)_i mod q$. In this simplified field model an observer with $k$ linearly independent public vectors $bold(u)_1, ..., bold(u)_k$ obtains the noise-free linear equations
 $ bold(U) bold(s)_i = bold(d)_i mod q, $
 and solves for member $i$'s share by Gaussian elimination. The example assumes access to exact answers on a full-rank set of inputs.
 
-Two checks address different parts of the problem in the threshold protocol of Chapter 9.
+Two checks address different parts of the problem in a threshold protocol that answers with partial decryptions. The committees of Chapter 9 do not: `SecGatedRelease` releases one key per condition, and a gate slot releases committed seeds.
 1. *Noise smudging.* The seat adds fresh noise to a partial decryption of a particular ciphertext. For a uniform integer mask on $[-B,B]$, translating by $d$ changes the distribution by total variation $min(1,abs(d)/(2B+1))$, obtained by counting the nonoverlapping end of the interval. A small one-sample distance can accumulate under repeated observations. A query bound needs a separate analysis of the whole transcript.
-2. *Ciphertext well-formedness.* The size of the error being hidden must itself be bounded. A proof of short ciphertext formation constrains that error before the committee releases shares. For correctness the combined error, including the masks and interpolation factors, must fit inside the decoding interval. In `WitnessKemAndPolicyRabe.lean`, `shipped_wibe1_ring71_noise_lt_p61_div_32` checks the four-bit decoding budget for $(2,2)$, $(2,3)$, $(3,5)$ and $(5,8)$ committees.
+2. *Ciphertext well-formedness.* The size of the error being hidden must itself be bounded. A proof of short ciphertext formation constrains that error before the committee releases shares. For correctness the combined error, including the masks and interpolation factors, must fit inside the decoding interval.
 
 #example-box([Two-query key recovery against noise-free threshold LWE over $ZZ_(97)$])[
   Suppose a threshold seat holds a secret 2-element share $bold(s) = [13, 29]^top mod 97$ and answers decryption queries $d = bold(u)^top bold(s) mod 97$ without smudging noise. An attacker sends two Sybil queries $bold(u)_1 = [1, 2]^top$ and $bold(u)_2 = [3, 5]^top$:
@@ -93,7 +93,7 @@ Two checks address different parts of the problem in the threshold protocol of C
   - Query 2 returns $d_2 = 3(13) + 5(29) = 184 equiv 87 mod 97$.
   Forming the $2 times 2$ matrix $bold(U) = mat(1, 2; 3, 5)$ with determinant $1(5) - 2(3) = -1 equiv 96 mod 97$ (inverse `96`), the attacker inverts $bold(U)$ directly:
   $ s_0 = (-1)(5 dot 71 - 2 dot 87) = -181 equiv 13, quad s_1 = (-1)(-3 dot 71 + 1 dot 87) = 126 equiv 29 mod 97, $
-  recovering the seat's complete secret key in two queries! Adding fresh per-query smudging noise $e_"smudge"$ destroys exact linear inversion while staying small enough relative to $p_(61) approx 2^(61)$ for clean 4-bit nibble decoding in `DRGWIBE1`.
+  recovering the seat's complete secret key in two queries! Adding fresh per-query smudging noise $e_"smudge"$ destroys exact linear inversion while staying small enough relative to $p_(61) approx 2^(61)$ for clean decoding. It does not by itself hide the secret: reconstruction multiplies the noise by an integer Lagrange weight $lambda_i$, and the secret-dependent term survives modulo that weight however wide the noise is. An earlier scheme here was withdrawn for this reason.
 ]
 
 == Laconic encryption, Registration-Based Encryption, and ternary Cuckoo trees <appC-rbe-ble>
@@ -234,7 +234,7 @@ Look closely at the denominator: Lagrange interpolation requires every pairwise 
   (108pt, 130pt, 1fr),
   [*Construction*], [*Arithmetic*], [*Question for the reader*],
   [ML-KEM and ML-DSA], [Power-of-two cyclotomic rings], [How far does the NTT split for the chosen modulus? See Chapters 2 and 11.],
-  [`DRGWIBE1`], [Smudged partial decryptions], [Does the residual stay inside the decoding interval for this committee? See Chapter 9.],
+  [`SecGatedRelease`], [Shamir shares over $FF_(p_(61))$], [Does an accepted condition key decrypt every honest ciphertext? See Chapter 9.],
   [`DRGBLE1`], [Ternary gadget tree], [Which digit and remainder bounds does an extracted collision satisfy? See Chapter 9.],
   [Lattice PTLC], [Signed response differences], [How much room does a pre-signature leave for the next witness? See Chapter 10.],
   [Galois-ring sharing], [31 nonzero residue classes], [Is every interpolation denominator a unit? See Chapter 8.],

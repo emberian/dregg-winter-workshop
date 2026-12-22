@@ -85,10 +85,8 @@ use dsig_dark_coord::cuckoo_module_ble::{
     BleDirectoryRoot, BleError, CuckooBleCiphertext, CuckooBleContext, DaEscrowReceipt,
     DaIntermediatedBleEscrow, OnChainBleAnchor,
 };
-use dsig_dark_coord::sec_gated_release::{
-    encrypt_witness_kem_os, GateCondition, GateReleaseError, WitnessKemCiphertext,
-    WitnessKemMasterPk, WitnessKemParams,
-};
+use dsig_dark_coord::gate_slot::{GateSlot, Tag};
+use dsig_dark_coord::sec_gated_release::{GateCondition, GateReleaseError};
 use dsig_field::keccak::{
     cmp_digest50, digest50_to_words, hash_leaf, hash_node, round, turboshake256, State,
     DIGEST_BYTES, RC12,
@@ -171,9 +169,9 @@ const SCOPED_PUBLIC_READER_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-READER/v1";
 const WEB_ATTESTED_KEY_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-KEY/v1";
 const WEB_ATTESTED_AEAD_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-AEAD/v1";
 const CONTROLLER_TAG: &[u8] = b"DRGNAME/CONTROLLER/v1";
-const WIBE_GATE_CONDITION_TAG: &[u8] = b"DRGNAME/WIBE-GATE-CONDITION/v1";
-const WIBE_GATE_KEY_TAG: &[u8] = b"DRGNAME/WIBE-GATE-KEY/v2";
-const WIBE_GATE_AEAD_TAG: &[u8] = b"DRGNAME/WIBE-GATE-AEAD/v2";
+const GATE_CONDITION_TAG: &[u8] = b"DRGNAME/WIBE-GATE-CONDITION/v1";
+const GATE_KEY_TAG: &[u8] = b"DRGNAME/WIBE-GATE-KEY/v2";
+const GATE_AEAD_TAG: &[u8] = b"DRGNAME/WIBE-GATE-AEAD/v2";
 const UPDATE_ACTION_TAG: &[u8] = b"dreggference.naming.update.v1";
 
 /// Fixed nonce length (`24 B`, 192-bit OS entropy) for `AEAD_{K_enc(name)}`.
@@ -233,7 +231,7 @@ pub enum NamingError {
     InvalidScopeMode(&'static str),
     WebAttestationFailed(String),
     DeliveryFallbackUnavailable(&'static str),
-    WibeSealFailed(GateReleaseError),
+    GateSealFailed(GateReleaseError),
     BleEscrowFailed(BleError),
     GapTree(GapNftError),
     ForcedInclusionOverdue {
@@ -1931,8 +1929,8 @@ pub fn validate_web_domain(domain: &str) -> Result<(), NamingError> {
 }
 
 /// Returns `true` if `domain` is a recognized WebPKI / GitHub Pages / GitHub Gist / Bluesky origin
-/// eligible for pre-onboarding `DRGWIBE1` fallback on EpochPIR miss.
-pub fn is_web_wibe_miss_domain(domain: &str) -> bool {
+/// eligible for a pre-onboarding escrow on EpochPIR miss.
+pub fn is_web_miss_domain(domain: &str) -> bool {
     validate_web_domain(domain).is_ok()
         && (domain.ends_with(".github.io")
             || domain == "gist.githubusercontent.com"
@@ -2238,21 +2236,21 @@ impl SlotRecordMerkleTree {
 }
 
 /// A graduated gate's directory key and record key. Both come from the gate's condition, which a
-/// payer to the gate states, and not from `gate_id`, which is public: it heads every `DRGWIBE1`
-/// ciphertext and every seat's partial share. Who may find and read the record is whoever knows
+/// payer to the gate states, and not from `gate_id`, which is public: the seats sign it
+/// in every slot assignment and every release. Who may find and read the record is whoever knows
 /// the condition, as a global handle's record is readable by whoever knows the handle.
-struct WibeGateKeys {
+struct GateRecordKeys {
     name_key: Digest50,
     aead_key: Zeroizing<[u8; 32]>,
 }
 
-impl WibeGateKeys {
+impl GateRecordKeys {
     fn of(condition: &GateCondition) -> Self {
-        let secret = wibe_gate_condition_digest(condition);
+        let secret = gate_condition_digest(condition);
         let mut aead_key = Zeroizing::new([0u8; 32]);
-        tshake_into(&[WIBE_GATE_AEAD_TAG, &secret[..]], &mut aead_key[..]);
+        tshake_into(&[GATE_AEAD_TAG, &secret[..]], &mut aead_key[..]);
         Self {
-            name_key: clamp_digest50_open_domain(tshake50(&[WIBE_GATE_KEY_TAG, &secret[..]])),
+            name_key: clamp_digest50_open_domain(tshake50(&[GATE_KEY_TAG, &secret[..]])),
             aead_key,
         }
     }
@@ -2261,7 +2259,7 @@ impl WibeGateKeys {
 /// Every field `GateCondition::gate_id` absorbs, normalized as it normalizes them, each length
 /// prefixed, so two conditions with one `gate_id` have one record. The match names every field,
 /// so a field added to a condition does not compile until it is keyed here too.
-fn wibe_gate_condition_digest(condition: &GateCondition) -> Zeroizing<[u8; 64]> {
+fn gate_condition_digest(condition: &GateCondition) -> Zeroizing<[u8; 64]> {
     fn put(pre: &mut Vec<u8>, bytes: &[u8]) {
         pre.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         pre.extend_from_slice(bytes);
@@ -2277,7 +2275,7 @@ fn wibe_gate_condition_digest(condition: &GateCondition) -> Zeroizing<[u8; 64]> 
         }
     }
     let mut pre = Zeroizing::new(Vec::new());
-    put(&mut pre, WIBE_GATE_CONDITION_TAG);
+    put(&mut pre, GATE_CONDITION_TAG);
     put(&mut pre, &[condition.kind_tag()]);
     match condition {
         GateCondition::TheoremVerified { env_root, goal_expr_hash, required_vk_or_cert_anchor } => {
@@ -2824,11 +2822,11 @@ impl ObliviousDirectory {
 
     /// Sequence for the next verified graduation of this gate. Replaying a
     /// durable ordered graduation log must assign the same sequence as ingress.
-    pub fn next_wibe_record_seq(&self, condition: &GateCondition) -> Result<u64, NamingError> {
-        self.next_wibe_record_seq_at(&WibeGateKeys::of(condition).name_key)
+    pub fn next_gate_record_seq(&self, condition: &GateCondition) -> Result<u64, NamingError> {
+        self.next_gate_record_seq_at(&GateRecordKeys::of(condition).name_key)
     }
 
-    fn next_wibe_record_seq_at(&self, name_key: &Digest50) -> Result<u64, NamingError> {
+    fn next_gate_record_seq_at(&self, name_key: &Digest50) -> Result<u64, NamingError> {
         let Some(slot) = self.slot_by_name_key.get(name_key) else {
             return Ok(0);
         };
@@ -2842,10 +2840,10 @@ impl ObliviousDirectory {
 
     /// A fresh nullifier is a new event, even for the same owner. Require
     /// exactly one sequence step. Keep or extend the previous lease.
-    /// Register a cryptographically verified `DRGWIBE1` escrow graduation directly inside this
+    /// Register a cryptographically verified escrow graduation directly inside this
     /// [`ObliviousDirectory`] (`SortedGapTree` + `SlotRecordMerkleTree` + single-use escrow
     /// nullifier guard), replacing standalone unverified graduation maps (`AUDIT_W5_10 #4`).
-    pub fn register_wibe_graduated(
+    pub fn register_gate_graduated(
         &mut self,
         condition: &GateCondition,
         owner_auth_root: [u8; 32],
@@ -2853,13 +2851,13 @@ impl ObliviousDirectory {
         escrow_nullifier: [u8; 32],
     ) -> Result<(u64, DirectoryRoot), NamingError> {
         let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
-        self.replay_wibe_graduated(condition, owner_auth_root, record, escrow_nullifier, nonce)
+        self.replay_gate_graduated(condition, owner_auth_root, record, escrow_nullifier, nonce)
     }
 
     /// Replay a previously verified graduation from the trusted ordered log.
     /// Preserve the original nonce and exact record, including SURB bytes.
-    /// New events must use [`Self::register_wibe_graduated`] for fresh entropy.
-    pub fn replay_wibe_graduated(
+    /// New events must use [`Self::register_gate_graduated`] for fresh entropy.
+    pub fn replay_gate_graduated(
         &mut self,
         condition: &GateCondition,
         owner_auth_root: [u8; 32],
@@ -2875,8 +2873,8 @@ impl ObliviousDirectory {
         if escrow_nullifier == [0u8; 32] || self.spent_fee_nullifiers.contains(&escrow_nullifier) {
             return Err(NamingError::FeeNullifierAlreadySpent);
         }
-        let WibeGateKeys { name_key, aead_key } = WibeGateKeys::of(condition);
-        let expected = self.next_wibe_record_seq_at(&name_key)?;
+        let GateRecordKeys { name_key, aead_key } = GateRecordKeys::of(condition);
+        let expected = self.next_gate_record_seq_at(&name_key)?;
         if record.record_seq != expected {
             return Err(NamingError::ExpectedRecordSeqMismatch { expected, got: record.record_seq });
         }
@@ -2936,11 +2934,11 @@ impl ObliviousDirectory {
     }
 
     /// Look up and authenticate the identity graduated from the gate of `condition`.
-    pub fn lookup_wibe_graduated(
+    pub fn lookup_gate_graduated(
         &self,
         condition: &GateCondition,
     ) -> Option<(u64, [u8; 32], NamingRecord)> {
-        let WibeGateKeys { name_key, aead_key } = WibeGateKeys::of(condition);
+        let GateRecordKeys { name_key, aead_key } = GateRecordKeys::of(condition);
         let &slot_idx = self.slot_by_name_key.get(&name_key)?;
         let entry = self.entries_by_slot.get(&slot_idx)?;
         let rec = entry
@@ -4276,14 +4274,16 @@ impl PetnameBook {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 7. Unified Address Resolver (`PetnameBook -> EpochPIR -> DRGDISC2 / DRGWIBE1 / hiding DRGBLE1`)
+// 7. Unified Address Resolver (`PetnameBook -> EpochPIR -> DRGDISC2 / gate slot / hiding DRGBLE1`)
 // ------------------------------------------------------------------------------------------------
 
-/// Configuration for pre-onboarding `DRGWIBE1` fallback when a WebPKI / GitHub / Bluesky domain
-/// (`NamingScopeMode::WebAttested`) is not yet registered in [`ObliviousDirectory`].
-pub struct WibeWebMissContext<'a> {
-    pub params: &'a WitnessKemParams,
-    pub mpk: &'a WitnessKemMasterPk,
+/// Where a payment to a WebPKI / GitHub / Bluesky domain (`NamingScopeMode::WebAttested`) that is not
+/// yet registered in [`ObliviousDirectory`] is escrowed: a committee slot assigned to the domain's
+/// gate ([`dsig_dark_coord::gate_slot`]). The seats release it to the one-time keys the domain
+/// states, so the note does not become public when it is claimed.
+pub struct WebMissSlot<'a> {
+    /// The slot, which every seat has assigned to the gate the fields below describe.
+    pub slot: &'a GateSlot,
     /// The `pqtlsn` notary seats the claimant's receipt must verify under: SHA3-256 of each
     /// seat's ML-DSA-87 key, in seat order.
     pub seat_pins: Vec<[u8; 32]>,
@@ -4318,15 +4318,15 @@ pub enum SealedAddressDelivery {
         envelope: NoteDiscoveryEnvelope,
         wire_bytes: Vec<u8>,
     },
-    /// **Web / GitHub / Bluesky Miss (`DRGWIBE1` with `Π_wf`):** Verified cryptographic gap
-    /// non-existence proof + `Phi71LnpLiteZk`-proved `DRGWIBE1` ciphertext gated on
-    /// `GateCondition::PqtlsnDnsOrigin` / `PqtlsnGithubHandle`!
-    WebMissDrgWibe1 {
+    /// **Web / GitHub / Bluesky Miss:** verified cryptographic gap non-existence proof + a
+    /// ciphertext sealed to the committee slot `tag`, assigned to `gate_condition`
+    /// ([`GateCondition::PqtlsnDnsOrigin`]).
+    WebMissGateSlot {
         domain: String,
         non_existence_proof: GapNonExistenceProof,
         gate_condition: GateCondition,
-        ciphertext: WitnessKemCiphertext,
-        wire_bytes: Vec<u8>,
+        tag: Tag,
+        ciphertext: Vec<u8>,
     },
     /// **Air-Gapped Fallback (hiding `Phi71LnpLiteZk` `DRGBLE1`):** Zero sender directory query;
     /// `96 B` [`OnChainBleAnchor`] + hiding 3-path `LNP-Lite` [`DaEscrowReceipt`]!
@@ -4352,7 +4352,7 @@ pub struct OnlinePirResolution<'a> {
 /// Unified DreggOS address resolver connecting:
 /// `PetnameBook` (confusable refusal + monotonic pin advancement)
 /// → 2-phase `BsgsSubringEngine` `EpochPIR`
-/// → `DRGDISC2` on Hit (`2,126 B`) / `DRGWIBE1` (`Π_wf`) on Web/GitHub/Bluesky Miss /
+/// → `DRGDISC2` on Hit (`2,126 B`) / a committee slot on Web/GitHub/Bluesky Miss /
 ///   hiding-`Phi71LnpLiteZk` `DRGBLE1` when air-gapped!
 pub struct UnifiedAddressResolver;
 
@@ -4365,7 +4365,7 @@ impl UnifiedAddressResolver {
         mode: &NamingScopeMode,
         note_plaintext: &[u8],
         online: Option<OnlinePirResolution<'_>>,
-        wibe_web_fallback: Option<WibeWebMissContext<'_>>,
+        web_miss: Option<WebMissSlot<'_>>,
         ble_airgap_fallback: Option<BleAirGapContext<'_>>,
     ) -> Result<SealedAddressDelivery, NamingError> {
         let Some(pir) = online else {
@@ -4427,28 +4427,27 @@ impl UnifiedAddressResolver {
             ObliviousLookupResult::NotFound(non_exist) => {
                 verify_non_existence_proof(&non_exist, pir.trusted_root)?;
                 if let NamingScopeMode::WebAttested { domain } = mode {
-                    if is_web_wibe_miss_domain(domain) {
-                        if let Some(wibe) = wibe_web_fallback {
+                    if is_web_miss_domain(domain) {
+                        if let Some(miss) = web_miss {
                             let gate_condition = GateCondition::PqtlsnDnsOrigin {
                                 domain_lc: domain.clone(),
-                                well_known_path: wibe.well_known_path.clone(),
-                                seat_pins: wibe.seat_pins.clone(),
-                                trust_anchors: wibe.trust_anchors.clone(),
+                                well_known_path: miss.well_known_path.clone(),
+                                seat_pins: miss.seat_pins.clone(),
+                                trust_anchors: miss.trust_anchors.clone(),
                             };
-                            let ciphertext = encrypt_witness_kem_os(
-                                wibe.params,
-                                wibe.mpk,
-                                &gate_condition,
-                                note_plaintext,
-                            )
-                            .map_err(NamingError::WibeSealFailed)?;
-                            let wire_bytes = ciphertext.encode();
-                            return Ok(SealedAddressDelivery::WebMissDrgWibe1 {
+                            if *miss.slot.gate_id() != gate_condition.gate_id() {
+                                return Err(NamingError::DeliveryFallbackUnavailable(
+                                    "the slot is assigned to another gate",
+                                ));
+                            }
+                            let ciphertext =
+                                miss.slot.seal(note_plaintext).map_err(NamingError::GateSealFailed)?;
+                            return Ok(SealedAddressDelivery::WebMissGateSlot {
                                 domain: domain.clone(),
                                 non_existence_proof: non_exist,
                                 gate_condition,
+                                tag: miss.slot.tag(),
                                 ciphertext,
-                                wire_bytes,
                             });
                         }
                     }
@@ -4525,7 +4524,7 @@ mod tests {
     }
 
     #[test]
-    fn naming_wibe_sequence_lease_and_replay() {
+    fn naming_gate_sequence_lease_and_replay() {
         let scope = [12; 32];
         let gate = GateCondition::DkimEmail {
             email_lc: "bob@example.org".into(),
@@ -4537,9 +4536,9 @@ mod tests {
         let mut dir = ObliviousDirectory::new(scope, 8, 16).unwrap();
         let mut replay = dir.clone();
         let initial = dir.directory_root();
-        assert_eq!(dir.next_wibe_record_seq(&gate), Ok(0));
+        assert_eq!(dir.next_gate_record_seq(&gate), Ok(0));
         assert_eq!(
-            dir.register_wibe_graduated(&gate, owner, &record, [1; 32]),
+            dir.register_gate_graduated(&gate, owner, &record, [1; 32]),
             Err(NamingError::ExpectedRecordSeqMismatch {
                 expected: 0,
                 got: 1
@@ -4548,31 +4547,31 @@ mod tests {
         assert_eq!(dir.directory_root(), initial);
         record.record_seq = 0;
         let (slot, root) = dir
-            .register_wibe_graduated(&gate, owner, &record, [1; 32])
+            .register_gate_graduated(&gate, owner, &record, [1; 32])
             .unwrap();
         let nonce = dir.entry_at_slot(slot).unwrap().sealed_record.nonce;
         assert_eq!(
             replay
-                .replay_wibe_graduated(&gate, owner, &record, [1; 32], nonce)
+                .replay_gate_graduated(&gate, owner, &record, [1; 32], nonce)
                 .unwrap(),
             (slot, root)
         );
-        assert_eq!(dir.next_wibe_record_seq(&gate), Ok(1));
+        assert_eq!(dir.next_gate_record_seq(&gate), Ok(1));
         assert_eq!(
-            dir.register_wibe_graduated(&gate, owner, &record, [1; 32]),
+            dir.register_gate_graduated(&gate, owner, &record, [1; 32]),
             Err(NamingError::FeeNullifierAlreadySpent)
         );
         for got in [0, 2, u64::MAX] {
             record.record_seq = got;
             assert_eq!(
-                dir.register_wibe_graduated(&gate, owner, &record, [2; 32]),
+                dir.register_gate_graduated(&gate, owner, &record, [2; 32]),
                 Err(NamingError::ExpectedRecordSeqMismatch { expected: 1, got })
             );
         }
         record.record_seq = 1;
         record.lease_era = 99;
         assert_eq!(
-            dir.register_wibe_graduated(&gate, owner, &record, [2; 32]),
+            dir.register_gate_graduated(&gate, owner, &record, [2; 32]),
             Err(NamingError::LeaseEraRegression {
                 previous: 100,
                 got: 99
@@ -4584,31 +4583,30 @@ mod tests {
             record.lease_era = 99 + seq;
             let nf = [seq as u8 + 1; 32];
             let (same, updated) = dir
-                .register_wibe_graduated(&gate, owner, &record, nf)
+                .register_gate_graduated(&gate, owner, &record, nf)
                 .unwrap();
             assert_eq!(slot, same);
             let nonce = dir.entry_at_slot(same).unwrap().sealed_record.nonce;
             assert_eq!(
                 replay
-                    .replay_wibe_graduated(&gate, owner, &record, nf, nonce)
+                    .replay_gate_graduated(&gate, owner, &record, nf, nonce)
                     .unwrap(),
                 (slot, updated)
             );
             assert_eq!(
-                replay.lookup_wibe_graduated(&gate),
+                replay.lookup_gate_graduated(&gate),
                 Some((slot, owner, record.clone()))
             );
         }
         assert_eq!(dir.registered_count(), 1);
         dir.entries_by_slot.get_mut(&slot).unwrap().record_seq = u64::MAX;
         assert_eq!(
-            dir.next_wibe_record_seq(&gate),
+            dir.next_gate_record_seq(&gate),
             Err(NamingError::RecordSeqOverflow)
         );
     }
 
-    /// `gate_id` is public: it heads every `DRGWIBE1` ciphertext and every seat's partial share,
-    /// and a daemon's sync feed lists it with each escrow. From it alone an observer must find
+    /// `gate_id` is public: the seats sign it in every slot assignment and every release. From it alone an observer must find
     /// neither the graduated record's directory slot nor its contents.
     #[test]
     fn a_graduated_gate_is_not_read_from_its_public_gate_id() {
@@ -4624,10 +4622,10 @@ mod tests {
         record.owner_cap_commit = guardian;
         let mut dir = ObliviousDirectory::new(scope, 8, 16).unwrap();
         let (slot, _) = dir
-            .register_wibe_graduated(&condition, owner, &record, [5; 32])
+            .register_gate_graduated(&condition, owner, &record, [5; 32])
             .unwrap();
         assert_eq!(
-            dir.lookup_wibe_graduated(&condition),
+            dir.lookup_gate_graduated(&condition),
             Some((slot, owner, record.clone()))
         );
 
@@ -5480,10 +5478,9 @@ mod tests {
             CuckooBleContext, CuckooBleCurator, DaIntermediatedBleEscrow,
             decrypt_local as ble_decrypt_local, keygen_with_seed as ble_keygen,
         };
-        use dsig_dark_coord::sec_gated_release::{
-            SecAccessPolicy, SecGatedProfile, WitnessKemParams, wibe_dkg_deal_seat_with_rng,
-            wibe_dkg_derive_master_pk,
-        };
+        use dsig_dark_coord::gate_slot::{GateSeat, Kind, Master, Slot};
+        use dsig_dark_coord::pq_adaptor_sig::{PqAdaptorParams, PqSecretKey};
+        use dsig_dark_coord::sec_gated_release::SecGatedProfile;
 
         let scope = tshake32(&[b"TEST/4MODE-UNIFIED/v1"]);
         let mut dir = ObliviousDirectory::new(scope, 8, 50).expect("dir");
@@ -5670,65 +5667,90 @@ mod tests {
             other => panic!("expected DirectoryHitDrgDisc2, got {other:?}"),
         }
 
-        // === UNIFIED ADDRESS RESOLVER PATH 2: Web/GitHub/Bluesky MISS -> `DRGWIBE1` (with `Π_wf`) ===
-        let wibe_params = WitnessKemParams::setup(
-            SecGatedProfile::CompactEveryday,
-            SecAccessPolicy::ExactThreshold {
-                threshold: 2,
-                num_seats: 3,
-            },
-            [0x71; 32],
-        )
-        .expect("WIBE params");
-        let mut dkg_rng = XofRng::from_seed([0x72; 32]);
-        let mut broadcasts = Vec::with_capacity(3);
-        for seat in 0..3 {
-            let (bcast, _pkgs) =
-                wibe_dkg_deal_seat_with_rng(&wibe_params, seat, &mut dkg_rng).unwrap();
-            broadcasts.push(bcast);
-        }
-        let wibe_mpk = wibe_dkg_derive_master_pk(&wibe_params, &broadcasts).unwrap();
+        // === UNIFIED ADDRESS RESOLVER PATH 2: Web/GitHub/Bluesky MISS -> a committee slot ===
+        let tag = |lane| {
+            Tag::new(Kind::Notarized, Slot { chain_id: 1, epoch: 0, round: lane, outcome: 0 })
+        };
+        let mut seat_rng = XofRng::from_seed([0x72; 32]);
+        let tier = SecGatedProfile::CompactEveryday.security_tier();
+        let seats: Vec<GateSeat> = (0..3)
+            .map(|i| {
+                let keys =
+                    PqSecretKey::keygen_with_rng(PqAdaptorParams::new(tier), &mut seat_rng).unwrap();
+                GateSeat::new(i, 3, Master::generate().unwrap(), &[tag(0), tag(1)], keys).unwrap()
+            })
+            .collect();
+        let gate_of = |domain: &str| GateCondition::PqtlsnDnsOrigin {
+            domain_lc: domain.into(),
+            well_known_path: "/.well-known/dregg-gate.json".into(),
+            seat_pins: web_pins.clone(),
+            trust_anchors: vec![web_root.clone()],
+        };
+        let mut slot_for = |lane, domain: &str| {
+            let gate = gate_of(domain);
+            let assigned = seats
+                .iter()
+                .map(|s| {
+                    let assignment = s.assign(tag(lane), &gate, &mut seat_rng).unwrap();
+                    (s.record(), s.publish(tag(lane)).unwrap(), assignment)
+                })
+                .collect();
+            GateSlot::new(&gate, tag(lane), 2, assigned).unwrap()
+        };
+        let newcomers = slot_for(0, "newcomer.github.io");
+        let someone_elses = slot_for(1, "mallory.github.io");
         let unregistered_gh = NamingScopeMode::WebAttested {
             domain: "newcomer.github.io".into(),
         };
-        let delivery_wibe = UnifiedAddressResolver::resolve_and_seal(
-            &mut book,
-            &unregistered_gh,
-            b"pre-onboarding-github-drop",
-            Some(OnlinePirResolution {
-                client: &mut client,
-                mirror: &mirror,
-                prestaged_gap: &pre_gap,
-                prestaged_record: &pre_rec,
-                trusted_root: &trusted_root,
-                scoped_public_reader: None,
-            }),
-            Some(WibeWebMissContext {
-                params: &wibe_params,
-                mpk: &wibe_mpk,
-                seat_pins: web_pins.clone(),
-                trust_anchors: vec![web_root.clone()],
-                well_known_path: "/.well-known/dregg-gate.json".into(),
-            }),
-            None,
-        )
-        .expect("UnifiedAddressResolver Web Miss -> DRGWIBE1");
-        match delivery_wibe {
-            SealedAddressDelivery::WebMissDrgWibe1 {
+        let mut send_to = |slot: &GateSlot| {
+            UnifiedAddressResolver::resolve_and_seal(
+                &mut book,
+                &unregistered_gh,
+                b"pre-onboarding-github-drop",
+                Some(OnlinePirResolution {
+                    client: &mut client,
+                    mirror: &mirror,
+                    prestaged_gap: &pre_gap,
+                    prestaged_record: &pre_rec,
+                    trusted_root: &trusted_root,
+                    scoped_public_reader: None,
+                }),
+                Some(WebMissSlot {
+                    slot,
+                    seat_pins: web_pins.clone(),
+                    trust_anchors: vec![web_root.clone()],
+                    well_known_path: "/.well-known/dregg-gate.json".into(),
+                }),
+                None,
+            )
+        };
+        // A slot whose releases go to another domain's claimant is not sealed to.
+        assert!(matches!(
+            send_to(&someone_elses),
+            Err(NamingError::DeliveryFallbackUnavailable(_))
+        ));
+        match send_to(&newcomers).expect("UnifiedAddressResolver Web Miss -> slot") {
+            SealedAddressDelivery::WebMissGateSlot {
                 domain,
                 non_existence_proof,
+                gate_condition,
+                tag: sealed_to,
                 ciphertext,
-                ..
             } => {
                 assert_eq!(domain, "newcomer.github.io");
                 verify_non_existence_proof(&non_existence_proof, &trusted_root)
                     .expect("valid gap non-existence proof");
-                assert!(
-                    !ciphertext.wf_proof_bytes.is_empty(),
-                    "C-02: DRGWIBE1 miss ciphertext MUST carry verifiable Π_wf!"
+                assert_eq!(gate_condition, gate_of("newcomer.github.io"));
+                assert_eq!(sealed_to, tag(0));
+                assert!(!ciphertext
+                    .windows(26)
+                    .any(|w| w == b"pre-onboarding-github-drop"));
+                assert_eq!(
+                    newcomers.open(&ciphertext, &[]),
+                    Err(GateReleaseError::InsufficientOrInvalidQuorum)
                 );
             }
-            other => panic!("expected WebMissDrgWibe1, got {other:?}"),
+            other => panic!("expected WebMissGateSlot, got {other:?}"),
         }
 
         // === UNIFIED ADDRESS RESOLVER PATH 3: Air-Gapped -> hiding `Phi71LnpLiteZk` `DRGBLE1` ===
@@ -5789,7 +5811,7 @@ mod tests {
         use dregg_authmesh::{
             link_message, AuthGrant, DelegationLink, MLDSA44_AUTH_CONTEXT,
         };
-        use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+        use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
         struct Key {
             pk: [u8; MLDSA44_PK_LEN],

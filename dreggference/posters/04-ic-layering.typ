@@ -99,7 +99,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-cyan, lead: [When `(t, N)` Cohorts Are Used:])[
-      Explicit vendor/jurisdiction diversity (`DRGWIBE1`, `pqtlsn`, `HFHSS`); stake backs *active share faults & liveness only*, never passive non-collusion claims.
+      Explicit vendor/jurisdiction diversity (`SecGatedRelease`, `pqtlsn`, `HFHSS`); stake backs *active share faults & liveness only*, never passive non-collusion claims.
     ]
   }
 )
@@ -122,7 +122,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [Threshold & Fast-Lane Duties:])[
-      `DRGWIBE1` blinded partial shares (`64 B` fault seed), `BeltLatch` / fast-Spine equivocation, and `Public Operatorless Agent` keeper leases.
+      Gate-slot releases checked against each seat's committed key (`64 B` fault seed), `BeltLatch` / fast-Spine equivocation, and `Public Operatorless Agent` keeper leases.
     ]
     v(7pt)
     box(
