@@ -35,7 +35,7 @@ fn run(command: &mut Command) -> Vec<u8> {
 }
 
 fn main() {
-    let lean = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean");
+    let lean = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for input in [
         "Dreggference/D12Room.lean",

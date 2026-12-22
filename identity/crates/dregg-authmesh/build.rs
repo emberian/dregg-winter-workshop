@@ -101,7 +101,7 @@ fn run(command: &mut Command) -> Vec<u8> {
 }
 
 fn main() {
-    let lean = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../panzk/lean");
+    let lean = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../../panzk/lean");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let module = "PanZk/Authmesh/Decision.lean";
     for input in [module, "lean-toolchain"] {

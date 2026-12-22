@@ -7,7 +7,7 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     lean_c_link::link(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"),
+        &Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
         "Dsig/Sheetpan/KeyWeightC.lean",
         &[
             ("sp_small", "uint64_t %(uint64_t)"),

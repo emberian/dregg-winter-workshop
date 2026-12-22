@@ -13,7 +13,7 @@ fn checked(command: &mut Command) {
 }
 
 fn main() {
-    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let project = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let src = project.join("activities");
     let support = project.join("dsig-v2/lean");
