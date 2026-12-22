@@ -210,12 +210,25 @@ const NAMESPACE: &str = "PanZk.ZkLean.VkRefinement.";
 /// The ZkLean ids of the constructors of a claim, from the `ZLNAMES` text of an interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkNames {
-    ids: [u64; CTORS.len()],
+    /// `None`: the interface does not have the constructor.
+    ids: [Option<u64>; CTORS.len()],
 }
 
 impl VkNames {
     /// Read `ZLNAMES` v1: the line `ZLNAMES 1`, the number of constants, then `<name> <id>` a line.
     pub fn parse(text: &str) -> Result<Self, VkError> {
+        Self::read(text, |_| true)
+    }
+
+    /// The same for an interface about circuits, which need not have a program's constructors.
+    pub fn parse_circuits(text: &str) -> Result<Self, VkError> {
+        Self::read(text, |c| {
+            use Ctor::*;
+            matches!(c, Zero | Succ | Inp | Out | Wit | WireLit | GateMul | GateAdd | Nil | Cons | CircuitMk)
+        })
+    }
+
+    fn read(text: &str, needed: impl Fn(Ctor) -> bool) -> Result<Self, VkError> {
         let mut lines = text.lines();
         if lines.next() != Some("ZLNAMES 1") {
             return Err(VkError::Names("header"));
@@ -232,10 +245,13 @@ impl VkNames {
         if by_name.len() != count {
             return Err(VkError::Names("count"));
         }
-        let mut ids = [0; CTORS.len()];
-        for (slot, (_, name, _)) in ids.iter_mut().zip(CTORS) {
+        let mut ids = [None; CTORS.len()];
+        for (slot, (ctor, name, _)) in ids.iter_mut().zip(CTORS) {
             let id = if name.starts_with("Nat.") { by_name.get(name) } else { by_name.get(format!("{NAMESPACE}{name}").as_str()) };
-            *slot = *id.ok_or(VkError::Names("a constructor is missing"))?;
+            if id.is_none() && needed(ctor) {
+                return Err(VkError::Names("a constructor is missing"));
+            }
+            *slot = id.copied();
         }
         Ok(Self { ids })
     }
@@ -247,7 +263,7 @@ impl VkNames {
         if !levels.is_empty() {
             return Err(VkError::Term("universe levels"));
         }
-        let k = self.ids.iter().position(|i| i == id).ok_or(VkError::Term("a constant that is no constructor of a claim"))?;
+        let k = self.ids.iter().position(|i| *i == Some(*id)).ok_or(VkError::Term("a constant that is no constructor of a claim"))?;
         let (ctor, _, arity) = CTORS[k];
         if args.len() != arity {
             return Err(VkError::Term("arity"));
@@ -263,8 +279,9 @@ impl VkNames {
         }
     }
 
-    fn nat(&self, mut t: &CodeTerm) -> Result<u64, VkError> {
-        let is = |t: &CodeTerm, c: Ctor| matches!(t, CodeTerm::Const(id, us) if *id == self.ids[c as usize] && us.is_empty());
+    /// A numeral.
+    pub fn nat(&self, mut t: &CodeTerm) -> Result<u64, VkError> {
+        let is = |t: &CodeTerm, c: Ctor| matches!(t, CodeTerm::Const(id, us) if Some(*id) == self.ids[c as usize] && us.is_empty());
         let mut n = 0;
         while let CodeTerm::App(f, a) = t {
             if !is(f, Ctor::Succ) {
@@ -333,7 +350,8 @@ impl VkNames {
         })
     }
 
-    fn circuit(&self, t: &CodeTerm) -> Result<CircuitDesc, VkError> {
+    /// A term `CircuitDesc.mk rows gates`.
+    pub fn circuit(&self, t: &CodeTerm) -> Result<CircuitDesc, VkError> {
         let (Ctor::CircuitMk, a) = self.ctor(t)? else { return Err(VkError::Term("a circuit")) };
         let (rows, mut rest, mut gates) = (self.nat(a[0])?, a[1], Vec::new());
         loop {
@@ -354,7 +372,8 @@ impl VkNames {
     }
 
     fn mk(&self, c: Ctor, args: impl IntoIterator<Item = CodeTerm>) -> CodeTerm {
-        args.into_iter().fold(CodeTerm::Const(self.ids[c as usize], vec![]), |f, a| CodeTerm::App(Box::new(f), Box::new(a)))
+        let id = self.ids[c as usize].expect("a constructor of the interface");
+        args.into_iter().fold(CodeTerm::Const(id, vec![]), |f, a| CodeTerm::App(Box::new(f), Box::new(a)))
     }
 
     /// The code `Claim.mk prog vk`. Numerals are unary, so a constant `n` makes a term `n` deep.
@@ -363,7 +382,7 @@ impl VkNames {
         self.mk(Ctor::ClaimMk, [prog, self.encode_circuit(vk)])
     }
 
-    fn encode_nat(&self, n: u64) -> CodeTerm {
+    pub fn encode_nat(&self, n: u64) -> CodeTerm {
         (0..n).fold(self.mk(Ctor::Zero, []), |t, _| self.mk(Ctor::Succ, [t]))
     }
 
@@ -394,7 +413,7 @@ impl VkNames {
         }
     }
 
-    fn encode_circuit(&self, vk: &CircuitDesc) -> CodeTerm {
+    pub fn encode_circuit(&self, vk: &CircuitDesc) -> CodeTerm {
         let wire = |w: Wire| match w {
             Wire::Inp => self.mk(Ctor::Inp, []),
             Wire::Out => self.mk(Ctor::Out, []),
@@ -948,8 +967,14 @@ pub struct CompiledVk {
 /// a proof under one program's key is refused under another's, even when the circuits are equal.
 /// Whether `vk` refines `prog` is what the claim's own proof says; nothing here checks it.
 pub fn compile_vk(prog: &CanonProg, vk: &CircuitDesc) -> Result<CompiledVk, VkError> {
+    compile_circuit(&prog.digest(), vk)
+}
+
+/// [`compile_vk`] for a circuit admitted for what has the digest `of`: a program, or a floor
+/// (`solana_squared::vault`).
+pub fn compile_circuit(of: &Digest50, vk: &CircuitDesc) -> Result<CompiledVk, VkError> {
     let slab = LoadedSlabCircuit::from_slbc_bytes(&slbc(vk)?).map_err(VkError::Slab)?;
-    let context = [CONTEXT, &prog.digest()[..], &vk.digest()[..]].concat();
+    let context = [CONTEXT, &of[..], &vk.digest()[..]].concat();
     Ok(CompiledVk { circuit: vk.clone(), lits: vk.named().lits, slab, context })
 }
 

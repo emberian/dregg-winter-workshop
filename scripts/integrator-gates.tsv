@@ -459,3 +459,4 @@ ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace by
 ssq-promote	panzk-zkvm	test:solana_squared_payword	-	one_action_settles	light	-	-
 ssq-promote	dsig-dark-coord	lib	-	pq_vdf	light	-	-
 ssq-promote	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	wallet_lifecycle	light	-	-
+ssq28-self-upgrade	panzk-zkvm	test:solana_squared_zolean_self_upgrade	-	a_ an_instance	heavy	-	--nocapture

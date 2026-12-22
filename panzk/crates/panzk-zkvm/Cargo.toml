@@ -26,6 +26,11 @@ required-features = ["full", "lean-native"]
 name = "sbpf-zk-bench"
 required-features = ["full"]
 
+# SolanaSquared on a local L1 (docs/SOLANA_SQUARED.md): the lifecycle, a treasury's self-upgrade, the court.
+[[bin]]
+name = "solana_squared"
+required-features = ["devnet"]
+
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
@@ -62,6 +67,18 @@ ed25519-dalek = { version = "2.2", optional = true }
 # The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+# L1 in this process (`solana_squared::devnet`), and a post-quantum wallet's device keys for its demonstration.
+litesvm = { version = "0.18.3", optional = true }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"], optional = true }
+solana-account = { version = "4.3.0", optional = true }
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519"], optional = true }
+solana-clock = { version = "~3.2.0", optional = true }
+solana-instruction = { version = "~3.5.0", optional = true }
+solana-keypair = { version = "3.1.2", optional = true }
+solana-message = { version = "4.2.4", features = ["wincode"], optional = true }
+solana-program-runtime = { version = "4.3.2", optional = true }
+solana-signer = { version = "3.0.1", optional = true }
+solana-transaction = { version = "4.1.5", features = ["wincode"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["custom"] }
@@ -94,7 +111,7 @@ solana-program-runtime = "4.3.2"
 solana-signer = "3.0.1"
 solana-transaction = { version = "4.1.5", features = ["wincode"] }
 # Enable deterministic fixed-seed ZK provers for integration tests only (never production builds).
-panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring"] }
+panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring", "devnet"] }
 
 [features]
 # Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
@@ -125,6 +142,21 @@ full = [
 ]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["full", "dep:qsag-cred"]
+# The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
+devnet = [
+    "full",
+    "dep:litesvm",
+    "dep:ml-dsa",
+    "dep:solana-account",
+    "dep:solana-address",
+    "dep:solana-clock",
+    "dep:solana-instruction",
+    "dep:solana-keypair",
+    "dep:solana-message",
+    "dep:solana-program-runtime",
+    "dep:solana-signer",
+    "dep:solana-transaction",
+]
 # Explicit Vulkan GPU acceleration (`dsig_slab::gpu`) for `BinPcs` / `PrefixBinPcs` /
 # `UniformPlan` (`ZKU1`) and `ZkSlab` sumchecks; proofs are bit-identical to the CPU prover.
 vulkan = ["dsig-slab/vulkan"]

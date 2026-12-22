@@ -59,8 +59,26 @@ pub enum VkAdmitError {
     Execution(VkError),
 }
 
+/// Check that `cert` is a hiding proof of the closed ZkLean theorem with the goal digest `goal_hash` in the environment
+/// under `env_root`, padded to its bucket when `padded`.
+pub(crate) fn check_certificate(
+    env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile,
+) -> Result<(), VkAdmitError> {
+    let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
+    if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
+        return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
+    }
+    if !matches!(cert.proof, ZoleanProof::Zk(_)) {
+        return Err(VkAdmitError::Certificate("not a hiding proof"));
+    }
+    if padded && cert.smooth_bucket.is_none() {
+        return Err(VkAdmitError::Certificate("not a padded proof"));
+    }
+    cert.verify_closed(env_root, goal_hash, profile, BinTarget::Qrom128).map_err(VkAdmitError::Proof)
+}
+
 /// The ZkLean id of `name` in a `ZLNAMES` text.
-fn id_of(names: &str, name: &str) -> Option<u64> {
+pub(crate) fn id_of(names: &str, name: &str) -> Option<u64> {
     names.lines().find_map(|l| l.rsplit_once(' ').filter(|(n, _)| *n == name)?.1.parse().ok())
 }
 
@@ -208,18 +226,7 @@ impl AdmittedVkRegistry {
     fn admit_claim(&mut self, claim: CodeTerm, cert: &[u8]) -> Result<&AdmittedVk, VkAdmitError> {
         let (prog, vk) = self.iface.names.decode_claim(&claim).map_err(VkAdmitError::Claim)?;
         let goal_hash = self.iface.goal_hash(&claim)?;
-        let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
-        if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
-            return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
-        }
-        if !matches!(cert.proof, ZoleanProof::Zk(_)) {
-            return Err(VkAdmitError::Certificate("not a hiding proof"));
-        }
-        if self.padded && cert.smooth_bucket.is_none() {
-            return Err(VkAdmitError::Certificate("not a padded proof"));
-        }
-        cert.verify_closed(self.iface.env_root(), &goal_hash, self.profile, BinTarget::Qrom128)
-            .map_err(VkAdmitError::Proof)?;
+        check_certificate(self.iface.env_root(), &goal_hash, cert, self.padded, self.profile)?;
         let (prog_digest, vk_digest) = (prog.digest(), vk.digest());
         if let Some(i) = self.admitted.iter().position(|a| a.prog_digest == prog_digest && a.vk_digest == vk_digest) {
             return Ok(&self.admitted[i]);

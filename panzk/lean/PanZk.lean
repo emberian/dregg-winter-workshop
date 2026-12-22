@@ -164,6 +164,7 @@ import PanZk.Zkvm.SemVmHiddenTiled
 import PanZk.Zkvm.SemVmHiddenSponge
 import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
+import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.SemVmHiddenTwist
@@ -254,6 +255,7 @@ import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.LeanProver
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.VkRefinement
+import PanZk.ZkLean.VaultFloor
 import PanZk.ZkLean.SemVmBook
 import PanZk.Authmesh.CapFoldSlabEmit
 import PanZk.Authmesh.Decision

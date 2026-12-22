@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! L1 in this process, for the `solana_squared` program: the vault program `dsig_solana_sbf.so` in LiteSVM, with a funded
+//! payer, a bonded operator and a committee of four of which one may be corrupt (quorum three).
+//!
+//! The program, its accounts and its compute limits are the ones a cluster has. Two things are not: the keys are fixed, and the
+//! Ed25519 precompile is a builtin here that costs one unit, since LiteSVM's own needs OpenSSL.
+
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
+use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
+use dsig_solana_wire::semvm::{machine, settle};
+use dsig_solana_wire::wire;
+use ed25519_dalek::{Signer as _, SigningKey};
+use litesvm::{LiteSVM, types::TransactionResult};
+use solana_account::Account as SvmAccount;
+use solana_address::Address as Pubkey;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_message::{VersionedMessage, v1};
+use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
+use solana_signer::Signer as _;
+use solana_transaction::versioned::VersionedTransaction;
+
+use super::batch::{Place, exit_tree};
+use super::evidence::{Address, Exit};
+use super::operator::{Certificate, signed_by};
+use super::step::Root;
+use super::{Deposit, Digest, NATIVE, solana_key};
+use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID as TOKEN;
+
+const PROGRAM: Pubkey = Pubkey::new_from_array([97; 32]);
+const ED25519: Pubkey = Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
+const SYSVAR_INSTRUCTIONS: Pubkey = Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111");
+/// The `$DREGG` mint, and token accounts: the vault's bond, the operator's, the finder's.
+const DREGG: Pubkey = Pubkey::new_from_array([0xD9; 32]);
+const BOND_ACCOUNT: Pubkey = Pubkey::new_from_array([0xB0; 32]);
+const OPERATOR_TOKENS: Pubkey = Pubkey::new_from_array([0xB1; 32]);
+const FINDER_TOKENS: Pubkey = Pubkey::new_from_array([0xB2; 32]);
+/// `$DREGG` there is, and what the operator bonds of it.
+const SUPPLY: u64 = 5_000;
+pub const BOND: u64 = 1_000;
+/// Slots the operator has to settle the next batch.
+pub const LEASE_SLOTS: u64 = 100;
+const UNBOND_SLOTS: u64 = 50;
+const WIND_SLOTS: u64 = 1_000;
+/// Bytes of a proof or a key in one transaction, and the units a call that checks may use.
+const CHUNK: usize = 3_600;
+const CRANK: u32 = 1_350_000;
+
+fn ed25519_precompile(d: &[u8]) -> Option<()> {
+    let n = *d.first()? as usize;
+    for i in 0..n {
+        let o = d.get(2 + 14 * i..16 + 14 * i)?;
+        let at = |k: usize| u16::from_le_bytes([o[2 * k], o[2 * k + 1]]) as usize;
+        if [1, 3, 6].iter().any(|&k| at(k) != 0xffff) {
+            return None;
+        }
+        let key: Address = d.get(at(2)..at(2) + 32)?.try_into().ok()?;
+        let signature: [u8; 64] = d.get(at(0)..at(0) + 64)?.try_into().ok()?;
+        signed_by(&key, d.get(at(4)..at(4) + at(5))?, &signature).then_some(())?;
+    }
+    Some(())
+}
+
+solana_program_runtime::declare_process_instruction!(Ed25519Precompile, 1, |invoke_context| {
+    let data = invoke_context.transaction_context.get_current_instruction_context()?.get_instruction_data().to_vec();
+    ed25519_precompile(&data).ok_or(solana_program_runtime::__private::InstructionError::Custom(2))
+});
+
+/// The precompile's instruction for signatures on messages.
+fn ed25519_ix(signed: &[(Address, [u8; 64], Vec<u8>)]) -> Instruction {
+    let mut data = vec![signed.len() as u8, 0];
+    let mut at = 2 + 14 * signed.len();
+    for (_, _, m) in signed {
+        for v in [at, 0xffff, at + 64, 0xffff, at + 96, m.len(), 0xffff] {
+            data.extend((v as u16).to_le_bytes());
+        }
+        at += 96 + m.len();
+    }
+    signed.iter().for_each(|(k, s, m)| data.extend([&s[..], k, m].concat()));
+    Instruction { program_id: ED25519, accounts: vec![], data }
+}
+
+fn rw(k: Pubkey) -> AccountMeta {
+    AccountMeta::new(k, false)
+}
+
+fn ro(k: Pubkey) -> AccountMeta {
+    AccountMeta::new_readonly(k, false)
+}
+
+/// The compute units a transaction used, or the program's error.
+fn units(r: TransactionResult) -> Result<u64, String> {
+    r.map(|m| m.compute_units_consumed).map_err(|e| format!("{:?}", e.err))
+}
+
+fn token_bytes(mint: &Pubkey, owner: &Pubkey, amount: u64) -> Vec<u8> {
+    let mut d = vec![0; 165];
+    d[..32].copy_from_slice(mint.as_ref());
+    d[32..64].copy_from_slice(owner.as_ref());
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1;
+    d
+}
+
+/// Why an operator is slashed.
+pub enum Slash {
+    /// Two promises under one sequence number, with the operator's signatures.
+    Equivocation([(Preconf, [u8; 64]); 2]),
+    /// It let its lease lapse.
+    Lease,
+}
+
+/// `$DREGG` in the mint's supply, the operator's bond, and the finder's account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dregg {
+    pub supply: u64,
+    pub bonded: u64,
+    pub finder: u64,
+}
+
+/// What checking a proof on L1 took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spent {
+    pub calls: usize,
+    pub units: u64,
+    pub most: u64,
+}
+
+impl Spent {
+    fn add(&mut self, units: u64) {
+        *self = Spent { calls: self.calls + 1, units: self.units + units, most: self.most.max(units) };
+    }
+}
+
+pub struct Devnet {
+    svm: LiteSVM,
+    payer: Keypair,
+    operator: Keypair,
+    vault: Pubkey,
+    committee: Vec<SigningKey>,
+    roster: Handoff,
+}
+
+impl Devnet {
+    /// The address the vault will have, which is the instance's identity.
+    pub fn vault_address() -> Address {
+        let authority = Keypair::new_from_array([41; 32]).pubkey();
+        Pubkey::find_program_address(&[l1::VAULT_SEED, authority.as_ref(), &[7; 32]], &PROGRAM).0.to_bytes()
+    }
+
+    /// The digest a vault knows a sealed key by, which its step ledger's name has in it.
+    pub fn key_digest(key: &[u64]) -> [u8; 32] {
+        H.keccak256(&sealed(key))
+    }
+
+    /// Open the vault of an instance in state `genesis` under the program `so`, its operator bonded. `execution` names the step
+    /// ledger whose batches L1 runs or whose proofs it checks; zero for a vault that takes its committee's word.
+    pub fn open(so: &[u8], genesis: &Digest, execution: [u8; 32]) -> Result<Self, String> {
+        let mut svm = LiteSVM::new();
+        svm.add_program(PROGRAM, so).map_err(|e| format!("the vault program: {e:?}"))?;
+        svm.add_builtin(ED25519, Ed25519Precompile::register);
+        let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));
+        for k in [&payer, &operator] {
+            units(svm.airdrop(&k.pubkey(), 100_000_000_000_000))?;
+        }
+        let vault = Pubkey::new_from_array(Self::vault_address());
+        let mut mint = vec![0; 82];
+        mint[36..44].copy_from_slice(&SUPPLY.to_le_bytes());
+        (mint[44], mint[45]) = (6, 1);
+        let tokens = [
+            (DREGG, mint),
+            (BOND_ACCOUNT, token_bytes(&DREGG, &vault, 0)),
+            (OPERATOR_TOKENS, token_bytes(&DREGG, &operator.pubkey(), SUPPLY)),
+            (FINDER_TOKENS, token_bytes(&DREGG, &Pubkey::new_from_array([0xFD; 32]), 0)),
+        ];
+        for (k, data) in tokens {
+            let account = SvmAccount { lamports: 10_000_000, data, owner: Pubkey::new_from_array(TOKEN), executable: false, rent_epoch: u64::MAX };
+            svm.set_account(k, account).map_err(|e| format!("{e:?}"))?;
+        }
+        let committee: Vec<SigningKey> = (100..104).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let members: Vec<Address> = committee.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let roster = Handoff {
+            instance: vault.to_bytes(),
+            epoch: 0,
+            prev_entry: [0; 32],
+            prev_closing_batch: [0; 32],
+            members_root: l1::members_root(&H, members.as_flattened()),
+            committee_size: 4,
+            fault_bound: 1,
+            quorum: two_thirds_rule(4, 1),
+        };
+        let mut l = Devnet { svm, payer, operator, vault, committee, roster };
+        // L1 can wind out a vault only when it can open its state, a step ledger's.
+        let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
+        let numbers = [LEASE_SLOTS, UNBOND_SLOTS, BOND, wind].map(u64::to_le_bytes).concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution].concat();
+        let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(BOND_ACCOUNT), ro(Pubkey::default())];
+        l.send(&[ix(accounts, data)], false, 400_000)?;
+        let data = [&[l1::BOND][..], &BOND.to_le_bytes()].concat();
+        let op = AccountMeta::new(l.operator.pubkey(), true);
+        let accounts = vec![op, rw(vault), rw(OPERATOR_TOKENS), rw(BOND_ACCOUNT), ro(Pubkey::new_from_array(TOKEN)), ro(l.conviction())];
+        l.send(&[ix(accounts, data)], true, 400_000)?;
+        Ok(l)
+    }
+
+    /// The roster a light client trusts.
+    pub fn roster(&self) -> &Handoff {
+        &self.roster
+    }
+
+    pub fn operator_key(&self) -> SigningKey {
+        SigningKey::from_bytes(self.operator.secret_bytes())
+    }
+
+    /// One transaction, paid by the payer, or by the operator: the units it used.
+    fn send(&mut self, instructions: &[Instruction], operator: bool, limit: u32) -> Result<u64, String> {
+        self.svm.expire_blockhash();
+        let by = if operator { &self.operator } else { &self.payer };
+        let tx = signed_tx(&self.svm, instructions, &[by], limit)?;
+        units(self.svm.send_transaction(tx))
+    }
+
+    fn vault_data(&self) -> Vec<u8> {
+        self.svm.get_account(&self.vault).expect("the vault").data
+    }
+
+    fn vault_u64(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.vault_data()[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    /// The commitment of the state the vault holds.
+    pub fn state(&self) -> Digest {
+        self.vault_data()[l1::V_STATE..l1::V_STATE + 50].try_into().expect("50 bytes")
+    }
+
+    /// The number of the next batch, and of the first deposit no batch has taken in.
+    pub fn seq(&self) -> u64 {
+        self.vault_u64(l1::V_SEQ)
+    }
+
+    pub fn inbox(&self) -> u64 {
+        self.vault_u64(l1::V_INBOX)
+    }
+
+    pub fn lamports(&self, k: &Address) -> u64 {
+        self.svm.get_balance(&Pubkey::new_from_array(*k)).unwrap_or(0)
+    }
+
+    pub fn airdrop(&mut self, k: &Address, n: u64) -> Result<(), String> {
+        units(self.svm.airdrop(&Pubkey::new_from_array(*k), n)).map(|_| ())
+    }
+
+    pub fn dregg(&self) -> Dregg {
+        let at = |k: &Pubkey, at: usize| {
+            u64::from_le_bytes(self.svm.get_account(k).expect("a token account").data[at..at + 8].try_into().expect("8 bytes"))
+        };
+        Dregg { supply: at(&DREGG, 36), bonded: at(&BOND_ACCOUNT, 64), finder: at(&FINDER_TOKENS, 64) }
+    }
+
+    pub fn warp(&mut self, slots: u64) {
+        let now = self.svm.get_sysvar::<solana_clock::Clock>().slot;
+        self.svm.warp_to_slot(now + slots);
+    }
+
+    fn conviction(&self) -> Pubkey {
+        Pubkey::find_program_address(&[l1::CONVICTED_SEED, self.vault.as_ref(), self.operator.pubkey().as_ref()], &PROGRAM).0
+    }
+
+    fn record(&self, seed: &[u8; 8], n: u64) -> Pubkey {
+        Pubkey::find_program_address(&[seed, self.vault.as_ref(), &n.to_le_bytes()], &PROGRAM).0
+    }
+
+    pub fn deposit(&mut self, amount: u64, to: &Address) -> Result<u64, String> {
+        let data = [&[l1::DEPOSIT][..], &amount.to_le_bytes(), &solana_key(to)].concat();
+        let record = self.record(l1::DEPOSIT_SEED, self.vault_u64(l1::V_DEPOSITS));
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(record), ro(Pubkey::default())];
+        self.send(&[ix(accounts, data)], false, 400_000)
+    }
+
+    /// The deposits recorded and not taken in, read from L1's accounts.
+    pub fn queue(&self) -> Vec<Deposit> {
+        (self.inbox()..self.vault_u64(l1::V_DEPOSITS))
+            .map(|i| {
+                let r = self.svm.get_account(&self.record(l1::DEPOSIT_SEED, i)).expect("a deposit's record").data;
+                let amount = u64::from_le_bytes(r[l1::D_AMOUNT..l1::D_TO].try_into().expect("8 bytes"));
+                Deposit { asset: NATIVE, amount, to: r[l1::D_TO..l1::D_CHAIN].try_into().expect("50 bytes") }
+            })
+            .collect()
+    }
+
+    pub fn place(&self) -> Place {
+        let inbox_chain = self.vault_data()[l1::V_INBOX_CHAIN..l1::V_INBOX_CHAIN + 32].try_into().expect("32 bytes");
+        Place { instance: self.vault.to_bytes(), epoch: self.roster.epoch, seq: self.seq(), inbox_chain }
+    }
+
+    /// The signatures of the members `who` on a header.
+    pub fn certificate(&self, h: &Header, who: &[usize]) -> Certificate {
+        let m = cert_message(&h.digest(&H));
+        Certificate {
+            members: self.committee.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+            signatures: who.iter().map(|&i| (i as u32, self.committee[i].sign(&m).to_bytes())).collect(),
+        }
+    }
+
+    /// Settle a batch, by the operator or by the payer. `check` is a check of the batch's proof, for a vault that names a step ledger.
+    pub fn settle(&mut self, h: &Header, cert: &Certificate, operator: bool, check: Option<Address>) -> Result<u64, String> {
+        let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
+        let data = [&[l1::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
+        let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
+        let batch = self.record(l1::BATCH_SEED, h.seq);
+        let mut accounts =
+            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
+        accounts.extend(check.map(|k| ro(Pubkey::new_from_array(k))));
+        let m = cert_message(&h.digest(&H));
+        let sigs = cert.signatures.iter().map(|(i, s)| (cert.members[*i as usize], *s, m.to_vec())).collect::<Vec<_>>();
+        self.send(&[ed25519_ix(&sigs), ix(accounts, data)], operator, 400_000)
+    }
+
+    /// Pay exit `i` of a settled batch to its recipient.
+    pub fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<u64, String> {
+        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
+        let path = exit_tree(&at, exits).1[i];
+        let data =
+            [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &exits[i].amount.to_le_bytes(), path.as_flattened()].concat();
+        let accounts = vec![rw(self.vault), rw(self.record(l1::BATCH_SEED, h.seq)), rw(Pubkey::new_from_array(exits[i].recipient))];
+        self.send(&[ix(accounts, data)], false, 400_000)
+    }
+
+    /// Take the operator's bond: 90% burnt, 10% to the finder.
+    pub fn slash(&mut self, why: &Slash) -> Result<u64, String> {
+        let mut accounts = vec![rw(self.vault), rw(BOND_ACCOUNT), rw(DREGG), rw(FINDER_TOKENS), ro(Pubkey::new_from_array(TOKEN))];
+        match why {
+            Slash::Lease => self.send(&[ix(accounts, vec![l1::SLASH_LEASE])], false, 400_000),
+            Slash::Equivocation(said) => {
+                let by = self.operator.pubkey().to_bytes();
+                let evidence = ed25519_ix(&said.map(|(p, s)| (by, s, p.to_bytes().to_vec())));
+                let payer = AccountMeta::new(self.payer.pubkey(), true);
+                accounts.extend([ro(SYSVAR_INSTRUCTIONS), payer, rw(self.conviction()), ro(Pubkey::default())]);
+                self.send(&[evidence, ix(accounts, vec![l1::SLASH_EQUIVOCATION, 0])], false, 400_000)
+            }
+        }
+    }
+
+    // --- A batch's proof on L1 ---
+
+    /// Seal the key `words`: its account, and the transactions that took.
+    pub fn seal(&mut self, words: &[u64]) -> Result<(Address, usize), String> {
+        let payload = sealed(words);
+        let (payer, salt) = (AccountMeta::new(self.payer.pubkey(), true), H.keccak256(&payload));
+        let account = Pubkey::find_program_address(&[wire::VK_SEED, self.payer.pubkey().as_ref(), &salt], &PROGRAM).0;
+        let data = [&[wire::OP_INIT_VK][..], &salt, &(payload.len() as u32).to_le_bytes()].concat();
+        self.send(&[ix(vec![payer.clone(), rw(account), ro(Pubkey::default())], data)], false, 400_000)?;
+        for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+            let data = [&[wire::OP_WRITE_VK][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+            self.send(&[ix(vec![payer.clone(), rw(account)], data)], false, 400_000)?;
+        }
+        self.send(&[ix(vec![payer, rw(account)], vec![wire::OP_FREEZE_VK])], false, 400_000)?;
+        Ok((account.to_bytes(), payload.len().div_ceil(CHUNK) + 2))
+    }
+
+    /// Write `proof` and check it under the sealed key `words` at `account`, call by call. The account of the finished check.
+    pub fn check(&mut self, words: &[u64], account: &Address, proof: &[u64]) -> Result<(Address, Spent), String> {
+        let key = Pubkey::new_from_array(*account);
+        let new = Keypair::new_from_array([50; 32]);
+        let space = 8 * (machine::state_words(words).ok_or("not a key")? + proof.len());
+        let lamports = self.svm.minimum_balance_for_rent_exemption(space);
+        let data = [&0u32.to_le_bytes()[..], &lamports.to_le_bytes(), &(space as u64).to_le_bytes(), PROGRAM.as_ref()].concat();
+        let payer = AccountMeta::new(self.payer.pubkey(), true);
+        let make = Instruction { program_id: Pubkey::default(), accounts: vec![payer.clone(), AccountMeta::new(new.pubkey(), true)], data };
+        let open = ix(vec![payer.clone(), ro(key), rw(new.pubkey())], vec![l1::CHECK_OPEN]);
+        let mut spent = Spent::default();
+        self.svm.expire_blockhash();
+        let tx = signed_tx(&self.svm, &[make, open], &[&self.payer, &new], 100_000)?;
+        spent.add(units(self.svm.send_transaction(tx))?);
+        let check = new.pubkey();
+        let bytes = machine::bytes(proof);
+        let mut rest = bytes.chunks(CHUNK).enumerate();
+        loop {
+            let d = self.svm.get_account(&check).ok_or("the check's account")?.data;
+            if u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().expect("8 bytes")) == machine::DONE {
+                return Ok((check.to_bytes(), spent));
+            }
+            let more = rest.next();
+            let there = more.map_or(proof.len(), |(i, c)| (i * CHUNK + c.len()) / 8);
+            let write = more.map(|(i, c)| {
+                let data = [&[l1::CHECK_WRITE][..], &((i * CHUNK) as u32).to_le_bytes(), c].concat();
+                ix(vec![payer.clone(), rw(check)], data)
+            });
+            let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
+            let crank = ix(vec![payer.clone(), ro(key), rw(check)], data);
+            spent.add(self.send(&write.into_iter().chain([crank]).collect::<Vec<_>>(), false, CRANK)?);
+        }
+    }
+
+    /// Tell a finished check what its batch took in and paid, and that it is the vault's next.
+    pub fn tell(&mut self, check: &Address, deposits: &[(Root, u64)], exits: &[(Root, u64)], keys: &[[u8; 32]]) -> Result<u64, String> {
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(Pubkey::new_from_array(*check))];
+        let mut spent = 0;
+        for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
+            let flow = |(to, n): &(Root, u64)| to.iter().chain([n]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            let data = [vec![l1::CHECK_FLOWS, kind], list.iter().flat_map(flow).collect()].concat();
+            spent += self.send(&[ix(accounts.clone(), data)], false, 400_000)?;
+        }
+        let data = [&[l1::CHECK_SETTLE][..], keys.as_flattened()].concat();
+        Ok(spent + self.send(&[ix(accounts, data)], false, 400_000)?)
+    }
+}
+
+fn ix(accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
+    Instruction { program_id: PROGRAM, accounts, data }
+}
+
+fn sealed(key: &[u64]) -> Vec<u8> {
+    [&[0xFF; 4][..], machine::bytes(key)].concat()
+}
+
+fn signed_tx(svm: &LiteSVM, instructions: &[Instruction], by: &[&Keypair], limit: u32) -> Result<VersionedTransaction, String> {
+    let config = v1::TransactionConfig::empty().with_compute_unit_limit(limit).with_loaded_accounts_data_size_limit(64 << 20);
+    let m = v1::Message::try_compile_with_config(&by[0].pubkey(), instructions, svm.latest_blockhash(), config).map_err(|e| format!("{e:?}"))?;
+    VersionedTransaction::try_new(VersionedMessage::V1(m), by).map_err(|e| format!("{e:?}"))
+}

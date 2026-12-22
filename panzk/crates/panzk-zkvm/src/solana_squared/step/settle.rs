@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A proved batch as its operator hands it on: to the committee that certifies it, to L1, and to a light client.
+//!
+//! The published data of a batch ([`Batch::published`]) is its run's advice. Whoever holds it and the root before can run the
+//! batch again and has every record the batch touched, so a committee member that finds the advice to be this batch's
+//! ([`Settled::verify`]) knows the batch is not withheld. A light client ([`light_verify`]) follows the committees from its
+//! anchor, takes a certified header, samples the data under its 144 bytes and opens one account under the header's state.
+
+use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header};
+use dsig_solana_wire::keccak::HostKeccak256;
+
+use super::super::batch::{Availability, BatchError, Place, exit_tree, light_header, publish};
+use super::super::evidence::{Exit, StepChain, World};
+use super::super::operator::{Certificate, Step};
+use super::super::{Account, Deposit, Digest, NATIVE, solana_key};
+use super::claims::ClaimBundle;
+use super::{Batch, BatchZk, DEPTH, FUEL, Ledger, Root, ZERO, chain, h, narrow, place, record, step_book, wide};
+
+impl Batch {
+    /// The batch's data: the advice its run reads.
+    pub fn published(&self) -> Vec<u8> {
+        self.arena().iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+/// A batch of a vault's step ledger with all its receivers need.
+#[derive(Clone, Debug)]
+pub struct Settled {
+    pub header: Header,
+    pub batch: BatchZk,
+    pub claims: ClaimBundle,
+    pub deposits: Vec<Deposit>,
+    pub exits: Vec<Exit>,
+    /// The published data, and a sampled opening of it.
+    pub data: Vec<u8>,
+    pub availability: Availability,
+}
+
+/// The header of a batch that takes the ledger `pre`, whose first untaken deposit is number `inbox`, to `post`.
+pub fn header_of(
+    at: &Place, inbox: u64, pre: &Digest, post: &Digest, deposits: &[Deposit], exits: &[Exit], zoda: [u8; 144],
+) -> Result<Header, BatchError> {
+    let mut link = at.inbox_chain;
+    for (i, d) in deposits.iter().enumerate() {
+        if d.asset != NATIVE {
+            return Err(BatchError::Deposits);
+        }
+        link = l1::deposit_link(&HostKeccak256, &link, inbox + i as u64, d.amount, &d.to);
+    }
+    if exits.len() > l1::MAX_EXITS {
+        return Err(BatchError::Exits);
+    }
+    Ok(Header {
+        instance: at.instance,
+        epoch: at.epoch,
+        seq: at.seq,
+        prev_state: *pre,
+        post_state: *post,
+        zoda,
+        inbox: inbox + deposits.len() as u64,
+        inbox_chain: link,
+        exits_root: exit_tree(at, exits).0,
+        exits_total: exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?,
+    })
+}
+
+impl Settled {
+    /// Publish the data `data` of `batch`, which starts from `pre`, and make its header.
+    pub fn new(
+        at: &Place, pre: &Ledger, batch: BatchZk, claims: ClaimBundle, deposits: Vec<Deposit>, exits: Vec<Exit>, data: Vec<u8>,
+    ) -> Result<Self, BatchError> {
+        let (zoda, state) = publish(&data)?;
+        let header = header_of(at, pre.inbox, &pre.commitment(), &wide(&batch.post), &deposits, &exits, zoda)?;
+        let availability = Availability::open(&header, &data, &state)?;
+        Ok(Settled { header, batch, claims, deposits, exits, data, availability })
+    }
+
+    /// What a member of the committee checks before it signs the header: the batch's proof and every claim it leaves, that the
+    /// header is this batch's from the state the vault at `at` is in, and that the data under the header is the batch's.
+    pub fn verify(&self, world: &World, of: &StepChain, at: &Place, inbox: u64, pre: &Digest) -> Result<(), String> {
+        of.verify(world, pre, &wide(&self.batch.post), &self.deposits, &self.exits, &self.batch, &self.claims)?;
+        let made = header_of(at, inbox, pre, &wide(&self.batch.post), &self.deposits, &self.exits, self.header.zoda);
+        if made.map_err(|e| format!("{e:?}"))? != self.header {
+            return Err("the header is not of this batch".into());
+        }
+        let root = |d: &Digest| narrow(d).ok_or("a digest of more than 32 bytes");
+        let deposits = self.deposits.iter().map(|d| Ok((root(&d.to)?, d.amount))).collect::<Result<Vec<_>, &str>>()?;
+        let exits = self.exits.iter().map(|e| Ok((root(&solana_key(&e.recipient))?, e.amount))).collect::<Result<Vec<_>, &str>>()?;
+        let (pre, inst) = (root(pre)?, of.instance());
+        let words = self.data.chunks(8).map(|c| c.try_into().map(u64::from_le_bytes)).collect::<Result<Vec<_>, _>>();
+        let run = step_book().execute_with_args(0, 0, 0, &inst, FUEL, pre, words.map_err(|_| "the data is not words")?);
+        if run.map_err(|e| format!("the data does not run: {e:?}"))?.statement != self.batch.statement(&inst, &pre, &deposits, &exits).ok_or("a claim")? {
+            return Err("the data is another batch's".into());
+        }
+        if self.availability.binds(&self.header, &self.data) { Ok(()) } else { Err("the header commits to other data".into()) }
+    }
+}
+
+/// One account under a ledger's root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    siblings: Vec<Root>,
+    done: Root,
+    registry: Root,
+    fees: u64,
+    inbox: u64,
+    vault: u64,
+    slot: u64,
+    bond_pool: u64,
+}
+
+impl Ledger {
+    /// What shows the account at `k`.
+    pub fn open(&self, k: &Root) -> Opening {
+        Opening {
+            siblings: self.acc.siblings(place(k)),
+            done: self.done.root(),
+            registry: self.registry.root(),
+            fees: self.fees,
+            inbox: self.inbox,
+            vault: self.vault,
+            slot: self.slot,
+            bond_pool: self.bond_pool,
+        }
+    }
+}
+
+impl Opening {
+    /// The root of the ledger that has the account `a` at `k`; `None` when no ledger does.
+    pub fn root(&self, k: &Root, a: &Account) -> Option<Root> {
+        if self.siblings.len() != DEPTH {
+            return None;
+        }
+        let at = place(k);
+        let up = |x: Root, (l, s): (usize, &Root)| if at >> l & 1 == 1 { h(*s, x) } else { h(x, *s) };
+        let acc = self.siblings.iter().enumerate().fold(chain(&record(k, a)?), up);
+        let first = chain(&[acc, self.done, [self.fees, self.inbox, 0, 0]]);
+        Some(chain(&[first, self.registry, [self.vault, self.slot, self.bond_pool, 0]])).filter(|r| *r != ZERO)
+    }
+
+    pub fn byte_len(&self) -> usize {
+        32 * (self.siblings.len() + 2) + 40
+    }
+}
+
+/// What shows a light client an account of a step ledger.
+#[derive(Clone, Debug)]
+pub struct LightProof {
+    pub walk: Vec<Step>,
+    pub header: Header,
+    pub cert: Certificate,
+    pub availability: Availability,
+    pub opening: Opening,
+}
+
+/// `account` is at `key` after the batch of a certified header. The batch's proof and claims are the committee's word: a light
+/// client checks neither.
+pub fn light_verify(anchor: &Handoff, p: &LightProof, key: &Root, account: &Account) -> Result<(), BatchError> {
+    light_header(anchor, &p.walk, &p.header, &p.cert, &p.availability)?;
+    match p.opening.root(key, account) {
+        Some(r) if wide(&r) == p.header.post_state => Ok(()),
+        _ => Err(BatchError::Header("account")),
+    }
+}

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana_squared demo | self-upgrade | slash-demo`: SolanaSquared against its L1 program in LiteSVM
+//! (`panzk/docs/SOLANA_SQUARED.md`). Every line is printed as the thing it tells of has happened, and a step that does not go
+//! as it should ends the run with status 1.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use dsig_binfield::BinZkProfile;
+use dsig_solana_wire::bridge_vault::Preconf;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::devnet::{BOND, Devnet, Dregg, LEASE_SLOTS, Slash};
+use panzk_zkvm::solana_squared::self_upgrade::{self, Candidates, Operator, hex};
+use panzk_zkvm::solana_squared::lifecycle;
+
+// The provers' tables on huge pages, all from one pool (`dsig_field::huge_alloc`).
+dsig_field::huge_pages_allocator!();
+
+const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [--root DIR] [--program SO] [--certs DIR]
+
+  demo          an instance's life: deposit, transfers, a post-quantum wallet, a child under a language
+                model's gate, settlement by committee and by proof on L1, exits, a light client
+  self-upgrade  a treasury replaces its own verifier key by a .zolean proof; the upgrades that must fail do
+  slash-demo    the court on L1 takes an operator's bond for equivocation and for a lapsed lease
+
+  --root DIR    the workshop's checkout (default: WORKSHOP_ROOT, or where this was built)
+  --program SO  the L1 program (default: DSIG_SOLANA_SBF_SO, or dsig-solana-sbf's target/deploy)
+  --certs DIR   where .zolean certificates are kept once made (default: ROOT/target/solana-squared-certs)";
+
+struct Options {
+    root: PathBuf,
+    program: PathBuf,
+    certs: PathBuf,
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let (mut root, mut program, mut certs) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "--root" => &mut root,
+            "--program" => &mut program,
+            "--certs" => &mut certs,
+            _ => return Err(format!("{a}: not an option\n{USAGE}")),
+        };
+        *slot = Some(PathBuf::from(it.next().ok_or_else(|| format!("{a} needs a value"))?));
+    }
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let root = root.or_else(|| env("WORKSHOP_ROOT")).unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into());
+    let program =
+        program.or_else(|| env("DSIG_SOLANA_SBF_SO")).unwrap_or_else(|| root.join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"));
+    let certs = certs.unwrap_or_else(|| root.join("target/solana-squared-certs"));
+    Ok(Options { root, program, certs })
+}
+
+fn say(s: &str) {
+    println!("{s}");
+}
+
+fn demo(so: &[u8], root: &Path) -> Result<(), String> {
+    let r = lifecycle::run(so, root, &mut say)?;
+    if r.states.iter().any(|(l1, l2)| l1 != l2) {
+        return Err("L1 and L2 disagree on the state".into());
+    }
+    println!("\nboth vaults hold the state their operators do; L1 paid {} lamports", r.paid.iter().map(|p| p.1).sum::<u64>());
+    Ok(())
+}
+
+fn upgrade(so: &[u8], o: &Options) -> Result<(), String> {
+    println!("the .zolean certificates (each made once, then kept in {})", o.certs.display());
+    let c = Candidates::load(&o.root.join("panzk/crates/panzk-zkvm/artifacts"), Some(&o.certs))?;
+    for (what, c) in [("v1: 3,000 lamports", &c.v1), ("v2: four payments of up to 5,000", &c.v2), ("one lamport over", &c.over), ("accepts nothing", &c.dead)] {
+        let made = c.proving.map_or("kept".into(), |t| format!("proved in {t:.1?}"));
+        println!("  {what:<36} {:>9} B  {made}", c.cert.len());
+    }
+    let r = self_upgrade::run(so, &o.root.join("panzk/crates/panzk-zkvm/artifacts"), &c, &mut say)?;
+    let last = r.steps.last().ok_or("no batch")?;
+    println!("\nthe treasury's key went from {} to {}", hex(&r.keys[0][..8]), hex(&r.keys[1][..8]));
+    println!("its floor is still {}, it has released {} lamports, and {} attempts were refused", hex(&r.floor_digest[..8]), last.released, r.refusals.len());
+    if r.l1_state != r.l2_state {
+        return Err("L1 and L2 disagree on the state".into());
+    }
+    Ok(())
+}
+
+fn show(what: &str, d: Dregg) {
+    println!("  {what:<40} supply {:>5}   bond {:>5}   watchtower {:>4}", d.supply, d.bonded, d.finder);
+}
+
+/// The bond went as the court says: nine tenths burnt, one to the finder.
+fn taken(before: Dregg, after: Dregg) -> Result<(), String> {
+    let (burnt, bounty) = (BOND / 10 * 9, BOND / 10);
+    let should = Dregg { supply: before.supply - burnt, bonded: before.bonded - BOND, finder: before.finder + bounty };
+    if after == should { Ok(()) } else { Err(format!("the bond went elsewhere: {after:?}")) }
+}
+
+fn slash(so: &[u8]) -> Result<(), String> {
+    println!("equivocation: the operator promises two batches under one number");
+    let op = Operator::new(&Devnet::vault_address(), BinZkProfile::Everyday80);
+    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let (key, instance) = (l.operator_key(), Devnet::vault_address());
+    let promise = |by: &SigningKey, seq, digest| {
+        let p = Preconf { instance, seq, digest: [digest; 32] };
+        (p, by.sign(&p.to_bytes()).to_bytes())
+    };
+    let before = l.dregg();
+    show("bonded", before);
+    let honest = [promise(&key, 4, 1), promise(&key, 5, 2)];
+    let why = l.slash(&Slash::Equivocation(honest)).err().ok_or("an honest operator was slashed")?;
+    println!("  two promises of two numbers convict nobody: {why}");
+    let units = l.slash(&Slash::Equivocation([promise(&key, 5, 2), promise(&key, 5, 9)]))?;
+    show(&format!("slashed ({units} units)"), l.dregg());
+    taken(before, l.dregg())?;
+
+    println!("lease: the operator does not settle for {LEASE_SLOTS} slots");
+    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let before = l.dregg();
+    show("bonded", before);
+    let why = l.slash(&Slash::Lease).err().ok_or("an operator in time was slashed")?;
+    println!("  in time, it is not slashed: {why}");
+    let mut d = op.draft();
+    d.tick();
+    let s = d.prove(BinZkProfile::Everyday80)?.settled(&l.place())?;
+    let cert = l.certificate(&s.header, &[0, 1, 2]);
+    let why = l.settle(&s.header, &cert, false, None).err().ok_or("another settled in the operator's lease")?;
+    println!("  nor may another settle for it yet: {why}");
+    l.warp(LEASE_SLOTS + 1);
+    let units = l.settle(&s.header, &cert, false, None)?;
+    println!("  past the deadline anybody does ({units} units)");
+    let units = l.slash(&Slash::Lease)?;
+    show(&format!("slashed ({units} units)"), l.dregg());
+    taken(before, l.dregg())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let started = Instant::now();
+    let run = || -> Result<(), String> {
+        let command = args.first().map_or("", String::as_str);
+        if !["demo", "self-upgrade", "slash-demo"].contains(&command) {
+            return Err(USAGE.into());
+        }
+        let o = options(&args[1..])?;
+        let so = std::fs::read(&o.program)
+            .map_err(|e| format!("{}: {e} (cargo build-sbf --arch v3 in dsig-v2/crates/dsig-solana-sbf)", o.program.display()))?;
+        match command {
+            "demo" => demo(&so, &o.root),
+            "self-upgrade" => upgrade(&so, &o),
+            _ => slash(&so),
+        }
+    };
+    match run() {
+        Ok(()) => {
+            println!("done in {:.1?}", started.elapsed());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

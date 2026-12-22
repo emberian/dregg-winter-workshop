@@ -27,6 +27,10 @@
 //!   (`BlindSequencing.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * [`simulator`]: an instance over several epochs with people in it who cheat;
+//! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
+//! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
+//! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
+//!   `solana_squared` program;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
 //!   (`FractalSolanaSquared.lean`, sections 4 and 5).
 //!
@@ -36,23 +40,29 @@
 //! port that would go below zero whatever the child's proof says.
 
 pub mod batch;
+#[cfg(feature = "devnet")]
+pub mod devnet;
 pub mod blind_seq;
 pub mod economics;
 pub mod clock;
 pub mod evidence;
 pub mod fission;
 pub mod gate;
+#[cfg(feature = "devnet")]
+pub mod lifecycle;
 pub mod guarded_wallet;
 pub mod operator;
 pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
+pub mod self_upgrade;
 pub mod simulator;
 pub mod private_l3;
 pub mod shielded_amm;
 pub mod step;
 mod tape;
 pub mod tree;
+pub mod vault;
 
 use std::collections::BTreeMap;
 

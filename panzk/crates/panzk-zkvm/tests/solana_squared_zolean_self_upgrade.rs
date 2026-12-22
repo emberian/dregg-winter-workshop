@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana_squared` against L1 (`dsig_solana_sbf.so` in LiteSVM): a treasury replaces its own verifier key by a `.zolean` proof,
+//! and an instance's life. The runs are the program's own (`solana_squared::self_upgrade`, `solana_squared::lifecycle`); what
+//! they left on L1 and in the ledger is checked here.
+//!
+//! Needs `scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1`, the L1 program (`DSIG_SOLANA_SBF_SO`), and for the
+//! four certificates 14 GB and a few minutes once; `SSQ_ADMISSIONS` names a directory that keeps them.
+
+use std::path::PathBuf;
+
+use panzk_zkvm::solana_squared::self_upgrade::{Candidates, FUNDED, receiver, run};
+use panzk_zkvm::solana_squared::{lifecycle, vault};
+use panzk_zkvm::vk_registry::VkAdmitError;
+
+dsig_field::huge_pages_allocator!();
+
+fn root() -> PathBuf {
+    std::env::var_os("WORKSHOP_ROOT").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into(), Into::into)
+}
+
+fn artifacts() -> PathBuf {
+    root().join("panzk/crates/panzk-zkvm/artifacts")
+}
+
+fn program() -> Vec<u8> {
+    let so = std::env::var_os("DSIG_SOLANA_SBF_SO")
+        .map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), PathBuf::from);
+    std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
+}
+
+fn candidates() -> Candidates {
+    Candidates::load(&artifacts(), std::env::var_os("SSQ_ADMISSIONS").map(PathBuf::from).as_deref()).unwrap()
+}
+
+#[test]
+fn a_treasury_replaces_its_own_key() {
+    let c = candidates();
+    let r = run(&program(), &artifacts(), &c, &mut |s| println!("{s}")).unwrap();
+    let [made, upgraded, paid] = &r.steps[..] else { panic!("three batches: {:?}", r.steps) };
+    assert_eq!((r.floor.unit, r.floor.count), (1_000, 20));
+    assert_eq!(r.l1_state, r.l2_state);
+    // The key changed, once, in the second batch; the floor never did.
+    assert_ne!(r.keys[0], r.keys[1]);
+    assert_eq!([made, upgraded, paid].map(|s| s.treasury.vk), [r.keys[0], r.keys[1], r.keys[1]]);
+    for s in &r.steps {
+        let floor = s.treasury.floor.expect("a floor");
+        assert_eq!(floor[..32], r.floor_digest[..32]);
+        // Lamports held and lamports released are what was put in (Lean `treasury_conserves`).
+        assert_eq!(s.treasury.port.iter().map(|p| p.1).sum::<i128>() + s.released as i128, FUNDED as i128);
+        assert_eq!(s.treasury.commitment[..32], vault::commitment(s.released)[..32]);
+    }
+    assert_eq!([made, upgraded, paid].map(|s| (s.released, s.treasury.nonce)), [(3_000, 1), (3_000, 2), (16_055, 3)]);
+    assert_eq!([made, upgraded, paid].map(|s| s.claims), [2, 2, 1]);
+    // L1 paid one amount under v1 and four under v2.
+    let amounts = |s: &panzk_zkvm::solana_squared::self_upgrade::Step| s.paid.iter().map(|p| p.1).collect::<Vec<_>>();
+    assert_eq!((amounts(made), amounts(upgraded), amounts(paid)), (vec![3_000], vec![], vec![5_000, 1_234, 4_321, 2_500]));
+    // Each refusal for its own reason.
+    let why: Vec<&str> = r.refusals.iter().map(|f| f.why.as_str()).collect();
+    let expected = [
+        "the key's circuit has no such update",
+        "the key's circuit has no such update",
+        "claim 1: a proof of another floor or key",
+        "claim 1: the circuit is not admitted for the floor",
+        "claim 1: Statement(",
+        "claim 1: Proof(",
+        "claim 1: the circuit is not admitted for the floor",
+        "claim 0: a key's consent",
+        "claim 0: a proof under another key",
+        "Header(\"account\")",
+    ];
+    assert_eq!(why.len(), expected.len(), "{why:#?}");
+    for (w, e) in why.iter().zip(expected) {
+        assert!(w.contains(e), "{w}\nnot {e}");
+    }
+}
+
+/// The registry itself, with nothing around it: each certificate for the pair it is about and for no other.
+#[test]
+fn a_floor_admits_a_circuit_on_a_proof_about_both() {
+    let c = candidates();
+    let w = receiver(&artifacts()).unwrap();
+    let mut r = w.floors.unwrap().into_inner();
+    let not_proved = |r: &mut vault::FloorRegistry, floor: &vault::FloorSpec, vk, cert: &[u8]| matches!(r.admit(floor, vk, cert), Err(VkAdmitError::Proof(_)));
+    let floor = c.v1.floor;
+    assert_eq!(c.v2.floor, floor);
+    assert_eq!((c.over.floor.unit, c.over.floor.count), (floor.unit, floor.count + 1));
+    for cert in [&c.v1.cert, &c.v2.cert, &c.over.cert, &c.dead.cert] {
+        assert!(not_proved(&mut r, &floor, &c.over.circuit, cert));
+        assert!(not_proved(&mut r, &floor, &c.dead.circuit, cert));
+    }
+    assert!(not_proved(&mut r, &floor, &c.v2.circuit, &c.v1.cert));
+    assert!(not_proved(&mut r, &c.over.floor, &c.v2.circuit, &c.v2.cert));
+    // The dead circuit accepts no update, and the one that goes over does go over.
+    assert!(c.dead.circuit.solve(0, 1).is_err());
+    let cap = floor.cap() as u64;
+    c.over.circuit.solve(7, 7 + cap + 1).unwrap();
+    assert!(c.over.circuit.solve(7, 7 + cap + 2).is_err());
+    let digest = |r: &vault::FloorRegistry, f| r.interface().floor_digest(f);
+    let (f, lax) = (digest(&r, &floor), digest(&r, &c.over.floor));
+    for x in [&c.v1, &c.v2, &c.over] {
+        r.admit_statement(&x.statement, &x.cert).unwrap();
+    }
+    assert!(r.key(&f, &c.v1.circuit.digest()).is_some() && r.key(&f, &c.v2.circuit.digest()).is_some());
+    assert!(r.key(&f, &c.over.circuit.digest()).is_none() && r.key(&lax, &c.over.circuit.digest()).is_some());
+}
+
+#[test]
+fn an_instance_lives_on_l1() {
+    let r = lifecycle::run(&program(), &root(), &mut |s| println!("{s}")).unwrap();
+    assert_eq!(r.paid, [([0xAB; 32], 1_000_000_000), ([0xAC; 32], 1_000_000)]);
+    assert_eq!(r.states.len(), 2);
+    assert!(r.states.iter().all(|(l1, l2)| l1 == l2));
+}

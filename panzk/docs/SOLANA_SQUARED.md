@@ -1,0 +1,175 @@
+# SolanaSquared: running it, who does what, and which theorem is about which code
+
+SolanaSquared is a ledger of Solana accounts and of accounts that belong to a verifier key, settled in a vault on Solana.
+An instance can be an account of another instance. The engine is `panzk_zkvm::solana_squared`, the L1 vault is an
+instruction family of `dsig-solana-sbf`, and what the two agree on is `dsig_solana_wire::bridge_vault`.
+
+`solana_squared` runs all of it on one machine, with the L1 program in LiteSVM. **There is no network node in this
+repository**: no RPC, no mempool, no transport between operator, committee and watchtowers. The program plays every role in
+one process, with fixed keys.
+
+## 1. Build and run
+
+Run these from the checkout's root.
+
+```sh
+# 1. The Lean-emitted programs the engine loads (once a clone; one job is refreshed by its name).
+scripts/emit-all
+scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1
+
+# 2. The L1 program. Build it again after any change to dsig-solana-wire or dsig-solana-sbf.
+(cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
+
+# 3. The program. The feature brings LiteSVM in, which nothing else that uses the crate needs.
+cargo run --release -p panzk-zkvm --features devnet --bin solana_squared -- demo
+cargo run --release -p panzk-zkvm --features devnet --bin solana_squared -- self-upgrade
+cargo run --release -p panzk-zkvm --features devnet --bin solana_squared -- slash-demo
+```
+
+On hbox or persvati, put `swarm-slot` before the build (`~/swarm/RULES.md`). `--profile measure` builds faster than `--release`.
+
+| Option | Environment | Default |
+|---|---|---|
+| `--root DIR`: the checkout, for artifacts and the Qwen receipt | `WORKSHOP_ROOT` | where the program was built |
+| `--program SO`: the L1 program | `DSIG_SOLANA_SBF_SO` | `dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so` |
+| `--certs DIR`: `.zolean` certificates, kept once made | | `ROOT/target/solana-squared-certs` |
+
+A step that does not go as it should ends the run with status 1. The same runs, with what they leave checked, are
+`cargo test -p panzk-zkvm --test solana_squared_zolean_self_upgrade` (`SSQ_ADMISSIONS` names the certificates' directory).
+
+Measured on persvati while other work ran on it (`measure` profile, 2026-12-22). Read the times as upper bounds.
+
+| Run | Time | Peak memory |
+|---|---|---|
+| `demo` | 5.0 s | 0.4 GB |
+| `slash-demo` | 0.6 s | 0.1 GB |
+| `self-upgrade`, the first time: four `.zolean` certificates at Standard128, padded, take 273 s of it | 275 s | 9.8 GB |
+| `self-upgrade` with the certificates kept | 4.2 s | |
+
+| In them | |
+|---|---|
+| A certificate: size, time to prove | 1.07 to 1.23 MB; 11 s (never pays), 56 s (v1), 60 s (one lamport over), 146 s (v2) |
+| A treasury batch: proof, time to prove, a member's whole check | 294 to 434 KB; 0.14 to 0.56 s; 31 to 200 ms |
+| L1 settles a batch on three signatures; pays an exit | 4,936 units (15,482 for one that takes a deposit in); 3,464 to 9,464 units |
+| L1 checks a batch's proof itself (3 actions, Common128) | 94 calls, 106 M units, at most 1,346,515 a call; 322 KB of proof |
+| A light client's check of one account: treasury; Solana account | 1.7 to 2.1 ms, 33,656 B of samples and 1,128 B of path; 0.9 to 1.5 ms, 17,672 B and 167 B |
+| L1 slashes: equivocation; lapsed lease | 9,169 units; 2,828 units |
+
+## 2. `self-upgrade`: a treasury that replaces its own key
+
+A treasury is a `VkAccount` whose commitment is the count of lamports it has released. It is made under a floor that no later
+key of it can leave. The floor is a relation, not a program, so a new key may do what the old one could not.
+
+    VaultAdmits (Claim.mk floor vk) := VaultSafe floor vk ∧ VaultLive vk        -- PanZk.ZkLean.VaultFloor
+
+* `VaultSafe`: every update the circuit accepts adds at most `unit * count` lamports to the count.
+* `VaultLive`: from every count, some update the circuit accepts releases a lamport or more.
+
+That what leaves the account is what the count gained, in lamports and nothing else, is checked of every leg by the receiver
+(`Verifier::check_vault`). With it, `treasury_conserves` says that lamports held plus lamports released stay the same through
+every action but a deposit to the account, across any number of changes of key.
+
+| Batch | What happens | Claims shown beside the batch's proof |
+|---|---|---|
+| 1 | Made under v1 (exactly 3,000 lamports an update) with the floor of 20,000; funded from L1; pays one person | v1's `.zolean` certificate; the leg |
+| 2 | `Action.upgrade` to v2 (four payments of 0 to 5,000 each). Address, floor, balance and count stay | the owner's consent under v1; v2's `.zolean` certificate |
+| 3 | v2 pays four people 5,000, 1,234, 4,321 and 2,500 in one update | the leg |
+
+Each batch is one proof of the step book. A committee member checks it with its claims, three of four sign, L1 settles, and each
+recipient claims on L1. A light client then opens the treasury under the last header.
+
+What is refused, each with a batch whose own proof is good, because a batch's proof says which claims it leaves and not that they hold:
+
+| Attempt | Why it is refused |
+|---|---|
+| A circuit that pays one lamport over the floor, with a genuine proof for the floor of 21,000 | a proof of another floor |
+| The same circuit named for this floor, with v2's proof | the proof admits v2, not it. Lean: `over_not_admitted` |
+| A circuit that accepts nothing, with a genuine proof that it is safe | the proof is of the statement without liveness. Lean: `dead_weak_only` |
+| v2 with one bit of its proof changed, and with no proof | the certificate does not verify; the circuit is not admitted |
+| v2 with its genuine proof and a thief's signature | the present key does not consent |
+| A payment under v1 after the upgrade | the account has another key |
+
+All of these are the committee's refusals. L1 then gets one signature of four and does not settle. L1 does not check these claims
+itself: this vault trusts its quorum to have done it (section 5).
+
+## 3. The public statement
+
+**A batch's proof** is of the Lean-emitted program `solanaSquaredStepBook`, with `StateAbi { nargs: 4, nouts: 13 }`:
+
+| Words | What |
+|---|---|
+| `pre_root` (4), `settled_root` (4) | the ledger's root before and after |
+| `args[0..4]` | the instance's name, made of its identity and the program's digest |
+| `outs[0]` | how many actions |
+| `outs[1..5]` | the claims' digest: a chain over the digest of each claim, in order; zero with none |
+| `outs[5..9]` | the deposits taken in, chained |
+| `outs[9..13]` | the exits paid, chained |
+
+Digests are four 64-bit words, of the Keccak permutation at 12 rounds (`HashSpongeKind::TurboShake12`). A **claim** is a statement the program leaves to be checked
+(`step::claims::Claim`): a leg under a key it does not read, a key's consent to its successor, a floor, or the evidence of what
+Solana programs wrote. A `ClaimBundle` has one proof for each. None can be left out, since the digests would differ.
+
+**The header** the committee signs and L1 settles (`bridge_vault::Header`, 372 bytes): the instance (32), epoch (8), number (8),
+state before and after (50 each), the published data's **144-byte ZODA commitment**, how many deposits are taken (8) and their
+chain (32), the exits' Merkle root (32) and total (8). The claims' digest is not in the header: it is in the batch's proof.
+
+**The published data** of a step ledger's batch is its run's advice (`Batch::published`). A committee member runs it again before it
+signs, so the header cannot commit to something else. Who holds the data has every record the batch touched.
+
+## 4. The roles
+
+| Role | Holds | Does | Can do wrong, and what then |
+|---|---|---|---|
+| **User** | A Solana key, or any verifier key: hashes (`step::Keys`), Ed25519, a circuit, a quorum of ML-DSA-65 devices, a treasury's, a gate's | Deposits on L1 (`DEPOSIT`), signs or proves legs, claims exits (`CLAIM`) | Nothing about its own state mints anything: the kernel balances every action |
+| **Sequencer** (operator) | The lease on the next batch, and a `$DREGG` bond (`BOND`, `UNBOND`, `RELEASE`) | Orders actions, proves the batch, publishes its data, settles | Two promises of one number, or a lapsed lease: the whole bond goes, 90% burnt and 10% to the finder. It can leave a user out of a batch |
+| **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`) | A dishonest quorum can settle a false batch in a vault of the first kind (section 5) and can withhold data in any |
+| **Watchtower** (anybody) | Signed promises it has seen | `SLASH_EQUIVOCATION`, `SLASH_LEASE`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
+| **Light client** | One roster it trusts | Follows hand-offs, checks a certificate, samples 144 bytes' worth of data, opens one account | It takes the batch's execution from the committee |
+| **Child instance** | An account of its parent, whose commitment is the child's state | Settles its batch in a leg: one proof, or its actions run again | It takes no more than its port, whatever it proves |
+
+Settling by proof (`CHECK_*`) needs no role: whoever pays for the calls may crank the check.
+
+## 5. The two kinds of vault
+
+| | Names no step ledger | Names a step ledger (`V_EXECUTION`) |
+|---|---|---|
+| L1 settles on | a quorum of the committee | the quorum, and L1's own run of the batch or check of its proof |
+| A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
+| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs |
+| Claims L1 cannot establish | | a treasury's leg and its floor's certificate, a post-quantum wallet's leg, a gate's: such a batch does not settle |
+| A dead committee | the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts |
+| In `demo` | the first half | the second half, a batch with no claims |
+| In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | |
+
+L1's own check of claims and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`), not by this program.
+
+## 6. Lean and Rust
+
+| Theorem | Says | Rust |
+|---|---|---|
+| `SolanaSquaredL2.solanaSquared_zero_inflation`, `solanaSquared_bridged` | What the ledger holds changes by what the vault took in less what it paid, for every backend | `solana_squared.rs`, `State::apply` |
+| `SolanaSquaredL2.vkAccount_needs_its_key`, `no_foreign_tx_squatting` | An account changes by its own key, a consented upgrade or a deposit; nobody uses up another's transaction | the same |
+| `SolanaSquaredL2.solanaSquared_upgrade_preserves_floor` | An account with a floor keeps it, and every update is one the floor allows | `Action::Upgrade`, `Verifier::check_floor` |
+| `SolanaSquaredL2.solanaSquared_court_never_slashes_honest`, `SolanaSquaredBook/Court` | The court refutes no honest trace, or a hash collision is at hand | `refutes` |
+| `SolanaSquaredBook/Sound.settles`, `settles_with_claims` | An accepted run of the book is a run of the kernel between the two roots, given the claims | `step.rs`, `step/claims.rs`, `StepChain::verify` |
+| `SolanaSquaredBook/Liveness.deposit_never_blocks`, `Pays.step_pays` | No deposit blocks the queue; who signs a leg signs who is paid | `Batch::deposit`, `tx_of` |
+| `SemVmHiddenSolanaSquared.solanaSquared_hiding_proof_settles`, `hiding_settles_with_claims` | From the hiding proof's checks to the kernel, but for a stated share of the coins | `sem_vm`'s verifier |
+| `FractalSolanaSquared.fractal_settlement_sound` | Settlement through a tree of instances | `Verifier::check_instance`, `check_step` |
+| `FractalSolanaSquared.zoda_header_is_da_and_pcs`, `handoff_chain_from_anchor_unique` | The 144 bytes serve as availability and as a commitment; one chain of rosters from an anchor | `batch.rs`, `operator.rs`, `step/settle.rs` |
+| `FractalSolanaSquared.honest_sequencer_never_slashed`, `lease_lapse_opens_proving`, `capacity_law_on_burn` | The judge convicts an honest operator only by a forgery; after the deadline anybody proves; value at risk against the bond | `operator.rs`, `bridge.rs` |
+| `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault can pay everybody | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
+| `VaultFloor.Proofs.fixed_admitted`, `split_admitted` | The two treasury circuits are safe and live | exported as `.zolean`; `vault.rs` admits by them |
+| `SolanaSquaredVault.treasury_conserves`, `release_capped`, `admitted_can_pay` | Section 2 | `Verifier::check_vault` |
+| `UpgradeFloor.floor_upgraded`, `dead_not_floor`, `weak_admits_regression` | The same shape of floor for a tab escrow, on the `BushelHost` | `floor_checker.rs` |
+
+**What no theorem here covers:**
+
+* That a `.zolean` certificate implies its Lean statement rests on `zkLeanSemBook_regions_sound`. That the kernel it certifies is
+  consistent is not proved.
+* The Rust writer from a `CircuitDesc` to the word circuit that is proved (`vk_refine.rs`), and the Rust decoder of a statement's
+  public words. Lean's circuits are over the naturals and the proved ones over 64-bit words, so `VaultLive` holds of the proved
+  circuit only up to counts near `2^64`.
+* The Rust receivers and the L1 program are compiled Rust. The theorems are about the Lean kernel, book and judge they follow.
+
+**What the demonstration does not make:** the Qwen3.5 receipt in `demo` is a recorded one, verified in the run and proved
+elsewhere. LiteSVM's Ed25519 precompile is a builtin that decides as the real one does and costs one unit.

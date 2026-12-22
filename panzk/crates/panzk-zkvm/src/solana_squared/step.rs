@@ -28,11 +28,14 @@
 //!   claims from. A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
 //!
+//! * [`settle`] is what the committee, L1 and a light client take of a proved batch.
+//!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
 pub mod claims;
 pub mod fold;
 pub mod l1;
+pub mod settle;
 pub mod l1_claims;
 
 use std::collections::{BTreeMap, HashMap};

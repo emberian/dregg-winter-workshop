@@ -19,6 +19,8 @@
 //! * a program with a circuit admitted for it (`vk_registry`) and an owner's signature key. The
 //!   commitment holds a 64-bit state ([`cell_commitment`]), a leg is a proof that the program takes the
 //!   old state to the new one, and the owner signs what the leg states;
+//! * a treasury's circuit, admitted for its floor ([`vault`]), and an owner's signature key. The commitment holds the count of
+//!   lamports released, and what a leg moves out is what it adds to the count;
 //! * an instance of SolanaSquared, by its configuration ([`Chain::digest`]). The commitment is its
 //!   state, a leg is a batch of it ([`InstanceProof`]), and the lamports the leg moves are the change
 //!   of the child's vault. The parent's message must pay the child's exits to the accounts they name,
@@ -66,6 +68,7 @@ use super::private_l3::{self, PrivateLeg};
 use super::shielded_amm::{ShieldedKey, ShieldedLeg};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
+use super::vault::{self, FloorRegistry, VaultProof};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
 use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
@@ -207,6 +210,8 @@ pub fn step_account(a: &AccountInfoSnapshot) -> Result<Account, String> {
 pub enum VkDesc {
     Signer(Address),
     Program { prog: Digest, circuit: Digest, owner: Address },
+    /// A treasury's, whose circuit is admitted for `floor`.
+    Vault { floor: Digest, circuit: Digest, owner: Address },
     Instance(Digest),
     Step(Digest),
     PqWallet(Keyset),
@@ -225,6 +230,7 @@ impl VkDesc {
         match self {
             VkDesc::Signer(pk) => digest50(b"solana-squared.vk.signer/v1", &[pk]),
             VkDesc::Program { prog, circuit, owner } => digest50(b"solana-squared.vk.program/v1", &[prog, circuit, owner]),
+            VkDesc::Vault { floor, circuit, owner } => digest50(b"solana-squared.vk.vault/v1", &[floor, circuit, owner]),
             VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
@@ -242,7 +248,7 @@ impl VkDesc {
     /// devices sign together ([`Proof::PqSigned`]).
     fn authority(&self) -> Option<&Address> {
         match self {
-            VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
+            VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } | VkDesc::Vault { owner: pk, .. } => Some(pk),
             VkDesc::Instance(_)
             | VkDesc::Step(_)
             | VkDesc::PqWallet(_)
@@ -274,6 +280,7 @@ pub enum Proof {
     /// The authority of `desc` signs: a leg of a signature key, or a handover.
     Signed { desc: VkDesc, signature: [u8; 64] },
     Program(Box<ProgramProof>),
+    Vault(Box<VaultProof>),
     Instance(Box<InstanceProof>),
     Step(Box<StepProof>),
     /// `desc` is a circuit admitted for the floor. The statement's public words and its `.zolean`
@@ -814,6 +821,8 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 pub struct World {
     pub chains: BTreeMap<Digest, Chain>,
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
+    /// The circuits admitted for treasuries' floors.
+    pub floors: Option<RefCell<FloorRegistry>>,
     /// The instances whose batches are one proof.
     pub steps: BTreeMap<Digest, StepChain>,
     /// The wallets' device keys.
@@ -969,6 +978,24 @@ impl<'a> Verifier<'a> {
         a.key().verify_for(&usage, p.before, p.after, registry.profile(), &p.proof).map_err(|e| format!("{e:?}"))
     }
 
+    fn check_vault(&self, vk: &Digest, st: &LegStatement, p: &VaultProof) -> Result<(), String> {
+        if self.name(&p.desc().digest()) != *vk {
+            return Err("a proof under another key".into());
+        }
+        if [p.before, p.after].map(|v| self.name(&vault::commitment(v))) != [st.before, st.after] {
+            return Err("the counts are not the commitments".into());
+        }
+        let moved: i128 = st.deltas.iter().map(|d| d.delta as i128).sum();
+        if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || moved != p.before as i128 - p.after as i128 {
+            return Err("the leg does not move what the count does".into());
+        }
+        let usage = self.usage(vk, st);
+        if !signed_by(&p.owner, &usage, &p.signature) {
+            return Err("the owner's signature".into());
+        }
+        self.world.floors.as_ref().ok_or("no registry of floors")?.borrow().verify(p, &usage)
+    }
+
     fn check_instance(&self, vk: &Digest, st: &LegStatement, p: &InstanceProof) -> Result<(), String> {
         if VkDesc::Instance(p.chain).digest() != *vk {
             return Err("a batch of another instance".into());
@@ -1063,17 +1090,25 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
-        let Some(Proof::Floor { desc: desc @ VkDesc::Program { prog, circuit, .. }, admission }) = p else {
+        let Some(Proof::Floor { desc, admission }) = p else { return Err("no proof of the floor".into()) };
+        let (VkDesc::Program { prog: of, circuit, .. } | VkDesc::Vault { floor: of, circuit, .. }) = desc else {
             return Err("no proof of the floor".into());
         };
-        if self.name(&desc.digest()) != *vk || self.name(prog) != *floor {
+        if self.name(&desc.digest()) != *vk || self.name(of) != *floor {
             return Err("a proof of another floor or key".into());
+        }
+        if matches!(desc, VkDesc::Vault { .. }) {
+            let floors = self.world.floors.as_ref().ok_or("no registry of floors")?;
+            if let Some((statement, cert)) = admission {
+                floors.borrow_mut().admit_statement(statement, cert).map_err(|e| format!("{e:?}"))?;
+            }
+            return floors.borrow().key(of, circuit).map(|_| ()).ok_or("the circuit is not admitted for the floor".into());
         }
         let registry = self.world.registry.as_ref().ok_or("no registry of circuits")?;
         if let Some((statement, cert)) = admission {
             registry.borrow_mut().admit_statement(statement, cert).map_err(|e| format!("{e:?}"))?;
         }
-        registry.borrow().key(prog, circuit).map(|_| ()).ok_or("the circuit is not admitted for the floor".into())
+        registry.borrow().key(of, circuit).map(|_| ()).ok_or("the circuit is not admitted for the floor".into())
     }
 }
 
@@ -1098,6 +1133,7 @@ impl Backend<Proof> for Verifier<'_> {
                 if signed_by(pk, &self.usage(vk, st), signature) { Ok(()) } else { Err("the key's signature".into()) }
             }
             Proof::Program(p) => self.check_program(vk, st, p),
+            Proof::Vault(p) => self.check_vault(vk, st, p),
             // A child settles in a transaction with a message, which a step ledger's legs do not name.
             Proof::Instance(_) | Proof::Step(_) if matches!(self.form, Form::Step(_)) => Err("a child of a step ledger".into()),
             Proof::Instance(p) => self.check_instance(vk, st, p),
