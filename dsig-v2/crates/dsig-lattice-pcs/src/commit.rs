@@ -288,13 +288,10 @@ fn commit_bits_packed_inner(
         tier1.push(c);
         total_adds += a;
     }
-    let evals: Vec<Fp> = par::map_range(shape.num_scalars(), 8192, |idx| {
-        Fp::from(((words[idx >> 6] >> (idx & 63)) & 1) == 1)
-    });
     finish_root(
         params,
         ColumnKind::Bit,
-        evals,
+        bit_evals(params, words),
         PackedWitness::Bits(words.to_vec()),
         leaf_limbs,
         tier1,
@@ -302,6 +299,52 @@ fn commit_bits_packed_inner(
         blinder_seed,
         0,
         total_adds,
+    )
+}
+
+fn bit_evals(params: &OuterLab71Params, words: &[u64]) -> Vec<Fp> {
+    par::map_range(params.shape.num_scalars(), 8192, |idx| Fp::from(((words[idx >> 6] >> (idx & 63)) & 1) == 1))
+}
+
+/// Leaf rings of a packed bit column, `[row][col]`: word `row * n_col + col`, bit `k` the
+/// coefficient of `X^k`.
+fn bit_leaf_limbs(params: &OuterLab71Params, words: &[u64]) -> Vec<Vec<Ring71Coeff>> {
+    let n_col = params.shape.n_col;
+    par::map_range(params.shape.m_rows, 1, |row| {
+        (0..n_col)
+            .map(|col| {
+                let w = words[row * n_col + col];
+                Ring71Coeff(core::array::from_fn(|k| if k < 64 && (w >> k) & 1 == 1 { Fp::ONE } else { Fp::ZERO }))
+            })
+            .collect()
+    })
+}
+
+/// Complete a packed bit [`OuterLab71ProverState`] from externally computed (GPU) tier-1 row
+/// commitments, equal to [`commit_bits_packed`]'s when `tier1` is `A` times the bit leaves.
+/// `tier1_muls` counts the `m_rows * n_col * kappa_1` ring products such a tier-1 takes.
+pub fn commit_bits_packed_with_tier1(
+    params: &OuterLab71Params,
+    words: &[u64],
+    tier1: Vec<Vec<Ring71Coeff>>,
+    blinder_seed: [u8; 32],
+) -> OuterLab71ProverState {
+    let shape = params.shape;
+    assert_eq!(shape.mask_counts, 0, "bridge-masked bit columns commit through commit_bits_packed_with_mask");
+    assert_eq!(words.len(), shape.num_rings());
+    assert_eq!(tier1.len(), shape.m_rows, "tier1 row count");
+    assert!(tier1.iter().all(|row| row.len() == shape.kappa_1), "tier1 rank");
+    finish_root(
+        params,
+        ColumnKind::Bit,
+        bit_evals(params, words),
+        PackedWitness::Bits(words.to_vec()),
+        bit_leaf_limbs(params, words),
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        shape.m_rows * shape.n_col * shape.kappa_1,
+        0,
     )
 }
 

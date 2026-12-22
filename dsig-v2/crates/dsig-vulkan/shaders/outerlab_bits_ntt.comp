@@ -1,0 +1,108 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Ring71 OuterLab71 tier-1 leaf witness of a packed {0,1} bit column (one leaf limb,
+// dsig_lattice_pcs::commit::commit_bits_packed): leaf ring q is the 64 bits of word q
+// (bit k the coefficient of X^k, coefficients 64..70 zero), transformed by Ring71Coeff::to_ntt
+// into its 144 CRT evaluation slots at ring index q of `leaves` (q = row * n_col + col, the
+// [rows][cols][144] layout outerlab_ajtai.comp reads with cols = n_col).
+// 64-thread workgroups, each taking words q = group, group + groups, ... (a dispatch has at most
+// 65535 groups; 2^22 scalars are 65536 words). Every input is valid, so there is no error flag.
+// Tables layout (u64): c_pow[16] | g_pow[16] | omega_stages[7][64].
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Words { uint64_t words[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Leaves { uint64_t leaves[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tables { uint64_t tables[]; };
+
+layout(push_constant) uniform Push {
+    uint rings;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared uint64_t raw[64];
+shared uint64_t lo[128];
+shared uint64_t hi[16];
+
+uint rev7(uint i) {
+    return bitfieldReverse(i) >> 25;
+}
+
+uint rev4(uint i) {
+    return bitfieldReverse(i) >> 28;
+}
+
+void transform(uint t, uint q) {
+    uint64_t b = (words[q] >> t) & 1ul;
+    raw[t] = b;
+    lo[rev7(t)] = b;
+    lo[rev7(64u + t)] = 0ul;
+    barrier();
+
+    // 128-point radix-2 NTT (7 stages, 64 butterflies/stage).
+    [[unroll]] for (uint s = 0u; s < 7u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint base = (t / half_len) * len;
+        uint j = t % half_len;
+        uint64_t u = lo[base + j];
+        uint64_t v = fp_mul(lo[base + j + half_len], tables[32u + 64u * s + j]);
+        barrier();
+        lo[base + j] = fp_add(u, v);
+        lo[base + j + half_len] = fp_sub(u, v);
+        barrier();
+    }
+
+    // Coset fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT (coefficients 64..70 are zero).
+    if (t < 16u) {
+        uint64_t acc = raw[t];
+        acc = fp_add(acc, fp_mul(raw[16u + t], tables[1u]));
+        acc = fp_add(acc, fp_mul(raw[32u + t], tables[2u]));
+        acc = fp_add(acc, fp_mul(raw[48u + t], tables[3u]));
+        hi[rev4(t)] = fp_mul(acc, tables[16u + t]);
+    }
+    barrier();
+
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint64_t u = 0ul;
+        uint64_t v = 0ul;
+        uint base = 0u;
+        uint j = 0u;
+        if (t < 8u) {
+            base = (t / half_len) * len;
+            j = t % half_len;
+            u = hi[base + j];
+            v = fp_mul(hi[base + j + half_len], tables[32u + 64u * s + j]);
+        }
+        barrier();
+        if (t < 8u) {
+            hi[base + j] = fp_add(u, v);
+            hi[base + j + half_len] = fp_sub(u, v);
+        }
+        barrier();
+    }
+
+    uint base_out = q * 144u;
+    leaves[base_out + t] = lo[t];
+    leaves[base_out + 64u + t] = lo[64u + t];
+    if (t < 16u) {
+        leaves[base_out + 128u + t] = hi[t];
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint q = gl_WorkGroupID.x; q < pc.rings; q += gl_NumWorkGroups.x) {
+        transform(t, q);
+        barrier();
+    }
+}

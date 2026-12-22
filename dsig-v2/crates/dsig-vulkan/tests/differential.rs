@@ -313,7 +313,7 @@ fn upload_outerlab_crs_helper(dev: &Device, params: &OuterLab71Params) -> dsig_v
             mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
         }
     }
-    dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap()
+    dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, GENERAL_LIMBS, &mat).unwrap()
 }
 
 fn reduce_tier1_crt(words: &[u64], m_rows: usize, kappa_1: usize) -> Vec<Vec<Ring71Coeff>> {

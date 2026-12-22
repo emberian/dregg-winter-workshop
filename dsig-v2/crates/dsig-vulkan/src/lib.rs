@@ -247,6 +247,7 @@ pub(crate) enum Kernel {
     BinPcsCodeOrder = 84,
     WordLaneRows = 85,
     ZodaTranspose = 86,
+    OuterLab71BitsNtt = 87,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -295,7 +296,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 87] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 88] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -383,6 +384,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 87] = [
     (spirv!("binpcs_code_order"), 2, None, false, false),
     (spirv!("word_lane_rows"), 3, Some(32), true, false),
     (spirv!("zoda_transpose"), 2, None, false, false),
+    (spirv!("outerlab_bits_ntt"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

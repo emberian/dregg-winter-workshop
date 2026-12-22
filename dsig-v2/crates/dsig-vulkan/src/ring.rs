@@ -1,8 +1,10 @@
 //! `Ring71 = Z_{p61}[X] / Phi_71(X)` on the GPU: batched 144-slot CRT forward transforms and
-//! OuterLab71 tier-1 leaf commitments of `commit_fp` (balanced base-`2^11` decomposition, CRT NTT,
-//! dynamic-rank `A_ntt` Ajtai accumulate), bit-identical to `dsig_lattice_pcs::ring71` and
-//! `dsig_lattice_pcs::commit::commit_fp`. Inputs are validated on the device: a word `>= p`
-//! makes the call return [`Error::NonCanonical`].
+//! OuterLab71 tier-1 leaf commitments, bit-identical to `dsig_lattice_pcs::ring71` and
+//! `dsig_lattice_pcs::commit`: general `Fp` columns of `commit_fp` (balanced base-`2^11`
+//! decomposition into six limbs, CRT NTT, dynamic-rank `A_ntt` Ajtai accumulate) and packed
+//! `{0, 1}` columns of `commit_bits_packed` (one limb: a 64-bit word is a leaf ring, so the
+//! Ajtai matrix has a sixth of the columns). Field inputs are validated on the device: a word
+//! `>= p` makes the call return [`Error::NonCanonical`].
 //!
 //! [`GpuCrs`] caches the flattened `A_ntt` Ajtai matrix in VRAM across commitments so provers
 //! never re-flatten or re-upload the CRS per witness column.
@@ -57,6 +59,8 @@ pub struct GpuCrs {
     pub m_rows: usize,
     pub n_col: usize,
     pub kappa_1: usize,
+    /// Leaf limbs per leaf ring: [`GENERAL_LIMBS`] for general `Fp` columns, `1` for bit columns.
+    pub leaf_limbs: usize,
     pub rings: usize,
     pub cols: usize,
     pub num_scalars: usize,
@@ -117,20 +121,24 @@ impl Device {
         Ok(outp)
     }
 
-    /// Upload a flattened `kappa_1 x (GENERAL_LIMBS * n_col) x CRT71_LEN` `A_ntt` matrix to VRAM
-    /// once as a reusable [`GpuCrs`].
+    /// Upload a flattened `kappa_1 x (leaf_limbs * n_col) x CRT71_LEN` `A_ntt` matrix to VRAM
+    /// once as a reusable [`GpuCrs`] (`leaf_limbs` is [`GENERAL_LIMBS`] or `1`).
     pub fn upload_outerlab_crs_raw(
         &self,
         m_rows: usize,
         n_col: usize,
         kappa_1: usize,
+        leaf_limbs: usize,
         a_ntt_words: &[u64],
     ) -> Result<GpuCrs, Error> {
         if m_rows == 0 || n_col == 0 || kappa_1 == 0 {
             return Err(Error::Shape("OuterLab71 CRS dimensions must be positive".into()));
         }
+        if leaf_limbs != 1 && leaf_limbs != GENERAL_LIMBS {
+            return Err(Error::Shape(format!("{leaf_limbs} leaf limbs: OuterLab71 has 1 (bits) or {GENERAL_LIMBS}")));
+        }
         let rings = m_rows.checked_mul(n_col).ok_or_else(|| Error::Shape("OuterLab71 rings overflow".into()))?;
-        let cols = GENERAL_LIMBS.checked_mul(n_col).ok_or_else(|| Error::Shape("OuterLab71 cols overflow".into()))?;
+        let cols = leaf_limbs.checked_mul(n_col).ok_or_else(|| Error::Shape("OuterLab71 cols overflow".into()))?;
         let num_scalars = rings
             .checked_mul(LEAF_SCALARS_PER_RING)
             .ok_or_else(|| Error::Shape("OuterLab71 scalars overflow".into()))?;
@@ -147,12 +155,18 @@ impl Device {
         let mat_bytes = words_as_bytes(a_ntt_words);
         let a_buf = self.buffer(mat_bytes.len() as u64)?;
         self.run_with(&[Step::Upload(&a_buf, mat_bytes)], |_| ())?;
-        Ok(GpuCrs { a_buf, m_rows, n_col, kappa_1, rings, cols, num_scalars })
+        Ok(GpuCrs { a_buf, m_rows, n_col, kappa_1, leaf_limbs, rings, cols, num_scalars })
     }
 
     /// Tier-1 leaf commitments over raw evaluation words using a VRAM-cached [`GpuCrs`],
     /// returning `m_rows * kappa_1 * CRT71_LEN` canonical CRT evaluation words (`Ring71Acc` slots).
     pub fn outerlab_tier1_crt_words(&self, crs: &GpuCrs, evals: &[u64]) -> Result<Vec<u64>, Error> {
+        if crs.leaf_limbs != GENERAL_LIMBS {
+            return Err(Error::Shape(format!(
+                "a general Fp column needs a CRS of {GENERAL_LIMBS} leaf limbs, this one has {}",
+                crs.leaf_limbs
+            )));
+        }
         if evals.len() != crs.num_scalars {
             return Err(Error::Shape(format!("{} evaluations, CRS expects {}", evals.len(), crs.num_scalars)));
         }
@@ -199,6 +213,51 @@ impl Device {
     /// [`Self::outerlab_tier1_crt_words`] over canonical `Fp` evaluations.
     pub fn outerlab_tier1_crt_fp(&self, crs: &GpuCrs, evals: &[Fp]) -> Result<Vec<u64>, Error> {
         self.with_fp_words(evals, |words| self.outerlab_tier1_crt_words(crs, words))
+    }
+
+    /// Tier-1 leaf commitments of a packed `{0, 1}` column (`words[q]` bit `k` is scalar
+    /// `64 q + k`) using a one-limb [`GpuCrs`]: each word becomes a leaf ring and its CRT image
+    /// on the device, then the Ajtai accumulate of [`Self::outerlab_tier1_crt_words`] over
+    /// `n_col` columns. Returns `m_rows * kappa_1 * CRT71_LEN` canonical CRT words.
+    pub fn outerlab_tier1_crt_bits(&self, crs: &GpuCrs, words: &[u64]) -> Result<Vec<u64>, Error> {
+        if crs.leaf_limbs != 1 {
+            return Err(Error::Shape(format!(
+                "a bit column needs a CRS of one leaf limb, this one has {}",
+                crs.leaf_limbs
+            )));
+        }
+        if words.len() != crs.rings {
+            return Err(Error::Shape(format!("{} bit words, CRS expects {}", words.len(), crs.rings)));
+        }
+        let in_bytes = words_as_bytes(words);
+        let tbuf = self.ntt_tables_buffer()?;
+        let wbuf = self.buffer(in_bytes.len() as u64)?;
+        let leaves = self.buffer((crs.rings * CRT71_LEN * 8) as u64)?;
+        let out_len = (crs.m_rows * crs.kappa_1 * CRT71_LEN * 8) as u64;
+        let obuf = self.buffer(out_len)?;
+        let rings = crate::to_u32(crs.rings, "rings")?;
+        // outerlab_bits_ntt.comp strides over the words, so the dispatch stays within 65535 groups.
+        let ntt_groups = rings.min(65_535);
+        let groups_per_row = crs.kappa_1.div_ceil(2);
+        let steps = [
+            Step::Upload(&wbuf, in_bytes),
+            Step::TimerStart,
+            Step::Dispatch(Kernel::OuterLab71BitsNtt, vec![&wbuf, &leaves, tbuf], [rings, 0, 0, 0], ntt_groups),
+            Step::Dispatch(
+                Kernel::OuterLab71Ajtai,
+                vec![&crs.a_buf, &leaves, &obuf],
+                [
+                    crate::to_u32(crs.m_rows, "m_rows")?,
+                    crate::to_u32(crs.cols, "cols")?,
+                    crate::to_u32(crs.kappa_1, "kappa_1")?,
+                    crate::to_u32(groups_per_row, "groups_per_row")?,
+                ],
+                crate::to_u32(crs.m_rows * groups_per_row * 3, "ajtai workgroups")?,
+            ),
+            Step::TimerStop,
+            Step::Download(&obuf, 0, out_len),
+        ];
+        self.run_with(&steps, |slices| copy_bytes_to_words(slices[0]))
     }
 }
 

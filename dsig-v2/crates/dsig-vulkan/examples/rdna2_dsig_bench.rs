@@ -165,7 +165,7 @@ fn main() {
                 mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
             }
         }
-        let crs = dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap();
+        let crs = dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, GENERAL_LIMBS, &mat).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let evals: Vec<Fp> = (0..1usize << nv).map(|_| rng.fp()).collect();
         let reduce = |words: &[u64]| -> Vec<Vec<Ring71Coeff>> {
