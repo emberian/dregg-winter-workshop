@@ -28,6 +28,10 @@ rand = { version = "0.8", optional = true }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false }
 
+[dev-dependencies]
+# Device keys and signatures for tests/solanasquared_pq_wallet_batch.rs, checked by `mldsa65`.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+
 # The workspace lint set, plus `target_os = "solana"` as an expected cfg (the KEM is not built for
 # SBF; see `src/lib.rs`).
 [lints.rust]
