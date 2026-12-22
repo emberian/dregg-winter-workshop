@@ -1,4 +1,5 @@
 import Dsig.Emit.RealCryptoDescriptors
+import Dsig.Emit.Sha256Fast
 
 /-! # SHA-256 of a byte string
 
@@ -7,7 +8,11 @@ big-endian words of §5.2.1, and the iteration of §6.2.2 over `sha256Compress`,
 `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound_block` is stated about. Keeping the compression
 function itself, rather than a copy, is what lets the coprocessor's theorem and every relation
 stated over these bytes meet. `PanZk.Passkey` re-exports these names (`PanZk.Passkey.sha256` is
-`Dsig.Sha256.sha256`); `Dsig.Bls12381.HashToCurve` builds RFC 9380 `expand_message_xmd` on it. -/
+`Dsig.Sha256.sha256`); `Dsig.Bls12381.HashToCurve` builds RFC 9380 `expand_message_xmd` on it.
+
+Compiled, `sha256` runs the array forms of the compression function
+(`Dsig.Emit.RealCrypto.sha256Compress_eq_fast`) and of `blockWords` (`blockWords_eq_fast`), both
+`@[csimp]` equalities; the definitions and every theorem about them are unchanged. -/
 
 namespace Dsig.Sha256
 
@@ -36,6 +41,17 @@ def word32 (b0 b1 b2 b3 : UInt8) : UInt32 :=
 def blockWords (b : List UInt8) : Vector UInt32 16 :=
   Vector.ofFn fun i : Fin 16 =>
     word32 (b.getD (4 * i) 0) (b.getD (4 * i + 1) 0) (b.getD (4 * i + 2) 0) (b.getD (4 * i + 3) 0)
+
+/-- `blockWords` reading the block's bytes from an array. -/
+def blockWordsFast (b : List UInt8) : Vector UInt32 16 :=
+  let a := b.toArray
+  Vector.ofFn fun i : Fin 16 =>
+    word32 (a.getD (4 * i) 0) (a.getD (4 * i + 1) 0) (a.getD (4 * i + 2) 0) (a.getD (4 * i + 3) 0)
+
+/-- Compiled code reads a block's words from an array. -/
+@[csimp] theorem blockWords_eq_fast : @blockWords = @blockWordsFast := by
+  funext b
+  simp [blockWords, blockWordsFast, Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD]
 
 /-- The 64-byte blocks of a byte string. -/
 def blocks64 (bs : List UInt8) : List (List UInt8) :=
