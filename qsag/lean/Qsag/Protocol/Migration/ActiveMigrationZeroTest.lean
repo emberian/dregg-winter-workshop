@@ -4117,11 +4117,11 @@ theorem ceremony_false_repetition_accepting_coins_bound
   exact Nat.le_trans hLe hB
 
 /-- Fold coins: all of `GF(2^128)` (`squeeze_u128`, `outer_mpc.rs:236-240, 1818-1823`). -/
-def productionFoldCoins : List RustGf128 := (List.finRange (2 ^ 128)).map BitVec.ofFin
+noncomputable def productionFoldCoins : List RustGf128 := (List.finRange (2 ^ 128)).map BitVec.ofFin
 
 /-- Base coins: the nonzero elements (`squeeze_nonzero_u128`, `outer_mpc.rs:242-249,
     2039-2044`). -/
-def productionBaseCoins : List RustGf128 :=
+noncomputable def productionBaseCoins : List RustGf128 :=
   (List.finRange (2 ^ 128 - 1)).map (fun i => BitVec.ofNat 128 (i.val + 1))
 
 theorem productionFoldCoins_card : productionFoldCoins.length = 2 ^ 128 := by

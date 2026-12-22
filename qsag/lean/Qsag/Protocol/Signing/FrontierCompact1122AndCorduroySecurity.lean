@@ -2567,7 +2567,7 @@ private def witCompact1122H : FrontierHashSuite :=
 
 private def witCompact1122Sk : FrontierSecretKey := ⟨1#256, 2#256, 3#256⟩
 
-private def witCompact1122Sig : FrontierSignature :=
+private noncomputable def witCompact1122Sig : FrontierSignature :=
   (signFrontierFts witCompact1122H compact1122Params witCompact1122Sk 0#256 0 [1]).getD ⟨0#256, 0, []⟩
 
 private theorem witSignGetD_of_dom (H : FrontierHashSuite) (p : FrontierFtsParams)
@@ -2625,16 +2625,16 @@ private def witEpochM2 : List UInt8 := cshakeEpochVoteHasher 0#256 0 1#256 0#256
 private def witEpochH : FrontierHashSuite :=
   prehashFaultSuite (cshakeFrontierHashSuite compact1122Params) witEpochM1 witEpochM2
 
-private def witEpochPk : FrontierPublicKey :=
+private noncomputable def witEpochPk : FrontierPublicKey :=
   deriveFrontierPk witEpochH compact1122Params witCompact1122Sk
 
-private def witEpochSig : FrontierSignature :=
+private noncomputable def witEpochSig : FrontierSignature :=
   (signFrontierFts witEpochH compact1122Params witCompact1122Sk 0#256 0 witEpochM1).getD ⟨0#256, 0, []⟩
 
-private def witEpochRec0 : HonestEpochRecord :=
+private noncomputable def witEpochRec0 : HonestEpochRecord :=
   ⟨witCompact1122Sk, 0#256, 0, 0#256, 0#256, ⟨⟨0, 0#256⟩, 0#256, witEpochSig⟩⟩
 
-private def witEpochAdvV : RotatedEpochVote := ⟨⟨0, 0#256⟩, 1#256, witEpochSig⟩
+private noncomputable def witEpochAdvV : RotatedEpochVote := ⟨⟨0, 0#256⟩, 1#256, witEpochSig⟩
 
 private theorem witEpoch_hSign :
     signFrontierFts witEpochH compact1122Params witCompact1122Sk 0#256 0 witEpochM1 = some witEpochSig :=
