@@ -71,10 +71,10 @@ theorem opBit_rotOp (k b : Nat) (hb : b < 64) : opBit (rotOp k) b = some ((b + 6
     show some b = some ((b + 64 - 0) % 64)
     rw [Nat.sub_zero, Nat.add_mod_right, Nat.mod_eq_of_lt hb]
   · rw [if_neg h]
-    show some ((b + (UInt8.ofNat (64 - k % 64)).toNat % 64 % 64) % 64) = _
+    show some ((b + (UInt8.ofNat (64 - k % 64)).toNat % 64) % 64) = _
     have : (UInt8.ofNat (64 - k % 64)).toNat = 64 - k % 64 := by
       rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-    rw [this, Nat.mod_eq_of_lt (show 64 - k % 64 < 64 by omega), Nat.mod_eq_of_lt (show 64 - k % 64 < 64 by omega)]
+    rw [this, Nat.mod_eq_of_lt (show 64 - k % 64 < 64 by omega)]
     congr 2; omega
 
 /-- A cyclic sum read from either end. -/

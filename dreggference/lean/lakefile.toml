@@ -1,6 +1,6 @@
 name = "dreggference"
 version = "0.1.0"
-defaultTargets = ["Dreggference", "BankDifference", "BankGate", "BankResearch", "EvmWrite"]
+defaultTargets = ["Dreggference", "BankGate", "BankResearch", "EvmWrite"]
 
 [[lean_lib]]
 name = "Dreggference"
@@ -53,12 +53,6 @@ name = "evm-census"
 root = "Dreggference.Evm.CensusMain"
 
 # Research and gate modules outside Dreggference/, under their own module names.
-# consensus/research/difference: the bank difference relation the gate and bank research use.
-[[lean_lib]]
-name = "BankDifference"
-srcDir = "../../consensus/research/difference"
-roots = ["Difference"]
-
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
 [[lean_lib]]
 name = "BankGate"

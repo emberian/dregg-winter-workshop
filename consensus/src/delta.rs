@@ -363,7 +363,7 @@ mod tests {
     }
 
     // Independent encoding, no per-term reduction. Mirrors the integer
-    // sum in research/difference/Difference.lean before the final modulo.
+    // sum in panzk/lean/Solana/Difference.lean before the final modulo.
     fn integer_sum(raw: Vector, rows: &[Change]) -> Vector {
         let mut support = HashSet::new();
         let mut words = [0_i64; 1024];

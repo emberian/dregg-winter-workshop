@@ -1,11 +1,12 @@
 # What an incorrect positive would imply
 
 [Difference.lean](../../../panzk/lean/Solana/Difference.lean) checks the algebraic implication in
-[bank binding](../../../docs/notes/solana-bank-binding.md). Run on hbox
-from this directory. The local symlink preserves standalone imports from BankGate and PanZK.
+[bank binding](../../../docs/notes/solana-bank-binding.md). It is the
+module `Solana.Difference` of `panzk/lean`, which the bank gate's Projection.lean and the bank research's
+Fragment.lean import. Run on hbox, the first from `panzk/lean`, the second from this directory.
 
 ```sh
-SWARM_MEM_MAX=3G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 Difference.lean
+SWARM_MEM_MAX=3G swarm-build lake build Solana.Difference
 SWARM_MEM_MAX=3G swarm-build cargo test --locked -j2 --manifest-path ../../Cargo.toml --lib delta::tests::audit
 ```
 

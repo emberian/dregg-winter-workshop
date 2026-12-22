@@ -50,7 +50,7 @@ If a submitted postimage is missing from the actual postimages, its coefficient 
   Subtracting the updates gives $2 L(b) - 2 L(a)=65536$. Dividing by two gives a zero relation modulo $32768$ only. A security argument that silently cancels the two at the original modulus would miss this case. The values here illustrate the algebra of one coordinate. A real relation must hold in all 1,024.
 ]
 
-In `consensus/research/difference/Difference.lean`, `false_positive` constructs this implication for canonical image lists. The public columns here come from hashing encodings that participants can influence. Binding requires hardness of finding a bounded signed second preimage in that setting. The uniform-matrix assumption above supplies no such estimate. Even under binding, the positive observation concerns a changed live image at freeze. A write followed by its undo can leave the sum unchanged.
+In `panzk/lean/Solana/Difference.lean`, `false_positive` constructs this implication for canonical image lists. The public columns here come from hashing encodings that participants can influence. Binding requires hardness of finding a bounded signed second preimage in that setting. The uniform-matrix assumption above supplies no such estimate. Even under binding, the positive observation concerns a changed live image at freeze. A write followed by its undo can leave the sum unchanged.
 
 === The gadget matrix $bold(G)$ and short radix decomposition $bold(G)^(-1)(dot)$
 

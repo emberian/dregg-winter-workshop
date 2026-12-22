@@ -144,7 +144,7 @@ Clock, different deployment, wrong input or payee, and repeated spend.
 ## Reproduce
 
 The Lean checks above and their standard-axiom audit build from
-`dreggference/lean` with `lake build BankDifference BankGate`. The four
+`dreggference/lean` with `lake build BankGate`. The four
 funded replays are recorded in [measured](../../dreggference/scripts/bank_gate/measured);
 the Python courier and replay runner that produced them are in git history
 (`git log -- dreggference/scripts/bank_gate/replay.py`).

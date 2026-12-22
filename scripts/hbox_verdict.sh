@@ -87,6 +87,14 @@ lean_targets() {
   fi
 }
 
+# The jobs of scripts/artifacts.tsv a Lake project's own emitters write inside the project. Its modules
+# may compare those files with their definitions (Dreggference.Evm.P3GraphPins does), Git does not
+# hold them, and the sync keeps this tree's old copies: they are emitted before the project builds.
+lean_own_artifacts() {
+  awk -F'\t' -v p="$1" '!/^#/ && $2 == "lean" && $3 == p {
+    n = split($6, o, " "); for (i = 1; i <= n; i++) if (index(o[i], p "/") == 1) { print $1; next } }' scripts/artifacts.tsv
+}
+
 vulkan_crates() { # root-workspace crates that have a `vulkan` feature
   cargo metadata --locked --no-deps --format-version 1 2>/dev/null \
     | jq -r '.packages[] | select(.features | has("vulkan")) | .name' | sort
@@ -145,7 +153,7 @@ on_hbox() {
   export CARGO_TARGET_DIR=$T MATHLIB_CACHE_DIR=$D/cache/mathlib
   mkdir -p "$LOGDIR" "$MATHLIB_CACHE_DIR"
   : > "$LOGDIR/verdict.tsv"
-  local sel=("$@") steps=() vk=() p q m t rest
+  local sel=("$@") steps=() vk=() p q m t rest own
   [ ${#sel[@]} -eq 0 ] && sel=(lean emit cargo gate)
   mapfile -t projs < <(lean_projects)
   for s in "${sel[@]}"; do
@@ -181,10 +189,13 @@ on_hbox() {
         # (at 1, a pass built one module at a time: 3 of 18 projects in 100 minutes); each module's
         # lean gets one thread through the budget wrapper (LEAN_MODULE_THREADS).
         budget="eval \"\$(bash scripts/lean_budget.sh env $p $D/cache/lean-budget)\"; export LEAN_BUDGET_LOG=$LOGDIR/lean-budget.tsv LEAN_NUM_THREADS=${HBV_LEAN_THREADS:-8} LEAN_MODULE_THREADS=1;"
+        own=$(lean_own_artifacts "$p" | tr '\n' ' ')
+        # A failed emit reddens the step but does not hide the project's own build errors.
+        [ -z "$own" ] || budget="$budget emitted=0; bash scripts/emit-all $own || emitted=1;"
         if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
-          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
         else
-          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
         fi ;;
       emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
       cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets" ;;

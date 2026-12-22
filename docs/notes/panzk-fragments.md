@@ -96,12 +96,11 @@ Only the builder read the original capture. The consumer opened the
 supplied packet directory and its own trusted inputs. Never adopt a
 sender's trusted directory as policy.
 
-For the Lean check, copy consensus/research/difference/Difference.lean and
-panzk/research/bank/Fragment.lean into a private directory on hbox.
+The Lean check, panzk/research/bank/Fragment.lean over panzk/lean/Solana/Difference.lean, is a
+library of the `dreggference/lean` project. On hbox, from there:
 
 ```sh
-SWARM_MEM_MAX=2G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 -o Difference.olean Difference.lean
-LEAN_PATH=. SWARM_MEM_MAX=2G swarm-build lean +leanprover/lean4:v4.37.0-rc2 -j2 Fragment.lean
+SWARM_MEM_MAX=4G swarm-build lake build BankResearch
 ```
 
 ## Controls and limits

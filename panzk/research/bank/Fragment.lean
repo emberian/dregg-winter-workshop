@@ -1,4 +1,4 @@
-import Difference
+import Solana.Difference
 
 /-! The algebraic boundary of the fragment reader. Images here are the
 full preimages extracted from the proof. The observer uses the same

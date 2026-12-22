@@ -460,7 +460,7 @@ theorem rotation_rotOp (k : Nat) : rotation (rotOp k) = some (k % 64) := by
       congr 1
       omega
     · rw [ite_eq_right h]
-      show some ((b + (UInt8.ofNat (64 - k % 64)).toNat % 64 % 64) % 64) = _
+      show some ((b + (UInt8.ofNat (64 - k % 64)).toNat % 64) % 64) = _
       rw [u8_toNat_ofNat _ (by omega)]
       congr 1
       omega
