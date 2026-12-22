@@ -17,7 +17,7 @@ runtime's executor gives exactly that, established in one of three ways, chosen 
   `systemMeaning` is one: a System transfer is a debit.
 * `bytecode`: what the deployed bytecode does, from a run of the word machine with its own invocations
   joined (`bpfExecute_of_tape`), or with no run from a satisfied circuit proved equal to the bytecode
-  (`tokenTransfer_runs`, SPL Token's Transfer).
+  (`tokenTransfer_discharged`, SPL Token's Transfer).
 
 `Discharged.runs` turns each into `Svm.executeInstrN`, push, pop and lamport balance included, and
 `Callee.answers` is the hypothesis `runRec_refines` has for each record of a caller's tape.
@@ -183,55 +183,6 @@ theorem systemTransfer_runs {t t₁ : TxnCtx} {instr : InstrInfo} {amt : Nat} {a
       rw [moved_lamports h'.count h'.acc₀ h'.acc₁ h'.ne (by omega), e]; rfl)]
   rw [e]; rfl
 
-open Trjitt.Decompile SolanaLift.Transfer PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound in
-/-- **An invoked transfer of the deployed SPL Token bytecode**, from a satisfied Transfer circuit: the
-accounts before and after are the ones the circuit's words state, and the units are the bytecode's. -/
-theorem tokenTransfer_runs {s x tt : List Word} (rel : Relation transferStep ports s x tt)
-    (env : ExecEnv) {elf : ByteArray} (rc : RuntimeCertificate env.features elf) (tc : SplToken.Certificate elf)
-    {t t₁ : TxnCtx} {instr : InstrInfo} {pk k₀ k₁ k₂ : Pubkey} {a₀ a₁ a₂ : Account} {n : UInt64}
-    (prog : t.programKey? instr = some pk) (dep : Deployed env t instr elf)
-    (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
-    (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
-    (rules : TransferRules t instr pk a₂) (free cu : Nat) (hcu : cu < 2 ^ 63)
-    (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
-    (budget : heapCost env.heapSize + 76 ≤ cu)
-    (hvas : (SerializeCfg.ofFeatures env.features).vasAdjust = false) (push : t.push instr = .ok t₁)
-    (noSysvar : t.keys.findIdx? (· = Pubkey.sysvarInstructions) = none) :
-    ∃ B' : ByteArray,
-      executeInstrN (free + 1) env t instr cu =
-        ⟨{ writeBack { t₁ with returnData := {} } instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size with
-            stack := t.stack }, cu - heapCost env.heapSize - 76, .ok ()⟩ ∧
-      AccountWords k₀ { a₀ with data := recordData B' 8 165 } (view tt x) srcW ∧
-      AccountWords k₁ { a₁ with data := recordData B' 10512 165 } (view tt x) dstW ∧
-      recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
-  have e := push_spec push noSysvar
-  have ha : ({ t₁ with returnData := {} } : TxnCtx).accounts = t.accounts := by rw [e]
-  have hk : ({ t₁ with returnData := {} } : TxnCtx).keys = t.keys := by rw [e]
-  have hz : ({ t₁ with returnData := {} } : TxnCtx).resizeDelta = t.resizeDelta := by rw [e]
-  have prog₁ : t₁.programKey? instr = some pk := by
-    rw [e]; exact prog
-  have call' := call.of_accounts ha hk
-  obtain ⟨B', hrun, h₀, h₁, -, h₂⟩ := transfer_bpfExecute rel (executeInstrN free env) env rc tc
-    (t := { t₁ with returnData := {} }) prog₁ call' src dst
-    { rules with growth := by rw [hz]; exact rules.growth } cu hcu heap heapMax budget hvas
-  have plain : precompiles.contains pk = false := by rw [rules.program]; decide
-  have hd := dispatch_deployed (executeInstrN free env) env rc prog₁ plain
-    (dep.congr (by rw [e]) (by rw [e])) cu
-  rw [hrun] at hd
-  have count := call.count
-  refine ⟨B', executeInstrN_pushed push noSysvar hd rfl (writeBack_stack _ _ _ _ _) ?_, h₀, h₁, h₂⟩
-  refine instrLamports_congr instr fun j => ?_
-  have hacc : ∀ i, i < instr.accounts.size →
-      ({ t₁ with returnData := {} } : TxnCtx).accounts[idxOf instr i]? = some (transferAcc a₀ a₁ a₂ i) := by
-    intro i hi
-    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl
-    · exact call'.acc₀
-    · exact call'.acc₁
-    · exact call'.acc₂
-  have := writeBack_lamports (buf := B') hacc
-    (fresh_distinct fun i hi => call.fresh i (by omega)) _ (Nat.le_refl _) j
-  exact this.trans (by rw [ha])
-
 end
 
 /-! ## Admitted circuits -/
@@ -382,7 +333,59 @@ theorem Discharged.runs {env : ExecEnv} {free : Nat} {c : Callee} (h : Discharge
 theorem Discharged.answers {env : ExecEnv} {free : Nat} {c : Callee} (h : Discharged env free c) :
     Sim.Answers c.answer (executeInstrN (free + 1) env) := Callee.answers h.runs
 
+section
+open SolanaLift.Refine Trjitt.Decompile SolanaLift.Transfer PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
+
+/-- **An invoked transfer of the deployed SPL Token bytecode is discharged by a satisfied Transfer
+circuit**, with no run: the accounts before and after are the ones the circuit's words state, and the units
+are the bytecode's. -/
+theorem tokenTransfer_discharged {s x tt : List Word} (rel : Relation transferStep ports s x tt)
+    (env : ExecEnv) {elf : ByteArray} (rc : RuntimeCertificate env.features elf) (tc : SplToken.Certificate elf)
+    {t t₁ : TxnCtx} {instr : InstrInfo} {pk k₀ k₁ k₂ : Pubkey} {a₀ a₁ a₂ : Account} {n : UInt64}
+    (prog : t.programKey? instr = some pk) (dep : Deployed env t instr elf)
+    (call : TransferCall t instr k₀ k₁ k₂ a₀ a₁ a₂ (view s x) n)
+    (src : AccountWords k₀ a₀ (view s x) srcW) (dst : AccountWords k₁ a₁ (view s x) dstW)
+    (rules : TransferRules t instr pk a₂) (free cu : Nat) (hcu : cu < 2 ^ 63)
+    (heap : 32768 ≤ env.heapSize) (heapMax : env.heapSize ≤ Svm.heapMax)
+    (budget : heapCost env.heapSize + 76 ≤ cu)
+    (hvas : (SerializeCfg.ofFeatures env.features).vasAdjust = false) (push : t.push instr = .ok t₁)
+    (noSysvar : t.keys.findIdx? (· = Pubkey.sysvarInstructions) = none) :
+    ∃ B' : ByteArray,
+      Discharged env free ⟨t, instr, cu,
+        ⟨{ writeBack { t₁ with returnData := {} } instr B' (transferAcc a₀ a₁ a₂) instr.accounts.size with
+            stack := t.stack }, cu - heapCost env.heapSize - 76, .ok ()⟩⟩ ∧
+      AccountWords k₀ { a₀ with data := recordData B' 8 165 } (view tt x) srcW ∧
+      AccountWords k₁ { a₁ with data := recordData B' 10512 165 } (view tt x) dstW ∧
+      recordData B' (recOff (transferAcc a₀ a₁ a₂) 2) a₂.data.size = a₂.data := by
+  have e := push_spec push noSysvar
+  have ha : ({ t₁ with returnData := {} } : TxnCtx).accounts = t.accounts := by rw [e]
+  have hk : ({ t₁ with returnData := {} } : TxnCtx).keys = t.keys := by rw [e]
+  have hz : ({ t₁ with returnData := {} } : TxnCtx).resizeDelta = t.resizeDelta := by rw [e]
+  have prog₁ : t₁.programKey? instr = some pk := by
+    rw [e]; exact prog
+  have call' := call.of_accounts ha hk
+  obtain ⟨B', hrun, h₀, h₁, -, h₂⟩ := transfer_bpfExecute rel (executeInstrN free env) env rc tc
+    (t := { t₁ with returnData := {} }) prog₁ call' src dst
+    { rules with growth := by rw [hz]; exact rules.growth } cu hcu heap heapMax budget hvas
+  have plain : precompiles.contains pk = false := by rw [rules.program]; decide
+  have count := call.count
+  refine ⟨B', .bytecode rc push noSysvar prog₁ plain (dep.congr (by rw [e]) (by rw [e])) hrun rfl
+    (writeBack_stack _ _ _ _ _) ?_, h₀, h₁, h₂⟩
+  refine instrLamports_congr instr fun j => ?_
+  have hacc : ∀ i, i < instr.accounts.size →
+      ({ t₁ with returnData := {} } : TxnCtx).accounts[idxOf instr i]? = some (transferAcc a₀ a₁ a₂ i) := by
+    intro i hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl
+    · exact call'.acc₀
+    · exact call'.acc₁
+    · exact call'.acc₂
+  have := writeBack_lamports (buf := B') hacc
+    (fresh_distinct fun i hi => call.fresh i (by omega)) _ (Nat.le_refl _) j
+  exact this.trans (by rw [ha])
+
+end
+
 end SolanaLift.Cpi
 
-#assert_std_axioms SolanaLift.Cpi.Discharged.answers SolanaLift.Cpi.tokenTransfer_runs
+#assert_std_axioms SolanaLift.Cpi.Discharged.answers SolanaLift.Cpi.tokenTransfer_discharged
   SolanaLift.Cpi.systemMeaning
