@@ -359,6 +359,7 @@ import Dsig.Compiler.SlabCircuitKat
 import Dsig.Spine.SheetpanObligationDemo
 import Dsig.Prelude.CountingGame
 import Dsig.Crypto.FastBoolSumcheck
+import Dsig.Crypto.DovetailBitLift
 import Dsig.Crypto.CutTheHash
 import Dsig.Crypto.TensorZoda
 import Dsig.Crypto.QromSigAgg
