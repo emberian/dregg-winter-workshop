@@ -1,12 +1,13 @@
 import SailBridge.Alu
+import SailBridge.Free
 
 /-!
 # The pc against Sail
 
-Sail's `step` sets `nextPC := PC + 4` before executing a 4-byte instruction, a jump or
-taken branch overwrites `nextPC` (`jump_to` → `set_next_pc`), and `step` then moves
-`nextPC` into `PC`. `PcAgrees σ s` is that pre-execute state: `PC = s.pc`,
-`nextPC = s.pc + 4`; `RetiresPc` concludes `nextPC = (exec i s).pc`.
+Sail's `step` sets `nextPC := PC + 4` before executing a 32-bit instruction and `PC + 2` before a
+compressed one, a jump or taken branch overwrites `nextPC` (`jump_to` → `set_next_pc`), and `step`
+then moves `nextPC` into `PC`. `PcAgrees σ s len` is that pre-execute state: `PC = s.pc`,
+`nextPC = s.pc + len`; `RetiresPc` concludes `nextPC = (execLen len i s).pc`.
 
 Sail's `jump_to` asserts that a target's bit 0 is clear, and traps on bit 1 only when the
 compressed extension Zca is disabled. This model's configuration supports Zca, so it is enabled
@@ -19,8 +20,8 @@ open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge
 
-def PcAgrees (σ : SState) (s : State) : Prop :=
-  σ.regs.get? Register.PC = some s.pc ∧ σ.regs.get? Register.nextPC = some (s.pc + 4)
+def PcAgrees (σ : SState) (s : State) (len : Word) : Prop :=
+  σ.regs.get? Register.PC = some s.pc ∧ σ.regs.get? Register.nextPC = some (s.pc + len)
 
 /-- Compressed instructions are enabled in `σ`. -/
 def ZcaOn (σ : SState) : Prop := seq (currentlyEnabled .Ext_Zca) σ = .ok true σ
@@ -55,9 +56,9 @@ def RetiresPc (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
   ∃ σ', seq run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
     σ'.regs.get? Register.nextPC = some t.pc ∧ σ'.mem = σ.mem ∧ Frame σ σ'
 
-/-- The classes that do not touch the pc continue at `pc + 4`, which is Sail's `nextPC`. -/
-theorem retiresPc_of_retires {run : SailM ExecutionResult} {σ : SState} {s t : State}
-    (hr : Retires run σ t) (hpc : PcAgrees σ s) (ht : t.pc = s.pc + 4) : RetiresPc run σ t := by
+/-- The classes that do not touch the pc continue at `pc + len`, which is Sail's `nextPC`. -/
+theorem retiresPc_of_retires {run : SailM ExecutionResult} {σ : SState} {s t : State} {len : Word}
+    (hr : Retires run σ t) (hpc : PcAgrees σ s len) (ht : t.pc = s.pc + len) : RetiresPc run σ t := by
   obtain ⟨σ', h1, h2, h3, h4⟩ := hr
   exact ⟨σ', h1, h2, by rw [h4 _ nextPC_ne_xreg, hpc.2, ht], h3, fun r _ hx => h4 r hx⟩
 
@@ -73,17 +74,29 @@ theorem access_aligned {t : BitVec 64} (ht : aligned4 t = true) :
   · rw [show (t.toNat >>> 1 % 2 == 1) = false by
       rw [beq_eq_false_iff_ne, Nat.shiftRight_eq_div_pow]; omega]; rfl
 
-/-- Sail's `jump_to` an aligned target, with Zca on: `nextPC := target`, retire. -/
-theorem jump_to_eq (σ : SState) (t : BitVec 64) (hz : ZcaOn σ) (ht : aligned4 t = true) :
+theorem access_even {t : BitVec 64} (ht : aligned2 t = true) : Sail.BitVec.access t 0 = 0#1 := by
+  have h2 : t.toNat % 2 = 0 := by
+    simp only [aligned2, beq_iff_eq] at ht
+    have := congrArg BitVec.toNat ht
+    simpa [BitVec.extractLsb'_toNat] using this
+  simp only [Sail.BitVec.access]
+  rw [getElem!_pos _ _ (by decide)]
+  simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit]
+  rw [show (t.toNat % 2 == 1) = false by rw [beq_eq_false_iff_ne]; omega]; rfl
+
+/-- Sail's `jump_to` an even target, with Zca on: `nextPC := target`, retire. -/
+theorem jump_to_eq (σ : SState) (t : BitVec 64) (hz : ZcaOn σ) (ht : aligned2 t = true) :
     seq (jump_to t) σ = .ok (.Retire_Success ()) { σ with regs := σ.regs.insert Register.nextPC t } := by
-  obtain ⟨h0, h1⟩ := access_aligned ht
+  have h0 := access_even ht
   simp only [ZcaOn] at hz
+  cases h1 : bit_to_bool (Sail.BitVec.access t 1) <;>
   simp [jump_to, ext_control_check_pc, SailME.run, Sail.ArchSem.PreSail.PreSailME.run, h0, h1,
-    sail_assert, Sail.ArchSem.PreSail.sail_assert, bit_to_bool, bool_bit_backwards, andM, toBool,
+    sail_assert, Sail.ArchSem.PreSail.sail_assert, bool_bit_backwards, andM, toBool,
     hz, LeanRV64D.not, liftM, monadLift, MonadLift.monadLift,
     Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME, Sail.ArchSem.PreSail.instMonadLiftPreSailMPreSailME.lift,
     bind, Sail.ArchSem.FreeM.bind, pure, set_next_pc, writeReg, Sail.ArchSem.PreSail.writeReg, seq_bind, seq_freeBind, seq_pure, seq_impure_regWrite,
-    writeReg_eq, EStateM.bind, EStateM.pure, redirect_callback, sail_branch_announce, RETIRE_SUCCESS]
+    writeReg_eq, EStateM.bind, EStateM.pure, redirect_callback, sail_branch_announce, RETIRE_SUCCESS,
+    Free.bind_assoc, Free.run_bind_lift]
 
 /-- Writing a Sail register that is not an integer register keeps the agreement. -/
 theorem agrees_insert_other {σ : SState} {s : State} (h : Agrees σ s) {r : Register}

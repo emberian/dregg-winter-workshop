@@ -1,6 +1,7 @@
 import RvLift.Isa.Machine
 import RvLift.Isa.Instr
 import RvLift.Isa.Decode
+import RvLift.Isa.Decode16
 import RvLift.Isa.Exec
 import RvLift.Isa.MemLemmas
 import RvLift.Isa.DecodeLemmas

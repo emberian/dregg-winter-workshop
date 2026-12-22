@@ -45,7 +45,7 @@ def abs (s : IState) : State where
   if r = 0 then s else { s with regs := s.regs.set r.1 v }
 
 @[inline] def setPc (s : IState) (pc : UInt64) : IState := { s with pc := pc }
-@[inline] def nextPc (s : IState) : IState := { s with pc := s.pc + 4 }
+@[inline] def nextPc (s : IState) (len : UInt64 := 4) : IState := { s with pc := s.pc + len }
 @[inline] def stop (s : IState) (f : Fault) : IState := { s with status := .fault f }
 
 theorem toBitVec_reg (s : IState) (r : Reg) : (s.reg r).toBitVec = s.abs.reg r := by
@@ -65,20 +65,20 @@ theorem abs_setReg (s : IState) (r : Reg) (v : UInt64) :
       simp [h, this]
 
 theorem abs_setPc (s : IState) (pc : UInt64) : (s.setPc pc).abs = s.abs.setPc pc.toBitVec := rfl
-theorem abs_nextPc (s : IState) : s.nextPc.abs = s.abs.nextPc := rfl
+theorem abs_nextPc (s : IState) (len : UInt64) : (s.nextPc len).abs = s.abs.nextPc len.toBitVec := rfl
 theorem abs_stop (s : IState) (f : Fault) : (s.stop f).abs = s.abs.stop f := rfl
 theorem abs_pc (s : IState) : s.pc.toBitVec = s.abs.pc := rfl
 theorem abs_status (s : IState) : s.abs.status = s.status := rfl
 
 end IState
 
-@[inline] def alignedU (a : UInt64) : Bool := a &&& 3 == 0
+@[inline] def alignedU (a : UInt64) : Bool := a &&& 1 == 0
 
-theorem alignedU_eq (a : UInt64) : alignedU a = aligned4 a.toBitVec := by
-  rw [alignedU, aligned4, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← UInt64.toNat_inj,
+theorem alignedU_eq (a : UInt64) : alignedU a = aligned2 a.toBitVec := by
+  rw [alignedU, aligned2, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← UInt64.toNat_inj,
     ← BitVec.toNat_inj]
-  have e3 : (3 : UInt64).toNat = 2 ^ 2 - 1 := rfl
-  simp only [UInt64.toNat_and, e3, Nat.and_two_pow_sub_one_eq_mod, UInt64.toNat_zero,
+  have e1 : (1 : UInt64).toNat = 2 ^ 1 - 1 := rfl
+  simp only [UInt64.toNat_and, e1, Nat.and_two_pow_sub_one_eq_mod, UInt64.toNat_zero,
     BitVec.extractLsb'_toNat, Nat.shiftRight_zero, UInt64.toNat_toBitVec]
   rfl
 
@@ -162,42 +162,43 @@ theorem abs_ecallI (s : IState) : (ecallI s).abs = ecallExec s.abs := by
   · simp only [h6, ite_true]; rfl
   · simp only [h6, ite_false]; rfl
 
-/-- One instruction, on the concrete machine. -/
-def execI (i : Instr) (s : IState) : IState :=
+/-- One instruction of `len` bytes, on the concrete machine. -/
+def execI (len : UInt64) (i : Instr) (s : IState) : IState :=
   match i with
-  | .rtype op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc
-  | .itype op rd rs1 imm => (s.setReg rd (op.evalU (s.reg rs1) (immI64 imm))).nextPc
-  | .shiftiop op rd rs1 sh => (s.setReg rd (op.evalU (s.reg rs1) (ofField sh))).nextPc
-  | .rtypew op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc
-  | .shiftiwop op rd rs1 sh => (s.setReg rd (op.evalWU (s.reg rs1) (ofField sh))).nextPc
-  | .addiw rd rs1 imm => (s.setReg rd (addiwU (s.reg rs1) (immI64 imm))).nextPc
-  | .utype .lui rd imm => (s.setReg rd (immU64 imm)).nextPc
-  | .utype .auipc rd imm => (s.setReg rd (s.pc + immU64 imm)).nextPc
+  | .rtype op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc len
+  | .itype op rd rs1 imm => (s.setReg rd (op.evalU (s.reg rs1) (immI64 imm))).nextPc len
+  | .shiftiop op rd rs1 sh => (s.setReg rd (op.evalU (s.reg rs1) (ofField sh))).nextPc len
+  | .rtypew op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc len
+  | .shiftiwop op rd rs1 sh => (s.setReg rd (op.evalWU (s.reg rs1) (ofField sh))).nextPc len
+  | .addiw rd rs1 imm => (s.setReg rd (addiwU (s.reg rs1) (immI64 imm))).nextPc len
+  | .utype .lui rd imm => (s.setReg rd (immU64 imm)).nextPc len
+  | .utype .auipc rd imm => (s.setReg rd (s.pc + immU64 imm)).nextPc len
   | .jal rd imm =>
     let t := s.pc + immJ64 imm
-    if alignedU t then (s.setReg rd (s.pc + 4)).setPc t
+    if alignedU t then (s.setReg rd (s.pc + len)).setPc t
     else s.stop (.jumpMisaligned s.pc.toBitVec t.toBitVec)
   | .jalr rd rs1 imm =>
     let t := (s.reg rs1 + immI64 imm) &&& ~~~1
-    if alignedU t then (s.setReg rd (s.pc + 4)).setPc t
+    if alignedU t then (s.setReg rd (s.pc + len)).setPc t
     else s.stop (.jumpMisaligned s.pc.toBitVec t.toBitVec)
   | .branch op rs1 rs2 imm =>
     if op.condU (s.reg rs1) (s.reg rs2) then
       let t := s.pc + immB64 imm
       if alignedU t then s.setPc t else s.stop (.jumpMisaligned s.pc.toBitVec t.toBitVec)
-    else s.nextPc
-  | .load op rd rs1 imm => (s.setReg rd (loadI op s.mem (s.reg rs1 + immI64 imm))).nextPc
+    else s.nextPc len
+  | .load op rd rs1 imm => (s.setReg rd (loadI op s.mem (s.reg rs1 + immI64 imm))).nextPc len
   | .store op rs1 rs2 imm =>
-    { s with mem := storeI op s.mem (s.reg rs1 + immI64 imm) (s.reg rs2) }.nextPc
-  | .mul op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc
-  | .mulw op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc
-  | .fence => s.nextPc
+    { s with mem := storeI op s.mem (s.reg rs1 + immI64 imm) (s.reg rs2) }.nextPc len
+  | .mul op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc len
+  | .mulw op rd rs1 rs2 => (s.setReg rd (op.evalU (s.reg rs1) (s.reg rs2))).nextPc len
+  | .fence => s.nextPc len
   | .ecall => ecallI s
   | .ebreak => s.stop (.ebreak s.pc.toBitVec)
 
-theorem abs_execI (i : Instr) (s : IState) : (execI i s).abs = exec i s.abs := by
-  rw [exec]
-  cases i <;> simp only [sem, Sem.run, Sem.apply, Sem.jumpTo, Term.eval, Term.eval_pcPlus,
+theorem abs_execI (len : UInt64) (i : Instr) (s : IState) :
+    (execI len i s).abs = execLen len.toBitVec i s.abs := by
+  rw [execLen]
+  cases i <;> simp only [semAt, Sem.run, Sem.apply, Sem.jumpTo, Term.eval, Term.eval_pcPlus,
     Term.eval_addr, Op1.eval, Op2.eval]
   case rtype op rd rs1 rs2 =>
     simp only [execI, abs_nextPc, abs_setReg, toBitVec_ROp_evalU, toBitVec_reg]
@@ -218,16 +219,15 @@ theorem abs_execI (i : Instr) (s : IState) : (execI i s).abs = exec i s.abs := b
     simp only [execI, alignedU_eq, UInt64.toBitVec_add, toBitVec_immJ64, abs_pc,
       apply_ite IState.abs]
     refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
-    rw [abs_setPc, abs_setReg]; simp only [UInt64.toBitVec_add, toBitVec_immJ64, abs_pc]; rfl
+    rw [abs_setPc, abs_setReg]; simp only [UInt64.toBitVec_add, toBitVec_immJ64, abs_pc]
   case jalr rd rs1 imm =>
     have t1 : UInt64.toBitVec 1 = 1 := rfl
-    have t4 : UInt64.toBitVec 4 = 4 := rfl
     simp only [execI, ROp.eval, alignedU_eq, UInt64.toBitVec_add, UInt64.toBitVec_and,
       UInt64.toBitVec_not, toBitVec_immI64, toBitVec_reg, t1, apply_ite IState.abs]
     refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
     rw [abs_setPc, abs_setReg]
     simp only [UInt64.toBitVec_add, UInt64.toBitVec_and, UInt64.toBitVec_not, toBitVec_immI64,
-      toBitVec_reg, abs_pc, t1, t4]
+      toBitVec_reg, abs_pc, t1]
   case branch op rs1 rs2 imm =>
     simp only [execI, BOp.condU_eq, toBitVec_reg, apply_ite IState.abs]
     refine ite_congr rfl (fun _ => ?_) (fun _ => rfl)
@@ -258,37 +258,42 @@ theorem toBitVec_fetchI (s : IState) : (fetchI s).toBitVec = fetch s.abs := by
     s.mem.abs.read32 s.pc.toBitVec
   rw [BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq]
 
-/-- A decoded instruction with the word it decodes from. -/
-abbrev Decoded := {p : UInt32 × Instr // decode p.1.toBitVec = some p.2}
+/-- The instruction that starts at the 32 bits `w`, with its length as a machine word. -/
+def decodeU (w : UInt32) : Option (Instr × UInt64) :=
+  (decodeWord w.toBitVec).map fun p => (p.1, ⟨p.2⟩)
+
+/-- A decoded instruction with the 32 bits it decodes from. -/
+abbrev Decoded := {p : UInt32 × Instr × UInt64 // decodeU p.1 = some p.2}
 
 def Decoded.mk? (w : UInt32) : Option Decoded :=
-  match h : decode w.toBitVec with
+  match h : decodeU w with
   | some i => some ⟨(w, i), h⟩
   | none => none
 
-/-- Words decoded ahead of the run, by `(pc - base) / 4`. The runner still fetches the word
-at the pc from memory and uses an entry only when its word is that word, so the cache
-needs no relation to memory: each entry carries `decode w = some i`. -/
+/-- Instructions decoded ahead of the run, by `(pc - base) / 2`: an instruction may start at any
+halfword. The runner still fetches the 32 bits at the pc from memory and uses an entry only when
+its word is those bits, so the cache needs no relation to memory: each entry carries
+`decodeU w = some p`. -/
 structure DCache where
   base : UInt64
   arr : Array (Option Decoded)
 
 def DCache.empty : DCache := ⟨0, #[]⟩
 
-/-- Decode words `[base, base + 4 n)` of memory `m`. -/
+/-- Decode at the `n` halfwords from `base` of memory `m`. -/
 def DCache.build (m : PMem) (base : UInt64) (n : Nat) : DCache :=
-  ⟨base, (Array.range n).map fun k => Decoded.mk? (m.read32F (base + 4 * k.toUInt64)).toUInt32⟩
+  ⟨base, (Array.range n).map fun k => Decoded.mk? (m.read32F (base + 2 * k.toUInt64)).toUInt32⟩
 
-@[inline] def DCache.decodeAt (c : DCache) (pc : UInt64) (w : UInt32) : Option Instr :=
-  let k := ((pc - c.base) >>> 2).toNat
+@[inline] def DCache.decodeAt (c : DCache) (pc : UInt64) (w : UInt32) : Option (Instr × UInt64) :=
+  let k := ((pc - c.base) >>> 1).toNat
   if h : k < c.arr.size then
     match c.arr[k] with
-    | some e => if e.1.1 = w then some e.1.2 else decode w.toBitVec
-    | none => decode w.toBitVec
-  else decode w.toBitVec
+    | some e => if e.1.1 = w then some e.1.2 else decodeU w
+    | none => decodeU w
+  else decodeU w
 
 theorem DCache.decodeAt_eq (c : DCache) (pc : UInt64) (w : UInt32) :
-    c.decodeAt pc w = decode w.toBitVec := by
+    c.decodeAt pc w = decodeU w := by
   unfold decodeAt
   simp only []
   split
@@ -305,7 +310,7 @@ def stepI (c : DCache) (s : IState) : IState :=
   | .running =>
     if alignedU s.pc then
       match c.decodeAt s.pc (fetchI s) with
-      | some i => execI i s
+      | some (i, len) => execI len i s
       | none => s.stop (.illegal s.pc.toBitVec (fetchI s).toBitVec)
     else s.stop (.fetchMisaligned s.pc.toBitVec)
   | _ => s
@@ -316,10 +321,11 @@ theorem abs_stepI (c : DCache) (s : IState) : (stepI c s).abs = step s.abs := by
   cases h : s.status with
   | running =>
     simp only [alignedU_eq, abs_pc, toBitVec_fetchI]
-    by_cases ha : aligned4 s.abs.pc
+    by_cases ha : aligned2 s.abs.pc
     · simp only [ha, ite_true]
-      cases hd : decode (fetch s.abs) with
-      | some i => exact abs_execI i s
+      simp only [decodeU, Isa.decodeAt_eq, toBitVec_fetchI]
+      cases hd : decodeWord (fetch s.abs) with
+      | some p => exact abs_execI ⟨p.2⟩ p.1 s
       | none => rfl
     · simp only [ha, Bool.false_eq_true, ite_false]; rfl
   | halted c => rfl

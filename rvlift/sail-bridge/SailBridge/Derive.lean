@@ -5,19 +5,20 @@ import SailBridge.Free
 /-!
 # The table, derived from Sail's `execute`
 
-`derive_sem n (operands) : run table e` takes one decoded instruction form, `run`, a Sail
+`derive_sem n (operands) : run table i` takes one decoded instruction form, `run`, a Sail
 `execute_<class>` applied to symbolic operands, and
 
 1. normalises `seq run σ` (the model's effect tree run by lean-sail's sequential interpreter,
-   `seq`) for a Sail state `σ` holding a specification state `s` (`Agrees σ s`, `PcAgrees σ s`,
+   `seq`) for a Sail state `σ` holding a specification state `s` (`Agrees σ s`, `PcAgrees σ s len`,
    `ZcaOn σ`, `LandingPadsOff σ`) with one fixed simp recipe to `.ok RETIRE_SUCCESS σ'`;
 2. reads `σ'` and reifies it into a `Sem`: an integer-register write `setX σ rd v` becomes
    `write := some (rd, t)`, where `t : Term` is found by matching `v` against the normal forms of
    the table's own operator codes (`Op1`, `Op2`, every constructor, enumeration arguments
    expanded, other arguments holes that must not depend on the state), registers `s.reg r`,
    the pc, and state-free constants;
-3. declares `n.sem : operands → Sem`, the theorem `n.retires : RetiresPc run σ ((n.sem ..).run s)`
-   (checked by the kernel), and `n.table : n.sem .. = e` by `rfl` against the hand table.
+3. declares `n.sem : operands → len → Sem`, the theorem `n.retires : RetiresPc run σ ((n.sem .. len).run s)`
+   (checked by the kernel) for an instruction of any length `len`, and `n.table : n.sem .. len = semAt len i`
+   by `rfl` against the hand table.
 
 The recipe pushes `seq` through the tree's binds (`seq_freeBind`), and the early-return layer's
 run and lift through binds and conditionals (`SailBridge.Free`, applied by unification at
@@ -50,12 +51,12 @@ theorem setReg_pc' (s : State) (r : Reg) (v : Word) : (s.setReg r v).pc = s.pc :
 
 /-- A meaning that writes `rd := t`, stores nothing and falls through, against a Sail run that
 writes `x_rd := t.eval s` and retires. -/
-theorem retiresPc_write {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {rd : Reg}
-    {t : Term} (hw : m.write = some (rd, t)) (hst : m.store = none) (hn : m.next = .fall)
-    (h : Agrees σ s) (hpc : PcAgrees σ s)
+theorem retiresPc_write {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {len : Word} {rd : Reg}
+    {t : Term} (hw : m.write = some (rd, t)) (hst : m.store = none) (hn : m.next = .fall) (hl : m.len = len)
+    (h : Agrees σ s) (hpc : PcAgrees σ s len)
     (hrun : seq run σ = .ok RETIRE_SUCCESS (setX σ rd (t.eval s))) : RetiresPc run σ (m.run s) := by
-  have e : m.run s = (s.setReg rd (t.eval s)).nextPc := by
-    unfold Sem.run Sem.apply; rw [hn, hst, hw]
+  have e : m.run s = (s.setReg rd (t.eval s)).nextPc len := by
+    unfold Sem.run Sem.apply; rw [hn, hst, hw, hl]
   rw [e]
   exact retiresPc_of_retires ⟨_, hrun, retire_agrees h rd _ _ rfl⟩ hpc
     (by simp only [State.nextPc, setReg_pc'])
@@ -93,11 +94,11 @@ theorem sail_extractLsb_toNat {w : Nat} (x : BitVec w) (hi lo : Nat) :
 abbrev nextPcState (σ : SState) (t : BitVec 64) : SState :=
   { σ with regs := σ.regs.insert Register.nextPC t }
 
-/-- A meaning that links `rd := l` and jumps to an aligned `tt`, against a Sail run that sets
+/-- A meaning that links `rd := l` and jumps to an even `tt`, against a Sail run that sets
 `nextPC := tt.eval s`, writes `x_rd := l.eval s` and retires. -/
 theorem retiresPc_jump {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {rd : Reg}
     {l tt : Term} (hw : m.write = some (rd, l)) (hst : m.store = none) (hn : m.next = .jump tt)
-    (ha : aligned4 (tt.eval s) = true) (h : Agrees σ s)
+    (ha : aligned2 (tt.eval s) = true) (h : Agrees σ s)
     (hrun : seq run σ = .ok RETIRE_SUCCESS (jumpState σ rd (l.eval s) (tt.eval s))) :
     RetiresPc run σ (m.run s) := by
   have e : m.run s = (s.setReg rd (l.eval s)).setPc (tt.eval s) := by
@@ -105,15 +106,15 @@ theorem retiresPc_jump {run : SailM ExecutionResult} {σ : SState} {s : State} {
   rw [e]
   exact ⟨_, hrun, jumpState_agrees h rd _ _ _ rfl rfl⟩
 
-/-- A meaning that branches on `op.cond a b` to an aligned `tt` (when taken), against a Sail
+/-- A meaning that branches on `op.cond a b` to an even `tt` (when taken), against a Sail
 run that, on the proposition `P` the condition normalises to, sets `nextPC := tt.eval s` and
 retires, and otherwise retires unchanged. -/
-theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {len : Word}
     {op : BOp} {a b tt : Term} {P : Prop} [Decidable P]
-    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt)
+    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt) (hl : m.len = len)
     (hP : (op.cond (a.eval s) (b.eval s) = true) = P)
-    (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
-    (h : Agrees σ s) (hpc : PcAgrees σ s)
+    (ha : op.cond (a.eval s) (b.eval s) = true → aligned2 (tt.eval s) = true)
+    (h : Agrees σ s) (hpc : PcAgrees σ s len)
     (hrun : seq run σ = if P then .ok RETIRE_SUCCESS
         (nextPcState σ (tt.eval s))
       else .ok RETIRE_SUCCESS σ) :
@@ -125,22 +126,22 @@ theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State}
     rw [e]; rw [if_pos hc] at hrun
     exact ⟨_, hrun, agrees_insert_other h nextPC_ne_xreg _, by simp [State.setPc], rfl,
       frame_insert_nextPC σ _⟩
-  · have e : m.run s = s.nextPc := by
-      simp only [Sem.run, Sem.apply, hn, hst, hw, hc, Bool.false_eq_true, ite_false]
+  · have e : m.run s = s.nextPc len := by
+      simp only [Sem.run, Sem.apply, hn, hst, hw, hl, hc, Bool.false_eq_true, ite_false]
     rw [e]; rw [if_neg hc] at hrun
     exact ⟨σ, hrun, h, hpc.2, rfl, fun _ _ _ => rfl⟩
 
 /-- The same, for a normal form whose `if` is on the negation of the condition. -/
-theorem retiresPc_branch_neg {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+theorem retiresPc_branch_neg {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {len : Word}
     {op : BOp} {a b tt : Term} {P : Prop} [Decidable P]
-    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt)
+    (hw : m.write = none) (hst : m.store = none) (hn : m.next = .branch op a b tt) (hl : m.len = len)
     (hP : (op.cond (a.eval s) (b.eval s) = true) = ¬P)
-    (ha : op.cond (a.eval s) (b.eval s) = true → aligned4 (tt.eval s) = true)
-    (h : Agrees σ s) (hpc : PcAgrees σ s)
+    (ha : op.cond (a.eval s) (b.eval s) = true → aligned2 (tt.eval s) = true)
+    (h : Agrees σ s) (hpc : PcAgrees σ s len)
     (hrun : seq run σ = if P then .ok RETIRE_SUCCESS σ
       else .ok RETIRE_SUCCESS (nextPcState σ (tt.eval s))) :
     RetiresPc run σ (m.run s) :=
-  retiresPc_branch hw hst hn hP ha h hpc (by rw [ite_not]; exact hrun)
+  retiresPc_branch hw hst hn hl hP ha h hpc (by rw [ite_not]; exact hrun)
 
 theorem ite_run {ε σ α : Type} (P : Prop) [Decidable P] (f g : EStateM ε σ α) (x : σ) :
     (if P then f else g) x = if P then f x else g x := by
@@ -523,14 +524,14 @@ def RetiresMem (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
 
 /-- A meaning that stores `v` at `a` with width `w` and falls through, against a Sail run that
 writes those bytes and retires. -/
-theorem retiresMem_store {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
+theorem retiresMem_store {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem} {len : Word}
     {w : SWidth} {a v : Term} (hw : m.write = none) (hst : m.store = some (w, a, v))
-    (hn : m.next = .fall) (h : Agrees σ s) (hpc : PcAgrees σ s) (hm : MemAgrees σ s)
+    (hn : m.next = .fall) (hl : m.len = len) (h : Agrees σ s) (hpc : PcAgrees σ s len) (hm : MemAgrees σ s)
     (hW : NoWrap (a.eval s) w.bytes)
     (hrun : seq run σ = .ok RETIRE_SUCCESS (storeState σ w (a.eval s) (v.eval s))) :
     RetiresMem run σ (m.run s) := by
-  have e : m.run s = { s with mem := w.store s.mem (a.eval s) (v.eval s) }.nextPc := by
-    unfold Sem.run Sem.apply; rw [hn, hst, hw]
+  have e : m.run s = { s with mem := w.store s.mem (a.eval s) (v.eval s) }.nextPc len := by
+    unfold Sem.run Sem.apply; rw [hn, hst, hw, hl]
   rw [e]
   exact ⟨_, hrun, h, hpc.2, memWrite_agrees hm w _ _ hW, fun _ _ _ => rfl⟩
 
@@ -811,19 +812,6 @@ partial def reify (st : Array Expr) (s : Expr) (cs : Array Cand) (v : Expr) : Te
     return mkApp (mkConst ``RvLift.Isa.Term.imm) v
   throwError "derive_sem: no term for{indentExpr v}"
 
-/-- Reify the Sail state after the run: an integer-register write `setX σ rd v`. -/
-def reifyState (st : Array Expr) (σ s : Expr) (cs : Array Cand) (σ' : Expr) :
-    TermElabM (Expr × Expr × Expr) := do
-  if σ'.isAppOfArity ``RvLift.SailBridge.setX 3 && σ'.appFn!.appFn!.appArg! == σ then
-    let rd := σ'.appFn!.appArg!
-    let t ← reify st s cs σ'.appArg!
-    let tT := mkConst ``RvLift.Isa.Term
-    let storeTy ← mkAppM ``Prod #[mkConst ``RvLift.Isa.SWidth, ← mkAppM ``Prod #[tT, tT]]
-    let sem ← mkAppM ``RvLift.Isa.Sem.mk #[← mkAppM ``Option.some #[← mkAppM ``Prod.mk #[rd, t]],
-      ← mkAppOptM ``Option.none #[some storeTy], mkConst ``RvLift.Isa.Next.fall]
-    return (sem, rd, t)
-  throwError "derive_sem: unrecognised state{indentExpr σ'}"
-
 end Derive
 
 open Lean Parser.Term in
@@ -1018,7 +1006,7 @@ def reifyRun (st : Array Expr) (σ s : Expr) (cs : Array Cand) (bcs : Array Cond
 def tT : Expr := mkConst ``RvLift.Isa.Term
 def evalT (s t : Expr) : Expr := mkApp2 (mkConst ``RvLift.Isa.Term.eval) s t
 
-def mkSem (w : Option (Expr × Expr)) (next : Expr) (st : Option (Expr × Expr × Expr) := none) :
+def mkSem (len : Expr) (w : Option (Expr × Expr)) (next : Expr) (st : Option (Expr × Expr × Expr) := none) :
     MetaM Expr := do
   let wT ← mkAppM ``Prod #[mkConst ``RvLift.Isa.Reg, tT]
   let storeTy ← mkAppM ``Prod #[mkConst ``RvLift.Isa.SWidth, ← mkAppM ``Prod #[tT, tT]]
@@ -1028,16 +1016,16 @@ def mkSem (w : Option (Expr × Expr)) (next : Expr) (st : Option (Expr × Expr �
   let sE ← match st with
     | some (wd, a, v) => mkAppM ``Option.some #[← mkAppM ``Prod.mk #[wd, ← mkAppM ``Prod.mk #[a, v]]]
     | none => mkAppOptM ``Option.none #[some storeTy]
-  mkAppM ``RvLift.Isa.Sem.mk #[wE, sE, next]
+  mkAppM ``RvLift.Isa.Sem.mk #[wE, sE, next, len]
 
-/-- Bring the hypotheses `hA_i : guards → aligned4 t = true` into scope. -/
+/-- Bring the hypotheses `hA_i : guards → aligned2 t = true` into scope. -/
 def withAligned {α} (js : List (List Expr × Expr)) (k : Array Expr → TermElabM α) : TermElabM α :=
   go js 0 #[]
 where
   go : List (List Expr × Expr) → Nat → Array Expr → TermElabM α
     | [], _, acc => k acc
     | (gs, t) :: rest, i, acc => do
-      let al ← mkEq (mkApp (mkConst ``RvLift.Isa.aligned4) t) (mkConst ``Bool.true)
+      let al ← mkEq (mkApp (mkConst ``RvLift.Isa.aligned2) t) (mkConst ``Bool.true)
       let ty := gs.foldr (fun g b => mkForall `_ .default g b) al
       withLocalDeclD (Name.mkSimple s!"hA{i}") ty fun h => go rest (i + 1) (acc.push h)
 
@@ -1093,10 +1081,11 @@ open Lean Meta Elab Command Derive in
     let bcs ← allConds
     let t1 ← IO.monoMsNow
     Term.elabBinders bs fun ops => do
+    withLocalDeclD `len (mkConst ``RvLift.Isa.Word) fun len =>
     withLocalDeclD `σ (mkConst ``RvLift.SailBridge.SState) fun σ =>
     withLocalDeclD `s (mkConst ``RvLift.Isa.State) fun s =>
     withLocalDeclD `h (mkApp2 (mkConst ``RvLift.SailBridge.Agrees) σ s) fun h =>
-    withLocalDeclD `hpc (mkApp2 (mkConst ``RvLift.SailBridge.PcAgrees) σ s) fun hpc =>
+    withLocalDeclD `hpc (mkApp3 (mkConst ``RvLift.SailBridge.PcAgrees) σ s len) fun hpc =>
     withLocalDeclD `hz (mkApp (mkConst ``RvLift.SailBridge.ZcaOn) σ) fun hz =>
     withLocalDeclD `hl (mkApp (mkConst ``RvLift.SailBridge.LandingPadsOff) σ) fun hl =>
     withLocalDeclD `m (mkApp (mkConst ``BitVec) (mkNatLit 64)) fun m =>
@@ -1129,13 +1118,14 @@ open Lean Meta Elab Command Derive in
       let shape ← reifyRun #[σ, s] σ s cs bcs nf
       let slow ← slowMatches.get
       let semE ← match shape with
-        | .write rd t => mkSem (some (rd, t)) (mkConst ``RvLift.Isa.Next.fall)
-        | .jump rd l tt _ => mkSem (some (rd, l)) (mkApp (mkConst ``RvLift.Isa.Next.jump) tt)
+        | .write rd t => mkSem len (some (rd, t)) (mkConst ``RvLift.Isa.Next.fall)
+        | .jump rd l tt _ => mkSem len (some (rd, l)) (mkApp (mkConst ``RvLift.Isa.Next.jump) tt)
         | .branch cc aT bT tt _ _ =>
-          mkSem none (mkApp4 (mkConst ``RvLift.Isa.Next.branch) cc.op aT bT tt)
-        | .store w aT vT _ _ => mkSem none (mkConst ``RvLift.Isa.Next.fall) (some (w, aT, vT))
+          mkSem len none (mkApp4 (mkConst ``RvLift.Isa.Next.branch) cc.op aT bT tt)
+        | .store w aT vT _ _ => mkSem len none (mkConst ``RvLift.Isa.Next.fall) (some (w, aT, vT))
       let t3 ← IO.monoMsNow
       let semN := n.getId ++ `sem
+      let ops := ops.push len
       let semTy ← mkForallFVars ops (mkConst ``RvLift.Isa.Sem)
       let semV ← mkLambdaFVars ops semE
       let dv : DefinitionVal :=
@@ -1149,10 +1139,11 @@ open Lean Meta Elab Command Derive in
       let rflW ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.write) semApp)
       let rflS ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.store) semApp)
       let rflN ← mkEqRefl (mkApp (mkConst ``RvLift.Isa.Sem.next) semApp)
+      let rflL ← mkEqRefl len
       let prf ← match shape with
         | .write rd t =>
           pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresPc_write)
-            #[runE, σ, s, semApp, rd, t, rflW, rflS, rflN, h, hpc, p]
+            #[runE, σ, s, semApp, len, rd, t, rflW, rflS, rflN, rflL, h, hpc, p]
         | .jump rd l tt _ =>
           pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresPc_jump)
             #[runE, σ, s, semApp, rd, l, tt, rflW, rflS, rflN, hAs[0]!, h, p]
@@ -1164,7 +1155,7 @@ open Lean Meta Elab Command Derive in
             mkLambdaFVars #[hc] (mkApp hAs[0]! (← mkEqMP hP hc))
           pure <| mkAppN (mkConst (if neg then ``RvLift.SailBridge.retiresPc_branch_neg
               else ``RvLift.SailBridge.retiresPc_branch))
-            #[runE, σ, s, semApp, cc.op, aT, bT, tt, P, inst, rflW, rflS, rflN, hP, ha, h, hpc, p]
+            #[runE, σ, s, semApp, len, cc.op, aT, bT, tt, P, inst, rflW, rflS, rflN, rflL, hP, ha, h, hpc, p]
         | .store w aT vT aW n => do
           -- the store's expected state, normalised by the same recipe, is Sail's
           let E := mkApp4 (mkConst ``RvLift.SailBridge.storeState) σ w (evalT s aT) (evalT s vT)
@@ -1177,7 +1168,7 @@ open Lean Meta Elab Command Derive in
               isDefEq (← inferType x) (mkApp2 (mkConst ``RvLift.SailBridge.NoWrap) aW n))
             | throwError "derive_sem: no NoWrap hypothesis for the store"
           pure <| mkAppN (mkConst ``RvLift.SailBridge.retiresMem_store)
-            #[runE, σ, s, semApp, w, aT, vT, rflW, rflS, rflN, h, hpc,
+            #[runE, σ, s, semApp, len, w, aT, vT, rflW, rflS, rflN, rflL, h, hpc,
               mkAppN (mkConst ``RvLift.SailBridge.MemRegion.mem) #[σ, s, m, c, hR], hW, hrun]
       let prf ← instantiateMVars prf
       let region := if prf.containsFVar hR.fvarId! then #[m, c, hR] else #[]
@@ -1194,9 +1185,9 @@ open Lean Meta Elab Command Derive in
       let kms ← kernelMs thm
       addDecl thm
       let t5 ← IO.monoMsNow
-      let tblE ← Term.elabTerm tbl (some (mkConst ``RvLift.Isa.Sem))
+      let tblE ← Term.elabTerm tbl (some (mkConst ``RvLift.Isa.Instr))
       Term.synthesizeSyntheticMVarsNoPostponing
-      let tblE ← instantiateMVars tblE
+      let tblE := mkApp2 (mkConst ``RvLift.Isa.semAt) len (← instantiateMVars tblE)
       unless ← isDefEq semApp tblE do
         throwError "derive_sem: derived{indentExpr semE}\nis not the table's{indentExpr (← whnf tblE)}"
       let eqT ← mkForallFVars ops (← mkEq semApp tblE)

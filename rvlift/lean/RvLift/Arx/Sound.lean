@@ -1855,7 +1855,7 @@ memory's and its accesses run against the port memory, the new state describes t
 made once every term is read (`storeAct_ok`), `commit_ok`, and the branch's condition
 (`dirCond_res`, `branchTo_ok`). -/
 theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs dirs' : List Bool}
-    (hm : m.next ≠ .ecall) (h : OkInv cfg inp σ) (hl : σ.liftSem cfg m dirs = some (σ', dirs')) :
+    (hm : m.next ≠ .ecall) (hlen : m.len = 4) (h : OkInv cfg inp σ) (hl : σ.liftSem cfg m dirs = some (σ', dirs')) :
     OkInv cfg inp σ' ∧ St.Le cfg σ σ' ∧ σ'.pcs = σ.pcs ∧
       ∀ s, Agrees s0 P0 inp σ s → (∀ q ∈ σ'.conds.toList, (σ'.b.vals inp).getD q 0 = 1) →
         RomOk cfg s0 σ' → PortOk cfg P0 inp σ' → Agrees s0 P0 inp σ' (m.run s) := by
@@ -1883,8 +1883,8 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
     have hp2 := PortOk.of_le a1 c2 hp
     have hp1 := PortOk.of_le ok1 a2 hp2
     obtain ⟨hw, hs⟩ := ev s ha (fun x hx => hrom x (by rw [c7]; exact hx)) hp1
-    rw [show (m.apply s).nextPc = (m.apply s).setPc (σ.pc + 4) by
-      simp only [State.nextPc, State.setPc, Sem.apply_pc, ha.pc]]
+    rw [show (m.apply s).nextPc m.len = (m.apply s).setPc (σ.pc + 4) by
+      simp only [hlen, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]]
     exact c8 s (g1.agrees ha h hp1) hp2 hw hs
   · -- jump
     obtain ⟨⟨σ1, w, e⟩, he, h2⟩ := Option.bind_eq_some_iff.1 hl
@@ -1913,7 +1913,7 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
         have hv : v = t.eval s := vy s (g1.agrees ha h hp1) hrom2 hp2
         rw [← hv]
         unfold Sem.jumpTo
-        simp only [hal, ↓reduceIte]
+        simp only [aligned2_of_aligned4 hal, ↓reduceIte]
         exact c8 s ((g1.trans g2).agrees ha h hp2) hp3 hw2 hs2
       · cases h3
     · simp at h3
@@ -1973,16 +1973,16 @@ theorem liftSem_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {m : Sem} {dirs di
           · simpa using hb1
         have hv : v = t.eval s := vt s ((ga.trans gb).agrees aa ok1 hpb) hromt hpt
         -- the machine's next state, from the state after the effects at the old pc
-        have hnext : (if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s) else (m.apply s).nextPc) =
+        have hnext : (if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s) else (m.apply s).nextPc m.len) =
             ((m.apply s).setPc σ.pc).setPc (if d then v else σ.pc + 4) := by
           rw [hcd, ← hv]
           cases d
-          · simp only [Bool.false_eq_true, ↓reduceIte, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]
+          · simp only [Bool.false_eq_true, ↓reduceIte, hlen, State.nextPc, State.setPc, Sem.apply_pc, ha.pc]
           · simp only [Bool.true_and, Bool.not_eq_true'] at hal
-            simp only [↓reduceIte, Sem.jumpTo, show aligned4 v = true by
+            simp only [↓reduceIte, Sem.jumpTo, show aligned2 v = true from aligned2_of_aligned4 (by
               cases hv4 : aligned4 v
               · exact absurd hv4 hal
-              · rfl, State.setPc]
+              · rfl), State.setPc]
         rw [hnext, k4]
         exact agrees_move ac c1 rq.1 ⟨rfl, fun r' => by simp; rfl, rfl, rfl, rfl, rfl⟩
     · simp at h5
@@ -2007,9 +2007,9 @@ theorem liftCore_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs
     exact ⟨k1, k2, k3, fun s ha hf _ hr hp => k4 s ha hf hr hp⟩
   · have hm : (sem i).next ≠ .ecall := by
       cases i with
-      | utype op => cases op <;> simp [sem]
-      | _ => simp_all [sem]
-    obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm h hl
+      | utype op => cases op <;> simp [semAt]
+      | _ => simp_all [semAt]
+    obtain ⟨k1, k2, k3, k4⟩ := liftSem_ok hinp hm (semAt_len 4 i) h hl
     refine ⟨k1, k2, k3, fun s ha hf hc hr hp => ?_⟩
     rw [step_of_fetched hf, exec]
     exact k4 s ha hc hr hp
@@ -2657,7 +2657,7 @@ theorem lazy_ok (hinp : Entry cfg s0 P0 inp) {σ σ' : St} {i : Instr} {dirs dir
               unfold neZero at hne
               cases op <;> cases d <;> simp_all [BOp.cond, PendHolds]
             have hef := step_branch hf (fun hcnd => by
-              rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; simpa using hal)
+              rw [hcd] at hcnd; subst hcnd; rw [ha.pc]; exact aligned2_of_aligned4 (by simpa using hal))
             rw [hcd, ha.pc] at hef
             exact agrees_jump ha hef
         · simp at hl

@@ -125,7 +125,7 @@ def codeCache (e : Elf) (m : PMem) : DCache :=
   | seg :: rest =>
     let lo := rest.foldl (fun a s => min a s.vaddr) seg.vaddr
     let hi := rest.foldl (fun a s => max a (s.vaddr + s.memsz)) (seg.vaddr + seg.memsz)
-    DCache.build m lo ((hi - lo).toNat / 4)
+    DCache.build m lo ((hi - lo).toNat / 2)
 
 theorem abs_empty : PMem.empty.abs = fun _ => 0 := by
   funext a

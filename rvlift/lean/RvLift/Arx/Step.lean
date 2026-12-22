@@ -1644,8 +1644,8 @@ theorem mem_outputsOf_acc {σ : St} {x : PA} (hx : x ∈ σ.acc.toList) {j : Nat
 /-- A branch's meaning has no address term but its target, which reads no register. -/
 theorem addrRegs_branch {i : Instr} (hb : isBranch i = true) : (sem i).addrRegs = [] := by
   cases i with
-  | utype op => cases op <;> simp [isBranch, sem] at hb
-  | _ => simp_all [isBranch, sem, Sem.addrRegs, Term.regs, Term.pcPlus]
+  | utype op => cases op <;> simp [isBranch, semAt] at hb
+  | _ => simp_all [isBranch, semAt, Sem.addrRegs, Term.regs, Term.pcPlus]
 
 theorem addrRegs_reads {m : Sem} {r : Reg} (h : r ∈ m.addrRegs) : r ∈ m.readRegs := by
   unfold Sem.addrRegs at h

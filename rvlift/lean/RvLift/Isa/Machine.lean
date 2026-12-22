@@ -3,7 +3,8 @@
 
 The unprivileged RV64I base with the M extension (RISC-V ISA Manual, Volume I), as the
 Ethereum Foundation's zkVM standard v0 fixes it: RV64IM + Zicclsm, so loads and stores
-at any alignment are performed byte by byte. XLEN = 64, IALIGN = 32 (no C extension).
+at any alignment are performed byte by byte. XLEN = 64, IALIGN = 16: compressed instructions (Zca) are
+executed as the base instructions they stand for (`RvLift.Isa.decode16`).
 
 * `pc : BitVec 64`, the integer registers `x : Fin 32 → BitVec 64`; `x0` reads zero
   (`State.reg`) and writes to it are discarded (`State.setReg`).
@@ -56,12 +57,12 @@ end Mem
 
 /-- Why the machine stopped abnormally. -/
 inductive Fault where
-  /-- The pc is not a multiple of 4 at fetch. -/
+  /-- The pc is odd at fetch. -/
   | fetchMisaligned (pc : Word)
-  /-- A taken jump or branch whose target is not a multiple of 4 (reported on the
+  /-- A taken jump or branch whose target is odd (reported on the
   jump, as the manual's instruction-address-misaligned exception). -/
   | jumpMisaligned (pc target : Word)
-  /-- The 32-bit word at the pc is not an RV64IM instruction. -/
+  /-- Neither the 16-bit parcel nor the 32-bit word at the pc is an instruction; `w` is that word. -/
   | illegal (pc : Word) (w : BitVec 32)
   | ebreak (pc : Word)
   /-- An ECALL outside the interface of `RvLift.Isa.Exec` (the call number `a7` or a
@@ -97,7 +98,8 @@ def setReg (s : State) (r : Reg) (v : Word) : State :=
 
 def setPc (s : State) (pc : Word) : State := { s with pc := pc }
 
-def nextPc (s : State) : State := { s with pc := s.pc + 4 }
+/-- Fall through an instruction of `len` bytes. -/
+def nextPc (s : State) (len : Word := 4) : State := { s with pc := s.pc + len }
 
 def stop (s : State) (f : Fault) : State := { s with status := .fault f }
 

@@ -17,7 +17,7 @@ constructor of `Instr` (`utype` splits on `lui`/`auipc` inside its entry).
 `RvLift.Isa.exec i s := (sem i).run s`. So the table is the only statement of what an
 instruction does, as the manual describes it:
 
-* A taken jump or branch whose target is not a multiple of 4 stops the machine
+* A taken jump or branch whose target is odd stops the machine
   (`Fault.jumpMisaligned`) before any write: the EF standard maps the
   instruction-address-misaligned exception to abnormal termination. As in the manual, a
   misaligned JAL/JALR does not write `rd`.
@@ -44,7 +44,15 @@ termination by exit code) maps onto calls a libc already makes. ZisK also halts 
 * `a7 = 0x100`: a marker that guests use to delimit measured regions; it does nothing.
 * Any other `a7`, or another file descriptor, stops the machine (`Fault.ecall`).
 
-Every call but exit advances the pc by 4. Exit leaves the pc at the ECALL.
+Every call but exit advances the pc by 4 (ECALL has no compressed form). Exit leaves the pc at the
+ECALL.
+
+## The instruction's length
+
+`Sem.len` is where control falls through to, `pc + len`: 4 for a 32-bit instruction, 2 for a
+compressed one. `semAt len i` is the table, `sem i = semAt 4 i`; the length enters a meaning in two
+places, the fall-through and the link value of JAL and JALR. A compressed form is its base
+instruction (`RvLift.Isa.decode16`) at length 2.
 
 ## Reads and writes
 
@@ -62,8 +70,18 @@ continuation, an environment port) is what a second machine instantiates.
 
 namespace RvLift.Isa
 
-/-- A 4-byte aligned address (IALIGN = 32). -/
+/-- An address an instruction may start at (IALIGN = 16: compressed instructions are enabled). -/
+def aligned2 (a : Word) : Bool := a.extractLsb' 0 1 == 0
+
+/-- A 4-byte aligned address. -/
 def aligned4 (a : Word) : Bool := a.extractLsb' 0 2 == 0
+
+theorem aligned2_of_aligned4 {a : Word} (h : aligned4 a = true) : aligned2 a = true := by
+  simp only [aligned4, aligned2, beq_iff_eq] at h ⊢
+  have h' := congrArg BitVec.toNat h
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.extractLsb'_toNat, Nat.shiftRight_zero, BitVec.ofNat_eq_ofNat, BitVec.toNat_ofNat, Nat.reducePow] at h' ⊢
+  omega
 
 namespace ABI
 def regA0 : Reg := 10
@@ -170,6 +188,8 @@ structure Sem where
   write : Option (Reg × Term) := none
   store : Option (SWidth × Term × Term) := none
   next : Next := .fall
+  /-- The instruction's length in bytes: control falls through to `pc + len`. -/
+  len : Word := 4
   deriving DecidableEq, Repr
 
 /-- The store, then the register write, every term read at the entry state `s`. -/
@@ -183,14 +203,15 @@ def Sem.apply (m : Sem) (s : State) : State :=
 
 /-- Apply the writes and continue at `t`; a misaligned target stops the machine before them. -/
 def Sem.jumpTo (m : Sem) (s : State) (t : Word) : State :=
-  if aligned4 t then (m.apply s).setPc t else s.stop (.jumpMisaligned s.pc t)
+  if aligned2 t then (m.apply s).setPc t else s.stop (.jumpMisaligned s.pc t)
 
 /-- **The concrete interpreter of a meaning.** -/
 def Sem.run (m : Sem) (s : State) : State :=
   match m.next with
-  | .fall => (m.apply s).nextPc
+  | .fall => (m.apply s).nextPc m.len
   | .jump t => m.jumpTo s (t.eval s)
-  | .branch op a b t => if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s) else (m.apply s).nextPc
+  | .branch op a b t => if op.cond (a.eval s) (b.eval s) then m.jumpTo s (t.eval s)
+    else (m.apply s).nextPc m.len
   | .ecall => ecallExec s
   | .ebreak => s.stop (.ebreak s.pc)
 
@@ -205,28 +226,34 @@ theorem Term.eval_pcPlus (s : State) (c : Word) : (Term.pcPlus c).eval s = s.pc 
 theorem Term.eval_addr (s : State) (rs1 : Reg) (imm : BitVec 12) :
     (Term.addr rs1 imm).eval s = s.reg rs1 + imm.signExtend 64 := rfl
 
-/-- **The table**: one entry per constructor of `Instr`. -/
-def sem : Instr → Sem
-  | .rtype op rd rs1 rs2 => { write := some (rd, .bin (.r op) (.reg rs1) (.reg rs2)) }
-  | .itype op rd rs1 imm => { write := some (rd, .un (.i op imm) (.reg rs1)) }
-  | .shiftiop op rd rs1 sh => { write := some (rd, .un (.s op sh) (.reg rs1)) }
-  | .rtypew op rd rs1 rs2 => { write := some (rd, .bin (.rw op) (.reg rs1) (.reg rs2)) }
-  | .shiftiwop op rd rs1 sh => { write := some (rd, .un (.sw op sh) (.reg rs1)) }
-  | .addiw rd rs1 imm => { write := some (rd, .un (.addiw imm) (.reg rs1)) }
+/-- **The table**, for an instruction of `len` bytes: one entry per constructor of `Instr`. -/
+def semAt (len : Word) : Instr → Sem
+  | .rtype op rd rs1 rs2 => { write := some (rd, .bin (.r op) (.reg rs1) (.reg rs2)), len }
+  | .itype op rd rs1 imm => { write := some (rd, .un (.i op imm) (.reg rs1)), len }
+  | .shiftiop op rd rs1 sh => { write := some (rd, .un (.s op sh) (.reg rs1)), len }
+  | .rtypew op rd rs1 rs2 => { write := some (rd, .bin (.rw op) (.reg rs1) (.reg rs2)), len }
+  | .shiftiwop op rd rs1 sh => { write := some (rd, .un (.sw op sh) (.reg rs1)), len }
+  | .addiw rd rs1 imm => { write := some (rd, .un (.addiw imm) (.reg rs1)), len }
   | .utype op rd imm => { write := some (rd, match op with
       | .lui => .imm (uimm imm)
-      | .auipc => .pcPlus (uimm imm)) }
-  | .jal rd imm => { write := some (rd, .pcPlus 4), next := .jump (.pcPlus (imm.signExtend 64)) }
+      | .auipc => .pcPlus (uimm imm)), len }
+  | .jal rd imm => { write := some (rd, .pcPlus len), next := .jump (.pcPlus (imm.signExtend 64)), len }
   | .jalr rd rs1 imm =>
-    { write := some (rd, .pcPlus 4), next := .jump (.bin (.r .and) (.addr rs1 imm) (.imm (~~~1))) }
-  | .branch op rs1 rs2 imm => { next := .branch op (.reg rs1) (.reg rs2) (.pcPlus (imm.signExtend 64)) }
-  | .load op rd rs1 imm => { write := some (rd, .load op (.addr rs1 imm)) }
-  | .store op rs1 rs2 imm => { store := some (op, .addr rs1 imm, .reg rs2) }
-  | .mul op rd rs1 rs2 => { write := some (rd, .bin (.m op) (.reg rs1) (.reg rs2)) }
-  | .mulw op rd rs1 rs2 => { write := some (rd, .bin (.mw op) (.reg rs1) (.reg rs2)) }
-  | .fence => {}
-  | .ecall => { next := .ecall }
-  | .ebreak => { next := .ebreak }
+    { write := some (rd, .pcPlus len), next := .jump (.bin (.r .and) (.addr rs1 imm) (.imm (~~~1))), len }
+  | .branch op rs1 rs2 imm =>
+    { next := .branch op (.reg rs1) (.reg rs2) (.pcPlus (imm.signExtend 64)), len }
+  | .load op rd rs1 imm => { write := some (rd, .load op (.addr rs1 imm)), len }
+  | .store op rs1 rs2 imm => { store := some (op, .addr rs1 imm, .reg rs2), len }
+  | .mul op rd rs1 rs2 => { write := some (rd, .bin (.m op) (.reg rs1) (.reg rs2)), len }
+  | .mulw op rd rs1 rs2 => { write := some (rd, .bin (.mw op) (.reg rs1) (.reg rs2)), len }
+  | .fence => { len }
+  | .ecall => { next := .ecall, len }
+  | .ebreak => { next := .ebreak, len }
+
+/-- The table for 32-bit instructions. -/
+abbrev sem (i : Instr) : Sem := semAt 4 i
+
+theorem semAt_len (len : Word) (i : Instr) : (semAt len i).len = len := by cases i <;> rfl
 
 /-! ## Reads and writes, from the datum -/
 

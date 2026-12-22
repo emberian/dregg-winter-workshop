@@ -12,10 +12,10 @@ namespace RvLift.SailBridge.Derived
 
 derive_sem sh (rs1 rs2 : Reg) (imm : BitVec 12) :
   execute_STORE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) 2
-  table sem (.store .sh rs1 rs2 imm)
+  table (.store .sh rs1 rs2 imm)
 derive_sem sb (rs1 rs2 : Reg) (imm : BitVec 12) :
   execute_STORE imm (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) 1
-  table sem (.store .sb rs1 rs2 imm)
+  table (.store .sb rs1 rs2 imm)
 
 derive_check_axioms
 

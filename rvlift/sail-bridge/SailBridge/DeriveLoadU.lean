@@ -12,10 +12,10 @@ namespace RvLift.SailBridge.Derived
 
 derive_sem lwu (rd rs1 : Reg) (imm : BitVec 12) :
   execute_LOAD imm (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true 4
-  table sem (.load .lwu rd rs1 imm)
+  table (.load .lwu rd rs1 imm)
 derive_sem lhu (rd rs1 : Reg) (imm : BitVec 12) :
   execute_LOAD imm (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true 2
-  table sem (.load .lhu rd rs1 imm)
+  table (.load .lhu rd rs1 imm)
 
 derive_check_axioms
 

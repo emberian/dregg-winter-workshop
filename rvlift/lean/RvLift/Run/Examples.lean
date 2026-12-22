@@ -8,7 +8,8 @@ Each program is a list of instructions, encoded with `encode`, placed at `0x1000
 `#guard`s compare what they report with values known independently of this code: the
 90th Fibonacci number, the M extension's table of division by zero and overflow
 (Volume I, "Division Operations"), products whose high halves are known, a doubleword
-stored and loaded at an odd address, and the faults for a misaligned jump and an
+stored and loaded at an odd address, a loop of compressed instructions (also placed so that its
+32-bit instructions are not 4-byte aligned, and so that one crosses a page), and the fault for an
 illegal word. The checks run whenever the module is built.
 -/
 
@@ -96,12 +97,48 @@ def misaligned : List Instr :=
 #guard implRegs misaligned 100 [6, 7, 8, 9, 28] =
   [0x81828384000007f6, 0xffffffff81828384, 0x0007, 2 ^ 64 - 0x7f, 0x81]
 
-/-- A jump to a target that is not a multiple of 4 stops the machine at the jump without
-writing the link register; so does a word that is not an instruction. -/
-def badJump : List Instr := [.itype .addi 5 0 0x102, .jalr 1 5 0]
-#guard (run 10 (specInit badJump)).2.status = .fault (.jumpMisaligned 0x1004 0x102)
-#guard specRegs badJump 10 [1] = [0]
-#guard (runI DCache.empty 10 (implInit badJump)).2.status = .fault (.jumpMisaligned 0x1004 0x102)
+/-- A program given by its 16-bit parcels. -/
+def parcels (p : List (BitVec 16)) : List (BitVec 8) :=
+  p.flatMap fun h => [h.extractLsb' 0 8, h.extractLsb' 8 8]
+
+/-- A compressed loop, as LLVM 23.1.5 (`llvm-mc -mattr=+c`) assembles it: `c.li a0,10; c.li a1,0; L: c.add a1,a0;
+c.addi a0,-1; c.bnez a0,L; c.mv a0,a1; addi a7,x0,93; ecall`. The two 32-bit instructions start at
+`0x100c`; with a leading `c.nop` they start at `0x100e`, off a 4-byte boundary. -/
+def csum : List (BitVec 16) := [0x4529, 0x4581, 0x95aa, 0x157d, 0xfd75, 0x852e, 0x0893, 0x05d0, 0x0073, 0x0000]
+
+def cinit (at_ : Word) (p : List (BitVec 16)) : State :=
+  { specInit [] with pc := at_, mem := Mem.writeBytes (fun _ => 0) at_ (parcels p) }
+def cinitI (at_ : UInt64) (p : List (BitVec 16)) : IState :=
+  { implInit [] with pc := at_, mem := PMem.empty.writeList at_ ((parcels p).map UInt8.ofBitVec) }
+
+-- 10 + 9 + ... + 1 = 55, in 2 + 3 * 10 + 3 instructions
+#guard run 100 (cinit base csum) |>.2.status = .halted 55
+#guard (run 100 (cinit base csum)).1 = 35
+#guard (runI DCache.empty 100 (cinitI 0x1000 csum)).2.status = .halted 55
+#guard (run 100 (cinit base (0x0001 :: csum))).2.status = .halted 55
+#guard (runI DCache.empty 100 (cinitI 0x1000 (0x0001 :: csum))).2.status = .halted 55
+-- the 32-bit `addi a7,x0,93` straddles the page boundary at 0x2000
+#guard (run 100 (cinit 0x1ff2 csum)).2.status = .halted 55
+#guard (runI DCache.empty 100 (cinitI 0x1ff2 csum)).2.status = .halted 55
+
+/-- The forms, against the same assembler: `c.jr ra` (`ret`), `c.ebreak`, `c.addi16sp sp,-64`,
+`c.addi4spn a0,sp,16`, `c.sdsp ra,56(sp)`, `c.ldsp ra,56(sp)`, `c.lui a5,1`, `c.srai a5,63`,
+`c.lw a5,4(a0)`, `c.sd a5,8(a0)`, `c.subw a5,a4`, `c.jalr a5`; the all-zero parcel is illegal. -/
+def cforms : List (BitVec 16 × Option Instr) :=
+  [ (0x8082, some (.jalr 0 1 0)), (0x9002, some .ebreak), (0x7139, some (.itype .addi 2 2 0xfc0)),
+    (0x0808, some (.itype .addi 10 2 16)), (0xfc06, some (.store .sd 2 1 56)),
+    (0x70e2, some (.load .ld 1 2 56)), (0x6785, some (.utype .lui 15 1)),
+    (0x97fd, some (.shiftiop .srai 15 15 63)), (0x415c, some (.load .lw 15 10 4)),
+    (0xe51c, some (.store .sd 10 15 8)), (0x9f99, some (.rtypew .subw 15 15 14)),
+    (0x9782, some (.jalr 1 15 0)), (0x0000, none) ]
+#guard cforms.all fun (h, i) => decode16 h = i
+
+/-- `c.jalr a0` with `a0 = 0x100b`: bit 0 of the target is cleared, a target with bit 1 set is
+allowed, and the link is the address two bytes on. -/
+def jump2 : State := { cinit 0x1010 [0x9502] with x := fun _ => 0x100b }
+#guard decodeAt jump2 = some (.jalr 1 10 0, 2)
+#guard (step jump2).pc = 0x100a
+#guard (step jump2).reg 1 = 0x1012
 
 #guard (run 10 (specInit [.itype .addi 5 0 1])).2.status = .fault (.illegal 0x1004 0)
 

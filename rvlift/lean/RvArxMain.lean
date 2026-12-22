@@ -40,7 +40,7 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) (
   | 0, s, w => .ok (w, s)
   | n + 1, s, w => do
     unless s.status == .running do throw s!"the machine stopped before the region's end at {s.pc}"
-    let some i := decode (e.codeWord s.pc.toBitVec) | throw s!"no instruction at {s.pc}"
+    let some (i, len) := decodeWord (e.codeWord s.pc.toBitVec) | throw s!"no instruction at {s.pc}"
     let mut w := w
     for r in instrReads i do
       if r != 0 && !known r && !w.written.contains r && !w.srcs.contains (.reg r) then
@@ -60,7 +60,7 @@ def walk (e : Elf) (c : DCache) (known : Reg → Bool) (rom : UInt64 → Bool) (
     if let some d := (sem i).writeReg then
       unless w.written.contains d do w := { w with written := w.written.push d }
     let s' := stepI c s
-    if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + 4) }
+    if let .branch .. := i then w := { w with dirs := w.dirs.push (s'.pc != s.pc + ⟨len⟩) }
     walk e c known rom word n s' w
 
 /-! ## The whole run: `rv-arx whole PROGRAM.elf OUTDIR [--unroll K] [--target T]` -/
@@ -72,7 +72,7 @@ def traceRun (c : DCache) (s0 : IState) (fuel : Nat) : Except String (Array UInt
   let mut pcs : Array UInt64 := #[]
   for _ in [0:fuel] do
     if s.status != .running then return .error s!"the run stopped at {s.pc} without the exit call"
-    if c.decodeAt s.pc (fetchI s) == some .ecall && s.regs[17] == 93 then
+    if (c.decodeAt s.pc (fetchI s)).map (·.1) == some .ecall && s.regs[17] == 93 then
       return .ok (pcs.push s.pc, s)
     pcs := pcs.push s.pc
     s := stepI c s
@@ -184,8 +184,8 @@ def dirsAt (c : DCache) (mem : RvLift.Run.PMem) (pcs : Array UInt64) (t n : Nat)
   let mut ds : Array Bool := #[]
   for i in [t:t + n] do
     let pc := pcs[i]!
-    if let some (.branch ..) := c.decodeAt pc (mem.read32F pc).toUInt32 then
-      ds := ds.push (pcs[i + 1]! != pc + 4)
+    if let some (.branch .., len) := c.decodeAt pc (mem.read32F pc).toUInt32 then
+      ds := ds.push (pcs[i + 1]! != pc + len)
   return ds.toList
 
 /-- The state at each of the (increasing) trace positions `ts`. -/
