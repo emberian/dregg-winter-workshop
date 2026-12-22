@@ -20,12 +20,19 @@
 //! Configuration, read once from the environment:
 //! * `DSIG_THREADS`: threads per dispatch, the calling thread included (default: on Linux the
 //!   physical cores of the process's CPU set, elsewhere `std::thread::available_parallelism`).
-//! * `DSIG_PIN`: on Linux, unless `0`, worker `i` is pinned to the `i`-th CPU of the process's
-//!   CPU set in the order "one hardware thread of every physical core, then the second of every
-//!   core, ...", so no two of the first `cores` threads share a core. Slot 0 is the caller's: the
-//!   thread that starts the pool (its first dispatch) is pinned to the hardware threads of the
+//! * `DSIG_PIN`: on Linux, unless `0`, worker `i` is pinned to the `i`-th CPU of the cores this
+//!   process takes, in the order "one hardware thread of every physical core, then the second of
+//!   every core, ...", so no two of the first `cores` threads share a core. Slot 0 is the caller's:
+//!   the thread that starts the pool (its first dispatch) is pinned to the hardware threads of the
 //!   first core that no worker is pinned to. Left to the OS, it was placed beside a worker on one
 //!   core most of the time, and every evenly split dispatch waited for those two at half speed.
+//!
+//!   The cores a process takes are those of its CPU set that no other process of this module on
+//!   the host holds (`topology::claim`: an advisory lock per core, held until the process exits).
+//!   Two provers started on one box with the same CPU set used to pin to the same cores, and their
+//!   pinned threads then spin and yield against each other: measured on a 24-thread box, two
+//!   8-thread provers at once spent 40 to 70 s in the kernel on work that takes 3 to 8 s alone.
+//!   A process that finds too few free cores for its threads pins none of them.
 //! * `DSIG_SPIN_US`: how long an idle worker polls before it sleeps (default 200).
 //! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them
 //!   ([`trace_reset`] starts over).
@@ -78,24 +85,24 @@ mod imp {
             if cfg!(all(target_arch = "wasm32", not(feature = "wasm-threads"))) {
                 return Config { threads: 1, cpus: Vec::new(), caller_cpus: Vec::new(), spin: Duration::ZERO, trace: false };
             }
-            // One hardware thread of every physical core, then the second of every core, and so on.
-            let cores = topology::cores();
-            let depth = cores.iter().map(Vec::len).max().unwrap_or(0);
-            let order: Vec<usize> =
-                (0..depth).flat_map(|d| cores.iter().filter_map(move |c| c.get(d).copied())).collect();
+            let all = topology::cores();
             let threads = env_usize("DSIG_THREADS")
                 .filter(|&n| n > 0)
-                .unwrap_or_else(|| match cores.len() {
+                .unwrap_or_else(|| match all.len() {
                     0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
                     n => n,
                 })
                 .clamp(1, MAX_THREADS);
             let pin = std::env::var("DSIG_PIN").map_or(true, |v| v.trim() != "0");
-            let cpus: Vec<usize> = if pin && !order.is_empty() {
-                (0..threads).map(|i| order[i % order.len()]).collect()
-            } else {
-                Vec::new()
-            };
+            // The cores this process's threads are pinned to; a process of one thread starts no
+            // pool and takes none.
+            let cores = if pin && threads > 1 { topology::claim(&all, threads) } else { Vec::new() };
+            // One hardware thread of every core taken, then the second of every one, and so on.
+            let depth = cores.iter().map(Vec::len).max().unwrap_or(0);
+            let order: Vec<usize> =
+                (0..depth).flat_map(|d| cores.iter().filter_map(move |c| c.get(d).copied())).collect();
+            let cpus: Vec<usize> =
+                if order.is_empty() { Vec::new() } else { (0..threads).map(|i| order[i % order.len()]).collect() };
             // The first core's hardware threads that no worker has; at least its first.
             let caller_cpus = match (cpus.first(), cores.first()) {
                 (Some(&own), Some(core)) => {
@@ -149,6 +156,83 @@ mod imp {
             }
         }
 
+        /// Of `cores` (the process's CPU set by physical core), the ones this process takes for its
+        /// `threads` threads, so that two processes of this module on one host pin to different
+        /// cores. A core is taken with an exclusive advisory lock on a file named after its first
+        /// CPU, which the process holds until it exits. Cores are taken in order until every
+        /// thread has one of its own; a process with more threads than cores takes them all. When
+        /// fewer are free, the ones taken serve if their hardware threads are at least `threads`;
+        /// otherwise none is kept and the threads are left to the OS, as with `DSIG_PIN=0`. Where
+        /// the lock directory cannot be made, the first cores are taken without locks.
+        pub fn claim(cores: &[Vec<usize>], threads: usize) -> Vec<Vec<usize>> {
+            // SAFETY: `getuid` has no preconditions.
+            let dir = std::format!("/dev/shm/dsig-cores-{}", unsafe { libc::getuid() });
+            claim_in(std::path::Path::new(&dir), cores, threads)
+        }
+
+        /// [`claim`] with its lock files in `dir`.
+        pub(super) fn claim_in(dir: &std::path::Path, cores: &[Vec<usize>], threads: usize) -> Vec<Vec<usize>> {
+            use std::os::fd::IntoRawFd;
+            let want = threads.min(cores.len());
+            if std::fs::create_dir_all(dir).is_err() {
+                return cores[..want].to_vec();
+            }
+            // The cores taken, each with the descriptor that holds its lock.
+            let mut held: Vec<(usize, libc::c_int)> = Vec::new();
+            for (i, core) in cores.iter().enumerate() {
+                if held.len() == want {
+                    break;
+                }
+                let Some(first) = core.first() else { continue };
+                let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(std::format!("{first}")));
+                let Ok(file) = file else { continue };
+                let fd = file.into_raw_fd();
+                // SAFETY: `fd` is an open descriptor that this function owns.
+                if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    held.push((i, fd));
+                } else {
+                    // SAFETY: as above; it is closed once.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            let hardware: usize = held.iter().map(|&(i, _)| cores[i].len()).sum();
+            if held.len() < want && hardware < threads {
+                for &(_, fd) in &held {
+                    // SAFETY: each descriptor is open and closed once; closing it gives the core up.
+                    unsafe { libc::close(fd) };
+                }
+                return Vec::new();
+            }
+            // The descriptors stay open, and the cores held, until the process exits.
+            held.iter().map(|&(i, _)| cores[i].clone()).collect()
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::claim_in;
+
+            /// Twelve cores of two hardware threads: the first process takes a core a thread, the
+            /// second the cores that are left on both hardware threads, a third nothing; a
+            /// process with more threads than cores takes every core that is free.
+            #[test]
+            fn processes_take_different_cores() {
+                let dir = std::env::temp_dir().join(std::format!("dsig-cores-test-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let cores: Vec<Vec<usize>> = (0..12).map(|c| vec![c, c + 12]).collect();
+                let first = claim_in(&dir, &cores, 8);
+                assert_eq!(first, cores[..8].to_vec());
+                let second = claim_in(&dir, &cores, 8);
+                assert_eq!(second, cores[8..].to_vec(), "four free cores have eight hardware threads");
+                assert_eq!(claim_in(&dir, &cores, 2), Vec::<Vec<usize>>::new(), "no core is free");
+                let other = dir.join("other");
+                assert_eq!(claim_in(&other, &cores[..2], 2), cores[..2].to_vec());
+                assert_eq!(claim_in(&other, &cores[..4], 8), Vec::<Vec<usize>>::new(), "two free cores, four hardware threads, eight threads");
+                assert_eq!(claim_in(&other, &cores[..4], 4), cores[2..4].to_vec(), "the refused claim kept nothing");
+                assert_eq!(claim_in(&dir.join("wide"), &cores[..3], 32), cores[..3].to_vec(), "more threads than cores: every core");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
         /// Pin the calling thread to `cpus` (a refused call leaves it where the OS puts it).
         pub fn pin_current(cpus: &[usize]) {
             // SAFETY: `cpu_set_t` is plain data and every `cpu < CPU_SETSIZE` (they came from the set).
@@ -166,6 +250,10 @@ mod imp {
     #[cfg(not(target_os = "linux"))]
     mod topology {
         pub fn cores() -> Vec<Vec<usize>> {
+            Vec::new()
+        }
+
+        pub fn claim(_cores: &[Vec<usize>], _threads: usize) -> Vec<Vec<usize>> {
             Vec::new()
         }
 
