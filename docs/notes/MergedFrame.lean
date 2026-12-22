@@ -6,6 +6,8 @@ Depth is measured from the root. Opaque subtrees have no active nodes. -/
 namespace MergedFrame
 
 open Dsig.Spine.BinPcsPaths PTree
+open Dsig.Spine.BinPcsVerify (MerkleSuite)
+open Dsig.Emit.Duplex (Permutation)
 set_option autoImplicit false
 
 def active : Nat → PTree → Nat
@@ -23,14 +25,31 @@ theorem active_cut (d n : Nat) (t : PTree) :
 variable {h d : Nat} {t : PTree}
 
 theorem active_leaves (ht : Shaped h t) : active h t = (t.leaves h).length := by
-  have e := congrArg List.length (cut_leaves 0 h 0 1 t ht)
-  simpa only [List.length_map, ← active_cut] using e
+  induction ht with
+  | hidden k => cases k <;> simp [active,hasLeaf,leaves]
+  | leaf => simp [active,hasLeaf,leaves]
+  | node _ _ hl hr => simp [active,leaves,hl,hr]
 
-/-- Every active parent has one or two active children. The missing
-children are precisely the digests emitted at this level. -/
-theorem level (tree idx : Nat) (ht : Shaped h t) (hd : d < h) :
-    active d t ≤ active (d+1) t ∧
-    (sibsAt tree d h idx t).length + active (d+1) t = 2 * active d t := by
+/-- Every active parent has one or two active children. -/
+theorem children (ht : Shaped h t) (hd : d < h) :
+    active d t ≤ active (d+1) t ∧ active (d+1) t ≤ 2 * active d t := by
+  induction ht generalizing d with
+  | hidden => cases d <;> simp [active,hasLeaf]
+  | leaf => omega
+  | @node k l r hl hr il ir =>
+    cases d with
+    | zero =>
+      cases el : hasLeaf l <;> cases er : hasLeaf r <;>
+        simp [active,hasLeaf,el,er]
+    | succ d =>
+      have e := il (d := d) (by omega)
+      have f := ir (d := d) (by omega)
+      simp only [active]
+      omega
+
+/-- The missing children are precisely the digests emitted at this level. -/
+theorem level [Permutation] {ms : MerkleSuite} (tree idx : Nat) (ht : Shaped h t) (hd : d < h) :
+    (sibsAt ms tree d h idx t).length + active (d+1) t = 2 * active d t := by
   induction ht generalizing d idx with
   | hidden => cases d <;> simp [active,hasLeaf,sibsAt]
   | leaf => omega
@@ -53,13 +72,13 @@ theorem active_mono (ht : Shaped h t) {a b : Nat} (ab : a ≤ b) (bh : b ≤ h) 
   | succ b ih =>
     by_cases e : a = b+1
     · rw [e]; exact Nat.le_refl _
-    exact Nat.le_trans (ih (by omega) (by omega)) (level 0 0 ht bh).1
+    exact Nat.le_trans (ih (by omega) (by omega)) (children ht bh).1
 
 theorem width (ht : Shaped h t) (hd : d ≤ h) : active d t ≤ 2^d := by
   induction d with
   | zero => simp [active]; split <;> decide
   | succ d ih =>
-    have e := (level 0 0 ht hd).2
+    have e := (children ht hd).2
     have f := ih (by omega)
     rw [Nat.pow_succ]
     omega
@@ -68,12 +87,12 @@ def area (t : PTree) : Nat → Nat
   | 0 => 0
   | d+1 => area t d + active d t
 
-theorem telescope (tree : Nat) (ht : Shaped h t) (hd : d ≤ h) :
-    (honestSibs tree h d t).length + active d t = active 0 t + area t d := by
+theorem telescope [Permutation] {ms : MerkleSuite} (tree : Nat) (ht : Shaped h t) (hd : d ≤ h) :
+    (honestSibs ms tree h d t).length + active d t = active 0 t + area t d := by
   induction d with
   | zero => simp [honestSibs,area]
   | succ d ih =>
-    have e := (level tree 0 ht hd).2
+    have e := level (ms := ms) tree 0 ht hd
     have f := ih (by omega)
     rw [honestSibs, List.length_append, area]
     omega
@@ -89,8 +108,8 @@ theorem area_top (ht : Shaped h t) (hd : d ≤ h) : active 0 t + area t d ≤ 2^
 
 /-- Split at *any* depth k. No monotonicity assumption on the maximum
 as a function of the number of distinct leaves is needed. -/
-theorem sibling_bound (tree k : Nat) (ht : Shaped h t) (hk : k ≤ h) :
-    (honestSibs tree h h t).length + (t.leaves h).length ≤
+theorem sibling_bound [Permutation] {ms : MerkleSuite} (tree k : Nat) (ht : Shaped h t) (hk : k ≤ h) :
+    (honestSibs ms tree h h t).length + (t.leaves h).length ≤
       2^k + (h-k) * (t.leaves h).length := by
   have upper (m : Nat) (hm : k+m ≤ h) :
       active 0 t + area t (k+m) ≤ 2^k + m * active h t := by
@@ -101,7 +120,7 @@ theorem sibling_bound (tree k : Nat) (ht : Shaped h t) (hk : k ≤ h) :
       have f := active_mono ht (a := k+m) (b := h) (by omega) (by omega)
       rw [← Nat.add_assoc,area,Nat.succ_mul]
       omega
-  rw [← active_leaves ht, telescope tree ht (Nat.le_refl _)]
+  rw [← active_leaves ht, telescope (ms := ms) tree ht (Nat.le_refl _)]
   simpa only [Nat.add_sub_of_le hk] using upper (h-k) (by omega)
 
 def Spread (h q : Nat) (t : PTree) := ∀ d ≤ h, active d t = min (2^d) q
@@ -140,9 +159,9 @@ theorem spread_exists (h q : Nat) (feasible : q ≤ 2^h) :
 Adjacent choices tie at exact powers of two. -/
 def Split (q k : Nat) := q ≤ 2^k ∧ ∀ d < k, 2^d ≤ q
 
-theorem spread_count (tree : Nat) {k q : Nat} (ht : Shaped h t)
+theorem spread_count [Permutation] {ms : MerkleSuite} (tree : Nat) {k q : Nat} (ht : Shaped h t)
     (hq : 0 < q) (hk : k ≤ h) (split : Split q k) (sp : Spread h q t) :
-    (honestSibs tree h h t).length + q = 2^k + (h-k)*q := by
+    (honestSibs ms tree h h t).length + q = 2^k + (h-k)*q := by
   have after (d : Nat) (lo : k ≤ d) (hi : d ≤ h) : active d t = q := by
     rw [sp d hi, Nat.min_eq_right (Nat.le_trans split.1
       (Nat.pow_le_pow_right (by decide) lo))]
@@ -160,28 +179,28 @@ theorem spread_count (tree : Nat) {k q : Nat} (ht : Shaped h t)
     | succ m ih =>
       rw [← Nat.add_assoc, area, ← Nat.add_assoc, ih (by omega),
         after (k+m) (by omega) (by omega), Nat.succ_mul, Nat.add_assoc]
-  have tsc := telescope tree ht (Nat.le_refl _)
+  have tsc := telescope (ms := ms) tree ht (Nat.le_refl _)
   rw [after h hk (by omega)] at tsc
   rw [tsc]
   simpa only [Nat.add_sub_of_le hk] using e (h-k) (by omega)
 
 def maximum (h q k : Nat) := 2^k - q + (h-k)*q
 
-theorem sharp (tree h q k : Nat) (hq : 0 < q) (hk : k ≤ h) (hs : Split q k) :
+theorem sharp [Permutation] {ms : MerkleSuite} (tree h q k : Nat) (hq : 0 < q) (hk : k ≤ h) (hs : Split q k) :
     (∀ t : PTree, Shaped h t → (t.leaves h).length = q →
-      (honestSibs tree h h t).length ≤ maximum h q k) ∧
+      (honestSibs ms tree h h t).length ≤ maximum h q k) ∧
     ∃ t : PTree, Shaped h t ∧ (t.leaves h).length = q ∧
-      (honestSibs tree h h t).length = maximum h q k := by
+      (honestSibs ms tree h h t).length = maximum h q k := by
   have le := hs.1
   constructor
   · intro t ht count
-    have e := sibling_bound tree k ht hk
+    have e := sibling_bound (ms := ms) tree k ht hk
     rw [count] at e
     unfold maximum
     omega
   · have feasible := Nat.le_trans le (Nat.pow_le_pow_right (by decide) hk)
     obtain ⟨t,ht,sp⟩ := spread_exists h q feasible
-    have e := spread_count tree ht hq hk hs sp
+    have e := spread_count (ms := ms) tree ht hq hk hs sp
     refine ⟨t, ht, ?_, ?_⟩
     · rw [← active_leaves ht, sp h (by omega), Nat.min_eq_right feasible]
     · unfold maximum
@@ -313,33 +332,33 @@ theorem feasible (s : Schedule draws base ext) :
   dsimp only
   rw [shifted_count s, ← active_leaves s.base_shape]
   rw [← active_leaves s.base_shape] at upper pos
-  have e := level 0 0 s.base_shape (d := 15) (by decide)
-  have f := level 0 0 s.base_shape (d := 16) (by decide)
-  have g := level 0 0 s.base_shape (d := 17) (by decide)
-  have j := level 0 0 s.base_shape (d := 18) (by decide)
+  have e := children s.base_shape (d := 15) (by decide)
+  have f := children s.base_shape (d := 16) (by decide)
+  have g := children s.base_shape (d := 17) (by decide)
+  have j := children s.base_shape (d := 18) (by decide)
   simp only [Nat.reduceAdd] at e f g j
   omega
 
 /-- SSP1 profile with the length prefix and the measured fixed parts.
 Every opened base fiber removes exactly one extension symbol. -/
-def frame (base ext : PTree) : Nat :=
+def frame [Permutation] (ms : MerkleSuite) (base ext : PTree) : Nat :=
   8 + 294008 + 64*8*(base.leaves 19).length +
     40*(16*(ext.leaves 15).length - (base.leaves 19).length) +
-    48*((honestSibs 0 19 19 base).length + (honestSibs 1 15 15 ext).length)
+    48*((honestSibs ms 0 19 19 base).length + (honestSibs ms 1 15 15 ext).length)
 
-theorem payment_bound (s : Schedule draws base ext) :
-    (honestSibs 0 19 19 base).length ≤ 1404 ∧
-    (honestSibs 1 15 15 ext).length ≤ 940 ∧ frame base ext ≤ 535520 := by
+theorem payment_bound [Permutation] {ms : MerkleSuite} (s : Schedule draws base ext) :
+    (honestSibs ms 0 19 19 base).length ≤ 1404 ∧
+    (honestSibs ms 1 15 15 ext).length ≤ 940 ∧ frame ms base ext ≤ 535520 := by
   have sizes := feasible s
-  have e := sibling_bound 0 7 s.base_shape (by decide)
-  have f := sibling_bound 1 7 s.ext_shape (by decide)
+  have e := sibling_bound (ms := ms) 0 7 s.base_shape (by decide)
+  have f := sibling_bound (ms := ms) 1 7 s.ext_shape (by decide)
   unfold frame
   omega
 
-theorem payment_sharp :
+theorem payment_sharp [Permutation] {ms : MerkleSuite} :
     ∃ draws base ext, Schedule draws base ext ∧
-      (honestSibs 0 19 19 base).length = 1404 ∧
-      (honestSibs 1 15 15 ext).length = 940 ∧ frame base ext = 535520 := by
+      (honestSibs ms 0 19 19 base).length = 1404 ∧
+      (honestSibs ms 1 15 15 ext).length = 940 ∧ frame ms base ext = 535520 := by
   obtain ⟨b,hb,sb⟩ := spread_exists 19 116 (by decide)
   let u := truncate 15 b
   have hu : Shaped 15 u := trunc_shape _ _
@@ -353,8 +372,8 @@ theorem payment_sharp :
     rw [← active_leaves hb,sb 19 (by decide)]; decide
   have count' : (u.leaves 15).length = 116 := by
     rw [← active_leaves hu,su 15 (by decide)]; decide
-  have e := spread_count 0 hb (by decide : 0 < 116) (by decide) split sb
-  have f := spread_count 1 hu (by decide : 0 < 116) (by decide) split su
+  have e := spread_count (ms := ms) 0 hb (by decide : 0 < 116) (by decide) split sb
+  have f := spread_count (ms := ms) 1 hu (by decide : 0 < 116) (by decide) split su
   refine ⟨indices 19 b,b,u,⟨by simp [indices,count],hb,hu,fun _ => Iff.rfl,?_⟩,?_⟩
   · intro i
     simp only [Nat.shiftRight_eq_div_pow]
@@ -366,10 +385,10 @@ open Dsig.Spine.BinPcsVerify (rootFromOpening)
 
 /-- Specialize BinPcsPaths.climbAll_cut to identify the *same* list
 measured above as the input that successfully replays the opening. -/
-theorem replay (tree : Nat) (ht : Shaped h t) (lo : 0 < h) (hi : h < 64)
+theorem replay [Permutation] {ms : MerkleSuite} (tree : Nat) (ht : Shaped h t) (lo : 0 < h) (hi : h < 64)
     (pos : 0 < (t.leaves h).length) :
-    rootFromOpening tree h (t.leaves h) (honestSibs tree h h t) =
-      some (t.hash tree h 0) := by
+    rootFromOpening ms tree h (t.leaves h) (honestSibs ms tree h h t) =
+      some (t.hash ms tree h 0) := by
   have ne : t.leaves h ≠ [] := List.ne_nil_of_length_pos pos
   have live : hasLeaf t = true := by
     cases e : hasLeaf t
@@ -380,9 +399,9 @@ theorem replay (tree : Nat) (ht : Shaped h t) (lo : 0 < h) (hi : h < 64)
   have in_range : ((t.leaves h).getLast ne).1 >>> h = 0 := by
     rw [Nat.shiftRight_eq_div_pow]
     exact Nat.div_eq_of_lt ((leaves_bound ht).1 _ (List.mem_of_getLast? last))
-  have inputs := (cut_leaves tree h 0 1 t ht).symm
+  have inputs := (cut_leaves (ms := ms) tree h 0 1 t ht).symm
   simp only [Nat.zero_add, Nat.one_mul] at inputs
-  have run := climbAll_cut tree h h t ht (Nat.le_refl _) []
+  have run := climbAll_cut (ms := ms) tree h h t ht (Nat.le_refl _) []
   rw [List.append_nil, Nat.sub_self, Nat.zero_add] at run
   simp only [cut, live, ↓reduceIte, List.map_cons, List.map_nil] at run
   simp only [rootFromOpening, List.isEmpty_iff, ne, inc, Bool.not_true, Bool.or_false,
@@ -390,15 +409,15 @@ theorem replay (tree : Nat) (ht : Shaped h t) (lo : 0 < h) (hi : h < 64)
     Nat.not_le_of_lt hi, ne_eq, not_true_eq_false, or_self, inputs, run, List.headD_cons,
     hp, Nat.pow_zero, Nat.sub_self]
 
-theorem payment_replay (s : Schedule draws base ext) :
-    rootFromOpening 0 19 (base.leaves 19) (honestSibs 0 19 19 base) =
-      some (base.hash 0 19 0) ∧
-    rootFromOpening 1 15 (ext.leaves 15) (honestSibs 1 15 15 ext) =
-      some (ext.hash 1 15 0) ∧ frame base ext ≤ 535520 := by
+theorem payment_replay [Permutation] {ms : MerkleSuite} (s : Schedule draws base ext) :
+    rootFromOpening ms 0 19 (base.leaves 19) (honestSibs ms 0 19 19 base) =
+      some (base.hash ms 0 19 0) ∧
+    rootFromOpening ms 1 15 (ext.leaves 15) (honestSibs ms 1 15 15 ext) =
+      some (ext.hash ms 1 15 0) ∧ frame ms base ext ≤ 535520 := by
   have sizes := feasible s
   exact ⟨replay 0 s.base_shape (by decide) (by decide) (Nat.lt_of_lt_of_le sizes.1 sizes.2.1),
     replay 1 s.ext_shape (by decide) (by decide) sizes.1, (payment_bound s).2.2⟩
 
-#assert_std_axioms replay payment_replay active_cut active_leaves level telescope sibling_bound sharp
+#assert_std_axioms replay payment_replay active_cut active_leaves children level telescope sibling_bound sharp
   trunc_indices shifted_count feasible payment_bound payment_sharp
 end MergedFrame
