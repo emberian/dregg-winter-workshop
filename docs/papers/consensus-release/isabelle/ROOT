@@ -190,6 +190,14 @@ session MPC_Active in mpc_active = MPC_Adaptive +
     Chunk_Keygen
     Chunk_Instances
     Chunk_Ext
+    Packed_Chunk
+    Packed_Chunk_Toy
+    Proximity_Gap
+    Proximity_Ext
+    GF3329_Ext
+    Late_Check
+    Complete_Unpacked
+    Packed_Code_Session
 
 session Function_Release in function_release = Consensus_Release_A +
   options [timeout = 900]
