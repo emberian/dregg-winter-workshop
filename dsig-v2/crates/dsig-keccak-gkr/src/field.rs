@@ -3,7 +3,7 @@
 //! Every pass of a layer has one implementation over the field's words ([`crate::layer`],
 //! [`crate::tail`]). A field may answer a pass with a kernel of its own ([`sealed::Kernels`]); what
 //! it returns is what the common pass returns, which the tests of each kernel compare. `GF(2^320)`
-//! has the GFNI and AVX-512 kernels and the device trace ([`crate::accel`]).
+//! has the GFNI and AVX-512 kernels; both have the device trace ([`crate::accel`]).
 
 use dsig_binfield::{BinExt, BinExt192};
 use dsig_field::arena::Buf;
@@ -56,9 +56,7 @@ pub(crate) mod sealed {
 
         /// The trace of `inputs` followed by zero states up to `total`, on an accelerator that
         /// takes the batch at this field.
-        fn device_trace(_variant: Variant, _inputs: &[State], _total: usize) -> Option<Box<dyn DeviceTrace<Self>>> {
-            None
-        }
+        fn device_trace(variant: Variant, inputs: &[State], total: usize) -> Option<Box<dyn DeviceTrace<Self>>>;
     }
 }
 
@@ -67,5 +65,9 @@ pub trait GkrField: sealed::Kernels {}
 
 impl GkrField for BinExt {}
 
-impl sealed::Kernels for BinExt192 {}
+impl sealed::Kernels for BinExt192 {
+    fn device_trace(variant: Variant, inputs: &[State], total: usize) -> Option<Box<dyn DeviceTrace<Self>>> {
+        Some(crate::accel::device_trace(variant, inputs, total)?)
+    }
+}
 impl GkrField for BinExt192 {}

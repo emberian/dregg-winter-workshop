@@ -1,6 +1,6 @@
 //! Packed 1-bit-per-bit Binary Polynomial Commitment Scheme (`BinPcs`) over `(GF2_64, BinExt)`
 //! with 48-byte Octopus-deduplicated Merkle openings. TurboSHAKE256 is
-//! the default. The Keccak-256 pair is an experimental CPU-only option.
+//! the default. The Keccak-256 pair is what a chain computes natively.
 //!
 //! **Zero-knowledge boundary**: `BinPcs` is a **non-ZK** public/coprocessor commitment scheme (opened
 //! `GF2_64` code fibers are deterministic Reed–Solomon evaluations of the packed bit table). Private
@@ -690,7 +690,8 @@ impl BinPcsParams {
         self.merkle.width
     }
 
-    pub(crate) const fn merkle_hash(&self) -> BinMerkleHash {
+    /// The hash of the trees and the width of their digests.
+    pub const fn merkle_hash(&self) -> BinMerkleHash {
         self.merkle
     }
 
@@ -1424,7 +1425,6 @@ impl BinProverState {
         commitment: BinCommitment,
         accel: Box<dyn AcceleratedBinProverState>,
     ) -> Self {
-        assert!(!params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
         Self {
             params,
             commitment,
@@ -1736,7 +1736,6 @@ pub fn commit_with_accelerator(
     bit_words: &[u64],
 ) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
-    assert!(!params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
     let (commitment, state) = accel.commit(params, bit_words);
     (commitment.clone(), BinProverState::from_accelerated(params.clone(), commitment, state))
 }
@@ -2013,14 +2012,14 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
 /// ([`BinProverState::set_aside`]); where it does not, tables of the committed size do not fit beside each
 /// other in the memory the proof is meant to take.
 pub fn keeps_code(params: &BinPcsParams) -> bool {
-    params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS || !params.uses_keccak_merkle() && ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some())
+    params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS || ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some())
 }
 
 /// [`commit`] of a table that is not needed after: where the code is made by parts, its buffer
 /// becomes the coefficients', else it is zeroed and given back.
 pub fn commit_owned(params: &BinPcsParams, mut table: Buf<GF2_64>) -> (BinCommitment, BinProverState) {
     assert_eq!(table.len(), 1 << params.word_vars, "packed bit word count");
-    let on_device = !params.uses_keccak_merkle() && ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some());
+    let on_device = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some());
     let code_vars = params.word_vars + params.log_inv_rate;
     if code_vars > WHOLE_CODE_BITS && !on_device {
         let state = commit_by_parts(params, table, code_vars <= KEPT_CODE_BITS);
@@ -2036,7 +2035,7 @@ pub fn commit_owned(params: &BinPcsParams, mut table: Buf<GF2_64>) -> (BinCommit
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
     let active = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().clone());
-    if !params.uses_keccak_merkle() && let Some(accel) = active {
+    if let Some(accel) = active {
         return commit_with_accelerator(accel.as_ref(), params, bit_words);
     }
     let d0 = params.word_vars + params.log_inv_rate;
@@ -3310,7 +3309,7 @@ fn open_pre_and_post<E: ChallengeField>(
     t: &mut BinTranscript,
     mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
 ) -> Result<(BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>), BinPcsError> {
-    if *params != state.params || state.is_aside() || (t.is_evm() && state.accel.is_some())
+    if *params != state.params || state.is_aside()
         || (params.uses_keccak_merkle() && params.encoding != OpeningEncoding::Merged)
     {
         return Err(BinPcsError::Shape);

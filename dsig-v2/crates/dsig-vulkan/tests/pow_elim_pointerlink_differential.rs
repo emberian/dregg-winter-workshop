@@ -94,12 +94,29 @@ fn turboshake_pow_grind_matches_cpu_exact_lowest_nonce_and_benchmarks() {
         for bits in [0u32, 1, 8, 12, 16, 18] {
             let cpu = d.find_pow_nonce(bits, Some(1));
             let (base, k) = d.pow_base();
-            let (gpu_n, _ms) = dev.turboshake_pow_grind(&base, k, bits).expect("gpu pow");
+            let (gpu_n, _ms) = dev.keccak_pow_grind(&base, k, 12, bits).expect("gpu pow");
             assert_eq!(gpu_n, cpu, "PoW mismatch at pending={pending_words} bits={bits}");
             if bits > 0 {
                 let mut check = d.clone();
                 assert!(check.check_pow(gpu_n, bits), "GPU nonce failed check_pow");
             }
+        }
+    }
+
+    // The Keccak-256 chain's grind at every position of the nonce in a rate block, the last of which
+    // is followed by a block of padding: the CPU's nonce, on the device.
+    for pending in 0..19usize {
+        let mut t = BinTranscript::new_evm(b"pow");
+        t.absorb_words(b"m", &(0..pending).map(|_| rng.next_u64()).collect::<Vec<_>>());
+        if pending % 5 == 4 {
+            let _ = t.draw_word();
+        }
+        for bits in [1u32, 9, 17] {
+            let cpu = t.find_pow_nonce(b"nonce", bits, Some(1));
+            let before = accel.stats().pow_grinds;
+            let gpu_n = with_pow_accelerator(accel.clone(), || t.find_pow_nonce(b"nonce", bits, None));
+            assert_eq!(accel.stats().pow_grinds, before + 1, "the grind ran on the device");
+            assert_eq!(gpu_n, cpu, "chain grind at {pending} pending words, {bits} bits");
         }
     }
 

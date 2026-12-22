@@ -1,4 +1,5 @@
 //! The chain transcript engine: native KECCAK256 frames (Lean `Dsig.Emit.KeccakChain`). See BinTranscript::new_evm.
+use dsig_field::duplex::accelerated_pow_nonce;
 use dsig_field::keccak::{Sponge, keccak_f_batch, keccak256};
 use dsig_field::par;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +55,12 @@ pub fn with_chain_tap<R>(f: impl FnOnce() -> R) -> (R, Vec<ChainEvent>) {
     let _restore = Restore(TAP.with(|t| t.replace(Some(Vec::new()))));
     let r = f();
     (r, TAP.with(|t| t.take()).expect("the tap of this scope"))
+}
+
+/// Put `tap` in this thread's recorder slot of [`with_chain_tap`] and return what was there: a transcript that continues on another
+/// thread carries its recorder with it, as [`dsig_field::duplex::swap_duplex_tap`] does for the duplex.
+pub fn swap_chain_tap(tap: Option<Vec<ChainEvent>>) -> Option<Vec<ChainEvent>> {
+    TAP.with(|t| t.replace(tap))
 }
 
 fn tap(e: ChainEvent) {
@@ -167,6 +174,11 @@ impl Chain {
         if lane < 16 {
             base[lane + 1] ^= 1;
             base[16] ^= 1 << 63;
+        }
+        if workers.is_none()
+            && let Some(nonce) = accelerated_pow_nonce(&base, lane, 24, bits)
+        {
+            return nonce;
         }
         let mask = u64::MAX >> (64 - bits);
         let best = AtomicU64::new(u64::MAX);

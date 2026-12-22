@@ -1165,10 +1165,7 @@ impl crate::field::sealed::Kernels for BinExt {
     }
 
     fn device_trace(variant: crate::layout::Variant, inputs: &[dsig_field::keccak::State], total: usize) -> Option<Box<dyn DeviceTrace>> {
-        let accel = crate::accel::active_for(variant, total)?;
-        let mut padded = inputs.to_vec();
-        padded.resize(total, [0u64; 25]);
-        Some(accel.trace(variant, &padded))
+        Some(crate::accel::device_trace(variant, inputs, total)?)
     }
 }
 

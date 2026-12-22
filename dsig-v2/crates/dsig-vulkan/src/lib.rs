@@ -255,6 +255,14 @@ pub(crate) enum Kernel {
     WordBitSums192 = 92,
     PointerLinkRow192 = 93,
     SlabFoldSlots192 = 94,
+    BinMerkleLeafKeccak = 95,
+    BinMerkleNodeKeccak = 96,
+    KeccakGkrScale192 = 97,
+    KeccakGkrGrid192 = 98,
+    KeccakGkrLut192 = 99,
+    KeccakGkrTable192 = 100,
+    KeccakGkrTail192 = 101,
+    KeccakGkrFold192 = 102,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -274,6 +282,12 @@ pub(crate) enum Wide {
     WordBitSums,
     PointerLinkRow,
     SlabFoldSlots,
+    KeccakGkrScale,
+    KeccakGkrGrid,
+    KeccakGkrLut,
+    KeccakGkrTable,
+    KeccakGkrTail,
+    KeccakGkrFold,
 }
 
 impl Wide {
@@ -311,6 +325,18 @@ impl Wide {
             (Self::PointerLinkRow, true) => Kernel::PointerLinkRow192,
             (Self::SlabFoldSlots, false) => Kernel::SlabFoldSlots,
             (Self::SlabFoldSlots, true) => Kernel::SlabFoldSlots192,
+            (Self::KeccakGkrScale, false) => Kernel::KeccakGkrScale,
+            (Self::KeccakGkrScale, true) => Kernel::KeccakGkrScale192,
+            (Self::KeccakGkrGrid, false) => Kernel::KeccakGkrGrid,
+            (Self::KeccakGkrGrid, true) => Kernel::KeccakGkrGrid192,
+            (Self::KeccakGkrLut, false) => Kernel::KeccakGkrLut,
+            (Self::KeccakGkrLut, true) => Kernel::KeccakGkrLut192,
+            (Self::KeccakGkrTable, false) => Kernel::KeccakGkrTable,
+            (Self::KeccakGkrTable, true) => Kernel::KeccakGkrTable192,
+            (Self::KeccakGkrTail, false) => Kernel::KeccakGkrTail,
+            (Self::KeccakGkrTail, true) => Kernel::KeccakGkrTail192,
+            (Self::KeccakGkrFold, false) => Kernel::KeccakGkrFold,
+            (Self::KeccakGkrFold, true) => Kernel::KeccakGkrFold192,
         }
     }
 }
@@ -324,7 +350,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 95] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 103] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -420,6 +446,14 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 95] = [
     (spirv!("word_bit_sums_192"), 3, Some(32), true, false),
     (spirv!("pointer_link_row_192"), 5, Some(32), true, false),
     (spirv!("slab_fold_slots_192"), 3, None, false, false),
+    (spirv!("bin_merkle_leaf_keccak"), 2, None, false, false),
+    (spirv!("bin_merkle_node_keccak"), 1, None, false, false),
+    (spirv!("keccak_gkr_scale_192"), 3, None, false, false),
+    (spirv!("keccak_gkr_grid_192"), 4, Some(32), true, false),
+    (spirv!("keccak_gkr_lut_192"), 2, None, false, false),
+    (spirv!("keccak_gkr_table_192"), 3, None, false, false),
+    (spirv!("keccak_gkr_tail_192"), 4, Some(32), true, false),
+    (spirv!("keccak_gkr_fold_192"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

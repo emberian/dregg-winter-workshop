@@ -8,14 +8,14 @@
 // with wg[g][j] = eq_hi[g] w[j] (keccak_gkr_scale) and Q_{g,t,j} the 47-bit carry-less product
 // e(D1) e(D2) of the embeddings of D1 = XOR_{k in box(t)} u_k[next1 j], D2 = the same at next2 j,
 // plus e(1) e(u_k[j] + u_k[next2 j]) at a binary point (box = {k}), u the layer's linear image
-// (keccak_gkr_linear). A bit-matrix product over GF(2): every bit of Q selects a 320-bit weight.
+// (keccak_gkr_linear). A bit-matrix product over GF(2): every bit of Q selects a weight of BX_U32 words.
 //
 // Workgroup (range, part): groups range * gpw .. (range + 1) * gpw, grid points
 // PTS part .. PTS part + PTS - 1 (81 / PTS parts). Invocation (tl, q) owns point PTS part + tl and
 // coefficients
-// 4 q .. 4 q + 3 (10 words each). Positions go in tiles of eight: the 256 XOR combinations of the
+// 4 q .. 4 q + 3 (BX_U32 words each). Positions go in tiles of eight: the 256 XOR combinations of the
 // tile's eight weights are a table, and each coefficient takes one row of it per tile.
-// Writes partial[((range 81 + t) 47 + c) 10 + w]; keccak_gkr_reduce XORs the ranges.
+// Writes partial[((range 81 + t) 47 + c) BX_U32 + w]; keccak_gkr_reduce XORs the ranges.
 
 // Points per workgroup, and invocations (twelve per point).
 #define PTS 81u
@@ -34,11 +34,16 @@ layout(push_constant) uniform Push {
 } pc;
 
 #include "include/keccak_gkr.glsl"
+#include "include/bx_width.glsl"
+
+// Words of the sixteen combinations of four weights, and pairs of words of the 256 of eight.
+#define HALF (16u * BX_U32)
+#define COMBO (256u * BX_LU)
 
 shared uint64_t sh_u[8 * 3 * 4];
 shared uint sh_q[8 * PTS * 2];
-shared uint sh_half[2 * 16 * 10];
-shared uvec2 sh_combo[256 * 5];
+shared uint sh_half[2u * HALF];
+shared uvec2 sh_combo[COMBO];
 shared uint sh_embed[512];
 
 uint embed16(uint a) {
@@ -93,16 +98,16 @@ uint64_t fetch_u(uint tid, uint blk0, uint j0) {
     return u_words[(blk0 + b) * 1600u + jp];
 }
 
-// Invocation tid < 320's word of the XOR combinations of weights j0 .. j0 + 3 (tid < 160) or
+// Invocation tid < 2 HALF's word of the XOR combinations of weights j0 .. j0 + 3 (tid < HALF) or
 // j0 + 4 .. j0 + 7 of group g.
 uint fetch_half(uint tid, uint g, uint j0) {
-    uint h = tid / 160u;
-    uint v = (tid / 10u) & 15u;
-    uint w = tid % 10u;
+    uint h = tid / HALF;
+    uint v = (tid / BX_U32) & 15u;
+    uint w = tid % BX_U32;
     uint x = 0u;
     [[unroll]] for (uint bit = 0u; bit < 4u; ++bit) {
         if (((v >> bit) & 1u) != 0u) {
-            x ^= wg[(g * 1600u + j0 + 4u * h + bit) * 10u + w];
+            x ^= wg[(g * 1600u + j0 + 4u * h + bit) * BX_U32 + w];
         }
     }
     return x;
@@ -120,8 +125,8 @@ void main() {
     for (uint i = tid; i < 512u; i += NT) {
         sh_embed[i] = consts[KG_EMBED + i];
     }
-    uint acc[40];
-    [[unroll]] for (uint i = 0u; i < 40u; ++i) {
+    uint acc[4u * BX_U32];
+    [[unroll]] for (uint i = 0u; i < 4u * BX_U32; ++i) {
         acc[i] = 0u;
     }
     // This invocation's Q-computing role: (jj, point) for tid < 8 PTS. A point's digit v is the
@@ -150,23 +155,23 @@ void main() {
         barrier();
         // The next tile's global reads are in flight while this tile accumulates.
         uint64_t next_u = tid < 96u ? fetch_u(tid, blk0, 0u) : 0ul;
-        uint next_half = tid < 320u ? fetch_half(tid, g, 0u) : 0u;
+        uint next_half = tid < 2u * HALF ? fetch_half(tid, g, 0u) : 0u;
         for (uint j0 = 0u; j0 < 1600u; j0 += 8u) {
             // a, b. The tile's trace words and weight combinations (the last tile's readers of
             // these finished before its accumulation; its accumulation before the barrier).
             if (tid < 96u) {
                 sh_u[tid] = next_u;
             }
-            if (tid < 320u) {
+            if (tid < 2u * HALF) {
                 sh_half[tid] = next_half;
             }
             barrier();
             // c. The 256 combinations, and Q for this workgroup's points.
-            for (uint e = tid; e < 1280u; e += NT) {
-                uint v = e / 5u;
-                uint w = 2u * (e - 5u * v);
-                uint lo = 10u * (v & 15u) + w;
-                uint hi = 160u + 10u * (v >> 4u) + w;
+            for (uint e = tid; e < COMBO; e += NT) {
+                uint v = e / BX_LU;
+                uint w = 2u * (e - BX_LU * v);
+                uint lo = BX_U32 * (v & 15u) + w;
+                uint hi = HALF + BX_U32 * (v >> 4u) + w;
                 sh_combo[e] = uvec2(sh_half[lo] ^ sh_half[hi], sh_half[lo + 1u] ^ sh_half[hi + 1u]);
             }
             if (tid < 8u * PTS) {
@@ -193,7 +198,7 @@ void main() {
                 if (tid < 96u) {
                     next_u = fetch_u(tid, blk0, j0 + 8u);
                 }
-                if (tid < 320u) {
+                if (tid < 2u * HALF) {
                     next_half = fetch_half(tid, g, j0 + 8u);
                 }
             }
@@ -204,11 +209,11 @@ void main() {
                 x |= ((sh_q[2u * (PTS * jj + tl) + a_half] >> a_shift) & 15u) << (4u * jj);
             }
             [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
-                uint row = gather_nibble_bit(x, ci) * 5u;
-                [[unroll]] for (uint w = 0u; w < 5u; ++w) {
+                uint row = gather_nibble_bit(x, ci) * BX_LU;
+                [[unroll]] for (uint w = 0u; w < BX_LU; ++w) {
                     uvec2 r = sh_combo[row + w];
-                    acc[10u * ci + 2u * w] ^= r.x;
-                    acc[10u * ci + 2u * w + 1u] ^= r.y;
+                    acc[BX_U32 * ci + 2u * w] ^= r.x;
+                    acc[BX_U32 * ci + 2u * w + 1u] ^= r.y;
                 }
             }
         }
@@ -217,9 +222,9 @@ void main() {
     [[unroll]] for (uint ci = 0u; ci < 4u; ++ci) {
         uint c = 4u * q + ci;
         if (c < 47u) {
-            uint o = ((range * 81u + t) * 47u + c) * 10u;
-            [[unroll]] for (uint w = 0u; w < 10u; ++w) {
-                partial[o + w] = acc[10u * ci + w];
+            uint o = ((range * 81u + t) * 47u + c) * BX_U32;
+            [[unroll]] for (uint w = 0u; w < BX_U32; ++w) {
+                partial[o + w] = acc[BX_U32 * ci + w];
             }
         }
     }

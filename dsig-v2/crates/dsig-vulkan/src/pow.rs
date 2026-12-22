@@ -1,4 +1,5 @@
-//! Vulkan 1.2 SPIR-V `TurboSHAKE256` Duplex Proof-of-Work grinder (`turboshake_pow_grind.comp`).
+//! Vulkan 1.2 SPIR-V proof-of-work grinder (`turboshake_pow_grind.comp`) of the `TurboSHAKE256`
+//! duplex and of the Keccak-256 chain.
 //!
 //! Sweeps contiguous nonce windows strictly in increasing `base_nonce` order and reduces via
 //! workgroup shared-memory `atomicMin` + global `atomicMin` on the 32-bit in-window offset, so
@@ -24,17 +25,22 @@ fn batch_size_for_bits(bits: u32) -> u32 {
 
 impl Device {
     /// Find the exact smallest `u64` nonce `n` such that XORing `n` into `base[nonce_word]` and
-    /// permuting with `Keccak-p[1600, 12]` yields `state[0] & low_mask(bits) == 0`.
+    /// permuting with `Keccak-p[1600, rounds]` (12 or 24) yields `state[0] & low_mask(bits) == 0`:
+    /// the trials of [`dsig_field::duplex::PowGrindAccelerator`], `nonce_word == 16` included.
     ///
     /// Returns `(winning_nonce, cumulative_gpu_kernel_ms)`. Zero silent CPU fallback.
-    pub fn turboshake_pow_grind(
+    pub fn keccak_pow_grind(
         &self,
         base: &State,
         nonce_word: usize,
+        rounds: usize,
         bits: u32,
     ) -> Result<(u64, f64), Error> {
-        if nonce_word >= 16 {
-            return Err(Error::Shape(format!("PoW nonce_word {nonce_word} >= 16")));
+        if nonce_word > 16 {
+            return Err(Error::Shape(format!("PoW nonce_word {nonce_word} > 16")));
+        }
+        if rounds != 12 && rounds != 24 {
+            return Err(Error::Shape(format!("PoW over {rounds} rounds")));
         }
         if bits > 64 {
             return Err(Error::Shape(format!("PoW bits {bits} > 64")));
@@ -70,7 +76,7 @@ impl Device {
                 mask_hi,
                 batch,
                 nonce_word as u32,
-                0,
+                24 - rounds as u32,
                 0,
             ];
 

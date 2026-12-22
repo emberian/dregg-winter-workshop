@@ -62,6 +62,10 @@ fn main() {
         if name == "merkle_leaf" || name == "merkle_node" {
             compile(&format!("salted_{name}"), &["-DTREE_SALTED=1"]);
         }
+        // The binary trees' Keccak-256 suite, a chain's native hash.
+        if name == "bin_merkle_leaf" || name == "bin_merkle_node" {
+            compile(&format!("{name}_keccak"), &["-DTREE_KECCAK=1"]);
+        }
         // A kernel written for both challenge fields (it includes include/bx_width.glsl): GF(2^320)
         // above, GF(2^192) here.
         if read(src).lines().any(|line| line.starts_with("#include \"include/bx_width.glsl\"")) {

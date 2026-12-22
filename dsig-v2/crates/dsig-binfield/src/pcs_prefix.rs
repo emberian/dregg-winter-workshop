@@ -418,7 +418,6 @@ impl PrefixProverState {
         commitment: BinCommitment,
         accel: Box<dyn AcceleratedPrefixProverState>,
     ) -> Self {
-        assert!(!plan.params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
         Self {
             plan,
             commitment,
@@ -664,7 +663,7 @@ pub fn commit_prefix(
         return Err(BinPcsError::Size);
     }
     let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
-    if !plan.params.uses_keccak_merkle() && let Some(accel) = active_accel {
+    if let Some(accel) = active_accel {
         let (commitment, state) = accel.commit_active_rows(plan, live_words)?;
         return Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, state)));
     }
@@ -733,7 +732,7 @@ pub fn commit_prefix_hiding(
     debug_assert_eq!(data_cursor, plan.live_data_rows);
 
     let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
-    if !plan.params.uses_keccak_merkle() && let Some(accel) = active_accel {
+    if let Some(accel) = active_accel {
         let mut flat = Vec::with_capacity(l * rw);
         for row in active_words {
             flat.extend_from_slice(&row);
@@ -1045,9 +1044,6 @@ pub fn open_prefix_with_words(
 ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
     let plan = &state.plan;
     plan.validate()?;
-    if t.is_evm() && state.accel.is_some() {
-        return Err(BinPcsError::Shape);
-    }
     bind_prefix_statement(plan, &state.commitment, claims, words, t)?;
     if let Some(accel) = &state.accel {
         return accel.open_after_bind(plan, claims, words, t);

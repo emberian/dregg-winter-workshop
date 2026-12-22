@@ -3,11 +3,12 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Keccak GKR layer weights per group: out[g 1600 + j] = eq_hi[g] * w[j] in BinExt, the weights of
+// Keccak GKR layer weights per group: out[g 1600 + j] = eq_hi[g] * w[j] in E, the weights of
 // keccak_gkr_grid's bit-matrix product (dsig_keccak_gkr::accel). Workgroup g builds the table of
 // eq_hi[g] once (include/binext_ctab.glsl) and its 64 invocations take j = lane, lane + 64, ...
-// (25 products each, 80 table reads a product).
+// (25 products each, 16 BX_L table reads a product).
 
+#include "include/bx_width.glsl"
 #include "include/binext_ctab.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -18,18 +19,18 @@ layout(std430, set = 0, binding = 2) writeonly buffer Out { uint64_t out_w[]; };
 
 void main() {
     uint g = gl_WorkGroupID.x;
-    uint64_t e[5], x[5], o[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        e[c] = eq_hi[5u * g + c];
+    uint64_t e[BX_L], x[BX_L], o[BX_L];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        e[c] = eq_hi[BX_LU * g + c];
     }
     bxc_build(e);
     for (uint j = gl_LocalInvocationID.x; j < 1600u; j += 64u) {
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            x[c] = w[5u * j + c];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            x[c] = w[BX_LU * j + c];
         }
         bxc_mul(x, o);
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            out_w[5u * (1600u * g + j) + c] = o[c];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            out_w[BX_LU * (1600u * g + j) + c] = o[c];
         }
     }
 }

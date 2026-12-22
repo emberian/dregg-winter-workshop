@@ -62,7 +62,8 @@ fn keccak_trace_matches_cpu_and_prover() {
 #[test]
 fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
     use dsig_binfield::BinTarget;
-    use dsig_keccak_gkr::{prove, prove_committed, with_keccak_gkr_accelerator};
+    use dsig_binfield::BinExt192;
+    use dsig_keccak_gkr::{prove, prove_committed, prove_in, with_keccak_gkr_accelerator};
     use dsig_vulkan::keccak_gkr::GpuKeccakGkrAccelerator;
     use std::rc::Rc;
 
@@ -77,6 +78,13 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
         assert_eq!(accel.stats().grid_calls - before.grid_calls, variant.gkr_rounds(), "{variant:?} 2^{log}: every layer on the GPU");
         assert_eq!(gpu_b, cpu_b, "{variant:?} 2^{log}: boundary");
         assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes(), "{variant:?} 2^{log}: proof bytes");
+        // The same over GF(2^192).
+        let (cpu_b, cpu_p) = prove_in::<BinExt192>(variant, b"stmt", &inp, &mut t());
+        let before = accel.stats();
+        let (gpu_b, gpu_p) = with_keccak_gkr_accelerator(accel.clone(), || prove_in::<BinExt192>(variant, b"stmt", &inp, &mut t()));
+        assert_eq!(accel.stats().grid_calls - before.grid_calls, variant.gkr_rounds(), "{variant:?} 2^{log} at 192 bits: every layer on the GPU");
+        assert_eq!(gpu_b, cpu_b, "{variant:?} 2^{log} at 192 bits: boundary");
+        assert_eq!(gpu_p.to_bytes(), cpu_p.to_bytes(), "{variant:?} 2^{log} at 192 bits: proof bytes");
     }
     let inp = states(1 << 10, 3);
     let t = || BinTranscript::new(b"dsig-vulkan/keccak-gkr-committed");
@@ -121,7 +129,7 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
                 }
             }
         }
-        assert!(matches!(trace.fold_instances_checked(0, 4, &[]), Err(Error::Shape(_))));
+        assert!(matches!(trace.fold_instances_checked::<BinExt>(0, 4, &[]), Err(Error::Shape(_))));
     }
     // The table's pack round against its definition, with the q(1) terms the prover asks for
     // when a pack coordinate is zero, and a fold.
@@ -160,7 +168,7 @@ fn keccak_gkr_on_the_gpu_has_the_cpu_proof_bytes() {
             })
             .collect();
         round(&folded, &trace.pack_round_checked(Some(x), true).unwrap());
-        assert_eq!(trace.rows_checked(None).unwrap(), folded);
+        assert_eq!(trace.rows_checked::<BinExt>(None).unwrap(), folded);
         let y = ext();
         let last: Vec<BinExt> = (0..1600).map(|j| folded[j] ^ y * (folded[j] ^ folded[1600 + j])).collect();
         assert_eq!(trace.rows_checked(Some(y)).unwrap(), last);

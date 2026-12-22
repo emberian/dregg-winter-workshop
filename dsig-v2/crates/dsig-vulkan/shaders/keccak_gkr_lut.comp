@@ -1,7 +1,11 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_ARB_gpu_shader_int64 : require
 
-// Byte tables of the Keccak GKR table pass: lut[(d 256 + v) 10 + w] = word w of
+// Byte tables of the Keccak GKR table pass: lut[(d 256 + v) BX_U32 + w] = word w of
 // XOR_{bit t of v} coef[8 d + t], for the 32 bytes d of a group's 256 instance bits.
+
+#include "include/bx_width.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -10,17 +14,17 @@ layout(std430, set = 0, binding = 1) writeonly buffer Lut { uint lut[]; };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= 32u * 256u * 10u) {
+    if (i >= 32u * 256u * BX_U32) {
         return;
     }
-    uint e = i / 10u;
-    uint w = i - 10u * e;
+    uint e = i / BX_U32;
+    uint w = i - BX_U32 * e;
     uint d = e >> 8u;
     uint v = e & 255u;
     uint x = 0u;
     for (uint t = 0u; t < 8u; ++t) {
         if (((v >> t) & 1u) != 0u) {
-            x ^= coef[(8u * d + t) * 10u + w];
+            x ^= coef[(8u * d + t) * BX_U32 + w];
         }
     }
     lut[i] = x;

@@ -6,8 +6,9 @@
 // Fold the Keccak GKR's table rows (`row` elements each) in pairs at x = xs[xi]
 // (dsig_keccak_gkr::layer::fold_rows): dst[a row + j] = r0 + x (r0 + r1), r0 = src[2 a row + j],
 // r1 = src[(2 a + 1) row + j]. One element per invocation; the workgroup's table of x
-// (include/binext_ctab.glsl) makes each product 80 table reads.
+// (include/binext_ctab.glsl) makes each product 16 BX_L table reads.
 
+#include "include/bx_width.glsl"
 #include "include/binext_ctab.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -23,9 +24,9 @@ layout(push_constant) uniform Push {
 } pc;
 
 void main() {
-    uint64_t x[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        x[c] = xs[5u * pc.xi + c];
+    uint64_t x[BX_L];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        x[c] = xs[BX_LU * pc.xi + c];
     }
     bxc_build(x);
     uint e = gl_GlobalInvocationID.x;
@@ -35,13 +36,13 @@ void main() {
     uint a = e / pc.row;
     uint j = e - pc.row * a;
     uint i0 = 2u * a * pc.row + j;
-    uint64_t r0[5], d[5], p[5];
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        r0[c] = src[5u * i0 + c];
-        d[c] = r0[c] ^ src[5u * (i0 + pc.row) + c];
+    uint64_t r0[BX_L], d[BX_L], p[BX_L];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        r0[c] = src[BX_LU * i0 + c];
+        d[c] = r0[c] ^ src[BX_LU * (i0 + pc.row) + c];
     }
     bxc_mul(d, p);
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        dst[5u * e + c] = r0[c] ^ p[c];
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        dst[BX_LU * e + c] = r0[c] ^ p[c];
     }
 }

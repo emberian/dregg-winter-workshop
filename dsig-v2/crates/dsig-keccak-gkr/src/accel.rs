@@ -29,7 +29,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use dsig_binfield::{BinExt, ChallengeField};
+use dsig_binfield::{BinExt, BinExt192, ChallengeField};
 use dsig_field::keccak::State;
 
 use crate::layout::Variant;
@@ -71,11 +71,16 @@ pub trait DeviceTrace<E: ChallengeField = BinExt> {
     fn rows(&self, fold: Option<E>) -> Vec<E>;
 }
 
+/// A trace that answers at either challenge field. A proof asks at one.
+pub trait DeviceTraces: DeviceTrace<BinExt> + DeviceTrace<BinExt192> {}
+
+impl<T: DeviceTrace<BinExt> + DeviceTrace<BinExt192>> DeviceTraces for T {}
+
 /// Builds [`DeviceTrace`]s.
 pub trait KeccakGkrAccelerator {
     /// The trace of `inputs` (a power of two, at least [`MIN_INSTANCES`]) under `variant`
     /// (`Keccak24` or `TurboShake12`).
-    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTrace>;
+    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTraces>;
 }
 
 thread_local! {
@@ -99,8 +104,16 @@ pub fn with_keccak_gkr_accelerator<R>(accel: Rc<dyn KeccakGkrAccelerator>, f: im
     f()
 }
 
+/// The trace of `inputs` followed by zero states up to `total` on the attached accelerator, when it takes the batch.
+pub(crate) fn device_trace(variant: Variant, inputs: &[State], total: usize) -> Option<Box<dyn DeviceTraces>> {
+    let accel = active_for(variant, total)?;
+    let mut padded = inputs.to_vec();
+    padded.resize(total, [0u64; 25]);
+    Some(accel.trace(variant, &padded))
+}
+
 /// The attached accelerator, when it takes a batch of `count` permutations of `variant`.
-pub(crate) fn active_for(variant: Variant, count: usize) -> Option<Rc<dyn KeccakGkrAccelerator>> {
+fn active_for(variant: Variant, count: usize) -> Option<Rc<dyn KeccakGkrAccelerator>> {
     if variant.mixed() || count < MIN_INSTANCES || !count.is_power_of_two() {
         return None;
     }

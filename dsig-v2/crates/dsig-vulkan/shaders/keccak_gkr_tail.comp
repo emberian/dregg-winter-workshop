@@ -12,11 +12,13 @@
 // products): t0 = r0[n1] r0[n2], t1 = r1[n1] r1[n2], t2 = (r0 + r1)[n1] (r0 + r1)[n2], then w[j]'s
 // tables serve w t0, w t1, w t2 and lin[j]'s serve lin r0[j], lin r1[j], added unreduced.
 // Workgroup 5 a + s takes positions chunks s, s + 5, ..., s + 45 (32 positions each) and writes its
-// three partial sums to out[(5 a + s) 3 + {0, 1, 2}]; the host adds the five.
+// three partial sums to out[(5 a + s) 3 + {0, 1, 2}]; the host adds the five. (Five workgroups at
+// either width of E.)
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 #define BX_LANES 32u
+#include "include/bx_width.glsl"
 #include "include/binext_tab.glsl"
 
 layout(std430, set = 0, binding = 0) readonly buffer Table { uint64_t table[]; };
@@ -28,9 +30,9 @@ layout(push_constant) uniform Push {
     uint need_one;
 } pc;
 
-void load5(uint e, out uint64_t x[5]) {
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-        x[c] = table[5u * e + c];
+void load(uint e, out uint64_t x[BX_L]) {
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+        x[c] = table[BX_LU * e + c];
     }
 }
 
@@ -52,22 +54,22 @@ void main() {
         uint y = lane / 5u;
         uint n1 = 64u * ((x + 1u) % 5u + 5u * y) + (j & 63u);
         uint n2 = 64u * ((x + 2u) % 5u + 5u * y) + (j & 63u);
-        uint64_t u1[5], u2[5], v1[5], v2[5], t0[5], t1[5], t2[5], w[5];
-        load5(b0 + n1, u1);
-        load5(b0 + n2, u2);
-        load5(b1 + n1, v1);
-        load5(b1 + n2, v2);
+        uint64_t u1[BX_L], u2[BX_L], v1[BX_L], v2[BX_L], t0[BX_L], t1[BX_L], t2[BX_L], w[BX_L];
+        load(b0 + n1, u1);
+        load(b0 + n2, u2);
+        load(b1 + n1, v1);
+        load(b1 + n2, v2);
         bx_mul(lid, u1, u2, t0);
         if (one) {
             bx_mul(lid, v1, v2, t1);
         }
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             v1[c] ^= u1[c];
             v2[c] ^= u2[c];
         }
         bx_mul(lid, v1, v2, t2);
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            w[c] = weights[5u * j + c];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            w[c] = weights[BX_LU * j + c];
         }
         if (one) {
             bx_mul_accum3(lid, w, t0, t1, t2, z, o, i);
@@ -75,12 +77,12 @@ void main() {
             bx_mul_accum2(lid, w, t0, t2, z, i);
         }
         // The linear terms.
-        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-            w[c] = lin[5u * j + c];
+        [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
+            w[c] = lin[BX_LU * j + c];
         }
-        load5(b0 + j, u1);
+        load(b0 + j, u1);
         if (one) {
-            load5(b1 + j, v1);
+            load(b1 + j, v1);
         }
         if (one) {
             bx_mul_accum2(lid, w, u1, v1, z, o);
@@ -88,19 +90,19 @@ void main() {
             bx_mul_accum(lid, w, u1, z);
         }
     }
-    uint64_t rz[5], ro[5], ri[5];
+    uint64_t rz[BX_L], ro[BX_L], ri[BX_L];
     bx_reduce(z, rz);
     bx_reduce(o, ro);
     bx_reduce(i, ri);
-    uint base = 15u * gl_WorkGroupID.x;
-    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+    uint base = 3u * BX_LU * gl_WorkGroupID.x;
+    [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         uvec2 sz = subgroupXor(unpackUint2x32(rz[c]));
         uvec2 so = subgroupXor(unpackUint2x32(ro[c]));
         uvec2 si = subgroupXor(unpackUint2x32(ri[c]));
         if (lid == 0u) {
             out_w[base + c] = packUint2x32(sz);
-            out_w[base + 5u + c] = packUint2x32(so);
-            out_w[base + 10u + c] = packUint2x32(si);
+            out_w[base + BX_LU + c] = packUint2x32(so);
+            out_w[base + 2u * BX_LU + c] = packUint2x32(si);
         }
     }
 }

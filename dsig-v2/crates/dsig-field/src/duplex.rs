@@ -84,13 +84,23 @@ fn low_mask(bits: u32) -> u64 {
     if bits == 0 { 0 } else { u64::MAX >> (64 - bits) }
 }
 
-/// Explicit hardware accelerator for [`Duplex::find_pow_nonce`] (zero silent CPU fallback when
-/// active inside [`with_pow_accelerator`]).
+/// Explicit hardware accelerator for [`Duplex::find_pow_nonce`] and the grind of a Keccak-256 chain
+/// (zero silent CPU fallback when active inside [`with_pow_accelerator`]).
 #[cfg(feature = "std")]
 pub trait PowGrindAccelerator {
     /// Return the exact smallest `u64` nonce `n` such that XORing `n` into `base[nonce_word]` and
-    /// applying `Keccak-p[1600, 12]` produces `state[0] & low_mask(bits) == 0`.
-    fn find_pow_nonce(&self, base: &State, nonce_word: usize, bits: u32) -> u64;
+    /// applying `Keccak-p[1600, rounds]` (12 for the duplex, 24 for Keccak-256) produces
+    /// `state[0] & low_mask(bits) == 0`. `base` is padded, except at `nonce_word == 16`, where the
+    /// nonce completes a rate block: the block of Keccak-256's padding alone (`0x01` in word 0, the
+    /// top bit of word 16) and a second permutation then follow the first.
+    fn find_pow_nonce(&self, base: &State, nonce_word: usize, rounds: usize, bits: u32) -> u64;
+}
+
+/// [`PowGrindAccelerator::find_pow_nonce`] on the accelerator attached to this thread, if one is.
+#[cfg(feature = "std")]
+pub fn accelerated_pow_nonce(base: &State, nonce_word: usize, rounds: usize, bits: u32) -> Option<u64> {
+    let accel = ACTIVE_POW_ACCEL.with(|slot| slot.borrow().clone())?;
+    Some(accel.find_pow_nonce(base, nonce_word, rounds, bits))
 }
 
 #[cfg(feature = "std")]
@@ -382,9 +392,9 @@ impl Duplex {
         }
         let (base, k) = self.pow_base();
         if workers_override.is_none()
-            && let Some(accel) = ACTIVE_POW_ACCEL.with(|slot| slot.borrow().clone())
+            && let Some(nonce) = accelerated_pow_nonce(&base, k, 12, bits)
         {
-            return accel.find_pow_nonce(&base, k, bits);
+            return nonce;
         }
         let workers = workers_override.unwrap_or_else(par::threads).max(1);
         const CHUNK: u64 = 1 << 12;

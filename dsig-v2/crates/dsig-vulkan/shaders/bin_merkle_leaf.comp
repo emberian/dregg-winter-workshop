@@ -6,6 +6,9 @@
 // Addressed binary Merkle leaves of w-byte digests, w = 32, 40 or 48 (notes/wire.md 3.1,
 // dsig_field::binmerkle::bin_hash_leaf_words):
 //   digest_j = TurboSHAKE256(row_j_bytes | le64((tree << 56) | j), DOMAIN_LEAF = 0x1A, w)
+// With `TREE_KECCAK` (the module `bin_merkle_leaf_keccak`) the hash is the chain's Keccak-256 suite
+// (`BinMerkleHash::keccak`), one call a leaf at w = 32 and two joined at 40 or 48:
+//   digest_j = keccak256(0x1A | be64(tree) | be64(0) | be64(j) | branch | row_j_bytes)
 // Digests are written as 6 contiguous little-endian u64 words (48 bytes, zero past w) into the
 // heap-ordered node array at node index `leaves + j`.
 //
@@ -46,24 +49,62 @@ const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 // 64 leaves x one 17-word rate block.
 shared uint64_t sh_tile[64 * 17];
 
+#ifdef TREE_KECCAK
+#include "include/keccak256_tree.glsl"
+
+// Rounds of the permutation, and blocks of a leaf's message: the 26-byte header, the words, a pad byte.
+const uint ROUNDS = 24u;
+uint message_blocks() { return (pc.leaf_words + 3u) / 17u + 1u; }
+uint branches() { return pc.digest_words > 4u ? 2u : 1u; }
+
+// Lane `idx` of the message holds the top two bytes of data word `idx - 4` and the low six of word
+// `idx - 3`: `prev` and `data` are those words, zero outside the leaf.
+#define READS_PREVIOUS 1
+#define DATA_AT 3u
+uint64_t message_word(uint idx, uint leaf, uint branch, uint64_t prev, uint64_t data) {
+    return tree_header_lane(idx, BIN_DOMAIN_LEAF, pc.tree_id, 0u, leaf, branch)
+        ^ (idx >= 3u ? (prev >> 48u) | (data << 16u) : 0ul)
+        ^ (idx == pc.leaf_words + 3u ? 0x10000ul : 0ul);
+}
+#else
+const uint ROUNDS = 12u;
+uint message_blocks() { return (pc.leaf_words + 1u) / 17u + 1u; }
+uint branches() { return 1u; }
+
 // The message is the leaf's `W = leaf_words` words and its address word, then the domain byte and
-// the final pad bit: `(W + 1) / 17 + 1` blocks, every block absorbed at static lane indices (the
-// domain byte's lane `(W + 1) % 17` is the same for every leaf). Word `idx` of the message:
-uint64_t message_word(uint idx, uint64_t addr, uint64_t data) {
+// the final pad bit, every block absorbed at static lane indices (the domain byte's lane
+// `(W + 1) % 17` is the same for every leaf). Word `idx` of the message:
+#define READS_PREVIOUS 0
+#define DATA_AT 0u
+uint64_t message_word(uint idx, uint leaf, uint branch, uint64_t prev, uint64_t data) {
+    uint64_t addr = (uint64_t(pc.tree_id) << 56) | uint64_t(leaf);
     return idx < pc.leaf_words ? data : (idx == pc.leaf_words ? addr : 0ul);
 }
+uint domain_lane() { return (pc.leaf_words + 1u) % 17u; }
+#endif
 
-void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx) {
-    uint dom = (pc.leaf_words + 1u) % 17u;
+// The data words lane `idx` of a message reads: word `at` of the leaf, zero outside it.
+#define DATA(at, INDEX) ((at) < pc.leaf_words ? rows[INDEX] : 0ul)
+
+void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx, uint branch) {
+#ifndef TREE_KECCAK
+    uint dom = domain_lane();
     [[unroll]] for (uint w = 0u; w < 17u; ++w) {
         if (w == dom) {
             a[w] ^= BIN_DOMAIN_LEAF;
         }
     }
+#endif
     a[16] ^= BIN_PAD_END;
-    keccak_p(a, 12u);
+    keccak_p(a, ROUNDS);
     uint node = pc.first_leaf + leaf_idx + (pc.dense != 0u ? 0u : pc.leaves);
     uint out_base = node * 6u;
+    if (branch != 0u) {
+        [[unroll]] for (uint w = 4u; w < 6u; ++w) {
+            nodes[out_base + w] = w < pc.digest_words ? a[w - 4u] : 0ul;
+        }
+        return;
+    }
     [[unroll]] for (uint w = 0u; w < 6u; ++w) {
         nodes[out_base + w] = w < pc.digest_words ? a[w] : 0ul;
     }
@@ -72,8 +113,7 @@ void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint total_wgs = (pc.leaves + 63u) >> 6u;
-    uint blocks = (pc.leaf_words + 1u) / 17u + 1u;
-    uint64_t tree_hi = uint64_t(pc.tree_id) << 56;
+    uint blocks = message_blocks();
 
     if (pc.row_stride != 0u) {
         // Row-major layout: rows[k * row_stride + j], coalesced across j.
@@ -82,22 +122,26 @@ void main() {
             if (j >= pc.leaves) {
                 continue;
             }
-            uint64_t addr = tree_hi | uint64_t(pc.first_leaf + j);
-            uint64_t a[25];
-            [[unroll]] for (uint w = 0u; w < 25u; ++w) {
-                a[w] = 0ul;
-            }
-            for (uint bi = 0u; bi < blocks; ++bi) {
-                [[unroll]] for (uint w = 0u; w < 17u; ++w) {
-                    uint idx = bi * 17u + w;
-                    uint64_t data = idx < pc.leaf_words ? rows[idx * pc.row_stride + j] : 0ul;
-                    a[w] ^= message_word(idx, addr, data);
+            for (uint branch = 0u; branch < branches(); ++branch) {
+                uint64_t a[25];
+                [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+                    a[w] = 0ul;
                 }
-                if (bi + 1u < blocks) {
-                    keccak_p(a, 12u);
+                uint64_t prev = 0ul;
+                for (uint bi = 0u; bi < blocks; ++bi) {
+                    [[unroll]] for (uint w = 0u; w < 17u; ++w) {
+                        uint idx = bi * 17u + w;
+                        uint at = idx - DATA_AT;
+                        uint64_t data = DATA(at, at * pc.row_stride + j);
+                        a[w] ^= message_word(idx, pc.first_leaf + j, branch, prev, data);
+                        prev = data;
+                    }
+                    if (bi + 1u < blocks) {
+                        keccak_p(a, ROUNDS);
+                    }
                 }
+                absorb_last_and_store(a, j, branch);
             }
-            absorb_last_and_store(a, j);
         }
         return;
     }
@@ -106,30 +150,41 @@ void main() {
     for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
         uint wg_base = wg * 64u;
         uint j = wg_base + t;
-        uint64_t a[25];
-        [[unroll]] for (uint w = 0u; w < 25u; ++w) {
-            a[w] = 0ul;
-        }
-        for (uint bi = 0u; bi < blocks; ++bi) {
-            for (uint e = t; e < 64u * 17u; e += 64u) {
-                uint r = e / 17u;
-                uint w = e - 17u * r;
-                uint idx = bi * 17u + w;
-                uint leaf = wg_base + r;
-                uint64_t data = (leaf < pc.leaves && idx < pc.leaf_words) ? rows[leaf * pc.leaf_words + idx] : 0ul;
-                sh_tile[e] = message_word(idx, tree_hi | uint64_t(pc.first_leaf + leaf), data);
+        for (uint branch = 0u; branch < branches(); ++branch) {
+            uint64_t a[25];
+            [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+                a[w] = 0ul;
             }
-            barrier();
-            [[unroll]] for (uint w = 0u; w < 17u; ++w) {
-                a[w] ^= sh_tile[t * 17u + w];
+            for (uint bi = 0u; bi < blocks; ++bi) {
+                for (uint e = t; e < 64u * 17u; e += 64u) {
+                    uint r = e / 17u;
+                    uint w = e - 17u * r;
+                    uint idx = bi * 17u + w;
+                    uint leaf = wg_base + r;
+                    // Below the first data lane `at` wraps, which is outside the leaf.
+                    uint at = idx - DATA_AT;
+                    uint base = leaf * pc.leaf_words;
+                    bool live = leaf < pc.leaves;
+                    uint64_t data = live ? DATA(at, base + at) : 0ul;
+#if READS_PREVIOUS
+                    uint64_t prev = live ? DATA(at - 1u, base + at - 1u) : 0ul;
+#else
+                    uint64_t prev = 0ul;
+#endif
+                    sh_tile[e] = message_word(idx, pc.first_leaf + leaf, branch, prev, data);
+                }
+                barrier();
+                [[unroll]] for (uint w = 0u; w < 17u; ++w) {
+                    a[w] ^= sh_tile[t * 17u + w];
+                }
+                barrier();
+                if (bi + 1u < blocks) {
+                    keccak_p(a, ROUNDS);
+                }
             }
-            barrier();
-            if (bi + 1u < blocks) {
-                keccak_p(a, 12u);
+            if (j < pc.leaves) {
+                absorb_last_and_store(a, j, branch);
             }
-        }
-        if (j < pc.leaves) {
-            absorb_last_and_store(a, j);
         }
     }
 }

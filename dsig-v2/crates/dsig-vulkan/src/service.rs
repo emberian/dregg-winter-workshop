@@ -54,10 +54,11 @@ use dsig_binfield::pcs::{
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::merkle::BinDigest;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField, GF2_64};
+use dsig_binfield::transcript::{ChainEvent, swap_chain_tap};
 use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
 use dsig_field::keccak::State;
 use dsig_keccak_gkr::rmfe::PRODUCT_BITS;
-use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
+use dsig_keccak_gkr::{DeviceTrace, DeviceTraces, KeccakGkrAccelerator, Variant};
 use dsig_sidecar::accel::{
     CommitBytes, CommitJob, CommitShape, DeviceCodeword, DeviceField, DeviceGkr, DeviceOpening, DevicePair, DomainSource, DomainWords, EcfftWords, FormTerm, GkrJob, GkrWiring, PairWeights,
     SidecarAccelerator,
@@ -731,7 +732,7 @@ pub struct ServiceKeccakGkr {
 }
 
 impl KeccakGkrAccelerator for ServiceKeccakGkr {
-    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTrace> {
+    fn trace(&self, variant: Variant, inputs: &[State]) -> Box<dyn DeviceTraces> {
         let inputs = Lent::new(inputs);
         let id = self.client.call(false, move |s| {
             let accel = s.keccak_gkr().unwrap_or_else(|e| panic!("Vulkan Keccak GKR kernels unavailable inside the GPU service scope: {e}"));
@@ -761,47 +762,50 @@ impl Drop for ServiceKeccakTrace {
     }
 }
 
-impl DeviceTrace for ServiceKeccakTrace {
+impl<E: ChallengeField> DeviceTrace<E> for ServiceKeccakTrace
+where
+    GpuKeccakTrace: DeviceTrace<E>,
+{
     fn outputs(&self) -> Vec<State> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).outputs())
+        self.client.call(false, move |s| DeviceTrace::<E>::outputs(s.keccak_trace(id)))
     }
 
-    fn fold_instances(&self, layer: usize, pack: usize, point: &[BinExt]) -> Vec<BinExt> {
+    fn fold_instances(&self, layer: usize, pack: usize, point: &[E]) -> Vec<E> {
         let (id, point) = (self.id, Lent::new(point));
         // SAFETY: the lender blocks in `call` until this job has finished.
-        self.client.call(false, move |s| s.keccak_trace(id).fold_instances(layer, pack, unsafe { point.get() }))
+        self.client.call(false, move |s| DeviceTrace::<E>::fold_instances(s.keccak_trace(id), layer, pack, unsafe { point.get() }))
     }
 
-    fn grid_sums(&self, layer: usize, weights: &[BinExt], eq_hi: &[BinExt]) -> Vec<[BinExt; PRODUCT_BITS]> {
+    fn grid_sums(&self, layer: usize, weights: &[E], eq_hi: &[E]) -> Vec<[E; PRODUCT_BITS]> {
         let (id, weights, eq_hi) = (self.id, Lent::new(weights), Lent::new(eq_hi));
         // SAFETY: the lender blocks in `call` until this job has finished.
-        self.client.call(false, move |s| s.keccak_trace(id).grid_sums(layer, unsafe { weights.get() }, unsafe { eq_hi.get() }))
+        self.client.call(false, move |s| DeviceTrace::<E>::grid_sums(s.keccak_trace(id), layer, unsafe { weights.get() }, unsafe { eq_hi.get() }))
     }
 
-    fn table(&self, layer: usize, coef: &[BinExt], weights: &[BinExt], lin: &[BinExt]) {
+    fn table(&self, layer: usize, coef: &[E], weights: &[E], lin: &[E]) {
         let (id, coef, weights, lin) = (self.id, Lent::new(coef), Lent::new(weights), Lent::new(lin));
         // SAFETY: the lender blocks in `call` until this job has finished.
         self.client.call(false, move |s| {
-            s.keccak_trace(id).table(layer, unsafe { coef.get() }, unsafe { weights.get() }, unsafe { lin.get() })
+            DeviceTrace::<E>::table(s.keccak_trace(id), layer, unsafe { coef.get() }, unsafe { weights.get() }, unsafe { lin.get() })
         })
     }
 
-    fn pack_round(&self, fold: Option<BinExt>, need_one: bool) -> Vec<[BinExt; 3]> {
+    fn pack_round(&self, fold: Option<E>, need_one: bool) -> Vec<[E; 3]> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).pack_round(fold, need_one))
+        self.client.call(false, move |s| DeviceTrace::<E>::pack_round(s.keccak_trace(id), fold, need_one))
     }
 
-    fn rows(&self, fold: Option<BinExt>) -> Vec<BinExt> {
+    fn rows(&self, fold: Option<E>) -> Vec<E> {
         let id = self.id;
-        self.client.call(false, move |s| s.keccak_trace(id).rows(fold))
+        self.client.call(false, move |s| DeviceTrace::<E>::rows(s.keccak_trace(id), fold))
     }
 }
 
 impl PowGrindAccelerator for ServiceAccelerator {
-    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, bits: u32) -> u64 {
+    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, rounds: usize, bits: u32) -> u64 {
         let (scope, base) = (self.scope, *base);
-        self.client.call(true, move |s| s.scope(scope).find_pow_nonce(&base, nonce_word, bits))
+        self.client.call(true, move |s| s.scope(scope).find_pow_nonce(&base, nonce_word, rounds, bits))
     }
 }
 
@@ -862,22 +866,34 @@ impl Drop for ServiceBinState {
     }
 }
 
+/// The transcript recorders of a thread, duplex and chain, which move with a transcript.
+#[derive(Default)]
+struct Taps {
+    duplex: Option<DuplexTap>,
+    chain: Option<Vec<ChainEvent>>,
+}
+
+/// Put `taps` in this thread's recorder slots and return what was there.
+fn swap_taps(taps: Taps) -> Taps {
+    Taps { duplex: swap_duplex_tap(taps.duplex), chain: swap_chain_tap(taps.chain) }
+}
+
 type OpenOut<E> = (BinPcsProof<E>, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins<E>);
 
 /// A message from an opening on the service thread to the prover waiting on it.
 enum OpenEvent<O> {
     /// The opening reached its proof of work: run `apply_pow` on `t` and send back the transcript,
-    /// the recorder and the result.
+    /// the recorders and the result.
     Pow {
         t: BinTranscript,
-        tap: Option<DuplexTap>,
+        tap: Taps,
         bits: u32,
-        reply: Sender<(BinTranscript, Option<DuplexTap>, Result<(u64, Vec<u8>), BinPcsError>)>,
+        reply: Sender<(BinTranscript, Taps, Result<(u64, Vec<u8>), BinPcsError>)>,
     },
     Done {
         out: O,
         t: BinTranscript,
-        tap: Option<DuplexTap>,
+        tap: Taps,
     },
     Panicked(Box<dyn Any + Send>),
 }
@@ -892,12 +908,12 @@ fn run_opening<O: Send + 'static>(
     open: impl FnOnce(&mut Server, &mut BinTranscript, &Sender<OpenEvent<O>>) -> O + Send + 'static,
 ) -> O {
     let (ev_tx, ev_rx) = mpsc::channel::<OpenEvent<O>>();
-    let carried = (t.clone(), swap_duplex_tap(None));
+    let carried = (t.clone(), swap_taps(Taps::default()));
     let run = move |s: &mut Server| {
         let (mut t, tap) = carried;
-        let prev = swap_duplex_tap(tap);
+        let prev = swap_taps(tap);
         let out = catch_unwind(AssertUnwindSafe(|| open(s, &mut t, &ev_tx)));
-        let tap = swap_duplex_tap(prev);
+        let tap = swap_taps(prev);
         let _ = ev_tx.send(match out {
             Ok(out) => OpenEvent::Done { out, t, tap },
             Err(p) => OpenEvent::Panicked(p),
@@ -907,16 +923,16 @@ fn run_opening<O: Send + 'static>(
     loop {
         match ev_rx.recv() {
             Ok(OpenEvent::Pow { t: mut tp, tap, bits, reply }) => {
-                let prev = swap_duplex_tap(tap);
+                let prev = swap_taps(tap);
                 let res = apply_pow(&mut tp, bits);
-                let tap = swap_duplex_tap(prev);
+                let tap = swap_taps(prev);
                 client.post(true, move |_| {
                     let _ = reply.send((tp, tap, res));
                 });
             }
             Ok(OpenEvent::Done { out, t: back, tap }) => {
                 *t = back;
-                swap_duplex_tap(tap);
+                swap_taps(tap);
                 return out;
             }
             Ok(OpenEvent::Panicked(p)) => resume_unwind(p),
@@ -934,12 +950,12 @@ fn pow_on_prover<O>(
     bits: u32,
 ) -> Result<(u64, Vec<u8>), BinPcsError> {
     let (reply, answer) = mpsc::channel();
-    let tap = swap_duplex_tap(None);
+    let tap = swap_taps(Taps::default());
     if ev.send(OpenEvent::Pow { t: t.clone(), tap, bits, reply }).is_err() {
         stopped();
     }
     let (back, tap, res) = s.serve_until(&answer);
-    swap_duplex_tap(tap);
+    swap_taps(tap);
     *t = back;
     res
 }
@@ -1840,7 +1856,7 @@ impl SidecarAccelerator for ServiceBaseFold {
 
     fn grind(&self, seed: &[u64; 4], bits: u32) -> Result<u64, String> {
         let base = dsig_field::keccak::pow::pow_state(seed, 0);
-        self.client.call(true, move |s| s.dev.turboshake_pow_grind(&base, 4, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
+        self.client.call(true, move |s| s.dev.keccak_pow_grind(&base, 4, 12, bits).map(|(n, _)| n).map_err(|e| format!("GPU grind: {e}")))
     }
 
     fn commit_bytes(&self, field: &DeviceField, shape: &CommitShape) -> Result<CommitBytes, String> {

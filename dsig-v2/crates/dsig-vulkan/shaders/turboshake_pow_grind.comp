@@ -3,7 +3,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Vulkan 1.2 SPIR-V Fiat-Shamir TurboSHAKE256 Duplex Proof-of-Work grinder.
+// Vulkan 1.2 SPIR-V Fiat-Shamir proof-of-work grinder, for the TurboSHAKE256 duplex (12 rounds) and
+// the Keccak-256 chain (24 rounds): a trial permutes the base state with the nonce XORed into one word.
+// A nonce in word 16 completes the rate block, and the block of the chain's padding follows it.
 //
 // Searches contiguous nonces `n = base_nonce + off` for `off in 0..pc.batch_size` in compact
 // `total_threads`-wide grid-stride chunks (`local_size_x = 64`), reading the 200-byte `base_state`
@@ -28,7 +30,7 @@ layout(push_constant) uniform Push {
     uint mask_hi;
     uint batch_size;
     uint nonce_word;
-    uint pad6;
+    uint first_round;
     uint pad7;
 } pc;
 
@@ -67,13 +69,20 @@ void main() {
                 a[i] = base_state[i];
             }
             uint64_t cand = base_nonce + uint64_t(off);
-            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+            [[unroll]] for (uint i = 0u; i < 17u; ++i) {
                 if (i == pc.nonce_word) {
                     a[i] ^= cand;
                 }
             }
-            // Rounds 12..22 of Keccak-p[1600, 12] (first 11 rounds).
-            for (uint r = 12u; r < 23u; ++r) {
+            if (pc.nonce_word == 16u) {
+                for (uint r = pc.first_round; r < 24u; ++r) {
+                    keccak_round(a, KECCAK_RC[r]);
+                }
+                a[0] ^= 1ul;
+                a[16] ^= 0x8000000000000000ul;
+            }
+            // Every round but the last.
+            for (uint r = pc.first_round; r < 23u; ++r) {
                 keccak_round(a, KECCAK_RC[r]);
             }
             // Final round (round 23): compute only output lane a[0] (exact match to keccak_round).

@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest, DigestWidth};
+use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash, MerkleKind};
 use dsig_binfield::pcs::prefix::{
     AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof,
     PrefixHidingError, PrefixOpeningCoins, PrefixProverState, SplitPrefixBinPcsProof,
@@ -296,7 +296,7 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     leaf_words: usize,
     tree_id: u64,
     row_stride: usize,
-    digest: DigestWidth,
+    suite: BinMerkleHash,
 ) -> Result<(), Error> {
     if tree_id >= 256 {
         return Err(Error::Shape(format!("binary Merkle tree_id {tree_id} >= 256")));
@@ -304,9 +304,13 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
         return Err(Error::Shape(format!("invalid binary Merkle shape: leaves={leaves}, leaf_words={leaf_words}")));
     }
-    let dw = digest.words() as u32;
+    let dw = suite.width.words() as u32;
+    let (leaf_kernel, node_kernel) = match suite.kind {
+        MerkleKind::TurboShake => (Kernel::BinMerkleLeaf, Kernel::BinMerkleNode),
+        MerkleKind::Keccak => (Kernel::BinMerkleLeafKeccak, Kernel::BinMerkleNodeKeccak),
+    };
     steps.push(Step::Dispatch8(
-        Kernel::BinMerkleLeaf,
+        leaf_kernel,
         vec![rows, nodes],
         [
             to_u32(leaves, "leaves")?,
@@ -325,7 +329,7 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
     while width >= 1 {
         let w32 = to_u32(width, "merkle width")?;
         steps.push(Step::Dispatch8(
-            Kernel::BinMerkleNode,
+            node_kernel,
             vec![nodes],
             [w32, w32, tree_id as u32, level, dw, 0, 0, 0],
             groups_capped(dev, width.div_ceil(64))?,
@@ -474,7 +478,7 @@ impl Device {
         leaves: usize,
         leaf_words: usize,
         row_stride: usize,
-        digest: DigestWidth,
+        suite: BinMerkleHash,
     ) -> Result<GpuBinMerkleTree, Error> {
         if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
             return Err(Error::Shape(format!(
@@ -510,7 +514,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride, digest)?;
+        append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride, suite)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -525,7 +529,7 @@ impl Device {
         tree_id: u64,
         values: &[GF2_64],
         width: usize,
-        digest: DigestWidth,
+        suite: BinMerkleHash,
     ) -> Result<GpuBinMerkleTree, Error> {
         if width == 0 || !values.len().is_multiple_of(width) {
             return Err(Error::Shape(format!("{} GF2_64s not divisible by width {width}", values.len())));
@@ -542,7 +546,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0, digest)?;
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0, suite)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -557,7 +561,7 @@ impl Device {
         tree_id: u64,
         values: &[E],
         width: usize,
-        digest: DigestWidth,
+        suite: BinMerkleHash,
     ) -> Result<GpuBinMerkleTree, Error> {
         if width == 0 || !values.len().is_multiple_of(width) {
             return Err(Error::Shape(format!("{} elements not divisible by width {width}", values.len())));
@@ -574,7 +578,7 @@ impl Device {
             Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
-        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * E::WORDS, tree_id, 0, digest)?;
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * E::WORDS, tree_id, 0, suite)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -1088,7 +1092,7 @@ impl GpuBinProverState {
             [MODE_INTERLEAVE_EXT, to_u32(n_code, "n_code")?, 0, 0, 0, 0, 0, 0],
             groups_capped(&self.dev, n_code.div_ceil(256))?,
         ));
-        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * E::WORDS, tree_id, 0, params.digest_width())?;
+        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * E::WORDS, tree_id, 0, params.merkle_hash())?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
         let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
@@ -2133,9 +2137,6 @@ impl GpuBinPcsAccelerator {
 
     fn commit_from(&self, params: &BinPcsParams, table: TableWords<'_>) -> Result<(BinCommitment, GpuBinProverState), Error> {
         check_sg32(&self.dev)?;
-        if params.uses_keccak_merkle() {
-            return Err(Error::Unsupported("the GPU Merkle shaders hash TurboSHAKE256 digests, not the Keccak suite"));
-        }
         let Some(&fold0) = params.fold_schedule.first() else {
             return Err(Error::Shape("BinPcsParams fold_schedule is empty".into()));
         };
@@ -2209,7 +2210,7 @@ impl GpuBinPcsAccelerator {
             d0,
         )?;
         let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
-        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0, params.digest_width())?;
+        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0, params.merkle_hash())?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
 
@@ -2276,8 +2277,8 @@ impl GpuBinPcsAccelerator {
 }
 
 impl dsig_field::duplex::PowGrindAccelerator for GpuBinPcsAccelerator {
-    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, bits: u32) -> u64 {
-        match self.dev.turboshake_pow_grind(base, nonce_word, bits) {
+    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, rounds: usize, bits: u32) -> u64 {
+        match self.dev.keccak_pow_grind(base, nonce_word, rounds, bits) {
             Ok((nonce, ms)) => {
                 let mut s = self.stats.get();
                 s.pow_grinds += 1;
@@ -2286,7 +2287,7 @@ impl dsig_field::duplex::PowGrindAccelerator for GpuBinPcsAccelerator {
                 nonce
             }
             Err(e) => panic!(
-                "Vulkan TurboSHAKE256 PoW grinding failed inside explicit GPU accelerator (no silent CPU fallback): {e}"
+                "Vulkan proof-of-work grinding failed inside explicit GPU accelerator (no silent CPU fallback): {e}"
             ),
         }
     }
@@ -2473,7 +2474,7 @@ fn commit_prefix_rows_gpu(
     )?;
     let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
     // Row-major hashing directly over `code_ref` (`row_stride = n_leaves`), ZERO transpose!
-    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves, plan.params().digest_width())?;
+    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves, plan.params().merkle_hash())?;
     steps.push(Step::TimerStop);
     steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
 
@@ -2533,8 +2534,8 @@ fn gather_prefix_fibers_gpu(
 
 #[allow(clippy::too_many_arguments)]
 fn open_prefix_core_gpu(
-    dev: &Device,
-    stats: &Cell<BinPcsGpuStats>,
+    dev: &Rc<Device>,
+    stats: &Rc<Cell<BinPcsGpuStats>>,
     plan: &PrefixBinPcs,
     row_coeffs_buf: &Buffer,
     tw_stage1_buf: &Buffer,
@@ -2895,7 +2896,7 @@ fn open_prefix_core_gpu(
             width1 * 5,
             1,
             0,
-            params.digest_width(),
+            params.merkle_hash(),
         )?;
         csteps.push(Step::TimerStop);
         csteps.push(Step::Download(&nodes1_buf, 0, cap_bytes));
@@ -3116,7 +3117,7 @@ fn open_prefix_core_gpu(
                     groups_capped(dev, n_out.div_ceil(fibers_per_wg))?,
                 ),
             ];
-            append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0, params.digest_width())?;
+            append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0, params.merkle_hash())?;
             fsteps.push(Step::TimerStop);
             fsteps.push(Step::Download(&nodes, 0, cap_bytes));
             let cap = dev.run_with(&fsteps, |slices| unpack_bin_digests(slices[0]))?;
@@ -3158,12 +3159,8 @@ fn open_prefix_core_gpu(
     debug_assert_eq!(claim, p_cpu[0] * w_cpu[0], "GPU prefix sumcheck final check");
 
     let pow_nonce = if params.pow_bits > 0 {
-        let (base, nonce_word) = t.pow_base();
-        let (nonce, ms) = dev.turboshake_pow_grind(&base, nonce_word, params.pow_bits)?;
-        let mut s = stats.get();
-        s.pow_grinds += 1;
-        s.pow_gpu_kernel_ms += ms;
-        stats.set(s);
+        let accel = Rc::new(GpuBinPcsAccelerator { dev: dev.clone(), stats: stats.clone() });
+        let nonce = dsig_field::duplex::with_pow_accelerator(accel, || t.find_pow_nonce(b"prfpcs/pow", params.pow_bits, None));
         t.absorb_word(b"prfpcs/pow", nonce);
         let w = t.draw_word();
         if (w & ((1u64 << params.pow_bits) - 1)) != 0 {

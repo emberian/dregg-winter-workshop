@@ -21,7 +21,7 @@ use dsig_binfield::pcs::{
     with_binpcs_accelerator,
 };
 use dsig_binfield::poly::{mle_eval_bits, mobius_gf64};
-use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, GF2_64};
+use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, Destination, GF2_64};
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
@@ -60,21 +60,21 @@ fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
     E::from_words(&words)
 }
 
-/// Every digest width (32, 40, 48 bytes): roots, merged openings, canopies and paths of the GPU
+/// Both suites at every digest width (32, 40, 48 bytes): roots, merged openings, canopies and paths of the GPU
 /// trees are the CPU suite's.
 #[test]
 fn bin_merkle_addressed_matches_cpu_across_digest_widths_trees_fibers_and_canopies() {
     let Some(dev) = gpu("bin_merkle_addressed") else { return };
     let mut rng = SplitMix64::new(0x4842_0001);
-    for dw in DigestWidth::ALL {
-        let suite = BinMerkleHash::turboshake(dw);
+    for suite in DigestWidth::ALL.into_iter().flat_map(|dw| [BinMerkleHash::turboshake(dw), BinMerkleHash::keccak(dw)]) {
+        let dw = suite.width;
         for tree_id in [0u64, 1, 7, TREE_SPLIT_TRACE, 255] {
             for width in [1usize, 8, 16, 17, 36, 45, 64] {
                 for leaves in [1usize, 2, 64, 256] {
                     let vals: Vec<GF2_64> = (0..leaves * width).map(|_| GF2_64(rng.next_u64())).collect();
                     let cpu_tree = suite.tree_of_gf64_fibers(tree_id, &vals, width);
-                    let gpu_tree = dev.bin_merkle_tree_gf64(tree_id, &vals, width, dw).unwrap();
-                    let at = format!("{dw:?} tree={tree_id} width={width} leaves={leaves}");
+                    let gpu_tree = dev.bin_merkle_tree_gf64(tree_id, &vals, width, suite).unwrap();
+                    let at = format!("{suite:?} tree={tree_id} width={width} leaves={leaves}");
                     assert_eq!(gpu_tree.root(), cpu_tree.root(), "gf64 root, {at}");
                     let height = leaves.trailing_zeros() as usize;
                     let mut q: Vec<usize> = (0..leaves).filter(|i| *i == 0 || i % 11 == 3 || *i == leaves - 1).collect();
@@ -112,22 +112,22 @@ fn bin_merkle_addressed_matches_cpu_across_digest_widths_trees_fibers_and_canopi
         let big_leaves = 4096usize;
         let gf_vals: Vec<GF2_64> = (0..big_leaves * 45).map(|_| GF2_64(rng.next_u64())).collect();
         let cpu_big = suite.tree_of_gf64_fibers(TREE_SPLIT_TRACE, &gf_vals, 45);
-        let gpu_big = dev.bin_merkle_tree_gf64(TREE_SPLIT_TRACE, &gf_vals, 45, dw).unwrap();
-        assert_eq!(gpu_big.root(), cpu_big.root(), "{dw:?}");
+        let gpu_big = dev.bin_merkle_tree_gf64(TREE_SPLIT_TRACE, &gf_vals, 45, suite).unwrap();
+        assert_eq!(gpu_big.root(), cpu_big.root(), "{suite:?}");
         let q_big = vec![0usize, 1, 13, 511, 2048, 3333, 4095];
-        assert_eq!(gpu_big.open(&dev, &q_big).unwrap(), cpu_big.open(&q_big), "{dw:?}");
-        assert_eq!(gpu_big.level(&dev, 11).unwrap(), cpu_big.level(11), "{dw:?}");
+        assert_eq!(gpu_big.open(&dev, &q_big).unwrap(), cpu_big.open(&q_big), "{suite:?}");
+        assert_eq!(gpu_big.level(&dev, 11).unwrap(), cpu_big.level(11), "{suite:?}");
 
         let ext_vals: Vec<BinExt> = (0..big_leaves * 8).map(|_| rand_ext(&mut rng)).collect();
         let cpu_ext = suite.tree_of_ext_fibers(2, &ext_vals, 8);
-        let gpu_ext = dev.bin_merkle_tree_ext(2, &ext_vals, 8, dw).unwrap();
-        assert_eq!(gpu_ext.root(), cpu_ext.root(), "{dw:?}");
+        let gpu_ext = dev.bin_merkle_tree_ext(2, &ext_vals, 8, suite).unwrap();
+        assert_eq!(gpu_ext.root(), cpu_ext.root(), "{suite:?}");
         let ext_sib = gpu_ext.open(&dev, &q_big).unwrap();
-        assert_eq!(ext_sib, cpu_ext.open(&q_big), "{dw:?}");
+        assert_eq!(ext_sib, cpu_ext.open(&q_big), "{suite:?}");
         let opened_ext: Vec<_> = q_big.iter().map(|&i| (i, suite.hash_field_leaf(2, i as u64, &ext_vals[i * 8..(i + 1) * 8]))).collect();
-        assert_eq!(suite.root_from_opening(2, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{dw:?}");
+        assert_eq!(suite.root_from_opening(2, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{suite:?}");
         // Trees are separated by their id.
-        assert_ne!(suite.root_from_opening(3, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{dw:?}");
+        assert_ne!(suite.root_from_opening(3, 12, &opened_ext, &ext_sib), Some(cpu_ext.root()), "{suite:?}");
     }
 }
 
@@ -467,14 +467,19 @@ fn forest_opening_bytes() {
     forest_opening_bytes_at::<BinExt192>(accel.as_ref(), &mut rng);
 }
 
+/// `target`, or where its openings may not run in `E` ([`BinTarget::field_bits`]) the `Common128` tier.
+fn target_at<E: ChallengeField>(target: BinTarget) -> BinTarget {
+    if E::BITS as u64 >= target.field_bits() { target } else { BinTarget::Common128 }
+}
+
 /// A forest opening at the challenge field `E`, every table or every other one committed on the
 /// GPU: the CPU's bytes.
 fn forest_opening_bytes_at<E: ChallengeField>(accel: Option<&Rc<GpuBinPcsAccelerator>>, rng: &mut SplitMix64) {
     use dsig_binfield::pcs::forest;
     for (params, counts) in [
-        (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap(), vec![1usize, 2]),
-        (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Classical128, 8).unwrap(), vec![2, 1, 3, 1]),
-        (BinPcsParams::new_with_schedule(22, 3, vec![6, 3], 7, BinTarget::Classical128, 0).unwrap(), vec![2, 1]),
+        (BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, target_at::<E>(BinTarget::Classical128), 0).unwrap(), vec![1usize, 2]),
+        (BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, target_at::<E>(BinTarget::Classical128), 8).unwrap(), vec![2, 1, 3, 1]),
+        (BinPcsParams::new_with_schedule(22, 3, vec![6, 3], 7, target_at::<E>(BinTarget::Classical128), 0).unwrap(), vec![2, 1]),
     ] {
         let words: Vec<Vec<u64>> =
             counts.iter().map(|_| (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect()).collect();
@@ -527,7 +532,10 @@ fn transparent_binpcs_matches_cpu<E: ChallengeField>(accel: &Rc<GpuBinPcsAcceler
         (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
         (20, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
     ] {
-        let params = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding).with_digest_width(dw);
+        let params = BinPcsParams::for_destination(bit_vars, target_at::<E>(target), Destination::Offchain)
+            .unwrap()
+            .with_encoding(encoding)
+            .with_digest_width(dw);
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let z0: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
         let z1: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
@@ -574,5 +582,62 @@ fn transparent_binpcs_matches_cpu<E: ChallengeField>(accel: &Rc<GpuBinPcsAcceler
         let mut tb_v = BinTranscript::new(b"diff-bound");
         let b_v = BoundStatement::bind_with(&params, &gpu_com2, &mut tb_v, b"p", b"r", |_| {}, |_| {});
         pcs::verify_bound(&b_v, &gpu_com2, &claims[..1], &pfb_gpu, &mut tb_v).unwrap();
+    }
+}
+
+/// Openings in the form a chain checks (Keccak-256 trees and transcript, folds of 5 and then 3 or 4)
+/// have the CPU's bytes and leave the CPU's transcript, at both challenge fields; the receiver takes
+/// them and refuses one changed bit in any part.
+#[test]
+fn chain_openings_on_the_gpu_have_the_cpu_bytes() {
+    let Some(dev) = gpu("chain_openings") else { return };
+    let accel = Rc::new(GpuBinPcsAccelerator::new(dev).expect("sg32"));
+    let mut rng = SplitMix64::new(0xC4A1_0001);
+    chain_openings_at::<BinExt192>(&accel, &mut rng);
+    chain_openings_at::<BinExt>(&accel, &mut rng);
+}
+
+fn chain_openings_at<E: ChallengeField>(accel: &Rc<GpuBinPcsAccelerator>, rng: &mut SplitMix64) {
+    for (bit_vars, rate, folds, target, grinding) in [
+        (19usize, 4usize, vec![5usize, 2], BinTarget::Everyday80, 12u32),
+        (24, 4, vec![5, 4, 3], BinTarget::Common128, 20),
+        (24, 6, vec![5, 4, 3], BinTarget::Everyday80, 17),
+    ] {
+        let params = BinPcsParams::new_with_schedule(bit_vars, rate, folds, 6, target, grinding).unwrap().with_keccak_merkle();
+        let at = format!("{bit_vars} bits, rate 2^-{rate}, {target:?}, GF(2^{})", E::BITS);
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let claims: Vec<(Vec<E>, E)> = (0..2)
+            .map(|_| {
+                let z: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
+                let v = mle_eval_bits(&words, &z);
+                (z, v)
+            })
+            .collect();
+        let run = || {
+            let (com, st) = pcs::commit(&params, &words);
+            let mut t = BinTranscript::new_evm(b"chain-diff");
+            let proof = pcs::open(&params, &st, &claims, &mut t).unwrap();
+            (com, proof, t.challenge_bytes32())
+        };
+        let cpu = run();
+        let before = accel.stats();
+        let gpu = with_binpcs_accelerator(accel.clone(), run);
+        let after = accel.stats();
+        assert_eq!((after.commits, after.opens, after.pow_grinds), (before.commits + 1, before.opens + 1, before.pow_grinds + 1), "{at}: on the device");
+        assert_eq!(gpu.0, cpu.0, "{at}: root");
+        assert_eq!(gpu.1.to_bytes(), cpu.1.to_bytes(), "{at}: proof bytes");
+        assert_eq!(gpu.2, cpu.2, "{at}: transcript");
+        let check = |proof: &pcs::BinPcsProof<E>| pcs::verify(&params, &gpu.0, &claims, proof, &mut BinTranscript::new_evm(b"chain-diff"));
+        check(&gpu.1).expect("the receiver takes the GPU's opening");
+        let mut bad = vec![gpu.1.clone(); 6];
+        bad[0].lane_evals[0][0] ^= E::ONE;
+        bad[1].fold_terms[0][0] ^= E::ONE;
+        bad[2].inner_roots[0][7] ^= 1;
+        bad[3].openings[0].base_fibers[0] += GF2_64::ONE;
+        bad[4].openings[1].siblings[0][31] ^= 0x80;
+        bad[5].pow_nonce ^= 1;
+        for (i, p) in bad.iter().enumerate() {
+            assert!(check(p).is_err(), "{at}: change {i} is refused");
+        }
     }
 }

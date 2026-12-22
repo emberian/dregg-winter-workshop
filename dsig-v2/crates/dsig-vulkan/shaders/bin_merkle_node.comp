@@ -9,6 +9,10 @@
 // for `p = first + k`, `k in 0..width`, `level >= 1` (`1` = parents of leaves, `height` = root).
 // Every digest is 6 contiguous little-endian u64 words (48 bytes, zero past w); one 12-round
 // Keccak-p[1600] permutation per node (2 w + 24 < 136 rate bytes).
+//
+// With `TREE_KECCAK` (the module `bin_merkle_node_keccak`) the hash is the chain's Keccak-256 suite
+// (`BinMerkleHash::keccak`), one Keccak-f[1600] a node at w = 32 and two joined at 40 or 48:
+//   nodes[p] = keccak256(0x1B | be64(tree) | be64(level) | be64(k) | branch | left[..w] | right[..w])
 
 #include "include/keccak.glsl"
 
@@ -28,6 +32,45 @@ layout(push_constant) uniform Push {
 const uint64_t BIN_DOMAIN_NODE = 0x1Bul;
 const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 
+#ifdef TREE_KECCAK
+#include "include/keccak256_tree.glsl"
+
+// The node at `p` for a digest of W words. The children's 2 W words start two bytes into lane 3.
+#define HASH_NODE(W)                                                                          \
+    {                                                                                         \
+        uint lb = (2u * p) * 6u;                                                              \
+        uint rb = (2u * p + 1u) * 6u;                                                         \
+        uint64_t m[2u * W];                                                                   \
+        [[unroll]] for (uint w = 0u; w < W; ++w) {                                            \
+            m[w] = nodes[lb + w];                                                             \
+            m[W + w] = nodes[rb + w];                                                         \
+        }                                                                                     \
+        uint ob = p * 6u;                                                                     \
+        [[unroll]] for (uint branch = 0u; branch < (W > 4u ? 2u : 1u); ++branch) {            \
+            uint64_t a[25];                                                                   \
+            [[unroll]] for (uint w = 0u; w < 25u; ++w) a[w] = 0ul;                            \
+            [[unroll]] for (uint w = 0u; w < 4u; ++w)                                         \
+                a[w] = tree_header_lane(w, BIN_DOMAIN_NODE, pc.tree_id, pc.level, k, branch); \
+            [[unroll]] for (uint w = 0u; w < 2u * W; ++w) {                                   \
+                a[3u + w] ^= m[w] << 16u;                                                     \
+                a[4u + w] ^= m[w] >> 48u;                                                     \
+            }                                                                                 \
+            a[3u + 2u * W] ^= 0x10000ul;                                                      \
+            a[16] ^= BIN_PAD_END;                                                             \
+            keccak_p(a, 24u);                                                                 \
+            if (branch == 0u) {                                                               \
+                [[unroll]] for (uint w = 0u; w < 4u; ++w) nodes[ob + w] = a[w];               \
+                if (W == 4u) {                                                                \
+                    nodes[ob + 4u] = 0ul;                                                     \
+                    nodes[ob + 5u] = 0ul;                                                     \
+                }                                                                             \
+            } else {                                                                          \
+                nodes[ob + 4u] = a[0];                                                        \
+                nodes[ob + 5u] = W == 6u ? a[1] : 0ul;                                        \
+            }                                                                                 \
+        }                                                                                     \
+    }
+#else
 // The node at `p` for a digest of W words: the state's lanes at static indices for each W.
 #define HASH_NODE(W)                                                    \
     {                                                                   \
@@ -50,6 +93,7 @@ const uint64_t BIN_PAD_END = 0x8000000000000000ul;
             nodes[ob + w] = w < W ? a[w] : 0ul;                         \
         }                                                               \
     }
+#endif
 
 void main() {
     uint stride = gl_NumWorkGroups.x * 64u;
