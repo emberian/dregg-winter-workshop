@@ -242,7 +242,7 @@ fn sample_cbd2(seed: &[u8], nonce: u8) -> Poly {
     out
 }
 
-fn sample_cbd2_ntt(seed: &[u8], nonce: u8) -> Poly {
+pub(crate) fn sample_cbd2_ntt(seed: &[u8], nonce: u8) -> Poly {
     let mut p = sample_cbd2(seed, nonce);
     ntt(&mut p);
     p
@@ -345,8 +345,14 @@ pub(crate) fn ct_eq_full(a: &[u8], b: &[u8]) -> Choice {
     black_box(fwd).ct_eq(&0u8) & black_box(rev).ct_eq(&0u8)
 }
 
+/// `A_hat[i][j] = SampleNTT(rho || j || i)` for all `i, j < K` (FIPS 203 Algorithm 13, lines 3–7).
+pub(crate) fn expand_matrix<const K: usize>(rho: &[u8]) -> [[Poly; K]; K] {
+    core::array::from_fn(|i| core::array::from_fn(|j| sample_matrix(rho, i, j)))
+}
+
 /// K-PKE.Encrypt (FIPS 203 Algorithm 14) of `message` under `ek` with randomness `coins`,
-/// writing the `32 (d_u K + d_v)`-byte ciphertext to `ct`. Fails only on a non-canonical `ek`.
+/// writing the `32 (d_u K + d_v)`-byte ciphertext to `ct`. Fails only on a non-canonical `ek`, before
+/// writing anything.
 pub(crate) fn kpke_encrypt<const K: usize, const DU: usize, const DV: usize>(
     ek: &[u8],
     message: &[u8; 32],
@@ -354,18 +360,33 @@ pub(crate) fn kpke_encrypt<const K: usize, const DU: usize, const DV: usize>(
     ct: &mut [u8],
 ) -> Result<(), MlKemError> {
     debug_assert_eq!(ek.len(), POLY_BYTES * K + 32);
+    let mut t: [Poly; K] = core::array::from_fn(|_| Poly::zero());
+    for (i, ti) in t.iter_mut().enumerate() {
+        *ti = unpack12_checked(&ek[i * POLY_BYTES..(i + 1) * POLY_BYTES]).ok_or(MlKemError::InvalidKey)?;
+    }
+    let a = expand_matrix::<K>(&ek[POLY_BYTES * K..]);
+    kpke_encrypt_expanded::<K, DU, DV>(&a, &t, message, coins, ct);
+    Ok(())
+}
+
+/// K-PKE.Encrypt (Algorithm 14, lines 9–23) with `A_hat` and `t_hat` already expanded.
+pub(crate) fn kpke_encrypt_expanded<const K: usize, const DU: usize, const DV: usize>(
+    a: &[[Poly; K]; K],
+    t: &[Poly; K],
+    message: &[u8; 32],
+    coins: &[u8],
+    ct: &mut [u8],
+) {
     debug_assert_eq!(ct.len(), 32 * (DU * K + DV));
-    let rho = &ek[POLY_BYTES * K..];
     let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(coins, i as u8));
     let u_bytes = 32 * DU;
     let mut v = Poly::zero();
     for i in 0..K {
-        let t = unpack12_checked(&ek[i * POLY_BYTES..(i + 1) * POLY_BYTES]).ok_or(MlKemError::InvalidKey)?;
-        accumulate(&mut v, &t, &y[i]);
+        accumulate(&mut v, &t[i], &y[i]);
         // u_i = NTT^{-1}(sum_j A_hat[j][i] ∘ y_j) + e1_i  (A_hat transposed)
         let mut u = Poly::zero();
         for (j, yj) in y.iter().enumerate() {
-            accumulate(&mut u, &sample_matrix(rho, j, i), yj);
+            accumulate(&mut u, &a[j][i], yj);
         }
         inv_ntt(&mut u);
         let e1 = sample_cbd2(coins, (K + i) as u8);
@@ -381,7 +402,55 @@ pub(crate) fn kpke_encrypt<const K: usize, const DU: usize, const DV: usize>(
         v.0[idx] = fq_add(v.0[idx], fq_add(e2.0[idx], m.0[idx]));
     }
     pack_compressed::<DV>(&v, &mut ct[u_bytes * K..]);
-    Ok(())
+}
+
+/// `t_hat = A_hat ∘ s_hat + e_hat` (FIPS 203 Algorithm 13, lines 18–20) for the expanded matrix of
+/// `rho`, the secret `s_hat` and the NTT-domain errors `error(i)`, written as
+/// `ek = ByteEncode_12(t_hat) || rho` (`384 K + 32` bytes) and returned. Key generation and the
+/// diversified addresses of [`crate::mlkem_diversified`] both call it.
+pub(crate) fn public_share<const K: usize>(
+    a: &[[Poly; K]; K],
+    rho: &[u8],
+    s: &[Poly; K],
+    mut error: impl FnMut(usize) -> Poly,
+    ek: &mut [u8],
+) -> [Poly; K] {
+    debug_assert_eq!(ek.len(), POLY_BYTES * K + 32);
+    let t: [Poly; K] = core::array::from_fn(|i| {
+        let mut t = error(i);
+        for (j, sj) in s.iter().enumerate() {
+            accumulate(&mut t, &a[i][j], sj);
+        }
+        t
+    });
+    for (i, ti) in t.iter().enumerate() {
+        pack12(ti, &mut ek[POLY_BYTES * i..POLY_BYTES * (i + 1)]);
+    }
+    ek[POLY_BYTES * K..].copy_from_slice(rho);
+    t
+}
+
+/// K-PKE.Decrypt (FIPS 203 Algorithm 15) under the NTT-domain secret `s_hat`:
+/// `m = ByteEncode_1(Compress_1(v' - NTT^{-1}(s_hat^T ∘ NTT(u'))))`.
+pub(crate) fn kpke_decrypt<const K: usize, const DU: usize, const DV: usize>(
+    s: &[Poly; K],
+    ct: &[u8],
+    m: &mut [u8; 32],
+) {
+    debug_assert_eq!(ct.len(), 32 * (DU * K + DV));
+    let u_bytes = 32 * DU;
+    let mut dot = Poly::zero();
+    for (i, si) in s.iter().enumerate() {
+        let mut u = unpack_decompressed::<DU>(&ct[u_bytes * i..u_bytes * (i + 1)]);
+        ntt(&mut u);
+        accumulate(&mut dot, si, &u);
+    }
+    inv_ntt(&mut dot);
+    let mut w = unpack_decompressed::<DV>(&ct[u_bytes * K..]);
+    for (wc, &dc) in w.0.iter_mut().zip(dot.0.iter()) {
+        *wc = fq_sub(*wc, dc);
+    }
+    pack_compressed::<1>(&w, m);
 }
 
 /// Secret half of an ML-KEM decapsulation key of rank `K`; the set-specific wrapper owns `ek`.
@@ -410,14 +479,8 @@ impl<const K: usize> DecapsCore<K> {
         let mut seeds = sha3_512_parts(&[d, &[K as u8]]);
         let (rho, sigma) = seeds.split_at(32);
         let s: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(sigma, i as u8));
-        for i in 0..K {
-            let mut t = sample_cbd2_ntt(sigma, (K + i) as u8);
-            for (j, sj) in s.iter().enumerate() {
-                accumulate(&mut t, &sample_matrix(rho, i, j), sj);
-            }
-            pack12(&t, &mut ek[POLY_BYTES * i..POLY_BYTES * (i + 1)]);
-        }
-        ek[POLY_BYTES * K..].copy_from_slice(rho);
+        let a = expand_matrix::<K>(rho);
+        public_share::<K>(&a, rho, &s, |i| sample_cbd2_ntt(sigma, (K + i) as u8), ek);
         let ek_hash = sha3_256(ek);
         seeds.zeroize();
         Self { s, ek_hash, z: *z }
@@ -468,21 +531,8 @@ impl<const K: usize> DecapsCore<K> {
         scratch: &mut [u8],
     ) -> Result<[u8; SHARED_SECRET_BYTES], MlKemError> {
         debug_assert_eq!(ct.len(), 32 * (DU * K + DV));
-        let u_bytes = 32 * DU;
-        // m' = Decode_1(Compress_1(v' - NTT^{-1}(s_hat^T ∘ NTT(u'))))
-        let mut dot = Poly::zero();
-        for (i, si) in self.s.iter().enumerate() {
-            let mut u = unpack_decompressed::<DU>(&ct[u_bytes * i..u_bytes * (i + 1)]);
-            ntt(&mut u);
-            accumulate(&mut dot, si, &u);
-        }
-        inv_ntt(&mut dot);
-        let mut w = unpack_decompressed::<DV>(&ct[u_bytes * K..]);
-        for (wc, &dc) in w.0.iter_mut().zip(dot.0.iter()) {
-            *wc = fq_sub(*wc, dc);
-        }
         let mut m = [0u8; 32];
-        pack_compressed::<1>(&w, &mut m);
+        kpke_decrypt::<K, DU, DV>(&self.s, ct, &mut m);
 
         // (K', r') = G(m' || H(ek)); K_bar = J(z || c); c' = K-PKE.Encrypt(ek, m', r')
         let mut kr = sha3_512_parts(&[&m, &self.ek_hash]);

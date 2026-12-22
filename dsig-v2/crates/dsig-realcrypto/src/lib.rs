@@ -43,6 +43,8 @@ pub mod mlkem;
 pub mod mlkem1024;
 #[cfg(not(target_os = "solana"))]
 pub mod mlkem768;
+#[cfg(not(target_os = "solana"))]
+pub mod mlkem_diversified;
 #[cfg(feature = "std")]
 pub mod p256_ecdsa;
 #[cfg(feature = "std")]
