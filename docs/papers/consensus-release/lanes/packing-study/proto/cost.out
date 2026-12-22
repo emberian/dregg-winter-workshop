@@ -1,0 +1,48 @@
+
+=== n = 100, f = 33 ===  (per validator per key; 'sent' = p2p + own chain posts, excluding the king's ek post)
+unpacked (today)                             sent    38088 B   chain received    136200 B   vote 1152.0 B
+unpacked + D1                                sent    21292 B   chain received    136200 B   vote 1152.0 B
+unpacked + D1 + D1'                          sent    16478 B   chain received    136200 B   vote 1152.0 B
+PK  l=12 K=96                                sent     5436 B   chain received      1542 B   vote   96.0 B  D=44 Dc=55 Dt=66 2f=66
+PF  l=12/12 K=96                             sent     5937 B   chain received      1542 B   vote   99.0 B  
+PK  l=12 K=96 +D1p                           sent     3687 B   chain received      1542 B   vote   96.0 B  D=44 Dc=55 Dt=66 2f=66
+PF  l=12/12 K=96 +D1p                        sent     4068 B   chain received      1542 B   vote   99.0 B  
+PK  l=12 K=7200                              sent     5250 B   chain received      1189 B   vote   96.0 B  D=44 Dc=55 Dt=66 2f=66
+PF  l=12/12 K=7200                           sent     5751 B   chain received      1189 B   vote   99.0 B  
+PK  l=12 K=7200 +D1p                         sent     3500 B   chain received      1189 B   vote   96.0 B  D=44 Dc=55 Dt=66 2f=66
+PF  l=12/12 K=7200 +D1p                      sent     3881 B   chain received      1189 B   vote   99.0 B  
+  PK breakdown (B/key): {'x rows dealt': 1148.6, 'zero masks dealt': 1148.6, 'squares to collector': 684.9, 'U, C from collector': 1539.1, 'transpose pairs dealt': 286.6, 'masked rows to king + images back': 192.0, 't-hat shares to king': 96.0, 't-hat re-randomising masks dealt': 143.3} batch p2p/key 10.7 chain posts/key 0.05
+  PK+D1p breakdown (B/key): {'x rows dealt': 620.2, 'zero masks dealt': 137.8, 'squares to collector': 684.9, 'U, C from collector': 1539.1, 'transpose pairs dealt': 156.2, 'masked rows to king + images back': 192.0, 't-hat shares to king': 96.0, 't-hat re-randomising masks dealt': 63.0}
+  PF breakdown (B/key): {'x rows dealt': 1148.6, 'zero masks dealt': 1148.6, 'squares to collector': 684.9, 'U, C from collector': 1539.1, 'NTT pairs dealt (s and e)': 582.1, 'masked rows to king + images back': 390.0, 't-hat shares to king': 99.0, 't-hat re-randomising masks dealt': 147.8}
+  constraints at l: 2D+1 = 89 <= n; silent tolerated in the squaring step: 11 ; GS release bound (n-f)^2/n = 44.9 >= D = 44
+    stored width    1: degree    33, vote  1152.0 B, reconstruct from 34, wrong votes corrected: unique 33, list+KeyValid 42 (covers f), GS multiplicity needed for f wrong votes: 3
+    stored width    4: degree    36, vote   288.0 B, reconstruct from 37, wrong votes corrected: unique 31, list+KeyValid 39 (covers f), GS multiplicity needed for f wrong votes: 5
+    stored width    6: degree    38, vote   192.0 B, reconstruct from 39, wrong votes corrected: unique 30, list+KeyValid 38 (covers f), GS multiplicity needed for f wrong votes: 6
+    stored width    8: degree    40, vote   144.0 B, reconstruct from 41, wrong votes corrected: unique 29, list+KeyValid 36 (covers f), GS multiplicity needed for f wrong votes: 9
+    stored width   10: degree    42, vote   115.2 B, reconstruct from 43, wrong votes corrected: unique 28, list+KeyValid 35 (covers f), GS multiplicity needed for f wrong votes: 15
+    stored width   12: degree    44, vote    96.0 B, reconstruct from 45, wrong votes corrected: unique 27, list+KeyValid 33 (covers f), GS multiplicity needed for f wrong votes: 50
+    stored width   16: degree    48, vote    72.0 B, reconstruct from 49, wrong votes corrected: unique 25, list+KeyValid 30 (below f), GS multiplicity needed for f wrong votes: -
+
+=== n = 2000, f = 666 ===  (per validator per key; 'sent' = p2p + own chain posts, excluding the king's ek post)
+unpacked (today)                             sent    38212 B   chain received   2724000 B   vote 1152.0 B
+unpacked + D1                                sent    21322 B   chain received   2724000 B   vote 1152.0 B
+unpacked + D1 + D1'                          sent    16707 B   chain received   2724000 B   vote 1152.0 B
+PK  l=192 K=1536                             sent      339 B   chain received      1631 B   vote    6.0 B  D=857 Dc=1048 Dt=1239 2f=1332
+PF  l=192/128 K=1536                         sent      391 B   chain received      1631 B   vote    9.0 B  
+PK  l=192 K=1536 +D1p                        sent      230 B   chain received      1631 B   vote    6.0 B  D=857 Dc=1048 Dt=1239 2f=1332
+PF  l=192/128 K=1536 +D1p                    sent      272 B   chain received      1631 B   vote    9.0 B  
+PK  l=192 K=7296                             sent      331 B   chain received      1278 B   vote    6.0 B  D=857 Dc=1048 Dt=1239 2f=1332
+PF  l=192/128 K=7296                         sent      383 B   chain received      1278 B   vote    9.0 B  
+PK  l=192 K=7296 +D1p                        sent      222 B   chain received      1278 B   vote    6.0 B  D=857 Dc=1048 Dt=1239 2f=1332
+PF  l=192/128 K=7296 +D1p                    sent      263 B   chain received      1278 B   vote    9.0 B  
+  PK breakdown (B/key): {'x rows dealt': 72.1, 'zero masks dealt': 72.1, 'squares to collector': 41.2, 'U, C from collector': 96.2, 'transpose pairs dealt': 18.0, 'masked rows to king + images back': 12.0, 't-hat shares to king': 6.0, 't-hat re-randomising masks dealt': 9.0} batch p2p/key 4.2 chain posts/key 0.05
+  PK+D1p breakdown (B/key): {'x rows dealt': 41.1, 'zero masks dealt': 6.9, 'squares to collector': 41.2, 'U, C from collector': 96.2, 'transpose pairs dealt': 10.3, 'masked rows to king + images back': 12.0, 't-hat shares to king': 6.0, 't-hat re-randomising masks dealt': 4.3}
+  PF breakdown (B/key): {'x rows dealt': 72.1, 'zero masks dealt': 72.1, 'squares to collector': 41.2, 'U, C from collector': 96.2, 'NTT pairs dealt (s and e)': 45.0, 'masked rows to king + images back': 30.0, 't-hat shares to king': 9.0, 't-hat re-randomising masks dealt': 13.5}
+  constraints at l: 2D+1 = 1715 <= n; silent tolerated in the squaring step: 285 ; GS release bound (n-f)^2/n = 889.8 >= D = 857
+    stored width    1: degree   666, vote  1152.0 B, reconstruct from 667, wrong votes corrected: unique 666, list+KeyValid 845 (covers f), GS multiplicity needed for f wrong votes: 3
+    stored width   64: degree   729, vote    18.0 B, reconstruct from 730, wrong votes corrected: unique 635, list+KeyValid 792 (covers f), GS multiplicity needed for f wrong votes: 5
+    stored width  128: degree   793, vote     9.0 B, reconstruct from 794, wrong votes corrected: unique 603, list+KeyValid 740 (covers f), GS multiplicity needed for f wrong votes: 9
+    stored width  160: degree   825, vote     7.2 B, reconstruct from 826, wrong votes corrected: unique 587, list+KeyValid 715 (covers f), GS multiplicity needed for f wrong votes: 13
+    stored width  192: degree   857, vote     6.0 B, reconstruct from 858, wrong votes corrected: unique 571, list+KeyValid 690 (covers f), GS multiplicity needed for f wrong votes: 27
+    stored width  223: degree   888, vote     5.2 B, reconstruct from 889, wrong votes corrected: unique 555, list+KeyValid 667 (covers f), GS multiplicity needed for f wrong votes: 500
+    stored width  256: degree   921, vote     4.5 B, reconstruct from 922, wrong votes corrected: unique 539, list+KeyValid 642 (below f), GS multiplicity needed for f wrong votes: -

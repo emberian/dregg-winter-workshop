@@ -1,0 +1,1775 @@
+% refs.bib -- Release on Consensus (working title)
+% Built 2026-12-20 from OUTLINE.md and the lane reports L1-L5.
+% Every entry was checked against a primary source; see refs-notes.md for the
+% source of each check. LNCS volume numbers are omitted on purpose: they were
+% not verified, and the DOI identifies the volume.
+% Venue versions are given where one exists; the ePrint number is in `note`.
+
+% ---------------------------------------------------------------------------
+% Timed and conditional release: classical systems and papers
+% ---------------------------------------------------------------------------
+
+@misc{gailly2023tlock,
+  author       = {Nicolas Gailly and Kelsey Melissaris and Yolan Romailler},
+  title        = {{tlock}: Practical Timelock Encryption from Threshold {BLS}},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2023/189},
+  year         = {2023},
+  url          = {https://eprint.iacr.org/2023/189}
+}
+
+@misc{drand2026timelock,
+  author       = {{drand}},
+  title        = {Timelock Encryption},
+  howpublished = {drand documentation},
+  year         = {2026},
+  url          = {https://docs.drand.love/docs/timelock-encryption/},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{drand2022tlock,
+  author       = {{drand}},
+  title        = {{tlock}: Timelock Encryption made practical (Go library and {\texttt{tle}} tool)},
+  howpublished = {GitHub repository},
+  year         = {2022},
+  url          = {https://github.com/drand/tlock},
+  note         = {Accessed 2026-12-20}
+}
+
+@inproceedings{dottling2023mcfly,
+  author    = {Nico D{\"o}ttling and Lucjan Hanzlik and Bernardo Magri and Stella Wohnig},
+  title     = {{McFly}: Verifiable Encryption to the Future Made Practical},
+  booktitle = {Financial Cryptography and Data Security -- {FC} 2023, Part {I}},
+  editor    = {Foteini Baldimtsi and Christian Cachin},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {252--269},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-47754-6_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/433}
+}
+
+@misc{chainsafe2024delorean,
+  author       = {{ChainSafe}},
+  title        = {Delorean Protocol: an {IPC} subnet for programmable encryption to the future},
+  howpublished = {GitHub repository, entry for {ETHGlobal} {HackFS} 2024},
+  year         = {2024},
+  url          = {https://github.com/ChainSafe/Delorean-Protocol},
+  note         = {Accessed 2026-12-20}
+}
+
+@techreport{rabin2006timelapse,
+  author      = {Michael O. Rabin and Christopher Thorpe},
+  title       = {Time-Lapse Cryptography},
+  institution = {Harvard Computer Science Group},
+  number      = {TR-22-06},
+  year        = {2006},
+  url         = {https://dash.harvard.edu/handle/1/26506434}
+}
+
+@misc{fairblock2026architecture,
+  author       = {{Fairblock}},
+  title        = {Architecture},
+  howpublished = {Fairblock documentation},
+  year         = {2026},
+  url          = {https://docs.fairblock.network/pep/get-started/architecture},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{fairblock2026fairyring,
+  author       = {{Fairblock}},
+  title        = {{FairyRing}},
+  howpublished = {GitHub repository},
+  year         = {2026},
+  url          = {https://github.com/Fairblock/fairyring},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{bebel2022ferveo,
+  author       = {Joseph Bebel and Dev Ojha},
+  title        = {Ferveo: Threshold Decryption for Mempool Privacy in {BFT} networks},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2022/898},
+  year         = {2022},
+  url          = {https://eprint.iacr.org/2022/898}
+}
+
+@misc{dziembowski2024shutter,
+  author       = {Stefan Dziembowski and Sebastian Faust and Jannik Luhn},
+  title        = {Shutter Network: Private Transactions from Threshold Cryptography},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2024/1981},
+  year         = {2024},
+  url          = {https://eprint.iacr.org/2024/1981}
+}
+
+@misc{luhn2022removing,
+  author       = {Jannik Luhn},
+  title        = {Removing Trusted Relays in {MEV-Boost} Using Threshold Encryption},
+  howpublished = {Ethereum Research forum (ethresear.ch), topic 13449},
+  year         = {2022},
+  month        = aug,
+  url          = {https://ethresear.ch/t/removing-trusted-relays-in-mev-boost-using-threshold-encryption/13449},
+  note         = {Posted 2022-08-19 by user jannikluhn}
+}
+
+@misc{and8822025anticollusion,
+  author       = {{And882}},
+  title        = {An Anti-Collusion Mechanism for Threshold Encrypted Mempools},
+  howpublished = {Ethereum Research forum (ethresear.ch), topic 22129},
+  year         = {2025},
+  month        = apr,
+  url          = {https://ethresear.ch/t/an-anti-collusion-mechanism-for-threshold-encrypted-mempools/22129},
+  note         = {Posted 2025-04-10}
+}
+
+@misc{vanwijk2026slashable,
+  author       = {Olaf van Wijk},
+  title        = {Slashable Conditional Key Release: A Deployable Crypto-Economic Approximation of Witness Encryption},
+  howpublished = {Ethereum Research forum (ethresear.ch), topic 24336},
+  year         = {2026},
+  month        = mar,
+  url          = {https://ethresear.ch/t/slashable-conditional-key-release-a-deployable-crypto-economic-approximation-of-witness-encryption/24336},
+  note         = {Posted 2026-03-10; describes the Nihilium system}
+}
+
+@misc{herold2026towards,
+  author       = {Gottfried Herold},
+  title        = {Towards Encrypted Mempools from Threshold {IBE} without Batching},
+  howpublished = {Ethereum Research forum (ethresear.ch), topic 26040},
+  year         = {2026},
+  month        = sep,
+  url          = {https://ethresear.ch/t/towards-encrypted-mempools-from-threshold-ibe-without-batching/26040},
+  note         = {Posted 2026-09-18}
+}
+
+@misc{aryaethn2026reveal,
+  author       = {{aryaethn}},
+  title        = {Reveal optionality in encrypted mempools: how big is the sender's free option, and a post-quantum way to remove it},
+  howpublished = {Ethereum Research forum (ethresear.ch), topic 26169},
+  year         = {2026},
+  month        = oct,
+  url          = {https://ethresear.ch/t/reveal-optionality-in-encrypted-mempools-how-big-is-the-sender-s-free-option-and-a-post-quantum-way-to-remove-it/26169},
+  note         = {Posted 2026-10-22; introduces Blind Simultaneous Release; announced as reply 6 in topic 26040}
+}
+
+@misc{elowsson2026lucid,
+  author       = {Anders Elowsson and Justin Florentine and Julian Ma},
+  title        = {{EIP-8184}: {LUCID} encrypted mempool},
+  howpublished = {Ethereum Improvement Proposals, no. 8184 (Draft)},
+  year         = {2026},
+  month        = mar,
+  url          = {https://eips.ethereum.org/EIPS/eip-8184},
+  note         = {Created 2026-03-04; accessed 2026-12-20}
+}
+
+@misc{ethmagicians2026encrypt,
+  author       = {{Fellowship of Ethereum Magicians}},
+  title        = {Encrypt The Mempool \#10, {September} 16, 2026},
+  howpublished = {Call agenda and notes, ethereum-magicians.org},
+  year         = {2026},
+  month        = sep,
+  url          = {https://ethereum-magicians.org/t/encrypt-the-mempool-10-september-16-2026/29647},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{ethsystems2026pattern,
+  author       = {{ethsystems}},
+  title        = {Pattern: Threshold-Encrypted Mempool},
+  howpublished = {Institutional Privacy Map, GitHub repository ethsystems/map},
+  year         = {2026},
+  url          = {https://github.com/ethsystems/map/blob/master/patterns/pattern-threshold-encrypted-mempool.md},
+  note         = {Last reviewed 2026-10-27}
+}
+
+@misc{penumbra2026flow,
+  author       = {{Penumbra Labs}},
+  title        = {Flow Encryption: Homomorphic Threshold Encryption and Distributed Key Generation},
+  howpublished = {The Penumbra Protocol specification},
+  year         = {2026},
+  url          = {https://protocol.penumbra.zone/main/crypto/flow-encryption/threshold-encryption.html},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{lux2026vaultvm,
+  author       = {{Lux Core Team}},
+  title        = {{LP-1350}: Vault {VM}},
+  howpublished = {Lux Proposals (Draft)},
+  year         = {2026},
+  url          = {https://lps.lux.network/docs/lp-1350/},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{cometbft2026abci,
+  author       = {{CometBFT}},
+  title        = {{ABCI++} Methods ({ExtendVote}, {VerifyVoteExtension})},
+  howpublished = {CometBFT specification, \texttt{spec/abci/abci++\_methods.md}},
+  year         = {2026},
+  url          = {https://github.com/cometbft/cometbft/blob/main/spec/abci/abci%2B%2B_methods.md},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{wu2026slashable,
+  author       = {Yihsuan Wu},
+  title        = {Slashable Secrecy for Witness Encryption over {Ethereum} Finality},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2273},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2273}
+}
+
+@misc{kavousi2025homomorphic,
+  author       = {Alireza Kavousi and Istv{\'a}n Andr{\'a}s Seres},
+  title        = {Homomorphic Signature-based Witness Encryption and Applications},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/443},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/443}
+}
+
+@misc{kavousi2026auctions,
+  author       = {Alireza Kavousi},
+  title        = {Private Sealed-bid Auctions at Scale},
+  howpublished = {Slides, {NIST} Workshop on Privacy-Enhancing Cryptography ({WPEC} 2026)},
+  year         = {2026},
+  month        = oct,
+  url          = {https://csrc.nist.gov/csrc/media/presentations/2026/wpec2026-3b1/images-media/wpec2026-3b1-slides-private-auctions--A-Kavousi.pdf},
+  note         = {Presented 2026-10-28}
+}
+
+@inproceedings{choudhuri2017fairness,
+  author    = {Arka Rai Choudhuri and Matthew Green and Abhishek Jain and Gabriel Kaptchuk and Ian Miers},
+  title     = {Fairness in an Unfair World: Fair Multiparty Computation from Public Bulletin Boards},
+  booktitle = {Proceedings of the 2017 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {719--728},
+  publisher = {ACM},
+  year      = {2017},
+  doi       = {10.1145/3133956.3134092},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2017/1091}
+}
+
+@inproceedings{cleve1986limits,
+  author    = {Richard Cleve},
+  title     = {Limits on the Security of Coin Flips when Half the Processors Are Faulty},
+  booktitle = {Proceedings of the 18th Annual {ACM} Symposium on Theory of Computing ({STOC})},
+  pages     = {364--369},
+  publisher = {ACM},
+  year      = {1986},
+  doi       = {10.1145/12130.12168}
+}
+
+% ---------------------------------------------------------------------------
+% Batched and threshold encryption for mempools
+% ---------------------------------------------------------------------------
+
+@inproceedings{agarwal2025batched,
+  author    = {Amit Agarwal and Rex Fernando and Benny Pinkas},
+  title     = {Efficiently-Thresholdizable Batched Identity Based Encryption, with Applications},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2025, Part {III}},
+  editor    = {Yael Tauman Kalai and Seny F. Kamara},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {69--100},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-032-01881-6_3},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/1575}
+}
+
+@misc{agarwal2025timelock,
+  author       = {Amit Agarwal and Kushal Babel and Sourav Das and Babak Poorebrahim Gilkalaye},
+  title        = {Time-Lock Encrypted Storage for Blockchains},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/2048},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/2048}
+}
+
+@misc{agarwal2026btx,
+  author       = {Amit Agarwal and Sourav Das and Babak Poorebrahim Gilkalaye and Peter Rindal and Victor Shoup},
+  title        = {{BTX}: Simple and Efficient Batch Threshold Encryption},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/754},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/754}
+}
+
+@misc{agarwal2026treebte,
+  author       = {Amit Agarwal and Sourav Das and Babak Poorebrahim Gilkalaye and Benny Pinkas and Peter Rindal},
+  title        = {{Tree-BTE}: Batched Threshold Encryption using Additive Homomorphism},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2463},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2463}
+}
+
+@misc{boneh2025batch,
+  author       = {Dan Boneh and Evan Laufer and Ertem Nusret Tas},
+  title        = {Threshold Batch Identity-based Encryption without Epochs},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/1254},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/1254}
+}
+
+@inproceedings{gong2026threshold,
+  author    = {Junqing Gong and Brent Waters and Hoeteck Wee and David J. Wu},
+  title     = {Threshold Batched Identity-Based Encryption from Pairings in the Plain Model},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2026, Part {V}},
+  editor    = {Joan Daemen and Emmanuel Thom{\'e}},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {548--578},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-25330-9_19},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/2103}
+}
+
+@misc{xiong2025batched,
+  author       = {Saisi Xiong and Jie Chen},
+  title        = {Efficient Batched {IBE} from Lattices in the Standard Model},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/2158},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/2158}
+}
+
+@misc{cheng2026adaptively,
+  author       = {Jiaqi Cheng and Pratish Datta},
+  title        = {Adaptively Secure Batched {IBE} from {LWE}},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2919},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2919}
+}
+
+% ---------------------------------------------------------------------------
+% Lattice threshold IBE, trapdoors and threshold signatures
+% ---------------------------------------------------------------------------
+
+@inproceedings{boudgoust2026threshold,
+  author    = {Katharina Boudgoust and Rafa{\"e}l del Pino and Oleksandra Lapiha and Thomas Prest},
+  title     = {{IND-CCA} Lattice Threshold {KEM} under 30 {KiB}},
+  booktitle = {Public-Key Cryptography -- {PKC} 2026, Part {I}},
+  editor    = {Shi Bai and Edoardo Persichetti},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {38--69},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-26731-3_2},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2026/021}
+}
+
+@misc{amber2026parameters,
+  author       = {{amber-tkem}},
+  title        = {Parameter scripts for the {PKC} 2026 paper ``{IND-CCA} Lattice Threshold {KEM} under 30 {KiB}''},
+  howpublished = {GitHub repository},
+  year         = {2026},
+  url          = {https://github.com/amber-tkem/pkc-2026-parameter-sets},
+  note         = {Accessed 2026-12-20}
+}
+
+@inproceedings{lapiha2025lattice,
+  author    = {Oleksandra Lapiha and Thomas Prest},
+  title     = {A Lattice-Based {IND-CCA} Threshold {KEM} from the {BCHK+} Transform},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2025, Part {III}},
+  editor    = {Goichiro Hanaoka and Bo-Yin Yang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {461--494},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-981-95-5099-9_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/1958}
+}
+
+@inproceedings{albrecht2025partial,
+  author    = {Martin R. Albrecht and Russell W. F. Lai and Oleksandra Lapiha and Ivy K. Y. Woo},
+  title     = {Partial Lattice Trapdoors: How to Split Lattice Trapdoors, Literally},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2025, Part {III}},
+  editor    = {Goichiro Hanaoka and Bo-Yin Yang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {265--296},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-981-95-5099-9_9},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/367}
+}
+
+@inproceedings{bendlin2013share,
+  author    = {Rikke Bendlin and Sara Krehbiel and Chris Peikert},
+  title     = {How to Share a Lattice Trapdoor: Threshold Protocols for Signatures and {(H)IBE}},
+  booktitle = {Applied Cryptography and Network Security -- {ACNS} 2013},
+  editor    = {Michael Jacobson and Michael Locasto and Payman Mohassel and Reihaneh Safavi-Naini},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {218--236},
+  publisher = {Springer},
+  year      = {2013},
+  doi       = {10.1007/978-3-642-38980-1_14},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2013/419}
+}
+
+@inproceedings{gentry2008trapdoors,
+  author    = {Craig Gentry and Chris Peikert and Vinod Vaikuntanathan},
+  title     = {Trapdoors for Hard Lattices and New Cryptographic Constructions},
+  booktitle = {Proceedings of the 40th Annual {ACM} Symposium on Theory of Computing ({STOC})},
+  pages     = {197--206},
+  publisher = {ACM},
+  year      = {2008},
+  doi       = {10.1145/1374376.1374407},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2007/432}
+}
+
+@inproceedings{micciancio2012trapdoors,
+  author    = {Daniele Micciancio and Chris Peikert},
+  title     = {Trapdoors for Lattices: Simpler, Tighter, Faster, Smaller},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2012},
+  editor    = {David Pointcheval and Thomas Johansson},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {700--718},
+  publisher = {Springer},
+  year      = {2012},
+  doi       = {10.1007/978-3-642-29011-4_41},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2011/501}
+}
+
+@inproceedings{cash2010bonsai,
+  author    = {David Cash and Dennis Hofheinz and Eike Kiltz and Chris Peikert},
+  title     = {Bonsai Trees, or How to Delegate a Lattice Basis},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2010},
+  editor    = {Henri Gilbert},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {523--552},
+  publisher = {Springer},
+  year      = {2010},
+  doi       = {10.1007/978-3-642-13190-5_27},
+  note      = {Journal version: J. Cryptology 25(4):601--639, 2012, doi:10.1007/s00145-011-9105-2. Full version: Cryptology {ePrint} Archive, Paper 2010/591}
+}
+
+@inproceedings{agrawal2010efficient,
+  author    = {Shweta Agrawal and Dan Boneh and Xavier Boyen},
+  title     = {Efficient Lattice {(H)IBE} in the Standard Model},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2010},
+  editor    = {Henri Gilbert},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {553--572},
+  publisher = {Springer},
+  year      = {2010},
+  doi       = {10.1007/978-3-642-13190-5_28}
+}
+
+@article{boneh2007chosen,
+  author  = {Dan Boneh and Ran Canetti and Shai Halevi and Jonathan Katz},
+  title   = {Chosen-Ciphertext Security from Identity-Based Encryption},
+  journal = {SIAM Journal on Computing},
+  volume  = {36},
+  number  = {5},
+  pages   = {1301--1328},
+  year    = {2007},
+  doi     = {10.1137/S009753970544713X}
+}
+
+@inproceedings{ducas2014efficient,
+  author    = {L{\'e}o Ducas and Vadim Lyubashevsky and Thomas Prest},
+  title     = {Efficient Identity-Based Encryption over {NTRU} Lattices},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2014, Part {II}},
+  editor    = {Palash Sarkar and Tetsu Iwata},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {22--41},
+  publisher = {Springer},
+  year      = {2014},
+  doi       = {10.1007/978-3-662-45608-8_2},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2014/794}
+}
+
+@inproceedings{cam2026postquantum,
+  author    = {Julien Cam},
+  title     = {New Post-Quantum {IBE} Leveraging Maturity, Efficiency and Security of Standard Schemes},
+  booktitle = {Progress in Cryptology -- {AFRICACRYPT} 2026},
+  editor    = {Nadia El Mrabet and Loubna Ghammam and Francisco Rodr{\'i}guez-Henr{\'i}quez},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {29--56},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-31130-6_2},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/2143}
+}
+
+@inproceedings{esgin2024plover,
+  author    = {Muhammed F. Esgin and Thomas Espitau and Guilhem Niot and Thomas Prest and Amin Sakzad and Ron Steinfeld},
+  title     = {{Plover}: Masking-Friendly Hash-and-Sign Lattice Signatures},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2024, Part {VII}},
+  editor    = {Marc Joye and Gregor Leander},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {316--345},
+  publisher = {Springer},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-58754-2_12},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/401}
+}
+
+@inproceedings{espitau2024flood,
+  author    = {Thomas Espitau and Guilhem Niot and Thomas Prest},
+  title     = {Flood and Submerse: Distributed Key Generation and Robust Threshold Signature from Lattices},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2024, Part {VII}},
+  editor    = {Leonid Reyzin and Douglas Stebila},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {425--458},
+  publisher = {Springer},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-68394-7_14},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/959}
+}
+
+@inproceedings{borin2026hermine,
+  author    = {Giacomo Borin and Sof{\'i}a Celi and Rafael del Pino and Thomas Espitau and Shuichi Katsumata and Guilhem Niot and Thomas Prest and Kaoru Takemure},
+  title     = {Hermine: An Efficient Lattice-Based {FROST}-Like Threshold Signature},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2026, Part {VII}},
+  editor    = {Naofumi Homma and Manoj Prabhakaran},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {155--187},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-45179-8_6},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2026/419}
+}
+
+@misc{jiang2026oriole,
+  author       = {Kaijie Jiang and Hoeteck Wee and Chenzhi Zhu},
+  title        = {Oriole: Adaptively Secure Partially Non-Interactive Threshold Signatures from Lattices},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/793},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/793}
+}
+
+@inproceedings{waters2025preimage,
+  author    = {Brent Waters and Hoeteck Wee and David J. Wu},
+  title     = {New Techniques for Preimage Sampling: Improved {NIZKs} and More from {LWE}},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2025, Part {IV}},
+  editor    = {Serge Fehr and Pierre-Alain Fouque},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {3--33},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-031-91134-7_1},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/1401}
+}
+
+@inproceedings{dottling2023laconic,
+  author    = {Nico D{\"o}ttling and Dimitris Kolonelos and Russell W. F. Lai and Chuanwei Lin and Giulio Malavolta and Ahmadreza Rahimi},
+  title     = {Efficient Laconic Cryptography from Learning with Errors},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2023, Part {III}},
+  editor    = {Carmit Hazay and Martijn Stam},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {417--446},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-30620-4_14},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/404}
+}
+
+@misc{solberg2026pqwombat,
+  author       = {Tomer Solberg},
+  title        = {{PQ-WOMBAT}: Post-Quantum Witness Encryption for {Merkle} Openings and Laconic {OT}},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/3366},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/3366}
+}
+
+@inproceedings{albrecht2021subtractive,
+  author    = {Martin R. Albrecht and Russell W. F. Lai},
+  title     = {Subtractive Sets over Cyclotomic Rings: Limits of {Schnorr}-like Arguments over Lattices},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2021, Part {II}},
+  editor    = {Tal Malkin and Chris Peikert},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {519--548},
+  publisher = {Springer},
+  year      = {2021},
+  doi       = {10.1007/978-3-030-84245-1_18},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/202}
+}
+
+@misc{afshar2026silent,
+  author       = {Abtin Afshar and Rishab Goyal and Saikumar Yadugiri},
+  title        = {Silent Distributed Cryptography for {DNFs} and Threshold Policies from Lattices},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/1547},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/1547}
+}
+
+@misc{champion2026silent,
+  author       = {Jeffrey Champion and David J. Wu and Shota Yamada},
+  title        = {Silent Threshold Encryption from Lattices},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/1716},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/1716}
+}
+
+@misc{rathi2026identity,
+  author       = {Vipin Kumar Rathi and Lakshya Chopra and Nikhil Kumar Rajput},
+  title        = {Post-Quantum Identity-Based {TLS} for {5G} Service-Based Architecture and Cloud-Native Infrastructure},
+  howpublished = {arXiv preprint 2602.04238},
+  year         = {2026},
+  url          = {https://arxiv.org/abs/2602.04238}
+}
+
+% ---------------------------------------------------------------------------
+% Post-quantum KEMs, multi-recipient KEMs, threshold ML-KEM
+% ---------------------------------------------------------------------------
+
+@techreport{nist2024fips203,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {Module-Lattice-Based Key-Encapsulation Mechanism Standard},
+  institution = {National Institute of Standards and Technology},
+  type        = {Federal Information Processing Standards Publication},
+  number      = {FIPS 203},
+  year        = {2024},
+  month       = aug,
+  doi         = {10.6028/NIST.FIPS.203}
+}
+
+@techreport{nist2023fips203ipd,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {Module-Lattice-Based Key-Encapsulation Mechanism Standard (Initial Public Draft)},
+  institution = {National Institute of Standards and Technology},
+  type        = {Federal Information Processing Standards Publication},
+  number      = {FIPS 203 ipd},
+  year        = {2023},
+  month       = aug,
+  doi         = {10.6028/NIST.FIPS.203.ipd}
+}
+
+@techreport{nist2015fips202,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {{SHA-3} Standard: Permutation-Based Hash and Extendable-Output Functions},
+  institution = {National Institute of Standards and Technology},
+  type        = {Federal Information Processing Standards Publication},
+  number      = {FIPS 202},
+  year        = {2015},
+  doi         = {10.6028/NIST.FIPS.202}
+}
+
+@inproceedings{bos2018kyber,
+  author    = {Joppe Bos and L{\'e}o Ducas and Eike Kiltz and Tancr{\`e}de Lepoint and Vadim Lyubashevsky and John M. Schanck and Peter Schwabe and Gregor Seiler and Damien Stehl{\'e}},
+  title     = {{CRYSTALS} -- {Kyber}: A {CCA}-Secure Module-Lattice-Based {KEM}},
+  booktitle = {2018 {IEEE} European Symposium on Security and Privacy ({EuroS\&P})},
+  pages     = {353--367},
+  publisher = {IEEE},
+  year      = {2018},
+  doi       = {10.1109/EuroSP.2018.00032},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2017/634}
+}
+
+@inproceedings{katsumata2020scalable,
+  author    = {Shuichi Katsumata and Kris Kwiatkowski and Federico Pintore and Thomas Prest},
+  title     = {Scalable Ciphertext Compression Techniques for Post-Quantum {KEMs} and Their Applications},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2020, Part {I}},
+  editor    = {Shiho Moriai and Huaxiong Wang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {289--320},
+  publisher = {Springer},
+  year      = {2020},
+  doi       = {10.1007/978-3-030-64837-4_10},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2020/1107}
+}
+
+@misc{monolythium2026lythiumseal,
+  author       = {{monolythium}},
+  title        = {lythiumseal: research-stage post-quantum threshold encrypted-mempool sealing primitive},
+  howpublished = {GitHub repository and Rust crate (unaudited)},
+  year         = {2026},
+  url          = {https://github.com/monolythium/lythiumseal},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{ta2026threshold,
+  author       = {The-Anh Ta and Dongxi Liu and Sid Chi-Kin Chau and Jiafan Wang},
+  title        = {Threshold Key Encapsulation Mechanisms via {MPC}: {ML-KEM} Compatibility and Optimization},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2220},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2220}
+}
+
+@inproceedings{sedghighadikolaei2027ladon,
+  author    = {Kiarash Sedghighadikolaei and Thang Hoang and Attila Altay Yavuz},
+  title     = {Ladon: Strengthening Confidential Computing by Decentralizing Trust in the Key Management Service via a Threshold {KEM}},
+  booktitle = {2027 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {1814--1832},
+  publisher = {IEEE},
+  year      = {2027}
+}
+
+@misc{enkom2026libq,
+  author       = {{Enkom Tech}},
+  title        = {lib-q-threshold-kem-lattice: provisional post-quantum lattice threshold {KEM}},
+  howpublished = {Rust crate, version 0.0.12},
+  year         = {2026},
+  url          = {https://crates.io/crates/lib-q-threshold-kem-lattice},
+  note         = {Repository https://github.com/Enkom-Tech/libQ; accessed 2026-12-20}
+}
+
+@techreport{brandao2026threshold,
+  author      = {Lu{\'i}s T. A. N. Brand{\~a}o and Ren{\'e} Peralta},
+  title       = {{NIST} First Call for Multi-Party Threshold Schemes},
+  institution = {National Institute of Standards and Technology},
+  type        = {NIST Internal Report},
+  number      = {NIST IR 8214C},
+  year        = {2026},
+  month       = jan,
+  doi         = {10.6028/NIST.IR.8214C}
+}
+
+@misc{nist2026mptc,
+  author       = {{National Institute of Standards and Technology}},
+  title        = {Multi-Party Threshold Cryptography: Console of Submitted Previews},
+  howpublished = {NIST Computer Security Resource Center},
+  year         = {2026},
+  url          = {https://csrc.nist.gov/projects/threshold-cryptography/console},
+  note         = {Grid of previews updated 2026-11-04; accessed 2026-12-20}
+}
+
+% ---------------------------------------------------------------------------
+% Accountability: traitor tracing, snitching, whistleblowing
+% ---------------------------------------------------------------------------
+
+@inproceedings{boneh2024accountability,
+  author    = {Dan Boneh and Aditi Partap and Lior Rotem},
+  title     = {Accountability for Misbehavior in Threshold Decryption via Threshold Traitor Tracing},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2024, Part {VII}},
+  editor    = {Leonid Reyzin and Douglas Stebila},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {317--351},
+  publisher = {Springer},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-68394-7_11},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/1724}
+}
+
+@inproceedings{boneh2024traceable,
+  author    = {Dan Boneh and Aditi Partap and Lior Rotem},
+  title     = {Traceable Secret Sharing: Strong Security and Efficient Constructions},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2024, Part {V}},
+  editor    = {Leonid Reyzin and Douglas Stebila},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {221--256},
+  publisher = {Springer},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-68388-6_9},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/405}
+}
+
+@inproceedings{goyal2021traceable,
+  author    = {Vipul Goyal and Yifan Song and Akshayaram Srinivasan},
+  title     = {Traceable Secret Sharing and Applications},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2021, Part {III}},
+  editor    = {Tal Malkin and Chris Peikert},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {718--747},
+  publisher = {Springer},
+  year      = {2021},
+  doi       = {10.1007/978-3-030-84252-9_24},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/871}
+}
+
+@inproceedings{goyal2026traceable,
+  author    = {Vipul Goyal and Abhishek Jain and Aditi Partap},
+  title     = {Traceable Secret Sharing Revisited},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2026, Part {III}},
+  editor    = {Joan Daemen and Emmanuel Thom{\'e}},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {33--63},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-25324-8_2},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/1980}
+}
+
+@inproceedings{das2026optimal,
+  author    = {Sourav Das and Pratish Datta and Aditi Partap and Swagata Sasmal and Mark Zhandry},
+  title     = {Optimal Threshold Traitor Tracing},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2026, Part {V}},
+  editor    = {Joan Daemen and Emmanuel Thom{\'e}},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {486--516},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-25330-9_17},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/2154}
+}
+
+@misc{canard2026lattice,
+  author       = {S{\'e}bastien Canard and Nathan Papon and Duong Hieu Phan},
+  title        = {Lattice-based Threshold Traitor Tracing with Public Traceability},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/1965},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/1965},
+  note         = {Published at Selected Areas in Cryptography ({SAC}) 2026 according to the ePrint record}
+}
+
+@inproceedings{bhattacharyya2025cca,
+  author    = {Rishiraj Bhattacharyya and Jan Bormet and Sebastian Faust and Pratyay Mukherjee and Hussien Othman},
+  title     = {{CCA}-Secure Traceable Threshold ({ID}-based) Encryption and Application},
+  booktitle = {Proceedings of the 2025 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {2324--2338},
+  publisher = {ACM},
+  year      = {2025},
+  doi       = {10.1145/3719027.3744876},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/341}
+}
+
+@inproceedings{bormet2025traceable,
+  author    = {Jan Bormet and Jonas Hofmann and Hussien Othman},
+  title     = {Traceable Threshold Encryption Without a Trusted Dealer},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2025, Part {VI}},
+  editor    = {Goichiro Hanaoka and Bo-Yin Yang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {471--505},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-981-95-5119-4_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/342}
+}
+
+@article{li2025accountable,
+  author  = {Rujia Li and Yuanzhao Li and Qin Wang and Sisi Duan and Qi Wang and Mark Ryan},
+  title   = {Accountable Decryption Made Formal and Practical},
+  journal = {IEEE Transactions on Information Forensics and Security},
+  volume  = {20},
+  pages   = {620--635},
+  year    = {2025},
+  doi     = {10.1109/TIFS.2024.3515808},
+  note    = {Preprint: Cryptology {ePrint} Archive, Paper 2023/1519}
+}
+
+@inproceedings{dziembowski2023individual,
+  author    = {Stefan Dziembowski and Sebastian Faust and Tomasz Lizurej},
+  title     = {Individual Cryptography},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2023, Part {II}},
+  editor    = {Helena Handschuh and Anna Lysyanskaya},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {547--579},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-38545-2_18},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/088}
+}
+
+@inproceedings{dziembowski2024snitching,
+  author    = {Stefan Dziembowski and Sebastian Faust and Tomasz Lizurej and Marcin Mielniczuk},
+  title     = {Secret Sharing with Snitching},
+  booktitle = {Proceedings of the 2024 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {840--853},
+  publisher = {ACM},
+  year      = {2024},
+  doi       = {10.1145/3658644.3690296},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/1610}
+}
+
+@inproceedings{bormet2025strong,
+  author    = {Jan Bormet and Stefan Dziembowski and Sebastian Faust and Tomasz Lizurej and Marcin Mielniczuk},
+  title     = {Strong Secret Sharing with Snitching},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2025, Part {IV}},
+  editor    = {Yael Tauman Kalai and Seny F. Kamara},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {295--327},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-032-01884-7_10},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/1119}
+}
+
+@misc{chiang2024detecting,
+  author       = {James Hsin-yu Chiang and Bernardo David and Tore Kasper Frederiksen and Arup Mondal and Esra Yeniaras},
+  title        = {Detecting Rogue Decryption in (Threshold) Encryption via Self-Incriminating Proofs},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2024/794},
+  year         = {2024},
+  url          = {https://eprint.iacr.org/2024/794}
+}
+
+@misc{fuchsbauer2026individual,
+  author       = {Georg Fuchsbauer and Christoph U. G{\"u}nther and Charlotte Hoffmann and Krzysztof Pietrzak and Fabian Regen},
+  title        = {Individual Cryptography from Iterated Squaring},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2418},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2418}
+}
+
+@inproceedings{kelkar2025omerta,
+  author    = {Mahimna Kelkar and Aadityan Ganesh and Aditi Partap and Joseph Bonneau and S. Matthew Weinberg},
+  title     = {Breaking {Omert{\`a}}: On Threshold Cryptography, Smart Collusion, and Whistleblowing},
+  booktitle = {Proceedings of the 2025 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {3505--3519},
+  publisher = {ACM},
+  year      = {2025},
+  doi       = {10.1145/3719027.3765087},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/1582}
+}
+
+@inproceedings{gong2025disincentivize,
+  author    = {Tiantian Gong and Aniket Kate and Hemanta K. Maji and Hai H. Nguyen},
+  title     = {Disincentivize Collusion in Verifiable Secret Sharing},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2025, Part {V}},
+  editor    = {Serge Fehr and Pierre-Alain Fouque},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {34--64},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-031-91092-0_2},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/446}
+}
+
+@inproceedings{gong2024merrier,
+  author    = {Tiantian Gong and Ryan Henry and Alexandros Psomas and Aniket Kate},
+  title     = {More is Merrier: Relax the Non-Collusion Assumption in Multi-Server {PIR}},
+  booktitle = {2024 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {4348--4366},
+  publisher = {IEEE},
+  year      = {2024},
+  doi       = {10.1109/SP54263.2024.00095}
+}
+
+@misc{gong2025note,
+  author       = {Tiantian Gong},
+  title        = {A Note Comparing Three Incentive Designs Against Privacy-Targeted Collusion},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/2024},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/2024}
+}
+
+@inproceedings{kelkar2024complete,
+  author    = {Mahimna Kelkar and Kushal Babel and Philip Daian and James Austgen and Vitalik Buterin and Ari Juels},
+  title     = {Complete Knowledge: Preventing Encumbrance of Cryptographic Secrets},
+  booktitle = {Proceedings of the 2024 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {2415--2429},
+  publisher = {ACM},
+  year      = {2024},
+  doi       = {10.1145/3658644.3690273},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/044}
+}
+
+@inproceedings{dantona2026spock,
+  author    = {Antonio Giulio D'Antona and Charlotte Hoffmann and Krzysztof Pietrzak},
+  title     = {{SPoCK}: Sequential Proofs of Complete Knowledge},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2026, Part {II}},
+  editor    = {Naofumi Homma and Manoj Prabhakaran},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {548--569},
+  publisher = {Springer},
+  year      = {2026},
+  doi       = {10.1007/978-3-032-45153-8_18},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2026/738}
+}
+
+@inproceedings{canetti2025deniable,
+  author    = {Ran Canetti and Ivan Damg{\aa}rd and Sebastian Kolby and Divya Ravi and Sophia Yakoubov},
+  title     = {Deniable Secret Sharing},
+  booktitle = {Theory of Cryptography -- {TCC} 2025, Part {II}},
+  editor    = {Benny Applebaum and Huijia Lin},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {399--427},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-032-12293-3_13},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/525}
+}
+
+@inproceedings{kiayias2015traitor,
+  author    = {Aggelos Kiayias and Qiang Tang},
+  title     = {Traitor Deterring Schemes: Using {Bitcoin} as Collateral for Digital Content},
+  booktitle = {Proceedings of the 22nd {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {231--242},
+  publisher = {ACM},
+  year      = {2015},
+  doi       = {10.1145/2810103.2813698}
+}
+
+@inproceedings{miller2015nonoutsourceable,
+  author    = {Andrew Miller and Ahmed Kosba and Jonathan Katz and Elaine Shi},
+  title     = {Nonoutsourceable Scratch-Off Puzzles to Discourage {Bitcoin} Mining Coalitions},
+  booktitle = {Proceedings of the 22nd {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {680--691},
+  publisher = {ACM},
+  year      = {2015},
+  doi       = {10.1145/2810103.2813621}
+}
+
+@inproceedings{dong2017betrayal,
+  author    = {Changyu Dong and Yilei Wang and Amjad Aldweesh and Patrick McCorry and Aad van Moorsel},
+  title     = {Betrayal, Distrust, and Rationality: Smart Counter-Collusion Contracts for Verifiable Cloud Computing},
+  booktitle = {Proceedings of the 2017 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {211--227},
+  publisher = {ACM},
+  year      = {2017},
+  doi       = {10.1145/3133956.3134032},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2018/489}
+}
+
+@misc{daian2018darkdaos,
+  author       = {Philip Daian and Tyler Kell and Ian Miers and Ari Juels},
+  title        = {On-Chain Vote Buying and the Rise of Dark {DAOs}},
+  howpublished = {Hacking, Distributed (blog)},
+  year         = {2018},
+  month        = jul,
+  url          = {https://hackingdistributed.com/2018/07/02/on-chain-vote-buying/}
+}
+
+@article{shamir1979share,
+  author  = {Adi Shamir},
+  title   = {How to Share a Secret},
+  journal = {Communications of the {ACM}},
+  volume  = {22},
+  number  = {11},
+  pages   = {612--613},
+  year    = {1979},
+  doi     = {10.1145/359168.359176}
+}
+
+% ---------------------------------------------------------------------------
+% Fujisaki--Okamoto, Kyber/ML-KEM proofs, and machine-checked cryptography
+% ---------------------------------------------------------------------------
+
+@inproceedings{hofheinz2017modular,
+  author    = {Dennis Hofheinz and Kathrin H{\"o}velmanns and Eike Kiltz},
+  title     = {A Modular Analysis of the {Fujisaki-Okamoto} Transformation},
+  booktitle = {Theory of Cryptography -- {TCC} 2017, Part {I}},
+  editor    = {Yael Kalai and Leonid Reyzin},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {341--371},
+  publisher = {Springer},
+  year      = {2017},
+  doi       = {10.1007/978-3-319-70500-2_12},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2017/604}
+}
+
+@inproceedings{hovelmanns2020generic,
+  author    = {Kathrin H{\"o}velmanns and Eike Kiltz and Sven Sch{\"a}ge and Dominique Unruh},
+  title     = {Generic Authenticated Key Exchange in the Quantum Random Oracle Model},
+  booktitle = {Public-Key Cryptography -- {PKC} 2020, Part {II}},
+  editor    = {Aggelos Kiayias and Markulf Kohlweiss and Petros Wallden and Vassilis Zikas},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {389--422},
+  publisher = {Springer},
+  year      = {2020},
+  doi       = {10.1007/978-3-030-45388-6_14},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2018/928}
+}
+
+@inproceedings{unruh2020postquantum,
+  author    = {Dominique Unruh},
+  title     = {Post-Quantum Verification of {Fujisaki-Okamoto}},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2020, Part {I}},
+  editor    = {Shiho Moriai and Huaxiong Wang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {321--352},
+  publisher = {Springer},
+  year      = {2020},
+  doi       = {10.1007/978-3-030-64837-4_11},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2020/962}
+}
+
+@misc{unruh2017qrhltool,
+  author       = {Dominique Unruh},
+  title        = {qrhl-tool: Proof assistant for {qRHL}},
+  howpublished = {GitHub repository},
+  year         = {2017},
+  url          = {https://github.com/dominique-unruh/qrhl-tool},
+  note         = {Accessed 2026-12-20}
+}
+
+@misc{barbosa2023security,
+  author       = {Manuel Barbosa and Andreas H{\"u}lsing},
+  title        = {The security of {Kyber's} {FO}-transform},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2023/755},
+  year         = {2023},
+  url          = {https://eprint.iacr.org/2023/755}
+}
+
+@inproceedings{maram2023postquantum,
+  author    = {Varun Maram and Keita Xagawa},
+  title     = {Post-Quantum Anonymity of {Kyber}},
+  booktitle = {Public-Key Cryptography -- {PKC} 2023, Part {I}},
+  editor    = {Alexandra Boldyreva and Vladimir Kolesnikov},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {3--35},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-31368-4_1},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/1696}
+}
+
+@inproceedings{almeida2024formally,
+  author    = {Jos{\'e} Bacelar Almeida and Santiago Arranz Olmos and Manuel Barbosa and Gilles Barthe and Fran{\c{c}}ois Dupressoir and Benjamin Gr{\'e}goire and Vincent Laporte and Jean-Christophe L{\'e}chenet and Cameron Low and Tiago Oliveira and Hugo Pacheco and Miguel Quaresma and Peter Schwabe and Pierre-Yves Strub},
+  title     = {Formally Verifying {Kyber} Episode {V}: Machine-Checked {IND-CCA} Security and Correctness of {ML-KEM} in {EasyCrypt}},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2024, Part {II}},
+  editor    = {Leonid Reyzin and Douglas Stebila},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {384--421},
+  publisher = {Springer},
+  year      = {2024},
+  doi       = {10.1007/978-3-031-68379-4_12},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2024/843}
+}
+
+@misc{formosa2026libjade,
+  author       = {{Formosa Crypto}},
+  title        = {formosa-libjade (successor of the formosa-mlkem and libjade repositories)},
+  howpublished = {GitHub repository},
+  year         = {2026},
+  url          = {https://github.com/formosa-crypto/formosa-libjade},
+  note         = {formosa-crypto/formosa-mlkem now reads ``Moved to formosa-crypto/formosa-libjade''; accessed 2026-12-20}
+}
+
+@inproceedings{kreuzer2024verification,
+  author    = {Katharina Kreuzer},
+  title     = {Verification of Correctness and Security Properties for {CRYSTALS-KYBER}},
+  booktitle = {2024 {IEEE} 37th Computer Security Foundations Symposium ({CSF})},
+  pages     = {511--526},
+  publisher = {IEEE},
+  year      = {2024},
+  doi       = {10.1109/CSF61375.2024.00016},
+  note      = {Preprint: Cryptology {ePrint} Archive, Paper 2023/087}
+}
+
+@misc{kreuzer2023delta,
+  author       = {Katharina Kreuzer},
+  title        = {Verification of the $(1-\delta)$-Correctness Proof of {CRYSTALS-KYBER} with Number Theoretic Transform},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2023/027},
+  year         = {2023},
+  url          = {https://eprint.iacr.org/2023/027}
+}
+
+@article{kreuzer2022kyber,
+  author  = {Katharina Kreuzer},
+  title   = {{CRYSTALS-Kyber}},
+  journal = {Archive of Formal Proofs},
+  month   = sep,
+  year    = {2022},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/CRYSTALS-Kyber.html},
+  note    = {Formal proof development}
+}
+
+@article{kreuzer2023kybersecurity,
+  author  = {Katharina Kreuzer},
+  title   = {{CRYSTALS-Kyber\_Security}},
+  journal = {Archive of Formal Proofs},
+  month   = dec,
+  year    = {2023},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/CRYSTALS-Kyber_Security.html},
+  note    = {Formal proof development}
+}
+
+@phdthesis{heidler2025formalization,
+  author = {Katharina Beate Heidler},
+  title  = {Formalization and Verification of Post-Quantum Cryptography},
+  school = {Technische Universit{\"a}t M{\"u}nchen},
+  year   = {2025},
+  url    = {https://mediatum.ub.tum.de/1768293},
+  note   = {Submitted 2025-02-06, accepted 2025-04-24. The author publishes the AFP Kyber entries as Katharina Kreuzer}
+}
+
+@article{kreuzer2025oneway,
+  author  = {Katharina Kreuzer and Dominique Unruh},
+  title   = {The Oneway to Hiding Theorem},
+  journal = {Archive of Formal Proofs},
+  month   = jun,
+  year    = {2025},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Oneway2Hiding.html},
+  note    = {Formal proof development}
+}
+
+@article{unruh2025compressed,
+  author  = {Dominique Unruh},
+  title   = {Compressed Oracles},
+  journal = {Archive of Formal Proofs},
+  month   = dec,
+  year    = {2025},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Compressed_Oracles.html},
+  note    = {Formal proof development}
+}
+
+@article{basin2020crypthol,
+  author  = {David A. Basin and Andreas Lochbihler and S. Reza Sefidgar},
+  title   = {{CryptHOL}: Game-Based Proofs in Higher-Order Logic},
+  journal = {Journal of Cryptology},
+  volume  = {33},
+  number  = {2},
+  pages   = {494--566},
+  year    = {2020},
+  doi     = {10.1007/s00145-019-09341-z},
+  note    = {Preprint: Cryptology {ePrint} Archive, Paper 2017/753}
+}
+
+@article{lochbihler2017crypthol,
+  author  = {Andreas Lochbihler},
+  title   = {{CryptHOL}},
+  journal = {Archive of Formal Proofs},
+  month   = may,
+  year    = {2017},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/CryptHOL.html},
+  note    = {Formal proof development}
+}
+
+@article{lochbihler2017gamebased,
+  author  = {Andreas Lochbihler and S. Reza Sefidgar and Bhargav Bhatt},
+  title   = {Game-based cryptography in {HOL}},
+  journal = {Archive of Formal Proofs},
+  month   = may,
+  year    = {2017},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Game_Based_Crypto.html},
+  note    = {Formal proof development}
+}
+
+@article{aspinall2019mpc,
+  author  = {David Aspinall and David Butler},
+  title   = {Multi-Party Computation},
+  journal = {Archive of Formal Proofs},
+  month   = may,
+  year    = {2019},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Multi_Party_Computation.html},
+  note    = {Formal proof development}
+}
+
+@article{thiemann2016interpolation,
+  author  = {Ren{\'e} Thiemann and Akihisa Yamada},
+  title   = {Polynomial Interpolation},
+  journal = {Archive of Formal Proofs},
+  month   = jan,
+  year    = {2016},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Polynomial_Interpolation.html},
+  note    = {Formal proof development}
+}
+
+@misc{isabelle2026release,
+  author       = {{The Isabelle developers}},
+  title        = {{Isabelle2026}},
+  howpublished = {Software release, October 2026},
+  year         = {2026},
+  url          = {https://isabelle.in.tum.de/},
+  note         = {Accessed 2026-12-20}
+}
+
+% ---------------------------------------------------------------------------
+% QROM proofs of FO and their mechanization (lane L7)
+% ---------------------------------------------------------------------------
+
+@inproceedings{jiang2019tighter,
+  author    = {Haodong Jiang and Zhenfeng Zhang and Zhi Ma},
+  title     = {Tighter Security Proofs for Generic Key Encapsulation Mechanism in the Quantum Random Oracle Model},
+  booktitle = {Post-Quantum Cryptography -- {PQCrypto} 2019},
+  editor    = {Jintai Ding and Rainer Steinwandt},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {227--248},
+  publisher = {Springer},
+  year      = {2019},
+  doi       = {10.1007/978-3-030-25510-7_13},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2019/134}
+}
+
+@inproceedings{jiang2018indcca,
+  author    = {Haodong Jiang and Zhenfeng Zhang and Long Chen and Hong Wang and Zhi Ma},
+  title     = {{IND-CCA}-Secure Key Encapsulation Mechanism in the Quantum Random Oracle Model, Revisited},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2018, Part {III}},
+  editor    = {Hovav Shacham and Alexandra Boldyreva},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {96--125},
+  publisher = {Springer},
+  year      = {2018},
+  doi       = {10.1007/978-3-319-96878-0_4},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2017/1096}
+}
+
+@inproceedings{bindel2019tighter,
+  author    = {Nina Bindel and Mike Hamburg and Kathrin H{\"o}velmanns and Andreas H{\"u}lsing and Edoardo Persichetti},
+  title     = {Tighter Proofs of {CCA} Security in the Quantum Random Oracle Model},
+  booktitle = {Theory of Cryptography -- {TCC} 2019, Part {II}},
+  editor    = {Dennis Hofheinz and Alon Rosen},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {61--90},
+  publisher = {Springer},
+  year      = {2019},
+  doi       = {10.1007/978-3-030-36033-7_3},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2019/590}
+}
+
+@inproceedings{hovelmanns2022failing,
+  author    = {Kathrin H{\"o}velmanns and Andreas H{\"u}lsing and Christian Majenz},
+  title     = {Failing Gracefully: Decryption Failures and the {Fujisaki-Okamoto} Transform},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2022, Part {IV}},
+  editor    = {Shweta Agrawal and Dongdai Lin},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {414--443},
+  publisher = {Springer},
+  year      = {2022},
+  doi       = {10.1007/978-3-031-22972-5_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/365}
+}
+
+@inproceedings{grubbs2022anonymous,
+  author    = {Paul Grubbs and Varun Maram and Kenneth G. Paterson},
+  title     = {Anonymous, Robust Post-Quantum Public Key Encryption},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2022, Part {III}},
+  editor    = {Orr Dunkelman and Stefan Dziembowski},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {402--432},
+  publisher = {Springer},
+  year      = {2022},
+  doi       = {10.1007/978-3-031-07082-2_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/708}
+}
+
+@inproceedings{duman2021faster,
+  author    = {Julien Duman and Kathrin H{\"o}velmanns and Eike Kiltz and Vadim Lyubashevsky and Gregor Seiler},
+  title     = {Faster Lattice-Based {KEMs} via a Generic {Fujisaki-Okamoto} Transform Using Prefix Hashing},
+  booktitle = {Proceedings of the 2021 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {2722--2737},
+  publisher = {ACM},
+  year      = {2021},
+  doi       = {10.1145/3460120.3484819},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/1351}
+}
+
+@inproceedings{hovelmanns2025treating,
+  author    = {Kathrin H{\"o}velmanns and Mikhail Kudinov},
+  title     = {Treating Dishonest Ciphertexts in Post-Quantum {KEMs} -- Explicit vs.\ Implicit Rejection in the {FO} Transform},
+  booktitle = {Post-Quantum Cryptography -- {PQCrypto} 2025},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {325--350},
+  publisher = {Springer},
+  year      = {2025},
+  doi       = {10.1007/978-3-031-86602-9_12},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2025/062}
+}
+
+@misc{ge2025average,
+  author       = {Jiangxia Ge and Kang Yang and Yang Yu and Yu Yu},
+  title        = {{Fujisaki-Okamoto} Transformation under Average-Case Decryption Error: Tighter and More General Proofs with Applications to {PQC}},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/1641},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/1641},
+  note         = {The ePrint record says it is a minor revision of a {PKC} 2027 paper}
+}
+
+@misc{ge2024measure,
+  author       = {Jiangxia Ge and Heming Liao and Rui Xue},
+  title        = {Measure-Rewind-Extract: Tighter Proofs of One-Way to Hiding and {CCA} Security in the Quantum Random Oracle Model},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2024/777},
+  year         = {2024},
+  url          = {https://eprint.iacr.org/2024/777}
+}
+
+@inproceedings{ambainis2019semiclassical,
+  author    = {Andris Ambainis and Mike Hamburg and Dominique Unruh},
+  title     = {Quantum Security Proofs Using Semi-classical Oracles},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2019, Part {II}},
+  editor    = {Alexandra Boldyreva and Daniele Micciancio},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {269--295},
+  publisher = {Springer},
+  year      = {2019},
+  doi       = {10.1007/978-3-030-26951-7_10},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2018/904}
+}
+
+@inproceedings{zhandry2019record,
+  author    = {Mark Zhandry},
+  title     = {How to Record Quantum Queries, and Applications to Quantum Indifferentiability},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2019, Part {II}},
+  editor    = {Alexandra Boldyreva and Daniele Micciancio},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {239--268},
+  publisher = {Springer},
+  year      = {2019},
+  doi       = {10.1007/978-3-030-26951-7_9},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2018/276}
+}
+
+@inproceedings{ambainis2014quantum,
+  author    = {Andris Ambainis and Ansis Rosmanis and Dominique Unruh},
+  title     = {Quantum Attacks on Classical Proof Systems: The Hardness of Quantum Rewinding},
+  booktitle = {2014 {IEEE} 55th Annual Symposium on Foundations of Computer Science ({FOCS})},
+  pages     = {474--483},
+  publisher = {IEEE},
+  year      = {2014},
+  doi       = {10.1109/FOCS.2014.57},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2014/296}
+}
+
+@inproceedings{hulsing2016mitigating,
+  author    = {Andreas H{\"u}lsing and Joost Rijneveld and Fang Song},
+  title     = {Mitigating Multi-Target Attacks in Hash-Based Signatures},
+  booktitle = {Public-Key Cryptography -- {PKC} 2016, Part {I}},
+  editor    = {Chen-Mou Cheng and Kai-Min Chung and Giuseppe Persiano and Bo-Yin Yang},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {387--416},
+  publisher = {Springer},
+  year      = {2016},
+  doi       = {10.1007/978-3-662-49384-7_15},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2015/1256}
+}
+
+@article{unruh2019qrhl,
+  author  = {Dominique Unruh},
+  title   = {Quantum Relational {Hoare} Logic},
+  journal = {Proceedings of the {ACM} on Programming Languages},
+  volume  = {3},
+  number  = {POPL},
+  pages   = {1--31},
+  year    = {2019},
+  doi     = {10.1145/3290346}
+}
+
+@inproceedings{unruh2026developing,
+  author    = {Dominique Unruh},
+  title     = {Developing a Quantum Crypto Theorem Prover from Scratch},
+  booktitle = {17th International Conference on Interactive Theorem Proving ({ITP} 2026)},
+  editor    = {Ekaterina Komendantskaya and Tobias Nipkow},
+  series    = {Leibniz International Proceedings in Informatics ({LIPIcs})},
+  pages     = {2:1--2:18},
+  publisher = {Schloss Dagstuhl -- Leibniz-Zentrum f{\"u}r Informatik},
+  year      = {2026},
+  doi       = {10.4230/LIPIcs.ITP.2026.2},
+  note      = {Invited paper}
+}
+
+@misc{unruh2025hksu,
+  author       = {Dominique Unruh},
+  title        = {hksu-verification: Postquantum verification of the {Fujisaki-Okamoto} transform variant by {H\"o}velmanns, {Kiltz}, {Sch\"age}, {Unruh}},
+  howpublished = {GitHub repository},
+  year         = {2025},
+  url          = {https://github.com/dominique-unruh/hksu-verification},
+  note         = {Last push 2025-07-03}
+}
+
+@inproceedings{heidler2025oneway,
+  author    = {Katharina Heidler and Dominique Unruh},
+  title     = {Formalizing the One-Way to Hiding Theorem},
+  booktitle = {Proceedings of the 14th {ACM} {SIGPLAN} International Conference on Certified Programs and Proofs ({CPP})},
+  pages     = {243--256},
+  publisher = {ACM},
+  year      = {2025},
+  doi       = {10.1145/3703595.3705887}
+}
+
+@inproceedings{barbosa2021easypqc,
+  author    = {Manuel Barbosa and Gilles Barthe and Xiong Fan and Benjamin Gr{\'e}goire and Shih-Han Hung and Jonathan Katz and Pierre-Yves Strub and Xiaodi Wu and Li Zhou},
+  title     = {{EasyPQC}: Verifying Post-Quantum Cryptography},
+  booktitle = {Proceedings of the 2021 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {2564--2586},
+  publisher = {ACM},
+  year      = {2021},
+  doi       = {10.1145/3460120.3484567},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/1253}
+}
+
+@inproceedings{blanchet2024postquantum,
+  author    = {Bruno Blanchet and Charlie Jacomme},
+  title     = {Post-Quantum Sound {CryptoVerif} and Verification of Hybrid {TLS} and {SSH} Key-Exchanges},
+  booktitle = {2024 {IEEE} 37th Computer Security Foundations Symposium ({CSF})},
+  pages     = {543--556},
+  publisher = {IEEE},
+  year      = {2024},
+  doi       = {10.1109/CSF61375.2024.00050}
+}
+
+@inproceedings{cremers2022logic,
+  author    = {Cas Cremers and Caroline Fontaine and Charlie Jacomme},
+  title     = {A Logic and an Interactive Prover for the Computational Post-Quantum Security of Protocols},
+  booktitle = {2022 {IEEE} Symposium on Security and Privacy ({SP})},
+  pages     = {125--141},
+  publisher = {IEEE},
+  year      = {2022},
+  doi       = {10.1109/SP46214.2022.9833800},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/401}
+}
+
+@article{caballero2021complex,
+  author  = {Jos{\'e} Manuel Rodr{\'i}guez Caballero and Dominique Unruh},
+  title   = {Complex Bounded Operators},
+  journal = {Archive of Formal Proofs},
+  month   = sep,
+  year    = {2021},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Complex_Bounded_Operators.html},
+  note    = {Formal proof development}
+}
+
+@article{unruh2024tensor,
+  author  = {Dominique Unruh},
+  title   = {The Tensor Product on {Hilbert} Spaces},
+  journal = {Archive of Formal Proofs},
+  month   = sep,
+  year    = {2024},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Hilbert_Space_Tensor_Product.html},
+  note    = {Formal proof development}
+}
+
+@article{unruh2021registers,
+  author  = {Dominique Unruh},
+  title   = {Quantum and Classical Registers},
+  journal = {Archive of Formal Proofs},
+  month   = oct,
+  year    = {2021},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Registers.html},
+  note    = {Formal proof development}
+}
+
+@article{unruh2025kraus,
+  author  = {Dominique Unruh},
+  title   = {Kraus Maps},
+  journal = {Archive of Formal Proofs},
+  month   = jun,
+  year    = {2025},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Kraus_Maps.html},
+  note    = {Formal proof development}
+}
+
+@article{liu2019qhl,
+  author  = {Junyi Liu and Bohua Zhan and Shuling Wang and Shenggang Ying and Tao Liu and Yangjia Li and Mingsheng Ying and Naijun Zhan},
+  title   = {Quantum {Hoare} Logic},
+  journal = {Archive of Formal Proofs},
+  month   = mar,
+  year    = {2019},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/QHLProver.html},
+  note    = {Formal proof development}
+}
+
+@article{bordg2020dirac,
+  author  = {Anthony Bordg and Hanna Lachnitt and Yijun He},
+  title   = {{Isabelle} Marries {Dirac}: a Library for Quantum Computation and Quantum Information},
+  journal = {Archive of Formal Proofs},
+  month   = nov,
+  year    = {2020},
+  issn    = {2150-914x},
+  url     = {https://isa-afp.org/entries/Isabelle_Marries_Dirac.html},
+  note    = {Formal proof development}
+}
+
+% ---------------------------------------------------------------------------
+% Cited by the L6 audit (sharing, Hint-MLWE, threshold Regev, estimates)
+% ---------------------------------------------------------------------------
+
+@misc{hwang2026threshold,
+  author       = {Yisol Hwang and Shuichi Katsumata and Seonhong Min and Guilhem Niot and Yongsoo Song},
+  title        = {Proving Threshold {Regev} {PKE} from Adaptive {Hint-MLWE}: Efficient, Non-interactive, and {CCA} Secure},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/1585},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/1585}
+}
+
+@inproceedings{kim2023hintmlwe,
+  author    = {Duhyeong Kim and Dongwon Lee and Jinyeong Seo and Yongsoo Song},
+  title     = {Toward Practical Lattice-Based Proof of Knowledge from {Hint-MLWE}},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2023, Part {V}},
+  editor    = {Helena Handschuh and Anna Lysyanskaya},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {549--580},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-38554-4_18},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/623}
+}
+
+@misc{arzaki2026sec,
+  author       = {Muhammad Arzaki and Muhammed F. Esgin and Amin Sakzad and Ron Steinfeld},
+  title        = {{SEC}: One-Share Everywhere-Short Secret Sharing from Lossless Expanders},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/2841},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/2841}
+}
+
+@misc{albrecht2026estimator,
+  author       = {Martin R. Albrecht and others},
+  title        = {lattice-estimator: An attempt at a new {LWE} estimator},
+  howpublished = {GitHub repository},
+  year         = {2026},
+  url          = {https://github.com/malb/lattice-estimator},
+  note         = {Accessed 2026-12-20}
+}
+
+@article{albrecht2015concrete,
+  author  = {Martin R. Albrecht and Rachel Player and Sam Scott},
+  title   = {On the Concrete Hardness of Learning with Errors},
+  journal = {Journal of Mathematical Cryptology},
+  volume  = {9},
+  number  = {3},
+  pages   = {169--203},
+  year    = {2015},
+  doi     = {10.1515/jmc-2015-0016}
+}
+
+% ---------------------------------------------------------------------------
+% Active honest-majority MPC, packed secret sharing, and dealer-free ML-KEM DKG
+% (lanes L9 and carbon-tmlkem)
+% ---------------------------------------------------------------------------
+
+@inproceedings{franklin1992communication,
+  author    = {Matthew Franklin and Moti Yung},
+  title     = {Communication Complexity of Secure Computation (Extended Abstract)},
+  booktitle = {Proceedings of the 24th Annual {ACM} Symposium on Theory of Computing ({STOC})},
+  pages     = {699--710},
+  publisher = {ACM},
+  year      = {1992},
+  doi       = {10.1145/129712.129780}
+}
+
+@article{guruswami1999improved,
+  author  = {Venkatesan Guruswami and Madhu Sudan},
+  title   = {Improved Decoding of {Reed-Solomon} and Algebraic-Geometry Codes},
+  journal = {{IEEE} Transactions on Information Theory},
+  volume  = {45},
+  number  = {6},
+  pages   = {1757--1767},
+  year    = {1999},
+  doi     = {10.1109/18.782097}
+}
+
+@inproceedings{chida2018fast,
+  author    = {Koji Chida and Daniel Genkin and Koki Hamada and Dai Ikarashi and Ryo Kikuchi and Yehuda Lindell and Ariel Nof},
+  title     = {Fast Large-Scale Honest-Majority {MPC} for Malicious Adversaries},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2018, Part {III}},
+  editor    = {Hovav Shacham and Alexandra Boldyreva},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {34--64},
+  publisher = {Springer},
+  year      = {2018},
+  doi       = {10.1007/978-3-319-96878-0_2},
+  note      = {Journal version: J. Cryptology 36, 2023, doi:10.1007/s00145-023-09453-7. Full version: Cryptology {ePrint} Archive, Paper 2018/570}
+}
+
+@inproceedings{goyal2019communication,
+  author    = {Vipul Goyal and Yanyi Liu and Yifan Song},
+  title     = {Communication-Efficient Unconditional {MPC} with Guaranteed Output Delivery},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2019, Part {II}},
+  editor    = {Alexandra Boldyreva and Daniele Micciancio},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {85--114},
+  publisher = {Springer},
+  year      = {2019},
+  doi       = {10.1007/978-3-030-26951-7_4},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2019/646}
+}
+
+@misc{goyal2020malicious,
+  author       = {Vipul Goyal and Yifan Song},
+  title        = {Malicious Security Comes Free in Honest-Majority {MPC}},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2020/134},
+  year         = {2020},
+  url          = {https://eprint.iacr.org/2020/134},
+  note         = {Merged with Paper 2020/189 into {CRYPTO} 2020, Part {II} (``Guaranteed Output Delivery Comes Free in Honest Majority {MPC}''), pp. 618--646, doi:10.1007/978-3-030-56880-1\_22}
+}
+
+@article{rotaru2022actively,
+  author  = {Dragos Rotaru and Nigel P. Smart and Titouan Tanguy and Frederik Vercauteren and Tim Wood},
+  title   = {Actively Secure Setup for {SPDZ}},
+  journal = {Journal of Cryptology},
+  volume  = {35},
+  number  = {1},
+  pages   = {5},
+  year    = {2022},
+  doi     = {10.1007/s00145-021-09416-w},
+  note    = {Correction: J. Cryptology, 2026, doi:10.1007/s00145-026-09574-9. Preprint (revised with Carsten Baum's fix): Cryptology {ePrint} Archive, Paper 2019/1300}
+}
+
+@inproceedings{goyal2022sharing,
+  author    = {Vipul Goyal and Antigoni Polychroniadou and Yifan Song},
+  title     = {Sharing Transformation and Dishonest Majority {MPC} with Packed Secret Sharing},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2022, Part {IV}},
+  editor    = {Yevgeniy Dodis and Thomas Shrimpton},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {3--32},
+  publisher = {Springer},
+  year      = {2022},
+  doi       = {10.1007/978-3-031-15985-5_1},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/831}
+}
+
+@inproceedings{escudero2022turbopack,
+  author    = {Daniel Escudero and Vipul Goyal and Antigoni Polychroniadou and Yifan Song},
+  title     = {{TurboPack}: Honest Majority {MPC} with Constant Online Communication},
+  booktitle = {Proceedings of the 2022 {ACM} {SIGSAC} Conference on Computer and Communications Security ({CCS})},
+  pages     = {951--964},
+  publisher = {ACM},
+  year      = {2022},
+  doi       = {10.1145/3548606.3560633},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2022/1316}
+}
+
+@inproceedings{escudero2023superpack,
+  author    = {Daniel Escudero and Vipul Goyal and Antigoni Polychroniadou and Yifan Song and Chenkai Weng},
+  title     = {{SuperPack}: Dishonest Majority {MPC} with Constant Online Communication},
+  booktitle = {Advances in Cryptology -- {EUROCRYPT} 2023, Part {II}},
+  editor    = {Carmit Hazay and Martijn Stam},
+  series    = {Lecture Notes in Computer Science},
+  pages     = {220--250},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-30617-4_8},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2023/307}
+}
+
+@misc{bootland2025threshold,
+  author       = {Carl Bootland and Kelong Cong and Daniel Demmler and Tore Kasper Frederiksen and Beno{\^i}t Libert and Jean-Baptiste Orfila and Dragos Rotaru and Nigel P. Smart and Titouan Tanguy and Samuel Tap and Michael Walter},
+  title        = {Threshold (Fully) Homomorphic Encryption},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2025/699},
+  year         = {2025},
+  url          = {https://eprint.iacr.org/2025/699},
+  note         = {Version 0.1, April 17, 2025}
+}
+
+@misc{baum2026more,
+  author       = {Carsten Baum and Ivan Damg{\aa}rd and Simon Ljungbeck},
+  title        = {More Efficient Secure Multiparty Computation from Suboptimal Corruption Threshold},
+  howpublished = {Cryptology {ePrint} Archive, Paper 2026/3231},
+  year         = {2026},
+  url          = {https://eprint.iacr.org/2026/3231}
+}
+
+@misc{buchman2018latest,
+  author       = {Ethan Buchman and Jae Kwon and Zarko Milosevic},
+  title        = {The latest gossip on {BFT} consensus},
+  howpublished = {arXiv preprint 1807.04938 (v3)},
+  year         = {2019},
+  url          = {https://arxiv.org/abs/1807.04938}
+}
+
+% ---------------------------------------------------------------------------
+% Threshold IBE proof, NTRU fatigue, and constant-time Gaussian convolution
+% (lane carbon-c1)
+% ---------------------------------------------------------------------------
+
+@inproceedings{katsumata2016partitioning,
+  author    = {Shuichi Katsumata and Shota Yamada},
+  title     = {Partitioning via Non-Linear Polynomial Functions: More Compact {IBEs} from Ideal Lattices and Bilinear Maps},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2016, Part {II}},
+  editor    = {Jung Hee Cheon and Tsuyoshi Takagi},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {10032},
+  pages     = {682--712},
+  publisher = {Springer},
+  year      = {2016},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2016/843}
+}
+
+@inproceedings{micciancio2017gaussian,
+  author    = {Daniele Micciancio and Michael Walter},
+  title     = {Gaussian Sampling over the Integers: Efficient, Generic, Constant-Time},
+  booktitle = {Advances in Cryptology -- {CRYPTO} 2017, Part {II}},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {10402},
+  pages     = {455--485},
+  publisher = {Springer},
+  year      = {2017},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2017/259}
+}
+
+@inproceedings{ducas2021ntru,
+  author    = {L{\'e}o Ducas and Wessel P. J. van Woerden},
+  title     = {{NTRU} Fatigue: How Stretched is Overstretched?},
+  booktitle = {Advances in Cryptology -- {ASIACRYPT} 2021, Part {IV}},
+  editor    = {Mehdi Tibouchi and Huaxiong Wang},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {13093},
+  pages     = {3--32},
+  publisher = {Springer},
+  year      = {2021},
+  note      = {Full version: Cryptology {ePrint} Archive, Paper 2021/999}
+}

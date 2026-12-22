@@ -1,0 +1,4 @@
+n=4 f=1: 2 squarings from 6 pairwise products (1.50 OLEs per squaring per party); sums equal squares and bits are bits: True; all 2x2 minors of M invertible: True
+n=7 f=2: 3 squarings from 21 pairwise products (2.00 OLEs per squaring per party); sums equal squares and bits are bits: True; all 3x3 minors of M invertible: True
+n=10 f=3: 4 squarings from 45 pairwise products (2.25 OLEs per squaring per party); sums equal squares and bits are bits: True; all 4x4 minors of M invertible: True
+n=13 f=4: 5 squarings from 78 pairwise products (2.40 OLEs per squaring per party); sums equal squares and bits are bits: True; all 5x5 minors of M invertible: True

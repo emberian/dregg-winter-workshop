@@ -1,0 +1,56 @@
+PASS honest PK :: abort=None keys_valid=[True, True, True, True] claims=['accept']
+PASS honest PF :: abort=None keys_valid=[True, True, True] claims=['accept']
+PASS honest PK-pad(l=3) :: abort=None keys_valid=[True, True, True] claims=['accept']
+PASS honest PF-pad(l=3) :: abort=None keys_valid=[True, True, True] claims=['accept']
+PASS corrupt dealer: off-polynomial x share to an honest party :: abort=king-complaint
+PASS additive attack on a degree-2D square opening (one corrupt share shifted) :: abort=squares
+PASS collector sends a wrong inverse root U :: abort=uc-product
+PASS collector sends a consistent wrong pair (U, C) with U*C = 1 :: abort=squares
+PASS collector flips root signs (harmless: it never knows the sign of x) :: abort=None valid=True
+PASS collector sends one party an off-polynomial U evaluation :: abort=king-complaint
+PASS   the same, bit checks alone :: abort=uc-degree
+PASS corrupt dealer's zero-mask has a nonzero slot (masks have no check of their own) :: abort=squares
+PASS additive attack inside the check's own multiplication (honest squares): aborts, never accepts :: abort=squares
+PASS MUTATION compression coin known before the extra product is fixed: a wrong square is hidden :: abort=None keys_valid=[False, True, True, True]
+PASS same compensation without knowing the coin :: abort=squares
+PASS MUTATION product sharing opened without re-randomising: one extra share reveals all bits of the row :: sign patterns consistent with the opened share: 1 of 16; it is the true one: True
+PASS corrupt dealer's re-randomising mask is off-polynomial at an honest party :: abort=fingerprint (before t-hat is visible)
+PASS MUTATION naive degree-2D square check is passed by a rushing adversary :: naive check with rushing corrupt posts: accepts; without them: rejects
+PASS same cheat against the degree-D inner-product check :: abort=squares
+PASS PK transpose: corrupt dealer's pair with R_out != L(R_in) :: abort=map
+PASS PK transpose: king returns a wrong image :: abort=map
+PASS PK transpose: king returns an off-polynomial evaluation to one party :: abort=out-degree
+PASS PK transpose: corrupt party shifts its masked share to the king :: abort=king-complaint
+PASS MUTATION PK transpose: kernel shift of the pair, challenge known before dealing :: abort=None keys_valid=[False, True, True, True]  (accepted key without a secret key)
+PASS PK transpose: same kernel shift, coin drawn after the outputs are fixed :: abort=map
+PASS PK transpose: wrong image plus corrupt posts chosen after seeing honest posts :: abort=map (degree <= 2f: honest posts fix the polynomial)
+PASS PF NTT step: corrupt dealer's pair with R_out != L(R_in) :: abort=map
+PASS PF NTT step: king returns a wrong image :: abort=map
+PASS PF NTT step: king returns an off-polynomial evaluation to one party :: abort=out-degree
+PASS PF NTT step: corrupt party shifts its masked share to the king :: abort=king-complaint
+PASS MUTATION PF NTT step: kernel shift of the pair, challenge known before dealing :: abort=None keys_valid=[False, False, False]  (accepted key without a secret key)
+PASS PF NTT step: same kernel shift, coin drawn after the outputs are fixed :: abort=map
+PASS PF NTT step: wrong image plus corrupt posts chosen after seeing honest posts :: abort=map (degree <= 2f: honest posts fix the polynomial)
+PASS PK-pad: nonzero value planted in a padding slot of a stored block (king) :: abort=map
+PASS PK-pad: nonzero padding planted through a dealt pair :: abort=map
+PASS PF-pad: nonzero value planted in a padding slot of a fibre block :: abort=map
+PASS MUTATION padding unbound: f corrupt witnesses frame an honest validator :: evidence against honest validator 25 verifies=True; the forged polynomial agrees with 21 of 31 votes (n-f=21)
+PASS padding bound to zero: the same evidence is rejected :: verifies=False
+PASS true evidence against a corrupt voter still verifies :: verifies=True
+PASS MUTATION PK: king shifts 12 coefficients of t-hat in the kernel of a challenge it already knows :: claims=['accept'] keys_valid=[False, True, True, True]
+PASS PK: same shift, claim coin drawn after the post; next king posts the same t-hat (no re-run) :: claims=['reject', 'accept'] keys_valid=[True, True, True, True]
+PASS PK: corrupt party commits to a wrong share and posts the matching fingerprint :: abort=fingerprint (before t-hat is visible)
+PASS PK: wrong commitment, true fingerprint: its opening is rejected, t-hat still opens :: authentic=30 of 31, party 0 excluded=True, keys_valid=True
+PASS PK: all f corrupt parties withhold their openings after the checks :: authentic=21, claims=['accept'], keys_valid=True
+PASS PK: all f corrupt parties open shares that differ from their commitments :: authentic=21, keys_valid=True
+PASS PK: corrupt parties post wrong claim-check values for an honest king :: claims=['accept'] identified=[0, 3]
+PASS MUTATION PF: king shifts 12 coefficients of t-hat in the kernel of a challenge it already knows :: claims=['accept'] keys_valid=[False, False, False]
+PASS PF: same shift, claim coin drawn after the post; next king posts the same t-hat (no re-run) :: claims=['reject', 'accept'] keys_valid=[True, True, True]
+PASS PF: corrupt party commits to a wrong share and posts the matching fingerprint :: abort=fingerprint (before t-hat is visible)
+PASS PF: wrong commitment, true fingerprint: its opening is rejected, t-hat still opens :: authentic=30 of 31, party 0 excluded=True, keys_valid=True
+PASS PF: all f corrupt parties withhold their openings after the checks :: authentic=21, claims=['accept'], keys_valid=True
+PASS PF: all f corrupt parties open shares that differ from their commitments :: authentic=21, keys_valid=True
+PASS PF: corrupt parties post wrong claim-check values for an honest king :: claims=['accept'] identified=[0, 3]
+
+53 of 53 as expected
+python3 -I tests.py  45.13s user 0.99s system 26% cpu 2:54.63 total

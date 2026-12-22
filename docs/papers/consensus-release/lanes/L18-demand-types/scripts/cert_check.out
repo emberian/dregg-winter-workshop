@@ -1,0 +1,10 @@
+positive dots, K=2: per-dot argmax choices generate exactly the owner's demand set at every grid price: True (400 random bid lists, prices 0..9)
+positive dots, K=3: per-dot argmax choices generate exactly the owner's demand set at every grid price: True (200 random bid lists, prices 0..6)
+BGKL Example 2 (one negative dot): prices in 0..8^2 where per-dot choices reach a bundle outside the demand set: 13
+   p=(0, 0): accepted but not demanded: [(0, 2), (2, 0)]; true demand set: [(1, 1)]
+   p=(1, 1): accepted but not demanded: [(0, 2), (2, 0)]; true demand set: [(1, 1)]
+   p=(2, 2): accepted but not demanded: [(0, 2), (2, 0)]; true demand set: [(1, 1)]
+   p=(3, 3): accepted but not demanded: [(0, 2), (2, 0)]; true demand set: [(1, 1)]
+   p=(4, 4): accepted but not demanded: [(-1, 1), (-1, 2), (0, 0), (0, 2), (1, -1), (1, 2), (2, -1), (2, 0), (2, 1)]; true demand set: [(0, 1), (1, 0), (1, 1)]
+   p=(4, 5): accepted but not demanded: [(0, 0), (2, 0)]; true demand set: [(1, 0)]
+   prices where some demanded bundle is NOT reachable per-dot: 0

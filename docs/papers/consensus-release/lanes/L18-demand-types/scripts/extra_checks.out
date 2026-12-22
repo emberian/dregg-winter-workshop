@@ -1,0 +1,5 @@
+hotel, supply (1,1): min of Lyapunov function over integer prices 0..80^2 = 60; minimisers: [(30, 20)]
+   at (30, 20): aggregate demand [(0, 1), (1, 0), (1, 2), (2, 1)]; supply in it: False
+   best integer welfare at supply (1,1) = 50; Lyapunov minimum = 60 (a gap means no equilibrium)
+K=2: 'no downward neighbour is a minimiser' identifies the least minimiser: 1400/1400 minimisers over 200 books
+K=3: 'no downward neighbour is a minimiser' identifies the least minimiser: 2414/2414 minimisers over 100 books

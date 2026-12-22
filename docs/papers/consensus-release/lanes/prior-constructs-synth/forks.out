@@ -1,0 +1,7 @@
+k forks | worst case (c_i chosen to cancel y0) | random c_i (mean of 2000) | b>=a variant worst
+   1    |    1.0 |    1.0 |    1.0
+   2    |    7.3 |    4.2 |    2.5
+   3    |   10.9 |    7.7 |    3.8
+   4    |   14.6 |   11.2 |    5.0
+   8    |   29.1 |   25.6 |   10.0
+  16    |   58.2 |   54.6 |   20.0

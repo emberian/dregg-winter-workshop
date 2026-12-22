@@ -1,0 +1,4 @@
+n=4 f=1: decided value = v2; honest validators that sent PRECOMMIT for the other value v: 2 (= 2f = 2); with the adversary's own f shares it holds 3 of 4 shares of the key for outcome X(v); largest threshold this breaks: 3
+n=16 f=5: decided value = v2; honest validators that sent PRECOMMIT for the other value v: 10 (= 2f = 10); with the adversary's own f shares it holds 15 of 16 shares of the key for outcome X(v); largest threshold this breaks: 15
+n=100 f=33: decided value = v2; honest validators that sent PRECOMMIT for the other value v: 66 (= 2f = 66); with the adversary's own f shares it holds 99 of 100 shares of the key for outcome X(v); largest threshold this breaks: 99
+n=1999 f=666: decided value = v2; honest validators that sent PRECOMMIT for the other value v: 1332 (= 2f = 1332); with the adversary's own f shares it holds 1998 of 1999 shares of the key for outcome X(v); largest threshold this breaks: 1998

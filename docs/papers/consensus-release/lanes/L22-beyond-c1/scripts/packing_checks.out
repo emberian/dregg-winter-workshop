@@ -1,0 +1,5 @@
+(A) inter-slot packing: S recovered from two honest releases of one pack: True
+(B) intra-slot packing: any t shares give p_a + c_a*s_a at the w slots, degree <= t-1: True
+    base degree 11, privacy threshold t-2w+1 = 9, release threshold t = 14, messages shrink by w = 3
+(C) +-1 extraction: all outputs have equal parity: True | (h_0 - h_1) mod 2 == s*(c_0 - c_1) mod 2: True
+    with entries in {-1,0,1}: parity patterns seen over 200 samples: 16 of 16

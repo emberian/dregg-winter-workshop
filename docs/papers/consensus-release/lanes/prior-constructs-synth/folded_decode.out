@@ -1,0 +1,16 @@
+pattern=garbage n=61 f=20 t=41 m=32 s=5 K=1035 privacy c=31 (unique RS 20, GS 27)
+system 1708x1712, free params in solution space: 0 (bound s-1=4)
+list (agreement, is_true_P, is_adversary_alt, same_secret_slots): [(41, True, False, True)]
+times: interpolate 68.2s, solve 1.3s, prune 0.0s
+pattern=frame n=61 f=20 t=41 m=32 s=5 K=1035 privacy c=31 (unique RS 20, GS 27)
+system 1708x1712, free params in solution space: 1 (bound s-1=4)
+list (agreement, is_true_P, is_adversary_alt, same_secret_slots): [(41, True, False, True), (41, False, True, True)]
+times: interpolate 73.6s, solve 1.1s, prune 0.2s
+pattern=frame_other_secret n=61 f=20 t=41 m=32 s=5 K=1035 privacy c=31 (unique RS 20, GS 27)
+system 1708x1712, free params in solution space: 1 (bound s-1=4)
+list (agreement, is_true_P, is_adversary_alt, same_secret_slots): [(41, True, False, True), (41, False, True, False)]
+times: interpolate 68.9s, solve 1.2s, prune 0.1s
+pattern=half n=61 f=20 t=41 m=32 s=5 K=1035 privacy c=31 (unique RS 20, GS 27)
+system 1708x1712, free params in solution space: 1 (bound s-1=4)
+list (agreement, is_true_P, is_adversary_alt, same_secret_slots): [(41, True, False, True)]
+times: interpolate 68.4s, solve 1.1s, prune 0.0s

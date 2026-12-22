@@ -1,0 +1,14 @@
+(1) projection test: worst-case vector has ||Rx||^2 = Bin(rows,1/2) * const; tail factor = sqrt((rows/2)/k)
+  rows=64: 2^-128: k=0, factor=inf; 2^-64: k=0, factor=inf; 2^-40: k=5, factor=2.53
+  rows=128: 2^-128: k=0, factor=inf; 2^-64: k=15, factor=2.07; 2^-40: k=24, factor=1.63
+  rows=256: 2^-128: k=29, factor=2.1; 2^-64: k=56, factor=1.51; 2^-40: k=72, factor=1.33
+  rows=384: 2^-128: k=68, factor=1.68; 2^-64: k=104, factor=1.36; 2^-40: k=123, factor=1.25
+(2) tau for decryption-failure target:  {128: 13.37, 64: 9.49, 40: 7.54} (TSKE uses 13.78 for 2^-128)
+(3) slack with a chain coin (one attempt, 2^-40): 4.36 instead of 6.87
+(4) required key-norm capacity / what the current q gives, by n (all validators deal):
+    n     f | aligned,2^-128,FS (today) | relaxed delta 2^-40 | + chain-coin slack | + beacon signs      | q needed (bits) today -> all three
+    100   33 |     10641 (q 2^19.3) | q 2^18.4 | q 2^17.8 | norm     6889, q 2^17.8 | 19.3 -> 17.8
+    200   66 |     21064 (q 2^20.2) | q 2^19.4 | q 2^18.7 | norm    13560, q 2^18.7 | 20.2 -> 18.7
+    400  133 |     42131 (q 2^21.2) | q 2^20.4 | q 2^19.7 | norm    20190, q 2^19.3 | 21.2 -> 19.3
+   1000  333 |    104803 (q 2^22.6) | q 2^21.7 | q 2^21.0 | norm    31947, q 2^20.0 | 22.6 -> 20.0
+   2000  666 |    208921 (q 2^23.6) | q 2^22.7 | q 2^22.0 | norm    45179, q 2^20.5 | 23.6 -> 20.5

@@ -1,0 +1,5 @@
+mlkem768-max: opened=1024 unknowns=1536 eqs=262144 noise_std=133.0 secret_std=1.00 lsq_err_std=0.26 r_coeffs_exact=731/768
+mlkem768-max: opened=1333 unknowns=1536 eqs=341248 noise_std=133.0 secret_std=1.00 lsq_err_std=0.22 r_coeffs_exact=754/768
+mmcipher128: opened=1024 unknowns=2048 eqs=262144 noise_std=146993.9 secret_std=6.34 lsq_err_std=352.66 r_coeffs_exact=2/1024
+mmcipher128: opened=1333 unknowns=2048 eqs=341248 noise_std=146993.9 secret_std=6.34 lsq_err_std=308.78 r_coeffs_exact=2/1024
+mmcipher128: opened=2000 unknowns=2048 eqs=512000 noise_std=146993.9 secret_std=6.34 lsq_err_std=256.00 r_coeffs_exact=3/1024

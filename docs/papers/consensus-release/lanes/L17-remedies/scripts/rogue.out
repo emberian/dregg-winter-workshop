@@ -1,0 +1,7 @@
+rogue keys=4 coeff_bound=20000 eqs=1024 unknowns=1024 wrapped_eqs=1 r_coeffs_exact=72/1024 err_std=5.0399
+rogue keys=8 coeff_bound=20000 eqs=2048 unknowns=1024 wrapped_eqs=3 r_coeffs_exact=200/1024 err_std=1.7399
+rogue keys=16 coeff_bound=20000 eqs=4096 unknowns=1024 wrapped_eqs=5 r_coeffs_exact=388/1024 err_std=0.9608
+rogue keys=8 coeff_bound=2000 eqs=2048 unknowns=1024 wrapped_eqs=0 r_coeffs_exact=99/1024 err_std=3.9854
+rogue keys=32 coeff_bound=10000 eqs=8192 unknowns=1024 wrapped_eqs=0 r_coeffs_exact=931/1024 err_std=0.2987
+rogue keys=64 coeff_bound=10000 eqs=16384 unknowns=1024 wrapped_eqs=0 r_coeffs_exact=1011/1024 err_std=0.2054
+rogue keys=128 coeff_bound=10000 eqs=32768 unknowns=1024 wrapped_eqs=0 r_coeffs_exact=1023/1024 err_std=0.1469

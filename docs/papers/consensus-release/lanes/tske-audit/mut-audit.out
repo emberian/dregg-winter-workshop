@@ -1,0 +1,8 @@
+M1 release digest omits the block: KILLED by tests_audit::audit_relabelled_honest_release_is_not_evidence | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.20s
+M2 release digest omits the slot: KILLED by tests_audit::audit_relabelled_honest_release_is_not_evidence | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.20s
+M5 cert counts repeated votes of one seat: KILLED by tests_audit::audit_cert_of_repeated_votes_is_rejected | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.18s
+M6 vote digest omits the round: KILLED by tests_audit::audit_votes_bind_the_round_and_early_needs_a_certificate | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.24s
+M11 LosingRelease accepts a block without a certificate: SURVIVED | test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.25s
+M12 EarlyRelease accepts a block without a certificate: KILLED by tests_audit::audit_votes_bind_the_round_and_early_needs_a_certificate | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.40s
+M14 Setup skips the inflation check: KILLED by tests_audit::audit_setup_admits_committees_below_any_privacy_floor | test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.22s
+done

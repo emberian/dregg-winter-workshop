@@ -1,0 +1,3 @@
+  n=151 f=50 D=100 pattern=full: 50 wrong shares, error rank r=50, naive interpolation valid: False, LLL 19.7s, lattice dim 241, KeyValid: True, recovered s == s: True, total 19.8s
+  n=199 f=66 D=132 pattern=full: 66 wrong shares, error rank r=66, naive interpolation valid: False, LLL 40.4s, lattice dim 305, KeyValid: True, recovered s == s: True, total 40.5s
+  n=250 pattern=full: rank r=83, lattice dim 373: LLL did NOT expose the key (min row norm^2 11082241)

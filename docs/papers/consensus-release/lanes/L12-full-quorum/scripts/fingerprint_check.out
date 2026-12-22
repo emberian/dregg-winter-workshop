@@ -1,0 +1,6 @@
+n=16 f=5 D=10, share dimension 24, fingerprint field GF(3329^4)
+case 1: consistent: True | all honest releases verify: True
+case 2: one wrong fingerprint -> consistent: False
+case 3: wrong share committed, true fingerprint posted -> consistent: True | release of the committed (wrong) share verifies: False | release of the true share verifies: False
+        a share changed after the challenge verifies: False
+case 4: all n consistent: False | honest (2f+1) subset consistent: True | f+1 honest + f corrupt subset consistent: True -> needs the dealers' anchors to attribute

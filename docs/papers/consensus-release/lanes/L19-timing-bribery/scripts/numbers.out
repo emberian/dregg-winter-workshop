@@ -1,0 +1,10 @@
+Aptos mainnet threshold configs (fetched 2026-12-21):
+  0x1::chunky_dkg_config::ChunkyDKGConfig (0x1::chunky_dkg_config::ConfigV1): secrecy 0.5000, reconstruction 0.6667
+  0x1::randomness_config::RandomnessConfig (0x1::randomness_config::ConfigV1): secrecy 0.5000, reconstruction 0.6600
+2026/1826 statistical term against our share spaces:
+  need log2 C(n,t-1) + 128 <= log2|space|
+  n=  100 t=   67 log2C=   88.9; A: ok; threshold ML-KEM: ok
+  n=  139 t=   93 log2C=  124.5; A: ok; threshold ML-KEM: ok
+  n=  200 t=  133 log2C=  180.9; A: proof bound vacuous; threshold ML-KEM: ok
+  n= 1000 t=  667 log2C=  913.7; A: proof bound vacuous; threshold ML-KEM: ok
+  n= 2000 t= 1333 log2C= 1832.2; A: proof bound vacuous; threshold ML-KEM: ok

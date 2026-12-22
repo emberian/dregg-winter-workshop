@@ -1,0 +1,15 @@
+attested variant: bytes on chain B
+  n=  16 t=  11  escrow(list)=  1024B claim(list)=   354B | escrow(roots)=64B claim(paths)=  1760B
+  n= 100 t=  67  escrow(list)=  6400B claim(list)=  2157B | escrow(roots)=64B claim(paths)= 17152B
+  n= 400 t= 267  escrow(list)= 25600B claim(list)=  8594B | escrow(roots)=64B claim(paths)= 85440B
+sealed variant: off-chain ciphertext, ML-KEM-768 ct=1088B + 32B wrapped share per validator + 48B AEAD
+  n=  16  one sealing =   17968 B
+  n= 100  one sealing =  112048 B
+  n= 400  one sealing =  448048 B
+cut-and-choose over N sealings, open N/2, claim with any unopened preimage: cheat prob = 1/C(N,N/2)
+  N=  16  log2(cheat) = -13.7   data at n=100: 1.8 MB
+  N=  32  log2(cheat) = -29.2   data at n=100: 3.6 MB
+  N=  44  log2(cheat) = -40.9   data at n=100: 4.9 MB
+  N=  64  log2(cheat) = -60.7   data at n=100: 7.2 MB
+  N= 128  log2(cheat) = -124.2   data at n=100: 14.3 MB
+  N= 132  log2(cheat) = -128.1   data at n=100: 14.8 MB

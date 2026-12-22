@@ -1,0 +1,95 @@
+diff -ru -x a ~/dev/pqtr/crates/pqtr-mpc/src/active.rs pqtr/crates/pqtr-mpc/src/active.rs
+--- ~/dev/pqtr/crates/pqtr-mpc/src/active.rs	2026-12-21 14:57:50
++++ pqtr/crates/pqtr-mpc/src/active.rs	2026-12-21 15:25:06
+@@ -172,6 +172,12 @@
+     },
+     /// Collector equivocates on `ek[key_idx]`, sending altered `ek` to odd-indexed validators.
+     KingEquivocateEk { king: usize, key_idx: usize },
++    /// AUDIT MUTATION: transpose-pair dealer deals R_out != T(R_in) (+delta on tile 0 output row 0).
++    AuditBadTransposePair { dealer: usize, delta: F },
++    /// AUDIT MUTATION: transpose dealer gives honest `party` an off-polynomial R_out share.
++    AuditOffPolyTransposeShare { dealer: usize, party: usize },
++    /// AUDIT MUTATION: single-key pair dealer gives honest `party` an off-polynomial image share.
++    AuditOffPolyImageShare { dealer: usize, party: usize },
+ }
+ 
+ #[derive(Clone, Default, Debug)]
+@@ -1014,6 +1020,13 @@
+                 *v = *v + x;
+             }
+         }
++        for fault in &opts.faults {
++            if let ByzantineFault::AuditOffPolyImageShare { party, .. } = *fault {
++                for row in post[..self.outputs() * n].chunks_exact_mut(n) {
++                    row[party] = row[party] + F(1);
++                }
++            }
++        }
+         let mut bad_pair_dealer = None;
+         for fault in &opts.faults {
+             if let ByzantineFault::MismatchedTransformPair { dealer, delta } = *fault
+@@ -2099,6 +2112,18 @@
+             chunk_start += k_tiles;
+         }
+ 
++        for fault in &opts.faults {
++            if let ByzantineFault::AuditBadTransposePair { delta, .. } = *fault {
++                for x in &mut r_out[..n] {
++                    *x = *x + delta;
++                }
++            }
++            if let ByzantineFault::AuditOffPolyTransposeShare { party, .. } = *fault {
++                for row in r_out.chunks_exact_mut(n) {
++                    row[party] = row[party] + F(1);
++                }
++            }
++        }
+         // Open `W = padded_inter - r_in` (`padded_in_rows` rows) to rotating kings;
+         // king returns 1 evaluation `[T(W)]_{w-1}(α_i)` per output row!
+         let mut diff_in = zeros(padded_in_rows * n);
+@@ -2280,6 +2305,9 @@
+         | ByzantineFault::KingCorruptTransform { king, .. }
+         | ByzantineFault::KingCorruptEk { king, .. }
+         | ByzantineFault::KingEquivocateEk { king, .. } => king,
++        ByzantineFault::AuditBadTransposePair { dealer, .. }
++        | ByzantineFault::AuditOffPolyTransposeShare { dealer, .. }
++        | ByzantineFault::AuditOffPolyImageShare { dealer, .. } => dealer,
+     };
+     slashed.contains(&owner)
+ }
+diff -ru -x a ~/dev/pqtr/crates/pqtr-mpc/src/lib.rs pqtr/crates/pqtr-mpc/src/lib.rs
+--- ~/dev/pqtr/crates/pqtr-mpc/src/lib.rs	2026-12-21 15:09:57
++++ pqtr/crates/pqtr-mpc/src/lib.rs	2026-12-21 15:21:33
+@@ -113,3 +113,5 @@
+ 
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++mod audit_tests;
+diff -ru -x a ~/dev/pqtr/crates/pqtr-mpc/src/pool.rs pqtr/crates/pqtr-mpc/src/pool.rs
+--- ~/dev/pqtr/crates/pqtr-mpc/src/pool.rs	2026-12-21 14:56:04
++++ pqtr/crates/pqtr-mpc/src/pool.rs	2026-12-21 15:21:33
+@@ -67,6 +67,9 @@
+     MismatchedCrossMaskDeal { new_party: usize, delta: F },
+     /// Old-committee validator submits corrupted masked share `+ delta` during `W = X + M` opening.
+     CorruptOldShare { old_party: usize, delta: F },
++    /// AUDIT MUTATION: a corrupt S_2 dealer gives old validator `old_party` an off-polynomial
++    /// share of the cross mask M on S_1 (m_s1 degree is never checked).
++    AuditBadS1MaskShare { old_party: usize, delta: F },
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -501,6 +504,13 @@
+             }
+         }
+ 
++        for fault in faults {
++            if let ReshareFault::AuditBadS1MaskShare { old_party, delta } = *fault {
++                for r in 0..k_keys * rows1_per_key {
++                    m_s1[r * p1.n + old_party] = m_s1[r * p1.n + old_party] + delta;
++                }
++            }
++        }
+         // 2. Active dual-committee `GF(3329^11)` verification of `(m_s1, m_s2)`:
+         //    verifies `m_s2` has degree `<= d_2`, `m_s1` has degree `<= d_1`, AND both encode
+         //    the exact same 800-scalar mask vector per key!

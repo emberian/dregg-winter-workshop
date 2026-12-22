@@ -1,0 +1,59 @@
+== 1. policy ciphertext bytes (payload and header excluded)
+leaves  n    A(per-leaf KEM)   A+mKEM(shared u)   B(one key per leaf)
+     1   16         18,176              3,776              1,136
+     1  100        113,600             18,560              1,136
+     1  400        454,400             71,360              1,136
+     2   16         36,352              6,592              2,272
+     2  100        227,200             36,160              2,272
+     2  400        908,800            141,760              2,272
+     4   16         72,704             12,224              4,544
+     4  100        454,400             71,360              4,544
+     4  400      1,817,600            282,560              4,544
+     8   16        145,408             23,488              9,088
+     8  100        908,800            141,760              9,088
+     8  400      3,635,200            564,160              9,088
+    30   16        545,280             85,440             34,080
+    30  100      3,408,000            528,960             34,080
+    30  400     13,632,000          2,112,960             34,080
+
+== 2. dyadic cover of an interval inside [0, 2^k)
+k= 8  N=     256  worst cover=14  bound 2(k-1)=14  releases per event (path)=9
+k=12  N=    4096  worst cover=22  bound 2(k-1)=22  releases per event (path)=13
+k=16  N=   65536  worst cover=30  bound 2(k-1)=30  releases per event (path)=17
+k=20  N= 1048576  worst cover=38  bound 2(k-1)=38  releases per event (path)=21
+
+== 3. sender-sampled roster of m out of n operators, c corrupt in the full set
+ n   c   m   t'   P[secrecy lost]=P[corrupt>=t']   P[stall]=P[honest<t']
+ 100  33  20  10   6.37e-02   2.09e-02   ct bytes=22,720
+ 100  33  40  20   3.20e-03   7.81e-04   ct bytes=45,440
+ 100  20  20  10   6.48e-04   8.00e-05   ct bytes=22,720
+ 100  20  40  20   2.57e-10   0.00e+00   ct bytes=45,440
+ 100  10  20  10   1.07e-08   0.00e+00   ct bytes=22,720
+ 100  10  40  11   0.00e+00   0.00e+00   ct bytes=45,440
+ 400 133  20  10   8.50e-02   3.33e-02   ct bytes=22,720
+ 400 133  40  20   1.57e-02   6.41e-03   ct bytes=45,440
+ 400  80  20  10   1.98e-03   3.87e-04   ct bytes=22,720
+ 400  80  40  20   6.26e-06   1.16e-06   ct bytes=45,440
+
+== 4. wide calendar under A (per operator)
+lanes=16 outcomes=4 rounds/day=7200: slots/day=460,800  keygen CPU=0.2 min  pk bytes if stored=0.5 GB  leaf hashes=15 MB  depth=19
+lanes=1000 outcomes=4 rounds/day=7200: slots/day=28,800,000  keygen CPU=14.4 min  pk bytes if stored=34.1 GB  leaf hashes=922 MB  depth=25
+lanes=1000 outcomes=4 rounds/day=216000: slots/day=864,000,000  keygen CPU=432.0 min  pk bytes if stored=1023.0 GB  leaf hashes=27648 MB  depth=30
+release bytes in one vote, A: lanes resolved x 64: [(1, 64), (16, 1024), (100, 6400), (1000, 64000)]
+
+== 5. branch-sealed disclosure, k branches, n operators (A, A+mKEM, B)
+k=2: A=227,200  A+mKEM=36,160  B=2,272
+k=4: A=454,400  A+mKEM=71,360  B=4,544
+k=8: A=908,800  A+mKEM=141,760  B=9,088
+
+== 6. mask-sum release over A: order bytes, T buckets of w bits, n operators
+T=   64 n= 16: plain=22,016  mKEM=7,616  mKEM+pack12=3,904
+T=   64 n=100: plain=136,256  mKEM=41,216  mKEM+pack12=18,016
+T=  256 n= 16: plain=35,072  mKEM=20,672  mKEM+pack12=5,696
+T=  256 n=100: plain=213,824  mKEM=118,784  mKEM+pack12=25,184
+T= 1024 n= 16: plain=87,296  mKEM=72,896  mKEM+pack12=12,864
+T= 1024 n=100: plain=524,096  mKEM=429,056  mKEM+pack12=53,856
+aggregate share released per operator per batch (bytes): [(64, 256), (256, 1024), (1024, 4096)]
+
+== 7. Tulva sets that cover a 67-of-100 quorum (min(t, K-t) = 33 needs window w >= 33)
+only K=128, w=64 rows (S.4 / L.4) qualify among Table 1; K=128, w=16 and K=512, w=16 do not

@@ -1,0 +1,10 @@
+M1 release digest omits the block: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 35.05s
+M2 release digest omits the slot: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 18.99s
+M5 cert counts repeated votes of one seat: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 21.46s
+M6 vote digest omits the round: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 17.85s
+M11 LosingRelease accepts a block without a certificate: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 22.07s
+M12 EarlyRelease accepts a block without a certificate: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 16.38s
+M13 combine skips the key norm check: SURVIVED | test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 4.69s
+M14 Setup skips the inflation check: SURVIVED | test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.18s
+M18 rebuild interpolates openings without the degree test: KILLED by tests_release::wrong_or_missing_release_fingerprints_are_rebuilt | test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 6.47s
+done

@@ -167,6 +167,7 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/spl_token_transfer_checked_lanes.forms
 /solana-lift/artifacts/spl_token_transfer_lattice.wprg
 /solana-lift/artifacts/spl_token_transfer.wprg
+/solana-lift/artifacts/solana_partial_token_conservation.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
 /solana-lift/artifacts/spl_token_transfer_checked.chain
 /solana-lift/artifacts/spl_token_checked_path.slbc
@@ -1040,6 +1041,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_hash.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_fold_join.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_fold_light.script
+/panzk/crates/panzk-zkvm/descriptors/solana_fold_step_idle.vec
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.shape
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/solana_bank_step.vec
@@ -1052,3 +1054,11 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/solana_lattice_term_131170.vec
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.ports
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.slbc
+
+# consensus-release: keep reports, theories and scripts; not the lane briefs, the
+# private-conversation recoveries, the transcript audit, caches or archives.
+docs/papers/consensus-release/briefs/
+docs/papers/consensus-release/lanes/early-context/
+docs/papers/consensus-release/lanes/transcript-audit/
+docs/papers/consensus-release/**/__pycache__/
+docs/papers/consensus-release/**/*.tar.gz

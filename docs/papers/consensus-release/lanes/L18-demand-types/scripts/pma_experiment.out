@@ -1,0 +1,40 @@
+BGKL Example 2 (Bob, with a negative bid): bid-list indirect utility == conjugate of stated valuation on 0..8^2: True
+  demand set at (4,4): [(0, 1), (1, 0), (1, 1)]  (paper: (1,0),(0,1),(1,1))
+
+K=2 goods, prices 0..10 per good, 3 bidders (+auctioneer), 300 random instances, seed 18
+  argmin_equals_eq: 300/300
+  ascent_reaches_pmin: 300/300
+  ascent_steps_equals_linf: 300/300
+  dots_match_valuation: 300/300
+  has_eq: 300/300
+  lattice_min_max_in_argmin: 300/300
+  local_min_iff_global_min: 300/300
+  welfare_equals_gmin: 300/300
+  grid points (T+1)^K = 121; certificate check = 7 evaluations of g
+  equilibrium prices per instance on the integer grid: min 1, median 5, max 60
+  ascent steps: mean 5.45, max 9; g-evaluations by ascent: mean 19.3, max 30
+  agents with a tie at p_min: mean 2.21; instances with >=1 tie: 300/300
+  independent tie-breaking at p_min clears the market in a fraction of choice profiles: mean 0.179, min 0.005
+  instances with some integer equilibrium price at which every agent's demand is unique: 82/300
+
+K=3 goods, prices 0..7 per good, 3 bidders (+auctioneer), 150 random instances, seed 18
+  argmin_equals_eq: 150/150
+  ascent_reaches_pmin: 150/150
+  ascent_steps_equals_linf: 150/150
+  dots_match_valuation: 150/150
+  has_eq: 150/150
+  lattice_min_max_in_argmin: 150/150
+  local_min_iff_global_min: 150/150
+  welfare_equals_gmin: 150/150
+  grid points (T+1)^K = 512; certificate check = 15 evaluations of g
+  equilibrium prices per instance on the integer grid: min 1, median 18, max 164
+  ascent steps: mean 3.91, max 6; g-evaluations by ascent: mean 34.3, max 49
+  agents with a tie at p_min: mean 2.42; instances with >=1 tie: 150/150
+  independent tie-breaking at p_min clears the market in a fraction of choice profiles: mean 0.098, min 0.004
+  instances with some integer equilibrium price at which every agent's demand is unique: 35/150
+
+What a full-grid release of the aggregate indirect utility reveals
+  K=1: (K+1)-th mixed difference of one dot at 0 gives {(-1,): 1}; response to 6 dots is the sum of shifted kernels: True; dots recovered exactly: True
+  K=2: (K+1)-th mixed difference of one dot at 0 gives {(-1, -1): 1}; response to 6 dots is the sum of shifted kernels: True; dots recovered exactly: True
+  K=3: (K+1)-th mixed difference of one dot at 0 gives {(-1, -1, -1): 1}; response to 6 dots is the sum of shifted kernels: True; dots recovered exactly: True
+  K=4: (K+1)-th mixed difference of one dot at 0 gives {(-1, -1, -1, -1): 1}; response to 5 dots is the sum of shifted kernels: True; dots recovered exactly: True

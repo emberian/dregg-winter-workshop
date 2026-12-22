@@ -1,0 +1,73 @@
+session Consensus_Release_Base in base = Game_Based_Crypto +
+  sessions
+    Threshold_MLKEM_Release
+    Polynomial_Interpolation
+  theories
+    Base
+
+session Consensus_Release_A = Consensus_Release_Base +
+  options [timeout = 1800]
+  theories
+    Primitives
+    Formula_Sharing
+    Construction_A
+    Evidence
+    Secrecy
+    Secrecy_ROM
+    Scheme
+    GGM
+    Secrecy_GGM
+    Linear_Release
+    Framing_GGM
+    Modes
+    Instances
+
+session Threshold_MLKEM_Release in threshold_mlkem = Game_Based_Crypto +
+  options [timeout = 900]
+  theories
+    Sqrt_Bits
+    Sqrt_Bits_3329
+    Exec_Stop
+    Threshold_Release
+    Shamir
+    GF3329
+    MLKEM_Keygen
+    KEM_Steps
+    Checks
+    Random_Function
+    ROM_Release
+
+session Consensus_Coupling in coupling = Threshold_MLKEM_Release +
+  options [timeout = 900]
+  theories
+    Consensus_Coupling
+    Tendermint_Model
+    Coupled_Release
+    Dispute
+    Coupling_Audit
+    Coupled_ROM
+
+session MPC_Adaptive in mpc_adaptive = Threshold_MLKEM_Release +
+  options [timeout = 900]
+  theories
+    Adaptive_Core
+    Adaptive_Sim
+    Share_Through
+    Core_Protocol
+    Replay_Read
+
+session C1_Release in c1 = Consensus_Release_Base +
+  options [timeout = 1800]
+  sessions
+    Consensus_Coupling
+  theories
+    C1_Algebra
+    C1_Quorum
+    C1_Pool
+
+session TSKE_Release in tske = Consensus_Coupling +
+  options [timeout = 900]
+  theories
+    TSKE_DKG
+    TSKE_Verify
+    TSKE_Release

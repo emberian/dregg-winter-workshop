@@ -1,0 +1,86 @@
+=== 1. release decoding at D = 2f, f wrong shares (n = 3f+1)
+n=   16 f=   5 D=2f=   10: honest shares 11 = D+1+0; unique radius    2; Guruswami-Sudan radius    3 (0.60 f); need f=5.  Largest degree where GS corrects f errors: D=7 (1.40 f)
+n=  100 f=  33 D=2f=   66: honest shares 67 = D+1+0; unique radius   16; Guruswami-Sudan radius   18 (0.55 f); need f=33.  Largest degree where GS corrects f errors: D=44 (1.33 f)
+n=  400 f= 133 D=2f=  266: honest shares 267 = D+1+0; unique radius   66; Guruswami-Sudan radius   73 (0.55 f); need f=133.  Largest degree where GS corrects f errors: D=178 (1.34 f)
+n= 1000 f= 333 D=2f=  666: honest shares 667 = D+1+0; unique radius  166; Guruswami-Sudan radius  183 (0.55 f); need f=333.  Largest degree where GS corrects f errors: D=444 (1.33 f)
+n= 2000 f= 666 D=2f= 1332: honest shares 1334 = D+1+1; unique radius  333; Guruswami-Sudan radius  367 (0.55 f); need f=666.  Largest degree where GS corrects f errors: D=889 (1.33 f)
+
+=== 2. hint decoder: LWE dimension r <= f (rank of the error matrix); block size needed (estimate)
+rank r=   1 (worst case at n=    4): BKZ block size ~   2 with 10 samples LLL
+rank r=   5 (worst case at n=   16): BKZ block size ~   2 with 10 samples LLL
+rank r=  16 (worst case at n=   49): BKZ block size ~   2 with 10 samples LLL
+rank r=  33 (worst case at n=  100): BKZ block size ~   2 with 16 samples LLL
+rank r=  50 (worst case at n=  151): BKZ block size ~   2 with 25 samples LLL
+rank r=  66 (worst case at n=  199): BKZ block size ~   2 with 33 samples LLL
+rank r=  83 (worst case at n=  250): BKZ block size ~   2 with 71 samples LLL
+rank r= 100 (worst case at n=  301): BKZ block size ~  14 with 110 samples 
+rank r= 133 (worst case at n=  400): BKZ block size ~  26 with 146 samples 
+rank r= 166 (worst case at n=  499): BKZ block size ~  80 with 143 samples   quantum Core-SVP 0.265*beta = 21 bits
+rank r= 200 (worst case at n=  601): BKZ block size ~ 105 with 225 samples   quantum Core-SVP 0.265*beta = 28 bits
+rank r= 333 (worst case at n= 1000): BKZ block size ~ 220 with 330 samples   quantum Core-SVP 0.265*beta = 58 bits
+rank r= 666 (worst case at n= 1999): BKZ block size ~ 530 with 582 samples   quantum Core-SVP 0.265*beta = 140 bits
+
+=== 3. packing at release degree D = 2f (release must be live with 2f+1 honest shares)
+n=  100 ell=   1: learn-nothing <=    66; partial leak from    67; full key at 67; safety breaks at 34; honest majority bound 51; release share  1200.0 B
+n=  100 ell=   4: learn-nothing <=    63; partial leak from    64; full key at 67; safety breaks at 34; honest majority bound 51; release share   300.0 B
+n=  100 ell=  12: learn-nothing <=    55; partial leak from    56; full key at 67; safety breaks at 34; honest majority bound 51; release share   100.5 B
+n=  100 ell=  17: learn-nothing <=    50; partial leak from    51; full key at 67; safety breaks at 34; honest majority bound 51; release share    72.0 B
+n= 2000 ell=   1: learn-nothing <=  1332; partial leak from  1333; full key at 1333; safety breaks at 667; honest majority bound 1001; release share  1200.0 B
+n= 2000 ell= 100: learn-nothing <=  1233; partial leak from  1234; full key at 1333; safety breaks at 667; honest majority bound 1001; release share    13.5 B
+n= 2000 ell= 223: learn-nothing <=  1110; partial leak from  1111; full key at 1333; safety breaks at 667; honest majority bound 1001; release share     7.5 B
+n= 2000 ell= 333: learn-nothing <=  1000; partial leak from  1001; full key at 1333; safety breaks at 667; honest majority bound 1001; release share     6.0 B
+
+=== 4. release-side cost per validator per key (bytes); 'recv' = what each validator receives when all n release
+fingerprint field: GF(3329^11) = 128.7 bits = 16.5 B; GF(3329^4) = 46.8 bits = 6.0 B
+
+ n=100 f=33 (unpacked share 1200 B)
+  baseline, unverified shares:        gen +0 B          release    1200 B sent,    120.0 kB recv
+  route D (decode with hints):        gen +0 B          release    1200 B sent,    120.0 kB recv; lattice rank <= 33
+  route F (128-bit psi, 32 B hashes, Merkle root per epoch), ell=  1: gen + 115.5 B sent,    1.65 kB recv; release  1264.0 B sent,    126.4 kB recv (unverified:    120.0 kB)
+  route F (128-bit psi, 32 B hashes, Merkle root per epoch), ell= 12: gen + 115.5 B sent,    1.65 kB recv; release   164.5 B sent,     16.4 kB recv (unverified:     10.1 kB)
+  route F (46-bit psi, 16 B leaves posted per key), ell=  1: gen +  58.0 B sent,    2.20 kB recv; release  1200.0 B sent,    120.0 kB recv (unverified:    120.0 kB)
+  route F (46-bit psi, 16 B leaves posted per key), ell= 12: gen +  58.0 B sent,    2.20 kB recv; release   100.5 B sent,     10.1 kB recv (unverified:     10.1 kB)
+  route M (pairwise MAC tags, 46-bit):   gen: n-1 VOLE tags per share       release    1800 B sent,     0.18 MB recv
+  route M (pairwise MAC tags, 128-bit):   gen: n-1 VOLE tags per share       release    2850 B sent,     0.28 MB recv
+  hash commitments computed in MPC:   9 Keccak-f per share = 345,600 AND gates per share, 34,560,000 per key = 5,400 x the 6,400 squarings of key generation
+  lattice commitment + opening proof: >= 14 kB per proof [LNP22 sec 1.1], one per share: >=   1.40 MB recv per key
+  PQ PVSS (2026/813) as dealing layer: 4.33 kB per receiver per dealing; one dealing =   0.43 MB; f+1 = 34 dealers per shared value ->      14.7 MB per shared field element
+
+ n=2000 f=666 (unpacked share 1200 B)
+  baseline, unverified shares:        gen +0 B          release    1200 B sent,   2400.0 kB recv
+  route D (decode with hints):        gen +0 B          release    1200 B sent,   2400.0 kB recv; lattice rank <= 666
+  route F (128-bit psi, 32 B hashes, Merkle root per epoch), ell=  1: gen + 115.5 B sent,   33.00 kB recv; release  1264.0 B sent,   2528.0 kB recv (unverified:   2400.0 kB)
+  route F (128-bit psi, 32 B hashes, Merkle root per epoch), ell=223: gen + 115.5 B sent,   33.00 kB recv; release    71.5 B sent,    143.0 kB recv (unverified:     15.0 kB)
+  route F (46-bit psi, 16 B leaves posted per key), ell=  1: gen +  58.0 B sent,   44.00 kB recv; release  1200.0 B sent,   2400.0 kB recv (unverified:   2400.0 kB)
+  route F (46-bit psi, 16 B leaves posted per key), ell=223: gen +  58.0 B sent,   44.00 kB recv; release     7.5 B sent,     15.0 kB recv (unverified:     15.0 kB)
+  route M (pairwise MAC tags, 46-bit):   gen: n-1 VOLE tags per share       release   13200 B sent,    26.40 MB recv
+  route M (pairwise MAC tags, 128-bit):   gen: n-1 VOLE tags per share       release   34200 B sent,    68.40 MB recv
+  hash commitments computed in MPC:   9 Keccak-f per share = 345,600 AND gates per share, 691,200,000 per key = 108,000 x the 6,400 squarings of key generation
+  lattice commitment + opening proof: >= 14 kB per proof [LNP22 sec 1.1], one per share: >=  28.00 MB recv per key
+  PQ PVSS (2026/813) as dealing layer: 4.33 kB per receiver per dealing; one dealing =   8.66 MB; f+1 = 667 dealers per shared value ->    5773.7 MB per shared field element
+
+=== 5. generation cost per validator per key (kB), L9's unpacked model with privacy degree t
+    active factor: 2 = L9's estimate; 5 = CGH+18 small-field rule delta+1 with (|F|/3)^delta >= 2^40 -> delta = 4
+    delta for sigma=40: 4; for sigma=128: 13
+  n=  100 G0 t=f (guaranteed output vs f)      t=  33: live against   33 silent; x2:   102.7 kB
+  n=  100 G0 t=f (guaranteed output vs f)      t=  33: live against   33 silent; x5:   256.8 kB
+  n=  100 G1 t=4f/3                            t=  44: live against   11 silent; x2:   114.5 kB
+  n=  100 G1 t=4f/3                            t=  44: live against   11 silent; x5:   286.3 kB
+  n=  100 G1 t=(n-1)/2 (abort + elimination)   t=  49: live against    1 silent; x2:   121.6 kB
+  n=  100 G1 t=(n-1)/2 (abort + elimination)   t=  49: live against    1 silent; x5:   304.0 kB
+  n=  100 G2 t=2f, SuperPack accounting (abort only):  7.35 elements of 16 B per gate per validator ->   752.6 kB per key (+ OLE/VOLE correlations; pairwise setup with 99 peers per epoch)
+  n=  100 G2 t=2f, pairwise-OLE squaring, x1: 2.91 dealt elements + 2.91 OLEs per bit per validator ->   382.6 kB per key; 223,624 correlated OTs per key per validator
+  n=  100 G2 t=2f, pairwise-OLE squaring, x5: 2.91 dealt elements + 2.91 OLEs per bit per validator ->  1912.9 kB per key; 1,118,118 correlated OTs per key per validator
+  n= 2000 G0 t=f (guaranteed output vs f)      t= 666: live against  667 silent; x2:   104.0 kB
+  n= 2000 G0 t=f (guaranteed output vs f)      t= 666: live against  667 silent; x5:   260.0 kB
+  n= 2000 G1 t=4f/3                            t= 888: live against  223 silent; x2:   116.2 kB
+  n= 2000 G1 t=4f/3                            t= 888: live against  223 silent; x5:   290.4 kB
+  n= 2000 G1 t=(n-1)/2 (abort + elimination)   t= 999: live against    1 silent; x2:   124.3 kB
+  n= 2000 G1 t=(n-1)/2 (abort + elimination)   t= 999: live against    1 silent; x5:   310.7 kB
+  n= 2000 G2 t=2f, SuperPack accounting (abort only):  6.07 elements of 16 B per gate per validator ->   621.3 kB per key (+ OLE/VOLE correlations; pairwise setup with 1999 peers per epoch)
+  n= 2000 G2 t=2f, pairwise-OLE squaring, x1: 2.99 dealt elements + 2.99 OLEs per bit per validator ->   392.7 kB per key; 229,825 correlated OTs per key per validator
+  n= 2000 G2 t=2f, pairwise-OLE squaring, x5: 2.99 dealt elements + 2.99 OLEs per bit per validator ->  1963.3 kB per key; 1,149,126 correlated OTs per key per validator
+
+=== 6. construction A (per-validator ML-KEM keys): threshold chosen by the sender
+  n=100: ciphertext   108.8 kB + AEAD; release 64 B seed, verified against the committed ek; t = 2f+1 = 67 with no MPC
+  n=2000: ciphertext  2176.0 kB + AEAD; release 64 B seed, verified against the committed ek; t = 2f+1 = 1333 with no MPC

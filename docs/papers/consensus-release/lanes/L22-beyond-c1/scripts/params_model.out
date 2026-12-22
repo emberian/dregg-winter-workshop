@@ -1,0 +1,76 @@
+== (1) calibration: model noise vs reported (bits), presets as built ==
+  K8    model 2^49.70  reported 2^50.64  diff 0.94
+  K9    model 2^52.59  reported 2^53.74  diff 1.15
+  K10   model 2^57.97  reported 2^58.68  diff 0.71
+  K10N  model 2^58.74  reported 2^59.67  diff 0.93
+== (2) core-SVP of the presets under THIS script (relative baseline) ==
+  K8    ek core-SVP 102   ct core-SVP 100
+  K9    ek core-SVP 116   ct core-SVP 108
+  K10   ek core-SVP 119   ct core-SVP 108
+  K10N  ek core-SVP 116   ct core-SVP 107
+== (3) re-derivation of the as-built profiles by the model (sanity: should land near 56 / 61 / 62 bits) ==
+K9-like  (passive, 34 dealers)     kd=2304 k= 9 q=57b beta=2^45 M= 2048 p_hon=2^39.4 nu=(24, 29, 11, 44) | coreSVP ek 113 ct 105 | mpk   83.6 KiB ct  37.2 KiB pre  16.0 rel  48.1/ 32.1 KiB
+K10-like (active collinear)        kd=2560 k=10 q=62b beta=2^51 M= 1024 p_hon=2^38.4 nu=(31, 35, 8, 50) | coreSVP ek 116 ct 106 | mpk   96.9 KiB ct  45.1 KiB pre  19.4 rel  58.1/ 38.8 KiB
+K10N-like (active, 667 dealers,Q38) kd=2560 k=10 q=63b beta=2^51 M= 2048 p_hon=2^35.4 nu=(30, 35, 4, 50) | coreSVP ek 113 ct 105 | mpk  103.2 KiB ct  47.3 KiB pre  19.7 rel  59.1/ 39.4 KiB
+== (4) lever: release budget Q (strict conventions, passive dealing, module d=256) ==
+Q=2^46 kd=2304                     kd=2304 k= 9 q=57b beta=2^45 M= 2048 p_hon=2^39.4 nu=(24, 29, 11, 44) | coreSVP ek 113 ct 105 | mpk   83.6 KiB ct  37.2 KiB pre  16.0 rel  48.1/ 32.1 KiB
+Q=2^46 kd=2048                     kd=2048 k= 8 q=57b beta=2^45 M= 2048 p_hon=2^39.4 nu=(25, 29, 11, 44) | coreSVP ek 95 ct 89 | mpk   64.1 KiB ct  33.2 KiB pre  14.2 rel  42.8/ 28.5 KiB
+Q=2^46 kd=1792                     kd=1792 k= 7 q=57b beta=2^45 M= 2048 p_hon=2^39.4 nu=(25, 29, 11, 44) | coreSVP ek 79 ct 73 | mpk   49.1 KiB ct  29.1 KiB pre  12.5 rel  37.4/ 24.9 KiB
+Q=2^38 kd=2304                     kd=2304 k= 9 q=53b beta=2^41 M= 2048 p_hon=2^35.4 nu=(20, 25, 9, 40) | coreSVP ek 126 ct 117 | mpk   83.6 KiB ct  35.6 KiB pre  14.9 rel  44.7/ 29.8 KiB
+Q=2^38 kd=2048                     kd=2048 k= 8 q=53b beta=2^41 M= 2048 p_hon=2^35.4 nu=(21, 25, 9, 40) | coreSVP ek 107 ct 99 | mpk   64.1 KiB ct  31.7 KiB pre  13.2 rel  39.8/ 26.5 KiB
+Q=2^38 kd=1792                     kd=1792 k= 7 q=53b beta=2^41 M= 2048 p_hon=2^35.4 nu=(21, 25, 9, 40) | coreSVP ek 88 ct 82 | mpk   49.1 KiB ct  27.8 KiB pre  11.6 rel  34.8/ 23.2 KiB
+Q=2^30 kd=2304                     kd=2304 k= 9 q=49b beta=2^37 M= 2048 p_hon=2^31.4 nu=(16, 21, 7, 36) | coreSVP ek 140 ct 130 | mpk   83.6 KiB ct  33.9 KiB pre  13.8 rel  41.3/ 27.6 KiB
+Q=2^30 kd=2048                     kd=2048 k= 8 q=49b beta=2^37 M= 2048 p_hon=2^31.4 nu=(17, 21, 7, 36) | coreSVP ek 119 ct 111 | mpk   64.1 KiB ct  30.2 KiB pre  12.2 rel  36.8/ 24.5 KiB
+Q=2^30 kd=1792                     kd=1792 k= 7 q=49b beta=2^37 M= 2048 p_hon=2^31.4 nu=(17, 21, 7, 36) | coreSVP ek 99 ct 92 | mpk   49.1 KiB ct  26.4 KiB pre  10.7 rel  32.2/ 21.4 KiB
+Q=2^24 kd=2304                     kd=2304 k= 9 q=46b beta=2^34 M= 2048 p_hon=2^28.4 nu=(13, 18, 5, 33) | coreSVP ek 154 ct 142 | mpk   83.6 KiB ct  32.8 KiB pre  12.9 rel  38.8/ 25.9 KiB
+Q=2^24 kd=2048                     kd=2048 k= 8 q=46b beta=2^34 M= 2048 p_hon=2^28.4 nu=(14, 18, 5, 33) | coreSVP ek 131 ct 121 | mpk   64.1 KiB ct  29.2 KiB pre  11.5 rel  34.5/ 23.0 KiB
+Q=2^24 kd=1792                     kd=1792 k= 7 q=46b beta=2^34 M= 2048 p_hon=2^28.4 nu=(14, 18, 5, 33) | coreSVP ek 109 ct 100 | mpk   49.1 KiB ct  25.6 KiB pre  10.1 rel  30.2/ 20.1 KiB
+Q=2^20 kd=2304                     kd=2304 k= 9 q=44b beta=2^32 M= 2048 p_hon=2^26.4 nu=(11, 16, 4, 31) | coreSVP ek 164 ct 151 | mpk   83.6 KiB ct  31.9 KiB pre  12.4 rel  37.1/ 24.8 KiB
+Q=2^20 kd=2048                     kd=2048 k= 8 q=44b beta=2^32 M= 2048 p_hon=2^26.4 nu=(12, 16, 4, 31) | coreSVP ek 140 ct 128 | mpk   64.1 KiB ct  28.4 KiB pre  11.0 rel  33.0/ 22.0 KiB
+Q=2^20 kd=1792                     kd=1792 k= 7 q=44b beta=2^32 M= 2048 p_hon=2^26.4 nu=(12, 16, 4, 31) | coreSVP ek 117 ct 107 | mpk   49.1 KiB ct  24.9 KiB pre   9.6 rel  28.9/ 19.2 KiB
+== (5) lever: extraction (total/honest ratio) under ACTIVE dealing, n=100 ==
+extract s_min=1 Q=2^46 kd=2560     kd=2560 k=10 q=60b beta=2^48 M= 2048 p_hon=2^39.4 nu=(27, 32, 9, 47) | coreSVP ek 121 ct 112 | mpk  103.2 KiB ct  43.8 KiB pre  18.8 rel  56.2/ 37.5 KiB
+extract s_min=1 Q=2^46 kd=2304     kd=2304 k= 9 q=60b beta=2^48 M= 2048 p_hon=2^39.4 nu=(27, 32, 9, 47) | coreSVP ek 105 ct 97 | mpk   83.6 KiB ct  39.5 KiB pre  16.9 rel  50.6/ 33.8 KiB
+extract s_min=1 Q=2^46 kd=2048     kd=2048 k= 8 q=60b beta=2^48 M= 2048 p_hon=2^39.4 nu=(28, 32, 9, 47) | coreSVP ek 88 ct 81 | mpk   64.1 KiB ct  35.2 KiB pre  15.0 rel  45.0/ 30.0 KiB
+extract s_min=1 Q=2^30 kd=2560     kd=2560 k=10 q=52b beta=2^40 M= 2048 p_hon=2^31.4 nu=(19, 24, 5, 39) | coreSVP ek 149 ct 136 | mpk  103.2 KiB ct  40.1 KiB pre  16.2 rel  48.8/ 32.5 KiB
+extract s_min=1 Q=2^30 kd=2304     kd=2304 k= 9 q=52b beta=2^40 M= 2048 p_hon=2^31.4 nu=(19, 24, 5, 39) | coreSVP ek 129 ct 118 | mpk   83.6 KiB ct  36.1 KiB pre  14.6 rel  43.9/ 29.2 KiB
+extract s_min=1 Q=2^30 kd=2048     kd=2048 k= 8 q=52b beta=2^40 M= 2048 p_hon=2^31.4 nu=(20, 24, 5, 39) | coreSVP ek 110 ct 100 | mpk   64.1 KiB ct  32.2 KiB pre  13.0 rel  39.0/ 26.0 KiB
+extract s_min=2 Q=2^46 kd=2560     kd=2560 k=10 q=59b beta=2^47 M= 2048 p_hon=2^39.4 nu=(26, 31, 9, 46) | coreSVP ek 124 ct 115 | mpk  103.2 KiB ct  43.2 KiB pre  18.4 rel  55.3/ 36.9 KiB
+extract s_min=2 Q=2^46 kd=2304     kd=2304 k= 9 q=59b beta=2^47 M= 2048 p_hon=2^39.4 nu=(26, 31, 9, 46) | coreSVP ek 107 ct 99 | mpk   83.6 KiB ct  38.9 KiB pre  16.6 rel  49.8/ 33.2 KiB
+extract s_min=2 Q=2^46 kd=2048     kd=2048 k= 8 q=59b beta=2^48 M= 1024 p_hon=2^38.4 nu=(28, 33, 10, 47) | coreSVP ek 91 ct 84 | mpk   62.1 KiB ct  33.9 KiB pre  14.8 rel  44.2/ 29.5 KiB
+extract s_min=2 Q=2^30 kd=2560     kd=2560 k=10 q=51b beta=2^39 M= 2048 p_hon=2^31.4 nu=(18, 23, 5, 38) | coreSVP ek 153 ct 140 | mpk  103.2 KiB ct  39.5 KiB pre  15.9 rel  47.8/ 31.9 KiB
+extract s_min=2 Q=2^30 kd=2304     kd=2304 k= 9 q=51b beta=2^39 M= 2048 p_hon=2^31.4 nu=(18, 23, 5, 38) | coreSVP ek 133 ct 121 | mpk   83.6 KiB ct  35.6 KiB pre  14.3 rel  43.0/ 28.7 KiB
+extract s_min=2 Q=2^30 kd=2048     kd=2048 k= 8 q=51b beta=2^40 M= 1024 p_hon=2^30.4 nu=(20, 25, 6, 39) | coreSVP ek 113 ct 103 | mpk   62.1 KiB ct  30.9 KiB pre  12.8 rel  38.2/ 25.5 KiB
+extract s_min=4 Q=2^46 kd=2560     kd=2560 k=10 q=58b beta=2^46 M= 2048 p_hon=2^39.4 nu=(25, 30, 10, 45) | coreSVP ek 127 ct 118 | mpk  103.2 KiB ct  42.3 KiB pre  18.1 rel  54.4/ 36.2 KiB
+extract s_min=4 Q=2^46 kd=2304     kd=2304 k= 9 q=58b beta=2^46 M= 2048 p_hon=2^39.4 nu=(25, 30, 10, 45) | coreSVP ek 110 ct 101 | mpk   83.6 KiB ct  38.1 KiB pre  16.3 rel  48.9/ 32.6 KiB
+extract s_min=4 Q=2^46 kd=2048     kd=2048 k= 8 q=58b beta=2^46 M= 2048 p_hon=2^39.4 nu=(26, 30, 10, 45) | coreSVP ek 93 ct 86 | mpk   64.1 KiB ct  33.9 KiB pre  14.5 rel  43.5/ 29.0 KiB
+extract s_min=4 Q=2^30 kd=2560     kd=2560 k=10 q=50b beta=2^38 M= 2048 p_hon=2^31.4 nu=(17, 22, 6, 37) | coreSVP ek 157 ct 144 | mpk  103.2 KiB ct  38.5 KiB pre  15.6 rel  46.9/ 31.2 KiB
+extract s_min=4 Q=2^30 kd=2304     kd=2304 k= 9 q=50b beta=2^38 M= 2048 p_hon=2^31.4 nu=(17, 22, 6, 37) | coreSVP ek 136 ct 124 | mpk   83.6 KiB ct  34.7 KiB pre  14.1 rel  42.2/ 28.1 KiB
+extract s_min=4 Q=2^30 kd=2048     kd=2048 k= 8 q=50b beta=2^38 M= 2048 p_hon=2^31.4 nu=(18, 22, 6, 37) | coreSVP ek 116 ct 106 | mpk   64.1 KiB ct  30.9 KiB pre  12.5 rel  37.5/ 25.0 KiB
+== (6) lever: rank-1 ring d=2048 (hint degree 2048; mpk = one ring element) ==
+rank-1 d=2048 passive Q=2^46       kd=2048 k= 1 q=59b beta=2^47 M= 2048 p_hon=2^40.9 nu=(26, 31, 12, 46) | coreSVP ek 91 ct 85 | mpk    8.3 KiB ct  33.9 KiB pre  14.8 rel  44.2/ 29.5 KiB
+rank-1 d=2048 extract(s=2) Q=2^46  kd=2048 k= 1 q=60b beta=2^48 M= 2048 p_hon=2^40.9 nu=(28, 32, 10, 47) | coreSVP ek 88 ct 81 | mpk    8.1 KiB ct  34.9 KiB pre  15.0 rel  45.0/ 30.0 KiB
+rank-1 d=2048 passive Q=2^30       kd=2048 k= 1 q=51b beta=2^39 M= 2048 p_hon=2^32.9 nu=(18, 23, 8, 38) | coreSVP ek 113 ct 105 | mpk    8.3 KiB ct  30.9 KiB pre  12.8 rel  38.2/ 25.5 KiB
+rank-1 d=2048 extract(s=2) Q=2^30  kd=2048 k= 1 q=52b beta=2^40 M= 2048 p_hon=2^32.9 nu=(20, 24, 6, 39) | coreSVP ek 110 ct 100 | mpk    8.1 KiB ct  31.9 KiB pre  13.0 rel  39.0/ 26.0 KiB
+rank-1 d=2048 passive Q=2^20       kd=2048 k= 1 q=46b beta=2^34 M= 2048 p_hon=2^27.9 nu=(13, 18, 5, 33) | coreSVP ek 131 ct 121 | mpk    8.3 KiB ct  29.2 KiB pre  11.5 rel  34.5/ 23.0 KiB
+rank-1 d=2048 extract(s=2) Q=2^20  kd=2048 k= 1 q=47b beta=2^35 M= 2048 p_hon=2^27.9 nu=(15, 19, 4, 34) | coreSVP ek 127 ct 115 | mpk    8.1 KiB ct  29.9 KiB pre  11.8 rel  35.2/ 23.5 KiB
+rank-2 d=1024 extract(s=2) Q=2^46  kd=2048 k= 2 q=60b beta=2^48 M= 2048 p_hon=2^40.4 nu=(28, 32, 10, 47) | coreSVP ek 88 ct 81 | mpk   16.1 KiB ct  34.9 KiB pre  15.0 rel  45.0/ 30.0 KiB
+rank-2 d=1024 extract(s=2) Q=2^30  kd=2048 k= 2 q=52b beta=2^40 M= 2048 p_hon=2^32.4 nu=(20, 24, 6, 39) | coreSVP ek 110 ct 100 | mpk   16.1 KiB ct  31.9 KiB pre  13.0 rel  39.0/ 26.0 KiB
+rank-2 d=1024 extract(s=2) Q=2^20  kd=2048 k= 2 q=47b beta=2^36 M= 1024 p_hon=2^26.4 nu=(16, 21, 4, 35) | coreSVP ek 127 ct 115 | mpk   15.6 KiB ct  29.4 KiB pre  11.8 rel  35.2/ 23.5 KiB
+== (7) C1' / GPV form (no u2 block, no p3), same flooding, strict conventions ==
+C1' module passive Q=2^46          kd=2048 k= 8 q=57b beta=2^45 M= 2048 p_hon=2^39.4 nu=(25, 29, 0, 44) | coreSVP ek 95 ct 89 | mpk   64.1 KiB ct  21.7 KiB pre   0.0 rel  14.2/ 14.2 KiB
+C1' rank-1 extract(s=2) Q=2^46     kd=2048 k= 1 q=60b beta=2^49 M= 1024 p_hon=2^39.9 nu=(29, 34, 0, 48) | coreSVP ek 88 ct 81 | mpk    7.8 KiB ct  21.9 KiB pre   0.0 rel  15.0/ 15.0 KiB
+C1' module passive Q=2^30          kd=2048 k= 8 q=49b beta=2^37 M= 2048 p_hon=2^31.4 nu=(17, 21, 0, 36) | coreSVP ek 119 ct 111 | mpk   64.1 KiB ct  19.7 KiB pre   0.0 rel  12.2/ 12.2 KiB
+C1' rank-1 extract(s=2) Q=2^30     kd=2048 k= 1 q=52b beta=2^41 M= 1024 p_hon=2^31.9 nu=(21, 26, 0, 40) | coreSVP ek 110 ct 100 | mpk    7.8 KiB ct  19.9 KiB pre   0.0 rel  13.0/ 13.0 KiB
+C1' module passive Q=2^20          kd=2048 k= 8 q=44b beta=2^32 M= 2048 p_hon=2^26.4 nu=(12, 16, 0, 31) | coreSVP ek 140 ct 128 | mpk   64.1 KiB ct  18.4 KiB pre   0.0 rel  11.0/ 11.0 KiB
+C1' rank-1 extract(s=2) Q=2^20     kd=2048 k= 1 q=47b beta=2^36 M= 1024 p_hon=2^26.9 nu=(16, 21, 0, 35) | coreSVP ek 127 ct 115 | mpk    7.8 KiB ct  18.6 KiB pre   0.0 rel  11.8/ 11.8 KiB
+== (8) n=2000 active: as built vs any-trust 64 dealers vs extraction ==
+n2000 as built (667 dealers) Q38   kd=2560 k=10 q=63b beta=2^51 M= 2048 p_hon=2^35.4 nu=(30, 35, 4, 50) | coreSVP ek 113 ct 105 | mpk  103.2 KiB ct  47.3 KiB pre  19.7 rel  59.1/ 39.4 KiB
+n2000 any-trust 64 dealers  Q38    kd=2560 k=10 q=59b beta=2^47 M= 2048 p_hon=2^35.4 nu=(27, 31, 5, 46) | coreSVP ek 124 ct 115 | mpk  100.1 KiB ct  44.5 KiB pre  18.4 rel  55.3/ 36.9 KiB
+n2000 any-trust 64 dealers  Q46    kd=2560 k=10 q=63b beta=2^51 M= 2048 p_hon=2^39.4 nu=(31, 35, 7, 50) | coreSVP ek 113 ct 105 | mpk  100.1 KiB ct  46.3 KiB pre  19.7 rel  59.1/ 39.4 KiB
+n2000 extract s_min=6 Q46 kd=2560  kd=2560 k=10 q=59b beta=2^47 M= 2048 p_hon=2^39.4 nu=(27, 31, 9, 46) | coreSVP ek 124 ct 115 | mpk  100.1 KiB ct  43.2 KiB pre  18.4 rel  55.3/ 36.9 KiB
+n2000 extract s_min=6 Q30 kd=2560  kd=2560 k=10 q=51b beta=2^39 M= 2048 p_hon=2^31.4 nu=(19, 23, 5, 38) | coreSVP ek 153 ct 140 | mpk  100.1 KiB ct  39.5 KiB pre  15.9 rel  47.8/ 31.9 KiB
+n2000 extract s_min=6 Q46 kd=2304  kd=2304 k= 9 q=59b beta=2^47 M= 2048 p_hon=2^39.4 nu=(27, 31, 9, 46) | coreSVP ek 107 ct 99 | mpk   81.1 KiB ct  38.9 KiB pre  16.6 rel  49.8/ 33.2 KiB
+n2000 extract s_min=6 Q30 kd=2304  kd=2304 k= 9 q=51b beta=2^39 M= 2048 p_hon=2^31.4 nu=(19, 23, 5, 38) | coreSVP ek 133 ct 121 | mpk   81.1 KiB ct  35.6 KiB pre  14.3 rel  43.0/ 28.7 KiB
+n2000 extract s_min=6 Q46 kd=2048  kd=2048 k= 8 q=59b beta=2^47 M= 2048 p_hon=2^39.4 nu=(27, 31, 9, 46) | coreSVP ek 91 ct 84 | mpk   64.1 KiB ct  34.7 KiB pre  14.8 rel  44.2/ 29.5 KiB
+n2000 extract s_min=6 Q30 kd=2048  kd=2048 k= 8 q=51b beta=2^39 M= 2048 p_hon=2^31.4 nu=(19, 23, 5, 38) | coreSVP ek 113 ct 103 | mpk   64.1 KiB ct  31.7 KiB pre  12.8 rel  38.2/ 25.5 KiB

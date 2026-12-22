@@ -1,0 +1,10 @@
+session L4_Audit_Threshold in threshold_mlkem = Game_Based_Crypto +
+  options [quick_and_dirty = false, timeout = 600]
+  theories
+    Sqrt_Bits
+    Sqrt_Bits_3329
+    Exec_Stop
+    Threshold_Release
+    Shamir
+    GF3329
+    Audit

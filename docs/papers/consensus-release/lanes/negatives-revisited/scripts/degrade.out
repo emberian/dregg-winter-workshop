@@ -1,0 +1,18 @@
+log2 P[privacy break], static corruption fraction phi
+design                                                  0.20   0.25   0.33   0.40   0.45   0.50   0.60   0.67
+A' k=28 makers, need 26 (k'=26)                          -52    -44    -34    -27    -23    -19    -13    -10
+A' k=42, k'=40                                           -84    -71    -55    -45    -38    -32    -22    -17
+A' k=71, k'=69                                          -150   -128    -99    -81    -70    -60    -42    -32
+any-trust gen committee g=26 (all corrupt)               -60    -52    -41    -34    -30    -26    -19    -15
+any-trust g=69                                          -160   -138   -109    -91    -79    -69    -51    -40
+holder committee c=800, privacy bound p=363 (>363)      -195   -118    -40    -10     -1     -0     -0     -0
+holder c=2000, p=818                                    -335   -181    -40     -2     -0     -0     -0     -0
+
+log2 P[liveness loss]: A' ciphertext loses liveness if more than k-k' of its makers dealt a bad key and were not caught
+(cut-and-choose: a cheating maker survives with prob 1/2 per slot; all corrupt makers cheat = worst case)
+k=28 k'=26 phi=0.10: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.050: log2 P[> 2 bad] = -2.6
+k=28 k'=26 phi=0.33: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.167: log2 P[> 2 bad] = -0.2
+k=42 k'=40 phi=0.10: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.050: log2 P[> 2 bad] = -1.5
+k=42 k'=40 phi=0.33: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.167: log2 P[> 2 bad] = -0.0
+k=30 k'=26 phi=0.10: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.050: log2 P[> 4 bad] = -6.0
+k=30 k'=26 phi=0.33: all corrupt makers cheat, each uncaught w.p. 1/2 -> bad fraction 0.167: log2 P[> 4 bad] = -0.8

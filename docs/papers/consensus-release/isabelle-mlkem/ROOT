@@ -1,0 +1,8 @@
+chapter "consensus-release"
+
+session MLKEM_FO = CryptHOL +
+  options [timeout = 1200]
+  sessions
+    Game_Based_Crypto
+  theories
+    FO_Implicit_Rejection

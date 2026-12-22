@@ -1,0 +1,88 @@
+== 1. What is being carried ==
+ n=100: A ciphertext 112 kB; B ciphertext header 1104 B; slot keys of all operators 118 kB
+ n=2000: A ciphertext 2.24 MB; B ciphertext header 1104 B; slot keys of all operators 2.37 MB
+
+== 2. Admission token carried by each submission: bytes per round ==
+ shuffle-minted hash token (preimage)            32 B  M=1000:    32 kB  M=4096:   131 kB  M=65536:   2.1 MB   verify: 1 hash + set lookup   this report §5.2 [INFERRED]
+ VOLEitH AES linkable ring sig, ring 2^12     10180 B  M=1000:  10.2 MB  M=4096:  41.7 MB  M=65536:   667 MB   verify: 47 ms (max prover/verifier)   [F §5.1(b)] 2025/113 Table 1, Fig 9
+ lattice blind signature BLNS                 22000 B  M=1000:    22 MB  M=4096:  90.1 MB  M=65536:  1.44 GB   verify: not implemented; pi1 verify 0.62 s at issuance   [F §1.1] 2023/77 Table 3
+ STARK linkable ring sig, ring <= 2^13        29000 B  M=1000:    29 MB  M=4096:   119 MB  M=65536:   1.9 GB   verify: 0.3 ms   [F §5.1(a)] 2024/553 Tables 2, 4 (conjectured soundness)
+ STARK linkable ring sig, ring >= 2^14        38000 B  M=1000:    38 MB  M=4096:   156 MB  M=65536:  2.49 GB   verify: 0.3 ms   [F §5.1(a)]
+ threshold lattice blind sig (T<=16)         115000 B  M=1000:   115 MB  M=4096:   471 MB  M=65536:  7.54 GB   verify: 1.27 s   [F §2.1] 2025/1566 Tables 1, 3
+ for scale, payload cells of 1536 B: M=1000: 1.54 MB  M=4096: 6.29 MB  M=65536: 101 MB
+
+== 3. Off-path mint: AsynchroMix switching network over Shamir shares, n=100, t<n/3 ==
+ [W §4.4] measured: 4,096 x 32 B at n=100 in ~2 min (Python prototype, 5 continents);
+          'each input requires each server to transmit nearly 30 kilobytes' = 32*6*log2(k)^2 bytes
+ T=    4096 tokens: 144 rounds (>= 47 s at 328 ms/round), 27.6 kB sent per server per token, 113 MB per server per batch
+ T=   65536 tokens: 256 rounds (>= 84 s at 328 ms/round), 49.2 kB sent per server per token, 3.22 GB per server per batch
+ T= 1048576 tokens: 400 rounds (>= 131 s at 328 ms/round), 76.8 kB sent per server per token, 80.5 GB per server per batch
+
+== 4. Batch venue: the same switching network on whole cells (sealed bids), n=100 ==
+ M=  256 L= 1.54 kB: 64 rounds (>= 21 s), 151 MB sent per server per batch, client upload 154 kB (one Shamir share per validator)
+ M=  256 L=  112 kB: 64 rounds (>= 21 s), 11 GB sent per server per batch, client upload 11.2 MB (one Shamir share per validator)
+ M= 1024 L= 1.54 kB: 100 rounds (>= 33 s), 944 MB sent per server per batch, client upload 154 kB (one Shamir share per validator)
+ M= 1024 L=  112 kB: 100 rounds (>= 33 s), 68.9 GB sent per server per batch, client upload 11.2 MB (one Shamir share per validator)
+ M= 4096 L= 1.54 kB: 144 rounds (>= 47 s), 5.44 GB sent per server per batch, client upload 154 kB (one Shamir share per validator)
+ M= 4096 L=  112 kB: 144 rounds (>= 47 s), 397 GB sent per server per batch, client upload 11.2 MB (one Shamir share per validator)
+
+== 5. Hot path, quadratic designs: bytes of PRG / field work per server per round = M*S*L, S=M ==
+ M=  1000 L= 1.54 kB:  1.54 GB  = 0.4 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+ M=  1000 L=  112 kB:   112 GB  = 28.8 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+ M=  4096 L= 1.54 kB:  25.8 GB  = 6.6 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+ M=  4096 L=  112 kB:  1.88 TB  = 482.5 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+ M= 65536 L= 1.54 kB:   6.6 TB  = 1,691.6 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+ M= 65536 L=  112 kB:   482 TB  = 123,525.5 core-s at 3.9 GB/s (published prototypes ran 8-60x slower [W Part 7])
+
+== 6. Hot path, linear secret-shared shuffle chain (Clarion / 2024/1936 shape) ==
+ n=100 chain of k=3: P[all permuters corrupt] = 2^-4.9; hop traffic at M=4096: 6.29 MB per hop, 18.9 MB per round; M=65536: 302 MB per round
+ n=100 chain of k=5: P[all permuters corrupt] = 2^-8.3; hop traffic at M=4096: 6.29 MB per hop, 31.5 MB per round; M=65536: 503 MB per round
+ n=100 chain of k=21: P[all permuters corrupt] = 2^-42.4; hop traffic at M=4096: 6.29 MB per hop, 132 MB per round; M=65536: 2.11 GB per round
+ n=100 chain of k=28: P[all permuters corrupt] = 2^-64.2; hop traffic at M=4096: 6.29 MB per hop, 176 MB per round; M=65536: 2.82 GB per round
+ n=100 chain of k=34: P[all permuters corrupt] = 0 (deterministic); hop traffic at M=4096: 6.29 MB per hop, 214 MB per round; M=65536: 3.42 GB per round
+ n=2000 chain of k=3: P[all permuters corrupt] = 2^-4.8; hop traffic at M=4096: 6.29 MB per hop, 18.9 MB per round; M=65536: 302 MB per round
+ n=2000 chain of k=5: P[all permuters corrupt] = 2^-7.9; hop traffic at M=4096: 6.29 MB per hop, 31.5 MB per round; M=65536: 503 MB per round
+ n=2000 chain of k=21: P[all permuters corrupt] = 2^-33.6; hop traffic at M=4096: 6.29 MB per hop, 132 MB per round; M=65536: 2.11 GB per round
+ n=2000 chain of k=28: P[all permuters corrupt] = 2^-45.0; hop traffic at M=4096: 6.29 MB per hop, 176 MB per round; M=65536: 2.82 GB per round
+ n=2000 chain of k=40: P[all permuters corrupt] = 2^-64.6; hop traffic at M=4096: 6.29 MB per hop, 252 MB per round; M=65536: 4.03 GB per round
+
+== 7. Relay path through validators (layered ML-KEM, Outfox-style) ==
+ [OUTFOX Table 7] ML-KEM-768: packet create 1.13 ms (4 layers), per-hop processing 244 us
+ n=100 h=2 hops: +2240 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.1067
+ n=100 h=3 hops: +3360 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.0337
+ n=100 h=5 hops: +5600 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.0032
+ n=2000 h=2 hops: +2240 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.1108
+ n=2000 h=3 hops: +3360 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.0368
+ n=2000 h=5 hops: +5600 B per cell (one KEM ct + tag per layer [INFERRED]), P[every hop corrupt] = 0.0041
+
+== 8. Private fetch of ticket keys (Table K), ramp-coded Shamir PIR over n=100, t=33 ==
+ [P §A6] c=u=24, k=100: 410 kB up, 493 kB down, 20.2 MB scanned per validator per query at M=4096
+ M=  256 tickets/slot: table 30.3 MB, fragment 1.26 MB, upload 25.6 kB (M bytes x 100 servers), scan per validator per slot if every ticket is fetched: 323 MB = 0.1-0.3 core-s [ASSUMED 1-4 GB/s]
+ M= 1024 tickets/slot: table 121 MB, fragment 5.05 MB, upload 102 kB (M bytes x 100 servers), scan per validator per slot if every ticket is fetched: 5.17 GB = 1.3-5.2 core-s [ASSUMED 1-4 GB/s]
+ M= 4096 tickets/slot: table 485 MB, fragment 20.2 MB, upload 410 kB (M bytes x 100 servers), scan per validator per slot if every ticket is fetched: 82.8 GB = 20.7-82.8 core-s [ASSUMED 1-4 GB/s]
+ every validator must also receive the other operators' ticket keys each slot: M=256: 1.26 MB coded, M=1024: 5.05 MB coded, M=4096: 20.2 MB coded
+
+== 9. Winternitz one-time signature size (formulas of WOTS+ as in RFC 8391 §3.1.1, from memory) ==
+ hash 16 B, w= 16: len= 35 chains, signature   560 B, verify <=   525 hash calls
+ hash 16 B, w=256: len= 18 chains, signature   288 B, verify <=  4590 hash calls
+ hash 24 B, w= 16: len= 51 chains, signature  1224 B, verify <=   765 hash calls
+ hash 24 B, w=256: len= 26 chains, signature   624 B, verify <=  6630 hash calls
+ hash 32 B, w= 16: len= 67 chains, signature  2144 B, verify <=  1005 hash calls
+ hash 32 B, w=256: len= 34 chains, signature  1088 B, verify <=  8670 hash calls
+
+== 10. Ramp-coded Shamir PIR, k=100 contacted, t=33: liveness and correction ==
+ needs t+u+c-1 answers [P §A3, Henry 2016/598 Obs. 4]; spare = 100 - needed;
+ unique decoding in one query corrects floor(spare/2) wrong answers [P §A2: v < (k-t)/2 for the uncoded case]
+ c=24 u=24: needs  80 answers, tolerates 20 silent or 10 wrong; download   493 kB; M=1024: scan  5.05 MB per validator per query,  5.17 GB per validator per slot if every ticket is fetched
+ c=24 u=24: needs  80 answers, tolerates 20 silent or 10 wrong; download   493 kB; M=4096: scan  20.2 MB per validator per query,  82.8 GB per validator per slot if every ticket is fetched
+ c=17 u=17: needs  66 answers, tolerates 34 silent or 17 wrong; download   696 kB; M=1024: scan  7.13 MB per validator per query,   7.3 GB per validator per slot if every ticket is fetched
+ c=17 u=17: needs  66 answers, tolerates 34 silent or 17 wrong; download   696 kB; M=4096: scan  28.5 MB per validator per query,   117 GB per validator per slot if every ticket is fetched
+ c= 1 u=17: needs  50 answers, tolerates 50 silent or 25 wrong; download  11.8 MB; M=1024: scan  7.13 MB per validator per query,   7.3 GB per validator per slot if every ticket is fetched
+ c= 1 u=17: needs  50 answers, tolerates 50 silent or 25 wrong; download  11.8 MB; M=4096: scan  28.5 MB per validator per query,   117 GB per validator per slot if every ticket is fetched
+ c= 1 u= 1: needs  34 answers, tolerates 66 silent or 33 wrong; download  11.8 MB; M=1024: scan   121 MB per validator per query,   124 GB per validator per slot if every ticket is fetched
+ c= 1 u= 1: needs  34 answers, tolerates 66 silent or 33 wrong; download  11.8 MB; M=4096: scan   485 MB per validator per query,  1.99 TB per validator per slot if every ticket is fetched
+
+== 11. Short relay chain used repeatedly from one address (n=100, f=33) ==
+ h=3: P[all corrupt]=0.0337; P[all honest]=0.2963; if corrupt relays stall every mixed chain, P[all corrupt | chain completes]=0.102; P[at least one all-corrupt chain in 20 uses]=0.50, in 50 uses=0.82
+ h=5: P[all corrupt]=0.0032; P[all honest]=0.1283; if corrupt relays stall every mixed chain, P[all corrupt | chain completes]=0.024; P[at least one all-corrupt chain in 20 uses]=0.06, in 50 uses=0.15
+ P[last relay corrupt] = 0.33

@@ -1,0 +1,13 @@
+K=2: every positively priced good is tied to 'reject' through marginal dots at p_min: 300/300 (positive-dot books)
+K=3: every positively priced good is tied to 'reject' through marginal dots at p_min: 150/150 (positive-dot books)
+
+Sizes (32-bit field elements, n = 100 operators, one ML-KEM-768 ciphertext of 1,088 B per operator wrap)
+ K    T     grid T^K  table order (a)  tensor order/dot (a2)  release per operator  ascent evals <= T(2^K-1)  certificate evals
+ 1  256          256           211 kB                 211 kB               1.02 kB                       256                  3
+ 2   32        1,024           518 kB                 134 kB                4.1 kB                        96                  7
+ 2   64        4,096          1.75 MB                 160 kB               16.4 kB                       192                  7
+ 2  256       65,536          26.3 MB                 314 kB                262 kB                       768                  7
+ 3   32       32,768          13.2 MB                 147 kB                131 kB                       224                 15
+ 3   64      262,144           105 MB                 186 kB               1.05 MB                       448                 15
+ 3  256   16,777,216          6.71 GB                 416 kB               67.1 MB                     1,792                 15
+ 4   32    1,048,576           420 MB                 160 kB               4.19 MB                       480                 31

@@ -1,0 +1,24 @@
+two_outcome sync=False alice_byz=False bob_byz=False quorum_byz=False states=  20  OK: P1 P2 P3 P4 hold
+two_outcome sync=False alice_byz=True  bob_byz=False quorum_byz=False states=  24  OK: P1 P2 P3 P4 hold
+two_outcome sync=False alice_byz=False bob_byz=True  quorum_byz=False states=  28  OK: P1 P2 P3 P4 hold
+two_outcome sync=False alice_byz=True  bob_byz=False quorum_byz=True  states=  72
+     VIOLATION P1 Bob loses b unpaid <- bob_fund > EARLY_release1 > claim_to_alice
+     VIOLATION P4 both outcomes released <- bob_fund > alice_pay > release1 > WRONG_release0 > refund_to_bob
+two_outcome sync=False alice_byz=False bob_byz=True  quorum_byz=True  states=  88
+     VIOLATION P2 Alice paid, Bob refunded <- bob_fund > alice_pay > tickA > WRONG_release0 > refund_to_bob
+     VIOLATION P4 both outcomes released <- bob_fund_bad > bob_cancel > tickA > release0 > EARLY_release1
+htlc        sync=False alice_byz=False bob_byz=False quorum_byz=False states=  36
+     VIOLATION P2 Alice paid, Bob refunded <- bob_fund > alice_pay > tickA > tickB_timeout > timeout_refund_to_bob
+htlc        sync=False alice_byz=True  bob_byz=False quorum_byz=False states=  44  OK: P1 P2 P3 P4 hold
+htlc        sync=False alice_byz=False bob_byz=True  quorum_byz=False states=  48
+     VIOLATION P2 Alice paid, Bob refunded <- bob_fund > alice_pay > tickA > tickB_timeout > timeout_refund_to_bob
+htlc        sync=False alice_byz=True  bob_byz=False quorum_byz=True  states=  72
+     VIOLATION P1 Bob loses b unpaid <- bob_fund > EARLY_release1 > claim_to_alice
+htlc        sync=False alice_byz=False bob_byz=True  quorum_byz=True  states=  88
+     VIOLATION P2 Alice paid, Bob refunded <- bob_fund > alice_pay > tickB_timeout > timeout_refund_to_bob
+htlc        sync=True  alice_byz=False bob_byz=False quorum_byz=False states=  25  OK: P1 P2 P3 P4 hold
+htlc        sync=True  alice_byz=True  bob_byz=False quorum_byz=False states=  33  OK: P1 P2 P3 P4 hold
+htlc        sync=True  alice_byz=False bob_byz=True  quorum_byz=False states=  35  OK: P1 P2 P3 P4 hold
+htlc        sync=True  alice_byz=True  bob_byz=False quorum_byz=True  states=  57
+     VIOLATION P1 Bob loses b unpaid <- bob_fund > EARLY_release1 > claim_to_alice
+htlc        sync=True  alice_byz=False bob_byz=True  quorum_byz=True  states=  69  OK: P1 P2 P3 P4 hold

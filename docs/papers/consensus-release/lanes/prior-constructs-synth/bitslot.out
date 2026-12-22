@@ -1,0 +1,16 @@
+(1) per-ciphertext decryption failure with stock ML-KEM-768 Encaps
+    CBD_2 key (FIPS 203): 2^-165.2   (published: 2^-164)
+    S= 4 bits per coefficient (variance 1.0): 2^-165.2
+    S= 6 bits per coefficient (variance 1.5): 2^-111.2
+    S= 8 bits per coefficient (variance 2.0): 2^-83.7
+    S=10 bits per coefficient (variance 2.5): 2^-67.0
+    S=12 bits per coefficient (variance 3.0): 2^-55.7
+    S=14 bits per coefficient (variance 3.5): 2^-47.5
+    S=16 bits per coefficient (variance 4.0): 2^-41.3
+(2) residual per-coefficient secret for a coalition that dealt a fraction phi of the slots (S bits from distinct dealers)
+    S= 8 coalition f : fully known coefficients 0.02%, mean variance 1.33 (CBD_2 = 1.00), geometric-mean sigma of the rest 1.13
+    S= 8 coalition 2f: fully known coefficients 3.90%, mean variance 0.67 (CBD_2 = 1.00), geometric-mean sigma of the rest 0.79
+    S=12 coalition f : fully known coefficients 0.00%, mean variance 2.00 (CBD_2 = 1.00), geometric-mean sigma of the rest 1.40
+    S=12 coalition 2f: fully known coefficients 0.77%, mean variance 1.00 (CBD_2 = 1.00), geometric-mean sigma of the rest 0.96
+    S=16 coalition f : fully known coefficients 0.00%, mean variance 2.67 (CBD_2 = 1.00), geometric-mean sigma of the rest 1.62
+    S=16 coalition 2f: fully known coefficients 0.15%, mean variance 1.33 (CBD_2 = 1.00), geometric-mean sigma of the rest 1.11

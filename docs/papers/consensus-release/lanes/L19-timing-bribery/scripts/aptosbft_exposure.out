@@ -1,0 +1,5 @@
+n=4 f=1: ordered F (via C); height-h outcome Y.  Honest order votes on abandoned X-blocks: 2 (= 2f); key(h,X) shares held by adversary: 3 of 4; per-block honest order votes {'B': 1, "B'": 1} (each <= f)
+n=7 f=2: ordered F (via C); height-h outcome Y.  Honest order votes on abandoned X-blocks: 4 (= 2f); key(h,X) shares held by adversary: 6 of 7; per-block honest order votes {'B': 2, "B'": 2} (each <= f)
+n=16 f=5: ordered F (via C); height-h outcome Y.  Honest order votes on abandoned X-blocks: 10 (= 2f); key(h,X) shares held by adversary: 15 of 16; per-block honest order votes {'B': 5, "B'": 5} (each <= f)
+n=100 f=33: ordered F (via C); height-h outcome Y.  Honest order votes on abandoned X-blocks: 66 (= 2f); key(h,X) shares held by adversary: 99 of 100; per-block honest order votes {'B': 33, "B'": 33} (each <= f)
+n=1999 f=666: ordered F (via C); height-h outcome Y.  Honest order votes on abandoned X-blocks: 1332 (= 2f); key(h,X) shares held by adversary: 1998 of 1999; per-block honest order votes {'B': 666, "B'": 666} (each <= f)

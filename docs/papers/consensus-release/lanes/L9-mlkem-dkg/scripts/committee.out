@@ -1,0 +1,10 @@
+n=2000 f=666 committee c=100: Pr[>= c/3 corrupted] = 4.783e-01
+n=2000 f=666 committee c=200: Pr[>= c/3 corrupted] = 5.035e-01
+n=2000 f=666 committee c=400: Pr[>= c/3 corrupted] = 4.842e-01
+n=2000 f=500 committee c=100: Pr[>= c/3 corrupted] = 2.449e-02
+n=2000 f=500 committee c=200: Pr[>= c/3 corrupted] = 2.786e-03
+n=2000 f=500 committee c=400: Pr[>= c/3 corrupted] = 1.168e-05
+n=2000 f=400 committee c=100: Pr[>= c/3 corrupted] = 5.333e-04
+n=2000 f=400 committee c=200: Pr[>= c/3 corrupted] = 1.466e-06
+n=2000 f=400 committee c=400: Pr[>= c/3 corrupted] = 4.613e-13
+PRSS keys per party: n=16,t=5: 3003  n=100,t=33: 1.97e+26

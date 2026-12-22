@@ -1,0 +1,53 @@
+== reference rows (same model) ==
+v2 P-R4096 (f+1 dealers, collinear g=8, Q=2^40) d=4096 q=62b | core-SVP ek 218 ct 203 | mpk  31.1 ct  72.9 | omega  31.00 rel  62.00 KiB (w=1)
+v2-like at d=2048 (their P-R2048)              d=2048 q=61b | core-SVP ek  86 ct  79 | mpk  15.3 ct  35.6 | omega  15.25 rel  30.50 KiB (w=1)
+== n=100: ring degree x dealing model x Q ==
+d=2304 Q=2^40 as v2 dealing (1+f*8)            d=2304 q=61b | core-SVP ek 102 ct  94 | mpk  17.2 ct  40.6 | omega  17.16 rel  34.31 KiB (w=1)
+d=2304 Q=2^40 extraction L=16 (s_min 4)        d=2304 q=59b | core-SVP ek 107 ct  99 | mpk  16.7 ct  39.2 | omega  16.59 rel  33.19 KiB (w=1)
+d=2304 Q=2^40 extraction, gamma=2 slack        d=2304 q=57b | core-SVP ek 113 ct 104 | mpk  16.1 ct  37.8 | omega  16.03 rel  32.06 KiB (w=1)
+d=2304 Q=2^30 as v2 dealing (1+f*8)            d=2304 q=56b | core-SVP ek 116 ct 107 | mpk  15.8 ct  38.7 | omega  15.75 rel  31.50 KiB (w=1)
+d=2304 Q=2^30 extraction L=16 (s_min 4)        d=2304 q=54b | core-SVP ek 122 ct 112 | mpk  15.2 ct  37.2 | omega  15.19 rel  30.38 KiB (w=1)
+d=2304 Q=2^30 extraction, gamma=2 slack        d=2304 q=52b | core-SVP ek 129 ct 118 | mpk  14.7 ct  35.8 | omega  14.62 rel  29.25 KiB (w=1)
+d=2592 Q=2^40 as v2 dealing (1+f*8)            d=2592 q=61b | core-SVP ek 120 ct 112 | mpk  19.4 ct  45.7 | omega  19.30 rel  38.60 KiB (w=1)
+d=2592 Q=2^40 extraction L=16 (s_min 4)        d=2592 q=59b | core-SVP ek 126 ct 117 | mpk  18.7 ct  44.1 | omega  18.67 rel  37.34 KiB (w=1)
+d=2592 Q=2^40 extraction, gamma=2 slack        d=2592 q=57b | core-SVP ek 133 ct 123 | mpk  18.1 ct  42.5 | omega  18.04 rel  36.07 KiB (w=1)
+d=2592 Q=2^30 as v2 dealing (1+f*8)            d=2592 q=56b | core-SVP ek 136 ct 126 | mpk  17.8 ct  43.1 | omega  17.72 rel  35.44 KiB (w=1)
+d=2592 Q=2^30 extraction L=16 (s_min 4)        d=2592 q=54b | core-SVP ek 143 ct 132 | mpk  17.1 ct  41.5 | omega  17.09 rel  34.17 KiB (w=1)
+d=2592 Q=2^30 extraction, gamma=2 slack        d=2592 q=52b | core-SVP ek 151 ct 139 | mpk  16.5 ct  40.3 | omega  16.45 rel  32.91 KiB (w=1)
+d=3072 Q=2^40 as v2 dealing (1+f*8)            d=3072 q=61b | core-SVP ek 152 ct 141 | mpk  22.9 ct  54.0 | omega  22.88 rel  45.75 KiB (w=1)
+d=3072 Q=2^40 extraction L=16 (s_min 4)        d=3072 q=59b | core-SVP ek 159 ct 147 | mpk  22.2 ct  52.2 | omega  22.12 rel  44.25 KiB (w=1)
+d=3072 Q=2^40 extraction, gamma=2 slack        d=3072 q=57b | core-SVP ek 167 ct 154 | mpk  21.4 ct  50.2 | omega  21.38 rel  42.75 KiB (w=1)
+d=3072 Q=2^30 as v2 dealing (1+f*8)            d=3072 q=56b | core-SVP ek 171 ct 158 | mpk  21.1 ct  51.0 | omega  21.00 rel  42.00 KiB (w=1)
+d=3072 Q=2^30 extraction L=16 (s_min 4)        d=3072 q=54b | core-SVP ek 180 ct 166 | mpk  20.3 ct  49.2 | omega  20.25 rel  40.50 KiB (w=1)
+d=3072 Q=2^30 extraction, gamma=2 slack        d=3072 q=53b | core-SVP ek 185 ct 170 | mpk  19.9 ct  48.0 | omega  19.88 rel  39.75 KiB (w=1)
+== n=2000 ==
+d=2304 Q=2^40 f+1=667 dealers collinear        d=2304 q=65b | core-SVP ek  93 ct  86 | mpk  18.3 ct  43.4 | omega  18.28 rel  36.56 KiB (w=1)
+d=2304 Q=2^40 extraction L=333 worst-case      d=2304 q=61b | core-SVP ek 102 ct  94 | mpk  17.2 ct  40.6 | omega  17.16 rel  34.31 KiB (w=1)
+d=2304 Q=2^40 extraction L=333 tail 2^-40      d=2304 q=59b | core-SVP ek 107 ct  99 | mpk  16.7 ct  39.2 | omega  16.59 rel  33.19 KiB (w=1)
+d=2304 Q=2^30 f+1=667 dealers collinear        d=2304 q=60b | core-SVP ek 105 ct  97 | mpk  16.9 ct  41.5 | omega  16.88 rel  33.75 KiB (w=1)
+d=2304 Q=2^30 extraction L=333 worst-case      d=2304 q=56b | core-SVP ek 116 ct 107 | mpk  15.8 ct  38.7 | omega  15.75 rel  31.50 KiB (w=1)
+d=2304 Q=2^30 extraction L=333 tail 2^-40      d=2304 q=54b | core-SVP ek 122 ct 112 | mpk  15.2 ct  37.2 | omega  15.19 rel  30.38 KiB (w=1)
+d=2592 Q=2^40 f+1=667 dealers collinear        d=2592 q=65b | core-SVP ek 110 ct 102 | mpk  20.6 ct  48.8 | omega  20.57 rel  41.13 KiB (w=1)
+d=2592 Q=2^40 extraction L=333 worst-case      d=2592 q=61b | core-SVP ek 120 ct 112 | mpk  19.4 ct  45.7 | omega  19.30 rel  38.60 KiB (w=1)
+d=2592 Q=2^40 extraction L=333 tail 2^-40      d=2592 q=59b | core-SVP ek 126 ct 117 | mpk  18.7 ct  44.0 | omega  18.67 rel  37.34 KiB (w=1)
+d=2592 Q=2^30 f+1=667 dealers collinear        d=2592 q=60b | core-SVP ek 123 ct 114 | mpk  19.0 ct  46.6 | omega  18.98 rel  37.97 KiB (w=1)
+d=2592 Q=2^30 extraction L=333 worst-case      d=2592 q=56b | core-SVP ek 136 ct 126 | mpk  17.8 ct  43.4 | omega  17.72 rel  35.44 KiB (w=1)
+d=2592 Q=2^30 extraction L=333 tail 2^-40      d=2592 q=54b | core-SVP ek 143 ct 132 | mpk  17.1 ct  41.8 | omega  17.09 rel  34.17 KiB (w=1)
+d=3072 Q=2^40 f+1=667 dealers collinear        d=3072 q=66b | core-SVP ek 136 ct 127 | mpk  24.8 ct  58.5 | omega  24.75 rel  49.50 KiB (w=1)
+d=3072 Q=2^40 extraction L=333 worst-case      d=3072 q=62b | core-SVP ek 148 ct 138 | mpk  23.3 ct  54.8 | omega  23.25 rel  46.50 KiB (w=1)
+d=3072 Q=2^40 extraction L=333 tail 2^-40      d=3072 q=60b | core-SVP ek 156 ct 144 | mpk  22.6 ct  52.9 | omega  22.50 rel  45.00 KiB (w=1)
+d=3072 Q=2^30 f+1=667 dealers collinear        d=3072 q=61b | core-SVP ek 152 ct 141 | mpk  22.9 ct  55.9 | omega  22.88 rel  45.75 KiB (w=1)
+d=3072 Q=2^30 extraction L=333 worst-case      d=3072 q=57b | core-SVP ek 167 ct 154 | mpk  21.4 ct  52.2 | omega  21.38 rel  42.75 KiB (w=1)
+d=3072 Q=2^30 extraction L=333 tail 2^-40      d=3072 q=55b | core-SVP ek 175 ct 162 | mpk  20.7 ct  50.3 | omega  20.62 rel  41.25 KiB (w=1)
+== packing: message sizes for chosen widths (privacy p, robust e, width w): p + 2e + 2(w-1) <= n-1 ==
+  n= 100 privacy   33 robust   33 -> max width w =   1 ; reconstruction needs   34 shares
+  n= 100 privacy   33 robust   22 -> max width w =  12 ; reconstruction needs   56 shares
+  n= 100 privacy   33 robust   16 -> max width w =  18 ; reconstruction needs   68 shares
+  n= 100 privacy   44 robust   16 -> max width w =  12 ; reconstruction needs   67 shares
+  n= 100 privacy   66 robust   16 -> max width w =   1 ; reconstruction needs   67 shares
+  n=2000 privacy  666 robust  666 -> max width w =   1 ; reconstruction needs  667 shares
+  n=2000 privacy  666 robust  500 -> max width w = 167 ; reconstruction needs  999 shares
+  n=2000 privacy  666 robust  333 -> max width w = 334 ; reconstruction needs 1333 shares
+  n=2000 privacy 1000 robust  333 -> max width w = 167 ; reconstruction needs 1333 shares
+  n=2000 privacy 1135 robust  333 -> max width w = 100 ; reconstruction needs 1334 shares
+  n=2000 privacy 1333 robust  333 -> max width w =   1 ; reconstruction needs 1334 shares

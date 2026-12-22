@@ -1,0 +1,18 @@
+  n=100 f=33 D=66 pattern=full: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 6.5s, lattice dim 173, KeyValid: True, recovered s == s: True, total 6.5s
+  n=100 f=33 D=66 pattern=rank1: 33 wrong shares, error rank r=1, naive interpolation valid: False, LLL 0.0s, lattice dim 45, KeyValid: True, recovered s == s: True, total 0.0s
+  n=100 f=33 D=66 pattern=half: 33 wrong shares, error rank r=18, naive interpolation valid: False, LLL 1.4s, lattice dim 113, KeyValid: True, recovered s == s: True, total 1.4s
+  n=100 f=33 D=66 pattern=coords: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 3.6s, lattice dim 173, KeyValid: True, recovered s == s: True, total 3.6s
+  frame: true polynomial agrees with 67 shares, alternative polynomial agrees with 67 shares, alternative constant term == s: True
+  n=100 f=33 D=66 pattern=frame: 33 wrong shares, error rank r=32, naive interpolation valid: False, LLL 5.6s, lattice dim 169, KeyValid: True, recovered s == s: True, total 5.6s
+  n=100 f=33 D=66 pattern=full: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 6.2s, lattice dim 173, KeyValid: True, recovered s == s: True, total 6.2s
+  n=100 f=33 D=66 pattern=rank1: 33 wrong shares, error rank r=1, naive interpolation valid: False, LLL 0.0s, lattice dim 45, KeyValid: True, recovered s == s: True, total 0.0s
+  n=100 f=33 D=66 pattern=half: 33 wrong shares, error rank r=18, naive interpolation valid: False, LLL 1.3s, lattice dim 113, KeyValid: True, recovered s == s: True, total 1.3s
+  n=100 f=33 D=66 pattern=coords: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 2.9s, lattice dim 173, KeyValid: True, recovered s == s: True, total 3.0s
+  frame: true polynomial agrees with 67 shares, alternative polynomial agrees with 67 shares, alternative constant term == s: True
+  n=100 f=33 D=66 pattern=frame: 33 wrong shares, error rank r=32, naive interpolation valid: False, LLL 5.6s, lattice dim 169, KeyValid: True, recovered s == s: True, total 5.6s
+  n=100 f=33 D=66 pattern=full: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 6.1s, lattice dim 173, KeyValid: True, recovered s == s: True, total 6.1s
+  n=100 f=33 D=66 pattern=rank1: 33 wrong shares, error rank r=1, naive interpolation valid: False, LLL 0.0s, lattice dim 45, KeyValid: True, recovered s == s: True, total 0.0s
+  n=100 f=33 D=66 pattern=half: 33 wrong shares, error rank r=18, naive interpolation valid: False, LLL 1.3s, lattice dim 113, KeyValid: True, recovered s == s: True, total 1.3s
+  n=100 f=33 D=66 pattern=coords: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 3.4s, lattice dim 173, KeyValid: True, recovered s == s: True, total 3.4s
+  frame: true polynomial agrees with 67 shares, alternative polynomial agrees with 67 shares, alternative constant term == s: True
+  n=100 f=33 D=66 pattern=frame: 33 wrong shares, error rank r=32, naive interpolation valid: False, LLL 5.8s, lattice dim 169, KeyValid: True, recovered s == s: True, total 5.8s

@@ -1,0 +1,16 @@
+n=100 f=33 |H|=67 entries in (-1, 1)
+  L=   4 (n/L=25.00 dealings/output) s_min/entry-rms: fixed-H min 5.87 mean 6.75 | greedy-adaptive min 0.00 | ratio total/honest: all-honest 1.48, active(gamma=8) 6.92 [fixed-H mean]
+  L=   8 (n/L=12.50 dealings/output) s_min/entry-rms: fixed-H min 4.88 mean 5.83 | greedy-adaptive min 0.00 | ratio total/honest: all-honest 1.72, active(gamma=8) 8.01 [fixed-H mean]
+  L=  16 (n/L= 6.25 dealings/output) s_min/entry-rms: fixed-H min 3.92 mean 4.43 | greedy-adaptive min 1.36 | ratio total/honest: all-honest 2.26, active(gamma=8) 10.53 [fixed-H mean]
+  L=  24 (n/L= 4.17 dealings/output) s_min/entry-rms: fixed-H min 2.83 mean 3.42 | greedy-adaptive min 0.90 | ratio total/honest: all-honest 2.92, active(gamma=8) 13.64 [fixed-H mean]
+  L=  33 (n/L= 3.03 dealings/output) s_min/entry-rms: fixed-H min 1.98 mean 2.59 | greedy-adaptive min 0.44 | ratio total/honest: all-honest 3.85, active(gamma=8) 17.99 [fixed-H mean]
+n=100 f=33 |H|=67 entries in (-2, 2)
+  L=   8 (n/L=12.50 dealings/output) s_min/entry-rms: fixed-H min 5.31 mean 5.98 | greedy-adaptive min 2.43 | ratio total/honest: all-honest 1.67, active(gamma=8) 7.81 [fixed-H mean]
+  L=  16 (n/L= 6.25 dealings/output) s_min/entry-rms: fixed-H min 3.67 mean 4.69 | greedy-adaptive min 1.49 | ratio total/honest: all-honest 2.13, active(gamma=8) 9.96 [fixed-H mean]
+  L=  33 (n/L= 3.03 dealings/output) s_min/entry-rms: fixed-H min 2.32 mean 2.74 | greedy-adaptive min 0.41 | ratio total/honest: all-honest 3.65, active(gamma=8) 17.06 [fixed-H mean]
+n=2000 f=666 |H|=1334 entries in (-1, 1)
+  L= 128 (n/L=15.62 dealings/output) s_min/entry-rms: fixed-H min 23.93 mean 24.14 | greedy-adaptive min 10.81 | ratio total/honest: all-honest 1.85, active(gamma=8) 8.68 [fixed-H mean]
+  L= 333 (n/L= 6.01 dealings/output) s_min/entry-rms: fixed-H min 17.06 mean 17.28 | greedy-adaptive min 6.39 | ratio total/honest: all-honest 2.59, active(gamma=8) 12.14 [fixed-H mean]
+  L= 500 (n/L= 4.00 dealings/output) s_min/entry-rms: fixed-H min 13.48 mean 13.63 | greedy-adaptive min 4.04 | ratio total/honest: all-honest 3.28, active(gamma=8) 15.39 [fixed-H mean]
+  L= 667 (n/L= 3.00 dealings/output) s_min/entry-rms: fixed-H min 10.27 mean 10.31 | greedy-adaptive min 2.29 | ratio total/honest: all-honest 4.34, active(gamma=8) 20.34 [fixed-H mean]
+reference: as built, one honest dealer out of f+1 -> honest width 1*sigma; total/honest all-honest sqrt(f+1) = 5.8 (n=100), 25.8 (n=2000); active collinear 1+f*8 = 265, 5329

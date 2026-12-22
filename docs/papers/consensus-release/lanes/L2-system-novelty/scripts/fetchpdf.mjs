@@ -1,0 +1,13 @@
+import { chromium } from "~/tools/playwright/node_modules/playwright/index.mjs";
+const [url, out] = process.argv.slice(2);
+const browser = await chromium.launch({ headless: true });
+const ctx = await browser.newContext({ acceptDownloads: true, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36" });
+const page = await ctx.newPage();
+await page.goto(url.replace(/\.pdf$/, ""), { waitUntil: "domcontentloaded", timeout: 30000 }).catch(e=>console.log("goto", e.message));
+await page.waitForTimeout(6000);
+const r = await ctx.request.get(url, { timeout: 30000 });
+const b = await r.body();
+const fs = await import("fs");
+fs.writeFileSync(out, b);
+console.log(r.status(), r.headers()["content-type"], b.length);
+await browser.close();

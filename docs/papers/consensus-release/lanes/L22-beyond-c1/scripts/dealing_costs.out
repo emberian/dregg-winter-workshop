@@ -1,0 +1,63 @@
+== any-trust dealer sampling: log2 Pr[no honest dealer among c] ==
+  n=100 f=33 c= 16 : 2^-30.1
+  n=100 f=33 c= 24 : 2^-50.9
+  n=100 f=33 c= 32 : 2^-81.8
+  n=100 f=33 c= 34 : 2^-inf
+  n=100 f=33 c= 48 : 2^-inf
+  n=100 f=33 c= 64 : 2^-inf
+  n=100 f=33 c= 81 : 2^-inf
+  n=100 f=33 c= 96 : 2^-inf
+  n=100 f=33 c=128 : 2^-inf
+  n=2000 f=666 c= 16 : 2^-25.6
+  n=2000 f=666 c= 24 : 2^-38.5
+  n=2000 f=666 c= 32 : 2^-51.5
+  n=2000 f=666 c= 34 : 2^-54.8
+  n=2000 f=666 c= 48 : 2^-77.8
+  n=2000 f=666 c= 64 : 2^-104.6
+  n=2000 f=666 c= 81 : 2^-133.4
+  n=2000 f=666 c= 96 : 2^-159.3
+  n=2000 f=666 c=128 : 2^-215.9
+== n=100 t=67 K8 (kd=2048, q=53 bits) ==
+A  as built: f+1 dealers, full P_z broadcast               dealings/slot   34.00 | p2p    1394.5 KiB + bcast    1928.4 KiB =    3323.0 KiB/validator/slot  (bench-style total/n:    1413.8 KiB)
+B  + compressed broadcast (1 combined polynomial)          dealings/slot   34.00 | p2p    1394.5 KiB + bcast     131.5 KiB =    1526.0 KiB/validator/slot  (bench-style total/n:    1395.8 KiB)
+C  + seed-derived shares for t-1 recipients                dealings/slot   34.00 | p2p     474.1 KiB + bcast     131.5 KiB =     605.6 KiB/validator/slot  (bench-style total/n:     475.5 KiB)
+E  batched extraction, all n deal, L=n/6 (B+C)             dealings/slot    6.25 | p2p      87.2 KiB + bcast      24.2 KiB =     111.3 KiB/validator/slot  (bench-style total/n:      87.4 KiB)
+E  batched extraction, all n deal, L=n/3 (B+C)             dealings/slot    3.03 | p2p      42.3 KiB + bcast      11.7 KiB =      54.0 KiB/validator/slot  (bench-style total/n:      42.4 KiB)
+F  E(L=n/3) + C1' shares (only p1 shared)                  dealings/slot    3.03 | p2p      14.3 KiB + bcast       5.9 KiB =      20.2 KiB/validator/slot  (bench-style total/n:      14.4 KiB)
+   C1-Fork2 (K=2) doubles every row above.
+== n=100 t=67 K10 (kd=2560, q=61 bits) ==
+A  as built: f+1 dealers, full P_z broadcast               dealings/slot   34.00 | p2p    1991.7 KiB + bcast    2208.9 KiB =    4200.6 KiB/validator/slot  (bench-style total/n:    2013.7 KiB)
+B  + compressed broadcast (1 combined polynomial)          dealings/slot   34.00 | p2p    1991.7 KiB + bcast     140.2 KiB =    2131.9 KiB/validator/slot  (bench-style total/n:    1993.1 KiB)
+C  + seed-derived shares for t-1 recipients                dealings/slot   34.00 | p2p     677.2 KiB + bcast     140.2 KiB =     817.4 KiB/validator/slot  (bench-style total/n:     678.6 KiB)
+E  batched extraction, all n deal, L=n/6 (B+C)             dealings/slot    6.25 | p2p     124.5 KiB + bcast      25.8 KiB =     150.3 KiB/validator/slot  (bench-style total/n:     124.7 KiB)
+E  batched extraction, all n deal, L=n/3 (B+C)             dealings/slot    3.03 | p2p      60.4 KiB + bcast      12.5 KiB =      72.9 KiB/validator/slot  (bench-style total/n:      60.5 KiB)
+F  E(L=n/3) + C1' shares (only p1 shared)                  dealings/slot    3.03 | p2p      20.4 KiB + bcast       6.2 KiB =      26.6 KiB/validator/slot  (bench-style total/n:      20.4 KiB)
+   C1-Fork2 (K=2) doubles every row above.
+== n=2000 t=1334 K10N (kd=2560, q=62 bits) ==
+A  as built: f+1 dealers, full P_z broadcast               dealings/slot  667.00 | p2p   39874.1 KiB + bcast  862702.0 KiB =  902576.1 KiB/validator/slot  (bench-style total/n:   40305.4 KiB)
+B  + compressed broadcast (1 combined polynomial)          dealings/slot  667.00 | p2p   39874.1 KiB + bcast   29160.4 KiB =   69034.5 KiB/validator/slot  (bench-style total/n:   39888.7 KiB)
+C  + seed-derived shares for t-1 recipients                dealings/slot  667.00 | p2p   13298.0 KiB + bcast   29160.4 KiB =   42458.4 KiB/validator/slot  (bench-style total/n:   13312.6 KiB)
+D  any-trust sample of 64 dealers (B+C)                    dealings/slot   64.00 | p2p    1276.0 KiB + bcast    2798.0 KiB =    4074.0 KiB/validator/slot  (bench-style total/n:    1277.4 KiB)
+D' any-trust sample of 96 dealers (B+C)                    dealings/slot   96.00 | p2p    1914.0 KiB + bcast    4197.0 KiB =    6111.0 KiB/validator/slot  (bench-style total/n:    1916.1 KiB)
+E  batched extraction, all n deal, L=n/6 (B+C)             dealings/slot    6.01 | p2p     119.7 KiB + bcast     262.6 KiB =     382.3 KiB/validator/slot  (bench-style total/n:     119.9 KiB)
+E  batched extraction, all n deal, L=n/3 (B+C)             dealings/slot    3.00 | p2p      59.9 KiB + bcast     131.3 KiB =     191.2 KiB/validator/slot  (bench-style total/n:      59.9 KiB)
+F  E(L=n/3) + C1' shares (only p1 shared)                  dealings/slot    3.00 | p2p      20.2 KiB + bcast      65.6 KiB =      85.9 KiB/validator/slot  (bench-style total/n:      20.3 KiB)
+   C1-Fork2 (K=2) doubles every row above.
+== improved-parameter variants (kd=2048, q=49 bits: Q=2^30) ==
+n=100 E (L=n/3), q=49b kd=2048                             dealings/slot    3.03 | p2p      39.1 KiB + bcast      11.7 KiB =      50.8 KiB/validator/slot  (bench-style total/n:      39.2 KiB)
+n=100 F (C1', L=n/3), q=49b kd=2048                        dealings/slot    3.03 | p2p      13.2 KiB + bcast       5.9 KiB =      19.1 KiB/validator/slot  (bench-style total/n:      13.3 KiB)
+n=2000 E (L=n/3), q=49b kd=2048                            dealings/slot    3.00 | p2p      38.3 KiB + bcast     115.7 KiB =     153.9 KiB/validator/slot  (bench-style total/n:      38.3 KiB)
+n=2000 F (C1', L=n/3), q=49b kd=2048                       dealings/slot    3.00 | p2p      13.0 KiB + bcast      57.8 KiB =      70.8 KiB/validator/slot  (bench-style total/n:      13.0 KiB)
+== DKG (one-off per master key): per-validator received, shares only ==
+  K8 module      n= 100 all n dealers         :      20.7 MiB/validator
+  K8 module      n= 100 f+1 dealers           :       7.0 MiB/validator
+  K8 module      n= 100 96 any-trust dealers  :      19.9 MiB/validator
+  rank-1 d=2048  n= 100 all n dealers         :       2.6 MiB/validator
+  rank-1 d=2048  n= 100 f+1 dealers           :       0.9 MiB/validator
+  rank-1 d=2048  n= 100 96 any-trust dealers  :       2.5 MiB/validator
+  K10N module    n=2000 all n dealers         :     756.8 MiB/validator
+  K10N module    n=2000 f+1 dealers           :     252.4 MiB/validator
+  K10N module    n=2000 96 any-trust dealers  :      36.3 MiB/validator
+  rank-1 d=2048  n=2000 all n dealers         :      60.5 MiB/validator
+  rank-1 d=2048  n=2000 f+1 dealers           :      20.2 MiB/validator
+  rank-1 d=2048  n=2000 96 any-trust dealers  :       2.9 MiB/validator

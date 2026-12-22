@@ -1,0 +1,24 @@
+  n=100 f=33 D=66 pattern=full: 33 wrong shares, error rank r=33, naive interpolation valid: False, LLL 1.1s, lattice dim 79, KeyValid: True, recovered s == s: True, total 1.1s
+  n=199 f=66 D=132 pattern=full: 66 wrong shares, error rank r=66, naive interpolation valid: False, LLL 15.3s, lattice dim 177, KeyValid: True, recovered s == s: True, total 15.4s
+  n=250 pattern=full: rank r=83, lattice dim 194: LLL did NOT expose the key (min row norm^2 11082241)
+  n=250 pattern=full: rank r=83, lattice dim 244: LLL did NOT expose the key (min row norm^2 11082241)
+  n=301 pattern=full: rank r=100, lattice dim 251: LLL did NOT expose the key (min row norm^2 11082241)
+Traceback (most recent call last):
+  File "<scratch>", line 224, in <module>
+    run(n, p, seed, m_fixed=m_fixed)
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<scratch>", line 196, in run
+    R = gp_lll(Bas)
+  File "<scratch>", line 100, in gp_lll
+    raise RuntimeError("gp failed: " + out.stderr[:500])
+RuntimeError: gp failed:   ***   at top-level: R=M*qflll(M)
+  ***                     ^--------
+  *** qflll: the PARI stack overflows !
+  current stack size: 2000000000 (1907.349 Mbytes)
+  [hint] set 'parisizemax' to a nonzero value in your GPRC
+
+... skipping file '/var/folders/r8/kfrtq04d5dq_f50zm3tx3phw0000gn/T/tmpwogil_8w/m.gp'
+  ***   at top-level: for(j=1,matsize(R)[2],print(Vec(R[,j])))
+  ***                         ^--------------------------------
+  *** matsize: incorrect type in matsize (t_POL).
+

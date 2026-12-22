@@ -1,0 +1,6 @@
+GF(q) n=16 l=3 f=5 D=7: bits 0/1 = [308, 292], sign-flip gives 1-b in 200/200
+  per-party inbound per packed block: 1 element (U(alpha_j)) vs l=3 public values
+GF(q) n=31 l=6 f=10 D=15: bits 0/1 = [290, 310], sign-flip gives 1-b in 100/100
+  per-party inbound per packed block: 1 element (U(alpha_j)) vs l=6 public values
+GF(q^2) (i^2=3): 20000 uniform nonzero x -> bits {1: 10066, 0: 9934}; bits lie in GF(q)
+  GF(q^2) has 11082240 nonzero points -> up to 11082240 parties+slots (vs 3328 in GF(q))

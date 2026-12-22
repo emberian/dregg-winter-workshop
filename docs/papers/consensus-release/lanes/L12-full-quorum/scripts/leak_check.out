@@ -1,0 +1,34 @@
+toy: m = 3 (stands for 768); leak = number of dimensions of s fixed by the view (0 = nothing, m = all)
+
+n=7 f=2 d=2f=4
+  coalition  0:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  1:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  2:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  3:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  4:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  5:  V1 (e shared at degree d) leak 3   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+
+n=10 f=3 d=2f=6
+  coalition  0:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  1:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  2:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  3:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  4:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  5:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  6:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  7:  V1 (e shared at degree d) leak 3   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+
+n=13 f=4 d=2f=8
+  coalition  0:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  1:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  2:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  3:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  4:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 0   V3 (no e) leak 3
+  coalition  5:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  6:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  7:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  8:  V1 (e shared at degree d) leak 0   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+  coalition  9:  V1 (e shared at degree d) leak 3   V2 (e shared at degree f) leak 3   V3 (no e) leak 3
+
+binding: T_j = A s_j + e_j has q^m openings (s', T_j - A s'); requiring a SHORT e' still leaves one opening per short w,
+         s' = s_j + A^{-1} w, because A is square and invertible. So T_j does not bind the share in any variant.

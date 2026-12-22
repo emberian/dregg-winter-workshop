@@ -1,0 +1,9 @@
+ML-KEM-768 secret key, robust against f wrong shares, no commitments:
+n= 100 f= 33 m= 24 w=256: privacy   40 (1.21 f), release share   72 elements =    108 B (unpacked 1152 B) fits GF(3329)
+n= 100 f= 33 m= 16 w=128: privacy   41 (1.24 f), release share   96 elements =    144 B (unpacked 1152 B) fits GF(3329)
+n= 100 f= 33 m= 64 w=768: privacy   44 (1.33 f), release share   64 elements =     96 B (unpacked 1152 B) needs GF(3329^2) points
+n= 100 f= 33 m= 64 w=256: privacy   52 (1.58 f), release share  192 elements =    288 B (unpacked 1152 B) needs GF(3329^2) points
+n= 400 f=133 m= 64 w=768: privacy  213 (1.60 f), release share   64 elements =     96 B (unpacked 1152 B) needs GF(3329^2) points
+n=2000 f=666 m= 64 w=768: privacy 1115 (1.67 f), release share   64 elements =     96 B (unpacked 1152 B) needs GF(3329^2) points
+n=2000 f=666 m= 32 w=768: privacy 1034 (1.55 f), release share   32 elements =     48 B (unpacked 1152 B) needs GF(3329^2) points
+n=2000 f=666 m=128 w=768: privacy 1176 (1.77 f), release share  128 elements =    192 B (unpacked 1152 B) needs GF(3329^2) points

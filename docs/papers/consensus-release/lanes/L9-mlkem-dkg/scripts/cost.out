@@ -1,0 +1,70 @@
+=== thresholds at n = 3f+1, privacy-first packing (t = f, D = f + ell - 1)
+n=   16 f=   5 ell=   1: D=   5 learn-nothing<=    5 partial-from    6 full-from    6 | gen live vs    5 silent | release unique-decode errs    5 | GS+KeyValid ok at f errs: True
+n=   16 f=   5 ell=   2: D=   6 learn-nothing<=    5 partial-from    6 full-from    7 | gen live vs    3 silent | release unique-decode errs    4 | GS+KeyValid ok at f errs: True
+n=   16 f=   5 ell=   3: D=   7 learn-nothing<=    5 partial-from    6 full-from    8 | gen live vs    1 silent | release unique-decode errs    4 | GS+KeyValid ok at f errs: True
+n=  100 f=  33 ell=   1: D=  33 learn-nothing<=   33 partial-from   34 full-from   34 | gen live vs   33 silent | release unique-decode errs   33 | GS+KeyValid ok at f errs: True
+n=  100 f=  33 ell=   4: D=  36 learn-nothing<=   33 partial-from   34 full-from   37 | gen live vs   27 silent | release unique-decode errs   31 | GS+KeyValid ok at f errs: True
+n=  100 f=  33 ell=   8: D=  40 learn-nothing<=   33 partial-from   34 full-from   41 | gen live vs   19 silent | release unique-decode errs   29 | GS+KeyValid ok at f errs: True
+n=  100 f=  33 ell=  12: D=  44 learn-nothing<=   33 partial-from   34 full-from   45 | gen live vs   11 silent | release unique-decode errs   27 | GS+KeyValid ok at f errs: True
+n=  100 f=  33 ell=  17: D=  49 learn-nothing<=   33 partial-from   34 full-from   50 | gen live vs    1 silent | release unique-decode errs   25 | GS+KeyValid ok at f errs: False
+n= 2000 f= 666 ell=   1: D= 666 learn-nothing<=  666 partial-from  667 full-from  667 | gen live vs  667 silent | release unique-decode errs  666 | GS+KeyValid ok at f errs: True
+n= 2000 f= 666 ell=  50: D= 715 learn-nothing<=  666 partial-from  667 full-from  716 | gen live vs  569 silent | release unique-decode errs  642 | GS+KeyValid ok at f errs: True
+n= 2000 f= 666 ell= 100: D= 765 learn-nothing<=  666 partial-from  667 full-from  766 | gen live vs  469 silent | release unique-decode errs  617 | GS+KeyValid ok at f errs: True
+n= 2000 f= 666 ell= 223: D= 888 learn-nothing<=  666 partial-from  667 full-from  889 | gen live vs  223 silent | release unique-decode errs  555 | GS+KeyValid ok at f errs: True
+n= 2000 f= 666 ell= 333: D= 998 learn-nothing<=  666 partial-from  667 full-from  999 | gen live vs    3 silent | release unique-decode errs  500 | GS+KeyValid ok at f errs: False
+
+=== liveness-first packing (D = f): early-decryption coalition sizes
+n=   16 f=   5 ell=   2: learn-nothing<=    4, partial from    5, full from    6; chain safety breaks at 6
+n=   16 f=   5 ell=   3: learn-nothing<=    3, partial from    4, full from    6; chain safety breaks at 6
+n=  100 f=  33 ell=   4: learn-nothing<=   30, partial from   31, full from   34; chain safety breaks at 34
+n=  100 f=  33 ell=  12: learn-nothing<=   22, partial from   23, full from   34; chain safety breaks at 34
+n=  100 f=  33 ell=  25: learn-nothing<=    9, partial from   10, full from   34; chain safety breaks at 34
+n= 2000 f= 666 ell= 100: learn-nothing<=  567, partial from  568, full from  667; chain safety breaks at 667
+n= 2000 f= 666 ell= 223: learn-nothing<=  444, partial from  445, full from  667; chain safety breaks at 667
+n= 2000 f= 666 ell= 500: learn-nothing<=  167, partial from  168, full from  667; chain safety breaks at 667
+
+=== corruption-gap form: both privacy and liveness at f' = floor((n-2ell+1)/3)
+n=   16 ell=   2: f'=   4 (chain f=5)
+n=   16 ell=   3: f'=   3 (chain f=5)
+n=  100 ell=   4: f'=  31 (chain f=33)
+n=  100 ell=   8: f'=  28 (chain f=33)
+n=  100 ell=  12: f'=  25 (chain f=33)
+n=  100 ell=  13: f'=  25 (chain f=33)
+n= 2000 ell= 100: f'= 600 (chain f=666)
+n= 2000 ell= 223: f'= 518 (chain f=666)
+n= 2000 ell= 250: f'= 500 (chain f=666)
+
+=== cost per key (active-with-abort estimate)
+n=   16 ell=   1: per validator     95.8 kB/key, network     1.53 MB/key, release  1200.0 B/validator | TSKE naive     35.2 kB/validator (      0.6 MB total), ENP24 round1   0.34 MB/party | A: ct    17.4 kB, release 64 B
+n=   16 ell=   3: per validator     40.7 kB/key, network     0.65 MB/key, release   400.5 B/validator | TSKE naive     35.2 kB/validator (      0.6 MB total), ENP24 round1   0.34 MB/party | A: ct    17.4 kB, release 64 B
+n=  100 ell=   1: per validator    102.7 kB/key, network    10.27 MB/key, release  1200.0 B/validator | TSKE naive    220.2 kB/validator (     22.0 MB total), ENP24 round1   1.90 MB/party | A: ct   108.8 kB, release 64 B
+n=  100 ell=  12: per validator     11.0 kB/key, network     1.10 MB/key, release   100.5 B/validator | TSKE naive    220.2 kB/validator (     22.0 MB total), ENP24 round1   1.90 MB/party | A: ct   108.8 kB, release 64 B
+n= 2000 ell=   1: per validator    104.0 kB/key, network   207.96 MB/key, release  1200.0 B/validator | TSKE naive   4403.2 kB/validator (   8806.4 MB total), ENP24 round1  37.35 MB/party | A: ct  2176.0 kB, release 64 B
+n= 2000 ell= 223: per validator      0.8 kB/key, network     1.55 MB/key, release     7.5 B/validator | TSKE naive   4403.2 kB/validator (   8806.4 MB total), ENP24 round1  37.35 MB/party | A: ct  2176.0 kB, release 64 B
+
+=== per validator per day (keys/day: 7200 at 12 s, 216000 at 400 ms), one key per slot
+n=   16 ell=   1 12s  : MPC    0.690 GB/day (  0.064 Mbit/s), release-in-votes    8.64 MB/day | TSKE naive      0.25 GB/day
+n=   16 ell=   1 400ms: MPC   20.698 GB/day (  1.917 Mbit/s), release-in-votes  259.20 MB/day | TSKE naive      7.61 GB/day
+n=   16 ell=   3 12s  : MPC    0.293 GB/day (  0.027 Mbit/s), release-in-votes    2.88 MB/day | TSKE naive      0.25 GB/day
+n=   16 ell=   3 400ms: MPC    8.787 GB/day (  0.814 Mbit/s), release-in-votes   86.51 MB/day | TSKE naive      7.61 GB/day
+n=  100 ell=   1 12s  : MPC    0.740 GB/day (  0.068 Mbit/s), release-in-votes    8.64 MB/day | TSKE naive      1.59 GB/day
+n=  100 ell=   1 400ms: MPC   22.188 GB/day (  2.054 Mbit/s), release-in-votes  259.20 MB/day | TSKE naive     47.55 GB/day
+n=  100 ell=  12 12s  : MPC    0.079 GB/day (  0.007 Mbit/s), release-in-votes    0.72 MB/day | TSKE naive      1.59 GB/day
+n=  100 ell=  12 400ms: MPC    2.368 GB/day (  0.219 Mbit/s), release-in-votes   21.71 MB/day | TSKE naive     47.55 GB/day
+n= 2000 ell=   1 12s  : MPC    0.749 GB/day (  0.069 Mbit/s), release-in-votes    8.64 MB/day | TSKE naive     31.70 GB/day
+n= 2000 ell=   1 400ms: MPC   22.460 GB/day (  2.080 Mbit/s), release-in-votes  259.20 MB/day | TSKE naive    951.09 GB/day
+n= 2000 ell= 223 12s  : MPC    0.006 GB/day (  0.001 Mbit/s), release-in-votes    0.05 MB/day | TSKE naive     31.70 GB/day
+n= 2000 ell= 223 400ms: MPC    0.167 GB/day (  0.015 Mbit/s), release-in-votes    1.62 MB/day | TSKE naive    951.09 GB/day
+
+=== release traffic received per validator per key (all n votes gossiped)
+n=   16 ell=   1:      19.2 kB/key received; A:     1.0 kB; TSKE:     35.2 kB
+n=   16 ell=   3:       6.4 kB/key received; A:     1.0 kB; TSKE:     35.2 kB
+n=  100 ell=   1:     120.0 kB/key received; A:     6.4 kB; TSKE:    220.2 kB
+n=  100 ell=  12:      10.1 kB/key received; A:     6.4 kB; TSKE:    220.2 kB
+n= 2000 ell=   1:    2400.0 kB/key received; A:   128.0 kB; TSKE:   4403.2 kB
+n= 2000 ell= 223:      15.0 kB/key received; A:   128.0 kB; TSKE:   4403.2 kB
+
+=== unpacked generation + conversion of the released values (768 s coefficients + 32 z bytes) to packed storage
+n=   16 ell=   2 D=6: per validator   105.2 kB/key, network     1.68 MB/key; release  600.0 B sent,     9.6 kB received; GS+KeyValid decodes f errors: True; full recovery needs 7 (safety breaks at 6)
+n=  100 ell=  12 D=44: per validator   111.3 kB/key, network    11.13 MB/key; release  100.5 B sent,    10.1 kB received; GS+KeyValid decodes f errors: True; full recovery needs 45 (safety breaks at 34)
+n= 2000 ell= 223 D=888: per validator   112.4 kB/key, network   224.78 MB/key; release    7.5 B sent,    15.0 kB received; GS+KeyValid decodes f errors: True; full recovery needs 889 (safety breaks at 667)
