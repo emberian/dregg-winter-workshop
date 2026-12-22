@@ -891,9 +891,39 @@ theorem foldl_gaussCol_eq : ∀ (cols : List Nat) (mat inv : List Nat),
     obtain ⟨l1, l2⟩ := gaussColF_length mat inv c h1 h2
     exact foldl_gaussCol_eq cols _ _ l1 l2
 
+-- Evaluate the elimination in blocks. Quotation supplies intermediate
+-- *data* only. Each equality, including the first block from gramRowT,
+-- is checked by the kernel, so a wrong intermediate row fails the proof.
+private abbrev MatrixPair := List Nat × List Nat
+private def startRows : MatrixPair :=
+  ((List.range 64).map gramRowT, (List.range 64).map (2 ^ ·))
+
+private def rowsAfter (n : Nat) : MatrixPair :=
+  (List.range n).foldl gaussColF startRows
+
+private def rows16 : MatrixPair := by_elab return Lean.toExpr (rowsAfter 16)
+private def rows32 : MatrixPair := by_elab return Lean.toExpr (rowsAfter 32)
+private def rows48 : MatrixPair := by_elab return Lean.toExpr (rowsAfter 48)
+
+private theorem rowsAfter_add (n : Nat) :
+    rowsAfter (n + 16) = (List.range' n 16).foldl gaussColF (rowsAfter n) := by
+  unfold rowsAfter
+  rw [List.range_eq_range', ← List.range'_append_1, List.foldl_append,
+    Nat.zero_add, List.range_eq_range']
+
+private theorem rows16_eq : rowsAfter 16 = rows16 := by decide +kernel
+private theorem rows32_eq : rowsAfter 32 = rows32 := by
+  rw [rowsAfter_add 16, rows16_eq]
+  decide +kernel
+private theorem rows48_eq : rowsAfter 48 = rows48 := by
+  rw [rowsAfter_add 32, rows32_eq]
+  decide +kernel
+
 theorem dualBasisGJF_eq :
     ((List.range 64).foldl gaussColF ((List.range 64).map gramRowT, (List.range 64).map (2 ^ ·))).2 =
       dualLit := by
+  change (rowsAfter 64).2 = dualLit
+  rw [rowsAfter_add 48, rows48_eq]
   decide +kernel
 
 /-- The Gauss–Jordan inverse of the trace Gram matrix (`dualBasisGJ`, the Rust's
