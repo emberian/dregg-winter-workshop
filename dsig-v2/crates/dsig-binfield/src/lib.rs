@@ -22,6 +22,7 @@ pub mod geometric;
 pub mod gf64;
 mod lean_arena;
 pub mod merkle;
+pub mod multiplier;
 pub mod pcs;
 pub mod pcs_plan;
 pub mod poly;
