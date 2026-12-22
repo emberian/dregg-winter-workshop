@@ -4,17 +4,17 @@
 //!
 //! The committed table `U ∈ {0,1}^N`, `N = 2^(h+1)`, has two halves:
 //!
-//! * **hash region** `[0, 2^h)`: bits a binary-field protocol (a data-parallel Keccak / BLAKE3 /
-//!   XOR-AND GKR over `GF(2^128) = GF(2)[X]/(X^128 + X^7 + X^2 + X + 1)`) ends on, as one claim
-//!   `Σ_x eq(r_H, x) U(x) = v_h`.
+//! * **hash region** `[0, 2^h)`: bits a binary-field protocol (the batched Keccak GKR of
+//!   `dsig-keccak-gkr` through `crate::keccak_dovetail`, or any XOR-AND GKR) ends on, as one
+//!   claim `Σ_x eq(r_H, x) U(x) = v_h` over a [`HashField`].
 //! * **word region** `[2^h, 2^(h+1))`: `T` integers `a_t ∈ [0, M]`, each in
 //!   `n = ⌊log₂ M⌋ + 1` bits with Dovetail's top weight `M + 1 - 2^(n-1)` on the last bit
 //!   (Lemma 3.1), and one integer balance claim `Σ_t a_t = S`.
 //!
 //! **Binary-to-prime lift (Lemma 3.4).** The address splits into chunks `(w_1, w_2, w_3)`, so
 //! `eq(r_H, x) = Π_j eq(r_j, x_j)`. The prover sends the unreduced
-//! `C_H(X) = Σ_x U(x) Π_j ℓ_j(x_j; X) ∈ ℕ[X]` ([`lift_poly`], `382` coefficients, each below
-//! `2^h · 128^2 < p`), `ℓ_j` the `{0,1}`-coefficient lift of `eq(r_j, x_j)`. The verifier checks
+//! `C_H(X) = Σ_x U(x) Π_j ℓ_j(x_j; X) ∈ ℕ[X]` ([`lift_poly`], `3(d - 1) + 1` coefficients, each
+//! below `2^h · d^2 < p`), `ℓ_j` the `{0,1}`-coefficient lift of `eq(r_j, x_j)`. The verifier checks
 //! every coefficient is canonical (`< p`) and that `(C' mod 2) mod φ = v_h` ([`lift_parity`]), draws
 //! `ξ ∈ Ext5`, and the claim becomes the linear claim `Σ_x U(x) Π_j ℓ_j(x_j; ξ) = C'(ξ)` over
 //! `Ext5` on the committed bits.
@@ -27,9 +27,14 @@
 //! bit test, and the verifier evaluates the form at the sumcheck point in
 //! `O(2^w_1 + 2^w_2 + 2^w_3 + 2^⌈log₂ n⌉ + h)`, never expanding `N` weights.
 //!
+//! **The field of the claim** is any [`HashField`]: `GF(2)[X]/(φ)` of degree `d = 64 · WORDS`, read
+//! through coefficient vectors in the polynomial basis. [`Gf128`] is `d = 128` (`C_H` of degree
+//! `381`); the 320-bit tower of `dsig-binfield`, through its polynomial-basis isomorphism
+//! (`crate::keccak_dovetail`, feature `keccak`), is `d = 320` (degree `957`, each coefficient below `2^h · 320^2`).
+//!
 //! Lean: `Dsig.Crypto.DovetailBitLift` (`topWeight_image`, `lift_fidelity`, `liftCH_bounds`,
 //! `lift_sound_fp61`) states and proves both reductions for any modulus `φ` and chunking; the
-//! constants `LIFT_DEG = 381` and the no-wrap bound match `dovetail_mldsa_noWrap_p61`.
+//! degree `381` and the no-wrap bound at `d = 128` match `dovetail_mldsa_noWrap_p61`.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -46,14 +51,65 @@ use crate::params::{ColumnKind, OuterLab71Params};
 use crate::prover::{LinearForm, OuterLab71Proof, prove_open_linear};
 use crate::verifier::{OuterLab71VerifyError, verify_open_linear};
 
-/// Degree of the binary field `GF(2^128)` over `GF(2)`.
-pub const GF128_DEG: usize = 128;
 /// Number of address chunks of the lift.
 pub const LIFT_CHUNKS: usize = 3;
-/// `deg C_H ≤ k (d - 1) = 381`.
-pub const LIFT_DEG: usize = LIFT_CHUNKS * (GF128_DEG - 1);
+
+// ---------------------------------------------------------------------------------------------
+// The binary field of the claim
+
+/// A binary field `GF(2)[X] / (φ)` of degree `d = 64 · WORDS` in which a binary protocol hands over
+/// its claim. The lift reads each element through its coefficient vector in the polynomial basis
+/// ([`HashField::poly_words`]); the field may compute in another basis (the 320-bit tower of
+/// `dsig-binfield`) as long as `poly_words` is a ring isomorphism onto `GF(2)[X]/(φ)`.
+pub trait HashField: Copy + PartialEq + core::fmt::Debug + Send + Sync {
+    /// 64-bit words of a coefficient vector; the degree is `64 · WORDS`.
+    const WORDS: usize;
+    const ZERO: Self;
+    const ONE: Self;
+    fn add(self, o: Self) -> Self;
+    fn mul(self, o: Self) -> Self;
+    /// `φ - X^d`, `WORDS` words, bit `i` the coefficient of `X^i`.
+    fn phi_low() -> &'static [u64];
+    /// The coefficient vector of `self` in `GF(2)[X]/(φ)` into `out` (`WORDS` words).
+    fn poly_words(self, out: &mut [u64]);
+    /// The bytes a transcript binds.
+    fn encode(self, out: &mut Vec<u8>);
+
+    /// `eq(r, x)` for every `x ∈ {0,1}^k`, little-endian (`1 - r = 1 + r`).
+    fn eq_table(r: &[Self]) -> Vec<Self> {
+        let mut t = vec![Self::ZERO; 1 << r.len()];
+        t[0] = Self::ONE;
+        for (i, &ri) in r.iter().enumerate() {
+            let one_plus = Self::ONE.add(ri);
+            let (lo, hi) = t[..2 << i].split_at_mut(1 << i);
+            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
+                *h = l.mul(ri);
+                *l = l.mul(one_plus);
+            }
+        }
+        t
+    }
+}
+
+/// `d`, the degree of `F` over `GF(2)`.
+pub const fn field_degree<F: HashField>() -> usize {
+    64 * F::WORDS
+}
+
+/// `deg C_H ≤ k (d - 1)`: `381` over `GF(2^128)`, `957` over the 320-bit tower.
+pub const fn lift_deg<F: HashField>() -> usize {
+    LIFT_CHUNKS * (field_degree::<F>() - 1)
+}
+
 /// Coefficients of `C_H` on the wire.
-pub const LIFT_COEFFS: usize = LIFT_DEG + 1;
+pub const fn lift_coeffs<F: HashField>() -> usize {
+    lift_deg::<F>() + 1
+}
+
+/// Bytes of `C'` on the wire: 61 bits a coefficient, little-endian bit stream.
+pub const fn lift_wire_bytes<F: HashField>() -> usize {
+    (lift_coeffs::<F>() * 61).div_ceil(8)
+}
 
 // ---------------------------------------------------------------------------------------------
 // GF(2^128), polynomial basis
@@ -64,6 +120,7 @@ pub struct Gf128(pub u128);
 
 /// `X^128 mod φ`.
 const X128_MOD: u128 = 0x87;
+const GF128_PHI_LOW: [u64; 2] = [X128_MOD as u64, 0];
 
 #[inline]
 fn clmul64(a: u64, b: u64) -> u128 {
@@ -118,19 +175,39 @@ impl Gf128 {
     }
 }
 
+impl HashField for Gf128 {
+    const WORDS: usize = 2;
+    const ZERO: Self = Self(0);
+    const ONE: Self = Self(1);
+
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Gf128::add(self, o)
+    }
+
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Gf128::mul(self, o)
+    }
+
+    fn phi_low() -> &'static [u64] {
+        &GF128_PHI_LOW
+    }
+
+    #[inline]
+    fn poly_words(self, out: &mut [u64]) {
+        out[0] = self.0 as u64;
+        out[1] = (self.0 >> 64) as u64;
+    }
+
+    fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
 /// `eq(r, x)` over `GF(2^128)` for every `x ∈ {0,1}^k`, little-endian (`1 - r = 1 + r`).
 pub fn eq_table_gf128(r: &[Gf128]) -> Vec<Gf128> {
-    let mut t = vec![Gf128::ZERO; 1 << r.len()];
-    t[0] = Gf128::ONE;
-    for (i, &ri) in r.iter().enumerate() {
-        let one_plus = Gf128::ONE.add(ri);
-        let (lo, hi) = t[..2 << i].split_at_mut(1 << i);
-        for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
-            *h = l.mul(ri);
-            *l = l.mul(one_plus);
-        }
-    }
-    t
+    <Gf128 as HashField>::eq_table(r)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -182,16 +259,18 @@ impl DovetailLayout {
         w
     }
 
-    /// The shape fits the opening (`12 ≤ log₂ N ≤ 28`), the words fit their region, and neither
-    /// `C_H` nor `Σ_t a_t` can reach `p` (`2^h · 128^2 < p`, `T · M < p`).
-    pub fn is_valid(&self) -> bool {
+    /// The shape fits the opening (`12 ≤ log₂ N ≤ 28`), the words fit their region, and for a
+    /// claim over `F` (degree `d`) neither `C_H` nor `Σ_t a_t` can reach `p` (`2^h · d^2 < p`,
+    /// `T · M < p`).
+    pub fn is_valid<F: HashField>(&self) -> bool {
         let h = self.hash_vars();
         let nv = self.num_vars();
         (12..=28).contains(&nv)
+            && self.chunks.iter().all(|&w| w >= 1)
             && self.word_max >= 1
             && self.word_bits() < 63
             && (self.num_words << self.word_log()) <= (1usize << h)
-            && ((1u128 << h) * (GF128_DEG as u128).pow(LIFT_CHUNKS as u32 - 1)) < P as u128
+            && ((1u128 << h) * (field_degree::<F>() as u128).pow(LIFT_CHUNKS as u32 - 1)) < P as u128
             && (self.num_words as u128) * (self.word_max as u128) < P as u128
     }
 
@@ -249,23 +328,27 @@ pub fn word_balance(layout: &DovetailLayout, bits: &[u64]) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // The binary claim and the lift
 
-fn chunk_points<'a>(layout: &DovetailLayout, r_h: &'a [Gf128]) -> [&'a [Gf128]; LIFT_CHUNKS] {
-    let [w1, w2, _] = layout.chunks;
+fn chunk_points<'a, F: HashField>(layout: &DovetailLayout, r_h: &'a [F]) -> [&'a [F]; LIFT_CHUNKS] {
+    split_chunks(layout.chunks, r_h)
+}
+
+fn split_chunks<F: HashField>(chunks: [usize; LIFT_CHUNKS], r_h: &[F]) -> [&[F]; LIFT_CHUNKS] {
+    let [w1, w2, _] = chunks;
     [&r_h[..w1], &r_h[w1..w1 + w2], &r_h[w1 + w2..]]
 }
 
-/// `Σ_{x < 2^h} eq(r_H, x) U(x)` over `GF(2^128)`: the claim a binary-field protocol on the hash
-/// region hands over.
-pub fn hash_claim(layout: &DovetailLayout, r_h: &[Gf128], bits: &[u64]) -> Gf128 {
+/// `Σ_{x < 2^h} eq(r_H, x) U(x)` over `F`: the claim a binary-field protocol on the hash region
+/// hands over.
+pub fn hash_claim<F: HashField>(layout: &DovetailLayout, r_h: &[F], bits: &[u64]) -> F {
     assert_eq!(r_h.len(), layout.hash_vars());
     let [p1, p2, p3] = chunk_points(layout, r_h);
-    let (e1, e2, e3) = (eq_table_gf128(p1), eq_table_gf128(p2), eq_table_gf128(p3));
+    let (e1, e2, e3) = (F::eq_table(p1), F::eq_table(p2), F::eq_table(p3));
     let [w1, w2, _] = layout.chunks;
     let parts = par::map_range(e3.len(), 1, |x3| {
-        let mut acc3 = Gf128::ZERO;
+        let mut acc3 = F::ZERO;
         for (x2, &f2) in e2.iter().enumerate() {
             let base = (x2 << w1) | (x3 << (w1 + w2));
-            let mut acc1 = Gf128::ZERO;
+            let mut acc1 = F::ZERO;
             for (x1, &f1) in e1.iter().enumerate() {
                 if bit_at(bits, base | x1) {
                     acc1 = acc1.add(f1);
@@ -275,50 +358,70 @@ pub fn hash_claim(layout: &DovetailLayout, r_h: &[Gf128], bits: &[u64]) -> Gf128
         }
         acc3.mul(e3[x3])
     });
-    parts.into_iter().fold(Gf128::ZERO, Gf128::add)
+    parts.into_iter().fold(F::ZERO, F::add)
+}
+
+/// The coefficient vectors of `eq(r, x)`, `x ∈ {0,1}^k`, `WORDS` words each, flat.
+fn eq_poly_words<F: HashField>(r: &[F]) -> Vec<u64> {
+    let t = F::eq_table(r);
+    let mut out = vec![0u64; t.len() * F::WORDS];
+    for (e, o) in t.iter().zip(out.chunks_exact_mut(F::WORDS)) {
+        e.poly_words(o);
+    }
+    out
 }
 
 #[inline]
-fn add_bits<const L: usize>(acc: &mut [u64; L], mut v: u128, scale: &[u64], off: usize) {
-    // `acc[i + j] += scale[j]` for every set bit `i` of `v`.
-    while v != 0 {
-        let i = v.trailing_zeros() as usize;
-        v &= v - 1;
-        for (a, &s) in acc[off + i..off + i + scale.len()].iter_mut().zip(scale) {
-            *a += s;
+fn add_bits(acc: &mut [u64], v: &[u64], scale: &[u64]) {
+    // `acc[i + j] += scale[j]` for every set bit `i` of the coefficient vector `v`.
+    for (w, &word) in v.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            let i = 64 * w + word.trailing_zeros() as usize;
+            word &= word - 1;
+            for (a, &s) in acc[i..i + scale.len()].iter_mut().zip(scale) {
+                *a += s;
+            }
         }
     }
 }
 
 /// The prover's `C_H(X) = Σ_x U(x) ℓ_1(x_1; X) ℓ_2(x_2; X) ℓ_3(x_3; X)` over `ℕ`, computed through
 /// the tensor structure: `Σ_{x_3} ℓ_3 · Σ_{x_2} ℓ_2 · Σ_{x_1} ℓ_1 U`.
-pub fn lift_poly(layout: &DovetailLayout, r_h: &[Gf128], bits: &[u64]) -> Vec<u64> {
-    assert_eq!(r_h.len(), layout.hash_vars());
-    let [p1, p2, p3] = chunk_points(layout, r_h);
-    let (e1, e2, e3) = (eq_table_gf128(p1), eq_table_gf128(p2), eq_table_gf128(p3));
-    let [w1, w2, _] = layout.chunks;
+pub fn lift_poly<F: HashField>(layout: &DovetailLayout, r_h: &[F], bits: &[u64]) -> Vec<u64> {
+    lift_poly_chunks(layout.chunks, r_h, bits)
+}
+
+/// [`lift_poly`] over the cells `[0, 2^(w_1 + w_2 + w_3))` of `bits`, chunks `(w_1, w_2, w_3)`.
+pub fn lift_poly_chunks<F: HashField>(chunks: [usize; LIFT_CHUNKS], r_h: &[F], bits: &[u64]) -> Vec<u64> {
+    assert_eq!(r_h.len(), chunks.iter().sum::<usize>());
+    let (d, wd) = (field_degree::<F>(), F::WORDS);
+    let [p1, p2, p3] = split_chunks(chunks, r_h);
+    let (e1, e2, e3) = (eq_poly_words(p1), eq_poly_words(p2), eq_poly_words(p3));
+    let [w1, w2, w3] = chunks;
     let one = [1u64];
-    let parts = par::map_range(e3.len(), 1, |x3| {
-        let mut b = [0u64; 2 * GF128_DEG - 1];
-        for (x2, &f2) in e2.iter().enumerate() {
+    let parts = par::map_range(1 << w3, 1, |x3| {
+        let mut b = vec![0u64; 2 * d - 1];
+        let mut a = vec![0u64; d];
+        for x2 in 0..1usize << w2 {
             let base = (x2 << w1) | (x3 << (w1 + w2));
-            let mut a = [0u64; GF128_DEG];
+            a.iter_mut().for_each(|v| *v = 0);
             let mut any = false;
-            for (x1, &f1) in e1.iter().enumerate() {
+            for x1 in 0..1usize << w1 {
                 if bit_at(bits, base | x1) {
-                    add_bits(&mut a, f1.0, &one, 0);
+                    add_bits(&mut a, &e1[x1 * wd..(x1 + 1) * wd], &one);
                     any = true;
                 }
             }
             if any {
-                add_bits(&mut b, f2.0, &a, 0);
+                add_bits(&mut b, &e2[x2 * wd..(x2 + 1) * wd], &a);
             }
         }
-        let mut c = [0u64; LIFT_COEFFS];
-        add_bits(&mut c, e3[x3].0, &b, 0);
+        let mut c = vec![0u64; lift_coeffs::<F>()];
+        add_bits(&mut c, &e3[x3 * wd..(x3 + 1) * wd], &b);
         c
     });
-    let mut c = vec![0u64; LIFT_COEFFS];
+    let mut c = vec![0u64; lift_coeffs::<F>()];
     for part in parts {
         for (ci, pi) in c.iter_mut().zip(part.iter()) {
             *ci += pi;
@@ -327,14 +430,35 @@ pub fn lift_poly(layout: &DovetailLayout, r_h: &[Gf128], bits: &[u64]) -> Vec<u6
     c
 }
 
-/// `(C mod 2) mod φ`: the parity check of the lift.
-pub fn lift_parity(c: &[u64]) -> Gf128 {
-    let mut limbs = [0u128; LIFT_COEFFS.div_ceil(GF128_DEG)];
+/// `(C mod 2) mod φ`, as the coefficient vector of an element of `F` (`WORDS` words): the parity
+/// check of the lift.
+pub fn lift_parity<F: HashField>(c: &[u64]) -> Vec<u64> {
+    let d = field_degree::<F>();
+    let len = c.len().max(d);
+    let mut bits = vec![0u64; len.div_ceil(64) + F::WORDS];
     for (i, &ci) in c.iter().enumerate() {
-        limbs[i / GF128_DEG] |= ((ci & 1) as u128) << (i % GF128_DEG);
+        bits[i / 64] |= (ci & 1) << (i % 64);
     }
-    let x128 = Gf128(X128_MOD);
-    limbs.iter().rev().fold(Gf128::ZERO, |acc, &l| acc.mul(x128).add(Gf128(l)))
+    // Clear every bit `k ≥ d` from the top: `X^k = X^(k-d) (φ - X^d)`.
+    let low = F::phi_low();
+    for k in (d..len).rev() {
+        if (bits[k / 64] >> (k % 64)) & 1 == 1 {
+            bits[k / 64] ^= 1 << (k % 64);
+            let sh = k - d;
+            for (j, &lw) in low.iter().enumerate() {
+                if lw == 0 {
+                    continue;
+                }
+                let (q, r) = (j + sh / 64, sh % 64);
+                bits[q] ^= lw << r;
+                if r != 0 {
+                    bits[q + 1] ^= lw >> (64 - r);
+                }
+            }
+        }
+    }
+    bits.truncate(F::WORDS);
+    bits
 }
 
 /// `C(ξ)` over `Ext5`.
@@ -343,13 +467,13 @@ pub fn lift_eval(c: &[u64], xi: Ext5) -> Ext5 {
 }
 
 /// Byte tables of `Σ_{bits t of byte b} ξ^(8q + t)`, for evaluating a `{0,1}`-coefficient
-/// polynomial of degree `< 128` at `ξ` with sixteen additions.
+/// polynomial of degree `< d` at `ξ` with `d / 8` additions.
 struct LiftLut(Vec<[Ext5; 256]>);
 
 impl LiftLut {
-    fn new(xi: Ext5) -> Self {
+    fn new(xi: Ext5, degree: usize) -> Self {
         let mut pow = Ext5::ONE;
-        let mut tabs = vec![[Ext5::ZERO; 256]; GF128_DEG / 8];
+        let mut tabs = vec![[Ext5::ZERO; 256]; degree / 8];
         for tab in tabs.iter_mut() {
             let mut p8 = [Ext5::ZERO; 8];
             for p in p8.iter_mut() {
@@ -363,8 +487,14 @@ impl LiftLut {
         Self(tabs)
     }
 
-    fn eval(&self, v: Gf128) -> Ext5 {
-        v.to_le_bytes().iter().zip(&self.0).map(|(&b, tab)| tab[b as usize]).sum()
+    fn eval_words(&self, v: &[u64]) -> Ext5 {
+        let mut acc = Ext5::ZERO;
+        for (w, &word) in v.iter().enumerate() {
+            for (q, byte) in word.to_le_bytes().into_iter().enumerate() {
+                acc += self.0[8 * w + q][byte as usize];
+            }
+        }
+        acc
     }
 }
 
@@ -389,23 +519,101 @@ fn prefix_indicator_mle(num_words: usize, z: &[Ext5]) -> Ext5 {
 // ---------------------------------------------------------------------------------------------
 // The batched linear form
 
+/// The lifted binary claim as weights on the cells `[0, 2^h)`, `h = w_1 + w_2 + w_3`:
+/// `x ↦ Π_j ℓ_j(x_j; ξ)`. A building block of [`DovetailForm`] and of any form that puts more
+/// linear claims on the same table.
+pub struct HashLift {
+    chunks: [usize; LIFT_CHUNKS],
+    lifted: [Vec<Ext5>; LIFT_CHUNKS],
+    /// The bytes of `r_H` the transcript binds.
+    r_h_bytes: Vec<u8>,
+}
+
+impl HashLift {
+    pub fn new<F: HashField>(chunks: [usize; LIFT_CHUNKS], r_h: &[F], xi: Ext5) -> Self {
+        assert_eq!(r_h.len(), chunks.iter().sum::<usize>());
+        let lut = LiftLut::new(xi, field_degree::<F>());
+        let lifted = split_chunks(chunks, r_h).map(|p| {
+            eq_poly_words(p).chunks_exact(F::WORDS).map(|e| lut.eval_words(e)).collect::<Vec<_>>()
+        });
+        let mut r_h_bytes = Vec::with_capacity(8 * F::WORDS * r_h.len());
+        for r in r_h {
+            r.encode(&mut r_h_bytes);
+        }
+        Self { chunks, lifted, r_h_bytes }
+    }
+
+    /// `h`.
+    pub fn vars(&self) -> usize {
+        self.chunks.iter().sum()
+    }
+
+    /// The bound description: chunk widths, then `r_H`.
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut desc = Vec::with_capacity(24 + self.r_h_bytes.len());
+        for w in self.chunks {
+            desc.extend_from_slice(&(w as u64).to_le_bytes());
+        }
+        desc.extend_from_slice(&self.r_h_bytes);
+        desc
+    }
+
+    /// Write the weights of the cells `[0, 2^h)` into `out` (`2^h` entries).
+    pub fn fill(&self, out: &mut [Ext5]) {
+        let [w1, w2, _] = self.chunks;
+        assert_eq!(out.len(), 1 << self.vars());
+        let [t1, t2, t3] = &self.lifted;
+        par::for_each_aligned_chunk_mut(out, 1 << w1, 64, |off, part| {
+            for (b, row) in part.chunks_exact_mut(1 << w1).enumerate() {
+                let hi = (off >> w1) + b;
+                let s = t2[hi & ((1 << w2) - 1)] * t3[hi >> w2];
+                for (o, &a) in row.iter_mut().zip(t1) {
+                    *o = a * s;
+                }
+            }
+        });
+    }
+
+    /// The multilinear extension of the weights at `z` (`h` coordinates), in
+    /// `O(2^w_1 + 2^w_2 + 2^w_3)`.
+    pub fn weight_at(&self, z: &[Ext5]) -> Ext5 {
+        let [w1, w2, _] = self.chunks;
+        let [t1, t2, t3] = &self.lifted;
+        mle_eval(t1, &z[..w1]) * mle_eval(t2, &z[w1..w1 + w2]) * mle_eval(t3, &z[w1 + w2..self.vars()])
+    }
+}
+
+/// The verifier's checks on `C'` before any challenge: its length, every coefficient canonical
+/// (`< p`), and `(C' mod 2) mod φ = v_h`.
+pub fn check_lift<F: HashField>(c_prime: &[u64], v_h: F) -> Result<(), DovetailVerifyError> {
+    if c_prime.len() != lift_coeffs::<F>() {
+        return Err(DovetailVerifyError::LiftLength);
+    }
+    if c_prime.iter().any(|&c| c >= P) {
+        return Err(DovetailVerifyError::NonCanonical);
+    }
+    let mut v = vec![0u64; F::WORDS];
+    v_h.poly_words(&mut v);
+    if lift_parity::<F>(c_prime) != v {
+        return Err(DovetailVerifyError::Parity);
+    }
+    Ok(())
+}
+
 /// `W(x) = [x < 2^h] Π_j ℓ_j(x_j; ξ) + ρ [x = 2^h + 2^(log n) t + k, t < T] wt_k`.
 pub struct DovetailForm {
     layout: DovetailLayout,
-    r_h: Vec<Gf128>,
+    lift: HashLift,
     xi: Ext5,
     rho: Ext5,
-    lifted: [Vec<Ext5>; LIFT_CHUNKS],
     word_w: Vec<Ext5>,
 }
 
 impl DovetailForm {
-    pub fn new(layout: DovetailLayout, r_h: &[Gf128], xi: Ext5, rho: Ext5) -> Self {
-        let lut = LiftLut::new(xi);
-        let pts = chunk_points(&layout, r_h);
-        let lifted = pts.map(|p| eq_table_gf128(p).into_iter().map(|e| lut.eval(e)).collect::<Vec<_>>());
+    pub fn new<F: HashField>(layout: DovetailLayout, r_h: &[F], xi: Ext5, rho: Ext5) -> Self {
+        let lift = HashLift::new(layout.chunks, r_h, xi);
         let word_w = layout.word_weights().into_iter().map(|w| Ext5::from(Fp::new(w))).collect();
-        Self { layout, r_h: r_h.to_vec(), xi, rho, lifted, word_w }
+        Self { layout, lift, xi, rho, word_w }
     }
 }
 
@@ -416,15 +624,13 @@ impl LinearForm for DovetailForm {
 
     fn absorb<T: WordChannel>(&self, tr: &mut T) {
         let l = &self.layout;
-        let mut desc = Vec::with_capacity(48 + 16 * self.r_h.len());
+        let mut desc = Vec::with_capacity(48 + self.lift.r_h_bytes.len());
         for w in l.chunks {
             desc.extend_from_slice(&(w as u64).to_le_bytes());
         }
         desc.extend_from_slice(&l.word_max.to_le_bytes());
         desc.extend_from_slice(&(l.num_words as u64).to_le_bytes());
-        for r in &self.r_h {
-            desc.extend_from_slice(&r.to_le_bytes());
-        }
+        desc.extend_from_slice(&self.lift.r_h_bytes);
         tr.absorb_bytes(b"dovetail/form", &desc);
         tr.absorb_field(b"dovetail/form-chals", &[self.xi, self.rho]);
     }
@@ -432,19 +638,9 @@ impl LinearForm for DovetailForm {
     fn weights(&self) -> Vec<Ext5> {
         let l = &self.layout;
         let h = l.hash_vars();
-        let [w1, w2, _] = l.chunks;
         let mut w = vec![Ext5::ZERO; 1 << l.num_vars()];
         let (hash, words) = w.split_at_mut(1 << h);
-        let [t1, t2, t3] = &self.lifted;
-        par::for_each_aligned_chunk_mut(hash, 1 << w1, 64, |off, part| {
-            for (b, row) in part.chunks_exact_mut(1 << w1).enumerate() {
-                let hi = (off >> w1) + b;
-                let s = t2[hi & ((1 << w2) - 1)] * t3[hi >> w2];
-                for (o, &a) in row.iter_mut().zip(t1) {
-                    *o = a * s;
-                }
-            }
-        });
+        self.lift.fill(hash);
         let wl = l.word_log();
         for t in 0..l.num_words {
             for (k, &wk) in self.word_w.iter().enumerate() {
@@ -457,10 +653,8 @@ impl LinearForm for DovetailForm {
     fn weight_at(&self, z: &[Ext5]) -> Ext5 {
         let l = &self.layout;
         let h = l.hash_vars();
-        let [w1, w2, _] = l.chunks;
         let wl = l.word_log();
-        let [t1, t2, t3] = &self.lifted;
-        let hash = mle_eval(t1, &z[..w1]) * mle_eval(t2, &z[w1..w1 + w2]) * mle_eval(t3, &z[w1 + w2..h]);
+        let hash = self.lift.weight_at(&z[..h]);
         let word = mle_eval(&self.word_w, &z[..wl]) * prefix_indicator_mle(l.num_words, &z[wl..h]);
         (Ext5::ONE - z[h]) * hash + z[h] * self.rho * word
     }
@@ -469,12 +663,12 @@ impl LinearForm for DovetailForm {
 // ---------------------------------------------------------------------------------------------
 // Protocol
 
-/// Public statement: the binary claim `(r_H, v_h)` on the hash region and the balance `S`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DovetailStatement {
+/// Public statement: the binary claim `(r_H, v_h)` over `F` on the hash region and the balance `S`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DovetailStatement<F: HashField> {
     pub layout: DovetailLayout,
-    pub r_h: Vec<Gf128>,
-    pub v_h: Gf128,
+    pub r_h: Vec<F>,
+    pub v_h: F,
     pub balance: u64,
 }
 
@@ -485,19 +679,15 @@ pub struct DovetailProof {
     pub opening: OuterLab71Proof,
 }
 
-/// Bytes of `C'` on the wire: `382` coefficients of 61 bits, little-endian bit stream.
-pub const LIFT_WIRE_BYTES: usize = (LIFT_COEFFS * 61).div_ceil(8);
-
 impl DovetailProof {
-    /// `C'` as `382` canonical 61-bit integers, plus the opening.
+    /// `C'` as canonical 61-bit integers, plus the opening.
     pub fn wire_bytes(&self) -> usize {
-        LIFT_WIRE_BYTES + self.opening.wire_bytes()
+        (self.c_prime.len() * 61).div_ceil(8) + self.opening.wire_bytes()
     }
 
     /// `C'` packed 61 bits per coefficient, then [`OuterLab71Proof::to_bytes`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        assert_eq!(self.c_prime.len(), LIFT_COEFFS);
-        let mut out = vec![0u8; LIFT_WIRE_BYTES];
+        let mut out = vec![0u8; (self.c_prime.len() * 61).div_ceil(8)];
         for (i, &c) in self.c_prime.iter().enumerate() {
             assert!(c < 1 << 61);
             for b in 0..61 {
@@ -509,16 +699,18 @@ impl DovetailProof {
         out
     }
 
-    pub fn from_bytes(params: &OuterLab71Params, bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < LIFT_WIRE_BYTES {
+    /// The proof of a claim over `F` (`C'` has [`lift_coeffs::<F>`] coefficients).
+    pub fn from_bytes<F: HashField>(params: &OuterLab71Params, bytes: &[u8]) -> Option<Self> {
+        let (coeffs, lift_bytes) = (lift_coeffs::<F>(), lift_wire_bytes::<F>());
+        if bytes.len() < lift_bytes {
             return None;
         }
-        let (lift, rest) = bytes.split_at(LIFT_WIRE_BYTES);
-        // The three padding bits after the last coefficient are zero.
-        if lift[LIFT_WIRE_BYTES - 1] >> ((LIFT_COEFFS * 61) % 8) != 0 {
+        let (lift, rest) = bytes.split_at(lift_bytes);
+        // The padding bits after the last coefficient are zero.
+        if (coeffs * 61) % 8 != 0 && lift[lift_bytes - 1] >> ((coeffs * 61) % 8) != 0 {
             return None;
         }
-        let c_prime = (0..LIFT_COEFFS)
+        let c_prime = (0..coeffs)
             .map(|i| (0..61).fold(0u64, |acc, b| {
                 let bit = i * 61 + b;
                 acc | ((((lift[bit / 8] >> (bit % 8)) & 1) as u64) << b)
@@ -540,9 +732,11 @@ pub enum DovetailVerifyError {
     Opening(OuterLab71VerifyError),
 }
 
-fn absorb_statement<T: WordChannel>(tr: &mut T, root: &OuterLab71Commitment, st: &DovetailStatement) {
+fn absorb_statement<T: WordChannel, F: HashField>(tr: &mut T, root: &OuterLab71Commitment, st: &DovetailStatement<F>) {
     tr.absorb_bytes(b"dovetail/root", &root.to_wire_bytes());
-    tr.absorb_bytes(b"dovetail/v_h", &st.v_h.to_le_bytes());
+    let mut v = Vec::with_capacity(8 * F::WORDS);
+    st.v_h.encode(&mut v);
+    tr.absorb_bytes(b"dovetail/v_h", &v);
     tr.absorb_bytes(b"dovetail/balance", &st.balance.to_le_bytes());
 }
 
@@ -553,14 +747,14 @@ fn draw_lift_chals<T: WordChannel>(tr: &mut T, c: &[u64]) -> (Ext5, Ext5) {
 }
 
 /// Prove the statement for the committed `bits` (`state` from [`crate::commit::commit_bits_packed`]).
-pub fn prove<T: WordChannel + Clone>(
+pub fn prove<T: WordChannel + Clone, F: HashField>(
     params: &OuterLab71Params,
     state: &OuterLab71ProverState,
     bits: &[u64],
-    st: &DovetailStatement,
+    st: &DovetailStatement<F>,
     tr: &mut T,
 ) -> Result<DovetailProof, ProveError> {
-    if !st.layout.is_valid() || params.shape.num_vars != st.layout.num_vars() {
+    if !st.layout.is_valid::<F>() || params.shape.num_vars != st.layout.num_vars() {
         return Err(ProveError::Shape);
     }
     absorb_statement(tr, &state.root, st);
@@ -574,29 +768,21 @@ pub fn prove<T: WordChannel + Clone>(
 
 /// Verify: canonical `C'`, the parity check, then one opening of the batched form at
 /// `C'(ξ) + ρ S`.
-pub fn verify<T: WordChannel>(
+pub fn verify<T: WordChannel, F: HashField>(
     params: &OuterLab71Params,
     root: &OuterLab71Commitment,
-    st: &DovetailStatement,
+    st: &DovetailStatement<F>,
     proof: &DovetailProof,
     tr: &mut T,
 ) -> Result<(), DovetailVerifyError> {
     let l = &st.layout;
-    if !l.is_valid() || params.shape.num_vars != l.num_vars() || st.r_h.len() != l.hash_vars() {
+    if !l.is_valid::<F>() || params.shape.num_vars != l.num_vars() || st.r_h.len() != l.hash_vars() {
         return Err(DovetailVerifyError::Layout);
     }
     if (st.balance as u128) >= P as u128 {
         return Err(DovetailVerifyError::Layout);
     }
-    if proof.c_prime.len() != LIFT_COEFFS {
-        return Err(DovetailVerifyError::LiftLength);
-    }
-    if proof.c_prime.iter().any(|&c| c >= P) {
-        return Err(DovetailVerifyError::NonCanonical);
-    }
-    if lift_parity(&proof.c_prime) != st.v_h {
-        return Err(DovetailVerifyError::Parity);
-    }
+    check_lift(&proof.c_prime, st.v_h)?;
     absorb_statement(tr, root, st);
     let (xi, rho) = draw_lift_chals(tr, &proof.c_prime);
     let form = DovetailForm::new(*l, &st.r_h, xi, rho);
@@ -677,7 +863,7 @@ mod tests {
 
         let [p1, p2, p3] = chunk_points(&layout, &r_h);
         let (e1, e2, e3) = (eq_table_gf128(p1), eq_table_gf128(p2), eq_table_gf128(p3));
-        let mut direct = vec![0u64; LIFT_COEFFS];
+        let mut direct = vec![0u64; lift_coeffs::<Gf128>()];
         for x in 0..(1usize << h) {
             if !bit_at(&bits, x) {
                 continue;
@@ -699,7 +885,14 @@ mod tests {
         let full = eq_table_gf128(&r_h);
         let v_h = (0..1usize << h).filter(|&x| bit_at(&bits, x)).fold(Gf128::ZERO, |a, x| a.add(full[x]));
         assert_eq!(hash_claim(&layout, &r_h, &bits), v_h);
-        assert_eq!(lift_parity(&c), v_h);
+        assert_eq!(lift_parity::<Gf128>(&c), vec![v_h.0 as u64, (v_h.0 >> 64) as u64]);
+        // The generic reduction against the Horner form `Σ_q limb_q X^(128 q)` in `GF(2^128)`.
+        let mut limbs = [0u128; 3];
+        for (i, &ci) in c.iter().enumerate() {
+            limbs[i / 128] |= ((ci & 1) as u128) << (i % 128);
+        }
+        let horner = limbs.iter().rev().fold(Gf128::ZERO, |acc, &l| acc.mul(Gf128(X128_MOD)).add(Gf128(l)));
+        assert_eq!(horner, v_h);
         // No wrap: every coefficient below `2^h · 128^2`.
         assert!(c.iter().all(|&ci| (ci as u128) < (1u128 << h) * 128 * 128));
     }
@@ -712,13 +905,13 @@ mod tests {
             DovetailLayout { chunks: [3, 3, 7], word_max: 261_874, num_words: 256 },
             DovetailLayout { chunks: [1, 9, 4], word_max: 5, num_words: 1000 },
         ] {
-            assert!(layout.is_valid());
+            assert!(layout.is_valid::<Gf128>());
             let r_h: Vec<Gf128> = (0..layout.hash_vars()).map(|_| gf_rand(&mut rng)).collect();
             let (xi, rho) = (rng.ext5(), rng.ext5());
             let form = DovetailForm::new(layout, &r_h, xi, rho);
             let w = form.weights();
             // Spot entries against the definition.
-            let lut = LiftLut::new(xi);
+            let lut = LiftLut::new(xi, 128);
             let full = eq_table_gf128(&r_h);
             let [w1, w2, _] = layout.chunks;
             let [p1, p2, p3] = chunk_points(&layout, &r_h);
@@ -726,7 +919,8 @@ mod tests {
             for x in [0usize, 1, 77, (1 << layout.hash_vars()) - 1] {
                 let (x1, x2, x3) = (x & ((1 << w1) - 1), (x >> w1) & ((1 << w2) - 1), x >> (w1 + w2));
                 assert_eq!(e1[x1].mul(e2[x2]).mul(e3[x3]), full[x]);
-                assert_eq!(w[x], lut.eval(e1[x1]) * lut.eval(e2[x2]) * lut.eval(e3[x3]));
+                let ev = |e: Gf128| lut.eval_words(&[e.0 as u64, (e.0 >> 64) as u64]);
+                assert_eq!(w[x], ev(e1[x1]) * ev(e2[x2]) * ev(e3[x3]));
             }
             for _ in 0..3 {
                 let z: Vec<Ext5> = (0..layout.num_vars()).map(|_| rng.ext5()).collect();
@@ -743,11 +937,11 @@ mod tests {
     struct Fixture {
         params: OuterLab71Params,
         bits: Vec<u64>,
-        st: DovetailStatement,
+        st: DovetailStatement<Gf128>,
     }
 
     fn fixture(seed: u64, layout: DovetailLayout) -> Fixture {
-        assert!(layout.is_valid());
+        assert!(layout.is_valid::<Gf128>());
         let nv = layout.num_vars();
         let params = OuterLab71Params::setup_norm1(nv, [0x5d; 32]).unwrap();
         let mut rng = SplitMix64::new(seed);
@@ -764,7 +958,7 @@ mod tests {
         Fixture { params, bits, st: DovetailStatement { layout, r_h, v_h, balance } }
     }
 
-    fn run_verify(f: &Fixture, root: &OuterLab71Commitment, st: &DovetailStatement, proof: &DovetailProof) -> Result<(), DovetailVerifyError> {
+    fn run_verify(f: &Fixture, root: &OuterLab71Commitment, st: &DovetailStatement<Gf128>, proof: &DovetailProof) -> Result<(), DovetailVerifyError> {
         verify(&f.params, root, st, proof, &mut Transcript::new(b"dovetail-test"))
     }
 
@@ -774,12 +968,12 @@ mod tests {
         let f = fixture(11, layout);
         let state = commit_bits_packed(&f.params, &f.bits, [0x77; 32]);
         let proof = prove(&f.params, &state, &f.bits, &f.st, &mut Transcript::new(b"dovetail-test")).unwrap();
-        assert_eq!(proof.c_prime.len(), LIFT_COEFFS);
+        assert_eq!(proof.c_prime.len(), lift_coeffs::<Gf128>());
         assert!(proof.opening.fastbool_proj.is_some());
         run_verify(&f, &state.root, &f.st, &proof).unwrap();
         let bytes = proof.to_bytes();
         assert_eq!(bytes.len(), proof.wire_bytes());
-        assert_eq!(DovetailProof::from_bytes(&f.params, &bytes).as_ref(), Some(&proof));
+        assert_eq!(DovetailProof::from_bytes::<Gf128>(&f.params, &bytes).as_ref(), Some(&proof));
 
         // A false binary claim with the honest `C_H`: parity check.
         let mut st_bad = f.st.clone();
@@ -789,7 +983,7 @@ mod tests {
         // A false binary claim with a `C'` adjusted to pass parity: the opening refuses.
         let mut forged = proof.clone();
         forged.c_prime[40] ^= 1;
-        assert_eq!(lift_parity(&forged.c_prime), st_bad.v_h);
+        assert_eq!(lift_parity::<Gf128>(&forged.c_prime), vec![st_bad.v_h.0 as u64, (st_bad.v_h.0 >> 64) as u64]);
         assert!(matches!(run_verify(&f, &state.root, &st_bad, &forged), Err(DovetailVerifyError::Opening(_))));
 
         // `C'` altered by 2 (parity unchanged, the claim still true): the opening refuses.

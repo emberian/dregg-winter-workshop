@@ -125,6 +125,25 @@ pub fn prove(
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
+/// [`prove`] of `inputs` followed by permutations of the zero state up to `total` instances (a
+/// power of two at least `inputs.len()`), for a variant without segments; verified by [`crate::verify`]
+/// with `total` instances. The prover visits the instances up to the last input and one block of
+/// pads ([`Trace::build_padded`]). Returns the proof and its top and bottom points; the claimed
+/// values are [`GkrProof::top`] and [`GkrProof::below`].
+pub fn prove_padded(
+    variant: Variant,
+    boundary_statement: &[u8],
+    inputs: &[State],
+    total: usize,
+    transcript: &mut BinTranscript,
+) -> (GkrProof, Vec<BinExt>, Vec<BinExt>) {
+    assert!(!variant.mixed() && total.is_power_of_two() && inputs.len() <= total);
+    let (trace, _, _, device) = time(Phase::Trace, || Trace::build_proving_padded(variant, inputs, total));
+    let out = prove_trace_inner(variant, boundary_statement, &trace, device.as_deref(), transcript);
+    report("prove_padded", inputs.len());
+    out
+}
+
 /// Prove `Keccak-p` on `inputs` (`inputs.len()` a power of two) from a caller-bound initial GKR
 /// point `r0` over [`GkrChannel`] `ch`. `GkrProof` carries the sent (possibly padded) messages,
 /// while `BoundaryStates` carries the true unpadded boundary evaluations.

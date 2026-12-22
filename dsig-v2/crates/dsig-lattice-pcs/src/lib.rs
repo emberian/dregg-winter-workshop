@@ -36,6 +36,8 @@ pub mod co_outerlab71;
 pub mod commit;
 #[cfg(feature = "alloc")]
 pub mod dovetail_lift;
+#[cfg(feature = "keccak")]
+pub mod keccak_dovetail;
 #[cfg(feature = "alloc")]
 pub mod fastbool;
 #[cfg(feature = "alloc")]

@@ -157,8 +157,8 @@ const N_INV: i64 = 8_347_681;
 
 const _: () = assert!(N_INV * 256 % Q == 1);
 
-/// Algorithm 41 `NTT`.
-fn ntt(w: &mut Poly) {
+/// Algorithm 41 `NTT` on coefficients in `[0, q)`.
+pub fn ntt(w: &mut Poly) {
     let mut m = 0;
     let mut len = 128;
     while len >= 1 {
@@ -178,7 +178,7 @@ fn ntt(w: &mut Poly) {
 }
 
 /// Algorithm 42 `NTT^{-1}`.
-fn ntt_inv(w: &mut Poly) {
+pub fn ntt_inv(w: &mut Poly) {
     let mut m = N;
     let mut len = 1;
     while len < N {
@@ -300,6 +300,28 @@ pub fn residue_product(a_row: &[[i64; N]; L], t1_r: &[u16; N], c: &[i32; N], z: 
         }
     }
     p
+}
+
+/// Algorithm 29 `SampleInBall` reading only the first `blocks` rate blocks of
+/// `SHAKE256(c_tilde)`, as Lean `Dsig.Emit.MlDsa.sampleInBall blocks`: `None` when they run out
+/// before every index is placed; otherwise the streaming sampler's result.
+pub fn sample_in_ball_blocks(c_tilde: &[u8; CTILDE_BYTES], blocks: usize) -> Option<[i32; N]> {
+    let mut s = vec![0u8; SHAKE256_RATE * blocks];
+    shake256(c_tilde, &mut s);
+    let signs = u64::from_le_bytes(s[..8].try_into().expect("8 bytes"));
+    let mut c = [0i32; N];
+    let mut bytes = s[8..].iter();
+    for i in (N - TAU)..N {
+        let j = loop {
+            let j = *bytes.next()? as usize;
+            if j <= i {
+                break j;
+            }
+        };
+        c[i] = c[j];
+        c[j] = if (signs >> (i + TAU - N)) & 1 == 1 { -1 } else { 1 };
+    }
+    Some(c)
 }
 
 /// Algorithm 29 `SampleInBall(rho)` on the full `lambda / 4`-byte `c_tilde`. Coefficients in

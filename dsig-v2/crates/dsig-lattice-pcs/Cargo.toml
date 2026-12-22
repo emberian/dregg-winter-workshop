@@ -13,10 +13,15 @@ std = ["alloc", "dsig-field/std"]
 # zero-allocator `ring71` core and the Golomb-Rice codec compile, for Solana SBF programs.
 alloc = ["dsig-field/alloc"]
 vulkan = ["std", "dep:dsig-vulkan"]
+# The batched Keccak GKR of `dsig-keccak-gkr` discharged through the Dovetail lift
+# (`keccak_dovetail`).
+keccak = ["std", "dep:dsig-keccak-gkr", "dep:dsig-binfield"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field", default-features = false }
 dsig-vulkan = { path = "../dsig-vulkan", optional = true }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr", optional = true }
+dsig-binfield = { path = "../dsig-binfield", optional = true }
 
 [dev-dependencies]
 dsig-whir = { path = "../dsig-whir" }

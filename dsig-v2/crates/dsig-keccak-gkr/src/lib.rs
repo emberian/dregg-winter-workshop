@@ -74,7 +74,7 @@ pub use layout::{
 pub use proof::{COMPACT_TAG, QUARTER_TAG, GkrProof, compact_gkr_element_count, gkr_element_count, quarter_gkr_element_count};
 pub use power::generates;
 pub use prover::{
-    BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with,
+    BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with, prove_padded,
     prove_paired_compact_with_r0, prove_paired_with_r0, prove_quarter_with_r0, prove_with_r0,
 };
 pub use verifier::{

@@ -8,6 +8,8 @@
 //! * [`sha256`]: FIPS 180-4 SHA-256 (message schedule and compression), with a per-round trace.
 //! * [`aes128_gcm`]: FIPS 197 AES-128 and NIST SP 800-38D GCM (GHASH over `GF(2^128)`).
 //! * [`mldsa65`]: FIPS 204 ML-DSA-65 verification (SHAKE via [`dsig_field::keccak`]).
+//! * [`mldsa65_dovetail`]: a batch of ML-DSA-65 verifications in one `OuterLab71` bit commitment
+//!   and one opening (Keccak GKR + Dovetail lift + integer linear identities).
 //! * [`p256_ecdsa`]: FIPS 186-5 ECDSA verification over P-256 (`secp256r1`).
 //! * [`cut_the_hash`]: General-`(t, N)` pure-Keccak `Cut-the-Hash` threshold hash signing
 //!   (`JortsKeccak` + NIST FIPS 205 `SLH-DSA-SHAKE-128s/128f`) and crash-safe `CutTheHashBeltLatch`.
@@ -31,6 +33,8 @@ pub mod cut_the_hash;
 pub mod mldsa65;
 #[cfg(feature = "std")]
 pub mod mldsa65_circuit;
+#[cfg(feature = "std")]
+pub mod mldsa65_dovetail;
 #[cfg(feature = "std")]
 pub mod mldsa65_residue_circuit;
 #[cfg(not(target_os = "solana"))]

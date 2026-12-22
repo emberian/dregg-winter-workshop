@@ -2407,8 +2407,10 @@ dependencies = [
 name = "dsig-lattice-pcs"
 version = "0.1.0"
 dependencies = [
+ "dsig-binfield",
  "dsig-field",
  "dsig-hypergraph",
+ "dsig-keccak-gkr",
  "dsig-vulkan",
  "dsig-whir",
 ]
@@ -2427,7 +2429,9 @@ name = "dsig-realcrypto"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "dsig-binfield",
  "dsig-field",
+ "dsig-lattice-pcs",
  "dsig-piop",
  "dsig-whir",
  "ml-dsa",

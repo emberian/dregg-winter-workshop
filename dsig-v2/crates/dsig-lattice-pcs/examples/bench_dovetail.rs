@@ -10,8 +10,8 @@ use dsig_field::rng::SplitMix64;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::commit_bits_packed;
 use dsig_lattice_pcs::dovetail_lift::{
-    DovetailLayout, DovetailStatement, Gf128, LIFT_COEFFS, LIFT_WIRE_BYTES, hash_claim, lift_poly, place_words,
-    prove, verify, word_balance,
+    DovetailLayout, DovetailStatement, Gf128, hash_claim, lift_coeffs, lift_poly, lift_wire_bytes, place_words, prove,
+    verify, word_balance,
 };
 use dsig_lattice_pcs::params::OuterLab71Params;
 
@@ -36,7 +36,7 @@ fn main() {
     );
     for log_n in scales {
         let layout = layout_for(log_n);
-        assert!(layout.is_valid(), "{layout:?}");
+        assert!(layout.is_valid::<Gf128>(), "{layout:?}");
         let t = Instant::now();
         let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
         let setup_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -64,7 +64,7 @@ fn main() {
         let t = Instant::now();
         let c = lift_poly(&layout, &st.r_h, &bits);
         let lift_ms = t.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(c.len(), LIFT_COEFFS);
+        assert_eq!(c.len(), lift_coeffs::<Gf128>());
 
         let t = Instant::now();
         let proof = prove(&params, &state, &bits, &st, &mut Transcript::new(b"bench-dovetail")).unwrap();
@@ -84,7 +84,7 @@ fn main() {
             log_n,
             format!("{:?}", layout.chunks),
             layout.num_words,
-            LIFT_WIRE_BYTES,
+            lift_wire_bytes::<Gf128>(),
             bytes.len(),
             floor,
             setup_ms,
