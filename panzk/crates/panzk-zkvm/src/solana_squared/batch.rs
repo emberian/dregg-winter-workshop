@@ -23,22 +23,25 @@ use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitmen
 use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
 
-use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Verifier, World, exits_of, ledger_accounts, tx_digest};
+use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Verifier, World, exits_of, handover_tx, ledger_accounts, tx_digest};
 use super::operator::{Certificate, Step, certified, follow};
 use super::tree::{Trie, value_hash};
 use super::{Account, Action, Delta, Deposit, Digest, Evidence, Exec, Key, Leg, LegStatement, Refused, Rules, State, StateHeader, solana_key};
 use crate::bushel_host::digest50;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 
-/// The accounts, transactions and registered keys that `acts` and `deposits` touch.
-fn keys_of(acts: &[Action<Proof>], deposits: &[Deposit]) -> (BTreeSet<Key>, BTreeSet<Digest>, BTreeSet<Digest>) {
+/// The accounts, transactions and registered keys that `acts` from `s` and `deposits` touch.
+fn keys_of(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit]) -> (BTreeSet<Key>, BTreeSet<Digest>, BTreeSet<Digest>) {
     let (mut keys, mut txs, mut vks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    // Updates of each account so far: the digest of a change of key has the account's nonce.
+    let mut updates = BTreeMap::<Key, u64>::new();
     keys.extend(deposits.iter().map(|d| d.to));
     for a in acts {
         match a {
             Action::Exec(e) => {
                 txs.insert(e.tx);
                 keys.extend(e.writes.iter().map(|w| w.0).chain(e.legs.iter().map(|g| g.key)));
+                e.legs.iter().for_each(|g| *updates.entry(g.key).or_default() += 1);
             }
             Action::Register(vk) => {
                 vks.insert(*vk);
@@ -47,8 +50,11 @@ fn keys_of(acts: &[Action<Proof>], deposits: &[Deposit]) -> (BTreeSet<Key>, BTre
                 keys.insert(*key);
                 vks.insert(*vk);
             }
-            Action::Upgrade { tx, key, vk, .. } => {
-                txs.insert(*tx);
+            Action::Upgrade { key, vk, .. } => {
+                let was = s.accounts.get(key).ok().flatten().and_then(Account::as_vk).map_or(0, |v| v.nonce);
+                let n = updates.entry(*key).or_default();
+                txs.insert(handover_tx(&chain.digest(), key, was + *n, vk));
+                *n += 1;
                 keys.insert(*key);
                 vks.insert(*vk);
             }
@@ -59,8 +65,8 @@ fn keys_of(acts: &[Action<Proof>], deposits: &[Deposit]) -> (BTreeSet<Key>, BTre
 }
 
 /// The part of `s` that `acts` and `deposits` touch.
-pub fn witness(s: &State, acts: &[Action<Proof>], deposits: &[Deposit]) -> State {
-    let (keys, txs, vks) = keys_of(acts, deposits);
+pub fn witness(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit]) -> State {
+    let (keys, txs, vks) = keys_of(chain, s, acts, deposits);
     State { accounts: s.accounts.witness(&keys), registry: s.registry.prune(&vks), done: s.done.prune(&txs), ..s.clone() }
 }
 
@@ -82,15 +88,28 @@ pub struct BatchProof {
 impl BatchProof {
     fn run(&self, world: &World, chain: &Chain) -> Result<State, BatchError> {
         let (bridged, asset_of) = (|a| chain.is_bridged(a), |k: &Key| chain.asset_of(k));
-        let cfg = Rules { bridged: &bridged, asset_of: &asset_of, first: self.pre.inbox, deposits: &self.deposits, empty: chain.empty_account() };
+        let named: BTreeMap<Digest, Vec<Key>> = self
+            .messages
+            .iter()
+            .filter_map(|m| Some((tx_digest(m), ledger_accounts(chain, m, &[]).ok()?.iter().map(solana_key).collect())))
+            .collect();
+        let cfg = Rules {
+            bridged: &bridged,
+            asset_of: &asset_of,
+            first: self.pre.inbox,
+            deposits: &self.deposits,
+            empty: chain.empty_account(),
+            names: &|tx| named.get(tx).cloned(),
+            handover_tx: &|key, nonce, next| handover_tx(&chain.digest(), key, nonce, next),
+        };
         let be = Verifier::new(world, chain);
         self.pre.apply_all(&cfg, &be, &self.actions).map_err(|(i, e)| BatchError::Refused(i, e, be.why.take()))
     }
 }
 
 /// The accounts of the batch's part of the state, as `post` has them.
-fn touched(b: &BatchProof, post: &State) -> BTreeMap<Key, Account> {
-    keys_of(&b.actions, &b.deposits).0.into_iter().filter_map(|k| Some((k, post.accounts.get(&k).ok()??.clone()))).collect()
+fn touched(chain: &Chain, b: &BatchProof, post: &State) -> BTreeMap<Key, Account> {
+    keys_of(chain, &b.pre, &b.actions, &b.deposits).0.into_iter().filter_map(|k| Some((k, post.accounts.get(&k).ok()??.clone()))).collect()
 }
 
 /// A received batch.
@@ -128,7 +147,7 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
         return Err(BatchError::State);
     }
     let post = b.run(world, chain)?;
-    if touched(b, &post) != b.after {
+    if touched(chain, b, &post) != b.after {
         return Err(BatchError::After);
     }
     if post.inbox - b.pre.inbox != b.deposits.len() as u64 {
@@ -147,14 +166,6 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
         let asked = exits_of(m).map_err(BatchError::Message)?;
         if !asked.iter().map(|x| (super::NATIVE, x.amount)).eq(e.exits.iter().copied()) {
             return Err(BatchError::Exits);
-        }
-        // Legs alone do a transaction only when it names their accounts and no other: nobody uses up the
-        // digest of a transaction whose accounts it leaves as they were.
-        if e.writes.is_empty() {
-            let called: Vec<Key> = e.legs.iter().map(|g| g.key).collect();
-            if called.is_empty() || !ledger_accounts(chain, m, &called).map_err(BatchError::Message)?.is_empty() {
-                return Err(BatchError::Message("names an account the action leaves out".into()));
-            }
         }
         exits.extend(asked);
         written.extend(e.writes.iter().map(|w| w.0));
@@ -227,9 +238,9 @@ pub fn published(b: &BatchProof) -> Vec<u8> {
                 put(&mut out, floor.as_ref().map_or(&[], |f| f));
                 out.extend(commitment);
             }
-            Action::Upgrade { tx, key, vk, .. } => {
+            Action::Upgrade { key, vk, .. } => {
                 out.push(5);
-                [tx, key, vk].into_iter().for_each(|d| out.extend(d));
+                [key, vk].into_iter().for_each(|d| out.extend(d));
             }
             Action::Deposit => out.push(6),
             Action::Tick => out.push(7),
@@ -515,23 +526,28 @@ impl Proposer<'_> {
         Some(v.states(tx_digest(message), self.state().slot, &g))
     }
 
-    /// Run one action, or say why the kernel refuses it and change nothing.
+    /// Run one action that is not a transaction, or say why the kernel refuses it and change nothing.
     pub fn act(&mut self, a: Action<Proof>) -> Result<(), BatchError> {
+        self.act_with(a, None)
+    }
+
+    /// Run one action, an execution with its transaction's message.
+    pub fn act_with(&mut self, a: Action<Proof>, message: Option<Vec<u8>>) -> Result<(), BatchError> {
         let first = self.start.state.inbox;
         let next: Vec<Deposit> = match a {
             Action::Deposit => self.deposits.get((self.state().inbox - first) as usize).cloned().into_iter().collect(),
             _ => Vec::new(),
         };
         let mut b = BatchProof {
-            pre: witness(self.state(), std::slice::from_ref(&a), &next),
+            pre: witness(self.chain(), self.state(), std::slice::from_ref(&a), &next),
             actions: vec![a],
-            messages: Vec::new(),
+            messages: message.into_iter().collect(),
             deposits: next,
             after: BTreeMap::new(),
             images: Vec::new(),
         };
         let post = b.run(self.world, self.chain())?;
-        let (keys, txs, vks) = keys_of(&b.actions, &b.deposits);
+        let (keys, txs, vks) = keys_of(self.chain(), &b.pre, &b.actions, &b.deposits);
         let s = &mut self.node.state;
         let whole = "a node holds all of its state";
         for k in keys {
@@ -555,7 +571,8 @@ impl Proposer<'_> {
                 }
             }
         }
-        self.actions.extend(b.actions.drain(..));
+        self.actions.append(&mut b.actions);
+        self.messages.append(&mut b.messages);
         Ok(())
     }
 
@@ -580,8 +597,7 @@ impl Proposer<'_> {
             e.evidence = Some(if builtin { Evidence::Builtin(p) } else { Evidence::Bytecode(p) });
             left = w.after;
         }
-        self.act(Action::Exec(e))?;
-        self.messages.push(message);
+        self.act_with(Action::Exec(e), Some(message))?;
         for i in left {
             self.written.insert(i.pubkey);
             self.node.images.insert(i.pubkey, i);
@@ -594,9 +610,10 @@ impl Proposer<'_> {
         let taken = (self.node.state.inbox - self.start.state.inbox) as usize;
         let images = self.written.iter().map(|k| self.node.images[k].clone()).collect();
         let deposits = self.deposits[..taken].to_vec();
-        let pre = witness(&self.start.state, &self.actions, &deposits);
+        let pre = witness(self.chain(), &self.start.state, &self.actions, &deposits);
+        let chain = &self.world.chains[&self.node.chain];
         let mut b = BatchProof { pre, actions: self.actions, messages: self.messages, deposits, after: BTreeMap::new(), images };
-        b.after = touched(&b, &self.node.state);
+        b.after = touched(chain, &b, &self.node.state);
         b
     }
 

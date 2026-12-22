@@ -189,8 +189,8 @@ pub fn cell_commitment(v: u64) -> Digest {
     digest50(b"solana-squared.cell/v1", &[&v.to_le_bytes()])
 }
 
-/// The transaction that gives an account the key `next`, which its present authority signs. It is a
-/// digest of what it does, so an upgrade cannot use up the digest of anybody's transaction.
+/// The transaction that gives an account the key `next`, which its present authority signs. The kernel makes it
+/// of what the upgrade does ([`super::Rules::handover_tx`]), so none uses up the digest of anybody's transaction.
 pub fn handover_tx(chain: &Digest, key: &Key, nonce: u64, next: &Digest) -> Digest {
     digest50(b"solana-squared.handover/v1", &[chain, key, &nonce.to_le_bytes(), next])
 }
@@ -829,10 +829,10 @@ impl Backend<Proof> for Verifier<'_> {
         })
     }
 
-    fn handover(&self, vk: &Digest, tx: &Digest, key: &Key, nonce: u64, next: &Digest, p: &Proof) -> bool {
+    fn handover(&self, vk: &Digest, tx: &Digest, _: &Key, _: u64, _: &Digest, p: &Proof) -> bool {
+        // The digest signed is of the account, its nonce and the next key.
         let Proof::Signed { desc, signature } = p else { return false };
-        *tx == handover_tx(&self.chain.digest(), key, nonce, next)
-            && desc.digest() == *vk
+        desc.digest() == *vk
             && desc.authority().is_some_and(|pk| signed_by(pk, tx, signature))
     }
 

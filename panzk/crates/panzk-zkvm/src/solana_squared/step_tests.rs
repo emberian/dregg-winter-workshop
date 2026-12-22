@@ -68,6 +68,23 @@ impl Backend<Option<Signature>> for Sigs {
     }
 }
 
+/// The book's rules as the kernel's (Lean `BookCfg`): a transaction names the accounts it touches, and a change of
+/// key is done under the book's digest of it.
+fn with_rules<R>(first: u64, deposits: &[(Root, u64)], txs: &[&Transaction], f: impl FnOnce(&Rules<'_>) -> R) -> R {
+    let deposits: Vec<_> = deposits.iter().map(|(k, n)| Deposit { asset: NATIVE, amount: *n, to: wide(k) }).collect();
+    let touches = |t: &Transaction| t.writes.iter().map(|w| wide(&w.0)).chain(t.legs.iter().map(|g| wide(&g.key))).collect();
+    let named: BTreeMap<Digest, Vec<Key>> = txs.iter().map(|t| (wide(&t.digest()), touches(t))).collect();
+    f(&Rules {
+        bridged: &|a| a == NATIVE,
+        asset_of: &|k| (*k == wide(&r(5))).then_some(USD),
+        first,
+        deposits: &deposits,
+        empty: [0; 50],
+        names: &|tx| named.get(tx).cloned(),
+        handover_tx: &|k, n, vk| wide(&chain(&[narrow(k).unwrap(), narrow(vk).unwrap(), [3, n, 0, 0]])),
+    })
+}
+
 fn kernel_of(l: &Ledger) -> State {
     let mut s = State { vault: vec![(NATIVE, l.vault as i128)], fees: l.fees, inbox: l.inbox, slot: l.slot, ..State::default() };
     l.accounts().for_each(|(k, a)| s.accounts.put(wide(k), a.clone()).unwrap());
@@ -96,17 +113,14 @@ fn action(t: &Transaction) -> Action<Option<Signature>> {
 }
 
 /// Run `acts` through the kernel and compare every account and counter with `l`.
-fn agrees(from: &Ledger, l: &Ledger, deposits: &[(Root, u64)], acts: &[Action<Option<Signature>>]) {
-    let deposits: Vec<_> = deposits.iter().map(|(k, n)| Deposit { asset: NATIVE, amount: *n, to: wide(k) }).collect();
-    let asset_of = |k: &Key| (*k == wide(&r(5))).then_some(USD);
-    let cfg = Rules { bridged: &|a| a == NATIVE, asset_of: &asset_of, first: from.inbox, deposits: &deposits, empty: [0; 50] };
-    let s = kernel_of(from).apply_all(&cfg, &Sigs, acts).unwrap();
+fn agrees(from: &Ledger, l: &Ledger, deposits: &[(Root, u64)], txs: &[&Transaction], acts: &[Action<Option<Signature>>]) {
+    let s = with_rules(from.inbox, deposits, txs, |cfg| kernel_of(from).apply_all(cfg, &Sigs, acts)).unwrap();
     assert!(s.accounts.iter().eq(kernel_of(l).accounts.iter()), "the kernel leaves the same accounts");
     assert_eq!((s.vault, s.fees, s.inbox, s.slot), (vec![(NATIVE, l.vault as i128)], l.fees, l.inbox, l.slot));
 }
 
 /// A deposit, two transfers and an exit under signatures, and a slot.
-fn batch(from: &Ledger) -> (Batch, Vec<Action<Option<Signature>>>) {
+fn batch(from: &Ledger) -> (Batch, Vec<Transaction>, Vec<Action<Option<Signature>>>) {
     let mut b = Batch::new(INST, from);
     b.deposit(r(1), 1_000).unwrap();
     let a = transfer(&mut b, r(70), &[(0, r(1), r(101), Moves::lamports(-305)), (1, r(2), r(102), Moves::lamports(300))], vec![], 5);
@@ -115,7 +129,7 @@ fn batch(from: &Ledger) -> (Batch, Vec<Action<Option<Signature>>>) {
     let c = transfer(&mut b, r(71), &[(1, r(2), r(103), Moves::lamports(-250))], vec![(r(900), 250)], 0);
     b.transaction(&c).unwrap();
     let acts = vec![Action::Deposit, action(&a), Action::Tick, action(&c)];
-    (b, acts)
+    (b, vec![a, c], acts)
 }
 
 #[test]
@@ -128,7 +142,7 @@ fn the_program_is_leans() {
 #[test]
 fn a_batch_is_the_kernels() {
     let from = ledger();
-    let (b, acts) = batch(&from);
+    let (b, txs, acts) = batch(&from);
     let exec = b.run().unwrap();
     println!("activations {:?}, arena words {}, hashes {}", exec.activation_counts, exec.arena_words.len(), exec.hash_ops.len());
     assert_eq!(exec.statement.settled_root, b.ledger.root());
@@ -136,7 +150,7 @@ fn a_batch_is_the_kernels() {
     assert_eq!(exec.statement.outs[1..5], ZERO, "no claims");
     assert_eq!(exec.statement.outs[5..9], flows(1, &[(r(1), 1_000)]));
     assert_eq!(exec.statement.outs[9..13], flows(2, &[(r(900), 250)]));
-    agrees(&from, &b.ledger, &b.deposits, &acts);
+    agrees(&from, &b.ledger, &b.deposits, &txs.iter().collect::<Vec<_>>(), &acts);
 }
 
 /// Writes with a mint, legs left as claims that move the ledger's own token, and an upgrade under a floor.
@@ -170,7 +184,7 @@ fn claims_are_what_the_program_does_not_check() {
     assert_eq!(b.ledger.get(&r(3)).unwrap().as_vk().unwrap().port, vec![(NATIVE, 0), (USD, 200)]);
     let v = b.ledger.get(&r(4)).unwrap().as_vk().unwrap();
     assert_eq!((v.vk, v.nonce), (wide(&keys(1).vk()), 1));
-    // The kernel leaves the same, but for its own digest of an upgrade.
+    // The kernel leaves the same.
     struct Any;
     impl Backend<Option<Signature>> for Any {
         fn builtin(&self, _: &SvmStatement, _: &Option<Signature>) -> bool {
@@ -189,11 +203,14 @@ fn claims_are_what_the_program_does_not_check() {
             true
         }
     }
-    let deposits = [Deposit { asset: NATIVE, amount: 1_000, to: wide(&r(1)) }];
-    let asset_of = |k: &Key| (*k == wide(&r(5))).then_some(USD);
-    let cfg = Rules { bridged: &|a| a == NATIVE, asset_of: &asset_of, first: 0, deposits: &deposits, empty: [0; 50] };
-    let up = Action::Upgrade { tx: [3; 50], key: wide(&r(4)), vk: wide(&keys(1).vk()), auth: None, admission: None };
-    let s = kernel_of(&from).apply_all(&cfg, &Any, &[Action::Deposit, action(&t), up]).unwrap();
+    let up = Action::Upgrade { key: wide(&r(4)), vk: wide(&keys(1).vk()), auth: None, admission: None };
+    let acts = [Action::Deposit, action(&t), up];
+    let s = with_rules(0, &[(r(1), 1_000)], &[&t], |cfg| kernel_of(&from).apply_all(cfg, &Any, &acts)).unwrap();
+    // Done under one digest: the transaction's, and the book's of the upgrade.
+    let u = chain(&[r(4), keys(1).vk(), [3, 0, 0, 0]]);
+    for tx in [t.digest(), u] {
+        assert!(b.ledger.is_done(&tx) && s.done.get(&wide(&tx)).unwrap().is_some());
+    }
     assert!(s.accounts.iter().eq(kernel_of(&b.ledger).accounts.iter()));
     assert_eq!((s.vault, s.fees), (vec![(NATIVE, 997)], 7));
 }
@@ -256,7 +273,7 @@ fn the_program_refuses() {
 #[test]
 fn a_proof_is_of_its_batch() {
     let from = ledger();
-    let (b, _) = batch(&from);
+    let (b, ..) = batch(&from);
     let pre = from.root();
     let (dep, ex) = (b.deposits.clone(), b.exits.clone());
     let t = std::time::Instant::now();

@@ -25,7 +25,7 @@ use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, sbpf_raw};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{
-    Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix,
+    Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix, witness,
 };
 use panzk_zkvm::solana_squared::evidence::{
     BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, StepChain, StepProof, Verifier, VkDesc, World,
@@ -763,7 +763,7 @@ fn deposit_batch_settle_withdraw() {
     let tx = handover_tx(&parent, &cell, 1, &keys[1]);
     let consent = holder.sign(&tx).to_bytes();
     let auth = Proof::Signed { desc: unrolled.desc(&holder), signature: consent };
-    p.act(Action::Upgrade { tx, key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
+    p.act(Action::Upgrade { key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
     send_with(&mut p, &u.alice, &[transfer(CELL, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
     // (d) A child's batch: it takes a deposit in, and one of its accounts pays bob in the parent.
     let asked = [into_child(alice, 500_000, carol), transfer(CHILD, false, bob, 120_000)];
@@ -915,7 +915,15 @@ fn a_bridged_asset_has_no_mint() {
     let (w, chain, _) = world(&[0x11; 32], Vec::new());
     let (n, config, u) = (parent_node(&w, chain), &w.chains[&chain], users());
     let (bridged, asset_of) = (|a| config.is_bridged(a), |k: &Key| config.asset_of(k));
-    let cfg = Rules { bridged: &bridged, asset_of: &asset_of, first: 0, deposits: &[], empty: config.empty_account() };
+    let cfg = Rules {
+        bridged: &bridged,
+        asset_of: &asset_of,
+        first: 0,
+        deposits: &[],
+        empty: config.empty_account(),
+        names: &|_| Some(Vec::new()),
+        handover_tx: &|k, n, vk| handover_tx(&chain, k, n, vk),
+    };
     let issue = |mint: Address, supply: u64, bobs: u64| {
         let of = |a| config.account_of(&a).unwrap();
         let writes = vec![
@@ -987,7 +995,7 @@ fn an_upgrade_keeps_the_floor() {
         let tx = handover_tx(&chain, &cell, 0, &next);
         let signature = by.sign(&tx).to_bytes();
         let auth = Proof::Signed { desc: unrolled.desc(&owner), signature };
-        Action::Upgrade { tx, key: cell, vk: next, auth, admission }
+        Action::Upgrade { key: cell, vk: next, auth, admission }
     };
     let bare = |desc: &VkDesc| Some(Proof::Floor { desc: desc.clone(), admission: None });
     assert_eq!(refused(p.act(upgrade(&plain_key, &owner, bare(&plain_key)))), Refused::Floor);
@@ -1257,12 +1265,16 @@ fn nothing_is_done_twice() {
     let m = message(p.chain(), 3, &addr(&u.alice), &[transfer(addr(&u.alice), true, addr(&u.bob), 1)]);
     let leg = signed_leg(&p, &m, &holder, [9; 50], Vec::new());
     let e = Exec { tx: tx_digest(&m), writes: vec![], evidence: None, legs: vec![leg], exits: vec![], fee: 0 };
-    p.act(Action::Exec(e)).unwrap();
+    assert_eq!(refused(p.act_with(Action::Exec(e.clone()), Some(m.clone()))), Refused::NotItsAccounts);
+    assert_eq!(refused(p.act(Action::Exec(e.clone()))), Refused::NotItsAccounts, "without the message");
+    // A proposer that takes it all the same: a receiver runs the same kernel.
+    p.act(Action::Tick).unwrap();
     let mut b = p.finish();
-    b.messages.push(m);
+    (b.actions, b.messages) = (vec![Action::Exec(e)], vec![m]);
+    b.pre = witness(&w.chains[&n.chain], &n.state, &b.actions, &[]);
     let config = &w.chains[&n.chain];
-    let left_out = BatchError::Message("names an account the action leaves out".into());
-    assert_eq!(receive(&w, config, &b, &b.pre.commitment()).unwrap_err(), left_out);
+    let r = receive(&w, config, &b, &b.pre.commitment()).unwrap_err();
+    assert!(matches!(r, BatchError::Refused(0, Refused::NotItsAccounts, _)), "{r:?}");
     let mut p = n.propose(&w, Vec::new());
     // A transaction of another instance does not run in this one.
     let (other, foreign_chain, _) = world(&[0x12; 32], Vec::new());

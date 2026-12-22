@@ -329,6 +329,11 @@ pub struct Rules<'a> {
     pub deposits: &'a [Deposit],
     /// The digest of an account of the System program without data.
     pub empty: Digest,
+    /// The accounts of the ledger that the transaction with a digest names, programs aside, read off its
+    /// message. `None` when the batch came without that message.
+    pub names: &'a dyn Fn(&Digest) -> Option<Vec<Key>>,
+    /// The digest a change of key is done under: of the account, its nonce and the next key.
+    pub handover_tx: &'a dyn Fn(&Key, u64, &Digest) -> Digest,
 }
 
 /// An update of a [`VkAccount`].
@@ -381,6 +386,16 @@ pub struct Exec<P> {
     pub fee: u64,
 }
 
+impl<P> Exec<P> {
+    /// Whose transaction it is (Lean `Exec.does`): the action touches an account, and writes or has a leg of
+    /// every account its transaction names. Otherwise anyone could use up the digest of a transaction whose
+    /// accounts they leave as they were.
+    fn does(&self, cfg: &Rules<'_>) -> bool {
+        let touches = |k: &Key| self.writes.iter().any(|w| w.0 == *k) || self.legs.iter().any(|g| g.key == *k);
+        !(self.writes.is_empty() && self.legs.is_empty()) && (cfg.names)(&self.tx).is_some_and(|ks| ks.iter().all(touches))
+    }
+}
+
 /// What the evidence for an action's writes states.
 #[derive(Clone, Debug)]
 pub struct SvmStatement {
@@ -400,8 +415,9 @@ pub enum Action<P> {
     Register(Digest),
     /// A new [`VkAccount`], empty. With a floor, a proof that its key refines it.
     Create { key: Key, vk: Digest, floor: Option<Digest>, commitment: Digest, admission: Option<P> },
-    /// A new key for an account: authorized under the present one, and admitted by the floor.
-    Upgrade { tx: Digest, key: Key, vk: Digest, auth: P, admission: Option<P> },
+    /// A new key for an account: authorized under the present one, and admitted by the floor. It names no
+    /// transaction: it is done under a digest of what it does ([`Rules::handover_tx`]).
+    Upgrade { key: Key, vk: Digest, auth: P, admission: Option<P> },
     /// The next deposit of the queue above.
     Deposit,
     Tick,
@@ -422,6 +438,9 @@ pub trait Backend<P> {
 /// Why the kernel refuses an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
+    /// The action touches no account, or leaves out one its transaction names; or the transaction's message
+    /// was not given.
+    NotItsAccounts,
     /// The transaction was done before.
     Done,
     /// The evidence for the writes does not verify.
@@ -532,6 +551,9 @@ impl State {
     }
 
     fn exec<P>(&self, cfg: &Rules<'_>, be: &impl Backend<P>, e: &Exec<P>) -> Result<State, Refused> {
+        if !e.does(cfg) {
+            return Err(Refused::NotItsAccounts);
+        }
         if member(&self.done, &e.tx)? {
             return Err(Refused::Done);
         }
@@ -606,21 +628,22 @@ impl State {
                 let v = VkAccount { vk: *vk, floor: *floor, commitment: *commitment, port: Vec::new(), nonce: 0 };
                 s.accounts.put(*key, Account::Vk(v))?;
             }
-            Action::Upgrade { tx, key, vk, auth, admission } => {
+            Action::Upgrade { key, vk, auth, admission } => {
                 let mut v = self.accounts.get(key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?.clone();
-                if member(&self.done, tx)? {
+                let tx = (cfg.handover_tx)(key, v.nonce, vk);
+                if member(&self.done, &tx)? {
                     return Err(Refused::Done);
                 }
                 if !member(&self.registry, vk)? {
                     return Err(Refused::NotRegistered);
                 }
-                if !be.handover(&v.vk, tx, key, v.nonce, vk, auth) {
+                if !be.handover(&v.vk, &tx, key, v.nonce, vk, auth) {
                     return Err(Refused::Handover);
                 }
                 admits(&v.floor, vk, admission)?;
                 (v.vk, v.nonce) = (*vk, v.nonce.checked_add(1).ok_or(Refused::Amount)?);
                 s.accounts.put(*key, Account::Vk(v))?;
-                insert(&mut s.done, tx)?;
+                insert(&mut s.done, &tx)?;
             }
             Action::Deposit => {
                 let at = self.inbox.checked_sub(cfg.first).ok_or(Refused::Deposit)?;
@@ -656,7 +679,8 @@ pub struct Claim<P> {
 
 /// Lean `refutes`: the challenger names step `i` and opens the state before it; the claim falls when
 /// the kernel's state after it is not the claimed one. An opening that lacks a part of the state the
-/// step needs refutes nothing.
+/// step needs refutes nothing. [`Rules::names`] reads the messages the claim was published with, so a claimed
+/// execution without its message falls.
 pub fn refutes<P>(cfg: &Rules<'_>, be: &impl Backend<P>, c: &Claim<P>, i: usize, opened: &State) -> bool {
     let Some((act, after)) = c.steps.get(i) else { return false };
     let before = if i == 0 { &c.start } else { &c.steps[i - 1].1 };
@@ -729,7 +753,23 @@ mod tests {
 
     fn with<R>(asset_of: Asset, f: impl FnOnce(&Rules<'_>) -> R) -> R {
         let deposits = [Deposit { asset: USD, amount: 500, to: d(CELL) }];
-        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0) })
+        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), names: &names, handover_tx: &handover_tx })
+    }
+
+    /// Lean `Example.cfg.names`.
+    fn names(tx: &Digest) -> Option<Vec<Key>> {
+        let of: &[u8] = match tx[0] {
+            1 => &[PAYER, WALLET],
+            2 => &[WALLET, CELL],
+            3 => &[CELL, POOL],
+            5 => &[POOL],
+            _ => &[],
+        };
+        Some(of.iter().map(|k| d(*k)).collect())
+    }
+
+    fn handover_tx(k: &Key, nonce: u64, vk: &Digest) -> Digest {
+        digest50(b"test.handover", &[k, &nonce.to_le_bytes(), vk])
     }
 
     fn exec(tx: u8, writes: &[(u8, Account)], legs: &[(u8, u8, &[(Asset, i64)])], exits: &[(Asset, u64)], fee: u64) -> Action<()> {
@@ -755,8 +795,8 @@ mod tests {
         exec(1, &[(PAYER, svm(975, None)), (WALLET, svm(70, Some((USD, 0))))], &[], &[], 5)
     }
 
-    fn upgrade(tx: u8, vk: u8) -> Action<()> {
-        Action::Upgrade { tx: d(tx), key: d(CELL), vk: d(vk), auth: (), admission: None }
+    fn upgrade(vk: u8) -> Action<()> {
+        Action::Upgrade { key: d(CELL), vk: d(vk), auth: (), admission: None }
     }
 
     fn batch() -> Vec<Action<()>> {
@@ -765,7 +805,7 @@ mod tests {
             transfer(),
             exec(2, &[(WALLET, svm(70, Some((USD, 200))))], &[(CELL, 95, &[(USD, -200)])], &[], 0),
             exec(3, &[], &[(CELL, 90, &[(USD, -100), (NATIVE, 30)]), (POOL, 1, &[(USD, 100), (NATIVE, -30)])], &[], 0),
-            upgrade(4, FOLDED),
+            upgrade(FOLDED),
             exec(5, &[], &[(POOL, 2, &[(USD, -40)])], &[(USD, 40)], 0),
             Action::Tick,
         ]
@@ -801,8 +841,8 @@ mod tests {
             assert_eq!(no(exec(6, &[(PAYER, svm(1001, None))], &[], &[], 0)), Refused::Unbalanced);
             // `write_refused`, `upgrade_refused`.
             assert_eq!(no(exec(6, &[(POOL, svm(300, None))], &[], &[], 0)), Refused::Write);
-            assert_eq!(no(upgrade(6, ANY)), Refused::Floor);
-            assert_eq!(no(upgrade(6, 77)), Refused::NotRegistered);
+            assert_eq!(no(upgrade(ANY)), Refused::Floor);
+            assert_eq!(no(upgrade(77)), Refused::NotRegistered);
             // `double_spend_refused`.
             let twice = |a: Action<()>| s.apply_all(cfg, &Be, &[a.clone(), a]).unwrap_err();
             assert_eq!(twice(transfer()), (1, Refused::Done));
@@ -817,11 +857,46 @@ mod tests {
         });
     }
 
+    /// Lean's teeth `tooth_idle_action_uses_up_a_transfer` and `tooth_chosen_upgrade_digest_uses_up_a_transfer`, and
+    /// what the court does with a claim that took such an action.
+    #[test]
+    fn nobody_uses_up_anothers_transaction() {
+        with(0, |cfg| {
+            let s = start();
+            let idle = exec(1, &[], &[], &[], 0);
+            let idle_leg = exec(1, &[], &[(POOL, 0, &[])], &[], 0);
+            // A write of one of the transfer's two accounts, which moves nothing.
+            let half = exec(1, &[(PAYER, svm(1000, None))], &[], &[], 0);
+            // What the kernel would leave without the rule: the transfer's digest done, and nothing else but the leg's nonce.
+            let mut squatted = s.clone();
+            insert(&mut squatted.done, &d(1)).unwrap();
+            for a in [idle, idle_leg, half] {
+                assert_eq!(s.apply(cfg, &Be, &a).unwrap_err(), Refused::NotItsAccounts);
+                let claim = Claim { start: s.commitment(), steps: vec![(a, squatted.commitment())] };
+                assert!(refutes(cfg, &Be, &claim, 0, &s));
+            }
+            assert_eq!(squatted.apply(cfg, &Be, &transfer()).unwrap_err(), Refused::Done);
+            // A transaction whose message nobody published.
+            let quiet = Rules { names: &|_| None, ..*cfg };
+            assert_eq!(s.apply(&quiet, &Be, &transfer()).unwrap_err(), Refused::NotItsAccounts);
+            // A change of key is done under its own digest and leaves the transfer to be done.
+            let t = s.apply(cfg, &Be, &upgrade(FOLDED)).unwrap();
+            assert_eq!(member(&t.done, &handover_tx(&d(CELL), 0, &d(FOLDED))), Ok(true));
+            let after = t.apply(cfg, &Be, &transfer()).unwrap();
+            // The court derives the digest too: a claim that the change was done under the transfer's falls.
+            let mut chosen = t.clone();
+            chosen.done = squatted.done.clone();
+            let claim = |c: &State| Claim { start: s.commitment(), steps: vec![(upgrade(FOLDED), c.commitment()), (transfer(), after.commitment())] };
+            assert!(refutes(cfg, &Be, &claim(&chosen), 0, &s));
+            assert!(!refutes(cfg, &Be, &claim(&t), 0, &s) && !refutes(cfg, &Be, &claim(&t), 1, &t));
+        });
+    }
+
     /// Lean `deposit_makes_an_account`; a mint takes lamports too.
     #[test]
     fn lamports_are_always_taken_in() {
         let deposits = [9, 8].map(|k| Deposit { asset: NATIVE, amount: 5, to: d(k) });
-        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0) };
+        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), names: &names, handover_tx: &handover_tx };
         let mut s = start();
         s.accounts.put(d(8), Account::Mint { lamports: 1, asset: USD, supply: 0, data: d(0) }).unwrap();
         let s = s.apply_all(&cfg, &Be, &[Action::Deposit, Action::Deposit]).unwrap();
