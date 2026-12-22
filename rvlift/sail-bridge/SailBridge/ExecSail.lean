@@ -96,110 +96,110 @@ theorem exec_sail {rs} {σ : SState} {s : State} (h : Region rs σ) (hA : Agrees
   | rtype op rd rs1 rs2 =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.add.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sub.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sll.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.slt.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sltu.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.xor.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.srl.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sra.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.or.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.and.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.add.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sub.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sll.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.slt.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sltu.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.xor.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.srl.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sra.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.or.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.and.retires rd rs1 rs2 len σ s hA hP hz hl
   | itype op rd rs1 imm =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.addi.retires rd rs1 imm len σ s hA hP hz hl
-    · exact _root_.slti.retires rd rs1 imm len σ s hA hP hz hl
-    · exact _root_.sltiu.retires rd rs1 imm len σ s hA hP hz hl
-    · exact _root_.xori.retires rd rs1 imm len σ s hA hP hz hl
-    · exact _root_.ori.retires rd rs1 imm len σ s hA hP hz hl
-    · exact _root_.andi.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.addi.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.slti.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.sltiu.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.xori.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.ori.retires rd rs1 imm len σ s hA hP hz hl
+    · exact Derived.andi.retires rd rs1 imm len σ s hA hP hz hl
   | shiftiop op rd rs1 sh =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.slli.retires rd rs1 sh len σ s hA hP hz hl
-    · exact _root_.srli.retires rd rs1 sh len σ s hA hP hz hl
-    · exact _root_.srai.retires rd rs1 sh len σ s hA hP hz hl
+    · exact Derived.slli.retires rd rs1 sh len σ s hA hP hz hl
+    · exact Derived.srli.retires rd rs1 sh len σ s hA hP hz hl
+    · exact Derived.srai.retires rd rs1 sh len σ s hA hP hz hl
   | rtypew op rd rs1 rs2 =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.addw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.subw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sllw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.srlw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.sraw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.addw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.subw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sllw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.srlw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.sraw.retires rd rs1 rs2 len σ s hA hP hz hl
   | shiftiwop op rd rs1 sh =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.slliw.retires rd rs1 sh len σ s hA hP hz hl
-    · exact _root_.srliw.retires rd rs1 sh len σ s hA hP hz hl
-    · exact _root_.sraiw.retires rd rs1 sh len σ s hA hP hz hl
-  | addiw rd rs1 imm => exact nostore rfl ⟨nofun, nofun⟩ (_root_.addiw.retires rd rs1 imm len σ s hA hP hz hl)
+    · exact Derived.slliw.retires rd rs1 sh len σ s hA hP hz hl
+    · exact Derived.srliw.retires rd rs1 sh len σ s hA hP hz hl
+    · exact Derived.sraiw.retires rd rs1 sh len σ s hA hP hz hl
+  | addiw rd rs1 imm => exact nostore rfl ⟨nofun, nofun⟩ (Derived.addiw.retires rd rs1 imm len σ s hA hP hz hl)
   | utype op rd imm =>
     cases op
-    · exact nostore rfl ⟨nofun, nofun⟩ (_root_.lui.retires rd imm len σ s hA hP hz hl)
-    · exact nostore rfl ⟨nofun, nofun⟩ (_root_.auipc.retires rd imm len σ s hA hP hz hl)
-  | jal rd imm => exact nostore rfl ⟨nofun, nofun⟩ (_root_.jal.retires rd imm len σ s hA hP hz hl (jumpTo_aligned hr))
+    · exact nostore rfl ⟨nofun, nofun⟩ (Derived.lui.retires rd imm len σ s hA hP hz hl)
+    · exact nostore rfl ⟨nofun, nofun⟩ (Derived.auipc.retires rd imm len σ s hA hP hz hl)
+  | jal rd imm => exact nostore rfl ⟨nofun, nofun⟩ (Derived.jal.retires rd imm len σ s hA hP hz hl (jumpTo_aligned hr))
   | jalr rd rs1 imm =>
-    exact nostore rfl ⟨nofun, nofun⟩ (_root_.jalr.retires rd rs1 imm len σ s hA hP hz hl (jumpTo_aligned hr))
+    exact nostore rfl ⟨nofun, nofun⟩ (Derived.jalr.retires rd rs1 imm len σ s hA hP hz hl (jumpTo_aligned hr))
   | branch op rs1 rs2 imm =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     have ha := branch_aligned (m := semAt len (.branch op rs1 rs2 imm)) rfl hr
     cases op
-    · exact _root_.beq.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
-    · exact _root_.bne.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
-    · exact _root_.blt.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
-    · exact _root_.bge.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
-    · exact _root_.bltu.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
-    · exact _root_.bgeu.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.beq.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.bne.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.blt.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.bge.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.bltu.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
+    · exact Derived.bgeu.retires rs1 rs2 imm len σ s hA hP hz hl fun hc => ha (by simpa [BOp.cond, Term.eval] using hc)
   | mul op rd rs1 rs2 =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.mul.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.mulh.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.mulhsu.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.mulhu.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.div.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.divu.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.rem.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.remu.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.mul.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.mulh.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.mulhsu.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.mulhu.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.div.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.divu.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.rem.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.remu.retires rd rs1 rs2 len σ s hA hP hz hl
   | mulw op rd rs1 rs2 =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     cases op
-    · exact _root_.mulw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.divw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.divuw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.remw.retires rd rs1 rs2 len σ s hA hP hz hl
-    · exact _root_.remuw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.mulw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.divw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.divuw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.remw.retires rd rs1 rs2 len σ s hA hP hz hl
+    · exact Derived.remuw.retires rd rs1 rs2 len σ s hA hP hz hl
   | load op rd rs1 imm =>
     refine nostore rfl ⟨nofun, nofun⟩ ?_
     have hp := hd (op.width.bytes, s.reg rs1 + imm.signExtend 64) (List.mem_singleton.2 rfl)
     cases op
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 1) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lb.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lb.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 2) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lh.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lh.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 4) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lw.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lw.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 8) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.ld.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.ld.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 1) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lbu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lbu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 2) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lhu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lhu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, d, _, e⟩ := access_ok (n := 4) h (by decide) hp (.inr (.inl rfl))
-      exact _root_.lwu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.lwu.retires rd rs1 imm len σ s hA hP hz hl _ _ hR _ a b c d e
   | store op rs1 rs2 imm =>
     have hp := hd (op.bytes, s.reg rs1 + imm.signExtend 64) (List.mem_singleton.2 rfl)
     cases op
     · obtain ⟨a, b, c, _, d, e⟩ := access_ok (n := 1) h (by decide) hp (.inr (.inr rfl))
-      exact _root_.sb.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.sb.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, _, d, e⟩ := access_ok (n := 2) h (by decide) hp (.inr (.inr rfl))
-      exact _root_.sh.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.sh.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, _, d, e⟩ := access_ok (n := 4) h (by decide) hp (.inr (.inr rfl))
-      exact _root_.sw.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.sw.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
     · obtain ⟨a, b, c, _, d, e⟩ := access_ok (n := 8) h (by decide) hp (.inr (.inr rfl))
-      exact _root_.sd.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
+      exact Derived.sd.retires rs1 rs2 imm len σ s hA hP hz hl _ _ hR _ a b c d e
 
 end RvLift.SailBridge

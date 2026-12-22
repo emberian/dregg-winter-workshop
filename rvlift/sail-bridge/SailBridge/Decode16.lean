@@ -134,19 +134,32 @@ macro "cnat" : tactic => `(tactic|
   simp only [rd_iff, rs2_iff, val0, val2, C.imm6, C.imm16sp, C.uimm4spn, bv_iff, append_toNat, field'_toNat,
     BitVec.toNat_ofNat, BitVec.ofNat_eq_ofNat, isWide, beq_iff_eq, Bool.not_eq_true, beq_eq_false_iff_ne, ne_eq, imp_false] at *)
 
+open Lean Meta in
+/-- The value of a slice or of an append, read off its own indices: Sail states the pieces of a split
+immediate at literal widths (`BitVec 4` for a slice of width `10 - 7 + 1`), where `field_toNat` and
+`append_toNat` do not match as rewrite rules. -/
+simproc_decl bitsNat (BitVec.toNat _) := fun e => do
+  let_expr BitVec.toNat _ x := e | return .continue
+  let prf? ← match_expr x with
+    | Sail.BitVec.extractLsb n y hi lo => pure (some (mkApp4 (mkConst ``field_toNat) n y hi lo))
+    | HAppend.hAppend α β _ _ a b =>
+      let_expr BitVec m := α | return .continue
+      let_expr BitVec n := β | return .continue
+      pure (some (mkApp4 (mkConst ``append_toNat) m n a b))
+    | _ => pure none
+  let some prf := prf? | return .continue
+  let some (_, _, rhs) := (← inferType prf).eq? | return .continue
+  return .visit { expr := rhs, proof? := some prf }
+
 /-- Decide a stage's test, `true` or `false`, from field facts about the parcel in the context. -/
 macro "ctest" : tactic => `(tactic| (
   first | rw [Bool.eq_false_iff] | skip
   simp only [creg_matches, reg_matches, Functions.xlen, Bool.true_and, Bool.and_true, Bool.false_and, Bool.and_false,
     ne_eq, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne, bne_zreg, bne_sp, decide_eq_true_eq, reduceCtorEq,
     not_false_eq_true, not_true_eq_false, true_and, and_true, false_and, and_false, true_or, Bool.false_eq_true,
-    bv_iff, append_toNat, field_toNat, BitVec.toNat_ofNat, Nat.reduceMod, Nat.reduceSub, Nat.reduceAdd,
+    bv_iff, bitsNat, BitVec.toNat_ofNat, Nat.reduceMod, Nat.reduceSub, Nat.reduceAdd,
     Int.reduceEq, Nat.reduceEqDiff]
-  try first
-    | omega
-    -- Sail states a split immediate's pieces at literal widths, which only unfolding matches
-    | (repeat (first | erw [append_toNat] | erw [field_toNat])
-       omega)))
+  try omega))
 
 /-- Pass the stages that do not hold. `hz` is `ZcaOn σ`. -/
 macro "cskip" hz:term : tactic => `(tactic|

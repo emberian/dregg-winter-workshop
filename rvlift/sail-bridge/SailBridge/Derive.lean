@@ -1124,7 +1124,8 @@ open Lean Meta Elab Command Derive in
           mkSem len none (mkApp4 (mkConst ``RvLift.Isa.Next.branch) cc.op aT bT tt)
         | .store w aT vT _ _ => mkSem len none (mkConst ``RvLift.Isa.Next.fall) (some (w, aT, vT))
       let t3 ← IO.monoMsNow
-      let semN := n.getId ++ `sem
+      let ns ← getCurrNamespace
+      let semN := ns ++ n.getId ++ `sem
       let ops := ops.push len
       let semTy ← mkForallFVars ops (mkConst ``RvLift.Isa.Sem)
       let semV ← mkLambdaFVars ops semE
@@ -1181,7 +1182,7 @@ open Lean Meta Elab Command Derive in
       let thmT ← mkForallFVars hyps tgt
       let thmV ← mkLambdaFVars hyps prf
       let t4 ← IO.monoMsNow
-      let thm := Declaration.thmDecl { name := n.getId ++ `retires, levelParams := [], type := thmT, value := thmV }
+      let thm := Declaration.thmDecl { name := ns ++ n.getId ++ `retires, levelParams := [], type := thmT, value := thmV }
       let kms ← kernelMs thm
       addDecl thm
       let t5 ← IO.monoMsNow
@@ -1192,7 +1193,7 @@ open Lean Meta Elab Command Derive in
         throwError "derive_sem: derived{indentExpr semE}\nis not the table's{indentExpr (← whnf tblE)}"
       let eqT ← mkForallFVars ops (← mkEq semApp tblE)
       let eqV ← mkLambdaFVars ops (← mkEqRefl semApp)
-      addDecl (.thmDecl { name := n.getId ++ `table, levelParams := [], type := eqT, value := eqV })
+      addDecl (.thmDecl { name := ns ++ n.getId ++ `table, levelParams := [], type := eqT, value := eqV })
       let t6 ← IO.monoMsNow
       logInfo m!"{n.getId}: sem = {semE}\nregion: {← region.mapM fun x => (inferType x : MetaM Expr)}\nper access: {← hMs.mapM fun x => (inferType x : MetaM Expr)}\njump targets: {← hAs.mapM fun x => (inferType x : MetaM Expr)}\ncodes {cs.size} in {t1 - t0} ms; normalise {t2 - t1} ms; reify {t3 - t2} ms; check {t4 - t3} ms; kernel retires {kms} ms (addDecl {t5 - t4} ms); table {t6 - t5} ms; default-transparency matches {slow}"
   | _ => throwUnsupportedSyntax

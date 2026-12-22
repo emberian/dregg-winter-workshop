@@ -3,6 +3,8 @@
 # riscv64im-succinct-zkvm-elf and riscv32im-succinct-zkvm-elf targets:
 #   PATH=$HOME/.rustup/toolchains/succinct/bin:$PATH cargo +succinct build --release \
 #     --target riscv64im-succinct-zkvm-elf --bins
+# With the C extension (the machine and the lifter take compressed instructions), into a target
+# directory of its own: RUSTFLAGS="-C target-feature=+c" CARGO_TARGET_DIR=target/c before the same command.
 # Run one on the specification: rvlift/lean/.lake/build/bin/rv-run target/<target>/release/fib
 # The ELFs are generated, not committed.
 [package]
