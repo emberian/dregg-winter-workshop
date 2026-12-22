@@ -191,7 +191,6 @@ impl WhirCheckpointPublic {
 
 struct CommittedCheckpoint {
     public: WhirCheckpointPublic,
-    params: WhirParams,
     state: ProverState,
 }
 
@@ -394,9 +393,9 @@ impl WhirModelCheckpoint {
             let table = self.effective_weight_table();
             // A transparent commitment draws no randomness; the generator is never read.
             let mut rng = XofRng::from_seed([0u8; 32]);
-            let (commitment, state) = dsig_whir::commit(&params, &table, &mut rng);
+            let (commitment, state) = dsig_whir::commit_owned(&params, table, &mut rng);
             let public = WhirCheckpointPublic { layout: self.layout.clone(), root: commitment.root };
-            self.committed = Some(CommittedCheckpoint { public, params, state });
+            self.committed = Some(CommittedCheckpoint { public, state });
         }
         Ok(&self.committed.as_ref().expect("committed").public)
     }
@@ -675,7 +674,7 @@ pub fn prove_batched_prefill_four_russians_whir(
             }
             let params = whir_params(layout.num_vars, true)?;
             let mut rng = XofRng::from_os().map_err(|e| SumcheckVerifyError::InvalidShape(format!("OS entropy: {e}")))?;
-            let (commitment, state) = dsig_whir::commit(&params, &table, &mut rng);
+            let (commitment, state) = dsig_whir::commit_owned(&params, table, &mut rng);
             absorb_whir_commitment(transcript, &layout, &commitment);
             act_state = Some((layout, params, state));
         }
@@ -710,9 +709,8 @@ pub fn prove_batched_prefill_four_russians_whir(
                 .zip(&chals)
                 .map(|(pp, c)| (cp.public.layout.point(pp.matrix_idx, &c.r_n, &c.r_k), pp.eval_w))
                 .collect();
-            let state = cp.state.try_clone_transparent().expect("checkpoint commitment is transparent");
             let mut wt = chained_whir_transcript(transcript, WHIR_WEIGHTS_TR);
-            let pf = dsig_whir::open(&cp.params, state, &claims, &mut wt).map_err(whir_err_weights)?;
+            let pf = cp.state.open_transparent(&claims, &mut wt).map_err(whir_err_weights)?;
             transcript.absorb_bytes(b"whir_weights_done", &wt.challenge_bytes32());
             Some(pf)
         }

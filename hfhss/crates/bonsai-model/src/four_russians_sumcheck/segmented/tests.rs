@@ -276,3 +276,178 @@ fn zoda_tile_commitment_samples_and_recovers_the_bytes() {
         id: ms[0].id, t_tok: 1, x: &acts(1, 384, 1), y: &vec![Fp::ZERO; 37],
     }, TileAuth::Whir).is_err());
 }
+
+#[test]
+fn folded_ragged_group_is_weightless_and_canonical() {
+    use folded::{FoldedCheckpoint, FoldedProof};
+    let (mem, ms) = two_layers();
+    let cp = FoldedCheckpoint::build(&mem, &ms).unwrap();
+    // Two 37 x 384 matrices and one 5 x 128. Per-axis padding would need 17 bits.
+    assert_eq!(cp.num_vars(), 15);
+    let pin = cp.digest();
+    let data: Vec<_> = ms.iter().map(|m| {
+        let x = acts(3, m.cols, 5);
+        let y = mem.gemm(m, &x);
+        (x, y)
+    }).collect();
+    let mut ps: Vec<_> = ms.iter().zip(&data).map(|(m, (x, y))| Projection { id: m.id, t_tok: 3, x, y }).collect();
+    let mut tp = tr();
+    let pf = cp.prove(&mut tp, &mem, &ps).unwrap();
+    let wire = pf.to_bytes();
+    let ids: Vec<_> = ps.iter().map(|p| p.id).collect();
+    assert!(wire.len() <= folded::proof_bytes_bound(&ms, &ids).unwrap());
+    let got = FoldedProof::from_bytes(&wire).unwrap();
+    assert_eq!(pf, got);
+    let mut tv = tr();
+    got.verify(&mut tv, &pin, &ps).unwrap();
+    assert_eq!(tp.digest(), tv.digest());
+    assert!(FoldedProof::from_bytes(&wire[..wire.len()-1]).is_err());
+    let mut longer = wire.clone();
+    longer.push(0);
+    assert!(FoldedProof::from_bytes(&longer).is_err());
+    for i in [0, 50, 58, 58 + 44 * ms.len() + 16, wire.len()/2, wire.len()-1] {
+        let mut bad = wire.clone();
+        bad[i] ^= 1;
+        assert!(FoldedProof::from_bytes(&bad).and_then(|p| p.verify(&mut tr(), &pin, &ps)).is_err());
+    }
+    let mut wrong = pin;
+    wrong[0] ^= 1;
+    assert!(pf.verify(&mut tr(), &wrong, &ps).is_err());
+    assert!(pf.verify(&mut tr(), &pin, &ps[1..]).is_err());
+    ps.swap(0, 1);
+    assert!(pf.verify(&mut tr(), &pin, &ps).is_err());
+    ps.swap(0, 1);
+    let mut y = ps[0].y.to_vec();
+    y[36] += Fp::ONE;
+    ps[0].y = &y;
+    assert!(pf.verify(&mut tr(), &pin, &ps).is_err());
+}
+
+#[test]
+fn folded_router_uses_fixed_roster_but_only_reads_active_experts() {
+    use folded::{FoldedCheckpoint, Routed};
+    let (mem, ms) = moe();
+    let cp = FoldedCheckpoint::build(&mem, &ms).unwrap();
+    let pin = cp.digest();
+    let x = acts(2, 128, 3);
+    let logits = mem.gemm(&ms[0], &x);
+    let block = MoeBlock { router: ms[0].id, slots: &[0, 1], experts: 16, k: 3, t_tok: 2, x: &x, logits: &logits };
+    let routes = block.routes().unwrap();
+    let mut outputs: Vec<_> = block.expert_inputs(&routes).into_iter().map(|(id, _, x)| {
+        ExpertOutput { id, y: mem.gemm(ms.iter().find(|m| m.id == id).unwrap(), &x) }
+    }).collect();
+    let routed = Routed { block, outputs: &outputs, down: None };
+    mem.read.borrow_mut().clear();
+    let pf = routed.prove(&mut tr(), &cp, &mem).unwrap();
+    let mut want: BTreeSet<_> = outputs.iter().map(|o| o.id).collect();
+    want.insert(block.router);
+    assert_eq!(*mem.read.borrow(), want);
+    routed.verify(&mut tr(), &pin, &pf).unwrap();
+
+    // A second token batch under the *same* precommitted roster.
+    let x2 = acts(2, 128, 45);
+    let logits2 = mem.gemm(&ms[0], &x2);
+    let second = MoeBlock { x: &x2, logits: &logits2, ..block };
+    let routes2 = second.routes().unwrap();
+    assert_ne!(routes, routes2);
+    let outs2: Vec<_> = second.expert_inputs(&routes2).into_iter().map(|(id, _, x)| {
+        ExpertOutput { id, y: mem.gemm(ms.iter().find(|m| m.id == id).unwrap(), &x) }
+    }).collect();
+    let again = Routed { block: second, outputs: &outs2, down: None };
+    let pf2 = again.prove(&mut tr(), &cp, &mem).unwrap();
+    again.verify(&mut tr(), &pin, &pf2).unwrap();
+    assert!(again.verify(&mut tr(), &pin, &pf).is_err());
+    let mut bad = logits.clone();
+    bad[0] += Fp::ONE;
+    let changed = Routed { block: MoeBlock { logits: &bad, ..block }, outputs: &outputs, down: None };
+    assert!(changed.verify(&mut tr(), &pin, &pf).is_err());
+    outputs[0].id.expert ^= 1;
+    assert!(Routed { block, outputs: &outputs, down: None }.verify(&mut tr(), &pin, &pf).is_err());
+}
+
+#[test]
+fn fp_zoda_tile_recovery_and_ext5_segment_claims() {
+    use fp_zoda::{Axis, Target};
+    let (mem, ms) = two_layers();
+    let m = ms[0];
+    let man = Manifest::build_fp_zoda(&mem, &[m]).unwrap();
+    let root = man.root();
+    let x = acts(3, m.cols, 89);
+    let y = mem.gemm(&m, &x);
+    let p = Projection { id: m.id, t_tok: 3, x: &x, y: &y };
+    for target in [Target::Das80, Target::Das128, Target::Qrom128] {
+        let auth = TileAuth::FpZoda(target);
+        let (mut tp, mut tv) = (tr(), tr());
+        let mut pf = prove_segment(&mut tp, &man, &mem, &p, auth).unwrap();
+        assert!(pf.openings.is_empty());
+        assert_eq!(pf.fp_samples.len(), 3);
+        verify_segment(&mut tv, &root, NO_SOURCE, &p, auth, &pf).unwrap();
+        assert_eq!(tp.digest(), tv.digest());
+        pf.fp_samples[2].w[1] += B61Ext5::ONE;
+        assert!(verify_segment(&mut tr(), &root, NO_SOURCE, &p, auth, &pf).is_err());
+        pf.fp_samples.pop();
+        assert!(verify_segment(&mut tr(), &root, NO_SOURCE, &p, auth, &pf).is_err());
+    }
+    let (start, rows) = m.tile(2);
+    let raw = mem.read_rows(&m, start, rows).unwrap();
+    let w = PackedFourRussiansTernary::from_ptq1_0_blocks(rows, m.cols, &raw).unwrap();
+    let st = fp_zoda_tile(&m, &w).unwrap();
+    let ids: Vec<_> = (0..16).map(|i| 4*i+3).collect();
+    let strips = st.strips(Axis::Rows, &ids).unwrap();
+    let pin = man.entries()[2].fp_zoda.unwrap();
+    let table = fp_zoda_plan(&m).unwrap().recover(&pin, Axis::Rows, &ids, &strips).unwrap();
+    for (i, &v) in table.iter().enumerate() {
+        let (r, c) = (i / 512, i % 512);
+        assert_eq!(v, if r < rows && c < m.cols { w.get_effective_weight_fp(r, c) } else { Fp::ZERO });
+    }
+}
+
+#[test]
+fn folded_single_row_and_duplicate_matrix_use_independent_activations() {
+    use folded::{FoldedCheckpoint, FoldedProof};
+    let mut src = Mem::default();
+    let m = MatrixShape { id: id(2, 5, DENSE), rows: 1, cols: 384, tile_rows: 1 };
+    src.add(m.id, m.rows, m.cols, 9);
+    let w = PackedFourRussiansTernary::from_ptq1_0_blocks(1, m.cols, &src.raw[&m.id]).unwrap();
+    let acts1 = acts(1, m.cols, 41);
+    let acts5 = acts(5, m.cols, 19);
+    let dense = |x: &[Fp]| -> Vec<Fp> {
+        x.chunks_exact(m.cols).map(|row| row.iter().enumerate()
+            .map(|(k,&a)| a * w.get_effective_weight_fp(0, k)).sum()).collect()
+    };
+    let (y1, y5) = (dense(&acts1), dense(&acts5));
+    let ps = [
+        Projection { id: m.id, t_tok: 1, x: &acts1, y: &y1 },
+        Projection { id: m.id, t_tok: 5, x: &acts5, y: &y5 },
+    ];
+    let cp = FoldedCheckpoint::build(&src, &[m]).unwrap();
+    let pin = cp.digest();
+    let first = cp.prove(&mut tr(), &src, &ps).unwrap();
+    assert_eq!(cp.prove_once(&mut tr(), &src, &ps).unwrap(), first);
+    first.verify(&mut tr(), &pin, &ps).unwrap();
+    let b = first.to_bytes();
+    for i in 0..b.len() {
+        assert!(FoldedProof::from_bytes(&b[..i]).is_err());
+    }
+    let mut x = acts5.clone();
+    x[1] += Fp::ONE;
+    let bad = [ps[0], Projection { x: &x, ..ps[1] }];
+    assert!(first.verify(&mut tr(), &pin, &bad).is_err());
+}
+
+#[test]
+fn folded_layer_wire_budgets_include_the_roster_and_all_claims() {
+    let layer: Vec<_> = [(6144, 5120), (10240, 5120), (5120, 17408), (17408, 5120), (17408, 5120), (5120, 6144)]
+        .into_iter().enumerate().map(|(s,(r,c))| MatrixShape::tiled(id(0,s as u32,DENSE), r,c,22)).collect();
+    let mut qwen = vec![MatrixShape::tiled(id(0,9,DENSE), 128,2048,22)];
+    for e in 0..8 {
+        for s in 0..2 { qwen.push(MatrixShape::tiled(id(0,s,e), 768,2048,22)); }
+        qwen.push(MatrixShape::tiled(id(0,2,e), 2048,768,22));
+    }
+    for group in [&layer,&qwen] {
+        let ids: Vec<_> = group.iter().map(|m|m.id).collect();
+        let bound = folded::proof_bytes_bound(group, &ids).unwrap();
+        eprintln!("{} matrices, at most {bound} B", group.len());
+        assert!(bound < 1_000_000);
+    }
+}

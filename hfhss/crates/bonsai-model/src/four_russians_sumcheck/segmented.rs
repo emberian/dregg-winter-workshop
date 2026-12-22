@@ -19,9 +19,13 @@
 //! experts of every token ([`check_top_k`], `Dsig.Infer.SparseMoeRouting`), then a segment for each
 //! expert some token was routed to. Tiles of the other experts are not read.
 //!
-//! The ZODA commitment is over `GF(2^64)` and evaluates the extension of the *packed bytes* there. It
-//! authenticates and recovers a tile's bytes; it does not give `W_i~` over `Fp`, so a verifier that
-//! relies on it recomputes the tile value from the bytes ([`TileAuth::Bytes`]).
+//! The optional binary ZODA commitment recovers packed bytes. [`Manifest::build_fp_zoda`]
+//! instead commits the effective Fp matrix, including exact dyadic scales and zero padding.
+//! [`TileAuth::FpZoda`] checks each tile evaluation directly from sampled strips, with no
+//! weight file. Use [`folded`] to share a single WHIR opening across an entire group.
+
+/// Weightless layer and routed group proofs over one compact WHIR table.
+pub mod folded;
 
 use std::borrow::Cow;
 
@@ -29,6 +33,7 @@ use dsig_binfield::zoda::{commit_zoda, TensorZodaPlan, ZodaCommitment, ZodaProve
 use dsig_binfield::GF2_64;
 use dsig_field::merkle::{root_from_opening, MerkleTree};
 use dsig_field::rng::XofRng;
+use dsig_whir::fp_zoda::{self, FpTensorZoda};
 use dsig_whir::merkle::Digest;
 use dsig_whir::{Commitment, ProverState, WhirProof};
 
@@ -44,6 +49,7 @@ const PAD_DOMAIN: &[u8] = b"dww/4r-manifest-pad/v1";
 const BLOCKS_DOMAIN: &[u8] = b"dww/4r-manifest-blocks/v1";
 const SEGMENT_DOMAIN: &[u8] = b"dww/4r-segment/v1";
 const MOE_DOMAIN: &[u8] = b"dww/4r-moe/v1";
+const FP_ZODA_TR: &[u8] = b"dww/4r-fp-zoda-tile/v1";
 const WHIR_TILE_TR: &[u8] = b"dww/4r-whir-tile/v1";
 
 /// `expert` of a matrix that belongs to no expert.
@@ -127,6 +133,8 @@ pub struct TileEntry {
     pub whir_root: Option<Digest>,
     /// Tensor-ZODA commitment to the tile's bytes ([`zoda_plan`]).
     pub zoda: Option<ZodaCommitment>,
+    /// Tensor-ZODA commitment to the effective weight table ([`fp_zoda_tile`]).
+    pub fp_zoda: Option<fp_zoda::Commitment>,
 }
 
 impl TileEntry {
@@ -152,12 +160,17 @@ impl TileEntry {
                 b.extend_from_slice(r.as_ref());
             }
         }
+        // The optional fixed-length suffix preserves all existing leaf hashes.
+        if let Some(z) = self.fp_zoda {
+            b.extend_from_slice(&z.to_bytes());
+        }
         leaf_hash(&b)
     }
 
     /// Bytes of the entry on the wire.
     pub fn wire_bytes(&self) -> usize {
-        16 + 24 + 64 + 8 + 2 + self.whir_root.map_or(0, |r| r.len()) + if self.zoda.is_some() { 144 } else { 0 }
+        16 + 24 + 64 + 8 + 2 + self.whir_root.map_or(0, |r| r.len()) + self.zoda.map_or(0, |_| 144)
+            + self.fp_zoda.map_or(0, |_| fp_zoda::COMMITMENT_BYTES)
     }
 }
 
@@ -205,6 +218,18 @@ impl Manifest {
         matrices: &[MatrixShape],
         with: TileCommitments,
     ) -> Result<Self, SumcheckVerifyError> {
+        Self::build_inner(source, matrices, with, false)
+    }
+
+    /// Commit each tile for both authenticated recovery and Ext5 weight opening.
+    /// The sampling target is a verifier choice, independent of the roots.
+    pub fn build_fp_zoda(source: &impl BlockSource, matrices: &[MatrixShape]) -> Result<Self, SumcheckVerifyError> {
+        Self::build_inner(source, matrices, TileCommitments::default(), true)
+    }
+
+    fn build_inner(
+        source: &impl BlockSource, matrices: &[MatrixShape], with: TileCommitments, prime: bool,
+    ) -> Result<Self, SumcheckVerifyError> {
         let mut ms = matrices.to_vec();
         ms.sort_by_key(|m| m.id);
         if ms.is_empty() || ms.iter().any(|m| !m.valid()) || ms.windows(2).any(|w| w[0].id == w[1].id) {
@@ -223,6 +248,7 @@ impl Manifest {
                     blocks_digest: blocks_digest(&raw),
                     scale_digest: commit_fp_matrix(b"dww/4r-scales/v1", rows, m.cols / PTQ1_0_BLOCK_ELEMS, scales),
                     scale_max: scale_max(&w),
+                    fp_zoda: if prime { Some(fp_zoda_tile(m, &w)?.commitment()) } else { None },
                     whir_root: if with.whir { Some(commit_tile(m, &w)?.0.root) } else { None },
                     zoda: with.zoda.map(|t| zoda_commit(&raw, t).map(|(c, _)| c)).transpose()?,
                 });
@@ -269,6 +295,27 @@ pub fn zoda_commit(
     commit_zoda(&plan, &words).map_err(|e| shape(format!("ZODA commit: {e:?}")))
 }
 
+/// The last tile is zero-padded. When one tile covers the entire matrix,
+/// only actual row variables enter the projection.
+pub fn fp_zoda_plan(m: &MatrixShape) -> Result<FpTensorZoda, SumcheckVerifyError> {
+    if !m.valid() { return Err(shape("Fp ZODA tile shape")); }
+    FpTensorZoda::new(m.tile_vars().min(log2_ceil(m.rows)), log2_ceil(m.cols))
+        .map_err(|_| shape("Fp ZODA dimensions"))
+}
+
+/// Build the DA serving state for one tile. Recovery yields the padded
+/// effective weights, from which the original PTQ encoding need not be unique.
+pub fn fp_zoda_tile(m: &MatrixShape, w: &PackedFourRussiansTernary) -> Result<fp_zoda::State, SumcheckVerifyError> {
+    let plan = fp_zoda_plan(m)?;
+    if w.rows() > m.rows.min(m.tile_rows) || w.cols() != m.cols {
+        return Err(shape("Fp ZODA source tile"));
+    }
+    let k = log2_ceil(m.cols);
+    let mut data = vec![Fp::ZERO; 1 << (k + m.tile_vars().min(log2_ceil(m.rows)))];
+    fill_effective_weights(&mut data, w, k);
+    plan.commit(data).map_err(|_| shape("Fp ZODA commitment"))
+}
+
 /// Variables of a tile's WHIR table: columns low, then rows, zero-extended to the smallest schedule.
 fn whir_vars(m: &MatrixShape) -> usize {
     (log2_ceil(m.cols) + m.tile_vars()).max(MIN_WHIR_TABLE_VARS)
@@ -290,6 +337,8 @@ pub enum TileAuth {
     Bytes,
     /// A WHIR opening against the tile's root.
     Whir,
+    /// Authenticate the same Ext5 claim from a prime-field tensor sample.
+    FpZoda(fp_zoda::Target),
 }
 
 /// One projection of the forward pass: `t_tok` rows of `x` (`cols` wide) and of `y` (`rows` wide).
@@ -314,6 +363,8 @@ pub struct SegmentProof {
     pub siblings: Vec<Digest>,
     /// One opening per tile with [`TileAuth::Whir`], none with [`TileAuth::Bytes`].
     pub openings: Vec<WhirProof>,
+    /// One sample per tile exactly for [`TileAuth::FpZoda`].
+    pub fp_samples: Vec<fp_zoda::Opening>,
 }
 
 impl SegmentProof {
@@ -323,6 +374,7 @@ impl SegmentProof {
             + 8
             + self.entries.iter().map(TileEntry::wire_bytes).sum::<usize>()
             + self.siblings.iter().map(|s| s.len()).sum::<usize>()
+            + self.fp_samples.iter().map(fp_zoda::Opening::byte_len).sum::<usize>()
             + self.openings.iter().map(|o| o.to_bytes().len()).sum::<usize>()
             + 16
     }
@@ -332,7 +384,11 @@ fn absorb_segment(tr: &mut FourRussiansTranscript, root: &ManifestRoot, auth: Ti
     tr.absorb_bytes(b"domain", SEGMENT_DOMAIN);
     tr.absorb_bytes(b"manifest", &root.root);
     tr.absorb_u64(b"tiles", root.tiles);
-    tr.absorb_u64(b"auth", auth as u64);
+    tr.absorb_u64(b"auth", match auth {
+        TileAuth::Bytes => 0,
+        TileAuth::Whir => 1,
+        TileAuth::FpZoda(t) => t.samples() as u64,
+    });
     for v in [m.id.layer as usize, m.id.slot as usize, m.id.expert as usize, m.rows, m.cols, m.tile_rows, p.t_tok] {
         tr.absorb_u64(b"segment", v as u64);
     }
@@ -414,9 +470,23 @@ pub fn prove_segment(
             tr.absorb_bytes(b"whir_tile_done", &wt.challenge_bytes32());
         }
     }
+    let mut fp_samples = Vec::new();
+    if let TileAuth::FpZoda(target) = auth {
+        for (i, e) in entries.iter().enumerate() {
+            let root = e.fp_zoda.ok_or_else(|| shape("no Fp ZODA commitment"))?;
+            let state = fp_zoda_tile(&m, &load(i)?)?;
+            if state.commitment() != root { return Err(SumcheckVerifyError::WeightCommitmentMismatch); }
+            let mut zt = chained_whir_transcript(tr, FP_ZODA_TR);
+            let (sample, value) = state.open(&mut zt, target, &r_n[..a], &r_k)
+                .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+            if value != tile_evals[i] { return Err(SumcheckVerifyError::WeightOpeningMismatch); }
+            fp_samples.push(sample);
+            tr.absorb_bytes(b"fp_zoda_done", &zt.challenge_bytes32());
+        }
+    }
     let idx: Vec<usize> = (first..first + entries.len()).collect();
     let siblings = manifest.tree.open(&idx);
-    Ok(SegmentProof { round_polys, eval_x, tile_evals, first: first as u64, entries, siblings, openings })
+    Ok(SegmentProof { round_polys, eval_x, tile_evals, first: first as u64, entries, siblings, openings, fp_samples })
 }
 
 fn tile_point(m: &MatrixShape, lo: &[B61Ext5], r_k: &[B61Ext5]) -> Vec<B61Ext5> {
@@ -424,6 +494,37 @@ fn tile_point(m: &MatrixShape, lo: &[B61Ext5], r_k: &[B61Ext5]) -> Vec<B61Ext5> 
     z.extend_from_slice(lo);
     z.resize(whir_vars(m), B61Ext5::ZERO);
     z
+}
+
+fn verify_rounds(
+    tr: &mut FourRussiansTranscript, m: &MatrixShape, p: &Projection<'_>,
+    rounds: &[(B61Ext5, B61Ext5, B61Ext5)],
+) -> Result<(Vec<B61Ext5>, Vec<B61Ext5>, B61Ext5, B61Ext5), SumcheckVerifyError> {
+    let (log_t, log_n, log_k) = (log2_ceil(p.t_tok), log2_ceil(m.rows), log2_ceil(m.cols));
+    if rounds.len() != log_k {
+        return Err(shape("sumcheck rounds"));
+    }
+    let r_t = tr.challenge_vec(b"r_t", log_t);
+    let r_n = tr.challenge_vec(b"r_n", log_n);
+    let mut claim = eval_y_mle(p.y, p.t_tok, m.rows, &r_t, &r_n);
+    let mut r_k = Vec::with_capacity(log_k);
+    for (round, &(q0, q1, q2)) in rounds.iter().enumerate() {
+        if q0 + q1 != claim {
+            return Err(if round == 0 {
+                SumcheckVerifyError::InitialClaimMismatch
+            } else {
+                SumcheckVerifyError::RoundSumMismatch { round }
+            });
+        }
+        tr.absorb_ext5(b"q0", q0);
+        tr.absorb_ext5(b"q1", q1);
+        tr.absorb_ext5(b"q2", q2);
+        let r = tr.challenge_ext5(b"r_k");
+        claim = eval_deg2_at(q0, q1, q2, r);
+        r_k.push(r);
+    }
+    let eval_x = eval_x_mle(p.x, p.t_tok, m.cols, &r_t, &r_k);
+    Ok((r_n, r_k, claim, eval_x))
 }
 
 /// Verify one projection against the release `root`. `source` is read only with [`TileAuth::Bytes`],
@@ -445,6 +546,7 @@ pub fn verify_segment(
     let n = m.tiles();
     let in_order = proof.entries.iter().enumerate().all(|(i, e)| e.matrix == m && e.tile as usize == i);
     if proof.entries.len() != n || !in_order || proof.tile_evals.len() != n
+        || proof.fp_samples.len() != if matches!(auth, TileAuth::FpZoda(_)) { n } else { 0 }
         || proof.openings.len() != if auth == TileAuth::Whir { n } else { 0 }
         || proof.first.checked_add(n as u64).is_none_or(|end| end > root.tiles) || root.tiles > 1 << 32
     {
@@ -458,35 +560,14 @@ pub fn verify_segment(
     }
 
     absorb_segment(tr, root, auth, &m, p);
-    let (log_t, log_n, log_k) = (log2_ceil(p.t_tok), log2_ceil(m.rows), log2_ceil(m.cols));
-    if proof.round_polys.len() != log_k {
-        return Err(shape("sumcheck rounds"));
-    }
-    let r_t = tr.challenge_vec(b"r_t", log_t);
-    let r_n = tr.challenge_vec(b"r_n", log_n);
-    let mut claim = eval_y_mle(p.y, p.t_tok, m.rows, &r_t, &r_n);
-    let mut r_k = Vec::with_capacity(log_k);
-    for (round, &(q0, q1, q2)) in proof.round_polys.iter().enumerate() {
-        if q0 + q1 != claim {
-            return Err(if round == 0 {
-                SumcheckVerifyError::InitialClaimMismatch
-            } else {
-                SumcheckVerifyError::RoundSumMismatch { round }
-            });
-        }
-        tr.absorb_ext5(b"q0", q0);
-        tr.absorb_ext5(b"q1", q1);
-        tr.absorb_ext5(b"q2", q2);
-        let r = tr.challenge_ext5(b"r_k");
-        claim = eval_deg2_at(q0, q1, q2, r);
-        r_k.push(r);
-    }
+    let (r_n, r_k, claim, eval_x) = verify_rounds(tr, &m, p, &proof.round_polys)?;
+    let log_n = r_n.len();
     let a = m.tile_vars().min(log_n);
     let (eq_lo, eq_hi) = (eq_evals(&r_n[..a]), eq_evals(&r_n[a..]));
     if claim != proof.eval_x * dot(&eq_hi, &proof.tile_evals) {
         return Err(SumcheckVerifyError::FinalEvaluationMismatch);
     }
-    if proof.eval_x != eval_x_mle(p.x, p.t_tok, m.cols, &r_t, &r_k) {
+    if proof.eval_x != eval_x {
         return Err(SumcheckVerifyError::ActivationOpeningMismatch);
     }
     tr.absorb_ext5(b"eval_x", proof.eval_x);
@@ -511,6 +592,17 @@ pub fn verify_segment(
                 if dot(&eval_w_mle_four_russians(&w, &eq_lo), &eq_k) != proof.tile_evals[i] {
                     return Err(SumcheckVerifyError::WeightOpeningMismatch);
                 }
+            }
+        }
+        TileAuth::FpZoda(target) => {
+            let plan = fp_zoda_plan(&m)?;
+            for ((e, sample), &claim) in proof.entries.iter().zip(&proof.fp_samples).zip(&proof.tile_evals) {
+                let root = e.fp_zoda.ok_or_else(|| shape("no Fp ZODA commitment"))?;
+                let mut zt = chained_whir_transcript(tr, FP_ZODA_TR);
+                let value = plan.verify(&mut zt, &root, target, &r_n[..a], &r_k, sample)
+                    .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+                if value != claim { return Err(SumcheckVerifyError::WeightOpeningMismatch); }
+                tr.absorb_bytes(b"fp_zoda_done", &zt.challenge_bytes32());
             }
         }
         TileAuth::Whir => {
@@ -612,7 +704,8 @@ impl MoeBlock<'_> {
     fn check(&self) -> Result<(), SumcheckVerifyError> {
         let d = self.width();
         let distinct = self.slots.iter().enumerate().all(|(i, s)| !self.slots[..i].contains(s));
-        if self.t_tok == 0 || self.x.len() != self.t_tok * d || self.logits.len() != self.t_tok * self.experts
+        if self.t_tok == 0 || self.t_tok > super::whir::MAX_PREFILL_TOKENS || self.x.len() != self.t_tok * d
+            || self.t_tok.checked_mul(self.experts) != Some(self.logits.len())
             || self.k == 0 || self.k > self.experts || self.experts >= DENSE as usize || self.slots.is_empty()
             || !distinct || self.router.expert != DENSE
         {
@@ -623,8 +716,11 @@ impl MoeBlock<'_> {
 
     /// The logits are integers, not residues: `|x W^T| <= max |x| max |M| d` is below `p / 2`.
     fn check_no_wrap(&self, router: &SegmentProof) -> Result<(), SumcheckVerifyError> {
+        self.check_scale_bound(router.entries.iter().map(|e| e.scale_max).max().unwrap_or(0))
+    }
+
+    fn check_scale_bound(&self, m: u64) -> Result<(), SumcheckVerifyError> {
         let x = self.x.iter().map(|&v| fp_to_centered_i64(v).unsigned_abs()).max().unwrap_or(0);
-        let m = router.entries.iter().map(|e| e.scale_max).max().unwrap_or(0);
         match u128::from(x).checked_mul(u128::from(m)).and_then(|v| v.checked_mul(self.width() as u128)) {
             Some(v) if v < 1 << 59 => Ok(()),
             _ => Err(shape("router input too large for integer logits")),

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Measures projection proofs over a release read one tile at a time.
 //!
+//!   segmented_release layer <file> <layer> [tensor]               one shared WHIR proof for GGUF projections
+//!   segmented_release qwen-group                                generated top-8, router + gate/up/down
 //!   segmented_release gguf <file> [tokens] [layers: all | n,n,..]   every PTQ1_0 projection, tile bytes checked
 //!   segmented_release whir <file> <tensor> [tokens]                 one matrix, one WHIR opening per tile
+//!   segmented_release fp-zoda <file> <tensor>                       effective-weight projection, all targets
 //!   segmented_release zoda <file> <tensor>                          ZODA commitment of one tile's bytes
 //!   segmented_release moe <qwen|maverick> [tokens]                  one routed layer at that model's shape
 //!
@@ -233,12 +236,223 @@ fn moe(kind: &str, t_tok: usize) {
     println!("expert {kth} -> {next}: {:?}; VmHWM {} KiB", verify_moe(&mut tr(), &root, Some(&Generated), &block, &ys, TileAuth::Bytes, &pf).unwrap_err(), status_kb("VmHWM"));
 }
 
+use folded::{FoldedCheckpoint, FoldedProof, Routed};
+
+fn run_group(
+    src: &impl BlockSource,
+    matrices: &[MatrixShape],
+    prove: impl FnOnce(&mut FourRussiansTranscript, FoldedCheckpoint) -> FoldedProof,
+    verify: impl Fn(
+        &mut FourRussiansTranscript,
+        &[u8; 32],
+        &FoldedProof,
+    ) -> Result<(), SumcheckVerifyError>,
+) {
+    let tr = || FourRussiansTranscript::new(b"group-bench");
+    let (mut tp, mut tv) = (tr(), tr());
+    println!(
+        "{} matrices, {} tiles, {} weights",
+        matrices.len(),
+        matrices.iter().map(MatrixShape::tiles).sum::<usize>(),
+        matrices.iter().map(|m| m.rows * m.cols).sum::<usize>()
+    );
+    let t = Instant::now();
+    let cp = FoldedCheckpoint::build(src, matrices).unwrap();
+    let pin = cp.digest();
+    println!(
+        "commit 2^{} in {:.0} ms, VmHWM {} KiB",
+        cp.num_vars(),
+        ms(t),
+        status_kb("VmHWM")
+    );
+    let t = Instant::now();
+    let proof = prove(&mut tp, cp);
+    let elapsed = ms(t);
+    let mut bytes = proof.to_bytes();
+    println!(
+        "prove {elapsed:.1} ms, {} B total, {} B opening, VmHWM {} KiB",
+        bytes.len(),
+        proof.opening.to_bytes().len(),
+        status_kb("VmHWM")
+    );
+    let t = Instant::now();
+    let decoded = FoldedProof::from_bytes(&bytes).unwrap();
+    verify(&mut tv, &pin, &decoded).unwrap();
+    println!("decode+verify {:.2} ms", ms(t));
+    assert_eq!(tp.digest(), tv.digest());
+    for i in [0, bytes.len() / 2, bytes.len() - 1] {
+        bytes[i] ^= 1;
+        assert!(FoldedProof::from_bytes(&bytes)
+            .and_then(|pf| verify(&mut tr(), &pin, &pf))
+            .is_err());
+        bytes[i] ^= 1;
+    }
+    println!("three single-bit changes refused");
+}
+
+fn layer(g: &Gguf, layer: u32, tensor: Option<&str>) {
+    let mats: Vec<_> = g
+        .shapes
+        .iter()
+        .filter(|(name, m)| m.id.layer == layer && tensor.is_none_or(|s| s == name))
+        .map(|s| s.1)
+        .collect();
+    let data: Vec<_> = mats
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let x = acts(1, m.cols, i as u64 + 1);
+            let y = product(g, m, &x);
+            (x, y)
+        })
+        .collect();
+    let ps: Vec<_> = mats
+        .iter()
+        .zip(&data)
+        .map(|(m, (x, y))| Projection {
+            id: m.id,
+            t_tok: 1,
+            x,
+            y,
+        })
+        .collect();
+    println!(
+        "GGUF layer {layer}, public activations {} B",
+        data.iter()
+            .map(|(x, y)| 8 * (x.len() + y.len()))
+            .sum::<usize>()
+    );
+    run_group(
+        g,
+        &mats,
+        |tr, cp| cp.prove_once(tr, g, &ps).unwrap(),
+        |tr, pin, pf| pf.verify(tr, pin, &ps),
+    );
+}
+
+fn qwen_group() {
+    let (d, i, e, k) = (2048, 768, 128, 8);
+    let mk = |slot, expert, rows, cols| {
+        MatrixShape::tiled(
+            MatrixId {
+                layer: 0,
+                slot,
+                expert,
+            },
+            rows,
+            cols,
+            LOG_CELLS,
+        )
+    };
+    let router = mk(9, DENSE, e, d);
+    let x = acts(1, d, 7);
+    let logits = product(&Generated, &router, &x);
+    let block = MoeBlock {
+        router: router.id,
+        slots: &[0, 1],
+        experts: e,
+        k,
+        t_tok: 1,
+        x: &x,
+        logits: &logits,
+    };
+    let routes = block.routes().unwrap();
+    let mut mats = vec![router];
+    let outputs: Vec<_> = block
+        .expert_inputs(&routes)
+        .into_iter()
+        .map(|(id, _, x)| {
+            let m = mk(id.slot, id.expert, i, d);
+            mats.push(m);
+            ExpertOutput {
+                id,
+                y: product(&Generated, &m, &x),
+            }
+        })
+        .collect();
+    let tails: Vec<_> = routes[0]
+        .experts
+        .iter()
+        .map(|&expert| {
+            let m = mk(2, expert, d, i);
+            mats.push(m);
+            let x = acts(1, i, expert as u64 + 17);
+            let y = product(&Generated, &m, &x);
+            (m.id, x, y)
+        })
+        .collect();
+    let down: Vec<_> = tails
+        .iter()
+        .map(|(id, x, y)| Projection {
+            id: *id,
+            t_tok: 1,
+            x,
+            y,
+        })
+        .collect();
+    let routed = Routed {
+        block,
+        outputs: &outputs,
+        down: Some((2, &down)),
+    };
+    println!(
+        "generated Qwen shape, active group {:?}, public activations {} B",
+        routes[0].experts,
+        8 * (d + e + k * (3 * i + d))
+    );
+    run_group(
+        &Generated,
+        &mats,
+        |tr, cp| routed.prove(tr, &cp, &Generated).unwrap(),
+        |tr, pin, pf| routed.verify(tr, pin, pf),
+    );
+}
+
+fn fp_zoda_bench(src: &Gguf, m: &MatrixShape) {
+    use dsig_whir::fp_zoda::Target;
+    let x = acts(1, m.cols, 1);
+    let y = product(src, m, &x);
+    let p = Projection {
+        id: m.id,
+        t_tok: 1,
+        x: &x,
+        y: &y,
+    };
+    let t = Instant::now();
+    let man = Manifest::build_fp_zoda(src, &[*m]).unwrap();
+    println!(
+        "{} tiles, 150 B per commitment, build {:.1} ms",
+        m.tiles(),
+        ms(t)
+    );
+    let tr = || FourRussiansTranscript::new(b"fp-zoda");
+    for target in [Target::Das80, Target::Das128, Target::Qrom128] {
+        let auth = TileAuth::FpZoda(target);
+        let (mut tp, mut tv) = (tr(), tr());
+        let t = Instant::now();
+        let mut pf = prove_segment(&mut tp, &man, src, &p, auth).unwrap();
+        let prove = ms(t);
+        let size = pf.fp_samples[0].to_bytes().len();
+        let t = Instant::now();
+        verify_segment(&mut tv, &man.root(), None::<&Gguf>, &p, auth, &pf).unwrap();
+        let verify = ms(t);
+        assert_eq!(tp.digest(), tv.digest());
+        let total = pf.proof_bytes();
+        let strip = &mut pf.fp_samples[0].rows.data[0][0];
+        *strip = Fp::new(strip.value() ^ 1);
+        assert!(verify_segment(&mut tr(), &man.root(), None::<&Gguf>, &p, auth, &pf).is_err());
+        println!("{target:?} prove {prove:.1} ms, verify {verify:.1} ms, first sample {size} B, segment {total} B, bit change refused, VmHWM {} KiB",status_kb("VmHWM"));
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| a.get(i).map(String::as_str);
     let num = |i: usize| arg(i).map_or(1, |s| s.parse().expect("a token count"));
     let one = |g: &Gguf| g.shapes.iter().find(|s| Some(s.0.as_str()) == arg(2)).expect("tensor").clone();
     match arg(0) {
+        Some("layer") => layer(&Gguf::open(&a[1]).unwrap(), a[2].parse().unwrap(), arg(3)),
+        Some("qwen-group") => qwen_group(),
         Some("gguf") => {
             let g = Gguf::open(&a[1]).unwrap();
             let pick: Option<Vec<u32>> = arg(3).filter(|s| *s != "all").map(|s| s.split(',').map(|n| n.parse().unwrap()).collect());
@@ -246,6 +460,10 @@ fn main() {
             run_segments(&g, &shapes, num(2), TileAuth::Bytes);
         }
         Some("whir") => { let g = Gguf::open(&a[1]).unwrap(); let s = one(&g); run_segments(&g, &[s], num(3), TileAuth::Whir) }
+        Some("fp-zoda") => {
+            let g = Gguf::open(&a[1]).unwrap();
+            fp_zoda_bench(&g, &one(&g).1);
+        }
         Some("zoda") => {
             let g = Gguf::open(&a[1]).unwrap();
             let m = one(&g).1;
@@ -262,6 +480,6 @@ fn main() {
             }
         }
         Some("moe") => moe(&a[1], num(2)),
-        _ => panic!("gguf | whir | zoda | moe"),
+        _ => panic!("gguf | whir | zoda | fp-zoda | moe | layer | qwen-group"),
     }
 }

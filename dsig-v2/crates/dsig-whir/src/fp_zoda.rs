@@ -88,8 +88,23 @@ pub struct Opening {
 }
 
 impl Opening {
+    /// Encoded size without materializing a second copy of the sampled strips.
+    pub fn byte_len(&self) -> usize {
+        7 * 4
+            + 40 * (self.y.len() + self.w.len())
+            + self
+                .rows
+                .data
+                .iter()
+                .chain(&self.cols.data)
+                .map(|v| 4 + 8 * v.len())
+                .sum::<usize>()
+            + DIGEST_BYTES
+                * (self.rows.siblings.len() + self.cols.siblings.len() + self.z_siblings.len())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer(Vec::new());
+        let mut w = Writer(Vec::with_capacity(self.byte_len()));
         w.exts(&self.y);
         w.exts(&self.w);
         for strips in [&self.rows, &self.cols] {
@@ -318,11 +333,9 @@ impl FpTensorZoda {
         if strips.data.len() != ids.len() || strips.data.iter().any(|s| s.len() != width) {
             return Err(Error::Shape);
         }
-        let leaves: Vec<_> = ids
-            .iter()
-            .zip(&strips.data)
-            .map(|(&i, v)| (i, self.leaf(tag, i, v)))
-            .collect();
+        let leaves = par::map_range(ids.len(), 8, |k| {
+            (ids[k], self.leaf(tag, ids[k], &strips.data[k]))
+        });
         if root_from_opening(height, &leaves, &strips.siblings) != Some(expected) {
             return Err(Error::Merkle);
         }
@@ -350,32 +363,39 @@ impl FpTensorZoda {
         self.check_strips(root, Axis::Columns, &cols, &p.cols)?;
         let (gn, gk) = (eq_table(rn), eq_table(rk));
         let (gy, gw) = (encode(&p.y), encode(&p.w));
-        let mut z = Vec::with_capacity(rows.len());
-        let mut cross = Vec::with_capacity(rows.len() * cols.len());
-        for (&i, row) in rows.iter().zip(&p.rows.data) {
+        // Retain only the sampled intersections of each re-encoded row.
+        let checks = par::map_range(rows.len(), 8, |l| {
+            let (i, row) = (rows[l], &p.rows.data[l]);
             if dot_base(&gk, row) != gy[i] {
                 return Err(Error::Partial);
             }
             let v = encode(row);
-            z.push((i, self.leaf(b'Z', i, &v)));
-            cross.extend(cols.iter().map(|&j| v[j]));
+            let cross: Vec<_> = cols.iter().map(|&j| v[j]).collect();
+            Ok(((i, self.leaf(b'Z', i, &v)), cross))
+        });
+        let mut z = Vec::with_capacity(rows.len());
+        let mut cross = Vec::with_capacity(rows.len());
+        for check in checks {
+            let (leaf, cells) = check?;
+            z.push(leaf);
+            cross.push(cells);
         }
         if root_from_opening(self.r + 2, &z, &p.z_siblings) != Some(root.rt_z) {
             return Err(Error::Merkle);
         }
-        for (k, (&j, col)) in cols.iter().zip(&p.cols.data).enumerate() {
+        par::map_range(cols.len(), 8, |k| {
+            let (j, col) = (cols[k], &p.cols.data[k]);
             if dot_base(&gn, col) != gw[j] {
                 return Err(Error::Partial);
             }
             let v = encode(col);
-            if rows
-                .iter()
-                .enumerate()
-                .any(|(l, &i)| v[i] != cross[l * cols.len() + k])
-            {
+            if rows.iter().enumerate().any(|(l, &i)| v[i] != cross[l][k]) {
                 return Err(Error::Intersection);
             }
-        }
+            Ok(())
+        })
+        .into_iter()
+        .collect::<Result<(), _>>()?;
         let value = dot(&gn, &p.y);
         if value != dot(&p.w, &gk) {
             return Err(Error::Bilinear);
@@ -487,7 +507,8 @@ fn off_coset(f: &[Fp], n: usize) -> Vec<Fp> {
 }
 
 impl FpTensorZoda {
-    /// Recover from any quarter of X rows or Y columns. Check the multipath,
+    /// Recover from at least a quarter of X rows or Y columns. Supply the
+    /// strictly increasing addresses used by [`State::strips`]. Check the multipath,
     /// then re-commit the interpolation to check agreement with all three trees.
     pub fn recover(
         self,
@@ -571,6 +592,13 @@ mod tests {
             let mut strips = st.strips(axis, &ids).unwrap();
             assert_eq!(st.plan.recover(&root, axis, &ids, &strips).unwrap(), data);
             assert!(st.plan.recover(&root, axis, &ids[1..], &strips).is_err());
+            // Valid multipath, but a different doubly encoded table.
+            let mut other = root;
+            other.rt_z[0] ^= 1;
+            assert_eq!(
+                st.plan.recover(&other, axis, &ids, &strips),
+                Err(Error::Merkle)
+            );
             strips.data[0][0] += Fp::ONE;
             assert_eq!(
                 st.plan.recover(&root, axis, &ids, &strips),
@@ -603,13 +631,15 @@ mod tests {
                 mle_eval_base(&st.data, &[rk.as_slice(), rn.as_slice()].concat())
             );
             let wire = proof.to_bytes();
+            assert_eq!(proof.byte_len(), wire.len());
             let got = Opening::from_bytes(&wire).unwrap();
             assert_eq!(got, proof);
             let mut tv = draw().0;
             assert_eq!(plan.verify(&mut tv, &root, target, &rn, &rk, &got), Ok(v));
             assert_eq!(t.challenge_bytes32(), tv.challenge_bytes32());
             assert!(Opening::from_bytes(&wire[1..]).is_err());
-            let check = |c: &Commitment, p: &Opening| plan.verify(&mut draw().0, c, target, &rn, &rk, p);
+            let check =
+                |c: &Commitment, p: &Opening| plan.verify(&mut draw().0, c, target, &rn, &rk, p);
             for i in [0, 50, 100] {
                 let mut b = root.to_bytes();
                 b[i] ^= 1;

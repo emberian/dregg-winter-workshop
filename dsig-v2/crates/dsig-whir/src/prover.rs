@@ -115,6 +115,20 @@ impl<H: WhirHash> ProverState<H> {
         &self.commitment
     }
 
+    /// Reopen a public checkpoint by reference. Keep the coefficients for
+    /// future batches without cloning the tree or the encoded leaves.
+    /// A hiding commitment must instead go through consuming [`open`].
+    pub fn open_transparent<T: WordChannel>(
+        &self, claims: &[(Vec<Ext5>, Ext5)], t: &mut T,
+    ) -> Result<WhirProof<H>, WhirError> {
+        if self.blinding.is_some() || self.params.zk() {
+            return Err(WhirError::Shape);
+        }
+        bind_statement(&self.params, &self.commitment, claims, t)?;
+        let start = round0_with_coeffs(&self.params, &self.coeffs, None, claims, t);
+        finish_open(self, start, t)
+    }
+
     /// A second handle on a transparent (non-zero-knowledge) commitment, so a commitment made
     /// once (a published weight checkpoint) can be opened again at new points without
     /// re-encoding. `None` with zero knowledge: a blinded state covers exactly one opening.
@@ -555,14 +569,19 @@ pub fn open<T: WordChannel, H: WhirHash>(
     }
     let t = transcript;
     bind_statement(params, &state.commitment, claims, t)?;
-    let s = &params.schedule;
+    let start = round0(params, &mut state, claims, t);
+    finish_open(&state, start, t)
+}
+
+fn finish_open<T: WordChannel, H: WhirHash>(
+    state: &ProverState<H>, start: Round0<H>, t: &mut T,
+) -> Result<WhirProof<H>, WhirError> {
+    let s = &state.params.schedule;
     let rounds = &s.rounds;
-
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } = round0(params, &mut state, claims, t);
-
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } = start;
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
-    let mut oracle = Oracle::Initial(&state);
+    let mut oracle = Oracle::Initial(state);
     let mut pending = Some(first);
     for (i, spec) in rounds.iter().enumerate() {
         let mut rp = pending.take().unwrap_or(RoundProof {
@@ -635,6 +654,26 @@ mod tests {
     use crate::merkle::{MerkleTree, hash_leaf0, hash_leaves};
     use crate::verify;
     use dsig_field::Transcript;
+
+    #[test]
+    fn transparent_reopening_matches_consuming_and_refuses_hiding() {
+        let mut rng = XofRng::from_seed([87; 32]);
+        let evals: Vec<_> = (0..1 << 12).map(|_| rng.fp()).collect();
+        let params = WhirParams::new(12, false).unwrap();
+        let (root, st) = commit_owned(&params, evals.clone(), &mut rng);
+        let (_, hiding) = commit(&WhirParams::new(12, true).unwrap(), &evals, &mut rng);
+        for _ in 0..2 {
+            let z: Vec<_> = (0..12).map(|_| rng.ext5()).collect();
+            let v = dsig_field::poly::mle_eval_base(&evals, &z);
+            let claims = [(z, v)];
+            let tr = || Transcript::new(b"reopen");
+            assert_eq!(hiding.open_transparent(&claims, &mut tr()), Err(WhirError::Shape));
+            let proof = st.open_transparent(&claims, &mut tr()).unwrap();
+            let (_, other) = commit(&params, &evals, &mut rng);
+            assert_eq!(open(&params, other, &claims, &mut tr()).unwrap(), proof);
+            verify(&params, &root, &claims, &proof, &mut tr()).unwrap();
+        }
+    }
 
     #[test]
     fn hiding_commitment_streams_the_same_fibers() {

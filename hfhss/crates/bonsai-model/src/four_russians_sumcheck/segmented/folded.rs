@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A publisher commits a group of named matrices. The verifier pins the 32-byte
+//! group digest independently of the proof. A group may include unused experts,
+//! or be a registered active set (a different set then needs its own pin).
+//!
+//! Split both dimensions at the set bits of their lengths. Each rectangle is an
+//! aligned Boolean subcube, so its MLE is one WHIR claim with a Boolean suffix.
+//! The high bits of the projection point weight the rectangles back together.
+//! This pays padding once for the group, not once per axis per matrix. The
+//! source still serves at most one row tile per read. WHIR holds the group code.
+//! All projection sumchecks precede the one WHIR claim batch.
+
+use super::super::whir::{TableLayout, MAX_WHIR_TABLE_VARS};
+use super::*;
+
+type Result<T> = std::result::Result<T, SumcheckVerifyError>;
+type Claim = (Vec<B61Ext5>, B61Ext5);
+const DOMAIN: &[u8] = b"dww/4r-folded/v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Header {
+    matrices: Vec<(MatrixShape, u64)>,
+    root: Digest,
+}
+
+impl Header {
+    fn new(matrices: &[MatrixShape]) -> Self {
+        let mut header = Header {
+            matrices: matrices.iter().map(|m| (*m, 0)).collect(),
+            root: [0; dsig_whir::merkle::DIGEST_BYTES],
+        };
+        header.matrices.sort_by_key(|(m, _)| m.id);
+        header
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut b = self.root.to_vec();
+        b.extend_from_slice(&(self.matrices.len() as u64).to_le_bytes());
+        for (m, max) in &self.matrices {
+            for x in [m.id.layer, m.id.slot, m.id.expert] {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            for x in [m.rows as u64, m.cols as u64, m.tile_rows as u64, *max] {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        let mut h = TurboShake256::new(0x1f);
+        h.absorb(DOMAIN).absorb(&self.encode());
+        h.digest32()
+    }
+
+    fn find(&self, id: MatrixId) -> Result<usize> {
+        self.matrices
+            .binary_search_by_key(&id, |(m, _)| m.id)
+            .map_err(|_| shape("matrix outside group"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    start: usize,
+    len: usize,
+}
+
+fn split(mut len: usize) -> Vec<Axis> {
+    let mut a = Vec::new();
+    let mut start = 0;
+    while len > 0 {
+        let n = 1 << len.ilog2();
+        a.push(Axis { start, len: n });
+        start += n;
+        len -= n;
+    }
+    a
+}
+
+impl Axis {
+    fn vars(self) -> usize {
+        self.len.ilog2() as usize
+    }
+
+    fn high(self, r: &[B61Ext5]) -> B61Ext5 {
+        r.iter()
+            .enumerate()
+            .skip(self.vars())
+            .fold(B61Ext5::ONE, |s, (i, &x)| {
+                s * if self.start >> i & 1 == 1 {
+                    x
+                } else {
+                    B61Ext5::ONE - x
+                }
+            })
+    }
+
+    fn read(
+        self,
+        src: &impl BlockSource,
+        m: &MatrixShape,
+        mut f: impl FnMut(usize, &PackedFourRussiansTernary),
+    ) -> Result<()> {
+        let n = m.tile_rows.min(self.len);
+        for off in (0..self.len).step_by(n) {
+            let raw = src.read_rows(m, self.start + off, n)?;
+            let w = PackedFourRussiansTernary::from_ptq1_0_blocks(n, m.cols, &raw)?;
+            f(off, &w);
+        }
+        Ok(())
+    }
+}
+
+struct Grid {
+    rows: Vec<Axis>,
+    cols: Vec<Axis>,
+    first: usize,
+}
+
+struct Plan {
+    grids: Vec<Grid>,
+    layout: TableLayout,
+}
+
+impl Plan {
+    fn new(h: &Header) -> Result<Self> {
+        let mut shapes = Vec::new();
+        let mut grids = Vec::new();
+        let mut cells = 0u64;
+        for (i, (m, _)) in h.matrices.iter().enumerate() {
+            if !m.valid() || m.tile_rows > 1 << 24 || (i > 0 && h.matrices[i - 1].0.id >= m.id) {
+                return Err(shape("invalid group roster"));
+            }
+            cells += m.rows as u64 * m.cols as u64;
+            if cells > 1 << MAX_WHIR_TABLE_VARS {
+                return Err(shape("group exceeds WHIR capacity"));
+            }
+            let grid = Grid {
+                rows: split(m.rows),
+                cols: split(m.cols),
+                first: shapes.len(),
+            };
+            for a in &grid.rows {
+                for b in &grid.cols {
+                    shapes.push((a.len, b.len));
+                }
+            }
+            grids.push(grid);
+        }
+        Ok(Self {
+            grids,
+            layout: TableLayout::plan(&shapes)?,
+        })
+    }
+
+    fn bind(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        h: &Header,
+        ps: &[Projection<'_>],
+    ) -> Result<Vec<usize>> {
+        if ps.is_empty() {
+            return Err(shape("empty group opening"));
+        }
+        tr.absorb_bytes(b"group", &h.digest());
+        tr.absorb_u64(b"projections", ps.len() as u64);
+        let mut count = 0;
+        ps.iter()
+            .map(|p| {
+                let j = h.find(p.id)?;
+                let m = h.matrices[j].0;
+                check_activations(&m, p)?;
+                count += self.grids[j].rows.len() * self.grids[j].cols.len();
+                if count > dsig_whir::schedule::MAX_CLAIMS {
+                    return Err(shape("too many subcube claims"));
+                }
+                tr.absorb_u64(b"matrix", j as u64);
+                tr.absorb_u64(b"tokens", p.t_tok as u64);
+                for (width, v) in [(m.cols, p.x), (m.rows, p.y)] {
+                    tr.absorb_bytes(
+                        b"activation",
+                        &commit_fp_matrix(ACTIVATION_COMMIT_DOMAIN, p.t_tok, width, v),
+                    );
+                }
+                Ok(j)
+            })
+            .collect()
+    }
+
+    fn claims(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        j: usize,
+        rn: &[B61Ext5],
+        rk: &[B61Ext5],
+        vals: &[B61Ext5],
+        out: &mut Vec<Claim>,
+    ) -> Result<B61Ext5> {
+        let g = &self.grids[j];
+        if vals.len() != g.rows.len() * g.cols.len() {
+            return Err(shape("subcube count"));
+        }
+        let mut total = B61Ext5::ZERO;
+        for (i, &v) in vals.iter().enumerate() {
+            let a = g.rows[i / g.cols.len()];
+            let b = g.cols[i % g.cols.len()];
+            total += a.high(rn) * b.high(rk) * v;
+            tr.absorb_ext5(b"subcube", v);
+            out.push((
+                self.layout
+                    .point(g.first + i, &rn[..a.vars()], &rk[..b.vars()]),
+                v,
+            ));
+        }
+        Ok(total)
+    }
+}
+
+/// Upper bound on [`FoldedProof::to_bytes`] for a group and an ordered list of
+/// projected matrices, before allocating any weights. Includes the full roster
+/// and WHIR's worst-case sibling count. Activations are public inputs.
+pub fn proof_bytes_bound(matrices: &[MatrixShape], ids: &[MatrixId]) -> Result<usize> {
+    if ids.is_empty() {
+        return Err(shape("empty group opening"));
+    }
+    let header = Header::new(matrices);
+    let plan = Plan::new(&header)?;
+    let schedule = whir_params(plan.layout.num_vars, false)?.schedule;
+    let mut bytes = header.encode().len() + 8 + schedule.proof_bytes_bound();
+    let mut count = 0;
+    for &id in ids {
+        let j = header.find(id)?;
+        let g = &plan.grids[j];
+        let claims = g.rows.len() * g.cols.len();
+        count += claims;
+        if count > dsig_whir::schedule::MAX_CLAIMS {
+            return Err(shape("too many subcube claims"));
+        }
+        bytes += 16 + 120 * log2_ceil(header.matrices[j].0.cols) + 40 * claims;
+    }
+    Ok(bytes)
+}
+
+/// A reusable transparent group. The prover can also consume it with
+/// [`Self::prove_once`] to release the coefficients after WHIR round zero.
+pub struct FoldedCheckpoint {
+    header: Header,
+    plan: Plan,
+    state: ProverState,
+}
+
+impl FoldedCheckpoint {
+    pub fn build(src: &impl BlockSource, matrices: &[MatrixShape]) -> Result<Self> {
+        let mut header = Header::new(matrices);
+        let plan = Plan::new(&header)?;
+        let params = whir_params(plan.layout.num_vars, false)?;
+        let mut table = vec![Fp::ZERO; 1 << plan.layout.num_vars];
+        for ((m, max), grid) in header.matrices.iter_mut().zip(&plan.grids) {
+            for (i, a) in grid.rows.iter().enumerate() {
+                a.read(src, m, |off, w| {
+                    *max = (*max).max(scale_max(w));
+                    let k = log2_ceil(m.cols);
+                    let mut tile = vec![Fp::ZERO; w.rows() << k];
+                    fill_effective_weights(&mut tile, w, k);
+                    for (j, b) in grid.cols.iter().enumerate() {
+                        let slot = plan.layout.slots[grid.first + i * grid.cols.len() + j];
+                        for (r, row) in tile.chunks_exact(1 << k).enumerate() {
+                            let dst = slot.offset + (off + r) * b.len;
+                            table[dst..dst + b.len].copy_from_slice(&row[b.start..b.start + b.len]);
+                        }
+                    }
+                })?;
+            }
+        }
+        let (c, state) = dsig_whir::commit_owned(&params, table, &mut XofRng::from_seed([0; 32]));
+        header.root = c.root;
+        Ok(Self {
+            header,
+            plan,
+            state,
+        })
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.header.digest()
+    }
+
+    pub fn num_vars(&self) -> usize {
+        self.plan.layout.num_vars
+    }
+
+    fn sumchecks(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        src: &impl BlockSource,
+        ps: &[Projection<'_>],
+    ) -> Result<(Vec<ProjectionProof>, Vec<Claim>)> {
+        let ids = self.plan.bind(tr, &self.header, ps)?;
+        let mut claims = Vec::new();
+        let mut projections = Vec::new();
+        for (p, j) in ps.iter().zip(ids) {
+            let m = self.header.matrices[j].0;
+            let grid = &self.plan.grids[j];
+            let k = log2_ceil(m.cols);
+            let rt = tr.challenge_vec(b"r_t", log2_ceil(p.t_tok));
+            let rn = tr.challenge_vec(b"r_n", log2_ceil(m.rows));
+            let mut g = vec![B61Ext5::ZERO; 1 << k];
+            let mut partials = Vec::new();
+            for a in &grid.rows {
+                let eq = eq_evals(&rn[..a.vars()]);
+                let mut part = vec![B61Ext5::ZERO; m.cols];
+                a.read(src, &m, |off, w| {
+                    for (o, v) in part
+                        .iter_mut()
+                        .zip(eval_w_mle_four_russians(w, &eq[off..off + w.rows()]))
+                    {
+                        *o += v;
+                    }
+                })?;
+                let hi = a.high(&rn);
+                for (o, &v) in g.iter_mut().zip(&part) {
+                    *o += hi * v;
+                }
+                partials.push(part);
+            }
+            let f = bind_x_rows(p.x, p.t_tok, m.cols, &rt);
+            let (rounds, rk, _, w) = prove_inner_sumcheck(tr, f, g, k);
+            let mut values = Vec::new();
+            for part in partials {
+                for b in &grid.cols {
+                    values.push(dot(
+                        &part[b.start..b.start + b.len],
+                        &eq_evals(&rk[..b.vars()]),
+                    ));
+                }
+            }
+            let v = self.plan.claims(tr, j, &rn, &rk, &values, &mut claims)?;
+            if w != v {
+                return Err(SumcheckVerifyError::FinalEvaluationMismatch);
+            }
+            projections.push(ProjectionProof { rounds, values });
+        }
+        Ok((projections, claims))
+    }
+
+    /// Open another batch without copying or re-encoding the committed group.
+    pub fn prove(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        src: &impl BlockSource,
+        ps: &[Projection<'_>],
+    ) -> Result<FoldedProof> {
+        let (projections, claims) = self.sumchecks(tr, src, ps)?;
+        let mut wt = chained_whir_transcript(tr, DOMAIN);
+        let opening = self
+            .state
+            .open_transparent(&claims, &mut wt)
+            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+        tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
+        Ok(FoldedProof {
+            header: self.header.clone(),
+            projections,
+            opening,
+        })
+    }
+
+    /// Release the coefficients during the opening when this is the only batch.
+    pub fn prove_once(
+        self,
+        tr: &mut FourRussiansTranscript,
+        src: &impl BlockSource,
+        ps: &[Projection<'_>],
+    ) -> Result<FoldedProof> {
+        let (projections, claims) = self.sumchecks(tr, src, ps)?;
+        let mut wt = chained_whir_transcript(tr, DOMAIN);
+        let params = whir_params(self.num_vars(), false)?;
+        let opening = dsig_whir::open(&params, self.state, &claims, &mut wt)
+            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+        tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
+        Ok(FoldedProof {
+            header: self.header,
+            projections,
+            opening,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectionProof {
+    rounds: Vec<(B61Ext5, B61Ext5, B61Ext5)>,
+    values: Vec<B61Ext5>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldedProof {
+    header: Header,
+    projections: Vec<ProjectionProof>,
+    pub opening: WhirProof,
+}
+
+impl FoldedProof {
+    /// Public X and Y are inputs and do not travel in this proof.
+    pub fn verify(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        pin: &[u8; 32],
+        ps: &[Projection<'_>],
+    ) -> Result<()> {
+        if self.header.digest() != *pin {
+            return Err(SumcheckVerifyError::WeightCommitmentMismatch);
+        }
+        self.verify_pinned(tr, ps)
+    }
+
+    fn verify_pinned(&self, tr: &mut FourRussiansTranscript, ps: &[Projection<'_>]) -> Result<()> {
+        if ps.len() != self.projections.len() {
+            return Err(shape("projection count"));
+        }
+        let plan = Plan::new(&self.header)?;
+        let ids = plan.bind(tr, &self.header, ps)?;
+        let mut claims = Vec::new();
+        for ((p, j), pf) in ps.iter().zip(ids).zip(&self.projections) {
+            let m = self.header.matrices[j].0;
+            let (rn, rk, claim, eval_x) = verify_rounds(tr, &m, p, &pf.rounds)?;
+            let w = plan.claims(tr, j, &rn, &rk, &pf.values, &mut claims)?;
+            if claim != eval_x * w {
+                return Err(SumcheckVerifyError::FinalEvaluationMismatch);
+            }
+        }
+        let c = Commitment {
+            root: self.header.root,
+            tree_nonce: None,
+        };
+        let mut wt = chained_whir_transcript(tr, DOMAIN);
+        dsig_whir::verify(
+            &whir_params(plan.layout.num_vars, false)?,
+            &c,
+            &claims,
+            &self.opening,
+            &mut wt,
+        )
+        .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+        tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = self.header.encode();
+        b.extend_from_slice(&(self.projections.len() as u64).to_le_bytes());
+        for p in &self.projections {
+            b.extend_from_slice(&(p.rounds.len() as u64).to_le_bytes());
+            for (a, c, d) in &p.rounds {
+                for v in [a, c, d] {
+                    b.extend_from_slice(&v.to_bytes());
+                }
+            }
+            b.extend_from_slice(&(p.values.len() as u64).to_le_bytes());
+            for v in &p.values {
+                b.extend_from_slice(&v.to_bytes());
+            }
+        }
+        b.extend(self.opening.to_bytes());
+        b
+    }
+
+    /// Lengths are checked against the remaining input before allocation.
+    pub fn from_bytes(mut b: &[u8]) -> Result<Self> {
+        fn take<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
+            let (a, rest) = b
+                .split_first_chunk()
+                .ok_or_else(|| shape("short group proof"))?;
+            *b = rest;
+            Ok(*a)
+        }
+        fn number(b: &mut &[u8]) -> Result<usize> {
+            usize::try_from(u64::from_le_bytes(take(b)?)).map_err(|_| shape("integer overflow"))
+        }
+        fn count(b: &mut &[u8], width: usize) -> Result<usize> {
+            let n = number(b)?;
+            if n > b.len() / width {
+                return Err(shape("group vector length"));
+            }
+            Ok(n)
+        }
+        fn ext(b: &mut &[u8]) -> Result<B61Ext5> {
+            B61Ext5::from_bytes(&take(b)?).ok_or_else(|| shape("noncanonical group element"))
+        }
+        let root = take(&mut b)?;
+        let matrices = (0..count(&mut b, 44)?)
+            .map(|_| {
+                let [layer, slot, expert] = [
+                    u32::from_le_bytes(take(&mut b)?),
+                    u32::from_le_bytes(take(&mut b)?),
+                    u32::from_le_bytes(take(&mut b)?),
+                ];
+                let id = MatrixId {
+                    layer,
+                    slot,
+                    expert,
+                };
+                let m = MatrixShape {
+                    id,
+                    rows: number(&mut b)?,
+                    cols: number(&mut b)?,
+                    tile_rows: number(&mut b)?,
+                };
+                Ok((m, u64::from_le_bytes(take(&mut b)?)))
+            })
+            .collect::<Result<_>>()?;
+        let projections = (0..count(&mut b, 16)?)
+            .map(|_| {
+                let rounds = (0..count(&mut b, 120)?)
+                    .map(|_| Ok((ext(&mut b)?, ext(&mut b)?, ext(&mut b)?)))
+                    .collect::<Result<_>>()?;
+                let values = (0..count(&mut b, 40)?)
+                    .map(|_| ext(&mut b))
+                    .collect::<Result<_>>()?;
+                Ok(ProjectionProof { rounds, values })
+            })
+            .collect::<Result<_>>()?;
+        let opening = WhirProof::from_bytes(b).map_err(|_| shape("WHIR encoding"))?;
+        // The general codec also represents schedules without grinding.
+        // Every shipped group schedule carries a nonce for every round.
+        if opening.rounds.is_empty() || opening.pow_nonces.len() != opening.rounds.len() {
+            return Err(shape("WHIR nonce count"));
+        }
+        Ok(Self {
+            header: Header { matrices, root },
+            projections,
+            opening,
+        })
+    }
+}
+
+/// Router, input-side projections in expert/slot order, and optionally one down
+/// projection per used expert. Down inputs are public, just like other activations.
+/// This does not certify a nonlinear function between the up and down projections.
+pub struct Routed<'a> {
+    pub block: MoeBlock<'a>,
+    pub outputs: &'a [ExpertOutput],
+    pub down: Option<(u32, &'a [Projection<'a>])>,
+}
+
+impl Routed<'_> {
+    // Recompute routes from the public logits. No route witness on the wire.
+    fn projections<T>(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        h: &Header,
+        f: impl FnOnce(&mut FourRussiansTranscript, &[Projection<'_>]) -> Result<T>,
+    ) -> Result<T> {
+        let b = &self.block;
+        b.check()?;
+        b.check_scale_bound(h.matrices[h.find(b.router)?].1)?;
+        let routes = b.routes().ok_or_else(|| shape("top k"))?;
+        b.absorb(tr, &routes);
+        let inputs = b.expert_inputs(&routes);
+        if inputs.len() != self.outputs.len() {
+            return Err(shape("routed output count"));
+        }
+        let mut ps = vec![b.router_projection()];
+        for ((id, t, x), o) in inputs.iter().zip(self.outputs) {
+            if *id != o.id {
+                return Err(shape("routed output order"));
+            }
+            ps.push(Projection {
+                id: *id,
+                t_tok: *t,
+                x,
+                y: &o.y,
+            });
+        }
+        if let Some((slot, down)) = self.down {
+            if b.slots.contains(&slot) || down.len() != inputs.len() / b.slots.len() {
+                return Err(shape("down projection count or slot"));
+            }
+            for (p, (id, t, _)) in down.iter().zip(inputs.iter().step_by(b.slots.len())) {
+                if p.id != (MatrixId { slot, ..*id }) || p.t_tok != *t {
+                    return Err(shape("routed down projection order"));
+                }
+                ps.push(*p);
+            }
+        }
+        f(tr, &ps)
+    }
+
+    pub fn prove(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        cp: &FoldedCheckpoint,
+        src: &impl BlockSource,
+    ) -> Result<FoldedProof> {
+        self.projections(tr, &cp.header, |tr, ps| cp.prove(tr, src, ps))
+    }
+
+    pub fn verify(
+        &self,
+        tr: &mut FourRussiansTranscript,
+        pin: &[u8; 32],
+        pf: &FoldedProof,
+    ) -> Result<()> {
+        // Authenticate the scale bound before using it to interpret the logits.
+        if pf.header.digest() != *pin {
+            return Err(SumcheckVerifyError::WeightCommitmentMismatch);
+        }
+        self.projections(tr, &pf.header, |tr, ps| pf.verify_pinned(tr, ps))
+    }
+}
