@@ -1106,7 +1106,7 @@ theorem trace_sound_binExt (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.
 
 /-- **The pinned books' link widths agree**: `trace_sound`'s `hwf` for every book of
 `allSemBooks`. -/
-theorem allSemBooks_linksWF : ∀ b ∈ allSemBooks, LinksWF b := by decide +kernel
+theorem allSemBooks_linksWF : ∀ b ∈ allSemBooks, LinksWF b := by kernel_decide
 
 instance (L : Link) : Decidable L.Ok := by unfold Link.Ok; infer_instance
 
@@ -1150,28 +1150,28 @@ example :
   have htabs : ∀ t, t ∈ tinyTrace.tabs → t = (callerSrc, [wCaller]) ∨ t = (idSrc, [wId]) := by
     intro t ht; simpa [tinyTrace] using ht
   have hcost : ∀ src ∈ tinyBook.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64 := by decide
-  have hwf : LinksWF tinyBook := by decide +kernel
+  have hwf : LinksWF tinyBook := by kernel_decide
   have hSat : ∀ l ∈ tableLanes tinyTrace.tabs,
       l.1 ∈ tinyBook.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2 := by
     intro l hl
     rcases hmem l hl with rfl | rfl
-    · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩
-    · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩
-  have hkeys : staticKeys (compile callerSrc) = [] ∧ staticKeys (compile idSrc) = [] := by decide +kernel
+    · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩
+    · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩
+  have hkeys : staticKeys (compile callerSrc) = [] ∧ staticKeys (compile idSrc) = [] := by kernel_decide
   have htread : (compile callerSrc).effects.all (fun e => !Effect.isTread e) = true ∧
-      (compile idSrc).effects.all (fun e => !Effect.isTread e) = true := by decide +kernel
-  have hal : (compile callerSrc).alignedPorts = [] ∧ (compile idSrc).alignedPorts = [] := by decide +kernel
+      (compile idSrc).effects.all (fun e => !Effect.isTread e) = true := by kernel_decide
+  have hal : (compile callerSrc).alignedPorts = [] ∧ (compile idSrc).alignedPorts = [] := by kernel_decide
   have hOk : tinyTrace.LinksOk tinyBook := by
-    refine ⟨fun W => ?_, by decide +kernel, by decide +kernel, fun t ht => ?_, fun t ht key => ?_,
+    refine ⟨fun W => ?_, by kernel_decide, by kernel_decide, fun t ht => ?_, fun t ht key => ?_,
       fun t ht tp htp => ?_, fun t ht p hp => ?_⟩
     · by_cases hW : W ∈ execWidths tinyTrace
-      · have hws : execWidths tinyTrace = [8] := by decide +kernel
+      · have hws : execWidths tinyTrace = [8] := by kernel_decide
         rw [hws] at hW
         have h8 : W = 8 := by simpa using hW
         subst h8
-        decide +kernel
+        kernel_decide
       · exact execLink_ok_of_not_width _ _ hW
-    · rcases htabs t ht with rfl | rfl <;> decide +kernel
+    · rcases htabs t ht with rfl | rfl <;> kernel_decide
     · apply Link.static_ok_of_no_ports
       apply staticGroup_nil
       rcases htabs t ht with rfl | rfl
@@ -1187,8 +1187,8 @@ example :
       rcases htabs t ht with rfl | rfl
       · rw [hal.1] at hp; simp at hp
       · rw [hal.2] at hp; simp at hp
-  refine ⟨hcost, hwf, hSat, by decide +kernel, by decide +kernel, hOk, ?_,
-    links_entry_sound tinyBook hcost tinyTrace hSat hOk (by decide +kernel) (by decide +kernel)⟩
+  refine ⟨hcost, hwf, hSat, by kernel_decide, by kernel_decide, hOk, ?_,
+    links_entry_sound tinyBook hcost tinyTrace hSat hOk (by kernel_decide) (by kernel_decide)⟩
   have h := links_book_sound tinyBook hcost tinyTrace hSat hOk (callerSrc, wCaller)
     (by simp [tableLanes, tinyTrace]) rfl
   rw [caller_record] at h
@@ -1196,20 +1196,20 @@ example :
 
 /-- **The exec link has teeth**: with every pointer at entry 0, `caller`'s call names its own
 record, which it does not hold, and the link does not hold. -/
-example : ¬ (execLink { tinyTrace with execPtr := fun _ _ _ _ => 0#64 } 8).Ok := by decide +kernel
+example : ¬ (execLink { tinyTrace with execPtr := fun _ _ _ _ => 0#64 } 8).Ok := by kernel_decide
 
 /-- **The root copy has teeth**: with the entry region `id`, the entry's record is not the record
 of `id`'s lane 0, and with a changed `arg0` it is not `caller`'s. -/
 example : ¬ { tinyTrace with root := 1 }.RootCopy entryRecord ∧
     ¬ { tinyTrace with entry := wOf [BitVec.allOnes 64, 0#64, 8#64, 0#64, 5#64, 7#64, 3#64, 0#64] }.RootCopy
-      entryRecord := by decide +kernel
+      entryRecord := by kernel_decide
 
 /-- The exec link of `tinyTrace`: one host, two parts of one lane, `caller`'s record at entry 0,
 `id`'s at entry 1, and a gap after them. -/
 example : (execLink tinyTrace 8).hosts.length = 1 ∧ execWs tinyTrace.tabs 8 = [0, 0] ∧
     (execLink tinyTrace 8).entry 0 = recWords callerSrc wCaller ∧
     (execLink tinyTrace 8).entry 1 = recWords idSrc wId ∧
-    (execLink tinyTrace 8).entry 2 = List.replicate 8 0 := by decide +kernel
+    (execLink tinyTrace 8).entry 2 = List.replicate 8 0 := by kernel_decide
 
 #assert_std_axioms Link.pointer_rejects groupCheck_small Link.static_broken region_rejects region_complete
   exec_empty_bad aligned_rejects links_ok_or_small trace_sound trace_sound_real joint_small trace_sound_joint

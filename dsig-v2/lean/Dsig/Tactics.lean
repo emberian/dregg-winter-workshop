@@ -1,6 +1,7 @@
 import Dsig.Tactics.FieldAlg
 import Dsig.Tactics.SoundnessBound
 import Dsig.Tactics.AxiomAudit
+import Dsig.Tactics.KernelDecide
 
 /-!
 # `Dsig.Tactics` — AFP-Grade Tactics & IACR Compile-Time Audit Suite
@@ -14,4 +15,6 @@ Umbrella import exporting:
 * `Dsig.Tactics.AxiomAudit`: compile-time `#audit_iacr_theorem` / `#audit_iacr_theorems`
   commands checking zero `sorryAx`, zero `Lean.ofReduceBool`, standard axioms only, and
   non-vacuity (`P → P` rejection).
+* `Dsig.Tactics.KernelDecide`: `kernel_decide`, the kernel proof of `decide +kernel` with a
+  failure that reduces nothing in the elaborator.
 -/

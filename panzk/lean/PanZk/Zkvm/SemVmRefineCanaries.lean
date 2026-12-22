@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SemVmRefine
+import Dsig.Tactics.KernelDecide
 
 /-! # `PanZk.Zkvm.SemVmRefineCanaries` — runs that meet `SemVmRefine`'s hypotheses, and teeth on them
 
@@ -10,8 +11,11 @@ every hypothesis (so the hypotheses are satisfiable together) and that a changed
 (so each hypothesis is load-bearing). Its declarations are in the namespace
 `PanZk.Zkvm.SemVmRefine`.
 
-A fact about a compiled fixture is a kernel evaluation of a closed term over the fixture's few
-words. A fact about the 512 bits of a slot is read off the slot's words
+A fact about a compiled fixture is the kernel's evaluation of a closed term over the fixture's few
+words, asked for with `kernel_decide` (`Dsig.Tactics.KernelDecide`) and never with
+`decide +kernel`: when a run's words stop matching the compiler, `decide +kernel` re-evaluates the
+instance in the elaborator to explain the failure, for minutes and gigabytes, where `kernel_decide`
+reports the kernel's refusal. A fact about the 512 bits of a slot is read off the slot's words
 (`evalSlot_laneSlots`, `tailZero_laneSlots`), never decided bit by bit: deciding
 `∀ t : Fin 512, 320 ≤ t.val → …` for four slots took 600 MB.
 -/
@@ -65,7 +69,7 @@ def wRd : Nat → BitVec 64 :=
 theorem tiny_lanes_sat :
     (compile callerSrc).circuit.Sat wCaller ∧ (compile idSrc).circuit.Sat wId ∧ (compile rdSrc).circuit.Sat wRd := by
   simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
-  decide +kernel
+  kernel_decide
 
 /-- **`compile_refines` pins the outputs.** The `id` lane with `ret0 = 6` (its `arg0` is `7`) satisfies
 no row set of its circuit. -/
@@ -73,11 +77,11 @@ theorem tooth_refines_rejects_wrong_ret :
     ¬ (compile idSrc).circuit.Sat
       (wOf [BitVec.allOnes 64, 7#64, 0#64, 4#64, 1#64, 3#64, BitVec.allOnes 64, 0#64, 3#64, 6#64]) := by
   simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
-  decide +kernel
+  kernel_decide
 
 /-- The `caller` lane's record. -/
 theorem caller_record : recOfVals ((compile callerSrc).record.map wCaller) = ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64, []⟩ := by
-  decide +kernel
+  kernel_decide
 
 /-- **`book_sound`'s hypotheses hold for a two-lane trace.** `caller` calls `id` with fuel `4`;
 both lanes satisfy their circuits, the call port reads the `id` lane's record, and there are no
@@ -91,24 +95,24 @@ theorem tooth_book_sound_satisfiable :
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
       rcases hl with rfl | rfl
-      · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩
-      · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+      · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩
+      · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩)
     (by
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-      rcases hl with rfl | rfl <;> decide +kernel)
+      rcases hl with rfl | rfl <;> kernel_decide)
     (by
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-      rcases hl with rfl | rfl <;> decide +kernel)
+      rcases hl with rfl | rfl <;> kernel_decide)
     (by
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-      rcases hl with rfl | rfl <;> decide +kernel)
+      rcases hl with rfl | rfl <;> kernel_decide)
     (hTable_none _ (by
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-      rcases hl with rfl | rfl <;> decide +kernel))
+      rcases hl with rfl | rfl <;> kernel_decide))
     (callerSrc, wCaller) List.mem_cons_self rfl
   rw [caller_record] at h
   exact h
@@ -119,9 +123,9 @@ port, so `AdjFact` and `AlignedFact` hold). -/
 theorem tooth_book_sound_ports_satisfiable :
     BookSem tinyBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64, []⟩ := by
   obtain ⟨hc, hi, _⟩ := tiny_lanes_sat
-  have hadj : (compile callerSrc).adjPorts = [] ∧ (compile idSrc).adjPorts = [] := by decide +kernel
-  have hal : (compile callerSrc).alignedPorts = [] ∧ (compile idSrc).alignedPorts = [] := by decide +kernel
-  have hsp : (compile callerSrc).staticPorts = [] ∧ (compile idSrc).staticPorts = [] := by decide +kernel
+  have hadj : (compile callerSrc).adjPorts = [] ∧ (compile idSrc).adjPorts = [] := by kernel_decide
+  have hal : (compile callerSrc).alignedPorts = [] ∧ (compile idSrc).alignedPorts = [] := by kernel_decide
+  have hsp : (compile callerSrc).staticPorts = [] ∧ (compile idSrc).staticPorts = [] := by kernel_decide
   have hmem : ∀ l, l ∈ tableLanes [(callerSrc, [wCaller]), (idSrc, [wId])] → l = (callerSrc, wCaller) ∨ l = (idSrc, wId) := by
     intro l hl; simpa [tableLanes] using hl
   have h := book_sound_ports tinyBook (by decide) (fun _ => (0#64, 0#64)) (fun _ => True)
@@ -129,11 +133,11 @@ theorem tooth_book_sound_ports_satisfiable :
     (by
       intro l hl
       rcases hmem l hl with rfl | rfl
-      · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩
-      · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+      · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩
+      · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩)
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl <;> decide +kernel)
+      rcases hmem l hl with rfl | rfl <;> kernel_decide)
     (by
       intro t ht i hi p hp
       simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
@@ -154,10 +158,10 @@ theorem tooth_book_sound_ports_satisfiable :
       · rw [hsp.2] at hm; exact absurd hm (by simp)⟩
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl <;> decide +kernel)
+      rcases hmem l hl with rfl | rfl <;> kernel_decide)
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl <;> decide +kernel)
+      rcases hmem l hl with rfl | rfl <;> kernel_decide)
     ⟨fun t ht i hi p hp => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
       rcases ht with rfl | rfl
@@ -176,7 +180,7 @@ theorem tooth_book_sound_ports_satisfiable :
     (tableFact_none _ (by
       intro t ht
       simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-      rcases ht with rfl | rfl <;> decide +kernel))
+      rcases ht with rfl | rfl <;> kernel_decide))
     (callerSrc, wCaller) (by simp [tableLanes]) rfl
   rw [caller_record] at h
   exact h
@@ -211,20 +215,20 @@ def staticReadsTabs : List (SemSrc × List (Nat → BitVec 64)) :=
 theorem staticReads_start_record :
     recOfVals ((compile staticReadsStart).record.map wSr0) =
       ⟨0#64, 2#64, 5#64, 100#64, 10680138878943919125#64, 95#64, 0#64, []⟩ := by
-  decide +kernel
+  kernel_decide
 
 /-- The run's static reads: two enabled at row `0` of the reader, one at row `1`. -/
 theorem staticReads_reads_enabled :
     (((compile staticReadsRd).effects.filterMap Effect.asLook).map fun lp =>
       ((wSd0 lp.en).getLsbD 0, (wSd1 lp.en).getLsbD 0)) = [(true, false), (true, true)] := by
-  decide +kernel
+  kernel_decide
 
 /-- Both start calls are row-0 anchored (`SP.callRow0`), pinning both producer row `0` (region 1)
 and reader row `0` (region 2) with zero unanchored `ExecLookup` calls. -/
 theorem staticReads_start_row0_calls :
     (((compile staticReadsStart).effects.filterMap Effect.asCallRow0).map Prod.snd) = [1, 2] ∧
     (compile staticReadsStart).lookupExecPorts = [] := by
-  decide +kernel
+  kernel_decide
 
 /-- **Tooth: row-0 calls refuse displaced lanes at row `0` of EITHER producer OR reader.**
 Swapping producer rows `[wSt1, wSt0]` OR swapping reader rows `[wSd1, wSd0]` fails `CallRow0Ok`
@@ -236,7 +240,7 @@ theorem tooth_keyed_read_other_lane :
     (¬ ∀ ct ∈ (compile staticReadsStart).effects.filterMap Effect.asCallRow0,
         CallRow0Ok [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt0, wSt1]), (staticReadsRd, [wSd1, wSd0])]
           wSr0 ct) := by
-  unfold CallRow0Ok; decide +kernel
+  unfold CallRow0Ok; kernel_decide
 
 /-- `staticReadsBook` reads region 1 by position, has region 2 as a cross-region shift reader,
 both regions are single-port chains (`peeksChains = true`), and region 2's row-0 origin is anchored
@@ -244,41 +248,41 @@ both regions are single-port chains (`peeksChains = true`), and region 2's row-0
 theorem staticReads_peeked :
     peeked staticReadsBook = [1, 1] ∧ shiftReaders staticReadsBook = [2] ∧
     peeksChains staticReadsBook = true ∧ originAnchored staticReadsBook = true := by
-  decide +kernel
+  kernel_decide
 
 theorem tooth_unanchored_shift_reader_refused :
     peeksChains unanchoredStaticReadsBook = true ∧ originAnchored unanchoredStaticReadsBook = false := by
-  decide +kernel
+  kernel_decide
 
 /-- **The run's tables meet the single-chain check on BOTH producer and reader**, and row `1` of
 both chains is the adjacent callee of row `0`. -/
 theorem staticReads_one_chain :
     ChainFact staticReadsBook staticReadsTabs ∧ ChainTo (staticReadsTbl, [wSt0, wSt1]) 1 ∧
       ChainTo (staticReadsRd, [wSd0, wSd1]) 1 := by
-  have hcT : ChainAt (staticReadsTbl, [wSt0, wSt1]) := by unfold ChainAt; decide +kernel
-  have hcD : ChainAt (staticReadsRd, [wSd0, wSd1]) := by unfold ChainAt; decide +kernel
+  have hcT : ChainAt (staticReadsTbl, [wSt0, wSt1]) := by unfold ChainAt; kernel_decide
+  have hcD : ChainAt (staticReadsRd, [wSd0, wSd1]) := by unfold ChainAt; kernel_decide
   refine ⟨fun t ht hp => ?_, ?_, ?_⟩
   · simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
     rcases ht with rfl | rfl | rfl
-    · exact absurd hp (by decide +kernel)
+    · exact absurd hp (by kernel_decide)
     · exact hcT
     · exact hcD
-  · exact (chain_position_is_key [(staticReadsTbl, [wSt0, wSt1])] _ List.mem_cons_self (by decide +kernel)
-      (by decide +kernel)
+  · exact (chain_position_is_key [(staticReadsTbl, [wSt0, wSt1])] _ List.mem_cons_self (by kernel_decide)
+      (by kernel_decide)
       (by
         intro w hw
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
         rcases hw with rfl | rfl <;>
-          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel))
-      (by unfold AdjFact; decide +kernel) hcT 1 (by decide) (by decide +kernel)).1
-  · exact (chain_position_is_key [(staticReadsRd, [wSd0, wSd1])] _ List.mem_cons_self (by decide +kernel)
-      (by decide +kernel)
+          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; kernel_decide))
+      (by unfold AdjFact; kernel_decide) hcT 1 (by decide) (by kernel_decide)).1
+  · exact (chain_position_is_key [(staticReadsRd, [wSd0, wSd1])] _ List.mem_cons_self (by kernel_decide)
+      (by kernel_decide)
       (by
         intro w hw
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
         rcases hw with rfl | rfl <;>
-          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel))
-      (by unfold AdjFact; decide +kernel) hcD 1 (by decide) (by decide +kernel)).1
+          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; kernel_decide))
+      (by unfold AdjFact; kernel_decide) hcD 1 (by decide) (by kernel_decide)).1
 
 /-- The state chain's table with the run's chain laid out twice: the second forgery's shape. -/
 def twoChains : SemSrc × List (Nat → BitVec 64) := (staticReadsTbl, [wSt0, wSt1, wSt0, wSt1])
@@ -289,11 +293,11 @@ its next row's record, so the shift check accepts it (`AdjFact`); the single-cha
 conclusion is false: row `2` is enabled and is not reached from row `0`. -/
 theorem tooth_second_chain :
     AdjFact [twoChains] ∧ ¬ ChainAt twoChains ∧ (twoChains.2[2] wEn).getLsbD 0 = true ∧ ¬ ChainTo twoChains 2 := by
-  refine ⟨by unfold AdjFact twoChains; decide +kernel, by unfold ChainAt twoChains; decide +kernel,
-    by decide +kernel, ?_⟩
+  refine ⟨by unfold AdjFact twoChains; kernel_decide, by unfold ChainAt twoChains; kernel_decide,
+    by kernel_decide, ?_⟩
   rintro ⟨_, _, p, hp, hen, _⟩
   exact absurd (⟨p, hp, hen⟩ : ∃ p ∈ (compile staticReadsTbl).adjPorts, (wSt1 p.en).getLsbD 0 = true)
-    (by decide +kernel)
+    (by kernel_decide)
 
 /-- A start that reads row `0` of region `1` by position and returns its `ret0`. -/
 def peekStartSrc : SemSrc := SP.region 0 "peek_start" 1 do
@@ -306,7 +310,7 @@ by position, where region `1` (`idSrc`) calls nothing, is not one `sem_vm` loads
 theorem tooth_peek_no_chain :
     peeked ⟨"peek_no_chain", .turboShake12, .retWord, [peekStartSrc, idSrc]⟩ = [1] ∧
       peeksChains ⟨"peek_no_chain", .turboShake12, .retWord, [peekStartSrc, idSrc]⟩ = false := by
-  decide +kernel
+  kernel_decide
 
 /-- **`book_sound_ports` on a run with static reads enabled.** The executor's run of
 `staticReadsBook` meets every hypothesis, `StaticFact` included with three enabled reads (a shift
@@ -319,7 +323,7 @@ theorem tooth_static_reads_satisfiable :
       l = (staticReadsTbl, wSt1) ∨ l = (staticReadsRd, wSd0) ∨ l = (staticReadsRd, wSd1) := by
     intro l hl; simpa [tableLanes, staticReadsTabs] using hl
   have hal : (compile staticReadsStart).alignedPorts = [] ∧ (compile staticReadsTbl).alignedPorts = [] ∧
-      (compile staticReadsRd).alignedPorts = [] := by decide +kernel
+      (compile staticReadsRd).alignedPorts = [] := by kernel_decide
   have hal' : ∀ t ∈ staticReadsTabs, (compile t.1).alignedPorts = [] := by
     intro t ht
     simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
@@ -327,41 +331,41 @@ theorem tooth_static_reads_satisfiable :
     · exact hal.1
     · exact hal.2.1
     · exact hal.2.2
-  have h := book_sound_ports staticReadsBook (by decide +kernel) (fun _ => (0#64, 0#64)) (fun _ => True)
+  have h := book_sound_ports staticReadsBook (by kernel_decide) (fun _ => (0#64, 0#64)) (fun _ => True)
     staticReadsTabs (fun _ _ _ => [])
     (by
       intro l hl
       rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;>
         exact ⟨by simp [staticReadsBook], by
-          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel,
-          fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; kernel_decide,
+          fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩)
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
-    (by unfold AdjFact staticReadsTabs; decide +kernel)
-    (staticFact_of_lookOk _ ⟨by unfold LookOk staticReadsTabs; decide +kernel,
-      by unfold CallRow0Ok staticReadsTabs; decide +kernel⟩)
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> kernel_decide)
+    (by unfold AdjFact staticReadsTabs; kernel_decide)
+    (staticFact_of_lookOk _ ⟨by unfold LookOk staticReadsTabs; kernel_decide,
+      by unfold CallRow0Ok staticReadsTabs; kernel_decide⟩)
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> kernel_decide)
     (by
       intro l hl
-      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> kernel_decide)
     ⟨fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp)⟩
     (tableFact_none _ (by
       intro t ht
       simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
-      rcases ht with rfl | rfl | rfl <;> decide +kernel))
-    (staticReadsStart, wSr0) (by simp [tableLanes, staticReadsTabs]) (by decide +kernel)
+      rcases ht with rfl | rfl | rfl <;> kernel_decide))
+    (staticReadsStart, wSr0) (by simp [tableLanes, staticReadsTabs]) (by kernel_decide)
   rw [staticReads_start_record] at h
   exact h
 
 theorem rdSrc_eq : rdSrc = ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3, 0, 0⟩ := by decide
 
 theorem rd_record : recOfVals ((compile rdSrc).record.map wRd) = ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64, []⟩ := by
-  decide +kernel
+  kernel_decide
 
 /-- **The heap hypothesis is load-bearing.** The `rd` lane answers its read of cell `42` with
 `(999, 0)` and satisfies its circuit; it has no exec or hash port. If the heap holds `(999, 0)` at
@@ -377,23 +381,23 @@ theorem tooth_heap_load_bearing :
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
         subst hl
-        exact ⟨by simp [rdBook], hr, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+        exact ⟨by simp [rdBook], hr, fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩)
       (by
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-        subst hl; decide +kernel)
+        subst hl; kernel_decide)
       (by
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-        subst hl; decide +kernel)
+        subst hl; kernel_decide)
       (by
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-        subst hl; decide +kernel)
+        subst hl; kernel_decide)
       (hTable_none _ (by
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-        subst hl; decide +kernel))
+        subst hl; kernel_decide))
       (rdSrc, wRd) List.mem_cons_self rfl
     rw [rd_record] at h
     exact h
@@ -446,37 +450,37 @@ theorem tooth_table_read_satisfiable :
     BookSem tblBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 0#64, 0#64, 100#64, 1#64, 99#64, 0#64, []⟩ := by
   have hmem : ∀ l, l ∈ tableLanes [(tblSrc, [wTbl])] → l = (tblSrc, wTbl) := by
     intro l hl; simpa [tableLanes] using hl
-  have hal : (compile tblSrc).alignedPorts = [] := by decide +kernel
+  have hal : (compile tblSrc).alignedPorts = [] := by kernel_decide
   have hal' : ∀ t ∈ [(tblSrc, [wTbl])], (compile t.1).alignedPorts = [] := by
     intro t ht
     simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
     subst ht; exact hal
-  have h := book_sound_ports tblBook (by decide +kernel) (fun _ => (0#64, 0#64)) (fun _ => True)
+  have h := book_sound_ports tblBook (by kernel_decide) (fun _ => (0#64, 0#64)) (fun _ => True)
     [(tblSrc, [wTbl])] (fun _ _ _ => [])
     (by
       intro l hl
       rcases hmem l hl with rfl
       exact ⟨by simp [tblBook], by
-          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel,
-          fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; kernel_decide,
+          fieldSat_of_empty _ _ (by kernel_decide) (by kernel_decide)⟩)
     (by
       intro l hl
-      rcases hmem l hl with rfl; decide +kernel)
-    (by unfold AdjFact; decide +kernel)
-    (staticFact_of_lookOk _ ⟨by unfold LookOk; decide +kernel, by unfold CallRow0Ok; decide +kernel⟩)
+      rcases hmem l hl with rfl; kernel_decide)
+    (by unfold AdjFact; kernel_decide)
+    (staticFact_of_lookOk _ ⟨by unfold LookOk; kernel_decide, by unfold CallRow0Ok; kernel_decide⟩)
     (by
       intro l hl
-      rcases hmem l hl with rfl; decide +kernel)
+      rcases hmem l hl with rfl; kernel_decide)
     (by
       intro l hl
-      rcases hmem l hl with rfl; decide +kernel)
+      rcases hmem l hl with rfl; kernel_decide)
     ⟨fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp)⟩
-    (tableFact_of_ok _ (by unfold TreadOk; decide +kernel))
-    (tblSrc, wTbl) (by simp [tableLanes]) (by decide +kernel)
+    (tableFact_of_ok _ (by unfold TreadOk; kernel_decide))
+    (tblSrc, wTbl) (by simp [tableLanes]) (by kernel_decide)
   have hr : recOfVals ((compile tblSrc).record.map wTbl) = ⟨0#64, 0#64, 0#64, 100#64, 1#64, 99#64, 0#64, []⟩ := by
-    decide +kernel
+    kernel_decide
   rw [hr] at h
   exact h
 
@@ -537,13 +541,13 @@ def fmulW (ret prod tail : BitVec 64) : Nat → BitVec 64 :=
 
 theorem fmul_layout : (compile fmulSrc).src.slotBase = 32 ∧ (compile fmulSrc).blockSlots = 4 ∧
     (compile fmulSrc).bx = [⟨ELin.slot 0, ELin.slot 1, ELin.add (ELin.const 0) (ELin.slot 2)⟩] := by
-  decide +kernel
+  kernel_decide
 
 theorem fmul_words_sat (p t : BitVec 64) (hp : p = 6#64 ∨ p = 7#64) (ht : t = 0#64 ∨ t = 1#64) :
     (compile fmulSrc).circuit.Sat (fmulW p p t) := by
   rcases hp with rfl | rfl <;> rcases ht with rfl | rfl <;>
   · simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
-    decide +kernel
+    kernel_decide
 
 /-- The values of the `fmul` lane's slots: `X`, `X + 1` and the product slot's low limb. -/
 theorem fmul_slots (p t : BitVec 64) :
@@ -567,11 +571,11 @@ theorem tooth_field_satisfiable :
     (compile fmulSrc).circuit.Sat (fmulW 6#64 6#64 0#64) ∧ (compile fmulSrc).FieldSat (fmulW 6#64 6#64 0#64) ∧
     (evalSrc fmulSrc 2#64 3#64 4#64 [] []).ret = 6#64 := by
   obtain ⟨hb, hk, _⟩ := fmul_layout
-  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inl rfl), ⟨?_, ?_⟩, by decide +kernel⟩
-  · rw [← hb] at *; exact (fmul_rows 6#64 0#64).mpr (by decide +kernel)
+  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inl rfl), ⟨?_, ?_⟩, by kernel_decide⟩
+  · rw [← hb] at *; exact (fmul_rows 6#64 0#64).mpr (by kernel_decide)
   · rw [hk, hb]
     simp only [tailZero_laneSlots]
-    decide +kernel
+    kernel_decide
 
 /-- **The field rows are load-bearing.** A lane claiming `X (X + 1) = 7` satisfies its word circuit
 (the product is an oracle to the word rows) and fails its field system; without the field system
@@ -579,9 +583,9 @@ theorem tooth_field_satisfiable :
 theorem tooth_field_rows_load_bearing :
     (compile fmulSrc).circuit.Sat (fmulW 7#64 7#64 0#64) ∧ ¬ (compile fmulSrc).FieldSat (fmulW 7#64 7#64 0#64) ∧
     (evalSrc fmulSrc 2#64 3#64 4#64 [] []).ret ≠ fmulW 7#64 7#64 0#64 (compile fmulSrc).ret0Word := by
-  refine ⟨fmul_words_sat _ _ (Or.inr rfl) (Or.inl rfl), fun h => ?_, by decide +kernel⟩
+  refine ⟨fmul_words_sat _ _ (Or.inr rfl) (Or.inl rfl), fun h => ?_, by kernel_decide⟩
   have := (fmul_rows 7#64 0#64).mp h.1
-  revert this; decide +kernel
+  revert this; kernel_decide
 
 /-- **The tail check is load-bearing** (`BinExtRecursion.tail_unconstrained_without_pad_check` in a
 lane). With the product slot's first tail word set, the lane satisfies its word circuit and every
@@ -595,8 +599,8 @@ theorem tooth_field_tail_load_bearing :
   obtain ⟨hb, hk, _⟩ := fmul_layout
   have hne : ¬ TailZero (laneSlots (fmulW 6#64 6#64 1#64) 32 2) := by
     rw [tailZero_laneSlots]
-    decide +kernel
-  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inr rfl), (fmul_rows 6#64 1#64).mpr (by decide +kernel), fun h => ?_, ?_⟩
+    kernel_decide
+  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inr rfl), (fmul_rows 6#64 1#64).mpr (by kernel_decide), fun h => ?_, ?_⟩
   · exact hne (by have := h.2 2 (by rw [hk]; decide); rwa [hb] at this)
   · intro h
     exact hne (h ▸ tailZero_canonicalSlot _)
@@ -624,13 +628,13 @@ row is the output's (`0 · 0 + (X · s₀ + s₁) = 0`), and no row multiplies. 
 theorem fscale_layout : (compile fscaleSrc).src.slotBase = 16 ∧ (compile fscaleSrc).blockSlots = 2 ∧
     (compile fscaleSrc).bx = [⟨ELin.const 0, ELin.const 0,
       ⟨0, [⟨0, 0, BinExt320.ofWords 2 0 0 0 0⟩, ⟨1, 0, 1⟩]⟩⟩] := by
-  decide +kernel
+  kernel_decide
 
 theorem fscale_words_sat (o : BitVec 64) (ho : o = 6#64 ∨ o = 3#64) :
     (compile fscaleSrc).circuit.Sat (fscaleW o o) := by
   rcases ho with rfl | rfl <;>
   · simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
-    decide +kernel
+    kernel_decide
 
 /-- The values of the `fscale` lane's slots: `X + 1` and the output slot's low limb. -/
 theorem fscale_slots (o : BitVec 64) :
@@ -659,20 +663,20 @@ theorem tooth_coef_satisfiable :
     (compile fscaleSrc).circuit.Sat (fscaleW 6#64 6#64) ∧ (compile fscaleSrc).FieldSat (fscaleW 6#64 6#64) ∧
     (evalSrc fscaleSrc 3#64 0#64 4#64 [] []).ret = 6#64 := by
   obtain ⟨hb, hk, _⟩ := fscale_layout
-  refine ⟨fscale_words_sat _ (Or.inl rfl), ⟨?_, ?_⟩, by decide +kernel⟩
-  · rw [← hb] at *; exact (fscale_rows 6#64).mpr (by decide +kernel)
+  refine ⟨fscale_words_sat _ (Or.inl rfl), ⟨?_, ?_⟩, by kernel_decide⟩
+  · rw [← hb] at *; exact (fscale_rows 6#64).mpr (by kernel_decide)
   · rw [hk, hb]
     simp only [tailZero_laneSlots]
-    decide +kernel
+    kernel_decide
 
 /-- **The coefficient is load-bearing.** A lane whose output is its input (`3`, the coefficient
 dropped) satisfies its word circuit and fails its field system; the evaluator returns `6`. -/
 theorem tooth_coef_load_bearing :
     (compile fscaleSrc).circuit.Sat (fscaleW 3#64 3#64) ∧ ¬ (compile fscaleSrc).FieldSat (fscaleW 3#64 3#64) ∧
     (evalSrc fscaleSrc 3#64 0#64 4#64 [] []).ret ≠ fscaleW 3#64 3#64 (compile fscaleSrc).ret0Word := by
-  refine ⟨fscale_words_sat _ (Or.inr rfl), fun h => ?_, by decide +kernel⟩
+  refine ⟨fscale_words_sat _ (Or.inr rfl), fun h => ?_, by kernel_decide⟩
   have := (fscale_rows 3#64).mp h.1
-  revert this; decide +kernel
+  revert this; kernel_decide
 
 end PanZk.Zkvm.SemVmRefine
 
