@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Solana messages, legacy and version 0, read into effects. An instruction that is not read whole refuses its transaction.
+
+use dsig_solana_wire::bridge_vault::{CLAIM, DEPOSIT, EXIT_DEPTH};
+use dsig_solana_wire::claim_run::BRIDGE;
+
+use crate::engine::{Digest, solana_key};
+use crate::intent::{Effect, Pins, danger, info, pays, warn};
+use crate::json::hex;
+
+type Address = [u8; 32];
+
+pub fn base58(b: &[u8]) -> String {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    // Base 58 digits, the least first.
+    let mut digits: Vec<u8> = Vec::new();
+    for &x in b {
+        let mut carry = x as u32;
+        for d in &mut digits {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let zeros = b.iter().take_while(|x| **x == 0).count();
+    std::iter::repeat_n(b'1', zeros).chain(digits.iter().rev().map(|d| ALPHABET[*d as usize])).map(char::from).collect()
+}
+
+const fn unbase58(s: &str) -> Address {
+    let (s, mut out, mut i) = (s.as_bytes(), [0u8; 32], 0);
+    while i < s.len() {
+        let c = s[i];
+        let mut carry = match c {
+            b'1'..=b'9' => c - b'1',
+            b'A'..=b'H' => c - b'A' + 9,
+            b'J'..=b'N' => c - b'J' + 17,
+            b'P'..=b'Z' => c - b'P' + 22,
+            b'a'..=b'k' => c - b'a' + 33,
+            b'm'..=b'z' => c - b'm' + 44,
+            _ => panic!("not base 58"),
+        } as u32;
+        let mut k = 32;
+        while k > 0 {
+            k -= 1;
+            carry += out[k] as u32 * 58;
+            out[k] = carry as u8;
+            carry >>= 8;
+        }
+        i += 1;
+    }
+    out
+}
+
+const SYSTEM: Address = [0; 32];
+const BUDGET: Address = unbase58("ComputeBudget111111111111111111111111111111");
+const TOKEN: Address = unbase58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const TOKEN_2022: Address = unbase58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+const ASSOCIATED: Address = unbase58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const MEMO: Address = unbase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+struct Instruction {
+    program: usize,
+    accounts: Vec<usize>,
+    data: Vec<u8>,
+}
+
+/// A message, whole.
+pub struct Message {
+    pub signers: usize,
+    keys: Vec<Address>,
+    /// The recent blockhash, or what a message of a SolanaSquared instance has in its place.
+    lifetime: Address,
+    instructions: Vec<Instruction>,
+    legacy: bool,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(a)
+    }
+
+    fn u8(&mut self) -> Option<usize> {
+        self.take(1).map(|b| b[0] as usize)
+    }
+
+    fn address(&mut self) -> Option<Address> {
+        self.take(32).map(|b| b.try_into().expect("32 bytes"))
+    }
+
+    /// Solana's compact u16, in its one shortest form.
+    fn len(&mut self) -> Option<usize> {
+        let mut v = 0;
+        for i in 0..3 {
+            let b = self.u8()?;
+            v |= (b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return ((i == 0 || b != 0) && v <= 0xffff).then_some(v);
+            }
+        }
+        None
+    }
+}
+
+impl Message {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        let legacy = b.first()? & 0x80 == 0;
+        if !legacy && r.u8()? != 0x80 {
+            return None;
+        }
+        let (signers, ro_signed, ro_unsigned) = (r.u8()?, r.u8()?, r.u8()?);
+        let keys = (0..r.len()?).map(|_| r.address()).collect::<Option<Vec<_>>>()?;
+        if signers == 0 || ro_signed >= signers || signers + ro_unsigned > keys.len() {
+            return None;
+        }
+        let lifetime = r.address()?;
+        let instructions = (0..r.len()?)
+            .map(|_| {
+                let program = r.u8()?;
+                let n = r.len()?;
+                let accounts = r.take(n)?.iter().map(|i| *i as usize).collect();
+                let n = r.len()?;
+                Some(Instruction { program, accounts, data: r.take(n)?.to_vec() })
+            })
+            .collect::<Option<_>>()?;
+        if !legacy {
+            for _ in 0..r.len()? {
+                r.address()?;
+                for _ in 0..2 {
+                    let n = r.len()?;
+                    r.take(n)?;
+                }
+            }
+        }
+        r.0.is_empty().then_some(Message { signers, keys, lifetime, instructions, legacy })
+    }
+
+    pub fn signer(&self, key: &Address) -> Option<usize> {
+        self.keys[..self.signers].iter().position(|k| k == key)
+    }
+
+    fn key(&self, i: usize) -> Result<&Address, String> {
+        self.keys.get(i).ok_or_else(|| "an account comes from a lookup table, which the wallet cannot see".into())
+    }
+
+    /// Whether it is of the SolanaSquared instance with the configuration `chain`.
+    pub fn is_of(&self, chain: &Digest) -> bool {
+        self.legacy && self.lifetime[..24] == chain[..24]
+    }
+
+    /// What leaves the instance by it.
+    pub fn exits(&self) -> Vec<(Address, u64)> {
+        let exit = |ix: &Instruction| {
+            let d = ix.data.strip_prefix(&[1])?;
+            (self.keys.get(ix.program) == Some(&BRIDGE) && d.len() == 40).then(|| (d[8..].try_into().expect("32 bytes"), le(d)))
+        };
+        self.instructions.iter().filter_map(exit).collect()
+    }
+
+    /// Every instruction, in words. `Err` for one the wallet does not read.
+    pub fn effects(&self, pins: &Pins, me: &Address) -> Result<Vec<Effect>, String> {
+        let inside = pins.chain.is_some_and(|c| self.is_of(&c.0));
+        let named = |k: &Address| if k == me { format!("{} (you)", base58(k)) } else { base58(k) };
+        let mut out = vec![if inside {
+            info("Runs in", "the pinned SolanaSquared instance")
+        } else {
+            info("Runs on", "Solana L1. The recent blockhash decides which cluster takes it")
+        }];
+        out.push(info("Fee payer", named(self.key(0)?)));
+        let (mut price, mut limit) = (0u64, 200_000 * self.instructions.len() as u64);
+        for (n, ix) in self.instructions.iter().enumerate() {
+            let program = self.key(ix.program)?;
+            let at = |i: usize| ix.accounts.get(i).ok_or("an instruction names too few accounts".to_string()).and_then(|k| self.key(*k));
+            let unread = || format!("instruction {} calls {} with {} bytes that the wallet does not read", n + 1, base58(program), ix.data.len());
+            match (*program, &ix.data[..]) {
+                (SYSTEM, [2, 0, 0, 0, amount @ ..]) if amount.len() == 8 => {
+                    out.push(pays(at(0)? == me, "Transfer", format!("{} from {} to {}", sol(le(amount)), named(at(0)?), named(at(1)?))));
+                }
+                (BUDGET, [2, x @ ..]) if x.len() == 4 => limit = u32::from_le_bytes(x.try_into().expect("4 bytes")) as u64,
+                (BUDGET, [3, x @ ..]) if x.len() == 8 => price = le(x),
+                (BUDGET, [4, x @ ..]) if x.len() == 4 => {}
+                (TOKEN | TOKEN_2022, d) => {
+                    let amount = |d: &[u8]| le(d);
+                    match d {
+                        [3, x @ ..] if x.len() == 8 => out.push(pays(at(2)? == me, "Token transfer", format!(
+                            "{} base units from token account {} to token account {}. The transaction does not say of which mint", amount(x), named(at(0)?), named(at(1)?)))),
+                        [12, x @ .., decimals] if x.len() == 8 => out.push(pays(at(3)? == me, "Token transfer", format!(
+                            "{} of mint {} from token account {} to token account {}", units(amount(x), *decimals), named(at(1)?), named(at(0)?), named(at(2)?)))),
+                        [4, x @ ..] if x.len() == 8 => out.push(danger("Lets another spend", format!(
+                            "{} may take up to {} base units from token account {}, at any later time", named(at(1)?), amount(x), named(at(0)?)))),
+                        [13, x @ .., decimals] if x.len() == 8 => out.push(danger("Lets another spend", format!(
+                            "{} may take up to {} of mint {} from token account {}, at any later time", named(at(2)?), units(amount(x), *decimals), named(at(1)?), named(at(0)?)))),
+                        [5] => out.push(info("Ends an approval", format!("on token account {}", named(at(0)?)))),
+                        [9] => out.push(warn("Closes a token account", format!("{}. Its lamports go to {}", named(at(0)?), named(at(1)?)))),
+                        [17] => out.push(info("Counts wrapped SOL", format!("of token account {}", named(at(0)?)))),
+                        _ => return Err(unread()),
+                    }
+                }
+                (ASSOCIATED, [] | [0] | [1]) => {
+                    out.push(info("Makes a token account", format!("for {} of mint {}, its rent paid by {}", named(at(2)?), named(at(3)?), named(at(0)?))));
+                }
+                (MEMO, text) => out.push(info("Memo", plain(text).ok_or_else(unread)?)),
+                (BRIDGE, [0, d @ ..]) if inside && d.len() == 58 => out.push(pays(at(0)? == me, "Deposit into an instance", format!(
+                    "{} from {} into the instance at {}, for its account {}", sol(le(d)), named(at(0)?), named(at(1)?), account(&d[8..], me)))),
+                (BRIDGE, [1, d @ ..]) if inside && d.len() == 40 => out.push(pays(at(0)? == me, "Exit", format!(
+                    "{} from {} to the address above {}", sol(le(d)), named(at(0)?), named(d[8..].try_into().expect("32 bytes"))))),
+                (p, d) if !inside && pins.bridge.is_some_and(|b| b.0 == p) => {
+                    let vault = |i: usize| match pins.vault {
+                        Some(v) if at(i)? == &v.0 => Ok(()),
+                        _ => Err("the bridge instruction is of another vault than the pinned one".to_string()),
+                    };
+                    match d {
+                        [DEPOSIT, d @ ..] if matches!(d.len(), 58 | 90) => {
+                            vault(1)?;
+                            let back = if d.len() == 90 { &d[58..] } else { &d[8..40] };
+                            out.push(pays(at(0)? == me, "Deposit into SolanaSquared", format!(
+                                "{} from {} through the pinned vault, for account {}", sol(le(d)), named(at(0)?), account(&d[8..58], me))));
+                            out.push(info("If the vault is wound out first", format!("the deposit goes back to {}", named(back.try_into().expect("32 bytes")))));
+                        }
+                        [CLAIM, d @ ..] if d.len() == 20 + 32 * EXIT_DEPTH => {
+                            vault(0)?;
+                            let place = u32::from_le_bytes(d[8..12].try_into().expect("4 bytes"));
+                            out.push(info("Claim an exit", format!("{} to {}: exit {place} of batch {}", sol(le(&d[12..])), named(at(2)?), le(d))));
+                        }
+                        _ => return Err(unread()),
+                    }
+                }
+                _ => return Err(unread()),
+            }
+        }
+        if price != 0 {
+            let fee = (price as u128 * limit as u128).div_ceil(1_000_000).min(u64::MAX as u128) as u64;
+            out.push(warn("Priority fee", format!("up to {}", sol(fee))));
+        }
+        Ok(out)
+    }
+}
+
+/// A serialized transaction: where the signatures begin, and its message.
+pub fn split(wire: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let mut r = Reader(wire);
+    let n = r.len()?;
+    let at = wire.len() - r.0.len();
+    r.take(64 * n)?;
+    Some((n, at, r.0))
+}
+
+fn le(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[..8].try_into().expect("8 bytes"))
+}
+
+/// An amount of a mint with `decimals` places.
+pub fn units(n: u64, decimals: u8) -> String {
+    let (d, s) = (decimals as usize, n.to_string());
+    if d == 0 {
+        return s;
+    }
+    let s = format!("{s:0>width$}", width = d + 1);
+    let (whole, part) = s.split_at(s.len() - d);
+    let part = part.trim_end_matches('0');
+    if part.is_empty() { whole.into() } else { format!("{whole}.{part}") }
+}
+
+pub fn sol(lamports: u64) -> String {
+    format!("{} SOL", units(lamports, 9))
+}
+
+/// An account of the engine: a Solana address, or 50 bytes.
+pub fn account(k: &[u8], me: &Address) -> String {
+    let a: Address = k[..32].try_into().expect("32 bytes");
+    if solana_key(&a)[..] != *k {
+        hex(k)
+    } else if a == *me {
+        format!("{} (you)", base58(&a))
+    } else {
+        base58(&a)
+    }
+}
+
+/// Text that looks like what it is: no controls, and nothing that turns the order of letters or hides.
+pub fn plain(b: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(b).ok()?;
+    let hides = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    (!s.is_empty() && !s.chars().any(hides)).then(|| s.into())
+}

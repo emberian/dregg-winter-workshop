@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch header, checked as a light client of SolanaSquared checks one (`solana_squared::batch::light_header`): the hand-offs lead
+//! from the pinned committee to the header's, a quorum of that committee signed the header, and a sample of the batch's data opens
+//! under the header's 144 bytes. What the batch did is the committee's word.
+
+use dsig_binfield::zoda::verify_zoda_mle;
+use dsig_binfield::{BinTranscript, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, HEADER_BYTES, Handoff, Header, MAX_MEMBERS, cert_message};
+use dsig_solana_wire::keccak::HostKeccak256;
+
+use crate::engine::operator::{Certificate, Step, certified, follow};
+use crate::json::{Hex, Num};
+
+/// A hand-off entry, whole ([`Handoff::to_bytes`]): what a wallet pins.
+pub const ANCHOR_BYTES: usize = HANDOFF_BYTES;
+/// The largest published data a sample is checked of: 2^20 words, eight megabytes.
+const MAX_WORD_VARS: u8 = 20;
+
+record! {
+    #[derive(Debug)]
+    pub struct Anchor {
+        pub instance: Hex<32>,
+        pub epoch: Num,
+        pub members_root: Hex<32>,
+        pub committee_size: u32,
+        pub fault_bound: u32,
+        pub quorum: u32,
+    }
+}
+
+fn entry(b: &[u8; ANCHOR_BYTES]) -> Result<Handoff, String> {
+    let body = b[40..].try_into().expect("the body");
+    let h = Handoff::from_body(b[8..40].try_into().expect("32 bytes"), body);
+    if b[..8] != HANDOFF_TAG[..] || !h.numbers_sound() { Err("Not a committee's entry.".into()) } else { Ok(h) }
+}
+
+pub fn anchor(b: &[u8; ANCHOR_BYTES]) -> Result<Anchor, String> {
+    let h = entry(b)?;
+    Ok(Anchor {
+        instance: Hex(h.instance),
+        epoch: Num(h.epoch),
+        members_root: Hex(h.members_root),
+        committee_size: h.committee_size,
+        fault_bound: h.fault_bound,
+        quorum: h.quorum,
+    })
+}
+
+record! {
+    /// A header that checked, and what it says.
+    #[derive(Debug)]
+    pub struct Checked {
+        pub instance: Hex<32>,
+        pub epoch: Num,
+        pub seq: Num,
+        pub prev_state: Hex<50>,
+        pub post_state: Hex<50>,
+        pub zoda: Hex<144>,
+        pub inbox: Num,
+        pub exits_root: Hex<32>,
+        pub exits_total: Num,
+        /// Members whose signatures were counted, and hand-offs walked.
+        pub signers: usize,
+        pub handoffs: usize,
+        /// Rows and columns of the data that opened, and the bits of soundness of the sample.
+        pub sampled: [usize; 2],
+        pub soundness_bits: u32,
+    }
+}
+
+/// What a page gives to show a header: hand-offs, the header, its certificate, and a sample of its data.
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub walk: Vec<Step>,
+    pub header: Header,
+    pub cert: Certificate,
+    pub word_vars: u8,
+    /// The digest of the published bytes.
+    pub published: [u8; 50],
+    pub plan: TensorZodaPlan,
+    pub sample: ZodaSampleProof,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
+        let (a, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(a)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take::<1>().map(|b| b[0])
+    }
+
+    fn cert(&mut self) -> Option<Certificate> {
+        let [n, k] = *self.take::<2>()?;
+        if n as usize > MAX_MEMBERS || k > n {
+            return None;
+        }
+        let members = (0..n).map(|_| self.take::<32>().copied()).collect::<Option<_>>()?;
+        let signatures = (0..k).map(|_| Some((self.u8()? as u32, *self.take::<64>()?))).collect::<Option<_>>()?;
+        Some(Certificate { members, signatures })
+    }
+}
+
+fn write_cert(out: &mut Vec<u8>, c: &Certificate) {
+    out.extend([c.members.len() as u8, c.signatures.len() as u8]);
+    out.extend(c.members.as_flattened());
+    c.signatures.iter().for_each(|(i, s)| {
+        out.push(*i as u8);
+        out.extend(s);
+    });
+}
+
+fn plan_of(word_vars: u8) -> Option<TensorZodaPlan> {
+    TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128).ok().filter(|_| word_vars <= MAX_WORD_VARS)
+}
+
+impl Package {
+    /// `count ‖ (next entry ‖ closing batch ‖ certificate)* ‖ header ‖ certificate ‖ word_vars ‖ published ‖ sample`, a certificate being
+    /// `members ‖ signers ‖ keys ‖ (place ‖ signature)*` with its two counts in a byte each.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![self.walk.len() as u8];
+        for s in &self.walk {
+            out.extend(s.next.to_bytes());
+            out.extend(s.closing);
+            write_cert(&mut out, &s.cert);
+        }
+        out.extend(self.header.to_bytes());
+        write_cert(&mut out, &self.cert);
+        out.push(self.word_vars);
+        out.extend(self.published);
+        out.extend(self.sample.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        let walk = (0..r.u8()?)
+            .map(|_| {
+                let next = entry(r.take::<{ 40 + HANDOFF_BODY }>()?).ok()?;
+                Some(Step { next, closing: *r.take()?, cert: r.cert()? })
+            })
+            .collect::<Option<_>>()?;
+        let (header, cert) = (Header::from_bytes(r.take::<HEADER_BYTES>()?), r.cert()?);
+        let (word_vars, published) = (r.u8()?, *r.take()?);
+        let plan = plan_of(word_vars)?;
+        let sample = ZodaSampleProof::from_bytes(&plan, r.0)?;
+        Some(Package { walk, header, cert, word_vars, published, plan, sample })
+    }
+
+    /// The sample opens under the header (`Availability::sample_ok`).
+    fn sampled(&self) -> bool {
+        let mut t = BinTranscript::new(b"solana-squared/availability/v1");
+        t.absorb_header(b"header", &self.header.to_bytes());
+        t.absorb_header(b"published", &self.published);
+        let col: Vec<_> = (0..self.plan.col_vars).map(|_| t.challenge_ext()).collect();
+        let row: Vec<_> = (0..self.plan.row_vars).map(|_| t.challenge_ext()).collect();
+        verify_zoda_mle(&self.plan, &ZodaCommitment::from_bytes(&self.header.zoda), &row, &col, &self.sample, &mut t).is_ok()
+    }
+}
+
+pub fn verify(anchor: &[u8; ANCHOR_BYTES], package: &[u8]) -> Result<Checked, String> {
+    let anchor = entry(anchor)?;
+    let p = Package::from_bytes(package).ok_or("Not a header with its evidence.")?;
+    let roster = follow(&anchor, &p.walk).ok_or("The hand-offs do not lead from the pinned committee.")?;
+    let h = &p.header;
+    if h.instance != anchor.instance || h.epoch != roster.epoch {
+        return Err("The header is of another instance or epoch.".into());
+    }
+    if !certified(&roster, &cert_message(&h.digest(&HostKeccak256)), &p.cert) {
+        return Err("No quorum of the committee signed the header.".into());
+    }
+    if !p.sampled() {
+        return Err("The sampled data does not open under the header.".into());
+    }
+    Ok(Checked {
+        instance: Hex(h.instance),
+        epoch: Num(h.epoch),
+        seq: Num(h.seq),
+        prev_state: Hex(h.prev_state),
+        post_state: Hex(h.post_state),
+        zoda: Hex(h.zoda),
+        inbox: Num(h.inbox),
+        exits_root: Hex(h.exits_root),
+        exits_total: Num(h.exits_total),
+        signers: p.cert.signatures.len(),
+        handoffs: p.walk.len(),
+        sampled: [p.sample.x_rows.len(), p.sample.y_cols.len()],
+        soundness_bits: p.plan.soundness_bits as u32,
+    })
+}

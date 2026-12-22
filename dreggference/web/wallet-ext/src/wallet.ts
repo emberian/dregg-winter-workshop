@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
+// the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
+import type { Account, Core, Review } from "./core.ts";
+import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
+import { type Sealed, open, seal, seedOf } from "./vault.ts";
+import { unhex } from "./wire.ts";
+
+/** Test networks only: the wallet signs for no other chain. */
+export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
+export const LOCK_MINUTES = 10;
+
+export type Store = { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
+export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt) => Promise<T | undefined>;
+
+/** The deployment the user pinned. The wallet connects to neither URL: a connected page is told them. */
+export type Network = {
+  name: string; rpc: string; sequencer: string;
+  /** The L1 vault's program and its address, the digest of the instance's configuration, its name in a step ledger, and the committee's first entry. */
+  bridge: string; vault: string; chain: string; instance: string; anchor: string;
+};
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+
+export function readNetwork(v: unknown): Network {
+  const n = v as Record<string, unknown> | null;
+  if (!n || typeof n !== "object" || typeof n.name !== "string" || !n.name.trim() || n.name.length > 64) throw new Error("A network has a name.");
+  for (const k of ["rpc", "sequencer"] as const) {
+    const u = typeof n[k] === "string" && URL.canParse(n[k]) ? new URL(n[k]) : undefined;
+    if (!u || u.username || !(u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname)))) throw new Error("The " + k + " is not an https URL.");
+  }
+  for (const [k, bytes] of Object.entries(SHAPE)) if (typeof n[k] !== "string" || !/^[0-9a-f]+$/.test(n[k]) || n[k].length !== 2 * bytes) throw new Error(k + " is not " + bytes + " bytes in hex.");
+  return Object.fromEntries(["name", "rpc", "sequencer", ...Object.keys(SHAPE)].map(k => [k, n[k]])) as Network;
+}
+
+/** What a page asks. `account` is the address it was given. */
+export type PageRequest =
+  | { method: "connect"; silent?: boolean }
+  | { method: "disconnect" }
+  | { method: "sign"; account: string; chain?: string; request: Record<string, unknown> }
+  | { method: "verifyZodaLight"; package: string }
+  | { method: "verifyRecovery"; recovery: Record<string, unknown> }
+  | { method: "receive"; nonce: string }
+  | { method: "requestDisclosure"; about: DisclosureRequest };
+
+/** What a recovery comes to: `why` it cannot finish, or `null`. */
+export type Recovered = { lane: string; refused: (string | null)[]; why: string | null; devices: { keys: string[]; need: number; freeze: number }; after: string | null };
+
+export type PathStep = { position: number; siblings: string[] };
+export type Innocence = { cleanPath: PathStep[]; gap: [string, string]; gapPath: PathStep[] };
+/** A site shows the records it asks about. The wallet finds its own among them. */
+export type DisclosureRequest = { challenge: string; expires: string; scope: string; cleanRoot: string; badGapRoot: string;
+  candidates: { record: Record<string, unknown>; innocence?: Innocence }[] };
+export type Choice = { commitment: string; innocence: boolean; opening: boolean };
+type Found = { commitment: string; leafIndex: string; asset: string; amount: string; salt: string; ownerRoot: string };
+
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction" };
+const random = () => crypto.getRandomValues(new Uint8Array(32));
+const DECLINED = "The request was declined.";
+
+export class Wallet {
+  readonly core: Core;
+  readonly store: Store;
+  readonly ask: Ask;
+  /** Called whenever the keys are used, to put off the lock. */
+  readonly used: () => void;
+  #account: Account | undefined;
+  /** One change of what is stored at a time. */
+  #writes: Promise<unknown> = Promise.resolve();
+  constructor(core: Core, store: Store, ask: Ask, used: () => void = () => {}) { this.core = core; this.store = store; this.ask = ask; this.used = used; }
+
+  get account(): Account | undefined { return this.#account; }
+  async exists(): Promise<boolean> { return await this.store.get("vault") !== undefined; }
+
+  #write<T>(f: () => Promise<T>): Promise<T> {
+    const done = this.#writes.then(f);
+    this.#writes = done.catch(() => {});
+    return done;
+  }
+
+  #take(seed: Uint8Array): void {
+    this.core.open(seed);
+    this.#account = this.core.call<Account>("account");
+    this.used();
+  }
+
+  /** Make the vault of the recovery code `backup`. There is no wallet without a passphrase. */
+  create(backup: string, passphrase: string, passkey?: Parameters<typeof seal>[2]): Promise<void> {
+    return this.#write(async () => {
+      if (await this.exists()) throw new Error("There is a vault already.");
+      const seed = await seedOf(backup);
+      try {
+        await this.store.set("vault", await seal(seed, passphrase, passkey));
+        this.#take(seed);
+      } finally { seed.fill(0); }
+    });
+  }
+
+  async passkey(): Promise<Sealed["passkey"]> { return (await this.store.get("vault") as Sealed | undefined)?.passkey; }
+
+  async unlock(passphrase: string, prf?: string): Promise<void> {
+    const sealed = await this.store.get("vault") as Sealed | undefined;
+    if (!sealed) throw new Error("Set the wallet up first: open it from the toolbar.");
+    this.#take(await open(sealed, passphrase, prf === undefined ? undefined : unhex(prf)));
+  }
+
+  /** Wipe the keys. */
+  lock(): void { this.#account = undefined; this.core.lock(); }
+
+  // --- Permissions and the network ---
+
+  async permissions(): Promise<Permissions> { return readPermissions(await this.store.get("permissions")); }
+
+  forget(origin: string): Promise<void> {
+    return this.#write(async () => {
+      const { [origin]: _, ...rest } = await this.permissions();
+      await this.store.set("permissions", rest);
+    });
+  }
+
+  async network(): Promise<Network | undefined> { return await this.store.get("network") as Network | undefined; }
+
+  /** Pin another deployment, when the user has seen what changes. Every site's permissions end with the old one. */
+  async setNetwork(v: unknown): Promise<boolean> {
+    const next = readNetwork(v), now = await this.network();
+    const anchor = this.core.call<{ instance: string }>({ anchor: { anchor: next.anchor } });
+    if (anchor.instance !== next.vault) throw new Error("The committee's entry is of another vault.");
+    const diff = Object.keys(next).map(k => ({ field: k, from: now?.[k as keyof Network] ?? null, to: next[k as keyof Network] })).filter(d => d.from !== d.to);
+    if (!diff.length) return true;
+    if (await this.ask<boolean>("network", { diff, anchor }) !== true) return false;
+    await this.#write(async () => { await this.store.set("permissions", {}); await this.store.set("network", next); });
+    return true;
+  }
+
+  async #allow(origin: string, method: Method): Promise<void> {
+    if (allowed(await this.permissions(), origin, method, Date.now())) return;
+    if (await this.ask<boolean>("permission", { origin, method }) !== true) throw new Error(DECLINED);
+    await this.#write(async () => {
+      const p = await this.permissions();
+      await this.store.set("permissions", { ...p, [origin]: { ...p[origin], [method]: Date.now() } });
+    });
+  }
+
+  async #unlocked(origin: string): Promise<Account> {
+    if (!this.#account) {
+      if (!await this.exists()) throw new Error("Set the wallet up first: open it from the toolbar.");
+      const attempt: Attempt = async x => {
+        const { passphrase, prf } = x as { passphrase: string; prf?: string };
+        await this.unlock(String(passphrase), prf);
+      };
+      await this.ask("unlock", { origin, passkey: await this.passkey() }, attempt);
+    }
+    if (!this.#account) throw new Error("The wallet is locked.");
+    this.used();
+    return this.#account;
+  }
+
+  // --- What pages ask ---
+
+  async serve(origin: string, r: PageRequest): Promise<unknown> {
+    const connected = allowed(await this.permissions(), origin, "connect", Date.now());
+    if (r.method === "connect") {
+      if (r.silent && (!connected || !this.#account)) return { accounts: [] };
+      await this.#allow(origin, "connect");
+      const { rpc, sequencer, name, vault } = await this.network() ?? {};
+      return { accounts: [await this.#unlocked(origin)], network: rpc === undefined ? null : { name, rpc, sequencer, vault } };
+    }
+    if (r.method === "disconnect") return this.forget(origin);
+    if (!connected) throw new Error("Connect this site first.");
+    switch (r.method) {
+      case "verifyZodaLight": {
+        const pinned = (await this.network())?.anchor;
+        if (!pinned) throw new Error("No committee is pinned in the wallet's settings.");
+        return this.core.call({ verifyLight: { anchor: pinned } }, unhex(String(r.package)));
+      }
+      case "verifyRecovery": return this.core.call({ recovery: r.recovery });
+      case "receive":
+        await this.#allow(origin, "receive");
+        await this.#unlocked(origin);
+        return this.core.call({ address: { nonce: r.nonce } });
+      case "requestDisclosure": return this.#disclose(origin, r.about);
+      case "sign": return this.#sign(origin, r);
+      default: throw new Error("Not a request this wallet knows.");
+    }
+  }
+
+  async #sign(origin: string, r: PageRequest & { method: "sign" }): Promise<unknown> {
+    if (r.chain !== undefined && !(CHAINS as readonly string[]).includes(r.chain)) throw new Error("This wallet signs for Solana test networks only.");
+    // A copy: what is reviewed is what is signed.
+    const request = JSON.parse(JSON.stringify(r.request)) as typeof r.request;
+    await this.#allow(origin, METHOD_OF[Object.keys(request)[0] ?? ""] ?? "signPqLeg");
+    const { address } = await this.#unlocked(origin);
+    if (r.account !== address) throw new Error("Unknown account.");
+    const n = await this.network(), pins = n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance } : {};
+    const review = this.core.call<Review>({ review: { request, pins } });
+    const shown = await this.ask<string>("intent", { origin, review, network: n?.name ?? null });
+    if (review.refused !== null) throw new Error("Blind signing refused: " + review.refused + ".");
+    if (shown !== review.shown) throw new Error(DECLINED);
+    return this.core.call({ authorize: { request, pins, shown, random: random() } });
+  }
+
+  async #disclose(origin: string, about: DisclosureRequest): Promise<unknown> {
+    await this.#allow(origin, "requestDisclosure");
+    await this.#unlocked(origin);
+    if (BigInt(about.expires) > BigInt(Math.floor(Date.now() / 1000) + 24 * 3600)) throw new Error("A disclosure is good for a day at most.");
+    const mine = this.core.call<Found[]>({ scan: { records: about.candidates.map(c => c.record), scope: about.scope } });
+    if (!mine.length) throw new Error("None of these notes is this wallet's.");
+    const paths = new Map(about.candidates.map(c => [c.record.commitment as string, c.innocence]));
+    const statement = (choices: readonly Choice[]) => ({ audience: origin, challenge: about.challenge, expires: about.expires, scope: about.scope,
+      cleanRoot: about.cleanRoot, badGapRoot: about.badGapRoot, items: mine.flatMap(n => {
+        const c = choices.find(c => c.commitment === n.commitment);
+        return c ? [{ commitment: n.commitment, leafIndex: n.leafIndex, innocence: c.innocence ? paths.get(n.commitment) ?? null : null,
+          opening: c.opening ? { asset: n.asset, amount: n.amount, ownerRoot: n.ownerRoot, salt: n.salt } : null }] : [];
+      }) });
+    const read = (choices: readonly Choice[]) => this.core.call<Review>({ discloseReview: { request: statement(choices) } });
+    const answer = await this.ask<{ choices: Choice[]; shown: string }>("disclosure",
+      { origin, notes: mine.map(n => ({ commitment: n.commitment, leafIndex: n.leafIndex, asset: n.asset, amount: n.amount, innocence: paths.get(n.commitment) !== undefined })) },
+      async x => read(x as Choice[]));
+    if (!answer) throw new Error(DECLINED);
+    return this.core.call({ disclose: { request: statement(answer.choices), shown: answer.shown, random: random() } });
+  }
+}

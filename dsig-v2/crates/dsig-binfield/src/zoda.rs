@@ -544,6 +544,61 @@ impl ZodaSampleProof {
         let sibs = (self.siblings_x.len() + self.siblings_y.len() + self.siblings_z.len()) * BIN_DIGEST_BYTES;
         partial + rows + cols + sibs + 8
     }
+
+    /// The proof as bytes: `y_r`, `w_{r'}`, the opened rows and columns, the three lists of siblings and the nonce. Lists whose
+    /// length the plan does not fix have it in front, four bytes little-endian.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len() + 20);
+        self.y_r.iter().chain(&self.w_r_prime).for_each(|e| out.extend(e.to_bytes()));
+        for lines in [&self.x_rows, &self.y_cols] {
+            out.extend((lines.len() as u32).to_le_bytes());
+            lines.iter().flatten().for_each(|w| out.extend(w.0.to_le_bytes()));
+        }
+        for siblings in [&self.siblings_x, &self.siblings_y, &self.siblings_z] {
+            out.extend((siblings.len() as u32).to_le_bytes());
+            siblings.iter().for_each(|d| out.extend(d));
+        }
+        out.extend(self.pow_nonce.to_le_bytes());
+        out
+    }
+
+    /// Read [`Self::to_bytes`], whole, of a proof under `plan`. Nothing is allocated that `b` does not have the bytes for.
+    pub fn from_bytes(plan: &TensorZodaPlan, mut b: &[u8]) -> Option<Self> {
+        fn items<'a>(b: &mut &'a [u8], n: usize, size: usize) -> Option<core::slice::ChunksExact<'a, u8>> {
+            let (head, rest) = b.split_at_checked(n.checked_mul(size)?)?;
+            *b = rest;
+            Some(head.chunks_exact(size))
+        }
+        fn count(b: &mut &[u8]) -> Option<usize> {
+            let (n, rest) = b.split_first_chunk::<4>()?;
+            *b = rest;
+            Some(u32::from_le_bytes(*n) as usize)
+        }
+        fn exts(b: &mut &[u8], n: usize) -> Option<Vec<BinExt>> {
+            Some(items(b, n, crate::ext::BIN_EXT_BYTES)?.map(|c| BinExt::from_bytes(c.try_into().expect("a chunk"))).collect())
+        }
+        fn lines(b: &mut &[u8], width: usize) -> Option<Vec<Vec<GF2_64>>> {
+            let n = count(b)?;
+            let word = |c: &[u8]| GF2_64(u64::from_le_bytes(c.try_into().expect("a chunk")));
+            Some(items(b, n, 8 * width)?.map(|l| l.chunks_exact(8).map(word).collect()).collect())
+        }
+        fn siblings(b: &mut &[u8]) -> Option<Vec<BinDigest>> {
+            let n = count(b)?;
+            Some(items(b, n, BIN_DIGEST_BYTES)?.map(|c| c.try_into().expect("a chunk")).collect())
+        }
+        let b = &mut b;
+        let proof = Self {
+            y_r: exts(b, plan.rows())?,
+            w_r_prime: exts(b, plan.cols())?,
+            x_rows: lines(b, plan.cols())?,
+            y_cols: lines(b, plan.rows())?,
+            siblings_x: siblings(b)?,
+            siblings_y: siblings(b)?,
+            siblings_z: siblings(b)?,
+            pow_nonce: u64::from_le_bytes((*b).try_into().ok()?),
+        };
+        Some(proof)
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1143,6 +1198,23 @@ mod tests {
             let some_cols: Vec<(usize, Vec<GF2_64>)> = (0..16).map(|i| (4 * i + 1, state.y_col(4 * i + 1).to_vec())).collect();
             assert_eq!(reconstruct_from_cols(&plan, &some_cols).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn a_proof_is_its_bytes() {
+        let plan = TensorZodaPlan::new(3, 4, 2, 2, ZodaSecurityTarget::Das80).unwrap();
+        let data: Vec<GF2_64> = (0..1 << 7).map(GF2_64).collect();
+        let (_, state) = commit_zoda(&plan, &data).unwrap();
+        let (proof, _) = sample_zoda_das(&state, &mut BinTranscript::new(b"bytes")).unwrap();
+        let bytes = proof.to_bytes();
+        assert_eq!(bytes.len(), proof.byte_len() + 20);
+        assert_eq!(ZodaSampleProof::from_bytes(&plan, &bytes), Some(proof));
+        assert!((0..bytes.len()).all(|n| ZodaSampleProof::from_bytes(&plan, &bytes[..n]).is_none()));
+        assert!(ZodaSampleProof::from_bytes(&plan, &[&bytes[..], &[0]].concat()).is_none());
+        // A count of more rows than there are bytes for.
+        let at = (plan.rows() + plan.cols()) * 40;
+        let huge = [&bytes[..at], &[0xff; 4], &bytes[at + 4..]].concat();
+        assert!(ZodaSampleProof::from_bytes(&plan, &huge).is_none());
     }
 
     #[test]

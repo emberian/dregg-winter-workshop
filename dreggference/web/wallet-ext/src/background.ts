@@ -1,74 +1,86 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The service worker: the seed, the sites the user connected, and one approval window per request.
-// The seed is a test-network key kept in extension storage, unencrypted, out of content scripts' reach.
-import { type Request, Signer, review } from "./signer.ts";
-import { CHANNEL, type Pending, type Reply, decode, encode } from "./wire.ts";
+// The extension's background: a service worker in Chrome, an event page in Firefox. When the browser stops it, its memory goes and
+// the wallet is locked.
+import { Core } from "./core.ts";
+import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, isOwnPage } from "./gate.ts";
+import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
+import { CHANNEL, type Reply, encode } from "./wire.ts";
 
-const guarded = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-let opened: Promise<Signer> | undefined;
-const signer = () => opened ??= (async () => {
-  await guarded;
-  let { seed } = await chrome.storage.local.get("seed") as { seed?: number[] };
-  if (!seed) await chrome.storage.local.set({ seed: seed = [...crypto.getRandomValues(new Uint8Array(32))] });
-  return new Signer(Uint8Array.from(seed));
-})();
-async function sites(): Promise<string[]> {
-  return ((await chrome.storage.local.get("sites")) as { sites?: string[] }).sites ?? [];
-}
+const windows: Windows = {
+  extensionId: chrome.runtime.id,
+  url: path => chrome.runtime.getURL(path),
+  async open(url) {
+    const w = await chrome.windows.create({ url, type: "popup", width: 460, height: 680 });
+    const tab = w?.tabs?.[0]?.id ?? (w?.id === undefined ? undefined : (await chrome.tabs.query({ windowId: w.id }))[0]?.id);
+    if (w?.id === undefined || tab === undefined) throw new Error("The wallet could not open its window.");
+    return { window: w.id, tab };
+  },
+  close: id => { chrome.windows.remove(id).catch(() => {}); },
+};
+const decisions = new Decisions(windows);
+chrome.windows.onRemoved.addListener(id => decisions.closed(id));
 
-const pending = new Map<string, Pending & { settle(approved: boolean): void; window?: number }>();
-async function approved(origin: string, r: Request): Promise<boolean> {
-  const id = crypto.randomUUID(), { title, lines } = review(r);
-  const answer = new Promise<boolean>(settle => pending.set(id, { id, origin, title, lines, settle }));
-  try {
-    const window = await chrome.windows.create({ url: chrome.runtime.getURL("popup.html?id=" + id), type: "popup", width: 400, height: 560 });
-    const entry = pending.get(id);
-    if (entry && window?.id !== undefined) entry.window = window.id;
-    return await answer;
-  } finally { pending.delete(id); }
-}
-chrome.windows.onRemoved.addListener(id => { for (const p of pending.values()) if (p.window === id) p.settle(false); });
+// Firefox has no access levels: content scripts could read the store there. It holds ciphertext, permissions and the network.
+const guarded = chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" });
+const store: Store = {
+  async get(key) { await guarded; return (await chrome.storage.local.get(key))[key]; },
+  async set(key, value) { await guarded; await chrome.storage.local.set({ [key]: value }); },
+};
+const LOCK = "lock";
+const wallet = (async () => new Wallet(await Core.load(await (await fetch(chrome.runtime.getURL("wallet.wasm"))).arrayBuffer()), store,
+  (kind, details, attempt) => decisions.ask(kind, details, attempt), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
+async function lock() { (await wallet).lock(); decisions.dismiss(); await chrome.alarms.clear(LOCK); }
+chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 
-async function serve(origin: string, r: Request): Promise<unknown> {
-  const connected = (await sites()).includes(origin);
-  switch (r.method) {
-    case "connect":
-      if (!connected) {
-        if (r.silent) return [];
-        if (!await approved(origin, r)) throw new Error("The request was declined.");
-        await chrome.storage.local.set({ sites: [...new Set([...await sites(), origin])] });
-      }
-      return (await signer()).run(r);
-    case "disconnect":
-      await chrome.storage.local.set({ sites: (await sites()).filter(s => s !== origin) });
-      return undefined;
-    default:
-      if (!connected) throw new Error("Connect this site first.");
-      if (!await approved(origin, r)) throw new Error("The request was declined.");
-      return (await signer()).run(r);
+const pages = new Rate(30, 60_000);
+chrome.tabs.onRemoved.addListener(tab => pages.forget(tab));
+
+/** What the toolbar's page may do. */
+async function own(m: Record<string, unknown>): Promise<unknown> {
+  const w = await wallet;
+  switch (m.do) {
+    case "state": return { exists: await w.exists(), account: w.account ?? null, permissions: await w.permissions(), network: await w.network() ?? null, passkey: await w.passkey() ?? null, methods: METHODS };
+    case "create": {
+      const k = m.passkey as { id: number[]; salt: number[]; prf: number[] } | undefined;
+      return w.create(String(m.backup), String(m.passphrase), k && { id: Uint8Array.from(k.id), salt: Uint8Array.from(k.salt), prf: Uint8Array.from(k.prf) });
+    }
+    case "unlock": return w.unlock(String(m.passphrase), m.prf as string | undefined);
+    case "lock": return lock();
+    case "network": return w.setNetwork(m.network);
+    case "recovery": return w.core.call({ recovery: m.recovery });
+    case "forget": {
+      await w.forget(String(m.site));
+      for (const tab of await chrome.tabs.query({})) if (tab.id !== undefined) chrome.tabs.sendMessage(tab.id, { channel: CHANNEL, event: "disconnect", site: m.site }).catch(() => {});
+      return;
+    }
+    default: throw new Error("Not something the wallet does.");
   }
 }
 
-chrome.runtime.onMessage.addListener((m, sender, send: (r: unknown) => void) => {
+chrome.runtime.onMessage.addListener((m, sender: Sender, send: (r: Reply) => void) => {
   if (m?.channel !== CHANNEL || sender.id !== chrome.runtime.id) return;
-  const answer = (work: Promise<unknown>) => {
-    work.then<Reply, Reply>(ok => ({ ok: encode(ok) }), e => ({ error: e instanceof Error ? e.message : String(e) })).then(send);
+  const answer = (work: () => Promise<unknown>) => {
+    work().then<Reply, Reply>(ok => ({ ok: encode(ok) ?? null }), e => ({ error: e instanceof Error ? e.message : String(e) })).then(send);
     return true;
   };
-  // Our own popup page; a content script's sender URL is its web page's.
-  if (sender.url?.startsWith(chrome.runtime.getURL("popup.html"))) {
-    if (m.popup === "pending") return answer(Promise.resolve([...pending.values()].map(({ id, origin, title, lines }) => ({ id, origin, title, lines }))));
-    if (m.popup === "settle") { pending.get(m.id)?.settle(m.approved === true); return answer(Promise.resolve()); }
-    if (m.popup === "account") return answer(signer().then(async s => ({ account: s.account, sites: await sites() })));
-    if (m.popup === "forget") return answer((async () => {
-      await chrome.storage.local.set({ sites: (await sites()).filter(s => s !== m.site) });
-      for (const tab of await chrome.tabs.query({})) {
-        if (tab.id !== undefined) chrome.tabs.sendMessage(tab.id, { channel: CHANNEL, event: "disconnect", site: m.site }).catch(() => {});
-      }
-    })());
-    return;
+  switch (m.to) {
+    case "decisions": return answer(async () => {
+      const w = m as FromWindow & { claim?: boolean };
+      if (w.claim) return decisions.claim(w.request, sender);
+      if (w.attempt !== undefined) return decisions.attempt(w, sender);
+      if (!decisions.decide(w, sender)) throw new Error("This request is no longer waiting.");
+      return;
+    });
+    case "wallet": return answer(async () => {
+      if (!isOwnPage(sender, windows, "popup.html")) throw new Error("Only the wallet's own page asks this.");
+      return own(m);
+    });
+    case "pages": return answer(async () => {
+      const { origin, tab, frameId } = sender;
+      if (tab?.id === undefined || frameId !== 0 || !origin || !/^https?:/.test(origin)) throw new Error("This page has no origin to connect.");
+      if (!pages.take(tab.id, origin, Date.now())) throw new Error("Too many requests. Wait a minute.");
+      return (await wallet).serve(origin, m.request as PageRequest);
+    });
+    default: return;
   }
-  const origin = sender.origin;
-  if (!sender.tab || !origin || origin === "null") return answer(Promise.reject(new Error("This page has no origin to connect.")));
-  return answer((async () => serve(origin, decode(m.request) as Request))());
 });

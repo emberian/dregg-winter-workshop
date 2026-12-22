@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Requests and answers as JSON: bytes in lower-case hex, 64-bit numbers in decimal strings. A value has one spelling, and a field that
+//! is not the type's refuses the value: nothing a page sends is passed over.
+//!
+//! [`record!`] and [`choice!`] read and write a type through a parsed [`Value`]. With `serde_json` and a derived parser for each type
+//! the module was half as large again.
+
+use std::fmt::{self, Write as _};
+
+pub type Read<T> = Result<T, String>;
+
+/// JSON without fractions, signs and exponents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(u64),
+    Text(String),
+    List(Vec<Value>),
+    Record(Vec<(String, Value)>),
+}
+
+struct Parser<'a>(&'a [u8]);
+
+impl Parser<'_> {
+    /// The next byte that is not space.
+    fn peek(&mut self) -> Option<u8> {
+        while let [b' ' | b'\n' | b'\r' | b'\t', rest @ ..] = self.0 {
+            self.0 = rest;
+        }
+        self.0.first().copied()
+    }
+
+    fn eat(&mut self, s: &[u8]) -> Option<()> {
+        self.0 = self.0.strip_prefix(s)?;
+        Some(())
+    }
+
+    fn unit(&mut self) -> Option<u32> {
+        let (h, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        h.iter().try_fold(0, |n, c| Some(n << 4 | (*c as char).to_digit(16)?))
+    }
+
+    fn text(&mut self) -> Option<String> {
+        self.eat(b"\"")?;
+        let mut out = Vec::new();
+        loop {
+            let (c, rest) = self.0.split_first()?;
+            self.0 = rest;
+            match c {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let (c, rest) = self.0.split_first()?;
+                    self.0 = rest;
+                    let c = match c {
+                        b'"' | b'\\' | b'/' => *c as char,
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let mut n = self.unit()?;
+                            if (0xd800..0xdc00).contains(&n) {
+                                self.eat(b"\\u")?;
+                                let low = self.unit().filter(|l| (0xdc00..0xe000).contains(l))?;
+                                n = 0x10000 + ((n - 0xd800) << 10 | (low - 0xdc00));
+                            }
+                            char::from_u32(n)?
+                        }
+                        _ => return None,
+                    };
+                    out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+                }
+                0..0x20 => return None,
+                c => out.push(*c),
+            }
+        }
+    }
+
+    /// Items with commas between them, up to `end`.
+    fn items(&mut self, end: u8, mut item: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
+        self.0 = &self.0[1..];
+        if self.peek()? != end {
+            loop {
+                item(self)?;
+                match self.peek()? {
+                    b',' => self.0 = &self.0[1..],
+                    c if c == end => break,
+                    _ => return None,
+                }
+                self.peek()?;
+            }
+        }
+        self.0 = &self.0[1..];
+        Some(())
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        let deeper = depth.checked_sub(1)?;
+        Some(match self.peek()? {
+            b'n' => self.eat(b"null").map(|()| Value::Null)?,
+            b't' => self.eat(b"true").map(|()| Value::Bool(true))?,
+            b'f' => self.eat(b"false").map(|()| Value::Bool(false))?,
+            b'"' => Value::Text(self.text()?),
+            b'0'..=b'9' => {
+                let n = self.0.iter().take_while(|c| c.is_ascii_digit()).count();
+                let (digits, rest) = self.0.split_at(n);
+                self.0 = rest;
+                Value::Number(std::str::from_utf8(digits).ok()?.parse().ok().filter(|_| n == 1 || digits[0] != b'0')?)
+            }
+            b'[' => {
+                let mut l = Vec::new();
+                self.items(b']', |p| p.value(deeper).map(|v| l.push(v)))?;
+                Value::List(l)
+            }
+            b'{' => {
+                let mut l: Vec<(String, Value)> = Vec::new();
+                self.items(b'}', |p| {
+                    let k = p.text()?;
+                    p.peek()?;
+                    p.eat(b":")?;
+                    // A name twice would have two readings.
+                    if l.iter().any(|f| f.0 == k) {
+                        return None;
+                    }
+                    l.push((k, p.value(deeper)?));
+                    Some(())
+                })?;
+                Value::Record(l)
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Value {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let mut p = Parser(b);
+        let v = p.value(32)?;
+        p.peek().is_none().then_some(v)
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        if let Value::Text(s) = self { Some(s) } else { None }
+    }
+}
+
+fn quoted(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => write!(f, "\\{c}")?,
+            '\0'..' ' => write!(f, "\\u{:04x}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let comma = |f: &mut fmt::Formatter<'_>, i| if i == 0 { Ok(()) } else { f.write_char(',') };
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Number(n) => write!(f, "{n}"),
+            Value::Text(s) => quoted(f, s),
+            Value::List(l) => {
+                f.write_char('[')?;
+                l.iter().enumerate().try_for_each(|(i, v)| comma(f, i).and_then(|()| v.fmt(f)))?;
+                f.write_char(']')
+            }
+            Value::Record(l) => {
+                f.write_char('{')?;
+                for (i, (k, v)) in l.iter().enumerate() {
+                    comma(f, i)?;
+                    quoted(f, k)?;
+                    f.write_char(':')?;
+                    v.fmt(f)?;
+                }
+                f.write_char('}')
+            }
+        }
+    }
+}
+
+pub trait Json: Sized {
+    fn read(v: &Value) -> Read<Self>;
+    fn write(&self) -> Value;
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().fold(String::with_capacity(2 * b.len()), |mut s, x| {
+        write!(s, "{x:02x}").expect("a string takes it");
+        s
+    })
+}
+
+fn unhex(v: &Value) -> Read<Vec<u8>> {
+    let nibble = |c: u8| (c as char).to_digit(16).filter(|_| !c.is_ascii_uppercase()).map(|d| d as u8);
+    let b = v.as_str().map(str::as_bytes).filter(|b| b.len() % 2 == 0);
+    b.and_then(|b| b.chunks_exact(2).map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?)).collect()).ok_or_else(|| "not bytes in lower-case hex".into())
+}
+
+/// Bytes of any length.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+/// `N` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hex<const N: usize>(pub [u8; N]);
+
+impl Json for Bytes {
+    fn read(v: &Value) -> Read<Self> {
+        unhex(v).map(Bytes)
+    }
+
+    fn write(&self) -> Value {
+        Value::Text(hex(&self.0))
+    }
+}
+
+impl<const N: usize> Json for Hex<N> {
+    fn read(v: &Value) -> Read<Self> {
+        <[u8; N]>::try_from(&unhex(v)?[..]).map(Hex).map_err(|_| format!("not {N} bytes"))
+    }
+
+    fn write(&self) -> Value {
+        Value::Text(hex(&self.0))
+    }
+}
+
+macro_rules! number {
+    ($name:ident, $int:ty) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $name(pub $int);
+
+        impl Json for $name {
+            fn read(v: &Value) -> Read<Self> {
+                let n = v.as_str().and_then(|s| s.parse::<$int>().ok().filter(|n| n.to_string() == s));
+                n.map($name).ok_or_else(|| "not a 64-bit number in a string".into())
+            }
+
+            fn write(&self) -> Value {
+                Value::Text(self.0.to_string())
+            }
+        }
+    };
+}
+number!(Num, u64);
+number!(Int, i64);
+
+macro_rules! small {
+    ($($int:ty),*) => {$(
+        impl Json for $int {
+            fn read(v: &Value) -> Read<Self> {
+                if let Value::Number(n) = v { (*n).try_into().ok() } else { None }.ok_or_else(|| "not a small number".into())
+            }
+
+            fn write(&self) -> Value {
+                Value::Number(*self as u64)
+            }
+        }
+    )*};
+}
+small!(u8, u32, usize);
+
+impl Json for bool {
+    fn read(v: &Value) -> Read<Self> {
+        if let Value::Bool(b) = v { Ok(*b) } else { Err("not a yes or no".into()) }
+    }
+
+    fn write(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+
+impl Json for String {
+    fn read(v: &Value) -> Read<Self> {
+        v.as_str().map(Into::into).ok_or_else(|| "not a text".into())
+    }
+
+    fn write(&self) -> Value {
+        Value::Text(self.clone())
+    }
+}
+
+impl<T: Json> Json for Vec<T> {
+    fn read(v: &Value) -> Read<Self> {
+        if let Value::List(l) = v { l.iter().map(T::read).collect() } else { Err("not a list".into()) }
+    }
+
+    fn write(&self) -> Value {
+        Value::List(self.iter().map(T::write).collect())
+    }
+}
+
+impl<T: Json, const N: usize> Json for [T; N] {
+    fn read(v: &Value) -> Read<Self> {
+        Vec::read(v)?.try_into().map_err(|_| format!("not a list of {N}"))
+    }
+
+    fn write(&self) -> Value {
+        Value::List(self.iter().map(T::write).collect())
+    }
+}
+
+/// `null`, or no such field.
+impl<T: Json> Json for Option<T> {
+    fn read(v: &Value) -> Read<Self> {
+        if *v == Value::Null { Ok(None) } else { T::read(v).map(Some) }
+    }
+
+    fn write(&self) -> Value {
+        self.as_ref().map_or(Value::Null, T::write)
+    }
+}
+
+impl<T: Json> Json for Box<T> {
+    fn read(v: &Value) -> Read<Self> {
+        T::read(v).map(Box::new)
+    }
+
+    fn write(&self) -> Value {
+        (**self).write()
+    }
+}
+
+/// `leaf_index` and `LeafIndex` as `leafIndex`, `r#move` as `move`.
+pub fn camel(name: &str) -> String {
+    let mut up = false;
+    let mut out = String::new();
+    for c in name.trim_start_matches("r#").chars() {
+        match c {
+            '_' => up = true,
+            _ if out.is_empty() => out.push(c.to_ascii_lowercase()),
+            _ => out.push(if std::mem::take(&mut up) { c.to_ascii_uppercase() } else { c }),
+        }
+    }
+    out
+}
+
+/// The fields of `v`, which has none but `names`.
+pub fn fields<'a>(v: &'a Value, names: &[&str]) -> Read<&'a [(String, Value)]> {
+    let Value::Record(o) = v else { return Err("not a record".into()) };
+    match o.iter().find(|(k, _)| !names.iter().any(|n| camel(n) == *k)) {
+        Some((k, _)) => Err(format!("a field nobody reads: {k}")),
+        None => Ok(o),
+    }
+}
+
+pub fn field<T: Json>(o: &[(String, Value)], name: &str) -> Read<T> {
+    let name = camel(name);
+    T::read(o.iter().find(|f| f.0 == name).map_or(&Value::Null, |f| &f.1)).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A choice's name, and what comes with it.
+pub fn chosen(v: &Value) -> Read<(&str, &Value)> {
+    match v {
+        Value::Text(s) => Ok((s, &Value::Null)),
+        Value::Record(o) if o.len() == 1 => Ok((&o[0].0, &o[0].1)),
+        _ => Err("not one choice".into()),
+    }
+}
+
+/// A struct, read and written field by field.
+#[macro_export]
+macro_rules! record {
+    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
+        $(#[$m])* $vis struct $name { $($(#[$fm])* $fv $f: $t),* }
+
+        impl $crate::json::Json for $name {
+            fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
+                let o = $crate::json::fields(v, &[$(stringify!($f)),*])?;
+                Ok(Self { $($f: $crate::json::field(o, stringify!($f))?),* })
+            }
+
+            fn write(&self) -> $crate::json::Value {
+                $crate::json::Value::Record(vec![$(($crate::json::camel(stringify!($f)), $crate::json::Json::write(&self.$f))),*])
+            }
+        }
+    };
+}
+
+/// An enum that is only read: `"name"`, `{"name": value}` or `{"name": {fields}}`.
+#[macro_export]
+macro_rules! choice {
+    (@make $v:ident $x:ident) => { if *$x == $crate::json::Value::Null { Ok(Self::$v) } else { Err("nothing comes with it".to_string()) } };
+    (@make $v:ident $x:ident ($i:ty)) => { <$i as $crate::json::Json>::read($x).map(Self::$v) };
+    (@make $v:ident $x:ident { $($f:ident: $t:ty),* }) => {
+        (|| {
+            let o = $crate::json::fields($x, &[$(stringify!($f)),*])?;
+            Ok(Self::$v { $($f: $crate::json::field(o, stringify!($f))?),* })
+        })()
+    };
+    ($(#[$m:meta])* $vis:vis enum $name:ident { $($(#[$vm:meta])* $v:ident $({ $($f:ident: $t:ty),* $(,)? })? $(($i:ty))?),* $(,)? }) => {
+        $(#[$m])* $vis enum $name { $($(#[$vm])* $v $({ $($f: $t),* })? $(($i))?),* }
+
+        impl $name {
+            pub fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
+                let (name, x) = $crate::json::chosen(v)?;
+                $(if name == $crate::json::camel(stringify!($v)) {
+                    return $crate::choice!(@make $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| format!("{name}: {e}"));
+                })*
+                Err(format!("no such choice: {name}"))
+            }
+        }
+
+        impl $crate::json::Json for $name {
+            fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
+                Self::read(v)
+            }
+
+            fn write(&self) -> $crate::json::Value {
+                unreachable!("requests are only read")
+            }
+        }
+    };
+}

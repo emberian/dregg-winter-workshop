@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Solana² wallet below its user interface: the keys, the reading of what they sign, and the light client.
+//!
+//! **Nothing is signed that is not read.** [`intent::review`] takes a request apart into effects and makes the digest itself, from
+//! the fields it shows. [`keys::Keys::authorize`] is the one way to a signature: it reads the request again, and signs only what
+//! [`intent::review`] did not refuse and only the digest the user was shown. No export signs bytes a caller chose.
+//!
+//! **The receivers' own code.** The ZODA check is `dsig_binfield::zoda`'s, committee certificates and hand-offs are
+//! `solana_squared::operator`'s, the gate machine is `solana_squared::qwen_gate`'s, guardian releases are `pqtr_sched`'s, and
+//! FIPS 204 signatures are checked after signing by `dsig_realcrypto::mldsa65`, the verifier the kernel runs.
+//!
+//! **The interface.** The module imports nothing. A request is JSON, with bytes in hex and 64-bit numbers in decimal strings,
+//! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], which wipes the buffer it came in.
+
+#[macro_use]
+pub mod json;
+
+pub mod disclose;
+pub mod engine;
+pub mod guardian;
+pub mod intent;
+pub mod keys;
+pub mod light;
+pub mod notes;
+pub mod solana;
+
+use std::cell::RefCell;
+
+use zeroize::Zeroize;
+
+use json::{Hex, Json, Value};
+use keys::Keys;
+
+// `qwen_gate` finds its claims under this name.
+extern crate self as dreggference_qwen_verify;
+
+/// The claims of `dreggference_qwen_verify`, without its receipts. A wallet knows no model's [`claim::Screen`], so it runs no move of a
+/// gate that shows a receipt, and nobody signs one.
+pub mod claim {
+    pub use qwen_verify::claim::{Ruling, Withdrawal, Word, uint};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Screen {}
+
+    impl Screen {
+        pub fn model_commitment(&self) -> Word {
+            match *self {}
+        }
+
+        pub fn policy_commitment(&self) -> Word {
+            match *self {}
+        }
+
+        pub fn rule(&self, _: &Withdrawal, _: &[u8]) -> Result<Ruling, String> {
+            match *self {}
+        }
+
+        pub fn token(&self, _: &Withdrawal, _: &[u8]) -> Result<u32, String> {
+            match *self {}
+        }
+    }
+}
+
+/// Where `solana_squared`'s files, included in [`engine`], look for the framed digest.
+pub mod bushel_host {
+    pub use dsig_field::keccak::digest50_framed as digest50;
+}
+
+// The crates above link two versions of `getrandom` for provers the wallet does not call. Randomness comes from the caller.
+#[cfg(target_arch = "wasm32")]
+getrandom_02::register_custom_getrandom!(no_randomness);
+#[cfg(target_arch = "wasm32")]
+fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
+    Err(getrandom_02::Error::UNSUPPORTED)
+}
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(_: *mut u8, _: usize) -> Result<(), getrandom::Error> {
+    Err(getrandom::Error::UNSUPPORTED)
+}
+
+thread_local!(static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) });
+
+choice! {
+    enum Call {
+        /// The open wallet's public keys.
+        Account,
+        /// What a request does.
+        Review { request: Box<intent::Request>, pins: intent::Pins },
+        /// Sign what [`Call::Review`] showed as `shown`. `random` hedges the signature.
+        Authorize { request: Box<intent::Request>, pins: intent::Pins, shown: Hex<50>, random: Hex<32> },
+        /// Check a batch header, its committee and a sample of its data. The blob is a [`light::Package`].
+        VerifyLight { anchor: Hex<{ light::ANCHOR_BYTES }> },
+        /// What an anchor says, for the user to compare.
+        Anchor { anchor: Hex<{ light::ANCHOR_BYTES }> },
+        /// Whether guardians' releases satisfy a recovery formula.
+        Recovery(guardian::Recovery),
+        /// A payment address of this wallet.
+        Address { nonce: json::Num },
+        /// The payments to this wallet among `records`.
+        Scan { records: Vec<notes::Record>, scope: Hex<32> },
+        /// A note for the holder of `address`.
+        Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
+        /// What a disclosure tells its reader, and then the disclosure, signed.
+        DiscloseReview { request: disclose::Request },
+        Disclose { request: disclose::Request, shown: Hex<50>, random: Hex<32> },
+        VerifyDisclosure { disclosure: Box<disclose::Disclosure> },
+    }
+}
+
+fn out(v: impl Json) -> Result<Value, String> {
+    Ok(v.write())
+}
+
+fn with_keys<T>(f: impl FnOnce(&Keys) -> Result<T, String>) -> Result<T, String> {
+    KEYS.with_borrow(|k| f(k.as_ref().ok_or("The wallet is locked.")?))
+}
+
+/// Answer one call.
+pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
+    let v = Value::parse(request).ok_or("Not JSON as the wallet writes it.")?;
+    match Call::read(&v).map_err(|e| format!("Not a request this wallet knows: {e}."))? {
+        Call::Account => with_keys(|k| out(k.account())),
+        Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account()))),
+        Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
+        Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
+        Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
+        Call::Recovery(r) => out(r.check()?),
+        Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
+        Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
+        Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
+        Call::DiscloseReview { request } => out(request.review()?),
+        Call::Disclose { request, shown, random } => with_keys(|k| out(k.disclose(request, &shown.0, &random.0)?)),
+        Call::VerifyDisclosure { disclosure } => out(disclosure.verify()?),
+    }
+}
+
+/// Take a wallet's seed into memory. The keys of an earlier one are wiped.
+pub fn open(seed: &mut [u8; 32]) {
+    let keys = Keys::new(seed);
+    seed.zeroize();
+    KEYS.with_borrow_mut(|k| *k = Some(keys));
+}
+
+/// Wipe the keys.
+pub fn lock() {
+    KEYS.with_borrow_mut(|k| *k = None);
+}
+
+#[cfg(target_arch = "wasm32")]
+mod exports {
+    use super::json::Value;
+
+    /// Room for `n` bytes, which the call that takes them gives back.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_alloc(n: usize) -> *mut u8 {
+        Box::into_raw(vec![0u8; n].into_boxed_slice()).cast()
+    }
+
+    fn take(p: *mut u8, n: usize) -> Box<[u8]> {
+        // SAFETY: `p` is of `ssq_alloc(n)` and is given once; the caller is this module's loader.
+        unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) }
+    }
+
+    /// Give back an answer.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_free(p: *mut u8, n: usize) {
+        drop(take(p, n));
+    }
+
+    /// Take the 32-byte seed at `p`, which is wiped.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_open(p: *mut u8) {
+        let mut b = take(p, 32);
+        super::open((&mut *b).try_into().expect("32 bytes"));
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_lock() {
+        super::lock();
+    }
+
+    /// The answer to a request and its blob, as `address << 32 | length`.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_call(p: *mut u8, n: usize, blob: *mut u8, blob_n: usize) -> u64 {
+        let answer = match super::call(&take(p, n), &take(blob, blob_n)) {
+            Ok(v) => ("ok", v),
+            Err(e) => ("error", Value::Text(e)),
+        };
+        let b = Value::Record(vec![(answer.0.into(), answer.1)]).to_string().into_bytes().into_boxed_slice();
+        let n = b.len() as u64;
+        (Box::into_raw(b).cast::<u8>() as u64) << 32 | n
+    }
+}

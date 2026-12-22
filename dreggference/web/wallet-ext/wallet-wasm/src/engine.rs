@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The parts of `panzk_zkvm::solana_squared` a wallet runs. [`operator`], [`qwen_gate`] and [`guarded_wallet`] are that crate's files. The
+//! rest is the names those take from it, and the digests of what an account's holder signs; `panzk-zkvm`'s test
+//! `solana_squared_wallet_ext` holds each of these against the receiver's.
+
+use dsig_field::keccak::digest50_framed as digest50;
+
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/operator.rs"]
+#[allow(dead_code)]
+pub mod operator;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/qwen_gate.rs"]
+#[allow(dead_code)]
+pub mod qwen_gate;
+
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/guarded_wallet.rs"]
+#[allow(dead_code)]
+pub mod guarded_wallet;
+
+pub type Digest = [u8; 50];
+
+/// What of a leg `guarded_wallet`'s receiver looks at.
+pub struct LegStatement {
+    pub slot: u64,
+    pub before: Digest,
+    pub after: Digest,
+    pub deltas: Vec<(u64, i64)>,
+}
+
+pub fn solana_key(address: &[u8; 32]) -> Digest {
+    let mut k = [0; 50];
+    k[..32].copy_from_slice(address);
+    k
+}
+
+pub mod evidence {
+    pub type Address = [u8; 32];
+}
+
+pub mod pq_wallet {
+    use super::{Digest, digest50};
+
+    /// The FIPS 204 context string of every wallet signature.
+    pub const WALLET_CTX: &[u8] = b"dregg/pq-wallet/v1";
+
+    /// The digest a device's key goes by.
+    pub fn device_digest(pk: &[u8]) -> Digest {
+        digest50(b"solana-squared.pq-device/v1", &[pk])
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Keyset {
+        pub need: u8,
+        pub devices: Vec<Digest>,
+    }
+
+    impl Keyset {
+        pub fn digest(&self) -> Digest {
+            digest50(b"solana-squared.vk.pq-wallet/v1", &[&[self.need], self.devices.as_flattened()])
+        }
+    }
+
+    pub type SignedApproval = Vec<(u8, Vec<u8>)>;
+    pub type StrippedApproval = Vec<(u8, [u8; 48])>;
+
+    /// The device keys a receiver knows. A wallet receives no legs and has none, so it runs none of the checks below.
+    pub enum DeviceKeys {}
+    pub enum SigClaim {}
+
+    pub fn check_signed(keys: &DeviceKeys, _: &Keyset, _: &Digest, _: &SignedApproval) -> Result<(), String> {
+        match *keys {}
+    }
+
+    pub fn claims_of(keys: &DeviceKeys, _: &Keyset, _: &Digest, _: &StrippedApproval) -> Result<Vec<SigClaim>, String> {
+        match *keys {}
+    }
+}
+
+/// The digests of a step ledger, by the code L1 runs its batches with.
+pub mod step {
+    use super::{Digest, digest50};
+    pub use dsig_solana_wire::claim_run::dg as short;
+    use dsig_solana_wire::ledger_run::{ZERO, chain_from, compress, owed};
+    pub use dsig_solana_wire::ledger_run::{Dg as Root, wide};
+
+    pub fn chain(l: &[Root]) -> Root {
+        chain_from(ZERO, l)
+    }
+
+    /// The digest of the transaction that pays `exits` and touches `keys`, both in order.
+    pub fn tx_of(salt: &Root, exits: &[(Root, u64)], keys: &[Root]) -> Root {
+        chain(&[&[compress(salt, &owed(exits))], keys].concat())
+    }
+
+    /// What the holder of an account's key signs to give it the key `next`.
+    pub fn consent(inst: &Root, key: &Root, next: &Root, nonce: u64) -> Digest {
+        let tx = chain(&[*key, *next, [3, nonce, 0, 0]]);
+        digest50(b"solana-squared.step-consent/v1", &[&wide(inst), &wide(&tx)])
+    }
+}
+
+pub fn tx_digest(message: &[u8]) -> Digest {
+    digest50(b"solana-squared.tx/v1", &[message])
+}

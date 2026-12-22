@@ -1,14 +1,46 @@
 {
   "manifest_version": 3,
-  "name": "Solana² PQ Wallet",
-  "version": "0.1.0",
-  "description": "Solana Devnet and SolanaSquared test wallet. Ed25519 for Solana, ML-DSA-65 for post-quantum accounts.",
-  "minimum_chrome_version": "116",
-  "action": { "default_title": "Solana² PQ Wallet", "default_popup": "popup.html" },
-  "background": { "service_worker": "background.js" },
-  "permissions": ["storage"],
+  "name": "Solana² Cipherclerk",
+  "version": "0.2.0",
+  "description": "Signs for Solana test networks and SolanaSquared with Ed25519 and ML-DSA-65, and only what it can read to you.",
+  "action": {
+    "default_title": "Solana² Cipherclerk",
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "storage",
+    "alarms"
+  ],
   "content_scripts": [
-    { "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_start" },
-    { "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"], "js": ["inpage.js"], "run_at": "document_start", "world": "MAIN" }
-  ]
+    {
+      "matches": [
+        "https://*/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "inpage.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  },
+  "minimum_chrome_version": "120",
+  "background": {
+    "service_worker": "background.js"
+  }
 }

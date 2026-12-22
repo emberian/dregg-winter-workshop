@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The wallet's questions, drawn the same in an extension window and in a page that embeds the wallet. Everything shown is set as
+// text: no string from a page or from storage is ever markup.
+import type { Review } from "./core.ts";
+import type { Kind, Method } from "./gate.ts";
+import { askPasskey, makePasskey } from "./passkey.ts";
+import { MIN_PASSPHRASE, type Sealed, backupOf } from "./vault.ts";
+import type { Choice } from "./wallet.ts";
+import { hex } from "./wire.ts";
+
+type Child = Node | string;
+export function el(tag: string, cls = "", ...children: Child[]): HTMLElement {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...children);
+  return e;
+}
+/** A button a script cannot press: only the user's own click counts. */
+export function button(text: string, cls: string, run: () => unknown): HTMLButtonElement {
+  const b = el("button", cls, text) as HTMLButtonElement;
+  b.type = "button";
+  b.addEventListener("click", e => { if (e.isTrusted) void run(); });
+  return b;
+}
+export function field(label: string, type: string, name: string): [HTMLElement, HTMLInputElement] {
+  const i = document.createElement("input");
+  i.type = type; i.name = name; i.autocomplete = "off"; i.spellcheck = false;
+  return [el("label", "field", label, i), i];
+}
+const said = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+/** How a window talks to the wallet behind it. */
+export type Line = { attempt(x: unknown): Promise<unknown>; decide(answer: unknown): Promise<void> };
+
+const effects = (r: Review) => r.effects.length === 0 ? "" : el("dl", "effects", ...r.effects.flatMap(e => [el("dt", e.level, e.label), el("dd", e.level, e.text)]));
+const site = (origin: string) => el("p", "site", origin);
+
+const MAY: Record<Method, string> = {
+  connect: "see your public keys and the pinned network", signMessage: "ask you to sign texts", signTransaction: "ask you to sign Solana transactions",
+  signPqLeg: "ask you to approve updates of SolanaSquared accounts", requestDisclosure: "ask you to show something about your shielded notes",
+  receive: "ask for payment addresses of this wallet",
+};
+
+function intent(root: HTMLElement, d: { origin: string; review: Review; network: string | null }, line: Line) {
+  const { review } = d;
+  if (review.refused !== null) {
+    root.replaceChildren(el("h1", "refused", "UNKNOWN PAYLOAD — BLIND SIGNING REFUSED"), site(d.origin),
+      el("p", "danger", "The wallet does not sign what it cannot read: " + review.refused + "."), effects(review),
+      el("div", "row", button("Close", "primary", () => line.decide(null))));
+    return;
+  }
+  root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No SolanaSquared network is pinned." : "Pinned network: " + d.network),
+    effects(review), el("p", "quiet", "Digest of what is signed"), el("code", "digest", review.shown),
+    el("div", "row", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => line.decide(review.shown))));
+}
+
+function permission(root: HTMLElement, d: { origin: string; method: Method }, line: Line) {
+  root.replaceChildren(el("h1", "", d.method === "connect" ? "Connect" : "Allow a site to ask"), site(d.origin),
+    el("p", "", "This site wants to " + MAY[d.method] + "."), el("p", "quiet", "For 30 days, this alone. Every signature is still asked for."),
+    el("div", "row", button("Decline", "", () => line.decide(false)), button("Allow", "primary", () => line.decide(true))));
+}
+
+export async function prfOf(passkey: Sealed["passkey"] | null | undefined): Promise<string | undefined> {
+  return passkey ? hex(await askPasskey(passkey)) : undefined;
+}
+
+function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null }, line: Line) {
+  const [label, passphrase] = field("Passphrase", "password", "passphrase"), problem = el("p", "danger");
+  const go = async () => {
+    problem.textContent = "";
+    try { await line.attempt({ passphrase: passphrase.value, prf: await prfOf(d.passkey) }); await line.decide(true); }
+    catch (e) { problem.textContent = said(e); passphrase.select(); }
+  };
+  passphrase.addEventListener("keydown", e => { if (e.isTrusted && e.key === "Enter") void go(); });
+  root.replaceChildren(el("h1", "", "Unlock the wallet"), ...(d.origin ? [site(d.origin)] : []), ...(d.passkey ? [el("p", "quiet", "This vault also asks for its passkey.")] : []),
+    label, problem, el("div", "row", button("Not now", "", () => line.decide(null)), button("Unlock", "primary", go)));
+  passphrase.focus();
+}
+
+function network(root: HTMLElement, d: { diff: { field: string; from: string | null; to: string }[]; anchor: Record<string, unknown> }, line: Line) {
+  root.replaceChildren(el("h1", "", "Change the pinned network"),
+    el("p", "danger", "The wallet will read bridge transactions and check batches against what is below. Change it only for a deployment you know. Every site's permissions end."),
+    ...d.diff.map(x => el("div", "change", el("strong", "", x.field), el("code", "from", x.from ?? "not set"), el("code", "to", x.to))),
+    el("p", "quiet", `Committee: ${d.anchor.quorum} of ${d.anchor.committeeSize} sign, in epoch ${d.anchor.epoch}`),
+    el("div", "row", button("Keep the old one", "", () => line.decide(false)), button("Pin the new one", "primary", () => line.decide(true))));
+}
+
+type Note = { commitment: string; leafIndex: string; asset: string; amount: string; innocence: boolean };
+function disclosure(root: HTMLElement, d: { origin: string; notes: Note[] }, line: Line) {
+  let shown: string | undefined;
+  const levels = new Map<string, string>(), preview = el("div", "preview");
+  const choices = (): Choice[] => d.notes.flatMap(n => {
+    const level = levels.get(n.commitment)!;
+    return level === "hide" ? [] : [{ commitment: n.commitment, innocence: n.innocence && level !== "holds", opening: level === "open" }];
+  });
+  const show = button("Show this", "primary", () => { if (shown !== undefined) void line.decide({ choices: choices(), shown }); });
+  let asked = 0;
+  const read = async () => {
+    const n = ++asked, chosen = choices();
+    shown = undefined; show.disabled = true;
+    if (!chosen.length) { preview.replaceChildren(el("p", "quiet", "Nothing is shown.")); return; }
+    try {
+      const r = await line.attempt(chosen) as Review;
+      if (n !== asked) return;
+      shown = r.shown; show.disabled = false;
+      preview.replaceChildren(effects(r));
+    } catch (e) { if (n === asked) preview.replaceChildren(el("p", "danger", said(e))); }
+  };
+  const note = (n: Note) => {
+    levels.set(n.commitment, "hide");
+    const options = [["hide", "Show nothing"], ...(n.innocence ? [["innocence", "Show it is a clean deposit"]] : [["holds", "Show that I hold it"]]), ["open", "Show the whole note"]];
+    const pick = el("fieldset", "", ...options.map(([value, text]) => {
+      const [label, i] = field(text!, "radio", n.commitment);
+      i.value = value!; i.checked = value === "hide";
+      i.addEventListener("change", e => { if (e.isTrusted) { levels.set(n.commitment, value!); void read(); } });
+      return label;
+    }));
+    return el("div", "note", el("code", "", n.commitment.slice(0, 16) + " at " + n.leafIndex), el("span", "", n.amount + (/^0+$/.test(n.asset) ? " lamports" : " of " + n.asset.slice(0, 16))), pick);
+  };
+  root.replaceChildren(el("h1", "", "Show something about your notes"), site(d.origin), el("p", "quiet", "Only what you choose is shown, to this site, for the time it names."),
+    ...d.notes.map(note), preview, el("div", "row", button("Decline", "", () => line.decide(null)), show));
+  void read();
+}
+
+export function draw(root: HTMLElement, kind: Kind, details: unknown, line: Line): void {
+  switch (kind) {
+    case "intent": return intent(root, details as Parameters<typeof intent>[1], line);
+    case "permission": return permission(root, details as Parameters<typeof permission>[1], line);
+    case "unlock": return unlock(root, details as Parameters<typeof unlock>[1], line);
+    case "network": return network(root, details as Parameters<typeof network>[1], line);
+    case "disclosure": return disclosure(root, details as Parameters<typeof disclosure>[1], line);
+  }
+}
+
+export type NewVault = { backup: string; passphrase: string; passkey?: { id: number[]; salt: number[]; prf: number[] } };
+/** The first run: a recovery code, written down and typed back in part, and a passphrase. Or a code from before. */
+export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<unknown>): Promise<void> {
+  const seed = crypto.getRandomValues(new Uint8Array(32)), made = await backupOf(seed);
+  seed.fill(0);
+  let restoring = false;
+  const [first, code] = field("Last group of the recovery code, to show you have it", "text", "code");
+  const [second, one] = field(`Passphrase, at least ${MIN_PASSPHRASE} characters`, "password", "passphrase"), [third, two] = field("Passphrase again", "password", "again");
+  const [fourth, hardware] = field("Also require a passkey with the PRF extension", "checkbox", "passkey");
+  const problem = el("p", "danger"), codeShown = el("code", "backup", made), explain = el("p", "", "Write this recovery code down. It is the only copy of your keys outside this browser, and it is shown once.");
+  const go = async () => {
+    problem.textContent = "";
+    try {
+      if (!restoring && code.value.trim().toLowerCase() !== made.split("-").at(-1)) throw new Error("That is not the last group of the recovery code.");
+      if (one.value !== two.value) throw new Error("The passphrases differ.");
+      const k = hardware.checked ? await makePasskey() : undefined;
+      await create({ backup: restoring ? code.value : made, passphrase: one.value, ...(k ? { passkey: { id: [...k.id], salt: [...k.salt], prf: [...k.prf] } } : {}) });
+    } catch (e) { problem.textContent = said(e); }
+  };
+  const other = button("I have a recovery code", "link", () => {
+    restoring = !restoring;
+    codeShown.hidden = explain.hidden = restoring;
+    first.firstChild!.textContent = restoring ? "Recovery code" : "Last group of the recovery code, to show you have it";
+    other.textContent = restoring ? "Make a new wallet" : "I have a recovery code";
+    code.value = "";
+  });
+  root.replaceChildren(el("h1", "", "Set up the wallet"), explain, codeShown, first, second, third, fourth, problem, el("div", "row", other, button("Create vault", "primary", go)));
+}

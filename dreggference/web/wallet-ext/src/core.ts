@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The WebAssembly module (`wallet-wasm`), which holds the keys while the wallet is open. It imports nothing.
+import { type Reply, encode } from "./wire.ts";
+
+type Exports = {
+  memory: WebAssembly.Memory;
+  ssq_alloc(n: number): number;
+  ssq_free(p: number, n: number): void;
+  ssq_open(p: number): void;
+  ssq_lock(): void;
+  ssq_call(p: number, n: number, blob: number, blobLength: number): bigint;
+};
+
+export type Account = { address: string; publicKey: string; pqPublicKey: string; pqDevice: string };
+export type Effect = { level: "info" | "receive" | "pay" | "warn" | "danger"; label: string; text: string };
+export type Review = { title: string; effects: Effect[]; shown: string; refused: string | null };
+
+export class Core {
+  readonly #x: Exports;
+  #broken = false;
+  private constructor(x: Exports) { this.#x = x; }
+
+  static async load(module: BufferSource): Promise<Core> {
+    const { instance } = await WebAssembly.instantiate(module, {});
+    return new Core(instance.exports as unknown as Exports);
+  }
+
+  #put(b: Uint8Array): number {
+    const p = this.#x.ssq_alloc(b.length);
+    new Uint8Array(this.#x.memory.buffer, p, b.length).set(b);
+    return p;
+  }
+
+  /** Take the seed, and wipe the caller's copy. */
+  open(seed: Uint8Array): void {
+    if (seed.length !== 32) throw new Error("A seed is 32 bytes.");
+    try { this.#x.ssq_open(this.#put(seed)); } finally { seed.fill(0); }
+  }
+
+  lock(): void { this.#x.ssq_lock(); }
+
+  /** One of the module's calls (`wallet-wasm/src/lib.rs` `Call`): its name, or its name and what comes with it. */
+  call<T>(request: string | Record<string, unknown>, blob: Uint8Array = new Uint8Array()): T {
+    // After a trap the module's memory means nothing.
+    if (this.#broken) throw new Error("The wallet stopped. Reload it.");
+    const text = new TextEncoder().encode(JSON.stringify(encode(request)));
+    let at: bigint;
+    try { at = this.#x.ssq_call(this.#put(text), text.length, this.#put(blob), blob.length); }
+    catch { this.#broken = true; throw new Error("The wallet stopped on this request."); }
+    const p = Number(at >> 32n), n = Number(at & 0xffffffffn);
+    const reply = JSON.parse(new TextDecoder().decode(new Uint8Array(this.#x.memory.buffer, p, n))) as Reply;
+    this.#x.ssq_free(p, n);
+    if ("error" in reply) throw new Error(reply.error);
+    return reply.ok as T;
+  }
+}
