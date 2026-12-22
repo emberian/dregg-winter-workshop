@@ -160,7 +160,7 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
   obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
-  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨tx, vk, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
+  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
   · exact absurd less (Int.lt_irrefl _)
   · refine ⟨e, rfl, ?_⟩
     obtain ⟨sts, h0, h1, h2⟩ := moves_of_updated up hk
@@ -223,17 +223,17 @@ accept: no instruction of the VM is executed or proved for it. -/
 theorem legs_run_no_program {cfg : Config} {be be' : Backend P} (hl : be'.leg = be.leg) (s : L2State) (e : Exec P) (hw : e.writes = []) :
     apply cfg be' s (.exec e) = apply cfg be s (.exec e) := by
   show exec cfg be' s e = exec cfg be s e
-  unfold exec
+  unfold exec clear
   simp only [hw, List.isEmpty_nil, Bool.true_or, Bool.not_true, Bool.false_eq_true, ite_false, legAll_congr hl]
 
 /-- **The way out asks no model.** For a pending action past its deadline, if the gate's circuit is complete (a true
 statement has a proof), the kernel accepts a fallback that anyone can submit: one leg, no inference claim, no bond, no
-program. -/
+program. `mine`: it is done under a transaction that names no account but the gate, which its sender writes. -/
 theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2State} {k : Key} {v : VkAccount}
     (g : get k s.accounts = some (.vk v)) (complete : ∀ st, GateMove G st → ∃ p, be.leg v.vk st p = true)
     (funds : solvent v.port = true) (vault : solvent s.vault = true) {gs : InferenceGate.View} (inv : InferenceGate.Inv gs)
     (open_ : G.commit gs = v.commitment) {id : Nat} (pending : (gs.action id).status = 1) (late : (gs.action id).deadline < s.slot)
-    {tx : Digest} (fresh : tx ∉ s.done) (ev : Evidence P) :
+    {tx : Digest} (fresh : tx ∉ s.done) {ks : List Key} (names : cfg.names tx = some ks) (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
     ∃ gt p s', InferenceGate.Step G.timing s.slot 0 gs gt 0 ∧ (gt.action id).status = 3 ∧
       s.slot + G.timing.review ≤ (gt.action id).unlockAt ∧
       apply cfg be s (.exec ⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩) = some s' ∧
@@ -253,9 +253,13 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
   refine ⟨gt, p, { s with accounts := put k (.vk v') s.accounts, done := tx :: s.done }, st, h3, hu, ?_, ?_⟩
   · have hf : s.done.contains tx = false := by simpa using fresh
     have hport : (VkAccount.after v (⟨k, G.commit gt, [], p⟩ : Leg P)) = { v with commitment := G.commit gt, nonce := v.nonce + 1 } := rfl
+    have does : Exec.does cfg (⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩ : Exec P) = true := by
+      simp only [Exec.does, Exec.touches, names, List.map_nil, List.map_cons, List.nil_append, List.isEmpty_cons, Bool.not_false,
+        Bool.true_and, List.all_eq_true, List.contains_iff_mem, List.mem_singleton]
+      exact mine
     show exec cfg be s _ = _
-    unfold exec
-    simp only [hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAll, leg, g,
+    unfold exec clear
+    simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAll, leg, g,
       VkAccount.states, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
     rfl
   · rw [get_put, ite_eq_left rfl]
@@ -382,7 +386,7 @@ private def start : L2State where
   bondPool := 0
   slot := 5
 
-private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400⟩
+private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, fun _ => some [gateKey, thief], fun k _ _ => k⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
 private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩

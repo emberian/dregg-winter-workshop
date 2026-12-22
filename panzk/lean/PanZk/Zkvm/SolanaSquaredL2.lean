@@ -3,6 +3,7 @@ import PanZk.Zkvm.FixedPointSemVmSpec
 import PanZk.Bushel.Spec
 import PanZk.ZkLean.VkRefinement
 import Dsig.Tactics.KernelDecide
+import Dsig.Tooth
 
 /-!
 # SolanaSquared: one ledger of Solana accounts and accounts with their own verifier keys
@@ -32,6 +33,9 @@ carries every way to act, cleared together:
   ledger is a mint, so holdings are backed by the vault one for one. A mint of the ledger's own counts its supply as a
   debt, so its asset's holdings grow by what its program issues.
 * `vkAccount_needs_its_key`: a `VkAccount` changes only by a proof under its own key, an upgrade, or a deposit to it.
+* `no_foreign_tx_squatting`: a transaction is done only by an action in which every account it names takes part, by accepted
+  evidence about that transaction or by a proof under its own key that names it; a change of key is done under a digest of
+  what it does.
 * `solanaSquared_upgrade_preserves_floor`: an account with a floor keeps it, and every update it ever takes is one the
   floor allows, across upgrades, given that an accepted floor proof is true (`FloorSound`). `floorHolds_of_admits` is
   that fact for a floor that is a canonical program and a key whose circuit is admitted for it (`VkAdmits`).
@@ -95,7 +99,7 @@ theorem balanced_net {x : Balances} (h : balanced x = true) (a : Asset) : net x 
       | cons e y ih =>
         obtain ⟨b, n⟩ := e
         intro hy
-        rw [net, ih fun e he => hy e (List.mem_cons_of_mem _ he), if_neg (hy (b, n) List.mem_cons_self)]; rfl
+        rw [net, ih fun e he => hy e (List.mem_cons_of_mem _ he), ite_eq_right (hy (b, n) List.mem_cons_self)]; rfl
     exact this x fun e he q => m ⟨e, he, q⟩
 
 /-- Add `n` of `a`. -/
@@ -178,7 +182,7 @@ theorem get_put (k : Key) (v : Account) (j : Key) : ∀ l, get j (put k v l) = i
     · rename_i h
       simp only [get, get_put k v j l]
       split
-      · rename_i e; subst e; rw [if_neg (Ne.symm h)]
+      · rename_i e; subst e; rw [ite_eq_right (Ne.symm h)]
       · rfl
 
 theorem held_put (k : Key) (v : Account) (a : Asset) : ∀ l,
@@ -192,7 +196,7 @@ theorem held_put (k : Key) (v : Account) (a : Asset) : ∀ l,
     · rename_i h; subst h
       rw [cons, cons]; simp only [get, ite_true, heldBy, Option.map_some, Option.getD_some]; omega
     · rename_i h
-      rw [cons, cons, held_put k v a l]; simp only [get, if_neg h]; omega
+      rw [cons, cons, held_put k v a l]; simp only [get, ite_eq_right h]; omega
 
 structure L2State where
   accounts : Ledger
@@ -232,6 +236,11 @@ structure Config where
   deposits : List Deposit
   /-- The digest of an account of the System program without data. -/
   empty : Digest
+  /-- The accounts of the ledger that the transaction with a digest names, programs aside, as the receiver reads them off
+  its message. None when it was given no such message. -/
+  names : Digest → Option (List Key)
+  /-- The digest a change of key is done under: of the account, its nonce and the next key. -/
+  handoverTx : Key → Nat → Digest → Digest
 
 variable {P : Type}
 
@@ -285,8 +294,9 @@ inductive Action (P : Type) where
   | register (vk : Digest)
   /-- A new `VkAccount`, empty. With a floor, a proof that its key refines it. -/
   | create (key : Key) (vk : Digest) (floor : Option Digest) (commitment : Digest) (admission : P)
-  /-- A new key for an account: authorized by a leg under the present one, and admitted by the floor. -/
-  | upgrade (tx : Digest) (key : Key) (vk : Digest) (auth : P) (admission : P)
+  /-- A new key for an account: authorized under the present one, and admitted by the floor. It names no transaction: it is
+  done under a digest of what it does. -/
+  | upgrade (key : Key) (vk : Digest) (auth : P) (admission : P)
   /-- The next deposit of L1's queue. -/
   | deposit
   | tick
@@ -373,7 +383,20 @@ def evidenceOk (be : Backend P) (st : SvmStatement) : Evidence P → Bool
 def flow (e : Exec P) (written : Balances) : Balances :=
   written ++ e.legs.flatMap (fun g => ofDeltas g.deltas) ++ amounts e.exits ++ [(native, (e.fee : Int))]
 
-def exec (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2State :=
+/-- The accounts an action changes. -/
+def Exec.touches (e : Exec P) : List Key := e.writes.map (·.1) ++ e.legs.map (·.key)
+
+/-- **Whose transaction it is**: an action does the transaction of its digest only when it touches an account, and every
+account the transaction names is one it writes or has a leg of. Otherwise anyone could use up the digest of a transaction
+whose accounts they leave as they were. -/
+def Exec.does (cfg : Config) (e : Exec P) : Bool :=
+  !e.touches.isEmpty &&
+    match cfg.names e.tx with
+    | none => false
+    | some ks => ks.all fun k => e.touches.contains k
+
+/-- An action cleared, whoever's transaction it is. -/
+def clear (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2State :=
   if s.done.contains e.tx then none
   else if !(e.writes.isEmpty || evidenceOk be (statementOf s e) e.evidence) then none
   else match writeAll cfg s.accounts e.writes with
@@ -386,6 +409,9 @@ def exec (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2S
         if balanced (flow e written) && solvent vault then
           some { s with accounts := l', vault, fees := s.fees + e.fee, done := e.tx :: s.done }
         else none
+
+def exec (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2State :=
+  if e.does cfg then clear cfg be s e else none
 
 /-- Add a deposit to an account that can hold its asset. -/
 def creditTo (a : Asset) (n : Nat) : Account → Option Account
@@ -407,6 +433,12 @@ def admits (be : Backend P) (floor : Option Digest) (vk : Digest) (p : P) : Bool
   | none => true
   | some f => be.floor f vk p
 
+/-- A new key for the account at `k`, done under `tx`. -/
+def rekey (be : Backend P) (s : L2State) (tx : Digest) (k : Key) (v : VkAccount) (vk : Digest) (auth p : P) : Option L2State :=
+  if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k v.nonce vk auth && admits be v.floor vk p then
+    some { s with accounts := put k (.vk { v with vk, nonce := v.nonce + 1 }) s.accounts, done := tx :: s.done }
+  else none
+
 /-- **The kernel.** -/
 def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2State
   | .exec e => exec cfg be s e
@@ -415,12 +447,9 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
     if (get k s.accounts).isNone && s.registry.contains vk && admits be floor vk p then
       some { s with accounts := put k (.vk ⟨vk, floor, c, [], 0⟩) s.accounts }
     else none
-  | .upgrade tx k vk auth p =>
+  | .upgrade k vk auth p =>
     match get k s.accounts with
-    | some (.vk v) =>
-      if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k v.nonce vk auth && admits be v.floor vk p then
-        some { s with accounts := put k (.vk { v with vk, nonce := v.nonce + 1 }) s.accounts, done := tx :: s.done }
-      else none
+    | some (.vk v) => rekey be s (cfg.handoverTx k v.nonce vk) k v vk auth p
     | _ => none
   | .deposit =>
     match cfg.deposits[s.inbox]? with
@@ -503,13 +532,13 @@ theorem legAll_held {be : Backend P} {tx : Digest} {slot : Nat} (a : Asset) : �
       rw [legAll_held a gs h, leg_held e a, List.flatMap_cons, net_append]; omega
 
 /-- What an executed action was and did. -/
-theorem exec_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s') :
+theorem clear_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : clear cfg be s e = some s') :
     s.done.contains e.tx = false ∧ (e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true) ∧
     ∃ l written l', writeAll cfg s.accounts e.writes = some (l, written) ∧ legAll be e.tx s.slot l e.legs = some l' ∧
       balanced (flow e written) = true ∧ solvent (adjust s.vault (neg (amounts e.exits))) = true ∧
       s' = { s with accounts := l', vault := adjust s.vault (neg (amounts e.exits)), fees := s.fees + e.fee,
                     done := e.tx :: s.done } := by
-  unfold exec at h
+  unfold clear at h
   split at h
   · cases h
   rename_i fresh
@@ -529,6 +558,25 @@ theorem exec_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} 
     refine ⟨by simpa using fresh, ?_, l, written, l', ew, el, c.1, c.2, (Option.some.inj h).symm⟩
     simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.or_eq_true, List.isEmpty_iff] at ev
     exact ev
+  · cases h
+
+theorem exec_clears {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s') :
+    e.does cfg = true ∧ clear cfg be s e = some s' := by
+  unfold exec at h
+  split at h
+  · exact ⟨by assumption, h⟩
+  · cases h
+
+/-- What an upgrade that is accepted did. -/
+theorem rekey_some {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {vk : Digest} {auth p : P}
+    (h : rekey be s tx k v vk auth p = some s') : s.done.contains tx = false ∧ vk ∈ s.registry ∧
+      be.handover v.vk tx k v.nonce vk auth = true ∧ admits be v.floor vk p = true ∧
+      s' = { s with accounts := put k (.vk { v with vk, nonce := v.nonce + 1 }) s.accounts, done := tx :: s.done } := by
+  unfold rekey at h
+  split at h
+  · rename_i c
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at c
+    exact ⟨c.1.1.1, List.contains_iff_mem.1 c.1.1.2, c.1.2, c.2, (Option.some.inj h).symm⟩
   · cases h
 
 theorem creditTo_holds {a : Asset} {n : Nat} {v v' : Account} (h : creditTo a n v = some v') (c : Asset) :
@@ -604,7 +652,7 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     (h : apply cfg be s act = some s') (a : Asset) : supply s' a - supply s a = net s'.vault a - net s.vault a := by
   cases act with
   | exec e =>
-    obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := exec_some h
+    obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := clear_some (exec_clears h).2
     have b := balanced_net bal a
     have w := writeAll_held a _ ew
     have g := legAll_held a _ el
@@ -620,14 +668,12 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
       simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at cond
       simp only [supply, held_put, cond.1.1, heldBy, Option.map_none, Option.getD_none, Account.holds, net]; omega
     · cases h
-  | upgrade tx k vk auth p =>
+  | upgrade k vk auth p =>
     simp only [apply] at h
     split at h
     · rename_i v e
-      split at h
-      · obtain rfl := (Option.some.inj h).symm
-        simp only [supply, held_put, e, heldBy, Option.map_some, Option.getD_some, Account.holds]; omega
-      · cases h
+      obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+      simp only [supply, held_put, e, heldBy, Option.map_some, Option.getD_some, Account.holds]; omega
     · cases h
   | deposit =>
     simp only [apply] at h
@@ -732,7 +778,7 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
     (h : apply cfg be s act = some s') (u : Unissued cfg s.accounts) : Unissued cfg s'.accounts := by
   cases act with
   | exec e =>
-    obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := exec_some h
+    obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
     exact legAll_unissued _ el (writeAll_unissued _ ew u)
   | register vk => obtain rfl := (Option.some.inj h).symm; exact u
   | create k vk floor c p =>
@@ -741,13 +787,11 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
     · obtain rfl := (Option.some.inj h).symm
       exact u.put _ fun _ _ _ _ hv => by cases hv
     · cases h
-  | upgrade tx k vk auth p =>
+  | upgrade k vk auth p =>
     simp only [apply] at h
     split at h
-    · split at h
-      · obtain rfl := (Option.some.inj h).symm
-        exact u.put _ fun _ _ _ _ hv => by cases hv
-      · cases h
+    · obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+      exact u.put _ fun _ _ _ _ hv => by cases hv
     · cases h
   | deposit =>
     simp only [apply] at h
@@ -809,7 +853,7 @@ theorem supply_circulating {cfg : Config} {s : L2State} (u : Unissued cfg s.acco
     | mint n b m d =>
       have := u e List.mem_cons_self n b m d h
       have ne : b ≠ a := fun q => by rw [q, br] at this; cases this
-      simp only [Account.holds, net, if_neg ne]; omega
+      simp only [Account.holds, net, ite_eq_right ne]; omega
     | svm _ _ _ => rfl
     | vk _ => rfl
 
@@ -870,15 +914,15 @@ theorem legAll_vk {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (g
       by_cases q : x.key = k
       · subst q
         obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
-        obtain ⟨w, gw, up⟩ := legAll_vk gs h (by rw [get_put, if_pos rfl])
+        obtain ⟨w, gw, up⟩ := legAll_vk gs h (by rw [get_put, ite_eq_left rfl])
         exact ⟨w, gw, .leg x rfl ok up⟩
-      · exact legAll_vk gs h (by rw [get_put, if_neg q]; exact g)
+      · exact legAll_vk gs h (by rw [get_put, ite_eq_right q]; exact g)
 
 /-- The upgrade that was accepted for an account. -/
-structure Upgraded (be : Backend P) (s : L2State) (k : Key) (v w : VkAccount) (tx vk : Digest) (auth p : P) : Prop where
-  fresh : s.done.contains tx = false
+structure Upgraded (cfg : Config) (be : Backend P) (s : L2State) (k : Key) (v w : VkAccount) (vk : Digest) (auth p : P) : Prop where
+  fresh : s.done.contains (cfg.handoverTx k v.nonce vk) = false
   registered : vk ∈ s.registry
-  handover : be.handover v.vk tx k v.nonce vk auth = true
+  handover : be.handover v.vk (cfg.handoverTx k v.nonce vk) k v.nonce vk auth = true
   admitted : admits be v.floor vk p = true
   after : w = { v with vk, nonce := v.nonce + 1 }
 
@@ -889,11 +933,11 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     (h : apply cfg be s act = some s') {k : Key} {v : VkAccount} (g : get k s.accounts = some (.vk v)) :
     ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = v.floor ∧
       (w = v ∨ (∃ e, act = .exec e ∧ Updated be e.tx s.slot k v w) ∨
-        (∃ tx vk auth p, act = .upgrade tx k vk auth p ∧ Upgraded be s k v w tx vk auth p) ∨
+        (∃ vk auth p, act = .upgrade k vk auth p ∧ Upgraded cfg be s k v w vk auth p) ∨
         ∃ d, cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ w = { v with port := bump d.asset d.amount v.port }) := by
   cases act with
   | exec e =>
-    obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := exec_some h
+    obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
     obtain ⟨w, gw, up⟩ := legAll_vk _ el (writeAll_vk _ ew g)
     exact ⟨w, gw, up.floor_eq, .inr (.inl ⟨e, rfl, up⟩)⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact ⟨v, g, rfl, .inl rfl⟩
@@ -904,23 +948,19 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
       simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at cond
       obtain rfl := (Option.some.inj h).symm
       have ne : j ≠ k := fun q => by rw [q, g] at cond; cases cond.1.1
-      exact ⟨v, by rw [get_put, if_neg ne]; exact g, rfl, .inl rfl⟩
+      exact ⟨v, by rw [get_put, ite_eq_right ne]; exact g, rfl, .inl rfl⟩
     · cases h
-  | upgrade tx j vk auth p =>
+  | upgrade j vk auth p =>
     simp only [apply] at h
     split at h
     · rename_i u gu
-      split at h
-      · rename_i cond
-        simp only [Bool.and_eq_true, Bool.not_eq_true'] at cond
-        obtain rfl := (Option.some.inj h).symm
-        by_cases q : j = k
-        · subst q
-          obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
-          exact ⟨{ u with vk, nonce := u.nonce + 1 }, by rw [get_put, if_pos rfl], rfl, .inr (.inr (.inl ⟨tx, vk, auth, p, rfl,
-            ⟨cond.1.1.1, List.contains_iff_mem.1 cond.1.1.2, cond.1.2, cond.2, rfl⟩⟩))⟩
-        · exact ⟨v, by rw [get_put, if_neg q]; exact g, rfl, .inl rfl⟩
-      · cases h
+      obtain ⟨fresh, reg, hand, adm, rfl⟩ := rekey_some h
+      by_cases q : j = k
+      · subst q
+        obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+        exact ⟨{ u with vk, nonce := u.nonce + 1 }, by rw [get_put, ite_eq_left rfl], rfl, .inr (.inr (.inl ⟨vk, auth, p, rfl,
+          ⟨fresh, reg, hand, adm, rfl⟩⟩))⟩
+      · exact ⟨v, by rw [get_put, ite_eq_right q]; exact g, rfl, .inl rfl⟩
     · cases h
   | deposit =>
     simp only [apply] at h
@@ -937,15 +977,227 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     · subst q
       rw [g] at eu
       obtain rfl := (Option.some.inj eu).symm
-      exact ⟨{ v with port := bump d.asset d.amount v.port }, by rw [get_put, if_pos rfl], rfl, .inr (.inr (.inr ⟨d, ed, rfl, rfl⟩))⟩
-    · exact ⟨v, by rw [get_put, if_neg q]; exact g, rfl, .inl rfl⟩
+      exact ⟨{ v with port := bump d.asset d.amount v.port }, by rw [get_put, ite_eq_left rfl], rfl, .inr (.inr (.inr ⟨d, ed, rfl, rfl⟩))⟩
+    · exact ⟨v, by rw [get_put, ite_eq_right q]; exact g, rfl, .inl rfl⟩
   | tick => obtain rfl := (Option.some.inj h).symm; exact ⟨v, g, rfl, .inl rfl⟩
 
 /-- A transaction done is not done again. -/
 theorem no_replay {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} (h : e.tx ∈ s.done) :
     apply cfg be s (.exec e) = none := by
   show exec cfg be s e = none
-  unfold exec; rw [if_pos (List.contains_iff_mem.2 h)]
+  unfold exec clear; rw [ite_eq_left (List.contains_iff_mem.2 h)]; exact ite_self _
+
+/-! ## A transaction is done by its own accounts -/
+
+theorem writeAll_isVk {cfg : Config} {k : Key} : ∀ (ws : List (Key × Account)) {l l' : Ledger} {x : Balances},
+    writeAll cfg l ws = some (l', x) → ∀ v, get k l' = some (.vk v) → get k l = some (.vk v)
+  | [], l, l', x, h, v, g => by simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ g
+  | (j, u) :: ws, l, l', x, h, v, g => by
+    simp only [writeAll] at h
+    split at h
+    · cases h
+    · rename_i l₁ y e
+      split at h
+      · cases h
+      · rename_i l₂ z e₂
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        have g₁ := writeAll_isVk ws e₂ v g
+        rw [(write_held e native).2, get_put] at g₁
+        split at g₁
+        · obtain rfl := (Option.some.inj g₁)
+          unfold write at e
+          simp [writable] at e
+        · exact g₁
+
+/-- Every leg of an accepted list was proved under the key its account had before the list. -/
+theorem legAll_each {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAll be tx slot l gs = some l' → ∀ g ∈ gs, ∃ v u : VkAccount, get g.key l = some (.vk v) ∧ u.vk = v.vk ∧
+      be.leg v.vk (u.states tx slot g) g.proof = true
+  | [], _, _, _, _, m => by cases m
+  | x :: gs, l, l', h, g, m => by
+    simp only [legAll] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨u, gu, ok, _, rfl⟩ := leg_some e
+    rcases List.mem_cons.1 m with rfl | m
+    · exact ⟨u, u, gu, rfl, ok⟩
+    · obtain ⟨v, w, gv, same, acc⟩ := legAll_each gs h g m
+      rw [get_put] at gv
+      split at gv
+      · rename_i q
+        obtain rfl := Account.vk.inj (Option.some.inj gv)
+        exact ⟨u, w, q ▸ gu, same, acc⟩
+      · exact ⟨v, w, gv, same, acc⟩
+
+/-- What did the transaction `tx`, for one account `k` it names: accepted evidence of a statement about `tx` that writes
+`k`, or a leg proved under `k`'s own key of a statement that names `tx`. -/
+def Consents (be : Backend P) (s : L2State) (tx : Digest) (e : Exec P) (k : Key) : Prop :=
+  (k ∈ e.writes.map (·.1) ∧ (statementOf s e).tx = tx ∧ evidenceOk be (statementOf s e) e.evidence = true) ∨
+    ∃ (v u : VkAccount) (g : Leg P), get k s.accounts = some (.vk v) ∧ u.vk = v.vk ∧ g ∈ e.legs ∧ g.key = k ∧
+      be.leg v.vk (u.states tx s.slot g) g.proof = true
+
+/-- **Nobody uses up another's transaction.** If an action does a transaction `tx` that was not done, it is an execution of
+`tx` in which every account `tx` names takes part (`Consents`): by evidence accepted for a statement about `tx`, or by a
+proof under its own key that names `tx`. Or it is a change of key, whose digest is of the account, its nonce and the next
+key, and which the account's present key agreed to.
+
+What accepted evidence says of `tx` is the backend's: the receiver of a Solana transaction checks its signatures. -/
+theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} {tx : Digest}
+    (h : apply cfg be s act = some s') (now : tx ∈ s'.done) (before : tx ∉ s.done) :
+    (∃ e ks, act = .exec e ∧ e.tx = tx ∧ e.touches ≠ [] ∧ cfg.names tx = some ks ∧ ∀ k ∈ ks, Consents be s tx e k) ∨
+      ∃ k v vk auth p, act = .upgrade k vk auth p ∧ get k s.accounts = some (.vk v) ∧ tx = cfg.handoverTx k v.nonce vk ∧
+        be.handover v.vk tx k v.nonce vk auth = true := by
+  cases act with
+  | exec e =>
+    obtain ⟨does, h⟩ := exec_clears h
+    obtain ⟨_, ev, l, written, l', ew, el, _, _, rfl⟩ := clear_some h
+    obtain rfl : tx = e.tx := (List.mem_cons.1 now).resolve_right before
+    unfold Exec.does at does
+    rw [Bool.and_eq_true] at does
+    obtain ⟨some_, all⟩ := does
+    split at all
+    · cases all
+    rename_i ks names
+    refine .inl ⟨e, ks, rfl, rfl, (fun z => by rw [z] at some_; cases some_), names, fun k m => ?_⟩
+    have t := List.contains_iff_mem.1 (List.all_eq_true.1 all k m)
+    rcases List.mem_append.1 t with t | t
+    · refine .inl ⟨t, rfl, ev.resolve_left fun z => ?_⟩
+      rw [z] at t; cases t
+    · obtain ⟨g, hg, rfl⟩ := List.mem_map.1 t
+      obtain ⟨v, u, gv, same, acc⟩ := legAll_each _ el g hg
+      exact .inr ⟨v, u, g, writeAll_isVk _ ew v gv, same, hg, rfl, acc⟩
+  | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd now before
+  | create k vk floor c p =>
+    simp only [apply] at h
+    split at h
+    · obtain rfl := (Option.some.inj h).symm; exact absurd now before
+    · cases h
+  | upgrade k vk auth p =>
+    simp only [apply] at h
+    split at h
+    · rename_i v gv
+      obtain ⟨_, _, hand, _, rfl⟩ := rekey_some h
+      obtain rfl := (List.mem_cons.1 now).resolve_right before
+      exact .inr ⟨k, v, vk, auth, p, rfl, gv, rfl, hand⟩
+    · cases h
+  | deposit =>
+    simp only [apply] at h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    obtain rfl := (Option.some.inj h).symm; exact absurd now before
+  | tick => obtain rfl := (Option.some.inj h).symm; exact absurd now before
+
+/-! ## What the kernel accepts -/
+
+/-- The ledger after writes. -/
+def putAll (l : Ledger) (ws : List (Key × Account)) : Ledger := ws.foldl (fun l w => put w.1 w.2 l) l
+
+theorem get_putAll_other {k : Key} : ∀ (ws : List (Key × Account)) (l : Ledger), k ∉ ws.map (·.1) → get k (putAll l ws) = get k l
+  | [], _, _ => rfl
+  | w :: ws, l, h => by
+    simp only [List.map_cons, List.mem_cons, not_or] at h
+    show get k (putAll (put w.1 w.2 l) ws) = _
+    rw [get_putAll_other ws _ h.2, get_put, ite_eq_right (Ne.symm h.1)]
+
+theorem get_putAll {k : Key} {v : Account} : ∀ (ws : List (Key × Account)) (l : Ledger), (ws.map (·.1)).Nodup → (k, v) ∈ ws →
+    get k (putAll l ws) = some v
+  | w :: ws, l, d, m => by
+    simp only [List.map_cons, List.nodup_cons] at d
+    show get k (putAll (put w.1 w.2 l) ws) = _
+    rcases List.mem_cons.1 m with rfl | m
+    · rw [get_putAll_other ws _ d.1, get_put, ite_eq_left rfl]
+    · exact get_putAll ws _ d.2 m
+
+/-- What writes add to a ledger, each account against what it held in `l`. -/
+def wrote (l : Ledger) (ws : List (Key × Account)) : Balances := ws.flatMap fun w => w.2.holds ++ neg (heldBy (get w.1 l))
+
+/-- Writes of accounts all distinct, none of them a key's. -/
+theorem writeAll_eq {cfg : Config} : ∀ (ws : List (Key × Account)) (l : Ledger), (ws.map (·.1)).Nodup →
+    (∀ w ∈ ws, writable cfg w.1 w.2 = true ∧ isVk (get w.1 l) = false) → writeAll cfg l ws = some (putAll l ws, wrote l ws)
+  | [], _, _, _ => rfl
+  | (k, v) :: ws, l, d, ok => by
+    simp only [List.map_cons, List.nodup_cons] at d
+    have away : ∀ w ∈ ws, get w.1 (put k v l) = get w.1 l := fun w m => by
+      rw [get_put, ite_eq_right fun e : k = w.1 => d.1 (e ▸ List.mem_map_of_mem (f := (·.1)) m)]
+    have h := ok (k, v) List.mem_cons_self
+    have e : write cfg l k v = some (put k v l, v.holds ++ neg (heldBy (get k l))) := by
+      unfold write; simp only [h.1, h.2, Bool.not_false, Bool.and_self, ite_true]
+    have rest := writeAll_eq ws (put k v l) d.2 fun w m => ⟨(ok w (List.mem_cons_of_mem _ m)).1, by
+      rw [away w m]; exact (ok w (List.mem_cons_of_mem _ m)).2⟩
+    have same : wrote (put k v l) ws = wrote l ws := by
+      unfold wrote
+      rw [List.flatMap_def, List.flatMap_def]
+      exact congrArg List.flatten (List.map_congr_left fun w m => by rw [away w m])
+    simp only [writeAll, e, rest, same]
+    rfl
+
+/-- Legs leave every account that is not a key's. -/
+theorem legAll_other {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAll be tx slot l gs = some l' → k ∉ gs.map (·.key) → get k l' = get k l
+  | [], l, l', h, _ => by simp only [legAll, Option.some.injEq] at h; rw [h]
+  | g :: gs, l, l', h, m => by
+    simp only [List.map_cons, List.mem_cons, not_or] at m
+    simp only [legAll] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨v, _, _, _, rfl⟩ := leg_some e
+    rw [legAll_other gs h m.2, get_put, ite_eq_right (Ne.symm m.1)]
+
+/-- What an accepted list of legs moves into the account at `k`. -/
+def legFlow (k : Key) (gs : List (Leg P)) : Balances := (gs.filter fun g => g.key == k).flatMap fun g => ofDeltas g.deltas
+
+/-- An account's balances after its legs are those before and what its legs moved. -/
+theorem legAll_port {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v w : VkAccount},
+    legAll be tx slot l gs = some l' → get k l = some (.vk v) → get k l' = some (.vk w) →
+      ∀ a, net w.port a = net v.port a + net (legFlow k gs) a
+  | [], l, l', v, w, h, g, g', a => by
+    simp only [legAll, Option.some.injEq] at h
+    subst h
+    obtain rfl := Account.vk.inj (Option.some.inj (g.symm.trans g'))
+    simp [legFlow, net]
+  | x :: gs, l, l', v, w, h, g, g', a => by
+    simp only [legAll] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨u, gu, _, _, rfl⟩ := leg_some e
+    by_cases q : x.key = k
+    · subst q
+      obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+      rw [legAll_port gs h (by rw [get_put, ite_eq_left rfl]) g' a]
+      simp only [legFlow, List.filter_cons, beq_self_eq_true, ite_true, List.flatMap_cons, net_append, VkAccount.after, net_adjust]
+      omega
+    · rw [legAll_port gs h (by rw [get_put, ite_eq_right q]; exact g) g' a]
+      simp only [legFlow, List.filter_cons, beq_iff_eq, ite_eq_right q]
+
+/-- **When the kernel accepts an execution, and what it leaves**: the transaction is new and its accounts take part; the
+evidence is accepted; the writes are of distinct accounts, none a key's; the legs are accepted on the ledger after them;
+nothing is made or lost, every account counted against what the ledger held; the vault can pay. -/
+theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} {l : Ledger} (does : e.does cfg = true)
+    (fresh : s.done.contains e.tx = false) (evidence : e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true)
+    (distinct : (e.writes.map (·.1)).Nodup)
+    (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
+    (legs : legAll be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
+    (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
+    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) :
+    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
+                                             fees := s.fees + e.fee, done := e.tx :: s.done } := by
+  have ev : (!(e.writes.isEmpty || evidenceOk be (statementOf s e) e.evidence)) = false := by
+    rcases evidence with h | h
+    · rw [h]; rfl
+    · rw [h, Bool.or_true]; rfl
+  have b : balanced (flow e (wrote s.accounts e.writes)) = true :=
+    List.all_eq_true.2 fun x _ => beq_iff_eq.2 (even x.1)
+  show exec cfg be s e = _
+  unfold exec clear
+  simp only [does, fresh, ev, writeAll_eq _ _ distinct ok, legs, b, backed, Bool.and_self, ite_true, Bool.false_eq_true, ite_false]
 
 /-! ## Floors -/
 
@@ -974,27 +1226,6 @@ theorem admits_floor {be : Backend P} {allows : Floors} (sound : FloorSound be a
     (h : admits be o vk p = true) {f : Digest} (e : o = some f) : FloorHolds be allows f vk := by
   subst e; exact sound f vk p h
 
-theorem writeAll_isVk {cfg : Config} {k : Key} : ∀ (ws : List (Key × Account)) {l l' : Ledger} {x : Balances},
-    writeAll cfg l ws = some (l', x) → ∀ v, get k l' = some (.vk v) → get k l = some (.vk v)
-  | [], l, l', x, h, v, g => by simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ g
-  | (j, u) :: ws, l, l', x, h, v, g => by
-    simp only [writeAll] at h
-    split at h
-    · cases h
-    · rename_i l₁ y e
-      split at h
-      · cases h
-      · rename_i l₂ z e₂
-        simp only [Option.some.injEq, Prod.mk.injEq] at h
-        obtain ⟨rfl, rfl⟩ := h
-        have g₁ := writeAll_isVk ws e₂ v g
-        rw [(write_held e native).2, get_put] at g₁
-        split at g₁
-        · obtain rfl := (Option.some.inj g₁)
-          unfold write at e
-          simp [writable] at e
-        · exact g₁
-
 theorem legAll_isVk {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger},
     legAll be tx slot l gs = some l' → ∀ w, get k l' = some (.vk w) → ∃ v, get k l = some (.vk v)
   | [], l, l', h, w, g => by simp only [legAll, Option.some.injEq] at h; exact ⟨w, h ▸ g⟩
@@ -1021,7 +1252,7 @@ theorem apply_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound :
       obtain ⟨w', gw', floor, how⟩ := vkAccount_needs_its_key h gk
       obtain rfl := Account.vk.inj (Option.some.inj (gw'.symm.trans gw))
       have ev : v.floor = some f := floor ▸ ef
-      rcases how with rfl | ⟨e, rfl, up⟩ | ⟨tx, vk, auth, p, rfl, up⟩ | ⟨d, _, _, rfl⟩
+      rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, _, _, rfl⟩
       · exact fl k _ f gk ef
       · rw [up.vk_eq]; exact fl k v f gk ev
       · rw [up.after]; exact admits_floor sound up.admitted ev
@@ -1032,7 +1263,7 @@ theorem apply_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound :
     -- An account that was not there: the action created it, with its floor admitted.
     cases act with
     | exec e =>
-      obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := exec_some h
+      obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
       obtain ⟨v, gv⟩ := legAll_isVk _ el w gw
       have := writeAll_isVk _ ew v gv
       rw [gk] at this; cases this
@@ -1049,17 +1280,15 @@ theorem apply_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound :
           exact admits_floor sound cond.2 ef
         · rw [gk] at gw; cases gw
       · cases h
-    | upgrade tx j vk auth p =>
+    | upgrade j vk auth p =>
       simp only [apply] at h
       split at h
       · rename_i u gu
-        split at h
-        · obtain rfl := (Option.some.inj h).symm
-          rw [get_put] at gw
-          split at gw
-          · rename_i q; rw [← q, gu] at gk; cases gk
-          · rw [gk] at gw; cases gw
-        · cases h
+        obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+        rw [get_put] at gw
+        split at gw
+        · rename_i q; rw [← q, gu] at gk; cases gk
+        · rw [gk] at gw; cases gw
       · cases h
     | deposit =>
       simp only [apply] at h
@@ -1088,7 +1317,7 @@ where
     intro gw
     cases act with
     | exec e =>
-      obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := exec_some h
+      obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
       obtain ⟨v, gv⟩ := legAll_isVk _ el w gw
       exact no v (writeAll_isVk _ ew v gv)
     | register vk => obtain rfl := (Option.some.inj h).symm; exact no w gw
@@ -1103,17 +1332,15 @@ where
         · rename_i q; rw [← q, cond.1.1] at there; cases there
         · exact no w gw
       · cases h
-    | upgrade tx j vk auth p =>
+    | upgrade j vk auth p =>
       simp only [apply] at h
       split at h
       · rename_i u gu
-        split at h
-        · obtain rfl := (Option.some.inj h).symm
-          rw [get_put] at gw
-          split at gw
-          · rename_i q; exact no u (q ▸ gu)
-          · exact no w gw
-        · cases h
+        obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+        rw [get_put] at gw
+        split at gw
+        · rename_i q; exact no u (q ▸ gu)
+        · exact no w gw
       · cases h
     | deposit =>
       simp only [apply] at h
@@ -1185,7 +1412,7 @@ theorem solanaSquared_upgrade_preserves_floor {cfg : Config} {be : Backend P} {a
       simp only [List.nil_append, List.cons.injEq] at q
       obtain ⟨rfl, rfl⟩ := q
       refine ⟨s, s₁, v, w, rfl, e, g, gw, ?_⟩
-      rcases how with rfl | ⟨x, _, up⟩ | ⟨tx, vk, auth, p, _, up⟩ | ⟨d, ed, to_, rfl⟩
+      rcases how with rfl | ⟨x, _, up⟩ | ⟨vk, auth, p, _, up⟩ | ⟨d, ed, to_, rfl⟩
       · exact .inr (.inl ⟨rfl, rfl⟩)
       · exact .inl ⟨_, _, up.allowed (fl k v f g ef)⟩
       · rw [up.after]; exact .inr (.inl ⟨rfl, rfl⟩)
@@ -1453,7 +1680,7 @@ def allows : Floors := fun f => if f = floor5 then programFloor spend5 input out
 theorem leg_sat {vk : Digest} {c : CircuitDesc} (hv : vk = keyUnrolled ∨ vk = keyFolded)
     (hc : ∀ i o, 5 + o = i → ∃ wit, CircuitSat c i o wit) (st : LegStatement) (p : Unit) (h : be.leg vk st p = true) :
     ∃ wit, CircuitSat c (input st) (output st) wit := by
-  simp only [be, if_pos hv, decide_eq_true_eq] at h
+  simp only [be, ite_eq_left hv, decide_eq_true_eq] at h
   exact hc _ _ h
 
 /-- The floor's verifier accepts only keys that refine it. -/
@@ -1461,7 +1688,7 @@ theorem floorSound : FloorSound be allows := by
   intro f vk p h
   simp only [be, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
   obtain ⟨rfl, h⟩ := h
-  have fl : allows floor5 = programFloor spend5 input output := by unfold allows; rw [if_pos rfl]
+  have fl : allows floor5 = programFloor spend5 input output := by unfold allows; rw [ite_eq_left rfl]
   have add5 : ∀ o, PanZk.ZkLean.VkRefinement.add 5 o = 5 + o := by
     intro o; induction o with
     | zero => rfl
@@ -1477,6 +1704,9 @@ def cfg : Config where
   assetOf _ := 0#64
   deposits := [⟨usd, 500, cell⟩]
   empty := 0#400
+  names tx := some (if tx = 1#400 then [payer, wallet] else if tx = 2#400 then [wallet, cell] else if tx = 3#400 then [cell, pool]
+    else if tx = 5#400 then [pool] else [])
+  handoverTx k n vk := 0x68#400 <<< 392 ||| k <<< 256 ||| BitVec.ofNat 400 n <<< 128 ||| vk
 
 def start : L2State where
   accounts := [(payer, .svm 1000 none 0#400), (wallet, .svm 50 (some (usd, 0)) 0#400),
@@ -1505,7 +1735,7 @@ def swap : Exec Unit :=
 def leave : Exec Unit := ⟨5#400, [], .builtin (), [⟨pool, 2#400, [⟨usd, -40#64⟩], ()⟩], [(usd, 40)], 0⟩
 
 def batch : List (Action Unit) :=
-  [.deposit, .exec transfer, .exec callsCell, .exec swap, .upgrade 4#400 cell keyFolded () (), .exec leave, .tick]
+  [.deposit, .exec transfer, .exec callsCell, .exec swap, .upgrade cell keyFolded () (), .exec leave, .tick]
 
 /-- Every kind of action in one batch, accepted; the cell has its new key, and the vault 460 of the 500 dollars. -/
 theorem batch_runs : ∃ s, applyAll cfg be start batch = some s ∧
@@ -1566,12 +1796,35 @@ theorem write_refused :
 
 /-- An upgrade to a key the floor does not admit, and to one nobody registered: refused. -/
 theorem upgrade_refused :
-    apply cfg be start (.upgrade 6#400 cell keyAny () ()) = none ∧
-      apply cfg be { start with registry := [keyUnrolled] } (.upgrade 6#400 cell keyFolded () ()) = none := by kernel_decide
+    apply cfg be start (.upgrade cell keyAny () ()) = none ∧
+      apply cfg be { start with registry := [keyUnrolled] } (.upgrade cell keyFolded () ()) = none := by kernel_decide
 
 /-- A transfer done twice, and a deposit taken twice: the second is refused. -/
 theorem double_spend_refused :
     applyAll cfg be start [.exec transfer, .exec transfer] = none ∧ applyAll cfg be start [.deposit, .deposit] = none := by
+  kernel_decide
+
+/-! Two ways to use up the digest of the payer's transfer before the payer sends it, and what refuses them. -/
+
+/-- An action that does nothing, and one leg of the pool, whose owner proves anything, that moves nothing: each under the
+transfer's digest. -/
+def idle : Exec Unit := ⟨1#400, [], .builtin (), [], [], 0⟩
+def idleLeg : Exec Unit := ⟨1#400, [], .builtin (), [⟨pool, 0#400, [], ()⟩], [], 0⟩
+
+/-- **Without the rule on whose transaction it is** (`clear`), both are accepted and the transfer is then refused as done.
+The kernel refuses both, and takes the transfer. That an action touches some account is not enough: the second does. -/
+#tooth tooth_idle_action_uses_up_a_transfer :
+    ((clear cfg be start idle).map fun s => (s.done, (apply cfg be s (.exec transfer)).isSome)) = some ([1#400], false) ∧
+      ((clear cfg be start idleLeg).map fun s => (s.done, (apply cfg be s (.exec transfer)).isSome)) = some ([1#400], false) ∧
+      apply cfg be start (.exec idle) = none ∧ apply cfg be start (.exec idleLeg) = none ∧
+      (apply cfg be start (.exec transfer)).isSome = true := by kernel_decide
+
+/-- **Under a digest of the submitter's choice** (`rekey`), an owner's change of key uses up the transfer's too. The kernel's
+own digest for it leaves the transfer to be done. -/
+#tooth tooth_chosen_upgrade_digest_uses_up_a_transfer :
+    ((rekey be start 1#400 cell ⟨keyUnrolled, some floor5, 100#400, [], 0⟩ keyFolded () ()).map fun s =>
+        (s.done, (apply cfg be s (.exec transfer)).isSome)) = some ([1#400], false) ∧
+      ((apply cfg be start (.upgrade cell keyFolded () ())).map fun s => (apply cfg be s (.exec transfer)).isSome) = some true := by
   kernel_decide
 
 /-- Lamports to an address with no account make one. -/
@@ -1593,11 +1846,13 @@ theorem court_runs :
 
 end Example
 
-#assert_std_axioms solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay apply_floored
+#assert_std_axioms solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
+  exec_accepts legAll_port apply_floored
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false
   proven_claim_unrefuted honest_bond_never_falls settle_conserves Example.floorSound Example.batch_runs Example.batch_backed
   Example.inflation_refused Example.debt_refused Example.written_inflation_refused Example.write_refused
   Example.upgrade_refused Example.double_spend_refused Example.court_runs native_deposit_taken
-  Example.deposit_makes_an_account
+  Example.deposit_makes_an_account Example.tooth_idle_action_uses_up_a_transfer
+  Example.tooth_chosen_upgrade_digest_uses_up_a_transfer
 
 end PanZk.Zkvm.SolanaSquared
