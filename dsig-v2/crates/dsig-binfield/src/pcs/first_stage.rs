@@ -449,26 +449,33 @@ impl<C: StageCoeffs<E> + ?Sized, E: ChallengeField> StageColumns<E> for HostColu
     }
 
     fn fold(&mut self, beta: E) {
-        for (d, &tv) in self.delta.iter_mut().zip(&self.tau) {
-            *d ^= beta * tv;
-        }
+        let tau = &self.tau;
+        par::for_each_chunk_mut(&mut self.delta, 1 << 12, |off, part| mul_add_slice(beta, &tau[off..off + part.len()], part));
     }
 
     fn finish(self, fk: &[E], psis: &[(E::Bits<E>, &StreamingEq<E>)], adds: &[(usize, E)], after: After<'_>) -> (RoundMessage<E>, Self::Tables) {
         let mut p = self.dots(fk, 0);
-        for (x, &d) in p.iter_mut().zip(&self.delta) {
-            *x ^= d;
-        }
+        let delta = &self.delta;
+        par::for_each_chunk_mut(&mut p, 1 << 14, |off, part| {
+            part.iter_mut().zip(&delta[off..]).for_each(|(x, &d)| *x ^= d);
+        });
         let h_len = p.len();
         dsig_field::traffic::stream(0, h_len * core::mem::size_of::<E>());
         let luts: Vec<(PhiLut<E>, &StreamingEq<E>)> = psis.iter().map(|(images, hi)| (PhiLut::new(images), *hi)).collect();
-        let mut w = par::fill_vec(h_len, E::ZERO, 1 << 10, |off, part| {
-            let mut u = vec![E::ZERO; part.len()];
-            for (psi, hi) in &luts {
-                for (i, x) in u.iter_mut().enumerate() {
-                    *x = hi.eval_at(off + i);
+        // The block weights of a claim are its low table times one scale per run of that length. A
+        // claim on one segment of the table has coordinates that are zero, and with them most of
+        // its scales: those runs take nothing from it.
+        let run = psis.first().map_or(1, |(_, hi)| hi.lo_len());
+        let mut w = par::fill_vec_aligned(h_len, E::ZERO, run, (1usize << 10).div_ceil(run), |off, part| {
+            let mut u = vec![E::ZERO; run];
+            for (r, out) in part.chunks_mut(run).enumerate() {
+                for (psi, hi) in &luts {
+                    let scale = hi.block_scale(off / run + r);
+                    if scale != E::ZERO {
+                        scale_slice(scale, hi.lo_table(), &mut u);
+                        psi.apply_xor_slice(&u, out);
+                    }
                 }
-                psi.apply_xor_slice(&u, part);
             }
         });
         for &(h, v) in adds {

@@ -170,29 +170,45 @@ pub fn pack_gfni_8x8(cols: [u8; 8]) -> u64 {
 #[cfg(target_arch = "x86_64")]
 fn build_gfni_word_mat<E: ChallengeField>(weights: &[E; 64], nonzero_bytes: u8) -> Box<GfniWordMat> {
     let mut mat = Box::new(GfniWordMat { mats: [[[0u64; 8]; 5]; 8], nonzero_bytes });
-    let mut mask = nonzero_bytes;
+    fill_gfni_word_mat(weights, &mut mat);
+    mat
+}
+
+/// The matrices of `mat.nonzero_bytes`; the others are left as they are (never read).
+#[cfg(target_arch = "x86_64")]
+fn fill_gfni_word_mat<E: ChallengeField>(weights: &[E; 64], mat: &mut GfniWordMat) {
+    let wide = crate::clmul::has_avx512_gfni_vbmi();
+    let mut mask = mat.nonzero_bytes;
     while mask != 0 {
         let p = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         for limb in 0..E::WORDS {
             let ws: [u64; 8] = core::array::from_fn(|b| weights[8 * p + b].words()[limb].0);
-            for o in 0..8 {
-                let sh = 8 * o;
-                let cols = [
-                    (ws[0] >> sh) as u8,
-                    (ws[1] >> sh) as u8,
-                    (ws[2] >> sh) as u8,
-                    (ws[3] >> sh) as u8,
-                    (ws[4] >> sh) as u8,
-                    (ws[5] >> sh) as u8,
-                    (ws[6] >> sh) as u8,
-                    (ws[7] >> sh) as u8,
-                ];
-                mat.mats[p][limb][o] = pack_gfni_8x8(cols);
-            }
+            mat.mats[p][limb] = if wide {
+                // SAFETY: the features are present.
+                unsafe { gfni_matrices(&ws) }
+            } else {
+                core::array::from_fn(|o| pack_gfni_8x8(ws.map(|w| (w >> (8 * o)) as u8)))
+            };
         }
     }
-    mat
+}
+
+/// [`pack_gfni_8x8`] of byte `o` of each of `ws`, for the eight `o`: the bytes gathered into
+/// qwords in reversed order ([`BLOCK_ROWS`]) are a matrix whose products with the unit bytes in
+/// reversed order are the columns wanted.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+unsafe fn gfni_matrices(ws: &[u64; 8]) -> [u64; 8] {
+    use core::arch::x86_64::*;
+    let mut out = [0u64; 8];
+    // SAFETY: the table is 64-byte aligned; `ws` and `out` are 64 bytes each.
+    unsafe {
+        let rows = _mm512_permutexvar_epi8(_mm512_load_si512(BLOCK_ROWS.0.as_ptr().cast()), _mm512_loadu_si512(ws.as_ptr().cast()));
+        let unit = _mm512_set1_epi64(0x0102_0408_1020_4080);
+        _mm512_storeu_si512(out.as_mut_ptr().cast(), _mm512_gf2p8affine_epi64_epi8::<0>(unit, rows));
+    }
+    out
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -727,6 +743,16 @@ impl<E: ChallengeField> WordBitMap<E> {
         Self { inner: WordBitMapInner::Table { tab, nonzero_bytes } }
     }
 
+    /// `self = Self::new(weights)`, in the memory of the map before where the variant has one form.
+    pub fn set(&mut self, weights: &[E; 64]) {
+        #[cfg(target_arch = "x86_64")]
+        if let WordBitMapInner::Gfni(mat) | WordBitMapInner::Avx2Gfni(mat) = &mut self.inner {
+            mat.nonzero_bytes = (0..8).filter(|p| weights[8 * p..8 * p + 8].iter().any(|&w| w != E::ZERO)).fold(0, |m, p| m | 1 << p);
+            return fill_gfni_word_mat(weights, mat);
+        }
+        *self = Self::new(weights);
+    }
+
     /// Construct the AVX2+GFNI variant explicitly (for parity tests on AVX-512 hosts).
     #[cfg(all(test, target_arch = "x86_64"))]
     fn new_avx2_gfni(weights: &[E; 64]) -> Option<Self> {
@@ -833,6 +859,173 @@ impl<E: ChallengeField> WordBitMap<E> {
             _ => (m0.eval8(words), m1.eval8(words), m2.eval8(words)),
         }
     }
+}
+
+/// Sums of bit columns under weights: running sums `sums[t] += map(planes[t])` for each group of 64
+/// rows added, plane `t` one bit of each of the group's rows (64 planes: their words transposed,
+/// [`transpose64`]) and `map` the rows' weights.
+///
+/// With AVX-512 and GFNI the sums stay in the byte order the matrix products leave them in and are
+/// put in order once, in [`Self::finish`], instead of once per group and eight sums.
+pub struct BitSums<E = BinExt> {
+    sums: Vec<E>,
+    /// The sums were handed out: the next addition starts from zero.
+    taken: bool,
+    #[cfg(target_arch = "x86_64")]
+    raw: Vec<RawSums>,
+}
+
+/// Eight sums, `[limb]`: byte `8 j + k` is byte `j` of word `limb` of sum `k`.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct RawSums([[u64; 8]; 5]);
+
+impl<E: ChallengeField> BitSums<E> {
+    /// `n` sums, a multiple of eight.
+    pub fn new(n: usize) -> Self {
+        assert!(n.is_multiple_of(8), "sums by eights");
+        Self {
+            sums: vec![E::ZERO; n],
+            taken: false,
+            #[cfg(target_arch = "x86_64")]
+            raw: vec![RawSums([[0; 8]; 5]); n / 8],
+        }
+    }
+
+    /// `sums[t] += map(planes[t])`.
+    #[inline]
+    pub fn add(&mut self, map: &WordBitMap<E>, planes: &[u64]) {
+        self.add_at(0, map, planes);
+    }
+
+    /// `sums[at + t] += map(planes[t])`, `at` and the number of planes multiples of eight.
+    #[inline]
+    pub fn add_at(&mut self, at: usize, map: &WordBitMap<E>, planes: &[u64]) {
+        let to = at..at + planes.len();
+        assert!(at.is_multiple_of(8) && planes.len().is_multiple_of(8) && to.end <= self.sums.len(), "planes by eights inside the sums");
+        #[cfg(target_arch = "x86_64")]
+        if let WordBitMapInner::Gfni(mat) = &map.inner {
+            // SAFETY: the `Gfni` variant is only constructed when `has_avx512_gfni_vbmi()` holds.
+            return unsafe { add_bit_sums_gfni(mat, planes, E::WORDS, &mut self.raw[to.start / 8..to.end / 8]) };
+        }
+        if core::mem::take(&mut self.taken) {
+            self.sums.fill(E::ZERO);
+        }
+        for (dst, words) in self.sums[to].as_chunks_mut::<8>().0.iter_mut().zip(planes.as_chunks::<8>().0) {
+            if words.iter().any(|&w| w != 0) {
+                for (d, v) in dst.iter_mut().zip(map.eval8(words)) {
+                    *d ^= v;
+                }
+            }
+        }
+    }
+
+    /// Add the sums of `other`, which has as many.
+    pub fn absorb(&mut self, other: &Self) {
+        assert_eq!(self.sums.len(), other.sums.len(), "as many sums");
+        if core::mem::take(&mut self.taken) {
+            self.sums.fill(E::ZERO);
+        }
+        if !other.taken {
+            self.sums.iter_mut().zip(&other.sums).for_each(|(x, &y)| *x ^= y);
+        }
+        #[cfg(target_arch = "x86_64")]
+        for (x, y) in self.raw.iter_mut().zip(&other.raw) {
+            x.0.as_flattened_mut().iter_mut().zip(y.0.as_flattened()).for_each(|(x, &y)| *x ^= y);
+        }
+    }
+
+    /// The sums, which start again from zero with the next [`Self::add`].
+    pub fn take(&mut self) -> &[E] {
+        #[cfg(target_arch = "x86_64")]
+        if crate::clmul::has_avx512_gfni_vbmi() {
+            for (dst, raw) in self.sums.as_chunks_mut::<8>().0.iter_mut().zip(&mut self.raw) {
+                for (limb, bytes) in raw.0.iter().enumerate().take(E::WORDS) {
+                    // SAFETY: the features are present.
+                    let words = unsafe { transpose_bytes(bytes) };
+                    for (d, w) in dst.iter_mut().zip(words) {
+                        d.words_mut()[limb].0 = w;
+                    }
+                }
+                *raw = RawSums([[0; 8]; 5]);
+            }
+        }
+        self.taken = true;
+        &self.sums
+    }
+}
+
+/// Byte `j` of word `k` of the result is byte `k` of word `j`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vbmi")]
+unsafe fn transpose_bytes(x: &[u64; 8]) -> [u64; 8] {
+    use core::arch::x86_64::*;
+    let mut out = [0u64; 8];
+    // SAFETY: the table is 64-byte aligned; `x` and `out` are 64 bytes each.
+    unsafe {
+        let tidx = _mm512_load_si512(TRANSPOSE_8X8_BYTES.0.as_ptr().cast());
+        _mm512_storeu_si512(out.as_mut_ptr().cast(), _mm512_permutexvar_epi8(tidx, _mm512_loadu_si512(x.as_ptr().cast())));
+    }
+    out
+}
+
+/// [`BitSums::add`] on the raw sums, `limbs` words an element.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vbmi,gfni")]
+unsafe fn add_bit_sums_gfni(mat: &GfniWordMat, planes: &[u64], limbs: usize, raw: &mut [RawSums]) {
+    use core::arch::x86_64::*;
+    // SAFETY: the tables and `raw` are 64-byte aligned, every load and store is one whole row.
+    unsafe {
+        let tidx = _mm512_load_si512(TRANSPOSE_8X8_BYTES.0.as_ptr().cast());
+        for (words, sums) in planes.as_chunks::<8>().0.iter().zip(raw) {
+            let wv = _mm512_loadu_si512(words.as_ptr().cast());
+            if _mm512_test_epi64_mask(wv, wv) == 0 {
+                continue;
+            }
+            // Qword `p`: byte `p` of each of the eight planes.
+            let bytes = _mm512_permutexvar_epi8(tidx, wv);
+            let mut acc: [__m512i; 5] = core::array::from_fn(|l| _mm512_load_si512(sums.0[l].as_ptr().cast()));
+            for p in 0..8usize {
+                if (mat.nonzero_bytes >> p) & 1 == 0 {
+                    continue;
+                }
+                let vp = _mm512_permutexvar_epi64(_mm512_set1_epi64(p as i64), bytes);
+                for (a, m) in acc.iter_mut().zip(&mat.mats[p]).take(limbs) {
+                    *a = _mm512_xor_si512(*a, _mm512_gf2p8affine_epi64_epi8::<0>(vp, _mm512_load_si512(m.as_ptr().cast())));
+                }
+            }
+            for (a, s) in acc.iter().zip(&mut sums.0) {
+                _mm512_store_si512(s.as_mut_ptr().cast(), *a);
+            }
+        }
+    }
+}
+
+/// `sums[t] = sum_k value(k) bit_t(word(k))` over `k < n`: the entries in groups of 64, a group's
+/// values as one [`WordBitMap`], its words transposed once. `values(at, out)` writes the values of
+/// the entries from `at` on.
+pub fn bit_column_sums<E: ChallengeField>(n: usize, values: impl Fn(usize, &mut [E]), word: impl Fn(usize) -> u64) -> [E; 64] {
+    let mut sums = BitSums::new(64);
+    let mut map: Option<WordBitMap<E>> = None;
+    let mut at = 0;
+    while at < n {
+        let len = (n - at).min(64);
+        let mut planes = [0u64; 64];
+        planes.iter_mut().take(len).enumerate().for_each(|(k, p)| *p = word(at + k));
+        if planes.iter().any(|&w| w != 0) {
+            let mut weights = [E::ZERO; 64];
+            values(at, &mut weights[..len]);
+            transpose64(&mut planes);
+            match &mut map {
+                Some(map) => map.set(&weights),
+                None => map = Some(WordBitMap::new(&weights)),
+            }
+            sums.add(map.as_ref().expect("a map"), &planes);
+        }
+        at += len;
+    }
+    sums.take().try_into().expect("64 sums")
 }
 
 /// Fold variable 0 of a `GF2_64` table into `E` at `r`.
@@ -1244,6 +1437,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The sums of bit columns against their definition, at both fields, for lengths that end
+    /// inside a group, words with zero halves and zero values.
+    #[test]
+    fn bit_column_sums_are_their_definition() {
+        fn check<E: ChallengeField>(rng: &mut SplitMix64) {
+            for n in [0usize, 1, 63, 64, 65, 300] {
+                for mask in [u64::MAX, 0xFFFF_FFFF, 0, 0xFF00_0000_0000_0001] {
+                    let words: Vec<u64> = (0..n).map(|_| rng.next_u64() & mask).collect();
+                    let values: Vec<E> = (0..n)
+                        .map(|k| if k % 7 == 3 { E::ZERO } else { E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>()) })
+                        .collect();
+                    let mut want = [E::ZERO; 64];
+                    for (&w, &v) in words.iter().zip(&values) {
+                        want.iter_mut().enumerate().filter(|(t, _)| w >> t & 1 == 1).for_each(|(_, x)| *x ^= v);
+                    }
+// In two halves, one added to the other, twice from the same sums.
+                    let (mut x, mut y) = (BitSums::new(72), BitSums::new(72));
+                    for _ in 0..2 {
+                        for (at, (ws, vs)) in words.chunks(64).zip(values.chunks(64)).enumerate() {
+                            let (mut planes, mut weights) = ([0u64; 64], [E::ZERO; 64]);
+                            planes[..ws.len()].copy_from_slice(ws);
+                            weights[..vs.len()].copy_from_slice(vs);
+                            transpose64(&mut planes);
+                            let into = if at % 2 == 0 { &mut x } else { &mut y };
+                            into.add_at(8, &WordBitMap::new(&weights), &planes);
+                        }
+                        x.absorb(&y);
+                        assert!(x.take()[8..] == want, "absorbed: n {n} mask {mask:x}");
+                        y.take();
+                    }
+                                        assert!(bit_column_sums(n, |at, out: &mut [E]| out.copy_from_slice(&values[at..at + out.len()]), |k| words[k]) == want, "n {n} mask {mask:x}");
+                }
+            }
+        }
+        let mut rng = SplitMix64::new(0xB175);
+        check::<BinExt>(&mut rng);
+        check::<crate::ext::BinExt192>(&mut rng);
     }
 
     #[test]
