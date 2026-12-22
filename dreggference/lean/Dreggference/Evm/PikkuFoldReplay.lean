@@ -20,11 +20,11 @@ namespace Dreggference.Evm.PikkuFoldSeam.Reference
 open Jaune Dreggference.Evm EvmDsl
 set_option autoImplicit false
 
-private abbrev Vec := Array Nat
-private def tab (n : Nat) (f : Nat → Nat) : Vec := ((List.range n).map f).toArray
-private def get (a : Vec) (i : Nat) := a[i]?.getD 0
-private def little (bs : Bytes) := Bytes.toNat bs.reverse
-private def hashLE (bs : Bytes) := little (keccak256Bytes bs)
+abbrev Vec := Array Nat
+def tab (n : Nat) (f : Nat → Nat) : Vec := ((List.range n).map f).toArray
+def get (a : Vec) (i : Nat) := a[i]?.getD 0
+def little (bs : Bytes) := Bytes.toNat bs.reverse
+def hashLE (bs : Bytes) := little (keccak256Bytes bs)
 private def hashBE (bs : Bytes) := (Bytes.keccak bs).toNat
 
 def firstBelow (src : Nat → Nat) (bound : Nat) : Nat → Nat → Option (Nat × Nat)
@@ -213,7 +213,7 @@ private def pair (a : Nat) := cosBias a + 2^32 * cosBias (a+384)
 def cosineRow (a : Nat) :=
   sum 4 fun j => pair (a + 128*j*(a%4)) <<< (64*j)
 
-private def c80Candidate (seed nonce j : Nat) :=
+def c80Candidate (seed nonce j : Nat) :=
   let hash := hashLE (asciiBytes "dsig/c80/v1" ++ word seed ++ leBytes 1 nonce ++ leBytes 4 (j/16))
   (hash >>> (16*(j%16))) % 2^16
 
