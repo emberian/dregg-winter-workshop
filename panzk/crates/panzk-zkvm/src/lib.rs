@@ -73,7 +73,7 @@ pub mod settlement_wire;
 pub mod simd_jit;
 #[cfg(feature = "full")]
 pub mod soonvar;
-/// One receipt per Solana slot and its receiver (prototype: the Lean receiver runs as a child process).
+/// One receipt per Solana slot and its receiver (prototype).
 #[cfg(feature = "full")]
 pub mod solana_slot;
 #[cfg(feature = "full")]

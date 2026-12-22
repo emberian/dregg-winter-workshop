@@ -395,12 +395,6 @@ impl<E: ChallengeField> Sources<E> {
         let lv = self.lo_vars[b];
         (b, k & ((1 << lv) - 1), k >> lv)
     }
-
-    #[inline(always)]
-    fn e(&self, src: u64) -> E {
-        let (b, i, j) = self.split(src);
-        self.lo[b][i] * self.hi[b][j]
-    }
 }
 
 /// [`Coef::src`] of a value with another factor than a constraint's own weight.
@@ -428,8 +422,8 @@ fn send_run<E: ChallengeField>(target: &mut impl WeightTarget<E>, pos: usize, le
 /// `eq[b]` and a run `sum_b weights[b] eq[o + b]`.
 #[derive(Default)]
 struct PackedRecord<E: ChallengeField = BinExt> {
-    /// Per group, its entries' words and sources.
-    by_group: Vec<(Vec<u32>, Vec<u64>)>,
+    /// Per group, its entries' words and sources, in one part per task of the walk that found any.
+    by_group: Vec<Vec<(Vec<u32>, Vec<u64>)>>,
     values: Vec<E>,
     shapes: Vec<(RunShape, Vec<E>)>,
     /// The shape index of each run `(o, len, 64)` at `65 o + len` (`u32::MAX` before its first).
@@ -515,54 +509,56 @@ impl<E: ChallengeField> PackedRecord<E> {
         } else {
             c.src
         };
-        let (words, srcs) = &mut self.by_group[group];
+        let parts = &mut self.by_group[group];
+        if parts.is_empty() {
+            parts.push(Default::default());
+        }
+        let (words, srcs) = &mut parts[0];
         words.push(word as u32);
         srcs.push(src);
     }
 
     fn len(&self) -> usize {
-        self.by_group.iter().map(|(w, _)| w.len()).sum()
+        self.by_group.iter().flatten().map(|(w, _)| w.len()).sum()
     }
 
-    #[inline(always)]
-    fn value(&self, src: u64, sources: &Sources<E>) -> E {
-        if src & EXPLICIT_INDEX != 0 { self.values[(src & !EXPLICIT_INDEX) as usize] } else { sources.e(src) }
+    /// The entries as `(group, words, sources)`, at most [`PIECE`] at a time, in order of group.
+    fn pieces(&self) -> Vec<(usize, &[u32], &[u64])> {
+        let mut out = Vec::new();
+        for (g, parts) in self.by_group.iter().enumerate() {
+            for (words, srcs) in parts {
+                out.extend(words.chunks(PIECE).zip(srcs.chunks(PIECE)).map(|(w, s)| (g, w, s)));
+            }
+        }
+        out
     }
 
     /// The records of `parts` (one block's, from tasks of the walk) as one: groups in order of
-    /// group, run shapes merged by shape.
-    fn merged(parts: &[PackedRecord<E>]) -> Self {
+    /// group, run shapes merged by shape. The entries stay where the tasks wrote them.
+    fn merged(parts: Vec<PackedRecord<E>>) -> Self {
         let mut out = Self::default();
-        let remaps: Vec<Vec<usize>> = parts
-            .iter()
-            .map(|part| {
-                part.shapes
-                    .iter()
-                    .map(|(shape, weights)| {
-                        64 + out.shapes.iter().position(|(k, _)| k == shape).unwrap_or_else(|| {
-                            out.shapes.push((*shape, weights.clone()));
-                            out.shapes.len() - 1
-                        })
+        for part in parts {
+            let remap: Vec<usize> = part
+                .shapes
+                .into_iter()
+                .map(|(shape, weights)| {
+                    64 + out.shapes.iter().position(|(k, _)| *k == shape).unwrap_or_else(|| {
+                        out.shapes.push((shape, weights));
+                        out.shapes.len() - 1
                     })
-                    .collect()
-            })
-            .collect();
-        let target = |remap: &[usize], g: usize| if g < 64 { g } else { remap[g - 64] };
-        let mut sizes = vec![0usize; 64 + out.shapes.len()];
-        for (part, remap) in parts.iter().zip(&remaps) {
-            for (g, (words, _)) in part.by_group.iter().enumerate() {
-                sizes[target(remap, g)] += words.len();
-            }
-        }
-        out.by_group = sizes.iter().map(|&n| (Vec::with_capacity(n), Vec::with_capacity(n))).collect();
-        for (part, remap) in parts.iter().zip(&remaps) {
+                })
+                .collect();
+            out.by_group.resize_with(64 + out.shapes.len(), Vec::new);
             let shift = out.values.len() as u64;
-            for (g, (words, srcs)) in part.by_group.iter().enumerate() {
-                let (w, s) = &mut out.by_group[target(remap, g)];
-                w.extend_from_slice(words);
-                s.extend(srcs.iter().map(|&x| if x & EXPLICIT_INDEX != 0 { x + shift } else { x }));
+            for (g, lists) in part.by_group.into_iter().enumerate() {
+                for (words, mut srcs) in lists {
+                    if shift != 0 && !part.values.is_empty() {
+                        srcs.iter_mut().filter(|x| **x & EXPLICIT_INDEX != 0).for_each(|x| *x += shift);
+                    }
+                    out.by_group[if g < 64 { g } else { remap[g - 64] }].push((words, srcs));
+                }
             }
-            out.values.extend_from_slice(&part.values);
+            out.values.extend(part.values);
         }
         out
     }
@@ -574,9 +570,9 @@ impl<E: ChallengeField> PackedRecord<E> {
     fn host_groups(&self, ab: impl Fn(u64) -> (u32, u32) + Sync) -> Vec<(u32, Vec<u32>)> {
         let raw = self.raw_groups();
         let mut out: Vec<(u32, Vec<u32>)> = dsig_field::par::map_range(self.by_group.len(), 1, |g| {
-            let (words, srcs) = &self.by_group[g];
-            let mut t = Vec::with_capacity(3 * words.len());
-            for (&word, &src) in words.iter().zip(srcs) {
+            let parts = &self.by_group[g];
+            let mut t = Vec::with_capacity(3 * parts.iter().map(|(w, _)| w.len()).sum::<usize>());
+            for (&word, &src) in parts.iter().flat_map(|(words, srcs)| words.iter().zip(srcs)) {
                 let (a, b) = ab(src);
                 t.extend([word, a, b]);
             }
@@ -637,27 +633,28 @@ impl<E: ChallengeField> PackedRecord<E> {
 
     /// Each group's 64 cross sums across the pool.
     fn cross_sums(&self, words: &[u64], sources: &Sources<E>) -> Vec<E> {
-        let mut sums = Vec::with_capacity(64 * self.by_group.len());
-        for (g_words, srcs) in &self.by_group {
-            let col = dsig_field::par::fold_range(
-                g_words.len(),
-                1 << 12,
-                || [E::ZERO; 64],
-                |mut col, k| {
-                    let e = self.value(srcs[k], sources);
-                    let mut bits = words[g_words[k] as usize];
-                    while bits != 0 {
-                        col[bits.trailing_zeros() as usize] ^= e;
-                        bits &= bits - 1;
-                    }
-                    col
+        let pieces = self.pieces();
+        let parts = dsig_field::par::map_range(pieces.len(), 1, |p| {
+            let (_, at, srcs) = pieces[p];
+            dsig_binfield::poly::bit_column_sums(
+                at.len(),
+                |k, out: &mut [E]| {
+                    products(out, |i| {
+                        let src = srcs[k + i];
+                        if src & EXPLICIT_INDEX != 0 {
+                            (self.values[(src & !EXPLICIT_INDEX) as usize], E::ONE)
+                        } else {
+                            let (b, lo, hi) = sources.split(src);
+                            (sources.lo[b][lo], sources.hi[b][hi])
+                        }
+                    })
                 },
-                |mut a, b| {
-                    a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
-                    a
-                },
-            );
-            sums.extend_from_slice(&col);
+                |k| words[at[k] as usize],
+            )
+        });
+        let mut sums = vec![E::ZERO; 64 * self.by_group.len()];
+        for (&(g, ..), part) in pieces.iter().zip(parts) {
+            sums[64 * g..64 * (g + 1)].iter_mut().zip(part).for_each(|(x, y)| *x ^= y);
         }
         sums
     }
@@ -678,40 +675,33 @@ impl<E: ChallengeField> PackedRecord<E> {
     fn bind(&self, eq: &[E; 64], n_words: usize, sources: &Sources<E>) -> Vec<E> {
         let scales = self.scales(eq);
         let n_blocks = sources.lo.len();
-        // Per group, the blocks its sources come from, and its explicit values scaled.
-        let per_group: Vec<(Vec<u64>, Vec<(usize, E)>)> = self
-            .by_group
-            .iter()
-            .enumerate()
-            .map(|(g, (_, srcs))| {
-                dsig_field::par::fold_range(
-                    srcs.len(),
-                    1 << 14,
-                    || (vec![0u64; n_blocks.div_ceil(64)], Vec::new()),
-                    |(mut used, mut explicit), k| {
-                        let src = srcs[k];
-                        if src & EXPLICIT_INDEX != 0 {
-                            let i = (src & !EXPLICIT_INDEX) as usize;
-                            explicit.push((i, scales[g] * self.values[i]));
-                        } else {
-                            let b = (src >> 32) as usize;
-                            used[b / 64] |= 1 << (b % 64);
-                        }
-                        (used, explicit)
-                    },
-                    |(mut a, mut x), (b, y)| {
-                        a.iter_mut().zip(b).for_each(|(p, q)| *p |= q);
-                        x.extend(y);
-                        (a, x)
-                    },
-                )
-            })
-            .collect();
+        let pieces = self.pieces();
+        // Per group, the blocks its sources come from; and the explicit values, scaled.
+        let used_by_piece: Vec<(Vec<u64>, Vec<(usize, E)>)> = dsig_field::par::map_range(pieces.len(), 1, |p| {
+            let (g, _, srcs) = pieces[p];
+            let (mut used, mut explicit) = (vec![0u64; n_blocks.div_ceil(64)], Vec::new());
+            for &src in srcs {
+                if src & EXPLICIT_INDEX != 0 {
+                    let i = (src & !EXPLICIT_INDEX) as usize;
+                    explicit.push((i, scales[g] * self.values[i]));
+                } else {
+                    let b = (src >> 32) as usize;
+                    used[b / 64] |= 1 << (b % 64);
+                }
+            }
+            (used, explicit)
+        });
+        let mut used = vec![vec![0u64; n_blocks.div_ceil(64)]; self.by_group.len()];
+        let mut explicit = vec![E::ZERO; self.values.len()];
+        for (&(g, ..), (u, x)) in pieces.iter().zip(used_by_piece) {
+            used[g].iter_mut().zip(u).for_each(|(p, q)| *p |= q);
+            x.into_iter().for_each(|(i, v)| explicit[i] = v);
+        }
         let mut factors = Factors::new(sources);
-        let mut hi_at = vec![u32::MAX; per_group.len() * n_blocks];
+        let mut hi_at = vec![u32::MAX; used.len() * n_blocks];
         let mut pairs = Vec::new();
         let mut next = factors.table.len();
-        for (g, (used, _)) in per_group.iter().enumerate() {
+        for (g, used) in used.iter().enumerate() {
             for b in 0..n_blocks {
                 if used[b / 64] >> (b % 64) & 1 == 1 {
                     hi_at[g * n_blocks + b] = next as u32;
@@ -725,27 +715,62 @@ impl<E: ChallengeField> PackedRecord<E> {
             sources.hi[b].iter().map(|&x| scales[g] * x).collect()
         });
         scaled.iter().for_each(|t| factors.table.extend_from_slice(t));
-        let mut explicit = vec![E::ZERO; self.values.len()];
-        per_group.into_iter().flat_map(|(_, x)| x).for_each(|(i, v)| explicit[i] = v);
         let factors = factors.close(explicit);
-        let mut w = vec![E::ZERO; n_words];
-        for (g, (words, srcs)) in self.by_group.iter().enumerate() {
-            let values = dsig_field::par::map_range(words.len(), 1 << 12, |k| {
-                let src = srcs[k];
-                let (a, b) = if src & EXPLICIT_INDEX != 0 {
-                    (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
-                } else {
-                    let (b, lo, hi) = sources.split(src);
-                    (hi_at[g * n_blocks + b] + hi as u32, factors.lo_at[b] + lo as u32)
-                };
-                factors.table[a as usize] * factors.table[b as usize]
-            });
-            for (&i, v) in words.iter().zip(values) {
-                w[i as usize] ^= v;
+        // The entries are written by ranges of words, one task a range: each piece's entries are
+        // first sorted by range (`order`, the entries of range `r` at `starts[r] .. starts[r + 1]`).
+        const RANGES: usize = 64;
+        let range = n_words.div_ceil(RANGES).max(1);
+        let sorted: Vec<(Vec<u16>, [u16; RANGES + 1])> = dsig_field::par::map_range(pieces.len(), 1, |p| {
+            let words = pieces[p].1;
+            let mut at = [0u16; RANGES + 1];
+            words.iter().for_each(|&w| at[w as usize / range + 1] += 1);
+            (0..RANGES).for_each(|r| at[r + 1] += at[r]);
+            let (starts, mut order) = (at, vec![0u16; words.len()]);
+            for (k, &w) in words.iter().enumerate() {
+                let slot = &mut at[w as usize / range];
+                order[*slot as usize] = k as u16;
+                *slot += 1;
             }
-        }
-        w
+            (order, starts)
+        });
+        dsig_field::par::fill_vec_aligned(n_words, E::ZERO, range, 1, |off, part| {
+            let mut values = [E::ZERO; 64];
+            for (r, part) in part.chunks_mut(range).enumerate() {
+                let (r, off) = (off / range + r, off + r * range);
+                for (&(g, words, srcs), (order, starts)) in pieces.iter().zip(&sorted) {
+                    for ks in order[starts[r] as usize..starts[r + 1] as usize].chunks(64) {
+                        let values = &mut values[..ks.len()];
+                        products(values, |i| {
+                            let src = srcs[ks[i] as usize];
+                            let (a, b) = if src & EXPLICIT_INDEX != 0 {
+                                (factors.explicit_at + (src & !EXPLICIT_INDEX) as u32, factors.one_at)
+                            } else {
+                                let (b, lo, hi) = sources.split(src);
+                                (hi_at[g * n_blocks + b] + hi as u32, factors.lo_at[b] + lo as u32)
+                            };
+                            (factors.table[a as usize], factors.table[b as usize])
+                        });
+                        for (&k, &v) in ks.iter().zip(&*values) {
+                            part[words[k as usize] as usize - off] ^= v;
+                        }
+                    }
+                }
+            }
+        })
     }
+}
+
+/// Entries of a [`PackedRecord`] a task takes at a time (its order within a piece fits `u16`).
+const PIECE: usize = 1 << 12;
+
+/// `out[i] = a b` for `(a, b) = factors(i)`, at most 64 products in one slice kernel.
+fn products<E: ChallengeField>(out: &mut [E], factors: impl Fn(usize) -> (E, E)) {
+    let (mut a, mut b) = ([E::ZERO; 64], [E::ZERO; 64]);
+    let n = out.len();
+    for i in 0..n {
+        (a[i], b[i]) = factors(i);
+    }
+    dsig_binfield::ext::mul_slice(&a[..n], &b[..n], out);
 }
 
 /// Each group's weight at `eq = eq(point, .)` of the six bit variables: a bit `b` weighs
@@ -2352,9 +2377,9 @@ impl Wiring {
                 }
             }
         }
-        let summed: Vec<(Vec<E>, PackedRecord<E>)> = par::map_range(blocks.len(), 1, |j| {
+        let summed: Vec<Vec<E>> = par::map_range(blocks.len(), 1, |j| {
             let mut tables = w_parts[j].iter();
-            let w = match tables.next() {
+            match tables.next() {
                 None => vec![E::ZERO; sizes[j]],
                 Some(first) => {
                     let mut w = first.clone();
@@ -2363,15 +2388,15 @@ impl Wiring {
                     }
                     w
                 }
-            };
-            (w, PackedRecord::merged(&rec_parts[j]))
+            }
         });
-        drop((w_parts, rec_parts));
+        drop(w_parts);
+        let records = rec_parts.into_iter().map(PackedRecord::merged).collect();
         if stray {
             // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
             return Err(WiringError::Shape);
         }
-        Ok(summed.into_iter().unzip())
+        Ok((summed, records))
     }
 
     fn verify_bound<E: MulField, A: Algebra<E>>(

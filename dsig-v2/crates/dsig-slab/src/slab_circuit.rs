@@ -823,12 +823,49 @@ impl SlabArxBlock {
         self.instances[instance].1.iter().zip(self.output_words(&values)).all(|(&o, v)| words[o] & mask == v)
     }
 
-    /// Run `instance` on its input words and write its output words.
-    fn run(&self, words: &mut [u64], instance: usize) {
-        let outs = self.output_words(&self.program.outputs_of(&self.inputs_of(words, instance)));
-        for (&o, v) in self.instances[instance].1.iter().zip(outs) {
-            words[o] = v;
+    /// Run `calls` on their input words and write their output words. No call reads or writes a
+    /// word another writes, so they run eight in lockstep, the eights across the pool.
+    fn run_all(&self, words: &mut [u64], calls: &[usize]) {
+        const LANES: usize = 8;
+        let input: &[u64] = words;
+        let outs: Vec<Vec<Vec<u64>>> = par::map_range(calls.len().div_ceil(LANES), 4, |g| {
+            let part = &calls[g * LANES..((g + 1) * LANES).min(calls.len())];
+            if part.len() < LANES / 2 {
+                return part.iter().map(|&i| self.output_words(&self.program.outputs_of(&self.inputs_of(input, i)))).collect();
+            }
+            let mut lanes = vec![[0u64; LANES]; self.program.inputs];
+            for (l, &i) in part.iter().enumerate() {
+                lanes.iter_mut().zip(self.inputs_of(input, i)).for_each(|(x, v)| x[l] = v);
+            }
+            let values = self.program.outputs_of_lanes(&lanes);
+            (0..part.len()).map(|l| self.output_words(&values.iter().map(|v| v[l]).collect::<Vec<_>>())).collect()
+        });
+        for (&i, outs) in calls.iter().zip(outs.iter().flatten()) {
+            for (&o, &v) in self.instances[i].1.iter().zip(outs) {
+                words[o] = v;
+            }
         }
+    }
+}
+
+/// A set of word indices.
+struct WordSet(Vec<u64>);
+
+impl WordSet {
+    fn new(words: usize) -> Self {
+        Self(vec![0; words.div_ceil(64)])
+    }
+
+    fn insert_all(&mut self, words: &[usize]) {
+        words.iter().for_each(|&w| self.0[w / 64] |= 1 << (w % 64));
+    }
+
+    fn remove_all(&mut self, words: &[usize]) {
+        words.iter().for_each(|&w| self.0[w / 64] &= !(1 << (w % 64)));
+    }
+
+    fn meets(&self, words: &[usize]) -> bool {
+        words.iter().any(|&w| self.0[w / 64] >> (w % 64) & 1 == 1)
     }
 }
 
@@ -1519,7 +1556,11 @@ impl LoadedSlabCircuit {
             }
             w[word] = values[source];
         }
-        for _ in 0..r.u32()? {
+        let mut left = r.u32()?;
+        // The arx calls of a run of definitions that no other of the run reads or writes for.
+        let (mut calls, mut written) = (Vec::new(), WordSet::new(self.num_words));
+        while left > 0 {
+            left -= 1;
             match r.u32()? {
                 kind @ (0 | 2) => {
                     let (dst, idx) = (r.u32()?, r.u32()?);
@@ -1647,7 +1688,32 @@ impl LoadedSlabCircuit {
                             }
                         }
                         Some(&CallIndex::Arx(k)) if instance < self.arx[k].instances.len() => {
-                            self.arx[k].run(&mut w, instance);
+                            let b = &self.arx[k];
+                            calls.clear();
+                            calls.push(instance);
+                            written.insert_all(&b.instances[instance].1);
+                            // The calls of the same block that follow, up to one that reads or
+                            // writes a word written since the first: that one starts the next run.
+                            while left > 0 {
+                                let at = r.pos;
+                                let next = match (r.u32(), r.u32(), r.u32()) {
+                                    (Ok(1), Ok(b2), Ok(i)) if b2 == block => b.instances.get(i).map(|x| (i, x)),
+                                    _ => None,
+                                };
+                                match next {
+                                    Some((i, (ins, outs))) if !written.meets(ins) && !written.meets(outs) => {
+                                        calls.push(i);
+                                        written.insert_all(outs);
+                                        left -= 1;
+                                    }
+                                    _ => {
+                                        r.pos = at;
+                                        break;
+                                    }
+                                }
+                            }
+                            b.run_all(&mut w, &calls);
+                            calls.iter().for_each(|&i| written.remove_all(&b.instances[i].1));
                         }
                         _ => return Err(out_of_range),
                     }
@@ -1767,7 +1833,7 @@ impl LoadedSlabCircuit {
     pub fn fill_arx(&self, witness: &mut [u64]) {
         for b in &self.arx {
             for i in 0..b.instances.len() {
-                b.run(witness, i);
+                b.run_all(witness, &[i]);
             }
         }
     }
@@ -2093,12 +2159,18 @@ impl LoadedSlabCircuit {
 
     /// [`Self::build_instance_plan`] over the challenge field `E`.
     fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
-        self.build_plan_wired(pub_io, tile_words, map, true)
+        self.build_plan_wired(pub_io, tile_words, true, map)
     }
 
     /// [`Self::build_plan_in`], its wiring without the arx ports' copies unless `ports`: what a
     /// verifier that has the wiring's key reads of a plan.
-    fn build_plan_wired<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>, ports: bool) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+    fn build_plan_wired<E: MulField>(
+        &self,
+        pub_io: &[u64],
+        tile_words: bool,
+        ports: bool,
+        map: Option<&PageMap>,
+    ) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -3539,7 +3611,7 @@ fn verify_transparent_at<E: MulField>(
     let cell = &circuit.keys.wiring[usize::from(!crate::hidden::is_320::<E>())];
     let keyed = circuit.shout_batches.is_empty() && circuit.calls.is_empty();
     let map = proof.call_proofs.iter().find_map(CallTransparentProof::page_map);
-    let plan = circuit.build_plan_wired::<E>(pub_io, false, map, !keyed || cell.get().is_none())?;
+    let plan = circuit.build_plan_wired::<E>(pub_io, false, !keyed || cell.get().is_none(), map)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()

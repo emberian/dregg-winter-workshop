@@ -29,12 +29,9 @@
 //! [`crate::zk::ZkSlabProver::run_hidden`] their segments have zero blinding halves and every
 //! field element they send is padded.
 
-use dsig_binfield::ext::{
-    dot, fold_slice, mul_add_slice, pair_products_c02, scale_slice,
-    weighted_zerocheck_t0_tinf,
-};
+use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02, weighted_zerocheck_t0_tinf};
 use dsig_binfield::poly::{
-    StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, transpose64,
+    BitSums, StreamingEq, WordBitMap, bit_column_sums, eq_at_index, eq_eval, eq_table, fold, transpose64,
 };
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField};
@@ -2703,11 +2700,10 @@ struct FactoredWordWeights<E: ChallengeField> {
 /// `Q_op[w] = flat_scale sum_i eq_flat[i] sum_side sides[side] [a term (op, w) on side `side` of
 /// row `i`]`.
 ///
-/// Three passes over the terms, each split across the pool: the distinct shifts, each term's
-/// shift and the count of terms per shift (a shift with at least `num_words / 8` terms is held
-/// dense, as [`WordCoefficients::accumulate`] would switch it), then the sums. In the last pass
-/// every task reads all rows and adds only the terms whose word lies in its own range of words,
-/// so no two tasks write one entry and nothing is reduced.
+/// Each task takes a run of rows and sorts their terms into ranges of words by `(shift, word)`; then
+/// each range sorts what the tasks left it and adds up its equal keys, by additions alone per side,
+/// the side scalars multiplying each word's three sums once. A shift with at least `num_words / 8`
+/// words is held dense.
 fn flat_word_coefficients<E: ChallengeField>(
     sys: &WordSystem,
     eq_flat: &[E],
@@ -2715,130 +2711,61 @@ fn flat_word_coefficients<E: ChallengeField>(
     sides: [E; 3],
     num_words: usize,
 ) -> Vec<(u32, WordCoefficients<E>)> {
-    use std::collections::BTreeMap;
-    const CHUNK: usize = 1 << 14;
+    const ROWS: usize = 1 << 12;
     let f = sys.consts.len();
-    let terms = &sys.terms[..sys.row_offs[3 * f] as usize];
-    let insert = |set: &mut Vec<u32>, op: u32| {
-        if let Err(at) = set.binary_search(&op) {
-            set.insert(at, op);
-        }
-    };
-    let ops: Vec<u32> = par::fold_range(
-        terms.len().div_ceil(CHUNK),
-        1,
-        Vec::new,
-        |mut set, c| {
-            let mut last = None;
-            for t in &terms[c * CHUNK..((c + 1) * CHUNK).min(terms.len())] {
-                if last != Some(t.op) {
-                    insert(&mut set, t.op);
-                    last = Some(t.op);
-                }
-            }
-            set
-        },
-        |mut a, b| {
-            b.into_iter().for_each(|op| insert(&mut a, op));
-            a
-        },
-    );
-    let op_of: Vec<u32> = par::fill_vec(terms.len(), 0u32, CHUNK, |off, part| {
-        for (k, o) in part.iter_mut().enumerate() {
-            *o = ops.binary_search(&terms[off + k].op).expect("a listed shift") as u32;
-        }
-    });
-    let counts: Vec<usize> = par::fold_range(
-        op_of.len().div_ceil(CHUNK),
-        1,
-        || vec![0usize; ops.len()],
-        |mut n, c| {
-            op_of[c * CHUNK..((c + 1) * CHUNK).min(op_of.len())].iter().for_each(|&o| n[o as usize] += 1);
-            n
-        },
-        |mut a, b| {
-            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-            a
-        },
-    );
-    // Each shift's place among the dense (`Ok`) or the sparse (`Err`) ones.
-    let (mut kd, mut ks) = (0usize, 0usize);
-    let class: Vec<Result<usize, usize>> = counts
-        .iter()
-        .map(|&n| {
-            if n >= num_words.div_ceil(8) {
-                kd += 1;
-                Ok(kd - 1)
-            } else {
-                ks += 1;
-                Err(ks - 1)
-            }
-        })
-        .collect();
-
-    let tasks = par::threads().clamp(1, num_words);
-    let range = |task: usize| (task * num_words / tasks, (task + 1) * num_words / tasks);
-    // Each task sums `eq_flat[i]` per side by additions alone; the side scalars (with
-    // `flat_scale`) multiply each word's three sums once at the end.
     let scaled = sides.map(|s| flat_scale * s);
-    let parts: Vec<(Vec<E>, Vec<BTreeMap<usize, [E; 3]>>)> = par::map_range(tasks, 1, |task| {
-        let (w0, w1) = range(task);
-        let mut dense = vec![E::ZERO; (w1 - w0) * kd * 3];
-        let mut sparse = vec![BTreeMap::new(); ks];
-        for (i, &e) in eq_flat.iter().enumerate().take(f) {
-            if e == E::ZERO {
-                continue;
-            }
-            for side in 0..3 {
-                if scaled[side] == E::ZERO {
-                    continue;
-                }
-                let (lo, hi) = (sys.row_offs[3 * i + side] as usize, sys.row_offs[3 * i + side + 1] as usize);
-                for k in lo..hi {
-                    let w = terms[k].word_index();
-                    if w < w0 || w >= w1 {
-                        continue;
-                    }
-                    match class[op_of[k] as usize] {
-                        Ok(d) => dense[((w - w0) * kd + d) * 3 + side] ^= e,
-                        Err(x) => sparse[x].entry(w).or_insert([E::ZERO; 3])[side] ^= e,
-                    }
+    let ranges = (4 * par::threads()).min(num_words);
+    let range_of = |w: usize| w * ranges / num_words;
+    // `(shift, word)` and the term's row and side.
+    type Term = (u64, u32);
+    let sorted: Vec<Vec<Vec<Term>>> = par::map_range(f.div_ceil(ROWS), 1, |c| {
+        let mut out: Vec<Vec<Term>> = vec![Vec::new(); ranges];
+        for i in c * ROWS..((c + 1) * ROWS).min(f) {
+            for side in (0..3).filter(|&s| scaled[s] != E::ZERO) {
+                for t in sys.row_terms(i, side) {
+                    let w = t.word_index();
+                    out[range_of(w)].push((u64::from(t.op) << 32 | w as u64, (3 * i + side) as u32));
                 }
             }
         }
-        (dense, sparse)
+        out
     });
-    let combine = |acc: &[E; 3]| scaled[0] * acc[0] ^ scaled[1] * acc[1] ^ scaled[2] * acc[2];
-
-    let mut dense_ops: Vec<Option<dsig_field::arena::Buf<E>>> = (0..kd)
-        .map(|d| {
-            Some(dsig_field::arena::fill(num_words, E::ZERO, 1 << 14, |off, chunk| {
-                for (task, (dense, _)) in parts.iter().enumerate() {
-                    let (w0, w1) = range(task);
-                    for w in w0.max(off)..w1.min(off + chunk.len()) {
-                        let at = ((w - w0) * kd + d) * 3;
-                        chunk[w - off] = combine(&[dense[at], dense[at + 1], dense[at + 2]]);
-                    }
-                }
-            }))
-        })
-        .collect();
-    // The tasks' word ranges increase with the task, so their entries joined in task order are
-    // in increasing order of word.
-    let mut sparse_ops: Vec<SparseRow<E>> = (0..ks).map(|_| SparseRow::default()).collect();
-    for (_, sparse) in parts {
-        for (into, from) in sparse_ops.iter_mut().zip(sparse) {
-            into.words.extend(from.keys());
-            into.values.extend(from.values().map(combine));
+    // Per range, its shifts in increasing order with their words, each once and in order.
+    let rows: Vec<Vec<(u32, SparseRow<E>)>> = par::map_range(ranges, 1, |g| {
+        let mut terms: Vec<Term> = sorted.iter().flat_map(|c| &c[g]).copied().collect();
+        terms.sort_unstable_by_key(|t| t.0);
+        let mut out: Vec<(u32, SparseRow<E>)> = Vec::new();
+        for run in terms.chunk_by(|a, b| a.0 == b.0) {
+            let mut acc = [E::ZERO; 3];
+            for &(_, at) in run {
+                acc[at as usize % 3] ^= eq_flat[at as usize / 3];
+            }
+            let (op, w) = ((run[0].0 >> 32) as u32, run[0].0 as u32 as usize);
+            if out.last().is_none_or(|(last, _)| *last != op) {
+                out.push((op, SparseRow::default()));
+            }
+            let row = &mut out.last_mut().expect("the shift's row").1;
+            row.words.push(w);
+            row.values.push(scaled[0] * acc[0] ^ scaled[1] * acc[1] ^ scaled[2] * acc[2]);
         }
+        out
+    });
+    // The ranges increase, so a shift's rows joined in order of range are in order of word.
+    let mut joined: std::collections::BTreeMap<u32, SparseRow<E>> = std::collections::BTreeMap::new();
+    for (op, row) in rows.into_iter().flatten() {
+        let into = joined.entry(op).or_default();
+        into.words.extend(row.words);
+        into.values.extend(row.values);
     }
-    let mut sparse_ops: Vec<Option<SparseRow<E>>> = sparse_ops.into_iter().map(Some).collect();
-    ops.into_iter()
-        .zip(class)
-        .map(|(op, c)| {
-            let q = match c {
-                Ok(d) => WordCoefficients::Dense(dense_ops[d].take().expect("each dense shift once")),
-                Err(e) => WordCoefficients::Sparse(sparse_ops[e].take().expect("each sparse shift once")),
+    joined
+        .into_iter()
+        .map(|(op, row)| {
+            let q = if row.len() >= num_words.div_ceil(8) {
+                WordCoefficients::Dense(dsig_field::arena::fill(num_words, E::ZERO, 1 << 14, |off, chunk| {
+                    row.range(off, off + chunk.len()).for_each(|(w, v)| chunk[w - off] = v);
+                }))
+            } else {
+                WordCoefficients::Sparse(row)
             };
             (op, q)
         })
@@ -3315,8 +3242,9 @@ enum RowWeight<E: ChallengeField> {
 }
 
 /// The 729 sums `acc[v] = sum_row e(row) (A(v) B(v) + C(v))` over the rows of `weight` (a row
-/// past the packed words, or with weight zero, adds nothing). Uses a 2.5 KiB L1-resident
-/// [`WordBitMap`] (`eval8`) per 64-row group instead of an 80 KiB byte table.
+/// past the packed words, or with weight zero, adds nothing). `e` is a low table times one scale
+/// per block of its length: the [`WordBitMap`] of each 64 low weights is built once, a block's sums
+/// are taken under the low weights ([`BitSums`]) and scaled once.
 fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, a_words: &[u64], b_words: &[u64], c_words: &[u64]) -> Vec<E> {
     let rows = a_words.len();
     let RowWeight::Eq(tau_rows) = weight;
@@ -3324,76 +3252,66 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, a_words: &[u64], b_w
     dsig_field::traffic::stream(rows * 3 * 8, 0);
     struct Work<E> {
         acc: Vec<E>,
-        e: [E; 64],
+        part: BitSums<E>,
         pa: Box<[u64; TERN]>,
         pb: Box<[u64; TERN]>,
         pc: Box<[u64; TERN]>,
-        masks: Box<[u64; TERN]>,
+        masks: Vec<u64>,
     }
-    let groups = rows.div_ceil(64);
+    let block = eq.lo_len();
+    let maps: Vec<WordBitMap<E>> = eq
+        .lo_table()
+        .chunks(64)
+        .map(|e| {
+            let mut weights = [E::ZERO; 64];
+            weights[..e.len()].copy_from_slice(e);
+            WordBitMap::new(&weights)
+        })
+        .collect();
     par::fold_range(
-        groups,
-        16,
+        rows.div_ceil(block),
+        1,
         || Work {
             acc: vec![E::ZERO; TERN],
-            e: [E::ZERO; 64],
+            part: BitSums::new(TERN.next_multiple_of(8)),
             pa: Box::new([0; TERN]),
             pb: Box::new([0; TERN]),
             pc: Box::new([0; TERN]),
-            masks: Box::new([0; TERN]),
+            masks: vec![0; TERN.next_multiple_of(8)],
         },
-        |mut w, g| {
-            let lo = g * 64;
-            let hi = (lo + 64).min(rows);
-            let n = hi - lo;
-            let (aw, bw, cw) = (&a_words[lo..hi], &b_words[lo..hi], &c_words[lo..hi]);
-            if aw.iter().chain(bw).chain(cw).all(|&x| x == 0) {
+        |mut w, blk| {
+            let scale = eq.block_scale(blk);
+            if scale == E::ZERO {
                 return w;
             }
-            w.e[n..].fill(E::ZERO);
-            let ew = &mut w.e[..n];
-            if eq.lo_len() >= 64 {
-                let s = eq.block_scale(lo / eq.lo_len());
-                let at = lo % eq.lo_len();
-                scale_slice(s, &eq.lo_table()[at..at + n], ew);
-            } else {
-                for (i, slot) in ew.iter_mut().enumerate() {
-                    *slot = eq.eval_at(lo + i);
+            let mut any = false;
+            for (g, map) in maps.iter().enumerate() {
+                let lo = blk * block + g * 64;
+                let hi = (lo + 64).min(rows).min((blk + 1) * block);
+                if lo >= hi {
+                    break;
                 }
-            }
-            if w.e[..n].iter().all(|&e| e == E::ZERO) {
-                return w;
-            }
-            let map = WordBitMap::new(&w.e);
-            let planes = |src: &[u64]| -> [u64; 64] {
-                let mut m = [0u64; 64];
-                m[..src.len()].copy_from_slice(src);
-                transpose64(&mut m);
-                m
-            };
-            tern_extend(&planes(aw), true, &mut w.pa);
-            tern_extend(&planes(bw), true, &mut w.pb);
-            tern_extend(&planes(cw), false, &mut w.pc);
-            for v in 0..TERN {
-                w.masks[v] = (w.pa[v] & w.pb[v]) ^ w.pc[v];
-            }
-            let mut v = 0usize;
-            while v + 8 <= TERN {
-                let chunk: &[u64; 8] = w.masks[v..v + 8].try_into().unwrap();
-                if chunk.iter().any(|&m| m != 0) {
-                    let ev = map.eval8(chunk);
-                    for i in 0..8 {
-                        w.acc[v + i] ^= ev[i];
-                    }
+                let (aw, bw, cw) = (&a_words[lo..hi], &b_words[lo..hi], &c_words[lo..hi]);
+                if aw.iter().chain(bw).chain(cw).all(|&x| x == 0) {
+                    continue;
                 }
-                v += 8;
-            }
-            while v < TERN {
-                let mask = w.masks[v];
-                if mask != 0 {
-                    w.acc[v] ^= map.eval(mask);
+                any = true;
+                let planes = |src: &[u64]| -> [u64; 64] {
+                    let mut m = [0u64; 64];
+                    m[..src.len()].copy_from_slice(src);
+                    transpose64(&mut m);
+                    m
+                };
+                tern_extend(&planes(aw), true, &mut w.pa);
+                tern_extend(&planes(bw), true, &mut w.pb);
+                tern_extend(&planes(cw), false, &mut w.pc);
+                for (m, ((&a, &b), &c)) in w.masks.iter_mut().zip(w.pa.iter().zip(w.pb.iter()).zip(w.pc.iter())) {
+                    *m = (a & b) ^ c;
                 }
-                v += 1;
+                w.part.add(map, &w.masks);
+            }
+            if any {
+                mul_add_slice(scale, &w.part.take()[..TERN], &mut w.acc);
             }
             w
         },
@@ -4315,49 +4233,30 @@ fn prove_word_inner_factored<E: ChallengeField>(
             }),
             None => {
                 debug_assert_eq!(seg_words.len(), num_words);
-                let word_batches = num_words.div_ceil(64);
-                par::fold_range(
-                    word_batches,
-                    256,
-                    || vec![vec![E::ZERO; 64]; k_op],
-                    |mut s_all, b| {
-                        let lo = b * 64;
-                        let take = (num_words - lo).min(64);
-                        let mut planes = [0u64; 64];
-                        let mut or_all = 0u64;
-                        for (i, slot) in planes.iter_mut().take(take).enumerate() {
-                            let w = seg_words[lo + i];
-                            *slot = w;
-                            or_all |= w;
-                        }
-                        if or_all == 0 {
-                            return s_all;
-                        }
-                        transpose64(&mut planes);
-                        for oi in 0..k_op {
-                            let Some(map) = factored.q_ops[oi].bit_map(lo, take) else { continue };
-                            let dst = &mut s_all[oi];
-                            for c in 0..8usize {
-                                let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
-                                if chunk.iter().any(|&x| x != 0) {
-                                    let ev = map.eval8(chunk);
-                                    for i in 0..8 {
-                                        dst[8 * c + i] ^= ev[i];
-                                    }
-                                }
+                // A dense shift batch by batch of 64 words, a sparse one 64 of its entries at a time.
+                const CHUNK: usize = 1 << 12;
+                let add = |mut a: [E; 64], b: [E; 64]| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+                    a
+                };
+                let sums = |n: usize, part: &(dyn Fn(usize, usize) -> [E; 64] + Sync)| {
+                    par::fold_range(n.div_ceil(CHUNK), 1, || [E::ZERO; 64], |acc, c| add(acc, part(c * CHUNK, CHUNK.min(n - c * CHUNK))), add)
+                };
+                factored
+                    .q_ops
+                    .iter()
+                    .map(|q| {
+                        match q {
+                            WordCoefficients::Dense(row) => {
+                                sums(num_words, &|at, len| bit_column_sums(len, |k, out| out.copy_from_slice(&row[at + k..at + k + out.len()]), |k| seg_words[at + k]))
+                            }
+                            WordCoefficients::Sparse(row) => {
+                                sums(row.len(), &|at, len| bit_column_sums(len, |k, out| out.copy_from_slice(&row.values[at + k..at + k + out.len()]), |k| seg_words[row.words[at + k]]))
                             }
                         }
-                        s_all
-                    },
-                    |mut a, b| {
-                        for (x, y) in a.iter_mut().zip(&b) {
-                            for (u, v) in x.iter_mut().zip(y) {
-                                *u ^= *v;
-                            }
-                        }
-                        a
-                    },
-                )
+                        .to_vec()
+                    })
+                    .collect()
             }
             Some(eq_l) => {
                 let num_lanes = eq_l.len();
