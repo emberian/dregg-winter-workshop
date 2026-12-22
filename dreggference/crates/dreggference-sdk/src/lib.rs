@@ -35,6 +35,7 @@ pub mod recovery_shards;
 pub mod service_bill;
 pub mod service_watch;
 pub mod scan_slash;
+pub mod hop_slash;
 pub mod spine_vault;
 pub mod uniform_memo;
 pub use pool_tab::ix_open_anon_pool_tab;

@@ -3,7 +3,7 @@
 //! `$DREGG` operator bonds, `PTQ1_0` model registry, `DRGTAB01` post-quantum `Tab` escrows (SOL,
 //! Token-2022 `$DREGG`, or SPL) settled by `sol_keccak256` `PayWord` preimage chains, `UserVault` deposits paying any payee through
 //! closeable `PayChannel`s settled by one Merkle `PayWord` proof, `Dispute58` bond-direct slashing and the
-//! non-interactive column-scan slash, both gated on an on-chain `ML-DSA-44` receipt
+//! non-interactive column-scan and single-hop (`BF16` / `FP8`) slashes, all gated on an on-chain `ML-DSA-44` receipt
 //! verification, `DRGPOOL4`/`DRGPOOL5`/`DRGPNUL1`
 //! unlinkable anonymous Merkle pools, and on-chain `Ed448` operator identity with multi-transaction
 //! `Ed448` fraud slashing, and the keyless `ZkSpineVault` treasury of an operatorless spine with its
@@ -16,6 +16,7 @@ pub mod bond_dispute;
 pub mod coreceipt_flash;
 pub mod cpi;
 pub mod ed448_slash;
+pub mod hop_slash;
 pub mod operator_endpoint;
 mod origin;
 pub mod pay_channel;

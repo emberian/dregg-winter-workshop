@@ -345,6 +345,12 @@ pub enum DreggError {
     FiatReleaseRefused = 109,
     /// `FiatRelease.cancel64` refused the reclaim.
     FiatReclaimRefused = 110,
+    /// Single-hop evidence missing or malformed, for a matrix or contract that is not the
+    /// registered one, or its openings do not authenticate, or its values cannot be judged.
+    HopEvidenceInvalid = 111,
+    /// The single-hop evidence authenticates, and the committed output is within the matrix's
+    /// rounding contract.
+    HopWithinRadius = 112,
 }
 
 impl From<crate::pool5::Pool5Error> for DreggError {
@@ -459,6 +465,16 @@ impl From<crate::scan_slash::ScanError> for DreggError {
         match e {
             crate::scan_slash::ScanError::MatchesHonest => Self::ScanMatchesHonest,
             _ => Self::ScanEvidenceInvalid,
+        }
+    }
+}
+
+impl From<crate::hop_slash::HopError> for DreggError {
+    #[inline]
+    fn from(e: crate::hop_slash::HopError) -> Self {
+        match e {
+            crate::hop_slash::HopError::WithinRadius => Self::HopWithinRadius,
+            _ => Self::HopEvidenceInvalid,
         }
     }
 }

@@ -53,6 +53,12 @@ pub const LEDGER_MLDSA44_CTX: &[u8] = b"dreggference/pool5-ledger";
 pub const LEDGER_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/LEDGR/v1";
 pub const LEDGER_ATTEST_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/LEDGR/v2";
 
+/// `ML-DSA-44` context string of an operator's receipt for one native-float matrix product
+/// ([`crate::hop_slash::HopReceipt`]).
+pub const LAYER_RECEIPT_MLDSA44_CTX: &[u8] = b"dreggference/layer-receipt";
+pub const LAYER_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/LAYER/v1";
+pub const LAYER_ATTEST_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/LAYER/v2";
+
 /// `[SEED_MLDSA_JOB, digest, owner]`: a challenger's staged `ML-DSA-44` verification, where
 /// `digest` is a receipt digest or a [`fraud_stmt_digest`] according to the job's
 /// [`MldsaJobKind`].
@@ -63,6 +69,8 @@ pub const MLDSA_JOB_DISC: [u8; 8] = *b"DRGMLJB1";
 pub const MLDSA_FRAUD_JOB_DISC: [u8; 8] = *b"DRGMLJF1";
 /// Discriminator of a [`MldsaJobKind::Ledger`] job.
 pub const MLDSA_LEDGER_JOB_DISC: [u8; 8] = *b"DRGMLJL1";
+/// Discriminator of a [`MldsaJobKind::LayerReceipt`] job.
+pub const MLDSA_LAYER_JOB_DISC: [u8; 8] = *b"DRGMLJH1";
 
 pub mod ix {
     pub const OPEN_MLDSA_RECEIPT_JOB: u8 = 30;
@@ -99,6 +107,9 @@ pub enum MldsaJobKind {
     /// `"DRGCHN/LEDGR/v1" || digest` under [`LEDGER_MLDSA44_CTX`], where `digest` is a
     /// [`crate::pool5_ledger::retain_digest`] or [`crate::pool5_ledger::ticket_spend_digest`].
     Ledger,
+    /// `"DRGCHN/LAYER/v1" || digest` under [`LAYER_RECEIPT_MLDSA44_CTX`], where `digest` is a
+    /// [`crate::hop_slash::HopReceipt::digest_in`].
+    LayerReceipt,
 }
 
 impl MldsaJobKind {
@@ -107,6 +118,7 @@ impl MldsaJobKind {
             Self::StreamReceipt => MLDSA_JOB_DISC,
             Self::FraudStatement => MLDSA_FRAUD_JOB_DISC,
             Self::Ledger => MLDSA_LEDGER_JOB_DISC,
+            Self::LayerReceipt => MLDSA_LAYER_JOB_DISC,
         }
     }
 
@@ -117,6 +129,8 @@ impl MldsaJobKind {
             Some(Self::FraudStatement)
         } else if disc == MLDSA_LEDGER_JOB_DISC {
             Some(Self::Ledger)
+        } else if disc == MLDSA_LAYER_JOB_DISC {
+            Some(Self::LayerReceipt)
         } else {
             None
         }
@@ -128,6 +142,7 @@ impl MldsaJobKind {
             Self::StreamReceipt => STREAM_RECEIPT_MLDSA44_CTX,
             Self::FraudStatement => FRAUD_STMT_MLDSA44_CTX,
             Self::Ledger => LEDGER_MLDSA44_CTX,
+            Self::LayerReceipt => LAYER_RECEIPT_MLDSA44_CTX,
         }
     }
 
@@ -137,6 +152,7 @@ impl MldsaJobKind {
             Self::StreamReceipt => stream_attest_message(digest),
             Self::FraudStatement => fraud_stmt_attest_message(digest),
             Self::Ledger => framed(LEDGER_ATTEST_DOMAIN, digest),
+            Self::LayerReceipt => framed(LAYER_ATTEST_DOMAIN, digest),
         }
     }
 
@@ -149,6 +165,7 @@ impl MldsaJobKind {
             Self::StreamReceipt => stream_attest_message_in(deployment, digest),
             Self::FraudStatement => fraud_stmt_attest_message_in(deployment, digest),
             Self::Ledger => framed_in(LEDGER_ATTEST_DEPLOYMENT_DOMAIN, deployment, digest),
+            Self::LayerReceipt => framed_in(LAYER_ATTEST_DEPLOYMENT_DOMAIN, deployment, digest),
         }
     }
 }

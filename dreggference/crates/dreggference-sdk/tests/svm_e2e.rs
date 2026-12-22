@@ -499,6 +499,7 @@ fn stage_pq(
         MldsaJobKind::StreamReceipt => ix_open_mldsa_receipt_job(program, &owner, operator, receipt_digest),
         MldsaJobKind::FraudStatement => ix_open_mldsa_fraud_stmt_job(program, &owner, operator, receipt_digest),
         MldsaJobKind::Ledger => panic!("ledger jobs are deployment-bound: pool5_ledger_litesvm opens them"),
+        MldsaJobKind::LayerReceipt => panic!("layer jobs are deployment-bound: the program's hop_slash_litesvm opens them"),
     };
     send_tx(svm, &[open], challenger, &[challenger]);
     for ix in ixs_write_mldsa_receipt_job(program, &owner, receipt_digest, att) {

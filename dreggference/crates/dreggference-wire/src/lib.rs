@@ -26,6 +26,7 @@ pub mod coreceipt_flash;
 pub mod fiat_escrow;
 pub mod ed25519_strict;
 pub mod ed448_slash;
+pub mod hop_slash;
 pub mod interchain;
 pub mod solana_fill;
 pub use dregg_mldsa44 as mldsa44;

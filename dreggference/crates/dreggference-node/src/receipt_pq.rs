@@ -102,6 +102,16 @@ impl ReceiptPqKey {
         self.attest_kind_in(MldsaJobKind::Ledger, deployment, digest)
     }
 
+    /// Sign the receipt of one native-float matrix product
+    /// ([`dreggference_wire::hop_slash::HopReceipt`]) in `deployment`.
+    pub fn attest_layer_in(
+        &self,
+        deployment: &DeploymentDomain,
+        receipt: &dreggference_wire::hop_slash::HopReceipt,
+    ) -> PqAttestation {
+        self.attest_kind_in(MldsaJobKind::LayerReceipt, deployment, &receipt.digest_in(sha256, deployment))
+    }
+
     fn attest_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> PqAttestation {
         let sig = ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(digest), kind.ctx())
             .expect("short ML-DSA-44 context");

@@ -132,6 +132,23 @@ pub fn ix_open_mldsa_ledger_job_in(
     Some(ix)
 }
 
+/// Open a deployment-bound job verifying `operator`'s `ML-DSA-44` receipt for one native-float matrix
+/// product (`"DRGCHN/LAYER/v2" || program || genesis || digest`), `digest` a
+/// [`dreggference_wire::hop_slash::HopReceipt::digest_in`]. The slash accepts no other form.
+pub fn ix_open_mldsa_layer_job_in(
+    program: &Address,
+    cluster_genesis: &[u8; 32],
+    owner: &Address,
+    operator: &Address,
+    digest: &[u8; 32],
+) -> Option<Instruction> {
+    let opcode = dreggference_wire::hop_slash::ix::OPEN_MLDSA_LAYER_JOB;
+    let data = encode_open_job_in(opcode, digest, cluster_genesis)?;
+    let mut ix = ix_open_mldsa_job(opcode, program, owner, operator, digest);
+    ix.data = data.to_vec();
+    Some(ix)
+}
+
 fn validated_open(open: Instruction) -> Option<Instruction> {
     let (&op, body) = open.data.split_first()?;
     if !matches!(
@@ -139,6 +156,7 @@ fn validated_open(open: Instruction) -> Option<Instruction> {
         ix::OPEN_MLDSA_RECEIPT_JOB
             | ix::OPEN_MLDSA_FRAUD_STMT_JOB
             | dreggference_wire::pool5_ledger::ix::OPEN_MLDSA_LEDGER_JOB
+            | dreggference_wire::hop_slash::ix::OPEN_MLDSA_LAYER_JOB
     ) {
         return None;
     }

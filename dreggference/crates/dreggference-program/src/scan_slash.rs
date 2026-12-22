@@ -37,7 +37,7 @@ fn sha(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// The header of an initialized evidence account owned by `owner`.
-fn load_evidence(
+pub(crate) fn load_evidence(
     account: &AccountView,
     program: &Address,
     owner: &AccountView,

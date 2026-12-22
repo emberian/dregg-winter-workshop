@@ -60,6 +60,12 @@ pub(crate) fn open_ledger(program: &Address, accounts: &mut [AccountView], body:
     open_kind(program, accounts, body, MldsaJobKind::Ledger)
 }
 
+/// `OPEN_MLDSA_LAYER_JOB` (`49`): an operator's receipt for one native-float matrix product
+/// ([`dreggference_wire::hop_slash`]); same body and accounts as [`open`].
+pub(crate) fn open_layer(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    open_kind(program, accounts, body, MldsaJobKind::LayerReceipt)
+}
+
 fn open_kind(
     program: &Address,
     accounts: &mut [AccountView],
