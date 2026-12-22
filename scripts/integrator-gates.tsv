@@ -421,3 +421,4 @@ ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_ch
 vfhe1	dsig-lattice-pcs	lib	-	conf_transfer lnp_lite	light	-	-
 ssq9-mldsa-dovetail	dsig-lattice-pcs	lib	keccak	dovetail	light	-	-
 ssq9-mldsa-dovetail	dsig-realcrypto	lib	-	mldsa65_dovetail	light	-	-
+gpu2-bit-outerlab	dsig-lattice-pcs	lib	vulkan	gpu:: dovetail_lift:: fastbool_packed_sumcheck	light	-	-
