@@ -83,14 +83,14 @@ the builders.
 
 ## Measured
 
-On dregg-forge (16 vCPU, shared, not a bench core), test profile (`opt-level = 3`, debug assertions on); a `measure` build follows.
+On dregg-forge (16 vCPU, shared, not an isolated bench core), `measure` profile, three runs under the bench lock.
 
 | | |
 |---|---|
-| A payment at the payee's meter | 5.4 million a second, one thread, 32 bytes each |
-| 100,000 payments settled | one leg of one action; the batch with it, the funding and the refund received in 31 ms |
-| A clock of two slots of 65,536 steps | made in 28 ms, replayed in 24 ms |
-| The recovery test: a batch of seven wallet moves and one with stripped signatures, proved and received | 0.9 s |
+| A payment at the payee's meter | 5.6 to 5.8 million a second, one thread, 32 bytes each |
+| 100,000 payments settled | one leg of one action; the batch with it, the funding and the refund received in 24 to 33 ms |
+| A clock of two slots of 65,536 steps | made in 22 to 32 ms, replayed in 11 to 28 ms |
+| The recovery tests: a batch of seven wallet moves and one with stripped signatures, proved and received | 0.9 to 1.0 s |
 
 ## Open
 
