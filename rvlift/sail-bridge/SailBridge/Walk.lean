@@ -286,6 +286,7 @@ def step (c : Ctx) (g : MVarId) : MetaM (Option MVarId) := g.withContext do
   unless ty.isAppOfArity ``Wp 4 do return none
   let #[α, m, σ, P] := ty.getAppArgs | return none
   let goal (α m σ P : Expr) := mkAppN (mkConst ``Wp) #[α, m, σ, P]
+  let σT ← inferType σ
   let sub (t : Expr) (k : Expr → MetaM Expr) : MetaM (Option MVarId) := do
     let n ← mkFreshExprSyntheticOpaqueMVar t (← g.getTag)
     g.assign (← k n); return some n.mvarId!
@@ -302,6 +303,9 @@ def step (c : Ctx) (g : MVarId) : MetaM (Option MVarId) := g.withContext do
         return mkAppN (mkConst ``wk_assoc) #[αy, αx, α, σ, y, h, f, P, n]
     if let some a := isPure x then
       return ← wp α (app1 f a) σ P fun n => return mkAppN (mkConst ``wk_pure) #[αx, α, σ, a, f, P, n]
+    if x.isAppOf ``SailME.run || x.isAppOf ``Sail.ArchSem.PreSail.PreSailME.run then
+      let Q := Expr.lam `a αx (.lam `σ' σT (goal α (app1 f (.bvar 1)) (.bvar 0) P) .default) .default
+      return ← wp αx x σ Q fun n => return mkAppN (mkConst ``wp_bind) #[αx, α, σ, x, f, P, n]
     let ok (a σ' h : Expr) := wp α (app1 f a) σ' P fun n =>
       return mkAppN (mkConst ``wk_ok) #[αx, α, σ, σ', x, f, a, P, h, n]
     if x.isAppOf ``readReg || x.isAppOf ``Sail.ArchSem.PreSail.readReg then
