@@ -784,11 +784,12 @@ pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_qu
 /// `DagPcd` causal cones), 220 classical bits, 384-bit digests, 20 grinding bits.
 pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20, field_bits: 320 };
 
-/// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Everyday80`]
+/// Security profile selector for hiding binary-slab proofs, by the target of its uniform coset
+/// `BinPcs` opening ([`BinZkProfile::bin_target`]): [`crate::pcs::BinTarget::Everyday80`]
 /// (`Everyday80`: its own rows at the destination its protocol names, 32-byte digests),
-/// [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), or
-/// [`crate::pcs::BinTarget::Qrom148`] (`Qrom148`, `+20`-bit recursive causal-cone headroom) under
-/// uniform coset `BinPcs`.
+/// [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), [`crate::pcs::BinTarget::Qrom148`]
+/// (`Qrom148`, `+20`-bit recursive causal-cone headroom), or [`crate::pcs::BinTarget::Common128`]
+/// (`Common128`: its own rows at the destination, 32-byte digests).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BinZkProfile {
     /// The default tier: `2^-80` against `2^40` quantum queries and `2^-104` against `2^64`
@@ -801,22 +802,42 @@ pub enum BinZkProfile {
     /// coset `BinPcs`: `+20`-bit union-bound headroom for `<= 2^20`-node `DagPcd` trees achieving
     /// zero-loss 128-bit whole-tree QROM security).
     Qrom148,
+    /// The level deployed hash-based proof systems report (`BinTarget::Common128` under uniform
+    /// coset `BinPcs`): every round's error at most `2^-128` at the Johnson radius, grinding
+    /// credited in full, no adversary query budget, 32-byte digests; the hiding rows of the
+    /// destination (Lean `commonHidingChainRows`, `commonHidingOffchainRows`).
+    Common128,
 }
 
 impl BinZkProfile {
-    /// The profile's legacy target descriptor in the shared accounting.
+    /// The target the profile's uniform opening (`ZKU1`) enforces: `Everyday80` and `Common128`
+    /// their own tiers, `Standard128` 128-bit QROM (`Qrom128`), `Qrom148` 148-bit QROM.
     #[inline]
-    pub const fn target(self) -> HidingTarget {
+    pub const fn bin_target(self) -> crate::pcs::BinTarget {
         match self {
-            Self::Everyday80 => EVERYDAY80,
-            Self::Standard128 => STANDARD128,
-            Self::Qrom148 => QROM148,
+            Self::Everyday80 => crate::pcs::BinTarget::Everyday80,
+            Self::Standard128 => crate::pcs::BinTarget::Qrom128,
+            Self::Qrom148 => crate::pcs::BinTarget::Qrom148,
+            Self::Common128 => crate::pcs::BinTarget::Common128,
         }
     }
 
+    /// The profile's descriptor in the unique-decoding hiding accounting ([`hiding_meets`]);
+    /// `Common128` charges no query budget and has none.
+    #[inline]
+    pub const fn target(self) -> Option<HidingTarget> {
+        match self {
+            Self::Everyday80 => Some(EVERYDAY80),
+            Self::Standard128 => Some(STANDARD128),
+            Self::Qrom148 => Some(QROM148),
+            Self::Common128 => None,
+        }
+    }
+
+    /// The Merkle digest width of the profile's opening, in bytes (its target's).
     #[inline]
     pub const fn digest_bytes(self) -> usize {
-        (self.target().digest_bits / 8) as usize
+        self.bin_target().digest_width().bytes()
     }
 
     #[inline]
@@ -825,6 +846,7 @@ impl BinZkProfile {
             Self::Everyday80 => 0,
             Self::Standard128 => 1,
             Self::Qrom148 => 2,
+            Self::Common128 => 3,
         }
     }
 
@@ -834,6 +856,7 @@ impl BinZkProfile {
             0 => Some(Self::Everyday80),
             1 => Some(Self::Standard128),
             2 => Some(Self::Qrom148),
+            3 => Some(Self::Common128),
             _ => None,
         }
     }

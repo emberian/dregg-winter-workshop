@@ -1,6 +1,7 @@
 import Dsig.Spine.UniformZkByteCodec
 import Dsig.Spine.UniformZkVerifySound
 import Dsig.ConcreteSecurity.EverydayRows
+import Dsig.ConcreteSecurity.CommonRows
 import Dsig.ConcreteSecurity.Destination
 import Dsig.ConcreteSecurity.HidingRows
 import Dsig.Tactics.StdAxioms
@@ -18,6 +19,8 @@ byte-for-byte on real `SLP1` + `ZKU1` hiding `UniformPlan` `SlabCircuitProof` wi
    32-byte digests, its plans the hiding rows of the destination (`everydayHidingRows dest`:
    `everydayHidingChainRows` at `chain`, the default, `everydayHidingOffchainRows` at `offchain`)
    tried in order;
+   `Common128` -> `Common128`, tag 4, 32-byte digests, its plans the hiding rows of the destination
+   (`commonHidingRows dest`) tried in order;
    `Standard128` -> `Qrom128`, its plans the `qrom128` rows of `hidingRows` (Rust `HIDING_ROWS`),
    `Qrom148` -> wire `targetTag = 3` with elevated QROM-148 query
    schedules modeled at `Target.qrom128` for `bv ∈ {19, 20}`, both at 48 bytes), the stage-0 Merkle
@@ -51,7 +54,7 @@ open Dsig.Spine (laneDot)
 open Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkVerifySound (UniformPlanSpec)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayHidingChainRows
-  everydayHidingOffchainRows Destination hidingRows)
+  everydayHidingOffchainRows commonHidingChainRows commonHidingOffchainRows Destination hidingRows)
 open Dsig.Compiler.SlabCircuit
 
 /-! ## 1. Security Profiles & `UniformPlan` (`J = 16`) Configuration -/
@@ -112,7 +115,8 @@ round-by-round level + its envelopes), `uniformRows = 16`, and canonical
 def planDeployableValid (u : UniformPlanConfig) : Bool :=
   u.planShapeValid &&
   decide (u.row ∈ shippedRows ∨ u.row ∈ hidingRows ∨ u.row ∈ everydayHidingChainRows ∨
-    u.row ∈ everydayHidingOffchainRows) &&
+    u.row ∈ everydayHidingOffchainRows ∨ u.row ∈ commonHidingChainRows ∨
+    u.row ∈ commonHidingOffchainRows) &&
   u.row.meets &&
   decide (u.uniformRows = 16) &&
   decide (u.padBits = ceilLog2 (u.row.queries + 2))
@@ -170,13 +174,19 @@ def everydayHidingRows : Destination → List Row
   | .chain => everydayHidingChainRows
   | .offchain => everydayHidingOffchainRows
 
+/-- The Common128 hiding rows at a destination (`hiding_plans(bv, Common128, dest)`). -/
+def commonHidingRows : Destination → List Row
+  | .chain => commonHidingChainRows
+  | .offchain => commonHidingOffchainRows
+
 /-- The hiding rows a profile's plans come from at a destination (`hiding_plans(bv, target, dest)`):
-`everyday80` its own rows of the destination, `standard128` the `qrom128` rows of `hidingRows`
-(Rust `HIDING_ROWS`), `qrom148` none. -/
+`everyday80` and `common128` their own rows of the destination, `standard128` the `qrom128` rows
+of `hidingRows` (Rust `HIDING_ROWS`), `qrom148` none. -/
 def hidingRowsFor (dest : Destination) : BinZkProfile → List Row
   | .everyday80 => everydayHidingRows dest
   | .standard128 => hidingRows
   | .qrom148 => []
+  | .common128 => commonHidingRows dest
 
 /-- The plans `select_uniform_plan` tries at a size for a destination, in order: each hiding row of
 the size and the profile's target (`hidingRowsFor`), or, when there is none, the plan of
@@ -612,7 +622,8 @@ theorem UniformPlanConfig.planDeployableValid_iff (u : UniformPlanConfig) :
     u.planDeployableValid = true ↔
       u.planShapeValid = true ∧
       (u.row ∈ shippedRows ∨ u.row ∈ hidingRows ∨ u.row ∈ everydayHidingChainRows ∨
-        u.row ∈ everydayHidingOffchainRows) ∧
+        u.row ∈ everydayHidingOffchainRows ∨ u.row ∈ commonHidingChainRows ∨
+        u.row ∈ commonHidingOffchainRows) ∧
       u.row.meets = true ∧
       u.uniformRows = 16 ∧
       u.padBits = ceilLog2 (u.row.queries + 2) := by
@@ -662,6 +673,9 @@ theorem uniformPlanForSlab128_valid (bv : Nat) (p : BinZkProfile) (u : UniformPl
     injection h with hEq
     subst hEq
     cases p <;> simp only at hOpt
+    · split at hOpt
+      · exact wrap _ _ hOpt
+      · cases hOpt
     · split at hOpt
       · exact wrap _ _ hOpt
       · cases hOpt

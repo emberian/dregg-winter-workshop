@@ -37,14 +37,6 @@ pub const fn umem_bit_vars(log_k: usize) -> usize {
     LANE_VARS + log_k + 1
 }
 
-#[inline]
-const fn umem_target(profile: BinZkProfile) -> BinTarget {
-    match profile {
-        BinZkProfile::Everyday80 => BinTarget::Everyday80,
-        BinZkProfile::Standard128 => BinTarget::Qrom128,
-        BinZkProfile::Qrom148 => BinTarget::Qrom148,
-    }
-}
 
 /// Resolved placement of `[M || B]` and the `2 * bv` one-time-pad bank slots inside row 0 of a
 /// `UniformPlan`.
@@ -65,7 +57,7 @@ pub fn umem_uniform_plan(log_k: usize, profile: BinZkProfile, dest: Destination)
     }
     let mem_words = 1usize << (log_k + 1);
     let min_bits = (umem_bit_vars(log_k) + 1).max(16);
-    let target = umem_target(profile);
+    let target = profile.bin_target();
     for plan in (min_bits..=40).flat_map(|bv| candidate_plans(bv, target, dest)) {
         let bv = plan.params.bit_vars;
         if plan.check_shape(1, plan.params.queries).is_none() {
@@ -226,7 +218,7 @@ impl UmemOpening {
             rounds.push([c0, c2]);
         }
         let val = r.ext()?;
-        let pcs = BinPcsProof::from_bytes(r.rest(), umem_target(profile).digest_width())?;
+        let pcs = BinPcsProof::from_bytes(r.rest(), profile.bin_target().digest_width())?;
         Some(Self { rounds, val, pcs })
     }
 }

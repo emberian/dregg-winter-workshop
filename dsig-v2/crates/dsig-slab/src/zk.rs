@@ -54,17 +54,13 @@ pub(crate) const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 
 
-/// The [`BinTarget`] enforced by the uniform opening (`ZKU1`) for a [`BinZkProfile`]:
-/// `Everyday80` takes its own tier (`Everyday80`, 32-byte digests),
-/// `Standard128` maps to 128-bit QROM (`Qrom128`, 48-byte digests), and `Qrom148` maps to
+/// The [`BinTarget`] enforced by the uniform opening (`ZKU1`) for a [`BinZkProfile`]
+/// ([`BinZkProfile::bin_target`]): `Everyday80` and `Common128` take their own tiers (32-byte
+/// digests), `Standard128` maps to 128-bit QROM (`Qrom128`, 48-byte digests), and `Qrom148` maps to
 /// 148-bit QROM (`Qrom148`, `+20`-bit headroom for `<= 2^20`-node recursive `DagPcd` cones).
 #[inline]
 pub const fn uniform_target(profile: BinZkProfile) -> BinTarget {
-    match profile {
-        BinZkProfile::Everyday80 => BinTarget::Everyday80,
-        BinZkProfile::Standard128 => BinTarget::Qrom128,
-        BinZkProfile::Qrom148 => BinTarget::Qrom148,
-    }
+    profile.bin_target()
 }
 
 #[cfg(any(test, feature = "test-tamper"))]
@@ -568,7 +564,7 @@ impl UniformBackend {
             let domain = match profile {
                 BinZkProfile::Standard128 => b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q56",
                 BinZkProfile::Everyday80 => b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q42",
-                BinZkProfile::Qrom148 => return Err(ZkSlabError::ProfileMismatch),
+                BinZkProfile::Qrom148 | BinZkProfile::Common128 => return Err(ZkSlabError::ProfileMismatch),
             };
             _t.absorb_header(LABEL_STATEMENT, domain);
         }
@@ -1413,8 +1409,9 @@ mod tests {
 
         let shapes = vec![co.hidden_shape(&layout).mask_shape(), wiring.hidden_shape(&layout).mask_shape()];
 
-        // Round-trip under both `Everyday80` (its own rows, 32-byte digests) and `Standard128` (Qrom128).
-        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        // Round-trip under `Everyday80` and `Common128` (their own rows, 32-byte digests) and
+        // `Standard128` (Qrom128).
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128, BinZkProfile::Common128] {
             let mut rng = XofRng::from_seed([0x21 ^ profile.id(); 32]);
             let mut tp = BinTranscript::new(b"uniform-rt");
             let mut sp = ZkSlabProver::commit_uniform(layout.clone(), &data, &shapes, b"stmt", profile, &PlanChoice::Table(Destination::Offchain), &mut rng, &mut tp).unwrap();

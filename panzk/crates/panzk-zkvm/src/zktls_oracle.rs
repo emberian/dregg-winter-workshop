@@ -74,11 +74,7 @@ pub struct ZkTlsOracleCaveat {
 
 impl ZkTlsOracleCaveat {
     pub fn digest(&self) -> Digest50 {
-        let profile: u8 = match self.profile {
-            BinZkProfile::Everyday80 => 0,
-            BinZkProfile::Standard128 => 1,
-            BinZkProfile::Qrom148 => 2,
-        };
+        let profile: u8 = self.profile.id();
         let request_flag = [u8::from(self.expected_request_commitment.is_some())];
         let request = self.expected_request_commitment.unwrap_or([0u8; 32]);
         let seq_flag = [u8::from(self.expected_record_seq.is_some())];
@@ -314,11 +310,7 @@ fn flagged_u64(value: Option<u64>) -> [u8; 9] {
 
 impl ZkTlsSessionOracleCaveat {
     pub fn digest(&self) -> Digest50 {
-        let profile: u8 = match self.profile {
-            BinZkProfile::Everyday80 => 0,
-            BinZkProfile::Standard128 => 1,
-            BinZkProfile::Qrom148 => 2,
-        };
+        let profile: u8 = self.profile.id();
         let mut request = [0u8; 33];
         if let Some(commitment) = self.expected_request_commitment {
             request[0] = 1;

@@ -40,6 +40,7 @@ fn profile_name(p: BinZkProfile) -> &'static str {
         BinZkProfile::Everyday80 => "Everyday80",
         BinZkProfile::Standard128 => "Standard128",
         BinZkProfile::Qrom148 => "Qrom148",
+        BinZkProfile::Common128 => "Common128",
     }
 }
 

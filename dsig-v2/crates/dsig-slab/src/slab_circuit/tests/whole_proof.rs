@@ -474,6 +474,31 @@ fn a_changed_bit_in_any_component_of_a_hiding_proof_is_refused() {
     }
 }
 
+/// `Common128` is a live profile: hiding and transparent proofs of a circuit with every coprocessor
+/// verify at it at both destinations, and a receiver at `Everyday80` refuses them. At `GF(2^192)`
+/// (`Target.fieldBits common128 = 192`) a circuit without arx programs or Keccak-f calls proves and
+/// verifies hiding and transparent too; a strict profile is refused there.
+#[test]
+fn common128_proofs_verify_at_both_fields() {
+    let (c, io, w) = circuit(SMALL, 6);
+    for dest in [Destination::Chain, Destination::Offchain] {
+        let h = hiding(&c, &io, &w, BinZkProfile::Common128, dest);
+        assert_eq!(verify_slab_circuit(&c, &io, CONTEXT, BinZkProfile::Common128, dest, &h), Ok(()), "{dest:?}");
+        assert!(verify_slab_circuit(&c, &io, CONTEXT, BinZkProfile::Everyday80, dest, &h).is_err(), "{dest:?}");
+        let t = transparent(&c, &io, &w, BinTarget::Common128, dest, true);
+        assert_eq!(verify_transparent_opened(&c, &io, CONTEXT, BinTarget::Common128, dest, &t, true), Ok(()), "{dest:?}");
+        assert!(verify_transparent_opened(&c, &io, CONTEXT, BinTarget::Everyday80, dest, &t, true).is_err(), "{dest:?}");
+    }
+    use dsig_binfield::BinExt192;
+    let (c, io, w) = circuit(Shape { sha: 0, keccak: 0, ..SMALL }, 7);
+    let rng = || XofRng::from_seed([0x73; 32]);
+    let h = prove_slab_circuit_at::<BinExt192>(&c, &io, &w, CONTEXT, BinZkProfile::Common128, DEST, &mut rng()).unwrap();
+    assert_eq!(verify_slab_circuit_at(&c, &io, CONTEXT, BinZkProfile::Common128, DEST, &h), Ok(()));
+    let t = prove_slab_circuit_transparent_at::<BinExt192>(&c, &io, &w, CONTEXT, BinTarget::Common128, DEST, &mut rng()).unwrap();
+    assert_eq!(verify_slab_circuit_transparent_at(&c, &io, CONTEXT, BinTarget::Common128, DEST, &t), Ok(()));
+    assert!(prove_slab_circuit_at::<BinExt192>(&c, &io, &w, CONTEXT, BinZkProfile::Standard128, DEST, &mut rng()).is_err());
+}
+
 #[cfg(feature = "vulkan")]
 mod gpu {
     use super::*;

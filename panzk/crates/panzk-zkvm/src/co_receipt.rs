@@ -633,11 +633,7 @@ impl SemBusPredicateDischarge {
             }
             SemBusDischargePayload::DefeasiblePolicy(cert) => {
                 out.u8(1);
-                out.u8(match cert.profile {
-                    BinZkProfile::Everyday80 => 0,
-                    BinZkProfile::Standard128 => 1,
-                    BinZkProfile::Qrom148 => 2,
-                });
+                out.u8(cert.profile.id());
                 out.raw(&cert.book_digest);
                 out.u64(cert.statement.entry_region);
                 out.u64(cert.statement.arg0);
@@ -693,12 +689,7 @@ impl SemBusPredicateDischarge {
                 SemBusDischargePayload::SemDslBook { stmt, proof }
             }
             1 => {
-                let profile = match r.u8()? {
-                    0 => BinZkProfile::Everyday80,
-                    1 => BinZkProfile::Standard128,
-                    2 => BinZkProfile::Qrom148,
-                    _ => return Err(WireError::Invalid("DefeasiblePolicyCert profile")),
-                };
+                let profile = BinZkProfile::from_id(r.u8()?).ok_or(WireError::Invalid("DefeasiblePolicyCert profile"))?;
                 let book_digest: [u8; BIN_DIGEST_BYTES] = r.arr()?;
                 let entry_region = r.u64()?;
                 let arg0 = r.u64()?;

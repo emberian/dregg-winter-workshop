@@ -328,11 +328,7 @@ impl TwistPageVk {
             segs.extend_from_slice(name.as_bytes());
             segs.extend_from_slice(&(*vars as u64).to_le_bytes());
         }
-        let profile = [match self.profile {
-            BinZkProfile::Everyday80 => 0u8,
-            BinZkProfile::Standard128 => 1,
-            BinZkProfile::Qrom148 => 2,
-        }];
+        let profile = [self.profile.id()];
         digest50(
             b"bushel.agent.twist.page.vk.v2",
             &[&segs, self.prefix.as_bytes(), &self.params.descriptor(), &profile],
@@ -458,11 +454,7 @@ impl HttpsToolSpec {
             &seq,
             &self.response_slice_offset.to_le_bytes(),
             &self.max_result_len.to_le_bytes(),
-            &[match self.profile {
-                BinZkProfile::Everyday80 => 0u8,
-                BinZkProfile::Standard128 => 1,
-                BinZkProfile::Qrom148 => 2,
-            }],
+            &[self.profile.id()],
         ]
         .concat()
     }
@@ -955,11 +947,7 @@ impl AgentPendingForm {
         let bounds = self
             .bounds
             .map_or(vec![0u8], |b| [&[1u8][..], &b.bytes()].concat());
-        let proof_kind = [match self.profile {
-            BinZkProfile::Everyday80 => 0u8,
-            BinZkProfile::Standard128 => 1,
-            BinZkProfile::Qrom148 => 2,
-        }];
+        let proof_kind = [self.profile.id()];
         digest50(
             b"bushel.agent.pending_form.v2",
             &[

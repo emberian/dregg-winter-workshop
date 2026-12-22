@@ -114,6 +114,7 @@ inductive BinZkProfile
   | everyday80
   | standard128
   | qrom148
+  | common128
   deriving DecidableEq, Repr
 
 namespace BinZkProfile
@@ -122,11 +123,13 @@ def id : BinZkProfile → Nat
   | .everyday80 => 0
   | .standard128 => 1
   | .qrom148 => 2
+  | .common128 => 3
 
 def ofId? : Nat → Option BinZkProfile
   | 0 => some .everyday80
   | 1 => some .standard128
   | 2 => some .qrom148
+  | 3 => some .common128
   | _ => none
 
 /-- The transcript tag of the opening's target (`uniform_target(profile).transcript_tag()`). -/
@@ -134,12 +137,14 @@ def targetTag : BinZkProfile → Nat
   | .everyday80 => 5
   | .standard128 => 1
   | .qrom148 => 3
+  | .common128 => 4
 
 /-- The target of the plan rows (`uniform_target`; `qrom148` takes the `qrom128` rows' shape). -/
 def planTarget : BinZkProfile → Target
   | .everyday80 => .everyday80
   | .standard128 => .qrom128
   | .qrom148 => .qrom128
+  | .common128 => .common128
 
 /-- The opening's Merkle digest width: its plan rows' (`uniform_target(profile).digest_width()`). -/
 def digestBytes (p : BinZkProfile) : Nat := p.planTarget.digestBytes
