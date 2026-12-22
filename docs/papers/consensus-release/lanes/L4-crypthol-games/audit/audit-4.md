@@ -371,7 +371,7 @@ Lines 109-110 and 398-411: accurate. Line 404 could add "both books within the l
 - **Late corruption for construction A**: `<scratchpad>/late/isa/late/Secrecy_Adaptive.thy` (50 kB, written at 01:50), not in the tree or ROOT. A build at 01:43 failed with a type error. Not audited.
 - **Second TSKE round**: `<scratchpad>/tske2/work/` has `TSKE_Dealers.thy`, `TSKE_KEM.thy`, `TSKE_Signs.thy` and `lattice/Lattice_Hints.thy`, written 01:42–01:50, not in the tree or ROOT. Not audited. `Lattice_Hints` appears to address target-5 P2-1.
 
-`<scratchpad>` = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c55-f724-72e3-96cf-5045f8881bd7/scratchpad`.
+`<scratchpad>` = `SCRATCH`.
 
 ---
 

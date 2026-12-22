@@ -236,8 +236,8 @@ Nothing found suggests it fails.
 
 ## 7. Build
 
-The four theories are checked on hbox (Isabelle2026, `threads=6`, one build at a time behind the lane lock),
-directory `/home/hbox/lanes/consA-rest/hash/`, lane-private sessions on the lane's snapshot heap `CAR_A` (all 34
+The four theories are checked on server-A (Isabelle2026, `threads=6`, one build at a time behind the lane lock),
+directory `WORK/consA-rest/hash/`, lane-private sessions on the lane's snapshot heap `CAR_A` (all 34
 theories of `Consensus_Release_A` as the workshop tree had them at 04:40):
 
 ```
@@ -251,7 +251,7 @@ build-h2.log   CAR_HASH_3: theory CAR_HASH_3.Secrecy_Adaptive_Hash_Policy 100% (
                Finished at Tue Dec 22 06:24:53 GMT-5 2026
 ```
 
-Command: `isa.sh -hash /home/hbox/lanes/consA-rest/hash h1 -b -d ../base -d . CAR_HASH_2 CAR_HASH_3`, then the
+Command: `isa.sh -hash WORK/consA-rest/hash h1 -b -d ../base -d . CAR_HASH_2 CAR_HASH_3`, then the
 same with tag `h2` for `CAR_HASH_3` alone after three fixes in the policy theory.
 
 - Each built file differs from the delivered file in its import line and nothing else (session qualifiers:
@@ -267,10 +267,10 @@ same with tag `h2` for `CAR_HASH_3` alone after three fixes in the policy theory
 
 - **Not built by this part:** the four files with their unqualified imports inside one session beside the 34
   theories (that needs all of `Consensus_Release_A` rebuilt, thirteen minutes of the lane's single queue on
-  hbox tonight; it is the parent's build under the session's own name). The first three theories were also green
+  server-A tonight; it is the parent's build under the session's own name). The first three theories were also green
   on the Mac before the lane left it (builds 7 and 10 there, same sources).
 - Builds submitted: ten on the Mac for the first three theories (1 stopped by me as looping, 2 to 5, 8 and 9 red on
-  proofs that were then fixed, 6, 7 and 10 green), two on hbox (h1 green for `CAR_HASH_1`, `CAR_HASH_2` and red
+  proofs that were then fixed, 6, 7 and 10 green), two on server-A (h1 green for `CAR_HASH_1`, `CAR_HASH_2` and red
   for `CAR_HASH_3`; h2 green).
 
 ## 8. Files
@@ -323,5 +323,5 @@ premises and ask every kind of query, with stage 1 hashing the seed it obtained 
   `fastforce` in `horc_mono`), by its PID file, process group 68064 (`timeout 2h … isabelle build … CAR_HASH_1`,
   read with `ps` first). Build 11 (`CAR_HASH_3`) ended without a result when ember stopped the Mac's Isabelle
   processes; build 12 was refused by the disabled helper. Nothing of this part runs there.
-- hbox: `/home/hbox/lanes/consA-rest/hash/` (sources `src/`, build copies `b1`–`b3`, logs), heaps `CAR_HASH_1`,
+- server-A: `WORK/consA-rest/hash/` (sources `src/`, build copies `b1`–`b3`, logs), heaps `CAR_HASH_1`,
   `CAR_HASH_2`, `CAR_HASH_3`. No process stopped there.

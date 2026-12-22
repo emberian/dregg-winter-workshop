@@ -339,7 +339,7 @@ Finished at Tue Dec 22 04:36:17 GMT-5 2026
 - `Consensus_Release_A`: 34 theories checked (15,142 lines), every theory the session lists.
   `Consensus_Coupling`: 7 theories, with `Round_Key`. Command: `isabelle build -v -o threads=6 -b -d .
   Consensus_Release_A Consensus_Coupling`. Log on the bench host:
-  `/home/ember/mdpool/isabelle/work/consA-sync/real/build-real.log`.
+  `ISABELLE/work/consA-sync/real/build-real.log`.
 - `ROOT`: only the theory list of `Consensus_Release_A` changed. Now, in order: Primitives, Formula_Sharing,
   Construction_A, Evidence, Secrecy, Secrecy_ROM, Scheme, GGM, Secrecy_GGM, Linear_Release, Route_M,
   Route_M_CCA, **Route_M_Code, Route_M_Tags**, Framing_GGM, Modes, Tickets, **Tickets_Adaptive,
@@ -401,7 +401,7 @@ linear release, `pqtr-a-2.md`, `OUTLINE-NOTES.md` part 3).
 
 ## Machines and processes
 
-- Bench host: lane directory `/home/ember/mdpool/isabelle/work/consA-sync/` (sources, logs; subdirectories
+- Bench host: lane directory `ISABELLE/work/consA-sync/` (sources, logs; subdirectories
   `main`, `p1`, `p1r`, `int`, `int2`, `real` and the forks' `leaf`, `tix`, `adapt`, `rk`) and lane-private
   heaps `CSY_*` in the shared store; Rust copies `pqtr-lanes/consA-sync`, `consA-sync-mut` and the forks'
   `consA-sync-*` with their `target-*` directories. Nothing of the lane is running there. Nothing was removed.

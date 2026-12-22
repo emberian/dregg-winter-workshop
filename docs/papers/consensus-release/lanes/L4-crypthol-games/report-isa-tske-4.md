@@ -1,6 +1,6 @@
 # TSKE: generation as coded, release after decision, and the slot KEM over a random oracle, in one theorem
 
-22 December 2026. Lane `tske-e2e`, continuing `report-isa-tske-3.md` (the composed theorem) and `report-isa-fo.md` (Fujisaki–Okamoto and the slot KEM). Isabelle2026 + AFP 2026-12-20 on persvati. The workshop tree is not committed.
+22 December 2026. Lane `tske-e2e`, continuing `report-isa-tske-3.md` (the composed theorem) and `report-isa-fo.md` (Fujisaki–Okamoto and the slot KEM). Isabelle2026 + AFP 2026-12-20 on server-B. The workshop tree is not committed.
 
 Tags: **[PROVED]** in the green build of §5. **[READ]** read at the place named. **[ARGUED]** my argument, not machine-checked. **[NOT DONE]**.
 
@@ -116,7 +116,7 @@ Theory `tske_e2e/TSKE_Total.thy` (generic: any session of `Composed_Keygen.compo
 
 Changed: `fo/FO_Transform.thy`, `tske_cca/TSKE_CCA.thy`, `tske_cca/TSKE_CCA_Release.thy` (`dec pk sk`, `vec_of pk sk`); header text of `tske/TSKE_Release.thy`, `tske/TSKE_KEM.thy`, `tske_cca/TSKE_CCA.thy`, `tske_compose/TSKE_Compose.thy`, and the comment at `projection_proof` in `lattice/Lattice_Assumptions.thy`. Deleted: `tske/TSKE_FO.thy`. `ROOT`: `TSKE_FO` removed from `TSKE_Release`; one session added, `TSKE_E2E in tske_e2e = TSKE_Compose` with `sessions TSKE_CCA TSKE_Release FO_Transform Lattice_Assumptions`.
 
-**Build.** **f2, persvati, rc 0, 22 December 06:00 EST.** No `sorry`, no `quick_and_dirty`.
+**Build.** **f2, server-B, rc 0, 22 December 06:00 EST.** No `sorry`, no `quick_and_dirty`.
 
 ```
 Finished TSKE_Release (0:01:58 elapsed time)
@@ -132,7 +132,7 @@ What was built, exactly.
 - **The parents are the tree as it was at 04:25 EST** (`threshold_mlkem/`, `coupling/`, `mpc_adaptive/`, `mpc_active/`, `e2e/`). Since then another lane changed `e2e/Availability.thy` and added `e2e/Release_Decoder.thy` to `Release_E2E`. A build against the tree of 05:35 (f1) did not get past that session: one `by` at line 1263 of `Release_Decoder.thy` ran for 200 seconds without ending, and I stopped my build (process group 3782904). So `TSKE_Compose` and `TSKE_E2E` are **not** built on the current `Release_E2E`; nothing of mine depends on the two changed files, but that is not a build.
 - Not built: `Lattice_Assumptions` as a session of its own (its three theories that the TSKE sessions import are checked inside `TSKE_Release`; `Lattice_Rank1` is not).
 
-How the sessions were built under their own names without writing the shared heaps: a lane-private Isabelle user home (`/home/ember/mdpool/isabelle/work/tske-e2e/home`) with copies of the five base heaps (HOL-Analysis, HOL-Probability, Probabilistic_While, CryptHOL, Game_Based_Crypto, 686 MB). The sources are the tree's, unrenamed, with the tree's ROOT.
+How the sessions were built under their own names without writing the shared heaps: a lane-private Isabelle user home (`ISABELLE/work/tske-e2e/home`) with copies of the five base heaps (HOL-Analysis, HOL-Probability, Probabilistic_While, CryptHOL, Game_Based_Crypto, 686 MB). The sources are the tree's, unrenamed, with the tree's ROOT.
 
 Scripts and the lane ROOT used during development (it has a helper session `TE_Mid` so that a rebuild of `TSKE_E2E` does not recheck the FO and TSKE theories): `lanes/L4-crypthol-games/isa-tske4-logs/`.
 
@@ -168,7 +168,7 @@ In the order I would take them.
 
 - **Read.** The two predecessor reports in full; `TSKE_Compose.thy`, `TSKE_Compose_2f.thy`, `TSKE_Compose_Shape.thy`, `Composed_Keygen.thy`, `TSKE_CCA_Release.thy`, `TSKE_KEM.thy`, `TSKE_Signs.thy`, `Lattice_Hints.thy` in full; `TSKE_CCA.thy` (all statements, the instance); `Attempts.thy` (definitions of the game and the simulator, the two locales); `Threshold_Release.thy` to line 278; `Coupled_Release.thy` to line 120; `Random_Function.thy` lines 80–200; `FO_Transform.thy` (the locale, the definitions, the theorem statement); `TSKE_Dealers.thy` (statements); `params.rs` in full; `params.py` and `lemma.py` at the lines named in §4; the TSKE headings of `audit-4.md` (P1-7, P1-8) and the TSKE lines of `audit-4-astra.md`.
 - **Not read.** The proofs of `FO_Transform` and `Attempts`; `Adaptive_Core`, `Adaptive_Sim` beyond the definitions I use; `TSKE_DKG`, `TSKE_Verify`, `TSKE_Avail`, `TSKE_Generation`; `Lattice_Sampling`, `Lattice_Rank1`; the crate beyond `params.rs`; `main.tex`; ENP24 and HHK17.
-- **Builds.** persvati, one at a time, 31 in all (p0, d1, e1–e15, s1–s3, g1–g3, f1, f2). Two were stopped by me, each by its PID file's process group after reading `ps` for it: g1 (group 3626052), looping in a rewrite of mine whose right side contained its left, and f1 (group 3782904), waiting in another lane's theory (§5). hbox was at load 107 with its three slots held when I started and the Mac at 142, so nothing was built on either.
-- **Machines.** persvati: `/home/ember/mdpool/isabelle/work/tske-e2e/` (sources, logs, and the private Isabelle home with its heaps, about 1 GB). Left in place; it is this lane's and can be removed.
+- **Builds.** server-B, one at a time, 31 in all (p0, d1, e1–e15, s1–s3, g1–g3, f1, f2). Two were stopped by me, each by its PID file's process group after reading `ps` for it: g1 (group 3626052), looping in a rewrite of mine whose right side contained its left, and f1 (group 3782904), waiting in another lane's theory (§5). server-A was at load 107 with its three slots held when I started and the Mac at 142, so nothing was built on either.
+- **Machines.** server-B: `ISABELLE/work/tske-e2e/` (sources, logs, and the private Isabelle home with its heaps, about 1 GB). Left in place; it is this lane's and can be removed.
 - **Shared files.** `isabelle/ROOT` (TSKE lines only), the files listed in §5, this report, `isa-tske4-logs/`. pqtr: `papers/tske/OUTLINE-NOTES.md` (appended). Nothing committed.
 - **Bus.** Two messages to the code lane (18938 to `tske-code`; an earlier one to `tske-pool`, which has a successor). One message from it read (18928).

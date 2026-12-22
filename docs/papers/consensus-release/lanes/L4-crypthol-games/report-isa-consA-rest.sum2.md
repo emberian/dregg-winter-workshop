@@ -16,7 +16,7 @@ evaluated and has no premise), and a member's key for the tag is a fresh indepen
 **Not done:** the second goal, the same statement with each member's key from its GGM tree and corruption
 returning the member's master. Not started.
 
-Five new theories, 2,355 lines, no existing file touched. Last green builds on hbox: the lane session at 08:03
+Five new theories, 2,355 lines, no existing file touched. Last green builds on server-A: the lane session at 08:03
 and a rehearsal of the delivered files, byte-identical, inside the whole of `Consensus_Release_A` at 13:21.
 
 ## The statement
@@ -290,7 +290,7 @@ Must not be claimed:
 
 ## Files
 
-In `S/sum2/deliver/` with S = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`
+In `S/sum2/deliver/` with S = `SCRATCH`
 (for the parent to put into `docs/papers/consensus-release/isabelle/`; nothing was written into the workshop tree
 but this report):
 
@@ -316,11 +316,11 @@ Names this part adds that a later theory could meet: global `exec_cut`, `uniform
 
 ## Builds
 
-All on hbox through the lane helper (`/home/hbox/lanes/consA-rest/isa.sh -sum2 …`: lane lock, then a build slot,
-24G cap, threads 6). Nothing was built on the Mac or on persvati.
+All on server-A through the lane helper (`WORK/consA-rest/isa.sh -sum2 …`: lane lock, then a build slot,
+24G cap, threads 6). Nothing was built on the Mac or on server-B.
 
 ```
-sum2/build-B7.log      isa.sh -sum2 /home/hbox/lanes/consA-rest/sum2 B7 -d ../base -d . CAR_SUM2_1
+sum2/build-B7.log      isa.sh -sum2 WORK/consA-rest/sum2 B7 -d ../base -d . CAR_SUM2_1
   session CAR_SUM2_1 in ro = CAR_SUM2_L + the five theories (lane copies, qualified imports)
   CAR_SUM2_1: theory CAR_SUM2_1.Route_M_Late_RO 100% (24.457s cumulated time)
   CAR_SUM2_1: theory CAR_SUM2_1.Route_M_Late_RO_Exact 100% (19.560s cumulated time)
@@ -330,17 +330,17 @@ sum2/build-B7.log      isa.sh -sum2 /home/hbox/lanes/consA-rest/sum2 B7 -d ../ba
   Finished CAR_SUM2_1 (0:00:45 elapsed time, 0:00:54 cpu time, factor 1.20)
   Finished at Tue Dec 22 08:03:01 GMT-5 2026
 
-sum2/rehearsal/build-R1.log   isa.sh -sum2 /home/hbox/lanes/consA-rest/sum2/rehearsal R1 -d ../../base -d . CAR_SUM2_R
+sum2/rehearsal/build-R1.log   isa.sh -sum2 WORK/consA-rest/sum2/rehearsal R1 -d ../../base -d . CAR_SUM2_R
   session CAR_SUM2_R = CAR_Base + the 34 theories of the snapshot, part SUM's three delivered files and the
-  five files of deliver/, byte-identical (md5 checked on hbox), in one directory, imports unqualified
+  five files of deliver/, byte-identical (md5 checked on server-A), in one directory, imports unqualified
   Finished CAR_SUM2_R (0:01:16 elapsed time, 0:05:46 cpu time, factor 4.52)
   Finished at Tue Dec 22 13:21:25 GMT-5 2026
 ```
 
 Nine builds in all: `L1` stopped while queued (see Processes); `B1` replaced before it ran by a sync (it then
 failed on the `ROOT`: two sessions in one directory); `B2` to `B6` red on proofs; `B7` green; `R1` green. The
-session `CAR_SUM2_L` (part SUM's `Route_M_Late` with a qualified import) has a stored heap on hbox; the two
-sessions above have none. Most of the wall time between 06:00 and 08:03 was the queue: the lane lock and hbox's
+session `CAR_SUM2_L` (part SUM's `Route_M_Late` with a qualified import) has a stored heap on server-A; the two
+sessions above have none. Most of the wall time between 06:00 and 08:03 was the queue: the lane lock and server-A's
 three build slots.
 
 What the red builds were, for whoever works on these theories next: a fact `A[OF B]` where `B` has premises keeps
@@ -351,11 +351,11 @@ one-formula premise `stk gd Oc`); `simp` does not rewrite inside the branches of
 ## Processes
 
 This part was paused by a usage limit from about 08:00 to 13:19, after build `B7` had been submitted and before
-its result was read. On resuming, the md5s of the five theories on hbox and on the Mac were compared with each
+its result was read. On resuming, the md5s of the five theories on server-A and on the Mac were compared with each
 other and with `deliver/` (equal up to the two import lines), and the rehearsal was built.
 
-One process was stopped by this part: my own queued build `L1` on hbox (PID file
-`/home/hbox/lanes/consA-rest/sum2/build-L1.pid`, group leader 1619963, `timeout 3h bash -c … CAR_SUM2_L`, still
+One process was stopped by this part: my own queued build `L1` on server-A (PID file
+`WORK/consA-rest/sum2/build-L1.pid`, group leader 1619963, `timeout 3h bash -c … CAR_SUM2_L`, still
 waiting for the lane lock), stopped with `kill -- -1619963` after reading its command line, to replace it by one
 build of two sessions. The Mac helper `isa-mac.sh` refused my first call (builds on the Mac were disabled at
-06:00); nothing was built on the Mac or on persvati.
+06:00); nothing was built on the Mac or on server-B.

@@ -222,7 +222,7 @@ No difference that needed a change on either side.
 
 ## 6. Build
 
-Bench host, `/home/ember/mdpool/isabelle/work/consA-sync/adapt/`, lane-private sessions (parents `CSY_T`,
+Bench host, `ISABELLE/work/consA-sync/adapt/`, lane-private sessions (parents `CSY_T`,
 `CSY_Base` from the lane's snapshot, `CSY_ADAPT_Core` = Primitives … Secrecy_GGM, `CSY_ADAPT_Core2` = Modes,
 Tickets):
 

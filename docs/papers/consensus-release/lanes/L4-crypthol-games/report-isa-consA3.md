@@ -21,7 +21,7 @@ All five new theories are in `ROOT` and build clean (§Build). No `sorry`, no `o
 - The pad in `src/linear.rs` XORs a SHAKE256 stream into the bytes of the share. The padded shares are outside the order digest, and the batch rule refuses only a repeated KEM ciphertext.
 - A copy of an honest order with one member's padded share flipped is therefore accepted in place of the original. That member unpads a known non-affine function of its share (all 32 bits flipped: 4 − s mod p) and adds it to its sum.
 - The other members' correct sums fix the sum polynomial, so that member's released sum gives s. With t − 1 corrupted members this opens the order's mask, hence its vector, alone. `combine` still returns the right total, because decoding drops the one wrong sum.
-- Ran it: `xor_malleation_reveals_one_order` (n = 4, t = 2, member 3 corrupted, two honest orders) recovers x1 = 123456789 from the four released sums and member 3's own share, while `combine` returns x1 + x2. Passed against pqtr `49ca2a2` on persvati (`cargo test -p pqtr-sched --lib xor_malleation`: 1 passed). Source: `lanes/L4-crypthol-games/route_m_xor_malleation_test.rs`; it appends to `crates/pqtr-sched/src/linear.rs` and was not added to the repo.
+- Ran it: `xor_malleation_reveals_one_order` (n = 4, t = 2, member 3 corrupted, two honest orders) recovers x1 = 123456789 from the four released sums and member 3's own share, while `combine` returns x1 + x2. Passed against pqtr `49ca2a2` on server-B (`cargo test -p pqtr-sched --lib xor_malleation`: 1 passed). Source: `lanes/L4-crypthol-games/route_m_xor_malleation_test.rs`; it appends to `crates/pqtr-sched/src/linear.rs` and was not added to the repo.
 - The module comment calls such a copy noise that error correction absorbs. It is not noise: the honest member's own sum carries s ⊕ δ.
 - The theorem below is for the pad as field addition of G(ss, (order digest, j)), unpadding by subtraction. A flip then shifts that member's sum by a known amount, which an order of the adversary's own does anyway.
 
@@ -162,7 +162,7 @@ theorem losing_layers_sealed:
 
 ## Build
 
-persvati, Isabelle2026, lane-private session names with the theory lists of `ROOT` (the heap store is shared, so the workshop's own session names were not rebuilt by this lane):
+server-B, Isabelle2026, lane-private session names with the theory lists of `ROOT` (the heap store is shared, so the workshop's own session names were not rebuilt by this lane):
 
 ```
 A3F_A: theory A3F_A.Round_Pad 100% (32.420s cumulated time)
@@ -178,7 +178,7 @@ Finished at Tue Dec 22 01:23:23 GMT-5 2026
 
 - `A3F_A` is every theory of `Consensus_Release_A` as now listed in `ROOT`. `A3F_Coupling` is every theory of `Consensus_Coupling` plus `Round_Key`, on the parent `A3_Base` instead of `Threshold_MLKEM_Release`.
 - The built files are byte-identical to the workshop tree (md5 of all 17 top-level theories and `coupling/Round_Key.thy`).
-- Log: `persvati:/home/ember/mdpool/isabelle/work/isa-consA3/main/build-f1.log`. Fork logs: `…/tickets/build-t11.log`, `…/roundkey/build-r3.log`.
+- Log: `server-B:ISABELLE/work/isa-consA3/main/build-f1.log`. Fork logs: `…/tickets/build-t11.log`, `…/roundkey/build-r3.log`.
 - Not done: a build of `Consensus_Release_A`, `Consensus_Coupling` and `Function_Release` (whose parent is `Consensus_Release_A`) under their own names.
 
 ## Files
@@ -200,8 +200,8 @@ In `docs/papers/consensus-release/isabelle/`. Nothing is committed.
 
 ## Machines
 
-- hbox: lane directory `/home/hbox/lanes/isa-consA3` (2.1 MB) and one heap `A3_Base` (31 MB). hbox's slots were held by Lean builds for over thirty minutes at a time, so the work moved to persvati.
-- persvati: `/home/ember/mdpool/isabelle/work/isa-consA3` (1.9 MB) and one heap `A3_Base` (31 MB). Builds ran one at a time behind a lane lock.
-- Stopped, each by its PID-file process group after reading its command line: on hbox the parent's m0 (1799448) and m3 (2205215), both only waiting for a slot, and the forks' r3 (2104412), r6 (2207254) and t3 (2207367); on persvati the parent's p5 (1617801) and p6 (1726998), each with a looping proof step, and fork A's t10 (1977319).
-- Removed on persvati, created by this lane's attack test: `/home/ember/mdpool/pqtr-lanes/isa-consA3-xor` (8.8 MB), `target-isa-consA3-xor` (498 MB) and a 4 KB source file.
-- Early on, two fork builds each rebuilt the shared `A3_Base` heap on hbox from their own copies of the base directory. Fixed by building against one directory.
+- server-A: lane directory `WORK/isa-consA3` (2.1 MB) and one heap `A3_Base` (31 MB). server-A's slots were held by Lean builds for over thirty minutes at a time, so the work moved to server-B.
+- server-B: `ISABELLE/work/isa-consA3` (1.9 MB) and one heap `A3_Base` (31 MB). Builds ran one at a time behind a lane lock.
+- Stopped, each by its PID-file process group after reading its command line: on server-A the parent's m0 (1799448) and m3 (2205215), both only waiting for a slot, and the forks' r3 (2104412), r6 (2207254) and t3 (2207367); on server-B the parent's p5 (1617801) and p6 (1726998), each with a looping proof step, and fork A's t10 (1977319).
+- Removed on server-B, created by this lane's attack test: `WORK/pqtr-lanes/isa-consA3-xor` (8.8 MB), `target-isa-consA3-xor` (498 MB) and a 4 KB source file.
+- Early on, two fork builds each rebuilt the shared `A3_Base` heap on server-A from their own copies of the base directory. Fixed by building against one directory.

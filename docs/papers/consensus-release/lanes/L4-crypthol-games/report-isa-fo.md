@@ -1,6 +1,6 @@
 # Fujisaki–Okamoto in Isabelle/CryptHOL, and IND-CCA of the slot KEM
 
-22 December 2026. Lane `isa-fo`, continuing `report-isa-tske-2.md` (gap 4a, and the ciphertext step of gap 2). Isabelle2026 + AFP 2026-12-20 on persvati. The workshop tree is not committed.
+22 December 2026. Lane `isa-fo`, continuing `report-isa-tske-2.md` (gap 4a, and the ciphertext step of gap 2). Isabelle2026 + AFP 2026-12-20 on server-B. The workshop tree is not committed.
 
 **Proved, in the green build of §1:** the Fujisaki–Okamoto step with explicit rejection in the classical random-oracle model, as a locale; its instance for the slot KEM with `cpa_hint_mlwe` on the right; the ciphertext step to Module-LWE; and the release theorem against the ideal key generation with all of it on the right. **Not done:** the same bound under the composed generation-and-release theorem of `tske_compose/` (§6 says what is proved towards it and the three things in the way).
 
@@ -40,7 +40,7 @@ The candidates are the choices the adversary still has after the honest dealer's
 
 `ROOT`: two sessions appended, nothing else touched: `FO_Transform in fo = Threshold_MLKEM_Release` and `TSKE_CCA in tske_cca = TSKE_Release` (with `sessions FO_Transform`).
 
-**Build f2, persvati, rc 0, 22 December 04:20 EST** (after f1, rc 0, which built the parents from the tree as it was at 04:16).
+**Build f2, server-B, rc 0, 22 December 04:20 EST** (after f1, rc 0, which built the parents from the tree as it was at 04:16).
 
 ```
 Finished FOL_Threshold / FOL_Coupling / FOL_TSKEBase                       (f1)
@@ -55,7 +55,7 @@ What was built, exactly:
 - The parents (`threshold_mlkem/`, `coupling/`, `tske/`, `lattice/Lattice_Assumptions.thy`, `Lattice_Hints.thy`) as they are in the tree: compared with `cmp` after the build.
 - **Not built:** sessions `FO_Transform` and `TSKE_CCA` under their own names from the shared ROOT; `Lattice_Sampling.thy`; anything of `tske_compose/`.
 
-27 builds (b0, t1–t23, f1–f3), one at a time, all on persvati. Scripts and the three final logs: `lanes/L4-crypthol-games/isa-fo-logs/`.
+27 builds (b0, t1–t23, f1–f3), one at a time, all on server-B. Scripts and the three final logs: `lanes/L4-crypthol-games/isa-fo-logs/`.
 
 Two declarations in the FO theories reach whoever imports them: `bind_spmf_of_pmf` and `map_spmf_of_pmf` are removed from the simpset there. `TSKE_CCA.thy` is written with that in mind.
 
@@ -259,5 +259,5 @@ What the model does not have:
 
 - **Read.** `report-isa-tske-2.md`; `TSKE_KEM.thy`, `TSKE_FO.thy` in full; `kem.rs` in full; `Random_Function.thy` (all statements, the proofs of `exec_gpv_state_emb`, `exec_gpv_flag`, `rand_fun_step`, `rand_fun_exec`); `ROM_Release.thy` (`soft`, `red_tot` and its three lemmas, `rom_red`, `rom_leak_exact`, `rom_red_lossless`); `Coupled_ROM.thy` to line 192; `Threshold_Release.thy` (the `kem` and `threshold_release` locales, `game_oracle`, `red_oracle`, `release_reduction`, `release_exact`); `Coupled_Release.thy` (`prot_oracle`, `conv`, `couple`, `prot_game_is_release_game`); `TSKE_Release.thy` (the locale and its two theorems); `Lattice_Assumptions.thy` (`mlwe`), `Lattice_Hints.thy` (`plain`); `Secrecy_Adaptive.thy` lines 300–390 and `Secrecy_ROM.until_bad`; CryptHOL's `exec_gpv_oracle_bisim_bad_plossless`, `interaction_bounded_by_exec_gpv_bad_count`, `interaction_bounded_by_inline`, `plossless_inline`, `fundamental_lemma`; `report-isa-tske-3.md` §0–§3 and, of `tske_compose/` and its parents, the locales `tske_session`, `tske_tendermint`, the three theorems, and the definitions of `sim`, `sim2`, `wrap`, `couple_from`, `ask_all`; HHK17 §2.1 and the statements of Theorems 3.1–3.2 (from the ePrint mirror).
 - **Not read.** The proofs of `tske_compose/`; `Attempts.sim3`; `TSKE_Signs.thy` beyond `sg`; HHK17 beyond the places named; `params.rs` (no number is claimed here).
-- **Machines.** persvati only; the Mac's load was 8 to 57 when I looked. Lane directory `/home/ember/mdpool/isabelle/work/isa-fo/` (1.5 MB). Heaps `FOL_Threshold`, `FOL_Coupling`, `FOL_TSKEBase`, `FOL_Mid`, `FOL_CCA` and the `FOL_*` logs in the shared heap store are this lane's (116 MB) and are **still there**: I did not delete from a shared store. Two builds of mine were stopped by me, each by its PID file's process group after reading `ps` for it: t15 (group 2291885) and t16 (group 2640251). Both were looping in the simplifier on an equation whose two sides were one term.
+- **Machines.** server-B only; the Mac's load was 8 to 57 when I looked. Lane directory `ISABELLE/work/isa-fo/` (1.5 MB). Heaps `FOL_Threshold`, `FOL_Coupling`, `FOL_TSKEBase`, `FOL_Mid`, `FOL_CCA` and the `FOL_*` logs in the shared heap store are this lane's (116 MB) and are **still there**: I did not delete from a shared store. Two builds of mine were stopped by me, each by its PID file's process group after reading `ps` for it: t15 (group 2291885) and t16 (group 2640251). Both were looping in the simplifier on an equation whose two sides were one term.
 - **Shared files.** `isabelle/ROOT`: two sessions appended. New directories `isabelle/fo/`, `isabelle/tske_cca/`, `lanes/L4-crypthol-games/isa-fo-logs/`. Nothing else in the workshop tree, nothing in pqtr. Nothing committed.

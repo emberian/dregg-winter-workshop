@@ -9,7 +9,7 @@ weakening the statement."
 
 | | |
 |---|---|
-| The change | **made**, in the working tree of `/Users/ember/dev/pqtr` (branch `dev`) |
+| The change | **made**, in the working tree of `PQTR` (branch `dev`) |
 | Committed | **no.** Uncommitted in the working tree (HEAD `f93d539` when I stopped). Lane `tske-finish` (successor of `tske-code`) commits it with its own work in one commit of eight files, after its mutation run (§6) |
 | Tests (`tests_roundkey`) | before 16 passed, 2 ignored; after 18 passed, 2 ignored; 0 failed. `tests_bft`: 15 passed |
 | Mutations | 11 entries run (4 new, 3 re-anchored, 4 standing), 11 killed, control run ok |
@@ -244,9 +244,9 @@ second server, where I removed the same two directories afterwards (28 MB, 64 MB
 **ember should look at the home server's disk**; I did not look for the writer.
 
 Scratch (edit specifications and the four logs):
-`/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29d8e-efd5-7f40-acad-b2463a44ca85/scratchpad/rkc/`
+`SCRATCH/rkc/`
 (`base-run.log`, `mut1.log`, `run2.log`), and the log of the second job in
-`/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29d48-7b1d-79f3-9263-ea1ba03295ff/scratchpad/rkc/run1.log`.
+`SCRATCH/rkc/run1.log`.
 
 ## 8. For the paper
 

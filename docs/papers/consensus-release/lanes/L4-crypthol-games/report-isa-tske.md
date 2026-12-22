@@ -1,6 +1,6 @@
 # TSKE in Isabelle/CryptHOL: report
 
-21–22 December 2026. Lane `isa-tske`. Isabelle2026 + AFP 2026-12-20 on hbox. Not committed.
+21–22 December 2026. Lane `isa-tske`. Isabelle2026 + AFP 2026-12-20 on server-A. Not committed.
 
 Question (ember): "what do you think about the prospect of proofs regarding C1 and TSKE?" This lane took TSKE.
 
@@ -26,7 +26,7 @@ What stands next to it:
 
 ## 1. Files and build
 
-**Green.** Build t10 on hbox, rc 0, finished 22 December 01:15 EST. No `sorry`, no `quick_and_dirty`.
+**Green.** Build t10 on server-A, rc 0, finished 22 December 01:15 EST. No `sorry`, no `quick_and_dirty`.
 
 ```
 Finished TK_Threshold (0:00:59 elapsed time, 0:02:05 cpu time, factor 2.10)
@@ -40,11 +40,11 @@ Finished TK_TSKE (0:00:23 elapsed time, 0:00:35 cpu time, factor 1.53)
 ```
 
 **What was built, exactly.**
-- The four TSKE theories and `Lattice_Assumptions.thy` as they are on the Mac now. After the build I compared md5 sums of the hbox copies with the Mac files passed through the rename below: all five match.
+- The four TSKE theories and `Lattice_Assumptions.thy` as they are on the Mac now. After the build I compared md5 sums of the server-A copies with the Mac files passed through the rename below: all five match.
 - The sessions were built under lane-private names: `TK_Threshold`, `TK_Coupling`, `TK_Lattice`, `TK_TSKE` for `Threshold_MLKEM_Release`, `Consensus_Coupling`, `Lattice_Assumptions`, `TSKE_Release`. The only change to the sources is those names in `imports` lines and in the lane's ROOT.
 - **Not built:** the session `TSKE_Release` under its own name from the shared ROOT, and the C1 lane's `Lattice_Sampling.thy`, which the shared ROOT lists in session `Lattice_Assumptions` and which I left out of my lane's ROOT. If that theory is red, `isabelle build TSKE_Release` from the shared ROOT is red too, for a reason outside these files.
 
-**Why private names (for the coordinator).** Every Isabelle lane on hbox writes heaps to one directory, `~/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux`. Several lanes build `Threshold_MLKEM_Release` and `Consensus_Coupling` from their own copies. In my build t2 another lane's build replaced those heaps while mine was running: `SQLITE_READONLY_DBMOVED` on every export, then `Missing heap image for session "Threshold_MLKEM_Release"`. Any lane that builds a shared session name can lose a build this way, or load a parent heap made from another lane's sources. Private session names avoid it; a per-lane `ISABELLE_HEAPS` would too.
+**Why private names (for the coordinator).** Every Isabelle lane on server-A writes heaps to one directory, `HOME/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux`. Several lanes build `Threshold_MLKEM_Release` and `Consensus_Coupling` from their own copies. In my build t2 another lane's build replaced those heaps while mine was running: `SQLITE_READONLY_DBMOVED` on every export, then `Missing heap image for session "Threshold_MLKEM_Release"`. Any lane that builds a shared session name can lose a build this way, or load a parent heap made from another lane's sources. Private session names avoid it; a per-lane `ISABELLE_HEAPS` would too.
 
 **Builds.** Ten.
 - t1 never ran: my wrapper script waited for a slot in the foreground and I edited the script file while it ran.
@@ -61,7 +61,7 @@ Most of the wall time was the build-slot queue: 10 to 40 minutes per build.
 - `dkg_keygen` got the coefficients `wt` (for beacon signs).
 - `dealer_view_independent` and `generation_secrecy` are written with `bind_spmf` and `map_spmf` instead of `do` blocks: the `do` form did not type-check (it also parses as a bind in the `pmf` monad).
 
-Logs and scripts: `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/lanes/L4-crypthol-games/isa-tske-logs/` (`build-t10.log`, `launch.sh`, `check.sh`). All ten logs are on hbox in `/home/hbox/lanes/isa-tske/logs/`.
+Logs and scripts: `CR/lanes/L4-crypthol-games/isa-tske-logs/` (`build-t10.log`, `launch.sh`, `check.sh`). All ten logs are on server-A in `WORK/isa-tske/logs/`.
 
 Sizes: `TSKE_DKG` 441 lines, `TSKE_Generation` 99, `TSKE_Verify` 477, `TSKE_Release` 305, `Lattice_Assumptions` 281.
 
@@ -317,8 +317,8 @@ theorem long_accepted_bound: "pmf (long_accepted xs) True ≤ length xs * ε"
 
 ## 5. Process
 
-**hbox.**
-- Lane directory `/home/hbox/lanes/isa-tske/` (828 KB: sources and logs).
+**server-A.**
+- Lane directory `WORK/isa-tske/` (828 KB: sources and logs).
 - Removed after the green build, all created by this lane: heaps `TK_Threshold` (35.2 MB) and `TK_Coupling` (28.8 MB), and the log databases `log/TK_{Threshold,Coupling,TSKE}.{db,gz}` (3.0 MB), in the shared heap directory. A re-check needs about two minutes of rebuild.
 - No process was stopped. Builds t2–t10 ran detached with a PID file (`logs/job-<tag>.pid`) and a 20-minute cap inside the slot. t1's remote wait ended by its own `timeout 25m` without ever holding a slot.
 

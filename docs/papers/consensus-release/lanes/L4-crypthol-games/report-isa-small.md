@@ -2,7 +2,7 @@
 
 22 December 2026. Lane `isa-small`. Continues `report-isa-chain.md` (§5.2, §5.7), `report-isa-adaptive-2.md` (§0, §3.3) and
 the two audits (`audit/audit-3.md` P2-1, `audit/tendermint-crosscheck.md` P1-1). Theories:
-`~/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/`. Nothing is committed.
+`CR/isabelle/`. Nothing is committed.
 
 ## 0. Status
 
@@ -266,19 +266,19 @@ are for the game with ideal key-generation randomness (`kz.keygen_z`), as before
 
 ## 5. Builds
 
-All on persvati (the qualification build there had finished at 00:25), Isabelle2026 + AFP 2026-12-20, six threads,
-memory cap 16G (read from the scope's `memory.max`), in `/home/ember/mdpool/isabelle/work/isa-small/`. One build at a time.
+All on server-B (the qualification build there had finished at 00:25), Isabelle2026 + AFP 2026-12-20, six threads,
+memory cap 16G (read from the scope's `memory.max`), in `ISABELLE/work/isa-small/`. One build at a time.
 
 **The build that counts (g1).** The whole `isabelle/` tree copied as it was at 01:09, the shared `ROOT` unchanged
 (its copy of 21 Dec 23:54), real session names:
 
 ```
-cd /home/ember/mdpool/isabelle/work/isa-small/real && SWARM_MEM_MAX=16G nohup setsid timeout 2h /home/ember/.local/bin/swarm-build \
-  env USER_HOME=/home/ember/mdpool/isabelle/home /home/ember/mdpool/isabelle/Isabelle2026/bin/isabelle build -v -d . -o threads=6 \
+cd ISABELLE/work/isa-small/real && SWARM_MEM_MAX=16G nohup setsid timeout 2h HOME/.local/bin/swarm-build \
+  env USER_HOME=ISABELLE/home ISABELLE/bin/isabelle build -v -d . -o threads=6 \
   Consensus_Coupling MPC_Active > ../build-g1.log 2>&1 < /dev/null &
 ```
 
-`/home/ember/mdpool/isabelle/work/isa-small/build-g1.log`:
+`ISABELLE/work/isa-small/build-g1.log`:
 
 ```
 Finished Threshold_MLKEM_Release (0:02:05 elapsed time, 0:02:08 cpu time, factor 1.02)
@@ -342,22 +342,22 @@ theories I changed. My changes there are additions, apart from the hypothesis of
 - **Processes stopped: one, my own.** Build b2 looped in the `unfolding` of §1. I read
   `ps -o pid,pgid,etime,args -p 1469302` (`timeout 2h …/swarm-build env USER_HOME=… isabelle build -v -d . -o threads=6 IS_ActCore`,
   PID = PGID, started from my lane directory) and ran `kill -- -1469302`.
-- **A PID file in the wrong place, removed.** My first launch wrote `/home/ember/mdpool/isabelle/work/build.pid` (one level
+- **A PID file in the wrong place, removed.** My first launch wrote `ISABELLE/work/build.pid` (one level
   above my lane directory) and named a wrapper shell. I rewrote it inside `isa-small/` with the group leader's PID and
   deleted the misplaced file (8 bytes, mine, created 00:28). The launch script was corrected before the next build.
-- **`~/swarm/MACHINES.md`, one fact corrected (uncommitted).** The documented persvati command passes
+- **`HOME/swarm/MACHINES.md`, one fact corrected (uncommitted).** The documented server-B command passes
   `SWARM_MEM_MAX=16G` through `env` after `swarm-build`. The script reads the variable before it enters the scope, so
   that form leaves the cap at the 64G default. With the variable in front, my scope's `memory.max` read 17179869184.
   Two other lanes' queued builds on that box use the documented form.
 - **Deleted on the build box, my own files only:** from the shared heap store
-  `/home/ember/mdpool/isabelle/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`, the heaps `IS_Base`,
+  `ISABELLE/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`, the heaps `IS_Base`,
   `IS_Adaptive`, `IS_ActPre`, `IS_Active`, `IS_Coupling` and `log/IS_{Base,Adaptive,ActPre,ActCore,Active,Coupling}.{db,gz}`
   (114 MB together); and the misplaced PID file.
-- **Left on the build box:** `/home/ember/mdpool/isabelle/work/isa-small/` (two source copies and eleven logs, 2.6 MB).
+- **Left on the build box:** `ISABELLE/work/isa-small/` (two source copies and eleven logs, 2.6 MB).
   In the shared store, the heaps `Threshold_MLKEM_Release` (34 MB) and `MPC_Adaptive` (15 MB) and the `log/` entries of
   the four real sessions, written by build g1. They match the tree as of 01:09 and are reusable by any lane whose copy
   of `threshold_mlkem/` and `mpc_adaptive/` is the same.
-- hbox was not used, except to read `build-8.log`.
+- server-A was not used, except to read `build-8.log`.
 
 ## 7. Files changed
 
@@ -372,9 +372,9 @@ theories I changed. My changes there are additions, apart from the hypothesis of
 - `isabelle/threshold_mlkem/ROM_Release.thy`: `rom_bound0`, `rom_bound_lossless`; hypothesis of `rom_red_lossless` and
   `rom_leak_secure_lossless`.
 - `ROOT`: not changed.
-- `~/dev/pqtr/papers/consensus-release/OUTLINE-NOTES.md`, `~/dev/pqtr/papers/threshold-mlkem/OUTLINE-NOTES.md`: one line
+- `PQTR/papers/consensus-release/OUTLINE-NOTES.md`, `PQTR/papers/threshold-mlkem/OUTLINE-NOTES.md`: one line
   per closed item under the pending lists.
-- `~/swarm/MACHINES.md`: §6.
+- `HOME/swarm/MACHINES.md`: §6.
 
 `threshold_mlkem/` and `coupling/` are the two sessions paper 1 says are committed at `273000b4d`; they now differ from
 that revision by the changes above (line counts in the paper's Table 5 change with them). Other lanes that keep

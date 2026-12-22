@@ -194,8 +194,8 @@ that buyers do.
 
 ## 7. Integration and builds
 
-**Under the sessions' own names** (hbox, a copy whose 70 theory files of the four sessions are byte-identical
-to the workshop tree's; log `hbox:/home/hbox/lanes/consA-rest/real1/build-r1.log`):
+**Under the sessions' own names** (server-A, a copy whose 70 theory files of the four sessions are byte-identical
+to the workshop tree's; log `server-A:WORK/consA-rest/real1/build-r1.log`):
 
 ```
 Finished Threshold_MLKEM_Release (0:01:01 elapsed time, 0:01:54 cpu time, factor 1.85)
@@ -217,11 +217,11 @@ Finished at Tue Dec 22 07:27:18 GMT-5 2026
   lines were kept. The workshop tree is not committed.
 - Before that, the same files without the ticket theories were built under lane-private names (`CAR_I_A`,
   `CAR_I_C`, 07:14, log `int-p1/build-p2.log`).
-- The heaps of the four sessions in hbox's shared store are those of this build; sessions whose parent is one
+- The heaps of the four sessions in server-A's shared store are those of this build; sessions whose parent is one
   of them rebuild on their next build.
 
-**Second build under the sessions' own names**, with the second round (hbox, log
-`/home/hbox/lanes/consA-rest/real2/build-r2.log`; the copy's 82 theory files of the four sessions and the two
+**Second build under the sessions' own names**, with the second round (server-A, log
+`WORK/consA-rest/real2/build-r2.log`; the copy's 82 theory files of the four sessions and the two
 session entries of `ROOT` are byte-identical to the workshop tree's):
 
 ```
@@ -239,7 +239,7 @@ Finished at Tue Dec 22 14:27:56 GMT-5 2026
 `Tickets_Late_Named_Instance`. `Consensus_Coupling` is unchanged from the first build but for another lane's
 edit of `Dispute.thy`, which is in this build. 
 
-**Third build**, with the round-key step (log `/home/hbox/lanes/consA-rest/real3/build-r3.log`; 86 theory files
+**Third build**, with the round-key step (log `WORK/consA-rest/real3/build-r3.log`; 86 theory files
 and the two session entries byte-identical to the workshop tree's):
 
 ```
@@ -297,9 +297,9 @@ the protocol and hand over what they hold). Against f Byzantine seats it tolerat
 | `9f676fe` | `papers/tske/OUTLINE-NOTES.md`: the composed layer statement and its limits; a garbled closing line of `f93d539` repaired |
 | `1761ca8` (committed by lane `tske-finish` with its own hunks) | pqtr-tske: a round's pads, stand-in seed and seed are destroyed when its layer is made; four mutations; the curious-seat test; `pqtr-roundkey.md` §12 (RKC) |
 
-Tests at `48e58b3` (release profile, hbox), none failed: pqtr-sched lib 48, tickets 17, anon 1, rows 3,
+Tests at `48e58b3` (release profile, server-A), none failed: pqtr-sched lib 48, tickets 17, anon 1, rows 3,
 extensions 12, protocol 11, erasure 3; ef-mempool-a 12, 12, 11, 3, 2. Mutations: tickets 68 of 68 killed;
-ef-mempool-a 57 of 57 killed. Log of 60 of the 68: `consA-rest-logs/mutate_tickets-60of68-hbox.log`.
+ef-mempool-a 57 of 57 killed. Log of 60 of the 68: `consA-rest-logs/mutate_tickets-60of68-server-A.log`.
 
 ## 10. What remains, in one place
 
@@ -329,15 +329,15 @@ ef-mempool-a 57 of 57 killed. Log of 60 of the 68: `consA-rest-logs/mutate_ticke
 
 ## Machines and processes
 
-- hbox: lane directory `/home/hbox/lanes/consA-rest/` (`base`, the parts' directories, `int-p1`, `real1` and
+- server-A: lane directory `WORK/consA-rest/` (`base`, the parts' directories, `int-p1`, `real1` and
   later `real2`), lane-private heaps `CAR_*` in the shared store, and the real-name heaps of the four sessions.
   All Isabelle builds of the lane went through one queue there after 06:00 (`isa.sh`: a lane-wide lock in front
   of `swarm-slot`).
-- persvati: `/home/ember/mdpool/isabelle/work/consA-rest/base` and the four `CAR_*` base heaps (built once at
+- server-B: `ISABELLE/work/consA-rest/base` and the four `CAR_*` base heaps (built once at
   04:57, not used afterwards). The Mac: the same four heaps and the parts' lane-private heaps built before the
   coordinator moved builds off the Mac at about 06:00; ember stopped the lane's Mac builds then.
 - Stopped by the parent, each by its PID-file group after reading its command line: on the Mac, its own build
-  `c2` (PID 55895, a rewrite that looped in `Cascade_Whole`); on hbox, two of its own queued jobs that had not
+  `c2` (PID 55895, a rewrite that looped in `Cascade_Whole`); on server-A, two of its own queued jobs that had not
   started (PIDs 1580810, a smoke test of the queue helper, and 1902231, a rehearsal replaced by one with one
   more theory). The parts list what they stopped in their reports.
 - Nothing was deleted on any machine.

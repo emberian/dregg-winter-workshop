@@ -6,7 +6,7 @@
 
 **Build line** (from `isabelle/`):
 
-    USER_HOME=$HOME/tools/isabelle/home ~/tools/isabelle/Isabelle2026.app/bin/isabelle build -v -d . -o threads=4 Consensus_Models
+    USER_HOME=$HOME/tools/isabelle/home ISABELLE/bin/isabelle build -v -d . -o threads=4 Consensus_Models
 
 **What was built.** A lane-private copy of `threshold_mlkem/`, `coupling/` and `consensus_models/` with the sessions
 renamed `CM_Threshold`, `CM_Coupling`, `CM_Models` (the heap store is shared). `CM_Models` finished in 1 min 17 s on top

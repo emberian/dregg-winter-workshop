@@ -5,7 +5,7 @@ theory changed.
 
 ## The answer first
 
-Both items are machine-checked (build `a3` on hbox, both sessions green, §9).
+Both items are machine-checked (build `a3` on server-A, both sessions green, §9).
 
 | Item | Status | Theorem |
 |---|---|---|
@@ -389,8 +389,8 @@ In `S/tix2/deliver/` (S = the lane's scratchpad), as they go into `docs/papers/c
 | `Tickets_Late_Named_Instance.thy` | 44 | `Tickets_Late_Named` | 6a4e09088f05a40cf40a4ed84344da56 |
 | `ROOT-lines.txt` | | the four names in order, after `Tickets_Late` | a2356336e03bdd7efb2b6337910d9204 |
 
-Build `a3`, hbox, through the lane's queue:
-`./isa.sh -tix2 /home/hbox/lanes/consA-rest/tix2 a3 -b -d ../base -d ../tix -d . CAR_TIX2_P CAR_TIX2_L`
+Build `a3`, server-A, through the lane's queue:
+`./isa.sh -tix2 WORK/consA-rest/tix2 a3 -b -d ../base -d ../tix -d . CAR_TIX2_P CAR_TIX2_L`
 
 ```
 CAR_TIX2_L: theory CAR_TIX2_L.Secrecy_Adaptive_Hash_Policy 100% (8.978s cumulated time)
@@ -422,10 +422,10 @@ Finished at Tue Dec 22 13:26:03 GMT-5 2026
 
 ## 10. Machines and processes
 
-- hbox: `/home/hbox/lanes/consA-rest/tix2/` (sources, logs, PID files), heaps `CAR_TIX2_P`, `CAR_TIX2_L`. Three
+- server-A: `WORK/consA-rest/tix2/` (sources, logs, PID files), heaps `CAR_TIX2_P`, `CAR_TIX2_L`. Three
   builds through `isa.sh`. I stopped one process group, my own: build `a1`
   (`kill -- -"$(cat build-a1.pid)"`, PID 2155528, read with `ps` immediately before, at 07:52 while it was
   still waiting for the lane lock), to queue `a2` with both sessions in its place.
-- The Mac: no build. I read the CryptHOL sources under `~/tools/isabelle/afp-2026-12-20`.
-- persvati: not used.
+- The Mac: no build. I read the CryptHOL sources under `ISABELLE/afp-2026-12-20`.
+- server-B: not used.
 - The part was paused by a usage limit from about 08:10 to 13:19.

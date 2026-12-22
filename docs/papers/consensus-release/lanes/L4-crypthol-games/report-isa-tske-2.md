@@ -1,6 +1,6 @@
 # TSKE in Isabelle/CryptHOL, second round: the four gaps
 
-22 December 2026. Lane `isa-tske-2`, continuing `report-isa-tske.md`. Isabelle2026 + AFP 2026-12-20 on persvati. Not committed.
+22 December 2026. Lane `isa-tske-2`, continuing `report-isa-tske.md`. Isabelle2026 + AFP 2026-12-20 on server-B. Not committed.
 
 **Two of the four gaps are closed (3, and 4b–c). Gap 1 is not closed. Gap 2 is closed only at the IND-CPA level: the Fujisaki–Okamoto step is not proved, so there is still no IND-CCA statement under Hint-MLWE (gap 4a).** Everything quoted below as proved is in the green build of §1. §6 answers the four P1 findings of `audit/audit-4.md`.
 
@@ -32,7 +32,7 @@ New theories, all in the build:
 
 Text only (no statement or proof changed): `TSKE_Release.thy` (header, the note on `hint_adv`, signs), `TSKE_Generation.thy` (the redraw is the old code), `Lattice_Assumptions.thy` (paper statements named at `hint_mlwe` and `projection_proof`). `ROOT`: `Lattice_Hints` added to session `Lattice_Assumptions`; the five TSKE theories added to session `TSKE_Release`.
 
-**Build p7, persvati, rc 0, 22 December 02:04 EST.**
+**Build p7, server-B, rc 0, 22 December 02:04 EST.**
 
 ```
 TK2_TSKE: theory TK2_TSKE.TSKE_Dealers 100%     TK2_TSKE: theory TK2_Lattice.Lattice_Hints 100%
@@ -237,5 +237,5 @@ theorem wrong_share_detected_checked:
 
 - **Read.** The first report and the four TSKE theories and `Lattice_Assumptions.thy` in full; `kem.rs` and `params.rs` in full; the crate report's newest section and the audit-fixes section; `Threshold_Release.thy` (definitions and theorems), `Random_Function.thy`, `KEM_Steps.thy` step B, `Coupled_Release.thy`, `Coupled_ROM.thy` (first 140 lines), `Adaptive_Core.thy` (the locale and the real game); the TSKE section of `audit-4.md`.
 - **Not read.** `dkg.rs`, `validator.rs`, `release.rs`, `bft.rs`, `roundkey.rs` in this round: the model of §2 is from the crate report's description of 8d88df8, not from the code. `tske-audit/audit.md`. The L5 and L7 notes beyond the survey's FO row. Eprint 2026/1920. Of ENP24 only Definition 3 and the heading of Lemma 2; of 2023/623 only Definition 7. HHK17 was not reread: the form of the FO bound in `TSKE_FO.thy` is from memory.
-- **Machines.** persvati only, lane directory `/home/ember/mdpool/isabelle/work/isa-tske2/` (sources and logs). Heaps `TK2_Threshold` and `TK2_Coupling` and the six `TK2_*` log files in the shared heap store were made by this lane and removed by it after the green build (about 65 MB); a re-check rebuilds them in about four minutes. No process was stopped. The Mac was loaded (load average 20 to 48), so nothing was built there.
+- **Machines.** server-B only, lane directory `ISABELLE/work/isa-tske2/` (sources and logs). Heaps `TK2_Threshold` and `TK2_Coupling` and the six `TK2_*` log files in the shared heap store were made by this lane and removed by it after the green build (about 65 MB); a re-check rebuilds them in about four minutes. No process was stopped. The Mac was loaded (load average 20 to 48), so nothing was built there.
 - **Shared files.** `isabelle/ROOT`: seven theory lines added, nothing else. `Lattice_Assumptions.thy`: three comment blocks changed. Nothing in pqtr. Nothing committed.

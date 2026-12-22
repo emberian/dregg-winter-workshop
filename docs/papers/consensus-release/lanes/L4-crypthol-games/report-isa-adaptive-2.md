@@ -1,6 +1,6 @@
 # Adaptive key generation, part 2: deviating parties, full state, aborts, spare rows
 
-2026-12-21, lane `isa-adaptive2`. Continues `report-isa-adaptive.md`. Theories: `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/` (session `MPC_Active`, appended to `ROOT`). Nothing is committed.
+2026-12-21, lane `isa-adaptive2`. Continues `report-isa-adaptive.md`. Theories: `CR/isabelle/mpc_active/` (session `MPC_Active`, appended to `ROOT`). Nothing is committed.
 
 ## 0. Status
 
@@ -10,7 +10,7 @@
 - `Active_Checks`: build 7 failed on one proof step (a rewriting step inside `ex`'s static identity). The fix is in the file and in build 8, which was waiting for a build slot when this report was written. `Core_Active` depends on it and has never been checked.
 - `Full_State` and `Full_Wire`: checked later by the sub-lane's own build (§9). They are not in the list above because build 7 had an older copy.
 
-So "pending" below means: written, statement final, proof not confirmed by a build. Read build 8's result before relying on those rows: `ssh hbox 'grep -n "Finished\|FAILED" /home/hbox/lanes/isa-adaptive2/build-8.log'`.
+So "pending" below means: written, statement final, proof not confirmed by a build. Read build 8's result before relying on those rows: `ssh server-A 'grep -n "Finished\|FAILED" WORK/isa-adaptive2/build-8.log'`.
 
 | Gap | Result | Proved in Isabelle? |
 |---|---|---|
@@ -196,13 +196,13 @@ In words: the check round is final at T; every honest party has erased by T + Δ
 
 ## 7. Build
 
-**`MPC_Adaptive` under its real ROOT name: built once.** Build 1, 21:07, in `/home/hbox/lanes/isa-adaptive2/isabelle` with `-d . -b MPC_Adaptive`: `Finished Threshold_MLKEM_Release (0:02:13)`, `Finished MPC_Adaptive (0:01:08)`. Nothing broke. It included the generalized `adaptive_from_static`.
+**`MPC_Adaptive` under its real ROOT name: built once.** Build 1, 21:07, in `WORK/isa-adaptive2/isabelle` with `-d . -b MPC_Adaptive`: `Finished Threshold_MLKEM_Release (0:02:13)`, `Finished MPC_Adaptive (0:01:08)`. Nothing broke. It included the generalized `adaptive_from_static`.
 
 **`MPC_Active` under its real name: not built.** Another lane (`isa-c1`) rebuilt the shared heap `Threshold_MLKEM_Release` from its own sources at 21:37. My build 2 then tried to rebuild it at the same time and died with `SQLITE_CONSTRAINT_PRIMARYKEY`. The real-name `MPC_Adaptive` heap is gone since then. All later builds use private session names (`A2_Base`, `A2_Adaptive`, `A2_Active`) on copies whose only difference is the import qualifier and a local copy of `Dispute.thy`:
 ```
-/private/tmp/claude-501/s/471892671437/scratchpad/a2/pstage.sh     # stage to /home/hbox/lanes/isa-adaptive2/priv
-/private/tmp/claude-501/s/471892671437/scratchpad/a2/pbuild.sh N   # swarm-slot --lane isa-adaptive2 isabelle build -v -b -d . -o threads=6 A2_Active
-/private/tmp/claude-501/s/471892671437/scratchpad/a2/errs.sh       # isabelle build_log -H Error A2_Active
+SCRATCH/a2/pstage.sh     # stage to WORK/isa-adaptive2/priv
+SCRATCH/a2/pbuild.sh N   # swarm-slot --lane isa-adaptive2 isabelle build -v -b -d . -o threads=6 A2_Active
+SCRATCH/a2/errs.sh       # isabelle build_log -H Error A2_Active
 ```
 Build slots were held by other projects for 15 to 25 minutes per build all evening, which is why two theories are unconfirmed.
 
@@ -210,9 +210,9 @@ Build slots were held by other projects for 15 to 25 minutes per build all eveni
 
 **Processes stopped: one, my own.** Build 5 looped in a `by` (line 319 of `Active_Checks`, 700 s). I read `ps -o pid,pgid,etime,args -p 1530522` (`timeout 90m …/swarm-slot --lane isa-adaptive2 … isabelle build … A2_Active`) and ran `kill -- -1530522`. Sub-lane 1 stopped one queued build of its own (PGID 1291111) the same way.
 
-**Left on hbox, mine, to delete when done:**
-- heaps `A2_Base` (28 MB) and `A2_Adaptive` (15 MB) in `/home/hbox/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`, plus `log/A2_*.db` and `.gz`. Build 8 and the `Full_State` sub-lane still read them.
-- `/home/hbox/lanes/isa-adaptive2/` and `/home/hbox/lanes/isa-adaptive2-sub{1,2,3}/` (sources and logs, a few MB).
+**Left on server-A, mine, to delete when done:**
+- heaps `A2_Base` (28 MB) and `A2_Adaptive` (15 MB) in `HOME/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`, plus `log/A2_*.db` and `.gz`. Build 8 and the `Full_State` sub-lane still read them.
+- `WORK/isa-adaptive2/` and `WORK/isa-adaptive2-sub{1,2,3}/` (sources and logs, a few MB).
 
 Nothing was deleted by me. Sub-lanes 1 and 2 deleted their own `A2_Sub1`/`A2_Sub2` log databases.
 
@@ -220,23 +220,23 @@ Nothing was deleted by me. Sub-lanes 1 and 2 deleted their own `A2_Sub1`/`A2_Sub
 
 ## 8. Files
 
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Attempts.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Leak_Ext.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Full_State.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Full_Wire.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Check_Sound.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Degree_Check.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Active_Checks.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Core_Active.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Abort_Blame.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Row_Select.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Erase_Order.thy`
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_adaptive/Adaptive_Core.thy` (edited: `adaptive_from_static` generalized)
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/ROOT` (session `MPC_Active` appended)
+- `CR/isabelle/mpc_active/Attempts.thy`
+- `CR/isabelle/mpc_active/Leak_Ext.thy`
+- `CR/isabelle/mpc_active/Full_State.thy`
+- `CR/isabelle/mpc_active/Full_Wire.thy`
+- `CR/isabelle/mpc_active/Check_Sound.thy`
+- `CR/isabelle/mpc_active/Degree_Check.thy`
+- `CR/isabelle/mpc_active/Active_Checks.thy`
+- `CR/isabelle/mpc_active/Core_Active.thy`
+- `CR/isabelle/mpc_active/Abort_Blame.thy`
+- `CR/isabelle/mpc_active/Row_Select.thy`
+- `CR/isabelle/mpc_active/Erase_Order.thy`
+- `CR/isabelle/mpc_adaptive/Adaptive_Core.thy` (edited: `adaptive_from_static` generalized)
+- `CR/isabelle/ROOT` (session `MPC_Active` appended)
 
 ## 9. Full_State and Full_Wire: build result (sub-lane 3)
 
-**Both are checked.** Sub-lane 3's build 3, session `A2_Sub3` = `A2_Adaptive` + `Attempts`, `Leak_Ext`, `Full_State`, `Full_Wire`, in `/home/hbox/lanes/isa-adaptive2-sub3` (log `build-3.log`, 23:30):
+**Both are checked.** Sub-lane 3's build 3, session `A2_Sub3` = `A2_Adaptive` + `Attempts`, `Leak_Ext`, `Full_State`, `Full_Wire`, in `WORK/isa-adaptive2-sub3` (log `build-3.log`, 23:30):
 ```
 A2_Sub3: theory A2_Sub3.Full_State 100% (57.063s cumulated time)
 A2_Sub3: theory A2_Sub3.Attempts 100% (93.027s cumulated time)
@@ -246,7 +246,7 @@ Finished A2_Sub3 (0:01:27 elapsed time, 0:00:31 cpu time, factor 0.37)
 ```
 The four files built are the Mac files with only the import qualifier rewritten (md5 of the rewritten Mac copies equals md5 of the built copies). This supersedes the `Full_State` bullet under "Not yet checked" in §0. It was the only build of this sub-lane that got a slot (after 4150 s in the queue), so it is also the first and only check of these proofs.
 
-**Build 8 of the main lane has the old copies.** `/home/hbox/lanes/isa-adaptive2/priv/active/Full_State.thy` and `Full_Wire.thy` were staged at 23:16, before the fixes. If build 8 reports errors in `Full_State` (lines 225, 229, 376) or `Full_Wire`, they are the three already fixed here, not new ones. I did not restage that directory.
+**Build 8 of the main lane has the old copies.** `WORK/isa-adaptive2/priv/active/Full_State.thy` and `Full_Wire.thy` were staged at 23:16, before the fixes. If build 8 reports errors in `Full_State` (lines 225, 229, 376) or `Full_Wire`, they are the three already fixed here, not new ones. I did not restage that directory.
 
 **Final statement** (`Full_State.thy`, in `context core_session`, `'kk::finite`):
 ```
@@ -265,8 +265,8 @@ The two premises are not used: `full_ext_any` is the same equation for every set
 
 **Changed in `Full_Wire.thy`:** one proof step of the sublocale, `using full_ext[OF that] by simp` became `by (simp add: full_ext[OF that])`. I made this change before any build, so I do not know whether the original step would have failed. Statements `full_state_real_is_ideal` and `full_state_secure` and the instance `toy_full` are untouched and checked.
 
-**Deleted on hbox:** `log/A2_Sub3.db` and `log/A2_Sub3.gz` under `/home/hbox/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`. Nothing else.
+**Deleted on server-A:** `log/A2_Sub3.db` and `log/A2_Sub3.gz` under `HOME/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/`. Nothing else.
 
-**Not deleted:** the heaps `A2_Base`, `A2_Adaptive` and `log/A2_{Base,Adaptive,Active}*`. At 23:30 `/home/hbox/lanes/isa-adaptive2/build.pid` named a live process (PID 2001629, build 8, still queued), which needs them. They are still to delete once build 8 has ended. The lane directory `/home/hbox/lanes/isa-adaptive2-sub3/` (ROOT, four theories, three logs, about 100 kB) is also left.
+**Not deleted:** the heaps `A2_Base`, `A2_Adaptive` and `log/A2_{Base,Adaptive,Active}*`. At 23:30 `WORK/isa-adaptive2/build.pid` named a live process (PID 2001629, build 8, still queued), which needs them. They are still to delete once build 8 has ended. The lane directory `WORK/isa-adaptive2-sub3/` (ROOT, four theories, three logs, about 100 kB) is also left.
 
 **Processes stopped:** one, my own. Build 1 (PGID 1317991, `timeout 30m … swarm-slot --lane isa-adaptive2-sub3 … isabelle build … A2_Sub3`, against the shared parent names) began rebuilding `Threshold_MLKEM_Release`; I read it with `ps` and ran `kill -- -1317991`. Build 2 ended by its own 30-minute timeout while queued.

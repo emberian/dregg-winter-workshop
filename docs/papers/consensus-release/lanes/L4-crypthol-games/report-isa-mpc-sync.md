@@ -1,6 +1,6 @@
 # isa-mpc-sync: the pqtr-mpc proofs moved to the code as built
 
-22 December 2026. Lane `mpc-proof-sync` (bus peer; forks `-g3` … `-g6` and three helper agents). Subject: `~/dev/pqtr/crates/pqtr-mpc` and the theories in `~/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/` (`threshold_mlkem/`, `coupling/`, `mpc_adaptive/`, `mpc_active/`, `e2e/`). Continues `report-isa-noroacle.md`, `report-isa-small.md`, `report-isa-adaptive-2.md`; answers `audit/audit-4.md` P1-1, P1-2, P1-4, P2-6, P2-7 and `audit/audit-4-astra.md` P1-1, P1-3, P2-1, P2-3. Nothing is committed in either repository.
+22 December 2026. Lane `mpc-proof-sync` (bus peer; forks `-g3` … `-g6` and three helper agents). Subject: `PQTR/crates/pqtr-mpc` and the theories in `CR/isabelle/` (`threshold_mlkem/`, `coupling/`, `mpc_adaptive/`, `mpc_active/`, `e2e/`). Continues `report-isa-noroacle.md`, `report-isa-small.md`, `report-isa-adaptive-2.md`; answers `audit/audit-4.md` P1-1, P1-2, P1-4, P2-6, P2-7 and `audit/audit-4-astra.md` P1-1, P1-3, P2-1, P2-3. Nothing is committed in either repository.
 
 The code moved five times while this was written (`f98527c` → `9838691` → `b621674` → `2c69eea` → `cc352b8`, code lanes `mpc-caveats` then `mpc-open`). Each gap says which commit its model is of.
 
@@ -165,7 +165,7 @@ Lane fork `mpc-proof-sync-g3`, 22 December 2026. Code modelled: `pqtr` `crates/p
 New theory `e2e/Release_Decoder.thy` (2,193 lines, imports `Availability` and `Polynomial_Interpolation.Lagrange_Interpolation`). `Availability.thy`: header text only (it now points to the new theory); every theorem kept. `ROOT`: `Release_Decoder` added to session `Release_E2E`, and `Polynomial_Interpolation` to its `sessions` (needed for the Lagrange import).
 
 Build (lane-private names, the workshop tree as of 04:19 for every file I did not change, including the parent's landed files):
-`THREADS=3 lane-g3.sh <lane> G3 build E2E` → `Finished G3_E2E (0:04:18 elapsed time, 0:04:55 cpu time)`, rc 0, log `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad/mpcsync-g3/logs/build-26.log` line 190. `Release_E2E` has not been built under its own name by me.
+`THREADS=3 lane-g3.sh <lane> G3 build E2E` → `Finished G3_E2E (0:04:18 elapsed time, 0:04:55 cpu time)`, rc 0, log `SCRATCH/mpcsync-g3/logs/build-26.log` line 190. `Release_E2E` has not been built under its own name by me.
 
 ### Status in one table
 
@@ -245,11 +245,11 @@ Sent to `mpc-caveats` (08:18Z) and, updated for 2c69eea, to `mpc-open` (09:27Z).
 - Hashing of weights, constant-time and zeroization aspects: outside the model.
 ## Gap 4. Dispute rules as coded (`blamed` and `silent`, at `2c69eea`)
 
-Lane `mpcsync-g4b`, 22 December 2026. Code modelled: `~/dev/pqtr` `crates/pqtr-mpc` at commit **`2c69eea`** (`9838691` for the two sets, `b621674` for closed rounds, salted leaves and the member test in `readable`, `2c69eea` for the assertion in `Plan::new`). Theories rewritten in place: `coupling/Dispute.thy`, `mpc_active/Abort_Blame.thy`, `mpc_adaptive/Replay_Read.thy`; `coupling/Coupling_Audit.thy` follows the new names. The model of `f98527c` (outbox rules, one blamed set) is gone. All three sessions build.
+Lane `mpcsync-g4b`, 22 December 2026. Code modelled: `PQTR` `crates/pqtr-mpc` at commit **`2c69eea`** (`9838691` for the two sets, `b621674` for closed rounds, salted leaves and the member test in `readable`, `2c69eea` for the assertion in `Plan::new`). Theories rewritten in place: `coupling/Dispute.thy`, `mpc_active/Abort_Blame.thy`, `mpc_adaptive/Replay_Read.thy`; `coupling/Coupling_Audit.thy` follows the new names. The model of `f98527c` (outbox rules, one blamed set) is gone. All three sessions build.
 
 `cc352b8` landed on the crate while this was being finished and is **not** modelled (see §4.6).
 
-L below is `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad/mpcsync-g4b`.
+L below is `SCRATCH/mpcsync-g4b`.
 
 ### 4.1 Findings
 
@@ -405,7 +405,7 @@ Final files, `THREADS=3 …/mpcsync/bin/lane.sh L G4B build <Sess>`:
 
 ### 4.6 Commit, files, and the code lane's messages
 
-**Commit modelled: `2c69eea`.** `git -C ~/dev/pqtr log --oneline -3 -- crates/pqtr-mpc` now shows `cc352b8` on top of it, and the working tree has further uncommitted edits. `cc352b8` leaves `resolve_dispute`, `carried_wrongly`, `Net::settle`, lib.rs and faults.rs unchanged. It changes two things in the model's range, not modelled: `Party::receive` now also drops a message that is not for this party, on a relayed link, of the wrong length (`Plan::body_len`), not readable when it arrives, or a third version for its slot; and a `Complain` post must be strictly increasing or `Chain::get` treats it as malformed (no complaint, but `posted`). The last clause of `honest_late` keeps its form under the first. The second needs a look at whether a malformed complaint post can matter to a rule (none reads `posted` for a complaint round at `2c69eea`).
+**Commit modelled: `2c69eea`.** `git -C PQTR log --oneline -3 -- crates/pqtr-mpc` now shows `cc352b8` on top of it, and the working tree has further uncommitted edits. `cc352b8` leaves `resolve_dispute`, `carried_wrongly`, `Net::settle`, lib.rs and faults.rs unchanged. It changes two things in the model's range, not modelled: `Party::receive` now also drops a message that is not for this party, on a relayed link, of the wrong length (`Plan::body_len`), not readable when it arrives, or a third version for its slot; and a `Complain` post must be strictly increasing or `Chain::get` treats it as malformed (no complaint, but `posted`). The last clause of `honest_late` keeps its form under the first. The second needs a look at whether a malformed complaint post can matter to a rule (none reads `posted` for a complaint round at `2c69eea`).
 
 **Files changed** (only these; nothing written outside L, no bus, no git):
 - `L/work/coupling/Dispute.thy` (1639 lines)
@@ -427,7 +427,7 @@ Final files, `THREADS=3 …/mpcsync/bin/lane.sh L G4B build <Sess>`:
 A first pass modelled the rules of `f98527c` (complaint and answer rounds, one blamed set, the outbox in the reveal) and proved the same four properties for them; it produced the late-complaint finding that `b621674` closed. That model is replaced by the one above, as the code replaced those rules. The design document `docs/mpc-blame-by-reveal.md` (blame without seeds) was not built by the code lane (steps 1 and 2 are dropped; the seed stays in the reveal), so its obligations §5.4 items 5 and 6 are met in this form: item 5 by `read_is_rinbox_late` and `abort_names_faulty` for the seed replay; item 6 (κ ≤ f) by `at_most_f_aborts_with_exclusion`, which is not wired into `Attempts.thy`, where κ is still a parameter.
 ## Gap 5. Deviating parties: what the checks as coded catch
 
-Fork `mpc-proof-sync-g5`, 22 December 2026, 02:25–03:00. Code read: `~/dev/pqtr` at `f98527c`, unpacked mode,
+Fork `mpc-proof-sync-g5`, 22 December 2026, 02:25–03:00. Code read: `PQTR` at `f98527c`, unpacked mode,
 `crates/pqtr-mpc/src/protocol.rs` and `lib.rs`. Theories changed: `mpc_active/Degree_Check.thy`,
 `mpc_active/Active_Checks.thy`, `mpc_active/Core_Active.thy` (synced to the workshop tree, not committed).
 
@@ -572,7 +572,7 @@ THREADS=3 <scratch>/mpcsync/bin/lane.sh <scratch>/mpcsync-g5 G5 build E2E
 Finished G5_Active (0:00:51 elapsed time)    Finished G5_E2E (0:01:17 elapsed time)    rc=0
 log: <scratch>/mpcsync-g5/logs/build-6.log
 ```
-`<scratch>` = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`.
+`<scratch>` = `SCRATCH`.
 Built against the tree as of 02:25, before the parent's change to `core_session`. `G5_Coupling` was not built (no
 coupling theory changed).
 
@@ -720,14 +720,14 @@ Finished G6_Adaptive (0:00:33 elapsed time)    logs/build-4.log line 82
 Finished G6_Active (0:00:24 elapsed time, 0:00:43 cpu time, factor 1.81)   logs/build-6.log line 98, rc=0
 ```
 
-`<lane>` = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad/mpcsync-g6`, `<scratch>` its parent. `G6_Active` has the eleven theories of `MPC_Active` and `Commit_Program`; `G6_Adaptive` the five of `MPC_Adaptive`. Six builds; the second ran a looping `simp` for 398 s until Poly/ML interrupted it. `G6_E2E` and `G6_Coupling` were not built: nothing they contain was changed, and `e2e` sees the two appended files only through new names. The Mac's load was between 100 and 157 during these builds.
+`<lane>` = `SCRATCH/mpcsync-g6`, `<scratch>` its parent. `G6_Active` has the eleven theories of `MPC_Active` and `Commit_Program`; `G6_Adaptive` the five of `MPC_Adaptive`. Six builds; the second ran a looping `simp` for 398 s until Poly/ML interrupted it. `G6_E2E` and `G6_Coupling` were not built: nothing they contain was changed, and `e2e` sees the two appended files only through new names. The Mac's load was between 100 and 157 during these builds.
 
 ### 6.6 Files (workshop tree, synced after the green build; nothing committed)
 
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_active/Commit_Program.thy` (new).
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_adaptive/Share_Through.thy` (appended: `pev`, `pev_shamir`, `pev_inj`, `pev_uniform`, `iid_append`, `packed_slots_shares_uniform`, `packed_fixed`, `rerand_uniform`; nothing existing changed). The workshop file equalled my snapshot when I copied.
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/mpc_adaptive/Adaptive_Core.thy` (appended: `chunk_pool_static`). Same.
-- `/Users/ember/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/ROOT`: one line, `Commit_Program` after `Full_Wire` in `MPC_Active`.
+- `CR/isabelle/mpc_active/Commit_Program.thy` (new).
+- `CR/isabelle/mpc_adaptive/Share_Through.thy` (appended: `pev`, `pev_shamir`, `pev_inj`, `pev_uniform`, `iid_append`, `packed_slots_shares_uniform`, `packed_fixed`, `rerand_uniform`; nothing existing changed). The workshop file equalled my snapshot when I copied.
+- `CR/isabelle/mpc_adaptive/Adaptive_Core.thy` (appended: `chunk_pool_static`). Same.
+- `CR/isabelle/ROOT`: one line, `Commit_Program` after `Full_Wire` in `MPC_Active`.
 
 For the parent's merge:
 - `iid_append` exists twice (`Share_Through.thy`, `mpc_active/Row_Select.thy:22`); the third copy, `iid_add` in `e2e/Shared_Z.thy`, went with the bit-made r. The two do not clash.
@@ -738,7 +738,7 @@ Sent to `mpc-caveats` at 02:45 (bus): (1) the round roots have no salted leaves,
 
 ### 6.8 Other
 
-- Processes stopped: none. Heaps left in `~/tools/isabelle/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`: `G6_Threshold`, `G6_Adaptive`, `G6_Active` with their `log/G6_*` files. I deleted nothing.
+- Processes stopped: none. Heaps left in `ISABELLE/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`: `G6_Threshold`, `G6_Adaptive`, `G6_Active` with their `log/G6_*` files. I deleted nothing.
 - I stopped at about 350K tokens of context.
 
 ### 6.9 After the fork (parent)
@@ -756,7 +756,7 @@ Finished MS_Active (0:01:16, with Core_Active on the new session and c1_error_ca
 Finished MS_E2E (0:01:23, logs/build-16.log)
 ```
 
-The integrated build is of the workshop tree itself, copied to hbox, every session of `ROOT` renamed `MSF_<name>` (the heap store is shared), `SWARM_MEM_MAX=16G swarm-slot isabelle build -v -b -d . -o threads=8 <all sessions>`, detached with a time limit and a PID file (`<scratch>/mpcsync/bin/hb-full.sh`; work directory `hbox:/tank/lanes/mpc-sync-isa`):
+The integrated build is of the workshop tree itself, copied to server-A, every session of `ROOT` renamed `MSF_<name>` (the heap store is shared), `SWARM_MEM_MAX=16G swarm-slot isabelle build -v -b -d . -o threads=8 <all sessions>`, detached with a time limit and a PID file (`<scratch>/mpcsync/bin/hb-full.sh`; work directory `server-A:WORK/mpc-sync-isa`):
 
 ```
 build 2 (04:30–04:47, the tree after the last merge):
@@ -769,7 +769,7 @@ Finished MSF_Consensus_Release_A (0:03:11)  Finished MSF_Function_Release (0:00:
 Finished MSF_FO_Transform (0:00:33)         Finished MSF_Lattice_Assumptions (0:00:36)   Finished MSF_TSKE_CCA (0:01:01)
 Finished MSF_TSKE_Compose (0:01:03)         no failed or unfinished session
 ```
-Logs: `hbox:/tank/lanes/mpc-sync-isa/logs/build-2.log`, `build-3.log`. So all fifteen sessions of `ROOT` as it stood at 04:48 build on the tree this lane leaves, including the sessions other lanes added on top of `Release_E2E` and `Threshold_MLKEM_Release` while this lane ran (`TSKE_Compose`, `FO_Transform`, `TSKE_CCA`, `Consensus_Models`). An earlier all-sessions build on persvati (the tree of 03:19) finished `Release_E2E`, `TSKE_Release` and `C1_Release` before it was stopped.
+Logs: `server-A:WORK/mpc-sync-isa/logs/build-2.log`, `build-3.log`. So all fifteen sessions of `ROOT` as it stood at 04:48 build on the tree this lane leaves, including the sessions other lanes added on top of `Release_E2E` and `Threshold_MLKEM_Release` while this lane ran (`TSKE_Compose`, `FO_Transform`, `TSKE_CCA`, `Consensus_Models`). An earlier all-sessions build on server-B (the tree of 03:19) finished `Release_E2E`, `TSKE_Release` and `C1_Release` before it was stopped.
 
 `Release_E2E` and the other sessions have not been built under their own names by this lane (other lanes' heaps of those names are in the shared stores).
 ## 8. Findings sent to the code lane
@@ -788,8 +788,8 @@ No finding of this lane contradicts a statement of `docs/reports/pqtr-mpc-improv
 
 ## 9. Coordination, files, processes
 
-- Working copies: `<scratch>/mpcsync` (gaps 1, 2, integration) and `<scratch>/mpcsync-g3`, `-g4`, `-g4b`, `-g5`, `-g6`, `-ca`, `-dr` (forks and helpers), `<scratch>` = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`. Scripts: `<scratch>/mpcsync/bin/lane.sh` (stage a copy under lane-private session names and build), `detach.sh`, `pv-full.sh` (the whole `ROOT` under names `MSF_*` on persvati).
+- Working copies: `<scratch>/mpcsync` (gaps 1, 2, integration) and `<scratch>/mpcsync-g3`, `-g4`, `-g4b`, `-g5`, `-g6`, `-ca`, `-dr` (forks and helpers), `<scratch>` = `SCRATCH`. Scripts: `<scratch>/mpcsync/bin/lane.sh` (stage a copy under lane-private session names and build), `detach.sh`, `pv-full.sh` (the whole `ROOT` under names `MSF_*` on server-B).
 - Synced to the workshop tree, each file compared with the copy it was derived from before it was written; nothing committed. `ROOT`: `Dealt_Rows` added to `MPC_Adaptive`, `Commit_Program` to `MPC_Active`; `Release_Decoder` to `Release_E2E`, which also gains `Polynomial_Interpolation` under `sessions` (the Lagrange interpolant is imported from it); no other line touched.
-- Heaps left in the shared stores (they can go): on the Mac `MS_*`, `G3_*`, `G4_*`, `G4B_*`, `G5_*`, `G6_*`, `CA_*`, `DR_*` under `~/tools/isabelle/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`; on persvati `MSF_*` under `/home/ember/mdpool/isabelle/home/.isabelle/Isabelle2026/heaps/` and the work directory `/home/ember/mdpool/isabelle/work/mpc-sync/`; on hbox `MSF_*` under `~/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/` and the work directory `/tank/lanes/mpc-sync-isa/`. Nothing was deleted.
-- Processes stopped, all this lane's own: (a) by me: On persvati the first launch of the all-sessions build (process group 1525304, started 03:19 with a wrongly rewritten `ROOT`; it had already failed) was stopped with `kill -- -1525304` from its PID file before the relaunch. An earlier launch wrote a wrapper's PID to the PID file; that job had ended by itself before anything was stopped, and the launcher was corrected so that the PID file holds the group leader. (b) by me, after the coordinator said persvati was overloaded: the relaunched persvati build, process group 1534217, `kill -- -1534217` from its PID file at 03:54 while it was on `MSF_Consensus_Release_A` (it had finished `MSF_Release_E2E`, `MSF_TSKE_Release`, `MSF_C1_Release` green on the tree of 03:19); the build moved to hbox. (c) by the gap-3 fork: PID 80586 (`timeout 25m isabelle build … G3_Dec`, a `metis` step that did not end; command line read first) and its detached process group 98613 through its `job.pid`.
+- Heaps left in the shared stores (they can go): on the Mac `MS_*`, `G3_*`, `G4_*`, `G4B_*`, `G5_*`, `G6_*`, `CA_*`, `DR_*` under `ISABELLE/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`; on server-B `MSF_*` under `ISABELLE/home/.isabelle/Isabelle2026/heaps/` and the work directory `ISABELLE/work/mpc-sync/`; on server-A `MSF_*` under `HOME/.isabelle/Isabelle2026/heaps/polyml-5.9.2_x86_64_32-linux/` and the work directory `WORK/mpc-sync-isa/`. Nothing was deleted.
+- Processes stopped, all this lane's own: (a) by me: On server-B the first launch of the all-sessions build (process group 1525304, started 03:19 with a wrongly rewritten `ROOT`; it had already failed) was stopped with `kill -- -1525304` from its PID file before the relaunch. An earlier launch wrote a wrapper's PID to the PID file; that job had ended by itself before anything was stopped, and the launcher was corrected so that the PID file holds the group leader. (b) by me, after the coordinator said server-B was overloaded: the relaunched server-B build, process group 1534217, `kill -- -1534217` from its PID file at 03:54 while it was on `MSF_Consensus_Release_A` (it had finished `MSF_Release_E2E`, `MSF_TSKE_Release`, `MSF_C1_Release` green on the tree of 03:19); the build moved to server-A. (c) by the gap-3 fork: PID 80586 (`timeout 25m isabelle build … G3_Dec`, a `metis` step that did not end; command line read first) and its detached process group 98613 through its `job.pid`.
 - The papers were not edited. What they can now say: paper 2's "the implicit-rejection value is derived from the key" (p2:66, 216) and paper 1's z = H(ek, ŝ) (p1:729) describe neither the code nor the theories any more; the statement to cite for the code's key is `tendermint_sealed_*_int_z` (ideal key generation) or `core_tendermint_int_z_*` (composed with the modelled session), with the restrictions of gap 2.

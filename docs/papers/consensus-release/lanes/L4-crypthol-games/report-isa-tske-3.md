@@ -1,6 +1,6 @@
 # TSKE: the generation fixed so that it composes with adaptive release, and the composed theorem
 
-22 December 2026. Lane `tske-compose`, continuing `report-isa-tske-2.md`. Isabelle2026 + AFP 2026-12-20 on persvati. The workshop tree is not committed. In pqtr: design `docs/tske-composable-generation.md` (commits d853a13, cbbb1bc), code by the lane `tske-pool` (343f46a, 46b977a).
+22 December 2026. Lane `tske-compose`, continuing `report-isa-tske-2.md`. Isabelle2026 + AFP 2026-12-20 on server-B. The workshop tree is not committed. In pqtr: design `docs/tske-composable-generation.md` (commits d853a13, cbbb1bc), code by the lane `tske-pool` (343f46a, 46b977a).
 
 Tags: **[READ]** read at the place named. **[RAN]** I ran it; the output is quoted or saved. **[PROVED]** in the green build of §4. **[ARGUED]** my argument, not machine-checked.
 
@@ -56,7 +56,7 @@ Design: `pqtr/docs/tske-composable-generation.md`. Agreed with `tske-pool` on th
 **Read against the code.** [READ `validator.rs`, `dkg.rs` at 46b977a; RAN]
 - R1, R2, R4, R5 and the pool remedy are as designed.
 - **R3 has a gap.** The dealing is wiped when dropped. These copies are not: `Dealing::projection` copies (s, e) of each slot into a plain vector inside the phase-6 post; `Dealing::secret` and `public_t` hold (s, e) in arrays never wiped; phase 1 leaves a copy of every receiver's row, of the last coordinate's shares and of the sharing coefficients in freed memory; `share_commit` leaves the signed sums of all candidates. The SHAKE state of the dealer's randomness is wiped on drop (the `sha3` crate's `zeroize` feature; I read its source); its last output block is not. Reported to `tske-pool` with locations. Not fixed when this was written.
-- Seven tests of the crate, on persvati against the working tree at d853a13 with the code lane's uncommitted edits to `bft.rs` and `roundkey.rs`: `7 passed; 0 failed; 66 filtered out`. They are the erasure test (`a_dealer_erases_before_its_t_is_posted_and_a_seat_at_the_verdict`), the two rebuild tests, the two phase-2 tests and the two pool-remedy tests. I did not run the rest of the suite or the mutations; the code lane's commit message says the mutation list (94 entries) was not rerun at 343f46a.
+- Seven tests of the crate, on server-B against the working tree at d853a13 with the code lane's uncommitted edits to `bft.rs` and `roundkey.rs`: `7 passed; 0 failed; 66 filtered out`. They are the erasure test (`a_dealer_erases_before_its_t_is_posted_and_a_seat_at_the_verdict`), the two rebuild tests, the two phase-2 tests and the two pool-remedy tests. I did not run the rest of the suite or the mutations; the code lane's commit message says the mutation list (94 entries) was not rerun at 343f46a.
 
 ## 3. The theorem
 
@@ -141,7 +141,7 @@ theorem tske_2f_generation_release_is_ideal / tske_2f_sealed_while_undecided / t
 
 ## 4. Build
 
-**Green, persvati, 22 December.** No `sorry`, no `quick_and_dirty`.
+**Green, server-B, 22 December.** No `sorry`, no `quick_and_dirty`.
 
 | Build | Parents as of | Own files | Result |
 |---|---|---|---|
@@ -157,7 +157,7 @@ Finished TKC_Compose (0:01:23 elapsed time, 0:00:44 cpu time, factor 0.53)      
 ```
 
 - Lane-private session names: `TKC_Threshold`, `TKC_Adaptive`, `TKC_Active`, `TKC_E2E`, `TKC_Compose` for `Threshold_MLKEM_Release`, `MPC_Adaptive`, `MPC_Active`, `Release_E2E`, `TSKE_Compose`. `Consensus_Coupling`'s theories are loaded into `TKC_Active` and `TKC_E2E`. The only change to sources is those names in `imports`.
-- **The parent theories moved while I worked.** Another lane edited `mpc_adaptive/`, `mpc_active/`, `e2e/` and `threshold_mlkem/Shamir.thy` between 02:51 and 03:21 EST and added `Dealt_Rows` and `Commit_Program`. I built against a snapshot from 02:44 and again against one from 03:22. At 03:47, after d2, I compared: the three theories on persvati are the files in the tree (md5, through the rename), and no parent theory had changed since the 03:22 snapshot. So d2 is a build of the tree as it was at 03:47, under private session names. Later edits are not covered.
+- **The parent theories moved while I worked.** Another lane edited `mpc_adaptive/`, `mpc_active/`, `e2e/` and `threshold_mlkem/Shamir.thy` between 02:51 and 03:21 EST and added `Dealt_Rows` and `Commit_Program`. I built against a snapshot from 02:44 and again against one from 03:22. At 03:47, after d2, I compared: the three theories on server-B are the files in the tree (md5, through the rename), and no parent theory had changed since the 03:22 snapshot. So d2 is a build of the tree as it was at 03:47, under private session names. Later edits are not covered.
 - **Not built:** session `TSKE_Compose` under its own name from the shared ROOT (it would write the shared heaps of `Release_E2E` and its parents, which another lane is building).
 - `ROOT`: one session added, nothing else: `TSKE_Compose in tske_compose = Release_E2E`.
 
@@ -193,5 +193,5 @@ Closed since the second round: gap 1 of its §2 (the composition) for the protoc
 - **Read.** The two earlier reports in full; the TSKE sections of `audit-4.md` and `audit-4-astra.md` by their headings and the P1 texts; `Adaptive_Core.thy` and `Composed_Keygen.thy` in full; `Core_Protocol.thy` from the session locale to the end; `Share_Through.thy` (the sharing and translation lemmas); `Erase_Order.thy`; `Threshold_Release.thy` (the game and the theorem); `TSKE_DKG.thy` lines 1 to 260; `TSKE_KEM.thy` (`slot_cpa`); the crate files named in §1; the newest section of the crate report (answers, §2, §8).
 - **Not read.** `Adaptive_Sim.thy` and `Attempts.thy` beyond their statements; `Full_State.thy`; `Tendermint_Model.thy` beyond the lemma I use; `TSKE_Verify`, `TSKE_Avail`, `TSKE_Signs`, `TSKE_FO` (their statements are quoted from the second report); the older sections of the crate report; `tests_*.rs` except the erasure test; ENP24. The FO lane's work: I did not look for it (`isabelle/fo/` did not exist when I started).
 - **Coordination.** Three messages to `tske-pool` (the decision, the answer on v in phase 5 and the pool remedy, the temporaries). It implemented; I wrote no Rust. The paper lane `tske-paper` asked me twice whether the build was green and I did not see it until the end; it committed `pqtr/papers/tske` citing the two theories on the evidence of build c6, with the green session and the shape instance listed as owed. I sent it the final state; its notes (`OUTLINE-NOTES.md`, "Pending before deposit") still say c6.
-- **Machines.** persvati: lane directory `/home/ember/mdpool/isabelle/work/tske-compose/` (sources and logs, about 1 MB). In the shared heap store, made by this lane: heaps `TKC_Threshold`, `TKC_Adaptive`, `TKC_Active`, `TKC_E2E` and the log databases `TKC_*.db`, `TKC_*.gz`. They are left in place (104 MB), so that a re-check of `TKC_Compose` takes three minutes instead of twenty; the names are lane-private, and they can be removed at any time. The Rust run made `/home/ember/mdpool/pqtr-lanes/tske-compose` and `target-tske-compose`; left in place. No process was stopped. Nothing was built on the Mac.
+- **Machines.** server-B: lane directory `ISABELLE/work/tske-compose/` (sources and logs, about 1 MB). In the shared heap store, made by this lane: heaps `TKC_Threshold`, `TKC_Adaptive`, `TKC_Active`, `TKC_E2E` and the log databases `TKC_*.db`, `TKC_*.gz`. They are left in place (104 MB), so that a re-check of `TKC_Compose` takes three minutes instead of twenty; the names are lane-private, and they can be removed at any time. The Rust run made `WORK/pqtr-lanes/tske-compose` and `target-tske-compose`; left in place. No process was stopped. Nothing was built on the Mac.
 - **Shared files.** `isabelle/ROOT`: one session added. Nothing else outside `isabelle/tske_compose/` and this report's log directory. pqtr: `docs/tske-composable-generation.md` only.

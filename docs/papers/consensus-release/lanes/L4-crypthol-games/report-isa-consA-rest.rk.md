@@ -169,7 +169,7 @@ its layer of round r. Every theorem above holds for both values. The layer step 
 edits of lanes `tske-code` and `tske-audit` (wiping, resource bounds; 789 lines in `bft.rs`, modified
 minutes before I looked). A commit by path would take their hunks, and `layer(&mut self)` reaches into
 `Node::layer_for` and about forty test call sites they are editing. I sent the request with the tests
-and the mutation to the owning lane (xbus `send#19009`, 05:35): tests to flip are the two that open a
+and the mutation to the owning lane (bus message `send#19009`, 05:35): tests to flip are the two that open a
 sent layer from `dealer.held(first)` before `erase_height` (must become `TooFew { valid: 0, .. }`), a
 second `layer()` call for one round returns `None`, the next round is untouched; mutation "making a
 layer leaves the round's pads". **Open until that lane lands it.** No Rust file was changed by this
@@ -240,7 +240,7 @@ composed secrecy theorem for the round-key path.
 ## 7. Files, builds, machines
 
 Delivered in `<scratch>/rk/deliver/` (scratch = the lane's scratchpad
-`/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`):
+`SCRATCH`):
 
 | File | Lines | State |
 |---|---:|---|
@@ -266,7 +266,7 @@ per-layer split); after the coordinator's rule, only on the home server.
 ## 8. Build
 
 Home server, Isabelle2026, through the lane helper (lane lock, then a build slot, 24G cap), log
-`/home/hbox/lanes/consA-rest/rk/build-k1.log`, command
+`WORK/consA-rest/rk/build-k1.log`, command
 `isabelle build -v -o threads=6 -b -d ../base -d . CAR_RK_J CAR_RK_P`:
 
 ```

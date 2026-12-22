@@ -278,8 +278,8 @@ No other sentence I checked overstates. Checked: the abstract; contributions; Ta
 
 ## 6. Build
 
-Snapshot of the three sessions (ROOT trimmed to `Threshold_MLKEM_Release`, `Consensus_Coupling`, `MPC_Adaptive`, theory files byte-identical to `273000b4d`), on hbox in `~/lanes/isa-audit3/src`:
-`swarm-slot --lane isa-audit3 isabelle build -v -d . -o threads=6 Threshold_MLKEM_Release Consensus_Coupling MPC_Adaptive`, log `~/lanes/isa-audit3/build.log`.
+Snapshot of the three sessions (ROOT trimmed to `Threshold_MLKEM_Release`, `Consensus_Coupling`, `MPC_Adaptive`, theory files byte-identical to `273000b4d`), on server-A in `WORK/isa-audit3/src`:
+`swarm-slot --lane isa-audit3 isabelle build -v -d . -o threads=6 Threshold_MLKEM_Release Consensus_Coupling MPC_Adaptive`, log `WORK/isa-audit3/build.log`.
 
 **Green.** The build got a slot and finished at 23:11:
 - `Threshold_MLKEM_Release`: 7:38;

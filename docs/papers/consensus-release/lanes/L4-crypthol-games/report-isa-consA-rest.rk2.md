@@ -250,7 +250,7 @@ oracles, which are defined from the start; the counts in the bound are over the 
 
 ## 4. What I did not read
 
-- `/Users/ember/swarm/BRIEFS.md`, `~/loore-profile.txt`.
+- `HOME/swarm/BRIEFS.md`, `HOME/loore-profile.txt`.
 - `bft.rs` (`Node::layer_for`, `Node::decide`), `docs/reports/pqtr-roundkey.md`: not opened. Of
   `roundkey.rs` I read `RoundBook::receive`, `spend`, `erase_height`, `layer`, `layer_unspent` and the
   start of `make` in the working tree, and the head of `layer` at HEAD. Everything else about the code
@@ -290,7 +290,7 @@ instead.
 ## 6. Files, builds
 
 In `S/rk2/` (S = the lane's scratchpad
-`/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`):
+`SCRATCH`):
 
 | Built file | Lines | md5 (same on the server and in the scratch directory) |
 |---|---:|---|
@@ -304,8 +304,8 @@ In `S/rk2/` (S = the lane's scratchpad
 `deliver/Round_Joint_Release_Instance.thy` c56cc146a4a8abd071a5d314a1f7fd7a;   `deliver/Round_Joint_Release.thy` c0ae108719138de51db403486af70795;   `deliver/Round_Joint_Sim.thy` 94e9bfd1cf542b96a7f45a9e8ab63fc6;   `deliver/Round_Joint_Step.thy` c0ab22160f055a96d7273c42e6231292;   `deliver/ROOT-lines.txt` 73f4d5d9ec8f450b6e7b314eef16a3b2;
 
 Build (home server, lane helper, lane lock then a build slot), last green:
-`./isa.sh -rk2 /home/hbox/lanes/consA-rest/rk2 a23 -b -d ../base -d ../rk -d . CAR_RK2_3`, log
-`/home/hbox/lanes/consA-rest/rk2/build-a23.log`:
+`./isa.sh -rk2 WORK/consA-rest/rk2 a23 -b -d ../base -d ../rk -d . CAR_RK2_3`, log
+`WORK/consA-rest/rk2/build-a23.log`:
 
 ```
 CAR_RK2_3: theory CAR_RK2_3.Round_Joint_Release 100% (2.009s cumulated time)

@@ -1,7 +1,7 @@
 # isa-noroacle: the chain without a random oracle, key generation composed with consensus, availability
 
 22 December 2026, 01:40. Lane `isa-noroacle`. Continues `report-isa-chain.md`, `report-isa-adaptive-2.md` §6 and
-`report-isa-small.md`. Theories: `~/dev/dregg-winter-workshop/docs/papers/consensus-release/isabelle/e2e/` (five new
+`report-isa-small.md`. Theories: `CR/isabelle/e2e/` (five new
 files, 1,587 lines, session `Release_E2E` appended to `ROOT`). No existing theory was changed. Nothing is committed.
 
 ## 0. Status
@@ -291,7 +291,7 @@ Built on the Mac (Isabelle2026, AFP 2026-12-20) from a private copy under lane-p
 
 ```
 cd <scratch>/noroacle/isa && USER_HOME=$HOME/tools/isabelle/home timeout 30m \
-  ~/tools/isabelle/Isabelle2026.app/bin/isabelle build -v -b -d . -o threads=4 NO_E2E
+  ISABELLE/bin/isabelle build -v -b -d . -o threads=4 NO_E2E
 
 Finished NO_Threshold (0:00:23 elapsed time)      logs/build-base.log line 88
 Finished NO_Adaptive (0:00:14 elapsed time)       logs/build-base.log line 99
@@ -299,11 +299,11 @@ Finished NO_Active (0:00:16 elapsed time)         logs/build-base.log line 110
 Finished NO_E2E (0:01:22 elapsed time, 0:01:35 cpu time, factor 1.15)     logs/build-13.log line 89, rc=0
 ```
 
-- `<scratch>` = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c55-f724-72e3-96cf-5045f8881bd7/scratchpad`. Scripts: `noroacle/stage.sh` (copy the tree, rewrite the import qualifiers), `noroacle/b.sh`, `noroacle/ROOT.private`.
+- `<scratch>` = `SCRATCH`. Scripts: `noroacle/stage.sh` (copy the tree, rewrite the import qualifiers), `noroacle/b.sh`, `noroacle/ROOT.private`.
 - Build 13 has the shape of the `ROOT` entry: `NO_E2E in e2e = NO_Active + sessions NO_Coupling`, with `NO_Threshold` = eight theories of `threshold_mlkem` up to `KEM_Steps`, `NO_Adaptive` = four of `mpc_adaptive`, `NO_Active` = `Attempts`, `Leak_Ext`, `Full_State`, `Full_Wire`. The coupling theories (`Consensus_Coupling`, `Tendermint_Model`, `Coupled_Release`) are checked inside `NO_E2E`.
 - The private copy was re-synced from the workshop tree at 01:19, after `isa-small` finished; at landing (01:35) the md5 of every theory in `threshold_mlkem/`, `coupling/`, `mpc_adaptive/`, `mpc_active/` equalled the copy's. The five landed files are byte-identical to the built ones after undoing the qualifier rewrite (`cmp`).
 - **`Release_E2E` has not been built under its own name**, and not together with the full `MPC_Active` and `Consensus_Coupling` (my parents list fewer theories). Its `ROOT` entry: `session Release_E2E in e2e = MPC_Active + sessions Consensus_Coupling`, five theories. `ROOT` had been changed by another lane since my copy; I re-read it and appended only this entry.
-- Left on the Mac, mine, in `~/tools/isabelle/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`: heaps `NO_Threshold` (31 MB), `NO_Adaptive` (12 MB), `NO_Active` (12 MB), `NO_Coupling` (22 MB), `NO_E2E` (37 MB) and `log/NO_*.db`, `log/NO_*.gz` (4 MB). I deleted nothing (they are outside my scratch directory). They can go.
+- Left on the Mac, mine, in `ISABELLE/home/.isabelle/Isabelle2026/heaps/polyml-5.9.2_arm64_32-darwin/`: heaps `NO_Threshold` (31 MB), `NO_Adaptive` (12 MB), `NO_Active` (12 MB), `NO_Coupling` (22 MB), `NO_E2E` (37 MB) and `log/NO_*.db`, `log/NO_*.gz` (4 MB). I deleted nothing (they are outside my scratch directory). They can go.
 - Processes stopped: none. No oracle-check theory was written.
 
 ## 6. Files

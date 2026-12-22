@@ -253,8 +253,8 @@ No existing file is changed. `ROOT-lines.txt` there has the order.
 
 ## 8. Builds
 
-Bench host hbox, Isabelle2026, `threads=6`, 24G cap, through the lane's one queue (`isa.sh`), directory
-`/home/hbox/lanes/consA-rest/tix/`. Parent heap `CAR_A` = the 34 theories of `Consensus_Release_A` as the
+Bench host server-A, Isabelle2026, `threads=6`, 24G cap, through the lane's one queue (`isa.sh`), directory
+`WORK/consA-rest/tix/`. Parent heap `CAR_A` = the 34 theories of `Consensus_Release_A` as the
 workshop tree had them at 04:41 (the lane's frozen snapshot).
 
 ```
@@ -283,7 +283,7 @@ build-t23.log  CAR_TIX_L: theory CAR_TIX_L.Secrecy_Adaptive_Hash 100% (58.107s c
 - Builds t22 (three cover lemmas and one command name) failed and were fixed; t21's `CAR_TIX_L` half failed on
   a notation clash (`inv` is the field inverse in this context; `the_inv` is used).
 - Before 05:55 the same proofs were developed on the Mac (builds h1-h4, t1-t19; t13 was green for the static
-  and adaptive theorems). Every statement above was checked again on hbox.
+  and adaptive theorems). Every statement above was checked again on server-A.
 - Not built by this part: `Consensus_Release_A` under its own name, and the delivered files beside the
   workshop tree's current files (the parent's integration).
 
@@ -292,9 +292,9 @@ build-t23.log  CAR_TIX_L: theory CAR_TIX_L.Secrecy_Adaptive_Hash 100% (58.107s c
 - The Mac: the tools theory and the static and adaptive theorems were first checked there (`CAR_TIX_H`,
   `CAR_TIX_T`, logs `S/tix/build-h*.log`, `build-t*.log`) until the coordinator stopped Mac builds at 05:55; my
   build `t19` was among the processes ember stopped. I stopped nothing myself.
-- hbox: `/home/hbox/lanes/consA-rest/tix/` (sources, logs, PID files), heaps `CAR_TIX_H`, `CAR_TIX_T`,
+- server-A: `WORK/consA-rest/tix/` (sources, logs, PID files), heaps `CAR_TIX_H`, `CAR_TIX_T`,
   `CAR_TIX_L` in the shared store.
-- persvati: not used.
+- server-B: not used.
 
 ## For the paper
 

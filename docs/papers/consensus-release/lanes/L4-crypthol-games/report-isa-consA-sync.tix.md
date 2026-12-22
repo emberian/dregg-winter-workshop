@@ -187,7 +187,7 @@ theorem ticket_multi_secrecy:
 ## 5. Build
 
 Bench host, Isabelle2026, AFP 2026-12-20, lane-private session names, one build at a time behind the lane lock.
-Directory `/home/ember/mdpool/isabelle/work/consA-sync/tix/`.
+Directory `ISABELLE/work/consA-sync/tix/`.
 
 ```
 build-final.log (session CSY_TIX_Final: the three delivered files beside the workshop's own

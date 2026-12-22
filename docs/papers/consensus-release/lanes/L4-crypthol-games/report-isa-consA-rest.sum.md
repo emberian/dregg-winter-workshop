@@ -205,7 +205,7 @@ predecessor's open point "honest orders one at a time", unchanged).
 
 ## Files
 
-In `S/sum/deliver/` with S = `/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`
+In `S/sum/deliver/` with S = `SCRATCH`
 (for the parent to put into `docs/papers/consensus-release/isabelle/`; nothing was written into the workshop
 tree but this report):
 
@@ -222,7 +222,7 @@ with Unicode symbols are in `S/sum/src/`; `S/sum/gen.sh` writes `deliver/` (Isab
 
 ## Builds
 
-All on the Mac (`~/tools/isabelle`, threads 4), one at a time, each detached with a time limit and a PID file.
+All on the Mac (`ISABELLE`, threads 4), one at a time, each detached with a time limit and a PID file.
 Nothing was built on the two boxes by this part.
 
 ```

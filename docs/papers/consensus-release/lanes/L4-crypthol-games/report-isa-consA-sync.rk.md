@@ -352,7 +352,7 @@ Finished CSY_RKC (0:01:23 elapsed time, 0:00:51 cpu time, factor 0.62)
 
 - `CSY_RK` = `Round_Layer`, `Round_Layer_Instance` on the heap `CSY_A`, which is all 19 theories of
   `Consensus_Release_A` as the workshop tree had them at 02:16 (`Round_Pad` and `Secrecy_Adaptive` among
-  them). Log: `/home/ember/mdpool/isabelle/work/consA-sync/rk/build-9.log`.
+  them). Log: `ISABELLE/work/consA-sync/rk/build-9.log`.
 - `CSY_RKC` = `Consensus_Coupling`, `Tendermint_Model`, `Round_Key` (the delivered one) on `CSY_T`. Log:
   `…/rk/build-6.log`. The other four theories of `Consensus_Coupling` do not import `Round_Key` and were
   not rebuilt.
@@ -382,7 +382,7 @@ Finished CSY_RKC (0:01:23 elapsed time, 0:00:51 cpu time, factor 0.62)
 
 ## Machines
 
-Bench host, `/home/ember/mdpool/isabelle/work/consA-sync/rk/` (theories, logs `build-1.log` to the last).
+Bench host, `ISABELLE/work/consA-sync/rk/` (theories, logs `build-1.log` to the last).
 Stopped: my own build 5 (a looping `fastforce` at `bad_cases`), by its PID-file group
 (`kill -- -1483959`); the PID file held the `flock` wrapper, so the `timeout` process of the same build
 (PID 1779011, command line read first: `timeout 2h … isabelle build … -d ../main -d . CSY_RK CSY_RKC`)

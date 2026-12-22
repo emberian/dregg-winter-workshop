@@ -250,7 +250,7 @@ formal content changed.
 ## Build
 
 Bench host, Isabelle2026, `threads=6`, 16G cap, one build at a time behind the lane lock. Directory
-`persvati:/home/ember/mdpool/isabelle/work/consA-sync/leaf/`.
+`server-B:ISABELLE/work/consA-sync/leaf/`.
 
 ```
 build-5.log   CSY_LEAF: theory CSY_LEAF.Leaf_Hiding 100% (77.461s cumulated time)

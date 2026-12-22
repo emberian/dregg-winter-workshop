@@ -103,7 +103,7 @@ pqtr `48e58b3` (pqtr-sched), `12435bf` (ef-mempool-a), `25f2e2d` (docs/DOMAINS.m
 
 ### Tests
 
-Build host with 24 threads at load about 90, per-lane copy and target (`pqtr-remote hbox consA-rest-code`).
+Build host with 24 threads at load about 90, per-lane copy and target (`pqtr-remote server-A consA-rest-code`).
 
 | Run | Before | After |
 |---|---|---|
@@ -224,7 +224,7 @@ excerpts).
 ### Runs
 
 1. **First run of the changed and new receipt entries** (19 mutations, the code before the sealed-leaf change;
-   persvati, under `swarm-build`): 18 killed, **1 survived: `excerpt-dated-after-freeze`**. No test dated an
+   server-B, under `swarm-build`): 18 killed, **1 survived: `excerpt-dated-after-freeze`**. No test dated an
    excerpt at the freeze: `Receipt::verify` was tested there, `Excerpt::verify` repeats the test and nothing
    exercised the copy. A late excerpt would have counted as half of a double-assignment conviction. Test
    added to `admission_rule_quorum_freeze_funding` (commit `48e58b3`): an excerpt dated at the freeze is
@@ -234,14 +234,14 @@ excerpts).
    `tests/extensions.rs` and the list compared with HEAD `d4ea99b` after the run: equal). The runner's
    target is `cargo test --release -p pqtr-sched --lib --test tickets --test extensions --no-fail-fast`.
    - The pass is in two parts because the first start was stopped by me for the slot rule (see Machines):
-     mutations 1 to 8 of the list on persvati (`no-erasure` … `release-verify-any-cover`), 8 killed;
-     mutations 9 to 68 on hbox in a build slot through `pqtr-remote auto consA-rest`, one call, 06:13 to
+     mutations 1 to 8 of the list on server-B (`no-erasure` … `release-verify-any-cover`), 8 killed;
+     mutations 9 to 68 on server-A in a build slot through `pqtr-remote auto consA-rest`, one call, 06:13 to
      06:57, 60 killed, exit status 0.
    - **68 mutations, 68 killed, 0 survived, 0 stale, 0 build or runner errors.** `excerpt-dated-after-freeze`
      is killed by `admission_rule_quorum_freeze_funding`.
    - Control (no mutation, same sources, same host): lib 48, tickets 17, extensions 12 passed, none failed.
    - Logs: the Mac's session scratch (`…/scratchpad/code/mut-rest.log`, not durable) and
-     `persvati:/home/ember/mdpool/pqtr-lanes/consA-rest-code-mut-run/mut-full.log` (the first 8).
+     `server-B:WORK/pqtr-lanes/consA-rest-code-mut-run/mut-full.log` (the first 8).
 
 `tests/anon.rs`: 1 passed. `tests/rows.rs`: 3 passed. Both in the same invocation as the library and the
 other integration tests (table under (b)): 48 + 17 + 1 + 3 + 12 + 11 + 3 = 95, none failed. The paper's "89
@@ -274,12 +274,12 @@ Paper 3 (`papers/silent-release`), OUTLINE-NOTES "Pending before deposit" at `ad
 
 ## Machines and processes
 
-- hbox: `pqtr-lanes/consA-rest-code` and `target-consA-rest-code` (tests, before the slot rule);
+- server-A: `pqtr-lanes/consA-rest-code` and `target-consA-rest-code` (tests, before the slot rule);
   `pqtr-lanes/consA-rest-code-mutcopy` (the mutation runner's private copy, made inside the slotted call from
-  the lane tree `consA-rest`) and `target-consA-rest-code-mut`. persvati: `pqtr-lanes/consA-rest-code-mut`,
+  the lane tree `consA-rest`) and `target-consA-rest-code-mut`. server-B: `pqtr-lanes/consA-rest-code-mut`,
   `consA-rest-code-mut-run` (logs and PID files of the two earlier mutation runs), `consA-rest-code-ef`, and
   their `target-*` directories. Nothing of this part runs on the Mac (formatting checks only).
-- **Stopped by me: one job.** PID 3967463 on persvati (`timeout 5h … swarm-build python3 -I
+- **Stopped by me: one job.** PID 3967463 on server-B (`timeout 5h … swarm-build python3 -I
   crates/pqtr-sched/research/mutate_tickets.py …`, my full mutation run, working directory
   `pqtr-lanes/consA-rest-code-mut`), by its PID file with `kill -- -3967463` after reading its command line,
   at 21 minutes and 8 mutations in. Reason: it ran under `swarm-build` without a build slot, and the

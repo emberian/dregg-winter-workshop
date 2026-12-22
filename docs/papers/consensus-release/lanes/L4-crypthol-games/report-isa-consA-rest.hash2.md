@@ -290,7 +290,7 @@ before and after and no refusals, and the game is the one the brief asked for.
 - `Secrecy_Adaptive_GGM.thy`, `Leaf_Hiding.thy` (except `por`, `hor`), `Tickets_Adaptive.thy`, `Tickets.thy`,
   the proofs in `Formula_Sharing.thy`.
 - `pqtr-a-late-corruption.md` lines 1-199 (I read §5.3 on from the end of it, §5.4, §6 to §10).
-- No paper from `~/paperbin` or the ePrint mirror; nothing here rests on one.
+- No paper from `PAPERS` or the ePrint mirror; nothing here rests on one.
 
 ## 9. For the paper (silent-release)
 
@@ -314,7 +314,7 @@ Must not claim:
 ## 10. Files
 
 Delivered in `…/scratchpad/hash2/deliver/` (S = the lane scratch directory
-`/private/tmp/claude-501/-Users-ember-dev-dwwn/01a29c9c-927e-7951-931f-4cfd91965fd5/scratchpad`):
+`SCRATCH`):
 
 | File | Imports | Content |
 |---|---|---|
@@ -333,7 +333,7 @@ several challenges do not import one another, and an interpretation is not exten
 
 ## 11. Build
 
-hbox, Isabelle2026, `threads=6`, through the lane queue (`isa.sh -hash2 /home/hbox/lanes/consA-rest/hash2 <tag>
+server-A, Isabelle2026, `threads=6`, through the lane queue (`isa.sh -hash2 WORK/consA-rest/hash2 <tag>
 -b -d ../base -d ../hash -d . CAR_HASH2_3`), lane-private sessions on HASH's heap `CAR_HASH_1` (which is on the
 lane snapshot `CAR_A`): `CAR_HASH2_1` = `Secrecy_Adaptive_Multi`, `CAR_HASH2_2` = `Secrecy_Adaptive_Hash_Multi`,
 `CAR_HASH2_3` = `Secrecy_Adaptive_Multi_Instance` (with `CAR_HASH_2.Secrecy_Adaptive_Hash_Instance` loaded from
@@ -354,7 +354,7 @@ files below. Each built file differs from the delivered file in its import line 
 changed line per file: `CAR_A.`, `CAR_HASH2_1.`, `CAR_HASH_1.`, `CAR_HASH2_2.`, `CAR_HASH_2.` qualifiers).
 
 ```
-delivered (S/hash2/deliver/)                                       built (hbox hash2/b1, b2, b3)
+delivered (S/hash2/deliver/)                                       built (server-A hash2/b1, b2, b3)
 7c1f97fb30f3848f10f1222a70cf1169 Secrecy_Adaptive_Multi.thy          0f63c45ecb7743a14c2731490a49b3fb
 eb82ee3ce1af9ede51fe0e36f1519d7d Secrecy_Adaptive_Hash_Multi.thy     adb69c977c539db0ffa6b05061237998
 2e0ce4589145c42cee1535b6c4272c82 Secrecy_Adaptive_Multi_Instance.thy 973cc09bdc41e262ddbb8bbb94cd88f8
@@ -365,11 +365,11 @@ eb82ee3ce1af9ede51fe0e36f1519d7d Secrecy_Adaptive_Hash_Multi.thy     adb69c977c5
 build under the session's own name). One thing to expect there: nothing in these files depends on the session
 qualifier except the import lines.
 
-Builds submitted: eight (m1 to m8), all on hbox. m1: a parse error (`O` is the relation-composition operator; the
+Builds submitted: eight (m1 to m8), all on server-A. m1: a parse error (`O` is the relation-composition operator; the
 variable is now `cal`). m2 to m4: proofs and three typing errors in `Secrecy_Adaptive_Multi`, fixed. m5: that theory
 green, three errors in the hashed theory. m6: one error left. m7: hashed theory green, the instance theory failed
 on the interpretation names. m8: green. No build was stopped by hand and no process was stopped. Nothing of this
-part runs on the Mac or on persvati.
+part runs on the Mac or on server-B.
 
 Things that cost builds here, for the next part: a variable named `O`; `pt` is a locale parameter of
 `secrecy_adaptive` (the sharing's points); the simplifier does not rewrite inside the branches of an `if` under a
