@@ -104,13 +104,14 @@ vulkan_crates() { # root-workspace crates that have a `vulkan` feature
     | jq -r '.packages[] | select(.features | has("vulkan")) | .name' | sort
 }
 
-standalone_manifests() { # workspaces of their own that commit a Cargo.lock
-  local m
+standalone_manifests() { # workspaces of their own, or crates the root excludes, that commit a Cargo.lock
+  local m excluded
+  excluded=$(sed -n '/^exclude = \[/,/^\]/s/^ *"\([^"]*\)".*/\1/p' Cargo.toml)
   for m in $(find . \( -name .lake -o -name target -o -name node_modules -o -name .git \) -prune -o \
                -name Cargo.toml -print | sort); do
     m=${m#./}
     [ "$m" = Cargo.toml ] && continue
-    grep -q '^\[workspace\]' "$m" || continue
+    grep -q '^\[workspace\]' "$m" || grep -qxF "$(dirname "$m")" <<<"$excluded" || continue
     [ -f "$(dirname "$m")/Cargo.lock" ] || continue
     case "$m" in dreggference/web/*|*/wasm/Cargo.toml) continue ;; esac   # the wasm step checks these
     echo "$m"

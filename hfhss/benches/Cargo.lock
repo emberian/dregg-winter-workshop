@@ -98,7 +98,8 @@ name = "dregg-id"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "sha3",
+ "dsig-field",
+ "dsig-realcrypto",
  "subtle",
  "zeroize",
 ]
@@ -106,6 +107,19 @@ dependencies = [
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "dsig-realcrypto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dsig-field",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "find-msvc-tools"
