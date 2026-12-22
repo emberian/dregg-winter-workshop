@@ -1640,7 +1640,7 @@ impl Wiring {
     fn coef<E: ChallengeField>(ch: &WiringChallenges<E>, b: usize, k: usize) -> Coef<E> {
         let lv = ch.sources.lo_vars[b];
         let e = ch.sources.lo[b][k & ((1 << lv) - 1)] * ch.sources.hi[b][k >> lv];
-        if k >> 32 == 0 && b >> 31 == 0 { Coef { e, src: ((b as u64) << 32) | k as u64 } } else { Coef::explicit(e) }
+        if k as u64 >> 32 == 0 && b >> 31 == 0 { Coef { e, src: ((b as u64) << 32) | k as u64 } } else { Coef::explicit(e) }
     }
 
     /// The word copies and subword copies for the device ([`crate::gpu::CopyLists`]), each with

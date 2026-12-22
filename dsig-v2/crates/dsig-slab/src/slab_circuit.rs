@@ -203,12 +203,13 @@ pub enum Location {
 impl Location {
     /// The location a code of `SlbcCheckC.locateAt` / `locateSlcl` names (`0`: none).
     fn of_code(code: u64) -> Option<Self> {
-        let i = (code & ((1 << 56) - 1)) as usize;
+        let at = code & ((1 << 56) - 1);
+        let i = at as usize;
         match code >> 56 {
             1 => Some(Self::AndRow(i)),
             2 => Some(Self::MulRow(i)),
             3 => Some(Self::ShoutRead(i)),
-            4 => Some(Self::Arx(i >> 32, i & 0xffff_ffff)),
+            4 => Some(Self::Arx((at >> 32) as usize, (at & 0xffff_ffff) as usize)),
             5 => Some(Self::Call(0, i)),
             _ => None,
         }

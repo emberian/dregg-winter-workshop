@@ -98,7 +98,7 @@ pub fn lean_checkable(bytes: &[u8]) -> bool {
 /// public words and a witness: `true` exactly when the circuit is satisfied (`check_iff_sat`, for
 /// the `SLBC` circuits [`lean_checkable`] admits; `false` for any other).
 pub fn lean_check(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
-    if pub_io.len() >= 1 << 32 {
+    if pub_io.len() as u64 >= 1 << 32 {
         return false;
     }
     let r = Reads { slbc, witness, pub_io };
@@ -115,7 +115,7 @@ pub fn lean_check(slbc: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
 /// (`Dsig.Verifier.SlbcCheckCSound.checkSlcl_iff`, for call blocks `keccak-f1600`, `arx` and
 /// `arx2` within the format); `false` for any other tag.
 pub fn lean_check_slcl(slcl: &[u8], pub_io: &[u64], witness: &[u64]) -> bool {
-    if pub_io.len() >= 1 << 32 {
+    if pub_io.len() as u64 >= 1 << 32 {
         return false;
     }
     let r = Reads { slbc: slcl, witness, pub_io };
