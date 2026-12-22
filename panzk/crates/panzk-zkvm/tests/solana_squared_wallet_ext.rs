@@ -1,50 +1,99 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What the browser wallet (`dreggference/web/wallet-ext`) signs is what a receiver of SolanaSquared
-//! checks: its digests of a leg and of a handover, its ML-DSA-65 signatures under the wallet's context
-//! and its reading of a batch header. `wallet-ext/check.mjs --write-vectors` writes the vectors.
+//! What the browser wallet (`dreggference/web/wallet-ext`) signs and checks is what a receiver of SolanaSquared signs and checks. Its
+//! module `wallet-wasm` writes the vectors: `WRITE_FIXTURES=1 cargo test` there.
 
 use std::collections::BTreeMap;
 
+use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
-use panzk_zkvm::solana_squared::evidence::handover_tx;
+use panzk_zkvm::solana_squared::batch::Availability;
+use panzk_zkvm::solana_squared::evidence::{VkDesc, exits_of, handover_tx, tx_digest};
+use panzk_zkvm::solana_squared::fission::{Ask, Order};
+use panzk_zkvm::solana_squared::guarded_wallet::{Devices, Formula, Move, Policy, Request, Slot, State};
+use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, check_signed};
-use panzk_zkvm::solana_squared::{Delta, LegStatement};
+use panzk_zkvm::solana_squared::step::claims::{Claim, consent_digest};
+use panzk_zkvm::solana_squared::step::{Moves, short, tx_of, wide};
+use panzk_zkvm::solana_squared::{Delta, Digest, LegStatement, solana_key};
+use pqtr_sched::Commitment;
 
-fn vectors() -> BTreeMap<&'static str, Vec<u8>> {
-    include_str!("../../../../dreggference/web/wallet-ext/vectors.txt")
-        .lines()
-        .map(|l| {
-            let (name, hex) = l.split_once(' ').expect("a name and its bytes");
-            (name, (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect())
-        })
-        .collect()
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+fn vectors() -> BTreeMap<&'static str, Vec<Vec<u8>>> {
+    let lines = include_str!("../../../../dreggference/web/wallet-ext/fixtures/vectors.txt").lines();
+    lines.map(|l| l.split_once(' ').expect("a name")).map(|(name, rest)| (name, rest.split(' ').map(unhex).collect())).collect()
 }
 
 #[test]
 fn the_browser_wallets_signatures_are_the_receivers() {
     let v = vectors();
-    let d = |b: u8| [b; 50];
-    let deltas = vec![Delta { asset: 0, delta: -5000 }, Delta { asset: 7, delta: 12 }];
-    let leg = LegStatement { tx: d(1), key: d(2), nonce: 3, slot: 4, before: d(5), after: d(6), deltas }.digest();
-    let handover = handover_tx(&d(8), &d(2), 9, &d(10));
-    assert_eq!((leg.to_vec(), handover.to_vec()), (v["leg"].clone(), v["handover"].clone()));
-
     let mut keys = DeviceKeys::default();
-    let device = keys.add(&v["public_key"]).expect("an ML-DSA-65 key");
-    assert_eq!(device.to_vec(), v["device"]);
+    let device = keys.add(&v["public_key"][0]).expect("an ML-DSA-65 key");
+    let ed: [u8; 32] = v["ed25519"][0].clone().try_into().unwrap();
     let wallet = Keyset { need: 1, devices: vec![device] };
-    let signed = |name: &str| vec![(0u8, v[name].clone())];
-    check_signed(&keys, &wallet, &leg, &signed("leg_signature")).unwrap();
-    check_signed(&keys, &wallet, &handover, &signed("handover_signature")).unwrap();
-    assert!(check_signed(&keys, &wallet, &handover, &signed("leg_signature")).is_err());
+    let of_devices = |name: &str, digest: &Digest| {
+        assert_eq!(v[name][0], digest, "{name}");
+        check_signed(&keys, &wallet, digest, &vec![(0, v[name][1].clone())]).unwrap();
+    };
+    let of_ed25519 = |name: &str, digest: &Digest| {
+        assert_eq!(v[name][0], digest, "{name}");
+        assert!(signed_by(&ed, digest, &v[name][1].clone().try_into().unwrap()), "{name}");
+    };
+
+    let (key, inst, zero) = (solana_key(&[2; 32]), short(&solana_key(&[10; 32])), [0; 50]);
+    let root = |b: u8| short(&solana_key(&[b; 32]));
+    let message = &v["message"][0];
+    assert_eq!(exits_of(message).unwrap().iter().map(|e| (e.recipient, e.amount)).collect::<Vec<_>>(), [([5; 32], 5)]);
+    let deltas = vec![Delta { asset: 0, delta: -5000 }];
+    of_devices("kernel_leg", &LegStatement { tx: tx_digest(message), key, nonce: 3, slot: 4, before: zero, after: zero, deltas }.digest());
+
+    let step = |tx, commitment: &Digest, lamports, before: &Digest, vk: &Digest, nonce, slot| {
+        let moves = Moves { lamports, asset: 0, amount: 0 };
+        wide(&Claim::Leg { tx, key: root(2), commitment: short(commitment), moves, before: short(before), vk: short(vk), nonce, slot }.digest(&inst).unwrap())
+    };
+    let tx = tx_of(&root(1), &[(root(5), 5000)], [root(2)].into_iter());
+    of_devices("step_leg", &step(tx, &zero, -5000, &zero, &VkDesc::PqWallet(wallet.clone()).digest(), 3, 4));
+
+    // The floor of a treasury, whose interface's digest is `[1; 50]`.
+    let floor = digest50_framed(b"solana-squared.vault-floor/v1", &[&[1; 50], &5000u64.to_le_bytes(), &4u64.to_le_bytes()]);
+    let next = VkDesc::Vault { floor, circuit: [2; 50], owner: ed }.digest();
+    of_ed25519("kernel_handover", &handover_tx(&[11; 50], &key, 9, &next));
+    of_ed25519("step_handover", &consent_digest(&inst, &root(2), &short(&next), 9));
+
+    let guardian_root = include_str!("../../../../dreggference/web/wallet-ext/fixtures/guardian.txt").lines().find_map(|l| l.strip_prefix("root ")).unwrap();
+    let policy = Policy {
+        guardians: vec![Commitment { member: 9, chain_id: 77, epoch: 3, count: 5, root: unhex(guardian_root).try_into().unwrap() }],
+        posters: vec![device],
+        recovery: Formula::Threshold(2, vec![Formula::Guardian(0), Formula::After(100)]),
+        delay: 20,
+    };
+    let devices = Devices { keys: vec![device, [3; 50]], need: 2, freeze: 1 };
+    let slots = vec![Slot { count: 2, request: Some(Request { lane: 1, devices: devices.clone(), posted_at: 50 }) }];
+    let before = State { devices, keyset_epoch: 1, freeze_epoch: 2, frozen: false, slots };
+    let after = before.next(&policy, 100, &Move::Freeze).unwrap();
+    let tx = tx_of(&root(1), &[], [root(2)].into_iter());
+    of_devices("guarded_freeze", &step(tx, &after.commitment(), 0, &before.commitment(), &VkDesc::GuardedWallet(policy).digest(), 1, 100));
+
+    let order = Order { pool: solana_key(&[4; 32]), asset: 7, ask: Ask { sell: true, amount: 100, least: 90 }, fee: 1, until: 500 };
+    of_ed25519("order", &order.signed_digest(&inst, &root(2), 3));
 }
 
+/// The package a page shows the wallet has two hand-offs of 513 bytes, the header, a certificate of 325, and the sample.
 #[test]
-fn the_browser_wallet_reads_a_batch_header_as_l1_writes_it() {
-    let v = vectors();
-    let bytes: [u8; HEADER_BYTES] = v["header"].clone().try_into().unwrap();
-    let h = Header::from_bytes(&bytes);
-    assert_eq!((h.zoda.to_vec(), h.exits_total.to_le_bytes().to_vec()), (v["zoda"].clone(), v["exits_total"].clone()));
-    let digest = dsig_field::keccak::keccak256(&[&b"SSQHEAD1"[..], &h.to_bytes()].concat());
-    assert_eq!(digest.to_vec(), v["header_digest"]);
+fn the_browser_wallet_samples_a_batch_as_a_light_client_does() {
+    let file = include_str!("../../../../dreggference/web/wallet-ext/fixtures/light.json");
+    let package = unhex(file.split("\"package\":\"").nth(1).unwrap().split('"').next().unwrap());
+    let (_, rest) = package.split_at(1 + 2 * 513);
+    let (header, rest) = rest.split_first_chunk::<HEADER_BYTES>().unwrap();
+    let (word_vars, rest) = rest[325..].split_first().unwrap();
+    let (published, sample) = rest.split_first_chunk::<50>().unwrap();
+    let plan = TensorZodaPlan::for_word_table(*word_vars as usize, 2, ZodaSecurityTarget::Das128).unwrap();
+    let a = Availability { word_vars: *word_vars, published: *published, sample: ZodaSampleProof::from_bytes(&plan, sample).unwrap() };
+    let mut header = Header::from_bytes(header);
+    assert!(a.sample_ok(&header));
+    header.seq += 1;
+    assert!(!a.sample_ok(&header));
 }
