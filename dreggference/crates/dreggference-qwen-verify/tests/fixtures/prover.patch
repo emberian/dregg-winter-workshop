@@ -1,0 +1,510 @@
+diff -ruN a/native/qwen35audit/src/bin/bridge_prove.rs b/native/qwen35audit/src/bin/bridge_prove.rs
+--- a/native/qwen35audit/src/bin/bridge_prove.rs	1969-12-31 19:00:00
++++ b/native/qwen35audit/src/bin/bridge_prove.rs	2026-12-22 06:40:33
+@@ -0,0 +1,37 @@
++//! bridge_prove <model dir> <out dir> <name> <nonce hex | -> <tamper | -> <16 token ids>: one receipt.
++//! With several jobs, repeat the last four arguments' block separated by `--`; the weights load once.
++use qwen35audit::full_model_24l_audit::*;
++use std::time::Instant;
++fn peak_mib() -> u64 {
++    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
++    s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) / 1024
++}
++fn tamper(s: &str) -> Option<Full24LayerTamperKind> {
++    use Full24LayerTamperKind::*;
++    let all = [EmbedTokensHIn0, Layer0GdnWyUwy, Layer3GqaQkRopeSoftmax, Layer11GqaOProj, Layer14SwiGluSiluDownProj, Layer14SwiGluMul, Layer14SwiGluSiluLut, CrossLayerSpliceL7ToL8, Layer22RmsNormScale, FinalLmHeadArgmaxToken];
++    if s == "-" { return None; }
++    Some(*all.iter().find(|k| format!("{k:?}") == s).unwrap_or_else(|| panic!("unknown tamper {s}")))
++}
++fn main() {
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    let (dir, out) = (&a[0], &a[1]);
++    let t = Instant::now();
++    let w = PrecomputedModelWeights24L::build_from_safetensors(format!("{dir}/model.safetensors-00001-of-00001.safetensors"), format!("{dir}/tokenizer.json")).unwrap();
++    println!("setup_ms {:.0} peak_mib {}", t.elapsed().as_secs_f64() * 1e3, peak_mib());
++    let mut root = Vec::new();
++    w.model_root.write_to(&mut root);
++    std::fs::write(format!("{out}/model_root.bin"), &root).unwrap();
++    for job in a[2..].split(|s| s == "--") {
++        let nonce: [u8; 32] = if job[1] == "-" { let mut b = [0u8; 32]; use std::io::Read; std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut b).unwrap(); b } else { std::array::from_fn(|i| u8::from_str_radix(&job[1][2 * i..2 * i + 2], 16).unwrap()) };
++        let ids: Vec<u32> = job[3..].iter().map(|s| s.parse().unwrap()).collect();
++        let ids: [u32; 16] = ids.try_into().unwrap();
++        let t = Instant::now();
++        let r = prove_full_24l_qwen35_turn_bound(&w, &ids, nonce, tamper(&job[2])).unwrap();
++        let ms = t.elapsed().as_secs_f64() * 1e3;
++        let t = Instant::now();
++        let v = verify_full_24l_qwen35_receipt(&w.model_root, &ids, &r);
++        let b = r.to_bytes();
++        std::fs::write(format!("{out}/{}.receipt", job[0]), &b).unwrap();
++        println!("{} prove_ms {ms:.0} verify_ms {:.1} bytes {} token {} logit {} peak_mib {} verdict {:?}", job[0], t.elapsed().as_secs_f64() * 1e3, b.len(), r.emitted_next_token_id, r.claimed_max_logit, peak_mib(), v);
++    }
++}
+diff -ruN a/native/qwen35audit/src/bin/int_logits.rs b/native/qwen35audit/src/bin/int_logits.rs
+--- a/native/qwen35audit/src/bin/int_logits.rs	1969-12-31 19:00:00
++++ b/native/qwen35audit/src/bin/int_logits.rs	2026-12-22 06:40:33
+@@ -0,0 +1,18 @@
++use qwen35audit::{agent_runner::QwenBpeTokenizer, full_model_24l_audit::*};
++use std::io::BufRead;
++fn main() {
++    let dir = std::env::args().nth(1).unwrap();
++    std::env::set_var("QWEN24L_UNCOMMITTED", "1");
++    let tok = QwenBpeTokenizer::from_file(format!("{dir}/tokenizer.json")).unwrap();
++    let w = PrecomputedModelWeights24L::build_from_safetensors(format!("{dir}/model.safetensors-00001-of-00001.safetensors"), format!("{dir}/tokenizer.json")).unwrap();
++    for line in std::io::stdin().lock().lines() {
++        let line = line.unwrap();
++        let ids = tok.encode(&line);
++        let Ok(a) = <[u32; 16]>::try_from(ids.clone()) else { println!("LEN {} {line}", ids.len()); continue };
++        let (_, l) = integer_logits_24l(&w, &a);
++        let mut o: Vec<usize> = (0..l.len()).collect();
++        o.sort_by_key(|&i| (-l[i], i));
++        let top: Vec<String> = o[..5].iter().map(|&i| format!("{:?} {}", tok.decode_lossy(&[i as u32]), l[i])).collect();
++        println!("{line} => {}", top.join("  "));
++    }
++}
+diff -ruN a/native/qwen35audit/src/full_model_24l_audit.rs b/native/qwen35audit/src/full_model_24l_audit.rs
+--- a/native/qwen35audit/src/full_model_24l_audit.rs	2026-12-22 06:40:33
++++ b/native/qwen35audit/src/full_model_24l_audit.rs	2026-12-22 06:40:33
+@@ -481,10 +481,25 @@
+     pub model_root: WeightModelRoot24L,
+     pub shape: PublicWeightWhirShape24L,
+     pub rows_i16: Vec<Option<Vec<i16>>>,
+-    pub row_evals: Vec<Option<Vec<u32>>>,
+     pub tree0: Vec<Vec<Digest400>>,
+ }
+ 
++fn coset_powers(n0: usize, w0: usize) -> Vec<u32> {
++    let shift = canonical_coset_shift_bb_26(n0.trailing_zeros() as usize);
++    std::iter::successors(Some(1u32), |&c| Some(bmul(c, shift))).take(w0).collect()
++}
++
++fn encode_weight_row(row: &[i16], n0: usize, pows: &[u32], plan: &PackedNttPlanBb) -> Vec<u32> {
++    let mut buf = vec![0u32; n0];
++    for (k, &v) in row.iter().enumerate() {
++        if v != 0 {
++            buf[k] = bmul(bb_from_i64(v as i64), pows[k]);
++        }
++    }
++    plan.forward_in_place(&mut buf);
++    buf
++}
++
+ #[inline]
+ fn hash_pub_w_col_cshake50(col_idx: usize, col: &[u32]) -> Digest400 {
+     let mut buf = Vec::with_capacity(32 + 4 + col.len() * 4);
+@@ -946,6 +961,25 @@
+             ));
+         }
+ 
++        if std::env::var_os("QWEN24L_UNCOMMITTED").is_some() {
++            // Forward passes only: nothing can be proved against this value.
++            return Ok(Self {
++                model_root: WeightModelRoot24L {
++                    weight_whir_root: [0; 50],
++                    safetensors_param_root,
++                    bpe_rom_root,
++                    max_row_l1,
++                    max_conv_l1,
++                    max_gain_abs,
++                    max_gdn_qk_gain,
++                    max_scalar_abs,
++                },
++                shape,
++                rows_i16,
++                tree0: vec![vec![[0; 50]]],
++            });
++        }
++
+         // Parallel coset-NTT encoding (`N_0 = 2^{24}`) on non-zero rows ONLY (`199` rows = `12.4 GiB`):
+         let log_n0 = shape.n0.trailing_zeros() as usize;
+         let shift = canonical_coset_shift_bb_26(log_n0);
+@@ -959,23 +993,7 @@
+ 
+         let row_evals: Vec<Option<Vec<u32>>> = rows_i16
+             .par_iter()
+-            .map(|opt_row| {
+-                let row = opt_row.as_ref()?;
+-                let mut buf = vec![0u32; shape.n0];
+-                for (k, &v) in row.iter().enumerate() {
+-                    let vi = v as i32;
+-                    if vi != 0 {
+-                        let vb = if vi > 0 {
+-                            vi as u32
+-                        } else {
+-                            P_U32 - ((-vi) as u32)
+-                        };
+-                        buf[k] = bmul(vb, shift_pows[k]);
+-                    }
+-                }
+-                ntt_plan.forward_in_place(&mut buf);
+-                Some(buf)
+-            })
++            .map(|opt_row| Some(encode_weight_row(opt_row.as_ref()?, shape.n0, &shift_pows, &ntt_plan)))
+             .collect();
+ 
+         let tile = 64usize;
+@@ -1015,7 +1033,6 @@
+             },
+             shape,
+             rows_i16,
+-            row_evals,
+             tree0,
+         })
+     }
+@@ -1543,11 +1560,18 @@
+         true,
+         |s0_cols, tr_cb| {
+             s0_col_vals = Vec::with_capacity(s0_cols.len() * sh.usable_rows);
+-            for &c_idx in s0_cols {
+-                for r in 0..sh.usable_rows {
+-                    let v = weights.row_evals[r].as_ref().map_or(0u32, |ev| ev[c_idx]);
+-                    s0_col_vals.push(v);
+-                }
++            let plan = PackedNttPlanBb::new(sh.n0);
++            let pows = coset_powers(sh.n0, sh.w0);
++            let opened: Vec<Option<Vec<u32>>> = weights
++                .rows_i16
++                .par_iter()
++                .map(|row| {
++                    let ev = encode_weight_row(row.as_ref()?, sh.n0, &pows, &plan);
++                    Some(s0_cols.iter().map(|&c| ev[c]).collect())
++                })
++                .collect();
++            for i in 0..s0_cols.len() {
++                s0_col_vals.extend(opened[..sh.usable_rows].iter().map(|r| r.as_ref().map_or(0, |v| v[i])));
+             }
+             s0_multiproof = MerkleMultiProof50::build(&weights.tree0, s0_cols);
+             let mut pk = Vec::new();
+@@ -3814,7 +3838,7 @@
+     weights: &PrecomputedModelWeights24L,
+     prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
+ ) -> Result<Full24LayerQwen35Receipt, String> {
+-    prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, None)
++    prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, None, None)
+ }
+ 
+ pub fn prove_tampered_full_24l_qwen35_turn(
+@@ -3822,9 +3846,29 @@
+     prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
+     tamper: Full24LayerTamperKind,
+ ) -> Result<Full24LayerQwen35Receipt, String> {
+-    prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, Some(tamper))
++    prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, Some(tamper), None)
+ }
+ 
++/// The integer model's logits after `prompt_tokens`, as the witness generator computes them.
++pub fn integer_logits_24l(
++    weights: &PrecomputedModelWeights24L,
++    prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
++) -> (u32, Vec<i32>) {
++    let w = generate_24l_witness(weights, prompt_tokens, None);
++    (w.emitted_token_id, w.logits_i32)
++}
++
++/// As [`prove_full_24l_qwen35_turn`], under an online tree nonce the caller derived. The nonce enters
++/// the transcript before every challenge and every online leaf, so the receipt is bound to it.
++pub fn prove_full_24l_qwen35_turn_bound(
++    weights: &PrecomputedModelWeights24L,
++    prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
++    online_nonce: [u8; 32],
++    tamper: Option<Full24LayerTamperKind>,
++) -> Result<Full24LayerQwen35Receipt, String> {
++    prove_full_24l_qwen35_turn_inner(weights, prompt_tokens, tamper, Some(online_nonce))
++}
++
+ type WitPtMapFn = fn(&[Ext10]) -> Vec<Ext10>;
+ 
+ struct TermProveCtx {
+@@ -3872,6 +3916,7 @@
+     weights: &PrecomputedModelWeights24L,
+     prompt_tokens: &[u32; FULL_24L_SEQ_LEN],
+     tamper: Option<Full24LayerTamperKind>,
++    bound_nonce: Option<[u8; 32]>,
+ ) -> Result<Full24LayerQwen35Receipt, String> {
+     let _ = (
+         M0_COUNT,
+@@ -4030,6 +4075,7 @@
+     let online_batch = JointOnlineCommittedBatchExt10::commit(
+         shapes.clone(),
+         [&m0_slices, &m1_slices, &m2_slices, &m3_slices],
++        bound_nonce,
+     );
+     let online_tree_nonce = online_batch.tree_nonce;
+     let online_joint_root = online_batch.root;
+diff -ruN a/native/qwen35audit/src/whir_ext10_24l.rs b/native/qwen35audit/src/whir_ext10_24l.rs
+--- a/native/qwen35audit/src/whir_ext10_24l.rs	2026-12-22 06:40:33
++++ b/native/qwen35audit/src/whir_ext10_24l.rs	2026-12-22 06:40:33
+@@ -951,6 +951,44 @@
+ 
+ /// Prove all `D1b` range & tuple-LUT trees in **lockstep** (`1 + sum_{s=0}^{max_m} (s + 1)` rounds total!).
+ /// Returns `(proofs, tup_betas_for_tuples, z_leaves)`.
++fn task_dims(task: &D1bProverTask<'_>) -> (usize, usize) {
++    match task {
++        D1bProverTask::Range { m_wit, m_tab, .. } => (*m_wit, *m_tab),
++        D1bProverTask::TuplePublic { wit_cols, pub_cols, .. } => (
++            wit_cols[0].len().trailing_zeros() as usize,
++            pub_cols[0].len().trailing_zeros() as usize,
++        ),
++    }
++}
++
++/// Leaf `x` of a lookup tree as `(p, q)`: the witness half, then the table half.
++#[inline]
++fn leaf_pq(task: &D1bProverTask<'_>, alpha: Ext10, beta: Option<Ext10>, x: usize) -> (Ext10, Ext10) {
++    let (m_wit, m_tab) = task_dims(task);
++    let (n_wit, n_tab) = (1usize << m_wit, 1usize << m_tab);
++    let tuple = |cols: &[&[u32]], y: usize| {
++        let mut acc = Ext10::ZERO;
++        for col in cols.iter().rev() {
++            acc = acc.mul(beta.unwrap()).add(Ext10::from_bb(col[y]));
++        }
++        acc
++    };
++    if x < n_wit {
++        let v = match task {
++            D1bProverTask::Range { rem_table, .. } => Ext10::from_bb(rem_table[x] % P_U32),
++            D1bProverTask::TuplePublic { wit_cols, .. } => tuple(wit_cols, x),
++        };
++        return (Ext10::ONE, alpha.sub(v));
++    }
++    let (y, slot) = (x - n_wit, (x - n_wit) & (n_tab - 1));
++    let (mult, v) = match task {
++        D1bProverTask::Range { mult_table, .. } => (*mult_table, Ext10::from_bb(slot as u32)),
++        D1bProverTask::TuplePublic { mult_table, pub_cols, .. } => (*mult_table, tuple(pub_cols, slot)),
++    };
++    let p = if y < n_tab { Ext10::from_bb(mult[y] % P_U32).neg() } else { Ext10::ZERO };
++    (p, alpha.sub(v))
++}
++
+ pub fn prove_d1b_lockstep_batch_ext10(
+     tasks: &[D1bProverTask<'_>],
+     tr: &mut Ext10Transcript,
+@@ -987,82 +1025,21 @@
+         .par_iter()
+         .enumerate()
+         .map(|(idx, task)| {
+-            let alpha = alphas[idx];
+-            let (m_wit, m_tab, p0, q0) = match task {
+-                D1bProverTask::Range {
+-                    rem_table,
+-                    mult_table,
+-                    m_wit,
+-                    m_tab,
+-                } => {
+-                    let n_wit = 1usize << *m_wit;
+-                    let n_tab = 1usize << *m_tab;
+-                    let mut p0 = vec![Ext10::ZERO; n_wit * 2];
+-                    let mut q0 = vec![Ext10::ZERO; n_wit * 2];
+-                    for x in 0..n_wit {
+-                        p0[x] = Ext10::ONE;
+-                        q0[x] = alpha.sub(Ext10::from_bb(rem_table[x] % P_U32));
+-                    }
+-                    let mask_tab = n_tab - 1;
+-                    for x in 0..n_wit {
+-                        if x < n_tab {
+-                            let m_bb = mult_table[x] % P_U32;
+-                            p0[n_wit + x] =
+-                                Ext10::from_bb(if m_bb == 0 { 0 } else { P_U32 - m_bb });
+-                        }
+-                        q0[n_wit + x] = alpha.sub(Ext10::from_bb((x & mask_tab) as u32));
+-                    }
+-                    (*m_wit, *m_tab, p0, q0)
+-                }
+-                D1bProverTask::TuplePublic {
+-                    wit_cols,
+-                    pub_cols,
+-                    mult_table,
+-                } => {
+-                    let n_wit = wit_cols[0].len();
+-                    let n_tab = pub_cols[0].len();
+-                    let m_wit = n_wit.trailing_zeros() as usize;
+-                    let m_tab = n_tab.trailing_zeros() as usize;
+-                    let beta = task_beta[idx].unwrap();
+-                    let mut b_pows = Vec::with_capacity(wit_cols.len());
+-                    let mut bp = Ext10::ONE;
+-                    for _ in 0..wit_cols.len() {
+-                        b_pows.push(bp);
+-                        bp = bp.mul(beta);
+-                    }
+-                    let mut p0 = vec![Ext10::ZERO; n_wit * 2];
+-                    let mut q0 = vec![Ext10::ZERO; n_wit * 2];
+-                    for x in 0..n_wit {
+-                        p0[x] = Ext10::ONE;
+-                        let mut acc = Ext10::from_bb(wit_cols[0][x]);
+-                        for j in 1..wit_cols.len() {
+-                            acc = acc.add(b_pows[j].scale_bb(wit_cols[j][x]));
+-                        }
+-                        q0[x] = alpha.sub(acc);
+-                    }
+-                    let mask_tab = n_tab - 1;
+-                    for x in 0..n_wit {
+-                        if x < n_tab {
+-                            let m_bb = mult_table[x] % P_U32;
+-                            p0[n_wit + x] =
+-                                Ext10::from_bb(if m_bb == 0 { 0 } else { P_U32 - m_bb });
+-                        }
+-                        let xm = x & mask_tab;
+-                        let mut acc = Ext10::from_bb(pub_cols[0][xm]);
+-                        for j in 1..pub_cols.len() {
+-                            acc = acc.add(b_pows[j].scale_bb(pub_cols[j][xm]));
+-                        }
+-                        q0[n_wit + x] = alpha.sub(acc);
+-                    }
+-                    (m_wit, m_tab, p0, q0)
+-                }
+-            };
+-
+-            let mut p_layers = Vec::with_capacity(m_wit + 2);
+-            let mut q_layers = Vec::with_capacity(m_wit + 2);
+-            p_layers.push(p0);
+-            q_layers.push(q0);
+-            for _ in 0..=m_wit {
++            let (m_wit, m_tab) = task_dims(task);
++            // The leaf layer is a function of base-field tables and is never materialised.
++            let mut p_layers: Vec<Vec<Ext10>> = vec![Vec::new()];
++            let mut q_layers: Vec<Vec<Ext10>> = vec![Vec::new()];
++            let (np, nq): (Vec<Ext10>, Vec<Ext10>) = (0..1usize << m_wit)
++                .into_par_iter()
++                .map(|i| {
++                    let (pl, ql) = leaf_pq(task, alphas[idx], task_beta[idx], 2 * i);
++                    let (pr, qr) = leaf_pq(task, alphas[idx], task_beta[idx], 2 * i + 1);
++                    (pl.mul(qr).add(pr.mul(ql)), ql.mul(qr))
++                })
++                .unzip();
++            p_layers.push(np);
++            q_layers.push(nq);
++            for _ in 1..=m_wit {
+                 let prev_p = p_layers.last().unwrap();
+                 let prev_q = q_layers.last().unwrap();
+                 let next_len = prev_p.len() / 2;
+@@ -1137,6 +1114,7 @@
+                 let cp = &td.p_layers[child_lvl];
+                 let cq = &td.q_layers[child_lvl];
+                 let half = 1usize << step;
++                let half = if child_lvl == 0 { 0 } else { half };
+                 let pl_cur = (0..half).map(|i| cp[2 * i]).collect();
+                 let pr_cur = (0..half).map(|i| cp[2 * i + 1]).collect();
+                 let ql_cur = (0..half).map(|i| cq[2 * i]).collect();
+@@ -1168,20 +1146,31 @@
+                     let w = works[t_idx].as_ref().unwrap();
+                     let h2 = w.eq_cur.len() / 2;
+                     let eta = w.eta;
++                    let lazy = w.pl_cur.is_empty();
++                    let quad = |i: usize| -> [Ext10; 4] {
++                        if lazy {
++                            let (pl, ql) = leaf_pq(&tasks[t_idx], alphas[t_idx], task_beta[t_idx], 2 * i);
++                            let (pr, qr) = leaf_pq(&tasks[t_idx], alphas[t_idx], task_beta[t_idx], 2 * i + 1);
++                            [pl, pr, ql, qr]
++                        } else {
++                            [w.pl_cur[i], w.pr_cur[i], w.ql_cur[i], w.qr_cur[i]]
++                        }
++                    };
+                     let eval_idx = |idx: usize| -> [Ext10; 3] {
++                        let (a, b) = (quad(2 * idx), quad(2 * idx + 1));
+                         let (e0, e1) = (w.eq_cur[2 * idx], w.eq_cur[2 * idx + 1]);
+                         let de = e1.sub(e0);
+                         let e2 = e0.add(two.mul(de));
+-                        let (pl0, pl1) = (w.pl_cur[2 * idx], w.pl_cur[2 * idx + 1]);
++                        let (pl0, pl1) = (a[0], b[0]);
+                         let dpl = pl1.sub(pl0);
+                         let pl2 = pl0.add(two.mul(dpl));
+-                        let (pr0, pr1) = (w.pr_cur[2 * idx], w.pr_cur[2 * idx + 1]);
++                        let (pr0, pr1) = (a[1], b[1]);
+                         let dpr = pr1.sub(pr0);
+                         let pr2 = pr0.add(two.mul(dpr));
+-                        let (ql0, ql1) = (w.ql_cur[2 * idx], w.ql_cur[2 * idx + 1]);
++                        let (ql0, ql1) = (a[2], b[2]);
+                         let dql = ql1.sub(ql0);
+                         let ql2 = ql0.add(two.mul(dql));
+-                        let (qr0, qr1) = (w.qr_cur[2 * idx], w.qr_cur[2 * idx + 1]);
++                        let (qr0, qr1) = (a[3], b[3]);
+                         let dqr = qr1.sub(qr0);
+                         let qr2 = qr0.add(two.mul(dqr));
+                         [
+@@ -1228,6 +1217,23 @@
+                     w.rounds.push(m);
+                     w.sum_chals.push(ch);
+                     w.eq_cur = fold_ext10(&w.eq_cur, ch);
++                    if w.pl_cur.is_empty() {
++                        let quads: Vec<[Ext10; 4]> = (0..w.eq_cur.len())
++                            .into_par_iter()
++                            .map(|j| {
++                                let leaf = |x| leaf_pq(&tasks[t_idx], alphas[t_idx], task_beta[t_idx], x);
++                                let ((a0, b0), (a1, b1)) = (leaf(4 * j), leaf(4 * j + 1));
++                                let ((c0, d0), (c1, d1)) = (leaf(4 * j + 2), leaf(4 * j + 3));
++                                let f = |lo: Ext10, hi: Ext10| lo.add(ch.mul(hi.sub(lo)));
++                                [f(a0, c0), f(a1, c1), f(b0, d0), f(b1, d1)]
++                            })
++                            .collect();
++                        w.pl_cur = quads.iter().map(|q| q[0]).collect();
++                        w.pr_cur = quads.iter().map(|q| q[1]).collect();
++                        w.ql_cur = quads.iter().map(|q| q[2]).collect();
++                        w.qr_cur = quads.iter().map(|q| q[3]).collect();
++                        return;
++                    }
+                     w.pl_cur = fold_ext10(&w.pl_cur, ch);
+                     w.pr_cur = fold_ext10(&w.pr_cur, ch);
+                     w.ql_cur = fold_ext10(&w.ql_cur, ch);
+@@ -2343,7 +2349,6 @@
+ pub struct JointOnlineCommittedBatchExt10 {
+     pub matrices: [SingleOnlineMatrixData; 4],
+     pub total_rows: usize,
+-    pub cw0_joint: Vec<u32>, // `[n0 * total_rows]` column-major across all 4 matrices!
+     pub col_salts: Vec<[u8; 32]>,
+     pub tree_nonce: [u8; 32],
+     pub tree0: Vec<Vec<Digest400>>,
+@@ -2351,10 +2356,15 @@
+ }
+ 
+ impl JointOnlineCommittedBatchExt10 {
+-    pub fn commit(shapes: [WhirExt10MatrixShape; 4], tables: [&[&[u32]]; 4]) -> Self {
++    pub fn commit(
++        shapes: [WhirExt10MatrixShape; 4],
++        tables: [&[&[u32]]; 4],
++        bound_nonce: Option<[u8; 32]>,
++    ) -> Self {
+         let mut rng = CShakeRng::from_seed(b"QW35-24L-JOINT-ONL-RNG-V2", &os_random_seed_32());
+         let mut tree_nonce = [0u8; 32];
+         rng.fill_bytes(&mut tree_nonce);
++        let tree_nonce = bound_nonce.unwrap_or(tree_nonce);
+ 
+         let n0 = shapes[0].n0;
+         let w0 = shapes[0].w0;
+@@ -2480,7 +2490,6 @@
+         Self {
+             matrices,
+             total_rows,
+-            cw0_joint,
+             col_salts,
+             tree_nonce,
+             tree0,
+@@ -3152,9 +3161,27 @@
+             let tr_tot = batch.total_rows;
+             s0_joint_col_vals = Vec::with_capacity(s0_cols.len() * tr_tot);
+             s0_salts = Vec::with_capacity(s0_cols.len());
+-            for &c_idx in s0_cols {
+-                s0_joint_col_vals
+-                    .extend_from_slice(&batch.cw0_joint[c_idx * tr_tot..(c_idx + 1) * tr_tot]);
++            let (n0, w0) = (batch.matrices[0].shape.n0, batch.matrices[0].shape.w0);
++            let plan = PackedNttPlanBb::new(n0);
++            let shift = canonical_coset_shift_bb_26(n0.trailing_zeros() as usize);
++            let pows: Vec<u32> =
++                std::iter::successors(Some(1u32), |&c| Some(bmul(c, shift))).take(w0).collect();
++            let rows: Vec<&[u32]> =
++                batch.matrices.iter().flat_map(|m| m.coeffs.chunks_exact(w0)).collect();
++            assert_eq!(rows.len(), tr_tot);
++            let opened: Vec<Vec<u32>> = rows
++                .par_iter()
++                .map(|row| {
++                    let mut buf = vec![0u32; n0];
++                    for k in 0..w0 {
++                        buf[k] = bmul(row[k], pows[k]);
++                    }
++                    plan.forward_in_place(&mut buf);
++                    s0_cols.iter().map(|&c| buf[c]).collect()
++                })
++                .collect();
++            for (i, &c_idx) in s0_cols.iter().enumerate() {
++                s0_joint_col_vals.extend(opened.iter().map(|r| r[i]));
+                 s0_salts.push(batch.col_salts[c_idx]);
+             }
+             s0_multiproof = MerkleMultiProof50::build(&batch.tree0, s0_cols);

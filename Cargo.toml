@@ -68,6 +68,7 @@ members = [
     "dreggference/crates/dreggference-lease",
     "dreggference/crates/dreggference-eth-decision",
     "dreggference/crates/dreggference-p3",
+    "dreggference/crates/dreggference-qwen-verify",
     "dreggference/crates/dreggference-sdk",
     "dreggference/crates/dreggference-node",
     "dreggference/crates/dreggference-sync-bls",

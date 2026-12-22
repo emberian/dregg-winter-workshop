@@ -1,0 +1,26 @@
+[package]
+name = "dreggference-qwen-verify"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Verifier for the 24-layer Qwen3.5-0.8B inference receipt, and the ERC-8551 claims it supports."
+
+[features]
+default = []
+# Spreads hashing and table evaluation over rayon; the verdict and every hash are the same.
+parallel = ["dep:rayon"]
+# The VAGENT01 turn verifier.
+vagent = []
+
+[dependencies]
+sha3 = { version = "0.10", default-features = false }
+rayon = { version = "1.11", optional = true }
+
+[[example]]
+name = "turn"
+required-features = ["vagent"]
+
+[[example]]
+name = "wasm"
+crate-type = ["cdylib"]

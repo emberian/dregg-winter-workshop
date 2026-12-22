@@ -2174,6 +2174,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreggference-qwen-verify"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sha3 0.10.9",
+]
+
+[[package]]
 name = "dreggference-sdk"
 version = "0.1.0"
 dependencies = [
