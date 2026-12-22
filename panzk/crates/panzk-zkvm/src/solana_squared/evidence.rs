@@ -41,7 +41,11 @@
 //! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
 //!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks;
 //! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
-//!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's.
+//!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's;
+//! * a shielded account's asset and pool ([`shielded_amm`](super::shielded_amm)), in a step ledger: the commitment is of its notes,
+//!   and a leg makes notes, spends them, or trades many owners' notes with the public pool by one order;
+//! * a child ledger whose programs are private ([`private_l3`]), in a step ledger: like an instance whose batches are one proof, with
+//!   its claims answered by proofs that do not say what they are of.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +62,8 @@ use super::operator::signed_by;
 use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
+use super::private_l3::{self, PrivateLeg};
+use super::shielded_amm::{ShieldedKey, ShieldedLeg};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -209,6 +215,9 @@ pub enum VkDesc {
     Gate,
     QwenGate(GateKey),
     FissionedPool(PoolKey),
+    Shielded(ShieldedKey),
+    /// A child ledger of private programs, by its [`StepChain::digest`].
+    PrivateStep(Digest),
 }
 
 impl VkDesc {
@@ -224,6 +233,8 @@ impl VkDesc {
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
             VkDesc::FissionedPool(key) => key.digest(),
+            VkDesc::Shielded(key) => key.digest(),
+            VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
         }
     }
 
@@ -239,7 +250,9 @@ impl VkDesc {
             | VkDesc::PayWord(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
-            | VkDesc::FissionedPool(_) => None,
+            | VkDesc::FissionedPool(_)
+            | VkDesc::Shielded(_)
+            | VkDesc::PrivateStep(_) => None,
         }
     }
 }
@@ -282,6 +295,10 @@ pub enum Proof {
     FissionedPool(Box<PoolLeg>),
     /// The leg of a signature key's account by an order its owner signed.
     Filled(Box<Filled>),
+    /// A leg of an account of shielded notes.
+    Shielded(Box<ShieldedLeg>),
+    /// A batch of a child ledger of private programs.
+    PrivateStep(Box<PrivateLeg>),
 }
 
 #[derive(Clone, Debug)]
@@ -1091,6 +1108,12 @@ impl Backend<Proof> for Verifier<'_> {
             },
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
+            Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.orders, of.profile))
+            }
+            Proof::PrivateStep(p) if self.name(&private_l3::vk_digest(&p.chain)) == *vk => self.step_ledger().and_then(|_| {
+                p.verify(self.world.steps.get(&p.chain).ok_or("an instance this receiver does not know")?, st, &self.orders)
+            }),
             Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.filled(&step::wide(&of.instance()), st, f))
             }

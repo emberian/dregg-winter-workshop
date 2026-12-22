@@ -852,20 +852,60 @@ pub struct BatchZk {
 impl BatchZk {
     /// What its proof is of; `None` when a claim is of an account the program does not keep.
     fn statement(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)]) -> Option<SemVmStatement> {
-        let claims = chain(&self.claims.iter().map(|c| c.digest(inst)).collect::<Option<Vec<_>>>()?);
-        Some(SemVmStatement {
-            entry_region: 0,
-            arg0: 0,
-            arg1: 0,
-            fuel_limit: FUEL,
-            pre_root: *pre,
-            ret0: self.ret0,
-            fuel_out: self.fuel_out,
-            outcome: SemOutcome::Ok,
-            settled_root: self.post,
-            args: inst.to_vec(),
-            outs: [&[self.acts][..], &claims, &flows(1, deposits), &flows(2, exits)].concat(),
-        })
+        let claims = self.claims_digest(inst)?;
+        Some(batch_statement(inst, pre, &self.post, self.acts, &claims, [deposits, exits], [self.ret0, self.fuel_out]))
+    }
+
+    fn claims_digest(&self, inst: &Root) -> Option<Root> {
+        Some(chain(&self.claims.iter().map(|c| c.digest(inst)).collect::<Option<Vec<_>>>()?))
+    }
+
+    /// The batch with its claims' digest in their place.
+    pub fn hide(self, inst: &Root) -> Option<HiddenBatch> {
+        let claims = self.claims_digest(inst)?;
+        Some(HiddenBatch { post: self.post, acts: self.acts, claims, ret0: self.ret0, fuel_out: self.fuel_out, proof: self.proof })
+    }
+}
+
+/// What a batch's proof states: the digest of its claims, its flows in and out, and the run's result and fuel.
+fn batch_statement(
+    inst: &Root, pre: &Root, post: &Root, acts: u64, claims: &Root, [deposits, exits]: [&[(Root, u64)]; 2], [ret0, fuel_out]: [u64; 2],
+) -> SemVmStatement {
+    SemVmStatement {
+        entry_region: 0,
+        arg0: 0,
+        arg1: 0,
+        fuel_limit: FUEL,
+        pre_root: *pre,
+        ret0,
+        fuel_out,
+        outcome: SemOutcome::Ok,
+        settled_root: *post,
+        args: inst.to_vec(),
+        outs: [&[acts][..], claims, &flows(1, deposits), &flows(2, exits)].concat(),
+    }
+}
+
+/// A proved batch whose claims its receiver does not see ([`super::private_l3`]).
+#[derive(Clone, Debug)]
+pub struct HiddenBatch {
+    pub post: Root,
+    pub acts: u64,
+    /// The digest of the claims' digests.
+    pub claims: Root,
+    pub ret0: u64,
+    pub fuel_out: u64,
+    pub proof: SemVmZkProof,
+}
+
+impl HiddenBatch {
+    /// [`verify_batch_zk`]. The caller has still to be shown what the claims are answered by.
+    pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)], profile: BinZkProfile) -> Result<(), SemVmError> {
+        if deposits.iter().chain(exits).any(|x| x.1 >= LIMIT) {
+            return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
+        }
+        let st = batch_statement(inst, pre, &self.post, self.acts, &self.claims, [deposits, exits], [self.ret0, self.fuel_out]);
+        step_book().verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }
 

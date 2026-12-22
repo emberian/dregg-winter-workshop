@@ -256,7 +256,7 @@ impl PoolLeg {
 }
 
 /// What a leg moves in lamports and in `asset`, when it moves nothing else.
-fn moved(st: &LegStatement, asset: Asset) -> Result<[i64; 2], String> {
+pub(super) fn moved(st: &LegStatement, asset: Asset) -> Result<[i64; 2], String> {
     if asset == NATIVE || st.deltas.iter().any(|d| d.asset != NATIVE && d.asset != asset && d.delta != 0) {
         return Err("a leg of an asset the pool does not have".into());
     }
@@ -322,6 +322,8 @@ type Place = (Digest, Key, Asset);
 pub struct Book {
     filled: RefCell<BTreeMap<Place, Vec<Root>>>,
     pools: RefCell<BTreeMap<Place, (u64, Root)>>,
+    /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
+    owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
 }
 
 impl Book {
@@ -343,6 +345,21 @@ impl Book {
         Ok(())
     }
 
+    /// An order of a leg that shows by itself what it asks ([`super::shielded_amm`]), and what it was paid.
+    pub(super) fn order(&self, tx: Digest, pool: Key, asset: Asset, ask: &Ask, paid: u64) {
+        self.filled.borrow_mut().entry((tx, pool, asset)).or_default().push(block(ask, paid));
+    }
+
+    /// A private child pays `lamports` for the order with the digest `order`.
+    pub(super) fn owes(&self, tx: Digest, order: Root, lamports: u64) {
+        *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() += 1;
+    }
+
+    /// The notes of the order are made.
+    pub(super) fn delivered(&self, tx: Digest, order: Root, lamports: u64) {
+        *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() -= 1;
+    }
+
     /// Check the leg of a pool's account, and keep what it says of its orders.
     pub(super) fn pool(&self, st: &LegStatement, p: &PoolLeg, profile: BinZkProfile) -> Result<(), String> {
         p.verify_leg(st, profile)?;
@@ -353,7 +370,11 @@ impl Book {
     }
 
     /// Check that the legs by orders are the orders of the pools' proofs, all of them, in the proofs' order (Lean `batch_fills`).
+    /// Every order a private child pays for is delivered, once.
     pub(super) fn settle(&self) -> Result<(), String> {
+        if self.owed.borrow().values().any(|n| *n != 0) {
+            return Err("a child's order that is not delivered, or not paid for".into());
+        }
         let ours: BTreeMap<_, _> = self.filled.borrow().iter().map(|(k, l)| (*k, (l.len() as u64, chain(l)))).collect();
         if ours == *self.pools.borrow() { Ok(()) } else { Err("the orders of a pool's proof are not the legs'".into()) }
     }

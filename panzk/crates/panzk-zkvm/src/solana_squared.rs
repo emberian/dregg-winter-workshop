@@ -48,7 +48,10 @@ pub mod payword;
 pub mod pq_wallet;
 pub mod qwen_gate;
 pub mod simulator;
+pub mod private_l3;
+pub mod shielded_amm;
 pub mod step;
+mod tape;
 pub mod tree;
 
 use std::collections::BTreeMap;
