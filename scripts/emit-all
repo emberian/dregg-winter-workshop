@@ -225,7 +225,7 @@ for i in "${!N[@]}"; do
       mkdir -p "$REPO/$o"
       all=$(find "$OUT/$o" -type f ! -name '*.gz' | wc -l)
       new=$(rsync -rci --no-times --exclude='*.gz' "$OUT/$o" "$REPO/$o" | sed -n 's/^>f[^ ]* //p')
-      n=$(grep -c . <<<"$new"); differ=$((differ + n)); same=$((same + all - n))
+      n=$(grep -c . <<<"$new" || true); differ=$((differ + n)); same=$((same + all - n))
       [ "$n" = 0 ] || sed "s#^\(.*\)#installed    $o\1  (${N[$i]})#" <<<"$new"
       files=$(cd "$OUT/$o" && find . -type f -name '*.gz' | sed "s#^\./#$o#" | sort)
     elif [[ $o == */ ]]; then files=$(cd "$OUT/$o" && find . -type f | sed "s#^\./#$o#" | sort)
