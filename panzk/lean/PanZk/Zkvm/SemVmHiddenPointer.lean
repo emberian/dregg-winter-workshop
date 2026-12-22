@@ -1012,9 +1012,246 @@ theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0
     refine Bound.mono hB ?_
     rw [hcl2, hN.2]; unfold shX; omega
 
+omit [DecidableEq R] in
+theorem prod_fold (g : Nat → R) (cw : Nat) : ∀ d, 0 < d →
+    (((List.range (d - 1)).map (cw + 1 + ·)).foldl (fun b w => CommRingOps.mul b (g w)) (g cw))
+      = (List.range d).foldl (fun a i => CommRingOps.mul a (g (cw + i))) one
+  | d + 1, _ => by
+    rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map, Nat.add_sub_cancel, List.foldl_map, one_mul,
+      Nat.add_zero]
+    exact One.foldl_congr' _ _ _ _ fun acc i _ => by rw [show cw + 1 + i = cw + (i + 1) by omega]
+
+/-- **The row final with true values** ends at the row sum-check's last value. -/
+theorem row_final_true (h2 : Char2 R) (z r ρ : List R) (lam lam2 : R) (k : Nat) (c' en : R) (co ch mi : Nat → R)
+    (hen : en = mle ((tabLink L W).enR k) ρ) (hco : ∀ c, c < L.C → co c = mle ((tabLink L W).coR z k c) ρ)
+    (hch : ∀ i, i < L.d → ch i = mle ((tabLink L W).chE r k i) ρ)
+    (hmi : ∀ i, i < L.d → mi i = mle ((tabLink L W).miE r k i) ρ)
+    (h0 : add c' (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ)
+      (add (CommRingOps.mul ((tabLink L W).μ z k) (CommRingOps.mul en (add ((List.range L.d).foldl
+          (fun a i => CommRingOps.mul a (ch i)) one)
+          (CommRingOps.mul lam2 (sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (co c)) L.C)))))
+        (CommRingOps.mul lam (add zero (sumTo (fun t => CommRingOps.mul (((tabLink L W).α z k).getD (0 + t) zero)
+          (CommRingOps.mul (ch (0 + t)) (mi (0 + t)))) L.d))))) = zero) :
+    c' = evalMle ((tabLink L W).rowT z r lam lam2 k) ρ := by
+  have e1 : (List.range L.d).foldl (fun a i => CommRingOps.mul a (ch i)) one
+      = (List.range L.d).foldl (fun a i => CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one :=
+    One.foldl_congr' _ _ _ _ fun acc i hi => by rw [hch i (List.mem_range.mp hi)]
+  have e2 : sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (co c)) L.C
+      = sumTo (fun c => CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C :=
+    sumTo_congr _ fun c hc => by rw [hco c hc]
+  have e3 : sumTo (fun t => CommRingOps.mul (((tabLink L W).α z k).getD (0 + t) zero) (CommRingOps.mul (ch (0 + t)) (mi (0 + t)))) L.d
+      = sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero) (mle ((tabLink L W).chE r k i) ρ))
+          (mle ((tabLink L W).miE r k i) ρ)) L.d :=
+    sumTo_congr _ fun t ht => by rw [Nat.zero_add, hch t ht, hmi t ht, mul_assoc]
+  rw [e1, e2, e3, hen] at h0
+  rw [PLink.rowT_end]
+  unfold rowSummandModel
+  have hc : c' = add (add c' (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ) (add (CommRingOps.mul ((tabLink L W).μ z k)
+      (CommRingOps.mul (mle ((tabLink L W).enR k) ρ) (add ((List.range L.d).foldl (fun a i =>
+        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (sumTo (fun c =>
+          CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C)))))
+      (CommRingOps.mul lam (add zero (sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero)
+        (mle ((tabLink L W).chE r k i) ρ)) (mle ((tabLink L W).miE r k i) ρ)) L.d))))))
+      (CommRingOps.mul (mle (eqTab ((tabLink L W).τ z k)) ρ) (add (CommRingOps.mul ((tabLink L W).μ z k)
+      (CommRingOps.mul (mle ((tabLink L W).enR k) ρ) (add ((List.range L.d).foldl (fun a i =>
+        CommRingOps.mul a (mle ((tabLink L W).chE r k i) ρ)) one) (CommRingOps.mul lam2 (sumTo (fun c =>
+          CommRingOps.mul (((tabLink L W).γ z).getD c zero) (mle ((tabLink L W).coR z k c) ρ)) L.C)))))
+      (CommRingOps.mul lam (add zero (sumTo (fun i => CommRingOps.mul (CommRingOps.mul (((tabLink L W).α z k).getD i zero)
+        (mle ((tabLink L W).chE r k i) ρ)) (mle ((tabLink L W).miE r k i) ρ)) L.d))))) := by
+    rw [add_assoc, add_self_char2 h2, add_zero]
+  rw [hc, h0, zero_add]
+  field_alg
+
+/-- Host `k₀`'s row claim is false: its target on its shares is not its row sum. -/
+def BadRow (z r : List R) (lam lam2 : R) (nb : Nat) (env : List R) (k₀ : Nat) : Prop :=
+  (tabLink L W).target z r lam lam2 (env.getD (nb + 2 * k₀) zero) (env.getD (nb + 2 * k₀ + 1) zero) k₀
+    ≠ cubeSum ((tabLink L W).rowT z r lam lam2 k₀) (L.host k₀).n
+
+omit [DecidableEq R] in
+theorem hostVals_ext (env e : List R) (base : Nat) (h : base + (1 + L.C + 2 * L.d) ≤ env.length) :
+    hostVals L (env ++ e) base = hostVals L env base ∧ ptrVals L (env ++ e) base = ptrVals L env base := by
+  constructor
+  · unfold hostVals
+    rw [getD_append_lt' (by omega)]
+    congr 1
+    exact List.map_congr_left fun c hc => getD_append_lt' (by rw [List.mem_range] at hc; omega)
+  · unfold ptrVals
+    unfold List.flatMap
+    congr 1
+    refine List.map_congr_left fun i hi => ?_
+    rw [List.mem_range] at hi
+    rw [getD_append_lt' (by omega), getD_append_lt' (by omega)]
+
+omit [DecidableEq R] in
+theorem flatMap_pair_eq {β : Type} (a b a' b' : Nat → β) : ∀ d,
+    ((List.range d).flatMap fun i => [a i, b i]) = ((List.range d).flatMap fun i => [a' i, b' i]) →
+      ∀ i, i < d → a i = a' i ∧ b i = b' i
+  | 0, _, i, hi => absurd hi (Nat.not_lt_zero _)
+  | d + 1, h, i, hi => by
+    rw [List.range_succ, List.flatMap_append, List.flatMap_append] at h
+    have hl : ((List.range d).flatMap fun i => [a i, b i]).length = ((List.range d).flatMap fun i => [a' i, b' i]).length := by
+      rw [length_flatMap_pair, length_flatMap_pair]
+    obtain ⟨h1, h2⟩ := List.append_inj h hl
+    by_cases hid : i = d
+    · subst hid
+      simp at h2
+      exact h2
+    · exact flatMap_pair_eq a b a' b' d h1 i (by omega)
+
+/-- **The row side.** If some host from `k` on has a false row claim, or some host before it has a
+false row value, the hosts from `k` on and the shared batch are accepted on at most
+`(D · rows + shX) / |S|` of their coins. -/
+theorem hosts_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
+    (hnd : NodesDistinct node 3) (hndD : NodesDistinct node (L.D + 1))
+    (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (hv : L.RowValid)
+    (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w) (lam lam2 : R) (nb : Nat) :
+    ∀ (j k : Nat) (env : List R) (acc : List (Nat × List R × Nat)) (i : Nat) (dr : List R),
+      j + k = L.K → nb + 2 * L.K ≤ env.length → AccOk L acc k env →
+      ((∃ k₀, k ≤ k₀ ∧ k₀ < L.K ∧ BadRow L W z r lam lam2 nb env k₀) ∨ BadAcc L W z r env acc) →
+      Bound Q msg S (hostsProg L node z r lam lam2 nb j k env.length acc) i dr env
+        (rowsN L j k + shN (R := R) L) (L.D * rowsN L j k + shX (R := R) L)
+  | 0, k, env, acc, i, dr, hjk, _, hacc, hbad => by
+    have hk : k = L.K := by omega
+    subst hk
+    have hb : BadAcc L W z r env acc := hbad.resolve_left fun ⟨k₀, h1', h2', _⟩ => by omega
+    have := shared_bad (msg := msg) L W h2 hS node h0 h1 hnd hQ hv z r hz hr acc env hacc hb i dr
+    simpa [hostsProg, rowsN] using this
+  | j + 1, k, env, acc, i, dr, hjk, hnb, hacc, hbad => by
+    have hk : k < L.K := by omega
+    have hD : 0 < L.D := by unfold PLay.D; omega
+    let live := sumTo (eqTab (((shape L).τ z k).take (L.host k).pv)) (L.host k).P
+    let ohc := sumTo (fun i => CommRingOps.mul (((shape L).α z k).getD i zero) (piW (slR L r i))) L.d
+    have htv : Val env (targetForm L ((shape L).τ z k) ((shape L).α z k) r lam lam2 (L.host k) (nb + 2 * k))
+        ((tabLink L W).target z r lam lam2 (env.getD (nb + 2 * k) zero) (env.getD (nb + 2 * k + 1) zero) k) := by
+      have hval := ((Val.at (env := env) (i := nb + 2 * k) (by omega)).plus
+        ((Val.at (env := env) (i := nb + 2 * k + 1) (by omega)).smul lam2)).plus
+        (Val.const env (CommRingOps.mul lam (CommRingOps.mul live ohc)))
+      have e : (tabLink L W).target z r lam lam2 (env.getD (nb + 2 * k) zero) (env.getD (nb + 2 * k + 1) zero) k
+          = add (add (env.getD (nb + 2 * k) zero) (CommRingOps.mul lam2 (env.getD (nb + 2 * k + 1) zero)))
+            (CommRingOps.mul lam (CommRingOps.mul live ohc)) := by
+        show add _ (CommRingOps.mul (CommRingOps.mul lam live) ohc) = _
+        rw [mul_assoc]
+      rw [e]; exact hval
+    let K : Nat → List R → Lin R → VProg R (List R) := fun nw' pt red =>
+      recvs (1 + L.C + 2 * L.d) (
+        prodChain (Lin.at' (nw' + 1 + L.C)) ((List.range (L.d - 1)).map (nw' + 1 + L.C + 1 + ·))
+          (nw' + (1 + L.C + 2 * L.d)) fun prod n1 =>
+        ohChain ((shape L).α z k) (nw' + 1 + L.C) (nw' + 1 + L.C + L.d) (Lin.const zero) L.d 0 n1 fun oh n2 =>
+        .mul (Lin.at' nw')
+          (prod.plus ((Lin.sum (fun c => (Lin.at' (nw' + 1 + c)).smul (((shape L).γ z).getD c zero)) L.C).smul lam2))
+          (.check (red.plus ((((Lin.at' n2).smul ((shape L).μ z k)).plus (oh.smul lam)).smul
+              (mle (eqTab ((shape L).τ z k)) pt)))
+            (hostsProg L node z r lam lam2 nb j (k + 1) (n2 + 1) (acc ++ [(k, pt, nw')]))))
+    have hcont : ∀ ρ ∈ tuples S (L.host k).n, ∀ (ext : List R) (f' : Lin R) (c' : R),
+        ext.length = L.D * (L.host k).n → Val (env ++ ext) f' c' →
+        (c' ≠ evalMle ((tabLink L W).rowT z r lam lam2 k) ρ ∨
+          ((∃ k₀, k + 1 ≤ k₀ ∧ k₀ < L.K ∧ BadRow L W z r lam lam2 nb env k₀) ∨ BadAcc L W z r env acc)) →
+        Bound Q msg S (K (env ++ ext).length ρ f') (i + L.D * (L.host k).n) (dr ++ ρ) (env ++ ext)
+          (rowsN L j (k + 1) + shN (R := R) L) (L.D * rowsN L j (k + 1) + shX (R := R) L) := by
+      intro ρ hρ ext f' c' hl hf' hcase
+      have hρl : ρ.length = (L.host k).n := tuples_length S _ ρ hρ
+      refine Bound.recvs (s := 1 + L.C + 2 * L.d) ?_
+      generalize hms : (List.range (1 + L.C + 2 * L.d)).map (fun t => msg (i + L.D * (L.host k).n + t) (dr ++ ρ)) = ms
+      have hmsl : ms.length = 1 + L.C + 2 * L.d := by rw [← hms]; simp
+      have hl1 : (env ++ ext).length = env.length + ext.length := List.length_append
+      have hl2 : (env ++ ext ++ ms).length = (env ++ ext).length + (1 + L.C + 2 * L.d) := by simp [hmsl]; omega
+      show Bound Q msg S (prodChain _ _ ((env ++ ext).length + (1 + L.C + 2 * L.d)) _) _ _ (env ++ ext ++ ms) _ _
+      rw [← hl2]
+      have hd0 := hv.chunks
+      refine prodChain_bound (fun w => (env ++ ext ++ ms).getD w zero) _ _ _ (env ++ ext ++ ms) (Val.at (by omega))
+        (fun w hw => ⟨by
+          obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hw
+          rw [List.mem_range] at ht; omega, rfl⟩) fun e f hf => ?_
+      refine ohChain_bound ((shape L).α z k) ((env ++ ext).length + 1 + L.C) ((env ++ ext).length + 1 + L.C + L.d)
+        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C + t) zero)
+        (fun t => (env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C + L.d + t) zero) L.d 0 (Lin.const zero) zero
+        (env ++ ext ++ ms ++ e) (Val.const _ _) (fun t ht => ⟨by simp; omega, by simp; omega,
+          getD_append_lt' (by omega), getD_append_lt' (by omega)⟩) fun e' f'' hf'' => ?_
+      refine Bound.mul ?_
+      have hen := (((Val.at (env := env ++ ext ++ ms) (i := (env ++ ext).length) (by omega)).ext e).ext e').here
+      have hvs : Val (env ++ ext ++ ms ++ e ++ e')
+          (Lin.sum (fun c => (Lin.at' ((env ++ ext).length + 1 + c)).smul (((shape L).γ z).getD c zero)) L.C)
+          (sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
+            ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + c) zero)) L.C) :=
+        Val.sum L.C fun c hc => ((((Val.at (env := env ++ ext ++ ms) (i := (env ++ ext).length + 1 + c) (by omega)).ext e).ext
+          e').smul _)
+      rw [hen, ((hf.ext e').plus (hvs.smul lam2)).here]
+      refine Bound.check fun hc0 => ?_
+      generalize hx : CommRingOps.mul ((env ++ ext ++ ms).getD (env ++ ext).length zero) (add
+        ((List.map ((env ++ ext).length + 1 + L.C + 1 + ·) (List.range (L.d - 1))).foldl
+          (fun b w => CommRingOps.mul b ((env ++ ext ++ ms).getD w zero))
+          ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + L.C) zero))
+        (CommRingOps.mul lam2 (sumTo (fun c => CommRingOps.mul (((shape L).γ z).getD c zero)
+          ((env ++ ext ++ ms).getD ((env ++ ext).length + 1 + c) zero)) L.C))) = x at hc0 ⊢
+      have hchk := (((((hf'.ext ms).ext e).ext e').ext [x]).plus (((((val_last (env ++ ext ++ ms ++ e ++ e') x).smul
+        ((shape L).μ z k)).plus ((hf''.ext [x]).smul lam)).smul (mle (eqTab ((shape L).τ z k)) ρ))))
+      rw [hchk.here] at hc0
+      have hl5 : (env ++ ext ++ ms ++ e ++ e' ++ [x]).length = (env ++ ext ++ ms ++ e ++ e').length + 1 := by simp; omega
+      rw [← hl5]
+      have hsplit : env ++ ext ++ ms ++ e ++ e' ++ [x] = env ++ (ext ++ ms ++ e ++ e' ++ [x]) := by simp
+      have hsplit2 : env ++ ext ++ ms ++ e ++ e' ++ [x] = (env ++ ext ++ ms) ++ (e ++ e' ++ [x]) := by simp
+      have hlen5 : (env ++ ext ++ ms).length ≤ (env ++ ext ++ ms ++ e ++ e' ++ [x]).length := by simp
+      refine hosts_bound h2 hS node h0 h1 hnd hndD hQ hv z r hz hr lam lam2 nb j (k + 1) _ _ _ _ (by omega)
+        (by simp; omega) ⟨by rw [List.map_append, hacc.idx, List.range_succ]; rfl, fun a ha => ?_⟩ ?_
+      · rcases List.mem_append.mp ha with ha | ha
+        · obtain ⟨g1, g2⟩ := hacc.lens a ha
+          exact ⟨g1, by simp at g2 ⊢; omega⟩
+        · rw [List.mem_singleton] at ha; subst ha
+          exact ⟨hρl, by simp; omega⟩
+      · rcases hcase with hne | ⟨k₀, hk₀, hk₀K, hb₀⟩ | ⟨a, ha, hb⟩
+        · refine Or.inr ⟨(k, ρ, (env ++ ext).length), List.mem_append_right _ (List.mem_singleton_self _), ?_⟩
+          have hH : hostVals L (env ++ ext ++ ms ++ e ++ e' ++ [x]) (env ++ ext).length
+              = hostVals L (env ++ ext ++ ms) (env ++ ext).length := by
+            rw [hsplit2]; exact (hostVals_ext L _ _ _ (by omega)).1
+          have hP : ptrVals L (env ++ ext ++ ms ++ e ++ e' ++ [x]) (env ++ ext).length
+              = ptrVals L (env ++ ext ++ ms) (env ++ ext).length := by
+            rw [hsplit2]; exact (hostVals_ext L _ _ _ (by omega)).2
+          rw [hH, hP]
+          by_cases hh : hostVals L (env ++ ext ++ ms) (env ++ ext).length = hostTru L W z k ρ
+          · by_cases hp : ptrVals L (env ++ ext ++ ms) (env ++ ext).length = ptrTru L W r k ρ
+            · exfalso
+              unfold hostVals hostTru at hh
+              obtain ⟨hen', hco'⟩ := List.cons.inj hh
+              have hco'' := List.map_inj_left.mp hco'
+              have hcm := flatMap_pair_eq _ _ _ _ L.d hp
+              rw [prod_fold _ _ L.d hd0] at hx
+              subst hx
+              exact hne (row_final_true L W h2 z r ρ lam lam2 k c' _ _ _ _ hen'
+                (fun c hc => hco'' c (List.mem_range.mpr hc)) (fun i hi => (hcm i hi).1) (fun i hi => (hcm i hi).2) hc0)
+            · exact Or.inr hp
+          · exact Or.inl hh
+        · refine Or.inl ⟨k₀, hk₀, hk₀K, ?_⟩
+          unfold BadRow at hb₀ ⊢
+          rw [hsplit, getD_append_lt' (by omega), getD_append_lt' (by omega)]
+          exact hb₀
+        · refine Or.inr ⟨a, List.mem_append_left _ ha, ?_⟩
+          obtain ⟨-, g2⟩ := hacc.lens a ha
+          rw [hsplit, (hostVals_ext L _ _ _ g2).1, (hostVals_ext L _ _ _ g2).2]
+          exact hb
+    show Bound Q msg S (rounds node L.D (L.host k).n env.length
+      (targetForm L ((shape L).τ z k) ((shape L).α z k) r lam lam2 (L.host k) (nb + 2 * k)) [] K) i dr env _ _
+    rw [show rowsN L (j + 1) k + shN (R := R) L = (L.host k).n + (rowsN L j (k + 1) + shN (R := R) L) by
+        simp only [rowsN]; omega,
+      show L.D * rowsN L (j + 1) k + shX (R := R) L = (L.host k).n * L.D + (L.D * rowsN L j (k + 1) + shX (R := R) L) by
+        simp only [rowsN, Nat.mul_add]; rw [Nat.mul_comm L.D]; omega]
+    rcases hbad with ⟨k₀, hk₀, hk₀K, hb₀⟩ | hb
+    · by_cases hkk : k₀ = k
+      · subst hkk
+        exact Bound.rounds (Q := Q) (msg := msg) h2 hS node h0 h1 (deg := L.D) (v := (L.host k₀).n) hD hndD htv
+          ((tabLink L W).rowT z r lam lam2 k₀) ((tabLink L W).rowT_valid z r lam lam2 k₀)
+          ((tabLink L W).rowT_deg z r lam lam2 k₀) hb₀
+          fun ρ hρ ext f' c' hl hf' hne => hcont ρ hρ ext f' c' hl hf' (Or.inl hne)
+      · exact Bound.mono (Bound.rounds_any (Q := Q) (msg := msg) h2 node (deg := L.D) (v := (L.host k).n) hD htv
+          fun ρ hρ ext f' c' hl hf' => hcont ρ hρ ext f' c' hl hf' (Or.inr (Or.inl ⟨k₀, by omega, hk₀K, hb₀⟩)))
+          (Nat.le_add_left _ _)
+    · exact Bound.mono (Bound.rounds_any (Q := Q) (msg := msg) h2 node (deg := L.D) (v := (L.host k).n) hD htv
+          fun ρ hρ ext f' c' hl hf' => hcont ρ hρ ext f' c' hl hf' (Or.inr (Or.inr hb)))
+          (Nat.le_add_left _ _)
+
 end Tail
 
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
+  row_final_true hosts_bound
 
 end PanZk.Zkvm.HiddenPointer
