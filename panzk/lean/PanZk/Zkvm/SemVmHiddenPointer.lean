@@ -599,8 +599,8 @@ theorem chunk_point (hv : L.RowValid) (i : Nat) (hi : i < L.d) (X : Nat) (y : Li
 /-- **The true values of host `k`'s host claims**: `en` and the coordinates of its row table at
 the row point. -/
 theorem host_truths (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (k : Nat) (hk : k < L.K) (hv : L.RowValid)
-    (pt : List R) (hpt : pt.length = (L.host k).n) :
-    (groupOf L ((shape L).τb z) r k pt 0).1.cl.map (fun c => sumTo (fun x => mul (c.w x)
+    (pt : List R) (hpt : pt.length = (L.host k).n) (base : Nat) :
+    (groupOf L ((shape L).τb z) r k pt base).1.cl.map (fun c => sumTo (fun x => mul (c.w x)
         (hostTab L.nv (L.host k).ah (pt.drop (L.host k).pv) (One.bits W) x)) (2 ^ (L.host k).st))
       = mle ((tabLink L W).enR k) pt :: (List.range L.C).map fun c => mle ((tabLink L W).coR z k c) pt := by
   have hfit := hv.fit k hk
@@ -674,8 +674,8 @@ theorem ptr_point (k : Nat) (hv : L.RowValid) (i : Nat) (hi : i < L.d) (pt y : L
 
 /-- **The true values of host `k`'s pointer claims**: each chunk's two forms at the row point. -/
 theorem ptr_truths (τb r : List R) (hr : r.length = L.w) (k : Nat) (hv : L.RowValid) (pt : List R)
-    (hpt : pt.length = (L.host k).n) :
-    (groupOf L τb r k pt 0).2.cl.map (fun c => sumTo (fun x => mul (c.w x)
+    (hpt : pt.length = (L.host k).n) (base : Nat) :
+    (groupOf L τb r k pt base).2.cl.map (fun c => sumTo (fun x => mul (c.w x)
         (hostTab L.nv (L.host k).ap pt (One.bits W) x)) (2 ^ 6))
       = (List.range L.d).flatMap fun i => [mle ((tabLink L W).chE r k i) pt, mle ((tabLink L W).miE r k i) pt] := by
   simp only [groupOf, List.map_flatMap]
@@ -690,7 +690,331 @@ theorem ptr_truths (τb r : List R) (hr : r.length = L.w) (k : Nat) (hv : L.RowV
 
 end Truths
 
+/-! ## 7. The row side's products -/
+
+section Chains
+
+variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} {msg : Nat → List R → R} {S : List R}
+
+omit [DecidableEq R] in
+theorem getD_append_lt' {l l' : List R} {j : Nat} (h : j < l.length) : (l ++ l').getD j zero = l.getD j zero := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+
+omit [DecidableEq R] in
+theorem val_last (env : List R) (x : R) : Val (env ++ [x]) (Lin.at' env.length) x := by
+  have := Val.at (env := env ++ [x]) (i := env.length) (by simp)
+  simpa [List.getD_eq_getElem?_getD] using this
+
+/-- `prodChain` multiplies the running product by each listed wire. -/
+theorem prodChain_bound (val : Nat → R) {k : Lin R → Nat → VProg R (List R)} {i : Nat} {dr : List R} {n X : Nat} :
+    ∀ (ws : List Nat) (acc : Lin R) (a : R) (env : List R), Val env acc a →
+      (∀ w ∈ ws, w < env.length ∧ env.getD w zero = val w) →
+      (∀ e f, Val (env ++ e) f (ws.foldl (fun b w => CommRingOps.mul b (val w)) a) →
+        Bound Q msg S (k f (env ++ e).length) i dr (env ++ e) n X) →
+      Bound Q msg S (prodChain acc ws env.length k) i dr env n X
+  | [], acc, a, env, ha, _, hk => by
+    show Bound Q msg S (k acc env.length) i dr env n X
+    simpa using hk [] acc (by simpa using ha)
+  | w :: ws, acc, a, env, ha, hw, hk => by
+    refine Bound.mul ?_
+    obtain ⟨hw1, hw2⟩ := hw w List.mem_cons_self
+    have hx : CommRingOps.mul (acc.eval (wire zero env)) ((Lin.at' w).eval (wire zero env))
+        = CommRingOps.mul a (val w) := by rw [ha.here, (Val.at hw1).here, hw2]
+    rw [hx]
+    have h := prodChain_bound val ws (Lin.at' env.length) _ (env ++ [CommRingOps.mul a (val w)])
+      (val_last env _) (fun w' hw' => by
+        obtain ⟨h1, h2⟩ := hw w' (List.mem_cons_of_mem _ hw')
+        exact ⟨by simp; omega, by rw [getD_append_lt' h1]; exact h2⟩)
+      (fun e f hf => by simpa [List.append_assoc] using hk ([CommRingOps.mul a (val w)] ++ e) f (by simpa using hf))
+    simpa using h
+
+/-- `ohChain` adds `α_i · chunk_i · mirror_i` for `i` from `i₀`. -/
+theorem ohChain_bound (α : List R) (cw mw : Nat) (chv miv : Nat → R) {k : Lin R → Nat → VProg R (List R)} {i' : Nat}
+    {dr : List R} {n X : Nat} :
+    ∀ (j i : Nat) (acc : Lin R) (a : R) (env : List R), Val env acc a →
+      (∀ t, t < j → cw + (i + t) < env.length ∧ mw + (i + t) < env.length ∧
+        env.getD (cw + (i + t)) zero = chv (i + t) ∧ env.getD (mw + (i + t)) zero = miv (i + t)) →
+      (∀ e f, Val (env ++ e) f (add a (sumTo (fun t => CommRingOps.mul (α.getD (i + t) zero)
+          (CommRingOps.mul (chv (i + t)) (miv (i + t)))) j)) →
+        Bound Q msg S (k f (env ++ e).length) i' dr (env ++ e) n X) →
+      Bound Q msg S (ohChain α cw mw acc j i env.length k) i' dr env n X
+  | 0, i, acc, a, env, ha, _, hk => by
+    show Bound Q msg S (k acc env.length) i' dr env n X
+    have h := hk [] acc (by rw [List.append_nil]; show Val env acc (add a zero); rw [add_zero]; exact ha)
+    simpa using h
+  | j + 1, i, acc, a, env, ha, hw, hk => by
+    refine Bound.mul ?_
+    obtain ⟨h1, h2, h3, h4⟩ := hw 0 (by omega)
+    simp only [Nat.add_zero] at h1 h2 h3 h4
+    have hx : CommRingOps.mul ((Lin.at' (cw + i)).eval (wire zero env)) ((Lin.at' (mw + i)).eval (wire zero env))
+        = CommRingOps.mul (chv i) (miv i) := by
+      rw [(Val.at h1).here, (Val.at h2).here, ← h3, ← h4]
+    rw [hx]
+    let x := CommRingOps.mul (chv i) (miv i)
+    have h := ohChain_bound α cw mw chv miv j (i + 1) (acc.plus ((Lin.at' env.length).smul (α.getD i zero)))
+      (add a (CommRingOps.mul (α.getD i zero) x)) (env ++ [x])
+      ((ha.ext [x]).plus ((val_last env x).smul _)) (fun t ht => by
+        obtain ⟨g1, g2, g3, g4⟩ := hw (t + 1) (by omega)
+        rw [show i + (t + 1) = i + 1 + t by omega] at g1 g2 g3 g4
+        exact ⟨by simp; omega, by simp; omega, by rw [getD_append_lt' g1]; exact g3, by rw [getD_append_lt' g2]; exact g4⟩)
+      (fun e f hf => by
+        have heq : add (add a (CommRingOps.mul (α.getD i zero) x)) (sumTo (fun t => CommRingOps.mul (α.getD (i + 1 + t) zero)
+            (CommRingOps.mul (chv (i + 1 + t)) (miv (i + 1 + t)))) j)
+            = add a (sumTo (fun t => CommRingOps.mul (α.getD (i + t) zero)
+              (CommRingOps.mul (chv (i + t)) (miv (i + t)))) (j + 1)) := by
+          rw [sumTo_succ_left', add_assoc]
+          congr 2
+          exact sumTo_congr _ fun t _ => by rw [show i + (t + 1) = i + 1 + t by omega]
+        rw [heq, List.append_assoc] at hf
+        simpa [List.append_assoc] using hk ([x] ++ e) f hf)
+    simpa using h
+
+end Chains
+
+/-! ## 8. The row side and the shared batch -/
+
+section Tail
+
+variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} {msg : Nat → List R → R} {S : List R}
+variable (L : PLay) (W : Nat → Nat)
+
+/-- The values of a host's row claims on the wires from `base`, and their true values. -/
+def hostVals (env : List R) (base : Nat) : List R :=
+  env.getD base zero :: (List.range L.C).map fun c => env.getD (base + 1 + c) zero
+def ptrVals (env : List R) (base : Nat) : List R :=
+  (List.range L.d).flatMap fun i => [env.getD (base + 1 + L.C + i) zero, env.getD (base + 1 + L.C + L.d + i) zero]
+def hostTru (z : List R) (k : Nat) (pt : List R) : List R :=
+  mle ((tabLink L W).enR k) pt :: (List.range L.C).map fun c => mle ((tabLink L W).coR z k c) pt
+def ptrTru (r : List R) (k : Nat) (pt : List R) : List R :=
+  (List.range L.d).flatMap fun i => [mle ((tabLink L W).chE r k i) pt, mle ((tabLink L W).miE r k i) pt]
+
+/-- The hosts' row points and first value wires so far. -/
+structure AccOk (acc : List (Nat × List R × Nat)) (k : Nat) (env : List R) : Prop where
+  idx : acc.map (·.1) = List.range k
+  lens : ∀ a ∈ acc, a.2.1.length = (L.host a.1).n ∧ a.2.2 + (1 + L.C + 2 * L.d) ≤ env.length
+
+/-- Some host's row values are not its tables' extensions at its row point. -/
+def BadAcc (z r env : List R) (acc : List (Nat × List R × Nat)) : Prop :=
+  ∃ a ∈ acc, hostVals L env a.2.2 ≠ hostTru L W z a.1 a.2.1 ∨ ptrVals L env a.2.2 ≠ ptrTru L W r a.1 a.2.1
+
+/-- The row rounds of the hosts from `k` on. -/
+def rowsN : Nat → Nat → Nat
+  | 0, _ => 0
+  | j + 1, k => (L.host k).n + rowsN j (k + 1)
+
+/-- The shared batch's shape: its coins and its cost. -/
+def G0 : List (SSeg R (List R) × SSeg R (List R)) := (List.range L.K).map fun k => groupOf L [] [] k [] 0
+def shN : Nat := sharedN (G0 (R := R) L)
+def shX : Nat := (1 + L.C + 2 * L.d) + (loopN (sdim (G0 (R := R) L)) (flat (G0 (R := R) L)) (sdim (G0 (R := R) L)) +
+  sdim (G0 (R := R) L))
+
+omit [DecidableEq R] in
+theorem mixCount_map {P : Type} (n i : Nat) : ∀ segs : List (SSeg R P),
+    mixCount n i segs = ((segs.map (·.f)).filter fun f => n - f = i).length
+  | [] => rfl
+  | g :: gs => by
+    rw [mixCount_cons, List.map_cons, List.filter_cons, mixCount_map n i gs]
+    split <;> simp_all <;> omega
+
+omit [DecidableEq R] in
+theorem loopN_congr {P : Type} (n : Nat) (segs segs' : List (SSeg R P)) (h : segs.map (·.f) = segs'.map (·.f)) :
+    ∀ j, loopN n segs j = loopN n segs' j
+  | 0 => by simp only [loopN, mixCount_map, h]
+  | j + 1 => by simp only [loopN, mixCount_map, h, loopN_congr n segs segs' h j]
+
+omit [DecidableEq R] in
+theorem flat_groups_f (τb r : List R) : ∀ acc : List (Nat × List R × Nat),
+    (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).map (·.f)
+      = (acc.map (·.1)).flatMap fun k => [(L.host k).st, 6]
+  | [] => rfl
+  | a :: acc => by
+    simp only [List.map_cons, flat, List.flatMap_cons]
+    rw [flat_groups_f τb r acc]
+    rfl
+
+omit [DecidableEq R] in
+theorem sharedN_full (τb r : List R) (acc : List (Nat × List R × Nat)) (h : acc.map (·.1) = List.range L.K) :
+    sharedN (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2) = shN (R := R) L ∧
+      loopN (sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)) (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2))
+          (sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)) + sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)
+        = loopN (sdim (G0 (R := R) L)) (flat (G0 (R := R) L)) (sdim (G0 (R := R) L)) + sdim (G0 (R := R) L) := by
+  have hf : (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).map (·.f) = (flat (G0 (R := R) L)).map (·.f) := by
+    rw [flat_groups_f, h]
+    have := flat_groups_f (R := R) L [] [] ((List.range L.K).map fun k => (k, ([] : List R), 0))
+    simp only [List.map_map] at this
+    unfold G0
+    rw [show ((List.range L.K).map fun k => groupOf (R := R) L [] [] k [] 0)
+      = ((List.range L.K).map fun k => (k, ([] : List R), 0)).map (fun a => groupOf L [] [] a.1 a.2.1 a.2.2) by
+        simp [List.map_map]]
+    rw [flat_groups_f]
+    simp [List.map_map, Function.comp_def]
+  have hd : sdim (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2) = sdim (G0 (R := R) L) := by
+    unfold sdim; rw [hf]
+  have hl : (flat (acc.map fun a => groupOf L τb r a.1 a.2.1 a.2.2)).length = (flat (G0 (R := R) L)).length := by
+    rw [← List.length_map (f := (·.f)), hf, List.length_map]
+  refine ⟨?_, ?_⟩
+  · unfold shN sharedN
+    rw [hl, hd, loopN_congr _ _ _ hf]
+  · rw [hd, loopN_congr _ _ _ hf]
+
+omit [LawfulField R] [DecidableEq R] in
+theorem length_flatMap_pair {β : Type} (a b : Nat → β) : ∀ d, ((List.range d).flatMap fun i => [a i, b i]).length = 2 * d
+  | 0 => rfl
+  | d + 1 => by
+    rw [List.range_succ, List.flatMap_append, List.length_append, length_flatMap_pair a b d]
+    simp; omega
+
+omit [LawfulField R] [DecidableEq R] in
+theorem flat_getElem? {P : Type} : ∀ (G : List (SSeg R P × SSeg R P)) (s : Nat),
+    (flat G)[s]? = (G[s / 2]?).map fun g => if s % 2 = 0 then g.1 else g.2
+  | [], s => by simp [flat]
+  | g :: G, 0 => rfl
+  | g :: G, 1 => rfl
+  | g :: G, s + 2 => by
+    show (flat G)[s]? = _
+    rw [flat_getElem? G s, show (s + 2) / 2 = s / 2 + 1 by omega, show (s + 2) % 2 = s % 2 by omega]
+    rfl
+
+omit [DecidableEq R] in
+theorem host_cvals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat) :
+    (groupOf L τb r k pt base).1.cl.map (fun c => c.v.eval (wire zero env)) = hostVals L env base := by
+  simp [groupOf, hostVals, Lin.eval_at, wire]
+
+omit [DecidableEq R] in
+theorem ptr_cvals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat) :
+    (groupOf L τb r k pt base).2.cl.map (fun c => c.v.eval (wire zero env)) = ptrVals L env base := by
+  simp [groupOf, ptrVals, Lin.eval_at, wire, List.map_flatMap]
+
+omit [DecidableEq R] in
+theorem group_claimVals (τb r env : List R) (k : Nat) (pt : List R) (base : Nat)
+    (hb : base + (1 + L.C + 2 * L.d) ≤ env.length) (g : SSeg R (List R))
+    (hg : g = (groupOf L τb r k pt base).1 ∨ g = (groupOf L τb r k pt base).2) :
+    ClaimVals env g.cl (g.cl.map fun c => c.v.eval (wire zero env)) := by
+  have h := ClaimVals.map (env := env) (fun c => c) (fun c => c.v.eval (wire zero env)) g.cl ?_
+  · rwa [List.map_id'] at h
+  intro c hc
+  have hw : ∃ w, c.v = Lin.at' w ∧ w < env.length := by
+    rcases hg with rfl | rfl
+    · simp only [groupOf, List.mem_cons, List.mem_map, List.mem_range] at hc
+      rcases hc with rfl | ⟨t, ht, rfl⟩
+      · exact ⟨base, rfl, by omega⟩
+      · exact ⟨base + 1 + t, rfl, by omega⟩
+    · simp only [groupOf, List.mem_flatMap, List.mem_range, List.mem_cons, List.not_mem_nil, or_false] at hc
+      obtain ⟨t, ht, rfl | rfl⟩ := hc
+      · exact ⟨base + 1 + L.C + t, rfl, by omega⟩
+      · exact ⟨base + 1 + L.C + L.d + t, rfl, by omega⟩
+  obtain ⟨w, hcw, hwl⟩ := hw
+  show Val env c.v (c.v.eval (wire zero env))
+  rw [hcw, Lin.eval_at]
+  exact Val.at hwl
+
+/-- **A false row value is caught by the shared batch.** -/
+theorem shared_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
+    (hnd : NodesDistinct node 3) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (hv : L.RowValid)
+    (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w)
+    (acc : List (Nat × List R × Nat)) (env : List R) (hacc : AccOk L acc L.K env) (hbad : BadAcc L W z r env acc)
+    (i : Nat) (dr : List R) :
+    Bound Q msg S (sharedProg node (acc.map fun a => groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2) env.length) i dr env
+      (shN (R := R) L) (shX (R := R) L) := by
+  let G := acc.map fun a => groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2
+  have hK : ∀ a ∈ acc, a.1 < L.K := fun a ha => by
+    have : a.1 ∈ acc.map (·.1) := List.mem_map.mpr ⟨a, ha, rfl⟩
+    rw [hacc.idx, List.mem_range] at this; exact this
+  let F : Nat → Nat → R := fun s => match acc[s / 2]? with
+    | some a => if s % 2 = 0 then hostTab L.nv (L.host a.1).ah (a.2.1.drop (L.host a.1).pv) (One.bits W)
+      else hostTab L.nv (L.host a.1).ap a.2.1 (One.bits W)
+    | none => fun _ => zero
+  have hseg : ∀ s g, (flat G)[s]? = some g → ∃ a, acc[s / 2]? = some a ∧
+      g = if s % 2 = 0 then (groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2).1 else (groupOf L ((shape L).τb z) r a.1 a.2.1 a.2.2).2 := by
+    intro s g hs
+    rw [flat_getElem?] at hs
+    simp only [G, List.getElem?_map] at hs
+    cases hacs : acc[s / 2]? with
+    | none => rw [hacs] at hs; simp at hs
+    | some a => rw [hacs] at hs; simp only [Option.map_some, Option.some.injEq] at hs; exact ⟨a, rfl, hs.symm⟩
+  have hQ' : ∀ s g, (flat G)[s]? = some g → ∀ x : List R, x.length = g.f → ∀ e, Q (g.pt x) e = true →
+      mle (F s) x = e := by
+    intro s g hs x hx e he
+    obtain ⟨a, hacs, rfl⟩ := hseg s g hs
+    have ha : a ∈ acc := List.mem_of_getElem? hacs
+    obtain ⟨hl1, -⟩ := hacc.lens a ha
+    have hk := hK a ha
+    have := hQ _ e he
+    show mle (match acc[s / 2]? with
+      | some a => if s % 2 = 0 then hostTab L.nv (L.host a.1).ah (a.2.1.drop (L.host a.1).pv) (One.bits W)
+        else hostTab L.nv (L.host a.1).ap a.2.1 (One.bits W)
+      | none => fun _ => zero) x = e
+    rw [hacs]
+    by_cases hp : s % 2 = 0
+    · simp only [hp, ↓reduceIte] at hx this ⊢
+      rw [← hostPt_mle L.nv (L.host a.1).ah (One.bits W)
+        (by simp only [PHost.n] at hl1; simp only [List.length_drop, PHost.ah]; omega)
+        (by simp [groupOf] at hx; simp [hx, PHost.ah, AHost.stride]; have := hv.st6 _ hk; omega)]
+      exact this
+    · simp only [hp, ↓reduceIte] at hx this ⊢
+      rw [← hostPt_mle L.nv (L.host a.1).ap (One.bits W) hl1 (by simp [groupOf] at hx; simp [hx, PHost.ap, AHost.stride])]
+      exact this
+  let vals : Nat → List R := fun s => ((flat G)[s]?.map fun g => g.cl.map fun c => c.v.eval (wire zero env)).getD []
+  have hv' : ∀ s g, (flat G)[s]? = some g → ClaimVals env g.cl (vals s) := by
+    intro s g hs
+    obtain ⟨a, hacs, hg⟩ := hseg s g hs
+    show ClaimVals env g.cl (((flat G)[s]?.map _).getD [])
+    rw [hs]
+    refine group_claimVals L ((shape L).τb z) r env a.1 a.2.1 a.2.2 (hacc.lens a (List.mem_of_getElem? hacs)).2 g ?_
+    by_cases hp : s % 2 = 0 <;> simp [hp] at hg <;> simp [hg]
+  obtain ⟨a, ha, hb⟩ := hbad
+  obtain ⟨q, hq, rfl⟩ := List.getElem_of_mem ha
+  have hqa : acc[q]? = some acc[q] := List.getElem?_eq_getElem hq
+  obtain ⟨hl1, hl2⟩ := hacc.lens _ ha
+  have hk := hK _ ha
+  have hN := sharedN_full (R := R) L ((shape L).τb z) r acc hacc.idx
+  have hcl1 : (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.cl.length = 1 + L.C := by
+    simp [groupOf]; omega
+  have hcl2 : (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.cl.length = 2 * L.d := by
+    simp only [groupOf]; exact length_flatMap_pair _ _ _
+  rw [← hN.1]
+  rcases hb with hb | hb
+  · have hg₀ : (flat G)[2 * q]? = some (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1 := by
+      rw [flat_getElem?]; simp [G, hqa, Nat.mul_div_cancel_left q (by decide : 0 < 2)]
+    have hF : F (2 * q) = hostTab L.nv (L.host acc[q].1).ah (acc[q].2.1.drop (L.host acc[q].1).pv) (One.bits W) := by
+      show (match acc[2 * q / 2]? with
+        | some a => if 2 * q % 2 = 0 then hostTab L.nv (L.host a.1).ah (a.2.1.drop (L.host a.1).pv) (One.bits W)
+          else hostTab L.nv (L.host a.1).ap a.2.1 (One.bits W)
+        | none => fun _ => zero) = _
+      rw [Nat.mul_div_cancel_left q (by decide : 0 < 2), hqa]
+      simp
+    have hB := Bound.shared (Q := Q) (msg := msg) h2 hS node h0 h1 hnd G F hQ' hv' (2 * q) _ hg₀ (by
+      show (((flat G)[2 * q]?.map _).getD []) ≠ _
+      rw [hg₀, Option.map_some, Option.getD_some, host_cvals, hF]
+      show _ ≠ List.map _ _
+      rw [show (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).1.f = (L.host acc[q].1).st from rfl,
+        host_truths L W z r hz _ hk hv _ hl1]
+      exact hb) i dr
+    refine Bound.mono hB ?_
+    rw [hcl1, hN.2]; unfold shX; omega
+  · have hg₀ : (flat G)[2 * q + 1]? = some (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2 := by
+      rw [flat_getElem?]
+      simp [G, hqa, show (2 * q + 1) / 2 = q by omega, show (2 * q + 1) % 2 = 1 by omega]
+    have hF : F (2 * q + 1) = hostTab L.nv (L.host acc[q].1).ap acc[q].2.1 (One.bits W) := by
+      show (match acc[(2 * q + 1) / 2]? with
+        | some a => if (2 * q + 1) % 2 = 0 then hostTab L.nv (L.host a.1).ah (a.2.1.drop (L.host a.1).pv) (One.bits W)
+          else hostTab L.nv (L.host a.1).ap a.2.1 (One.bits W)
+        | none => fun _ => zero) = _
+      rw [show (2 * q + 1) / 2 = q by omega, hqa]
+      simp
+    have hB := Bound.shared (Q := Q) (msg := msg) h2 hS node h0 h1 hnd G F hQ' hv' (2 * q + 1) _ hg₀ (by
+      show (((flat G)[2 * q + 1]?.map _).getD []) ≠ _
+      rw [hg₀, Option.map_some, Option.getD_some, ptr_cvals, hF]
+      show _ ≠ List.map _ _
+      rw [show (groupOf L ((shape L).τb z) r acc[q].1 acc[q].2.1 acc[q].2.2).2.f = 6 from rfl,
+        ptr_truths L W _ r hr _ hv _ hl1]
+      exact hb) i dr
+    refine Bound.mono hB ?_
+    rw [hcl2, hN.2]; unfold shX; omega
+
+end Tail
+
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
-  ptr_point ptr_truths
+  ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
 
 end PanZk.Zkvm.HiddenPointer
