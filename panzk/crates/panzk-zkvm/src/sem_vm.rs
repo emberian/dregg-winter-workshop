@@ -35,9 +35,12 @@
 //!   committed arena segment, so within a proof every pointer names one record and every read of
 //!   it agrees. The circuit does not make allocation fresh (an allocation pointer is an oracle
 //!   whose cells must hold the allocated words; the native interpreter's bump allocator is one
-//!   prover strategy) nor bind cells no allocation constrains (the `initial_arena` input) or
-//!   `pre_root` to anything: a statement is about *some* heap consistent with every read. Options
-//!   to bind the input heap and `pre_root` are in `panzk/docs/DRIFT_LEDGER.md` (V2-8). The arena is
+//!   prover strategy) nor bind cells no allocation constrains (the `initial_arena` input): a
+//!   statement is about *some* heap consistent with every read. What ties that heap to `pre_root`
+//!   is the entry and the book: a root-bound entry (`SVE3`, [`SemVmProgram::opens_pre_root`],
+//!   Lean `PanZk.Zkvm.SemVmRootBound`) reads `pre_root` as the hash record at `arg0`, and its
+//!   book rehashes every node it reads from there; a state entry (`SVE2`) hands `pre_root` to the
+//!   book; under the pinned entries nothing does (`panzk/docs/DRIFT_LEDGER.md`, V2-8). The arena is
 //!   a target of pair records (cell `c` is words `2c, 2c + 1`) indexed by the cell itself; a hash
 //!   record is the cells `p` and `p ^ 1`. Every arena port `(en, cell, fst, snd)` of the entry and
 //!   of each active region is a lookup through a committed one-hot pointer beside its lane (the lookup link of Hotwire, ePrint 2026/3226:
@@ -280,7 +283,8 @@ impl SemOutcome {
 /// entries pinned here (`RetWord`, `ArenaHashPtr` without a [`StateAbi`]) the book never sees
 /// `pre_root`, which reaches only the revert mux. A state book ([`SemVmProgram::state_abi`]) is
 /// handed `pre_root` as carried inputs of its root call and has to open it (Lean
-/// `PanZk.Zkvm.SemVmState`).
+/// `PanZk.Zkvm.SemVmState`). A root-bound book ([`SemVmProgram::opens_pre_root`]) finds it in the
+/// arena at `arg0`, where its entry has read it (Lean `PanZk.Zkvm.SemVmRootBound`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateRootMode {
     /// `post_root = [ret0, 0, 0, 0]` (application return word placed in lane 0 of `settled_root`).
@@ -459,6 +463,12 @@ pub const TAB_TURN_SEMSTATE_SHA256: &str = "0b73ecd578b476b36c201136bc974aafcfbd
 /// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
 pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
 pub const TAB_BATCH_SEMSTATE_SHA256: &str = "e44049b34bc73425d520426523dd685978afbfc30a9105be08bb85a8cd5ada8a";
+
+/// Adding to one leaf of a committed tree of depth 16, as a root-bound book (Lean
+/// `PanZk.Zkvm.SemVmDagTally.tallyRootBook`; its digest is the line of
+/// `artifacts/sem_vm/root_book_digests.txt`).
+pub const DAG_TALLY_SEMROOT: &[u8] = include_bytes!("../artifacts/sem_vm/dag_tally.semroot");
+pub const DAG_TALLY_SEMROOT_SHA256: &str = "bb29b2dd1350cbd415cbe4965e92c2e7266d4c0771259d67cc2988409d88df8d";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -1240,9 +1250,13 @@ struct EntrySystem {
     /// `status = 0` (Lean `entryArenaPorts`, `entry_ports_sound`). A state entry: the return cell,
     /// the two cells of `post_root`'s record and one cons cell per output word, all read when
     /// `status = 0` (Lean `SemVmState.stateEntryArenaPorts`, `stateEntry_reads`).
+    /// A root-bound entry: the two cells of `pre_root`'s record at `arg0`, read whatever the
+    /// status, then `post_root`'s (Lean `SemVmRootBound.rootBoundArenaPorts`, `rootBound_reads`).
     arena_ports: Vec<LinkPort>,
-    /// A state entry's further words; `None` under the pinned entries.
+    /// A state entry's further words; `None` under the other entries.
     state: Option<StateEntryWords>,
+    /// Whether the entry reads `pre_root` as the hash record at `arg0`.
+    opens_pre_root: bool,
 }
 
 /// The words a state entry has beyond the pinned layout (Lean `SemVmState`: `sArg`, `sRootPtr`,
@@ -1287,6 +1301,12 @@ fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Resu
     if rm != root_mode || obl != oblivious {
         return Err(SemVmError::InvalidProgram("entry artifact of another mode".into()));
     }
+    decode_entry_layout(rd, oblivious)
+}
+
+/// The fields `SVE1` and `SVE3` share, to the end of the artifact: the circuit, the record and
+/// root words, the fuel envelope word, the exec port and the arena ports.
+fn decode_entry_layout(mut rd: ByteReader<'_>, oblivious: bool) -> Result<EntrySystem, SemVmError> {
     let sys = WordSystem::from_lean_wprg_bytes(rd.bytes()?)
         .map_err(|e| SemVmError::InvalidProgram(format!("entry WPRG: {e:?}")))?;
     let wc = sys.word_count;
@@ -1303,7 +1323,7 @@ fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Resu
     check_ports(&exec_ports, false, 8, "entry", "exec")?;
     let arena_ports = rd.ports(wc)?;
     check_ports(&arena_ports, true, 2, "entry", "arena")?;
-    if rd.pos != bytes.len() || exec_ports.len() != 1 || exec_ports[0].en_word != w_en || w_fuel_envelope.is_some() != oblivious {
+    if rd.pos != rd.b.len() || exec_ports.len() != 1 || exec_ports[0].en_word != w_en || w_fuel_envelope.is_some() != oblivious {
         return Err(SemVmError::Codec);
     }
     let root_record = exec_ports.swap_remove(0).val_words;
@@ -1324,7 +1344,42 @@ fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Resu
         root_record,
         arena_ports,
         state: None,
+        opens_pre_root: false,
     })
+}
+
+/// Magic of a Lean-emitted root-bound entry (`SemVmRootBound.encodeRootBoundEntry`).
+pub const SEM_ROOT_ENTRY_MAGIC: [u8; 4] = *b"SVE3";
+
+/// Magic of a Lean-emitted root-bound book (`SemVmRootBound.encodeRootBoundBook`): an `SVB7` book
+/// and its two root-bound entries (plain, oblivious).
+pub const SEM_ROOT_BOOK_MAGIC: [u8; 4] = *b"SVR1";
+
+/// Decode an `SVE3` root-bound entry artifact, checking only its shape: the arena ports are the
+/// two cells of `pre_root`'s record, the first at `arg0` and both enabled by `en`, then the two of
+/// `post_root`'s, the first at `ret0`.
+fn decode_root_bound_entry(bytes: &[u8], oblivious: bool) -> Result<EntrySystem, SemVmError> {
+    let mut rd = ByteReader { b: bytes, pos: 0 };
+    if rd.take(4)? != SEM_ROOT_ENTRY_MAGIC || rd.u32()? != 1 {
+        return Err(SemVmError::Codec);
+    }
+    if rd.u8()? != u8::from(oblivious) {
+        return Err(SemVmError::InvalidProgram("root-bound entry artifact of another mode".into()));
+    }
+    let mut entry = decode_entry_layout(rd, oblivious)?;
+    let (pre, post) = (entry.w_pre_root, entry.w_post_root);
+    let shape_ok = match entry.arena_ports.as_slice() {
+        [a, b, c, d] => {
+            (a.en_word, b.en_word, a.addr_word, c.addr_word) == (entry.w_en, entry.w_en, Some(entry.w_arg0), Some(entry.w_ret0))
+                && [a, b, c, d].iter().zip([&pre[..2], &pre[2..], &post[..2], &post[2..]]).all(|(p, vals)| p.val_words == vals)
+        }
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(SemVmError::Codec);
+    }
+    entry.opens_pre_root = true;
+    Ok(entry)
 }
 
 /// Magic of a Lean-emitted state entry (`SemVmState.encodeStateEntry`).
@@ -1409,6 +1464,7 @@ fn decode_state_entry(bytes: &[u8], oblivious: bool) -> Result<EntrySystem, SemV
         root_record: exec_ports.swap_remove(0).val_words,
         arena_ports,
         state: Some(StateEntryWords { w_args, w_root_ptr, w_spine, w_outs }),
+        opens_pre_root: false,
     })
 }
 
@@ -1520,7 +1576,10 @@ fn fill_entry_witness(
 /// `pre_root` and `args` as carried inputs, and `outs` are the head of the list its return cell
 /// names (zeros unless `outcome == Ok`): with a book whose root region opens `pre_root`, the
 /// statement is a transition from a state `pre_root` commits to a state `settled_root` commits
-/// (Lean `SemVmState.state_entry_contract`, `Turn`).
+/// (Lean `SemVmState.state_entry_contract`, `Turn`). Under a root-bound entry
+/// ([`SemVmProgram::opens_pre_root`]) `pre_root` is the hash record at arena cell `arg0`, and a
+/// completed run of a book that rehashes what it reads is that book's function of the hash DAG
+/// under `pre_root` (Lean `SemVmRootBound.root_bound_trace_sound`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmStatement {
     pub entry_region: u64,
@@ -2435,9 +2494,9 @@ pub struct SemVmProgram {
     /// Optional zero-column [`ChannelCo`] linear-capability conservation channels attached directly
     /// to committed region lane words.
     channels: Vec<SemChannelSpec>,
-    /// A state book's own entries (plain, oblivious), decoded from its `SVS1` bytes; `None` for a
-    /// book that runs under the entries pinned here.
-    state_entries: Option<std::sync::Arc<[EntrySystem; 2]>>,
+    /// The entries (plain, oblivious) a state book (`SVS1`) or a root-bound book (`SVR1`) carries
+    /// in its own bytes; `None` for a book that runs under the entries pinned here.
+    own_entries: Option<std::sync::Arc<[EntrySystem; 2]>>,
 }
 
 /// Borrowed and owned coprocessors in a verifier plan. Construct them
@@ -2564,14 +2623,20 @@ impl SemVmProgram {
     /// The interface of a state book's root region; `None` for a book under the pinned entries,
     /// whose root region gets two argument words and never sees `pre_root`.
     pub fn state_abi(&self) -> Option<StateAbi> {
-        let st = self.state_entries.as_ref()?[0].state.as_ref()?;
+        let st = self.own_entries.as_ref()?[0].state.as_ref()?;
         Some(StateAbi { nargs: st.w_args.len(), nouts: st.w_outs.len() })
     }
 
-    /// The entry this program runs under: its own for a state book, else the pinned one of its
-    /// root mode.
+    /// Whether this program's entry reads `pre_root` as the hash record at arena cell `arg0`
+    /// (Lean `SemVmRootBound.rootBoundEntryCircuit`).
+    pub fn opens_pre_root(&self) -> bool {
+        self.own_entries.as_ref().is_some_and(|e| e[0].opens_pre_root)
+    }
+
+    /// The entry this program runs under: its own if its bytes carry one, else the pinned one of
+    /// its root mode.
     fn entry_system(&self, oblivious: bool) -> &EntrySystem {
-        match &self.state_entries {
+        match &self.own_entries {
             Some(e) => &e[usize::from(oblivious)],
             None => load_entry_system(self.root_mode, oblivious),
         }
@@ -2690,7 +2755,7 @@ impl SemVmProgram {
                 )));
             }
         }
-        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest, channels: Vec::new(), state_entries: None })
+        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest, channels: Vec::new(), own_entries: None })
     }
 
     /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
@@ -3081,7 +3146,27 @@ impl SemVmProgram {
             )));
         }
         dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut prog.book_digest);
-        prog.state_entries = Some(std::sync::Arc::new([plain, oblivious]));
+        prog.own_entries = Some(std::sync::Arc::new([plain, oblivious]));
+        Ok(prog)
+    }
+
+    /// Decode a Lean-emitted `SVR1` root-bound book (`PanZk.Zkvm.SemVmRootBound.encodeRootBoundBook`):
+    /// an `SVB7` book whose root mode is `ArenaHashPtr`, and its plain and oblivious root-bound
+    /// entries. The program's digest is of the whole `SVR1` bytes, so a statement of this program
+    /// is never one of the same regions under the pinned entry.
+    pub fn from_lean_root_bound_book_bytes(bytes: &[u8]) -> Result<Self, SemVmError> {
+        let mut rd = ByteReader { b: bytes, pos: 0 };
+        if rd.take(4)? != SEM_ROOT_BOOK_MAGIC || rd.u32()? != 1 {
+            return Err(SemVmError::Codec);
+        }
+        let mut prog = Self::from_lean_book_bytes(rd.bytes()?)?;
+        let plain = decode_root_bound_entry(rd.bytes()?, false)?;
+        let oblivious = decode_root_bound_entry(rd.bytes()?, true)?;
+        if rd.pos != bytes.len() || prog.root_mode != StateRootMode::ArenaHashPtr {
+            return Err(SemVmError::Codec);
+        }
+        dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut prog.book_digest);
+        prog.own_entries = Some(std::sync::Arc::new([plain, oblivious]));
         Ok(prog)
     }
 
@@ -3408,6 +3493,20 @@ impl SemVmProgram {
         Self::from_lean_state_book_bytes(TAB_BATCH_SEMSTATE)
     }
 
+    /// Adding to one leaf of a committed binary tree of depth 16 (Lean `SemVmDagTally.tallyBook`):
+    /// a root-bound book. Cells `arg0, arg0 ^ 1` hold `pre_root` and cell `arg0 + 2` the root
+    /// node's pointer; a node at `p` is its eight-word block (cells `p, p ^ 1, p + 2, (p + 2) ^ 1`)
+    /// and its children's pointers (cell `p + 4`), of which the run reads one node per level.
+    /// `arg1`'s low 16 bits name the leaf, lowest first from the root, and the bits above them are
+    /// added to its first word. Region `1` rehashes each node against the digest its parent holds
+    /// and traps on another (Lean `SemVmDagTally.tally_sound`).
+    pub fn embedded_dag_tally() -> Result<Self, SemVmError> {
+        if sha256_hex(DAG_TALLY_SEMROOT) != DAG_TALLY_SEMROOT_SHA256 {
+            return Err(SemVmError::InvalidProgram("pinned Lean root-bound book 'dag_tally' SHA-256 mismatch".into()));
+        }
+        Self::from_lean_root_bound_book_bytes(DAG_TALLY_SEMROOT)
+    }
+
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
     /// optional pre-populated write-once `initial_arena` (pairs of words: cell `c` is words
     /// `2c, 2c + 1`; a hash record is the cells `p` and `p ^ 1`).
@@ -3458,6 +3557,13 @@ impl SemVmProgram {
             pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
             twist_mem: BTreeMap::new(),
         };
+        // A root-bound entry reads `pre_root` at `arg0` on every outcome.
+        if self.opens_pre_root() {
+            let ([a, b], [c, d]) = (st.read_cell(arg0)?, st.read_cell(arg0 ^ 1)?);
+            if [a, b, c, d] != pre_root {
+                return Err(SemVmError::Execution(format!("the hash record at cell {arg0} is not pre_root")));
+            }
+        }
         let carry: Vec<u64> = if abi.is_some() { pre_root.iter().chain(args).copied().collect() } else { Vec::new() };
         let (ret0, fuel_out, outcome) = self.exec_region(entry_region, arg0, arg1, &carry, fuel_limit, &mut st)?;
 
@@ -9608,7 +9714,7 @@ mod tests {
 
     /// Every book `scripts/emit-all` writes loads through the one loader: the `.sembook` files
     /// under this crate's `artifacts/` and `tests/`, the zkLean benchmark's, the market reserve
-    /// book, and the `.semstate` state books.
+    /// book, the `.semstate` state books and the `.semroot` root-bound books.
     #[test]
     fn every_emitted_book_loads() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -9616,7 +9722,7 @@ mod tests {
                 let p = e.path();
                 if p.is_dir() {
                     walk(&p, out);
-                } else if matches!(p.extension().and_then(|x| x.to_str()), Some("sembook" | "semstate")) {
+                } else if matches!(p.extension().and_then(|x| x.to_str()), Some("sembook" | "semstate" | "semroot")) {
                     out.push(p);
                 }
             }
@@ -9629,13 +9735,143 @@ mod tests {
         assert!(books.len() >= 80, "found {} books", books.len());
         for p in &books {
             let bytes = std::fs::read(p).unwrap();
-            let loaded = if p.extension().unwrap() == "semstate" {
-                SemVmProgram::from_lean_state_book_bytes(&bytes).map(|_| ())
-            } else {
-                SemVmProgram::from_lean_book_bytes(&bytes).map(|_| ())
+            let loaded = match p.extension().unwrap().to_str().unwrap() {
+                "semstate" => SemVmProgram::from_lean_state_book_bytes(&bytes),
+                "semroot" => SemVmProgram::from_lean_root_bound_book_bytes(&bytes),
+                _ => SemVmProgram::from_lean_book_bytes(&bytes),
             };
             assert!(loaded.is_ok(), "{} does not load: {:?}", p.display(), loaded.err());
         }
+    }
+
+    /// A tree of depth 16 whose leaves are all `leaf`, with one leaf's path in the arena: the
+    /// book's reads for key `key`. Returns the arena (`in_ptr = 0`), and the tree's root before and
+    /// after `key`'s addition.
+    fn tally_arena(leaf: [u64; 8], key: u64) -> (Vec<u64>, [u64; 4], [u64; 4]) {
+        const DEPTH: usize = 16;
+        let h = |b: [u64; 8]| HashSpongeKind::TurboShake12.hash64(b);
+        let join = |l: [u64; 4], r: [u64; 4]| -> [u64; 8] { core::array::from_fn(|i| if i < 4 { l[i] } else { r[i - 4] }) };
+        // Every node of one level has the same block; `blocks[d]` is that of a subtree of depth `d`.
+        let mut blocks = vec![leaf];
+        for d in 0..DEPTH {
+            let c = h(blocks[d]);
+            blocks.push(join(c, c));
+        }
+        let mut after = leaf;
+        after[0] = after[0].wrapping_add(key >> DEPTH);
+        let mut new_root = h(after);
+        for d in 0..DEPTH {
+            let sib = h(blocks[d]);
+            new_root = h(if key >> (DEPTH - 1 - d) & 1 == 1 { join(sib, new_root) } else { join(new_root, sib) });
+        }
+        let root = h(blocks[DEPTH]);
+        // Cells 0..4: the root record, then the root node's pointer. Node `i` from the root is at
+        // cell `8 (i + 1)`; both of its child pointers name the next, the other child is not read.
+        let mut arena = root.to_vec();
+        arena.extend([8, 0, 0, 0]);
+        arena.resize(16, 0);
+        for i in 0..=DEPTH {
+            let next = 8 * (i as u64 + 2);
+            arena.extend(blocks[DEPTH - i]);
+            arena.extend([next, next, 0, 0, 0, 0, 0, 0]);
+        }
+        (arena, root, new_root)
+    }
+
+    /// `DRIFT_LEDGER` V2-8. A run whose every region lane, hash and call is honest for one tree is
+    /// presented as a transition from another `pre_root`. The entry's `pre_root` ports are the only
+    /// thing that refuses it: the same table without them (the pinned `ArenaHashPtr` entry over the
+    /// same regions, Lean `unbound_entry_ignores_pre_root`) is accepted under any `pre_root`.
+    #[test]
+    fn forged_pre_root_in_arena_hash_ptr_is_refused() {
+        let policy = || SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+        let run = |prog: &SemVmProgram, e: &SemExecution| -> Result<(), String> {
+            let proof = prog.prove(e, &SemProveOptions::new(policy(), [7; 32])).map_err(|x| format!("prove: {x:?}"))?;
+            prog.verify(&e.statement, &proof, &policy()).map_err(|x| format!("{x:?}"))
+        };
+        let bound = SemVmProgram::embedded_dag_tally().unwrap();
+        assert!(bound.opens_pre_root());
+        let mut unbound = bound.clone();
+        unbound.own_entries = None;
+
+        let key = 1_000 << 16 | 0b1011_0010_0000_0101;
+        let (arena, root, new_root) = tally_arena([5, 1, 2, 3, 4, 5, 6, 7], key);
+        let honest = bound.execute(0, 0, key, 64, root, arena.clone()).unwrap();
+        assert_eq!((honest.statement.outcome, honest.statement.settled_root), (SemOutcome::Ok, new_root));
+        assert_eq!(honest.activation_counts, [1, 17]);
+        run(&bound, &honest).unwrap();
+
+        // The forged claim: a transition from the root of a tree this run never opened.
+        let (_, foreign, _) = tally_arena([9, 9, 9, 9, 9, 9, 9, 9], key);
+        assert!(bound.execute(0, 0, key, 64, foreign, arena.clone()).is_err(), "the native run refuses it");
+        let mut forged = honest.clone();
+        forged.statement.pre_root = foreign;
+        let err = run(&bound, &forged).unwrap_err();
+        assert!(!err.starts_with("prove:"), "the verifier refuses it: {err}");
+        // Each of the four words is read.
+        for j in 0..4 {
+            let mut one = honest.clone();
+            one.statement.pre_root[j] ^= 1 << (17 * j);
+            assert!(run(&bound, &one).is_err(), "pre_root word {j}");
+        }
+        // The mutation: without the two ports the forged claim is a valid statement.
+        assert_eq!(unbound.entry_system(false).arena_ports.len() + 2, bound.entry_system(false).arena_ports.len());
+        run(&unbound, &forged).unwrap();
+
+        // A reverted run still starts from a root its arena holds.
+        let trapped = bound.execute(0, 0, key, 0, root, arena).unwrap();
+        assert_eq!((trapped.statement.outcome, trapped.statement.settled_root), (SemOutcome::OutOfFuel, root));
+        run(&bound, &trapped).unwrap();
+        let mut elsewhere = trapped.clone();
+        (elsewhere.statement.pre_root, elsewhere.statement.settled_root) = (foreign, foreign);
+        assert!(run(&bound, &elsewhere).is_err());
+        run(&unbound, &elsewhere).unwrap();
+    }
+
+    /// The root binds the whole path: with the honest root record in place, a node whose block does
+    /// not hash to what its parent holds traps, at every level, and settles `pre_root`.
+    #[test]
+    fn a_dag_node_that_does_not_open_its_digest_traps() {
+        let prog = SemVmProgram::embedded_dag_tally().unwrap();
+        let key = 3 << 16 | 0x00ff;
+        let (arena, root, new_root) = tally_arena([1; 8], key);
+        for node in 0..=16 {
+            let mut lie = arena.clone();
+            lie[16 * (node + 1) + 5] ^= 1;
+            let e = prog.execute(0, 0, key, 64, root, lie).unwrap();
+            assert_eq!((e.statement.outcome, e.statement.settled_root), (SemOutcome::Trap, root), "node {node}");
+        }
+        let e = prog.execute(0, 0, key, 64, root, arena).unwrap();
+        assert_eq!((e.statement.outcome, e.statement.settled_root), (SemOutcome::Ok, new_root));
+        // The hiding mode runs the oblivious entry; it reads `pre_root` too.
+        let policy = SemHidingPolicy::new(BinZkProfile::Standard128, dsig_binfield::Destination::Offchain);
+        let prove = |e: &SemExecution| prog.prove(e, &SemProveOptions::with_fixed_seed_for_testing(policy.clone(), [8; 32]));
+        prog.verify(&e.statement, &prove(&e).unwrap(), &policy).unwrap();
+        let mut forged = e.clone();
+        forged.statement.pre_root[2] ^= 1;
+        assert!(prove(&forged).is_err() || prog.verify(&forged.statement, &prove(&forged).unwrap(), &policy).is_err());
+    }
+
+    #[test]
+    fn root_bound_book_shape_and_digest() {
+        let prog = SemVmProgram::embedded_dag_tally().unwrap();
+        let hex: String = prog.book_digest().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(include_str!("../artifacts/sem_vm/root_book_digests.txt").trim_end(), format!("dag_tally.semroot {hex}"));
+        assert_eq!(prog.state_abi(), None);
+        // The pinned entry's bytes are not a root-bound entry, a root-bound book is not a state
+        // book or a plain one, and trailing bytes are refused.
+        assert!(decode_root_bound_entry(ENTRY_ARENAHASH_PLAIN_SEMENTRY, false).is_err());
+        assert!(SemVmProgram::from_lean_state_book_bytes(DAG_TALLY_SEMROOT).is_err());
+        assert!(SemVmProgram::from_lean_book_bytes(DAG_TALLY_SEMROOT).is_err());
+        let mut long = DAG_TALLY_SEMROOT.to_vec();
+        long.push(0);
+        assert!(SemVmProgram::from_lean_root_bound_book_bytes(&long).is_err());
+        // An `SVE3` entry without its `pre_root` ports is refused: the four fields before the
+        // ports are `SVE1`'s, so splice the pinned entry's body in.
+        let mut stripped = b"SVE3\x01\0\0\0\0".to_vec();
+        stripped.extend_from_slice(&ENTRY_ARENAHASH_PLAIN_SEMENTRY[10..]);
+        assert!(matches!(decode_root_bound_entry(&stripped, false), Err(SemVmError::Codec)));
+        assert!(decode_entry_layout(ByteReader { b: &stripped, pos: 9 }, false).is_ok());
     }
 
     #[test]

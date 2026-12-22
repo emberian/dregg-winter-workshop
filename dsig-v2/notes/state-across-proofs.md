@@ -1,8 +1,9 @@
 # State across proofs
 
 A proof proves "there exists a witness"; only what its statement binds has meaning. Today a
-`sem_vm` statement binds no heap: the arena is a free witness table and `pre_root` enters only the
-revert mux (`panzk/docs/DRIFT_LEDGER.md` V2-8, lines 179-236). This note designs the layer that
+`sem_vm` statement under the pinned entries binds no heap: the arena is a free witness table and
+`pre_root` enters only the revert mux (`panzk/docs/DRIFT_LEDGER.md` V2-8, which also has the entry
+that opens `pre_root`, written after this note). This note designs the layer that
 lets committed data persist from one proof into the next and bind, grounded in the mechanisms the
 tree already has. It is a design; no code was changed.
 

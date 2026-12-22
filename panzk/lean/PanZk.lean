@@ -141,6 +141,8 @@ import PanZk.Zkvm.SemVmTwist
 import PanZk.Zkvm.SemVmTwistBooks
 import PanZk.Zkvm.SemVmTwistCanaries
 import PanZk.Zkvm.SemVmTwistProtocol
+import PanZk.Zkvm.SemVmRootBound
+import PanZk.Zkvm.SemVmDagTally
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.PortChecks
 import PanZk.Zkvm.SemVmHiddenPointerTables

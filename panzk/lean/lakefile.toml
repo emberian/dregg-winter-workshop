@@ -47,6 +47,12 @@ root = "SemStateEmit"
 name = "semvm-twist-emit"
 root = "SemVmTwistEmit"
 
+# The sem_vm books whose entry reads pre_root from the arena (dag_tally.semroot; PanZk.Zkvm.SemVmRootBound)
+# and root_book_digests.txt: `lake exe semvm-root-bound-emit <panzk-zkvm/artifacts/sem_vm>`.
+[[lean_exe]]
+name = "semvm-root-bound-emit"
+root = "SemVmRootBoundEmit"
+
 [[lean_exe]]
 name = "panzk-xorand-emit"
 root = "XorAndEmit"

@@ -31,7 +31,7 @@ behaviour restored and failed.
 | B-2 | peer exit: Lean owner-only, Rust admits the owner's delegates | (a) | fixed |
 | V1-11, S-9 | stale crate name / snapshot magic in docs | doc | fixed |
 | V1-10 | `ProgramBundle` doc cites a tooth that does not exist | tooth written | fixed |
-| V2-8 | `sem_vm` arena not write-once, not bound to `pre_root` | design | decision write-up below; not implemented |
+| V2-8 | `sem_vm` arena not write-once, not bound to `pre_root` | (c) | option B implemented and proved: the root-bound entry (`SVE3`); books under the pinned `SVE1` entries still say nothing about `pre_root` |
 | V2-6 | `hUniqueId` not discharged | superseded | by the exec pointer link, `dsig-v2/notes/pointer-link.md` section 5 |
 
 ## B-1: slot authority skips `no_wrap` — (b) Rust changes
@@ -176,9 +176,51 @@ spec; re-locked for this change.
 `commons_mind::tests` cases `"temperature zero"`, `"temperature zero point zero"` and
 `"missing temperature"` are the Rust side of the same rule.
 
-## V2-8: the `sem_vm` arena — design decision (not implemented)
+## V2-8: the `sem_vm` arena — a root-bound entry
 
-**What the circuit enforces today** (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean`,
+**The rule.** A book that starts from committed state and settles an `ArenaHashPtr` root is emitted
+with the root-bound entry, or as a state book whose root region is handed `pre_root`. The pinned
+`SVE1` entry stays for books whose statement is not about a pre-state (a verifier book, a book that
+computes a root from its advice); under it `pre_root` is a revert value and nothing more.
+
+**The entry** (`panzk/lean/PanZk/Zkvm/SemVmRootBound.lean`, `rootBoundEntryCircuit`): the rows of
+`entryCircuit .arenaHashPtr`, one word and one row for the cell `arg0 ^ 1`, and two more arena ports.
+An arena record is a pair, so two ports read the four words: cells `arg0` and `arg0 ^ 1` hold
+`pre_root`. They are enabled by `en`, so a reverted run opens `pre_root` too. The root call's record
+is unchanged. The entry is a separate artifact (`SVE3`, carried with its book as `SVR1`): `SVE1` and
+the state entry `SVE2`, whose words start where `SVE1`'s end, keep their bytes, and so do the
+SolanaSquared step book and its verifier keys.
+
+**What is proved.**
+* `rootBound_reads`: `pre_root` is the hash record at `arg0` on every outcome.
+* `unbound_entry_ignores_pre_root`: a completed run accepted by the `SVE1` entry is accepted over the
+  same heap, with the same settled root, under any `pre_root`.
+  `tooth_root_bound_refuses_foreign_pre_root`: the new entry has no satisfying assignment over a heap
+  whose record at `arg0` is not `pre_root`.
+* `arenaHashPtr_root_bound_transition_sound`, and `root_bound_trace_sound` from the rows and links of
+  a trace. If the root region's contract is a run of a program `P` over the hash DAG (`RunsDag`), the
+  settled root is `P`'s value on the DAG formed by blocks from the trace's sponge tables, or two of
+  those blocks collide; and any evaluation of `P` on a hash-linked store gives the same root, or a
+  collision lies among the two lists of blocks (`Broken H Q` names both blocks).
+* The hypothesis `RunsDag` is the book's part: the entry authenticates one digest, and the book has to
+  rehash each node it reads. `SemVmDagTally.tallyBook` does (add to one leaf of a tree of depth 16;
+  two sponge instances a level), and `tally_sound` states its transition on trees.
+
+**What is not covered.** The theorems start from a trace whose rows and links hold. The hiding
+receiver's theorems (`SemVmHiddenBookSound`, `SemVmHiddenLayoutWf`) are stated for `SVE1` and `SVE2`
+entries; extending `SemVmLinks.Trace` with this entry is open. The books emitted before this one keep
+the entry they had: `dag_tally` is the only root-bound book.
+
+**Rust.** `SemVmProgram::from_lean_root_bound_book_bytes`, `opens_pre_root`, `embedded_dag_tally`.
+`forged_pre_root_in_arena_hash_ptr_is_refused` presents an honest run as a transition from another
+root: the verifier refuses it, and accepts it with the entry replaced by the pinned one over the same
+regions (the mutation, run inside the test). `a_dag_node_that_does_not_open_its_digest_traps` changes
+one node at each level and checks the hiding mode. The emitter is `semvm-root-bound-emit`
+(`scripts/emit-all panzk/sem-vm-root-bound`).
+
+The analysis this follows, of the `SVE1` entry:
+
+**What the circuit enforces** (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean`,
 `panzk/crates/panzk-zkvm/src/sem_vm.rs`):
 * The arena is one committed table of pair records (cell `c` is words `2c, 2c + 1`), indexed by
   the cell number. Every read and every allocation is a lookup through a one-hot pointer
@@ -231,12 +273,10 @@ heap, and of `pre_root`, to something public. The `sem_vm.rs` module doc's "writ
   freshness, which functional books do not observe. Most expensive (two more words in every exec
   record and per-allocation rows), and it still leaves inputs free.
 
-**Recommendation.** B for `ArenaHashPtr` books, because it is the only option that makes the
-settlement statement (`pre_root -> settled_root`) mean a transition of committed state; C as the
-cheap path for books with public, non-state inputs; A's wording in the docs now; D only if a book
-needs pointer identity or mutation. Not implemented here: B changes `entryCircuit` and the entry
-layout in `sem_vm.rs`, and C changes `dsig-slab`'s pointer links, both files the region-book lane
-is editing. The `sem_vm.rs` doc claim is corrected in place (it said the arena is write-once).
+**Decision.** B, because it is the only option that makes the settlement statement
+(`pre_root -> settled_root`) mean a transition of committed state. C remains the cheap path for books
+with public, non-state inputs, and D is worth its cost only to a book that needs pointer identity or
+mutation; neither is built.
 
 ## V2-6: `hUniqueId` — superseded
 

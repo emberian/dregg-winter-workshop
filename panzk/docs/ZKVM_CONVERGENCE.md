@@ -37,7 +37,8 @@ all speak [R]. The pointer-link work removed most of the protocol overhead aroun
    enforce (V2-6). Until a Lean `SemVm.evalBook` exists, no end-to-end theorem can name the
    machine as its target. This is stage 1, before any frontend work.
 3. **The arena is not write-once and not bound to the inputs** [R]. Allocation pointers are
-   oracles; the arena is a free witness table; `pre_root` is used only by the revert mux (V2-8).
+   oracles; the arena is a free witness table; under the pinned entries `pre_root` is used only by
+   the revert mux. A state book or a root-bound book opens it (V2-8 in `DRIFT_LEDGER.md`).
    What the machine proves today is "for *some* heap consistent with the reads, the result is
    `ret0`". That is the right semantics for a lookup memory, but it has to be the stated one, and
    any input that matters has to be hashed into the statement by the program.
@@ -415,8 +416,8 @@ by mechanisms (a) and (c), which need no FFI.
 - Digest width on the machine: widen the hash port to 400-bit `Digest50` (keeps the PQ collision
   target and today's state formats) or move Bushel/spine commitments to 256 bits.
 - Call ids (V2-6): constrain them in the circuit, or prove the merged-tuple argument.
-- Arena inputs (V2-8): accept the existential reading and require programs to hash their inputs,
-  or bind an initial arena root in the entry circuit.
+- Arena inputs (V2-8): decided. The root-bound entry reads `pre_root` from the arena, and its book
+  hashes what it reads from there.
 - Whether M1's F_p SHA-256 backend (the descriptor + BitZ demonstration) stays as research.
 - For candidate 5 and the spine drift (S-1, S-2), which side is the intended rule.
 - Whether generated Rust source (mechanism c beyond tables) is welcome, and where the Law #1 gate
