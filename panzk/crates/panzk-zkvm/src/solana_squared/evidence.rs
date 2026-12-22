@@ -27,7 +27,8 @@
 //!   [`StepProof`], held to the same lamports, deposits and exits. The parent sees none of the child's
 //!   actions, and checks a proof whose size does not follow their number. It does not publish the
 //!   child's data either: whoever holds an account there needs the child's operator, or its own copy, to
-//!   learn the ledger's siblings;
+//!   learn the ledger's siblings. What the batch leaves to be checked ([`step::claims`]) comes beside it: the parent checks
+//!   each, and so takes a child whose accounts are Solana's or under any key here;
 //! * a post-quantum wallet's keyset ([`Keyset`], [`pq_wallet`]): a leg is signed by a quorum of its
 //!   ML-DSA-65 devices, with the signatures in the leg ([`Proof::PqSigned`]) or left to one proof of the
 //!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]).
@@ -42,6 +43,7 @@ use dsig_slab::SlabCircuitProof;
 use super::batch::{BatchProof, receive};
 use super::operator::signed_by;
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
+use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
@@ -108,7 +110,7 @@ impl Chain {
 
     /// The digest of an account of the System program without data.
     pub fn empty_account(&self) -> Digest {
-        digest50(b"solana-squared.account/v1", &[&SYSTEM_PROGRAM_ID, &[0], &[]])
+        account_digest(&SYSTEM_PROGRAM_ID, false, &[])
     }
 
     /// Whether `message` was written for this instance: a transaction of another, or of Solana, does
@@ -133,31 +135,50 @@ impl Chain {
     /// The account of the ledger a Solana account is. The digest of a token account or a mint leaves out
     /// the amount, which the ledger has beside it and a deposit changes.
     pub fn account_of(&self, a: &AccountInfoSnapshot) -> Result<Account, String> {
-        let digest = |amount: std::ops::Range<usize>| {
-            let mut d = a.data.clone();
-            d[amount].fill(0);
-            digest50(b"solana-squared.account/v1", &[&a.owner, &[a.executable as u8], &d])
-        };
-        let lamports = a.lamports;
-        if a.owner != SPL_TOKEN_PROGRAM_ID && a.owner != TOKEN_2022_PROGRAM_ID {
-            return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
-        }
-        let registered = |mint: &Address| self.assets.get(mint).copied().ok_or("a mint nobody registered");
-        let kind = if a.data.len() == 82 { 1 } else { *a.data.get(165).unwrap_or(&2) };
-        if kind == 1 {
-            let supply = u64::from_le_bytes(a.data[36..44].try_into().expect("8 bytes"));
-            return Ok(Account::Mint { lamports, asset: registered(&a.pubkey)?, supply, data: digest(36..44) });
-        }
-        let t = DecodedTokenAccount::decode(a)?;
-        // A fee withheld in an account is the mint's to collect; the ledger has no place for it.
-        if t.withheld_amount != 0 {
-            return Err("a token account with withheld fees".into());
-        }
-        if t.state == 0 || t.is_native {
-            return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
-        }
-        Ok(Account::Svm { lamports, token: Some((registered(&t.mint)?, t.balance)), data: digest(64..72) })
+        read_account(a, &|mint| self.assets.get(mint).copied())
     }
+}
+
+fn account_digest(owner: &Address, executable: bool, data: &[u8]) -> Digest {
+    digest50(b"solana-squared.account/v1", &[owner, &[executable as u8], data])
+}
+
+/// The account of a ledger that a Solana account is, `asset` being the ids of mints.
+fn read_account(a: &AccountInfoSnapshot, asset: &dyn Fn(&Address) -> Option<Asset>) -> Result<Account, String> {
+    let digest = |amount: std::ops::Range<usize>| {
+        let mut d = a.data.clone();
+        d[amount].fill(0);
+        account_digest(&a.owner, a.executable, &d)
+    };
+    let lamports = a.lamports;
+    if a.owner != SPL_TOKEN_PROGRAM_ID && a.owner != TOKEN_2022_PROGRAM_ID {
+        return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
+    }
+    let registered = |mint: &Address| asset(mint).ok_or("a mint nobody registered");
+    let kind = if a.data.len() == 82 { 1 } else { *a.data.get(165).unwrap_or(&2) };
+    if kind == 1 {
+        let supply = u64::from_le_bytes(a.data[36..44].try_into().expect("8 bytes"));
+        return Ok(Account::Mint { lamports, asset: registered(&a.pubkey)?, supply, data: digest(36..44) });
+    }
+    let t = DecodedTokenAccount::decode(a)?;
+    // A fee withheld in an account is the mint's to collect; the ledger has no place for it.
+    if t.withheld_amount != 0 {
+        return Err("a token account with withheld fees".into());
+    }
+    if t.state == 0 || t.is_native {
+        return Ok(Account::Svm { lamports, token: None, data: digest(0..0) });
+    }
+    Ok(Account::Svm { lamports, token: Some((registered(&t.mint)?, t.balance)), data: digest(64..72) })
+}
+
+/// The account of a step ledger that a Solana account is: its digest in 32 bytes, and each mint's asset the one of its
+/// entry ([`step::asset_of`]). Whether a mint is registered the ledger's program checks.
+pub fn step_account(a: &AccountInfoSnapshot) -> Result<Account, String> {
+    let mut read = read_account(a, &|mint| Some(step::asset_of(&step::short(&solana_key(mint)))))?;
+    if let Account::Svm { data, .. } | Account::Mint { data, .. } = &mut read {
+        *data = step::wide(&step::short(data));
+    }
+    Ok(read)
 }
 
 /// What an account's key is.
@@ -257,34 +278,42 @@ pub struct StepChain {
     /// The parent's account, or the L1 vault.
     pub id: Digest,
     pub profile: BinZkProfile,
+    /// The digest of the [`Chain`] whose Solana programs its ledger runs. `None`: its accounts are keys' alone, and evidence
+    /// of a write is refused.
+    pub solana: Option<Digest>,
 }
 
 impl StepChain {
     /// Names the program too: an instance of another program is another instance.
     pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.step-chain/v1", &[&self.id, step::step_book().book_digest(), &[self.profile.id()]])
+        let solana = self.solana.as_ref().map_or(&[][..], |d| d);
+        digest50(b"solana-squared.step-chain/v2", &[&self.id, step::step_book().book_digest(), &[self.profile.id()], solana])
     }
 
     /// The instance's name in what its accounts' owners sign.
     pub fn instance(&self) -> Root {
-        step::instance_of(&self.id)
+        match &self.solana {
+            None => step::instance_of(&self.id),
+            Some(chain) => step::instance_of(&digest50(b"solana-squared.step-solana/v1", &[&self.id, chain])),
+        }
     }
 
-    /// Check a batch that takes in `deposits` and pays `exits` and leaves nothing else to be checked.
-    pub fn verify(&self, before: &Digest, after: &Digest, deposits: &[Deposit], exits: &[Exit], b: &BatchZk) -> Result<(), String> {
+    /// Check a batch that takes in `deposits` and pays `exits`, and each claim it leaves by what `bundle` shows of it (Lean
+    /// `settles_with_claims`, `settles_with_callbook`).
+    pub fn verify(
+        &self, world: &World, before: &Digest, after: &Digest, deposits: &[Deposit], exits: &[Exit], b: &BatchZk, bundle: &ClaimBundle,
+    ) -> Result<(), String> {
         let root = |d: &Digest| step::narrow(d).ok_or("a digest of more than 32 bytes");
         let deposits = deposits
             .iter()
             .map(|d| if d.asset == NATIVE { Ok((root(&d.to)?, d.amount)) } else { Err("a deposit of tokens") })
             .collect::<Result<Vec<_>, _>>()?;
         let exits = exits.iter().map(|e| Ok((root(&solana_key(&e.recipient))?, e.amount))).collect::<Result<Vec<_>, &str>>()?;
-        if !b.claims.is_empty() {
-            return Err("the batch leaves claims".into());
-        }
         if step::wide(&b.post) != *after {
             return Err("the child's state after".into());
         }
-        step::verify_batch_zk(&self.instance(), &root(before)?, &deposits, &exits, self.profile, b).map_err(|e| format!("the child's batch: {e:?}"))
+        step::verify_batch_zk(&self.instance(), &root(before)?, &deposits, &exits, self.profile, b).map_err(|e| format!("the child's batch: {e:?}"))?;
+        discharge(world, self, &b.claims, bundle).map_err(|e| format!("a claim of the child's batch: {e}"))
     }
 }
 
@@ -295,6 +324,8 @@ pub struct StepProof {
     /// The parent's transaction.
     pub message: Vec<u8>,
     pub batch: BatchZk,
+    /// What shows the claims the batch leaves.
+    pub claims: ClaimBundle,
 }
 
 // --- Messages ---
@@ -623,6 +654,13 @@ impl SolanaProof {
 
     /// Check the proof of `st`, and return why not.
     pub fn verify(&self, chain: &Chain, st: &SvmStatement) -> Result<(), String> {
+        self.verify_as(chain, st, &|a| chain.account_of(a))
+    }
+
+    /// [`Self::verify`] for a ledger that reads a Solana account by `read`.
+    pub fn verify_as(
+        &self, chain: &Chain, st: &SvmStatement, read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>,
+    ) -> Result<(), String> {
         if tx_digest(&self.message) != st.tx {
             return Err("another transaction".into());
         }
@@ -649,7 +687,7 @@ impl SolanaProof {
         for ((_, was), image) in st.before.iter().zip(&images) {
             let there = self.before.iter().any(|b| b.pubkey == image.pubkey);
             let ok = match was {
-                Some(a) => there && chain.account_of(image)? == *a,
+                Some(a) => there && read(image)? == *a,
                 None => !there,
             };
             if !ok {
@@ -673,7 +711,7 @@ impl SolanaProof {
             return Err("the fee or the exits".into());
         }
         for (image, (k, a)) in w.after.iter().zip(&st.after) {
-            if solana_key(&image.pubkey) != *k || chain.account_of(image)? != *a {
+            if solana_key(&image.pubkey) != *k || read(image)? != *a {
                 return Err("an account after".into());
             }
         }
@@ -722,10 +760,19 @@ impl World {
 /// The verifiers of one instance's kernel.
 pub struct Verifier<'a> {
     pub world: &'a World,
-    pub chain: &'a Chain,
+    pub form: Form<'a>,
     /// Why the last proof was refused.
     pub why: RefCell<Option<String>>,
     pub stripped: Stripped,
+}
+
+/// Whose ledger the statements are of.
+#[derive(Clone, Copy)]
+pub enum Form<'a> {
+    Kernel(&'a Chain),
+    /// A step ledger's, by its instance's name. It knows a digest by its first 32 bytes, and a statement by the digest its
+    /// program makes of it, which names the instance.
+    Step(&'a Root),
 }
 
 /// What a verifier does with a leg whose signatures are stripped ([`Proof::PqStripped`]).
@@ -740,20 +787,55 @@ pub enum Stripped {
 
 impl<'a> Verifier<'a> {
     pub fn new(world: &'a World, chain: &'a Chain) -> Self {
-        Verifier { world, chain, why: RefCell::default(), stripped: Stripped::Refuse }
+        Self::of(world, Form::Kernel(chain), Stripped::Refuse)
+    }
+
+    pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
+        Verifier { world, form, why: RefCell::default(), stripped }
+    }
+
+    /// A digest of the engine as the ledger names it.
+    fn name(&self, d: &Digest) -> Digest {
+        match self.form {
+            Form::Kernel(_) => *d,
+            Form::Step(_) => step::wide(&step::short(d)),
+        }
+    }
+
+    /// What the holder of the key `vk` signs of the statement of a leg.
+    fn usage(&self, vk: &Digest, st: &LegStatement) -> Digest {
+        match self.form {
+            Form::Kernel(_) => st.digest(),
+            Form::Step(inst) => step::claims::leg_usage(inst, vk, st),
+        }
+    }
+
+    /// What the holder of a key signs to give its account another, done under `tx`.
+    pub fn consent(&self, tx: &Digest) -> Digest {
+        match self.form {
+            Form::Kernel(_) => *tx,
+            Form::Step(inst) => digest50(b"solana-squared.step-consent/v1", &[&step::wide(inst), tx]),
+        }
+    }
+
+    fn solana(&self, st: &SvmStatement, p: &SolanaProof) -> Result<(), String> {
+        match self.form {
+            Form::Kernel(chain) => p.verify(chain, st),
+            Form::Step(_) => Err("a step ledger's evidence is a claim".into()),
+        }
     }
 
     /// A verifier that accepts stripped legs and collects their claims: whoever uses it must check an
     /// aggregate of them before it accepts what the kernel did ([`super::batch::receive`]).
     pub fn collecting(world: &'a World, chain: &'a Chain) -> Self {
-        Verifier { stripped: Stripped::Collect(RefCell::default()), ..Self::new(world, chain) }
+        Self::of(world, Form::Kernel(chain), Stripped::Collect(RefCell::default()))
     }
 
     /// A verifier for one step of a batch whose aggregate proved `proven`
     /// ([`pq_wallet::Aggregate::proven`]): what a court judges a step of a stripped batch with
     /// ([`super::refutes`]).
     pub fn proven(world: &'a World, chain: &'a Chain, proven: Proven) -> Self {
-        Verifier { stripped: Stripped::Proven(proven), ..Self::new(world, chain) }
+        Self::of(world, Form::Kernel(chain), Stripped::Proven(proven))
     }
 
     fn ok(&self, r: Result<(), String>) -> bool {
@@ -762,13 +844,13 @@ impl<'a> Verifier<'a> {
 
     fn check_program(&self, vk: &Digest, st: &LegStatement, p: &ProgramProof) -> Result<(), String> {
         let desc = VkDesc::Program { prog: p.prog, circuit: p.circuit, owner: p.owner };
-        if desc.digest() != *vk {
+        if self.name(&desc.digest()) != *vk {
             return Err("a proof under another key".into());
         }
-        if (cell_commitment(p.before), cell_commitment(p.after)) != (st.before, st.after) {
+        if [p.before, p.after].map(|v| self.name(&cell_commitment(v))) != [st.before, st.after] {
             return Err("the program's states are not the commitments".into());
         }
-        let usage = st.digest();
+        let usage = self.usage(vk, st);
         if !signed_by(&p.owner, &usage, &p.signature) {
             return Err("the owner's signature".into());
         }
@@ -821,14 +903,14 @@ impl<'a> Verifier<'a> {
         if st.deltas.iter().any(|d| d.asset != NATIVE) || st.deltas.iter().map(|d| d.delta as i128).sum::<i128>() != gained {
             return Err("the leg does not move what the child's vault gained".into());
         }
-        child.verify(&st.before, &st.after, &deposits, &exits, &p.batch)
+        child.verify(self.world, &st.before, &st.after, &deposits, &exits, &p.batch, &p.claims)
     }
 
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
         let Some(Proof::Floor { desc: desc @ VkDesc::Program { prog, circuit, .. }, admission }) = p else {
             return Err("no proof of the floor".into());
         };
-        if desc.digest() != *vk || prog != floor {
+        if self.name(&desc.digest()) != *vk || self.name(prog) != *floor {
             return Err("a proof of another floor or key".into());
         }
         let registry = self.world.registry.as_ref().ok_or("no registry of circuits")?;
@@ -842,31 +924,33 @@ impl<'a> Verifier<'a> {
 impl Backend<Proof> for Verifier<'_> {
     fn builtin(&self, st: &SvmStatement, p: &Proof) -> bool {
         self.ok(match p {
-            Proof::Solana(p) if p.runs.is_empty() => p.verify(self.chain, st),
+            Proof::Solana(p) if p.runs.is_empty() => self.solana(st, p),
             _ => Err("not conservation steps alone".into()),
         })
     }
 
     fn bytecode(&self, st: &SvmStatement, p: &Proof) -> bool {
         self.ok(match p {
-            Proof::Solana(p) => p.verify(self.chain, st),
+            Proof::Solana(p) => self.solana(st, p),
             _ => Err("not a Solana transaction's proof".into()),
         })
     }
 
     fn leg(&self, vk: &Digest, st: &LegStatement, p: &Proof) -> bool {
         self.ok(match p {
-            Proof::Signed { desc: desc @ VkDesc::Signer(pk), signature } if desc.digest() == *vk => {
-                if signed_by(pk, &st.digest(), signature) { Ok(()) } else { Err("the key's signature".into()) }
+            Proof::Signed { desc: desc @ VkDesc::Signer(pk), signature } if self.name(&desc.digest()) == *vk => {
+                if signed_by(pk, &self.usage(vk, st), signature) { Ok(()) } else { Err("the key's signature".into()) }
             }
             Proof::Program(p) => self.check_program(vk, st, p),
+            // A child settles in a transaction with a message, which a step ledger's legs do not name.
+            Proof::Instance(_) | Proof::Step(_) if matches!(self.form, Form::Step(_)) => Err("a child of a step ledger".into()),
             Proof::Instance(p) => self.check_instance(vk, st, p),
             Proof::Step(p) => self.check_step(vk, st, p),
-            Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if desc.digest() == *vk => {
-                pq_wallet::check_signed(&self.world.devices, keyset, &st.digest(), approval)
+            Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
+                pq_wallet::check_signed(&self.world.devices, keyset, &self.usage(vk, st), approval)
             }
-            Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if desc.digest() == *vk => {
-                let claims = pq_wallet::claims_of(&self.world.devices, keyset, &st.digest(), approval);
+            Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
+                let claims = pq_wallet::claims_of(&self.world.devices, keyset, &self.usage(vk, st), approval);
                 match &self.stripped {
                     Stripped::Collect(kept) => claims.map(|mut c| kept.borrow_mut().append(&mut c)),
                     Stripped::Proven(proven) => claims.and_then(|c| {
@@ -881,12 +965,13 @@ impl Backend<Proof> for Verifier<'_> {
 
     fn handover(&self, vk: &Digest, tx: &Digest, _: &Key, _: u64, _: &Digest, p: &Proof) -> bool {
         // The digest signed is of the account, its nonce and the next key.
+        let signed = self.consent(tx);
         match p {
             Proof::Signed { desc, signature } => {
-                desc.digest() == *vk && desc.authority().is_some_and(|pk| signed_by(pk, tx, signature))
+                self.name(&desc.digest()) == *vk && desc.authority().is_some_and(|pk| signed_by(pk, &signed, signature))
             }
             Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } => {
-                desc.digest() == *vk && pq_wallet::check_signed(&self.world.devices, keyset, tx, approval).is_ok()
+                self.name(&desc.digest()) == *vk && pq_wallet::check_signed(&self.world.devices, keyset, &signed, approval).is_ok()
             }
             _ => false,
         }
@@ -937,6 +1022,11 @@ pub fn message(chain: &Chain, nonce: u64, payer: &Address, instructions: &[Instr
         out.extend(&i.data);
     }
     out
+}
+
+/// The accounts a message names, in its order.
+pub fn message_accounts(message: &[u8]) -> Result<Vec<Address>, String> {
+    Ok(parse(message)?.static_keys.to_vec())
 }
 
 /// The accounts a message names that are Solana accounts of the ledger: not programs, and not the

@@ -46,14 +46,18 @@ theorem begin_region (hs : IsComp H Q sponge) :
   bstep u h2
   bfrag readD_bwp (by wlt) with tx h3
   bstep p1 h4
-  bfrag readD_bwp (by wlt) with salt h5
+  bfrag readD_bwp (by wlt) with s h5
+  bstep p2 h9
+  bfrag readD_bwp (by wlt) with pay h10
+  bfrag hashD_bwp hs (by dlt) (by dlt) with salt h11
   bfrag hashD_bwp hs (by dlt) (by dlt) with nm h6
   bfrag hashD_bwp hs (by dlt) (by dlt) with ev h7
   bstep q h8
   bjump k next
   rw [h0] at h2
   rw [dw0 h0] at h6 h7
-  refine next.next' (.begin (cw.cx V) (tx.v V) (salt.v V) h2 ⟨h6.2, trivial⟩ ⟨h7.2, trivial⟩) ?_ ?_ ⟨trivial, trivial, trivial⟩
+  rw [h11.1] at h6
+  refine next.next' (.begin (cw.cx V) (tx.v V) (s.v V) (pay.v V) h2 h11.2 ⟨h6.2, trivial⟩ ⟨h7.2, trivial⟩) ?_ ?_ ⟨trivial, trivial, trivial⟩
   · simp only [CW.cx, h0, h1, h6.1, h7.1]; rfl
   · simp only [CW.ac, Ac.after, w64_zero]; rfl
 
@@ -69,6 +73,8 @@ theorem exit_region (hs : IsComp H Q sponge) :
   bstep u h4
   bfrag readD_bwp (by wlt) with to h5
   bstep p1 h6
+  bfrag readD_bwp (by wlt) with rest h18
+  bstep p2 h19
   bstep n h7
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h8⟩
@@ -79,6 +85,10 @@ theorem exit_region (hs : IsComp H Q sponge) :
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h12⟩
   bstep eight h13
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o1 h20
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o2 h21
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h22⟩
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ev h14
   bfrag hashD_bwp hs (by dlt) (by dlt) with e1 h15
   bfrag hashD_bwp hs (by dlt) (by dlt) with exits h16
@@ -91,8 +101,10 @@ theorem exit_region (hs : IsComp H Q sponge) :
   rw [h11] at h12
   simp only [List.map_cons, List.map_nil, dwv, h0, h13] at h14
   simp only [dwv, h0, h2] at h16
-  refine next.next' (.exit (cw.cx V) (to.v V) (V n.1.id) ne (h8 rfl) h10 h12 h14.2) ?_ ?_ ⟨trivial, trivial, ?_⟩
-  · simp only [CW.cx, h9, h11, h14.1]; rfl
+  simp only [dwv, h0, h13] at h20
+  rw [h20.1] at h21
+  refine next.next' (.exit (cw.cx V) (to.v V) (rest.v V) (V n.1.id) ne (h8 rfl) h10 h12 ⟨h20.2, h21.2⟩ ((h22 rfl).trans h21.1) h14.2) ?_ ?_ ⟨trivial, trivial, ?_⟩
+  · simp only [CW.cx, h9, h11, h14.1]
   · simp only [CW.ac, Ac.after, w64_zero, h16.1, h15.1]; rfl
   · refine ⟨h15.2, ?_, trivial⟩
     have := h16.2; rw [h15.1] at this; exact this
@@ -123,6 +135,8 @@ theorem finish_region (hs : IsComp H Q sponge) :
   intro _ _ _ _ ⟨_, h15⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h16⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h24⟩
   bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with done h17
   bstep nine h18
   bfrag hashD_bwp hs (by dlt) (by dlt) with e h19
@@ -136,6 +150,8 @@ theorem finish_region (hs : IsComp H Q sponge) :
   have ne := ne_of_mask h3 h4
   have h15 := h15 rfl
   have h16 := h16 rfl
+  have h24 := h24 rfl
+  rw [dw0 h0] at h24
   rw [h14] at h15
   rw [h0] at h12 h13
   rw [h11] at h12
@@ -145,7 +161,7 @@ theorem finish_region (hs : IsComp H Q sponge) :
   rw [h2] at h5
   rw [h7, h6, h5, maskOf_or_maskOf, maskOf_getLsbD_zero, Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h8
   rw [h6, maskOf_getLsbD_zero] at h20 h21
-  refine next.next' (.finish (cw.cx V) (V f.1.id) (done.v V) ne h8 (h10 rfl) h12 h13 h15 h16 h17 h19.2) ?_ ?_ ⟨?_, trivial, trivial⟩
+  refine next.next' (.finish (cw.cx V) (V f.1.id) (done.v V) ne h8 (h10 rfl) h12 h13 h15 h16 h24 h17 h19.2) ?_ ?_ ⟨?_, trivial, trivial⟩
   · simp only [CW.cx, h0, h14]
   · simp only [CW.ac, Ac.after, h21, h22, h1, w64_one]
     by_cases w : V cw.wr.id = 1#64

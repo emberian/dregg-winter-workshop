@@ -59,7 +59,7 @@ fn keys_of(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit
                 keys.insert(*key);
                 vks.insert(*vk);
             }
-            Action::Deposit | Action::Tick => {}
+            Action::Deposit | Action::Refund(_) | Action::Tick => {}
         }
     }
     (keys, txs, vks)
@@ -104,6 +104,7 @@ impl BatchProof {
             first: self.pre.inbox,
             deposits: &self.deposits,
             empty: chain.empty_account(),
+            place: None,
             names: &|tx| named.get(tx).cloned(),
             handover_tx: &|key, nonce, next| handover_tx(&chain.digest(), key, nonce, next),
         };
@@ -180,6 +181,11 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
     let mut exits = Vec::new();
     let mut written = BTreeSet::new();
     for a in &b.actions {
+        if let Action::Refund(d) = a {
+            // A deposit nobody could take leaves for the address it was for. Lamports alone leave this way.
+            let to = d.to.first_chunk::<32>().filter(|k| solana_key(k) == d.to && d.asset == super::NATIVE).ok_or(BatchError::Exits)?;
+            exits.push(Exit { recipient: *to, amount: d.amount });
+        }
         let Action::Exec(e) = a else { continue };
         let m = messages.next().filter(|m| tx_digest(m) == e.tx).ok_or(BatchError::Message("missing".into()))?;
         if !chain.names(m) {
@@ -266,6 +272,7 @@ pub fn published(b: &BatchProof) -> Vec<u8> {
             }
             Action::Deposit => out.push(6),
             Action::Tick => out.push(7),
+            Action::Refund(_) => out.push(8),
         }
     }
     for d in &b.deposits {
@@ -557,7 +564,7 @@ impl Proposer<'_> {
     pub fn act_with(&mut self, a: Action<Proof>, message: Option<Vec<u8>>) -> Result<(), BatchError> {
         let first = self.start.state.inbox;
         let next: Vec<Deposit> = match a {
-            Action::Deposit => self.deposits.get((self.state().inbox - first) as usize).cloned().into_iter().collect(),
+            Action::Deposit | Action::Refund(_) => self.deposits.get((self.state().inbox - first) as usize).cloned().into_iter().collect(),
             _ => Vec::new(),
         };
         let mut b = BatchProof {

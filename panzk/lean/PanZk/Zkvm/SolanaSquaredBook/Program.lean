@@ -4,18 +4,23 @@ import PanZk.Zkvm.SolanaSquaredBook.Wires
 /-!
 # The SolanaSquared step book
 
-One run takes a state's four-word root (`rootOf`) to another by a tape of items the prover supplies: `tick`, `deposit`,
-`upgrade`, and an execution as `begin`, any `write`s, `leg`s and `exit`s, `end`. An item is one lane of its region; it
+One run takes a state's four-word root (`rootOf`) to another by a tape of items the prover supplies: `tick`, `register` a
+key or a mint, `create` a key's account, `upgrade` it, a deposit of L1's queue, and an execution as `begin`, any `write`s,
+`leg`s and `exit`s, `end`. An item is one lane of its region; it
 opens the records it changes against the tree's root, checks them, and calls the region of the next item with the new
 roots and counters (`Cx`) and the running digests of what it leaves to others (`Ac`).
 
 **What the book checks itself**: each opening and each new root; that what an execution moves in lamports and in one other
 asset comes to nothing; that no balance goes below zero; that the transaction was not done; that it is the transaction of
-the accounts it touches; that no mint is of lamports; that the vault holds what leaves.
+the accounts it touches and pays the exits it names (`owed`); that a mint is registered and of its own asset, and none of
+lamports; that a new account takes no other's place; that the vault holds what leaves.
+
+**A deposit is never in the way** (`Liveness.lean`): `deposit` adds it to a key's account, `credit` to a Solana account or to
+a new one where the place is free, and `refund` pays it back to its own address where another account has the place.
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
-accepted evidence for writes, a mint's asset id, a change of key and its floor, and a leg whose proof is not one the book
-reads. A leg may instead carry a one-time signature under the account's key, which `sig` checks here
+accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
+is not one the book reads. A leg may instead carry a one-time signature under the account's key, which `sig` checks here
 (`SigOk`). **A run without claims asks nothing further of its verifier.**
 
 The public outputs are the number of actions and the digests of the claims, of the deposits taken in and of the exits.
@@ -61,13 +66,22 @@ def callOf (tx key com : Dg) (d0 a d1 : Word) : List Dg := [tx, key, com, ⟨d0,
 def legOf (tx key com : Dg) (d0 a d1 : Word) (before vk inst : Dg) (nonce slot : Word) : List Dg :=
   callOf tx key com d0 a d1 ++ [before, vk, inst, ⟨1#64, nonce, slot, 0#64⟩]
 
-def assetOfL (key : Dg) (a : Word) : List Dg := [key, ⟨2#64, a, 0#64, 0#64⟩]
 /-- A change of key; the digest it is done under. -/
 def handoverOf (key vk : Dg) (nonce : Word) : List Dg := [key, vk, ⟨3#64, nonce, 0#64, 0#64⟩]
 /-- The present key agrees to the change `u`. -/
 def consentOf (old u : Dg) : List Dg := [old, u, ⟨4#64, 0#64, 0#64, 0#64⟩]
 def floorOf (floor vk : Dg) : List Dg := [floor, vk, ⟨5#64, 0#64, 0#64, 0#64⟩]
 def evEnd (fee slot : Word) : Dg := ⟨9#64, fee, slot, 0#64⟩
+
+/-- The digest of an account of the System program without data: the first four words of
+`digest50("solana-squared.account/v1", 0³², [0], [])`. -/
+def emptyData : Dg := ⟨0x8d0d4daa0a22a69f#64, 0xd2225da9f93fa9ce#64, 0x2963a44310df515a#64, 0x6125b3c4f7c0e17f#64⟩
+
+/-- **The exits a transaction still owes**, as one digest. A transaction's own digest is of its salt, this, and the accounts it
+touches, so whoever signs a leg of it signs who is paid and how much. -/
+def owed (H : Comp) : List (Dg × Word) → Dg
+  | [] => Dg.zero
+  | (to, n) :: l => H to (H ⟨8#64, n, 0#64, 0#64⟩ (owed H l))
 
 /-! ## Movements -/
 
@@ -94,6 +108,8 @@ structure Cx where
   /-- The digest so far of the accounts the execution touched, and of its evidence. -/
   nm : Dg
   ev : Dg
+  /-- What the execution still has to pay (`owed`). -/
+  pay : Dg
   vault : Word
   fees : Word
   inbox : Word
@@ -143,8 +159,8 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt]) (new : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt'])
       (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, m, fl, cm, pt']) c.acc acc') :
       Step 5 c { deposits := [(k, n)], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
-  | begin (c : Cx) (tx salt : Dg) (idle : c.op = 0#64) (hn : ChainIn H Q Dg.zero [salt]) (he : ChainIn H Q Dg.zero [tx]) :
-      Step 6 c {} { c with tx, nm := chain H [salt], ev := chain H [tx], fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 0#64 }
+  | begin (c : Cx) (tx s pay : Dg) (idle : c.op = 0#64) (hs : Q s pay) (hn : ChainIn H Q Dg.zero [H s pay]) (he : ChainIn H Q Dg.zero [tx]) :
+      Step 6 c {} { c with tx, nm := chain H [H s pay], ev := chain H [tx], pay, fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 0#64 }
   | write (c : Cx) (k x m x' m' acc' : Dg) (there : Bool) (fn' fa₁ fv₁ fa' fv' : Word) (first : c.op = 1#64)
       (kind : there = true → m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (gone : there = false → m = Dg.zero) (ok : WriteOk m')
       (lamports : Small (m'.b - m.b) ∧ fn' = c.fn + (m'.b - m.b) ∧ Small fn')
@@ -152,10 +168,11 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x' m'))
       (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
       (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
-      (ha : ChainIn H Q Dg.zero (assetOfL k m'.c)) (hn : Q c.nm k)
+      (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
+      (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ ∃ r, Put H Q (slotOf (mintOf H k)) (mintOf H k) (mintOf H k) c.reg r)
       (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
         chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
-      Step 7 c { claims := if m'.a = 3#64 then [chain H (assetOfL k m'.c)] else [] }
+      Step 7 c {}
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', wr := 1#64
                  ev := chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
                   chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] }
@@ -171,13 +188,14 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)] }
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
-  | exit (c : Cx) (to : Dg) (n : Word) (opened : c.op ≠ 0#64) (amount : n.toNat < lim) (small : Small (c.fn + n))
-      (held : (c.vault - n).toNat < lim) (he : ChainIn H Q c.ev [⟨8#64, n, 0#64, 0#64⟩, Dg.zero]) :
+  | exit (c : Cx) (to rest : Dg) (n : Word) (opened : c.op ≠ 0#64) (amount : n.toNat < lim) (small : Small (c.fn + n))
+      (held : (c.vault - n).toNat < lim) (hp : Q ⟨8#64, n, 0#64, 0#64⟩ rest ∧ Q to (H ⟨8#64, n, 0#64, 0#64⟩ rest))
+      (owes : c.pay = H to (H ⟨8#64, n, 0#64, 0#64⟩ rest)) (he : ChainIn H Q c.ev [⟨8#64, n, 0#64, 0#64⟩, to]) :
       Step 9 c { exits := [(to, n)] }
-        { c with vault := c.vault - n, fn := c.fn + n, ev := chainFrom H c.ev [⟨8#64, n, 0#64, 0#64⟩, Dg.zero] }
+        { c with vault := c.vault - n, fn := c.fn + n, pay := rest, ev := chainFrom H c.ev [⟨8#64, n, 0#64, 0#64⟩, to] }
   | finish (c : Cx) (fee : Word) (done' : Dg) (opened : c.op ≠ 0#64) (some_ : c.op = 2#64 ∨ c.wr = 1#64) (amount : fee.toNat < lim)
       (native : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
-      (put : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot)) :
+      (paid : c.pay = Dg.zero) (put : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot)) :
       Step 10 c { claims := if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else [], acts := 1 }
         { c with done := done', fees := c.fees + fee, op := 0#64 }
   | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' r : Dg) (idle : c.op = 0#64)
@@ -192,6 +210,24 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 11 c { claims := chain H (consentOf vk (chain H (handoverOf k vk' m.b))) ::
           (if m.a = tagFloor then [chain H (floorOf fl vk')] else []), acts := 1 }
         { c with acc := acc', done := done' }
+  | credit (c : Cx) (k x m acc' : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
+      (amount : n.toNat < lim) (kind : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (fresh : there = false → x = emptyData ∧ m = ⟨1#64, 0#64, 0#64, 0#64⟩)
+      (total : (m.b + n).toNat < lim) (held : (c.vault + n).toNat < lim)
+      (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩))
+      (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc') :
+      Step 12 c { deposits := [(k, n)], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
+  | refund (c : Cx) (k j x m fl cm pt r : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
+      (other : j ≠ k) (leaf : ChainIn H Q Dg.zero [j, x, m, fl, cm, pt])
+      (taken : Put H Q (slotOf k) (chain H [j, x, m, fl, cm, pt]) (chain H [j, x, m, fl, cm, pt]) c.acc r) :
+      Step 13 c { deposits := [(k, n)], exits := [(k, n)], acts := 1 } { c with inbox := c.inbox + 1#64 }
+  | create (c : Cx) (k vk fl cm acc' r : Dg) (floored : Bool) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
+      (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
+      (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
+      (put : Put H Q (slotOf k) Dg.zero (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero]) c.acc acc')
+      (hf : ChainIn H Q Dg.zero (floorOf fl vk)) :
+      Step 14 c { claims := if floored then [chain H (floorOf fl vk)] else [], acts := 1 } { c with acc := acc' }
+  | register (c : Cx) (vk reg' : Dg) (idle : c.op = 0#64) (some_ : vk.a ≠ 0#64) (put : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
+      Step 15 c { acts := 1 } { c with reg := reg' }
 
 /-- The blocks of the root of `c`: the trees and counters, then the registry, then what L1 holds. -/
 def accBlocks (c : Cx) : List Dg := [c.acc, c.done, ⟨c.fees, c.inbox, 0#64, 0#64⟩]
@@ -245,7 +281,7 @@ theorem Item.next {k k' : Nat} {mem : Heap} {c c' : Cx} {a a' : Ac} {x : Left} {
 
 def dgAt (cs : List Word) (i : Nat) : Dg := ⟨cs.getD i 0#64, cs.getD (i + 1) 0#64, cs.getD (i + 2) 0#64, cs.getD (i + 3) 0#64⟩
 
-def ncarry : Nat := 51
+def ncarry : Nat := 55
 
 def Cx.of (cs : List Word) : Cx where
   acc := dgAt cs 0
@@ -255,18 +291,19 @@ def Cx.of (cs : List Word) : Cx where
   tx := dgAt cs 16
   nm := dgAt cs 20
   ev := dgAt cs 24
-  vault := cs.getD 40 0#64
-  fees := cs.getD 41 0#64
-  inbox := cs.getD 42 0#64
-  slot := cs.getD 43 0#64
-  bond := cs.getD 44 0#64
-  fn := cs.getD 45 0#64
-  fa := cs.getD 46 0#64
-  fv := cs.getD 47 0#64
-  op := cs.getD 48 0#64
-  wr := cs.getD 49 0#64
+  pay := dgAt cs 40
+  vault := cs.getD 44 0#64
+  fees := cs.getD 45 0#64
+  inbox := cs.getD 46 0#64
+  slot := cs.getD 47 0#64
+  bond := cs.getD 48 0#64
+  fn := cs.getD 49 0#64
+  fa := cs.getD 50 0#64
+  fv := cs.getD 51 0#64
+  op := cs.getD 52 0#64
+  wr := cs.getD 53 0#64
 
-def Ac.of (cs : List Word) : Ac := ⟨dgAt cs 28, dgAt cs 32, dgAt cs 36, cs.getD 50 0#64⟩
+def Ac.of (cs : List Word) : Ac := ⟨dgAt cs 28, dgAt cs 32, dgAt cs 36, cs.getD 54 0#64⟩
 
 /-- The wires of `Cx` and `Ac`. -/
 structure CW where
@@ -280,6 +317,7 @@ structure CW where
   claims : DW
   deposits : DW
   exits : DW
+  pay : DW
   vault : W .u64
   fees : W .u64
   inbox : W .u64
@@ -294,7 +332,7 @@ structure CW where
 
 def CW.wires (c : CW) : List (W .u64) :=
   c.acc.wires ++ c.done.wires ++ c.reg.wires ++ c.inst.wires ++ c.tx.wires ++ c.nm.wires ++ c.ev.wires ++ c.claims.wires ++
-    c.deposits.wires ++ c.exits.wires ++
+    c.deposits.wires ++ c.exits.wires ++ c.pay.wires ++
     [c.vault, c.fees, c.inbox, c.slot, c.bond, c.fn, c.fa, c.fv, c.op, c.wr, c.acts]
 
 def CW.cx (V : Nat → Word) (c : CW) : Cx where
@@ -305,6 +343,7 @@ def CW.cx (V : Nat → Word) (c : CW) : Cx where
   tx := c.tx.v V
   nm := c.nm.v V
   ev := c.ev.v V
+  pay := c.pay.v V
   vault := V c.vault.id
   fees := V c.fees.id
   inbox := V c.inbox.id
@@ -332,17 +371,18 @@ def cw : CW where
   claims := dwAt 30
   deposits := dwAt 34
   exits := dwAt 38
-  vault := ⟨42⟩
-  fees := ⟨43⟩
-  inbox := ⟨44⟩
-  slot := ⟨45⟩
-  bond := ⟨46⟩
-  fn := ⟨47⟩
-  fa := ⟨48⟩
-  fv := ⟨49⟩
-  op := ⟨50⟩
-  wr := ⟨51⟩
-  acts := ⟨52⟩
+  pay := dwAt 42
+  vault := ⟨46⟩
+  fees := ⟨47⟩
+  inbox := ⟨48⟩
+  slot := ⟨49⟩
+  bond := ⟨50⟩
+  fn := ⟨51⟩
+  fa := ⟨52⟩
+  fv := ⟨53⟩
+  op := ⟨54⟩
+  wr := ⟨55⟩
+  acts := ⟨56⟩
 
 /-- The digests before a step of the tree and after it, under the same siblings. -/
 def Climbs (idx : Nat) (n : Nat) (v w r r' : Dg) : Prop :=
@@ -380,6 +420,13 @@ def putM (sib : W .u64) (key : DW) (v w r : DW) : SemM DW := do
   let x ← climbM sib idx (BitVec.ofNat 64 depth) v w
   sameD x.1 r
   pure x.2
+
+/-- `e` is a leaf of the tree with root `r`, at its own place. -/
+def memberM (sib : W .u64) (e r : DW) : SemM Unit := do
+  let hi ← shlW e.a 32
+  let idx ← shrW hi 32
+  let x ← climbM sib idx (BitVec.ofNat 64 depth) e e
+  sameD x.1 r
 
 /-- `PortAdd`. -/
 def portM (p : DW) (d0 a d1 zero : W .u64) : SemM DW := do
@@ -587,7 +634,7 @@ def depositProg : SemM (W .u64) := do
   let q ← addKW p 14#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
-/-- `6`: the transaction's digest and its salt. -/
+/-- `6`: the transaction's digest, its salt, what it owes. -/
 def beginProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -597,13 +644,57 @@ def beginProg : SemM (W .u64) := do
   requireEqW c.op zero
   let tx ← readD p
   let p₁ ← addKW p 2#64
-  let salt ← readD p₁
+  let s ← readD p₁
+  let p₂ ← addKW p 4#64
+  let pay ← readD p₂
+  let salt ← hashD s pay
   let nm ← hashD z salt
   let ev ← hashD z tx
-  let q ← addKW p 4#64
-  jumpM q { c with tx, nm, ev, fn := zero, fa := zero, fv := zero, op := one, wr := zero }
+  let q ← addKW p 6#64
+  jumpM q { c with tx, nm, ev, pay, fn := zero, fa := zero, fv := zero, op := one, wr := zero }
 
-/-- `7`: the key; data and block before; data and block after; `(siblings, whether it was there)`. -/
+/-- The tag `t` is a Solana account's or a mint's, or `else_`. -/
+def solM (t one two three : W .u64) (else_ : W .mask) : SemM Unit := do
+  let t1 ← t === one
+  let t2 ← t === two
+  let t3 ← t === three
+  let k₁ ← t1 ||w t2
+  let k₂ ← k₁ ||w t3
+  let k₃ ← k₂ ||w else_
+  requireW k₃
+
+/-- `WriteOk`; whether the block is a mint's. -/
+def leaveM (m : DW) (zero one two three : W .u64) : SemM (W .mask) := do
+  let u1 ← m.a === one
+  let u2 ← m.a === two
+  let u3 ← m.a === three
+  let c0 ← m.c === zero
+  let d0 ← m.d === zero
+  let plain₁ ← u1 &&w c0
+  let plain ← plain₁ &&w d0
+  let tok₁ ← u2 ||w u3
+  let cn ← neZeroW m.c
+  let tok ← tok₁ &&w cn
+  let ok ← plain ||w tok
+  requireW ok
+  amountM m.b
+  amountM m.d
+  pure u3
+
+/-- `tokenOf`. -/
+def tokenM (m : DW) (zero three : W .u64) : SemM (W .u64) := do
+  let u ← m.a === three
+  let neg ← zero -w m.d
+  muxW u neg m.d
+
+/-- A mint at `k` is of the asset of its entry `e`, which is registered. -/
+def mintedM (mint : W .mask) (rsib a : W .u64) (e reg : DW) : SemM Unit :=
+  withGuard mint (do
+    requireEqW a e.a
+    memberM rsib e reg)
+
+/-- `7`: the key; data and block before; data and block after; `(siblings, whether it was there)`, `(siblings of the mint in
+the registry, _)`. -/
 def writeProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -624,41 +715,21 @@ def writeProg : SemM (W .u64) := do
   let m' ← readD p₄
   let p₅ ← addKW p 10#64
   let (sib, was) ← consReadW p₅.toConsPtr
+  let p₆ ← addKW p 11#64
+  let (rsib, _) ← consReadW p₆.toConsPtr
   let there ← bit0W was
   let m ← muxD there m₀ z
   -- What was there is no key's account.
-  let t1 ← m.a === one
-  let t2 ← m.a === two
-  let t3 ← m.a === three
   let gone ← ~w there
-  let k₁ ← t1 ||w t2
-  let k₂ ← k₁ ||w t3
-  let k₃ ← k₂ ||w gone
-  requireW k₃
-  -- What is left is an account without tokens, one with, or a mint.
-  let u1 ← m'.a === one
-  let u2 ← m'.a === two
-  let u3 ← m'.a === three
-  let c0 ← m'.c === zero
-  let d0 ← m'.d === zero
-  let plain₁ ← u1 &&w c0
-  let plain ← plain₁ &&w d0
-  let tok₁ ← u2 ||w u3
-  let cn ← neZeroW m'.c
-  let tok ← tok₁ &&w cn
-  let ok ← plain ||w tok
-  requireW ok
-  amountM m'.b
-  amountM m'.d
+  solM m.a one two three gone
+  let mint ← leaveM m' zero one two three
   let dl ← m'.b -w m.b
   smallM dl
   let fn ← c.fn +w dl
   smallM fn
-  let neg ← zero -w m.d
-  let held ← muxW t3 neg m.d
+  let held ← tokenM m zero three
   let out ← zero -w held
-  let neg' ← zero -w m'.d
-  let held' ← muxW u3 neg' m'.d
+  let held' ← tokenM m' zero three
   let f₁ ← flowM c.fa c.fv m.c out zero
   let f₂ ← flowM f₁.1 f₁.2 m'.c held' zero
   let r₀ ← chainM z [k, x, m, z, z, z]
@@ -669,11 +740,10 @@ def writeProg : SemM (W .u64) := do
   let six ← constW 6#64
   let ev ← chainM c.ev [⟨six, zero, zero, zero⟩, w]
   let nm ← hashD c.nm k
-  let ca ← chainM z [k, ⟨two, m'.c, zero, zero⟩]
-  let cl ← withGuard u3 (hashD c.claims ca)
-  let claims ← muxD u3 cl c.claims
+  let e ← chainM z [k, ⟨two, zero, zero, zero⟩]
+  let _ ← mintedM mint rsib m'.c e c.reg
   let q ← addKW p 12#64
-  jumpM q { c with acc, nm, ev, claims, fn, fa := f₂.1, fv := f₂.2, wr := one }
+  jumpM q { c with acc, nm, ev, fn, fa := f₂.1, fv := f₂.2, wr := one }
 
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
 one-time key, _)`. -/
@@ -723,7 +793,7 @@ def legProg : SemM (W .u64) := do
   let q ← addKW p 18#64
   jumpM q { c with acc, nm, ev, claims, fn, fa := f.1, fv := f.2, op := two }
 
-/-- `9`: the recipient, then `(amount, _)`. -/
+/-- `9`: the recipient, what the transaction owes after this exit, then `(amount, _)`. -/
 def exitProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -733,18 +803,23 @@ def exitProg : SemM (W .u64) := do
   requireW ok
   let to ← readD p
   let p₁ ← addKW p 2#64
-  let (n, _) ← consReadW p₁.toConsPtr
+  let pay ← readD p₁
+  let p₂ ← addKW p 4#64
+  let (n, _) ← consReadW p₂.toConsPtr
   amountM n
   let fn ← c.fn +w n
   smallM fn
   let vault ← c.vault -w n
   amountM vault
   let eight ← constW 8#64
-  let ev ← chainM c.ev [⟨eight, n, zero, zero⟩, ⟨zero, zero, zero, zero⟩]
+  let o₁ ← hashD ⟨eight, n, zero, zero⟩ pay
+  let o₂ ← hashD to o₁
+  sameD c.pay o₂
+  let ev ← chainM c.ev [⟨eight, n, zero, zero⟩, to]
   let e₁ ← hashD c.exits to
   let exits ← hashD e₁ ⟨two, n, zero, zero⟩
-  let q ← addKW p 4#64
-  jumpM q { c with vault, fn, ev, exits }
+  let q ← addKW p 6#64
+  jumpM q { c with vault, fn, ev, exits, pay }
 
 /-- `10`: `(fee, siblings of the transaction)`. -/
 def finishProg : SemM (W .u64) := do
@@ -768,6 +843,7 @@ def finishProg : SemM (W .u64) := do
   let fees ← c.fees +w fee
   amountM fees
   sameD c.nm c.tx
+  sameD c.pay z
   let done ← putM sib c.tx z c.tx c.done
   let nine ← constW 9#64
   let e ← hashD c.ev ⟨nine, fee, c.slot, zero⟩
@@ -796,12 +872,9 @@ def upgradeProg : SemM (W .u64) := do
   let nonce ← m.b +w one
   let ok ← neZeroW nonce
   requireW ok
-  let o₁ ← vk'.a ||w vk'.b
-  let o₂ ← vk'.c ||w vk'.d
-  let o₃ ← o₁ ||w o₂
-  let ok ← neZeroW o₃
+  let ok ← neZeroW vk'.a
   requireW ok
-  let _ ← putM rsib vk' vk' vk' c.reg
+  memberM rsib vk' c.reg
   let old ← chainM z [k, vk, m, fl, cm, pt]
   let new ← chainM z [k, vk', ⟨m.a, nonce, m.c, m.d⟩, fl, cm, pt]
   let acc ← putM sib k old new c.acc
@@ -818,6 +891,147 @@ def upgradeProg : SemM (W .u64) := do
   let acts ← c.acts +w one
   let q ← addKW p 16#64
   jumpM q { c with acc, done, claims, acts }
+
+/-- What every deposit does beside its account: the queue's count, the digest of the deposits taken in, the number of actions. -/
+def queueM (c : CW) (k : DW) (n zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
+  amountM n
+  let inbox ← c.inbox +w one
+  let ok ← neZeroW inbox
+  requireW ok
+  let d₁ ← hashD c.deposits k
+  let deposits ← hashD d₁ ⟨one, n, zero, zero⟩
+  let acts ← c.acts +w one
+  pure (inbox, deposits, acts)
+
+/-- `12`: the key, data and block of a Solana account; `(amount, siblings)`, `(whether it is there, _)`. Where nothing is, the
+account made is the System program's, without data. -/
+def creditProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let three ← constW 3#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let x₀ ← readD p₁
+  let p₂ ← addKW p 4#64
+  let m₀ ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (n, sib) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (was, _) ← consReadW p₄.toConsPtr
+  let there ← bit0W was
+  let ea ← constW emptyData.a
+  let eb ← constW emptyData.b
+  let ec ← constW emptyData.c
+  let ed ← constW emptyData.d
+  let x ← muxD there x₀ ⟨ea, eb, ec, ed⟩
+  let m ← muxD there m₀ ⟨one, zero, zero, zero⟩
+  let no ← neZeroW zero
+  solM m.a one two three no
+  let b ← m.b +w n
+  amountM b
+  let head ← chainM z [k, x]
+  let r₀ ← chainM head [m, z, z, z]
+  let old ← muxD there r₀ z
+  let new ← chainM head [⟨m.a, b, m.c, m.d⟩, z, z, z]
+  let acc ← putM sib k old new c.acc
+  let vault ← c.vault +w n
+  amountM vault
+  let (inbox, deposits, acts) ← queueM c k n zero one
+  let q ← addKW p 8#64
+  jumpM q { c with acc, inbox, vault, deposits, acts }
+
+/-- `13`: the key a deposit is for; the record at its place, another key's; `(amount, siblings)`. -/
+def refundProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let (j, x, m, fl, cm, pt) ← readVk p₁
+  let p₂ ← addKW p 14#64
+  let (n, sib) ← consReadW p₂.toConsPtr
+  let e₁ ← j.a === k.a
+  let e₂ ← j.b === k.b
+  let e₃ ← j.c === k.c
+  let e₄ ← j.d === k.d
+  let e₅ ← e₁ &&w e₂
+  let e₆ ← e₅ &&w e₃
+  let e₇ ← e₆ &&w e₄
+  let ne ← ~w e₇
+  requireW ne
+  let leaf ← chainM z [j, x, m, fl, cm, pt]
+  let _ ← putM sib k leaf leaf c.acc
+  let (inbox, deposits, acts) ← queueM c k n zero one
+  let x₁ ← hashD c.exits k
+  let exits ← hashD x₁ ⟨two, n, zero, zero⟩
+  let q ← addKW p 16#64
+  jumpM q { c with inbox, deposits, exits, acts }
+
+/-- `14`: the address; its key; its floor; its commitment; `(siblings of the place, of the key in the registry)`,
+`(whether it has a floor, _)`. -/
+def createProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let vk ← readD p₁
+  let p₂ ← addKW p 4#64
+  let fl₀ ← readD p₂
+  let p₃ ← addKW p 6#64
+  let cm ← readD p₃
+  let p₄ ← addKW p 8#64
+  let (sib, rsib) ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 9#64
+  let (how, _) ← consReadW p₅.toConsPtr
+  let floored ← bit0W how
+  let fl ← muxD floored fl₀ z
+  let a ← constW tagFloor
+  let b ← constW tagPlain
+  let tag ← muxW floored a b
+  let ok ← neZeroW vk.a
+  requireW ok
+  memberM rsib vk c.reg
+  let new ← chainM z [k, vk, ⟨tag, zero, zero, zero⟩, fl, cm, z]
+  let acc ← putM sib k z new c.acc
+  let five ← constW 5#64
+  let f ← chainM z [fl, vk, ⟨five, zero, zero, zero⟩]
+  let cl ← withGuard floored (hashD c.claims f)
+  let claims ← muxD floored cl c.claims
+  let acts ← c.acts +w one
+  let q ← addKW p 10#64
+  jumpM q { c with acc, claims, acts }
+
+/-- `15`: a verifier key, or the entry of a mint (`mintOf`); `(siblings in the registry, _)`. Its first word is no zero: that
+is lamports' id. -/
+def registerProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  requireEqW c.op zero
+  let vk ← readD p
+  let p₁ ← addKW p 2#64
+  let (sib, _) ← consReadW p₁.toConsPtr
+  let ok ← neZeroW vk.a
+  requireW ok
+  let reg ← putM sib vk z vk c.reg
+  let acts ← c.acts +w one
+  let q ← addKW p 4#64
+  jumpM q { c with reg, acts }
 
 /-- `0`: opens `pre_root` (carried `0..3`) on the header at cells `0..8` and runs the tape. Carried `4..7` name the
 instance. Cells: the three roots, `(vault, fees)`, `(inbox, slot)`, `(bond, tape)`. -/
@@ -841,7 +1055,7 @@ def entryProg : SemM (W .u64) := do
   let r ← chainM z [a, reg, ⟨vault, slot, bond, zero⟩]
   sameD r pre
   jumpM tape
-    { acc, done, reg, inst, tx := z, nm := z, ev := z, claims := z, deposits := z, exits := z, vault, fees, inbox, slot, bond
+    { acc, done, reg, inst, tx := z, nm := z, ev := z, claims := z, deposits := z, exits := z, pay := z, vault, fees, inbox, slot, bond
       fn := zero, fa := zero, fv := zero, op := zero, wr := zero, acts := zero }
 
 /-! ## The book -/
@@ -858,13 +1072,18 @@ def legSrc : SemSrc := SemM.regionC 8 "ssq_leg" 1 ncarry legProg
 def exitSrc : SemSrc := SemM.regionC 9 "ssq_exit" 1 ncarry exitProg
 def finishSrc : SemSrc := SemM.regionC 10 "ssq_end" 1 ncarry finishProg
 def upgradeSrc : SemSrc := SemM.regionC 11 "ssq_upgrade" 1 ncarry upgradeProg
+def creditSrc : SemSrc := SemM.regionC 12 "ssq_credit" 1 ncarry creditProg
+def refundSrc : SemSrc := SemM.regionC 13 "ssq_refund" 1 ncarry refundProg
+def createSrc : SemSrc := SemM.regionC 14 "ssq_create" 1 ncarry createProg
+def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v1"
+  name := "solana_squared_step_v2"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
-  srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc]
+  srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
+    creditSrc, refundSrc, createSrc, registerSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

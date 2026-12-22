@@ -42,19 +42,32 @@ pub fn policy() -> SemBinPcsPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     pub ticks: usize,
+    /// Deposits to accounts of keys, to Solana accounts and free addresses, and ones paid back.
     pub deposits: usize,
+    pub credits: usize,
+    pub refunds: usize,
+    pub registers: usize,
+    /// No more than one when nothing is registered.
+    pub creates: usize,
     pub transactions: usize,
     /// Of all transactions together, each of which has one or more.
     pub legs: usize,
     pub exits: usize,
 }
 
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0 };
+
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
-pub const ROOMS: [(&str, Room); 3] = [
-    ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1 }),
-    ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16 }),
-    ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64 }),
+///
+/// Each kind of item a room has costs every check in it, so these three have none that makes or registers an account. `open` is
+/// `large` with every kind of item L1 takes: a vault names its key beside the others', and then no deposit, wherever it goes, is
+/// one that its proofs cannot take in.
+pub const ROOMS: [(&str, Room); 4] = [
+    ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
+    ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16 }),
 ];
 
 impl Room {
@@ -68,10 +81,16 @@ impl Room {
         let mut b = Batch::new([1; 4], &ledger);
         (0..self.ticks).for_each(|_| b.tick());
         (0..self.deposits).try_for_each(|_| b.deposit(who(0), self.exits as u64))?;
+        // To an address nobody has, and to one whose place account 1 has.
+        (0..self.credits).try_for_each(|_| b.deposit([u32::MAX as u64, 0, 0, 0], 1))?;
+        (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
+        (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
+        (0..self.creates as u64).try_for_each(|i| b.create([1 << 21 | i, 0, 0, 0], [1 << 20, 1, 0, 0], None, ZERO))?;
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];
-            let tx = tx_of(&salt, (0..n).map(who));
+            let paid = vec![(who(0), 1); exits];
+            let tx = tx_of(&salt, &paid, (0..n).map(who));
             let legs = (0..n)
                 .map(|i| {
                     let (key, moves) = (who(i), Moves::lamports(if i == 0 { -(exits as i64) } else { 0 }));
@@ -81,7 +100,7 @@ impl Room {
                     Ok(StepLeg { key, commitment: ZERO, moves, auth })
                 })
                 .collect::<Result<_, StepError>>()?;
-            b.transaction(&Transaction { salt, legs, exits: vec![(who(0), 1); exits], ..Transaction::default() })?;
+            b.transaction(&Transaction { salt, legs, exits: paid, ..Transaction::default() })?;
         }
         Ok(b)
     }

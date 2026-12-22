@@ -14,9 +14,14 @@
 //! * [`Keys`] are the account keys the program checks itself: a tree of one-time keys made of hashes,
 //!   one an update, chosen by the account's nonce (Lean `SigOk`). An owner signs [`Batch::leg_digest`]. A key
 //!   that signs two statements at one nonce gives itself away.
-//! * What the program cannot check it leaves as claims: a digest of a statement that somebody else must
-//!   check (Lean `Meaning`). [`BatchZk::claims`] lists them. A child instance settles in its parent only
-//!   without any.
+//! * What the program cannot check it leaves as [`claims`]: a digest of a statement that somebody else must
+//!   check (Lean `Meaning`). [`BatchZk::claims`] lists them, and a [`claims::ClaimBundle`] shows them to a receiver: the
+//!   evidence of a Solana transaction, the proof of a leg under a key the program does not read, a consent, a floor.
+//! * A deposit is never in the way. It goes to a key's account, to a Solana account, to a new one where the place is
+//!   free, and where it is not, back to its own address as an exit ([`Batch::deposit`]; Lean `deposit_never_blocks`).
+//! * A transaction's digest names its exits ([`tx_of`]), so whoever signs a leg of it signs who is paid (Lean `step_pays`).
+//! * A mint is registered by its entry, whose first word is its asset's id ([`asset_of`]). The registry has one place for all
+//!   entries of one id, so no two mints share an asset (Lean `one_mint_an_asset`).
 //!
 //! * [`fold`] makes one proof of two consecutive batches.
 //! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch. A short batch is cheaper run there
@@ -24,6 +29,7 @@
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
+pub mod claims;
 pub mod fold;
 pub mod l1;
 
@@ -32,6 +38,9 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
+use dsig_solana_wire::ledger_run::{EMPTY_DATA, owed};
+
+use claims::{Claim, EvItem};
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::bushel_host::digest50;
@@ -87,6 +96,21 @@ pub fn wide(x: &Root) -> Digest {
 pub fn narrow(d: &Digest) -> Option<Root> {
     let x = std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")));
     (wide(&x) == *d).then_some(x)
+}
+
+/// The first 32 bytes of a digest: how a step ledger, whose digests have no more, names what the engine does.
+pub fn short(d: &Digest) -> Root {
+    std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+}
+
+/// What a mint is registered by (Lean `mintOf`).
+pub fn mint_entry(mint: &Root) -> Root {
+    chain(&[*mint, [2, 0, 0, 0]])
+}
+
+/// The id of a mint's asset: the first word of its entry.
+pub fn asset_of(mint: &Root) -> u64 {
+    mint_entry(mint)[0]
 }
 
 fn place(k: &Root) -> u64 {
@@ -317,9 +341,17 @@ impl Ledger {
             if l.accounts.contains_key(&k) {
                 return Err(StepError::Place);
             }
+            if let Account::Mint { asset, .. } = &a {
+                if *asset != asset_of(&k) || !registry.contains(&mint_entry(&k)) {
+                    return Err(StepError::Shape("a mint that is not registered"));
+                }
+            }
             l.put(k, a)?;
         }
         for r in registry {
+            if r[0] == NATIVE {
+                return Err(StepError::Shape("an entry of lamports"));
+            }
             Self::mark(&mut l.registry, *r)?;
         }
         Ok(l)
@@ -396,15 +428,15 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// The digest it is done under, which its salt and accounts fix.
+    /// The digest it is done under, which its salt, exits and accounts fix.
     pub fn digest(&self) -> Root {
-        tx_of(&self.salt, self.writes.iter().map(|w| w.0).chain(self.legs.iter().map(|g| g.key)))
+        tx_of(&self.salt, &self.exits, self.writes.iter().map(|w| w.0).chain(self.legs.iter().map(|g| g.key)))
     }
 }
 
-/// The digest of the transaction that touches `keys` in order.
-pub fn tx_of(salt: &Root, keys: impl Iterator<Item = Root>) -> Root {
-    chain(&std::iter::once(*salt).chain(keys).collect::<Vec<_>>())
+/// The digest of the transaction that pays `exits` and touches `keys`, both in order.
+pub fn tx_of(salt: &Root, exits: &[(Root, u64)], keys: impl Iterator<Item = Root>) -> Root {
+    chain(&std::iter::once(h(*salt, owed(exits))).chain(keys).collect::<Vec<_>>())
 }
 
 /// The instance's name inside the program, from its identity above.
@@ -413,9 +445,9 @@ pub fn instance_of(id: &Digest) -> Root {
     std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// The blocks of a leg's statement (Lean `legOf`).
-fn leg_blocks(tx: &Root, inst: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Moves) -> [Root; 8] {
-    [*tx, *key, *com, m.words(), v[4], v[1], *inst, [1, v[2][1], slot, 0]]
+/// The statement of a leg of the account whose record is `v`.
+fn leg_claim(tx: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Moves) -> Claim {
+    Claim::Leg { tx: *tx, key: *key, commitment: *com, moves: *m, before: v[4], vk: v[1], nonce: v[2][1], slot }
 }
 
 /// A batch being made: the run's advice, item by item, and the ledger it leaves.
@@ -428,7 +460,7 @@ pub struct Batch {
     far: Vec<Root>,
     /// Words of the tape that hold an index into `far`.
     refs: Vec<usize>,
-    claims: Vec<Vec<Root>>,
+    claims: Vec<Claim>,
     deposits: Vec<(Root, u64)>,
     exits: Vec<(Root, u64)>,
     acts: u64,
@@ -458,6 +490,11 @@ impl Batch {
         &self.ledger
     }
 
+    /// The claims so far, in order: what [`claims::discharge`] will ask a proof of each of.
+    pub fn claims(&self) -> &[Claim] {
+        &self.claims
+    }
+
     fn tag(&mut self, t: u64) {
         self.tape.extend([t, 0, 0, 0]);
     }
@@ -474,7 +511,7 @@ impl Batch {
     pub fn leg_digest(&self, tx: &Root, key: &Root, com: &Root, m: &Moves) -> Option<Root> {
         let v = self.ledger.get(key)?;
         v.as_vk()?;
-        Some(chain(&leg_blocks(tx, &self.inst, self.ledger.slot, key, &record(key, v)?, com, m)))
+        leg_claim(tx, self.ledger.slot, key, &record(key, v)?, com, m).digest(&self.inst)
     }
 
     pub fn tick(&mut self) {
@@ -483,22 +520,90 @@ impl Batch {
         self.acts += 1;
     }
 
-    /// Take in a deposit made above, to an account of a key.
+    /// Take in the next deposit made above, wherever it goes: to the account of a key, to a Solana account or a mint, to a new
+    /// account where the address has none, or, where another address has its place, back to it as an exit.
     pub fn deposit(&mut self, to: Root, lamports: u64) -> Result<(), StepError> {
-        let old = self.ledger.get(&to).ok_or(StepError::NoAccount)?;
-        let mut v = old.as_vk().ok_or(StepError::Shape("a deposit goes to a key's account"))?.clone();
-        let rec = record(&to, old).ok_or(StepError::Shape("an account"))?;
-        super::bump(&mut v.port, NATIVE, lamports as i128);
-        let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(StepError::Shape("an amount"))?;
-        let (sibs, _) = self.ledger.put(to, Account::Vk(v))?;
-        self.tag(5);
-        self.tape.extend(rec.concat());
-        self.tape.push(lamports);
-        self.far(sibs);
-        self.tape.extend([0, 0]);
-        self.ledger.vault = vault;
+        let amount = StepError::Shape("an amount");
+        if lamports >= LIMIT {
+            return Err(amount);
+        }
+        let taken = |a: &Self| a.ledger.acc.node(0, place(&to)) != ZERO;
+        match self.ledger.get(&to).cloned() {
+            None if taken(self) => {
+                let (k, a) = self.ledger.accounts.iter().find(|e| place(e.0) == place(&to)).expect("the account at a taken place");
+                let rec = record(k, a).ok_or(StepError::Shape("an account"))?;
+                let sibs = self.ledger.acc.siblings(place(&to));
+                self.tag(13);
+                self.tape.extend(to);
+                self.tape.extend(rec.concat());
+                self.tape.push(lamports);
+                self.far(sibs);
+                self.tape.extend([0, 0]);
+                self.exits.push((to, lamports));
+            }
+            old => {
+                let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
+                let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
+                let mut new = old.clone().unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
+                match &mut new {
+                    Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l += lamports,
+                    Account::Vk(v) => super::bump(&mut v.port, NATIVE, lamports as i128),
+                }
+                let (sibs, _) = self.ledger.put(to, new.clone())?;
+                if new.as_vk().is_some() {
+                    self.tag(5);
+                    self.tape.extend(was.expect("a key's account is there").concat());
+                    self.tape.push(lamports);
+                    self.far(sibs);
+                    self.tape.extend([0, 0]);
+                } else {
+                    self.tag(12);
+                    let r = was.unwrap_or([ZERO; 6]);
+                    self.tape.extend([to, r[1], r[2]].concat());
+                    self.tape.push(lamports);
+                    self.far(sibs);
+                    self.tape.extend([was.is_some() as u64, 0]);
+                }
+                self.ledger.vault = vault;
+            }
+        }
         self.ledger.inbox += 1;
         self.deposits.push((to, lamports));
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Register a verifier key, or a mint by its [`mint_entry`]. Anyone may.
+    pub fn register(&mut self, entry: Root) -> Result<(), StepError> {
+        if entry[0] == NATIVE {
+            return Err(StepError::Shape("an entry of lamports"));
+        }
+        let sibs = Ledger::mark(&mut self.ledger.registry, entry)?;
+        self.tag(15);
+        self.tape.extend(entry);
+        self.far(sibs);
+        self.tape.extend([0; 3]);
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Make an empty account at `key`, which has none, under the registered key `vk`. That `vk` refines `floor` is a claim.
+    pub fn create(&mut self, key: Root, vk: Root, floor: Option<Root>, commitment: Root) -> Result<(), StepError> {
+        if self.ledger.acc.node(0, place(&key)) != ZERO {
+            return Err(StepError::Place);
+        }
+        if vk[0] == NATIVE || self.ledger.registry.node(0, place(&vk)) != vk {
+            return Err(StepError::Shape("a key that is not registered"));
+        }
+        let known = self.ledger.registry.siblings(place(&vk));
+        let v = VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port: Vec::new(), nonce: 0 };
+        let (sibs, _) = self.ledger.put(key, Account::Vk(v))?;
+        self.tag(14);
+        self.tape.extend([key, vk, floor.unwrap_or(ZERO), commitment].concat());
+        self.far(sibs);
+        self.far(known);
+        self.tape.extend([floor.is_some() as u64, 0]);
+        self.claims.extend(floor.map(|floor| Claim::Floor { floor, vk }));
         self.acts += 1;
         Ok(())
     }
@@ -526,8 +631,8 @@ impl Batch {
         self.far(known);
         self.far(done);
         self.tape.push(0);
-        self.claims.push(vec![rec[1], u, [4, 0, 0, 0]]);
-        self.claims.extend(floor.map(|f| vec![f, next, [5, 0, 0, 0]]));
+        self.claims.push(Claim::Consent { vk: rec[1], key, next, nonce });
+        self.claims.extend(floor.map(|floor| Claim::Floor { floor, vk: next }));
         self.acts += 1;
         Ok(())
     }
@@ -539,32 +644,34 @@ impl Batch {
         self.tag(6);
         self.tape.extend(tx);
         self.tape.extend(t.salt);
-        let mut ev = h(ZERO, tx);
-        let mut evidence = vec![tx];
-        let mut item = |tag: Root, x: Root| {
-            evidence.extend([tag, x]);
-            ev = h(h(ev, tag), x);
-        };
+        self.tape.extend(owed(&t.exits));
+        let mut items = Vec::new();
         for (k, a) in &t.writes {
             let was = self.ledger.get(k).map(|a| record(k, a).ok_or(StepError::Shape("an account"))).transpose()?;
             let new = record(k, a).ok_or(StepError::Shape("an account"))?;
-            let (sibs, old) = self.ledger.put(*k, a.clone())?;
+            let old = self.ledger.get(k).cloned();
+            let (sibs, _) = self.ledger.put(*k, a.clone())?;
             self.tag(7);
             self.tape.extend(k);
             let w = was.unwrap_or([ZERO; 6]);
             [w[1], w[2], new[1], new[2]].iter().for_each(|b| self.tape.extend(b));
             self.far(sibs);
-            self.tape.extend([was.is_some() as u64, 0, 0]);
-            item([6, 0, 0, 0], chain(&[old, chain(&new)]));
+            self.tape.push(was.is_some() as u64);
+            // A mint shows its registration.
             if new[2][0] == 3 {
-                self.claims.push(vec![*k, [2, new[2][2], 0, 0]]);
+                let known = self.ledger.registry.siblings(place(&mint_entry(k)));
+                self.far(known);
+            } else {
+                self.tape.push(0);
             }
+            self.tape.push(0);
+            items.push(EvItem::Write { key: *k, old, new: a.clone() });
         }
         for g in &t.legs {
             let old = self.ledger.get(&g.key).ok_or(StepError::NoAccount)?;
             let mut v = old.as_vk().ok_or(StepError::NoAccount)?.clone();
             let rec = record(&g.key, old).ok_or(StepError::Shape("an account"))?;
-            let blocks = leg_blocks(&tx, &self.inst, self.ledger.slot, &g.key, &rec, &g.commitment, &g.moves);
+            let claim = leg_claim(&tx, self.ledger.slot, &g.key, &rec, &g.commitment, &g.moves);
             super::bump(&mut v.port, NATIVE, g.moves.lamports as i128);
             if g.moves.asset != NATIVE {
                 super::bump(&mut v.port, g.moves.asset, g.moves.amount as i128);
@@ -588,18 +695,19 @@ impl Batch {
                     self.tape.push(0);
                     self.far(sibs);
                     self.tape.extend([0; 3]);
-                    self.claims.push(blocks.to_vec());
+                    self.claims.push(claim);
                 }
             }
-            item([7, 0, 0, 0], chain(&blocks[..4]));
+            items.push(EvItem::Call { key: g.key, commitment: g.commitment, moves: g.moves });
         }
-        for (to, n) in &t.exits {
+        for (i, (to, n)) in t.exits.iter().enumerate() {
             self.tag(9);
             self.tape.extend(to);
+            self.tape.extend(owed(&t.exits[i + 1..]));
             self.tape.extend([*n, 0, 0, 0]);
             self.ledger.vault = self.ledger.vault.checked_sub(*n).ok_or(StepError::Refused)?;
             self.exits.push((*to, *n));
-            item([8, *n, 0, 0], ZERO);
+            items.push(EvItem::Exit { to: *to, lamports: *n });
         }
         let done = Ledger::mark(&mut self.ledger.done, tx)?;
         self.tag(10);
@@ -608,8 +716,7 @@ impl Batch {
         self.tape.extend([0, 0]);
         self.ledger.fees = self.ledger.fees.checked_add(t.fee).ok_or(StepError::Shape("an amount"))?;
         if !t.writes.is_empty() {
-            evidence.push([9, t.fee, self.ledger.slot, 0]);
-            self.claims.push(evidence);
+            self.claims.push(Claim::Evidence { tx, slot: self.ledger.slot, fee: t.fee, items });
         }
         self.acts += 1;
         Ok(())
@@ -636,8 +743,8 @@ impl Batch {
                     28
                 }
                 l1::BEGIN => {
-                    out.push(item(l1::BEGIN, &[&words[..8]]));
-                    8
+                    out.push(item(l1::BEGIN, &[&words[..12]]));
+                    12
                 }
                 l1::LEG if words[31] == 1 => {
                     out.push(item(l1::LEG, &[&words[..31], far(words[32], DEPTH)]));
@@ -648,7 +755,23 @@ impl Batch {
                     36
                 }
                 l1::EXIT => {
-                    out.push(item(l1::EXIT, &[&words[..5]]));
+                    out.push(item(l1::EXIT, &[&words[..9]]));
+                    12
+                }
+                l1::CREDIT => {
+                    out.push(item(l1::CREDIT, &[&words[..13], &words[14..15], far(words[13], DEPTH)]));
+                    16
+                }
+                l1::REFUND => {
+                    out.push(item(l1::REFUND, &[&words[..29], far(words[29], DEPTH)]));
+                    32
+                }
+                l1::CREATE if words[18] == 0 => {
+                    out.push(item(l1::CREATE, &[&words[..8], &words[12..16], far(words[16], DEPTH), far(words[17], DEPTH)]));
+                    20
+                }
+                l1::REGISTER => {
+                    out.push(item(l1::REGISTER, &[&words[..4], far(words[4], DEPTH)]));
                     8
                 }
                 l1::END => {
@@ -691,7 +814,7 @@ impl Batch {
         let s = &exec.statement;
         let proof = step_book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
         let b = BatchZk { post: s.settled_root, acts: self.acts, claims: self.claims, ret0: s.ret0, fuel_out: s.fuel_out, proof };
-        debug_assert_eq!(b.statement(&self.inst, &self.pre, &self.deposits, &self.exits), *s);
+        debug_assert_eq!(b.statement(&self.inst, &self.pre, &self.deposits, &self.exits).as_ref(), Some(s));
         Ok((b, self.ledger))
     }
 }
@@ -708,17 +831,18 @@ pub struct BatchZk {
     pub post: Root,
     /// How many actions it has.
     pub acts: u64,
-    /// The blocks of each statement it leaves to be checked (Lean `Meaning`).
-    pub claims: Vec<Vec<Root>>,
+    /// The statements it leaves to be checked, in order (Lean `Meaning`).
+    pub claims: Vec<Claim>,
     pub ret0: u64,
     pub fuel_out: u64,
     pub proof: SemVmZkProof,
 }
 
 impl BatchZk {
-    fn statement(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)]) -> SemVmStatement {
-        let claims = chain(&self.claims.iter().map(|c| chain(c)).collect::<Vec<_>>());
-        SemVmStatement {
+    /// What its proof is of; `None` when a claim is of an account the program does not keep.
+    fn statement(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)]) -> Option<SemVmStatement> {
+        let claims = chain(&self.claims.iter().map(|c| c.digest(inst)).collect::<Option<Vec<_>>>()?);
+        Some(SemVmStatement {
             entry_region: 0,
             arg0: 0,
             arg1: 0,
@@ -730,20 +854,21 @@ impl BatchZk {
             settled_root: self.post,
             args: inst.to_vec(),
             outs: [&[self.acts][..], &claims, &flows(1, deposits), &flows(2, exits)].concat(),
-        }
+        })
     }
 }
 
 /// Check that a batch of the instance `inst` takes the ledger under `pre` to one under `b.post`, taking in
-/// `deposits` and paying `exits`, in order. The caller has still to check [`BatchZk::claims`]; with none,
-/// nothing is left.
+/// `deposits` and paying `exits`, in order. The caller has still to check [`BatchZk::claims`] ([`claims::discharge`]); with
+/// none, nothing is left.
 pub fn verify_batch_zk(
     inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)], profile: BinZkProfile, b: &BatchZk,
 ) -> Result<(), SemVmError> {
     if deposits.iter().chain(exits).any(|x| x.1 >= LIMIT) {
         return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
     }
-    step_book().verify(&b.statement(inst, pre, deposits, exits), &b.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+    let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;
+    step_book().verify(&statement, &b.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
 }
 
 #[cfg(test)]

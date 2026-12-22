@@ -124,6 +124,30 @@ theorem writeAll_same : ∀ (ws : List (Key × Account)) {l m : Ledger}, SameLed
       · exact r.elim
       · exact ⟨r.1, congrArg (x' ++ ·) r.2⟩
 
+theorem has_of_mem {k : Key} {a : Account} : ∀ {l : Ledger}, (k, a) ∈ l → (get k l).isSome = true
+  | (j, b) :: l, m => by
+    unfold get
+    split
+    · rfl
+    · rename_i ne
+      rcases List.mem_cons.1 m with e | m
+      · exact absurd (congrArg Prod.fst e).symm ne
+      · exact has_of_mem m
+
+/-- One deposit does the same on them. -/
+theorem credited_same {l m : Ledger} (h : SameLedger l m) (d : Deposit) : credited cfg l d = credited cfg m d := by
+  have sub : ∀ {l m : Ledger}, SameLedger l m → free cfg d.to m = true → free cfg d.to l = true := by
+    intro l m h f
+    refine List.all_eq_true.2 fun ⟨k, a⟩ he => ?_
+    have s := has_of_mem he
+    rw [h.get] at s
+    obtain ⟨b, gb⟩ := Option.isSome_iff_exists.1 s
+    exact List.all_eq_true.1 f (k, b) (mem_of_get_at gb)
+  have f : free cfg d.to l = free cfg d.to m :=
+    Bool.eq_iff_iff.2 ⟨sub ⟨fun k => (h.get k).symm, fun i => (h.place i).symm⟩, sub h⟩
+  unfold credited
+  rw [h.get, f]
+
 def SameO : Option Ledger → Option Ledger → Prop
   | some l, some m => SameLedger l m
   | none, none => True
@@ -206,14 +230,17 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
       · trivial
     · trivial
   | deposit =>
-    simp only [apply, h.inbox, h.accounts.get]
-    split
-    · trivial
+    simp only [apply, h.inbox, credited_same h.accounts]
     split
     · trivial
     split
     · trivial
     · exact ⟨h.accounts.put _ _, h.registry, h.done, by simp only [h.vault], h.fees, by simp only, h.bond, h.slot⟩
+  | refund d =>
+    simp only [apply, h.inbox, credited_same h.accounts]
+    split
+    · exact ⟨h.accounts, h.registry, h.done, h.vault, h.fees, by simp only, h.bond, h.slot⟩
+    · trivial
   | tick => exact ⟨h.accounts, h.registry, h.done, h.vault, h.fees, h.inbox, h.bond, by simp only [h.slot]⟩
 
 /-! ## One header is of states that hold the same -/

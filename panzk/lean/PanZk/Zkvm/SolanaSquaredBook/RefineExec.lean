@@ -13,9 +13,9 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {P : Type} {cfg : Config} {be : Backend P}
 
-theorem begin_refines {c : Cx} {s : L2State} (h : Rel H Q c s) {tx salt : Dg} (hn : ChainIn H Q Dg.zero [salt])
+theorem begin_refines {c : Cx} {s : L2State} (h : Rel H Q c s) {tx salt pay : Dg} (hn : ChainIn H Q Dg.zero [salt])
     (he : ChainIn H Q Dg.zero [tx]) :
-    Mid H Q cfg be { c with tx, nm := chain H [salt], ev := chain H [tx], fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 0#64 }
+    Mid H Q cfg be { c with tx, nm := chain H [salt], ev := chain H [tx], pay, fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 0#64 }
       s salt [] [] s.accounts s.accounts := by
   have ev : vaultW s.vault = c.vault := by rw [h.vault.1]; exact ofInt_toNat
   exact {
@@ -23,6 +23,7 @@ theorem begin_refines {c : Cx} {s : L2State} (h : Rel H Q c s) {tx salt : Dg} (h
     acc := h.acc
     ledger := h.good.ledger
     within := h.within.ledger
+    mints := h.within.mints
     wrote := .nil
     legs := rfl
     calls := rfl
@@ -101,10 +102,10 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
     (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x' m'))
     (put_ : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
     (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
-    (ha : ChainIn H Q Dg.zero (assetOfL k m'.c)) (hn : Q c.nm k)
+    (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
+    (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ ∃ r, Put H Q (slotOf (mintOf H k)) (mintOf H k) (mintOf H k) c.reg r)
     (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
-      chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]])
-    (held : ∀ y ∈ (if m'.a = 3#64 then [chain H (assetOfL k m'.c)] else []), Held H Q cfg be c.inst y) :
+      chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
     ∃ it l', it.exit? = none ∧ Mid H Q cfg be
       { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', wr := 1#64
                ev := chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
@@ -168,9 +169,25 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
       rcases ok.2.2 with q | q
       · exact absurd q.1 n₁
       · exact ⟨q.1.resolve_left n₂, q.2⟩
-    have as := asset_held (held_list nb ha (held _ (by simp [t3.1])))
+    have as : cfg.assetOf (wide k) = m'.c := (bc.asset k).trans (minted t3.1).1.symm
     simp only [writable, as, bc.bridged, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, Bool.not_eq_true', beq_eq_false_iff_ne, bne_iff_ne]
     exact ⟨t3.2, t3.2⟩
+  have mi : MintsIn H Q s.registry (put (wide k) (solAcc x' m') l₁) := h.mints.put fun n b q d e => by
+    have t3 : m'.a = 3#64 ∧ m'.c = b := by
+      unfold solAcc at e
+      split at e
+      · cases e
+      split at e
+      · cases e
+      rename_i n₁ n₂
+      refine ⟨?_, by cases e; rfl⟩
+      rcases ok.2.2 with q | q
+      · exact absurd q.1 n₁
+      · exact q.1.resolve_left n₂
+    obtain ⟨as, r, known⟩ := minted t3.1
+    rw [nar_wide]
+    exact ⟨t3.2.symm.trans as, set_mem nb (fun y m => (h.base.good.registry.all y m).1) h.base.within.registry h.base.reg
+      (chain_ne_zero nb ha (by simp [assetOfL])) known, ha⟩
   let it : EvItem := .write k (get (wide k) l₁) (solAcc x' m')
   have hb : it.blocks H c.tx = [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] := by
     show [_, chain H [leafOf H k (get (wide k) l₁), chain H (enc (wide k) (solAcc x' m'))]] = _
@@ -190,6 +207,7 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
     acc := ea
     ledger := gl
     within := li
+    mints := mi
     wrote := by rw [fm]; exact .snoc h.wrote k _ hvk wr
     legs := rfl
     calls := by rw [fc]; exact h.calls
@@ -217,7 +235,7 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
     (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) (hn : Q c.nm k)
     (he : ChainIn H Q c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)])
     (sig : signed = true → ∃ ps path, SigOk H Q vk m.b.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) ps path)
-    (held : ∀ y ∈ (if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)]), Held H Q cfg be c.inst y) :
+    (held : ∀ y ∈ (if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)]), Held H Q be c.inst y) :
     ∃ it g l', it.exit? = none ∧ Mid H Q cfg be
       { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
@@ -269,6 +287,7 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
     acc := ha
     ledger := gl
     within := li
+    mints := h.mints.put fun _ _ _ _ e => by cases e
     wrote := by rw [fm]; exact h.wrote
     legs := legAll_snoc _ h.legs hleg
     calls := by rw [fc, h.calls, List.map_append]; rfl
@@ -290,27 +309,27 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
   omega
 
 theorem exit_refines {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : List (Leg P)}
-    {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) {n : Word} (amount : n.toNat < lim) (small : Small (c.fn + n))
-    (held : (c.vault - n).toNat < lim) (he : ChainIn H Q c.ev [⟨8#64, n, 0#64, 0#64⟩, Dg.zero]) :
-    Mid H Q cfg be { c with vault := c.vault - n, fn := c.fn + n, ev := chainFrom H c.ev [⟨8#64, n, 0#64, 0#64⟩, Dg.zero] }
-      s salt (items ++ [.exit n]) gs l₁ l := by
-  have fm : (items ++ [EvItem.exit n]).filterMap EvItem.write? = items.filterMap EvItem.write? := by
+    {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) {n : Word} {to rest : Dg} (amount : n.toNat < lim) (small : Small (c.fn + n))
+    (held : (c.vault - n).toNat < lim) (he : ChainIn H Q c.ev [⟨8#64, n, 0#64, 0#64⟩, to]) :
+    Mid H Q cfg be { c with vault := c.vault - n, fn := c.fn + n, pay := rest, ev := chainFrom H c.ev [⟨8#64, n, 0#64, 0#64⟩, to] }
+      s salt (items ++ [.exit to n]) gs l₁ l := by
+  have fm : (items ++ [EvItem.exit to n]).filterMap EvItem.write? = items.filterMap EvItem.write? := by
     rw [List.filterMap_append]; exact List.append_nil _
-  have fc : (items ++ [EvItem.exit n]).filterMap EvItem.call? = items.filterMap EvItem.call? := by
+  have fc : (items ++ [EvItem.exit to n]).filterMap EvItem.call? = items.filterMap EvItem.call? := by
     rw [List.filterMap_append]; exact List.append_nil _
-  have fe : (items ++ [EvItem.exit n]).filterMap EvItem.exit? = items.filterMap EvItem.exit? ++ [(native, n.toNat)] := by
+  have fe : (items ++ [EvItem.exit to n]).filterMap EvItem.exit? = items.filterMap EvItem.exit? ++ [(native, n.toNat)] := by
     rw [List.filterMap_append]; rfl
   have ev : ((c.vault - n).toNat : Int) = c.vault.toNat - n.toNat := by
     have := lt_lim h.vault.2; have := lt_lim amount; have := lt_lim held
     rw [BitVec.toNat_sub] at this ⊢; omega
   refine {
     base := ⟨h.base.good, h.base.within, h.base.acc, h.base.done, h.base.reg, h.base.vault, h.base.fees, h.base.inbox, h.base.slot, h.base.bond⟩
-    acc := h.acc, ledger := h.ledger, within := h.within, wrote := by rw [fm]; exact h.wrote, legs := h.legs
+    acc := h.acc, ledger := h.ledger, within := h.within, mints := h.mints, wrote := by rw [fm]; exact h.wrote, legs := h.legs
     calls := by rw [fc]; exact h.calls
     vault := ⟨?_, held⟩
     flow := ?_
     keys := by rw [fm]; exact h.keys
-    ev := ev_snoc (x := .exit n) h.ev trivial he
+    ev := ev_snoc (x := .exit to n) h.ev trivial he
     op := h.op, wr := by rw [fm]; exact h.wr }
   · rw [fe, amounts, List.map_append, neg, List.map_append]
     show List.foldl _ _ _ = _
@@ -332,7 +351,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     (some_ : c.op = 2#64 ∨ c.wr = 1#64)
     (native_ : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
     (put_ : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot))
-    (held : ∀ y ∈ (if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else []), Held H Q cfg be c.inst y) :
+    (held : ∀ y ∈ (if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else []), Held H Q be c.inst y) :
     ∃ e t, exitsOf e = items.filterMap EvItem.exit? ∧ apply cfg be s e = some t ∧
       Rel H Q { c with done := done', fees := c.fees + fee, op := 0#64 } t := by
   obtain ⟨ks, k₁, k₂, k₃⟩ := h.keys
@@ -425,7 +444,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     simp only [e, h.vault.1]
   · have b := h.base
     refine ⟨⟨h.ledger, fresh.2.1, b.good.registry, ⟨_, h.vault.2, rfl⟩, ?_, b.good.inbox, b.good.slot, b.good.bond⟩,
-      ⟨h.within, fresh.2.2.1, b.within.registry⟩, h.acc, fresh.2.2.2, b.reg, ⟨rfl, h.vault.2⟩, ?_, b.inbox, b.slot, b.bond⟩
+      ⟨h.within, fresh.2.2.1, b.within.registry, h.mints⟩, h.acc, fresh.2.2.2, b.reg, ⟨rfl, h.vault.2⟩, ?_, b.inbox, b.slot, b.bond⟩
     · show s.fees + fee.toNat < lim
       rw [b.fees, ← efees]; exact fees
     · show s.fees + fee.toNat = _

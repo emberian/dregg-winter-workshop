@@ -192,7 +192,7 @@ mod tests {
         let mut transact = |salt: u64, legs: &[(usize, i64)], exits: Vec<(Root, u64)>, fee| {
             let salt = [salt, n, 0, 0];
             let of = |i: usize| [A, B][i];
-            let tx = tx_of(&salt, legs.iter().map(|g| of(g.0)));
+            let tx = tx_of(&salt, &exits, legs.iter().map(|g| of(g.0)));
             let legs = legs
                 .iter()
                 .map(|&(i, d)| {

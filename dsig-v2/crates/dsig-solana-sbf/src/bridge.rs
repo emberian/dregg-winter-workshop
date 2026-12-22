@@ -151,7 +151,8 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Data: amount, the engine's account. Accounts: payer (signer), vault, record, system program.
+/// Data: amount, the engine's account. Accounts: payer (signer), vault, record, system program. A step ledger's
+/// addresses are 32 bytes: a deposit to a longer one could never be taken in, and the ones behind it would wait.
 #[inline(never)]
 fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, record, system] = a else { return Err(BAD) };
@@ -160,7 +161,7 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let v = vault_of(id, vault)?;
     let (amount, to): (u64, &Digest50) = (rd_u64(data, 0), data[8..].try_into().expect("50 bytes"));
-    if amount == 0 {
+    if amount == 0 || (v[V_EXECUTION..] != [0; 32] && to[32..] != [0; 18]) {
         return Err(BAD);
     }
     let index = rd_u64(&v, V_DEPOSITS);

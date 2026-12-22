@@ -332,6 +332,10 @@ pub struct Rules<'a> {
     pub deposits: &'a [Deposit],
     /// The digest of an account of the System program without data.
     pub empty: Digest,
+    /// The place of an address in the ledger's tree, for a tree with fewer places than addresses; `None`: each address has its
+    /// own. A deposit makes no account where another address has the place. Looked for among the accounts at hand, so a
+    /// ledger with places is given whole.
+    pub place: Option<&'a dyn Fn(&Key) -> u64>,
     /// The accounts of the ledger that the transaction with a digest names, programs aside, read off its
     /// message. `None` when the batch came without that message.
     pub names: &'a dyn Fn(&Digest) -> Option<Vec<Key>>,
@@ -423,6 +427,8 @@ pub enum Action<P> {
     Upgrade { key: Key, vk: Digest, auth: P, admission: Option<P> },
     /// The next deposit of the queue above.
     Deposit,
+    /// The next deposit of the queue above, which no account can take: it leaves again, to the address it was for.
+    Refund(Deposit),
     Tick,
 }
 
@@ -466,7 +472,7 @@ pub enum Refused {
     Handover,
     /// The key was not shown to refine the account's floor.
     Floor,
-    /// There is no next deposit, or its asset or account cannot take one.
+    /// There is no such deposit next, or no account can take it, or one can that is to be paid back.
     Deposit,
     /// An amount leaves 64 bits.
     Amount,
@@ -522,13 +528,20 @@ fn credit_to(a: Asset, n: u64, v: &Account) -> Option<Account> {
     Some(v)
 }
 
-/// The account a deposit goes to, after it. Lamports make an account where there is none, so the queue
-/// never waits for one: whoever deposits chooses the address (Lean `native_deposit_taken`).
-fn credited(cfg: &Rules<'_>, d: &Deposit, old: Option<&Account>) -> Option<Account> {
-    match old {
-        Some(v) => credit_to(d.asset, d.amount, v),
-        None => (d.asset == NATIVE).then_some(Account::Svm { lamports: d.amount, token: None, data: cfg.empty }),
+/// The account a deposit goes to, after it. Lamports make an account where there is none and the place is
+/// free. `None`: no account can take it, and [`Action::Refund`] is what the kernel accepts, so the queue
+/// waits for no deposit (Lean `deposit_never_waits`).
+fn credited(cfg: &Rules<'_>, l: &Ledger, d: &Deposit) -> Result<Option<Account>, Refused> {
+    if !(cfg.bridged)(d.asset) {
+        return Ok(None);
     }
+    Ok(match l.get(&d.to)? {
+        Some(v) => credit_to(d.asset, d.amount, v),
+        None => {
+            let free = cfg.place.is_none_or(|place| l.accounts.keys().all(|k| place(k) != place(&d.to)));
+            (d.asset == NATIVE && free).then_some(Account::Svm { lamports: d.amount, token: None, data: cfg.empty })
+        }
+    })
 }
 
 /// The set `t` with one more member. Members carry no value.
@@ -610,6 +623,10 @@ impl State {
         Ok(s)
     }
 
+    fn next_deposit<'a>(&self, cfg: &Rules<'a>) -> Option<&'a Deposit> {
+        cfg.deposits.get(self.inbox.checked_sub(cfg.first)? as usize)
+    }
+
     /// **The kernel** (Lean `apply`).
     pub fn apply<P>(&self, cfg: &Rules<'_>, be: &impl Backend<P>, act: &Action<P>) -> Result<State, Refused> {
         let admits = |floor: &Option<Digest>, vk: &Digest, p: &Option<P>| match floor {
@@ -648,10 +665,15 @@ impl State {
                 s.accounts.put(*key, Account::Vk(v))?;
                 insert(&mut s.done, &tx)?;
             }
+            Action::Refund(d) => {
+                if self.next_deposit(cfg) != Some(d) || credited(cfg, &self.accounts, d)?.is_some() {
+                    return Err(Refused::Deposit);
+                }
+                s.inbox += 1;
+            }
             Action::Deposit => {
-                let at = self.inbox.checked_sub(cfg.first).ok_or(Refused::Deposit)?;
-                let d = cfg.deposits.get(at as usize).filter(|d| (cfg.bridged)(d.asset)).ok_or(Refused::Deposit)?;
-                let v = credited(cfg, d, self.accounts.get(&d.to)?).ok_or(Refused::Deposit)?;
+                let d = self.next_deposit(cfg).ok_or(Refused::Deposit)?;
+                let v = credited(cfg, &self.accounts, d)?.ok_or(Refused::Deposit)?;
                 s.accounts.put(d.to, v)?;
                 bump(&mut s.vault, d.asset, d.amount as i128);
                 s.inbox += 1;
@@ -756,7 +778,7 @@ mod tests {
 
     fn with<R>(asset_of: Asset, f: impl FnOnce(&Rules<'_>) -> R) -> R {
         let deposits = [Deposit { asset: USD, amount: 500, to: d(CELL) }];
-        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), names: &names, handover_tx: &handover_tx })
+        f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx })
     }
 
     /// Lean `Example.cfg.names`.
@@ -899,7 +921,7 @@ mod tests {
     #[test]
     fn lamports_are_always_taken_in() {
         let deposits = [9, 8].map(|k| Deposit { asset: NATIVE, amount: 5, to: d(k) });
-        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), names: &names, handover_tx: &handover_tx };
+        let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx };
         let mut s = start();
         s.accounts.put(d(8), Account::Mint { lamports: 1, asset: USD, supply: 0, data: d(0) }).unwrap();
         let s = s.apply_all(&cfg, &Be, &[Action::Deposit, Action::Deposit]).unwrap();

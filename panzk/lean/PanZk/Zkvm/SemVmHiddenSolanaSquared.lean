@@ -84,7 +84,7 @@ def BatchExecution {P : Type} (H : Comp) (Q : Asked) (cfg : Config) (be : Backen
       s'.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧
       acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)
 
-theorem batch_execution {H : Comp} {Q : Asked} {P : Type} {cfg : Config} {be : Backend P}
+theorem batch_execution {H : Comp} {Q : Asked} {P : Type} [Nonempty P] {cfg : Config} {be : Backend P}
     {pre inst post : Dg} {n : Word} {ds es : List (Dg × Word)} (bc : BookCfg H Q cfg)
     (sigs : TakesSigs H Q be inst) (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     {x : Left} (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x)
@@ -139,7 +139,7 @@ the public batch runs from every covered pre-state, two of the table's
 inputs collide or one hashes to zero, or the entire chain accepts on at
 most (totalBound + 1) / |S| of the coins. The clear bounds of the row and
 wiring verifiers are inputs, as is the opening's binding to W. -/
-theorem solanaSquared_hiding_proof_settles {P : Type} {cfg : Config} {be : Backend P}
+theorem solanaSquared_hiding_proof_settles {P : Type} [Nonempty P] {cfg : Config} {be : Backend P}
     (S : List R) (hS : S.Nodup) (h2 : Char2 R) (G : Geom) (sh : Shape)
     (W : Nat → Nat) (hW : ∀ x, W x < 2 ^ 64)
     (hsh : ShapeOk G (readTrace G solanaSquaredStepBook sh W))

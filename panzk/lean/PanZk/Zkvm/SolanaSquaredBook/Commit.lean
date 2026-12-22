@@ -284,6 +284,28 @@ def accLeaf (H : Comp) (l : Ledger) (i : Nat) : Dg :=
   | some e => chain H (enc e.1 e.2)
   | none => Dg.zero
 
+/-- The entry a mint is registered by, and its blocks. The first word is the id of its asset, and the entry's place in the
+registry is the low bits of that word: while one mint is registered no other can be whose asset has its id. -/
+def assetOfL (key : Dg) : List Dg := [key, ⟨2#64, 0#64, 0#64, 0#64⟩]
+def mintOf (H : Comp) (key : Dg) : Dg := chain H (assetOfL key)
+
+/-- Every mint of the ledger `l` is registered in `reg`, and its asset is the one of its entry. -/
+def MintsIn (H : Comp) (Q : Asked) (reg : List Digest) (l : Ledger) : Prop :=
+  ∀ e ∈ l, ∀ n b m d, e.2 = .mint n b m d →
+    b = (mintOf H (nar e.1)).a ∧ wide (mintOf H (nar e.1)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar e.1))
+
+theorem MintsIn.put {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) {k : Key} {v : Account}
+    (hv : ∀ n b m d, v = .mint n b m d →
+      b = (mintOf H (nar k)).a ∧ wide (mintOf H (nar k)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar k))) :
+    MintsIn H Q reg (put k v l) := by
+  intro e he n b m d eq
+  rcases mem_put he with rfl | he
+  · exact hv n b m d eq
+  · exact h e he n b m d eq
+
+theorem MintsIn.cons {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) (x : Digest) : MintsIn H Q (x :: reg) l :=
+  fun e he n b m d eq => let ⟨a, r, q⟩ := h e he n b m d eq; ⟨a, List.mem_cons_of_mem _ r, q⟩
+
 /-- The leaf of a set of digests at place `i`. -/
 def setLeaf (l : List Digest) (i : Nat) : Dg :=
   match l.find? fun x => slot x == i with
@@ -456,11 +478,36 @@ structure LedgerIn (H : Comp) (Q : Asked) (l : Ledger) : Prop where
   tree : TreeIn H Q depth (accLeaf H l)
   records : ∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)
 
-/-- The blocks of the state's trees were asked. -/
+/-- The blocks of the state's trees were asked, and its mints are registered. -/
 structure StateIn (H : Comp) (Q : Asked) (s : L2State) : Prop where
   ledger : LedgerIn H Q s.accounts
   done : TreeIn H Q depth (setLeaf s.done)
   registry : TreeIn H Q depth (setLeaf s.registry)
+  mints : MintsIn H Q s.registry s.accounts
+
+/-- **One mint an asset**: two mints of a ledger whose asset has one id are one mint. Nothing is assumed of 64-bit ids: the
+registry has one place for both entries. -/
+theorem one_mint_an_asset (nb : ¬ Broken H Q) {s : L2State} (g : Good s) (w : StateIn H Q s) {k k' : Key} {n n' m m' : Nat} {b : Asset}
+    {d d' : Digest} (h : (k, .mint n b m d) ∈ s.accounts) (h' : (k', .mint n' b m' d') ∈ s.accounts) : k = k' := by
+  obtain ⟨e, r, q⟩ := w.mints _ h _ _ _ _ rfl
+  obtain ⟨e', r', q'⟩ := w.mints _ h' _ _ _ _ rfl
+  have place : slot (wide (mintOf H (nar k))) = slot (wide (mintOf H (nar k'))) := by
+    rw [slot_wide, slot_wide, slotOf, slotOf, ← e, ← e']
+  have same : ∀ {l : List Digest}, l.Pairwise (fun a b => slot a ≠ slot b) → ∀ {x y}, x ∈ l → y ∈ l → slot x = slot y → x = y := by
+    intro l
+    induction l with
+    | nil => intro _ x _ hx; cases hx
+    | cons z l ih =>
+      intro p x y hx hy e
+      obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
+      rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 hy with rfl | hy'
+      · rfl
+      · exact absurd e (p₁ _ hy')
+      · exact absurd e.symm (p₁ _ hx')
+      · exact ih p₂ hx' hy' e
+  have t := wide_inj (same g.registry.slots r r' place)
+  have k0 := (List.cons.inj (chain_eq nb q q' t)).1
+  exact (g.ledger.keys _ h).trans ((congrArg wide k0).trans (g.ledger.keys _ h').symm)
 
 /-- The blocks from the trees' roots up to the state's root were asked. -/
 def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
@@ -469,5 +516,6 @@ def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩]
 
 #assert_std_axioms chain_inj path_opens nar_wide get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
+  one_mint_an_asset
 
 end PanZk.Zkvm.SolanaSquared.Book

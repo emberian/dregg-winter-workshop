@@ -7,18 +7,29 @@ const INST: Root = [11, 22, 33, 44];
 const A: Root = [1, 0, 0, 0];
 const B: Root = [2, 0, 0, 0];
 
-/// A deposit, then `n` times a transfer of two legs and an exit.
+/// A deposit, with `every` one of each other item without a signature, then `n` times a transfer of two legs and an exit.
 fn batch(n: u64) -> Batch {
+    batch_of(n, false)
+}
+
+fn batch_of(n: u64, every: bool) -> Batch {
     let keys = [1, 2].map(|n| Keys::new([n; 32]));
     let accounts = vec![(A, account(&keys[0].vk(), &ZERO)), (B, account(&keys[1].vk(), &ZERO))];
     let from = Ledger::genesis(accounts, &[]).unwrap();
     let mut b = Batch::new(INST, &from);
     b.deposit(A, 100_000).unwrap();
+    if every {
+        // To a free address, and to one whose place `A` has; a key, and an account under it.
+        b.deposit([77, 0, 0, 0], 1).unwrap();
+        b.deposit([1, 9, 9, 9], 2).unwrap();
+        b.register([5, 5, 5, 5]).unwrap();
+        b.create([78, 0, 0, 0], [5; 4], None, ZERO).unwrap();
+    }
     for i in 0..n {
         for (salt, legs, exits, fee) in [(2 * i, &[(0, -305), (1, 300)][..], vec![], 5), (2 * i + 1, &[(1, -250)][..], vec![([900, 0, 0, 0], 250)], 0)] {
             let salt = [salt, 7, 0, 0];
             let of = |i: usize| [A, B][i];
-            let tx = tx_of(&salt, legs.iter().map(|g| of(g.0)));
+            let tx = tx_of(&salt, &exits, legs.iter().map(|g| of(g.0)));
             let legs = legs
                 .iter()
                 .map(|&(j, d)| {
@@ -107,13 +118,16 @@ fn a_batch_is_checked_a_piece_at_a_time() {
         let (programs, counts) = (programs(name), room.counts().unwrap());
         let sizes: &[u64] = match name {
             "small" => &[0, 1],
-            "large" => &[1, 10],
+            "large" | "open" => &[1, 10],
             _ => &[42],
         };
         let mut key = None;
         for (i, n) in sizes.iter().enumerate() {
             let t = std::time::Instant::now();
-            let (p, _) = batch(*n).prove_l1(&counts, [i as u8; 32]).unwrap();
+            // In the room for every item, once with each and once with none of the others.
+            let b = batch_of(*n, name == "open" && i == 0);
+            let acts = b.acts;
+            let (p, _) = b.prove_l1(&counts, [i as u8; 32]).unwrap();
             let proved = t.elapsed();
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
@@ -122,10 +136,12 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
             let beside = check_in(&of_this, &words, 1_300_000, Some(450)).unwrap();
             assert!(beside.calls >= words.len().div_ceil(450) && beside.calls <= all.calls + words.len().div_ceil(450));
-            println!("{name}, {} actions: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", 1 + 2 * n, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
+            println!("{name}, {} actions: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
             println!("  {:?}", dsig_solana_wire::semvm::key::profile(&of_this).unwrap());
         }
     }
+    // A room for no deposit in the way has none.
+    assert!(batch_of(1, true).prove_l1(&ROOMS[1].1.counts().unwrap(), [0; 32]).is_err());
     assert!(batch(1).prove_l1(&Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
 }
 

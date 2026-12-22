@@ -7,6 +7,9 @@ import PanZk.Zkvm.SolanaSquaredBook.RegionsWrite
 import PanZk.Zkvm.SolanaSquaredBook.RegionsLeg
 import PanZk.Zkvm.SolanaSquaredBook.RegionsEnds
 import PanZk.Zkvm.SolanaSquaredBook.RegionsSig
+import PanZk.Zkvm.SolanaSquaredBook.RegionsDeposit
+import PanZk.Zkvm.SolanaSquaredBook.RegionsCreate
+import PanZk.Zkvm.SolanaSquaredBook.RegionsRegister
 import PanZk.Zkvm.SemBookLookFree
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.FractalSolanaSquared
@@ -19,8 +22,9 @@ import Dsig.Tooth
   `pre_root` commits to ones `settled_root` commits, whose claims, deposits and exits have the public digests.
 * `step_refines`: from any state of the book under `pre_root`, a `BookStep` whose claims hold is `applyAll` of some actions,
   as many as the first public output says, to a state under the last root; or the blocks hashed are `Broken`.
-* `settles`: the same for a run with no claims, as a verifier meets it: it holds the deposits it made and the exits it
-  pays, and compares three digests. It looks at no action and at no other proof.
+* `settles_with_claims`: the same as a receiver meets it. It holds the deposits it made, the exits it pays and a bundle of
+  discharges, one a claim; it checks each and compares three digests. `settles`: a run with no claims, where it looks at no
+  action and at no other proof.
 * `book_claim_unrefuted`, `fractal_book_settlement`: a recursion over runs of the book. The first says that a tree over runs
   of one action each is an honest claim that no opened state refutes (`proven_claim_unrefuted` for this book, with the
   court of `Court.lean`); the second says the tree of `fractal_settlement_sound` over runs of any length is one run of the
@@ -47,8 +51,8 @@ theorem Mid.busy {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : 
     (h : Mid H Q cfg be c s salt items gs l₁ l) : c.op ≠ 0#64 := by
   rcases h.op with ⟨e, _⟩ | ⟨e, _⟩ <;> (rw [e]; decide)
 
-theorem run_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) {k : Nat} {c : Cx} {x : Left} {r : Dg}
-    (run : Run H Q k c x r) : c.inst = inst → (∀ y ∈ x.claims, Held H Q cfg be inst y) →
+theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) {k : Nat} {c : Cx} {x : Left} {r : Dg}
+    (run : Run H Q k c x r) : c.inst = inst → (∀ y ∈ x.claims, Held H Q be inst y) →
       (∀ s, c.op = 0#64 → Rel H Q c s → NextDeposits cfg s.inbox x.deposits → Reaches H Q cfg be s [] x r) ∧
       ∀ s salt items gs l₁ l, Mid H Q cfg be c s salt items gs l₁ l → NextDeposits cfg s.inbox x.deposits →
         Reaches H Q cfg be s (items.filterMap EvItem.exit?) x r := by
@@ -65,8 +69,8 @@ theorem run_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sig
   | @more k k' c c' x y r step rest ih =>
     intro hi held
     subst hi
-    have hx : ∀ z ∈ x.claims, Held H Q cfg be c.inst z := fun z m => held z (List.mem_append_left _ m)
-    have hy : ∀ z ∈ y.claims, Held H Q cfg be c.inst z := fun z m => held z (List.mem_append_right _ m)
+    have hx : ∀ z ∈ x.claims, Held H Q be c.inst z := fun z m => held z (List.mem_append_left _ m)
+    have hy : ∀ z ∈ y.claims, Held H Q be c.inst z := fun z m => held z (List.mem_append_right _ m)
     cases step with
     | tick _ idle room =>
       obtain ⟨go, _⟩ := ih rfl hy
@@ -79,14 +83,14 @@ theorem run_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sig
       obtain ⟨first, nd⟩ := NextDeposits.tail nd
       obtain ⟨t, ap, h'⟩ := deposit_refines (be := be) nb bc h room tag amount paid held_ old new put first
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
-    | begin _ tx salt idle hn he =>
+    | begin _ tx s₀ pay idle hs hn he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
-      exact .skip (go s salt [] [] _ _ (begin_refines h hn he) nd) rfl rfl
-    | write _ k x m x' m' acc' there fn' fa₁ fv₁ fa' fv' first kind gone ok lamports out in_ old new put hw ha hn he =>
+      exact .skip (go s (H s₀ pay) [] [] _ _ (begin_refines h hn he) nd) rfl rfl
+    | write _ k x m x' m' acc' there fn' fa₁ fv₁ fa' fv' first kind gone ok lamports out in_ old new put hw ha hn minted he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => by rw [idle] at first; exact absurd first (by decide), fun s salt items gs l₁ l h nd => ?_⟩
-      obtain ⟨it, l', e, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn he hx
+      obtain ⟨it, l', e, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn minted he
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
     | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened tag room moved lamports flow old new put hl hn he sig =>
@@ -96,12 +100,12 @@ theorem run_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sig
         hx
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
-    | exit _ to n opened amount small held_ he =>
+    | exit _ to rest n opened amount small held_ hp owes he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
       refine .skip (go s salt _ _ _ _ (exit_refines h amount small held_ he) nd) rfl ?_
       rw [List.filterMap_append]; rfl
-    | finish _ fee done' opened some_ amount native other fees named put he =>
+    | finish _ fee done' opened some_ amount native other fees named paid put he =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
       obtain ⟨e, t, ex, ap, h'⟩ := finish_refines nb bc h amount some_ native other fees named put he hx
@@ -112,6 +116,28 @@ theorem run_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sig
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨a, t, ex, ap, h'⟩ := upgrade_refines nb bc h tag room some_ known old new put hu hc hf putDone hx
       exact .after ap (by rw [ex]; rfl) rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
+    | credit _ k x m acc' there n idle room amount kind fresh total held_ old new put =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨first, nd⟩ := NextDeposits.tail nd
+      obtain ⟨t, ap, h'⟩ := credit_refines (be := be) nb bc h room amount kind fresh total held_ old new put first
+      exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+    | refund _ k j x m fl cm pt r' n idle room amount other leaf taken =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨first, nd⟩ := NextDeposits.tail nd
+      obtain ⟨t, ap, h'⟩ := refund_refines (be := be) nb bc h room other leaf taken first
+      exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+    | create _ k vk fl cm acc' r' floored idle some_ plain known new put hf =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨a, t, ex, ap, h'⟩ := create_refines (cfg := cfg) nb h some_ plain known new put hf hx
+      exact .after ap (by rw [ex]; rfl) rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
+    | register _ vk reg' idle some_ put =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨t, ap, h'⟩ := register_refines (be := be) (cfg := cfg) nb h some_ put
+      exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
 
 /-- What a proof of the book from the root `pre` to `post`, for the instance `inst`, leaves: `x`. -/
 def BookStep (H : Comp) (Q : Asked) (pre inst post : Dg) (x : Left) : Prop :=
@@ -139,8 +165,8 @@ where
   lt_lim' {n : Nat} (h : n < lim) : n < 2 ^ 64 := by rw [lim_eq] at h; omega
 
 /-- **A step of the book is a batch of the kernel.** -/
-theorem step_refines (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
-    (held : ∀ y ∈ x.claims, Held H Q cfg be inst y) {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre)
+theorem step_refines [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
+    (held : ∀ y ∈ x.claims, Held H Q be inst y) {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre)
     (nd : NextDeposits cfg s.inbox x.deposits) :
     Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
       rootOf H s' = post ∧ acts.length = x.acts ∧ acts.flatMap exitsOf = x.exits.map fun e => (native, e.2.toNat) := by
@@ -164,7 +190,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
   intro src m
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_region hs
   · exact climb_region hs
   · exact sig_region hs
@@ -177,6 +203,10 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
   · exact exit_region hs
   · exact finish_region hs
   · exact upgrade_region hs
+  · exact credit_region hs
+  · exact refund_region hs
+  · exact create_region hs
+  · exact register_region
 
 /-- The blocks a run's return names, as the public outputs. -/
 theorem entry_step {mem : Heap} {pre inst : Dg} {ret : Word} (h : Entry H Q mem pre inst ret) :
@@ -259,25 +289,133 @@ theorem inBlocks_inj {l m : List (Dg × Word)} (h : inBlocks l = inBlocks m) : l
 theorem outBlocks_inj {l m : List (Dg × Word)} (h : outBlocks l = outBlocks m) : l = m :=
   pairs_inj (f := fun n => ⟨2#64, n, 0#64, 0#64⟩) (fun a b e => by simpa using e) h
 
-/-- **What a verifier that looks at no action gets.** It holds the state's root, the deposits `ds` it made and the exits `es`
-it is asked to pay, and accepted a proof whose outputs are a zero claims digest and the digests of `ds` and `es`. Then some `n`
-actions of the kernel take the state under `pre` to one under `post`, taking in `ds` and paying `es` in lamports. The cost of
-the check does not depend on `n`. -/
-theorem settles (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
+/-! ### The claims, discharged
+
+A `Discharge` is the statement of one claim, whole, with what shows it to the kernel's verifiers: the proof of a leg under
+its account's key, of whatever kind; the present key's consent to an upgrade; that a key refines a floor; or the evidence of
+the Solana accounts a transaction wrote. Its receiver recomputes the claim's digest from the statement and checks the proof. -/
+
+inductive Discharge (P : Type) where
+  | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) (p : P)
+  | consent (vk key next : Dg) (n : Word) (p : P)
+  | floor (f vk : Dg) (p : P)
+  | evidence (tx : Dg) (slot fee : Word) (items : List EvItem) (e : Evidence P)
+
+def Discharge.blocks (H : Comp) (inst : Dg) : Discharge P → List Dg
+  | .leg tx key com d0 a d1 before vk nonce slot _ => legOf tx key com d0 a d1 before vk inst nonce slot
+  | .consent vk key next n _ => consentOf vk (chain H (handoverOf key next n))
+  | .floor f vk _ => floorOf f vk
+  | .evidence tx slot fee items _ => evBlocks H tx slot fee items
+
+/-- The claim it discharges. -/
+def Discharge.claim (H : Comp) (inst : Dg) (d : Discharge P) : Dg := chain H (d.blocks H inst)
+
+/-- A Solana account or a mint the book keeps. -/
+def goodSol : Account → Bool
+  | .svm l none x => decide (l < lim) && decide (x = wide (nar x))
+  | .svm l (some (a, n)) x => decide (l < lim) && decide (a ≠ native) && decide (n < lim) && decide (x = wide (nar x))
+  | .mint l a n x => decide (l < lim) && decide (a ≠ native) && decide (n < lim) && decide (x = wide (nar x))
+  | .vk _ => false
+
+theorem goodSol_good {a : Account} (h : goodSol a = true) : GoodAcc a := by
+  cases a with
+  | svm l t x =>
+    cases t with
+    | none =>
+      simp only [goodSol, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact .svm _ _ h.1 h.2
+    | some t =>
+      obtain ⟨a, n⟩ := t
+      simp only [goodSol, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact .token _ _ _ _ h.1.1.1 h.1.1.2 h.1.2 h.2
+  | mint l a n x =>
+    simp only [goodSol, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact .mint _ _ _ _ h.1.1.1 h.1.1.2 h.1.2 h.2
+  | vk => cases h
+
+def EvItem.good : EvItem → Bool
+  | .write _ o n => goodSol n && (o.map goodSol).getD true
+  | _ => true
+
+/-- **What the receiver of a claim checks**, given the kernel's verifiers. -/
+def Discharge.ok (be : Backend P) : Discharge P → Bool
+  | .leg tx key com d0 a d1 before vk nonce slot p => be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p
+  | .consent vk key next n p => be.handover (wide vk) (wide (chain H (handoverOf key next n))) (wide key) n.toNat (wide next) p
+  | .floor f vk p => be.floor (wide f) (wide vk) p
+  | .evidence tx slot fee items e =>
+    decide ((items.filterMap EvItem.write?).map (·.1)).Nodup && items.all EvItem.good && evidenceOk be (stOf tx slot fee items) e
+
+/-- The blocks it hashed doing so. -/
+def EvItem.Hashed (H : Comp) (Q : Asked) (tx : Dg) : EvItem → Prop
+  | .write k old new => ChainIn H Q Dg.zero [leafOf H k old, leafOf H k (some new)] ∧ ChainIn H Q Dg.zero (enc (wide k) new) ∧
+      ∀ a, old = some a → ChainIn H Q Dg.zero (enc (wide k) a)
+  | .call key com d0 a d1 => ChainIn H Q Dg.zero (callOf tx key com d0 a d1)
+  | .exit _ _ => True
+
+structure Discharge.Hashed (H : Comp) (Q : Asked) (inst : Dg) (d : Discharge P) : Prop where
+  claim : ChainIn H Q Dg.zero (d.blocks H inst)
+  handover : ∀ vk key next n p, d = .consent vk key next n p → ChainIn H Q Dg.zero (handoverOf key next n)
+  items : ∀ tx slot fee items e, d = .evidence tx slot fee items e → ∀ x ∈ items, x.Hashed H Q tx
+
+theorem Discharge.held {inst : Dg} {d : Discharge P} (ok : d.ok (H := H) be = true) (hq : d.Hashed H Q inst) :
+    Held H Q be inst (d.claim H inst) := by
+  refine ⟨d.blocks H inst, ?_, hq.claim, rfl⟩
+  cases d with
+  | leg tx key com d0 a d1 before vk nonce slot p => exact .leg _ _ _ _ _ _ _ _ _ _ p ok
+  | consent vk key next n p => exact .consent _ _ _ _ p (hq.handover _ _ _ _ _ rfl) ok
+  | floor f vk p => exact .floor _ _ p ok
+  | evidence tx slot fee items e =>
+    simp only [Discharge.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
+    refine .evidence tx slot fee items e ok.1.1 (fun x m => ?_) ok.2
+    have g := List.all_eq_true.1 ok.1.2 x m
+    have q := hq.items _ _ _ _ _ rfl x m
+    cases x with
+    | write k old new =>
+      simp only [EvItem.good, Bool.and_eq_true] at g
+      refine ⟨q.1, goodSol_good g.1, q.2.1, fun a ea => ⟨?_, q.2.2 a ea⟩⟩
+      subst ea; exact goodSol_good g.2
+    | call => exact q
+    | exit => trivial
+
+/-- **What a receiver gets of a batch with claims.** It holds the state's root, the deposits `ds` it made, the exits `es` it is
+asked to pay and a bundle of discharges, each of which it checked. It compares three digests with the proof's outputs, one of
+them that of the bundle's claims in order. Then some `n` actions of the kernel, under the same verifiers, take the state under
+`pre` to one under `post`, taking in `ds` and paying `es` in lamports. No claim can be left out: the digests would differ. -/
+theorem settles_with_claims [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst)
+    (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x) {n : Word} {bundle : List (Discharge P)} {ds es : List (Dg × Word)}
+    (ok : bundle.all (Discharge.ok (H := H) be) = true) (hb : ∀ d ∈ bundle, d.Hashed H Q inst)
+    (hc : ChainIn H Q Dg.zero (bundle.map (Discharge.claim H inst)))
+    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (outs : (zeroAc.after H x).words = n :: ((chain H (bundle.map (Discharge.claim H inst))).words ++
+      ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits cfg s.inbox ds) :
+    Broken H Q ∨ (x.claims = bundle.map (Discharge.claim H inst) ∧
+      ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
+        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)) := by
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  obtain ⟨o₀, o₁, o₂, o₃⟩ := outs_eq outs
+  have c0 : x.claims = bundle.map (Discharge.claim H inst) := chain_eq nb hin.claims hc o₁
+  have d0 := inBlocks_inj (chain_eq nb hin.deposits hd o₂)
+  have e0 := outBlocks_inj (chain_eq nb hin.exits he o₃)
+  have held : ∀ y ∈ x.claims, Held H Q be inst y := by
+    intro y m
+    rw [c0] at m
+    obtain ⟨d, hd', rfl⟩ := List.mem_map.1 m
+    exact Discharge.held (List.all_eq_true.1 ok d hd') (hb d hd')
+  refine (step_refines bc sigs h held g w ri e (by rw [d0]; exact nd)).imp id ?_
+  rintro ⟨acts, s', run, g', w', r', e', len, ex⟩
+  exact ⟨c0, acts, s', run, g', w', r', e', by rw [len]; exact o₀, by rw [ex, e0]⟩
+
+/-- **What a verifier that looks at no action gets**: `settles_with_claims` of a proof whose claims digest is zero, with nothing to
+discharge. The cost of the check does not depend on `n`. -/
+theorem settles [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
     (hin : zeroAc.In H Q x) {n : Word} {ds es : List (Dg × Word)} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     (outs : (zeroAc.after H x).words = n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat) := by
-  by_cases nb : Broken H Q
-  · exact .inl nb
-  obtain ⟨o₀, o₁, o₂, o₃⟩ := outs_eq outs
-  have c0 : x.claims = [] := Classical.byContradiction fun ne => chain_ne_zero nb hin.claims ne o₁
-  have d0 := inBlocks_inj (chain_eq nb hin.deposits hd o₂)
-  have e0 := outBlocks_inj (chain_eq nb hin.exits he o₃)
-  refine (step_refines bc sigs h (by rw [c0]; intro y m; cases m) g w ri e (by rw [d0]; exact nd)).imp id ?_
-  rintro ⟨acts, s', run, g', w', r', e', len, ex⟩
-  exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact o₀, by rw [ex, e0]⟩
+      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat) :=
+  (settles_with_claims (bundle := []) bc sigs h hin rfl (fun _ m => by cases m) trivial hd he outs g w ri e nd).imp id (·.2)
 
 theorem applyAll_append {s m n : L2State} : ∀ {l l' : List (Action P)}, applyAll cfg be s l = some m → applyAll cfg be m l' = some n →
     applyAll cfg be s (l ++ l') = some n := by
@@ -304,7 +442,7 @@ structure Checked (H : Comp) (Q : Asked) (inst pre post : Dg) (n : Word) (ds es 
 /-- **What the receiver of a fold gets** (`SolanaSquaredFold.foldProg`): two such runs of one instance, the second from where the
 first ends, are one batch of the kernel from the first root to the last, whose exits are both batches'. `second`: the
 deposits said of the second batch are the next ones at the state between them. -/
-theorem settles_two (bc : BookCfg H Q cfg) {inst pre mid post : Dg} (sigs : TakesSigs H Q be inst) {n₁ n₂ : Word} {ds₁ ds₂ es₁ es₂ : List (Dg × Word)}
+theorem settles_two [Nonempty P] (bc : BookCfg H Q cfg) {inst pre mid post : Dg} (sigs : TakesSigs H Q be inst) {n₁ n₂ : Word} {ds₁ ds₂ es₁ es₂ : List (Dg × Word)}
     (one : Checked H Q inst pre mid n₁ ds₁ es₁) (two : Checked H Q inst mid post n₂ ds₂ es₂) {s : L2State} (g : Good s) (w : StateIn H Q s)
     (ri : RootIn H Q s) (e : rootOf H s = pre) (first : NextDeposits cfg s.inbox ds₁)
     (second : ∀ m, rootOf H m = mid → NextDeposits cfg m.inbox ds₂) :
@@ -323,6 +461,7 @@ theorem settles_two (bc : BookCfg H Q cfg) {inst pre mid post : Dg} (sigs : Take
 /-! ## Recursion -/
 
 section Recursion
+variable [Nonempty P]
 open PanZk.Zkvm.FixedPointSemVmVerifier
 open PanZk.Zkvm.FractalSolanaSquared (fractalTree fractal_settlement_sound fractalTree_verified)
 
@@ -338,7 +477,7 @@ structure HeaderIn (H : Comp) (Q : Asked) (h : Header) : Prop where
 /-- A leaf of the recursion: a proof of the book between the two headers, whose claims hold and whose deposits are L1's
 next. -/
 def BookLeaf (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst : Dg) (x : Header × Header) (y : Left) : Prop :=
-  HeaderIn H Q x.2 ∧ BookStep H Q (headerRoot H x.1) inst (headerRoot H x.2) y ∧ (∀ z ∈ y.claims, Held H Q cfg be inst z) ∧
+  HeaderIn H Q x.2 ∧ BookStep H Q (headerRoot H x.1) inst (headerRoot H x.2) y ∧ (∀ z ∈ y.claims, Held H Q be inst z) ∧
     ∀ s, header (commit H) s = x.1 → NextDeposits cfg s.inbox y.deposits
 
 theorem header_of_root (nb : ¬ Broken H Q) {s : L2State} (g : Good s) (ri : RootIn H Q s) {h : Header} (hh : HeaderIn H Q h)
@@ -487,11 +626,12 @@ open Classical in
 noncomputable def namesIn (H : Comp) (Q : Asked) (d : Digest) : Option (List Key) :=
   if h : ∃ l : Dg × List Dg, ChainIn H Q Dg.zero (l.1 :: l.2) ∧ d = wide (chain H (l.1 :: l.2)) then some (h.choose.2.map wide) else none
 
-noncomputable def bookCfg (H : Comp) (Q : Asked) (deposits : List Deposit) (assetOf : Key → Asset) (empty : Digest) : Config where
+noncomputable def bookCfg (H : Comp) (Q : Asked) (deposits : List Deposit) : Config where
   bridged a := a == native
-  assetOf := assetOf
+  assetOf k := (mintOf H (nar k)).a
   deposits := deposits
-  empty := empty
+  empty := wide emptyData
+  place := slot
   names := namesIn H Q
   handoverTx k n vk := wide (chain H (handoverOf (nar k) (nar vk) (w64 n)))
 
@@ -502,8 +642,8 @@ theorem namesIn_eq (nb : ¬ Broken H Q) {salt : Dg} {ks : List Dg} (hq : ChainIn
   unfold namesIn
   rw [dif_pos h, ← (List.cons.inj e).2]
 
-theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) (f : Key → Asset) (x : Digest) : BookCfg H Q (bookCfg H Q ds f x) := by
-  refine ⟨fun _ => rfl, fun k vk n => ?_, fun salt ks hq => namesIn_eq nb hq⟩
+theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) : BookCfg H Q (bookCfg H Q ds) := by
+  refine ⟨fun _ => rfl, fun k => by simp only [bookCfg, nar_wide], rfl, fun _ => rfl, fun k vk n => ?_, fun salt ks hq => namesIn_eq nb hq⟩
   show wide (chain H (handoverOf (nar (wide k)) (nar (wide vk)) (w64 n.toNat))) = _
   rw [nar_wide, nar_wide, w64_of]
 
@@ -561,7 +701,7 @@ the flow as it was. -/
     ∃ to, x.exits = [(to, 0#64)] ∧ c'.vault = 0#64 ∧ c'.fn = c.fn := by
   intro c c' x h0 step
   cases step with
-  | exit _ to n opened amount small held he =>
+  | exit _ to rest n opened amount small held hp owes he =>
     rw [h0] at held
     have a₁ := lt_lim amount; have a₂ := lt_lim held
     have : n = 0#64 := by
@@ -583,6 +723,44 @@ the flow as it was. -/
   · exact absurd h.1 (show ¬ (3#64 : Word) = 1#64 by decide)
   · exact h.2 rfl
 
+/-- **An account that is there is not made again**: `create` refuses an address whose place is taken, by itself or another, and so
+leaves its balances alone. -/
+#tooth tooth_create_over_an_account : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 14 c x c' →
+    ∃ k R, R.head? = some k ∧ Put H Q (slotOf k) Dg.zero (chain H R) c.acc c'.acc ∧ (∀ e ∈ s.accounts, slot e.1 ≠ slotOf k) ∧
+      get (wide k) s.accounts = none := by
+  intro nb c c' x s h step
+  cases step with
+  | create _ k vk fl cm acc' r floored idle some_ plain known new put hf =>
+    obtain ⟨sibs, hl, p, p'⟩ := id put
+    have ht := h.within.ledger.tree
+    have hr := h.acc
+    rw [← hl] at ht hr
+    have away := absent_of_leaf nb h.within.ledger.records (path_opens nb ht p p' hr).2.1.symm
+    exact ⟨k, _, rfl, put, away, get_none away⟩
+
+/-- **A key or a mint is registered once, and none for lamports**: what `register` adds was not there, nor anything at its place,
+and its first word, which is a mint's asset, is not zero. -/
+#tooth tooth_register_twice : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 15 c x c' →
+    ∃ vk : Dg, Put H Q (slotOf vk) Dg.zero vk c.reg c'.reg ∧ vk.a ≠ native ∧ wide vk ∉ s.registry ∧ (∀ y ∈ s.registry, slot y ≠ slotOf vk) := by
+  intro nb c c' x s h step
+  cases step with
+  | register _ vk reg' idle some_ put =>
+    have fresh := set_put nb h.good.registry h.within.registry (fun e => some_ (by rw [e]; rfl)) h.reg put
+    refine ⟨vk, put, some_, fresh.1, fun y m e => ?_⟩
+    have := (List.pairwise_cons.1 fresh.2.1.slots).1 y m
+    rw [slot_wide] at this; exact this e.symm
+
+/-- **A mint nobody registered is not written**, nor one whose asset is another's. -/
+#tooth tooth_an_unregistered_mint : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 7 c x c' →
+    ∃ k old x' m', c'.nm = H c.nm k ∧ c'.ev = chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [old, chain H (solRec k x' m')]] ∧
+      (m'.a = 3#64 → m'.c = (mintOf H k).a ∧ wide (mintOf H k) ∈ s.registry) := by
+  intro nb c c' x s h step
+  cases step with
+  | write _ k x m x' m' acc' there fn' fa₁ fv₁ fa' fv' first kind gone ok lamports out in_ old new put hw ha hn minted he =>
+    refine ⟨k, _, x', m', rfl, rfl, fun t => ?_⟩
+    obtain ⟨a, r, known⟩ := minted t
+    exact ⟨a, set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg (chain_ne_zero nb ha (by simp [assetOfL])) known⟩
+
 /-- The rules are met: a run of two items from a state between actions, on any counters with room. -/
 theorem a_run (c : Cx) (idle : c.op = 0#64) (room : c.slot + 1#64 ≠ 0#64) :
     Run H (fun _ _ => True) 4 c { acts := 1 } (chain H (topBlocks H { c with slot := c.slot + 1#64 })) :=
@@ -597,9 +775,9 @@ def stepStateBook : ByteArray := encodeStateBook solanaSquaredStepBook stepAbi
 def stepBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List stepStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles settles_two
+#assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles_with_claims settles settles_two
   chain_runs chain_claim book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
-  tooth_mint_of_the_bridged_asset a_run
+  tooth_mint_of_the_bridged_asset tooth_create_over_an_account tooth_register_twice tooth_an_unregistered_mint a_run
   bookCfg_ok sigBackend_ok
 
 end PanZk.Zkvm.SolanaSquared.Book

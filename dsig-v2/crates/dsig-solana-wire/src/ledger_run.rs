@@ -7,8 +7,11 @@
 //! transaction is done twice, and a leg is signed by the account's own one-time key (`SigOk`). A proof of
 //! the book and a run here from one root over one tape end in one root.
 //!
-//! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, and a leg
-//! without a signature. A finished run therefore needs nobody's word, a quorum's included.
+//! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
+//! ([`CREDIT`]), or, where another address has its place, back to its own address as an exit ([`REFUND`]).
+//!
+//! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, an account
+//! with a floor, and a leg without a signature. A finished run therefore needs nobody's word, a quorum's included.
 //!
 //! A run is the bytes of an account ([`RUN_LEN`]) that takes as many transactions as its items need. It
 //! holds the ledger's counters, the transaction under way, the signature being read, and what L1 compares
@@ -37,10 +40,26 @@ pub const BEGIN: u8 = 6;
 pub const LEG: u8 = 8;
 pub const EXIT: u8 = 9;
 pub const END: u8 = 10;
+pub const CREDIT: u8 = 12;
+pub const REFUND: u8 = 13;
+pub const CREATE: u8 = 14;
+pub const REGISTER: u8 = 15;
 /// Pairs of the signature under way: how many, then `(preimage, other hash)` each.
-pub const PAIRS: u8 = 12;
+pub const PAIRS: u8 = 32;
 /// The siblings of its one-time key.
-pub const KEY_PATH: u8 = 13;
+pub const KEY_PATH: u8 = 33;
+
+/// The digest of an account of the System program without data (Lean `emptyData`).
+pub const EMPTY_DATA: Dg = [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f];
+
+/// The exits a transaction owes, first to last (Lean `owed`).
+pub fn owed(exits: &[(Dg, u64)]) -> Dg {
+    exits.iter().rfold(ZERO, |rest, (to, n)| owe(to, *n, &rest))
+}
+
+fn owe(to: &Dg, n: u64, rest: &Dg) -> Dg {
+    compress(to, &compress(&[8, n, 0, 0], rest))
+}
 
 /// The compression function (Lean `Comp` of the book): one block of TurboSHAKE256 with domain `0x1F`.
 pub fn compress(a: &Dg, b: &Dg) -> Dg {
@@ -85,7 +104,7 @@ pub enum Refused {
     Opening,
     /// What the transaction moved does not come to nothing.
     Unbalanced,
-    /// The transaction is not of the accounts it touched.
+    /// The transaction is not of the accounts it touched, or not of the exits it paid.
     Names,
     /// Not the account's signature.
     Signature,
@@ -164,6 +183,8 @@ pub struct Counters {
     pub inst: Dg,
     tx: Dg,
     nm: Dg,
+    /// What the transaction still has to pay (Lean `Cx.pay`).
+    pay: Dg,
     /// The statement being signed, less the bits read; the one-time key so far; the account's key.
     sig_m: Dg,
     sig_acc: Dg,
@@ -281,6 +302,10 @@ impl Run {
         match tag {
             TICK => self.tick(),
             DEPOSIT => self.deposit(h, b),
+            CREDIT => self.credit(h, b),
+            REFUND => self.refund(h, b),
+            CREATE => self.create(b),
+            REGISTER => self.register(b),
             BEGIN => self.begin(b),
             LEG => self.leg(b),
             PAIRS => self.pairs(b),
@@ -319,21 +344,104 @@ impl Run {
         let new = port_add(&pt, n, 0, 0)?;
         let head = chain_from(ZERO, &[k, vk, m, fl, cm]);
         put(b, DEPTH, place(&k), compress(&head, &pt), compress(&head, &new), &mut self.c.acc)?;
+        self.hold(n)?;
+        self.queue(h, &k, n)
+    }
+
+    /// What every deposit does beside its account (Lean `queueM`).
+    fn queue(&mut self, h: &impl Keccak256Oracle, k: &Dg, n: u64) -> Result<(), Refused> {
         let c = &mut self.c;
-        self.inbox_chain = deposit_link(h, &self.inbox_chain, c.inbox, n, &wide(&k));
+        self.inbox_chain = deposit_link(h, &self.inbox_chain, c.inbox, n, &wide(k));
         c.inbox = c.inbox.checked_add(1).ok_or(Refused::Amount)?;
-        c.vault = c.vault.checked_add(n).filter(|v| *v < LIMIT).ok_or(Refused::Amount)?;
         c.acts += 1;
         Ok(())
     }
 
-    /// The transaction's digest and its salt.
+    fn hold(&mut self, n: u64) -> Result<(), Refused> {
+        self.c.vault = self.c.vault.checked_add(n).filter(|v| *v < LIMIT).ok_or(Refused::Amount)?;
+        Ok(())
+    }
+
+    /// The key, data and block of a Solana account; the amount; whether it is there; the siblings. Where nothing is, an
+    /// account of the System program without data is made.
+    #[inline(never)]
+    fn credit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let (k, mut x, mut m, n, there) = (b.dg()?, b.dg()?, b.dg()?, b.word()?, b.word()? & 1 == 1);
+        if !there {
+            (x, m) = (EMPTY_DATA, [1, 0, 0, 0]);
+        }
+        if !(1..=3).contains(&m[0]) {
+            return Err(Refused::Kind);
+        }
+        let total = m[1].wrapping_add(n);
+        if n >= LIMIT || total >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        let head = chain_from(ZERO, &[k, x]);
+        let old = if there { chain_from(head, &[m, ZERO, ZERO, ZERO]) } else { ZERO };
+        let new = chain_from(head, &[[m[0], total, m[2], m[3]], ZERO, ZERO, ZERO]);
+        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
+        self.hold(n)?;
+        self.queue(h, &k, n)
+    }
+
+    /// The key a deposit was for; the record at its place, another key's; the amount; the siblings.
+    #[inline(never)]
+    fn refund(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let (k, r) = (b.dg()?, [b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?]);
+        let n = b.word()?;
+        if n >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        if r[0] == k {
+            return Err(Refused::Kind);
+        }
+        let leaf = chain_from(ZERO, &r);
+        put(b, DEPTH, place(&k), leaf, leaf, &mut self.c.acc)?;
+        self.queue(h, &k, n)?;
+        self.pay_out(h, &k, n)
+    }
+
+    /// The address, its key, its commitment; the siblings of the address's place, and of the key in the registry.
+    #[inline(never)]
+    fn create(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let (k, vk, com) = (b.dg()?, b.dg()?, b.dg()?);
+        if vk[0] == 0 {
+            return Err(Refused::Kind);
+        }
+        let new = chain_from(ZERO, &[k, vk, [TAG_PLAIN, 0, 0, 0], ZERO, com, ZERO]);
+        put(b, DEPTH, place(&k), ZERO, new, &mut self.c.acc)?;
+        let mut reg = self.c.reg;
+        put(b, DEPTH, place(&vk), vk, vk, &mut reg)?;
+        self.c.acts += 1;
+        Ok(())
+    }
+
+    /// A verifier key, or the entry of a mint; the siblings of its place.
+    #[inline(never)]
+    fn register(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let vk = b.dg()?;
+        if vk[0] == 0 {
+            return Err(Refused::Kind);
+        }
+        put(b, DEPTH, place(&vk), ZERO, vk, &mut self.c.reg)?;
+        self.c.acts += 1;
+        Ok(())
+    }
+
+    /// The transaction's digest, its salt, what it owes.
     #[inline(never)]
     fn begin(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
         let c = &mut self.c;
         c.tx = b.dg()?;
-        c.nm = compress(&ZERO, &b.dg()?);
+        let salt = b.dg()?;
+        c.pay = b.dg()?;
+        c.nm = compress(&ZERO, &compress(&salt, &c.pay));
         (c.moved, c.asset, c.moved_asset, c.op) = (0, 0, 0, 1);
         Ok(())
     }
@@ -417,18 +525,28 @@ impl Run {
         Ok(())
     }
 
-    /// The recipient on L1 and the lamports.
+    /// The recipient on L1, what the transaction owes after this exit, and the lamports.
     #[inline(never)]
     fn exit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.inside()?;
-        let (to, n) = (b.dg()?, b.word()?);
+        let (to, rest, n) = (b.dg()?, b.dg()?, b.word()?);
         if n >= LIMIT {
             return Err(Refused::Amount);
         }
         self.flow(n, 0, 0)?;
         let c = &mut self.c;
+        if c.pay != owe(&to, n, &rest) {
+            return Err(Refused::Names);
+        }
+        c.pay = rest;
         c.vault = c.vault.checked_sub(n).ok_or(Refused::Amount)?;
-        let leaf = |i| exit_leaf(h, &self.vault, c.seq, i, &bytes(&to), n);
+        self.pay_out(h, &to, n)
+    }
+
+    /// One more exit of the batch.
+    fn pay_out(&mut self, h: &impl Keccak256Oracle, to: &Dg, n: u64) -> Result<(), Refused> {
+        let c = &mut self.c;
+        let leaf = |i| exit_leaf(h, &self.vault, c.seq, i, &bytes(to), n);
         push_exit(h, &mut self.frontier, &mut c.exits, leaf)?;
         c.exits_total = c.exits_total.checked_add(n).ok_or(Refused::Amount)?;
         Ok(())
@@ -449,7 +567,7 @@ impl Run {
         if c.moved.wrapping_add(fee) != 0 || c.moved_asset != 0 {
             return Err(Refused::Unbalanced);
         }
-        if c.nm != c.tx {
+        if c.nm != c.tx || c.pay != ZERO {
             return Err(Refused::Names);
         }
         put(b, DEPTH, place(&c.tx), ZERO, c.tx, &mut c.done)?;

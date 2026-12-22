@@ -214,6 +214,7 @@ structure CW.Lt (c : CW) (n : Nat) : Prop where
   claims : c.claims.Lt n
   deposits : c.deposits.Lt n
   exits : c.exits.Lt n
+  pay : c.pay.Lt n
   vault : c.vault.id < n
   fees : c.fees.id < n
   inbox : c.inbox.id < n
@@ -237,7 +238,7 @@ theorem CW.Lt.wires {c : CW} {n : Nat} (h : c.Lt n) : ∀ w ∈ c.wires, w.id < 
     · exact hx.c
     · exact hx.d
   simp only [CW.wires, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hw
-  rcases hw with (((((((((m | m) | m) | m) | m) | m) | m) | m) | m) | m) | m
+  rcases hw with ((((((((((m | m) | m) | m) | m) | m) | m) | m) | m) | m) | m) | m
   · exact d h.acc m
   · exact d h.done m
   · exact d h.reg m
@@ -248,6 +249,7 @@ theorem CW.Lt.wires {c : CW} {n : Nat} (h : c.Lt n) : ∀ w ∈ c.wires, w.id < 
   · exact d h.claims m
   · exact d h.deposits m
   · exact d h.exits m
+  · exact d h.pay m
   · rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · exact h.vault
     · exact h.fees
@@ -261,7 +263,7 @@ theorem CW.Lt.wires {c : CW} {n : Nat} (h : c.Lt n) : ∀ w ∈ c.wires, w.id < 
     · exact h.wr
     · exact h.acts
 
-theorem cw_lt {n : Nat} (h : 54 ≤ n) : cw.Lt n := by
+theorem cw_lt {n : Nat} (h : 58 ≤ n) : cw.Lt n := by
   constructor <;> first
     | exact Nat.lt_of_lt_of_le (by decide) h
     | exact ⟨Nat.lt_of_lt_of_le (by decide) h, Nat.lt_of_lt_of_le (by decide) h, Nat.lt_of_lt_of_le (by decide) h, Nat.lt_of_lt_of_le (by decide) h⟩
@@ -301,7 +303,7 @@ theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
 /-- **An item's region meets its contract** when its program does on the wires `cw`. -/
 theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (three : 3 ≤ k)
     (h : ∀ (mem : Heap) (V : Nat → Word) (es : ESt),
-      SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V ⟨53⟩ true 54 es prog
+      SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V ⟨57⟩ true 58 es prog
         (fun o _ _ => Item H Q k mem (cw.cx V) (cw.ac V) (V o.id))) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) (SemM.regionC k name 1 ncarry prog) := by
   apply regionSatisfiesContract_of_bwp
@@ -384,6 +386,24 @@ theorem putM_bwp {sib : W .u64} {key v w r : DW} (hs : sib.id < n) (hk : key.Lt 
   have e : slotOf (key.v V) = (V key.a.id <<< 32 >>> 32).toNat := (slot_shift _).symm
   exact ⟨sibs, hl, by rw [e]; exact p₁, by rw [e]; exact p₂⟩
 
+theorem memberM_bwp {gVal : Bool} {sib : W .u64} {e r : DW} (hs : sib.id < n) (he : e.Lt n) (hr : r.Lt n) :
+    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g gVal n es (memberM sib e r) (fun _ n' _ => n ≤ n' ∧
+      (gVal = true → ∃ r', Put H Q (slotOf (e.v V)) (e.v V) (e.v V) (r.v V) r')) := by
+  have ka := he.a
+  unfold memberM
+  bstep hi h1
+  bstep idx h2
+  refine SemBWP.step (climbM_bwp (by wlt) (by wlt) (by dlt) (by dlt)) ?_
+  intro x _ _ _ ⟨_, ⟨_, _⟩, h3⟩
+  refine (sameD_bwp (by dlt) (by dlt)).weaken ?_
+  intro _ _ _ _ ⟨_, h4⟩
+  refine ⟨by omega, fun t => ?_⟩
+  have h3 := h3 t
+  rw [h4 t, h2, h1] at h3
+  obtain ⟨sibs, hl, p₁, p₂⟩ := h3
+  have e' : slotOf (e.v V) = (V e.a.id <<< 32 >>> 32).toNat := (slot_shift _).symm
+  exact ⟨_, sibs, hl, by rw [e']; exact p₁, by rw [e']; exact p₂⟩
+
 /-- `Item.next`, with the wires' values rewritten apart. -/
 theorem Item.next' {k k' : Nat} {c c' c₁ : Cx} {a a₁ : Ac} {x : Left} {ret : Word} (h : Item H Q k' mem c₁ a₁ ret)
     (step : Step H Q k c x c') (ec : c₁ = c') (ea : a₁ = a.after H x) (ha : a.In H Q x) : Item H Q k mem c a ret := by
@@ -401,6 +421,6 @@ theorem ne_of_mask {x : Word} {o : W .mask} (e : V o.id = maskOf (decide (x ≠ 
 theorem w64_one : w64 1 = 1#64 := rfl
 theorem w64_zero (x : Word) : x + w64 0 = x := BitVec.add_zero x
 
-#assert_std_axioms portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp putM_bwp
+#assert_std_axioms portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp putM_bwp memberM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

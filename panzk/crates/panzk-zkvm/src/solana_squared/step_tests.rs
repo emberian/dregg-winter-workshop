@@ -3,7 +3,10 @@
 use super::*;
 use crate::solana_squared::{Action, Backend, Deposit, Evidence, Exec, Key, Leg, LegStatement, Rules, State, SvmStatement};
 
-const USD: u64 = 7;
+/// The asset of the mint at 5.
+fn usd() -> u64 {
+    asset_of(&r(5))
+}
 
 fn r(n: u64) -> Root {
     [n, 0, 0, 0]
@@ -20,15 +23,15 @@ fn ledger() -> Ledger {
     let floored = VkAccount { vk: wide(&keys(0).vk()), floor: Some(wide(&r(55))), commitment: wide(&r(1)), port: Vec::new(), nonce: 0 };
     accounts.push((r(4), Account::Vk(floored)));
     let sol = |token| Account::Svm { lamports: 0, token, data: wide(&r(9)) };
-    accounts.push((r(5), Account::Mint { lamports: 0, asset: USD, supply: 0, data: wide(&r(8)) }));
-    accounts.push((r(6), sol(Some((USD, 0)))));
-    Ledger::genesis(accounts, &[keys(1).vk(), r(77)]).unwrap()
+    accounts.push((r(5), Account::Mint { lamports: 0, asset: usd(), supply: 0, data: wide(&r(8)) }));
+    accounts.push((r(6), sol(Some((usd(), 0)))));
+    Ledger::genesis(accounts, &[keys(1).vk(), r(77), mint_entry(&r(5))]).unwrap()
 }
 
 const INST: Root = [11, 22, 33, 44];
 
-fn signed(b: &Batch, owner: u8, salt: Root, legs: &[(Root, Root, Moves)], i: usize) -> StepLeg {
-    let tx = tx_of(&salt, legs.iter().map(|g| g.0));
+fn signed(b: &Batch, owner: u8, salt: Root, exits: &[(Root, u64)], legs: &[(Root, Root, Moves)], i: usize) -> StepLeg {
+    let tx = tx_of(&salt, exits, legs.iter().map(|g| g.0));
     let (key, commitment, moves) = legs[i];
     let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
     let m = b.leg_digest(&tx, &key, &commitment, &moves).unwrap();
@@ -40,7 +43,7 @@ fn signed(b: &Batch, owner: u8, salt: Root, legs: &[(Root, Root, Moves)], i: usi
 /// `owner`s of `legs` sign a transaction.
 fn transfer(b: &mut Batch, salt: Root, legs: &[(u8, Root, Root, Moves)], exits: Vec<(Root, u64)>, fee: u64) -> Transaction {
     let of: Vec<_> = legs.iter().map(|g| (g.1, g.2, g.3)).collect();
-    let legs = (0..legs.len()).map(|i| signed(b, legs[i].0, salt, &of, i)).collect();
+    let legs = (0..legs.len()).map(|i| signed(b, legs[i].0, salt, &exits, &of, i)).collect();
     Transaction { salt, writes: Vec::new(), legs, exits, fee }
 }
 
@@ -76,10 +79,11 @@ fn with_rules<R>(first: u64, deposits: &[(Root, u64)], txs: &[&Transaction], f: 
     let named: BTreeMap<Digest, Vec<Key>> = txs.iter().map(|t| (wide(&t.digest()), touches(t))).collect();
     f(&Rules {
         bridged: &|a| a == NATIVE,
-        asset_of: &|k| (*k == wide(&r(5))).then_some(USD),
+        asset_of: &|k| Some(asset_of(&narrow(k)?)),
         first,
         deposits: &deposits,
-        empty: [0; 50],
+        empty: wide(&EMPTY_DATA),
+        place: Some(&|k| place(&narrow(k).unwrap())),
         names: &|tx| named.get(tx).cloned(),
         handover_tx: &|k, n, vk| wide(&chain(&[narrow(k).unwrap(), narrow(vk).unwrap(), [3, n, 0, 0]])),
     })
@@ -195,11 +199,11 @@ fn claims_are_what_the_program_does_not_check() {
     let from = ledger();
     let mut b = Batch::new(INST, &from);
     b.deposit(r(1), 1_000).unwrap();
-    let sol = |lamports, n| Account::Svm { lamports, token: Some((USD, n)), data: wide(&r(9)) };
-    let mint = |supply| Account::Mint { lamports: 0, asset: USD, supply, data: wide(&r(8)) };
+    let sol = |lamports, n| Account::Svm { lamports, token: Some((usd(), n)), data: wide(&r(9)) };
+    let mint = |supply| Account::Mint { lamports: 0, asset: usd(), supply, data: wide(&r(8)) };
     let new = Account::Svm { lamports: 40, token: None, data: wide(&r(10)) };
     let leg = |key, lamports, amount| {
-        let moves = Moves { lamports, asset: if amount == 0 { 0 } else { USD }, amount };
+        let moves = Moves { lamports, asset: if amount == 0 { 0 } else { usd() }, amount };
         StepLeg { key, commitment: r(200), moves, auth: Auth::Claimed }
     };
     let t = Transaction {
@@ -212,12 +216,12 @@ fn claims_are_what_the_program_does_not_check() {
     b.transaction(&t).unwrap();
     b.upgrade(r(4), keys(1).vk()).unwrap();
     let exec = b.run().unwrap();
-    let mid = b.claims.iter().map(|c| chain(c)).collect::<Vec<_>>();
-    // The mint's asset, two legs, the evidence, the present key's consent, the floor.
-    assert_eq!(mid.len(), 6);
+    let mid = b.claims.iter().map(|c| c.digest(&INST).unwrap()).collect::<Vec<_>>();
+    // Two legs, the evidence, the present key's consent, the floor.
+    assert_eq!(mid.len(), 5);
     assert_eq!(exec.statement.outs[1..5], chain(&mid));
     assert_eq!(exec.statement.outs[0], 3);
-    assert_eq!(b.ledger.get(&r(3)).unwrap().as_vk().unwrap().port, vec![(NATIVE, 0), (USD, 200)]);
+    assert_eq!(b.ledger.get(&r(3)).unwrap().as_vk().unwrap().port, vec![(NATIVE, 0), (usd(), 200)]);
     let v = b.ledger.get(&r(4)).unwrap().as_vk().unwrap();
     assert_eq!((v.vk, v.nonce), (wide(&keys(1).vk()), 1));
     // The kernel leaves the same.
@@ -303,8 +307,162 @@ fn the_program_refuses() {
     b.tape[13] = 1_000_000;
     assert!(matches!(both(&from, &b), Err(StepError::Refused)));
     // A mint of lamports.
-    let bad = Transaction { salt: r(1), writes: vec![(r(5), Account::Mint { lamports: 5, asset: USD, supply: 0, data: wide(&r(8)) })], ..Transaction::default() };
+    let bad = Transaction { salt: r(1), writes: vec![(r(5), Account::Mint { lamports: 5, asset: usd(), supply: 0, data: wide(&r(8)) })], ..Transaction::default() };
     assert_eq!(run(&bad), refused);
+}
+
+/// The position of the first item `tag` in the tape.
+fn item_at(b: &Batch, tag: u64) -> usize {
+    (20..b.tape.len()).step_by(2).find(|&i| b.tape[i..i + 4] == [tag, 0, 0, 0]).unwrap() + 4
+}
+
+/// Every deposit is taken in: to a key's account, a Solana account, a mint, an address nobody has, the same again, and one whose
+/// place another address has, which is paid back. The kernel does the same, and accepts neither of its two actions for the other.
+#[test]
+fn no_deposit_is_in_the_way() {
+    let from = ledger();
+    // The low 32 bits are account 1's.
+    let taken: Root = [1 | 5 << 32, 9, 9, 9];
+    let to = [taken, r(1), r(6), r(5), r(50), r(50), taken];
+    let deposits: Vec<_> = to.iter().zip(100..).map(|(k, n)| (*k, n)).collect();
+    let mut b = Batch::new(INST, &from);
+    deposits.iter().for_each(|(k, n)| b.deposit(*k, *n).unwrap());
+    both(&from, &b).unwrap();
+    assert_eq!(b.exits, [(taken, 100), (taken, 106)]);
+    let e = b.run().unwrap();
+    assert_eq!((&e.statement.outs[1..5], &e.statement.outs[5..9], &e.statement.outs[9..13]), (&ZERO[..], &flows(1, &deposits)[..], &flows(2, &b.exits)[..]));
+    assert_eq!(b.ledger.get(&r(50)), Some(&Account::Svm { lamports: 104 + 105, token: None, data: wide(&EMPTY_DATA) }));
+    assert_eq!((b.ledger.get(&taken), b.ledger.vault), (None, 101 + 102 + 103 + 104 + 105));
+    let of = |(k, n): &(Root, u64)| Deposit { asset: NATIVE, amount: *n, to: wide(k) };
+    let acts: Vec<_> = deposits.iter().map(|d| if d.0 == taken { Action::Refund(of(d)) } else { Action::Deposit }).collect();
+    agrees(&from, &b.ledger, &deposits, &[], &acts);
+    let refused = |a: Action<Option<Signature>>, n: usize| with_rules(0, &deposits[n..], &[], |cfg| kernel_of(&from).apply(cfg, &Sigs, &a).map(|_| ()));
+    assert_eq!(refused(Action::Deposit, 0), Err(super::super::Refused::Deposit), "no account is made at a taken place");
+    assert_eq!(refused(Action::Refund(of(&deposits[1])), 1), Err(super::super::Refused::Deposit), "what an account can take is not sent back");
+    // The program does not take the one item for the other: account 1's own record is no other's, and a leaf there is not empty.
+    let mut b = Batch::new(INST, &from);
+    b.deposit(taken, 5).unwrap();
+    let at = item_at(&b, 13);
+    b.tape[at..at + 4].copy_from_slice(&r(1));
+    assert_eq!(both(&from, &b), Err(StepError::Refused));
+    let mut b = Batch::new(INST, &from);
+    b.deposit(r(50), 5).unwrap();
+    let at = item_at(&b, 12);
+    b.tape[at..at + 4].copy_from_slice(&taken);
+    b.far[..DEPTH].copy_from_slice(&from.acc.siblings(1));
+    assert_eq!(both(&from, &b), Err(StepError::Refused));
+}
+
+/// A key is registered, an account made under it, paid and spent from, all in one batch; and an account with a floor, which is
+/// a claim.
+#[test]
+fn accounts_and_keys_are_made_in_a_batch() {
+    let from = ledger();
+    let (new, vk) = (r(60), keys(2).vk());
+    let mut b = Batch::new(INST, &from);
+    b.register(vk).unwrap();
+    b.create(new, vk, None, r(1)).unwrap();
+    b.deposit(new, 500).unwrap();
+    let t = transfer(&mut b, r(1), &[(2, new, r(2), Moves::lamports(-400))], vec![(r(900), 400)], 0);
+    b.transaction(&t).unwrap();
+    both(&from, &b).unwrap();
+    let create = |key, floor: Option<Root>| Action::Create {
+        key: wide(&key),
+        vk: wide(&vk),
+        floor: floor.as_ref().map(wide),
+        commitment: wide(&r(1)),
+        admission: Some(None),
+    };
+    let acts = [Action::Register(wide(&vk)), create(new, None), Action::Deposit, action(&t)];
+    agrees(&from, &b.ledger, &b.deposits, &[&t], &acts);
+    b.create(r(61), vk, Some(r(55)), r(1)).unwrap();
+    assert_eq!(b.claims, [Claim::Floor { floor: r(55), vk }]);
+    assert_eq!(b.run().unwrap().statement.outs[1..5], chain(&[b.claims[0].digest(&INST).unwrap()]));
+    assert_eq!(b.l1_items(60), None);
+
+    // Again, over an account, under a key nobody registered.
+    assert_eq!(b.register(vk), Err(StepError::Place));
+    assert_eq!(b.create(new, vk, None, r(1)), Err(StepError::Place));
+    assert!(b.create(r(62), keys(0).vk(), None, r(1)).is_err());
+    assert!(b.register([0, 1, 2, 3]).is_err(), "the id of lamports");
+    // The program's own refusals, on a tape its maker changed.
+    let changed = |f: &dyn Fn(&mut Batch)| {
+        let mut b = Batch::new(INST, &from);
+        b.register(vk).unwrap();
+        b.create(new, vk, None, r(1)).unwrap();
+        f(&mut b);
+        both(&from, &b)
+    };
+    assert_eq!(changed(&|_| ()), Ok(()));
+    // Account 2's place, with its siblings: what is there is not nothing.
+    assert_eq!(changed(&|b| {
+        let at = item_at(b, 14);
+        b.tape[at..at + 4].copy_from_slice(&r(2));
+        b.far[DEPTH..2 * DEPTH].copy_from_slice(&from.acc.siblings(2));
+    }), Err(StepError::Refused));
+    // Another key than the one registered; the registered one over a key that is there.
+    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 4] ^= 1 }), Err(StepError::Refused));
+    assert_eq!(changed(&|b| {
+        let at = item_at(b, 15);
+        b.tape[at..at + 4].copy_from_slice(&r(77));
+        b.far[..DEPTH].copy_from_slice(&from.registry.siblings(77));
+    }), Err(StepError::Refused));
+}
+
+/// A mint is written once it is registered, with the asset of its entry and no other's.
+#[test]
+fn a_mint_has_the_asset_it_registered() {
+    let from = ledger();
+    let mint = |asset, supply| Account::Mint { lamports: 0, asset, supply, data: wide(&r(8)) };
+    let holder = |asset, n| Account::Svm { lamports: 0, token: Some((asset, n)), data: wide(&r(9)) };
+    let run = |registered: bool, asset: u64| {
+        let mut b = Batch::new(INST, &from);
+        if registered {
+            b.register(mint_entry(&r(30))).unwrap();
+        }
+        let t = Transaction { salt: r(1), writes: vec![(r(30), mint(asset, 9)), (r(31), holder(asset, 9))], ..Transaction::default() };
+        b.transaction(&t).unwrap();
+        b.run().map(|e| e.statement.outs[1..5] != ZERO)
+    };
+    let own = asset_of(&r(30));
+    assert_eq!(run(true, own), Ok(true), "the accounts written are a claim, and the mint is none");
+    assert_eq!(run(false, own), Err(StepError::Refused));
+    assert_eq!(run(true, usd()), Err(StepError::Refused), "another mint's asset");
+    assert!(Ledger::genesis(vec![(r(30), mint(own, 0))], &[]).is_err());
+}
+
+/// Who a transaction pays is in its digest, which every leg signs.
+#[test]
+fn an_exit_is_the_one_that_was_signed() {
+    let from = {
+        let mut b = Batch::new(INST, &ledger());
+        b.deposit(r(1), 1_000).unwrap();
+        b.ledger
+    };
+    let mut b = Batch::new(INST, &from);
+    let t = transfer(&mut b, r(70), &[(0, r(1), r(2), Moves::lamports(-300))], vec![(r(900), 200), (r(901), 100)], 0);
+    b.transaction(&t).unwrap();
+    both(&from, &b).unwrap();
+    // The operator pays itself: with the digest of doing so nobody signed, and with the one that was signed.
+    let mut theirs = Batch::new(INST, &from);
+    theirs.transaction(&Transaction { exits: vec![(r(666), 200), (r(901), 100)], ..t.clone() }).unwrap();
+    assert_eq!(both(&from, &theirs), Err(StepError::Refused));
+    let at = item_at(&b, 9);
+    b.tape[at] = 666;
+    assert_eq!(both(&from, &b), Err(StepError::Refused));
+    // One of the two left out, its lamports a fee.
+    let mut short = Batch::new(INST, &from);
+    short.transaction(&Transaction { exits: vec![(r(900), 200)], fee: 100, ..t }).unwrap();
+    assert_eq!(both(&from, &short), Err(StepError::Refused));
+}
+
+/// The account a deposit makes is the one a Solana account without data is read as.
+#[test]
+fn an_empty_account_is_the_systems() {
+    use crate::solana_slot::account_proof::AccountInfoSnapshot;
+    use crate::solana_squared::evidence::step_account;
+    let a = AccountInfoSnapshot { pubkey: [3; 32], lamports: 7, owner: [0; 32], executable: false, data: Vec::new() };
+    assert_eq!(step_account(&a).unwrap(), Account::Svm { lamports: 7, token: None, data: wide(&EMPTY_DATA) });
 }
 
 #[test]
@@ -333,6 +491,6 @@ fn a_proof_is_of_its_batch() {
     };
     assert!(!ok(&pre, &dep, &ex, &with(&|z| z.post[0] ^= 1)));
     assert!(!ok(&pre, &dep, &ex, &with(&|z| z.acts = 5)));
-    assert!(!ok(&pre, &dep, &ex, &with(&|z| z.claims.push(vec![r(1)]))));
+    assert!(!ok(&pre, &dep, &ex, &with(&|z| z.claims.push(Claim::Floor { floor: r(1), vk: r(1) }))));
     assert!(verify_batch_zk(&[1; 4], &pre, &dep, &ex, BinZkProfile::Everyday80, &z).is_err());
 }

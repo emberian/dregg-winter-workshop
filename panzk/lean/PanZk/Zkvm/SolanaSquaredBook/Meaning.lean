@@ -4,7 +4,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Accounts
 /-!
 # What a claim of the step book says, and the ledger under its tree
 
-`Meaning cfg be inst l`: the statement whose blocks are `l` holds, for the kernel's configuration and verifiers. `Held`
+`Meaning be inst l`: the statement whose blocks are `l` holds, for the kernel's verifiers. `Held`
 is what the checker of a claim establishes: the claim is the digest of blocks whose statement holds. The `*_held` lemmas
 read a claim the book made back: the statement checked is the one the book made, or `Broken`.
 -/
@@ -21,7 +21,7 @@ variable {H : Comp} {Q : Asked} {P : Type}
 inductive EvItem where
   | write (k : Dg) (old : Option Account) (new : Account)
   | call (key com : Dg) (d0 a d1 : Word)
-  | exit (n : Word)
+  | exit (to : Dg) (n : Word)
 
 /-- The leaf of an account that may not be there. -/
 def leafOf (H : Comp) (k : Dg) : Option Account → Dg
@@ -31,14 +31,14 @@ def leafOf (H : Comp) (k : Dg) : Option Account → Dg
 def EvItem.blocks (H : Comp) (tx : Dg) : EvItem → List Dg
   | .write k old new => [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [leafOf H k old, leafOf H k (some new)]]
   | .call key com d0 a d1 => [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf tx key com d0 a d1)]
-  | .exit n => [⟨8#64, n, 0#64, 0#64⟩, Dg.zero]
+  | .exit to n => [⟨8#64, n, 0#64, 0#64⟩, to]
 
 /-- The accounts of an item are ones the book keeps, and the blocks of its digests were asked. -/
 def EvItem.In (H : Comp) (Q : Asked) (tx : Dg) : EvItem → Prop
   | .write k old new => ChainIn H Q Dg.zero [leafOf H k old, leafOf H k (some new)] ∧ GoodAcc new ∧ ChainIn H Q Dg.zero (enc (wide k) new) ∧
       ∀ a, old = some a → GoodAcc a ∧ ChainIn H Q Dg.zero (enc (wide k) a)
   | .call key com d0 a d1 => ChainIn H Q Dg.zero (callOf tx key com d0 a d1)
-  | .exit _ => True
+  | .exit _ _ => True
 
 def EvItem.write? : EvItem → Option (Dg × Option Account × Account)
   | .write k o n => some (k, o, n)
@@ -49,7 +49,7 @@ def EvItem.call? : EvItem → Option (Key × Digest × PanZk.Bushel.DeltaVec)
   | _ => none
 
 def EvItem.exit? : EvItem → Option (Asset × Nat)
-  | .exit n => some (native, n.toNat)
+  | .exit _ n => some (native, n.toNat)
   | _ => none
 
 /-- The statement of the evidence for a transaction that did `l`. -/
@@ -111,7 +111,7 @@ theorem item_inj (nb : ¬ Broken H Q) {tx : Dg} {x y : EvItem} (hx : x.In H Q tx
     have e := chain_eq nb hx hy h
     simp only [callOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
     obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := e; rfl
-  case exit.exit => rw [h]
+  case exit.exit => rw [h.1, h.2]
   all_goals (first | exact absurd h.1 (by decide) | exact absurd h.1.1 (by decide))
 
 theorem items_inj (nb : ¬ Broken H Q) {tx : Dg} : ∀ {l m : List EvItem}, (∀ x ∈ l, x.In H Q tx) → (∀ x ∈ m, x.In H Q tx) →
@@ -141,27 +141,26 @@ def legSt (tx key com : Dg) (d0 a d1 : Word) (before : Dg) (nonce slot : Word) :
   ⟨wide tx, wide key, nonce.toNat, slot.toNat, wide before, wide com, deltasOf d0 a d1⟩
 
 /-- The statement with the blocks `l` holds. -/
-inductive Meaning (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst : Dg) : List Dg → Prop where
+inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg → Prop where
   | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) (p : P)
       (h : be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true) :
-      Meaning H Q cfg be inst (legOf tx key com d0 a d1 before vk inst nonce slot)
-  | asset (key : Dg) (a : Word) (h : cfg.assetOf (wide key) = a) : Meaning H Q cfg be inst (assetOfL key a)
+      Meaning H Q be inst (legOf tx key com d0 a d1 before vk inst nonce slot)
   | consent (vk key vk' : Dg) (n : Word) (p : P) (hu : ChainIn H Q Dg.zero (handoverOf key vk' n))
       (h : be.handover (wide vk) (wide (chain H (handoverOf key vk' n))) (wide key) n.toNat (wide vk') p = true) :
-      Meaning H Q cfg be inst (consentOf vk (chain H (handoverOf key vk' n)))
-  | floor (f vk : Dg) (p : P) (h : be.floor (wide f) (wide vk) p = true) : Meaning H Q cfg be inst (floorOf f vk)
+      Meaning H Q be inst (consentOf vk (chain H (handoverOf key vk' n)))
+  | floor (f vk : Dg) (p : P) (h : be.floor (wide f) (wide vk) p = true) : Meaning H Q be inst (floorOf f vk)
   | evidence (tx : Dg) (slot fee : Word) (l : List EvItem) (e : Evidence P) (once : ((l.filterMap EvItem.write?).map (·.1)).Nodup)
       (hl : ∀ x ∈ l, x.In H Q tx) (h : evidenceOk be (stOf tx slot fee l) e = true) :
-      Meaning H Q cfg be inst (evBlocks H tx slot fee l)
+      Meaning H Q be inst (evBlocks H tx slot fee l)
 
 /-- The claim `x` was checked. -/
-def Held (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst : Dg) (x : Dg) : Prop :=
-  ∃ l, Meaning H Q cfg be inst l ∧ ChainIn H Q Dg.zero l ∧ chain H l = x
+def Held (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) (x : Dg) : Prop :=
+  ∃ l, Meaning H Q be inst l ∧ ChainIn H Q Dg.zero l ∧ chain H l = x
 
-variable {cfg : Config} {be : Backend P} {inst : Dg}
+variable {be : Backend P} {inst : Dg}
 
-theorem held_list (nb : ¬ Broken H Q) {l : List Dg} (hl : ChainIn H Q Dg.zero l) (h : Held H Q cfg be inst (chain H l)) :
-    Meaning H Q cfg be inst l := by
+theorem held_list (nb : ¬ Broken H Q) {l : List Dg} (hl : ChainIn H Q Dg.zero l) (h : Held H Q be inst (chain H l)) :
+    Meaning H Q be inst l := by
   obtain ⟨m, hm, hq, e⟩ := h
   rw [chain_eq nb hl hq e.symm]; exact hm
 
@@ -169,7 +168,7 @@ theorem last_ev (tx : Dg) (slot fee : Word) (l : List EvItem) : (evBlocks H tx s
   rw [evBlocks, ← List.cons_append, List.getLast?_append]; rfl
 
 theorem leg_held {tx key com : Dg} {d0 a d1 : Word} {before vk : Dg} {nonce slot : Word}
-    (h : Meaning H Q cfg be inst (legOf tx key com d0 a d1 before vk inst nonce slot)) :
+    (h : Meaning H Q be inst (legOf tx key com d0 a d1 before vk inst nonce slot)) :
     ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true := by
   generalize e : legOf tx key com d0 a d1 before vk inst nonce slot = l at h
   cases h with
@@ -177,7 +176,6 @@ theorem leg_held {tx key com : Dg} {d0 a d1 : Word} {before vk : Dg} {nonce slot
     simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
     obtain ⟨rfl, rfl, rfl, ⟨rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl⟩ := e
     exact ⟨p, h⟩
-  | asset => simp [legOf, callOf, assetOfL] at e
   | consent => simp [legOf, callOf, consentOf] at e
   | floor => simp [legOf, callOf, floorOf] at e
   | evidence tx' slot' fee l' =>
@@ -185,22 +183,8 @@ theorem leg_held {tx key com : Dg} {d0 a d1 : Word} {before vk : Dg} {nonce slot
     rw [last_ev] at this
     simp [legOf, callOf, evEnd] at this
 
-theorem asset_held {key : Dg} {a : Word} (h : Meaning H Q cfg be inst (assetOfL key a)) : cfg.assetOf (wide key) = a := by
-  generalize e : assetOfL key a = l at h
-  cases h with
-  | asset key' a' h =>
-    simp only [assetOfL, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
-    obtain ⟨rfl, rfl⟩ := e; exact h
-  | leg => simp [legOf, callOf, assetOfL] at e
-  | consent => simp [assetOfL, consentOf] at e
-  | floor => simp [assetOfL, floorOf] at e
-  | evidence tx' slot' fee l' =>
-    have := congrArg List.getLast? e
-    rw [last_ev] at this
-    simp [assetOfL, evEnd] at this
-
 theorem consent_held (nb : ¬ Broken H Q) {vk key vk' : Dg} {n : Word} (hu : ChainIn H Q Dg.zero (handoverOf key vk' n))
-    (h : Meaning H Q cfg be inst (consentOf vk (chain H (handoverOf key vk' n)))) :
+    (h : Meaning H Q be inst (consentOf vk (chain H (handoverOf key vk' n)))) :
     ∃ p, be.handover (wide vk) (wide (chain H (handoverOf key vk' n))) (wide key) n.toNat (wide vk') p = true := by
   generalize e : consentOf vk (chain H (handoverOf key vk' n)) = l at h
   cases h with
@@ -212,21 +196,19 @@ theorem consent_held (nb : ¬ Broken H Q) {vk key vk' : Dg} {n : Word} (hu : Cha
     obtain ⟨rfl, rfl, rfl⟩ := e
     exact ⟨p, h⟩
   | leg => simp [legOf, callOf, consentOf] at e
-  | asset => simp [assetOfL, consentOf] at e
   | floor f vk₁ => simp [consentOf, floorOf] at e
   | evidence tx' slot' fee l' =>
     have := congrArg List.getLast? e
     rw [last_ev] at this
     simp [consentOf, evEnd] at this
 
-theorem floor_held {f vk : Dg} (h : Meaning H Q cfg be inst (floorOf f vk)) : ∃ p, be.floor (wide f) (wide vk) p = true := by
+theorem floor_held {f vk : Dg} (h : Meaning H Q be inst (floorOf f vk)) : ∃ p, be.floor (wide f) (wide vk) p = true := by
   generalize e : floorOf f vk = l at h
   cases h with
   | floor f' vk' p h =>
     simp only [floorOf, List.cons.injEq, and_true] at e
     obtain ⟨rfl, rfl⟩ := e; exact ⟨p, h⟩
   | leg => simp [legOf, callOf, floorOf] at e
-  | asset => simp [assetOfL, floorOf] at e
   | consent => simp [consentOf, floorOf] at e
   | evidence tx' slot' fee l' =>
     have := congrArg List.getLast? e
@@ -234,7 +216,7 @@ theorem floor_held {f vk : Dg} (h : Meaning H Q cfg be inst (floorOf f vk)) : �
     simp [floorOf, evEnd] at this
 
 theorem evidence_held (nb : ¬ Broken H Q) {tx : Dg} {slot fee : Word} {l : List EvItem} (hl : ∀ x ∈ l, x.In H Q tx)
-    (h : Meaning H Q cfg be inst (evBlocks H tx slot fee l)) :
+    (h : Meaning H Q be inst (evBlocks H tx slot fee l)) :
     ((l.filterMap EvItem.write?).map (·.1)).Nodup ∧ ∃ e, evidenceOk be (stOf tx slot fee l) e = true := by
   have last := last_ev (H := H) tx slot fee l
   generalize e : evBlocks H tx slot fee l = m at h
@@ -249,7 +231,6 @@ theorem evidence_held (nb : ¬ Broken H Q) {tx : Dg} {slot fee : Word} {l : List
     obtain rfl := items_inj nb hl hl' e₁
     exact ⟨once, ev, h⟩
   | leg => rw [e] at last; simp [legOf, callOf, evEnd] at last
-  | asset => rw [e] at last; simp [assetOfL, evEnd] at last
   | consent => rw [e] at last; simp [consentOf, evEnd] at last
   | floor => rw [e] at last; simp [floorOf, evEnd] at last
 
@@ -335,6 +316,55 @@ theorem ledger_put (nb : ¬ Broken H Q) {l : Ledger} (g : GoodLedger l) (hi : Le
     refine ⟨by rw [ga, leafOf, ea], fun R' hR' _ e => ⟨a, ga, ea.trans (chain_eq nb hR hR' e)⟩, ⟨keys, accs, put_slots some_ g.slots⟩,
       ⟨by rw [eq]; exact hin, recs⟩, by rw [eq]; exact er⟩
 
+theorem mem_of_get_at {k : Key} {a : Account} : ∀ {l : Ledger}, get k l = some a → (k, a) ∈ l
+  | (j, b) :: l, g => by
+    unfold get at g
+    split at g
+    · rename_i q; subst q; cases g; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (mem_of_get_at g)
+
+/-- **What is at a place.** A leaf that is a record starting with `j` is the record of an account at `wide j`, and no other address
+of that place has one. -/
+theorem taken_by (nb : ¬ Broken H Q) {l : Ledger} (g : GoodLedger l) (hc : ∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)) {k j : Dg}
+    {R : List Dg} (hR : ChainIn H Q Dg.zero R) (hh : R.head? = some j) (h : accLeaf H l (slotOf k) = chain H R) :
+    (∃ e ∈ l, e.1 = wide j ∧ slot e.1 = slotOf k) ∧ (j ≠ k → get (wide k) l = none) := by
+  unfold accLeaf at h
+  split at h
+  · rename_i e he
+    have m := List.mem_of_find?_eq_some he
+    have pl : slot e.1 = slotOf k := by simpa using List.find?_some he
+    have q := chain_eq nb (hc e m) hR h
+    have hj : nar e.1 = j := by
+      have : (enc e.1 e.2).head? = some (nar e.1) := by
+        obtain ⟨a, b⟩ := e
+        cases b with
+        | svm l t x => cases t with
+          | none => rfl
+          | some t => obtain ⟨_, _⟩ := t; rfl
+        | mint => rfl
+        | vk => rfl
+      rw [q, hh] at this; exact (Option.some.inj this).symm
+    have ej : e.1 = wide j := by rw [← hj]; exact g.keys e m
+    refine ⟨⟨e, m, ej, pl⟩, fun ne => ?_⟩
+    cases gk : get (wide k) l with
+    | none => rfl
+    | some a =>
+      have one : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → ∀ {x y}, x ∈ l → y ∈ l → slot x.1 = slot y.1 → x = y := by
+        intro l
+        induction l with
+        | nil => intro _ x _ hx; cases hx
+        | cons z l ih =>
+          intro p x y hx hy e
+          obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
+          rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 hy with rfl | hy'
+          · rfl
+          · exact absurd e (p₁ _ hy')
+          · exact absurd e.symm (p₁ _ hx')
+          · exact ih p₂ hx' hy' e
+      have := congrArg Prod.fst (one g.slots m (mem_of_get_at gk) (pl.trans (slot_wide k).symm))
+      exact absurd (wide_inj (ej.symm.trans this)) ne
+  · exact absurd h.symm (chain_ne_zero nb hR (by rintro rfl; cases hh))
+
 theorem good_get {l : Ledger} (g : GoodLedger l) {k : Key} {a : Account} (h : get k l = some a) : GoodAcc a := by
   obtain ⟨j, m⟩ := mem_of_get h; exact g.accounts _ m
 
@@ -360,6 +390,6 @@ theorem set_mem (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (hn : ∀ y
   rw [← hl] at ht hr
   exact mem_of_setLeaf hn hx (path_opens nb ht p p' hr).2.1.symm
 
-#assert_std_axioms items_inj leg_held asset_held consent_held floor_held evidence_held ledger_put set_put set_mem
+#assert_std_axioms items_inj leg_held consent_held floor_held evidence_held taken_by ledger_put set_put set_mem
 
 end PanZk.Zkvm.SolanaSquared.Book

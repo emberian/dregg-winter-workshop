@@ -14,10 +14,14 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {P : Type}
 
-/-- The configurations the book runs under: lamports alone are bridged; a change of key is done under the digest the book
-makes; the digest of a transaction is of the accounts it names. `names` is asked of digests whose blocks were asked. -/
+/-- The configurations the book runs under: lamports alone are bridged; a mint's asset is the first word of its entry; an
+address has the place its low bits name; a change of key is done under the digest the book makes; the digest of a transaction
+is of the accounts it names. `names` is asked of digests whose blocks were asked. -/
 structure BookCfg (H : Comp) (Q : Asked) (cfg : Config) : Prop where
   bridged : ∀ a, cfg.bridged a = (a == native)
+  asset : ∀ k : Dg, cfg.assetOf (wide k) = (mintOf H k).a
+  empty : cfg.empty = wide emptyData
+  place : ∀ k, cfg.place k = slot k
   handover : ∀ (k vk : Dg) (n : Word), cfg.handoverTx (wide k) n.toNat (wide vk) = wide (chain H (handoverOf k vk n))
   names : ∀ (salt : Dg) (ks : List Dg), ChainIn H Q Dg.zero (salt :: ks) → cfg.names (wide (chain H (salt :: ks))) = some (ks.map wide)
 
@@ -82,6 +86,7 @@ structure Mid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (c : Cx) (s
   acc : c.acc = treeRoot H depth (accLeaf H l)
   ledger : GoodLedger l
   within : LedgerIn H Q l
+  mints : MintsIn H Q s.registry l
   /-- The writes, one after another, give `l₁`; each took the place of what the ledger had. -/
   wrote : Wrote cfg s.accounts (items.filterMap EvItem.write?) l₁
   legs : legAll be (wide c.tx) s.slot l₁ gs = some l
@@ -100,6 +105,7 @@ structure Mid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (c : Cx) (s
 /-- The exits an action asks for. -/
 def exitsOf : Action P → List (Asset × Nat)
   | .exec e => e.exits
+  | .refund d => [(d.asset, d.amount)]
   | _ => []
 
 /-- What a run from the state `s` comes to, with `xs` of exits already asked for. -/
@@ -141,11 +147,32 @@ theorem tick_refines {c : Cx} {s : L2State} (h : Rel H Q c s) (room : c.slot + 1
     ∃ m, apply cfg be s .tick = some m ∧ Rel H Q { c with slot := c.slot + 1#64 } m := by
   have e := succ_word room
   refine ⟨_, rfl, ⟨⟨h.good.ledger, h.good.done, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, ?_, h.good.bond⟩,
-    ⟨h.within.ledger, h.within.done, h.within.registry⟩, h.acc, h.done, h.reg, h.vault, h.fees, h.inbox, ?_, h.bond⟩⟩
+    ⟨h.within.ledger, h.within.done, h.within.registry, h.within.mints⟩, h.acc, h.done, h.reg, h.vault, h.fees, h.inbox, ?_, h.bond⟩⟩
   · show s.slot + 1 < 2 ^ 64
     rw [h.slot, ← e]; exact BitVec.isLt _
   · show s.slot + 1 = _
     rw [e, h.slot]
+
+/-- A deposit credited to an account. -/
+theorem credited_rel (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) {k acc' : Dg} {n : Word} {v : Account}
+    (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (held : (c.vault + n).toNat < lim)
+    (cr : credited cfg s.accounts ⟨native, n.toNat, wide k⟩ = some v) (gl : GoodLedger (put (wide k) v s.accounts))
+    (li : LedgerIn H Q (put (wide k) v s.accounts)) (mi : MintsIn H Q s.registry (put (wide k) v s.accounts))
+    (ha : acc' = treeRoot H depth (accLeaf H (put (wide k) v s.accounts))) (next : cfg.deposits[s.inbox]? = some ⟨native, n.toNat, wide k⟩) :
+    ∃ t, apply cfg be s .deposit = some t ∧ Rel H Q { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n } t := by
+  have ei := succ_word room
+  have ev : ((c.vault + n).toNat : Int) = c.vault.toNat + n.toNat := by
+    rw [amount_add h.vault.2 (small_of_lt amount) held, toInt_of_lt amount]
+  refine ⟨{ s with accounts := put (wide k) v s.accounts, vault := bump native n.toNat s.vault, inbox := s.inbox + 1 }, ?_, ?_⟩
+  · simp only [apply, next, cr]
+  · have vv : bump native (n.toNat : Int) s.vault = [(native, ((c.vault + n).toNat : Int))] := by
+      rw [h.vault.1, ev]; simp [bump]
+    refine ⟨⟨gl, h.good.done, h.good.registry, ⟨_, held, vv⟩, h.good.fees, ?_, h.good.slot, h.good.bond⟩,
+      ⟨li, h.within.done, h.within.registry, mi⟩, ha, h.done, h.reg, ⟨vv, held⟩, h.fees, ?_, h.slot, h.bond⟩
+    · show s.inbox + 1 < 2 ^ 64
+      rw [h.inbox, ← ei]; exact BitVec.isLt _
+    · show s.inbox + 1 = _
+      rw [ei, h.inbox]
 
 theorem deposit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s)
     {k vk m fl cm pt pt' acc' : Dg} {n : Word} (room : c.inbox + 1#64 ≠ 0#64) (tag : m.a = tagPlain ∨ m.a = tagFloor)
@@ -176,20 +203,151 @@ theorem deposit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   rw [← enew] at put_ new
   have gnew : GoodVk { v with port := bump native (n.toNat : Int) v.port } := ⟨gv.vk, gv.floor, gv.commitment, gv.nonce, gp⟩
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gnew) new (.inr ⟨_, rfl, old, rfl⟩) put_
+  refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+  simp only [credited, bc.bridged, beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ite_false, ga, creditTo]
+
+/-- Lamports added to a Solana account or a mint, in the kernel and in its blocks. -/
+theorem sol_credit {k x m : Dg} {a : Account} {n : Word} (ha : GoodAcc a) (e : enc (wide k) a = solRec k x m)
+    (kind : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (amount : n.toNat < lim) (total : (m.b + n).toNat < lim) :
+    ∃ v, creditTo native n.toNat a = some v ∧ GoodAcc v ∧ enc (wide k) v = solRec k x ⟨m.a, m.b + n, m.c, m.d⟩ ∧
+      ∀ l b s d, v = .mint l b s d → ∃ l', a = .mint l' b s d := by
+  have add : ∀ l : Nat, l < lim → (w64 l + n).toNat < lim → l + n.toNat < lim ∧ w64 (l + n.toNat) = w64 l + n := by
+    intro l hl t
+    have a₁ := lt_lim amount
+    have a₂ : l < 4611686018427387904 := hl
+    refine ⟨?_, by rw [w64, BitVec.ofNat_add]; exact congrArg _ (w64_of n)⟩
+    rw [BitVec.toNat_add, lim_word hl, Nat.mod_eq_of_lt (by omega)] at t; exact t
+  cases ha with
+  | svm l y hl hy =>
+    simp only [enc, solRec, List.cons.injEq, and_true] at e
+    obtain ⟨_, rfl, rfl⟩ := e
+    obtain ⟨t, q⟩ := add l hl total
+    exact ⟨.svm (l + n.toNat) none y, by simp [creditTo], .svm _ _ t hy, by simp only [enc, solRec, nar_wide, q], fun _ _ _ _ e => by cases e⟩
+  | token l b s y hl hb hs hy =>
+    simp only [enc, solRec, List.cons.injEq, and_true] at e
+    obtain ⟨_, rfl, rfl⟩ := e
+    obtain ⟨t, q⟩ := add l hl total
+    exact ⟨.svm (l + n.toNat) (some (b, s)) y, by simp [creditTo], .token _ _ _ _ t hb hs hy, by simp only [enc, solRec, nar_wide, q],
+      fun _ _ _ _ e => by cases e⟩
+  | mint l b s y hl hb hs hy =>
+    simp only [enc, solRec, List.cons.injEq, and_true] at e
+    obtain ⟨_, rfl, rfl⟩ := e
+    obtain ⟨t, q⟩ := add l hl total
+    exact ⟨.mint (l + n.toNat) b s y, by simp [creditTo], .mint _ _ _ _ t hb hs hy, by simp only [enc, solRec, nar_wide, q],
+      fun _ _ _ _ e => by cases e; exact ⟨l, rfl⟩⟩
+  | vk v hv =>
+    simp only [enc, solRec, List.cons.injEq, and_true] at e
+    obtain ⟨_, _, rfl, _⟩ := e
+    simp only at kind
+    split at kind <;> exact absurd kind (by decide)
+
+/-- **A deposit to a Solana account, or to an address where nothing is**: the kernel credits the one, and makes the other. -/
+theorem credit_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s)
+    {k x m acc' : Dg} {there : Bool} {n : Word} (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
+    (kind : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (fresh : there = false → x = emptyData ∧ m = ⟨1#64, 0#64, 0#64, 0#64⟩)
+    (total : (m.b + n).toNat < lim) (held : (c.vault + n).toNat < lim)
+    (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩))
+    (put_ : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc')
+    (next : cfg.deposits[s.inbox]? = some ⟨native, n.toNat, wide k⟩) :
+    ∃ t, apply cfg be s .deposit = some t ∧ Rel H Q { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n } t := by
+  obtain ⟨sibs, hl, p, p'⟩ := id put_
+  have ht := h.within.ledger.tree
+  have hr := h.acc
+  rw [← hl] at ht hr
+  obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
+  cases there with
+  | true =>
+    simp only [ite_true] at put_ ev
+    obtain ⟨a, ga, ea⟩ := get_of_leaf nb old rfl h.good.ledger.keys h.within.ledger.records ev.symm
+    obtain ⟨v, cv, gv, eq, mv⟩ := sol_credit (good_get h.good.ledger ga) ea kind amount total
+    rw [← eq] at put_ new
+    obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc gv new (.inr ⟨_, rfl, old, rfl⟩) put_
+    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun l b s d e => ?_) ha next
+    · simp only [credited, bc.bridged, beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ite_false, ga, cv]
+    · obtain ⟨l', rfl⟩ := mv l b s d e
+      exact h.within.mints _ (mem_of_get_at ga) _ _ _ _ rfl
+  | false =>
+    obtain ⟨rfl, rfl⟩ := fresh rfl
+    simp only [Bool.false_eq_true, ite_false] at put_ ev
+    have away := absent_of_leaf nb h.within.ledger.records ev.symm
+    have eq : enc (wide k) (.svm n.toNat none (wide emptyData)) = solRec k emptyData ⟨1#64, 0#64 + n, 0#64, 0#64⟩ := by
+      simp only [enc, solRec, nar_wide, w64_of, BitVec.zero_add]
+    simp only at put_ new
+    rw [← eq] at put_ new
+    obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.svm _ _ amount (narrow_wide _)) new (.inl rfl) put_
+    refine credited_rel bc h room amount held ?_ gl li (h.within.mints.put fun _ _ _ _ e => by cases e) ha next
+    have fr : free cfg (wide k) s.accounts = true := List.all_eq_true.2 fun e m => by
+      rw [bc.place, bc.place, slot_wide]; simpa using away e m
+    simp only [credited, bc.bridged, beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ite_false, get_none away, fr, and_self, ite_true, bc.empty]
+
+/-- **A deposit paid back**: another account has the place, so the kernel credits none and lets it leave. -/
+theorem refund_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) {k j x m fl cm pt r : Dg} {n : Word}
+    (room : c.inbox + 1#64 ≠ 0#64) (other : j ≠ k) (leaf : ChainIn H Q Dg.zero [j, x, m, fl, cm, pt])
+    (taken : Put H Q (slotOf k) (chain H [j, x, m, fl, cm, pt]) (chain H [j, x, m, fl, cm, pt]) c.acc r)
+    (next : cfg.deposits[s.inbox]? = some ⟨native, n.toNat, wide k⟩) :
+    ∃ t, apply cfg be s (.refund ⟨native, n.toNat, wide k⟩) = some t ∧ Rel H Q { c with inbox := c.inbox + 1#64 } t := by
+  obtain ⟨sibs, hl, p, p'⟩ := taken
+  have ht := h.within.ledger.tree
+  have hr := h.acc
+  rw [← hl] at ht hr
+  obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
+  obtain ⟨⟨e, me, _, pl⟩, none_⟩ := taken_by nb h.good.ledger h.within.ledger.records leaf rfl ev.symm
+  have un : credited cfg s.accounts ⟨native, n.toNat, wide k⟩ = none :=
+    (native_uncredited rfl (by rw [bc.bridged]; rfl)).2 ⟨none_ other, Bool.eq_false_iff.2 fun f => by
+      have := List.all_eq_true.1 f e me
+      rw [bc.place, bc.place, slot_wide, pl] at this; simp at this⟩
   have ei := succ_word room
-  have ev : ((c.vault + n).toNat : Int) = c.vault.toNat + n.toNat := by
-    rw [amount_add h.vault.2 (small_of_lt amount) held, en]
-  refine ⟨{ s with accounts := put (wide k) (.vk { v with port := bump native (n.toNat : Int) v.port }) s.accounts
-                   vault := bump native n.toNat s.vault, inbox := s.inbox + 1 }, ?_, ?_⟩
-  · simp only [apply, next, bc.bridged, beq_self_eq_true, Bool.not_true, Bool.false_eq_true, ite_false, ga, credited, creditTo]
-  · have vv : bump native (n.toNat : Int) s.vault = [(native, ((c.vault + n).toNat : Int))] := by
-      rw [h.vault.1, ev]; simp [bump]
-    refine ⟨⟨gl, h.good.done, h.good.registry, ⟨_, held, vv⟩, h.good.fees, ?_, h.good.slot, h.good.bond⟩,
-      ⟨li, h.within.done, h.within.registry⟩, ha, h.done, h.reg, ⟨vv, held⟩, h.fees, ?_, h.slot, h.bond⟩
-    · show s.inbox + 1 < 2 ^ 64
-      rw [h.inbox, ← ei]; exact BitVec.isLt _
-    · show s.inbox + 1 = _
-      rw [ei, h.inbox]
+  refine ⟨{ s with inbox := s.inbox + 1 }, by simp only [apply, next, un, and_self, ite_true], ?_⟩
+  refine ⟨⟨h.good.ledger, h.good.done, h.good.registry, h.good.vault, h.good.fees, ?_, h.good.slot, h.good.bond⟩,
+    ⟨h.within.ledger, h.within.done, h.within.registry, h.within.mints⟩, h.acc, h.done, h.reg, h.vault, h.fees, ?_, h.slot, h.bond⟩
+  · show s.inbox + 1 < 2 ^ 64
+    rw [h.inbox, ← ei]; exact BitVec.isLt _
+  · show s.inbox + 1 = _
+    rw [ei, h.inbox]
+
+theorem register_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (h : Rel H Q c s) {vk reg' : Dg} (some_ : vk.a ≠ 0#64)
+    (put_ : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
+    ∃ t, apply cfg be s (.register (wide vk)) = some t ∧ Rel H Q { c with reg := reg' } t := by
+  have fresh := set_put nb h.good.registry h.within.registry (fun e => some_ (by rw [e]; rfl)) h.reg put_
+  exact ⟨_, rfl, ⟨h.good.ledger, h.good.done, fresh.2.1, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
+    ⟨h.within.ledger, h.within.done, fresh.2.2.1, h.within.mints.cons _⟩, h.acc, h.done, fresh.2.2.2, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
+
+theorem create_refines [Nonempty P] (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (h : Rel H Q c s) {k vk fl cm acc' r : Dg} {floored : Bool}
+    (some_ : vk ≠ Dg.zero) (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
+    (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
+    (put_ : Put H Q (slotOf k) Dg.zero (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero]) c.acc acc')
+    (hf : ChainIn H Q Dg.zero (floorOf fl vk)) (held : ∀ x ∈ (if floored then [chain H (floorOf fl vk)] else []), Held H Q be c.inst x) :
+    ∃ a t, exitsOf a = [] ∧ apply cfg be s a = some t ∧ Rel H Q { c with acc := acc' } t := by
+  let v : VkAccount := ⟨wide vk, if floored then some (wide fl) else none, wide cm, [], 0⟩
+  have fv : ∀ f, v.floor = some f → Narrow f := by
+    intro f e
+    cases floored with
+    | true => rw [← Option.some.inj e]; exact narrow_wide _
+    | false => cases e
+  have gv : GoodVk v := ⟨narrow_wide _, fv, narrow_wide _, Nat.two_pow_pos 64, .none⟩
+  have eq : enc (wide k) (.vk v) = [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero] := by
+    cases floored with
+    | true => simp [enc, v, nar_wide, portW, w64]
+    | false => rw [plain rfl]; simp [enc, v, nar_wide, portW, w64]
+  rw [← eq] at new put_
+  obtain ⟨sibs, hl, p, p'⟩ := id put_
+  have ht := h.within.ledger.tree
+  have hr := h.acc
+  rw [← hl] at ht hr
+  obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
+  have away := absent_of_leaf nb h.within.ledger.records ev.symm
+  obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gv) new (.inl rfl) put_
+  have mem := set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg some_ known
+  have adm : ∃ q, admits be v.floor (wide vk) q = true := by
+    cases floored with
+    | true => exact floor_held (held_list nb hf (held _ (by simp)))
+    | false => exact ⟨Classical.choice ‹_›, rfl⟩
+  obtain ⟨q, hq⟩ := adm
+  refine ⟨.create (wide k) (wide vk) v.floor (wide cm) q, { s with accounts := put (wide k) (.vk v) s.accounts }, rfl, ?_, ?_⟩
+  · simp only [apply, get_none away, Option.isNone_none, List.contains_iff_mem.2 mem, hq, Bool.and_self, ite_true]; rfl
+  · exact ⟨⟨gl, h.good.done, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
+      ⟨li, h.within.done, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, h.done, h.reg, h.vault, h.fees, h.inbox,
+      h.slot, h.bond⟩
 
 theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s)
     {k vk m fl cm pt vk' acc' done' r : Dg} (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : m.b + 1#64 ≠ 0#64) (some_ : vk' ≠ Dg.zero)
@@ -201,7 +359,7 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
     (hf : ChainIn H Q Dg.zero (floorOf fl vk'))
     (putDone : Put H Q (slotOf (chain H (handoverOf k vk' m.b))) Dg.zero (chain H (handoverOf k vk' m.b)) c.done done')
     (held : ∀ x ∈ chain H (consentOf vk (chain H (handoverOf k vk' m.b))) :: (if m.a = tagFloor then [chain H (floorOf fl vk')] else []),
-      Held H Q cfg be c.inst x) :
+      Held H Q be c.inst x) :
     ∃ a t, exitsOf a = [] ∧ apply cfg be s a = some t ∧ Rel H Q { c with acc := acc', done := done' } t := by
   obtain ⟨sibs, hl, p, p'⟩ := id put_
   have ht := h.within.ledger.tree
@@ -239,8 +397,9 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
     simp only [Bool.and_eq_true, Bool.not_eq_true']
     exact ⟨⟨⟨by simpa using fresh.1, List.contains_iff_mem.2 mem⟩, hauth⟩, hq⟩
   · exact ⟨⟨gl, fresh.2.1, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
-      ⟨li, fresh.2.2.1, h.within.registry⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
+      ⟨li, fresh.2.2.1, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 
-#assert_std_axioms Wrote.all tick_refines deposit_refines upgrade_refines Rel.root
+#assert_std_axioms Wrote.all tick_refines deposit_refines credit_refines refund_refines register_refines create_refines upgrade_refines
+  Rel.root
 
 end PanZk.Zkvm.SolanaSquared.Book
