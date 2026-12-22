@@ -191,4 +191,6 @@ def emit (dir : String) : IO Unit := do
   B.writePlans dir
   IO.println s!"fold: {book.srcs.length} regions, {free.length} statement words of each child, bits from exports word {close.epos}"
 
+#assert_std_axioms foldProg foldBook emit
+
 end PanZk.Zkvm.SolanaSquared.Fold
