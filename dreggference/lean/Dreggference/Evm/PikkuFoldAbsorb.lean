@@ -169,27 +169,40 @@ private theorem step_ok {F : MemoryBytes} {s : FsTranscript} {t : UInt8} {p : By
 variable {ctx : CallContext} {w : World} {rank hidden : Nat} {fns : Array EvmFn}
   {R : Except Fault Frame.Exit → Prop}
 
-private def CopyInv (w : World) (s : FsTranscript) (t : UInt8) (p : Bytes)
-    (test : Nat → Prop) (u : Frame.State) :=
-  ∃ F i, Copied s t p F i ∧ test i ∧ Line w F [] u
+private theorem start_frame (F : MemoryBytes) (t : UInt8) (s : FsTranscript) :
+    FsFrame F (StartMem F t s) := by
+  unfold StartMem
+  repeat first
+    | exact FsFrame.refl _
+    | refine FsFrame.write ?_ (Or.inl (by rw [word_length]; decide))
+    | refine FsFrame.write ?_ (Or.inr (by decide))
 
-private theorem copy_loop (hR : Rejects R) (s : FsTranscript) (t : UInt8) (p : Bytes) :
-    EvmHoare fns ctx rank hidden (CopyInv w s t p fun _ => True)
-      (CopyInv w s t p fun i => i = 16) R
+private theorem copy_frame {F G : MemoryBytes} (p : FsFrame F G) (x i : Nat) :
+    FsFrame F (putHi G x i) := by
+  apply FsFrame.write _ (Or.inl (by rw [word_length]; decide))
+  exact p.write (.inr (by unfold B; omega))
+
+private def CopyInv (base : MemoryBytes) (w : World) (s : FsTranscript) (t : UInt8) (p : Bytes)
+    (test : Nat → Prop) (u : Frame.State) :=
+  ∃ F i, Copied s t p F i ∧ test i ∧ FsFrame base F ∧ Line w F [] u
+
+private theorem copy_loop (base : MemoryBytes) (hR : Rejects R) (s : FsTranscript) (t : UInt8) (p : Bytes) :
+    EvmHoare fns ctx rank hidden (CopyInv base w s t p fun _ => True)
+      (CopyInv base w s t p fun i => i = 16) R
       (whileDo (eLt (getVar 37) (pushNat 16)) copyStep) := by
-  refine hoare_while (Ib := CopyInv w s t p fun i => i < 16) hR.halt hR.err ?_ ?_ ?_
-  · exact fun _ _ ⟨F,i,h,_,l⟩ k e => ⟨F,i,h,trivial,line_stable _ _ _ _ _ l k e⟩
-  · intro u ⟨F,i,h,_,l⟩
+  refine hoare_while (Ib := CopyInv base w s t p fun i => i < 16) hR.halt hR.err ?_ ?_ ?_
+  · exact fun _ _ ⟨F,i,h,_,fr,l⟩ k e => ⟨F,i,h,trivial,fr,line_stable _ _ _ _ _ l k e⟩
+  · intro u ⟨F,i,h,_,fr,l⟩
     have run : prun ctx.calldata (eLt (getVar 37) (pushNat 16)) (F,[]) =
         some (F,[wlt i 16]) := by rw [← h.index]; rfl
     exact hoare_weaken (fun _ h => h)
       (fun _ hl => branch_line
-        (fun hn _ hr => ⟨F,i,h,(ite01_ne_zero _).mp hn,hr⟩)
-        (fun hz _ hr => ⟨F,i,h,Nat.le_antisymm h.limit (Nat.le_of_not_lt ((ite01_eq_zero _).mp hz)),hr⟩)
+        (fun hn _ hr => ⟨F,i,h,(ite01_ne_zero _).mp hn,fr,hr⟩)
+        (fun hz _ hr => ⟨F,i,h,Nat.le_antisymm h.limit (Nat.le_of_not_lt ((ite01_eq_zero _).mp hz)),fr,hr⟩)
         hl) (fun _ h => h) (prun_sound hR.halt _ run) u l
-  · intro u ⟨F,i,h,hi,l⟩
+  · intro u ⟨F,i,h,hi,fr,l⟩
     exact hoare_weaken (fun _ h => h)
-      (fun _ hl => ⟨_,_,step_ok h hi,trivial,hl⟩) (fun _ h => h)
+      (fun _ hl => ⟨_,_,step_ok h hi,trivial,copy_frame fr _ _,hl⟩) (fun _ h => h)
       (prun_sound hR.halt _ (step_run ctx.calldata _ _ _ h.high h.index hi)) u l
 
 private def beginWrites := [
@@ -327,14 +340,24 @@ private theorem prefix_run (hR : HaltOk R) {Q : Frame.State → Prop}
         rw [ha,Option.bind_some] at run
         exact hoare_seq (prun_sound hR a (F := σ.1) (st := σ.2) ha) (ih run)
 
+private theorem length_frame {F G : MemoryBytes} (p : FsFrame F G) (n : Nat) :
+    FsFrame F (afterLen G n) := by
+  unfold afterLen
+  refine FsFrame.write ?_ (.inl (by rw [word_length]; decide))
+  suffices ∀ i, FsFrame F (lenMem G n i) from this 4
+  intro i
+  induction i with
+  | zero => exact p
+  | succ i ih => exact ih.write (.inr (by unfold B; omega))
+
 /-- The complete function 6, including its header loop, given only the
     tag, payload length and payload. The incoming state is read from F. -/
-theorem fs_absorb_body (hR : Rejects R) (F : MemoryBytes) (p : Bytes)
+theorem fs_absorb_framed (hR : Rejects R) (F : MemoryBytes) (p : Bytes)
     (size : val F (32*33) = p.length) (small : 55+p.length < 2^256)
     (payload : rd F (B+55) p.length = p) :
     EvmHoare fns ctx rank hidden (Line w F [])
       (fun u => ∃ G, FsTranscript.read G =
-        (FsTranscript.read F).absorb (UInt8.ofNat (val F (32*32))) p ∧ Line w G [] u)
+        (FsTranscript.read F).absorb (UInt8.ofNat (val F (32*32))) p ∧ FsFrame F G ∧ Line w G [] u)
       R pkfFnFsAbsorb.body := by
   let s := FsTranscript.read F
   let t := UInt8.ofNat (val F (32*32))
@@ -342,14 +365,26 @@ theorem fs_absorb_body (hR : Rejects R) (F : MemoryBytes) (p : Bytes)
     (whileDo (eLt (getVar 37) (pushNat 16)) copyStep) :: (writes ++ [pkfFsCommit])))
   refine prefix_run (σ := (F,[])) (τ := (StartMem F t s,[])) hR.halt beginWrites
     (init_run ctx.calldata F) ?_
-  refine hoare_seq (hoare_weaken (fun _ h => ⟨_,0,start_ok F t p size payload,trivial,h⟩)
-    (fun _ h => h) (fun _ h => h) (copy_loop hR s t p)) ?_
-  intro u ⟨G,i,h,he,l⟩
+  refine hoare_seq (hoare_weaken (fun _ h => ⟨_,0,start_ok F t p size payload,trivial,start_frame F t s,h⟩)
+    (fun _ h => h) (fun _ h => h) (copy_loop F hR s t p)) ?_
+  intro u ⟨G,i,h,he,fr,l⟩
   change i = 16 at he
   subst i
   refine prefix_run (σ := (G,[])) (τ := (afterLen G p.length,[]))
     (y := pkfFsCommit) (ys := []) hR.halt writes (writes_run _ _ _ h.size small) ?_ u l
-  exact fs_commit hR.halt _ s t p (val_word _ _ small) (prepared h)
+  exact hoare_weaken (fun _ q => q)
+    (fun _ ⟨J,r,f,v⟩ => ⟨J,r,(length_frame fr p.length).trans f,v⟩) (fun _ q => q)
+    (fs_commit_frame hR.halt _ s t p (val_word _ _ small) (prepared h))
+
+theorem fs_absorb_body (hR : Rejects R) (F : MemoryBytes) (p : Bytes)
+    (size : val F (32*33) = p.length) (small : 55+p.length < 2^256)
+    (payload : rd F (B+55) p.length = p) :
+    EvmHoare fns ctx rank hidden (Line w F [])
+      (fun u => ∃ G, FsTranscript.read G =
+        (FsTranscript.read F).absorb (UInt8.ofNat (val F (32*32))) p ∧ Line w G [] u)
+      R pkfFnFsAbsorb.body := by
+  exact hoare_weaken (fun _ q => q) (fun _ ⟨G,r,_,l⟩ => ⟨G,r,l⟩) (fun _ q => q)
+    (fs_absorb_framed hR F p size small payload)
 
 /-- The caller gets the exact new transcript state with its original stack. -/
 theorem fs_absorb_call (hR : Rejects R) (hr : 6 < rank)
@@ -373,3 +408,4 @@ end Dreggference.Evm.PikkuFoldSeam
   Dreggference.Evm.PikkuFoldSeam.init_run
   Dreggference.Evm.PikkuFoldSeam.fs_absorb_body
   Dreggference.Evm.PikkuFoldSeam.fs_absorb_call
+  Dreggference.Evm.PikkuFoldSeam.fs_absorb_framed

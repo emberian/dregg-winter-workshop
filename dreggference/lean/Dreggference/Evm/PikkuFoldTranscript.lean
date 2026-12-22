@@ -107,11 +107,35 @@ private theorem second_input (F : Nat → UInt8) (a : Nat) (s : FsTranscript) (t
     show 3+(52+p.length) = 55+p.length by omega]
   exact h
 
+/-- Registers below the call arguments and the six trace tables through
+    the JL cache survive all transcript operations. -/
+def FsFrame (F G : Nat → UInt8) : Prop :=
+  ∀ j, j < 32*32 ∨ 0x10e0 ≤ j ∧ j < memFsScratch → G j = F j
+
+theorem FsFrame.refl (F : Nat → UInt8) : FsFrame F F := fun _ _ => rfl
+
+theorem FsFrame.trans {F G H : Nat → UInt8} (p : FsFrame F G) (q : FsFrame G H) :
+    FsFrame F H := fun j h => (q j h).trans (p j h)
+
+theorem FsFrame.write {F G : Nat → UInt8} (p : FsFrame F G) {a : Nat} {bs : Bytes}
+    (h : (32*32 ≤ a ∧ a+bs.length ≤ 0x10e0) ∨ memFsScratch ≤ a) :
+    FsFrame F (upd G a bs) := by
+  intro j hj
+  exact (upd_apart _ _ _ (by unfold memFsScratch at *; omega)).trans (p j hj)
+
+private theorem saveFrame (F : Nat → UInt8) (a b : Nat) :
+    FsFrame F (saveHashes (scratch2 F a b) a b) := by
+  unfold saveHashes scratch2 scratch1
+  repeat first
+    | exact FsFrame.refl _
+    | refine FsFrame.write ?_ (Or.inl (by rw [word_length]; decide))
+    | refine FsFrame.write ?_ (Or.inr (by decide))
+
 private theorem commit_prun (cd : Bytes) (F : Nat → UInt8) (s : FsTranscript) (t : UInt8) (p : Bytes)
     (hlen : val F (32*38) = 55+p.length)
     (hmsg : rd F memFsScratch (55+p.length) = s.message t 0 p) :
     ∃ G, prun cd pkfFsCommit (F,[]) = some (G,[]) ∧
-      FsTranscript.read G = s.absorb t p := by
+      FsTranscript.read G = s.absorb t p ∧ FsFrame F G := by
   let a := (Bytes.keccak (s.message t 0 p)).toNat
   let b := (Bytes.keccak (s.message t 1 p)).toNat
   have ha : a < 2^256 := U256.toNat_lt _
@@ -150,7 +174,7 @@ private theorem commit_prun (cd : Bytes) (F : Nat → UInt8) (s : FsTranscript) 
   have storeHi (G : Nat → UInt8) :
       prun cd (mstore (pushNat memFsSt1) (eShl (eShr (getVar 40) (pushNat 128)) (pushNat 128)))
         (G,[]) = some (upd G memFsSt1 (word (high128 (val G (32*40)))),[]) := rfl
-  refine ⟨saveHashes H a b, ?_, saved H a b ha⟩
+  refine ⟨saveHashes H a b, ?_, saved H a b ha, saveFrame F a b⟩
   have join (x y z : EvmStmt) (σ : PS) : prun cd (.seq x (.seq y z)) σ =
       (prun cd (.seq x y) σ).bind (prun cd z) := by
     simp only [prun]; cases prun cd x σ <;> rfl
@@ -169,8 +193,19 @@ theorem fs_commit {ctx : CallContext} {rank hidden : Nat} {w : World} {fns : Arr
     (hmsg : rd F memFsScratch (55+p.length) = s.message t 0 p) :
     EvmHoare fns ctx rank hidden (Line w F [])
       (fun u => ∃ G, FsTranscript.read G = s.absorb t p ∧ Line w G [] u) R pkfFsCommit := by
-  obtain ⟨G,run,eq⟩ := commit_prun ctx.calldata F s t p hlen hmsg
+  obtain ⟨G,run,eq,_⟩ := commit_prun ctx.calldata F s t p hlen hmsg
   exact hoare_weaken (fun _ h => h) (fun _ h => ⟨G,eq,h⟩) (fun _ h => h)
+    (prun_sound hR _ run)
+
+theorem fs_commit_frame {ctx : CallContext} {rank hidden : Nat} {w : World} {fns : Array EvmFn}
+    {R : Except Fault Frame.Exit → Prop} (hR : HaltOk R)
+    (F : Nat → UInt8) (s : FsTranscript) (t : UInt8) (p : Bytes)
+    (hlen : val F (32*38) = 55+p.length)
+    (hmsg : rd F memFsScratch (55+p.length) = s.message t 0 p) :
+    EvmHoare fns ctx rank hidden (Line w F [])
+      (fun u => ∃ G, FsTranscript.read G = s.absorb t p ∧ FsFrame F G ∧ Line w G [] u) R pkfFsCommit := by
+  obtain ⟨G,run,eq,frame⟩ := commit_prun ctx.calldata F s t p hlen hmsg
+  exact hoare_weaken (fun _ h => h) (fun _ h => ⟨G,eq,frame,h⟩) (fun _ h => h)
     (prun_sound hR _ run)
 
 end Dreggference.Evm.PikkuFoldSeam
@@ -178,3 +213,4 @@ end Dreggference.Evm.PikkuFoldSeam
 #assert_std_axioms
   Dreggference.Evm.PikkuFoldSeam.fs_message_len
   Dreggference.Evm.PikkuFoldSeam.fs_commit
+  Dreggference.Evm.PikkuFoldSeam.fs_commit_frame
