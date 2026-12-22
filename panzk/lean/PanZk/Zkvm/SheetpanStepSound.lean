@@ -189,7 +189,7 @@ theorem sheetpan_pow_binPcs_opening_sound
     ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length * 2 ^ 184 ≤
       (sheetpanStepCoins N).length := by
   obtain ⟨hK, hclLen, hhon, hbf⟩ := hwf
-  have h := Dsig.Spine.sheetpan_binPcs_pow_opening_sound bin320 rfl N hN b.claims none hK hclLen
+  have h := Dsig.Spine.sheetpan_binPcs_pow_opening_sound bin320 (by decide) N hN b.claims none hK hclLen
     b.laneEvals b.ringP b.finalOf b.finalEval b.wEval b.baseFoldAccepts merkleCollision [b.member]
     (fun m hm => by rw [List.mem_singleton.mp hm]; exact hhon) hbf
     (fun m hm => by rw [List.mem_singleton.mp hm]; exact Or.inl hfalse) hnocoll
