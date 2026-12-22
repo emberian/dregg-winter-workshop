@@ -424,6 +424,57 @@ pub struct ZodaProverState {
 }
 
 impl ZodaProverState {
+    /// The prover state of `plan` from its matrices and trees, wherever they were computed (here by
+    /// [`commit_zoda`], or by an accelerator that encodes and hashes on a device): `data` is `X~`
+    /// row-major (`n_r x n_c`), `x_enc` is `X_enc = G * X~` row-major (`m_r x n_c`), `y_enc_cols` is
+    /// `Y_enc = X~ * G'^T` column-major (`m_c x n_r`), and the trees are `tree_x` over the rows of
+    /// `X_enc`, `tree_y` over the columns of `Y_enc` and `tree_z` over the rows of `Z`. The shapes
+    /// and tree identifiers are checked; that the trees commit to these matrices is the caller's
+    /// construction. The commitment is the three roots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        plan: &TensorZodaPlan,
+        data: Vec<GF2_64>,
+        x_enc: Vec<GF2_64>,
+        y_enc_cols: Vec<GF2_64>,
+        tree_x: BinMerkleTree,
+        tree_y: BinMerkleTree,
+        tree_z: BinMerkleTree,
+    ) -> Result<(ZodaCommitment, Self), ZodaError> {
+        if *plan != plan.canonical()? {
+            return Err(ZodaError::Params);
+        }
+        let (nr, nc, mr, mc) = (plan.rows(), plan.cols(), plan.encoded_rows(), plan.encoded_cols());
+        if data.len() != nr * nc {
+            return Err(ZodaError::DataLength);
+        }
+        let tree_ok = |t: &BinMerkleTree, id: u64, leaves: usize| t.tree() == id && t.num_leaves() == leaves;
+        if x_enc.len() != mr * nc
+            || y_enc_cols.len() != mc * nr
+            || !tree_ok(&tree_x, TREE_ZODA_X, mr)
+            || !tree_ok(&tree_y, TREE_ZODA_Y, mc)
+            || !tree_ok(&tree_z, TREE_ZODA_Z, mr)
+        {
+            return Err(ZodaError::Shape);
+        }
+        let commitment = ZodaCommitment {
+            rt_x: tree_x.root(),
+            rt_y: tree_y.root(),
+            rt_z: tree_z.root(),
+        };
+        let state = Self {
+            plan: plan.clone(),
+            commitment,
+            data,
+            x_enc,
+            y_enc_cols,
+            tree_x,
+            tree_y,
+            tree_z,
+        };
+        Ok((commitment, state))
+    }
+
     #[inline]
     pub fn plan(&self) -> &TensorZodaPlan {
         &self.plan
@@ -692,22 +743,7 @@ pub fn commit_zoda(
     });
     let tree_z = BinMerkleTree::new(TREE_ZODA_Z, z_leaves);
 
-    let commitment = ZodaCommitment {
-        rt_x: tree_x.root(),
-        rt_y: tree_y.root(),
-        rt_z: tree_z.root(),
-    };
-    let state = ZodaProverState {
-        plan: plan.clone(),
-        commitment,
-        data: data.to_vec(),
-        x_enc,
-        y_enc_cols,
-        tree_x,
-        tree_y,
-        tree_z,
-    };
-    Ok((commitment, state))
+    ZodaProverState::from_parts(plan, data.to_vec(), x_enc, y_enc_cols, tree_x, tree_y, tree_z)
 }
 
 fn absorb_zoda_header(plan: &TensorZodaPlan, com: &ZodaCommitment, t: &mut BinTranscript) {

@@ -59,7 +59,7 @@ const MODE_SC_ROW_MSG_EXT: u32 = 6;
 const MODE_SC_ROW_FOLD_EXT: u32 = 7;
 
 #[inline(always)]
-fn check_sg32(dev: &Device) -> Result<(), Error> {
+pub(crate) fn check_sg32(dev: &Device) -> Result<(), Error> {
     if !dev.info().has_subgroup_size_control_32 {
         return Err(Error::Unsupported(
             "VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU",
@@ -69,7 +69,7 @@ fn check_sg32(dev: &Device) -> Result<(), Error> {
 }
 
 #[inline]
-fn groups_capped(dev: &Device, want: usize) -> Result<u32, Error> {
+pub(crate) fn groups_capped(dev: &Device, want: usize) -> Result<u32, Error> {
     let cap = (dev.info().max_work_group_count_x as usize).min(65535).max(1);
     to_u32(want.clamp(1, cap), "workgroups")
 }
@@ -340,7 +340,7 @@ pub(crate) fn append_bin_merkle_dispatches<'a>(
 // Möbius + LCH Additive-RS Coset Dispatches
 // ------------------------------------------------------------------------------------------------
 
-fn append_mobius_dispatches<'a>(
+pub(crate) fn append_mobius_dispatches<'a>(
     dev: &Device,
     steps: &mut Vec<Step<'a>>,
     data: &'a Buffer,
@@ -395,7 +395,7 @@ fn append_mobius_dispatches<'a>(
 /// Append LCH Additive-RS FFT dispatches over `num_rows` rows (`2^m` novel-basis coeffs -> `2^d`
 /// evaluations). Returns `false` if final codeword lands in `buf_a`, `true` if in `buf_b`.
 #[allow(clippy::too_many_arguments)]
-fn append_lch_fft_dispatches<'a>(
+pub(crate) fn append_lch_fft_dispatches<'a>(
     dev: &Device,
     steps: &mut Vec<Step<'a>>,
     coeffs: &'a Buffer,

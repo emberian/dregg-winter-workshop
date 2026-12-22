@@ -1,0 +1,59 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Transpose of a row-major `rows x cols` matrix of GF(2^64) words:
+//   dst[c * rows + r] = src[r * cols + c].
+// Tensor ZODA (src/zoda.rs) encodes the data matrix by column with the batched row encoder
+// (binpcs_lch_fft*.comp), which reads each message as one contiguous row, and commits the
+// column-encoded matrix by row: one transpose on each side. A workgroup moves one 32 x 32 tile at a
+// time through LDS (one padding word a row against bank conflicts), so a subgroup reads 32
+// consecutive words of a source row and writes 32 consecutive words of a destination row. Tiles past
+// the matrix edge (a side shorter than 32) are masked.
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint64_t dst[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint64_t tile[32][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tiles_c = (pc.cols + 31u) >> 5u;
+    uint tiles_r = (pc.rows + 31u) >> 5u;
+    uint total = tiles_c * tiles_r;
+    for (uint t = gl_WorkGroupID.x; t < total; t += gl_NumWorkGroups.x) {
+        uint tr = t / tiles_c;
+        uint tc = t - tr * tiles_c;
+        uint r0 = tr << 5u;
+        uint c0 = tc << 5u;
+        for (uint k = ty; k < 32u; k += 8u) {
+            uint r = r0 + k;
+            uint c = c0 + tx;
+            if (r < pc.rows && c < pc.cols) {
+                tile[k][tx] = src[r * pc.cols + c];
+            }
+        }
+        barrier();
+        for (uint k = ty; k < 32u; k += 8u) {
+            uint c = c0 + k;
+            uint r = r0 + tx;
+            if (r < pc.rows && c < pc.cols) {
+                dst[c * pc.rows + r] = tile[tx][k];
+            }
+        }
+        barrier();
+    }
+}

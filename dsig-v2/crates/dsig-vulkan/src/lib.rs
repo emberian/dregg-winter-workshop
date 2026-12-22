@@ -49,6 +49,7 @@ pub mod sumcheck;
 pub mod whir;
 pub mod wiring;
 pub mod zerocheck;
+pub mod zoda;
 
 pub use ffi::{Account, DeviceInfo, EngineMeter, SharedKey};
 pub(crate) use ffi::DeviceCache;
@@ -245,6 +246,7 @@ pub(crate) enum Kernel {
     DuplexRound192 = 83,
     BinPcsCodeOrder = 84,
     WordLaneRows = 85,
+    ZodaTranspose = 86,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -293,7 +295,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 86] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 87] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -380,6 +382,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 86] = [
     (spirv!("duplex_round_192"), 4, None, false, false),
     (spirv!("binpcs_code_order"), 2, None, false, false),
     (spirv!("word_lane_rows"), 3, Some(32), true, false),
+    (spirv!("zoda_transpose"), 2, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {

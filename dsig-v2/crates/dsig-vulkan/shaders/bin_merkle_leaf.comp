@@ -9,6 +9,11 @@
 // Digests are written as 6 contiguous little-endian u64 words (48 bytes, zero past w) into the
 // heap-ordered node array at node index `leaves + j`.
 //
+// A dispatch may hash one slice of a tree's leaves: `pc.first_leaf` is the index of its first leaf
+// (the address of the `j`-th leaf read is `first_leaf + j`). With `pc.dense == 0` the digest goes to
+// the heap node `leaves + first_leaf + j`; with `pc.dense != 0` to entry `first_leaf + j` of a plain
+// array of leaf digests (Tensor ZODA hashes the rows of Z one slice at a time, src/zoda.rs).
+//
 // Two input layouts via `pc.row_stride`:
 //   * `row_stride == 0`: contiguous fiber-major `rows[j * leaf_words + k]` (monolithic Stage-0
 //     GF(2^64) fibers and inner-stage BinExt fibers), staged one 17-word rate block of 64 leaves
@@ -31,6 +36,8 @@ layout(push_constant) uniform Push {
     // Words of a digest: 4, 5 or 6 (dsig_field::binmerkle::DigestWidth); the rest of its six
     // stored words are zero.
     uint digest_words;
+    uint first_leaf;
+    uint dense;
 } pc;
 
 const uint64_t BIN_DOMAIN_LEAF = 0x1Aul;
@@ -55,7 +62,8 @@ void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx) {
     }
     a[16] ^= BIN_PAD_END;
     keccak_p(a, 12u);
-    uint out_base = (pc.leaves + leaf_idx) * 6u;
+    uint node = pc.first_leaf + leaf_idx + (pc.dense != 0u ? 0u : pc.leaves);
+    uint out_base = node * 6u;
     [[unroll]] for (uint w = 0u; w < 6u; ++w) {
         nodes[out_base + w] = w < pc.digest_words ? a[w] : 0ul;
     }
@@ -74,7 +82,7 @@ void main() {
             if (j >= pc.leaves) {
                 continue;
             }
-            uint64_t addr = tree_hi | uint64_t(j);
+            uint64_t addr = tree_hi | uint64_t(pc.first_leaf + j);
             uint64_t a[25];
             [[unroll]] for (uint w = 0u; w < 25u; ++w) {
                 a[w] = 0ul;
@@ -109,7 +117,7 @@ void main() {
                 uint idx = bi * 17u + w;
                 uint leaf = wg_base + r;
                 uint64_t data = (leaf < pc.leaves && idx < pc.leaf_words) ? rows[leaf * pc.leaf_words + idx] : 0ul;
-                sh_tile[e] = message_word(idx, tree_hi | uint64_t(leaf), data);
+                sh_tile[e] = message_word(idx, tree_hi | uint64_t(pc.first_leaf + leaf), data);
             }
             barrier();
             [[unroll]] for (uint w = 0u; w < 17u; ++w) {
