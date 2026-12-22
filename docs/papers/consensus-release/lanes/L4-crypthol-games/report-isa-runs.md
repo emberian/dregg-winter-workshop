@@ -1,217 +1,317 @@
 # Six rounds for every positive f
 
-22 December 2026 · Isabelle2026 · session `Consensus_Models`
+22 December 2026 · Isabelle2026 · session `Consensus_Models`, theories `Runs_General` to `Runs_Results`
 
-At one height, all **2f + 1 correct validators** can precommit u and a correct validator can decide w ≠ u. This is a reachability result for Algorithm 1, the abstract Tendermint lock rule, and CometBFT's older lock rule. There is no conflicting decision. No single round has more than f correct precommits for u.
+For every f ≥ 1 and 3f + 1 validators of unit power, three models reach a state with the following properties. Exactly f validators are corrupt, and they were corrupted by the first f events of the run. Validator 0 is correct and has decided w in round 5. Every one of the 2f + 1 correct validators has sent a precommit for u ≠ w in some round, and in no single round did more than f of them do so. The three models are the abstract model of `Tendermint_Model` (`tstep`, exactly the relation of the four-validator theorem `round_free_binding_exposes_all`), CometBFT's lock rule (`cstep`) and the line-by-line model of Algorithm 1 (`astep`) with round-robin proposers. A second run of the line-by-line model corrupts the f validators during the execution instead. The proofs contain no `sorry` and add no axioms. The only hypothesis is `0 < f`.
 
-Here u is `False`, w is `True`, and both are valid. “Correct” means outside the final corruption set. All runs use **3f + 1 individual indices of unit weight**. The proof starts with a four-seat trace, checks it, and proves that expanding each action is a sequence of actual steps. It uses no assumption that one weighted vote is interchangeable with many individual votes.
+Here u is `False`, w is `True`, and every block is valid. "Correct" means outside the final corruption set. All runs are of 3f + 1 individual indices of unit weight. Each starts as a four-seat list, which is checked inside the logic and then expanded. The proofs show that replacing each event of a seat by the events of its members is a sequence of steps of the model with 3f + 1 validators. No vote of power f is assumed to stand for f votes.
 
-## Placement and schedule
+## 1. Static corruption in the line-by-line model: an artifact of the earlier run, now removed
 
-Use `leader r = r mod (3*f+1)`. Read seats 0, 1, 2, 3 as **G0, G1, Z, G2**, in that order. Assign indices 0 through 3 those seats, then append f − 1 triples G0, G1, Z. Equivalently, for p ≥ 4 the seat is (p − 4) mod 3. G2 is the singleton {3}. The other three groups have f members each. The proposer indices are 0,1,2,3,0,1 for f = 1 and 0,1,2,3,4,5 for f ≥ 2. In both cases the roles are G0, G1, Z, G2, G0, G1. This works for every positive f. No extra round is needed.
+The previous version of this report said the line-by-line model has no run of the schedule with the corrupt validators fixed from the start, and cited `static_four_obstruction`. That conclusion was wrong. The restriction came from how I had built the run. It is not a property of Tendermint, and it is not a property of `Tendermint_Alg1.thy` either.
 
-| Round | Proposer | Proposal and valid round | Correct prevoters for the proposed block | Correct non-nil precommitters | Distinct correct u precommitters so far |
+The model treats a faulty validator as Algorithm 1 does. In `Tendermint_Alg1.thy` a corrupt process acts only through `AByzProposal`, `AByzPrevote` and `AByzPrecommit`, which add any proposal, prevote or precommit signed by it to the sent sets. It takes no honest steps and keeps no log. `ADeliverProposal p q r v vr` accepts a sent proposal at a correct receiver p exactly when q is the proposer of round r. That is the check of lines 22 and 28, and it does not care whether q is correct. A corrupt proposer can therefore send any proposal for its round, and correct validators act on it. The adversary is as strong as the one in the abstract model.
+
+The earlier four-seat list did not use `AByzProposal`. It obtained the round-2 proposal by letting seat Z follow the algorithm up to its own proposer step and corrupting it afterwards. `static_four_obstruction` stated only that a corrupt validator takes no delivery step. That holds by design (a corrupt validator has no log to deliver into) and is irrelevant, because a corrupt proposer never needs to receive its own proposal. The requirement that "a proposer must receive its own proposal" applies to correct proposers, which act on their proposal through lines 22 or 28. The theorem has been deleted. The model is unchanged, so `astep_simulates` and every theorem of the session that depends on it stand as they were.
+
+The new four-seat list `ssix_rounds` (273 events) corrupts seat 2 with its first event. Seat 2 never starts. It signs the prevote for the proposed block in every round, signs the round-2 proposal (u with valid round 0) with `AByzProposal`, and signs the third precommit for w in round 5. The correct seats take exactly the steps of the adaptive list, except those that answered seat 2's own messages. The expanded run `ssix_many` begins with the corruption of the f members of Z, and no later event corrupts anyone (`ssix_many_from_start`). The adaptive run is kept as a second theorem (`alg1_adaptive_round_free_binding_exposes_all_general`).
+
+## 2. Proposer placement and schedule
+
+`leader r = r mod (3f+1)`. Seats 0, 1, 2, 3 are **G0, G1, Z, G2**. Validators 0 to 3 have those seats, and the validators from 4 on are assigned to G0, G1, Z in turn, so `seat p = (p − 4) mod 3` for p ≥ 4. G2 = {3}, and G0, G1, Z have f members each (`sizeG`). The proposers of rounds 0 to 5 are the validators 0,1,2,3,0,1 when f = 1 and 0,1,2,3,4,5 when f ≥ 2. Both lists have the roles G0, G1, Z, G2, G0, G1 (`leaders`). Round robin realises the six-round schedule for every f ≥ 1 with no extra rounds. In the numbering of the paper's figure (validators 0, 1, 2 correct and 3 corrupt) the proposers are the groups of validators 0, 1, 3, 2, 0, 1.
+
+| Round | Proposer | Proposal, valid round | Correct prevoters for the proposed block | Correct precommitters for a block | Correct u precommitters, rounds ≤ r |
 |---:|---|---|---|---|---:|
-| 0 | G0 | u, none | G0, G1 | G0 | f |
+| 0 | G0 | u, none | G0, G1 | G0 (u) | f |
 | 1 | G1 | w, none | G1, G2 | none | f |
-| 2 | Z | u, 0 | G0, G1 | G1 | 2f |
+| 2 | Z (corrupt) | u, 0 | G0, G1 | G1 (u) | 2f |
 | 3 | G2 | w, 1 | G0, G2 | none | 2f |
-| 4 | G0 | u, 2 | G0, G1 | G2 | 2f + 1 |
-| 5 | G1 | w, 3 | G0, G1 | G0, G1 | 2f + 1 |
+| 4 | G0 | u, 2 | G0, G1 | G2 (u) | 2f + 1 |
+| 5 | G1 | w, 3 | G0, G1 | G0, G1 (w) | 2f + 1 |
 
-In particular, the w quorums in rounds 1 and 3 use f + 1 correct prevoters and f eventual faults. Each even-round u quorum uses 2f correct prevoters and the f eventual faults. The smaller quorum still has 2f + 1 votes, exactly the threshold. The line-by-line trace delivers enough votes to each individual log, including the votes of the appropriate earlier round before line 28.
+Z prevotes the proposed block in every round and completes the precommit quorum for w in round 5. Each even round's quorum for u consists of 2f correct prevoters and Z (3f votes). Each odd round's quorum for w consists of f + 1 correct prevoters and Z, exactly 2f + 1. The correct proposers propose what the algorithm prescribes. G0 and G1 propose fresh values in rounds 0 and 1, and later proposers use their valid pair (value and round), learned through a late execution of line 36 that does not relock. The corrupt proposer of round 2 sends the proposal that a correct proposer holding the valid pair (u, 0) would send. Each nil precommit comes from line 34 followed by its prevote timeout. Each round change comes from line 47 and the precommit timeout of the current round. Every message a correct validator acts on was delivered to it under the model's rules. Each correct proposer has its own proposal in its log (`alg1_static_proposers`).
 
-The table describes Algorithm 1 and the strict abstract replay. Z also prevotes the proposed block. Z completes the precommit quorum for w in round 5. The strict CometBFT replay uses the existing `csix_rounds` with the same relabeling. Its locked outliers prevote u in rounds 1, 3, 5. G0 unlocks on the round-1 w quorum in round 3, and G1 on the round-3 w quorum in round 5. Its correct u precommitters are unchanged.
+CometBFT uses the existing `csix_rounds` with seats 2 and 3 exchanged. There a locked validator prevotes its locked block u in rounds 1, 3 and 5. G0 drops its lock on round 1's quorum for w in round 3, and G1 drops its lock on round 3's in round 5. The precommits for u are the same as above.
 
-**The stronger static version fails at f = 1.** Take any z < 4 already corrupt when round z is reached. The rotation makes z proposer, and `ADeliverProposal z z z v b` returns `None` even for a sent proposal. For example, corrupting 2 at the start rules out its round-2 self-delivery. The line-by-line model permits adaptive corruption. In the constructed trace, seat 2 starts honestly, times out to a nil precommit in round 0, learns the valid pair (u,0) through a late line 36, votes for w in round 1, and precommits nil again. It starts round 2, broadcasts its valid pair, and receives that proposal before corruption. For general f the same order holds throughout Z, with only index 2 broadcasting. Every proposer receives its own proposal. No claim is made for arbitrary fixed placements.
+## 3. The headline theorems
 
-## Why the expansion works
+These are stated at the top level of `Runs_Results`, in the form of `round_free_binding_exposes_all` in `Tendermint_Model`, with 3f + 1 for 4 and f for 1. `run`, `crun` and `arun` are the iterators of `tstep`, `cstep` and `astep` already defined in the session. The relations are the session's own, unchanged. Each of the four implies `card {j. j < 3f+1 ∧ j ∉ corr} = 2f + 1`, because the corrupt set lies below 3f + 1 and has f members.
 
-- `Runs_General` gives the four-seat event list. `Runs_Four` evaluates six consecutive pieces with proved simplification rules. The output of each is the input of the next. The auxiliary checker restricts the allowed events and checks current-round precommit timeouts. Its successful return implies the existing `arun` returns the identical state.
-- Proposals are delivered from the designated sender. G2 times out before receiving the proposal in each even round, and can still precommit u in round 4 after receiving the proposal and the quorum. A nil precommit uses line 34 followed by its scheduled prevote timeout. Line 47 sees the three permanently correct seats and schedules the precommit timeout. Late line 36 executions in rounds 0,1,2,3 give the next relevant proposer its valid pair without locking. In the underlying event model an enabled rule need not fire immediately.
-- `Runs_Lift` proves that a four-seat quorum omits at most one seat and hence loses at most f indices. The batch lemma maintains an intermediate state indexed by exactly the set of replicas that have acted. `Runs_Alg1` and `Runs_Transfer` apply it to the local transition and twice to vote deliveries, once for each receiver and once for each sender. Only the actual proposer broadcasts. Its peers acquire extra propose timers, tracked explicitly. The model's delivery, timer, lock, and once-only guards are all evaluated by `astep`.
-- `Runs_Comet` and `Runs_Csix` transfer CometBFT steps. `Runs_Strict` independently expands the existing `six_rounds`. Both exchange seats 2 and 3 to match the proposer placement, then replay strict steps. `Runs_Results` projects the actual line-by-line run with `amap` and `astep_simulates`. This simulation targets `wtstep ... False`. The independent replay uses `wtstep ... True`. They agree on every prevote and every correct precommit. The projection also contains the two early nil precommits from each eventual member of Z. The full states and event lists need not coincide.
-
-## Statement key
-
-The general results below are in locale `copies` fixing `f :: nat` with sole assumption `0 < f`. `N = 3*f+1`, `G i = seats f i`, `ones = (λ_. 1)`, `rr4 r = r mod 4`, and `all_valid = (λ_. True)`. The four-seat checks are outside that locale. The relevant abbreviations are
+**Abstract model.**
 
 ```isabelle
-small_run ≡ arun 4 ones 1 rr4 all_valid
-bigA ≡ arun N ones f leader all_valid
-bigC ≡ crun N ones f True
-bigW ≡ strictW N f
-finalT ≡ aabs many_final
-```
-
-`strictW` iterates `wtstep n ones f True` and `wplay` iterates `wtstep N ones f False`. `marks Z M` collects (sender,round) for u outside Z. `copies_of` replaces the sender by every index of that seat. `losing_pc = {(3,4),(1,2),(0,0)}` and `losing_pv = {(1,4),(0,4),(1,2),(0,2),(1,0),(0,0)}`. `history4` combines those exact sets with corruption of seat 2 and the decision by seat 0. `in_round` and `by_round` count distinct correct indices by taking the cardinality of the corresponding sender set. `outcome` says there are f corrupt indices, index 0 is correct and decides (5,True), and every index below N is corrupt or has precommitted False. The general `G` notation uses numeric seats. Thus `G 2` in the statements is Z and `G 3` is G2. The following are the theorem statements and selected supporting lemmas, with the proof bodies omitted.
-
-### Four validators
-
-The concrete trace has 299 events, returns the stated final state, and reaches it from the initial state. It has the exact decision and vote sets in the key. All six proposers have their own proposals in their logs. An already corrupt four-seat proposer cannot take its own delivery step.
-
-```isabelle
-lemma asix_length: "length asix_rounds = 299"
-
-lemma asix_runs: "small_run ainit asix_rounds = Some asix_final"
-
-lemma asix_reach: "execution.reach ainit (astep 4 ones 1 rr4 all_valid) asix_final"
-
-lemma asix_facts: "history4 (aabs asix_final)"
-
-lemma own4: "r < 6 ⟹ (r,odd r,proof_round r) ∈ l_props (a_procs asix_final (rr4 r))"
-
-theorem static_four_obstruction:
-  "z < 4 ⟹ z ∈ a_corr s ⟹ rr4 z = z ∧
-   astep 4 ones 1 rr4 all_valid s (ADeliverProposal z z z v b) = None"
-```
-
-### Group sizes and rotation
-
-Seat 3 contains one validator. Each other seat contains f. Each of the first six leaders belongs to the same seat as in the four-validator run.
-
-```isabelle
-lemma sizeG: "i < 4 ⟹ card (G i) = (if i = 3 then 1 else f)"
-
-lemma leaders: "r < 6 ⟹ seat (leader r) = rr4 r"
-```
-
-### Individual steps of Algorithm 1
-
-A successful four-seat trace accepted by `check4` lifts to an actual list of individual events, preserving the expanded logs and tracking extra timers. In particular the expanded six-round trace succeeds and reaches its final state from ainit. The real round-robin leader has its own proposal, including the required valid round, in its received log.
-
-```isabelle
-lemma aexpand_run:
-  "check4 s es = Some t ⟹ ∃D. bigA (acopy E s) (concat (map aexpand es)) = Some (acopy D t)"
-
-theorem asix_transfer:
-  "bigA ainit asix_many = Some many_final ∧ (∃D. many_final = acopy D asix_final)"
-
-theorem asix_runs_general: "bigA ainit asix_many = Some many_final"
-
-theorem asix_reach_general:
-  "execution.reach ainit (astep N ones f leader all_valid) many_final"
-
-lemma proposer_receives:
-  assumes "r < 6"
-  shows "(r, odd r, proof_round r) ∈ l_props (a_procs many_final (leader r))"
-```
-
-### Projection and decision
-
-Projection takes any successful line-by-line list from a state satisfying RI to a successful abstract list with exactly the projected endpoint. Applied to the constructed run, that endpoint is reachable and has precisely the indicated corruption, decision and u vote histories. In each model every correct validator has precommitted u by the time validator 0 decides w.
-
-```isabelle
-lemma project_run:
-  "RI s ⟹ bigA s es = Some t ⟹ wplay (aabs s) (project s es) = Some (aabs t)"
-
-theorem six_runs_general: "wplay tinit six_many = Some finalT"
-
-theorem six_reach_general:
-  "execution.reach tinit (wtstep N ones f False) (aabs many_final)"
-
-theorem six_facts_general:
-  "corr (aabs many_final) = G 2"
-  "dec (ps (aabs many_final) 0) = Some (5,True)"
-  "marks (G 2) (precommits (aabs many_final)) = copies_of losing_pc"
-  "marks (G 2) (prevotes (aabs many_final)) = copies_of losing_pv"
-
 theorem round_free_binding_exposes_all_general:
-  "execution.reach tinit (wtstep N ones f False) finalT ∧ outcome finalT"
+  assumes "0 < f"
+  shows "∃es (st :: bool tstate). run f True tinit es = Some st
+     ∧ (∃Z rest. es = map Corrupt Z @ rest ∧ distinct Z ∧ set Z = corr st ∧ (∀e ∈ set rest. ¬ corrupt_ev e))
+     ∧ execution.reach tinit (tstep f False) st
+     ∧ corr st ⊆ {..<3*f+1} ∧ card (corr st) = f
+     ∧ (∃i r. i < 3*f+1 ∧ i ∉ corr st ∧ dec (ps st i) = Some (r, True))
+     ∧ (∀j < 3*f+1. j ∉ corr st ⟶ (∃r. (j, r, Some False) ∈ precommits st))
+     ∧ {j. j < 3*f+1 ∧ (j ∈ corr st ∨ (∃r. (j, r, Some False) ∈ precommits st))} = {..<3*f+1}"
+```
 
+In English, the abstract model with 3f + 1 validators has a list of events whose every event is accepted in strict mode. Its first f events corrupt f distinct validators, and no later event corrupts anyone. Its final state is reachable. In that state the f validators are the only corrupt ones, a correct validator has decided w, and every correct validator has sent a precommit for u in some round.
+
+**CometBFT's lock rule.**
+
+```isabelle
+theorem cb_round_free_binding_exposes_all_general:
+  assumes "0 < f"
+  shows "∃es (st :: bool tstate). crun (3*f+1) (λ_. 1) f True tinit es = Some st
+     ∧ (∃Z rest. es = map CCorrupt Z @ rest ∧ distinct Z ∧ set Z = corr st ∧ (∀e ∈ set rest. ¬ ccorrupt_ev e))
+     ∧ execution.reach tinit (cstep (3*f+1) (λ_. 1) f False) st
+     ∧ corr st ⊆ {..<3*f+1} ∧ card (corr st) = f
+     ∧ (∃i r. i < 3*f+1 ∧ i ∉ corr st ∧ dec (ps st i) = Some (r, True))
+     ∧ (∀j < 3*f+1. j ∉ corr st ⟶ (∃r. (j, r, Some False) ∈ precommits st))
+     ∧ {j. j < 3*f+1 ∧ (j ∈ corr st ∨ (∃r. (j, r, Some False) ∈ precommits st))} = {..<3*f+1}"
+```
+
+The same, for the CometBFT model with unit powers and F = f, every event accepted under its strict guards.
+
+**The line-by-line model, corruption from the start.**
+
+```isabelle
 theorem alg1_round_free_binding_exposes_all_general:
-  "execution.reach ainit (astep N ones f leader all_valid) many_final ∧
-   card (a_corr many_final) = f ∧ 0 ∉ a_corr many_final ∧
-   l_decision (a_procs many_final 0) = Some (5, True) ∧
-   {p. p < N ∧ (p ∈ a_corr many_final ∨ (∃r. (p,r,Some False) ∈ a_pc many_final))} = {..<N}"
+  assumes "0 < f"
+  shows "∃es (st :: bool astate).
+       arun (3*f+1) (λ_. 1) f (λr. r mod (3*f+1)) (λ_. True) ainit es = Some st
+     ∧ (∃Z rest. es = map ACorrupt Z @ rest ∧ distinct Z ∧ set Z = a_corr st ∧ (∀e ∈ set rest. ¬ acorrupt_ev e))
+     ∧ execution.reach ainit (astep (3*f+1) (λ_. 1) f (λr. r mod (3*f+1)) (λ_. True)) st
+     ∧ a_corr st ⊆ {..<3*f+1} ∧ card (a_corr st) = f
+     ∧ (∃i r. i < 3*f+1 ∧ i ∉ a_corr st ∧ l_decision (a_procs st i) = Some (r, True))
+     ∧ (∀j < 3*f+1. j ∉ a_corr st ⟶ (∃r. (j, r, Some False) ∈ a_pc st))
+     ∧ {j. j < 3*f+1 ∧ (j ∈ a_corr st ∨ (∃r. (j, r, Some False) ∈ a_pc st))} = {..<3*f+1}"
 ```
 
-### Exact counts
+The same, for the line-by-line model of Algorithm 1 with the proposer of round r the validator r mod (3f + 1) and every block valid. Delivery, timers and once-only rules are all evaluated by `astep`.
 
-The number of distinct correct u precommitters is f through round 1, 2f through round 3, and 2f + 1 from round 4. In a single round the u prevote counts are 2f,0,2f,0,2f,0 and the u precommit counts are f,0,f,0,1,0. Both counts are zero beyond the list. Round 0 attains both upper bounds.
+**The line-by-line model, corruption during the execution.**
 
 ```isabelle
-theorem six_cumulative:
-  "card (by_round finalT r) = (if r < 2 then f else if r < 4 then 2*f else 2*f+1)"
+theorem alg1_adaptive_round_free_binding_exposes_all_general:
+  assumes "0 < f"
+  shows "∃es (st :: bool astate).
+       arun (3*f+1) (λ_. 1) f (λr. r mod (3*f+1)) (λ_. True) ainit es = Some st
+     ∧ execution.reach ainit (astep (3*f+1) (λ_. 1) f (λr. r mod (3*f+1)) (λ_. True)) st
+     ∧ a_corr st ⊆ {..<3*f+1} ∧ card (a_corr st) = f
+     ∧ (∃i r. i < 3*f+1 ∧ i ∉ a_corr st ∧ l_decision (a_procs st i) = Some (r, True))
+     ∧ (∀j < 3*f+1. j ∉ a_corr st ⟶ (∃r. (j, r, Some False) ∈ a_pc st))
+     ∧ {j. j < 3*f+1 ∧ (j ∈ a_corr st ∨ (∃r. (j, r, Some False) ∈ a_pc st))} = {..<3*f+1}"
+```
 
-theorem six_prevotes:
-  "card (in_round finalT (prevotes finalT) r) = (if r ∈ {0,2,4} then 2*f else 0)"
+Here Z follows the algorithm through rounds 0 and 1, makes the proposal of round 2 as a correct proposer and receives it, and is corrupted after that (299 events at four seats, `asix_length`).
 
-theorem six_precommits:
-  "card (in_round finalT (precommits finalT) r) =
-     (if r=0 ∨ r=2 then f else if r=4 then 1 else 0)"
+## 4. Statements inside locale `copies`
 
+Locale `copies` fixes `f :: nat` with the sole assumption `0 < f`. `N = 3*f+1`, `G i = seats f i`, `ones = (λ_. 1)`, `leader r = r mod N`, `ids i` is the increasing list of `G i`, and `G 2` is Z, `G 3` is G2. `bigA`, `bigC` and `bigW` iterate `astep N ones f leader all_valid`, `cstep N ones f True` and `wtstep N ones f True`. Their final states are `static_final` (static line-by-line run), `many_final` (adaptive), `finalS = tcopy wfinal4` (strict abstract list) and `finalC = tcopy cfinal4` (CometBFT). `finalA = aabs static_final` and `finalT = aabs many_final` are the two line-by-line states mapped to the abstract state.
+
+```isabelle
+definition outcome where
+  "outcome s ⟷ corr s ⊆ {..<N} ∧ card (corr s) = f ∧ 0 ∉ corr s ∧ dec (ps s 0) = Some (5, True) ∧
+     (∀p<N. p ∉ corr s ⟶ (∃r. (p, r, Some False) ∈ precommits s))"
+lemma outcome_correct_count: assumes "outcome s" shows "card {p. p < N ∧ p ∉ corr s} = 2*f+1"
+definition in_round where "in_round s M r = {p. p < N ∧ p ∉ corr s ∧ (p,r,Some False) ∈ M}"
+definition by_round where "by_round s r = {p. p < N ∧ p ∉ corr s ∧ (∃k≤r. (p,k,Some False) ∈ precommits s)}"
+```
+
+`in_round s M r` is the set of correct validators that sent a vote of kind M for u in round r. `by_round s r` is the set of those that precommitted u in round r or earlier. Both count distinct validators.
+
+### The abstract model
+
+```isabelle
+theorem strict_from_start: "∃rest. strict_many = map Corrupt (ids 2) @ rest ∧ (∀e ∈ set rest. ¬ corrupt_ev e)"
+theorem strict_outcome: "execution.reach tinit (wtstep N ones f True) finalS ∧ outcome finalS"
+theorem six_runs_every_f: "run f True tinit strict_many = Some finalS"
+theorem six_reach_every_f: "execution.reach tinit (tstep f False) finalS"
+```
+
+The list `strict_many` expands the existing `six_rounds` with seats 2 and 3 exchanged. It is a list of strict steps of the weighted model at unit weights. By `wtstep_tstep` it is also a list of strict steps of `tstep f`. That lemma is the converse of `tstep_is_wtstep` in strict mode, from states whose messages and corrupt validators are among the n (`tinv`).
+
+### Counts (Table 1 and the per-round counts)
+
+```isabelle
+theorem six_cumulative: "card (by_round finalS r) = (if r < 2 then f else if r < 4 then 2*f else 2*f+1)"
+theorem six_prevotes:   "card (in_round finalS (prevotes finalS) r) = (if r ∈ {0,2,4} then 2*f else 0)"
+theorem six_precommits: "card (in_round finalS (precommits finalS) r) = (if r=0 ∨ r=2 then f else if r=4 then 1 else 0)"
 theorem six_maxima:
-  "card (in_round finalT (prevotes finalT) 0) = 2*f"
-  "card (in_round finalT (prevotes finalT) r) ≤ 2*f"
-  "card (in_round finalT (precommits finalT) 0) = f"
-  "card (in_round finalT (precommits finalT) r) ≤ f"
+  "card (in_round finalS (prevotes finalS) 0) = 2*f"   "card (in_round finalS (prevotes finalS) r) ≤ 2*f"
+  "card (in_round finalS (precommits finalS) 0) = f"   "card (in_round finalS (precommits finalS) r) ≤ f"
+theorem table1_rows:
+  "card (corr finalS ∪ {p. p < N ∧ (∃r. (p, r, Some False) ∈ precommits finalS)}) = 3*f+1"
+  "card (corr finalS ∪ in_round finalS (prevotes finalS) 0) = 3*f"
+  "card (corr finalS ∪ in_round finalS (prevotes finalS) r) ≤ 3*f"
+  "card (corr finalS ∪ in_round finalS (precommits finalS) 0) = 2*f"
+  "card (corr finalS ∪ in_round finalS (precommits finalS) r) ≤ 2*f"
+  "card (corr finalS ∪ {p. p < N ∧ p ∉ corr finalS ∧ (∃r. dec (ps finalS p) = Some (r, False))}) = f"
 ```
 
-### Strict Tendermint and comparison
+In English, the correct validators that have precommitted u by the end of round r number f for r < 2, 2f for r < 4 and 2f + 1 from round 4 on. Those that prevoted u in a single round number 2f in rounds 0, 2 and 4 and none in any other round. Those that precommitted u in a single round number f in rounds 0 and 2, one in round 4 and none otherwise. The rows of `table1_rows` count the corrupt validators together with the correct ones that have sent the vote, for a key whose index conflicts with the decision w. All keys conflict when the index has no round (3f + 1). For the index (round, u) with the prevote the count is at most 3f, attained at round 0. With the precommit it is at most 2f, attained at round 0. With the validator's own decision it is f, because no correct validator has decided u (`strict_no_u_decision`, from `tm_agreement`).
 
-The four-seat strict execution expands to a strict unit-weight execution, with Z corrupt from the start. It reaches the same decision and u precommit history. At four seats and after expansion, the only extra votes in the Algorithm 1 projection are the two early nil precommits per member of Z. All three sender sets used for the counts are equal round by round.
+### The line-by-line model, corruption from the start
 
 ```isabelle
-lemma wexpand_run:
-  "strictW 4 1 s es = Some t ⟹
-    bigW (tcopy s) (concat (map wexpand es)) = Some (tcopy t)"
-
-theorem strict_runs_general: "bigW tinit strict_many = Some (tcopy wfinal4)"
-
-lemma strict_facts:
-  "corr (tcopy wfinal4) = G 2" "dec (ps (tcopy wfinal4) 0) = Some (5,True)"
-  "marks (G 2) (precommits (tcopy wfinal4)) = copies_of losing_pc"
-
-theorem strict_outcome:
-  "execution.reach tinit (wtstep N ones f True) (tcopy wfinal4) ∧ outcome (tcopy wfinal4)"
-
-lemma votes4_agree:
-  "a_pv asix_final = prevotes wfinal4"
-  "a_pc asix_final = insert (2,0,None) (insert (2,1,None) (precommits wfinal4))"
-
-theorem six_agree:
-  "prevotes finalT = prevotes (tcopy wfinal4)"
-  "precommits finalT = spread (G 2) (0,None) (spread (G 2) (1,None) (precommits (tcopy wfinal4)))"
-  "corr finalT = corr (tcopy wfinal4)"
-  "dec (ps finalT 0) = dec (ps (tcopy wfinal4) 0)"
-
-theorem strict_counts_agree:
-  "by_round (tcopy wfinal4) r = by_round finalT r"
-  "in_round (tcopy wfinal4) (prevotes (tcopy wfinal4)) r = in_round finalT (prevotes finalT) r"
-  "in_round (tcopy wfinal4) (precommits (tcopy wfinal4)) r = in_round finalT (precommits finalT) r"
+theorem ssix_transfer: "bigA ainit ssix_many = Some static_final ∧ (∃D. static_final = acopy D ssix_final)"
+theorem ssix_many_from_start: "∃rest. ssix_many = map ACorrupt (ids 2) @ rest ∧ (∀e ∈ set rest. ¬ acorrupt_ev e)"
+theorem alg1_static_reach: "execution.reach ainit (astep N ones f leader all_valid) static_final"
+theorem alg1_static_agrees:
+  "a_corr static_final = G 2" "l_decision (a_procs static_final 0) = Some (5, True)"
+  "a_pv static_final = prevotes finalS" "a_pc static_final = precommits finalS"
+theorem alg1_static_proposers:
+  "r < 6 ⟹ r ≠ 2 ⟹ leader r ∉ a_corr static_final ∧ (r, odd r, proof_round r) ∈ l_props (a_procs static_final (leader r))"
+  "leader 2 ∈ a_corr static_final" "(leader 2, 2, False, Some 0) ∈ a_props static_final"
+theorem alg1_static_counts:
+  "by_round finalA r = by_round finalS r"
+  "in_round finalA (prevotes finalA) r = in_round finalS (prevotes finalS) r"
+  "in_round finalA (precommits finalA) r = in_round finalS (precommits finalS) r"
+theorem alg1_static_projection: "wplay tinit (project ainit ssix_many) = Some finalA"
 ```
+
+The static line-by-line run sends **exactly** the prevotes and precommits of the strict abstract run. So every count above holds of it unchanged. Its image under `amap` (through `astep_simulates`) is a run of `wtstep N ones f False` that ends in `finalA`. Each correct proposer has its own proposal in its log, with the block of the schedule (u in even rounds, w in odd ones) and its valid round. The proposer of round 2 is corrupt, and the proposal (u, 0) was sent by it.
+
+### The line-by-line model, corruption during the execution
+
+```isabelle
+theorem alg1_adaptive_runs_general: "bigA ainit asix_many = Some many_final"
+theorem alg1_adaptive_reach: "execution.reach ainit (astep N ones f leader all_valid) many_final"
+theorem alg1_adaptive_agrees:
+  "a_corr many_final = G 2" "l_decision (a_procs many_final 0) = Some (5, True)"
+  "a_pv many_final = prevotes finalS"
+  "a_pc many_final = spread (G 2) (0,None) (spread (G 2) (1,None) (precommits finalS))"
+theorem alg1_adaptive_proposers: "r < 6 ⟹ (r, odd r, proof_round r) ∈ l_props (a_procs many_final (leader r))"
+theorem alg1_adaptive_counts: (the three equalities of alg1_static_counts, for finalT)
+theorem alg1_adaptive_projection: "wplay tinit (project ainit asix_many) = Some finalT"
+```
+
+The adaptive run has the same prevotes, and the same precommits apart from the nil precommits of rounds 0 and 1 that the members of Z sent while still correct.
 
 ### CometBFT
 
-Four-seat CometBFT event lists without `CPrecommitUnlock` lift to strict individual steps. The relabeled csix_rounds is such a list. Its expansion succeeds in strict mode, so it is also reachable in the ordinary mode. It corrupts Z, decides w at index 0 in round 5, and has precisely the same correct u precommit history.
+```isabelle
+theorem cb_from_start: "∃rest. csix_many = map CCorrupt (ids 2) @ rest ∧ (∀e ∈ set rest. ¬ ccorrupt_ev e)"
+theorem cb_counts:
+  "card (by_round finalC r) = (if r < 2 then f else if r < 4 then 2*f else 2*f+1)"
+  "card (in_round finalC (precommits finalC) r) = (if r=0 ∨ r=2 then f else if r=4 then 1 else 0)"
+  "card (in_round finalC (prevotes finalC) r) =
+     (if r ∈ {0,2,4} then 2*f else if r = 1 ∨ r = 3 then f else if r = 5 then 1 else 0)"
+theorem cb_table1_rows: (the six rows of table1_rows, for finalC; the same numbers)
+```
+
+Under CometBFT's rule the locked validators also prevote u in the odd rounds (G0 in round 1, G1 in round 3, G2 in round 5). The largest number of correct prevoters for u in one round is still 2f. Every row of Table 1 is the same.
+
+### Four seats and the expansion
 
 ```isabelle
-lemma cexpand_run:
-  "list_all supported es ⟹ crun 4 ones 1 True s es = Some t ⟹
-    bigC (tcopy s) (concat (map cexpand es)) = Some (tcopy t)"
-
-theorem csix_runs_general: "bigC tinit csix_many = Some (tcopy cfinal4)"
-
-lemma csix_reach_general: "execution.reach tinit (cstep N ones f False) (tcopy cfinal4)"
-
-theorem csix_facts_general:
-  "corr (tcopy cfinal4) = G 2"
-  "dec (ps (tcopy cfinal4) 0) = Some (5,True)"
-  "marks (G 2) (precommits (tcopy cfinal4)) = copies_of losing_pc"
-
-theorem cb_round_free_binding_exposes_all_general:
-  "execution.reach tinit (cstep N ones f False) (tcopy cfinal4) ∧ outcome (tcopy cfinal4)"
+lemma ssix_length: "length ssix_rounds = 273"
+lemma ssix_from_start: "ssix_rounds = ACorrupt 2 # tl ssix_rounds ∧ (∀e ∈ set (tl ssix_rounds). ¬ acorrupt_ev e)"
+lemma ssix_runs: "small_run ainit ssix_rounds = Some ssix_final"
+lemma own4s:
+  "r < 6 ⟹ r ≠ 2 ⟹ rr4 r ∉ a_corr ssix_final ∧ (r,odd r,proof_round r) ∈ l_props (a_procs ssix_final (rr4 r))"
+  "2 ∈ a_corr ssix_final" "(2, 2, False, Some 0) ∈ a_props ssix_final"
+lemma lift_AByzProposal:
+  "r < 6 ⟹ rr4 r = i ⟹ smallA s (AByzProposal i r v b) = Some t ⟹
+   bigA (acopy E s) [AByzProposal (leader r) r v b] = Some (acopy E t)"
+lemma sizeG: "i < 4 ⟹ card (G i) = (if i = 3 then 1 else f)"
+lemma leaders: "r < 6 ⟹ seat (leader r) = rr4 r"
 ```
+
+The four-seat lists are evaluated in six pieces by rewriting inside the logic. Each piece's result is the next piece's input. The auxiliary checker `check4` accepts a subset of events. It allows `AByzProposal i r` only when seat i leads round r < 6, and a precommit timeout only for the current round. Its success implies the session's `arun` returns the same state. A proposal signed by a corrupt seat for a round it leads lifts to the same proposal signed by the round's leader, which is a corrupt member of that seat (`lift_AByzProposal`). The other lifts are those of the previous version. A four-seat quorum omits at most one seat and hence at most f validators. One batch lemma runs a seat's event once for each member, and twice over for deliveries (once per receiver and once per sender). Only the actual proposer broadcasts, and the extra propose timers of its peers are tracked.
+
+## 5. Review of the statements
+
+Every statement in `Runs_Results` was read again against four questions.
+
+- **Premises.** The headline theorems assume only `0 < f`. The locale `copies` assumes the same. No statement has a premise about the run. The four-seat facts are proved by evaluation, and the general-f facts follow from them.
+- **"Every correct validator."** `outcome` previously did not say that the corrupt set lies below N, so "every validator below N is corrupt or has precommitted u" did not by itself fix the number of correct validators. It now includes `corr s ⊆ {..<N}`, and `outcome_correct_count` proves that the correct validators number 2f + 1. The headline theorems state `corr st ⊆ {..<3*f+1}` and `card (corr st) = f` next to the quantifier over all j < 3f + 1.
+- **The decided block.** It is `True` and the precommitted block is `False`. The decision is taken by a validator that is correct in the final state. Since corruption only grows, that validator was correct throughout. Row 4 of Table 1 also needs that no correct validator has decided u, and this is proved from agreement in each model.
+- **The relation.** The runs are runs of the session's `tstep`, `cstep` and `astep` from `tinit` and `ainit`, through the session's `run`, `crun` and `arun`. `wplay` and `strictW` in the run theories only iterate `wtstep`. The abstract result was previously stated for `wtstep` with unit weights. It is now also stated for `tstep f`, the relation of the four-validator theorem.
+
+Changes made because a statement was weaker than its name:
+
+- The theorem previously called `round_free_binding_exposes_all_general` was the image of the adaptive line-by-line run in the weighted model outside strict mode. It is now `alg1_adaptive_projection`. The name `round_free_binding_exposes_all_general` is now the general form of `round_free_binding_exposes_all`, in `tstep`.
+- `alg1_round_free_binding_exposes_all_general` was the adaptive run. It is now the run with corruption from the start, and the adaptive one is `alg1_adaptive_round_free_binding_exposes_all_general`.
+- `proposer_receives` included the proposer of round 2, which at that point was a corrupt validator whose log is meaningless. In the static theorem `alg1_static_proposers` it covers only correct proposers, and separately states that the round-2 proposal was sent by the corrupt proposer.
+- `static_four_obstruction` is deleted (Section 1).
+- The counts were stated for the image of the adaptive run. They are now stated for the strict abstract run, and `alg1_static_counts` and `alg1_adaptive_counts` show that both line-by-line runs give the same sets. `six_agree` and `strict_counts_agree` are replaced by `alg1_static_agrees`, `alg1_adaptive_agrees` and the two `_counts` theorems.
+
+## 6. What is not covered
+
+- The schedule is one execution. No statement is made about placements of the groups other than the one above, or about other proposer functions.
+- Only one height is modelled, as in the session.
+
+## 7. For the paper: general-f executions, machine-checked
+
+22 December 2026. Isabelle session `Consensus_Models` of the workshop tree (`docs/papers/consensus-release/isabelle/consensus_models/Runs_*.thy`, top-level theorems in `Runs_Results.thy`). Full statements are in `docs/papers/consensus-release/lanes/L4-crypthol-games/report-isa-runs.md` there. main.tex and appendix.tex were not edited.
+
+**The obstruction was not real.** The appendix (text of Theorem `thm:sixgeneral`), Table `tab:status` row 3 and Result `res:six` ("Does not cover") say that the line-by-line model has no run with the corrupt validators fixed from the start, citing `static_four_obstruction`. That is false and the theorem is deleted. In that model a corrupt validator sends any proposal, prevote or precommit (`AByzProposal`, `AByzPrevote`, `AByzPrecommit`). A correct validator accepts a proposal for round r exactly when its sender is the proposer of round r, whether or not that proposer is correct. A corrupt validator keeps no log and takes no honest step, so it never needs to receive its own proposal. The earlier run only let the future corrupt proposer behave honestly up to its proposal. A run with corruption from the start now exists, and the adaptive run is kept as a second theorem.
+
+#### Proposer placement and schedule (all three models)
+
+Validators 0–3 are the seats G0, G1, Z, G2, and the validators from 4 on are assigned to G0, G1, Z in turn. So G0, G1 and Z have f members each, G2 = {3} (`sizeG`), and Z is the corrupt group. The proposer of round r is r mod (3f+1). Rounds 0–5 have proposers 0,1,2,3,0,1 for f = 1 and 0,1,2,3,4,5 for f ≥ 2, which are always in G0, G1, Z, G2, G0, G1 (`leaders`). In the numbering of Figure 1 (validator 3 corrupt) these are the groups of validators 0, 1, 3, 2, 0, 1, as main.tex already says. The proposer of round 2 is corrupt from the start. It sends u with valid round 0, which a correct proposer holding that valid pair would send. The correct proposers propose what the algorithm prescribes, and each has its own proposal in its log (`alg1_static_proposers`).
+
+| Round | Proposer | Proposal | Correct prevoters of u | Correct precommitters of u | Correct u-precommitters in rounds ≤ r | Shares of (h, a) held, f + previous column |
+|---:|---|---|---:|---:|---:|---:|
+| 0 | G0 | u, none | 2f | f | f | 2f |
+| 1 | G1 | w, none | 0 | 0 | f | 2f |
+| 2 | Z | u, 0 | 2f | f | 2f | 3f |
+| 3 | G2 | w, 1 | 0 | 0 | 2f | 3f |
+| 4 | G0 | u, 2 | 2f | 1 | 2f + 1 | 3f + 1 |
+| 5 | G1 | w, 3 | 0 | 0 | 2f + 1 | 3f + 1 |
+
+These are theorems for the abstract model and both line-by-line runs (`six_cumulative`, `six_prevotes`, `six_precommits`, `six_maxima`, `alg1_static_counts`, `alg1_adaptive_counts`). Under CometBFT's rule the precommit columns are the same and the locked validators also prevote u in rounds 1, 3 and 5 (f, f and 1 of them). The maximum over rounds stays 2f (`cb_counts`).
+
+#### Rows of the status table (appendix.tex, `tab:status`)
+
+- **Row "Six-round execution, $f = 1$".** Unchanged. The theorems below at f = 1 give the same states with seats 2 and 3 exchanged, but the row may keep citing `round_free_binding_exposes_all` and `cb_round_free_binding_exposes_all`.
+- **Row "Six-round execution, every $f$, with the counts behind rows 2 and 3 of Table 1".** The status "checked, both lock rules, corruption from the start" is correct and can be widened. The run is now proved in the abstract model `tstep` itself, not only in its form with voting powers, and the counts cover all four rows of Table 1, not only rows 2 and 3.
+  - `round_free_binding_exposes_all_general` (abstract model, assumes 0 < f). There is a list of events of the abstract model with 3f + 1 validators, each event accepted in strict mode (`run f True`). Its first f events corrupt f distinct validators and no later event corrupts anyone. Its final state is reachable (`execution.reach tinit (tstep f False)`). In that state the corrupt validators are exactly those f, all below 3f + 1. A correct validator has decided w. Every correct validator (there are 2f + 1) has sent a precommit for u in some round. So the validators that are corrupt or have precommitted u are all 3f + 1.
+  - `cb_round_free_binding_exposes_all_general` (CometBFT model, unit powers, F = f, assumes 0 < f). The same, for `crun (3f+1) (λ_.1) f True` and `cstep … False`.
+  - `strict_outcome` (the same run in the model with powers, strict mode, at unit powers), with `six_runs_every_f` and `six_reach_every_f` giving the run in `tstep f`.
+- **Row "Six-round execution in the line-by-line model with round-robin proposers, every $f$".** The status should read "checked, corruption from the start; also checked with corruption during the execution".
+  - `alg1_round_free_binding_exposes_all_general` (assumes 0 < f). This is the same statement for the line-by-line model `astep (3f+1) (λ_.1) f (λr. r mod (3f+1)) (λ_. True)` from `ainit`, through the session's `arun`. The list of events begins with the corruption of the f validators of Z and no later event corrupts anyone. Every message a correct validator acts on is delivered under the model's rules, and timeouts fire only where the model allows. At four seats the list has 273 events (`ssix_length`).
+  - `alg1_static_agrees`. The run sends exactly the prevotes and precommits of the strict abstract run, so every count holds of it. `alg1_static_projection` shows its image under the simulation (Theorem `thm:sim`) is a run of the model with powers.
+  - `alg1_adaptive_round_free_binding_exposes_all_general`. The second run, in which Z follows the algorithm through rounds 0 and 1, makes and receives the round-2 proposal as a correct proposer, and is corrupted after that (299 events at four seats, `asix_length`). Its votes are those of the static run plus the nil precommits of rounds 0 and 1 from Z's members while correct (`alg1_adaptive_agrees`).
+
+#### Cells of Table 1 (main.tex, `tab:rules`), "any $f$" column
+
+The "Shares held" entry is the number of validators that are corrupt or are correct and have sent the vote, for a key whose index conflicts with the decision w. With two blocks every conflicting key is a key for u. The f = 1 column is the same theorems at f = 1. Each cell is proved for the abstract model (`table1_rows`) and for the CometBFT model (`cb_table1_rows`). For the two line-by-line runs the first three rows follow from `alg1_static_counts` and `alg1_adaptive_counts` and the equal corrupt sets. The fourth is not stated for them separately and follows from `alg1_agreement`.
+
+| Row | Cell | Theorem | Statement |
+|---|---|---|---|
+| precommit, (h, a) | 3f+1 | `table1_rows(1)` | the corrupt validators together with those that have precommitted u in some round number 3f + 1 |
+| prevote, (h, r, v) | 3f | `table1_rows(2,3)` | for every round r the corrupt validators together with the correct prevoters of u in round r number at most 3f, and exactly 3f in round 0 |
+| precommit, (h, r, v) | 2f | `table1_rows(4,5)` | the same for precommits: at most 2f, exactly 2f in round 0 |
+| own decision, (h, a) | f | `table1_rows(6)` | the corrupt validators together with the correct validators that have decided u number f, because no correct validator has decided u (`strict_no_u_decision`, from `tm_agreement`) |
+
+The column "Thresholds" follows from these numbers and condition (1), f + e < k with k ≤ 2f + 1, by arithmetic outside Isabelle. The sentence "the adversary holds 2f shares after round 0, 3f after round 2 and 3f + 1 after round 4" (main.tex, after Figure 1) is f plus `six_cumulative`.
+
+#### What the paper must say about static and adaptive corruption
+
+- In all three models there is a run with the f validators corrupt from the start: the first f events corrupt them and nothing else is corrupted later. The proposer of round 2 is one of them.
+- The "Does not cover" paragraph of Result `res:six` is false. It says "A run of the line-by-line model in which the corrupt validators are corrupt from the start … that model refuses the step in which a validator that is already corrupt receives its own proposal … open". It should go, with the "Assumes" sentence "In the line-by-line model the adversary corrupts the $f$ validators during the execution". The Assumes part becomes "The models only. The corrupt validators are corrupt from the start, and the timeout guards are enforced (in the line-by-line model by its timers)".
+- main.tex lines 151–153 ("… propose what the algorithm prescribes, while the adversary schedules deliveries and timeouts and corrupts the $f$ validators during the execution") should say that the f validators are corrupt from the start and that the proposer of round 2 is one of them. The correct proposers propose what the algorithm prescribes.
+- In appendix.tex, after Theorem `thm:sixgeneral`, the sentences from "The validators of the third seat follow the algorithm through rounds 0 and 1 …" to "… no counterpart with the corrupt validator fixed from the start" should be replaced. The four-validator run of (iii) is a list of 273 events (`ssix_length`) whose first event corrupts the third seat. That seat sends the round-2 proposal as a corrupt validator. A second run (299 events, `asix_length`) corrupts it after it has made that proposal as a correct validator. The theorem's item (i) may name the abstract model `tstep` itself.
+- If the paper wants a single sentence: "In each of the three models the execution exists with the $f$ corrupt validators corrupt from the start; in the line-by-line model it exists also with corruption during the execution."
+
+#### Theorem names that changed (for the `\isa{}` citations)
+
+| Cited now in appendix.tex | Use instead |
+|---|---|
+| `alg1_round_free_binding_exposes_all_general` (was the adaptive run) | same name, now the run with corruption from the start; adaptive: `alg1_adaptive_round_free_binding_exposes_all_general` |
+| `round_free_binding_exposes_all_general` (was the image of the adaptive run in the model with powers) | same name, now the abstract model `tstep`; the images are `alg1_static_projection`, `alg1_adaptive_projection` |
+| `cb_round_free_binding_exposes_all_general` | same name, now stated at top level with the run and the corruption from the start |
+| `strict_outcome`, `strict_runs_general`, `csix_runs_general`, `sizeG`, `leaders`, `asix_length`, `six_cumulative`, `six_prevotes`, `six_precommits`, `six_maxima` | unchanged names; the counts are now of the strict abstract run, which both line-by-line runs match |
+| `asix_runs_general` | `alg1_adaptive_runs_general`; static: `alg1_static_runs_general`, `ssix_length` |
+| `strict_counts_agree` | `alg1_static_counts`, `alg1_adaptive_counts` |
+| `static_four_obstruction` | deleted |
+| new | `six_runs_every_f`, `six_reach_every_f`, `table1_rows`, `cb_table1_rows`, `cb_counts`, `alg1_static_proposers`, `alg1_static_agrees`, `alg1_adaptive_agrees` |
+
+The same section is appended to `OUTLINE-NOTES.md` of the paper's directory in the pqtr repository.
 
 ## Build
 
-From `docs/papers/consensus-release/isabelle/`, the workshop command was
+From `docs/papers/consensus-release/isabelle/`:
 
-```sh
-USER_HOME=$HOME/tools/isabelle/home ~/tools/isabelle/Isabelle2026.app/bin/isabelle build -v -d . Consensus_Models
-```
+    USER_HOME=$HOME/tools/isabelle/home ~/tools/isabelle/Isabelle2026.app/bin/isabelle build -v -d . Consensus_Models
 
-The integrated private session `RUNSX_Consensus_Models` passed before the nine theory files were copied into the workshop. The live ROOT change adds only those theories to `Consensus_Models`. The new proofs use no `sorry`, `oops`, new axioms or evaluation oracle.
-
-**Passed under the real name.** Isabelle finished `Consensus_Models` in 2 min 38 s with four threads. The full command took 4 min 28 s including the parent sessions.
+The theories were developed in a private copy with every session renamed (`RUNSY_Threshold`, `RUNSY_Coupling`, `RUNSY_Models`). The integrated private session `RUNSY_Models` passed with the same theory list as `Consensus_Models`. The nine theory files were then copied into the workshop tree, where `Consensus_Models` was built once under its real name. It passed, in 8 min 45 s of wall time with the parent sessions' heaps reused. The `ROOT` entry for `Consensus_Models` already listed the nine theories and is unchanged by this revision. Five of the nine files changed (`Runs_General`, `Runs_Four`, `Runs_Alg1`, `Runs_Transfer`, `Runs_Results`).

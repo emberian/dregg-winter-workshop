@@ -217,6 +217,14 @@ lemmas lead_simp [simp] = leaders[simplified]
 lemma leader_mem: "r < 6 \<Longrightarrow> leader r \<in> G i \<longleftrightarrow> rr4 r = i"
   by (simp add: leaders)
 
+text \<open>A proposal that a corrupt seat signs for a round it leads is the same
+  proposal signed by that round's leader, a corrupt member of the seat.\<close>
+
+lemma lift_AByzProposal:
+  "r < 6 \<Longrightarrow> rr4 r = i \<Longrightarrow> smallA s (AByzProposal i r v b) = Some t \<Longrightarrow>
+   bigA (acopy E s) [AByzProposal (leader r) r v b] = Some (acopy E t)"
+  by (auto simp: acopy_def split: if_split_asm)
+
 definition spare :: "extra \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> extra" where
   "spare E i r = paint (G i)
     (\<lambda>p. if p = leader r then E p else insert (0,r) (E p)) E"

@@ -26,6 +26,7 @@ fun aexpand :: "bool aevent \<Rightarrow> bool aevent list" where
      concat (map (\<lambda>p. concat (map (\<lambda>q. [ADeliverPrevote p q r x]) (ids j))) (ids i))"
 | "aexpand (ADeliverPrecommit i j r x) =
      concat (map (\<lambda>p. concat (map (\<lambda>q. [ADeliverPrecommit p q r x]) (ids j))) (ids i))"
+| "aexpand (AByzProposal i r v b) = [AByzProposal (leader r) r v b]"
 | "aexpand _ = []"
 
 lemma aexpand_step:
@@ -46,6 +47,7 @@ lemma aexpand_step:
   apply (metis lift_ATimeoutPrevote_commit lift_ATimeoutPrevote_stale)
   apply (elim conjE; rule exI; rule lift_ATimeoutPrecommit; (assumption | rule refl | metis))
   apply (rule exI; rule lift_ACorrupt; assumption)
+  apply (elim conjE; rule exI; rule lift_AByzProposal; assumption)
   apply (rule exI; rule lift_AByzPrevote; assumption)
   apply (rule exI; rule lift_AByzPrecommit; assumption)
   done
@@ -75,6 +77,41 @@ proof -
   obtain D where d: "bigA ainit asix_many = Some (acopy D asix_final)"
     using aexpand_run[OF h, of "\<lambda>_. {}"] unfolding asix_many_def acopy_init by blast
   show ?thesis unfolding many_final_def d by auto
+qed
+
+lemma aexpand_corrupt_ev: "\<not> acorrupt_ev e \<Longrightarrow> e' \<in> set (aexpand e) \<Longrightarrow> \<not> acorrupt_ev e'"
+  by (cases e; auto)
+
+lemma concat_singletons: "concat (map (\<lambda>p. [g p]) xs) = map g xs"
+  by (induction xs) auto
+
+definition ssix_many where "ssix_many = concat (map aexpand ssix_rounds)"
+definition static_final where "static_final = the (bigA ainit ssix_many)"
+
+theorem ssix_transfer:
+  "bigA ainit ssix_many = Some static_final \<and> (\<exists>D. static_final = acopy D ssix_final)"
+proof -
+  have h: "check4 ainit ssix_rounds = Some ssix_final" unfolding ssix_eq by (rule check4_ssix)
+  obtain D where d: "bigA ainit ssix_many = Some (acopy D ssix_final)"
+    using aexpand_run[OF h, of "\<lambda>_. {}"] unfolding ssix_many_def acopy_init by blast
+  show ?thesis unfolding static_final_def d by auto
+qed
+
+text \<open>The expanded list begins with the corruption of the f members of seat 2,
+  in increasing order, and contains no other corruption.\<close>
+
+theorem ssix_many_from_start:
+  "\<exists>rest. ssix_many = map ACorrupt (ids 2) @ rest \<and> (\<forall>e \<in> set rest. \<not> acorrupt_ev e)"
+proof -
+  have s: "ssix_rounds = ACorrupt 2 # tl ssix_rounds" "\<forall>e \<in> set (tl ssix_rounds). \<not> acorrupt_ev e"
+    using ssix_from_start by blast+
+  have e: "ssix_many = concat (map aexpand (ACorrupt 2 # tl ssix_rounds))"
+    unfolding ssix_many_def by (rule arg_cong[where f="\<lambda>l. concat (map aexpand l)", OF s(1)])
+  have "ssix_many = map ACorrupt (ids 2) @ concat (map aexpand (tl ssix_rounds))"
+    unfolding e by (simp add: concat_singletons)
+  moreover have "\<forall>e \<in> set (concat (map aexpand (tl ssix_rounds))). \<not> acorrupt_ev e"
+    using s(2) aexpand_corrupt_ev by fastforce
+  ultimately show ?thesis by blast
 qed
 
 end

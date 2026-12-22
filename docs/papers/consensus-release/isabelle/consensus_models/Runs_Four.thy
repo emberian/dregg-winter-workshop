@@ -33,7 +33,7 @@ fun permitted :: "bool astate \<Rightarrow> bool aevent \<Rightarrow> bool" wher
   "permitted s (ATimeoutPrecommit i r v) = (r < 5 \<and> r = l_round (a_procs s i))"
 | "permitted s (ARule44 _) = False"
 | "permitted s (ARule55 _ _ _) = False"
-| "permitted s (AByzProposal _ _ _ _) = False"
+| "permitted s (AByzProposal i r v b) = (r < 6 \<and> rr4 r = i)"
 | "permitted s _ = True"
 
 fun check4 :: "bool astate \<Rightarrow> bool aevent list \<Rightarrow> bool astate option" where
@@ -136,12 +136,90 @@ qed
 lemma asix_length: "length asix_rounds = 299"
   by (simp add: calc4)
 
-text \<open>In the four-seat rotation, every seat proposes before the first wrap.
-  Corrupting any one at the outset would preclude its own delivery.\<close>
+section \<open>The list with seat 2 corrupt from the start\<close>
 
-theorem static_four_obstruction:
-  "z < 4 \<Longrightarrow> z \<in> a_corr s \<Longrightarrow> rr4 z = z \<and>
-   astep 4 ones 1 rr4 all_valid s (ADeliverProposal z z z v b) = None"
-  by simp
+lemmas calc4s = phase4s_def vote4s_def sstart4_def
+
+definition spart0 where "spart0 = check4 ainit (sstart4 @ phase4s 0)"
+schematic_goal srow0: "spart0 = Some ?s"
+  unfolding spart0_def
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+definition spart1 where "spart1 = check4 (the spart0) (phase4s 1)"
+schematic_goal srow1: "spart1 = Some ?s"
+  unfolding spart1_def srow0
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+definition spart2 where "spart2 = check4 (the spart1) (phase4s 2)"
+schematic_goal srow2: "spart2 = Some ?s"
+  unfolding spart2_def srow1
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+definition spart3 where "spart3 = check4 (the spart2) (phase4s 3)"
+schematic_goal srow3: "spart3 = Some ?s"
+  unfolding spart3_def srow2
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+definition spart4 where "spart4 = check4 (the spart3) (phase4s 4)"
+schematic_goal srow4: "spart4 = Some ?s"
+  unfolding spart4_def srow3
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+definition spart5 where "spart5 = check4 (the spart4) (phase4s 5)"
+schematic_goal srow5: "spart5 = Some ?s"
+  unfolding spart5_def srow4
+  by (simp add: calc4 calc4s sort_upd; rule refl)
+
+lemma check4_ssix: "check4 ainit ssix_rounds = Some (the spart5)"
+proof -
+  have eq: "ssix_rounds = (sstart4 @ phase4s 0) @ phase4s 1 @ phase4s 2 @ phase4s 3 @ phase4s 4 @ phase4s 5"
+    by (simp only: ssix_rounds_def list.map concat.simps append_Nil2 append_assoc)
+  show ?thesis unfolding eq
+    apply (rule check4_app[where t="the spart0"])
+     apply (fold spart0_def; simp only: srow0 option.sel)
+    apply (rule check4_app[where t="the spart1"])
+     apply (fold spart1_def; simp only: srow1 option.sel)
+    apply (rule check4_app[where t="the spart2"])
+     apply (fold spart2_def; simp only: srow2 option.sel)
+    apply (rule check4_app[where t="the spart3"])
+     apply (fold spart3_def; simp only: srow3 option.sel)
+    apply (rule check4_app[where t="the spart4"])
+     apply (fold spart4_def; simp only: srow4 option.sel)
+    by (fold spart5_def; simp only: srow5 option.sel)
+qed
+
+lemma ssix_eq: "ssix_final = the spart5"
+  unfolding ssix_final_def by (simp only: check4_arun[OF check4_ssix] option.sel)
+lemma ssix_runs: "small_run ainit ssix_rounds = Some ssix_final"
+  unfolding ssix_eq by (rule check4_arun[OF check4_ssix])
+lemma ssix_reach: "execution.reach ainit (astep 4 ones 1 rr4 all_valid) ssix_final"
+  by (rule arun_reach[OF execution.reach_init ssix_runs])
+
+lemma ssix_facts: "history4 (aabs ssix_final)"
+  by (simp add: history4_def ssix_eq srow5 aabs_def absl_def mark_simps losing_pc_def losing_pv_def numeral_2_eq_2)
+
+text \<open>Every correct proposer has its own proposal in its log. The proposal of
+  round 2 was sent by seat 2 while corrupt.\<close>
+
+lemma own4s:
+  "r < 6 \<Longrightarrow> r \<noteq> 2 \<Longrightarrow> rr4 r \<notin> a_corr ssix_final \<and> (r,odd r,proof_round r) \<in> l_props (a_procs ssix_final (rr4 r))"
+  "2 \<in> a_corr ssix_final" "(2, 2, False, Some 0) \<in> a_props ssix_final"
+proof -
+  assume "r < 6" "r \<noteq> 2"
+  then have "r=0 \<or> r=1 \<or> r=3 \<or> r=4 \<or> r=5" by presburger
+  then show "rr4 r \<notin> a_corr ssix_final \<and> (r,odd r,proof_round r) \<in> l_props (a_procs ssix_final (rr4 r))"
+    by (elim disjE; simp add: ssix_eq srow5 proof_round_def)
+next
+  show "2 \<in> a_corr ssix_final" "(2, 2, False, Some 0) \<in> a_props ssix_final"
+    by (simp_all add: ssix_eq srow5)
+qed
+
+text \<open>The first event corrupts seat 2, and no later event corrupts anyone.\<close>
+
+lemma ssix_from_start: "ssix_rounds = ACorrupt 2 # tl ssix_rounds \<and> (\<forall>e \<in> set (tl ssix_rounds). \<not> acorrupt_ev e)"
+  by (simp add: ssix_rounds_def calc4 calc4s)
+
+lemma ssix_length: "length ssix_rounds = 273"
+  by (simp add: ssix_rounds_def calc4 calc4s)
 
 end
