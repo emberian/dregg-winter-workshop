@@ -898,6 +898,7 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
 
   -- Every pointer and count is below 2^31, so no cell address of a table wraps or leaves the
   -- 32 bits a decoded slot holds.
+  -- The RAM table lies past the header, so its records are its own and a cell number of one is not `0`.
   -- The depth `sol_get_stack_height` answers is part of the entry state.
   let height := (← readCellsSP one (← SP.const 21#64) 1).getD 0 z
   let calls ← readCellsSP one (← SP.const callTapeCell) 1
@@ -911,6 +912,7 @@ def entrySrc : SemSrc := SP.region 0 "sbpf_entry" 3 do
     ← SP.isZero (← SP.ltu sbfVer (← SP.const 4#64)),
     ← SP.isZero (← SP.ltu entryPc numSlots),
     ← SP.isZero (← SP.ltu gaps (← SP.const 2#64)),
+    ← SP.ltu recBase (← SP.const (callTapeCell + 1#64)),
     ← SP.neZero (← SP.shr fuelBudget 31),
     ← SP.neZero (← SP.shr big 31),
     ← SP.neZero (← SP.shr lens 32),

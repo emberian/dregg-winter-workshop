@@ -24,17 +24,17 @@ set_option autoImplicit false
 set_option maxRecDepth 4000
 
 /-- The run goes on at the decoded cell `next`: the region it names, on these registers. -/
-def Arrives (b : SemBook) (mem : Heap) (sponge : SpongeRel) (next units : BitVec 64) (regs : Nat → BitVec 64)
+def Arrives (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (next units : BitVec 64) (regs : Nat → BitVec 64)
     (frame opPtr cfg ret : BitVec 64) : Prop :=
-  RunsTo b mem sponge ((mem next).1 >>> 1 &&& 31#64) next units
+  RunsTo b mem sponge K ((mem next).1 >>> 1 &&& 31#64) next units
     ((List.range 11).map regs ++ [frame, opPtr, cfg, (mem next).1, (mem next).2]) ret
 
-theorem bwp_goW {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
+theorem bwp_goW {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
     {next step frame opPtr cfg : W .u64} {regs : List (W .u64)}
     (hx : next.id < n) (hs : step.id < n) (hf : frame.id < n) (ho : opPtr.id < n) (hc : cfg.id < n)
     (hr : ∀ w ∈ regs, w.id < n) :
-    SemBWP mem sponge (BookSem b mem sponge) V g true n es (goW next step regs frame opPtr cfg) (fun w _ _ =>
-      RunsTo b mem sponge ((mem (V next.id)).1 >>> 1 &&& 31#64) (V next.id) (V step.id)
+    SemBWP mem sponge (Enters b mem sponge K) V g true n es (goW next step regs frame opPtr cfg) (fun w _ _ =>
+      RunsTo b mem sponge K ((mem (V next.id)).1 >>> 1 &&& 31#64) (V next.id) (V step.id)
         (regs.map (fun w => V w.id) ++ [V frame.id, V opPtr.id, V cfg.id, (mem (V next.id)).1, (mem (V next.id)).2])
         (V w.id)) := by
   unfold goW
@@ -57,26 +57,26 @@ theorem bwp_goW {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bit
     exact this
 
 /-- **`R_18`.** -/
-theorem ret_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} (hb : IsRegion b sysRetSrc)
+theorem ret_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} (hb : IsRegion b sysRetSrc)
     {save units x0 x1 x2 x3 x4 op cfg r0 x8 x9 ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op, cfg, r0, x8, x9] ret) :
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op, cfg, r0, x8, x9] ret) :
     let a := rec4 mem save
     let c := rec4 mem (save + 2#64)
     let d := rec4 mem (save + 4#64)
-    RunsTo b mem sponge ((mem d.2.2.2).1 >>> 1 &&& 31#64) d.2.2.2 units
+    RunsTo b mem sponge K ((mem d.2.2.2).1 >>> 1 &&& 31#64) d.2.2.2 units
       ([r0, a.1, a.2.1, a.2.2.1, a.2.2.2, c.1, c.2.1, c.2.2.1, c.2.2.2, d.1, d.2.1] ++
         [d.2.2.1, op, cfg, (mem d.2.2.2).1, (mem d.2.2.2).2]) ret := by
   refine RunsTo.lane (Q := fun ret => let a := rec4 mem save
     let c := rec4 mem (save + 2#64)
     let d := rec4 mem (save + 4#64)
-    RunsTo b mem sponge ((mem d.2.2.2).1 >>> 1 &&& 31#64) d.2.2.2 units
+    RunsTo b mem sponge K ((mem d.2.2.2).1 >>> 1 &&& 31#64) d.2.2.2 units
       ([r0, a.1, a.2.1, a.2.2.1, a.2.2.2, c.1, c.2.1, c.2.2.1, c.2.2.2, d.1, d.2.1] ++
         [d.2.2.1, op, cfg, (mem d.2.2.2).1, (mem d.2.2.2).2]) ret) hb h ?_
   intro _ V es h0 h1 hc
   have v7 : V 7 = op := hc 5 (by decide)
   have v8 : V 8 = cfg := hc 6 (by decide)
   have v9 : V 9 = r0 := hc 7 (by decide)
-  show SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es sysRetProg _
+  show SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es sysRetProg _
   unfold sysRetProg arg0W arg1W carryInW
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (bwp_hashReadW (by show 0 < 13; omega)).step ?_
@@ -134,7 +134,7 @@ def placeAt (roVaddr va : BitVec 64) : BitVec 64 := if isRam va then va else va 
 def bitN (b : Bool) (k : Nat) : BitVec 64 := if b then BitVec.ofNat 64 (2 ^ k) else 0#64
 
 /-- What a lane of the dispatcher has checked, and what it calls. -/
-def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitVec 64) : Prop :=
+def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (ret : BitVec 64) : Prop :=
   let h := x.imm
   let r := x.regs
   let n := r 3
@@ -159,7 +159,7 @@ def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitV
     (isCmpN h = true → r 4 <<< 62 = 0#64) ∧
     rec4 mem save = (r 1, r 2, r 3, r 4) ∧ rec4 mem (save + 2#64) = (r 5, r 6, r 7, r 8) ∧
     rec4 mem (save + 4#64) = (r 9, r 10, x.frame, x.d >>> 32) ∧
-    RunsTo b mem sponge
+    RunsTo b mem sponge K
       (if copy then BitVec.ofNat 64 rSysCopy else if isMemN h && some_ then BitVec.ofNat 64 rSysCmp else BitVec.ofNat 64 rSysRet)
       save (x.units + tick + cost)
       [if nil then r 4 else if isCmpN h then placeAt roVaddr (r 1) else r 1,
@@ -177,11 +177,11 @@ def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitV
 def isInvokeN (h : BitVec 64) : Bool := decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)
 
 /-- What a lane of the dispatcher that starts a recorded call has saved, and what it calls. -/
-def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitVec 64) : Prop :=
+def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (ret : BitVec 64) : Prop :=
   let r := x.regs
   ∃ save x0 x1 x2 x3 x4 : BitVec 64, rec4 mem save = (r 1, r 2, r 3, r 4) ∧ rec4 mem (save + 2#64) = (r 5, r 6, r 7, r 8) ∧
     rec4 mem (save + 4#64) = (r 9, r 10, x.frame, x.d >>> 32) ∧
-    RunsTo b mem sponge (BitVec.ofNat 64 rRec) save (x.units + tick)
+    RunsTo b mem sponge K (BitVec.ofNat 64 rRec) save (x.units + tick)
       [x0, x1, x2, x3, x4, x.opPtr, x.cfg, x.imm, (mem (x.cfg + 2#64)).2, (mem (sbpfCfgCell + 2#64)).2 + 0x400000000#64] ret
 
 theorem invoke_not_served {h : BitVec 64} (hi : isInvokeN h = true) : (isMemN h || isLogN h || isHeightN h) = false := by
@@ -754,9 +754,9 @@ theorem wp_routeRecW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Na
   rw [v3] at v4
   exact SemWP.pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, v2, v4, v5⟩
 
-theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} {x : In} (h : Holds V x) :
-    SemBWP mem sponge (BookSem b mem sponge) V ⟨18⟩ true 19 es sysProg (fun w _ _ =>
-      if isInvokeN x.imm then InvokeLane b mem sponge x (V w.id) else SysLane b mem sponge x (V w.id)) := by
+theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt} {x : In} (h : Holds V x) :
+    SemBWP mem sponge (Enters b mem sponge K) V ⟨18⟩ true 19 es sysProg (fun w _ _ =>
+      if isInvokeN x.imm then InvokeLane b mem sponge K x (V w.id) else SysLane b mem sponge K x (V w.id)) := by
   unfold sysProg
   rw [stateW_eq, sem_pure_bind]
   have hdid : V st₀.d.id = x.d := h.d
@@ -937,10 +937,10 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   simpa [show (56 : UInt8).toNat = 56 from rfl] using y2
 
 /-- **`R_15`.** -/
-theorem sys_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} (hb : IsRegion b sysSrc) {x : In} {ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
-    if isInvokeN x.imm then InvokeLane b mem sponge x ret else SysLane b mem sponge x ret :=
-  RunsTo.lane (Q := fun ret => if isInvokeN x.imm then InvokeLane b mem sponge x ret else SysLane b mem sponge x ret) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
+theorem sys_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} (hb : IsRegion b sysSrc) {x : In} {ret : BitVec 64}
+    (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
+    if isInvokeN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret :=
+  RunsTo.lane1 (Q := fun ret => if isInvokeN x.imm then InvokeLane b mem sponge K x ret else SysLane b mem sponge K x ret) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
 
 end PanZk.Zkvm.SbpfChipletSound
 

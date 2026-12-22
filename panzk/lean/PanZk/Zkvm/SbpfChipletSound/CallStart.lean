@@ -25,10 +25,10 @@ open SysM
 set_option autoImplicit false
 set_option maxRecDepth 4000
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt}
 
 /-- What a lane has checked, and where it goes. -/
-def RecLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units op cfg number recBase fin ret : BitVec 64) : Prop :=
+def RecLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units op cfg number recBase fin ret : BitVec 64) : Prop :=
   let at_ := (mem (cfg + 4#64)).2
   let charge := (mem (at_ + 1#64)).1
   let now := units &&& 0xFFFFFFFF#64
@@ -36,7 +36,7 @@ def RecLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units op cfg n
   mem at_ = (number, now) ∧ charge >>> 31 = 0#64 ∧ (now + charge).toNat ≤ (mem budgetCell).1.toNat ∧
     (mem (at_ + 1#64)).2 = r.1 ∧ mem (at_ + 2#64) = (r.2.1, r.2.2.1) ∧
     mem (at_ + 3#64) = (r.2.2.2, (rec4 mem (save + 2#64)).1) ∧
-    RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save (units + charge)
+    RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save (units + charge)
       [at_ + 4#64, 0#64, 0#64, 0#64, 0#64, op, cfg, 0#64, recBase, fin] ret
 
 theorem bwp_argsW {CallOk : SRec → Prop} {g : W .mask} {n : Nat} {save at_ a1 : W .u64} (h1 : save.id < n) (h2 : at_.id < n)
@@ -96,8 +96,8 @@ theorem bwp_argsW {CallOk : SRec → Prop} {g : W .mask} {n : Nat} {save at_ a1 
   rw [← g1, ← g2, ← g3, ← g4, ← g5, ← k4, ← k5, ← k6, ← k7, ← k8, u7, t7, u9, t9]
   exact ⟨rfl, rfl, rfl⟩
 
-theorem rec_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es recProg (fun w _ _ =>
-    RecLane b mem sponge (V 0) (V 1) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
+theorem rec_wp : SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es recProg (fun w _ _ =>
+    RecLane b mem sponge K (V 0) (V 1) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
   unfold recProg arg0W arg1W carryInW badBit
   -- Not `simp only [sem_pure_bind]`: it takes 40 s on this program.
   iterate 7 rw [sem_pure_bind]
@@ -191,11 +191,11 @@ theorem rec_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es 
 /-- **`R_19`.** -/
 theorem rec_lane (hb : IsRegion b (SemM.regionC rRec "sbpf_rec" 1 sysCarry recProg))
     {save units x0 x1 x2 x3 x4 op cfg number recBase fin ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRec) save units [x0, x1, x2, x3, x4, op, cfg, number, recBase, fin] ret) :
-    RecLane b mem sponge save units op cfg number recBase fin ret := by
-  refine RunsTo.lane (Q := RecLane b mem sponge save units op cfg number recBase fin) hb h ?_
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRec) save units [x0, x1, x2, x3, x4, op, cfg, number, recBase, fin] ret) :
+    RecLane b mem sponge K save units op cfg number recBase fin ret := by
+  refine RunsTo.lane (Q := RecLane b mem sponge K save units op cfg number recBase fin) hb h ?_
   intro _ V es h0 h1 hc
-  have key := rec_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := rec_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   obtain ⟨_, _, _, _, _, c5, c6, c7, c8, c9⟩ := carry_at hc
   rw [h0, h1, c5, c6, c7, c8, c9] at key
   exact key

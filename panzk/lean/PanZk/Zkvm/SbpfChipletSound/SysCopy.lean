@@ -23,12 +23,12 @@ open SysM
 
 set_option autoImplicit false
 
-theorem bwp_goTo {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {gv : Bool} {n : Nat}
+theorem bwp_goTo {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {g : W .mask} {gv : Bool} {n : Nat}
     {es : ESt} (adj : Bool) {r : Nat} {save units : W .u64} {carry : List (W .u64)} (h0 : save.id < n) (h1 : units.id < n)
     (hc : ∀ w ∈ carry, w.id < n) :
-    SemBWP mem sponge (BookSem b mem sponge) V g gv n es
+    SemBWP mem sponge (Enters b mem sponge K) V g gv n es
       (do let k ← regionW r; if adj then callNextW k save units carry else callW k save units carry) (fun w n' _ =>
-        n < n' ∧ w.id < n' ∧ (gv = true → RunsTo b mem sponge (BitVec.ofNat 64 r) (V save.id) (V units.id)
+        n < n' ∧ w.id < n' ∧ (gv = true → RunsTo b mem sponge K (BitVec.ofNat 64 r) (V save.id) (V units.id)
           (carry.map fun w => V w.id) (V w.id))) := by
   unfold regionW
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
@@ -44,7 +44,7 @@ theorem bwp_goTo {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bi
     exact ⟨by omega, b2, fun h => .of_call (v1 ▸ v2 h)⟩
 
 /-- What a copy lane has checked, and where it goes. -/
-def CopyLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units dst src len1 mode aux op cfg r0 recBase fin ret :
+def CopyLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units dst src len1 mode aux op cfg r0 recBase fin ret :
     BitVec 64) : Prop :=
   let down := mode.getLsbD 0
   let ram := mode.getLsbD 1
@@ -60,15 +60,15 @@ def CopyLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units dst src
     (on = false → y = aux) ∧
     Access mem recBase own key old (old ^^^ ((old ^^^ y) &&& spanMask cd (cd + t1))) ∧
     key >>> 1 = alignW cd >>> 1 ∧ (key.getLsbD 0 = true → (cd + t1).toNat < fin.toNat) ∧
-    RunsTo b mem sponge (BitVec.ofNat 64 (if laneRoom down dst len1 < len1 then rSysCopy else rSysRet)) save units
+    RunsTo b mem sponge K (BitVec.ofNat 64 (if laneRoom down dst len1 < len1 then rSysCopy else rSysRet)) save units
       [dst + step, src + step, len1 - t1 - 1#64, mode, aux, own + 2#64, cfg, r0, recBase, fin] ret
 
 theorem maskAnd (x : BitVec 64) (b : Bool) : x &&& maskOf b = if b then x else 0#64 := by
   rw [BitVec.and_comm]; exact mask_and b x
 
-theorem copy_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} :
-    SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es sysCopyProg (fun w _ _ =>
-      CopyLane b mem sponge (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
+theorem copy_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt} :
+    SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es sysCopyProg (fun w _ _ =>
+      CopyLane b mem sponge K (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
   unfold sysCopyProg arg0W arg1W carryInW
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (SemBWP.of_semWP (wp_flagW (k := 0) (by decide) (by dsimp only; omega))).step ?_
@@ -191,9 +191,9 @@ theorem copy_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bit
     rcases hw with e | e | e | e | e | e | e | e | e | e <;> subst e <;> (try dsimp only) <;> omega
   refine (bwp_ifW (b := decide ((V room.id).toNat < (V 4).toNat))
     (P := fun w n' _ => w.id < n' ∧ (decide ((V room.id).toNat < (V 4).toNat) = true →
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) (V 0) (V 1) (carry.map fun w => V w.id) (V w.id)))
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) (V 0) (V 1) (carry.map fun w => V w.id) (V w.id)))
     (Q := fun w n' _ => w.id < n' ∧ (decide ((V room.id).toNat < (V 4).toNat) = false →
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) (V 0) (V 1) (carry.map fun w => V w.id) (V w.id)))
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) (V 0) (V 1) (carry.map fun w => V w.id) (V w.id)))
     (by omega) v10 ?_ ?_ ?_)
   · intro g' n0 e0 h0
     refine (bwp_goTo true (save := ⟨0⟩) (units := ⟨1⟩) (carry := carry) (by dsimp only; omega) (by dsimp only; omega) (hcb h0)).weaken ?_
@@ -205,7 +205,7 @@ theorem copy_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bit
     refine (SemBWP.of_semWP (wp_muxW (by omega) (by omega) (by omega))).weaken ?_
     intro w m3 _ _ ⟨_, _, _, vw⟩
     rw [v10, maskOf_getLsbD_zero] at vw
-    have hrun : RunsTo b mem sponge
+    have hrun : RunsTo b mem sponge K
         (BitVec.ofNat 64 (if laneRoom ((V 5).getLsbD 0) (V 2) (V 4) < V 4 then rSysCopy else rSysRet)) (V 0) (V 1)
         (carry.map fun w => V w.id) (V w.id) := by
       rw [← hroom, vw]
@@ -231,14 +231,14 @@ theorem copy_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bit
     · rw [v19, ho]; rfl
 
 /-- **`R_16`.** -/
-theorem copy_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} (hb : IsRegion b sysCopySrc)
+theorem copy_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} (hb : IsRegion b sysCopySrc)
     {save units dst src len1 mode aux op cfg r0 recBase fin ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [dst, src, len1, mode, aux, op, cfg, r0, recBase, fin] ret) :
-    CopyLane b mem sponge save units dst src len1 mode aux op cfg r0 recBase fin ret := by
-  refine RunsTo.lane (Q := CopyLane b mem sponge save units dst src len1 mode aux op cfg r0 recBase fin) hb h ?_
+    CopyLane b mem sponge K save units dst src len1 mode aux op cfg r0 recBase fin ret := by
+  refine RunsTo.lane (Q := CopyLane b mem sponge K save units dst src len1 mode aux op cfg r0 recBase fin) hb h ?_
   intro _ V es h0 h1 hc
-  have key := copy_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := copy_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   rw [h0, h1, show V 2 = dst from hc 0 (by decide), show V 3 = src from hc 1 (by decide),
     show V 4 = len1 from hc 2 (by decide), show V 5 = mode from hc 3 (by decide), show V 6 = aux from hc 4 (by decide),
     show V 7 = op from hc 5 (by decide), show V 8 = cfg from hc 6 (by decide), show V 9 = r0 from hc 7 (by decide),

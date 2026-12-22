@@ -206,11 +206,11 @@ theorem addr_split (cs : Word) {j : Nat} (hj : j < 8) :
 
 /-! ## A window's bytes -/
 
-variable {mem : Heap} {cfg : Cfg} {recBase own fin : Word}
+variable {mem : Heap} {cfg : Cfg} {m₀ : Bytes} {recBase own fin : Word}
 
-theorem oneRead {a last v : Word} {m : Bytes} (hf : Fits cfg) (hfin : IsEnd cfg fin) (hr : RamAt mem cfg recBase own m)
+theorem oneRead {a last v : Word} {m : Bytes} (hf : Fits cfg) (hfin : IsEnd cfg fin) (hr : RamAt mem cfg m₀ recBase own m)
     (h : OneRead mem recBase own (alignW a) fin last v) :
-    RamAt mem cfg recBase (own + 2#64) m ∧ a.toNat ≤ 0x500000008 ∧
+    RamAt mem cfg m₀ recBase (own + 2#64) m ∧ a.toNat ≤ 0x500000008 ∧
       ∀ k < 8, a.toNat / 8 * 8 + k ≤ last.toNat →
         byteOf v k = m (alignW a + BitVec.ofNat 64 k) ∧ ramOk cfg (alignW a + BitVec.ofNat 64 k) 1 = true := by
   obtain ⟨key, h1, h2, h3⟩ := h
@@ -229,8 +229,8 @@ theorem alignW_idem8 (a : Word) : alignW (alignW a + 8#64) = alignW a + 8#64 := 
 
 /-- **A window of RAM.** -/
 theorem window_ram {roBase cs t1 z : Word} {m : Bytes} (hf : Fits cfg) (hfin : IsEnd cfg fin)
-    (hr : RamAt mem cfg recBase own m) (ht : t1.toNat ≤ 7) (h : WindowIs mem true recBase own roBase fin cs t1 z) :
-    RamAt mem cfg recBase (own + windowRecs true cs t1) m ∧ ∃ lo hi : Word, z = splice lo hi cs ∧
+    (hr : RamAt mem cfg m₀ recBase own m) (ht : t1.toNat ≤ 7) (h : WindowIs mem true recBase own roBase fin cs t1 z) :
+    RamAt mem cfg m₀ recBase (own + windowRecs true cs t1) m ∧ ∃ lo hi : Word, z = splice lo hi cs ∧
       ∀ j ≤ t1.toNat, byteOf (window lo hi cs) j = m (cs + BitVec.ofNat 64 j) ∧
         ramOk cfg (cs + BitVec.ofNat 64 j) 1 = true := by
   obtain ⟨lo, hi, hz, h⟩ := h
@@ -239,7 +239,7 @@ theorem window_ram {roBase cs t1 z : Word} {m : Bytes} (hf : Fits cfg) (hfin : I
   obtain ⟨r0, b0, v0⟩ := oneRead hf hfin hr h0
   have hlast : (cs + t1).toNat = cs.toNat + t1.toNat := by rw [BitVec.toNat_add]; omega
   rw [crosses_iff cs t1 ht] at h1
-  have hsecond : 8 ≤ cs.toNat % 8 + t1.toNat → RamAt mem cfg recBase (own + 2#64 + 2#64) m ∧ ∀ k < 8,
+  have hsecond : 8 ≤ cs.toNat % 8 + t1.toNat → RamAt mem cfg m₀ recBase (own + 2#64 + 2#64) m ∧ ∀ k < 8,
       cs.toNat / 8 * 8 + 8 + k ≤ cs.toNat + t1.toNat →
         byteOf hi k = m (alignW cs + 8#64 + BitVec.ofNat 64 k) ∧
           ramOk cfg (alignW cs + 8#64 + BitVec.ofNat 64 k) 1 = true := by
@@ -309,11 +309,11 @@ theorem byteOf_turn {lo hi cs cd : Word} {j : Nat} (h : cd.toNat % 8 + j < 8) :
 
 /-- **The store of a lane.** `y` has the bytes `rd` holds from `cs` at the positions of `cd` on. -/
 theorem store_step {cd cs t1 key old y : Word} {m rd : Bytes} (hf : Fits cfg) (hfin : IsEnd cfg fin)
-    (hr : RamAt mem cfg recBase own m) (h8 : cd.toNat % 8 + t1.toNat ≤ 7)
+    (hr : RamAt mem cfg m₀ recBase own m) (h8 : cd.toNat % 8 + t1.toNat ≤ 7)
     (ha : Access mem recBase own key old (old ^^^ ((old ^^^ y) &&& spanMask cd (cd + t1))))
     (hk : key >>> 1 = alignW cd >>> 1) (ht : key.getLsbD 0 = true → (cd + t1).toNat < fin.toNat)
     (hy : ∀ j ≤ t1.toNat, byteOf y (cd.toNat % 8 + j) = rd (cs + BitVec.ofNat 64 j)) :
-    RamAt mem cfg recBase (own + 2#64) (blit m rd cd cs (t1.toNat + 1)) ∧ Mapped cfg cd (t1.toNat + 1) := by
+    RamAt mem cfg m₀ recBase (own + 2#64) (blit m rd cd cs (t1.toNat + 1)) ∧ Mapped cfg cd (t1.toNat + 1) := by
   obtain ⟨k1, k2, k3⟩ := hr.access hf ha
   have he := key_word hk
   have hw := congrArg BitVec.toNat he

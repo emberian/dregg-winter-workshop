@@ -1682,6 +1682,11 @@ pub fn prove_sbpf_shard_zk_vulkan(
     ))
 }
 
+/// The least fuel limit a proof is refused at. The book counts compute units in half a word, and a
+/// lane pays one unit of fuel, so below this the count cannot wrap: `hFuel` of
+/// `PanZk.Zkvm.SbpfChipletSound.callBook_trace_sound`.
+pub const SBPF_MAX_SEM_FUEL: u64 = 1 << 31;
+
 /// Cryptographically verify an [`SbpfShardProof`] against `expected_io` and `expected_profile`.
 pub fn verify_sbpf_shard_zk(
     expected_io: &SbpfPublicIo,
@@ -1720,6 +1725,9 @@ pub fn verify_sbpf_shard_zk(
         || st.settled_root != want_settled
     {
         return Err(SbpfZkError::PublicIoMismatch("SemVmStatement pins or settled_root mismatch"));
+    }
+    if st.fuel_limit >= SBPF_MAX_SEM_FUEL {
+        return Err(SbpfZkError::PublicIoMismatch("fuel limit at or above 2^31 lanes"));
     }
     let prog = pinned_sbpf_zk_exec_program()?;
     prog.verify(st, &proof.zk_proof, &SemHidingPolicy::new(expected_profile, Destination::Offchain))?;

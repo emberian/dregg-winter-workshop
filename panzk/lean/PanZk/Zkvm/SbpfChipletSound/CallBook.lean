@@ -8,7 +8,7 @@ import PanZk.Zkvm.SbpfChipletSound.SysBook
 `callBook` has the families, the syscall regions and the regions of a recorded call. `syscall_exec`: a run of it
 that does not trap and enters `sbpf_sys` at a `callSyscall`, with the cells of a tape of records at the
 configuration's next cell, goes on at the next slot in the state the word machine gives, where an invocation
-is answered by the tape's next record (`tapeSys`) and every other number by the machine itself (`builtinSys`).
+is answered by the tape's next record (`tapeSys`) and every other number by the machine itself (`servedSys`).
 -/
 
 namespace PanZk.Zkvm.SbpfChipletSound
@@ -33,32 +33,33 @@ theorem isInvokeN_iff (h : BitVec 32) : isInvokeN (h.setWidth 64) = isInvocation
   rw [show (0xa22b9c85#64 : Word) = (0xa22b9c85#32).setWidth 64 from rfl,
     show (0xd7449092#64 : Word) = (0xd7449092#32).setWidth 64 from rfl, decide_eq_decide.2 (key _), decide_eq_decide.2 (key _)]
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {sc : SysCfg} {ro : Bytes}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {tapeEnd : Word} {sc : SysCfg} {ro : Bytes}
 
 /-- **A syscall of the book is the word machine's**, with a tape for its invocations. -/
 theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
     (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 : IsRegion b recChunkSrc)
     (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St} {dec ret : Word}
     {hash : BitVec 32} {tape : List CallRecord} (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg dec x s)
-    (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
+    (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
     (himm : x.imm = hash.setWidth 64) (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
-    (ht : TapeAt mem x.cfg tape) (small : ∀ r ∈ tape, r.Small)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
+    (ht : TapeAt mem tapeEnd x.cfg tape) (small : ∀ r ∈ tape, r.Small)
+    (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In) (rest : List CallRecord),
-      SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (builtinSys cfg sc ro) tape.head?) (.callSyscall hash) s =
+      SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) (.callSyscall hash) s =
         some (.cont s') ∧
       tape = (if isInvocation hash then tape.take 1 else []) ++ rest ∧ (isInvocation hash = true → tape ≠ []) ∧
       StAt mem cfg dec x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
-      RamAt mem cfg (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧ TapeAt mem x'.cfg rest ∧ RunsAt b mem sponge x' ret := by
+      (mem (x'.cfg + 2#64)).2 = (mem (x.cfg + 2#64)).2 ∧
+      RamAt mem cfg m₀ (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧ TapeAt mem tapeEnd x'.cfg rest ∧ RunsAt b mem sponge K x' ret := by
   cases hi : isInvocation hash
   · -- A syscall the machine computes.
     obtain ⟨s', x', g1, g2, g3, g4, g5, g6⟩ := sys_exec hb15 hb16 hb17 hb18 he hs hr himm
       (by rw [isInvokeN_iff]; exact hi) hd hpc h
-    refine ⟨s', x', tape, ?_, by simp, fun h => absurd h (by decide), g2, by rw [g3]; exact he, g4, by rw [g3]; exact g5,
+    refine ⟨s', x', tape, ?_, by simp, fun h => absurd h (by decide), g2, by rw [g3]; exact he, g4, by rw [g3], by rw [g3]; exact g5,
       by unfold TapeAt; rw [g3]; exact ht, g6⟩
     rw [← g1]
-    show (tapeSys cfg ro isInvocation (builtinSys cfg sc ro) tape.head? hash _).map _ = _
+    show (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head? hash _).map _ = _
     unfold tapeSys
     rw [hi]
     rfl
@@ -72,9 +73,9 @@ theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (
       have := he.fits.input
       simp only [BitVec.toNat_ofNat]; omega
     obtain ⟨r, rest, s', x', e, _, g1, g2, g3, g4, g5, g6, g7, g8⟩ := rec_exec hb18 hb19 hb20 hb21 hb22
-      (base := builtinSys cfg sc ro) (recorded := isInvocation) he hfin hs hcu hr ⟨sv1, sv2, sv3⟩ hd hpc
+      (base := servedSys cfg sc ro) (recorded := isInvocation) he hfin hs hcu hr ⟨sv1, sv2, sv3⟩ hd hpc
       (by intro e; rw [e] at hi; exact absurd hi (by decide)) hi ht small hrun
-    refine ⟨s', x', rest, g1, by rw [e]; rfl, fun _ => by rw [e]; exact List.cons_ne_nil _ _, g2, g3, g5, by rw [g4]; exact g6, g7, g8⟩
+    refine ⟨s', x', rest, g1, by rw [e]; rfl, fun _ => by rw [e]; exact List.cons_ne_nil _ _, g2, g3, g5, by rw [g4], by rw [g4]; exact g6, g7, g8⟩
 
 /-! ## The book -/
 

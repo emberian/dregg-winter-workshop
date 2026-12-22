@@ -25,7 +25,7 @@ open SysM
 set_option autoImplicit false
 set_option maxRecDepth 4000
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt}
 
 theorem even_xor {x : BitVec 64} (h : x &&& 1#64 = 0#64) : x ^^^ 1#64 = x + 1#64 := by
   rw [BitVec.add_eq_or_of_and_eq_zero x 1#64 h]
@@ -56,12 +56,12 @@ structure CfgCopy (mem : Heap) (c c' next : BitVec 64) : Prop where
   next : (mem (c' + 4#64)).2 = next
 
 /-- Where a lane goes. -/
-def EndLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units next op cfg r0 ret : BitVec 64) : Prop :=
+def EndLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units next op cfg r0 ret : BitVec 64) : Prop :=
   ∃ c' : BitVec 64, CfgCopy mem cfg c' next ∧
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [0#64, 0#64, 0#64, 0#64, 0#64, op, c', r0, 0#64, 0#64] ret
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [0#64, 0#64, 0#64, 0#64, 0#64, op, c', r0, 0#64, 0#64] ret
 
-theorem end_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es recEndProg (fun w _ _ =>
-    EndLane b mem sponge (V 0) (V 1) (V 2) (V 7) (V 8) (V 9) (V w.id)) := by
+theorem end_wp : SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es recEndProg (fun w _ _ =>
+    EndLane b mem sponge K (V 0) (V 1) (V 2) (V 7) (V 8) (V 9) (V w.id)) := by
   unfold recEndProg arg0W arg1W carryInW
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (bwp_consReadW (p := (⟨8⟩ : W .u64).toConsPtr) (by dsimp only [W.toConsPtr]; omega)).step ?_
@@ -159,11 +159,11 @@ theorem end_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es 
 /-- **`R_22`.** -/
 theorem end_lane (hb : IsRegion b (SemM.regionC rRecEnd "sbpf_rec_end" 1 sysCarry recEndProg))
     {save units next x1 x2 x3 x4 op cfg r0 x8 x9 ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRecEnd) save units [next, x1, x2, x3, x4, op, cfg, r0, x8, x9] ret) :
-    EndLane b mem sponge save units next op cfg r0 ret := by
-  refine RunsTo.lane (Q := EndLane b mem sponge save units next op cfg r0) hb h ?_
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRecEnd) save units [next, x1, x2, x3, x4, op, cfg, r0, x8, x9] ret) :
+    EndLane b mem sponge K save units next op cfg r0 ret := by
+  refine RunsTo.lane (Q := EndLane b mem sponge K save units next op cfg r0) hb h ?_
   intro _ V es h0 h1 hc
-  have key := end_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := end_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   obtain ⟨c0, _, _, _, _, c5, c6, c7, _, _⟩ := carry_at hc
   rw [h0, h1, c0, c5, c6, c7] at key
   exact key

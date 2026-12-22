@@ -25,7 +25,7 @@ open SysM
 set_option autoImplicit false
 set_option maxRecDepth 4000
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt}
 
 private theorem wp_sar63 {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {a : W .u64} (ha : a.id < n) :
     SemWP V g gVal n es (sarW a 63) (fun w n' es' =>
@@ -45,21 +45,21 @@ private theorem wp_sar63 {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n 
 private theorem xorM (p q : Bool) : maskOf p ^^^ maskOf q = maskOf (p ^^ q) := by cases p <;> cases q <;> decide
 
 /-- What a lane at the cell `at_` has checked, and where it goes. -/
-def ChunkLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units at_ op cfg recBase fin ret : BitVec 64) : Prop :=
+def ChunkLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units at_ op cfg recBase fin ret : BitVec 64) : Prop :=
   let va := (mem at_).1
   let tag := (mem at_).2
   let len := tag &&& 0x3FFFFFFFFFFFFFFF#64
   let roVaddr := (mem (cfg + 4#64)).1
   (tag ≠ 0#64 → (tag.getLsbD 62 ^^ tag.getLsbD 63) = true ∧ len ≠ 0#64 ∧
     (isRam va = false → tag.getLsbD 63 = false ∧ PlaceOk roVaddr (mem (cfg + 3#64)).2 va (len - 1#64)) ∧
-    RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+    RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
       [placeAt roVaddr va, 0#64, len - 1#64, bitN (isRam va) 0 ^^^ bitN (tag.getLsbD 63) 1, at_ + 1#64, op, cfg,
         (mem (cfg + 3#64)).1, recBase, fin] ret) ∧
-  (tag = 0#64 → RunsTo b mem sponge (BitVec.ofNat 64 rRecEnd) save units
+  (tag = 0#64 → RunsTo b mem sponge K (BitVec.ofNat 64 rRecEnd) save units
     [at_ + 1#64, 0#64, 0#64, 0#64, 0#64, op, cfg, va, 0#64, 0#64] ret)
 
-theorem chunk_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es recChunkProg (fun w _ _ =>
-    ChunkLane b mem sponge (V 0) (V 1) (V 2) (V 7) (V 8) (V 10) (V 11) (V w.id)) := by
+theorem chunk_wp : SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es recChunkProg (fun w _ _ =>
+    ChunkLane b mem sponge K (V 0) (V 1) (V 2) (V 7) (V 8) (V 10) (V 11) (V w.id)) := by
   unfold recChunkProg arg0W arg1W carryInW badBit
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (bwp_consReadW (by dsimp only [W.toConsPtr]; omega)).step ?_
@@ -143,9 +143,9 @@ theorem chunk_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 e
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n27 e27 _ ⟨a27, b27, _, v27⟩
   dsimp only at v26
-  refine (bwp_branch (T := RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) (V 0) (V 1)
+  refine (bwp_branch (T := RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) (V 0) (V 1)
       ([a, z, len1, mode, nx, ⟨7⟩, ⟨8⟩, roBase, ⟨10⟩, ⟨11⟩].map fun w => V w.id))
-    (F := RunsTo b mem sponge (BitVec.ofNat 64 rRecEnd) (V 0) (V 1)
+    (F := RunsTo b mem sponge K (BitVec.ofNat 64 rRecEnd) (V 0) (V 1)
       ([nx, z, z, z, z, ⟨7⟩, ⟨8⟩, va, z, z].map fun w => V w.id)) (by omega) v6 ?_ ?_).weaken ?_
   · intro g' m0 _ h0
     refine (bwp_goTo false (save := ⟨0⟩) (units := ⟨1⟩) (by dsimp only; omega) (by dsimp only; omega) ?_).weaken ?_
@@ -177,11 +177,11 @@ theorem chunk_wp : SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 e
 /-- **`R_20`.** -/
 theorem chunk_lane (hb : IsRegion b (SemM.regionC rRecChunk "sbpf_rec_chunk" 1 sysCarry recChunkProg))
     {save units at_ x1 x2 x3 x4 op cfg x7 recBase fin ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units [at_, x1, x2, x3, x4, op, cfg, x7, recBase, fin] ret) :
-    ChunkLane b mem sponge save units at_ op cfg recBase fin ret := by
-  refine RunsTo.lane (Q := ChunkLane b mem sponge save units at_ op cfg recBase fin) hb h ?_
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units [at_, x1, x2, x3, x4, op, cfg, x7, recBase, fin] ret) :
+    ChunkLane b mem sponge K save units at_ op cfg recBase fin ret := by
+  refine RunsTo.lane (Q := ChunkLane b mem sponge K save units at_ op cfg recBase fin) hb h ?_
   intro _ V es h0 h1 hc
-  have key := chunk_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := chunk_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   obtain ⟨c0, _, _, _, _, c5, c6, _, c8, c9⟩ := carry_at hc
   rw [h0, h1, c0, c5, c6, c8, c9] at key
   exact key

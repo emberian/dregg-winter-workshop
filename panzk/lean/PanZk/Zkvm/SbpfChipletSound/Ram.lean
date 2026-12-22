@@ -5,9 +5,9 @@ import PanZk.Zkvm.SbpfChipletSound.MemCommon
 /-!
 # `PanZk.Zkvm.SbpfChipletSound.Ram`: the record table holds the word machine's memory
 
-Record `i` of the RAM table is the two cells `recBase + 2 i`. `RamAt heap cfg recBase own m`: the
-records before cell `own` are linked, each touched word has one record of its own, and the last value
-of every touched word is that of the bytes `m`. `RamAt.access`: a record at `own` that names its
+Record `i` of the RAM table is the two cells `recBase + 2 i`. `RamAt heap cfg m₀ recBase own m`: the
+records before cell `own` are linked, each touched word has one record of its own, the last value of
+every touched word is that of the bytes `m`, and every other byte of `m` is that of `m₀`. `RamAt.access`: a record at `own` that names its
 predecessor (`Access`) read what `m` holds, and the table with it holds any `m'` whose word there is
 the record's new value.
 -/
@@ -47,13 +47,15 @@ def keyLen (cfg : Cfg) (key : BitVec 64) : Nat :=
 def Holds8 (cfg : Cfg) (m : Bytes) (key v : BitVec 64) : Prop :=
   ∀ k < keyLen cfg key, (v >>> (8 * k)).setWidth 8 = m (alignW key + BitVec.ofNat 64 k)
 
-/-- The records before the cell `own` hold the bytes `m`. A record pointer that has wrapped around is
-at or below `recBase`, where no access is possible. -/
-structure RamAt (mem : Heap) (cfg : Cfg) (recBase own : BitVec 64) (m : Bytes) : Prop where
-  pos : 0 < recBase.toNat
-  table : own.toNat ≤ recBase.toNat ∨ ∃ nd i : Nat, nd ≤ i ∧ own.toNat = recBase.toNat + 2 * i ∧
+/-- The records before the cell `own` hold the bytes `m`, which are `m₀` outside the touched words. A
+record pointer that has wrapped around is below `recBase`, where no access is possible. The number of
+touched words is the header's (cell `9`). -/
+structure RamAt (mem : Heap) (cfg : Cfg) (m₀ : Bytes) (recBase own : BitVec 64) (m : Bytes) : Prop where
+  pos : 1 < recBase.toNat
+  table : own.toNat < recBase.toNat ∨ ∃ nd i : Nat, nd = (mem 9#64).1.toNat ∧ nd ≤ i ∧ own.toNat = recBase.toNat + 2 * i ∧
     SbpfRam.Distinct (recOf mem recBase) nd ∧ SbpfRam.Linked (recOf mem recBase) nd i ∧
-    ∀ key v, SbpfRam.mem (recOf mem recBase) i key = some v → KeyOk cfg key ∧ Holds8 cfg m key v
+    (∀ key v, SbpfRam.mem (recOf mem recBase) i key = some v → KeyOk cfg key ∧ Holds8 cfg m key v) ∧
+    ∀ a, (∀ key v, SbpfRam.mem (recOf mem recBase) i key = some v → alignW key ≠ alignW a) → m a = m₀ a
 
 theorem recOf_at {recBase own : BitVec 64} {i : Nat} (h : own.toNat = recBase.toNat + 2 * i) :
     recBase + BitVec.ofNat 64 (2 * i) = own := by
@@ -123,15 +125,15 @@ theorem keyLen_le {cfg : Cfg} {k : BitVec 64} (h : KeyOk cfg k) : keyLen cfg k �
   · exact Nat.le_refl _
 
 /-- **An access reads the memory, and moves the table one record on.** -/
-theorem RamAt.access {mem : Heap} {cfg : Cfg} {recBase own key old after : BitVec 64} {m : Bytes}
+theorem RamAt.access {mem : Heap} {cfg : Cfg} {m₀ : Bytes} {recBase own key old after : BitVec 64} {m : Bytes}
     (hf : Fits cfg)
-    (hr : RamAt mem cfg recBase own m) (ha : Access mem recBase own key old after) :
+    (hr : RamAt mem cfg m₀ recBase own m) (ha : Access mem recBase own key old after) :
     KeyOk cfg key ∧ Holds8 cfg m key old ∧
       ∀ m', SameBut m m' (alignW key) → Holds8 cfg m' key after →
-        RamAt mem cfg recBase (own + 2#64) m' := by
+        RamAt mem cfg m₀ recBase (own + 2#64) m' := by
   obtain ⟨h1, p, hp, h2, h3, h4, h5⟩ := ha
   have hpos := hr.pos
-  rcases hr.table with hdead | ⟨nd, i, hi, ho, hd, hl, hm⟩
+  rcases hr.table with hdead | ⟨nd, i, hnd, hi, ho, hd, hl, hm, hrest⟩
   · omega
   have hob := own.isLt
   have hbb := recBase.isLt
@@ -172,7 +174,7 @@ theorem RamAt.access {mem : Heap} {cfg : Cfg} {recBase own key old after : BitVe
   have hnext : (own + 2#64).toNat = (own.toNat + 2) % 2 ^ 64 := by rw [BitVec.toNat_add]; rfl
   by_cases hwrap : own.toNat + 2 < 2 ^ 64
   case neg => exact .inl (by omega)
-  refine .inr ⟨nd, i + 1, by omega, by omega, hd, hl', ?_⟩
+  refine .inr ⟨nd, i + 1, hnd, by omega, by omega, hd, hl', ?_, ?_⟩
   · intro key' v hv
     simp only [SbpfRam.mem] at hv
     split at hv
@@ -190,12 +192,19 @@ theorem RamAt.access {mem : Heap} {cfg : Cfg} {recBase own key old after : BitVe
       rw [j2 k hk, hsame]
       rw [alignW_add_small _ hk8]
       exact fun he => e (key_unique hf k1 j1 he.symm)
+  · intro a ha
+    have hkey := ha key after (by simp only [SbpfRam.mem]; rw [ite_eq_left hcur.1, hcur.2])
+    rw [hsame a (fun e => hkey e.symm)]
+    refine hrest a fun key' v hv => ?_
+    by_cases e : key' = key
+    · rw [e]; exact hkey
+    · exact ha key' v (by simp only [SbpfRam.mem]; rw [hcur.1, ite_eq_right (fun h => e h.symm)]; exact hv)
 
 /-- A read: the record's new value is its old one. -/
-theorem RamAt.read {mem : Heap} {cfg : Cfg} {recBase own key old : BitVec 64} {m : Bytes}
+theorem RamAt.read {mem : Heap} {cfg : Cfg} {m₀ : Bytes} {recBase own key old : BitVec 64} {m : Bytes}
     (hf : Fits cfg)
-    (hr : RamAt mem cfg recBase own m) (ha : Access mem recBase own key old old) :
-    KeyOk cfg key ∧ Holds8 cfg m key old ∧ RamAt mem cfg recBase (own + 2#64) m := by
+    (hr : RamAt mem cfg m₀ recBase own m) (ha : Access mem recBase own key old old) :
+    KeyOk cfg key ∧ Holds8 cfg m key old ∧ RamAt mem cfg m₀ recBase (own + 2#64) m := by
   obtain ⟨h1, h2, h3⟩ := hr.access hf ha
   exact ⟨h1, h2, h3 m (fun _ _ => rfl) h2⟩
 

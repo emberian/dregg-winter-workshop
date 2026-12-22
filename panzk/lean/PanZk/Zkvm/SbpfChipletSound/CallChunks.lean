@@ -83,7 +83,7 @@ theorem tag_facts (r : Role) {n : Nat} (hn : n < 2 ^ 62) :
 
 abbrev recChunkSrc : SemSrc := SemM.regionC rRecChunk "sbpf_rec_chunk" 1 sysCarry recChunkProg
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {ro : Bytes} {recBase fin : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {ro : Bytes} {recBase fin : Word}
 
 theorem readBytes_congr {m m' : Bytes} {a a' : Word} {n : Nat}
     (h : ∀ k < n, m (a + BitVec.ofNat 64 k) = m' (a' + BitVec.ofNat 64 k)) : readBytes m a n = readBytes m' a' n := by
@@ -94,11 +94,11 @@ theorem readBytes_congr {m m' : Bytes} {a a' : Word} {n : Nat}
 theorem chunk_step (hbc : IsRegion b recChunkSrc) (hbb : IsRegion b recBytesSrc) (hf : Fits cfg) (hfin : IsEnd cfg fin)
     {save units at_ op cp ret : Word} {m : Bytes} (hro : RoAt mem cfg ro cp) {c : Role × Chunk} (hs : c.2.2.length < 2 ^ 62)
     (hc : CellsAt mem at_ (chunkCells c))
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
       [at_, 0#64, 0#64, 0#64, 0#64, op, cp, 0#64, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
-    ∃ m' op' : _, runChunk cfg ro m c = some m' ∧ RamAt mem cfg recBase op' m' ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+    (hr : RamAt mem cfg m₀ recBase op m) :
+    ∃ m' op' : _, runChunk cfg ro m c = some m' ∧ RamAt mem cfg m₀ recBase op' m' ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
         [at_ + BitVec.ofNat 64 (chunkCells c).length, 0#64, 0#64, 0#64, 0#64, op', cp, 0#64, recBase, fin] ret := by
   obtain ⟨role, va, bs⟩ := c
   dsimp only at hs
@@ -173,11 +173,11 @@ theorem chunks_loop (hbc : IsRegion b recChunkSrc) (hbb : IsRegion b recBytesSrc
     {save units cp r0 ret : Word} (hro : RoAt mem cfg ro cp) :
     ∀ (cs : List (Role × Chunk)) {at_ op : Word} {m : Bytes}, (∀ c ∈ cs, c.2.2.length < 2 ^ 62) →
     CellsAt mem at_ (cs.flatMap chunkCells ++ [(r0, 0#64)]) →
-    RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+    RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
       [at_, 0#64, 0#64, 0#64, 0#64, op, cp, 0#64, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
-    ∃ m' op' : _, runChunks cfg ro m cs = some m' ∧ RamAt mem cfg recBase op' m' ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rRecEnd) save units
+    RamAt mem cfg m₀ recBase op m →
+    ∃ m' op' : _, runChunks cfg ro m cs = some m' ∧ RamAt mem cfg m₀ recBase op' m' ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rRecEnd) save units
         [at_ + BitVec.ofNat 64 ((cs.flatMap chunkCells).length + 1), 0#64, 0#64, 0#64, 0#64, op', cp, r0, 0#64, 0#64] ret
   | [], at_, op, m, _, hc, h, hr => by
     have hhead := hc.cons.1

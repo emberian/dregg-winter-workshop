@@ -62,6 +62,8 @@ def readIds : SOp → List Nat
   | .mux a b c | .consAlloc a b c => [a, b, c]
   | .hashAlloc c a0 a1 a2 a3 => [c, a0, a1, a2, a3]
   | .call c k a0 a1 cs _ => [c, k, a0, a1] ++ cs
+  | .callRow0 c _ a0 a1 cs => [c, a0, a1] ++ cs
+  | .hash c ins => c :: ins
   | .hashAl ins _ => ins
   | _ => []
 
@@ -93,6 +95,10 @@ def OpEq (E : RunEnv) (n : Nat) : SOp → Prop
   | .consAlloc c f g => (E.w c).getLsbD 0 = true → E.heap (E.w n) = (E.w f, E.w g)
   | .call c k a0 a1 cs _ => (E.w c).getLsbD 0 = true →
       ∃ f fo, E.call ⟨E.w k, E.w a0, E.w a1, f, E.w n, fo, 0#64, cs.map E.w⟩
+  | .callRow0 c src a0 a1 cs => (E.w c).getLsbD 0 = true →
+      ∃ f fo, E.call ⟨BitVec.ofNat 64 src, E.w a0, E.w a1, f, E.w n, fo, 0#64, cs.map E.w⟩
+  | .hash c ins => (E.w c).getLsbD 0 = true →
+      E.sponge (ins.map E.w ++ [E.w n, E.w (n + 1), E.w (n + 2), E.w (n + 3)])
   | .hashAl ins nout =>
       ∃ r, r.length = nout ∧ E.sponge (ins.map E.w ++ r) ∧ ∀ i < nout, E.w (n + i) = r.getD i 0#64
   | _ => True
@@ -312,25 +318,51 @@ theorem step_ok (op : SOp) (es : ESt) (xs : List BinExt320)
     · refine (h i (by simpa using hi)).trans ?_
       simp [List.getD_eq_getElem?_getD, hi]
   | hash c ins =>
+    simp only [readIds, List.all_cons, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hwf
     change (hashOp (es.runs (es.v c)) (ins.map es.v) es).status = 0#64 at hst
     change ∀ q ∈ (hashOp (es.runs (es.v c)) (ins.map es.v) es).log, _ at hlog
     change StepOk heap sponge call es (hashOp (es.runs (es.v c)) (ins.map es.v) es) _
     cases hr : es.runs (es.v c) with
     | true =>
       rw [hr] at hst hlog
-      exact ⟨status_of_runs hr, fun q hq => hlog q (by simp [hashOp, ESt.ask, ESt.pushAll, hq]), _, rfl, rfl,
-        fun _ _ _ => trivial⟩
-    | false => rw [hr] at hst hlog; exact ⟨hst, hlog, [0#64, 0#64, 0#64, 0#64], rfl, rfl, fun _ _ _ => trivial⟩
+      have hq := (hlog (.hash (ins.map es.v) 4, es.reply) (by simp [hashOp, ESt.ask, ESt.pushAll])).1
+      refine ⟨status_of_runs hr, fun q hq => hlog q (by simp [hashOp, ESt.ask, ESt.pushAll, hq]), _, rfl, rfl,
+        fun w hw h _ => ?_⟩
+      have h0 := h 0 (by simp); have h1 := h 1 (by simp); have h2 := h 2 (by simp); have h3 := h 3 (by simp)
+      simp only [Nat.add_zero, List.getD_cons_zero, List.getD_cons_succ] at h0 h1 h2 h3
+      show sponge (ins.map w ++ [w es.vals.length, w (es.vals.length + 1), w (es.vals.length + 2), w (es.vals.length + 3)])
+      rw [h0, h1, h2, h3, map_w_eq hw hwf.2, ← reply_eq_four hq.1]
+      exact hq.2
+    | false =>
+      rw [hr] at hst hlog
+      refine ⟨hst, hlog, [0#64, 0#64, 0#64, 0#64], rfl, rfl, fun w hw h hb => ?_⟩
+      have := (runs_of_status (es := es) hst (es.v c)).symm.trans hr
+      simp only [hw _ hwf.1, this] at hb
+      exact absurd hb (by decide)
   | callRow0 c src a0 a1 cs =>
+    simp only [readIds, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
+      decide_eq_true_eq, List.all_eq_true] at hwf
     change (callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es).status = 0#64 at hst
     change ∀ q ∈ (callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es).log, _ at hlog
     change StepOk heap sponge call es (callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es) _
     cases hr : es.runs (es.v c) with
     | true =>
       rw [hr] at hst hlog
-      exact ⟨status_of_runs hr, fun q hq => hlog q (by simp [callOp, ESt.ask, ESt.push, ESt.pushAll, hq]), [_], rfl, rfl,
-        fun _ _ _ => trivial⟩
-    | false => rw [hr] at hst hlog; exact ⟨hst, hlog, [0#64], rfl, rfl, fun _ _ _ => trivial⟩
+      have hc := (hlog (.call (BitVec.ofNat 64 src) (es.v a0) (es.v a1) es.fuel (cs.map es.v), es.reply)
+        (by simp [callOp, ESt.ask, ESt.push, ESt.pushAll])).2 _ rfl
+      have h2 : es.reply.getD 2 0#64 = 0#64 := hst
+      refine ⟨status_of_runs hr, fun q hq => hlog q (by simp [callOp, ESt.ask, ESt.push, ESt.pushAll, hq]), [_], rfl, rfl,
+        fun w hw h _ => ⟨es.fuel, es.reply.getD 1 0#64, ?_⟩⟩
+      have h0 : w es.vals.length = es.reply.getD 0 0#64 := h 0 Nat.zero_lt_one
+      simp only [hw _ hwf.1.2.1, hw _ hwf.1.2.2, h0, map_w_eq hw hwf.2]
+      rw [h2] at hc
+      exact hc
+    | false =>
+      rw [hr] at hst hlog
+      refine ⟨hst, hlog, [0#64], rfl, rfl, fun w hw h hb => ?_⟩
+      have := (runs_of_status (es := es) hst (es.v c)).symm.trans hr
+      simp only [hw _ hwf.1.1, this] at hb
+      exact absurd hb (by decide)
   | look c src pos a0 a1 cs =>
     change (lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es).status = 0#64 at hst
     change ∀ q ∈ (lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es).log, _ at hlog
@@ -535,6 +567,14 @@ theorem spec_callC (c k a0 a1 : Nat) (cs : List Nat) : Spec E (SP.callC c k a0 a
 theorem spec_callNext (c k a0 a1 : Nat) (cs : List Nat) : Spec E (SP.callNext c k a0 a1 cs) fun n =>
     (E.w c).getLsbD 0 = true → ∃ f fo, E.call ⟨E.w k, E.w a0, E.w a1, f, E.w n, fo, 0#64, cs.map E.w⟩ := spec_emit _
 
+theorem spec_callRow0 (c src a0 a1 : Nat) (cs : List Nat) : Spec E (SP.callRow0 c src a0 a1 cs) fun n =>
+    (E.w c).getLsbD 0 = true → ∃ f fo, E.call ⟨BitVec.ofNat 64 src, E.w a0, E.w a1, f, E.w n, fo, 0#64, cs.map E.w⟩ :=
+  spec_emit _
+
+theorem spec_hash64 (c : Nat) (ins : List Nat) : Spec E (SP.hash64 c ins) fun r => (E.w c).getLsbD 0 = true →
+    E.sponge (ins.map E.w ++ [E.w r.1, E.w r.2.1, E.w r.2.2.1, E.w r.2.2.2]) :=
+  spec_bind (spec_emit (.hash c ins)) fun _ => spec_pure fun h => h
+
 /-- The five words of a field value: their ids only. -/
 theorem spec_extToWords (a : Nat) : Spec E (SP.extToWords a) fun ws => ∃ i, ws = [i, i + 1, i + 2, i + 3, i + 4] :=
   spec_bind (any_emit (.extToWords a)) fun i => spec_pure fun _ => ⟨i, rfl⟩
@@ -683,6 +723,39 @@ def wellBuilt (ncarry : Nat) (prog : SP Nat) : Bool :=
   let s := (prog.run ⟨2 + ncarry, 0, []⟩).2
   s.nvals == 2 + ncarry + outsSum s.ops.reverse && readsBefore (2 + ncarry) s.ops.reverse
 
+/-- **What a lane returns**, from its program's specification: a status-`0` run whose queries the heap, the
+sponge and the call relation allow. -/
+theorem evalSrc_spec {mem : Heap} {sponge : SpongeRel} {call : SRec → Prop} {rid : Nat} {name : String}
+    {cost ncarry : Nat} {prog : SP Nat} (hwf : wellBuilt ncarry prog = true) {a0 a1 fuelIn : BitVec 64}
+    {cs : List (BitVec 64)} {rs : List Reply} {Q : BitVec 64 → Prop} (hcs : cs.length = ncarry)
+    (hst : (evalSrc (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).status = 0#64)
+    (hlog : ∀ q ∈ (evalSrc (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).log, EnvLogOk mem sponge call q)
+    (h : ∀ w : Nat → BitVec 64, (∀ i < 2 + ncarry, w i = ([a0, a1] ++ cs).getD i 0#64) →
+      Spec ⟨mem, sponge, call, w⟩ prog fun ret => Q (w ret)) :
+    Q (evalSrc (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).ret := by
+  simp only [wellBuilt, Bool.and_eq_true, beq_iff_eq] at hwf
+  obtain ⟨hn, hwf⟩ := hwf
+  rw [← PanZk.Zkvm.TransparentRun.regionC_ops rid name cost ncarry prog] at hwf
+  have hl : (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).vals.length = 2 + ncarry := by
+    simp [einit, hcs]; omega
+  obtain ⟨-, -, ⟨T, hT⟩, heq⟩ := run_eqs (heap := mem) (sponge := sponge) (call := call)
+    (SP.regionC rid name cost ncarry prog).ops (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs) []
+    (by rw [hl]; exact hwf) hst hlog
+  rw [hl] at heq
+  have hret : (evalSrc (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).ret =
+      ((SP.regionC rid name cost ncarry prog).ops.foldl estepX
+        (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs, [])).1.v
+        (SP.regionC rid name cost ncarry prog).ret := by
+    unfold evalSrc at hst ⊢
+    exact ite_eq_left hst
+  rw [hret, PanZk.Zkvm.TransparentReplay.regionC_ret]
+  refine (h _ (fun i hi => ?_) (2 + ncarry) ⟨2 + ncarry, 0, []⟩ ⟨?_, ?_⟩).2
+  · rw [ESt.v, ← hT, List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [hl]; exact hi)]
+    rw [List.getD_eq_getElem?_getD]; rfl
+  · exact hn
+  · rw [← PanZk.Zkvm.TransparentRun.regionC_ops rid name cost ncarry prog]
+    exact heq
+
 /-- **A region satisfies its contract** when its program's specification gives it from the region's
 arguments and carried words, a call having given its callee's. -/
 theorem region_satisfies (book : SemBook) (sponge : SpongeRel) (C : BookContracts book) (rid : Nat) (name : String)
@@ -694,28 +767,8 @@ theorem region_satisfies (book : SemBook) (sponge : SpongeRel) (C : BookContract
     RegionSatisfiesContract book sponge C (SP.regionC rid name cost ncarry prog) := by
   intro mem a0 a1 fuelIn cs rs hcs hst hlog
   rw [PanZk.Zkvm.TransparentRun.regionC_ncarry] at hcs
-  simp only [wellBuilt, Bool.and_eq_true, beq_iff_eq] at hwf
-  obtain ⟨hn, hwf⟩ := hwf
-  rw [← PanZk.Zkvm.TransparentRun.regionC_ops rid name cost ncarry prog] at hwf
-  have hl : (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).vals.length = 2 + ncarry := by
-    simp [einit, hcs]; omega
-  obtain ⟨-, -, ⟨T, hT⟩, heq⟩ := run_eqs (heap := mem) (sponge := sponge) (call := ContractCallOk C mem)
-    (SP.regionC rid name cost ncarry prog).ops (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs) []
-    (by rw [hl]; exact hwf) hst hlog
-  rw [hl] at heq
-  have hret : (evalSrc (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs).ret =
-      ((SP.regionC rid name cost ncarry prog).ops.foldl estepX
-        (einit (SP.regionC rid name cost ncarry prog) a0 a1 fuelIn cs rs, [])).1.v
-        (SP.regionC rid name cost ncarry prog).ret := by
-    unfold evalSrc at hst ⊢
-    exact ite_eq_left hst
-  rw [hret, PanZk.Zkvm.TransparentRun.regionC_regionId, PanZk.Zkvm.TransparentReplay.regionC_ret]
-  refine (h mem a0 a1 cs hcs _ (fun i hi => ?_) (2 + ncarry) ⟨2 + ncarry, 0, []⟩ ⟨?_, ?_⟩).2
-  · rw [ESt.v, ← hT, List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [hl]; exact hi)]
-    rw [List.getD_eq_getElem?_getD]; rfl
-  · exact hn
-  · rw [← PanZk.Zkvm.TransparentRun.regionC_ops rid name cost ncarry prog]
-    exact heq
+  rw [PanZk.Zkvm.TransparentRun.regionC_regionId]
+  exact evalSrc_spec (Q := fun ret => C rid mem a0 a1 cs ret) hwf hcs hst hlog fun w hw => h mem a0 a1 cs hcs w hw
 
 /-! ## 4. The records an arena holds -/
 

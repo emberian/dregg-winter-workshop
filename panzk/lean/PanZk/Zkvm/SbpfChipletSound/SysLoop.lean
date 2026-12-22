@@ -58,7 +58,7 @@ theorem laneT1_le (down : Bool) (dst len1 : Word) :
   · simp only [↓reduceIte] at hroom ⊢
     rw [BitVec.toNat_add, BitVec.toNat_sub]; omega
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {recBase fin : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {recBase fin : Word}
 
 /-- What the carried words of a copy become after a lane. -/
 def stepBy (down : Bool) (t1 : Word) : Word := if down then 0#64 else t1 + 1#64
@@ -66,16 +66,16 @@ def stepBy (down : Bool) (t1 : Word) : Word := if down then 0#64 else t1 + 1#64
 /-- **One lane on the bytes.** -/
 theorem copy_lane_bytes (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg fin)
     {save units dst src len1 mode aux op cp r0 ret : Word} {m : Bytes}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
+    (hr : RamAt mem cfg m₀ recBase op m) :
     let down := mode.getLsbD 0
     let t1 := laneT1 down dst len1
     let at_ := if down then len1 - t1 else 0#64
     let rd := srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux (dst - src) m
-    ∃ op' : Word, RamAt mem cfg recBase op' (blit m rd (dst + at_) (src + at_) (t1.toNat + 1)) ∧
+    ∃ op' : Word, RamAt mem cfg m₀ recBase op' (blit m rd (dst + at_) (src + at_) (t1.toNat + 1)) ∧
       Mapped cfg (dst + at_) (t1.toNat + 1) ∧ (mode.getLsbD 1 = true → Mapped cfg (src + at_) (t1.toNat + 1)) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 (if laneRoom down dst len1 < len1 then rSysCopy else rSysRet)) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 (if laneRoom down dst len1 < len1 then rSysCopy else rSysRet)) save units
         [dst + stepBy down t1, src + stepBy down t1, len1 - t1 - 1#64, mode, aux, op', cp, r0, recBase, fin] ret := by
   have hl := copy_lane hb h
   unfold CopyLane at hl
@@ -85,7 +85,7 @@ theorem copy_lane_bytes (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsE
   generalize hat : (if mode.getLsbD 0 = true then len1 - t1 else 0#64) = at_ at *
   obtain ⟨y, old, key, hwin, haux, hacc, hkey, htag, hrun⟩ := hl
   -- The window's bytes, and the table after its records.
-  have hsrc : RamAt mem cfg recBase (op + windowRecs (mode.getLsbD 1) (src + at_) t1) m ∧
+  have hsrc : RamAt mem cfg m₀ recBase (op + windowRecs (mode.getLsbD 1) (src + at_) t1) m ∧
       (∀ j ≤ t1.toNat, byteOf y ((dst + at_).toNat % 8 + j) =
         srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux (dst - src) m (src + at_ + BitVec.ofNat 64 j)) ∧
       (mode.getLsbD 1 = true → Mapped cfg (src + at_) (t1.toNat + 1)) := by
@@ -161,8 +161,8 @@ theorem rest_toNat {len1 t1 : Word} (h : t1.toNat < len1.toNat) : (len1 - t1 - 1
 /-- **The ranges of a copy are mapped.** -/
 theorem copy_mapped (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg fin) {save units mode aux cp r0 ret : Word} :
     ∀ (N : Nat) {dst src len1 op : Word} {m : Bytes}, len1.toNat ≤ N →
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
+    RamAt mem cfg m₀ recBase op m →
     Mapped cfg dst (len1.toNat + 1) ∧ (mode.getLsbD 1 = true → Mapped cfg src (len1.toNat + 1)) := by
   intro N
   induction N with
@@ -214,10 +214,10 @@ theorem copy_ram (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg 
     (hram : mode.getLsbD 1 = true) :
     ∀ (N : Nat) {dst src len1 op : Word} {m : Bytes}, len1.toNat ≤ N → len1.toNat + 1 < 2 ^ 64 →
     CopyOk (mode.getLsbD 0) ⟨dst, src, len1 + 1#64⟩ →
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
-    ∃ x0 x1 x2 op' : Word, RamAt mem cfg recBase op' (blit m m dst src (len1.toNat + 1)) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
+    RamAt mem cfg m₀ recBase op m →
+    ∃ x0 x1 x2 op' : Word, RamAt mem cfg m₀ recBase op' (blit m m dst src (len1.toNat + 1)) ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
   intro N
   induction N with
   | zero | succ N ih =>
@@ -262,10 +262,10 @@ theorem copy_from (hb : IsRegion b sysCopySrc) (hf : Fits cfg) (hfin : IsEnd cfg
     (hrd : ∀ m, srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux gap m = rd) :
     ∀ (N : Nat) {dst src len1 op : Word} {m : Bytes}, len1.toNat ≤ N → len1.toNat + 1 < 2 ^ 64 →
     dst - src = gap → dst.toNat + (len1.toNat + 1) ≤ 2 ^ 64 →
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
-    ∃ x0 x1 x2 op' : Word, RamAt mem cfg recBase op' (blit m rd dst src (len1.toNat + 1)) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret →
+    RamAt mem cfg m₀ recBase op m →
+    ∃ x0 x1 x2 op' : Word, RamAt mem cfg m₀ recBase op' (blit m rd dst src (len1.toNat + 1)) ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
   intro N
   induction N with
   | zero | succ N ih =>

@@ -27,7 +27,7 @@ set_option autoImplicit false
 abbrev recSrc : SemSrc := SemM.regionC rRec "sbpf_rec" 1 sysCarry recProg
 abbrev recEndSrc : SemSrc := SemM.regionC rRecEnd "sbpf_rec_end" 1 sysCarry recEndProg
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {recBase fin : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {e : Word} {sc : SysCfg} {ro : Bytes} {recBase fin : Word}
 
 /-! ## The record -/
 
@@ -56,26 +56,27 @@ theorem record_served {r : CallRecord} {s : SbpfWordSem.St} {m' : Bytes} (hargs 
   rw [hwrites]
   rfl
 
-/-- The records still to be used: their cells from the configuration's next cell on. -/
-def TapeAt (mem : Heap) (c : Word) (tape : List CallRecord) : Prop := CellsAt mem (mem (c + 4#64)).2 (tapeCells tape)
+/-- The records still to be used: their cells from the configuration's next cell on, up to the cell `e`. -/
+def TapeAt (mem : Heap) (e c : Word) (tape : List CallRecord) : Prop :=
+  CellsAt mem (mem (c + 4#64)).2 (tapeCells tape) ∧ (mem (c + 4#64)).2 + BitVec.ofNat 64 (tapeCells tape).length = e
 
 /-- **A recorded call.** -/
 theorem rec_exec (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 : IsRegion b recChunkSrc)
     (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St}
     {dec save ret x0 x1 x2 x3 x4 : Word} {hash : BitVec 32} {tape : List CallRecord} {base : Sys}
     {recorded : BitVec 32 → Bool} (he : SysEnv mem cfg sc ro x.cfg) (hfin : IsEnd cfg fin) (hs : StAt mem cfg dec x s)
-    (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg recBase x.opPtr s.mem) (hsave : Saved mem x save)
+    (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg m₀ recBase x.opPtr s.mem) (hsave : Saved mem x save)
     (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots) (hash0 : hash ≠ 0#32)
-    (hrec : recorded hash = true) (ht : TapeAt mem x.cfg tape) (small : ∀ r ∈ tape, r.Small)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRec) save (x.units + tick)
+    (hrec : recorded hash = true) (ht : TapeAt mem e x.cfg tape) (small : ∀ r ∈ tape, r.Small)
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRec) save (x.units + tick)
       [x0, x1, x2, x3, x4, x.opPtr, x.cfg, hash.setWidth 64, recBase, fin] ret) :
     ∃ (r : CallRecord) (rest : List CallRecord) (s' : SbpfWordSem.St) (x' : In), tape = r :: rest ∧ r.hash = hash ∧
       SbpfWordSem.exec cfg ro (tapeSys cfg ro recorded base tape.head?) (.callSyscall hash) s = some (.cont s') ∧
       StAt mem cfg dec x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧ mem (x'.cfg + 2#64) = mem (x.cfg + 2#64) ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
-      RamAt mem cfg recBase x'.opPtr s'.mem ∧ TapeAt mem x'.cfg rest ∧ RunsAt b mem sponge x' ret := by
+      RamAt mem cfg m₀ recBase x'.opPtr s'.mem ∧ TapeAt mem e x'.cfg rest ∧ RunsAt b mem sponge K x' ret := by
   obtain ⟨hhead, hch, hbud, ha1, ha23, ha45, hrun⟩ := rec_lane hb19 h
-  unfold TapeAt at ht
+  obtain ⟨ht, hend⟩ := ht
   generalize hat : (mem (x.cfg + 4#64)).2 = at_ at *
   have hu := hs.units
   have hnow : (x.units + tick) &&& 0xFFFFFFFF#64 = s.cu + 1#64 := by
@@ -176,7 +177,10 @@ theorem rec_exec (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 
         congr 1
         simp only [CallRecord.cells, List.length_cons, List.length_append, List.length_nil]
         omega
-      rw [this]; exact hcrest
+      rw [this]
+      refine ⟨hcrest, ?_⟩
+      rw [← hend, BitVec.add_assoc, ← BitVec.ofNat_add]
+      simp only [tapeCells, List.flatMap_cons, List.append_assoc, List.length_append]
 
 /-! ## The transcript in the statement -/
 

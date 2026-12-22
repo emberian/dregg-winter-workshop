@@ -72,7 +72,7 @@ theorem latch_step (mode d : Word) :
     simp only [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
     omega
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {recBase fin : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {recBase fin : Word}
 
 /-- The rest of a compare after a lane. -/
 theorem rest_not (len1 t1 : Word) : len1 + ~~~t1 = len1 - t1 - 1#64 := by
@@ -84,21 +84,21 @@ theorem rest_not (len1 t1 : Word) : len1 + ~~~t1 = len1 - t1 - 1#64 := by
 /-- **One lane on the bytes.** -/
 theorem cmp_lane_bytes (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd cfg fin)
     {save units a y len1 mode roBase op cp out ret : Word} {m : Bytes}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units
       [a, y, len1, mode, roBase, op, cp, out, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
+    (hr : RamAt mem cfg m₀ recBase op m) :
     let t1 := laneT1 false a len1
-    ∃ op' mode1 : Word, RamAt mem cfg recBase op' m ∧
+    ∃ op' mode1 : Word, RamAt mem cfg m₀ recBase op' m ∧
       (mode.getLsbD 1 = true → Mapped cfg a (t1.toNat + 1)) ∧ (mode.getLsbD 3 = true → Mapped cfg y (t1.toNat + 1)) ∧
       mode1.getLsbD 1 = mode.getLsbD 1 ∧ mode1.getLsbD 3 = mode.getLsbD 3 ∧ mode1 >>> 32 = (latch mode1).setWidth 64 ∧
       latch mode1 = (if latch mode ≠ 0#32 then latch mode
         else winDiff (windowAt (opndBytes mem (mode.getLsbD 1) roBase m) a) (windowAt (opndBytes mem (mode.getLsbD 3) roBase m) y)
           (t1.toNat + 1)) ∧
       if laneRoom false a len1 < len1 then
-        RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units
+        RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units
           [a + (t1 + 1#64), y + (t1 + 1#64), len1 - t1 - 1#64, mode1, roBase, op', cp, out, recBase, fin] ret
       else
-        RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+        RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
           [out, 0#64, 3#64, 0#64, mode1 >>> 32 ^^^ (mode1 >>> 32) <<< 32, op', cp, 0#64, recBase, fin] ret := by
   have hl := cmp_lane hb h
   unfold CmpLane at hl
@@ -109,7 +109,7 @@ theorem cmp_lane_bytes (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd
   generalize laneT1 false a len1 = t1 at *
   obtain ⟨va, z, hA, hwin, hrun⟩ := hl
   -- The first operand.
-  have hfirst : RamAt mem cfg recBase (op + if mode.getLsbD 1 then 2#64 else 0#64) m ∧
+  have hfirst : RamAt mem cfg m₀ recBase (op + if mode.getLsbD 1 then 2#64 else 0#64) m ∧
       (∀ j ≤ t1.toNat, byteOf va (a.toNat % 8 + j) = opndBytes mem (mode.getLsbD 1) roBase m (a + BitVec.ofNat 64 j)) ∧
       (mode.getLsbD 1 = true → Mapped cfg a (t1.toNat + 1)) := by
     unfold opndBytes
@@ -129,7 +129,7 @@ theorem cmp_lane_bytes (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd
   obtain ⟨hr1, hva, hma⟩ := hfirst
   -- The second.
   have hsecond : ∃ lo hi : Word, z = splice lo hi y ∧
-      RamAt mem cfg recBase (op + (if mode.getLsbD 1 then 2#64 else 0#64) + windowRecs (mode.getLsbD 3) y t1) m ∧
+      RamAt mem cfg m₀ recBase (op + (if mode.getLsbD 1 then 2#64 else 0#64) + windowRecs (mode.getLsbD 3) y t1) m ∧
       (∀ j ≤ t1.toNat, byteOf (window lo hi y) j = opndBytes mem (mode.getLsbD 3) roBase m (y + BitVec.ofNat 64 j)) ∧
       (mode.getLsbD 3 = true → Mapped cfg y (t1.toNat + 1)) := by
     unfold opndBytes
@@ -159,8 +159,8 @@ theorem cmp_lane_bytes (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd
 /-- **The operands of a compare in RAM are mapped.** -/
 theorem cmp_mapped (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd cfg fin) {save units roBase cp out ret : Word} :
     ∀ (N : Nat) {a y len1 mode op : Word} {m : Bytes}, len1.toNat ≤ N →
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units [a, y, len1, mode, roBase, op, cp, out, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units [a, y, len1, mode, roBase, op, cp, out, recBase, fin] ret →
+    RamAt mem cfg m₀ recBase op m →
     (mode.getLsbD 1 = true → Mapped cfg a (len1.toNat + 1)) ∧ (mode.getLsbD 3 = true → Mapped cfg y (len1.toNat + 1)) := by
   have start : ∀ {va t1 : Word}, Mapped cfg va (t1.toNat + 1) →
       Mapped cfg (va + (if false then va - t1 else 0#64)) (t1.toNat + 1) := by
@@ -195,12 +195,12 @@ theorem cmp_loop (hb : IsRegion b sysCmpSrc) (hf : Fits cfg) (hfin : IsEnd cfg f
     {m ma mb : Bytes} :
     ∀ (N : Nat) {a y len1 mode op : Word}, len1.toNat ≤ N → a.toNat + (len1.toNat + 1) ≤ 2 ^ 64 → len1.toNat + 1 < 2 ^ 64 →
     opndBytes mem (mode.getLsbD 1) roBase m = ma → opndBytes mem (mode.getLsbD 3) roBase m = mb →
-    RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units [a, y, len1, mode, roBase, op, cp, out, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
-    ∃ (op' : Word) (d : BitVec 32), RamAt mem cfg recBase op' m ∧
+    RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units [a, y, len1, mode, roBase, op, cp, out, recBase, fin] ret →
+    RamAt mem cfg m₀ recBase op m →
+    ∃ (op' : Word) (d : BitVec 32), RamAt mem cfg m₀ recBase op' m ∧
       d = (if latch mode ≠ 0#32 then latch mode
         else cmpDiff (readBytes ma a (len1.toNat + 1)) (readBytes mb y (len1.toNat + 1))) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
         [out, 0#64, 3#64, 0#64, d.setWidth 64 ^^^ d.setWidth 64 <<< 32, op', cp, 0#64, recBase, fin] ret := by
   intro N
   induction N with

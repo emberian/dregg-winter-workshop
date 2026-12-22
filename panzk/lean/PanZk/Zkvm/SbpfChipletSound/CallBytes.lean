@@ -26,7 +26,7 @@ set_option autoImplicit false
 set_option maxRecDepth 4000
 
 /-- What a lane over a chunk's bytes has checked, and where it goes. `cur` is what the word of memory held. -/
-def BytesLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units a done len1 mode cell op cfg roBase recBase fin ret :
+def BytesLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units a done len1 mode cell op cfg roBase recBase fin ret :
     BitVec 64) : Prop :=
   let ram := mode.getLsbD 0
   let t1 := laneT1 false a len1
@@ -38,20 +38,20 @@ def BytesLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units a done
     (ram = false → cur = cellWord mem roBase a) ∧
     (mode.getLsbD 1 = false → want = cur) ∧
     if decide ((laneRoom false a len1).toNat < len1.toNat) then
-      RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
         [a + t1 + 1#64, done + t1 + 1#64, len1 + ~~~t1, mode, cell, op + bitN ram 1, cfg, roBase, recBase, fin] ret
     else
-      RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
         [cell + ((done + t1) >>> 4 + 1#64), 0#64, 0#64, 0#64, 0#64, op + bitN ram 1, cfg, 0#64, recBase, fin] ret
 
 /-- The arm that goes on in the chunk. -/
-theorem bytesMore_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {m : Bool} {n : Nat}
+theorem bytesMore_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {g : W .mask} {m : Bool} {n : Nat}
     {es : ESt} {save units len1 mode cell op1 cfg roBase recBase fin t1 last klast : W .u64}
     (hl : last.id < n) (hk : klast.id < n) (ht : t1.id < n) (h1 : len1.id < n) (hs : save.id < n) (hu : units.id < n)
     (hc : ∀ w ∈ [mode, cell, op1, cfg, roBase, recBase, fin], w.id < n) :
-    SemBWP mem sponge (BookSem b mem sponge) V g m n es
+    SemBWP mem sponge (Enters b mem sponge K) V g m n es
       (do callNextW (← regionW rRecBytes) save units [← addKW last 1#64, ← addKW klast 1#64, ← (len1 +w (← ~w t1)), mode, cell, op1, cfg, roBase, recBase, fin])
-      (fun w n' _ => w.id < n' ∧ (m = true → RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
+      (fun w n' _ => w.id < n' ∧ (m = true → RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
         [V last.id + 1#64, V klast.id + 1#64, V len1.id + ~~~V t1.id, V mode.id, V cell.id, V op1.id, V cfg.id,
           V roBase.id, V recBase.id, V fin.id] (V w.id))) := by
   unfold regionW
@@ -79,13 +79,13 @@ theorem bytesMore_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat �
   exact this
 
 /-- The arm that goes back to the record. -/
-theorem bytesDone_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {m : Bool} {n : Nat}
+theorem bytesDone_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {g : W .mask} {m : Bool} {n : Nat}
     {es : ESt} {save units cell op1 cfg recBase fin klast z : W .u64}
     (hk : klast.id < n) (h1 : cell.id < n) (hs : save.id < n) (hu : units.id < n)
     (hc : ∀ w ∈ [z, z, z, z, op1, cfg, z, recBase, fin], w.id < n) :
-    SemBWP mem sponge (BookSem b mem sponge) V g m n es
+    SemBWP mem sponge (Enters b mem sponge K) V g m n es
       (do callW (← regionW rRecChunk) save units [← (cell +w (← addKW (← shrW klast 4) 1#64)), z, z, z, z, op1, cfg, z, recBase, fin])
-      (fun w n' _ => w.id < n' ∧ (m = true → RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
+      (fun w n' _ => w.id < n' ∧ (m = true → RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
         [V cell.id + (V klast.id >>> 4 + 1#64), V z.id, V z.id, V z.id, V z.id, V op1.id, V cfg.id, V z.id, V recBase.id,
           V fin.id] (V w.id))) := by
   unfold regionW
@@ -109,17 +109,17 @@ theorem bytesDone_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat �
   rw [u1, u4, u3, u2] at this
   exact this
 
-theorem bytesNext_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
+theorem bytesNext_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
     {save units len1 mode cell op cfg roBase recBase fin t1 last klast : W .u64} {ram more : W .mask} {r m : Bool}
     (hin : ∀ w ∈ [save, units, len1, mode, cell, op, cfg, roBase, recBase, fin], w.id < 12)
     (h0 : 12 < n) (h1 : ram.id < n) (h2 : more.id < n) (h3 : t1.id < n) (h4 : last.id < n) (h5 : klast.id < n)
     (v1 : V ram.id = maskOf r) (v6 : V more.id = maskOf m) :
-    SemBWP mem sponge (BookSem b mem sponge) V g true n es
+    SemBWP mem sponge (Enters b mem sponge K) V g true n es
       (bytesNextW save units len1 mode cell op cfg roBase recBase fin ram more t1 last klast) (fun w _ _ =>
-      if m then RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
+      if m then RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
         [V last.id + 1#64, V klast.id + 1#64, V len1.id + ~~~V t1.id, V mode.id, V cell.id, V op.id + bitN r 1, V cfg.id,
           V roBase.id, V recBase.id, V fin.id] (V w.id)
-      else RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
+      else RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
         [V cell.id + (V klast.id >>> 4 + 1#64), 0#64, 0#64, 0#64, 0#64, V op.id + bitN r 1, V cfg.id, 0#64, V recBase.id,
           V fin.id] (V w.id)) := by
   simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hin
@@ -132,10 +132,10 @@ theorem bytesNext_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat �
   have v52 : V op1.id = V op.id + bitN r 1 := by rw [v52, v51]; rfl
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro z n53 e53 _ ⟨a53, b53, _, v53⟩
-  refine (bwp_branch (b := m) (T := RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
+  refine (bwp_branch (b := m) (T := RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) (V save.id) (V units.id)
       [V last.id + 1#64, V klast.id + 1#64, V len1.id + ~~~V t1.id, V mode.id, V cell.id, V op1.id, V cfg.id, V roBase.id,
         V recBase.id, V fin.id])
-    (F := RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
+    (F := RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) (V save.id) (V units.id)
       [V cell.id + (V klast.id >>> 4 + 1#64), V z.id, V z.id, V z.id, V z.id, V op1.id, V cfg.id, V z.id, V recBase.id, V fin.id])
     (by omega) v6 ?_ ?_).weaken ?_
   · intro g' m0 _ h0
@@ -155,9 +155,9 @@ theorem bytesNext_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat �
     · exact hF rfl
     · exact hT rfl
 
-theorem bytes_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} :
-    SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es recBytesProg (fun w _ _ =>
-      BytesLane b mem sponge (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
+theorem bytes_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt} :
+    SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es recBytesProg (fun w _ _ =>
+      BytesLane b mem sponge K (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
   unfold recBytesProg arg0W arg1W carryInW
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (SemBWP.of_semWP (wp_flagW (k := 0) (by decide) (by dsimp only; omega))).step ?_
@@ -273,15 +273,15 @@ theorem bytes_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → Bi
     exact hz1
 
 /-- **`R_21`.** -/
-theorem bytes_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel}
+theorem bytes_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat}
     (hb : IsRegion b (SemM.regionC rRecBytes "sbpf_rec_bytes" 1 sysCarry recBytesProg))
     {save units a done len1 mode cell op cfg roBase recBase fin ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
       [a, done, len1, mode, cell, op, cfg, roBase, recBase, fin] ret) :
-    BytesLane b mem sponge save units a done len1 mode cell op cfg roBase recBase fin ret := by
-  refine RunsTo.lane (Q := BytesLane b mem sponge save units a done len1 mode cell op cfg roBase recBase fin) hb h ?_
+    BytesLane b mem sponge K save units a done len1 mode cell op cfg roBase recBase fin ret := by
+  refine RunsTo.lane (Q := BytesLane b mem sponge K save units a done len1 mode cell op cfg roBase recBase fin) hb h ?_
   intro _ V es h0 h1 hc
-  have key := bytes_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := bytes_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   obtain ⟨c0, c1, c2, c3, c4, c5, c6, c7, c8, c9⟩ := carry_at hc
   rw [h0, h1, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] at key
   exact key

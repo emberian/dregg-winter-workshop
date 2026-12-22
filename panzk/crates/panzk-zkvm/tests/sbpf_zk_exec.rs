@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use dsig_binfield::{BinExt, BinZkProfile};
 use panzk_zkvm::sem_vm::{SemHidingPolicy, SemOutcome};
 use panzk_zkvm::sbpf_zk_exec::{
-    LiftedSettlementLane, SBPF_FRAME_SIZE, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START,
+    LiftedSettlementLane, SBPF_FRAME_SIZE, SBPF_MAX_SEM_FUEL, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START,
     SBPF_MM_RODATA_START, SBPF_MM_STACK_START, SbpfExecutionTrace, SbpfLayout, SbpfShardInput,
     SbpfSysCfg, SbpfVersion, SbpfZkError, adversarial, build_defi_amm_token2022_swap_workload,
     build_sharded_defi_wave, build_spl_token_transfer_checked_workload, compute_sbpf_prog_digest,
@@ -156,6 +156,14 @@ fn mandatory_five_adversarial_1bit_attacks_are_100_percent_refused() {
         honest_proof.zk_proof.intmul.is_some(),
         "R_4 IntMulCo must be active on MUL64/DIV64 __multi3 trace"
     );
+
+    // A fuel limit under which the unit counter could wrap is refused before the proof is read.
+    let mut long = honest_proof.clone();
+    long.statement.fuel_limit = SBPF_MAX_SEM_FUEL;
+    assert!(matches!(
+        verify_sbpf_shard_zk(&long.public_io, &long, BinZkProfile::Everyday80),
+        Err(SbpfZkError::PublicIoMismatch(m)) if m.contains("fuel limit")
+    ));
 
     // =============================================================================================
     // ATTACK 1: Forged `ALU64` / `MUL64` output bit!

@@ -182,7 +182,7 @@ theorem ChunkDone.append {mem : Heap} {cfg : Cfg} (hf : Fits cfg) {roBase : Word
       have := (ramOk_lt hf (by omega) (mapped_range hf (by omega) hm)).2
       rw [h2.2, h1.2, blit_append m rd a d (by omega) h0]
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {recBase fin : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {recBase fin : Word}
 
 /-- `R_21` as the book holds it. -/
 abbrev recBytesSrc : SemSrc := SemM.regionC rRecBytes "sbpf_rec_bytes" 1 sysCarry recBytesProg
@@ -190,17 +190,17 @@ abbrev recBytesSrc : SemSrc := SemM.regionC rRecBytes "sbpf_rec_bytes" 1 sysCarr
 theorem bytes_step (hb : IsRegion b recBytesSrc) (hf : Fits cfg) (hfin : IsEnd cfg fin)
     {save units a done len1 mode cell op cp roBase ret : Word} {m : Bytes}
     (hw : mode.getLsbD 1 = true → mode.getLsbD 0 = true)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
       [a, done, len1, mode, cell, op, cp, roBase, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
+    (hr : RamAt mem cfg m₀ recBase op m) :
     let t1 := laneT1 false a len1
     ∃ m1 op1 : _, ChunkDone mem cfg roBase (mode.getLsbD 0) (mode.getLsbD 1) (arenaBytes mem cell) m m1 a done (t1.toNat + 1) ∧
-      RamAt mem cfg recBase op1 m1 ∧
+      RamAt mem cfg m₀ recBase op1 m1 ∧
       if decide ((laneRoom false a len1).toNat < len1.toNat) then
-        RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+        RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
           [a + t1 + 1#64, done + t1 + 1#64, len1 + ~~~t1, mode, cell, op1, cp, roBase, recBase, fin] ret
       else
-        RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+        RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
           [cell + ((done + t1) >>> 4 + 1#64), 0#64, 0#64, 0#64, 0#64, op1, cp, 0#64, recBase, fin] ret := by
   have hl := bytes_lane hb h
   unfold BytesLane at hl
@@ -274,12 +274,12 @@ theorem bytes_step (hb : IsRegion b recBytesSrc) (hf : Fits cfg) (hfin : IsEnd c
 theorem bytes_loop (hb : IsRegion b recBytesSrc) (hf : Fits cfg) (hfin : IsEnd cfg fin) {save units mode cell cp roBase ret : Word}
     (hw : mode.getLsbD 1 = true → mode.getLsbD 0 = true) :
     ∀ (N : Nat) {a done len1 op : Word} {m : Bytes}, len1.toNat ≤ N →
-    RunsTo b mem sponge (BitVec.ofNat 64 rRecBytes) save units
+    RunsTo b mem sponge K (BitVec.ofNat 64 rRecBytes) save units
       [a, done, len1, mode, cell, op, cp, roBase, recBase, fin] ret →
-    RamAt mem cfg recBase op m →
+    RamAt mem cfg m₀ recBase op m →
     ∃ m' op' : _, ChunkDone mem cfg roBase (mode.getLsbD 0) (mode.getLsbD 1) (arenaBytes mem cell) m m' a done (len1.toNat + 1) ∧
-      RamAt mem cfg recBase op' m' ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rRecChunk) save units
+      RamAt mem cfg m₀ recBase op' m' ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rRecChunk) save units
         [cell + ((done + len1) >>> 4 + 1#64), 0#64, 0#64, 0#64, 0#64, op', cp, 0#64, recBase, fin] ret := by
   intro N
   induction N with

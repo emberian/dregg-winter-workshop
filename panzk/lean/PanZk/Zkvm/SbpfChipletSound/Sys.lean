@@ -7,7 +7,7 @@ import PanZk.Zkvm.SbpfChipletSound.SysCmpLoop
 
 `sys_exec`: in a book that has the four syscall regions, a run that does not trap and enters
 `sbpf_sys` at a `callSyscall`, from inputs that stand for a state `s`, goes on at the next slot from
-inputs that stand for the state `SbpfWordSem.exec` gives with `builtinSys`.
+inputs that stand for the state `SbpfWordSem.exec` gives with `servedSys`.
 -/
 
 namespace PanZk.Zkvm.SbpfChipletSound
@@ -33,10 +33,10 @@ structure SysEnv (mem : Heap) (cfg : Cfg) (sc : SysCfg) (ro : Bytes) (c : Word) 
   host : sc.inputHostBase % 4 = 0
 
 /-- The run is at the slot of `x`, whose region goes on from the inputs `x`. -/
-def RunsAt (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : Word) : Prop :=
-  mem x.cell = (x.d, x.imm) ∧ RunsTo b mem sponge (x.d >>> 1 &&& 31#64) x.cell x.units x.carry ret
+def RunsAt (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (ret : Word) : Prop :=
+  mem x.cell = (x.d, x.imm) ∧ RunsTo b mem sponge K (x.d >>> 1 &&& 31#64) x.cell x.units x.carry ret
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {c recBase : Word}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {sc : SysCfg} {ro : Bytes} {c recBase : Word}
 
 /-! ## Units -/
 
@@ -190,10 +190,10 @@ theorem sys_back (hbr : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {dec
     {x0 x1 x2 x3 x4 x8 x9 : Word} (hs : StAt mem cfg dec x s) (hsave : Saved mem x save)
     (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
     (hu : zext32 (x.units + tick + cost) = s.cu + 1#64 + cost)
-    (hr : RamAt mem cfg recBase op' m)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret) :
+    (hr : RamAt mem cfg m₀ recBase op' m)
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret) :
     ∃ x' : In, StAt mem cfg dec x' (served s cost m r0) ∧ x'.cfg = x.cfg ∧ x'.units = x.units + tick + cost ∧
-      RamAt mem cfg recBase x'.opPtr (served s cost m r0).mem ∧ RunsAt b mem sponge x' ret := by
+      RamAt mem cfg m₀ recBase x'.opPtr (served s cost m r0).mem ∧ RunsAt b mem sponge K x' ret := by
   have hl := ret_lane hbr h
   obtain ⟨h1, h2, h3⟩ := hsave
   dsimp only at hl
@@ -211,11 +211,11 @@ theorem sys_back (hbr : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {dec
 theorem copy_bytes (hbc : IsRegion b sysCopySrc) (hf : Fits cfg) {fin : Word} (hfin : IsEnd cfg fin)
     {save units dst src len1 mode aux op cp r0 ret : Word} {n : Nat} {m rd : Bytes} (hn : len1.toNat + 1 = n) (hn2 : n < 2 ^ 64)
     (hram : mode.getLsbD 1 = false) (hrd : ∀ m, srcBytes mem (mode.getLsbD 1) (mode.getLsbD 2) aux (dst - src) m = rd)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units [dst, src, len1, mode, aux, op, cp, r0, recBase, fin] ret)
+    (hr : RamAt mem cfg m₀ recBase op m) :
     canWrite cfg dst n = true ∧ ∃ x0 x1 x2 op' : Word,
-      RamAt mem cfg recBase op' (writeBytes m dst (readBytes rd src n)) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
+      RamAt mem cfg m₀ recBase op' (writeBytes m dst (readBytes rd src n)) ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, mode, aux, op', cp, r0, recBase, fin] ret := by
   have hmap := (copy_mapped hbc hf hfin len1.toNat (Nat.le_refl _) h hr).1
   rw [hn] at hmap
   have hw := canWrite_of hf hmap
@@ -237,12 +237,12 @@ theorem readBytes_shift (aux dst src : Word) (n : Nat) :
 /-- **The result of a compare**: `d` written at `out` by one copy lane, and the way back. -/
 theorem result_bytes (hbc : IsRegion b sysCopySrc) (hf : Fits cfg) {fin : Word} (hfin : IsEnd cfg fin)
     {save units out src op cp ret : Word} {d : BitVec 32} {m : Bytes} (hal : out <<< 62 = 0#64)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [out, src, 3#64, 0#64, d.setWidth 64 ^^^ d.setWidth 64 <<< 32, op, cp, 0#64, recBase, fin] ret)
-    (hr : RamAt mem cfg recBase op m) :
+    (hr : RamAt mem cfg m₀ recBase op m) :
     out.toNat % 4 = 0 ∧ canWrite cfg out 4 = true ∧ ∃ x0 x1 x2 x4 op' : Word,
-      RamAt mem cfg recBase op' (writeBytes m out (leBytes (d.setWidth 64) 4)) ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, 0#64, x4, op', cp, 0#64, recBase, fin] ret := by
+      RamAt mem cfg m₀ recBase op' (writeBytes m out (leBytes (d.setWidth 64) 4)) ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, 0#64, x4, op', cp, 0#64, recBase, fin] ret := by
   have ha : out.toNat % 4 = 0 := by
     have := congrArg BitVec.toNat hal
     rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq] at this
@@ -280,18 +280,18 @@ theorem cmpMode_bits (ramA ramB : Bool) :
 /-- **`sol_memcpy_`, `sol_memmove_`.** -/
 theorem copy_served (hbc : IsRegion b sysCopySrc) {fin units : Word} (he : SysEnv mem cfg sc ro x.cfg) (hfin : IsEnd cfg fin)
     (noOverlap : Bool) (h1 : x.regs 1 = s.regs 1) (h2 : x.regs 2 = s.regs 2) (h3 : x.regs 3 = s.regs 3)
-    (hr : RamAt mem cfg recBase x.opPtr s.mem) (hn : x.regs 3 ≠ 0#64)
+    (hr : RamAt mem cfg m₀ recBase x.opPtr s.mem) (hn : x.regs 3 ≠ 0#64)
     (hc : consume cfg (called s) (memOpCost (s.regs 3)) = some (charged s (memOpCost (s.regs 3))))
     (hov : noOverlap = true → (x.regs 3).toNat ≤
       (if decide ((x.regs 2).toNat < (x.regs 1).toNat) then x.regs 1 - x.regs 2 else x.regs 2 - x.regs 1).toNat)
     (hpl : isRam (x.regs 2) = false → PlaceOk (mem (x.cfg + 4#64)).1 (mem (x.cfg + 3#64)).2 (x.regs 2) (x.regs 3 - 1#64))
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [x.regs 1, placeAt (mem (x.cfg + 4#64)).1 (x.regs 2), x.regs 3 - 1#64,
         bitN (decide ((x.regs 2).toNat < (x.regs 1).toNat) && isRam (x.regs 2)) 0 ^^^ bitN (isRam (x.regs 2)) 1 ^^^
           bitN (!isRam (x.regs 2)) 2, (mem (x.cfg + 3#64)).1, x.opPtr, x.cfg, 0#64, recBase, fin] ret) :
     ∃ (m : Bytes) (x0 x1 x2 x3 x4 op' : Word), sysCopy cfg ro noOverlap (called s) =
-        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg recBase op' m ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
+        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg m₀ recBase op' m ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
   have hf := he.fits
   have hl1 := len1_nat hn
   have hnl := (x.regs 3).isLt
@@ -364,13 +364,13 @@ theorem copy_served (hbc : IsRegion b sysCopySrc) {fin units : Word} (he : SysEn
 /-- **`sol_memset_`.** -/
 theorem set_served (hbc : IsRegion b sysCopySrc) {fin units src : Word} (he : SysEnv mem cfg sc ro x.cfg) (hfin : IsEnd cfg fin)
     (h1 : x.regs 1 = s.regs 1) (h2 : x.regs 2 = s.regs 2) (h3 : x.regs 3 = s.regs 3)
-    (hr : RamAt mem cfg recBase x.opPtr s.mem) (hn : x.regs 3 ≠ 0#64)
+    (hr : RamAt mem cfg m₀ recBase x.opPtr s.mem) (hn : x.regs 3 ≠ 0#64)
     (hc : consume cfg (called s) (memOpCost (s.regs 3)) = some (charged s (memOpCost (s.regs 3))))
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [x.regs 1, src, x.regs 3 - 1#64, 0#64, fillWord (x.regs 2), x.opPtr, x.cfg, 0#64, recBase, fin] ret) :
     ∃ (m : Bytes) (x0 x1 x2 x3 x4 op' : Word), sysSet cfg (called s) =
-        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg recBase op' m ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
+        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg m₀ recBase op' m ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
   obtain ⟨hw, x0, x1, x2, op', r1, r2⟩ := copy_bytes (rd := fun a => patBytes (fillWord (x.regs 2)) (a + (x.regs 1 - src)))
     hbc he.fits hfin (len1_nat hn) (x.regs 3).isLt rfl (fun _ => rfl) h hr
   rw [readBytes_shift, patBytes_fillWord, readBytes_const, h1, h2, h3] at r1
@@ -385,16 +385,16 @@ theorem set_served (hbc : IsRegion b sysCopySrc) {fin units src : Word} (he : Sy
 
 /-- **The end of `sol_memcmp_`**, whose operands' slices are `sa` and `sb`. -/
 theorem cmp_served (hbc : IsRegion b sysCopySrc) {fin units src op : Word} {sa sb : ByteList} (he : SysEnv mem cfg sc ro x.cfg)
-    (hfin : IsEnd cfg fin) (h4 : x.regs 4 = s.regs 4) (hr : RamAt mem cfg recBase op s.mem)
+    (hfin : IsEnd cfg fin) (h4 : x.regs 4 = s.regs 4) (hr : RamAt mem cfg m₀ recBase op s.mem)
     (hc : consume cfg (called s) (memOpCost (s.regs 3)) = some (charged s (memOpCost (s.regs 3))))
     (hal : x.regs 4 <<< 62 = 0#64) (ha : readSlice cfg s.mem ro (s.regs 1) (s.regs 3).toNat = some sa)
     (hb : readSlice cfg s.mem ro (s.regs 2) (s.regs 3).toNat = some sb)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
       [x.regs 4, src, 3#64, 0#64, (cmpDiff sa sb).setWidth 64 ^^^ (cmpDiff sa sb).setWidth 64 <<< 32, op, x.cfg, 0#64,
         recBase, fin] ret) :
     ∃ (m : Bytes) (x0 x1 x2 x3 x4 op' : Word), sysCmp cfg sc ro (called s) =
-        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg recBase op' m ∧
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
+        some (served s (memOpCost (s.regs 3)) m 0#64) ∧ RamAt mem cfg m₀ recBase op' m ∧
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save units [x0, x1, x2, x3, x4, op', x.cfg, 0#64, recBase, fin] ret := by
   obtain ⟨hal4, hw, x0, x1, x2, x4, op', r1, r2⟩ := result_bytes hbc he.fits hfin hal h hr
   rw [h4] at r1 hw hal4
   refine ⟨_, _, _, _, _, _, _, ?_, r1, r2⟩
@@ -436,6 +436,12 @@ end
 def Served (hash : BitVec 32) : Prop :=
   hash = sysLog64 ∨ hash = sysLogComputeUnits ∨ hash = sysGetStackHeight ∨ hash = sysMemcpy ∨ hash = sysMemmove ∨
     hash = sysMemset ∨ hash = sysMemcmp
+
+instance (hash : BitVec 32) : Decidable (Served hash) := by unfold Served; infer_instance
+
+/-- The word machine's syscalls, those the regions serve. -/
+def servedSys (cfg : Cfg) (sc : SysCfg) (ro : Bytes) : Sys := fun hash s =>
+  if Served hash then builtinSys cfg sc ro hash s else none
 
 theorem served_of {hash : BitVec 32}
     (h : (isMemN (hash.setWidth 64) || isLogN (hash.setWidth 64) || isHeightN (hash.setWidth 64)) = true) : Served hash := by
@@ -509,15 +515,15 @@ theorem set_nil {s : SbpfWordSem.St} {cost : Word} (hn : s.regs 3 = 0#64)
 /-- **The syscall regions run the word machine's syscalls.** -/
 theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
     (hb18 : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {dec ret : Word} {hash : BitVec 32}
-    (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg dec x s) (hr : RamAt mem cfg (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
+    (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg dec x s) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
     (himm : x.imm = hash.setWidth 64) (hinv : isInvokeN (hash.setWidth 64) = false) (hd : x.d >>> 32 = dec + (s.pc + 1#64))
     (hpc : s.pc + 1#64 < cfg.numSlots)
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
+    (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In),
-      SbpfWordSem.exec cfg ro (builtinSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
+      SbpfWordSem.exec cfg ro (servedSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
       StAt mem cfg dec x' s' ∧ x'.cfg = x.cfg ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
-      RamAt mem cfg (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge x' ret := by
+      RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge K x' ret := by
   have hl := sys_lane hb15 h
   rw [ite_eq_right (show ¬ isInvokeN x.imm = true by rw [himm, hinv]; decide)] at hl
   unfold SysLane at hl
@@ -535,24 +541,25 @@ theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17
     rw [he.input, BitVec.toNat_add]
     have := he.fits.input
     simp only [BitVec.toNat_ofNat]; omega
+  have hsrv := served_of hserv
   -- From the reference's result to the next slot.
   have close : ∀ (cost : Word) (m : Bytes) (r0 x0 x1 x2 x3 x4 op' x8 x9 : Word), cost.toNat < 2 ^ 57 →
       ((x.units &&& 0xFFFFFFFF#64) + 1#64 + cost).toNat ≤ cfg.budget.toNat →
-      builtinSys cfg sc ro hash (called s) = some (served s cost m r0) → RamAt mem cfg (mem (x.cfg + 2#64)).2 op' m →
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret →
+      builtinSys cfg sc ro hash (called s) = some (served s cost m r0) → RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 op' m →
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret →
       ∃ (s' : SbpfWordSem.St) (x' : In),
-        SbpfWordSem.exec cfg ro (builtinSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
+        SbpfWordSem.exec cfg ro (servedSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
         StAt mem cfg dec x' s' ∧ x'.cfg = x.cfg ∧
         ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
-        RamAt mem cfg (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge x' ret := by
+        RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge K x' ret := by
     intro cost m r0 x0 x1 x2 x3 x4 op' x8 x9 hc57 hb hsys hr' hrun'
     obtain ⟨_, hu⟩ := consume_eq hs.units he.small hc57 hb
     obtain ⟨x', g1, g2, g3, g4, g5⟩ := sys_back hb18 hs hsv hd hpc hu hr' hrun'
     refine ⟨_, x', ?_, g1, g2, fun hw => ?_, g4, g5⟩
-    · show (builtinSys cfg sc ro hash (called s)).map _ = _
-      rw [hsys]; rfl
+    · show (servedSys cfg sc ro hash (called s)).map _ = _
+      unfold servedSys
+      rw [ite_eq_left hsrv, hsys]; rfl
     · rw [g3]; exact high_tick hb he.small hc57 hw
-  have hsrv := served_of hserv
   unfold Served at hsrv
   -- The two kinds of charge.
   have fixed : isMemN (hash.setWidth 64) = false → ((x.units &&& 0xFFFFFFFF#64) + 1#64 + 100#64).toNat ≤ cfg.budget.toNat ∧

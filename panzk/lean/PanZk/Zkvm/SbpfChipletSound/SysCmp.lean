@@ -27,7 +27,7 @@ open SysM
 set_option autoImplicit false
 
 /-- What a compare lane has checked, and where it goes. -/
-def CmpLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units a y len1 mode roBase op cfg out recBase fin ret :
+def CmpLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (save units a y len1 mode roBase op cfg out recBase fin ret :
     BitVec 64) : Prop :=
   let ramA := mode.getLsbD 1
   let ramB := mode.getLsbD 3
@@ -40,10 +40,10 @@ def CmpLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (save units a y len1
     let d := firstDiff (va &&& spanMask a (a + t1)) (turn (y - a) z &&& spanMask a (a + t1))
     let mode1 := mode ^^^ (if mode >>> 32 = 0#64 then d <<< 32 else 0#64)
     if laneRoom false a len1 < len1 then
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units
         [a + t1 + 1#64, y + t1 + 1#64, len1 + ~~~t1, mode1, roBase, op2, cfg, out, recBase, fin] ret
     else
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) save units
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) save units
         [out, 0#64, 3#64, 0#64, mode1 >>> 32 ^^^ (mode1 >>> 32) <<< 32, op2, cfg, 0#64, recBase, fin] ret
 
 private theorem wp_halve {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {β : Type} {k : Nat}
@@ -84,9 +84,9 @@ private theorem wp_halve {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n 
   · simp only [h, decide_true, ↓reduceIte]
   · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte]
 
-theorem cmp_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} :
-    SemBWP mem sponge (BookSem b mem sponge) V ⟨12⟩ true 13 es sysCmpProg (fun w _ _ =>
-      CmpLane b mem sponge (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
+theorem cmp_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {V : Nat → BitVec 64} {es : ESt} :
+    SemBWP mem sponge (Enters b mem sponge K) V ⟨12⟩ true 13 es sysCmpProg (fun w _ _ =>
+      CmpLane b mem sponge K (V 0) (V 1) (V 2) (V 3) (V 4) (V 5) (V 6) (V 7) (V 8) (V 9) (V 10) (V 11) (V w.id)) := by
   unfold sysCmpProg arg0W arg1W carryInW
   simp only [sem_pure_bind, Nat.reduceAdd]
   refine (SemBWP.of_semWP (wp_flagW (k := 1) (by decide) (by dsimp only; omega))).step ?_
@@ -247,11 +247,11 @@ theorem cmp_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   rw [ht1] at q5
   refine (bwp_ifW (b := decide ((V room.id).toNat < (V 4).toNat))
     (P := fun w n' _ => w.id < n' ∧ (decide ((V room.id).toNat < (V 4).toNat) = true →
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) (V 0) (V 1)
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) (V 0) (V 1)
         [V 2 + laneT1 false (V 2) (V 4) + 1#64, V 3 + laneT1 false (V 2) (V 4) + 1#64,
           V 4 + ~~~laneT1 false (V 2) (V 4), V mode1.id, V 6, V wn.id, V 8, V 9, V 10, V 11] (V w.id)))
     (Q := fun w n' _ => w.id < n' ∧ (decide ((V room.id).toNat < (V 4).toNat) = false →
-      RunsTo b mem sponge (BitVec.ofNat 64 rSysCopy) (V 0) (V 1)
+      RunsTo b mem sponge K (BitVec.ofNat 64 rSysCopy) (V 0) (V 1)
         [V 9, 0#64, 3#64, 0#64, V mode1.id >>> 32 ^^^ (V mode1.id >>> 32) <<< 32, V wn.id, V 8, 0#64, V 10, V 11] (V w.id)))
     (by omega) v7 ?_ ?_ ?_)
   · intro g' n0 e0 h0
@@ -315,14 +315,14 @@ theorem cmp_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
       exact hF (by simp [h])
 
 /-- **`R_17`.** -/
-theorem cmp_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} (hb : IsRegion b sysCmpSrc)
+theorem cmp_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} (hb : IsRegion b sysCmpSrc)
     {save units a y len1 mode roBase op cfg out recBase fin ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSysCmp) save units
+    (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysCmp) save units
       [a, y, len1, mode, roBase, op, cfg, out, recBase, fin] ret) :
-    CmpLane b mem sponge save units a y len1 mode roBase op cfg out recBase fin ret := by
-  refine RunsTo.lane (Q := CmpLane b mem sponge save units a y len1 mode roBase op cfg out recBase fin) hb h ?_
+    CmpLane b mem sponge K save units a y len1 mode roBase op cfg out recBase fin ret := by
+  refine RunsTo.lane (Q := CmpLane b mem sponge K save units a y len1 mode roBase op cfg out recBase fin) hb h ?_
   intro _ V es h0 h1 hc
-  have key := cmp_wp (b := b) (mem := mem) (sponge := sponge) (V := V) (es := es)
+  have key := cmp_wp (b := b) (mem := mem) (sponge := sponge) (K := K) (V := V) (es := es)
   rw [h0, h1, show V 2 = a from hc 0 (by decide), show V 3 = y from hc 1 (by decide),
     show V 4 = len1 from hc 2 (by decide), show V 5 = mode from hc 3 (by decide), show V 6 = roBase from hc 4 (by decide),
     show V 7 = op from hc 5 (by decide), show V 8 = cfg from hc 6 (by decide), show V 9 = out from hc 7 (by decide),
