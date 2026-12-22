@@ -278,6 +278,183 @@ theorem axes :
     (∀ i : Fin 16, (((pkfInvOdd16Packed >>> (4*i.val))%16) * (2*i.val+1)) % 16 = 1) ∧
     firstBelow (fun j => if j = 0 then pkfQ49 else 4) pkfQ49 0 2 = some (4,2) := by decide +kernel
 
+set_option maxRecDepth 8192
+set_option maxHeartbeats 1000000
+
+/-! ### Relating the 80 signed positions to the packed spectral loop -/
+
+private theorem sum_step (f : Nat → Nat) (n : Nat) :
+    sum (n+1) f = sum n f + f n := by
+  simp only [sum,List.range_succ,List.foldl_append,List.foldl_cons,List.foldl_nil]
+
+private theorem sum4 (f : Nat → Nat) :
+    sum 4 f = f 0 + f 1 + f 2 + f 3 := by
+  rw [sum_step _ 3,sum_step _ 2,sum_step _ 1,sum_step _ 0]
+  change 0 + _ + _ + _ + _ = _
+  rw [Nat.zero_add]
+
+private theorem pair_congr {x y : Nat} (e : x % 512 = y % 512) : pair x = pair y := by
+  have h : (x+384)%512 = (y+384)%512 := by omega
+  simp only [pair,cosBias,e,h]
+
+private theorem component_bound (x : Nat) : cosBias x ≤ 131072 := by
+  have q : ∀ j : Fin 129, get quarter j.val ≤ 65536 := by decide +kernel
+  have b (j : Nat) (hj : j ≤ 128) : get quarter j ≤ 65536 := q ⟨j,by omega⟩
+  dsimp only [cosBias]
+  split
+  · have := b (x%512) (by omega); omega
+  · split
+    · omega
+    · split
+      · omega
+      · have := b (512-x%512) (by omega); omega
+
+private theorem pair_bound (x : Nat) : pair x ≤ 2^50 := by
+  have := component_bound x
+  have := component_bound (x+384)
+  unfold pair; omega
+
+private def direct (xs : Vec) (i n : Nat) :=
+  sum 4 fun j => (sum n fun k => pair ((4*i+1+128*j) * get xs k)) <<< (64*j)
+
+private theorem sum_le_const (f : Nat → Nat) {c : Nat} (h : ∀ i, f i ≤ c) (n : Nat) :
+    sum n f ≤ n*c := by
+  induction n with
+  | zero => exact Nat.zero_le _
+  | succ n ih =>
+    rw [sum_step, Nat.succ_mul n c]
+    exact Nat.add_le_add ih (h n)
+
+private theorem direct_lt (xs : Vec) (i n : Nat) (hn : n ≤ 80) : direct xs i n < 2^256 := by
+  have bound (j : Nat) : sum n (fun k => pair ((4*i+1+128*j) * get xs k)) ≤ n * 2^50 :=
+    sum_le_const _ (fun _ => pair_bound _) n
+  have b0 := bound 0
+  have b1 := bound 1
+  have b2 := bound 2
+  have b3 := bound 3
+  rw [direct,sum4]
+  simp only [Nat.shiftLeft_eq,Nat.reduceMul] at b0 b1 b2 b3 ⊢
+  omega
+
+private theorem row_phase (i j a : Nat) (hj : j < 4) :
+    pair ((a*(4*i+1))%512 + 128*j*((a*(4*i+1))%512%4)) =
+    pair ((4*i+1+128*j)*a) := by
+  rw [Nat.mul_comm a (4*i+1)]
+  exact pair_congr (pkf_spectral_phase i j a hj).symm
+
+private theorem direct_step (xs : Vec) (i n : Nat) (hn : n < 80) :
+    direct xs i (n+1) = wadd (direct xs i n)
+      (cosineRow ((get xs n * (4*i+1)) % 512)) := by
+  have add : direct xs i (n+1) = direct xs i n + cosineRow ((get xs n * (4*i+1)) % 512) := by
+    simp only [direct,cosineRow,sum4,sum_step _ n]
+    rw [row_phase i 0 _ (by decide), row_phase i 1 _ (by decide),
+        row_phase i 2 _ (by decide), row_phase i 3 _ (by decide)]
+    simp only [Nat.shiftLeft_eq,Nat.add_mul]
+    ac_rfl
+  rw [wadd, ← add, Nat.mod_eq_of_lt (direct_lt xs i (n+1) (by omega))]
+
+def TableAndItems (T : Nat → UInt8) (xs : Array Nat) : Prop :=
+  (∀ j, j < 512 → val T (memCosSin + 32*j) = cosineRow j) ∧
+  ∀ j, j < 80 → val T (memChalItems + 32*j) = get xs j
+
+private theorem scan16 (a : Nat → Nat) (op : Nat → Nat) (k : Nat)
+    (step : ∀ j, j < 16 → a (k+j+1) = wadd (a (k+j)) (op j)) (n : Nat) (hn : n ≤ 16) :
+    (List.range n).foldl (fun z j => wadd z (op j)) (a k) = a (k+n) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.range_succ,List.foldl_append,List.foldl_cons,List.foldl_nil,ih (by omega)]
+    exact (step n hn).symm
+
+private theorem partial_block {T : Nat → UInt8} {xs : Vec} (ht : TableAndItems T xs)
+    (i b : Nat) (hb : b < 5) :
+    packedBlock T (itemPtr b) (freqWord i) (direct xs i (16*b)) = direct xs i (16*b+16) := by
+  refine scan16 (direct xs i) (rootTerm T (itemPtr b) (freqWord i)) (16*b) ?_ 16 (by decide)
+  intro j hj
+  rw [rootTerm_eq _ _ _ _ hb hj, ht.2 _ (by omega), ht.1 _ (Nat.mod_lt _ (by decide))]
+  exact direct_step xs i (16*b+j) (by omega)
+
+private theorem five (a b : Nat → Nat) (z : a 0 = b 0)
+    (step : ∀ n, n < 5 → a n = b (16*n) → a (n+1) = b (16*n+16)) :
+    a 5 = b 80 := by
+  have go (n : Nat) (hn : n ≤ 5) : a n = b (16*n) := by
+    induction n with
+    | zero => exact z
+    | succ n ih =>
+      rw [Nat.mul_succ]
+      exact step _ hn (ih (by omega))
+  exact go 5 (by decide)
+
+/-- All 80 additions of table words equal a direct sum for each odd root.
+    The input is the table and signed positions only, independent of the
+    implementation of the permutation sampler. -/
+theorem packed_direct {T : Nat → UInt8} {xs : Array Nat} (ht : TableAndItems T xs)
+    (i : Nat) : packedSum T i 5 = quadSum xs i := by
+  refine five (packedSum T i) (direct xs i) ?_ ?_
+  · rw [packedSum,direct,sum4]
+    simp only [sum,List.range_zero,List.foldl_nil,Nat.zero_shiftLeft,Nat.zero_add]
+  · intro b hb ih
+    rw [packedSum,ih]
+    exact partial_block ht i b hb
+
+def reSum (xs : Vec) (m : Nat) := sum 80 fun k => cosBias (m*get xs k)
+def imSum (xs : Vec) (m : Nat) := sum 80 fun k => cosBias (m*get xs k+384)
+
+private theorem add_components (xs : Vec) (m : Nat) :
+    sum 80 (fun k => pair (m*get xs k)) = reSum xs m + 2^32 * imSum xs m := by
+  unfold reSum imSum
+  generalize 80 = n
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [sum_step,sum_step _ n,sum_step _ n,ih,pair,Nat.mul_add]
+    ac_rfl
+
+private theorem components_bound (xs : Vec) (m : Nat) :
+    reSum xs m < 2^32 ∧ imSum xs m < 2^32 :=
+  ⟨Nat.lt_of_le_of_lt (sum_le_const _ (fun _ => component_bound _) 80) (by decide),
+   Nat.lt_of_le_of_lt (sum_le_const _ (fun _ => component_bound _) 80) (by decide)⟩
+
+/-- No cross-lane carries. Extracting one pair and removing the Q16 bias
+    gives the squared magnitude at that frequency in ordinary arithmetic. -/
+theorem pair_direct (xs : Array Nat) (i j : Nat) (hj : j < 4) :
+    normPair (quadSum xs i) j =
+      distance (reSum xs (4*i+1+128*j)) ^ 2 + distance (imSum xs (4*i+1+128*j)) ^ 2 := by
+  let m := fun j : Nat => 4*i+1+128*j
+  have h0 := components_bound xs (m 0)
+  have h1 := components_bound xs (m 1)
+  have h2 := components_bound xs (m 2)
+  have h3 := components_bound xs (m 3)
+  have h : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+  have he : comp32 (quadSum xs i) j 0 = reSum xs (m j) ∧
+      comp32 (quadSum xs i) j 1 = imSum xs (m j) := by
+    unfold m at *
+    simp only [comp32, and_mask32, quadSum, sum4, add_components,
+      Nat.shiftRight_eq_div_pow,Nat.shiftLeft_eq]
+    rcases h with rfl|rfl|rfl|rfl <;> omega
+  rw [normPair,he.1,he.2]
+
+def ItemsRefine (ctx : CallContext) (w : World) : Prop :=
+  ∀ k, HeaderOk ctx.calldata k → RangeOk ctx.calldata k →
+    ∀ (F : Nat → UInt8), CosTable (replay ctx.calldata k) F →
+    val F (32*32) = (replay ctx.calldata k).seed → val F (32*33) = nonceOf ctx.calldata k →
+    ∀ d, Tactics.EvmHoare pikkuFoldVerifierProg.fns ctx 17 d (Straight.Line w F [])
+      (fun t => ∃ T xs, sample (replay ctx.calldata k).seed (nonceOf ctx.calldata k) = some xs ∧
+        TableAndItems T xs ∧ Straight.Line w T [] t) (Accepts False) pkfChalSample
+
+private theorem replay_quads (cd : Bytes) (k : Nat) (xs : Vec)
+    (h : sample (replay cd k).seed (nonceOf cd k) = some xs) :
+    (replay cd k).quad = quadSum xs := by
+  dsimp only [replay] at h ⊢
+  rw [h]
+
+theorem sampled_of_items {ctx : CallContext} {w : World} (h : ItemsRefine ctx w) :
+    SampleRefine replay ctx w := by
+  intro k hh hr F c seed nonce d
+  refine Tactics.hoare_weaken (fun _ e => e) ?_ (fun _ e => e) (h k hh hr F c seed nonce d)
+  intro t ⟨T,xs,hs,ht,l⟩
+  exact ⟨T,fun i _ => by rw [replay_quads _ _ _ hs]; exact packed_direct ht i,l⟩
+
 /-- The data source is fixed here, including both sides of the comparison.
     The execution refinements remain explicit hypotheses. -/
 theorem accepts_of_refinements {ctx : CallContext} {code : ByteArray}
@@ -289,10 +466,24 @@ theorem accepts_of_refinements {ctx : CallContext} {code : ByteArray}
     Accepts (∃ k, (wire ctx.calldata k).accepted) (Frame.run ⟨0,ctx,s⟩) :=
   pkf_true_accepts_of_refinements hc hcode hsel s empty roundsOK sampleOK
 
+/-- Sufficient proof obligation at the point just before the packed scan. -/
+theorem accepts_of_items {ctx : CallContext} {code : ByteArray}
+    (hc : pikkuFoldVerifierProg.compile = .ok code) (hcode : ctx.code = code)
+    (hsel : selectorOf ctx.calldata = selReceipt ∨ selectorOf ctx.calldata = selPikkuFold)
+    (s : Frame.State) (empty : s.machine.stack = [])
+    (roundsOK : RoundsRefine replay ctx s.world)
+    (itemsOK : ItemsRefine ctx s.world) :
+    Accepts (∃ k, (wire ctx.calldata k).accepted) (Frame.run ⟨0,ctx,s⟩) :=
+  accepts_of_refinements hc hcode hsel s empty roundsOK (sampled_of_items itemsOK)
+
 end Dreggference.Evm.PikkuFoldSeam.Reference
 
 #assert_std_axioms
   Dreggference.Evm.PikkuFoldSeam.Reference.firstBelow_spec
   Dreggference.Evm.PikkuFoldSeam.Reference.replay_eq
+  Dreggference.Evm.PikkuFoldSeam.Reference.packed_direct
+  Dreggference.Evm.PikkuFoldSeam.Reference.sampled_of_items
   Dreggference.Evm.PikkuFoldSeam.Reference.axes
   Dreggference.Evm.PikkuFoldSeam.Reference.accepts_of_refinements
+  Dreggference.Evm.PikkuFoldSeam.Reference.pair_direct
+  Dreggference.Evm.PikkuFoldSeam.Reference.accepts_of_items
