@@ -447,8 +447,13 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             *failed = true;
             return;
         };
+        let start = crate::slab::Span::now();
         let mut arena = Arena::new(&mut alg, tx, run.labels, &run.sent, &run.words);
         let t = (run.receive)(&mut arena, &run.words, a, b);
+        if crate::slab::trace_enabled() {
+            let detail = format_args!("{} words, {} received, {} public values", run.words.len(), run.sent.len(), arena.public_values());
+            crate::slab::trace(&format!("verify: receiver {k} ({:?})", run.kind), start, detail);
+        }
         if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 {
             *failed = true;
             return;

@@ -150,6 +150,19 @@ where
 /// No handle yet.
 const NO_H: u64 = u64::MAX;
 
+/// The public values an evaluation over `words` statement words reserves when it starts
+/// ([`Arena::new`]): [`PUBS_PER_WORD`] a word. Reserved whole, the store is one block: nothing is
+/// copied as it grows, and a binary with the huge-page allocator (`dsig_field::huge_alloc`)
+/// faults it in once per 2 MiB instead of once per 4 KiB. Only the pages written are ever backed;
+/// a run that makes more values grows the store as before. On `wasm32`, where a reservation is
+/// committed linear memory, nothing is reserved.
+fn pubs_reserve(words: usize) -> usize {
+    if cfg!(target_arch = "wasm32") { 2 } else { PUBS_PER_WORD.saturating_mul(words).min(1 << 27) + 2 }
+}
+
+/// See [`pubs_reserve`].
+const PUBS_PER_WORD: usize = 8;
+
 /// The bit of a handle that names a value the mode carries; the rest is its index among those.
 const HID: u64 = 1 << 63;
 
@@ -176,7 +189,11 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             sent,
             at: 0,
             words,
-            pubs: vec![E::ZERO, E::ONE],
+            pubs: {
+                let mut pubs = Vec::with_capacity(pubs_reserve(words.len()));
+                pubs.extend([E::ZERO, E::ONE]);
+                pubs
+            },
             hids: Vec::new(),
             scratch: Vec::new(),
             failed: false,
@@ -764,6 +781,11 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     pub(crate) fn fail(&mut self) -> u64 {
         self.failed = true;
         ZERO_H
+    }
+
+    /// The public values made so far, zero and one included.
+    pub(crate) fn public_values(&self) -> usize {
+        self.pubs.len()
     }
 
     /// Whether the evaluation failed.

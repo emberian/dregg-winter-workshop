@@ -312,7 +312,10 @@ fn mark_range(cover: &[(usize, usize)], touched: &mut [bool], start: usize, len:
 }
 
 /// Mark every block that meets one of the runs `[start + k stride, start + k stride + width)`,
-/// `k < count`, in `O(blocks)` without visiting the runs.
+/// `k < count`, without visiting the runs: the blocks from the one holding `start` to the one
+/// holding the last run's last position, the only ones a run can meet (`cover` is sorted and has
+/// no gaps), each by one test. A key's families name the same few blocks tens of thousands of
+/// times; testing every block of the cover for each was most of a verifier's plan.
 fn mark_progression(cover: &[(usize, usize)], touched: &mut [bool], start: usize, stride: usize, count: usize, width: usize) {
     if count == 0 || width == 0 {
         return;
@@ -321,9 +324,13 @@ fn mark_progression(cover: &[(usize, usize)], touched: &mut [bool], start: usize
         mark_range(cover, touched, start, width);
         return;
     }
-    for (i, &(o, vars)) in cover.iter().enumerate() {
+    let last = start.saturating_add((count - 1).saturating_mul(stride)).saturating_add(width - 1);
+    let from = cover.partition_point(|&(off, _)| off <= start).saturating_sub(1);
+    let to = cover.partition_point(|&(off, _)| off <= last);
+    for i in from..to {
+        let (o, vars) = cover[i];
         let e = o + (1usize << vars);
-        if start >= e {
+        if touched[i] || start >= e {
             continue;
         }
         let k_hi = ((e - 1 - start) / stride).min(count - 1);
@@ -3634,6 +3641,48 @@ mod block_wiring_tests {
     use dsig_binfield::BinTarget;
 
     const TARGET: BinTarget = BinTarget::Everyday80;
+
+    /// `mark_progression` marks exactly the blocks a run of the progression meets, whatever was
+    /// marked before: against visiting every run, over a cover of uneven blocks, progressions that
+    /// start in any block, strides below, at and past the block sizes, and marks already set.
+    #[test]
+    fn mark_progression_marks_the_blocks_its_runs_meet() {
+        let mut cover = Vec::new();
+        let mut size = 0usize;
+        for vars in [3usize, 3, 4, 2, 2, 5, 1, 1, 6, 0, 0, 3] {
+            cover.push((size, vars));
+            size += 1 << vars;
+        }
+        let mut cases = 0;
+        for start in 0..size {
+            for stride in [1usize, 2, 3, 5, 8, 17, 40, 64] {
+                for count in [2usize, 3, 7] {
+                    for width in [1usize, 2, 5] {
+                        if start + (count - 1) * stride + width > size {
+                            continue;
+                        }
+                        for marked in [None, Some(block_of(&cover, start)), Some(cover.len() - 1)] {
+                            let mut want = vec![false; cover.len()];
+                            let mut got = vec![false; cover.len()];
+                            if let Some(m) = marked {
+                                want[m] = true;
+                                got[m] = true;
+                            }
+                            for k in 0..count {
+                                for b in 0..width {
+                                    want[block_of(&cover, start + k * stride + b)] = true;
+                                }
+                            }
+                            mark_progression(&cover, &mut got, start, stride, count, width);
+                            assert_eq!(got, want, "start {start} stride {stride} count {count} width {width} marked {marked:?}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 10_000, "{cases} cases");
+    }
 
     fn prove(layout: &Layout, words: &[u64], w: &Wiring) -> (WiringProof, SlabOpening) {
         let mut t = BinTranscript::new(b"block-wiring");
