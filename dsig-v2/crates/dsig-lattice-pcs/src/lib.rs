@@ -34,6 +34,8 @@ pub mod ajtai_verkle;
 pub mod co_outerlab71;
 #[cfg(feature = "alloc")]
 pub mod commit;
+#[cfg(feature = "std")]
+pub mod conf_transfer;
 #[cfg(feature = "alloc")]
 pub mod dovetail_lift;
 #[cfg(feature = "keccak")]

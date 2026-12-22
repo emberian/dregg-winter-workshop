@@ -329,6 +329,7 @@ import Dsig.Tooth
 import Dsig.Crypto.GaloisRingRlweFba
 import Dsig.Crypto.Phi71LnpLiteZk
 import Dsig.Crypto.CyclotomicNormSlack
+import Dsig.Crypto.ConfTransferSound
 import Dsig.Certs.RankedReasonsZk
 import Dsig.Certs.RankedReasonsSlabEmit
 import Dsig.Category.BlindedPortSlabEmit

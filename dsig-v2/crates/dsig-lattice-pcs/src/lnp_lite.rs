@@ -17,8 +17,8 @@
 //!    `[-K/2, K/2)` whatever `Pi s` is (`masked_lowbits_bijection`), the carries `w, t in {0, 1}^256`
 //!    are committed in `t_v`. The honest prover restarts iff `||Pi s||_inf > K`, which has probability
 //!    `<= 2^-128` because `K >= 14 ||s||_2` (Hoeffding over `256 reps` rows). Step 2: the binary vector
-//!    `b = (ubar-bits || w || t)` gets a second projection `zbar = Pibar b + ybar` with `ybar` committed
-//!    in `t_v` before `Pibar`, uniform-box rejection sampled (accepted `zbar` uniform on `[-T, T]^256`).
+//!    `b = (ubar-bits || w || t || binary caller rings)` gets a second projection `zbar = Pibar b + ybar`.
+//!    Commit `ybar` in `t_v` before `Pibar`. Box rejection makes accepted `zbar` uniform on `[-T, T]^256`.
 //!    Extraction: the shifted infinity-norm anti-concentration lemma gives `||b||_inf <= 2T`
 //!    (`2^-256` per fixed `(b, ybar)`), so the trace-adapted binary check has no wraparound and `b`
 //!    is binary; then `||Pi s mod p||_inf <= K + K/2 + 2^k` and Theorem 3 of ePrint 2026/1289 (modular
@@ -152,6 +152,12 @@ pub struct LnpLiteShape {
     pub k_bits: u32,
     pub n_ub: usize,
     pub n_wt: usize,
+    /// Caller rings of `s~` that must be binary (indices into `s~`), in order. They follow the
+    /// `ubar` bits and the carries in `b`, so the second projection and the binary check cover them.
+    pub cb_rings: Vec<usize>,
+    // Canonical wire encodings for the two public projection vectors.
+    v0_wire: ProjectionWire,
+    zbar_wire: ProjectionWire,
     pub n_b: usize,
     pub n_e: usize,
     /// Deterministic bound `||Pibar b||_inf <= h_proj2` for honest binary `b`.
@@ -225,8 +231,8 @@ impl LnpLiteShape {
     pub fn estimate_bytes(&self) -> usize {
         (3 * self.kappa_o + self.lambda + 2) * RING71_WIRE_BYTES
             + 8 * self.lambda
-            + (self.reps * JL_ROWS * self.v0_bits() as usize).div_ceil(8)
-            + (JL_ROWS * self.zbar_bits() as usize).div_ceil(8)
+            + self.v0_wire.bytes
+            + self.zbar_wire.bytes
             + crate::outer_lab::estimate_outer_lab_bytes(&self.tail_plan)
     }
 
@@ -298,7 +304,13 @@ impl LnpLiteShape {
 
     /// Index of binary ring `b_j` inside `x1 = (s~ || v~)`.
     pub fn b_index(&self, j: usize) -> usize {
-        if j < self.n_ub { self.off_ub() + j } else { self.n_st() + (j - self.n_ub) }
+        if j < self.n_ub {
+            self.off_ub() + j
+        } else if j < self.n_ub + self.n_wt {
+            self.n_st() + (j - self.n_ub)
+        } else {
+            self.cb_rings[j - self.n_ub - self.n_wt]
+        }
     }
 
     /// Logical `x1` index of the `i`-th element of group `X = (b || E || e*)`.
@@ -323,12 +335,12 @@ impl LnpLiteShape {
         }
     }
 
-    /// Bits on the wire for the first-projection low parts `v0 + K/2 in [0, K)`.
+    /// Bits per entry before packing the first-projection low parts `v0 + K/2 in [0, K)`.
     pub const fn v0_bits(&self) -> u32 {
         self.k_bits
     }
 
-    /// Bits on the wire for `zbar + T in [0, 2T]`.
+    /// Bits per entry before packing `zbar + T in [0, 2T]`.
     pub fn zbar_bits(&self) -> u32 {
         log2_ceil(2 * self.zbar_max as u128 + 1)
     }
@@ -372,6 +384,12 @@ impl LnpLiteShape {
         }
         out.extend_from_slice(&self.tail_plan.transcript_bytes());
         out.extend_from_slice(&(self.tail_quad.chunk0 as u64).to_le_bytes());
+        if !self.cb_rings.is_empty() {
+            out.extend_from_slice(&(self.cb_rings.len() as u64).to_le_bytes());
+            for &r in &self.cb_rings {
+                out.extend_from_slice(&(r as u64).to_le_bytes());
+            }
+        }
         out
     }
 
@@ -384,8 +402,21 @@ impl LnpLiteShape {
 
     /// Choose parameters for a witness laid out as `segments` with honest `||s||_2^2 <= s_bound_sq`.
     pub fn new(tier: SecurityTier, segments: &[LnpSegment], s_bound_sq: u128) -> Option<Self> {
-        let s_rings: usize = segments.iter().map(|s| s.rings).sum();
-        if s_rings == 0 || s_bound_sq == 0 {
+        Self::new_with_binary(tier, segments, s_bound_sq, &[])
+    }
+
+    /// [`Self::new`] with caller segments whose every coefficient is proven to lie in `{0, 1}`:
+    /// `binary[i]` marks segment `i` (missing entries are `false`). A binary segment has `inf == 1`.
+    /// Its rings join the projection bits, so the unweighted sum `sum b (b - 1) = 0 (mod p)`
+    /// covers them under the same no-wraparound bound.
+    pub fn new_with_binary(
+        tier: SecurityTier,
+        segments: &[LnpSegment],
+        s_bound_sq: u128,
+        binary: &[bool],
+    ) -> Option<Self> {
+        let s_rings = segments.iter().try_fold(0usize, |n, s| n.checked_add(s.rings))?;
+        if s_rings == 0 || s_bound_sq == 0 || binary.len() > segments.len() {
             return None;
         }
         let reps = tier.jl_reps();
@@ -404,20 +435,37 @@ impl LnpLiteShape {
             .collect();
         let n_ub = (reps * JL_ROWS * k_bits as usize).div_ceil(DEG71);
         let n_wt = (reps * 2 * JL_ROWS).div_ceil(DEG71);
-        let n_b = n_ub + n_wt;
+        // Keep ranges until the projection budget has ruled out oversized layouts.
+        let mut binary_ranges = Vec::new();
+        let mut off_st = 0usize;
+        for (i, (seg, &dg)) in segments.iter().zip(&seg_digits).enumerate() {
+            let end = off_st.checked_add(seg.rings.checked_mul(dg)?)?;
+            if binary.get(i).copied().unwrap_or(false) {
+                if seg.inf != 1 || dg != 1 {
+                    return None;
+                }
+                binary_ranges.push(off_st..end);
+            }
+            off_st = end;
+        }
+        let caller: usize = binary_ranges.iter().map(|r| r.len()).sum();
+        let n_b = (n_ub + n_wt).checked_add(caller)?;
         let n_e = n_b.div_ceil(DEG71);
-        // `||Pibar b||_inf <= #(possibly nonzero b coefficients)`: all `ubar` bits plus at most one of
-        // `w_j, t_j` per row.
-        let h_proj2 = (reps * JL_ROWS * (k_bits as usize + 1)) as u64;
+        // At most one of w_j and t_j per row. All caller bits may be set.
+        let internal = reps * JL_ROWS * (k_bits as usize + 1);
+        let h_proj2 = u64::try_from(internal.checked_add(caller.checked_mul(DEG71)?)?).ok()?;
         // `Mbar = 512 H`: acceptance `((2T + 1) / (2 Mbar + 1))^256 >= e^{-1/2}`.
-        let ybar_max = 512 * h_proj2;
+        let ybar_max = h_proj2.checked_mul(512)?;
         let zbar_max = ybar_max - h_proj2;
         // No wraparound of the binary residual: `#b coefficients * (2T)(2T + 1) < p`.
-        let n_bc = (n_b * DEG71) as u128;
+        let n_bc = n_b as u128 * DEG71 as u128;
         let t2 = 2 * zbar_max as u128;
-        if n_bc.checked_mul(t2 * (t2 + 1))? >= P as u128 {
+        if n_bc.checked_mul(t2)?.checked_mul(t2 + 1)? >= P as u128 {
             return None;
         }
+        let cb_rings: Vec<_> = binary_ranges.into_iter().flatten().collect();
+        let v0_wire = ProjectionWire::new(reps * JL_ROWS, k_mod, caller != 0);
+        let zbar_wire = ProjectionWire::new(JL_ROWS, 2 * zbar_max + 1, caller != 0);
         let ybar_digits = digits_for(ybar_max, COMMIT_DIGIT_BITS);
         let s_proven_sq = lnp_lite_proven_sq(s_bound_sq)?;
 
@@ -438,6 +486,9 @@ impl LnpLiteShape {
                 k_bits,
                 n_ub,
                 n_wt,
+                cb_rings: cb_rings.clone(),
+                v0_wire,
+                zbar_wire,
                 n_b,
                 n_e,
                 h_proj2,
@@ -811,13 +862,89 @@ fn unpack_unsigned(bytes: &[u8], count: usize, bits: u32) -> Option<Vec<u64>> {
     Some(out)
 }
 
+/// Binary caller segments introduce a new shape descriptor. For these shapes pack
+/// the whole vector as a little-endian integer in its exact radix. The first
+/// projection uses K=2114 at Standard128, just over the 11-bit boundary. Existing
+/// shapes keep the original fixed-bit encoding and transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectionWire {
+    count: usize,
+    radix: u64,
+    bytes: usize,
+    dense: bool,
+}
+
+impl ProjectionWire {
+    fn new(count: usize, radix: u64, dense: bool) -> Self {
+        let bytes = if dense {
+            // The largest vector encodes radix^count - 1. Compute its width once,
+            // with integer arithmetic, outside the proof and verification loops.
+            let mut max = Vec::new();
+            for _ in 0..count {
+                Self::push_digit(&mut max, radix, radix - 1);
+            }
+            max.len()
+        } else {
+            (count * log2_ceil(radix as u128) as usize).div_ceil(8)
+        };
+        Self { count, radix, bytes, dense }
+    }
+
+    fn push_digit(buf: &mut Vec<u8>, radix: u64, digit: u64) {
+        let mut carry = digit as u128;
+        for byte in buf.iter_mut() {
+            carry += *byte as u128 * radix as u128;
+            *byte = carry as u8;
+            carry >>= 8;
+        }
+        while carry != 0 {
+            buf.push(carry as u8);
+            carry >>= 8;
+        }
+    }
+
+    fn encode(self, vals: impl DoubleEndedIterator<Item = u64>, out: &mut Vec<u8>) {
+        if !self.dense {
+            return pack_unsigned(vals, log2_ceil(self.radix as u128), out);
+        }
+        let mut buf = Vec::with_capacity(self.bytes);
+        for v in vals.rev() {
+            Self::push_digit(&mut buf, self.radix, v);
+        }
+        buf.resize(self.bytes, 0);
+        out.extend_from_slice(&buf);
+    }
+
+    fn decode(self, bytes: &[u8]) -> Option<Vec<u64>> {
+        if bytes.len() != self.bytes {
+            return None;
+        }
+        if !self.dense {
+            let v = unpack_unsigned(bytes, self.count, log2_ceil(self.radix as u128))?;
+            return v.iter().all(|&x| x < self.radix).then_some(v);
+        }
+        let mut buf = bytes.to_vec();
+        let mut out = Vec::with_capacity(self.count);
+        for _ in 0..self.count {
+            let mut rem = 0u128;
+            for byte in buf.iter_mut().rev() {
+                let x = (rem << 8) + *byte as u128;
+                *byte = (x / self.radix as u128) as u8;
+                rem = x % self.radix as u128;
+            }
+            out.push(rem as u64);
+        }
+        // Reject encodings >= radix^count instead of reducing them modulo that power.
+        buf.iter().all(|&x| x == 0).then_some(out)
+    }
+}
+
 impl LnpLiteProof {
     pub fn bytes(&self, shape: &LnpLiteShape) -> LnpLiteBytes {
         let rings = |n: usize| n * RING71_WIRE_BYTES;
         LnpLiteBytes {
             commitments: rings(self.u_ts.len() + self.u_tv.len() + self.u_w.len()),
-            projections: (self.v0.len() * shape.v0_bits() as usize).div_ceil(8)
-                + (self.zbar.len() * shape.zbar_bits() as usize).div_ceil(8),
+            projections: shape.v0_wire.bytes + shape.zbar_wire.bytes,
             garbage: 8 * self.tau.len() + rings(self.h.len() + 2),
             tail: self.tail.wire_bytes(),
         }
@@ -833,12 +960,12 @@ impl LnpLiteProof {
             out.extend_from_slice(&t.value().to_le_bytes());
         }
         let half = (shape.k_mod / 2) as i64;
-        pack_unsigned(self.v0.iter().map(|&v| (v + half) as u64), shape.v0_bits(), &mut out);
+        shape.v0_wire.encode(self.v0.iter().map(|&v| (v + half) as u64), &mut out);
         for e in &self.u_tv {
             ring(&mut out, e);
         }
         let zm = shape.zbar_max as i64;
-        pack_unsigned(self.zbar.iter().map(|&v| (v + zm) as u64), shape.zbar_bits(), &mut out);
+        shape.zbar_wire.encode(self.zbar.iter().map(|&v| (v + zm) as u64), &mut out);
         for e in self.h.iter().chain(&self.u_w) {
             ring(&mut out, e);
         }
@@ -866,19 +993,11 @@ impl LnpLiteProof {
                 (v < P).then(|| Fp::new(v))
             })
             .collect::<Option<Vec<_>>>()?;
-        let n_v0 = shape.reps * JL_ROWS;
-        let v0_raw = unpack_unsigned(take(&mut bytes, (n_v0 * shape.v0_bits() as usize).div_ceil(8))?, n_v0, shape.v0_bits())?;
-        if v0_raw.iter().any(|&v| v >= shape.k_mod) {
-            return None;
-        }
+        let v0_raw = shape.v0_wire.decode(take(&mut bytes, shape.v0_wire.bytes)?)?;
         let half = (shape.k_mod / 2) as i64;
         let v0 = v0_raw.iter().map(|&v| v as i64 - half).collect();
         let u_tv = rings(&mut bytes, shape.kappa_o)?;
-        let zb = shape.zbar_bits();
-        let z_raw = unpack_unsigned(take(&mut bytes, (JL_ROWS * zb as usize).div_ceil(8))?, JL_ROWS, zb)?;
-        if z_raw.iter().any(|&v| v > 2 * shape.zbar_max) {
-            return None;
-        }
+        let z_raw = shape.zbar_wire.decode(take(&mut bytes, shape.zbar_wire.bytes)?)?;
         let zm = shape.zbar_max as i64;
         let zbar = z_raw.iter().map(|&v| v as i64 - zm).collect();
         let h = rings(&mut bytes, shape.lambda)?;
@@ -1405,7 +1524,10 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
     }
     let wt_rings = pack_flat(&wt, shape.n_wt);
     let b: Vec<Ring71Coeff> = (0..shape.n_b)
-        .map(|j| if j < shape.n_ub { cm.st[shape.off_ub() + j] } else { wt_rings[j - shape.n_ub] })
+        .map(|j| {
+            let i = shape.b_index(j);
+            if i < shape.n_st() { cm.st[i] } else { wt_rings[i - shape.n_st()] }
+        })
         .collect();
     let b_coef = centered_coeffs(&b);
     let after_pi = tr.clone();
@@ -1962,6 +2084,59 @@ mod tests {
     fn verify(f: &Fixture, p: &LnpLiteProof) -> Result<(), TailError> {
         let mut tr = Transcript::new(b"lnp-lite-test");
         verify_lnp_lite(&f.crs, &f.shape, &mut tr, |_| stmt_of(f), p)
+    }
+
+    #[test]
+    fn lnp_lite_projection_wire_is_canonical() {
+        // Exhaust all two-byte inputs to a small non-power-of-two radix.
+        let wire = ProjectionWire::new(3, 7, true);
+        for i in 0..=u16::MAX {
+            let raw = i.to_le_bytes();
+            let decoded = wire.decode(&raw);
+            if i >= 343 {
+                assert!(decoded.is_none());
+            } else {
+                let v = decoded.unwrap();
+                let n = i as u64;
+                assert_eq!(v, [n % 7, (n / 7) % 7, n / 49]);
+                let mut canonical = Vec::new();
+                wire.encode(v.into_iter(), &mut canonical);
+                assert_eq!(canonical, raw);
+            }
+        }
+        for (n, radix) in [(512, 2114), (256, 1848), (256, 9_735_573), (256, 6_072_725)] {
+            let dense = ProjectionWire::new(n, radix, true);
+            let fixed = ProjectionWire::new(n, radix, false);
+            assert!(dense.bytes < fixed.bytes);
+            for digit in [0, 1, radix - 1] {
+                let vals = vec![digit; n];
+                let mut raw = Vec::new();
+                dense.encode(vals.iter().copied(), &mut raw);
+                assert_eq!(dense.decode(&raw).unwrap(), vals);
+                assert!(dense.decode(&raw[1..]).is_none());
+            }
+            assert!(dense.decode(&vec![255; dense.bytes]).is_none());
+        }
+    }
+
+    #[test]
+    fn lnp_lite_binary_descriptor_and_layout() {
+        let seg = [LnpSegment { rings: 2, inf: 128 }, LnpSegment { rings: 1, inf: 1 }, LnpSegment { rings: 1, inf: 1 }];
+        let tier = SecurityTier::Everyday80;
+        let shape = |binary: &[bool]| LnpLiteShape::new_with_binary(tier, &seg, 512, binary);
+        assert!(shape(&[true]).is_none());
+        let huge = [LnpSegment { rings: usize::MAX, inf: 1 }];
+        assert!(LnpLiteShape::new_with_binary(tier, &huge, 1, &[true]).is_none());
+        assert!(shape(&[false; 4]).is_none());
+        let plain = LnpLiteShape::new(tier, &seg, 512).unwrap();
+        assert_eq!(plain.descriptor(), shape(&[false; 3]).unwrap().descriptor());
+        let first = shape(&[false, true]).unwrap();
+        let last = shape(&[false, false, true]).unwrap();
+        assert_eq!(first.n_b, last.n_b);
+        assert_ne!(first.descriptor(), last.descriptor());
+        assert!(first.seg_digits[0] > 1);
+        assert_eq!(first.b_index(first.n_b - 1), 2 * first.seg_digits[0]);
+        assert_eq!(last.b_index(last.n_b - 1), first.b_index(first.n_b - 1) + 1);
     }
 
     #[test]
