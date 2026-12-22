@@ -1010,8 +1010,11 @@ pub(crate) fn verify_opening(
     }
     // The witnesses [`crate::pcs::with_keccak_merkle_witness`] collects are the multiproofs the
     // Rust replay root-checks: when it is collecting, the replay runs on the opening the compiled
-    // entry accepted, from the transcript as it was before the entry drew.
-    let recorder = (params.uses_keccak_merkle() && crate::pcs::keccak_merkle_witness_active()).then(|| t.clone());
+    // entry accepted, from the transcript as it was before the entry drew. The replay is also what
+    // records a `verification_trace`.
+    let recorder = (cfg!(feature = "verification-trace")
+        || params.uses_keccak_merkle() && crate::pcs::keccak_merkle_witness_active())
+    .then(|| t.clone());
     let statement = statement_words(params, binding, words);
     if compiled_verify_bound(&statement, claims, proof, commitment.root, t).failed {
         return Err(BinPcsError::Refused);
@@ -1157,6 +1160,27 @@ mod tests {
         let (proof, _) =
             open_bound_with_coins(&bound, &state, &claims, None, &mut start.clone()).expect("honest opening");
         (params, comm, claims, proof, start)
+    }
+
+    /// Verifying a single-stage opening of full fibers records its trace, with the fold
+    /// challenges the compiled verifier drew.
+    #[cfg(feature = "verification-trace")]
+    #[test]
+    fn a_compiled_verification_is_traced() {
+        let (params, comm, claims, proof, start) = honest_case(14, BinTarget::Qrom128, Destination::Offchain, 1, 21);
+        assert_eq!(params.fold_schedule.len(), 1);
+        let bound = BoundStatement::new(&params, &comm);
+        assert_eq!(verify_bound(&bound, &comm, &claims, &proof, &mut start.clone()), Ok(()));
+        let trace = crate::pcs::verification_trace::take().expect("a trace");
+        let desc = params.descriptor_words();
+        let mut t = start.clone();
+        let a = coins_bound(&desc, &claims, &proof, &mut t);
+        let s = a.scratch_values().expect("handles");
+        let folds: Vec<(BinExt, BinExt)> =
+            (0..params.word_vars - params.final_vars).map(|j| (s[2 + 2 * j], s[3 + 2 * j])).collect();
+        assert_eq!(trace.folds, folds);
+        assert_eq!(trace.base_fibers, proof.openings[0].base_fibers);
+        assert!(crate::pcs::verification_trace::take().is_none());
     }
 
     /// The compiled checks before the query phase (the coins, the column checks, the sum-check's

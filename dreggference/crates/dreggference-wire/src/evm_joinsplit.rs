@@ -337,7 +337,7 @@ fn verify_with_params(
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
     let mut t = protocol.transcript(domain);
-    #[cfg(all(test, feature = "row-lab"))]
+    #[cfg(all(test, feature = "row-lab", feature = "evm-fixtures"))]
     if std::env::var_os("ROW_FIXTURES").is_some() {
         t.start_evm_trace();
     }
@@ -364,7 +364,7 @@ fn verify_with_params(
                 write_row_vectors(std::path::Path::new(&dir), rows, &opening, bytes);
             }
         }).ok()?;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "evm-fixtures"))]
         if let Some(frames) = t.take_evm_trace() {
             let dir = std::path::PathBuf::from(std::env::var_os("ROW_FIXTURES").unwrap());
             let mut out = Vec::new();

@@ -177,7 +177,7 @@ Add `--withdraw-fill` for independent public-fill recovery or `--standard128`
 for the stronger control. From the repository root, run
 
 ```sh
-ROW_BROWSER_ENVELOPE=/tmp/browser-row.bin ROW_FIXTURES=/tmp/browser-row DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::browser_row_replay --ignored --nocapture
+ROW_BROWSER_ENVELOPE=/tmp/browser-row.bin ROW_FIXTURES=/tmp/browser-row DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab,evm-fixtures --lib -- evm_joinsplit::tests::browser_row_replay --ignored --nocapture
 ```
 
 Set `DREGG_ROW_TIER=Standard128` when using that control.
@@ -234,7 +234,7 @@ From the repository root with the local Rust, Lean and Forge toolchains, run
   for name in RowTree RowFold RowScalar; do
     lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
   done)
-ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
+ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab,evm-fixtures --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
 ```
 
 The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native verification without writing files. The joined Forge run (in git history, `git log -- dreggference/scripts/RowJoined.t.sol.in`) used the repository's Cancun configuration and solc 0.8.30. Its three tests checked the joined path and changed round messages, nonce, position, leaf, fold weight, projection, quotient and interpolation weights.

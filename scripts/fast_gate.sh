@@ -42,6 +42,10 @@ run "compile, all targets" cargo check --all-targets \
 run "compile, qsag-cred without and with cap-fold" bash -c \
   'cargo check -p qsag-cred && cargo check -p qsag-cred --features cap-fold'
 
+# The test-vector features: no other check turns them on, and the verifier's trace stopped compiling
+# on 2026-12-18 without one.
+run "compile, test-vector features" cargo check -p dreggference-wire --all-targets --features row-lab,evm-fixtures
+
 run "thread pool" cargo test -p dsig-field --lib -- par::
 run "opening, plan table, verifier cases" cargo test -p dsig-binfield --lib -- pcs:: pcs_plan::
 run "plan table against Lean" cargo test -p dsig-binfield --test lean_binpcs_plan

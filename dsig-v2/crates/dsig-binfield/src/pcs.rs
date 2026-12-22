@@ -3680,7 +3680,7 @@ pub fn verify_bound_with_external_pow<E: ChallengeField>(
 pub mod verification_trace {
     use super::*;
     #[derive(Debug)]
-    pub struct Trace {
+    pub struct Trace<E = BinExt> {
         pub state: [u64; 25],
         pub sigma: E,
         pub end_state: [u64; 25],
@@ -3692,10 +3692,15 @@ pub mod verification_trace {
         pub base_fibers: Vec<GF2_64>,
     }
     std::thread_local! {
-        pub(super) static LAST: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
+        /// A `Trace<E>` at the field `E` of the verification it records.
+        static LAST: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(None) };
     }
+    pub(super) fn record<E: ChallengeField>(trace: Trace<E>) {
+        LAST.with(|last| last.replace(Some(Box::new(trace))));
+    }
+    /// The last trace, if it was recorded at `GF(2^320)`; it is removed either way.
     pub fn take() -> Option<Trace> {
-        LAST.with(|trace| trace.take())
+        LAST.with(|last| last.take())?.downcast().ok().map(|trace| *trace)
     }
 }
 
@@ -3913,12 +3918,12 @@ fn verify_inner<E: ChallengeField>(
     trace.lap(format_args!("verify: final polynomial at {} positions", fibers.last_folds.len()));
     #[cfg(feature = "verification-trace")]
     if n_stages == 1 && let (Some(state), Some(end_state)) = (state, end_state) {
-        verification_trace::LAST.with(|v| v.replace(Some(verification_trace::Trace {
+        verification_trace::record(verification_trace::Trace {
             state, sigma, end_state, claim, low_mle: final_mle,
             folds: fold_challenges, tail: r_prime[total_folds..].to_vec(),
             queries: fibers.stages[0].queries.clone(),
             base_fibers: proof.openings[0].base_fibers.clone(),
-        })));
+        });
     }
     Ok(())
 }
