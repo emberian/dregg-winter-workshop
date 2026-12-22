@@ -1250,8 +1250,118 @@ theorem hosts_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 
 
 end Tail
 
+/-! ## 9. The shares and `λ, λ2` -/
+
+section Shares
+
+variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} {msg : Nat → List R → R} {S : List R}
+variable (L : PLay) (W : Nat → Nat)
+
+theorem tabLink_valid (hv : L.RowValid) : (tabLink (R := R) L W).Valid := ⟨fun k hk => hv.fit k hk, hv.chunks⟩
+
+/-- **`λ, λ2` separate a wrong share or a non-one-hot row.** -/
+theorem lam_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
+    (hnd : NodesDistinct node 3) (hndD : NodesDistinct node (L.D + 1))
+    (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (hv : L.RowValid)
+    (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w) (nb : Nat) (env : List R)
+    (henv : env.length = nb + 2 * L.K) (i : Nat) (dr : List R) (k₀ : Nat) (hk₀ : k₀ < L.K)
+    (hbad : env.getD (nb + 2 * k₀) zero ≠ (tabLink L W).Ak z r k₀ ∨ env.getD (nb + 2 * k₀ + 1) zero ≠ (tabLink L W).Rk z k₀ ∨
+      (tabLink L W).Ok z r k₀ ≠ zero) :
+    Bound Q msg S (.coin fun lam => .coin fun lam2 => hostsProg L node z r lam lam2 nb L.K 0 (nb + 2 * L.K) []) i dr env
+      (2 + (rowsN L L.K 0 + shN (R := R) L)) (2 + (L.D * rowsN L L.K 0 + shX (R := R) L)) := by
+  let A := (tabLink L W).Ak z r k₀
+  let Rt := (tabLink L W).Rk z k₀
+  let O := (tabLink L W).Ok z r k₀
+  let a := env.getD (nb + 2 * k₀) zero
+  let b := env.getD (nb + 2 * k₀ + 1) zero
+  have hsep := lambda_separation S hS A Rt O a b (by
+    rcases hbad with h | h | h
+    · exact Or.inl h
+    · exact Or.inr (Or.inl h)
+    · exact Or.inr (Or.inr h))
+  show Bound Q msg S (coins 2 fun l => hostsProg L node z r (l.getD 0 zero) (l.getD 1 zero) nb L.K 0 (nb + 2 * L.K) [])
+    i dr env _ _
+  refine Bound.coins (a := 2) (fun l => decide (rowGap A Rt O a b l = zero)) hsep fun l hl hA => ?_
+  obtain ⟨l0, l1, rfl⟩ : ∃ l0 l1, l = [l0, l1] := by
+    have := tuples_length S 2 l hl
+    match l, this with
+    | [l0, l1], _ => exact ⟨l0, l1, rfl⟩
+  have hgap := (tabLink L W).row_gap (tabLink_valid L W hv) z r hz l0 l1 a b k₀ hk₀
+  rw [← henv]
+  refine hosts_bound L W h2 hS node h0 h1 hnd hndD hQ hv z r hz hr l0 l1 nb L.K 0 env [] i (dr ++ [l0, l1])
+    (by omega) (by omega) ⟨rfl, fun _ h => by simp at h⟩ (Or.inl ⟨k₀, Nat.zero_le _, hk₀, fun he => ?_⟩)
+  have : rowGap A Rt O a b [l0, l1] = zero := by
+    rw [← hgap]
+    show sub (cubeSum _ _) _ = zero
+    rw [he]; exact LawfulCommRing.sub_self _
+  simp [this] at hA
+
+theorem sumTo_ne {f g : Nat → R} : ∀ n, sumTo f n ≠ sumTo g n → ∃ k, k < n ∧ f k ≠ g k
+  | 0, h => absurd rfl h
+  | n + 1, h => by
+    by_cases hn : f n = g n
+    · obtain ⟨k, hk, hne⟩ := sumTo_ne n fun he => h (by show add _ _ = add _ _; rw [he, hn])
+      exact ⟨k, by omega, hne⟩
+    · exact ⟨n, by omega, hn⟩
+
+omit [DecidableEq R] in
+theorem eq_of_add_zero (h2 : Char2 R) {a b : R} (h : add a b = zero) : a = b := by
+  have : a = add (add a b) b := by rw [add_assoc, add_self_char2 h2, add_zero]
+  rw [this, h, zero_add]
+
+/-- **The shares.** If the index side's `access` is not `Σ_k A_k(r)`, or `rv` is not `Σ_k R_k`, or some
+host's mirror sum is not zero, the shares, their checks, `λ, λ2` and the row side are accepted on at most
+`(2 + D · rows + shX) / |S|` of their coins. -/
+theorem shares_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
+    (hnd : NodesDistinct node 3) (hndD : NodesDistinct node (L.D + 1))
+    (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (hv : L.RowValid)
+    (z r : List R) (hz : z.length = (tabLink (R := R) L W).N0) (hr : r.length = L.w) (env : List R)
+    (wa wr : Nat) (hwa : wa < env.length) (hwr : wr < env.length) (i : Nat) (dr : List R)
+    (hbad : env.getD wa zero ≠ sumTo (fun k => (tabLink L W).Ak z r k) L.K ∨
+      env.getD wr zero ≠ sumTo (fun k => (tabLink L W).Rk z k) L.K ∨ ∃ k₀, k₀ < L.K ∧ (tabLink L W).Ok z r k₀ ≠ zero) :
+    Bound Q msg S (recvs (2 * L.K) (
+        .check ((Lin.sum (fun k => Lin.at' (env.length + 2 * k)) L.K).plus (Lin.at' wa))
+          (.check ((Lin.sum (fun k => Lin.at' (env.length + 2 * k + 1)) L.K).plus (Lin.at' wr))
+            (.coin fun lam => .coin fun lam2 =>
+              hostsProg L node z r lam lam2 env.length L.K 0 (env.length + 2 * L.K) [])))) i dr env
+      (2 + (rowsN L L.K 0 + shN (R := R) L)) (2 + (L.D * rowsN L L.K 0 + shX (R := R) L)) := by
+  refine Bound.recvs ?_
+  generalize hms : (List.range (2 * L.K)).map (fun t => msg (i + t) dr) = ms
+  have hmsl : ms.length = 2 * L.K := by rw [← hms]; simp
+  let E := env ++ ms
+  have hsa : Val E (Lin.sum (fun k => Lin.at' (env.length + 2 * k)) L.K) (sumTo (fun k => E.getD (env.length + 2 * k) zero) L.K) :=
+    Val.sum L.K fun k hk => Val.at (by simp [E, hmsl]; omega)
+  have hsr : Val E (Lin.sum (fun k => Lin.at' (env.length + 2 * k + 1)) L.K)
+      (sumTo (fun k => E.getD (env.length + 2 * k + 1) zero) L.K) :=
+    Val.sum L.K fun k hk => Val.at (by simp [E, hmsl]; omega)
+  have hva : Val E (Lin.at' wa) (env.getD wa zero) := by
+    have := Val.at (env := E) (i := wa) (by simp [E]; omega)
+    rwa [show E.getD wa zero = env.getD wa zero from getD_append_lt' hwa] at this
+  have hvr : Val E (Lin.at' wr) (env.getD wr zero) := by
+    have := Val.at (env := E) (i := wr) (by simp [E]; omega)
+    rwa [show E.getD wr zero = env.getD wr zero from getD_append_lt' hwr] at this
+  refine Bound.check fun hca => Bound.check fun hcr => ?_
+  rw [(hsa.plus hva).here] at hca
+  rw [(hsr.plus hvr).here] at hcr
+  have hea := eq_of_add_zero h2 hca
+  have her := eq_of_add_zero h2 hcr
+  have hk : ∃ k₀, k₀ < L.K ∧ (E.getD (env.length + 2 * k₀) zero ≠ (tabLink L W).Ak z r k₀ ∨
+      E.getD (env.length + 2 * k₀ + 1) zero ≠ (tabLink L W).Rk z k₀ ∨ (tabLink L W).Ok z r k₀ ≠ zero) := by
+    rcases hbad with h | h | ⟨k₀, hk₀, h⟩
+    · obtain ⟨k₀, hk₀, hne⟩ := sumTo_ne (f := fun k => E.getD (env.length + 2 * k) zero)
+        (g := fun k => (tabLink L W).Ak z r k) L.K (by rw [hea]; exact h)
+      exact ⟨k₀, hk₀, Or.inl hne⟩
+    · obtain ⟨k₀, hk₀, hne⟩ := sumTo_ne (f := fun k => E.getD (env.length + 2 * k + 1) zero)
+        (g := fun k => (tabLink L W).Rk z k) L.K (by rw [her]; exact h)
+      exact ⟨k₀, hk₀, Or.inr (Or.inl hne)⟩
+    · exact ⟨k₀, hk₀, Or.inr (Or.inr h)⟩
+  obtain ⟨k₀, hk₀, hb⟩ := hk
+  exact lam_bound L W h2 hS node h0 h1 hnd hndD hQ hv z r hz hr env.length E (by simp [E, hmsl]) _ _ k₀ hk₀ hb
+
+end Shares
+
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
-  row_final_true hosts_bound
+  row_final_true hosts_bound lam_bound shares_bound
 
 end PanZk.Zkvm.HiddenPointer
