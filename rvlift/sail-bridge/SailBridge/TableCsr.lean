@@ -110,6 +110,19 @@ theorem legal_fs (s : BitVec 2) : legalize_extStatus plat_mstatus_legal_fs s = s
 theorem legal_vs (s : BitVec 2) : legalize_extStatus plat_mstatus_legal_vs s = s := rfl
 theorem bit_or (a b : Bool) : Isa.bit (a || b) = Isa.bit a ||| Isa.bit b := by cases a <;> cases b <;> rfl
 
+theorem mode_kept {o v : BitVec 64} (h : bits 1 1 o = 0) : bits 1 1 (setBits 1 0 v (bits 1 0 o)) = 0 := by
+  rw [← h]; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  rw [bits_getLsbD _ _ _ _ hi, bits_getLsbD _ _ _ _ hi]
+  by_cases h1 : i = 0
+  · subst h1; rw [setBits_getLsbD _ _ _ _ _ (by decide), bits_getLsbD _ _ _ _ (by decide)]; simp
+  · simp [h1]
+
+/-- A mode that is not reserved is followed by one that is not. -/
+theorem tvec_kept {o v : BitVec 64} (h : bits 1 1 o = 0) : bits 1 1 (if bits 1 1 v = 0 then v else setBits 1 0 v (bits 1 0 o)) = 0 := by
+  split
+  · assumption
+  · exact mode_kept h
+
 /-- What a write of `v` over `o` leaves in `mtvec`: a reserved mode is not taken. -/
 theorem tvec_eq {σ : SState} {o v : BitVec 64} (h : bits 1 1 o = 0) :
     seq (legalize_tvec o v true 2 true 2) σ = .ok (if bits 1 1 v = 0 then v else setBits 1 0 v (bits 1 0 o)) σ := by
@@ -135,12 +148,7 @@ theorem tvec_eq {σ : SState} {o v : BitVec 64} (h : bits 1 1 o = 0) :
           · simp [h1]
         · rfl
       simpa [_get_Mtvec_Mode, Sail.BitVec.extractLsb, BitVec.extractLsb, BitVec.getLsbD_extractLsb'] using this
-    have ho : bits 1 1 (setBits 1 0 v (bits 1 0 o)) = 0 := by
-      rw [← h]; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      rw [bits_getLsbD _ _ _ _ hi, bits_getLsbD _ _ _ _ hi]
-      by_cases h1 : i = 0
-      · subst h1; rw [setBits_getLsbD _ _ _ _ _ (by decide), bits_getLsbD _ _ _ _ (by decide)]; simp
-      · simp [h1]
+    have ho := mode_kept (v := v) h
     have eu : _update_Mtvec_Mode v (_get_Mtvec_Mode o) = setBits 1 0 v (bits 1 0 o) := by field_nf
     obtain ⟨t, e, rfl | rfl⟩ := keep _ ho <;> walk [mk, hr, eu, e] <;> exact ⟨by rw [ite_eq_right hv]; exact eu, rfl⟩
 

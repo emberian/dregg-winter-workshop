@@ -13,7 +13,8 @@ globs = ["SailBridge.+"]
 [[require]]
 name = "Lean_RV64D"
 git = "https://github.com/emberian/sail-riscv-lean"
-# A change of this pin is checked by SailBridge.Step, StepExample.run included: a model whose try_step throws has no bad axiom to show.
+# A change of this pin is checked by SailBridge.Step and SailBridge.MStepExample, the runs StepExample.run and MStepExample.run included: a model
+# whose try_step throws has no bad axiom to show.
 rev = "26f8f2d67724cea96ab0c7164c38bce4ff24120c"
 
 [[require]]

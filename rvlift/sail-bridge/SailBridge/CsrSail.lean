@@ -82,13 +82,17 @@ def csrDest (num : BitVec 12) (r : PTerm) (m : MState) : Word := if num = 0x344 
 
 def csrNew (op : CsrOp) (old v : Word) : Word := match op with | .rw => v | .rs => old ||| v | .rc => old &&& ~~~v
 
+/-- Sail's state after a CSR form's write, if it makes one. -/
+def csrAfter (writes : Bool) (w : Option Writes) (num : BitVec 12) (m : MState) (v : Word) (σ : SState) : SState :=
+  match writes, w with
+  | true, some ws => csrState num ws m v σ
+  | _, _ => σ
+
 theorem csr_sail {rs} {σ : SState} {m : MState} (h : MRegion rs σ) (hc : MCorr σ m) (hp : m.priv = .M) {op rd src num} {r : PTerm}
     {w : Option Writes} (ht : machineCsr num = some (r, w)) (hw : (csrWrites op src && csrReadOnly num) = false)
     (hs : csrWrites op src = true → w.isSome) :
     seq (execute (csrOf op rd src num)) σ = .ok RETIRE_SUCCESS (setX
-      (match csrWrites op src, w with
-        | true, some ws => csrState num ws m (csrNew op (r.eval m 0) (srcVal m.u src)) σ
-        | _, _ => σ) rd (csrDest num r m)) := by
+      (csrAfter (csrWrites op src) w num m (csrNew op (r.eval m 0) (srcVal m.u src)) σ) rd (csrDest num r m)) := by
   have hm := machineCsr_mem ht
   have hchk := csr_checks h hm (accessOf op rd src) (by rw [writing_accessOf]; exact hw)
   have hread := machineCsr_reads ht rs σ m 0 h hc hp
@@ -111,7 +115,7 @@ theorem csr_sail {rs} {σ : SState} {m : MState} (h : MRegion rs σ) (hc : MCorr
   refine eq_of_wp ?_
   unfold doCSR
   rcases access_cases op rd src with ⟨ha, hw1⟩ | ⟨ha, hw1, rfl, h0⟩ | ⟨ha, hw1⟩
-  all_goals rw [ha] at hchk ⊢; simp only [hw1]
+  all_goals (rw [ha] at hchk ⊢; rw [hw1])
   · walk [hchk, hext, hread]
     simp only [csrNums, List.mem_cons, List.not_mem_nil, or_false] at hm
     rcases hm with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (
