@@ -11,7 +11,7 @@ variable {h : BitVec 16} {σ : SState} {i : Instr}
 -- one proof runs every stage of the decoder once per form
 set_option maxHeartbeats 2000000 in
 theorem dec_alu (hz : ZcaOn σ) (hq : h.toNat % 4 = 1) (h3 : (h.extractLsb' 13 3).toNat = 4) (hi : C.alu h = some i) :
-    Dec (ext_decode_compressed h) σ (ExpandsTo σ i) := by
+    Dec (ext_decode_compressed h) σ (ExpandsTo i) := by
   unfold ext_decode_compressed encdec_compressed_backwards
   unfold C.alu at hi
   split at hi

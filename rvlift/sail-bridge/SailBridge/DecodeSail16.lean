@@ -15,7 +15,7 @@ theorem low2 (h : BitVec 16) : (h.extractLsb' 0 2).toNat = h.toNat % 4 := by
 /-- **The compressed decoder is Sail's decoder followed by Sail's expansion**, for every parcel our
 decoder reads as an instruction. -/
 theorem decode16_sail (hz : ZcaOn σ) {i : Instr} (hi : decode16 h = some i) :
-    ∃ c, seq (ext_decode_compressed h) σ = .ok c σ ∧ ExpandsTo σ i c := by
+    ∃ c, seq (ext_decode_compressed h) σ = .ok c σ ∧ ExpandsTo i c := by
   unfold decode16 at hi
   split at hi <;> rename_i hq <;> (try rw [low2] at hq)
   · exact dec_quad0 hz hq hi

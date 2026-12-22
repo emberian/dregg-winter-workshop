@@ -69,17 +69,23 @@ def accesses (m : Sem) (s : State) : List (Nat × Word) :=
   (m.terms.flatMap Term.loads).map (fun p => (p.1.width.bytes, p.2.eval s)) ++
     match m.store with | some (w, a, _) => [(w.bytes, a.eval s)] | none => []
 
-/-- **What each step must meet**, all of it a computation on `s`. -/
-structure StepOk (rs : List PMA_Region) (s : State) (i : Instr) : Prop where
-  /-- the pc is 4-byte aligned, and its four bytes are ordinary memory -/
-  aligned : aligned4 s.pc = true
-  code : Ordinary rs s.pc 4
-  /-- they are an instruction of the table that is not an environment call -/
-  dec : decode (fetch s) = some i
+/-- The bytes that a fetch at the pc reads are ordinary memory: the four at a 4-aligned pc, whatever the instruction's
+length; otherwise the parcel, and the next one when it starts a 32-bit instruction. -/
+def CodeOk (rs : List PMA_Region) (s : State) : Prop :=
+  if aligned4 s.pc then Ordinary rs s.pc 4
+  else Ordinary rs s.pc 2 ∧ (isWide (parcel s) = true → Ordinary rs (s.pc + 2) 2)
+
+/-- **What each step must meet**, all of it a computation on `s`; `i` is the instruction at the pc and `len` its length. -/
+structure StepOk (rs : List PMA_Region) (s : State) (i : Instr) (len : Word) : Prop where
+  /-- the pc is even, and the code there is in ordinary memory -/
+  even : aligned2 s.pc = true
+  code : CodeOk rs s
+  /-- it is an instruction of the table, 32-bit or compressed, that is not an environment call -/
+  dec : decodeAt s = some (i, len)
   env : i ≠ .ecall ∧ i ≠ .ebreak
   /-- each data access is naturally aligned and in ordinary memory -/
-  data : ∀ p ∈ accesses (sem i) s, p.2.toNat % p.1 = 0 ∧ Ordinary rs p.2 p.1
-  /-- the step does not fault (a jump's target is aligned) -/
+  data : ∀ p ∈ accesses (semAt len i) s, p.2.toNat % p.1 = 0 ∧ Ordinary rs p.2 p.1
+  /-- the step does not fault (a jump's target is even) -/
   runs : (step s).status = .running
 
 /-! ## The hypotheses are inhabited -/

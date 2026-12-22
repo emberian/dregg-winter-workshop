@@ -21,10 +21,10 @@ open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge
 
-/-- What Sail does with the compressed form `c` that stands for `i`. -/
-def ExpandsTo (σ : SState) (i : Instr) (c : instruction) : Prop :=
-  seq (execute c) σ = .ok (.ExecuteAs (sailOf i)) σ ∨
-    (seq (execute c) σ = .ok RETIRE_SUCCESS σ ∧ ∃ imm, i = .itype .addi 0 0 imm)
+/-- What Sail does with the compressed form `c` that stands for `i`, at every state. -/
+def ExpandsTo (i : Instr) (c : instruction) : Prop :=
+  (∀ σ : SState, seq (execute c) σ = .ok (.ExecuteAs (sailOf i)) σ) ∨
+    ((∀ σ : SState, seq (execute c) σ = .ok RETIRE_SUCCESS σ) ∧ ∃ imm, i = .itype .addi 0 0 imm)
 
 /-- `m` decodes, from `σ` and without changing it, to a form with the property `Q`. -/
 def Dec (m : SailM instruction) (σ : SState) (Q : instruction → Prop) : Prop :=
@@ -168,8 +168,8 @@ macro "cskip" hz:term : tactic => `(tactic|
 /-- The compressed form's `execute` is the base form's. -/
 macro "cexpand" : tactic => `(tactic|
   first
-    | exact Or.inl rfl
-    | exact Or.inr ⟨rfl, _, rfl⟩)
+    | exact Or.inl fun _ => rfl
+    | exact Or.inr ⟨fun _ => rfl, _, rfl⟩)
 
 /-- Pass the failing stages, take the one that holds, and expand its form. -/
 macro "cleaf" hz:term : tactic => `(tactic| (
@@ -191,7 +191,7 @@ macro "cleaf" hz:term : tactic => `(tactic| (
 variable {h : BitVec 16} {σ : SState} {i : Instr}
 
 theorem dec_quad0 (hz : ZcaOn σ) (hq : h.toNat % 4 = 0) (hi : C.quad0 h = some i) :
-    Dec (ext_decode_compressed h) σ (ExpandsTo σ i) := by
+    Dec (ext_decode_compressed h) σ (ExpandsTo i) := by
   unfold ext_decode_compressed encdec_compressed_backwards
   unfold C.quad0 at hi
   split at hi <;> rename_i h3

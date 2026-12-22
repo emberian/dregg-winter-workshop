@@ -13,7 +13,7 @@ globs = ["SailBridge.+"]
 [[require]]
 name = "Lean_RV64D"
 git = "https://github.com/emberian/sail-riscv-lean"
-rev = "a7a09d26d80002b4158cbac88c1c86efeaa31a4d"
+rev = "26f8f2d67724cea96ab0c7164c38bce4ff24120c"
 
 [[require]]
 name = "rvLift"

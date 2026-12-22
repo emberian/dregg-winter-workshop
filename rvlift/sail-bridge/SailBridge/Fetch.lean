@@ -1,14 +1,14 @@
-import SailBridge.Region
+import SailBridge.Wp
 import LeanRV64D.Fetch
 
 /-!
 # Fetch against Sail
 
-`fetch_sail`: from a state of a region (`Region`) holding `s` (`Corr`), with the four bytes at a 4-aligned pc
-in ordinary memory and an instruction of our decoder, Sail's `fetch` returns `F_Base` of the word our
-machine fetches and leaves its state as it was. `fetch4` and `fetch2` are the reads of one aligned
-granule; `pmaOk`, `pmpOk` and `notMmio` are the three checks each makes, from `Ordinary` and the
-region. `sail_nf` is the derivation's fixed recipe (`Derive.opLaws`, `sailDefs`, `memPath`, ...) as a tactic.
+`fetch_sail`: from a state of a region (`Region`) holding `s` (`Corr`), at an even pc with its code in ordinary memory
+(`CodeOk`), Sail's `fetch` returns the parcel at the pc, or the 32-bit word it starts, and leaves its state as it was.
+At a 4-aligned pc it reads four bytes; otherwise the parcel, then the next one if it is needed. `fetch4` and `fetch2` are the reads of one aligned
+granule. `pmaOk`, `pmpOk`, `notMmio` and `notMmioW` are the checks that a fetch, a load or a store makes, from
+`Ordinary` and the region. `sail_nf` is the derivation's fixed recipe (`Derive.opLaws`, `sailDefs`, `memPath`, ...) as a tactic.
 -/
 
 open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
@@ -29,15 +29,20 @@ elab "sail_nf" "[" ts:Lean.Parser.Tactic.simpLemma,* "]" : tactic => do
 theorem zcaOn' {σ : SState} {rs} (h : Region rs σ) : seq (currentlyEnabled .Ext_Zca) σ = .ok true σ := by
   obtain ⟨x, hx, _, hc⟩ := h.misa; exact zcaOn_of_misa hx hc
 
-theorem pmaOk {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : n = 2 ∨ n = 4)
-    (ho : Ordinary rs a n) (ha : a.toNat % n = 0) :
-    seq (pmaCheck (.Physaddr a) n (.InstructionFetch ()) .PBMT_PMA false) σ =
+/-- The accesses an instruction of the table makes: its fetch, a load, a store. -/
+def PlainAccess (acc : MemoryAccessType mem_payload) : Prop :=
+  acc = .InstructionFetch () ∨ acc = .Load .Data ∨ acc = .Store .Data
+
+theorem pmaOk {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : n = 1 ∨ n = 2 ∨ n = 4 ∨ n = 8)
+    (ho : Ordinary rs a n) (ha : a.toNat % n = 0) {acc} (hacc : PlainAccess acc) :
+    seq (pmaCheck (.Physaddr a) n acc .PBMT_PMA false) σ =
       .ok (.Ok { splittable := .CannotSplit, granule_size_exp := 0 }) σ := by
-  obtain ⟨_, ⟨r, hr, _, _, hx⟩, _, _⟩ := ho
+  obtain ⟨_, ⟨r, hr, hrd, hwr, hx⟩, _, _⟩ := ho
   have hal : is_aligned_paddr (.Physaddr a) n = true := by
     simp only [is_aligned_paddr, beq_iff_eq, toNatInt_tmod, ha]; rfl
   unfold pmaCheck
-  sail_nf [readReg_eq h.pma, hr, hx, hal, override_PMA, mag_pma_check, is_mag_applicable_access]
+  rcases hacc with rfl | rfl | rfl <;>
+    sail_nf [readReg_eq h.pma, hr, hrd, hwr, hx, hal, override_PMA, mag_pma_check, is_mag_applicable_access]
 
 /-- An entry that is off matches no address. -/
 theorem pmpMatch_off {e : BitVec 8} (h : _get_Pmpcfg_ent_A e = 0#2) (p : physaddr) (w x y : BitVec 64) :
@@ -65,8 +70,10 @@ theorem pmpOk {σ : SState} {rs} (h : Region rs σ) (p : physaddr) (n : Nat) (ac
   unfold pmpCheck
   sail_nf [readReg_eq hv, sys_pmp_count, hf, hm]
 
-theorem notMmio {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : 0 < n) (ho : Ordinary rs a n) :
-    seq (within_mmio_readable (.Physaddr a) n) σ = .ok false σ := by
+/-- The three device windows miss `n` bytes of ordinary memory. -/
+theorem notDevice {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : 0 < n) (ho : Ordinary rs a n) :
+    seq (within_clint (.Physaddr a) n) σ = .ok false σ ∧ seq (within_sig (.Physaddr a) n) σ = .ok false σ ∧
+      seq (within_htif_writable (.Physaddr a) n) σ = .ok false σ := by
   obtain ⟨_, _, h1, h2⟩ := ho
   obtain ⟨e1, e2, e3, e4⟩ := windows_eq
   simp only [Apart, e1, e2, e3, e4] at h1 h2
@@ -74,17 +81,27 @@ theorem notMmio {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn :
     simp at h1 ⊢; omega
   have c2 : (((201326592 : Int) ≤b (a.toNat : Int)) && (((a.toNat : Int) + (n : Int)) ≤b 201326624)) = false := by
     simp at h2 ⊢; omega
-  sail_nf [within_mmio_readable, get_config_rvfi, within_clint, within_sig, within_htif_readable, within_htif_writable,
-    e1, e2, e3, e4, plat_have_clint, plat_have_sig, readReg_complete h.complete, BitVec.toNatInt]
-  simp only [c1, c2]
-  sail_nf [readReg_eq h.htif]
+  refine ⟨?_, ?_, ?_⟩
+  · sail_nf [within_clint, e1, e2, plat_have_clint, readReg_complete h.complete, BitVec.toNatInt, c1]
+  · sail_nf [within_sig, e3, e4, plat_have_sig, readReg_complete h.complete, BitVec.toNatInt, c2]
+  · sail_nf [within_htif_writable, readReg_eq h.htif]
 
-theorem checkOk {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : n = 2 ∨ n = 4)
-    (ho : Ordinary rs a n) (ha : a.toNat % n = 0) :
-    seq (check_pma_with_pmp_priority (.InstructionFetch ()) .PBMT_PMA .Machine (.Physaddr a) n false) σ =
+theorem notMmio {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : 0 < n) (ho : Ordinary rs a n) :
+    seq (within_mmio_readable (.Physaddr a) n) σ = .ok false σ := by
+  obtain ⟨h1, h2, h3⟩ := notDevice h hn ho
+  sail_nf [within_mmio_readable, get_config_rvfi, within_htif_readable, h1, h2, h3]
+
+theorem notMmioW {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : 0 < n) (ho : Ordinary rs a n) :
+    seq (within_mmio_writable (.Physaddr a) n) σ = .ok false σ := by
+  obtain ⟨h1, h2, h3⟩ := notDevice h hn ho
+  sail_nf [within_mmio_writable, get_config_rvfi, h1, h2, h3]
+
+theorem checkOk {σ : SState} {rs} (h : Region rs σ) {a : Word} {n : Nat} (hn : n = 1 ∨ n = 2 ∨ n = 4 ∨ n = 8)
+    (ho : Ordinary rs a n) (ha : a.toNat % n = 0) {acc} (hacc : PlainAccess acc) :
+    seq (check_pma_with_pmp_priority acc .PBMT_PMA .Machine (.Physaddr a) n false) σ =
       .ok (.Ok { splittable := .CannotSplit, granule_size_exp := 0 }) σ := by
   unfold check_pma_with_pmp_priority
-  sail_nf [pmaOk h hn ho ha]
+  sail_nf [pmaOk h hn ho ha hacc]
 
 /-- **A fetch of four bytes** at an aligned address in ordinary memory reads them. -/
 theorem fetch4 {σ : SState} {s : State} {rs} (h : Region rs σ) (hm : MemAgrees σ s) {a : Word}
@@ -95,7 +112,7 @@ theorem fetch4 {σ : SState} {s : State} {rs} (h : Region rs σ) (hm : MemAgrees
   have hal : is_aligned_paddr (.Physaddr a) 4 = true := by
     simp only [is_aligned_paddr, beq_iff_eq, toNatInt_tmod, ha]; rfl
   unfold fetch_bytes
-  sail_nf [ext_fetch_check_pc, readReg_eq hms, readReg_eq h.priv, readReg_complete h.complete, checkOk h (.inr rfl) ho ha, hal,
+  sail_nf [ext_fetch_check_pc, readReg_eq hms, readReg_eq h.priv, readReg_complete h.complete, checkOk h (by decide) ho ha (.inl rfl), hal,
     pmpOk h, notMmio h (by decide) ho, seq_sail_mem_read (hm := hm), hW]
 
 /-- **A fetch of two bytes**, for a fetch that starts at `pc`. -/
@@ -107,34 +124,94 @@ theorem fetch2 {σ : SState} {s : State} {rs} (h : Region rs σ) (hm : MemAgrees
   have hal : is_aligned_paddr (.Physaddr a) 2 = true := by
     simp only [is_aligned_paddr, beq_iff_eq, toNatInt_tmod, ha]; rfl
   unfold fetch_bytes
-  sail_nf [ext_fetch_check_pc, readReg_eq hms, readReg_eq h.priv, readReg_complete h.complete, checkOk h (.inl rfl) ho ha, hal,
+  sail_nf [ext_fetch_check_pc, readReg_eq hms, readReg_eq h.priv, readReg_complete h.complete, checkOk h (by decide) ho ha (.inl rfl), hal,
     pmpOk h, notMmio h (by decide) ho, seq_sail_mem_read (hm := hm), hW]
 
-/-- A word our decoder reads has its two low bits set: it is not a compressed encoding. -/
-theorem notRvc {w : BitVec 32} {i : Instr} (h : decode w = some i) : Sail.BitVec.extractLsb w 1 0 = 0b11#2 := by
-  unfold decode at h
-  split at h
-  case h_14 => cases h
-  all_goals
-    rename_i e
-    have hop := op_field e (by decide)
-    rw [field_sub hop 1 0 (by decide) (by decide) (by decide)]; decide
+/-- What a fetch at the pc returns: the parcel, or the word it starts. -/
+def fetched (s : State) : FetchResult := if isWide (parcel s) then .F_Base (Isa.fetch s) else .F_RVC (parcel s)
 
-/-- **Sail fetches the word our machine fetches**, at a 4-aligned pc. -/
-theorem fetch_sail {σ : SState} {s : State} {rs} (h : Region rs σ) (hc : Corr σ s) (ha : aligned4 s.pc = true)
-    (ho : Ordinary rs s.pc 4) {i : Instr} (hd : decode (Isa.fetch s) = some i) :
-    seq (LeanRV64D.Functions.fetch ()) σ = .ok (.F_Base (Isa.fetch s)) σ := by
-  obtain ⟨b0, b1⟩ := access_aligned ha
-  have h4 : s.pc.toNat % 4 = 0 := by
-    simp only [aligned4, beq_iff_eq] at ha
+theorem isRVC_eq {σ : SState} {rs} (h : Region rs σ) (x : BitVec 16) : seq (isRVC x) σ = .ok (!isWide x) σ := by
+  have e : (Sail.BitVec.extractLsb x 1 0 == 0b11#2) = isWide x := rfl
+  have hz := zcaOn' h
+  unfold isRVC
+  rw [e]
+  cases isWide x
+  · exact hz
+  · rfl
+
+/-- **Sail fetches what our machine fetches**, at an even pc. -/
+theorem fetch_sail {σ : SState} {s : State} {rs} (h : Region rs σ) (hc : Corr σ s) (ha : aligned2 s.pc = true)
+    (ho : CodeOk rs s) : seq (LeanRV64D.Functions.fetch ()) σ = .ok (fetched s) σ := by
+  have b0 := access_even ha
+  have h2 : s.pc.toNat % 2 = 0 := by
+    simp only [aligned2, beq_iff_eq] at ha
     have := congrArg BitVec.toNat ha
     simpa [BitVec.extractLsb'_toNat] using this
-  have hal : is_aligned_vaddr (.Virtaddr s.pc) 4 = true := by
-    simp only [is_aligned_vaddr, beq_iff_eq, toNatInt_tmod, h4]; rfl
-  have hr := notRvc hd
-  have hr2 : (s.mem.read32 s.pc).setWidth 2 = 3#2 := by
-    rw [sail_extractLsb_zero] at hr; exact hr
-  have hf := fetch4 h hc.mem ho h4
+  have hal : is_aligned_vaddr (.Virtaddr s.pc) 4 = aligned4 s.pc := by
+    rw [Bool.eq_iff_iff]
+    simp only [is_aligned_vaddr, beq_iff_eq, toNatInt_tmod, aligned4]
+    constructor
+    · intro e; apply BitVec.eq_of_toNat_eq; simp [BitVec.extractLsb'_toNat]; omega
+    · intro e; have := congrArg BitVec.toNat e; simp [BitVec.extractLsb'_toNat] at this; omega
+  have hz := zcaOn' h
+  have hpc := hc.pc
+  have hzi : seq (currentlyEnabled .Ext_Ziccif) σ = .ok true σ := by unfold currentlyEnabled hartSupports; rfl
+  suffices hw : Wp (LeanRV64D.Functions.fetch ()) σ fun a σ' => a = fetched s ∧ σ' = σ by
+    obtain ⟨a, σ', h1, h2, h3⟩ := hw; subst h2 h3; exact h1
+  unfold CodeOk at ho
   unfold LeanRV64D.Functions.fetch
-  sail_nf [get_config_rvfi, ext_fetch_check_pc, readReg_eq hc.pc, b0, b1, zcaOn' h, hal, hf, isRVC, hr2, Isa.fetch]
+  refine wpe_ifFalse rfl ?_
+  refine wpe_assoc (wpe_lift (wp_read hpc ?_))
+  refine wpe_assoc (wpe_lift (wp_read hpc ?_))
+  refine wpe_pure_bind ?_
+  -- the pc is even, and Zca is on
+  refine wpe_lift (wp_read hpc ?_)
+  rw [b0]
+  refine wpe_assoc (wpe_pure_bind ?_)
+  refine wpe_assoc (wpe_lift (wp_read hpc ?_))
+  refine wpe_assoc (wpe_pure_bind ?_)
+  cases (BitVec.access s.pc 1 != 0#1)
+  case' true => refine wpe_assoc (wpe_lift (wp_ok hz (wpe_pure_bind ?_)))
+  case' false => refine wpe_pure_bind ?_
+  all_goals
+    refine wpe_ifFalse rfl ?_
+    refine wpe_lift (wp_read hpc ?_)
+    rw [hal]
+    refine wpe_assoc (wpe_pure_bind ?_)
+    cases h4 : aligned4 s.pc
+  -- a 4-aligned pc: one read of four bytes
+  case' true.true | false.true =>
+    rw [h4, if_pos rfl] at ho
+    have h4' : s.pc.toNat % 4 = 0 := by
+      simp only [aligned4, beq_iff_eq] at h4
+      have := congrArg BitVec.toNat h4
+      simpa [BitVec.extractLsb'_toNat] using this
+    have hp : Sail.BitVec.extractLsb (s.mem.read32 s.pc) 15 0 = parcel s := by
+      rw [sail_extractLsb_zero]; exact (parcel_eq s).symm
+    refine wpe_lift (wp_ok hzi (wpe_ifTrue rfl ?_))
+    refine wpe_lift (wp_read hpc ?_)
+    refine wpe_lift (wp_read hpc ?_)
+    refine wpe_lift (wp_ok (fetch4 h hc.mem ho h4') ?_)
+    refine wpe_lift (wp_ok (isRVC_eq h _) ?_)
+    simp only [hp]
+    unfold fetched
+    cases isWide (parcel s)
+    · exact wpe_ifTrue rfl (wpe_pure ⟨rfl, rfl⟩)
+    · exact wpe_ifFalse rfl (wpe_pure ⟨rfl, rfl⟩)
+  -- otherwise the parcel, and the next one when the first starts a 32-bit instruction
+  all_goals
+    rw [h4, if_neg Bool.false_ne_true] at ho
+    refine wpe_pure_bind (wpe_ifFalse rfl ?_)
+    refine wpe_lift (wp_read hpc ?_)
+    refine wpe_lift (wp_read hpc ?_)
+    refine wpe_lift (wp_ok (fetch2 h hc.mem s.pc ho.1 h2) ?_)
+    refine wpe_lift (wp_ok (isRVC_eq h _) ?_)
+    unfold fetched
+    cases hw : isWide (parcel s)
+    · exact wpe_ifTrue (by simp only [parcel] at hw; rw [hw]; rfl) (wpe_pure ⟨rfl, rfl⟩)
+    · refine wpe_ifFalse (by simp only [parcel] at hw; rw [hw]; rfl) ?_
+      refine wpe_lift (wp_read hpc ?_)
+      refine wpe_lift (wp_read hpc ?_)
+      have e2 : (s.pc + 2).toNat % 2 = 0 := by rw [BitVec.toNat_add]; simp; omega
+      exact wpe_lift (wp_ok (fetch2 h hc.mem s.pc (ho.2 hw) e2) (wpe_pure ⟨rfl, rfl⟩))
 end RvLift.SailBridge
