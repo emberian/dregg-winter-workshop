@@ -292,6 +292,7 @@ import Dsig.Crypto.HiddenRunView
 import Dsig.Crypto.HiddenRounds
 import Dsig.Crypto.HiddenChain
 import Dsig.Crypto.HiddenBatch
+import Dsig.Crypto.HiddenShared
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
 import Dsig.Crypto.BitzZkHvzk
