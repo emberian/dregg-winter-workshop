@@ -15,6 +15,7 @@
 //!   what a light client checks;
 //! * [`pq_wallet`]: accounts under a quorum of ML-DSA-65 device keys, whose legs carry the signatures
 //!   or leave them to one proof a batch;
+//! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
 //! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
 //!   `solanaSquaredStepBook`;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
@@ -27,6 +28,7 @@
 
 pub mod batch;
 pub mod evidence;
+pub mod gate;
 pub mod operator;
 pub mod pq_wallet;
 pub mod step;

@@ -247,6 +247,12 @@ root = "PanZk.Bushel.ClassLanesEmit"
 name = "panzk-tool-journal-emit"
 root = "PanZk.ToolCall.JournalEmit"
 
+# The three circuits of a SolanaSquared withdrawal gate's key (PanZk.Zkvm.InferenceGateCircuit):
+# `lake exe panzk-gate-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-gate-emit"
+root = "PanZk.Zkvm.InferenceGateEmit"
+
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
 # `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]

@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A withdrawal gate on SolanaSquared, by the kernel and real proofs of the circuits Lean emits: a clean withdrawal is
+//! paid to its recipient and to nobody else, a drain is held, and a gate that gets no verdict lets its lamports go
+//! after a review. Every refusal stands beside a control that is accepted.
+
+use std::collections::BTreeMap;
+
+use dsig_binfield::BinZkProfile;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::sbpf_zk_exec::cpi::{Programs, Reserved};
+use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
+use panzk_zkvm::solana_squared::batch::{BatchError, Node, Proposer, receive};
+use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, VkDesc, World, message};
+use panzk_zkvm::solana_squared::gate::{self, Cell, GateProof, LOCK, Move, REVIEW};
+use panzk_zkvm::solana_squared::*;
+
+const E80: BinZkProfile = BinZkProfile::Everyday80;
+const SOL: u64 = 1_000_000_000;
+const GATE: Address = [0x6A; 32];
+/// An account of the thief's own key.
+const FENCE: Address = [0xFE; 32];
+const RECIPIENT: Address = [0x51; 32];
+const THIEF: Address = [0x7F; 32];
+
+fn user(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn addr(k: &SigningKey) -> Address {
+    k.verifying_key().to_bytes()
+}
+
+/// An instance with a funded user, who carries everybody's messages, and a gate at [`GATE`] that holds `cell`'s amount.
+fn setup(cell: &Cell) -> (World, Node) {
+    let mut w = World::default();
+    let chain = w.add(Chain {
+        id: solana_key(&[0x11; 32]),
+        assets: BTreeMap::new(),
+        bridged: Default::default(),
+        programs: Programs { deployed: Vec::new(), token: TOKEN, reserved: Reserved::runtime() },
+        profile: E80,
+    });
+    let carrier = AccountInfoSnapshot { pubkey: addr(&user(1)), lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };
+    let mut n = Node::new(&w, chain, vec![carrier]).unwrap();
+    let vk = VkDesc::Gate.digest();
+    let deposit = |to: &Address, amount| Deposit { asset: NATIVE, amount, to: solana_key(to) };
+    let mut p = n.propose(&w, vec![deposit(&addr(&user(1)), SOL), deposit(&GATE, cell.amount)]);
+    p.act(Action::Register(vk)).unwrap();
+    p.act(Action::Create { key: solana_key(&GATE), vk, floor: None, commitment: cell.commitment(), admission: None }).unwrap();
+    p.act(Action::Deposit).unwrap();
+    p.act(Action::Deposit).unwrap();
+    p.finish();
+    (w, n)
+}
+
+/// A message of the carrier's that transfers `amount` from `src`.
+fn transfer(p: &Proposer<'_>, nonce: u64, src: Address, dst: Address, amount: u64) -> Vec<u8> {
+    let carrier = addr(&user(1));
+    let data = [&2u32.to_le_bytes()[..], &amount.to_le_bytes()].concat();
+    message(p.chain(), nonce, &carrier, &[Instruction { program: SYSTEM, accounts: vec![(src, src == carrier, true), (dst, false, true)], data }])
+}
+
+/// A message that pays nobody and names the gate.
+fn touch(p: &Proposer<'_>, nonce: u64) -> Vec<u8> {
+    transfer(p, nonce, addr(&user(1)), GATE, 0)
+}
+
+fn leg(after: &Cell, paid: u64, proof: GateProof) -> Leg<Proof> {
+    Leg { key: solana_key(&GATE), commitment: after.commitment(), deltas: gate::deltas_of(paid), proof: Proof::Gate(Box::new(proof)) }
+}
+
+/// The proof that `action` takes the gate from `cell` to `after` and pays `paid` in the transaction `m`.
+fn proved(p: &Proposer<'_>, m: &[u8], action: Move, cell: &Cell, after: &Cell, paid: u64) -> Option<GateProof> {
+    let st = p.leg_statement(m, solana_key(&GATE), after.commitment(), gate::deltas_of(paid)).unwrap();
+    gate::prove(&st, action, cell, m, E80, [7; 32])
+}
+
+fn send(p: &mut Proposer<'_>, m: Vec<u8>, legs: Vec<Leg<Proof>>) -> Result<(), BatchError> {
+    let signature = user(1).sign(&m).to_bytes();
+    p.transaction(m, vec![signature], legs, [9; 32])
+}
+
+fn refused(r: Result<(), BatchError>) -> Refused {
+    match r.expect_err("refused") {
+        BatchError::Refused(_, why, _) => why,
+        e => panic!("refused by the receiver, not the kernel: {e:?}"),
+    }
+}
+
+fn lamports(p: &Proposer<'_>, k: &Address) -> i128 {
+    p.state().accounts.get(&solana_key(k)).unwrap().map_or(0, |a| net(&a.holds(), NATIVE))
+}
+
+/// Tick until the ledger's slot is `slot`.
+fn wait(p: &mut Proposer<'_>, slot: u64) {
+    while p.state().slot < slot {
+        p.act(Action::Tick).unwrap();
+    }
+}
+
+fn ordinary() -> Cell {
+    Cell::pending(RECIPIENT, 60 * SOL, 500 * SOL, true, 0, 100)
+}
+
+#[test]
+fn a_clean_withdrawal_is_paid_to_its_recipient_and_to_nobody_else() {
+    let cell = ordinary();
+    let (w, mut n) = setup(&cell);
+    let (chain, pre) = (n.chain, n.state.commitment());
+    let mut p = n.propose(&w, vec![]);
+    let (after, paid) = gate::moved(&cell, Move::Settle, 0);
+    assert_eq!((paid, after.released), (60 * SOL, true), "the network says clean");
+    let honest = transfer(&p, 1, GATE, RECIPIENT, paid);
+    let good = proved(&p, &honest, Move::Settle, &cell, &after, paid).expect("the honest settlement has a proof");
+
+    // The assembler of the action is the thief: the same leg, in a transaction that pays another account.
+    let theft = transfer(&p, 1, GATE, THIEF, paid);
+    assert!(proved(&p, &theft, Move::Settle, &cell, &after, paid).is_none(), "no witness pays the thief");
+    assert_eq!(refused(send(&mut p, theft, vec![leg(&after, paid, good.clone())])), Refused::Leg);
+    // Or an account of the thief's own key, whose leg takes the lamports in (Lean `tooth_leg_names_no_payee`).
+    let fence = user(66);
+    let vk = VkDesc::Signer(addr(&fence)).digest();
+    p.act(Action::Register(vk)).unwrap();
+    p.act(Action::Create { key: solana_key(&FENCE), vk, floor: None, commitment: [1; 50], admission: None }).unwrap();
+    let theft = transfer(&p, 2, GATE, FENCE, paid);
+    assert!(proved(&p, &theft, Move::Settle, &cell, &after, paid).is_none());
+    let deltas = vec![Delta { asset: NATIVE, delta: paid as i64 }];
+    let st = p.leg_statement(&theft, solana_key(&FENCE), [2; 50], deltas.clone()).unwrap();
+    let take = Proof::Signed { desc: VkDesc::Signer(addr(&fence)), signature: fence.sign(&st.digest()).to_bytes() };
+    let take = Leg { key: solana_key(&FENCE), commitment: [2; 50], deltas, proof: take };
+    assert_eq!(refused(send(&mut p, theft, vec![leg(&after, paid, good.clone()), take])), Refused::Leg);
+    // The recipient, with another amount in the message than the leg moves.
+    let less = transfer(&p, 3, GATE, RECIPIENT, paid - 1);
+    assert!(proved(&p, &less, Move::Settle, &cell, &after, paid).is_none());
+    assert_eq!((lamports(&p, &GATE), lamports(&p, &THIEF)), (paid as i128, 0));
+
+    // The control.
+    send(&mut p, honest, vec![leg(&after, paid, good)]).unwrap();
+    assert_eq!((lamports(&p, &GATE), lamports(&p, &RECIPIENT)), (0, paid as i128));
+    // It is settled once.
+    let again = transfer(&p, 4, GATE, RECIPIENT, paid);
+    assert!(proved(&p, &again, Move::Settle, &cell, &after, paid).is_none());
+    let batch = p.finish();
+    receive(&w, &w.chains[&chain], &batch, &pre).expect("another verifier accepts the batch");
+}
+
+#[test]
+fn a_drain_is_held_and_not_called_clean() {
+    // Nine tenths of what the vault held, to a new recipient.
+    let cell = Cell::pending(RECIPIENT, 450 * SOL, 500 * SOL, true, 0, 100);
+    let (w, mut n) = setup(&cell);
+    let mut p = n.propose(&w, vec![]);
+    let (after, paid) = gate::moved(&cell, Move::Settle, 0);
+    assert_eq!((paid, after.unlock_at, after.released), (0, LOCK, false), "the network says suspicious");
+
+    // Paying it now: no witness of a settlement, a release or a fallback.
+    let pay = transfer(&p, 1, GATE, RECIPIENT, cell.amount);
+    let clean = Cell { status: 2, released: true, ..cell.clone() };
+    assert!(proved(&p, &pay, Move::Settle, &cell, &clean, cell.amount).is_none());
+    assert!(proved(&p, &pay, Move::Release, &cell, &Cell { released: true, ..cell.clone() }, cell.amount).is_none());
+    // The proof that it is held does not pay, whatever is written beside it.
+    let m = touch(&p, 2);
+    let held = proved(&p, &m, Move::Settle, &cell, &after, 0).expect("the verdict has a proof");
+    let lie = GateProof { paid: cell.amount, ..held.clone() };
+    assert_eq!(refused(send(&mut p, pay.clone(), vec![leg(&clean, cell.amount, lie)])), Refused::Leg);
+    // Nor does an ordinary withdrawal's clean proof, of another gate.
+    let other = ordinary();
+    let (w2, mut n2) = setup(&other);
+    let p2 = n2.propose(&w2, vec![]);
+    let (after2, paid2) = gate::moved(&other, Move::Settle, 0);
+    let m2 = transfer(&p2, 1, GATE, RECIPIENT, paid2);
+    let clean2 = proved(&p2, &m2, Move::Settle, &other, &after2, paid2).expect("clean there");
+    assert_eq!(refused(send(&mut p, m2, vec![leg(&after2, paid2, clean2)])), Refused::Leg);
+
+    // The control: held, and paid once the review is over.
+    send(&mut p, m, vec![leg(&after, 0, held)]).unwrap();
+    assert_eq!(lamports(&p, &GATE), cell.amount as i128);
+    let (last, paid) = gate::moved(&after, Move::Release, LOCK);
+    wait(&mut p, LOCK - 1);
+    assert!(proved(&p, &pay, Move::Release, &after, &last, paid).is_none(), "the review is not over");
+    wait(&mut p, LOCK);
+    let out = proved(&p, &pay, Move::Release, &after, &last, paid).expect("the review is over");
+    send(&mut p, pay, vec![leg(&last, paid, out)]).unwrap();
+    assert_eq!((lamports(&p, &GATE), lamports(&p, &RECIPIENT)), (0, cell.amount as i128));
+}
+
+#[test]
+fn a_gate_without_a_verdict_lets_go() {
+    let cell = Cell::pending(RECIPIENT, 60 * SOL, 500 * SOL, true, 0, 5);
+    let (w, mut n) = setup(&cell);
+    let mut p = n.propose(&w, vec![]);
+    let m = touch(&p, 1);
+    let (early, _) = gate::moved(&cell, Move::Fallback, 0);
+    assert!(proved(&p, &m, Move::Fallback, &cell, &early, 0).is_none(), "the deadline is not past");
+    wait(&mut p, 6);
+    // Past it there is no settlement any more, clean or not.
+    let pay = transfer(&p, 2, GATE, RECIPIENT, cell.amount);
+    let clean = Cell { status: 2, released: true, ..cell.clone() };
+    assert!(proved(&p, &pay, Move::Settle, &cell, &clean, cell.amount).is_none());
+    // Anyone starts the review.
+    let (under, _) = gate::moved(&cell, Move::Fallback, 6);
+    assert_eq!(under.unlock_at, LOCK.max(6 + REVIEW));
+    let f = proved(&p, &m, Move::Fallback, &cell, &under, 0).expect("a late withdrawal has its fallback");
+    send(&mut p, m, vec![leg(&under, 0, f)]).unwrap();
+    // And after it the recipient is paid; a thief is not.
+    wait(&mut p, under.unlock_at);
+    let (last, paid) = gate::moved(&under, Move::Release, under.unlock_at);
+    let theft = transfer(&p, 3, GATE, THIEF, paid);
+    assert!(proved(&p, &theft, Move::Release, &under, &last, paid).is_none());
+    let out = proved(&p, &pay, Move::Release, &under, &last, paid).expect("the review is over");
+    assert_eq!(refused(send(&mut p, theft, vec![leg(&last, paid, out.clone())])), Refused::Leg);
+    send(&mut p, pay, vec![leg(&last, paid, out)]).unwrap();
+    assert_eq!((lamports(&p, &GATE), lamports(&p, &RECIPIENT)), (0, cell.amount as i128));
+}

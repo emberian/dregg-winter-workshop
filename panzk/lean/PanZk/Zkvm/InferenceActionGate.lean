@@ -70,8 +70,8 @@ structure Gate where
   evaluates : Nat → Nat → Nat → Nat → Prop
   /-- `matured slot claim`: a bonded assertion of the claim outlived its window by `slot`, unrefuted. -/
   matured : Nat → InferenceClaim → Prop
-  /-- `pays tx recipient amount`: the transaction gives the recipient the amount. -/
-  pays : Digest → Nat → Nat → Prop
+  /-- `pays key tx recipient amount`: the transaction moves the amount from the account at `key` to the recipient. -/
+  pays : Key → Digest → Nat → Nat → Prop
 
 /-- The claim action `id` waits for. -/
 def claimOf (G : Gate) (k : Key) (s : InferenceGate.View) (id output : Nat) : InferenceClaim :=
@@ -100,7 +100,7 @@ def GateMove (G : Gate) (st : LegStatement) : Prop :=
     InferenceGate.Step G.timing st.slot bal s t paid ∧ SettledByClaim G st.key st.slot s t ∧
     DeltaVec.net st.deltas G.asset = -(paid : Int) ∧ (∀ a, a ≠ G.asset → DeltaVec.net st.deltas a = 0) ∧
     (paid ≠ 0 → ∃ id, (s.action id).released = 0 ∧ (t.action id).released = 1 ∧ paid = (s.action id).amount ∧
-      G.pays st.tx (s.action id).recipient paid)
+      G.pays st.key st.tx (s.action id).recipient paid)
 
 variable {P : Type}
 
@@ -153,7 +153,7 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (gs gt : InferenceGate.View) (id : Nat),
       Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ G.commit gs = st.before ∧ G.commit gt = st.after ∧
       DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) ∧ (gs.action id).released = 0 ∧ (gt.action id).released = 1 ∧
-      G.pays e.tx (gs.action id).recipient (gs.action id).amount ∧
+      G.pays k e.tx (gs.action id).recipient (gs.action id).amount ∧
       ((gs.action id).status = 1 → ∃ cls, Ground G s.slot (gs.action id).amount (gs.config (gs.action id).epoch).cap
         (claimOf G k gs id G.clean) cls ∧ cls ≠ 0 ∧ (gs.config (gs.action id).epoch).mask / 2 ^ cls % 2 = 1 ∧
         s.slot ≤ (gs.action id).deadline) ∧
@@ -170,7 +170,7 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
     obtain ⟨⟨gs, gt, bal, paid, c0, c1, inv, step, byClaim, hd, -, pay⟩, htx, hslot, hkey⟩ := h1 st hst
     have ne : paid ≠ 0 := by omega
     obtain ⟨id, r0, r1, amount, pays⟩ := pay ne
-    rw [htx, amount] at pays
+    rw [htx, hkey, amount] at pays
     have hd : DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) := by rw [hd, amount]
     clear pay
     rw [hslot] at step byClaim
@@ -226,31 +226,34 @@ theorem legs_run_no_program {cfg : Config} {be be' : Backend P} (hl : be'.leg = 
   unfold exec clear
   simp only [hw, List.isEmpty_nil, Bool.true_or, Bool.not_true, Bool.false_eq_true, ite_false, legAll_congr hl]
 
-/-- **The way out asks no model.** For a pending action past its deadline, if the gate's circuit is complete (a true
-statement has a proof), the kernel accepts a fallback that anyone can submit: one leg, no inference claim, no bond, no
-program. `mine`: it is done under a transaction that names no account but the gate, which its sender writes. -/
+/-- What a fallback's leg states, of the account `v` at `k` whose commitment opens to `gs`. -/
+def fallbackLeg (G : Gate) (tx : Digest) (k : Key) (v : VkAccount) (slot : Nat) (gs : InferenceGate.View) (id : Nat) : LegStatement :=
+  ⟨tx, k, v.nonce, slot, v.commitment, G.commit (InferenceGate.fallen G.timing slot gs id), []⟩
+
+/-- **The way out asks no model.** For a pending action past its deadline, if the fallback's leg has a proof (which the
+gate's circuit gives for every such action: `InferenceGateCircuit.fallback_complete`), the kernel accepts a fallback
+that anyone can submit: one leg, no inference claim, no bond, no program. `mine`: it is done under a transaction that
+names no account but the gate, which its sender writes. -/
 theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2State} {k : Key} {v : VkAccount}
-    (g : get k s.accounts = some (.vk v)) (complete : ∀ st, GateMove G st → ∃ p, be.leg v.vk st p = true)
-    (funds : solvent v.port = true) (vault : solvent s.vault = true) {gs : InferenceGate.View} (inv : InferenceGate.Inv gs)
-    (open_ : G.commit gs = v.commitment) {id : Nat} (pending : (gs.action id).status = 1) (late : (gs.action id).deadline < s.slot)
-    {tx : Digest} (fresh : tx ∉ s.done) {ks : List Key} (names : cfg.names tx = some ks) (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
-    ∃ gt p s', InferenceGate.Step G.timing s.slot 0 gs gt 0 ∧ (gt.action id).status = 3 ∧
+    (g : get k s.accounts = some (.vk v))
+    (funds : solvent v.port = true) (vault : solvent s.vault = true) {gs : InferenceGate.View}
+    {id : Nat} (pending : (gs.action id).status = 1) (late : (gs.action id).deadline < s.slot)
+    {tx : Digest} (proof : ∃ p, be.leg v.vk (fallbackLeg G tx k v s.slot gs id) p = true) (fresh : tx ∉ s.done) {ks : List Key} (names : cfg.names tx = some ks) (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
+    let gt := InferenceGate.fallen G.timing s.slot gs id
+    ∃ p s', InferenceGate.Step G.timing s.slot 0 gs gt 0 ∧ (gt.action id).status = 3 ∧
       s.slot + G.timing.review ≤ (gt.action id).unlockAt ∧
       apply cfg be s (.exec ⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩) = some s' ∧
       get k s'.accounts = some (.vk { v with commitment := G.commit gt, nonce := v.nonce + 1 }) := by
+  dsimp only
   have st : InferenceGate.Step G.timing s.slot 0 gs (InferenceGate.fallen G.timing s.slot gs id) 0 := .fallback id pending late
   have h3 : ((InferenceGate.fallen G.timing s.slot gs id).action id).status = 3 := by simp [InferenceGate.fallen]
   have hu : s.slot + G.timing.review ≤ ((InferenceGate.fallen G.timing s.slot gs id).action id).unlockAt := by
     simp only [InferenceGate.fallen, InferenceGate.set_self]; exact Nat.le_max_right _ _
-  have only : SettledByClaim G k s.slot gs (InferenceGate.fallen G.timing s.slot gs id) := fun j h1 h2 => by
-    by_cases e : j = id
-    · subst e; rw [h3] at h2; cases h2
-    · simp only [InferenceGate.fallen, InferenceGate.set_ne _ _ e] at h2; omega
-  generalize InferenceGate.fallen G.timing s.slot gs id = gt at st h3 hu only
-  obtain ⟨p, hp⟩ := complete ⟨tx, k, v.nonce, s.slot, v.commitment, G.commit gt, []⟩
-    ⟨gs, gt, 0, 0, open_, rfl, inv, st, only, by simp, fun _ _ => by simp, fun h => absurd rfl h⟩
+  obtain ⟨p, hp⟩ := proof
+  unfold fallbackLeg at hp
+  generalize InferenceGate.fallen G.timing s.slot gs id = gt at st h3 hu hp
   let v' : VkAccount := { v with commitment := G.commit gt, nonce := v.nonce + 1 }
-  refine ⟨gt, p, { s with accounts := put k (.vk v') s.accounts, done := tx :: s.done }, st, h3, hu, ?_, ?_⟩
+  refine ⟨p, { s with accounts := put k (.vk v') s.accounts, done := tx :: s.done }, st, h3, hu, ?_, ?_⟩
   · have hf : s.done.contains tx = false := by simpa using fresh
     have hport : (VkAccount.after v (⟨k, G.commit gt, [], p⟩ : Leg P)) = { v with commitment := G.commit gt, nonce := v.nonce + 1 } := rfl
     have does : Exec.does cfg (⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩ : Exec P) = true := by

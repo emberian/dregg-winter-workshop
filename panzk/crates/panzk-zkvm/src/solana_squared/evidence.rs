@@ -31,7 +31,9 @@
 //!   each, and so takes a child whose accounts are Solana's or under any key here;
 //! * a post-quantum wallet's keyset ([`Keyset`], [`pq_wallet`]): a leg is signed by a quorum of its
 //!   ML-DSA-65 devices, with the signatures in the leg ([`Proof::PqSigned`]) or left to one proof of the
-//!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]).
+//!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]);
+//! * a gate's three circuits ([`gate`]): the commitment is a withdrawal, and a leg is a proof of one move of the gate
+//!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +43,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
 
 use super::batch::{BatchProof, receive};
+use super::gate::{self, GateProof};
 use super::operator::signed_by;
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::step::claims::{ClaimBundle, discharge};
@@ -189,6 +192,7 @@ pub enum VkDesc {
     Instance(Digest),
     Step(Digest),
     PqWallet(Keyset),
+    Gate,
 }
 
 impl VkDesc {
@@ -199,6 +203,7 @@ impl VkDesc {
             VkDesc::Instance(chain) => digest50(b"solana-squared.vk.instance/v1", &[chain]),
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
+            VkDesc::Gate => gate::key_digest(),
         }
     }
 
@@ -207,7 +212,7 @@ impl VkDesc {
     fn authority(&self) -> Option<&Address> {
         match self {
             VkDesc::Signer(pk) | VkDesc::Program { owner: pk, .. } => Some(pk),
-            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) => None,
+            VkDesc::Instance(_) | VkDesc::Step(_) | VkDesc::PqWallet(_) | VkDesc::Gate => None,
         }
     }
 }
@@ -238,6 +243,8 @@ pub enum Proof {
     PqSigned { desc: VkDesc, approval: SignedApproval },
     /// A quorum of a wallet's devices signed a leg, and the batch's aggregate proves it.
     PqStripped { desc: VkDesc, approval: StrippedApproval },
+    /// A move of a gate.
+    Gate(Box<GateProof>),
 }
 
 #[derive(Clone, Debug)]
@@ -946,6 +953,10 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::Instance(_) | Proof::Step(_) if matches!(self.form, Form::Step(_)) => Err("a child of a step ledger".into()),
             Proof::Instance(p) => self.check_instance(vk, st, p),
             Proof::Step(p) => self.check_step(vk, st, p),
+            Proof::Gate(p) if gate::key_digest() == *vk => match self.form {
+                Form::Kernel(chain) => gate::verify(st, p, chain.profile),
+                Form::Step(_) => Err("a step ledger's transactions have no message for a gate to pay by".into()),
+            },
             Proof::PqSigned { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
                 pq_wallet::check_signed(&self.world.devices, keyset, &self.usage(vk, st), approval)
             }

@@ -292,6 +292,7 @@ import PanZk.Zkvm.FixedPointSemVmVerifier
 import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.InferenceActionGate
 import PanZk.Zkvm.WithdrawalScreen
+import PanZk.Zkvm.InferenceGateComplete
 import PanZk.Zkvm.GigacircuitSparseRamAlgebra
 import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.Zkvm.SbpfZkExec
