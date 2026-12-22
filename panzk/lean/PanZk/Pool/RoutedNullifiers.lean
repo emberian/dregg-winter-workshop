@@ -25,6 +25,11 @@ older block is a root (`View`).
   closed tree holds `nf k ℓ* (e₁ / 2^ℓ*)`, contradicting the opening `lo < nf < hi`.
 * `history_unique_spends`: along a run of accepted spends, each naming the birth epoch its note
   commitment fixes, no note key is spent twice without a Merkle collision.
+* `honestView_spend`, `honestView_rollover`: the honest view is maintained. A spend appends its
+  level-0 value to the current set and leaves every closed root alone; at the end of an epoch the
+  current set becomes the previous one and the blocks that end there get the roots of their trees.
+* `late_born_double_spend`: a spend allowed to name a later birth epoch than its note's is a
+  double spend the honest view accepts, which is why `Run` binds `born` to the note.
 * `routed_complete`: an unspent note of any age below `2^L` has an accepted spend with at most
   `2 m` openings for age `< 2^m`, unless a spend of the history has a nullifier equal to one of
   the note's; `genesis_spend_accepted` instantiates every hypothesis.
@@ -476,6 +481,93 @@ def HonestView {Digest : Type} (HLeaf : GapLeaf → Digest) (HNode : Digest → 
   ∀ b : Block, b.level ≤ L → b.stop ≤ V.cur →
     ∃ t : MTree d, t.root HLeaf HNode = V.root b ∧ HonestTree MAX t (treeSet nf L hist b.level b.run)
 
+/-! ### The view evolves honestly -/
+
+theorem treeSet_append_single (nf : Nat → Nat → Nat → Nat) (L : Nat) (hist : History) (k e ℓ j : Nat) :
+    treeSet nf L (hist ++ [(k, e)]) ℓ j =
+      treeSet nf L hist ℓ j ++ (if ℓ ≤ L ∧ e / 2 ^ ℓ = j then [nf k ℓ j] else []) := by
+  simp only [treeSet, List.filterMap_append, List.filterMap_cons, List.filterMap_nil]
+  split <;> simp_all
+
+/-- **A spend within an epoch.** Accepting a spend at `cur` appends its level-0 value to the current
+active set; the previous set and every closed root stay as they were, and the view stays honest. -/
+theorem honestView_spend {Digest : Type} {HLeaf : GapLeaf → Digest}
+    {HNode : Digest → Digest → Digest} {nf : Nat → Nat → Nat → Nat} {L MAX d : Nat}
+    {hist : History} {V : View Digest} (hv : HonestView HLeaf HNode nf L MAX d hist V) (k : Nat) :
+    HonestView HLeaf HNode nf L MAX d (hist ++ [(k, V.cur)])
+      { V with curSet := V.curSet ++ [nf k 0 V.cur] } := by
+  obtain ⟨hcur, hprev, hroots⟩ := hv
+  refine ⟨?_, ?_, ?_⟩
+  · simp [treeSet_append_single, hcur]
+  · intro h1
+    change 1 ≤ V.cur at h1
+    change V.prevSet = _
+    rw [treeSet_append_single, hprev h1]
+    have hne : ¬ (0 ≤ L ∧ V.cur / 2 ^ 0 = V.cur - 1) := by
+      simp only [Nat.pow_zero, Nat.div_one, Nat.zero_le, true_and]; omega
+    simp only [hne, ↓reduceIte, List.append_nil]
+  · intro b hl hs
+    change b.stop ≤ V.cur at hs
+    obtain ⟨t, hroot, ht⟩ := hroots b hl hs
+    refine ⟨t, hroot, ?_⟩
+    rw [treeSet_append_single]
+    have hp := pow_two_pos b.level
+    have hne : ¬ (b.level ≤ L ∧ V.cur / 2 ^ b.level = b.run) := by
+      rintro ⟨-, h⟩
+      have := (Block.contains_iff b V.cur).mpr h
+      exact absurd this.2 (by omega)
+    simp only [hne, ↓reduceIte, List.append_nil]
+    exact ht
+
+/-- **The end of an epoch.** Given honest trees for the blocks that end with epoch `cur` (the ones a
+validator builds then), the view of epoch `cur + 1` takes the current set as its previous set,
+starts an empty current set, keeps every older root, adds the new ones, and is honest. -/
+theorem honestView_rollover {Digest : Type} {HLeaf : GapLeaf → Digest}
+    {HNode : Digest → Digest → Digest} {nf : Nat → Nat → Nat → Nat} {L MAX d : Nat}
+    {hist : History} {V : View Digest} (hv : HonestView HLeaf HNode nf L MAX d hist V)
+    (hlate : ∀ p ∈ hist, p.2 ≤ V.cur)
+    (hbuild : ∀ b : Block, b.level ≤ L → b.stop = V.cur + 1 →
+      ∃ t : MTree d, HonestTree MAX t (treeSet nf L hist b.level b.run)) :
+    ∃ V' : View Digest, V'.cur = V.cur + 1 ∧ V'.prevSet = V.curSet ∧ V'.curSet = [] ∧
+      (∀ b, b.stop ≤ V.cur → V'.root b = V.root b) ∧
+      HonestView HLeaf HNode nf L MAX d hist V' := by
+  classical
+  obtain ⟨hcur, hprev, hroots⟩ := hv
+  let newRoot : Block → Digest := fun b =>
+    if h : b.level ≤ L ∧ b.stop = V.cur + 1 then (Classical.choose (hbuild b h.1 h.2)).root HLeaf HNode
+    else V.root b
+  refine ⟨⟨V.cur + 1, V.curSet, [], newRoot⟩, rfl, rfl, rfl, ?_, ⟨?_, ?_, ?_⟩⟩
+  · intro b hs
+    simp only [newRoot]
+    split
+    · next h => omega
+    · rfl
+  · -- nothing of the history is routed to epoch `cur + 1`
+    show [] = treeSet nf L hist 0 (V.cur + 1)
+    symm
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro x hx
+    obtain ⟨p, hp, -, hj, -⟩ := mem_treeSet.mp hx
+    have := hlate p hp
+    simp at hj
+    omega
+  · intro _
+    simpa using hcur
+  · intro b hl hs
+    by_cases heq : b.stop = V.cur + 1
+    · refine ⟨Classical.choose (hbuild b hl heq), ?_, Classical.choose_spec (hbuild b hl heq)⟩
+      simp only [newRoot]
+      split
+      · rfl
+      · next h => exact absurd ⟨hl, heq⟩ h
+    · have hs' : b.stop ≤ V.cur := by simp only at hs; omega
+      obtain ⟨t, hroot, ht⟩ := hroots b hl hs'
+      refine ⟨t, ?_, ht⟩
+      simp only [newRoot]
+      split
+      · next h => omega
+      · exact hroot
+
 /-! ## 5. Uniqueness -/
 
 /-- **Routed uniqueness.** A note of key `k` spent at `e₁` (`born ≤ e₁ ≤ cur`) cannot be spent
@@ -760,5 +852,67 @@ theorem genesis_spend_accepted {Digest : Type} [DecidableEq Digest]
       (by decide) (by simp) (by simp) (by decide) (by decide) with h | ⟨p, hp, _⟩
   · exact h
   · cases hp
+
+/-! ### Why a spend must name its note's birth epoch -/
+
+/-- The tree of the one value `1` below `MAX = 2`: gaps `(0, 1)` and `(1, 2)`. -/
+def oneTree : MTree 1 := .node (.leaf ⟨0, 1⟩) (.leaf ⟨1, 2⟩)
+
+theorem honest_oneTree : HonestTree 2 oneTree [1] := by
+  refine ⟨2, by decide, ?_, fun i h1 h2 => by simp at h2; omega⟩
+  have hl : oneTree.activeLeaves 2 = [⟨0, 1⟩, ⟨1, 2⟩] := by decide
+  rw [hl]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro g hg; simp only [List.mem_cons, List.mem_nil_iff, or_false] at hg
+    rcases hg with rfl | rfl <;> decide
+  · intro i j hi hj hne
+    simp only [List.length_cons, List.length_nil] at hi hj
+    have hi' : i = 0 ∨ i = 1 := by omega
+    have hj' : j = 0 ∨ j = 1 := by omega
+    rcases hi' with rfl | rfl <;> rcases hj' with rfl | rfl <;> simp_all
+  · intro x
+    simp only [List.mem_cons, List.mem_nil_iff, or_false, exists_eq_or_imp, exists_eq_left]
+    omega
+  · intro x h0 h2
+    simp only [List.mem_cons, List.mem_nil_iff, or_false, exists_eq_or_imp, exists_eq_left]
+    omega
+
+/-- **A spend that may name a later birth epoch double-spends.** Key `7` was spent at epoch 0
+(nullifiers all `1`). At epoch 1 a spend of key 7 that names birth epoch 1 has an empty cover, and
+the active window `[1, 1]` does not hold the epoch-0 spend, so the honest view accepts it, with no
+collision. `Run.snoc` refuses it: it requires `s.born = bornOf s.key`, the epoch the note
+commitment fixes, here `0`, and for `born = 0` the cover is the block of epoch 0, whose tree holds
+the value (`routed_unique_spend`). -/
+theorem late_born_double_spend {Digest : Type} [DecidableEq Digest]
+    (HLeaf : GapLeaf → Digest) (HNode : Digest → Digest → Digest) :
+    ∃ V : View Digest, HonestView HLeaf HNode (fun _ _ _ => 1) 3 2 1 [(7, 0)] V ∧
+      accepts HLeaf HNode (fun _ _ _ => 1) 3 1 V ⟨7, 1, 1, []⟩ := by
+  refine ⟨⟨1, [1], [], fun _ => oneTree.root HLeaf HNode⟩, ⟨?_, ?_, ?_⟩, ?_⟩
+  · simp [treeSet]
+  · intro _; simp [treeSet]
+  · intro b hl hs
+    have hb : b.level = 0 ∧ b.run = 0 := by
+      have hp := pow_two_pos b.level
+      simp only [Block.stop] at hs
+      have hr : b.run = 0 := by
+        rcases Nat.eq_zero_or_pos b.run with h | h
+        · exact h
+        · have : 2 * 2 ^ b.level ≤ (b.run + 1) * 2 ^ b.level := Nat.mul_le_mul_right _ (by omega)
+          omega
+      refine ⟨?_, hr⟩
+      rw [hr, Nat.zero_add, Nat.one_mul] at hs
+      rcases Nat.eq_zero_or_pos b.level with h | h
+      · exact h
+      · have := Nat.pow_le_pow_right (by decide : 0 < 2) h; simp at this; omega
+    obtain ⟨b1, b2⟩ := hb
+    refine ⟨oneTree, rfl, ?_⟩
+    rw [b1, b2]
+    exact honest_oneTree
+  · have hc : cover 3 1 1 = [] := by decide
+    refine ⟨by simp, by simp, by simp, ?_, by simp [hc], ?_⟩
+    · intro a h1 h2
+      have : a = 1 := by simp at h1 h2; omega
+      subst this; simp [View.active]
+    · intro i hi; simp [hc] at hi
 
 end PanZk.Pool.RoutedNullifiers
