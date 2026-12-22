@@ -2037,7 +2037,9 @@ mod tests {
         }
 
         let (comm_a, state_a, claims, proof_a, bound_v) = opening_and_shift_solver_at::<BinExt>(&plan);
-        opening_and_shift_solver_at::<BinExt192>(&plan);
+        // At GF(2^192) the same shape under a target whose rows are certified at that width.
+        let params = BinPcsParams::new_with_schedule(19, 4, vec![5], 8, BinTarget::Common128, 8).unwrap();
+        opening_and_shift_solver_at::<BinExt192>(&UniformPlan::from_params(params, MIN_UNIFORM_ROWS_128).unwrap());
 
         // H-08 negative regression: malformed `UniformPlan` fields (`uniform_rows < 16`,
         // `uniform_rows > rows()`, `pad_bits >= 64`) MUST be rejected without panicking in

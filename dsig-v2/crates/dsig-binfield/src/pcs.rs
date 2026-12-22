@@ -45,7 +45,7 @@ use crate::ext::{
 };
 use crate::gf64::GF2_64;
 use crate::merkle::BinMerkleTree;
-use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, mobius_layers, transpose64};
+use crate::poly::{BitSums, StreamingEq, WordBitMap, eq_table, mobius_gf64, mobius_layers, transpose64};
 use crate::transcript::BinTranscript;
 
 #[path = "pcs_merkle.rs"]
@@ -1761,15 +1761,21 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
         // SAFETY (all three steps): tile `t` alone reads and writes the words `8 t .. 8 t + 8` of
         // every row of the coefficients, and the cache blocks `bit_reverse(8 t + u, L)` of the code.
         let gather = tile::step("gather eight columns", rows * line, 0, |t, s: &mut Scratch| {
+            // The rows are a page or more apart, where no hardware prefetcher follows.
+            const AHEAD: usize = 24;
             for (h, dst) in s.cols.chunks_exact_mut(8).enumerate() {
+                if h + AHEAD < rows {
+                    tile::prefetch(unsafe { co.range(((h + AHEAD) << low) | (8 * t), 8) }.as_ptr());
+                }
                 dst.copy_from_slice(unsafe { co.range((h << low) | (8 * t), 8) });
             }
         });
         let moebius = tile::step("Moebius layers of the high bits", 0, 0, |_, s: &mut Scratch| mobius_layers(&mut s.cols, 8));
         let store = tile::step("store", 0, rows * line, |t, s: &mut Scratch| {
             for (h, src) in s.cols.chunks_exact(8).enumerate() {
-                unsafe { co.range((h << low) | (8 * t), 8) }.copy_from_slice(src);
+                tile::stream_copy(unsafe { co.range((h << low) | (8 * t), 8) }, src);
             }
+            tile::stream_fence();
         });
         let encode = tile::step("bit reversal and the transform's cache blocks", 0, 8 * (word << c), |t, s: &mut Scratch| {
             for u in 0..8 {
@@ -1777,8 +1783,9 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
                     *v = s.cols[8 * bit_reverse(q, m - low) + u];
                 }
                 fft_cache_block(&s.rev, 0, d, m, low, &luts, &mut s.a, &mut s.b);
-                unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }.copy_from_slice(&s.a);
+                tile::stream_copy(unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }, &s.a);
             }
+            tile::stream_fence();
         });
         let scratch = || Scratch {
             cols: vec![GF2_64::ZERO; 8 * rows],
@@ -2786,8 +2793,20 @@ fn lane_evals_group<E: ChallengeField>(n_rows: usize, stride: usize, word: &(imp
     dsig_field::traffic::stream(n_rows * stride * core::mem::size_of::<u64>(), 0);
     let g_rows = lo_len.min(64);
     let groups = lo_len / g_rows;
-    // `maps[i][g]`: weight `i`'s low weights of group `g` of a block.
-    let maps: Vec<Vec<WordBitMap<E>>> = los
+    // Weights with one low table (claims that share their point's low coordinates) share a
+    // block's partial sums: `class[i]` is the place of weight `i`'s table among the distinct ones.
+    let mut distinct: Vec<&[E]> = Vec::new();
+    let class: Vec<usize> = los
+        .iter()
+        .map(|lo| {
+            distinct.iter().position(|d| d == lo).unwrap_or_else(|| {
+                distinct.push(lo);
+                distinct.len() - 1
+            })
+        })
+        .collect();
+    // `maps[c][g]`: the low weights `c` of group `g` of a block.
+    let maps: Vec<Vec<WordBitMap<E>>> = distinct
         .iter()
         .map(|lo| {
             (0..groups)
@@ -2799,9 +2818,12 @@ fn lane_evals_group<E: ChallengeField>(n_rows: usize, stride: usize, word: &(imp
                 .collect()
         })
         .collect();
-    // Per worker: the running sums and one block's partial sums (per weight, per word of a
-    // row), and the words with a nonzero bit in the block.
-    let fresh = || (vec![vec![[E::ZERO; 64]; stride]; ne], vec![vec![[E::ZERO; 64]; stride]; ne], vec![false; stride]);
+    // Per worker: the running sums (per weight, per word of a row), one block's partial sums (per
+    // low table, per word) and the words with a nonzero bit in the block.
+    let fresh = || {
+        let part: Vec<Vec<BitSums<E>>> = distinct.iter().map(|_| (0..stride).map(|_| BitSums::new(64)).collect()).collect();
+        (vec![vec![[E::ZERO; 64]; stride]; ne], part, vec![false; stride])
+    };
     let (acc, _, _) = par::fold_range(
         n_rows / lo_len,
         1,
@@ -2811,8 +2833,8 @@ fn lane_evals_group<E: ChallengeField>(n_rows: usize, stride: usize, word: &(imp
             if scales.iter().all(|&x| x == E::ZERO) {
                 return (acc, part, any);
             }
+            let live: Vec<bool> = (0..distinct.len()).map(|c| class.iter().zip(&scales).any(|(&i, &x)| i == c && x != E::ZERO)).collect();
             let base = blk * lo_len;
-            part.iter_mut().flatten().for_each(|p| *p = [E::ZERO; 64]);
             any.iter_mut().for_each(|a| *a = false);
             for g in 0..groups {
                 let row = base + g_rows * g;
@@ -2829,30 +2851,18 @@ fn lane_evals_group<E: ChallengeField>(n_rows: usize, stride: usize, word: &(imp
                     }
                     any[q] = true;
                     transpose64(&mut planes);
-                    for c in 0..8usize {
-                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().expect("8 planes");
-                        if chunk.iter().any(|&x| x != 0) {
-                            for (i, maps) in maps.iter().enumerate() {
-                                if scales[i] == E::ZERO {
-                                    continue;
-                                }
-                                let vals = maps[g].eval8(chunk);
-                                let dst = &mut part[i][q];
-                                for t in 0..8 {
-                                    dst[8 * c + t] ^= vals[t];
-                                }
-                            }
+                    for ((maps, part), &live) in maps.iter().zip(&mut part).zip(&live) {
+                        if live {
+                            part[q].add(&maps[g], &planes);
                         }
                     }
                 }
             }
-            for (i, &scale) in scales.iter().enumerate() {
-                if scale == E::ZERO {
-                    continue;
-                }
-                for q in 0..stride {
-                    if any[q] {
-                        mul_add_slice(scale, &part[i][q], &mut acc[i][q]);
+            for (c, part) in part.iter_mut().enumerate().filter(|(c, _)| live[*c]) {
+                for q in (0..stride).filter(|&q| any[q]) {
+                    let sums = part[q].take();
+                    for (i, &scale) in scales.iter().enumerate().filter(|&(i, &x)| class[i] == c && x != E::ZERO) {
+                        mul_add_slice(scale, sums, &mut acc[i][q]);
                     }
                 }
             }
