@@ -1,4 +1,5 @@
 import RvLift.Arx.PlanSound
+import RvLift.Arx.PortArg
 import Dsig.Compiler.SlabCallArx
 
 /-!
@@ -230,26 +231,6 @@ def segTier {e : Elf} (he : e.imageOk = true) (pub : List (BitVec 8)) {R : Rels}
 
 /-! ## The memory argument's call -/
 
-/-- The parameters of the `rvmem` call: the image's segments (address, size, flags, file bytes),
-from which the node's memory argument takes the initial cells and the keys the port holds. -/
-def memParams (e : Elf) : List UInt8 :=
-  e.segments.flatMap fun s => u64le s.vaddr.toNat ++ u64le s.memsz.toNat ++ u32le s.flags.toNat ++
-    u64le s.data.size ++ s.data.data.toList
-
-/-- Words read in threes as port accesses: key, read, written. -/
-def triples : List Word → List PW
-  | k :: r :: w :: t => ⟨k, r, w⟩ :: triples t
-  | _ => []
-
-/-- **The node's memory argument.** Every instance of the call `rvmem` under the image's parameters
-that the node accepts reads its input words as port accesses (key, read, written, in order) that
-meet the port's contract from that image (`PortValid`: consistent memory, access `j` at time
-`j + 1`, from the image's cells on keys the port holds). Twist discharges it by
-`Dsig.Piop.MemTwist.valid_of_reads`; the offline check by `Dsig.Compiler.SlabMemory.MemLayout.holds_of_sat`
-with the positions as time words. -/
-def MemRel (R : Rels) (e : Elf) : Prop :=
-  ∀ i o, R "rvmem" (memParams e) i o → PortValid e (triples i)
-
 /-- A receiver's word for a value: an output word's place in the plan's key. -/
 def avalWord (ss : List Slot) : AVal → Option Nat
   | .out k q => some (outWord ss k q)
@@ -383,14 +364,15 @@ theorem tier_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} 
 /-- **What a receiver of a whole RISC-V proof planned by segments establishes.** `tier_received`
 at `segTier`: the proof's key is `rvKey` of the instances the segment tier expands (the plan's key,
 with the `rvmem` call on the port's accesses when there are any); with the node enforcing the lifted
-programs' relations (`hR`) and the port's contract (`hM`), a receiver that checks the rest of the
+programs' relations (`hR`) and accepting a memory call only on the coprocessor's acceptance (`hM`), a receiver that checks the rest of the
 proof against it and checks `AState.exits` on the final abstract state establishes that the run
 from the ELF's initial state halts with exit code `0` and writes exactly `pub`, or `Bad` occurred.
-Who discharges the hypotheses: as for `tier_received`; `hR` is the node's `ArxCo` prover, `hM` its
-memory argument for the call `rvmem` (Twist's sum-checks through `valid_of_reads`, or the offline
-check through `MemLayout.holds_of_sat`). -/
+Who discharges the hypotheses: as for `tier_received`; `hR` is the node's `ArxCo` prover; `hn` is
+`nodes_bin320` or `nodes_bin192`; `hM` is the soundness of the node's rule for the call `rvmem`
+(`MemAccepted`: more challenges accepted with true output claims than the coprocessor's error share),
+from which `memRel_of_accepted` proves the port's contract. -/
 theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)} {R : Rels}
-    (hR : ArxRel R) (hM : MemRel R e)
+    (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
     {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
     (sound : ∀ k io π, check io π (wiring k (point io π)) → Bad ∨ k.proves R io)
@@ -403,7 +385,7 @@ theorem whole_received {e : Elf} (he : e.imageOk = true) {pub : List (BitVec 8)}
     (hx : (segTier he pub hR).expand (AState.init e) 0 plan = some (Af, insts))
     (hex : Af.exits e pub = true) :
     Bad ∨ ∃ N, (run N (e.initState [])).2.status = .halted 0 ∧ (run N (e.initState [])).2.output = pub :=
-  tier_received he hM (segTier he pub hR) sound hw hval hcheck hx hex
+  tier_received he (memRel_of_accepted hn hM) (segTier he pub hR) sound hw hval hcheck hx hex
 
 #assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of progRel_of_arx segTier accWords_eval rvKey_planKey rvKey_pub portValid_nil
   rvKey_sat tier_received whole_received

@@ -240,7 +240,9 @@ open V in
 /-- **Accepted shared Twist proofs read the memory.** If the accepting challenge tuples on which
 every claim holds exceed `sharedErrorNumerator · |S|^(n - 1)`, then, on `0/1` lanes with independent
 lane weights and the initial words `phi (m0 k)`, every access of the port trace reads its key's
-state after the accesses before it (`MemTwist.Reads`), at a key below `2^κ`. -/
+state after the accesses before it (`MemTwist.Reads`), at a key below `2^κ`; and the tables are
+`Good`: every digit's vector is one-hot, and the consumer's address bits (with `links`) are the bits
+of the keys' base. -/
 theorem twist_shared_reads {R : Type} [LawfulField R] [DecidableEq R] (I : SInst R) (h2 : Char2 R)
     (S : List R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
     (hnd : NodesDistinct node (I.redDeg + 1)) (hd : 0 < I.d) (hw : ∀ i, i < I.d → 0 < I.wd i)
@@ -249,9 +251,9 @@ theorem twist_shared_reads {R : Type} [LawfulField R] [DecidableEq R] (I : SInst
     (hRv : I.RvBits) (hinc : I.IncBits) (hinj : ∀ b : BitVec 64, phi I.lw b = zero → b = 0#64)
     (hcount : sharedErrorNumerator I.κ I.τ I.ν I.d I.rv I.L * S.length ^ I.a7
       < ((tuples S I.a7).filter (fun t => decide (Accepts I P node t ∧ ClaimsHold I P t))).length * S.length) :
-    Reads m0 [] I.ops ∧ ∀ o ∈ I.ops, o.key < 2 ^ I.κ := by
+    Reads m0 [] I.ops ∧ (∀ o ∈ I.ops, o.key < 2 ^ I.κ) ∧ I.Good := by
   by_cases hG : I.Good
-  · refine ⟨I.good_reads h2 hlw m0 hinit hRv hinc hinj hG, fun o ho => ?_⟩
+  · refine ⟨I.good_reads h2 hlw m0 hinit hRv hinc hinj hG, fun o ho => ?_, hG⟩
     obtain ⟨_, _, hfit, _⟩ := hG
     obtain ⟨e, he, rfl⟩ := List.mem_map.mp ho
     have hnpos : 0 < I.n := Nat.two_pow_pos _
@@ -277,7 +279,7 @@ theorem twist_shared_valid {R : Type} [LawfulField R] [DecidableEq R] (I : SInst
     MemCheck.Valid (MemTwist.entries (List.range (2 ^ I.κ)) m0) (MemTwist.accs t0 I.ops)
       (MemTwist.entries (List.range (2 ^ I.κ)) (MemTwist.val m0 I.ops)) :=
   have h := twist_shared_reads I h2 S hS node h0 h1 hnd hd hw hn hrv hb P hlw m0 hinit hRv hinc hinj hcount
-  MemTwist.valid_of_reads m0 I.ops _ t0 h.1 fun o ho => List.mem_range.mpr (h.2 o ho)
+  MemTwist.valid_of_reads m0 I.ops _ t0 h.1 fun o ho => List.mem_range.mpr (h.2.1 o ho)
 
 #assert_std_axioms SInst.good_reads twist_shared_reads twist_shared_valid
 

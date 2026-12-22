@@ -263,10 +263,11 @@ theorem Guest.key_halts {R : Rels} (hR : ArxRel R) (hM : ∀ e, MemRel R e) (hE 
 
 /-- **The RISC-V guest's recomputed key** (`SlabKey.Canon`): its code is the ELF, the public output
 and the plan; its statement is that the guest halts with code `0` having written that output. -/
-def rvCanon {R : Rels} (hR : ArxRel R) (hM : ∀ e, MemRel R e) (hE : ArxEmpty R) : Canon R Guest where
+def rvCanon {R : Rels} (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node)
+    (hM : ∀ e, MemAccepted F node R e) (hE : ArxEmpty R) : Canon R Guest where
   spec := fun g _ => g.Halts
   key := Guest.key
-  sound := fun g _ h _ hp => g.key_halts hR hM hE h hp
+  sound := fun g _ h _ hp => g.key_halts hR (fun e => memRel_of_accepted hn (hM e)) hE h hp
 
 /-- **What a proof checked against a guest's registered digest establishes.** The node derived the
 key once (`hreg`: `id` is the digest of `rvCanon`'s key of the guest); a proof accepted under `id`
@@ -275,8 +276,9 @@ the proof reads no ELF and no plan. Who discharges the hypotheses: `hreg` is `rv
 node's record of it; `proved` is the soundness of the slab-circuit verifier for the key it loaded,
 whose bytes have the digest `id`; `hR`, `hM`, `hE` are the provers the node runs under the names
 `arx` and `rvmem`. -/
-theorem registered_received {R : Rels} (hR : ArxRel R) (hM : ∀ e, MemRel R e) (hE : ArxEmpty R)
-    {Hk : Key → Digest50} {g : Guest} {id : Digest50} (hreg : Recomputed (rvCanon hR hM hE) Hk g id)
+theorem registered_received {R : Rels} (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E}
+    (hn : Nodes F node) (hM : ∀ e, MemAccepted F node R e) (hE : ArxEmpty R)
+    {Hk : Key → Digest50} {g : Guest} {id : Digest50} (hreg : Recomputed (rvCanon hR hn hM hE) Hk g id)
     {Bad : Prop} {io : List Word} (proved : Bad ∨ ∃ k, Hk k = id ∧ k.proves R io) :
     Bad ∨ Nonempty (Digest50.Collision Hk) ∨ g.Halts := by
   rcases proved with hb | ⟨k, hk, hp⟩

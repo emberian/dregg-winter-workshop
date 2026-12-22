@@ -10,7 +10,9 @@ import Dsig.Piop.TwistSharedAlg
 digit's stored indicators, digit `i`'s value `v ≥ 1` at `rowOff i + v - 1` (the indicator of `0`
 is implicit, `e_0 = 1 + Σ stored`, `full_vector`). The consumer's columns: the read lanes `Rv`
 (lane `u` of word `l` of cycle `j` at `u + 2^L (l + n j)`) and the base's address bits `RaBit b`.
-The initial memory `init` is public, `lw` the lane weights (`L = |lw|` lane variables).
+The initial memory `init` is public, `lw` the lane weights (`L = |lw|` lane variables). With
+`links := false` the consumer has no address bit columns: no link values, no `λ`, and it ties its
+addresses to the digits at `r_6` instead (`Dsig.Piop.TwistSharedKeys`).
 
 **Prover** (`SProver`): every message as a function of the challenges drawn before it, in the
 order of `prove_shared`.
@@ -48,6 +50,7 @@ structure SInst (R : Type) where
   Rw : Nat → R
   Rv : Nat → R
   RaBit : Nat → Nat → R
+  links : Bool := true
 
 /-- A prover strategy: each message as a function of the challenges drawn before it. -/
 structure SProver (R : Type) where
@@ -91,8 +94,10 @@ def wds : List Nat := (List.range I.d).filter (fun i => decide (1 < I.wd i))
 def nw : Nat := I.wds.length
 /-- Digit of the `p`-th one-hot digit. -/
 def wc (p : Nat) : Nat := I.wds.getD p 0
-/-- The bits of one-hot digits (`wide_bits`) as (digit, bit of the digit). -/
-def wbp : List (Nat × Nat) := I.wds.flatMap (fun i => (List.range (I.wd i)).map (fun t => (i, t)))
+/-- The linked bits (`wide_bits`): the bits of one-hot digits as (digit, bit of the digit), none
+without links. -/
+def wbp : List (Nat × Nat) :=
+  if I.links then I.wds.flatMap (fun i => (List.range (I.wd i)).map (fun t => (i, t))) else []
 def nb : Nat := I.wbp.length
 /-- Address bit of the `q`-th wide bit. -/
 def bitOf (q : Nat) : Nat := I.off (I.wbp.getD q (0, 0)).1 + (I.wbp.getD q (0, 0)).2

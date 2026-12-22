@@ -381,6 +381,8 @@ theorem wbp_bit (q : Nat) (hq : q < I.nb) : (I.wbp.getD q (0, 0)).2 < I.wd (I.wb
   have hm : I.wbp.getD q (0, 0) ∈ I.wbp := by rw [getD_lt _ _ _ hq]; exact List.getElem_mem hq
   generalize I.wbp.getD q (0, 0) = z at hm ⊢
   unfold wbp at hm
+  split at hm
+  case isFalse => exact absurd hm List.not_mem_nil
   obtain ⟨i, _, hmi⟩ := List.mem_flatMap.mp hm
   obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hmi
   exact List.mem_range.mp ht

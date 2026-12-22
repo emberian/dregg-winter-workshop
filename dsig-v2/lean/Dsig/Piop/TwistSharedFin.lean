@@ -140,6 +140,8 @@ theorem wbp_lt (q : Nat) (hq : q < I.nb) : (I.wbp.getD q (0, 0)).1 < I.d := by
   have hm : I.wbp.getD q (0, 0) ∈ I.wbp := by rw [getD_lt _ _ _ hq]; exact List.getElem_mem hq
   generalize I.wbp.getD q (0, 0) = z at hm ⊢
   unfold wbp at hm
+  split at hm
+  case isFalse => exact absurd hm List.not_mem_nil
   obtain ⟨i, hi, hmi⟩ := List.mem_flatMap.mp hm
   obtain ⟨t, _, ht⟩ := List.mem_map.mp hmi
   rw [← ht]

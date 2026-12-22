@@ -276,6 +276,39 @@ theorem mle_Rw (s r6 : List R) (hs : s.length = I.rv) :
   rw [hc, h1, ← mle_swap (fun e j => I.Rw (e + 2 ^ I.rv * j)) s r6, mle_eq_sum, hs]
   rfl
 
+/-- The sent row, zero past its used entries, minus the true row at `r_6`. -/
+def rowDiff (u : List R) (e : Nat) : R := sub (if e < I.rowUsed then rowM I P u e else zero) (I.trueRow (r6 I u) e)
+
+theorem rowDiff_app (p s : List R) (h : I.a4 ≤ p.length) : rowDiff I P (p ++ s) = rowDiff I P p := by
+  unfold rowDiff; rw [rowM_app I P p s h, r6_app I p s h]
+
+theorem rowDiff_ne (u : List R) (e : Nat) (he : e < I.rowUsed) (hne : rowM I P u e ≠ I.trueRow (r6 I u) e) :
+    rowDiff I P u e ≠ zero := by
+  intro h
+  apply hne
+  have := (LawfulIntegralDomain.sub_eq_zero_iff _ _).mp h
+  simp only [he, ↓reduceIte] at this
+  exact this
+
+/-- The row claim holds where the sent row's difference from the true one vanishes. -/
+theorem rowDiff_zero (hrv : I.rowUsed ≤ 2 ^ I.rv) (u : List R) (hl : (rowPt I u).length = I.rv) (hrow : RowOk I P u) :
+    mle (rowDiff I P u) (rowPt I u) = zero := by
+  unfold RowOk at hrow
+  rw [mle_Rw I _ _ hl] at hrow
+  rw [mle_eq_sum, hl]
+  simp only [rowDiff, LawfulCommRing.mul_sub]
+  rw [sumTo_sub', ← hrow]
+  have hext : sumTo (fun e => mul (eqTab (rowPt I u) e) (if e < I.rowUsed then rowM I P u e else zero)) (2 ^ I.rv)
+      = sumTo (fun e => mul (rowM I P u e) (eqTab (rowPt I u) e)) I.rowUsed := by
+    obtain ⟨k, hk⟩ : ∃ k, 2 ^ I.rv = I.rowUsed + k := ⟨2 ^ I.rv - I.rowUsed, by omega⟩
+    rw [hk, sumTo_split, sumTo_eq_zero k (fun i _ => by
+      simp only [show ¬ (I.rowUsed + i < I.rowUsed) by omega, ↓reduceIte, LawfulCommRing.mul_zero]), add_zero]
+    apply sumTo_congr
+    intro e he
+    simp only [he, ↓reduceIte]
+    exact mul_comm _ _
+  rw [hext, LawfulCommRing.sub_self]
+
 /-- **Stage 5**: the row point. -/
 theorem stage5 (S : List R) (hS : S.Nodup) (hrv : I.rowUsed ≤ 2 ^ I.rv) (p : List R) (hp : p ∈ tuples S I.a4)
     (hG : decide (G4 I P node p) = false) :
@@ -288,33 +321,14 @@ theorem stage5 (S : List R) (hS : S.Nodup) (hrv : I.rowUsed ≤ 2 ^ I.rv) (p : L
       Classical.byContradiction (fun hno => (of_decide_eq_false hG) ⟨c1, c2, hrv', hl, c3, fun e he =>
         Classical.byContradiction (fun hne => hno ⟨e, he, hne⟩)⟩)
     obtain ⟨e0, he0, hne0⟩ := hbad
-    let D : Nat → R := fun e => sub (if e < I.rowUsed then rowM I P p e else zero) (I.trueRow (r6 I p) e)
-    have hz := mle_zero_count S hS D I.rv ⟨e0, by omega, by
-      intro h
-      apply hne0
-      have := (LawfulIntegralDomain.sub_eq_zero_iff _ _).mp h
-      simp only [he0, ↓reduceIte] at this
-      exact this⟩
-    refine count_mono S _ _ _ _ (fun s hs hG5 => ?_) hz
+    refine count_mono S _ _ _ _ (fun s hs hG5 => ?_)
+      (mle_zero_count S hS (rowDiff I P p) I.rv ⟨e0, by omega, rowDiff_ne I P p e0 he0 hne0⟩)
     have hsl : s.length = I.rv := tuples_length S _ s hs
     obtain ⟨_, _, _, _, _, hrow⟩ := of_decide_eq_true hG5
     have hrp : rowPt I (p ++ s) = s := seg_right p s hpl hsl
-    unfold RowOk at hrow
-    rw [rowM_app I P p s (by soffs), hrp, r6_app I p s (by soffs), mle_Rw I s _ hsl] at hrow
-    apply decide_eq_true
-    rw [mle_eq_sum, hsl]
-    simp only [D, LawfulCommRing.mul_sub]
-    rw [sumTo_sub', ← hrow]
-    have hext : sumTo (fun e => mul (eqTab s e) (if e < I.rowUsed then rowM I P p e else zero)) (2 ^ I.rv)
-        = sumTo (fun e => mul (rowM I P p e) (eqTab s e)) I.rowUsed := by
-      obtain ⟨k, hk⟩ : ∃ k, 2 ^ I.rv = I.rowUsed + k := ⟨2 ^ I.rv - I.rowUsed, by omega⟩
-      rw [hk, sumTo_split, sumTo_eq_zero k (fun i _ => by
-        simp only [show ¬ (I.rowUsed + i < I.rowUsed) by omega, ↓reduceIte, LawfulCommRing.mul_zero]), add_zero]
-      apply sumTo_congr
-      intro e he
-      simp only [he, ↓reduceIte]
-      exact mul_comm _ _
-    rw [hext, LawfulCommRing.sub_self]
+    have := rowDiff_zero I P hrv (p ++ s) (by rw [hrp]; exact hsl) hrow
+    rw [hrp, rowDiff_app I P p s (by soffs)] at this
+    exact decide_eq_true this
   · have : (tuples S I.rv).filter (fun s => decide (G5 I P node (p ++ s))) = [] :=
       List.filter_eq_nil_iff.mpr (fun s _ h => by
         obtain ⟨a, b, c, d, e, _⟩ := of_decide_eq_true h

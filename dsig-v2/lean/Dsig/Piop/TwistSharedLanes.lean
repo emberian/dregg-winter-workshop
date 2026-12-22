@@ -169,7 +169,7 @@ theorem twist_shared_reads_field (I : SInst F.E) (hlw : I.lw = lwF F) (node : Na
     (hinit : ∀ k, I.init k = phi I.lw (m0 k)) (hRv : I.RvBits) (hinc : I.IncBits)
     (hcount : sharedErrorNumerator I.κ I.τ I.ν I.d I.rv I.L * F.elems.length ^ I.a7
       < ((tuples F.elems I.a7).filter (fun t => decide (Accepts I P node t ∧ ClaimsHold I P t))).length * F.elems.length) :
-    MemTwist.Reads m0 [] I.ops ∧ ∀ o ∈ I.ops, o.key < 2 ^ I.κ :=
+    MemTwist.Reads m0 [] I.ops ∧ (∀ o ∈ I.ops, o.key < 2 ^ I.κ) ∧ I.Good :=
   twist_shared_reads I F.char2 F.elems F.nodup_elems node h0 h1 hnd hd hw hn hrv hb P (by rw [hlw]; rfl) m0 hinit
     hRv hinc (fun b hb' => lanes_indep F b (by rw [← hlw]; exact hb')) hcount
 
