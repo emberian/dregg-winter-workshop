@@ -147,16 +147,20 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
 
 /// [`commit`] in hash mode `H`.
 pub fn commit_with<H: WhirHash>(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment<H>, ProverState<H>) {
+    commit_inner(params, evals.to_vec(), rng, true)
+}
+
+/// Like [`commit`], reusing the table allocation for monomial coefficients.
+pub fn commit_owned(params: &WhirParams, evals: Vec<Fp>, rng: &mut XofRng) -> (Commitment, ProverState) {
     commit_inner(params, evals, rng, true)
 }
 
 fn commit_inner<H: WhirHash>(
-    params: &WhirParams, evals: &[Fp], rng: &mut XofRng, stream: bool,
+    params: &WhirParams, mut coeffs: Vec<Fp>, rng: &mut XofRng, stream: bool,
 ) -> (Commitment<H>, ProverState<H>) {
     let s = &params.schedule;
-    assert_eq!(evals.len(), 1 << params.num_vars(), "evaluation table length");
+    assert_eq!(coeffs.len(), 1 << params.num_vars(), "evaluation table length");
     let r0 = s.rounds[0];
-    let mut coeffs = evals.to_vec();
     mobius(&mut coeffs);
     let fibers = r0.fibers();
     let blinding = params.zk().then(|| Blinding::sample(rng, s.blind_cells, s.mask_dim, fibers));
@@ -642,7 +646,7 @@ mod tests {
         let mut rng = XofRng::from_seed([21; 32]);
         let evals: Vec<_> = (0..1 << 10).map(|_| rng.fp()).collect();
         let generate = |stream| commit_inner::<crate::merkle::Keccak256>(
-            &p, &evals, &mut XofRng::from_seed([42; 32]), stream,
+            &p, evals.clone(), &mut XofRng::from_seed([42; 32]), stream,
         );
         let (root, stored) = generate(false);
         let (other, streamed) = generate(true);
@@ -662,7 +666,7 @@ mod tests {
             let params = WhirParams::new(10, zk).unwrap();
             let mut rng = XofRng::from_seed([4; 32]);
             let evals: Vec<Fp> = (0..1 << 10).map(|_| rng.fp()).collect();
-            let (_, mut st) = commit_inner::<TurboShake400>(&params, &evals, &mut rng, false);
+            let (_, mut st) = commit_inner::<TurboShake400>(&params, evals.clone(), &mut rng, false);
             let Initial::Stored { leaves, masks } = &mut st.initial else { unreachable!() };
             let r0 = params.schedule.rounds[0];
             let width = 1 << r0.fold_vars;

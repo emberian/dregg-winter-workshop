@@ -152,10 +152,38 @@ pub fn ntt_dif<T: NttValue>(values: &mut [T]) {
 }
 
 fn ntt_dif_with<T: NttValue>(values: &mut [T], parallel: bool) {
+    // The shared field cache ends at stage 28. Above it a single table
+    // would cost another 2 GiB or more. Generate those powers per slice.
+    dif_with_cache_limit(values, parallel, 28);
+}
+
+fn dif_with_cache_limit<T: NttValue>(values: &mut [T], parallel: bool, cache_limit: usize) {
     let n = values.len();
     assert!(n.is_power_of_two());
     let mut len = n;
     let mut log_len = n.trailing_zeros() as usize;
+    while log_len > cache_limit {
+        let step = Fp::two_adic_generator(log_len);
+        let stage = |off: usize, lo: &mut [T], hi: &mut [T]| {
+            let mut w = step.pow(off as u64);
+            for (a, b) in lo.iter_mut().zip(hi) {
+                let (x, y) = (*a, *b);
+                *a = x + y;
+                *b = (x - y) * w;
+                w *= step;
+            }
+        };
+        if parallel {
+            par::for_each_block_pair_mut(values, len, 1 << 13, stage);
+        } else {
+            for chunk in values.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(len / 2);
+                stage(0, lo, hi);
+            }
+        }
+        len /= 2;
+        log_len -= 1;
+    }
     while len >= 2 {
         let twiddles = dsig_field::fp::ntt_twiddles(log_len);
         if !parallel || n < (1 << 14) {
@@ -446,6 +474,19 @@ mod tests {
     use super::*;
     use dsig_field::poly::{eq_table, horner, mle_eval_base};
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn uncached_stages_match_cached_ntt() {
+        let mut rng = SplitMix64::new(17);
+        let input: Vec<_> = (0..1 << 16).map(|_| rng.fp()).collect();
+        let mut expected = input.clone();
+        ntt_dif(&mut expected);
+        for parallel in [true, false] {
+            let mut got = input.clone();
+            dif_with_cache_limit(&mut got, parallel, 12);
+            assert_eq!(got, expected);
+        }
+    }
 
     #[test]
     fn dictionary_and_folding_agree() {

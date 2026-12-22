@@ -18,6 +18,7 @@
 
 pub mod domain;
 pub mod evm;
+pub mod fp_zoda;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod merkle;
@@ -36,7 +37,7 @@ pub mod zk;
 pub use params::{SecurityTier, WhirParams};
 pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 pub use merkle::{Keccak256, TurboShake400, WhirHash};
-pub use prover::{ProverState, commit, commit_os, commit_with, open};
+pub use prover::{ProverState, commit, commit_os, commit_owned, commit_with, open};
 pub use schedule::{Config, Regime, Schedule, ScheduleError};
 pub use stack::{column_vars, stack_columns, stacked_point};
 pub use verifier::{
