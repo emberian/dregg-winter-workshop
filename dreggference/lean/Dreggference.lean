@@ -20,6 +20,8 @@ import Dreggference.Evm.Jsp2Statement
 import Dreggference.Evm.Jsp2Expand
 import Dreggference.Evm.RowSlots
 import Dreggference.Evm.RowShort
+import Dreggference.Evm.KeccakSlabConstraints
+import Dreggference.Evm.Erc8551Envelope
 
 /-!
 # Formal invariants for `dreggference`
@@ -75,6 +77,10 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   structured `Elab` metaprogramming with disjoint scratch allocation, and `evm_frame`/`evm_vcgen`
   contract security proofs for `KeccakReceiptVerifier`, `DreggFiVault` (EIP-1153 `TSTORE`),
   `DreggFiSpineBridge` (chained 4-fault court), and `PikkuFoldVerifier`.
+- `Dreggference.Evm.KeccakSlabConstraints`: the constraint functions of the EVM `KeccakSlabVerifier`, called from its own
+  function table, evaluate the word system that the key's bytes describe (`WordRowsSpec`), or revert.
+- `Dreggference.Evm.Erc8551Envelope`: a payment by the compiled ERC-8551 gate rests on an envelope that carries the pinned
+  key and the claim's public words, a class stored on such an envelope, or a bond whose window is over.
 - `Dreggference.ObliviousNaming`: 1-step zero-reveal coordinator-free oblivious naming and EpochPIR
   lookup (`obliviousNameCircuit` single-source `SlabDsl` `SLBC`, `zero_reveal_name_syntax_and_gap_uniqueness_sound`,
   `directory_zone_non_enumerable_pRHL`, `pir_query_zero_leak_pRHL`,
