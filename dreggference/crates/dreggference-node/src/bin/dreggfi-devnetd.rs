@@ -126,7 +126,6 @@ use dreggference_wire::protocol::{
 };
 use dreggference_wire::tab_voucher::keccak256_parts;
 use dsig_field::keccak::turboshake256;
-use dsig_field::rng::XofRng;
 use dsig_slab::micro_voleith::{MicroVoleithProfile, MicroVoleithProof, MicroVoleithProver};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
@@ -6029,6 +6028,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::rng::XofRng;
     use panzk_passkey_wasm::pool5::{Pool5SpendRequest, Pool5VaultInput};
     use dregg_onion::hornet::{AffineBackwardPacket, AffineSurbMode};
     use dreggference_sdk::dreggfi_router::{

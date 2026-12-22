@@ -5811,7 +5811,7 @@ mod tests {
         use dregg_authmesh::{
             link_message, AuthGrant, DelegationLink, MLDSA44_AUTH_CONTEXT,
         };
-        use dsig_mldsa::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+        use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
         struct Key {
             pk: [u8; MLDSA44_PK_LEN],
