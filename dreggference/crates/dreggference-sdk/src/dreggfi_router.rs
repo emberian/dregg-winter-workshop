@@ -42,10 +42,8 @@ use dregg_onion::hornet::{
     AFFINE_SURB_LEN_1MAC, AFFINE_SURB_LEN_2MAC, HOPS, SURB_E2E_TAG_LEN,
 };
 use dreggference_wire::coreceipt_flash::{
-    bus_port_commitment, coreceipt_fill_bus_words_80b, coreceipt_fill_key,
-    CoReceiptFlashError, FlashBeginCoReceiptFillArgs, FlashSettleCoReceiptFillArgs,
-    PartialFillCoReceipt, ShieldedCoReceiptTerms,
-    SCHEMA_CORECEIPT_FILL_V1, SCHEMA_PQTLSN_ORACLE_V1,
+    bus_port_commitment, coreceipt_fill_bus_words_80b, coreceipt_fill_key, CoReceiptFlashError,
+    PartialFillCoReceipt, ShieldedCoReceiptTerms, SCHEMA_CORECEIPT_FILL_V1, SCHEMA_PQTLSN_ORACLE_V1,
 };
 use dreggference_wire::interchain::{evm_pool_scope, layerless_spine_scope, pqtlsn_rail_scope, pqtlsn_server_name_hash};
 use dreggference_wire::pool5::{
@@ -86,7 +84,6 @@ use panzk_zkvm::dark_batch::{
 use solana_address::Address;
 use zeroize::Zeroizing;
 
-use crate::coreceipt_flash::build_atomic_flash_fill_instructions;
 use panzk_zktls::pqtlsn_https::NotarizedJsonCall;
 
 /// Canonical wire magic for a pool-scope-bound `DRGPOOL5` note-discovery payload inside a
@@ -857,7 +854,7 @@ impl ChainShieldedPool {
 /// External liquidity venue class used for residual unnetted solver fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExternalVenueKind {
-    /// Atomic Solana `DRGPOOL5` flash-fill into an on-chain AMM/CLOB pool.
+    /// A Solana AMM/CLOB pool.
     SolanaAmm,
     /// EVM multichain AMM pool settling into an EVM shielded vault.
     EvmAmm,
@@ -1683,8 +1680,6 @@ pub struct ExternalVenueExecution {
     pub settlement_digest: [u8; 32],
     /// Optional 48-byte `DRGLINK/BUS/v1` commitment (`pqtlsn` oracle / LayerlessSpine link).
     pub bus_commit48: Option<[u8; 48]>,
-    /// Serialized Solana v1 flash-fill transaction size (`<= 4,096 B`) when executed on Solana.
-    pub solana_v1_tx_bytes: Option<usize>,
     /// Explicit settlement evidence provenance (`ConfirmedOnChain` / `PqtlsnOtc` vs. `SimulatedForTesting`).
     pub evidence: VenueEvidence,
 }
@@ -1785,10 +1780,8 @@ fn cpmm_quote(
 
 /// **Test-only simulated** constant-product Solana AMM venue.
 ///
-/// Synthesizes and size-checks a `<= 4,096 B` Solana v1 atomic `DRGPOOL5` flash-fill transaction
-/// bundle (preserving exact `pool_root`, terms predicates/linked context, real PDA derivations,
-/// and per-asset decimals) against an in-memory reserve ledger without submitting or observing
-/// an on-chain transaction. Always returns [`VenueEvidence::SimulatedForTesting`], which is
+/// Quotes and fills against an in-memory reserve ledger, with no transaction built, submitted or
+/// observed. Always returns [`VenueEvidence::SimulatedForTesting`], which is
 /// rejected by [`InterchainDreggFiCoordinator`] unless explicitly run in `SimulationMode`.
 #[derive(Clone)]
 pub struct SimulatedSolanaAmmVenue {
@@ -1939,12 +1932,12 @@ impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
         buy_asset: &[u8; 32],
         sell_amount: u64,
         min_buy_out: u64,
-        now_slot: u64,
+        _now_slot: u64,
         pool_root: &[u8; 32],
-        terms: &ShieldedCoReceiptTerms,
-        nullifier: &[u8; 32],
-        buy_proceeds_cm: &[u8; 32],
-        remainder_cm: &[u8; 32],
+        _terms: &ShieldedCoReceiptTerms,
+        _nullifier: &[u8; 32],
+        _buy_proceeds_cm: &[u8; 32],
+        _remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
         let Some((a_to_b, r_in, r_out)) = self.pair_reserves(sell_asset, buy_asset) else {
             return Err(DreggFiRouterError::VenueRejected(
@@ -1977,85 +1970,10 @@ impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
             )
         };
 
-        // Synthesize and verify the Solana SIMD-0385 v1 atomic flash-fill bundle fits 4,096 B,
-        // preserving exact pool_root, predicate/linked-context digests, real PDAs, and decimals.
         let r_bus = draw_os_bytes::<32>()?;
         let bus_words = coreceipt_fill_bus_words_80b(sell_asset, buy_asset, sell_amount, min_buy_out);
         let c_bus = bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_words, &r_bus)
             .ok_or_else(|| DreggFiRouterError::VenueRejected("C_bus computation failed".into()))?;
-
-        let mut tx_terms = *terms;
-        tx_terms.sell_mint = *sell_asset;
-        tx_terms.buy_mint = *buy_asset;
-        let (sell_decimals, buy_decimals) = if a_to_b {
-            (self.asset_a_decimals, self.asset_b_decimals)
-        } else {
-            (self.asset_b_decimals, self.asset_a_decimals)
-        };
-        let begin_args = FlashBeginCoReceiptFillArgs {
-            pool_root: *pool_root,
-            nullifier: *nullifier,
-            terms: tx_terms,
-            rem_sell_before: sell_amount,
-            sold_amount: sell_amount,
-            buy_delivered: buy_out,
-            buy_proceeds_cm: *buy_proceeds_cm,
-            remainder_cm: *remainder_cm,
-            bus_port_commit: c_bus,
-            sell_decimals,
-            mmr_link: None,
-        };
-        let settle_args = FlashSettleCoReceiptFillArgs {
-            buy_delivered: buy_out,
-            buy_decimals,
-        };
-        let tok_prog = crate::token_2022_program_address();
-        let ata_prog = Address::new_from_array([
-            0x8c, 0x97, 0x25, 0x8f, 0x4e, 0x24, 0x89, 0xf1, 0xbb, 0x3d, 0x10, 0x29, 0x14, 0x8e,
-            0x0d, 0x83, 0x0b, 0x5a, 0x13, 0x99, 0xda, 0xff, 0x10, 0x84, 0x04, 0x8e, 0x7b, 0xd8,
-            0xdb, 0xe9, 0xf8, 0x59,
-        ]); // Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)
-        let (solver_sell_tok, _) = Address::find_program_address(
-            &[self.solver_pubkey.as_ref(), tok_prog.as_ref(), sell_asset],
-            &ata_prog,
-        );
-        let (solver_buy_tok, _) = Address::find_program_address(
-            &[self.solver_pubkey.as_ref(), tok_prog.as_ref(), buy_asset],
-            &ata_prog,
-        );
-        let stage_salt = tshake32(&[b"SOL_STAGE_SALT", nullifier, &now_slot.to_le_bytes()]);
-        let stage_pda = crate::pool_tab::zk_stage_pda(&self.verifier_program, &self.solver_pubkey, &stage_salt);
-        let sell_spl = (*sell_asset != dreggference_wire::protocol::NATIVE_SOL_MINT)
-            .then_some((&solver_sell_tok, &tok_prog));
-        let buy_spl = (*buy_asset != dreggference_wire::protocol::NATIVE_SOL_MINT)
-            .then_some((&solver_buy_tok, &tok_prog));
-        let ixs = build_atomic_flash_fill_instructions(
-            &self.program_id,
-            &self.solver_pubkey,
-            &self.verifier_program,
-            &stage_pda,
-            &self.pool_id,
-            &begin_args,
-            None,
-            sell_spl,
-            Vec::new(),
-            &settle_args,
-            buy_spl,
-        )
-        .ok_or_else(|| DreggFiRouterError::VenueRejected("failed to build Solana flash-fill ixs".into()))?;
-        let v1_msg = solana_message::v1::Message::try_compile_with_config(
-            &self.solver_pubkey,
-            &ixs,
-            solana_message::Hash::default(),
-            solana_message::v1::TransactionConfig::empty().with_compute_unit_limit(1_400_000),
-        )
-        .map_err(|e| DreggFiRouterError::VenueRejected(format!("Solana v1 tx compile: {e}")))?;
-        let serialized_tx_bytes = 64 + solana_message::VersionedMessage::V1(v1_msg).serialize().len();
-        if serialized_tx_bytes > solana_message::v1::MAX_TRANSACTION_SIZE {
-            return Err(DreggFiRouterError::VenueRejected(
-                "Solana flash-fill bundle exceeds 4,096 B v1 tx ceiling".into(),
-            ));
-        }
 
         self.reserve_a = next_a;
         self.reserve_b = next_b;
@@ -2070,7 +1988,6 @@ impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
             buy_delivered: buy_out,
             settlement_digest: c_bus,
             bus_commit48: None,
-            solana_v1_tx_bytes: Some(serialized_tx_bytes),
             evidence: VenueEvidence::SimulatedForTesting {
                 label: "simulated-solana-amm",
             },
@@ -2273,7 +2190,6 @@ impl ExternalLiquidityVenue for SimulatedEvmVaultVenue {
             buy_delivered: buy_out,
             settlement_digest: digest,
             bus_commit48: None,
-            solana_v1_tx_bytes: None,
             evidence: VenueEvidence::SimulatedForTesting {
                 label: "simulated-evm-vault",
             },
@@ -2577,7 +2493,6 @@ impl ExternalLiquidityVenue for PqtlsnOtcVenue {
             buy_delivered: q.buy_out,
             settlement_digest: execution_id,
             bus_commit48: Some(commit48),
-            solana_v1_tx_bytes: None,
             evidence: VenueEvidence::PqtlsnOtc {
                 execution_id,
                 statement_digest: stmt_digest,

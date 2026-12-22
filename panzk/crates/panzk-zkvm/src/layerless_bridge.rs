@@ -3,7 +3,7 @@
 //!
 //! Connects the off-chain 3 ms `LayerlessSpineHost` (`CoReceipt`, `BatchCoReceipt`,
 //! `DarkFbaSettlement`, and expressive `SemDsl` / `DRGLINK/BUS/v1` `commit48` membranes) to
-//! external settlement & liquidity anchors (`DRGPOOL5` flash fills and `ZkSpineVault`
+//! external settlement & liquidity anchors (`DRGPOOL5` fills and `ZkSpineVault`
 //! `prefix_spine_d4.slbc` outbox claims) without leaking `sk_spend` or linkable user identities.
 
 use std::collections::{BTreeMap, HashSet};
@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use dreggference_wire::coreceipt_flash::{
     bus_port_commitment, coreceipt_fill_binding, coreceipt_fill_bus_words_80b,
     coreceipt_fill_statements_root, CoReceiptBusLinkWitness, CoReceiptFillPublic,
-    CoReceiptFillWitness, CoReceiptFlashError, FlashBeginCoReceiptFillArgs,
-    FlashSettleCoReceiptFillArgs, PartialFillCoReceipt, ShieldedCoReceiptTerms,
+    CoReceiptFillWitness, CoReceiptFlashError,
+    PartialFillCoReceipt, ShieldedCoReceiptTerms,
     SpendPool5PrivateArgs, CORECEIPT_ACTION_FILL, SCHEMA_CORECEIPT_FILL_V1,
 };
 use dreggference_wire::pool5::{
@@ -127,7 +127,7 @@ impl From<HostError> for LayerlessBridgeError {
 // =================================================================================================
 
 /// Shared private `DRGLINK/BUS/v1` witness linking an off-chain `LayerlessSpineHost` `CoReceipt`
-/// (`48`-byte `commit48`) to an on-chain Solana `DRGPOOL5` / `PQMMRA02` flash fill (`32`-byte `C_bus`).
+/// (`48`-byte `commit48`) to an on-chain Solana `DRGPOOL5` fill (`32`-byte `C_bus`).
 ///
 /// Fields are private so commitments can never be caller-overwritten independently of the private
 /// `(schema_id, payload_words, bus_salt)` witness; secret material is zeroized on drop and redacted
@@ -750,7 +750,7 @@ impl ZkSpineOutboxSettlement {
 }
 
 /// Atomic cross-anchor liquidity settlement welding an off-chain `LayerlessSpineHost` `CoReceipt`
-/// turn to a Solana `DRGPOOL5` rolling flash-fill (`opcodes 99..=100`) and an optional
+/// turn to a proved `DRGPOOL5` fill and an optional
 /// `ZkSpineVault` prefix-spine outbox payout (`opcode 88`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrossAnchorFillSettlement<P = ()> {
@@ -761,8 +761,6 @@ pub struct CrossAnchorFillSettlement<P = ()> {
     pub pool5_step: PartialFillCoReceipt,
     pub pool5_fill_public: CoReceiptFillPublic,
     pub pool5_fill_trace: Vec<u64>,
-    pub flash_begin_args: FlashBeginCoReceiptFillArgs,
-    pub flash_settle_args: FlashSettleCoReceiptFillArgs,
     pub spine_outbox: Option<ZkSpineOutboxSettlement>,
 }
 
@@ -924,9 +922,8 @@ impl LayerlessBridgeSolver {
     }
 
     /// Weld an off-chain `LayerlessSpineHost` `CoReceipt` + `CounterpartyFill` (gated by an
-    /// expressive `SemDsl` / `DRGLINK/BUS/v1` `commit48` predicate) to a Solana `DRGPOOL5`
-    /// rolling flash-fill (`FLASH_BEGIN_CORECEIPT_FILL` + `FLASH_SETTLE_CORECEIPT_FILL`) and an
-    /// optional `ZkSpineVault` outbox payout.
+    /// expressive `SemDsl` / `DRGLINK/BUS/v1` `commit48` predicate) to a `DRGPOOL5`
+    /// fill statement and its trace, and an optional `ZkSpineVault` outbox payout.
     ///
     /// Failure-atomic: validates `bus_link` integrity, `DRGPOOL5` fill constraints, `ZkSpineVault`
     /// outbox proof, and `AssembledCoReceipt` assembly BEFORE committing to `bushel_host`.
@@ -951,8 +948,6 @@ impl LayerlessBridgeSolver {
         fill_secret: [u8; 32],
         sold_amount: u64,
         buy_delivered: u64,
-        sell_decimals: u8,
-        buy_decimals: u8,
         now_slot: u64,
         spine_outbox: Option<ZkSpineOutboxSettlement>,
     ) -> Result<CrossAnchorFillSettlement<A::Folded>, LayerlessBridgeError> {
@@ -987,7 +982,7 @@ impl LayerlessBridgeSolver {
             ),
         )?;
 
-        // 1. Evaluate & re-derive `DRGPOOL5` rolling flash-fill (`opcodes 99..=100`) and verify `bus_link`:
+        // 1. Evaluate & re-derive the `DRGPOOL5` fill and verify `bus_link`:
         let (path, pool_root) = pool_tree
             .opening(order_leaf_idx)
             .ok_or(Pool5Error::LeafIndexOutOfRange)?;
@@ -1121,23 +1116,6 @@ impl LayerlessBridgeSolver {
             ));
         }
 
-        let flash_begin_args = FlashBeginCoReceiptFillArgs {
-            pool_root,
-            nullifier: nf,
-            terms,
-            rem_sell_before: order_note.amount,
-            sold_amount,
-            buy_delivered,
-            buy_proceeds_cm,
-            remainder_cm,
-            bus_port_commit: c_bus32,
-            sell_decimals,
-            mmr_link: None,
-        };
-        let flash_settle_args = FlashSettleCoReceiptFillArgs {
-            buy_delivered,
-            buy_decimals,
-        };
         Ok(CrossAnchorFillSettlement {
             spine_turn,
             traded_asset,
@@ -1146,8 +1124,6 @@ impl LayerlessBridgeSolver {
             pool5_step,
             pool5_fill_public,
             pool5_fill_trace,
-            flash_begin_args,
-            flash_settle_args,
             spine_outbox,
         })
     }
@@ -1856,8 +1832,6 @@ mod tests {
                 maker_sec.fill_secret,
                 400,
                 815, // 15 units of price improvement delivered directly to maker's BuyProceedsNote!
-                6,
-                6,
                 30,
                 Some(outbox_settlement),
             )

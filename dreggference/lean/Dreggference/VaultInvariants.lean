@@ -538,7 +538,8 @@ theorem deployed_self_deal_nonpositive_roi (amount royalty reward txFee compute 
 /-! ## 7. Multi-Asset `DRGPOOL5` Vault Solvency & Atomic Rolling Partial-Fill Flash Settlement
 
 Models `crates/dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}` and
-`crates/dreggference-program/src/coreceipt_flash.rs`:
+`crates/dreggference-program/src/coreceipt_flash.rs` as they were at revision `30062aeaf`. The flash instructions
+(opcodes 99 and 100) and `FlashFillLock` were removed after it, so points 3 and 5 describe no current instruction:
 1. Exact packed wire lengths for `Pool5State` (`10,128 B ≤ 10,240 B`, with 8 32-byte digests
    including `payword_vk_digest`, `joinsplit_vk_digest` and `association_vk_digest`), `Pool5AssetVault` (`DRGPVLT5`, `104 B`),
    and blinded `FlashFillLock` (`DRGFLSH1`, `304 B`).

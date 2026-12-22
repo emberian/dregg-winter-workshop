@@ -166,7 +166,7 @@ impl Fixture<'_> {
 
         let e = escrow_at(svm, &escrow);
         assert_eq!((e.status, e.leaf_index, e.nullifier), (status::OPEN, escrow_index, nf));
-        // The escrow note's nullifier marker exists from funding on: opcodes 99, 100 and 101 admit
+        // The escrow note's nullifier marker exists from funding on: opcode 101 admits
         // a CoReceipt spend only while it is absent.
         assert!(svm.get_account(&pool5_nullifier_pda(&self.program, &self.pool_id, &nf).0).is_some());
         escrow

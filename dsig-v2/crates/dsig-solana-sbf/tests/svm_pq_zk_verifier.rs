@@ -912,6 +912,85 @@ fn litesvm_close_vk_and_mmr_refuse_strangers_and_reclaim_rent_for_the_owner() {
     assert_eq!(u64::from_le_bytes(fresh.data[MMR_LEAF_COUNT..MMR_ROOT].try_into().unwrap()), 0);
 }
 
+/// `APPEND_PUBLIC` evaluates a small predicate on a public trace and appends its input words to an
+/// accumulator pinned to that predicate and tier. An accumulator pinned to the key of a proof of the
+/// same predicate refuses it, so a public evaluation never stands for a verified proof.
+#[test]
+fn litesvm_public_policy_appends_only_what_its_pinned_predicate_accepts() {
+    use dsig_solana_sbf::public_policy;
+    // Words 0..4 equal `context`; words 4..8 equal one of two lots, which the sign of word 8 selects.
+    let (context, lots) = ([0x91u8; 32], [[0x71u8; 32], [0x72u8; 32]]);
+    let word = |x: &[u8; 32], i: usize| u64::from_le_bytes(x[8 * i..8 * i + 8].try_into().unwrap());
+    let mut b = LeanWprgBuilder::new(8);
+    let choice = b.alloc_word();
+    for i in 0..4 {
+        b.push_row(word(&context, i), vec![(i, LeanShiftOp::Id)], u64::MAX, vec![], 0, vec![]);
+        b.push_row(
+            word(&lots[0], i) ^ word(&lots[1], i), vec![],
+            0, vec![(choice, LeanShiftOp::Sar(63))],
+            word(&lots[0], i), vec![(4 + i, LeanShiftOp::Id)],
+        );
+    }
+    let (payload, proof_key) = encode_vk_payload(&b.encode(), &[], &[]);
+    let trace = |second: bool| {
+        let mut w = [0u64; 9];
+        for i in 0..4 {
+            w[i] = word(&context, i);
+            w[4 + i] = word(&lots[usize::from(second)], i);
+        }
+        w[8] = u64::from(second) << 63;
+        w
+    };
+    for tier in [TIER_EVERYDAY80, TIER_STANDARD128] {
+        let pin = public_policy::pin(&HostKeccak256, tier, &payload);
+        assert_ne!(pin, proof_key);
+        let append = |second: bool| {
+            let w = trace(second);
+            let words: Vec<(u16, u64)> = (0..8).map(|i| (i as u16, w[i])).collect();
+            let root = encode_batched_statements(&[&words]).1;
+            (public_policy::append_data(tier, &payload, &w, &pin, &root).unwrap(), root)
+        };
+        let mut h = SvmHarness::new();
+        let (mmr, init) = h.init_mmr([0x4D; 32], pin);
+        init.unwrap();
+        let accounts = |h: &SvmHarness, mmr| vec![h.signer(), rw(mmr)];
+        let fresh = h.svm.get_account(&mmr).unwrap();
+        let (good, _) = append(false);
+        let words_at = 4 + payload.len();
+        for (at, flip) in [(words_at, 1u8), (words_at + 32, 1), (good.len() - 1, 0x80)] {
+            let mut bad = good.clone();
+            bad[at] ^= flip;
+            let e = h.send_with_cu(accounts(&h, mmr), bad, Some(1_400_000)).0.unwrap_err();
+            assert!(
+                matches!(e.err, TransactionError::InstructionError(_, InstructionError::InvalidInstructionData)),
+                "byte {at}: {e:?}"
+            );
+        }
+        let mut other_tier = good.clone();
+        other_tier[1] = if tier == TIER_EVERYDAY80 { TIER_STANDARD128 } else { TIER_EVERYDAY80 };
+        custom(h.send_with_cu(accounts(&h, mmr), other_tier, Some(1_400_000)).0.unwrap_err(), ERR_VK_MISMATCH);
+        assert_eq!(h.svm.get_account(&mmr).unwrap(), fresh);
+
+        let (of_proofs, init) = h.init_mmr([0x4D; 32], proof_key);
+        init.unwrap();
+        custom(h.send_with_cu(accounts(&h, of_proofs), good, Some(1_400_000)).0.unwrap_err(), ERR_VK_MISMATCH);
+
+        let mut host = HostMmr::new();
+        let mut roots = Vec::new();
+        for second in [false, true] {
+            let (data, root) = append(second);
+            h.send_with_cu(accounts(&h, mmr), data, Some(1_400_000)).0.unwrap();
+            host.push(hash_stmt_leaf(&HostKeccak256, &pin, &root, 1, tier));
+            roots.push(root);
+        }
+        for (leaf, root) in roots.iter().enumerate() {
+            let siblings = host.inclusion_siblings_bytes(leaf as u64);
+            h.verify_mmr_inclusion(mmr, leaf as u64, pin, *root, 1, tier, &siblings).unwrap();
+            assert!(h.verify_mmr_inclusion(mmr, leaf as u64, pin, roots[1 - leaf], 1, tier, &siblings).is_err());
+        }
+    }
+}
+
 #[test]
 fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();

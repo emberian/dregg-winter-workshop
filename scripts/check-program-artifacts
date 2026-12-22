@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline participant controls on prebuilt artifacts. Use the test executables
-# for dreggference-sdk's row_stage and pool5_coreceipt_flash_litesvm targets.
+# for dreggference-sdk's row_stage and pool5_coreceipt_cancel_litesvm targets.
 # ROW_* point at directories holding the browser-exported proof and statement.
 # No build, browser startup, live bank or RPC. Keep Everyday80 as the demo.
 set -euo pipefail
@@ -12,13 +12,13 @@ require_file() {
         exit 2
     fi
 }
-for var in ROW_STAGE_TEST POOL5_FLASH_TEST DSIG_SOLANA_SBF_SO DREGG_PROGRAM_SO ROW_TRANSFER ROW_WITHDRAW ROW_STANDARD; do
+for var in ROW_STAGE_TEST POOL5_CANCEL_TEST DSIG_SOLANA_SBF_SO DREGG_PROGRAM_SO ROW_TRANSFER ROW_WITHDRAW ROW_STANDARD; do
     if [[ -z ${!var:-} ]]; then
         printf 'set %s to a prebuilt artifact path\n' "$var" >&2
         exit 2
     fi
 done
-for bin in "$ROW_STAGE_TEST" "$POOL5_FLASH_TEST"; do
+for bin in "$ROW_STAGE_TEST" "$POOL5_CANCEL_TEST"; do
     require_file "$bin"
     if [[ ! -x $bin ]]; then
         printf 'test binary is not executable %s\n' "$bin" >&2
@@ -42,4 +42,4 @@ run_control() {
 run_control "$ROW_STAGE_TEST" browser_rows
 run_control "$ROW_STAGE_TEST" altered_browser_rows
 run_control "$ROW_STAGE_TEST" sponsor_exit_turns
-run_control "$POOL5_FLASH_TEST" coreceipt_flash_standard128
+run_control "$POOL5_CANCEL_TEST" coreceipt_cancel_and_reclaim_standard128

@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Zero-alloc `#![no_std]` Solana SBF handlers for `DRGPOOL5` multi-asset variable-amount shielded
-//! notes, rolling partial-fill atomic flash-settled `CoReceipt`s, `DRGPAYW/v1` shielded PayWord
-//! channel settlement & post-expiry refund, and `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` bus-port
-//! linking, and gasless `Pool5JoinSplit` relayer payout (opcodes `96..=103`, `0 B` heap).
+//! notes, cancel and reclaim of `CoReceipt` orders, `DRGPAYW/v1` shielded PayWord
+//! channel settlement & post-expiry refund, and gasless `Pool5JoinSplit` relayer payout (opcodes `96..=103`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     check_zk_receipt_batch, PoolNullifierRecord, SEED_POOL_NULLIFIER,
     ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
 };
 use dreggference_wire::coreceipt_flash::{
-    accounts as acc, coreceipt_cancel_statements_root, coreceipt_fill_statements_root, ix as cf_ix,
-    CancelOrReclaimCoReceiptHead, CoReceiptFlashError, DepositPool5NoteArgs,
-    FlashBeginCoReceiptFillHead, FlashFillLock, FlashSettleCoReceiptFillArgs, InitPool5Args,
-    LinkedMmrLinkArgs, SettleOrRefundPool5PayWordArgs, ShieldedCoReceiptTerms,
-    SpendPool5PrivateArgs, CANCEL_MODE_OWNER_CANCEL, CANCEL_MODE_POST_EXPIRY_RECLAIM,
-    MAX_MMR_SIBLINGS, SCHEMA_CORECEIPT_FILL_V1, SEED_CORECEIPT_FLASH, ZK_MMR_BYTES, ZK_MMR_MAGIC,
-    ZK_MMR_PINNED_VK_OFF,
+    accounts as acc, coreceipt_cancel_statements_root, CancelOrReclaimCoReceiptHead,
+    CoReceiptFlashError, DepositPool5NoteArgs, InitPool5Args, SettleOrRefundPool5PayWordArgs,
+    ShieldedCoReceiptTerms, SpendPool5PrivateArgs, CANCEL_MODE_OWNER_CANCEL,
+    CANCEL_MODE_POST_EXPIRY_RECLAIM,
 };
 use dreggference_wire::pool5::refresh::{split_spend_body, split_rfq_body};
 use dreggference_wire::pool5::{
@@ -29,16 +25,13 @@ use dreggference_wire::pool5_joinsplit::{
 use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
 use dreggference_d12::{Facts, Kind};
 use pinocchio::{
-    cpi::{Seed, Signer},
-    error::ProgramError,
-    instruction::{InstructionAccount, InstructionView},
-    sysvars::{clock::Clock, instructions::Instructions, rent::Rent, Sysvar},
-    AccountView, Address, ProgramResult,
+    cpi::{Seed, Signer}, error::ProgramError, instruction::{InstructionAccount, InstructionView},
+    sysvars::{clock::Clock, rent::Rent, Sysvar}, AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
 
 use crate::cpi::{
-    close_pda_account, create_pda_account, err, is_valid_token_program, token_account_amount,
+    create_pda_account, err, is_valid_token_program, token_account_amount,
     token_initialize_account3, token_transfer_checked, transfer_pda_lamports, verify_pda,
     writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
@@ -197,37 +190,6 @@ fn consume_batch(
 }
 
 #[inline(never)]
-fn compute_fill_stmts_root(
-    program_id: &[u8; 32],
-    meta: &Pool5Meta,
-    ev: &EvaluatedFlashTerms,
-    head: &FlashBeginCoReceiptFillHead<'_>,
-    bus_schema: u64,
-    solver: &[u8; 32],
-) -> [u8; 32] {
-    coreceipt_fill_statements_root(
-        program_id,
-        &meta.pool_id,
-        &meta.pool_scope,
-        head.pool_root,
-        head.nullifier,
-        &ev.app_tag,
-        &ev.sell_mint,
-        head.rem_sell_before,
-        head.sold_amount,
-        head.remainder_cm,
-        bus_schema,
-        &ev.buy_mint,
-        ev.min_buy_required,
-        head.buy_delivered,
-        &ev.receive_precommit,
-        head.buy_proceeds_cm,
-        head.bus_port_commit,
-        solver,
-    )
-}
-
-#[inline(never)]
 fn compute_cancel_stmts_root(
     program_id: &[u8; 32],
     meta: &Pool5Meta,
@@ -253,108 +215,6 @@ fn compute_cancel_stmts_root(
         recipient_tok,
         head.decimals,
     )
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn verify_mmr_link_raw_cpi(
-    verifier: &AccountView,
-    mmr_acc: &AccountView,
-    verifier_program: &[u8; 32],
-    min_security_tier: u8,
-    mmr_raw: &[u8],
-    required_pin: Option<(&[u8; 32], &[u8; 32])>,
-    bus_port_commit: &[u8; 32],
-) -> ProgramResult {
-    if *bus_port_commit == [0u8; 32] {
-        return Err(cerr(CoReceiptFlashError::InvalidMmrLink));
-    }
-    let mut ix_buf = [0u8; 1 + 76 + MAX_MMR_SIBLINGS * 32];
-    let (vk_digest, linked_context_digest, security_tier, len) =
-        LinkedMmrLinkArgs::encode_mmr_verify_ix_from_raw(mmr_raw, bus_port_commit, &mut ix_buf)
-            .ok_or(cerr(CoReceiptFlashError::InvalidMmrLink))?;
-    if security_tier < min_security_tier {
-        return Err(err(DreggError::ZkTierDowngrade));
-    }
-    if let Some((req_vk, req_ctx)) = required_pin {
-        if &vk_digest != req_vk || &linked_context_digest != req_ctx {
-            return Err(cerr(CoReceiptFlashError::LinkedVkMismatch));
-        }
-    }
-    if verifier.address().as_array() != verifier_program
-        || !mmr_acc.owned_by(verifier.address())
-        || mmr_acc.data_len() != ZK_MMR_BYTES
-    {
-        return Err(cerr(CoReceiptFlashError::InvalidMmrLink));
-    }
-    {
-        let m = mmr_acc.try_borrow()?;
-        if &m[0..8] != ZK_MMR_MAGIC
-            || &m[ZK_MMR_PINNED_VK_OFF..ZK_MMR_PINNED_VK_OFF + 32] != &vk_digest
-        {
-            return Err(cerr(CoReceiptFlashError::LinkedVkMismatch));
-        }
-    }
-    let metas = [InstructionAccount::readonly(mmr_acc.address())];
-    pinocchio::cpi::invoke(
-        &InstructionView {
-            program_id: verifier.address(),
-            accounts: &metas,
-            data: &ix_buf[..len],
-        },
-        &[mmr_acc],
-    )
-    .map_err(|_| cerr(CoReceiptFlashError::InvalidMmrLink))
-}
-
-struct EvaluatedFlashTerms {
-    sell_mint: [u8; 32],
-    buy_mint: [u8; 32],
-    receive_precommit: [u8; 32],
-    predicate_vk_digest: [u8; 32],
-    linked_context_digest: [u8; 32],
-    app_tag: [u8; 32],
-    min_buy_required: u64,
-    rem_after: u64,
-    requires_mmr: bool,
-}
-
-#[inline(never)]
-fn evaluate_flash_terms(
-    terms_bytes: &[u8],
-    rem_sell_before: u64,
-    sold_amount: u64,
-    now_slot: u64,
-) -> Result<EvaluatedFlashTerms, ProgramError> {
-    let terms = ShieldedCoReceiptTerms::decode(terms_bytes)
-        .ok_or(err(DreggError::InvalidInstruction))?;
-    terms.validate().map_err(cerr)?;
-    if now_slot > terms.expiry_slot {
-        return Err(cerr(CoReceiptFlashError::OrderExpired));
-    }
-    if rem_sell_before == 0
-        || rem_sell_before > terms.total_sell
-        || sold_amount == 0
-        || sold_amount > rem_sell_before
-    {
-        return Err(cerr(CoReceiptFlashError::InvalidFillAmount));
-    }
-    if sold_amount < rem_sell_before && sold_amount < terms.min_lot {
-        return Err(cerr(CoReceiptFlashError::BelowMinLot));
-    }
-    let min_buy_required = terms.min_buy_for_fill(sold_amount, now_slot).map_err(cerr)?;
-    let rem_after = rem_sell_before - sold_amount;
-    Ok(EvaluatedFlashTerms {
-        sell_mint: terms.sell_mint,
-        buy_mint: terms.buy_mint,
-        receive_precommit: terms.receive_precommit,
-        predicate_vk_digest: terms.predicate_vk_digest,
-        linked_context_digest: terms.linked_context_digest,
-        app_tag: terms.app_tag(),
-        min_buy_required,
-        rem_after,
-        requires_mmr: terms.requires_mmr_link(),
-    })
 }
 
 struct EvaluatedCancelTerms {
@@ -399,53 +259,6 @@ fn evaluate_cancel_terms(
         expiry_slot: terms.expiry_slot,
         app_tag: terms.app_tag(),
     })
-}
-
-#[inline(never)]
-fn create_flash_lock_pda(
-    program_id: &Address,
-    solver: &AccountView,
-    lock_acc: &mut AccountView,
-    pool_id: &[u8; 32],
-    ev: &EvaluatedFlashTerms,
-    head: &FlashBeginCoReceiptFillHead<'_>,
-) -> ProgramResult {
-    let solver_key = *solver.address().as_array();
-    let lock_bump = verify_pda(
-        lock_acc.address(),
-        &[SEED_CORECEIPT_FLASH, pool_id, head.nullifier],
-        program_id,
-    )?;
-    let lb_s = [lock_bump];
-    create_pda_account(
-        solver,
-        lock_acc,
-        FlashFillLock::LEN,
-        program_id,
-        &[
-            Seed::from(SEED_CORECEIPT_FLASH),
-            Seed::from(&pool_id[..]),
-            Seed::from(&head.nullifier[..]),
-            Seed::from(&lb_s),
-        ],
-    )?;
-    let lock = FlashFillLock {
-        pool_id: *pool_id,
-        nullifier: *head.nullifier,
-        solver: solver_key,
-        sell_mint: ev.sell_mint,
-        buy_mint: ev.buy_mint,
-        sold_amount: head.sold_amount,
-        rem_after: ev.rem_after,
-        min_buy_required: ev.min_buy_required,
-        buy_delivered: head.buy_delivered,
-        buy_proceeds_cm: *head.buy_proceeds_cm,
-        remainder_cm: *head.remainder_cm,
-        bus_port_commit: *head.bus_port_commit,
-        bump: lock_bump,
-    };
-    lock.pack(&mut writable_data(lock_acc)?)
-        .ok_or(err(DreggError::InvalidAccountData))
 }
 
 #[inline(never)]
@@ -744,49 +557,6 @@ fn debit_asset_vault(
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
-/// Enforce that `FLASH_BEGIN_CORECEIPT_FILL` executes top-level and is paired with a later
-/// top-level `FLASH_SETTLE_CORECEIPT_FILL` instruction in the SAME transaction targeting the exact
-/// same `(solver, pool5, flash_lock)` accounts.
-#[inline(never)]
-fn verify_atomic_settle_present(
-    program_id: &Address,
-    instructions_sysvar: &AccountView,
-    solver: &Address,
-    pool5: &Address,
-    flash_lock: &Address,
-) -> ProgramResult {
-    let instructions = Instructions::try_from(instructions_sysvar)?;
-    let cur_idx = instructions.load_current_index();
-    let cur_ix = instructions.load_instruction_at(usize::from(cur_idx))?;
-    if cur_ix.get_program_id() != program_id {
-        return Err(err(DreggError::Unauthorized));
-    }
-    let total = instructions.num_instructions();
-    let mut i = usize::from(cur_idx) + 1;
-    while i < total {
-        let next = instructions.load_instruction_at(i)?;
-        if next.get_program_id() == program_id
-            && next.get_instruction_data().first() == Some(&cf_ix::FLASH_SETTLE_CORECEIPT_FILL)
-            && next.num_account_metas() >= acc::FLASH_SETTLE_SOL_LEN
-        {
-            let m_solver = next.get_instruction_account_at(acc::FLASH_SETTLE_SOLVER)?;
-            let m_pool = next.get_instruction_account_at(acc::FLASH_SETTLE_POOL5)?;
-            let m_lock = next.get_instruction_account_at(acc::FLASH_SETTLE_LOCK)?;
-            if m_solver.is_signer()
-                && &m_solver.key == solver
-                && m_pool.is_writable()
-                && &m_pool.key == pool5
-                && m_lock.is_writable()
-                && &m_lock.key == flash_lock
-            {
-                return Ok(());
-            }
-        }
-        i += 1;
-    }
-    Err(cerr(CoReceiptFlashError::MissingAtomicSettleInstruction))
-}
-
 // -------------------------------------------------------------------------------------------------
 // Instruction Handlers (`96..=101`)
 // -------------------------------------------------------------------------------------------------
@@ -1018,262 +788,10 @@ fn apply_spend(
     Ok(())
 }
 
-/// `FLASH_BEGIN_CORECEIPT_FILL` (opcode `99`): atomic rolling partial-fill step 1 + `PQMMRA02`
-/// `DRGLINK/BUS/v1` multi-ZKP linking.
-#[inline(never)]
-pub(crate) fn flash_begin_coreceipt_fill(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    body: &[u8],
-) -> ProgramResult {
-    let head =
-        FlashBeginCoReceiptFillHead::parse(body).ok_or(err(DreggError::InvalidInstruction))?;
-    let now_slot = Clock::get()?.slot;
-    let ev = evaluate_flash_terms(
-        head.terms_bytes,
-        head.rem_sell_before,
-        head.sold_amount,
-        now_slot,
-    )?;
-    if head.buy_delivered < ev.min_buy_required {
-        return Err(cerr(CoReceiptFlashError::ShortfallBuyDelivered));
-    }
-    if *head.buy_proceeds_cm == [0u8; 32] {
-        return Err(cerr(CoReceiptFlashError::ProceedsCommitmentMismatch));
-    }
-    if (ev.rem_after == 0) != (*head.remainder_cm == [0u8; 32]) {
-        return Err(cerr(CoReceiptFlashError::RemainderCommitmentMismatch));
-    }
-
-    let has_mmr = head.mmr_raw.is_some();
-    if ev.requires_mmr && !has_mmr {
-        return Err(cerr(CoReceiptFlashError::MissingLinkedMmrFact));
-    }
-    let sell_is_spl = ev.sell_mint != NATIVE_SOL_MINT;
-    let mmr_extra = usize::from(has_mmr);
-    let spl_extra = if sell_is_spl { 4 } else { 0 };
-    if accounts.len() != acc::FLASH_BEGIN_BASE_LEN + mmr_extra + spl_extra {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
-    if !accounts[acc::FLASH_BEGIN_SOLVER].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-
-    let meta = load_pool5_meta(
-        &accounts[acc::FLASH_BEGIN_POOL5],
-        program_id,
-        Some(head.pool_root),
-    )?;
-
-    // Enforce atomic pairing with a later `FLASH_SETTLE_CORECEIPT_FILL` in this SAME transaction.
-    verify_atomic_settle_present(
-        program_id,
-        &accounts[acc::FLASH_BEGIN_IX_SYSVAR],
-        accounts[acc::FLASH_BEGIN_SOLVER].address(),
-        accounts[acc::FLASH_BEGIN_POOL5].address(),
-        accounts[acc::FLASH_BEGIN_LOCK].address(),
-    )?;
-
-    // Verify `PQVERF02` fill proof receipt (`OP_FINALIZE_EPHEMERAL_CLOSE`, 0 net rent),
-    // enforcing `meta.min_security_tier` (`Standard128` rejects `Everyday80` downgrade!).
-    let bus_schema = if *head.bus_port_commit != [0u8; 32] {
-        SCHEMA_CORECEIPT_FILL_V1
-    } else {
-        0
-    };
-    let fill_stmts_root = compute_fill_stmts_root(
-        program_id.as_array(),
-        &meta,
-        &ev,
-        &head,
-        bus_schema,
-        // The signer checked above: a proof staged for another solver does not verify here.
-        accounts[acc::FLASH_BEGIN_SOLVER].address().as_array(),
-    );
-    consume_pool5_receipt(
-        &accounts[acc::FLASH_BEGIN_SOLVER],
-        &accounts[acc::FLASH_BEGIN_ZK_STAGE],
-        &accounts[acc::FLASH_BEGIN_ZK_VERIFIER],
-        &meta.verifier_program,
-        &meta.coreceipt_fill_vk_digest,
-        &fill_stmts_root,
-        meta.min_security_tier,
-    )?;
-
-    // Verify linked `.zolean` theorem / `pqtlsn` oracle fact in `PQMMRA02` bound to `bus_port_commit`!
-    if let Some(mmr_raw) = head.mmr_raw {
-        let pin = if ev.requires_mmr {
-            Some((&ev.predicate_vk_digest, &ev.linked_context_digest))
-        } else {
-            None
-        };
-        verify_mmr_link_raw_cpi(
-            &accounts[acc::FLASH_BEGIN_ZK_VERIFIER],
-            &accounts[acc::FLASH_BEGIN_BASE_LEN],
-            &meta.verifier_program,
-            meta.min_security_tier,
-            mmr_raw,
-            pin,
-            head.bus_port_commit,
-        )?;
-    }
-
-    // Spend input `ShieldedCoReceipt` note nullifier (`DRGPNUL1`).
-    {
-        let (left, right) = accounts.split_at_mut(acc::FLASH_BEGIN_NULLIFIER);
-        create_pool5_nullifier(
-            program_id,
-            &left[acc::FLASH_BEGIN_SOLVER],
-            &mut right[0],
-            &meta.pool_id,
-            head.nullifier,
-            now_slot,
-        )?;
-    }
-
-    // Create ephemeral `FlashFillLock` PDA (`DRGFLSH1`, 304 B, blinded proceeds, closed in `FLASH_SETTLE`).
-    {
-        let (left, right) = accounts.split_at_mut(acc::FLASH_BEGIN_LOCK);
-        create_flash_lock_pda(
-            program_id,
-            &left[acc::FLASH_BEGIN_SOLVER],
-            &mut right[0],
-            &meta.pool_id,
-            &ev,
-            &head,
-        )?;
-    }
-
-    // Flash-transfer `sold_amount` of `sell_mint` to the solver.
-    let spl_start = acc::FLASH_BEGIN_BASE_LEN + mmr_extra;
-    let (solver_s, rest) = accounts.split_at_mut(acc::FLASH_BEGIN_SELL_VAULT);
-    let (vault_s, after_vault) = rest.split_at_mut(1);
-    let spl_refs = if sell_is_spl {
-        let base = spl_start - (acc::FLASH_BEGIN_SELL_VAULT + 1);
-        Some((
-            &after_vault[base],
-            &after_vault[base + 1],
-            &after_vault[base + 2],
-            &after_vault[base + 3],
-        ))
-    } else {
-        None
-    };
-    debit_asset_vault(
-        program_id,
-        &mut vault_s[0],
-        &mut solver_s[acc::FLASH_BEGIN_SOLVER],
-        spl_refs,
-        &meta.pool_id,
-        &ev.sell_mint,
-        head.sold_amount,
-        head.sell_decimals,
-    )
-}
-
-/// `FLASH_SETTLE_CORECEIPT_FILL` (opcode `100`): atomic rolling partial-fill step 2.
-///
-/// Enforces `buy_delivered >= lock.min_buy_required` (reverting the entire transaction on any
-/// shortfall!), credits `buy_vault`, inserts `BuyProceedsNote` (+ `RemainderCoReceiptNote` when
-/// `rem_after > 0`) into `DRGPOOL5`, and closes `FlashFillLock` back to `solver` (`0` rent!).
-#[inline(never)]
-pub(crate) fn flash_settle_coreceipt_fill(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    body: &[u8],
-) -> ProgramResult {
-    let (accounts, ledger) = pool5_ledger::split_ledger(accounts)?;
-    let spl = if accounts.len() == acc::FLASH_SETTLE_SOL_LEN {
-        false
-    } else if accounts.len() == acc::FLASH_SETTLE_SPL_LEN {
-        true
-    } else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    let args =
-        FlashSettleCoReceiptFillArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if !accounts[acc::FLASH_SETTLE_SOLVER].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-
-    require_program_owned(&accounts[acc::FLASH_SETTLE_LOCK], program_id)?;
-    let lock = FlashFillLock::unpack(&accounts[acc::FLASH_SETTLE_LOCK].try_borrow()?)
-        .ok_or(cerr(CoReceiptFlashError::FlashLockMismatch))?;
-    check_bump(
-        &accounts[acc::FLASH_SETTLE_LOCK],
-        program_id,
-        &[SEED_CORECEIPT_FLASH, &lock.pool_id, &lock.nullifier],
-        lock.bump,
-    )?;
-    if accounts[acc::FLASH_SETTLE_SOLVER].address().as_array() != &lock.solver {
-        return Err(err(DreggError::Unauthorized));
-    }
-    let meta = load_pool5_meta(&accounts[acc::FLASH_SETTLE_POOL5], program_id, None)?;
-    if meta.pool_id != lock.pool_id {
-        return Err(cerr(CoReceiptFlashError::FlashLockMismatch));
-    }
-    // Enforce >= Phi_min(sold, now_slot) AND exact agreement with ZK-proven `lock.buy_delivered`!
-    if args.buy_delivered < lock.min_buy_required {
-        return Err(cerr(CoReceiptFlashError::ShortfallBuyDelivered));
-    }
-    if args.buy_delivered != lock.buy_delivered {
-        return Err(cerr(CoReceiptFlashError::ProceedsCommitmentMismatch));
-    }
-    pool5_ledger::admit_append(program_id, ledger, &accounts[acc::FLASH_SETTLE_POOL5], None, 0, Facts {
-        positive: args.buy_delivered != 0,
-        cms: lock.buy_proceeds_cm != [0; 32] && (lock.rem_after == 0 || lock.remainder_cm != [0; 32]),
-        n: 1 + u64::from(lock.rem_after > 0),
-        bal: pool5_ledger::liability(program_id, &accounts[acc::FLASH_SETTLE_BUY_VAULT], &lock.pool_id, &lock.buy_mint)?,
-        amount: args.buy_delivered.into(),
-        ..pool5_ledger::facts(Kind::Credit)
-    })?;
-
-    // Pull `buy_delivered` of `buy_mint` into `Pool5AssetVault(buy_mint)`.
-    {
-        let (head, tail) = accounts.split_at_mut(acc::FLASH_SETTLE_BUY_VAULT);
-        let solver = &head[acc::FLASH_SETTLE_SOLVER];
-        let (vault_s, rest) = tail.split_at_mut(1);
-        let spl_refs = if spl {
-            let base = acc::FLASH_SETTLE_BUY_MINT - (acc::FLASH_SETTLE_BUY_VAULT + 1);
-            Some((
-                &rest[base],
-                &rest[base + 1],
-                &rest[base + 2],
-                &rest[base + 3],
-            ))
-        } else {
-            None
-        };
-        credit_asset_vault(
-            program_id,
-            solver,
-            &mut vault_s[0],
-            spl_refs,
-            &lock.pool_id,
-            &lock.buy_mint,
-            args.buy_delivered,
-            args.buy_decimals,
-        )?;
-    }
-
-    // Insert blinded ZK-proven `BuyProceedsNote` commitment directly into `DRGPOOL5` (no cleartext
-    // `proceeds_salt` on-chain!).
-    insert_pool5_leaf(&mut accounts[acc::FLASH_SETTLE_POOL5], lock.buy_proceeds_cm)?;
-
-    // Rolling partial fill: atomically mint `RemainderCoReceiptNote` if `rem_after > 0`!
-    if lock.rem_after > 0 {
-        insert_pool5_leaf(&mut accounts[acc::FLASH_SETTLE_POOL5], lock.remainder_cm)?;
-    }
-
-    // Close ephemeral `FlashFillLock` back to `solver` (`0` permanent rent!).
-    let (solver_s, tail) = accounts.split_at_mut(acc::FLASH_SETTLE_LOCK);
-    close_pda_account(&mut tail[0], &mut solver_s[acc::FLASH_SETTLE_SOLVER])
-}
-
 /// `CANCEL_OR_RECLAIM_CORECEIPT` (opcode `101`): instant private owner cancel (`mode = 0`,
 /// `now_slot <= terms.expiry_slot`) or post-expiry owner reclaim (`mode = 1`,
 /// `now_slot > terms.expiry_slot`), verified under `meta.coreceipt_fill_vk_digest` against the
-/// **exact same** canonical `fill_key` nullifier as `FLASH_BEGIN_CORECEIPT_FILL`.
+/// **exact same** canonical `fill_key` nullifier as a fill of the order.
 #[inline(never)]
 pub(crate) fn cancel_or_reclaim_coreceipt(
     program_id: &Address,

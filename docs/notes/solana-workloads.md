@@ -66,10 +66,9 @@ public blocks against the caller's expectations before funding a stage.
 * [ML-DSA-44](solana-mldsa.md) has a public, reusable key expansion.
   Its prepared path pays for itself in CU on the second verification.
   It supplies one half of the dispute check. It does not prove a payment.
-* The [CoReceipt flash test](../../dreggference/crates/dreggference-sdk/tests/pool5_coreceipt_flash_litesvm.rs)
-  checks a maker-committed two-lot predicate and the exact public context.
-  It exercises a Token-2022 swap, partial fill and closeout, then
-  cancellation and post-expiry reclaim. A two-active-input, eight-slot
+* The [CoReceipt test](../../dreggference/crates/dreggference-sdk/tests/pool5_coreceipt_cancel_litesvm.rs)
+  funds shielded orders, then exercises cancellation and post-expiry
+  reclaim. The public-terms flash fill it also covered was removed. A two-active-input, eight-slot
   consolidation is a separate proof check. The withdrawal spends the
   recovered notes directly.
 * The [Spine test](../../dreggference/crates/dreggference-sdk/tests/svm_spine_vault.rs)
@@ -237,6 +236,6 @@ export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
 export DREGG_PROGRAM_SO="$PWD/dreggference/crates/dreggference-program/target/deploy/dreggference_program.so"
 export DISPUTE58_SO="$PWD/dreggference/crates/dreggference-col-dispute/target/deploy/dreggference_col_dispute.so"
-cargo test --locked -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm --test pool5_coreceipt_flash_litesvm --test svm_spine_vault --test row_packets -- --include-ignored --test-threads=1 --nocapture
+cargo test --locked -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm --test pool5_coreceipt_cancel_litesvm --test svm_spine_vault --test row_packets -- --include-ignored --test-threads=1 --nocapture
 (cd dsig-v2/crates/dsig-solana-sbf && cargo test --locked -j2 --test svm_pq_zk_verifier -- --include-ignored --test-threads=1 --nocapture)
 ```

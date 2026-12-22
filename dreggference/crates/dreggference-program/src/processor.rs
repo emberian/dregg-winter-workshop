@@ -106,8 +106,6 @@ pub fn process_instruction(
         cf_ix::INIT_POOL5 => Some(cf_accounts::INIT_SYSTEM),
         cf_ix::DEPOSIT_POOL5_NOTE => Some(cf_accounts::DEPOSIT_SYSTEM),
         cf_ix::SPEND_POOL5_PRIVATE => Some(cf_accounts::SPEND_SYSTEM),
-        cf_ix::FLASH_BEGIN_CORECEIPT_FILL => Some(cf_accounts::FLASH_BEGIN_SYSTEM),
-        cf_ix::FLASH_SETTLE_CORECEIPT_FILL => Some(cf_accounts::FLASH_SETTLE_SYSTEM),
         cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => Some(cf_accounts::CANCEL_SYSTEM),
         cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => Some(cf_accounts::PAYWORD_SYSTEM),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => Some(cf_accounts::JOINSPLIT_SYSTEM),
@@ -241,12 +239,6 @@ pub fn process_instruction(
         cf_ix::DEPOSIT_POOL5_NOTE => coreceipt_flash::deposit_pool5_note(program_id, accounts, body),
         cf_ix::SPEND_POOL5_PRIVATE => {
             coreceipt_flash::spend_pool5_private(program_id, accounts, body)
-        }
-        cf_ix::FLASH_BEGIN_CORECEIPT_FILL => {
-            coreceipt_flash::flash_begin_coreceipt_fill(program_id, accounts, body)
-        }
-        cf_ix::FLASH_SETTLE_CORECEIPT_FILL => {
-            coreceipt_flash::flash_settle_coreceipt_fill(program_id, accounts, body)
         }
         cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => {
             coreceipt_flash::cancel_or_reclaim_coreceipt(program_id, accounts, body)

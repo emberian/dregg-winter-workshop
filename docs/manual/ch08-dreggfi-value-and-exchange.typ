@@ -201,9 +201,9 @@ The sponsor can stage the two proofs independently. Opcode 115 checks the pair a
 
 Each issuer derives its order nullifier from the dummy slot. Revising the real funding leaves that order nullifier fixed. In a second run 208 deposits evicted the earlier root. Public prefix evidence restored the older proof's eligibility. After Alice's first revision traded with Bob's second, the other pairing failed even though both of its real inputs remained unused. Releasing a revised proof leaves earlier compatible revisions eligible until consumption or expiry. Staging alone reserves neither asset.
 
-=== Rolling orders and atomic flash fills
+=== Rolling orders
 
-A solver filling a `CoReceipt` can borrow the asset for sale from the pool and trade it for the asset owed. A 280-byte terms record binds the mints, quantity, floor schedule, expiry, minimum lot, receiving commitment, owner, optional predicate and context digests, and nonce. The application tag is their Keccak-256 digest under `DRGCOREC/v1`. For a declining floor over a positive interval $[t_0,t_1]$ with endpoints $a$ and $b$, the minimum delivery for selling $q$ of the original quantity $Q$ is
+A `CoReceipt` is a shielded order that can be filled in parts. A 280-byte terms record binds the mints, quantity, floor schedule, expiry, minimum lot, receiving commitment, owner, optional predicate and context digests, and nonce. The application tag is their Keccak-256 digest under `DRGCOREC/v1`. For a declining floor over a positive interval $[t_0,t_1]$ with endpoints $a$ and $b$, the minimum delivery for selling $q$ of the original quantity $Q$ is
 
 $ F(t) = a - floor(((a-b)(t-t_0))/(t_1-t_0)), quad m(q,t) = ceil((q F(t))/Q). $
 
@@ -212,38 +212,16 @@ The schedule uses the endpoint values outside that interval and the starting val
 #example-box("A partial fill at slot 1,060")[
   Maria offers 10,000 S for B. Her floor falls from 5,000 to 4,000 B between slots 1,000 and 1,100. The minimum lot is 1,000 S and expiry is slot 1,200. At slot 1,060 the full-order floor is 4,400 B. For 2,500 S the solver must deliver at least 1,100 B.
 
-  Suppose the solver commits to 1,163 B. The program credits Maria the committed 1,163 and creates a remainder for 7,500 S under the same terms. Even 1,150 would fail settlement for this proof, despite exceeding the floor. The exact delivery is part of the statement. The proof makes no claim about how much the solver obtained elsewhere.
+  Suppose the solver commits to 1,163 B. The statement gives Maria a note for the committed 1,163 and a remainder order for 7,500 S under the same terms. The same proof does not cover 1,150, although that also exceeds the floor. The exact delivery is part of the statement. The proof makes no claim about how much the solver obtained elsewhere.
 ]
 
-Instruction 99 checks the proof and scans the later instructions in the transaction for a matching settle instruction with the right solver, pool and lock. It consumes the input, creates a temporary 304-byte lock and transfers the sale quantity to the solver. Instruction 100 collects the committed buy amount, appends the blinded proceeds and any remainder and closes the lock. A failed settle rolls back the whole transaction. The solver still needs a viable route, fees and temporary rent. Before or at expiry the owner can compete by cancelling. After expiry the owner can reclaim. Opcode 101 uses the same nullifier as a fill of that note.
+The fill is a proved statement, and no instruction of the program applies one. Until December 2026 opcodes 99 and 100 did, as a flash loan from the pool: the solver took the sale quantity, traded it and paid the pool back in one transaction. That put the order's terms and both amounts in public instruction data, so the route was removed. Two parties exchange notes without publishing amounts by the paired proofs of opcode 115 above.
 
-#figure(
-  kind: image,
-  supplement: [Figure],
-  sequence-ladder(
-    (
-      ("Maker", "funded order", rgb("#eef4fa")),
-      ("Solver", "one transaction", rgb("#f6f2fa")),
-      ("Pool5", "asset vaults", rgb("#fdf8f2")),
-      ("AMM", "example venue", rgb("#f3f7ee")),
-    ),
-    (
-      ("msg", 0, 1, "1. Offer a partial fill", "terms and opening for the solver"),
-      ("msg", 1, 2, "2. Begin · opcode 99", "bind 1,163 B and open lock"),
-      ("msg", 2, 1, "3. Release 2,500 S", "settle instruction must follow"),
-      ("msg", 1, 3, "4. Trade S for B", "solver chooses the route"),
-      ("msg", 1, 2, "5. Settle · opcode 100", "collect 1,163 B and close lock"),
-      ("msg", 2, 0, "6. Append maker commitments", "1,163 B proceeds and 7,500 S remainder"),
-    ),
-    col-spacing: 3.9,
-    row-step: 0.94,
-  ),
-  caption: [A possible route for Maria's order. The maker can leave before the solver submits. The wallet also needs the openings and positions of the resulting notes.],
-) <fig-flash-coreceipt-cow>
+The owner can cancel before or at expiry and reclaim after it, both with opcode 101. A cancel uses the same nullifier as a fill of that note would.
 
 === When the condition is an external payment
 
-The daemon's `/v1/fiat/escrow` handler checks a funding JoinSplit whose first output matches the recomputed initial order commitment. It permits no public outflow and records both outputs in its Spine mirror. It also pins a committee digest. The configured committee decides which endorsements count. The development default uses two of three seats whose keys the daemon can create locally. That setup places all three keys under one operator.
+The retired Devnet daemon's `/v1/fiat/escrow` handler checked a funding JoinSplit whose first output matches the recomputed initial order commitment. It permitted no public outflow and recorded both outputs in its Spine mirror. It also pinned a committee digest. The configured committee decides which endorsements count. The development default used two of three seats whose keys the daemon could create locally. That setup placed all three keys under one operator.
 
 The claim path checks the endorsed statement against parameters including server, time window, expected payment status, recipient IBAN hash and minimum amount. The claimant cannot appoint a new committee. A successful claim establishes acceptance under that configuration. The bank's handling of the payment and the independence of the endorsers require separate evidence.
 

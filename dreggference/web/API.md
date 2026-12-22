@@ -242,7 +242,7 @@ The wallet saves only the order commitment before submitting. It checks
 the returned `order_id` against `cm_out0`, then looks for the proceeds and
 both encrypted outputs in the relay snapshot before clearing that reference.
 A lost reply leaves the order pending review. There is no plaintext retry.
-The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. The relay keeps no order book and holds no maker's fill secret: `settlement_mode` must be `atomic_flash_swap`. Two wallets trading with each other prove both legs themselves under RFQ (opcode 115).
+**Retired.** The program no longer has the flash fill this route used (opcodes 99 and 100): it put the order's terms and amounts in public instruction data. A relay must not report `atomic_swap_available`, and the wallet then offers no swap. The rest of this section records the retired route, `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. The relay keeps no order book and holds no maker's fill secret: `settlement_mode` must be `atomic_flash_swap`. Two wallets trading with each other prove both legs themselves under RFQ (opcode 115).
 
 ## `POST /v1/relay/joinsplit`
 

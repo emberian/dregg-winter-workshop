@@ -357,12 +357,6 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     assert!(report.residual_plan.exposure.min_delay_ms >= 1_200);
     assert!(report.residual_plan.exposure.max_delay_ms <= 9_600);
     for exec in &report.external_executions {
-        if let Some(tx_bytes) = exec.solana_v1_tx_bytes {
-            assert!(
-                tx_bytes <= solana_message::v1::MAX_TRANSACTION_SIZE,
-                "Solana flash-fill tx {tx_bytes} B exceeds 4,096 B"
-            );
-        }
         if exec.venue_kind == ExternalVenueKind::PqtlsnOtc {
             assert!(exec.bus_commit48.is_some());
         }
@@ -992,7 +986,6 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
                 buy_delivered,
                 settlement_digest: [0x55; 32],
                 bus_commit48: None,
-                solana_v1_tx_bytes: None,
                 evidence: VenueEvidence::ConfirmedOnChain {
                     tx_or_block_digest: [0x55; 32],
                     proof_digest: [0x66; 32],

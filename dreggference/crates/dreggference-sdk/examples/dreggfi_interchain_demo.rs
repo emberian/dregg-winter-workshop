@@ -303,12 +303,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for exec in &report.external_executions {
         println!(
-            "    -> Venue {:22} ({:?}): sold {} micro-SOL -> {} micro-USDC (solana_v1_tx={:?} B, pqtlsn_bus48={})",
+            "    -> Venue {:22} ({:?}): sold {} micro-SOL -> {} micro-USDC (pqtlsn_bus48={})",
             exec.venue_id,
             exec.venue_kind,
             exec.sell_amount,
             exec.buy_delivered,
-            exec.solana_v1_tx_bytes,
             exec.bus_commit48.is_some(),
         );
     }

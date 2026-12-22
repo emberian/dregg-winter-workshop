@@ -20,7 +20,7 @@ const registrations = {
 };
 const roles = [
   ["spend", "pool5_spend_d12", 37, 104, "private spend (98)"],
-  ["fill", "coreceipt_fill_d12", 50, 136, "flash fill (99/100)"],
+  ["fill", "coreceipt_fill_d12", 50, 136, "order cancel or reclaim (101)"],
   ["payword", "pool5_payword_d12_s16", 26, 168, "collection or refund (102)"],
   ["joinsplit", "pool5_joinsplit_d12", 42, 200, "direct transfer (103) or RFQ (115)"],
 ];

@@ -1,30 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Zero-alloc `#![no_std]` Rolling Partial-Fill Atomic Flash-Settled `CoReceipt`s & `PQMMRA02`
+//! Zero-alloc `#![no_std]` shielded `CoReceipt` orders, their fill, cancel and reclaim statements, and
 //! Multi-ZKP Bus-Port Linking (`DRGLINK/BUS/v1`) over `DRGPOOL5`.
 //!
-//! # Atomic Rolling Partial-Fill Lifecycle (`4,096 B` Solana v1 Transaction)
+//! # Lifecycle
 //!
 //! 1. **Active Order Note (`ShieldedCoReceipt`):** A user mints a `135 B` `DRGPOOL5` note whose
 //!    `app_tag = ShieldedCoReceiptTerms::app_tag()` binds `(sell_mint, buy_mint, total_sell,
 //!    start_min_buy, end_min_buy, auction_start_slot, auction_end_slot, expiry_slot, min_lot,
 //!    receive_precommit, owner_root, predicate_vk_digest, linked_context_digest, nonce)`.
-//! 2. **Solver Atomic Flash-Fill (`FLASH_BEGIN_CORECEIPT_FILL` -> DEX Swap CPI -> `FLASH_SETTLE_CORECEIPT_FILL`):**
-//!    * For any fill size `0 < sold <= rem_sell` (satisfying `sold == rem_sell || sold >= min_lot`),
-//!      `FLASH_BEGIN_CORECEIPT_FILL` verifies the `PQVERF02` fill receipt (`OP_FINALIZE_EPHEMERAL_CLOSE`,
-//!      `0` net rent), optionally verifies a linked `.zolean` theorem or `pqtlsn` oracle fact in
-//!      `< 1,000 CU` against `PQMMRA02` (`OP_VERIFY_MMR_INCLUSION`) pinned to the exact same `32 B`
-//!      salted `DRGLINK/BUS/v1` port commitment `C_bus`, marks the consumed note's nullifier spent,
-//!      creates the ephemeral `FlashFillLock` (`DRGFLSH1`), verifies a matching
-//!      `FLASH_SETTLE_CORECEIPT_FILL` instruction appears later in the same transaction, and
-//!      flash-transfers `sold` of `sell_mint` from the pool vault to the solver.
-//!    * The solver executes any on-chain DEX / CLOB swap or cross-fills another `CoReceipt` in
-//!      intermediate instructions of the same transaction.
-//!    * `FLASH_SETTLE_CORECEIPT_FILL` enforces `buy_delivered >= min_buy_required` (reverting the
-//!      entire transaction on any shortfall!), pulls `buy_delivered` of `buy_mint` into the pool
-//!      vault, inserts `BuyProceedsNote(buy_delivered, receive_precommit)` (passing 100% of any
-//!      price improvement directly to the maker!), atomically inserts
-//!      `RemainderCoReceiptNote(rem_sell - sold)` when `sold < rem_sell`, and closes
-//!      `FlashFillLock` back to the solver (`0` permanent rent!).
+//! 2. **Fill statement:** [`CoReceiptFillWitness`] proves a full or partial fill of the order. No
+//!    instruction applies one: the former flash fill (opcodes `99` and `100`) put the order's terms and
+//!    amounts in public instruction data, and was removed. Two parties exchange notes privately with
+//!    `EXECUTE_POOL5_RFQ`.
 //! 3. **Instant Private Owner Cancel & Post-Expiry Owner Reclaim (`CANCEL_OR_RECLAIM_CORECEIPT`):**
 //!    Authorized strictly by a `PQVERF02` ZKP proving knowledge of `owner_root` (Branch 0 FaceID-PRF
 //!    fast path or Branch 1 `(t, N)` guardian recovery), consuming the `ShieldedCoReceipt` note's
@@ -53,7 +40,7 @@ use crate::pool5_payword::{
 use crate::pool_spend::{QuadStep, POOL_NODE_TAG};
 use crate::pool_spend::POOL_HASH_DOMAIN;
 
-/// Instruction opcodes for `DRGPOOL5` & rolling partial-fill `CoReceipt` flash settlement.
+/// Instruction opcodes for `DRGPOOL5` and `CoReceipt` orders. `99` and `100` are retired: do not reuse them.
 pub mod ix {
     /// Initialize a `DRGPOOL5` depth-`12` multi-asset 4-ary pool account (`10,096 B`).
     pub const INIT_POOL5: u8 = 96;
@@ -61,13 +48,6 @@ pub mod ix {
     pub const DEPOSIT_POOL5_NOTE: u8 = 97;
     /// Execute a `2-in / 3-out` `DRGPOOL5` private spend / transfer / withdrawal / PayWord fund.
     pub const SPEND_POOL5_PRIVATE: u8 = 98;
-    /// Step 1 of atomic rolling partial-fill `CoReceipt` flash settlement (with optional `PQMMRA02`
-    /// multi-ZKP `DRGLINK/BUS/v1` port-commitment verification).
-    pub const FLASH_BEGIN_CORECEIPT_FILL: u8 = 99;
-    /// Step 2 of atomic rolling partial-fill `CoReceipt` flash settlement: enforces
-    /// `buy_delivered >= min_buy_required`, mints `BuyProceedsNote` + `RemainderCoReceiptNote`,
-    /// and closes `FlashFillLock`.
-    pub const FLASH_SETTLE_CORECEIPT_FILL: u8 = 100;
     /// Instant private owner cancel (`now_slot <= expiry_slot`) or post-expiry owner reclaim
     /// (`now_slot > expiry_slot`) authorized by `owner_root` ZKP.
     pub const CANCEL_OR_RECLAIM_CORECEIPT: u8 = 101;
@@ -91,7 +71,7 @@ pub const OP_SETTLE_OR_REFUND_POOL5_PAYWORD: u8 = ix::SETTLE_OR_REFUND_POOL5_PAY
 /// Top-level opcode constant alias for `EXECUTE_POOL5_JOINSPLIT` (`103`).
 pub const OP_EXECUTE_POOL5_JOINSPLIT: u8 = ix::EXECUTE_POOL5_JOINSPLIT;
 
-/// Account indices for `DRGPOOL5` & `CoReceipt` flash-settlement instructions.
+/// Account indices for `DRGPOOL5` & `CoReceipt` instructions.
 pub mod accounts {
     // INIT_POOL5: [authority(s,w), config(ro), pool5(w), system(ro)]
     pub const INIT_LEN: usize = 4;
@@ -134,39 +114,6 @@ pub mod accounts {
     pub const SPEND_VAULT_TOK: usize = 10;
     pub const SPEND_RECIPIENT_TOK: usize = 11;
     pub const SPEND_TOKEN_PROG: usize = 12;
-
-    // FLASH_BEGIN_CORECEIPT_FILL:
-    // Base (9):
-    //   [solver(s,w), zk_stage(w), pool5(ro), sell_vault(w), nullifier_pda(w), flash_lock(w),
-    //    zk_verifier(ro), instructions_sysvar(ro), system(ro)]
-    // Optional linked PQMMRA02 MMR account when `has_mmr_link == 1`: index 9 (`mmr_pda(ro)`).
-    // Optional SPL sell accounts (4): `[sell_mint(ro), sell_vault_tok(w), solver_sell_tok(w), sell_token_prog(ro)]`
-    // immediately following (at index 9 if no MMR, or index 10 if MMR present).
-    pub const FLASH_BEGIN_BASE_LEN: usize = 9;
-    pub const FLASH_BEGIN_SOLVER: usize = 0;
-    pub const FLASH_BEGIN_ZK_STAGE: usize = 1;
-    pub const FLASH_BEGIN_POOL5: usize = 2;
-    pub const FLASH_BEGIN_SELL_VAULT: usize = 3;
-    pub const FLASH_BEGIN_NULLIFIER: usize = 4;
-    pub const FLASH_BEGIN_LOCK: usize = 5;
-    pub const FLASH_BEGIN_ZK_VERIFIER: usize = 6;
-    pub const FLASH_BEGIN_IX_SYSVAR: usize = 7;
-    pub const FLASH_BEGIN_SYSTEM: usize = 8;
-
-    // FLASH_SETTLE_CORECEIPT_FILL:
-    // SOL buy (5): [solver(s,w), pool5(w), buy_vault(w), flash_lock(w), system(ro)]
-    // SPL buy (9): appends [buy_mint(ro), solver_buy_tok(w), buy_vault_tok(w), buy_token_prog(ro)]
-    pub const FLASH_SETTLE_SOL_LEN: usize = 5;
-    pub const FLASH_SETTLE_SPL_LEN: usize = 9;
-    pub const FLASH_SETTLE_SOLVER: usize = 0;
-    pub const FLASH_SETTLE_POOL5: usize = 1;
-    pub const FLASH_SETTLE_BUY_VAULT: usize = 2;
-    pub const FLASH_SETTLE_LOCK: usize = 3;
-    pub const FLASH_SETTLE_SYSTEM: usize = 4;
-    pub const FLASH_SETTLE_BUY_MINT: usize = 5;
-    pub const FLASH_SETTLE_SOLVER_BUY_TOK: usize = 6;
-    pub const FLASH_SETTLE_BUY_VAULT_TOK: usize = 7;
-    pub const FLASH_SETTLE_BUY_TOKEN_PROG: usize = 8;
 
     // CANCEL_OR_RECLAIM_CORECEIPT:
     // Shielded / SOL (8):
@@ -235,10 +182,6 @@ pub mod accounts {
     pub const RFQ_SYSTEM: usize = 9;
 }
 
-/// Ephemeral flash-fill lock PDA discriminator (`8 B`).
-pub const FLASH_LOCK_DISC: [u8; 8] = *b"DRGFLSH1";
-/// PDA seed prefix for an ephemeral flash-fill lock: `[SEED_CORECEIPT_FLASH, pool_id, nullifier]`.
-pub const SEED_CORECEIPT_FLASH: &[u8] = b"coreceipt_flash";
 
 /// Salted `32 B` multi-ZKP bus-port linking domain tag (`14 B`).
 pub const BUS_PORT_LINK_TAG: &[u8; 14] = b"DRGLINK/BUS/v1";
@@ -296,7 +239,7 @@ fn arr32(b: &[u8], at: usize) -> &[u8; 32] {
     b[at..at + 32].try_into().unwrap()
 }
 
-/// Errors produced by rolling partial-fill `CoReceipt` flash settlement and bus-port linking.
+/// Errors of `CoReceipt` orders and their fill statements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoReceiptFlashError {
     InvalidTerms,
@@ -307,11 +250,6 @@ pub enum CoReceiptFlashError {
     ShortfallBuyDelivered,
     RemainderCommitmentMismatch,
     ProceedsCommitmentMismatch,
-    MissingLinkedMmrFact,
-    LinkedVkMismatch,
-    InvalidMmrLink,
-    MissingAtomicSettleInstruction,
-    FlashLockMismatch,
     Overflow,
     Pool5(Pool5Error),
 }
@@ -376,11 +314,10 @@ pub fn linked_bus_public_io(
     out
 }
 
-/// Canonical `PQMMRA02` `statements_root` reconstructed on-chain from `(linked_context_digest,
+/// Canonical `PQMMRA02` `statements_root` reconstructed from `(linked_context_digest,
 /// bus_port_commit)`: `keccak256(1_le16 || keccak256(linked_bus_public_io(...)))`.
 ///
-/// Reconstructing this root inside `FLASH_BEGIN_CORECEIPT_FILL` before CPI-ing
-/// `OP_VERIFY_MMR_INCLUSION` cryptographically forces the linked `.zolean` / `pqtlsn` proof in
+/// Reconstructing this root before `OP_VERIFY_MMR_INCLUSION` forces the linked `.zolean` / `pqtlsn` proof in
 /// `PQMMRA02` to commit to the **exact same `32 B` `C_bus`** as the `CoReceipt` fill proof.
 pub fn linked_bus_statements_root(
     linked_context_digest: &[u8; 32],
@@ -824,100 +761,13 @@ impl PartialFillCoReceipt {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Ephemeral On-Chain `FlashFillLock` PDA (`DRGFLSH1`, `304 B`, 0 Permanent Rent, Blinded Proceeds)
-// -------------------------------------------------------------------------------------------------
-
-/// Ephemeral lock PDA `[b"coreceipt_flash", pool_id, nullifier]` created in
-/// `FLASH_BEGIN_CORECEIPT_FILL` and atomically settled & closed back to `solver` in
-/// `FLASH_SETTLE_CORECEIPT_FILL` within the SAME transaction.
-///
-/// Stores the ZK-proven blinded `buy_proceeds_cm` (its salt is derived in-circuit from the private
-/// `fill_key` and never appears on-chain).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashFillLock {
-    pub pool_id: [u8; 32],
-    pub nullifier: [u8; 32],
-    pub solver: [u8; 32],
-    pub sell_mint: [u8; 32],
-    pub buy_mint: [u8; 32],
-    pub sold_amount: u64,
-    pub rem_after: u64,
-    pub min_buy_required: u64,
-    pub buy_delivered: u64,
-    pub buy_proceeds_cm: [u8; 32],
-    pub remainder_cm: [u8; 32],
-    pub bus_port_commit: [u8; 32],
-    pub bump: u8,
-}
-
-impl FlashFillLock {
-    /// Exact packed account length (`304 B`, 8-byte aligned).
-    pub const LEN: usize = 8 + 32 * 5 + 8 * 4 + 32 * 3 + 1 + 7;
-
-    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
-        if dst.len() != Self::LEN {
-            return None;
-        }
-        dst[0..8].copy_from_slice(&FLASH_LOCK_DISC);
-        dst[8..40].copy_from_slice(&self.pool_id);
-        dst[40..72].copy_from_slice(&self.nullifier);
-        dst[72..104].copy_from_slice(&self.solver);
-        dst[104..136].copy_from_slice(&self.sell_mint);
-        dst[136..168].copy_from_slice(&self.buy_mint);
-        dst[168..176].copy_from_slice(&self.sold_amount.to_le_bytes());
-        dst[176..184].copy_from_slice(&self.rem_after.to_le_bytes());
-        dst[184..192].copy_from_slice(&self.min_buy_required.to_le_bytes());
-        dst[192..200].copy_from_slice(&self.buy_delivered.to_le_bytes());
-        dst[200..232].copy_from_slice(&self.buy_proceeds_cm);
-        dst[232..264].copy_from_slice(&self.remainder_cm);
-        dst[264..296].copy_from_slice(&self.bus_port_commit);
-        dst[296] = self.bump;
-        dst[297..304].fill(0);
-        Some(())
-    }
-
-    pub fn unpack(src: &[u8]) -> Option<Self> {
-        if src.len() != Self::LEN
-            || src[0..8] != FLASH_LOCK_DISC
-            || is_zero_32(arr32(src, 8))
-            || is_zero_32(arr32(src, 40))
-            || is_zero_32(arr32(src, 200))
-            || src[297..304] != [0u8; 7]
-        {
-            return None;
-        }
-        Some(Self {
-            pool_id: *arr32(src, 8),
-            nullifier: *arr32(src, 40),
-            solver: *arr32(src, 72),
-            sell_mint: *arr32(src, 104),
-            buy_mint: *arr32(src, 136),
-            sold_amount: u64::from_le_bytes(src[168..176].try_into().ok()?),
-            rem_after: u64::from_le_bytes(src[176..184].try_into().ok()?),
-            min_buy_required: u64::from_le_bytes(src[184..192].try_into().ok()?),
-            buy_delivered: u64::from_le_bytes(src[192..200].try_into().ok()?),
-            buy_proceeds_cm: *arr32(src, 200),
-            remainder_cm: *arr32(src, 232),
-            bus_port_commit: *arr32(src, 264),
-            bump: src[296],
-        })
-    }
-}
-
-const _: () = {
-    assert!(FlashFillLock::LEN == 304);
-};
-
-// -------------------------------------------------------------------------------------------------
 // Canonical `PQVERF02` Claim Bindings & Instruction Payloads
 // -------------------------------------------------------------------------------------------------
 
 /// Domain-separated `32 B` `binding` digest committed in words `46..50` of
-/// [`CoReceiptFillPublic`] for `FLASH_BEGIN_CORECEIPT_FILL`.
+/// [`CoReceiptFillPublic`] for a fill.
 ///
-/// `solver` is the account that signs `FLASH_BEGIN_CORECEIPT_FILL` and receives the flash
-/// transfer. The program recomputes the binding from its own signer, so a fill proof is only
-/// usable by the solver it was made for; copied proof bytes do not verify for another signer.
+/// `solver` is the account the fill proof is made for.
 #[allow(clippy::too_many_arguments)]
 pub fn coreceipt_fill_binding(
     program_id: &[u8; 32],
@@ -957,7 +807,7 @@ pub fn coreceipt_fill_binding(
     keccak256_hash(&buf)
 }
 
-/// Canonical `PQVERF02` `50`-word `statements_root` for `FLASH_BEGIN_CORECEIPT_FILL`, matching
+/// Canonical `PQVERF02` `50`-word `statements_root` of a fill, matching
 /// `PanZk.Pool.CoReceiptFill.coReceiptFillCircuit` (`actionMode = 0`) with public
 /// `(sell_mint, bus_schema, buy_mint, min_buy_required, buy_delivered, receive_precommit, buy_proceeds_cm)`.
 #[allow(clippy::too_many_arguments)]
@@ -1288,255 +1138,6 @@ impl SpendPool5PrivateArgs {
             pub_out: u64::from_le_bytes(body[224..232].try_into().ok()?),
             memo_hash: *arr32(body, 232),
             decimals: body[264],
-        })
-    }
-}
-
-/// `FLASH_BEGIN_CORECEIPT_FILL` (opcode `99`): rolling partial-fill flash disbursement + optional
-/// `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` verification + blinded `buy_proceeds_cm` (no cleartext
-/// `proceeds_salt` on-chain!).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashBeginCoReceiptFillArgs {
-    pub pool_root: [u8; 32],
-    pub nullifier: [u8; 32],
-    pub terms: ShieldedCoReceiptTerms,
-    pub rem_sell_before: u64,
-    pub sold_amount: u64,
-    /// Exact `buy_mint` proceeds amount delivered in `FLASH_SETTLE_CORECEIPT_FILL` (`>= min_buy_required`).
-    pub buy_delivered: u64,
-    /// Blinded `BuyProceedsNote` commitment ZK-proven inside `coReceiptFillCircuit` under the
-    /// in-circuit salt `proceedsSalt5(fill_key, nf)`.
-    pub buy_proceeds_cm: [u8; 32],
-    /// Rolling `RemainderCoReceiptNote` commitment ZK-proven inside `coReceiptFillCircuit` (`[0; 32]` iff full fill).
-    pub remainder_cm: [u8; 32],
-    pub bus_port_commit: [u8; 32],
-    pub sell_decimals: u8,
-    pub mmr_link: Option<LinkedMmrLinkArgs>,
-}
-
-impl FlashBeginCoReceiptFillArgs {
-    pub const FIXED_BODY_LEN: usize =
-        32 + 32 + ShieldedCoReceiptTerms::LEN + 8 + 8 + 8 + 32 + 32 + 32 + 1 + 1;
-
-    #[cfg(feature = "alloc")]
-    pub fn encode_vec(&self) -> Option<Vec<u8>> {
-        let extra = self.mmr_link.as_ref().map_or(0, LinkedMmrLinkArgs::encoded_len);
-        let mut out = alloc::vec![0u8; 1 + Self::FIXED_BODY_LEN + extra];
-        let n = self.encode_into(&mut out)?;
-        out.truncate(n);
-        Some(out)
-    }
-
-    pub fn encode_into(&self, dst: &mut [u8]) -> Option<usize> {
-        let extra = self.mmr_link.as_ref().map_or(0, LinkedMmrLinkArgs::encoded_len);
-        let total = 1 + Self::FIXED_BODY_LEN + extra;
-        if dst.len() < total {
-            return None;
-        }
-        let mut p = 0usize;
-        dst[p] = ix::FLASH_BEGIN_CORECEIPT_FILL;
-        p += 1;
-        dst[p..p + 32].copy_from_slice(&self.pool_root);
-        p += 32;
-        dst[p..p + 32].copy_from_slice(&self.nullifier);
-        p += 32;
-        dst[p..p + ShieldedCoReceiptTerms::LEN].copy_from_slice(&self.terms.encode());
-        p += ShieldedCoReceiptTerms::LEN;
-        dst[p..p + 8].copy_from_slice(&self.rem_sell_before.to_le_bytes());
-        p += 8;
-        dst[p..p + 8].copy_from_slice(&self.sold_amount.to_le_bytes());
-        p += 8;
-        dst[p..p + 8].copy_from_slice(&self.buy_delivered.to_le_bytes());
-        p += 8;
-        dst[p..p + 32].copy_from_slice(&self.buy_proceeds_cm);
-        p += 32;
-        dst[p..p + 32].copy_from_slice(&self.remainder_cm);
-        p += 32;
-        dst[p..p + 32].copy_from_slice(&self.bus_port_commit);
-        p += 32;
-        dst[p] = self.sell_decimals;
-        p += 1;
-        match &self.mmr_link {
-            None => {
-                dst[p] = 0;
-                p += 1;
-            }
-            Some(link) => {
-                dst[p] = 1;
-                p += 1;
-                let written = link.encode_into(&mut dst[p..])?;
-                p += written;
-            }
-        }
-        Some(p)
-    }
-
-    pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() < Self::FIXED_BODY_LEN {
-            return None;
-        }
-        let mut p = 0usize;
-        let pool_root = *arr32(body, p);
-        p += 32;
-        let nullifier = *arr32(body, p);
-        p += 32;
-        let terms = ShieldedCoReceiptTerms::decode(&body[p..p + ShieldedCoReceiptTerms::LEN])?;
-        p += ShieldedCoReceiptTerms::LEN;
-        let rem_sell_before = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let sold_amount = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let buy_delivered = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let buy_proceeds_cm = *arr32(body, p);
-        p += 32;
-        let remainder_cm = *arr32(body, p);
-        p += 32;
-        let bus_port_commit = *arr32(body, p);
-        p += 32;
-        let sell_decimals = body[p];
-        p += 1;
-        let has_mmr = body[p];
-        p += 1;
-        let mmr_link = match has_mmr {
-            0 => {
-                if p != body.len() {
-                    return None;
-                }
-                None
-            }
-            1 => {
-                let (link, consumed) = LinkedMmrLinkArgs::decode(&body[p..])?;
-                if p + consumed != body.len() {
-                    return None;
-                }
-                Some(link)
-            }
-            _ => return None,
-        };
-        Some(Self {
-            pool_root,
-            nullifier,
-            terms,
-            rem_sell_before,
-            sold_amount,
-            buy_delivered,
-            buy_proceeds_cm,
-            remainder_cm,
-            bus_port_commit,
-            sell_decimals,
-            mmr_link,
-        })
-    }
-}
-
-/// Zero-copy borrowed view over an encoded `FLASH_BEGIN_CORECEIPT_FILL` body (`SBPFv3` stack-safe).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashBeginCoReceiptFillHead<'a> {
-    pub pool_root: &'a [u8; 32],
-    pub nullifier: &'a [u8; 32],
-    pub terms_bytes: &'a [u8],
-    pub rem_sell_before: u64,
-    pub sold_amount: u64,
-    pub buy_delivered: u64,
-    pub buy_proceeds_cm: &'a [u8; 32],
-    pub remainder_cm: &'a [u8; 32],
-    pub bus_port_commit: &'a [u8; 32],
-    pub sell_decimals: u8,
-    pub mmr_raw: Option<&'a [u8]>,
-}
-
-impl<'a> FlashBeginCoReceiptFillHead<'a> {
-    pub fn parse(body: &'a [u8]) -> Option<Self> {
-        if body.len() < FlashBeginCoReceiptFillArgs::FIXED_BODY_LEN {
-            return None;
-        }
-        let mut p = 0usize;
-        let pool_root = arr32(body, p);
-        p += 32;
-        let nullifier = arr32(body, p);
-        p += 32;
-        let terms_bytes = &body[p..p + ShieldedCoReceiptTerms::LEN];
-        p += ShieldedCoReceiptTerms::LEN;
-        let rem_sell_before = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let sold_amount = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let buy_delivered = u64::from_le_bytes(body[p..p + 8].try_into().ok()?);
-        p += 8;
-        let buy_proceeds_cm = arr32(body, p);
-        p += 32;
-        let remainder_cm = arr32(body, p);
-        p += 32;
-        let bus_port_commit = arr32(body, p);
-        p += 32;
-        let sell_decimals = body[p];
-        p += 1;
-        let has_mmr = body[p];
-        p += 1;
-        let mmr_raw = match has_mmr {
-            0 => {
-                if p != body.len() {
-                    return None;
-                }
-                None
-            }
-            1 => {
-                let tail = &body[p..];
-                if tail.len() < LinkedMmrLinkArgs::FIXED_LEN {
-                    return None;
-                }
-                let ns = usize::from(tail[75]);
-                if ns > MAX_MMR_SIBLINGS || tail.len() != LinkedMmrLinkArgs::FIXED_LEN + ns * 32 {
-                    return None;
-                }
-                Some(tail)
-            }
-            _ => return None,
-        };
-        Some(Self {
-            pool_root,
-            nullifier,
-            terms_bytes,
-            rem_sell_before,
-            sold_amount,
-            buy_delivered,
-            buy_proceeds_cm,
-            remainder_cm,
-            bus_port_commit,
-            sell_decimals,
-            mmr_raw,
-        })
-    }
-}
-
-/// `FLASH_SETTLE_CORECEIPT_FILL` (opcode `100`, `9 B` body): solver settles `buy_delivered ==
-/// lock.buy_delivered >= lock.min_buy_required`, inserting the ZK-proven blinded `buy_proceeds_cm`
-/// (+ `RemainderCoReceiptNote` when partial) and closing `FlashFillLock`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashSettleCoReceiptFillArgs {
-    pub buy_delivered: u64,
-    pub buy_decimals: u8,
-}
-
-impl FlashSettleCoReceiptFillArgs {
-    pub const BODY_LEN: usize = 8 + 1;
-
-    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
-        let mut out = [0u8; 1 + Self::BODY_LEN];
-        out[0] = ix::FLASH_SETTLE_CORECEIPT_FILL;
-        out[1..9].copy_from_slice(&self.buy_delivered.to_le_bytes());
-        out[9] = self.buy_decimals;
-        out
-    }
-
-    pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != Self::BODY_LEN {
-            return None;
-        }
-        Some(Self {
-            buy_delivered: u64::from_le_bytes(body[0..8].try_into().ok()?),
-            buy_decimals: body[8],
         })
     }
 }
@@ -2554,56 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn flash_lock_and_args_roundtrip() {
-        let lock = FlashFillLock {
-            pool_id: [1; 32],
-            nullifier: [2; 32],
-            solver: [3; 32],
-            sell_mint: [4; 32],
-            buy_mint: [5; 32],
-            sold_amount: 500,
-            rem_after: 500,
-            min_buy_required: 900,
-            buy_delivered: 925,
-            buy_proceeds_cm: [6; 32],
-            remainder_cm: [8; 32],
-            bus_port_commit: [9; 32],
-            bump: 251,
-        };
-        let mut buf = [0u8; FlashFillLock::LEN];
-        lock.pack(&mut buf).unwrap();
-        assert_eq!(FlashFillLock::unpack(&buf), Some(lock));
-
-        let begin = FlashBeginCoReceiptFillArgs {
-            pool_root: [0x11; 32],
-            nullifier: [0x22; 32],
-            terms: sample_terms(),
-            rem_sell_before: 1_000,
-            sold_amount: 400,
-            buy_delivered: 810,
-            buy_proceeds_cm: [0x33; 32],
-            remainder_cm: [0x34; 32],
-            bus_port_commit: [0x44; 32],
-            sell_decimals: 6,
-            mmr_link: Some(LinkedMmrLinkArgs {
-                leaf_index: 3,
-                vk_digest: [0x0C; 32],
-                linked_context_digest: [0x0D; 32],
-                batch_count: 1,
-                security_tier: ZK_RECEIPT_TIER,
-                num_siblings: 2,
-                siblings: {
-                    let mut s = [[0u8; 32]; MAX_MMR_SIBLINGS];
-                    s[0] = [0xAA; 32];
-                    s[1] = [0xBB; 32];
-                    s
-                },
-            }),
-        };
-        let wire = begin.encode_vec().unwrap();
-        assert_eq!(wire[0], ix::FLASH_BEGIN_CORECEIPT_FILL);
-        assert_eq!(FlashBeginCoReceiptFillArgs::decode(&wire[1..]), Some(begin));
-
+    fn cancel_args_roundtrip() {
         let cancel = CancelOrReclaimCoReceiptArgs {
             pool_root: [0x11; 32],
             nullifier: [0x22; 32],

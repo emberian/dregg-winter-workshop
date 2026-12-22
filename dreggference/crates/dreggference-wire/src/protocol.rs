@@ -318,11 +318,11 @@ pub enum DreggError {
     Pool5ConservationFailed = 97,
     /// `ShieldedCoReceipt` terms invalid, below `min_lot`, or outside allowed expiry window.
     CoReceiptInvalid = 98,
-    /// Solver `buy_delivered` fell below `Phi_min(sold, now_slot)` in `FLASH_SETTLE_CORECEIPT_FILL`.
+    /// `buy_delivered` is below an order's floor `Phi_min(sold, now_slot)`.
     CoReceiptShortfall = 99,
-    /// `FLASH_BEGIN_CORECEIPT_FILL` lacked a matching atomic `FLASH_SETTLE_CORECEIPT_FILL` in the same tx.
+    /// Retired with opcodes `99` and `100`. Kept so that the number is not used again.
     CoReceiptAtomicPairMissing = 100,
-    /// Linked `PQMMRA02` `.zolean` theorem / `pqtlsn` oracle verification or `DRGLINK/BUS/v1` binding failed.
+    /// Retired with opcodes `99` and `100`. Kept so that the number is not used again.
     CoReceiptMmrLinkFailed = 101,
     /// `PQVERF02` receipt or `PQMMRA02` link security tier is strictly below the pool's minimum required tier (`Standard128`).
     ZkTierDowngrade = 102,
@@ -383,11 +383,6 @@ impl From<crate::coreceipt_flash::CoReceiptFlashError> for DreggError {
         use crate::coreceipt_flash::CoReceiptFlashError;
         match e {
             CoReceiptFlashError::ShortfallBuyDelivered => Self::CoReceiptShortfall,
-            CoReceiptFlashError::MissingAtomicSettleInstruction
-            | CoReceiptFlashError::FlashLockMismatch => Self::CoReceiptAtomicPairMissing,
-            CoReceiptFlashError::MissingLinkedMmrFact
-            | CoReceiptFlashError::LinkedVkMismatch
-            | CoReceiptFlashError::InvalidMmrLink => Self::CoReceiptMmrLinkFailed,
             CoReceiptFlashError::Overflow => Self::ArithmeticOverflow,
             CoReceiptFlashError::Pool5(pe) => Self::from(pe),
             _ => Self::CoReceiptInvalid,
