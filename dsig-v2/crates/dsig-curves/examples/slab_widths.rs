@@ -1,13 +1,14 @@
 //! A whole slab-circuit proof at either challenge field, transparent or hiding: an emitted
 //! circuit's commitment, word rows (`WordAndCo`), multipliers (`IntMulCo`), wiring and opening,
-//! for `Destination::Offchain` at Everyday80 (`BinTarget::Everyday80` transparent, with the direct
-//! opening; `BinZkProfile::Everyday80` hiding, with the masks, the padded claim batch and the
-//! uniform opening). Prints the prove time per run (the first run, which builds the field's
+//! at a tier and destination (`Everyday80` and `Destination::Offchain` unless named: the
+//! transparent target with the direct opening; the hiding profile with the masks, the padded claim
+//! batch and the uniform opening). Prints the prove time per run (the first run, which builds the field's
 //! tables, is not timed), the verify time, the proof's bytes by part and its digest, and the
 //! carryless-multiply tier that ran (`DSIG_CLMUL`, else the widest the CPU has); with
 //! `DSIG_SLAB_TRACE=1` the prover prints its phases.
 //!
-//! `slab_widths <320|192> <circuit> [runs] [transparent|hiding]`, the circuit an emitted name
+//! `slab_widths <320|192> <circuit> [runs] [transparent|hiding] [e80|c128|s128] [offchain|chain]`
+//! (`s128` is `Qrom128` transparent and `Standard128` hiding, at `GF(2^320)` only), the circuit an emitted name
 //! (`bench_mul_1024`, `bench_mul_4096`, `bench_read_4096`, `fieldmul_chain_32`, ...), transparent
 //! unless `hiding`. One process per field, circuit and mode, so that
 //! `perf stat -e instructions:u,cycles:u` counts one configuration. `SLAB_ARTIFACTS=<dir>` reads the
@@ -68,7 +69,7 @@ fn digest(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
+fn run<E: MulField>(name: &str, runs: usize, hiding: bool, (tier_name, target, profile): (&str, BinTarget, BinZkProfile), dest: Destination) {
     let a = load(name);
     let c = LoadedSlabCircuit::from_slbc_bytes(&a.slbc).unwrap();
     let r = Recipe::from_bytes(&a.wrec).unwrap();
@@ -80,10 +81,13 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
     c.check_witness(&io, &w).unwrap();
     let plan = c.build_plan_at::<E>(&io).unwrap();
     let (table_bits, muls) = (plan.layout.bit_vars(), plan.mul_cos.iter().map(|m| m.rows()).sum::<usize>());
-    let (dest, ctx) = (Destination::Offchain, b"slab-widths".as_slice());
+    let ctx = b"slab-widths".as_slice();
     let tier = std::env::var("DSIG_CLMUL").unwrap_or_else(|_| dsig_binfield::clmul::clmul_tiers()[0].to_string());
     let mode = if hiding { "hiding" } else { "transparent" };
-    let head = format!("field {} mode {mode} clmul {tier} circuit {name} table 2^{table_bits} bits mul_rows {muls} runs {runs}", E::BITS);
+    let head = format!(
+        "field {} tier {tier_name} dest {dest:?} mode {mode} clmul {tier} circuit {name} table 2^{table_bits} bits mul_rows {muls} runs {runs}",
+        E::BITS
+    );
     let line = |times: &[f64], verify_ms: f64, bytes: &[u8], parts: String| {
         println!(
             "{head} prove_ms min {:.3} median {:.3} max {:.3} verify_ms {verify_ms:.3} proof_bytes {} {parts} digest {}",
@@ -95,7 +99,6 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
         )
     };
     if hiding {
-        let profile = BinZkProfile::Everyday80;
         let (proof, times) = timed(runs, || prove_slab_circuit_at::<E>(&c, &io, &w, ctx, profile, dest, &mut XofRng::from_seed([7; 32])).unwrap());
         let t0 = std::time::Instant::now();
         verify_slab_circuit_at::<E>(&c, &io, ctx, profile, dest, &proof).unwrap();
@@ -111,7 +114,6 @@ fn run<E: MulField>(name: &str, runs: usize, hiding: bool) {
         );
         line(&times, verify_ms, &proof.to_bytes(), parts);
     } else {
-        let target = BinTarget::Everyday80;
         let (proof, times) = timed(runs, || prove_slab_circuit_transparent_at::<E>(&c, &io, &w, ctx, target, dest, &mut XofRng::from_seed([7; 32])).unwrap());
         let t0 = std::time::Instant::now();
         verify_slab_circuit_transparent_at::<E>(&c, &io, ctx, target, dest, &proof).unwrap();
@@ -186,7 +188,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("rows") {
         return rows(args.get(2).expect("usage: slab_widths rows <path.slcl>"));
     }
-    let usage = "usage: slab_widths <320|192> <circuit> [runs] [transparent|hiding]";
+    let usage = "usage: slab_widths <320|192> <circuit> [runs] [transparent|hiding] [e80|c128|s128] [offchain|chain]";
     let field: usize = args.get(1).and_then(|s| s.parse().ok()).expect(usage);
     let name = args.get(2).expect(usage);
     let runs: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5).max(1);
@@ -195,9 +197,20 @@ fn main() {
         Some("hiding") => true,
         Some(_) => panic!("{usage}"),
     };
+    let tier = match args.get(5).map(String::as_str) {
+        None | Some("e80") => ("e80", BinTarget::Everyday80, BinZkProfile::Everyday80),
+        Some("c128") => ("c128", BinTarget::Common128, BinZkProfile::Common128),
+        Some("s128") => ("s128", BinTarget::Qrom128, BinZkProfile::Standard128),
+        Some(_) => panic!("{usage}"),
+    };
+    let dest = match args.get(6).map(String::as_str) {
+        None | Some("offchain") => Destination::Offchain,
+        Some("chain") => Destination::Chain,
+        Some(_) => panic!("{usage}"),
+    };
     match field {
-        320 => run::<BinExt>(name, runs, hiding),
-        192 => run::<BinExt192>(name, runs, hiding),
+        320 => run::<BinExt>(name, runs, hiding, tier, dest),
+        192 => run::<BinExt192>(name, runs, hiding, tier, dest),
         _ => panic!("{usage}"),
     }
 }
