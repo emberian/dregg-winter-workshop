@@ -232,20 +232,28 @@ fn mandatory_five_adversarial_1bit_attacks_are_100_percent_refused() {
 
     // =============================================================================================
     // ATTACK 2: Taken-branch `PC` redirect (skipping a signer or slippage check!)
-    // (a) Flip 1 bit in `AdjacentLinkCo` (`sbpf_step` lane-to-lane `PC` transition link) -> REFUSED!
+    // (a) Flip 1 bit in a call link (one instruction's call of the next one's region) -> REFUSED!
     // (b) Unsigned SPL Token transfer (`signer_flag = 0`): taken `JNE` branch returns error `r0 = 1`;
     //     attempting to claim `exit_code = 0` or redirect `PC` past the signer branch -> REFUSED!
     // =============================================================================================
-    let mut bad_pc_link = honest_proof.clone();
-    bad_pc_link
+    for link in 0..honest_proof.zk_proof.exec_links.len() {
+        let mut bad_pc_link = honest_proof.clone();
+        bad_pc_link.zk_proof.exec_links[link].tamper_for_test(|inner, _, _, _| inner.rv += BinExt::ONE);
+        assert!(
+            verify_sbpf_shard_zk(&bad_pc_link.public_io, &bad_pc_link, BinZkProfile::Everyday80).is_err(),
+            "Attack 2a (forged call link {link}, which carries the next slot and the registers) MUST be refused!"
+        );
+    }
+    let mut bad_chain = honest_proof.clone();
+    bad_chain
         .zk_proof
         .adjacent
         .as_mut()
-        .expect("active AdjacentLinkCo on sbpf_step")
+        .expect("the decode, opcode-table and hash chains are adjacent")
         .tamper_for_test(|inner, _, _, _| inner.groups[0].shift_vals[0] += BinExt::ONE);
     assert!(
-        verify_sbpf_shard_zk(&bad_pc_link.public_io, &bad_pc_link, BinZkProfile::Everyday80).is_err(),
-        "Attack 2a (forged AdjacentLinkCo PC transition between sBPF steps) MUST be refused!"
+        verify_sbpf_shard_zk(&bad_chain.public_io, &bad_chain, BinZkProfile::Everyday80).is_err(),
+        "Attack 2a' (forged step of the decode chain) MUST be refused!"
     );
 
     let mut unsigned_spl = build_spl_token_transfer_checked_workload(
@@ -357,6 +365,16 @@ fn mandatory_five_adversarial_1bit_attacks_are_100_percent_refused() {
         verify_sbpf_wave_zk(&spliced_wave, BinZkProfile::Everyday80).is_err(),
         "Attack 4b (splicing valid double-spend Shard 1 proof into wave tree) MUST be refused by verifier!"
     );
+
+    // =============================================================================================
+    // ATTACK 6: a lie in the decoded table (the region number, an operand index or the successor of
+    // the entry slot). The decode region compares every cell with its code word -> never `Ok`!
+    // =============================================================================================
+    let forged = adversarial::run_forged_decoded_slots(&honest_inp).expect("honest arena builds");
+    assert_eq!(forged.len(), 14);
+    for (bit, got) in forged {
+        assert!(!matches!(got, Ok(SemOutcome::Ok)), "Attack 6 (bit {bit} of a decoded slot) MUST be refused: {got:?}");
+    }
 
     // =============================================================================================
     // ATTACK 5: Mutated Public IO `(pre_state_commitment, post_state_commitment, exit_code, cu_used)`!
@@ -614,4 +632,53 @@ fn read_only_data_is_bound_to_the_program_digest() {
     moved[5] = moved.len() as u64 / 2;
     moved.extend(copy);
     assert_eq!(adversarial::run_arena(moved), Ok(SemOutcome::Trap));
+}
+
+/// Every opcode of every version, on operands at the edges of each family: the book's run ends with
+/// the tracer's registers (folded into `r0`).
+#[test]
+fn every_opcode_agrees_with_the_tracer() {
+    const EDGE: [u64; 7] = [0, 1, 7, 0x8000_0000, 0xFFFF_FFFF, 0x8000_0000_0000_0000, u64::MAX];
+    let mut ran = 0usize;
+    for ver in [SbpfVersion::V0, SbpfVersion::V1, SbpfVersion::V2, SbpfVersion::V3] {
+        for opc in 0u8..=255 {
+            // Calls and exits have tests of their own.
+            if matches!(opc, 0x85 | 0x8d | 0x95) {
+                continue;
+            }
+            for (k, &x) in EDGE.iter().enumerate() {
+                let y = EDGE[(k * 3 + opc as usize) % 7];
+                let imm = match opc {
+                    0xd4 | 0xdc => [16, 32, 64][k % 3],
+                    _ => [0i32, 1, -1, 31, 33, i32::MIN, 0x7FFF_FFFF][(k + opc as usize) % 7],
+                };
+                let mem = SBPF_MM_INPUT_START + 0x100 + k as u64;
+                let is_mem = if ver == SbpfVersion::V2 {
+                    matches!(opc, 0x2c | 0x3c | 0x8c | 0x9c | 0x27 | 0x37 | 0x87 | 0x97 | 0x2f | 0x3f | 0x8f | 0x9f)
+                } else {
+                    matches!(opc & 7, 1..=3)
+                };
+                let is_load = matches!(opc, 0x71 | 0x69 | 0x61 | 0x79 | 0x2c | 0x3c | 0x8c | 0x9c);
+                let (r2, r3) = if !is_mem { (x, y) } else if is_load { (x, mem) } else { (mem, y) };
+                let second = if opc == 0x18 { 0x1234_5678_0000_0000 } else { insn::mov64_imm(0, 5) };
+                let mut inp = program(
+                    ver,
+                    vec![sbpf_raw(opc, 2, 3, if is_mem { -8 } else { 1 }, imm), second, insn::xor64_reg(0, 2), insn::exit()],
+                );
+                inp.initial_regs[1] = r2;
+                inp.initial_regs[2] = r3;
+                // The input ends inside the word at 0x100, after the bytes the widest access reaches.
+                inp.layout.input_len = 0x106;
+                inp.initial_ram.insert(SBPF_MM_INPUT_START + 0xF8, 0x0123_4567_89AB_CDEF);
+                inp.initial_ram.insert(SBPF_MM_INPUT_START + 0x100, 0x0000_BA98_7654_3210);
+                if trace_sbpf_shard(&inp).is_ok() {
+                    execute_sbpf_shard_semvm(&inp, [1, 2, 3, 4])
+                        .unwrap_or_else(|e| panic!("{ver:?} {opc:#x} x={x:#x} y={y:#x} imm={imm}: {e:?}"));
+                    ran += 1;
+                }
+            }
+        }
+    }
+    println!("{ran} instruction instances agree");
+    assert!(ran > 2_000, "only {ran} instances ran");
 }

@@ -71,6 +71,8 @@ pub struct SbpfSysCfg {
     pub sysvars: Vec<([u8; 32], Vec<u8>)>,
     /// The running program, to which return data is attributed.
     pub program_id: [u8; 32],
+    /// The run's cross-program invocations, in order.
+    pub calls: Vec<super::cpi::SbpfCallRecord>,
 }
 
 impl Default for SbpfSysCfg {
@@ -82,6 +84,7 @@ impl Default for SbpfSysCfg {
             stack_height: 1,
             sysvars: Vec::new(),
             program_id: [0; 32],
+            calls: Vec::new(),
         }
     }
 }
@@ -148,6 +151,15 @@ pub fn syscall_ram_ops(
             }
             let w = call.accesses.iter().find(|x| x.write)?;
             ops.copy(w.vaddr, None, &w.bytes);
+        }
+        // A recorded call: `sbpf_rec_bytes`, one word a lane, the chunks read and then those written.
+        super::cpi::INVOKE_SIGNED_C | super::cpi::INVOKE_SIGNED_RUST => {
+            for x in call.accesses.iter().filter(|x| !x.write && is_ram(x.vaddr)) {
+                ops.read(x.vaddr, x.bytes.len() as u64);
+            }
+            for x in call.accesses.iter().filter(|x| x.write) {
+                ops.copy(x.vaddr, None, &x.bytes);
+            }
         }
         _ => return None,
     }
@@ -310,6 +322,23 @@ impl Machine<'_> {
             number::TRY_FIND_PROGRAM_ADDRESS => self.find_program_address(),
             _ => fault("unknown syscall"),
         }
+    }
+
+    /// A recorded call (Lean `recordSys`).
+    pub fn recorded(&mut self, number: u32, r: &super::cpi::SbpfCallRecord) -> Result<u64, SbpfZkError> {
+        if (r.number, r.args, r.spent) != (number, self.args, *self.cu) {
+            return fault("a call record of another call");
+        }
+        for (va, bytes) in &r.reads {
+            if self.read_slice(*va, bytes.len() as u64)? != *bytes {
+                return fault("memory is not what a call record read");
+            }
+        }
+        self.consume(r.units)?;
+        for (va, bytes) in &r.writes {
+            self.write_slice(*va, bytes)?;
+        }
+        Ok(r.r0)
     }
 
     // --- units and slices ---------------------------------------------------------------------

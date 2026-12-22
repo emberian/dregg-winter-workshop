@@ -389,6 +389,7 @@ fuse	dsig-slab	lib	-	wiring::linear_wiring_tests:: claim_batch::tests::	light	-	
 fz-slot	panzk-zkvm	lib	-	solana_slot::tests	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_zk_exec	-	-	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_syscalls	-	-	light	-	--nocapture
+sbpf-zk-exec	panzk-zkvm	test:sbpf_cpi_join	-	-	light	-	--nocapture
 fms-span	panzk-zkvm	lib	-	solana_slot::span::tests	light	-	--nocapture
 fms-span	dsig-slab	lib	-	wiring::block_wiring_tests::mark_progression_marks_the_blocks_its_runs_meet	light	-	--exact
 zolean-tactic	panzk-zkvm	lib	-	reflective_tactics::tests:: zolean_book_digests_match_lean_emitter	light	-	-

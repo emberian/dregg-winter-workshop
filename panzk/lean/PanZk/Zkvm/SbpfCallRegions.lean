@@ -1,5 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SbpfSyscalls
+import PanZk.Zkvm.SemBookLookFree
+import PanZk.Zkvm.SemVmBookDigest
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PanZk.Zkvm.SbpfCallRegions`: a recorded invocation in the sBPF chiplet book
@@ -205,4 +208,25 @@ def recSrcs : List SemSrc :=
 /-- The chiplet book with the syscall regions and the regions of a recorded call. -/
 def callBook : SemBook := { sbpfBook with name := "sbpf_zk_exec", srcs := sbpfBook.srcs ++ sysSrcs ++ recSrcs }
 
+/-- No region of the book is read by position. -/
+theorem callBook_noLook : callBook.srcs.all (fun s => s.ops.all PanZk.Zkvm.SemBookLookFree.sopNoLook) = true := by
+  decide +kernel
+
+theorem callBook_chainedRegions : chainedRegions callBook = [] :=
+  (PanZk.Zkvm.SemBookLookFree.chainedRegions_nil_of_noLook callBook callBook_noLook).1
+
+/-- Emit `sbpf_zk_exec.sembook` and the settlement circuit. -/
+def emitSbpfArtifacts (outDir : String) : IO Unit := do
+  IO.FS.createDirAll outDir
+  for r in callBook.regions do
+    IO.println s!"sbpf_zk_exec R_{r.src.regionId} ({r.src.name}): words={r.circuit.numWords} andRows={r.circuit.andRows.length} muls={r.circuit.mulRows.length} effects={r.effects.length}"
+  let bytes := encodeSemBook callBook
+  let path := s!"{outDir}/sbpf_zk_exec.sembook"
+  IO.FS.writeBinFile path bytes
+  let digest := String.join ((PanZk.Zkvm.SemVmBookDigest.bookDigest callBook).map PanZk.Zkvm.SemVmBookDigest.hexByte)
+  IO.println s!"EMITTED {path} (bytes={bytes.size}, digest={digest})"
+  emitSettlement outDir
+
 end PanZk.Zkvm.SbpfCallRegions
+
+#assert_std_axioms PanZk.Zkvm.SbpfCallRegions.callBook_chainedRegions

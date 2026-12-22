@@ -442,6 +442,7 @@ fn agrees_with_the_lean_word_machine() {
             initial_ram,
             layout,
             sys: SbpfSysCfg {
+                calls: vec![],
                 check_aligned: f[8] == "1",
                 input_host_base: num(9),
                 param_addr_restrict: f[10] == "1",

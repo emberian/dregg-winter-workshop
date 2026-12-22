@@ -95,6 +95,13 @@ root = "SolanaLiftRewriteCensus"
 name = "solana-lift-cell"
 root = "SolanaLiftCell"
 
+# The proved join (SolanaLift.Cpi.join) on the call records a prover made, against the prover's own
+# decision on each: `SBPF_CPI_CASES=FILE cargo test -p panzk-zkvm --test sbpf_cpi_join cases_for_lean`,
+# then `solana-cpi-join FILE`.
+[[lean_exe]]
+name = "solana-cpi-join"
+root = "SolanaCpiJoin"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
