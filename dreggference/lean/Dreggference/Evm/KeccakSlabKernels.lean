@@ -175,7 +175,8 @@ def fnTrAbsorbExtCd : Nat := 10
 def fnMleU64 : Nat := 11
 def fnEqFill : Nat := 12
 def fnEqEval : Nat := 13
-def kernelCount : Nat := 14
+def fnNibbles : Nat := 14
+def kernelCount : Nat := 15
 
 /-- The polynomial-basis `Ext3` at proof byte `i` (24 wire bytes). -/
 def pExt (i : EvmStmt) : EvmStmt := seqList [sw rW (cd (pAt i)), .callFn fnToPoly3, ld rW]
@@ -282,15 +283,32 @@ def fTrAbsorbExtCd : EvmFn := {
         sw rCnt (eSub (ld rCnt) (ld rKt))])])
 }
 
-/-- `rMle := sum_{bit j of rMleW} mem[rMleTbl + 32 j]` (branch-free). -/
+/-- The sixteen nibble tables of one 64-word table: entry `e` of table `n` is the sum of the words `4 n + k` over the
+bits `k` of `e`. -/
+def mNib : Nat := 0x6000
+
+/-- Fill the nibble tables from the 64 words at `rMleTbl`. Uses `rKt`, `rKu`. -/
+def fNibbles : EvmFn := {
+  name := "_nibbles"
+  body := seqList [
+    sw rKt (pushNat mNib), sw rKu (ld rMleTbl),
+    whileDo (eLt (ld rKt) (pushNat (mNib + 16 * 512))) (seqList (
+      [mstore (ld rKt) (pushNat 0)] ++
+      ((List.range 15).map fun i =>
+        let k := (i + 1).log2
+        mstore (eAdd (ld rKt) (pushNat (32 * (i + 1))))
+          (eXor (eMload (eAdd (ld rKt) (pushNat (32 * (i + 1 - 2 ^ k))))) (eMload (eAdd (ld rKu) (pushNat (32 * k)))))) ++
+      [sw rKt (eAdd (ld rKt) (pushNat 512)), sw rKu (eAdd (ld rKu) (pushNat 128))]))]
+}
+
+/-- Nibble `n` of `rMleW`, times 32. -/
+def nibbleOff (n : Nat) : EvmStmt :=
+  eAnd (if 4 * n < 5 then eShl (ld rMleW) (pushNat (5 - 4 * n)) else eShr (ld rMleW) (pushNat (4 * n - 5))) (pushNat 0x1e0)
+
+/-- `rMle := sum_{bit j of rMleW} T[j]` for the table `T` that `fNibbles` read (`rMleW < 2^64`). -/
 def fMleU64 : EvmFn := {
   name := "_mle_u64"
-  body := seqList [
-    sw rMle (pushNat 0), sw rKt (ld rMleTbl),
-    whileDo (ld rMleW) (seqList [
-      whenDo (eAnd (ld rMleW) (pushNat 1)) (sw rMle (eXor (ld rMle) (eMload (ld rKt)))),
-      sw rMleW (eShr (ld rMleW) (pushNat 1)),
-      sw rKt (eAdd (ld rKt) (pushNat 32))])]
+  body := sw rMle (xorList ((List.range 16).map fun n => eMload (eAdd (pushNat (mNib + 512 * n)) (nibbleOff n))))
 }
 
 /-- `eq` table: `mem[rEqDst + 32 x] := rEqOut * eq(r, x)` for `x < 2^rEqN`, `r` the words at
@@ -331,7 +349,7 @@ def fEqEval : EvmFn := {
 /-- The kernels, in index order. -/
 def kernelFns : Array EvmFn :=
   #[fInitPhi, fExtMul, fBswap64, fToPoly3, fTrAbsorbCd, fTrAbsorbMem, fTrSqueeze, fTrChal,
-    fTrChalNZ, fTrAbsorbU64, fTrAbsorbExtCd, fMleU64, fEqFill, fEqEval]
+    fTrChalNZ, fTrAbsorbU64, fTrAbsorbExtCd, fMleU64, fEqFill, fEqEval, fNibbles]
 
 /-! ## 5. Statement-level helpers for phase code -/
 
@@ -382,7 +400,8 @@ def kernelTestProg : EvmProg := {
       sw rEA (cd (pushNat 4)), sw rEB (cd (pushNat 36)), .callFn fnExtMul, returnWords [ld rER]]),
     ("mleU64(uint256,uint256[64])", seqList [
       calldataCopy (pushNat 0x4000) (pushNat 36) (pushNat 2048),
-      sw rMleW (cd (pushNat 4)), sw rMleTbl (pushNat 0x4000), .callFn fnMleU64, returnWords [ld rMle]]),
+      sw rMleTbl (pushNat 0x4000), .callFn fnNibbles,
+      sw rMleW (cd (pushNat 4)), .callFn fnMleU64, returnWords [ld rMle]]),
     -- transcript(bytes32 init, uint256 tag, bytes elems3, bytes elems11): mirrors the Rust KAT
     ("trKat(bytes32,bytes)", seqList [
       .callFn fnInitPhi,

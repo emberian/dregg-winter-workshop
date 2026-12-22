@@ -1,16 +1,15 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Erc8551Verifier
-import Dreggference.Evm.LowerBase
-import Dreggference.Evm.LowerKeccak
-import PanZk.Zkvm.WithdrawalScreen
+import PanZk.Zkvm.WithdrawalScreenBatch
+import PanZk.Zkvm.InferenceRefuteStep
 
 /-!
-# The statement of a screened claim
+# The statements of the claim verifier
 
-`Erc8551Verifier.checkScreen` hashes four words and asks the pinned proof verifier for a proof on that root. Here
-is what the root is of: `screen_root` says that it is the statement root of the screen circuit's public words for
-the claim's digest, the opened withdrawal and the opened verdict (`publicWords`), in the encoding that
-`KeccakSlabFront` hashes (`blockBytes`, `rootOf`).
+`Erc8551Verifier` hashes the public words of the proof it asks for out of the openings in its call data. Here is what those
+words are: `screen_holds`, `batch_holds` and `step_holds` say that the entries it hashes are the public words of the screen
+circuit, of the eight copies in the batch circuit and of the step circuit, for the opened withdrawals, units and verdicts.
+Then the circuits' keys.
 -/
 
 namespace Dreggference.Evm.Erc8551.Verifier
@@ -19,16 +18,6 @@ open Dsig.Compiler.SlabKeccak (le8 byteOf)
 open PanZk.Keccak.Keccak256Slab (bswap64 bswap64_le8)
 open Dreggference.Evm.P3WideTimes (word)
 set_option autoImplicit false
-
-/-! ## The encoding -/
-
-def idx (i : Nat) : Bytes := [UInt8.ofNat (i % 256), UInt8.ofNat (i / 256)]
-
-/-- One block of public words: their number, and each index with its word, all little-endian. -/
-def blockBytes (pub : List (Nat × BitVec 64)) : Bytes := idx pub.length ++ pub.flatMap fun e => idx e.1 ++ le8 e.2
-
-/-- `keccak (01 00 ‖ keccak block)`: the statement root of one block. -/
-def rootOf (block : Bytes) : Nat := keccakNat ([1, 0] ++ word (keccakNat block))
 
 /-! ## The opened claim -/
 
@@ -39,6 +28,7 @@ structure Opening where
   isNew : Nat
   verdict : Nat
   context : Nat
+  deriving Inhabited
 
 structure Opening.Ok (o : Opening) : Prop where
   recipient : o.recipient < 2 ^ 160
@@ -47,9 +37,12 @@ structure Opening.Ok (o : Opening) : Prop where
   isNew : o.isNew < 2
   verdict : o.verdict < 256
 
+/-- The hash of the withdrawal: the claim's input commitment. -/
+def Opening.input (o : Opening) : Nat := keccakNat (abi [o.recipient, o.amount, o.balance, o.isNew])
+def Opening.output (o : Opening) : Nat := keccakNat [UInt8.ofNat o.verdict]
+
 /-- The claim it opens, of a model and a policy. -/
-def Opening.claim (o : Opening) (model policy : Nat) : Claim :=
-  ⟨model, keccakNat (abi [o.recipient, o.amount, o.balance, o.isNew]), keccakNat [UInt8.ofNat o.verdict], policy, o.context⟩
+def Opening.claim (o : Opening) (model policy : Nat) : Claim := ⟨model, o.input, o.output, policy, o.context⟩
 
 /-- The withdrawal as the circuit reads it. -/
 def Opening.withdrawal (o : Opening) : PanZk.Zkvm.WithdrawalScreen.Withdrawal where
@@ -60,232 +53,163 @@ def Opening.withdrawal (o : Opening) : PanZk.Zkvm.WithdrawalScreen.Withdrawal wh
   balance := BitVec.ofNat 64 (o.balance / 2 ^ 40)
   isNew := if o.isNew = 0 then 0#64 else BitVec.allOnes 64
 
+/-- The withdrawal and the verdict as the circuit's words. -/
+def Opening.screening (o : Opening) : PanZk.Zkvm.WithdrawalScreen.Screening := (o.withdrawal, BitVec.ofNat 64 o.verdict)
+
+theorem Opening.Ok.small {o : Opening} (h : o.Ok) : o.withdrawal.amount.toNat < 2 ^ 56 ∧ o.withdrawal.balance.toNat < 2 ^ 56 := by
+  have h1 := h.amount; have h2 := h.balance
+  simp only [Opening.withdrawal, BitVec.toNat_ofNat]
+  omega
+
 /-- A digest as the four words of its bytes. -/
 def digestWords (d : Nat) : List (BitVec 64) :=
   [bswap64 (BitVec.ofNat 64 (d / 2 ^ 192)), bswap64 (BitVec.ofNat 64 (d / 2 ^ 128)), bswap64 (BitVec.ofNat 64 (d / 2 ^ 64)),
     bswap64 (BitVec.ofNat 64 d)]
 
-/-- The screen's public words. -/
-def publicWords (d : Nat) (o : Opening) : List (BitVec 64) := digestWords d ++ o.withdrawal.words ++ [BitVec.ofNat 64 o.verdict]
+/-! ## Public words -/
 
-/-- With their indices: the first ten, and the verdict's. -/
-def publicPairs (last d : Nat) (o : Opening) : List (Nat × BitVec 64) := ((List.range 10) ++ [last]).zip (publicWords d o)
+def digestPairs (d : Nat) : List (Nat × BitVec 64) := (List.range 4).zip (digestWords d)
 
-/-! ## Bytes and numbers -/
+def withdrawalPairs (w : Nat) (o : Opening) : List (Nat × BitVec 64) :=
+  [(w + 4, o.withdrawal.r0), (w + 5, o.withdrawal.r1), (w + 6, o.withdrawal.r2), (w + 7, o.withdrawal.amount), (w + 8, o.withdrawal.balance),
+    (w + 9, o.withdrawal.isNew)]
 
-theorem keccak_lt (b : Bytes) : keccakNat b < 2 ^ 256 := U256.toNat_lt _
+/-- A screen's public words but the digest, for the copy whose words start at `w`. -/
+def screenPairs (p : Params) (w : Nat) (o : Opening) : List (Nat × BitVec 64) := withdrawalPairs w o ++ [(w + p.verdictWord, BitVec.ofNat 64 o.verdict)]
 
-theorem word_toNat {b : Bytes} (h : b.length = 32) : word (Bytes.toNat b) = b := by
-  have e := Sym.toBytes_toU256 b h
-  have n : Nat.toU256 (Bytes.toNat b) = Bytes.toU256 b := by
-    apply U256.toNat_inj
-    rw [Sym.toNat_lit_small (by have := Bytes.toNat_lt b; rw [h] at this; simpa using this), ← Sym.toNat_toBytes (Bytes.toU256 b), e]
-  show (Nat.toU256 (Bytes.toNat b)).toBytes = b
-  rw [n, e]
+/-- The public words of a proof for one claim. -/
+def publicPairs (p : Params) (d : Nat) (o : Opening) : List (Nat × BitVec 64) := digestPairs d ++ screenPairs p 0 o
 
-theorem le8_length (v : BitVec 64) : (le8 v).length = 8 := rfl
+/-- The public words of a proof for a batch: each copy's. -/
+def batchPairs (p : Params) (os : Nat → Opening) : List (Nat × BitVec 64) :=
+  (List.range (2 ^ batchLog)).flatMap fun k => screenPairs p (k * p.stride) (os k)
 
-theorem toNat_le8 (v : BitVec 64) : Bytes.toNat (le8 v) = v.toNat % 2 ^ 8 * 2 ^ 56 + v.toNat / 2 ^ 8 % 2 ^ 8 * 2 ^ 48 +
-    v.toNat / 2 ^ 16 % 2 ^ 8 * 2 ^ 40 + v.toNat / 2 ^ 24 % 2 ^ 8 * 2 ^ 32 + v.toNat / 2 ^ 32 % 2 ^ 8 * 2 ^ 24 +
-    v.toNat / 2 ^ 40 % 2 ^ 8 * 2 ^ 16 + v.toNat / 2 ^ 48 % 2 ^ 8 * 2 ^ 8 + v.toNat / 2 ^ 56 % 2 ^ 8 := by
-  simp only [le8, byteOf, Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat']
-  simp only [Nat.mul_zero, Nat.pow_zero, Nat.div_one, Nat.reduceMul, Nat.reducePow]
-  omega
+/-- What a refutation opens: a withdrawal with a verdict, units `a` before the output layer and `b` after the hidden one. -/
+structure StepOpening where
+  x : Opening
+  a : List Nat
+  b : List Nat
 
-theorem toNat_be8 (n : Nat) : Bytes.toNat (le8 (bswap64 (BitVec.ofNat 64 n))) = n % 2 ^ 64 := by
-  rw [bswap64_le8]
-  simp only [le8, byteOf, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, Bytes.toNat, Bytes.toNat.go,
-    UInt8.toNat_ofNat', BitVec.toNat_ofNat]
-  simp only [Nat.mul_zero, Nat.pow_zero, Nat.div_one, Nat.reduceMul, Nat.reducePow]
-  omega
+structure StepOpening.Ok (o : StepOpening) : Prop where
+  x : o.x.Ok
+  la : o.a.length = 3
+  lb : o.b.length = 3
+  a : ∀ n ∈ o.a, n ≤ 2 ^ 30
+  b : ∀ n ∈ o.b, n ≤ 2 ^ 30
 
-theorem toNat_idx {i : Nat} (h : i < 2 ^ 16) : Bytes.toNat (idx i) = le16 i := by
-  simp only [idx, Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat', le16]
-  omega
+/-- The commitment to the state before a layer, and after it. -/
+def StepOpening.before (o : StepOpening) (layer : Nat) : Nat := if layer = 0 then o.x.input else keccakNat (abi o.a)
+def StepOpening.after (o : StepOpening) (layer : Nat) : Nat := if layer = 0 then keccakNat (abi o.b) else o.x.output
 
-/-- The two words whose first 34 bytes are `01 00 ‖ keccak b`. -/
-theorem root_words (b : Bytes) : keccakNat ((abi [0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16, keccakNat b * 2 ^ 240 % 2 ^ 256]).take 34) = rootOf b := by
-  have k := keccak_lt b
-  let p0 : Bytes := [1, 0] ++ (word (keccakNat b)).take 30
-  let p1 : Bytes := (word (keccakNat b)).drop 30 ++ List.replicate 30 0
-  have wl : (word (keccakNat b)).length = 32 := rfl
-  have wn : Bytes.toNat (word (keccakNat b)) = keccakNat b := by
-    show Bytes.toNat (Nat.toU256 (keccakNat b)).toBytes = _
-    rw [Sym.toNat_toBytes, Sym.toNat_lit_small k]
-  have hd : ((word (keccakNat b)).drop 30).length = 2 := by rw [List.length_drop, wl]
-  have ht : ((word (keccakNat b)).take 30).length = 30 := by rw [List.length_take, wl]; rfl
-  have cut := wn
-  rw [← List.take_append_drop 30 (word (keccakNat b)), toNat_append, hd] at cut
-  have m1 := Bytes.toNat_lt ((word (keccakNat b)).drop 30)
-  rw [hd] at m1
-  have e0 : 0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16 = Bytes.toNat p0 := by
-    simp only [p0]; rw [toNat_append, ht, show Bytes.toNat [1, 0] = 256 by decide, show 0x0100 * 2 ^ 240 = 256 * 256 ^ 30 by decide]
-    generalize Bytes.toNat ((word (keccakNat b)).take 30) = x at cut ⊢
-    generalize Bytes.toNat ((word (keccakNat b)).drop 30) = y at cut m1 ⊢
-    congr 1; omega
-  have e1 : keccakNat b * 2 ^ 240 % 2 ^ 256 = Bytes.toNat p1 := by
-    simp only [p1]; rw [toNat_append, List.length_replicate, show Bytes.toNat (List.replicate 30 0) = 0 by decide]; omega
-  rw [e0, e1]
-  simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-  rw [word_toNat (b := p0) (by simp [p0, ht]), word_toNat (b := p1) (by simp [p1, hd])]
-  unfold rootOf; congr 1
+/-- The public words of a step's proof. -/
+def stepPairs (p : Params) (d : Nat) (o : StepOpening) : List (Nat × BitVec 64) :=
+  digestPairs d ++ withdrawalPairs 0 o.x ++ ([10, 11, 12, p.stepUnit 0, p.stepUnit 1, p.stepUnit 2, p.stepVerdict].zip
+    ((o.a ++ o.b ++ [o.x.verdict]).map (BitVec.ofNat 64)))
 
-/-! ## The four words -/
+/-! ## The entries are these words -/
 
 section
-variable {ctx : CallContext} {σ : St}
+variable {ctx : CallContext} {σ : St} {p : Params}
 
-/-- The value of `swapE`: the number whose bytes are those of the units, lowest first. -/
-theorem swapE_ev {e : Exp} {x : Nat} (h : e.ev ctx σ = x) (hx : x < 2 ^ 96) :
-    (swapE e).ev ctx σ = Bytes.toNat (le8 (BitVec.ofNat 64 (x / 2 ^ 40))) := by
-  rw [toNat_le8]
-  have f : ∀ t, t < 7 → (shl (field e (40 + 8 * t) 8) (8 * (7 - t))).ev ctx σ = x / 2 ^ 40 / 2 ^ (8 * t) % 2 ^ 8 * 2 ^ (8 * (7 - t)) := by
-    intro t ht
-    rw [ev_shl _ _ (by omega), ev_field _ _ (by omega) (by omega), h, Nat.div_div_eq_div_mul, ← Nat.pow_add, Nat.mod_eq_of_lt]
-    have h1 : x / 2 ^ (40 + 8 * t) % 2 ^ 8 < 2 ^ 8 := Nat.mod_lt _ (by decide)
-    calc _ < 2 ^ 8 * 2 ^ (8 * (7 - t)) := Nat.mul_lt_mul_of_pos_right h1 (Nat.two_pow_pos _)
-      _ = 2 ^ (8 + 8 * (7 - t)) := (Nat.pow_add ..).symm
-      _ ≤ 2 ^ 256 := Nat.pow_le_pow_right (by decide) (by omega)
-  simp only [swapE, show List.range 7 = [0, 1, 2, 3, 4, 5, 6] from rfl, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
-  simp only [ev_add, ev_lit, f 0 (by decide), f 1 (by decide), f 2 (by decide), f 3 (by decide), f 4 (by decide), f 5 (by decide), f 6 (by decide),
-    BitVec.toNat_ofNat]
-  have hy : x / 2 ^ 40 < 2 ^ 56 := by omega
-  generalize x / 2 ^ 40 = y at hy ⊢
-  rw [Nat.mod_eq_of_lt (show y < 2 ^ 64 by omega), show y / 2 ^ 56 = 0 from Nat.div_eq_of_lt hy]
-  have lt : ∀ k, y / 2 ^ k % 2 ^ 8 < 2 ^ 8 := fun k => Nat.mod_lt _ (by decide)
-  have l0 := lt 0; have l1 := lt 8; have l2 := lt 16; have l3 := lt 24; have l4 := lt 32; have l5 := lt 40; have l6 := lt 48
-  simp only [Nat.mul_zero, Nat.pow_zero, Nat.div_one, Nat.reduceMul, Nat.reduceSub, Nat.zero_mod] at l0 ⊢
-  generalize y % 2 ^ 8 = b0 at *
-  generalize y / 2 ^ 8 % 2 ^ 8 = b1 at *
-  generalize y / 2 ^ 16 % 2 ^ 8 = b2 at *
-  generalize y / 2 ^ 24 % 2 ^ 8 = b3 at *
-  generalize y / 2 ^ 32 % 2 ^ 8 = b4 at *
-  generalize y / 2 ^ 40 % 2 ^ 8 = b5 at *
-  generalize y / 2 ^ 48 % 2 ^ 8 = b6 at *
-  omega
+/-- The opening at `v b + o`. -/
+def openAt (ctx : CallContext) (σ : St) (b : Fin 48) (o : Nat) : Opening :=
+  ⟨(at' b o 0).ev ctx σ, (at' b o 1).ev ctx σ, (at' b o 2).ev ctx σ, (at' b o 3).ev ctx σ, (at' b o 4).ev ctx σ, (at' b o 5).ev ctx σ⟩
 
-theorem limbE_ev {e : Exp} {x k : Nat} (h : e.ev ctx σ = x) (hk : k < 4) : (limbE e k).ev ctx σ = x / 2 ^ (64 * k) % 2 ^ 64 := by
-  rw [limbE, ev_field _ _ (by omega) (by omega), h]
+/-- The step at `v 10`. -/
+def stepAt (ctx : CallContext) (σ : St) : StepOpening :=
+  ⟨{ openAt ctx σ 10 0 with verdict := (at' 10 0 10).ev ctx σ, context := 0 }, [(at' 10 0 4).ev ctx σ, (at' 10 0 5).ev ctx σ, (at' 10 0 6).ev ctx σ],
+    [(at' 10 0 7).ev ctx σ, (at' 10 0 8).ev ctx σ, (at' 10 0 9).ev ctx σ]⟩
 
-theorem toNat_app (a b : Bytes) (n : Nat) (h : b.length = n) : Bytes.toNat (a ++ b) = Bytes.toNat a * 256 ^ n + Bytes.toNat b := by
-  rw [toNat_append, h]
+theorem digest_holds {e : Exp} {d : Nat} (h : e.ev ctx σ = d) : Holds ctx σ (digestEntries e) (digestPairs d) := by
+  have l := fun k (hk : k < 4) => limbE_ev (ctx := ctx) (σ := σ) (k := k) h hk
+  refine ⟨⟨rfl, by decide, l 3 (by decide)⟩, ⟨rfl, by decide, l 2 (by decide)⟩, ⟨rfl, by decide, l 1 (by decide)⟩, ⟨rfl, by decide, ?_⟩, trivial⟩
+  rw [l 0 (by decide), Nat.mul_zero, Nat.pow_zero, Nat.div_one]
 
-/-- The flag's eight bytes, as two and six. -/
-theorem flag_bytes (n : Nat) : le8 (if n = 0 then 0#64 else BitVec.allOnes 64) =
-    List.replicate 2 (if n = 0 then 0 else 255) ++ List.replicate 6 (if n = 0 then 0 else 255) := by
-  split <;> decide
+theorem withdrawal_holds {b : Fin 48} {o : Nat} {x : Opening} (e0 : (at' b o 0).ev ctx σ = x.recipient) (e1 : (at' b o 1).ev ctx σ = x.amount)
+    (e2 : (at' b o 2).ev ctx σ = x.balance) (e3 : (at' b o 3).ev ctx σ = x.isNew) (ok : x.Ok) {w : Nat} (hw : w < 2 ^ 15) :
+    Holds ctx σ (withdrawalEntries w b o) (withdrawalPairs w x) := by
+  have l := fun k (hk : k < 4) => limbE_ev (ctx := ctx) (σ := σ) (k := k) e0 hk
+  refine ⟨⟨rfl, by omega, l 2 (by decide)⟩, ⟨rfl, by omega, l 1 (by decide)⟩, ⟨rfl, by omega, ?_⟩, ⟨rfl, by omega, swap7_ev e1 ok.amount⟩,
+    ⟨rfl, by omega, swap7_ev e2 ok.balance⟩, ⟨rfl, by omega, flag_ev e3 ok.isNew⟩, trivial⟩
+  rw [l 0 (by decide), Nat.mul_zero, Nat.pow_zero, Nat.div_one]; rfl
 
-theorem ev_mul_lit (a : Exp) (n : Nat) : (a * .lit n).ev ctx σ = a.ev ctx σ * (n % 2 ^ 256) % 2 ^ 256 := rfl
+theorem copy_holds {b : Fin 48} {o w : Nat} (ok : (openAt ctx σ b o).Ok) (hw : w < 2 ^ 15) :
+    Holds ctx σ (screenEntries p w b o) (screenPairs p w (openAt ctx σ b o)) :=
+  (withdrawal_holds rfl rfl rfl rfl ok hw).append ⟨⟨rfl, by have := p.words_lt.1; omega, byte_ev rfl ok.verdict⟩, trivial⟩
 
-/-- **The hashed words are the public words' block.** -/
-theorem screenWords_bytes {last : Nat} (hl : last < 2 ^ 16) {d : Nat} {o : Opening} (ok : o.Ok) {ed er ea eb en ev' : Exp}
-    (hd : ed.ev ctx σ = d) (hd' : d < 2 ^ 256) (hr : er.ev ctx σ = o.recipient) (ha : ea.ev ctx σ = o.amount) (hb : eb.ev ctx σ = o.balance)
-    (hn : en.ev ctx σ = o.isNew) (hv : ev'.ev ctx σ = o.verdict) :
-    (abi ((Args.ofList (screenWords last ed er ea eb en ev')).ev ctx σ)).take 112 = blockBytes (publicPairs last d o) := by
-  have b0 := @toNat_be8
-  let f : UInt8 := if o.isNew = 0 then 0 else 255
-  let p0 : Bytes := idx 11 ++ (idx 0 ++ (le8 (bswap64 (BitVec.ofNat 64 (d / 2 ^ 192))) ++ (idx 1 ++ (le8 (bswap64 (BitVec.ofNat 64 (d / 2 ^ 128))) ++
-    (idx 2 ++ le8 (bswap64 (BitVec.ofNat 64 (d / 2 ^ 64))))))))
-  let p1 : Bytes := idx 3 ++ (le8 (bswap64 (BitVec.ofNat 64 d)) ++ (idx 4 ++ (le8 (bswap64 (BitVec.ofNat 64 (o.recipient / 2 ^ 128))) ++ (idx 5 ++
-    (le8 (bswap64 (BitVec.ofNat 64 (o.recipient / 2 ^ 64))) ++ idx 6)))))
-  let p2 : Bytes := le8 (bswap64 (BitVec.ofNat 64 o.recipient)) ++ (idx 7 ++ (le8 (BitVec.ofNat 64 (o.amount / 2 ^ 40)) ++ (idx 8 ++
-    (le8 (BitVec.ofNat 64 (o.balance / 2 ^ 40)) ++ (idx 9 ++ List.replicate 2 f)))))
-  let p3 : Bytes := List.replicate 6 f ++ (idx last ++ (le8 (BitVec.ofNat 64 o.verdict) ++ List.replicate 16 0))
-  obtain ⟨o1, o2, o3, o4, o5⟩ := ok
-  have hf2 : Bytes.toNat (List.replicate 2 f) = o.isNew * (2 ^ 16 - 1) := by
-    show Bytes.toNat (List.replicate 2 (if o.isNew = 0 then 0 else 255)) = _
-    rcases (by omega : o.isNew = 0 ∨ o.isNew = 1) with h | h <;> rw [h] <;> decide
-  have hf6 : Bytes.toNat (List.replicate 6 f) = o.isNew * (2 ^ 48 - 1) := by
-    show Bytes.toNat (List.replicate 6 (if o.isNew = 0 then 0 else 255)) = _
-    rcases (by omega : o.isNew = 0 ∨ o.isNew = 1) with h | h <;> rw [h] <;> decide
-  have hz : Bytes.toNat (List.replicate 16 0) = 0 := by decide
-  have hvb : Bytes.toNat (le8 (BitVec.ofNat 64 o.verdict)) = o.verdict * 2 ^ 56 := by
-    rw [toNat_le8, BitVec.toNat_ofNat]; omega
-  have l2 : ∀ i, (idx i).length = 2 := fun _ => rfl
-  have i := @toNat_idx
-  have s1 := swapE_ev (ctx := ctx) (σ := σ) ha o2
-  have s2 := swapE_ev (ctx := ctx) (σ := σ) hb o3
-  have m1 := Bytes.toNat_lt (le8 (BitVec.ofNat 64 (o.amount / 2 ^ 40)))
-  have m2 := Bytes.toNat_lt (le8 (BitVec.ofNat 64 (o.balance / 2 ^ 40)))
-  rw [le8_length] at m1 m2
-  have hl' : le16 last < 2 ^ 16 := by rw [← i hl]; have := Bytes.toNat_lt (idx last); rw [l2] at this; simpa using this
-  have e : (Args.ofList (screenWords last ed er ea eb en ev')).ev ctx σ = [Bytes.toNat p0, Bytes.toNat p1, Bytes.toNat p2, Bytes.toNat p3] := by
-    simp only [screenWords, Args.ofList, Args.ev, List.cons.injEq, and_true]
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · simp only [p0]
-      simp only [toNat_append, List.length_append, l2, le8_length, b0, i (show 11 < 2 ^ 16 by decide), i (show 0 < 2 ^ 16 by decide),
-        i (show 1 < 2 ^ 16 by decide), i (show 2 < 2 ^ 16 by decide), ev_add, ev_lit]
-      rw [ev_shl _ _ (by omega), ev_shl _ _ (by omega), limbE_ev hd (by omega), limbE_ev hd (by omega), limbE_ev hd (by omega)]
-      have a1 : d / 2 ^ (64 * 3) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      have a2 : d / 2 ^ (64 * 2) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      have a3 : d / 2 ^ (64 * 1) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      simp only [le16, Nat.reduceMul] at a1 a2 a3 ⊢
-      generalize d / 2 ^ 192 % 2 ^ 64 = x1 at *
-      generalize d / 2 ^ 128 % 2 ^ 64 = x2 at *
-      generalize d / 2 ^ 64 % 2 ^ 64 = x3 at *
-      omega
-    · simp only [p1]
-      simp only [toNat_append, List.length_append, l2, le8_length, b0, i (show 3 < 2 ^ 16 by decide), i (show 4 < 2 ^ 16 by decide),
-        i (show 5 < 2 ^ 16 by decide), i (show 6 < 2 ^ 16 by decide), ev_add, ev_lit]
-      rw [ev_shl _ _ (by omega), ev_shl _ _ (by omega), ev_shl _ _ (by omega), limbE_ev hd (by omega), limbE_ev hr (by omega), limbE_ev hr (by omega)]
-      have a1 : d / 2 ^ (64 * 0) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      have a2 : o.recipient / 2 ^ (64 * 2) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      have a3 : o.recipient / 2 ^ (64 * 1) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      simp only [le16, Nat.reduceMul, Nat.pow_zero, Nat.div_one] at a1 a2 a3 ⊢
-      generalize d % 2 ^ 64 = x1 at *
-      generalize o.recipient / 2 ^ 128 % 2 ^ 64 = x2 at *
-      generalize o.recipient / 2 ^ 64 % 2 ^ 64 = x3 at *
-      omega
-    · simp only [p2]
-      simp only [toNat_append, List.length_append, List.length_replicate, l2, le8_length, b0, hf2, i (show 7 < 2 ^ 16 by decide), i (show 8 < 2 ^ 16 by decide),
-        i (show 9 < 2 ^ 16 by decide), ev_add, ev_lit, ev_mul_lit]
-      rw [ev_shl _ _ (by omega), ev_shl _ _ (by omega), ev_shl _ _ (by omega), limbE_ev hr (by omega), s1, s2, hn]
-      have a1 : o.recipient / 2 ^ (64 * 0) % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
-      simp only [le16, Nat.reduceMul, Nat.pow_zero, Nat.div_one] at a1 ⊢
-      generalize o.recipient % 2 ^ 64 = x1 at *
-      generalize Bytes.toNat (le8 (BitVec.ofNat 64 (o.amount / 2 ^ 40))) = x2 at *
-      generalize Bytes.toNat (le8 (BitVec.ofNat 64 (o.balance / 2 ^ 40))) = x3 at *
-      omega
-    · simp only [p3]
-      simp only [toNat_append, List.length_append, List.length_replicate, l2, le8_length, hf6, hz, hvb, i hl, ev_add, ev_lit]
-      rw [ev_shl _ _ (by omega), ev_shl _ _ (by omega), ev_mul_lit, hn, hv]
-      generalize le16 last = x1 at *
-      omega
-  rw [e]
+/-- **The words of one claim.** -/
+theorem screen_holds {e : Exp} {d : Nat} (h : e.ev ctx σ = d) {b : Fin 48} {o : Nat} (ok : (openAt ctx σ b o).Ok) :
+    Holds ctx σ (digestEntries e ++ screenEntries p 0 b o) (publicPairs p d (openAt ctx σ b o)) :=
+  (digest_holds h).append (copy_holds ok (by decide))
+
+/-- **The words of a batch.** -/
+theorem batch_holds {b : Fin 48} (ok : ∀ k, k < 2 ^ batchLog → (openAt ctx σ b (192 * k)).Ok) :
+    Holds ctx σ ((List.range (2 ^ batchLog)).flatMap fun k => screenEntries p (k * p.stride) b (192 * k)) (batchPairs p fun k => openAt ctx σ b (192 * k)) := by
+  refine Holds.flatMap fun k hk => copy_holds (ok k (List.mem_range.1 hk)) ?_
+  have h1 := List.mem_range.1 hk
+  have h2 := p.words_lt.2.1
+  have h1 : k ≤ 7 := by simp only [batchLog] at h1; omega
+  have := Nat.mul_le_mul h1 h2; omega
+
+/-- **The words of a step.** -/
+theorem step_holds {e : Exp} {d : Nat} (h : e.ev ctx σ = d) (ok : (stepAt ctx σ).Ok) : Holds ctx σ (stepEntries p e) (stepPairs p d (stepAt ctx σ)) := by
+  have w := p.words_lt.2.2
+  have sa : ∀ i, (at' 10 0 i).ev ctx σ ≤ 2 ^ 30 → (swapE (at' 10 0 i) 0 4).ev ctx σ = Bytes.toNat (le8 (BitVec.ofNat 64 ((at' 10 0 i).ev ctx σ))) :=
+    fun i hi => swap4_ev rfl (by omega)
+  have a := ok.a; have b := ok.b
+  simp only [stepAt, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at a b
+  refine ((digest_holds h).append (withdrawal_holds rfl rfl rfl rfl ok.x (by decide))).append ?_
+  exact ⟨⟨rfl, by decide, sa 4 a.1⟩, ⟨rfl, by decide, sa 5 a.2.1⟩, ⟨rfl, by decide, sa 6 a.2.2⟩, ⟨rfl, w.1 0, sa 7 b.1⟩, ⟨rfl, w.1 1, sa 8 b.2.1⟩,
+    ⟨rfl, w.1 2, sa 9 b.2.2⟩, ⟨rfl, w.2, byte_ev rfl ok.x.verdict⟩, trivial⟩
+
+theorem one_byte {n : Nat} (h : n < 256) : (abi [n * 2 ^ 248 % 2 ^ 256]).take 1 = [UInt8.ofNat n] := by
+  have t : Bytes.toNat ([UInt8.ofNat n] ++ List.replicate 31 0) = n * 2 ^ 248 % 2 ^ 256 := by
+    rw [Dreggference.Evm.P3OrdinaryRun.toNat_append, show Bytes.toNat (List.replicate 31 0) = 0 by decide]
+    simp only [Bytes.toNat, Bytes.toNat.go, UInt8.toNat_ofNat', List.length_replicate]; omega
+  rw [← t]
   simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-  rw [word_toNat (b := p0) rfl, word_toNat (b := p1) rfl, word_toNat (b := p2) rfl, word_toNat (b := p3) rfl]
-  have fb := flag_bytes o.isNew
-  simp only [blockBytes, publicPairs, publicWords, digestWords, Opening.withdrawal, PanZk.Zkvm.WithdrawalScreen.Withdrawal.words,
-    show List.range 10 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] from rfl, List.cons_append, List.nil_append, List.zip_cons_cons, List.zip_nil_right,
-    List.flatMap_cons, List.flatMap_nil, List.length_cons, List.length_nil, fb]
-  simp only [p0, p1, p2, p3, List.append_assoc, List.append_nil]
-  rfl
+  rw [word_toNat (by simp)]; rfl
 
-theorem rootE_ev {e : Exp} {b : Bytes} (h : e.ev ctx σ = keccakNat b) : (rootE e).ev ctx σ = rootOf b := by
-  have k := keccak_lt b
-  show keccakNat ((abi [(Exp.lit (0x0100 * 2 ^ 240) + shr e 16).ev ctx σ, (shl e 240).ev ctx σ]).take 34) = _
-  rw [ev_add, ev_lit, ev_shr _ _ (by omega), ev_shl _ _ (by omega), h,
-    show (0x0100 * 2 ^ 240 % 2 ^ 256 + keccakNat b / 2 ^ 16) % 2 ^ 256 = 0x0100 * 2 ^ 240 + keccakNat b / 2 ^ 16 by omega]
-  exact root_words b
+theorem verdictE_ev {e : Exp} (h : e.ev ctx σ < 256) : (verdictE e).ev ctx σ = keccakNat [UInt8.ofNat (e.ev ctx σ)] := by
+  rw [verdictE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [ev_shl _ _ (by omega), one_byte h]
+
+theorem inputE_ev (b : Fin 48) (o : Nat) : (inputE b o).ev ctx σ = (openAt ctx σ b o).input := by
+  rw [inputE, ev_hash]; simp only [Args.ofList, Args.ev]; rw [abi_take (by simp)]; rfl
+
+/-- The hashed claim is the opened one. -/
+theorem digestE_ev {b : Fin 48} {o : Nat} (h : (openAt ctx σ b o).verdict < 256) :
+    (digestE p b o).ev ctx σ = ((openAt ctx σ b o).claim p.model p.policy).digest := by
+  rw [digestE, ev_hash]
+  simp only [Args.ofList, Args.ev]
+  rw [abi_take (by simp), inputE_ev, verdictE_ev h, ev_lit, ev_lit, ev_lit, Nat.mod_eq_of_lt p.keys_lt.2.2.2.1, Nat.mod_eq_of_lt p.keys_lt.2.2.2.2]
+  rfl
 
 end
 
-/-! ## The circuit's key -/
+/-! ## The circuits' keys -/
 
-open PanZk.Zkvm.WithdrawalScreen (Model screenCircuit policy)
+open PanZk.Zkvm.WithdrawalScreen (Model screenCircuit stepCircuit batchCircuit policy)
 
-/-- A key's payload: the circuit's `WPRG` bytes behind their length, and no lookup table. -/
-def vkPayload (wprg : ByteArray) : Bytes :=
-  (List.range 4).map (fun i => UInt8.ofNat (wprg.size / 256 ^ i)) ++ wprg.data.toList ++ [0, 0, 0, 0]
+/-- A key's payload: a circuit's `WPRG` bytes behind their length, and `RPT ‖ k` when the key is of `2^k` copies of it. -/
+def vkPayload (wprg : ByteArray) (k : Nat) : Bytes :=
+  (List.range 4).map (fun i => UInt8.ofNat (wprg.size / 256 ^ i)) ++ wprg.data.toList ++ (if k = 0 then [0, 0, 0, 0] else [0x52, 0x50, 0x54, UInt8.ofNat k])
 
 /-- The verdict is the last word. -/
 def screenVerdict (m : Model) : Nat := (screenCircuit m).numWords - 1
 
 def screenWprg (m : Model) : ByteArray := PanZk.Pool.PoolSpend.encodeSlabCircuitWprg (screenCircuit m) 10 (screenVerdict m) 1
+def stepWprg (m : Model) : ByteArray := PanZk.Pool.PoolSpend.encodeSlabCircuitWprg (stepCircuit m) 13 0 0
 
-def screenVk (m : Model) : Nat := keccakNat (vkPayload (screenWprg m))
+def screenVk (m : Model) : Nat := keccakNat (vkPayload (screenWprg m) 0)
+/-- The key of `batchCircuit m batchLog`. -/
+def batchKey (m : Model) : Nat := keccakNat (vkPayload (screenWprg m) batchLog)
+def stepKey (m : Model) : Nat := keccakNat (vkPayload (stepWprg m) 0)
 
-theorem policy_words : (screenCircuit policy).pubIoWords = List.range 10 ++ [screenVerdict policy] ∧ screenVerdict policy = 59 := by decide
+/-- The public words of the policy's circuits, in the order in which the contract hashes them. -/
+theorem policy_words : (screenCircuit policy).pubIoWords = List.range 10 ++ [59] ∧ screenVerdict policy = 59 ∧
+    (batchCircuit policy batchLog).pubIoWords = (List.range (2 ^ batchLog)).flatMap (fun k => [4, 5, 6, 7, 8, 9, 59].map (k * 64 + ·)) := by decide +kernel
+
+theorem policy_step_words : (stepCircuit policy).pubIoWords = List.range 13 ++ [39, 48, 57, 62] ∧ (stepCircuit policy).numWords = 63 := by decide +kernel
 
 /-- The commitment to the weights: `keccak` of every number of the model as a signed 32-byte word. -/
 def modelCommitment (m : Model) : Nat := keccakNat (abi (m.numbers.map fun z => (z % 2 ^ 256).toNat))
@@ -296,6 +220,6 @@ output 1 releases it, output 2 holds it for review"
 
 def policyCommitment : Nat := keccakNat (asciiBytes policyText)
 
-#assert_std_axioms screenWords_bytes rootE_ev policy_words
+#assert_std_axioms screen_holds batch_holds step_holds digestE_ev policy_words policy_step_words
 
 end Dreggference.Evm.Erc8551.Verifier

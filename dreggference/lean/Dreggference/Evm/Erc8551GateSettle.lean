@@ -72,6 +72,7 @@ structure Verified (ctx : CallContext) (w : World) (id : Nat) (output evidence :
   intime : ctx.block.timestamp.toNat ≤ ((view ctx w).action id).deadline
   answered : ∃ w', Ran ctx true w w' ((view ctx w).config ((view ctx w).action id).epoch).verifier 0
     (callInput Sel.verifyInference [(claimOf ctx (view ctx w) id output).digest, 64, evidence.length] evidence) [1, cls]
+  short : evidence.length < 2 ^ 64
   notUnverified : cls ≠ 0
   accepted : ((view ctx w).config ((view ctx w).action id).epoch).mask / 2 ^ cls % 2 = 1
   capped : cls = 3 → ((view ctx w).action id).amount ≤ ((view ctx w).config ((view ctx w).action id).epoch).cap
@@ -212,7 +213,7 @@ theorem ask_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd o eo en : Nat} 
   obtain ⟨a, cls, rfl⟩ : ∃ a c, outs = [a, c] := by
     match outs, hlen with
     | [a, c], _ => exact ⟨a, c, rfl⟩
-  obtain ⟨-, hran⟩ := hran
+  obtain ⟨short, hran⟩ := hran
   have hs := pure _ _ _ _ _ hran
   have hvw : view ctx w' = view ctx τ.w := view_congr hs
   simp only [St.sets]
@@ -220,12 +221,13 @@ theorem ask_wp {p : Params} {τ : St} {Q : St → Prop} {id b vd o eo en : Nat} 
   refine (?_ : wp ctx Z True (verdictC p) Q _)
   have V : ∀ m, vd = m → Verified ctx τ.w id [UInt8.ofNat m] (cdRange ctx eo en) cls := by
     rintro m rfl
-    refine ⟨by rw [A]; exact hp, by rw [A]; exact intime, ?_, h9, ?_, ?_⟩
+    refine ⟨by rw [A]; exact hp, by rw [A]; exact intime, ?_, ?_, h9, ?_, ?_⟩
     · try simp only [Args.ofList, Args.ev] at hran
       try evs at hran
       rw [t9, t10, t11, t15, h8] at hran
       rw [hc, cdRange_length, ← hbyte]
       exact ⟨w', hran⟩
+    · rw [ev_v, t11] at short; rw [cdRange_length]; exact short
     · rw [hc]
       show slot ctx τ.w (cfgBase + 3 + 4 * (b / 2 ^ 192 % 2 ^ 32)) % 2 ^ 8 / 2 ^ cls % 2 = 1
       have h10' : τ.v 16 >>> cls &&& 1 ≠ 0 := h10

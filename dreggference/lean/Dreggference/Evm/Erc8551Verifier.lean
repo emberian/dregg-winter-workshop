@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Erc8551GateSound
+import Dreggference.Evm.Erc8551Pack
 
 /-!
 # An ERC-8551 verifier over the workshop's proof verifier: proofs, settled proofs, and refutable bonds
@@ -14,8 +14,10 @@ discussion raises about mutable signer sets). A claim is established in one of t
   verdict and the context itself and compares with the digest, then asks for a proof whose public words are the
   digest, that withdrawal and that verdict (`screenRoot`). It is checked in the same call, or once by `settleProof`
   and then read from storage;
-* **`WrappedValidityProof` (2)**: membership in a batch of 1,024 claims whose root was settled by one proof of the
-  circuit `batchVk` (a recursion, so the draft's class 2 and not 1);
+* **`WrappedValidityProof` (2)**: membership in a tree of claims whose root one proof settled. The proof is of `batchVk`
+  (`PanZk.Zkvm.WithdrawalScreenBatch`), eight copies of the screen: `settleBatch` opens the eight claims, computes the
+  tree's root and the public words from the same openings, and asks for one proof on them all. A claim is then read by
+  its path, ten siblings;
 * **`Optimistic` (3)**: an assertion bonded in `$DREGG` that nobody refuted in `period` seconds.
 
 ## What the pinned proof verifier must be
@@ -28,13 +30,14 @@ circuit. Anyone could answer it for any digest (`tooth_bare_opening_proves_nothi
 
 ## Refuting an assertion
 
-An assertion publishes, in the call that makes it, the input bytes and the commitment to the state after every
-layer. The first of those commitments that is wrong follows one that is right, and whoever has the
-public weights and the input can compute the right state there. So no response round and no data
-request is needed: one call gives the layer, the true next commitment and a proof of the circuit
-`stepVk` that the model takes the one to the other. The proof is bound to the caller, so it is of no use to
-whoever copies it from the mempool. The bond is split: a tenth to the caller, the rest to an
-address nobody holds. A refuted digest can be asserted again, so a false assertion cannot block a claim.
+The model has two layers (`PanZk.Zkvm.InferenceRefuteStep`), so three states: the withdrawal, the units, the verdict. An
+assertion publishes, in the call that makes it, the input bytes and the commitment to each state, the hash of its words
+(of its one byte for the verdict). The first of those commitments that is wrong follows one that is right, and whoever has
+the public weights and the input can compute the right state there. So no response round and no data request is needed: one
+call names the layer, opens the asserted state before it and the true one after it, and carries a proof of the circuit
+`stepVk` that the layer takes the one to the other. The proof is bound to the caller, so it is of no use to whoever copies
+it from the mempool. The bond is split: a tenth to the caller, the rest to an address nobody holds. A refuted digest can be
+asserted again, so a false assertion cannot block a claim.
 -/
 
 namespace Dreggference.Evm.Erc8551.Verifier
@@ -48,10 +51,13 @@ structure Params where
   stepVk : Nat
   model : Nat
   policy : Nat
-  /-- The word of the circuit `claimVk` that holds the verdict. -/
+  /-- The word of the circuit `claimVk`, and of each copy in `batchVk`, that holds the verdict. -/
   verdictWord : Nat
-  /-- Layers of the model: an assertion carries `layers + 1` commitments. -/
-  layers : Nat
+  /-- Words from one copy to the next in `batchVk`. -/
+  stride : Nat
+  /-- The words of the circuit `stepVk` that hold the units it computes, and its verdict. -/
+  stepUnit : Fin 3 → Nat
+  stepVerdict : Nat
   token : Nat
   bond : Nat
   /-- Seconds in which an assertion can be refuted. -/
@@ -59,52 +65,53 @@ structure Params where
   proofVerifier_lt : proofVerifier < 2 ^ 160
   token_lt : token < 2 ^ 160
   keys_lt : claimVk < 2 ^ 256 ∧ batchVk < 2 ^ 256 ∧ stepVk < 2 ^ 256 ∧ model < 2 ^ 256 ∧ policy < 2 ^ 256
-  verdictWord_lt : verdictWord < 2 ^ 16
-  layers_lt : layers < 2 ^ 16
-  layers_pos : 0 < layers
+  words_lt : verdictWord < 2 ^ 12 ∧ stride ≤ 2 ^ 12 ∧ (∀ i, stepUnit i < 2 ^ 16) ∧ stepVerdict < 2 ^ 16
   bond_lt : bond < 2 ^ 128
   period_lt : period < 2 ^ 32
   period_pos : 0 < period
 
-/-! ## Statements -/
+/-- Layers of the model: an assertion carries `layers + 1` commitments. -/
+def layers : Nat := 2
 
-/-- The digest of the public words of a proof: words `0 .. 3` of the circuit hold `d`, eight bytes each. In
-bytes, `keccak (01 00 ‖ keccak (04 00 ‖ (i ‖ d[8 i .. 8 i + 8]) for i < 4))`, the encoding of `KeccakSlabFront`. -/
-def statement (d : Exp) : Exp :=
-  let inner : Exp := .hash 42 (.ofList [
-    .lit (0x0400 * 2 ^ 240) + shl (shr d 192) 160 + .lit (0x0100 * 2 ^ 144) + shl (band (shr d 128) (.lit (2 ^ 64 - 1))) 80 +
-      .lit (0x0200 * 2 ^ 64) + band (shr d 64) (.lit (2 ^ 64 - 1)),
-    .lit (0x0300 * 2 ^ 240) + shl (band d (.lit (2 ^ 64 - 1))) 176])
-  .hash 34 (.ofList [.lit (0x0100 * 2 ^ 240) + shr inner 16, shl inner 240])
+/-! ## Openings and statements
 
-/-! ## The statement of the screen
+An opening is `abi (recipient, amount, balance, isNew, verdict, context)` in the call data. The words of a withdrawal in a
+circuit are the last 24 bytes of the recipient's word, the amount and the balance in units of `2^40` wei, and the flag of a
+new recipient as all ones; then its verdict. -/
 
-Its public words are eleven pairs of a word index and eight bytes, lowest first: the digest (words `0 .. 3`), the
-last 24 bytes of the recipient's word (`4 .. 6`), the amount and the balance in units of `2^40` wei, the flag of a new
-recipient as all ones, and the verdict. The four words below are those 112 bytes. -/
+/-- The word `j` of the call data at `v b + o`. -/
+def at' (b : Fin 48) (o j : Nat) : Exp := .cd (v b + .lit (o + 32 * j))
 
-/-- A word index as the two bytes the statement has. -/
-def le16 (i : Nat) : Nat := i % 256 * 256 + i / 256
+/-- Not zero when none of these is. -/
+def allE : List Exp → Exp
+  | [] => 1
+  | e :: es => band e (allE es)
 
-/-- Bits `[40, 96)` of `x`, the lowest byte first, in eight bytes. -/
-def swapE (x : Exp) : Exp :=
-  ((List.range 7).map fun t => shl (field x (40 + 8 * t) 8) (8 * (7 - t))).foldl (· + ·) (.lit 0)
+def withdrawalConds (b : Fin 48) (o : Nat) : List Exp :=
+  [lt (at' b o 0) (.lit (2 ^ 160)), lt (at' b o 1) (.lit (2 ^ 96)), lt (at' b o 2) (.lit (2 ^ 96)), lt (at' b o 3) 2]
 
-def limbE (x : Exp) (k : Nat) : Exp := field x (64 * k) 64
+/-- The fields of an opening are in range. -/
+def openingConds (b : Fin 48) (o : Nat) : List Exp := withdrawalConds b o ++ [lt (at' b o 4) 256]
 
-/-- The four words, for the digest `d` and the opened withdrawal. -/
-def screenWords (last : Nat) (d recipient amount balance isNew verdict : Exp) : List Exp := [
-  .lit (le16 11 * 2 ^ 240 + le16 0 * 2 ^ 224 + le16 1 * 2 ^ 144 + le16 2 * 2 ^ 64) + shl (limbE d 3) 160 + shl (limbE d 2) 80 + limbE d 1,
-  .lit (le16 3 * 2 ^ 240 + le16 4 * 2 ^ 160 + le16 5 * 2 ^ 80 + le16 6) + shl (limbE d 0) 176 + shl (limbE recipient 2) 96 +
-    shl (limbE recipient 1) 16,
-  .lit (le16 7 * 2 ^ 176 + le16 8 * 2 ^ 96 + le16 9 * 2 ^ 16) + shl (limbE recipient 0) 192 + shl (swapE amount) 112 +
-    shl (swapE balance) 32 + isNew * .lit (2 ^ 16 - 1),
-  .lit (le16 last * 2 ^ 192) + shl (isNew * .lit (2 ^ 48 - 1)) 208 + shl verdict 184]
+/-- The hash of a withdrawal: `s_0` of an assertion, and a claim's input commitment. -/
+def inputE (b : Fin 48) (o : Nat) : Exp := .hash 128 (.ofList [at' b o 0, at' b o 1, at' b o 2, at' b o 3])
+def verdictE (x : Exp) : Exp := .hash 1 (.ofList [shl x 248])
 
-/-- The statement digest of `KeccakSlabFront` for one block of public words with the given hash. -/
-def rootE (inner : Exp) : Exp := .hash 34 (.ofList [.lit (0x0100 * 2 ^ 240) + shr inner 16, shl inner 240])
+/-- The digest of the claim that an opening is of. -/
+def digestE (p : Params) (b : Fin 48) (o : Nat) : Exp :=
+  .hash 192 (.ofList [.lit claimTypehash, .lit p.model, inputE b o, verdictE (at' b o 4), .lit p.policy, at' b o 5])
 
-def batchTag : Nat := 0x01
+/-- Words `0 .. 3`: the bytes of a digest. -/
+def digestEntries (d : Exp) : List (Nat × Exp) := [(0, limbE d 3), (1, limbE d 2), (2, limbE d 1), (3, limbE d 0)]
+
+def withdrawalEntries (w : Nat) (b : Fin 48) (o : Nat) : List (Nat × Exp) := [
+  (w + 4, limbE (at' b o 0) 2), (w + 5, limbE (at' b o 0) 1), (w + 6, limbE (at' b o 0) 0),
+  (w + 7, swapE (at' b o 1) 40 7), (w + 8, swapE (at' b o 2) 40 7), (w + 9, at' b o 3 * .lit (2 ^ 64 - 1))]
+
+/-- A copy of the screen whose words start at `w`. -/
+def screenEntries (p : Params) (w : Nat) (b : Fin 48) (o : Nat) : List (Nat × Exp) :=
+  withdrawalEntries w b o ++ [(w + p.verdictWord, shl (at' b o 4) 56)]
+
 def stepTag : Nat := 0x02
 def leafTag : Nat := 0x03
 def nodeTag : Nat := 0x04
@@ -121,29 +128,33 @@ def checkRoot (p : Params) (vk : Nat) (root : Exp) (off len ok : Fin 48) : List 
   .call true (.lit p.proofVerifier) Sel.verifyReceipt (.ofList [.lit vk, root, 96, v len]) (some (v off, v len)) [ok] Err.ProofRejected,
   .require (eq (v ok) 1) Err.ProofRejected]
 
-/-- The same for a circuit whose public words are one digest. -/
-def checkProof (p : Params) (vk : Nat) (d : Exp) (off len ok : Fin 48) : List Cmd := checkRoot p vk (statement d) off len ok
-
-/-- A proof of the screen for the digest `v 1`. The evidence at `v 2`, `v 3` bytes long, is `abi (recipient, amount,
-balance, isNew, verdict, context)` and then the envelope: the words open the digest, as the gate computed it, and
-the envelope is a proof on them. -/
+/-- A proof of the screen for the digest `v 1`. The evidence at `v 2`, `v 3` bytes long, is an opening of the digest, as the
+gate computed it, and then the envelope of a proof on the digest, the withdrawal and the verdict. -/
 def checkScreen (p : Params) : List Cmd := [
   .require (le 192 (v 3)) Err.InvalidInput,
-  .set 20 (.cd (v 2)),
-  .set 21 (.cd (v 2 + 32)),
-  .set 22 (.cd (v 2 + 64)),
-  .set 23 (.cd (v 2 + 96)),
-  .set 24 (.cd (v 2 + 128)),
-  .require (lt (v 20) (.lit (2 ^ 160))) Err.InvalidInput,
-  .require (lt (v 21) (.lit (2 ^ 96))) Err.InvalidInput,
-  .require (lt (v 22) (.lit (2 ^ 96))) Err.InvalidInput,
-  .require (lt (v 23) 2) Err.InvalidInput,
-  .require (lt (v 24) 256) Err.InvalidInput,
-  .require (eq (v 1) (.hash 192 (.ofList [.lit claimTypehash, .lit p.model, .hash 128 (.ofList [v 20, v 21, v 22, v 23]),
-    .hash 1 (.ofList [shl (v 24) 248]), .lit p.policy, .cd (v 2 + 160)]))) Err.InvalidInput,
-  .set 25 (.hash 112 (.ofList (screenWords p.verdictWord (v 1) (v 20) (v 21) (v 22) (v 23) (v 24)))),
+  .require (allE (openingConds 2 0)) Err.InvalidInput,
+  .require (eq (v 1) (digestE p 2 0)) Err.InvalidInput,
+  .set 25 (blockHash (digestEntries (v 1) ++ screenEntries p 0 2 0)),
   .set 26 (v 2 + 192),
   .set 27 (v 3 - 192)] ++ checkRoot p p.claimVk (rootE (v 25)) 26 27 8
+
+/-! ## The tree of a batch -/
+
+/-- Claims of a batch (`2^3`), and the levels above their subtree: the tree has 1,024 leaves, the others empty. -/
+def batchLog : Nat := 3
+def spareLevels : Nat := 7
+
+def leafE (d : Exp) : Exp := .hash 64 (.ofList [.lit leafTag, d])
+def nodeE (a b : Exp) : Exp := .hash 96 (.ofList [.lit nodeTag, a, b])
+
+/-- The root over the leaves `i .. i + 2^k - 1`. -/
+def treeE (leaves : Nat → Exp) : Nat → Nat → Exp
+  | 0, i => leaves i
+  | k + 1, i => nodeE (treeE leaves k i) (treeE leaves k (i + 2 ^ k))
+
+def spareE (e : Exp) : Nat → Exp
+  | 0 => e
+  | n + 1 => nodeE (spareE e n) 0
 
 /-- `v 1` the digest, `v 2, v 3` the evidence. -/
 def digestAndBytes (min : Nat) : List Cmd := [
@@ -192,31 +203,37 @@ def settleProofC : Cmd := .block (digestAndBytes 100 ++ checkScreen p ++ [
   .log (.ofList [.lit Ev.ClaimSettled, v 1, 1, v 1]) .nil,
   .stop])
 
-/-- `settleBatch(bytes32 root, bytes envelope)`: anyone, with a proof that every leaf is an established claim. -/
+/-- `settleBatch(bytes32 root, bytes evidence)`: anyone, with the openings of the batch's claims, whose tree has this root,
+and then the envelope of one proof of `batchVk` on every withdrawal and verdict. -/
 def settleBatchC : Cmd := .block (digestAndBytes 100 ++ [
-  .set 10 (.hash 64 (.ofList [.lit batchTag, v 1]))] ++ checkProof p p.batchVk (v 10) 2 3 8 ++ [
+  .require (le (.lit (192 * 2 ^ batchLog)) (v 3)) Err.InvalidInput,
+  .require (allE ((List.range (2 ^ batchLog)).flatMap fun k => openingConds 2 (192 * k))) Err.InvalidInput,
+  .require (eq (v 1) (spareE (treeE (fun k => leafE (digestE p 2 (192 * k))) batchLog 0) spareLevels)) Err.InvalidInput,
+  .set 25 (blockHash ((List.range (2 ^ batchLog)).flatMap fun k => screenEntries p (k * p.stride) 2 (192 * k))),
+  .set 26 (v 2 + .lit (192 * 2 ^ batchLog)),
+  .set 27 (v 3 - .lit (192 * 2 ^ batchLog))] ++ checkRoot p p.batchVk (rootE (v 25)) 26 27 8 ++ [
   .sstore (mapSlot (v 1) 2) 2,
   .log (.ofList [.lit Ev.ClaimSettled, 0, 2, v 1]) .nil,
   .stop])
 
 /-- Bytes of a trace: the context and the `layers + 1` commitments. -/
-def traceLen : Nat := 32 * (p.layers + 2)
+def traceLen : Nat := 32 * (layers + 2)
 
 /-- `initiateSettlement(bytes32 claimDigest, bytes payload)`. The payload is the trace (context, commitments
 `s_0 .. s_layers`) and then the input bytes. The claim is of the pinned model and policy, `s_0` is the hash of the
 input bytes, `s_layers` the output commitment. Takes the bond from the caller. -/
 def initiateC : Cmd := .block (digestAndBytes 100 ++ [
-  .require (le (.lit (traceLen p)) (v 3)) Err.BadTrace,
+  .require (le (.lit traceLen) (v 3)) Err.BadTrace,
   .set 4 (.cd (v 2 + 32)),
-  .require (eq (v 4) (.hashCd (v 2 + .lit (traceLen p)) (v 3 - .lit (traceLen p)))) Err.BadTrace,
-  .require (eq (v 1) (.hash 192 (.ofList [.lit claimTypehash, .lit p.model, v 4, .cd (v 2 + .lit (traceLen p - 32)), .lit p.policy, .cd (v 2)])))
+  .require (eq (v 4) (.hashCd (v 2 + .lit traceLen) (v 3 - .lit traceLen))) Err.BadTrace,
+  .require (eq (v 1) (.hash 192 (.ofList [.lit claimTypehash, .lit p.model, v 4, .cd (v 2 + .lit (traceLen - 32)), .lit p.policy, .cd (v 2)])))
     Err.InvalidInput,
   .require (.isz (.sload (mapSlot (v 1) 1))) Err.SettlementAlreadyExists (.ofList [v 1]),
   .set 5 (shr (.sload (mapSlot (v 1) 3)) 224),
   .require (bor (.isz (v 5)) (eq (v 5) 2)) Err.SettlementAlreadyExists (.ofList [v 1]),
   .require (lt now (.lit (2 ^ 63))) Err.InvalidInput,
   .set 6 (now + .lit p.period),
-  .set 7 (.hashCd (v 2) (.lit (traceLen p))),
+  .set 7 (.hashCd (v 2) (.lit traceLen)),
   .sstore (mapSlot (v 1) 3) (.env .caller + shl (v 6) 160 + .lit (2 ^ 224)),
   .sstore (mapSlot (v 1) 4) (v 7),
   .log (.ofList [.lit Ev.SettlementInitiated, v 1, 3]) (.ofList [v 6, v 7]),
@@ -243,9 +260,22 @@ def finalizeC : Cmd := .block [
 /-- Where nine tenths of a refuted bond go. -/
 def burnAddress : Nat := 0xdead
 
-/-- `refuteStep(bytes32 claimDigest, uint256 layer, bytes32 next, bytes trace, bytes envelope)`: anyone, inside the
-window, with a proof that the model's layer `layer` takes the asserted `s_layer` to `next`, when the assertion
-said something else. -/
+/-- The states of an opened step at `v 10`: `abi (withdrawal, a, b, verdict)` with `a` and `b` three units each. The circuit
+proves that `b` is the hidden layer of the withdrawal and the verdict the output layer of `a`. -/
+def unitsE (k : Nat) : Exp := .hash 96 (.ofList [at' 10 0 (4 + 3 * k), at' 10 0 (5 + 3 * k), at' 10 0 (6 + 3 * k)])
+
+def stepEntries (d : Exp) : List (Nat × Exp) := digestEntries d ++ withdrawalEntries 0 10 0 ++
+  [(10, swapE (at' 10 0 4) 0 4), (11, swapE (at' 10 0 5) 0 4), (12, swapE (at' 10 0 6) 0 4),
+    (p.stepUnit 0, swapE (at' 10 0 7) 0 4), (p.stepUnit 1, swapE (at' 10 0 8) 0 4), (p.stepUnit 2, swapE (at' 10 0 9) 0 4),
+    (p.stepVerdict, shl (at' 10 0 10) 56)]
+
+def stepOpeningLen : Nat := 352
+
+def stepConds : List Exp := withdrawalConds 10 0 ++ (List.range 6).map (fun k => le (at' 10 0 (4 + k)) (.lit (2 ^ 30))) ++ [lt (at' 10 0 10) 256]
+
+/-- `refuteStep(bytes32 claimDigest, uint256 layer, bytes32 next, bytes trace, bytes evidence)`: anyone, inside the
+window, with the opening of a step whose input is the asserted state `layer` and whose output has the commitment `next`,
+when the assertion said something else, and the envelope of a proof of that step. -/
 def refuteC : Cmd := .block ([
   .require (.isz (.env .value)) Err.InvalidInput,
   .require (le 228 (.env .cdsize)) Err.InvalidInput,
@@ -255,13 +285,22 @@ def refuteC : Cmd := .block ([
   .set 9 (.sload (mapSlot (v 1) 3)),
   .require (eq (shr (v 9) 224) 1) Err.SettlementNotFinalized (.ofList [v 1]),
   .require (lt now (field (v 9) 160 64)) Err.DisputeWindowClosed (.ofList [v 1, field (v 9) 160 64]),
-  .require (lt (v 12) (.lit p.layers)) Err.BadTrace] ++ bytesArg 100 2 3 ++ [
-  .require (eq (v 3) (.lit (traceLen p))) Err.BadTrace,
+  .require (lt (v 12) (.lit layers)) Err.BadTrace] ++ bytesArg 100 2 3 ++ [
+  .require (eq (v 3) (.lit traceLen)) Err.BadTrace,
   .require (eq (.hashCd (v 2) (v 3)) (.sload (mapSlot (v 1) 4))) Err.BadTrace,
   .set 14 (.cd (v 2 + 32 + shl (v 12) 5)),
   .require (.isz (eq (v 13) (.cd (v 2 + 64 + shl (v 12) 5)))) Err.StepNotFalse] ++ bytesArg 132 10 11 ++ [
-  .set 15 (.hash 224 (.ofList [.lit stepTag, .lit p.model, .lit p.policy, v 12, v 14, v 13, .env .caller]))] ++
-  checkProof p p.stepVk (v 15) 10 11 8 ++ [
+  .require (le (.lit stepOpeningLen) (v 11)) Err.InvalidInput,
+  .require (allE stepConds) Err.InvalidInput,
+  .set 16 (inputE 10 0),
+  .set 17 (unitsE 1),
+  .ite (v 12) (.block [.set 16 (unitsE 0), .set 17 (verdictE (at' 10 0 10))]) .skip,
+  .require (eq (v 14) (v 16)) Err.BadTrace,
+  .require (eq (v 13) (v 17)) Err.BadTrace,
+  .set 15 (.hash 224 (.ofList [.lit stepTag, .lit p.model, .lit p.policy, v 12, v 14, v 13, .env .caller])),
+  .set 25 (blockHash (stepEntries p (v 15))),
+  .set 26 (v 10 + .lit stepOpeningLen),
+  .set 27 (v 11 - .lit stepOpeningLen)] ++ checkRoot p p.stepVk (rootE (v 25)) 26 27 8 ++ [
   .sstore (mapSlot (v 1) 3) (v 9 + .lit (2 ^ 224)),
   .log (.ofList [.lit Ev.ClaimDisputed, v 1, .env .caller]) (.ofList [v 15]),
   .call false (.lit p.token) Sel.transfer (.ofList [.env .caller, .lit (p.bond / 10)]) none [8] Err.BondTransferFailed,

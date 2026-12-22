@@ -6,12 +6,12 @@
 //! evm_random_circuits <out_dir> <j106|j128> <seed> <count>
 //! ```
 //!
-//! Each circuit defines one word a row from random forms of the earlier words, so any inputs satisfy it. Written:
+//! Every other circuit is proved under a repeated key, for 2 to 8 copies. Each circuit defines one word a row from random forms of the earlier words, so any inputs satisfy it. Written:
 //! `random<seed>_<i>.<tier>.env`, `vk length (4 B big-endian) | vk payload | proof`.
 
 use dsig_field::rng::XofRng;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
-use dsig_solana_wire::prover::{LeanWprgBuilder, encode_vk_payload, os_entropy, prove_solana_slab_with_tier, solve_lean_wprg_trace, verify_solana_slab_host};
+use dsig_solana_wire::prover::{LeanWprgBuilder, RepeatedKey, encode_vk_payload, os_entropy, prove_solana_slab_with_tier, solve_lean_wprg_trace, verify_solana_slab_host};
 use dsig_solana_wire::wprg::{LeanShiftOp, WprgView};
 
 fn main() {
@@ -57,17 +57,35 @@ fn main() {
             b.push_row(c[0], x, c[1], y, c[2], z);
         }
         let wprg = b.encode();
-        let (vk, _) = encode_vk_payload(&wprg, &[], &[]);
         let circuit = WprgView::parse(&wprg).unwrap();
-        let input: Vec<u64> = (0..inputs).map(|_| rng.next_u64()).collect();
-        let trace = solve_lean_wprg_trace(&circuit, &input).expect("each row defines its word");
-        let publics: Vec<(u16, u64)> = (0..trace.len()).step_by(3).take(20).map(|k| (k as u16, trace[k])).collect();
-        let proved = prove_solana_slab_with_tier(&vk, &trace, &publics, tier, &os_entropy().unwrap());
-        verify_solana_slab_host(&vk, &proved).expect("the host verifier accepts");
+        let trace = |rng: &mut XofRng| {
+            let input: Vec<u64> = (0..inputs).map(|_| rng.next_u64()).collect();
+            solve_lean_wprg_trace(&circuit, &input).expect("each row defines its word")
+        };
+        let log_copies = if i % 2 == 0 { 0 } else { 1 + (i / 2) % 3 };
+        let words: Vec<usize> = (0..circuit.num_words).step_by(3).take(20.min(64 >> log_copies)).collect();
+        let repeated = if log_copies == 0 { None } else { RepeatedKey::new(&wprg, log_copies) };
+        let copies = if repeated.is_some() { 1 << log_copies } else { 1 };
+        let (vk, proved) = if let Some(key) = repeated {
+            let traces: Vec<Vec<u64>> = (0..copies).map(|_| trace(&mut rng)).collect();
+            let t = key.join_traces(&traces);
+            let publics: Vec<(u16, u64)> =
+                (0..copies).flat_map(|c| words.iter().map(move |w| c * key.word_stride + w)).map(|w| (w as u16, t[w])).collect();
+            let proved = key.prove(&t, &publics, tier, &os_entropy().unwrap());
+            verify_solana_slab_host(&key.flat, &proved).expect("the host verifier accepts");
+            (key.payload, proved)
+        } else {
+            let (vk, _) = encode_vk_payload(&wprg, &[], &[]);
+            let t = trace(&mut rng);
+            let publics: Vec<(u16, u64)> = words.iter().map(|&w| (w as u16, t[w])).collect();
+            let proved = prove_solana_slab_with_tier(&vk, &t, &publics, tier, &os_entropy().unwrap());
+            verify_solana_slab_host(&vk, &proved).expect("the host verifier accepts");
+            (vk, proved)
+        };
         let mut env = (vk.len() as u32).to_be_bytes().to_vec();
         env.extend_from_slice(&vk);
         env.extend_from_slice(&proved.proof_bytes);
         std::fs::write(format!("{dir}/random{seed}_{i}.{tier_name}.env"), &env).unwrap();
-        println!("random{seed}_{i}: {} words, {rows} rows, {} public", trace.len(), publics.len());
+        println!("random{seed}_{i}: {copies} x {} words, {rows} rows, {copies} x {} public", circuit.num_words, words.len());
     }
 }

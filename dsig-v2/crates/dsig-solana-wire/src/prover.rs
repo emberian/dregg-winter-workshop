@@ -1149,6 +1149,81 @@ pub fn encode_vk_payload(
     (out, digest)
 }
 
+/// The last word of a key payload whose circuit is `2^k` aligned copies of the one it carries: `"RPT" | k`.
+pub const REPEATED_KEY_TAG: &[u8; 3] = b"RPT";
+/// Most copies of a repeated key (`log2`).
+pub const MAX_LOG_COPIES: u8 = 5;
+
+/// The key payload of `2^log_copies` copies of one circuit, `[wprg_len: u32][WPRG][RPT | log_copies]`, for the EVM
+/// verifier (`KeccakSlabFront.lean`), which reads one copy whatever their number; no Solana key account takes it.
+/// Copy `c` has words `c << w ..` and rows `c << r ..`, where `2^w` and `2^r` are the least powers of two that hold one
+/// copy's words and rows (`PanZk.Zkvm.SlabRepeat.repeated`).
+#[derive(Clone, Debug)]
+pub struct RepeatedKey {
+    /// What the verifier hashes and reads.
+    pub payload: Vec<u8>,
+    pub vk_digest: Digest,
+    /// The same circuit written out, as a plain key payload.
+    pub flat: Vec<u8>,
+    pub log_copies: u8,
+    /// Words between the starts of two copies.
+    pub word_stride: usize,
+}
+
+impl RepeatedKey {
+    pub fn new(wprg_bytes: &[u8], log_copies: u8) -> Option<Self> {
+        let one = WprgView::parse(wprg_bytes)?;
+        let copies = 1usize << log_copies;
+        let (word_stride, row_stride) = (one.num_words.next_power_of_two(), one.num_and_rows.next_power_of_two());
+        if !(1..=MAX_LOG_COPIES).contains(&log_copies) || copies * row_stride < 16 {
+            return None;
+        }
+        let mut payload = (wprg_bytes.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(wprg_bytes);
+        payload.extend_from_slice(REPEATED_KEY_TAG);
+        payload.push(log_copies);
+        let mut b = LeanWprgBuilder::new(0);
+        b.num_words = copies * word_stride;
+        for c in 0..copies {
+            for row in 0..row_stride {
+                let side = |s: usize| -> Vec<(usize, LeanShiftOp)> {
+                    let (lo, hi) = if row < one.num_and_rows { one.row_term_range(row, s) } else { (0, 0) };
+                    (lo..hi).map(|t| one.term(t)).map(|(w, op)| (c * word_stride + w, op)).collect()
+                };
+                let k = if row < one.num_and_rows { one.row_consts(row) } else { [0; 3] };
+                b.push_row(k[0], side(0), k[1], side(1), k[2], side(2));
+            }
+        }
+        let wprg = b.encode();
+        WprgView::parse(&wprg)?;
+        let (flat, _) = encode_vk_payload(&wprg, &[], &[]);
+        let vk_digest = host_keccak256(&payload);
+        Some(Self { payload, vk_digest, flat, log_copies, word_stride })
+    }
+
+    /// One trace of the flat circuit from a trace of each copy.
+    pub fn join_traces(&self, traces: &[Vec<u64>]) -> Vec<u64> {
+        assert_eq!(traces.len(), 1 << self.log_copies);
+        let mut out = vec![0; traces.len() * self.word_stride];
+        for (c, t) in traces.iter().enumerate() {
+            out[c * self.word_stride..][..t.len()].copy_from_slice(t);
+        }
+        out
+    }
+
+    /// Prove under this key's digest. The verifier reads the public words as the same list of words in every copy, copy
+    /// after copy: `pub_words[c * n + j]` is word `c * word_stride + w_j`.
+    pub fn prove(&self, trace: &[u64], pub_words: &[(u16, u64)], tier: SolanaSecurityTier, entropy: &[u8; 32]) -> ProvedSlab {
+        let n = pub_words.len() >> self.log_copies;
+        assert!(n > 0 && n << self.log_copies == pub_words.len(), "the copies have equally many public words");
+        for (i, &(w, _)) in pub_words.iter().enumerate() {
+            assert_eq!(w as usize, (i / n) * self.word_stride + pub_words[i % n].0 as usize, "public word {i}");
+        }
+        let vk = VkView::parse(&self.flat).expect("a flat key");
+        prove_batch_with_digest(vk, &[trace], &[pub_words], tier, entropy, self.vk_digest).expect("a satisfying trace")
+    }
+}
+
 /// Execute a `PanZk.Zkvm.WordCompile.compileWordRegion` circuit on its input words.
 pub fn solve_lean_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
     if inputs.len() != wprg.input_words || wprg.num_words != wprg.input_words + wprg.num_and_rows {

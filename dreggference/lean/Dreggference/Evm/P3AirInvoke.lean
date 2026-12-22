@@ -164,14 +164,15 @@ theorem enter_call {child : Frame} {gas : Nat} {target : Address} {cd : Bytes} {
     Frame.enteredWorld, Bool.not_false, Bool.true_and, decide_eq_false hpre, Bool.false_eq_true,
     ↓reduceIte]
 
-/-- What the caller holds after a call that returned normally. -/
+/-- What the caller holds after a call that returned normally: the child ran in the block `blk`, for the account
+`target`, from an empty stack and memory. -/
 structure Returned (rest : List U256) (M : Nat → UInt8) (w : World) (target : Address) (ii is oi os : Nat)
-    (code : ByteArray) (t : Frame.State) : Prop where
+    (code : ByteArray) (blk : BlockContext) (t : Frame.State) : Prop where
   run : ∃ (ctxC : CallContext) (sC : Frame.State) (o : Bytes) (x : Frame.State),
     ctxC.calldata = rd M ii is ∧ ctxC.code = code ∧ sC.machine.stack = [] ∧ sC.world = w ∧
     Frame.run ⟨0, ctxC, sC⟩ = .ok (.finished o x) ∧
     t.machine.stack = 1 :: rest ∧ mb t.machine.memory = upd M oi (o.take os) ∧ t.world = x.world ∧
-    t.machine.returnData = o
+    t.machine.returnData = o ∧ ctxC.recipient = target ∧ ctxC.block = blk ∧ ∀ k, mb sC.machine.memory k = 0
 
 /-- **`STATICCALL` run by the DSL evaluator**, without state gas, on its six operands, when the
 target's code is not a delegation designator and the target is not a precompile: if the
@@ -187,7 +188,7 @@ theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
     (h : runNextOpJaune ctx s (.message .staticcall) = .cont t) :
     t.machine.stack = 0 :: rest ∨
       Returned rest (mb s.machine.memory) s.world aw.toAddress iw.toNat nw.toNat ow.toNat zw.toNat
-        (s.code aw.toAddress) t := by
+        (s.code aw.toAddress) ctx.block t := by
   unfold runNextOpJaune at h
   rcases step_cases (ctx := ctx) hsg hs hdel with ⟨e, he⟩ | ⟨t', he, hst⟩ |
     ⟨child, gas, he, hm, hcs, hcm, hcw⟩
@@ -231,7 +232,9 @@ theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
           · rw [e1, hcs]; rfl
           · rw [e2, ViewCall.mb_write', hcm]; rfl
           · exact e4 _ _ _ _ _ _ rfl
-          · rw [e3]; rfl
+          · refine ⟨by rw [e3]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun k => ?_⟩
+            show mb Memory.empty k = 0
+            simp [mb, Memory.empty]
 
 /-! ## The instruction in the DSL evaluator, and `invoke` -/
 

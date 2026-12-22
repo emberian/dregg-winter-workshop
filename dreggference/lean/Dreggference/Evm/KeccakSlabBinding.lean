@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.KeccakSlabVerifier
-import Dreggference.Evm.Erc8551Screen
+import Dreggference.Evm.Erc8551Pack
 
 /-!
 # What `KeccakSlabVerifier` binds: a theorem of its bytes
@@ -37,11 +37,11 @@ def blockLength (cd : Bytes) : Nat :=
   let w := wordAt' cd (136 + keyLength cd + 10)
   (w >>> 248 &&& 0xff) ||| (w >>> 240 &&& 0xff) <<< 8
 
-/-- **The envelope is of the key and the statement the call names**, and lies in the call data. -/
+/-- **The envelope is of the key and the statement the call names**: the key and the public block lie in it. -/
 structure Bound (cd : Bytes) : Prop where
   key : keccakNat (range cd 136 (keyLength cd)) = wordAt' cd 4
   root : rootOf (range cd (136 + keyLength cd + 44) (blockLength cd)) = wordAt' cd 36
-  fits : 136 + keyLength cd + 44 + blockLength cd ≤ cd.length
+  fits : 4 + keyLength cd + 44 + blockLength cd ≤ wordAt' cd 100
 
 /-- A finished run has `C`. -/
 def Fin (C : Prop) : Except Fault Frame.Exit → Prop
@@ -185,13 +185,13 @@ structure Parsed (cd : Bytes) (F : Nat → UInt8) : Prop where
   vk : val F rVK = 136
   vkLen : val F rVKLEN = keyLength cd
   p0 : val F rP0 = 136 + keyLength cd
-  pLen : ∃ n, val F rPLEN = n ∧ 136 + keyLength cd + n ≤ cd.length
+  pLen : ∃ n, val F rPLEN = n ∧ 4 + keyLength cd + n = wordAt' cd 100 ∧ 132 + wordAt' cd 100 ≤ cd.length
   vkd : val F rVKD = wordAt' cd 4
   str : val F rSTR = wordAt' cd 36
 
 theorem keyLength_lt (cd : Bytes) : keyLength cd < 2 ^ 32 := by have := wordAt_lt cd 132; unfold keyLength; omega
 
-theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 64) (F : Nat → UInt8) :
+theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) (F : Nat → UInt8) :
     EvmHoare fns ctx rank hidden (Line w F []) (fun s => ∃ G, Parsed ctx.calldata G ∧ Line w G [] s) (Fin C) parseEnvelope := by
   have hk := keyLength_lt ctx.calldata
   unfold parseEnvelope
@@ -264,13 +264,13 @@ theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) 
   have d7 := (val_off (F := F6) (a := rVKD) (b := rSTR) (v := wordAt' ctx.calldata 36) (by decide)).trans d6
   have s7 : val (upd F6 rSTR (word (wordAt' ctx.calldata 36))) rSTR = wordAt' ctx.calldata 36 := val_word F6 rSTR (wordAt_lt _ _)
   generalize upd F6 rSTR (word (wordAt' ctx.calldata 36)) = F7 at vl7 vk7 p7 n7 d7 s7 ⊢
-  refine hoare_weaken (fun _ h => h) (fun s ⟨_, hs⟩ => ⟨F7, ⟨vk7, vl7, p7, ⟨n, n7, by show 136 + _ + (wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata) ≤ _; omega⟩, d7, s7⟩, hs⟩) (fun _ h => h)
+  refine hoare_weaken (fun _ h => h) (fun s ⟨_, hs⟩ => ⟨F7, ⟨vk7, vl7, p7, ⟨n, n7, by show 4 + _ + (wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata) = _; omega, h2⟩, d7, s7⟩, hs⟩) (fun _ h => h)
     (need_sound hf hr (ev_and (ev_gt (ev_ld (by decide) d7) (ev_push (by decide))) (ev_gt (ev_ld (by decide) s7) (ev_push (by decide)))) (by decide))
 
-theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 64) {F : Nat → UInt8} (h : Parsed ctx.calldata F) :
+theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) {F : Nat → UInt8} (h : Parsed ctx.calldata F) :
     EvmHoare fns ctx rank hidden (Line w F []) (fun s => Bound ctx.calldata ∧ ∃ G, Line w G [] s) (Fin C) bindEnvelope := by
   have hk := keyLength_lt ctx.calldata
-  obtain ⟨n, hn, hfit⟩ := h.pLen
+  obtain ⟨n, hn, hfit, hin⟩ := h.pLen
   unfold bindEnvelope
   simp only [seqList]
   -- the key
@@ -353,7 +353,7 @@ theorem fin_obs : ∀ e₁ e₂, ExitObsEq e₁ e₂ → Fin C e₂ → Fin C e�
 /-- The selector of a call. -/
 def selector (cd : Bytes) : Nat := wordAt' cd 0 / 2 ^ 224
 
-theorem main_sound (tier qe qo pow : Nat) (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 64)
+theorem main_sound (tier qe qo pow : Nat) (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128)
     (hs : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat) (F : Nat → UInt8) :
     EvmHoare fns ctx rank hidden (Line w F []) (fun _ => Bound ctx.calldata) (Fin (Bound ctx.calldata)) (keccakSlabVerifierProg tier qe qo pow).main := by
   have rejects : ∀ (sig : String) (G : Nat → UInt8) (Q : Frame.State → Prop), EvmHoare fns ctx rank hidden (Line w G []) Q (Fin (Bound ctx.calldata)) (revertErr sig) :=
@@ -383,7 +383,7 @@ theorem main_sound (tier qe qo pow : Nat) (hf : fns[fnReject]? = some fReject) (
 /-- **An accepted envelope is of the key and the statement it was accepted for.** For the bytes that the `EvmJohnson128`
 contract compiles to, any call of `verifyReceipt` that finishes had `Bound` call data. -/
 theorem accepts_bound {code : ByteArray} (hcomp : keccakSlabVerifierJ128.compile = .ok code) {ctx : CallContext} (hcode : ctx.code = code)
-    {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 64)
+    {s t : Frame.State} {o : Bytes} (hs : s.machine.stack = []) (hl : ctx.calldata.length < 2 ^ 128)
     (sel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
     (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata := by
   have r := Tactics.hoare_to_jaune_run hcomp hcode fin_obs (P := Line s.world (mb s.machine.memory) []) (Q := fun _ => Bound ctx.calldata) (fun _ q => q)

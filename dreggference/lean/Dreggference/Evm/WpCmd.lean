@@ -347,8 +347,8 @@ theorem rd_upd_part (G : Nat → UInt8) (b : Nat) (bs : List UInt8) (i : Nat) (h
 
 /-- **A completed `STATICCALL` opened**, on a chain without state gas, for a target that is not a
 precompile and whose code is not a delegation: the target's code ran on the input bytes, from an
-empty stack in the caller's world, and finished with an output that holds the reply words; the
-caller goes on in the child's world. -/
+empty stack and memory in the caller's world and block, for the target's account, and finished with an output that holds
+the reply words; the caller goes on in the child's world. -/
 theorem Ran.child {w w' : World} {to val : Nat} {input : Bytes} {outs : List Nat}
     (h : Ran ctx true w w' to val input outs) (hsg : ctx.block.rules.stateGas = none)
     (hlen : input.length < 2 ^ 256) (hout : outs.length ≤ 8)
@@ -358,15 +358,16 @@ theorem Ran.child {w w' : World} {to val : Nat} {input : Bytes} {outs : List Nat
       ctxC.calldata = input ∧ ctxC.code = (Jaune.State.get w.state (Nat.toU256 to).toAddress).code ∧
       sC.machine.stack = [] ∧ sC.world = w ∧ Frame.run ⟨0, ctxC, sC⟩ = .ok (.finished o x) ∧ x.world = w' ∧
       32 * outs.length ≤ (Nat.toU256 o.length).toNat ∧
-      outs = (List.range outs.length).map fun i => Bytes.toNat ((o.take (32 * outs.length)).drop (32 * i) |>.take 32) := by
+      outs = (List.range outs.length).map (fun i => Bytes.toNat ((o.take (32 * outs.length)).drop (32 * i) |>.take 32)) ∧
+      ctxC.recipient = (Nat.toU256 to).toAddress ∧ ctxC.block = ctx.block ∧ ∀ k, mb sC.machine.memory k = 0 := by
   obtain ⟨s, t, g, rest, rest', hw, hst, hin, hrun, ⟨f, hf, hft⟩, hw', hrd, hval⟩ := h
   simp only [ite_true] at hrun hst
   have small : ∀ n, n < 2 ^ 256 → (Nat.toU256 n).toNat = n := fun n hn => U256.toNat_toU256_of_lt hn
   rcases P3AirInvoke.run_cases hsg (s := s) hst (by rw [← hw] at hdel; exact hdel) hpre hrun with h0 | ⟨hc⟩
   · rw [hft] at h0; injection h0 with e _; exact absurd e hf
-  · obtain ⟨ctxC, sC, o, x, h1, h2, h3, h4, h5, -, h7, h8, h9⟩ := hc
+  · obtain ⟨ctxC, sC, o, x, h1, h2, h3, h4, h5, -, h7, h8, h9, h10, h11, h12⟩ := hc
     rw [h9] at hrd
-    refine ⟨ctxC, sC, o, x, ?_, ?_, h3, h4.trans hw, h5, h8.symm.trans hw', hrd, ?_⟩
+    refine ⟨ctxC, sC, o, x, ?_, ?_, h3, h4.trans hw, h5, h8.symm.trans hw', hrd, ?_, h10, h11, h12⟩
     · rw [h1, small _ (by omega), small _ hlen, hin]
     · rw [h2, ← hw]
     · rw [hval]
