@@ -74,6 +74,25 @@ theorem over_there {σ σ' : SState} {r r' : Register} (n : r' ≠ r) (v : Regis
   rw [comm, comm, h]
 theorem write_over {σ σ' : SState} {r : Register} (v : RegisterType r) (h : ∀ w, setR σ r w = setR σ' r w) :
     seq (writeReg r v) σ = .ok () (setR σ' r v) := by rw [write_setR, h]
+theorem ite_pure {c : Prop} [Decidable c] (a b : α) : (if c then pure a else pure b : SailM α) = pure (if c then a else b) := by
+  split <;> rfl
+/-- An update of one register under a condition, as a write of one value. -/
+theorem cond_update {c : Prop} [Decidable c] {r : Register} {v : RegisterType r} {f : RegisterType r → RegisterType r}
+    (h : σ.regs.get? r = some v) : seq (if c then (do writeReg r (f (← readReg r))) else pure ()) σ =
+      .ok () (setR σ r (if c then f v else v)) := by
+  split
+  · simp only [bind, seq_freeBind, EStateM.bind, readReg_eq h, write_setR]
+  · refine congrArg (EStateM.Result.ok ()) (setR_ext (fun q => ?_) rfl)
+    rw [get_setR]; split
+    · rename_i e; subst e; exact h
+    · rfl
+theorem cond_read {c : Prop} [Decidable c] {r : Register} {v : RegisterType r} {a : α} {g : RegisterType r → α}
+    (h : σ.regs.get? r = some v) : seq (if c then pure a else (do pure (g (← readReg r)))) σ = .ok (if c then a else g v) σ := by
+  split
+  · rfl
+  · simp only [bind, seq_freeBind, EStateM.bind, readReg_eq h]; rfl
+theorem ok_congr {σ'' : SState} {x : SailM α} {a : α} (h : seq x σ = .ok a σ') (e : σ' = σ'') : seq x σ = .ok a σ'' := e ▸ h
+theorem toBool_bool (b : Bool) : ToBool.toBool b = b := rfl
 theorem assert_ok {c : Bool} {msg : String} (h : c = true) : seq (sail_assert c msg) σ = .ok () σ := by subst h; rfl
 end
 
@@ -147,16 +166,16 @@ partial def completeOf (c : Ctx) (σ : Expr) : MetaM (Option Expr) := do
 
 /-- Decide a proposition with the facts. -/
 def decideProp (c : Ctx) (p : Expr) : MetaM (Option (Bool × Expr)) := do
-  let (r, _) ← simp (← instantiateMVars p) c.simp c.procs
+  let p ← instantiateMVars p
+  -- a condition without variables is computed
+  if let some (_, a, b) := p.eq? then
+    if b.isConstOf ``Bool.true && !a.hasFVar && !a.hasMVar then
+      let v ← try ofExceptKernelException (Kernel.whnf (← getEnv) (← getLCtx) a) catch _ => pure a
+      if v.isConstOf ``Bool.true then return some (true, ← mkExpectedTypeHint (← mkEqRefl b) p)
+      if v.isConstOf ``Bool.false then return some (false, ← mkExpectedTypeHint (mkConst ``Bool.false_ne_true) (mkNot p))
+  let (r, _) ← simp p c.simp c.procs
   if r.expr.isTrue then return some (true, ← mkOfEqTrue (← r.getProof))
   if r.expr.isFalse then return some (false, ← mkOfEqFalse (← r.getProof))
-  -- a condition without variables is computed
-  let p ← instantiateMVars p
-  let some (_, a, b) := p.eq? | return none
-  unless b.isConstOf ``Bool.true && !a.hasFVar && !a.hasMVar do return none
-  let v ← try ofExceptKernelException (Kernel.whnf (← getEnv) (← getLCtx) a) catch _ => pure a
-  if v.isConstOf ``Bool.true then return some (true, ← mkExpectedTypeHint (← mkEqRefl b) p)
-  if v.isConstOf ``Bool.false then return some (false, ← mkExpectedTypeHint (mkConst ``Bool.false_ne_true) (mkNot p))
   return none
 
 /-- Prove a side condition of a fact. -/
@@ -198,14 +217,25 @@ def call (c : Ctx) (x σ : Expr) : MetaM (Option (Expr × Expr × Expr)) := do
       s.restore
   return none
 
+def isPure (e : Expr) : Option Expr :=
+  if e.isAppOfArity ``Pure.pure 4 then some (e.getArg! 3)
+  else if e.isAppOf ``Sail.ArchSem.FreeM.pure then some e.appArg! else none
+
 /-- One way to simplify the head of a statement `x`: a definitional step (`none`) or an equation. -/
 def headStep (c : Ctx) (x : Expr) : MetaM (Option (Expr × Option Expr)) := do
   let y ← whnfCore x
   if y != x then return some (y, none)
   if x.isAppOfArity ``ite 5 then
     let a := x.getAppArgs
-    let some (b, p) ← decideProp c a[1]! | return none
     let u := x.getAppFn.constLevels!
+    let some (b, p) ← decideProp c a[1]! |
+      -- two values: the statement returns the conditional one
+      let some v := isPure (a[3]!.headBeta) | return none
+      let some w := isPure (a[4]!.headBeta) | return none
+      let ty ← inferType v
+      let y := mkApp a[3]!.headBeta.appFn! (mkAppN (mkConst ``ite [levelOne]) #[ty, a[1]!, a[2]!, v, w])
+      let pf ← mkAppOptM ``ite_pure #[ty, a[1]!, a[2]!, v, w]
+      return some (y, some pf)
     if b then return some (a[3]!, some (mkAppN (mkConst ``ite_eq_left u) #[a[1]!, a[2]!, p, a[0]!, a[3]!, a[4]!]))
     else return some (a[4]!, some (mkAppN (mkConst ``ite_eq_right u) #[a[1]!, a[2]!, p, a[0]!, a[3]!, a[4]!]))
   if let some h := x.getAppFn.constName? then
@@ -218,7 +248,12 @@ def headStep (c : Ctx) (x : Expr) : MetaM (Option (Expr × Option Expr)) := do
       let some app ← matchMatcherApp? x | return none
       let ds : Array Simp.Result ← app.discrs.mapM fun d => do
         let (r, _) ← simp d c.simp c.procs
-        pure r
+        -- a truth value without variables is computed
+        if r.expr.hasFVar || r.expr.hasMVar || r.expr.isConst then return r
+        unless (← whnfR (← inferType r.expr)).isConstOf ``Bool do return r
+        let v ← try ofExceptKernelException (Kernel.whnf (← getEnv) (← getLCtx) r.expr) catch _ => pure r.expr
+        unless v.isConst do return r
+        r.mkEqTrans { expr := v, proof? := some (← mkExpectedTypeHint (← mkEqRefl v) (← mkEq r.expr v)) }
       if (Array.range ds.size).any fun i => ds[i]!.expr != app.discrs[i]! then
         let y := { app with discrs := ds.map Simp.Result.expr }.toExpr
         let mut pf ← mkEqRefl x
@@ -243,10 +278,6 @@ def liftHeads : List Name := [``liftM, ``monadLift, ``MonadLiftT.monadLift, ``Mo
 def isBind (e : Expr) : Option (Expr × Expr) :=
   if e.isAppOfArity ``Bind.bind 6 then some (e.getArg! 4, e.getArg! 5)
   else if e.isAppOf ``Sail.ArchSem.FreeM.bind then some (e.appFn!.appArg!, e.appArg!) else none
-def isPure (e : Expr) : Option Expr :=
-  if e.isAppOfArity ``Pure.pure 4 then some (e.getArg! 3)
-  else if e.isAppOf ``Sail.ArchSem.FreeM.pure then some e.appArg! else none
-
 def app1 (f a : Expr) : Expr := (mkApp f a).headBeta
 
 /-- One step on `Wp m σ P`; `none` when there is no rule. -/
@@ -281,7 +312,13 @@ def step (c : Ctx) (g : MVarId) : MetaM (Option MVarId) := g.withContext do
       if let some (τ, h) ← strip σ r then
         return ← ok (mkConst ``Unit.unit) (mkApp3 (mkConst ``setR) τ r v) (mkAppN (mkConst ``write_over) #[σ, τ, r, v, h])
       return ← ok (mkConst ``Unit.unit) (mkApp3 (mkConst ``setR) σ r v) (mkApp3 (mkConst ``write_setR) σ r v)
-    if let some (a, σ', h) ← call c x σ then return ← ok a σ' h
+    if let some (a, σ', h) ← call c x σ then
+      if σ'.isAppOfArity ``setR 3 then
+        let #[τ, r, v] := σ'.getAppArgs | return none
+        if let some (τ', e) ← strip τ r then
+          let σ'' := mkApp3 (mkConst ``setR) τ' r v
+          return ← ok a σ'' (mkAppN (mkConst ``ok_congr) #[αx, σ, σ', σ'', x, a, h, mkApp e v |>.headBeta])
+      return ← ok a σ' h
     if let some (y, h) ← headStep c x then
       return ← wp α (← mkBindS αx α y f) σ P fun n => match h with
         | none => return n
@@ -346,7 +383,7 @@ def mkCtx (facts : Array Expr) (unf : NameSet) : TacticM Ctx := do
   let mut calls := #[(``sail_assert, mkConst ``assert_ok)]
   let mut regs := #[]
   let mut complete := #[]
-  let mut thms ← getSimpTheorems
+  let mut thms ← (← getSimpTheorems).addConst ``toBool_bool
   let mut k := 0
   let hyps := (← getLCtx).decls.toArray.filterMap id |>.filter (!·.isImplementationDetail) |>.map (·.toExpr)
   for f in facts ++ hyps do
