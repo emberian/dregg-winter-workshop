@@ -186,6 +186,8 @@ import Dsig.Emit.MlDsa65Falsifiers
 import Dsig.Emit.MlDsa.ResidueCoeff
 import Dsig.Emit.MlDsa65ResidueSound
 import Dsig.Emit.MlDsa65DovetailArith
+import Dsig.Emit.MlDsaByteBridge
+import Dsig.Emit.MlDsa65ResidueBytes
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
