@@ -57,6 +57,9 @@ def rSysCopy : Nat := 16
 def rSysCmp : Nat := 17
 def rSysRet : Nat := 18
 
+/-- The first of the regions of recorded calls, `PanZk.Zkvm.SbpfCallRegions`. -/
+def rRec : Nat := 19
+
 /-- The header cell whose first word is the unit budget. -/
 def budgetCell : BitVec 64 := 12#64
 /-- The header cell of the syscall configuration: `(stack height, 0)`. -/
@@ -387,6 +390,15 @@ def calleeW (k : Kinds) (o : Operands) (r1 r4 height : W .u64) : SemM (W .u64 ×
   let callee ← muxW copy (← regionW rSysCopy) (← muxW work (← regionW rSysCmp) (← regionW rSysRet))
   return (callee, dst, len, r0)
 
+/-- Whether a number is an invocation, `sol_invoke_signed_c` or `sol_invoke_signed_rust`: a recorded call. -/
+def invokeW (h : W .u64) : SemM (W .mask) := do
+  (← isW h 0xa22b9c85#64) ||w (← isW h 0xd7449092#64)
+
+/-- What a recorded call hands on in place of a served syscall: the first region of its record, the units of
+the call instruction alone, and its number where the others have `r0`. -/
+def routeRecW (invoke : W .mask) (step number callee units r0 : W .u64) : SemM (W .u64 × W .u64 × W .u64) := do
+  return (← muxW invoke (← regionW rRec) callee, ← muxW invoke (← addKW step tick) units, ← muxW invoke number r0)
+
 /-- `R_15`: the dispatcher. -/
 def sysProg : SemM (W .u64) := do
   let st ← stateW
@@ -401,12 +413,16 @@ def sysProg : SemM (W .u64) := do
   let (height, _) ← withGuard k.height (do consReadW (← constW sysCfgCell).toConsPtr)
   let (units, badQ, badUnits) ← chargeW k.mem tape st.step (r 3) budget
   let o ← operandsW k roVaddr roLen (r 1) (r 2) (r 3) (r 4)
-  let unserved ← ~w (← ((← (k.mem ||w k.log)) ||w k.height))
-  requireZerosW ([⟨unserved.id⟩, ⟨badQ.id⟩, ⟨badUnits.id⟩] ++ o.bad)
+  let served ← ((← (k.mem ||w k.log)) ||w k.height)
+  let invoke ← invokeW st.imm
+  let unserved ← ~w (← (served ||w invoke))
+  let overrun ← (badUnits &&w served)
+  requireZerosW ([⟨unserved.id⟩, ⟨badQ.id⟩, ⟨overrun.id⟩] ++ o.bad)
   let save ← saveW r st.frame (← succW st)
   let mode ← modeW k o
   let aux ← auxW k o (r 2) roBase
   let (callee, dst, len, r0) ← calleeW k o (r 1) (r 4) height
+  let (callee, units, r0) ← routeRecW invoke st.step st.imm callee units r0
   callW callee save units [dst, o.src, len, mode, aux, st.opPtr, st.cfg, r0, recBase, inputEnd]
 
 def sysSrc : SemSrc := src rSys "sbpf_sys" sysProg

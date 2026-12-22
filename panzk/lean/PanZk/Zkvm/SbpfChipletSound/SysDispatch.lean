@@ -173,6 +173,21 @@ def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitV
         if isHeightN h then (mem sysCfgCell).1 else if isCmpN h && some_ then r 4 else 0#64,
         recBase, fin] ret
 
+/-- An invocation, by number: a recorded call. -/
+def isInvokeN (h : BitVec 64) : Bool := decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)
+
+/-- What a lane of the dispatcher that starts a recorded call has saved, and what it calls. -/
+def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (x : In) (ret : BitVec 64) : Prop :=
+  let r := x.regs
+  ∃ save x0 x1 x2 x3 x4 : BitVec 64, rec4 mem save = (r 1, r 2, r 3, r 4) ∧ rec4 mem (save + 2#64) = (r 5, r 6, r 7, r 8) ∧
+    rec4 mem (save + 4#64) = (r 9, r 10, x.frame, x.d >>> 32) ∧
+    RunsTo b mem sponge (BitVec.ofNat 64 rRec) save (x.units + tick)
+      [x0, x1, x2, x3, x4, x.opPtr, x.cfg, x.imm, (mem (x.cfg + 2#64)).2, (mem (sbpfCfgCell + 2#64)).2 + 0x400000000#64] ret
+
+theorem invoke_not_served {h : BitVec 64} (hi : isInvokeN h = true) : (isMemN h || isLogN h || isHeightN h) = false := by
+  simp only [isInvokeN, Bool.or_eq_true, decide_eq_true_eq] at hi
+  rcases hi with e | e <;> subst e <;> decide
+
 section
 variable {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
 
@@ -704,8 +719,44 @@ theorem wp_calleeW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat}
   exact SemWP.pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
     v19, v4, v6, v14⟩
 
+theorem wp_invokeW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {h : W .u64} (hh : h.id < n) :
+    SemWP V g gVal n es (invokeW h) (fun m n' _ => n < n' ∧ m.id < n' ∧ V m.id = maskOf (isInvokeN (V h.id))) := by
+  unfold invokeW
+  refine (wp_is hh).step ?_
+  intro a n1 e1 _ ⟨a1, b1, v1⟩
+  refine (wp_is (h := h) (by omega)).step ?_
+  intro c n2 e2 _ ⟨a2, b2, v2⟩
+  refine (wp_orW (by omega) b2).weaken ?_
+  intro m n3 e3 _ ⟨a3, b3, _, v3⟩
+  exact ⟨by omega, b3, by rw [v3, v1, v2, SysM.orM]; rfl⟩
+
+theorem wp_routeRecW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {inv : W .mask}
+    {step number callee units r0 : W .u64} {i : Bool} (h1 : inv.id < n) (h2 : step.id < n) (h3 : number.id < n)
+    (h4 : callee.id < n) (h5 : units.id < n) (h6 : r0.id < n) (hv : V inv.id = maskOf i) :
+    SemWP V g gVal n es (routeRecW inv step number callee units r0) (fun p n' _ =>
+      n < n' ∧ p.1.id < n' ∧ p.2.1.id < n' ∧ p.2.2.id < n' ∧
+      V p.1.id = (if i then BitVec.ofNat 64 rRec else V callee.id) ∧
+      V p.2.1.id = (if i then V step.id + tick else V units.id) ∧
+      V p.2.2.id = (if i then V number.id else V r0.id)) := by
+  unfold routeRecW regionW
+  refine (wp_constW _).step ?_
+  intro k n1 e1 _ ⟨a1, b1, _, v1⟩
+  refine (wp_muxW (c := inv) (by omega) b1 (by omega)).step ?_
+  intro c n2 e2 _ ⟨a2, b2, _, v2⟩
+  refine (wp_addKW (a := step) (by omega)).step ?_
+  intro s n3 e3 _ ⟨a3, b3, _, v3⟩
+  refine (wp_muxW (c := inv) (by omega) b3 (by omega)).step ?_
+  intro u n4 e4 _ ⟨a4, b4, _, v4⟩
+  refine (wp_muxW (c := inv) (t := number) (f := r0) (by omega) (by omega) (by omega)).step ?_
+  intro r n5 e5 _ ⟨a5, b5, _, v5⟩
+  rw [hv, maskOf_getLsbD_zero] at v2 v4 v5
+  rw [v1] at v2
+  rw [v3] at v4
+  exact SemWP.pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, v2, v4, v5⟩
+
 theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} {x : In} (h : Holds V x) :
-    SemBWP mem sponge (BookSem b mem sponge) V ⟨18⟩ true 19 es sysProg (fun w _ _ => SysLane b mem sponge x (V w.id)) := by
+    SemBWP mem sponge (BookSem b mem sponge) V ⟨18⟩ true 19 es sysProg (fun w _ _ =>
+      if isInvokeN x.imm then InvokeLane b mem sponge x (V w.id) else SysLane b mem sponge x (V w.id)) := by
   unfold sysProg
   rw [stateW_eq, sem_pure_bind]
   have hdid : V st₀.d.id = x.d := h.d
@@ -807,9 +858,18 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
   intro zz2 n18 e18 _ ⟨a18, b18, _, v18⟩
   rw [v17, hk.height, SysM.orM] at v18
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
-  intro un n19 e19 _ ⟨a19, b19, _, v19⟩
-  rw [v18, SysM.notM] at v19
+  refine (SemBWP.of_semWP (wp_invokeW (h := st₀.imm) (by omega))).step ?_
+  intro inv m1 _ _ ⟨i1, j1, vinv⟩
+  rw [himm] at vinv
+  refine (SemBWP.of_semWP (wp_orW (a := zz2) (b := inv) (by omega) (by omega))).step ?_
+  intro zz3 m2 _ _ ⟨i2, j2, _, v18'⟩
+  rw [v18, vinv, SysM.orM] at v18'
+  refine (SemBWP.of_semWP (wp_notW (a := zz3) (by omega))).step ?_
+  intro un m3 _ _ ⟨i3, j3, _, v19⟩
+  rw [v18', SysM.notM] at v19
+  refine (SemBWP.of_semWP (wp_andW (a := badU) (b := zz2) (by omega) (by omega))).step ?_
+  intro ov n19 e19 _ ⟨a19, b19, _, vov⟩
+  rw [x15, v18, SysM.andM] at vov
   refine (SemBWP.of_semWP (wp_requireZerosW ?_)).step ?_
   · intro w hw
     rcases List.mem_append.1 hw with hw | hw
@@ -820,10 +880,10 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   have hz := hz rfl
   have y1 : V un.id = 0#64 := hz ⟨un.id⟩ (by simp)
   have y2 : V badQ.id = 0#64 := hz ⟨badQ.id⟩ (by simp)
-  have y3 : V badU.id = 0#64 := hz ⟨badU.id⟩ (by simp)
+  have y3 : V ov.id = 0#64 := hz ⟨ov.id⟩ (by simp)
   obtain ⟨y4, y5, y6, y7⟩ := hop fun w hw => hz w (List.mem_append_right _ hw)
-  rw [v19] at y1; rw [w15] at y2; rw [x15] at y3
-  replace y1 := zeroM y1; replace y2 := zeroM y2; replace y3 := of_decide_eq_false (zeroM y3)
+  rw [v19] at y1; rw [w15] at y2; rw [vov] at y3
+  replace y1 := zeroM y1; replace y2 := zeroM y2; replace y3 := zeroM y3
   rw [Bool.not_eq_false'] at y1
   unfold succW
   refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
@@ -844,6 +904,12 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   dsimp only at b24 c24 d24 f24 v24 w24 x24 y24 ⊢
   rw [hreg 4 (by decide), hreg 1 (by decide)] at w24
   rw [hreg 4 (by decide)] at y24
+  refine (SemBWP.of_semWP (wp_routeRecW (step := st₀.step) (number := st₀.imm) (callee := callee) (units := units) (r0 := r0)
+    (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) vinv)).step ?_
+  intro ⟨callee', units', r0'⟩ n25 e25 _ ⟨a25, b25, c25, d25, v25, w25, x25⟩
+  dsimp only at b25 c25 d25 v25 w25 x25 ⊢
+  rw [hstp] at w25
+  rw [himm] at x25
   refine (bwp_callW (by omega) (by omega) (by omega) ?_).weaken ?_
   · intro w hw
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
@@ -851,6 +917,15 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
   intro w _ _ _ ⟨_, _, hrun, _⟩
   have hrun := RunsTo.of_call (hrun rfl)
   simp only [List.map_cons, List.map_nil] at hrun
+  by_cases hi : isInvokeN x.imm = true
+  · rw [ite_eq_left hi] at v25 w25 x25 ⊢
+    rw [v25, w25, x25, hopp, hcfg, w3, v12] at hrun
+    exact ⟨V save.id, _, _, _, _, _, sv1, sv2, sv3, hrun⟩
+  rw [ite_eq_right hi] at v25 w25 x25 ⊢
+  rw [Bool.eq_false_iff.2 hi, Bool.or_false] at y1
+  rw [y1, Bool.and_true] at y3
+  replace y3 := of_decide_eq_false y3
+  rw [v25, w25, x25] at hrun
   have hr0 : V r0.id = if isHeightN x.imm then (mem sysCfgCell).1 else if isCmpN x.imm && decide (x.regs 3 ≠ 0#64) then x.regs 4 else 0#64 := by
     rw [y24]
     cases hh : isHeightN x.imm
@@ -863,8 +938,9 @@ theorem sys_wp {b : SemBook} {mem : Heap} {sponge : SpongeRel} {V : Nat → BitV
 
 /-- **`R_15`.** -/
 theorem sys_lane {b : SemBook} {mem : Heap} {sponge : SpongeRel} (hb : IsRegion b sysSrc) {x : In} {ret : BitVec 64}
-    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) : SysLane b mem sponge x ret :=
-  RunsTo.lane (Q := SysLane b mem sponge x) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
+    (h : RunsTo b mem sponge (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
+    if isInvokeN x.imm then InvokeLane b mem sponge x ret else SysLane b mem sponge x ret :=
+  RunsTo.lane (Q := fun ret => if isInvokeN x.imm then InvokeLane b mem sponge x ret else SysLane b mem sponge x ret) hb h fun _ _ _ h0 h1 hc => sys_wp (holds_of_carry h0 h1 hc)
 
 end PanZk.Zkvm.SbpfChipletSound
 
