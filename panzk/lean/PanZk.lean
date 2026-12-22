@@ -156,6 +156,7 @@ import PanZk.Zkvm.SemVmLaneWords
 import PanZk.Zkvm.SemVmHiddenBookSound
 import PanZk.Zkvm.SemVmHiddenBooks
 import PanZk.Zkvm.SemVmHiddenHonestTable
+import PanZk.Zkvm.SemVmHiddenTwist
 import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTwistBookLinks
 import PanZk.Zkvm.SemVmTranscript

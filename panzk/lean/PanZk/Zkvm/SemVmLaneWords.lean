@@ -14,10 +14,9 @@ does not survive one. The compiler only names words it has allocated, so the pro
 * `below_stepOp`, `below_fold`: an operation keeps it when the words it leaves allocated are below
   `M` and the field slots' words are too (`SlotsIn`: a field value names allocated slots only).
 * `tidyOp`: what an operation carries itself: a static read is at a shift or at row 0, a hosted
-  circuit's outputs are words of it, and there is no Twist read, whose cell is a word index of the
-  source.
+  circuit's outputs are words of it, and the four words of each Twist cell fit.
 * `region_fits`: a region of tidy operations meets `regionFits`, `staticFits` and `rowsZero`; nothing
-  is compiled. A Twist region is still decided by evaluation.
+  is compiled. The scan uses the initial reservation as a lower bound on the word count.
 -/
 
 namespace PanZk.Zkvm.LaneWords
@@ -260,11 +259,11 @@ theorem below_enable {st : RSt} (h : Below M st) {c : WordLin} (hc : LB M c) (hM
 /-! ## 4. One operation -/
 
 /-- What an operation says of its own words and rows. -/
-def tidyOp : SOp → Bool
+def tidyOp (M : Nat) : SOp → Bool
   | .look _ _ pos _ _ _ => rowZ pos
   | .peek _ _ pos _ => rowZ pos
   | .block c _ => decide (c.val.outputOffset + c.val.outputWords ≤ c.val.numWords)
-  | .twistRd .. => false
+  | .twistRd _ cell .. | .twistWr cell _ => decide (twT cell < M)
   | _ => true
 
 theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := by
@@ -381,7 +380,7 @@ theorem below_opCall {st : RSt} (h : Below M st) {c k a0 a1 : WordLin} {cs : Lis
       · exact e5 x hx
     · exact b6.eff e he
 
-theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp op = true) (hM : (stepOp st op).next ≤ M) :
+theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op = true) (hM : (stepOp st op).next ≤ M) :
     Below M (stepOp st op) := by
   have V := below_val h
   have Vs := below_vals h
@@ -607,7 +606,13 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp op = t
       | none => show 0 < M; omega
       | some x => exact e1 x (List.mem_of_getElem? hk)
     · omega
-  | twistRd p cell c a => exact absurd hop (by simp [tidyOp])
+  | twistRd p cell c a =>
+    have hT : twT cell < M := of_decide_eq_true hop
+    have hv : twRv cell < M := Nat.lt_trans (Nat.lt_succ_self _) hT
+    have m := next_mat (val st a) (enable (val st c) st).2
+    obtain ⟨b1, _, _⟩ := below_enable h (V c) (Nat.le_trans m hM)
+    obtain ⟨b2, _⟩ := below_mat b1 (V a) hM
+    exact b2.add [_] [_] rfl rfl rfl rfl rfl rfl rfl (by simp [hv]) (by simp [portWordsOf, rowOk])
   | twistWr cell v =>
     obtain ⟨b1, _⟩ := below_mat h (V v) hM
     exact b1.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp [portWordsOf, rowOk])
@@ -686,7 +691,7 @@ theorem stepX_grow (sb : Nat) (p : RSt × XSt) (op : SOp) :
   case extFromWords ws => exact ⟨Nat.le_refl _, Nat.le_succ _⟩
   all_goals exact ⟨next_stepOp p.1 _, Nat.le_refl _⟩
 
-theorem below_stepX (sb : Nat) {p : RSt × XSt} (h : Below M p.1) (hx : SlotsIn p.2) (op : SOp) (hop : tidyOp op = true)
+theorem below_stepX (sb : Nat) {p : RSt × XSt} (h : Below M p.1) (hx : SlotsIn p.2) (op : SOp) (hop : tidyOp M op = true)
     (hM : (stepX sb p op).1.next ≤ M) (hS : 0 < (stepX sb p op).2.nslot → sb + 8 * (stepX sb p op).2.nslot ≤ M) :
     Below M (stepX sb p op).1 ∧ SlotsIn (stepX sb p op).2 := by
   cases op
@@ -723,7 +728,7 @@ theorem fold_grow (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
   | op :: ops, p => ⟨Nat.le_trans (stepX_grow sb p op).1 (fold_grow sb ops _).1,
       Nat.le_trans (stepX_grow sb p op).2 (fold_grow sb ops _).2⟩
 
-theorem below_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all tidyOp = true → Below M p.1 → SlotsIn p.2 →
+theorem below_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all (tidyOp M) = true → Below M p.1 → SlotsIn p.2 →
     (ops.foldl (stepX sb) p).1.next ≤ M →
     (0 < (ops.foldl (stepX sb) p).2.nslot → sb + 8 * (ops.foldl (stepX sb) p).2.nslot ≤ M) →
     Below M (ops.foldl (stepX sb) p).1
@@ -738,8 +743,33 @@ theorem below_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all t
 
 /-! ## 6. A compiled region -/
 
+/-- The layout author reserves the Twist blocks at the very start. Count those
+words, the fixed header, carry and final two words, without evaluating the compiler. -/
+def floorWords (src : SemSrc) : Nat :=
+  7 + src.ncarry + (match src.ops with | .reserve n :: _ => n | _ => 0) + 2
+
+theorem floor_le (src : SemSrc) : floorWords src ≤ (compile src).circuit.numWords := by
+  have h : 7 + src.ncarry + (match src.ops with | .reserve n :: _ => n | _ => 0) ≤ (run2 src).1.next := by
+    unfold run2
+    cases src.ops with
+    | nil => exact Nat.le_refl _
+    | cons op ops =>
+      have h := (fold_grow src.slotBase ops (stepX src.slotBase (initSt src.regionId src.cost src.ncarry, x0) op)).1
+      have g := (stepX_grow src.slotBase (initSt src.regionId src.cost src.ncarry, x0) op).1
+      cases op <;> first | exact h | exact Nat.le_trans g h
+  exact Nat.le_trans (Nat.add_le_add_right (Nat.le_trans h (next_mat _ _)) 2) (fuelOut_le_numWords src)
+
+theorem tidy_mono {m n : Nat} (hm : m ≤ n) (op : SOp) (h : tidyOp m op = true) : tidyOp n op = true := by
+  cases op <;> first | exact h | exact decide_eq_true (Nat.lt_of_lt_of_le (of_decide_eq_true h) hm)
+
+def tidySrc (src : SemSrc) : Bool := src.ops.all (tidyOp (floorWords src))
+
+theorem tidySrc_sound (src : SemSrc) (h : tidySrc src = true) :
+    src.ops.all (tidyOp (compile src).circuit.numWords) = true :=
+  List.all_eq_true.mpr fun op hop => tidy_mono (floor_le src) op (List.all_eq_true.mp h op hop)
+
 /-- **The words of a compiled region's record and ports are below its word count.** -/
-theorem compile_below (src : SemSrc) (hops : src.ops.all tidyOp = true) :
+theorem compile_below (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).circuit.numWords) = true) :
     (∀ x ∈ (compile src).record, x < (compile src).circuit.numWords) ∧
       ∀ e ∈ (compile src).effects, (∀ x ∈ portWordsOf e, x < (compile src).circuit.numWords) ∧ rowOk e := by
   have hfo := fuelOut_le_numWords src
@@ -752,7 +782,7 @@ theorem compile_below (src : SemSrc) (hops : src.ops.all tidyOp = true) :
   have m1 := next_mat (run2 src).1.status (run2 src).1
   have g : 7 + src.ncarry ≤ (run2 src).1.next := (fold_grow src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)).1
   have hfo' : (materialize (run2 src).1.status (run2 src).1).2.next + 2 ≤ (compile src).circuit.numWords := hfo
-  generalize hN : (compile src).circuit.numWords = N at hfo hfo' hslot ⊢
+  generalize hN : (compile src).circuit.numWords = N at hfo hfo' hslot hops ⊢
   have hinit : Below N (initSt src.regionId src.cost src.ncarry) := by
     have w : ∀ i, i < 7 → i < N := fun i hi => by omega
     refine ⟨by omega, fun l hl => ?_, fun e he => ?_, fun e he => (nomatch he), (lb_shift _ _).mpr (w 6 (by decide)),
@@ -797,7 +827,7 @@ theorem portFits_of {wv : Nat} {p : Port} (h1 : p.en < 2 ^ wv) (h2 : ∀ x ∈ p
 
 /-- **A region of tidy operations fits its lane**: every port and its record read words of the
 lane, and its static reads at a fixed row read row 0. -/
-theorem region_fits (src : SemSrc) (hops : src.ops.all tidyOp = true) :
+theorem region_fits (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).circuit.numWords) = true) :
     regionFits (compile src) = true ∧ staticFits (compile src) = true ∧ rowsZero (compile src) = true := by
   obtain ⟨hrec, heff⟩ := compile_below src hops
   have hN : (compile src).circuit.numWords ≤ 2 ^ wordVars (compile src) := le_two_pow_lg _
@@ -874,6 +904,6 @@ theorem region_fits (src : SemSrc) (hops : src.ops.all tidyOp = true) :
       · obtain ⟨tg, _, rfl⟩ := Option.map_eq_some_iff.mp hkp; rfl
     | _ => simp [staticPortOf] at hkp
 
-#assert_std_axioms below_stepOp below_stepX below_fold compile_below region_fits
+#assert_std_axioms floor_le tidy_mono tidySrc_sound below_stepOp below_stepX below_fold compile_below region_fits
 
 end PanZk.Zkvm.LaneWords

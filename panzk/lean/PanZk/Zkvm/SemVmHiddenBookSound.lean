@@ -38,7 +38,7 @@ open PanZk.Zkvm.HiddenPointer (PLay PHost PtrRun pointerProg hostWord tgtWord)
 open PanZk.Zkvm.HiddenAligned (AHost APort ALink alignedProg)
 open PanZk.Zkvm.HiddenAdjacent (AdjHost AdjGroup AdjLink adjProg laneCost srcCost wts laneWord)
 open PanZk.Zkvm.HiddenLayoutWf PanZk.Zkvm.HiddenLinkRuns PanZk.Zkvm.HiddenPlacement
-open PanZk.Zkvm.LaneWords (rowsZero rowZ tidyOp region_fits)
+open PanZk.Zkvm.LaneWords (rowsZero rowZ tidyOp tidySrc tidySrc_sound region_fits)
 
 /-! ## 1. The pointer a word names -/
 
@@ -195,20 +195,25 @@ structure BookOk (b : SemBook) : Prop where
 (`region_fits`) and the widths `wfOp` (`linksWF_of_ops`). -/
 def bookTidy (b : SemBook) : Bool :=
   decide (b.srcs.map (·.regionId)).Nodup && b.srcs.all fun s =>
-    decide (1 ≤ s.cost ∧ s.cost < 2 ^ 64) && (s.ops.all tidyOp && s.ops.all (wfOp b s))
+    decide (1 ≤ s.cost ∧ s.cost < 2 ^ 64) && (tidySrc s && s.ops.all (wfOp b s))
+
+/-- Use the exact cell bound when the layout is certified separately, including
+regions whose Twist cells are not allocated by a leading reservation. -/
+theorem bookOk_of_bounds (b : SemBook) (ids : (b.srcs.map (·.regionId)).Nodup)
+    (hs : ∀ s ∈ b.srcs, (1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧
+      s.ops.all (tidyOp (compile s).circuit.numWords) = true ∧ s.ops.all (wfOp b s) = true) : BookOk b := by
+  have hf := fun s h => region_fits s (hs s h).2.1
+  exact ⟨fun s h => (hs s h).1, fun s h => ⟨(hf s h).1, (hf s h).2.1⟩, fun s h => (hf s h).2.2, ids,
+    linksWF_of_ops b (List.all_eq_true.mpr fun s h => (hs s h).2.2)⟩
 
 /-- **A book that passes the scan of its operations is one a hiding proof checks.** -/
 theorem bookOk_of_ops (b : SemBook) (h : bookTidy b = true) : BookOk b := by
   unfold bookTidy at h
   rw [Bool.and_eq_true] at h
-  have hs : ∀ s ∈ b.srcs, (1 ≤ s.cost ∧ s.cost < 2 ^ 64) ∧ s.ops.all tidyOp = true ∧ s.ops.all (wfOp b s) = true := by
-    intro s hs
-    have := List.all_eq_true.mp h.2 s hs
-    rw [Bool.and_eq_true, Bool.and_eq_true] at this
-    exact ⟨of_decide_eq_true this.1, this.2⟩
-  have hf := fun s h => region_fits s (hs s h).2.1
-  exact ⟨fun s h => (hs s h).1, fun s h => ⟨(hf s h).1, (hf s h).2.1⟩, fun s h => (hf s h).2.2, of_decide_eq_true h.1,
-    linksWF_of_ops b (List.all_eq_true.mpr fun s h => (hs s h).2.2)⟩
+  refine bookOk_of_bounds b (of_decide_eq_true h.1) fun s hs => ?_
+  have := List.all_eq_true.mp h.2 s hs
+  rw [Bool.and_eq_true, Bool.and_eq_true] at this
+  exact ⟨of_decide_eq_true this.1, tidySrc_sound s this.2.1, this.2.2⟩
 
 /-- Its pointer links' layouts are valid, for every trace of its regions. -/
 theorem layouts_of_ok {b : SemBook} (h : BookOk b) : BookLayoutsValid b :=
@@ -435,7 +440,7 @@ theorem tooth_unbacked_call (b : SemBook) (T : Trace) (t : Tab) (ht : t ∈ T.ta
       List.mem_cons_self hpf hw hen
     exact hne (replicate_head hj he)
 
-#assert_std_axioms readsAs_unique placed_read bookOk_of_ops placed_trace_sound book_hidden_trace_sound zkHash_ok
+#assert_std_axioms readsAs_unique placed_read bookOk_of_bounds bookOk_of_ops placed_trace_sound book_hidden_trace_sound zkHash_ok
   tooth_unbacked_call
 
 end PanZk.Zkvm.HiddenBookSound
