@@ -1692,7 +1692,7 @@ fn no(e: Unchecked) -> String {
 }
 
 /// Whether a check ended in the refusal `e`, of whichever of its transaction's instructions.
-fn refused_by(r: Result<Spent, String>, e: Unchecked) -> bool {
+fn refused_by<T>(r: Result<T, String>, e: Unchecked) -> bool {
     r.is_err_and(|r| r.starts_with("InstructionError(") && r.ends_with(&format!(", Custom({}))", e as u32)))
 }
 
@@ -1806,16 +1806,22 @@ impl L1 {
         u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().unwrap())
     }
 
-    /// Check `proof`, or say how it is refused: each call writes the next of its words and goes on over those written.
-    fn check(&mut self, key: &L1Key, check: Pubkey, proof: &[u64]) -> Result<Spent, String> {
-        let mut spent = Spent::default();
+    /// Check `proof`, or say how it is refused: each call writes the next of its words and goes on over those written. With what
+    /// was spent, the units of the calls that began in the program, in the ring switch's weight, and in the openings.
+    fn check(&mut self, key: &L1Key, check: Pubkey, proof: &[u64]) -> Result<(Spent, [u64; 3]), String> {
+        let (mut spent, mut parts) = (Spent::default(), [0; 3]);
         let mut rest = machine::bytes(proof).chunks(CHUNK).enumerate().map(|(i, c)| (i * CHUNK, c));
         while self.phase(check) != machine::DONE {
+            let d = self.svm.get_account(&check).unwrap().data;
+            let head: Vec<u64> = d[..8 * machine::c::LEN].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+            let part = if machine::weighing(&head) { 1 } else if head[machine::c::PHASE] <= machine::PROGRAM { 0 } else { 2 };
             let more = rest.next();
             let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
+            let before = spent.units;
             spent.add(self.crank(key, check, more, there))?;
+            parts[part] += spent.units - before;
         }
-        Ok(spent)
+        Ok((spent, parts))
     }
 
     /// Tell what the batch took in and paid, and that it is the vault's next.
@@ -1924,7 +1930,7 @@ fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: boo
     let key = l.seal(&proof, &programs);
     assert_eq!(key.digest, digest);
     let (check, opened) = l.upload(&key, &words, 50);
-    let checked = l.check(&key, check, &words).unwrap();
+    let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
     assert!(checked.most <= CRANK_LIMIT as u64);
     let told = l.tell(check, &deposits, &exits, &[key.digest]).unwrap();
     let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: bob, amount: e.1 }).collect();
@@ -1935,7 +1941,7 @@ fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: boo
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
     let cost = Cost { units: opened.units + checked.units + told.units + settled.units, transactions: opened.calls + checked.calls + told.calls + 1, bytes: 8 * words.len() };
     println!(
-        "{name} room, {actions} actions, {:?} at 2^-{} over {} words: proved in {proved:?}; {} queries, {} bytes of proof; written and checked in {} calls, {} units, at most {}; told in {}, settled in {}: {} units, {} transactions. Key: {} bytes, {} transactions once",
+        "{name} room, {actions} actions, {:?} at 2^-{} over {} words: proved in {proved:?}; {} queries, {} bytes of proof; written and checked in {} calls, {} units ({program} in the program, {weight} in the ring switch's weight, {openings} in the openings), at most {}; told in {}, settled in {}: {} units, {} transactions. Key: {} bytes, {} transactions once",
         opening.target,
         opening.shape.log_inv_rate,
         key.words[key_word::LIMBS],
@@ -1989,14 +1995,17 @@ fn l1_checks_the_proof_of_a_batch() {
 #[test]
 #[ignore = "runs a hundred actions on L1"]
 fn l1_checks_the_proof_of_a_hundred_actions() {
-    let steep = Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate: 6, ..ChainOpening::EVEN } };
+    let at = |log_inv_rate| Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
     let (plain, ran) = settle_by_proof("huge", None, Opening1::EVERYDAY, true);
     let (common, _) = settle_by_proof("huge", None, Opening1::COMMON, false);
-    settle_by_proof("large", Some(10), steep, false);
+    // A code of lower rate has fewer queries, and its prover a longer codeword: 2^-5 is what this room's fits in 14 GB.
+    let (steep, _) = settle_by_proof("huge", None, at(5), false);
+    settle_by_proof("large", Some(10), at(6), false);
     settle_by_proof("small", Some(1), Opening1::COMMON, false);
+    settle_by_proof("small", Some(1), at(6), false);
     let ran = ran.unwrap();
     assert!(4 * plain.units < ran.units && 4 * plain.transactions < ran.transactions);
-    assert!(common.units < plain.units);
+    assert!(steep.units < common.units && common.units < plain.units && steep.transactions < common.transactions);
 }
 
 /// L1 refuses a proof with a word changed, wherever the word is, though the prover grinds for its change; and with a good proof, a
