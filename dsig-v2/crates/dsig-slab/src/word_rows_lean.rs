@@ -4,7 +4,8 @@
 //! a [`WordSystem`], in the closed forms `Dsig.Verifier.WordRowsBlocks` proves equal to
 //! `Dsig.Verifier.WordRowsSpec`'s sums over the system's entries (`WordSys.weight_eq_items`,
 //! `WordSys.constSum_eq_items`); and [`receive`], `WordRowsC.receive`, the whole verifier of
-//! `crate::word_ops::WordAndCo` and `crate::word_ops::SimdWordAndCo` after their headers.
+//! `crate::word_ops::WordAndCo` and `crate::word_ops::SimdWordAndCo` after their headers: the
+//! oracle of `crate::native::word_rows`, which the verifiers run.
 //!
 //! The compiled code calls the operations `wr_mul`, ..., `wr_get`, `wr_add_eq_mul` and
 //! `wr_stride_sum`, which is the compiled `WiringC.strideSum` (`sw_stride_sum`) on the same
@@ -28,7 +29,9 @@
 //! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
 //! pinned hiding proof bytes
 //! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
-use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
+#[cfg(test)]
+use dsig_binfield::BinTranscript;
+use dsig_binfield::{BinExt, ChallengeField};
 
 use crate::hidden::Algebra;
 use crate::intmul::MulField;
@@ -143,6 +146,7 @@ pub(crate) const LABELS_SIMD: Labels = &[
 /// point's lane coordinates) and the segment's value as the mode carries it; `None` when the
 /// evaluation failed: words the code refuses, a check that did not hold, a proof of too few or
 /// too many values.
+#[cfg(test)]
 pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
@@ -473,6 +477,9 @@ mod tests {
                 let (konst, weight) = brute_word_weights(&sys, &r_i, &r_j, &rho_j, &rho_w, sides);
                 assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(weight), "weight: {words} {flat} {blocks:?}");
                 assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(konst), "const: {words} {flat} {blocks:?}");
+                // The receiver's program of the same rows (without the split of the linear ones).
+                let program = crate::native::word_rows::Program::new(&super::words(&sys, 0)).expect("placed");
+                assert_eq!(program.weight_and_constant(&r_j, &r_i, &rho_j, &rho_w, sides), (weight, konst), "Rust: {words} {flat} {blocks:?}");
                 cases += 1;
             }
         }
@@ -729,5 +736,15 @@ mod tests {
             std::hint::black_box(ev.const_sum(&r_j, &r_i, sides));
         });
         println!("compiled: evaluator built {build:.3} ms, step weight {compiled_w:.3} ms, constant offset {compiled_c:.3} ms");
+        let rows = crate::word_ops::SplitRows::new(sys);
+        let t0 = Instant::now();
+        let split = rows.program().expect("placed");
+        println!("in Rust: {}; made with its words in {:.2} ms", split.describe(), t0.elapsed().as_secs_f64() * 1e3);
+        let program = crate::native::word_rows::Program::new(&words(sys, 0)).expect("placed");
+        assert_eq!(program.weight_and_constant(&r_j, &r_i, &rho_j, &rho_w, sides), (weight, konst));
+        let whole = fastest(&mut || {
+            std::hint::black_box(program.weight_and_constant(&r_j, &r_i, &rho_j, &rho_w, sides));
+        });
+        println!("in Rust: step weight and constant offset of the unsplit rows {whole:.3} ms");
     }
 }

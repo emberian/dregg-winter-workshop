@@ -126,6 +126,8 @@
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
 //! linear-form terms (each linear form counted with one extra term for a possible projection row).
 
+use std::sync::{Arc, OnceLock};
+
 use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
 use dsig_binfield::pcs::BinPcsParams;
 use dsig_binfield::pcs_plan::Destination;
@@ -136,6 +138,8 @@ use dsig_field::rng::XofRng;
 
 use crate::arx::{ArxCo, ArxError, ArxProgram, ArxProof};
 use crate::flat_lean::FlatRun;
+use crate::native::wiring::WiringKey;
+use crate::word_ops::SplitRows;
 use crate::hidden::{Coprocessor, HiddenProof, Recorder};
 use crate::intmul::{IntMulCo, IntMulError, IntMulPart, IntMulProof, LinShape, MulField, MulShape, ProdShape, SumShape, Weight, mask_vars_in};
 use crate::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceError, KeccakInPlaceProof, PermHost, PermPort};
@@ -244,7 +248,7 @@ pub enum SlabCircuitError {
     Transparent(SlabError<core::convert::Infallible>),
     /// The transparent opening ([`verify_slab_circuit_transparent`]).
     Opening(OpeningError),
-    /// The transparent verifier's compiled sequence (`Dsig.Verifier.FlatC.verify`) refused the
+    /// The transparent verifier's sequence (`Dsig.Verifier.FlatC.verify`) refused the
     /// proof: a receiver's check, a claim read or the claim batch.
     Refused,
 }
@@ -559,13 +563,13 @@ fn has_arx_products(circuits: &[&LoadedSlabCircuit]) -> bool {
 
 /// One [`ArxCo`] per group of `circuits`' arx blocks on `layout`'s `{prefix}arx_{g}` segments,
 /// with every port of every instance equated in `wiring` with its witness word of the circuit's
-/// word segment (`word_cos[c]`).
+/// word segment (`word_cos[c]`), when there is one.
 fn lower_arx<'c, E: MulField>(
     circuits: &[&'c LoadedSlabCircuit],
     word_cos: &[&WordAndCo<'_, E>],
     layout: &Layout,
     prefix: &str,
-    wiring: &mut Wiring,
+    mut wiring: Option<&mut Wiring>,
 ) -> Result<Vec<ArxCo<'c>>, SlabCircuitError> {
     let groups = arx_groups(circuits);
     let mut arx_cos = Vec::with_capacity(groups.len());
@@ -573,6 +577,10 @@ fn lower_arx<'c, E: MulField>(
     for (g, group) in groups.iter().enumerate() {
         let co = ArxCo::in_layout(group.program, layout, &format!("{prefix}arx_{g}"), group.capacity())
             .map_err(SlabCircuitError::Arx)?;
+        let Some(wiring) = wiring.as_deref_mut() else {
+            arx_cos.push(co);
+            continue;
+        };
         // The group's blocks hold its instances in order: a block's instance `i` is instance
         // `first + i` of the coprocessor, `first` the instances of the blocks before.
         let mut first = 0;
@@ -628,7 +636,7 @@ fn lower_arx<'c, E: MulField>(
         }
         arx_cos.push(co);
     }
-    if crate::slab::trace_enabled() {
+    if wiring.is_some() && crate::slab::trace_enabled() {
         let written: usize = groups.iter().flat_map(|g| &g.blocks).map(|&(c, k)| circuits[c].arx[k].families.len()).sum();
         eprintln!("[slab] arx wiring: {} groups, {written} families, {copies} port copies, {families} copy families", groups.len());
     }
@@ -1037,7 +1045,33 @@ pub struct LoadedSlabCircuit {
     /// The `SLBC` or `SLCL` bytes the circuit was read from: what the compiled Lean check reads
     /// ([`Self::lean_check`]).
     source: Vec<u8>,
+    keys: ReceiverKeys,
 }
+
+/// What a verifier computes of a circuit alone, kept with it: its split word rows with their
+/// receiver's program, and per challenge field (`GF(2^320)`, or another) the wiring's key of its
+/// transparent proofs, with the value each public word fixes there ([`WiringKey::program`]'s
+/// numbering). All are functions of the circuit's other fields, so two circuits with those equal
+/// are equal.
+#[derive(Clone, Default)]
+struct ReceiverKeys {
+    rows: OnceLock<Arc<SplitRows>>,
+    wiring: [OnceLock<Arc<(Arc<WiringKey>, Vec<usize>)>>; 2],
+}
+
+impl core::fmt::Debug for ReceiverKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ReceiverKeys")
+    }
+}
+
+impl PartialEq for ReceiverKeys {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReceiverKeys {}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -1314,6 +1348,7 @@ impl LoadedSlabCircuit {
             call_index: Vec::new(),
             digest50: [0; DIGEST_BYTES],
             source: bytes.to_vec(),
+            keys: ReceiverKeys::default(),
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
         for b in &blocks {
@@ -2028,6 +2063,12 @@ impl LoadedSlabCircuit {
 
     /// [`Self::build_instance_plan`] over the challenge field `E`.
     fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+        self.build_plan_wired(pub_io, tile_words, map, true)
+    }
+
+    /// [`Self::build_plan_in`], its wiring without the arx ports' copies unless `ports`: what a
+    /// verifier that has the wiring's key reads of a plan.
+    fn build_plan_wired<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>, ports: bool) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
@@ -2042,7 +2083,7 @@ impl LoadedSlabCircuit {
             layout = Layout::tiled(&segments).map_err(SlabCircuitError::Layout)?;
         }
         let mut wiring = Wiring::default();
-        let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
+        let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring, ports)?;
         let call_cos = self.lower_calls(&layout, "", map)?;
         Ok(SlabCircuitPlan { layout, word_co, mul_cos, shout_cos, arx_cos, call_cos, wiring })
     }
@@ -2055,11 +2096,12 @@ impl LoadedSlabCircuit {
         prefix: &str,
         pub_io: &[u64],
         wiring: &mut Wiring,
+        ports: bool,
     ) -> Result<InstanceCos<'_, E>, SlabCircuitError> {
         let mut laps = crate::slab::PhaseTimer::start();
         let (word_co, mut mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
         laps.lap("plan: word system, multipliers and lookups");
-        let arx_cos = lower_arx(&[self], &[&word_co], layout, prefix, wiring)?;
+        let arx_cos = lower_arx(&[self], &[&word_co], layout, prefix, ports.then_some(wiring))?;
         mul_cos.extend(arx_multipliers(&arx_cos, layout, prefix)?);
         laps.lap("plan: arx blocks");
         Ok((word_co, mul_cos, shout_cos, arx_cos))
@@ -2080,8 +2122,9 @@ impl LoadedSlabCircuit {
         // `LoadedSlabCircuit::digest50` binds the entire `SLBC` descriptor (and hence `self.system`)
         // into the statement before the first Fiat-Shamir challenge, so `WordAndCo::bound` avoids
         // hashing the CSR again on every prove/verify call.
-        let word_co =
-            WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?.over::<E>();
+        let word_co = WordAndCo::bound_split(layout, &format!("{prefix}words"), &self.system, self.split_rows()?)
+            .map_err(SlabCircuitError::WordOps)?
+            .over::<E>();
         let mut mul_cos: Vec<IntMulCo<E>> = Vec::new();
         for (k, group) in self.mul_groups().into_iter().enumerate() {
             // A row means its congruence modulo `2^320 - 1` (`SlabCircuit.Sat`); modulo another
@@ -2109,6 +2152,14 @@ impl LoadedSlabCircuit {
             wiring,
         );
         Ok((word_co, mul_cos, shout_cos))
+    }
+
+    /// The word system validated and split, once ([`WordSystem::split_linear`]).
+    fn split_rows(&self) -> Result<Arc<SplitRows>, SlabCircuitError> {
+        if self.keys.rows.get().is_none() {
+            self.system.validate().map_err(SlabCircuitError::WordOps)?;
+        }
+        Ok(self.keys.rows.get_or_init(|| Arc::new(SplitRows::new(&self.system))).clone())
     }
 
     /// The arx call blocks, in order: per block its program and, per instance (families in order,
@@ -2150,21 +2201,13 @@ impl LoadedSlabCircuit {
     where
         W: Fn(usize, usize) -> usize,
     {
-        // Coalesce contiguous ascending `pub_io_words` into compact `FixedWordSlice`s.
-        {
-            let mut i = 0usize;
-            while i < self.pub_io_words.len() {
-                let w0 = self.pub_io_words[i];
-                let mut len = 1usize;
-                while i + len < self.pub_io_words.len() && self.pub_io_words[i + len] == w0 + len {
-                    len += 1;
-                }
-                if len >= 2 {
-                    wiring.fix_word_slice(word(w0, 0), 1, pub_io[i..i + len].to_vec());
-                } else {
-                    wiring.fix_word(word(w0, 0), pub_io[i], 64);
-                }
-                i += len;
+        // Contiguous ascending `pub_io_words` are compact `FixedWordSlice`s.
+        for (i, len) in self.pub_io_runs() {
+            let at = word(self.pub_io_words[i], 0);
+            if len >= 2 {
+                wiring.fix_word_slice(at, 1, pub_io[i..i + len].to_vec());
+            } else {
+                wiring.fix_word(at, pub_io[i], 64);
             }
         }
         for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
@@ -2203,6 +2246,37 @@ impl LoadedSlabCircuit {
                 }
             }
         }
+    }
+
+    /// The runs `(first, length)` of public words that lie in consecutive witness words.
+    fn pub_io_runs(&self) -> Vec<(usize, usize)> {
+        let words = &self.pub_io_words;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..words.len() {
+            match runs.last_mut() {
+                Some((first, len)) if words[i] == words[*first] + *len => *len += 1,
+                _ => runs.push((i, 1)),
+            }
+        }
+        runs
+    }
+
+    /// The wiring's key of `plan`'s transparent proofs, and per public word the value it fixes
+    /// there. `plan.wiring` begins with [`Self::wire_instance`]'s public words, each run a slice or
+    /// one fixed word, in order.
+    fn wiring_key<E: MulField>(&self, plan: &SlabCircuitPlan<'_, E>) -> Result<(Arc<WiringKey>, Vec<usize>), SlabCircuitError> {
+        let (key, words) = plan.wiring.key(true, &plan.layout).map_err(SlabCircuitError::Wiring)?;
+        let program = key.program().ok_or(SlabCircuitError::Wiring(WiringError::Shape))?;
+        let (mut slices, mut single) = (0, 0);
+        let mut public = Vec::with_capacity(self.pub_io_words.len());
+        for (_, len) in self.pub_io_runs() {
+            let at = if len >= 2 { plan.wiring.slice_value_word(&words, slices) } else { plan.wiring.fixed_word_value_word(single) };
+            if len >= 2 { slices += 1 } else { single += 1 }
+            for i in 0..len {
+                public.push(program.value_at(at + i).ok_or(SlabCircuitError::Wiring(WiringError::Shape))?);
+            }
+        }
+        Ok((Arc::new(key), public))
     }
 
     /// The indexed pointer link of shout batch `k`: its target the arena segment
@@ -2653,7 +2727,7 @@ pub fn verify_slab_circuit_tiled(
 }
 
 /// [`verify_slab_circuit`] on the instance plan (`tiled` or not). The sequence up to the opening is
-/// the compiled Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
+/// the Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
 /// ([`verify_hiding_flat`]); a plan with lookups or Keccak-f calls, whose receivers are not
 /// compiled Lean, runs the Rust sequence [`verify_hiding_rust`].
 #[allow(clippy::too_many_arguments)]
@@ -2682,7 +2756,7 @@ fn verify_slab_circuit_layout<E: MulField>(
     }
     let runs = hiding_runs(&plan, proof)?;
     laps.lap("verify: plan");
-    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)?;
+    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)?;
     laps.lap("verify: compiled sequence and opening");
     Ok(())
 }
@@ -2736,13 +2810,13 @@ fn hidden_run<'p, E: MulField, C: Coprocessor<E>, Er>(
     Ok(r)
 }
 
-/// The hiding verifier of a slab whose receivers are all compiled Lean, as `FlatC.verify` in its
+/// The hiding verifier of a slab whose receivers `crate::flat_lean` has, as `FlatC.verify` in its
 /// hiding ending (`crate::flat_lean::verify_hiding`): the binding words are what
 /// `BinTranscript::new(tag)` and `zk::bind_uniform_statement` absorb, each run's bank block is laid
 /// out from `shapes` as `ZkSlabVerifier` lays it (one block per coprocessor, the claim batch's
 /// `2 bit_vars` slots after them), the runs in the prover's order with their product checks, then
 /// the hiding claim batch on the reserved layout and the bank fold; the uniform opening is checked
-/// on the reduced claim and the bank's word claim. A refusal of the compiled sequence is
+/// on the reduced claim and the bank's word claim. A refusal of the sequence is
 /// [`SlabCircuitError::Refused`].
 #[allow(clippy::too_many_arguments)]
 fn verify_hiding_flat<'p, E: MulField>(
@@ -2754,6 +2828,7 @@ fn verify_hiding_flat<'p, E: MulField>(
     profile: BinZkProfile,
     dest: Destination,
     mut runs: Vec<FlatRun<'p, Recorder<'p, E>, E>>,
+    receivers: Receivers,
 ) -> Result<(), SlabCircuitError> {
     use dsig_binfield::zk_masks::MaskLayout;
     let ZkSlabOpening::Uniform(o) = opening;
@@ -2791,7 +2866,7 @@ fn verify_hiding_flat<'p, E: MulField>(
     }
     let (words, sent) = crate::claim_batch::flat_batch(&reserved, claims, &o.batch).map_err(|_| SlabCircuitError::Slab(ZkSlabError::Batch))?;
     let ending = crate::flat_lean::Ending::Hiding { words, sent, base: batch_layout.offsets[0], slots: num_masks };
-    let (mut t, verdict) = crate::flat_lean::verify_hiding(&binding, runs, ending).ok_or(SlabCircuitError::Refused)?;
+    let (mut t, verdict) = crate::flat_lean::verify_hiding(&binding, runs, ending, receivers).ok_or(SlabCircuitError::Refused)?;
     let reduced = verdict.reduced.ok_or(SlabCircuitError::Refused)?;
     let word_claim = verdict.bank.map(|q| crate::zk::bank_word_claim(&reserved, q));
     // The opening's parameters and root are among the binding words the compiled sequence
@@ -3089,6 +3164,9 @@ fn prove_transparent_at<E: MulField>(
     let _reservation = crate::gpu::reserve_proof("slab transparent proof");
     #[cfg(feature = "vulkan")]
     let (data, resident) = circuit.fill_table_words_resident(&plan, witness, &statement, rng, direct)?;
+    // Only the resident table is laid out by the ending.
+    #[cfg(not(feature = "vulkan"))]
+    let _ = direct;
     #[cfg(not(feature = "vulkan"))]
     let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
     laps.lap("transparent: table words");
@@ -3134,7 +3212,7 @@ pub fn verify_slab_circuit_transparent(
 }
 
 /// [`verify_slab_circuit_transparent`] over the challenge field `E`
-/// ([`prove_slab_circuit_transparent_at`]): the compiled receivers and the opening at `E`.
+/// ([`prove_slab_circuit_transparent_at`]): the receivers and the opening at `E`.
 pub fn verify_slab_circuit_transparent_at<E: MulField>(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -3147,12 +3225,14 @@ pub fn verify_slab_circuit_transparent_at<E: MulField>(
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
-/// through the claim batch. The sequence up to the opening is the compiled Lean definition
+/// through the claim batch. The sequence up to the opening is the Lean definition
 /// `Dsig.Verifier.FlatC.verify` (`crate::flat_lean`): it absorbs the binding words, runs every
-/// coprocessor's compiled receiver in order on one transcript, collects their claims at the
+/// coprocessor's receiver in order on one transcript, collects their claims at the
 /// points its statement words describe, and ends with the claim batch (`!direct` with two claims
 /// or more) or the claims as they are; the `BinPcs` opening is then checked on what it hands on.
-/// A plan with lookups or Keccak-f calls, whose receivers are not compiled Lean, runs the Rust
+/// The sequence and the receivers of the word rows and the wiring run in Rust ([`crate::native`],
+/// [`Receivers::Rust`]), the multiplier's, the arx programs' and the claim batch's as compiled Lean.
+/// A plan with lookups or Keccak-f calls, whose receivers are coprocessors' own, runs the Rust
 /// sequence [`verify_transparent_rust`].
 #[cfg(test)]
 fn verify_transparent_opened(
@@ -3181,7 +3261,12 @@ fn verify_transparent_at<E: MulField>(
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
     // parts under `DSIG_PCS_TRACE=1`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_plan_in::<E>(pub_io, false, proof.call_proofs.iter().find_map(CallTransparentProof::page_map))?;
+    // The wiring's key is the circuit's: the first verification of a circuit makes it from the whole
+    // plan, a later one needs of the plan only the coprocessors.
+    let cell = &circuit.keys.wiring[usize::from(!crate::hidden::is_320::<E>())];
+    let keyed = circuit.shout_batches.is_empty() && circuit.calls.is_empty();
+    let map = proof.call_proofs.iter().find_map(CallTransparentProof::page_map);
+    let plan = circuit.build_plan_wired::<E>(pub_io, false, map, !keyed || cell.get().is_none())?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -3194,10 +3279,19 @@ fn verify_transparent_at<E: MulField>(
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
         return verify_transparent_rust(&plan, &statement, params, proof, direct);
     }
-    let flat = transparent_flat(&plan, &statement, &params, proof, direct)?;
+    let key = match cell.get() {
+        Some(key) => key.clone(),
+        None => {
+            let key = Arc::new(circuit.wiring_key(&plan)?);
+            cell.get_or_init(|| key).clone()
+        }
+    };
+    let public = key.1.iter().copied().zip(pub_io.iter().copied()).collect();
+    let wiring = key.0.clone().flat_run(&proof.wiring_proof, public, None).map_err(SlabCircuitError::Wiring)?;
+    let flat = transparent_flat(&plan, &statement, &params, proof, wiring, direct)?;
     laps.lap("verify: plan");
     let (mut t, verdict) = crate::flat_lean::verify(&flat.binding, flat.runs, flat.batch).ok_or(SlabCircuitError::Refused)?;
-    laps.lap("verify: compiled sequence");
+    laps.lap("verify: sequence");
     let claims = match verdict.reduced {
         Some(reduced) => vec![reduced],
         None => verdict.claims,
@@ -3212,14 +3306,14 @@ fn verify_transparent_at<E: MulField>(
     Ok(())
 }
 
-pub use crate::flat_lean::ReceiverRun;
+pub use crate::flat_lean::{ReceiverRun, Receivers};
 
-/// The compiled receivers' runs of a transparent proof of `circuit` whose claims were opened
+/// The receivers' runs of a transparent proof of `circuit` whose claims were opened
 /// directly ([`verify_slab_circuit_transparent`] up to the opening, which is not checked here):
 /// each receiver's statement words, received values and drawn challenges, in the order
 /// `Dsig.Verifier.FlatC.verify` ran them. A verified cycle leaf lays them into the slots of the
-/// receivers' recorded rows. `None` (an error) when the compiled sequence refuses, or the plan has
-/// receivers that are not compiled Lean.
+/// receivers' recorded rows. `None` (an error) when the sequence refuses, or the plan has
+/// lookups or Keccak-f calls.
 pub fn transparent_receiver_runs(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -3228,16 +3322,46 @@ pub fn transparent_receiver_runs(
     dest: Destination,
     proof: &SlabCircuitTransparentProof,
 ) -> Result<Vec<ReceiverRun>, SlabCircuitError> {
+    transparent_trace(circuit, pub_io, context, target, dest, proof, Receivers::Rust).map(|t| t.runs)
+}
+
+/// What the verifier of a transparent proof leaves before the opening ([`transparent_trace`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransparentTrace {
+    pub claims: Vec<crate::slab::Claim>,
+    pub runs: Vec<ReceiverRun>,
+    /// The challenge the transcript gives next: two transcripts that absorbed different words
+    /// differ in it.
+    pub next: BinExt,
+}
+
+/// The verifier of a transparent proof whose claims were opened directly, up to the opening (not
+/// checked here), its sequence and receivers run by `receivers`: with [`Receivers::Lean`] the
+/// compiled `Dsig.Verifier.FlatC.verify` and the compiled receivers, the oracle of what every
+/// verifier runs. Refuses what the sequence refuses, and a plan with receivers of neither.
+pub fn transparent_trace(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+    receivers: Receivers,
+) -> Result<TransparentTrace, SlabCircuitError> {
     let plan = circuit.build_plan(pub_io)?;
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
         return Err(SlabCircuitError::Refused);
     }
+    if proof.mul_proofs.len() != plan.mul_cos.len() || proof.arx_proofs.len() != plan.arx_cos.len() {
+        return Err(SlabCircuitError::ProofShape);
+    }
     let statement = circuit.statement_bytes(pub_io, context);
     let params = transparent_params(&plan.layout, target, dest)?;
-    let flat = transparent_flat(&plan, &statement, &params, proof, true)?;
-    crate::flat_lean::verify_logged(&flat.binding, flat.runs, flat.batch)
-        .map(|(_, _, runs)| runs)
-        .ok_or(SlabCircuitError::Refused)
+    let wiring = plan.wiring.flat_run(true, &plan.layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?;
+    let flat = transparent_flat(&plan, &statement, &params, proof, wiring, true)?;
+    let (mut t, verdict, runs) =
+        crate::flat_lean::verify_logged(&flat.binding, flat.runs, flat.batch, receivers).ok_or(SlabCircuitError::Refused)?;
+    Ok(TransparentTrace { claims: verdict.claims, runs, next: t.challenge_field::<BinExt>() })
 }
 
 /// The flat statement of a transparent proof ([`crate::flat_lean::verify`]'s arguments).
@@ -3251,12 +3375,14 @@ struct TransparentFlat<E: MulField = BinExt> {
 /// The flat statement of `proof` on `plan` (no lookups, no Keccak-f calls): the binding words,
 /// each coprocessor's run in the prover's order, and with the claim batch (`!direct`, and two
 /// claims or more or a tiled table) its words and proof values. Refuses the opening's parameters
-/// where `SlabVerifier::new_with_params` would, and a claim count the ending cannot take.
+/// where `SlabVerifier::new_with_params` would, and a claim count the ending cannot take. `wiring`
+/// is the wiring's run.
 fn transparent_flat<E: MulField>(
     plan: &SlabCircuitPlan<'_, E>,
     statement: &[u8],
     params: &BinPcsParams,
     proof: &SlabCircuitTransparentProof<E>,
+    wiring: FlatRun<'static, crate::hidden::Plain, E>,
     direct: bool,
 ) -> Result<TransparentFlat<E>, SlabCircuitError> {
     let layout = &plan.layout;
@@ -3278,7 +3404,7 @@ fn transparent_flat<E: MulField>(
         }
         runs.extend(crate::hidden::from_320::<_, Vec<crate::flat_lean::FlatRun<'static, crate::hidden::Plain, E>>>(arx));
     }
-    runs.push(plan.wiring.flat_run(true, layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?);
+    runs.push(wiring);
     let claims: usize = runs.iter().map(|r| r.claims.len()).sum();
     let batched = !direct && (claims >= 2 || (layout.is_tiled() && claims > 0));
     let batch = match (batched, &proof.opening.batch) {
@@ -3476,7 +3602,7 @@ fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>
     if has_arx_products(&circuits) {
         return Err(SlabCircuitError::Unsupported("products in an arx program of a batch"));
     }
-    let arx_cos = lower_arx(&circuits, &word_cos, &layout, "", &mut wiring)?;
+    let arx_cos = lower_arx(&circuits, &word_cos, &layout, "", Some(&mut wiring))?;
     Ok(SlabBatchPlan { layout, members, arx_cos, wiring })
 }
 
@@ -3593,7 +3719,7 @@ pub fn verify_slab_circuit_batch(
         runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
     }
     runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
-    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, BATCH_TRANSCRIPT_TAG, &statement, profile, dest, runs)
+    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, BATCH_TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)
 }
 
 /// The Rust sequence of a batch whose members have lookups: the coprocessors' verifiers in order
@@ -4389,7 +4515,7 @@ mod tests {
         let flat = |f: &dyn Fn(&mut Vec<crate::flat_lean::FlatRun<'_, crate::hidden::Recorder<'_>>>)| {
             let mut runs = hiding_runs(&plan, &proof).unwrap();
             f(&mut runs);
-            verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs)
+            verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)
         };
         assert_eq!(flat(&|_| {}), Ok(()));
         assert!(matches!(flat(&|r| r[0].claims[0].j += 1), Err(SlabCircuitError::Slab(ZkSlabError::Pcs(_)))), "the opening fails on another carried value");
@@ -5293,7 +5419,8 @@ mod tests {
         let statement = c.statement_bytes(&io, ctx);
         let params = transparent_params(&plan.layout, target, dest).unwrap();
         let run = |change: &dyn Fn(&mut crate::flat_lean::ClaimAt)| {
-            let mut f = transparent_flat(&plan, &statement, &params, &proof, false).unwrap();
+            let wiring = plan.wiring.flat_run(true, &plan.layout, &proof.wiring_proof).unwrap();
+            let mut f = transparent_flat(&plan, &statement, &params, &proof, wiring, false).unwrap();
             let at = f.runs.iter_mut().flat_map(|r| &mut r.claims).find(|a| a.m > 0).expect("a claim on a proper segment");
             change(at);
             crate::flat_lean::verify(&f.binding, f.runs, f.batch).map(|(_, v)| v.reduced.is_some())
@@ -5302,6 +5429,139 @@ mod tests {
         assert_eq!(run(&|a| a.sel ^= 1), None);
         assert_eq!(run(&|a| a.b += 1), None);
         assert_eq!(run(&|a| a.j += 1), None);
+    }
+
+    /// The one-block SHA-256 arx circuit and its witness on a message block.
+    fn sha256_block(block: [u64; 16]) -> (LoadedSlabCircuit, Vec<u64>, Vec<u64>) {
+        const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
+        const IV: [u64; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let c = LoadedSlabCircuit::from_slcl_bytes(SLCL).unwrap();
+        let mut w = vec![0u64; c.num_words()];
+        w[..8].copy_from_slice(&IV);
+        w[8..24].copy_from_slice(&block);
+        c.fill_arx(&mut w);
+        let io = c.pub_io_words().iter().map(|&i| w[i]).collect();
+        (c, w, io)
+    }
+
+    /// The Rust sequence and receivers against the compiled Lean ones on transparent proofs (an arx
+    /// circuit; one of sum rows, with a multiplier): the same claims, runs and transcript, or the
+    /// same refusal, on the proof and with one element changed in each of its messages, one public
+    /// word changed, and another context. What the circuit's kept key gives
+    /// ([`verify_slab_circuit_transparent`]) agrees, on the key's first proof and on one
+    /// of other public words.
+    #[test]
+    fn rust_receivers_are_the_compiled_lean_on_transparent_proofs() {
+        let (target, dest, ctx) = (BinTarget::Everyday80, Destination::Offchain, b"ctx".as_slice());
+        let mut first = [0u64; 16];
+        (first[0], first[15]) = (0x61626380, 0x18);
+        let second = core::array::from_fn(|i| 0x0123_4567 * (i as u64 + 1) & 0xffff_ffff);
+        let sums = LoadedSlabCircuit::from_slbc_bytes(&slbc4(&[product_row(), product_row()])).unwrap();
+        let (arx, w1, io1) = sha256_block(first);
+        let (_, w2, io2) = sha256_block(second);
+        assert_ne!(io1, io2);
+        let cases = [(&arx, w1, io1.clone()), (&arx, w2, io2), (&sums, product_witness(u128::MAX - 5, 1 << 77 | 9), Vec::new())];
+        let mut refused = 0;
+        for (k, (c, w, io)) in cases.iter().enumerate() {
+            let proof = prove_slab_circuit_transparent(c, io, w, ctx, target, dest, &mut XofRng::from_seed([0x51 + k as u8; 32])).unwrap();
+            let mut both = |what: &str, io: &[u64], ctx: &[u8], proof: &SlabCircuitTransparentProof| {
+                let rust = transparent_trace(c, io, ctx, target, dest, proof, Receivers::Rust);
+                assert_eq!(rust, transparent_trace(c, io, ctx, target, dest, proof, Receivers::Lean), "case {k}: {what}");
+                let whole = verify_slab_circuit_transparent(c, io, ctx, target, dest, proof);
+                match rust {
+                    // Its claims are the opening's to decide.
+                    Ok(_) => assert!(matches!(whole, Ok(()) | Err(SlabCircuitError::Opening(_))), "case {k}: {what}: {whole:?}"),
+                    Err(e) => {
+                        refused += 1;
+                        assert_eq!(whole, Err(e), "case {k}: {what}");
+                    }
+                }
+                whole.is_ok()
+            };
+            assert!(both("the proof", io, ctx, &proof));
+            assert!(!both("another context", io, b"cty", &proof));
+            for i in 0..io.len() {
+                let mut moved = io.clone();
+                moved[i] ^= 1 << (i % 32);
+                assert!(!both("a public word", &moved, ctx, &proof));
+            }
+            let mut change = |what: &str, f: &dyn Fn(&mut SlabCircuitTransparentProof)| {
+                let mut p = proof.clone();
+                f(&mut p);
+                assert!(!both(what, io, ctx, &p), "case {k}: {what} accepted");
+            };
+            let one = BinExt::ONE;
+            for r in 0..proof.word_proof.outer.len() {
+                change("an outer round", &|p| p.word_proof.outer[r][r % 3] ^= one);
+            }
+            for r in 0..proof.word_proof.inner.len() {
+                change("an inner round", &|p| p.word_proof.inner[r][r % 2] ^= one);
+            }
+            (0..3).for_each(|i| change("a final", &|p| p.word_proof.finals[i] ^= one));
+            change("the word segment's value", &|p| p.word_proof.seg_val ^= one);
+            for b in 0..proof.wiring_proof.parts.len() {
+                change("a block's share", &|p| p.wiring_proof.parts[b].sum ^= one);
+                change("a block's value", &|p| p.wiring_proof.parts[b].value ^= one);
+                for r in 0..proof.wiring_proof.parts[b].rounds.len() {
+                    change("a block's round", &|p| p.wiring_proof.parts[b].rounds[r][r % 2] ^= one);
+                }
+            }
+            if proof.wiring_proof.parts.len() > 1 {
+                // Two shares moved together keep the target's sum: the blocks' last claims refuse.
+                change("two shares", &|p| (0..2).for_each(|b| p.wiring_proof.parts[b].sum ^= one));
+                change("a block left out", &|p| {
+                    p.wiring_proof.parts.pop();
+                });
+            }
+        }
+        assert!(refused > 100, "{refused}");
+    }
+
+    /// The same on hiding proofs, whose receivers run on a recorder: the sequence decides nothing of
+    /// a carried value, so equal queries show in the bank fold's claim, on which the opening passes
+    /// or fails.
+    #[test]
+    fn rust_receivers_are_the_compiled_lean_on_hiding_proofs() {
+        let (profile, dest, ctx) = (BinZkProfile::Everyday80, Destination::Offchain, b"ctx".as_slice());
+        let mut block = [0u64; 16];
+        (block[0], block[15]) = (0x61626380, 0x18);
+        let (arx, w, io) = sha256_block(block);
+        let sums = LoadedSlabCircuit::from_slbc_bytes(&slbc4(&[product_row()])).unwrap();
+        for (k, (c, w, io)) in [(&arx, w, io), (&sums, product_witness(7, u128::MAX), Vec::new())].iter().enumerate() {
+            let proof = prove_slab_circuit(c, io, w, ctx, profile, dest, &mut XofRng::from_seed([0x61 + k as u8; 32])).unwrap();
+            let both = |what: &str, io: &[u64], proof: &SlabCircuitProof| {
+                let plan = c.build_plan(io).unwrap();
+                let statement = c.statement_bytes(io, ctx);
+                let by = |receivers| {
+                    let runs = hiding_runs(&plan, proof)?;
+                    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers)
+                };
+                let rust = by(Receivers::Rust);
+                assert_eq!(rust, by(Receivers::Lean), "case {k}: {what}");
+                assert_eq!(rust, verify_slab_circuit(c, io, ctx, profile, dest, proof), "case {k}: {what}");
+                rust.is_ok()
+            };
+            assert!(both("the proof", io, &proof));
+            if !io.is_empty() {
+                let mut moved = io.clone();
+                moved[0] ^= 1;
+                assert!(!both("a public word", &moved, &proof));
+            }
+            let change = |what: &str, f: &dyn Fn(&mut SlabCircuitProof)| {
+                let mut p = proof.clone();
+                f(&mut p);
+                assert!(!both(what, io, &p), "case {k}: {what} accepted");
+            };
+            let one = BinExt::ONE;
+            change("a word round", &|p| p.and_proof.tamper_for_test(|x, _, _, _| x.outer[2][1] ^= one));
+            change("a word value", &|p| p.and_proof.tamper_for_test(|x, _, _, _| x.seg_val ^= one));
+            change("a word product", &|p| p.and_proof.tamper_for_test(|_, w, _, _| w[0] ^= one));
+            // The circuit of sum rows has no public word, and so no wiring.
+            if !io.is_empty() {
+                change("a wiring share", &|p| p.wiring_proof.tamper_for_test(|x, _, _, _| x.parts[0].sum ^= one));
+                change("a wiring round", &|p| p.wiring_proof.tamper_for_test(|x, _, _, _| x.parts[0].rounds[1][0] ^= one));
+            }
+        }
     }
 
     /// The transparent proof's wire form (`SLT1`), on the one-block SHA-256 arx circuit with the

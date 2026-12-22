@@ -146,7 +146,7 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
                     ("decode (read and decode the proofs)", 0, ms.decode, Some(i[0])),
                     ("certificate and BlockId opening", b.certificate_and_opening, f64::NAN, None),
                     ("entries and transactions", b.entries, f64::NAN, None),
-                    ("Lean receive (shared fields)", 0, ms.lean, Some(i[1])),
+                    ("receive (shared fields)", 0, ms.receive, Some(i[1])),
                     ("epoch key table proof", b.epoch, ms.epoch, Some(i[2])),
                     ("certificate proofs (+ H)", b.certificate, ms.certificate, Some(i[3])),
                     ("Ed25519 batches (+ k)", b.signatures, ms.signatures, Some(i[4])),

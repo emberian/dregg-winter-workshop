@@ -2255,7 +2255,7 @@ pub enum WordOpsError {
     /// The compiled public weights ([`crate::word_rows_lean::WordRowsEval`]) do not accept the
     /// system, or an evaluation failed.
     Weights,
-    /// The compiled receiver (`WordRowsC.receive`, [`crate::word_rows_lean::receive`]) refused
+    /// The receiver (`WordRowsC.receive`, [`crate::native::word_rows`]) refused
     /// the proof: a check that did not hold, a system it does not evaluate, or a proof of the
     /// wrong length.
     Refused,
@@ -4993,6 +4993,40 @@ impl WordAndProof {
     }
 }
 
+/// [`WordSystem::split_linear`] of a system, the zerocheck's rows and the linear rows, with the
+/// receiver's program of them once a verifier has made it.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitRows {
+    pub(crate) prod: WordSystem,
+    pub(crate) lin: WordSystem,
+    program: std::sync::OnceLock<Option<crate::native::word_rows::Program>>,
+}
+
+impl PartialEq for SplitRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.prod == other.prod && self.lin == other.lin
+    }
+}
+
+impl Eq for SplitRows {}
+
+impl SplitRows {
+    pub(crate) fn new(system: &WordSystem) -> Self {
+        let (prod, lin) = system.split_linear();
+        Self { prod, lin, program: std::sync::OnceLock::new() }
+    }
+
+    /// The compiled receiver's statement for `2^lanes` lanes.
+    pub(crate) fn words(&self, lanes: usize) -> Vec<u64> {
+        crate::word_rows_lean::words_lin(&self.prod, &self.lin, lanes)
+    }
+
+    /// The receiver's program; `None` when it refuses the rows.
+    pub(crate) fn program(&self) -> Option<&crate::native::word_rows::Program> {
+        self.program.get_or_init(|| crate::native::word_rows::Program::new(&self.words(0))).as_ref()
+    }
+}
+
 /// 64-bit word `BitAnd`/`Shift` coprocessor on one `6 + word_vars`-bit segment, transparent or
 /// hiding ([`Coprocessor`]); no blinding half, so half the segment of [`WordAndZkCo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5003,9 +5037,7 @@ pub struct WordAndCo<'a, E: MulField = BinExt> {
     digest: Option<[u8; 32]>,
     /// The challenge field the proof runs over ([`Self::over`]).
     field: core::marker::PhantomData<E>,
-    /// [`WordSystem::split_linear`] of `system`: the zerocheck's rows and the linear rows.
-    prod: WordSystem,
-    lin: WordSystem,
+    rows: std::sync::Arc<SplitRows>,
 }
 
 impl<'a> WordAndCo<'a> {
@@ -5023,12 +5055,16 @@ impl<'a> WordAndCo<'a> {
     /// system is not hashed.
     pub fn bound(layout: &Layout, name: &str, system: &'a WordSystem) -> Result<Self, WordOpsError> {
         system.validate()?;
+        Self::bound_split(layout, name, system, std::sync::Arc::new(SplitRows::new(system)))
+    }
+
+    /// [`Self::bound`] for a system that was validated and split before (`rows`).
+    pub(crate) fn bound_split(layout: &Layout, name: &str, system: &'a WordSystem, rows: std::sync::Arc<SplitRows>) -> Result<Self, WordOpsError> {
         let seg = layout.id(name).ok_or(WordOpsError::Segment)?;
         if layout.segment(seg).vars != system.transparent_segment_vars() {
             return Err(WordOpsError::Segment);
         }
-        let (prod, lin) = system.split_linear();
-        Ok(Self { system, seg, digest: None, field: core::marker::PhantomData, prod, lin })
+        Ok(Self { system, seg, digest: None, field: core::marker::PhantomData, rows })
     }
 }
 
@@ -5036,7 +5072,7 @@ impl<'a, E: MulField> WordAndCo<'a, E> {
     /// The same coprocessor over the challenge field `F` (made over `GF(2^320)` by [`WordAndCo::new`]
     /// and [`WordAndCo::bound`]): the rows, the segment and the header are the field's alone.
     pub fn over<F: MulField>(self) -> WordAndCo<'a, F> {
-        WordAndCo { system: self.system, seg: self.seg, digest: self.digest, field: core::marker::PhantomData, prod: self.prod, lin: self.lin }
+        WordAndCo { system: self.system, seg: self.seg, digest: self.digest, field: core::marker::PhantomData, rows: self.rows }
     }
 
     /// Fill `self.seg` inside `table_words` with `witness` words (zero-padded to `2^word_vars`).
@@ -5054,7 +5090,7 @@ impl<'a, E: MulField> WordAndCo<'a, E> {
     }
 
     /// The header: the system's digest (or nothing, for a system the statement binds) and the
-    /// segment's index. The verifier's compiled receiver draws `tau` itself.
+    /// segment's index. The verifier's receiver draws `tau` itself.
     fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), WordOpsError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(WordOpsError::Segment);
@@ -5070,7 +5106,7 @@ impl<'a, E: MulField> WordAndCo<'a, E> {
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<E>, Vec<E>), WordOpsError> {
         self.bind_header(layout, t)?;
         let tau_j = t.draw_fields(BIT_VARS);
-        let tau_i = t.draw_fields(self.prod.transparent_row_vars());
+        let tau_i = t.draw_fields(self.rows.prod.transparent_row_vars());
         Ok((tau_j, tau_i))
     }
 
@@ -5125,21 +5161,21 @@ impl<E: MulField> CoVerifier<E> for WordAndCo<'_, E> {
 /// One implementation for the transparent and the hiding mode ([`crate::hidden`]). In the hiding
 /// mode the round messages, the finals and the segment's value are padded, and the gate
 /// `A B + C` at the outer point is the one product of hidden values. The verifier is the Lean
-/// definition `Dsig.Verifier.WordRowsC.receive` compiled ([`crate::word_rows_lean::receive`]),
-/// after the header this module absorbs.
+/// definition `Dsig.Verifier.WordRowsC.receive`, run by [`crate::native::word_rows`], after the
+/// header this module absorbs.
 impl<E: MulField> Coprocessor<E> for WordAndCo<'_, E> {
     type Proof = WordAndProof<E>;
     type Error = WordOpsError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
-        let outer = BIT_VARS + self.prod.transparent_row_vars();
+        let outer = BIT_VARS + self.rows.prod.transparent_row_vars();
         HiddenShape { sends: 3 * outer + 3 + inner_sends(self.system.transparent_word_vars()), products: 1 }
     }
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(WordAndProof<E>, Vec<Claim<E>>), WordOpsError> {
         let (tau_j, tau_i) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
-        let sys = &self.prod;
+        let sys = &self.rows.prod;
         let row_layout = RowLayout::from_system(sys);
         let mut phase = crate::slab::PhaseTimer::start();
         let rv = row_layout.row_vars_transparent();
@@ -5203,14 +5239,14 @@ impl<E: MulField> Coprocessor<E> for WordAndCo<'_, E> {
         phase.lap("word_and: outer zerocheck");
         let finals: [E; 3] = tx.send(LABEL_PLAIN_FINALS, &finals[0]).try_into().expect("three finals sent");
         // The linear rows' point (six bit coordinates and their row variables), then `gamma`.
-        let tau_lin: Vec<E> = (0..crate::word_rows_lean::lin_vars(&self.lin)).map(|_| tx.draw_challenge()).collect();
+        let tau_lin: Vec<E> = (0..crate::word_rows_lean::lin_vars(&self.rows.lin)).map(|_| tx.draw_challenge()).collect();
         let gamma = tx.draw_challenge();
 
         let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
         let r_i = &r_outer[BIT_VARS..];
-        let lin = (!self.lin.consts.is_empty()).then_some(Lin { sys: &self.lin, tau: &tau_lin });
+        let lin = (!self.rows.lin.consts.is_empty()).then_some(Lin { sys: &self.rows.lin, tau: &tau_lin });
         let (inner, rho, seg_val) = prove_word_inner_factored(
-            &self.prod,
+            &self.rows.prod,
             &eq_r_j,
             r_i,
             E::ONE,
@@ -5237,7 +5273,7 @@ impl<E: MulField> Coprocessor<E> for WordAndCo<'_, E> {
     ) -> Result<Vec<(Vec<E>, A::V)>, WordOpsError> {
         self.bind_header(layout, &mut PublicHeader::new(t))?;
         let sent = self.sent(proof)?;
-        let (rho, val) = crate::word_rows_lean::receive(a, t, &self.prod, &self.lin, 0, crate::word_rows_lean::LABELS, &sent)
+        let (rho, val) = crate::native::word_rows::run(a, t, &self.rows, 0, crate::word_rows_lean::LABELS, &sent)
             .ok_or(WordOpsError::Refused)?;
         Ok(vec![(layout.lift(self.seg, &rho), val)])
     }
@@ -5247,7 +5283,7 @@ impl<E: MulField> WordAndCo<'_, E> {
     /// The proof's values in the order `WordRowsC.receive` takes them: the outer rounds, the
     /// finals, the inner rounds, the segment's value.
     fn sent(&self, proof: &WordAndProof<E>) -> Result<Vec<E>, WordOpsError> {
-        let outer = BIT_VARS + self.prod.transparent_row_vars();
+        let outer = BIT_VARS + self.rows.prod.transparent_row_vars();
         if proof.outer.len() != outer
             || proof.outer.iter().any(|m| m.len() != 3)
             || proof.inner.len() != BIT_VARS + self.system.transparent_word_vars()
@@ -5280,7 +5316,7 @@ impl<E: MulField> WordAndCo<'_, E> {
             b: 0,
             header,
             claims: vec![ClaimAt::lifted(layout, self.seg, 0, (inner, inner), (0, 0))],
-            words: crate::word_rows_lean::words_lin(&self.prod, &self.lin, 0),
+            statement: crate::flat_lean::Statement::Rows(self.rows.clone()),
             labels: crate::word_rows_lean::LABELS,
             sent: self.sent(proof)?,
             hid: HidRun::default(),
@@ -5350,9 +5386,7 @@ pub struct SimdWordAndCo<'a> {
     pub lane_vars: usize,
     /// The system's digest, which `bind` absorbs; none when the caller has bound the system.
     digest: Option<[u8; 32]>,
-    /// [`WordSystem::split_linear`] of `system`: the zerocheck's rows and the linear rows.
-    prod: WordSystem,
-    lin: WordSystem,
+    rows: std::sync::Arc<SplitRows>,
 }
 
 type SimdChallenges = (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>);
@@ -5375,8 +5409,7 @@ impl<'a> SimdWordAndCo<'a> {
         if layout.segment(seg).vars != system.simd_segment_vars(lane_vars) {
             return Err(WordOpsError::Segment);
         }
-        let (prod, lin) = system.split_linear();
-        Ok(Self { system, seg, lane_vars, digest: None, prod, lin })
+        Ok(Self { system, seg, lane_vars, digest: None, rows: std::sync::Arc::new(SplitRows::new(system)) })
     }
 
     pub fn num_lanes(&self) -> usize {
@@ -5408,7 +5441,7 @@ impl<'a> SimdWordAndCo<'a> {
     }
 
     /// The header: the system's digest (or nothing, for a system the statement binds), the lane
-    /// variables and the segment's index. The verifier's compiled receiver draws `tau` itself.
+    /// variables and the segment's index. The verifier's receiver draws `tau` itself.
     fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), WordOpsError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.simd_segment_vars(self.lane_vars)) {
             return Err(WordOpsError::Segment);
@@ -5433,7 +5466,7 @@ impl<'a> SimdWordAndCo<'a> {
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<SimdChallenges, WordOpsError> {
         self.bind_header(layout, t)?;
         let tau_j = t.draw_challenges(BIT_VARS);
-        let tau_i = t.draw_challenges(self.prod.transparent_row_vars());
+        let tau_i = t.draw_challenges(self.rows.prod.transparent_row_vars());
         let tau_l = t.draw_challenges(self.lane_vars);
         Ok((tau_j, tau_i, tau_l))
     }
@@ -5458,14 +5491,14 @@ impl CoVerifier for SimdWordAndCo<'_> {
 }
 
 /// One implementation for both modes, as [`WordAndCo`]'s: one product of hidden values. The
-/// verifier is the same compiled receiver (`Dsig.Verifier.WordRowsC.receive`) with the lane
+/// verifier is the same receiver (`Dsig.Verifier.WordRowsC.receive`) with the lane
 /// variables in its words, after the header this module absorbs.
 impl Coprocessor for SimdWordAndCo<'_> {
     type Proof = SimdWordAndProof;
     type Error = WordOpsError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
-        let outer = BIT_VARS + self.prod.transparent_row_vars() + self.lane_vars;
+        let outer = BIT_VARS + self.rows.prod.transparent_row_vars() + self.lane_vars;
         HiddenShape { sends: 3 * outer + 3 + inner_sends(self.system.transparent_word_vars()), products: 1 }
     }
 
@@ -5473,14 +5506,14 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let (tau_j, tau_i, tau_l) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
         let wv = self.system.transparent_word_vars();
-        let rv = self.prod.transparent_row_vars();
+        let rv = self.rows.prod.transparent_row_vars();
         let lv = self.lane_vars;
         let lane_stride = 1usize << wv;
         let num_lanes = 1usize << lv;
 
         let mut phase = crate::slab::PhaseTimer::start();
         // The product rows' `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let ([a_words, b_words, c_words], device) = lane_sides(&self.prod, seg_words, lane_stride, num_lanes, rv);
+        let ([a_words, b_words, c_words], device) = lane_sides(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
         phase.lap("simd word_and: row words");
 
         // Every row of the row space is weighed: a padding row's sides are zero, so it holds.
@@ -5493,7 +5526,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
         phase.lap("simd word_and: outer zerocheck");
         let finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals[0]).try_into().expect("three finals sent");
         // The linear rows' point (six bit coordinates and their row variables), then `gamma`.
-        let tau_lin: Vec<BinExt> = (0..crate::word_rows_lean::lin_vars(&self.lin)).map(|_| tx.draw_challenge()).collect();
+        let tau_lin: Vec<BinExt> = (0..crate::word_rows_lean::lin_vars(&self.rows.lin)).map(|_| tx.draw_challenge()).collect();
         let gamma = tx.draw_challenge();
 
         let r_j = &r_outer[..BIT_VARS];
@@ -5503,9 +5536,9 @@ impl Coprocessor for SimdWordAndCo<'_> {
         debug_assert_eq!(seg_words.len(), num_lanes << wv);
         let eq_r_j = eq_table(r_j);
         let eq_lane = (lv > 0).then(|| eq_table(rho_lane));
-        let lin = (!self.lin.consts.is_empty()).then_some(Lin { sys: &self.lin, tau: &tau_lin });
+        let lin = (!self.rows.lin.consts.is_empty()).then_some(Lin { sys: &self.rows.lin, tau: &tau_lin });
         let (inner, rho_step, seg_val) = prove_word_inner_factored(
-            &self.prod,
+            &self.rows.prod,
             &eq_r_j,
             r_i,
             BinExt::ONE,
@@ -5534,7 +5567,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
         self.bind_header(layout, &mut PublicHeader::new(t))?;
-        let outer = BIT_VARS + self.prod.transparent_row_vars() + self.lane_vars;
+        let outer = BIT_VARS + self.rows.prod.transparent_row_vars() + self.lane_vars;
         if proof.outer.len() != outer
             || proof.outer.iter().any(|m| m.len() != 3)
             || proof.inner.len() != BIT_VARS + self.system.transparent_word_vars()
@@ -5551,7 +5584,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
             .copied()
             .collect();
         let (rho_full, val) =
-            crate::word_rows_lean::receive(a, t, &self.prod, &self.lin, self.lane_vars, crate::word_rows_lean::LABELS_SIMD, &sent)
+            crate::native::word_rows::run(a, t, &self.rows, self.lane_vars, crate::word_rows_lean::LABELS_SIMD, &sent)
                 .ok_or(WordOpsError::Refused)?;
         Ok(vec![(layout.lift(self.seg, &rho_full), val)])
     }

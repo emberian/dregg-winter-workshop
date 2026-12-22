@@ -2862,7 +2862,7 @@ impl<E: MulField> IntMulCo<E> {
                 ClaimAt::lifted(layout, self.seg, points + 1, (theta, 6 + m), (0, 0)),
                 ClaimAt::lifted(layout, self.mask, points, (theta, 6), (mm, mm)),
             ],
-            words: self.statement_words(m),
+            statement: crate::flat_lean::Statement::Words(self.statement_words(m)),
             labels: LABELS,
             sent: proof.received_values(),
             hid: HidRun::default(),

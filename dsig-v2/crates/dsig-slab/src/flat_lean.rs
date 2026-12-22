@@ -32,6 +32,11 @@
 //!   bank query kept, in order; its one query, on slots below `nm`, is what the opening proves;
 //! * `fl_fail(t)`.
 //!
+//! The word rows' and the wiring's runs are made by [`crate::native`]'s receivers, and the sequence
+//! itself by [`Flat::sequence`], which does what `FlatC.verify` does on the same operations
+//! ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every compiled
+//! receiver, the oracle the Rust ones are tested against.
+//!
 //! No index is computed here: every count, offset, bank slot and claim descriptor is a word of the
 //! flat statement, read by the compiled code. A failure is a refusal; nothing is retried.
 //!
@@ -40,6 +45,9 @@
 //! recording mode), its receiver's statement words and proof values, its bank block and shape,
 //! and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a
 //! precondition of the caller, as each receiver's header is.
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
@@ -48,7 +56,9 @@ use crate::hidden::{Algebra, HiddenShape, Plain, Recorder};
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels};
 use crate::layout::{Layout, SegId};
+use crate::native::wiring::WiringKey;
 use crate::slab::Claim;
+use crate::word_ops::SplitRows;
 
 unsafe extern "C" {
     fn fl_verify(cx: u64, t: u64) -> u64;
@@ -98,6 +108,37 @@ impl ClaimAt {
     }
 }
 
+/// Who runs the sequence and the receivers of the word rows and the wiring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receivers {
+    /// [`crate::native`]: what every verifier runs.
+    Rust,
+    /// The compiled Lean definitions.
+    Lean,
+}
+
+/// What a run's receiver reads.
+pub(crate) enum Statement {
+    /// The words of the compiled receiver.
+    Words(Vec<u64>),
+    /// The word rows' split system, for `2^0` lanes.
+    Rows(Arc<SplitRows>),
+    /// The wiring's program, the values its proof's public words fix, and the words of the compiled
+    /// receiver when the run was made with them.
+    Wiring { key: Arc<WiringKey>, public: Vec<(usize, u64)>, words: Option<Vec<u64>> },
+}
+
+impl Statement {
+    /// The compiled receiver's words; `None` for a wiring run made without them.
+    pub(crate) fn words(&self) -> Option<Cow<'_, [u64]>> {
+        match self {
+            Self::Words(w) => Some(Cow::Borrowed(w)),
+            Self::Rows(rows) => Some(Cow::Owned(rows.words(0))),
+            Self::Wiring { words, .. } => words.as_deref().map(Cow::Borrowed),
+        }
+    }
+}
+
 /// A receiver's compiled export run on an arena of the mode `A`: the arena, the statement words it
 /// was made with, and the record's `a`, `b`; the token after it.
 pub(crate) type Receive<A, E = BinExt> = fn(&mut Arena<'_, A, E>, &[u64], u64, u64) -> u64;
@@ -137,7 +178,7 @@ pub(crate) struct FlatRun<'p, A: Algebra<E>, E: ChallengeField = BinExt> {
     pub b: u64,
     pub header: Vec<u64>,
     pub claims: Vec<ClaimAt>,
-    pub words: Vec<u64>,
+    pub statement: Statement,
     pub labels: Labels,
     pub sent: Vec<E>,
     pub hid: HidRun<'p, E>,
@@ -297,6 +338,8 @@ impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
 
 /// One evaluation of `FlatC.verify` in the mode `A`.
 struct Flat<'p, A: Mode<'p, E>, E: MulField> {
+    receivers: Receivers,
+    /// The flat statement's words ([`statement`]), for the compiled sequence.
     words: Vec<u64>,
     runs: Vec<FlatRun<'p, A, E>>,
     ending: Ending<E>,
@@ -326,17 +369,19 @@ pub(crate) fn verify<E: MulField>(
     batch: Option<(Vec<u64>, Vec<E>)>,
 ) -> Option<(BinTranscript, Verdict<E, E>)> {
     let ending = batch.map_or(Ending::Direct, |(w, s)| Ending::Batch(w, s));
-    verify_with(binding, runs, ending, false).map(|(t, v, _)| (t, v))
+    verify_with(binding, runs, ending, Receivers::Rust, false).map(|(t, v, _)| (t, v))
 }
 
-/// [`verify`], with each receiver's run ([`ReceiverRun`]) in the order run.
+/// [`verify`] by `receivers`, with each receiver's run ([`ReceiverRun`]) in the order run (every
+/// run's [`Statement`] with its words).
 pub(crate) fn verify_logged<E: MulField>(
     binding: &[u64],
     runs: Vec<FlatRun<'_, Plain, E>>,
     batch: Option<(Vec<u64>, Vec<E>)>,
+    receivers: Receivers,
 ) -> Option<(BinTranscript, Verdict<E, E>, Vec<ReceiverRun<E>>)> {
     let ending = batch.map_or(Ending::Direct, |(w, s)| Ending::Batch(w, s));
-    verify_with(binding, runs, ending, true).map(|(t, v, log)| (t, v, log.unwrap_or_default()))
+    verify_with(binding, runs, ending, receivers, true).map(|(t, v, log)| (t, v, log.unwrap_or_default()))
 }
 
 /// Run `FlatC.verify` in the hiding mode (ending `2`): every run on its recorder with its product
@@ -345,11 +390,12 @@ pub(crate) fn verify_hiding<'p, E: MulField>(
     binding: &[u64],
     runs: Vec<FlatRun<'p, Recorder<'p, E>, E>>,
     ending: Ending<E>,
+    receivers: Receivers,
 ) -> Option<(BinTranscript, Verdict<crate::hidden::Hid<E>, E>)> {
     if !matches!(ending, Ending::Hiding { .. }) {
         return None;
     }
-    verify_with(binding, runs, ending, false).map(|(t, v, _)| (t, v))
+    verify_with(binding, runs, ending, receivers, false).map(|(t, v, _)| (t, v))
 }
 
 #[allow(clippy::type_complexity)]
@@ -357,10 +403,15 @@ fn verify_with<'p, E: MulField, A: Mode<'p, E>>(
     binding: &[u64],
     runs: Vec<FlatRun<'p, A, E>>,
     ending: Ending<E>,
+    receivers: Receivers,
     log: bool,
 ) -> Option<(BinTranscript, Verdict<A::V, E>, Option<Vec<ReceiverRun<E>>>)> {
-    let words = statement(binding, &runs, &ending);
+    let words = match receivers {
+        Receivers::Rust => Vec::new(),
+        Receivers::Lean => statement(binding, &runs, &ending),
+    };
     let mut f = Flat {
+        receivers,
         words,
         runs,
         ending,
@@ -375,7 +426,9 @@ fn verify_with<'p, E: MulField, A: Mode<'p, E>>(
         bank: None,
         log: log.then(Vec::new),
     };
-    {
+    if receivers == Receivers::Rust {
+        f.sequence(binding);
+    } else {
         let mut ops: &mut dyn FlatOps = &mut f;
         let cx = &mut ops as *mut &mut dyn FlatOps as usize as u64;
         // SAFETY: the compiled code reaches `f` only through the operations below, each given
@@ -413,6 +466,32 @@ trait FlatOps {
 }
 
 impl<'p, E: MulField, A: Mode<'p, E>> Flat<'p, A, E> {
+    /// `FlatC.verify` on the runs themselves: bind the statement, run every receiver in order with
+    /// its products checked and its claims collected, end, and align the transcript for the opening.
+    fn sequence(&mut self, binding: &[u64]) {
+        binding.iter().for_each(|&w| self.absorb_word(w));
+        for k in 0..self.runs.len() {
+            self.absorb_word(k as u64);
+            for i in 0..self.runs[k].header.len() {
+                self.absorb_word(self.runs[k].header[i]);
+            }
+            let FlatRun { kind, a, b, ref hid, ref claims, .. } = self.runs[k];
+            let (base, sends, prods, claims) = (hid.base as u64, hid.sends as u64, hid.prods as u64, claims.clone());
+            self.run(k as u64, kind as u64, a, b, base, sends, prods);
+            self.seal();
+            claims.iter().for_each(|c| self.claim(c.j, c.b, c.n, c.b2, c.n2, c.sel, c.m));
+        }
+        match self.ending {
+            Ending::Direct => {}
+            Ending::Batch(..) => self.batch(),
+            Ending::Hiding { base, slots, .. } => {
+                self.hbatch(base as u64);
+                self.fold(slots as u64);
+            }
+        }
+        self.align();
+    }
+
     /// The `n` draws starting `b` before the last.
     fn range(&self, b: u64, n: u64) -> Option<&[E]> {
         let start = (self.drawn.len() as u64).checked_sub(b)?;
@@ -438,7 +517,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         if self.failed {
             return;
         }
-        let Flat { runs, tx, out, drawn, failed, log, last, .. } = self;
+        let Flat { receivers, runs, tx, out, drawn, failed, log, last, .. } = self;
         let Some(run) = runs.get(k as usize).filter(|r| r.kind as u64 == kind) else {
             *failed = true;
             return;
@@ -448,10 +527,27 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             return;
         };
         let start = crate::slab::Span::now();
-        let mut arena = Arena::new(&mut alg, tx, run.labels, &run.sent, &run.words);
-        let t = (run.receive)(&mut arena, &run.words, a, b);
+        // The words the compiled receiver reads: none for a receiver of `crate::native`.
+        let native = *receivers == Receivers::Rust && !matches!(run.statement, Statement::Words(_));
+        let words = if native { Some(Cow::Borrowed(&[][..])) } else { run.statement.words() };
+        let Some(words) = words else {
+            *failed = true;
+            return;
+        };
+        let mut arena = Arena::new(&mut alg, tx, run.labels, &run.sent, &words);
+        let t = match &run.statement {
+            Statement::Rows(rows) if native => crate::native::word_rows::receive(rows.program(), 0, &mut arena),
+            Statement::Wiring { key, public, .. } if native => crate::native::wiring::receive(key.program(), public, &mut arena),
+            _ => (run.receive)(&mut arena, &words, a, b),
+        };
         if crate::slab::trace_enabled() {
-            let detail = format_args!("{} words, {} received, {} public values", run.words.len(), run.sent.len(), arena.public_values());
+            let program = match &run.statement {
+                Statement::Rows(rows) if native => rows.program().map(|p| p.describe()),
+                Statement::Wiring { key, .. } if native => key.program().map(|p| p.describe()),
+                _ => None,
+            };
+            let program = program.unwrap_or_else(|| format!("{} words", words.len()));
+            let detail = format_args!("{program}, {} received, {} public values", run.sent.len(), arena.public_values());
             crate::slab::trace(&format!("verify: receiver {k} ({:?})", run.kind), start, detail);
         }
         if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 {
@@ -466,7 +562,11 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             return;
         }
         if let Some(log) = log {
-            log.push(ReceiverRun { kind, a, b, words: run.words.clone(), received: run.sent.clone(), drawn: drawn.clone() });
+            let Some(words) = run.statement.words() else {
+                *failed = true;
+                return;
+            };
+            log.push(ReceiverRun { kind, a, b, words: words.into_owned(), received: run.sent.clone(), drawn: drawn.clone() });
         }
         *last = Some((k as usize, alg));
     }

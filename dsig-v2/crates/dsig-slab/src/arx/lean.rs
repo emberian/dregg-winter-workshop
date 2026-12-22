@@ -240,7 +240,7 @@ impl ArxCo<'_> {
             b: 0,
             header,
             claims,
-            words,
+            statement: crate::flat_lean::Statement::Words(words),
             labels: LABELS,
             sent,
             hid: HidRun::default(),

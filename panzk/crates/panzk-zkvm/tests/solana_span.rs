@@ -116,7 +116,7 @@ fn binds_its_blocks<L: Level, Other: Level>() {
         assert!(want.iter().any(|w| e.contains(w)), "{what}: refused with {e:?}, not one of {want:?}");
     };
     let moved = SpanReceiver::<L>::new(next, ranks).unwrap();
-    refused("a receiver holding the span's own end as its parent", &moved, &bytes, &["Lean receiver"]);
+    refused("a receiver holding the span's own end as its parent", &moved, &bytes, &["the receiver: "]);
 
     let parts = SpanParts::read(&bytes).unwrap();
 
@@ -133,23 +133,23 @@ fn binds_its_blocks<L: Level, Other: Level>() {
     }), &["bank step of block 0"]);
 
     // The links in another order: the second's entries do not chain from the held last blockhash.
-    refused("the links exchanged", &receiver, &with(&parts, |p| p.links.swap(0, 1)), &["Lean receiver"]);
+    refused("the links exchanged", &receiver, &with(&parts, |p| p.links.swap(0, 1)), &["the receiver: "]);
 
     // A link left out: the next block's entries do not chain from the block before it.
     refused("the first link left out", &receiver, &with(&parts, |p| {
         p.links.remove(0);
-    }), &["Lean receiver", "span: it counts"]);
+    }), &["the receiver: ", "span: it counts"]);
 
     // A transaction left out of a link: its entry counts one more than it holds.
     let (tx, len) = first_transaction(parts.links[1].entries);
     let missing = [&parts.links[1].entries[..tx - 2], &parts.links[1].entries[tx + len..]].concat();
-    refused("a transaction left out of a link", &receiver, &with(&parts, |p| p.links[1].entries = &missing), &["Lean receiver"]);
+    refused("a transaction left out of a link", &receiver, &with(&parts, |p| p.links[1].entries = &missing), &["the receiver: "]);
 
     // A signature forged: one bit of a transaction's first signature. The proof of history mixes
     // the signatures in, so the entry's hash no longer follows.
     let mut forged = parts.links[1].entries.to_vec();
     forged[tx + 1] ^= 1;
-    refused("a signature's bit moved", &receiver, &with(&parts, |p| p.links[1].entries = &forged), &["Lean receiver"]);
+    refused("a signature's bit moved", &receiver, &with(&parts, |p| p.links[1].entries = &forged), &["the receiver: "]);
 
     // A signed message forged: the last byte of that transaction. The proof of history does not
     // see it (it mixes signatures only); the signature no longer verifies on it.

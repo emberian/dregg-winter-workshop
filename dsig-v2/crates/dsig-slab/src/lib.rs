@@ -64,6 +64,7 @@ pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;
 mod lean_arena;
+mod native;
 mod seal_lean;
 pub mod micro_voleith;
 pub mod piop;

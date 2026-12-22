@@ -395,3 +395,5 @@ rvmem	dsig-slab	lib	-	mem_call:: mem_port::	light	-	-
 semvm-twist	dsig-slab	lib	-	twist::tests::twist_lane	light	-	-
 semvm-twist	panzk-zkvm	lib	-	sem_vm::twist_tests sem_vm::twist_port_shape_tests	light	-	-
 semvm-twist	panzk-zkvm	test:sem_vm_twist_ports	-	-	light	-	--nocapture
+purerust	dsig-slab	lib	-	native:: slab_circuit::tests::rust_receivers	light	-	-
+purerust	panzk-zkvm	test:slot_receive	lean-native	a_ altered_receipts random_alterations	light	-	--nocapture

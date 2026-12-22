@@ -29,9 +29,10 @@
 //! `SLCL` as the circuit Lean encoded.
 //!
 //! [`Receiver::receive_bytes`] reads the bytes (a receipt that is not exactly one is refused there,
-//! before any check), then runs the Lean receiver `Solana.SlotReceipt.receive`, compiled and
-//! linked into this crate (feature `lean-native`, [`lean_receive`]), on what the receiver holds
-//! ([`Held`]) and the shared fields. It returns the target (Votor's receiver with the opening
+//! before any check), then runs the receiver `Solana.SlotReceipt.receive` in Rust
+//! ([`rust_receive::rust_slot_receive`], which needs no Lean) on what the receiver holds ([`Held`])
+//! and the shared fields. With the feature `lean-native` the Lean definition itself is compiled and
+//! linked ([`lean_receive`]), the oracle the Rust one is tested against. It returns the target (Votor's receiver with the opening
 //! computed and the BLS check asking for the certificate's own aggregate), the block's proof of
 //! history recomputed from the held parent's last blockhash and required to end at the opened last
 //! blockhash, and every proof's public input ([`Statement`]). The Rust then checks each proof on
@@ -42,7 +43,8 @@
 //! certified bank hash and the signatures verified are the ones the block's proof of history
 //! mixes in.
 //!
-//! What acceptance gives is proved of the Lean receiver: `Solana.SlotReceipt.receive_sound` (with
+//! What acceptance gives is proved of the Lean receiver, which the Rust one is tested, not proved,
+//! to equal: `Solana.SlotReceipt.receive_sound` (with
 //! the certificate's and the bank step's statements: Votor's receiver with `blsVerify` accepts the
 //! certificate, the bank step is a one-block chain from the held parent ending at the certified bank
 //! hash, the entries give its last blockhash and signature count), `receive_signatures` (with the
@@ -78,7 +80,11 @@ use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
 use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
+pub mod rust_receive;
 pub mod span;
+
+#[cfg(feature = "lean-native")]
+use rust_receive::rust_slot_receive;
 
 /// The bank step's proof context.
 pub const CONTEXT: &[u8] = b"panzk-zkvm/solana_slot";
@@ -230,15 +236,20 @@ impl Held {
         Ok(Held { version, width: 432_000, epoch: slot / 432_000, rows: solcap[at..at + 121 * n].to_vec(), parent, parent_last })
     }
 
-    /// The Lean receiver's input before the shared fields (`Solana.SlotReceipt.input`). Refused
-    /// unless `rows` is whole 121-byte rows whose count fits the input's `u32`: with a partial row
-    /// or a wrapped count, the bytes after the counted rows would be read as the parent hashes.
-    #[cfg(feature = "lean-native")]
-    fn lean_prefix(&self) -> Result<Vec<u8>, String> {
+    /// The stake rows. Refused unless `rows` is whole 121-byte rows whose count fits the `u32` of
+    /// the Lean receiver's input: with a partial row or a wrapped count, the bytes after the counted
+    /// rows would be read as the parent hashes.
+    fn row_count(&self) -> Result<u32, String> {
         if self.rows.len() % 121 != 0 {
             return Err(format!("the held stake rows are {} bytes, not whole 121-byte rows", self.rows.len()));
         }
-        let count = u32::try_from(self.rows.len() / 121).map_err(|_| "the held stake rows pass a u32 count")?;
+        u32::try_from(self.rows.len() / 121).map_err(|_| "the held stake rows pass a u32 count".into())
+    }
+
+    /// The Lean receiver's input before the shared fields (`Solana.SlotReceipt.input`).
+    #[cfg(feature = "lean-native")]
+    fn lean_prefix(&self) -> Result<Vec<u8>, String> {
+        let count = self.row_count()?;
         let mut o = b"SLOTRCV1".to_vec();
         for v in [0, self.version, self.width, self.epoch, 0] {
             o.extend_from_slice(&v.to_le_bytes());
@@ -250,7 +261,7 @@ impl Held {
         Ok(o)
     }
 
-    /// The bytes of [`Self::lean_prefix`].
+    /// The bytes of the Lean receiver's input before the shared fields.
     pub fn byte_len(&self) -> usize {
         8 + 5 * 8 + 4 + self.rows.len() + 32 + 32
     }
@@ -896,9 +907,9 @@ pub struct Receiver<L: Level> {
 pub struct ReceiveMs {
     /// Reading the receipt's parts and decoding its proofs.
     pub decode: f64,
-    /// The Lean receiver: the receiver's bytes read, Votor's receiver, the opening and the
-    /// block's proof of history.
-    pub lean: f64,
+    /// The receiver of the shared fields ([`rust_receive::rust_slot_receive`]): their bytes read,
+    /// Votor's receiver, the opening and the block's proof of history.
+    pub receive: f64,
     pub epoch: f64,
     /// `H` and the certificate's two proofs.
     pub certificate: f64,
@@ -917,7 +928,7 @@ pub struct ReceiveMs {
 impl ReceiveMs {
     /// Every part but `setup`, which a receiver holding the layouts for the count would not pay.
     pub fn total(&self) -> f64 {
-        self.decode + self.lean + self.epoch + self.certificate + self.signatures + self.key + self.bank
+        self.decode + self.receive + self.epoch + self.certificate + self.signatures + self.key + self.bank
     }
 }
 
@@ -951,7 +962,7 @@ impl<L: Level> Receiver<L> {
 
     /// Receive the receipt `receipt` ([`SlotReceipt::to_bytes`]): its parts read and its proofs
     /// decoded at the receiver's layouts (a receipt whose bytes are not exactly one receipt is
-    /// refused here, before any check), the Lean receiver on the shared fields, then every proof
+    /// refused here, before any check), the receiver of the shared fields, then every proof
     /// on the public input it returns. On success the statement, of which `bank` and `last` are
     /// the next receiver's parent, the receive's time by part and the receipt's bytes by part.
     pub fn receive_bytes(&self, receipt: &[u8]) -> Result<(Statement, ReceiveMs, Bytes), String> {
@@ -969,10 +980,10 @@ impl<L: Level> Receiver<L> {
         let decode = lap.next();
         (ms.decode, ms.instructions[0]) = (read.0 + decode.0, read.1 + decode.1);
 
-        let st = lean_receive(&self.held, &r.shared)?;
-        (ms.lean, ms.instructions[1]) = lap.next();
-        // The batches were laid out from the receipt's count; the block's own count is the Lean
-        // receiver's, twice: the signatures it returns for the batches and the count the bank
+        let st = rust_slot_receive(&self.held, &r.shared)?;
+        (ms.receive, ms.instructions[1]) = lap.next();
+        // The batches were laid out from the receipt's count; the block's own count is the
+        // statement's, twice: the signatures it returns for the batches and the count the bank
         // step's public words hold.
         if st.items.len() != parts.signatures || st.signatures != parts.signatures as u64 {
             return Err(format!(

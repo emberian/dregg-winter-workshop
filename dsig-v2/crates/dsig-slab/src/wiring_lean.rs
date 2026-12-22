@@ -1,6 +1,6 @@
 //! The wiring verifier: the Lean definitions compiled to C
-//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`). [`receive`] runs
-//! `WiringC.receive`, the whole receiver after the statement's header (`Wiring::verify_bound`):
+//! (`dsig-v2/lean/Dsig/Verifier/WiringC.lean`, linked by `build.rs`), the oracle of
+//! `crate::native::wiring`, which the verifiers run. [`receive_raw`] runs `WiringC.receive`, the whole receiver after the statement's header (`Wiring::verify_bound`):
 //! it draws the `mu` challenges, receives the block shares, checks the target, runs every touched
 //! block's rounds and checks its final claim against `W~` at the block's point; a failed
 //! evaluation is a refusal. The prover draws the same challenges through [`Arena::mu`], and the
@@ -50,7 +50,7 @@
 //! (`Dsig.Spine.UniformZkByteVerify`, word, wiring and claim batch) replays these orders, and the
 //! pinned hiding proof bytes
 //! (`tests/uniform_zk_byte_verify_kat.rs`) change when they change.
-use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
+use dsig_binfield::{BinExt, ChallengeField};
 
 use crate::hidden::Algebra;
 use crate::intmul::MulField;
@@ -293,25 +293,11 @@ unsafe extern "C" fn sw_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
     unsafe { ops(cx) }.op_assert_zero(t, h)
 }
 
-/// Run `WiringC.receive` on `words` (the statement's [`words`], then from word `bw` each of the
-/// `blocks` touched blocks as its offset and variables) and the proof's values `sent` (the block
-/// shares, then per block its rounds' `[c0, c2]` and its value), absorbing and drawing on `tx` in
-/// the mode of `alg`. The point it drew (`r`, then each block's challenges) and each block's value
-/// as the mode carries it; `None` when the evaluation failed: words or blocks the code refuses, a
-/// check that did not hold, a proof of too few or too many values.
-pub(crate) fn receive<E: MulField, A: Algebra<E>>(
-    alg: &mut A,
-    tx: &mut BinTranscript,
-    words: &[u64],
-    bw: usize,
-    blocks: usize,
-    sent: &[E],
-) -> Option<(Vec<E>, Vec<A::V>)> {
-    receive_on(&mut RecvArena::new(alg, tx, LABELS, sent, words), bw, blocks)
-}
-
-/// [`receive`] on an arena already made of the mode, transcript, labels [`LABELS`], values and
-/// words; the caller may read the arena's counts afterwards (tests).
+/// `WiringC.receive` on an arena made of a mode, a transcript, the labels [`LABELS`], a proof's
+/// values and the statement's words with its `blocks` touched blocks from word `bw`: the point it
+/// drew (`r`, then each block's challenges) and each block's value as the mode carries it; `None`
+/// when the evaluation failed. The caller may read the arena's counts afterwards.
+#[cfg(test)]
 pub(crate) fn receive_on<E: MulField, A: Algebra<E>>(arena: &mut RecvArena<'_, A, E>, bw: usize, blocks: usize) -> Option<(Vec<E>, Vec<A::V>)> {
     let t = receive_raw(arena, &[], bw as u64, blocks as u64);
     if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || (t as usize) < blocks {
@@ -438,6 +424,7 @@ pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
 /// Whether the compiled evaluator reads the statement words `words` exactly: the compiled
 /// `WiringC.wordsOk`, which accepts exactly the words that satisfy `WiringCWords.WordsOk`
 /// (`WiringCWordsOk.wordsOk_iff`), the hypothesis of every theorem about the compiled wiring code.
+#[cfg(test)]
 pub(crate) fn words_ok(words: Vec<u64>) -> bool {
     Arena::<BinExt>::for_statement(words).words_ok()
 }

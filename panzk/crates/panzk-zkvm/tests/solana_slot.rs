@@ -167,8 +167,8 @@ fn binds_its_parts<L: Level, Other: Level>() {
     println!("{:<44} {:>10} {:>18}", "part", "bytes", "receive ms");
     for (part, by, m, m2) in [
         ("frame (tag, counts, lengths) and decoding", b.frame, ms.decode, ms2.decode),
-        ("certificate and BlockId opening", b.certificate_and_opening, ms.lean, ms2.lean),
-        ("entries and transactions (Lean receive)", b.entries, 0.0, 0.0),
+        ("certificate and BlockId opening", b.certificate_and_opening, ms.receive, ms2.receive),
+        ("entries and transactions (receive)", b.entries, 0.0, 0.0),
         ("epoch key table proof", b.epoch, ms.epoch, ms2.epoch),
         ("certificate proofs (+ H)", b.certificate, ms.certificate, ms2.certificate),
         ("Ed25519 batches (+ k)", b.signatures, ms.signatures, ms2.signatures),
@@ -178,7 +178,7 @@ fn binds_its_parts<L: Level, Other: Level>() {
         println!("{part:<44} {by:>10} {m:>9.1} ({m2:>6.1})");
     }
     println!(
-        "{:<44} {:>10} {:>9.1} ({:>6.1}); the Lean receive row is the linked Lean receiver (Votor, the opening, the entries' PoH); \
+        "{:<44} {:>10} {:>9.1} ({:>6.1}); the receive row is the receiver of the shared fields (Votor, the opening, the entries' PoH); \
          layouts: receiver {rsetup:.0} ms + signature batches {:.0} ms",
         "whole receipt",
         b.total(),

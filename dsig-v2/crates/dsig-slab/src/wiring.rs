@@ -1372,15 +1372,15 @@ impl Wiring {
 
     /// What the compiled evaluator's theorems assume of the statement and `validate_bounds` does
     /// not check: at least 6 table variables (the first conjunct of `WiringSpec.Wiring.ok`) and
-    /// `WiringCWords.WordsOk` of its words, which the compiled `WiringC.wordsOk` decides
-    /// (`WiringCWordsOk.wordsOk_iff`, [`crate::wiring_lean::words_ok`]): at most 64 table
+    /// `WiringCWords.WordsOk` of its words, which `WiringC.wordsOk` decides
+    /// (`WiringCWordsOk.wordsOk_iff`, [`crate::native::wiring::words_ok`]): at most 64 table
     /// variables, each of the six lists below `2^32` entries, the strided copies, strided zeros,
     /// slices and families together below `2^16`, fewer than `2^10` family tables, each family's
     /// instances and ports below `2^32`, every slice's values and every family's ports inside the
     /// first `2^63` words. The placement conjunct of `ok` is the evaluator's own refusal (`muOf` =
     /// 255).
     fn check_evaluable(&self, bit_vars: usize) -> Result<(), WiringError> {
-        if bit_vars < 6 || !crate::wiring_lean::words_ok(words(self, bit_vars)) {
+        if bit_vars < 6 || !crate::native::wiring::words_ok(&words(self, bit_vars)) {
             return Err(WiringError::Shape);
         }
         Ok(())
@@ -1421,6 +1421,12 @@ impl Wiring {
     fn header_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, generated: bool) -> Result<(), WiringError> {
         self.validate_bounds(layout)?;
         self.check_evaluable(layout.bit_vars())?;
+        self.absorb_in(h, generated);
+        Ok(())
+    }
+
+    /// What [`Self::header_in`] absorbs of a statement it checked.
+    fn absorb_in(&self, h: &mut PublicHeader<'_>, generated: bool) {
         if generated {
             h.absorb_word(LABEL_COMPACT, WIREGEN2);
         } else if self.is_legacy_flat() {
@@ -1439,7 +1445,6 @@ impl Wiring {
         } else {
             self.bind_explicit(h);
         }
-        Ok(())
     }
 
     /// The prover's weights at the challenges `r`: the constraint numbering of
@@ -2380,17 +2385,11 @@ impl Wiring {
         let n = layout.bit_vars();
         self.header_in(layout, &mut PublicHeader::new(t), generated)?;
         let (blocks, words, bw) = self.receiver_words(layout);
-        if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
-            return Err(WiringError::Shape);
-        }
-        let mut sent: Vec<E> = proof.parts.iter().map(|p| p.sum).collect();
-        for part in &proof.parts {
-            sent.extend(part.rounds.iter().flatten());
-            sent.push(part.value);
-        }
-        // The compiled receiver (`Dsig.Verifier.WiringC.receive`); an evaluation it marks failed
-        // is a refusal.
-        let (point, values) = crate::wiring_lean::receive(a, t, &words, bw, blocks.len(), &sent).ok_or(WiringError::Final)?;
+        let sent = received(&blocks, proof)?;
+        // The receiver of `Dsig.Verifier.WiringC.receive`; an evaluation it marks failed is a
+        // refusal.
+        let program = crate::native::wiring::Program::new(&words, bw as u64, blocks.len() as u64);
+        let (point, values) = crate::native::wiring::run(a, t, program.as_ref(), &sent).ok_or(WiringError::Final)?;
         let mut at = point.len() - blocks.iter().map(|&(_, vars)| vars).sum::<usize>();
         let mut claims = Vec::with_capacity(blocks.len());
         for (&(off, vars), value) in blocks.iter().zip(values) {
@@ -2399,6 +2398,20 @@ impl Wiring {
         }
         Ok(claims)
     }
+}
+
+/// The values of a proof in the order the receiver takes them: the blocks' shares, then per block
+/// its rounds and its value. Refuses a proof of another shape.
+fn received<E: ChallengeField>(blocks: &[(usize, usize)], proof: &WiringProof<E>) -> Result<Vec<E>, WiringError> {
+    if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
+        return Err(WiringError::Shape);
+    }
+    let mut sent: Vec<E> = proof.parts.iter().map(|p| p.sum).collect();
+    for part in &proof.parts {
+        sent.extend(part.rounds.iter().flatten());
+        sent.push(part.value);
+    }
+    Ok(sent)
 }
 
 impl Wiring {
@@ -2436,42 +2449,67 @@ impl Wiring {
         layout: &Layout,
         proof: &WiringProof<E>,
     ) -> Result<crate::flat_lean::FlatRun<'p, A, E>, WiringError> {
-        use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind};
-        let w = self;
-        let n = layout.bit_vars();
+        let (key, words) = self.key(generated, layout)?;
+        std::sync::Arc::new(key).flat_run(proof, Vec::new(), Some(words))
+    }
+
+    /// The receiver's key of this wiring on `layout`, with the compiled receiver's words
+    /// ([`Self::receiver_words`]).
+    pub(crate) fn key(&self, generated: bool, layout: &Layout) -> Result<(crate::native::wiring::WiringKey, Vec<u64>), WiringError> {
+        self.validate_bounds(layout)?;
+        let (blocks, words, bw) = self.receiver_words(layout);
+        if layout.bit_vars() < 6 || !crate::native::wiring::words_ok(&words) {
+            return Err(WiringError::Shape);
+        }
         let mut header = Vec::new();
-        let mut h = PublicHeader::recording(&mut header);
-        w.header_in(layout, &mut h, generated)?;
-        if h.drew() {
-            return Err(WiringError::Shape);
-        }
-        let (blocks, words, bw) = w.receiver_words(layout);
-        if proof.parts.len() != blocks.len() || blocks.iter().zip(&proof.parts).any(|(&(_, vars), part)| part.rounds.len() != vars) {
-            return Err(WiringError::Shape);
-        }
-        let mut sent: Vec<E> = proof.parts.iter().map(|p| p.sum).collect();
-        for part in &proof.parts {
-            sent.extend(part.rounds.iter().flatten());
-            sent.push(part.value);
-        }
+        self.absorb_in(&mut PublicHeader::recording(&mut header), generated);
+        Ok((crate::native::wiring::WiringKey::new(blocks, layout.bit_vars(), bw, header, &words), words))
+    }
+
+    /// The word of [`crate::wiring_lean::words`] that holds the first value of slice `k`, `words`
+    /// those words.
+    pub(crate) fn slice_value_word(&self, words: &[u64], k: usize) -> usize {
+        let runs = self.subword_copies.len() + self.subword_fixed.len();
+        let before = 10 + 2 * (self.equal.len() + self.fixed.len() + self.word_copies.len() + self.fixed_words.len()) + 3 * runs;
+        words[before + 6 * self.strided_copies.len() + 4 * self.strided_zeros.len() + 4 * k + 3] as usize
+    }
+
+    /// The word of [`crate::wiring_lean::words`] that holds the value of `fixed_words[k]`.
+    pub(crate) fn fixed_word_value_word(&self, k: usize) -> usize {
+        10 + 2 * (self.equal.len() + self.fixed.len() + self.word_copies.len() + k) + 1
+    }
+}
+
+impl crate::native::wiring::WiringKey {
+    /// The flat verifier's run of the wiring this is the key of, with the values its public words
+    /// fix (`public`) and the compiled receiver's words, if the caller has them.
+    pub(crate) fn flat_run<'p, E: MulField, A: Algebra<E>>(
+        self: std::sync::Arc<Self>,
+        proof: &WiringProof<E>,
+        public: Vec<(usize, u64)>,
+        words: Option<Vec<u64>>,
+    ) -> Result<crate::flat_lean::FlatRun<'p, A, E>, WiringError> {
+        use crate::flat_lean::{ClaimAt, FlatRun, HidRun, Kind, Statement};
+        let blocks = &self.blocks;
+        let sent = received(blocks, proof)?;
         let nb = blocks.len();
         let mut back: usize = blocks.iter().map(|&(_, vars)| vars).sum();
         let mut claims = Vec::with_capacity(nb);
         for (i, &(off, vars)) in blocks.iter().enumerate() {
             let (j, b, v) = ((nb - 1 - i) as u64, back as u64, vars as u64);
-            claims.push(ClaimAt { j, b, n: v, b2: 0, n2: 0, sel: (off >> vars) as u64, m: (n - vars) as u64 });
+            claims.push(ClaimAt { j, b, n: v, b2: 0, n2: 0, sel: (off >> vars) as u64, m: (self.bit_vars - vars) as u64 });
             back -= vars;
         }
         Ok(FlatRun {
             kind: Kind::Wiring,
             receive: crate::wiring_lean::receive_raw::<A, _>,
-            a: bw as u64,
+            a: self.words_before as u64,
             b: nb as u64,
-            header,
+            header: self.header.clone(),
             claims,
-            words,
             labels: crate::wiring_lean::LABELS,
             sent,
+            statement: Statement::Wiring { key: self, public, words },
             hid: HidRun::default(),
         })
     }
@@ -3285,6 +3323,7 @@ mod compact_wiring_tests {
     /// independent points of the table's variables and of one more, and its count of challenges
     /// against the prover's placement.
     fn literal_weights_at_independent_points(layout: &Layout, w: &Wiring, label: &[u8]) {
+        crate::native::wiring::tests::agrees_with_lean(layout, w);
         let mut t = BinTranscript::new(label);
         let ch = w.weights(layout, &mut t).unwrap();
         let mut arena = Arena::for_statement(words(w, layout.bit_vars()));
@@ -3375,6 +3414,19 @@ mod compact_wiring_tests {
             std::hint::black_box(arena.target(mu, &r).expect("evaluated"));
         });
         println!("touched blocks {}, mu {mu}: W~ at the block points {weights:.2} ms, target {target:.3} ms", points.len());
+        crate::native::wiring::tests::agrees_with_lean(layout, w);
+        let t0 = Instant::now();
+        let (key, _) = w.key(true, layout).unwrap();
+        let made = t0.elapsed().as_secs_f64() * 1e3;
+        let program = key.program().unwrap();
+        let rhos: Vec<&[BinExt]> = points.iter().zip(&hit).map(|(p, &(_, vars))| &p[..vars]).collect();
+        let native = fastest(&mut || {
+            std::hint::black_box(program.weights(&r, &rhos));
+        });
+        let native_target = fastest(&mut || {
+            std::hint::black_box(program.target(&[], &r));
+        });
+        println!("in Rust: {}; made with its words in {made:.2} ms; W~ {native:.3} ms, target {native_target:.3} ms", program.describe());
         let before = dsig_field::traffic::snapshot();
         for p in &points {
             arena.weight(mu, &r, p);

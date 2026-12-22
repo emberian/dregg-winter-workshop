@@ -18,8 +18,8 @@
 //!   count ([`super::batch_layouts`]).
 //!
 //! [`SpanReceiver::receive_bytes`] reads the bytes (a receipt that is not exactly one is refused
-//! there), then runs the Lean receiver `Solana.SpanReceipt.receive`, compiled and linked (feature
-//! `lean-native`, `panzk/lean/Solana/SpanReceive.lean`), on what the receiver holds ([`Held`]) and
+//! there), then runs the receiver `Solana.SpanReceipt.receive` (`panzk/lean/Solana/SpanReceive.lean`)
+//! in Rust ([`super::rust_receive::rust_span_receive`]) on what the receiver holds ([`Held`]) and
 //! the shared fields: it chains each block's proof of history from the last blockhash before it
 //! and returns every proof's public input ([`SpanStatement`]). A link's bank step words are
 //! `parent ‖ LE64 count ‖ last` and the bank hash the link claims, `parent` the bank hash before
@@ -54,6 +54,8 @@ use dsig_sidecar::sidecar::{Sidecar, SidecarProof};
 use dsig_slab::slab_circuit::verify_slab_circuit_transparent;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent};
 
+#[cfg(feature = "lean-native")]
+use super::rust_receive::rust_span_receive;
 #[cfg(feature = "lean-native")]
 use super::{BANK_WORDS, Lap, lean_open_key};
 use super::{CONTEXT, Capture, Held, Level, SIGNATURE_BYTES, Statement, batch_layouts, entries_from_capture, hash_to_g2};
@@ -203,8 +205,7 @@ impl<'a> SpanParts<'a> {
 
     /// The Lean receiver's input after what it holds: the link count, each link's claimed bank
     /// hash and entries, then the tip's shared fields (`Solana.SpanReceipt.input`).
-    #[cfg(feature = "lean-native")]
-    fn lean_fields(&self) -> Result<Vec<u8>, String> {
+    pub(super) fn receiver_fields(&self) -> Result<Vec<u8>, String> {
         let mut o = super::le32(self.links.len(), "the span's link count")?.to_vec();
         for l in &self.links {
             o.extend_from_slice(l.bank);
@@ -387,7 +388,7 @@ impl SpanStatement {
 #[cfg(feature = "lean-native")]
 pub fn lean_receive_span(held: &Held, parts: &SpanParts<'_>) -> Result<SpanStatement, String> {
     let mut input = held.lean_prefix()?;
-    input.extend_from_slice(&parts.lean_fields()?);
+    input.extend_from_slice(&parts.receiver_fields()?);
     SpanStatement::decode(&super::lean::span(&input)?)
 }
 
@@ -397,8 +398,9 @@ pub fn lean_receive_span(held: &Held, parts: &SpanParts<'_>) -> Result<SpanState
 pub struct SpanMs {
     /// Reading the receipt's parts and decoding its proofs.
     pub decode: f64,
-    /// The Lean receiver: every block's proof of history, Votor's receiver and the tip's opening.
-    pub lean: f64,
+    /// The receiver of the shared fields: every block's proof of history, Votor's receiver and the
+    /// tip's opening.
+    pub receive: f64,
     /// Each block's bank key computed from its shape and loaded, in block order.
     pub keys: Vec<f64>,
     pub epoch: f64,
@@ -422,7 +424,7 @@ pub struct SpanMs {
 impl SpanMs {
     /// The parts added up, which is `wall` on one thread and the work done on several.
     pub fn work(&self) -> f64 {
-        self.decode + self.lean + self.keys.iter().sum::<f64>() + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<f64>()
+        self.decode + self.receive + self.keys.iter().sum::<f64>() + self.epoch + self.certificate + self.signatures + self.banks.iter().sum::<f64>()
     }
 }
 
@@ -496,8 +498,8 @@ impl<L: Level> SpanReceiver<L> {
 
     /// Receive the span `receipt` ([`SpanReceipt::to_bytes`]) with its proofs checked on `threads`
     /// threads: its parts read and its proofs decoded (bytes that are not exactly one receipt are
-    /// refused here), the Lean receiver on the shared fields, each block's bank key from its
-    /// shape, then every proof on the public input the Lean receiver returned. On success the
+    /// refused here), the receiver of the shared fields, each block's bank key from its
+    /// shape, then every proof on the public input it returned. On success the
     /// statement, of which the tip's `bank` and `last` are a next receiver's parent.
     pub fn receive_bytes(&self, receipt: &[u8], threads: usize) -> Result<SpanReceived, String> {
         self.receive_with(receipt, threads, |shapes| self.bank_keys(shapes))
@@ -533,11 +535,11 @@ impl<L: Level> SpanReceiver<L> {
         ms.decode = read.0 + decode.0;
         ms.instructions = read.1 + decode.1;
 
-        let st = lean_receive_span(&self.held, &parts)?;
-        let lean = lap.next();
-        (ms.lean, ms.instructions) = (lean.0, ms.instructions + lean.1);
-        // The batches were laid out from the receipt's count; the blocks' own count is the Lean
-        // receiver's: the signatures it returns and the counts its bank step words hold.
+        let st = rust_span_receive(&self.held, &parts)?;
+        let receive = lap.next();
+        (ms.receive, ms.instructions) = (receive.0, ms.instructions + receive.1);
+        // The batches were laid out from the receipt's count; the blocks' own count is the
+        // statement's: the signatures it returns and the counts its bank step words hold.
         let (items, counted) = (st.items().count(), st.links.iter().map(|l| l.signatures).sum::<u64>() + st.tip.signatures);
         if st.links.len() != r.links.len() || items != parts.signatures || counted != parts.signatures as u64 {
             return Err(format!(

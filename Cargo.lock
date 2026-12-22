@@ -5605,7 +5605,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "blst",
- "curve25519-dalek 4.1.3",
  "dark-pouw",
  "dregg-authmesh",
  "dregg-id",

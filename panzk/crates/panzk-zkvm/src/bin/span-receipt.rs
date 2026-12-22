@@ -185,7 +185,7 @@ fn receive<L: Level>(a: &Args) -> Result<(), String> {
         row("decode (read and decode the proofs)", 0, ms.decode);
         row("links (claimed bank hashes, entries)", b.links, f64::NAN);
         row("tip (certificate, opening, entries)", b.tip, f64::NAN);
-        row("Lean receive (all blocks)", 0, ms.lean);
+        row("receive (all blocks)", 0, ms.receive);
         row("bank shapes; keys computed from them", b.shapes, ms.keys.iter().sum());
         row("epoch key table proof (once)", b.epoch, ms.epoch);
         row("certificate proofs (+ H) (once)", b.certificate, ms.certificate);
