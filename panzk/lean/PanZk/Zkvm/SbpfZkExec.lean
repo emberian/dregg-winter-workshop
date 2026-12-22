@@ -257,6 +257,14 @@ def bswap64W (x : W .u64) : SemM (W .u64) := do
   let loSh ← shlW lo 32
   (loSh ||w hi)
 
+/-- The run's layout words sit in three header cells of the arena, read by the entry region into
+the statement and by the call and memory regions where they are used:
+cell `18` = `(textVaddr, roVaddr)`, cell `19` = `(gaps, stackLen)`, cell `20` = `(heapLen, inputLen)`.
+`textVaddr` is the address `callx` counts slots from, `roVaddr` the address of the read-only data,
+`gaps` (`0` or `1`) whether every stack frame is followed by an unmapped frame, and the three
+lengths the byte sizes of the stack, the heap and the input. -/
+def sbpfCfgCell : BitVec 64 := 18#64
+
 /-! ## 3. Ragged `sBPF v0..v3` Execution Regions (`R_2 .. R_7`, `R_1`, `R_0`) -/
 
 /-- **`R_2`: `sbpf_shift_endian` (`cost = 1`).**
@@ -287,8 +295,11 @@ def sbpfShiftEndianProg : SemM (W .u64) := do
   | 11#64 => bswap64W a
 
 /-- **`R_3`: `sbpf_call_lddw` (`cost = 1`).**
-Handles 2-slot `LDDW` (`mode = 0`), internal `CALL_IMM` / `CALLX` (`mode = 1`), and nested
-subroutine `EXIT` (`mode = 2`, `callDepth > 0`). -/
+Handles 2-slot `LDDW` (`mode = 0`), internal `CALL_IMM` (`mode = 1`, the argument is the target
+slot), `CALLX` (`mode = 3`, the argument is the register's value: an address at or above
+`textVaddr`, eight bytes a slot), and nested subroutine `EXIT` (`mode = 2`, `callDepth > 0`). A
+call saves `r6..r9`, `r10` and the return slot and advances `r10` by nothing where the program
+moves its own frame pointer (`v1`, `v2`), else by one frame, or two where the stack has gaps. -/
 def sbpfCallLddwProg : SemM (W .hashPtr) := do
   let mode ← arg0W
   let qPtr ← arg1W
@@ -300,7 +311,14 @@ def sbpfCallLddwProg : SemM (W .hashPtr) := do
   let two ← constW 2#64
   let three ← constW 3#64
   let maxDepth ← constW 64#64
-  let (lddwVal, nextPc, nextDepth, nextFrame, nR6, nR7, nR8, nR9, nR10) ← (sem_match_tag mode with
+  let (textVaddr, _) ← consReadW (← constW sbpfCfgCell).toConsPtr
+  let (gapsW, _) ← consReadW (← constW (sbpfCfgCell + 1#64)).toConsPtr
+  let isXMode ← (mode === three)
+  let isCallMode ← ((← (mode === one)) ||w isXMode)
+  let xTarget ← shrW (← (tgtOrLo -w textVaddr)) 3
+  let callTarget ← muxW isXMode xTarget tgtOrLo
+  let modeSel ← muxW isCallMode one mode
+  let (lddwVal, nextPc, nextDepth, nextFrame, nR6, nR7, nR8, nR9, nR10) ← (sem_match_tag modeSel with
   | 0#64 => do
     let isV2 ← (sbfVer === two)
     requireW (← ~w isV2)
@@ -316,18 +334,19 @@ def sbpfCallLddwProg : SemM (W .hashPtr) := do
     let pc2 ← addKW pc 2#64
     return (full, pc2, depth, frameHead, r6, r7, r8, r9, r10)
   | 1#64 => do
-    requireLtW tgtOrLo numSlots
+    sem_when isXMode do
+      requireLeW textVaddr tgtOrLo
+    requireLtW callTarget numSlots
     let nextD ← addKW depth 1#64
     requireLtW nextD maxDepth
     let retPc ← addKW pc 1#64
     let savedRegsPtr ← hashAllocW r6 r7 r8 r9
     let newFramePtr ← hashAllocW r10 retPc frameHead ⟨savedRegsPtr.id⟩
-    let isV0 ← (sbfVer === z)
-    let isV3 ← (sbfVer === three)
-    let b0 ← muxW isV0 (← constW 8192#64) z
-    let bump ← muxW isV3 (← constW 4096#64) b0
+    let manual ← ((← (sbfVer === one)) ||w (← (sbfVer === two)))
+    let b0 ← muxW (← bit0W gapsW) (← constW 8192#64) (← constW 4096#64)
+    let bump ← muxW manual z b0
     let bumpedR10 ← (r10 +w bump)
-    return (z, tgtOrLo, nextD, ⟨newFramePtr.id⟩, r6, r7, r8, r9, bumpedR10)
+    return (z, callTarget, nextD, ⟨newFramePtr.id⟩, r6, r7, r8, r9, bumpedR10)
   | 2#64 => do
     requireLtW z depth
     let prevD ← (depth -w one)
@@ -358,7 +377,6 @@ def sbpfMulDivProg : SemM (W .u64) := do
   let isImm ← bit0W isImmBit
   let sbfVer ← extractFieldW 5 2 ctrl
   let isV2 ← (sbfVer === two)
-  let isV2OrV3 ← (two <=w sbfVer)
 
   let a32 ← zext32W a
   let b32 ← zext32W b
@@ -436,7 +454,7 @@ def sbpfMulDivProg : SemM (W .u64) := do
   | 5#64 => do
     let s32 ← sext32W prodLo
     let z32 ← zext32W prodLo
-    muxW isV2OrV3 z32 s32
+    muxW isV2 z32 s32
   | 6#64 => do
     requireW (← neZeroW b32)
     requireEqW prodHi z
@@ -553,8 +571,12 @@ def sbpfMemLdStProg : SemM (W .consPtr) := do
   let (roLen, pDict, pOps, nPacked) ← hashReadW (← addKW qPtr 2#64).toHashPtr
   let nDict ← extractFieldW 0 32 nPacked
   let nOps ← shrW nPacked 32
+  let (_, roVaddr) ← consReadW (← constW sbpfCfgCell).toConsPtr
+  let (gapsW, stackLen) ← consReadW (← constW (sbpfCfgCell + 1#64)).toConsPtr
+  let (heapLen, inputLen) ← consReadW (← constW (sbpfCfgCell + 2#64)).toConsPtr
   let z ← constW 0#64
   let one ← constW 1#64
+  let two ← constW 2#64
   let three ← constW 3#64
   let c7 ← constW 7#64
   let c8 ← constW 8#64
@@ -564,7 +586,6 @@ def sbpfMemLdStProg : SemM (W .consPtr) := do
   let isStoreW ← extractFieldW 0 1 ctrl
   let isStore ← bit0W isStoreW
   let widthCode ← extractFieldW 1 2 ctrl
-  let sbfVer ← extractFieldW 3 2 ctrl
 
   let (widthBytes, widthMask) ← (sem_match_tag widthCode with
   | 0#64 => return (one, ← constW 0xFF#64)
@@ -572,10 +593,24 @@ def sbpfMemLdStProg : SemM (W .consPtr) := do
   | 2#64 => return (← constW 4#64, ← constW 0xFFFF_FFFF#64)
   | 3#64 => return (c8, ← constW 0xFFFF_FFFF_FFFF_FFFF#64))
 
-  let mutFloor ← constW 0x2_0000_0000#64
-  let isMutRam ← (mutFloor <=w vaddr)
+  let hi32 ← shrW vaddr 32
+  let lo32 ← zext32W vaddr
+  let isStack ← (hi32 === two)
+  let isHeap ← (hi32 === three)
+  let isInput ← (hi32 === (← constW 4#64))
+  let isMutRam ← ((← (isStack ||w isHeap)) ||w isInput)
 
   sem_if isMutRam then do
+    let gaps ← bit0W gapsW
+    let stackGapped ← (isStack &&w gaps)
+    sem_if stackGapped then do
+      requireLtW lo32 (← shlW stackLen 1)
+      requireEqW (← extractFieldW 12 1 lo32) z
+      requireLeW (← ((← (lo32 &&w (← constW 4095#64))) +w widthBytes)) (← constW 4096#64)
+    else do
+      let len1 ← muxW isHeap heapLen inputLen
+      let regionLen ← muxW isStack stackLen len1
+      requireLeW (← (lo32 +w widthBytes)) regionLen
     let alignedAddr ← (vaddr &&w clr3)
     let byteOff ← (vaddr &&w c7)
     let shBits ← shlW byteOff 3
@@ -601,12 +636,7 @@ def sbpfMemLdStProg : SemM (W .consPtr) := do
     consAllocW loaded nextOpIdx
   else do
     requireEqW isStoreW z
-    let roBaseVaddr1 ← constW 0x1_0000_0000#64
-    let isV3 ← (sbfVer === three)
-    let inHighRo ← (roBaseVaddr1 <=w vaddr)
-    let roVaddr ← muxW inHighRo roBaseVaddr1 z
-    let allowLow ← (inHighRo ||w isV3)
-    requireW allowLow
+    requireLeW roVaddr vaddr
     let roOff ← (vaddr -w roVaddr)
     let roEnd ← (roOff +w widthBytes)
     requireLeW roEnd roLen
@@ -755,7 +785,7 @@ def sbpfDecodeMulShiftW (opc cls hi4 imm32u : W .u64) (isV2 notV2 : W .mask) :
   return { isShiftEndian, shiftEndKind, isMulDiv, mulDivKind }
 
 def sbpfEvalFastAluW (opc cls hi4 imm32u dstVal aluRhs a32 b32 : W .u64)
-    (isRegSrc isImmSrc isV2 notV2 isV2OrV3 : W .mask) : SemM (W .mask × W .u64) := do
+    (isRegSrc isImmSrc isV2 notV2 : W .mask) : SemM (W .mask × W .u64) := do
   let z ← constW 0#64; let one ← constW 1#64
   let isAlu32Cls ← (cls === (← constW 0x4#64))
   let isAlu64Cls ← (cls === (← constW 0x7#64))
@@ -787,10 +817,10 @@ def sbpfEvalFastAluW (opc cls hi4 imm32u dstVal aluRhs a32 b32 : W .u64)
   let negVal ← (z -w lhsAdd)
   let horVal ← (dstVal ||w (← shlW imm32u 32))
 
-  let sum32Ext ← muxW isV2OrV3 (← zext32W sumVal) (← sext32W sumVal)
-  let diff32Ext ← muxW isV2OrV3 (← zext32W diffVal) (← sext32W diffVal)
+  let sum32Ext ← muxW isV2 (← zext32W sumVal) (← sext32W sumVal)
+  let diff32Ext ← muxW isV2 (← zext32W diffVal) (← sext32W diffVal)
   let neg32Ext ← zext32W negVal
-  let mov32NeedSext ← (isRegSrc &&w isV2OrV3)
+  let mov32NeedSext ← (isRegSrc &&w isV2)
   let mov32Ext ← muxW mov32NeedSext (← sext32W b32) b32
 
   let addOut ← muxW isFastAlu32 sum32Ext sumVal
@@ -916,7 +946,6 @@ def sbpfStepProg : SemM (W .hashPtr) := do
   let isV3 ← (sbfVer === three)
   let notV2 ← ~w isV2
   let isV1OrV2 ← (isV1 ||w isV2)
-  let isV2OrV3 ← (isV2 ||w isV3)
 
   let isOpcExit ← (opc === (← constW 0x95#64))
   let depthZero ← (callDepth === z)
@@ -935,7 +964,7 @@ def sbpfStepProg : SemM (W .hashPtr) := do
   let mc ← sbpfDecodeMemW opc isV2 notV2
   let ms ← sbpfDecodeMulShiftW opc cls hi4 imm32u isV2 notV2
   let (isFastAlu, fastAluVal) ← sbpfEvalFastAluW opc cls hi4 imm32u dstVal aluRhs a32 b32
-    isRegSrc isImmSrc isV2 notV2 isV2OrV3
+    isRegSrc isImmSrc isV2 notV2
   let (isBranch, brTaken) ← sbpfEvalBranchW opc cls hi4 dstVal aluRhs a32 b32 isV3
 
   let v1 ← ((← (isTopExit ||w isCallLddw)) ||w (← (mc.isMem ||w ms.isShiftEndian)))
@@ -990,8 +1019,9 @@ def sbpfStepProg : SemM (W .hashPtr) := do
     let immTarget ← (pc1 +w imm64s)
     let callTarget ← muxW isCallReg cxTarget immTarget
     let tgtOrLo ← muxW isLddw imm32u callTarget
-    let m1 ← muxW isCallAny one z
-    let mode ← muxW isSubExit two m1
+    let m1 ← muxW isCallImm one z
+    let m3 ← muxW isCallReg three m1
+    let mode ← muxW isSubExit two m3
     let q0 ← hashAllocW pc tgtOrLo callDepth frameHead
     let q1 ← hashAllocW sbfVer codeBase numSlots (regs.getD 10 z)
     let q2 ← hashAllocW (regs.getD 6 z) (regs.getD 7 z) (regs.getD 8 z) (regs.getD 9 z)
@@ -1066,7 +1096,7 @@ def sbpfCodeHashProg : SemM (W .hashPtr) := do
 
 /-! ### `SP` Helpers for `R_6` (`GF(2^320)` Sparse-RAM Dictionary UFD) and `R_0` (`sbpf_shard_entry`) -/
 
-private def readCellsSP (en c n : Nat) : SP (List Nat) := do
+def readCellsSP (en c n : Nat) : SP (List Nat) := do
   let mut out : List Nat := []
   for k in List.range n do
     let p ← SP.addK c (BitVec.ofNat 64 k)
@@ -1074,50 +1104,50 @@ private def readCellsSP (en c n : Nat) : SP (List Nat) := do
     out := out ++ [a, b]
   return out
 
-private def neqWordsSP (xs ys : List Nat) : SP Nat := do
+def neqWordsSP (xs ys : List Nat) : SP Nat := do
   let mut acc ← SP.const 0#64
   for (x, y) in xs.zip ys do
     let d ← SP.neZero (← SP.xor x y)
     acc ← SP.or acc d
   return acc
 
-private def orAllSP (xs : List Nat) : SP Nat := do
+def orAllSP (xs : List Nat) : SP Nat := do
   let mut acc ← SP.const 0#64
   for x in xs do
     acc ← SP.or acc x
   return acc
 
-private def ts12SP (en w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (List Nat) := do
+def ts12SP (en w0 w1 w2 w3 w4 w5 w6 w7 : Nat) : SP (List Nat) := do
   let (a0, a1, a2, a3) ← SP.hash64 en [w0, w1, w2, w3, w4, w5, w6, w7]
   return [a0, a1, a2, a3]
 
-private def packExt5SP (en : Nat) (ws : List Nat) : SP Nat := do
+def packExt5SP (en : Nat) (ws : List Nat) : SP Nat := do
   let hp ← SP.hashAlloc en (ws.getD 0 0) (ws.getD 1 0) (ws.getD 2 0) (ws.getD 3 0)
   SP.consAlloc en hp (ws.getD 4 0)
 
-private def unpackExt5SP (en cPtr : Nat) : SP (List Nat) := do
+def unpackExt5SP (en cPtr : Nat) : SP (List Nat) := do
   let (hp, w4) ← SP.consRead en cPtr
   let (w0, w1, w2, w3) ← SP.hashRead en hp
   return [w0, w1, w2, w3, w4]
 
-private def extNonZeroMaskSP (e : Nat) : SP Nat := do
+def extNonZeroMaskSP (e : Nat) : SP Nat := do
   let ws ← SP.extToWords e
   let o ← orAllSP ws
   SP.neZero o
 
-private def ramFactorSbpfSP (alpha alpha2 gamma addr val : Nat) : SP Nat := do
+def ramFactorSbpfSP (alpha alpha2 gamma addr val : Nat) : SP Nat := do
   let z ← SP.const 0#64
   let t1 ← SP.extMul alpha (← SP.extFromWords [addr, z, z, z, z])
   let t2 ← SP.extMul alpha2 (← SP.extFromWords [val, z, z, z, z])
   SP.extLin 0 [(gamma, 0), (t1, 0), (t2, 0)]
 
-private def gigaSummary256SbpfSP (en sIdx eIdx : Nat) (preD postD : List Nat) : SP (List Nat) := do
+def gigaSummary256SbpfSP (en sIdx eIdx : Nat) (preD postD : List Nat) : SP (List Nat) := do
   let z ← SP.const 0#64
   let dr ← ts12SP en (preD.getD 0 z) (preD.getD 1 z) (preD.getD 2 z) (preD.getD 3 z)
     (postD.getD 0 z) (postD.getD 1 z) (postD.getD 2 z) (postD.getD 3 z)
   ts12SP en (← SP.const domGigaSummary) sIdx eIdx (dr.getD 0 z) (dr.getD 1 z) (dr.getD 2 z) (dr.getD 3 z) z
 
-private def drglinkCommit48SbpfSP (en schema : Nat) (payload salt : List Nat) : SP (List Nat) := do
+def drglinkCommit48SbpfSP (en schema : Nat) (payload salt : List Nat) : SP (List Nat) := do
   let z ← SP.const 0#64
   let dA ← SP.const domDrgLinkA
   let dB ← SP.const domDrgLinkB
@@ -1180,70 +1210,10 @@ def sbpfRamDictRowSrc : SemSrc := SP.regionC 6 "sbpf_ram_dict_row" 1 23 do
   let pP ← SP.consAlloc fin (← packExt5SP fin nPreP) (← packExt5SP fin nPostP)
   SP.mux more r (← SP.consAlloc fin pD pP)
 
-/-- **`R_0`: `sbpf_shard_entry` (`cost = 3`).** -/
-def sbpfShardEntrySrc : SemSrc := SP.region 0 "sbpf_shard_entry" 3 do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let four ← SP.const 4#64
-  let h0 ← readCellsSP one z 4
-  let shardIdx := h0.getD 0 z
-  let sbfVer := h0.getD 1 z
-  let entryPc := h0.getD 2 z
-  let numSlots := h0.getD 3 z
-  let codeBase := h0.getD 4 z
-  let roBase := h0.getD 5 z
-  let roLen := h0.getD 6 z
-  let tapeBase := h0.getD 7 z
-
-  let initRegs1_10 ← readCellsSP one (← SP.const 4#64) 5
-  let h9 ← readCellsSP one (← SP.const 9#64) 4
-  let nDict := h9.getD 0 z
-  let pDict := h9.getD 1 z
-  let nOps := h9.getD 2 z
-  let pOps := h9.getD 3 z
-  let pChal := h9.getD 4 z
-  let pAcc := h9.getD 5 z
-  let fuelBudget := h9.getD 6 z
-
-  let salt ← readCellsSP one (← SP.const 13#64) 2
-  let claimedBus48 ← readCellsSP one (← SP.const 15#64) 3
-
-  let two32 ← SP.const 0x1_0000_0000#64
-  SP.trapIf (← orAllSP [
-    ← SP.isZero (← SP.ltu sbfVer four),
-    ← SP.isZero (← SP.ltu z numSlots),
-    ← SP.isZero (← SP.ltu entryPc numSlots),
-    ← SP.isZero (← SP.ltu nDict two32),
-    ← SP.isZero (← SP.ltu nOps two32)])
-
-  let numPairs ← SP.shr (← SP.addK numSlots 1#64) 1
-  let pSeed ← ts12SP one (← SP.const domSbpfProg) sbfVer numSlots entryPc roLen z z z
-  let codeDigPtr ← SP.callRow0 one 7 z numPairs [codeBase, pSeed.getD 0 z, pSeed.getD 1 z, pSeed.getD 2 z, pSeed.getD 3 z]
-  let (cd0, cd1, cd2, cd3) ← SP.hashRead one codeDigPtr
-  let progDig := [cd0, cd1, cd2, cd3]
-
-  let rH0 ← ts12SP one (← SP.const domSbpfRegs)
-    (initRegs1_10.getD 0 z) (initRegs1_10.getD 1 z) (initRegs1_10.getD 2 z)
-    (initRegs1_10.getD 3 z) (initRegs1_10.getD 4 z) (initRegs1_10.getD 5 z) (initRegs1_10.getD 6 z)
-  let initRegsDig ← ts12SP one (rH0.getD 0 z) (rH0.getD 1 z) (rH0.getD 2 z) (rH0.getD 3 z)
-    (initRegs1_10.getD 7 z) (initRegs1_10.getD 8 z) (initRegs1_10.getD 9 z) z
-
-  let nPacked ← SP.or nDict (← SP.shl nOps 32)
-  let initRegs11 := [z] ++ (List.range 10).map (fun i => initRegs1_10.getD i z)
-  let stepOutPtr ← SP.callRow0 one 1 entryPc z
-    (initRegs11 ++ [z, z, z, sbfVer, codeBase, numSlots, tapeBase, roBase, roLen, pDict, pOps, nPacked, fuelBudget])
-  let (exitCode, cuUsed, finalOpIdx, _) ← SP.hashRead one stepOutPtr
-
-  SP.trapIf (← orAllSP [
-    ← neqWordsSP [finalOpIdx] [nOps],
-    ← SP.ltu fuelBudget cuUsed])
-
-  let hasDict ← SP.neZero nDict
-  let hasOps ← SP.neZero nOps
-  SP.trapIf (← neqWordsSP [hasDict] [hasOps])
-
-  let topPtr ← SP.callC hasDict (← SP.const 6#64) z nDict
-    ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, pDict, pChal, pOps, nOps])
+/-- The end of the entry region: the boundary accumulator over the dictionary's products, the bus
+commitment, and the settled root over every public word. -/
+def settleSP (one z shardIdx sbfVer nDict pChal pAcc exitCode cuUsed hasDict topPtr : Nat)
+    (progDig initRegsDig salt claimedBus48 : List Nat) : SP Nat := do
   let (pD, pP) ← SP.consRead hasDict topPtr
   let (pPrD, pPoD) ← SP.consRead hasDict pD
   let (pPrP, pPoP) ← SP.consRead hasDict pP
@@ -1298,6 +1268,105 @@ def sbpfShardEntrySrc : SemSrc := SP.region 0 "sbpf_shard_entry" 3 do
   let stH ← ts12SP one (leftH.getD 0 z) (leftH.getD 1 z) (leftH.getD 2 z) (leftH.getD 3 z)
     (metaBusHi.getD 0 z) (metaBusHi.getD 1 z) (metaBusHi.getD 2 z) (metaBusHi.getD 3 z)
   SP.hashAlloc one (stH.getD 0 z) (stH.getD 1 z) (stH.getD 2 z) (stH.getD 3 z)
+
+/-- **`R_0`: `sbpf_shard_entry` (`cost = 3`).** -/
+def sbpfShardEntrySrc : SemSrc := SP.region 0 "sbpf_shard_entry" 3 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let four ← SP.const 4#64
+  let h0 ← readCellsSP one z 4
+  let shardIdx := h0.getD 0 z
+  let sbfVer := h0.getD 1 z
+  let entryPc := h0.getD 2 z
+  let numSlots := h0.getD 3 z
+  let codeBase := h0.getD 4 z
+  let roBase := h0.getD 5 z
+  let roLen := h0.getD 6 z
+  let tapeBase := h0.getD 7 z
+
+  let initRegs1_10 ← readCellsSP one (← SP.const 4#64) 5
+  let h9 ← readCellsSP one (← SP.const 9#64) 4
+  let nDict := h9.getD 0 z
+  let pDict := h9.getD 1 z
+  let nOps := h9.getD 2 z
+  let pOps := h9.getD 3 z
+  let pChal := h9.getD 4 z
+  let pAcc := h9.getD 5 z
+  let fuelBudget := h9.getD 6 z
+
+  let salt ← readCellsSP one (← SP.const 13#64) 2
+  let claimedBus48 ← readCellsSP one (← SP.const 15#64) 3
+  let lay ← readCellsSP one (← SP.const sbpfCfgCell) 3
+  let textVaddr := lay.getD 0 z
+  let roVaddr := lay.getD 1 z
+  let gaps := lay.getD 2 z
+  let stackLen := lay.getD 3 z
+  let heapLen := lay.getD 4 z
+  let inputLen := lay.getD 5 z
+
+  -- Sizes fit their windows, a gapped stack is whole frames within half a window, and the
+  -- read-only data ends below the stack.
+  let two ← SP.const 2#64
+  let two32 ← SP.const 0x1_0000_0000#64
+  let cap32 ← SP.const 0x1_0000_0001#64
+  let cap31 ← SP.const 0x8000_0001#64
+  let cap33 ← SP.const 0x2_0000_0001#64
+  let gapsBit ← SP.bit0 gaps
+  let stackCap ← SP.mux gapsBit cap31 cap32
+  SP.trapIf (← orAllSP [
+    ← SP.isZero (← SP.ltu sbfVer four),
+    ← SP.isZero (← SP.ltu z numSlots),
+    ← SP.isZero (← SP.ltu entryPc numSlots),
+    ← SP.isZero (← SP.ltu numSlots two32),
+    ← SP.isZero (← SP.ltu nDict two32),
+    ← SP.isZero (← SP.ltu nOps two32),
+    -- The memory region reads a record as a hash record (cells `p`, `p ^ 1`), the dictionary
+    -- region as consecutive cells: the two are the same cells where the lists start on an even cell.
+    ← SP.bit0 (← SP.or pDict pOps),
+    ← SP.isZero (← SP.ltu gaps two),
+    ← SP.isZero (← SP.ltu stackLen stackCap),
+    ← SP.and gapsBit (← SP.neZero (← SP.and stackLen (← SP.const 4095#64))),
+    ← SP.isZero (← SP.ltu heapLen cap32),
+    ← SP.isZero (← SP.ltu inputLen cap32),
+    ← SP.isZero (← SP.ltu roVaddr cap33),
+    ← SP.isZero (← SP.ltu roLen cap33),
+    ← SP.isZero (← SP.ltu (← SP.add roVaddr roLen) cap33)])
+
+  -- The read-only data's cells follow the code's, and one hash chain covers both.
+  let codePairs ← SP.shr (← SP.addK numSlots 1#64) 1
+  let roPairs ← SP.shr (← SP.addK roLen 15#64) 4
+  SP.trapIf (← neqWordsSP [roBase] [← SP.add codeBase codePairs])
+  let numPairs ← SP.add codePairs roPairs
+  let pSeed ← ts12SP one (← SP.const domSbpfProg) sbfVer numSlots entryPc roLen textVaddr roVaddr gaps
+  let codeDigPtr ← SP.callRow0 one 7 z numPairs [codeBase, pSeed.getD 0 z, pSeed.getD 1 z, pSeed.getD 2 z, pSeed.getD 3 z]
+  let (cd0, cd1, cd2, cd3) ← SP.hashRead one codeDigPtr
+  let progDig := [cd0, cd1, cd2, cd3]
+
+  let rH0 ← ts12SP one (← SP.const domSbpfRegs)
+    (initRegs1_10.getD 0 z) (initRegs1_10.getD 1 z) (initRegs1_10.getD 2 z)
+    (initRegs1_10.getD 3 z) (initRegs1_10.getD 4 z) (initRegs1_10.getD 5 z) (initRegs1_10.getD 6 z)
+  let rH1 ← ts12SP one (rH0.getD 0 z) (rH0.getD 1 z) (rH0.getD 2 z) (rH0.getD 3 z)
+    (initRegs1_10.getD 7 z) (initRegs1_10.getD 8 z) (initRegs1_10.getD 9 z) z
+  let initRegsDig ← ts12SP one (rH1.getD 0 z) (rH1.getD 1 z) (rH1.getD 2 z) (rH1.getD 3 z)
+    stackLen heapLen inputLen z
+
+  let nPacked ← SP.or nDict (← SP.shl nOps 32)
+  let initRegs11 := [z] ++ (List.range 10).map (fun i => initRegs1_10.getD i z)
+  let stepOutPtr ← SP.callRow0 one 1 entryPc z
+    (initRegs11 ++ [z, z, z, sbfVer, codeBase, numSlots, tapeBase, roBase, roLen, pDict, pOps, nPacked, fuelBudget])
+  let (exitCode, cuUsed, finalOpIdx, _) ← SP.hashRead one stepOutPtr
+
+  SP.trapIf (← orAllSP [
+    ← neqWordsSP [finalOpIdx] [nOps],
+    ← SP.ltu fuelBudget cuUsed])
+
+  let hasDict ← SP.neZero nDict
+  let hasOps ← SP.neZero nOps
+  SP.trapIf (← neqWordsSP [hasDict] [hasOps])
+
+  let topPtr ← SP.callC hasDict (← SP.const 6#64) z nDict
+    ([z] ++ List.replicate 8 z ++ [one, z, z, z, z, one, z, z, z, z, pDict, pChal, pOps, nOps])
+  settleSP one z shardIdx sbfVer nDict pChal pAcc exitCode cuUsed hasDict topPtr progDig initRegsDig salt claimedBus48
 
 /-! ## 4. Complete 8-Region `SemBook` (`sbpfZkExecBook`) & Lifted `WPRG` Settlement Kernel -/
 
