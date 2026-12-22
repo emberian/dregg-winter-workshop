@@ -73,6 +73,9 @@ use dsig_slab::slab_circuit::{
 use panzk_zkvm::simd_jit::CompiledWordWitness;
 use std::time::Instant;
 
+// The deployed prover (`slot-receipt`) installs it, so the parts are priced under it.
+dsig_field::huge_pages_allocator!();
+
 mod solana_vector;
 use solana_vector::placed;
 
@@ -1043,6 +1046,44 @@ fn bank_step_witness_check_time() {
     let t = std::time::Instant::now();
     let e = circuit.check_witness(&io, &w).unwrap_err();
     println!("  bank step: {e:?} in {:?} (check and locate)", t.elapsed());
+}
+
+/// The slot's bank step alone, timed: the circuit loaded, its witness by the run order and its
+/// transparent proof, `SOLANA_BANK_REPEAT` (default 3) times in one process, each proof the same
+/// bytes, the last one received. Prints the proof's length and BLAKE3, so that a change meant to
+/// leave the proof as it was can be compared across builds.
+#[test]
+#[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
+fn bank_step_prover_time() {
+    let slot = slot();
+    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/solana_bank_step_open.{name}"));
+    let (slcl, vec, slrn) = (at("slcl").expect("the slot's bank step"), at("vec").unwrap(), at("slrn"));
+    let t = Instant::now();
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+    println!("  bank step: {} words, {} bytes, loaded in {:?}", circuit.num_words(), slcl.len(), t.elapsed());
+    let (index, values, _) = placed(&vec);
+    let repeat: usize = std::env::var("SOLANA_BANK_REPEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
+    let mut last = None;
+    for _ in 0..repeat {
+        let t = Instant::now();
+        let witness = bank_witness(&circuit, &index, &values, slrn.as_deref());
+        let t_witness = t.elapsed();
+        let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+        let t = Instant::now();
+        let proof = prove_slab_circuit_transparent(&circuit, &io, &witness, CONTEXT, target, dest, &mut XofRng::from_seed([0xB5; 32])).unwrap();
+        let t_prove = t.elapsed();
+        let bytes = proof.to_bytes();
+        println!("  bank step: witness {t_witness:?}, prove {t_prove:?}, {} bytes, blake3 {}", bytes.len(), blake3::hash(&bytes).to_hex());
+        if let Some((_, _, before)) = &last {
+            assert!(*before == bytes, "the same seed gives the same proof");
+        }
+        last = Some((io, proof, bytes));
+    }
+    let (io, proof, _) = last.expect("at least one proof");
+    let t = Instant::now();
+    verify_slab_circuit_transparent(&circuit, &io, CONTEXT, target, dest, &proof).unwrap();
+    println!("  bank step: received in {:?}", t.elapsed());
 }
 
 #[test]

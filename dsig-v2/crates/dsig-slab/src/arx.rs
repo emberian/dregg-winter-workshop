@@ -122,7 +122,7 @@
 //! [`ArxCo::word_position`].
 
 use dsig_binfield::ext::{dot, mul_add_slice};
-use dsig_binfield::poly::{WordBitMap, eq_table, transpose64};
+use dsig_binfield::poly::{BitSums, WordBitMap, eq_table, transpose64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
@@ -576,6 +576,34 @@ impl ArxProgram {
     /// The outputs of a run (Lean `Prog.eval`).
     pub fn outputs_of(&self, inputs: &[u64]) -> Vec<u64> {
         let regs = self.eval(inputs);
+        self.outputs.iter().map(|&o| regs[o]).collect()
+    }
+
+    /// [`Self::outputs_of`] of `L` instances in lockstep: `inputs[i]` holds input `i` of each.
+    pub fn outputs_of_lanes<const L: usize>(&self, inputs: &[[u64; L]]) -> Vec<[u64; L]> {
+        assert_eq!(inputs.len(), self.inputs);
+        let (w, m) = (self.width, mask(self.width));
+        let mut regs = Vec::with_capacity(self.inputs + self.ops.len());
+        regs.extend_from_slice(inputs);
+        for op in &self.ops {
+            let v = match op {
+                ArxOp::Add(i, j) => core::array::from_fn(|l| regs[*i][l].wrapping_add(regs[*j][l]) & m),
+                ArxOp::AddC(i, c) => core::array::from_fn(|l| regs[*i][l].wrapping_add(*c) & m),
+                ArxOp::Lin(c, ts) => ts.iter().fold([*c; L], |acc, &(r, s)| {
+                    let x = &regs[r];
+                    core::array::from_fn(|l| acc[l] ^ s.apply(x[l], w))
+                }),
+                ArxOp::AndX(i, j, k) => core::array::from_fn(|l| (regs[*i][l] & regs[*j][l]) ^ regs[*k][l]),
+                ArxOp::Mul(i, j) => core::array::from_fn(|l| regs[*i][l].wrapping_mul(regs[*j][l])),
+                ArxOp::MulHi(i, j) => core::array::from_fn(|l| ((regs[*i][l] as u128 * regs[*j][l] as u128) >> 64) as u64),
+                ArxOp::Copy(i) => regs[*i],
+                ArxOp::Sub(i, j) => core::array::from_fn(|l| regs[*i][l].wrapping_sub(regs[*j][l]) & m),
+                ArxOp::Ltu(i, j) => core::array::from_fn(|l| u64::from(regs[*i][l] < regs[*j][l])),
+                ArxOp::AndC(i, c) => regs[*i].map(|x| x & c),
+                ArxOp::Sar(i, k) => regs[*i].map(|x| Sh::sar(x, *k, w)),
+            };
+            regs.push(v);
+        }
         self.outputs.iter().map(|&o| regs[o]).collect()
     }
 
@@ -1379,14 +1407,14 @@ impl<'a> ArxCo<'a> {
         par::fold_range(
             n.div_ceil(64),
             1,
-            || vec![BinExt::ZERO; slot_bits],
+            || BitSums::new(slot_bits),
             |mut out, blk| {
                 let live = (n - 64 * blk).min(64);
                 let mut wts = [BinExt::ZERO; 64];
                 wts[..live].copy_from_slice(&eq_i[64 * blk..64 * blk + live]);
                 let map = WordBitMap::new(&wts);
                 let base = 64 * blk * slot_words;
-                for (q, part) in out.chunks_exact_mut(64).enumerate() {
+                for q in 0..slot_words {
                     let mut m = [0u64; 64];
                     for (t, x) in m.iter_mut().enumerate().take(live) {
                         *x = seg[base + t * slot_words + q];
@@ -1396,20 +1424,17 @@ impl<'a> ArxCo<'a> {
                     }
                     // After the transpose word `b` holds bit `b` of the 64 slots.
                     transpose64(&mut m);
-                    for (oct, out8) in part.chunks_exact_mut(8).enumerate() {
-                        let words: [u64; 8] = m[8 * oct..8 * oct + 8].try_into().unwrap();
-                        for (o, v) in out8.iter_mut().zip(map.eval8(&words)) {
-                            *o ^= v;
-                        }
-                    }
+                    out.add_at(64 * q, &map, &m);
                 }
                 out
             },
             |mut x, y| {
-                x.iter_mut().zip(&y).for_each(|(a, b)| *a ^= *b);
+                x.absorb(&y);
                 x
             },
         )
+        .take()
+        .to_vec()
     }
 
     /// Each part's sub-slots folded over its groups at its prefix of the group point `point`:

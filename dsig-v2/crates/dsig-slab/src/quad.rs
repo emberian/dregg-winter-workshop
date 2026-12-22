@@ -7,9 +7,11 @@
 //! on the device, which returns the same messages; the folded tables stay in VRAM until the last
 //! `1,024` entries.
 
-use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::ext::{fold_slice, pair_products_c02};
 use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
-use dsig_binfield::poly::{WordBitMap, fold};
+use dsig_binfield::poly::WordBitMap;
+use dsig_field::arena::{self, Buf};
+use dsig_field::{par, tile};
 
 use crate::hidden::Tx;
 #[cfg(feature = "vulkan")]
@@ -286,6 +288,7 @@ pub fn c02_rounds_on_words<E: ChallengeField>(
 ) -> (E, E) {
     assert_eq!(w.len(), words.len());
     assert!(w.len().is_power_of_two());
+    #[cfg(feature = "vulkan")]
     let vars = w.len().trailing_zeros() as usize;
     #[cfg(feature = "vulkan")]
     if let Some(start) = start
@@ -297,7 +300,7 @@ pub fn c02_rounds_on_words<E: ChallengeField>(
     }
     #[cfg(not(feature = "vulkan"))]
     let _ = start;
-    cpu_rounds(&w, &word_values(words, eq6), vars, &mut round)
+    cpu_rounds_on_words(&w, words, eq6, &mut round)
 }
 
 /// The rounds of `sum_y w(y) m(y)` on the GPU with `w` built on the device from `streams` and
@@ -359,7 +362,8 @@ pub(crate) fn prove_c02_rounds_on_wiring_block<E: ChallengeField>(
     })
 }
 
-/// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
+/// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU, for a device session that ends there.
+#[cfg(any(test, feature = "vulkan"))]
 fn word_values<E: ChallengeField>(words: &[u64], eq6: &[E; 64]) -> Vec<E> {
     let map = WordBitMap::new(eq6);
     dsig_field::par::map_range(words.len(), 1024, |i| map.eval(words[i]))
@@ -398,8 +402,7 @@ pub fn c02_rounds_on_weights<E: ChallengeField>(
     };
     #[cfg(not(feature = "vulkan"))]
     let _ = start;
-    let vars = words.len().trailing_zeros() as usize;
-    cpu_rounds(&w.dense(), &word_values(words, eq6), vars, &mut round)
+    cpu_rounds_on_words(&w.dense(), words, eq6, &mut round)
 }
 
 /// [`c02_rounds_on_weights`] sending each message on `tx` under `label`, appending the rounds as
@@ -444,16 +447,165 @@ pub fn prove_c02_rounds_on_words<E: ChallengeField>(
     .1
 }
 
+/// Pairs of entries a task of a round takes at a time: both sides' `2^11` entries stay in a
+/// core's cache between the step that makes them and the step that multiplies them.
+const BLOCK_PAIRS: usize = 1 << 10;
+
+fn add_messages<E: ChallengeField>(a: [E; 2], b: [E; 2]) -> [E; 2] {
+    [a[0] ^ b[0], a[1] ^ b[1]]
+}
+
+/// One pass over the tables that fills `w_out` and `m_out` a block at a time (`fill(at, w, m)`
+/// writes the entries from `at` on) and returns the message of the round on them, read off each
+/// block while it is in cache.
+fn fill_with_message<E: ChallengeField>(w_out: &mut [E], m_out: &mut [E], fill: impl Fn(usize, &mut [E], &mut [E]) + Sync) -> [E; 2] {
+    let n = w_out.len();
+    assert_eq!(n, m_out.len());
+    let (w_out, m_out) = (tile::Out::new(w_out), tile::Out::new(m_out));
+    par::fold_range(
+        n.div_ceil(2 * BLOCK_PAIRS),
+        2,
+        || [E::ZERO; 2],
+        |acc, b| {
+            let at = 2 * BLOCK_PAIRS * b;
+            let len = (2 * BLOCK_PAIRS).min(n - at);
+            // SAFETY: block `b` alone holds the entries `at .. at + len` of both tables.
+            let (w, m) = unsafe { (w_out.range(at, len), m_out.range(at, len)) };
+            fill(at, w, m);
+            if n == 1 { acc } else { add_messages(acc, pair_products_c02(w, m)) }
+        },
+        add_messages,
+    )
+}
+
+/// The rounds on the CPU, each fold and the message after it in one pass. `msg` is the first
+/// round's message and `first(r, w, m)` folds the caller's tables of `2^rounds` entries at the
+/// first challenge, returning the second's.
+fn folding_rounds<E: ChallengeField>(
+    rounds: usize,
+    msg: [E; 2],
+    first: impl FnOnce(E, &mut [E], &mut [E]) -> [E; 2],
+    round: &mut impl FnMut([E; 2]) -> E,
+) -> (E, E) {
+    let half = 1usize << (rounds - 1);
+    // SAFETY (both): every fold writes all the entries that the next one reads.
+    let make = |n: usize| -> [Buf<E>; 2] { unsafe { [arena::uninit(n), arena::uninit(n)] } };
+    let mut cur = make(half);
+    let [w, m] = &mut cur;
+    let mut msg = first(round(msg), w, m);
+    let mut next = make(half.div_ceil(2));
+    let mut len = half;
+    while len > 1 {
+        let r = round(msg);
+        dsig_field::traffic::pass::<E>(len, 2, 1);
+        let ([w, m], [wn, mn]) = (&cur, &mut next);
+        msg = fill_with_message(&mut wn[..len / 2], &mut mn[..len / 2], |at, wo, mo| {
+            fold_slice(&w[2 * at..2 * (at + wo.len())], r, wo);
+            fold_slice(&m[2 * at..2 * (at + mo.len())], r, mo);
+        });
+        core::mem::swap(&mut cur, &mut next);
+        len /= 2;
+    }
+    (cur[0][0], cur[1][0])
+}
+
 fn cpu_rounds<E: ChallengeField>(w: &[E], m: &[E], rounds: usize, round: &mut impl FnMut([E; 2]) -> E) -> (E, E) {
     if rounds == 0 {
         return (w[0], m[0]);
     }
-    let r = round(message(w, m));
-    let (mut w, mut m) = (fold(w, r), fold(m, r));
-    for _ in 1..rounds {
-        let r = round(message(&w, &m));
-        w = fold(&w, r);
-        m = fold(&m, r);
+    let first = |r: E, w_out: &mut [E], m_out: &mut [E]| {
+        dsig_field::traffic::pass::<E>(w.len(), 2, 1);
+        fill_with_message(w_out, m_out, |at, wo, mo| {
+            fold_slice(&w[2 * at..2 * (at + wo.len())], r, wo);
+            fold_slice(&m[2 * at..2 * (at + mo.len())], r, mo);
+        })
+    };
+    folding_rounds(rounds, message(w, m), first, round)
+}
+
+/// `out[i] = map(words[i])`.
+fn eval_words<E: ChallengeField>(map: &WordBitMap<E>, words: &[u64], out: &mut [E]) {
+    let (ws, wt) = words.as_chunks::<8>();
+    let (os, ot) = out.as_chunks_mut::<8>();
+    for (o, w) in os.iter_mut().zip(ws) {
+        *o = map.eval8(w);
     }
-    (w[0], m[0])
+    for (o, &w) in ot.iter_mut().zip(wt) {
+        *o = map.eval(w);
+    }
+}
+
+/// [`cpu_rounds`] with `m` the words at `eq6`: the first two passes read the words and `m` is
+/// first written folded once, `m'[j] = (1 + r) m[2j] + r m[2j + 1]`, each half one map of the word.
+fn cpu_rounds_on_words<E: ChallengeField>(w: &[E], words: &[u64], eq6: &[E; 64], round: &mut impl FnMut([E; 2]) -> E) -> (E, E) {
+    let n = words.len();
+    let map = WordBitMap::new(eq6);
+    if n == 1 {
+        return (w[0], map.eval(words[0]));
+    }
+    dsig_field::traffic::stream(n * (core::mem::size_of::<E>() + 8), 0);
+    let (msg, _) = par::fold_range(
+        n.div_ceil(2 * BLOCK_PAIRS),
+        2,
+        || ([E::ZERO; 2], vec![E::ZERO; (2 * BLOCK_PAIRS).min(n)]),
+        |(acc, mut m), b| {
+            let at = 2 * BLOCK_PAIRS * b;
+            let len = m.len().min(n - at);
+            eval_words(&map, &words[at..at + len], &mut m[..len]);
+            (add_messages(acc, pair_products_c02(&w[at..at + len], &m[..len])), m)
+        },
+        |(a, m), (b, _)| (add_messages(a, b), m),
+    );
+    let first = |r: E, w_out: &mut [E], m_out: &mut [E]| {
+        let scaled = |s: E| WordBitMap::new(&eq6.map(|x| s * x));
+        let (even, odd) = (scaled(E::ONE ^ r), scaled(r));
+        dsig_field::traffic::stream(n * (core::mem::size_of::<E>() + 8), n * core::mem::size_of::<E>());
+        fill_with_message(w_out, m_out, |at, wo, mo| {
+            fold_slice(&w[2 * at..2 * (at + wo.len())], r, wo);
+            for (o, pairs) in mo.chunks_mut(8).zip(words[2 * at..].chunks(16)) {
+                let side = |s: usize| -> [u64; 8] { core::array::from_fn(|k| pairs.get(2 * k + s).copied().unwrap_or(0)) };
+                let (a, b) = (even.eval8(&side(0)), odd.eval8(&side(1)));
+                o.iter_mut().zip(a.iter().zip(&b)).for_each(|(o, (&a, &b))| *o = a ^ b);
+            }
+        })
+    };
+    folding_rounds(n.trailing_zeros() as usize, msg, first, round)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_binfield::poly::fold;
+    use dsig_field::rng::SplitMix64;
+
+    /// Both CPU round loops against the definition (message, then fold, each table on its own),
+    /// for tables of one entry up to several blocks.
+    #[test]
+    fn the_fused_rounds_are_the_plain_rounds() {
+        let mut rng = SplitMix64::new(0xC02);
+        let mut ext = |zero: bool| if zero { BinExt::ZERO } else { BinExt([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64()))) };
+        for vars in [0usize, 1, 2, 3, 4, 5, 11, 12, 14] {
+            let n = 1usize << vars;
+            let w: Vec<BinExt> = (0..n).map(|i| ext(i % 5 == 2)).collect();
+            let words: Vec<u64> = (0..n).map(|i| if i % 3 == 1 { 0 } else { ext(false).0[0].0 }).collect();
+            let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(false));
+            let rs: Vec<BinExt> = (0..vars).map(|_| ext(false)).collect();
+            let m = word_values(&words, &eq6);
+            let (mut wt, mut mt, mut want) = (w.clone(), m.clone(), Vec::new());
+            for &r in &rs {
+                want.push(pair_products_c02(&wt, &mt));
+                (wt, mt) = (fold(&wt, r), fold(&mt, r));
+            }
+            let run = |f: &dyn Fn(&mut dyn FnMut([BinExt; 2]) -> BinExt) -> (BinExt, BinExt)| {
+                let mut sent = Vec::new();
+                let end = f(&mut |msg| {
+                    sent.push(msg);
+                    rs[sent.len() - 1]
+                });
+                assert_eq!((sent, end), (want.clone(), (wt[0], mt[0])), "2^{vars} entries");
+            };
+            run(&|mut round| cpu_rounds(&w, &m, vars, &mut round));
+            run(&|mut round| cpu_rounds_on_words(&w, &words, &eq6, &mut round));
+        }
+    }
 }

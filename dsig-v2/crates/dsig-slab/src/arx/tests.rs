@@ -218,6 +218,9 @@ fn honest_slots_carry_the_run() {
             let slot = p.slot(&inp);
             assert_eq!(p.lin_registers(&slot), p.eval(&inp));
             assert_eq!(&slot[p.inputs + p.advice..], p.outputs_of(&inp).as_slice());
+            // The same instance beside others in lockstep.
+            let lanes: Vec<[u64; 3]> = inp.iter().map(|&x| [!x & super::mask(p.width), x, 0]).collect();
+            assert!(p.outputs_of_lanes(&lanes).iter().map(|v| v[1]).eq(p.outputs_of(&inp)));
             let mut ops = vec![[0u64; 3]; p.constraints()];
             p.operands(&slot, &mut ops);
             assert!(ops.iter().all(|[a, b, c]| a & b == *c));
