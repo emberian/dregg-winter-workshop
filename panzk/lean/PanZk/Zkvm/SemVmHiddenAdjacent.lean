@@ -1606,12 +1606,12 @@ def LinkHolds (V : Nat → R) (nv : Nat) (G : Geo) (t : SemSrc × List (Nat → 
   (h.chain = true → h.record.headD 0 = wEn ∧
     ∀ v, v < 2 ^ G.m → V (Geo.idx nv G v (64 * wEn)) = bitVal ((laneWord t v wEn).getLsbD 0))
 
-/-- **The committed table holds a trace's static links.** For each region with a link of
-`adjacent_co`, some group of the adjacent link is on its segment, with its lane variables, the
+/-- **The committed table holds a trace's static links.** For each region with a lane and a link
+of `adjacent_co`, some group of the adjacent link is on its segment, with its lane variables, the
 port variables and the width of `γ` of `SemVmLinks.regionCheck`, and one host per link of
 `regionLinks`, in order, that the table holds (`LinkHolds`). -/
 def AdjHolds (L : AdjLink) (V : Nat → R) (b : SemBook) (T : Trace) : Prop :=
-  ∀ t ∈ T.tabs, regionLinks b T t ≠ [] →
+  ∀ t ∈ T.tabs, t.2 ≠ [] → regionLinks b T t ≠ [] →
     ∃ gi, ∃ hgi : gi < L.groups.length,
       L.groups[gi].g.m = lg t.2.length ∧ L.groups[gi].pv = regionPv b T t ∧ L.C = adjC b T ∧
       Both (LinkHolds V L.nv L.groups[gi].g t) L.groups[gi].hosts (regionLinks b T t)
@@ -1755,7 +1755,7 @@ theorem region_checked (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : no
     (l : Link × Bool) (hl : l ∈ regionLinks b T t) (hwf : l.1.WF) (hbad : ¬ l.1.Ok) :
     ∃ i, SoundRun S Q cs X i := by
   have hne : regionLinks b T t ≠ [] := fun h => by rw [h] at hl; exact absurd hl List.not_mem_nil
-  obtain ⟨gi, hgi, hm, hpv, hC, hboth⟩ := hold t ht hne
+  obtain ⟨gi, hgi, hm, hpv, hC, hboth⟩ := hold t ht hne2 hne
   have hsmall := region_rejects (R := R) S hS b T t ht l hl hwf hbad
   unfold regionCheck at hsmall
   rw [← hm, ← hpv, ← hC] at hsmall
