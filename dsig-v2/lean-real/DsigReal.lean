@@ -11,3 +11,4 @@ import DsigReal.EcdsaSidecar
 import DsigReal.EdGroup
 import DsigReal.Secp256k1Recover
 import DsigReal.EvmSigners
+import DsigReal.Qwen24lLedger
