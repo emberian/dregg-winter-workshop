@@ -1360,6 +1360,119 @@ theorem shares_bound (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node
 
 end Shares
 
+/-! ## 10. The parts' claim batches -/
+
+section Parts
+
+variable {R : Type} [LawfulField R] [DecidableEq R] {Q : List R → R → Bool} {msg : Nat → List R → R} {S : List R}
+variable (L : PLay) (W : Nat → Nat)
+
+/-- The coins of the parts' batches from the `j`-th last on. -/
+def partsN : Nat → Nat
+  | 0 => 0
+  | j + 1 => 1 + ((L.part (L.parts.length - (j + 1))).free + partsN j)
+
+/-- A bound on any one part's batch. -/
+def partsX : Nat := ((List.range L.parts.length).map fun k => (L.nc - 1) + (L.part k).free * 2).sum
+
+omit [DecidableEq R] in
+theorem partClaims_vals (τb : List R) (n0 k : Nat) (env : List R) (hk : k < L.parts.length)
+    (h : n0 + nt L ≤ env.length) :
+    ClaimVals env (partClaims L τb n0 k) ((List.range L.nc).map fun c => env.getD (n0 + (k * L.nc + c)) zero) := by
+  have hkn : (k + 1) * L.nc ≤ nt L := Nat.mul_le_mul_right _ hk
+  rw [Nat.succ_mul] at hkn
+  exact ClaimVals.map _ _ _ fun c hc => Val.at (by rw [List.mem_range] at hc; unfold nt at *; omega)
+
+/-- The parts' batches pass their continuation's bound on. -/
+theorem partsProg_any (h2 : Char2 R) (node : Nat → R) (τb r : List R) (n0 : Nat) (env0 : List R)
+    {cont : Nat → VProg R (List R)} {N Y : Nat}
+    (hk : ∀ i' dr' ext, Bound Q msg S (cont (env0 ++ ext).length) i' dr' (env0 ++ ext) N Y) :
+    ∀ (j i : Nat) (dr ext : List R), n0 + nt L ≤ env0.length → j ≤ L.parts.length →
+      Bound Q msg S (partsProg L node τb r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) Y
+  | 0, i, dr, ext, _, _ => by simpa [partsProg, partsN] using hk i dr ext
+  | j + 1, i, dr, ext, hn, hj => by
+    have hb := Bound.segBatch_any (Q := Q) (msg := msg) (S := S) (i := i) (dr := dr) h2 node
+      (partClaims_vals L τb n0 (L.parts.length - (j + 1)) (env0 ++ ext) (by omega) (by simp; omega))
+      (N := partsN L j + N) (Y := Y)
+      (k := fun nw' => partsProg L node τb r n0 cont j nw') (free := (L.part (L.parts.length - (j + 1))).free)
+      (pt := tgtPt L.nv (L.part (L.parts.length - (j + 1))).ap (r.take (L.part (L.parts.length - (j + 1))).wk))
+      (fun i' dr' ext' => by
+        have := partsProg_any h2 node τb r n0 env0 hk j i' dr' (ext ++ ext') hn (by omega)
+        simpa [List.append_assoc] using this)
+    show Bound Q msg S (segBatch node _ (env0 ++ ext).length _ _ _) i dr (env0 ++ ext) (1 + (_ + partsN L j) + N) Y
+    rw [show 1 + ((L.part (L.parts.length - (j + 1))).free + partsN L j) + N
+      = 1 + ((L.part (L.parts.length - (j + 1))).free + (partsN L j + N)) by omega]
+    exact hb
+
+/-- What `TargetPart::fits` and the placement require of the parts. -/
+structure PLay.PartsValid (L : PLay) : Prop where
+  sv6 : ∀ k, k < L.parts.length → 6 ≤ (L.part k).sv
+  fits : ∀ k, k < L.parts.length → (L.part k).sv + (L.part k).wk ≤ (L.part k).tv
+  wkw : ∀ k, k < L.parts.length → (L.part k).wk ≤ L.w
+
+omit [DecidableEq R] in
+theorem tgtZ_length (k : Nat) (hpv : L.PartsValid) (hk : k < L.parts.length) (τb : List R) (hτ : τb.length = 6) (c : Nat) :
+    (tgtZ (L.part k).wk (L.part k).ap τb c).length = (L.part k).free := by
+  have := hpv.sv6 k hk; have := hpv.fits k hk
+  simp [tgtZ, hτ, bitsPt, TPart.ap, TPart.free]; omega
+
+theorem le_sum_range (f : Nat → Nat) : ∀ n k, k < n → f k ≤ ((List.range n).map f).sum
+  | n + 1, k, hk => by
+    rw [List.range_succ, List.map_append, List.sum_append]
+    by_cases h : k = n
+    · subst h; simp
+    · have := le_sum_range f n k (by omega); omega
+
+theorem le_partsX (k : Nat) (hk : k < L.parts.length) : (L.nc - 1) + (L.part k).free * 2 ≤ partsX L :=
+  le_sum_range (fun k => (L.nc - 1) + (L.part k).free * 2) _ k hk
+
+/-- **A part's batch with a false column value** bounds the parts' batches, whatever follows. -/
+theorem partsProg_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one)
+    (hnd : NodesDistinct node 3) (hQ : ∀ x e, Q x e = true → mle (One.bits W) x = e) (τb r : List R)
+    (hτ : τb.length = 6) (hr : r.length = L.w) (hpv : L.PartsValid) (n0 : Nat) (env0 : List R)
+    {cont : Nat → VProg R (List R)} {N : Nat} :
+    ∀ (j i : Nat) (dr ext : List R), n0 + nt L ≤ env0.length → j ≤ L.parts.length → ∀ q, L.parts.length - j ≤ q →
+      q < L.parts.length → (∃ c, c < L.nc ∧ env0.getD (n0 + (q * L.nc + c)) zero
+        ≠ mle (tgtTab L.nv (L.part q).wk (L.part q).ap (r.take (L.part q).wk) (One.bits W)) (tgtZ (L.part q).wk (L.part q).ap τb c)) →
+      Bound Q msg S (partsProg L node τb r n0 cont j (env0 ++ ext).length) i dr (env0 ++ ext) (partsN L j + N) (partsX L)
+  | 0, i, dr, ext, _, _, q, hq, hqp, _ => by omega
+  | j + 1, i, dr, ext, hn, hj, q, hq, hqp, ⟨c, hc, hne⟩ => by
+    let k := L.parts.length - (j + 1)
+    have hk : k < L.parts.length := by omega
+    show Bound Q msg S (segBatch node _ (env0 ++ ext).length _ _ _) i dr (env0 ++ ext) (1 + ((L.part k).free + partsN L j) + N) _
+    rw [show 1 + ((L.part k).free + partsN L j) + N = 1 + ((L.part k).free + (partsN L j + N)) by omega]
+    have hvals := partClaims_vals L τb n0 k (env0 ++ ext) hk (by simp; omega)
+    by_cases hqk : q = k
+    · subst hqk
+      have hlt : n0 + (k * L.nc + c) < env0.length := by
+        have : (k + 1) * L.nc ≤ L.parts.length * L.nc := Nat.mul_le_mul_right _ hk
+        rw [Nat.succ_mul] at this; unfold nt at hn; omega
+      have hsv := hpv.sv6 _ hk
+      have hfit := hpv.fits _ hk
+      have hwk := hpv.wkw _ hk
+      refine Bound.mono (Bound.segBatch (Q := Q) (msg := msg) h2 hS node h0 h1 hnd
+        (tgtTab L.nv (L.part k).wk (L.part k).ap (r.take (L.part k).wk) (One.bits W))
+        (fun x hx e he => by
+          rw [← tgtPt_mle L.nv (L.part k).wk (L.part k).ap (One.bits W) (by rw [List.length_take, hr]; omega)
+            (by rw [hx]; show (L.part k).sv ≤ (L.part k).tv - (L.part k).wk; omega) (by rw [hx]; rfl)]
+          exact hQ _ e he) hvals (by
+          unfold partClaims
+          rw [List.map_map]
+          refine HiddenAligned.vals_ne hc ?_
+          show (env0 ++ ext).getD (n0 + (k * L.nc + c)) zero ≠ sumTo (fun x => CommRingOps.mul
+            (eqTab (tgtZ (L.part k).wk (L.part k).ap τb c) x) (tgtTab L.nv (L.part k).wk (L.part k).ap
+              (r.take (L.part k).wk) (One.bits W) x)) (2 ^ (L.part k).free)
+          rw [← tgtZ_length L k hpv hk τb hτ c, sum_eq_mul_eq_mle, getD_append_lt' hlt]
+          exact hne) (partsN L j + N)) ?_
+      simpa [partClaims] using le_partsX L k hk
+    · refine Bound.segBatch_any h2 node hvals fun i' dr' ext' => ?_
+      have := partsProg_bad (cont := cont) (N := N) h2 hS node h0 h1 hnd hQ τb r hτ hr hpv n0 env0
+        j i' dr' (ext ++ ext') hn (by omega) q
+        (by omega) hqp ⟨c, hc, hne⟩
+      simpa [List.append_assoc] using this
+
+end Parts
+
 #assert_std_axioms count_perm tuples_nodup zip3_unzip3 unzip3_zip3 count_toTab gather_truth chunk_point host_truths
   ptr_point ptr_truths prodChain_bound ohChain_bound sharedN_full shared_bad
   row_final_true hosts_bound lam_bound shares_bound
