@@ -161,7 +161,19 @@ theorem twist_shared_valid_field (I : SInst F.E) (hlw : I.lw = lwF F) (node : Na
   twist_shared_valid I F.char2 F.elems F.nodup_elems node h0 h1 hnd hd hw hn hrv hb P (by rw [hlw]; rfl) m0 hinit
     hRv hinc (fun b hb' => lanes_indep F b (by rw [← hlw]; exact hb')) t0 hcount
 
-#assert_std_axioms laneVal_lwG lanesG_indep emb_eq_zero lanes_indep twist_shared_valid_field
+open V in
+/-- `twist_shared_reads` at a challenge field with the Rust lane weights. -/
+theorem twist_shared_reads_field (I : SInst F.E) (hlw : I.lw = lwF F) (node : Nat → F.E) (h0 : node 0 = zero)
+    (h1 : node 1 = one) (hnd : NodesDistinct node (I.redDeg + 1)) (hd : 0 < I.d) (hw : ∀ i, i < I.d → 0 < I.wd i)
+    (hn : I.n ≤ 2 ^ I.wd 0) (hrv : I.rowUsed ≤ 2 ^ I.rv) (hb : I.Bits) (P : SProver F.E) (m0 : Nat → BitVec 64)
+    (hinit : ∀ k, I.init k = phi I.lw (m0 k)) (hRv : I.RvBits) (hinc : I.IncBits)
+    (hcount : sharedErrorNumerator I.κ I.τ I.ν I.d I.rv I.L * F.elems.length ^ I.a7
+      < ((tuples F.elems I.a7).filter (fun t => decide (Accepts I P node t ∧ ClaimsHold I P t))).length * F.elems.length) :
+    MemTwist.Reads m0 [] I.ops ∧ ∀ o ∈ I.ops, o.key < 2 ^ I.κ :=
+  twist_shared_reads I F.char2 F.elems F.nodup_elems node h0 h1 hnd hd hw hn hrv hb P (by rw [hlw]; rfl) m0 hinit
+    hRv hinc (fun b hb' => lanes_indep F b (by rw [← hlw]; exact hb')) hcount
+
+#assert_std_axioms laneVal_lwG lanesG_indep emb_eq_zero lanes_indep twist_shared_valid_field twist_shared_reads_field
 
 end Shared
 

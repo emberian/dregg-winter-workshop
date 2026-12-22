@@ -29,7 +29,7 @@ of records (address, width, value), newest last (`St.log`, `Rec`); a store drops
 covers. A load whose bytes all lie in
 the newest record that shares a byte with it reads that record's value, shifted and extended; a
 load that shares no byte with any record reads the program's read-only bytes (`Cfg.rom`, the
-ELF's text and data) or an input word (`Src.mem`, eight bytes of the entry memory). A `write`
+ELF's text and data) or the input word that holds its bytes (`Src.mem`, eight bytes of the entry memory). A `write`
 call appends the bytes it names, read the same way, to the region's output (`St.out`); a marker
 call does nothing.
 
@@ -364,6 +364,12 @@ structure Cfg where
 /-- The eight read-only bytes from `a` (zero where there are none). -/
 def Cfg.romWord (cfg : Cfg) (a : Word) : Word := Mem.read64 (fun x => (cfg.rom x).getD 0) a
 
+/-- An input word holding the `n` bytes from `a`: its address. -/
+def Cfg.inputAt (cfg : Cfg) (a : Word) (n : Nat) : Option Word :=
+  cfg.srcs.findSome? fun
+    | .mem m => if (a - m).toNat + n ≤ 8 then some m else none
+    | .reg _ => none
+
 /-! ## The memory port
 
 Loads and stores the lifter cannot forward are **accesses of one memory argument**, the port. Its
@@ -427,28 +433,34 @@ def St.set (σ : St) (rd : Reg) (y : Sym) : St :=
 written into the port (`St.flushed`) one no store reaches (`Cfg.ro`). -/
 def St.romOk (cfg : Cfg) (σ : St) (x : Word) : Bool := (cfg.rom x).isSome && (!σ.flushed || cfg.ro x)
 
+/-- Byte `d` of `y`'s value (masked) at byte `i` of a word, added to `acc`, which is zero there. -/
+def B.mergeByte (b : B) (acc y : Sym) (d i : Nat) : Option (B × Sym) :=
+  (b.shr (8 * d) y).bind fun p1 => (p1.1.and p1.2 (.const 0xff)).bind fun p2 =>
+    (p2.1.shl (8 * i) p2.2).bind fun p3 => p3.1.xor acc p3.2
+
 /-- The bytes `i, i+1, …` of the `k` bytes at `a + i` put into `acc` at their places, byte by byte:
-each from the newest record that covers it (shifted down to the byte, masked, shifted up), or a
-read-only constant. -/
+each from the newest record that covers it (shifted down to the byte, masked, shifted up), else a
+read-only constant, else from an input word that holds it. -/
 def St.mergeBytes (cfg : Cfg) (a : Word) : Nat → Nat → St → Sym → Option (St × Sym)
   | 0, _, σ, acc => some (σ, acc)
   | k + 1, i, σ, acc =>
     let x := a + BitVec.ofNat 64 i
     match σ.log.reverse.find? (·.covers x) with
     | some r =>
-      (σ.b.shr (8 * (x - r.a).toNat) r.y).bind fun p1 => (p1.1.and p1.2 (.const 0xff)).bind fun p2 =>
-        (p2.1.shl (8 * i) p2.2).bind fun p3 => (p3.1.xor acc p3.2).bind fun p4 =>
-          St.mergeBytes cfg a k (i + 1) { σ with b := p4.1 } p4.2
+      (σ.b.mergeByte acc r.y (x - r.a).toNat i).bind fun p => St.mergeBytes cfg a k (i + 1) { σ with b := p.1 } p.2
     | none =>
       if σ.romOk cfg x then
         (σ.b.xor acc (.const (((cfg.rom x).getD 0).setWidth 64 <<< (8 * i)))).bind fun p =>
           St.mergeBytes cfg a k (i + 1) { σ with b := p.1, roms := σ.roms.push x } p.2
-      else none
+      else if σ.flushed then none
+      else (cfg.inputAt x 1).bind fun m =>
+        (σ.b.mergeByte acc (.reg (cfg.srcs.idxOf (.mem m)) ones) (x - m).toNat i).bind fun p =>
+          St.mergeBytes cfg a k (i + 1) { σ with b := p.1 } p.2
 
 /-- The `n` bytes at `a` as a word holding them from byte `d` on: the newest record sharing a
 byte with them if it holds them all, else (no record shares one) the read-only bytes, else an
-input word, else (records share some of them) the bytes put together one by one from records and
-read-only bytes (`St.mergeBytes`). The read-only addresses are noted. After the stores were written
+input word that holds them (`Cfg.inputAt`), else (records share some of them) the bytes put together
+one by one from records, read-only bytes and input words (`St.mergeBytes`). The read-only addresses are noted. After the stores were written
 into the port (`St.flushed`) only the log and the bytes no store reaches are forwarded. -/
 def St.bytesAt (cfg : Cfg) (σ : St) (a : Word) (n : Nat) : Option (St × Sym × Nat) :=
   match σ.log.reverse.find? (·.overlaps a n) with
@@ -458,8 +470,8 @@ def St.bytesAt (cfg : Cfg) (σ : St) (a : Word) (n : Nat) : Option (St × Sym ×
     if (List.range n).all fun i => σ.romOk cfg (a + BitVec.ofNat 64 i) then
       some ({ σ with roms := σ.roms ++ ((List.range n).map fun i => a + BitVec.ofNat 64 i).toArray },
         .const (cfg.romWord a), 0)
-    else if !σ.flushed && Src.mem a ∈ cfg.srcs then some (σ, .reg (cfg.srcs.idxOf (.mem a)) ones, 0)
-    else none
+    else if σ.flushed then none
+    else (cfg.inputAt a n).map fun m => (σ, .reg (cfg.srcs.idxOf (.mem m)) ones, (a - m).toNat)
 
 /-- The `n` bytes at `a` as they were at the region's entry, from byte `0` of a word: read-only
 bytes, or an input word. -/

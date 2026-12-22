@@ -876,6 +876,48 @@ theorem St.Grow.agrees0 {σ σ' : St} {s : State} (ha : Agrees s0 P0 inp σ s) (
 
 /-! ## Bytes from the stores -/
 
+/-- The input word `Cfg.inputAt` names is an input and holds the bytes. -/
+theorem inputAt_spec {a m : Word} {n : Nat} (h : cfg.inputAt a n = some m) :
+    Src.mem m ∈ cfg.srcs ∧ (a - m).toNat + n ≤ 8 := by
+  obtain ⟨x, hx, he⟩ := List.exists_of_findSome?_eq_some h
+  cases x with
+  | reg _ => cases he
+  | mem m' =>
+    simp only at he
+    split at he
+    · simp only [Option.some.injEq] at he; subst he; exact ⟨hx, by assumption⟩
+    · cases he
+
+theorem mergeByte_res {b : B} {acc y : Sym} {d i : Nat} {p : B × Sym} (hl : inp.length = b.nin)
+    (h : b.mergeByte acc y d i = some p) (ha : acc.Ok (b.vals inp)) (hy : y.Ok (b.vals inp)) :
+    Res (s0 := s0) inp b p (acc.val s0 (b.vals inp) ^^^ (((y.val s0 (b.vals inp) >>> (8 * d)) &&& 0xff) <<< (8 * i))) := by
+  obtain ⟨p1, h1, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨p2, h2, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨p3, h3, h4⟩ := Option.bind_eq_some_iff.1 h
+  have r1 := shr_res (s0 := s0) hl h1 hy
+  have r2 := and_res (s0 := s0) (r1.nin hl) h2 r1.2.1 trivial
+  have r3 := shl_res (s0 := s0) (r2.nin (r1.nin hl)) h3 r2.2.1
+  have r123 := Res.seq r1 (Res.seq r2 r3)
+  have ea := Sym.ok_ext (s0 := s0) r123.1 ha
+  have r4 := xor_res (s0 := s0) (r123.nin hl) h4 ea.1 r123.2.1
+  have rr := Res.seq r123 r4
+  refine ⟨rr.1, rr.2.1, ?_⟩
+  rw [r4.2.2, ea.2, r3.2.2, r2.2.2, r1.2.2]; rfl
+
+/-- One more byte in place: when `u` holds the first `i` bytes from `a` of `m` and byte `d` of `y` is
+the next, `u` with that byte added holds `i + 1`. -/
+theorem mergeByte_byte {m : Mem} {a u v y : Word} {d i : Nat} (hi : i < 8)
+    (hb : ∀ j < 8, byteOf u j = if j < i then m (a + BitVec.ofNat 64 j) else 0)
+    (hv : v = u ^^^ (((y >>> (8 * d)) &&& 0xff) <<< (8 * i))) (hd : m (a + BitVec.ofNat 64 i) = byteOf y d) :
+    ∀ j < 8, byteOf v j = if j < i + 1 then m (a + BitVec.ofNat 64 j) else 0 := by
+  intro j hj
+  rw [hv, byteOf_xor, hb j hj, byteOf_piece _ _ _ _ hi hj]
+  by_cases hji : j = i
+  · subst hji; simp [hd]
+  · by_cases hlt : j < i
+    · simp [hji, hlt, show j < i + 1 by omega]
+    · simp [hji, hlt, show ¬ j < i + 1 by omega]
+
 /-- **Bytes put together one by one** (`St.mergeBytes`): after it, byte `j` of the word for
 `j < i + k` is the byte at `a + j` of the memory the lifter state describes, and the rest are zero,
 when that held for `j < i` before. Each byte comes from the newest store covering it
@@ -895,35 +937,13 @@ theorem mergeBytes_ok (hinp : Entry cfg s0 P0 inp) (a : Word) : ∀ (k i : Nat) 
     have hi8 : i < 8 := by omega
     split at hm
     · rename_i r hr
-      obtain ⟨p1, h1, hm⟩ := Option.bind_eq_some_iff.1 hm
-      obtain ⟨p2, h2, hm⟩ := Option.bind_eq_some_iff.1 hm
-      obtain ⟨p3, h3, hm⟩ := Option.bind_eq_some_iff.1 hm
-      obtain ⟨p4, h4, hm⟩ := Option.bind_eq_some_iff.1 hm
+      obtain ⟨p, h1, hm⟩ := Option.bind_eq_some_iff.1 hm
       have hrl : r ∈ σ.log := List.mem_reverse.1 (List.mem_of_find?_eq_some hr)
-      have r1 := shr_res (s0 := s0) h.nin h1 (h.log r hrl)
-      have r2 := and_res (s0 := s0) (r1.nin h.nin) h2 r1.2.1 trivial
-      have r3 := shl_res (s0 := s0) (r2.nin (r1.nin h.nin)) h3 r2.2.1
-      have r123 := Res.seq r1 (Res.seq r2 r3)
-      have ea := Sym.ok_ext (s0 := s0) r123.1 hacc
-      have r4 := xor_res (s0 := s0) (r123.nin h.nin) h4 ea.1 r123.2.1
-      have rr := Res.seq r123 r4
-      have v4 : p4.2.val s0 (p4.1.vals inp) = acc.val s0 (σ.b.vals inp) ^^^
-          (((r.y.val s0 (σ.b.vals inp) >>> (8 * ((a + BitVec.ofNat 64 i) - r.a).toNat)) &&& 0xff) <<< (8 * i)) := by
-        rw [r4.2.2, ea.2, r3.2.2, r2.2.2, r1.2.2]; rfl
+      have rr := mergeByte_res (s0 := s0) h.nin h1 hacc (h.log r hrl)
       have hok := h.ext rr.1
       obtain ⟨m1, m2, m3, m4, m5⟩ := mergeBytes_ok hinp a k (i + 1) hok rr.2.1 (by omega) hm
       refine ⟨m1, (St.Grow.withB rr.1).trans m2, m3, m4, fun s ha hrom hp hb j hj => ?_⟩
-      have hb' : ∀ j < 8, byteOf (p4.2.val s0 (p4.1.vals inp)) j =
-          if j < i + 1 then s.mem (a + BitVec.ofNat 64 j) else 0 := by
-        intro j hj
-        rw [v4, byteOf_xor, hb j hj, byteOf_piece _ _ _ _ hi8 hj]
-        by_cases hji : j = i
-        · subst hji
-          rw [agrees_byte ha, hr]
-          simp [byteOf_zero]
-        · by_cases hlt : j < i
-          · simp [hji, hlt, show j < i + 1 by omega]
-          · simp [hji, hlt, show ¬ j < i + 1 by omega]
+      have hb' := mergeByte_byte hi8 hb rr.2.2 (by rw [agrees_byte ha, hr])
       have := m5 s (ha.ext h rr.1) hrom (PortOk.ext (σ := σ) h rr.1 hp) hb' j hj
       rw [this, show i + 1 + k = i + (k + 1) by omega]
     · rename_i hr
@@ -955,7 +975,22 @@ theorem mergeBytes_ok (hinp : Entry cfg s0 P0 inp) (a : Word) : ∀ (k i : Nat) 
             · simp [hji, hlt, show ¬ j < i + 1 by omega]
         have := m5 s (agrees_roms (ha.ext h r1.1)) hrom (PortOk.ext (σ := σ) h r1.1 hp) hb' j hj
         rw [this, show i + 1 + k = i + (k + 1) by omega]
-      · simp at hm
+      · split at hm
+        · cases hm
+        · rename_i hfl
+          obtain ⟨m, hmem, hm⟩ := Option.bind_eq_some_iff.1 hm
+          obtain ⟨p, h1, hm⟩ := Option.bind_eq_some_iff.1 hm
+          obtain ⟨hsrc, hcov⟩ := inputAt_spec hmem
+          obtain ⟨o1, o2⟩ := input_val hinp h.nin hsrc
+          have rr := mergeByte_res (s0 := s0) h.nin h1 hacc o1
+          have hok := h.ext rr.1
+          obtain ⟨m1, m2, m3, m4, m5⟩ := mergeBytes_ok hinp a k (i + 1) hok rr.2.1 (by omega) hm
+          refine ⟨m1, (St.Grow.withB rr.1).trans m2, m3, m4, fun s ha hrom hp hb j hj => ?_⟩
+          have hb0 : baseMem s0 P0 inp σ = s0.mem := by unfold baseMem; rw [Bool.eq_false_iff.2 hfl]; rfl
+          have hb' := mergeByte_byte hi8 hb rr.2.2 (by
+            rw [agrees_byte ha, hr, o2, srcVal, byte_read64 _ _ _ (by omega), hb0, add_sub_toNat])
+          have := m5 s (ha.ext h rr.1) hrom (PortOk.ext (σ := σ) h rr.1 hp) hb' j hj
+          rw [this, show i + 1 + k = i + (k + 1) by omega]
 
 /-- What `St.bytesAt` reads: the `n` bytes at `a` are bytes `d, d+1, …` of `y`'s value. -/
 theorem bytesAt_ok (hinp : Entry cfg s0 P0 inp) {σ σ1 : St} {a : Word} {n d : Nat} {y : Sym}
@@ -1003,19 +1038,19 @@ theorem bytesAt_ok (hinp : Entry cfg s0 P0 inp) {σ σ1 : St} {a : Word} {n d : 
       rw [Cfg.romWord, byte_read64 _ _ i hi8]
       exact hrom _ (by simp; exact Or.inr ⟨i, hi, rfl⟩)
     · split at hb
-      · rename_i hsrc
-        simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hsrc
-        simp only [Option.some.injEq, Prod.mk.injEq] at hb
-        obtain ⟨rfl, rfl, rfl⟩ := hb
-        obtain ⟨o1, o2⟩ := input_val hinp h.nin hsrc.2
+      · cases hb
+      · rename_i hfl
+        obtain ⟨m, hmem, he⟩ := Option.map_eq_some_iff.1 hb
+        simp only [Prod.mk.injEq] at he
+        obtain ⟨rfl, rfl, rfl⟩ := he
+        obtain ⟨hsrc, hcov⟩ := inputAt_spec hmem
+        obtain ⟨o1, o2⟩ := input_val hinp h.nin hsrc
         refine ⟨h, St.Grow.refl _, rfl, o1, fun s ha _ _ op hop => ?_⟩
         subst hop
-        have hb0 : baseMem s0 P0 inp σ = s0.mem := by unfold baseMem; rw [hsrc.1]; rfl
+        have hb0 : baseMem s0 P0 inp σ = s0.mem := by unfold baseMem; rw [Bool.eq_false_iff.2 hfl]; rfl
         rw [ha.base, load_storeMem_none op _ _ _ a hf, o2, hb0]
-        refine load_of_bytes op s0.mem a _ 0 fun i hi => ?_
-        have hi8 : i < 8 := by cases op <;> simp [LOp.width, SWidth.bytes] at hi <;> omega
-        rw [Nat.zero_add, srcVal, byte_read64 _ _ i hi8]
-      · simp at hb
+        refine load_of_bytes op s0.mem a _ _ fun i hi => ?_
+        rw [srcVal, byte_read64 _ _ _ (by omega), BitVec.ofNat_add, ← BitVec.add_assoc, add_sub_toNat]
 
 theorem and_ff_setWidth (x : Word) : (x &&& 0xff).setWidth 8 = x.setWidth 8 := by
   rw [show (255 : Word) = BitVec.ofNat 64 (2 ^ 8 - 1) from rfl, ← zext_and x 8]
@@ -3133,7 +3168,7 @@ theorem lift_out {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifte
 
 #assert_std_axioms lift_sound lift_out lift_ok lift_acc_rd lift_acc_flushed liftN_sound liftInstr_ok liftOne_ok
   liftCore_ok lazy_ok force_ok flush_ok flushOne_ok flushRecs_ok flushCarry_ok entryVal_ok finish_ok chks_res
-  chk_sound addiw_offVal Op1.sym_res Op2.sym_res Term.sym_ok bytesAt_ok mergeBytes_ok outByte_ok writeOut_ok
+  chk_sound addiw_offVal Op1.sym_res Op2.sym_res Term.sym_ok bytesAt_ok mergeByte_res mergeByte_byte inputAt_spec mergeBytes_ok outByte_ok writeOut_ok
   load_storeMem_some load_storeMem_none write64_merge portMem_reads portMem_ro base_ro
   add_res sub_res or_res and_res cond_res srliw_eq slliw_eq sraiw_eq sext_lo ext_res lookup_ok assemble_bits
   block_res bits_res

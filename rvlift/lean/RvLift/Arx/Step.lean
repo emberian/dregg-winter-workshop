@@ -542,6 +542,33 @@ def loadAddr (A : AState) (i : Instr) : Option (LOp × Word) :=
 def bytesKnown (e : Elf) (A : AState) (a : Word) (n : Nat) : Bool :=
   (List.range n).all fun j => (A.byteC e (a + BitVec.ofNat 64 j)).isSome
 
+/-- The address of an input word that holds the `n` bytes at `x`: `x` itself when the eight bytes there
+are linked (`AState.srcOf`), else that of a store record whose eight bytes are and hold them. -/
+def AState.inputAt (e : Elf) (A : AState) (x : Word) (n : Nat) : Option Word :=
+  if (A.srcOf e (.mem x)).isSome then some x
+  else A.log.findSome? fun r =>
+    if (x - r.a).toNat + n ≤ 8 ∧ (A.srcOf e (.mem r.a)).isSome = true then some r.a else none
+
+theorem AState.inputAt_spec {e : Elf} {A : AState} {x m : Word} {n : Nat} (hn : n ≤ 8)
+    (h : A.inputAt e x n = some m) : (A.srcOf e (.mem m)).isSome = true ∧ (x - m).toNat + n ≤ 8 := by
+  unfold AState.inputAt at h
+  split at h
+  · rename_i hs; simp only [Option.some.injEq] at h; subst h; exact ⟨hs, by simpa using hn⟩
+  · obtain ⟨r, -, hr⟩ := List.exists_of_findSome?_eq_some h
+    split at hr
+    · rename_i hc; simp only [Option.some.injEq] at hr; subst hr; exact ⟨hc.2, hc.1⟩
+    · cases hr
+
+/-- No input word holds the bytes: no record's linked eight bytes do. -/
+theorem AState.inputAt_none {e : Elf} {A : AState} {x : Word} {n : Nat} (h : (A.inputAt e x n).isSome = false)
+    {r : Rec AVal} (hr : r ∈ A.log) (hs : (A.srcOf e (.mem r.a)).isSome = true) : ¬ (x - r.a).toNat + n ≤ 8 := by
+  intro hc
+  unfold AState.inputAt at h
+  split at h
+  · cases h
+  · rw [List.isSome_findSome?, List.any_eq_false] at h
+    exact h r hr (by rw [ite_eq_left ⟨hc, hs⟩]; rfl)
+
 /-- The address term of a load or store as the semantics writes it, `rs1 + imm` (`Term.addr`): the
 base register and the constant. -/
 def _root_.RvLift.Isa.Term.addrBase : Term → Option (Reg × Word)
@@ -561,11 +588,11 @@ def carryOk (e : Elf) (A : AState) (r : Rec AVal) : Bool :=
     (bytesKnown e A r.a r.w.bytes || (A.srcOf e (.mem r.a)).isSome)
 
 /-- The instruction's load goes through the port: its address is not a constant of the abstract
-state, or its bytes are neither constants the abstract state knows nor an input word it links. -/
+state, or its bytes are neither constants the abstract state knows nor in an input word it links. -/
 def loadPort (e : Elf) (A : AState) (i : Instr) : Bool :=
   match (sem i).write with
   | some (_, .load op a) => match a.cval A.konst A.pc with
-    | some x => !(bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome)
+    | some x => !(bytesKnown e A x op.width.bytes || (A.inputAt e x op.width.bytes).isSome)
     | none => true
   | _ => false
 
@@ -580,14 +607,14 @@ def storePort (A : AState) (i : Instr) : Bool :=
 def portAccess (e : Elf) (A : AState) (i : Instr) : Bool := loadPort e A i || storePort A i
 
 /-- The region's input words: each register it reads that is not a known constant; for a load at
-a constant address whose bytes are not all constants the abstract state knows but which it links,
-the eight bytes at its address; and when the instruction makes a port access, the eight bytes at
+a constant address whose bytes are not all constants the abstract state knows but which lie in a word it
+links (`AState.inputAt`), that word; and when the instruction makes a port access, the eight bytes at
 each store record whose bytes the abstract state does not know (what the flush writes into the
 port for it). -/
 def stepSrcs (e : Elf) (A : AState) (i : Instr) : List Src :=
   ((readRegs i).filter fun r => !(stepKnown A i).any (·.1 == r)).map Src.reg ++
     (match loadAddr A i with
-      | some (op, a) => if bytesKnown e A a op.width.bytes || (A.srcOf e (.mem a)).isNone then [] else [.mem a]
+      | some (op, a) => if bytesKnown e A a op.width.bytes then [] else (A.inputAt e a op.width.bytes).toList.map .mem
       | none => []) ++
     if portAccess e A i then (A.log.filter fun r => !bytesKnown e A r.a r.w.bytes).map (Src.mem ·.a) else []
 
@@ -630,7 +657,7 @@ def operandsOk (e : Elf) (A : AState) (i : Instr) : Bool :=
     | _ => true) &&
   (match (sem i).write with
     | some (_, .load op a) => match a.cval A.konst A.pc with
-      | some x => bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome ||
+      | some x => bytesKnown e A x op.width.bytes || (A.inputAt e x op.width.bytes).isSome ||
           portOk e A (sem i) a op.width.bytes
       | none => portOk e A (sem i) a op.width.bytes
     | _ => true) &&
@@ -1102,11 +1129,17 @@ theorem portStore_none {cfg : Cfg} {σ : St} (h : σ.flushed = false) (base : Sy
     (v : Sym) : σ.portStore cfg base c w v = none := by
   simp [St.portStore, St.portReady, h]
 
+theorem inputAt_of_mem {cfg : Cfg} {v m : Word} {n : Nat} (hm : Src.mem m ∈ cfg.srcs) (hc : (v - m).toNat + n ≤ 8) :
+    (cfg.inputAt v n).isSome = true := by
+  unfold Cfg.inputAt
+  rw [List.isSome_findSome?, List.any_eq_true]
+  exact ⟨_, hm, by dsimp only; rw [ite_eq_left hc]; rfl⟩
+
 /-- Before the stores went into the port, with no store record, the bytes at `v` are read-only bytes
-the configuration knows or an input word when they are either. -/
+the configuration knows or in an input word when they are either. -/
 theorem bytesAt_unflushed {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flushed = false) {v : Word}
-    {n : Nat} (h : romAll cfg v n = true ∨ Src.mem v ∈ cfg.srcs) :
-    ∃ σ' y, σ.bytesAt cfg v n = some (σ', y, 0) ∧ y.plain = true ∧ Mid cfg σ σ' := by
+    {n : Nat} (h : romAll cfg v n = true ∨ (cfg.inputAt v n).isSome = true) :
+    ∃ σ' y d, σ.bytesAt cfg v n = some (σ', y, d) ∧ y.plain = true ∧ Mid cfg σ σ' := by
   have hro : ((List.range n).all fun i => σ.romOk cfg (v + BitVec.ofNat 64 i)) = romAll cfg v n := by
     simp [St.romOk, hf, romAll]
   unfold St.bytesAt
@@ -1114,24 +1147,26 @@ theorem bytesAt_unflushed {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flus
   · rename_i r hr; simp [hl] at hr
   by_cases hr : romAll cfg v n = true
   · rw [ite_eq_left (hro.trans hr)]
-    refine ⟨_, _, rfl, rfl, Mid.addRoms cfg σ _ fun x hx => ?_⟩
+    refine ⟨_, _, _, rfl, rfl, Mid.addRoms cfg σ _ fun x hx => ?_⟩
     simp only [List.mem_map, List.mem_range] at hx
     obtain ⟨j, hj, rfl⟩ := hx
     exact List.all_eq_true.1 hr j (List.mem_range.2 hj)
   · rw [ite_eq_right (by rw [hro]; exact hr)]
-    rw [ite_eq_left (by simp [hf, h.resolve_left hr])]
-    exact ⟨_, _, rfl, rfl, Mid.refl cfg σ⟩
+    obtain ⟨m, hm⟩ := Option.isSome_iff_exists.1 (h.resolve_left hr)
+    simp only [hf, Bool.false_eq_true, ↓reduceIte, hm, Option.map_some]
+    exact ⟨_, _, _, rfl, rfl, Mid.refl cfg σ⟩
 
 /-- Before the stores went into the port, with no store record, bytes that are neither read-only
-bytes the configuration knows nor an input word are not forwarded. -/
+bytes the configuration knows nor in an input word are not forwarded. -/
 theorem bytesAt_unflushed_none {cfg : Cfg} {σ : St} (hl : σ.log = []) (hf : σ.flushed = false) {v : Word}
-    {n : Nat} (hr : romAll cfg v n = false) (hs : Src.mem v ∉ cfg.srcs) : σ.bytesAt cfg v n = none := by
+    {n : Nat} (hr : romAll cfg v n = false) (hs : cfg.inputAt v n = none) : σ.bytesAt cfg v n = none := by
   have hro : ((List.range n).all fun i => σ.romOk cfg (v + BitVec.ofNat 64 i)) = romAll cfg v n := by
     simp [St.romOk, hf, romAll]
   unfold St.bytesAt
   split
   · rename_i r hr; simp [hl] at hr
-  rw [ite_eq_right (by rw [hro, hr]; decide), ite_eq_right (by simp [hf, hs])]
+  rw [ite_eq_right (by rw [hro, hr]; decide)]
+  simp [hs]
 
 /-- After the stores went into the port, with no store record, the bytes at `v` are read-only bytes
 no store reaches, or not forwarded. -/
@@ -1250,7 +1285,7 @@ structure StepOk (cfg : Cfg) (pc : Word) (σ : St) (m : Sem) (κ : Reg → Optio
     ∃ v, t.cval κ pc = some v ∧ aligned4 v = true
   load : ∀ rd op a, m.write = some (rd, .load op a) →
     (∃ v, a.cval κ pc = some v ∧ σ.flushed = false ∧
-      (romAll cfg v op.width.bytes = true ∨ Src.mem v ∈ cfg.srcs)) ∨
+      (romAll cfg v op.width.bytes = true ∨ (cfg.inputAt v op.width.bytes).isSome = true)) ∨
     ∃ r c, a.addrBase = some (r, c) ∧ PortReady cfg σ c op.width.bytes
   store : ∀ w a v, m.store = some (w, a, v) →
     (∃ x, a.cval κ pc = some x ∧ (⟨x, w, ()⟩ : Rec Unit).overlaps pc 4 = false) ∨
@@ -1327,7 +1362,7 @@ theorem writeSym_step (h : StepOk cfg pc σ m κ dirs) :
         have hk : ∀ r ∈ a.regs, ∀ c, κ r = some c → σ.rd r = .const c := fun r hr c hc =>
           h.konst r (by simp [Sem.addrRegs, hmw, hr]) c hc
         obtain ⟨x, c, ha, rfl⟩ := addrSym_cval cfg κ (by rw [hs.atPc]; exact hv) hk
-        obtain ⟨σ', y, hby, hy, hm⟩ := bytesAt_unflushed hs.log hfl hb
+        obtain ⟨σ', y, d, hby, hy, hm⟩ := bytesAt_unflushed hs.log hfl hb
         exact loadRead_step ha (fun h' => by rw [hby] at h'; cases h') fun σ'' y' d h' => by
           rw [hby] at h'; cases h'; exact ⟨hy, hm⟩
       · -- through the port
@@ -1650,10 +1685,10 @@ knows or links, or a port access. -/
 theorem load_cases {e : Elf} {A : AState} {i : Instr} (hop : operandsOk e A i = true) {rd : Reg} {op : LOp}
     {a : Term} (hw : (sem i).write = some (rd, .load op a)) :
     (loadPort e A i = false ∧ ∃ x, a.cval A.konst A.pc = some x ∧
-        (bytesKnown e A x op.width.bytes = true ∨ (A.srcOf e (.mem x)).isSome = true)) ∨
+        (bytesKnown e A x op.width.bytes = true ∨ (A.inputAt e x op.width.bytes).isSome = true)) ∨
       (loadPort e A i = true ∧ portOk e A (sem i) a op.width.bytes = true ∧
         ∀ x, a.cval A.konst A.pc = some x →
-          bytesKnown e A x op.width.bytes = false ∧ (A.srcOf e (.mem x)).isSome = false) := by
+          bytesKnown e A x op.width.bytes = false ∧ (A.inputAt e x op.width.bytes).isSome = false) := by
   simp only [operandsOk, Bool.and_eq_true] at hop
   obtain ⟨⟨-, hl⟩, -⟩ := hop
   simp only [hw] at hl
@@ -1661,7 +1696,7 @@ theorem load_cases {e : Elf} {A : AState} {i : Instr} (hop : operandsOk e A i = 
   simp only [hw]
   rcases hx : a.cval A.konst A.pc with _ | x <;> simp only [hx] at hl
   · exact .inr ⟨rfl, hl, fun _ h => by cases h⟩
-  · by_cases hk : (bytesKnown e A x op.width.bytes || (A.srcOf e (.mem x)).isSome) = true
+  · by_cases hk : (bytesKnown e A x op.width.bytes || (A.inputAt e x op.width.bytes).isSome) = true
     · refine .inl ⟨by simp [hk], x, rfl, by simpa using hk⟩
     · simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hk
       simp only [hk, Bool.or_false, Bool.false_or] at hl
@@ -1792,11 +1827,11 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
           by_cases hb : bytesKnown e A x op.width.bytes = true
           · exact .inl hb
           · refine .inr ?_
-            have hs' : (A.srcOf e (.mem x)).isSome = true := hk.resolve_left hb
-            show Src.mem x ∈ stepSrcs e A i
+            obtain ⟨m, hm⟩ := Option.isSome_iff_exists.1 (hk.resolve_left hb)
+            refine inputAt_of_mem (m := m) ?_ (AState.inputAt_spec (bytes_le8 _) hm).2
+            show Src.mem m ∈ stepSrcs e A i
             refine List.mem_append_left _ (List.mem_append_right _ ?_)
-            have hs'' : A.srcOf e (.mem x) ≠ none := Option.isSome_iff_ne_none.1 hs'
-            simp [loadAddr, hw, hx, hs'', show bytesKnown e A x op.width.bytes = false by simpa using hb]
+            simp [loadAddr, hw, hx, hm, show bytesKnown e A x op.width.bytes = false by simpa using hb]
         · -- a port access that is a store writes no register
           simp only [portAccess, hlp, Bool.false_or] at hpa
           obtain ⟨w, a', v, hst⟩ := storePort_store hpa
@@ -1878,13 +1913,16 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
               rw [show σ1.rd r = .const x from start_const hnb' hrr hcx A.pc]
               dsimp only
               obtain ⟨hbk, hsrc⟩ := hnk (x + imm.signExtend 64) (by rw [cval_addr, hkr]; rfl)
-              have hnot : Src.mem (x + imm.signExtend 64) ∉ cfg.srcs := by
-                show Src.mem _ ∉ stepSrcs e A i
-                intro hm
+              have hnot : cfg.inputAt (x + imm.signExtend 64) op.width.bytes = none := by
+                rcases hin : cfg.inputAt (x + imm.signExtend 64) op.width.bytes with _ | m
+                · rfl
+                exfalso
+                obtain ⟨hm, hcov⟩ := inputAt_spec hin
+                replace hm : Src.mem m ∈ stepSrcs e A i := hm
                 simp only [stepSrcs, List.mem_append] at hm
                 rcases hm with (hm | hm) | hm
-                · simp at hm
-                · have hsrc' : A.srcOf e (.mem (x + imm.signExtend 64)) = none := by
+                · obtain ⟨_, -, h'⟩ := List.mem_map.1 hm; cases h'
+                · have hsrc' : A.inputAt e (x + imm.signExtend 64) op.width.bytes = none := by
                     simpa using hsrc
                   simp [loadAddr, hw, cval_addr, hkr, hsrc'] at hm
                 · rw [ite_eq_left hpa] at hm
@@ -1895,7 +1933,7 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
                   simp only [Src.mem.injEq] at heq
                   rcases this.2 with h' | h'
                   · rw [h'] at hbr; cases hbr
-                  · rw [heq] at h'; rw [h'] at hsrc; cases hsrc
+                  · exact AState.inputAt_none hsrc hr' h' (by rw [heq]; exact hcov)
               rw [bytesAt_unflushed_none rfl rfl (by rw [romAll_step]; exact hbk) hnot]
               exact portLoad_none rfl _ _ _
           simp only [St.effects, St.writeSym, hw, hsym, Option.map_none, Option.bind_none]
@@ -1978,10 +2016,8 @@ theorem stepNext_some {e : Elf} {pub : List (BitVec 8)} {A : AState} {i : Instr}
         · split at hx
           · cases hx
           · rename_i hn
-            simp only [List.mem_singleton] at hx
-            subst hx
-            simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, Option.isNone_eq_false_iff] at hn
-            exact hn.2
+            obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hx
+            exact (AState.inputAt_spec (bytes_le8 _) (Option.mem_toList.1 hm)).1
         · cases hx
       · intro x hx
         split at hx
