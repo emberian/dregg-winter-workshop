@@ -116,6 +116,7 @@ session MPC_Adaptive in mpc_adaptive = Threshold_MLKEM_Release +
     Staged_Index
     Packed_Sharing
     Packed_Session
+    Packed_Storage
 
 session C1_Release in c1 = Consensus_Release_Base +
   options [timeout = 1800]
@@ -224,6 +225,7 @@ session Release_E2E in e2e = MPC_Active +
     Composed_Shared_Z
     Composed_Seeded_Z
     Release_Decoder
+    Release_Packed_Avail
     Composed_Dealt
     Open_Wrong_Posts
 
@@ -259,6 +261,15 @@ session Consensus_Models in consensus_models = Consensus_Coupling +
     Tendermint_Alg1
     Heights_Instances
     Consensus_Models_ROM
+    Runs_General
+    Runs_Four
+    Runs_Lift
+    Runs_Comet
+    Runs_Alg1
+    Runs_Csix
+    Runs_Strict
+    Runs_Transfer
+    Runs_Results
 
 session Consensus_Models_E2E in consensus_models_e2e = Consensus_Models +
   options [timeout = 900]
