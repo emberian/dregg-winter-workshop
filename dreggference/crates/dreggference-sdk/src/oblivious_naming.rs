@@ -54,7 +54,9 @@
 //!      zero-knowledge proof of the owner's spending secret against the pinned circuit. A
 //!      web-attested domain is authorized by its `pqtlsn` attestation, a graduated gate by its
 //!      escrow. Who may resolve a scoped-secret name is whoever holds its salt; no grant
-//!      governs it, because the mirror cannot tell which name a PIR query asks for.
+//!      governs it, because the mirror cannot tell which name a PIR query asks for. Who may
+//!      find and read a graduated gate's record is whoever knows the gate's condition: its keys
+//!      come from the condition, not from the public `gate_id` that heads its ciphertexts.
 //!    - What the embedder still trusts: the `DirectoryRoot` it resolves against, the era it
 //!      passes, and its `PetnameBook` (the record sequence and epoch it has seen).
 
@@ -169,6 +171,9 @@ const SCOPED_PUBLIC_READER_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-READER/v1";
 const WEB_ATTESTED_KEY_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-KEY/v1";
 const WEB_ATTESTED_AEAD_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-AEAD/v1";
 const CONTROLLER_TAG: &[u8] = b"DRGNAME/CONTROLLER/v1";
+const WIBE_GATE_CONDITION_TAG: &[u8] = b"DRGNAME/WIBE-GATE-CONDITION/v1";
+const WIBE_GATE_KEY_TAG: &[u8] = b"DRGNAME/WIBE-GATE-KEY/v2";
+const WIBE_GATE_AEAD_TAG: &[u8] = b"DRGNAME/WIBE-GATE-AEAD/v2";
 const UPDATE_ACTION_TAG: &[u8] = b"dreggference.naming.update.v1";
 
 /// Fixed nonce length (`24 B`, 192-bit OS entropy) for `AEAD_{K_enc(name)}`.
@@ -1418,83 +1423,6 @@ impl SealedNamingRecord {
         Ok(rec)
     }
 
-    /// Seal a [`NamingRecord`] under `K_enc(gate_id)` for a cryptographically verified `DRGWIBE1`
-    /// graduation registered directly into [`ObliviousDirectory`] (`AUDIT_W5_10 #4`).
-    pub fn seal_for_wibe_gate(
-        gate_id: &[u8; 32],
-        directory_scope: &[u8; 32],
-        owner_auth_root: &[u8; 32],
-        record: &NamingRecord,
-    ) -> Result<Self, NamingError> {
-        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
-        let name_key = derive_wibe_gate_name_key(gate_id);
-        let k_enc = derive_wibe_gate_aead_key(gate_id);
-        let pt = record.encode_padded()?;
-        let ad_hash = record_aead_ad_hash(
-            directory_scope,
-            &name_key,
-            owner_auth_root,
-            record.lease_era,
-            record.record_seq,
-        );
-        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
-        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &nonce, &ad_hash], &mut ks[..]);
-        let mut ciphertext = vec![0u8; RECORD_PLAINTEXT_BYTES];
-        for i in 0..RECORD_PLAINTEXT_BYTES {
-            ciphertext[i] = pt[i] ^ ks[i];
-        }
-        let tag = tshake32(&[AEAD_TAG_TAG, &k_enc[..], &nonce, &ad_hash, &ciphertext]);
-        Ok(Self {
-            nonce,
-            tag,
-            ciphertext,
-        })
-    }
-
-    /// Authenticate and decrypt a `DRGWIBE1`-graduated [`SealedNamingRecord`] under `K_enc(gate_id)`.
-    pub fn open_for_wibe_gate(
-        &self,
-        gate_id: &[u8; 32],
-        directory_scope: &[u8; 32],
-        owner_auth_root: &[u8; 32],
-        lease_era: u64,
-        record_seq: u64,
-    ) -> Result<NamingRecord, NamingError> {
-        if self.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
-            return Err(NamingError::AeadAuthFailed);
-        }
-        let name_key = derive_wibe_gate_name_key(gate_id);
-        let k_enc = derive_wibe_gate_aead_key(gate_id);
-        let ad_hash = record_aead_ad_hash(
-            directory_scope,
-            &name_key,
-            owner_auth_root,
-            lease_era,
-            record_seq,
-        );
-        let expected_tag = tshake32(&[
-            AEAD_TAG_TAG,
-            &k_enc[..],
-            &self.nonce,
-            &ad_hash,
-            &self.ciphertext,
-        ]);
-        if !ct_eq_32(&expected_tag, &self.tag) {
-            return Err(NamingError::AeadAuthFailed);
-        }
-        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
-        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &self.nonce, &ad_hash], &mut ks[..]);
-        let mut pt = Zeroizing::new([0u8; RECORD_PLAINTEXT_BYTES]);
-        for i in 0..RECORD_PLAINTEXT_BYTES {
-            pt[i] = self.ciphertext[i] ^ ks[i];
-        }
-        let rec = NamingRecord::decode_padded(&pt)?;
-        if rec.lease_era != lease_era || rec.record_seq != record_seq {
-            return Err(NamingError::AeadAuthFailed);
-        }
-        Ok(rec)
-    }
-
     /// Seal a [`NamingRecord`] under an explicit 32-byte AEAD key and 24-byte nonce.
     pub fn seal_with_key_and_nonce(
         name_key: &Digest50,
@@ -2309,21 +2237,80 @@ impl SlotRecordMerkleTree {
     }
 }
 
-fn derive_wibe_gate_name_key(gate_id: &[u8; 32]) -> Digest50 {
-    let mut out = [0u8; 50];
-    tshake_into(&[b"DRGNAME/WIBE-GATE-KEY/v1", gate_id], &mut out);
-    // Keep strictly inside `(KEY_MIN, KEY_MAX)` for SortedGapTree insertion.
-    if out == KEY_MIN {
-        out[49] = 1;
-    } else if out == KEY_MAX {
-        out[49] = 0xFE;
-    }
-    out
+/// A graduated gate's directory key and record key. Both come from the gate's condition, which a
+/// payer to the gate states, and not from `gate_id`, which is public: it heads every `DRGWIBE1`
+/// ciphertext and every seat's partial share. Who may find and read the record is whoever knows
+/// the condition, as a global handle's record is readable by whoever knows the handle.
+struct WibeGateKeys {
+    name_key: Digest50,
+    aead_key: Zeroizing<[u8; 32]>,
 }
 
-fn derive_wibe_gate_aead_key(gate_id: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let mut out = Zeroizing::new([0u8; 32]);
-    tshake_into(&[b"DRGNAME/WIBE-GATE-AEAD/v1", gate_id], &mut out[..]);
+impl WibeGateKeys {
+    fn of(condition: &GateCondition) -> Self {
+        let secret = wibe_gate_condition_digest(condition);
+        let mut aead_key = Zeroizing::new([0u8; 32]);
+        tshake_into(&[WIBE_GATE_AEAD_TAG, &secret[..]], &mut aead_key[..]);
+        Self {
+            name_key: clamp_digest50_open_domain(tshake50(&[WIBE_GATE_KEY_TAG, &secret[..]])),
+            aead_key,
+        }
+    }
+}
+
+/// Every field `GateCondition::gate_id` absorbs, normalized as it normalizes them, each length
+/// prefixed, so two conditions with one `gate_id` have one record. The match names every field,
+/// so a field added to a condition does not compile until it is keyed here too.
+fn wibe_gate_condition_digest(condition: &GateCondition) -> Zeroizing<[u8; 64]> {
+    fn put(pre: &mut Vec<u8>, bytes: &[u8]) {
+        pre.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        pre.extend_from_slice(bytes);
+    }
+    fn put_notary(pre: &mut Vec<u8>, seat_pins: &[[u8; 32]], trust_anchors: &[Vec<u8>]) {
+        pre.extend_from_slice(&(seat_pins.len() as u64).to_le_bytes());
+        for pin in seat_pins {
+            put(pre, pin);
+        }
+        pre.extend_from_slice(&(trust_anchors.len() as u64).to_le_bytes());
+        for anchor in trust_anchors {
+            put(pre, anchor);
+        }
+    }
+    let mut pre = Zeroizing::new(Vec::new());
+    put(&mut pre, WIBE_GATE_CONDITION_TAG);
+    put(&mut pre, &[condition.kind_tag()]);
+    match condition {
+        GateCondition::TheoremVerified { env_root, goal_expr_hash, required_vk_or_cert_anchor } => {
+            put(&mut pre, env_root);
+            put(&mut pre, goal_expr_hash);
+            put(&mut pre, required_vk_or_cert_anchor);
+        }
+        GateCondition::AttestedWebFact { notary_quorum_root, predicate_digest, required_notary_anchor } => {
+            put(&mut pre, notary_quorum_root);
+            put(&mut pre, predicate_digest);
+            put(&mut pre, required_notary_anchor);
+        }
+        GateCondition::TemporalEpoch { beacon_scope, epoch } => {
+            put(&mut pre, beacon_scope);
+            put(&mut pre, &epoch.to_le_bytes());
+        }
+        GateCondition::PqtlsnGithubHandle { handle_lc, seat_pins, trust_anchors } => {
+            put(&mut pre, handle_lc.to_ascii_lowercase().as_bytes());
+            put_notary(&mut pre, seat_pins, trust_anchors);
+        }
+        GateCondition::PqtlsnDnsOrigin { domain_lc, well_known_path, seat_pins, trust_anchors } => {
+            put(&mut pre, domain_lc.to_ascii_lowercase().as_bytes());
+            put(&mut pre, well_known_path.as_bytes());
+            put_notary(&mut pre, seat_pins, trust_anchors);
+        }
+        GateCondition::DkimEmail { email_lc, selector_domain_root } => {
+            put(&mut pre, email_lc.to_ascii_lowercase().as_bytes());
+            put(&mut pre, selector_domain_root);
+        }
+        GateCondition::AuthmeshPolicy(gate) => put(&mut pre, &gate.bytes()),
+    }
+    let mut out = Zeroizing::new([0u8; 64]);
+    turboshake256(&pre, NAMING_TURBOSHAKE_DOMAIN, &mut out[..]);
     out
 }
 
@@ -2837,8 +2824,12 @@ impl ObliviousDirectory {
 
     /// Sequence for the next verified graduation of this gate. Replaying a
     /// durable ordered graduation log must assign the same sequence as ingress.
-    pub fn next_wibe_record_seq(&self, gate_id: &[u8; 32]) -> Result<u64, NamingError> {
-        let Some(slot) = self.slot_by_name_key.get(&derive_wibe_gate_name_key(gate_id)) else {
+    pub fn next_wibe_record_seq(&self, condition: &GateCondition) -> Result<u64, NamingError> {
+        self.next_wibe_record_seq_at(&WibeGateKeys::of(condition).name_key)
+    }
+
+    fn next_wibe_record_seq_at(&self, name_key: &Digest50) -> Result<u64, NamingError> {
+        let Some(slot) = self.slot_by_name_key.get(name_key) else {
             return Ok(0);
         };
         self.entries_by_slot
@@ -2856,13 +2847,13 @@ impl ObliviousDirectory {
     /// nullifier guard), replacing standalone unverified graduation maps (`AUDIT_W5_10 #4`).
     pub fn register_wibe_graduated(
         &mut self,
-        gate_id: &[u8; 32],
+        condition: &GateCondition,
         owner_auth_root: [u8; 32],
         record: &NamingRecord,
         escrow_nullifier: [u8; 32],
     ) -> Result<(u64, DirectoryRoot), NamingError> {
         let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
-        self.replay_wibe_graduated(gate_id, owner_auth_root, record, escrow_nullifier, nonce)
+        self.replay_wibe_graduated(condition, owner_auth_root, record, escrow_nullifier, nonce)
     }
 
     /// Replay a previously verified graduation from the trusted ordered log.
@@ -2870,7 +2861,7 @@ impl ObliviousDirectory {
     /// New events must use [`Self::register_wibe_graduated`] for fresh entropy.
     pub fn replay_wibe_graduated(
         &mut self,
-        gate_id: &[u8; 32],
+        condition: &GateCondition,
         owner_auth_root: [u8; 32],
         record: &NamingRecord,
         escrow_nullifier: [u8; 32],
@@ -2884,14 +2875,14 @@ impl ObliviousDirectory {
         if escrow_nullifier == [0u8; 32] || self.spent_fee_nullifiers.contains(&escrow_nullifier) {
             return Err(NamingError::FeeNullifierAlreadySpent);
         }
-        let name_key = derive_wibe_gate_name_key(gate_id);
-        let expected = self.next_wibe_record_seq(gate_id)?;
+        let WibeGateKeys { name_key, aead_key } = WibeGateKeys::of(condition);
+        let expected = self.next_wibe_record_seq_at(&name_key)?;
         if record.record_seq != expected {
             return Err(NamingError::ExpectedRecordSeqMismatch { expected, got: record.record_seq });
         }
         let sealed_record = SealedNamingRecord::seal_with_key_and_nonce(
             &name_key,
-            &derive_wibe_gate_aead_key(gate_id),
+            &aead_key,
             &self.directory_scope,
             &owner_auth_root,
             record,
@@ -2944,18 +2935,19 @@ impl ObliviousDirectory {
         Ok((slot_idx, self.directory_root()))
     }
 
-    /// Look up and authenticate a `DRGWIBE1`-graduated identity directly from [`ObliviousDirectory`].
+    /// Look up and authenticate the identity graduated from the gate of `condition`.
     pub fn lookup_wibe_graduated(
         &self,
-        gate_id: &[u8; 32],
+        condition: &GateCondition,
     ) -> Option<(u64, [u8; 32], NamingRecord)> {
-        let name_key = derive_wibe_gate_name_key(gate_id);
+        let WibeGateKeys { name_key, aead_key } = WibeGateKeys::of(condition);
         let &slot_idx = self.slot_by_name_key.get(&name_key)?;
         let entry = self.entries_by_slot.get(&slot_idx)?;
         let rec = entry
             .sealed_record
-            .open_for_wibe_gate(
-                gate_id,
+            .open_with_key(
+                &name_key,
+                &aead_key,
                 &self.directory_scope,
                 &entry.owner_auth_root,
                 entry.lease_era,
@@ -4535,7 +4527,10 @@ mod tests {
     #[test]
     fn naming_wibe_sequence_lease_and_replay() {
         let scope = [12; 32];
-        let gate = [17; 32];
+        let gate = GateCondition::DkimEmail {
+            email_lc: "bob@example.org".into(),
+            selector_domain_root: [17; 32],
+        };
         let (custody, guardian, owner) = test_custody(19);
         let mut record = make_record(&custody, 66, 100, 1);
         record.owner_cap_commit = guardian;
@@ -4609,6 +4604,51 @@ mod tests {
         assert_eq!(
             dir.next_wibe_record_seq(&gate),
             Err(NamingError::RecordSeqOverflow)
+        );
+    }
+
+    /// `gate_id` is public: it heads every `DRGWIBE1` ciphertext and every seat's partial share,
+    /// and a daemon's sync feed lists it with each escrow. From it alone an observer must find
+    /// neither the graduated record's directory slot nor its contents.
+    #[test]
+    fn a_graduated_gate_is_not_read_from_its_public_gate_id() {
+        let scope = [12; 32];
+        let condition = GateCondition::PqtlsnGithubHandle {
+            handle_lc: "alice-dev".into(),
+            seat_pins: vec![[3; 32]],
+            trust_anchors: vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]],
+        };
+        let gate_id = condition.gate_id();
+        let (custody, guardian, owner) = test_custody(23);
+        let mut record = make_record(&custody, 67, 100, 0);
+        record.owner_cap_commit = guardian;
+        let mut dir = ObliviousDirectory::new(scope, 8, 16).unwrap();
+        let (slot, _) = dir
+            .register_wibe_graduated(&condition, owner, &record, [5; 32])
+            .unwrap();
+        assert_eq!(
+            dir.lookup_wibe_graduated(&condition),
+            Some((slot, owner, record.clone()))
+        );
+
+        let mut observer_name_key = [0u8; DIGEST_BYTES];
+        tshake_into(&[b"DRGNAME/WIBE-GATE-KEY/v1", &gate_id], &mut observer_name_key);
+        let mut observer_key = [0u8; 32];
+        tshake_into(&[b"DRGNAME/WIBE-GATE-AEAD/v1", &gate_id], &mut observer_key);
+        let entry = dir.entry_at_slot(slot).unwrap();
+        let slot_found = entry.name_key == observer_name_key;
+        let opened = entry.sealed_record.open_with_key(
+            &entry.name_key,
+            &observer_key,
+            &scope,
+            &entry.owner_auth_root,
+            entry.lease_era,
+            entry.record_seq,
+        );
+        assert!(
+            !slot_found && opened.is_err(),
+            "from gate_id alone: slot found {slot_found}, record opened {}",
+            opened.is_ok()
         );
     }
 

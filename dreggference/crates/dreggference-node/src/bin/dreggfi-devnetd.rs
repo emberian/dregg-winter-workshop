@@ -425,6 +425,10 @@ struct WibeEscrowRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedWibeGraduation {
     gate_id_hex: String,
+    /// The gate's condition as the claimant stated it: the directory keys its record by the
+    /// condition, never by the public `gate_id`, so a replay needs it.
+    #[serde(default)]
+    condition: Value,
     owner_root_hex: String,
     pk_prf_hex: String,
     ek_1024_b64: String,
@@ -5247,7 +5251,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     // + `SlotRecordMerkleTree`, `#4`) — bypasses `(t, N)` cohort and emits `0`-cohort `2,126 B` `DRGDISC2`!
     let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
     if !force_wibe {
-        if let Some((slot_idx, owner_root, naming_rec)) = st.oblivious_dir.lookup_wibe_graduated(&gate_id) {
+        if let Some((slot_idx, owner_root, naming_rec)) = st.oblivious_dir.lookup_wibe_graduated(&condition) {
             let dir_id = naming_rec.dir_id();
             let ek_1024 = naming_rec.ek_mlkem1024;
             let mut salt = [0u8; 24];
@@ -5403,6 +5407,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
 ///   escrow note into their newly onboarded `FaceIdPrfCustody` `DRGPOOL5` note, settles it with
 ///   `EXECUTE_POOL5_JOINSPLIT` (103, proof in SBF form, recipient bound), stores their `2,126 B` `DRGDISC2` memo,
 ///   and graduates their verified `PrfDirectoryEntry` so all subsequent sends use `0`-cohort `DRGDISC2`.
+///   The request states the gate's condition: the directory keys the record by it.
 fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
     let action = body
         .get("action")
@@ -5751,10 +5756,19 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 return e;
             }
 
-            let gate_id_bytes = match hex_decode_fixed::<32>(&escrow_rec.gate_id_hex) {
-                Ok(v) => v,
-                Err(_) => return mirror_error(500, None, "corrupt escrow gate_id".into()),
+            // The directory keys the graduated record by the gate's condition, which the claimant
+            // knows and the escrow list does not show.
+            let cond_val = match body.get("condition") {
+                Some(v) => v.clone(),
+                None => return (400, json!({"error": "missing condition"})),
             };
+            let condition = match parse_gate_condition_json(&cond_val) {
+                Ok(c) => c,
+                Err(e) => return (400, json!({"error": format!("invalid condition: {e}")})),
+            };
+            if escrow_rec.gate_id_hex != hex_encode(&condition.gate_id()) {
+                return (400, json!({"error": "condition gate_id does not match escrow"}));
+            }
             // Construct a valid intro SURB + `NamingRecord` and register directly into `ObliviousDirectory`!
             let intro_surb_bytes = match st.onion_ingress.setup_client_circuit(1, 1, 1024) {
                 Ok(c) => {
@@ -5784,7 +5798,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 onion_surb_mode: AffineSurbMode::SingleMac,
                 owner_cap_commit: guardian_policy_root,
                 lease_era,
-                record_seq: match st.oblivious_dir.next_wibe_record_seq(&gate_id_bytes) {
+                record_seq: match st.oblivious_dir.next_wibe_record_seq(&condition) {
                     Ok(seq) => seq,
                     Err(e) => return (409, json!({"error": format!("graduation sequence: {e:?}")})),
                 },
@@ -5801,7 +5815,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 st.check_local_inputs_unspent([stmt.nf0, stmt.nf1])?;
                 st.oblivious_dir
                     .clone()
-                    .register_wibe_graduated(&gate_id_bytes, recipient_owner_root, &naming_rec, expected_escrow_nf)
+                    .register_wibe_graduated(&condition, recipient_owner_root, &naming_rec, expected_escrow_nf)
                     .map(|_| ())
                     .map_err(|e| (409, json!({"error": format!("graduation rejected: {e:?}")})))
             };
@@ -5824,7 +5838,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
             // The outputs are `DRGPOOL5` leaves and the escrow note's nullifier is `DRGPOOL5`'s.
             let commit_res = (|| -> Result<(u32, u32, [u8; 32], u64, [u8; 32]), String> {
                 let (dir_slot, dir_root) = next_dir
-                    .register_wibe_graduated(&gate_id_bytes, recipient_owner_root, &naming_rec, expected_escrow_nf)
+                    .register_wibe_graduated(&condition, recipient_owner_root, &naming_rec, expected_escrow_nf)
                     .map_err(|e| format!("graduation rejected: {e:?}"))?;
                 let (idx0, idx1, root) = st.append_discovery_pair([stmt.cm_out0, stmt.cm_out1], pair, &tx_sig)?;
                 st.mark_nullifier_spent(stmt.nf0);
@@ -5836,6 +5850,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 st.ledger.wibe_escrows[escrow_pos].claimed_leaf_indices = vec![idx0, idx1];
                 st.ledger.wibe_graduations.push(PersistedWibeGraduation {
                     gate_id_hex: escrow_rec.gate_id_hex.clone(),
+                    condition: cond_val.clone(),
                     owner_root_hex: hex_encode(&recipient_owner_root),
                     pk_prf_hex: hex_encode(&pk_prf),
                     ek_1024_b64: BASE64.encode(ek_1024),
@@ -6721,7 +6736,12 @@ fn rebuild_state_from_ledger(
     let mut oblivious_dir =
         ObliviousDirectory::new(pool_scope, 8, 64).map_err(|e| format!("ObliviousDirectory::new: {e:?}"))?;
     for g in &ledger.wibe_graduations {
-        let gate_id = hex_decode_fixed::<32>(&g.gate_id_hex)?;
+        let condition = parse_gate_condition_json(&g.condition).map_err(|e| {
+            format!("graduation of gate {} has no usable condition ({e}); its record is keyed by the condition", g.gate_id_hex)
+        })?;
+        if hex_encode(&condition.gate_id()) != g.gate_id_hex {
+            return Err(format!("graduation of gate {} records another gate's condition", g.gate_id_hex));
+        }
         let owner_root = hex_decode_fixed::<32>(&g.owner_root_hex)?;
         let pk_prf = hex_decode_fixed::<32>(&g.pk_prf_hex)?;
         let guard_root = hex_decode_fixed::<32>(&g.guardian_policy_root_hex)?;
@@ -6740,11 +6760,11 @@ fn rebuild_state_from_ledger(
             onion_surb_mode: AffineSurbMode::SingleMac,
             owner_cap_commit: guard_root,
             lease_era: g.lease_era,
-            record_seq: oblivious_dir.next_wibe_record_seq(&gate_id)
+            record_seq: oblivious_dir.next_wibe_record_seq(&condition)
                 .map_err(|e| format!("replay graduation sequence: {e:?}"))?,
         };
         oblivious_dir
-            .replay_wibe_graduated(&gate_id, owner_root, &rec, escrow_nf, g.sealed_nonce)
+            .replay_wibe_graduated(&condition, owner_root, &rec, escrow_nf, g.sealed_nonce)
             .map_err(|e| format!("replay ObliviousDirectory graduation: {e:?}"))?;
     }
 
@@ -7695,7 +7715,8 @@ mod tests {
         assert_eq!(dep1["l1_footprint_bytes"], json!(64));
         assert_eq!(dep1["wibe_header_bytes"], json!(18_212));
         let escrow_id = dep1["escrow_id"].as_str().unwrap().to_string();
-        let gate_id_bytes = hex_decode_fixed::<32>(dep1["gate_id"].as_str().unwrap()).unwrap();
+        let gate_condition = parse_gate_condition_json(&gate_cond_json).unwrap();
+        assert_eq!(dep1["gate_id"], json!(hex_encode(&gate_condition.gate_id())));
 
         // 2. Bob onboards with FaceID WebAuthn PRF, derives one-time `eph_root` (N=3 seats),
         //    and submits `POST /v1/wibe/claim` (`extract_blinded_shares`) OVER 3-hop `dregg-onion` SURB
@@ -7967,6 +7988,7 @@ mod tests {
             &json!({
                 "action": "sweep_and_graduate",
                 "escrow_id": escrow_id,
+                "condition": gate_cond_json,
                 "out0_note_preimage_b64": BASE64.encode(mal_out0.preimage()),
                 "recipient_directory_entry": {
                     "dir_id": hex_encode(&mallory_dir.dir_id),
@@ -8028,6 +8050,7 @@ mod tests {
             &json!({
                 "action": "sweep_and_graduate",
                 "escrow_id": escrow_id,
+                "condition": gate_cond_json,
                 "out0_note_preimage_b64": BASE64.encode(bob_out0.preimage()),
                 "recipient_directory_entry": {
                     "dir_id": hex_encode(&bob_dir.dir_id),
@@ -8068,46 +8091,50 @@ mod tests {
         let (js_stmt, _, js_proved) =
             prove_pool5_joinsplit_sbf(&js_wit, POOL5_JOINSPLIT_SOLANA_FORM, SolanaSecurityTier::Standard128, &[0x73; 32]).unwrap();
 
-        let (sweep_st, sweep_resp) = handle_wibe_claim(
-            &state,
-            &json!({
-                "action": "sweep_and_graduate",
-                "escrow_id": escrow_id,
-                "out0_note_preimage_b64": BASE64.encode(bob_out0.preimage()),
-                "recipient_directory_entry": {
-                    "dir_id": hex_encode(&bob_dir.dir_id),
-                    "pk_prf": hex_encode(&bob_dir.pk_prf),
-                    "ek_1024_b64": BASE64.encode(bob_dir.ek_1024),
-                    "guardian_policy_root": hex_encode(&bob_guard_root),
+        let sweep_body = json!({
+            "action": "sweep_and_graduate",
+            "escrow_id": escrow_id,
+            "condition": gate_cond_json,
+            "out0_note_preimage_b64": BASE64.encode(bob_out0.preimage()),
+            "recipient_directory_entry": {
+                "dir_id": hex_encode(&bob_dir.dir_id),
+                "pk_prf": hex_encode(&bob_dir.pk_prf),
+                "ek_1024_b64": BASE64.encode(bob_dir.ek_1024),
+                "guardian_policy_root": hex_encode(&bob_guard_root),
+            },
+            "joinsplit": {
+                "depth": POOL_DEPTH,
+                "security_tier": "Standard128",
+                "vk_digest": hex_encode(&js_proved.vk_digest),
+                "statements_root": hex_encode(&js_proved.statements_root),
+                "batch_count": js_proved.batch_count,
+                "statement": {
+                    "pool_root": hex_encode(&js_stmt.pool_root),
+                    "pool_scope": hex_encode(&js_stmt.pool_scope),
+                    "nf0": hex_encode(&js_stmt.nf0),
+                    "nf1": hex_encode(&js_stmt.nf1),
+                    "cm_out0": hex_encode(&js_stmt.cm_out0),
+                    "cm_out1": hex_encode(&js_stmt.cm_out1),
+                    "pub_asset": hex_encode(&js_stmt.pub_asset),
+                    "public_withdraw_amount": js_stmt.public_withdraw_amount.to_string(),
+                    "relayer_fee": js_stmt.relayer_fee.to_string(),
+                    "relayer_recipient_binding": hex_encode(&js_stmt.relayer_recipient_binding),
+                    "poi_link_commit0": hex_encode(&js_stmt.poi_link_commit0),
+                    "poi_link_commit1": hex_encode(&js_stmt.poi_link_commit1),
                 },
-                "joinsplit": {
-                    "depth": POOL_DEPTH,
-                    "security_tier": "Standard128",
-                    "vk_digest": hex_encode(&js_proved.vk_digest),
-                    "statements_root": hex_encode(&js_proved.statements_root),
-                    "batch_count": js_proved.batch_count,
-                    "statement": {
-                        "pool_root": hex_encode(&js_stmt.pool_root),
-                        "pool_scope": hex_encode(&js_stmt.pool_scope),
-                        "nf0": hex_encode(&js_stmt.nf0),
-                        "nf1": hex_encode(&js_stmt.nf1),
-                        "cm_out0": hex_encode(&js_stmt.cm_out0),
-                        "cm_out1": hex_encode(&js_stmt.cm_out1),
-                        "pub_asset": hex_encode(&js_stmt.pub_asset),
-                        "public_withdraw_amount": js_stmt.public_withdraw_amount.to_string(),
-                        "relayer_fee": js_stmt.relayer_fee.to_string(),
-                        "relayer_recipient_binding": hex_encode(&js_stmt.relayer_recipient_binding),
-                        "poi_link_commit0": hex_encode(&js_stmt.poi_link_commit0),
-                        "poi_link_commit1": hex_encode(&js_stmt.poi_link_commit1),
-                    },
-                    "proof_bytes": BASE64.encode(&js_proved.proof_bytes),
-                },
-                "memo_hash": hex_encode(&memo_hash),
-                "output_tree": "pool5_l1",
-                "recipient": hex_encode(&relayer_pk_bytes),
-                "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
-            }),
-        );
+                "proof_bytes": BASE64.encode(&js_proved.proof_bytes),
+            },
+            "memo_hash": hex_encode(&memo_hash),
+            "output_tree": "pool5_l1",
+            "recipient": hex_encode(&relayer_pk_bytes),
+            "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
+        });
+        // The record is keyed by the condition, so the sweep must state the escrow's own.
+        let mut other_gate = sweep_body.clone();
+        other_gate["condition"]["email_lc"] = json!("someone-else@dregg.org");
+        let (other_st, other_resp) = handle_wibe_claim(&state, &other_gate);
+        assert_eq!(other_st, 400, "a sweep under another gate's condition: {other_resp}");
+        let (sweep_st, sweep_resp) = handle_wibe_claim(&state, &sweep_body);
         assert_eq!(sweep_st, 200, "sweep_and_graduate failed: {sweep_resp}");
         assert_eq!(sweep_resp["swept"], json!(true));
         assert_eq!(sweep_resp["graduated"], json!(true));
@@ -8139,13 +8166,13 @@ mod tests {
             let st = state.lock().unwrap();
             let (_dir_slot, owner, rec) = st
                 .oblivious_dir
-                .lookup_wibe_graduated(&gate_id_bytes)
+                .lookup_wibe_graduated(&gate_condition)
                 .expect("graduated record must be in ObliviousDirectory");
             assert_eq!(owner, bob_owner_root);
             assert_eq!(rec.pk_prf, bob_dir.pk_prf);
             let mut onion = OnionBlindRelayerIngress::new(777);
             let rebuilt = rebuild_state_from_ledger(&st.cfg, &st.ledger, &mut onion).unwrap();
-            let (_, replay_owner, replay) = rebuilt.oblivious_dir.lookup_wibe_graduated(&gate_id_bytes).unwrap();
+            let (_, replay_owner, replay) = rebuilt.oblivious_dir.lookup_wibe_graduated(&gate_condition).unwrap();
             assert_eq!(replay_owner, owner);
             assert_eq!(replay.onion_intro_surb, rec.onion_intro_surb);
             assert_eq!(replay.record_seq, rec.record_seq);
