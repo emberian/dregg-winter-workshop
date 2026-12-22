@@ -248,22 +248,8 @@ pub fn try_with_gpu_threshold<R>(
     Ok((out, stats))
 }
 
-/// Whether the device forms products in `E` for the slab sessions: dense sum-checks, zerocheck
-/// regions and their bit sums, lookup rows, wiring and word inner blocks. At `GF(2^320)` it does.
-/// At `GF(2^192)` the windowed-table product kernels (`include/binext_tab.glsl` in
-/// `slab_sumcheck`, `slab_zerocheck`, `pointer_link_row`) are not yet exact: on the RX 6750 XT,
-/// under AMDVLK and RADV alike, every lane past the first `32 W + 24` of a dispatch of `W`
-/// workgroups loses its store (`dsig-vulkan/tests/field_width_differential.rs`), so these sessions
-/// stay on the host there. The lane fold forms no product and runs at both fields.
-pub(crate) fn products_on_device<E: ChallengeField>() -> bool {
-    E::WORDS == 5
-}
-
 /// Start a GPU dense sumcheck session for `(w, m)` if a backend applies.
 pub(crate) fn maybe_start_dense_gpu<E: ChallengeField>(w: &[E], m: &[E]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     let Backend { client, tail_threshold, auto } = backend_for(w.len())?;
     if w.len() <= tail_threshold {
         return None;
@@ -457,9 +443,6 @@ pub(crate) fn wiring_count(gpu: &mut WiringGpu, slots: &[Option<u32>], n_slots: 
 /// segment's `words`. `None` outside a scope and below [`ZEROCHECK_GPU_MIN_ROWS`] words
 /// (`expand` is not called).
 pub(crate) fn maybe_word_inner_block<'s, E: ChallengeField>(words: &[u64], expand: impl FnOnce() -> (BlockExpand<'s>, Vec<E>)) -> Option<(WiringGpu, PlacedBlock<E>)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     if words.len() < ZEROCHECK_GPU_MIN_ROWS || words.len() > 1 << 26 {
         return None;
     }
@@ -489,9 +472,6 @@ pub(crate) fn wiring_place<E: ChallengeField>(gpu: &WiringGpu, plans: Vec<BlockP
 /// Start packed block `slot`'s sum-check on the device at its group `scales` and the bit point
 /// `eq6`; `None` after an automatic session's error.
 pub(crate) fn maybe_start_wiring_sumcheck<E: ChallengeField>(gpu: &WiringGpu, slot: usize, scales: &[E], eq6: &[E; 64]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     let session = match gpu.blocks.sumcheck(slot, scales, eq6, gpu.tail_threshold) {
         Ok(session) => session,
         Err(_) if gpu.auto => {
@@ -511,9 +491,6 @@ pub(crate) fn maybe_start_dense_gpu_on_words<E: ChallengeField>(
     words: &[u64],
     eq6: &[E; 64],
 ) -> Option<(ServiceDenseSumcheck<E>, bool)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     let Backend { client, tail_threshold, auto } = backend_for(w.len())?;
     if w.len() <= tail_threshold {
         return None;
@@ -607,9 +584,6 @@ pub(crate) fn maybe_start_zerocheck_words<E: ChallengeField>(
     c: &[u64],
     eq6: &[E; 64],
 ) -> Option<ServiceZerocheck<E>> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     if words.is_none() && a.len() < ZEROCHECK_GPU_MIN_ROWS {
         return None;
     }
@@ -717,9 +691,6 @@ pub(crate) fn maybe_start_dense_gpu_streams<E: ChallengeField>(
     words: &[u64],
     eq6: &[E; 64],
 ) -> Option<(ServiceDenseSumcheck<E>, bool, dsig_vulkan::sumcheck::WeightStreams<E>)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     let Backend { client, tail_threshold, auto } = backend_for(n)?;
     if n <= tail_threshold {
         return None;
@@ -747,9 +718,6 @@ pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {
 
 /// Start a fused round-0 GPU dense sumcheck session for `PointerLinkCo` claim batches / index sumcheck.
 pub(crate) fn maybe_start_pointer_link_batch_gpu<E: ChallengeField>(w: &[E], m: &[E]) -> Option<(ServiceDenseSumcheck<E>, bool)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     if w.len() < POINTER_LINK_BATCH_MIN_ELEMS {
         return None;
     }
@@ -783,9 +751,6 @@ pub(crate) fn maybe_start_pointer_link_row_gpu<E: ChallengeField>(
     en: Option<&[E]>,
     tau_rest_round0: &[E],
 ) -> Option<(ServicePointerLinkRowSumcheck<E>, bool)> {
-    if !products_on_device::<E>() {
-        return None;
-    }
     let rows = v_scaled.len();
     if rows < POINTER_LINK_ROW_MIN_ROWS || chunks.is_empty() || chunks.len() > MAX_POINTER_LINK_CHUNKS {
         return None;

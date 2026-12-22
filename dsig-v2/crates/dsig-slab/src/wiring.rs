@@ -2068,7 +2068,7 @@ impl Wiring {
         // With a device, it takes the copy lists and marks the blocks they meet (inside an
         // explicit scope; [`crate::gpu::maybe_wiring_touch`]); the host marks the rest.
         #[cfg(feature = "vulkan")]
-        let mut gpu = if crate::gpu::products_on_device::<E>() && ch.legacy_e.is_none() && n <= 32 {
+        let mut gpu = if ch.legacy_e.is_none() && n <= 32 {
             let cover32: Vec<(u32, u32)> = cover.iter().map(|&(off, vars)| (off as u32, (off + (1 << vars) - 1) as u32)).collect();
             crate::gpu::maybe_wiring_touch(table.words.len(), || self.copy_lists(&ch), &cover32)
         } else {

@@ -590,7 +590,7 @@ mod gpu {
         }
     }
 
-    /// At `GF(2^192)` the commitment and the opening run on the device and the rest on the host.
+    /// The same at `GF(2^192)`, for the tiers it serves: every session runs on the device.
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes() {
@@ -598,20 +598,75 @@ mod gpu {
         let gpu = service.client();
         let (c, io, w) = circuit(LARGE_192, 4);
         let rng = || XofRng::from_seed([0x73; 32]);
-        let (proof, _) = same_bytes(
-            &gpu,
-            "transparent at 192",
-            || prove_slab_circuit_transparent_at::<BinExt192>(&c, &io, &w, CONTEXT, TARGET, DEST, &mut rng()).unwrap(),
-            SlabCircuitTransparentProof::to_bytes,
-        );
-        assert_eq!(verify_slab_circuit_transparent_at(&c, &io, CONTEXT, TARGET, DEST, &proof), Ok(()));
-        let (proof, _) = same_bytes(
-            &gpu,
-            "hiding at 192",
-            || prove_slab_circuit_at::<BinExt192>(&c, &io, &w, CONTEXT, PROFILE, DEST, &mut rng()).unwrap(),
-            SlabCircuitProof::to_bytes,
-        );
-        assert_eq!(verify_slab_circuit_at(&c, &io, CONTEXT, PROFILE, DEST, &proof), Ok(()));
+        for dest in [Destination::Offchain, Destination::Chain] {
+            for target in [BinTarget::Everyday80, BinTarget::Common128] {
+                let label = format!("transparent at 192 {target:?} {dest:?}");
+                let (proof, stats) = same_bytes(
+                    &gpu,
+                    &label,
+                    || prove_slab_circuit_transparent_at::<BinExt192>(&c, &io, &w, CONTEXT, target, dest, &mut rng()).unwrap(),
+                    SlabCircuitTransparentProof::to_bytes,
+                );
+                ran_every_path(&label, LARGE_192, &stats);
+                assert_eq!(verify_slab_circuit_transparent_at(&c, &io, CONTEXT, target, dest, &proof), Ok(()), "{label}");
+            }
+            for profile in [BinZkProfile::Everyday80, BinZkProfile::Common128] {
+                let label = format!("hiding at 192 {profile:?} {dest:?}");
+                let (proof, stats) = same_bytes(
+                    &gpu,
+                    &label,
+                    || prove_slab_circuit_at::<BinExt192>(&c, &io, &w, CONTEXT, profile, dest, &mut rng()).unwrap(),
+                    SlabCircuitProof::to_bytes,
+                );
+                ran_every_path(&label, LARGE_192, &stats);
+                assert_eq!(verify_slab_circuit_at(&c, &io, CONTEXT, profile, dest, &proof), Ok(()), "{label}");
+            }
+        }
+    }
+
+    /// Prove times on the CPU and on the device, at both fields and at the tiers `GF(2^192)` serves,
+    /// as the circuit grows. A timing: build it with `--profile measure`.
+    #[test]
+    #[ignore = "a timing, and needs a Vulkan GPU"]
+    fn prove_times_by_size_and_field() {
+        let Some(service) = service() else { return };
+        let gpu = service.client();
+        for log in [14usize, 16, 18, 20] {
+            let shape = Shape { ands: 1 << log, muls: 1 << (log - 6), reads: 1 << (log - 1), sha: 0, keccak: 0 };
+            let (c, io, w) = circuit(shape, 4);
+            for (target, profile) in [(BinTarget::Everyday80, BinZkProfile::Everyday80), (BinTarget::Common128, BinZkProfile::Common128)] {
+                let at = format!("2^{log} AND rows, {} words, {target:?}", w.len());
+                times::<BinExt192>(&gpu, &format!("{at}, 192"), &c, &io, &w, target, profile);
+                times::<BinExt>(&gpu, &format!("{at}, 320"), &c, &io, &w, target, profile);
+            }
+        }
+    }
+
+    /// The least and the median of five proofs' times after an untimed one, transparent and hiding,
+    /// on the CPU and on `gpu`, whose proof is the CPU's.
+    fn times<E: MulField>(gpu: &GpuClient, label: &str, c: &LoadedSlabCircuit, io: &[u64], w: &[u64], target: BinTarget, profile: BinZkProfile) {
+        fn run(mut prove: impl FnMut() -> Vec<u8>) -> (Vec<u8>, String) {
+            let proof = prove();
+            let mut ms: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    prove();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            (proof, format!("{:.1} / {:.1}", ms[0], ms[2]))
+        }
+        let rng = || XofRng::from_seed([0x73; 32]);
+        let transparent = || prove_slab_circuit_transparent_at::<E>(c, io, w, CONTEXT, target, DEST, &mut rng()).unwrap().to_bytes();
+        let hiding = || prove_slab_circuit_at::<E>(c, io, w, CONTEXT, profile, DEST, &mut rng()).unwrap().to_bytes();
+        for (mode, prove) in [("transparent", &transparent as &dyn Fn() -> Vec<u8>), ("hiding", &hiding)] {
+            set_gpu_policy(GpuPolicy::Off);
+            let (cpu, cpu_ms) = run(prove);
+            let (made, gpu_ms) = run(|| try_with_gpu(gpu, prove).expect("a GPU scope").0);
+            assert!(made == cpu, "{label} {mode}: the device's proof is the CPU's");
+            println!("time {label} {mode}: CPU {cpu_ms} ms, GPU {gpu_ms} ms (least / median), {} B", cpu.len());
+        }
     }
 
     #[test]

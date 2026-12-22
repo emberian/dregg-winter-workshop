@@ -426,3 +426,6 @@ gpu2-bit-outerlab	dsig-lattice-pcs	lib	vulkan	gpu:: dovetail_lift:: fastbool_pac
 zolean-typed	panzk-zkvm	test:zklean_conversion_typing	-	-	light	-	--nocapture
 zolean-typed	panzk-zkvm	lib	-	zolean_export:: rule_regions_take_their_own_tier merkle_paths_of_one_tree zklean_pinned_tables zolean_book_digests	light	-	-
 ssq17-pq-wallet	panzk-zkvm	test:solana_squared_pq_wallet	-	a_wallet	light	-	--nocapture
+gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1

@@ -215,10 +215,6 @@ fn lane_folds_have_the_cpu_sums_at_both_fields() {
     lane_fold::<BinExt192>(&dev);
 }
 
-// The windowed-table product kernels at GF(2^192). Every lane past the first `32 W + 24` of a
-// dispatch of `W` workgroups loses its store on the RX 6750 XT (AMDVLK and RADV alike), so
-// `dsig_slab::gpu::products_on_device` keeps these sessions on the host until these pass.
-
 #[test]
 fn dense_sessions_on_words_have_the_cpu_messages_at_192() {
     let Some(dev) = gpu("dense_on_words_192") else { return };

@@ -101,8 +101,8 @@ void block_weights() {
     uint scales_at = pc.n_blocks + pc.block_log + 1u;
     uint k_first = routes[pc.n_blocks];
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        bool live = (g << BX_LU) + lid < pc.n;
-        uint k = k_first + (g << BX_LU) + lid;
+        bool live = (g << 5u) + lid < pc.n;
+        uint k = k_first + (g << 5u) + lid;
         uint at = live ? 3u * k : 0u;
         uint s_at = scales_at + BX_U32 * (live ? group_of(k) : 0u);
         uint al[BX_L], ah[BX_L], bl[BX_L], bh[BX_L], sl[BX_L], sh[BX_L];
@@ -231,9 +231,9 @@ void main() {
     uint sg_stride = gl_NumWorkGroups.x * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint y = (g << BX_LU) + lid;
+        uint y = (g << 5u) + lid;
         // 32 consecutive entries share one block (blocks hold at least 32 entries).
-        uint blk = (g << BX_LU) >> pc.block_log;
+        uint blk = (g << 5u) >> pc.block_log;
         uint q0 = routes[blk];
         uint q1 = routes[blk + 1u];
         uint a0[BX_L] = BX_ZEROS;

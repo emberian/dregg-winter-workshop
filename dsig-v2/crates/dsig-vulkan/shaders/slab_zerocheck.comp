@@ -146,7 +146,7 @@ void main_table(uint tid, uint lid, uint sg_local, uint sg_global, uint sg_strid
     }
     uint total_sg = (pairs + 31u) >> 5u;
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint k = (g << BX_LU) + lid;
+        uint k = (g << 5u) + lid;
         bool live = k < pairs;
         uint64_t a0[BX_L], a1[BX_L], b0[BX_L], b1[BX_L], c0[BX_L], c1[BX_L], w0[BX_L], w1[BX_L];
         pair_of(0u, k, live, fold, n_in, n_out, a0, a1);
@@ -283,7 +283,7 @@ void main() {
             bx_zero(l0);
             bx_zero(l2);
             for (uint it = 0u; it < steps; ++it) {
-                uint k = (((ch << chunk_log) + it) << BX_LU) + lid;
+                uint k = (((ch << chunk_log) + it) << 5u) + lid;
                 uint64_t a0[BX_L], a1[BX_L], b0[BX_L], b1[BX_L], c0[BX_L], c1[BX_L];
                 pair_of(0u, k, true, fold, n_in, n_out, a0, a1);
                 pair_of(1u, k, true, fold, n_in, n_out, b0, b1);
@@ -322,7 +322,7 @@ void main() {
         return;
     }
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint k = (g << BX_LU) + lid;
+        uint k = (g << 5u) + lid;
         bool live = k < pairs;
         // The lane's pair (2k, 2k + 1) of A, B, C, folded from tin or read from it.
         uint64_t a0[BX_L], a1[BX_L], b0[BX_L], b1[BX_L], c0[BX_L], c1[BX_L];

@@ -558,18 +558,23 @@ fn dense_session_on_words_has_the_cpu_messages() {
 /// several table sizes and thresholds; and with given challenges the host's messages and tail.
 #[test]
 fn device_rounds_have_the_host_transcript() {
-    use dsig_binfield::ext::pair_products_c02;
-    use dsig_binfield::poly::fold;
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, RoundChallenges};
-
     let Some(dev) = gpu("device_rounds") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("device_rounds: skipped (no subgroup size 32 control)");
         return;
     }
+    device_rounds_have_the_host_transcript_at::<dsig_binfield::BinExt>(&dev);
+    device_rounds_have_the_host_transcript_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn device_rounds_have_the_host_transcript_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::ext::pair_products_c02;
+    use dsig_binfield::poly::fold;
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, RoundChallenges};
+
     let mut rng = SplitMix64::new(0xD0_0B1E_u64);
-    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let rand_ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     // (log n, tail threshold, words absorbed before, words drawn before them, pads, fused start)
     let mut cases = Vec::new();
     for pending in 0..=17usize {
@@ -582,8 +587,8 @@ fn device_rounds_have_the_host_transcript() {
     cases.extend([(4, 2, 2, 0, false, false), (16, 1024, 7, 2, true, false), (20, 1024, 1, 0, false, true), (13, 2, 15, 3, true, true)]);
     for (case, &(log_n, thresh, pending, drawn, padded, fused)) in cases.iter().enumerate() {
         let n = 1usize << log_n;
-        let w: Vec<BinExt> = (0..n).map(|_| if rng.next_u64() % 4 == 0 { BinExt::ZERO } else { rand_ext(&mut rng) }).collect();
-        let m: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+        let w: Vec<E> = (0..n).map(|_| if rng.next_u64() % 4 == 0 { E::ZERO } else { rand_ext(&mut rng) }).collect();
+        let m: Vec<E> = (0..n).map(|_| rand_ext(&mut rng)).collect();
         let mut t = BinTranscript::new(b"dsig-vulkan/device-rounds");
         for _ in 0..drawn {
             t.draw_word();
@@ -591,7 +596,7 @@ fn device_rounds_have_the_host_transcript() {
         for _ in 0..pending {
             t.absorb_word(b"w", rng.next_u64());
         }
-        let pads: Vec<BinExt> = if padded { (0..2 * log_n).map(|_| rand_ext(&mut rng)).collect() } else { Vec::new() };
+        let pads: Vec<E> = if padded { (0..2 * log_n).map(|_| rand_ext(&mut rng)).collect() } else { Vec::new() };
         let start = RoundChallenges::Duplex { duplex: t.device_duplex().unwrap(), pads: pads.clone() };
         // The host loop: message, padded message absorbed, challenge drawn, tables folded.
         let (mut wc, mut mc) = (w.clone(), m.clone());
@@ -600,7 +605,7 @@ fn device_rounds_have_the_host_transcript() {
             let msg = pair_products_c02(&wc, &mc);
             let sent = if padded { [msg[0] + pads[2 * round], msg[1] + pads[2 * round + 1]] } else { msg };
             t.absorb_ext(b"round", &sent);
-            let r = t.challenge_ext();
+            let r = t.challenge_field::<E>();
             wc = fold(&wc, r);
             mc = fold(&mc, r);
             msgs.push(msg);
@@ -609,9 +614,9 @@ fn device_rounds_have_the_host_transcript() {
             tables.push((wc.clone(), mc.clone()));
         }
         let mut session = if fused {
-            GpuDenseSumcheck::start_fused_round0_with_threshold(&dev, &w, &m, thresh).unwrap()
+            GpuDenseSumcheck::start_fused_round0_with_threshold(dev, &w, &m, thresh).unwrap()
         } else {
-            GpuDenseSumcheck::start_c02_with_threshold(&dev, &w, &m, thresh).unwrap()
+            GpuDenseSumcheck::start_c02_with_threshold(dev, &w, &m, thresh).unwrap()
         };
         let ran = session.run_rounds(&start).unwrap();
         let k = ran.messages.len();
@@ -626,7 +631,7 @@ fn device_rounds_have_the_host_transcript() {
             assert_eq!(ran.tail, (w.clone(), m.clone()), "{at}: host session tables");
         }
         // Given challenges: the same messages and tail, the transcript untouched.
-        let mut session = GpuDenseSumcheck::start_c02_with_threshold(&dev, &w, &m, thresh).unwrap();
+        let mut session = GpuDenseSumcheck::start_c02_with_threshold(dev, &w, &m, thresh).unwrap();
         let given = session.run_rounds(&RoundChallenges::Given(rs.clone())).unwrap();
         assert_eq!(given.messages, msgs[..k], "{at}: messages at given challenges");
         assert_eq!(given.challenges, rs[..k], "{at}: given challenges");
@@ -641,17 +646,22 @@ fn device_rounds_have_the_host_transcript() {
 /// messages of the same table built on the host.
 #[test]
 fn dense_session_on_streams_and_points_has_the_cpu_messages() {
-    use dsig_binfield::poly::{WordBitMap, fold};
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, WeightStreams};
-
     let Some(dev) = gpu("dense_session_on_streams_and_points") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("dense_session_on_streams_and_points: skipped (no subgroup size 32 control)");
         return;
     }
+    dense_session_on_streams_and_points_has_the_cpu_messages_at::<dsig_binfield::BinExt>(&dev);
+    dense_session_on_streams_and_points_has_the_cpu_messages_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn dense_session_on_streams_and_points_has_the_cpu_messages_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::sumcheck::{GpuDenseSumcheck, WeightStreams};
+
     let mut rng = SplitMix64::new(0x5EA7_2B01_u64);
-    let rand_ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let rand_ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     for log_n in [13usize, 18] {
         let n = 1usize << log_n;
         let block = 1usize << 11;
@@ -679,14 +689,14 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
         routes.extend(per_block.into_iter().flatten());
         let mut points: Vec<u32> = (0..3000).map(|_| (rng.next_u64() % n as u64) as u32).collect();
         points.extend([7, 7, 7, (n - 1) as u32, 7]);
-        let point_values: Vec<BinExt> = points.iter().map(|_| rand_ext(&mut rng)).collect();
+        let point_values: Vec<E> = points.iter().map(|_| rand_ext(&mut rng)).collect();
         let streams = WeightStreams { desc, routes, tables, block_log: 11, blocks: (n / block) as u32, points, point_values };
-        let eq6: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
+        let eq6: [E; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
         let words: Vec<u64> = (0..n).map(|i| if i % 3 == 0 { 0 } else { rng.next_u64() }).collect();
         let map = WordBitMap::new(&eq6);
-        let mut m_cpu: Vec<BinExt> = words.iter().map(|&x| map.eval(x)).collect();
+        let mut m_cpu: Vec<E> = words.iter().map(|&x| map.eval(x)).collect();
         let mut w_cpu = streams.to_vec(n);
-        let mut session = GpuDenseSumcheck::start_c02_streams_with_threshold(&dev, &streams, dsig_vulkan::wiring::BlockWords::Host(&words), &eq6, 1024).unwrap();
+        let mut session = GpuDenseSumcheck::start_c02_streams_with_threshold(dev, &streams, dsig_vulkan::wiring::BlockWords::Host(&words), &eq6, 1024).unwrap();
         for round in 0..log_n {
             let [c0, _, c2] = session.round_pair_products().unwrap();
             assert_eq!([c0, c2], dsig_binfield::ext::pair_products_c02(&w_cpu, &m_cpu), "log_n={log_n} round={round}");
@@ -708,23 +718,28 @@ fn dense_session_on_streams_and_points_has_the_cpu_messages() {
 /// terms whose ops' counts are not their numbers of terms are reported.
 #[test]
 fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
-    use dsig_binfield::poly::{WordBitMap, fold};
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::wiring::{BlockExpand, BlockPlan, BlockWords, CopyLists, KEYS, Overflow, RAW_OTHER, RowTerms, WiringBlocks};
-    use std::collections::{BTreeMap, BTreeSet};
-
     let Some(dev) = gpu("wiring_blocks") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("wiring_blocks: skipped (no subgroup size 32 control)");
         return;
     }
+    wiring_blocks_have_the_cpu_entries_sums_and_messages_at::<dsig_binfield::BinExt>(&dev);
+    wiring_blocks_have_the_cpu_entries_sums_and_messages_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn wiring_blocks_have_the_cpu_entries_sums_and_messages_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::wiring::{BlockExpand, BlockPlan, BlockWords, CopyLists, KEYS, Overflow, RAW_OTHER, RowTerms, WiringBlocks};
+    use std::collections::{BTreeMap, BTreeSet};
+
     let mut rng = SplitMix64::new(0x0517_2026_u64);
-    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     // (first bit, vars, packed slot); the table has 20,480 bits.
     let blocks = [(0u32, 14u32, Some(0u32)), (16384, 10, None), (17408, 10, Some(1)), (18432, 11, Some(2))];
     let cover: Vec<(u32, u32, Option<u32>)> = blocks.iter().map(|&(f, v, s)| (f, f + (1 << v) - 1, s)).collect();
     let bits = 20480u64;
-    let tables: Vec<BinExt> = (0..400).map(|_| ext(&mut rng)).collect();
+    let tables: Vec<E> = (0..400).map(|_| ext(&mut rng)).collect();
     let factors = [(0u32, 100u32, 3u32), (16, 250, 2)];
     let words_list: Vec<u32> = (0..2 * 1000).map(|_| (rng.next_u64() % (bits / 64)) as u32).collect();
     let mut subwords_list = Vec::new();
@@ -770,7 +785,7 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     }
     let lists = CopyLists { words: &words_list, subwords: &subwords_list, factors };
     let ranges: Vec<(u32, u32)> = cover.iter().map(|c| (c.0, c.1)).collect();
-    let (mut device, touched) = WiringBlocks::touch(&dev, Some(lists), &ranges).unwrap();
+    let (mut device, touched) = WiringBlocks::touch(dev, Some(lists), &ranges).unwrap();
     assert_eq!(touched, want_touched, "blocks the runs meet");
     let slots: Vec<Option<u32>> = cover.iter().map(|c| c.2).collect();
     let counts = device.count(&slots, 3).unwrap();
@@ -847,9 +862,9 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
             }
         }
         assert_eq!(block.raw, groups.keys().copied().collect::<Vec<_>>(), "slot {slot} raw groups");
-        let mut want = vec![BinExt::ZERO; 64 * groups.len()];
-        let scales: Vec<BinExt> = groups.keys().map(|_| ext(&mut rng)).collect();
-        let mut w_cpu = vec![BinExt::ZERO; w.len()];
+        let mut want = vec![E::ZERO; 64 * groups.len()];
+        let scales: Vec<E> = groups.keys().map(|_| ext(&mut rng)).collect();
+        let mut w_cpu = vec![E::ZERO; w.len()];
         for (g, entries) in groups.values().enumerate() {
             for e in entries {
                 let v = tables[e[1] as usize] * tables[e[2] as usize];
@@ -862,9 +877,9 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
             }
         }
         assert_eq!(block.sums, want, "slot {slot} cross sums");
-        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let eq6: [E; 64] = core::array::from_fn(|_| ext(&mut rng));
         let map = WordBitMap::new(&eq6);
-        let mut m_cpu: Vec<BinExt> = w.iter().map(|&x| map.eval(x)).collect();
+        let mut m_cpu: Vec<E> = w.iter().map(|&x| map.eval(x)).collect();
         let tail = if slot == 1 { 1024 } else { 4 };
         let mut session = device.sumcheck(slot, &scales, &eq6, tail).unwrap();
         for round in 0..w.len().trailing_zeros() {
@@ -881,7 +896,7 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
     let mut wrong = op_counts.clone();
     wrong[0].2 -= 1;
     wrong[1].2 += 1;
-    let (mut device, _) = WiringBlocks::touch(&dev, None, &[(0, 256 * 64 - 1)]).unwrap();
+    let (mut device, _) = WiringBlocks::touch(dev, None, &[(0, 256 * 64 - 1)]).unwrap();
     device.count(&[Some(0)], 1).unwrap();
     let plan = BlockPlan { words: BlockWords::Host(&words[0]), host: Vec::new(), expand: Some(BlockExpand { runs: Vec::new(), rows: vec![RowTerms { terms: &terms, offsets: &offsets, sides: 3, a_at, b_at, ops: wrong }] }) };
     assert!(device.place(&[plan], &tables).is_err(), "ops' counts that are not their terms'");
@@ -892,16 +907,21 @@ fn wiring_blocks_have_the_cpu_entries_sums_and_messages() {
 /// its two factors, with and without a live mask and a `C` side.
 #[test]
 fn zerocheck_bit_sums_have_the_cpu_sums() {
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::zerocheck::{BIT_SUM_POINTS, ZerocheckWords};
-
     let Some(dev) = gpu("zerocheck_bit_sums") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("zerocheck_bit_sums: skipped (no subgroup size 32 control)");
         return;
     }
+    zerocheck_bit_sums_have_the_cpu_sums_at::<dsig_binfield::BinExt>(&dev);
+    zerocheck_bit_sums_have_the_cpu_sums_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn zerocheck_bit_sums_have_the_cpu_sums_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::zerocheck::{BIT_SUM_POINTS, ZerocheckWords};
+
     let mut rng = SplitMix64::new(0xB175_2026_u64);
-    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     // The bit polynomial of `word` at the point `v` (digit 2: the sum of both halves, or zero).
     let at = |word: u64, v: usize, leading: bool| -> bool {
         let (mut base, mut free, mut v) = (0usize, 0usize, v);
@@ -933,10 +953,10 @@ fn zerocheck_bit_sums_have_the_cpu_sums() {
         let a: Vec<u64> = (0..rows).map(|i| word(&mut rng, i)).collect();
         let b: Vec<u64> = (0..rows).map(|i| word(&mut rng, i + 1)).collect();
         let c: Vec<u64> = if has_c { (0..rows).map(|i| word(&mut rng, i + 2)).collect() } else { Vec::new() };
-        let lo: Vec<BinExt> = (0..1usize << lo_log).map(|_| ext(&mut rng)).collect();
-        let hi: Vec<BinExt> = (0..hi_len).map(|_| ext(&mut rng)).collect();
+        let lo: Vec<E> = (0..1usize << lo_log).map(|_| ext(&mut rng)).collect();
+        let hi: Vec<E> = (0..hi_len).map(|_| ext(&mut rng)).collect();
         let mask: Vec<u64> = live.map_or(Vec::new(), |p| (0..(1usize << p).div_ceil(64)).map(|_| rng.next_u64()).collect());
-        let mut want = vec![BinExt::ZERO; BIT_SUM_POINTS];
+        let mut want = vec![E::ZERO; BIT_SUM_POINTS];
         for row in 0..rows {
             if let Some(p) = live {
                 let i = row & ((1 << p) - 1);
@@ -952,7 +972,7 @@ fn zerocheck_bit_sums_have_the_cpu_sums() {
                 }
             }
         }
-        let words = ZerocheckWords::upload(&dev, &a, &b, &c).unwrap();
+        let words = ZerocheckWords::upload(dev, &a, &b, &c).unwrap();
         let got = words.bit_sums(&lo, &hi, live.map(|p| (&mask[..], p))).unwrap();
         assert_eq!(got, want, "lo 2^{lo_log}, {hi_len} high, C {has_c}, live {live:?}");
     }
@@ -1018,42 +1038,47 @@ fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
 
 #[test]
 fn weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages() {
-    use dsig_binfield::poly::{WordBitMap, fold};
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::zerocheck::GpuZerocheck;
-
     let Some(dev) = gpu("weighted_zerocheck_rounds") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("weighted_zerocheck_rounds: skipped (no subgroup size 32 control)");
         return;
     }
+    weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages_at::<dsig_binfield::BinExt>(&dev);
+    weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::poly::{WordBitMap, fold};
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::zerocheck::GpuZerocheck;
+
     let mut rng = SplitMix64::new(0x7AB1_E0E5_u64);
-    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     // `sum_k E(n) (A(n) B(n) + C(n))` at the nodes n = 0..=3, each side evaluated as
     // `x(n) = x_{2k} + n (x_{2k} + x_{2k+1})` with `n` the GF(2^64) element `n`.
-    let message = |t: &[Vec<BinExt>; 3], e: &[BinExt]| -> [BinExt; 4] {
+    let message = |t: &[Vec<E>; 3], e: &[E]| -> [E; 4] {
         core::array::from_fn(|n| {
-            let node = BinExt::from_gf64(GF2_64(n as u64));
-            let at = |x: &[BinExt], k: usize| x[2 * k] + node * (x[2 * k] + x[2 * k + 1]);
-            (0..e.len() / 2).fold(BinExt::ZERO, |acc, k| {
-                let c = if t[2].is_empty() { BinExt::ZERO } else { at(&t[2], k) };
+            let node = E::from_gf64(GF2_64(n as u64));
+            let at = |x: &[E], k: usize| x[2 * k] + node * (x[2 * k] + x[2 * k + 1]);
+            (0..e.len() / 2).fold(E::ZERO, |acc, k| {
+                let c = if t[2].is_empty() { E::ZERO } else { at(&t[2], k) };
                 acc + at(e, k) * (at(&t[0], k) * at(&t[1], k) + c)
             })
         })
     };
     for (vars, with_c) in [(7usize, true), (11, false), (15, true)] {
         let n = 1usize << vars;
-        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let eq6: [E; 64] = core::array::from_fn(|_| ext(&mut rng));
         let mut word = |i: usize| match i % 7 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() };
         let a: Vec<u64> = (0..n).map(&mut word).collect();
         let b: Vec<u64> = (0..n).map(&mut word).collect();
         let c: Vec<u64> = if with_c { (0..n).map(&mut word).collect() } else { Vec::new() };
         // A weight that is zero on runs of rows, as on the padding rows of a template layout.
-        let mut e: Vec<BinExt> = (0..n).map(|i| if i % 13 < 4 { BinExt::ZERO } else { ext(&mut rng) }).collect();
+        let mut e: Vec<E> = (0..n).map(|i| if i % 13 < 4 { E::ZERO } else { ext(&mut rng) }).collect();
         let map = WordBitMap::new(&eq6);
-        let mut t: [Vec<BinExt>; 3] = [&a, &b, &c].map(|w| w.iter().map(|&x| map.eval(x)).collect());
-        let mut z = GpuZerocheck::start_words_weighted(&dev, &a, &b, &c, &eq6, &e).unwrap();
-        assert!(z.sums(&[BinExt::ONE], &[BinExt::ONE]).is_err(), "a weighted session takes no eq factors");
+        let mut t: [Vec<E>; 3] = [&a, &b, &c].map(|w| w.iter().map(|&x| map.eval(x)).collect());
+        let mut z = GpuZerocheck::start_words_weighted(dev, &a, &b, &c, &eq6, &e).unwrap();
+        assert!(z.sums(&[E::ONE], &[E::ONE]).is_err(), "a weighted session takes no eq factors");
         assert_eq!(z.sums_weighted().unwrap(), message(&t, &e), "vars={vars} first message");
         for round in 0..vars - 2 {
             let r = ext(&mut rng);
@@ -1077,33 +1102,38 @@ fn weighted_zerocheck_rounds_on_the_gpu_have_the_cpu_messages() {
 
 #[test]
 fn live_row_weight_built_on_the_gpu_is_the_masked_eq_table() {
-    use dsig_binfield::poly::{eq_table, fold};
-    use dsig_binfield::{BinExt, GF2_64};
-    use dsig_vulkan::zerocheck::GpuZerocheck;
-
     let Some(dev) = gpu("live_row_weight") else { return };
     if !dev.info().has_subgroup_size_control_32 {
         eprintln!("live_row_weight: skipped (no subgroup size 32 control)");
         return;
     }
+    live_row_weight_built_on_the_gpu_is_the_masked_eq_table_at::<dsig_binfield::BinExt>(&dev);
+    live_row_weight_built_on_the_gpu_is_the_masked_eq_table_at::<dsig_binfield::BinExt192>(&dev);
+}
+
+fn live_row_weight_built_on_the_gpu_is_the_masked_eq_table_at<E: dsig_binfield::ChallengeField>(dev: &Device) {
+    use dsig_binfield::poly::{eq_table, fold};
+    use dsig_binfield::GF2_64;
+    use dsig_vulkan::zerocheck::GpuZerocheck;
+
     let mut rng = SplitMix64::new(0x11FE_0E16_u64);
-    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let ext = |rng: &mut SplitMix64| E::from_words(&(0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect::<Vec<_>>());
     // (rows, low factor variables, mask period): one period, and a mask repeated over lanes.
     for (vars, lo_vars, period_log) in [(9usize, 4usize, 9u32), (14, 12, 14), (13, 5, 10)] {
         let n = 1usize << vars;
-        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let eq6: [E; 64] = core::array::from_fn(|_| ext(&mut rng));
         let words = |rng: &mut SplitMix64| -> Vec<u64> { (0..n).map(|_| rng.next_u64()).collect() };
         let (a, b, c) = (words(&mut rng), words(&mut rng), words(&mut rng));
-        let tau: Vec<BinExt> = (0..vars).map(|_| ext(&mut rng)).collect();
+        let tau: Vec<E> = (0..vars).map(|_| ext(&mut rng)).collect();
         let period = 1usize << period_log;
         let live: Vec<u64> = (0..period.div_ceil(64)).map(|_| rng.next_u64()).collect();
         let is_live = |i: usize| (live[(i % period) / 64] >> (i % 64)) & 1 == 1;
         let eq = eq_table(&tau);
-        let e: Vec<BinExt> = (0..n).map(|i| if is_live(i) { eq[i] } else { BinExt::ZERO }).collect();
+        let e: Vec<E> = (0..n).map(|i| if is_live(i) { eq[i] } else { E::ZERO }).collect();
         let (lo, hi) = (eq_table(&tau[..lo_vars]), eq_table(&tau[lo_vars..]));
-        let mut z = GpuZerocheck::start_words_live(&dev, &a, &b, &c, &eq6, (&lo, &hi), &live, period_log).unwrap();
+        let mut z = GpuZerocheck::start_words_live(dev, &a, &b, &c, &eq6, (&lo, &hi), &live, period_log).unwrap();
         assert_eq!(z.weight().unwrap(), e, "vars={vars} weight");
-        let mut want = GpuZerocheck::start_words_weighted(&dev, &a, &b, &c, &eq6, &e).unwrap();
+        let mut want = GpuZerocheck::start_words_weighted(dev, &a, &b, &c, &eq6, &e).unwrap();
         assert_eq!(z.sums_weighted().unwrap(), want.sums_weighted().unwrap(), "vars={vars} first message");
         let r = ext(&mut rng);
         assert_eq!(z.bind_weighted(r, true).unwrap(), want.bind_weighted(r, true).unwrap(), "vars={vars} second message");

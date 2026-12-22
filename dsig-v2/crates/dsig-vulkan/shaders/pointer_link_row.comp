@@ -144,7 +144,7 @@ void main() {
         bx_zero(p1);
         bx_zero(pi);
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
-            uint j = (g << BX_LU) + lid;
+            uint j = (g << 5u) + lid;
             bool act = j < pc.pairs;
             uint64_t c0[BX_L], c1[BX_L], m0[BX_L], m1[BX_L], dx[BX_L];
             bool cnz = load_pair(c_base, j, act, c0, dx);
@@ -189,7 +189,7 @@ void main() {
         }
         barrier();
         for (uint g = first_sg; g < total_sgs; g += stride_sgs) {
-            uint j = (g << BX_LU) + lid;
+            uint j = (g << 5u) + lid;
             bool act = j < pc.pairs;
             uint64_t en0[BX_L], den[BX_L];
             if (!en_all_one) {
@@ -257,7 +257,7 @@ void main() {
     uint all_sgs = pc.num_tables * total_sgs;
     for (uint g = first_sg; g < all_sgs; g += stride_sgs) {
         uint t_idx = g / total_sgs;
-        uint j = ((g - t_idx * total_sgs) << BX_LU) + lid;
+        uint j = ((g - t_idx * total_sgs) << 5u) + lid;
         bool act = j < pc.pairs;
         uint64_t e0[BX_L], dx[BX_L], p[BX_L];
         load_pair(t_idx * pc.in_stride, j, act, e0, dx);

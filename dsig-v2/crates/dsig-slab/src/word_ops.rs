@@ -4629,10 +4629,9 @@ struct OuterRegion<E: ChallengeField> {
 
 /// The three sides of `sys`'s rows in every lane of `seg_words` ([`WordSystem::eval_lane_rows`]):
 /// on the device that holds the segment, when it takes the region, else on the host.
-fn lane_sides<E: ChallengeField>(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
+fn lane_sides(sys: &WordSystem, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> ([Vec<u64>; 3], Option<RegionWords>) {
     #[cfg(feature = "vulkan")]
     if num_lanes << row_vars >= DENSE_ALONE
-        && crate::gpu::products_on_device::<E>()
         && let Some(words) = crate::gpu::maybe_lane_rows(seg_words, lane_stride, num_lanes, row_vars, || sys.device_rows())
     {
         return (Default::default(), Some(words));
@@ -4751,7 +4750,7 @@ fn prove_joint_outer<E: ChallengeField>(
         // A region the device takes uploads its words once: its bit sums run there and its
         // session starts there from the same words after the six bit rounds.
         #[cfg(feature = "vulkan")]
-        let words = if reg.device.is_some() { reg.device.take() } else if crate::gpu::products_on_device::<E>() { crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words) } else { None };
+        let words = reg.device.take().or_else(|| crate::gpu::maybe_upload_zerocheck_words(&reg.a_words, &reg.b_words, &reg.c_words));
         #[cfg(not(feature = "vulkan"))]
         let words: Option<RegionWords> = reg.device.take();
         let reg_acc = match &words {
@@ -5504,7 +5503,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
 
         let mut phase = crate::slab::PhaseTimer::start();
         // The product rows' `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
-        let ([a_words, b_words, c_words], device) = lane_sides::<BinExt>(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
+        let ([a_words, b_words, c_words], device) = lane_sides(&self.rows.prod, seg_words, lane_stride, num_lanes, rv);
         phase.lap("simd word_and: row words");
 
         // Every row of the row space is weighed: a padding row's sides are zero, so it holds.
@@ -5914,7 +5913,7 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             let lv = r.lane_vars;
             let lane_stride = 1usize << wv;
             let num_lanes = 1usize << lv;
-            let ([a_words, b_words, c_words], device) = lane_sides::<BinExt>(r.system, seg_words, lane_stride, num_lanes, rv);
+            let ([a_words, b_words, c_words], device) = lane_sides(r.system, seg_words, lane_stride, num_lanes, rv);
             let w_m = BIT_VARS + rv + lv;
             packed_regions.push(OuterRegion {
                 w_m,

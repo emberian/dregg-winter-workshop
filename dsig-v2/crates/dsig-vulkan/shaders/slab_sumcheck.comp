@@ -148,7 +148,7 @@ void main() {
 
     if (pc.mode == 0u) {
         for (uint g = sg_global; g < total_sg; g += sg_stride) {
-            uint i = (g << BX_LU) + lid;
+            uint i = (g << 5u) + lid;
             bool live = i < pc.count;
             uint64_t a[BX_L], b[BX_L], o[BX_L];
             load_w(i, live, a);
@@ -162,7 +162,7 @@ void main() {
     if (pc.mode == 3u) {
         bool fold_m = (pc.flags & 1u) == 0u;
         for (uint g = sg_global; g < total_sg; g += sg_stride) {
-            uint p = (g << BX_LU) + lid;
+            uint p = (g << 5u) + lid;
             bool live = p < pc.count;
             uint64_t x0[BX_L], x1[BX_L], o[BX_L];
             load_w(2u * p, live, x0);
@@ -184,7 +184,7 @@ void main() {
     bx_zero(c1);
     bx_zero(c2);
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
-        uint p = (g << BX_LU) + lid;
+        uint p = (g << 5u) + lid;
         bool live = p < pc.count;
         uint64_t w0[BX_L], w1[BX_L], m0[BX_L], m1[BX_L];
         if (pc.mode == 1u) {
