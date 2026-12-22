@@ -110,8 +110,7 @@ fn batch_deployed_params_match_lean_ecfft_schedules() {
     let p256_log_deg = |profile, dest| match (profile, dest) {
         (Everyday80, Chain) => 12,
         (Everyday80, Offchain) => 13,
-        (Standard128, Chain) => 13,
-        (Standard128, Offchain) => 14,
+        (Standard128, Chain | Offchain) => 13,
     };
     let mut expected = Vec::new();
     // `batchSchedules`.

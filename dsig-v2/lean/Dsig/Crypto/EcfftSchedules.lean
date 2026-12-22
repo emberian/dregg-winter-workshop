@@ -150,7 +150,7 @@ def p256BatchLogDeg80 : Destination → Nat
 
 def p256BatchLogDeg128 : Destination → Nat
   | .chain => 13
-  | .offchain => 14
+  | .offchain => 13
 
 def p256Batch80 (d : Destination) : CircleBaseFoldSchedule :=
   { batch80 d Dsig.Emit.P256.p256P (p256BatchLogDeg80 d) with name := s!"circle-p256-batch-everyday80-{d.code}" }
@@ -321,7 +321,7 @@ circle-p256 name=ecfft25519-batch-standard128-offchain profile=1 log_deg=22 log_
 circle-p256 name=ecfft-bls381-batch-everyday80-offchain profile=0 log_deg=22 log_inv_rate=2 fold0=4 queries=203 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=4 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=ecfft-bls381-batch-standard128-offchain profile=1 log_deg=22 log_inv_rate=2 fold0=4 queries=266 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=circle-p256-batch-everyday80-offchain profile=0 log_deg=13 log_inv_rate=2 fold0=4 queries=203 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=4 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=2
-circle-p256 name=circle-p256-batch-standard128-offchain profile=1 log_deg=14 log_inv_rate=2 fold0=4 queries=266 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=3
+circle-p256 name=circle-p256-batch-standard128-offchain profile=1 log_deg=13 log_inv_rate=2 fold0=4 queries=266 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=2
 
 -/
 #guard_msgs in
