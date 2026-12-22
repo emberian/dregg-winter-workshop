@@ -906,6 +906,15 @@ impl ApprovedHidingPayload for dsig_twist::SharedProof {
     }
 }
 
+impl payload_seal::Sealed for crate::twist::TwistLaneProof {}
+impl ApprovedHidingPayload for crate::twist::TwistLaneProof {
+    /// The digit widths and cycle count are public shape; every field element is sent through
+    /// the channel.
+    fn payload_field_count(&self) -> Option<usize> {
+        Some(self.proof.field_count())
+    }
+}
+
 impl payload_seal::Sealed for crate::aligned_link::AlignedLinkProof {}
 impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
     fn payload_field_count(&self) -> Option<usize> {

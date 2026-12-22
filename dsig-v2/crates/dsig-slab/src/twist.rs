@@ -515,6 +515,302 @@ impl CoVerifier for TwistPortCo {
 }
 
 // ------------------------------------------------------------------------------------------------
+// One address per cycle on cells of a host lane segment
+// ------------------------------------------------------------------------------------------------
+
+/// Words of a lane cell.
+pub const LANE_CELL_WORDS: usize = 4;
+/// The increment `wv ^ rv` of the access (zero when it is disabled).
+pub const LANE_CELL_INC: usize = 0;
+/// The digits' stored one-hot indicators: bit `row_offset(i) - 64 + s` is "digit `i` is `s + 1`".
+pub const LANE_CELL_OH: usize = 1;
+/// The word read (zero when the access is disabled).
+pub const LANE_CELL_RV: usize = 2;
+/// The address word: its low bits the address of an enabled access, bit 63 set when disabled.
+pub const LANE_CELL_T: usize = 3;
+
+/// The one-address parameters of a lane port with the one-hot digit widths `digits` (low first)
+/// and `2^log_t` cycles. The Twist address has `sum digits` bits: all but the top one address
+/// the port's memory, the top one is the null flag of a disabled access. Every digit is at
+/// least two bits wide (a one-bit digit has no link to the host's address word), and the
+/// digits' stored indicators fit one word beside the increment (`row_vars = 7`).
+pub fn lane_params(digits: &[usize], log_t: usize) -> Result<TwistParams, TwistError> {
+    if digits.iter().any(|&w| w < 2) {
+        return Err(TwistError::Params("a lane port's digits are one-hot: at least two bits each"));
+    }
+    let p = TwistParams::with_digits(digits.iter().sum(), log_t, digits.to_vec())?.with_shared_address();
+    if p.row_vars() != 7 {
+        return Err(TwistError::Params("a lane port's digit indicators fit one word"));
+    }
+    Ok(p)
+}
+
+/// The Twist address a cell's `T` word names: its low `log_k - 1` bits, and bit 63 as the top
+/// (null) bit.
+pub fn lane_address(p: &TwistParams, t_word: u64) -> u32 {
+    let k = p.log_k - 1;
+    ((t_word & ((1u64 << k) - 1)) | ((t_word >> 63) << k)) as u32
+}
+
+/// The `oh` word of a cell whose Twist address is `address`.
+pub fn lane_oh_word(p: &TwistParams, address: u32) -> u64 {
+    (0..p.d()).fold(0u64, |oh, i| {
+        let v = (address as usize >> p.digit_offset(i)) & ((1 << p.digits[i]) - 1);
+        if v == 0 { oh } else { oh | 1 << (p.row_offset(i) - 64 + v - 1) }
+    })
+}
+
+/// A lane port's proof with the digit widths and cycle count that fix its shape, so a receiver
+/// decodes it before it knows the port ([`TwistLaneCo`] refuses one of another shape than its own).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistLaneProof {
+    pub digits: Vec<usize>,
+    pub log_t: usize,
+    pub proof: dsig_twist::SharedProof,
+}
+
+impl TwistLaneProof {
+    /// A header of whole 64-bit words (`d`, `log_t`, the `d` digit widths, zeros), then the
+    /// one-address proof's field elements.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![self.digits.len() as u8, self.log_t as u8];
+        out.extend(self.digits.iter().map(|&w| w as u8));
+        out.resize(out.len().next_multiple_of(8), 0);
+        out.extend(self.proof.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&d, &log_t) = (bytes.first()?, bytes.get(1)?);
+        let header = (2 + d as usize).next_multiple_of(8);
+        let (head, body) = bytes.split_at_checked(header)?;
+        let (digits, pad) = head[2..].split_at(d as usize);
+        if pad.iter().any(|&b| b != 0) {
+            return None;
+        }
+        let digits: Vec<usize> = digits.iter().map(|&w| w as usize).collect();
+        let params = lane_params(&digits, log_t as usize).ok()?;
+        let proof = dsig_twist::SharedProof::from_bytes(&params, body)?;
+        Some(Self { digits, log_t: log_t as usize, proof })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        (2 + self.digits.len()).next_multiple_of(8) + dsig_binfield::BIN_EXT_BYTES * self.proof.field_count()
+    }
+}
+
+/// One-address Twist whose cycle table is a block of cells in the lanes of a host segment
+/// (`panzk-zkvm`'s `sem_vm` regions): nothing is committed for it but the host's own words.
+///
+/// The host segment has `6 + word_vars + lane_vars` variables: bit `u` of word `x` of lane `j`
+/// at `u + 64 (x + 2^word_vars j)`. Cycle `s + 2^slot_vars j` is the cell at words
+/// `base + 4 s ..` of lane `j`: [`LANE_CELL_INC`], [`LANE_CELL_OH`], [`LANE_CELL_RV`],
+/// [`LANE_CELL_T`]. The first two are a row of the one-address row table ([`ColumnId::Row`],
+/// `row_vars = 7`); `rv` and the bits of `T` are the consumer's columns ([`ColumnId::Rv`],
+/// [`ColumnId::RaBit`]: address bit `b` is bit `b` of `T`, the top one bit 63). Every claim of the
+/// argument is one point claim on the table.
+///
+/// The host's rows make a disabled access's cell `(inc, rv, T) = (0, 0, 1 << 63)`: its address
+/// lies in the upper half of the Twist memory, which no cycle writes, so it reads zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistLaneCo {
+    pub params: TwistParams,
+    pub init: Init,
+    pub host: SegId,
+    pub word_vars: usize,
+    pub lane_vars: usize,
+    /// The first word of the block in a lane, a multiple of `4 << slot_vars`.
+    pub base: usize,
+    pub slot_vars: usize,
+}
+
+impl TwistLaneCo {
+    /// The port on the cells `base + 4 s`, `s < 2^slot_vars`, of every lane of `host`. `init` is
+    /// public: zero, or an image of `2^(sum digits)` words whose upper half is zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        layout: &Layout,
+        host: SegId,
+        word_vars: usize,
+        lane_vars: usize,
+        base: usize,
+        slot_vars: usize,
+        digits: &[usize],
+        init: Init,
+    ) -> Result<Self, TwistError> {
+        let params = lane_params(digits, slot_vars + lane_vars)?;
+        if host.0 >= layout.segments().len() || layout.segment(host).vars != 6 + word_vars + lane_vars {
+            return Err(TwistError::Shape);
+        }
+        if word_vars < 2 + slot_vars || word_vars >= usize::BITS as usize {
+            return Err(TwistError::Params("a lane port's block lies inside the lane"));
+        }
+        let block = LANE_CELL_WORDS << slot_vars;
+        if !base.is_multiple_of(block) || base.checked_add(block).is_none_or(|end| end > 1 << word_vars) {
+            return Err(TwistError::Params("a lane port's block is aligned to its size inside the lane"));
+        }
+        match &init {
+            Init::Zero => {}
+            Init::Image(words) => {
+                let k = 1usize << params.log_k;
+                if words.len() != k || words[k / 2..].iter().any(|&w| w != 0) {
+                    return Err(TwistError::Params("a lane port's initial image is zero on its null half"));
+                }
+            }
+            Init::Committed(_) => return Err(TwistError::Params("a lane port's initial memory is public")),
+        }
+        Ok(Self { params, init, host, word_vars, lane_vars, base, slot_vars })
+    }
+
+    /// Cycles: `2^(slot_vars + lane_vars)`.
+    pub fn cycles(&self) -> usize {
+        1 << self.params.log_t
+    }
+
+    /// The host segment's word that holds `offset` of cycle `cycle`'s cell.
+    pub fn cell_word(&self, cycle: usize, offset: usize) -> usize {
+        let (slot, lane) = (cycle & ((1 << self.slot_vars) - 1), cycle >> self.slot_vars);
+        (lane << self.word_vars) + self.base + LANE_CELL_WORDS * slot + offset
+    }
+
+    /// The trace the host's words hold: each cycle's address from its `T` word, the word read
+    /// and the increment.
+    pub fn witness_of(&self, host_words: &[u64]) -> TwistWitness {
+        let t = self.cycles();
+        let at = |c: usize, o: usize| host_words[self.cell_word(c, o)];
+        let ra: Vec<u32> = (0..t).map(|c| lane_address(&self.params, at(c, LANE_CELL_T))).collect();
+        let rv: Vec<u64> = (0..t).map(|c| at(c, LANE_CELL_RV)).collect();
+        let inc: Vec<u64> = (0..t).map(|c| at(c, LANE_CELL_INC)).collect();
+        let wv = rv.iter().zip(&inc).map(|(r, i)| r ^ i).collect();
+        TwistWitness { wa: ra.clone(), ra, rv, wv, inc }
+    }
+
+    fn witness(&self, table: &Bits<'_>) -> TwistWitness {
+        self.witness_of(table.segment(self.host))
+    }
+
+    /// Write a one-address trace into the cells (`words` is the whole table). The host's own
+    /// solver fills them in `sem_vm`; this serves tables assembled by hand.
+    pub fn fill_cells(&self, layout: &Layout, w: &TwistWitness, words: &mut [u64]) -> Result<(), TwistError> {
+        let t = self.cycles();
+        if w.ra.len() != t || w.rv.len() != t || w.inc.len() != t {
+            return Err(TwistError::Shape);
+        }
+        let k = self.params.log_k - 1;
+        let host = &mut words[layout.word_range(self.host)];
+        for c in 0..t {
+            if w.ra[c] as usize >> self.params.log_k != 0 {
+                return Err(TwistError::Address);
+            }
+            let a = u64::from(w.ra[c]);
+            host[self.cell_word(c, LANE_CELL_INC)] = w.inc[c];
+            host[self.cell_word(c, LANE_CELL_OH)] = lane_oh_word(&self.params, w.ra[c]);
+            host[self.cell_word(c, LANE_CELL_RV)] = w.rv[c];
+            host[self.cell_word(c, LANE_CELL_T)] = (a & ((1 << k) - 1)) | ((a >> k) << 63);
+        }
+        Ok(())
+    }
+
+    /// The host segment's point for the bit coordinates `bit`, the cell offset's two bits and a
+    /// cycle point (slot variables, then lane variables).
+    fn host_point(&self, bit: &[BinExt], offset: [BinExt; 2], cycle: &[BinExt]) -> Vec<BinExt> {
+        let (slot, lane) = cycle.split_at(self.slot_vars);
+        let fixed = self.base >> (2 + self.slot_vars);
+        let mut z = Vec::with_capacity(6 + self.word_vars + self.lane_vars);
+        z.extend_from_slice(bit);
+        z.extend(offset);
+        z.extend_from_slice(slot);
+        z.extend((0..self.word_vars - 2 - self.slot_vars).map(|i| BinExt::from_bit((fixed >> i) & 1 == 1)));
+        z.extend_from_slice(lane);
+        z
+    }
+
+    fn lift_point(&self, layout: &Layout, column: ColumnId, point: &[BinExt]) -> Result<Vec<BinExt>, TwistError> {
+        if point.len() != self.params.column_vars(column) {
+            return Err(TwistError::Shape);
+        }
+        let (zero, one) = (BinExt::ZERO, BinExt::ONE);
+        let z = match column {
+            // Row entry `y = u + 64 o`, `o` the increment or the indicator word.
+            ColumnId::Row => self.host_point(&point[..6], [point[6], zero], &point[7..]),
+            ColumnId::Rv => self.host_point(&point[..6], [zero, one], &point[6..]),
+            ColumnId::RaBit(b) => {
+                if b >= self.params.log_k {
+                    return Err(TwistError::Shape);
+                }
+                let u = if b + 1 == self.params.log_k { 63 } else { b };
+                let bit: Vec<BinExt> = (0..6).map(|i| BinExt::from_bit((u >> i) & 1 == 1)).collect();
+                self.host_point(&bit, [one, one], point)
+            }
+            _ => return Err(TwistError::Params("a lane port has a row table and the host's columns")),
+        };
+        Ok(layout.lift(self.host, &z))
+    }
+
+    fn bind_header(&self, h: &mut PublicHeader<'_>) -> Result<(), TwistError> {
+        let mut bytes = self.params.descriptor();
+        for v in [self.host.0, self.word_vars, self.lane_vars, self.base, self.slot_vars] {
+            bytes.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        h.absorb_header(b"dsig-spine/twist-lane", &bytes);
+        dsig_twist::bind_shared_header(&self.params, &self.init, None, &mut HeaderBridge(h))
+    }
+}
+
+impl Coprocessor for TwistLaneCo {
+    type Proof = TwistLaneProof;
+    type Error = TwistError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape {
+            sends: dsig_twist::shared_hidden_sends(&self.params, None),
+            products: dsig_twist::shared_hidden_products(&self.params),
+        }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(TwistLaneProof, Vec<Claim>), TwistError> {
+        tx.bind_public_header(|h| self.bind_header(h))?;
+        let (proof, claims, _) =
+            dsig_twist::prove_shared_with_channel(&self.params, &self.init, &self.witness(table), None, &mut TxBridge(tx))?;
+        let claims = claims.iter().map(|c| Ok((self.lift_point(table.layout, c.column, &c.point)?, c.value))).collect::<Result<_, _>>()?;
+        Ok((TwistLaneProof { digits: self.params.digits.clone(), log_t: self.params.log_t, proof }, claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &TwistLaneProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, TwistError> {
+        if proof.digits != self.params.digits || proof.log_t != self.params.log_t {
+            return Err(TwistError::Shape);
+        }
+        self.bind_header(&mut PublicHeader::new(t))?;
+        let claims = dsig_twist::verify_shared_with_algebra(&self.params, &self.init, None, &proof.proof, &mut AlgebraBridge(a), t)?;
+        claims.into_iter().map(|(col, pt, val)| Ok((self.lift_point(layout, col, &pt)?, val))).collect()
+    }
+}
+
+impl CoProver for TwistLaneCo {
+    type Proof = TwistLaneProof;
+    type Error = TwistError;
+
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(TwistLaneProof, Vec<Claim>), TwistError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for TwistLaneCo {
+    type Proof = TwistLaneProof;
+    type Error = TwistError;
+
+    fn verify(&self, layout: &Layout, proof: &TwistLaneProof, t: &mut BinTranscript) -> Result<Vec<Claim>, TwistError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Zero-knowledge committed `umem` continuation chaining (`Init_Commit -> Final_Commit`)
 // ------------------------------------------------------------------------------------------------
 
@@ -1133,5 +1429,145 @@ mod tests {
             let opening = dsig_twist::open_umem_uniform(st, &claims[s], &mut BinTranscript::new(&label)).unwrap();
             dsig_twist::verify_umem_uniform(p.log_k, root, &claims[s], &opening, profile, dest, &mut BinTranscript::new(&label)).unwrap();
         }
+    }
+
+    /// A table with a host segment of 8 lanes of 32 words and another segment, both random, a
+    /// lane port on the two cells at words `8..16` of every lane, and a consistent trace in its
+    /// cells: cycle 0 writes word 3, cycle 1 reads it, and of the rest a quarter are disabled
+    /// (the null address, nothing read or written) and the others read or write one of six words.
+    fn lane_fixture(digits: &[usize], seed: u64) -> (Layout, TwistLaneCo, Vec<u64>, TwistWitness) {
+        let (wv, lv, sv, base) = (5, 3, 1, 8);
+        let layout = Layout::new(&[("other", 6 + 4), ("host", 6 + wv + lv)]).unwrap();
+        let co = TwistLaneCo::new(&layout, layout.id("host").unwrap(), wv, lv, base, sv, digits, Init::Zero).unwrap();
+        let k = co.params.log_k - 1;
+        let mut rng = dsig_field::rng::SplitMix64::new(seed);
+        let mut mem = vec![0u64; 1 << k];
+        let mut cycles = Vec::with_capacity(co.cycles());
+        for c in 0..co.cycles() {
+            let r = rng.next_u64();
+            let (a, write) = match c {
+                0 => (3usize, true),
+                1 => (3, false),
+                _ if r % 4 == 0 => {
+                    cycles.push(dsig_twist::Cycle { ra: 1 << k, wa: 1 << k, wv: 0 });
+                    continue;
+                }
+                _ => (((r >> 8) % 6) as usize % (1 << k), (r >> 16) & 1 == 1),
+            };
+            if write {
+                mem[a] = rng.next_u64();
+            }
+            cycles.push(dsig_twist::Cycle { ra: a as u32, wa: a as u32, wv: mem[a] });
+        }
+        let (w, _) = TwistWitness::execute(&co.params, &Init::Zero, &cycles).unwrap();
+        // Random words in both segments; the table past them stays zero.
+        let mut words = vec![0u64; layout.words()];
+        for name in ["other", "host"] {
+            words[layout.word_range(layout.id(name).unwrap())].fill_with(|| rng.next_u64());
+        }
+        co.fill_cells(&layout, &w, &mut words).unwrap();
+        (layout, co, words, w)
+    }
+
+    /// Commit, run the port transparent, open, and verify from the proof's bytes.
+    fn lane_transparent(layout: &Layout, table: &[u64], co: &TwistLaneCo) -> Result<(), String> {
+        let (target, dest) = (dsig_binfield::BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+        let mut t = BinTranscript::new(b"twist-lane");
+        let mut sp = crate::SlabProver::commit(layout.clone(), table.to_vec(), target, dest, b"", &mut t).map_err(|e| format!("commit: {e:?}"))?;
+        let proof = sp.run(co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("prove: {e:?}"))?;
+        let opening = sp.open(&mut t).map_err(|e| format!("open: {e:?}"))?;
+        assert_eq!(proof.to_bytes().len(), proof.byte_len());
+        let proof = TwistLaneProof::from_bytes(&proof.to_bytes()).ok_or("codec")?;
+        let mut t = BinTranscript::new(b"twist-lane");
+        let mut sv = crate::SlabVerifier::new(layout.clone(), &opening.commitment, target, dest, b"", &mut t).map_err(|e| format!("bind: {e:?}"))?;
+        sv.run(co, &proof, &mut t).map_err(|e| format!("run: {e:?}"))?;
+        sv.finish(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))
+    }
+
+    /// The lane port on a host segment that holds other words: the cells are the trace, both
+    /// modes accept it, the hiding view has the declared shape and one view is explained by the
+    /// pads of another witness.
+    #[test]
+    fn twist_lane_co_runs_transparent_and_hiding_on_a_host_segment() {
+        for digits in [vec![3usize, 2], vec![5], vec![2, 2, 2]] {
+            let (layout, co, ta, wa) = lane_fixture(&digits, 1);
+            let (_, _, tb, _) = lane_fixture(&digits, 2);
+            assert_eq!(co.witness(&crate::slab::Bits { layout: &layout, words: &ta }), wa, "the cells hold the trace");
+            lane_transparent(&layout, &ta, &co).unwrap_or_else(|e| panic!("{digits:?}: {e}"));
+            let sent = |pr: &TwistLaneProof| pr.proof.elements();
+            let proof = harness::run(&layout, &ta, &co, Variant::default()).unwrap_or_else(|e| panic!("{digits:?}: {e}"));
+            assert_eq!(sent(proof.inner()).len(), co.hidden_shape(&layout).sends);
+            assert_eq!(proof.products().len(), co.hidden_shape(&layout).products);
+            let err = harness::run_changed(&layout, &ta, &co, Variant::default(), &|hp| {
+                hp.tamper_for_test(|inner, _, _, _| inner.proof.value_evals[1] += BinExt::ONE);
+            })
+            .unwrap_err();
+            assert!(err.starts_with("finish: "), "{err}");
+            // A proof that states another port's shape is refused before the argument runs.
+            let err = harness::run_changed(&layout, &ta, &co, Variant::default(), &|hp| {
+                hp.tamper_for_test(|inner, _, _, _| inner.log_t += 1);
+            })
+            .unwrap_err();
+            assert!(err.starts_with("run: "), "{err}");
+            harness::one_view_two_witnesses(&layout, &co, &ta, &tb, &sent);
+        }
+    }
+
+    /// Tables whose cells are not a consistent trace with unit digits that spell `T`'s address
+    /// are refused in both modes: a read value or an increment that the memory contradicts (by
+    /// the read check alone), two indicators in one digit, a unit digit of another value than
+    /// `T`'s, a flipped address bit of `T`, and a cell marked disabled that holds a read.
+    #[test]
+    fn twist_lane_co_refuses_cells_that_are_not_a_consistent_trace() {
+        let (layout, co, good, w) = lane_fixture(&[3, 2], 1);
+        assert_eq!((w.ra[0], w.ra[1]), (3, 3));
+        let host = layout.word_range(co.host).start;
+        let at = |c: usize, o: usize| host + co.cell_word(c, o);
+        let refused = |table: &[u64], what: &str| {
+            let hiding = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| harness::run(&layout, table, &co, Variant::default()).map(|_| ())));
+            assert!(!matches!(hiding, Ok(Ok(()))), "the hiding run accepted {what}");
+            let plain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lane_transparent(&layout, table, &co)));
+            assert!(!matches!(plain, Ok(Ok(()))), "the transparent run accepted {what}");
+        };
+        let changed = |f: &dyn Fn(&mut Vec<u64>)| {
+            let mut bad = good.clone();
+            f(&mut bad);
+            bad
+        };
+
+        let bad = changed(&|t| t[at(1, LANE_CELL_RV)] ^= 1 << 13);
+        harness::false_table_outcomes(&layout, &bad, &co, 0);
+        refused(&bad, "a read value the memory does not hold");
+
+        let bad = changed(&|t| t[at(0, LANE_CELL_INC)] ^= 1 << 7);
+        harness::false_table_outcomes(&layout, &bad, &co, 0);
+        refused(&bad, "an increment the next read contradicts");
+
+        // Address 3 is digit 0 = 3 (indicator bit 2), digit 1 = 0.
+        assert_eq!(good[at(0, LANE_CELL_OH)], 1 << 2);
+        refused(&changed(&|t| t[at(0, LANE_CELL_OH)] |= 1), "two indicators in one digit");
+        refused(&changed(&|t| t[at(0, LANE_CELL_OH)] = lane_oh_word(&co.params, 5)), "digits of another address than T's");
+        refused(&changed(&|t| t[at(0, LANE_CELL_T)] ^= 1), "an address bit of T that the digits do not have");
+        refused(&changed(&|t| t[at(1, LANE_CELL_T)] ^= 1 << 63), "a cell marked disabled that holds a read");
+    }
+
+    /// The constructor's geometry: one-hot digits, indicators in one word, an aligned block
+    /// inside the lane, a public initial memory.
+    #[test]
+    fn twist_lane_co_checks_its_geometry() {
+        let layout = Layout::new(&[("host", 6 + 5 + 3)]).unwrap();
+        let host = layout.id("host").unwrap();
+        let new = |wv, lv, base, sv, digits: &[usize], init| TwistLaneCo::new(&layout, host, wv, lv, base, sv, digits, init);
+        assert!(new(5, 3, 8, 1, &[3, 2], Init::Zero).is_ok());
+        assert!(new(5, 3, 8, 1, &[4, 1], Init::Zero).is_err(), "a one-bit digit");
+        assert!(new(5, 3, 8, 1, &[6, 2], Init::Zero).is_err(), "66 indicators");
+        assert!(new(5, 3, 4, 1, &[3, 2], Init::Zero).is_err(), "a block not aligned to its size");
+        assert!(new(5, 3, 32, 1, &[3, 2], Init::Zero).is_err(), "a block past the lane");
+        assert!(new(4, 3, 8, 1, &[3, 2], Init::Zero).is_err(), "a lane of another size than the segment's");
+        let mut image = vec![0u64; 32];
+        image[5] = 9;
+        assert!(new(5, 3, 8, 1, &[3, 2], Init::Image(image.clone())).is_ok());
+        image[17] = 1;
+        assert!(new(5, 3, 8, 1, &[3, 2], Init::Image(image)).is_err(), "an image that is not zero on the null half");
     }
 }
