@@ -102,10 +102,17 @@ def requests (P : Plan) (logK stride : Nat) : Layout :=
   ((if (hptrs P).isEmpty then [] else (.sponge, stride + P.spongeLg) :: hptrs P) ++
   (companions P.tabs stride ++ eptrs P.tabs)))
 
-/-- Rust always allocates the entry. The honest table describes its contents
-only if the arena link is present. -/
-def reserveEntry (P : Plan) : Layout :=
-  if (aptrs P).isEmpty then [(.entry, lg P.entryWords)] else []
+/-- Rust always allocates the entry. validate_shape also permits an arena
+or sponge without hosts. Those reservations affect offsets even though
+the honest writer has no linked contents to write there. Zero arena log
+denotes None (every valid allocated arena has log at least two). -/
+def reserve (P : Plan) (logK stride : Nat) (hasSponge : Bool) : Layout :=
+  (if (aptrs P).isEmpty then
+    (Key.entry, lg P.entryWords) :: (if logK = 0 then [] else [(Key.arena, logK)])
+   else []) ++
+  (if (hptrs P).isEmpty then
+    (if hasSponge then [(Key.sponge, stride + P.spongeLg)] else [])
+   else [])
 
 def Key.rank : Key → Nat
   | .entry => 0 | .region _ => 1 | .arena => 2 | .entryPtr => 3 | .arenaPtr _ => 4
@@ -117,8 +124,8 @@ def before (p q : Key × Nat) : Bool :=
   | a, b => decide (a.rank ≤ b.rank)
 
 /-- Restore zk_layout_cut order before the stable size sort. -/
-def ordered (P : Plan) (logK stride : Nat) : Layout :=
-  (reserveEntry P ++ requests P logK stride).mergeSort before
+def ordered (P : Plan) (logK stride : Nat) (hasSponge : Bool) : Layout :=
+  (reserve P logK stride hasSponge ++ requests P logK stride).mergeSort before
 
 theorem erase_unique (l : List Nat) : l.eraseDups.Nodup := by
   match l with
@@ -170,8 +177,8 @@ local macro "separate_keys" : tactic => `(tactic|
     List.forall_mem_append, List.forall_mem_flatMap, List.forall_mem_map]
    all_goals simp))
 
-theorem requested_unique (P : Plan) (logK stride : Nat) (ids : (P.tabs.map fun t => t.1.regionId).Nodup) :
-    Distinct (reserveEntry P ++ requests P logK stride) := by
+theorem requested_unique (P : Plan) (logK stride : Nat) (hasSponge : Bool) (ids : (P.tabs.map fun t => t.1.regionId).Nodup) :
+    Distinct (reserve P logK stride hasSponge ++ requests P logK stride) := by
   have reg : Distinct (regs P.tabs) := List.pairwise_map.mpr
     ((List.pairwise_map.mp ids).imp fun ne e => ne (Key.region.inj e))
   have ap : Distinct (aptrs P) := by
@@ -189,9 +196,10 @@ theorem requested_unique (P : Plan) (logK stride : Nat) (ids : (P.tabs.map fun t
       · refine List.pairwise_cons.mpr ⟨?_, hp⟩
         separate_keys
     · split <;> separate_keys
-  unfold reserveEntry requests
+  unfold reserve requests
   refine concat ?_ (concat reg (concat ?_ tail ?_) ?_) ?_
-  · split <;> simp [Distinct]
+  · repeat' split
+    all_goals simp [Distinct]
   · split
     · exact List.Pairwise.nil
     · refine List.pairwise_cons.mpr ⟨?_, List.pairwise_cons.mpr ⟨?_, ap⟩⟩
@@ -202,10 +210,43 @@ theorem requested_unique (P : Plan) (logK stride : Nat) (ids : (P.tabs.map fun t
   · split
     · split <;> separate_keys
     · split <;> unfold aptrs <;> split <;> separate_keys
-  · split
-    · split <;> separate_keys
-    · simp
+  · rw [List.forall_mem_append]
+    constructor
+    · split
+      · split <;> split <;> separate_keys
+      · simp
+    · split
+      · split
+        · split
+          · separate_keys
+          · unfold aptrs; split <;> separate_keys
+        · simp
+      · simp
 
-#assert_std_axioms plan_read plan_ids erase_unique ptrs_unique eptrs_unique companions_unique concat requested_unique
+/-- An unreferenced 256-word arena still precedes the single-word
+entry. A reserved 512-word sponge slot moves that entry again. -/
+theorem idle_reservations :
+    let p : Plan := ⟨[], 1, [], 0⟩
+    let a := ordered p 8 9 false
+    let b := ordered p 8 9 true
+    nv (widths a []) = 15 ∧ selector a [] .entry = 256 ∧
+      nv (widths b []) = 16 ∧ selector b [] .entry = 768 := by
+  let p : Plan := ⟨[], 1, [], 0⟩
+  let l : Layout := [(.entry, 0), (.arena, 8)]
+  let t : Layout := [(.sponge, 9)]
+  have a : ordered p 8 9 false = l := by
+    change l.mergeSort before = l
+    simp [l, before, Key.rank]
+  have b : ordered p 8 9 true = l ++ t := by
+    change (l ++ t).mergeSort before = _
+    rw [List.mergeSort_append l t (by decide) (by decide)]
+    simp [l, t, before, Key.rank]
+  change nv (widths (ordered p 8 9 false) []) = 15 ∧ selector (ordered p 8 9 false) [] .entry = 256 ∧
+    nv (widths (ordered p 8 9 true) []) = 16 ∧ selector (ordered p 8 9 true) [] .entry = 768
+  rw [a, b]
+  unfold l t
+  kernel_decide
+
+#assert_std_axioms plan_read plan_ids erase_unique ptrs_unique eptrs_unique companions_unique concat requested_unique idle_reservations
 
 end PanZk.Zkvm.HiddenTiled

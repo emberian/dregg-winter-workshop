@@ -92,6 +92,9 @@ structure Shape where
   obl : Bool
   spongeLg : Nat
   stateAbi : Option SemVmState.StateAbi := none
+  /-- Distinguish no table from an explicitly reserved one-instance table
+  when no active region has a hash port. -/
+  spongePresent : Bool := spongeLg != 0
 
 /-- A region's `2^lv` lanes in the table. -/
 def readTab (G : Geom) (W : Nat → Nat) (src : SemSrc) (lv : Nat) : Tab :=

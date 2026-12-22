@@ -162,6 +162,7 @@ import PanZk.Zkvm.SemVmHiddenTiled
 import PanZk.Zkvm.SemVmHiddenSponge
 import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
+import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.SemVmHiddenTwist
 import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTwistBookLinks

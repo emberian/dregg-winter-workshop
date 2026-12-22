@@ -25,8 +25,8 @@ def geometry (n : Nat) (s : Key → Nat) (logK rounds lh : Nat) : Geom :=
 
 def stride (rounds : Nat) := lg (25 * (rounds + 1))
 
-def packPlan (P : Plan) (logK rounds : Nat) (extra : List Nat) : Geom :=
-  let l := ordered P logK (stride rounds)
+def packPlan (P : Plan) (logK rounds : Nat) (hasSponge : Bool) (extra : List Nat) : Geom :=
+  let l := ordered P logK (stride rounds) hasSponge
   geometry (nv (widths l extra)) (selector l extra) logK rounds P.spongeLg
 
 def roundsOf (b : SemBook) : Nat :=
@@ -37,7 +37,7 @@ def roundsOf (b : SemBook) : Nat :=
 /-- The shape supplies the active list, entry variant and sponge height.
 The arena size and any multiplier segments are additional Rust shape fields. -/
 def tiledGeom (b : SemBook) (sh : Shape) (logK : Nat) (extra : List Nat := []) : Geom :=
-  packPlan (plan b sh) logK (roundsOf b) extra
+  packPlan (plan b sh) logK (roundsOf b) sh.spongePresent extra
 
 def spanOf (a : Seg) := (a.base, a.len)
 
@@ -134,17 +134,17 @@ theorem spans (n : Nat) (s : Key → Nat) (k r lh : Nat) (T : Trace) (ws : List 
     exact span_hosts n s (.execPtr w) (execPortsAt w) G.sem T.tabs
 
 theorem packPlan_apart (P : Plan) (ids : (P.tabs.map fun t => t.1.regionId).Nodup)
-    (T : Trace) (ht : planOf T = P) (ws : List Nat) (k r : Nat) (extra : List Nat) :
-    (segments (packPlan P k r extra) ws T).Pairwise Apart := by
-  let l := ordered P k (stride r)
-  have perm : l.Perm (reserveEntry P ++ requests P k (stride r)) := List.mergeSort_perm _ _
+    (T : Trace) (ht : planOf T = P) (ws : List Nat) (k r : Nat) (hasSponge : Bool) (extra : List Nat) :
+    (segments (packPlan P k r hasSponge extra) ws T).Pairwise Apart := by
+  let l := ordered P k (stride r) hasSponge
+  have perm : l.Perm (reserve P k (stride r) hasSponge ++ requests P k (stride r)) := List.mergeSort_perm _ _
   have symm : ∀ {a b : Key × Nat}, a.1 ≠ b.1 → b.1 ≠ a.1 := fun h => Ne.symm h
-  have hu : Distinct l := (perm.pairwise_iff symm).mpr (requested_unique P k _ ids)
+  have hu : Distinct l := (perm.pairwise_iff symm).mpr (requested_unique P k _ hasSponge ids)
   have all := pack_apart l extra hu
   have back := ((perm.map (footprint (nv (widths l extra)) (selector l extra))).pairwise_iff
     (R := Separate) (fun h => Or.symm h)).mp all
   rw [List.map_append, List.pairwise_append] at back
-  have h : ((segments (packPlan P k r extra) ws T).map spanOf).Pairwise Separate := by
+  have h : ((segments (packPlan P k r hasSponge extra) ws T).map spanOf).Pairwise Separate := by
     unfold packPlan
     rw [spans, ht]
     exact back.2.1
@@ -156,7 +156,7 @@ separation, alignment, selector or capacity premises are needed. -/
 theorem tiled_apart (b : SemBook) (hb : BookOk b) (sh : Shape) (k : Nat) (extra ws : List Nat)
     (T : Trace) (ht : planOf T = plan b sh) :
     (segments (tiledGeom b sh k extra) ws T).Pairwise Apart :=
-  packPlan_apart _ (plan_ids b sh hb) T ht ws k (roundsOf b) extra
+  packPlan_apart _ (plan_ids b sh hb) T ht ws k (roundsOf b) sh.spongePresent extra
 
 theorem read_apart (b : SemBook) (hb : BookOk b) (sh : Shape) (k : Nat) (extra ws : List Nat) (W : Nat → Nat) :
     let G := tiledGeom b sh k extra
