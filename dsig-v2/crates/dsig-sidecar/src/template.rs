@@ -95,6 +95,9 @@ pub(crate) struct ZeroCheck {
 pub(crate) struct LayerTemplate<B: PrimeField> {
     pub log_out: usize,
     pub log_in: usize,
+    /// One more than the last input wire the layer below writes (or the copy's input holds) or
+    /// this layer reads.
+    pub wires_in: usize,
     pub o1: u32,
     pub o2: u32,
     pub static_entries: Vec<StaticEntry<B>>,
@@ -279,29 +282,15 @@ fn mul_skip<B: PrimeField>(vl: B, vr: B) -> B {
 }
 
 impl<'a, B: PrimeField> LayerView<'a, B> {
-    /// Run `f(c, block)` on every copy's block of `table` (blocks of `2^log_block`), in parallel.
-    fn per_copy<T: Send>(&self, table: &mut [T], log_block: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-        if self.copies == 1 {
-            f(0, &mut table[..1usize << log_block]);
-            return;
-        }
-        let n = self.copies;
-        par::for_each_aligned_chunk_mut(table, 1usize << log_block, 1, |off, chunk| {
-            for (j, blk) in chunk.chunks_mut(1usize << log_block).enumerate() {
-                let c = (off >> log_block) + j;
-                if c >= n {
-                    break;
-                }
-                f(c, blk);
-            }
-        });
-    }
-
+    /// The copies' output blocks (the blocks past them are zero).
     pub(crate) fn eval_base(&self, v_in: &[B]) -> Vec<B> {
         let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
-        let mut out = vec![B::ZERO; 1usize << (a + self.log_copies)];
-        self.per_copy(&mut out, a, |c, blk| self.eval_copy(&v_in[c << b..(c + 1) << b], blk));
-        out
+        par::fill_vec_aligned(self.copies << a, B::ZERO, 1usize << a, 1, |off, part| {
+            for (j, blk) in part.chunks_exact_mut(1usize << a).enumerate() {
+                let c = (off >> a) + j;
+                self.eval_copy(&v_in[c << b..(c + 1) << b], blk);
+            }
+        })
     }
 
     fn eval_copy(&self, v_in: &[B], out: &mut [B]) {
@@ -501,16 +490,25 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
         self.tmpl.log_in + self.log_copies
     }
 
-    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
-        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
-        self.per_copy(a_tbl, b, |c, blk| {
-            self.phase1_copy(&w_g[c << a..(c + 1) << a], &v_next_base[c << b..(c + 1) << b], blk)
-        });
+    #[inline]
+    fn copies(&self) -> usize {
+        self.copies
+    }
+    #[inline]
+    fn log_copies(&self) -> usize {
+        self.log_copies
+    }
+    #[inline]
+    fn wires_in(&self) -> usize {
+        self.tmpl.wires_in
     }
 
-    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
-        let (a, b) = (self.tmpl.log_out, self.tmpl.log_in);
-        self.per_copy(h_tbl, b, |c, blk| self.phase2_copy(&w_g[c << a..(c + 1) << a], &eq_u[c << b..(c + 1) << b], blk));
+    fn phase1_block<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
+        self.phase1_copy(w_g, v_next_base, a_tbl);
+    }
+
+    fn phase2_block<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+        self.phase2_copy(w_g, eq_u, h_tbl);
     }
 
     /// The copy's static entries and zero-check terms by left input (phase 1) and by right input
@@ -555,7 +553,7 @@ impl<'a, B: PrimeField> QuadLayerOps<B> for LayerView<'a, B> {
 /// A depth-`depth` layered quadratic stage tape. Level `depth` is the input; level `0` the output.
 pub(crate) struct TemplateBuilder<B: PrimeField> {
     depth: usize,
-    log_input: usize,
+    in_size: usize,
     next_wire: Vec<u32>,
     static_entries: Vec<Vec<QuadEntry<B>>>,
     zero_checks: Vec<Vec<(u32, Vec<(u32, u32, B)>)>>,
@@ -563,7 +561,8 @@ pub(crate) struct TemplateBuilder<B: PrimeField> {
 }
 
 impl<B: PrimeField> TemplateBuilder<B> {
-    pub fn init(depth: usize, one_wire_input: usize, log_input: usize) -> Self {
+    /// A tape over an input of `in_size` slots.
+    pub fn init(depth: usize, one_wire_input: usize, in_size: usize) -> Self {
         let mut next_wire = vec![0u32; depth];
         let mut static_entries: Vec<Vec<QuadEntry<B>>> = (0..depth).map(|_| Vec::new()).collect();
         next_wire[0] = 2;
@@ -584,7 +583,7 @@ impl<B: PrimeField> TemplateBuilder<B> {
         }
         Self {
             depth,
-            log_input,
+            in_size,
             next_wire,
             static_entries,
             zero_checks: (0..depth).map(|_| Vec::new()).collect(),
@@ -618,7 +617,7 @@ impl<B: PrimeField> TemplateBuilder<B> {
     pub fn finish(mut self) -> Template<B> {
         let depth = self.depth;
         let mut log_sizes = vec![0usize; depth + 1];
-        log_sizes[depth] = self.log_input;
+        log_sizes[depth] = clog2(self.in_size);
         for l in 0..depth {
             let sz = (self.next_wire[l] as usize).max(2).next_power_of_two();
             log_sizes[l] = sz.trailing_zeros() as usize;
@@ -674,7 +673,11 @@ impl<B: PrimeField> TemplateBuilder<B> {
                 }
 
                 let (o1, o2) = if l == 0 { (0u32, 1u32) } else { (1u32, 2u32) };
+                let written = if l + 1 == depth { self.in_size } else { self.next_wire[l + 1] as usize };
+                let entry_wires = merged.iter().map(|e| e.left.max(e.right));
+                let read = entry_wires.chain(zero_terms.iter().map(|t| t.left.max(t.right))).max().map_or(0, |w| w as usize + 1);
                 LayerTemplate {
+                    wires_in: written.max(read),
                     log_out: log_sizes[l],
                     log_in: log_sizes[l + 1],
                     o1,

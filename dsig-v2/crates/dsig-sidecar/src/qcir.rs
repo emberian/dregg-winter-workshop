@@ -237,7 +237,7 @@ impl<B: PrimeField> QCircuit<B> {
     /// [`Template::stacked`].
     pub fn compile(&self) -> Template<B> {
         let d = self.depth();
-        let mut tb = TemplateBuilder::<B>::init(d, 0, self.log_block());
+        let mut tb = TemplateBuilder::<B>::init(d, 0, self.in_size);
         // Height below GKR layer j: input for j = d - 1, else layer j + 1's wires.
         let map_below = |j: usize, w: u32| -> u32 {
             if j + 1 == d || w == 0 { w } else { 2 + w }

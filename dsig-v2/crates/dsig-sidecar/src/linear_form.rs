@@ -15,6 +15,7 @@ use dsig_field::par;
 
 use crate::domain::eq_table;
 use crate::field::Scalar;
+use crate::slices;
 
 /// Entries of a term below which [`LinearForm::materialize`] adds it on the calling thread.
 const PAR_MIN_ENTRIES: usize = 1 << 14;
@@ -226,11 +227,18 @@ impl<S: Scalar> LinearForm<S> {
                 }
                 continue;
             }
+            // A product term's low support is a run of slots: whole runs are added by the slice pass.
+            let run = m == 0 && term.sparse.len() == 1 && lo_max - lo_min + 1 == lo_idx.len();
             par::for_each_aligned_chunk_mut(&mut w, block, 1, |off, part| {
                 let (b0, b1) = (off >> m, (off + part.len()) >> m);
                 let (h0, h1) = (hi_idx.partition_point(|&h| (h | lo_max) < b0), hi_idx.partition_point(|&h| (h | lo_min) < b1));
                 for (&h, &hv) in hi_idx[h0..h1].iter().zip(&hi_val[h0..h1]) {
                     let (a0, a1) = (lo_idx.partition_point(|&l| (l | h) < b0), lo_idx.partition_point(|&l| (l | h) < b1));
+                    if run && a0 < a1 {
+                        let at = (lo_idx[a0] | h) - off;
+                        slices::axpy(&lo_val[a0..a1], hv * term.sparse[0].1, &mut part[at..at + a1 - a0]);
+                        continue;
+                    }
                     for (&l, &lv) in lo_idx[a0..a1].iter().zip(&lo_val[a0..a1]) {
                         let (at, v) = (((l | h) << m) - off, lv * hv);
                         for &(x, c) in &term.sparse {

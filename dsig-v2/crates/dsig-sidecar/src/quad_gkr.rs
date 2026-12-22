@@ -8,15 +8,18 @@
 //! are uniform MDS pads, slot `ONE_WIRE` is pinned to `1`, followed by witness entries and
 //! finally the GKR mask entries checked via linear weights in the single `CircleBaseFold` opening.
 
+use core::mem::MaybeUninit;
+
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
 use crate::basefold::PAD_SLOTS;
-use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fold_scalar_in_place, fill_scalars, fold_scalar_swap, zeroed_scalars};
+use crate::domain::{PAR_MIN_PAIRS, eq_table, eq_table_scaled, fill_chunks, fold_scalar_in_place, fold_scalar_swap, pair_sums};
 use crate::field::{PrimeField, Scalar};
 use crate::accel::{DeviceGkr, GkrJob, GkrWiring, SidecarAccelerator};
 use crate::linear_form::{LinearForm, push_slot_weight};
+use crate::slices;
 
 /// Input-layer index holding the pinned constant `1` (just above the MDS pad slots).
 pub const ONE_WIRE: usize = PAD_SLOTS;
@@ -69,11 +72,26 @@ impl<B: PrimeField> QuadLayer<B> {
 
 /// Internal abstraction allowing precompiled static/parametric circuits to drive Quad-GKR
 /// without materializing `Vec<QuadEntry>` on every prove/verify.
-pub(crate) trait QuadLayerOps<B: PrimeField> {
+pub(crate) trait QuadLayerOps<B: PrimeField>: Sync {
     fn log_out(&self) -> usize;
     fn log_in(&self) -> usize;
-    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]);
-    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
+    /// Copies of one wiring the layer runs, copy `c` on block `c` of its output and input; the
+    /// layer has no entries in the blocks past them, and its input's blocks there are all equal.
+    fn copies(&self) -> usize {
+        1
+    }
+    /// Bits of the block index.
+    fn log_copies(&self) -> usize {
+        0
+    }
+    /// A bound on the wires of one input block that are read or not zero.
+    fn wires_in(&self) -> usize {
+        1usize << (self.log_in() - self.log_copies())
+    }
+    /// One copy's `A[u] += Σ w_g[g] c V[v]` over its entries `(g, u, v, c)`, on its blocks.
+    fn phase1_block<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]);
+    /// One copy's `H[v] += Σ w_g[g] c eq_u[u]`.
+    fn phase2_block<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]);
     /// The wiring's multilinear extension `Σ c (alpha eq(p, g) + beta eq(q, g)) eq(u, l) eq(v, r)`
     /// at the verifier's points (`q` absent at the output layer).
     fn eval_wiring<S: Scalar<Base = B>>(&self, pt: &WiringPoint<'_, S>) -> S;
@@ -181,165 +199,331 @@ pub(crate) trait LayerTables<S: Scalar> {
     fn pair(&mut self) -> Result<[S; 4], GkrError>;
 }
 
-/// `(Σ f0 v0, Σ f1 v1, Σ (2 f1 - f0)(2 v1 - v0))` over the pairs of two scalar tables.
-fn pair_sums<S: Scalar>(f: &[S], v: &[S]) -> [S; 3] {
-    let (a0, a1, a2) = par::fold_range(
-        f.len() / 2,
-        PAR_MIN_PAIRS,
-        || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
-        |(mut a0, mut a1, mut a2), i| {
-            let (f0, f1) = (f[2 * i], f[2 * i + 1]);
-            let (v0, v1) = (v[2 * i], v[2 * i + 1]);
-            S::wide_add_prod(&mut a0, f0, v0);
-            S::wide_add_prod(&mut a1, f1, v1);
-            S::wide_add_prod(&mut a2, f1.double() - f0, v1.double() - v0);
-            (a0, a1, a2)
-        },
-        |mut x, y| {
-            S::wide_merge(&mut x.0, &y.0);
-            S::wide_merge(&mut x.1, &y.1);
-            S::wide_merge(&mut x.2, &y.2);
-            x
-        },
-    );
-    [S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2)]
+/// Slot rounds after which a phase's tables, kept to the wires a layer has, are spread to
+/// power-of-two blocks: the wire count is rounded up to a multiple of `2^COMPACT`.
+const COMPACT: usize = 5;
+
+/// `eq` at an output or input point as `slots ⊗ copies`: the table over the bits of one copy's
+/// block, and the one over the copy bits, which carries the scale.
+struct EqPoint<S> {
+    slots: Vec<S>,
+    copies: Vec<S>,
+}
+
+impl<S: Scalar> EqPoint<S> {
+    fn new(point: &[S], block_bits: usize, scale: S) -> Self {
+        Self { slots: eq_table(&point[..block_bits]), copies: eq_table_scaled(&point[block_bits..], scale) }
+    }
+
+    /// The weight that is zero everywhere.
+    fn zero(bits: usize, block_bits: usize) -> Self {
+        Self { slots: vec![S::ZERO; 1 << block_bits], copies: vec![S::ZERO; 1 << (bits - block_bits)] }
+    }
+}
+
+/// Where a phase's rounds stand.
+enum Stage<S> {
+    /// The tables of every copy, `width` entries a copy, `round` rounds done.
+    PerCopy { round: usize, width: usize },
+    /// Phase 2's slot rounds on one copy's block. The copies share their wiring, so
+    /// `H[c, v] = s0[c] H0[v] + s1[c] H1[v]` with `H0`, `H1` one copy's tables at the two output
+    /// points' slot parts and `u*`'s, and `s` the points' copy factors times `u*`'s; then
+    /// `Σ_c H[c, v] V[c, v] = Σ_i Hi[v] Mi[v]` with `Mi[v] = Σ_c si[c] V[c, v]`, and the rounds that
+    /// bind slot bits need only `Hi`, `Mi`. `r` is the challenges so far.
+    Shared { h: [Vec<S>; 2], m: [Vec<S>; 2], s: Vec<[S; 2]>, r: Vec<S> },
+    /// One entry a copy, all `2^log_copies` of them.
+    Copies,
 }
 
 /// [`LayerTables`] in host memory.
+///
+/// A layer of `n` copies in `2^log_copies` blocks has no wiring in the blocks from `n` on, so `f` is
+/// zero there and only the copies' blocks enter the slot rounds; `v` past them is one block repeated
+/// (the input's padding block, zero at every other layer), whose fold is carried once. Within a
+/// block only the wires the layer has are kept.
 struct HostTables<'a, S: Scalar, L> {
     layers: &'a [L],
     vals: &'a [Vec<S::Base>],
-    w_g: Vec<S>,
+    /// The output weights `eq(p, ·)` scaled by `alpha` and `eq(q, ·)` by `beta`.
+    w: [EqPoint<S>; 2],
     f: Vec<S>,
     v: Vec<S>,
     /// The buffers the folds alternate with `f` and `v` ([`fold_scalar_swap`]), reused by the
-    /// next phase's tables: the rounds of a proof touch no fresh pages after its first layer.
+    /// next phase's tables: the rounds of a proof touch no fresh pages after its first layers.
     f_spare: Vec<S>,
     v_spare: Vec<S>,
     j: usize,
-    /// `v` is still `vals[j + 1]` (no fold yet).
-    base: bool,
+    stage: Stage<S>,
 }
 
 impl<'a, S: Scalar, L: QuadLayerOps<S::Base>> HostTables<'a, S, L> {
     fn new(layers: &'a [L], vals: &'a [Vec<S::Base>]) -> Self {
-        Self { layers, vals, w_g: Vec::new(), f: Vec::new(), v: Vec::new(), f_spare: Vec::new(), v_spare: Vec::new(), j: 0, base: true }
+        let most = layers.iter().map(|l| l.copies() * Self::width(l)).max().unwrap_or(0);
+        let room = |n: usize| {
+            let v: Vec<S> = Vec::with_capacity(n);
+            par::advise_huge(v.as_ptr().cast_mut(), n);
+            v
+        };
+        let blocks = most + layers.iter().map(Self::width).max().unwrap_or(0);
+        Self {
+            layers,
+            vals,
+            w: [EqPoint::zero(0, 0), EqPoint::zero(0, 0)],
+            f: room(most),
+            v: room(blocks.div_ceil(2)),
+            f_spare: room(most.div_ceil(2)),
+            v_spare: room(blocks.div_ceil(4)),
+            j: 0,
+            stage: Stage::Copies,
+        }
     }
 
-    /// A zeroed table of `2^log_in` entries in the larger of `f`'s and its spare's memory; the
-    /// other becomes the spare.
-    fn phase_table(&mut self, log_in: usize) -> Vec<S> {
-        let (mut a, mut b) = (core::mem::take(&mut self.f), core::mem::take(&mut self.f_spare));
-        if a.capacity() < b.capacity() {
-            core::mem::swap(&mut a, &mut b);
+    /// Bits of one copy's input block.
+    fn block_bits(layer: &L) -> usize {
+        layer.log_in() - layer.log_copies()
+    }
+
+    /// Entries kept of one copy's input block.
+    fn width(layer: &L) -> usize {
+        layer.wires_in().next_multiple_of(1 << COMPACT.min(Self::block_bits(layer)))
+    }
+
+    /// The input values of block `c` of layer `j`, its first `width` entries; `None` past the
+    /// blocks the layer's values hold, which are zero.
+    fn block(&self, c: usize, width: usize) -> Option<&'a [S::Base]> {
+        let b = Self::block_bits(&self.layers[self.j]);
+        self.vals[self.j + 1].get(c << b..(c << b) + width)
+    }
+
+    /// Swap each table with its spare when the spare is the larger.
+    fn larger_first(&mut self) {
+        if self.f.capacity() < self.f_spare.capacity() {
+            core::mem::swap(&mut self.f, &mut self.f_spare);
         }
-        self.f_spare = b;
-        let v = core::mem::take(&mut self.v);
-        if v.capacity() > self.v_spare.capacity() {
-            self.v_spare = v;
+        if self.v.capacity() < self.v_spare.capacity() {
+            core::mem::swap(&mut self.v, &mut self.v_spare);
         }
-        zeroed_scalars(&mut a, 1usize << log_in);
-        a
+    }
+
+    /// Start the rounds over every copy's block: `f` by `block(w_g, c, f)` for each copy `c`, with
+    /// `w_g` the output weights on `c`'s block.
+    fn per_copy(&mut self, j: usize, block: impl Fn(&[S], usize, &mut [S]) + Sync) {
+        self.j = j;
+        self.larger_first();
+        let layer = &self.layers[j];
+        let (width, w) = (Self::width(layer), &self.w);
+        // SAFETY: every block is zeroed whole before `block` adds to it.
+        unsafe {
+            fill_chunks(&mut self.f, layer.copies() * width, width, width, |off, part| {
+                let mut w_g: Vec<S> = Vec::with_capacity(w[0].slots.len());
+                for (i, blk) in part.chunks_exact_mut(width).enumerate() {
+                    let c = off / width + i;
+                    w_g.clear();
+                    slices::lin2(&w[0].slots, w[0].copies[c], &w[1].slots, w[1].copies[c], &mut w_g.spare_capacity_mut()[..w[0].slots.len()]);
+                    // SAFETY: `lin2` wrote every entry.
+                    w_g.set_len(w[0].slots.len());
+                    for x in blk.iter_mut() {
+                        x.write(S::ZERO);
+                    }
+                    block(&w_g, c, &mut *(blk as *mut [MaybeUninit<S>] as *mut [S]));
+                }
+            });
+        }
+        self.v.clear();
+        self.stage = Stage::PerCopy { round: 0, width };
+        if Self::block_bits(layer) == 0 || layer.log_in() == 1 {
+            // No slot round folds the values into scalars, or the only round reads them as such.
+            let (blocks, this) = (self.blocks(), &*self);
+            let v: Vec<S> = (0..blocks)
+                .flat_map(|c| (0..width).map(move |i| this.block(c, width).map_or(S::ZERO, |b| S::from_base(b[i]))))
+                .collect();
+            self.v = v;
+            self.advance();
+        }
+    }
+
+    /// The copies, and the block that repeats past them if one does.
+    fn blocks(&self) -> usize {
+        let layer = &self.layers[self.j];
+        layer.copies() + usize::from(layer.copies() < 1 << layer.log_copies())
+    }
+
+    /// Spread the tables to power-of-two blocks once the compact rounds are done, and to one entry
+    /// for each of the `2^log_copies` blocks once the slot rounds are.
+    fn advance(&mut self) {
+        let layer = &self.layers[self.j];
+        let b = Self::block_bits(layer);
+        let Stage::PerCopy { round, width } = &mut self.stage else { return };
+        if *round == COMPACT.min(b) {
+            let full = 1usize << (b - *round);
+            if *width < full {
+                let spread = |t: &Vec<S>, w: usize| {
+                    let mut out = vec![S::ZERO; t.len() / w * full];
+                    for (dst, src) in out.chunks_exact_mut(full).zip(t.chunks_exact(w)) {
+                        dst[..w].copy_from_slice(src);
+                    }
+                    out
+                };
+                self.f = spread(&self.f, *width);
+                self.v = spread(&self.v, *width);
+                *width = full;
+            }
+        }
+        if *round == b {
+            let n = 1usize << layer.log_copies();
+            let tail = self.v.get(layer.copies()).copied().unwrap_or(S::ZERO);
+            self.f.resize(n, S::ZERO);
+            self.v.resize(n, tail);
+            self.stage = Stage::Copies;
+        }
     }
 }
 
 impl<S: Scalar, L: QuadLayerOps<S::Base>> LayerTables<S> for HostTables<'_, S, L> {
-    fn weights(&mut self, _j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError> {
-        self.w_g = eq_table_scaled(p, alpha);
-        if let Some((q, beta)) = q {
-            let eq_q = eq_table_scaled(q, beta);
-            par::for_each_chunk_mut(&mut self.w_g, PAR_MIN_PAIRS, |off, part| {
-                for (dst, &eqv) in part.iter_mut().zip(&eq_q[off..]) {
-                    *dst += eqv;
-                }
-            });
-        }
+    fn weights(&mut self, j: usize, p: &[S], alpha: S, q: Option<(&[S], S)>) -> Result<(), GkrError> {
+        let a = self.layers[j].log_out() - self.layers[j].log_copies();
+        self.w = [EqPoint::new(p, a, alpha), q.map_or_else(|| EqPoint::zero(p.len(), a), |(q, beta)| EqPoint::new(q, a, beta))];
         Ok(())
     }
 
     fn phase1(&mut self, j: usize) -> Result<(), GkrError> {
-        let mut a_tbl = self.phase_table(self.layers[j].log_in());
-        self.layers[j].accumulate_phase1(&self.w_g, &self.vals[j + 1], &mut a_tbl);
-        (self.f, self.v, self.j, self.base) = (a_tbl, Vec::new(), j, true);
+        let (layer, vals) = (&self.layers[j], &self.vals[j + 1]);
+        let b = Self::block_bits(layer);
+        self.per_copy(j, |w_g, c, blk| layer.phase1_block(w_g, &vals[c << b..(c + 1) << b], blk));
         Ok(())
     }
 
     fn phase2(&mut self, j: usize, u_star: &[S]) -> Result<(), GkrError> {
-        let eq_u = eq_table(u_star);
-        let mut h_tbl = self.phase_table(self.layers[j].log_in());
-        self.layers[j].accumulate_phase2(&self.w_g, &eq_u, &mut h_tbl);
-        (self.f, self.v, self.j, self.base) = (h_tbl, Vec::new(), j, true);
+        let layer = &self.layers[j];
+        let b = Self::block_bits(layer);
+        if layer.log_copies() == 0 {
+            let eq_u = eq_table(u_star);
+            self.per_copy(j, |w_g, _, blk| layer.phase2_block(w_g, &eq_u, blk));
+            return Ok(());
+        }
+        self.j = j;
+        let (u, width, n) = (EqPoint::new(u_star, b, S::ONE), Self::width(layer), layer.copies());
+        let table = |w: &EqPoint<S>| {
+            let mut h = vec![S::ZERO; 1 << b];
+            layer.phase2_block(&w.slots, &u.slots, &mut h);
+            h
+        };
+        let (h0, h1) = par::join(|| table(&self.w[0]), || table(&self.w[1]));
+        let s: Vec<[S; 2]> = (0..n).map(|c| [self.w[0].copies[c] * u.copies[c], self.w[1].copies[c] * u.copies[c]]).collect();
+        // `Mi[v] = Σ_c si[c] V[c, v]`, groups of copies summed by the pool.
+        const GROUP: usize = 32;
+        let vals = &self.vals[j + 1];
+        let sums = par::fold_range(
+            n.div_ceil(GROUP),
+            1,
+            Vec::new,
+            |mut acc: Vec<[S; 2]>, g| {
+                acc.resize(width, [S::ZERO; 2]);
+                slices::combine(&vals[(g * GROUP) << b..], 1 << b, &s[g * GROUP..n.min((g + 1) * GROUP)], &mut acc);
+                acc
+            },
+            |mut x, y| {
+                for (a, b) in x.iter_mut().zip(y) {
+                    *a = [a[0] + b[0], a[1] + b[1]];
+                }
+                x
+            },
+        );
+        let m = [0, 1].map(|i| {
+            let mut m: Vec<S> = sums.iter().map(|x| x[i]).collect();
+            m.resize(1 << b, S::ZERO);
+            m
+        });
+        self.stage = Stage::Shared { h: [h0, h1], m, s, r: Vec::with_capacity(b) };
         Ok(())
     }
 
     fn sums(&mut self) -> Result<[S; 3], GkrError> {
-        let (f_tbl, pairs) = (&self.f, self.f.len() / 2);
-        let merge = |mut x: (S::WideAcc, S::WideAcc, S::WideAcc), y: (S::WideAcc, S::WideAcc, S::WideAcc)| {
-            S::wide_merge(&mut x.0, &y.0);
-            S::wide_merge(&mut x.1, &y.1);
-            S::wide_merge(&mut x.2, &y.2);
-            x
-        };
-        let (a0, a1, a2) = if self.base {
-            // Round 0: base-field `V_{j+1}` + lazy `WideAcc`.
-            let v_base = &self.vals[self.j + 1];
-            par::fold_range(
-                pairs,
-                PAR_MIN_PAIRS,
-                || (S::wide_zero(), S::wide_zero(), S::wide_zero()),
-                |(mut a0, mut a1, mut a2), i| {
-                    let i0 = 2 * i;
-                    let i1 = i0 + 1;
-                    let (f0, f1) = (f_tbl[i0], f_tbl[i1]);
-                    let (v0, v1) = (v_base[i0], v_base[i1]);
-                    if !PrimeField::is_zero(v0) {
-                        S::wide_add_prod_base(&mut a0, f0, v0);
-                    }
-                    if !PrimeField::is_zero(v1) {
-                        S::wide_add_prod_base(&mut a1, f1, v1);
-                    }
-                    let v2 = PrimeField::double(v1) - v0;
-                    if !PrimeField::is_zero(v2) {
-                        S::wide_add_prod_base(&mut a2, f1.double() - f0, v2);
-                    }
-                    (a0, a1, a2)
-                },
-                merge,
-            )
-        } else {
-            return Ok(pair_sums(f_tbl, &self.v));
-        };
-        Ok([S::wide_reduce(a0), S::wide_reduce(a1), S::wide_reduce(a2)])
+        Ok(match &self.stage {
+            Stage::PerCopy { round: 0, width } if self.v.is_empty() => {
+                // The values are still in the base field.
+                let width = *width;
+                par::fold_range(
+                    self.f.len() / width,
+                    PAR_MIN_PAIRS.div_ceil(width),
+                    || [S::ZERO; 3],
+                    |acc, c| match self.block(c, width) {
+                        Some(v) => slices::add3(acc, slices::sums_base(&self.f[c * width..(c + 1) * width], v)),
+                        None => acc,
+                    },
+                    slices::add3,
+                )
+            }
+            // `f` is zero past the copies.
+            Stage::PerCopy { .. } | Stage::Copies => pair_sums(&self.f, &self.v[..self.f.len()]),
+            Stage::Shared { h, m, .. } => slices::add3(pair_sums(&h[0], &m[0]), pair_sums(&h[1], &m[1])),
+        })
     }
 
     fn fold(&mut self, r: S) -> Result<(), GkrError> {
-        fold_scalar_swap(&mut self.f, r, &mut self.f_spare);
-        if self.base {
-            let v_base = &self.vals[self.j + 1];
-            let mut v = core::mem::take(&mut self.v_spare);
-            fill_scalars(&mut v, v_base.len() / 2, |i| {
-                let (v0, v1) = (v_base[2 * i], v_base[2 * i + 1]);
-                S::from_base(v0) + r.mul_base(v1 - v0)
-            });
-            self.v = v;
-            self.base = false;
-        } else {
-            fold_scalar_swap(&mut self.v, r, &mut self.v_spare);
+        let blocks = self.blocks();
+        let b = Self::block_bits(&self.layers[self.j]);
+        match &mut self.stage {
+            Stage::PerCopy { round, width } => {
+                let w = *width;
+                *round += 1;
+                *width /= 2;
+                let base = *round == 1 && self.v.is_empty();
+                fold_scalar_swap(&mut self.f, r, &mut self.f_spare);
+                if base {
+                    let mut v = core::mem::take(&mut self.v);
+                    let this = &*self;
+                    // SAFETY: each block of `w / 2` entries is written whole.
+                    unsafe {
+                        fill_chunks(&mut v, blocks * (w / 2), w / 2, PAR_MIN_PAIRS, |off, part| {
+                            for (i, part) in part.chunks_exact_mut(w / 2).enumerate() {
+                                match this.block(off / (w / 2) + i, w) {
+                                    Some(v) => slices::fold_base(v, r, part),
+                                    None => part.iter_mut().for_each(|x| {
+                                        x.write(S::ZERO);
+                                    }),
+                                }
+                            }
+                        });
+                    }
+                    self.v = v;
+                } else {
+                    fold_scalar_swap(&mut self.v, r, &mut self.v_spare);
+                }
+                self.advance();
+            }
+            Stage::Shared { h, m, s, r: rs } => {
+                for t in h.iter_mut().chain(m) {
+                    slices::fold_in_place(t, r);
+                }
+                rs.push(r);
+                if rs.len() == b {
+                    // The slot bits are bound: `H` and `V` at `v*`'s slot part, one entry a copy.
+                    let (h, eq_v, s) = ([h[0][0], h[1][0]], eq_table(rs), core::mem::take(s));
+                    let width = Self::width(&self.layers[self.j]);
+                    let this = &*self;
+                    let v = par::map_range(blocks, 8, |c| this.block(c, width).map_or(S::ZERO, |v| slices::dot_base(&eq_v[..width], v)));
+                    self.f.clear();
+                    self.f.extend(s.iter().map(|s| s[0] * h[0] + s[1] * h[1]));
+                    self.v.clear();
+                    self.v.extend(v);
+                    self.stage = Stage::PerCopy { round: b, width: 1 };
+                    self.advance();
+                }
+            }
+            Stage::Copies => {
+                fold_scalar_swap(&mut self.f, r, &mut self.f_spare);
+                fold_scalar_swap(&mut self.v, r, &mut self.v_spare);
+            }
         }
         Ok(())
     }
 
     fn pair(&mut self) -> Result<[S; 4], GkrError> {
-        if self.f.len() != 2 {
-            return Err(GkrError::Shape);
+        match (&self.f[..], &self.v[..], &self.stage) {
+            (&[f0, f1], &[v0, v1], Stage::PerCopy { .. } | Stage::Copies) => Ok([f0, f1, v0, v1]),
+            _ => Err(GkrError::Shape),
         }
-        let (v0, v1) = if self.base {
-            let v_base = &self.vals[self.j + 1];
-            (S::from_base(v_base[0]), S::from_base(v_base[1]))
-        } else {
-            (self.v[0], self.v[1])
-        };
-        Ok([self.f[0], self.f[1], v0, v1])
     }
 }
 
@@ -548,7 +732,7 @@ impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
         self.log_in
     }
 
-    fn accumulate_phase1<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
+    fn phase1_block<S: Scalar<Base = B>>(&self, w_g: &[S], v_next_base: &[B], a_tbl: &mut [S]) {
         let entries = &self.entries;
         let mut i = 0;
         while i < entries.len() {
@@ -584,7 +768,7 @@ impl<B: PrimeField> QuadLayerOps<B> for QuadLayer<B> {
         }
     }
 
-    fn accumulate_phase2<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
+    fn phase2_block<S: Scalar<Base = B>>(&self, w_g: &[S], eq_u: &[S], h_tbl: &mut [S]) {
         let entries = &self.entries;
         let mut i = 0;
         while i < entries.len() {
@@ -1296,7 +1480,7 @@ pub fn prove<S: Scalar>(
     prove_layers(&input, &prog.layers, v_in, masks, t)
 }
 
-/// Every layer's values from the input `V_D` (`vals[j]` is `V_j`).
+/// Every layer's values from the input `V_D` (`vals[j]` is `V_j`, up to its last copy's block).
 pub(crate) fn eval_layers<B: PrimeField, L: QuadLayerOps<B>>(layers: &[L], input: Vec<B>) -> Vec<Vec<B>> {
     let d = layers.len();
     let mut vals = vec![Vec::new(); d + 1];

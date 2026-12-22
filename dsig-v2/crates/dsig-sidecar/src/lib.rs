@@ -40,6 +40,8 @@ pub mod ecfft;
 pub mod field;
 pub mod fields;
 pub mod fp256;
+#[cfg(target_arch = "x86_64")]
+pub mod lanes;
 pub mod linear_form;
 pub mod linked;
 pub mod mac_link;
@@ -51,6 +53,7 @@ pub mod quad_gkr;
 pub mod run;
 pub mod secp256k1;
 pub mod sidecar;
+pub mod slices;
 pub mod template;
 
 pub use basefold::{

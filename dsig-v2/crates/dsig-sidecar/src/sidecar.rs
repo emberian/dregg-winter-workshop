@@ -42,6 +42,7 @@
 
 use dsig_field::Transcript;
 use dsig_field::keccak::keccak256;
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::basefold::{
@@ -878,33 +879,34 @@ impl<B: PrimeField> Sidecar<B> {
             }
         }
         let l = &self.layout;
-        let mut v_d = vec![B::ZERO; 1usize << l.log_len];
+        let mut v_d = par::fill_vec(1usize << l.log_len, B::ZERO, 1 << 14, |_, _| {});
         for pad in &mut v_d[..self.params.pad_slots()] {
             *pad = B::sample_rng(rng);
         }
         // The GKR's input: every block, the padding blocks' slot 0 one and chain slots `fin`.
-        let mut v_in = vec![B::ZERO; 1usize << (l.log_block + l.log_copies)];
-        for blk in 0..1usize << l.log_copies {
-            v_in[blk << l.log_block] = B::ONE;
-        }
-        for (i, slots) in copies.iter().enumerate() {
-            v_in[(i << l.log_block) + 1..(i << l.log_block) + 1 + slots.len()].copy_from_slice(slots);
-        }
-        if let Some(chain) = &self.chain {
-            for blk in self.n..1usize << l.log_copies {
-                for (&s, &v) in chain.ins.iter().chain(&chain.outs).zip(fin.iter().chain(fin)) {
-                    v_in[(blk << l.log_block) + s] = v;
+        let block = 1usize << l.log_block;
+        let v_in = par::fill_vec_aligned(block << l.log_copies, B::ZERO, block, 1, |off, part| {
+            for (i, blk) in part.chunks_exact_mut(block).enumerate() {
+                blk[0] = B::ONE;
+                if let Some(slots) = copies.get(off / block + i) {
+                    blk[1..1 + slots.len()].copy_from_slice(slots);
+                } else if let Some(chain) = &self.chain {
+                    for (&s, &v) in chain.ins.iter().chain(&chain.outs).zip(fin.iter().chain(fin)) {
+                        blk[s] = v;
+                    }
                 }
             }
-        }
+        });
         // `V_D`: each region's slots of the copies it holds.
         for r in &l.regions {
             let w = (1usize << r.log_size).min(c.in_size - r.lo);
-            for blk in r.c0..r.c0 + (1usize << r.log_group) {
-                let src = (blk << l.log_block) + r.lo;
-                let dst = r.base + ((blk - r.c0) << r.log_size);
-                v_d[dst..dst + w].copy_from_slice(&v_in[src..src + w]);
-            }
+            let size = 1usize << r.log_size;
+            par::for_each_aligned_chunk_mut(&mut v_d[r.base..r.base + (size << r.log_group)], size, (1usize << 12).div_ceil(size), |off, part| {
+                for (i, dst) in part.chunks_exact_mut(size).enumerate() {
+                    let src = ((r.c0 + off / size + i) << l.log_block) + r.lo;
+                    dst[..w].copy_from_slice(&v_in[src..src + w]);
+                }
+            });
         }
         Ok((v_d, v_in))
     }

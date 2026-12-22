@@ -20,34 +20,79 @@
 //!   2-isogeny. Every layer's code is then a generalized Reed–Solomon code on the layer's
 //!   `x`-coordinates (ECFFT part II, Appendix B), so the folding analysis is the Reed–Solomon one.
 
+use core::mem::MaybeUninit;
+use std::sync::Arc;
+
+use dsig_field::arena::{self, Buf};
 use dsig_field::par;
 
 use crate::field::{PrimeField, Scalar};
+use crate::slices;
 
 /// A folding domain of size `2^log_size` over the base field `B`.
 #[derive(Clone, Debug)]
 pub struct FoldDomain<B: PrimeField> {
     pub log_size: usize,
     /// `tw0[s]` has length `2^(log_size - 1 - s)`: the layer-`s` coordinate of each pair's first member.
-    pub tw0: Vec<Vec<B>>,
+    pub tw0: Vec<Coords<B>>,
     /// `tw1[s]`: the second members' coordinates; `None` for symmetric domains (`tw1 = -tw0`).
-    pub tw1: Option<Vec<Vec<B>>>,
+    pub tw1: Option<Vec<Coords<B>>>,
+}
+
+/// One layer's coordinates, a prefix of a table that domains of several sizes share
+/// ([`FoldDomain::smaller`]).
+#[derive(Clone, Debug)]
+pub struct Coords<B> {
+    table: Arc<Vec<B>>,
+    len: usize,
+}
+
+impl<B> From<Vec<B>> for Coords<B> {
+    fn from(table: Vec<B>) -> Self {
+        Self { len: table.len(), table: Arc::new(table) }
+    }
+}
+
+impl<B> core::ops::Deref for Coords<B> {
+    type Target = [B];
+    #[inline]
+    fn deref(&self) -> &[B] {
+        &self.table[..self.len]
+    }
 }
 
 impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
     /// A symmetric domain from its first-member twiddles.
     pub fn symmetric(log_size: usize, tw0: Vec<Vec<B>>) -> Self {
         assert!(tw0.iter().flatten().all(|w| !PrimeField::is_zero(*w)), "pair members must differ");
-        Self { log_size, tw0, tw1: None }
+        Self { log_size, tw0: tw0.into_iter().map(Coords::from).collect(), tw1: None }
     }
 
     /// A general domain from both members' twiddles (every pair's members distinct).
     pub fn general(log_size: usize, tw0: Vec<Vec<B>>, tw1: Vec<Vec<B>>) -> Self {
         assert!(
-            tw0.iter().zip(&tw1).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x != y)),
+            tw0.iter().zip(&tw1).all(|(a, b)| {
+                par::fold_range(a.len().min(b.len()), 1 << 12, || true, |ok, i| ok & (a[i] != b[i]), |x, y| x & y)
+            }),
             "pair members must differ"
         );
-        Self { log_size, tw0, tw1: Some(tw1) }
+        let coords = |t: Vec<Vec<B>>| t.into_iter().map(Coords::from).collect();
+        Self { log_size, tw0: coords(tw0), tw1: Some(coords(tw1)) }
+    }
+
+    /// The domain of size `2^m` inside this one: the first `2^m` points of the domain folded until
+    /// one coset of the twiddled layers has that size. For the domains of one elliptic-curve FFT
+    /// tree ([`crate::ecfft::ecfft_domain`]) it is the tree's own domain of size `2^m`: its walk
+    /// down to order `2^m` is these folds, and its points come in the same bit-reversed order.
+    pub fn smaller(&self, m: usize) -> Option<Self> {
+        let skip = self.fold_depth().checked_sub(m)?;
+        if m == 0 {
+            return None;
+        }
+        let part = |t: &Vec<Coords<B>>| -> Vec<Coords<B>> {
+            t[skip..].iter().enumerate().map(|(s, c)| Coords { table: c.table.clone(), len: 1 << (m - 1 - s) }).collect()
+        };
+        Some(Self { log_size: m, tw0: part(&self.tw0), tw1: self.tw1.as_ref().map(part) })
     }
 
     #[inline]
@@ -78,24 +123,143 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
     }
 
     /// Evaluate a base-field coefficient vector (`len <= 2^log_size`) on the domain.
-    pub fn fft_base(&self, coeffs: &[B]) -> Vec<B> {
-        let n = self.size();
-        assert!(coeffs.len() <= n);
-        let mut buf = vec![<B as PrimeField>::ZERO; n];
-        let live_layers = replicate_low_degree(&mut buf, coeffs, self.log_size);
-        self.fft_layers::<B>(&mut buf, 0, live_layers);
-        buf
+    pub fn fft_base(&self, coeffs: &[B]) -> Buf<B> {
+        self.encode::<B>(coeffs, 0)
     }
 
     /// Evaluate on the `fold_skip`-times folded domain (size `2^(log_size - fold_skip)`).
-    pub fn fft_folded_scalar<S: Scalar<Base = B>>(&self, coeffs: &[S], fold_skip: usize) -> Vec<S> {
-        assert!(fold_skip < self.log_size);
-        let n = 1usize << (self.log_size - fold_skip);
+    pub fn fft_folded_scalar<S: Scalar<Base = B>>(&self, coeffs: &[S], fold_skip: usize) -> Buf<S> {
+        self.encode::<S>(coeffs, fold_skip)
+    }
+
+    /// The transform of `coeffs` on the `min_layer`-times folded domain. The top butterfly layers,
+    /// whose high halves are zero, only copy the coefficients: the buffer starts as `2^live`-long
+    /// repetitions of them, and `live` layers remain.
+    fn encode<S: Scalar<Base = B>>(&self, coeffs: &[S], min_layer: usize) -> Buf<S> {
+        assert!(min_layer < self.log_size);
+        let n = 1usize << (self.log_size - min_layer);
         assert!(coeffs.len() <= n);
-        let mut buf = vec![S::ZERO; n];
-        let live_layers = replicate_low_degree(&mut buf, coeffs, self.log_size - fold_skip);
-        self.fft_layers::<S>(&mut buf, fold_skip, live_layers);
+        let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(buf) = self.encode_lanes(coeffs, min_layer, live) {
+            return buf;
+        }
+        let mut buf = arena::fill_aligned(n, S::ZERO, 1usize << live, 1, |_, part| {
+            for block in part.chunks_exact_mut(1usize << live) {
+                block[..coeffs.len()].copy_from_slice(coeffs);
+            }
+        });
+        self.fft_layers::<S>(&mut buf, min_layer, live);
         buf
+    }
+
+    /// [`Self::encode`] by the eight-lane kernels ([`crate::lanes`]) on a general domain, `None`
+    /// without them or for a code too short for a group of eight in every pass.
+    ///
+    /// Three layers a pass over the buffer (the first pass, of the `live mod 3` or three top layers,
+    /// reads the coefficients and writes every repetition), down to tiles of `2^TILE` base slots,
+    /// whose remaining layers run in cache.
+    #[cfg(target_arch = "x86_64")]
+    fn encode_lanes<S: Scalar<Base = B>>(&self, coeffs: &[S], min_layer: usize, live: usize) -> Option<Buf<S>> {
+        use crate::lanes::W;
+        /// Base slots of a tile, `log2`: 128 KiB, in every core's second-level cache.
+        const TILE: usize = 12;
+        /// Columns per task of a pass over the buffer.
+        const COLUMNS: usize = 1 << 10;
+        #[derive(Clone, Copy)]
+        struct Ptr(*mut W);
+        // SAFETY: the tasks of one pass write disjoint columns or tiles.
+        unsafe impl Send for Ptr {}
+        unsafe impl Sync for Ptr {}
+        impl Ptr {
+            fn get(self) -> *mut W {
+                self.0
+            }
+        }
+
+        let (k, tw1) = (slices::lanes::<S>()?, self.tw1.as_ref()?);
+        let (slots, slot_log) = (S::BASE_SLOTS, S::BASE_SLOTS.trailing_zeros() as usize);
+        if live < 7 || coeffs.len() != 1usize << live {
+            return None;
+        }
+        let n = 1usize << (self.log_size - min_layer);
+        // The twiddles of the radix step on layers `lo .. lo + r` for block `b`.
+        let twiddles = |lo: usize, r: usize, b: usize| -> [[W; 2]; 7] {
+            let mut out = [[[0u64; 4]; 2]; 7];
+            let mut at = 0;
+            for s in (0..r).rev() {
+                let blocks = 1usize << (r - 1 - s);
+                for j in 0..blocks {
+                    let pair = [self.tw0[min_layer + lo + s][b * blocks + j], tw1[min_layer + lo + s][b * blocks + j]];
+                    // SAFETY: the kernels exist, so a base element is four words.
+                    out[at + j] = pair.map(|t| unsafe { (&raw const t).cast::<W>().read() });
+                }
+                at += blocks;
+            }
+            out
+        };
+        // SAFETY: the first pass writes every entry before any is read.
+        let mut buf: Buf<S> = unsafe { arena::uninit(n) };
+        let (src, dst) = (Ptr(coeffs.as_ptr().cast::<W>().cast_mut()), Ptr(buf.as_mut_ptr().cast::<W>()));
+        let tile = (TILE - slot_log).min(live - 1);
+        let mut top = live;
+        while top > tile {
+            let r = match top - tile {
+                d if d % 3 == 0 => 3,
+                d => d % 3,
+            };
+            let lo = top - r;
+            // Base slots of a row, and blocks of `2^r` rows.
+            let (h, blocks) = (slots << lo, n >> top);
+            let step = COLUMNS.min(h);
+            let (cols, first) = (h / step, top == live);
+            par::for_each_worker(blocks * cols, |t| {
+                let (b, i0) = (t / cols, (t % cols) * step);
+                // SAFETY: block `b` lies in the buffer and task `t` alone has its columns
+                // `i0 .. i0 + step` (a multiple of eight: `h >= 2^tile >= 64`); in the first pass each
+                // block is read from the coefficients.
+                unsafe {
+                    let to = dst.get().add(b * (h << r));
+                    let from = if first { src.get().cast_const() } else { to.cast_const() };
+                    (k.upper[r - 1])(from, to, h, i0, i0 + step, &twiddles(lo, r, b)[..(1 << r) - 1]);
+                }
+            });
+            top = lo;
+        }
+        let len = 1usize << tile;
+        // SAFETY (of the twiddle reads below): layer `s < 3` has `n / 2^(s + 1)` pairs.
+        let low: [[Ptr; 2]; 3] = core::array::from_fn(|s| {
+            [Ptr(self.tw0[min_layer + s].as_ptr().cast::<W>().cast_mut()), Ptr(tw1[min_layer + s].as_ptr().cast::<W>().cast_mut())]
+        });
+        par::for_each_aligned_chunk_mut(&mut buf, len, 1, |off, part| {
+            for (j, block) in part.chunks_exact_mut(len).enumerate() {
+                let t = off / len + j;
+                let p = block.as_mut_ptr().cast::<W>();
+                let mut top = tile;
+                while top > 3 {
+                    let r = if top % 3 == 0 { 3 } else { top % 3 };
+                    let lo = top - r;
+                    let h = slots << lo;
+                    for b in 0..len >> top {
+                        // SAFETY: block `b` of the tile; `h >= 8`.
+                        unsafe {
+                            let at = p.add(b * (h << r));
+                            (k.upper[r - 1])(at, at, h, 0, h, &twiddles(lo, r, (t << (tile - top)) + b)[..(1 << r) - 1]);
+                        }
+                    }
+                    top = lo;
+                }
+                let groups = len / 8;
+                // SAFETY: the tile's groups, a multiple of eight of them; their twiddles start at
+                // group `t groups` of the layer.
+                unsafe {
+                    let tw = low.map(|[a, b]| [a.get().cast_const(), b.get().cast_const()]);
+                    let tw = core::array::from_fn(|s| tw[s].map(|w| w.add((t * groups) << (2 - s))));
+                    (k.bottom)(p, slots, 0, groups, &tw);
+                }
+            }
+        });
+        Some(buf)
     }
 
     /// One DIF butterfly over a block at `layer`: `(lo + tw0 hi, lo + tw1 hi)`.
@@ -150,7 +314,7 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
 
         let tile_len = 1usize << tile_layers;
         let num_tiles = n / tile_len;
-        let tws: Vec<&[B]> = (0..tile_layers).map(|s| self.tw0[min_layer + s].as_slice()).collect();
+        let tws: Vec<&[B]> = (0..tile_layers).map(|s| &self.tw0[min_layer + s][..]).collect();
         let run_tile = |tile: &mut [S], tile_idx: usize| match &self.tw1 {
             None => S::fft_tile(tile, &tws, tile_idx),
             Some(_) => {
@@ -400,20 +564,6 @@ impl<B: PrimeField + Scalar<Base = B>> PathTwiddles<B> {
     }
 }
 
-/// Load `coeffs` into the `2^vars`-element DIF buffer with every butterfly layer whose high half is
-/// identically zero already applied, returning how many bottom layers remain.
-fn replicate_low_degree<T: Copy>(buf: &mut [T], coeffs: &[T], vars: usize) -> usize {
-    debug_assert_eq!(buf.len(), 1usize << vars);
-    let live = coeffs.len().next_power_of_two().trailing_zeros() as usize;
-    let block = 1usize << live;
-    buf[..coeffs.len()].copy_from_slice(coeffs);
-    let (first, rest) = buf.split_at_mut(block);
-    for dst in rest.chunks_exact_mut(block) {
-        dst.copy_from_slice(first);
-    }
-    live
-}
-
 /// Fold a natural-order base coefficient vector along the lowest `challenges.len()` variables
 /// (`(1 - r) c[2i] + r c[2i+1]`, in lockstep with [`FoldDomain::fold_fiber`]).
 pub fn fold_coeffs_base<S: Scalar>(coeffs: &[S::Base], challenges: &[S]) -> Vec<S> {
@@ -421,85 +571,98 @@ pub fn fold_coeffs_base<S: Scalar>(coeffs: &[S::Base], challenges: &[S]) -> Vec<
         return coeffs.iter().copied().map(S::from_base).collect();
     }
     let r0 = challenges[0];
-    let mut cur: Vec<S> =
-        coeffs.chunks_exact(2).map(|p| S::from_base(p[0]) + r0.mul_base(p[1] - p[0])).collect();
+    let mut cur = fold_base(coeffs, r0);
     for &r in &challenges[1..] {
         fold_scalar_in_place(&mut cur, r);
     }
     cur
 }
 
+/// Fill `buf` with `n` entries by `f(offset, chunk)` on the worker pool, chunks of at least `min`
+/// starting at multiples of `align`: into its memory when its capacity holds them (so a buffer
+/// reused across rounds touches no fresh pages), else into a new buffer first touched by the
+/// workers.
+///
+/// # Safety
+/// `f` writes every entry of its chunk.
+pub unsafe fn fill_chunks<T: Copy + Send>(buf: &mut Vec<T>, n: usize, align: usize, min: usize, f: impl Fn(usize, &mut [MaybeUninit<T>]) + Sync) {
+    buf.clear();
+    if buf.capacity() < n {
+        *buf = Vec::with_capacity(n);
+        par::advise_huge(buf.as_mut_ptr(), n);
+    }
+    par::for_each_aligned_chunk_mut(&mut buf.spare_capacity_mut()[..n], align, min.div_ceil(align), f);
+    // SAFETY: the chunks tile `0..n` and `f` wrote each whole.
+    unsafe { buf.set_len(n) };
+}
+
+/// The base-field table `v` folded by one variable (lowest bit) into scalars.
+pub fn fold_base<S: Scalar>(v: &[S::Base], r: S) -> Vec<S> {
+    let mut out = Vec::new();
+    // SAFETY: `slices::fold_base` writes its whole output.
+    unsafe {
+        fill_chunks(&mut out, v.len() / 2, 8, PAR_MIN_PAIRS, |off, part| {
+            slices::fold_base(&v[2 * off..2 * (off + part.len())], r, part);
+        });
+    }
+    out
+}
+
+/// The table `v` folded by one variable (lowest bit) into a new one.
+pub fn fold_scalars<S: Scalar>(v: &[S], r: S) -> Vec<S> {
+    let mut out = Vec::new();
+    // SAFETY: `slices::fold` writes its whole output.
+    unsafe {
+        fill_chunks(&mut out, v.len() / 2, 8, PAR_MIN_PAIRS, |off, part| {
+            slices::fold(&v[2 * off..2 * (off + part.len())], r, part);
+        });
+    }
+    out
+}
+
+/// The three sums of [`slices::sums`] over two whole tables, by the worker pool.
+pub fn pair_sums<S: Scalar>(f: &[S], v: &[S]) -> [S; 3] {
+    chunk_sums(f.len() / 2, |a, b| slices::sums(&f[2 * a..2 * b], &v[2 * a..2 * b]))
+}
+
+/// [`pair_sums`] with a base-field `v`.
+pub fn pair_sums_base<S: Scalar>(f: &[S], v: &[S::Base]) -> [S; 3] {
+    chunk_sums(f.len() / 2, |a, b| slices::sums_base(&f[2 * a..2 * b], &v[2 * a..2 * b]))
+}
+
+/// `Σ f(a, b)` over ranges `a .. b` that tile `0 .. pairs`.
+fn chunk_sums<S: Scalar>(pairs: usize, f: impl Fn(usize, usize) -> [S; 3] + Sync) -> [S; 3] {
+    const CHUNK: usize = 1024;
+    par::fold_range(
+        pairs.div_ceil(CHUNK),
+        PAR_MIN_PAIRS / CHUNK,
+        || [S::ZERO; 3],
+        |acc, k| slices::add3(acc, f(k * CHUNK, ((k + 1) * CHUNK).min(pairs))),
+        slices::add3,
+    )
+}
+
 /// Fold a table by one variable (lowest bit) in place: `out[i] = (1 - r) v[2i] + r v[2i+1]`. A
-/// table of at least `2 PAR_MIN_PAIRS` pairs is folded by the worker pool into a new buffer
-/// ([`fold_scalar_step`], the same entries), which replaces it.
+/// table of at least `2 PAR_MIN_PAIRS` pairs is folded by the worker pool into a new buffer (the
+/// same entries), which replaces it.
 #[inline]
 pub fn fold_scalar_in_place<S: Scalar>(v: &mut Vec<S>, r: S) {
     fold_scalar_swap(v, r, &mut Vec::new());
 }
 
-/// Make `buf` the `n` entries `f(0), .., f(n - 1)`, written by the worker pool into its memory
-/// when its capacity holds them (so a buffer reused across rounds touches no fresh pages), else
-/// into a new buffer first touched by the workers.
-pub fn fill_scalars<S: Scalar>(buf: &mut Vec<S>, n: usize, f: impl Fn(usize) -> S + Sync) {
-    if buf.capacity() < n {
-        *buf = par::map_range(n, PAR_MIN_PAIRS, f);
-        return;
-    }
-    buf.clear();
-    par::for_each_chunk_mut(&mut buf.spare_capacity_mut()[..n], PAR_MIN_PAIRS, |off, part| {
-        for (k, slot) in part.iter_mut().enumerate() {
-            slot.write(f(off + k));
-        }
-    });
-    // SAFETY: the chunks tile `0..n`, and each entry was written above.
-    unsafe { buf.set_len(n) };
-}
-
-/// Zero `buf` to `n` entries ([`fill_scalars`]).
-pub fn zeroed_scalars<S: Scalar>(buf: &mut Vec<S>, n: usize) {
-    fill_scalars(buf, n, |_| S::ZERO);
-}
-
 /// [`fold_scalar_in_place`] through a second buffer: a table of at least `2 PAR_MIN_PAIRS`
-/// pairs is folded by the worker pool into `spare`'s memory ([`fill_scalars`]), and the two are
-/// swapped, `spare` then holding the table before the fold. Smaller tables fold in place. The
-/// entries are those of [`fold_scalar_step`].
+/// pairs is folded by the worker pool into `spare`'s memory ([`fill_chunks`]), and the two are
+/// swapped, `spare` then holding the table before the fold. Smaller tables fold in place.
 pub fn fold_scalar_swap<S: Scalar>(v: &mut Vec<S>, r: S, spare: &mut Vec<S>) {
     let half = v.len() / 2;
     if half >= 2 * PAR_MIN_PAIRS && par::threads() > 1 {
         let src = &v[..];
-        fill_scalars(spare, half, |i| {
-            let (a, b) = (src[2 * i], src[2 * i + 1]);
-            a + r * (b - a)
-        });
+        // SAFETY: `slices::fold` writes its whole output.
+        unsafe { fill_chunks(spare, half, 8, PAR_MIN_PAIRS, |off, part| slices::fold(&src[2 * off..2 * (off + part.len())], r, part)) };
         core::mem::swap(v, spare);
         return;
     }
-    for i in 0..half {
-        let a = v[2 * i];
-        let b = v[2 * i + 1];
-        v[i] = a + r * (b - a);
-    }
-    v.truncate(half);
-}
-
-/// Fold a table by one variable (lowest bit): `out[i] = (1 - r) v[2i] + r v[2i+1]`.
-pub fn fold_scalar_step<S: Scalar>(v: &[S], r: S) -> Vec<S> {
-    let half = v.len() / 2;
-    if half < PAR_MIN_PAIRS {
-        let mut out = Vec::with_capacity(half);
-        for i in 0..half {
-            let a = v[2 * i];
-            let b = v[2 * i + 1];
-            out.push(a + r * (b - a));
-        }
-        return out;
-    }
-    par::map_range(half, PAR_MIN_PAIRS, |i| {
-        let a = v[2 * i];
-        let b = v[2 * i + 1];
-        a + r * (b - a)
-    })
+    slices::fold_in_place(v, r);
 }
 
 /// Smallest per-worker share of a sumcheck/fold sweep worth dispatching to the pool.
@@ -516,23 +679,14 @@ pub fn eq_table<S: Scalar>(point: &[S]) -> Vec<S> {
 pub fn eq_table_scaled<S: Scalar>(point: &[S], scale: S) -> Vec<S> {
     let mut t = par::fill_vec(1usize << point.len(), S::ZERO, 1 << 14, |_, _| {});
     t[0] = scale;
-    let split = |l: &mut S, h: &mut S, r: S| {
-        let prod = *l * r;
-        *h = prod;
-        *l -= prod;
-    };
     for (k, &r) in point.iter().enumerate() {
         if (1usize << k) >= PAR_MIN_PAIRS {
             par::for_each_block_pair_mut(&mut t[..2usize << k], 2usize << k, PAR_MIN_PAIRS, |_, lo, hi| {
-                for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
-                    split(l, h, r);
-                }
+                slices::eq_split(lo, hi, r);
             });
         } else {
             let (lo, hi) = t[..2usize << k].split_at_mut(1usize << k);
-            for (l, h) in lo.iter_mut().zip(hi.iter_mut()) {
-                split(l, h, r);
-            }
+            slices::eq_split(lo, hi, r);
         }
     }
     t

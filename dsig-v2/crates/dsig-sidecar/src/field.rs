@@ -110,6 +110,14 @@ pub trait PrimeField:
         PathTwiddles::from_domain(Self::domain(log_size), &needs)
     }
 
+    /// The eight-lane kernels over this field's elements ([`crate::lanes`]), when elements are held
+    /// as their values in four words and the CPU runs them.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn lanes() -> Option<&'static crate::lanes::Lanes> {
+        None
+    }
+
     /// The field as a BaseFold device computes it ([`crate::accel`]); `None` for a representation
     /// no device reads.
     fn device_field() -> Option<DeviceField> {
@@ -489,7 +497,12 @@ fn cached_ecfft_domain<const N: usize, P: MontParams<N>>(log_size: usize) -> &'s
     if let Some(&d) = cache.lock().unwrap().get(&key) {
         return d.downcast_ref::<FoldDomain<MontFp<N, P>>>().expect("cache entry type");
     }
-    let dom = crate::ecfft::ecfft_domain(&MontFp::<N, P>::ecfft_params(), log_size);
+    // A larger domain of the tree holds this one.
+    let larger = cache.lock().unwrap().iter().find_map(|(k, d)| {
+        let d = (k.0 == key.0 && k.1 > log_size).then(|| d.downcast_ref::<FoldDomain<MontFp<N, P>>>())??;
+        d.smaller(log_size)
+    });
+    let dom = larger.unwrap_or_else(|| crate::ecfft::ecfft_domain(&MontFp::<N, P>::ecfft_params(), log_size));
     let leaked: &'static FoldDomain<MontFp<N, P>> = Box::leak(Box::new(dom));
     cache.lock().unwrap().entry(key).or_insert(leaked);
     leaked
@@ -671,7 +684,14 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
             t_n = t_n1 + c3;
             i += 1;
         }
-        if t_n != 0 || limbs_ge_n(&t, p) { sub_limbs(&t, p).0 } else { t }
+        let (d, borrow) = sub_limbs(&t, p);
+        let keep = 0u64.wrapping_sub((borrow >> 63) & (1 - t_n));
+        let mut i = 0;
+        while i < N {
+            t[i] = (t[i] & keep) | (d[i] & !keep);
+            i += 1;
+        }
+        t
     }
 
     /// Whether [`adx6::mont_mul`] computes this field's product: six limbs and `p < 2^382`, so
@@ -758,30 +778,33 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
             carry = c;
             i += 1;
         }
-        if carry != 0 || limbs_ge_n(&out, &P::MODULUS) {
-            Self::raw(sub_limbs(&out, &P::MODULUS).0)
-        } else {
-            Self::raw(out)
+        // Subtract `p` unless that borrows past the sum's carry; selected by a mask, since a branch
+        // on random elements is mispredicted half the time.
+        let (d, borrow) = sub_limbs(&out, &P::MODULUS);
+        let keep = 0u64.wrapping_sub((borrow >> 63) & (1 - carry));
+        let mut i = 0;
+        while i < N {
+            out[i] = (out[i] & keep) | (d[i] & !keep);
+            i += 1;
         }
+        Self::raw(out)
     }
 
     #[inline(always)]
     pub const fn sub_const(self, rhs: Self) -> Self {
         let (d, borrow) = sub_limbs(&self.0, &rhs.0);
-        if borrow != 0 {
-            let mut out = [0u64; N];
-            let mut carry = 0u64;
-            let mut i = 0;
-            while i < N {
-                let (s, c) = adc(d[i], P::MODULUS[i], carry);
-                out[i] = s;
-                carry = c;
-                i += 1;
-            }
-            Self::raw(out)
-        } else {
-            Self::raw(d)
+        // Add `p` masked by the borrow (no branch, as in `add_const`).
+        let mask = 0u64.wrapping_sub(borrow >> 63);
+        let mut out = [0u64; N];
+        let mut carry = 0u64;
+        let mut i = 0;
+        while i < N {
+            let (s, c) = adc(d[i], P::MODULUS[i] & mask, carry);
+            out[i] = s;
+            carry = c;
+            i += 1;
         }
+        Self::raw(out)
     }
 
     pub const fn is_zero_const(self) -> bool {
@@ -1088,8 +1111,8 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
             one[0] = 1;
             Self::mul_words_rt(&self.0, &one)
         };
-        for (i, b) in out[..<Self as PrimeField>::BYTES].iter_mut().enumerate() {
-            *b = (c[i / 8] >> (8 * (i % 8))) as u8;
+        for (w, dst) in c.iter().zip(out[..<Self as PrimeField>::BYTES].chunks_mut(8)) {
+            dst.copy_from_slice(&w.to_le_bytes()[..dst.len()]);
         }
     }
     fn read_le(bytes: &[u8]) -> Option<Self> {
@@ -1134,6 +1157,11 @@ impl<const N: usize, P: MontParams<N>> PrimeField for MontFp<N, P> {
     }
     fn path_twiddles(log_size: usize, queries: &[(usize, Vec<(usize, usize)>)]) -> PathTwiddles<Self> {
         crate::ecfft::path_twiddles(&Self::ecfft_params(), log_size, queries)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn lanes() -> Option<&'static crate::lanes::Lanes> {
+        if Self::VALUE && N == 4 { crate::lanes::kernels(P::MODULUS_SLICE) } else { None }
     }
     fn device_field() -> Option<DeviceField> {
         Some(DeviceField { name: P::NAME, modulus: P::MODULUS_SLICE })
@@ -1289,8 +1317,9 @@ impl<const N: usize, P: MontParams<N>> HasExt2 for MontFp<N, P> {
     };
 }
 
-/// `c0 + c1 i` with `i^2 = B::NR`.
+/// `c0 + c1 i` with `i^2 = B::NR`; in memory `c0` then `c1` ([`crate::slices`] reads them so).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
 pub struct Ext2<B: HasExt2> {
     pub c0: B,
     pub c1: B,

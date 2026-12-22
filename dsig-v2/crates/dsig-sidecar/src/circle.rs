@@ -278,8 +278,8 @@ mod tests {
 
             let all_idx: Vec<usize> = (0..folded_eval_base.len()).collect();
             let odd_idx: Vec<usize> = (0..folded_eval_base.len()).filter(|i| i % 3 == 1).collect();
-            assert_eq!(dom.eval_folded_batch(&folded_c_base, f0, &all_idx), folded_eval_base);
-            assert_eq!(dom.eval_folded_batch(&folded_c_ext, f0, &all_idx), folded_eval_ext);
+            assert_eq!(dom.eval_folded_batch(&folded_c_base, f0, &all_idx), folded_eval_base[..]);
+            assert_eq!(dom.eval_folded_batch(&folded_c_ext, f0, &all_idx), folded_eval_ext[..]);
             for (k, &idx) in odd_idx.iter().enumerate() {
                 assert_eq!(dom.eval_folded_batch(&folded_c_base, f0, &odd_idx)[k], folded_eval_base[idx]);
                 assert_eq!(dom.eval_folded_batch(&folded_c_ext, f0, &odd_idx)[k], folded_eval_ext[idx]);
@@ -306,7 +306,7 @@ mod tests {
             }
             let folded = dom.fft_folded_scalar(&coeffs[..len.min(32)], 2);
             let all_idx: Vec<usize> = (0..folded.len()).collect();
-            assert_eq!(dom.eval_folded_batch(&coeffs[..len.min(32)], 2, &all_idx), folded);
+            assert_eq!(dom.eval_folded_batch(&coeffs[..len.min(32)], 2, &all_idx), folded[..]);
             for (idx, &want) in folded.iter().enumerate() {
                 assert_eq!(dom.eval_folded_at(&coeffs[..len.min(32)], 2, idx), want, "len {len}, folded idx {idx}");
             }

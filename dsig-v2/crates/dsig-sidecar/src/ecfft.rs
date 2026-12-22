@@ -123,24 +123,10 @@ impl<B: PrimeField> Iso2<B> {
         let inv = PrimeField::inverse(xx * xx);
         Some((y * y * inv, y * (self.b - xx * xx) * inv))
     }
-
-    /// `psi` on many `x` at once (one inversion per parallel chunk).
-    pub fn psi_batch(&self, xs: &[B]) -> Vec<B> {
-        let mut den: Vec<B> = par::map_range(xs.len(), PAR_CHUNK, |i| xs[i] - self.xk);
-        assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "domain point at a pole of psi");
-        let num: Vec<B> = par::map_range(den.len(), PAR_CHUNK, |i| (den[i] + self.a) * den[i] + self.b);
-        batch_inverse_par(&mut den);
-        par::map_range(num.len(), PAR_CHUNK, |i| num[i] * den[i])
-    }
 }
 
 /// Elements per parallel task of the domain construction.
 const PAR_CHUNK: usize = 1 << 12;
-
-/// [`PrimeField::batch_inverse`] over parallel chunks (one inversion each).
-fn batch_inverse_par<B: PrimeField>(vals: &mut [B]) {
-    par::for_each_chunk_mut(vals, PAR_CHUNK, |_, chunk| B::batch_inverse(chunk));
-}
 
 /// The pinned data of an ECFFT tree over `B`.
 #[derive(Clone, Copy, Debug)]
@@ -173,26 +159,45 @@ fn bitrev(i: usize, m: usize) -> usize {
     if m == 0 { 0 } else { i.reverse_bits() >> (usize::BITS as usize - m) }
 }
 
-/// `P + [j] g` for `j in 0..2^m` (affine, one batch inversion per doubling of the table).
-fn coset_points<B: PrimeField>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize) -> Vec<(B, B)> {
-    let mut pts = Vec::with_capacity(1usize << m);
-    pts.push(p);
-    let mut step = Some(g);
-    for _ in 0..m {
-        let (sx, sy) = step.expect("g has order at least 2^m");
-        let mut den: Vec<B> = par::map_range(pts.len(), PAR_CHUNK, |i| sx - pts[i].0);
-        assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "coset point equals a step multiple");
-        batch_inverse_par(&mut den);
-        let added: Vec<(B, B)> = par::map_range(pts.len(), PAR_CHUNK, |i| {
-            let (x, y) = pts[i];
-            let lambda = (sy - y) * den[i];
-            let x3 = lambda * lambda - curve.a2 - x - sx;
-            (x3, lambda * (x - x3) - y)
-        });
-        pts.extend(added);
-        step = curve.dbl(step);
+/// The `x`-coordinates of `P + [j] g` for `j in 0..2^m`, `g` of order `2^m`, as `(x_j)` for
+/// `j < 2^(m - 1)` and `(x_(j + 2^(m - 1)))`: one batch inversion per doubling of the table, and for
+/// the last one the translation by the order-2 point `(xk, 0)`, `x -> xk + B / (x - xk)`.
+fn coset_xs<B: PrimeField + Scalar<Base = B>>(curve: &Curve<B>, p: (B, B), g: (B, B), m: usize) -> [Vec<B>; 2] {
+    let zero = <B as PrimeField>::ZERO;
+    let mut pts = par::fill_vec(1usize << (m - 1), [zero; 2], PAR_CHUNK, |_, _| {});
+    pts[0] = [p.0, p.1];
+    let mut step = g;
+    for t in 0..m - 1 {
+        let (old, new) = pts[..2usize << t].split_at_mut(1usize << t);
+        par::for_each_chunk_mut(new, PAR_CHUNK, |off, new| add_point(curve, &old[off..off + new.len()], step, new));
+        step = curve.dbl(Some(step)).expect("g has order at least 2^m");
     }
-    pts
+    // `step` is now the order-2 point.
+    let iso = Iso2::new(curve, step.0);
+    let first = par::map_range(pts.len(), PAR_CHUNK, |j| pts[j][0]);
+    let mut second = par::map_range(pts.len(), PAR_CHUNK, |j| first[j] - iso.xk);
+    assert!(par::fold_range(second.len(), PAR_CHUNK, || true, |ok, j| ok & !PrimeField::is_zero(second[j]), |a, b| a & b), "a coset point of order 2");
+    par::for_each_chunk_mut(&mut second, PAR_CHUNK, |_, chunk| {
+        B::batch_inverse(chunk);
+        for x in chunk {
+            *x = iso.xk + iso.b * *x;
+        }
+    });
+    [first, second]
+}
+
+/// `out[i] = pts[i] + s` on affine points, none of them `s` or `-s`; one inversion.
+fn add_point<B: PrimeField + Scalar<Base = B>>(curve: &Curve<B>, pts: &[[B; 2]], s: (B, B), out: &mut [[B; 2]]) {
+    let done = crate::slices::add_point(curve.a2, pts, s, out);
+    let (pts, out) = (&pts[done..], &mut out[done..]);
+    let mut den: Vec<B> = pts.iter().map(|p| s.0 - p[0]).collect();
+    assert!(den.iter().all(|d| !PrimeField::is_zero(*d)), "coset point equals a step multiple");
+    B::batch_inverse(&mut den);
+    for ((o, &[x, y]), &d) in out.iter_mut().zip(pts).zip(&den) {
+        let lambda = (s.1 - y) * d;
+        let x3 = lambda * lambda - curve.a2 - x - s.0;
+        *o = [x3, lambda * (x - x3) - y];
+    }
 }
 
 /// The folding domain of size `2^m` from the pinned tree, foldable `min(m, log_order)` times.
@@ -226,22 +231,29 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
     let g = g.expect("generator");
     let p = p.expect("coset offset");
     let cosets = 1usize << (m - k);
-    let mut xs: Vec<B> = Vec::with_capacity(1usize << m);
+    // Each coset's pairs in position order: position `2 b + e` holds the point of index
+    // `bitrev(2 b + e) = bitrev(b) + e 2^(k - 1)`.
+    let half = 1usize << (k - 1);
+    let mut first: [Vec<B>; 2] = [Vec::new(), Vec::new()];
     let p2 = curve.dbl(Some(p));
     let mut offset = Some(p);
     for _ in 0..cosets {
-        let pts = coset_points(&curve, offset.expect("coset offset"), g, k);
-        xs.extend(par::map_range(1usize << k, PAR_CHUNK, |i| pts[bitrev(i, k)].0));
+        let xs = coset_xs(&curve, offset.expect("coset offset"), g, k);
+        for (all, xs) in first.iter_mut().zip(&xs) {
+            let ordered = par::map_range(half, PAR_CHUNK, |b| xs[bitrev(b, k - 1)]);
+            if cosets == 1 { *all = ordered } else { all.extend(ordered) }
+        }
         offset = curve.add(offset, p2);
     }
     phase.mark("cosets");
 
     let mut tw0 = Vec::with_capacity(k);
     let mut tw1 = Vec::with_capacity(k);
+    let [x0, x1] = first;
+    tw0.push(x0);
+    tw1.push(x1);
     let mut g = Some(g);
     for s in 0..k {
-        tw0.push(par::map_range(xs.len() / 2, PAR_CHUNK, |b| xs[2 * b]));
-        tw1.push(par::map_range(xs.len() / 2, PAR_CHUNK, |b| xs[2 * b + 1]));
         if s + 1 == k {
             break;
         }
@@ -249,8 +261,8 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
         let kx = curve.dbl_n(g, k - s - 1).expect("order-2 point").0;
         let iso = Iso2::new(&curve, kx);
         // The members of a pair share their image: with `X = x - xk`, `psi = X + A + B / X`, so
-        // `psi(x0) = psi(x1)` for `X0 != X1` exactly when `X0 X1 = B`. The image of each pair is
-        // then `psi` of its first member.
+        // `psi(x0) = psi(x1)` for `X0 != X1` exactly when `X0 X1 = B`; then `B / X0 = X1`, and the
+        // pair's image is `X0 + X1 + A`, without an inversion.
         let (t0, t1) = (&tw0[s], &tw1[s]);
         let shared = par::fold_range(
             t0.len(),
@@ -260,12 +272,20 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
             |x, y| x && y,
         );
         assert!(shared, "a pair of layer {s} does not share its image");
-        xs = iso.psi_batch(t0);
+        let shift = iso.a - PrimeField::double(iso.xk);
+        let image = |b: usize| t0[b] + t1[b] + shift;
+        let next0 = par::map_range(t0.len() / 2, PAR_CHUNK, |b| image(2 * b));
+        let next1 = par::map_range(t0.len() / 2, PAR_CHUNK, |b| image(2 * b + 1));
+        tw0.push(next0);
+        tw1.push(next1);
         g = iso.map(g);
         curve = iso.image();
     }
     phase.mark("layers");
-    assert_distinct(&tw0[0], &tw1[0]);
+    // The points are distinct: the last layer's coordinates are, the members of a pair differ at
+    // every layer (`FoldDomain::general`), and two equal coordinates of a layer have equal images,
+    // so by induction they lie in one pair.
+    assert_distinct(&tw0[k - 1], &tw1[k - 1]);
     phase.mark("distinct");
     let dom = FoldDomain::general(m, tw0, tw1);
     phase.mark("pairs");
@@ -330,40 +350,16 @@ pub fn device_plan<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m:
     DevicePlan { layers: k, a2, steps, offsets, isos }
 }
 
-/// Assert that the layer-0 coordinates `a ++ b` are pairwise distinct: their canonical encodings
-/// are split by their first byte into 256 buckets, each sorted on its own thread by the next 16
-/// bytes, encodings compared whole within each run where those agree.
+/// Assert that the coordinates `a ++ b` are pairwise distinct.
 fn assert_distinct<B: PrimeField>(a: &[B], b: &[B]) {
-    let width = B::BYTES;
-    let n = a.len() + b.len();
-    let at = |i: usize| if i < a.len() { a[i] } else { b[i - a.len()] };
-    let mut keys = vec![0u8; n * width];
-    par::for_each_aligned_chunk_mut(&mut keys, width, PAR_CHUNK, |off, part| {
-        for (j, k) in part.chunks_exact_mut(width).enumerate() {
-            at(off / width + j).write_le(k);
-        }
-    });
-    let key = |i: u32| &keys[i as usize * width..(i as usize + 1) * width];
-    // Each run of positions sorts its keys into 256 buckets by their first byte; bucket `t` of
-    // every run is then one bucket, checked on its own.
-    let runs = (4 * par::threads()).clamp(1, n.div_ceil(PAR_CHUNK).max(1));
-    let per = n.div_ceil(runs);
-    let run_buckets: Vec<Vec<Vec<(u128, u32)>>> = par::map_range(runs, 1, |r| {
-        let mut buckets: Vec<Vec<(u128, u32)>> = vec![Vec::with_capacity(per / 200); 256];
-        for i in (r * per).min(n) as u32..((r + 1) * per).min(n) as u32 {
-            let k = key(i);
-            buckets[k[0] as usize].push((u128::from_le_bytes(k[1..17].try_into().unwrap()), i));
-        }
-        buckets
-    });
-    let distinct = par::map_range(256, 1, |t| {
-        let mut ids: Vec<(u128, u32)> = run_buckets.iter().flat_map(|b| b[t].iter().copied()).collect();
-        ids.sort_unstable();
-        ids.chunk_by(|x, y| x.0 == y.0).all(|run| {
-            run.iter().enumerate().all(|(j, x)| run[j + 1..].iter().all(|y| key(x.1) != key(y.1)))
-        })
-    });
-    assert!(distinct.iter().all(|&d| d), "domain x-coordinates must be distinct");
+    let encode = |x: &B| {
+        let mut k = vec![0u8; B::BYTES];
+        x.write_le(&mut k);
+        k
+    };
+    let mut keys: Vec<Vec<u8>> = a.iter().chain(b).map(encode).collect();
+    keys.sort_unstable();
+    assert!(keys.windows(2).all(|w| w[0] != w[1]), "domain x-coordinates must be distinct");
 }
 
 /// One layer of [`PathChain`]: the curve, the isogeny to the next layer, the kernel `e` and
@@ -681,8 +677,40 @@ mod tests {
     use super::*;
     use crate::fields::FpBls381;
 
-    /// The distinctness check passes on distinct coordinates (many sharing a first byte, two
-    /// sharing their first 17 bytes) and fails on a repeat across the two halves.
+    /// A tree's domain read out of a larger one is the domain built for its size.
+    #[test]
+    fn a_larger_domain_holds_the_smaller_ones() {
+        fn check<B: PrimeField + Scalar<Base = B>>(params: EcfftParams<B>) {
+            let big = ecfft_domain(&params, 13);
+            for m in [1, 6, 12] {
+                let (a, b) = (big.smaller(m).unwrap(), ecfft_domain(&params, m));
+                assert_eq!((a.log_size, a.tw0.len()), (m, b.tw0.len()));
+                for s in 0..m {
+                    assert_eq!(a.tw0[s][..], b.tw0[s][..], "m {m} layer {s}");
+                    assert_eq!(a.tw1.as_ref().unwrap()[s][..], b.tw1.as_ref().unwrap()[s][..], "m {m} layer {s}");
+                }
+            }
+            // Position `i` holds the `x` of `P' + [bitrev i] g'`, by repeated addition.
+            let plan = device_plan(&params, 13);
+            let mut curve = params.curve;
+            let (mut g, mut p) = (Some(params.g), Some(params.p));
+            for order in (14..=params.log_order).rev() {
+                let iso = Iso2::new(&curve, curve.dbl_n(g, order - 1).unwrap().0);
+                (g, p, curve) = (iso.map(g), iso.map(p), iso.image());
+            }
+            assert_eq!(plan.offsets[0], p.unwrap());
+            for j in 0..1usize << 13 {
+                assert_eq!(big.twiddle(0, bitrev(j, 13)), p.unwrap().0, "point {j}");
+                p = curve.add(p, g);
+            }
+        }
+        check(MontFp::<4, crate::fields::P25519>::ecfft_params());
+        check(MontFp::<4, crate::fields::PSecp256k1>::ecfft_params());
+        check(MontFp::<6, crate::fields::PBls381>::ecfft_params());
+    }
+
+    /// The distinctness check passes on distinct coordinates (two sharing their first 17 bytes) and
+    /// fails on a repeat across the two halves.
     #[test]
     fn domain_distinctness_check_finds_a_repeated_coordinate() {
         let f = |v: u64| FpBls381::from_u64(v);

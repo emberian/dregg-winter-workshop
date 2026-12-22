@@ -33,6 +33,7 @@
 //! copies (`Dsig.Sidecar.Succinct.regions`, `input_claim`).
 
 use dsig_field::Transcript;
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 use sha2::{Digest, Sha512};
 
@@ -237,7 +238,8 @@ impl Curve {
     /// `[k] p` for a little-endian integer `k`.
     pub fn mul(&self, p: &Pt, k: &[u64]) -> Pt {
         let mut acc = self.identity();
-        for t in (0..64 * k.len()).rev() {
+        let bits = k.iter().rposition(|&w| w != 0).map_or(0, |i| 64 * i + 64 - k[i].leading_zeros() as usize);
+        for t in (0..bits).rev() {
             acc = self.add(&acc, &acc);
             if (k[t / 64] >> (t % 64)) & 1 == 1 {
                 acc = self.add(&acc, p);
@@ -344,7 +346,12 @@ pub fn holds(c: &QCircuit<F>, input: &[F]) -> bool {
     let mut below = input.to_vec();
     for j in (0..c.depth()).rev() {
         let l = &c.layers[j];
-        let term = |t: &crate::qcir::Term<F>| t.coeff * below[t.left as usize] * below[t.right as usize];
+        // Most coefficients are one and most values bits.
+        let mul = |a: F, b: F| if a == F::ONE { b } else if b == F::ONE { a } else { a * b };
+        let term = |t: &crate::qcir::Term<F>| {
+            let (l, r) = (below[t.left as usize], below[t.right as usize]);
+            if l.is_zero() || r.is_zero() { F::ZERO } else { mul(t.coeff, mul(l, r)) }
+        };
         if l.checks.iter().any(|chk| !chk.iter().map(term).fold(F::ZERO, |a, b| a + b).is_zero()) {
             return false;
         }
@@ -574,29 +581,35 @@ impl Rows<'_> {
         lay: &CopyLayout,
         rows: &[Row],
         start: Pt,
-        extra: &dyn Fn(&mut [F], usize),
+        extra: &(dyn Fn(&mut [F], usize) + Sync),
         (circ, order): (&QCircuit<F>, &RunOrder<F>),
     ) -> Result<(Vec<Vec<F>>, Pt), SidecarError> {
         let curve = self.curve;
-        let mut acc = start;
-        let mut copies = Vec::with_capacity(rows.len() / lay.g);
-        for (c, group) in rows.chunks_exact(lay.g).enumerate() {
+        let groups: Vec<&[Row]> = rows.chunks_exact(lay.g).collect();
+        // Each copy's sum on the worker pool, the chain's points by one addition a copy, then the
+        // copies.
+        let sums = par::map_range(groups.len(), 1, |c| {
+            groups[c].iter().fold(curve.identity(), |sum, row| curve.add(&sum, &curve.mul(&row.pt, &row.scalar)))
+        });
+        let mut ends = Vec::with_capacity(groups.len() + 1);
+        ends.push(start);
+        for sum in &sums {
+            ends.push(curve.add(&ends[ends.len() - 1], sum));
+        }
+        let xy = par::map_range(ends.len(), 1, |c| curve.affine(&ends[c]));
+        let copies = par::map_range(groups.len(), 1, |c| {
             let mut v = vec![F::ZERO; circ.in_size];
             v[0] = F::ONE;
-            let mut sum = curve.identity();
-            for (r, row) in group.iter().enumerate() {
+            for (r, row) in groups[c].iter().enumerate() {
                 Self::fill(&mut v, lay, r, row);
-                sum = curve.add(&sum, &curve.mul(&row.pt, &row.scalar));
             }
-            let (xi, yi) = curve.affine(&acc);
-            acc = curve.add(&acc, &sum);
-            let (xo, yo) = curve.affine(&acc);
+            let ((xi, yi), (xo, yo)) = (xy[c], xy[c + 1]);
             let x = lay.xin();
             v[x..x + 4].copy_from_slice(&[xi, yi, xo, yo]);
             extra(&mut v, c);
-            copies.push(run_copy(order, circ, &v)?);
-        }
-        Ok((copies, acc))
+            run_copy(order, circ, &v)
+        });
+        Ok((copies.into_iter().collect::<Result<_, _>>()?, ends[groups.len()]))
     }
 }
 
@@ -606,10 +619,11 @@ impl Rows<'_> {
 pub fn sig_witness(curve: &Curve, public: &Public, sig: (&QCircuit<F>, &RunOrder<F>)) -> Result<(Vec<Vec<F>>, Pt), SidecarError> {
     let rs = Rows { curve, inv8: inv8() };
     let lay = public.layout;
-    let mut rows = Vec::with_capacity(public.items.len() + lay.g);
-    for (it, &z) in public.items.iter().zip(&public.z) {
-        rows.push(rs.row(it.sig[..32].try_into().unwrap(), it.k, [z as u64, (z >> 64) as u64, 0, 0])?);
-    }
+    let rows = par::map_range(public.items.len(), 1, |i| {
+        let (it, z) = (&public.items[i], public.z[i]);
+        rs.row(it.sig[..32].try_into().unwrap(), it.k, [z as u64, (z >> 64) as u64, 0, 0])
+    });
+    let mut rows = rows.into_iter().collect::<Result<Vec<_>, _>>()?;
     while rows.len() % lay.g != 0 {
         rows.push(rs.base());
     }
@@ -633,7 +647,7 @@ pub fn key_witness(
     let rows_k = nk + nk % 2;
     let mut c = vec![F::ZERO; 8 * rows_k];
     let mut extra_slots: Vec<Vec<(usize, F)>> = vec![Vec::new(); rows_k];
-    let mut krows = Vec::with_capacity(rows_k);
+    let mut scalars = Vec::with_capacity(rows_k);
     for j in 0..rows_k {
         let (cj, total): ([[u64; 3]; 8], [u64; 8]) = if j < nk {
             (core::array::from_fn(|e| c_int[8 * j + e]), full[j])
@@ -664,14 +678,13 @@ pub fn key_witness(
             }
         }
         extra_slots[j] = ex;
-        if j < nk {
-            krows.push(rs.row(public.keys[j], kreg, r)?);
-        } else {
-            let mut b = rs.base();
-            b.kreg = kreg;
-            krows.push(b);
-        }
+        scalars.push((kreg, r));
     }
+    let krows = par::map_range(rows_k, 1, |j| {
+        let (kreg, r) = scalars[j];
+        if j < nk { rs.row(public.keys[j], kreg, r) } else { Ok(Row { kreg, ..rs.base() }) }
+    });
+    let krows = krows.into_iter().collect::<Result<Vec<_>, _>>()?;
     let ks = &extra_slots;
     let (key_copies, q) = rs.chain(
         &klay,
