@@ -2,7 +2,7 @@
 //! the input reduction's rounds and the boundary values below it.
 
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, ChallengeField};
 
 use crate::layer::{LayerProof, Shape, layer_shape};
 use crate::layout::{ROW_VARS, Variant};
@@ -49,17 +49,17 @@ impl Mode {
 const MAX_LOG_INSTANCES: u8 = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GkrProof {
+pub struct GkrProof<E: ChallengeField = BinExt> {
     pub(crate) variant: Variant,
     pub(crate) mode: Mode,
     pub(crate) log_instances: u8,
-    pub(crate) top: Vec<BinExt>,
-    pub(crate) layers: Vec<LayerProof>,
+    pub(crate) top: Vec<E>,
+    pub(crate) layers: Vec<LayerProof<E>>,
     /// The input reduction's rounds, two coefficients each.
-    pub(crate) bottom: Vec<BinExt>,
+    pub(crate) bottom: Vec<E>,
     /// The boundary tables below the last layer at the reduction's point: `Input`, then
     /// `Midpoint` when checkpointed.
-    pub(crate) below: Vec<BinExt>,
+    pub(crate) below: Vec<E>,
 }
 
 /// Rounds of the input reduction: the positions, then the places of a pack.
@@ -89,7 +89,7 @@ fn elements(variant: Variant, log_instances: usize, mode: Mode) -> usize {
     (2 << mode.segment_vars(variant)) + mode.rounds(variant) * (a + b + c + d) + 2 * bottom_rounds(shape)
 }
 
-impl GkrProof {
+impl<E: ChallengeField> GkrProof<E> {
     pub fn variant(&self) -> Variant {
         self.variant
     }
@@ -131,31 +131,26 @@ impl GkrProof {
     }
 
     /// The output values in increasing segment order (last is the final output).
-    pub fn top(&self) -> &[BinExt] {
+    pub fn top(&self) -> &[E] {
         &self.top
     }
 
     /// One [`LayerProof`] per round, from the top.
-    pub fn layers(&self) -> &[LayerProof] {
+    pub fn layers(&self) -> &[LayerProof<E>] {
         &self.layers
     }
 
     /// The input reduction's rounds, `(c0, c2)` each.
-    pub fn bottom(&self) -> &[BinExt] {
+    pub fn bottom(&self) -> &[E] {
         &self.bottom
     }
 
     /// The boundary values below the last layer: `Input`, then `Midpoint` when checkpointed.
-    pub fn below(&self) -> &[BinExt] {
+    pub fn below(&self) -> &[E] {
         &self.below
     }
 
-    /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
-    pub fn encoded_len(variant: Variant, instances: usize) -> usize {
-        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize, Mode::Packed)
-    }
-
-    fn all(&self) -> impl Iterator<Item = &BinExt> {
+    fn all(&self) -> impl Iterator<Item = &E> {
         self.top
             .iter()
             .chain(self.layers.iter().flat_map(|l| l.product.iter().chain(&l.packs).chain(&l.positions).chain(&l.values)))
@@ -164,7 +159,7 @@ impl GkrProof {
     }
 
     pub fn proof_size_bytes(&self) -> usize {
-        2 * COUNT_BYTES + BIN_EXT_BYTES * self.all().count()
+        2 * COUNT_BYTES + E::BYTES * self.all().count()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -175,7 +170,8 @@ impl GkrProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`GkrProof::from_bytes`] is its form at `GF(2^320)`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let tag = r.flag()?;
         let (variant, mode) = match tag {
@@ -188,10 +184,10 @@ impl GkrProof {
             return None;
         }
         let log = log_instances as usize;
-        if r.remaining() != elements(variant, log, mode).checked_mul(BIN_EXT_BYTES)? {
+        if r.remaining() != elements(variant, log, mode).checked_mul(E::BYTES)? {
             return None;
         }
-        let mut take = |count: usize| r.exts(count).expect("length checked above");
+        let mut take = |count: usize| r.fields(count).expect("length checked above");
         let shape = mode.shape(log, variant);
         let (a, b, c, _) = layer_shape(shape);
         let top = take(1 << mode.segment_vars(variant));
@@ -207,5 +203,17 @@ impl GkrProof {
         let bottom = take(2 * bottom_rounds(shape));
         let below = take(1 << mode.segment_vars(variant));
         Some(Self { variant, mode, log_instances, top, layers, bottom, below })
+    }
+}
+
+impl GkrProof {
+    /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
+    pub fn encoded_len(variant: Variant, instances: usize) -> usize {
+        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize, Mode::Packed)
+    }
+
+    /// [`GkrProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }

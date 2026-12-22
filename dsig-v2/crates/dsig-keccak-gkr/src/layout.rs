@@ -116,7 +116,7 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
 /// that hold a live instance and, after them, one block of 64 pads: every later block is that one
 /// ([`Trace::layers_of`]), so the layer kernels visit the live blocks and weigh the pad block once
 /// by the sum of `eq` over the pads ([`Trace::live_blocks`]).
-pub(crate) struct Trace {
+pub struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
     pub layers: Buf<Block>,
@@ -198,10 +198,10 @@ impl Trace {
     /// [`Trace::build`], on the attached [`crate::accel::KeccakGkrAccelerator`] when it takes the
     /// batch: the device keeps every layer and returns the outputs.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn build_proving(
+    pub(crate) fn build_proving<E: crate::field::GkrField>(
         variant: Variant,
         inputs: &[State],
-    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace>>) {
+    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace<E>>>) {
         Self::build_proving_padded(variant, inputs, inputs.len())
     }
 
@@ -209,19 +209,16 @@ impl Trace {
     /// `total` (a power of two) instances, for the variants without segments: the outputs are
     /// `inputs`' alone. A device trace keeps every instance.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn build_proving_padded(
+    pub(crate) fn build_proving_padded<E: crate::field::GkrField>(
         variant: Variant,
         inputs: &[State],
         total: usize,
-    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace>>) {
-        let Some(accel) = crate::accel::active_for(variant, total) else {
+    ) -> (Self, Vec<State>, Vec<State>, Option<Box<dyn crate::accel::DeviceTrace<E>>>) {
+        let Some(device) = E::device_trace(variant, inputs, total) else {
             let (trace, outputs, midpoints) =
                 if total == inputs.len() { Self::build(variant, inputs) } else { Self::build_padded(variant, inputs, total) };
             return (trace, outputs, midpoints, None);
         };
-        let mut padded = inputs.to_vec();
-        padded.resize(total, [0u64; 25]);
-        let device = accel.trace(variant, &padded);
         let mut outputs = device.outputs();
         assert_eq!(outputs.len(), total, "the device returns one final state per permutation");
         outputs.truncate(inputs.len());

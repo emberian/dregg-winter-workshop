@@ -55,11 +55,13 @@
 
 use dsig_binfield::ext::{dot, mul_add_slice};
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::keccak::bitsliced::{Block, maps};
 use dsig_field::arena::Buf;
 use dsig_field::par;
 
+use crate::accel::DeviceTrace;
+use crate::field::GkrField;
 use crate::layers::ChiGate;
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace};
 use crate::power::{Poly5, Poly6, PowerBasis, draw_generator};
@@ -72,7 +74,7 @@ pub(crate) const LABEL_POSITION: &[u8] = b"keccak-gkr/position";
 pub(crate) const LABEL_VALUES: &[u8] = b"keccak-gkr/values";
 
 /// Pack variables bound from the summand's values on `{0, 1, inf}^skip` before the table is formed.
-const MAX_SKIP: usize = 4;
+pub(crate) const MAX_SKIP: usize = 4;
 
 /// Pack geometry of a batch of `2^(pack_vars + y_vars)` halves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,52 +135,52 @@ impl Shape {
 
 /// A weighted sum of one layer's bits (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Claim {
-    pub value: BinExt,
-    pub mu: Vec<BinExt>,
-    pub point: Vec<BinExt>,
-    pub weights: Vec<BinExt>,
+pub struct Claim<E: ChallengeField = BinExt> {
+    pub value: E,
+    pub mu: Vec<E>,
+    pub point: Vec<E>,
+    pub weights: Vec<E>,
 }
 
 /// The messages of one layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayerProof {
-    pub product: Vec<BinExt>,
-    pub packs: Vec<BinExt>,
-    pub positions: Vec<BinExt>,
-    pub values: [BinExt; 3],
+pub struct LayerProof<E: ChallengeField = BinExt> {
+    pub product: Vec<E>,
+    pub packs: Vec<E>,
+    pub positions: Vec<E>,
+    pub values: [E; 3],
 }
 
 /// `e(unit_i)(s)` for the `pack` places, and their sum `kappa = e(1)(s)`.
-pub(crate) fn place_weights(s: BinExt, pack: usize) -> (Vec<BinExt>, BinExt) {
-    let mut powers = [BinExt::ONE; 24];
+pub(crate) fn place_weights<E: ChallengeField>(s: E, pack: usize) -> (Vec<E>, E) {
+    let mut powers = [E::ONE; 24];
     for b in 1..24 {
         powers[b] = powers[b - 1] * s;
     }
-    let mu: Vec<BinExt> = EMBED[..pack]
+    let mu: Vec<E> = EMBED[..pack]
         .iter()
-        .map(|&e| (0..24).filter(|b| e >> b & 1 == 1).fold(BinExt::ZERO, |acc, b| acc ^ powers[b]))
+        .map(|&e| (0..24).filter(|b| e >> b & 1 == 1).fold(E::ZERO, |acc, b| acc ^ powers[b]))
         .collect();
-    let kappa = mu.iter().fold(BinExt::ZERO, |a, &m| a ^ m);
+    let kappa = mu.iter().fold(E::ZERO, |a, &m| a ^ m);
     (mu, kappa)
 }
 
 /// `pi_c = sum_{i : bit c of PROJECT[i]} mu[i]`, the functional the product polynomial meets.
-pub(crate) fn projection(mu: &[BinExt]) -> [BinExt; PRODUCT_BITS] {
+pub(crate) fn projection<E: ChallengeField>(mu: &[E]) -> [E; PRODUCT_BITS] {
     core::array::from_fn(|c| {
-        mu.iter().zip(&PROJECT).filter(|(_, p)| *p >> c & 1 == 1).fold(BinExt::ZERO, |a, (&m, _)| a ^ m)
+        mu.iter().zip(&PROJECT).filter(|(_, p)| *p >> c & 1 == 1).fold(E::ZERO, |a, (&m, _)| a ^ m)
     })
 }
 
 /// `kappa_mu * sum over segments of (segment weight) * sum_{z in RC} w[z]`: the claim's part
 /// carried by `iota`. The high pack variables select the segment's round constant.
-pub fn iota_shift(claim: &Claim, rcs: &[u64]) -> BinExt {
-    let sum = |rc: u64| (0..64).filter(|z| rc >> z & 1 == 1).fold(BinExt::ZERO, |a, z| a ^ claim.weights[z]);
+pub fn iota_shift<E: ChallengeField>(claim: &Claim<E>, rcs: &[u64]) -> E {
+    let sum = |rc: u64| (0..64).filter(|z| rc >> z & 1 == 1).fold(E::ZERO, |a, z| a ^ claim.weights[z]);
     mix_iota(&claim.mu, &claim.point, rcs, sum)
 }
 
-pub(crate) fn mix_iota(mu: &[BinExt], point: &[BinExt], rcs: &[u64], sum: impl Fn(u64) -> BinExt) -> BinExt {
-    let kappa = mu.iter().fold(BinExt::ZERO, |a, &m| a ^ m);
+pub(crate) fn mix_iota<E: ChallengeField>(mu: &[E], point: &[E], rcs: &[u64], sum: impl Fn(u64) -> E) -> E {
+    let kappa = mu.iter().fold(E::ZERO, |a, &m| a ^ m);
     let per_segment = match rcs {
         [rc] => sum(*rc),
         [lo, hi] => {
@@ -200,17 +202,17 @@ pub(crate) fn mix_iota(mu: &[BinExt], point: &[BinExt], rcs: &[u64], sum: impl F
 }
 
 /// Horner's evaluation of coefficients (low first) at `x`.
-pub(crate) fn poly_eval(coeffs: &[BinExt], x: BinExt) -> BinExt {
-    coeffs.iter().rev().fold(BinExt::ZERO, |acc, &c| acc * x ^ c)
+pub(crate) fn poly_eval<E: ChallengeField>(coeffs: &[E], x: E) -> E {
+    coeffs.iter().rev().fold(E::ZERO, |acc, &c| acc * x ^ c)
 }
 
 /// Evaluation of coefficients (low first) in a linear verifier algebra at public `x`.
-pub(crate) fn poly_eval_v<V>(coeffs: &[V], x: BinExt) -> V
+pub(crate) fn poly_eval_v<V, E: ChallengeField>(coeffs: &[V], x: E) -> V
 where
-    V: Clone + From<BinExt> + core::ops::Add<Output = V> + core::ops::Mul<BinExt, Output = V>,
+    V: Clone + From<E> + core::ops::Add<Output = V> + core::ops::Mul<E, Output = V>,
 {
-    let mut acc = V::from(BinExt::ZERO);
-    let mut pow = BinExt::ONE;
+    let mut acc = V::from(E::ZERO);
+    let mut pow = E::ONE;
     for c in coeffs {
         acc = acc + c.clone() * pow;
         pow *= x;
@@ -220,13 +222,13 @@ where
 
 /// The value at `x` of the quadratic with values `f0`, `f1` at `0`, `1` and leading coefficient `finf`.
 #[inline(always)]
-fn quad_at(f0: BinExt, f1: BinExt, finf: BinExt, x: BinExt) -> BinExt {
+fn quad_at<E: ChallengeField>(f0: E, f1: E, finf: E, x: E) -> E {
     f0 ^ x * (f0 ^ f1 ^ finf) ^ x.square() * finf
 }
 
 /// `sum_j c[j] x[j]` with `c` the linear coefficients of a pack's value and `x` a table row.
 #[inline]
-fn linear_coefficients(weights: &[BinExt], kappa: BinExt) -> Vec<BinExt> {
+fn linear_coefficients<E: ChallengeField>(weights: &[E], kappa: E) -> Vec<E> {
     let m = maps();
     (0..STATE_BITS).map(|j| kappa * (weights[j] ^ weights[m.prev2[j] as usize])).collect()
 }
@@ -247,14 +249,14 @@ fn group_u(trace: &Trace, layer: usize, shape: Shape, g: usize) -> Vec<&Block> {
 /// the trace has groups of pads only ([`Trace::live_blocks`]), one of them weighted by the sum of
 /// `eq_hi` over all of them, because each such group's sums are the same. `even` pads the count
 /// with a zero-weight group of pads, for kernels that take groups in pairs.
-fn group_weights(trace: &Trace, shape: Shape, eq_hi: &[BinExt], even: bool) -> Vec<BinExt> {
+fn group_weights<E: ChallengeField>(trace: &Trace, shape: Shape, eq_hi: &[E], even: bool) -> Vec<E> {
     let Some(live) = live_groups(trace, shape) else {
         return eq_hi.to_vec();
     };
     let mut w = eq_hi[..live].to_vec();
-    w.push(eq_hi[live..].iter().fold(BinExt::ZERO, |a, &e| a ^ e));
+    w.push(eq_hi[live..].iter().fold(E::ZERO, |a, &e| a ^ e));
     if even && w.len() % 2 == 1 {
-        w.push(BinExt::ZERO);
+        w.push(E::ZERO);
     }
     w
 }
@@ -291,11 +293,11 @@ struct Digits {
 }
 
 impl Digits {
-    fn new(weights: &[BinExt], lo: usize, hi: usize) -> Self {
-        let mut order = Vec::with_capacity(40);
-        let mut starts = Vec::with_capacity(40);
-        for d in 0..40 {
-            let digit = |j: usize| (weights[j].0[d / 8].0 >> (8 * (d % 8))) as usize & 0xff;
+    fn new<E: ChallengeField>(weights: &[E], lo: usize, hi: usize) -> Self {
+        let mut order = Vec::with_capacity(E::BYTES);
+        let mut starts = Vec::with_capacity(E::BYTES);
+        for d in 0..E::BYTES {
+            let digit = |j: usize| (weights[j].words()[d / 8].0 >> (8 * (d % 8))) as usize & 0xff;
             let mut st = [0u16; 257];
             for j in lo..hi {
                 st[digit(j) + 1] += 1;
@@ -316,8 +318,9 @@ impl Digits {
         Self { order, starts }
     }
 
-    /// `rows[t]` = XOR of the payloads whose weight has bit `t`.
-    fn rows(&self, payloads: &[Part], rows: &mut [Part; 320]) {
+    /// `rows[t]` = XOR of the payloads whose weight has bit `t` (a row for each bit of the field).
+    fn rows(&self, payloads: &[Part], rows: &mut [Part]) {
+        debug_assert_eq!(rows.len(), 8 * self.order.len());
         #[inline(always)]
         fn add(a: &mut Part, b: &Part) {
             for k in 0..PART {
@@ -376,17 +379,18 @@ pub(crate) fn transpose64(a: &mut [u64; 64]) {
 }
 
 /// The 48-bit payload slots of `rows` as field elements: entry `48 k + c`.
-fn columns(rows: &[Part; 320]) -> Vec<BinExt> {
-    let mut out = vec![BinExt::ZERO; 64 * PART];
+fn columns<E: ChallengeField>(rows: &[Part]) -> Vec<E> {
+    debug_assert_eq!(rows.len(), E::BITS);
+    let mut out = vec![E::ZERO; 64 * PART];
     let mut block = [0u64; 64];
-    for limb in 0..5 {
+    for limb in 0..E::WORDS {
         for w in 0..PART {
             for (r, b) in block.iter_mut().enumerate() {
                 *b = rows[64 * limb + r][w];
             }
             transpose64(&mut block);
             for (b, &bits) in block.iter().enumerate() {
-                out[64 * w + b].0[limb].0 = bits;
+                out[64 * w + b].words_mut()[limb].0 = bits;
             }
         }
     }
@@ -394,13 +398,13 @@ fn columns(rows: &[Part; 320]) -> Vec<BinExt> {
 }
 
 /// The ternary grid `{0, 1, inf}^skip`: point `t = sum_v d_v 3^v`, `d_v = 2` at infinity.
-struct Grid {
+pub struct Grid {
     size: usize,
     /// `(t, a, b)`: the value at `t` is the XOR of those at `a` and `b`, in an order that computes
     /// every operand first.
     steps: Vec<(usize, usize, usize)>,
     /// The points with a coordinate at infinity, in `steps` order.
-    mixed: Vec<usize>,
+    pub(crate) mixed: Vec<usize>,
 }
 
 impl Grid {
@@ -431,13 +435,9 @@ impl Grid {
 
 /// Per pack of a group, `sum_g eq(point[skip..], g) sum_j w[j] P_{g,k,j}`: the product
 /// polynomials' coefficients, summed over the groups.
-fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
+fn product_sums<E: GkrField>(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<E>) -> Vec<[E; PRODUCT_BITS]> {
     dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 0);
-    #[cfg(target_arch = "x86_64")]
-    if shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0 && crate::products_gfni::available() {
-        return product_sums_gfni(trace, layer, shape, claim);
-    }
-    product_sums_buckets(trace, layer, shape, claim)
+    E::product_sums(trace, layer, shape, claim).unwrap_or_else(|| product_sums_buckets(trace, layer, shape, claim))
 }
 
 /// [`product_sums`] by outer products ([`crate::products_gfni`]), a block of two groups a task:
@@ -478,7 +478,7 @@ fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -
 }
 
 /// [`product_sums`] by digit buckets ([`Digits`]), every shape.
-fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
+fn product_sums_buckets<E: ChallengeField>(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<E>) -> Vec<[E; PRODUCT_BITS]> {
     let m = maps();
     let (group, groups, ones, mask) = (shape.group(), shape.groups(), shape.ones(), shape.mask());
     // `e(1) e(x)` by the bytes of `x`: the product is linear in `x`.
@@ -494,7 +494,7 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
     par::fold_range(
         eq_hi.len() * chunks,
         1,
-        || (Vec::<&Block>::new(), vec![[0u64; PART]; len], vec![[BinExt::ZERO; PRODUCT_BITS]; group]),
+        || (Vec::<&Block>::new(), vec![[0u64; PART]; len], vec![[E::ZERO; PRODUCT_BITS]; group]),
         |(_, mut parts, mut acc), task| {
             let (g, c) = (task / chunks, task % chunks);
             let bs = group_u(trace, layer, shape, g);
@@ -533,8 +533,9 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
                 }
             }
             let mut rows = [[0u64; PART]; 320];
-            digits[c].rows(&parts, &mut rows);
-            let cols = columns(&rows);
+            let rows = &mut rows[..E::BITS];
+            digits[c].rows(&parts, rows);
+            let cols: Vec<E> = columns(rows);
             for (k, acc) in acc.iter_mut().enumerate() {
                 mul_add_slice(eq_hi[g], &cols[48 * k..48 * k + PRODUCT_BITS], acc);
             }
@@ -555,27 +556,24 @@ fn product_sums_buckets(trace: &Trace, layer: usize, shape: Shape, claim: &Claim
 /// The summand's values at the points of `{0, 1, inf}^skip` with a coordinate at infinity:
 /// `sum_g eq(point[skip..], g) sum_j w[j] e(D1)(s) e(D2)(s)`, `D1`, `D2` the combinations of
 /// the group's packs at `u[j1]`, `u[j2]` the point selects (by rows, [`crate::mixed`]).
-fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &PowerBasis, grid: &Grid) -> Vec<BinExt> {
+fn mixed_sums<E: GkrField>(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<E>, basis: &PowerBasis<E>, grid: &Grid) -> Vec<E> {
     dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 0);
     let eq_hi = group_weights(trace, shape, &eq_table(&claim.point[shape.skip..]), false);
     let wpoly: Vec<Poly5> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
-    #[cfg(target_arch = "x86_64")]
-    if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
-        return mixed_sums_gfni(trace, layer, shape, &eq_hi, &wpoly, basis, grid);
-    }
-    mixed_sums_rows(trace, layer, shape, &eq_hi, &wpoly, basis, grid)
+    E::mixed_sums(trace, layer, shape, &eq_hi, &wpoly, basis, grid)
+        .unwrap_or_else(|| mixed_sums_rows(trace, layer, shape, &eq_hi, &wpoly, basis, grid))
 }
 
 /// [`mixed_sums`] a row at a time ([`crate::mixed`]), every shape.
-fn mixed_sums_rows(
+fn mixed_sums_rows<E: ChallengeField>(
     trace: &Trace,
     layer: usize,
     shape: Shape,
-    eq_hi: &[BinExt],
+    eq_hi: &[E],
     wpoly: &[Poly5],
-    basis: &PowerBasis,
+    basis: &PowerBasis<E>,
     grid: &Grid,
-) -> Vec<BinExt> {
+) -> Vec<E> {
     let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     // Rows `(y, z)` per task, a divisor of 320.
     const DIVISORS: [usize; 12] = [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 64, 80];
@@ -589,7 +587,7 @@ fn mixed_sums_rows(
     par::fold_range(
         eq_hi.len() * chunks,
         1,
-        || (Vec::<&Block>::new(), vec![BinExt::ZERO; n_mixed], crate::mixed::Scratch::new(grid.size)),
+        || (Vec::<&Block>::new(), vec![E::ZERO; n_mixed], crate::mixed::Scratch::new(grid.size)),
         |(_, mut out, mut scratch), task| {
             let (g, c) = (task / chunks, task % chunks);
             let bs = group_u(trace, layer, shape, g);
@@ -652,14 +650,15 @@ fn mixed_sums_gfni(
 /// `g`, position `j` holds `sum_k eq(rho, k) e(u_{g,k}[j])(s)`, the group's packs folded at the
 /// skip challenges `rho`. When the trace has groups of pads only ([`live_groups`]), the rows are
 /// those of the groups before them and one more, the row every group of pads has.
-fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt]) -> Buf<u64> {
-    use crate::tail::{ROW, set};
+fn table<E: GkrField>(trace: &Trace, layer: usize, shape: Shape, rho: &[E], mu: &[E]) -> Buf<u64> {
+    use crate::tail::set;
+    let row_len = crate::tail::row_words::<E>();
     if shape.identity() {
         // Each trace block stores 64 instances, a row each here: their bits, word 0 of each entry.
-        return dsig_field::arena::fill_aligned(trace.total_halves * ROW, 0u64, 64 * ROW, 1, |off, chunk| {
-            for (i, group) in chunk.chunks_mut(64 * ROW).enumerate() {
-                let u = trace.pre_chi(off / (64 * ROW) + i, layer + 1);
-                for (b, row) in group.chunks_exact_mut(ROW).enumerate() {
+        return dsig_field::arena::fill_aligned(trace.total_halves * row_len, 0u64, 64 * row_len, 1, |off, chunk| {
+            for (i, group) in chunk.chunks_mut(64 * row_len).enumerate() {
+                let u = trace.pre_chi(off / (64 * row_len) + i, layer + 1);
+                for (b, row) in group.chunks_exact_mut(row_len).enumerate() {
                     for (entry, &bits) in row[..STATE_BITS].iter_mut().zip(u.iter()) {
                         *entry = (bits >> b) & 1;
                     }
@@ -670,22 +669,21 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
     let (group, mask) = (shape.group(), shape.mask());
     let groups = live_groups(trace, shape).map_or(shape.groups(), |live| live + 1);
     let eq_k = eq_table(rho);
-    #[cfg(target_arch = "x86_64")]
-    if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
-        return table_gfni(trace, layer, groups, shape, &eq_k, mu);
+    if let Some(rows) = E::table(trace, layer, groups, shape, &eq_k, mu) {
+        return rows;
     }
     // `half[h][v] = sum_{t : bit t of v} mu[8 h + t]`, then scaled per pack.
-    let mut half = [[BinExt::ZERO; 256]; 2];
+    let mut half = [[E::ZERO; 256]; 2];
     for (h, tab) in half.iter_mut().enumerate() {
         for v in 1usize..256 {
             let t = v.trailing_zeros() as usize;
-            let unit = mu.get(8 * h + t).copied().unwrap_or(BinExt::ZERO);
+            let unit = mu.get(8 * h + t).copied().unwrap_or(E::ZERO);
             tab[v] = tab[v & (v - 1)] ^ unit;
         }
     }
-    let luts: Vec<[[BinExt; 256]; 2]> = (0..group)
+    let luts: Vec<[[E; 256]; 2]> = (0..group)
         .map(|k| {
-            let mut l = [[BinExt::ZERO; 256]; 2];
+            let mut l = [[E::ZERO; 256]; 2];
             for h in 0..2 {
                 dsig_binfield::ext::scale_slice(eq_k[k], &half[h], &mut l[h]);
             }
@@ -693,14 +691,14 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
         })
         .collect();
     let locs: Vec<(usize, u32)> = (0..group).map(|k| shape.pack_loc(k)).collect();
-    dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 8 * groups * ROW);
+    dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 8 * groups * row_len);
     // SAFETY: every row's every position is written below.
-    let mut out = unsafe { dsig_field::arena::uninit::<u64>(groups * ROW) };
-    par::for_each_aligned_chunk_mut(&mut out, ROW, 1, |off, rows| {
-        for (i, row) in rows.chunks_exact_mut(ROW).enumerate() {
-            let bs = group_u(trace, layer, shape, off / ROW + i);
+    let mut out = unsafe { dsig_field::arena::uninit::<u64>(groups * row_len) };
+    par::for_each_aligned_chunk_mut(&mut out, row_len, 1, |off, rows| {
+        for (i, row) in rows.chunks_exact_mut(row_len).enumerate() {
+            let bs = group_u(trace, layer, shape, off / row_len + i);
             for j in 0..STATE_BITS {
-                let mut v = BinExt::ZERO;
+                let mut v = E::ZERO;
                 for (lut, &loc) in luts.iter().zip(&locs) {
                     let a = chunk(&bs, loc, mask, j);
                     v ^= lut[0][(a & 0xff) as usize] ^ lut[1][(a >> 8) as usize];
@@ -729,14 +727,14 @@ fn table_gfni(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[
 }
 
 /// A position round: the cubic's coefficients over pairs of `(w, t0, t1, t2)`.
-fn position_round(tables: &[[BinExt; 4]], kappa: BinExt) -> [BinExt; 4] {
+fn position_round<E: ChallengeField>(tables: &[[E; 4]], kappa: E) -> [E; 4] {
     par::fold_range(
         tables.len() / 2,
         64,
-        || [BinExt::ZERO; 4],
+        || [E::ZERO; 4],
         |mut h, a| {
             let (p, q) = (tables[2 * a], tables[2 * a + 1]);
-            let [w, t0, t1, t2]: [(BinExt, BinExt); 4] = core::array::from_fn(|k| (p[k], p[k] ^ q[k]));
+            let [w, t0, t1, t2]: [(E, E); 4] = core::array::from_fn(|k| (p[k], p[k] ^ q[k]));
             let u = (kappa ^ t1.0, t1.1);
             let a0 = kappa * t0.0 ^ u.0 * t2.0;
             let a1 = kappa * t0.1 ^ u.0 * t2.1 ^ u.1 * t2.0;
@@ -752,63 +750,63 @@ fn position_round(tables: &[[BinExt; 4]], kappa: BinExt) -> [BinExt; 4] {
 }
 
 /// Prover channel for Keccak-GKR (either a plain [`BinTranscript`] or a hiding padded [`Tx`]).
-pub trait GkrChannel {
-    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt>;
-    fn draw(&mut self) -> BinExt;
+pub trait GkrChannel<E: ChallengeField = BinExt> {
+    fn send(&mut self, label: &[u8], vals: &[E]) -> Vec<E>;
+    fn draw(&mut self) -> E;
 }
 
-impl GkrChannel for BinTranscript {
+impl<E: ChallengeField> GkrChannel<E> for BinTranscript {
     #[inline]
-    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+    fn send(&mut self, label: &[u8], vals: &[E]) -> Vec<E> {
         self.absorb_ext(label, vals);
         vals.to_vec()
     }
 
     #[inline]
-    fn draw(&mut self) -> BinExt {
-        self.challenge_ext()
+    fn draw(&mut self) -> E {
+        self.challenge_field()
     }
 }
 
-/// Verifier algebra for Keccak-GKR (either transparent `BinExt` or hiding `Recorder`).
-pub trait GkrAlgebra {
-    type V: Clone + From<BinExt> + core::ops::Add<Output = Self::V> + core::ops::Mul<BinExt, Output = Self::V>;
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V>;
+/// Verifier algebra for Keccak-GKR (either transparent `E` or hiding `Recorder`).
+pub trait GkrAlgebra<E: ChallengeField = BinExt> {
+    type V: Clone + From<E> + core::ops::Add<Output = Self::V> + core::ops::Mul<E, Output = Self::V>;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<Self::V>;
     fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V;
     fn zero(&mut self, x: Self::V) -> bool;
 }
 
 struct PlainGkrAlgebra;
 
-impl GkrAlgebra for PlainGkrAlgebra {
-    type V = BinExt;
+impl<E: ChallengeField> GkrAlgebra<E> for PlainGkrAlgebra {
+    type V = E;
 
     #[inline]
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<E> {
         t.absorb_ext(label, sent);
         sent.to_vec()
     }
 
     #[inline]
-    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+    fn mul(&mut self, a: E, b: E) -> E {
         a * b
     }
 
     #[inline]
-    fn zero(&mut self, x: BinExt) -> bool {
-        x == BinExt::ZERO
+    fn zero(&mut self, x: E) -> bool {
+        x == E::ZERO
     }
 }
 
 /// Send a pack round `(c1, c2)` from `q(0)`, `q(1)`, `q(inf)`, bind it, and return the challenge.
-pub(crate) fn pack_round_with<C: GkrChannel>(
+pub(crate) fn pack_round_with<E: ChallengeField, C: GkrChannel<E>>(
     ch: &mut C,
-    out: &mut Vec<BinExt>,
-    q0: BinExt,
-    q1: BinExt,
-    qinf: BinExt,
-    value: &mut BinExt,
-) -> BinExt {
+    out: &mut Vec<E>,
+    q0: E,
+    q1: E,
+    qinf: E,
+    value: &mut E,
+) -> E {
     let (c1, c2) = (q0 ^ q1 ^ qinf, qinf);
     let sent = ch.send(LABEL_PACK, &[c1, c2]);
     out.extend_from_slice(&sent);
@@ -817,7 +815,7 @@ pub(crate) fn pack_round_with<C: GkrChannel>(
     x
 }
 
-fn draw_generator_with<C: GkrChannel>(ch: &mut C) -> BinExt {
+fn draw_generator_with<E: ChallengeField, C: GkrChannel<E>>(ch: &mut C) -> E {
     loop {
         let s = ch.draw();
         if crate::power::generates(s) {
@@ -833,19 +831,19 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
     prove_layer_with(trace, None, layer, shape, claim, t)
 }
 
-pub(crate) fn prove_layer_with<C: GkrChannel>(
+pub(crate) fn prove_layer_with<E: GkrField, C: GkrChannel<E>>(
     trace: &Trace,
-    device: Option<&dyn crate::accel::DeviceTrace>,
+    device: Option<&dyn DeviceTrace<E>>,
     layer: usize,
     shape: Shape,
-    claim: &Claim,
+    claim: &Claim<E>,
     ch: &mut C,
-) -> (LayerProof, Claim) {
+) -> (LayerProof<E>, Claim<E>) {
     let skip = shape.skip;
     let mut packs = Vec::with_capacity(2 * shape.y_vars);
     let mut rho_y = Vec::with_capacity(shape.y_vars);
     let (sent_product, mu, kappa, mut value) = if shape.identity() {
-        (Vec::new(), vec![BinExt::ONE], BinExt::ONE, claim.value)
+        (Vec::new(), vec![E::ONE], E::ONE, claim.value)
     } else {
         let grid = Grid::new(skip);
         // 2. The product polynomial. On a device trace, one pass gives every point of the skip
@@ -859,8 +857,8 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
             None => time(Phase::Products, || product_sums(trace, layer - 1, shape, claim)),
         };
         let eq_lo = eq_table(&claim.point[..skip]);
-        let product: Vec<BinExt> = (0..PRODUCT_BITS)
-            .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
+        let product: Vec<E> = (0..PRODUCT_BITS)
+            .map(|c| per_pack.iter().zip(&eq_lo).fold(E::ZERO, |a, (v, &e)| a ^ e * v[c]))
             .collect();
         let sent_product = ch.send(LABEL_PRODUCT, &product);
         // 3. The point.
@@ -870,7 +868,7 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         let basis = PowerBasis::new(s).expect("a drawn s generates the field");
 
         // 4a. The skip rounds, from the summand on `{0, 1, inf}^skip`.
-        let mut sums = vec![BinExt::ZERO; grid.size];
+        let mut sums = vec![E::ZERO; grid.size];
         for (k, v) in per_pack.iter().enumerate() {
             sums[Grid::ternary(k, skip)] = poly_eval(v, s);
         }
@@ -885,7 +883,7 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
         }
         for i in 0..skip {
             let later = eq_table(&claim.point[i + 1..skip]);
-            let mut h = [BinExt::ZERO; 3];
+            let mut h = [E::ZERO; 3];
             for (b, &e) in later.iter().enumerate() {
                 let base = 3 * Grid::ternary(b, skip - i - 1);
                 for (d, h) in h.iter_mut().enumerate() {
@@ -902,22 +900,22 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
     // 4b. The remaining pack rounds, on the table, two rounds a pass ([`crate::tail`]). A device
     // folds at each round's challenge at the start of the next round (or of the last row's
     // download), one submission a round.
-    let rows: Vec<BinExt> = match device {
+    let rows: Vec<E> = match device {
         Some(d) => {
             let lin = linear_coefficients(&claim.weights, kappa);
             time(Phase::Table, || {
                 let eq_k = eq_table(&rho_y);
-                let coef: Vec<BinExt> = eq_k.iter().flat_map(|&e| mu.iter().map(move |&m| e * m)).collect();
+                let coef: Vec<E> = eq_k.iter().flat_map(|&e| mu.iter().map(move |&m| e * m)).collect();
                 d.table(layer - 1, &coef, &claim.weights, &lin);
             });
             let mut pending = None;
             for i in skip..shape.y_vars {
                 let r = claim.point[i];
-                let need_one = r == BinExt::ZERO;
+                let need_one = r == E::ZERO;
                 let (q0, q1, qinf) = time(Phase::Tail, || {
                     let sums = d.pack_round(pending.take(), need_one);
                     let eq = eq_table(&claim.point[i + 1..]);
-                    sums.iter().zip(&eq).fold((BinExt::ZERO, BinExt::ZERO, BinExt::ZERO), |(z, o, n), ([a, b, c], &e)| {
+                    sums.iter().zip(&eq).fold((E::ZERO, E::ZERO, E::ZERO), |(z, o, n), ([a, b, c], &e)| {
                         (z ^ e * *a, o ^ e * *b, n ^ e * *c)
                     })
                 });
@@ -943,12 +941,12 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
     // 5. The positions, and 6. batching and the linear map.
     let (positions, values, next) = time(Phase::Positions, || {
         let m = maps();
-        let mut tables: Vec<[BinExt; 4]> = (0..ROWS)
+        let mut tables: Vec<[E; 4]> = (0..ROWS)
             .map(|j| {
                 if j < STATE_BITS {
                     [claim.weights[j], rows[j], rows[m.next1[j] as usize], rows[m.next2[j] as usize]]
                 } else {
-                    [BinExt::ZERO; 4]
+                    [E::ZERO; 4]
                 }
             })
             .collect();
@@ -982,7 +980,7 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
 
 /// The verifier's side of [`prove_layer`]: the claim on the layer's input, or which check failed
 /// (`true` for the product polynomial's projection, `false` for the sum-checks' end).
-pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut BinTranscript) -> Result<Claim, bool> {
+pub fn verify_layer<E: ChallengeField>(shape: Shape, claim: &Claim<E>, proof: &LayerProof<E>, t: &mut BinTranscript) -> Result<Claim<E>, bool> {
     // This public API also accepts arbitrary dense weights supplied by a caller.
     let mut eq = Vec::new();
     let (value, mu, point, _, beta) = verify_layer_with(
@@ -1000,30 +998,30 @@ pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut Bin
 /// Leave the row in challenge form. The next sumcheck only needs one evaluation
 /// of its weights, so materializing the whole transpose is unnecessary.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(crate) fn verify_layer_with<A: GkrAlgebra>(
+pub(crate) fn verify_layer_with<E: ChallengeField, A: GkrAlgebra<E>>(
     shape: Shape,
     claim_val: A::V,
-    mu_in: &[BinExt],
-    point_in: &[BinExt],
-    proof: &LayerProof,
+    mu_in: &[E],
+    point_in: &[E],
+    proof: &LayerProof<E>,
     alg: &mut A,
     t: &mut BinTranscript,
-    eval_w_at: impl FnOnce(&[BinExt; ROW_VARS]) -> BinExt,
-) -> Result<(A::V, Vec<BinExt>, Vec<BinExt>, [BinExt; ROW_VARS], BinExt), bool> {
+    eval_w_at: impl FnOnce(&[E; ROW_VARS]) -> E,
+) -> Result<(A::V, Vec<E>, Vec<E>, [E; ROW_VARS], E), bool> {
     let (mu, kappa, mut value) = if shape.identity() {
-        if mu_in != [BinExt::ONE] || !proof.product.is_empty() {
+        if mu_in != [E::ONE] || !proof.product.is_empty() {
             return Err(true);
         }
-        (vec![BinExt::ONE], BinExt::ONE, claim_val)
+        (vec![E::ONE], E::ONE, claim_val)
     } else {
         // 2. The product polynomial meets the claim.
         let pi = projection(mu_in);
         let prod_v = alg.recv(t, LABEL_PRODUCT, &proof.product);
-        let projected = pi.iter().zip(&prod_v).fold(A::V::from(BinExt::ZERO), |a, (&p, u)| a + u.clone() * p);
+        let projected = pi.iter().zip(&prod_v).fold(A::V::from(E::ZERO), |a, (&p, u)| a + u.clone() * p);
         if !alg.zero(projected + claim_val) {
             return Err(true);
         }
-        let s = draw_generator(t);
+        let s: E = draw_generator(t);
         let (mu, kappa) = place_weights(s, shape.pack());
         (mu, kappa, poly_eval_v(&prod_v, s))
     };
@@ -1031,7 +1029,7 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     let mut rho_y = Vec::with_capacity(shape.y_vars);
     for (c, &r) in proof.packs.chunks_exact(2).zip(point_in) {
         let cv = alg.recv(t, LABEL_PACK, c);
-        let x = t.challenge_ext();
+        let x = t.challenge_field::<E>();
         let c0 = value + (cv[0].clone() + cv[1].clone()) * r;
         value = c0 + cv[0].clone() * x + cv[1].clone() * (x * x);
         rho_y.push(x);
@@ -1039,14 +1037,14 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     // 5. Draw in transcript order, then expand the recurrence backwards.
     // v' = x v + c0 + (x+x²)c2 + (x+x³)c3. Each hidden linear form is
     // scaled once, instead of multiplying a growing prefix at every step.
-    let mut rho_x = [BinExt::ZERO; ROW_VARS];
+    let mut rho_x = [E::ZERO; ROW_VARS];
     let mut messages = Vec::with_capacity(ROW_VARS);
     for (slot, c) in rho_x.iter_mut().zip(proof.positions.chunks_exact(3)) {
         messages.push(alg.recv(t, LABEL_POSITION, c));
-        *slot = t.challenge_ext();
+        *slot = t.challenge_field::<E>();
     }
-    let mut scale = BinExt::ONE;
-    let mut acc = A::V::from(BinExt::ZERO);
+    let mut scale = E::ONE;
+    let mut acc = A::V::from(E::ZERO);
     for (&x, cv) in rho_x.iter().zip(messages).rev() {
         let sx = scale * x;
         let sx2 = sx * x;
@@ -1062,7 +1060,7 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
         return Err(false);
     }
     // 6.
-    let beta = t.challenge_ext();
+    let beta = t.challenge_field::<E>();
     let next_val = tv[0].clone() + tv[1].clone() * beta + tv[2].clone() * (beta * beta);
     Ok((next_val, mu, rho_y, rho_x, beta))
 }
@@ -1126,6 +1124,52 @@ pub(crate) fn verify_layer_deferred(
 /// Elements of a layer's proof: `(product, packs, positions, values)`.
 pub(crate) fn layer_shape(shape: Shape) -> (usize, usize, usize, usize) {
     (if shape.identity() { 0 } else { PRODUCT_BITS }, 2 * shape.y_vars, 3 * ROW_VARS, 3)
+}
+
+/// `GF(2^320)`'s kernels: the outer-product sums, the residue kernel and the byte-map table on
+/// GFNI, the passes' AVX-512 kernels, and the device trace.
+impl crate::field::sealed::Kernels for BinExt {
+    fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Option<Vec<[BinExt; PRODUCT_BITS]>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0 && crate::products_gfni::available() {
+            return Some(product_sums_gfni(trace, layer, shape, claim));
+        }
+        let _ = (trace, layer, shape, claim);
+        None
+    }
+
+    fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, eq_hi: &[BinExt], wpoly: &[Poly5], basis: &PowerBasis, grid: &Grid) -> Option<Vec<BinExt>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
+            return Some(mixed_sums_gfni(trace, layer, shape, eq_hi, wpoly, basis, grid));
+        }
+        let _ = (trace, layer, shape, eq_hi, wpoly, basis, grid);
+        None
+    }
+
+    fn table(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Option<Buf<u64>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
+            return Some(table_gfni(trace, layer, groups, shape, eq_k, mu));
+        }
+        let _ = (trace, layer, groups, shape, eq_k, mu);
+        None
+    }
+
+    fn quad_sums(weights: &crate::tail::Weights<BinExt>, rows: [&[u64]; 4]) -> Option<crate::tail::Sums<BinExt>> {
+        crate::tail::quad_sums_320(weights, rows)
+    }
+
+    fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt]) -> bool {
+        crate::tail::fold_320(dst, src, e)
+    }
+
+    fn device_trace(variant: crate::layout::Variant, inputs: &[dsig_field::keccak::State], total: usize) -> Option<Box<dyn DeviceTrace>> {
+        let accel = crate::accel::active_for(variant, total)?;
+        let mut padded = inputs.to_vec();
+        padded.resize(total, [0u64; 25]);
+        Some(accel.trace(variant, &padded))
+    }
 }
 
 #[cfg(test)]
@@ -1406,7 +1450,7 @@ mod tests {
         });
         per("columns", &mut || {
             for _ in 0..shape.groups() {
-                std::hint::black_box(columns(&rows));
+                std::hint::black_box(columns::<BinExt>(&rows));
             }
         });
         per("basis", &mut || {

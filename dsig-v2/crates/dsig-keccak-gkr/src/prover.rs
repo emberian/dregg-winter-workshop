@@ -4,12 +4,13 @@
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, fold, mle_eval};
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript, Destination};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript, ChallengeField, Destination};
 use dsig_field::keccak::State;
 
 use dsig_field::keccak::RC;
 use dsig_field::par;
 
+use crate::field::GkrField;
 use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
 use crate::accel::DeviceTrace;
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words, table_instances};
@@ -19,16 +20,16 @@ use crate::sumcheck::fold_instances_bitsliced;
 use crate::verifier::{BoundaryClaim, boundary_claims};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundaryStates {
+pub struct BoundaryStates<E: ChallengeField = BinExt> {
     pub outputs: Vec<State>,
     pub midpoints: Vec<State>,
     /// Evaluation point at the top boundary table (`ROW_VARS + log2(instances)` variables).
-    pub top_point: Vec<BinExt>,
+    pub top_point: Vec<E>,
     /// Evaluation point at the bottom boundary table (`ROW_VARS + log2(instances)` variables).
-    pub bottom_point: Vec<BinExt>,
+    pub bottom_point: Vec<E>,
     /// Boundary multilinear claims in the exact order returned by [`crate::verify`], so callers
     /// do not need to replay the GKR verifier inside the prover.
-    pub claims: Vec<BoundaryClaim>,
+    pub claims: Vec<BoundaryClaim<E, E>>,
 }
 
 /// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS.
@@ -101,7 +102,7 @@ pub(crate) fn bind_params(
     t.absorb_header(b"keccak-bin-gkr/statement-boundary", boundary_statement);
 }
 
-pub(crate) fn combine_halves(values: &[BinExt], h: BinExt) -> BinExt {
+pub(crate) fn combine_halves<E: ChallengeField>(values: &[E], h: E) -> E {
     match values {
         [v] => *v,
         [lo, hi] => *lo ^ (h * (*lo ^ *hi)),
@@ -118,7 +119,17 @@ pub fn prove(
     inputs: &[State],
     transcript: &mut BinTranscript,
 ) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
+    prove_in(variant, boundary_statement, inputs, transcript)
+}
+
+/// [`prove`] over the challenge field `E`; [`crate::verify_in`] checks it.
+pub fn prove_in<E: GkrField>(
+    variant: Variant,
+    boundary_statement: &[u8],
+    inputs: &[State],
+    transcript: &mut BinTranscript,
+) -> (BoundaryStates<E>, GkrProof<E>) {
+    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving::<E>(variant, inputs));
     let (proof, top_point, bottom_point) = prove_trace_inner(variant, boundary_statement, &trace, device.as_deref(), transcript);
     let claims = boundary_claims(&top_point, &proof.top, &bottom_point, &proof.below);
     report("prove", inputs.len());
@@ -147,13 +158,13 @@ pub fn prove_padded(
 /// Prove `Keccak-p` on `inputs` (`inputs.len()` a power of two) from a caller-bound initial GKR
 /// point `r0` over [`GkrChannel`] `ch`. `GkrProof` carries the sent (possibly padded) messages,
 /// while `BoundaryStates` carries the true unpadded boundary evaluations.
-pub fn prove_with_r0<C: GkrChannel>(
+pub fn prove_with_r0<E: GkrField, C: GkrChannel<E>>(
     variant: Variant,
     inputs: &[State],
-    r0: &[BinExt],
+    r0: &[E],
     ch: &mut C,
-) -> (BoundaryStates, GkrProof) {
-    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving(variant, inputs));
+) -> (BoundaryStates<E>, GkrProof<E>) {
+    let (trace, outputs, midpoints, device) = time(Phase::Trace, || Trace::build_proving::<E>(variant, inputs));
     let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, device.as_deref(), r0, ch, Mode::Packed);
     report("prove_with_r0", inputs.len());
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
@@ -210,14 +221,14 @@ pub fn prove_quarter_with_r0<C: GkrChannel>(
     (claims, proof)
 }
 
-fn prove_boundaries<C: GkrChannel>(
+fn prove_boundaries<E: GkrField, C: GkrChannel<E>>(
     variant: Variant,
     trace: &Trace,
-    device: Option<&dyn DeviceTrace>,
-    r0: &[BinExt],
+    device: Option<&dyn DeviceTrace<E>>,
+    r0: &[E],
     ch: &mut C,
     mode: Mode,
-) -> (Vec<BinExt>, Vec<BinExt>, Vec<BoundaryClaim>, GkrProof) {
+) -> (Vec<E>, Vec<E>, Vec<BoundaryClaim<E, E>>, GkrProof<E>) {
     let (proof, top_point, bottom_point, true_top, true_below) =
         prove_trace_with_r0(variant, trace, device, r0, ch, mode);
     let claims = boundary_claims(&top_point, &true_top, &bottom_point, &true_below);
@@ -330,33 +341,33 @@ impl Mode {
 /// Prove the GKR on `trace`, returning the proof, the top point (the `Output` and, when
 /// checkpointed, `Midpoint` tables' point) and the bottom point (the `Input` and `Midpoint`
 /// tables' point).
-pub(crate) fn prove_trace_inner(
+pub(crate) fn prove_trace_inner<E: GkrField>(
     variant: Variant,
     boundary_statement: &[u8],
     trace: &Trace,
-    device: Option<&dyn DeviceTrace>,
+    device: Option<&dyn DeviceTrace<E>>,
     transcript: &mut BinTranscript,
-) -> (GkrProof, Vec<BinExt>, Vec<BinExt>) {
+) -> (GkrProof<E>, Vec<E>, Vec<E>) {
     let total_halves = trace.total_halves;
     let log_halves = total_halves.trailing_zeros() as usize;
     let mixed = variant.mixed();
     let log_instances = log_halves - mixed as usize;
     let n = ROW_VARS + log_halves;
     bind_params(transcript, variant, log_instances, boundary_statement);
-    let r0 = transcript.challenge_exts(n);
+    let r0: Vec<E> = transcript.challenge_fields(n);
     let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, device, &r0, transcript, Mode::Packed);
     (proof, top_pt, bot_pt)
 }
 
 #[allow(clippy::type_complexity)]
-fn prove_trace_with_r0<C: GkrChannel>(
+fn prove_trace_with_r0<E: GkrField, C: GkrChannel<E>>(
     variant: Variant,
     trace: &Trace,
-    device: Option<&dyn DeviceTrace>,
-    r0: &[BinExt],
+    device: Option<&dyn DeviceTrace<E>>,
+    r0: &[E],
     ch: &mut C,
     mode: Mode,
-) -> (GkrProof, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
+) -> (GkrProof<E>, Vec<E>, Vec<E>, Vec<E>, Vec<E>) {
     let total_halves = trace.total_halves;
     let log_halves = total_halves.trailing_zeros() as usize;
     let segment_vars = mode.segment_vars(variant);
@@ -376,7 +387,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
                     Some(d) => {
                         debug_assert_eq!(segment_vars, 0, "a device trace is one segment");
                         let mut v = d.fold_instances(rounds, 1, &top[ROW_VARS..]);
-                        v.resize(ROWS, BinExt::ZERO);
+                        v.resize(ROWS, E::ZERO);
                         v
                     }
                     None => fold_instances_bitsliced(trace, rounds, seg * count, count, &top[ROW_VARS..]),
@@ -409,7 +420,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
 
 /// The claim the layers start from: the multilinear extension of the top layer at `r0`
 /// (positions, places, packs), its value `value`.
-pub fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
+pub fn first_claim<E: ChallengeField>(r0: &[E], shape: Shape, value: E) -> Claim<E> {
     let p = shape.pack_vars;
     let mut weights = eq_table(&r0[..ROW_VARS]);
     weights.truncate(STATE_BITS);
@@ -420,14 +431,14 @@ pub fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
 /// fold the packs at the claim's pack point (the segment apart; on the device trace when there
 /// is one), then a sum-check over the positions and places of `mu(i) w(j) F(i, j)`. Returns the rounds, the boundary values
 /// (`Input`, then `Midpoint` when checkpointed) and the point.
-fn prove_inputs_with<C: GkrChannel>(
+fn prove_inputs_with<E: GkrField, C: GkrChannel<E>>(
     trace: &Trace,
-    device: Option<&dyn DeviceTrace>,
+    device: Option<&dyn DeviceTrace<E>>,
     shape: Shape,
     segment_vars: usize,
-    claim: &Claim,
+    claim: &Claim<E>,
     ch: &mut C,
-) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
+) -> (Vec<E>, Vec<E>, Vec<E>, Vec<E>) {
     let (rest, selector) = claim.point.split_at(shape.y_vars - segment_vars);
     let mut parts: Vec<_> = (0..1 << segment_vars)
         .map(|seg| match device {
@@ -435,7 +446,7 @@ fn prove_inputs_with<C: GkrChannel>(
                 debug_assert_eq!(segment_vars, 0, "a device trace is one segment");
                 let pack = shape.pack();
                 let f = d.fold_instances(0, pack, rest);
-                let mut out = vec![BinExt::ZERO; pack * ROWS];
+                let mut out = vec![E::ZERO; pack * ROWS];
                 for (i, row) in f.chunks_exact(STATE_BITS).enumerate() {
                     out[i * ROWS..i * ROWS + STATE_BITS].copy_from_slice(row);
                 }
@@ -444,7 +455,7 @@ fn prove_inputs_with<C: GkrChannel>(
             None => pack_fold(trace, shape, seg, rest),
         })
         .collect();
-    let mut f = vec![BinExt::ZERO; parts[0].len()];
+    let mut f = vec![E::ZERO; parts[0].len()];
     for (table, weight) in parts.iter().zip(eq_table(selector)) {
         dsig_binfield::ext::mul_add_slice(weight, table, &mut f);
     }
@@ -466,7 +477,7 @@ fn prove_inputs_with<C: GkrChannel>(
             *p = fold(p, x);
         }
     }
-    let true_below: Vec<BinExt> = parts.iter().map(|p| p[0]).collect();
+    let true_below: Vec<E> = parts.iter().map(|p| p[0]).collect();
     debug_assert_eq!(value, wt[0] * f[0], "the input rounds keep the claim");
     let sent_below = ch.send(LABEL_INPUT_VALUES, &true_below);
     let point = rho.into_iter().chain(rest.iter().copied()).collect();
@@ -477,8 +488,8 @@ pub(crate) const LABEL_INPUT_ROUND: &[u8] = b"keccak-gkr/input";
 pub(crate) const LABEL_INPUT_VALUES: &[u8] = b"keccak-gkr/below";
 
 /// `mu(i) w(j)` laid out as the folded table, positions low: entry `i 2048 + j`.
-pub(crate) fn weight_table(mu: &[BinExt], weights: &[BinExt]) -> Vec<BinExt> {
-    let mut out = vec![BinExt::ZERO; mu.len() * ROWS];
+pub(crate) fn weight_table<E: ChallengeField>(mu: &[E], weights: &[E]) -> Vec<E> {
+    let mut out = vec![E::ZERO; mu.len() * ROWS];
     for (i, &m) in mu.iter().enumerate() {
         dsig_binfield::ext::scale_slice(m, weights, &mut out[i * ROWS..i * ROWS + STATE_BITS]);
     }
@@ -487,7 +498,7 @@ pub(crate) fn weight_table(mu: &[BinExt], weights: &[BinExt]) -> Vec<BinExt> {
 
 /// `F[i 2048 + j] = sum_y eq(rest, y) A_0[(seg, y) P + i][j]`: the bottom layer's packs of
 /// segment `seg` folded at `rest`.
-fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<BinExt> {
+fn pack_fold<E: ChallengeField>(trace: &Trace, shape: Shape, seg: usize, rest: &[E]) -> Vec<E> {
     let pack = shape.pack();
     let eq = eq_table(rest);
     let per_seg = eq.len();
@@ -495,11 +506,11 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
         return pack_fold_octets(trace, seg, &eq);
     }
     let mask = if pack == 64 { u64::MAX } else { (1u64 << pack) - 1 };
-    let mut out = vec![BinExt::ZERO; pack * ROWS];
+    let mut out = vec![E::ZERO; pack * ROWS];
     // Positions in chunks, every pack per chunk: the chunks are disjoint columns of `out`.
     let len = 64;
-    let cols: Vec<Vec<BinExt>> = par::map_range(STATE_BITS / len, 1, |c| {
-        let mut col = vec![BinExt::ZERO; pack * len];
+    let cols: Vec<Vec<E>> = par::map_range(STATE_BITS / len, 1, |c| {
+        let mut col = vec![E::ZERO; pack * len];
         for (yr, &e) in eq.iter().enumerate() {
             let y = seg * per_seg + yr;
             let bit = y * pack;
@@ -526,15 +537,15 @@ fn pack_fold(trace: &Trace, shape: Shape, seg: usize, rest: &[BinExt]) -> Vec<Bi
 /// [`pack_fold`] for packs of sixteen, eight packs (two blocks) at a time: for each position and
 /// place `i`, the eight packs' bits at `i` form a byte (the even or odd bytes of the two words,
 /// compacted and bit-transposed), which a table of the eight packs' `eq` sums looks up.
-fn pack_fold_octets(trace: &Trace, seg: usize, eq: &[BinExt]) -> Vec<BinExt> {
+fn pack_fold_octets<E: ChallengeField>(trace: &Trace, seg: usize, eq: &[E]) -> Vec<E> {
     let per_seg = eq.len();
     let octets = per_seg / 8;
     // Octets of pad blocks only ([`Trace::live_blocks`]) are all the same and the fold is linear in
     // their `eq`: they are one octet of pad blocks with the sum of their `eq` at each pack.
     let first = 2 * seg * octets;
     let live = trace.live_blocks().saturating_sub(first).div_ceil(2).min(octets);
-    let pad: Option<[BinExt; 8]> = (live < octets).then(|| {
-        let mut e = [BinExt::ZERO; 8];
+    let pad: Option<[E; 8]> = (live < octets).then(|| {
+        let mut e = [E::ZERO; 8];
         for o in live..octets {
             for (s, &x) in e.iter_mut().zip(&eq[8 * o..8 * o + 8]) {
                 *s ^= x;
@@ -542,13 +553,13 @@ fn pack_fold_octets(trace: &Trace, seg: usize, eq: &[BinExt]) -> Vec<BinExt> {
         }
         e
     });
-    let octet_eq = |o: usize| -> &[BinExt] { if o < live { &eq[8 * o..8 * o + 8] } else { pad.as_ref().expect("a pad octet") } };
+    let octet_eq = |o: usize| -> &[E] { if o < live { &eq[8 * o..8 * o + 8] } else { pad.as_ref().expect("a pad octet") } };
     let octets = live + pad.is_some() as usize;
     let tasks = octets.min(4 * par::threads()).max(1);
     let f = par::fold_range(
         tasks,
         1,
-        || (vec![BinExt::ZERO; 16 * ROWS], [BinExt::ZERO; 256]),
+        || (vec![E::ZERO; 16 * ROWS], [E::ZERO; 256]),
         |(mut f, mut lut), t| {
             for o in (t * octets / tasks)..((t + 1) * octets / tasks) {
                 let e = octet_eq(o);

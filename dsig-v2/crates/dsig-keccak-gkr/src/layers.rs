@@ -1,7 +1,7 @@
 //! Fixed FIPS 202 `Keccak-f[1600]` characteristic-2 layer: `theta + rho + pi` as a single sparse
 //! `F_2`-linear wiring map of fan-in 11, additive `iota`, and degree-2 `chi` (`(w0 ^ w2) ^ (w1 * w2)`).
 
-use dsig_binfield::BinExt;
+use dsig_binfield::ChallengeField;
 use dsig_field::keccak::bitsliced::maps;
 
 use crate::layout::{ROW_VARS, STATE_BITS, round_constant};
@@ -12,17 +12,17 @@ pub(crate) struct ChiGate;
 impl ChiGate {
     /// Characteristic-2 `chi`: `w0 ^ ((1 ^ w1) * w2) = (w0 ^ w2) ^ (w1 * w2)`.
     #[inline(always)]
-    pub(crate) fn eval(w0: BinExt, w1: BinExt, w2: BinExt) -> BinExt {
+    pub(crate) fn eval<E: ChallengeField>(w0: E, w1: E, w2: E) -> E {
         (w0 ^ w2) ^ (w1 * w2)
     }
 
     /// Multilinear extension of the `iota` round constant at `(rx, rb)` (`rx` length 11, `rb` length `m`).
     /// Since `sum_{b in {0,1}^m} eq(rb, b) = 1` over `GF(2^320)`, only the top bit of `rb` enters
     /// when `mixed = true`.
-    pub(crate) fn iota_eval(round_idx: usize, mixed: bool, hi_fixed: bool, ej: &[BinExt], rb: &[BinExt]) -> BinExt {
-        let sum_rc = |rc: u64| -> BinExt {
+    pub(crate) fn iota_eval<E: ChallengeField>(round_idx: usize, mixed: bool, hi_fixed: bool, ej: &[E], rb: &[E]) -> E {
+        let sum_rc = |rc: u64| -> E {
             let mut v = rc;
-            let mut s = BinExt::ZERO;
+            let mut s = E::ZERO;
             while v != 0 {
                 let z = v.trailing_zeros() as usize;
                 s ^= ej[z];
@@ -43,13 +43,13 @@ impl ChiGate {
     /// Prover's 2048-entry wiring vector `K[u] = sum_{m=0..2} sides[m] * sum_{j: (j,u)} eq(rj, j)`,
     /// computed via reverse-topological `pi^T -> rho^T -> theta^T` XOR propagation (`Flock` §4.5):
     /// only `BinExt` multiplications by nonzero `sides[m]` + pure `BinExt` XORs for `theta^T`.
-    pub fn wiring_vector_sides(ej: &[BinExt], sides: [BinExt; 3]) -> Vec<BinExt> {
+    pub fn wiring_vector_sides<E: ChallengeField>(ej: &[E], sides: [E; 3]) -> Vec<E> {
         let m = maps();
         let [s0, s1, s2] = sides;
-        let mul_opt = |c: BinExt, v: BinExt| -> BinExt {
-            if c == BinExt::ZERO {
-                BinExt::ZERO
-            } else if c == BinExt::ONE {
+        let mul_opt = |c: E, v: E| -> E {
+            if c == E::ZERO {
+                E::ZERO
+            } else if c == E::ONE {
                 v
             } else {
                 c * v
@@ -59,7 +59,7 @@ impl ChiGate {
         //    `W_0[j] = B[j]`, `W_1[j] = B[next1[j]]`, `W_2[j] = B[next2[j]]`, so the adjoint weight
         //    on `B[b]` is `s0 * ej[b] ^ s1 * ej[prev1[b]] ^ s2 * ej[prev2[b]]`.
         // 2. Pull back through the bijection `B[b] = T[rho_pi_src[b]]` into `e_t[0..1600]`.
-        let mut e_t = [BinExt::ZERO; STATE_BITS];
+        let mut e_t = [E::ZERO; STATE_BITS];
         for b in 0..STATE_BITS {
             let wb = mul_opt(s0, ej[b]) ^ mul_opt(s1, ej[m.prev1[b] as usize]) ^ mul_opt(s2, ej[m.prev2[b] as usize]);
             e_t[m.rho_pi_src[b] as usize] = wb;
@@ -67,7 +67,7 @@ impl ChiGate {
         // 3. Adjoint `theta^T`: forward `T[x, y, z] = A[x, y, z] ^ C[(x+4)%5, z] ^ C[(x+1)%5, (z+63)%64]`
         //    with `C[c, w] = XOR_y A[c, y, w]`, so `K[x, y, z] = e_t[x, y, z] ^ S[(x+1)%5, z] ^ S[(x+4)%5, (z+1)%64]`
         //    where `S[x, z] = XOR_{y=0..4} e_t[x, y, z]`. Zero field multiplications!
-        let mut col_sum = [[BinExt::ZERO; 64]; 5];
+        let mut col_sum = [[E::ZERO; 64]; 5];
         for x in 0..5 {
             for y in 0..5 {
                 let base = 64 * (x + 5 * y);
@@ -76,7 +76,7 @@ impl ChiGate {
                 }
             }
         }
-        let mut out = vec![BinExt::ZERO; 1 << ROW_VARS];
+        let mut out = vec![E::ZERO; 1 << ROW_VARS];
         for x in 0..5 {
             let xp1 = (x + 1) % 5;
             let xm1 = (x + 4) % 5;
@@ -94,9 +94,9 @@ impl ChiGate {
     /// Forward `chi`-shifted `pi(rho(theta(eu)))` on a 1600-entry `BinExt` vector (padded to 2048):
     /// returns `[W_0, W_1, W_2]` such that `<wiring_vector_sides(ej, s)[..1600], eu[..1600]> ==
     /// sum_m s[m] * <ej[..1600], W_m[..1600]>`. Pure XORs, zero field multiplications.
-    pub fn forward_linear_chi(eu: &[BinExt]) -> [Vec<BinExt>; 3] {
+    pub fn forward_linear_chi<E: ChallengeField>(eu: &[E]) -> [Vec<E>; 3] {
         let m = maps();
-        let mut col_sum = [[BinExt::ZERO; 64]; 5];
+        let mut col_sum = [[E::ZERO; 64]; 5];
         for x in 0..5 {
             for y in 0..5 {
                 let base = 64 * (x + 5 * y);
@@ -105,7 +105,7 @@ impl ChiGate {
                 }
             }
         }
-        let mut t = [BinExt::ZERO; STATE_BITS];
+        let mut t = [E::ZERO; STATE_BITS];
         for x in 0..5 {
             let xm1 = (x + 4) % 5;
             let xp1 = (x + 1) % 5;
@@ -117,13 +117,13 @@ impl ChiGate {
                 }
             }
         }
-        let mut b_state = [BinExt::ZERO; STATE_BITS];
+        let mut b_state = [E::ZERO; STATE_BITS];
         for b in 0..STATE_BITS {
             b_state[b] = t[m.rho_pi_src[b] as usize];
         }
-        let mut w0 = vec![BinExt::ZERO; 1 << ROW_VARS];
-        let mut w1 = vec![BinExt::ZERO; 1 << ROW_VARS];
-        let mut w2 = vec![BinExt::ZERO; 1 << ROW_VARS];
+        let mut w0 = vec![E::ZERO; 1 << ROW_VARS];
+        let mut w1 = vec![E::ZERO; 1 << ROW_VARS];
+        let mut w2 = vec![E::ZERO; 1 << ROW_VARS];
         for j in 0..STATE_BITS {
             w0[j] = b_state[j];
             w1[j] = b_state[m.next1[j] as usize];
@@ -135,30 +135,31 @@ impl ChiGate {
     /// Prover's 2048-entry wiring vector `K[u] = sum_{m=0..2} gamma^m sum_{j: (j,u)} eq(rj, j)`,
     /// computed via reverse-topological `pi^T -> rho^T -> theta^T` XOR propagation (`Flock` §4.5):
     /// only `3,200` `BinExt` multiplications (`gamma` and `gamma^2` weights) + pure `BinExt` XORs.
-    pub(crate) fn wiring_vector(ej: &[BinExt], gamma: BinExt) -> Vec<BinExt> {
-        Self::wiring_vector_sides(ej, [BinExt::ONE, gamma, gamma.square()])
+    pub(crate) fn wiring_vector<E: ChallengeField>(ej: &[E], gamma: E) -> Vec<E> {
+        Self::wiring_vector_sides(ej, [E::ONE, gamma, gamma.square()])
     }
 
     /// Verifier's `sum_{m=0..2} gamma^m sum_{(j,u)} eq(rj, j) eq(ru, u) = <wiring_vector(ej, gamma), eu>`.
-    pub(crate) fn wiring_eval(ej: &[BinExt], eu: &[BinExt], gamma: BinExt) -> BinExt {
+    pub(crate) fn wiring_eval<E: ChallengeField>(ej: &[E], eu: &[E], gamma: E) -> E {
         let k = Self::wiring_vector(ej, gamma);
         dsig_binfield::ext::dot(&k[..STATE_BITS], &eu[..STATE_BITS])
     }
 }
 
 /// Public re-export of [`ChiGate::wiring_vector_sides`] for carried public-matrix oracles.
-pub fn wiring_vector_sides(ej: &[BinExt], sides: [BinExt; 3]) -> Vec<BinExt> {
+pub fn wiring_vector_sides<E: ChallengeField>(ej: &[E], sides: [E; 3]) -> Vec<E> {
     ChiGate::wiring_vector_sides(ej, sides)
 }
 
 /// Public re-export of [`ChiGate::forward_linear_chi`] for carried public-matrix oracles.
-pub fn forward_linear_chi(eu: &[BinExt]) -> [Vec<BinExt>; 3] {
+pub fn forward_linear_chi<E: ChallengeField>(eu: &[E]) -> [Vec<E>; 3] {
     ChiGate::forward_linear_chi(eu)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::BinExt;
     use dsig_field::keccak::bitsliced::{chi_inputs, round as round_bitsliced};
     use dsig_field::keccak::round;
     use dsig_field::rng::SplitMix64;

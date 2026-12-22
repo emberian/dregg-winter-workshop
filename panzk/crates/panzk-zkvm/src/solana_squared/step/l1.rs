@@ -14,7 +14,7 @@ use dsig_solana_wire::semvm::key::{Event, Form, Opening, make};
 
 use super::fold::{Child, shape_files};
 use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, step_book, tx_of};
-use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
+use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemField, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
 /// The opening of a proof for L1: its target, and its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +121,12 @@ impl Room {
     }
 }
 
-/// A batch proved for L1.
+/// A batch proved for L1, over the challenge field `E`: `GF(2^320)`, or `GF(2^192)`, whose values are three words where the
+/// other's are five, so that the proof is shorter and each of the check's products about half the work.
 #[derive(Clone, Debug)]
-pub struct L1Proof {
+pub struct L1Proof<E: SemField = BinExt> {
     pub statement: SemVmStatement,
-    pub proof: SemVmBinPcsProof,
+    pub proof: SemVmBinPcsProof<E>,
     /// The opening it was proved with, which its key is of.
     pub opening: Opening1,
 }
@@ -139,20 +140,36 @@ impl Batch {
 
     /// [`Self::prove_l1`] with the opening `opening`.
     pub fn prove_l1_with(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
+        self.prove_l1_in(opening, room, entropy)
+    }
+
+    /// [`Self::prove_l1_with`] over the challenge field `E`.
+    pub fn prove_l1_in<E: SemField>(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof<E>, Ledger), StepError> {
         if !self.claims.is_empty() {
             return Err(StepError::Shape("a batch that leaves claims"));
         }
         let exec = self.run()?;
         let table = step_book().assemble_with_room(&exec, room)?;
-        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(opening.policy(), entropy))?;
+        let options = SemProveOptions::new(opening.policy().over::<E>(), entropy);
+        let proof = step_book().prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &options)?;
         Ok((L1Proof { statement: exec.statement, proof, opening }, self.ledger))
     }
 }
 
-impl L1Proof {
+impl<E: SemField> L1Proof<E> {
+    /// The receiver's policy: the opening, over this proof's field.
+    pub fn policy(&self) -> SemBinPcsPolicy<E> {
+        self.opening.policy().over::<E>()
+    }
+
+    /// The native verifier's check of the proof.
+    pub fn verify(&self) -> Result<(), SemVmError> {
+        step_book().verify(&self.statement, &self.proof, &self.policy())
+    }
+
     /// What the native verifier does to the transcript. It accepts the proof.
     fn transcript(&self) -> Result<Vec<ChainEvent>, SemVmError> {
-        let (r, t) = with_chain_tap(|| step_book().verify(&self.statement, &self.proof, &self.opening.policy()));
+        let (r, t) = with_chain_tap(|| self.verify());
         r.map(|()| t)
     }
 
@@ -161,16 +178,16 @@ impl L1Proof {
         let mut out: Vec<u64> = self.transcript()?.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
         for o in &self.proof.opening.pcs.openings {
             out.extend(o.base_fibers.iter().map(|x| x.0));
-            out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt| x.0.map(|l| l.0)));
+            out.extend(o.ext_fibers.iter().flat_map(|x: &E| x.words().iter().map(|l| l.0)));
             out.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
         }
         Ok(out)
     }
 
-    /// The key of the proofs in this one's room, from the programs Lean emits for it.
+    /// The key of the proofs in this one's room, from the programs Lean emits for it at this field's words.
     pub fn key(&self, programs: &[u8]) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;
-        let (p, statement, root) = step_book().keccak_form(&self.statement, &self.opening.policy(), &self.proof)?;
+        let (p, statement, root) = step_book().keccak_form(&self.statement, &self.policy(), &self.proof)?;
         let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
         let events: Vec<Event> = t
             .iter()
@@ -191,7 +208,7 @@ impl L1Proof {
             grinding: p.pow_bits,
             steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
         };
-        make(&Form { limbs: 5, programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+        make(&Form { limbs: E::WORDS, programs, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
 }
 

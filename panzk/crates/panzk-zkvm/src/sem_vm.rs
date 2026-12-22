@@ -70,17 +70,17 @@ use std::sync::OnceLock;
 
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::pcs::{FiberWire, OpeningEncoding, WORD_CLAIM_INDEX_BITS};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile, Destination};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinExt192, BinPcsParams, BinTarget, BinTranscript, BinZkProfile, ChallengeField, Destination};
 use dsig_compress::{SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
 use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
-use dsig_slab::intmul::{IntMulCo, IntMulProof, MulShape, mul_u64_to_u128};
+use dsig_slab::intmul::{IntMulCo, IntMulProof, MulField, MulShape, mul_u64_to_u128};
 use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, PublicTable, RecordSource, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
-use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
+use dsig_slab::keccak::{GkrField, KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::wiring::{Wiring, WiringProof};
@@ -5145,8 +5145,11 @@ impl SemVmProgram {
     }
 
     /// Run the transparent coprocessors on a committed table, in the one order the `BinPcs` and
-    /// OuterLab71 openings share.
-    fn prove_transparent<P: TransparentProver>(
+    /// OuterLab71 openings share, over the challenge field `E`. The word rows, the pointer and
+    /// adjacent links, the sponge and the wiring run at either field; the field rows, the
+    /// multiplier, the permutation ports, the aligned link, the channels and Twist run over
+    /// `GF(2^320)` only ([`TransparentProver::run_320`]), so a book that has one proves there.
+    fn prove_transparent<E: SemField, P: TransparentProver<E>>(
         &self,
         sp: &mut P,
         layout: &Layout,
@@ -5154,16 +5157,16 @@ impl SemVmProgram {
         shape: &SemTraceShape,
         rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<SemTransparentInner, SemVmError> {
+    ) -> Result<SemTransparentInner<E>, SemVmError> {
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?.over::<E>();
         let regions = sp.run_co("regions", &regions_co, rng, t)?;
         let mut fields = Vec::new();
         for co in self.field_cos(layout, shape)? {
-            fields.push(sp.run_co("field", &co, rng, t)?);
+            fields.push(sp.run_320("field", &co, rng, t)?);
         }
         let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena")) {
-            Some(co) => Some(sp.run_co("arena_link", &co, rng, t)?),
+            Some(co) => Some(sp.run_co("arena_link", &co.over::<E>(), rng, t)?),
             None => None,
         };
         let keccak = match shape.hash_log_instances {
@@ -5171,26 +5174,26 @@ impl SemVmProgram {
             None => None,
         };
         let hash_link = match self.build_link(LinkKind::Hash, layout, &entry, shape)? {
-            Some(co) => Some(sp.run_co("hash_link", &co, rng, t)?),
+            Some(co) => Some(sp.run_co("hash_link", &co.over::<E>(), rng, t)?),
             None => None,
         };
         let intmul = match shape.intmul_log_n {
             Some(lm) => {
                 let mul_co = sem_mul_co(layout, lm)?;
-                Some(sp.run_co("intmul", &mul_co, rng, t)?)
+                Some(sp.run_320("intmul", &mul_co, rng, t)?)
             }
             None => None,
         };
         let mut exec_links = Vec::new();
         for co in self.exec_links(layout, &entry, shape)? {
-            exec_links.push(sp.run_co("exec_link", &co, rng, t)?);
+            exec_links.push(sp.run_co("exec_link", &co.over::<E>(), rng, t)?);
         }
         let adjacent = match self.adjacent_co(layout, shape)? {
-            Some(co) => Some(sp.run_co("adjacent_link", &co, rng, t)?),
+            Some(co) => Some(sp.run_co("adjacent_link", &co.over::<E>(), rng, t)?),
             None => None,
         };
         let perm = match self.perm_co(layout, shape)? {
-            Some(co) if !skip_check("perm") => Some(sp.run_co("perm", &co, rng, t)?),
+            Some(co) if !skip_check("perm") => Some(sp.run_320("perm", &co, rng, t)?),
             _ => None,
         };
         let mut companions = Vec::new();
@@ -5198,18 +5201,18 @@ impl SemVmProgram {
             companions.push(sp.run_co("companion", &self.companion_co(layout, &c)?, rng, t)?);
         }
         let aligned = match self.aligned_co(layout, shape)? {
-            Some(co) if !skip_check("aligned") => Some(sp.run_co("aligned_link", &co, rng, t)?),
+            Some(co) if !skip_check("aligned") => Some(sp.run_320("aligned_link", &co, rng, t)?),
             _ => None,
         };
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
-        let wiring = sp.run_co("wiring", &wiring_co, rng, t)?;
+        let wiring = sp.run_co("wiring", &wiring_co.explicit().over::<E>(), rng, t)?;
         let mut channels = Vec::with_capacity(self.channels.len());
         for co in self.channel_cos(layout, shape)? {
-            channels.push(sp.run_co("channel", &co, rng, t)?);
+            channels.push(sp.run_320("channel", &co, rng, t)?);
         }
         let mut twists = Vec::new();
         for co in self.twist_cos(layout, shape)? {
-            twists.push(sp.run_co("twist", &co, rng, t)?);
+            twists.push(sp.run_320("twist", &co, rng, t)?);
         }
         Ok(SemTransparentInner {
             regions,
@@ -5230,22 +5233,22 @@ impl SemVmProgram {
     }
 
     /// Replay [`Self::prove_transparent`]: the same coprocessors, in the same order.
-    fn verify_transparent<V: TransparentVerifier>(
+    fn verify_transparent<E: SemField, V: TransparentVerifier<E>>(
         &self,
         sv: &mut V,
         layout: &Layout,
         stmt: &SemVmStatement,
         shape: &SemTraceShape,
-        inner: &SemTransparentInner,
+        inner: &SemTransparentInner<E>,
         t: &mut BinTranscript,
     ) -> Result<(), SemVmError> {
         let entry = self.entry_system(false);
-        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?.over::<E>();
         let field_cos = self.field_cos(layout, shape)?;
-        let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena"));
-        let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
-        let exec_cos = self.exec_links(layout, &entry, shape)?;
-        let adjacent_co = self.adjacent_co(layout, shape)?;
+        let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena")).map(PointerLinkCo::over::<E>);
+        let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?.map(PointerLinkCo::over::<E>);
+        let exec_cos: Vec<PointerLinkCo<E>> = self.exec_links(layout, &entry, shape)?.into_iter().map(PointerLinkCo::over::<E>).collect();
+        let adjacent_co = self.adjacent_co(layout, shape)?.map(AdjacentLinkCo::over::<E>);
         let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
@@ -5272,7 +5275,7 @@ impl SemVmProgram {
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
         crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
-            sv.run_co("field", co, p, t)?;
+            sv.run_320("field", co, p, t)?;
             crate::transparent_child::run_shape("field", || co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
@@ -5290,7 +5293,7 @@ impl SemVmProgram {
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
             let mul_co = sem_mul_co(layout, lm)?;
-            sv.run_co("intmul", &mul_co, p, t)?;
+            sv.run_320("intmul", &mul_co, p, t)?;
         }
         for (co, p) in exec_cos.iter().zip(&inner.exec_links) {
             sv.run_co("exec_link", co, p, t)?;
@@ -5301,7 +5304,7 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("adjacent_link", || co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&perm_co, &inner.perm) {
-            sv.run_co("perm", co, p, t)?;
+            sv.run_320("perm", co, p, t)?;
             crate::transparent_child::run_shape("perm", || co.transparent_shape(layout));
         }
         for (c, p) in companions.iter().zip(&inner.companions) {
@@ -5310,16 +5313,16 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&aligned_co, &inner.aligned) {
-            sv.run_co("aligned_link", co, p, t)?;
+            sv.run_320("aligned_link", co, p, t)?;
             crate::transparent_child::run_shape("aligned_link", || co.transparent_shape(layout));
         }
-        sv.run_co("wiring", &wiring_co, &inner.wiring, t)?;
+        sv.run_co("wiring", &wiring_co.explicit().over::<E>(), &inner.wiring, t)?;
         crate::transparent_child::run_shape("wiring", || Some(wiring_co.transparent_shape(layout)));
         for (co, p) in channel_cos.iter().zip(&inner.channels) {
-            sv.run_co("channel", co, p, t)?;
+            sv.run_320("channel", co, p, t)?;
         }
         for (co, p) in twist_cos.iter().zip(&inner.twists) {
-            sv.run_co("twist", co, p, t)?;
+            sv.run_320("twist", co, p, t)?;
         }
         Ok(())
     }
@@ -5339,13 +5342,13 @@ impl SemVmProgram {
 
     /// Prove a transparent `BinPcs` (`SPO2` [`SlabOpening`]) proof from an assembled table under
     /// `policy`'s target and [`OpeningEncoding`].
-    fn prove_binpcs_table(
+    fn prove_binpcs_table<E: SemField>(
         &self,
         stmt: &SemVmStatement,
         assembled: SemPlainTable,
-        policy: &SemBinPcsPolicy,
+        policy: &SemBinPcsPolicy<E>,
         seed: [u8; 32],
-    ) -> Result<SemVmBinPcsProof, SemVmError> {
+    ) -> Result<SemVmBinPcsProof<E>, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
         let (layout, shape) = (assembled.layout, assembled.shape);
         let pcs_params = policy.params(&layout).map_err(SemVmError::Prove)?;
@@ -5355,29 +5358,30 @@ impl SemVmProgram {
         let mut t = policy.transcript();
         let stmt_bytes = self.statement_bytes(stmt, &shape);
         let mut sp = SlabProver::commit_with_params(layout.clone(), words, pcs_params, &stmt_bytes, &mut t)
-            .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
+            .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?
+            .over::<E>();
         let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("open: {e:?}")))?;
         Ok(SemVmBinPcsProof { trace_shape: shape, opening, inner })
     }
 
     /// Verify a transparent `BinPcs` (`SPO2`) proof against `(self, stmt, policy)`.
-    fn verify_binpcs(
+    fn verify_binpcs<E: SemField>(
         &self,
         stmt: &SemVmStatement,
-        policy: &SemBinPcsPolicy,
-        proof: &SemVmBinPcsProof,
+        policy: &SemBinPcsPolicy<E>,
+        proof: &SemVmBinPcsProof<E>,
     ) -> Result<(), SemVmError> {
         self.verify_binpcs_transcript(stmt, policy, proof).map(|_| ())
     }
 
     /// [`Self::verify`] under a [`SemBinPcsPolicy`], returning the transcript as the opening's
     /// verifier left it.
-    pub(crate) fn verify_binpcs_transcript(
+    pub(crate) fn verify_binpcs_transcript<E: SemField>(
         &self,
         stmt: &SemVmStatement,
-        policy: &SemBinPcsPolicy,
-        proof: &SemVmBinPcsProof,
+        policy: &SemBinPcsPolicy<E>,
+        proof: &SemVmBinPcsProof<E>,
     ) -> Result<BinTranscript, SemVmError> {
         let (bound, claims, mut t) = self.before_opening(stmt, policy, proof)?;
         verify_traced("opening", || dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
@@ -5402,12 +5406,12 @@ impl SemVmProgram {
     }
 
     #[allow(clippy::type_complexity)]
-    fn before_opening(
+    fn before_opening<E: SemField>(
         &self,
         stmt: &SemVmStatement,
-        policy: &SemBinPcsPolicy,
-        proof: &SemVmBinPcsProof,
-    ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, BinTranscript), SemVmError> {
+        policy: &SemBinPcsPolicy<E>,
+        proof: &SemVmBinPcsProof<E>,
+    ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<E>, E)>, BinTranscript), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
@@ -5415,7 +5419,8 @@ impl SemVmProgram {
         let mut t = policy.transcript();
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = verify_traced("bind", || SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params, &stmt_bytes, &mut t))
-            .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
+            .map_err(|e| SemVmError::Opening(format!("{e:?}")))?
+            .over::<E>();
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
         crate::transparent_child::runs_end(&t, || layout.tiling_shape());
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
@@ -5426,11 +5431,11 @@ impl SemVmProgram {
 
     /// Of a proof under [`SemBinPcsPolicy::keccak`], for an L1 program: its opening's parameters, and where in its transcript the
     /// statement's words ([`SemVmStatement`]) and the root are.
-    pub(crate) fn keccak_form(
+    pub(crate) fn keccak_form<E: SemField>(
         &self,
         stmt: &SemVmStatement,
-        policy: &SemBinPcsPolicy,
-        proof: &SemVmBinPcsProof,
+        policy: &SemBinPcsPolicy<E>,
+        proof: &SemVmBinPcsProof<E>,
     ) -> Result<(BinPcsParams, usize, usize), SemVmError> {
         let layout = self.build_plain_layout(&proof.trace_shape)?;
         let params = policy.params(&layout).map_err(SemVmError::Opening)?;
@@ -7009,26 +7014,55 @@ impl LinkHostSpec {
     }
 }
 
-/// A transparent opening's prover (`BinPcs` or OuterLab71) as [`SemVmProgram::prove_transparent`] uses it.
-trait TransparentProver {
-    fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+/// A challenge field a transparent `BinPcs` proof runs over ([`SemBinPcsPolicy::over`]):
+/// `GF(2^320)`, and `GF(2^192)` for a book whose coprocessors all run there.
+pub trait SemField: GkrField + MulField {}
+impl SemField for BinExt {}
+impl SemField for BinExt192 {}
+
+const ONLY_320: &str = "this coprocessor runs over GF(2^320) only";
+
+/// A transparent opening's prover (`BinPcs` or OuterLab71) as [`SemVmProgram::prove_transparent`]
+/// uses it, over the challenge field `E`.
+trait TransparentProver<E: ChallengeField = BinExt> {
+    fn run_co<C: CoProver<E>>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug;
+
+    /// A coprocessor that runs over `GF(2^320)` only: refused at another field.
+    fn run_320<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
     where
         C::Error: core::fmt::Debug;
 }
 
 /// A transparent opening's verifier, as [`SemVmProgram::verify_transparent`] uses it.
-trait TransparentVerifier {
-    fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+trait TransparentVerifier<E: ChallengeField = BinExt> {
+    fn run_co<C: CoVerifier<E>>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug;
+
+    /// [`TransparentProver::run_320`]'s receiver.
+    fn run_320<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
     where
         C::Error: core::fmt::Debug;
 }
 
-impl TransparentProver for SlabProver {
-    fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+impl<E: SemField> TransparentProver<E> for SlabProver<E> {
+    fn run_co<C: CoProver<E>>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
     where
         C::Error: core::fmt::Debug,
     {
         self.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}")))
+    }
+
+    fn run_320<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        match (self as &mut dyn core::any::Any).downcast_mut::<SlabProver>() {
+            Some(sp) => sp.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}"))),
+            None => Err(SemVmError::Prove(format!("{name}: {ONLY_320}"))),
+        }
     }
 }
 
@@ -7038,6 +7072,13 @@ impl TransparentProver for SlabOuterLabProver {
         C::Error: core::fmt::Debug,
     {
         self.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}")))
+    }
+
+    fn run_320<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        TransparentProver::run_co(self, name, c, rng, t)
     }
 }
 
@@ -7067,8 +7108,8 @@ fn verify_traced<T>(name: &str, f: impl FnOnce() -> T) -> T {
     r
 }
 
-impl TransparentVerifier for SlabVerifier {
-    fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+impl<E: SemField> TransparentVerifier<E> for SlabVerifier<E> {
+    fn run_co<C: CoVerifier<E>>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
     where
         C::Error: core::fmt::Debug,
     {
@@ -7078,6 +7119,16 @@ impl TransparentVerifier for SlabVerifier {
         crate::transparent_child::run_ends(self.collected_claims());
         Ok(())
     }
+
+    fn run_320<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        match (self as &mut dyn core::any::Any).downcast_mut::<SlabVerifier>() {
+            Some(sv) => TransparentVerifier::run_co(sv, name, c, proof, t),
+            None => Err(SemVmError::Rejected { coprocessor: name.into(), reason: ONLY_320.into() }),
+        }
+    }
 }
 
 impl TransparentVerifier for SlabOuterLabVerifier {
@@ -7086,6 +7137,13 @@ impl TransparentVerifier for SlabOuterLabVerifier {
         C::Error: core::fmt::Debug,
     {
         self.run(c, proof, t).map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
+    }
+
+    fn run_320<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        TransparentVerifier::run_co(self, name, c, proof, t)
     }
 }
 
@@ -7142,14 +7200,19 @@ mod backend {
 /// `verify` takes.
 pub trait SemVerifyPolicy: backend::Backend + Copy + core::fmt::Debug {}
 
-impl SemVerifyPolicy for SemBinPcsPolicy {}
+impl<E: SemField> SemVerifyPolicy for SemBinPcsPolicy<E> {}
 impl SemVerifyPolicy for SemOuterLabPolicy {}
 impl SemVerifyPolicy for SemHidingPolicy<'_> {}
 
 /// Transparent `BinPcs` (`SPO2` [`SlabOpening`]) at a [`BinTarget`], its Merkle openings in an
-/// [`OpeningEncoding`]. Hides nothing.
+/// [`OpeningEncoding`], the proof over the challenge field `E`: the constructors make it over
+/// `GF(2^320)` and [`Self::over`] changes the field. Hides nothing.
+///
+/// The field is the receiver's, as the target is: a proof over another field is not an argument
+/// its `verify` takes. A proof over fewer words is shorter and cheaper to check, and its
+/// sum-checks' errors are over the smaller field (`2^-192` a root where the other has `2^-320`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SemBinPcsPolicy {
+pub struct SemBinPcsPolicy<E: ChallengeField = BinExt> {
     pub target: BinTarget,
     /// Where the proof goes, which picks `target`'s row (`BinPcsParams::for_destination`).
     pub dest: Destination,
@@ -7157,6 +7220,7 @@ pub struct SemBinPcsPolicy {
     /// Keccak-256 for the transcript and the trees, which a chain computes natively, and a shape of opening whose field work is
     /// small ([`Self::keccak`]).
     chain: Option<ChainOpening>,
+    field: core::marker::PhantomData<E>,
 }
 
 /// The shape of an opening for a program on a chain ([`SemBinPcsPolicy::keccak`]): the code's rate, the variables of the final
@@ -7177,14 +7241,9 @@ impl SemBinPcsPolicy {
     /// `target`'s row for `dest` under [`OpeningEncoding::Merged`], for proofs a native verifier
     /// reads.
     pub fn new(target: BinTarget, dest: Destination) -> Self {
-        Self { target, dest, encoding: OpeningEncoding::Merged, chain: None }
+        Self { target, dest, encoding: OpeningEncoding::Merged, chain: None, field: core::marker::PhantomData }
     }
 
-    /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
-    /// verifies). A receiver of one encoding refuses the other.
-    pub fn with_encoding(self, encoding: OpeningEncoding) -> Self {
-        Self { encoding, ..self }
-    }
 
     /// For a program on a chain that hashes natively and has no field instructions: `dsig_solana_wire::semvm` checks these proofs. A
     /// receiver of either kind refuses the other.
@@ -7195,6 +7254,19 @@ impl SemBinPcsPolicy {
     /// [`Self::keccak`] with an opening of the shape `shape`.
     pub fn keccak_shaped(target: BinTarget, shape: ChainOpening) -> Self {
         Self { chain: Some(shape), ..Self::new(target, Destination::Chain) }
+    }
+}
+
+impl<E: ChallengeField> SemBinPcsPolicy<E> {
+    /// The same policy with the proof over the challenge field `F`.
+    pub fn over<F: ChallengeField>(self) -> SemBinPcsPolicy<F> {
+        SemBinPcsPolicy { target: self.target, dest: self.dest, encoding: self.encoding, chain: self.chain, field: core::marker::PhantomData }
+    }
+
+    /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
+    /// verifies). A receiver of one encoding refuses the other.
+    pub fn with_encoding(self, encoding: OpeningEncoding) -> Self {
+        Self { encoding, ..self }
     }
 
     fn transcript(&self) -> BinTranscript {
@@ -7363,20 +7435,20 @@ impl<P: SemVerifyPolicy> SemProveOptions<P> {
     }
 }
 
-impl backend::Backend for SemBinPcsPolicy {
-    type Proof = SemVmBinPcsProof;
+impl<E: SemField> backend::Backend for SemBinPcsPolicy<E> {
+    type Proof = SemVmBinPcsProof<E>;
     type Input<'a> = SemProveInput<'a>;
 
     fn seed(&self, randomness: SemRandomness) -> Result<[u8; 32], SemVmError> {
         Ok(randomness.bytes())
     }
 
-    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmBinPcsProof, SemVmError> {
+    fn prove(&self, program: &SemVmProgram, input: SemProveInput<'_>, seed: [u8; 32]) -> Result<SemVmBinPcsProof<E>, SemVmError> {
         let (stmt, table) = program.plain_table_input(input, false)?;
         program.prove_binpcs_table(stmt, table, self, seed)
     }
 
-    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmBinPcsProof) -> Result<(), SemVmError> {
+    fn verify(&self, program: &SemVmProgram, stmt: &SemVmStatement, proof: &SemVmBinPcsProof<E>) -> Result<(), SemVmError> {
         program.verify_binpcs(stmt, self, proof)
     }
 }
@@ -7422,36 +7494,36 @@ impl backend::Backend for SemHidingPolicy<'_> {
 
 /// Shared transparent coprocessor proof payload used by both `BinPcs` and `OuterLab71` modes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemTransparentInner {
+pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     /// The entry's rows (region 0) and every active region's rows in one batch ([`RaggedSimdWordAndCo`]).
-    pub regions: RaggedSimdWordAndProof,
+    pub regions: RaggedSimdWordAndProof<E>,
     /// The field rows of each active region with a field system, in region order ([`SimdBinExtMulCo`]).
     pub fields: Vec<SimdBinExtMulProof>,
     /// The arena lookups of every arena port ([`PointerLinkCo`]).
-    pub arena_link: Option<PointerLinkProof>,
-    pub keccak: Option<SpongeProof>,
+    pub arena_link: Option<PointerLinkProof<E>>,
+    pub keccak: Option<SpongeProof<E>>,
     /// The sponge lookups of every hash port ([`PointerLinkCo`]).
-    pub hash_link: Option<PointerLinkProof>,
+    pub hash_link: Option<PointerLinkProof<E>>,
     pub intmul: Option<IntMulProof>,
     /// The call/return lookups of every call port ([`PointerLinkCo`]), one link per record
     /// width, in order of width; none in a book without lookup calls.
-    pub exec_links: Vec<PointerLinkProof>,
+    pub exec_links: Vec<PointerLinkProof<E>>,
     /// The shift check of every adjacent call port ([`AdjacentLinkCo`]).
-    pub adjacent: Option<AdjacentLinkProof>,
+    pub adjacent: Option<AdjacentLinkProof<E>>,
     /// Every permutation port, on the regions' own words ([`KeccakInPlaceCo`]).
     pub perm: Option<KeccakInPlaceProof>,
     /// The companion tables of the aligned sponge ports, in region and port order.
-    pub companions: Vec<SpongeProof>,
+    pub companions: Vec<SpongeProof<E>>,
     /// Every aligned port against its companion ([`AlignedLinkCo`]).
     pub aligned: Option<AlignedLinkProof>,
-    pub wiring: WiringProof,
+    pub wiring: WiringProof<E>,
     /// Optional zero-column linear capability multiset channels ([`ChannelCo`]).
     pub channels: Vec<ChannelProof>,
     /// The Twist ports of the active regions, in order of region then port id ([`TwistLaneCo`]).
     pub twists: Vec<TwistLaneProof>,
 }
 
-impl SemTransparentInner {
+impl<E: ChallengeField> SemTransparentInner<E> {
     /// The proofs carried per coprocessor family, in the order the coprocessors run (the wiring,
     /// always one, left out).
     fn components(&self) -> [usize; 13] {
@@ -7528,7 +7600,7 @@ fn decode_opt<T>(opt: Option<&[u8]>, f: fn(&[u8]) -> Option<T>) -> Option<Option
     }
 }
 
-impl SemTransparentInner {
+impl<E: ChallengeField> SemTransparentInner<E> {
     fn write_to(&self, out: &mut Vec<u8>) {
         write_blob(out, &self.regions.to_bytes());
         out.extend_from_slice(&u32::try_from(self.fields.len()).expect("field proofs fit u32").to_le_bytes());
@@ -7569,7 +7641,7 @@ impl SemTransparentInner {
 
     fn read_from<'a>(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let (rb, mut rest) = read_blob(bytes)?;
-        let regions = RaggedSimdWordAndProof::from_bytes(rb)?;
+        let regions = RaggedSimdWordAndProof::<E>::decode(rb)?;
         let (nb, rem) = rest.split_at_checked(4)?;
         rest = rem;
         let n = u32::from_le_bytes(nb.try_into().ok()?) as usize;
@@ -7581,13 +7653,13 @@ impl SemTransparentInner {
         }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let arena_link = decode_opt(ab, PointerLinkProof::from_bytes)?;
+        let arena_link = decode_opt(ab, PointerLinkProof::<E>::decode)?;
         let (kb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let keccak = decode_opt(kb, SpongeProof::from_bytes)?;
+        let keccak = decode_opt(kb, SpongeProof::<E>::decode)?;
         let (hpb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let hash_link = decode_opt(hpb, PointerLinkProof::from_bytes)?;
+        let hash_link = decode_opt(hpb, PointerLinkProof::<E>::decode)?;
         let (mb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let intmul = decode_opt(mb, IntMulProof::from_bytes)?;
@@ -7601,11 +7673,11 @@ impl SemTransparentInner {
         for _ in 0..n {
             let (b, rem) = read_blob(rest)?;
             rest = rem;
-            exec_links.push(PointerLinkProof::from_bytes(b)?);
+            exec_links.push(PointerLinkProof::<E>::decode(b)?);
         }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let adjacent = decode_opt(ab, AdjacentLinkProof::from_bytes)?;
+        let adjacent = decode_opt(ab, AdjacentLinkProof::<E>::decode)?;
         let (pb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let perm = decode_opt(pb, KeccakInPlaceProof::from_bytes)?;
@@ -7614,13 +7686,13 @@ impl SemTransparentInner {
         for _ in 0..n {
             let (b, rem) = read_blob(rest)?;
             rest = rem;
-            companions.push(SpongeProof::from_bytes(b)?);
+            companions.push(SpongeProof::<E>::decode(b)?);
         }
         let (alb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let aligned = decode_opt(alb, AlignedLinkProof::from_bytes)?;
         let (wb, mut rem) = read_blob(rest)?;
-        let wiring = WiringProof::from_bytes(wb)?;
+        let wiring = WiringProof::<E>::decode(wb)?;
         let (channels, twists) = if rem.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -7668,13 +7740,13 @@ impl SemTransparentInner {
 
 /// Transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof of a [`SemVmProgram`] execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemVmBinPcsProof {
+pub struct SemVmBinPcsProof<E: ChallengeField = BinExt> {
     pub trace_shape: SemTraceShape,
-    pub opening: SlabOpening,
-    pub inner: SemTransparentInner,
+    pub opening: SlabOpening<E>,
+    pub inner: SemTransparentInner<E>,
 }
 
-impl SemVmBinPcsProof {
+impl<E: ChallengeField> SemVmBinPcsProof<E> {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&SEM_BINPCS_PROOF_MAGIC);
@@ -7684,7 +7756,9 @@ impl SemVmBinPcsProof {
         out
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`SemVmBinPcsProof::from_bytes`] is its form at
+    /// `GF(2^320)`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(SEM_BINPCS_PROOF_MAGIC.as_slice())?;
         let (sb, rest) = read_blob(rest)?;
         let (trace_shape, s_rem) = SemTraceShape::read_from(sb, true)?;
@@ -7692,12 +7766,19 @@ impl SemVmBinPcsProof {
             return None;
         }
         let (ob, rest) = read_blob(rest)?;
-        let opening = SlabOpening::from_bytes(ob)?;
-        let (inner, rem) = SemTransparentInner::read_from(rest)?;
+        let opening = SlabOpening::<E>::decode(ob)?;
+        let (inner, rem) = SemTransparentInner::<E>::read_from(rest)?;
         if !rem.is_empty() {
             return None;
         }
         Some(Self { trace_shape, opening, inner })
+    }
+}
+
+impl SemVmBinPcsProof {
+    /// [`SemVmBinPcsProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
@@ -9325,6 +9406,12 @@ mod tests {
         assert_eq!(exec.activation_counts, vec![1, n]);
         assert_eq!(exec.statement.ret0, perm_power(n)[0]);
         prove_verify(&prog, &exec, "").unwrap();
+        // The permutation ports run over `GF(2^320)` only: over `GF(2^192)` the book has no proof, and says why.
+        let narrow = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain).over::<BinExt192>();
+        match prog.prove(&exec, &SemProveOptions::new(narrow, [0; 32])) {
+            Err(SemVmError::Prove(why)) => assert!(why.contains("perm") && why.contains("GF(2^320)"), "{why}"),
+            other => panic!("a permutation port over GF(2^192): {:?}", other.map(|_| ())),
+        }
 
         let chain = &prog.regions[1];
         let calls = subcalls(chain);

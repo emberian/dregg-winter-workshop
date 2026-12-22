@@ -1,6 +1,7 @@
 //! Batched `Keccak-p[1600]` GKR coprocessor over the 320-bit binary tower extension [`BinExt`]
 //! (`GF(2^64)[Y] / (Y^5 + Y^2 + 1)`, `|E| = 2^320`) paired with packed 1-bit-per-bit
-//! `TurboSHAKE256` [`BinPcs`](dsig_binfield::pcs) commitments.
+//! `TurboSHAKE256` [`BinPcs`](dsig_binfield::pcs) commitments. The transparent protocol
+//! ([`prove_in`], [`verify_in`]) also runs over `GF(2^192)` ([`GkrField`]).
 //!
 //! # Why characteristic 2 changes everything
 //!
@@ -35,6 +36,7 @@
 #![deny(warnings)]
 
 pub mod accel;
+mod field;
 mod layer;
 mod layers;
 mod layout;
@@ -65,6 +67,7 @@ pub use dsig_binfield::zk_sumcheck::{Char2Mask, MaskQueries, ZkSumcheckProof};
 pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, GF2_64};
 pub use dsig_field::keccak::State;
 pub use accel::{DeviceTrace, KeccakGkrAccelerator, with_keccak_gkr_accelerator};
+pub use field::GkrField;
 /// The layer-level verifier, for circuits that verify a proof one layer at a time.
 pub use layer::{Claim, GkrAlgebra, GkrChannel, LayerProof, Shape, iota_shift, verify_layer};
 pub use layers::{forward_linear_chi, wiring_vector_sides};
@@ -74,13 +77,13 @@ pub use layout::{
 pub use proof::{COMPACT_TAG, QUARTER_TAG, GkrProof, compact_gkr_element_count, gkr_element_count, quarter_gkr_element_count};
 pub use power::generates;
 pub use prover::{
-    BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with, prove_padded,
+    BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_in, prove_committed_with, prove_padded,
     prove_paired_compact_with_r0, prove_paired_with_r0, prove_quarter_with_r0, prove_with_r0,
 };
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, KeccakDeferredAdvice, KeccakDeferredObligations, bind_and_draw_r0,
     collect_deferred_advice, verify, verify_committed, verify_committed_with, verify_committed_with_target,
-    bind_and_draw_compact_r0, bind_and_draw_quarter_r0, verify_quarter_with_r0, verify_compact_with_r0, verify_deferred, verify_with_r0,
+    bind_and_draw_compact_r0, bind_and_draw_quarter_r0, verify_quarter_with_r0, verify_compact_with_r0, verify_deferred, verify_in, verify_with_r0,
 };
 pub use zk::{
     ZkBatchCommitProof, ZkExtraClaim, ZkKeccakLayerLayout, ZkKeccakLayerMasks, ZkKeccakLayerProof, ZkKeccakLayout,

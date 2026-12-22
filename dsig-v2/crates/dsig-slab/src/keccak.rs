@@ -14,7 +14,7 @@
 //! public bit `pad(b)` independent of the instance, so one rank-1 linear check over
 //! `(instance, bit)` enforces all of them, with no [`crate::wiring::Wiring`] entry.
 
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::rng::XofRng;
 use dsig_binfield::poly::{eq_eval, eq_table, fold};
 use dsig_field::sumcheck::verify_rounds;
@@ -23,7 +23,7 @@ use dsig_keccak_gkr::{
 };
 use crate::hidden::{Algebra, Coprocessor, HiddenShape, Tx};
 use crate::keccak_in_place::{AlgGkrWrap, TxGkrChannel};
-pub use dsig_keccak_gkr::{GkrError, GkrProof, State, Variant};
+pub use dsig_keccak_gkr::{GkrError, GkrField, GkrProof, State, Variant};
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
@@ -45,13 +45,13 @@ impl KeccakCo {
         ROW_VARS + instances.trailing_zeros() as usize + 1
     }
 
-    fn lift_claims<V>(&self, layout: &Layout, boundary: Vec<dsig_keccak_gkr::BoundaryClaim<V>>) -> Result<Vec<(Vec<BinExt>, V)>, GkrError> {
+    fn lift_claims<V, E: ChallengeField>(&self, layout: &Layout, boundary: Vec<dsig_keccak_gkr::BoundaryClaim<V, E>>) -> Result<Vec<(Vec<E>, V)>, GkrError> {
         boundary
             .into_iter()
             .map(|c| {
                 let half = match c.table {
-                    Boundary::Input => BinExt::ZERO,
-                    Boundary::Output => BinExt::ONE,
+                    Boundary::Input => E::ZERO,
+                    Boundary::Output => E::ONE,
                     Boundary::Midpoint => return Err(GkrError::ProofShape),
                 };
                 let mut point = c.point;
@@ -61,23 +61,24 @@ impl KeccakCo {
             .collect()
     }
 
-    fn claims(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
+    fn claims<E: ChallengeField>(&self, layout: &Layout, proof: &GkrProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, GkrError> {
         if !self.instances.is_power_of_two() || layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
             return Err(GkrError::InstanceCount);
         }
-        let boundary = dsig_keccak_gkr::verify(self.variant, self.instances, STATEMENT, proof, t)?;
+        let boundary = dsig_keccak_gkr::verify_in(self.variant, self.instances, STATEMENT, proof, t)?;
         self.lift_claims(layout, boundary)
     }
 }
 
-impl CoProver for KeccakCo {
-    type Proof = GkrProof;
+/// Over either challenge field: the GKR is [`dsig_keccak_gkr::prove_in`]'s.
+impl<E: GkrField> CoProver<E> for KeccakCo {
+    type Proof = GkrProof<E>;
     type Error = GkrError;
 
     /// Reads the inputs from the segment's `Input` half. The claims are those the verifier
     /// derives, so an `Output` half that is not the permutation of the inputs yields a claim
     /// that is false of the table.
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(GkrProof, Vec<Claim>), GkrError> {
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(GkrProof<E>, Vec<Claim<E>>), GkrError> {
         if !self.instances.is_power_of_two() || table.layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
             return Err(GkrError::InstanceCount);
         }
@@ -87,17 +88,17 @@ impl CoProver for KeccakCo {
         let words = table.segment(self.seg);
         let inputs: Vec<State> =
             (0..self.instances).map(|i| core::array::from_fn(|lane| words[i * WORDS_PER_STATE + lane])).collect();
-        let (boundary, proof) = dsig_keccak_gkr::prove(self.variant, STATEMENT, &inputs, t);
+        let (boundary, proof) = dsig_keccak_gkr::prove_in::<E>(self.variant, STATEMENT, &inputs, t);
         let claims = self.lift_claims(table.layout, boundary.claims)?;
         Ok((proof, claims))
     }
 }
 
-impl CoVerifier for KeccakCo {
-    type Proof = GkrProof;
+impl<E: GkrField> CoVerifier<E> for KeccakCo {
+    type Proof = GkrProof<E>;
     type Error = GkrError;
 
-    fn verify(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
+    fn verify(&self, layout: &Layout, proof: &GkrProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, GkrError> {
         self.claims(layout, proof, t)
     }
 }
@@ -215,14 +216,14 @@ pub enum SpongeError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpongeProof {
-    pub gkr: GkrProof,
-    pub pad_rounds: Vec<Vec<BinExt>>,
+pub struct SpongeProof<E: ChallengeField = BinExt> {
+    pub gkr: GkrProof<E>,
+    pub pad_rounds: Vec<Vec<E>>,
     /// `Input~(rho)`.
-    pub pad_value: BinExt,
+    pub pad_value: E,
 }
 
-impl SpongeProof {
+impl<E: ChallengeField> SpongeProof<E> {
     /// `u32_le(len) gkr pad_rounds pad_value`, the GKR as [`GkrProof::to_bytes`], the rest in the
     /// encoding of [`dsig_binfield::wire`].
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -235,14 +236,23 @@ impl SpongeProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`SpongeProof::from_bytes`] is its form at
+    /// `GF(2^320)`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let len = r.count()?;
-        let gkr = GkrProof::from_bytes(r.part(len)?)?;
-        let pad_rounds = r.rounds()?;
-        let pad_value = r.ext()?;
+        let gkr = GkrProof::decode(r.part(len)?)?;
+        let pad_rounds = r.field_rounds()?;
+        let pad_value = r.field()?;
         r.finish()?;
         Some(Self { gkr, pad_rounds, pad_value })
+    }
+}
+
+impl SpongeProof {
+    /// [`SpongeProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
@@ -346,47 +356,48 @@ impl KeccakSponge1BlockCo {
         layout.position(self.keccak.seg, half | (i << ROW_VARS) | b)
     }
 
-    fn bind_pad(&self, t: &mut BinTranscript) -> (Vec<BinExt>, Vec<BinExt>) {
+    fn bind_pad<E: ChallengeField>(&self, t: &mut BinTranscript) -> (Vec<E>, Vec<E>) {
         let tag = match self.keccak.variant {
             Variant::TurboShake12 => 1u8,
             _ => 2,
         };
         t.absorb_small(LABEL_SPONGE, &[tag, self.msg_bytes as u8, self.domain_byte]);
         t.absorb_word(LABEL_SPONGE, self.keccak.seg.0 as u64);
-        (t.challenge_exts(ROW_VARS), t.challenge_exts(self.log_instances()))
+        (t.challenge_fields(ROW_VARS), t.challenge_fields(self.log_instances()))
     }
 
     /// `eq(tau_b, b) [b in P]` for every `b < 2048`.
-    fn pad_weights(&self, tau_b: &[BinExt]) -> Vec<BinExt> {
+    fn pad_weights<E: ChallengeField>(&self, tau_b: &[E]) -> Vec<E> {
         let mut w = eq_table(tau_b);
-        w[..8 * self.msg_bytes].fill(BinExt::ZERO);
+        w[..8 * self.msg_bytes].fill(E::ZERO);
         w
     }
 
-    fn pad_target(&self, w: &[BinExt]) -> BinExt {
-        (8 * self.msg_bytes..STATE_SLOT_BITS).filter(|&b| self.pad_bit(b)).fold(BinExt::ZERO, |acc, b| acc ^ w[b])
+    fn pad_target<E: ChallengeField>(&self, w: &[E]) -> E {
+        (8 * self.msg_bytes..STATE_SLOT_BITS).filter(|&b| self.pad_bit(b)).fold(E::ZERO, |acc, b| acc ^ w[b])
     }
 
-    fn pad_claim(&self, layout: &Layout, rho: &[BinExt], value: BinExt) -> Claim {
+    fn pad_claim<E: ChallengeField>(&self, layout: &Layout, rho: &[E], value: E) -> Claim<E> {
         (layout.lift_sub(self.keccak.seg, rho, 0), value)
     }
 }
 
-impl CoProver for KeccakSponge1BlockCo {
-    type Proof = SpongeProof;
+/// Over either challenge field, as [`KeccakCo`]'s.
+impl<E: GkrField> CoProver<E> for KeccakSponge1BlockCo {
+    type Proof = SpongeProof<E>;
     type Error = SpongeError;
 
-    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(SpongeProof, Vec<Claim>), SpongeError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(SpongeProof<E>, Vec<Claim<E>>), SpongeError> {
         self.params()?;
-        let (gkr, mut claims) = self.keccak.prove(table, rng, t).map_err(SpongeError::Gkr)?;
+        let (gkr, mut claims): (GkrProof<E>, Vec<Claim<E>>) = self.keccak.prove(table, rng, t).map_err(SpongeError::Gkr)?;
         let (tau_b, tau_i) = self.bind_pad(t);
         let wb = self.pad_weights(&tau_b);
         let input = &table.segment(self.keccak.seg)[..WORDS_PER_STATE * self.keccak.instances];
         let first = 8 * self.msg_bytes;
         // `F(i) = sum_{b >= first} w(b) Input_i[b]`, over the set bits of each instance's input.
-        let mut f: Vec<BinExt> = dsig_field::par::map_range(self.keccak.instances, 64, |i| {
+        let mut f: Vec<E> = dsig_field::par::map_range(self.keccak.instances, 64, |i| {
             let words = &input[i * WORDS_PER_STATE..(i + 1) * WORDS_PER_STATE];
-            let mut acc = BinExt::ZERO;
+            let mut acc = E::ZERO;
             for (k, &word) in words.iter().enumerate() {
                 let lo = 64 * k;
                 let mut v = if lo + 64 <= first { 0 } else if lo >= first { word } else { word & !((1u64 << (first - lo)) - 1) };
@@ -402,12 +413,12 @@ impl CoProver for KeccakSponge1BlockCo {
         let mut pad_rounds = Vec::with_capacity(ROW_VARS + log_n);
         let mut rho_i = Vec::with_capacity(log_n);
         let mut claim = self.pad_target(&wb);
-        let send_round = |c0: BinExt, c2: BinExt, claim: &mut BinExt, tr: &mut BinTranscript, out: &mut Vec<Vec<BinExt>>| -> BinExt {
+        let send_round = |c0: E, c2: E, claim: &mut E, tr: &mut BinTranscript, out: &mut Vec<Vec<E>>| -> E {
             let c1 = *claim ^ c2;
             let g2 = c0 ^ (c1 ^ c2.mul_x()).mul_x();
             let msg = vec![c0, g2];
             tr.absorb_ext(LABEL_PAD_ROUND, &msg);
-            let r = tr.challenge_ext();
+            let r: E = tr.challenge_field();
             *claim = c0 ^ (r * (c1 ^ (r * c2)));
             out.push(msg);
             r
@@ -422,7 +433,7 @@ impl CoProver for KeccakSponge1BlockCo {
         }
         // The positions, on `eq(tau_i, rho_i) w(b)` and `Input~(rho_i, b)`.
         let eq_i = eq_table(&rho_i);
-        let mut m = vec![BinExt::ZERO; STATE_SLOT_BITS];
+        let mut m = vec![E::ZERO; STATE_SLOT_BITS];
         dsig_field::par::for_each_aligned_chunk_mut(&mut m, 64, 4, |off, chunk| {
             let (k0, k1) = (off / 64, (off + chunk.len()) / 64);
             for (i, &ei) in eq_i.iter().enumerate() {
@@ -435,7 +446,7 @@ impl CoProver for KeccakSponge1BlockCo {
                 }
             }
         });
-        let mut w = vec![BinExt::ZERO; STATE_SLOT_BITS];
+        let mut w = vec![E::ZERO; STATE_SLOT_BITS];
         dsig_binfield::ext::scale_slice(e[0], &wb, &mut w);
         let mut rho = Vec::with_capacity(ROW_VARS + log_n);
         for _ in 0..ROW_VARS {
@@ -453,13 +464,13 @@ impl CoProver for KeccakSponge1BlockCo {
     }
 }
 
-impl CoVerifier for KeccakSponge1BlockCo {
-    type Proof = SpongeProof;
+impl<E: GkrField> CoVerifier<E> for KeccakSponge1BlockCo {
+    type Proof = SpongeProof<E>;
     type Error = SpongeError;
 
-    fn verify(&self, layout: &Layout, proof: &SpongeProof, t: &mut BinTranscript) -> Result<Vec<Claim>, SpongeError> {
+    fn verify(&self, layout: &Layout, proof: &SpongeProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, SpongeError> {
         self.params()?;
-        let mut claims = self.keccak.verify(layout, &proof.gkr, t).map_err(SpongeError::Gkr)?;
+        let mut claims: Vec<Claim<E>> = self.keccak.verify(layout, &proof.gkr, t).map_err(SpongeError::Gkr)?;
         let (tau_b, tau_i) = self.bind_pad(t);
         let wb = self.pad_weights(&tau_b);
         let vars = ROW_VARS + self.log_instances();
@@ -468,9 +479,9 @@ impl CoVerifier for KeccakSponge1BlockCo {
         t.absorb_ext(LABEL_PAD_VALUE, &[proof.pad_value]);
         // Bound instances first, then positions; the claim's point is positions first.
         let (rho_i, rho_b) = bound.split_at(self.log_instances());
-        let rho: Vec<BinExt> = rho_b.iter().chain(rho_i).copied().collect();
+        let rho: Vec<E> = rho_b.iter().chain(rho_i).copied().collect();
         let er_b = eq_table(rho_b);
-        let weight = eq_eval(&tau_i, rho_i) * wb.iter().zip(&er_b).fold(BinExt::ZERO, |acc, (&x, &y)| acc ^ (x * y));
+        let weight = eq_eval(&tau_i, rho_i) * wb.iter().zip(&er_b).fold(E::ZERO, |acc, (&x, &y)| acc ^ (x * y));
         if reduced != weight * proof.pad_value {
             return Err(SpongeError::PadFinal);
         }
@@ -590,20 +601,27 @@ mod sponge_tests {
     }
 
     fn run(co: &KeccakSponge1BlockCo, layout: &Layout, words: &[u64]) -> Result<usize, SlabError<SpongeError>> {
+        run_in::<BinExt>(co, layout, words)
+    }
+
+    /// Prove and verify `co` on `words` over the challenge field `E`, the opening with it; the
+    /// proof's bytes.
+    fn run_in<E: GkrField + crate::intmul::MulField>(co: &KeccakSponge1BlockCo, layout: &Layout, words: &[u64]) -> Result<usize, SlabError<SpongeError>> {
         let mut rng = XofRng::from_seed([5; 32]);
         let mut tp = BinTranscript::new(b"sponge-test");
-        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp).unwrap();
-        let proof = sp.run(co, &mut rng, &mut tp).map_err(|e| match e {
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp).unwrap().over::<E>();
+        let proof: SpongeProof<E> = sp.run(co, &mut rng, &mut tp).map_err(|e| match e {
             SlabError::Coprocessor(e) => SlabError::Coprocessor(e),
             _ => panic!("prover"),
         })?;
         let opening = sp.open(&mut tp).unwrap();
         let bytes = proof.to_bytes();
-        let decoded = SpongeProof::from_bytes(&bytes).expect("decodes");
+        let decoded = SpongeProof::<E>::decode(&bytes).expect("decodes");
         assert_eq!(decoded, proof);
-        assert!(SpongeProof::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_none());
+        assert!(SpongeProof::<E>::decode(&[bytes.as_slice(), &[0]].concat()).is_none());
+        let opening = crate::slab::SlabOpening::<E>::decode(&opening.to_bytes()).expect("the opening decodes");
         let mut tv = BinTranscript::new(b"sponge-test");
-        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv).unwrap();
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv).unwrap().over::<E>();
         sv.run(co, &decoded, &mut tv)?;
         sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
         Ok(bytes.len())
@@ -700,6 +718,47 @@ mod sponge_tests {
             let mut forged = vec![0u64; layout.words()];
             co.fill_states(&layout, &inputs, &outputs, &mut forged);
             assert_eq!(run(&co, &layout, &forged), Err(SlabError::Coprocessor(SpongeError::PadFinal)), "instance {inst} bit {bit}");
+        }
+    }
+
+    /// The sponge over `GF(2^192)` as over `GF(2^320)`, the claim batch and the opening with it:
+    /// honest sponges of each variant pass; a wrong capacity bit in one instance, another domain
+    /// byte and an output that is not the permutation are refused. The proof at three words an
+    /// element is shorter.
+    #[test]
+    fn the_sponge_runs_over_192_bits_as_over_320() {
+        use dsig_binfield::BinExt192;
+        for (variant, domain, len, n) in [(Variant::Keccak24, 0x01, 32, 2), (Variant::TurboShake12, 0x1F, 135, 64), (Variant::Keccak24, 0x06, 0, 1), (Variant::TurboShake12, 0x1F, 64, 512)] {
+            let layout = Layout::new(&[("sponge", KeccakCo::vars(n))]).unwrap();
+            let co = KeccakSponge1BlockCo::new(variant, SegId(0), n, len, domain).unwrap();
+            let ms = msgs(n, len);
+            let mut words = vec![0u64; layout.words()];
+            co.fill(&layout, &ms, &mut words);
+            let (wide, narrow) = (run_in::<BinExt>(&co, &layout, &words).unwrap(), run_in::<BinExt192>(&co, &layout, &words).unwrap());
+            assert!(narrow < wide && 5 * narrow > 3 * wide, "{variant:?} x{n}: {narrow} against {wide}");
+            // A capacity bit of the last instance.
+            let rounds = if variant == Variant::TurboShake12 { 12 } else { 24 };
+            let mut inputs: Vec<State> = ms.iter().map(|m| co.input_state(m)).collect();
+            inputs[n - 1][1300 / 64] ^= 1 << (1300 % 64);
+            let outputs: Vec<State> = inputs
+                .iter()
+                .map(|s| {
+                    let mut s = *s;
+                    dsig_field::keccak::keccak_p(&mut s, rounds);
+                    s
+                })
+                .collect();
+            let mut forged = vec![0u64; layout.words()];
+            co.fill_states(&layout, &inputs, &outputs, &mut forged);
+            assert_eq!(run_in::<BinExt192>(&co, &layout, &forged), Err(SlabError::Coprocessor(SpongeError::PadFinal)), "{variant:?} x{n}: capacity");
+            // Another domain byte.
+            let other = KeccakSponge1BlockCo { domain_byte: domain ^ 0x08, ..co };
+            assert_eq!(run_in::<BinExt192>(&other, &layout, &words), Err(SlabError::Coprocessor(SpongeError::PadFinal)), "{variant:?} x{n}: domain");
+            // An output word that is not the permutation's: the opening refuses the claim on it.
+            let mut wrong = words.clone();
+            let range = layout.word_range(SegId(0));
+            wrong[range.start + range.len() / 2 + 3] ^= 1 << 9;
+            assert!(run_in::<BinExt192>(&co, &layout, &wrong).is_err(), "{variant:?} x{n}: output");
         }
     }
 

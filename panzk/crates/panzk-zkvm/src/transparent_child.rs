@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTarget, BinTranscript};
+use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, ChallengeField};
 use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE, duplex_tap_cursor, with_duplex_tap};
 use dsig_field::keccak::{DOMAIN_DUPLEX, keccak_p12};
 use dsig_slab::Claim;
@@ -143,8 +143,15 @@ pub(crate) fn run_starts(name: &str, t: &BinTranscript, claims_before: usize) {
 }
 
 /// The run that started last was accepted; `claims` is every claim the verifier holds.
-pub(crate) fn run_ends(claims: &[Claim]) {
-    log(|l| l.claims.push(claims[l.claims_before..].to_vec()));
+pub(crate) fn run_ends<E: ChallengeField>(claims: &[Claim<E>]) {
+    log(|l| l.claims.push(at_320(&claims[l.claims_before..])));
+}
+
+/// Claims over `GF(2^320)`, which the child a parent reads runs over, as they are.
+fn at_320<E: ChallengeField>(claims: &[Claim<E>]) -> Vec<Claim> {
+    assert_eq!(E::WORDS, 5, "a recursion parent reads a child over GF(2^320)");
+    let cast = |x: &E| BinExt::from_words(x.words());
+    claims.iter().map(|(z, v)| (z.iter().map(cast).collect(), cast(v))).collect()
 }
 
 /// The run that ended last belongs to the Lean verifier family `family`; `shape` gives its
@@ -169,10 +176,10 @@ pub(crate) fn runs_end(t: &BinTranscript, tiling: impl FnOnce() -> Vec<u64>) {
 
 /// The claim batch was accepted, giving `claims` for the opening, and `t` is aligned; the
 /// opening follows.
-pub(crate) fn opening_starts(t: &BinTranscript, claims: &[Claim]) {
+pub(crate) fn opening_starts<E: ChallengeField>(t: &BinTranscript, claims: &[Claim<E>]) {
     log(|l| {
         l.opening_start = Some(RunCursor::at("opening_start", t));
-        l.opening_claims = claims.to_vec();
+        l.opening_claims = at_320(claims);
     });
 }
 

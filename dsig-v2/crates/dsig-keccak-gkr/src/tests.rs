@@ -2,6 +2,7 @@
 
 use dsig_binfield::BinTranscript;
 use dsig_binfield::poly::mle_eval_bits;
+use dsig_binfield::wire::COUNT_BYTES;
 use dsig_field::rng::SplitMix64;
 
 use crate::layout::{STATE_BITS, Trace, Variant, boundary_words, round_constant};
@@ -130,4 +131,149 @@ fn prove_returns_exact_boundary_points_and_claims_without_verifier_replay() {
         assert_eq!(boundary.bottom_point, verified.last().unwrap().point, "{variant:?} bottom_point mismatch");
         assert_eq!(pt.challenge_ext(), vt.challenge_ext(), "{variant:?} post-GKR transcript mismatch");
     }
+}
+
+/// The batches whose proofs at `GF(2^320)` are pinned: every kernel's shape (one pack, packs with a
+/// skip, the table rounds, the vector kernels' sizes) and the checkpointed variant.
+const PINNED: [(Variant, usize, &str); 6] = [
+    (Variant::TurboShake12, 1, "607648f1b872697e32749ae5833a5a67439c8db09e6ca75a8e06941e421a324c"),
+    (Variant::Keccak24, 8, "5e50126a13b308fc7c4d8db75db6c42e18919a8504d2bb1907c1d9ece950e46a"),
+    (Variant::TurboShake12, 64, "b70e0348bdd230b493bc44627c2355b9904a67245f4f8eb7998ec10e99241bd7"),
+    (Variant::Keccak24, 512, "7c2c2c0608143c4f2d362b38a78d3e3a3b180ae931692e5e1bc24dbb4b3ba5de"),
+    (Variant::TurboShake12, 2048, "53fc30b456dcfac736037e88611d83587657a5abd08aa524de8e740f41cb5fbd"),
+    (Variant::Keccak24Checkpointed, 256, "2a0202fffd150db0d6c8b9f26c7ca344b7d32130e49c743f5e821384200c94dc"),
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The proof of a fixed batch at `GF(2^320)` is the one the prover wrote when it was written for
+/// that field alone (its Keccak-256): the passes over the field's words are the same sums.
+#[test]
+fn the_proofs_at_320_bits_are_the_pinned_ones() {
+    let got: Vec<String> = PINNED
+        .iter()
+        .map(|&(variant, count, _)| {
+            let inputs = states(count, 7);
+            let (_, proof) = crate::prove(variant, b"pinned", &inputs, &mut BinTranscript::new(b"pinned"));
+            hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
+        })
+        .collect();
+    for (g, (variant, count, want)) in got.iter().zip(PINNED) {
+        assert_eq!(g, want, "{variant:?} x{count}: {got:?}");
+    }
+}
+
+/// The boundary tables of `inputs` under `variant`: the inputs, the midpoints and the outputs.
+fn tables(variant: Variant, inputs: &[crate::State]) -> impl Fn(Boundary) -> Vec<u64> {
+    let (_, outputs, midpoints) = Trace::build(variant, inputs);
+    let m = if midpoints.is_empty() { Vec::new() } else { boundary_words(&midpoints) };
+    let (i, o) = (boundary_words(inputs), boundary_words(&outputs));
+    move |b| match b {
+        Boundary::Input => i.clone(),
+        Boundary::Midpoint => m.clone(),
+        Boundary::Output => o.clone(),
+    }
+}
+
+/// A batch proved and verified over `E`: the claims are the prover's and hold of the tables, the
+/// proof decodes from its bytes, both transcripts end alike, a changed message is refused or
+/// leaves a claim the tables do not meet, and so does a table with one bit changed. Returns the
+/// proof's bytes.
+fn runs_over<E: crate::GkrField>(variant: Variant, count: usize) -> usize {
+    use crate::proof::GkrProof;
+    let inputs = states(count, 11 + count as u64);
+    let words = tables(variant, &inputs);
+    let name = core::any::type_name::<E>();
+    let mut pt = BinTranscript::new(b"either-field");
+    let (boundary, proof) = crate::prove_in::<E>(variant, b"stmt", &inputs, &mut pt);
+    let bytes = proof.to_bytes();
+    assert_eq!(GkrProof::<E>::decode(&bytes).as_ref(), Some(&proof), "{name} {variant:?} x{count}: decode");
+    assert_eq!(bytes.len(), 2 * COUNT_BYTES + E::BYTES * proof.element_count(), "{name} {variant:?} x{count}: bytes");
+    assert!(GkrProof::<E>::decode(&bytes[..bytes.len() - 1]).is_none());
+    let mut vt = BinTranscript::new(b"either-field");
+    let claims = crate::verify_in(variant, count, b"stmt", &proof, &mut vt).unwrap_or_else(|e| panic!("{name} {variant:?} x{count}: {e:?}"));
+    assert_eq!(claims, boundary.claims, "{name} {variant:?} x{count}: claims");
+    assert_eq!(pt.challenge_field::<E>(), vt.challenge_field::<E>(), "{name} {variant:?} x{count}: transcripts");
+    let holds = |claims: &[crate::BoundaryClaim<E, E>], words: &dyn Fn(Boundary) -> Vec<u64>| {
+        claims.iter().all(|c| mle_eval_bits(&words(c.table), &c.point) == c.value)
+    };
+    assert!(holds(&claims, &words), "{name} {variant:?} x{count}: the claims hold of the tables");
+    // One output bit changed: a claim on that table fails.
+    let flipped = |b: Boundary| {
+        let mut w = words(b);
+        if b == Boundary::Output {
+            w[3] ^= 1 << 17;
+        }
+        w
+    };
+    assert!(!holds(&claims, &flipped), "{name} {variant:?} x{count}: a changed output bit");
+    // Each kind of message changed in turn.
+    let one = E::ONE;
+    let changes: [(&str, &dyn Fn(&mut GkrProof<E>)); 6] = [
+        ("top", &|p| p.top[0] ^= one),
+        ("a layer's packs or positions", &|p| {
+            let l = &mut p.layers[1];
+            match l.packs.first_mut() {
+                Some(x) => *x ^= one,
+                None => l.positions[0] ^= one,
+            }
+        }),
+        ("a layer's positions", &|p| p.layers[0].positions[4] ^= one),
+        ("a layer's values", &|p| p.layers.last_mut().unwrap().values[2] ^= one),
+        ("the input rounds", &|p| p.bottom[1] ^= one),
+        ("the value below", &|p| p.below[0] ^= one),
+    ];
+    for (what, change) in changes {
+        let mut bad = proof.clone();
+        change(&mut bad);
+        let accepted = crate::verify_in(variant, count, b"stmt", &bad, &mut BinTranscript::new(b"either-field")).is_ok_and(|c| holds(&c, &words));
+        assert!(!accepted, "{name} {variant:?} x{count}: {what} changed");
+    }
+    // Another statement, another proof.
+    assert!(crate::verify_in(variant, count, b"other", &proof, &mut BinTranscript::new(b"either-field")).is_ok_and(|c| holds(&c, &words)).eq(&false));
+    bytes.len()
+}
+
+/// The protocol over `GF(2^192)` as over `GF(2^320)`, on every shape the passes take: one pack,
+/// packs with a skip, table rounds (one and several, the two-rounds-a-pass tail), and the
+/// checkpointed variant's two segments. The proof at three words an element is three fifths of the
+/// one at five.
+#[test]
+fn the_gkr_runs_over_192_bits_as_over_320() {
+    use dsig_binfield::{BinExt, BinExt192};
+    for (variant, count) in [
+        (Variant::TurboShake12, 1),
+        (Variant::Keccak24, 2),
+        (Variant::TurboShake12, 16),
+        (Variant::Keccak24, 64),
+        (Variant::TurboShake12, 512),
+        (Variant::Keccak24, 2048),
+        (Variant::Keccak24Checkpointed, 4),
+        (Variant::Keccak24Checkpointed, 256),
+    ] {
+        let (wide, narrow) = (runs_over::<BinExt>(variant, count), runs_over::<BinExt192>(variant, count));
+        assert_eq!(5 * (narrow - 2 * COUNT_BYTES), 3 * (wide - 2 * COUNT_BYTES), "{variant:?} x{count}");
+    }
+}
+
+/// A batch padded with permutations of the zero state, over `GF(2^192)`: the pad block stands for
+/// every block after the live ones in each pass.
+#[test]
+fn a_padded_batch_over_192_bits() {
+    use dsig_binfield::BinExt192;
+    let (variant, live, total) = (Variant::TurboShake12, 70, 1024);
+    let inputs = states(live, 5);
+    let mut all = inputs.clone();
+    all.resize(total, [0u64; 25]);
+    let (trace, _, _) = Trace::build_padded(variant, &inputs, total);
+    let mut pt = BinTranscript::new(b"padded");
+    let (proof, _, _) = crate::prover::prove_trace_inner::<BinExt192>(variant, b"stmt", &trace, None, &mut pt);
+    // The proof of the padded batch is the proof of the batch with its pads written out.
+    let (_, whole) = crate::prove_in::<BinExt192>(variant, b"stmt", &all, &mut BinTranscript::new(b"padded"));
+    assert_eq!(proof, whole);
+    let words = tables(variant, &all);
+    let claims = crate::verify_in(variant, total, b"stmt", &proof, &mut BinTranscript::new(b"padded")).unwrap();
+    assert!(claims.iter().all(|c| mle_eval_bits(&words(c.table), &c.point) == c.value));
 }

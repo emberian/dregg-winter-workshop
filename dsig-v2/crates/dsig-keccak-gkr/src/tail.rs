@@ -22,72 +22,89 @@
 //!
 //! The scheme is leanVM's (github.com/leanEthereum/leanVM, `crates/prover/keccak_gkr`,
 //! `Round::pass`, MIT/Apache-2.0), there in the power basis of `s` over `GF(2^192)`; here the
-//! elements stay in the standard basis of `GF(2^320)`, where a product is a Karatsuba product of
-//! five words with nine 128-bit coefficients, folded by `Y^5 = Y^2 + 1` and reduced a word at a
-//! time.
+//! elements stay in the standard basis of the challenge field. At `GF(2^320)` the vector kernel's
+//! product is a Karatsuba product of five words with nine 128-bit coefficients, folded by
+//! `Y^5 = Y^2 + 1` and reduced a word at a time; the portable kernels are the field's slice
+//! products at either width.
 //!
 //! # Layout
 //!
-//! A row is five planes of [`STATE_BITS`] words: word `k` of position `j` at `k * 1600 + j`
-//! ([`ROW`] words a row). On x86-64 with AVX-512 and VPCLMULQDQ a register then holds word `k` of
-//! eight consecutive positions; the even positions' products are the `0x00` carry-less products of
-//! a register pair and the odd ones' the `0x11` products.
+//! A row is one plane of [`STATE_BITS`] words for each word of an element: word `k` of position `j`
+//! at `k * 1600 + j` ([`row_words`] words a row, [`ROW`] at `GF(2^320)`). On x86-64 with AVX-512 and
+//! VPCLMULQDQ a register then holds word `k` of eight consecutive positions; the even positions'
+//! products are the `0x00` carry-less products of a register pair and the odd ones' the `0x11`
+//! products.
 
-use dsig_binfield::{BinExt, GF2_64};
+use dsig_binfield::{ChallengeField, GF2_64};
 use dsig_field::keccak::bitsliced::maps;
 use dsig_field::arena::Buf;
 use dsig_field::par;
 
+use crate::field::GkrField;
 use crate::layer::{GkrChannel, pack_round_with};
 use crate::layout::STATE_BITS;
 
-/// Words of a row: five planes.
+/// Words of a row at `GF(2^320)`: five planes.
+#[cfg_attr(not(any(test, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) const ROW: usize = 5 * STATE_BITS;
+
+/// Words of a row over `E`: a plane for each word of an element.
+#[inline(always)]
+pub(crate) const fn row_words<E: ChallengeField>() -> usize {
+    E::WORDS * STATE_BITS
+}
 
 /// Position `j` of a row.
 #[inline(always)]
-pub(crate) fn get(row: &[u64], j: usize) -> BinExt {
-    BinExt([0, 1, 2, 3, 4].map(|k| GF2_64(row[k * STATE_BITS + j])))
+pub(crate) fn get<E: ChallengeField>(row: &[u64], j: usize) -> E {
+    let mut v = E::ZERO;
+    for (k, w) in v.words_mut().iter_mut().enumerate() {
+        *w = GF2_64(row[k * STATE_BITS + j]);
+    }
+    v
 }
 
 #[inline(always)]
-pub(crate) fn set(row: &mut [u64], j: usize, v: BinExt) {
-    for k in 0..5 {
-        row[k * STATE_BITS + j] = v.0[k].0;
+pub(crate) fn set<E: ChallengeField>(row: &mut [u64], j: usize, v: E) {
+    for (k, w) in v.words().iter().enumerate() {
+        row[k * STATE_BITS + j] = w.0;
     }
 }
 
 /// The weights of a layer's passes, as rows: `w`, and `c[j] = kappa (w[j] + w[j2])`.
-pub(crate) struct Weights {
-    w: Vec<u64>,
-    c: Vec<u64>,
+pub struct Weights<E: ChallengeField> {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) w: Vec<u64>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) c: Vec<u64>,
+    field: core::marker::PhantomData<E>,
 }
 
-impl Weights {
-    pub(crate) fn new(weights: &[BinExt], kappa: BinExt) -> Self {
+impl<E: ChallengeField> Weights<E> {
+    pub(crate) fn new(weights: &[E], kappa: E) -> Self {
         let m = maps();
-        let (mut w, mut c) = (vec![0u64; ROW], vec![0u64; ROW]);
+        let (mut w, mut c) = (vec![0u64; row_words::<E>()], vec![0u64; row_words::<E>()]);
         for j in 0..STATE_BITS {
             set(&mut w, j, weights[j]);
             set(&mut c, j, kappa * (weights[j] ^ weights[m.next2[j] as usize]));
         }
-        Self { w, c }
+        Self { w, c, field: core::marker::PhantomData }
     }
 }
 
 /// The eight sums of a quad of rows, in the order `F(R0)`, `Q(R0 + R1)`, `F(R2)`, `Q(R2 + R3)`,
 /// `F(R1)`, `Q(R0 + R2)`, `Q(R1 + R3)`, `Q(R0 + R1 + R2 + R3)`.
-type Sums = [BinExt; 8];
+pub(crate) type Sums<E> = [E; 8];
 
 /// The rows of each term of [`Sums`] (bit `r` for row `r`) and whether it carries `c`.
 const TERMS: [(u8, bool); 8] =
     [(0b0001, true), (0b0011, false), (0b0100, true), (0b1100, false), (0b0010, true), (0b0101, false), (0b1010, false), (0b1111, false)];
 
 /// The round after a pass's first, from the quads' sums once the first binds `r` (module docs).
-struct Quad([BinExt; 6]);
+struct Quad<E>([E; 6]);
 
-impl Quad {
-    fn at(&self, r: BinExt) -> (BinExt, BinExt) {
+impl<E: ChallengeField> Quad<E> {
+    fn at(&self, r: E) -> (E, E) {
         let [f0, f1, q01, q02, q13, q0123] = self.0;
         let r2 = r.square();
         (f0 ^ r * (f0 ^ f1 ^ q01) ^ r2 * q01, q02 ^ r * (q02 ^ q13 ^ q0123) ^ r2 * q0123)
@@ -95,28 +112,34 @@ impl Quad {
 }
 
 /// The sums of one quad of rows.
-pub(crate) fn quad_sums(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
+pub(crate) fn quad_sums<E: GkrField>(weights: &Weights<E>, rows: [&[u64]; 4]) -> Sums<E> {
+    E::quad_sums(weights, rows).unwrap_or_else(|| quad_sums_portable(weights, rows))
+}
+
+/// [`quad_sums`] by the vector kernel at `GF(2^320)`, on a CPU that has it.
+pub(crate) fn quad_sums_320(weights: &Weights<dsig_binfield::BinExt>, rows: [&[u64]; 4]) -> Option<Sums<dsig_binfield::BinExt>> {
     #[cfg(target_arch = "x86_64")]
     if x86::available() {
         // SAFETY: `available` found the features; every row is `ROW` words.
-        return unsafe { x86::quad_sums(weights, rows) };
+        return Some(unsafe { x86::quad_sums(weights, rows) });
     }
-    quad_sums_portable(weights, rows)
+    let _ = (weights, rows);
+    None
 }
 
 /// [`quad_sums`] with the field's slice products, a run of 64 positions at a time.
-fn quad_sums_portable(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
+fn quad_sums_portable<E: ChallengeField>(weights: &Weights<E>, rows: [&[u64]; 4]) -> Sums<E> {
     use dsig_binfield::ext::{dot, mul_slice};
-    let mut sums = [BinExt::ZERO; 8];
-    let run_of = |row: &[u64], lane: usize, out: &mut [BinExt; 64]| {
+    let mut sums = [E::ZERO; 8];
+    let run_of = |row: &[u64], lane: usize, out: &mut [E; 64]| {
         for (z, v) in out.iter_mut().enumerate() {
             *v = get(row, 64 * lane + z);
         }
     };
-    let (mut w, mut c) = ([BinExt::ZERO; 64], [BinExt::ZERO; 64]);
-    let mut x1 = [[BinExt::ZERO; 64]; 4];
-    let mut b = [[BinExt::ZERO; 64]; 4];
-    let mut y = [[BinExt::ZERO; 64]; 4];
+    let (mut w, mut c) = ([E::ZERO; 64], [E::ZERO; 64]);
+    let mut x1 = [[E::ZERO; 64]; 4];
+    let mut b = [[E::ZERO; 64]; 4];
+    let mut y = [[E::ZERO; 64]; 4];
     for lane in 0..25 {
         let (x, row_y) = (lane % 5, lane / 5);
         let (l1, l2) = ((x + 1) % 5 + 5 * row_y, (x + 2) % 5 + 5 * row_y);
@@ -128,8 +151,8 @@ fn quad_sums_portable(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
             mul_slice(&w, &x1[r], &mut b[r]);
         }
         for (sum, &(mask, with_c)) in sums.iter_mut().zip(&TERMS) {
-            let mut bt = if with_c { c } else { [BinExt::ZERO; 64] };
-            let mut yt = [BinExt::ZERO; 64];
+            let mut bt = if with_c { c } else { [E::ZERO; 64] };
+            let mut yt = [E::ZERO; 64];
             for r in (0..4).filter(|r| mask >> r & 1 == 1) {
                 for z in 0..64 {
                     bt[z] ^= b[r][z];
@@ -143,26 +166,36 @@ fn quad_sums_portable(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
 }
 
 /// `F` of one row (the value at one of a round whose coordinate is zero).
-fn row_value(weights: &Weights, row: &[u64]) -> BinExt {
+fn row_value<E: GkrField>(weights: &Weights<E>, row: &[u64]) -> E {
     quad_sums(weights, [row, row, row, row])[0]
 }
 
 /// `dst[j] = sum_b e[b] src[b][j]` for weights summing to one, as
 /// `src[0][j] + sum_{b > 0} e[b] (src[0][j] + src[b][j])`.
-pub(crate) fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt]) {
-    #[cfg(target_arch = "x86_64")]
-    if x86::available() {
-        // SAFETY: `available` found the features; every row is `ROW` words.
-        return unsafe { x86::fold(dst, src, e) };
+pub(crate) fn fold<E: GkrField>(dst: &mut [u64], src: &[&[u64]], e: &[E]) {
+    if E::fold(dst, src, e) {
+        return;
     }
     for j in 0..STATE_BITS {
-        let lo = get(src[0], j);
+        let lo: E = get(src[0], j);
         let mut v = lo;
         for (row, &e) in src.iter().zip(e).skip(1) {
             v ^= e * (lo ^ get(row, j));
         }
         set(dst, j, v);
     }
+}
+
+/// [`fold`] by the vector kernel at `GF(2^320)`, on a CPU that has it: whether it ran.
+pub(crate) fn fold_320(dst: &mut [u64], src: &[&[u64]], e: &[dsig_binfield::BinExt]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if x86::available() {
+        // SAFETY: `available` found the features; every row is `ROW` words.
+        unsafe { x86::fold(dst, src, e) };
+        return true;
+    }
+    let _ = (dst, src, e);
+    false
 }
 
 /// A pointer the passes' tasks write their own rows through.
@@ -187,12 +220,14 @@ struct Rows<'a> {
     live: usize,
     n: usize,
     pad: &'a [u64],
+    /// Words of a row.
+    row: usize,
 }
 
 impl<'a> Rows<'a> {
     #[inline]
     fn get(&self, r: usize) -> &'a [u64] {
-        if r < self.live { &self.rows[r * ROW..(r + 1) * ROW] } else { self.pad }
+        if r < self.live { &self.rows[r * self.row..(r + 1) * self.row] } else { self.pad }
     }
 }
 
@@ -201,7 +236,8 @@ impl<'a> Rows<'a> {
 /// the quads `(R0, R1, R0, R1)` (weights `eq(later)` a pair). Only the rows with a live row among
 /// their sources are folded and summed; the groups of pad rows add the pad row's sums once, weighted
 /// by the sum of their `eq`. Returns the sums and the live rows written.
-fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], quads: bool, later: &[BinExt]) -> (Sums, usize) {
+fn pass<E: GkrField>(weights: &Weights<E>, src: Rows<'_>, dst: &mut [u64], bound: &[E], quads: bool, later: &[E]) -> (Sums<E>, usize) {
+    let row_len = row_words::<E>();
     let fan = 1usize << bound.len();
     let live = src.live.div_ceil(fan);
     let group = if quads { 4 } else { 2 };
@@ -210,11 +246,11 @@ fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], qua
     let live_groups = live.div_ceil(group);
     let e = dsig_binfield::poly::eq_table(bound);
     let out = Out(dst.as_mut_ptr());
-    debug_assert!(bound.is_empty() || dst.len() >= live * ROW);
+    debug_assert!(bound.is_empty() || dst.len() >= live * row_len);
     let mut sums = par::fold_range(
         live_groups,
         1,
-        || [BinExt::ZERO; 8],
+        || [E::ZERO; 8],
         |mut acc, g| {
             let first = g * group;
             let written: Vec<&[u64]> = (first..first + group)
@@ -227,7 +263,7 @@ fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], qua
                     }
                     // SAFETY: task `g` alone writes rows `first .. first + group` of `dst`, which
                     // holds the `live` rows.
-                    let row = unsafe { core::slice::from_raw_parts_mut(out.at(r * ROW), ROW) };
+                    let row = unsafe { core::slice::from_raw_parts_mut(out.at(r * row_len), row_len) };
                     let from: Vec<&[u64]> = (0..fan).map(|b| src.get(r * fan + b)).collect();
                     fold(row, &from, &e);
                     &*row
@@ -243,7 +279,7 @@ fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], qua
         |a, b| core::array::from_fn(|k| a[k] ^ b[k]),
     );
     if live_groups < eq.len() {
-        let w = eq[live_groups..].iter().fold(BinExt::ZERO, |a, &x| a ^ x);
+        let w = eq[live_groups..].iter().fold(E::ZERO, |a, &x| a ^ x);
         let p = src.pad;
         for (a, v) in sums.iter_mut().zip(quad_sums(weights, [p, p, p, p])) {
             *a ^= w * v;
@@ -253,57 +289,58 @@ fn pass(weights: &Weights, src: Rows<'_>, dst: &mut [u64], bound: &[BinExt], qua
 }
 
 /// `q(1)` of a round from its rows: `sum over pairs of eq(later) F(R1)`.
-fn value_at_one(weights: &Weights, rows: Rows<'_>, later: &[BinExt]) -> BinExt {
+fn value_at_one<E: GkrField>(weights: &Weights<E>, rows: Rows<'_>, later: &[E]) -> E {
     let eq = dsig_binfield::poly::eq_table(later);
     let live = (rows.live / 2).min(eq.len());
-    let at = eq[..live].iter().enumerate().fold(BinExt::ZERO, |acc, (a, &e)| acc ^ e * row_value(weights, rows.get(2 * a + 1)));
+    let at = eq[..live].iter().enumerate().fold(E::ZERO, |acc, (a, &e)| acc ^ e * row_value(weights, rows.get(2 * a + 1)));
     if live == eq.len() {
         return at;
     }
-    at ^ eq[live..].iter().fold(BinExt::ZERO, |a, &x| a ^ x) * row_value(weights, rows.pad)
+    at ^ eq[live..].iter().fold(E::ZERO, |a, &x| a ^ x) * row_value(weights, rows.pad)
 }
 
-/// The pack rounds on `table` (rows of [`ROW`] words, one per group, the count `2^point.len()`;
+/// The pack rounds on `table` (rows of [`row_words`] words, one per group, the count `2^point.len()`;
 /// with `live`, only the first `live` rows and then the row of every later group, the pad row):
 /// sends each round's `(c1, c2)`, pushes its challenge to `rho_y` and its message to `packs`, keeps
 /// `value`, and returns the last row, folded at every challenge, position by position.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_tail<C: GkrChannel>(
+pub(crate) fn prove_tail<E: GkrField, C: GkrChannel<E>>(
     table: Buf<u64>,
     live: Option<usize>,
-    weights: &Weights,
-    point: &[BinExt],
-    value: &mut BinExt,
+    weights: &Weights<E>,
+    point: &[E],
+    value: &mut E,
     ch: &mut C,
-    packs: &mut Vec<BinExt>,
-    rho_y: &mut Vec<BinExt>,
-) -> Vec<BinExt> {
+    packs: &mut Vec<E>,
+    rho_y: &mut Vec<E>,
+) -> Vec<E> {
+    let row = row_words::<E>();
     let v = point.len();
     let mut n = 1usize << v;
     let (mut live, pad) = match live {
-        Some(l) => (l, table[l * ROW..(l + 1) * ROW].to_vec()),
+        Some(l) => (l, table[l * row..(l + 1) * row].to_vec()),
         None => (n, Vec::new()),
     };
-    debug_assert!(live <= n && table.len() >= live * ROW);
+    debug_assert!(live <= n && table.len() >= live * row);
     // The live rows of the round about to be summed are the first `live` of `src`; a pass that
     // folds writes them into `spare` (from the pool, sized by the first fold) and the two swap.
     let mut src = table;
     let mut spare: Buf<u64> = Buf::empty();
-    let mut bound: Vec<BinExt> = Vec::new();
+    let mut bound: Vec<E> = Vec::new();
     let mut i = 0;
     while i < v {
-        let quads = v - i >= 2 && point[i + 1] != BinExt::ZERO;
+        let quads = v - i >= 2 && point[i + 1] != E::ZERO;
         let later = if quads { &point[i + 2..] } else { &point[i + 1..] };
-        let rows = Rows { rows: &src[..live * ROW], live, n, pad: &pad };
+        let rows = Rows { rows: &src[..live * row], live, n, pad: &pad, row };
         let sums = if bound.is_empty() {
             pass(weights, rows, &mut [], &bound, quads, later).0
         } else {
             let want = live.div_ceil(1 << bound.len());
-            if spare.len() < want * ROW {
+            if spare.len() < want * row {
                 // SAFETY: a pass writes every word of the rows it folds into before anything reads them.
-                spare = unsafe { dsig_field::arena::uninit(want * ROW) };
+                spare = unsafe { dsig_field::arena::uninit(want * row) };
             }
-            let (sums, written) = pass(weights, rows, &mut spare[..want * ROW], &bound, quads, later);
+            let (sums, written) = pass(weights, rows, &mut spare[..want * row], &bound, quads, later);
             core::mem::swap(&mut src, &mut spare);
             n >>= bound.len();
             live = written;
@@ -320,8 +357,8 @@ pub(crate) fn prove_tail<C: GkrChannel>(
         };
         let r = point[i];
         // The claim is `(1 + r) q(0) + r q(1)`.
-        let q1 = if r == BinExt::ZERO {
-            value_at_one(weights, Rows { rows: &src[..live * ROW], live, n, pad: &pad }, &point[i + 1..])
+        let q1 = if r == E::ZERO {
+            value_at_one(weights, Rows { rows: &src[..live * row], live, n, pad: &pad, row }, &point[i + 1..])
         } else {
             (*value ^ q0 ^ r * q0) * r.inverse()
         };
@@ -339,8 +376,8 @@ pub(crate) fn prove_tail<C: GkrChannel>(
             i += 1;
         }
     }
-    let rows = Rows { rows: &src[..live * ROW], live, n, pad: &pad };
-    let mut last = vec![0u64; ROW];
+    let rows = Rows { rows: &src[..live * row], live, n, pad: &pad, row };
+    let mut last = vec![0u64; row];
     if bound.is_empty() {
         last.copy_from_slice(rows.get(0));
     } else {
@@ -519,7 +556,7 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
-    pub(super) unsafe fn quad_sums(weights: &Weights, rows: [&[u64]; 4]) -> Sums {
+    pub(super) unsafe fn quad_sums(weights: &Weights<BinExt>, rows: [&[u64]; 4]) -> Sums<BinExt> {
         unsafe {
             debug_assert!(rows.iter().all(|r| r.len() >= ROW));
             let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
@@ -813,6 +850,7 @@ pub(crate) mod k192 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::BinExt;
     use dsig_binfield::ext::{dot, mul_slice};
     use dsig_field::rng::SplitMix64;
 
@@ -963,7 +1001,7 @@ mod tests {
             for j in 0..STATE_BITS {
                 let lo = aos[0][j];
                 let want = (1..4).fold(lo, |v, b| v ^ e[b] * (lo ^ aos[b][j]));
-                assert_eq!(get(&dst, j), want, "fold at {j}");
+                assert_eq!(get::<BinExt>(&dst, j), want, "fold at {j}");
             }
         }
     }

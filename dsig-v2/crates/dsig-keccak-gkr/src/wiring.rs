@@ -3,12 +3,12 @@
 //! Since eq factors across those coordinates, the verifier can contract the
 //! rotation with z first and work on only 25 lanes. Padded lanes get no weight.
 use crate::ROW_VARS;
-use dsig_binfield::{BinExt as F, poly::eq_table};
+use dsig_binfield::{ChallengeField, poly::eq_table};
 use dsig_field::keccak::RHO;
 
 // For every cyclic offset t, sum_z eq(u,z) eq(j,z+t). Peel the low bit:
 // even t has no carry, odd t has a carry exactly when the low input bit is 1.
-fn rotations(u: &[F], j: &[F]) -> [F; 64] {
+fn rotations<F: ChallengeField>(u: &[F], j: &[F]) -> [F; 64] {
     // For low bits x,y the even coefficient is 1+x+y. The two odd
     // coefficients sum to x+y, and the carry coefficient is x(1+y).
     let mut a = [F::ZERO; 64];
@@ -29,7 +29,7 @@ fn rotations(u: &[F], j: &[F]) -> [F; 64] {
 }
 
 // pi moves (x,y) to (y,2x+3y), then chi reads horizontal offsets 0,1,2.
-fn project(lanes: [F; 25], j: &[F; ROW_VARS]) -> [F; 3] {
+fn project<F: ChallengeField>(lanes: [F; 25], j: &[F; ROW_VARS]) -> [F; 3] {
     let w = eq_table(&j[6..]);
     let mut out = [F::ZERO; 3];
     for (i, &val) in lanes.iter().enumerate() {
@@ -43,7 +43,7 @@ fn project(lanes: [F; 25], j: &[F; ROW_VARS]) -> [F; 3] {
 }
 
 /// The three chi inputs at row j after applying theta, rho and pi to eq(u).
-pub fn linear_sides(j: &[F; ROW_VARS], u: &[F; ROW_VARS]) -> [F; 3] {
+pub fn linear_sides<F: ChallengeField>(j: &[F; ROW_VARS], u: &[F; ROW_VARS]) -> [F; 3] {
     let w = eq_table(&u[6..]);
     let r = rotations(&u[..6], &j[..6]);
     let mut c = [F::ZERO; 5];
@@ -61,7 +61,7 @@ pub fn linear_sides(j: &[F; ROW_VARS], u: &[F; ROW_VARS]) -> [F; 3] {
 
 /// The same map on a public round constant, possibly interpolated across rounds.
 /// Only positions 2^i - 1 are used by the Keccak constants.
-pub fn iota_sides(j: &[F; ROW_VARS], bits: &[F; 64]) -> [F; 3] {
+pub fn iota_sides<F: ChallengeField>(j: &[F; ROW_VARS], bits: &[F; 64]) -> [F; 3] {
     let z = eq_table(&j[..6]);
     // RC is injected in lane (0,0). Theta spreads it to columns 1 and
     // 4, rotating the latter by one. RC only uses positions 2^i - 1.
@@ -83,7 +83,7 @@ pub fn iota_sides(j: &[F; ROW_VARS], bits: &[F; 64]) -> [F; 3] {
     project(lanes, j)
 }
 
-pub(crate) fn round_sides(j: &[F; ROW_VARS], rc: u64) -> [F; 3] {
+pub(crate) fn round_sides<F: ChallengeField>(j: &[F; ROW_VARS], rc: u64) -> [F; 3] {
     let bits = std::array::from_fn(|k| if rc >> k & 1 == 1 { F::ONE } else { F::ZERO });
     iota_sides(j, &bits)
 }
@@ -91,6 +91,7 @@ pub(crate) fn round_sides(j: &[F; ROW_VARS], rc: u64) -> [F; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::BinExt as F;
     use dsig_binfield::GF2_64;
     use dsig_field::{keccak::RC, rng::XofRng};
 

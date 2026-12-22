@@ -2,7 +2,7 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams};
 use dsig_binfield::poly::{eq_eval, eq_table, mle_eval};
-use dsig_binfield::{BinExt, BinTarget, BinTranscript, Destination};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, ChallengeField, Destination};
 use dsig_field::keccak::RC;
 
 use crate::layer::{GkrAlgebra, Shape, mix_iota, verify_layer_deferred, verify_layer_with};
@@ -21,9 +21,9 @@ pub enum Boundary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundaryClaim<V = BinExt> {
+pub struct BoundaryClaim<V = BinExt, E: ChallengeField = BinExt> {
     pub table: Boundary,
-    pub point: Vec<BinExt>,
+    pub point: Vec<E>,
     pub value: V,
 }
 
@@ -55,7 +55,7 @@ impl core::fmt::Display for GkrError {
 
 impl std::error::Error for GkrError {}
 
-fn check_shape(variant: Variant, log_instances: usize, proof: &GkrProof, mode: Mode) -> Result<(), GkrError> {
+fn check_shape<E: ChallengeField>(variant: Variant, log_instances: usize, proof: &GkrProof<E>, mode: Mode) -> Result<(), GkrError> {
     let ok = proof.variant == variant
         && proof.mode == mode
         && proof.log_instances as usize == log_instances
@@ -63,7 +63,7 @@ fn check_shape(variant: Variant, log_instances: usize, proof: &GkrProof, mode: M
     if ok { Ok(()) } else { Err(GkrError::ProofShape) }
 }
 
-pub(crate) fn boundary_claims<V: Clone>(top: &[BinExt], outputs: &[V], bottom: &[BinExt], inputs: &[V]) -> Vec<BoundaryClaim<V>> {
+pub(crate) fn boundary_claims<V: Clone, E: ChallengeField>(top: &[E], outputs: &[V], bottom: &[E], inputs: &[V]) -> Vec<BoundaryClaim<V, E>> {
     let mut claims = Vec::with_capacity(outputs.len() + inputs.len());
     for (seg, value) in outputs.iter().enumerate().rev() {
         let table = if seg + 1 == outputs.len() { Boundary::Output } else { Boundary::Midpoint };
@@ -76,28 +76,28 @@ pub(crate) fn boundary_claims<V: Clone>(top: &[BinExt], outputs: &[V], bottom: &
     claims
 }
 
-fn combine_segments<V>(values: &[V], selector: &[BinExt]) -> V
+fn combine_segments<V, E: ChallengeField>(values: &[V], selector: &[E]) -> V
 where
-    V: Clone + From<BinExt> + core::ops::Add<Output = V> + core::ops::Mul<BinExt, Output = V>,
+    V: Clone + From<E> + core::ops::Add<Output = V> + core::ops::Mul<E, Output = V>,
 {
     debug_assert_eq!(values.len(), 1 << selector.len());
-    values.iter().zip(eq_table(selector)).fold(V::from(BinExt::ZERO), |acc, (v, w)| acc + v.clone() * w)
+    values.iter().zip(eq_table(selector)).fold(V::from(E::ZERO), |acc, (v, w)| acc + v.clone() * w)
 }
 
 /// Bind public Keccak-GKR parameters into `transcript` and draw the initial `r0` evaluation point.
-pub fn bind_and_draw_r0(
+pub fn bind_and_draw_r0<E: ChallengeField>(
     variant: Variant,
     num_instances: usize,
     boundary_statement: &[u8],
     transcript: &mut BinTranscript,
-) -> Result<Vec<BinExt>, GkrError> {
+) -> Result<Vec<E>, GkrError> {
     if !num_instances.is_power_of_two() {
         return Err(GkrError::InstanceCount);
     }
     let log_instances = num_instances.trailing_zeros() as usize;
     let n = ROW_VARS + log_instances + variant.mixed() as usize;
     bind_params(transcript, variant, log_instances, boundary_statement);
-    Ok(transcript.challenge_exts(n))
+    Ok(transcript.challenge_fields(n))
 }
 
 /// Bind the direct-bit checkpointed protocol's tag and statement before drawing the initial point.
@@ -120,13 +120,13 @@ pub fn bind_and_draw_quarter_r0(
     bind_direct(variant, num_instances, boundary_statement, transcript, Mode::Quarter)
 }
 
-fn bind_direct(
+fn bind_direct<E: ChallengeField>(
     variant: Variant,
     num_instances: usize,
     boundary_statement: &[u8],
     transcript: &mut BinTranscript,
     mode: Mode,
-) -> Result<Vec<BinExt>, GkrError> {
+) -> Result<Vec<E>, GkrError> {
     if !variant.mixed() {
         return Err(GkrError::ProofShape);
     }
@@ -136,18 +136,18 @@ fn bind_direct(
     let log = num_instances.trailing_zeros() as usize;
     transcript.absorb_small(b"keccak-bin-gkr/params", &[mode.tag(variant), log as u8]);
     transcript.absorb_header(b"keccak-bin-gkr/statement-boundary", boundary_statement);
-    Ok(transcript.challenge_exts(ROW_VARS + log + mode.segment_vars(variant)))
+    Ok(transcript.challenge_fields(ROW_VARS + log + mode.segment_vars(variant)))
 }
 
 /// Public row weights before and after a chi reduction. Neither case needs
 /// witness data or additional advice, including under the hiding algebra.
-enum Row {
-    Top([BinExt; ROW_VARS]),
-    Folded([BinExt; ROW_VARS], BinExt),
+enum Row<E: ChallengeField> {
+    Top([E; ROW_VARS]),
+    Folded([E; ROW_VARS], E),
 }
 
-impl Row {
-    fn at(&self, u: &[BinExt; ROW_VARS]) -> BinExt {
+impl<E: ChallengeField> Row<E> {
+    fn at(&self, u: &[E; ROW_VARS]) -> E {
         match self {
             Self::Top(j) => eq_prefix_1600(j, u),
             Self::Folded(j, beta) => {
@@ -157,7 +157,7 @@ impl Row {
         }
     }
 
-    fn shift(&self, rc: u64) -> BinExt {
+    fn shift(&self, rc: u64) -> E {
         match self {
             Self::Top(j) => top_iota_eval(j, rc),
             Self::Folded(j, beta) => {
@@ -172,52 +172,52 @@ impl Row {
 /// arbitrary [`GkrAlgebra`] `alg` (used by both transparent verification and
 /// `dsig_slab::hidden::Coprocessor` hiding mode).
 #[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
-pub fn verify_with_r0<A: GkrAlgebra>(
+pub fn verify_with_r0<E: ChallengeField, A: GkrAlgebra<E>>(
     variant: Variant,
     num_instances: usize,
-    r0: &[BinExt],
-    proof: &GkrProof,
+    r0: &[E],
+    proof: &GkrProof<E>,
     alg: &mut A,
     transcript: &mut BinTranscript,
-) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
+) -> Result<Vec<BoundaryClaim<A::V, E>>, GkrError> {
     verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Packed)
 }
 
 /// Verify a direct-bit proof after [`bind_and_draw_compact_r0`].
 #[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
-pub fn verify_compact_with_r0<A: GkrAlgebra>(
+pub fn verify_compact_with_r0<E: ChallengeField, A: GkrAlgebra<E>>(
     variant: Variant,
     num_instances: usize,
-    r0: &[BinExt],
-    proof: &GkrProof,
+    r0: &[E],
+    proof: &GkrProof<E>,
     alg: &mut A,
     transcript: &mut BinTranscript,
-) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
+) -> Result<Vec<BoundaryClaim<A::V, E>>, GkrError> {
     verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Compact)
 }
 
 /// Verify a four-segment proof after [`bind_and_draw_quarter_r0`].
 #[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
-pub fn verify_quarter_with_r0<A: GkrAlgebra>(
+pub fn verify_quarter_with_r0<E: ChallengeField, A: GkrAlgebra<E>>(
     variant: Variant,
     num_instances: usize,
-    r0: &[BinExt],
-    proof: &GkrProof,
+    r0: &[E],
+    proof: &GkrProof<E>,
     alg: &mut A,
     transcript: &mut BinTranscript,
-) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
+) -> Result<Vec<BoundaryClaim<A::V, E>>, GkrError> {
     verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Quarter)
 }
 
-fn verify_mode<A: GkrAlgebra>(
+fn verify_mode<E: ChallengeField, A: GkrAlgebra<E>>(
     variant: Variant,
     num_instances: usize,
-    r0: &[BinExt],
-    proof: &GkrProof,
+    r0: &[E],
+    proof: &GkrProof<E>,
     alg: &mut A,
     transcript: &mut BinTranscript,
     mode: Mode,
-) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
+) -> Result<Vec<BoundaryClaim<A::V, E>>, GkrError> {
     if !num_instances.is_power_of_two() {
         return Err(GkrError::InstanceCount);
     }
@@ -266,23 +266,23 @@ fn verify_mode<A: GkrAlgebra>(
 
 struct PlainVerifierAlgebra;
 
-impl GkrAlgebra for PlainVerifierAlgebra {
-    type V = BinExt;
+impl<E: ChallengeField> GkrAlgebra<E> for PlainVerifierAlgebra {
+    type V = E;
 
     #[inline]
-    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[E]) -> Vec<E> {
         t.absorb_ext(label, sent);
         sent.to_vec()
     }
 
     #[inline]
-    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+    fn mul(&mut self, a: E, b: E) -> E {
         a * b
     }
 
     #[inline]
-    fn zero(&mut self, x: BinExt) -> bool {
-        x == BinExt::ZERO
+    fn zero(&mut self, x: E) -> bool {
+        x == E::ZERO
     }
 }
 
@@ -298,6 +298,18 @@ pub fn verify(
     proof: &GkrProof,
     transcript: &mut BinTranscript,
 ) -> Result<Vec<BoundaryClaim>, GkrError> {
+    verify_in(variant, num_instances, boundary_statement, proof, transcript)
+}
+
+/// [`verify`] over the challenge field `E` ([`crate::prove_in`]).
+#[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
+pub fn verify_in<E: ChallengeField>(
+    variant: Variant,
+    num_instances: usize,
+    boundary_statement: &[u8],
+    proof: &GkrProof<E>,
+    transcript: &mut BinTranscript,
+) -> Result<Vec<BoundaryClaim<E, E>>, GkrError> {
     if !num_instances.is_power_of_two() {
         return Err(GkrError::InstanceCount);
     }
@@ -336,30 +348,30 @@ pub struct KeccakDeferredObligations {
 
 /// Exact `sum_{j < 1600} eq(a, j) * eq(b, j)` in `O(1)` (`~25` multiplications instead of `3,648`),
 /// decomposing `[0..1600) = [0..1024) U [1024..1536) U [1536..1600)`.
-fn eq_prefix_1600(a: &[BinExt], b: &[BinExt]) -> BinExt {
+fn eq_prefix_1600<E: ChallengeField>(a: &[E], b: &[E]) -> E {
     debug_assert_eq!(a.len(), ROW_VARS);
     debug_assert_eq!(b.len(), ROW_VARS);
     let p6 = eq_eval(&a[..6], &b[..6]);
     let p9 = p6 * eq_eval(&a[6..9], &b[6..9]);
-    let eq9 = BinExt::ONE ^ a[9] ^ b[9];
+    let eq9 = E::ONE ^ a[9] ^ b[9];
     let p10 = p9 * eq9;
-    let a10_0 = BinExt::ONE ^ a[10];
-    let b10_0 = BinExt::ONE ^ b[10];
+    let a10_0 = E::ONE ^ a[10];
+    let b10_0 = E::ONE ^ b[10];
     let ab10 = a[10] * b[10];
-    let a9_0 = BinExt::ONE ^ a[9];
-    let b9_0 = BinExt::ONE ^ b[9];
+    let a9_0 = E::ONE ^ a[9];
+    let b9_0 = E::ONE ^ b[9];
     let t0 = (a10_0 * b10_0) * p10;
     let t1 = (ab10 * (a9_0 * b9_0)) * p9;
-    let tail_zero = (6..9).fold(BinExt::ONE, |acc, i| acc * (BinExt::ONE ^ a[i]) * (BinExt::ONE ^ b[i]));
+    let tail_zero = (6..9).fold(E::ONE, |acc, i| acc * (E::ONE ^ a[i]) * (E::ONE ^ b[i]));
     let t2 = (ab10 * (a[9] * b[9])) * tail_zero * p6;
     t0 ^ t1 ^ t2
 }
 
 /// Exact `sum_{z in rc} eq(r0[..11], z)` (`z in 0..64`) in `69` multiplications instead of `2,048`.
-fn top_iota_eval(r0_row: &[BinExt], rc: u64) -> BinExt {
-    let high0 = (6..ROW_VARS).fold(BinExt::ONE, |acc, i| acc * (BinExt::ONE ^ r0_row[i]));
+fn top_iota_eval<E: ChallengeField>(r0_row: &[E], rc: u64) -> E {
+    let high0 = (6..ROW_VARS).fold(E::ONE, |acc, i| acc * (E::ONE ^ r0_row[i]));
     let eq6 = eq_table(&r0_row[..6]);
-    let mut sum = BinExt::ZERO;
+    let mut sum = E::ZERO;
     let mut v = rc;
     while v != 0 {
         let z = v.trailing_zeros() as usize;
@@ -630,18 +642,18 @@ pub fn verify_deferred(
 
 /// The verifier's side of the input reduction: the point of the `Input` (and `Midpoint`) claim.
 #[allow(clippy::too_many_arguments)]
-fn verify_inputs_with<A: GkrAlgebra>(
+fn verify_inputs_with<E: ChallengeField, A: GkrAlgebra<E>>(
     shape: Shape,
     segment_vars: usize,
-    row: &Row,
-    mu: &[BinExt],
-    point: &[BinExt],
+    row: &Row<E>,
+    mu: &[E],
+    point: &[E],
     mut value: A::V,
-    rounds: &[BinExt],
-    below: &[BinExt],
+    rounds: &[E],
+    below: &[E],
     alg: &mut A,
     t: &mut BinTranscript,
-) -> Result<(Vec<BinExt>, Vec<A::V>), GkrError> {
+) -> Result<(Vec<E>, Vec<A::V>), GkrError> {
     let (rest, selector) = point.split_at(shape.y_vars - segment_vars);
     let mut rho = Vec::with_capacity(rounds.len() / 2);
     // As in verify_layer_with, collect the messages before applying
@@ -649,10 +661,10 @@ fn verify_inputs_with<A: GkrAlgebra>(
     let mut messages = Vec::with_capacity(rounds.len() / 2);
     for c in rounds.chunks_exact(2) {
         messages.push(alg.recv(t, LABEL_INPUT_ROUND, c));
-        rho.push(t.challenge_ext());
+        rho.push(t.challenge_field::<E>());
     }
-    let mut scale = BinExt::ONE;
-    let mut acc = A::V::from(BinExt::ZERO);
+    let mut scale = E::ONE;
+    let mut acc = A::V::from(E::ZERO);
     for (&x, cv) in rho.iter().zip(messages).rev() {
         let sx = scale * x;
         acc = acc + cv[0].clone() * scale + cv[1].clone() * (sx ^ sx * x);

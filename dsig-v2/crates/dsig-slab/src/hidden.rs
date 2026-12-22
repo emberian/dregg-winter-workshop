@@ -702,8 +702,8 @@ fn claim_batch_field_count<E: ChallengeField>(b: &crate::pointer_link::ClaimBatc
     b.rounds.len().checked_mul(2)?.checked_add(1)
 }
 
-impl payload_seal::Sealed for crate::adjacent_link::AdjacentLinkProof {}
-impl ApprovedHidingPayload for crate::adjacent_link::AdjacentLinkProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::adjacent_link::AdjacentLinkProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::adjacent_link::AdjacentLinkProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         if self.groups.is_empty() {
             return None;

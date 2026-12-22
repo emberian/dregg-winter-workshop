@@ -60,7 +60,7 @@ fn times(w: &Poly5, e: u32, out: &mut Poly6) {
 
 /// Add row `(y, z)`'s mixed-point sums of the group to `acc` (one per mixed point).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn add_row(
+pub(crate) fn add_row<E: dsig_binfield::ChallengeField>(
     bs: &[&Block],
     locs: &[(usize, u32)],
     mask: u64,
@@ -68,7 +68,7 @@ pub(crate) fn add_row(
     y: usize,
     z: usize,
     grid: &Steps<'_>,
-    basis: &PowerBasis,
+    basis: &PowerBasis<E>,
     s: &mut Scratch,
     acc: &mut [Poly6],
 ) {
@@ -223,7 +223,7 @@ mod x86 {
     /// The CPU has `PCLMULQDQ` and `SSSE3` ([`available`]).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "pclmulqdq,ssse3")]
-    pub(crate) unsafe fn add_row(
+    pub(crate) unsafe fn add_row<E: dsig_binfield::ChallengeField>(
         bs: &[&Block],
         locs: &[(usize, u32)],
         mask: u64,
@@ -231,7 +231,7 @@ mod x86 {
         y: usize,
         z: usize,
         grid: &Steps<'_>,
-        basis: &PowerBasis,
+        basis: &PowerBasis<E>,
         g: &mut Grid,
         acc: &mut [Poly6],
     ) {
