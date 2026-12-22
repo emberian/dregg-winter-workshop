@@ -17,9 +17,12 @@ section \<open>Counting\<close>
 
 lemma card_fun_UNIV: "CARD('a::finite \<Rightarrow> 'c::finite) = CARD('c) ^ CARD('a)"
 proof -
-  have "CARD('a \<Rightarrow> 'c) = card (PiE (UNIV :: 'a set) (\<lambda>_. (UNIV :: 'c set)))"
-    by (simp add: PiE_UNIV_domain)
-  also have "\<dots> = CARD('c) ^ CARD('a)" by (simp add: card_PiE)
+  have "(UNIV :: ('a \<Rightarrow> 'c) set) = PiE (UNIV :: 'a set) (\<lambda>_. (UNIV :: 'c set))"
+    by (simp add: PiE_UNIV_domain Pi_def)
+  then have "CARD('a \<Rightarrow> 'c) = card (PiE (UNIV :: 'a set) (\<lambda>_. (UNIV :: 'c set)))"
+    by (rule arg_cong[where f = card])
+  also have "\<dots> = (\<Prod>i\<in>(UNIV :: 'a set). CARD('c))" by (rule card_PiE) simp
+  also have "\<dots> = CARD('c) ^ CARD('a)" by simp
   finally show ?thesis .
 qed
 
@@ -121,10 +124,10 @@ theorem subspace_test_sound:
 proof -
   define P where "P k = {g :: 'b \<Rightarrow> 'f. (\<lambda>i. Bl i k + (\<Sum>b\<in>UNIV. g b * E b i)) \<in> S}" for k
   have row: "card (P k) * CARD('f) \<le> CARD('f) ^ CARD('b)" for k
-    unfolding P_def by (rule subspace_row_card[OF add scale bad])
+    unfolding P_def by (rule subspace_row_card[where E = E and ?b0.0 = b0, OF add scale bad])
   let ?A = "{\<gamma> :: 'k \<Rightarrow> 'b \<Rightarrow> 'f. \<forall>k. (\<lambda>i. Bl i k + (\<Sum>b\<in>UNIV. \<gamma> k b * E b i)) \<in> S}"
   have A: "?A = PiE UNIV P" by (simp add: PiE_UNIV_domain Pi_def P_def)
-  have cA: "card ?A = (\<Prod>k\<in>(UNIV :: 'k set). card (P k))" unfolding A by (simp add: card_PiE)
+  have cA: "card ?A = (\<Prod>k\<in>(UNIV :: 'k set). card (P k))" unfolding A by (rule card_PiE) simp
   have "card ?A * CARD('f) ^ CARD('k) = (\<Prod>k\<in>(UNIV :: 'k set). card (P k) * CARD('f))"
     unfolding cA by (simp add: prod.distrib)
   also have "\<dots> \<le> (\<Prod>k\<in>(UNIV :: 'k set). CARD('f) ^ CARD('b))"
@@ -151,7 +154,7 @@ proof -
   have "measure (measure_spmf (spmf_of_set (UNIV :: ('k \<Rightarrow> 'b \<Rightarrow> 'f) set)))
           {\<gamma>. \<forall>k. (\<lambda>i::unit. eb k + (\<Sum>b\<in>UNIV. \<gamma> k b * e b)) \<in> ?S}
         \<le> 1 / real (CARD('f) ^ CARD('k))"
-    by (rule subspace_test_sound[where S = ?S and E = "\<lambda>b _. e b" and ?b0.0 = b0])
+    by (rule subspace_test_sound[where S = ?S and E = "\<lambda>b (_::unit). e b" and ?b0.0 = b0])
        (use assms in \<open>simp_all add: fun_eq_iff\<close>)
   then show ?thesis by (simp add: fun_eq_iff)
 qed
@@ -224,9 +227,9 @@ proof -
   have v2: "bad x -` {True} = {y. bad x y}" for x by auto
   have "measure (measure_spmf (pair_spmf p q)) {z. bad (fst z) (snd z)}
       = spmf (map_spmf (\<lambda>z. bad (fst z) (snd z)) (pair_spmf p q)) True"
-    unfolding spmf_map v1 ..
+    by (simp only: spmf_map v1)
   also have "\<dots> = (\<integral>x. ?g x \<partial>measure_spmf p)"
-    unfolding m spmf_bind spmf_map v2 ..
+    by (simp only: m spmf_bind spmf_map v2)
   also have "\<dots> \<le> (\<integral>x. \<epsilon> \<partial>measure_spmf p)"
   proof (rule integral_mono_AE)
     show "integrable (measure_spmf p) ?g"
@@ -242,16 +245,18 @@ proof -
 qed
 
 lemma pair_snd_bound:
-  "measure (measure_spmf (pair_spmf p q)) {z. bad (snd z)} \<le> measure (measure_spmf q) {y. bad y}"
-  by (rule pair_dep_bound[where bad = "\<lambda>_ y. bad y"]) simp_all
+  fixes p :: "'a spmf" and q :: "'b spmf"
+  shows "measure (measure_spmf (pair_spmf p q)) {z. bad (snd z)} \<le> measure (measure_spmf q) {y. bad y}"
+  by (rule pair_dep_bound[where bad = "\<lambda>(_::'a) y. bad y"]) simp_all
 
 lemma pair_fst_bound:
-  "measure (measure_spmf (pair_spmf p q)) {z. bad (fst z)} \<le> measure (measure_spmf p) {x. bad x}"
+  fixes p :: "'a spmf" and q :: "'b spmf"
+  shows "measure (measure_spmf (pair_spmf p q)) {z. bad (fst z)} \<le> measure (measure_spmf p) {x. bad x}"
 proof -
-  have sw: "(\<lambda>(y, x). (x, y)) -` {z. bad (fst z)} = {z. bad (snd z)}" by auto
+  have sw: "(\<lambda>(y :: 'b, x :: 'a). (x, y)) -` {z. bad (fst z)} = {z. bad (snd z)}" by auto
   have eq: "measure (measure_spmf (pair_spmf p q)) {z. bad (fst z)}
       = measure (measure_spmf (pair_spmf q p)) {z. bad (snd z)}"
-    by (subst pair_commute_spmf) (simp only: measure_map_spmf sw)
+    by (subst pair_commute_spmf[where p = p and q = q]) (simp only: measure_map_spmf sw)
   show ?thesis unfolding eq by (rule pair_snd_bound)
 qed
 
@@ -269,7 +274,7 @@ next
   have pre: "(\<lambda>z. fst z # snd z) -` ?B = {z. bad (fst z)} \<union> {z. \<exists>x\<in>set (snd z). bad x}" by auto
   have "measure (measure_spmf (iid (Suc N) p)) ?B
       = measure (measure_spmf ?pq) ({z. bad (fst z)} \<union> {z. \<exists>x\<in>set (snd z). bad x})"
-    unfolding eq measure_map_spmf pre ..
+    by (simp only: eq measure_map_spmf pre)
   also have "\<dots> \<le> measure (measure_spmf ?pq) {z. bad (fst z)}
       + measure (measure_spmf ?pq) {z. \<exists>x\<in>set (snd z). bad x}"
     by (rule measure_Un_le) simp_all
@@ -302,7 +307,8 @@ proof -
   proof
     assume "E True \<in> ?S"
     then obtain c where c: "\<And>i. E True i = c" by auto
-    from c[of 0] c[of 1] show False by (simp add: E_def)
+    from c[of 0] c[of 1] have "E True 0 = E True 1" by simp
+    then show False by (simp add: E_def)
   qed
   have "measure (measure_spmf (spmf_of_set (UNIV :: (bool \<Rightarrow> bool \<Rightarrow> gf3329) set)))
           {\<gamma>. \<forall>k. (\<lambda>i. Bl i k + (\<Sum>b\<in>UNIV. \<gamma> k b * E b i)) \<in> ?S}

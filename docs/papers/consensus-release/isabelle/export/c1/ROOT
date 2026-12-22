@@ -1,0 +1,14 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session C1_Release, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_C1 = C1_Release +
+  options [timeout = 900]
+  sessions
+    "HOL-Number_Theory"
+    "HOL-Library"
+    Pratt_Certificate
+  theories
+    Conf_C1
+  export_files (in "../generated") [1] "*:code/**"

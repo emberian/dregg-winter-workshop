@@ -675,8 +675,9 @@ proof -
     using locks_agree[OF I quorum_locked[OF I] quorum_locked[OF I]] d assms(2,3) unfolding inv_dec_def by blast
 qed
 
-text \<open>The locking property: more than f currently honest precommits for (r, v) make v the
-  only value that is or ever will be decided.\<close>
+text \<open>The locking property: when more than f parties that are honest in a state have
+  precommitted (r, v), every decision recorded in that state is for v. The statement is about
+  one state. For later states see \<open>tm_exposed_binding_cannot_lose\<close> below.\<close>
 
 theorem tm_locking:
   assumes "reach st" "f < card {p. p < n \<and> p \<notin> corr st \<and> (p, r, Some v) \<in> precommits st}"
@@ -757,6 +758,89 @@ next
   case (7 st j s)
   then show ?case by auto
 qed
+
+subsection \<open>A binding of which 2f+1 shares are exposed cannot lose\<close>
+
+text \<open>
+  \<open>tm_locking\<close> is about one state and counts parties that are honest in it. The usual stronger
+  wording, "more than f honest precommits for (r, v), so no other value is ever decided", is
+  false with adaptive corruption: a party that precommitted while honest may be corrupted later
+  and then help a quorum for another value.
+
+  What rule (b) needs about later states is true. Let S be a set of 2f+1 parties whose share of
+  the binding (r, v) the adversary holds in a state, where a share leaves an honest party only
+  with its precommit of v in round r or after it has decided v. So every party in S is
+  corrupted, or has precommitted (r, v), or has decided v. Then every decision recorded in that
+  state or in any later state is for v.
+
+  The reason: each of the three conditions, once true of a party, stays true, so S satisfies
+  the hypothesis in every later state as well. In such a state, if a party of S has decided v,
+  agreement gives the claim. Otherwise at most f parties of S are corrupted there, so more than
+  f parties of S are honest there and have precommitted (r, v), and \<open>tm_locking\<close> applies to
+  that state.
+\<close>
+
+lemma later_mono:
+  "execution.later (tstep f b) st st' \<Longrightarrow> corr st \<subseteq> corr st' \<and> precommits st \<subseteq> precommits st'
+    \<and> (\<forall>i x. dec (ps st i) = Some x \<longrightarrow> dec (ps st' i) = Some x)"
+proof (erule execution.later.induct)
+  fix st :: "'v tstate"
+  show "corr st \<subseteq> corr st \<and> precommits st \<subseteq> precommits st
+    \<and> (\<forall>i x. dec (ps st i) = Some x \<longrightarrow> dec (ps st i) = Some x)" by simp
+next
+  fix st st' st'' :: "'v tstate" and e
+  assume "corr st \<subseteq> corr st' \<and> precommits st \<subseteq> precommits st'
+    \<and> (\<forall>i x. dec (ps st i) = Some x \<longrightarrow> dec (ps st' i) = Some x)"
+    and s: "tstep f b st' e = Some st''"
+  then show "corr st \<subseteq> corr st'' \<and> precommits st \<subseteq> precommits st''
+    \<and> (\<forall>i x. dec (ps st i) = Some x \<longrightarrow> dec (ps st'' i) = Some x)"
+    using step_mono[OF s] by blast
+qed
+
+theorem tm_exposed_binding_cannot_lose:
+  assumes "reach st"
+    and S: "S \<subseteq> {..<n}" "2 * f + 1 \<le> card S"
+    and held: "\<And>j. j \<in> S \<Longrightarrow> j \<in> corr st \<or> (j, r, Some v) \<in> precommits st \<or> (\<exists>r''. dec (ps st j) = Some (r'', v))"
+    and later: "execution.later (tstep f False) st st'"
+    and d: "dec (ps st' q) = Some (r', w)"
+  shows "w = v"
+proof -
+  have R: "reach st'" using later assms(1) by (rule execution.reach_later)
+  have held': "j \<in> corr st' \<or> (j, r, Some v) \<in> precommits st' \<or> (\<exists>r''. dec (ps st' j) = Some (r'', v))" if "j \<in> S" for j
+    using held[OF that] later_mono[OF later] by blast
+  show ?thesis
+  proof (cases "\<exists>j\<in>S. \<exists>r''. dec (ps st' j) = Some (r'', v)")
+    case True
+    then obtain j r'' where "dec (ps st' j) = Some (r'', v)" by blast
+    then show ?thesis using tm_agreement[OF R _ d] by blast
+  next
+    case False
+    have c: "inv_corr st'" using reach_Inv[OF R] by (simp add: Inv_def)
+    let ?L = "{p. p < n \<and> p \<notin> corr st' \<and> (p, r, Some v) \<in> precommits st'}"
+    have "S - corr st' \<subseteq> ?L"
+    proof
+      fix j assume j: "j \<in> S - corr st'"
+      then have "j < n" using S(1) by auto
+      moreover have "(j, r, Some v) \<in> precommits st'" using held'[of j] j False by blast
+      ultimately show "j \<in> ?L" using j by simp
+    qed
+    then have "card (S - corr st') \<le> card ?L" by (intro card_mono) simp_all
+    moreover have "f + 1 \<le> card (S - corr st')" using c S by (rule honest_part)
+    ultimately have L: "f < card ?L" by linarith
+    show ?thesis using R L d by (rule tm_locking)
+  qed
+qed
+
+text \<open>The hypothesis with the sets written out: the adversary holds the shares of the corrupted
+  parties and of every party that has precommitted (r, v).\<close>
+
+corollary tm_exposed_precommits_cannot_lose:
+  assumes "reach st"
+    and "2 * f + 1 \<le> card {j. j < n \<and> (j \<in> corr st \<or> (j, r, Some v) \<in> precommits st)}"
+    and "execution.later (tstep f False) st st'"
+    and "dec (ps st' q) = Some (r', w)"
+  shows "w = v"
+  by (rule tm_exposed_binding_cannot_lose[OF assms(1) _ assms(2) _ assms(3,4)]) auto
 
 end
 
@@ -883,5 +967,24 @@ proof
   then have "True = False" using a six_reach six_facts(2) by blast
   then show False by simp
 qed
+
+text \<open>The round-bound binding in the same execution. In its final state the adversary holds
+  three shares of the binding (round 5, w): its own and those of parties 0 and 1, which
+  precommitted w in round 5. So the hypothesis of \<open>tm_exposed_binding_cannot_lose\<close> is met in a
+  reachable state, and whatever the adversary does from there, every decision is w.\<close>
+
+lemma six_round5:
+  "(0, 5, Some True) \<in> precommits six_final"
+  "(1, 5, Some True) \<in> precommits six_final"
+  by code_simp+
+
+corollary six_w_cannot_lose:
+  assumes "execution.later (tstep 1 False) six_final st'" "dec (ps st' q) = Some (r', w)"
+  shows "w = True"
+proof (rule tm_exposed_binding_cannot_lose[where f = 1 and S = "{0, 1, 3}" and r = 5, OF six_reach _ _ _ assms])
+  show "j \<in> corr six_final \<or> (j, 5, Some True) \<in> precommits six_final \<or> (\<exists>r''. dec (ps six_final j) = Some (r'', True))"
+    if "j \<in> {0, 1, 3}" for j :: nat
+    using that six_round5 by (auto simp add: six_facts(1))
+qed simp_all
 
 end

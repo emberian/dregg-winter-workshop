@@ -15,11 +15,18 @@ text \<open>
     party's share of the bit is an affine function of its share of x;
   \<^item> the secret vector and the error vector are linear maps \<open>Ls\<close>, \<open>Le\<close> of the bit shares, the
     public vector is \<open>A \<rho> s + e\<close>, and the encapsulation key encodes it together with \<open>\<rho>\<close>;
-  \<^item> before the opening a corrupted party gives up its share of every x; nothing else it holds
-    at that point is modelled (see the report for what the checks and the masked square shares
-    add to its state);
+  \<^item> the parties also hold a degree-d sharing of a uniform vector r (the randomness behind the
+    implicit-rejection value: z is r read as an integer, see \<open>Shared_Z\<close>). It is never squared
+    and nothing about it is published;
+  \<^item> before the opening a corrupted party gives up its share of every x and of r; nothing else
+    it holds at that point is modelled here (\<open>Full_State\<close> adds the checks and the masked
+    square shares to its state);
   \<^item> in the opening round every party publishes its share of the public vector; a party keeps
-    its share of the secret vector and nothing else.
+    its share of the secret vector and its share of r, and nothing else.
+
+  The secret part of a key is therefore a vector over \<open>'m + 'w\<close> (the secret vector joined with
+  r), and the public vector is over \<open>'m\<close>: the session keeps r and publishes nothing over the
+  coordinates of r.
 \<close>
 
 section \<open>The bit of a nonzero residue as a public affine function\<close>
@@ -95,6 +102,233 @@ proof (rule ext)
   finally show "bof u (shamir_eval s cs x) b = shamir_eval (bof u s) ?M x b" by (simp add: 1)
 qed
 
+section \<open>A kept sharing that the session never opens\<close>
+
+text \<open>
+  Besides the bit candidates a session holds sharings of uniform field elements that are never
+  squared, never opened and enter no public value except a blinded check: the rows of the
+  randomness r behind the implicit-rejection value. In the code they are further rows of the
+  extracted family (\<open>Party::keygen_output\<close> reads them after the bit candidates), so each is a
+  sharing of degree d whose secret and other coefficients are uniform, as for the bit
+  candidates.
+
+  \<open>kept_sharing_static\<close> is the fact the simulation needs for such rows, for a fixed set C
+  inside a list \<open>js\<close> of d parties: the shares of C, the secret and all shares are distributed
+  as the shares of C in an independent sharing, a fresh secret, and a fresh sharing of that
+  secret moved by \<open>trsh\<close> to the shares C already holds. In particular the shares of at most d
+  parties say nothing about the secret.
+\<close>
+
+lemma uniform_vjoin:
+  "map_spmf vjoin (pair_spmf (spmf_of_set (UNIV :: ('m::finite \<Rightarrow> 'f::finite) set)) (spmf_of_set (UNIV :: ('w::finite \<Rightarrow> 'f) set)))
+   = spmf_of_set UNIV"
+proof -
+  have "pair_spmf (spmf_of_set (UNIV :: ('m \<Rightarrow> 'f) set)) (spmf_of_set (UNIV :: ('w \<Rightarrow> 'f) set)) = spmf_of_set UNIV"
+    by (simp add: pair_spmf_of_set)
+  moreover have "map_spmf vjoin (spmf_of_set (UNIV :: (('m \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f)) set)) = spmf_of_set (range vjoin)"
+    by (rule map_spmf_of_set_inj_on) (rule bij_is_inj[OF bij_vjoin])
+  moreover have "range (vjoin :: ('m \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f) \<Rightarrow> ('m + 'w \<Rightarrow> 'f)) = UNIV"
+    by (rule bij_is_surj[OF bij_vjoin])
+  ultimately show ?thesis by simp
+qed
+
+lemma iid_vjoin:
+  "iid k (spmf_of_set (UNIV :: ('m::finite + 'w::finite \<Rightarrow> 'f::finite) set))
+   = map_spmf (\<lambda>(as, bs). map vjoin (zip as bs)) (pair_spmf (iid k (spmf_of_set UNIV)) (iid k (spmf_of_set UNIV)))"
+proof -
+  let ?A = "spmf_of_set (UNIV :: ('m \<Rightarrow> 'f) set)" and ?B = "spmf_of_set (UNIV :: ('w \<Rightarrow> 'f) set)"
+  have "iid k (spmf_of_set (UNIV :: ('m + 'w \<Rightarrow> 'f) set)) = iid k (map_spmf vjoin (pair_spmf ?A ?B))"
+    by (simp only: uniform_vjoin)
+  also have "\<dots> = map_spmf (map vjoin) (iid k (pair_spmf ?A ?B))" by (simp only: iid_map)
+  also have "\<dots> = map_spmf (map vjoin) (map_spmf (\<lambda>(as, bs). zip as bs) (pair_spmf (iid k ?A) (iid k ?B)))"
+    by (simp only: iid_unzip)
+  also have "\<dots> = map_spmf (\<lambda>(as, bs). map vjoin (zip as bs)) (pair_spmf (iid k ?A) (iid k ?B))"
+    by (simp add: spmf.map_comp o_def split_def)
+  finally show ?thesis .
+qed
+
+text \<open>Choosing each position from one of two independent lists gives an independent list.\<close>
+
+lemma mix_uniform:
+  assumes "lossless_spmf q"
+  shows "map_spmf (\<lambda>(ws, zs). map (\<lambda>i. if P i then ws ! i else zs ! i) [0..<k]) (pair_spmf (iid k q) (iid k q)) = iid k q"
+proof -
+  define g where "g i t = (if P i then fst t else snd t)" for i and t :: "'a \<times> 'a"
+  have fg: "map_spmf (g i) (pair_spmf q q) = map_spmf (\<lambda>x. x) q" for i
+  proof (cases "P i")
+    case True
+    then have "g i = fst" by (simp add: g_def fun_eq_iff)
+    then show ?thesis using assms by (simp add: lossless_weight_spmfD)
+  next
+    case False
+    then have "g i = snd" by (simp add: g_def fun_eq_iff)
+    then show ?thesis using assms by (simp add: lossless_weight_spmfD)
+  qed
+  have "map_spmf (\<lambda>(ws, zs). map (\<lambda>i. if P i then ws ! i else zs ! i) [0..<k]) (pair_spmf (iid k q) (iid k q))
+      = map_spmf (\<lambda>ys. map (\<lambda>i. if P i then map fst ys ! i else map snd ys ! i) [0..<k]) (iid k (pair_spmf q q))"
+    by (simp only: iid_pair[symmetric]) (simp add: spmf.map_comp o_def split_def cong del: if_weak_cong)
+  also have "\<dots> = map_spmf (\<lambda>ys. map (\<lambda>i. g i (ys ! i)) [0..<k]) (iid k (pair_spmf q q))"
+  proof (rule map_spmf_cong[OF refl])
+    fix ys assume "ys \<in> set_spmf (iid k (pair_spmf q q))"
+    then have "length ys = k" by (rule set_iid_length)
+    then show "map (\<lambda>i. if P i then map fst ys ! i else map snd ys ! i) [0..<k] = map (\<lambda>i. g i (ys ! i)) [0..<k]"
+      by (simp add: g_def)
+  qed
+  also have "\<dots> = map_spmf (\<lambda>xs. map (\<lambda>i. xs ! i) [0..<k]) (iid k q)"
+    by (rule iid_map_pos[where f=g and g="\<lambda>i x. x"]) (rule fg)
+  also have "\<dots> = map_spmf (\<lambda>xs. xs) (iid k q)"
+  proof (rule map_spmf_cong[OF refl])
+    fix xs assume "xs \<in> set_spmf (iid k q)"
+    then have "length xs = k" by (rule set_iid_length)
+    then show "map (\<lambda>i. xs ! i) [0..<k] = xs" using map_nth[of xs] by simp
+  qed
+  finally show ?thesis by simp
+qed
+
+text \<open>A sharing as its secret and coefficients; the share of party k; what a set C holds.\<close>
+
+definition ksh :: "'f::field list \<Rightarrow> ('w \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f) list \<Rightarrow> nat \<Rightarrow> ('w \<Rightarrow> 'f)" where
+  "ksh xs q k = shamir_eval (fst q) (snd q) (xs ! k)"
+
+definition kview :: "'f::field list \<Rightarrow> nat set \<Rightarrow> ('w \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f) list \<Rightarrow> nat \<Rightarrow> ('w \<Rightarrow> 'f) option" where
+  "kview xs C q = (\<lambda>j. if j \<in> C then Some (ksh xs q j) else None)"
+
+lemma kept_sharing_static:
+  fixes xs :: "'f::{field,finite} list" and js :: "nat list" and C :: "nat set"
+  assumes ev: "evpts (map ((!) xs) js)" and dj: "distinct js" and C: "C \<subseteq> set js"
+  shows "map_spmf (\<lambda>q. (kview xs C q, fst q, map (ksh xs q) [0..<n]))
+           (pair_spmf (spmf_of_set (UNIV :: ('w::finite \<Rightarrow> 'f) set)) (iid (length js) (spmf_of_set UNIV)))
+       = map_spmf (\<lambda>qq. (kview xs C (fst qq), fst (snd qq),
+             map (\<lambda>k. trsh xs js C (ksh xs (fst qq)) (ksh xs (snd qq)) k (ksh xs (snd qq) k)) [0..<n]))
+           (pair_spmf (pair_spmf (spmf_of_set UNIV) (iid (length js) (spmf_of_set UNIV)))
+                      (pair_spmf (spmf_of_set UNIV) (iid (length js) (spmf_of_set UNIV))))"
+proof -
+  interpret evpts "map ((!) xs) js" by (rule ev)
+  let ?ps = "map ((!) xs) js"
+  let ?d = "length js"
+  let ?U = "spmf_of_set (UNIV :: ('w \<Rightarrow> 'f) set)"
+  let ?I = "iid ?d ?U"
+  have lU: "lossless_spmf ?U" by simp
+  define F where "F s ws = (\<lambda>j. if j \<in> C then Some (ws ! posn js j) else None, s,
+      map (\<lambda>k. shamir_eval s (cat ?ps s ws) (xs ! k)) [0..<n])" for s :: "'w \<Rightarrow> 'f" and ws
+  define mix where "mix ws zs = map (\<lambda>i. if js ! i \<in> C then ws ! i else zs ! i) [0..<?d]" for ws zs :: "('w \<Rightarrow> 'f) list"
+  have catI: "map_spmf (cat ?ps s) ?I = ?I" for s :: "'w \<Rightarrow> 'f"
+    using cat_uniform[of s] by simp
+  have at: "shamir_eval s (cat ?ps s ws) (xs ! (js ! i)) = ws ! i"
+    if "length ws = ?d" "i < ?d" for s :: "'w \<Rightarrow> 'f" and ws i
+  proof -
+    have "evs ?ps s (cat ?ps s ws) = ws" by (rule evs_cat) (simp add: that(1))
+    moreover have "evs ?ps s (cat ?ps s ws) ! i = shamir_eval s (cat ?ps s ws) (xs ! (js ! i))"
+      using that(2) by (simp add: evs_def)
+    ultimately show ?thesis by simp
+  qed
+  have pos: "\<exists>i. i < ?d \<and> js ! i = j \<and> posn js j = i" if "j \<in> C" for j
+  proof -
+    have "j \<in> set js" using that C by auto
+    then obtain i where i: "i < ?d" "js ! i = j" by (auto simp add: in_set_conv_nth)
+    have "posn js j = i" using posn_nth[OF dj i(1)] i(2) by simp
+    then show ?thesis using i by auto
+  qed
+  have atC: "shamir_eval s (cat ?ps s ws) (xs ! j) = ws ! posn js j"
+    if lw: "length ws = ?d" and jC: "j \<in> C" for s :: "'w \<Rightarrow> 'f" and ws j
+  proof -
+    obtain i where i: "i < ?d" "js ! i = j" "posn js j = i" using pos[OF jC] by auto
+    show ?thesis using at[OF lw i(1), of s] i(2,3) by simp
+  qed
+
+  text \<open>The session's own sharing, by its values on the d parties.\<close>
+  have real: "map_spmf (\<lambda>q. (kview xs C q, fst q, map (ksh xs q) [0..<n])) (pair_spmf ?U ?I)
+      = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>ws. return_spmf (F s ws)))"
+  proof -
+    have "map_spmf (\<lambda>q. (kview xs C q, fst q, map (ksh xs q) [0..<n])) (pair_spmf ?U ?I)
+        = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>cs. return_spmf (kview xs C (s, cs), s, map (ksh xs (s, cs)) [0..<n])))"
+      by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc)
+    also have "\<dots> = ?U \<bind> (\<lambda>s. map_spmf (cat ?ps s) ?I \<bind> (\<lambda>cs. return_spmf (kview xs C (s, cs), s, map (ksh xs (s, cs)) [0..<n])))"
+      by (simp only: catI)
+    also have "\<dots> = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>ws. return_spmf (kview xs C (s, cat ?ps s ws), s, map (ksh xs (s, cat ?ps s ws)) [0..<n])))"
+      by (simp add: bind_map_spmf o_def)
+    also have "\<dots> = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>ws. return_spmf (F s ws)))"
+    proof (intro bind_spmf_cong refl)
+      fix s ws assume "ws \<in> set_spmf ?I"
+      then have l: "length ws = ?d" by (rule set_iid_length)
+      have v: "kview xs C (s, cat ?ps s ws) = (\<lambda>j. if j \<in> C then Some (ws ! posn js j) else None)"
+        by (rule ext) (simp add: kview_def ksh_def atC[OF l])
+      show "return_spmf (kview xs C (s, cat ?ps s ws), s, map (ksh xs (s, cat ?ps s ws)) [0..<n]) = return_spmf (F s ws)"
+        by (simp add: F_def v ksh_def)
+    qed
+    finally show ?thesis .
+  qed
+
+  text \<open>The independent sharing whose shares C sees, and the fresh sharing moved onto them.\<close>
+  have ideal: "map_spmf (\<lambda>qq. (kview xs C (fst qq), fst (snd qq),
+             map (\<lambda>k. trsh xs js C (ksh xs (fst qq)) (ksh xs (snd qq)) k (ksh xs (snd qq) k)) [0..<n]))
+           (pair_spmf (pair_spmf ?U ?I) (pair_spmf ?U ?I))
+      = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>ws. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs)))))"
+  proof -
+    have "map_spmf (\<lambda>qq. (kview xs C (fst qq), fst (snd qq),
+             map (\<lambda>k. trsh xs js C (ksh xs (fst qq)) (ksh xs (snd qq)) k (ksh xs (snd qq) k)) [0..<n]))
+           (pair_spmf (pair_spmf ?U ?I) (pair_spmf ?U ?I))
+        = bind_spmf ?U (\<lambda>s' :: 'w \<Rightarrow> 'f. ?I \<bind> (\<lambda>cs'. ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>cs.
+            return_spmf (kview xs C (s', cs'), s,
+              map (\<lambda>k. trsh xs js C (ksh xs (s', cs')) (ksh xs (s, cs)) k (ksh xs (s, cs) k)) [0..<n])))))"
+      by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc)
+    also have "\<dots> = bind_spmf ?U (\<lambda>s' :: 'w \<Rightarrow> 'f. map_spmf (cat ?ps s') ?I \<bind> (\<lambda>cs'. ?U \<bind> (\<lambda>s. map_spmf (cat ?ps s) ?I \<bind> (\<lambda>cs.
+            return_spmf (kview xs C (s', cs'), s,
+              map (\<lambda>k. trsh xs js C (ksh xs (s', cs')) (ksh xs (s, cs)) k (ksh xs (s, cs) k)) [0..<n])))))"
+      by (simp only: catI)
+    also have "\<dots> = bind_spmf ?U (\<lambda>s' :: 'w \<Rightarrow> 'f. ?I \<bind> (\<lambda>ws. ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>zs.
+            return_spmf (kview xs C (s', cat ?ps s' ws), s,
+              map (\<lambda>k. trsh xs js C (ksh xs (s', cat ?ps s' ws)) (ksh xs (s, cat ?ps s zs)) k (ksh xs (s, cat ?ps s zs) k)) [0..<n])))))"
+      by (simp add: bind_map_spmf o_def)
+    also have "\<dots> = bind_spmf ?U (\<lambda>s' :: 'w \<Rightarrow> 'f. ?I \<bind> (\<lambda>ws. ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs))))))"
+    proof (intro bind_spmf_cong refl)
+      fix s' ws s zs assume "ws \<in> set_spmf ?I" "zs \<in> set_spmf ?I"
+      then have lw: "length ws = ?d" and lz: "length zs = ?d" by (auto dest: set_iid_length)
+      define w where "w = ksh xs (s', cat ?ps s' ws)"
+      have lc: "length (cat ?ps s zs) = length js" using length_cat[of zs s] by (simp add: lz)
+      have wj: "w (js ! i) = ws ! i" if "i < ?d" for i by (simp add: w_def ksh_def at[OF lw that])
+      have m: "map (\<lambda>j. if j \<in> C then w j else shamir_eval s (cat ?ps s zs) (xs ! j)) js = mix ws zs"
+        unfolding mix_def by (rule nth_equalityI) (simp_all add: wj at[OF lz])
+      have th: "trsh xs js C w (ksh xs (s, cat ?ps s zs)) k (ksh xs (s, cat ?ps s zs) k)
+              = shamir_eval s (cat ?ps s (mix ws zs)) (xs ! k)" for k
+        using trsh_through[OF ev lc, of C w s k] by (simp add: ksh_def[abs_def] m)
+      have v: "kview xs C (s', cat ?ps s' ws) = (\<lambda>j. if j \<in> C then Some (mix ws zs ! posn js j) else None)"
+      proof (rule ext)
+        fix j
+        show "kview xs C (s', cat ?ps s' ws) j = (if j \<in> C then Some (mix ws zs ! posn js j) else None)"
+        proof (cases "j \<in> C")
+          case True
+          obtain i where i: "i < ?d" "js ! i = j" "posn js j = i" using pos[OF True] by auto
+          have "mix ws zs ! i = ws ! i" using i True by (simp add: mix_def)
+          then show ?thesis using True i wj[OF i(1)] by (simp add: kview_def w_def)
+        next
+          case False then show ?thesis by (simp add: kview_def)
+        qed
+      qed
+      show "return_spmf (kview xs C (s', cat ?ps s' ws), s,
+              map (\<lambda>k. trsh xs js C (ksh xs (s', cat ?ps s' ws)) (ksh xs (s, cat ?ps s zs)) k (ksh xs (s, cat ?ps s zs) k)) [0..<n])
+          = return_spmf (F s (mix ws zs))"
+        by (simp add: F_def v th[unfolded w_def])
+    qed
+    also have "\<dots> = ?I \<bind> (\<lambda>ws. ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs)))))"
+      by (simp add: bind_spmf_const lU lossless_weight_spmfD)
+    also have "\<dots> = ?U \<bind> (\<lambda>s. ?I \<bind> (\<lambda>ws. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs)))))"
+      by (rule bind_commute_spmf)
+    finally show ?thesis .
+  qed
+  have mixU: "map_spmf (\<lambda>(ws, zs). mix ws zs) (pair_spmf ?I ?I) = ?I"
+    using mix_uniform[OF lU, of "\<lambda>i. js ! i \<in> C" ?d] by (simp add: mix_def)
+  have "?I \<bind> (\<lambda>ws. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs)))) = ?I \<bind> (\<lambda>ws. return_spmf (F s ws))" for s
+  proof -
+    have "?I \<bind> (\<lambda>ws. ?I \<bind> (\<lambda>zs. return_spmf (F s (mix ws zs))))
+        = map_spmf (F s) (map_spmf (\<lambda>(ws, zs). mix ws zs) (pair_spmf ?I ?I))"
+      by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc)
+    also have "\<dots> = map_spmf (F s) ?I" by (simp only: mixU)
+    finally show ?thesis by (simp add: map_spmf_conv_bind_spmf)
+  qed
+  then show ?thesis unfolding real ideal by simp
+qed
+
 section \<open>The session\<close>
 
 locale core_session =
@@ -106,7 +340,7 @@ locale core_session =
     and Ls Le :: "('b::finite \<Rightarrow> gf3329) \<Rightarrow> ('m \<Rightarrow> gf3329)"
     and bl :: "'b list"
     and encaps :: "'ek \<Rightarrow> ('c \<times> 'k) spmf"
-    and decaps :: "'ek \<Rightarrow> ('m \<Rightarrow> gf3329) \<Rightarrow> 'c \<Rightarrow> 'k option"
+    and decaps :: "'ek \<Rightarrow> ('m + 'w::finite \<Rightarrow> gf3329) \<Rightarrow> 'c \<Rightarrow> 'k option"
     and kem_key_gen :: "'k spmf"
     and n d :: nat
     and slot_list :: "'slot list"
@@ -144,6 +378,12 @@ text \<open>The key of a seed and a list of bits: the secret vector, and the enc
 definition key_of :: "'rho \<Rightarrow> bool list \<Rightarrow> 'ek \<times> ('m \<Rightarrow> gf3329)" where
   "key_of \<rho> bs = (enc \<rho> (LT \<rho> (bvec bs)), Ls (bvec bs))"
 
+text \<open>The key with the randomness r in its secret part. For the ideal key generation r is an
+  independent uniform draw; it is passed with the seed, and unlike the seed it is not public.\<close>
+
+definition key_ofz :: "'rho \<times> ('w \<Rightarrow> gf3329) \<Rightarrow> bool list \<Rightarrow> 'ek \<times> ('m + 'w \<Rightarrow> gf3329)" where
+  "key_ofz \<rho>r bs = (fst (key_of (fst \<rho>r) bs), vjoin (snd (key_of (fst \<rho>r) bs), snd \<rho>r))"
+
 lemma lin_LT: "vlinear (LT \<rho>)"
 proof -
   have "LT \<rho> = (\<lambda>v. \<lambda>m. A \<rho> (Ls v) m + Le v m)" by (rule ext) (simp add: LT_def)
@@ -162,9 +402,9 @@ qed
 
 end
 
-sublocale core_session \<subseteq> mpc_release rho_gen key_of "length bl" encaps decaps kem_key_gen n d slot_list
+sublocale core_session \<subseteq> mpc_release "pair_spmf rho_gen (spmf_of_set UNIV)" key_ofz "length bl" encaps decaps kem_key_gen n d slot_list
   by unfold_locales
-     (simp_all add: cs_distinct_slots cs_slots_nonempty cs_d_less_n cs_n_le cs_lossless_rho)
+     (simp_all add: cs_distinct_slots cs_slots_nonempty cs_d_less_n cs_n_le cs_lossless_rho pair_spmf_alt_def)
 
 context core_session
 begin
@@ -172,6 +412,7 @@ begin
 abbreviation pts :: "gf3329 list" where "pts \<equiv> gf_points n"
 
 type_synonym ('b', 'm') crand = "gf3329 list \<times> ('b' \<Rightarrow> gf3329) list"
+type_synonym ('b', 'w') zrand = "(gf3329 list \<times> ('b' \<Rightarrow> gf3329) list) \<times> (('w' \<Rightarrow> gf3329) \<times> ('w' \<Rightarrow> gf3329) list)"
 type_synonym 'b' cvw = "gf3329 list \<times> (nat \<Rightarrow> ('b' \<Rightarrow> gf3329) option)"
 
 text \<open>The randomness of a session up to its checks: the secrets x (one per bit) and the other
@@ -217,6 +458,12 @@ text \<open>The simulator's side: fresh coefficients for a sharing of the public
 
 definition caux :: "('m \<Rightarrow> gf3329) list spmf" where
   "caux = iid d (spmf_of_set UNIV)"
+
+text \<open>The ideal key generation of the bit part alone, with the shares of the secret vector.\<close>
+
+definition kas0 :: "('ek \<times> ('m \<Rightarrow> gf3329) \<times> ('m \<Rightarrow> gf3329) list) spmf" where
+  "kas0 = do { \<rho> \<leftarrow> rho_gen; bs \<leftarrow> iid (length bl) coin_spmf; sh \<leftarrow> shamir_share pts d (Ls (bvec bs));
+               return_spmf (enc \<rho> (LT \<rho> (bvec bs)), Ls (bvec bs), sh) }"
 
 definition ctr :: "nat set \<Rightarrow> (nat \<Rightarrow> 'm \<Rightarrow> gf3329) \<Rightarrow> (nat \<Rightarrow> 'm \<Rightarrow> gf3329) \<Rightarrow> nat \<Rightarrow> ('m \<Rightarrow> gf3329) \<Rightarrow> ('m \<Rightarrow> gf3329)" where
   "ctr C w g k v = trsh pts (padl n d C) C w g k v"
@@ -556,14 +803,14 @@ proof -
   finally show ?thesis .
 qed
 
-subsection \<open>The fact the simulation needs, for a fixed corrupted set\<close>
+subsection \<open>The fact the simulation needs, for a fixed corrupted set: the bit candidates\<close>
 
 lemma core_static:
   assumes C: "C \<subseteq> {..<n}" "card C \<le> d"
   shows "map_spmf (\<lambda>(\<pi>, r). (\<pi>, cview C r, copn \<pi> r, ckp \<pi> r, map (cssh \<pi> r) [0..<n])) (pair_spmf rho_gen smu)
        = map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cview C r, csopn C r ek x, (ek, dk),
               map (\<lambda>j. ctr C (cssh (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
-           (pair_spmf smu (pair_spmf key_and_shares caux))"
+           (pair_spmf smu (pair_spmf kas0 caux))"
 proof -
   let ?ps = "map ((!) pts) (padl n d C)"
   let ?U = "iid (length bl) (spmf_of_set gf_units)"
@@ -598,15 +845,15 @@ proof -
   qed
 
   text \<open>The functionality's sample and the simulator's coefficients, by their values on d parties.\<close>
-  have ka: "pair_spmf key_and_shares caux = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>zs. ?W \<bind> (\<lambda>ts.
+  have ka: "pair_spmf kas0 caux = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>zs. ?W \<bind> (\<lambda>ts.
       return_spmf ((enc \<rho> (LT \<rho> (bvec bs)), Ls (bvec bs),
                     map (shamir_eval (Ls (bvec bs)) (cat ?ps (Ls (bvec bs)) zs)) pts),
                    cat ?ps (LT \<rho> (bvec bs)) ts)))))"
   proof -
-    have "pair_spmf key_and_shares caux = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>\<sigma>. ?W \<bind> (\<lambda>\<tau> :: ('m \<Rightarrow> gf3329) list.
+    have "pair_spmf kas0 caux = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>\<sigma>. ?W \<bind> (\<lambda>\<tau> :: ('m \<Rightarrow> gf3329) list.
         return_spmf ((enc \<rho> (LT \<rho> (bvec bs)), Ls (bvec bs), map (shamir_eval (Ls (bvec bs)) \<sigma>) pts), \<tau>)))))"
-      unfolding pair_spmf_alt_def key_and_shares_def
-      by (simp add: bits_keygen_def key_of_def caux_def shamir_share_def map_spmf_conv_bind_spmf bind_spmf_assoc)
+      unfolding pair_spmf_alt_def kas0_def
+      by (simp add: caux_def shamir_share_def map_spmf_conv_bind_spmf bind_spmf_assoc)
     also have "\<dots> = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs.
         map_spmf (cat ?ps (Ls (bvec bs))) ?W \<bind> (\<lambda>\<sigma>. map_spmf (cat ?ps (LT \<rho> (bvec bs))) ?W \<bind> (\<lambda>\<tau> :: ('m \<Rightarrow> gf3329) list.
         return_spmf ((enc \<rho> (LT \<rho> (bvec bs)), Ls (bvec bs), map (shamir_eval (Ls (bvec bs)) \<sigma>) pts), \<tau>)))))"
@@ -646,13 +893,13 @@ proof -
   text \<open>The simulation.\<close>
   have ideal: "map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cview C r, csopn C r ek x, (ek, dk),
               map (\<lambda>j. ctr C (cssh (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
-           (pair_spmf smu (pair_spmf key_and_shares caux))
+           (pair_spmf smu (pair_spmf kas0 caux))
       = ?U \<bind> (\<lambda>xs. ?V \<bind> (\<lambda>ws. rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>zs. ?W \<bind> (\<lambda>ts.
           return_spmf (Om C \<rho> (sqs xs) bs (SI C ws zs ts))))))))"
   proof -
     have "map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cview C r, csopn C r ek x, (ek, dk),
               map (\<lambda>j. ctr C (cssh (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
-           (pair_spmf smu (pair_spmf key_and_shares caux))
+           (pair_spmf smu (pair_spmf kas0 caux))
         = ?U \<bind> (\<lambda>xs. ?V \<bind> (\<lambda>ws. rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?W \<bind> (\<lambda>zs. ?W \<bind> (\<lambda>ts.
             return_spmf (rho_of (enc \<rho> (LT \<rho> (bvec bs))),
               cview C (xs, cat ?ps (x0 xs) (map (unb (uof (sqs xs))) ws)),
@@ -719,23 +966,223 @@ proof -
   show ?thesis unfolding real ideal rT iT ..
 qed
 
+subsection \<open>The rows of the shared randomness r\<close>
+
+text \<open>
+  The session as the code runs it holds, besides the bit candidates, a sharing of degree d of a
+  uniform vector r over the index type \<open>'w\<close> (34 field elements per key in the code). Nothing
+  about it is published. Before the opening a corrupted party gives up its share of r with its
+  shares of x; after the opening a party keeps its share of the secret vector and its share of
+  r, as one vector over \<open>'m + 'w\<close>. The key's secret is the pair of the secret vector and r.
+
+  \<open>rmu\<close> is that sharing (secret and coefficients); a name with a final z is the session with
+  the rows of r, built from the definitions above for the bit candidates.
+\<close>
+
+definition rmu :: "(('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list) spmf" where
+  "rmu = pair_spmf (spmf_of_set UNIV) (iid d (spmf_of_set UNIV))"
+
+definition smuz :: "((gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)) spmf" where
+  "smuz = pair_spmf smu rmu"
+
+definition cviewz :: "nat set \<Rightarrow> (gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)
+    \<Rightarrow> (gf3329 list \<times> (nat \<Rightarrow> ('b \<Rightarrow> gf3329) option)) \<times> (nat \<Rightarrow> ('w \<Rightarrow> gf3329) option)" where
+  "cviewz C rq = (cview C (fst rq), kview pts C (snd rq))"
+
+definition cresz :: "nat set \<Rightarrow> (gf3329 list \<times> (nat \<Rightarrow> ('b \<Rightarrow> gf3329) option)) \<times> (nat \<Rightarrow> ('w \<Rightarrow> gf3329) option)
+    \<Rightarrow> (gf3329 list \<times> (nat \<Rightarrow> ('b \<Rightarrow> gf3329) option)) \<times> (nat \<Rightarrow> ('w \<Rightarrow> gf3329) option)" where
+  "cresz C v = (cres C (fst v), \<lambda>j. if j \<in> C then snd v j else None)"
+
+definition csshz :: "'rho \<Rightarrow> (gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)
+    \<Rightarrow> nat \<Rightarrow> ('m + 'w \<Rightarrow> gf3329)" where
+  "csshz \<pi> rq k = vjoin (cssh \<pi> (fst rq) k, ksh pts (snd rq) k)"
+
+definition ckpz :: "'rho \<Rightarrow> (gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)
+    \<Rightarrow> 'ek \<times> ('m + 'w \<Rightarrow> gf3329)" where
+  "ckpz \<pi> rq = (fst (ckp \<pi> (fst rq)), vjoin (snd (ckp \<pi> (fst rq)), fst (snd rq)))"
+
+definition copnz :: "'rho \<Rightarrow> (gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)
+    \<Rightarrow> ('m \<Rightarrow> gf3329) list" where
+  "copnz \<pi> rq = copn \<pi> (fst rq)"
+
+definition csopnz :: "nat set \<Rightarrow> (gf3329 list \<times> ('b \<Rightarrow> gf3329) list) \<times> (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list)
+    \<Rightarrow> 'ek \<Rightarrow> ('m \<Rightarrow> gf3329) list \<Rightarrow> ('m \<Rightarrow> gf3329) list" where
+  "csopnz C rq ek x = csopn C (fst rq) ek x"
+
+text \<open>The translation of a kept share: \<open>ctr\<close> on the part of the secret vector, the same
+  translation \<open>trsh\<close> on the part of r.\<close>
+
+definition ctrz :: "nat set \<Rightarrow> (nat \<Rightarrow> 'm + 'w \<Rightarrow> gf3329) \<Rightarrow> (nat \<Rightarrow> 'm + 'w \<Rightarrow> gf3329) \<Rightarrow> nat
+    \<Rightarrow> ('m + 'w \<Rightarrow> gf3329) \<Rightarrow> ('m + 'w \<Rightarrow> gf3329)" where
+  "ctrz C w g k v = vjoin (ctr C (\<lambda>j. fst (vsplit (w j))) (\<lambda>j. fst (vsplit (g j))) k (fst (vsplit v)),
+     trsh pts (padl n d C) C (\<lambda>j. snd (vsplit (w j))) (\<lambda>j. snd (vsplit (g j))) k (snd (vsplit v)))"
+
+lemma lossless_rmu: "lossless_spmf (rmu :: (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list) spmf)"
+  by (simp add: rmu_def lossless_iid pair_spmf_alt_def)
+
+text \<open>The functionality's key and shares: those of the bit part, and an independent sharing of
+  an independent uniform r, joined.\<close>
+
+lemma kas_split:
+  "key_and_shares = kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q.
+     return_spmf (fst k0, vjoin (fst (snd k0), fst q), map (\<lambda>k. vjoin (snd (snd k0) ! k, ksh pts q k)) [0..<n])))"
+proof -
+  let ?Uw = "spmf_of_set (UNIV :: ('w \<Rightarrow> gf3329) set)"
+  let ?B = "iid (length bl) coin_spmf"
+  let ?Wm = "iid d (spmf_of_set (UNIV :: ('m \<Rightarrow> gf3329) set))"
+  let ?Ww = "iid d ?Uw"
+  have lpts: "length pts = n" by (rule gf_points(3)[OF mpc_n_le])
+  define R where "R \<rho> bs \<sigma> r cr = (enc \<rho> (LT \<rho> (bvec bs)), vjoin (Ls (bvec bs), r),
+      map (\<lambda>k. vjoin (map (shamir_eval (Ls (bvec bs)) \<sigma>) pts ! k, ksh pts (r, cr) k)) [0..<n])"
+    for \<rho> bs and \<sigma> :: "('m \<Rightarrow> gf3329) list" and r :: "'w \<Rightarrow> gf3329" and cr
+  have "key_and_shares = rho_gen \<bind> (\<lambda>\<rho>. ?Uw \<bind> (\<lambda>r. ?B \<bind> (\<lambda>bs. ?Wm \<bind> (\<lambda>\<sigma>. ?Ww \<bind> (\<lambda>cr.
+      return_spmf (enc \<rho> (LT \<rho> (bvec bs)), vjoin (Ls (bvec bs), r),
+        map (shamir_eval (vjoin (Ls (bvec bs), r)) (map vjoin (zip \<sigma> cr))) pts))))))"
+    by (subst key_and_shares_def, subst bits_keygen_def)
+       (simp add: key_ofz_def key_of_def shamir_share_def iid_vjoin pair_spmf_alt_def map_spmf_conv_bind_spmf
+        bind_spmf_assoc split_def)
+  also have "\<dots> = rho_gen \<bind> (\<lambda>\<rho>. ?Uw \<bind> (\<lambda>r. ?B \<bind> (\<lambda>bs. ?Wm \<bind> (\<lambda>\<sigma>. ?Ww \<bind> (\<lambda>cr. return_spmf (R \<rho> bs \<sigma> r cr))))))"
+  proof (intro bind_spmf_cong refl)
+    fix \<rho> r bs \<sigma> cr assume "\<sigma> \<in> set_spmf ?Wm" "cr \<in> set_spmf ?Ww"
+    then have l: "length \<sigma> = length cr" by (auto dest: set_iid_length)
+    have "map (shamir_eval (vjoin (Ls (bvec bs), r)) (map vjoin (zip \<sigma> cr))) pts
+        = map (\<lambda>k. vjoin (map (shamir_eval (Ls (bvec bs)) \<sigma>) pts ! k, ksh pts (r, cr) k)) [0..<n]"
+      by (rule nth_equalityI) (simp_all add: lpts shamir_eval_vjoin[OF l] ksh_def)
+    then show "return_spmf (enc \<rho> (LT \<rho> (bvec bs)), vjoin (Ls (bvec bs), r),
+        map (shamir_eval (vjoin (Ls (bvec bs), r)) (map vjoin (zip \<sigma> cr))) pts) = return_spmf (R \<rho> bs \<sigma> r cr)"
+      by (simp add: R_def)
+  qed
+  also have "\<dots> = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?Uw \<bind> (\<lambda>r. ?Wm \<bind> (\<lambda>\<sigma>. ?Ww \<bind> (\<lambda>cr. return_spmf (R \<rho> bs \<sigma> r cr))))))"
+    by (rule bind_spmf_cong[OF refl]) (rule bind_commute_spmf)
+  also have "\<dots> = rho_gen \<bind> (\<lambda>\<rho>. ?B \<bind> (\<lambda>bs. ?Wm \<bind> (\<lambda>\<sigma>. ?Uw \<bind> (\<lambda>r. ?Ww \<bind> (\<lambda>cr. return_spmf (R \<rho> bs \<sigma> r cr))))))"
+    by (rule bind_spmf_cong[OF refl], rule bind_spmf_cong[OF refl]) (rule bind_commute_spmf)
+  also have "\<dots> = kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q.
+     return_spmf (fst k0, vjoin (fst (snd k0), fst q), map (\<lambda>k. vjoin (snd (snd k0) ! k, ksh pts q k)) [0..<n])))"
+    by (simp add: kas0_def rmu_def R_def shamir_share_def pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc)
+  finally show ?thesis .
+qed
+
+text \<open>
+  The fact the simulation needs, with the rows of r: \<open>core_static\<close> for the bit candidates and
+  \<open>kept_sharing_static\<close> for r, which are independent of each other on both sides.
+\<close>
+
+lemma core_static_z:
+  assumes C: "C \<subseteq> {..<n}" "card C \<le> d"
+  shows "map_spmf (\<lambda>(\<pi>, r). (\<pi>, cviewz C r, copnz \<pi> r, ckpz \<pi> r, map (csshz \<pi> r) [0..<n])) (pair_spmf rho_gen smuz)
+       = map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cviewz C r, csopnz C r ek x, (ek, dk),
+              map (\<lambda>j. ctrz C (csshz (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
+           (pair_spmf smuz (pair_spmf key_and_shares caux))"
+proof -
+  let ?js = "padl n d C"
+  note e = padl[OF C mpc_d_less_n]
+  have ev: "evpts (map ((!) pts) ?js)"
+    by (rule padl_points[OF gf_points(1)[OF mpc_n_le] gf_points(2)[OF mpc_n_le] gf_points(3)[OF mpc_n_le] C mpc_d_less_n])
+  define X1 where "X1 = map_spmf (\<lambda>(\<pi>, r). (\<pi>, cview C r, copn \<pi> r, ckp \<pi> r, map (cssh \<pi> r) [0..<n])) (pair_spmf rho_gen smu)"
+  define X2 where "X2 = map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cview C r, csopn C r ek x, (ek, dk),
+              map (\<lambda>j. ctr C (cssh (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
+           (pair_spmf smu (pair_spmf kas0 caux))"
+  define R1 where "R1 = map_spmf (\<lambda>q. (kview pts C q, fst q, map (ksh pts q) [0..<n])) (rmu :: (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list) spmf)"
+  define R2 where "R2 = map_spmf (\<lambda>qq. (kview pts C (fst qq), fst (snd qq),
+             map (\<lambda>k. trsh pts ?js C (ksh pts (fst qq)) (ksh pts (snd qq)) k (ksh pts (snd qq) k)) [0..<n]))
+           (pair_spmf (rmu :: (('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list) spmf) rmu)"
+  define J where "J x y = (fst x, (fst (snd x), fst y), fst (snd (snd x)),
+      (fst (fst (snd (snd (snd x)))), vjoin (snd (fst (snd (snd (snd x)))), fst (snd y))),
+      map (\<lambda>j. vjoin (snd (snd (snd (snd x))) ! j, snd (snd y) ! j)) [0..<n])"
+    for x :: "'rho \<times> (gf3329 list \<times> (nat \<Rightarrow> ('b \<Rightarrow> gf3329) option)) \<times> ('m \<Rightarrow> gf3329) list \<times> ('ek \<times> ('m \<Rightarrow> gf3329)) \<times> ('m \<Rightarrow> gf3329) list"
+    and y :: "(nat \<Rightarrow> ('w \<Rightarrow> gf3329) option) \<times> ('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list"
+  have X: "X1 = X2" unfolding X1_def X2_def by (rule core_static[OF C])
+  have R: "R1 = R2" unfolding R1_def R2_def rmu_def
+    using kept_sharing_static[OF ev e(1) e(4), where 'w='w and n=n] by (simp add: e(3))
+  have nm: "map (\<lambda>j. vjoin (map f [0..<n] ! j, map g [0..<n] ! j)) [0..<n] = map (\<lambda>j. vjoin (f j, g j)) [0..<n]"
+    for f :: "nat \<Rightarrow> 'm \<Rightarrow> gf3329" and g :: "nat \<Rightarrow> 'w \<Rightarrow> gf3329"
+    by (rule map_cong[OF refl]) simp
+
+  have real: "map_spmf (\<lambda>(\<pi>, r). (\<pi>, cviewz C r, copnz \<pi> r, ckpz \<pi> r, map (csshz \<pi> r) [0..<n])) (pair_spmf rho_gen smuz)
+      = X1 \<bind> (\<lambda>x. R1 \<bind> (\<lambda>y. return_spmf (J x y)))"
+    unfolding X1_def R1_def smuz_def
+    by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc split_def J_def nm
+        cviewz_def copnz_def ckpz_def csshz_def[abs_def])
+
+  have ideal: "map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cviewz C r, csopnz C r ek x, (ek, dk),
+              map (\<lambda>j. ctrz C (csshz (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
+           (pair_spmf smuz (pair_spmf key_and_shares caux))
+      = X2 \<bind> (\<lambda>x. R2 \<bind> (\<lambda>y. return_spmf (J x y)))"
+  proof -
+    define T where "T r q k0 q2 x = (rho_of (fst k0), (cview C r, kview pts C q), csopn C r (fst k0) x,
+        (fst k0, vjoin (fst (snd k0), fst q2)),
+        map (\<lambda>j. vjoin (ctr C (cssh (rho_of (fst k0)) r) (\<lambda>i. snd (snd k0) ! i) j (snd (snd k0) ! j),
+                        trsh pts ?js C (ksh pts q) (ksh pts q2) j (ksh pts q2 j))) [0..<n])"
+      for r q and k0 :: "'ek \<times> ('m \<Rightarrow> gf3329) \<times> ('m \<Rightarrow> gf3329) list" and q2 :: "('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list" and x
+    have "map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cviewz C r, csopnz C r ek x, (ek, dk),
+              map (\<lambda>j. ctrz C (csshz (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
+           (pair_spmf smuz (pair_spmf key_and_shares caux))
+        = smu \<bind> (\<lambda>r. rmu \<bind> (\<lambda>q. kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q2. caux \<bind> (\<lambda>x.
+            return_spmf (rho_of (fst k0), cviewz C (r, q), csopnz C (r, q) (fst k0) x,
+              (fst k0, vjoin (fst (snd k0), fst q2)),
+              map (\<lambda>j. ctrz C (csshz (rho_of (fst k0)) (r, q))
+                         (\<lambda>i. map (\<lambda>k. vjoin (snd (snd k0) ! k, ksh pts q2 k)) [0..<n] ! i) j
+                         (map (\<lambda>k. vjoin (snd (snd k0) ! k, ksh pts q2 k)) [0..<n] ! j)) [0..<n]))))))"
+      unfolding smuz_def kas_split
+      by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc split_def)
+    also have "\<dots> = smu \<bind> (\<lambda>r. rmu \<bind> (\<lambda>q. kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q2. caux \<bind> (\<lambda>x. return_spmf (T r q k0 q2 x))))))"
+    proof (intro bind_spmf_cong refl)
+      fix r and q :: "('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list"
+        and k0 :: "'ek \<times> ('m \<Rightarrow> gf3329) \<times> ('m \<Rightarrow> gf3329) list"
+        and q2 :: "('w \<Rightarrow> gf3329) \<times> ('w \<Rightarrow> gf3329) list" and x
+      let ?SH = "map (\<lambda>k. vjoin (snd (snd k0) ! k, ksh pts q2 k)) [0..<n]"
+      let ?\<rho> = "rho_of (fst k0)"
+      have g1: "ctr C w (\<lambda>i. fst (vsplit (?SH ! i))) = ctr C w (\<lambda>i. snd (snd k0) ! i)" for w
+        unfolding ctr_def by (rule trsh_local) (use C(1) in auto)
+      have g2: "trsh pts ?js C w (\<lambda>i. snd (vsplit (?SH ! i))) = trsh pts ?js C w (ksh pts q2)" for w
+        by (rule trsh_local) (use C(1) in auto)
+      have "map (\<lambda>j. ctrz C (csshz ?\<rho> (r, q)) (\<lambda>i. ?SH ! i) j (?SH ! j)) [0..<n]
+          = map (\<lambda>j. vjoin (ctr C (cssh ?\<rho> r) (\<lambda>i. snd (snd k0) ! i) j (snd (snd k0) ! j),
+                            trsh pts ?js C (ksh pts q) (ksh pts q2) j (ksh pts q2 j))) [0..<n]"
+        by (rule map_cong[OF refl]) (simp add: ctrz_def csshz_def g1 g2)
+      then show "return_spmf (?\<rho>, cviewz C (r, q), csopnz C (r, q) (fst k0) x, (fst k0, vjoin (fst (snd k0), fst q2)),
+              map (\<lambda>j. ctrz C (csshz ?\<rho> (r, q)) (\<lambda>i. ?SH ! i) j (?SH ! j)) [0..<n])
+          = return_spmf (T r q k0 q2 x)"
+        by (simp add: T_def cviewz_def csopnz_def)
+    qed
+    also have "\<dots> = smu \<bind> (\<lambda>r. kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q. rmu \<bind> (\<lambda>q2. caux \<bind> (\<lambda>x. return_spmf (T r q k0 q2 x))))))"
+      by (rule bind_spmf_cong[OF refl]) (rule bind_commute_spmf)
+    also have "\<dots> = smu \<bind> (\<lambda>r. kas0 \<bind> (\<lambda>k0. rmu \<bind> (\<lambda>q. caux \<bind> (\<lambda>x. rmu \<bind> (\<lambda>q2. return_spmf (T r q k0 q2 x))))))"
+      by (rule bind_spmf_cong[OF refl], rule bind_spmf_cong[OF refl], rule bind_spmf_cong[OF refl]) (rule bind_commute_spmf)
+    also have "\<dots> = smu \<bind> (\<lambda>r. kas0 \<bind> (\<lambda>k0. caux \<bind> (\<lambda>x. rmu \<bind> (\<lambda>q. rmu \<bind> (\<lambda>q2. return_spmf (T r q k0 q2 x))))))"
+      by (rule bind_spmf_cong[OF refl], rule bind_spmf_cong[OF refl]) (rule bind_commute_spmf)
+    also have "\<dots> = X2 \<bind> (\<lambda>x. R2 \<bind> (\<lambda>y. return_spmf (J x y)))"
+      unfolding X2_def R2_def
+      by (simp add: pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc split_def J_def T_def nm)
+    finally show ?thesis .
+  qed
+  show ?thesis unfolding real ideal X R ..
+qed
+
 end
 
 text \<open>The session is an instance of the interface, so the theorems of \<open>Adaptive_Sim\<close> hold for it.\<close>
 
 sublocale core_session \<subseteq> adaptive_keygen bits_keygen encaps decaps kem_key_gen n d "shamir_share (gf_points n) d" slot_list
-    rho_gen rho_of smu cview cres ckp cssh copn caux csopn ctr
+    rho_gen rho_of smuz cviewz cresz ckpz csshz copnz caux csopnz ctrz
 proof
-  show "cview C r = cres C (cview C' r)" if "C \<subseteq> C'" for C C' r
-    using that by (auto simp add: cview_def cres_def fun_eq_iff)
-  show "ctr C w g = ctr C w g'" if "\<And>j. j \<in> C \<Longrightarrow> g j = g' j" for C g g' w
-    using trsh_local[of C g g' pts "padl n d C" w] that by (simp add: ctr_def fun_eq_iff)
-  show "map_spmf (\<lambda>(\<pi>, r). (\<pi>, cview C r, copn \<pi> r, ckp \<pi> r, map (cssh \<pi> r) [0..<n])) (pair_spmf rho_gen smu)
-      = map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cview C r, csopn C r ek x, (ek, dk),
-            map (\<lambda>j. ctr C (cssh (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
-          (pair_spmf smu (pair_spmf key_and_shares caux))"
+  show "cviewz C r = cresz C (cviewz C' r)" if "C \<subseteq> C'" for C C' and r :: "('b, 'w) zrand"
+    using that by (auto simp add: cviewz_def cresz_def kview_def cview_def cres_def fun_eq_iff)
+  show "ctrz C w g = ctrz C w g'" if "\<And>j. j \<in> C \<Longrightarrow> g j = g' j" for C g g' and w :: "nat \<Rightarrow> 'm + 'w \<Rightarrow> gf3329"
+  proof -
+    have a: "ctr C u (\<lambda>j. fst (vsplit (g j))) = ctr C u (\<lambda>j. fst (vsplit (g' j)))" for u
+      unfolding ctr_def by (rule trsh_local) (simp add: that)
+    have b: "trsh pts (padl n d C) C u (\<lambda>j. snd (vsplit (g j))) = trsh pts (padl n d C) C u (\<lambda>j. snd (vsplit (g' j)))"
+      for u :: "nat \<Rightarrow> 'w \<Rightarrow> gf3329"
+      by (rule trsh_local) (simp add: that)
+    show ?thesis by (simp add: ctrz_def fun_eq_iff a b)
+  qed
+  show "map_spmf (\<lambda>(\<pi>, r). (\<pi>, cviewz C r, copnz \<pi> r, ckpz \<pi> r, map (csshz \<pi> r) [0..<n])) (pair_spmf rho_gen smuz)
+      = map_spmf (\<lambda>(r, (ek, dk, sh), x). (rho_of ek, cviewz C r, csopnz C r ek x, (ek, dk),
+            map (\<lambda>j. ctrz C (csshz (rho_of ek) r) (\<lambda>i. sh ! i) j (sh ! j)) [0..<n]))
+          (pair_spmf smuz (pair_spmf key_and_shares caux))"
     if "C \<subseteq> {..<n}" "card C \<le> d" for C
-    using that by (rule core_static)
+    using that by (rule core_static_z)
 qed
 
 context core_session
@@ -775,13 +1222,14 @@ section \<open>An instance\<close>
 
 text \<open>
   Four parties, degree 1, three slots, two bits per key: the secret is the first bit, the error
-  the second, the public value their sum, the seed trivial. The KEM is the toy one of
+  the second, the public value their sum, the seed trivial; one field element of shared
+  randomness r, which the toy decapsulation does not read. The KEM is the toy one of
   \<open>GF3329\<close> (insecure, so no advantage is forced to 0).
 \<close>
 
 global_interpretation toy_core: core_session "return_spmf ()" "\<lambda>(\<rho> :: unit) (t :: unit \<Rightarrow> gf3329). t" "\<lambda>_. ()" "\<lambda>t. t"
   "\<lambda>_ s. s" "\<lambda>v _. v False" "\<lambda>v _. v True" "[False, True]"
-  "\<lambda>ek. toy_encaps (ek ())" "\<lambda>ek. toy_decaps (ek ())" "spmf_of_set UNIV" 4 1 "[0, 1, 2 :: nat]"
+  "\<lambda>ek. toy_encaps (ek ())" "\<lambda>ek (v :: unit + unit \<Rightarrow> gf3329). toy_decaps (ek ()) (fst (vsplit v))" "spmf_of_set UNIV" 4 1 "[0, 1, 2 :: nat]"
 proof
   show "vlinear (\<lambda>(v :: bool \<Rightarrow> gf3329) (_ :: unit). v False)" "vlinear (\<lambda>(v :: bool \<Rightarrow> gf3329) (_ :: unit). v True)"
     "vlinear (\<lambda>s :: unit \<Rightarrow> gf3329. s)"

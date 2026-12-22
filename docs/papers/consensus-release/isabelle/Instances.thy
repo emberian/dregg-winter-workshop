@@ -1,5 +1,5 @@
 theory Instances
-  imports Scheme Secrecy_GGM Linear_Release Framing_GGM Modes "Threshold_MLKEM_Release.GF3329"
+  imports Scheme Secrecy_GGM Linear_Release Route_M Framing_GGM Modes "Threshold_MLKEM_Release.GF3329"
 begin
 
 text \<open>
@@ -75,6 +75,15 @@ interpretation ex_linear: linear_release "\<lambda>i. abs_gf (int i + 1)" 3 2
 interpretation ex_batch: linear_batch 3 "\<lambda>(_ :: unit \<times> unit list). ()"
   "\<lambda>(_ :: unit) (_ :: unit) (_ :: nat) (s :: nat). s" "\<lambda>_ _ _ w. w"
   by unfold_locales simp
+
+text \<open>Route M as a game: three members over GF(3329), threshold two, member 2 corrupted, one
+  honest order.\<close>
+
+interpretation ex_route_m: route_m "\<lambda>i. abs_gf (int i + 1)" 3 2
+  "return_spmf ()" "\<lambda>_. ((), ())" "return_spmf ()" "\<lambda>_ _. ((), ())" "\<lambda>_ _. ()" "return_spmf ()"
+  "\<lambda>_ :: (unit \<times> (unit \<Rightarrow> gf3329)) \<times> unit list. ()" "\<lambda>(_ :: unit) (_ :: unit \<times> nat) (_ :: unit). (0 :: gf3329)"
+  "{2}" 1
+  by unfold_locales (simp_all add: gf_pt_nz)
 
 interpretation ex_framing: framing
   "return_spmf ()" "\<lambda>_. ((), ())" "return_spmf ()" "\<lambda>_ _. ((), ())" "\<lambda>_ _. ()" "return_spmf ()"

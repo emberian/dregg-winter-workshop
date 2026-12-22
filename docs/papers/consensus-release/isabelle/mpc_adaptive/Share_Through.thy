@@ -334,4 +334,182 @@ next
   show ?case unfolding iid_map_pos_step ih Suc.prems[of 0, OF zero_less_Suc] ..
 qed
 
+section \<open>Sharings with several slot points\<close>
+
+text \<open>
+  A packed sharing is a polynomial of degree less than k given by all its k coefficients;
+  \<open>pev cs x\<close> is its value at x, coordinate by coordinate. Some of the points at which it is
+  read are slot points (they carry the shared values), the others are the points of parties.
+  \<open>shamir_eval s cs\<close> is the case with one slot, at 0.
+
+  The facts below are about any k distinct points, so they cover every shape of the packed
+  session: a fresh sharing (l slots and tau parties, degree tau + l - 1), a stored block
+  (l_s slots and f parties, degree f + l_s - 1), a row as a king reads it (all k points are
+  parties of its basis).
+\<close>
+
+definition pev :: "('m \<Rightarrow> 'f::field) list \<Rightarrow> 'f \<Rightarrow> ('m \<Rightarrow> 'f)" where
+  "pev cs x = (\<lambda>m. poly (Poly (map (\<lambda>c. c m) cs)) x)"
+
+lemma pev_shamir: "pev (s # cs) x = shamir_eval s cs x"
+  by (simp add: pev_def shamir_eval_def)
+
+text \<open>A polynomial of degree less than k is fixed by its values at k distinct points.\<close>
+
+lemma pev_inj:
+  fixes qs :: "'f::field list"
+  assumes qs: "distinct qs" "length qs = k"
+  shows "inj_on (\<lambda>cs. map (pev cs) qs) {cs :: ('m \<Rightarrow> 'f) list. length cs = k}"
+proof (rule inj_onI)
+  fix cs cs' :: "('m \<Rightarrow> 'f) list"
+  assume cs: "cs \<in> {cs. length cs = k}" and cs': "cs' \<in> {cs. length cs = k}"
+    and eq: "map (pev cs) qs = map (pev cs') qs"
+  have coord: "cs ! l = cs' ! l" if "l < k" for l
+  proof
+    fix m
+    define q where "q = Poly (map (\<lambda>c. c m) cs) - Poly (map (\<lambda>c. c m) cs')"
+    have roots: "set qs \<subseteq> {x. poly q x = 0}"
+    proof
+      fix x assume "x \<in> set qs"
+      then obtain i where "i < length qs" "qs ! i = x" by (auto simp add: in_set_conv_nth)
+      then have "pev cs x = pev cs' x" using eq by (metis nth_map)
+      then have "pev cs x m = pev cs' x m" by simp
+      then show "x \<in> {x. poly q x = 0}" by (simp add: q_def pev_def)
+    qed
+    have "q = 0"
+    proof (rule ccontr)
+      assume "q \<noteq> 0"
+      then have "card {x. poly q x = 0} \<le> degree q" by (rule poly_roots_degree)
+      moreover have "degree q \<le> k - 1"
+      proof -
+        have "degree (Poly (map (\<lambda>c. c m) cs)) \<le> k - 1" "degree (Poly (map (\<lambda>c. c m) cs')) \<le> k - 1"
+          using degree_Poly_less[of "map (\<lambda>c. c m) cs"] degree_Poly_less[of "map (\<lambda>c. c m) cs'"] cs cs' by auto
+        then show ?thesis unfolding q_def using degree_diff_le by blast
+      qed
+      moreover have "card (set qs) = k" using qs by (simp add: distinct_card)
+      moreover have "card (set qs) \<le> card {x. poly q x = 0}"
+        using roots poly_roots_finite[OF \<open>q \<noteq> 0\<close>] by (rule card_mono[rotated])
+      moreover have "0 < k" using that by simp
+      ultimately show False by simp
+    qed
+    then have "Poly (map (\<lambda>c. c m) cs) = Poly (map (\<lambda>c. c m) cs')" by (simp add: q_def)
+    then have "coeff (Poly (map (\<lambda>c. c m) cs)) l = coeff (Poly (map (\<lambda>c. c m) cs')) l" by simp
+    then show "(cs ! l) m = (cs' ! l) m" using that cs cs' by (simp add: nth_default_def)
+  qed
+  show "cs = cs'" using cs cs' coord by (auto intro: nth_equalityI)
+qed
+
+text \<open>So uniform coefficients are uniform values at any k distinct points.\<close>
+
+lemma pev_uniform:
+  fixes qs :: "'f::{field,finite} list"
+  assumes qs: "distinct qs" "length qs = k"
+  shows "map_spmf (\<lambda>cs. map (pev cs) qs) (iid k (spmf_of_set UNIV))
+       = iid k (spmf_of_set (UNIV :: ('m::finite \<Rightarrow> 'f) set))"
+proof -
+  let ?f = "\<lambda>cs :: ('m \<Rightarrow> 'f) list. map (pev cs) qs"
+  let ?A = "{cs :: ('m \<Rightarrow> 'f) list. length cs = k}"
+  have fin: "finite ?A" using finite_lists_length_eq[of "UNIV :: ('m \<Rightarrow> 'f) set" k] by simp
+  have inj: "inj_on ?f ?A" using pev_inj[OF qs] .
+  have sub: "?f ` ?A \<subseteq> ?A" using qs by auto
+  have "card (?f ` ?A) = card ?A" using inj by (rule card_image)
+  then have img: "?f ` ?A = ?A" using sub fin by (simp add: card_subset_eq)
+  show ?thesis unfolding iid_uniform_lists using inj by (simp add: img)
+qed
+
+lemma iid_append: "iid (a + b) q = iid a q \<bind> (\<lambda>xs. iid b q \<bind> (\<lambda>ys. return_spmf (xs @ ys)))"
+  by (induction a) (simp_all add: bind_spmf_assoc)
+
+text \<open>
+  Slots and shares. Let \<open>bs\<close> be the slot points and \<open>as\<close> the points of some parties, all
+  distinct, and let the sharing have \<open>length bs + length as\<close> uniform coefficients. Then the
+  slot values and the shares of those parties are independent and each uniform: these parties
+  learn nothing about the slots. And the sharing is fixed by its slot values together with
+  those shares (\<open>packed_fixed\<close>).
+
+  For a stored block of the packed session: \<open>bs\<close> the l_s slot points, \<open>as\<close> the points of
+  any f parties, degree f + l_s - 1.
+\<close>
+
+lemma packed_slots_shares_uniform:
+  fixes bs as :: "'f::{field,finite} list"
+  assumes d: "distinct (bs @ as)"
+  shows "map_spmf (\<lambda>cs. (map (pev cs) bs, map (pev cs) as)) (iid (length bs + length as) (spmf_of_set UNIV))
+       = pair_spmf (iid (length bs) (spmf_of_set UNIV))
+           (iid (length as) (spmf_of_set (UNIV :: ('m::finite \<Rightarrow> 'f) set)))"
+proof -
+  let ?U = "spmf_of_set (UNIV :: ('m \<Rightarrow> 'f) set)"
+  let ?k = "length bs + length as"
+  have u: "map_spmf (\<lambda>cs. map (pev cs) (bs @ as)) (iid ?k ?U) = iid ?k ?U"
+    by (rule pev_uniform[OF d]) simp
+  have "map_spmf (\<lambda>cs. (map (pev cs) bs, map (pev cs) as)) (iid ?k ?U)
+      = map_spmf (\<lambda>vs. (take (length bs) vs, drop (length bs) vs))
+          (map_spmf (\<lambda>cs. map (pev cs) (bs @ as)) (iid ?k ?U))"
+    by (simp add: spmf.map_comp o_def)
+  also have "\<dots> = map_spmf (\<lambda>vs. (take (length bs) vs, drop (length bs) vs)) (iid ?k ?U)"
+    by (simp only: u)
+  also have "\<dots> = bind_spmf (iid (length bs) ?U) (\<lambda>xs. bind_spmf (iid (length as) ?U) (\<lambda>ys.
+        return_spmf (take (length bs) (xs @ ys), drop (length bs) (xs @ ys))))"
+    unfolding iid_append by (simp add: map_spmf_conv_bind_spmf bind_spmf_assoc)
+  also have "\<dots> = bind_spmf (iid (length bs) ?U) (\<lambda>xs. bind_spmf (iid (length as) ?U) (\<lambda>ys. return_spmf (xs, ys)))"
+    by (rule bind_spmf_cong[OF refl]) (simp add: set_iid_length)
+  also have "\<dots> = pair_spmf (iid (length bs) ?U) (iid (length as) ?U)"
+    by (simp add: pair_spmf_alt_def)
+  finally show ?thesis .
+qed
+
+lemma packed_fixed:
+  fixes bs as :: "'f::field list" and cs cs' :: "('m \<Rightarrow> 'f) list"
+  assumes "distinct (bs @ as)"
+    and "length cs = length bs + length as" "length cs' = length bs + length as"
+    and "map (pev cs) bs = map (pev cs') bs" "map (pev cs) as = map (pev cs') as"
+  shows "cs = cs'"
+  by (rule inj_onD[OF pev_inj[OF assms(1) refl]]) (use assms in simp_all)
+
+text \<open>
+  Re-randomisation. The packed session adds \<open>Z * r\<close> to every row of the public vector
+  before anything of it is opened: Z is the polynomial that vanishes at the slot points and r
+  is a fresh uniform polynomial. At the slot points nothing changes. At the points \<open>as\<close> of
+  any \<open>length as\<close> parties, where Z is not zero, the values of the masked row are uniform and
+  independent of the row \<open>t0\<close>, if r has that many coefficients. With \<open>packed_fixed\<close>: the
+  opened polynomial is the uniform one among those of its degree with the given slot values.
+  (With z = 1 this is the row a king reads: the values of a row masked by a uniform
+  polynomial of the same length at the points of the king's basis.)
+\<close>
+
+lemma rerand_uniform:
+  fixes as :: "'f::{field,finite} list" and z :: "'f \<Rightarrow> 'f" and t0 :: "'f \<Rightarrow> ('m::finite \<Rightarrow> 'f)"
+  assumes d: "distinct as" and z: "\<And>a. a \<in> set as \<Longrightarrow> z a \<noteq> 0"
+  shows "map_spmf (\<lambda>rs. map (\<lambda>a. \<lambda>m. t0 a m + z a * pev rs a m) as) (iid (length as) (spmf_of_set UNIV))
+       = iid (length as) (spmf_of_set (UNIV :: ('m \<Rightarrow> 'f) set))"
+proof -
+  let ?U = "spmf_of_set (UNIV :: ('m \<Rightarrow> 'f) set)"
+  let ?k = "length as"
+  have tr: "map_spmf (\<lambda>v. \<lambda>m. t0 (as ! i) m + z (as ! i) * v m) ?U = map_spmf (\<lambda>v. v) ?U" if "i < ?k" for i
+  proof -
+    have nz: "z (as ! i) \<noteq> 0" using z that by simp
+    have "inj (\<lambda>v :: 'm \<Rightarrow> 'f. \<lambda>m. t0 (as ! i) m + z (as ! i) * v m)"
+      by (rule injI) (use nz in \<open>simp add: fun_eq_iff\<close>)
+    then have "map_spmf (\<lambda>v. \<lambda>m. t0 (as ! i) m + z (as ! i) * v m) ?U = ?U" by (rule uniform_translate)
+    then show ?thesis by simp
+  qed
+  have u: "map_spmf (\<lambda>rs. map (pev rs) as) (iid ?k ?U) = iid ?k ?U"
+    by (rule pev_uniform[OF d refl])
+  have "map_spmf (\<lambda>rs. map (\<lambda>a. \<lambda>m. t0 a m + z a * pev rs a m) as) (iid ?k ?U)
+      = map_spmf (\<lambda>vs. map (\<lambda>i. \<lambda>m. t0 (as ! i) m + z (as ! i) * (vs ! i) m) [0..<?k])
+          (map_spmf (\<lambda>rs. map (pev rs) as) (iid ?k ?U))"
+    unfolding spmf.map_comp o_def by (rule map_spmf_cong[OF refl]) (rule nth_equalityI, simp_all)
+  also have "\<dots> = map_spmf (\<lambda>vs. map (\<lambda>i. \<lambda>m. t0 (as ! i) m + z (as ! i) * (vs ! i) m) [0..<?k]) (iid ?k ?U)"
+    by (simp only: u)
+  also have "\<dots> = map_spmf (\<lambda>vs. map (\<lambda>i. vs ! i) [0..<?k]) (iid ?k ?U)"
+    by (rule iid_map_pos[where f="\<lambda>i v. \<lambda>m. t0 (as ! i) m + z (as ! i) * v m" and g="\<lambda>i v. v"]) (rule tr)
+  also have "\<dots> = map_spmf (\<lambda>vs. vs) (iid ?k ?U)"
+  proof (rule map_spmf_cong[OF refl])
+    fix vs assume "vs \<in> set_spmf (iid ?k ?U)"
+    then have "length vs = ?k" by (rule set_iid_length)
+    then show "map (\<lambda>i. vs ! i) [0..<?k] = vs" using map_nth[of vs] by simp
+  qed
+  finally show ?thesis by simp
+qed
+
 end

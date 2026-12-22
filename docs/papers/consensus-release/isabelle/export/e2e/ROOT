@@ -1,0 +1,14 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Release_E2E, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_E2E = Release_E2E +
+  options [timeout = 600]
+  sessions
+    Conformance_Threshold
+    Polynomial_Interpolation
+  theories
+    Conf_Decode
+    Conf_Release
+  export_files (in "../generated") [1] "*:code/**"

@@ -96,7 +96,7 @@ proof -
   have "measure (measure_spmf (spmf_of_set (UNIV :: ('k \<Rightarrow> 'm \<Rightarrow> 'f) set))) ((\<lambda>\<rho>. (\<lambda>a. dot (\<rho> a) \<delta>)) -` {\<lambda>a. \<mu> a - \<mu>' a})
       = spmf (map_spmf (\<lambda>\<rho> :: 'k \<Rightarrow> 'm \<Rightarrow> 'f. (\<lambda>a. dot (\<rho> a) \<delta>)) (spmf_of_set UNIV)) (\<lambda>a. \<mu> a - \<mu>' a)"
     by (simp add: spmf_conv_measure_spmf measure_map_spmf)
-  also have "\<dots> = spmf (spmf_of_set UNIV) (\<lambda>a. \<mu> a - \<mu>' a)" by (simp only: linear_form_uniform[OF nz])
+  also have "\<dots> = spmf (spmf_of_set UNIV) (\<lambda>a. \<mu> a - \<mu>' a)" by (simp only: linear_form_uniform[of \<delta> m0, OF nz])
   also have "\<dots> = 1 / real CARD('k \<Rightarrow> 'f)" by (simp add: spmf_of_set)
   finally show ?thesis by (simp only: ev)
 qed
@@ -117,7 +117,7 @@ datatype ('o, 'sh, 'd) release =
 
 datatype ('o, 'sh, 'mk, 'd) pre =
     PLeaf "nat \<times> 'o option" nat 'sh 'mk
-  | PRelease "('o, 'sh, 'd) release"
+  | PRel "('o, 'sh, 'd) release"
   | PBlock "('o, 'd) block"
 
 definition realises :: "('o, 'd) block \<Rightarrow> nat \<times> 'o option \<Rightarrow> bool" where
@@ -127,7 +127,7 @@ text \<open>The digests a preimage contains.\<close>
 
 primrec refs :: "('o, 'sh, 'mk, 'd) pre \<Rightarrow> 'd set" where
   "refs (PLeaf sl j \<sigma> \<mu>) = {}"
-| "refs (PRelease r) = {r_block r, r_cert r}"
+| "refs (PRel r) = {r_block r, r_cert r}"
 | "refs (PBlock B) = insert (b_parent B) (set (b_carried B))"
 
 section \<open>Verification of a released share\<close>
@@ -178,8 +178,8 @@ theorem wrong_share_detected:
     (is "measure ?M ?E \<le> _")
 proof (cases "\<sigma>c = \<sigma>")
   case True
-  have "?E = {}" using True by (auto simp add: share_ok_def collides_def)
-  then show ?thesis by simp
+  have e: "?E = {}" using True by (auto simp add: share_ok_def collides_def)
+  show ?thesis unfolding e by simp
 next
   case False
   have sub: "?E \<subseteq> {\<rho>. fpr \<rho> \<sigma>c \<mu>c = fpr \<rho> \<sigma> \<mu>}"
@@ -234,7 +234,7 @@ definition decides :: "'ct \<Rightarrow> ('o, 'd) block \<Rightarrow> bool" wher
   "decides c B \<longleftrightarrow> cert_ok c \<and> cert_height c = b_height B \<and> cert_block c = H (PBlock B)"
 
 definition signed_release :: "('o, 'm \<Rightarrow> 'f, 'd) release \<Rightarrow> 'sg \<Rightarrow> bool" where
-  "signed_release r sg \<longleftrightarrow> sig_ok (r_seat r) (H (PRelease r)) sg"
+  "signed_release r sg \<longleftrightarrow> sig_ok (r_seat r) (H (PRel r)) sg"
 
 definition release_valid :: "('o, 'm \<Rightarrow> 'f, 'd) release \<Rightarrow> bool" where
   "release_valid r \<longleftrightarrow> share_ok (commit (r_seat r) (r_slot r)) (rho (r_slot r))
@@ -249,7 +249,7 @@ primrec names :: "('o, 'm \<Rightarrow> 'f, 'd, 'sg, 'ct) evidence \<Rightarrow>
          \<and> (r_block r \<noteq> cert_block c \<or> \<not> (snd (r_slot r) = None \<or> snd (r_slot r) = Some (b_outcome B)))
       then Some (r_seat r) else None)"
 | "names (EarlyRelease r sg B c) =
-     (if signed_release r sg \<and> decides c B \<and> b_height B \<le> fst (r_slot r) \<and> H (PRelease r) \<in> set (b_carried B)
+     (if signed_release r sg \<and> decides c B \<and> b_height B \<le> fst (r_slot r) \<and> H (PRel r) \<in> set (b_carried B)
       then Some (r_seat r) else None)"
 
 text \<open>Two distinct preimages in X with one hash; and a cycle of hash references inside X.\<close>
@@ -309,7 +309,7 @@ locale honest_validator =
     and cert_of :: "('o, 'd) block \<Rightarrow> 'ct"
     and sh :: "nat \<times> 'o option \<Rightarrow> ('m \<Rightarrow> 'f)"
     and mk :: "nat \<times> 'o option \<Rightarrow> ('k \<Rightarrow> 'f)"
-  assumes rel_rule: "PRelease r \<in> msgs \<Longrightarrow>
+  assumes rel_rule: "PRel r \<in> msgs \<Longrightarrow>
       r_seat r = j \<and> r_share r = sh (r_slot r) \<and> (\<exists>B\<in>decs. r_block r = H (PBlock B) \<and> realises B (r_slot r))"
     and gen_commit: "commit j sl = H (PLeaf sl j (sh sl) (mk sl))"
     and gen_psi: "psi sl j = fpr (rho sl) (sh sl) (mk sl)"
@@ -319,42 +319,42 @@ locale honest_validator =
 begin
 
 definition forgery :: "('o, 'm \<Rightarrow> 'f, 'd) release \<Rightarrow> 'sg \<Rightarrow> bool" where
-  "forgery r sg \<longleftrightarrow> sig_ok j (H (PRelease r)) sg \<and> H (PRelease r) \<notin> H ` msgs"
+  "forgery r sg \<longleftrightarrow> sig_ok j (H (PRel r)) sg \<and> H (PRel r) \<notin> H ` msgs"
 
 definition fork :: "'ct \<Rightarrow> bool" where
   "fork c \<longleftrightarrow> (\<exists>B\<in>decs. cert_ok c \<and> cert_ok (cert_of B) \<and> cert_height c = cert_height (cert_of B)
      \<and> cert_block c \<noteq> cert_block (cert_of B))"
 
 definition known :: "('o, 'm \<Rightarrow> 'f, 'd) release \<Rightarrow> ('o, 'd) block \<Rightarrow> ('o, 'm \<Rightarrow> 'f, 'k \<Rightarrow> 'f, 'd) pre set" where
-  "known r B = insert (PRelease r) (insert (PBlock B) (msgs \<union> PBlock ` decs))"
+  "known r B = insert (PRel r) (insert (PBlock B) (msgs \<union> PBlock ` decs))"
 
 lemma signed_cases:
   assumes "signed_release r sg" "r_seat r = j"
-  shows "forgery r sg \<or> collision_in (insert (PRelease r) msgs) \<or> PRelease r \<in> msgs"
-proof (cases "H (PRelease r) \<in> H ` msgs")
+  shows "forgery r sg \<or> collision_in (insert (PRel r) msgs) \<or> PRel r \<in> msgs"
+proof (cases "H (PRel r) \<in> H ` msgs")
   case False
   then show ?thesis using assms by (simp add: forgery_def signed_release_def)
 next
   case True
-  then obtain x where x: "x \<in> msgs" "H x = H (PRelease r)" by auto
+  then obtain x where x: "x \<in> msgs" "H x = H (PRel r)" by auto
   show ?thesis
-  proof (cases "x = PRelease r")
+  proof (cases "x = PRel r")
     case True then show ?thesis using x by simp
   next
     case False
-    then have "collides x (PRelease r)" using x by (simp add: collides_def)
-    then have "collision_in (insert (PRelease r) msgs)" using x(1) unfolding collision_in_def by blast
+    then have "collides x (PRel r)" using x by (simp add: collides_def)
+    then have "collision_in (insert (PRel r) msgs)" using x(1) unfolding collision_in_def by blast
     then show ?thesis by simp
   qed
 qed
 
 theorem bad_release_never_names_honest:
   assumes "names (BadRelease r sg) = Some j"
-  shows "forgery r sg \<or> collision_in (insert (PRelease r) msgs)"
+  shows "forgery r sg \<or> collision_in (insert (PRel r) msgs)"
 proof -
   from assms have s: "signed_release r sg" and nv: "\<not> release_valid r" and seat: "r_seat r = j"
     by (auto split: if_split_asm)
-  have "release_valid r" if "PRelease r \<in> msgs"
+  have "release_valid r" if "PRel r \<in> msgs"
   proof -
     from rel_rule[OF that] have "r_share r = sh (r_slot r)" by simp
     then show ?thesis unfolding release_valid_def seat gen_commit gen_psi by (simp add: share_ok_complete)
@@ -370,7 +370,7 @@ proof -
     and bad: "r_block r \<noteq> cert_block c \<or> \<not> (snd (r_slot r) = None \<or> snd (r_slot r) = Some (b_outcome B))"
     and seat: "r_seat r = j"
     by (auto split: if_split_asm)
-  have "collision_in (known r B) \<or> fork c" if m: "PRelease r \<in> msgs"
+  have "collision_in (known r B) \<or> fork c" if m: "PRel r \<in> msgs"
   proof -
     from rel_rule[OF m] obtain Bj where Bj: "Bj \<in> decs" "r_block r = H (PBlock Bj)" "realises Bj (r_slot r)"
       by blast
@@ -389,8 +389,8 @@ proof -
       then show ?thesis ..
     qed
   qed
-  moreover have "collision_in (insert (PRelease r) msgs) \<Longrightarrow> collision_in (known r B)"
-    by (rule collision_in_mono) (auto simp add: known_def)
+  moreover have "collision_in (known r B)" if "collision_in (insert (PRel r) msgs)"
+    using that by (rule collision_in_mono) (auto simp add: known_def)
   ultimately show ?thesis using signed_cases[OF s seat] by blast
 qed
 
@@ -418,9 +418,9 @@ theorem early_release_never_names_honest:
   shows "forgery r sg \<or> collision_in (known r B) \<or> fork c \<or> cycle_in (known r B)"
 proof -
   from assms have s: "signed_release r sg" and dc: "decides c B" and le: "b_height B \<le> fst (r_slot r)"
-    and car: "H (PRelease r) \<in> set (b_carried B)" and seat: "r_seat r = j"
+    and car: "H (PRel r) \<in> set (b_carried B)" and seat: "r_seat r = j"
     by (auto split: if_split_asm)
-  have "collision_in (known r B) \<or> fork c \<or> cycle_in (known r B)" if m: "PRelease r \<in> msgs"
+  have "collision_in (known r B) \<or> fork c \<or> cycle_in (known r B)" if m: "PRel r \<in> msgs"
   proof -
     from rel_rule[OF m] obtain Bj where Bj: "Bj \<in> decs" "r_block r = H (PBlock Bj)" "realises Bj (r_slot r)"
       by blast
@@ -445,18 +445,18 @@ proof -
         then show ?thesis by simp
       next
         case True
-        have 1: "(PBlock B, PRelease r) \<in> ref_rel (known r B)" using car by (auto simp add: ref_rel_def known_def)
-        have 2: "(PRelease r, PBlock Bj) \<in> ref_rel (known r B)" using Bj(1,2) by (auto simp add: ref_rel_def known_def)
+        have 1: "(PBlock B, PRel r) \<in> ref_rel (known r B)" using car by (auto simp add: ref_rel_def known_def)
+        have 2: "(PRel r, PBlock Bj) \<in> ref_rel (known r B)" using Bj(1,2) by (auto simp add: ref_rel_def known_def)
         have "(PBlock Bj, PBlock B) \<in> (ref_rel (known r B))\<^sup>*" using A(3) True by simp
-        then have "(PBlock Bj, PRelease r) \<in> (ref_rel (known r B))\<^sup>+" using 1 by (rule rtrancl_into_trancl1)
+        then have "(PBlock Bj, PRel r) \<in> (ref_rel (known r B))\<^sup>+" using 1 by (rule rtrancl_into_trancl1)
         then have "(PBlock Bj, PBlock Bj) \<in> (ref_rel (known r B))\<^sup>+" using 2 by (rule trancl_into_trancl)
         then have "cycle_in (known r B)" unfolding cycle_in_def by blast
         then show ?thesis by simp
       qed
     qed
   qed
-  moreover have "collision_in (insert (PRelease r) msgs) \<Longrightarrow> collision_in (known r B)"
-    by (rule collision_in_mono) (auto simp add: known_def)
+  moreover have "collision_in (known r B)" if "collision_in (insert (PRel r) msgs)"
+    using that by (rule collision_in_mono) (auto simp add: known_def)
   ultimately show ?thesis using signed_cases[OF s seat] by blast
 qed
 
@@ -470,7 +470,7 @@ text \<open>A validator that has decided one block at height 0 and released its 
 
 interpretation example: honest_validator "\<lambda>_. 0 :: nat" "\<lambda>_ _ (_ :: unit). True" "\<lambda>_ :: unit. True" "\<lambda>_. 0" "\<lambda>_. 0"
   "\<lambda>_ _. 0" "\<lambda>_ _ _. 0 :: gf3329" "\<lambda>_ _ _. 0" 0
-  "{PRelease (Release (0, None :: unit option) 0 0 0 (\<lambda>_ :: unit. 0)) :: (unit, unit \<Rightarrow> gf3329, unit \<Rightarrow> gf3329, nat) pre}"
+  "{PRel (Release (0, None :: unit option) 0 0 0 (\<lambda>_ :: unit. 0)) :: (unit, unit \<Rightarrow> gf3329, unit \<Rightarrow> gf3329, nat) pre}"
   "{Block 0 0 () []}" "\<lambda>_. ()" "\<lambda>_ _. 0" "\<lambda>_ _. 0"
   by unfold_locales (auto simp add: tske_evidence.decides_def realises_def fpr_def dot_zero)
 

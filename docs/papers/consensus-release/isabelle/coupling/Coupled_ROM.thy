@@ -8,7 +8,8 @@ text \<open>
   implicit-rejection value of every slot derived by a random oracle that the adversary can
   query. The bound is in terms of the IND-CCA advantage against the KEM with standard key
   generation (a short seed expanded into \<open>\<rho>\<close> and the bits, and a uniform z), the two
-  pseudorandomness terms of the seed expansion, and the two key-recovery terms.
+  pseudorandomness terms of the seed expansion, and the two key-recovery terms. Rule (a) is
+  covered in both forms, rule (b) in the form "sealed once decided otherwise" (last section).
 
   Scope, unchanged from \<open>Coupled_Release\<close>: key generation is an ideal functionality. The game
   lets the adversary corrupt adaptively; the MPC in the code is analysed only for static
@@ -126,6 +127,66 @@ theorem coupled_rom_secure:
   using rom_leak_secure_seeded[of "couple_rom True \<A>" seed_gen expand]
   by (simp add: rom_prot_adv_def rom_leak_adv_def rom_prot_game_is_leak_game)
 
+subsection \<open>Termination: the two non-termination terms are zero\<close>
+
+text \<open>
+  The wrapper asks finitely many release queries per protocol query and never fails by itself,
+  so it terminates with probability 1 under well-typed answers whenever the protocol adversary
+  does. The hypothesis on the protocol adversary is over the typed interface: protocol answers
+  to protocol queries, hash values to hash queries.
+\<close>
+
+lemma cconv_plossless: "plossless_gpv \<I>_full (cconv chk \<sigma> q)"
+proof -
+  interpret D: mpc_release rho_gen key_of nbits encaps "\<lambda>ek s. decaps_z ek s undefined" kem_key_gen n d slot_list
+    by unfold_locales (rule rom_axs)+
+  interpret C: coupled_release D.bits_keygen encaps "\<lambda>ek s. decaps_z ek s undefined" kem_key_gen n d
+      "shamir_share (gf_points n) d" slot_list cinit cstep corrupted shared fresh
+    by unfold_locales
+       (erule (1) cr_corrupted_mono | erule (1) cr_shared_mono | erule cr_corrupt_le | erule (1) cr_exposure)+
+  have "plossless_gpv \<I>_full (C.conv chk \<sigma> q)" by (cases q) auto
+  then show ?thesis by (simp add: cconv_def)
+qed
+
+lemma couple_rom_plossless:
+  assumes "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+  shows "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (couple_rom chk \<A> sqs)"
+proof -
+  have "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (inline (pass (cconv chk)) (\<A> sqs) (cinit, None))"
+    using assms by (rule plossless_inline_pass) (rule cconv_plossless)
+  then show ?thesis by (auto simp add: couple_rom_def split_def intro!: pgen_lossless_gpv_bindI)
+qed
+
+text \<open>
+  For a protocol adversary that terminates with probability 1 under well-typed answers, with
+  encapsulation that terminates on honest keys and \<open>kem_key_gen\<close> a distribution, the IND-CCA
+  game against the reduction ends with probability 1, and the bound loses its two
+  non-termination terms.
+\<close>
+
+theorem prot_red_lossless:
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+    and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
+    and "lossless_spmf kem_key_gen"
+  shows "lossless_spmf (kem.cca_game kz.keygen_z encaps kz.decaps_pair kem_key_gen b (kz.sim_ro (prot_red \<A>)))"
+proof (rule rom_red_lossless)
+  show "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (couple_rom True \<A> sqs)" for sqs
+    by (rule couple_rom_plossless) (rule assms(1))
+  show "lossless_spmf (encaps ek)" if "(ek, sk) \<in> set_spmf keys" for ek sk using that by (rule assms(2))
+  show "lossless_spmf kem_key_gen" by (rule assms(3))
+qed
+
+corollary coupled_rom_secure_lossless:
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+    and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
+    and "lossless_spmf kem_key_gen"
+  shows "rom_prot_adv True \<A> \<le> length slot_list * rom_bound0 seed_gen expand (prot_red \<A>)"
+proof -
+  have "rom_bound seed_gen expand (prot_red \<A>) = rom_bound0 seed_gen expand (prot_red \<A>)"
+    by (rule rom_bound_lossless) (rule prot_red_lossless[OF assms])
+  then show ?thesis using coupled_rom_secure[of \<A> seed_gen expand] by simp
+qed
+
 end
 
 section \<open>When freshness is stable, no step is ever refused\<close>
@@ -152,6 +213,17 @@ theorem rom_unchecked_game: "rom_prot_game False b \<A> = rom_prot_game True b \
 theorem coupled_rom_secure_unchecked:
   "rom_prot_adv False \<A> \<le> length slot_list * rom_bound seed_gen expand (prot_red \<A>)"
   using coupled_rom_secure[of \<A> seed_gen expand] unfolding rom_prot_adv_def rom_unchecked_game .
+
+corollary coupled_rom_secure_unchecked_lossless:
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+    and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
+    and "lossless_spmf kem_key_gen"
+  shows "rom_prot_adv False \<A> \<le> length slot_list * rom_bound0 seed_gen expand (prot_red \<A>)"
+proof -
+  have "rom_bound seed_gen expand (prot_red \<A>) = rom_bound0 seed_gen expand (prot_red \<A>)"
+    by (rule rom_bound_lossless) (rule prot_red_lossless[OF assms])
+  then show ?thesis using coupled_rom_secure_unchecked[of \<A> seed_gen expand] by simp
+qed
 
 end
 
@@ -261,6 +333,22 @@ theorem tendermint_sealed_once_decided_otherwise:
   "tm.otherwise.rom_prot_adv False \<A> \<le> length slot_list * rom_bound seed_gen expand (tm.otherwise.prot_red \<A>)"
   by (rule tm.otherwise.coupled_rom_secure_unchecked)
 
+text \<open>Both statements without the non-termination terms, for an adversary that terminates with
+  probability 1 under well-typed answers.\<close>
+
+corollary tendermint_sealed_lossless:
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+    and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
+    and "lossless_spmf kem_key_gen"
+  shows "tm.undecided.rom_prot_adv True \<A> \<le> length slot_list * rom_bound0 seed_gen expand (tm.undecided.prot_red \<A>)"
+    and "tm.otherwise.rom_prot_adv False \<A> \<le> length slot_list * rom_bound0 seed_gen expand (tm.otherwise.prot_red \<A>)"
+proof -
+  show "tm.undecided.rom_prot_adv True \<A> \<le> length slot_list * rom_bound0 seed_gen expand (tm.undecided.prot_red \<A>)"
+    using assms by (rule tm.undecided.coupled_rom_secure_lossless)
+  show "tm.otherwise.rom_prot_adv False \<A> \<le> length slot_list * rom_bound0 seed_gen expand (tm.otherwise.prot_red \<A>)"
+    using assms by (rule tm.otherwise.coupled_rom_secure_unchecked_lossless)
+qed
+
 end
 
 text \<open>An instance: f = 1 (four parties), d = 1, two values, the toy KEM of \<open>GF3329\<close> with a
@@ -271,5 +359,133 @@ global_interpretation toy_tm: tendermint_rom "return_spmf ()"
   toy_encaps "\<lambda>ek s z c. if z then toy_decaps ek s c else None" "spmf_of_set UNIV"
   "pmf_of_set (UNIV :: bool set)" 1 1 "[False, True]"
   by unfold_locales simp_all
+
+section \<open>Rule (b) and a BFT consensus\<close>
+
+text \<open>
+  The share of a binding rides on the locked vote for it, and the sharing has degree exactly
+  2f, so 2f+1 shares open a key. By \<open>locked_vote_exposure\<close> the adversary holds at most 2f shares
+  of a binding once a conflicting binding is decided, and that condition is stable. So the
+  locale is an instance of \<open>coupled_rom_stable\<close>, and the random-oracle bound holds in the form
+  "sealed once decided otherwise", with no step refused.
+
+  There is no "sealed while undecided" statement for rule (b), and none is true: with f+1
+  honest locked votes for a binding and no decision yet, the adversary has 2f+1 shares of it.
+\<close>
+
+locale release_on_locked_vote_rom =
+  rom_release rho_gen key_of nbits encaps decaps_z kem_key_gen zp "3 * f + 1" "2 * f" slot_list +
+  release_on_locked_vote cinit cstep f corrupted decided conflict shared lvoted
+  for rho_gen :: "'rho spmf"
+    and key_of :: "'rho \<Rightarrow> bool list \<Rightarrow> 'ek::finite \<times> ('m::finite \<Rightarrow> gf3329)"
+    and nbits :: nat
+    and encaps :: "'ek \<Rightarrow> ('c \<times> 'k) spmf"
+    and decaps_z :: "'ek \<Rightarrow> ('m \<Rightarrow> gf3329) \<Rightarrow> 'z \<Rightarrow> 'c \<Rightarrow> 'k option"
+    and kem_key_gen :: "'k spmf"
+    and zp :: "'z pmf"
+    and f :: nat
+    and slot_list :: "'slot list"
+    and cinit :: 'st
+    and cstep :: "'st \<Rightarrow> 'ev \<Rightarrow> 'st option"
+    and corrupted
+    and decided :: "'st \<Rightarrow> nat \<Rightarrow> 'slot set"
+    and conflict
+    and shared
+    and lvoted
+
+sublocale release_on_locked_vote_rom \<subseteq> otherwise: coupled_rom_stable rho_gen key_of nbits encaps decaps_z kem_key_gen zp
+  "3 * f + 1" "2 * f" slot_list cinit cstep corrupted shared "\<lambda>st s. \<exists>i s'. s' \<in> decided st i \<and> conflict s s'"
+proof (unfold_locales, goal_cases)
+  case (1 st e st') then show ?case by (rule corrupted_mono)
+next
+  case (2 st e st') then show ?case by (rule shared_mono)
+next
+  case (3 st)
+  have "card {j. j < 3 * f + 1 \<and> j \<in> corrupted st} \<le> card (corrupted st)"
+    by (rule card_mono) (use finite_corrupted[OF 3] in auto)
+  then show ?case using corrupted_bound[OF 3] by linarith
+next
+  case (4 st s)
+  then obtain i s' where "s' \<in> decided st i" "conflict s s'" by blast
+  then show ?case using locked_vote_exposure(2)[OF 4(1), of s' i s] by (simp add: exposed_def)
+next
+  case (5 st s e st')
+  then show ?case using decided_stable[of st e st'] by blast
+qed
+
+text \<open>
+  The Tendermint model. A slot is a binding (round, value) of the one height: every round has
+  its own key for every value. Two bindings conflict when their values differ. A party sends
+  its share of the key of (r, v) with its precommit of v in round r. The sharing has degree 2f.
+\<close>
+
+locale tendermint_locked_vote_rom =
+  rom_release rho_gen key_of nbits encaps decaps_z kem_key_gen zp "3 * f + 1" "2 * f" slot_list
+  for rho_gen :: "'rho spmf"
+    and key_of :: "'rho \<Rightarrow> bool list \<Rightarrow> 'ek::finite \<times> ('m::finite \<Rightarrow> gf3329)"
+    and nbits :: nat
+    and encaps :: "'ek \<Rightarrow> ('c \<times> 'k) spmf"
+    and decaps_z :: "'ek \<Rightarrow> ('m \<Rightarrow> gf3329) \<Rightarrow> 'z \<Rightarrow> 'c \<Rightarrow> 'k option"
+    and kem_key_gen :: "'k spmf"
+    and zp :: "'z pmf"
+    and f :: nat
+    and slot_list :: "(nat \<times> 'v) list"
+
+sublocale tendermint_locked_vote_rom \<subseteq> tm: release_on_locked_vote_rom rho_gen key_of nbits encaps decaps_z kem_key_gen zp f slot_list
+  tinit "tstep f False" corr "\<lambda>st i. {(r, v). dec (ps st i) = Some (r, v)}" "\<lambda>s s'. snd s \<noteq> snd s'"
+  "\<lambda>st. {(j, (r, v)). (j, r, Some v) \<in> precommits st}"
+  "\<lambda>st. {(j, (r, v)). (j, r, Some v) \<in> precommits st}"
+  by (intro release_on_locked_vote_rom.intro rom_release_axioms tm_release_on_locked_vote)
+
+context tendermint_locked_vote_rom
+begin
+
+text \<open>
+  Sealed once decided otherwise, rule (b). The challenge is for a binding (r, v) such that some
+  party has decided a value other than v; from then on no step is refused. The adversary has
+  read every share that left with a precommit, before any decision.
+\<close>
+
+theorem tendermint_locked_vote_sealed_once_decided_otherwise:
+  "tm.otherwise.rom_prot_adv False \<A> \<le> length slot_list * rom_bound seed_gen expand (tm.otherwise.prot_red \<A>)"
+  by (rule tm.otherwise.coupled_rom_secure_unchecked)
+
+text \<open>Without the non-termination terms, for an adversary that terminates with probability 1
+  under well-typed answers.\<close>
+
+corollary tendermint_locked_vote_sealed_lossless:
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
+    and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
+    and "lossless_spmf kem_key_gen"
+  shows "tm.otherwise.rom_prot_adv False \<A> \<le> length slot_list * rom_bound0 seed_gen expand (tm.otherwise.prot_red \<A>)"
+  using assms by (rule tm.otherwise.coupled_rom_secure_unchecked_lossless)
+
+end
+
+text \<open>An instance: f = 1 (four parties), degree 2, the bindings (round 0, value) for two values,
+  the toy KEM of \<open>GF3329\<close> with a one-bit oracle value.\<close>
+
+global_interpretation toy_tm_locked: tendermint_locked_vote_rom "return_spmf ()"
+  "\<lambda>_ bs. (of_bool (hd bs) + 1, \<lambda>_ :: unit. of_bool (hd bs))" 1
+  toy_encaps "\<lambda>ek s z c. if z then toy_decaps ek s c else None" "spmf_of_set UNIV"
+  "pmf_of_set (UNIV :: bool set)" 1 "[(0, False), (0, True)]"
+  by unfold_locales simp_all
+
+text \<open>The hypotheses of the corollaries without non-termination terms can be met: in the toy
+  instance, by an adversary that corrupts a party, asks the oracle once and challenges.\<close>
+
+definition toy_adv where
+  "toy_adv = (\<lambda>_. Pause (Inl (PStep (Corrupt 0)))
+     (\<lambda>_. Pause (Inr (1 :: gf3329, \<lambda>_ :: unit. 0 :: gf3329)) (\<lambda>_. Pause (Inl (PChallenge (0 :: nat, True))) (\<lambda>_. Done True))))"
+
+lemma toy_adv_plossless: "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (toy_adv sqs)"
+  by (auto simp add: toy_adv_def)
+
+lemma toy_tm_locked_lossless:
+  "toy_tm_locked.tm.otherwise.rom_prot_adv False toy_adv
+   \<le> 2 * toy_tm_locked.rom_bound0 seed_gen expand (toy_tm_locked.tm.otherwise.prot_red toy_adv)"
+  using toy_tm_locked.tendermint_locked_vote_sealed_lossless[where \<A> = toy_adv and seed_gen = seed_gen and expand = expand,
+      OF toy_adv_plossless]
+  by (simp add: toy_encaps_def)
 
 end

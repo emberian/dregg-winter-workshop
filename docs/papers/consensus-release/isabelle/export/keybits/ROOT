@@ -1,0 +1,13 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Threshold_MLKEM_Release (square-root bits,
+   the centred binomial coefficients, the key as a function of the bit candidates), exported as
+   SML for the pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_Keybits = Threshold_MLKEM_Release +
+  options [timeout = 900]
+  sessions
+    Conformance_Threshold
+  theories
+    Conf_Keybits
+  export_files (in "../generated") [1] "*:code/**"

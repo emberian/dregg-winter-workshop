@@ -237,4 +237,46 @@ lemma shamir_share_length: "sh \<in> set_spmf (shamir_share xs d dk) \<Longright
 
 end
 
+section \<open>Two vectors as one\<close>
+
+text \<open>
+  A pair of vectors over the index types \<open>'m\<close> and \<open>'w\<close> is one vector over \<open>'m + 'w\<close>. The shared
+  secret of a key is the pair of the secret vector and the randomness r behind the
+  implicit-rejection value; a share of it is a share of both, coordinate by coordinate.
+\<close>
+
+definition vjoin :: "('m \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f) \<Rightarrow> ('m + 'w \<Rightarrow> 'f)" where
+  "vjoin sr = case_sum (fst sr) (snd sr)"
+
+definition vsplit :: "('m + 'w \<Rightarrow> 'f) \<Rightarrow> ('m \<Rightarrow> 'f) \<times> ('w \<Rightarrow> 'f)" where
+  "vsplit v = (\<lambda>i. v (Inl i), \<lambda>i. v (Inr i))"
+
+lemma vsplit_vjoin [simp]: "vsplit (vjoin sr) = sr"
+  by (simp add: vsplit_def vjoin_def)
+
+lemma vjoin_vsplit [simp]: "vjoin (vsplit v) = v"
+  by (auto simp add: vjoin_def vsplit_def fun_eq_iff split: sum.split)
+
+lemma vjoin_Inl [simp]: "vjoin sr (Inl i) = fst sr i" and vjoin_Inr [simp]: "vjoin sr (Inr j) = snd sr j"
+  by (simp_all add: vjoin_def)
+
+lemma bij_vjoin: "bij vjoin"
+  by (rule bij_betwI[where g=vsplit]) simp_all
+
+text \<open>A sharing of the joined vector is the two sharings joined share by share.\<close>
+
+lemma shamir_eval_vjoin:
+  fixes s :: "'m \<Rightarrow> 'f::field" and r :: "'w \<Rightarrow> 'f"
+  assumes "length cs = length ds"
+  shows "shamir_eval (vjoin (s, r)) (map vjoin (zip cs ds)) x = vjoin (shamir_eval s cs x, shamir_eval r ds x)"
+proof (rule ext)
+  fix i :: "'m + 'w"
+  have l: "map ((\<lambda>c. c (Inl a)) \<circ> vjoin) (zip cs ds) = map (\<lambda>c. c a) cs" for a :: 'm
+    using assms by (intro nth_equalityI) simp_all
+  have r: "map ((\<lambda>c. c (Inr b)) \<circ> vjoin) (zip cs ds) = map (\<lambda>c. c b) ds" for b :: 'w
+    using assms by (intro nth_equalityI) simp_all
+  show "shamir_eval (vjoin (s, r)) (map vjoin (zip cs ds)) x i = vjoin (shamir_eval s cs x, shamir_eval r ds x) i"
+    by (cases i) (simp_all add: shamir_eval_def l r)
+qed
+
 end

@@ -1,0 +1,13 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Consensus_Release_A, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_A = Consensus_Release_A +
+  options [timeout = 900]
+  theories
+    Conf_GF65536
+    Conf_Formula
+    Conf_Tickets
+    Conf_A_Export
+  export_files (in "../generated") [1] "*:code/**"

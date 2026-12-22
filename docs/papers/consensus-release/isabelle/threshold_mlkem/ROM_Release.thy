@@ -652,6 +652,22 @@ definition rom_bound :: "'seed spmf \<Rightarrow> ('seed \<Rightarrow> 'rho \<ti
      + (kz.kr_adv False (kz.with_ro R)
         + (1 - weight_spmf (kem.cca_game kz.keygen_z encaps kz.decaps_pair kem_key_gen False (kz.sim_ro R))))"
 
+text \<open>The bound without the two non-termination terms, and when the two bounds agree.\<close>
+
+definition rom_bound0 :: "'seed spmf \<Rightarrow> ('seed \<Rightarrow> 'rho \<times> bool list)
+    \<Rightarrow> ('ek \<Rightarrow> (bool, 'c cca_call + 'ek \<times> ('m \<Rightarrow> gf3329), ('c, 'k) cca_ret + 'z) gpv) \<Rightarrow> real" where
+  "rom_bound0 seed_gen expand R =
+     kem.cca_adv (std_keygen seed_gen expand) encaps kz.decaps_pair kem_key_gen (kz.sim_ro R)
+     + dist_adv ideal (map_spmf expand seed_gen) (uz_distinguisher True (kz.sim_ro R))
+     + dist_adv ideal (map_spmf expand seed_gen) (uz_distinguisher False (kz.sim_ro R))
+     + kz.kr_adv True (kz.with_ro R) + kz.kr_adv False (kz.with_ro R)"
+
+lemma rom_bound_lossless:
+  assumes "\<And>b. lossless_spmf (kem.cca_game kz.keygen_z encaps kz.decaps_pair kem_key_gen b (kz.sim_ro R))"
+  shows "rom_bound seed_gen expand R = rom_bound0 seed_gen expand R"
+  using assms[of True, THEN lossless_weight_spmfD] assms[of False, THEN lossless_weight_spmfD]
+  by (simp add: rom_bound_def rom_bound0_def)
+
 text \<open>The release theorem in the random-oracle model against the standard KEM.\<close>
 
 theorem rom_leak_secure_seeded:
@@ -668,13 +684,18 @@ lemma red_tot_lossless:
   by (cases sd; cases q) (auto simp add: red_tot_def assms split_def)
 
 text \<open>
-  If the adversary always terminates, encapsulation terminates on honest keys and
+  If the adversary terminates with probability 1 whenever its release queries get release
+  answers and its hash queries get hash values, encapsulation terminates on honest keys and
   \<open>kem_key_gen\<close> is a distribution, then the IND-CCA game of the uniform-z KEM against the
   reduction terminates with probability 1: the two non-termination terms are 0.
+
+  The hypothesis is over the typed interface \<open>\<I>_full \<oplus>\<^sub>\<I> \<I>_full\<close>. An adversary that terminates under
+  every answer, well-typed or not (\<open>lossless_gpv \<I>_full\<close>), satisfies it (\<open>plossless_full_plus\<close>); so does an adversary
+  built with \<open>pass\<close> (the wrapper of \<open>Coupled_ROM\<close>), which the untyped hypothesis excludes.
 \<close>
 
 theorem rom_red_lossless:
-  assumes A: "\<And>sqs. lossless_gpv \<I>_full (\<A> sqs)"
+  assumes A: "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
     and enc: "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
     and kk: "lossless_spmf kem_key_gen"
   shows "lossless_spmf (kem.cca_game kz.keygen_z encaps kz.decaps_pair kem_key_gen b (kz.sim_ro (rom_red \<A>)))"
@@ -709,7 +730,7 @@ proof -
       by (cases st; cases out) (simp_all add: rtl lR)
     have inl: "lossless_spmf (exec_gpv (plus_oracle ?Q (ro_st zp)) (inline (pass (red_tot hh g K)) (\<A> sqs) s0) s)" for hh g K sqs s0 s
       unfolding exec_gpv_inline pass_composite
-      by (simp, rule lossless_exec_gpv[where \<I>=\<I>_full]) (simp_all add: A c)
+      by (simp, rule plossless_exec_gpv[where \<I>="\<I>_full \<oplus>\<^sub>\<I> \<I>_full"]) (simp_all add: A c plus_oracle_typed WT_gpv_full_plus)
     show ?thesis
       unfolding rom rom_red_def
       by (simp add: exec_gpv_bind_lift_spmf exec_gpv_bind Let_def split_def lsq rom_slots_nonempty lf lp inl)
@@ -722,18 +743,15 @@ qed
 text \<open>The bound with the non-termination terms removed.\<close>
 
 corollary rom_leak_secure_lossless:
-  assumes "\<And>sqs. lossless_gpv \<I>_full (\<A> sqs)"
+  assumes "\<And>sqs. plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (\<A> sqs)"
     and "\<And>ek sk. (ek, sk) \<in> set_spmf keys \<Longrightarrow> lossless_spmf (encaps ek)"
     and "lossless_spmf kem_key_gen"
-  shows "rom_leak_adv \<A> \<le> length slot_list *
-     (kem.cca_adv (std_keygen seed_gen expand) encaps kz.decaps_pair kem_key_gen (kz.sim_ro (rom_red \<A>))
-      + dist_adv ideal (map_spmf expand seed_gen) (uz_distinguisher True (kz.sim_ro (rom_red \<A>)))
-      + dist_adv ideal (map_spmf expand seed_gen) (uz_distinguisher False (kz.sim_ro (rom_red \<A>)))
-      + kz.kr_adv True (kz.with_ro (rom_red \<A>)) + kz.kr_adv False (kz.with_ro (rom_red \<A>)))"
-  using rom_leak_secure_seeded[of \<A> seed_gen expand]
-    rom_red_lossless[OF assms, where b=True, THEN lossless_weight_spmfD]
-    rom_red_lossless[OF assms, where b=False, THEN lossless_weight_spmfD]
-  by (simp add: rom_bound_def algebra_simps)
+  shows "rom_leak_adv \<A> \<le> length slot_list * rom_bound0 seed_gen expand (rom_red \<A>)"
+proof -
+  have "rom_bound seed_gen expand (rom_red \<A>) = rom_bound0 seed_gen expand (rom_red \<A>)"
+    by (rule rom_bound_lossless) (rule rom_red_lossless[OF assms])
+  then show ?thesis using rom_leak_secure_seeded[of \<A> seed_gen expand] by simp
+qed
 
 end
 

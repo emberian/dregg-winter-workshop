@@ -391,7 +391,7 @@ text \<open>
   well (decapsulation computes z from ek and the vector), with its own IND-CCA advantage on the
   right-hand side. The step from there to the KEM with a uniform z and seeded key generation
   (the hash a random oracle, the bits a seed expansion) is in theory \<open>Coupled_ROM\<close>, which
-  restates the rule (a) theorems with that right-hand side.
+  restates the rule (a) theorems and the rule (b) theorem with that right-hand side.
 
   Corruption is adaptive in the game. For a real key generation in place of the ideal
   functionality, the MPC must be adaptively secure with erasures; the protocol in the code is

@@ -1,0 +1,13 @@
+chapter Conformance
+
+(* The implicit-rejection value z as a function of the shared randomness (Shared_Z of session
+   Release_E2E), exported as SML for the pqtr-conformance tests (see README.md in the directory
+   above). *)
+
+session Conformance_Shared_Z = Release_E2E +
+  options [timeout = 900]
+  sessions
+    Conformance_Threshold
+  theories
+    Conf_Shared_Z
+  export_files (in "../generated") [1] "*:code/**"

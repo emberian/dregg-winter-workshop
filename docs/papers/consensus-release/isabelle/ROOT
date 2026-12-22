@@ -7,6 +7,8 @@ session Consensus_Release_Base in base = Game_Based_Crypto +
 
 session Consensus_Release_A = Consensus_Release_Base +
   options [timeout = 1800]
+  sessions
+    Consensus_Coupling
   theories
     Primitives
     Formula_Sharing
@@ -18,9 +20,61 @@ session Consensus_Release_A = Consensus_Release_Base +
     GGM
     Secrecy_GGM
     Linear_Release
+    Route_M
+    Route_M_CCA
+    Route_M_Code
+    Route_M_Tags
     Framing_GGM
     Modes
+    Tickets
+    Tickets_Adaptive
+    Tickets_Multi
+    Round_Pad
     Instances
+    Route_M_Code_Instance
+    Route_M_Tags_Instance
+    Route_M_Late
+    Route_M_Late_Instance
+    Route_M_Interleave
+    Leaf_Hiding
+    Leaf_Hiding_GGM
+    Recipient_CCA
+    Mixer_CCA
+    Cascade_Layer
+    Leaf_Instances
+    Recipient_Multi
+    Cascade_Whole
+    Cascade_Instances
+    Hash_Inline
+    Tickets_Hash
+    Secrecy_Adaptive
+    Secrecy_Adaptive_GGM
+    Secrecy_Adaptive_Instance
+    Route_M_Late_RO
+    Route_M_Late_RO_Exact
+    Route_M_Late_RO_Bad
+    Route_M_Late_RO_Key
+    Route_M_Late_RO_Instance
+    Secrecy_Adaptive_Hash
+    Secrecy_Adaptive_Hash_GGM
+    Secrecy_Adaptive_Hash_Instance
+    Secrecy_Adaptive_Hash_Policy
+    Secrecy_Adaptive_Multi
+    Secrecy_Adaptive_Hash_Multi
+    Secrecy_Adaptive_Multi_Instance
+    Tickets_Late
+    Tickets_Policy
+    Tickets_Policy_Instance
+    Tickets_Late_Named
+    Tickets_Late_Named_Instance
+    Round_Layer
+    Round_Layer_Instance
+    Round_Joint
+    Round_Joint_Instance
+    Round_Joint_Step
+    Round_Joint_Sim
+    Round_Joint_Release
+    Round_Joint_Release_Instance
 
 session Threshold_MLKEM_Release in threshold_mlkem = Game_Based_Crypto +
   options [timeout = 900]
@@ -46,6 +100,9 @@ session Consensus_Coupling in coupling = Threshold_MLKEM_Release +
     Dispute
     Coupling_Audit
     Coupled_ROM
+    Round_Key
+    Round_Slot
+    Round_Curious
 
 session MPC_Adaptive in mpc_adaptive = Threshold_MLKEM_Release +
   options [timeout = 900]
@@ -55,19 +112,180 @@ session MPC_Adaptive in mpc_adaptive = Threshold_MLKEM_Release +
     Share_Through
     Core_Protocol
     Replay_Read
+    Dealt_Rows
+    Staged_Index
+    Packed_Sharing
+    Packed_Session
 
 session C1_Release in c1 = Consensus_Release_Base +
   options [timeout = 1800]
   sessions
     Consensus_Coupling
+    Lattice_Assumptions
   theories
     C1_Algebra
     C1_Quorum
+    C1_Decoder
+    C1_Decoder_Prob
     C1_Pool
+    C1_Shamir_Sim
+    C1_Hybrid
+    C1_Instances
+    C1_Guess
+    C1_Hint_Hop
+    C1_Challenge_Hop
+    C1_NTRU_Hop
+    C1_Secrecy
+
+session Lattice_Assumptions in lattice = Game_Based_Crypto +
+  options [timeout = 900]
+  theories
+    Lattice_Assumptions
+    Lattice_Hints
+    Lattice_Sampling
+    Lattice_Rank1
 
 session TSKE_Release in tske = Consensus_Coupling +
   options [timeout = 900]
+  sessions
+    Lattice_Assumptions
   theories
     TSKE_DKG
+    TSKE_Generation
     TSKE_Verify
     TSKE_Release
+    TSKE_Dealers
+    TSKE_Signs
+    TSKE_KEM
+    TSKE_Avail
+
+session MPC_Active in mpc_active = MPC_Adaptive +
+  options [timeout = 1200]
+  sessions
+    Consensus_Coupling
+  theories
+    Attempts
+    Leak_Ext
+    Check_Sound
+    Active_Checks
+    Core_Active
+    Abort_Blame
+    Degree_Check
+    Erase_Order
+    Row_Select
+    Full_State
+    Full_Wire
+    Commit_Program
+    Commit_Hit
+    Check_Complete
+    Dealt_Session
+    Wire_Errors
+    Wire_Active
+    Packed_Refill
+    Packed_Open
+    Packed_Checks
+    Packed_Square
+    Session_Pool
+    Chunk_Keygen
+    Chunk_Instances
+    Chunk_Ext
+
+session Function_Release in function_release = Consensus_Release_A +
+  options [timeout = 900]
+  theories
+    Function_Release
+    Function_Release_Coded
+    Function_Release_View
+    Function_Release_Clearing
+    Function_Release_Openings
+    Function_Release_Instance
+    Function_Release_Order
+    Function_Release_Robust
+    Function_Release_Gadgets
+    Function_Release_Compare
+    Function_Release_Rounds
+    Function_Release_Stock
+    Function_Release_Tickets
+    Function_Release_Ends
+    Function_Release_Malicious
+    Function_Release_Malicious_Instance
+    Function_Release_Check
+
+session Release_E2E in e2e = MPC_Active +
+  options [timeout = 1200]
+  sessions
+    Consensus_Coupling
+    Polynomial_Interpolation
+  theories
+    Shared_Z
+    Coupled_Shared_Z
+    Composed_Keygen
+    Availability
+    Composed_Shared_Z
+    Composed_Seeded_Z
+    Release_Decoder
+    Composed_Dealt
+    Open_Wrong_Posts
+
+session TSKE_Compose in tske_compose = Release_E2E +
+  options [timeout = 900]
+  theories
+    TSKE_Compose
+    TSKE_Compose_2f
+    TSKE_Compose_Shape
+
+session FO_Transform in fo = Threshold_MLKEM_Release +
+  options [timeout = 900]
+  sessions
+    Game_Tools
+  theories
+    FO_Tools
+    FO_Transform
+
+session TSKE_CCA in tske_cca = TSKE_Release +
+  options [timeout = 900]
+  sessions
+    FO_Transform
+  theories
+    TSKE_CCA
+    TSKE_CCA_Release
+
+session Consensus_Models in consensus_models = Consensus_Coupling +
+  options [timeout = 900]
+  theories
+    Weighted
+    CometBFT_Model
+    Tendermint_Weighted
+    Tendermint_Alg1
+    Heights_Instances
+    Consensus_Models_ROM
+
+session Consensus_Models_E2E in consensus_models_e2e = Consensus_Models +
+  options [timeout = 900]
+  sessions
+    Release_E2E
+  theories
+    Int_Z_Models
+
+session TSKE_E2E in tske_e2e = TSKE_Compose +
+  options [timeout = 1800]
+  sessions
+    TSKE_CCA
+    TSKE_Release
+    FO_Transform
+    Lattice_Assumptions
+  theories
+    TSKE_Total
+    TSKE_E2E
+    TSKE_E2E_Signs
+    TSKE_E2E_Grind
+    TSKE_E2E_Numbers
+    TSKE_E2E_Dealers
+
+session Game_Tools in tools = Game_Based_Crypto +
+  options [timeout = 300]
+  sessions
+    "HOL-Eisbach"
+  theories
+    Game_Tools
+    Game_Tools_Examples

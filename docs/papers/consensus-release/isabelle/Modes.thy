@@ -29,6 +29,11 @@ text \<open>
   The other direction (the recipient without a qualified set of releases) is the secrecy of
   the policy layer with a body key that also depends on a secret the adversary knows; it is
   not proved here.
+
+  The adversary of this theory never has the recipient decrypt anything. Theory Recipient_CCA
+  gives it the recipient's decryption of every other ciphertext, before and after the
+  challenge, and proves the statement from IND-CCA of the KEM; theory Mixer_CCA does the same
+  for a mixer's key.
 \<close>
 
 locale recipient =

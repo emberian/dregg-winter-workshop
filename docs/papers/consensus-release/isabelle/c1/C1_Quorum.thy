@@ -33,17 +33,28 @@ qed
 definition agreeing :: "(nat \<Rightarrow> 'a) \<Rightarrow> 'a::field poly \<Rightarrow> (nat \<Rightarrow> 'a) \<Rightarrow> nat set \<Rightarrow> nat set" where
   "agreeing \<alpha> P y S = {i \<in> S. poly P (\<alpha> i) = y i}"
 
-lemma quorum_intersection:
-  assumes A: "A \<subseteq> {..<n}" and B: "B \<subseteq> {..<n}" and n: "n \<le> 3 * f + 1"
-    and cA: "2 * f + 1 \<le> card A" and cB: "2 * f + 1 \<le> card B"
-  shows "f + 1 \<le> card (A \<inter> B)"
+text \<open>Two sets of validators among n whose sizes add up to at least n + k share at least k
+  members. No relation between n and f is assumed.\<close>
+
+lemma quorum_intersection_gen:
+  assumes A: "A \<subseteq> {..<n}" and B: "B \<subseteq> {..<n}"
+    and cA: "qa \<le> card A" and cB: "qb \<le> card B" and q: "n + k \<le> qa + qb"
+  shows "k \<le> card (A \<inter> B)"
 proof -
   have fA: "finite A" and fB: "finite B" using A B by (auto intro: finite_subset)
   have "card (A \<union> B) \<le> card {..<n}" by (rule card_mono) (use A B in auto)
   then have "card (A \<union> B) \<le> n" by simp
   moreover have "card A + card B = card (A \<union> B) + card (A \<inter> B)" using fA fB by (rule card_Un_Int)
-  ultimately show ?thesis using n cA cB by linarith
+  ultimately show ?thesis using q cA cB by linarith
 qed
+
+text \<open>The case n = 3f + 1 with sets of 2f + 1.\<close>
+
+lemma quorum_intersection:
+  assumes A: "A \<subseteq> {..<n}" and B: "B \<subseteq> {..<n}" and n: "n \<le> 3 * f + 1"
+    and cA: "2 * f + 1 \<le> card A" and cB: "2 * f + 1 \<le> card B"
+  shows "f + 1 \<le> card (A \<inter> B)"
+  by (rule quorum_intersection_gen[OF A B cA cB]) (use n in simp)
 
 section \<open>Degree f: 2f+1 agreements certify the honest polynomial\<close>
 
@@ -81,7 +92,12 @@ theorem honest_is_certified:
     and honest: "\<And>i. i \<in> S \<Longrightarrow> i \<notin> C \<Longrightarrow> y i = poly Ph (\<alpha> i)"
   shows "2 * f + 1 \<le> card (agreeing \<alpha> Ph y S)"
 proof -
-  have "H \<subseteq> agreeing \<alpha> Ph y S" using H honest by (auto simp add: agreeing_def)
+  have "H \<subseteq> agreeing \<alpha> Ph y S"
+  proof
+    fix i assume i: "i \<in> H"
+    then have "i \<in> S" "i \<notin> C" using H(1,2) by auto
+    then show "i \<in> agreeing \<alpha> Ph y S" using honest[of i] by (simp add: agreeing_def)
+  qed
   moreover have "finite (agreeing \<alpha> Ph y S)" using S by (simp add: agreeing_def)
   ultimately have "card H \<le> card (agreeing \<alpha> Ph y S)" by (intro card_mono)
   then show ?thesis using H(3) by linarith
@@ -99,24 +115,76 @@ proof -
   ultimately show ?thesis using assms by simp
 qed
 
-text \<open>Among at most 3f+1 points, at most one polynomial of degree at most f has 2f+1 agreements.
-  No assumption on who is honest: two certificates on the same received values coincide.\<close>
+text \<open>
+  Among the values received from n validators, one value per validator, at most one polynomial
+  of degree at most f has q agreements, for any q with 2q \<ge> n + f + 1: two sets of q agreeing
+  validators share f + 1, and the two polynomials agree at their points. No assumption on who
+  is honest, and none that relates n to f.
+
+  What this does not say. It is about one table of received values. Two certificates shown to
+  two validators are two tables: a corrupt validator signs one value in each. That case is
+  \<open>certified_is_honest\<close> (the honest values lie on one polynomial) or, without that premise,
+  \<open>inconsistent_shares_two_certificates\<close> below.
+\<close>
 
 theorem certificate_unique:
   fixes P Q :: "'a::field poly"
-  assumes S: "S \<subseteq> {..<n}" "n \<le> 3 * f + 1" "inj_on \<alpha> S"
+  assumes S: "S \<subseteq> {..<n}" "inj_on \<alpha> S" and q: "n + f + 1 \<le> 2 * q"
     and dP: "degree P \<le> f" and dQ: "degree Q \<le> f"
-    and cP: "2 * f + 1 \<le> card (agreeing \<alpha> P y S)"
-    and cQ: "2 * f + 1 \<le> card (agreeing \<alpha> Q y S)"
+    and cP: "q \<le> card (agreeing \<alpha> P y S)"
+    and cQ: "q \<le> card (agreeing \<alpha> Q y S)"
   shows "P = Q"
 proof -
   let ?A = "agreeing \<alpha> P y S" and ?B = "agreeing \<alpha> Q y S"
   have sA: "?A \<subseteq> {..<n}" and sB: "?B \<subseteq> {..<n}" using S(1) by (auto simp add: agreeing_def)
-  have c: "f < card (?A \<inter> ?B)" using quorum_intersection[OF sA sB S(2) cP cQ] by simp
+  have "f + 1 \<le> card (?A \<inter> ?B)" by (rule quorum_intersection_gen[OF sA sB cP cQ]) (use q in simp)
+  then have c: "f < card (?A \<inter> ?B)" by simp
   have fin: "finite (?A \<inter> ?B)" using sA by (auto intro: finite_subset)
-  have inj: "inj_on \<alpha> (?A \<inter> ?B)" using S(3) by (rule inj_on_subset) (auto simp add: agreeing_def)
+  have inj: "inj_on \<alpha> (?A \<inter> ?B)" using S(2) by (rule inj_on_subset) (auto simp add: agreeing_def)
   have ag: "\<And>i. i \<in> ?A \<inter> ?B \<Longrightarrow> poly P (\<alpha> i) = poly Q (\<alpha> i)" by (auto simp add: agreeing_def)
   show ?thesis by (rule poly_eq_of_agree[OF dP dQ fin inj c ag])
+qed
+
+text \<open>With 2f + 1 agreements the condition reads n \<le> 3f + 1. The code asks for 2f + 1 agreements
+  at every n (\<open>Setup::agree_min\<close>), so for n > 3f + 1 the uniqueness of its certificates rests
+  on \<open>certified_is_honest\<close> alone.\<close>
+
+corollary certificate_unique_tight:
+  fixes P Q :: "'a::field poly"
+  assumes "S \<subseteq> {..<n}" "n \<le> 3 * f + 1" "inj_on \<alpha> S"
+    and "degree P \<le> f" "degree Q \<le> f"
+    and "2 * f + 1 \<le> card (agreeing \<alpha> P y S)" "2 * f + 1 \<le> card (agreeing \<alpha> Q y S)"
+  shows "P = Q"
+  by (rule certificate_unique[OF assms(1,3) _ assms(4-7)]) (use assms(2) in simp)
+
+text \<open>
+  Without the premise that the honest values lie on one polynomial there are two certificates.
+  Let the values of f + 1 honest validators G1 lie on P1 and those of f + 1 honest validators G2
+  on P2 (the two sets may overlap), and let f corrupt validators sign the values of P1 in one
+  table and those of P2 in the other. Each table has 2f + 1 agreements with its polynomial, and
+  no honest value differs between the tables. This is the situation of the referee's report on
+  the secrecy proof, section 0: certificates do not make the certified value unique.
+\<close>
+
+theorem inconsistent_shares_two_certificates:
+  fixes P1 P2 :: "'a::field poly"
+  assumes G1: "finite G1" "card G1 = f + 1" "\<And>i. i \<in> G1 \<Longrightarrow> y i = poly P1 (\<alpha> i)"
+    and G2: "finite G2" "card G2 = f + 1" "\<And>i. i \<in> G2 \<Longrightarrow> y i = poly P2 (\<alpha> i)"
+    and cs: "finite Cs" "card Cs = f" "Cs \<inter> (G1 \<union> G2) = {}"
+  shows "\<exists>y1 y2. (\<forall>i. i \<notin> Cs \<longrightarrow> y1 i = y i \<and> y2 i = y i)
+            \<and> 2 * f + 1 \<le> card (agreeing \<alpha> P1 y1 (G1 \<union> Cs))
+            \<and> 2 * f + 1 \<le> card (agreeing \<alpha> P2 y2 (G2 \<union> Cs))"
+proof -
+  define y1 where "y1 = (\<lambda>i. if i \<in> Cs then poly P1 (\<alpha> i) else y i)"
+  define y2 where "y2 = (\<lambda>i. if i \<in> Cs then poly P2 (\<alpha> i) else y i)"
+  have a1: "agreeing \<alpha> P1 y1 (G1 \<union> Cs) = G1 \<union> Cs" using G1(3) by (auto simp add: agreeing_def y1_def)
+  have a2: "agreeing \<alpha> P2 y2 (G2 \<union> Cs) = G2 \<union> Cs" using G2(3) by (auto simp add: agreeing_def y2_def)
+  have "card (G1 \<union> Cs) = card G1 + card Cs" by (rule card_Un_disjoint) (use G1(1) cs in auto)
+  moreover have "card (G2 \<union> Cs) = card G2 + card Cs" by (rule card_Un_disjoint) (use G2(1) cs in auto)
+  ultimately have "2 * f + 1 \<le> card (agreeing \<alpha> P1 y1 (G1 \<union> Cs))" "2 * f + 1 \<le> card (agreeing \<alpha> P2 y2 (G2 \<union> Cs))"
+    using a1 a2 G1(2) G2(2) cs(2) by simp_all
+  moreover have "\<forall>i. i \<notin> Cs \<longrightarrow> y1 i = y i \<and> y2 i = y i" by (simp add: y1_def y2_def)
+  ultimately show ?thesis by blast
 qed
 
 text \<open>Attribution: a received value off the certified polynomial comes from a corrupt validator.\<close>

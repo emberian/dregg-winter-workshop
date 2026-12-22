@@ -1,0 +1,10 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Function_Release, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_Frel = Function_Release +
+  options [timeout = 900]
+  theories
+    Conf_Frel
+  export_files (in "../generated") [1] "*:code/**"

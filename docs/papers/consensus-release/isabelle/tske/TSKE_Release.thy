@@ -3,8 +3,18 @@ theory TSKE_Release
 begin
 
 text \<open>
-  Release security of threshold slot-key encryption, end to end: keys from the linear
-  generation, Shamir degree 2f among 3f+1 validators, shares sent only after local decision.
+  Release security of threshold slot-key encryption against an ideal key generation: one key
+  pair per slot whose distribution is that of the linear generation, shared by a trusted Shamir
+  dealer at degree 2f among 3f+1 validators, with shares sent only after local decision.
+
+  Not end to end. No theorem here says that the dealing of \<open>TSKE_DKG\<close> realises this
+  functionality, and \<open>generation_view_simulatable\<close> and \<open>generation_secrecy\<close> are not used
+  below: generation privacy is for a coalition fixed in advance, the game here corrupts
+  adaptively. The composed statement, for the generation as changed since, is in
+  \<open>TSKE_Compose\<close> (any KEM) and \<open>TSKE_E2E\<close> (the slot KEM over a random oracle, against
+  Module-LWE and Hint-MLWE). The release rule is
+  release after decision only: with per-round keys on, the code also sends shares in a layer on
+  the precommit (bft.rs), and that path is not covered by these theorems.
 \<close>
 
 section \<open>Keys from the linear generation\<close>
@@ -15,19 +25,25 @@ text \<open>
   projection values v), \<open>hsec\<close> is its part of the slot secret. The corrupt dealers' contributions
   are committed before any honest dealer publishes, and what the adversary still chooses after
   seeing the honest publications is which of them count: \<open>sel\<close> picks a candidate a, and
-  \<open>asec a\<close> is the sum of the chosen ones. The slot secret is the sum of all contributions that
-  count. The public key holds every honest publication, not only their sum.
+  \<open>asec ps a\<close> is the adversary's part of the secret for that choice. The slot secret is a
+  linear combination of all contributions that count: honest dealer j enters with the
+  coefficient \<open>wt ps a j\<close>. In the code the coefficients are signs (since commit 8d88df8; the
+  choice of the sign vector is theory \<open>TSKE_Signs\<close>); they may depend on the publications and
+  on the choice. The public key holds every honest publication, not only
+  their combination.
 \<close>
 
-definition dkg_keygen :: "'x spmf \<Rightarrow> nat \<Rightarrow> ('x \<Rightarrow> 'p) \<Rightarrow> ('x \<Rightarrow> 'm \<Rightarrow> 'f::comm_monoid_add) \<Rightarrow> ('a \<Rightarrow> 'm \<Rightarrow> 'f)
+definition dkg_keygen :: "'x spmf \<Rightarrow> nat \<Rightarrow> ('x \<Rightarrow> 'p) \<Rightarrow> ('x \<Rightarrow> 'm \<Rightarrow> 'f::comm_semiring_1)
+    \<Rightarrow> ('p list \<Rightarrow> 'a \<Rightarrow> nat \<Rightarrow> 'f) \<Rightarrow> ('p list \<Rightarrow> 'a \<Rightarrow> 'm \<Rightarrow> 'f)
     \<Rightarrow> ('p list \<Rightarrow> 'a \<Rightarrow> 'ek) \<Rightarrow> ('p list \<Rightarrow> 'a) \<Rightarrow> ('ek \<times> ('m \<Rightarrow> 'f)) spmf" where
-  "dkg_keygen contrib h hpub hsec asec mk_ek sel = do {
+  "dkg_keygen contrib h hpub hsec wt asec mk_ek sel = do {
      xs \<leftarrow> iid h contrib;
-     let a = sel (map hpub xs);
-     return_spmf (mk_ek (map hpub xs) a, (\<lambda>m. sum_list (map (\<lambda>x. hsec x m) xs) + asec a m)) }"
+     let ps = map hpub xs;
+     let a = sel ps;
+     return_spmf (mk_ek ps a, (\<lambda>m. (\<Sum>j<h. wt ps a j * hsec (xs ! j) m) + asec ps a m)) }"
 
 lemma lossless_dkg_keygen:
-  "lossless_spmf contrib \<Longrightarrow> lossless_spmf (dkg_keygen contrib h hpub hsec asec mk_ek sel)"
+  "lossless_spmf contrib \<Longrightarrow> lossless_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek sel)"
   by (simp add: dkg_keygen_def Let_def lossless_iid)
 
 text \<open>The bias. Whatever the adversary's rule for choosing among its candidates, any event on the
@@ -36,20 +52,21 @@ text \<open>The bias. Whatever the adversary's rule for choosing among its candi
 
 theorem bias_bound:
   assumes sel: "\<And>ps. sel ps \<in> cands" and fin: "finite cands"
-  shows "measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek sel)) E
-       \<le> (\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek (\<lambda>_. a))) E)"
+  shows "measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek sel)) E
+       \<le> (\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek (\<lambda>_. a))) E)"
 proof -
-  define F where "F = (\<lambda>a xs. (mk_ek (map hpub xs) a, (\<lambda>m. sum_list (map (\<lambda>x. hsec x m) xs) + asec a m)))"
-  have kg: "dkg_keygen contrib h hpub hsec asec mk_ek s = map_spmf (\<lambda>xs. F (s (map hpub xs)) xs) (iid h contrib)" for s
+  define F where "F = (\<lambda>a xs. (mk_ek (map hpub xs) a,
+    (\<lambda>m. (\<Sum>j<h. wt (map hpub xs) a j * hsec (xs ! j) m) + asec (map hpub xs) a m)))"
+  have kg: "dkg_keygen contrib h hpub hsec wt asec mk_ek s = map_spmf (\<lambda>xs. F (s (map hpub xs)) xs) (iid h contrib)" for s
     by (simp add: dkg_keygen_def F_def map_spmf_conv_bind_spmf Let_def)
-  have "measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek sel)) E
+  have "measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek sel)) E
       = measure (measure_spmf (iid h contrib)) {xs. F (sel (map hpub xs)) xs \<in> E}"
     by (simp add: kg measure_map_spmf vimage_def)
   also have "\<dots> \<le> measure (measure_spmf (iid h contrib)) (\<Union>a\<in>cands. {xs. F a xs \<in> E})"
     by (rule measure_spmf.finite_measure_mono) (use sel in auto)
   also have "\<dots> \<le> (\<Sum>a\<in>cands. measure (measure_spmf (iid h contrib)) {xs. F a xs \<in> E})"
-    by (rule measure_spmf.finite_measure_subadditive_finite) (use fin in auto)
-  also have "\<dots> = (\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek (\<lambda>_. a))) E)"
+    by (rule measure_UNION_le) (use fin in auto)
+  also have "\<dots> = (\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek (\<lambda>_. a))) E)"
     by (simp add: kg measure_map_spmf vimage_def)
   finally show ?thesis .
 qed
@@ -58,13 +75,18 @@ text \<open>With b corrupt dealers the candidates are the subsets of their commi
   at most \<open>2^b\<close> of them.\<close>
 
 corollary bias_bound_card:
+  fixes \<epsilon> :: real
   assumes sel: "\<And>ps. sel ps \<in> cands" and fin: "finite cands"
-    and each: "\<And>a. a \<in> cands \<Longrightarrow> measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek (\<lambda>_. a))) E \<le> \<epsilon>"
-  shows "measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek sel)) E \<le> card cands * \<epsilon>"
+    and each: "\<And>a. a \<in> cands \<Longrightarrow> measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek (\<lambda>_. a))) E \<le> \<epsilon>"
+  shows "measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek sel)) E \<le> card cands * \<epsilon>"
 proof -
-  have "(\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec asec mk_ek (\<lambda>_. a))) E) \<le> (\<Sum>a\<in>cands. \<epsilon>)"
+  have "measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek sel)) E
+      \<le> (\<Sum>a\<in>cands. measure (measure_spmf (dkg_keygen contrib h hpub hsec wt asec mk_ek (\<lambda>_. a))) E)"
+    by (rule bias_bound[OF sel fin])
+  also have "\<dots> \<le> (\<Sum>a\<in>cands. \<epsilon>)"
     by (rule sum_mono) (rule each)
-  then show ?thesis using bias_bound[OF sel fin, of contrib h hpub hsec asec mk_ek E] by simp
+  also have "\<dots> = card cands * \<epsilon>" by simp
+  finally show ?thesis .
 qed
 
 section \<open>Release after decision, with 2f colluders\<close>
@@ -185,6 +207,11 @@ text \<open>
   against a KEM whose public key holds each honest dealer's publication and whose secret key
   includes the adversary's chosen contributions.
 
+  \<open>hint_adv\<close> is not a Hint-MLWE advantage: its distinguisher holds the decapsulation key, and
+  the two theorems below are a triangle inequality that holds for every \<open>hs\<close>. The step to the
+  Hint-MLWE game is at the level of IND-CPA, \<open>TSKE_KEM.cpa_hint_mlwe\<close>; the step from IND-CPA
+  to IND-CCA (Fujisaki-Okamoto) is not formalized.
+
   \<open>hint_adv hs D\<close> is the advantage of D in telling a key pair of that generation from the same
   pair with the public key resampled by \<open>hs\<close> (a simulator of the dealers' publications that is
   given what it is applied to; the intended one keeps the slot's t and replaces the rest). In
@@ -192,13 +219,14 @@ text \<open>
 \<close>
 
 locale tske_dkg_release =
-  tske_release_after_decision "dkg_keygen contrib h hpub hsec asec mk_ek sel" encaps decaps kem_key_gen f xs slot_list
+  tske_release_after_decision "dkg_keygen contrib h hpub hsec wt asec mk_ek sel" encaps decaps kem_key_gen f xs slot_list
     cinit cstep corrupted decided conflict shared curious
   for contrib :: "'x spmf"
     and h :: nat
     and hpub :: "'x \<Rightarrow> 'p"
     and hsec :: "'x \<Rightarrow> 'm::finite \<Rightarrow> 'f::{field,finite}"
-    and asec :: "'a \<Rightarrow> 'm \<Rightarrow> 'f"
+    and wt :: "'p list \<Rightarrow> 'a \<Rightarrow> nat \<Rightarrow> 'f"
+    and asec :: "'p list \<Rightarrow> 'a \<Rightarrow> 'm \<Rightarrow> 'f"
     and mk_ek :: "'p list \<Rightarrow> 'a \<Rightarrow> 'ek"
     and sel :: "'p list \<Rightarrow> 'a"
     and encaps :: "'ek \<Rightarrow> ('c \<times> 'k) spmf"
@@ -218,18 +246,18 @@ begin
 
 definition sim_keygen :: "('ek \<Rightarrow> 'ek spmf) \<Rightarrow> ('ek \<times> ('m \<Rightarrow> 'f)) spmf" where
   "sim_keygen hs = do {
-     (ek, dk) \<leftarrow> dkg_keygen contrib h hpub hsec asec mk_ek sel;
+     (ek, dk) \<leftarrow> dkg_keygen contrib h hpub hsec wt asec mk_ek sel;
      ek' \<leftarrow> hs ek;
      return_spmf (ek', dk) }"
 
 definition hint_adv :: "('ek \<Rightarrow> 'ek spmf) \<Rightarrow> ('ek \<times> ('m \<Rightarrow> 'f) \<Rightarrow> bool spmf) \<Rightarrow> real" where
-  "hint_adv hs D = dist_adv (dkg_keygen contrib h hpub hsec asec mk_ek sel) (sim_keygen hs) D"
+  "hint_adv hs D = dist_adv (dkg_keygen contrib h hpub hsec wt asec mk_ek sel) (sim_keygen hs) D"
 
 lemma cca_hint_split:
   "cca_adv \<B> \<le> kem.cca_adv (sim_keygen hs) encaps decaps kem_key_gen \<B>
      + hint_adv hs (cca_run (\<lambda>x. x) encaps decaps kem_key_gen True \<B>)
      + hint_adv hs (cca_run (\<lambda>x. x) encaps decaps kem_key_gen False \<B>)"
-  using cca_adv_randomness[where kg="\<lambda>x. x" and p="dkg_keygen contrib h hpub hsec asec mk_ek sel"
+  using cca_adv_randomness[where kg="\<lambda>x. x" and p="dkg_keygen contrib h hpub hsec wt asec mk_ek sel"
       and q="sim_keygen hs" and encaps=encaps and decaps=decaps and kem_key_gen=kem_key_gen and \<A>=\<B>]
   by (simp add: hint_adv_def)
 
@@ -282,8 +310,8 @@ lemma tske_release_after_decision_instance:
       tm_release_after_decision) (simp_all add: gf_points)
 
 lemma tske_dkg_release_instance:
-  "tske_dkg_release (spmf_of_set (UNIV :: gf3329 set)) 2 (\<lambda>x. x + 1) (\<lambda>x (_ :: unit). x) (\<lambda>(a :: gf3329) _. a)
-     (\<lambda>ps a. (ps, a)) (\<lambda>ps. 0) 1 (gf_points 4) [False, True]
+  "tske_dkg_release (spmf_of_set (UNIV :: gf3329 set)) 2 (\<lambda>x. x + 1) (\<lambda>x (_ :: unit). x) (\<lambda>ps a j. 1)
+     (\<lambda>ps (a :: gf3329) _. a) (\<lambda>ps a. (ps, a)) (\<lambda>ps. 0) 1 (gf_points 4) [False, True]
      tinit (tstep 1 False) corr (\<lambda>st i. {v. \<exists>r. dec (ps st i) = Some (r, v)}) (\<noteq>)
      (\<lambda>st. {(j, v). \<exists>r. dec (ps st j) = Some (r, v)}) {0}"
   by (intro tske_dkg_release.intro tske_release_after_decision.intro tske_release_after_decision_axioms.intro

@@ -448,4 +448,43 @@ qed
 
 end
 
+section \<open>Sessions that yield several keys\<close>
+
+text \<open>
+  A packed session yields one key per slot of a sharing, l keys per chunk, and the pool takes
+  that many slots from every session. The statement of \<open>pool_static\<close> for such sessions
+  follows from the statement about one session in the same way: if what one session gives
+  (the view of the fixed set, its opening, and its list of table entries) is distributed as
+  what the simulation gives, then so are the lists of views and openings and the table over
+  the slots, in which session i fills the entries of its own slots.
+
+  This is the pool for a fixed corrupted set only. The simulator of \<open>Adaptive_Sim\<close> reads
+  session i for slot i (\<open>pv\<close>, \<open>os\<close>, \<open>simf\<close>, \<open>by_index\<close>); for sessions of several keys
+  it has to read session i div l, and that part is not done.
+\<close>
+
+lemma chunk_pool_static:
+  fixes real :: "'z \<Rightarrow> 'v \<times> 'o \<times> 'e list" and ideal :: "'w \<Rightarrow> 'v \<times> 'o \<times> 'e list"
+    and slots :: "'slot list"
+  assumes one: "map_spmf real p = map_spmf ideal q"
+  shows "map_spmf (\<lambda>zs. (map (\<lambda>z. fst (real z)) zs, map (\<lambda>z. fst (snd (real z))) zs,
+                       map_of (zip slots (concat (map (\<lambda>z. snd (snd (real z))) zs))))) (iid k p)
+       = map_spmf (\<lambda>ws. (map (\<lambda>w. fst (ideal w)) ws, map (\<lambda>w. fst (snd (ideal w))) ws,
+                       map_of (zip slots (concat (map (\<lambda>w. snd (snd (ideal w))) ws))))) (iid k q)"
+proof -
+  define H where "H = (\<lambda>ts :: ('v \<times> 'o \<times> 'e list) list.
+      (map fst ts, map (\<lambda>t. fst (snd t)) ts, map_of (zip slots (concat (map (\<lambda>t. snd (snd t)) ts)))))"
+  have "map_spmf (\<lambda>zs. (map (\<lambda>z. fst (real z)) zs, map (\<lambda>z. fst (snd (real z))) zs,
+                       map_of (zip slots (concat (map (\<lambda>z. snd (snd (real z))) zs))))) (iid k p)
+      = map_spmf H (map_spmf (map real) (iid k p))"
+    by (simp add: spmf.map_comp o_def H_def)
+  also have "\<dots> = map_spmf H (iid k (map_spmf real p))" by (simp only: iid_map)
+  also have "\<dots> = map_spmf H (iid k (map_spmf ideal q))" by (simp only: one)
+  also have "\<dots> = map_spmf H (map_spmf (map ideal) (iid k q))" by (simp only: iid_map)
+  also have "\<dots> = map_spmf (\<lambda>ws. (map (\<lambda>w. fst (ideal w)) ws, map (\<lambda>w. fst (snd (ideal w))) ws,
+                       map_of (zip slots (concat (map (\<lambda>w. snd (snd (ideal w))) ws))))) (iid k q)"
+    by (simp add: spmf.map_comp o_def H_def)
+  finally show ?thesis .
+qed
+
 end

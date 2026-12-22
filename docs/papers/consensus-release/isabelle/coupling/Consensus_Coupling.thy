@@ -65,6 +65,12 @@ proof (induction rule: later.induct)
   then show ?case using decided_stable[of st' e st'' i] reach_later[of st st'] by blast
 qed simp
 
+lemma corrupted_later: "later st st' \<Longrightarrow> reach st \<Longrightarrow> corrupted st \<subseteq> corrupted st'"
+proof (induction rule: later.induct)
+  case (later_step st st' e st'')
+  then show ?case using corrupted_mono[of st' e st''] reach_later[of st st'] by blast
+qed simp
+
 lemma finite_corrupted: "reach st \<Longrightarrow> finite (corrupted st)"
   using corrupted_bound[of st] by (auto intro: finite_subset)
 
@@ -103,6 +109,20 @@ proof -
     by (rule card_mono) (use finite_corrupted[OF assms] in auto)
   ultimately show ?thesis using corrupted_bound[OF assms] by linarith
 qed
+
+text \<open>What the adversary holds only grows: corruption is permanent and a sent share stays sent.\<close>
+
+lemma shared_later: "later st st' \<Longrightarrow> reach st \<Longrightarrow> shared st \<subseteq> shared st'"
+proof (induction rule: later.induct)
+  case (later_step st st' e st'')
+  then show ?case using shared_mono[of st' e st''] reach_later[of st st'] by blast
+qed simp
+
+lemma exposed_later: "later st st' \<Longrightarrow> reach st \<Longrightarrow> exposed st s \<subseteq> exposed st' s"
+  using corrupted_later[of st st'] shared_later[of st st'] by (auto simp add: exposed_def)
+
+lemma finite_exposed: "finite (exposed st s)"
+  by (simp add: exposed_def)
 
 end
 
@@ -188,6 +208,28 @@ proof -
   have d: "s' \<in> decided st' i" using decided_later[OF assms(4,1), of i] assms(2) by blast
   show "card (honest_shares st' s) \<le> f" "card (exposed st' s) \<le> 2 * f"
     using locked_vote_exposure[OF r d assms(3)] by simp_all
+qed
+
+text \<open>
+  Read the other way: once the adversary holds 2f+1 shares of a binding s, no slot that
+  conflicts with s is decided, in that state or in any later one. The locking property is
+  about one state and counts the parties honest in that state; it does not say this by itself,
+  because parties that cast a locked vote for s may be corrupted afterwards. The statement
+  holds because the set of exposed shares only grows, so the count of \<open>locked_vote_exposure\<close>
+  applies again in every later state: of 2f+1 exposed shares at most f are those of parties
+  corrupted by then, whenever "then" is.
+\<close>
+
+theorem exposed_binding_cannot_lose:
+  assumes "reach st" "2 * f < card (exposed st s)" "later st st'" "s' \<in> decided st' i"
+  shows "\<not> conflict s s'"
+proof
+  assume c: "conflict s s'"
+  have r: "reach st'" using assms(3,1) by (rule reach_later)
+  have "card (exposed st s) \<le> card (exposed st' s)"
+    by (rule card_mono) (rule finite_exposed, rule exposed_later[OF assms(3,1)])
+  moreover have "card (exposed st' s) \<le> 2 * f" using r assms(4) c by (rule locked_vote_exposure(2))
+  ultimately show False using assms(2) by linarith
 qed
 
 end

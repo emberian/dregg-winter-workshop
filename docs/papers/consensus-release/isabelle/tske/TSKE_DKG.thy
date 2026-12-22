@@ -46,7 +46,9 @@ qed
 lemma dot_diff: "dot w (\<lambda>c. x c - y c) = dot w x - dot w y"
   using dot_diff_scale[of w x y 1] by simp
 
-lemma dot_sum_type: "dot (case_sum a b) (case_sum x y) = dot a x + dot b y"
+lemma dot_sum_type:
+  fixes a :: "'a::finite \<Rightarrow> 'f::comm_ring_1" and b :: "'b::finite \<Rightarrow> 'f"
+  shows "dot (case_sum a b) (case_sum x y) = dot a x + dot b y"
   using sum.Plus[of "UNIV :: 'a set" "UNIV :: 'b set" "\<lambda>c. case_sum a b c * case_sum x y c"]
   by (simp add: dot_def o_def)
 
@@ -104,12 +106,12 @@ section \<open>Moving a sharing of one secret to a sharing of another\<close>
 text \<open>Subtract \<open>\<delta> c * D\<close> from the polynomial of coordinate c.\<close>
 
 definition shift_cs :: "nat \<Rightarrow> 'f::field poly \<Rightarrow> ('c \<Rightarrow> 'f) \<Rightarrow> ('c \<Rightarrow> 'f) list \<Rightarrow> ('c \<Rightarrow> 'f) list" where
-  "shift_cs d D \<delta> cs = map (\<lambda>l c. cs ! l c - \<delta> c * coeff D (Suc l)) [0..<d]"
+  "shift_cs d D \<delta> cs = map (\<lambda>l c. (cs ! l) c - \<delta> c * coeff D (Suc l)) [0..<d]"
 
 lemma length_shift_cs [simp]: "length (shift_cs d D \<delta> cs) = d"
   by (simp add: shift_cs_def)
 
-lemma nth_shift_cs: "l < d \<Longrightarrow> shift_cs d D \<delta> cs ! l = (\<lambda>c. cs ! l c - \<delta> c * coeff D (Suc l))"
+lemma nth_shift_cs: "l < d \<Longrightarrow> shift_cs d D \<delta> cs ! l = (\<lambda>c. (cs ! l) c - \<delta> c * coeff D (Suc l))"
   by (simp add: shift_cs_def)
 
 lemma shift_cs_inj:
@@ -120,7 +122,7 @@ proof (rule nth_equalityI)
   fix l assume "l < length cs"
   then have l: "l < d" using assms by simp
   have "shift_cs d D \<delta> cs ! l = shift_cs d D \<delta> cs' ! l" using assms(3) by simp
-  then have "cs ! l c - \<delta> c * coeff D (Suc l) = cs' ! l c - \<delta> c * coeff D (Suc l)" for c
+  then have "(cs ! l) c - \<delta> c * coeff D (Suc l) = (cs' ! l) c - \<delta> c * coeff D (Suc l)" for c
     unfolding nth_shift_cs[OF l] by (rule fun_cong)
   then show "cs ! l = cs' ! l" by (intro ext) simp
 qed
@@ -132,7 +134,7 @@ lemma shamir_eval_shift:
 proof -
   let ?p = "Poly (s c # map (\<lambda>v. v c) cs)"
   let ?p' = "Poly ((s c - \<delta> c) # map (\<lambda>v. v c) (shift_cs d D \<delta> cs))"
-  have "?p' = ?p - smult (\<delta> c) D"
+  have eq: "?p' = ?p - smult (\<delta> c) D"
   proof (rule poly_eqI)
     fix k
     show "coeff ?p' k = coeff (?p - smult (\<delta> c) D) k"
@@ -151,7 +153,11 @@ proof -
       qed
     qed
   qed
-  then show ?thesis by (simp add: shamir_eval_def)
+  have a: "shamir_eval (\<lambda>c. s c - \<delta> c) (shift_cs d D \<delta> cs) x c = poly ?p' x"
+    unfolding shamir_eval_def ..
+  have b: "shamir_eval s cs x c = poly ?p x"
+    unfolding shamir_eval_def ..
+  show ?thesis unfolding a b by (simp only: eq poly_diff poly_smult)
 qed
 
 text \<open>The coefficients of the published polynomial \<open><w, P(Y)>\<close>.\<close>
@@ -194,30 +200,32 @@ lemma join_diff:
   by (auto simp add: join_def fun_eq_iff split: sum.split)
 
 text \<open>
-  \<open>pts\<close>: the coalition's evaluation points. \<open>base\<close>: the public contribution. \<open>ww\<close>, \<open>wval\<close>:
-  the functional whose value at the key part is the public \<open>wval\<close>. \<open>cgk\<close>, \<open>cgm\<close>: the
-  degree-test weights on the key part and on the release mask. \<open>chal\<close>: the release challenge,
-  an arbitrary function of everything published before it and of the coalition's shares.
-  \<open>pre\<close>: any vector with a given public contribution (for t = A s + e: s = 0, e = t).
+  \<open>pts\<close>: the coalition's evaluation points. \<open>pp\<close>: public parameters of the dealing (the slot
+  matrix A, and the projection matrix derived from the dealer's commitment). \<open>base\<close>: the public
+  contribution. \<open>ww\<close>, \<open>wval\<close>: the functional whose value at the key part is the public \<open>wval\<close>.
+  \<open>cgk\<close>, \<open>cgm\<close>: the degree-test weights on the key part and on the release mask. \<open>chal\<close>: the
+  release challenge, an arbitrary function of everything published before it and of the
+  coalition's shares. \<open>pre\<close>: any vector with a given public contribution (for t = A s + e and
+  v = R (s, e) + y: s = 0, e = t, y = v - R (0, t)).
 \<close>
 
 locale linear_dealing =
   fixes pts :: "'f::{field,finite} list" and d :: nat
-    and base :: "('m::finite \<Rightarrow> 'f) \<Rightarrow> 'p"
-    and ww :: "'p \<Rightarrow> 'k::finite \<Rightarrow> ('m \<Rightarrow> 'f)" and wval :: "'p \<Rightarrow> 'k \<Rightarrow> 'f"
-    and cgk :: "'p \<Rightarrow> 'k \<Rightarrow> ('m \<Rightarrow> 'f)" and cgm :: "'p \<Rightarrow> 'k \<Rightarrow> ('k \<Rightarrow> 'f)"
-    and chal :: "'p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list) \<Rightarrow> 'k \<Rightarrow> ('m \<Rightarrow> 'f)"
-    and pre :: "'p \<Rightarrow> ('m \<Rightarrow> 'f)"
+    and base :: "'pp \<Rightarrow> ('m::finite \<Rightarrow> 'f) \<Rightarrow> 'p"
+    and ww :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k::finite \<Rightarrow> ('m \<Rightarrow> 'f)" and wval :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k \<Rightarrow> 'f"
+    and cgk :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k \<Rightarrow> ('m \<Rightarrow> 'f)" and cgm :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k \<Rightarrow> ('k \<Rightarrow> 'f)"
+    and chal :: "'pp \<Rightarrow> 'p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list) \<Rightarrow> 'k \<Rightarrow> ('m \<Rightarrow> 'f)"
+    and pre :: "'pp \<Rightarrow> 'p \<Rightarrow> ('m \<Rightarrow> 'f)"
   assumes pts_nonzero: "0 \<notin> set pts" and pts_le: "length pts \<le> d"
-    and w_public: "dot (ww (base k) a) k = wval (base k) a"
-    and pre_base: "base (pre (base k)) = base k"
+    and w_public: "dot (ww pp (base pp k) a) k = wval pp (base pp k) a"
+    and pre_base: "base pp (pre pp (base pp k)) = base pp k"
 begin
 
-definition wg :: "'p \<Rightarrow> 'k \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f)" where
-  "wg p a = join (cgk p a) (cgm p a) (unit_w a)"
+definition wg :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f)" where
+  "wg pp p a = join (cgk pp p a) (cgm pp p a) (unit_w a)"
 
-definition wwj :: "'p \<Rightarrow> 'k \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f)" where
-  "wwj p a = join (ww p a) (\<lambda>_. 0) (\<lambda>_. 0)"
+definition wwj :: "'pp \<Rightarrow> 'p \<Rightarrow> 'k \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f)" where
+  "wwj pp p a = join (ww pp p a) (\<lambda>_. 0) (\<lambda>_. 0)"
 
 definition wh :: "('k \<Rightarrow> ('m \<Rightarrow> 'f)) \<Rightarrow> 'k \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f)" where
   "wh \<rho> a = join (\<rho> a) (unit_w a) (\<lambda>_. 0)"
@@ -225,30 +233,30 @@ definition wh :: "('k \<Rightarrow> ('m \<Rightarrow> 'f)) \<Rightarrow> 'k \<Ri
 text \<open>What the coalition holds after phase 2: the public contribution, its shares of every
   coordinate, and the polynomials g and w.\<close>
 
-definition view1 :: "('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f) list
+definition view1 :: "'pp \<Rightarrow> ('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f) list
     \<Rightarrow> 'p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)" where
-  "view1 k mu z cs = (base k, map (shamir_eval (join k mu z) cs) pts,
-     (\<lambda>a. fp (wg (base k) a) (join k mu z) cs), (\<lambda>a. fp (wwj (base k) a) (join k mu z) cs))"
+  "view1 pp k mu z cs = (base pp k, map (shamir_eval (join k mu z) cs) pts,
+     (\<lambda>a. fp (wg pp (base pp k) a) (join k mu z) cs), (\<lambda>a. fp (wwj pp (base pp k) a) (join k mu z) cs))"
 
 text \<open>And after phase 6: the release fingerprint polynomial h, under the challenge.\<close>
 
-definition view :: "('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f) list
+definition view :: "'pp \<Rightarrow> ('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<Rightarrow> ('m + 'k + 'k \<Rightarrow> 'f) list
     \<Rightarrow> ('p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)) \<times> ('k \<Rightarrow> 'f list)" where
-  "view k mu z cs = (view1 k mu z cs, (\<lambda>a. fp (wh (chal (view1 k mu z cs)) a) (join k mu z) cs))"
+  "view pp k mu z cs = (view1 pp k mu z cs, (\<lambda>a. fp (wh (chal pp (view1 pp k mu z cs)) a) (join k mu z) cs))"
 
-definition deal :: "('m \<Rightarrow> 'f)
+definition deal :: "'pp \<Rightarrow> ('m \<Rightarrow> 'f)
     \<Rightarrow> (('p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)) \<times> ('k \<Rightarrow> 'f list)) spmf" where
-  "deal k = do {
+  "deal pp k = do {
      mu \<leftarrow> spmf_of_set UNIV;
      z \<leftarrow> spmf_of_set UNIV;
      cs \<leftarrow> iid d (spmf_of_set UNIV);
-     return_spmf (view k mu z cs) }"
+     return_spmf (view pp k mu z cs) }"
 
 text \<open>The simulator: deal for the canonical vector with the given public contribution.\<close>
 
-definition sim :: "'p
+definition sim :: "'pp \<Rightarrow> 'p
     \<Rightarrow> (('p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)) \<times> ('k \<Rightarrow> 'f list)) spmf" where
-  "sim p = deal (pre p)"
+  "sim pp p = deal pp (pre pp p)"
 
 definition Om :: "(('k \<Rightarrow> 'f) \<times> ('k \<Rightarrow> 'f) \<times> ('m + 'k + 'k \<Rightarrow> 'f) list) set" where
   "Om = UNIV \<times> UNIV \<times> {cs. length cs = d}"
@@ -256,10 +264,10 @@ definition Om :: "(('k \<Rightarrow> 'f) \<times> ('k \<Rightarrow> 'f) \<times>
 lemma finite_Om: "finite Om"
   using finite_lists_length_eq[of "UNIV :: ('m + 'k + 'k \<Rightarrow> 'f) set" d] by (simp add: Om_def)
 
-lemma deal_alt: "deal k = map_spmf (\<lambda>(mu, z, cs). view k mu z cs) (spmf_of_set Om)"
+lemma deal_alt: "deal pp k = map_spmf (\<lambda>(mu, z, cs). view pp k mu z cs) (spmf_of_set Om)"
 proof -
   have "spmf_of_set Om = pair_spmf (spmf_of_set UNIV) (pair_spmf (spmf_of_set UNIV) (iid d (spmf_of_set UNIV)))"
-    by (simp add: Om_def pair_spmf_of_set iid_uniform_lists)
+    by (simp add: Om_def Misc_CryptHOL.pair_spmf_of_set iid_uniform_lists)
   then show ?thesis
     by (simp add: deal_def pair_spmf_alt_def map_spmf_conv_bind_spmf bind_spmf_assoc)
 qed
@@ -268,29 +276,29 @@ text \<open>The change of randomness that turns a dealing of k into a dealing of
   view. The masks absorb the change of the masked functionals; the polynomials move by a
   multiple of the vanishing polynomial.\<close>
 
-definition tr :: "('m \<Rightarrow> 'f) \<Rightarrow> ('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<times> ('k \<Rightarrow> 'f) \<times> ('m + 'k + 'k \<Rightarrow> 'f) list
+definition tr :: "'pp \<Rightarrow> ('m \<Rightarrow> 'f) \<Rightarrow> ('m \<Rightarrow> 'f) \<Rightarrow> ('k \<Rightarrow> 'f) \<times> ('k \<Rightarrow> 'f) \<times> ('m + 'k + 'k \<Rightarrow> 'f) list
     \<Rightarrow> ('k \<Rightarrow> 'f) \<times> ('k \<Rightarrow> 'f) \<times> ('m + 'k + 'k \<Rightarrow> 'f) list" where
-  "tr k k' = (\<lambda>(mu, z, cs).
-     let \<rho> = chal (view1 k mu z cs);
+  "tr pp k k' = (\<lambda>(mu, z, cs).
+     let \<rho> = chal pp (view1 pp k mu z cs);
          dK = (\<lambda>m. k m - k' m);
          dM = (\<lambda>a. - dot (\<rho> a) dK);
-         dZ = (\<lambda>a. - (dot (cgk (base k) a) dK + dot (cgm (base k) a) dM))
+         dZ = (\<lambda>a. - (dot (cgk pp (base pp k) a) dK + dot (cgm pp (base pp k) a) dM))
      in ((\<lambda>a. mu a - dM a), (\<lambda>a. z a - dZ a), shift_cs d (vanish pts) (join dK dM dZ) cs))"
 
 lemma view_tr:
-  assumes b: "base k = base k'" and len: "length cs = d"
-  shows "(case tr k k' (mu, z, cs) of (mu', z', cs') \<Rightarrow> view k' mu' z' cs') = view k mu z cs"
+  assumes b: "base pp k = base pp k'" and len: "length cs = d"
+  shows "(case tr pp k k' (mu, z, cs) of (mu', z', cs') \<Rightarrow> view pp k' mu' z' cs') = view pp k mu z cs"
 proof -
-  define \<rho> where "\<rho> = chal (view1 k mu z cs)"
+  define \<rho> where "\<rho> = chal pp (view1 pp k mu z cs)"
   define dK where "dK = (\<lambda>m. k m - k' m)"
   define dM where "dM = (\<lambda>a. - dot (\<rho> a) dK)"
-  define dZ where "dZ = (\<lambda>a. - (dot (cgk (base k) a) dK + dot (cgm (base k) a) dM))"
+  define dZ where "dZ = (\<lambda>a. - (dot (cgk pp (base pp k) a) dK + dot (cgm pp (base pp k) a) dM))"
   define \<delta> where "\<delta> = join dK dM dZ"
   define D where "D = vanish pts"
   define mu' where "mu' = (\<lambda>a. mu a - dM a)"
   define z' where "z' = (\<lambda>a. z a - dZ a)"
   define cs' where "cs' = shift_cs d D \<delta> cs"
-  have tr_eq: "tr k k' (mu, z, cs) = (mu', z', cs')"
+  have tr_eq: "tr pp k k' (mu, z, cs) = (mu', z', cs')"
     by (simp add: tr_def Let_def \<rho>_def dK_def dM_def dZ_def \<delta>_def D_def mu'_def z'_def cs'_def)
   have k': "k' = (\<lambda>m. k m - dK m)" by (simp add: dK_def)
   have x': "join k' mu' z' = (\<lambda>c. join k mu z c - \<delta> c)"
@@ -308,44 +316,48 @@ proof -
     show "shamir_eval (join k' mu' z') cs' a = shamir_eval (join k mu z) cs a"
       unfolding x' cs'_def by (rule ext) (simp add: shamir_eval_shift[OF len D(1,2)] D(3)[OF a])
   qed
-  have dg: "dot (wg (base k) a) \<delta> = 0" for a
+  have dg: "dot (wg pp (base pp k) a) \<delta> = 0" for a
     by (simp add: wg_def \<delta>_def dot_join dot_unit dZ_def)
-  have dw: "dot (wwj (base k) a) \<delta> = 0" for a
+  have dw: "dot (wwj pp (base pp k) a) \<delta> = 0" for a
   proof -
-    have "dot (ww (base k) a) dK = dot (ww (base k) a) k - dot (ww (base k) a) k'"
+    have "dot (ww pp (base pp k) a) dK = dot (ww pp (base pp k) a) k - dot (ww pp (base pp k) a) k'"
       unfolding dK_def by (rule dot_diff)
-    also have "\<dots> = 0" using w_public[of k a] w_public[of k' a] b by simp
+    also have "\<dots> = 0" using w_public[of pp k a] w_public[of pp k' a] b by simp
     finally show ?thesis by (simp add: wwj_def \<delta>_def dot_join dot_zero)
   qed
-  have v1: "view1 k' mu' z' cs' = view1 k mu z cs"
+  have v1: "view1 pp k' mu' z' cs' = view1 pp k mu z cs"
     unfolding view1_def b[symmetric] sh
     by (simp add: x' cs'_def fp_shift[OF len dg] fp_shift[OF len dw])
   have dh: "dot (wh \<rho> a) \<delta> = 0" for a
     by (simp add: wh_def \<delta>_def dot_join dot_unit dot_zero dM_def)
-  have "view k' mu' z' cs' = view k mu z cs"
+  have "view pp k' mu' z' cs' = view pp k mu z cs"
     unfolding view_def v1 \<rho>_def[symmetric]
     by (simp add: x' cs'_def fp_shift[OF len dh])
   then show ?thesis by (simp add: tr_eq)
 qed
 
 lemma tr_inj:
-  assumes b: "base k = base k'"
-  shows "inj_on (tr k k') Om"
+  assumes b: "base pp k = base pp k'"
+  shows "inj_on (tr pp k k') Om"
 proof (rule inj_onI)
-  fix \<omega>1 \<omega>2 assume m: "\<omega>1 \<in> Om" "\<omega>2 \<in> Om" and eq: "tr k k' \<omega>1 = tr k k' \<omega>2"
+  fix \<omega>1 \<omega>2 assume m: "\<omega>1 \<in> Om" "\<omega>2 \<in> Om" and eq: "tr pp k k' \<omega>1 = tr pp k k' \<omega>2"
   obtain mu1 z1 cs1 where w1: "\<omega>1 = (mu1, z1, cs1)" by (cases \<omega>1) auto
   obtain mu2 z2 cs2 where w2: "\<omega>2 = (mu2, z2, cs2)" by (cases \<omega>2) auto
   have len: "length cs1 = d" "length cs2 = d" using m by (simp_all add: Om_def w1 w2)
-  have "view k mu1 z1 cs1 = view k mu2 z2 cs2"
-    using view_tr[OF b len(1), of mu1 z1] view_tr[OF b len(2), of mu2 z2] eq by (simp add: w1 w2)
-  then have v: "view1 k mu1 z1 cs1 = view1 k mu2 z2 cs2" by (simp add: view_def)
-  define \<rho> where "\<rho> = chal (view1 k mu1 z1 cs1)"
+  have e1: "(case tr pp k k' \<omega>1 of (mu', z', cs') \<Rightarrow> view pp k' mu' z' cs') = view pp k mu1 z1 cs1"
+    unfolding w1 by (rule view_tr[OF b len(1)])
+  have e2: "(case tr pp k k' \<omega>2 of (mu', z', cs') \<Rightarrow> view pp k' mu' z' cs') = view pp k mu2 z2 cs2"
+    unfolding w2 by (rule view_tr[OF b len(2)])
+  have "view pp k mu1 z1 cs1 = view pp k mu2 z2 cs2"
+    using e1 e2 by (simp only: eq)
+  then have v: "view1 pp k mu1 z1 cs1 = view1 pp k mu2 z2 cs2" by (simp add: view_def)
+  define \<rho> where "\<rho> = chal pp (view1 pp k mu1 z1 cs1)"
   define dK where "dK = (\<lambda>m. k m - k' m)"
   define dM where "dM = (\<lambda>a. - dot (\<rho> a) dK)"
-  define dZ where "dZ = (\<lambda>a. - (dot (cgk (base k) a) dK + dot (cgm (base k) a) dM))"
-  have t1: "tr k k' \<omega>1 = ((\<lambda>a. mu1 a - dM a), (\<lambda>a. z1 a - dZ a), shift_cs d (vanish pts) (join dK dM dZ) cs1)"
+  define dZ where "dZ = (\<lambda>a. - (dot (cgk pp (base pp k) a) dK + dot (cgm pp (base pp k) a) dM))"
+  have t1: "tr pp k k' \<omega>1 = ((\<lambda>a. mu1 a - dM a), (\<lambda>a. z1 a - dZ a), shift_cs d (vanish pts) (join dK dM dZ) cs1)"
     by (simp add: w1 tr_def Let_def \<rho>_def dK_def dM_def dZ_def)
-  have t2: "tr k k' \<omega>2 = ((\<lambda>a. mu2 a - dM a), (\<lambda>a. z2 a - dZ a), shift_cs d (vanish pts) (join dK dM dZ) cs2)"
+  have t2: "tr pp k k' \<omega>2 = ((\<lambda>a. mu2 a - dM a), (\<lambda>a. z2 a - dZ a), shift_cs d (vanish pts) (join dK dM dZ) cs2)"
     by (simp add: w2 tr_def Let_def \<rho>_def v[symmetric] dK_def dM_def dZ_def)
   from eq have e: "(\<lambda>a. mu1 a - dM a) = (\<lambda>a. mu2 a - dM a)" "(\<lambda>a. z1 a - dZ a) = (\<lambda>a. z2 a - dZ a)"
     "shift_cs d (vanish pts) (join dK dM dZ) cs1 = shift_cs d (vanish pts) (join dK dM dZ) cs2"
@@ -359,68 +371,71 @@ qed
 text \<open>Two key parts with the same public contribution give the coalition the same view.\<close>
 
 theorem deal_cong:
-  assumes b: "base k = base k'"
-  shows "deal k = deal k'"
+  assumes b: "base pp k = base pp k'"
+  shows "deal pp k = deal pp k'"
 proof -
-  have into: "tr k k' ` Om \<subseteq> Om" by (auto simp add: Om_def tr_def Let_def)
-  have "card (tr k k' ` Om) = card Om" using tr_inj[OF b] by (rule card_image)
-  then have img: "tr k k' ` Om = Om" using into finite_Om by (simp add: card_subset_eq)
-  have m: "map_spmf (tr k k') (spmf_of_set Om) = spmf_of_set Om"
+  have into: "tr pp k k' ` Om \<subseteq> Om" by (auto simp add: Om_def tr_def Let_def)
+  have "card (tr pp k k' ` Om) = card Om" using tr_inj[OF b] by (rule card_image)
+  then have img: "tr pp k k' ` Om = Om" using into finite_Om by (simp add: card_subset_eq)
+  have m: "map_spmf (tr pp k k') (spmf_of_set Om) = spmf_of_set Om"
     using tr_inj[OF b] by (simp add: map_spmf_of_set_inj_on img)
-  have "deal k = map_spmf (\<lambda>\<omega>. case tr k k' \<omega> of (mu', z', cs') \<Rightarrow> view k' mu' z' cs') (spmf_of_set Om)"
+  have "deal pp k = map_spmf (\<lambda>\<omega>. case tr pp k k' \<omega> of (mu', z', cs') \<Rightarrow> view pp k' mu' z' cs') (spmf_of_set Om)"
     unfolding deal_alt
   proof (rule map_spmf_cong[OF refl])
     fix \<omega> assume "\<omega> \<in> set_spmf (spmf_of_set Om)"
     then have w: "\<omega> \<in> Om" using finite_Om by simp
     obtain mu z cs where e: "\<omega> = (mu, z, cs)" by (cases \<omega>) auto
     have len: "length cs = d" using w by (simp add: Om_def e)
-    show "(case \<omega> of (mu, z, cs) \<Rightarrow> view k mu z cs) = (case tr k k' \<omega> of (mu', z', cs') \<Rightarrow> view k' mu' z' cs')"
+    show "(case \<omega> of (mu, z, cs) \<Rightarrow> view pp k mu z cs) = (case tr pp k k' \<omega> of (mu', z', cs') \<Rightarrow> view pp k' mu' z' cs')"
       unfolding e using view_tr[OF b len, of mu z] by simp
   qed
-  also have "\<dots> = map_spmf (\<lambda>(mu', z', cs'). view k' mu' z' cs') (map_spmf (tr k k') (spmf_of_set Om))"
+  also have "\<dots> = map_spmf (\<lambda>(mu', z', cs'). view pp k' mu' z' cs') (map_spmf (tr pp k k') (spmf_of_set Om))"
     by (simp add: spmf.map_comp o_def)
-  also have "\<dots> = deal k'" unfolding m deal_alt ..
+  also have "\<dots> = deal pp k'" unfolding m deal_alt ..
   finally show ?thesis .
 qed
 
 text \<open>The coalition's view of an honest dealing is simulated from the public contribution.\<close>
 
-theorem dealer_view_simulatable: "deal k = sim (base k)"
+theorem dealer_view_simulatable: "deal pp k = sim pp (base pp k)"
   unfolding sim_def by (rule deal_cong) (simp add: pre_base)
 
 text \<open>Jointly with the secret: given the public contribution, the view is independent of the
   key part, whatever the distribution of the key part is.\<close>
 
 corollary dealer_view_independent:
-  "do { k \<leftarrow> K; v \<leftarrow> deal k; return_spmf (k, v) } = do { k \<leftarrow> K; v \<leftarrow> sim (base k); return_spmf (k, v) }"
+  fixes K :: "('m \<Rightarrow> 'f) spmf"
+  shows "bind_spmf K (\<lambda>k. map_spmf (Pair k) (deal pp k)) = bind_spmf K (\<lambda>k. map_spmf (Pair k) (sim pp (base pp k)))"
   by (simp add: dealer_view_simulatable)
 
-text \<open>Several honest dealers deal independently; the coalition's view of all of them is simulated
-  from their public contributions.\<close>
+text \<open>Several honest dealers deal independently, each with its own public parameters; the
+  coalition's view of all of them is simulated from their public contributions.\<close>
 
-primrec deal_all :: "('m \<Rightarrow> 'f) list
+primrec deal_all :: "('pp \<times> ('m \<Rightarrow> 'f)) list
     \<Rightarrow> (('p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)) \<times> ('k \<Rightarrow> 'f list)) list spmf" where
   "deal_all [] = return_spmf []"
-| "deal_all (k # ks) = do { v \<leftarrow> deal k; vs \<leftarrow> deal_all ks; return_spmf (v # vs) }"
+| "deal_all (x # xs) = do { v \<leftarrow> deal (fst x) (snd x); vs \<leftarrow> deal_all xs; return_spmf (v # vs) }"
 
-primrec sim_all :: "'p list
+primrec sim_all :: "('pp \<times> 'p) list
     \<Rightarrow> (('p \<times> ('m + 'k + 'k \<Rightarrow> 'f) list \<times> ('k \<Rightarrow> 'f list) \<times> ('k \<Rightarrow> 'f list)) \<times> ('k \<Rightarrow> 'f list)) list spmf" where
   "sim_all [] = return_spmf []"
-| "sim_all (p # ps) = do { v \<leftarrow> sim p; vs \<leftarrow> sim_all ps; return_spmf (v # vs) }"
+| "sim_all (x # xs) = do { v \<leftarrow> sim (fst x) (snd x); vs \<leftarrow> sim_all xs; return_spmf (v # vs) }"
 
-theorem generation_view_simulatable: "deal_all ks = sim_all (map base ks)"
-  by (induction ks) (simp_all add: dealer_view_simulatable)
+theorem generation_view_simulatable:
+  "deal_all xs = sim_all (map (\<lambda>x. (fst x, base (fst x) (snd x))) xs)"
+  by (induction xs) (simp_all add: dealer_view_simulatable)
 
 end
 
 section \<open>The assumptions are satisfiable\<close>
 
-text \<open>Over GF(3329): the key part is (s, e), the public contribution is t = s + e, which does
-  not determine s; one fingerprint row; a coalition of one receiver at the point 1, degree 1;
-  a challenge that depends on the view.\<close>
+text \<open>Over GF(3329): the key part is (s, e), the public parameter is a field element A, the
+  public contribution is t = A s + e, which does not determine s; one fingerprint row; a
+  coalition of one receiver at the point 1, degree 1; a challenge that depends on the view.\<close>
 
-interpretation toy_dealing: linear_dealing "[1 :: gf3329]" 1 "\<lambda>k :: bool \<Rightarrow> gf3329. k True + k False"
-  "\<lambda>p (a :: unit) m. 1" "\<lambda>p a. p" "\<lambda>p a m. p" "\<lambda>p a b. 1" "\<lambda>v a m. fst v" "\<lambda>p b. if b then p else 0"
-  by unfold_locales (simp_all add: dot_def UNIV_bool)
+interpretation toy_dealing: linear_dealing "[1 :: gf3329]" 1 "\<lambda>(A :: gf3329) (k :: bool \<Rightarrow> gf3329). A * k True + k False"
+  "\<lambda>A p (a :: unit) m. if m then A else 1" "\<lambda>A p a. p" "\<lambda>A p a m. p" "\<lambda>A p a b. 1" "\<lambda>A v a m. fst v"
+  "\<lambda>A p b. if b then 0 else p"
+  by unfold_locales (simp_all add: dot_def UNIV_bool algebra_simps)
 
 end

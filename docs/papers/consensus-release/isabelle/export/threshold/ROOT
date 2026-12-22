@@ -1,0 +1,11 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Threshold_MLKEM_Release, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_Threshold = Threshold_MLKEM_Release +
+  options [timeout = 900]
+  theories
+    Conf_GF3329
+    Conf_Shamir
+  export_files (in "../generated") [1] "*:code/**"

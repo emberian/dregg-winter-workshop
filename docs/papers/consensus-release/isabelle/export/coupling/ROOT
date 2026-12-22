@@ -1,0 +1,11 @@
+chapter Conformance
+
+(* Executable versions of model definitions of session Consensus_Coupling, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_Coupling = Consensus_Coupling +
+  options [timeout = 900]
+  theories
+    Conf_Tendermint
+    Conf_Dispute
+  export_files (in "../generated") [1] "*:code/**"

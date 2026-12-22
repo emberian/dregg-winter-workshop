@@ -153,6 +153,48 @@ lemma exec_inline_with_h:
   "exec_gpv Q (inline C (with_h h \<G>) s1) s2 = exec_gpv (plus_oracle Q (hO h)) (inline (pass C) \<G> s1) s2"
   unfolding exec_gpv_inline pass_composite hO_composite exec_with_h ..
 
+text \<open>
+  Termination of the passing construction, over the typed interface: a release answer to a
+  release query and a hash value to a hash query. \<open>pass\<close> fails on an answer of the wrong kind,
+  so it does not terminate under every answer, but it does under every well-typed one.
+  \<open>plossless_gpv\<close> is termination with probability 1.
+\<close>
+
+lemma WT_gpv_full_plus: "\<I>_full \<oplus>\<^sub>\<I> \<I>_full \<turnstile>g gpv \<surd>"
+  by (simp add: WT_gpv_iff_outs_gpv)
+
+text \<open>A computation that terminates under every answer, well-typed or not, terminates with
+  probability 1 over the typed interface.\<close>
+
+lemma plossless_full_plus:
+  assumes "lossless_gpv \<I>_full gpv"
+  shows "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) gpv"
+proof (rule plossless_gpv_mono)
+  show "plossless_gpv \<I>_full gpv" using assms by (rule lossless_imp_plossless_gpv) simp
+  show "\<I>_full \<le> \<I>_full \<oplus>\<^sub>\<I> \<I>_full" by (simp add: le_\<I>_def)
+  show "\<I>_full \<turnstile>g gpv \<surd>" by simp
+qed
+
+lemma plossless_pass:
+  assumes "\<And>s q. plossless_gpv \<I>_full (C s q)"
+  shows "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (pass C s q)"
+  by (cases q) (auto simp add: pass_def assms)
+
+lemma results_pass:
+  "results_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (pass C s q) \<subseteq> responses_\<I> (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) q \<times> UNIV"
+  by (cases q) (auto simp add: pass_def)
+
+lemma plossless_inline_pass:
+  assumes "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) \<G>"
+    and "\<And>s q. plossless_gpv \<I>_full (C s q)"
+  shows "plossless_gpv (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) (inline (pass C) \<G> s)"
+  using assms(1)
+  by (rule plossless_inline) (simp_all add: plossless_pass assms(2) results_pass WT_gpv_full_plus)
+
+lemma plus_oracle_typed:
+  "set_spmf (plus_oracle L R s q) \<subseteq> responses_\<I> (\<I>_full \<oplus>\<^sub>\<I> \<I>_full) q \<times> UNIV"
+  by (cases q) auto
+
 text \<open>Asking the oracle at a list of points, and the function tabulated by the answers.\<close>
 
 primrec prequery :: "'x list \<Rightarrow> ('z list, 'q + 'x, 'r + 'z) gpv" where

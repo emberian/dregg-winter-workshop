@@ -376,8 +376,8 @@ text \<open>
   ciphertext and one padded share per member. The order digest covers the head and all n KEM
   ciphertexts; member j's pad is keyed by its decapsulated secret, that digest and j.
   \<open>dec\<close> is a member's decapsulation; the member's contribution from an order is what it
-  unpads. (The code rejects a batch in which an unpadded value is out of range; here unpadding
-  is total.)
+  unpads. Unpadding is total here and in the code: the code refuses, on the bytes of the batch
+  alone, an order with a word that is not a field element, and here an order is typed.
 \<close>
 
 type_synonym ('hd, 'kc, 'w) order = "'hd \<times> 'kc list \<times> 'w list"
@@ -462,8 +462,8 @@ text \<open>
   are the same for every decapsulation function that agrees with the member's outside the
   honest orders' ciphertexts for j. So the adversary's part of every sum is computed by a
   decapsulation oracle that never answers on an honest ciphertext: the oracle of the IND-CCA
-  game. (The IND-CCA step itself, replacing the honest secrets by random ones, is not
-  formalized.)
+  game. The IND-CCA step itself, replacing the honest secrets by random ones, is in theories
+  Route_M and Route_M_CCA.
 \<close>
 
 theorem member_sum_split:
