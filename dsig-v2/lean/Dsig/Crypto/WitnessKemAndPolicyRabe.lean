@@ -7,6 +7,38 @@ import Dsig.Crypto.SecGatedRelease
 /-!
 # `Dsig.Crypto.WitnessKemAndPolicyRabe` — Mechanized `DRGWIBE1` Unbounded Threshold Blind Witness-KEM & `< 4 KB` Zero-PKG `DRGRABE1` Policy KEM
 
+**Status, 2026-12-21: items 1 and 2 model a design the Rust no longer has.**
+`sec_gated_release.rs` shares the `DRGWIBE1` master secret by Shamir over `F_{p61}` with uniform
+coefficients, so a seat's share `s^{(i)}` is a uniform element of `R_q^k` and there is no abort key
+`A s^{(i)} + e^{(i)}` with a short opening.
+
+* Item 2: the Rust court no longer compares `d^{(i)}` with `<abort_key_i, r_c>` against a residual
+  bound (`openedAbortDot`, `maxResidual`). With a uniform share nobody but the seat can check
+  `d^{(i)}` against public data (the seat's share key `T^{(i)} = A'_i s^{(i)} + F^{(i)}` hides the
+  share by Module-LWE), so the court judges the value by the seat's own signed
+  `PartialDecryptionProof`: `ShareVerified` when it verifies for the value in the seat's envelope,
+  `Slashed` when it fails, `EnvelopeOpened` when none is presented. `EphFaultVerdict`,
+  `verifyEphSeedFaultSlash` and the four theorems about them describe the former check. The
+  envelope part (a bogus `seed_i` or an unsigned message convicts nobody, a malformed `kem_ct` or
+  AEAD convicts its signer, `seed_i` exposes no other seat) is unchanged in Rust.
+* Item 1: `wibeShareNoiseBound`, `wibeBetaPdec`, `wibeWorstCaseDecodeNoise` and
+  `wibeMaxHonestResidual` follow the former `WitnessKemParams::setup` (short shares with `betaR`,
+  `maxRowTailL1`). The Rust now budgets decoding for the proven bounds: dealers whose secrets are
+  bounded in `l_2` by their sharing proofs, and flooding noise bounded by the seats' proofs
+  (`worst_case_secret_term_bound`, `release_noise_bound`). `(7, 10)` no longer sets up.
+  `wibe1_nibble_decode_exact` does not depend on the sharing; `wibe1_threshold_decrypt_correct`
+  is stated for the former partial decryptions.
+* Items 3 to 5 do not depend on the sharing, except that the "sub-quorum" hops of item 3 take the
+  privacy of the sharing as given. Item 3's blindness statements do not cover what the Rust
+  leaks to a coalition one seat short of a quorum: a reconstruction multiplies each partial
+  decryption, flooding noise included, by its seat's integer weight, so such a coalition learns
+  the secret-dependent term of a decryption of its own ciphertext modulo the numerator of the
+  answering seat's Lagrange coefficient (the Rust test
+  `drgwibe1_a_partial_decryption_gives_the_secret_term_modulo_its_lagrange_numerator`).
+  `smudging_shift_counting_bound` is about one uniform sample and says nothing against it.
+
+Nothing below has been re-proved for the new design.
+
 Mechanizes all security, correctness, fault-attribution, wire-budget, and cryptanalytic obligations
 of:
 * `dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs` (`DRGWIBE1` 1-column smudged `(t, N)`

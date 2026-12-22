@@ -5,6 +5,33 @@ import Dsig.Prelude.ProbabilisticRelationalHoare
 /-!
 # `Dsig.Crypto.SecGatedRelease` — Mechanized Soundness, `O(1)` Multi-Payload Homomorphism, Identifiable Abort & `pRHL` IND-CPA Reduction for Dealer-Free `(t, N)` Module-LWE Condition-Gated Release
 
+**Status, 2026-12-21: this file models a design the Rust no longer has.**
+`sec_gated_release.rs` shares each dealer's secret by Shamir over `F_{p61}` with uniform
+coefficients (the integer everywhere-short sharing modelled below let `t - 1` seats recover the
+master secret), so a seat's share is a uniform element of `R_q`. Against the items below:
+
+* Item 1: the pinned profiles (`k = 4, p_cf = 7` and `k = 8, p_cf = 11`) are not the shipped ones
+  (`k = 31` and `k = 43`, `m_s = 256`, `w_phi = 32`), and the Rust `worst_case_accepted_noise` is
+  now computed from the bound a dealer's proof gives on its secret, not from `eta`.
+* Item 2: there is no short share and no abort key `A S^{(j)} + E^{(j)}`. A dealer publishes, for
+  each seat `j`, a share key `T = A'_j P(x_j) + F` for that seat's own matrix `A'_j`, which has
+  more rows than columns (a Module-LWE sample whose secret is the uniform share and whose error is
+  short), and proves that the keys hold a sharing of the short secret behind its `B_i`.
+  `sec_everywhere_short_share_bound`, `sec_dealer_free_dkg_homomorphism` and
+  `sec_abort_key_reconstruction` describe the former sharing.
+  The integer reconstruction identity `sum_u lambda_u S^{(act u)} = Delta * S` still holds for the
+  field shares, read mod `p61`.
+* Item 3: a release share is accepted when `||T^{(j)} phi(id) - A'_j z||_inf <= w_phi N eta`, with
+  no norm bound on `z`. The shape of the guarantee is the one stated here (an honest seat's share
+  passes; a seat is named only by a share it signed that fails), but `partialVerify` and the
+  theorems about it are about the former check and say nothing about this one. That an accepted
+  share is the sharing's own rests on Module-SIS for the parity-check matrix of `A'_j` and on the
+  soundness of the dealer's proof, and that the keys hide the shares rests on Module-LWE with
+  `k + N k'` samples; none of these is stated in Lean.
+* Item 4 is about encryption and does not depend on the sharing.
+
+Nothing below has been re-proved for the new design.
+
 Mechanizes the cryptographic obligations of `dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs`
 using `Dsig.Prelude.CountingGame` and `Dsig.Prelude.ProbabilisticRelationalHoare` (zero Mathlib,
 zero custom axioms, zero `sorry`):

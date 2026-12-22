@@ -9,31 +9,40 @@
 //!    high-degree low-rank cyclotomic regimes while retaining zero-divisor-free field structure
 //!    `R_q = GF(p61^70)`.
 //!
-//! 2. **Dealer-Free `(t, N)` DKG with Shamir Sharing over `F_{p61}`:**
+//! 2. **Dealer-Free `(t, N)` DKG with Shamir Sharing over `F_{p61}` and Per-Seat Share Keys:**
 //!    - Each seat `i in 0..N` samples a short Module-LWE secret `(S_i, E_i)` from operating-system
-//!      CSPRNG entropy and broadcasts `B_i = A * S_i + E_i` (`mpk = sum_i B_i`) with a Fiat-Shamir
-//!      proof of knowledge of a short opening (`ShortOpeningProof`, Lyubashevsky's rejection-sampled
-//!      Sigma protocol), so no seat can choose its `B_i` as a function of the others' to cancel them.
+//!      CSPRNG entropy and broadcasts `B_i = A * S_i + E_i` (`mpk = sum_i B_i`).
 //!    - Each seat shares `S_i` over the public matrix `G = [g | G_hat]` with every coefficient beyond
 //!      the secret drawn uniformly from `R_q`: seat `j` receives `P_i(x_j) = sum_r G[j, r] P_{i, r}`
 //!      with `P_{i, 0} = S_i`. For every set `U` whose rows of `G_hat` have full rank mod `p61` (any
 //!      `t - 1` seats of the exact threshold policy), the map from the uniform coefficients to `U`'s
 //!      shares is a bijection for every value of `S_i`, so `U`'s shares are uniform and independent
 //!      of the secret. `E_i` is never shared: decryption needs only the secret.
-//!    - Seat `j` checks its share against the dealer's commitments without learning anything more:
-//!      the dealer commits to every seat's `(P_i(x_j), M_i(x_j))` for a uniform mask polynomial
-//!      `M_i`, then publishes `Q_i = M_i + gamma_i P_i` for a Fiat-Shamir challenge
-//!      `gamma_i in GF(p61^70)` drawn after the commitments, and seat `j` checks
-//!      `M_i(x_j) + gamma_i P_i(x_j) = Q_i(x_j)`. Honest seats' shares off one polynomial pass for at
-//!      most one `gamma_i`; `Q_i` is uniform because `M_i` is.
-//!    - Shares are uniform elements of `R_q`, so no public per-seat key can check a released share
-//!      by its norm. A share that verifies against its seat's signature but lies off the sharing
-//!      polynomial is outvoted at combination: the combiner accepts the key of the first
-//!      reconstructing subset whose key opens `mpk` (bounded mode) or whose decryption passes the
-//!      Fujisaki-Okamoto re-encryption check (`DRGWIBE1`), and names no seat.
-//!    - Not covered: a dealer whose shared constant `P_i(0)` is not the short `S_i` behind its `B_i`
-//!      makes every key fail `mpk`; binding the shared constant to `B_i` needs a shortness proof on
-//!      the shares themselves (verifiable short secret sharing), which this module does not have.
+//!    - The dealer also broadcasts, for every seat `j`, the share key
+//!      `T_{i, j} = A'_j P_i(x_j) + F_{i, j}` for seat `j`'s public matrix `A'_j` with `k' > k` rows
+//!      and a short error `F_{i, j}`. It is a Module-LWE sample whose secret is the uniform share,
+//!      so it hides the share from everyone but seat `j`; and because `A'_j` is tall, no second
+//!      share opens it with a short error (a second opening is a short vector in the lattice of
+//!      `A'_j`, a Module-SIS solution of rank `k' - k`). This is what a uniform field share needs in
+//!      place of the square-matrix abort key of a short share. Every seat has its own matrix: the
+//!      shares of one dealing are linearly related, and keys under one matrix would inherit the
+//!      relation with only the short errors left over, which gives the errors and then the secret
+//!      to `t - 1` seats. Under independent matrices the keys of the other seats are Module-LWE
+//!      samples of the dealer's secret, `k + N k'` of them counting `B_i`, and the parameters are
+//!      checked at that count.
+//!    - The dealer proves ([`DealerSharingProof`]) that the share keys hold a sharing of a secret
+//!      that opens `B_i` with a short error, with a challenge hashed after `B_i` and the keys:
+//!      exact openings with a bounded slack for the `m_s` columns of the bounded mode (binary
+//!      challenges, amortized over the columns), and an `LNP-Lite` proof for `DRGWIBE1`'s single
+//!      column. A relaxed proof (`c B_i = A z_S + z_E` for a short challenge difference `c`) would
+//!      not do: `(S, E) = (S', E') / (1 - X)` passes one for every challenge divisible by `1 - X`,
+//!      one in `71`, and then no released key decrypts and nobody is to blame.
+//!    - Seat `j` checks its signed package against `T_{i, j}`. A package that misses its key is
+//!      published as a [`DkgComplaint`], which anyone judges from signed messages: it convicts the
+//!      dealer, or the complainer when the package does open the key. Every failed check at setup
+//!      names a seat by a message that seat signed, or names nobody (a message nobody signed). A
+//!      package that was never sent is the one fault that leaves no signed evidence.
+//!    - The seats' summed keys `T^{(j)} = sum_i T_{i, j}` go into the master public key.
 //!
 //! 3. **Offline Non-Interactive Encryption to Arbitrary Future Predicates (`GateCondition`):**
 //!    - Canonical domain-separated identity digest
@@ -51,15 +60,16 @@
 //! 4. **`O(1)`-in-Payloads 1-Round Decryption-Key Release:**
 //!    - Once `t` active seats verify a [`GatePredicateWitness`] for `condition`, each active seat
 //!      `i` broadcasts **one** signed share `z^{(i)} = S^{(i)} * phi(id)` of the slot key.
-//!    - The combiner checks every seat's signature (an unsigned or re-signed share is
-//!      [`GateReleaseError::UnauthenticatedPartialShare`], a signed share for another condition is
-//!      [`GateReleaseError::IdentifiableAbort`]), then interpolates `sk_id = S * phi(id)` over
-//!      reconstructing subsets of the shares until one key opens the master key:
+//!    - Anyone checks a share: its seat's signature (an unsigned or re-signed share is
+//!      [`GateReleaseError::UnauthenticatedPartialShare`] and names nobody), then
+//!      `||T^{(i)} phi(id) - A'_i z^{(i)}||_inf <= w_phi N eta` against the seat's share key. A signed
+//!      share that fails is [`GateReleaseError::IdentifiableAbort`] and is its own evidence. An
+//!      honest seat's share passes, and a share that passes is the sharing's own.
+//!    - Any `t` shares that pass interpolate `sk_id = S * phi(id)`, which opens the master key:
 //!      `||sk_id||_inf <= key_s_bound` and `||B * phi(id) - A * sk_id||_inf <= key_e_bound`.
 //!    - The aggregated slot key `sk_id` unlocks **all `M` sealed payloads** for `condition` in
 //!      `O(1)` quorum work, and every accepted `sk_id` decrypts every honest ciphertext
-//!      (`worst_case_accepted_noise < floor(p61 / 4)`): any other key passing the check would differ
-//!      from `S * phi(id)` by a short vector `d` with `A d` short, a Module-SIS solution.
+//!      (`worst_case_accepted_noise < floor(p61 / 4)`), for any dealers whose proofs verified.
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -72,12 +82,12 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::{Transcript, WordChannel};
 use dsig_lattice_pcs::jl::ceil_sqrt;
 use dsig_lattice_pcs::lnp_lite::{
-    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpSegment, LnpStatement, prove_lnp_lite,
+    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpSegment, LnpStatement, lnp_lite_proven_sq, prove_lnp_lite,
     verify_lnp_lite,
 };
 use dsig_lattice_pcs::ring71::{
     DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp,
-    fp_from_signed, sample_chal71_for_tier, sample_uniform71,
+    decompose_balanced71_into, exact_decomp_params, fp_from_signed, sample_uniform71, sis_rank_ring71_for_tier,
 };
 use dsig_realcrypto::mlkem1024::{
     self, CT_BYTES as MLKEM1024_CT_BYTES, EK_BYTES as MLKEM1024_EK_BYTES, MlKem1024DecapsKey,
@@ -224,8 +234,8 @@ pub enum GateReleaseError {
     Entropy,
     /// Malformed or insufficient active seat set (`|act| < t`, out-of-range, or uncertified).
     InsufficientOrInvalidQuorum,
-    /// A dealer signed a DKG contribution whose proof of a short opening fails, or a package that
-    /// does not match its share commitment or lies off its committed sharing polynomial.
+    /// A dealer signed a DKG contribution whose sharing proof fails, or a package that misses the
+    /// share key it published for the receiving seat.
     InvalidDkgContribution { culprit: usize },
     /// A DKG broadcast or private package failed signature authentication (third-party tampering
     /// or replay — neutral error that never blames an honest dealer as `InvalidDkgContribution`).
@@ -244,12 +254,19 @@ pub enum GateReleaseError {
     /// Partial share failed per-seat post-quantum signature authentication (anti-framing guard:
     /// an unauthenticated message cannot blame `claimed_seat` as an `IdentifiableAbort` culprit).
     UnauthenticatedPartialShare { claimed_seat: usize },
-    /// Seat `culprit` signed a release share for another condition or of the wrong shape.
+    /// Seat `culprit` signed a release share for this condition that does not open its share key
+    /// (bounded mode). The signed share is the evidence, for anyone holding the same master key.
     IdentifiableAbort { culprit: usize },
-    /// Every share is signed by its seat, and no reconstructing subset of them yields a key that
-    /// opens the master public key (bounded mode). Field shares carry no per-seat check, so no seat
-    /// is named: either too few seats sent shares on the sharing polynomial, or a dealer's shared
-    /// constant is not the secret behind its `B_i`.
+    /// A release share its seat signed for another condition. It may be that seat's honest share
+    /// for that condition, shown where it does not belong: it is evidence against nobody.
+    ShareForAnotherCondition { seat: usize },
+    /// A [`PartialDecryptionProof`] its seat signed does not verify for the value the caller
+    /// supplied. That is evidence against the seat only when the value came out of the seat's own
+    /// signed envelope, which [`verify_eph_seed_fault_slash`] establishes by opening it.
+    UnprovenPartialDecryption { seat: usize },
+    /// Every share opens its seat's key, and the key they interpolate does not open the master
+    /// public key. Shares that open their keys are the sharing's own for a setup whose dealer proofs
+    /// were verified, so this names a setup that skipped that verification.
     InconsistentReleaseShares,
     /// Decryption failed key-committing AEAD tag check (wrong condition key or tampered payload).
     DecryptionFailed,
@@ -1122,12 +1139,14 @@ impl SecSharingMatrix {
 }
 
 /// Complete validated public parameters for `SecGatedRelease`, including public CRS matrix `A`,
-/// the sharing matrix `G`, BKZ Core-SVP verification, and the condition-key acceptance bounds.
+/// the sharing matrix `G`, the seats' share-key matrices `A'_j`, BKZ Core-SVP verification, and the
+/// condition-key acceptance bounds.
 #[derive(Clone)]
 pub struct SecGatedParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
-    /// Canonical ceremony digest binding `(crs_seed, profile, sharing)` against cross-ceremony replay (`H-01`).
+    /// Canonical ceremony digest binding `(crs_seed, profile, sharing, share_key_rank)` against
+    /// cross-ceremony replay (`H-01`).
     pub ceremony_id: [u8; 32],
     /// Public `k x k` CRS matrix `A` in NTT domain for fast matrix-vector products, plus power basis.
     pub a_coeff: Vec<Ring71Coeff>,
@@ -1135,10 +1154,26 @@ pub struct SecGatedParams {
     /// Precomputed transpose `A^T` in NTT domain for Dual-Regev offline encryption.
     pub a_t_ntt: Vec<Ring71Ntt>,
     pub sharing: SecSharingMatrix,
-    /// Bound on `||sk_id||_inf` of an accepted condition key: `w_phi * N * eta` bounds
-    /// `||S * phi(id)||_inf` for the honest dealers' `||S_i||_inf <= eta`.
+    /// Rows `k'` of every seat's share-key matrix: `k' - k` is the Module-SIS rank at which a
+    /// seat's share key `T = A'_j sigma + F` has one opening `sigma` among errors up to the proven
+    /// bounds.
+    pub share_key_rank: usize,
+    /// Public share-key matrices `A'_j in R_q^{k' x k}` in NTT form, row-major, one per seat. They
+    /// are independent: the keys of the seats outside a coalition are then Module-LWE samples of a
+    /// dealer's secret under independent matrices. Under one shared matrix two such keys would be
+    /// `a_1 A' S + F_1` and `a_2 A' S + F_2` for public scalars, and `a_2 T_1 - a_1 T_2` would
+    /// have no `S` left: the short errors, and then `S`, follow from it.
+    pub share_a_ntt: Vec<Vec<Ring71Ntt>>,
+    /// Parameters of a dealer's [`AmortizedSharingProof`].
+    pub dealer_proof: AmortizedProofParams,
+    /// Bound `w_phi * N * eta` on `||T^{(j)} phi(id) - A'_j z||_inf` for an accepted release share `z`
+    /// of seat `j`. An honest seat's share meets it: the seat checked at setup that its summed share
+    /// opens its summed key within `N eta` per column.
+    pub release_share_bound: u64,
+    /// Bound on `||sk_id||_inf` of an accepted condition key: `w_phi * N * dealer_proof.secret_bound()`
+    /// bounds `||S * phi(id)||_inf` for `N` dealers whose proofs verified.
     pub key_s_bound: u64,
-    /// Bound on `||B * phi(id) - A * sk_id||_inf` of an accepted condition key (`w_phi * N * eta`).
+    /// Bound on `||B * phi(id) - A * sk_id||_inf` of an accepted condition key (the same value).
     pub key_e_bound: u64,
     /// Worst-case decryption error infinity norm under any accepted condition key:
     /// `k * 140 * eta * (key_s_bound + key_e_bound) + eta` (guaranteed strictly `< QUARTER_MODULUS`).
@@ -1158,6 +1193,9 @@ impl fmt::Debug for SecGatedParams {
             .field("profile", &self.profile)
             .field("crs_seed", &self.crs_seed)
             .field("sharing", &self.sharing)
+            .field("share_key_rank", &self.share_key_rank)
+            .field("dealer_proof", &self.dealer_proof)
+            .field("release_share_bound", &self.release_share_bound)
             .field("key_s_bound", &self.key_s_bound)
             .field("key_e_bound", &self.key_e_bound)
             .field("worst_case_accepted_noise", &self.worst_case_accepted_noise)
@@ -1166,6 +1204,39 @@ impl fmt::Debug for SecGatedParams {
             .field("era", &self.era)
             .finish()
     }
+}
+
+/// The least share-key rank `k'` for `SecGatedRelease` with `n_seats` seats, with the dealer-proof
+/// parameters at that rank. Two openings of one seat's projected key `T^{(j)} phi(id)`, the sharing's
+/// own (error at most `w_phi N key_error_bound`) and an accepted release share (error at most
+/// `w_phi N eta`), differ by `d != 0` with `||A'_j d||_inf <= w_phi N (key_error_bound + eta)`: a
+/// vector of that length in the `q`-ary lattice of `A'_j`, which is a Module-SIS solution of rank
+/// `k' - k` for the parity-check matrix of `A'_j`. `k'` is the least rank at which the tier's
+/// Core-SVP bound excludes it.
+fn bounded_share_key_rank(
+    profile: SecGatedProfile,
+    n_seats: usize,
+) -> Result<(usize, AmortizedProofParams), GateReleaseError> {
+    let tier = profile.security_tier();
+    let k = profile.module_rank();
+    let eta = profile.short_eta() as u64;
+    let w_phi = profile.selector_weight() as u128;
+    let mut kp = k + 1;
+    for _ in 0..16 {
+        let pp = AmortizedProofParams::new(tier, k, kp, profile.selector_columns(), eta, n_seats)
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let inf = w_phi * (n_seats as u128) * (pp.key_error_bound() as u128 + eta as u128);
+        let beta_sq = inf
+            .checked_mul(inf)
+            .and_then(|v| v.checked_mul((kp * DEG71) as u128))
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let need = k + sis_rank_ring71_for_tier(beta_sq, 1, tier);
+        if need <= kp {
+            return Ok((kp, pp));
+        }
+        kp = need;
+    }
+    Err(GateReleaseError::InvalidParameters)
 }
 
 impl SecGatedParams {
@@ -1180,35 +1251,45 @@ impl SecGatedParams {
         if eta_i64 <= 0 {
             return Err(GateReleaseError::InvalidParameters);
         }
-        // Primal-uSVP BKZ Core-SVP gate on both DKG keys (`70*k` samples) and Dual-Regev
-        // offline ciphertexts (`70*(k + 1)` samples per key-carrier column).
-        let min_beta = match profile.security_tier() {
-            SecurityTier::Standard128 => 490usize,
-            SecurityTier::Everyday80 => 310usize,
-        };
-        let beta_lwe = assert_lwe_security_tier(
-            k * DEG71,
-            (k + 1) * DEG71,
-            P as u128,
-            uniform_lwe_sigma(eta_i64),
-            profile.security_tier(),
-        )
-        .map_err(|_| GateReleaseError::InvalidParameters)?;
-        if beta_lwe < min_beta {
-            return Err(GateReleaseError::InvalidParameters);
-        }
-
         let sharing = SecSharingMatrix::build(policy, &crs_seed)?;
         let n = policy.num_seats() as u64;
         let eta = eta_i64 as u64;
         let w_phi = profile.selector_weight() as u64;
+        let (share_key_rank, dealer_proof) = bounded_share_key_rank(profile, policy.num_seats())?;
 
-        // `S = sum_i S_i` over `N` dealers with `||S_i||_inf <= eta`, projected on `w_phi` columns.
+        // Primal-uSVP BKZ Core-SVP gate on the DKG keys (`70*k` samples), on Dual-Regev offline
+        // ciphertexts (`70*(k + 1)` samples per key-carrier column), and on a dealer's secret given
+        // its key and every seat's share key (`70*(k + N k')` samples: the keys of the seats outside
+        // a coalition are samples on the secret once the coalition's shares are subtracted).
+        let min_beta = match profile.security_tier() {
+            SecurityTier::Standard128 => 490usize,
+            SecurityTier::Everyday80 => 310usize,
+        };
+        for samples in [(k + 1) * DEG71, (k + policy.num_seats() * share_key_rank) * DEG71] {
+            let beta_lwe = assert_lwe_security_tier(
+                k * DEG71,
+                samples,
+                P as u128,
+                uniform_lwe_sigma(eta_i64),
+                profile.security_tier(),
+            )
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+            if beta_lwe < min_beta {
+                return Err(GateReleaseError::InvalidParameters);
+            }
+        }
+
+        // `S = sum_i S_i` over `N` dealers, each with a proven `||S_i||_inf <= secret_bound`,
+        // projected on `w_phi` columns.
         let key_s_bound = w_phi
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(dealer_proof.secret_bound()))
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let key_e_bound = key_s_bound;
+        let release_share_bound = w_phi
             .checked_mul(n)
             .and_then(|v| v.checked_mul(eta))
             .ok_or(GateReleaseError::InvalidParameters)?;
-        let key_e_bound = key_s_bound;
         // `v - sk^T U = (B phi - A sk)^T R_c - sk^T E_u + e_v + floor(q/2) key`.
         let worst_case_accepted_noise = ((k as u128) * RING71_INF_EXPANSION * (eta as u128))
             .checked_mul((key_s_bound as u128) + (key_e_bound as u128))
@@ -1226,7 +1307,11 @@ impl SecGatedParams {
                 a_t_ntt[r * k + c] = a_ntt[c * k + r];
             }
         }
-        let ceremony_id = compute_ceremony_id(b"DRG/SEC-GATE/CEREMONY/v2", profile, &crs_seed, &sharing);
+        let share_a_ntt: Vec<Vec<Ring71Ntt>> = (0..policy.num_seats())
+            .map(|j| expand_share_key_matrix(b"DRG/SEC-GATE/SHARE-KEY-A/v1", &crs_seed, j, share_key_rank, k))
+            .collect();
+        let ceremony_id =
+            compute_ceremony_id(b"DRG/SEC-GATE/CEREMONY/v3", profile, &crs_seed, &sharing, share_key_rank);
 
         Ok(Self {
             profile,
@@ -1236,6 +1321,10 @@ impl SecGatedParams {
             a_ntt,
             a_t_ntt,
             sharing,
+            share_key_rank,
+            share_a_ntt,
+            dealer_proof,
+            release_share_bound,
             key_s_bound,
             key_e_bound,
             worst_case_accepted_noise,
@@ -1256,6 +1345,9 @@ impl SecGatedParams {
             eta: self.profile.short_eta(),
             a_ntt: &self.a_ntt,
             sharing: &self.sharing,
+            kp: self.share_key_rank,
+            share_a_ntt: &self.share_a_ntt,
+            proof: DealerProofSystem::Amortized(self.dealer_proof),
         }
     }
 
@@ -1325,38 +1417,61 @@ impl SecGatedParams {
     }
 }
 
-/// Fiat-Shamir proof of knowledge of a short opening `(S_i, E_i)` of a dealer's `B_i = A S_i + E_i`
-/// (Lyubashevsky's Sigma protocol with aborts): `z_S = Y_S + c S_i`, `z_E = Y_E + c E_i` for masks
-/// `Y` uniform on `[-gamma_1, gamma_1]`, kept only when every coefficient of `z` lies in
-/// `[-(gamma_1 - beta), gamma_1 - beta]` (`beta = 2 ||c||_1 eta`), so an accepted `z` is uniform on
-/// that box whatever `(S_i, E_i)` is. `c` is drawn from the tier's short challenge set by hashing
-/// `W = A z_S + z_E - c B_i` with the ceremony, the dealer's index and its signing key. Two accepting
-/// transcripts with one `W` give `(c - c') B_i = A (z_S - z_S') + (z_E - z_E')`: a short relaxed
-/// opening. A dealer who set `B_i = A S' + E' - sum_{h != i} B_h` would hold such an opening of
-/// `(c - c') sum_h B_h`, a Module-SIS solution, so no dealer can cancel the others' keys.
+/// A dealer's proof that the share keys it published hold a sharing of the short secret behind
+/// its `B_i`, for the `m_s` columns of `SecGatedRelease` at once (the amortized protocol for
+/// preimages of a linear map, with binary challenges).
+///
+/// With `P_0 = S_i` and `P_r` the other coefficients of the sharing polynomial, the dealer masks
+/// `Y_0, Y_E` (short), `Y_r` (uniform in `R_q`) and `Y_{F, j}` (short), each with `reps` columns,
+/// commits to `W = A Y_0 + Y_E` and `W_j = A'_j (sum_r G[j, r] Y_r) + Y_{F, j}` by `w_digest`, is given
+/// `C in {0, 1}^{m_s x reps}` hashed from the statement and `w_digest`, and answers
+/// `Q_r = Y_r + P_r C`, `Z_E = Y_E + E_i C`, `Z_{F, j} = Y_{F, j} + F_{i, j} C`. The short answers are
+/// rejection-sampled into fixed boxes, so they are uniform there whatever the secrets are, and the
+/// others are uniform in `R_q`.
+///
+/// For each column `c`, two accepting answers to challenges that differ only in column `c` differ,
+/// at a repetition where bit `c` differs, by an exact opening of column `c`: `B_i[c] = A s + e` with
+/// `||s||_inf, ||e||_inf <= secret_bound`, and `T_{i, j}[c] = A'_j (sum_r G[j, r] p_r) + f_j` with
+/// `p_0 = s` and `||f_j||_inf <= key_error_bound`. An interactive dealer that answers with
+/// probability above `2^(1 - reps)` knows such openings; with the challenge hashed, a dealer without
+/// them succeeds with about that probability per hash it computes (`reps` is 128 or 80).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShortOpeningProof {
-    pub c: Ring71Coeff,
-    pub z_s: Vec<Ring71Coeff>,
+pub struct AmortizedSharingProof {
+    /// Digest of the first message `(W, W_1, ..., W_N)`.
+    pub w_digest: [u8; 32],
+    /// `Q_r` (`k x reps`, row-major) for every column `r` of `G`.
+    pub q: Vec<Vec<Ring71Coeff>>,
+    /// `Z_E` (`k x reps`).
     pub z_e: Vec<Ring71Coeff>,
+    /// `Z_{F, j}` (`k' x reps`) for every seat `j`.
+    pub z_f: Vec<Vec<Ring71Coeff>>,
+}
+
+/// A dealer's proof of its sharing: [`AmortizedSharingProof`] for `SecGatedRelease`, and for the
+/// single column of `DRGWIBE1` one `LNP-Lite` proof (serialized) of `A S + E = B` and
+/// `A'_j (G[j, 0] S + sum_r G[j, r] P_r) + F_j = T_j` for every seat `j`, with
+/// `||(S, E, F_0, ..., F_{N-1})||_2` below the shape's proven bound (the uniform `P_r` enter as
+/// digits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DealerSharingProof {
+    Amortized(AmortizedSharingProof),
+    Lnp(Vec<u8>),
 }
 
 /// Broadcast DKG contribution from seat `seat_idx` (both `SecGatedRelease` and `DRGWIBE1`): its key
-/// share `B_i = A * S_i + E_i` with a proof of a short opening, hiding commitments to every seat's
-/// package, the masked sharing polynomial, and its post-quantum signing key.
+/// share `B_i = A * S_i + E_i`, every seat's share key, the proof that the share keys hold a sharing
+/// of the short secret behind `B_i`, and its post-quantum signing key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatDkgBroadcast {
     pub ceremony_id: [u8; 32],
     pub seat_idx: usize,
     /// `k x cols` row-major Module-LWE public matrix `B_i` (`cols = m_s`, or `1` for `DRGWIBE1`).
     pub b_i: Vec<Ring71Coeff>,
-    /// Proof of knowledge of a short opening of `b_i`.
-    pub pok: ShortOpeningProof,
-    /// `share_commitments[j] = H(ceremony, crs, seat_idx, j, blind_j, P_i(x_j), M_i(x_j))`.
-    pub share_commitments: Vec<[u8; 32]>,
-    /// `Q_{i, r} = M_{i, r} + gamma_i P_{i, r}` for every column `r` of `G` (each `k x cols`), with
-    /// `gamma_i in GF(p61^70)` hashed from the commitments above.
-    pub masked_coeffs: Vec<Vec<Ring71Coeff>>,
+    /// `share_keys[j] = A'_j P_i(x_j) + F_{i, j}` (`k' x cols`): a Module-LWE sample under seat `j`'s
+    /// own matrix whose secret is seat `j`'s share, uniform in `R_q`, and whose error is short.
+    /// `A'_j` has more rows than columns, so the key has one opening.
+    pub share_keys: Vec<Vec<Ring71Coeff>>,
+    pub proof: DealerSharingProof,
     /// Per-seat post-quantum public key authenticating DKG and release messages.
     pub auth_pk: PqPublicKey,
     /// Signature over every field above (`H-01`).
@@ -1372,10 +1487,6 @@ pub struct SeatDkgPrivatePackage {
     /// `P_from(x_to) = sum_r G[to, r] P_{from, r}` with `P_{from, 0} = S_from`: uniform in
     /// `R_q^{k x cols}` jointly over any set of seats too small to reconstruct.
     pub s_share: Vec<Ring71Coeff>,
-    /// `M_from(x_to)`, the receiving seat's evaluation of the dealer's uniform mask polynomial.
-    pub mask_share: Vec<Ring71Coeff>,
-    /// Blinding nonce of `share_commitments[to_seat]`.
-    pub blind: [u8; 32],
     /// Post-quantum signature by `from_seat`'s `auth_sk` over this package and its broadcast (`H-01`).
     pub package_sig: PqSignature,
     /// Self-delivered per-seat signing key (`Some` iff `from_seat == to_seat`).
@@ -1388,7 +1499,6 @@ impl fmt::Debug for SeatDkgPrivatePackage {
             .field("from_seat", &self.from_seat)
             .field("to_seat", &self.to_seat)
             .field("s_share", &"<redacted>")
-            .field("mask_share", &"<redacted>")
             .finish()
     }
 }
@@ -1396,9 +1506,28 @@ impl fmt::Debug for SeatDkgPrivatePackage {
 impl Drop for SeatDkgPrivatePackage {
     fn drop(&mut self) {
         zeroize_rings(&mut self.s_share);
-        zeroize_rings(&mut self.mask_share);
-        zeroize_bytes(&mut self.blind);
     }
+}
+
+/// A seat's complaint about a dealer: the dealer's signed package, published under the seat's own
+/// signature. [`dkg_judge_complaint`] decides it from the signed broadcasts alone. It convicts the
+/// dealer when the dealer signed the package and the package misses the share key the dealer
+/// published for that seat; otherwise it convicts the complainer, who signed it. Publishing the
+/// package reveals one share of that dealer's polynomial, the complainer's own.
+///
+/// A package that never arrived, or arrived unsigned, proves nothing and supports no complaint: the
+/// seat can only say so. Nothing here settles that case. Having the dealer publish the package
+/// would give everyone that seat's share of the dealer's secret, which is one share too many when
+/// the seat is honest and `t - 1` others are not.
+///
+/// The verdict is relative to the broadcasts the judge holds. A dealer that signs two broadcasts,
+/// deals a bad package under one and shows the judge the other, has the complainer convicted: the
+/// DKG needs a broadcast channel on which every party and every judge see the same broadcasts.
+#[derive(Clone, Debug)]
+pub struct DkgComplaint {
+    pub complainer: usize,
+    pub package: SeatDkgPrivatePackage,
+    pub complaint_sig: PqSignature,
 }
 
 /// What a `SecGatedRelease` seat has released and consumed.
@@ -1527,13 +1656,17 @@ impl SeatSecretShare {
     }
 }
 
-/// Master public key `mpk = sum_i B_i` and per-seat post-quantum share verification keys.
+/// Master public key `mpk = sum_i B_i`, per-seat post-quantum share verification keys, and the
+/// seats' share keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MasterPublicKey {
     /// `k x m_s` master Module-LWE matrix `B = sum_{i=0}^{N-1} B_i = A * S + E`.
     pub b_master: Vec<Ring71Coeff>,
     /// Per-seat post-quantum signature verification keys (`N` keys, verified by PoP during DKG).
     pub seat_auth_pks: Vec<PqPublicKey>,
+    /// `seat_share_keys[j] = sum_i T_{i, j} = A'_j S^{(j)} + F^{(j)}` (`k' x m_s`), the key a release
+    /// share of seat `j` is checked against.
+    pub seat_share_keys: Vec<Vec<Ring71Coeff>>,
 }
 
 impl MasterPublicKey {
@@ -1603,22 +1736,26 @@ pub fn dkg_deal_seat_with_rng(
     dkg_deal(&params.dkg_frame(), seat_idx, rng)
 }
 
-/// Publicly derive [`MasterPublicKey`] (`mpk = sum_i B_i`) from the `N` DKG broadcasts, checking each
-/// dealer's signature and its proof of a short opening of `B_i`.
+/// Publicly derive [`MasterPublicKey`] (`mpk = sum_i B_i` and the seats' share keys) from the `N`
+/// DKG broadcasts, checking each dealer's signature and its proof that its share keys hold a sharing
+/// of the short secret behind its `B_i`. A signed broadcast whose proof fails is
+/// [`GateReleaseError::InvalidDkgContribution`] and is itself the evidence.
 pub fn dkg_derive_master_public_key(
     params: &SecGatedParams,
     broadcasts: &[SeatDkgBroadcast],
 ) -> Result<MasterPublicKey, GateReleaseError> {
-    let (b_master, seat_auth_pks) = dkg_master_key(&params.dkg_frame(), broadcasts)?;
+    let (b_master, seat_auth_pks, seat_share_keys) = dkg_master_key(&params.dkg_frame(), broadcasts)?;
     Ok(MasterPublicKey {
         b_master,
         seat_auth_pks,
+        seat_share_keys,
     })
 }
 
-/// Check all `N` incoming DKG packages for `seat_idx` against their dealers' signed commitments and
-/// masked sharing polynomials, naming any dealer whose package fails, and return the seat's
-/// aggregated share.
+/// Check all `N` incoming DKG packages for `seat_idx` against the share keys their dealers
+/// published for it, naming a dealer whose signed package misses its key
+/// ([`dkg_complain_seat`] turns that into evidence anyone can check), and return the seat's
+/// aggregated share. The dealers' proofs are checked by [`dkg_derive_master_public_key`].
 pub fn dkg_finalize_seat(
     params: &SecGatedParams,
     seat_idx: usize,
@@ -1635,6 +1772,29 @@ pub fn dkg_finalize_seat(
         auth_sk,
         release_state: Mutex::new(SeatReleaseState::default()),
     })
+}
+
+/// Seat `seat_idx` publishes the package it received from `dealer` as a signed [`DkgComplaint`].
+pub fn dkg_complain_seat(
+    params: &SecGatedParams,
+    seat_idx: usize,
+    dealer: usize,
+    incoming: &[SeatDkgPrivatePackage],
+    rng: &mut XofRng,
+) -> Result<DkgComplaint, GateReleaseError> {
+    dkg_complain(&params.dkg_frame(), seat_idx, dealer, incoming, rng)
+}
+
+/// The seat a [`DkgComplaint`] convicts, from the signed broadcasts and the complaint alone: the
+/// dealer when it signed a package for the complainer that misses the share key it published for
+/// that seat, and otherwise the complainer. A complaint or broadcast that is not signed by its seat
+/// is [`GateReleaseError::UnauthenticatedDkgMessage`] and convicts nobody.
+pub fn dkg_judge_complaint(
+    params: &SecGatedParams,
+    broadcasts: &[SeatDkgBroadcast],
+    complaint: &DkgComplaint,
+) -> Result<usize, GateReleaseError> {
+    dkg_judge(&params.dkg_frame(), broadcasts, complaint)
 }
 
 /// Convenience helper executing the full dealer-free `N`-seat linear DKG ceremony in memory using
@@ -1814,9 +1974,19 @@ pub(crate) fn extract_partial_checked_with_rng(
 
 /// Check a single seat's release share: its post-quantum signature FIRST (`M2` zero-framing: an
 /// unsigned or altered share returns [`GateReleaseError::UnauthenticatedPartialShare`] and never
-/// names the seat), then that the seat signed a share of the right shape for `gate_id`
-/// ([`GateReleaseError::IdentifiableAbort`] otherwise). Whether `z_s` lies on the sharing polynomial
-/// is not decidable from one field share; [`aggregate_condition_key`] decides it for a set of shares.
+/// names the seat), then that the seat signed it for `gate_id` (a share signed for another condition
+/// is [`GateReleaseError::ShareForAnotherCondition`] and names nobody: anyone can show a seat's
+/// honest share for one condition where another is asked for), then that the share opens the seat's
+/// share key at `phi(id)`: `||T^{(j)} phi(id) - A'_j z||_inf <= release_share_bound`.
+///
+/// A share signed for `gate_id` that fails the last check is
+/// [`GateReleaseError::IdentifiableAbort`], and the share with its signature is the evidence:
+/// anyone holding the same `mpk` repeats this check. The signature does not cover `mpk`, so the
+/// evidence is only as good as the agreement on the DKG broadcasts `mpk` was derived from. An honest
+/// seat's share passes, because the seat checked at setup that its summed share opens its summed
+/// key within `N eta` per column. A share that passes is the sharing's own `S^{(j)} phi(id)`: a
+/// second opening of the projected key would give a short vector in the lattice of `A'_j`
+/// ([`SecGatedParams::share_key_rank`]).
 pub fn verify_partial_share(
     params: &SecGatedParams,
     mpk: &MasterPublicKey,
@@ -1824,8 +1994,14 @@ pub fn verify_partial_share(
     partial: &PartialExtractionShare,
 ) -> Result<(), GateReleaseError> {
     let k = params.profile.module_rank();
+    let m_s = params.profile.selector_columns();
+    let kp = params.share_key_rank;
     let culprit = partial.seat_idx;
-    if culprit >= params.sharing.rows || mpk.seat_auth_pks.len() != params.sharing.rows {
+    if culprit >= params.sharing.rows
+        || mpk.seat_auth_pks.len() != params.sharing.rows
+        || mpk.seat_share_keys.len() != params.sharing.rows
+        || mpk.seat_share_keys[culprit].len() != kp * m_s
+    {
         return Err(GateReleaseError::InsufficientOrInvalidQuorum);
     }
     // M-09: reject malformed shapes neutrally BEFORE expensive hashing and PQ verification.
@@ -1839,6 +2015,11 @@ pub fn verify_partial_share(
         });
     }
     if partial.gate_id != *gate_id {
+        return Err(GateReleaseError::ShareForAnotherCondition { seat: culprit });
+    }
+    let supp = params.cover_free_support(gate_id);
+    let key_id = project_columns(&mpk.seat_share_keys[culprit], kp, m_s, &supp);
+    if !share_opens_key(&params.share_a_ntt[culprit], kp, k, 1, &key_id, &partial.z_s, params.release_share_bound) {
         return Err(GateReleaseError::IdentifiableAbort { culprit });
     }
     Ok(())
@@ -1846,14 +2027,14 @@ pub fn verify_partial_share(
 
 /// Aggregate `>= t` release shares into **one** compact `O(1)` [`ConditionDecryptionKey`].
 ///
-/// Every share's signature is checked first ([`verify_partial_share`]). Then, over the
-/// reconstructing subsets of the shares in canonical order, the key
-/// `sk = Delta^{-1} sum lambda_j z_S^{(j)}` is interpolated and the first one that opens the master
-/// key (`||sk||_inf <= key_s_bound`, `||B phi(id) - A sk||_inf <= key_e_bound`) is returned. Any
-/// subset of seats whose shares lie on the sharing polynomial yields `S * phi(id)`, which opens it;
-/// any key that opens it equals `S * phi(id)` (two would differ by a short `d` with `A d` short, a
-/// Module-SIS solution). So the result is the key whenever some reconstructing subset of the shares
-/// is on the polynomial, and otherwise [`GateReleaseError::InconsistentReleaseShares`].
+/// Every share is checked first ([`verify_partial_share`]): a share its seat did not sign stops
+/// the aggregation without naming anyone, and a signed share that does not open its seat's key
+/// stops it with [`GateReleaseError::IdentifiableAbort`] naming the seat (the caller drops that
+/// share and keeps the evidence). Shares that pass are the sharing's own, so the first
+/// reconstructing set of them interpolates `sk = Delta^{-1} sum lambda_j z_S^{(j)} = S * phi(id)`.
+/// The key is still checked against the master key (`||sk||_inf <= key_s_bound`,
+/// `||B phi(id) - A sk||_inf <= key_e_bound`); [`GateReleaseError::InconsistentReleaseShares`] would
+/// mean a setup whose dealer proofs were not verified.
 pub fn aggregate_condition_key(
     params: &SecGatedParams,
     mpk: &MasterPublicKey,
@@ -1876,20 +2057,18 @@ pub fn aggregate_condition_key(
     }
 
     let k = params.profile.module_rank();
-    let b_id = mpk.condition_syndrome(params, &gate_id);
-    let delta_inv = fp_from_signed(params.sharing.clearing_delta).inverse();
-    let found = for_each_reconstructing_subset(&params.sharing, &active_seats, |subset, lambdas| {
-        let mut sk_vec = vec![Ring71Coeff::ZERO; k];
-        for (&idx, &lam) in subset.iter().zip(lambdas) {
-            add_scaled_matrix_in_place(&mut sk_vec, &ordered[idx].z_s, lam);
-        }
-        let sk_vec: Vec<Ring71Coeff> = sk_vec.iter().map(|r| r.scale(delta_inv)).collect();
-        condition_key_opens(params, &b_id, &sk_vec).then_some(sk_vec)
-    });
-    match found {
-        Some(sk_vec) => Ok(ConditionDecryptionKey { gate_id, sk_vec }),
-        None => Err(GateReleaseError::InconsistentReleaseShares),
+    let lambdas = params.sharing.reconstruction_weights(&active_seats)?;
+    let mut sk_vec = vec![Ring71Coeff::ZERO; k];
+    for (p, &lam) in ordered.iter().zip(&lambdas) {
+        add_scaled_matrix_in_place(&mut sk_vec, &p.z_s, lam);
     }
+    let delta_inv = fp_from_signed(params.sharing.clearing_delta).inverse();
+    let sk_vec: Vec<Ring71Coeff> = sk_vec.iter().map(|r| r.scale(delta_inv)).collect();
+    let b_id = mpk.condition_syndrome(params, &gate_id);
+    if !condition_key_opens(params, &b_id, &sk_vec) {
+        return Err(GateReleaseError::InconsistentReleaseShares);
+    }
+    Ok(ConditionDecryptionKey { gate_id, sk_vec })
 }
 
 /// `sk` opens the master key at `b_id = B * phi(id)`: `||sk||_inf <= key_s_bound` and
@@ -1975,36 +2154,125 @@ struct DkgFrame<'a> {
     eta: i64,
     a_ntt: &'a [Ring71Ntt],
     sharing: &'a SecSharingMatrix,
+    /// Rows `k'` of every seat's share-key matrix.
+    kp: usize,
+    /// `A'_j in R_q^{k' x k}` in NTT form, row-major, for every seat `j`.
+    share_a_ntt: &'a [Vec<Ring71Ntt>],
+    proof: DealerProofSystem<'a>,
 }
 
-/// Attempts at the rejection-sampled proof of a short opening; each succeeds with probability
-/// about `1/e`, so all fail with probability `(1 - 1/e)^256 < 2^-169`.
-const POK_MAX_ATTEMPTS: usize = 256;
+/// How a dealer proves its sharing: the amortized binary-challenge protocol over the `m_s` columns of
+/// `SecGatedRelease`, or one `LNP-Lite` proof for the single column of `DRGWIBE1`.
+#[derive(Clone, Copy)]
+enum DealerProofSystem<'a> {
+    Amortized(AmortizedProofParams),
+    Lnp { shape: &'a LnpLiteShape, crs: &'a LnpLiteCrs },
+}
+
+/// Parameters of [`AmortizedSharingProof`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmortizedProofParams {
+    /// Parallel repetitions: the knowledge error is `2^-reps` per shared column.
+    pub reps: usize,
+    /// `cols * eta`, which bounds `||X c||_inf` for a binary challenge column `c` and `||X||_inf <= eta`.
+    pub beta: u64,
+    /// Mask width of the responses for the secret and its key error.
+    pub gamma_s: u64,
+    /// Mask width of the responses for the seats' share-key errors.
+    pub gamma_f: u64,
+}
+
+impl AmortizedProofParams {
+    /// `gamma = REJECTION_RATIO * beta * (masked coefficients)`: each of the two boxes accepts with
+    /// probability about `e^(-1 / REJECTION_RATIO)`.
+    const REJECTION_RATIO: u64 = 8;
+
+    fn new(tier: SecurityTier, k: usize, kp: usize, cols: usize, eta: u64, n_seats: usize) -> Option<Self> {
+        let reps = match tier {
+            SecurityTier::Standard128 => 128usize,
+            SecurityTier::Everyday80 => 80usize,
+        };
+        let beta = (cols as u64).checked_mul(eta)?;
+        let n_s = u64::try_from(2usize.checked_mul(k)?.checked_mul(reps)?.checked_mul(DEG71)?).ok()?;
+        let n_f = u64::try_from(n_seats.checked_mul(kp)?.checked_mul(reps)?.checked_mul(DEG71)?).ok()?;
+        let gamma_s = beta.checked_mul(n_s)?.checked_mul(Self::REJECTION_RATIO)?;
+        let gamma_f = beta.checked_mul(n_f)?.checked_mul(Self::REJECTION_RATIO)?;
+        (beta > 0 && gamma_s < QUARTER_MODULUS && gamma_f < QUARTER_MODULUS).then_some(Self {
+            reps,
+            beta,
+            gamma_s,
+            gamma_f,
+        })
+    }
+
+    /// Largest accepted `||Q_0||_inf` and `||Z_E||_inf`.
+    pub const fn accept_s(&self) -> u64 {
+        self.gamma_s - self.beta
+    }
+
+    /// Largest accepted `||Z_{F, j}||_inf`.
+    pub const fn accept_f(&self) -> u64 {
+        self.gamma_f - self.beta
+    }
+
+    /// Bound on `||S_i||_inf` and `||E_i||_inf` of the opening an accepting dealer knows (the
+    /// difference of two accepted responses).
+    pub const fn secret_bound(&self) -> u64 {
+        2 * self.accept_s()
+    }
+
+    /// Bound on the error of every share key an accepting dealer published.
+    pub const fn key_error_bound(&self) -> u64 {
+        2 * self.accept_f()
+    }
+}
+
+/// Attempts at a rejection-sampled sharing proof; all fail with probability below `2^-64`.
+const SHARING_PROOF_MAX_ATTEMPTS: usize = 64;
+
+/// Largest accepted `LNP-Lite` dealer proof.
+pub const MAX_DKG_LNP_PROOF_BYTES: usize = 1024 * 1024;
 
 impl DkgFrame<'_> {
     fn len(&self) -> usize {
         self.k * self.cols
     }
 
-    /// `(beta, gamma_1)` of [`ShortOpeningProof`]: `beta = 2 ||c||_1 eta` bounds `||c x||_inf` for
-    /// `||x||_inf <= eta`, and `gamma_1 = beta * (2 k cols 70)` makes the acceptance probability
-    /// `((2 (gamma_1 - beta) + 1) / (2 gamma_1 + 1))^(2 k cols 70)` about `1/e`.
-    fn pok_bounds(&self) -> Result<(u64, u64), GateReleaseError> {
-        let beta = 2u64
-            .checked_mul(self.tier.chal71_l1())
-            .and_then(|v| v.checked_mul(self.eta as u64))
-            .ok_or(GateReleaseError::InvalidParameters)?;
-        let coeffs = (2 * self.len() * DEG71) as u64;
-        let gamma_1 = beta.checked_mul(coeffs).ok_or(GateReleaseError::InvalidParameters)?;
-        if gamma_1 >= QUARTER_MODULUS {
-            return Err(GateReleaseError::InvalidParameters);
-        }
-        Ok((beta, gamma_1))
+    fn key_len(&self) -> usize {
+        self.kp * self.cols
     }
 }
 
-/// One dealer's step: sample `(S_i, E_i)`, publish `B_i` with its proof of a short opening, share
-/// `S_i` with uniform coefficients, and commit to and mask the sharing polynomial.
+/// `A'_j (sum_r G[j, r] coeffs[r])` for `k x width` matrices `coeffs`: the image of seat `j`'s
+/// evaluation under its own share-key matrix.
+fn seat_key_image(frame: &DkgFrame<'_>, seat: usize, width: usize, coeffs: &[Vec<Ring71Coeff>]) -> Vec<Ring71Coeff> {
+    let mut at_seat = eval_sharing_row(frame.sharing, seat, coeffs);
+    let image = mul_rect_matrix(&frame.share_a_ntt[seat], frame.kp, frame.k, width, &at_seat, None);
+    zeroize_rings(&mut at_seat);
+    image
+}
+
+/// `share` opens the share key `key = M share + F` with `||F||_inf <= bound`, for the seat's
+/// share-key matrix `M` (`share_a_ntt`).
+fn share_opens_key(
+    share_a_ntt: &[Ring71Ntt],
+    kp: usize,
+    k: usize,
+    cols: usize,
+    key: &[Ring71Coeff],
+    share: &[Ring71Coeff],
+    bound: u64,
+) -> bool {
+    if key.len() != kp * cols || share.len() != k * cols {
+        return false;
+    }
+    let image = mul_rect_matrix(share_a_ntt, kp, k, cols, share, None);
+    key.iter().zip(&image).all(|(t, a)| t.sub(a).norm_inf() <= bound)
+}
+
+/// One dealer's step: sample `(S_i, E_i)` and the uniform coefficients of its sharing polynomial,
+/// publish `B_i` and every seat's share key, and prove that the keys hold a sharing of the short
+/// secret behind `B_i`.
 fn dkg_deal(
     frame: &DkgFrame<'_>,
     seat_idx: usize,
@@ -2015,82 +2283,56 @@ fn dkg_deal(
     if seat_idx >= n {
         return Err(GateReleaseError::InvalidParameters);
     }
-    let (k, cols, len) = (frame.k, frame.cols, frame.len());
+    let (k, kp, cols, len) = (frame.k, frame.kp, frame.cols, frame.len());
 
-    let mut s_i = sample_bounded_matrix(rng, k, cols, frame.eta);
+    let s_i = sample_bounded_matrix(rng, k, cols, frame.eta);
     let mut e_i = sample_bounded_matrix(rng, k, cols, frame.eta);
     let b_i = mul_a_matrix_plus_e(frame.a_ntt, k, cols, &s_i, &e_i);
 
     let auth_params = PqAdaptorParams::with_crs_seed(frame.tier, *frame.crs_seed);
-    let (auth_pk, auth_sk) = PqSecretKey::keygen_with_rng(auth_params, rng)
-        .map_err(|_| GateReleaseError::InvalidParameters)?;
-    let pok = prove_short_opening(frame, seat_idx, &auth_pk, &b_i, &s_i, &e_i, rng);
-    zeroize_rings(&mut e_i);
-    let pok = match pok {
-        Ok(pok) => pok,
-        Err(e) => {
-            zeroize_rings(&mut s_i);
-            return Err(e);
-        }
-    };
+    let keygen = PqSecretKey::keygen_with_rng(auth_params, rng);
 
-    // The sharing polynomial `P_i` (coefficient `0` is `S_i`, the others uniform in `R_q`) and the
-    // mask polynomial `M_i` (every coefficient uniform), one `k x cols` matrix per column of `G`.
+    // The sharing polynomial `P_i` (coefficient `0` is `S_i`, the others uniform in `R_q`), one
+    // `k x cols` matrix per column of `G`; seat `j`'s share `P_i(x_j)` and its key
+    // `A'_j P_i(x_j) + F_{i, j}`.
     let mut poly: Vec<Vec<Ring71Coeff>> = Vec::with_capacity(g_cols);
     poly.push(s_i);
     for _ in 1..g_cols {
         poly.push(sample_uniform_matrix(rng, len));
     }
-    let mut mask: Vec<Vec<Ring71Coeff>> = (0..g_cols).map(|_| sample_uniform_matrix(rng, len)).collect();
-
-    let mut evals = Vec::with_capacity(n);
-    let mut share_commitments = Vec::with_capacity(n);
-    for to_seat in 0..n {
-        let s_share = eval_sharing_row(frame.sharing, to_seat, &poly);
-        let mask_share = eval_sharing_row(frame.sharing, to_seat, &mask);
-        let mut blind = [0u8; 32];
-        rng.fill(&mut blind);
-        share_commitments.push(share_commitment(frame, seat_idx, to_seat, &blind, &s_share, &mask_share));
-        evals.push((s_share, mask_share, blind));
-    }
-    let gamma_ntt = mask_challenge(frame, seat_idx, &auth_pk, &b_i, &pok, &share_commitments).to_ntt();
-    let masked_coeffs: Vec<Vec<Ring71Coeff>> = mask
-        .iter()
-        .zip(&poly)
-        .map(|(m_r, p_r)| {
-            m_r.iter()
-                .zip(p_r)
-                .map(|(m, p)| m.add(&gamma_ntt.mul(&p.to_ntt()).reduce()))
-                .collect()
-        })
+    let mut key_errs: Vec<Vec<Ring71Coeff>> =
+        (0..n).map(|_| sample_dealer_key_error(rng, kp, cols, frame.eta)).collect();
+    let mut shares: Vec<Vec<Ring71Coeff>> = (0..n).map(|j| eval_sharing_row(frame.sharing, j, &poly)).collect();
+    let share_keys: Vec<Vec<Ring71Coeff>> = (0..n)
+        .map(|j| mul_rect_matrix(&frame.share_a_ntt[j], kp, k, cols, &shares[j], Some(&key_errs[j])))
         .collect();
-    for coeff in poly.iter_mut().chain(mask.iter_mut()) {
-        zeroize_rings(coeff);
-    }
 
-    let bcast_digest = dkg_broadcast_auth_digest(
-        frame,
-        seat_idx,
-        &b_i,
-        &pok,
-        &share_commitments,
-        &masked_coeffs,
-        &auth_pk,
-    );
+    let dealt = keygen.map_err(|_| GateReleaseError::InvalidParameters).and_then(|(auth_pk, auth_sk)| {
+        let stmt = dealer_statement_digest(frame, seat_idx, &auth_pk, &b_i, &share_keys);
+        let proof = prove_dealer_sharing(frame, &stmt, &b_i, &share_keys, &poly, &e_i, &key_errs, rng)?;
+        Ok((auth_pk, auth_sk, stmt, proof))
+    });
+    for m in poly.iter_mut().chain(key_errs.iter_mut()) {
+        zeroize_rings(m);
+    }
+    zeroize_rings(&mut e_i);
+    let (auth_pk, auth_sk, stmt, proof) = match dealt {
+        Ok(v) => v,
+        Err(e) => {
+            for s in shares.iter_mut() {
+                zeroize_rings(s);
+            }
+            return Err(e);
+        }
+    };
+
+    let bcast_digest = dkg_broadcast_auth_digest(frame, seat_idx, &stmt, &proof);
     let auth_pop_sig = pq_sign_with_rng(&auth_sk, &bcast_digest, rng)
         .map_err(|_| GateReleaseError::InvalidParameters)?;
 
     let mut packages = Vec::with_capacity(n);
-    for (to_seat, (s_share, mask_share, blind)) in evals.into_iter().enumerate() {
-        let pkg_digest = dkg_package_auth_digest(
-            frame,
-            seat_idx,
-            to_seat,
-            &bcast_digest,
-            &blind,
-            &s_share,
-            &mask_share,
-        );
+    for (to_seat, s_share) in shares.into_iter().enumerate() {
+        let pkg_digest = dkg_package_auth_digest(frame, seat_idx, to_seat, &bcast_digest, &s_share);
         let package_sig = pq_sign_with_rng(&auth_sk, &pkg_digest, rng)
             .map_err(|_| GateReleaseError::InvalidParameters)?;
         packages.push(SeatDkgPrivatePackage {
@@ -2098,8 +2340,6 @@ fn dkg_deal(
             from_seat: seat_idx,
             to_seat,
             s_share,
-            mask_share,
-            blind,
             package_sig,
             auth_sk: if to_seat == seat_idx {
                 Some(auth_sk.clone())
@@ -2114,9 +2354,8 @@ fn dkg_deal(
             ceremony_id: *frame.ceremony_id,
             seat_idx,
             b_i,
-            pok,
-            share_commitments,
-            masked_coeffs,
+            share_keys,
+            proof,
             auth_pk,
             auth_pop_sig,
         },
@@ -2124,66 +2363,69 @@ fn dkg_deal(
     ))
 }
 
-/// Shape and signature of dealer `idx`'s broadcast; returns its signed digest. A failure is
-/// [`GateReleaseError::UnauthenticatedDkgMessage`]: nothing in an unsigned message is the dealer's.
+/// The error `F_{i, j}` of one share key: `k' x cols` with coefficients in `[-eta, eta]`.
+fn sample_dealer_key_error(rng: &mut XofRng, kp: usize, cols: usize, eta: i64) -> Vec<Ring71Coeff> {
+    sample_bounded_matrix(rng, kp, cols, eta)
+}
+
+/// Shape and signature of dealer `idx`'s broadcast; returns the digest of its statement and the
+/// digest it signed. A failure is [`GateReleaseError::UnauthenticatedDkgMessage`]: nothing in an
+/// unsigned message is the dealer's.
 fn check_dkg_broadcast(
     frame: &DkgFrame<'_>,
     idx: usize,
     b: &SeatDkgBroadcast,
-) -> Result<[u8; 32], GateReleaseError> {
-    let len = frame.len();
+) -> Result<([u8; 32], [u8; 32]), GateReleaseError> {
     if b.ceremony_id != *frame.ceremony_id
         || b.seat_idx != idx
-        || b.b_i.len() != len
-        || b.pok.z_s.len() != len
-        || b.pok.z_e.len() != len
-        || b.share_commitments.len() != frame.sharing.rows
-        || b.masked_coeffs.len() != frame.sharing.cols
-        || b.masked_coeffs.iter().any(|q| q.len() != len)
+        || b.b_i.len() != frame.len()
+        || b.share_keys.len() != frame.sharing.rows
+        || b.share_keys.iter().any(|t| t.len() != frame.key_len())
     {
         return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
     }
-    let digest = dkg_broadcast_auth_digest(
-        frame,
-        idx,
-        &b.b_i,
-        &b.pok,
-        &b.share_commitments,
-        &b.masked_coeffs,
-        &b.auth_pk,
-    );
+    let stmt = dealer_statement_digest(frame, idx, &b.auth_pk, &b.b_i, &b.share_keys);
+    let digest = dkg_broadcast_auth_digest(frame, idx, &stmt, &b.proof);
     if !pq_verify(&b.auth_pk, &digest, &b.auth_pop_sig) {
         return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
     }
-    Ok(digest)
+    Ok((stmt, digest))
 }
 
-/// `mpk = sum_i B_i` and the seats' signing keys, once every broadcast is signed and every dealer's
-/// proof of a short opening verifies.
+/// `mpk = sum_i B_i`, the seats' signing keys and the seats' share keys `T^{(j)} = sum_i T_{i, j}`,
+/// once every broadcast is signed and every dealer's sharing proof verifies.
+#[allow(clippy::type_complexity)]
 fn dkg_master_key(
     frame: &DkgFrame<'_>,
     broadcasts: &[SeatDkgBroadcast],
-) -> Result<(Vec<Ring71Coeff>, Vec<PqPublicKey>), GateReleaseError> {
-    if broadcasts.len() != frame.sharing.rows {
+) -> Result<(Vec<Ring71Coeff>, Vec<PqPublicKey>, Vec<Vec<Ring71Coeff>>), GateReleaseError> {
+    let n = frame.sharing.rows;
+    if broadcasts.len() != n {
         return Err(GateReleaseError::InvalidParameters);
     }
+    let mut stmts = Vec::with_capacity(n);
     for (idx, b) in broadcasts.iter().enumerate() {
-        check_dkg_broadcast(frame, idx, b)?;
+        stmts.push(check_dkg_broadcast(frame, idx, b)?.0);
     }
     for (idx, b) in broadcasts.iter().enumerate() {
-        if !verify_short_opening(frame, idx, &b.auth_pk, &b.b_i, &b.pok) {
+        if !verify_dealer_sharing(frame, &stmts[idx], &b.b_i, &b.share_keys, &b.proof) {
             return Err(GateReleaseError::InvalidDkgContribution { culprit: idx });
         }
     }
     let mut b_master = vec![Ring71Coeff::ZERO; frame.len()];
+    let mut seat_keys = vec![vec![Ring71Coeff::ZERO; frame.key_len()]; n];
     for b in broadcasts {
         add_matrix_in_place(&mut b_master, &b.b_i);
+        for (sum, t) in seat_keys.iter_mut().zip(&b.share_keys) {
+            add_matrix_in_place(sum, t);
+        }
     }
-    Ok((b_master, broadcasts.iter().map(|b| b.auth_pk.clone()).collect()))
+    Ok((b_master, broadcasts.iter().map(|b| b.auth_pk.clone()).collect(), seat_keys))
 }
 
-/// Seat `seat_idx` checks each dealer's package against the dealer's signed broadcast (commitment,
-/// then `M(x_j) + gamma P(x_j) = Q(x_j)`) and sums the shares.
+/// Seat `seat_idx` checks each dealer's signed package against the share key the dealer published
+/// for it and sums the shares. The sum must open the sum of the keys within `N eta`; when it does
+/// not, some dealer's package misses its own key by more than `eta`, and that dealer is named.
 fn dkg_finalize(
     frame: &DkgFrame<'_>,
     seat_idx: usize,
@@ -2196,50 +2438,37 @@ fn dkg_finalize(
         return Err(GateReleaseError::InvalidParameters);
     }
     let mut s_j = vec![Ring71Coeff::ZERO; len];
+    let mut key_sum = vec![Ring71Coeff::ZERO; frame.key_len()];
     for (from_idx, pkg) in incoming.iter().enumerate() {
         let b = &broadcasts[from_idx];
-        let bcast_digest = check_dkg_broadcast(frame, from_idx, b)?;
+        let (_, bcast_digest) = check_dkg_broadcast(frame, from_idx, b)?;
         if pkg.ceremony_id != *frame.ceremony_id
             || pkg.from_seat != from_idx
             || pkg.to_seat != seat_idx
             || pkg.s_share.len() != len
-            || pkg.mask_share.len() != len
         {
             return Err(GateReleaseError::UnauthenticatedDkgMessage {
                 claimed_seat: from_idx,
             });
         }
-        let pkg_digest = dkg_package_auth_digest(
-            frame,
-            from_idx,
-            seat_idx,
-            &bcast_digest,
-            &pkg.blind,
-            &pkg.s_share,
-            &pkg.mask_share,
-        );
+        let pkg_digest = dkg_package_auth_digest(frame, from_idx, seat_idx, &bcast_digest, &pkg.s_share);
         if !pq_verify(&b.auth_pk, &pkg_digest, &pkg.package_sig) {
             return Err(GateReleaseError::UnauthenticatedDkgMessage {
                 claimed_seat: from_idx,
             });
         }
-        // Both messages are signed by the dealer: from here on a mismatch is the dealer's.
-        let commitment = share_commitment(frame, from_idx, seat_idx, &pkg.blind, &pkg.s_share, &pkg.mask_share);
-        if commitment != b.share_commitments[seat_idx] {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
-        }
-        let gamma_ntt = mask_challenge(frame, from_idx, &b.auth_pk, &b.b_i, &b.pok, &b.share_commitments).to_ntt();
-        let expected = eval_sharing_row(frame.sharing, seat_idx, &b.masked_coeffs);
-        let consistent = pkg
-            .mask_share
-            .iter()
-            .zip(&pkg.s_share)
-            .zip(&expected)
-            .all(|((m, p), q)| m.add(&gamma_ntt.mul(&p.to_ntt()).reduce()) == *q);
-        if !consistent {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
-        }
         add_matrix_in_place(&mut s_j, &pkg.s_share);
+        add_matrix_in_place(&mut key_sum, &b.share_keys[seat_idx]);
+    }
+    // Both messages of every dealer are signed: from here on a mismatch is a dealer's.
+    let total_bound = (n as u64) * (frame.eta as u64);
+    if !share_opens_key(&frame.share_a_ntt[seat_idx], frame.kp, frame.k, frame.cols, &key_sum, &s_j, total_bound) {
+        for (from_idx, pkg) in incoming.iter().enumerate() {
+            if !dealer_package_opens(frame, seat_idx, &broadcasts[from_idx].share_keys[seat_idx], &pkg.s_share) {
+                return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
+            }
+        }
+        return Err(GateReleaseError::InvalidParameters);
     }
     let Some(auth_sk) = incoming[seat_idx].auth_sk.clone() else {
         return Err(GateReleaseError::InvalidDkgContribution { culprit: seat_idx });
@@ -2248,6 +2477,84 @@ fn dkg_finalize(
         return Err(GateReleaseError::InvalidDkgContribution { culprit: seat_idx });
     }
     Ok((s_j, auth_sk))
+}
+
+/// A dealer's package for `seat` opens the key the dealer published for that seat within `eta`.
+fn dealer_package_opens(frame: &DkgFrame<'_>, seat: usize, key: &[Ring71Coeff], s_share: &[Ring71Coeff]) -> bool {
+    share_opens_key(&frame.share_a_ntt[seat], frame.kp, frame.k, frame.cols, key, s_share, frame.eta as u64)
+}
+
+/// Seat `seat_idx` publishes dealer `dealer`'s signed package under its own signature.
+fn dkg_complain(
+    frame: &DkgFrame<'_>,
+    seat_idx: usize,
+    dealer: usize,
+    incoming: &[SeatDkgPrivatePackage],
+    rng: &mut XofRng,
+) -> Result<DkgComplaint, GateReleaseError> {
+    let n = frame.sharing.rows;
+    if seat_idx >= n || dealer >= n || incoming.len() != n {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    let Some(auth_sk) = incoming[seat_idx].auth_sk.as_ref() else {
+        return Err(GateReleaseError::InvalidParameters);
+    };
+    let pkg = &incoming[dealer];
+    let package = SeatDkgPrivatePackage {
+        ceremony_id: pkg.ceremony_id,
+        from_seat: pkg.from_seat,
+        to_seat: pkg.to_seat,
+        s_share: pkg.s_share.clone(),
+        package_sig: pkg.package_sig.clone(),
+        auth_sk: None,
+    };
+    let msg = dkg_complaint_auth_digest(frame, seat_idx, &package);
+    let complaint_sig =
+        pq_sign_with_rng(auth_sk, &msg, rng).map_err(|_| GateReleaseError::InvalidParameters)?;
+    Ok(DkgComplaint {
+        complainer: seat_idx,
+        package,
+        complaint_sig,
+    })
+}
+
+/// Who a complaint convicts, from the signed broadcasts and the complaint alone.
+fn dkg_judge(
+    frame: &DkgFrame<'_>,
+    broadcasts: &[SeatDkgBroadcast],
+    complaint: &DkgComplaint,
+) -> Result<usize, GateReleaseError> {
+    let n = frame.sharing.rows;
+    let complainer = complaint.complainer;
+    if broadcasts.len() != n || complainer >= n {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    check_dkg_broadcast(frame, complainer, &broadcasts[complainer])?;
+    let pkg = &complaint.package;
+    let msg = dkg_complaint_auth_digest(frame, complainer, pkg);
+    if !pq_verify(&broadcasts[complainer].auth_pk, &msg, &complaint.complaint_sig) {
+        return Err(GateReleaseError::UnauthenticatedDkgMessage {
+            claimed_seat: complainer,
+        });
+    }
+    // The complaint is the complainer's. It convicts the dealer only with a package the dealer
+    // signed for this seat that misses the dealer's own key.
+    let dealer = pkg.from_seat;
+    if dealer >= n
+        || pkg.to_seat != complainer
+        || pkg.ceremony_id != *frame.ceremony_id
+        || pkg.s_share.len() != frame.len()
+    {
+        return Ok(complainer);
+    }
+    let (_, bcast_digest) = check_dkg_broadcast(frame, dealer, &broadcasts[dealer])?;
+    let pkg_digest = dkg_package_auth_digest(frame, dealer, complainer, &bcast_digest, &pkg.s_share);
+    if !pq_verify(&broadcasts[dealer].auth_pk, &pkg_digest, &pkg.package_sig)
+        || dealer_package_opens(frame, complainer, &broadcasts[dealer].share_keys[complainer], &pkg.s_share)
+    {
+        return Ok(complainer);
+    }
+    Ok(dealer)
 }
 
 /// `sum_r G[row, r] coeffs[r]` mod `p61`.
@@ -2266,145 +2573,350 @@ fn sample_uniform_matrix(rng: &mut XofRng, len: usize) -> Vec<Ring71Coeff> {
         .collect()
 }
 
-/// `y + c x` for `c` in NTT form.
-fn add_challenge_multiple(y: &[Ring71Coeff], c_ntt: &Ring71Ntt, x: &[Ring71Coeff]) -> Vec<Ring71Coeff> {
-    y.iter()
-        .zip(x)
-        .map(|(y, x)| y.add(&c_ntt.mul(&x.to_ntt()).reduce()))
-        .collect()
-}
-
-fn prove_short_opening(
+/// A dealer's proof for the statement digested as `stmt`.
+#[allow(clippy::too_many_arguments)]
+fn prove_dealer_sharing(
     frame: &DkgFrame<'_>,
-    seat_idx: usize,
-    auth_pk: &PqPublicKey,
+    stmt: &[u8; 32],
     b_i: &[Ring71Coeff],
-    s_i: &[Ring71Coeff],
+    share_keys: &[Vec<Ring71Coeff>],
+    poly: &[Vec<Ring71Coeff>],
     e_i: &[Ring71Coeff],
+    key_errs: &[Vec<Ring71Coeff>],
     rng: &mut XofRng,
-) -> Result<ShortOpeningProof, GateReleaseError> {
-    let (beta, gamma_1) = frame.pok_bounds()?;
-    let accept = gamma_1 - beta;
-    for _ in 0..POK_MAX_ATTEMPTS {
-        let mut y_s = sample_bounded_matrix(rng, frame.k, frame.cols, gamma_1 as i64);
-        let mut y_e = sample_bounded_matrix(rng, frame.k, frame.cols, gamma_1 as i64);
-        let w = mul_a_matrix_plus_e(frame.a_ntt, frame.k, frame.cols, &y_s, &y_e);
-        let c = short_opening_challenge(frame, seat_idx, auth_pk, b_i, &w);
-        let c_ntt = c.to_ntt();
-        let mut z_s = add_challenge_multiple(&y_s, &c_ntt, s_i);
-        let mut z_e = add_challenge_multiple(&y_e, &c_ntt, e_i);
-        zeroize_rings(&mut y_s);
-        zeroize_rings(&mut y_e);
-        if matrix_norm_inf(&z_s) <= accept && matrix_norm_inf(&z_e) <= accept {
-            return Ok(ShortOpeningProof { c, z_s, z_e });
+) -> Result<DealerSharingProof, GateReleaseError> {
+    match frame.proof {
+        DealerProofSystem::Amortized(pp) => {
+            for _ in 0..SHARING_PROOF_MAX_ATTEMPTS {
+                let (proof, accepted) = amortized_sharing_attempt(frame, &pp, stmt, poly, e_i, key_errs, rng);
+                if accepted {
+                    return Ok(DealerSharingProof::Amortized(proof));
+                }
+            }
+            Err(GateReleaseError::InvalidParameters)
         }
-        zeroize_rings(&mut z_s);
-        zeroize_rings(&mut z_e);
+        DealerProofSystem::Lnp { shape, crs } => {
+            if frame.cols != 1 {
+                return Err(GateReleaseError::InvalidParameters);
+            }
+            let mut witness = dealer_lnp_witness(poly, e_i, key_errs);
+            let mut tr = dealer_lnp_transcript(stmt);
+            let res = prove_lnp_lite(
+                crs,
+                shape,
+                &mut tr,
+                &witness,
+                |ch| dealer_lnp_statement(frame, b_i, share_keys, ch),
+                rng,
+            );
+            zeroize_rings(&mut witness);
+            let (proof, _) = res.map_err(|_| GateReleaseError::InvalidParameters)?;
+            Ok(DealerSharingProof::Lnp(proof.to_bytes(shape)))
+        }
     }
-    Err(GateReleaseError::InvalidParameters)
 }
 
-fn verify_short_opening(
+/// Whether `proof` shows that `share_keys` hold a sharing of a short secret behind `b_i`.
+fn verify_dealer_sharing(
     frame: &DkgFrame<'_>,
-    seat_idx: usize,
-    auth_pk: &PqPublicKey,
+    stmt: &[u8; 32],
     b_i: &[Ring71Coeff],
-    pok: &ShortOpeningProof,
+    share_keys: &[Vec<Ring71Coeff>],
+    proof: &DealerSharingProof,
 ) -> bool {
-    let len = frame.len();
-    let Ok((beta, gamma_1)) = frame.pok_bounds() else {
-        return false;
+    match (frame.proof, proof) {
+        (DealerProofSystem::Amortized(pp), DealerSharingProof::Amortized(proof)) => {
+            verify_amortized_sharing(frame, &pp, stmt, b_i, share_keys, proof)
+        }
+        (DealerProofSystem::Lnp { shape, crs }, DealerSharingProof::Lnp(bytes)) => {
+            if frame.cols != 1 || bytes.len() > MAX_DKG_LNP_PROOF_BYTES {
+                return false;
+            }
+            let Some(proof) = LnpLiteProof::from_bytes(shape, bytes) else {
+                return false;
+            };
+            let mut tr = dealer_lnp_transcript(stmt);
+            verify_lnp_lite(crs, shape, &mut tr, |ch| dealer_lnp_statement(frame, b_i, share_keys, ch), &proof).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// One attempt at [`AmortizedSharingProof`]: the candidate proof and whether its responses lie in
+/// the accepted boxes (a rejected candidate depends on the secrets and is never published).
+fn amortized_sharing_attempt(
+    frame: &DkgFrame<'_>,
+    pp: &AmortizedProofParams,
+    stmt: &[u8; 32],
+    poly: &[Vec<Ring71Coeff>],
+    e_i: &[Ring71Coeff],
+    key_errs: &[Vec<Ring71Coeff>],
+    rng: &mut XofRng,
+) -> (AmortizedSharingProof, bool) {
+    let (k, kp, cols, reps) = (frame.k, frame.kp, frame.cols, pp.reps);
+    let n = frame.sharing.rows;
+
+    let mut y: Vec<Vec<Ring71Coeff>> = Vec::with_capacity(poly.len());
+    y.push(sample_bounded_matrix(rng, k, reps, pp.gamma_s as i64));
+    for _ in 1..poly.len() {
+        y.push(sample_uniform_matrix(rng, k * reps));
+    }
+    let mut y_e = sample_bounded_matrix(rng, k, reps, pp.gamma_s as i64);
+    let mut y_f: Vec<Vec<Ring71Coeff>> =
+        (0..n).map(|_| sample_bounded_matrix(rng, kp, reps, pp.gamma_f as i64)).collect();
+
+    let w = mul_a_matrix_plus_e(frame.a_ntt, k, reps, &y[0], &y_e);
+    let w_seats: Vec<Vec<Ring71Coeff>> = (0..n)
+        .map(|j| {
+            let mut t = seat_key_image(frame, j, reps, &y);
+            add_matrix_in_place(&mut t, &y_f[j]);
+            t
+        })
+        .collect();
+    let w_digest = sharing_commit_digest(&w, &w_seats);
+    let chal = amortized_challenge(stmt, &w_digest, cols, reps);
+
+    let masked = |y: &[Ring71Coeff], x: &[Ring71Coeff], rows: usize| {
+        let mut z = mul_binary_challenge(x, rows, cols, &chal);
+        add_matrix_in_place(&mut z, y);
+        z
     };
-    let accept = gamma_1 - beta;
-    if b_i.len() != len
-        || pok.z_s.len() != len
-        || pok.z_e.len() != len
-        || matrix_norm_inf(&pok.z_s) > accept
-        || matrix_norm_inf(&pok.z_e) > accept
+    let q: Vec<Vec<Ring71Coeff>> = y.iter().zip(poly).map(|(y_r, p_r)| masked(&y_r[..], &p_r[..], k)).collect();
+    let z_e = masked(&y_e[..], e_i, k);
+    let z_f: Vec<Vec<Ring71Coeff>> = y_f.iter().zip(key_errs).map(|(y_j, f_j)| masked(&y_j[..], &f_j[..], kp)).collect();
+    for m in y.iter_mut().chain(y_f.iter_mut()) {
+        zeroize_rings(m);
+    }
+    zeroize_rings(&mut y_e);
+
+    let accepted = matrix_norm_inf(&q[0]) <= pp.accept_s()
+        && matrix_norm_inf(&z_e) <= pp.accept_s()
+        && z_f.iter().all(|z| matrix_norm_inf(z) <= pp.accept_f());
+    (AmortizedSharingProof { w_digest, q, z_e, z_f }, accepted)
+}
+
+fn verify_amortized_sharing(
+    frame: &DkgFrame<'_>,
+    pp: &AmortizedProofParams,
+    stmt: &[u8; 32],
+    b_i: &[Ring71Coeff],
+    share_keys: &[Vec<Ring71Coeff>],
+    proof: &AmortizedSharingProof,
+) -> bool {
+    let (k, kp, cols, reps) = (frame.k, frame.kp, frame.cols, pp.reps);
+    let n = frame.sharing.rows;
+    if proof.q.len() != frame.sharing.cols
+        || proof.q.iter().any(|q| q.len() != k * reps)
+        || proof.z_e.len() != k * reps
+        || proof.z_f.len() != n
+        || proof.z_f.iter().any(|z| z.len() != kp * reps)
     {
         return false;
     }
-    // `W = A z_S + z_E - c B_i`.
-    let c_ntt = pok.c.to_ntt();
-    let mut w = mul_a_matrix_plus_e(frame.a_ntt, frame.k, frame.cols, &pok.z_s, &pok.z_e);
-    for (w_r, b_r) in w.iter_mut().zip(b_i) {
-        *w_r = w_r.sub(&c_ntt.mul(&b_r.to_ntt()).reduce());
+    if matrix_norm_inf(&proof.q[0]) > pp.accept_s()
+        || matrix_norm_inf(&proof.z_e) > pp.accept_s()
+        || proof.z_f.iter().any(|z| matrix_norm_inf(z) > pp.accept_f())
+    {
+        return false;
     }
-    short_opening_challenge(frame, seat_idx, auth_pk, b_i, &w) == pok.c
+    let chal = amortized_challenge(stmt, &proof.w_digest, cols, reps);
+    // `W = A Q_0 + Z_E - B_i C` and `W_j = A'_j (sum_r G[j, r] Q_r) + Z_{F, j} - T_{i, j} C`.
+    let mut w = mul_a_matrix_plus_e(frame.a_ntt, k, reps, &proof.q[0], &proof.z_e);
+    sub_matrix_in_place(&mut w, &mul_binary_challenge(b_i, k, cols, &chal));
+    let w_seats: Vec<Vec<Ring71Coeff>> = (0..n)
+        .map(|j| {
+            let mut t = seat_key_image(frame, j, reps, &proof.q);
+            add_matrix_in_place(&mut t, &proof.z_f[j]);
+            sub_matrix_in_place(&mut t, &mul_binary_challenge(&share_keys[j], kp, cols, &chal));
+            t
+        })
+        .collect();
+    sharing_commit_digest(&w, &w_seats) == proof.w_digest
 }
 
-/// TurboSHAKE256 digest of a run of ring elements.
-fn digest_rings(label: &[u8], rings: &[Ring71Coeff]) -> [u8; 32] {
+/// The binary challenge matrix `C in {0, 1}^{cols x reps}` as the selected columns of each
+/// repetition, hashed from the statement and the prover's first message.
+fn amortized_challenge(stmt: &[u8; 32], w_digest: &[u8; 32], cols: usize, reps: usize) -> Vec<Vec<usize>> {
+    let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    xof.absorb(b"DRG/SEC-GATE/DKG-SHARING-CHAL/v1");
+    xof.absorb(stmt);
+    xof.absorb(w_digest);
+    (0..reps)
+        .map(|_| {
+            let mut selected = Vec::with_capacity(cols / 2 + 8);
+            let mut word = 0u64;
+            for c in 0..cols {
+                if c % 64 == 0 {
+                    word = xof.squeeze_u64();
+                }
+                if (word >> (c % 64)) & 1 == 1 {
+                    selected.push(c);
+                }
+            }
+            selected
+        })
+        .collect()
+}
+
+/// `X C` for `X` (`rows x cols`, row-major) and a binary `C` given by [`amortized_challenge`]:
+/// entry `(row, r)` is the sum of `X[row, c]` over the columns `c` selected in repetition `r`.
+fn mul_binary_challenge(x: &[Ring71Coeff], rows: usize, cols: usize, chal: &[Vec<usize>]) -> Vec<Ring71Coeff> {
+    let per_row: Vec<Vec<Ring71Coeff>> = dsig_field::par::map_range(rows, 1, |row| {
+        let x_row = &x[row * cols..(row + 1) * cols];
+        chal.iter()
+            .map(|selected| {
+                let mut acc = Ring71Coeff::ZERO;
+                for &c in selected {
+                    acc = acc.add(&x_row[c]);
+                }
+                acc
+            })
+            .collect()
+    });
+    per_row.into_iter().flatten().collect()
+}
+
+/// Digest of the first message `(W, W_1, ..., W_N)` of [`AmortizedSharingProof`].
+fn sharing_commit_digest(w: &[Ring71Coeff], w_seats: &[Vec<Ring71Coeff>]) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(label);
-    h.absorb_u64(rings.len() as u64);
-    for r in rings {
-        h.absorb(&r.to_wire_bytes());
+    h.absorb(b"DRG/SEC-GATE/DKG-SHARING-COMMIT/v1");
+    absorb_rings(&mut h, w);
+    h.absorb_u32(w_seats.len() as u32);
+    for w_j in w_seats {
+        absorb_rings(&mut h, w_j);
     }
     h.digest32()
 }
 
-fn dkg_transcript(protocol: &[u8], frame: &DkgFrame<'_>, seat_idx: usize, auth_pk: &PqPublicKey, b_i: &[Ring71Coeff]) -> Transcript {
-    let mut tr = Transcript::new(protocol);
-    tr.absorb_bytes(b"ceremony", frame.ceremony_id);
-    tr.absorb_bytes(b"crs", frame.crs_seed);
-    tr.absorb_bytes(b"dealer", &(seat_idx as u64).to_le_bytes());
-    tr.absorb_bytes(b"auth-pk", &GatePredicateWitness::vk_anchor_digest(auth_pk));
-    tr.absorb_bytes(b"b-i", &digest_rings(b"DRG/SEC-GATE/DKG-B/v1", b_i));
+fn absorb_rings(h: &mut TurboShake256, rings: &[Ring71Coeff]) {
+    h.absorb_u64(rings.len() as u64);
+    for r in rings {
+        h.absorb(&r.to_wire_bytes());
+    }
+}
+
+fn dealer_lnp_transcript(stmt: &[u8; 32]) -> Transcript {
+    let mut tr = Transcript::new(b"DRG/SEC-GATE/DKG-SHARING-LNP/v1");
+    tr.absorb_bytes(b"statement", stmt);
     tr
 }
 
-/// The challenge `c` of [`ShortOpeningProof`], from the tier's short challenge set.
-fn short_opening_challenge(
-    frame: &DkgFrame<'_>,
-    seat_idx: usize,
-    auth_pk: &PqPublicKey,
-    b_i: &[Ring71Coeff],
-    w: &[Ring71Coeff],
-) -> Ring71Coeff {
-    let mut tr = dkg_transcript(b"DRG/SEC-GATE/DKG-SHORT-OPENING/v1", frame, seat_idx, auth_pk, b_i);
-    tr.absorb_bytes(b"w", &digest_rings(b"DRG/SEC-GATE/DKG-POK-W/v1", w));
-    sample_chal71_for_tier(&mut tr, b"DRG/SEC-GATE/DKG-SHORT-OPENING", b"c", frame.tier)
-}
-
-/// The mask challenge `gamma_i in GF(p61^70)`, drawn after the dealer is bound to `B_i`, its proof
-/// and every seat's share commitment.
-fn mask_challenge(
-    frame: &DkgFrame<'_>,
-    seat_idx: usize,
-    auth_pk: &PqPublicKey,
-    b_i: &[Ring71Coeff],
-    pok: &ShortOpeningProof,
-    share_commitments: &[[u8; 32]],
-) -> Ring71Coeff {
-    let mut tr = dkg_transcript(b"DRG/SEC-GATE/DKG-MASK/v1", frame, seat_idx, auth_pk, b_i);
-    tr.absorb_bytes(b"pok-c", &pok.c.to_wire_bytes());
-    tr.absorb_bytes(b"pok-z-s", &digest_rings(b"DRG/SEC-GATE/DKG-POK-Z/v1", &pok.z_s));
-    tr.absorb_bytes(b"pok-z-e", &digest_rings(b"DRG/SEC-GATE/DKG-POK-Z/v1", &pok.z_e));
-    for c in share_commitments {
-        tr.absorb_bytes(b"share-commitment", c);
+/// The witness of the single-column dealer relation: `(S, E, F_0, ..., F_{N-1})`, then the balanced
+/// base-`2^DKG_COEFF_DIGIT_BITS` digits of every uniform coefficient `P_r` of the sharing polynomial.
+fn dealer_lnp_witness(
+    poly: &[Vec<Ring71Coeff>],
+    e_i: &[Ring71Coeff],
+    key_errs: &[Vec<Ring71Coeff>],
+) -> Vec<Ring71Coeff> {
+    let limbs = exact_decomp_params(DKG_COEFF_DIGIT_BITS).0;
+    let mut witness = Vec::new();
+    witness.extend_from_slice(&poly[0]);
+    witness.extend_from_slice(e_i);
+    for f in key_errs {
+        witness.extend_from_slice(f);
     }
-    sample_uniform71(&mut tr, b"gamma")
+    let mut digits = vec![Ring71Coeff::ZERO; limbs];
+    for p_r in &poly[1..] {
+        for elem in p_r {
+            decompose_balanced71_into(elem, DKG_COEFF_DIGIT_BITS, &mut digits);
+            witness.extend_from_slice(&digits);
+        }
+    }
+    zeroize_rings(&mut digits);
+    witness
 }
 
-/// Hiding commitment to the package `(s_share, mask_share)` from `from_seat` to `to_seat`.
-fn share_commitment(
+/// The single-column dealer relation over [`dealer_lnp_witness`], combined with uniform challenges
+/// drawn after the witness is committed: `A S + E = B` (`k` rows), and for every seat `j`
+/// `A'_j (G[j, 0] S + sum_r G[j, r] P_r) + F_j = T_j` (`k'` rows) with `P_r = sum_l 2^(b l) D_{r, l}`.
+/// The digits only name the `P_r`: whatever they are, every `T_j - F_j` is `A'_j` times the value
+/// at seat `j` of one polynomial whose constant term is the `S` that opens `B`.
+fn dealer_lnp_statement<T: WordChannel>(
     frame: &DkgFrame<'_>,
-    from_seat: usize,
-    to_seat: usize,
-    blind: &[u8; 32],
-    s_share: &[Ring71Coeff],
-    mask_share: &[Ring71Coeff],
+    b_i: &[Ring71Coeff],
+    share_keys: &[Vec<Ring71Coeff>],
+    tr: &mut T,
+) -> LnpStatement {
+    let (k, kp) = (frame.k, frame.kp);
+    let n = frame.sharing.rows;
+    let limbs = exact_decomp_params(DKG_COEFF_DIGIT_BITS).0;
+    let gamma_b: Vec<Ring71Ntt> = (0..k).map(|_| sample_uniform71(tr, b"dkg/gamma-b").to_ntt()).collect();
+    let gamma_t: Vec<Ring71Ntt> = (0..n * kp).map(|_| sample_uniform71(tr, b"dkg/gamma-t").to_ntt()).collect();
+    // `theta_j[c] = sum_rho gamma_t[j, rho] A'_j[rho, c]`.
+    let theta: Vec<Vec<Ring71Ntt>> = (0..n)
+        .map(|j| {
+            (0..k)
+                .map(|c| {
+                    let mut acc = Ring71Acc::ZERO;
+                    for rho in 0..kp {
+                        acc.add_assign(&gamma_t[j * kp + rho].mul(&frame.share_a_ntt[j][rho * k + c]));
+                    }
+                    acc.reduce().to_ntt()
+                })
+                .collect()
+        })
+        .collect();
+    let seat_combination = |col: usize, c: usize| {
+        let mut v = Ring71Coeff::ZERO.to_ntt();
+        for j in 0..n {
+            v = v.add(&theta[j][c].scale_fp(fp_from_signed(frame.sharing.get(j, col))));
+        }
+        v
+    };
+    let mut lin = Vec::with_capacity(2 * k + n * kp + (frame.sharing.cols - 1) * k * limbs);
+    for c in 0..k {
+        let mut acc = Ring71Acc::ZERO;
+        for r in 0..k {
+            acc.add_assign(&gamma_b[r].mul(&frame.a_ntt[r * k + c]));
+        }
+        lin.push(acc.reduce().to_ntt().add(&seat_combination(0, c)));
+    }
+    lin.extend_from_slice(&gamma_b);
+    lin.extend_from_slice(&gamma_t);
+    for col in 1..frame.sharing.cols {
+        for c in 0..k {
+            let v = seat_combination(col, c);
+            for l in 0..limbs {
+                lin.push(v.scale_fp(Fp::new(1u64 << (DKG_COEFF_DIGIT_BITS as usize * l))));
+            }
+        }
+    }
+    let mut rhs = Ring71Acc::ZERO;
+    for r in 0..k {
+        rhs.add_assign(&gamma_b[r].mul(&b_i[r].to_ntt()));
+    }
+    for j in 0..n {
+        for rho in 0..kp {
+            rhs.add_assign(&gamma_t[j * kp + rho].mul(&share_keys[j][rho].to_ntt()));
+        }
+    }
+    LnpStatement {
+        lin,
+        rhs: rhs.reduce(),
+        traces: Vec::new(),
+    }
+}
+
+/// What a dealer's proof is about: the ceremony, the dealer and its signing key, `B_i` and every
+/// seat's share key.
+fn dealer_statement_digest(
+    frame: &DkgFrame<'_>,
+    seat_idx: usize,
+    auth_pk: &PqPublicKey,
+    b_i: &[Ring71Coeff],
+    share_keys: &[Vec<Ring71Coeff>],
 ) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/SEC-GATE/DKG-SHARE-COMMIT/v1");
+    h.absorb(b"DRG/SEC-GATE/DKG-STATEMENT/v1");
     h.absorb(frame.ceremony_id);
     h.absorb(frame.crs_seed);
-    h.absorb_u64(from_seat as u64);
-    h.absorb_u64(to_seat as u64);
-    h.absorb(blind);
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-SHARE/v1", s_share));
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-MASK-SHARE/v1", mask_share));
+    h.absorb_u64(seat_idx as u64);
+    h.absorb(&GatePredicateWitness::vk_anchor_digest(auth_pk));
+    absorb_rings(&mut h, b_i);
+    h.absorb_u32(share_keys.len() as u32);
+    for t in share_keys {
+        absorb_rings(&mut h, t);
+    }
     h.digest32()
 }
 
@@ -2957,36 +3469,45 @@ fn mul_a_matrix_plus_e(
     x: &[Ring71Coeff],
     e: &[Ring71Coeff],
 ) -> Vec<Ring71Coeff> {
+    mul_rect_matrix(m_ntt, k, k, cols, x, Some(e))
+}
+
+/// Compute `M * X` (plus `E` when given) for `M in R_q^{rows x inner}` (NTT form, row-major),
+/// `X in R_q^{inner x cols}` and `E in R_q^{rows x cols}`.
+fn mul_rect_matrix(
+    m_ntt: &[Ring71Ntt],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    x: &[Ring71Coeff],
+    e: Option<&[Ring71Coeff]>,
+) -> Vec<Ring71Coeff> {
     let x_ntt: Vec<Ring71Ntt> = x.iter().map(Ring71Coeff::to_ntt).collect();
-    if k * cols >= 64 {
-        let rows: Vec<Vec<Ring71Coeff>> = dsig_field::par::map_range(k, 1, |r| {
-            let mut row_out = vec![Ring71Coeff::ZERO; cols];
-            for c in 0..cols {
+    let row_of = |r: usize| -> Vec<Ring71Coeff> {
+        (0..cols)
+            .map(|c| {
                 let mut acc = Ring71Acc::ZERO;
-                for mid in 0..k {
-                    acc.add_assign(&m_ntt[r * k + mid].mul(&x_ntt[mid * cols + c]));
+                for mid in 0..inner {
+                    acc.add_assign(&m_ntt[r * inner + mid].mul(&x_ntt[mid * cols + c]));
                 }
-                row_out[c] = acc.reduce().add(&e[r * cols + c]);
-            }
-            row_out
-        });
-        let mut out = Vec::with_capacity(k * cols);
-        for row_out in rows {
-            out.extend_from_slice(&row_out);
-        }
-        out
+                let v = acc.reduce();
+                match e {
+                    Some(e) => v.add(&e[r * cols + c]),
+                    None => v,
+                }
+            })
+            .collect()
+    };
+    if rows * cols >= 64 {
+        dsig_field::par::map_range(rows, 1, row_of).into_iter().flatten().collect()
     } else {
-        let mut out = vec![Ring71Coeff::ZERO; k * cols];
-        for r in 0..k {
-            for c in 0..cols {
-                let mut acc = Ring71Acc::ZERO;
-                for mid in 0..k {
-                    acc.add_assign(&m_ntt[r * k + mid].mul(&x_ntt[mid * cols + c]));
-                }
-                out[r * cols + c] = acc.reduce().add(&e[r * cols + c]);
-            }
-        }
-        out
+        (0..rows).flat_map(row_of).collect()
+    }
+}
+
+fn sub_matrix_in_place(dst: &mut [Ring71Coeff], src: &[Ring71Coeff]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d = d.sub(s);
     }
 }
 
@@ -2995,6 +3516,7 @@ fn compute_ceremony_id(
     profile: SecGatedProfile,
     crs_seed: &[u8; 32],
     sharing: &SecSharingMatrix,
+    share_key_rank: usize,
 ) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
     h.absorb(domain);
@@ -3009,36 +3531,62 @@ fn compute_ceremony_id(
     for &entry in &sharing.entries {
         h.absorb_u64(entry as u64);
     }
+    h.absorb_u32(share_key_rank as u32);
+    h.digest32()
+}
+
+/// Seat `seat`'s share-key matrix `A'_seat in R_q^{kp x k}` in NTT form, row-major.
+fn expand_share_key_matrix(domain: &[u8], crs_seed: &[u8; 32], seat: usize, kp: usize, k: usize) -> Vec<Ring71Ntt> {
+    let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    xof.absorb(domain);
+    xof.absorb(crs_seed);
+    xof.absorb_u32(seat as u32);
+    xof.absorb_u32(kp as u32);
+    xof.absorb_u32(k as u32);
+    (0..(kp * k))
+        .map(|_| Ring71Coeff(core::array::from_fn(|_| xof.squeeze_fp())).to_ntt())
+        .collect()
+}
+
+fn dealer_proof_digest(proof: &DealerSharingProof) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/DKG-PROOF/v1");
+    match proof {
+        DealerSharingProof::Amortized(p) => {
+            h.absorb(&[1]);
+            h.absorb(&p.w_digest);
+            h.absorb_u32(p.q.len() as u32);
+            for q in &p.q {
+                absorb_rings(&mut h, q);
+            }
+            absorb_rings(&mut h, &p.z_e);
+            h.absorb_u32(p.z_f.len() as u32);
+            for z in &p.z_f {
+                absorb_rings(&mut h, z);
+            }
+        }
+        DealerSharingProof::Lnp(bytes) => {
+            h.absorb(&[2]);
+            h.absorb_u64(bytes.len() as u64);
+            h.absorb(bytes);
+        }
+    }
     h.digest32()
 }
 
 fn dkg_broadcast_auth_digest(
     frame: &DkgFrame<'_>,
     seat_idx: usize,
-    b_i: &[Ring71Coeff],
-    pok: &ShortOpeningProof,
-    share_commitments: &[[u8; 32]],
-    masked_coeffs: &[Vec<Ring71Coeff>],
-    auth_pk: &PqPublicKey,
+    statement_digest: &[u8; 32],
+    proof: &DealerSharingProof,
 ) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/SEC-GATE/DKG-BCAST-AUTH/v3");
+    h.absorb(b"DRG/SEC-GATE/DKG-BCAST-AUTH/v4");
     h.absorb(frame.ceremony_id);
     h.absorb(frame.crs_seed);
     h.absorb_u64(seat_idx as u64);
-    h.absorb(&GatePredicateWitness::vk_anchor_digest(auth_pk));
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-B/v1", b_i));
-    h.absorb(&pok.c.to_wire_bytes());
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-POK-Z/v1", &pok.z_s));
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-POK-Z/v1", &pok.z_e));
-    h.absorb_u32(share_commitments.len() as u32);
-    for c in share_commitments {
-        h.absorb(c);
-    }
-    h.absorb_u32(masked_coeffs.len() as u32);
-    for q in masked_coeffs {
-        h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-MASKED-COEFF/v1", q));
-    }
+    h.absorb(statement_digest);
+    h.absorb(&dealer_proof_digest(proof));
     h.digest32()
 }
 
@@ -3047,20 +3595,33 @@ fn dkg_package_auth_digest(
     from_seat: usize,
     to_seat: usize,
     broadcast_digest: &[u8; 32],
-    blind: &[u8; 32],
     s_share: &[Ring71Coeff],
-    mask_share: &[Ring71Coeff],
 ) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/SEC-GATE/DKG-PKG-AUTH/v3");
+    h.absorb(b"DRG/SEC-GATE/DKG-PKG-AUTH/v4");
     h.absorb(frame.ceremony_id);
     h.absorb(frame.crs_seed);
     h.absorb_u64(from_seat as u64);
     h.absorb_u64(to_seat as u64);
     h.absorb(broadcast_digest);
-    h.absorb(blind);
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-SHARE/v1", s_share));
-    h.absorb(&digest_rings(b"DRG/SEC-GATE/DKG-MASK-SHARE/v1", mask_share));
+    absorb_rings(&mut h, s_share);
+    h.digest32()
+}
+
+/// What a complaining seat signs: its index and the dealer's package as it received it.
+fn dkg_complaint_auth_digest(frame: &DkgFrame<'_>, complainer: usize, pkg: &SeatDkgPrivatePackage) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/DKG-COMPLAINT/v1");
+    h.absorb(frame.ceremony_id);
+    h.absorb(frame.crs_seed);
+    h.absorb_u64(complainer as u64);
+    h.absorb_u64(pkg.from_seat as u64);
+    h.absorb_u64(pkg.to_seat as u64);
+    h.absorb(&pkg.ceremony_id);
+    absorb_rings(&mut h, &pkg.s_share);
+    let sig = pkg.package_sig.to_bytes();
+    h.absorb_u64(sig.len() as u64);
+    h.absorb(&sig);
     h.digest32()
 }
 
@@ -3221,13 +3782,31 @@ fn compute_siv_tag(sym_key: &[u8; 32], header_digest: &[u8; 32], plaintext: &[u8
 // Switches from bounded `m_s = 256` noise-free column projection (`Q <= 25`, public key release)
 // to 1-column Dual-Regev smudged partial decryption (`d^{(i)} = <s^{(i)}, U_hat> + p_dec^{(i)}`,
 // `534 B` raw) wrapped under per-seat one-time FIPS 203 `ML-KEM-1024` ephemeral keys (`eph_root`):
-// - `Q = inf` unbounded onboarding claims with zero `SelectorCollision` or Sybil matrix inversion;
+// - no bound on the number of claims from `SelectorCollision` or Sybil matrix inversion (what a
+//   claimant learns from each answer is another matter: see "Open" below);
 // - 1-column `WitnessKemMasterPk` (`22,984 B` core wire for `Standard128` `k = 43`, `256x` smaller);
 // - 1-carrier 4 bits/coeff + `Compress(48, 10)` `WitnessKemCiphertext` (`18,212 B` header);
-// - the same dealer-free DKG and Shamir sharing over `F_{p61}` as `SecGatedRelease`, so `< t` seats
-//   hold shares uniform and independent of the master secret;
+// - the same dealer-free DKG, Shamir sharing over `F_{p61}` and per-seat share keys as
+//   `SecGatedRelease`, so `< t` seats hold shares uniform and independent of the master secret;
 // - self-proving `64 B` `seed_i` court slashing (`verify_eph_seed_fault_slash`) of malformed
-//   blinded envelopes in `0` NIZKs, exposing `0` honest seats and never framing an honest seat.
+//   blinded envelopes, and of a wrong value inside a well-formed one by the seat's own
+//   `PartialDecryptionProof`, exposing `0` honest seats and never framing an honest seat.
+//
+// Open (2026-12-21), present before the share keys were added and not closed by them:
+// - A reconstruction multiplies each seat's partial decryption by that seat's integer weight
+//   `lambda_j`, flooding noise included. `t - 1` seats that complete a reconstruction of their own
+//   ciphertext with one honest seat's answer hold `Delta y + lambda_j p_j` over the integers, where
+//   `y = <s, e_u + delta_u> - <e, r_c>` is linear in the master secret with coefficients they chose.
+//   So they learn `y` modulo `|lambda_j| / gcd(|lambda_j|, Delta)`, the numerator of the seat's
+//   Lagrange coefficient, exactly, however wide `p_j` is: 64 at `(5, 8)` for the seats at
+//   `x = 2, -2, 4, -4`, which is more than the range of an honest dealer's coefficients summed over
+//   the other four seats. The test `drgwibe1_a_partial_decryption_gives_the_secret_term_modulo_
+//   its_lagrange_numerator` states it. Closing it means making the secret-dependent term a multiple
+//   of the clearing factor (key and ciphertext errors scaled by it, no rounding in `U`), which is a
+//   change to the encryption, not to the sharing.
+// - The flooding noise is `certified_smudge_ratio` times the honest secret-dependent term: 40
+//   (`CompactEveryday`) and 14 (`Standard128`) at `(2, 3)`, 3 and 2 at `(5, 8)`. That is not
+//   statistical hiding at any of them.
 
 /// Wire magic for serialized `DRGWIBE1` threshold blind Witness-KEM ciphertexts (`8 B`).
 pub const DRGWIBE1_MAGIC: &[u8; 8] = b"DRGWIBE1";
@@ -3254,14 +3833,28 @@ pub const MAX_WIBE_U_BYTES: usize = 128 * 1024;
 /// Maximum `DRGWIBE1` `Π_wf` (`LNP-Lite`) proof byte length accepted during wire decode (`256 KiB`).
 pub const MAX_WIBE_WF_PROOF_BYTES: usize = 256 * 1024;
 
+/// Balanced digit width of a seat's share inside a [`PartialDecryptionProof`]: digits lie in
+/// `(-32, 32]`, small enough to be committed as they are.
+pub const WIBE_SHARE_DIGIT_BITS: u32 = 6;
+
+/// Balanced digit width of the uniform coefficients of a sharing polynomial inside a `DRGWIBE1`
+/// dealer proof: digits lie in `(-2, 2]`. The proof bounds the `l_2` norm of its whole witness, the
+/// dealer's short secret included, so the digits are kept as short as a digit can be.
+pub const DKG_COEFF_DIGIT_BITS: u32 = 2;
+
+/// Largest accepted `LNP-Lite` proof of a partial decryption.
+pub const MAX_WIBE_PDEC_PROOF_BYTES: usize = 1024 * 1024;
+
 /// Validated public parameters for `(t, N)` Threshold Blind Witness-KEM (`DRGWIBE1`) over `Ring71`
 /// (`k = 43, eta = 4, beta = 500` for `Standard128`), including the cached `Phi71LnpLiteZk`
-/// well-formedness proof CRS `Π_wf` closing the chosen-`U` inner-product oracle (`C-02`).
+/// well-formedness proof CRS `Π_wf` closing the chosen-`U` inner-product oracle (`C-02`), the
+/// share-key matrix, and the shapes of a dealer's sharing proof and of a seat's proof of a
+/// partial decryption.
 #[derive(Clone)]
 pub struct WitnessKemParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
-    /// Canonical ceremony digest binding `(crs_seed, profile, sharing)` (`H-01`, `H-04`).
+    /// Canonical ceremony digest binding `(crs_seed, profile, sharing, share_key_rank)` (`H-01`, `H-04`).
     pub ceremony_id: [u8; 32],
     /// Verified primal-uSVP BKZ blocksize `beta` (`500` for `Standard128`, `316` for `CompactEveryday`).
     pub bkz_beta: usize,
@@ -3270,20 +3863,46 @@ pub struct WitnessKemParams {
     pub a_ntt: Vec<Ring71Ntt>,
     pub a_t_ntt: Vec<Ring71Ntt>,
     pub sharing: SecSharingMatrix,
+    /// Rows `k'` of every seat's share-key matrix: `k' - k` is the Module-SIS rank at which a seat's
+    /// share key `T^{(j)} = A'_j s^{(j)} + F^{(j)}` has one opening among errors up to the proven
+    /// bounds.
+    pub share_key_rank: usize,
+    /// Public share-key matrices `A'_j in R_q^{k' x k}` in NTT form, row-major, one per seat and
+    /// independent of one another ([`SecGatedParams::share_a_ntt`] says why).
+    pub share_a_ntt: Vec<Vec<Ring71Ntt>>,
+    /// `LNP-Lite` shape of a dealer's sharing proof over `(S_i, E_i, F_{i, 0}, ..., F_{i, N-1})` and
+    /// the digits of the uniform coefficients of its sharing polynomial.
+    pub dkg_shape: LnpLiteShape,
+    /// `||(S_i, E_i, F_{i, 0}, ...)||_2 <` this for every dealer whose proof verified.
+    pub dealer_l2_bound: u128,
     /// Worst-case per-coefficient rounding error `err_u_max` of `Compress_48` over `p61` (`4,065`).
     pub err_u_max: u128,
     /// Worst-case per-coefficient rounding error `err_v_max` of `Compress_10` over `p61` (`1.117e15`).
     pub err_v_max: u128,
     /// Bound `k * 140 * (N eta) * (2 eta + err_u_max)` on the secret-dependent term
-    /// `<s, e_u + delta_u> - <e, r_c>` of one decryption, before the clearing scalar
-    /// (a combination of partial decryptions carries `clearing_delta` times it).
+    /// `<s, e_u + delta_u> - <e, r_c>` of one decryption, before the clearing scalar, when every
+    /// dealer's secret is within `eta` (the honest dealers' part is what the flooding noise hides).
     pub decryption_secret_term_bound: u128,
-    /// Smudging noise half-width `beta_pdec` for `p_dec^{(i)} <- Uniform([-beta_pdec, beta_pdec])`.
+    /// Bound on the same term for any `N` dealers whose proofs verified:
+    /// `N * 2 * dealer_l2_bound * ceil(sqrt(70 k)) * (2 eta + err_u_max)`
+    /// (`||<a, b>||_inf <= 2 ||a||_2 ||b||_2` over `Ring71`). Decoding is budgeted for this one.
+    pub worst_case_secret_term_bound: u128,
+    /// Bound on a seat's flooding noise `p_dec^{(i)}`: it is uniform on the `2^(bits * digits)`
+    /// integers whose `pdec_digits` balanced base-`2^pdec_digit_bits` digits lie in
+    /// `(-2^(bits-1), 2^(bits-1)]`.
     pub beta_pdec: u64,
-    /// `floor(beta_pdec / decryption_secret_term_bound)` (`>= 1`, `64` unless the decoding headroom
-    /// caps it).
+    pub pdec_digit_bits: u32,
+    pub pdec_digits: usize,
+    /// `floor(beta_pdec / decryption_secret_term_bound)` (`>= 1`; at most `64`).
     pub certified_smudge_ratio: u64,
-    /// Deterministic worst-case combined 4-bit decoding noise (`< WIBE_4BIT_DECISION_RADIUS`, `0` failure).
+    /// `LNP-Lite` shape of a seat's [`PartialDecryptionProof`] over the digits of its share, its
+    /// share-key error and the digits of its flooding noise.
+    pub release_shape: LnpLiteShape,
+    /// Bound on `||d^{(i)} - <s^{(i)}, U_hat>||_inf` for a partial decryption whose proof verified.
+    pub release_noise_bound: u128,
+    /// Deterministic worst-case combined 4-bit decoding noise of any reconstructing set of partial
+    /// decryptions whose proofs verified, under any dealers whose proofs verified
+    /// (`< WIBE_4BIT_DECISION_RADIUS`, `0` failure).
     pub worst_case_decode_noise: u128,
     /// `Phi71LnpLiteZk` proof shape for ciphertext well-formedness proof `Π_wf` (`A^T r_c + e_eff = U_hat`).
     pub wf_shape: LnpLiteShape,
@@ -3291,6 +3910,8 @@ pub struct WitnessKemParams {
     pub wf_min_row_inf: u64,
     wf_crs_seed: [u8; 32],
     wf_crs_cache: Arc<OnceLock<Arc<LnpLiteCrs>>>,
+    dkg_crs_cache: Arc<OnceLock<Arc<LnpLiteCrs>>>,
+    release_crs_cache: Arc<OnceLock<Arc<LnpLiteCrs>>>,
     /// Maximum `TemporalEpoch` VDF steps verified by a seat.
     pub max_temporal_vdf_steps: u64,
     /// Optional custom predicate verifier callback.
@@ -3307,45 +3928,122 @@ impl fmt::Debug for WitnessKemParams {
             .field("crs_seed", &self.crs_seed)
             .field("bkz_beta", &self.bkz_beta)
             .field("sharing", &self.sharing)
+            .field("share_key_rank", &self.share_key_rank)
             .field("beta_pdec", &self.beta_pdec)
+            .field("certified_smudge_ratio", &self.certified_smudge_ratio)
+            .field("release_noise_bound", &self.release_noise_bound)
             .field("worst_case_decode_noise", &self.worst_case_decode_noise)
             .field("era", &self.era)
             .finish()
     }
 }
 
+/// A seat's flooding noise and the proof shape that bounds it.
+struct PdecNoise {
+    digit_bits: u32,
+    digits: usize,
+    beta: u64,
+    shape: LnpLiteShape,
+    /// `||witness||_2 <` this for a proof that verified.
+    proven_l2: u128,
+    /// Bound on the noise of a proof that verified: every digit is below `proven_l2`.
+    noise_bound: u128,
+}
+
+/// The widest flooding noise, up to `desired` and at least `floor`, whose proven bound keeps the
+/// worst reconstruction inside the decoding radius: `lwe_err + lam_l1 * noise_bound < radius`.
+/// The noise is written in `2` or `3` balanced digits so that every digit is as wide as the others:
+/// an `LNP-Lite` proof bounds the `l_2` norm of its whole witness, so a digit narrower than the
+/// rest would be bounded far above its honest width.
+#[allow(clippy::too_many_arguments)]
+fn choose_pdec_noise(
+    tier: SecurityTier,
+    k: usize,
+    kp: usize,
+    n_seats: u64,
+    eta: u64,
+    desired: u128,
+    floor: u128,
+    lwe_err: u128,
+    lam_l1: u128,
+) -> Option<PdecNoise> {
+    let limbs = exact_decomp_params(WIBE_SHARE_DIGIT_BITS).0;
+    let share_digit_max = 1u128 << (WIBE_SHARE_DIGIT_BITS - 1);
+    let key_err = (n_seats as u128) * (eta as u128);
+    let mut candidates: Vec<(u128, u32, usize, u128)> = Vec::new();
+    for digits in [2usize, 3] {
+        for bits in 7u32..=20 {
+            let span = ((1u128 << (bits as usize * digits)) - 1) / ((1u128 << bits) - 1);
+            let beta = (1u128 << (bits - 1)) * span;
+            if beta <= desired && beta >= floor.max(1) {
+                candidates.push((beta, bits, digits, span));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+    for (beta, bits, digits, span) in candidates {
+        let half = 1u128 << (bits - 1);
+        let honest_sq = (DEG71 as u128)
+            * (((k * limbs) as u128) * share_digit_max * share_digit_max
+                + (kp as u128) * key_err * key_err
+                + (digits as u128) * half * half);
+        let Some(proven_sq) = lnp_lite_proven_sq(honest_sq) else {
+            continue;
+        };
+        let proven_l2 = ceil_sqrt(proven_sq);
+        let Some(noise_bound) = proven_l2.checked_mul(span) else {
+            continue;
+        };
+        let fits = lam_l1
+            .checked_mul(noise_bound)
+            .and_then(|v| v.checked_add(lwe_err))
+            .is_some_and(|v| v < WIBE_4BIT_DECISION_RADIUS);
+        if !fits {
+            continue;
+        }
+        let segments = [
+            LnpSegment { rings: k * limbs, inf: share_digit_max as u64 },
+            LnpSegment { rings: kp, inf: key_err as u64 },
+            LnpSegment { rings: digits, inf: half as u64 },
+        ];
+        let Some(shape) = LnpLiteShape::new(tier, &segments, honest_sq) else {
+            continue;
+        };
+        let Ok(beta) = u64::try_from(beta) else {
+            continue;
+        };
+        return Some(PdecNoise {
+            digit_bits: bits,
+            digits,
+            beta,
+            shape,
+            proven_l2,
+            noise_bound,
+        });
+    }
+    None
+}
+
 impl WitnessKemParams {
-    /// Construct and validate `DRGWIBE1` parameters from a 32-byte public CRS seed, enforcing both
+    /// Construct and validate `DRGWIBE1` parameters from a 32-byte public CRS seed, enforcing
     /// primal-uSVP BKZ security (`beta >= 490` for `Standard128`, verified `500`) and deterministic
-    /// zero-failure 4-bit decoding (`worst_case_decode_noise < floor(p61 / 32) - 1`).
+    /// zero-failure 4-bit decoding (`worst_case_decode_noise < floor(p61 / 32) - 1`) for every
+    /// setup whose dealer proofs verified and every reconstructing set of partial decryptions whose
+    /// proofs verified. A policy whose reconstruction weights leave no room for that is refused.
     pub fn setup(
         profile: SecGatedProfile,
         policy: SecAccessPolicy,
         crs_seed: [u8; 32],
     ) -> Result<Self, GateReleaseError> {
         let k = profile.module_rank();
+        let tier = profile.security_tier();
         let eta_i64 = profile.short_eta();
         if eta_i64 <= 0 {
             return Err(GateReleaseError::InvalidParameters);
         }
-        let min_beta = match profile.security_tier() {
-            SecurityTier::Standard128 => 490usize,
-            SecurityTier::Everyday80 => 310usize,
-        };
-        let bkz_beta = assert_lwe_security_tier(
-            k * DEG71,
-            (k + 1) * DEG71,
-            P as u128,
-            uniform_lwe_sigma(eta_i64),
-            profile.security_tier(),
-        )
-        .map_err(|_| GateReleaseError::InvalidParameters)?;
-        if bkz_beta < min_beta {
-            return Err(GateReleaseError::InvalidParameters);
-        }
-
         let sharing = SecSharingMatrix::build(policy, &crs_seed)?;
-        let n = policy.num_seats() as u64;
+        let n_seats = policy.num_seats();
+        let n = n_seats as u64;
         let eta = eta_i64 as u64;
 
         let err_u_max = (P as u128).div_ceil(1u128 << (WIBE_COMPRESS_DU_BITS + 1));
@@ -3354,41 +4052,95 @@ impl WitnessKemParams {
         let master_secret_bound = (n as u128) * (eta as u128);
         // `v_hat - sum_i lambda_i d^{(i)} = Delta (<e, r_c> - <s, e_u + delta_u>) + e_v + delta_v
         //   + Encode(m_rand) - sum_i lambda_i p_dec^{(i)}`.
+        let ct_err = 2 * (eta as u128) + err_u_max;
         let decryption_secret_term_bound = (k as u128)
             .checked_mul(RING71_INF_EXPANSION)
             .and_then(|v| v.checked_mul(master_secret_bound))
-            .and_then(|v| v.checked_mul(2 * (eta as u128) + err_u_max))
+            .and_then(|v| v.checked_mul(ct_err))
             .ok_or(GateReleaseError::InvalidParameters)?;
-        let lwe_err = delta
-            .checked_mul(decryption_secret_term_bound)
-            .and_then(|v| v.checked_add(eta as u128))
-            .and_then(|v| v.checked_add(err_v_max))
-            .ok_or(GateReleaseError::InvalidParameters)?;
-        if lwe_err >= WIBE_4BIT_DECISION_RADIUS {
-            return Err(GateReleaseError::InvalidParameters);
-        }
-
-        let headroom = WIBE_4BIT_DECISION_RADIUS - lwe_err;
         let lam_l1 = (sharing.max_lambda_l1 as u128).max(1);
-        let max_safe_pdec = headroom / (2 * lam_l1);
         let secret_term = decryption_secret_term_bound.max(1);
         let desired_pdec = decryption_secret_term_bound.max(1u128 << 24).saturating_mul(64);
-        // Fail closed if the headroom cannot flood the secret-dependent term at least once.
-        if max_safe_pdec < secret_term {
-            return Err(GateReleaseError::InvalidParameters);
-        }
-        let beta_pdec_u128 = desired_pdec.min(max_safe_pdec).max(1);
-        let certified_smudge_ratio = u64::try_from(beta_pdec_u128 / secret_term).unwrap_or(u64::MAX);
-        let beta_pdec = u64::try_from(beta_pdec_u128).map_err(|_| GateReleaseError::InvalidParameters)?;
 
-        let worst_case_decode_noise = lwe_err
-            .checked_add(
-                lam_l1
-                    .checked_mul(beta_pdec_u128)
-                    .ok_or(GateReleaseError::InvalidParameters)?,
-            )
+        // The share-key rank `k'`, the dealer-proof shape, the flooding noise and the release-proof
+        // shape depend on one another through the proven norms; iterate to the least `k'` that binds.
+        // The dealers' proofs give `T^{(j)} = A'_j sigma_j + F^{(j)}` with `sigma_j` the sharing's
+        // value at seat `j` and `||F^{(j)}||_2 < N dealer_l2_bound`; a seat's partial-decryption
+        // proof gives `T^{(j)} = A'_j s + f` with `||f||_2` below its proven bound. Were
+        // `s != sigma_j`, `A'_j (s - sigma_j) = F^{(j)} - f` would be a vector of norm below the sum
+        // of the two bounds in the lattice of `A'_j`: a Module-SIS solution of rank `k' - k`.
+        let mut kp = k + 1;
+        let mut chosen = None;
+        for _ in 0..16 {
+            let short_rings = 2 * k + n_seats * kp;
+            let digit_rings = (sharing.cols - 1) * k * exact_decomp_params(DKG_COEFF_DIGIT_BITS).0;
+            let digit_max = 1u64 << (DKG_COEFF_DIGIT_BITS - 1);
+            let dkg_bound_sq = (DEG71 as u128)
+                * ((eta as u128) * (eta as u128) * (short_rings as u128)
+                    + (digit_max as u128) * (digit_max as u128) * (digit_rings as u128));
+            let mut dkg_segments = vec![LnpSegment { rings: short_rings, inf: eta }];
+            if digit_rings > 0 {
+                dkg_segments.push(LnpSegment { rings: digit_rings, inf: digit_max });
+            }
+            let dkg_shape = LnpLiteShape::new(tier, &dkg_segments, dkg_bound_sq)
+                .ok_or(GateReleaseError::InvalidParameters)?;
+            let dealer_l2_bound = ceil_sqrt(dkg_shape.s_proven_sq);
+            let worst_case_secret_term_bound = (n as u128)
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(dealer_l2_bound))
+                .and_then(|v| v.checked_mul(ceil_sqrt((k * DEG71) as u128)))
+                .and_then(|v| v.checked_mul(ct_err))
+                .ok_or(GateReleaseError::InvalidParameters)?
+                .max(decryption_secret_term_bound);
+            let lwe_err = delta
+                .checked_mul(worst_case_secret_term_bound)
+                .and_then(|v| v.checked_add(eta as u128))
+                .and_then(|v| v.checked_add(err_v_max))
+                .ok_or(GateReleaseError::InvalidParameters)?;
+            if lwe_err >= WIBE_4BIT_DECISION_RADIUS {
+                return Err(GateReleaseError::InvalidParameters);
+            }
+            // Fail closed if no verifiable noise floods the honest secret-dependent term once.
+            let noise = choose_pdec_noise(tier, k, kp, n, eta, desired_pdec, secret_term, lwe_err, lam_l1)
+                .ok_or(GateReleaseError::InvalidParameters)?;
+            let binding_l2 = (n as u128)
+                .checked_mul(dealer_l2_bound)
+                .and_then(|v| v.checked_add(noise.proven_l2))
+                .ok_or(GateReleaseError::InvalidParameters)?;
+            let binding_sq = binding_l2.checked_mul(binding_l2).ok_or(GateReleaseError::InvalidParameters)?;
+            let need = k + sis_rank_ring71_for_tier(binding_sq, 1, tier);
+            if need <= kp {
+                chosen = Some((dkg_shape, dealer_l2_bound, worst_case_secret_term_bound, lwe_err, noise));
+                break;
+            }
+            kp = need;
+        }
+        let (dkg_shape, dealer_l2_bound, worst_case_secret_term_bound, lwe_err, noise) =
+            chosen.ok_or(GateReleaseError::InvalidParameters)?;
+        let share_key_rank = kp;
+        let beta_pdec = noise.beta;
+        let certified_smudge_ratio = u64::try_from((beta_pdec as u128) / secret_term).unwrap_or(u64::MAX);
+        let worst_case_decode_noise = lam_l1
+            .checked_mul(noise.noise_bound)
+            .and_then(|v| v.checked_add(lwe_err))
             .ok_or(GateReleaseError::InvalidParameters)?;
         if worst_case_decode_noise >= WIBE_4BIT_DECISION_RADIUS {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+
+        // The key (`70*k` samples), a ciphertext (`70*(k + 1)`), and a dealer's secret given its key
+        // and every seat's share key (`70*(k + N k')`).
+        let min_beta = match tier {
+            SecurityTier::Standard128 => 490usize,
+            SecurityTier::Everyday80 => 310usize,
+        };
+        let mut bkz_beta = usize::MAX;
+        for samples in [(k + 1) * DEG71, (k + n_seats * share_key_rank) * DEG71] {
+            let beta = assert_lwe_security_tier(k * DEG71, samples, P as u128, uniform_lwe_sigma(eta_i64), tier)
+                .map_err(|_| GateReleaseError::InvalidParameters)?;
+            bkz_beta = bkz_beta.min(beta);
+        }
+        if bkz_beta < min_beta {
             return Err(GateReleaseError::InvalidParameters);
         }
 
@@ -3407,7 +4159,7 @@ impl WitnessKemParams {
                 c.checked_mul(r_sq + e_sq)
             })
             .ok_or(GateReleaseError::InvalidParameters)?;
-        let wf_shape = LnpLiteShape::new(profile.security_tier(), &wf_segments, wf_s_bound_sq)
+        let wf_shape = LnpLiteShape::new(tier, &wf_segments, wf_s_bound_sq)
             .ok_or(GateReleaseError::InvalidParameters)?;
         let wf_min_row_inf = u64::try_from(ceil_sqrt(wf_shape.s_proven_sq))
             .map_err(|_| GateReleaseError::InvalidParameters)?;
@@ -3427,7 +4179,10 @@ impl WitnessKemParams {
                 a_t_ntt[r * k + c] = a_ntt[c * k + r];
             }
         }
-        let ceremony_id = compute_ceremony_id(b"DRG/WIBE1/CEREMONY/v2", profile, &crs_seed, &sharing);
+        let share_a_ntt: Vec<Vec<Ring71Ntt>> = (0..n_seats)
+            .map(|j| expand_share_key_matrix(b"DRG/WIBE1/SHARE-KEY-A/v1", &crs_seed, j, share_key_rank, k))
+            .collect();
+        let ceremony_id = compute_ceremony_id(b"DRG/WIBE1/CEREMONY/v3", profile, &crs_seed, &sharing, share_key_rank);
 
         Ok(Self {
             profile,
@@ -3438,16 +4193,27 @@ impl WitnessKemParams {
             a_ntt,
             a_t_ntt,
             sharing,
+            share_key_rank,
+            share_a_ntt,
+            dkg_shape,
+            dealer_l2_bound,
             err_u_max,
             err_v_max,
             decryption_secret_term_bound,
+            worst_case_secret_term_bound,
             beta_pdec,
+            pdec_digit_bits: noise.digit_bits,
+            pdec_digits: noise.digits,
             certified_smudge_ratio,
+            release_shape: noise.shape,
+            release_noise_bound: noise.noise_bound,
             worst_case_decode_noise,
             wf_shape,
             wf_min_row_inf,
             wf_crs_seed,
             wf_crs_cache: Arc::new(OnceLock::new()),
+            dkg_crs_cache: Arc::new(OnceLock::new()),
+            release_crs_cache: Arc::new(OnceLock::new()),
             max_temporal_vdf_steps: DEFAULT_MAX_TEMPORAL_VDF_STEPS,
             predicate_verifier: None,
             era: None,
@@ -3465,6 +4231,12 @@ impl WitnessKemParams {
             eta: self.profile.short_eta(),
             a_ntt: &self.a_ntt,
             sharing: &self.sharing,
+            kp: self.share_key_rank,
+            share_a_ntt: &self.share_a_ntt,
+            proof: DealerProofSystem::Lnp {
+                shape: &self.dkg_shape,
+                crs: self.dkg_crs(),
+            },
         }
     }
 
@@ -3473,6 +4245,33 @@ impl WitnessKemParams {
     pub fn wf_crs(&self) -> &LnpLiteCrs {
         self.wf_crs_cache
             .get_or_init(|| Arc::new(LnpLiteCrs::setup(&self.wf_shape, self.wf_crs_seed)))
+            .as_ref()
+    }
+
+    fn lnp_crs_seed(&self, label: &[u8]) -> [u8; 32] {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(label);
+        h.absorb(&self.crs_seed);
+        h.absorb_u32(self.profile.module_rank() as u32);
+        h.absorb_u32(self.share_key_rank as u32);
+        h.digest32()
+    }
+
+    /// Lazily expanded & cached CRS of a dealer's sharing proof.
+    pub fn dkg_crs(&self) -> &LnpLiteCrs {
+        self.dkg_crs_cache
+            .get_or_init(|| {
+                Arc::new(LnpLiteCrs::setup(&self.dkg_shape, self.lnp_crs_seed(b"DRG/WIBE1/DKG-LNP-CRS/v1")))
+            })
+            .as_ref()
+    }
+
+    /// Lazily expanded & cached CRS of a seat's [`PartialDecryptionProof`].
+    pub fn release_crs(&self) -> &LnpLiteCrs {
+        self.release_crs_cache
+            .get_or_init(|| {
+                Arc::new(LnpLiteCrs::setup(&self.release_shape, self.lnp_crs_seed(b"DRG/WIBE1/PDEC-LNP-CRS/v1")))
+            })
             .as_ref()
     }
 
@@ -3531,7 +4330,7 @@ pub type WitnessKemDkgBroadcast = SeatDkgBroadcast;
 pub type WitnessKemDkgPrivatePackage = SeatDkgPrivatePackage;
 
 /// 1-column `DRGWIBE1` master public key (`22,984 B` core wire for `Standard128`, `256x` smaller
-/// than `SecGatedRelease`) plus per-seat PQ share verification keys.
+/// than `SecGatedRelease`) plus per-seat PQ share verification keys and share keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitnessKemMasterPk {
     pub crs_seed: [u8; 32],
@@ -3539,6 +4338,9 @@ pub struct WitnessKemMasterPk {
     pub b_master: Vec<Ring71Coeff>,
     /// Per-seat post-quantum share authentication keys.
     pub seat_auth_pks: Vec<PqPublicKey>,
+    /// `seat_share_keys[j] = sum_i T_{i, j} = A'_j s^{(j)} + F^{(j)} in R_q^{k'}`, the key a seat's
+    /// [`PartialDecryptionProof`] is checked against. Not part of the core wire bytes or `mpk_hash`.
+    pub seat_share_keys: Vec<Vec<Ring71Coeff>>,
 }
 
 impl WitnessKemMasterPk {
@@ -3922,28 +4724,55 @@ pub enum WibeFaultReason {
     /// Seat signed a `kem_ct` / `siv_tag` / `encrypted_share` that failed authenticated `Ring71`
     /// decryption under Bob's genuine `ek_{eph, i}` derived from `seed_i`.
     MalformedBlindedShare,
+    /// Seat signed a [`PartialDecryptionProof`] for its envelope that does not verify for the value
+    /// inside the envelope.
+    InconsistentPartialDecryption,
 }
 
-/// Zero-NIZK self-proving court verdict returned by [`verify_eph_seed_fault_slash`].
+/// Court verdict returned by [`verify_eph_seed_fault_slash`].
 ///
-/// A seat's share of the master secret is a uniform element of `R_q^k`, so no public per-seat key
-/// determines what its `d^{(i)} = <s^{(i)}, U_hat> + p_dec` should be: the court judges the envelope,
-/// not the value inside it. A value off the sharing polynomial is outvoted by
-/// [`combine_and_decrypt_witness_kem`] when enough other seats answer.
-/// (`Dsig.Crypto.WitnessKemAndPolicyRabe.SlashVerdict` still models the former per-seat residual check.)
+/// A seat's share of the master secret is a uniform element of `R_q^k`, hidden in its share key
+/// `T^{(i)} = A'_i s^{(i)} + F^{(i)}` by Module-LWE. So nobody but the seat can tell from the key
+/// whether `d^{(i)}` is `<s^{(i)}, U_hat>` plus short noise, and the court judges the value by the
+/// seat's own [`PartialDecryptionProof`]: with a signed proof that verifies the share is
+/// [`Self::ShareVerified`], with a signed proof that fails the seat is [`Self::Slashed`], and with
+/// no proof the envelope alone is judged ([`Self::EnvelopeOpened`]) and the court asks the seat for
+/// one. A seat that answered a claim can always produce it ([`prove_partial_decryption_os`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WibeFaultSlashVerdict {
-    /// Evidence rejected (`seed_i` does not match `ek_{eph, i}`, or invalid Merkle path):
-    /// **never frames an honest seat**.
+    /// Evidence rejected (`seed_i` does not match `ek_{eph, i}`, an invalid Merkle path, or a proof
+    /// the seat did not sign for this envelope): **never frames an honest seat**.
     InvalidEvidenceNoSlash,
     /// Seat `seat_idx`'s blinded KEM/SIV/Ring71 envelope opened cleanly under the genuine `seed_i`:
-    /// the seat delivered a well-formed share, whose value the court does not judge.
+    /// the seat delivered a well-formed share, whose value is not judged without the seat's proof.
     EnvelopeOpened { seat_idx: usize },
-    /// Seat `culprit` deterministically convicted with `0` NIZKs and `0` exposure of honest seats.
+    /// The envelope opened and the seat's signed proof verifies for the value inside it:
+    /// `||d^{(i)} - <s^{(i)}, U_hat>||_inf <= release_noise_bound` for the share `s^{(i)}` its key holds.
+    ShareVerified { seat_idx: usize },
+    /// Seat `culprit` deterministically convicted with `0` exposure of honest seats.
     Slashed {
         culprit: usize,
         reason: WibeFaultReason,
     },
+}
+
+/// Seat `seat_idx`'s proof that the value inside one of its signed envelopes is its partial
+/// decryption: an `LNP-Lite` proof of knowledge of digits `D` of a share `s`, an error `f` and
+/// digits `pi` of a noise `p = sum_l 2^(bits l) pi_l` with `T^{(i)} = A'_i s + f` and
+/// `d = <s, U_hat> + p`, and `||(D, f, pi)||_2` below the shape's proven bound. The key has one
+/// opening among such errors, so `s` is the seat's share and `||d - <s, U_hat>||_inf` is at most
+/// [`WitnessKemParams::release_noise_bound`], which every reconstruction is budgeted for.
+///
+/// The statement contains `d`, so the proof is for whoever opened the envelope (the claimant, or a
+/// court the claimant gave `seed_i`). It is zero-knowledge in the share, the error and the noise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialDecryptionProof {
+    pub seat_idx: u32,
+    /// Digest of the signed envelope this proof answers for.
+    pub envelope_digest: [u8; 32],
+    pub proof_bytes: Vec<u8>,
+    /// The seat's signature over `(seat_idx, envelope_digest, proof_bytes)`.
+    pub auth_sig: PqSignature,
 }
 
 /// Decrypted `DRGWIBE1` plaintext alongside its FO-verified encryption coins `(m_rand, r_c, e_u)`.
@@ -4007,17 +4836,39 @@ pub fn wibe_dkg_deal_seat_with_rng(
 }
 
 /// Publicly derive the 1-column [`WitnessKemMasterPk`] (`22,984 B` core wire for `Standard128`)
-/// from the `N` DKG broadcasts, checking each dealer's signature and proof of a short opening.
+/// from the `N` DKG broadcasts, checking each dealer's signature and its proof that its share keys
+/// hold a sharing of the short secret behind its `b_i`.
 pub fn wibe_dkg_derive_master_pk(
     params: &WitnessKemParams,
     broadcasts: &[WitnessKemDkgBroadcast],
 ) -> Result<WitnessKemMasterPk, GateReleaseError> {
-    let (b_master, seat_auth_pks) = dkg_master_key(&params.dkg_frame(), broadcasts)?;
+    let (b_master, seat_auth_pks, seat_share_keys) = dkg_master_key(&params.dkg_frame(), broadcasts)?;
     Ok(WitnessKemMasterPk {
         crs_seed: params.crs_seed,
         b_master,
         seat_auth_pks,
+        seat_share_keys,
     })
+}
+
+/// [`dkg_complain_seat`] for `DRGWIBE1`.
+pub fn wibe_dkg_complain_seat(
+    params: &WitnessKemParams,
+    seat_idx: usize,
+    dealer: usize,
+    incoming: &[WitnessKemDkgPrivatePackage],
+    rng: &mut XofRng,
+) -> Result<DkgComplaint, GateReleaseError> {
+    dkg_complain(&params.dkg_frame(), seat_idx, dealer, incoming, rng)
+}
+
+/// [`dkg_judge_complaint`] for `DRGWIBE1`.
+pub fn wibe_dkg_judge_complaint(
+    params: &WitnessKemParams,
+    broadcasts: &[WitnessKemDkgBroadcast],
+    complaint: &DkgComplaint,
+) -> Result<usize, GateReleaseError> {
+    dkg_judge(&params.dkg_frame(), broadcasts, complaint)
 }
 
 /// Check incoming 1-column DKG packages for `seat_idx` and aggregate its [`WitnessKemSeatShare`].
@@ -4354,12 +5205,7 @@ fn blinded_partial_of_checked_claim(
     let ct_u_hash = ct.u_hash();
     share.check_and_record_query(&params.crs_seed, &gate_id, &ct_u_hash, &claim_nf, admitted)?;
 
-    let mut inner = Ring71Acc::ZERO;
-    for row in 0..params.profile.module_rank() {
-        inner.add_assign(&share.s_j[row].to_ntt().mul(&u_hat[row].to_ntt()));
-    }
-    let p_dec = sample_bounded_matrix(rng, 1, 1, params.beta_pdec as i64)[0];
-    let d_i = inner.reduce().add(&p_dec);
+    let d_i = wibe_partial_value(params, share, &u_hat);
 
     sign_blinded_partial_share_with_rng(
         params,
@@ -4516,8 +5362,11 @@ pub fn unblind_partial_decryption(
 ///
 /// The reconstructing subsets of the shares are tried in canonical order and the first whose
 /// combination passes the re-encryption check and the tag opens the ciphertext, so shares off the
-/// sharing polynomial are outvoted whenever some reconstructing subset of the others is on it. No
-/// seat is named: a seat's share is a uniform element of `R_q^k` with no public key to check it.
+/// sharing polynomial are outvoted whenever some reconstructing subset of the others is on it.
+/// When none opens it, the claimant asks each seat for its [`PartialDecryptionProof`]: every
+/// reconstructing set of shares whose proofs verify decodes
+/// ([`WitnessKemParams::worst_case_decode_noise`]), and a seat whose signed proof fails is named
+/// ([`verify_partial_decryption_proof`]).
 pub fn combine_and_decrypt_witness_kem(
     params: &WitnessKemParams,
     mpk: &WitnessKemMasterPk,
@@ -4603,8 +5452,297 @@ fn wibe_open_with_combination(
     })
 }
 
-/// Self-proving `64 B` `seed_i` court slashing (`0` NIZKs, exposes `0` honest seats, never frames
-/// an honest seat!).
+/// The balanced digits of seat `share.seat_idx`'s flooding noise for the header `U_hat`, derived
+/// from its share and `U_hat` alone. The seat computes the same value again when it proves the
+/// partial decryption, and one `U_hat` gets one noise under whatever condition it is presented, so
+/// asking again never gives a second sample of `<s, U_hat>`.
+fn wibe_pdec_digits(
+    params: &WitnessKemParams,
+    share: &WitnessKemSeatShare,
+    u_hat: &[Ring71Coeff],
+) -> Vec<Ring71Coeff> {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE1/PDEC-NOISE/v2");
+    h.absorb(&params.crs_seed);
+    h.absorb(&params.ceremony_id);
+    h.absorb_u64(share.seat_idx as u64);
+    absorb_rings(&mut h, &share.s_j);
+    absorb_rings(&mut h, u_hat);
+    let mut seed = h.digest32();
+    let mut rng = XofRng::from_seed(seed);
+    zeroize_bytes(&mut seed);
+    let bits = params.pdec_digit_bits;
+    let mask = (1u64 << bits) - 1;
+    let half = 1i64 << (bits - 1);
+    (0..params.pdec_digits)
+        .map(|_| Ring71Coeff(core::array::from_fn(|_| fp_from_signed(((rng.next_u64() & mask) as i64) - half + 1))))
+        .collect()
+}
+
+/// `p = sum_l 2^(bits l) pi_l`.
+fn wibe_pdec_of_digits(params: &WitnessKemParams, digits: &[Ring71Coeff]) -> Ring71Coeff {
+    let mut p = Ring71Coeff::ZERO;
+    for (l, digit) in digits.iter().enumerate() {
+        p = p.add(&digit.scale(Fp::new(1u64 << (params.pdec_digit_bits as usize * l))));
+    }
+    p
+}
+
+/// The seat's partial decryption `d = <s, U_hat> + p_dec`.
+fn wibe_partial_value(params: &WitnessKemParams, share: &WitnessKemSeatShare, u_hat: &[Ring71Coeff]) -> Ring71Coeff {
+    let mut inner = Ring71Acc::ZERO;
+    for row in 0..params.profile.module_rank() {
+        inner.add_assign(&share.s_j[row].to_ntt().mul(&u_hat[row].to_ntt()));
+    }
+    let mut digits = wibe_pdec_digits(params, share, u_hat);
+    let d_i = inner.reduce().add(&wibe_pdec_of_digits(params, &digits));
+    zeroize_rings(&mut digits);
+    d_i
+}
+
+/// Digest of a signed envelope (what its seat signed).
+fn wibe_envelope_digest(params: &WitnessKemParams, partial: &BlindedPartialDecryption) -> [u8; 32] {
+    wibe_blinded_partial_auth_digest(
+        &params.crs_seed,
+        partial.seat_idx,
+        &partial.gate_id,
+        &partial.eph_root,
+        &partial.ek_eph_i,
+        &partial.ct_u_hash,
+        &partial.kem_ct,
+        &partial.encrypted_share,
+        &partial.siv_tag,
+    )
+}
+
+fn wibe_pdec_proof_auth_digest(
+    crs_seed: &[u8; 32],
+    seat_idx: u32,
+    envelope_digest: &[u8; 32],
+    proof_bytes: &[u8],
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE1/PDEC-PROOF-AUTH/v1");
+    h.absorb(crs_seed);
+    h.absorb_u32(seat_idx);
+    h.absorb(envelope_digest);
+    h.absorb_u64(proof_bytes.len() as u64);
+    h.absorb(proof_bytes);
+    h.digest32()
+}
+
+fn wibe_pdec_transcript(
+    params: &WitnessKemParams,
+    seat_idx: u32,
+    envelope_digest: &[u8; 32],
+    key: &[Ring71Coeff],
+    d_i: &Ring71Coeff,
+) -> Transcript {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE1/PDEC-KEY/v1");
+    absorb_rings(&mut h, key);
+    let mut tr = Transcript::new(b"DRG/WIBE1/PDEC-PROOF/v1");
+    tr.absorb_bytes(b"wibe/crs", &params.crs_seed);
+    tr.absorb_bytes(b"wibe/ceremony", &params.ceremony_id);
+    tr.absorb_bytes(b"wibe/seat", &seat_idx.to_le_bytes());
+    tr.absorb_bytes(b"wibe/envelope", envelope_digest);
+    tr.absorb_bytes(b"wibe/share-key", &h.digest32());
+    tr.absorb_bytes(b"wibe/d", &d_i.to_wire_bytes());
+    tr
+}
+
+/// The relation of seat `seat`'s [`PartialDecryptionProof`] over the witness `(D, f, pi)`, combined
+/// with uniform challenges drawn after the witness is committed:
+/// `A'_seat (sum_l 2^(6 l) D_l) + f = T` (`k'` rows) and
+/// `<sum_l 2^(6 l) D_l, U_hat> + sum_l 2^(bits l) pi_l = d`.
+fn wibe_pdec_statement<T: WordChannel>(
+    params: &WitnessKemParams,
+    seat: usize,
+    key: &[Ring71Coeff],
+    u_hat_ntt: &[Ring71Ntt],
+    d_i: &Ring71Coeff,
+    tr: &mut T,
+) -> LnpStatement {
+    let k = params.profile.module_rank();
+    let kp = params.share_key_rank;
+    let limbs = exact_decomp_params(WIBE_SHARE_DIGIT_BITS).0;
+    let gamma_t: Vec<Ring71Ntt> = (0..kp).map(|_| sample_uniform71(tr, b"wibe/pdec-gamma-t").to_ntt()).collect();
+    let gamma_d = sample_uniform71(tr, b"wibe/pdec-gamma-d").to_ntt();
+    let mut lin = Vec::with_capacity(k * limbs + kp + params.pdec_digits);
+    for c in 0..k {
+        let mut acc = Ring71Acc::ZERO;
+        for rho in 0..kp {
+            acc.add_assign(&gamma_t[rho].mul(&params.share_a_ntt[seat][rho * k + c]));
+        }
+        acc.add_assign(&gamma_d.mul(&u_hat_ntt[c]));
+        let base = acc.reduce().to_ntt();
+        for l in 0..limbs {
+            lin.push(base.scale_fp(Fp::new(1u64 << (WIBE_SHARE_DIGIT_BITS as usize * l))));
+        }
+    }
+    lin.extend_from_slice(&gamma_t);
+    for l in 0..params.pdec_digits {
+        lin.push(gamma_d.scale_fp(Fp::new(1u64 << (params.pdec_digit_bits as usize * l))));
+    }
+    let mut rhs = Ring71Acc::ZERO;
+    for rho in 0..kp {
+        rhs.add_assign(&gamma_t[rho].mul(&key[rho].to_ntt()));
+    }
+    rhs.add_assign(&gamma_d.mul(&d_i.to_ntt()));
+    LnpStatement {
+        lin,
+        rhs: rhs.reduce(),
+        traces: Vec::new(),
+    }
+}
+
+/// Seat `share.seat_idx` proves the partial decryption inside an envelope it signed for `ct`, using
+/// OS CSPRNG entropy for the proof's masks.
+pub fn prove_partial_decryption_os(
+    params: &WitnessKemParams,
+    mpk: &WitnessKemMasterPk,
+    share: &WitnessKemSeatShare,
+    ct: &WitnessKemCiphertext,
+    partial: &BlindedPartialDecryption,
+) -> Result<PartialDecryptionProof, GateReleaseError> {
+    let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
+    prove_partial_decryption_with_rng(params, mpk, share, ct, partial, &mut rng)
+}
+
+/// Deterministic-RNG entrypoint for [`prove_partial_decryption_os`]. The seat proves only for an
+/// envelope that carries its own signature, and for the value it computes from its share: an
+/// envelope it filled with anything else gets a proof that does not verify for it.
+pub fn prove_partial_decryption_with_rng(
+    params: &WitnessKemParams,
+    mpk: &WitnessKemMasterPk,
+    share: &WitnessKemSeatShare,
+    ct: &WitnessKemCiphertext,
+    partial: &BlindedPartialDecryption,
+    rng: &mut XofRng,
+) -> Result<PartialDecryptionProof, GateReleaseError> {
+    let k = params.profile.module_rank();
+    let kp = params.share_key_rank;
+    let seat = share.seat_idx;
+    if share.crs_seed != params.crs_seed
+        || share.ceremony_id != params.ceremony_id
+        || share.profile != params.profile
+    {
+        return Err(GateReleaseError::ReplayOrDuplicateQuery);
+    }
+    if partial.seat_idx as usize != seat
+        || seat >= params.sharing.rows
+        || share.s_j.len() != k
+        || mpk.seat_share_keys.len() != params.sharing.rows
+        || mpk.seat_share_keys[seat].len() != kp
+        || partial.gate_id != ct.gate_id
+        || partial.ct_u_hash != ct.u_hash()
+        || ct.u_compressed.len() != params.u_compressed_bytes()
+    {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    verify_blinded_partial_signature(params, mpk, partial)?;
+    let u_hat = decompress_u_48(&ct.u_compressed, k)?;
+    let d_i = wibe_partial_value(params, share, &u_hat);
+
+    let limbs = exact_decomp_params(WIBE_SHARE_DIGIT_BITS).0;
+    let key = &mpk.seat_share_keys[seat];
+    let mut witness = Vec::with_capacity(params.release_shape.s_rings);
+    let mut share_digits = vec![Ring71Coeff::ZERO; limbs];
+    for s in &share.s_j {
+        decompose_balanced71_into(s, WIBE_SHARE_DIGIT_BITS, &mut share_digits);
+        witness.extend_from_slice(&share_digits);
+    }
+    zeroize_rings(&mut share_digits);
+    let image = mul_rect_matrix(&params.share_a_ntt[seat], kp, k, 1, &share.s_j, None);
+    witness.extend(key.iter().zip(&image).map(|(t, a)| t.sub(a)));
+    witness.extend(wibe_pdec_digits(params, share, &u_hat));
+
+    let envelope_digest = wibe_envelope_digest(params, partial);
+    let u_hat_ntt: Vec<Ring71Ntt> = u_hat.iter().map(Ring71Coeff::to_ntt).collect();
+    let mut tr = wibe_pdec_transcript(params, partial.seat_idx, &envelope_digest, key, &d_i);
+    let res = prove_lnp_lite(
+        params.release_crs(),
+        &params.release_shape,
+        &mut tr,
+        &witness,
+        |ch| wibe_pdec_statement(params, seat, key, &u_hat_ntt, &d_i, ch),
+        rng,
+    );
+    zeroize_rings(&mut witness);
+    let (proof, _) = res.map_err(|_| GateReleaseError::InvalidParameters)?;
+    let proof_bytes = proof.to_bytes(&params.release_shape);
+    let msg = wibe_pdec_proof_auth_digest(&params.crs_seed, partial.seat_idx, &envelope_digest, &proof_bytes);
+    let auth_sig =
+        pq_sign_with_rng(&share.auth_sk, &msg, rng).map_err(|_| GateReleaseError::InvalidParameters)?;
+    Ok(PartialDecryptionProof {
+        seat_idx: partial.seat_idx,
+        envelope_digest,
+        proof_bytes,
+        auth_sig,
+    })
+}
+
+/// Check a seat's [`PartialDecryptionProof`] for the value `d_i` opened from its envelope `partial`.
+///
+/// The envelope's and the proof's signatures are checked first: an envelope or a proof the seat did
+/// not sign, or a proof signed for another envelope, is
+/// [`GateReleaseError::UnauthenticatedPartialShare`]. With both signed by the seat, a proof that
+/// does not verify for `d_i` is [`GateReleaseError::UnprovenPartialDecryption`]. To the caller who
+/// opened the envelope that means the seat sent a value it cannot prove; to anyone else it means
+/// nothing, since `d_i` is the caller's word. [`verify_eph_seed_fault_slash`] takes `d_i` out of the
+/// envelope itself and convicts on that. `Ok` means
+/// `||d_i - <s^{(i)}, U_hat>||_inf <= release_noise_bound` for the share `s^{(i)}` the seat's key holds.
+pub fn verify_partial_decryption_proof(
+    params: &WitnessKemParams,
+    mpk: &WitnessKemMasterPk,
+    ct: &WitnessKemCiphertext,
+    partial: &BlindedPartialDecryption,
+    d_i: &Ring71Coeff,
+    proof: &PartialDecryptionProof,
+) -> Result<(), GateReleaseError> {
+    verify_blinded_partial_signature(params, mpk, partial)?;
+    let seat = partial.seat_idx as usize;
+    let k = params.profile.module_rank();
+    if mpk.seat_share_keys.len() != params.sharing.rows
+        || mpk.seat_share_keys[seat].len() != params.share_key_rank
+        || partial.gate_id != ct.gate_id
+        || partial.ct_u_hash != ct.u_hash()
+        || ct.u_compressed.len() != params.u_compressed_bytes()
+    {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    let envelope_digest = wibe_envelope_digest(params, partial);
+    let msg = wibe_pdec_proof_auth_digest(&params.crs_seed, partial.seat_idx, &envelope_digest, &proof.proof_bytes);
+    if proof.seat_idx != partial.seat_idx
+        || proof.envelope_digest != envelope_digest
+        || !pq_verify(&mpk.seat_auth_pks[seat], &msg, &proof.auth_sig)
+    {
+        return Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: seat });
+    }
+    let u_hat = decompress_u_48(&ct.u_compressed, k)?;
+    let accepted = proof.proof_bytes.len() <= MAX_WIBE_PDEC_PROOF_BYTES
+        && LnpLiteProof::from_bytes(&params.release_shape, &proof.proof_bytes).is_some_and(|lnp| {
+            let key = &mpk.seat_share_keys[seat];
+            let u_hat_ntt: Vec<Ring71Ntt> = u_hat.iter().map(Ring71Coeff::to_ntt).collect();
+            let mut tr = wibe_pdec_transcript(params, partial.seat_idx, &envelope_digest, key, d_i);
+            verify_lnp_lite(
+                params.release_crs(),
+                &params.release_shape,
+                &mut tr,
+                |ch| wibe_pdec_statement(params, seat, key, &u_hat_ntt, d_i, ch),
+                &lnp,
+            )
+            .is_ok()
+        });
+    if accepted {
+        Ok(())
+    } else {
+        Err(GateReleaseError::UnprovenPartialDecryption { seat })
+    }
+}
+
+/// Self-proving `64 B` `seed_i` court slashing (exposes `0` honest seats, never frames an honest
+/// seat!).
 ///
 /// 1. Verifies seat `i`'s PQ signature FIRST (forged messages return
 ///    [`GateReleaseError::UnauthenticatedPartialShare`] and can never frame seat `i`).
@@ -4612,9 +5750,14 @@ fn wibe_open_with_combination(
 ///    and checks `ek' == partial.ek_eph_i` + `verify_eph_merkle_proof` (if Bob submits a bogus
 ///    `seed_i`, returns `InvalidEvidenceNoSlash` — zero framing!).
 /// 3. Decapsulates `partial.kem_ct` with `dk'` and verifies SIV + `Ring71Coeff` wire validity:
-///    any malformed `kem_ct` / AEAD / encoding deterministically convicts seat `i`; a clean opening
-///    is [`WibeFaultSlashVerdict::EnvelopeOpened`]. The value `d^{(i)}` is not judged (see
-///    [`WibeFaultSlashVerdict`]).
+///    any malformed `kem_ct` / AEAD / encoding deterministically convicts seat `i`.
+/// 4. Judges the value `d^{(i)}` by the seat's [`PartialDecryptionProof`] `defence`, when one is
+///    presented: a proof the seat signed for this envelope that fails for `d^{(i)}` convicts the
+///    seat, one that verifies is [`WibeFaultSlashVerdict::ShareVerified`], and one the seat did not
+///    sign for this envelope is `InvalidEvidenceNoSlash`. Without one the verdict is
+///    [`WibeFaultSlashVerdict::EnvelopeOpened`]: a seat that sent a wrong value and never signs a
+///    proof is not convicted by this function. A court that wants to convict it has to set the
+///    seat a deadline for its proof, and then an honest seat that is cut off at that time is at risk.
 pub fn verify_eph_seed_fault_slash(
     params: &WitnessKemParams,
     mpk: &WitnessKemMasterPk,
@@ -4622,6 +5765,7 @@ pub fn verify_eph_seed_fault_slash(
     partial: &BlindedPartialDecryption,
     seed_i_64b: &[u8; 64],
     merkle_path_i: &[[u8; 32]],
+    defence: Option<&PartialDecryptionProof>,
 ) -> Result<WibeFaultSlashVerdict, GateReleaseError> {
     // 1. Authenticate seat signature FIRST (zero framing of honest seats by unauthenticated forgeries).
     verify_blinded_partial_signature(params, mpk, partial)?;
@@ -4652,12 +5796,25 @@ pub fn verify_eph_seed_fault_slash(
     }
 
     // 3. Unblind `d^{(i)}`; any malformed `kem_ct`, bad SIV tag, or non-canonical `Ring71` convicts!
-    match unblind_partial_decryption(&dk_eph_i, partial) {
-        Ok(_) => Ok(WibeFaultSlashVerdict::EnvelopeOpened { seat_idx: seat }),
-        Err(_) => Ok(WibeFaultSlashVerdict::Slashed {
+    let Ok(d_i) = unblind_partial_decryption(&dk_eph_i, partial) else {
+        return Ok(WibeFaultSlashVerdict::Slashed {
             culprit: seat,
             reason: WibeFaultReason::MalformedBlindedShare,
+        });
+    };
+
+    // 4. The value, by the seat's own proof.
+    let Some(defence) = defence else {
+        return Ok(WibeFaultSlashVerdict::EnvelopeOpened { seat_idx: seat });
+    };
+    match verify_partial_decryption_proof(params, mpk, ct, partial, &d_i, defence) {
+        Ok(()) => Ok(WibeFaultSlashVerdict::ShareVerified { seat_idx: seat }),
+        // `d_i` came out of the seat's signed envelope and the proof is the seat's: the seat's own.
+        Err(GateReleaseError::UnprovenPartialDecryption { seat }) => Ok(WibeFaultSlashVerdict::Slashed {
+            culprit: seat,
+            reason: WibeFaultReason::InconsistentPartialDecryption,
         }),
+        Err(_) => Ok(WibeFaultSlashVerdict::InvalidEvidenceNoSlash),
     }
 }
 
@@ -5051,6 +6208,7 @@ mod tests {
     };
     use crate::pq_adaptor_sig::sign as pq_sign;
     use crate::pq_vdf::prove_streaming_checkpoints;
+    use dsig_lattice_pcs::lnp_lite::{LnpTamper, prove_lnp_lite_tampered};
 
     fn sample_theorem_gate(tag: u8) -> (GateCondition, GatePredicateWitness) {
         let env_root = [tag; 32];
@@ -5261,7 +6419,7 @@ mod tests {
     }
 
     #[test]
-    fn release_shares_are_authenticated_and_a_share_off_the_polynomial_is_outvoted() {
+    fn a_release_share_off_the_polynomial_names_its_signer_and_an_honest_seat_is_never_named() {
         let params = SecGatedParams::setup_os(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold {
@@ -5272,12 +6430,18 @@ mod tests {
         .unwrap();
         let (mpk, shares) = run_dealer_free_dkg_os(&params).unwrap();
         let (cond, witness) = sample_theorem_gate(0x55);
-        let ct = encrypt_offline_os(&params, &mpk, &cond, b"outvoted share").unwrap();
+        let gate_id = cond.gate_id();
+        let ct = encrypt_offline_os(&params, &mpk, &cond, b"attributed share").unwrap();
 
         let p0 = release_partial_share_os(&params, &shares[0], &cond, &witness).unwrap();
         let p1 = release_partial_share_os(&params, &shares[1], &cond, &witness).unwrap();
         let p3_base = release_partial_share_os(&params, &shares[3], &cond, &witness).unwrap();
         let p4 = release_partial_share_os(&params, &shares[4], &cond, &witness).unwrap();
+
+        // Every honest seat's share opens its own share key: nobody can have it named.
+        for p in [&p0, &p1, &p3_base, &p4] {
+            assert_eq!(verify_partial_share(&params, &mpk, &gate_id, p), Ok(()));
+        }
 
         // M2: a share altered by anyone but its seat is `UnauthenticatedPartialShare` and names no one.
         let mut p3_framed = p3_base.clone();
@@ -5286,32 +6450,65 @@ mod tests {
             aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_framed, p1.clone()]),
             Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: 3 })
         );
+        // Seat 3's valid share presented as seat 1's is not seat 1's: seat 1 is not named.
+        let mut p3_as_1 = p3_base.clone();
+        p3_as_1.seat_idx = 1;
+        assert_eq!(
+            verify_partial_share(&params, &mpk, &gate_id, &p3_as_1),
+            Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: 1 })
+        );
 
-        // Seat 3 signs a share off the sharing polynomial. With exactly `t` shares no key opens the
-        // master key and no seat is named.
+        // Seat 3 signs a share off the sharing polynomial. It is named from its signed share alone,
+        // with exactly `t` shares and with more.
         let mut rng = XofRng::from_seed([0x3A; 32]);
         let mut z_s_off = p3_base.z_s.clone();
         z_s_off[0].0[0] += Fp::ONE;
         let p3_off = shares[3]
-            .sign_partial_payload_with_rng(&params, cond.gate_id(), z_s_off, &mut rng)
+            .sign_partial_payload_with_rng(&params, gate_id, z_s_off, &mut rng)
             .unwrap();
         assert_eq!(
-            aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_off.clone(), p1.clone()]),
-            Err(GateReleaseError::InconsistentReleaseShares)
+            verify_partial_share(&params, &mpk, &gate_id, &p3_off),
+            Err(GateReleaseError::IdentifiableAbort { culprit: 3 })
         );
-        // With one more seat the three on the polynomial reconstruct the key.
-        let sk = aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_off, p1.clone(), p0])
-            .expect("three shares on the polynomial outvote one off it");
-        assert_eq!(decrypt_with_condition_key(&params, &sk, &ct).unwrap(), b"outvoted share");
+        assert_eq!(
+            aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_off.clone(), p1.clone()]),
+            Err(GateReleaseError::IdentifiableAbort { culprit: 3 })
+        );
+        assert_eq!(
+            aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_off, p1.clone(), p0.clone()]),
+            Err(GateReleaseError::IdentifiableAbort { culprit: 3 })
+        );
+        // Seat 3 signs another seat's valid share as its own: it does not open seat 3's key.
+        let p3_copy = shares[3]
+            .sign_partial_payload_with_rng(&params, gate_id, p4.z_s.clone(), &mut rng)
+            .unwrap();
+        assert_eq!(
+            verify_partial_share(&params, &mpk, &gate_id, &p3_copy),
+            Err(GateReleaseError::IdentifiableAbort { culprit: 3 })
+        );
+        // Without the named share the three others reconstruct the key.
+        let sk = aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p1.clone(), p0])
+            .expect("three shares that open their keys");
+        assert_eq!(decrypt_with_condition_key(&params, &sk, &ct).unwrap(), b"attributed share");
 
-        // A share the seat signed for another condition names the seat.
+        // Seat 4's honest share for this condition, shown for another condition, names nobody: it
+        // is public once released, and anyone could show it there.
         let (other_cond, _) = sample_theorem_gate(0x56);
+        assert_eq!(
+            verify_partial_share(&params, &mpk, &other_cond.gate_id(), &p4),
+            Err(GateReleaseError::ShareForAnotherCondition { seat: 4 })
+        );
+        assert_eq!(
+            aggregate_condition_key(&params, &mpk, &other_cond, &[p1.clone(), p3_base.clone(), p4.clone()]),
+            Err(GateReleaseError::ShareForAnotherCondition { seat: 1 })
+        );
+        // The same for a share a seat signed for the other condition, shown for this one.
         let p4_other = shares[4]
             .sign_partial_payload_with_rng(&params, other_cond.gate_id(), p4.z_s.clone(), &mut rng)
             .unwrap();
         assert_eq!(
             aggregate_condition_key(&params, &mpk, &cond, &[p1, p3_base, p4_other]),
-            Err(GateReleaseError::IdentifiableAbort { culprit: 4 })
+            Err(GateReleaseError::ShareForAnotherCondition { seat: 4 })
         );
 
         // M8 & H1 regression: Debug redacts secret shares, and distinct gate supports do not collide across 2048 gates.
@@ -5690,14 +6887,17 @@ mod tests {
         )
         .expect("Standard128 (2, 3) DRGWIBE1 setup");
         assert_eq!(params.bkz_beta, 500, "Ring71 k=43 eta=4 must verify beta=500");
+        // The compression of `v` alone costs `p61 / 2^11` (`1.117e15`, a 64th of the radius); the
+        // proven bounds of the dealers' secrets and of the seats' flooding noise add under a tenth of it.
         assert!(
-            params.worst_case_decode_noise * 60 < WIBE_4BIT_DECISION_RADIUS,
-            "Standard128 (2, 3) must maintain >60x deterministic L_inf margin (noise={}, rad={})",
+            params.worst_case_decode_noise * 50 < WIBE_4BIT_DECISION_RADIUS,
+            "Standard128 (2, 3) must maintain >50x deterministic L_inf margin (noise={}, rad={})",
             params.worst_case_decode_noise,
             WIBE_4BIT_DECISION_RADIUS
         );
-        // Verify `(3, 5)`, `(5, 8)` and `(7, 10)` `Standard128` setup deterministically below `p61/32`.
-        for (t, n) in [(2usize, 2usize), (3, 5), (5, 8), (7, 10)] {
+        // `(2, 2)`, `(3, 5)` and `(5, 8)` `Standard128` set up with every verified reconstruction
+        // deterministically below `p61/32`, and flood the honest secret-dependent term at least once.
+        for (t, n) in [(2usize, 2usize), (3, 5), (5, 8)] {
             let p = WitnessKemParams::setup(
                 SecGatedProfile::Standard128,
                 SecAccessPolicy::ExactThreshold {
@@ -5708,7 +6908,20 @@ mod tests {
             )
             .expect("Standard128 (t, N) DRGWIBE1 setup");
             assert!(p.worst_case_decode_noise < WIBE_4BIT_DECISION_RADIUS);
+            assert!(p.certified_smudge_ratio >= 1 && (p.beta_pdec as u128) < p.release_noise_bound);
         }
+        // `(7, 10)` is refused: its reconstruction weights (`||lambda||_1` about `2^22`, clearing
+        // scalar about `2^18`) leave no room for the proven bounds of the dealers' secrets and of
+        // the seats' flooding noise inside the 4-bit decoding radius.
+        assert_eq!(
+            WitnessKemParams::setup(
+                SecGatedProfile::Standard128,
+                SecAccessPolicy::ExactThreshold { threshold: 7, num_seats: 10 },
+                [0x2Au8; 32],
+            )
+            .err(),
+            Some(GateReleaseError::InvalidParameters)
+        );
 
         let mut dkg_rng = XofRng::from_seed([0x7Cu8; 32]);
         let (mpk, shares) = run_wibe_dealer_free_dkg_with_rng(&params, &mut dkg_rng).unwrap();
@@ -5825,7 +7038,7 @@ mod tests {
     }
 
     #[test]
-    fn drgwibe1_seed_fault_slashing_judges_envelopes_and_combination_outvotes_a_wrong_value() {
+    fn drgwibe1_court_judges_a_share_by_its_seats_proof_and_never_frames_an_honest_seat() {
         let params = WitnessKemParams::setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold {
@@ -5890,27 +7103,64 @@ mod tests {
             combine_and_decrypt_witness_kem(&params, &mpk, &ct, &[(0, d0), (1, d1)]).unwrap();
         assert_eq!(opening.plaintext, b"escrow-secret-50-usdc");
 
-        // Zero honest-seat framing:
-        // (a) Submitting honest seat 0's genuine `seed_0` shows its envelope opens.
+        // The court on honest seat 0.
+        // (a) Its genuine `seed_0` shows the envelope opens; without the seat's proof the value is
+        //     not judged, and with it the share is verified.
         assert_eq!(
-            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[0], &paths[0]).unwrap(),
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[0], &paths[0], None).unwrap(),
             WibeFaultSlashVerdict::EnvelopeOpened { seat_idx: 0 }
+        );
+        let proof0 = prove_partial_decryption_os(&params, &mpk, &shares[0], &ct, &b0).unwrap();
+        let proof1 = prove_partial_decryption_os(&params, &mpk, &shares[1], &ct, &b1).unwrap();
+        assert_eq!(verify_partial_decryption_proof(&params, &mpk, &ct, &b0, &d0, &proof0), Ok(()));
+        assert_eq!(verify_partial_decryption_proof(&params, &mpk, &ct, &b1, &d1, &proof1), Ok(()));
+        assert_eq!(
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[0], &paths[0], Some(&proof0)).unwrap(),
+            WibeFaultSlashVerdict::ShareVerified { seat_idx: 0 }
         );
         // (b) Submitting a bogus `seed_0` (e.g., seat 1's seed) returns `InvalidEvidenceNoSlash`!
         assert_eq!(
-            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[1], &paths[0]).unwrap(),
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[1], &paths[0], Some(&proof0)).unwrap(),
             WibeFaultSlashVerdict::InvalidEvidenceNoSlash
         );
         // (c) Third-party tampering without seat 0's `auth_sk` returns `UnauthenticatedPartialShare`!
         let mut framed_b0 = b0.clone();
         framed_b0.encrypted_share[0] ^= 0xFF;
         assert_eq!(
-            verify_eph_seed_fault_slash(&params, &mpk, &ct, &framed_b0, &seeds[0], &paths[0]),
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &framed_b0, &seeds[0], &paths[0], None),
             Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: 0 })
         );
+        // (d) Framing seat 0 with a proof it did not sign for this envelope convicts nobody: its own
+        //     proof altered by the accuser, seat 1's proof for seat 1's envelope, and seat 0's proof
+        //     relabelled for another envelope.
+        let mut altered = proof0.clone();
+        let mid = altered.proof_bytes.len() / 2;
+        altered.proof_bytes[mid] ^= 0x01;
+        let mut relabelled = proof0.clone();
+        relabelled.envelope_digest[0] ^= 0x01;
+        for forged in [&altered, &proof1, &relabelled] {
+            assert_eq!(
+                verify_partial_decryption_proof(&params, &mpk, &ct, &b0, &d0, forged),
+                Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: 0 })
+            );
+            assert_eq!(
+                verify_eph_seed_fault_slash(&params, &mpk, &ct, &b0, &seeds[0], &paths[0], Some(forged)).unwrap(),
+                WibeFaultSlashVerdict::InvalidEvidenceNoSlash
+            );
+        }
+        // (e) The proof is bound to the value: it fails for any other, and that failure is the
+        //     caller's word against the seat's, not evidence. The court takes the value from the
+        //     seat's signed envelope, so only what the seat itself sealed can convict it.
+        let mut other_d0 = d0;
+        other_d0.0[0] += Fp::ONE;
+        assert_eq!(
+            verify_partial_decryption_proof(&params, &mpk, &ct, &b0, &other_d0, &proof0),
+            Err(GateReleaseError::UnprovenPartialDecryption { seat: 0 })
+        );
 
-        // Seat 2 signs a well-formed envelope around a value off the sharing polynomial. The court
-        // judges envelopes only; the combination outvotes the value when seats 0 and 1 answer.
+        // Seat 2 signs a well-formed envelope around a value off the sharing polynomial. The
+        // envelope opens; the proof seat 2's own share yields does not verify for the value inside
+        // it, and convicts seat 2.
         let mut bad_rng = XofRng::from_seed([0xCCu8; 32]);
         let mut corrupt_d2 = Ring71Coeff::ZERO;
         corrupt_d2.0[0] = Fp::new(P / 4);
@@ -5926,9 +7176,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_off, &seeds[2], &paths[2]).unwrap(),
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_off, &seeds[2], &paths[2], None).unwrap(),
             WibeFaultSlashVerdict::EnvelopeOpened { seat_idx: 2 }
         );
+        let proof2 = prove_partial_decryption_with_rng(&params, &mpk, &shares[2], &ct, &b2_off, &mut bad_rng).unwrap();
+        assert_eq!(
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_off, &seeds[2], &paths[2], Some(&proof2)).unwrap(),
+            WibeFaultSlashVerdict::Slashed {
+                culprit: 2,
+                reason: WibeFaultReason::InconsistentPartialDecryption,
+            }
+        );
+        // Honest seat 2's proof verifies for what it sends.
+        let b2_honest = extract_blinded_partial_os(
+            &params,
+            &shares[2],
+            &cond,
+            &wit,
+            &ct,
+            &eph_root,
+            dks[2].encapsulation_key(),
+            &paths[2],
+        )
+        .unwrap();
+        let d2 = unblind_partial_decryption(&dks[2], &b2_honest).unwrap();
+        let proof2_honest = prove_partial_decryption_os(&params, &mpk, &shares[2], &ct, &b2_honest).unwrap();
+        assert_eq!(verify_partial_decryption_proof(&params, &mpk, &ct, &b2_honest, &d2, &proof2_honest), Ok(()));
+
+        // Combination still outvotes the wrong value when seats 0 and 1 answer, and every pair of
+        // shares whose proofs verified opens the ciphertext.
         let d2_off = unblind_partial_decryption(&dks[2], &b2_off).unwrap();
         assert_eq!(
             combine_and_decrypt_witness_kem(&params, &mpk, &ct, &[(0, d0), (2, d2_off)]).err(),
@@ -5937,6 +7213,10 @@ mod tests {
         let outvoted =
             combine_and_decrypt_witness_kem(&params, &mpk, &ct, &[(2, d2_off), (0, d0), (1, d1)]).unwrap();
         assert_eq!(outvoted.plaintext, b"escrow-secret-50-usdc");
+        for pair in [[(0, d0), (2, d2)], [(1, d1), (2, d2)]] {
+            let opened = combine_and_decrypt_witness_kem(&params, &mpk, &ct, &pair).unwrap();
+            assert_eq!(opened.plaintext, b"escrow-secret-50-usdc");
+        }
 
         // Seat 2 signs a garbage `kem_ct` -> deterministically slashed using ONLY `seed_2`!
         let mut b2_bad_kem = b2_off;
@@ -5954,7 +7234,7 @@ mod tests {
         );
         b2_bad_kem.auth_sig = pq_sign_with_rng(&shares[2].auth_sk, &bad_msg, &mut bad_rng).unwrap();
         assert_eq!(
-            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_bad_kem, &seeds[2], &paths[2]).unwrap(),
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_bad_kem, &seeds[2], &paths[2], None).unwrap(),
             WibeFaultSlashVerdict::Slashed {
                 culprit: 2,
                 reason: WibeFaultReason::MalformedBlindedShare,
@@ -6431,8 +7711,28 @@ mod tests {
         assert_eq!(opening.plaintext, b"five of eight");
     }
 
+    /// The three dealings of a `(2, 3)` `DRGWIBE1` ceremony.
+    fn deal_three(params: &WitnessKemParams, rng: &mut XofRng) -> (Vec<SeatDkgBroadcast>, Vec<Vec<SeatDkgPrivatePackage>>) {
+        let mut bcasts = Vec::new();
+        let mut pkgs = Vec::new();
+        for i in 0..3 {
+            let (b, p) = wibe_dkg_deal_seat_with_rng(params, i, rng).unwrap();
+            bcasts.push(b);
+            pkgs.push(p);
+        }
+        (bcasts, pkgs)
+    }
+
+    /// Re-sign a broadcast with its dealer's key after changing it.
+    fn resign_broadcast(frame: &DkgFrame<'_>, b: &mut SeatDkgBroadcast, sk: &PqSecretKey, rng: &mut XofRng) -> [u8; 32] {
+        let stmt = dealer_statement_digest(frame, b.seat_idx, &b.auth_pk, &b.b_i, &b.share_keys);
+        let digest = dkg_broadcast_auth_digest(frame, b.seat_idx, &stmt, &b.proof);
+        b.auth_pop_sig = pq_sign_with_rng(sk, &digest, rng).unwrap();
+        digest
+    }
+
     #[test]
-    fn a_dealer_package_off_its_committed_polynomial_names_the_dealer() {
+    fn a_package_that_misses_its_share_key_names_the_dealer_and_a_false_complaint_names_the_complainer() {
         let params = WitnessKemParams::setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
@@ -6441,74 +7741,54 @@ mod tests {
         .unwrap();
         let frame = params.dkg_frame();
         let mut rng = XofRng::from_seed([0x6Bu8; 32]);
-        let mut bcasts = Vec::new();
-        let mut pkgs = Vec::new();
-        for i in 0..3 {
-            let (b, p) = wibe_dkg_deal_seat_with_rng(&params, i, &mut rng).unwrap();
-            bcasts.push(b);
-            pkgs.push(p);
-        }
+        let (bcasts, pkgs) = deal_three(&params, &mut rng);
         let dealer_sk = pkgs[1][1].auth_sk.clone().unwrap();
-        let resign = |pkg: &mut SeatDkgPrivatePackage, rng: &mut XofRng| {
-            let digest = check_dkg_broadcast(&frame, 1, &bcasts[1]).unwrap();
-            let msg = dkg_package_auth_digest(&frame, 1, pkg.to_seat, &digest, &pkg.blind, &pkg.s_share, &pkg.mask_share);
-            pkg.package_sig = pq_sign_with_rng(&dealer_sk, &msg, rng).unwrap();
-        };
         let incoming = |j: usize| -> Vec<SeatDkgPrivatePackage> { (0..3).map(|i| pkgs[i][j].clone()).collect() };
         assert!(wibe_dkg_finalize_seat(&params, 0, &bcasts, &incoming(0)).is_ok());
 
-        // Dealer 1 signs a share for seat 0 that is not the one it committed to.
-        let mut off_commitment = incoming(0);
-        off_commitment[1].s_share[0].0[0] += Fp::ONE;
-        resign(&mut off_commitment[1], &mut rng);
+        // Dealer 1 signs a share for seat 0 that is not the one its key for seat 0 holds.
+        let mut bad = incoming(0);
+        bad[1].s_share[0].0[0] += Fp::ONE;
+        let (_, digest) = check_dkg_broadcast(&frame, 1, &bcasts[1]).unwrap();
+        let msg = dkg_package_auth_digest(&frame, 1, 0, &digest, &bad[1].s_share);
+        bad[1].package_sig = pq_sign_with_rng(&dealer_sk, &msg, &mut rng).unwrap();
         assert_eq!(
-            wibe_dkg_finalize_seat(&params, 0, &bcasts, &off_commitment).unwrap_err(),
+            wibe_dkg_finalize_seat(&params, 0, &bcasts, &bad).unwrap_err(),
             GateReleaseError::InvalidDkgContribution { culprit: 1 }
         );
+        // Seat 0 publishes the signed package, and anyone convicts dealer 1 from signed messages.
+        let complaint = wibe_dkg_complain_seat(&params, 0, 1, &bad, &mut rng).unwrap();
+        assert_eq!(wibe_dkg_judge_complaint(&params, &bcasts, &complaint), Ok(1));
 
-        // Dealer 1 committed to a share off its polynomial: seat 0's check of `M + gamma P = Q` fails.
-        // (Built by committing to the altered share and re-deriving `gamma`, `Q` and the signatures.)
-        let mut b1 = bcasts[1].clone();
-        let mut pkg = pkgs[1][0].clone();
-        pkg.s_share[0].0[0] += Fp::ONE;
-        b1.share_commitments[0] = share_commitment(&frame, 1, 0, &pkg.blind, &pkg.s_share, &pkg.mask_share);
-        let old_gamma = mask_challenge(&frame, 1, &b1.auth_pk, &b1.b_i, &b1.pok, &bcasts[1].share_commitments).to_ntt();
-        let new_gamma = mask_challenge(&frame, 1, &b1.auth_pk, &b1.b_i, &b1.pok, &b1.share_commitments).to_ntt();
-        // `Q' = Q + (gamma' - gamma) P` keeps every other seat consistent; recover `P` from two seats.
-        let x1 = fp_from_signed(params.sharing.get(1, 1));
-        let x2 = fp_from_signed(params.sharing.get(2, 1));
-        let p_at = |j: usize| pkgs[1][j].s_share.clone();
-        let inv = (x2 - x1).inverse();
-        let p1_coeff: Vec<Ring71Coeff> = p_at(2).iter().zip(&p_at(1)).map(|(a, b)| a.sub(b).scale(inv)).collect();
-        let p0_coeff: Vec<Ring71Coeff> = p_at(1).iter().zip(&p1_coeff).map(|(a, c)| a.sub(&c.scale(x1))).collect();
-        for (q, p) in b1.masked_coeffs.iter_mut().zip([p0_coeff, p1_coeff]) {
-            for (q_r, p_r) in q.iter_mut().zip(&p) {
-                let shift = new_gamma.sub(&old_gamma).mul(&p_r.to_ntt()).reduce();
-                *q_r = q_r.add(&shift);
-            }
-        }
-        let digest = dkg_broadcast_auth_digest(&frame, 1, &b1.b_i, &b1.pok, &b1.share_commitments, &b1.masked_coeffs, &b1.auth_pk);
-        b1.auth_pop_sig = pq_sign_with_rng(&dealer_sk, &digest, &mut rng).unwrap();
-        let msg = dkg_package_auth_digest(&frame, 1, 0, &digest, &pkg.blind, &pkg.s_share, &pkg.mask_share);
-        pkg.package_sig = pq_sign_with_rng(&dealer_sk, &msg, &mut rng).unwrap();
-        let mut bcasts_off = bcasts.clone();
-        bcasts_off[1] = b1;
-        let mut in0 = incoming(0);
-        in0[1] = pkg;
+        // Framing an honest dealer. Seat 0 complains about dealer 2's package, which opens its key:
+        // the complaint convicts seat 0.
+        let honest = incoming(0);
+        let false_complaint = wibe_dkg_complain_seat(&params, 0, 2, &honest, &mut rng).unwrap();
+        assert_eq!(wibe_dkg_judge_complaint(&params, &bcasts, &false_complaint), Ok(0));
+        // Seat 0 alters dealer 2's package (it cannot sign as dealer 2) and complains: seat 0 again.
+        let mut altered = incoming(0);
+        altered[2].s_share[0].0[0] += Fp::ONE;
+        let altered_complaint = wibe_dkg_complain_seat(&params, 0, 2, &altered, &mut rng).unwrap();
+        assert_eq!(wibe_dkg_judge_complaint(&params, &bcasts, &altered_complaint), Ok(0));
+
+        // Framing an honest seat. A complaint in seat 2's name that seat 2 did not sign, and seat 0's
+        // complaint with its package altered afterwards, convict nobody.
+        let mut in_another_name = complaint.clone();
+        in_another_name.complainer = 2;
         assert_eq!(
-            wibe_dkg_finalize_seat(&params, 0, &bcasts_off, &in0).unwrap_err(),
-            GateReleaseError::InvalidDkgContribution { culprit: 1 }
+            wibe_dkg_judge_complaint(&params, &bcasts, &in_another_name),
+            Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: 2 })
         );
-        // The other seats' packages from dealer 1 still check against the re-derived `Q`.
-        let mut in2 = incoming(2);
-        let digest2 = check_dkg_broadcast(&frame, 1, &bcasts_off[1]).unwrap();
-        let msg2 = dkg_package_auth_digest(&frame, 1, 2, &digest2, &in2[1].blind, &in2[1].s_share, &in2[1].mask_share);
-        in2[1].package_sig = pq_sign_with_rng(&dealer_sk, &msg2, &mut rng).unwrap();
-        assert!(wibe_dkg_finalize_seat(&params, 2, &bcasts_off, &in2).is_ok());
+        let mut tampered = false_complaint.clone();
+        tampered.package.s_share[0].0[0] += Fp::ONE;
+        assert_eq!(
+            wibe_dkg_judge_complaint(&params, &bcasts, &tampered),
+            Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: 0 })
+        );
     }
 
     #[test]
-    fn a_key_contribution_without_a_short_opening_is_not_accepted() {
+    fn a_key_contribution_that_cancels_the_others_is_named() {
         let params = WitnessKemParams::setup(
             SecGatedProfile::CompactEveryday,
             SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
@@ -6517,20 +7797,15 @@ mod tests {
         .unwrap();
         let frame = params.dkg_frame();
         let mut rng = XofRng::from_seed([0x7Bu8; 32]);
-        let mut bcasts = Vec::new();
-        let mut pkgs = Vec::new();
-        for i in 0..3 {
-            let (b, p) = wibe_dkg_deal_seat_with_rng(&params, i, &mut rng).unwrap();
-            bcasts.push(b);
-            pkgs.push(p);
-        }
+        let (bcasts, pkgs) = deal_three(&params, &mut rng);
         assert!(wibe_dkg_derive_master_pk(&params, &bcasts).is_ok());
-        // Every honest proof verifies for its own dealer index and for no other.
-        assert!(verify_short_opening(&frame, 0, &bcasts[0].auth_pk, &bcasts[0].b_i, &bcasts[0].pok));
-        assert!(!verify_short_opening(&frame, 1, &bcasts[0].auth_pk, &bcasts[0].b_i, &bcasts[0].pok));
+        // Every honest proof verifies for its own dealer's statement and for no other dealer's.
+        let stmt_of = |idx: usize, b: &SeatDkgBroadcast| dealer_statement_digest(&frame, idx, &b.auth_pk, &b.b_i, &b.share_keys);
+        assert!(verify_dealer_sharing(&frame, &stmt_of(0, &bcasts[0]), &bcasts[0].b_i, &bcasts[0].share_keys, &bcasts[0].proof));
+        assert!(!verify_dealer_sharing(&frame, &stmt_of(1, &bcasts[0]), &bcasts[0].b_i, &bcasts[0].share_keys, &bcasts[0].proof));
 
         // Dealer 2 publishes `b_2 = A s' + e' - b_0 - b_1`, so that the master key would be
-        // `A s' + e'` with `s'` its own; it can sign that broadcast but holds no short opening of it.
+        // `A s' + e'` with `s'` its own. It can sign that broadcast, and it holds no proof for it.
         let k = params.profile.module_rank();
         let s_own = sample_bounded_matrix(&mut rng, k, 1, 4);
         let e_own = sample_bounded_matrix(&mut rng, k, 1, 4);
@@ -6541,19 +7816,515 @@ mod tests {
         let dealer_sk = pkgs[2][2].auth_sk.clone().unwrap();
         let mut cancelling = bcasts.clone();
         cancelling[2].b_i = b2;
-        let digest = dkg_broadcast_auth_digest(
-            &frame,
-            2,
-            &cancelling[2].b_i,
-            &cancelling[2].pok,
-            &cancelling[2].share_commitments,
-            &cancelling[2].masked_coeffs,
-            &cancelling[2].auth_pk,
-        );
-        cancelling[2].auth_pop_sig = pq_sign_with_rng(&dealer_sk, &digest, &mut rng).unwrap();
+        resign_broadcast(&frame, &mut cancelling[2], &dealer_sk, &mut rng);
         assert_eq!(
             wibe_dkg_derive_master_pk(&params, &cancelling),
             Err(GateReleaseError::InvalidDkgContribution { culprit: 2 })
         );
+    }
+
+    /// A dealing whose `B_i` is for one short secret and whose shares and share keys are a sharing
+    /// of another: every package opens its key, so no seat has a complaint. The proof is the one
+    /// the dealer's prover makes from its true opening of `B_i` (`None` when the prover refuses).
+    fn deal_mismatched(
+        frame: &DkgFrame<'_>,
+        seat_idx: usize,
+        rng: &mut XofRng,
+    ) -> Option<(SeatDkgBroadcast, Vec<SeatDkgPrivatePackage>)> {
+        let (k, kp, cols) = (frame.k, frame.kp, frame.cols);
+        let n = frame.sharing.rows;
+        let s = sample_bounded_matrix(rng, k, cols, frame.eta);
+        let e = sample_bounded_matrix(rng, k, cols, frame.eta);
+        let b_i = mul_a_matrix_plus_e(frame.a_ntt, k, cols, &s, &e);
+        let tail: Vec<Vec<Ring71Coeff>> = (1..frame.sharing.cols).map(|_| sample_uniform_matrix(rng, k * cols)).collect();
+        let mut shared = vec![sample_bounded_matrix(rng, k, cols, frame.eta)];
+        shared.extend(tail.iter().cloned());
+        let mut proved = vec![s];
+        proved.extend(tail);
+        let key_errs: Vec<Vec<Ring71Coeff>> = (0..n).map(|_| sample_bounded_matrix(rng, kp, cols, frame.eta)).collect();
+        let share_keys: Vec<Vec<Ring71Coeff>> = (0..n)
+            .map(|j| {
+                let mut t = seat_key_image(frame, j, cols, &shared);
+                add_matrix_in_place(&mut t, &key_errs[j]);
+                t
+            })
+            .collect();
+        let auth_params = PqAdaptorParams::with_crs_seed(frame.tier, *frame.crs_seed);
+        let (auth_pk, auth_sk) = PqSecretKey::keygen_with_rng(auth_params, rng).unwrap();
+        let stmt = dealer_statement_digest(frame, seat_idx, &auth_pk, &b_i, &share_keys);
+        let proof = match frame.proof {
+            DealerProofSystem::Amortized(pp) => loop {
+                let (proof, accepted) = amortized_sharing_attempt(frame, &pp, &stmt, &proved, &e, &key_errs, rng);
+                if accepted {
+                    break DealerSharingProof::Amortized(proof);
+                }
+            },
+            DealerProofSystem::Lnp { shape, crs } => {
+                // The honest prover asserts its own relation in debug builds. This dealer's relation
+                // is false, so it runs the prover without that assertion.
+                let witness = dealer_lnp_witness(&proved, &e, &key_errs);
+                let mut tr = dealer_lnp_transcript(&stmt);
+                let tamper = LnpTamper { skip_bounds: true, ..LnpTamper::default() };
+                let (proof, _) = prove_lnp_lite_tampered(
+                    crs,
+                    shape,
+                    &mut tr,
+                    &witness,
+                    |ch| dealer_lnp_statement(frame, &b_i, &share_keys, ch),
+                    rng,
+                    &tamper,
+                )
+                .ok()?;
+                DealerSharingProof::Lnp(proof.to_bytes(shape))
+            }
+        };
+        let bcast_digest = dkg_broadcast_auth_digest(frame, seat_idx, &stmt, &proof);
+        let auth_pop_sig = pq_sign_with_rng(&auth_sk, &bcast_digest, rng).unwrap();
+        let packages = (0..n)
+            .map(|to_seat| {
+                let s_share = eval_sharing_row(frame.sharing, to_seat, &shared);
+                let msg = dkg_package_auth_digest(frame, seat_idx, to_seat, &bcast_digest, &s_share);
+                SeatDkgPrivatePackage {
+                    ceremony_id: *frame.ceremony_id,
+                    from_seat: seat_idx,
+                    to_seat,
+                    s_share,
+                    package_sig: pq_sign_with_rng(&auth_sk, &msg, rng).unwrap(),
+                    auth_sk: (to_seat == seat_idx).then(|| auth_sk.clone()),
+                }
+            })
+            .collect();
+        Some((
+            SeatDkgBroadcast {
+                ceremony_id: *frame.ceremony_id,
+                seat_idx,
+                b_i,
+                share_keys,
+                proof,
+                auth_pk,
+                auth_pop_sig,
+            },
+            packages,
+        ))
+    }
+
+    #[test]
+    fn a_dealer_whose_shares_are_not_of_the_secret_behind_its_key_is_named() {
+        // `SecGatedRelease`: the amortized proof.
+        let params = SecGatedParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x81u8; 32],
+        )
+        .unwrap();
+        let frame = params.dkg_frame();
+        let mut rng = XofRng::from_seed([0x82u8; 32]);
+        let mut bcasts = Vec::new();
+        let mut pkgs = Vec::new();
+        for i in 0..3 {
+            let (b, p) = if i == 1 {
+                deal_mismatched(&frame, 1, &mut rng).expect("an accepted attempt of the amortized prover")
+            } else {
+                dkg_deal_seat_with_rng(&params, i, &mut rng).unwrap()
+            };
+            bcasts.push(b);
+            pkgs.push(p);
+        }
+        // Every seat's package from dealer 1 opens the key dealer 1 published for it, and each seat
+        // finalizes: nothing at the seats shows the fault.
+        for j in 0..3 {
+            let incoming: Vec<SeatDkgPrivatePackage> = (0..3).map(|i| pkgs[i][j].clone()).collect();
+            assert!(dkg_finalize_seat(&params, j, &bcasts, &incoming).is_ok());
+        }
+        // Its proof does: the dealer is named before any key exists.
+        assert_eq!(
+            dkg_derive_master_public_key(&params, &bcasts).err(),
+            Some(GateReleaseError::InvalidDkgContribution { culprit: 1 })
+        );
+        // The same dealer with an honest dealing is accepted.
+        let (b, _) = dkg_deal_seat_with_rng(&params, 1, &mut rng).unwrap();
+        bcasts[1] = b;
+        assert!(dkg_derive_master_public_key(&params, &bcasts).is_ok());
+
+        // `DRGWIBE1`: the `LNP-Lite` proof. The dealer's prover runs on its true opening of `b_i`
+        // and the errors of the keys it published; whatever it outputs is refused.
+        let wparams = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x83u8; 32],
+        )
+        .unwrap();
+        let wframe = wparams.dkg_frame();
+        let (mut wbcasts, _wpkgs) = deal_three(&wparams, &mut rng);
+        let (b, p) = deal_mismatched(&wframe, 1, &mut rng).expect("the prover runs on the false relation");
+        for j in [0usize, 2] {
+            assert!(dealer_package_opens(&wframe, j, &b.share_keys[j], &p[j].s_share));
+        }
+        wbcasts[1] = b;
+        assert_eq!(
+            wibe_dkg_derive_master_pk(&wparams, &wbcasts).err(),
+            Some(GateReleaseError::InvalidDkgContribution { culprit: 1 })
+        );
+    }
+
+    #[test]
+    fn a_sharing_proof_for_a_secret_that_is_not_short_or_for_a_chosen_challenge_is_refused() {
+        let params = SecGatedParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x84u8; 32],
+        )
+        .unwrap();
+        let frame = params.dkg_frame();
+        let pp = params.dealer_proof;
+        let (k, kp, cols, reps) = (frame.k, frame.kp, frame.cols, pp.reps);
+        let n = frame.sharing.rows;
+        let mut rng = XofRng::from_seed([0x85u8; 32]);
+        let auth_params = PqAdaptorParams::with_crs_seed(frame.tier, *frame.crs_seed);
+        let (auth_pk, _auth_sk) = PqSecretKey::keygen_with_rng(auth_params, &mut rng).unwrap();
+        let keys_of = |poly: &[Vec<Ring71Coeff>], key_errs: &[Vec<Ring71Coeff>]| -> Vec<Vec<Ring71Coeff>> {
+            (0..n)
+                .map(|j| {
+                    let mut t = seat_key_image(&frame, j, cols, poly);
+                    add_matrix_in_place(&mut t, &key_errs[j]);
+                    t
+                })
+                .collect()
+        };
+        let key_errs: Vec<Vec<Ring71Coeff>> = (0..n).map(|_| sample_bounded_matrix(&mut rng, kp, cols, frame.eta)).collect();
+
+        // (1) `(S, E) = (S', E') / (1 - X)` for short `(S', E')`: not short. A proof by a short
+        // challenge `c` with `c S` short exists for every `c` divisible by `1 - X` (one in `71`, and
+        // the challenge is hashed, so the dealer tries until it gets one). The binary challenge
+        // leaves the dealer its own `S` in the response, and the response is over the bound.
+        let mut one_minus_x = Ring71Coeff::ZERO;
+        one_minus_x.0[0] = Fp::ONE;
+        one_minus_x.0[1] = fp_from_signed(-1);
+        let inv = one_minus_x.inverse().unwrap().to_ntt();
+        let widen = |m: Vec<Ring71Coeff>| -> Vec<Ring71Coeff> { m.iter().map(|r| inv.mul(&r.to_ntt()).reduce()).collect() };
+        let s_wide = widen(sample_bounded_matrix(&mut rng, k, cols, frame.eta));
+        let e_wide = widen(sample_bounded_matrix(&mut rng, k, cols, frame.eta));
+        assert!(matrix_norm_inf(&s_wide) > QUARTER_MODULUS / 2);
+        let b_wide = mul_a_matrix_plus_e(frame.a_ntt, k, cols, &s_wide, &e_wide);
+        let poly_wide = vec![s_wide, sample_uniform_matrix(&mut rng, k * cols)];
+        let keys_wide = keys_of(&poly_wide, &key_errs);
+        let stmt_wide = dealer_statement_digest(&frame, 0, &auth_pk, &b_wide, &keys_wide);
+        let (proof_wide, accepted) =
+            amortized_sharing_attempt(&frame, &pp, &stmt_wide, &poly_wide, &e_wide, &key_errs, &mut rng);
+        assert!(!accepted);
+        assert!(!verify_amortized_sharing(&frame, &pp, &stmt_wide, &b_wide, &keys_wide, &proof_wide));
+
+        // The same construction with the short `(S', E')` is accepted.
+        let s = sample_bounded_matrix(&mut rng, k, cols, frame.eta);
+        let e = sample_bounded_matrix(&mut rng, k, cols, frame.eta);
+        let b = mul_a_matrix_plus_e(frame.a_ntt, k, cols, &s, &e);
+        let poly = vec![s, sample_uniform_matrix(&mut rng, k * cols)];
+        let keys = keys_of(&poly, &key_errs);
+        let stmt = dealer_statement_digest(&frame, 0, &auth_pk, &b, &keys);
+        let proof = loop {
+            let (proof, accepted) = amortized_sharing_attempt(&frame, &pp, &stmt, &poly, &e, &key_errs, &mut rng);
+            if accepted {
+                break proof;
+            }
+        };
+        assert!(verify_amortized_sharing(&frame, &pp, &stmt, &b, &keys, &proof));
+
+        // (2) A key and share keys with no opening at all, and responses fitted to a challenge chosen
+        // before the first message: `W` and `W_j` are computed from the responses. The verifier's
+        // challenge is hashed from `W`, `W_j`, so it is another one.
+        let b_any = sample_uniform_matrix(&mut rng, k * cols);
+        let keys_any: Vec<Vec<Ring71Coeff>> = (0..n).map(|_| sample_uniform_matrix(&mut rng, kp * cols)).collect();
+        let stmt_any = dealer_statement_digest(&frame, 0, &auth_pk, &b_any, &keys_any);
+        let chosen = amortized_challenge(&stmt_any, &[0u8; 32], cols, reps);
+        let q = vec![
+            sample_bounded_matrix(&mut rng, k, reps, pp.accept_s() as i64),
+            sample_uniform_matrix(&mut rng, k * reps),
+        ];
+        let z_e = sample_bounded_matrix(&mut rng, k, reps, pp.accept_s() as i64);
+        let z_f: Vec<Vec<Ring71Coeff>> =
+            (0..n).map(|_| sample_bounded_matrix(&mut rng, kp, reps, pp.accept_f() as i64)).collect();
+        let mut w = mul_a_matrix_plus_e(frame.a_ntt, k, reps, &q[0], &z_e);
+        sub_matrix_in_place(&mut w, &mul_binary_challenge(&b_any, k, cols, &chosen));
+        let w_seats: Vec<Vec<Ring71Coeff>> = (0..n)
+            .map(|j| {
+                let mut t = seat_key_image(&frame, j, reps, &q);
+                add_matrix_in_place(&mut t, &z_f[j]);
+                sub_matrix_in_place(&mut t, &mul_binary_challenge(&keys_any[j], kp, cols, &chosen));
+                t
+            })
+            .collect();
+        let fitted = AmortizedSharingProof {
+            w_digest: sharing_commit_digest(&w, &w_seats),
+            q,
+            z_e,
+            z_f,
+        };
+        assert!(!verify_amortized_sharing(&frame, &pp, &stmt_any, &b_any, &keys_any, &fitted));
+    }
+
+    #[test]
+    fn a_share_key_hides_its_share_behind_a_short_error_and_opens_to_it() {
+        let params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x86u8; 32],
+        )
+        .unwrap();
+        let frame = params.dkg_frame();
+        let (k, kp) = (frame.k, frame.kp);
+        let mut rng = XofRng::from_seed([0x87u8; 32]);
+        let (bcasts, pkgs) = deal_three(&params, &mut rng);
+        let mpk = wibe_dkg_derive_master_pk(&params, &bcasts).unwrap();
+        let eta = frame.eta as u64;
+        for j in 0..3 {
+            // Dealer 0's key for seat `j` is `A'_j` times the share plus an error within `eta` that is
+            // not zero: without it the key would be a linear image of the share, which `A'_j` (more
+            // rows than columns) determines.
+            let image = mul_rect_matrix(&frame.share_a_ntt[j], kp, k, 1, &pkgs[0][j].s_share, None);
+            let err: Vec<Ring71Coeff> = bcasts[0].share_keys[j].iter().zip(&image).map(|(t, a)| t.sub(a)).collect();
+            assert!(matrix_norm_inf(&err) <= eta);
+            let nonzero = err.iter().flat_map(|r| r.0).filter(|&c| c != Fp::ZERO).count();
+            assert!(2 * nonzero > kp * DEG71, "{nonzero} of {} error coefficients are non-zero", kp * DEG71);
+            // The seat's summed share opens its summed key within `N eta`, and no other seat's does.
+            let incoming: Vec<SeatDkgPrivatePackage> = (0..3).map(|i| pkgs[i][j].clone()).collect();
+            let share = wibe_dkg_finalize_seat(&params, j, &bcasts, &incoming).unwrap();
+            assert!(share_opens_key(&frame.share_a_ntt[j], kp, k, 1, &mpk.seat_share_keys[j], &share.s_j, 3 * eta));
+            let other = (j + 1) % 3;
+            assert!(!share_opens_key(&frame.share_a_ntt[other], kp, k, 1, &mpk.seat_share_keys[other], &share.s_j, 3 * eta));
+        }
+    }
+
+    /// One dealer of a `(2, 3)` ceremony, seen by the coalition `{seat 0}` (`x = 1`). With its share
+    /// `sigma_0 = S + P_1` the other seats' shares are `sigma_1 = 2 S - sigma_0` (`x = -1`) and
+    /// `sigma_2 = 2 sigma_0 - S` (`x = 2`), so their keys, less what the coalition knows, are
+    /// `T'_1 = 2 A'_1 S + F_1` and `T'_2 = -A'_2 S + F_2`: Module-LWE samples of the secret. Under one
+    /// matrix for both seats `T'_1 + 2 T'_2 = F_1 + 2 F_2` would have no `S` in it, the two short
+    /// errors would follow from it coefficient by coefficient, and `S` from them. The seats' matrices
+    /// are independent, and the combination is as wide as the field.
+    #[test]
+    fn the_share_keys_of_two_seats_outside_a_coalition_do_not_cancel_the_dealers_secret() {
+        let params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: 2, num_seats: 3 },
+            [0x88u8; 32],
+        )
+        .unwrap();
+        let frame = params.dkg_frame();
+        let (k, kp) = (frame.k, frame.kp);
+        let eta = frame.eta as u64;
+        let mut rng = XofRng::from_seed([0x89u8; 32]);
+        let (b, pkgs) = wibe_dkg_deal_seat_with_rng(&params, 0, &mut rng).unwrap();
+        assert_eq!(
+            [params.sharing.get(0, 1), params.sharing.get(1, 1), params.sharing.get(2, 1)],
+            [1, -1, 2]
+        );
+        let sigma_0 = &pkgs[0].s_share;
+        let less_known = |seat: usize, scalar: i64| -> Vec<Ring71Coeff> {
+            let known = mul_rect_matrix(&frame.share_a_ntt[seat], kp, k, 1, &scale_matrix(sigma_0, scalar), None);
+            b.share_keys[seat].iter().zip(&known).map(|(t, a)| t.sub(a)).collect()
+        };
+        let t1 = less_known(1, -1);
+        let t2 = less_known(2, 2);
+        // They are samples of the secret (the test reads `S` off two shares to say so).
+        let half = fp_from_signed(2).inverse();
+        let s: Vec<Ring71Coeff> = sigma_0.iter().zip(&pkgs[1].s_share).map(|(a, c)| a.add(c).scale(half)).collect();
+        let a1_s = mul_rect_matrix(&frame.share_a_ntt[1], kp, k, 1, &s, None);
+        let a2_s = mul_rect_matrix(&frame.share_a_ntt[2], kp, k, 1, &s, None);
+        let f1: Vec<Ring71Coeff> = t1.iter().zip(&a1_s).map(|(t, a)| t.sub(&scale_ring(a, 2))).collect();
+        let f2: Vec<Ring71Coeff> = t2.iter().zip(&a2_s).map(|(t, a)| t.add(a)).collect();
+        assert!(matrix_norm_inf(&s) <= eta && matrix_norm_inf(&f1) <= eta && matrix_norm_inf(&f2) <= eta);
+        // And the combination that cancels `S` under one shared matrix (leaving `F_1 + 2 F_2`, of
+        // norm at most `3 eta`) cancels nothing here.
+        let combined: Vec<Ring71Coeff> = t1.iter().zip(&t2).map(|(x, y)| x.add(&scale_ring(y, 2))).collect();
+        assert!(matrix_norm_inf(&combined) > QUARTER_MODULUS, "norm {}", matrix_norm_inf(&combined));
+    }
+
+
+    /// An open leak, stated as it is so that closing it has a test to turn around.
+    ///
+    /// Seats 2, 3, 6, 7 of a `(5, 8)` committee (`x = 2, -2, 4, -4`) encrypt a ciphertext, so they
+    /// know its coins, and seat 0 answers a claim on it. With their own shares they hold a
+    /// reconstruction: `lambda_0 d_0 + sum_u lambda_u <s_u, U_hat> - Delta <b, r_c>` equals
+    /// `Delta y + lambda_0 p_0` over the integers, for `y = <s, e_eff> - <e, r_c>` and seat 0's
+    /// flooding noise `p_0`. The noise is multiplied by the integer `lambda_0 = 3584`, so the left
+    /// side is `Delta y` modulo `3584` whatever the noise was: `y` modulo `64`, where `y` is linear
+    /// in the master secret `(s, e)` with coefficients the four seats chose.
+    #[test]
+    fn drgwibe1_a_partial_decryption_gives_the_secret_term_modulo_its_lagrange_numerator() {
+        let (t, n) = (5usize, 8usize);
+        let params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold { threshold: t, num_seats: n },
+            [0x95u8; 32],
+        )
+        .unwrap();
+        let k = params.profile.module_rank();
+        let mut dkg_rng = XofRng::from_seed([0x96u8; 32]);
+        let (mpk, shares) = run_wibe_dealer_free_dkg_with_rng(&params, &mut dkg_rng).unwrap();
+        let delta = params.sharing.clearing_delta;
+        let ring_dot = |a: &[Ring71Coeff], b: &[Ring71Coeff]| -> Ring71Coeff {
+            let mut acc = Ring71Acc::ZERO;
+            for (x, y) in a.iter().zip(b) {
+                acc.add_assign(&x.to_ntt().mul(&y.to_ntt()));
+            }
+            acc.reduce()
+        };
+        let zeros = vec![Ring71Coeff::ZERO; k];
+
+        // The master secret and key error, which the test reads off five shares to state `y`.
+        let weights = params.sharing.reconstruction_weights(&[0, 1, 2, 3, 4]).unwrap();
+        let mut s = vec![Ring71Coeff::ZERO; k];
+        for (j, &lam) in weights.iter().enumerate() {
+            add_scaled_matrix_in_place(&mut s, &shares[j].s_j, lam);
+        }
+        let delta_inv = fp_from_signed(delta).inverse();
+        let s: Vec<Ring71Coeff> = s.iter().map(|r| r.scale(delta_inv)).collect();
+        let a_s = mul_a_matrix_plus_e(&params.a_ntt, k, 1, &s, &zeros);
+        let e: Vec<Ring71Coeff> = mpk.b_master.iter().zip(&a_s).map(|(b, x)| b.sub(x)).collect();
+        let short = (n as u64) * (params.profile.short_eta() as u64);
+        assert!(matrix_norm_inf(&s) <= short && matrix_norm_inf(&e) <= short);
+
+        // The coalition's ciphertext and its coins.
+        let (cond, wit) = sample_theorem_gate(0x97);
+        let m_rand = [0x98u8; 32];
+        let ct = encrypt_witness_kem_with_m_rand(&params, &mpk, &cond, b"theirs", &m_rand).unwrap();
+        let (_k_sym, r_seed) = wibe_fo_derive_coins(&m_rand, &cond.gate_id(), &mpk.mpk_hash());
+        let (u_compressed, _v, r_c, _e_u, _u_vec) = wibe_compute_compressed_uv(&params, &mpk.b_master, &r_seed, &m_rand);
+        assert_eq!(u_compressed, ct.u_compressed);
+        let u_hat = decompress_u_48(&ct.u_compressed, k).unwrap();
+        let at_r = mul_a_matrix_plus_e(&params.a_t_ntt, k, 1, &r_c, &zeros);
+        let e_eff: Vec<Ring71Coeff> = u_hat.iter().zip(&at_r).map(|(u, x)| u.sub(x)).collect();
+        let y = ring_dot(&s, &e_eff).sub(&ring_dot(&e, &r_c));
+
+        // Honest seat 0 answers.
+        let (eph_root, _seeds, dks, paths) = build_test_eph_tree(0x99, n);
+        let env =
+            extract_blinded_partial_os(&params, &shares[0], &cond, &wit, &ct, &eph_root, dks[0].encapsulation_key(), &paths[0])
+                .unwrap();
+        let d_0 = unblind_partial_decryption(&dks[0], &env).unwrap();
+
+        // What the coalition computes from `d_0`, its shares and its coins.
+        let quorum = [0usize, 2, 3, 6, 7];
+        let lambdas = params.sharing.reconstruction_weights(&quorum).unwrap();
+        assert_eq!((delta, lambdas[0]), (2520, 3584));
+        let mut x = scale_ring(&d_0, lambdas[0]);
+        for (pos, &seat) in quorum.iter().enumerate().skip(1) {
+            x = x.add(&scale_ring(&ring_dot(&shares[seat].s_j, &u_hat), lambdas[pos]));
+        }
+        let x = x.sub(&scale_ring(&ring_dot(&mpk.b_master, &r_c), delta));
+
+        let modulus = lambdas[0] as i128;
+        let mut informative = 0usize;
+        for i in 0..DEG71 {
+            let x_i = centered_fp(x.0[i]) as i128;
+            let y_i = centered_fp(y.0[i]) as i128;
+            assert_eq!((x_i - (delta as i128) * y_i).rem_euclid(modulus), 0, "coefficient {i}");
+            informative += usize::from(y_i.rem_euclid(64) != 0);
+        }
+        assert!(informative > DEG71 / 2, "{informative} of {DEG71} residues of y mod 64 are non-zero");
+    }
+
+    /// Sizes and test-profile times of the share keys and the proofs
+    /// (`--ignored --nocapture`; a test binary's times include debug assertions).
+    #[test]
+    #[ignore]
+    fn measure_share_key_and_proof_costs() {
+        use std::time::Instant;
+        let ring = RING71_WIRE_BYTES;
+        let proof_bytes = |proof: &DealerSharingProof| match proof {
+            DealerSharingProof::Amortized(p) => {
+                32 + (p.q.iter().map(Vec::len).sum::<usize>() + p.z_e.len() + p.z_f.iter().map(Vec::len).sum::<usize>()) * ring
+            }
+            DealerSharingProof::Lnp(bytes) => bytes.len(),
+        };
+        for (profile, t, n) in [
+            (SecGatedProfile::CompactEveryday, 2usize, 3usize),
+            (SecGatedProfile::CompactEveryday, 5, 8),
+            (SecGatedProfile::Standard128, 2, 3),
+            (SecGatedProfile::Standard128, 5, 8),
+        ] {
+            let policy = SecAccessPolicy::ExactThreshold { threshold: t, num_seats: n };
+            let mut rng = XofRng::from_seed([0x91u8; 32]);
+
+            let params = SecGatedParams::setup(profile, policy, [0x90u8; 32]).unwrap();
+            let frame = params.dkg_frame();
+            let t0 = Instant::now();
+            let (b, pkgs) = dkg_deal_seat_with_rng(&params, 0, &mut rng).unwrap();
+            let deal = t0.elapsed();
+            let t0 = Instant::now();
+            let (stmt, _) = check_dkg_broadcast(&frame, 0, &b).unwrap();
+            assert!(verify_dealer_sharing(&frame, &stmt, &b.b_i, &b.share_keys, &b.proof));
+            let verify = t0.elapsed();
+            let t0 = Instant::now();
+            assert!(dealer_package_opens(&frame, 1, &b.share_keys[1], &pkgs[1].s_share));
+            let open = t0.elapsed();
+            let key_id = project_columns(&b.share_keys[1], frame.kp, frame.cols, &params.cover_free_support(&[7u8; 32]));
+            let z = project_columns(&pkgs[1].s_share, frame.k, frame.cols, &params.cover_free_support(&[7u8; 32]));
+            let t0 = Instant::now();
+            assert!(share_opens_key(&frame.share_a_ntt[1], frame.kp, frame.k, 1, &key_id, &z, params.release_share_bound));
+            let release_check = t0.elapsed();
+            println!(
+                "MEASURE bounded {profile:?} ({t},{n}): k'={} reps={} | per dealer: B_i {} B, share keys {} B ({} B per seat), proof {} B, package {} B | deal {deal:?}, verify a dealer {verify:?}, check a package {open:?}, check a release share {release_check:?} | mpk share key per seat {} B",
+                frame.kp,
+                params.dealer_proof.reps,
+                b.b_i.len() * ring,
+                b.share_keys.iter().map(Vec::len).sum::<usize>() * ring,
+                b.share_keys[0].len() * ring,
+                proof_bytes(&b.proof),
+                pkgs[1].s_share.len() * ring,
+                b.share_keys[0].len() * ring,
+            );
+            drop((b, pkgs));
+
+            let wparams = WitnessKemParams::setup(profile, policy, [0x92u8; 32]).unwrap();
+            let wframe = wparams.dkg_frame();
+            let t0 = Instant::now();
+            let (b, pkgs) = wibe_dkg_deal_seat_with_rng(&wparams, 0, &mut rng).unwrap();
+            let deal = t0.elapsed();
+            let t0 = Instant::now();
+            let (stmt, _) = check_dkg_broadcast(&wframe, 0, &b).unwrap();
+            assert!(verify_dealer_sharing(&wframe, &stmt, &b.b_i, &b.share_keys, &b.proof));
+            let verify = t0.elapsed();
+            println!(
+                "MEASURE drgwibe1 {profile:?} ({t},{n}): k'={} | per dealer: b_i {} B, share keys {} B ({} B per seat), proof {} B, package {} B | deal {deal:?}, verify a dealer {verify:?} | beta_pdec 2^{:.1} ({} digits of {} bits), smudge ratio {}, release noise bound 2^{:.1}, decode noise 2^{:.2} of radius 2^{:.2}",
+                wframe.kp,
+                b.b_i.len() * ring,
+                b.share_keys.iter().map(Vec::len).sum::<usize>() * ring,
+                b.share_keys[0].len() * ring,
+                proof_bytes(&b.proof),
+                pkgs[1].s_share.len() * ring,
+                (wparams.beta_pdec as f64).log2(),
+                wparams.pdec_digits,
+                wparams.pdec_digit_bits,
+                wparams.certified_smudge_ratio,
+                (wparams.release_noise_bound as f64).log2(),
+                (wparams.worst_case_decode_noise as f64).log2(),
+                (WIBE_4BIT_DECISION_RADIUS as f64).log2(),
+            );
+
+            if n == 3 {
+                let (mpk, shares) = run_wibe_dealer_free_dkg_with_rng(&wparams, &mut rng).unwrap();
+                let (eph_root, _seeds, dks, paths) = build_test_eph_tree(0x93, n);
+                let (cond, wit) = sample_theorem_gate(0x94);
+                let ct = encrypt_witness_kem_os(&wparams, &mpk, &cond, b"measure").unwrap();
+                let t0 = Instant::now();
+                let env = extract_blinded_partial_os(&wparams, &shares[0], &cond, &wit, &ct, &eph_root, dks[0].encapsulation_key(), &paths[0])
+                    .unwrap();
+                let extract = t0.elapsed();
+                let d = unblind_partial_decryption(&dks[0], &env).unwrap();
+                let t0 = Instant::now();
+                let proof = prove_partial_decryption_os(&wparams, &mpk, &shares[0], &ct, &env).unwrap();
+                let prove = t0.elapsed();
+                let t0 = Instant::now();
+                assert_eq!(verify_partial_decryption_proof(&wparams, &mpk, &ct, &env, &d, &proof), Ok(()));
+                let check = t0.elapsed();
+                println!(
+                    "MEASURE drgwibe1 {profile:?} ({t},{n}) release: envelope {} B, extract {extract:?} | partial-decryption proof {} B + signature {} B, prove {prove:?}, verify {check:?}",
+                    WIBE_BLINDED_SHARE_PAYLOAD_BYTES,
+                    proof.proof_bytes.len(),
+                    proof.auth_sig.to_bytes().len(),
+                );
+            }
+        }
     }
 }
