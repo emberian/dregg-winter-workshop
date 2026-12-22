@@ -1868,7 +1868,7 @@ theorem copy_change (s : Shape) (hs : s.Ok) (w : Nat → BitVec 64) (hc : ∀ r 
       have : constWords = constCount + 8 := rfl
       omega
     rw [view_const s w _ hb, view_const s w _ hb]
-  have hr := (Dsig.Compiler.SlabCall.calls_append _ _ _ w).1 hr
+  have hr := (Dsig.Compiler.SlabCall.calls_sat_append _ _ _ w).1 hr
   have wf := hs.changes g hg
   have rn : s.adds + s.reads + s.opens = s.records := rfl
   rw [ep] at rows insts ⊢
