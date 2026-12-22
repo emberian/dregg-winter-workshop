@@ -150,6 +150,11 @@ import PanZk.Zkvm.SemVmHiddenAligned
 import PanZk.Zkvm.SemVmHiddenPointer
 import PanZk.Zkvm.SemVmHiddenAdjacent
 import PanZk.Zkvm.SemVmHiddenLinkRuns
+import PanZk.Zkvm.SemVmHiddenLayoutWf
+import PanZk.Zkvm.SemVmHiddenPlacement
+import PanZk.Zkvm.SemVmLaneWords
+import PanZk.Zkvm.SemVmHiddenBookSound
+import PanZk.Zkvm.SemVmHiddenBooks
 import PanZk.Zkvm.SemVmZkBookSound
 import PanZk.Zkvm.SemVmTwistBookLinks
 import PanZk.Zkvm.SemVmTranscript

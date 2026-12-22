@@ -1,8 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SemVmHiddenPointer
-import PanZk.Zkvm.FixedPointSemVmVerifier
-import PanZk.Zkvm.SbpfCallRegions
-import PanZk.Zkvm.SolanaSquaredBook.Program
 import Dsig.Tactics.KernelDecide
 
 /-! # `PanZk.Zkvm.SemVmHiddenLayoutWf` — the pointer links' layouts of a hiding `sem_vm` proof are valid
@@ -27,13 +24,10 @@ and the chunk widths. Here those are discharged for the layouts `sem_vm.rs` buil
   placement's pointer has at most 32 bits and every word a port reads is a word of its lane
   (`portsFit`: `en_word < words`, `coord_words < words` of `check`).
 * `bookFits`: every port of every region of a book reads words of its lane; `entry_fits`: so do the
-  entry's arena ports, in each root mode. `callBook_fits`, `solanaSquaredStep_fits`: the sBPF call
-  book and the SolanaSquared step book meet it, by the kernel's evaluation.
-  `SemVmHiddenLayoutWfFixedPoint` has the fixed-point verifier's book, whose largest region the
-  kernel reads in four passes (`regionFits_of_bound`).
+  entry's arena ports, in each root mode. `SemVmLaneWords.region_fits` proves it of every region of
+  tidy operations.
 * `bookLayoutsValid` (`BookLayoutsValid`): for a book that meets `bookFits` and any trace of its
-  regions, the three layouts are `RowValid`, `PartsValid` and `EntryValid`; `callBook_layouts`,
-  `solanaSquaredStep_layouts`.
+  regions, the three layouts are `RowValid`, `PartsValid` and `EntryValid`.
 -/
 
 namespace PanZk.Zkvm.HiddenLayoutWf
@@ -406,23 +400,6 @@ theorem bookFits_ports {b : SemBook} (h : bookFits b = true) {s : SemSrc} (hs : 
   rw [List.all_append, List.all_append, Bool.and_eq_true, Bool.and_eq_true] at hr
   exact ⟨hr.1.1, hr.1.2, hr.2⟩
 
-theorem portFits_mono {a b : Nat} (h : a ≤ b) {p : Port} (hp : portFits a p = true) : portFits b p = true := by
-  have hpow : 2 ^ a ≤ 2 ^ b := Nat.pow_le_pow_right (by decide) h
-  unfold portFits at hp ⊢
-  rw [Bool.and_eq_true, Bool.and_eq_true] at hp ⊢
-  obtain ⟨⟨h1, h2⟩, h3⟩ := hp
-  refine ⟨⟨decide_eq_true (Nat.lt_of_lt_of_le (of_decide_eq_true h1) hpow), List.all_eq_true.mpr fun x hx =>
-    decide_eq_true (Nat.lt_of_lt_of_le (of_decide_eq_true (List.all_eq_true.mp h2 x hx)) hpow)⟩, ?_⟩
-  cases ha : p.addr with
-  | none => rfl
-  | some c =>
-    rw [ha] at h3
-    have h3' : decide (c < 2 ^ a) = true := h3
-    exact decide_eq_true (Nat.lt_of_lt_of_le (of_decide_eq_true h3') hpow)
-
-theorem portsFit_mono {a b : Nat} (h : a ≤ b) {ps : List Port} (hp : portsFit a ps = true) : portsFit b ps = true :=
-  List.all_eq_true.mpr fun p hm => portFits_mono h (List.all_eq_true.mp hp p hm)
-
 /-- A lane has its two epilogue words after `fuel_out`. -/
 theorem fuelOut_le_numWords (src : SemSrc) : (compile src).fuelOutWord + 2 ≤ (compile src).circuit.numWords := by
   show (materialize (run2 src).1.status (run2 src).1).2.next + 2 ≤
@@ -432,20 +409,6 @@ theorem fuelOut_le_numWords (src : SemSrc) : (compile src).fuelOutWord + 2 ≤ (
   split
   · exact Nat.le_refl _
   · exact Nat.le_max_left _ _
-
-/-- **A region's ports fit its lane when they fit `2^(k+1)` words and the lane has more than `2^k`**:
-the three port lists and `fuel_out` are read off the compiled region one at a time, without its
-word count. -/
-theorem regionFits_of_bound (src : SemSrc) (k : Nat) (hlow : 2 ^ k < (compile src).fuelOutWord + 2)
-    (he : portsFit (k + 1) (compile src).lookupExecPorts = true)
-    (ha : portsFit (k + 1) (compile src).arenaPorts = true)
-    (hh : portsFit (k + 1) (compile src).lookupHashPorts = true) : regionFits (compile src) = true := by
-  have h1 : 2 ^ k < 2 ^ wordVars (compile src) :=
-    Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hlow (fuelOut_le_numWords src)) (le_two_pow_lg _)
-  have hk : k + 1 ≤ wordVars (compile src) := (Nat.pow_lt_pow_iff_right (by decide : 1 < 2)).mp h1
-  unfold regionFits portsFit
-  rw [List.all_append, List.all_append, Bool.and_eq_true, Bool.and_eq_true]
-  exact ⟨⟨portsFit_mono hk he, portsFit_mono hk ha⟩, portsFit_mono hk hh⟩
 
 /-- **The entry's arena ports read words of the entry**, in each root mode. -/
 theorem entry_fits (rm : SemRootMode) (obl : Bool) :
@@ -476,20 +439,8 @@ theorem bookLayoutsValid (b : SemBook) (hb : bookFits b = true) : BookLayoutsVal
   · exact accepted_valid (hashLay_accepted G H psel T b hwf hsrc hcols htv hw
       fun t ht => (bookFits_ports hb (hsrc t ht)).2.2)
 
-theorem callBook_fits : bookFits SbpfCallRegions.callBook = true := by kernel_decide
-
-theorem solanaSquaredStep_fits : bookFits SolanaSquared.Book.solanaSquaredStepBook = true := by kernel_decide
-
-/-- The sBPF call book. -/
-theorem callBook_layouts : BookLayoutsValid SbpfCallRegions.callBook := bookLayoutsValid _ callBook_fits
-
-/-- The SolanaSquared step book. -/
-theorem solanaSquaredStep_layouts : BookLayoutsValid SolanaSquared.Book.solanaSquaredStepBook :=
-  bookLayoutsValid _ solanaSquaredStep_fits
-
 #assert_std_axioms chunkWidths_all chunkWidths_spec chunkWidths_none accepted_rowValid accepted_partsValid
   accepted_entryValid accepted_valid tooth_word_outside_lane mkHost_ok execLay_accepted arenaLay_accepted
-  hashLay_accepted entry_fits regionFits_of_bound bookLayoutsValid callBook_fits solanaSquaredStep_fits
-  callBook_layouts solanaSquaredStep_layouts
+  hashLay_accepted entry_fits bookLayoutsValid
 
 end PanZk.Zkvm.HiddenLayoutWf
