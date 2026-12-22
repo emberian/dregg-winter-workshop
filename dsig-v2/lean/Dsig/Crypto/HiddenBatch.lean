@@ -75,6 +75,18 @@ theorem ClaimVals.length_eq {env : List R} : ∀ {cl : List (BClaim R)} {vals : 
   | [], [], .nil => rfl
   | _ :: _, _ :: _, .cons _ hs => by rw [List.length_cons, List.length_cons, hs.length_eq]
 
+/-- Claims whose value forms are wires already on `env` have their values there. -/
+theorem ClaimVals.map {α : Type} {env : List R} (g : α → BClaim R) (f : α → R) :
+    ∀ l : List α, (∀ a ∈ l, Val env (g a).v (f a)) → ClaimVals env (l.map g) (l.map f)
+  | [], _ => .nil
+  | a :: l, h => .cons (h a List.mem_cons_self) (ClaimVals.map g f l fun b hb => h b (List.mem_cons_of_mem a hb))
+
+/-- The claims `(W c, wire base + c)` for `c < K`, all of whose wires are on `env`. -/
+theorem ClaimVals.wires {env : List R} (W : Nat → Nat → R) (base K : Nat) (h : base + K ≤ env.length) :
+    ClaimVals env ((List.range K).map fun c => ⟨W c, Lin.at' (base + c)⟩)
+      ((List.range K).map fun c => env.getD (base + c) zero) :=
+  ClaimVals.map _ _ _ fun c hc => Val.at (by rw [List.mem_range] at hc; omega)
+
 /-- The batch's target has the value `Σ β^i v_i` of the claims' values. -/
 theorem bTarget_val (β : R) {env : List R} :
     ∀ {cl : List (BClaim R)} {vals : List R}, ClaimVals env cl vals →
@@ -203,8 +215,27 @@ theorem Bound.segBatch (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : no
       · simp [hz])
   simpa only [Nat.add_zero] using hb
 
+/-- **A batch passes its continuation's bound on**: whatever its claims, the batch and its
+continuation `k` are accepted on at most the share of the coins that `k` is accepted on from every
+state after the batch. -/
+theorem Bound.segBatch_any (h2 : Char2 R) (node : Nat → R) {free : Nat} {pt : List R → P}
+    {cl : List (BClaim R)} {k : Nat → VProg R P} {i : Nat} {dr env : List R} {vals : List R}
+    (hv : ClaimVals env cl vals) {N Y : Nat}
+    (h : ∀ i' dr' ext, Bound Q msg S (k (env ++ ext).length) i' dr' (env ++ ext) N Y) :
+    Bound Q msg S (HiddenRun.segBatch node free env.length pt cl k) i dr env (1 + (free + N)) Y := by
+  have hb := Bound.coin (Q := Q) (msg := msg) (S := S) (i := i) (dr := dr) (env := env) (n := free + N)
+    (X := 0) (Y := Y) (fun _ => false) (by simp) (fun β _ _ =>
+      Bound.rounds_any (Q := Q) (msg := msg) h2 node (deg := 2) (v := free) (by decide) (bTarget_val β hv)
+        (k := fun n' x red => .recv (.check (red.plus ((Lin.at' n').smul (mle (bWeight β cl) x)))
+          (.claim (pt x) (Lin.at' n') (k (n' + 1)))))
+        (fun ρ _ ext f' c' _ _ => Bound.recvs (s := 1) (Bound.check fun _ => Bound.claim fun _ => by
+          have := h (i + 2 * free + 1) (dr ++ [β] ++ ρ) (ext ++ [msg (i + 2 * free + 0) (dr ++ [β] ++ ρ)])
+          simpa [List.append_assoc, Nat.add_assoc] using this)))
+  rw [Nat.zero_add] at hb
+  exact hb
+
 end Bounds
 
-#assert_std_axioms ClaimVals.length_eq bTarget_val bWeight_sum batchTerms_cube batchTerms_mle Bound.coin Bound.segBatch
+#assert_std_axioms ClaimVals.map ClaimVals.wires Bound.segBatch_any ClaimVals.length_eq bTarget_val bWeight_sum batchTerms_cube batchTerms_mle Bound.coin Bound.segBatch
 
 end Dsig.Crypto.HiddenRun
