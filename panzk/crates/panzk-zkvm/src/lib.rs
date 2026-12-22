@@ -91,6 +91,10 @@ pub mod spined;
 pub mod transparent_child;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;
+#[cfg(feature = "full")]
+pub mod vk_refine;
+#[cfg(feature = "full")]
+pub mod vk_registry;
 pub mod wire;
 #[cfg(feature = "full")]
 pub mod witnessed_call;

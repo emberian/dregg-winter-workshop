@@ -403,3 +403,5 @@ purerust	dsig-slab	lib	-	native:: slab_circuit::tests::rust_receivers	light	-	-
 purerust	panzk-zkvm	test:slot_receive	lean-native	a_ altered_receipts random_alterations	light	-	--nocapture
 bankstep-seam	dsig-slab	lib	-	window::tests	light	-	-
 bankstep-seam	panzk-zkvm	lib	-	solana_slot::seam::tests	light	-	--nocapture
+vk-refine	panzk-zkvm	lib	-	vk_refine::	light	-	-
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	everyday80	heavy	-	--nocapture

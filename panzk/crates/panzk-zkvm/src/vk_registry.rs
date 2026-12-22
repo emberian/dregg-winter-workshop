@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A registry of verifier keys admitted by proof.
+//!
+//! Lean `PanZk.ZkLean.VkRefinement` fixes two semantics, canonical loop programs (`ExecCanon`) and
+//! uniform constraint circuits (`CircuitSat`), and one statement about a pair of them:
+//!
+//! ```text
+//! VkAdmits (Claim.mk prog vk) := VkSound prog vk ∧ VkComplete prog vk
+//! ```
+//!
+//! A [`VkInterface`] is that interface as a receiver holds it: the `ZLFACE` public prefix every
+//! statement over it starts with, compiled to one 48-byte environment root, and the ZkLean ids of
+//! its constructors. It holds no program, no circuit, no compiler and no proof.
+//!
+//! [`AdmittedVkRegistry::admit_statement`] takes the public words of a statement and a hiding
+//! `.zolean` proof (`ZKU1`, smooth-bucket padded, on `zklean_semvm.sembook`). It reads the claim
+//! `Claim.mk prog vk` off the public words, computes the goal digest of `VkAdmits claim` itself,
+//! checks the proof against the interface's root and that digest alone, decodes the program and
+//! the circuit, compiles the circuit ([`compile_vk`]) and records the pair with the circuit's cost.
+//! Whoever found the circuit, and how, plays no part: the Lean proof that it refines the program
+//! stays with the prover.
+//!
+//! After that an execution `(input, output)` of `prog` is accepted on a proof under any circuit
+//! admitted for `prog` ([`AdmittedVkRegistry::verify_execution`]). A circuit admitted for another
+//! program, or admitted nowhere, is refused before any proof is looked at. Several circuits may be
+//! admitted for one program ([`AdmittedVkRegistry::keys_for`]).
+
+use std::collections::BTreeSet;
+
+use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
+use dsig_realcrypto::sha256::sha256;
+use dsig_slab::SlabCircuitProof;
+
+use crate::bushel_host::{Digest50, digest50};
+use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace, floor_statement_goal_hash};
+use crate::vk_refine::{CanonProg, CircuitDesc, CompiledVk, VkCost, VkError, VkNames, compile_vk};
+use crate::zklean::ZkLeanError;
+use crate::zolean::{HolographicEnv, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError, ZoleanProof};
+
+/// The statement former at the head of every goal over the interface.
+pub const VK_ADMITS: &str = "PanZk.ZkLean.VkRefinement.VkAdmits";
+const CLAIM_MK: &str = "PanZk.ZkLean.VkRefinement.Claim.mk";
+
+#[derive(Debug)]
+pub enum VkAdmitError {
+    /// The `ZLFACE` / `ZLNAMES` texts are not the interface of `VkAdmits`.
+    Interface(&'static str),
+    /// The public words are not a statement `VkAdmits claim` over the interface.
+    Statement(ZkLeanError),
+    /// The claim is not `Claim.mk prog vk` of constructor terms, or its circuit does not compile.
+    Claim(VkError),
+    /// The certificate is not a hiding, padded proof of a plain ZkLean theorem.
+    Certificate(&'static str),
+    /// The proof does not verify against the interface's root and the claim's goal.
+    Proof(ZoleanError),
+    /// No circuit with this digest is admitted for this program.
+    NotAdmitted,
+    /// The execution proof does not verify under the admitted circuit.
+    Execution(VkError),
+}
+
+/// The ZkLean id of `name` in a `ZLNAMES` text.
+fn id_of(names: &str, name: &str) -> Option<u64> {
+    names.lines().find_map(|l| l.rsplit_once(' ').filter(|(n, _)| *n == name)?.1.parse().ok())
+}
+
+/// The interface a receiver holds: the public prefix of every `VkAdmits` statement, its 48-byte
+/// environment root, and the ids of the constructors a claim is built from.
+pub struct VkInterface {
+    face: ZkLeanFace,
+    env: HolographicEnv,
+    names: VkNames,
+    claim_mk: u64,
+    digest: Digest50,
+}
+
+impl VkInterface {
+    /// The interface of the `ZLFACE` text `face` and the `ZLNAMES` text `names`. The head of the
+    /// interface's goals must be the constant `names` calls `VkAdmits`.
+    pub fn new(face: &str, names: &str) -> Result<Self, VkAdmitError> {
+        let parsed = ZkLeanFace::parse(face).map_err(VkAdmitError::Statement)?;
+        if id_of(names, VK_ADMITS) != Some(parsed.head) {
+            return Err(VkAdmitError::Interface("the head of the interface is not VkAdmits"));
+        }
+        let claim_mk = id_of(names, CLAIM_MK).ok_or(VkAdmitError::Interface("no Claim.mk"))?;
+        let env = parsed
+            .holographic_env(&BTreeSet::new())
+            .map_err(|_| VkAdmitError::Interface("the interface has no environment root"))?;
+        Ok(VkInterface {
+            face: parsed,
+            env,
+            names: VkNames::parse(names).map_err(VkAdmitError::Claim)?,
+            claim_mk,
+            digest: digest50(b"panzk.vk-registry.interface", &[&sha256(face.as_bytes()), &sha256(names.as_bytes())]),
+        })
+    }
+
+    /// The 48-byte root every admission proof is checked against.
+    pub fn env_root(&self) -> &BinDigest {
+        &self.env.env_root
+    }
+
+    /// The environment a prover builds its witness in.
+    pub fn env(&self) -> &HolographicEnv {
+        &self.env
+    }
+
+    /// A digest of the two texts the interface was built from.
+    pub fn digest(&self) -> Digest50 {
+        self.digest
+    }
+
+    pub fn names(&self) -> &VkNames {
+        &self.names
+    }
+
+    /// The claim a statement's public words are about: they must extend the interface and their
+    /// goal must be `VkAdmits claim`.
+    pub fn claim_of_statement(&self, pub_io: &[u64]) -> Result<CodeTerm, VkAdmitError> {
+        self.face.statement_code_pub(pub_io).map_err(VkAdmitError::Statement)
+    }
+
+    /// `Claim.mk prog vk`.
+    pub fn claim(&self, prog: &CodeTerm, vk: &CodeTerm) -> CodeTerm {
+        let mk = CodeTerm::Const(self.claim_mk, Vec::new());
+        CodeTerm::App(Box::new(CodeTerm::App(Box::new(mk), Box::new(prog.clone()))), Box::new(vk.clone()))
+    }
+
+    /// The goal digest of `VkAdmits claim`, as every `.zolean` proof of it carries.
+    pub fn goal_hash(&self, claim: &CodeTerm) -> Result<BinDigest, VkAdmitError> {
+        floor_statement_goal_hash(self.face.head, claim, &BTreeSet::new()).map_err(VkAdmitError::Proof)
+    }
+}
+
+/// A circuit admitted for a program.
+pub struct AdmittedVk {
+    pub prog: CanonProg,
+    pub vk: CircuitDesc,
+    pub prog_digest: Digest50,
+    pub vk_digest: Digest50,
+    pub cost: VkCost,
+    /// The goal digest of the statement its admission proof was checked against.
+    pub goal_hash: BinDigest,
+    key: CompiledVk,
+}
+
+impl AdmittedVk {
+    /// The compiled circuit: what a prover of executions needs, and what the registry verifies with.
+    pub fn key(&self) -> &CompiledVk {
+        &self.key
+    }
+}
+
+/// Verifier keys admitted by proof over one [`VkInterface`], at one security profile.
+pub struct AdmittedVkRegistry {
+    iface: VkInterface,
+    profile: BinZkProfile,
+    /// Whether an admission proof must be smooth-bucket padded.
+    padded: bool,
+    admitted: Vec<AdmittedVk>,
+}
+
+impl AdmittedVkRegistry {
+    /// A registry that checks every proof at [`FLOOR_PROFILE`].
+    pub fn new(iface: VkInterface) -> Self {
+        AdmittedVkRegistry { iface, profile: FLOOR_PROFILE, padded: true, admitted: Vec::new() }
+    }
+
+    /// An explicitly reduced-profile registry for tests that need small, fast proofs.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `profile` is `Everyday80`; production construction uses [`Self::new`].
+    #[doc(hidden)]
+    pub fn with_profile_for_testing(iface: VkInterface, profile: BinZkProfile) -> Self {
+        assert_eq!(profile, BinZkProfile::Everyday80, "the testing registry is deliberately reduced-profile");
+        AdmittedVkRegistry { iface, profile, padded: true, admitted: Vec::new() }
+    }
+
+    /// Take hiding proofs without smooth-bucket padding too. Such a proof shows how often each
+    /// kernel rule ran, which says something about the private refinement proof; padding a proof of
+    /// 40,000 facts to its bucket makes it four times as many words. For runs on small machines.
+    #[doc(hidden)]
+    pub fn without_padding_for_testing(mut self) -> Self {
+        self.padded = false;
+        self
+    }
+
+    pub fn interface(&self) -> &VkInterface {
+        &self.iface
+    }
+
+    pub fn profile(&self) -> BinZkProfile {
+        self.profile
+    }
+
+    /// Admit the circuit of the statement with public words `pub_io` on the proof `cert`.
+    pub fn admit_statement(&mut self, pub_io: &[u64], cert: &[u8]) -> Result<&AdmittedVk, VkAdmitError> {
+        let claim = self.iface.claim_of_statement(pub_io)?;
+        self.admit_claim(claim, cert)
+    }
+
+    /// Admit the circuit term `vk` for the program term `prog` on the proof `cert`.
+    pub fn admit_vk(&mut self, prog: &CodeTerm, vk: &CodeTerm, cert: &[u8]) -> Result<&AdmittedVk, VkAdmitError> {
+        self.admit_claim(self.iface.claim(prog, vk), cert)
+    }
+
+    fn admit_claim(&mut self, claim: CodeTerm, cert: &[u8]) -> Result<&AdmittedVk, VkAdmitError> {
+        let (prog, vk) = self.iface.names.decode_claim(&claim).map_err(VkAdmitError::Claim)?;
+        let goal_hash = self.iface.goal_hash(&claim)?;
+        let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
+        if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
+            return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
+        }
+        if !matches!(cert.proof, ZoleanProof::Zk(_)) {
+            return Err(VkAdmitError::Certificate("not a hiding proof"));
+        }
+        if self.padded && cert.smooth_bucket.is_none() {
+            return Err(VkAdmitError::Certificate("not a padded proof"));
+        }
+        cert.verify_closed(self.iface.env_root(), &goal_hash, self.profile, BinTarget::Qrom128)
+            .map_err(VkAdmitError::Proof)?;
+        let (prog_digest, vk_digest) = (prog.digest(), vk.digest());
+        if let Some(i) = self.admitted.iter().position(|a| a.prog_digest == prog_digest && a.vk_digest == vk_digest) {
+            return Ok(&self.admitted[i]);
+        }
+        let key = compile_vk(&prog, &vk).map_err(VkAdmitError::Claim)?;
+        self.admitted.push(AdmittedVk { cost: vk.cost(), prog, vk, prog_digest, vk_digest, goal_hash, key });
+        Ok(self.admitted.last().expect("just pushed"))
+    }
+
+    /// Every circuit admitted for the program with digest `prog`.
+    pub fn keys_for<'a>(&'a self, prog: &Digest50) -> impl Iterator<Item = &'a AdmittedVk> + use<'a> {
+        let prog = *prog;
+        self.admitted.iter().filter(move |a| a.prog_digest == prog)
+    }
+
+    /// The admitted circuit with digest `vk` for the program with digest `prog`.
+    pub fn key(&self, prog: &Digest50, vk: &Digest50) -> Option<&AdmittedVk> {
+        self.admitted.iter().find(|a| &a.prog_digest == prog && &a.vk_digest == vk)
+    }
+
+    /// The circuit admitted for `prog` with the fewest constraints. That is not the cheapest to
+    /// prove at small sizes: at 1,024 steps the unrolled debit loop (2,049 constraints) proves as
+    /// fast as the one-row circuit (6 constraints, one of them a multiplication).
+    pub fn fewest_constraints(&self, prog: &Digest50) -> Option<&AdmittedVk> {
+        self.keys_for(prog).min_by_key(|a| a.cost.constraints())
+    }
+
+    /// Accept the execution `(input, output)` of the program `prog` on a proof under its admitted
+    /// circuit `vk`.
+    pub fn verify_execution(
+        &self,
+        prog: &Digest50,
+        vk: &Digest50,
+        input: u64,
+        output: u64,
+        proof: &SlabCircuitProof,
+    ) -> Result<(), VkAdmitError> {
+        let a = self.key(prog, vk).ok_or(VkAdmitError::NotAdmitted)?;
+        a.key.verify(input, output, self.profile, proof).map_err(VkAdmitError::Execution)
+    }
+}
