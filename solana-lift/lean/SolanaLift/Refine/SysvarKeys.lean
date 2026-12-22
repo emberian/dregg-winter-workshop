@@ -305,7 +305,8 @@ theorem write_rel {cfgT : AgaveConfig} {cfg : Svm.MemCfg} {j : GuestMem} {s : Sv
   obtain ⟨ld, htd, hud, hldoff, hfit, hsz, hsmall, hold, hnew, hhost⟩ :=
     write_slice hgap hfs hm hz' hl hwr
   rw [hn] at htd hfit hmem
-  refine ⟨ld, dst, off, htd, hud, hl, hldoff, by omega, hhost, ?_⟩
+  refine ⟨ld, dst, off, htd, hud, hl, hldoff, by omega,
+    fun h => by rw [hhost]; rcases h with rfl | rfl <;> exact Nat.zero_add _, ?_⟩
   rw [hmem]
   refine hnew _ _ (blitBytesSlice_size ..) ?_ ?_
   · rw [copy_blit (by omega), blitBytesSlice_size]

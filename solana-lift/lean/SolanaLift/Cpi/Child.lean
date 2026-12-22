@@ -82,10 +82,11 @@ theorem bpfExecute_of_tape (invoke : Invoker) (env : ExecEnv) {elf : ByteArray}
       (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
         sr.instrDataAddr else 0)))
     (hmem : MemLayout cfg j.mem) (hpc : j.pc < 2 ^ 64) (hsys : SysRel cfg (guestRo j.mem) base tsys)
-    (hbase : BaseRel (rc.loaded.toProgram env.features) tsys
+    {L : Memory}
+    (hbase : BaseRel L t.stackHeight (rc.loaded.toProgram env.features) tsys
       (syscallHandler env.features (rc.loaded.toProgram env.features).memCfg invoke))
-    {tape : List (SbpfWordSem.CallRecord × Invoker)} (hans : ∀ x ∈ tape, Sim.Answers x.2 invoke)
-    {L : Memory} (hL : Shape L (entryMemory rc.loaded env.heapSize sr.buffer t.resizeDelta)) {env' : InvokeCtx}
+    {tape : List (SbpfWordSem.CallRecord × Invoker)} (hans : ∀ x ∈ tape, Sim.Answers x.2 invoke ∧ KeepsStack x.2)
+    (hL : Shape L (entryMemory rc.loaded env.heapSize sr.buffer t.resizeDelta)) {env' : InvokeCtx}
     (hjoin : joins L (rc.loaded.toProgram env.features).memCfg cfg.budget.toNat (entryCtx env t instr sr) tape =
       some env') {fuel : Nat} {s' : SbpfWordSem.St}
     (run : SbpfWordSem.runRec cfg code (guestRo j.mem) isInvoke base fuel (initSt cfg.gaps j) (tape.map (·.1)) =
@@ -104,7 +105,7 @@ theorem bpfExecute_of_tape (invoke : Invoker) (env : ExecEnv) {elf : ByteArray}
     show (Int64.ofInt _).toInt = _
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by omega) (by simp [Int64.size]; omega)]
   obtain ⟨S', j', hrun, h1, h2, h3⟩ := runRec_refines hb hcfg hprog rc.progRel hvas hsys hbase w0 start
-    (env := entryCtx env t instr sr) rfl hans hL hjoin run
+    (env := entryCtx env t instr sr) rfl hans rfl hL hjoin run
   -- The run's end, in the runtime's terms.
   obtain ⟨h0, -⟩ := Refine.input_first h2.mem
   have hbuf := inputOf_eq h1 h2 h0

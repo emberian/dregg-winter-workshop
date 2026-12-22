@@ -424,6 +424,13 @@ theorem read_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg.
     · rw [bytes_inputAt hm hi]; rfl
   · cases h
 
+/-- The host address of the first byte of the region `dst` names, up to a multiple of 16
+    (`Svm.Memory.hostAddr`). -/
+def dstHost (s : Svm.Memory) : SliceDst → Nat
+  | .input => (s.input[0]?.map (·.hostBase)).getD 0
+  | .ext k => (s.input[k + 1]?.map (·.hostBase)).getD 0
+  | _ => 0
+
 /-- **Writes.** A slice trjitt's handler writes, in any region (the further input regions
     included), is a slice `Svm` translates for writing, at the same offset of a buffer whose bytes
     trjitt's region shows; two rewrites of the two buffers that agree on trjitt's bytes keep the
@@ -440,7 +447,7 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
       (∀ d d' : ByteArray, d.size = (dst.region j).data.size → d'.size = (s.bytes l.region).size →
         (∀ i, i < d.size → d.get! i = d'.get! i) →
         MemRel cfg (j.setSlice dst d) (s.setBytes l.region d')) ∧
-      (dst = .stack ∨ dst = .heap → s.hostAddr l = off) := by
+      s.hostAddr l = dstHost s dst + off := by
   have hlen := toNat_pos hz
   obtain ⟨hfit', hst, hoth⟩ := Decompile.Contract.locate_some hl
   cases dst with
@@ -451,7 +458,7 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
       by have := hm.stack.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
         simp only [SliceDst.region, Svm.Memory.bytes] at hi ⊢
-        rw [hm.stack.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, fun _ => rfl⟩
+        rw [hm.stack.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, (Nat.zero_add _).symm⟩
     refine { hm with stack := ⟨hm.stack.vaddr, ?_, ?_, ?_⟩, stackSmall := ?_ }
     · show 0 + d.size ≤ d'.size
       have := hm.stack.fits
@@ -479,7 +486,7 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
       by have := hm.heap.small; simp only [Svm.Memory.bytes]; omega,
       fun i hi => by
         simp only [SliceDst.region, Svm.Memory.bytes] at hi ⊢
-        rw [hm.heap.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, fun _ => rfl⟩
+        rw [hm.heap.bytes i hi, Nat.zero_add], fun d d' hd hd' hb => ?_, (Nat.zero_add _).symm⟩
     refine { hm with heap := ⟨hm.heap.vaddr, ?_, ?_, ?_⟩ }
     · show 0 + d.size ≤ d'.size
       have := hm.heap.fits
@@ -501,7 +508,7 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
     have hr := hm.input 0 h0
     have hsm := hr.small
     have hdat : j.input.data = s.input[0].data := hr.data
-    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, fun h => by simp at h⟩
+    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, rfl⟩
     · rw [bytes_inputAt hm h0]; exact Nat.le_refl _
     · rw [bytes_inputAt hm h0]; show j.input.data.size ≤ 2 ^ 32; rw [hdat]; omega
     · intro i _; rw [bytes_inputAt hm h0]; rfl
@@ -525,7 +532,7 @@ theorem write_slice {cfgT : AgaveConfig} (hgap : cfgT.enableStackFrameGaps = cfg
     have hr := hm.input (k + 1) hi
     have hsm := hr.small
     have hdat : (inputAt j (k + 1)).data = s.input[k + 1].data := hr.data
-    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, fun h => by simp at h⟩
+    refine ⟨_, ht, nofun, rfl, hfit', ?_, ?_, ?_, fun d d' hd hd' hb => ?_, rfl⟩
     · rw [bytes_inputAt hm hi]; exact Nat.le_refl _
     · rw [bytes_inputAt hm hi]; show (inputAt j (k + 1)).data.size ≤ 2 ^ 32; rw [hdat]; omega
     · intro i _; rw [bytes_inputAt hm hi]; rfl

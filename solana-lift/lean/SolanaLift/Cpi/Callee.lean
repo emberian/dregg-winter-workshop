@@ -333,6 +333,17 @@ theorem Discharged.runs {env : ExecEnv} {free : Nat} {c : Callee} (h : Discharge
 theorem Discharged.answers {env : ExecEnv} {free : Nat} {c : Callee} (h : Discharged env free c) :
     Sim.Answers c.answer (executeInstrN (free + 1) env) := Callee.answers h.runs
 
+/-- **A discharged callee leaves the instruction stack as it was.** -/
+theorem Discharged.keeps {env : ExecEnv} {free : Nat} {c : Callee} (h : Discharged env free c) : KeepsStack c.answer := by
+  intro t i cu ok
+  unfold Callee.answer at ok ⊢
+  split at ok
+  · rename_i e
+    obtain ⟨rfl, rfl, rfl⟩ := e
+    rw [ite_eq_left ⟨rfl, rfl, rfl⟩]
+    cases h <;> rfl
+  · cases ok
+
 section
 open SolanaLift.Refine Trjitt.Decompile SolanaLift.Transfer PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound
 

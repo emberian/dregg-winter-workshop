@@ -672,30 +672,55 @@ theorem cmpSlot_spec {cfg : AgaveConfig} {t : VmState} (h : cmpSlot cfg t = true
   · exact ⟨_, _, by assumption, Or.inr rfl⟩
   · cases h
 
-/-- trjitt's host offset of a slot on the stack or the heap is its offset there. -/
-theorem hostOffset_frame {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {d : SliceDst} {off : Nat}
-    (hl : locateWrite c.vm m a len = some (d, off)) (hd : d = .stack ∨ d = .heap) :
-    hostOffset c m a len = off := by
+/-- The host address trjitt's configuration gives the region `d` names, up to a multiple of 16. -/
+def cfgHost (c : SyscallCfg) : SliceDst → Nat
+  | .input => c.inputHostBase
+  | .ext k => c.extHostBase.getD k 0
+  | _ => 0
+
+/-- trjitt's host offset of a writable slot is its offset from its region's host address. -/
+theorem hostOffset_dst {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {d : SliceDst} {off : Nat}
+    (hl : locateWrite c.vm m a len = some (d, off)) : hostOffset c m a len = cfgHost c d + off := by
   unfold hostOffset
   unfold locateWrite at hl
   cases h1 : m.stack.sliceOffset c.vm a len with
-  | some o => rw [h1] at hl; cases hl; rfl
+  | some o => rw [h1] at hl; cases hl; exact (Nat.zero_add _).symm
   | none =>
     rw [h1] at hl
     cases h2 : m.input.offsetOf a len with
-    | some o => rw [h2] at hl; cases hl; simp at hd
+    | some o => rw [h2] at hl; cases hl; rfl
     | none =>
       rw [h2] at hl
       cases h3 : m.heap.offsetOf a len with
-      | some o => rw [h3] at hl; cases hl; rfl
+      | some o => rw [h3] at hl; cases hl; exact (Nat.zero_add _).symm
       | none =>
         rw [h3] at hl
         dsimp only at hl
         split at hl
         · cases hl
-        · cases hf : findExtRegionIdx m.extRegions a len with
+        · rename_i h4
+          cases hf : findExtRegionIdx m.extRegions a len with
           | none => rw [hf] at hl; cases hl
-          | some p => rw [hf] at hl; cases hl; simp at hd
+          | some p => rw [hf] at hl; cases hl; simp only [h4]; rfl
+
+/-- trjitt's host offset of a slot on the stack or the heap is its offset there. -/
+theorem hostOffset_frame {c : SyscallCfg} {m : GuestMem} {a len : UInt64} {d : SliceDst} {off : Nat}
+    (hl : locateWrite c.vm m a len = some (d, off)) (hd : d = .stack ∨ d = .heap) :
+    hostOffset c m a len = off := by
+  rw [hostOffset_dst hl]
+  rcases hd with rfl | rfl <;> exact Nat.zero_add _
+
+/-- The runtime's input regions lie on the host where the configuration says, up to a multiple of 4. -/
+structure HostAgrees (c : SyscallCfg) (s : Svm.Memory) : Prop where
+  input : dstHost s .input % 4 = c.inputHostBase % 4
+  ext : ∀ k, dstHost s (.ext k) % 4 = c.extHostBase.getD k 0 % 4
+
+theorem HostAgrees.dst {c : SyscallCfg} {s : Svm.Memory} (h : HostAgrees c s) (d : SliceDst) :
+    dstHost s d % 4 = cfgHost c d % 4 := by
+  cases d with
+  | input => exact h.input
+  | ext k => exact h.ext k
+  | _ => rfl
 
 theorem memcmp_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
@@ -776,24 +801,25 @@ theorem cmp_diff {B1 B2 b0 b1 : ByteArray} {o1 o2 n : Nat} {P : Prop} [Decidable
       show (Int32.ofUInt32 _).toUInt32.toNat = _
       rw [cmp_word, ← h0 k hkn, ← h1 k hkn]
 
-/-- **`sol_memcmp_`**, its result slot on the stack or the heap (`cmpOnFrame`) and pointer
-    alignment checked (`c.checkAligned`, true of `SyscallCfg.ofProgram`): whenever trjitt's
-    handler continues, the runtime's body reads the same two slices (in any input region),
-    translates the same aligned slot, writes the same four bytes there and charges the same
+/-- **`sol_memcmp_`**, pointer alignment checked (`c.checkAligned`, true of `SyscallCfg.ofProgram`):
+    whenever trjitt's handler continues from a state whose result slot, aligned for trjitt, is
+    aligned for the runtime (`host`), the runtime's body reads the same two slices (in any input
+    region), translates the same slot, writes the same four bytes there and charges the same
     units, with or without `virtual_address_space_adjustments`.
 
     Who discharges the hypotheses: `hcr` the program certificate (`ProgRel.cfgRel`); `hal` the
-    syscall configuration. -/
-theorem memcmp_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
-    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
-    KeyRel p Eq SYS_SOL_MEMCMP (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c))
-      (Svm.syscallHandler f p.memCfg invoke) := by
-  intro j s env hs _
-  unfold cmpOnFrame
-  by_cases hslot : cmpSlot c.vm j = false
-  · rw [if_pos ⟨rfl, hslot⟩]; trivial
-  rw [if_neg (fun h => hslot h.2)]
-  obtain ⟨d, off, hloc, hd⟩ := cmpSlot_spec (by simpa using hslot)
+    syscall configuration; `host` the slot's placement (`memcmp_keyRel`) or the input's host
+    address (`memcmp_host`). -/
+theorem memcmp_at {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
+    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) {j : VmState}
+    {s : Svm.VmState} (env : Svm.InvokeCtx) (hs : StateRel p j s)
+    (host : ∀ d off, locateWrite c.vm j.mem (j.getReg 4) 4 = some (d, off) →
+      (cfgHost c d + off) % 4 = 0 → (dstHost s.mem d + off) % 4 = 0) :
+    match solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP j with
+    | .cont j' => ∃ s' env', Svm.syscallHandler f p.memCfg invoke SYS_SOL_MEMCMP s env = .exit s' env' ∧ env = env' ∧
+        StateRel p j' { s' with cu := min s'.cu s.cu } ∧ s'.mem.resizeDelta = s.mem.resizeDelta
+    | .halt .ok _ => False
+    | .halt _ _ => True := by
   rw [memcmp_eq]
   cases h1 : consumeCu j (memOpCuCost (j.getReg 3)) with
   | none => trivial
@@ -828,15 +854,14 @@ theorem memcmp_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
   rw [memOpCuCost_toNat] at e3
   have hc : max 10 ((j.getReg 3).toNat / 250) ≤ s.cu := by omega
   rw [Decompile.Contract.writeGuestSlice_le32] at h4
-  obtain ⟨d', off', hloc', hwr, hmem⟩ := Decompile.Contract.blit_spec (by decide) h4
-  rw [hloc] at hloc'
-  cases hloc'
+  obtain ⟨d, off, hloc, hwr, hmem⟩ := Decompile.Contract.blit_spec (by decide) h4
   obtain ⟨ld, htd, hud, hldoff, hfit, hsz, hsmall, hold, hnew, hhost⟩ :=
     write_slice hcr.gaps hcr.frame hs.mem (by decide) hloc hwr
-  have hal4 : off % 4 = 0 := by
+  have hal4 : (dstHost s.mem d + off) % 4 = 0 := by
+    refine host d off hloc ?_
     simp only [hostAligned, hal, Bool.not_true, Bool.false_or, Bool.not_eq_true', Bool.or_eq_false_iff,
       beq_eq_false_iff_ne, ne_eq, beq_iff_eq] at hali
-    rw [hostOffset_frame hloc hd] at hali
+    rw [hostOffset_dst hloc] at hali
     exact Classical.byContradiction fun h => hali ⟨by decide, h⟩
   let st0 : Svm.SysState := { vm := s, ctx := env, memCfg := p.memCfg }
   let stc := Sys.withCu (Sys.withR0 st0 0) (max 10 ((j.getReg 3).toNat / 250))
@@ -871,7 +896,7 @@ theorem memcmp_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
     Sys.Ret.translateMut_one (by unfold Svm.Sys.longMax; omega) (by rw [UInt64.ofNat_toNat]; exact htd)
       hud (fun _ => by
         show s.mem.hostAddr ld % 4 = 0
-        rw [hhost hd]; exact hal4)
+        rw [hhost]; exact hal4)
   have hret : Sys.Ret (Svm.Sys.memcmp (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
       (s.getReg 4).toNat (s.getReg 5).toNat) st0 ()
       (Sys.withMem stc (s.mem.setBytes ld.region
@@ -900,5 +925,34 @@ theorem memcmp_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
     · rw [ite_eq_left hin, ite_eq_left (by rw [hV]; exact hin)]
     · rw [ite_eq_right hin, ite_eq_right (by rw [hV]; exact hin)]
       exact hold i hi
+
+/-- **`sol_memcmp_`**, its result slot on the stack or the heap (`cmpOnFrame`): no hypothesis on where
+    the input lies. -/
+theorem memcmp_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
+    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) :
+    KeyRel p Eq SYS_SOL_MEMCMP (cmpOnFrame c.vm (solanaBuiltinSyscallHandler c))
+      (Svm.syscallHandler f p.memCfg invoke) := by
+  intro j s env hs _
+  unfold cmpOnFrame
+  by_cases hslot : cmpSlot c.vm j = false
+  · rw [if_pos ⟨rfl, hslot⟩]; trivial
+  rw [if_neg (fun h => hslot h.2)]
+  obtain ⟨d, off, hloc, hd⟩ := cmpSlot_spec (by simpa using hslot)
+  refine memcmp_at hcr hal f invoke env hs fun d' off' h h0 => ?_
+  rw [hloc] at h
+  cases h
+  rcases hd with rfl | rfl <;> exact h0
+
+/-- **`sol_memcmp_`**, its result slot anywhere, where the input lies on the host as the configuration
+    says. -/
+theorem memcmp_host {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p)
+    (hal : c.checkAligned = true) (f : Svm.FeatureSet) (invoke : Svm.Invoker) {j : VmState}
+    {s : Svm.VmState} (env : Svm.InvokeCtx) (hs : StateRel p j s) (host : HostAgrees c s.mem) :
+    match solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP j with
+    | .cont j' => ∃ s' env', Svm.syscallHandler f p.memCfg invoke SYS_SOL_MEMCMP s env = .exit s' env' ∧ env = env' ∧
+        StateRel p j' { s' with cu := min s'.cu s.cu } ∧ s'.mem.resizeDelta = s.mem.resizeDelta
+    | .halt .ok _ => False
+    | .halt _ _ => True :=
+  memcmp_at hcr hal f invoke env hs fun d off _ h0 => by have := host.dst d; omega
 
 end SolanaLift.Refine

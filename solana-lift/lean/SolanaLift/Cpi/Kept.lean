@@ -303,6 +303,10 @@ theorem logPubkey (a b c d e : Nat) : Kept (Sys.logPubkey a b c d e) := by
   unfold Sys.logPubkey
   exact bind (charge _) fun _ => bind (ld _ _ _) fun _ => setR0 _
 
+theorem getStackHeight (a b c d e : Nat) : Kept (Sys.getStackHeight a b c d e) := by
+  unfold Sys.getStackHeight
+  exact bind (charge _) fun _ => bind (same fun s a s' e => by cases e; exact ⟨rfl, rfl⟩) fun _ => setR0 _
+
 end Kept
 
 end SolanaLift.Cpi

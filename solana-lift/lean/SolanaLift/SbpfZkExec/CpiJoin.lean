@@ -6,7 +6,7 @@ import SolanaLift.Cpi.Callee
 # An instruction that invokes other programs, from its run and its callees
 
 `invoking_refines`: a certified program is run by the word machine on the runtime's serialized input,
-computing the memory and log syscalls itself and taking its invocations from a tape of call records. If
+computing the memory and log syscalls and its stack height itself and taking its invocations from a tape of call records. If
 the join accepts every record, in order, and every callee is `Discharged` (a System transfer, an admitted
 circuit, or what the deployed bytecode does), then `Svm.bpfExecute` of the instruction, under the
 runtime's own executor for what it invokes, has the outcome the run's end state gives.
@@ -16,7 +16,7 @@ runtime's own executor for what it invokes, has the outcome the run's end state 
 
 namespace SolanaLift.SbpfZkExec
 open PanZk.Zkvm Trjitt Svm SolanaLift.Cpi
-open SolanaLift.Refine (RuntimeCertificate wholeInput wholeRegion memLogHandler)
+open SolanaLift.Refine (RuntimeCertificate wholeInput wholeRegion)
 
 set_option autoImplicit false
 
@@ -41,6 +41,8 @@ structure InvokingRun (env : ExecEnv) (free : Nat) {elf : ByteArray} (rc : Runti
   run : ∃ (code : Word → Word) (sc : SbpfWordSem.SysCfg) (c : SvmSyscalls.SyscallCfg) (j : Sbpf.VmState)
       (L : Memory) (fuel : Nat),
     ProgOk cfg code rc.prog ∧ SysCfgRel sc c ∧ c.vm = rc.prog.cfg ∧ c.checkAligned = true ∧
+    -- The depth it answers is the instruction's, and the input buffer is aligned on the host.
+    c.stackHeight = t.stackHeight ∧ c.inputHostBase % 4 = 0 ∧
     j = MainnetBench.scenarioVm rc.image rc.prog sr.buffer (Int64.ofInt (cfg.budget.toNat : Int))
       (UInt64.ofNat (if env.features.active .provide_instruction_data_offset_in_vm_r2 then
         sr.instrDataAddr else 0)) ∧
@@ -48,7 +50,7 @@ structure InvokingRun (env : ExecEnv) (free : Nat) {elf : ByteArray} (rc : Runti
     Shape L (entryMemory rc.loaded env.heapSize sr.buffer t.resizeDelta) ∧
     joins L (rc.loaded.toProgram env.features).memCfg cfg.budget.toNat (entryCtx env t instr sr)
       (tape.map fun x => (x.1, x.2.answer)) = some last ∧
-    SbpfWordSem.runRec cfg code (guestRo j.mem) isInvoke (memLogBase cfg sc (guestRo j.mem)) fuel
+    SbpfWordSem.runRec cfg code (guestRo j.mem) isInvoke (callerBase cfg sc (guestRo j.mem)) fuel
       (initSt cfg.gaps j) (tape.map (·.1)) = some s'
   /-- What answers for each callee. -/
   callees : ∀ x ∈ tape, Discharged env free x.2
@@ -59,17 +61,26 @@ theorem invoking_refines {env : ExecEnv} {free : Nat} {elf : ByteArray} {rc : Ru
     (r : InvokingRun env free rc t instr cu sr cfg tape last s') :
     bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
       returned env.features sr.preLens instr cfg last.txn s' := by
-  obtain ⟨code, sc, c, j, L, fuel, prog, hsc, hvm, hal, hj, hmem, hpc, hL, hjoin, run⟩ := r.run
+  obtain ⟨code, sc, c, j, L, fuel, prog, hsc, hvm, hal, hheight, hhost, hj, hmem, hpc, hL, hjoin, run⟩ := r.run
   have hgaps : c.vm.enableStackFrameGaps = cfg.gaps := by rw [hvm]; exact r.between.gaps
   have hframe : c.vm.stackFrameSize = SbpfWordSem.frameSize := by rw [hvm]; exact r.between.frame
   have hcr : Refine.CfgRel c.vm (rc.loaded.toProgram env.features) := by rw [hvm]; exact rc.progRel.cfgRel
+  -- There are no further input regions, so where they would lie does not matter.
+  let c' : SvmSyscalls.SyscallCfg := { c with extHostBase := #[] }
+  have hsc' : SysCfgRel sc c' := { hsc with }
+  have host : Refine.HostAgrees c' L := by
+    have e := fun d => dstHost_layout hL.input d
+    refine ⟨by rw [e]; exact hhost.symm, fun k => ?_⟩
+    rw [e]
+    rfl
+  have height : c'.stackHeight = t.stackHeight := hheight
   refine bpfExecute_of_tape _ env rc r.serialized r.input r.regions r.small r.noVas cu r.cu_lt r.heap r.heapMax
-    r.between r.cfgRel prog r.budget hj hmem hpc (memLog_sysRel r.between.ok hgaps hframe hsc)
-    (memLog_baseRel hcr hal r.noVas env.features _) (tape := tape.map fun x => (x.1, x.2.answer)) ?_ hL hjoin
+    r.between r.cfgRel prog r.budget hj hmem hpc (caller_sysRel (c := c') r.between.ok hgaps hframe hsc')
+    (height ▸ caller_baseRel (c := c') hcr hal r.noVas env.features _ host) (tape := tape.map fun x => (x.1, x.2.answer)) ?_ hL hjoin
     (by simpa [List.map_map, Function.comp_def] using run)
   intro x hx
   obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
-  exact (r.callees y hy).answers
+  exact ⟨(r.callees y hy).answers, (r.callees y hy).keeps⟩
 
 /-- **The recursion closes**: an instruction whose run invokes discharged callees is a discharged callee of
 whoever invoked it. -/

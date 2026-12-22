@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Cpi.Layout
+import SolanaLift.Cpi.Stays
 import SolanaLift.SbpfZkExec.Step
 import SolanaLift.Refine.Run
 
@@ -20,11 +21,12 @@ set_option autoImplicit false
 
 /-! ## Runs -/
 
-/-- The handlers on every syscall that is not an invocation: where trjitt's continues, the runtime's
-completes with the context as it was and the memory's layout kept. -/
-def BaseRel (p : Program) (tsys : Sbpf.SyscallHandler) (h : SyscallHandler InvokeCtx) : Prop :=
+/-- The handlers on every syscall that is not an invocation, at the stack height `height` and with the
+input laid out as `L`'s: where trjitt's continues, the runtime's completes with the context as it was and
+the memory's layout kept. -/
+def BaseRel (L : Memory) (height : Nat) (p : Program) (tsys : Sbpf.SyscallHandler) (h : SyscallHandler InvokeCtx) : Prop :=
   ∀ (key : UInt32) (j : Sbpf.VmState) (S : Svm.VmState) (env : InvokeCtx), abiOf key.toBitVec = none →
-    Refine.StateRel p j S →
+    Refine.StateRel p j S → env.txn.stackHeight = height → S.mem.input.map meta_ = L.input.map meta_ →
     match tsys key j with
     | .cont j' => ∃ S', h key S env = .exit S' env ∧
         Refine.StateRel p j' { S' with cu := min S'.cu S.cu } ∧ Shape S'.mem S.mem
@@ -103,9 +105,10 @@ theorem next_some (hprog : ProgOk cfg code prog) (hcfg : SbpfZkExec.CfgRel cfg p
       rfl
 
 /-- One step of trjitt's machine away from invocations, as steps of the runtime's run. -/
-theorem svm_step (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false)
-    (hbase : BaseRel p tsys (syscallHandler f p.memCfg invoke)) (env : InvokeCtx) {j : Sbpf.VmState}
-    {S : Svm.VmState} (h2 : Refine.StateRel p j S)
+theorem svm_step (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false) {L : Memory} {height : Nat}
+    (hbase : BaseRel L height p tsys (syscallHandler f p.memCfg invoke)) (env : InvokeCtx) {j : Sbpf.VmState}
+    {S : Svm.VmState} (h2 : Refine.StateRel p j S) (hh : env.txn.stackHeight = height)
+    (hi : S.mem.input.map meta_ = L.input.map meta_)
     (plain : ∀ key, Refine.AtSyscall prog j key → abiOf key.toBitVec = none) :
     match Sbpf.stepInsn prog tsys j with
     | .cont j' => ∃ S', (∀ F, Svm.runFuel p (syscallHandler f p.memCfg invoke) (F + 1) S env =
@@ -128,7 +131,7 @@ theorem svm_step (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false)
       unfold Refine.AtSyscall at hat
       rw [Array.getElem?_eq_none (by rw [hp.size]; exact hge)] at hat
       cases hat
-    have hb := hbase key _ S1 env (plain key hat) hrel
+    have hb := hbase key _ S1 env (plain key hat) hrel hh (lay.input.trans hi)
     unfold Refine.AtSyscall at hat
     simp only [Sbpf.stepInsn, hpos, hlt, ite_false, Refine.getElem!_of_getElem? hat, Sbpf.Insn.slots]
     revert hb
@@ -158,12 +161,13 @@ theorem svm_step (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false)
 /-- **A caller's run over a tape of joined invocations is a run of the runtime.** -/
 theorem runRec_go (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel cfg prog)
     (hprog : ProgOk cfg code prog) (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false)
-    (hsys : SysRel cfg ro base tsys) (hbase : BaseRel p tsys (syscallHandler f p.memCfg invoke))
-    {L : Memory} : ∀ (n : Nat) (s s' : SbpfWordSem.St) (j : Sbpf.VmState) (S : Svm.VmState)
+    (hsys : SysRel cfg ro base tsys) {L : Memory} {height : Nat}
+    (hbase : BaseRel L height p tsys (syscallHandler f p.memCfg invoke)) : ∀ (n : Nat) (s s' : SbpfWordSem.St) (j : Sbpf.VmState) (S : Svm.VmState)
     (tape : List (SbpfWordSem.CallRecord × Invoker)) (env env' : InvokeCtx) (F : Nat),
     StRel cfg ro s j → Refine.StateRel p j S →
     Shape { L with resizeDelta := env.txn.resizeDelta } S.mem →
-    (∀ x ∈ tape, Sim.Answers x.2 invoke) → joins L p.memCfg cfg.budget.toNat env tape = some env' →
+    (∀ x ∈ tape, Sim.Answers x.2 invoke ∧ KeepsStack x.2) → env.txn.stackHeight = height →
+    joins L p.memCfg cfg.budget.toNat env tape = some env' →
     S.cu + 1 ≤ F →
     SbpfWordSem.runRec cfg code ro isInvoke base n s (tape.map (·.1)) = some s' →
     ∃ S' j', Svm.runFuel p (syscallHandler f p.memCfg invoke) F S env = .exit S' env' ∧
@@ -171,9 +175,9 @@ theorem runRec_go (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel
       Shape { L with resizeDelta := env'.txn.resizeDelta } S'.mem := by
   intro n
   induction n with
-  | zero => intro s s' j S tape env env' F _ _ _ _ _ _ h; cases h
+  | zero => intro s s' j S tape env env' F _ _ _ _ _ _ _ h; cases h
   | succ n ih =>
-    intro s s' j S tape env env' F h1 h2 hL hans hj hF h
+    intro s s' j S tape env env' F h1 h2 hL hans hht hj hF h
     obtain ⟨F, rfl⟩ : ∃ F', F = F' + 1 := ⟨F - 1, by omega⟩
     unfold SbpfWordSem.runRec at h
     cases hat : SbpfWordSem.atRecorded cfg code isInvoke s with
@@ -193,19 +197,19 @@ theorem runRec_go (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel
           | nil =>
             cases h; cases hj
             obtain ⟨j', e, hr⟩ := refs.2 _ hst
-            have k := svm_step hp hv hbase env h2 plain
+            have k := svm_step hp hv hbase env h2 hht hL.input.symm plain
             rw [e] at k
             obtain ⟨S', k1, k2, k3⟩ := k
             exact ⟨S', j', k1 F, hr, k2, hL.trans k3.symm⟩
         | cont s1 =>
           have hnext : (prog.insns[s1.pc.toNat]!).isSome := next_some hprog hcfg h
           obtain ⟨j', e, hr⟩ := refs.1 _ hst hnext
-          have k := svm_step hp hv hbase env h2 plain
+          have k := svm_step hp hv hbase env h2 hht hL.input.symm plain
           rw [e] at k
           obtain ⟨S', k1, k2, k3, k4⟩ := k
           rw [k1 F]
           simp only [hat, Bool.false_eq_true, ite_false] at h
-          exact ih s1 s' j' S' tape env env' F hr k2 (hL.trans k3.symm) hans hj (by omega) h
+          exact ih s1 s' j' S' tape env env' F hr k2 (hL.trans k3.symm) hans hht hj (by omega) h
     | true =>
       obtain ⟨hh, hdec, hinv⟩ := recorded_spec hat
       cases tape with
@@ -272,7 +276,7 @@ theorem runRec_go (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel
             show cfg.budget.toNat - r.spent.toNat = _
             rw [hspent], (fill_shape _ _ _).trans (hL.trans lay.symm)⟩
         obtain ⟨S2, j2, hrun, h3, h4, h5, h6, -, h8⟩ :=
-          join_sound hb hs1 hrel call (hans (r, o) (List.mem_cons_self ..)) hj1 hrec
+          join_sound hb hs1 hrel call (hans (r, o) (List.mem_cons_self ..)).1 hj1 hrec
         have hh := handler_invoke (f := f) habi hrun
         have clamp : ({ S2 with cu := min S2.cu S1.cu } : Svm.VmState) = S2 := by
           rw [Nat.min_eq_left h5]
@@ -283,23 +287,25 @@ theorem runRec_go (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel
           exact a'.trans h6
         rw [Refine.runFuel_succ, hsvm]
         simp only [hh, clamp]
-        exact ih s2 s' j2 S2 rest env1 env' F h3 h4 hL2 (fun x hx => hans x (List.mem_cons_of_mem _ hx)) hj2
+        exact ih s2 s' j2 S2 rest env1 env' F h3 h4 hL2 (fun x hx => hans x (List.mem_cons_of_mem _ hx))
+          ((congrArg List.length (join_stack (hans (r, o) (List.mem_cons_self ..)).2 hj1)).trans hht) hj2
           (by omega) h
 
 /-- **A caller's run with its invocations joined is `Svm.run`.** -/
 theorem runRec_refines (hb : Between cfg prog.cfg p.memCfg) (hcfg : SbpfZkExec.CfgRel cfg prog)
     (hprog : ProgOk cfg code prog) (hp : Refine.ProgRel prog p) (hv : p.vasAdjust = false)
-    (hsys : SysRel cfg ro base tsys) (hbase : BaseRel p tsys (syscallHandler f p.memCfg invoke))
+    (hsys : SysRel cfg ro base tsys) {L : Memory} {height : Nat}
+    (hbase : BaseRel L height p tsys (syscallHandler f p.memCfg invoke))
     {s s' : SbpfWordSem.St} {j : Sbpf.VmState} {S : Svm.VmState} (h1 : StRel cfg ro s j)
     (h2 : Refine.StateRel p j S) {env env' : InvokeCtx} (resize : env.txn.resizeDelta = S.mem.resizeDelta)
-    {tape : List (SbpfWordSem.CallRecord × Invoker)} (hans : ∀ x ∈ tape, Sim.Answers x.2 invoke)
-    {L : Memory} (hL : Shape L S.mem) (hj : joins L p.memCfg cfg.budget.toNat env tape = some env') {fuel : Nat}
+    {tape : List (SbpfWordSem.CallRecord × Invoker)} (hans : ∀ x ∈ tape, Sim.Answers x.2 invoke ∧ KeepsStack x.2)
+    (hh : env.txn.stackHeight = height) (hL : Shape L S.mem) (hj : joins L p.memCfg cfg.budget.toNat env tape = some env') {fuel : Nat}
     (h : SbpfWordSem.runRec cfg code ro isInvoke base fuel s (tape.map (·.1)) = some s') :
     ∃ S' j', Svm.run p (syscallHandler f p.memCfg invoke) S env = .exit S' env' ∧
       StRel cfg ro s' j' ∧ Refine.StateRel p j' S' ∧
       Shape { L with resizeDelta := env'.txn.resizeDelta } S'.mem :=
   runRec_go hb hcfg hprog hp hv hsys hbase fuel s s' j S tape env env' _ h1 h2
-    { hL with resize := resize } hans hj (Nat.le_refl _) h
+    { hL with resize := resize } hans hh hj (Nat.le_refl _) h
 
 end
 
