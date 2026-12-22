@@ -1,68 +1,41 @@
 import SailBridge.Alu
 
 /-!
-# The M extension against Sail
+# The M extension's operator laws
 
 Sail computes MUL/MULH/MULHSU/MULHU, DIV/DIVU, REM/REMU and the W forms on `Int`
 (`mult_to_bits_half`, `Int.tdiv`, `Int.tmod`, `to_bits_truncate`); `RvLift.Isa` on `BitVec`
 (products of sign- or zero-extended operands, `divS`/`divU`/`remS`/`remU` with the manual's
-division-by-zero and overflow cases). `mul_agrees`, `mulw_agrees`: Sail retires with the
-register `exec` writes, for every operand value.
+division-by-zero and overflow cases). These are the laws between the two, at every width, each
+left-hand side in the normal form of `derive_sem`'s recipe; the thirteen instructions are derived
+with them in `SailBridge.DeriveM`.
 -/
 
 open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
 
 namespace RvLift.SailBridge
 
-def sailMulOp : MOp → mul_op
-  | .mulh => { result_part := .High, signed_rs1 := .Signed, signed_rs2 := .Signed }
-  | .mulhsu => { result_part := .High, signed_rs1 := .Signed, signed_rs2 := .Unsigned }
-  | .mulhu => { result_part := .High, signed_rs1 := .Unsigned, signed_rs2 := .Unsigned }
-  | _ => { result_part := .Low, signed_rs1 := .Signed, signed_rs2 := .Signed }
-
-theorem low_ofInt129 (n : Int) : BitVec.extractLsb' 0 128 (BitVec.ofInt 129 n) = BitVec.ofInt 128 n := by
+/-- Sail's truncation of an integer to `l` bits. -/
+theorem sail_to_bits_truncate {l : Nat} (n : Int) : to_bits_truncate (l := l) n = BitVec.ofInt l n := by
   apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, Nat.shiftRight_zero, Nat.reducePow]
-  omega
+  simp only [to_bits_truncate, get_slice_int, BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, Nat.shiftRight_zero]
+  have h1 : (0 : Int) < 2 ^ (0 + l + 1) := by exact_mod_cast Nat.two_pow_pos _
+  have h2 : (0 : Int) < 2 ^ l := by exact_mod_cast Nat.two_pow_pos _
+  apply Int.ofNat_inj.1
+  push_cast
+  rw [Int.toNat_of_nonneg (Int.emod_nonneg _ (by omega)), Int.toNat_of_nonneg (Int.emod_nonneg _ (by omega))]
+  exact Int.emod_emod_of_dvd n ⟨2, by rw [Nat.zero_add, Int.pow_succ]⟩
 
-theorem low_ofInt65 (n : Int) : BitVec.extractLsb' 0 64 (BitVec.ofInt 65 n) = BitVec.ofInt 64 n := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, Nat.shiftRight_zero, Nat.reducePow]
-  omega
+/-- A signed operand at another width. -/
+theorem ofInt_toInt_signExtend {w v : Nat} (x : BitVec w) : BitVec.ofInt v x.toInt = x.signExtend v := rfl
 
-theorem low_ofInt33 (n : Int) : BitVec.extractLsb' 0 32 (BitVec.ofInt 33 n) = BitVec.ofInt 32 n := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, Nat.shiftRight_zero, Nat.reducePow]
-  omega
-
-theorem trunc32 (n : Int) : to_bits_truncate (l := 32) n = BitVec.ofInt 32 n := by
-  simp only [to_bits_truncate, get_slice_int]; exact low_ofInt33 n
-
-theorem low_ofInt128 (n : Int) : BitVec.extractLsb' 0 64 (BitVec.ofInt 128 n) = BitVec.ofInt 64 n := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, Nat.shiftRight_zero, Nat.reducePow]
-  omega
-
-theorem ofInt_toInt_signExtend (a : BitVec 64) : BitVec.ofInt 128 a.toInt = a.signExtend 128 := by
-  conv => rhs; rw [← BitVec.ofInt_toInt (x := a.signExtend 128)]
-  rw [BitVec.toInt_signExtend_of_le (by decide)]
-
-theorem ofInt_toNatInt (b : BitVec 64) : BitVec.ofInt 128 (BitVec.toNatInt b) = b.setWidth 128 := by
+/-- An unsigned operand at another width. -/
+theorem ofInt_toNatInt {w v : Nat} (x : BitVec w) : BitVec.ofInt v (BitVec.toNatInt x) = x.setWidth v := by
   simp [BitVec.toNatInt, BitVec.ofNat_toNat]
 
-theorem mult_eq (a b : BitVec 64) (op : MOp)
-    (h : op = .mul ∨ op = .mulh ∨ op = .mulhsu ∨ op = .mulhu) :
-    mult_to_bits_half (l := 64) (sailMulOp op).signed_rs1 (sailMulOp op).signed_rs2 a b
-      (sailMulOp op).result_part = op.eval a b := by
-  rcases h with rfl | rfl | rfl | rfl <;>
-    simp [mult_to_bits_half, sailMulOp, MOp.eval, to_bits_truncate, get_slice_int,
-      Sail.BitVec.extractLsb, low_ofInt129]
-  · show BitVec.extractLsb' 0 64 _ = _
-    rw [low_ofInt128, BitVec.ofInt_mul, BitVec.ofInt_toInt, BitVec.ofInt_toInt]
-  all_goals
-    show BitVec.extractLsb' 64 64 _ = _
-    rw [BitVec.ofInt_mul]
-    simp only [ofInt_toInt_signExtend, ofInt_toNatInt]
+/-- Sail's slice that starts above bit 0 (the high half of a product). -/
+theorem sail_extractLsb_pos {w : Nat} (x : BitVec w) (hi lo : Nat) (_ : 0 < lo) :
+    Sail.BitVec.extractLsb x hi lo = x.extractLsb' lo (hi - lo + 1) := rfl
 
 theorem ofInt_neg_one (w : Nat) : BitVec.ofInt w (-1) = BitVec.allOnes w := by
   rw [BitVec.ofInt_neg, BitVec.ofInt_ofNat, ← BitVec.neg_one_eq_allOnes]
@@ -77,11 +50,12 @@ theorem two_pow_pos (w : Nat) : (0 : Int) < 2 ^ (w - 1) := by
   have := Nat.two_pow_pos (w - 1)
   exact_mod_cast this
 
-/-- Sail's signed division: by zero -1, the overflow quotient 2^(w-1) replaced by -2^(w-1). -/
-theorem sail_divS {w : Nat} (hw : 0 < w) (a b : BitVec w) :
-    BitVec.ofInt w (if (2 : Int) ^ (w - 1) ≤ (if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt)
-      then -(2 : Int) ^ (w - 1) else (if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt)) =
+/-- Sail's signed division: by zero -1, the overflow quotient `K = 2 ^ (w - 1)` replaced by `-K`. -/
+theorem sail_divS {w : Nat} {K : Int} (a b : BitVec w) (hw : 0 < w) (hK : K = (2 : Int) ^ (w - 1)) :
+    BitVec.ofInt w (if K ≤ (if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt)
+      then -K else (if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt)) =
       divS a b := by
+  subst hK
   have hp := two_pow_pos w
   unfold divS
   by_cases hb : b = 0
@@ -110,8 +84,9 @@ theorem ofNat_toNat_self {w : Nat} (a : BitVec w) : BitVec.ofNat w a.toNat = a :
 
 /-- Sail's unsigned division: by zero -1. -/
 theorem sail_divU {w : Nat} (a b : BitVec w) :
-    BitVec.ofInt w (if b.toNat = 0 then -1 else (a.toNat : Int) / (b.toNat : Int)) =
+    BitVec.ofInt w (if BitVec.toNatInt b = 0 then -1 else (BitVec.toNatInt a).tdiv (BitVec.toNatInt b)) =
       divU a b := by
+  simp only [BitVec.toNatInt, Int.ofNat_eq_natCast, Int.natCast_eq_zero, Int.natCast_tdiv_eq_ediv]
   unfold divU
   by_cases hb : b = 0
   · subst hb; simp [ofInt_neg_one]
@@ -140,8 +115,9 @@ theorem sail_remS {w : Nat} (hw : 0 < w) (a b : BitVec w) :
 
 /-- Sail's unsigned remainder: by zero the dividend. -/
 theorem sail_remU {w : Nat} (a b : BitVec w) :
-    BitVec.ofInt w (if b.toNat = 0 then (a.toNat : Int) else (a.toNat : Int).tmod (b.toNat : Int)) =
+    BitVec.ofInt w (if BitVec.toNatInt b = 0 then BitVec.toNatInt a else (BitVec.toNatInt a).tmod (BitVec.toNatInt b)) =
       remU a b := by
+  simp only [BitVec.toNatInt, Int.ofNat_eq_natCast, Int.natCast_eq_zero]
   unfold remU
   by_cases hb : b = 0
   · subst hb; simp [ofNat_toNat_self]
@@ -151,115 +127,5 @@ theorem sail_remU {w : Nat} (a b : BitVec w) :
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_ofNat, BitVec.toNat_umod,
       Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le _ _) a.isLt)]
-
-theorem execute_DIV_eq (σ : SState) (s : State) (h : Agrees σ s) (u : Bool) (rd rs1 rs2 : Reg) :
-    seq (execute_DIV (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) u) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (if u then divU (s.reg rs1) (s.reg rs2) else divS (s.reg rs1) (s.reg rs2))) := by
-  cases u <;> simp [execute_DIV, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind, pure, EStateM.pure,
-    to_bits_truncate, get_slice_int, low_ofInt65, LeanRV64D.not, LeanRV64D.Functions.xlen,
-    BitVec.toNatInt] <;> congr 1
-  · exact sail_divS (by decide) _ _
-  · exact sail_divU _ _
-
-theorem execute_REM_eq (σ : SState) (s : State) (h : Agrees σ s) (u : Bool) (rd rs1 rs2 : Reg) :
-    seq (execute_REM (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) u) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (if u then remU (s.reg rs1) (s.reg rs2) else remS (s.reg rs1) (s.reg rs2))) := by
-  cases u <;> simp [execute_REM, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind, pure, EStateM.pure,
-    to_bits_truncate, get_slice_int, low_ofInt65, BitVec.toNatInt] <;> congr 1
-  · exact sail_remS (by decide) _ _
-  · exact sail_remU _ _
-
-theorem execute_MUL_eq (σ : SState) (s : State) (h : Agrees σ s) (op : MOp) (rd rs1 rs2 : Reg)
-    (hop : op = .mul ∨ op = .mulh ∨ op = .mulhsu ∨ op = .mulhu) :
-    seq (execute_MUL (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) (sailMulOp op)) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (op.eval (s.reg rs1) (s.reg rs2))) := by
-  simp only [execute_MUL, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind, pure, EStateM.pure, LeanRV64D.Functions.xlen]
-  exact congrArg (fun v => EStateM.Result.ok RETIRE_SUCCESS (setX σ rd v)) (mult_eq _ _ op hop)
-
-theorem execute_MULW_eq (σ : SState) (s : State) (h : Agrees σ s) (rd rs1 rs2 : Reg) :
-    seq (execute_MULW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd))) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (MWOp.eval .mulw (s.reg rs1) (s.reg rs2))) := by
-  simp only [execute_MULW, MWOp.eval, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind, pure,
-    EStateM.pure, lo32_eq, trunc32, BitVec.ofInt_mul, BitVec.ofInt_toInt]
-  rfl
-
-/-- `sail_divS` at width 32, in the shape DIVW states it (`≥ 2 ^ 31`). -/
-theorem sail_divS32 (a b : BitVec 32) :
-    BitVec.ofInt 32 (if (if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt) ≥ 2 ^ 31 then -2 ^ 31
-      else if b.toInt = 0 then -1 else a.toInt.tdiv b.toInt) = divS a b :=
-  sail_divS (by decide) a b
-
-/-- Sail's W-form result as the 32-bit operation on the low words. -/
-macro "sail_w32" : tactic => `(tactic| (
-  simp only [Bool.false_eq_true, ite_false, ite_true, beq_iff_eq, Bool.not_false, Bool.true_and,
-    Bool.not_true, Bool.false_and, decide_eq_true_eq, Int.ofNat_eq_natCast, Int.natCast_eq_zero,
-    Int.natCast_tdiv_eq_ediv]))
-
-theorem execute_DIVW_eq (σ : SState) (s : State) (h : Agrees σ s) (u : Bool) (rd rs1 rs2 : Reg) :
-    seq (execute_DIVW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) u) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (if u then MWOp.eval .divuw (s.reg rs1) (s.reg rs2)
-        else MWOp.eval .divw (s.reg rs1) (s.reg rs2))) := by
-  cases u <;> simp only [execute_DIVW, MWOp.eval, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind,
-    pure, EStateM.pure, lo32_eq, trunc32, LeanRV64D.not, BitVec.toNatInt, lo32, sext32,
-    sign_extend, Sail.BitVec.signExtend, Bool.false_eq_true, ite_false, ite_true] <;>
-    generalize BitVec.setWidth 32 (s.reg rs1) = x <;> generalize BitVec.setWidth 32 (s.reg rs2) = y <;>
-    sail_w32
-  · exact congrArg (fun v => EStateM.Result.ok RETIRE_SUCCESS (setX σ rd (BitVec.signExtend 64 v)))
-      (sail_divS32 x y)
-  · rw [sail_divU]
-
-theorem execute_REMW_eq (σ : SState) (s : State) (h : Agrees σ s) (u : Bool) (rd rs1 rs2 : Reg) :
-    seq (execute_REMW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) u) σ =
-      .ok RETIRE_SUCCESS (setX σ rd (if u then MWOp.eval .remuw (s.reg rs1) (s.reg rs2)
-        else MWOp.eval .remw (s.reg rs1) (s.reg rs2))) := by
-  cases u <;> simp only [execute_REMW, MWOp.eval, rX_bits_eq σ s h, wX_bits_eq, seq_bind, seq_freeBind, seq_pure, seq_ite, bind, EStateM.bind,
-    pure, EStateM.pure, lo32_eq, trunc32, BitVec.toNatInt, lo32, sext32, sign_extend,
-    Sail.BitVec.signExtend, Bool.false_eq_true, ite_false, ite_true] <;>
-    generalize BitVec.setWidth 32 (s.reg rs1) = x <;> generalize BitVec.setWidth 32 (s.reg rs2) = y <;>
-    sail_w32
-  · rw [sail_remS (by decide)]
-  · rw [sail_remU]
-
-/-! ## Agreement with `exec` -/
-
-/-- Sail's execute for an M-extension instruction (MUL, DIV and REM are three Sail
-constructors). -/
-def sailM (op : MOp) (rd rs1 rs2 : Reg) : SailM ExecutionResult :=
-  match op with
-  | .div => execute_DIV (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) false
-  | .divu => execute_DIV (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true
-  | .rem => execute_REM (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) false
-  | .remu => execute_REM (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true
-  | op => execute_MUL (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) (sailMulOp op)
-
-theorem mul_agrees (σ : SState) (s : State) (h : Agrees σ s) (op : MOp) (rd rs1 rs2 : Reg) :
-    Retires (sailM op rd rs1 rs2) σ (exec (.mul op rd rs1 rs2) s) := by
-  cases op
-  · exact ⟨_, execute_MUL_eq σ s h .mul rd rs1 rs2 (by simp), retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_MUL_eq σ s h .mulh rd rs1 rs2 (by simp), retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_MUL_eq σ s h .mulhsu rd rs1 rs2 (by simp), retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_MUL_eq σ s h .mulhu rd rs1 rs2 (by simp), retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_DIV_eq σ s h false rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_DIV_eq σ s h true rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_REM_eq σ s h false rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_REM_eq σ s h true rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-
-/-- Sail's execute for an M-extension W instruction. -/
-def sailMW (op : MWOp) (rd rs1 rs2 : Reg) : SailM ExecutionResult :=
-  match op with
-  | .mulw => execute_MULW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd))
-  | .divw => execute_DIVW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) false
-  | .divuw => execute_DIVW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true
-  | .remw => execute_REMW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) false
-  | .remuw => execute_REMW (.Regidx (rbits rs2)) (.Regidx (rbits rs1)) (.Regidx (rbits rd)) true
-
-theorem mulw_agrees (σ : SState) (s : State) (h : Agrees σ s) (op : MWOp) (rd rs1 rs2 : Reg) :
-    Retires (sailMW op rd rs1 rs2) σ (exec (.mulw op rd rs1 rs2) s) := by
-  cases op
-  · exact ⟨_, execute_MULW_eq σ s h rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_DIVW_eq σ s h false rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_DIVW_eq σ s h true rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_REMW_eq σ s h false rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
-  · exact ⟨_, execute_REMW_eq σ s h true rd rs1 rs2, retire_agrees h rd _ _ rfl⟩
 
 end RvLift.SailBridge

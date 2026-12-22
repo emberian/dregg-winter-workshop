@@ -1,4 +1,4 @@
-import SailBridge.Mul
+import SailBridge.Alu
 
 /-!
 # The pc against Sail
@@ -38,16 +38,28 @@ theorem landingPadsOff (σ : SState) : LandingPadsOff σ := by
 theorem nextPC_ne_xreg : ∀ j, Register.nextPC ≠ xreg j := by decide
 theorem PC_ne_xreg : ∀ j, Register.PC ≠ xreg j := by decide
 
-/-- Sail retires into a state holding `t`'s registers with `nextPC = t.pc`, memory unchanged. -/
+/-- Every Sail register but `nextPC` and the integer registers is the same in `σ'` as in `σ`: what
+a region states about its CSRs survives an instruction. -/
+def Frame (σ σ' : SState) : Prop :=
+  ∀ r : Register, r ≠ Register.nextPC → (∀ j, r ≠ xreg j) → σ'.regs.get? r = σ.regs.get? r
+
+theorem frame_insert_nextPC (σ : SState) (t : BitVec 64) :
+    Frame σ { σ with regs := σ.regs.insert Register.nextPC t } := by
+  intro r hr _
+  have : (Register.nextPC == r) = false := by simpa using Ne.symm hr
+  simp [Std.ExtDHashMap.get?_insert, this]
+
+/-- Sail retires into a state holding `t`'s registers with `nextPC = t.pc`, memory and every other
+Sail register unchanged. -/
 def RetiresPc (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
   ∃ σ', seq run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
-    σ'.regs.get? Register.nextPC = some t.pc ∧ σ'.mem = σ.mem
+    σ'.regs.get? Register.nextPC = some t.pc ∧ σ'.mem = σ.mem ∧ Frame σ σ'
 
 /-- The classes that do not touch the pc continue at `pc + 4`, which is Sail's `nextPC`. -/
 theorem retiresPc_of_retires {run : SailM ExecutionResult} {σ : SState} {s t : State}
     (hr : Retires run σ t) (hpc : PcAgrees σ s) (ht : t.pc = s.pc + 4) : RetiresPc run σ t := by
   obtain ⟨σ', h1, h2, h3, h4⟩ := hr
-  exact ⟨σ', h1, h2, by rw [h4 _ nextPC_ne_xreg, hpc.2, ht], h3⟩
+  exact ⟨σ', h1, h2, by rw [h4 _ nextPC_ne_xreg, hpc.2, ht], h3, fun r _ hx => h4 r hx⟩
 
 theorem access_aligned {t : BitVec 64} (ht : aligned4 t = true) :
     Sail.BitVec.access t 0 = 0#1 ∧ Sail.BitVec.access t 1 = 0#1 := by
@@ -92,11 +104,12 @@ theorem jumpState_agrees {σ : SState} {s : State} (h : Agrees σ s) (rd : Reg) 
     (u : State) (hu : u.x = (s.setReg rd link).x) (hpc : u.pc = t) :
     Agrees (jumpState σ rd link t) u ∧
       (jumpState σ rd link t).regs.get? Register.nextPC = some u.pc ∧
-      (jumpState σ rd link t).mem = σ.mem := by
-  refine ⟨fun j hj => ?_, ?_, ?_⟩
+      (jumpState σ rd link t).mem = σ.mem ∧ Frame σ (jumpState σ rd link t) := by
+  refine ⟨fun j hj => ?_, ?_, ?_, fun r hr hx => ?_⟩
   · rw [hu]; exact agrees_setX _ s (agrees_insert_other h nextPC_ne_xreg _) rd link j hj
   · rw [jumpState, setX_other _ _ _ _ nextPC_ne_xreg, hpc]; simp
   · simp only [jumpState, setX]; split <;> rfl
+  · rw [jumpState, setX_other _ _ _ _ hx]; exact frame_insert_nextPC σ t r hr hx
 
 theorem update_zero (t : BitVec 64) : Sail.BitVec.update t 0 0#1 = t &&& ~~~1 := by
   have e1 : ~~~((BitVec.allOnes 1).zeroExtend 64 <<< 0) = (~~~1 : BitVec 64) := by decide

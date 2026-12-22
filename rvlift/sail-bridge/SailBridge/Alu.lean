@@ -5,9 +5,9 @@ import SailBridge.Rtype
 
 `Retires run σ t`: Sail's run retires from `σ` into a state holding the integer registers of
 the specification state `t`, with memory and the other Sail registers unchanged.
-`retire_agrees` is the step every class that writes one integer register uses. The ALU
-classes and control flow get their agreement from `derive_sem` (`SailBridge.DeriveRun`);
-the M extension's is in `SailBridge.Mul`.
+`retire_agrees` is the step every class that writes one integer register uses. The agreement
+of each instruction comes from `derive_sem` (`SailBridge.DeriveRun`, `DeriveM`, `DeriveLoad*`,
+`DeriveStore*`).
 -/
 
 open Sail LeanRV64D LeanRV64D.Functions RvLift.Isa
@@ -23,10 +23,6 @@ theorem retire_agrees {σ : SState} {s : State} (h : Agrees σ s) (rd : Reg) (v 
   refine ⟨fun j hj => ?_, ?_, fun r' hr' => setX_other _ _ _ r' hr'⟩
   · rw [ht]; exact agrees_setX σ s h rd v j hj
   · simp only [setX]; split <;> rfl
-
-theorem lo32_eq (x : BitVec 64) : Sail.BitVec.extractLsb x 31 0 = x.setWidth 32 := by
-  apply BitVec.eq_of_toNat_eq
-  simp [Sail.BitVec.extractLsb, BitVec.extractLsb_toNat]
 
 /-- Sail retires from `σ` into a state holding the registers of `t`, with memory and the
 other Sail registers unchanged. -/

@@ -1,4 +1,5 @@
 import SailBridge.Pc
+import SailBridge.Mul
 import SailBridge.Free
 
 /-!
@@ -122,11 +123,12 @@ theorem retiresPc_branch {run : SailM ExecutionResult} {σ : SState} {s : State}
   · have e : m.run s = s.setPc (tt.eval s) := by
       simp only [Sem.run, Sem.jumpTo, Sem.apply, hn, hst, hw, hc, ha hc, ite_true]
     rw [e]; rw [if_pos hc] at hrun
-    exact ⟨_, hrun, agrees_insert_other h nextPC_ne_xreg _, by simp [State.setPc], rfl⟩
+    exact ⟨_, hrun, agrees_insert_other h nextPC_ne_xreg _, by simp [State.setPc], rfl,
+      frame_insert_nextPC σ _⟩
   · have e : m.run s = s.nextPc := by
       simp only [Sem.run, Sem.apply, hn, hst, hw, hc, Bool.false_eq_true, ite_false]
     rw [e]; rw [if_neg hc] at hrun
-    exact ⟨σ, hrun, h, hpc.2, rfl⟩
+    exact ⟨σ, hrun, h, hpc.2, rfl, fun _ _ _ => rfl⟩
 
 /-- The same, for a normal form whose `if` is on the negation of the condition. -/
 theorem retiresPc_branch_neg {run : SailM ExecutionResult} {σ : SState} {s : State} {m : Sem}
@@ -514,10 +516,10 @@ abbrev storeState (σ : SState) (w : SWidth) (a x : Word) : SState :=
   memWrite σ a.toNat w.bytes (x.setWidth (8 * w.bytes))
 
 /-- Sail retires into a state holding `t`'s registers with `nextPC = t.pc`, and its byte map
-holds `t`'s memory. -/
+holds `t`'s memory; every other Sail register is unchanged. -/
 def RetiresMem (run : SailM ExecutionResult) (σ : SState) (t : State) : Prop :=
   ∃ σ', seq run σ = .ok RETIRE_SUCCESS σ' ∧ Agrees σ' t ∧
-    σ'.regs.get? Register.nextPC = some t.pc ∧ MemAgrees σ' t
+    σ'.regs.get? Register.nextPC = some t.pc ∧ MemAgrees σ' t ∧ Frame σ σ'
 
 /-- A meaning that stores `v` at `a` with width `w` and falls through, against a Sail run that
 writes those bytes and retires. -/
@@ -530,7 +532,7 @@ theorem retiresMem_store {run : SailM ExecutionResult} {σ : SState} {s : State}
   have e : m.run s = { s with mem := w.store s.mem (a.eval s) (v.eval s) }.nextPc := by
     unfold Sem.run Sem.apply; rw [hn, hst, hw]
   rw [e]
-  exact ⟨_, hrun, h, hpc.2, memWrite_agrees hm w _ _ hW⟩
+  exact ⟨_, hrun, h, hpc.2, memWrite_agrees hm w _ _ hW, fun _ _ _ => rfl⟩
 
 namespace Derive
 
@@ -556,7 +558,11 @@ def opLaws : Array Name :=
     ``RvLift.SailBridge.sail_extractLsb_zero, ``RvLift.SailBridge.setWidth_signExtend_of_le,
     ``BitVec.setWidth_add, ``BitVec.sshiftRight',
     ``LeanRV64D.not, ``zero_extend, ``Sail.BitVec.zeroExtend,
-    ``Sail.BitVec.addInt, ``LeanRV64D.Functions.extend_value, ``RvLift.SailBridge.sail_updateSubrange_full]
+    ``Sail.BitVec.addInt, ``LeanRV64D.Functions.extend_value, ``RvLift.SailBridge.sail_updateSubrange_full,
+    ``LeanRV64D.Functions.mult_to_bits_half, ``RvLift.SailBridge.sail_to_bits_truncate, ``BitVec.ofInt_mul,
+    ``RvLift.SailBridge.ofInt_toInt_signExtend, ``RvLift.SailBridge.ofInt_toNatInt, ``BitVec.setWidth_mul,
+    ``RvLift.SailBridge.sail_extractLsb_pos, ``RvLift.SailBridge.sail_divS, ``RvLift.SailBridge.sail_divU,
+    ``RvLift.SailBridge.sail_remS, ``RvLift.SailBridge.sail_remU]
 
 /-- Sail's monad stack (state monad `SailM`, the exception monad `SailME` over it, lifts, the
 fuelled loop) and the register-write lemma (fixed): each is unfolded, and reduces once applied
@@ -676,7 +682,7 @@ source text (they may name the local hypotheses). Contextual only when a hypothe
 def normalize (e : Expr) (extra : Array String) (contextual : Bool := false) (access : Bool := true) :
     TermElabM (Expr × Expr) := do
   let args := (opDefs ++ opLaws ++ sailDefs ++ memLaws ++ memPath ++ (if access then memAccessPath else #[])).map toString ++ extra
-  let src := "simp +decide" ++ (if contextual then " +contextual" else "") ++ " [-BitVec.toNat_add, " ++
+  let src := "simp +decide" ++ (if contextual then " +contextual" else "") ++ " [-BitVec.toNat_add, -BitVec.toInt_setWidth, " ++
     ", ".intercalate args.toList ++ "]"
   let stx ← match Parser.runParserCategory (← getEnv) `conv src with
     | .ok s => pure s
