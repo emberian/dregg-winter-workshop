@@ -360,15 +360,3 @@ which side is stronger. None is fixed unless it says so.
 **Tests that contradicted the Lean, fixed:** the grant-merge test (`2dedf91d`,
 `UmemPcm.SlicesAdjacent`); the layerless-spine leg order against `ConservationKernel.WellRun`
 (`5e4464f2`).
-
-## Capability-ring book: its RAM events and the memory proof
-
-The [Rust adapter](../crates/panzk-zkvm/src/pancake_weld.rs) runs the 25-event book the current
-[Lean](../lean/PanZk/Zkvm/PancakeSemVmWeld.lean) emits (`capRingPushProg_ramEvents`), and its trace,
-arena and `CrepSpec` statement are that book's.
-
-`pancake_semvm_bus_weld_sound` assumes `TwistRealizes`: the events the book hashes are the reads and
-writes of the memory between the two roots. `verify_pancake_cap_ring_weld` checks the book's proof
-and the memory chain's proof against the same two roots, and nothing in it compares the book's events
-with the chain's operations. A receiver therefore does not have that hypothesis. It needs the book's
-events as ports of the memory argument (`SemDsl`'s Twist ports), in one table.

@@ -7,9 +7,9 @@
 
 use std::time::Instant;
 
-use dsig_binfield::{BinZkProfile, wire::Writer};
+use dsig_binfield::BinZkProfile;
 use panzk_zkvm::pancake_weld::{
-    CapRingState, prove_pancake_cap_ring_weld, verify_pancake_cap_ring_weld,
+    CapRingPage, CapRingPush, CapRingState, prove_pancake_cap_ring_weld, verify_pancake_cap_ring_weld,
 };
 use panzk_zkvm::zolean::ZoleanProof;
 
@@ -49,9 +49,10 @@ fn policy() {
 
 fn cap_ring() {
     let state = CapRingState::new(1, 2, 5, [0x11, 0x22, 0, 0, 0, 0, 0, 0], 0xff);
+    let page = CapRingPage::fresh(state, [0x41; 32]).unwrap();
     let start = Instant::now();
-    let (cert, trace, env) =
-        prove_pancake_cap_ring_weld(&state, 0xcafe, 0x0f, 16, PROFILE, [0x42; 32]).unwrap();
+    let CapRingPush { cert, trace, next: after, hoare_env: env } =
+        prove_pancake_cap_ring_weld(&page, 0xcafe, 0x0f, 16, PROFILE, [0x42; 32]).unwrap();
     let prove = start.elapsed();
     // This local fixture uses the environment and goal for the generated trace.
     // An external verifier would have to authenticate its expected inputs.
@@ -59,52 +60,41 @@ fn cap_ring() {
     verify_pancake_cap_ring_weld(&cert, &env.env.env_root, &env.safety_goal_hash, PROFILE).unwrap();
     let verify = start.elapsed();
     assert!(trace.accepted);
-    let post = CapRingState::from_vec(&trace.final_mem).unwrap();
+    let post = after.state;
     assert!(post.is_safe());
     assert_eq!((post.count(), post.epoch(), post.cells[7]), (3, 6, 0xcafe));
 
-    let [turn] = &cert.umem_chain.turns[..] else {
-        panic!("expected one memory turn")
+    let [port] = &cert.sem_proof.twists[..] else {
+        panic!("expected the page's port")
     };
-    let mut twist = Writer::new();
-    turn.twist
-        .twist
-        .write_with(&mut twist, &turn.twist.twist.inner().to_bytes());
-    let ram = twist.finish().len();
-    let slab = turn.opening.to_bytes().len();
-    let boundaries: usize = cert
-        .umem_chain
-        .boundary_openings
-        .iter()
-        .map(|b| b.to_bytes().len())
-        .sum();
+    let port = port.inner().byte_len() + port.added_bytes();
     let vm = cert.sem_proof.to_bytes().len();
     let theorem = cert.zolean_cert.to_bytes().len();
     let ZoleanProof::Zk(kernel) = &cert.zolean_cert.proof else {
         panic!("expected hiding theorem proof")
     };
-    let summed = vm + ram + slab + boundaries + theorem;
+    let summed = vm + theorem;
     println!("capability ring push: prove {prove:.2?}, verify {verify:.2?}");
     println!(
         "  SVZ7 {vm} B (opening {} B), .zolean {theorem} B (opening {} B)",
         cert.sem_proof.opening.to_bytes().len(),
         kernel.opening.to_bytes().len()
     );
-    println!("  Twist {ram} B, RAM slab opening {slab} B, boundary openings {boundaries} B");
+    println!("  the page's port {port} B of the SVZ7 proof");
     println!(
-        "  proof parts {summed} B, excluding outer framing, public statement, roots and boundary claims"
+        "  proof parts {summed} B, excluding outer framing, public statement and roots"
     );
 
     #[cfg(feature = "full")]
     {
-        use panzk_zkvm::pancake_weld::{CAP_RING_LOG_K, apply_pancake_weld_to_prefix_umem};
+        use panzk_zkvm::pancake_weld::{CAP_RING_LOG_K, apply_pancake_weld_to_prefix_umem, page_umem_root};
         use panzk_zkvm::prefix_umem::{BitPrefix, PrefixRadixUmem, UmemRegionSlot};
         let active = BitPrefix::from_bits(vec![false]);
         let other = BitPrefix::from_bits(vec![true]);
         let tree = PrefixRadixUmem::branch(
             PrefixRadixUmem::Leaf(UmemRegionSlot::from_twist_root(
                 CAP_RING_LOG_K as u8,
-                cert.pre_umem_root,
+                page_umem_root(cert.pre_page_root),
             )),
             PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
                 carrier_digest: [0xab; 50],

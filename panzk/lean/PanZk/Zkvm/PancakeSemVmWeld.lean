@@ -1,58 +1,34 @@
 import PanZk.Compile.TwistRam
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.SemVmRefine
-import PanZk.ZkLean.SemVmBook
+import PanZk.Zkvm.SemVmTwistBookLinks
+import PanZk.ZkLean.SemVmBookSoundBase
 import PanZk.Bushel.PrefixUmem
+import Dsig.Tactics.KernelDecide
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `PanZk.Zkvm.PancakeSemVmWeld` — Verified Pancake `TwistRam` ↔ `sem_vm` (`SemDsl`) ↔ `.zolean` Bus Weld
+# `PanZk.Zkvm.PancakeSemVmWeld`: a Pancake program run on a committed page, as one `sem_vm` region
 
-Connects verified imperative `PanZk/Pancake` (`PanZk.Compile.FStmt` + `PanZk.Compile.TwistRam`)
-end-to-end into `sem_vm` (`PanZk.Zkvm.SemDsl`, `PanZk.Zkvm.SemVmRefine`), `PrefixUmem`
-(`PanZk.Bushel.PrefixUmem`), and `.zolean` (`PanZk.ZkLean.SemVmBook`) over salted 48-byte
-(`384`-bit) `DRGLINK/BUS/v1` commitments:
+`p : FStmt` (a loop-bounded Pancake fragment, `PanZk.Compile`) becomes one region of a `SemBook` that
+holds the program's memory in a Twist port of its own table and exports `CrepSpec` over a salted
+48-byte `DRGLINK/BUS/v1` commitment.
 
-1. **General `FExp`/`FStmt` → `SemDsl` Compiler (`compileFExp`, `compileFStmt`):**
-   * Lowers ANY well-formed `FStmt` (`skip`, `assign`, `store`, `seq`, `ite`, bounded `while`,
-     all 64-bit arithmetic/bitwise/shift/comparison ops, static and dynamic loads/stores) into
-     pure `SemM` (`SemDsl`) SSA operations emitting explicit `O(1)` `RamEventW` ports
-     `(liveW, isWriteW, addrW, valW)` independent of `L.ncells`.
-   * Proves `wp_compileFExp` and `wp_compileFStmt` by structural induction: the lowered `SemM`
-     program reproduces `TwistRam.texec` bit-for-bit on variables, clock, `ok` flag, and every
-     emitted `RamEvent`.
-2. **Boundary State Commitments & Salted 48-Byte `DRGLINK/BUS/v1` Reflection (`pancakeWeldProg`):**
-   * Reads the private 256-bit `DRGLINK/BUS/v1` salt, the `TwistCo`/`PrefixUmem` boundary roots
-     `(preMemRoot, postMemRoot)`, initial clock, and per-site Twist load responses from the
-     `sem_vm` arena.
-   * Executes `compileFStmt`, traps if `ok = false` (loop bound or clock exhaustion), folds all
-     emitted `RamEvent`s into a collision-free `TurboShake12` digest `eventsDigest`, binds
-     `(preMemRoot, postMemRoot, progTag, arg0, arg1, outVar0, finalClock, evs)` into
-     `pancakeStmtPayload`, reflects `crepSpecExpr crepSpecConstId payload` into its exact
-     `PanZk.ZkLean.SemVmBook.exprHash`, computes the exact 48-byte (`6 × u64`) `DRGLINK/BUS/v1`
-     `busCommit48` matching `ZoleanBusWitness::commit48`, and pins `(preMemRoot, postMemRoot,
-     schema, busCommit48)` in `settledRoot` via `hashAllocW`.
-3. **End-to-End Refinement & Soundness (`pancake_semvm_bus_weld_sound`):**
-   * Composes `SemM.compiled_region_wp`, `TwistRam.checkRam_of_twistRealizes`,
-     `TwistRam.texec_sound_mexec`, `mexec_sound`, `PrefixUmem.blindFrame_root_invariant`, and
-     `PanZk.ZkLean.SemVmBook.exprHash_inj` + `HasType.app`:
-     if the compiled `SemBook` execution succeeds and `TwistRealizes` holds over the emitted event
-     ports, then:
-     (a) `Crep.evaluate p.toCrep` transitions `memInit` cleanly to `memFinal`;
-     (b) any Hoare/safety theorem `∀ m0 m1, CrepSpec p L amb sIn sOut m0 m1 → SafetyInvariant m1`
-         holds on `memFinal`;
-     (c) any `.zolean` implication certificate `⊢ P₁ → Q` linked over the 48-byte `DRGLINK/BUS/v1`
-         `busCommit48` port satisfies `P₁ = crepSpecExpr crepSpecConstId payload` and derives closed
-         kernel inhabitation `HasType ⟨env, []⟩ [] (.app pfImp pfHyp) Q`;
-     (d) updating the active `UmemLeaf.rwTwistPage` at `pActive` preserves any disjoint sibling
-         subtree `pFrame` (`blindFrame_root_invariant`).
-4. **Verified Stateful Systems Kernel (`capRingPushProg`) & Negative Teeth:**
-   * Non-toy 8-variable, 16-cell bounded capability ring-buffer mutator with authorization mask
-     check, dynamic `Load`/`Store`, and bounded 8-iteration XOR checksum `while` loop, proved
-     safe (`capRingPushStep_preserves_safety`) and emitted as canonical `SVB6` `pancakeCapRingBook`.
-   * Four negative teeth proving forged RAM loads fail `checkRam`/`TwistRealizes`, tampered
-     boundary roots or bus ports alter `busCommit48`/`pancakeSettledRoot`, clock exhaustion traps
-     in `evalSrc`, and full/unauthorized requests leave memory untouched.
+* `compileFExp`, `compileFStmt` lower any well-formed `FStmt` to `SemM`, with every `RamEvent` a tuple
+  of wires `(live, isWrite, addr, val)`; `wp_compileFStmt`: the lowered program is `TwistRam.texec`.
+* `storeImageW`, `ramEventsW`, `loadImageW` write the page into the port, run the events against it and
+  read it back. `wp_ramEventsW`: the events run the port as `checkRam` runs the page. A load's word is
+  the arena's, and the region traps when it is not the port's.
+* `pageRoot`: the salted digest of a page. The region hashes the page before and the page after.
+* `pancakeWeldProg_wp`: a run that does not trap is `PancakeWeldRunSpec`.
+* `pancake_semvm_bus_weld_sound`: from a table that satisfies the region's circuit and the Twist
+  argument of its port, `Crep.evaluate p.toCrep` took the page behind the root before to the page behind the
+  root after, or two of the listed blocks collide. The hash is assumed collision-free on those
+  blocks alone.
+* `capRingPushProg`: a 16-cell capability ring with an authorization mask, dynamic loads and stores and a
+  checksum loop; `pancakeCapRingBook` is its book.
+* `tooth_pancake_weld_forged_ram_load_rejected`: a push authorized by a false load of the permission word,
+  which the program alone accepts, is refused by the region.
 -/
 
 namespace PanZk.Zkvm.PancakeSemVmWeld
@@ -76,9 +52,6 @@ set_option autoImplicit false
 
 /-- Full 384-bit (`48`-byte, `6 × u64`) `DRGLINK/BUS/v1` commitment tuple. -/
 abbrev Hash384 := BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64
-
-/-- Domain tag `"PNKEVTv1"` for rolling `RamEvent` stream hashing. -/
-def domPancakeEv : BitVec 64 := 0x504E4B4556547631#64
 
 /-- Domain tag `"PNKBUSv1"` binding `(schema, busCommit48)` into `settled_root`. -/
 def domPancakeWeldBus : BitVec 64 := 0x504E4B4255537631#64
@@ -137,77 +110,6 @@ def busCommit48 (H : Sponge64) (schema : BitVec 64) (payload salt : Hash256) : H
                 cLo.1, cLo.2.1)
   (cLo.1, cLo.2.1, cLo.2.2.1, cLo.2.2.2, cHi.1, cHi.2.1)
 
-/-- Collision resistance of 48-byte `DRGLINK/BUS/v1` `busCommit48`. -/
-theorem busCommit48_inj {H : Sponge64} (hH : SpongeCollisionFree H)
-    {schema₁ schema₂ : BitVec 64} {p₁ s₁ p₂ s₂ : Hash256}
-    (heq : busCommit48 H schema₁ p₁ s₁ = busCommit48 H schema₂ p₂ s₂) :
-    schema₁ = schema₂ ∧ p₁ = p₂ ∧ s₁ = s₂ := by
-  unfold busCommit48 at heq
-  obtain ⟨hc0, hc1, hc2, hc3, _, _⟩ := hash384_eq heq
-  have hlo : hashPair H
-      (H (domDrgLinkA, domDrgLinkB, schema₁, s₁.1, s₁.2.1, s₁.2.2.1, s₁.2.2.2, 6#64)) p₁ =
-      hashPair H
-      (H (domDrgLinkA, domDrgLinkB, schema₂, s₂.1, s₂.2.1, s₂.2.2.1, s₂.2.2.2, 6#64)) p₂ :=
-    hash256_ext' hc0 hc1 hc2 hc3
-  obtain ⟨hsh, hp⟩ := hashPair_inj hH hlo
-  obtain ⟨_, _, hsc, hs0, hs1, hs2, hs3, _⟩ := block64_eq (hH _ _ hsh)
-  exact ⟨hsc, hp, hash256_ext' hs0 hs1 hs2 hs3⟩
-
-/-- Rolling 256-bit `TurboShake12` digest over a `RamEvent` stream from accumulator `acc`. -/
-def eventsDigestFrom (H : Sponge64) (acc : Hash256) : List RamEvent → Hash256
-  | [] => acc
-  | ev :: rest =>
-    let acc' := H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2,
-                   boolWord ev.live, boolWord ev.isWrite, ev.addr, ev.val)
-    eventsDigestFrom H acc' rest
-
-/-- Canonical rolling digest of `evs` bound to `(progTag, arg0, arg1)`. -/
-def eventsDigest (H : Sponge64) (progTag arg0 arg1 : BitVec 64) (evs : List RamEvent) : Hash256 :=
-  eventsDigestFrom H (domPancakeEv, progTag, arg0, arg1) evs
-
-private theorem boolWord_inj {a b : Bool} (h : boolWord a = boolWord b) : a = b := by
-  cases a <;> cases b <;> simp [boolWord] at h ⊢
-
-theorem eventsDigestFrom_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
-    ∀ {evs₁ evs₂ : List RamEvent} {acc₁ acc₂ : Hash256},
-      evs₁.length = evs₂.length →
-      eventsDigestFrom H acc₁ evs₁ = eventsDigestFrom H acc₂ evs₂ →
-      acc₁ = acc₂ ∧ evs₁ = evs₂
-  | [], [], _, _, _, heq => ⟨heq, rfl⟩
-  | e₁ :: r₁, e₂ :: r₂, acc₁, acc₂, hlen, heq => by
-    simp only [List.length_cons, Nat.succ.injEq] at hlen
-    simp only [eventsDigestFrom] at heq
-    obtain ⟨hacc', hr⟩ := eventsDigestFrom_inj hH hlen heq
-    obtain ⟨h0, h1, h2, h3, hlive, hwr, haddr, hval⟩ := block64_eq (hH _ _ hacc')
-    have hl := boolWord_inj hlive
-    have hw := boolWord_inj hwr
-    have he : e₁ = e₂ := by
-      cases e₁; cases e₂; simp only at hl hw haddr hval; subst hl hw haddr hval; rfl
-    exact ⟨hash256_ext' h0 h1 h2 h3, by rw [he, hr]⟩
-
-theorem eventsDigest_inj {H : Sponge64} (hH : SpongeCollisionFree H)
-    {t₁ t₂ a0₁ a0₂ a1₁ a1₂ : BitVec 64} {evs₁ evs₂ : List RamEvent}
-    (hlen : evs₁.length = evs₂.length)
-    (heq : eventsDigest H t₁ a0₁ a1₁ evs₁ = eventsDigest H t₂ a0₂ a1₂ evs₂) :
-    t₁ = t₂ ∧ a0₁ = a0₂ ∧ a1₁ = a1₂ ∧ evs₁ = evs₂ := by
-  obtain ⟨hinit, hevs⟩ := eventsDigestFrom_inj hH hlen heq
-  obtain ⟨_, ht, h0, h1⟩ := hash256_proj hinit
-  exact ⟨ht, h0, h1, hevs⟩
-
-/-- IO + event-stream digest binding `(progTag, arg0, arg1, evs, outVar0, finalClock, evs.length)`. -/
-def pancakeIoHash (H : Sponge64) (progTag arg0 arg1 outVar0 finalClock : BitVec 64)
-    (evs : List RamEvent) : Hash256 :=
-  let evD := eventsDigest H progTag arg0 arg1 evs
-  H (evD.1, evD.2.1, evD.2.2.1, evD.2.2.2, outVar0, finalClock, 0#64, BitVec.ofNat 64 evs.length)
-
-/-- Full 256-bit transition statement payload binding `(preMemRoot, postMemRoot)` and
-`(progTag, arg0, arg1, outVar0, finalClock, evs)`. -/
-def pancakeStmtPayload (H : Sponge64) (progTag arg0 arg1 outVar0 finalClock : BitVec 64)
-    (preMemRoot postMemRoot : Hash256) (evs : List RamEvent) : Hash256 :=
-  let memH := hashPair H preMemRoot postMemRoot
-  let ioH := pancakeIoHash H progTag arg0 arg1 outVar0 finalClock evs
-  hashPair H memH ioH
-
 /-- Final 256-bit `sem_vm` `settled_root` binding `(preMemRoot, postMemRoot, schema, busCommit48)`. -/
 def pancakeSettledRoot (H : Sponge64) (preMemRoot postMemRoot : Hash256)
     (schema : BitVec 64) (c48 : Hash384) : Hash256 :=
@@ -215,35 +117,6 @@ def pancakeSettledRoot (H : Sponge64) (preMemRoot postMemRoot : Hash256)
   let busD := H (domPancakeWeldBus, schema,
                  c48.1, c48.2.1, c48.2.2.1, c48.2.2.2.1, c48.2.2.2.2.1, c48.2.2.2.2.2)
   hashPair H memH busD
-
-theorem pancakeStmtPayload_inj {H : Sponge64} (hH : SpongeCollisionFree H)
-    {t₁ t₂ a0₁ a0₂ a1₁ a1₂ out₁ out₂ clk₁ clk₂ : BitVec 64}
-    {pre₁ pre₂ post₁ post₂ : Hash256} {evs₁ evs₂ : List RamEvent}
-    (hlen : evs₁.length = evs₂.length)
-    (heq : pancakeStmtPayload H t₁ a0₁ a1₁ out₁ clk₁ pre₁ post₁ evs₁ =
-           pancakeStmtPayload H t₂ a0₂ a1₂ out₂ clk₂ pre₂ post₂ evs₂) :
-    pre₁ = pre₂ ∧ post₁ = post₂ ∧ t₁ = t₂ ∧ a0₁ = a0₂ ∧ a1₁ = a1₂ ∧
-    out₁ = out₂ ∧ clk₁ = clk₂ ∧ evs₁ = evs₂ := by
-  unfold pancakeStmtPayload pancakeIoHash at heq
-  obtain ⟨hmem, hio⟩ := hashPair_inj hH heq
-  obtain ⟨hpre, hpost⟩ := hashPair_inj hH hmem
-  obtain ⟨he0, he1, he2, he3, hout, hclk, _, _⟩ := block64_eq (hH _ _ hio)
-  obtain ⟨ht, ha0, ha1, hevs⟩ := eventsDigest_inj hH hlen (hash256_ext' he0 he1 he2 he3)
-  exact ⟨hpre, hpost, ht, ha0, ha1, hout, hclk, hevs⟩
-
-theorem pancakeSettledRoot_inj {H : Sponge64} (hH : SpongeCollisionFree H)
-    {pre₁ pre₂ post₁ post₂ : Hash256} {sc₁ sc₂ : BitVec 64} {c₁ c₂ : Hash384}
-    (heq : pancakeSettledRoot H pre₁ post₁ sc₁ c₁ = pancakeSettledRoot H pre₂ post₂ sc₂ c₂) :
-    pre₁ = pre₂ ∧ post₁ = post₂ ∧ sc₁ = sc₂ ∧ c₁ = c₂ := by
-  unfold pancakeSettledRoot at heq
-  obtain ⟨hmem, hbus⟩ := hashPair_inj hH heq
-  obtain ⟨hpre, hpost⟩ := hashPair_inj hH hmem
-  obtain ⟨_, hsc, hc0, hc1, hc2, hc3, hc4, hc5⟩ := block64_eq (hH _ _ hbus)
-  rcases c₁ with ⟨a0, a1, a2, a3, a4, a5⟩
-  rcases c₂ with ⟨b0, b1, b2, b3, b4, b5⟩
-  simp only at hc0 hc1 hc2 hc3 hc4 hc5
-  subst hc0 hc1 hc2 hc3 hc4 hc5
-  exact ⟨hpre, hpost, hsc, rfl⟩
 
 /-- Apply four 64-bit `LitNat` arguments `(w0, w1, w2, w3)` to a `.zolean` kernel expression `e`. -/
 def appQuadExpr (e : PanZk.ZkLean.Expr) (w : Hash256) : PanZk.ZkLean.Expr :=
@@ -1477,60 +1350,7 @@ theorem wp_compileFStmt {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool}
           hwf.2 hb' hE' hS' hV' hR' hEL' hSL')
       bound enW en off n es stW s hbound hEnVal hStVal hVarsLen hRLt hEnLt hstLt
 
-/-! ## 4. In-Circuit Arena Witness Loading, Event Hashing, Reflection, & `busCommit48` -/
-
-/-- Read `count` Twist load-response words from arena cells `baseCell, baseCell + 1, ...`. -/
-def readRespsFromW (baseCell : Nat) : Nat → SemM (List (W .u64))
-  | 0 => pure []
-  | k + 1 => do
-    let rest ← readRespsFromW baseCell k
-    let ptr ← constConsPtrW (BitVec.ofNat 64 (baseCell + k))
-    let (respW, _) ← consReadW ptr
-    return rest ++ [respW]
-
-theorem wp_readRespsFromW {V : Nat → BitVec 64} {g : W .mask}
-    {heap : BitVec 64 → BitVec 64 × BitVec 64} {H : Sponge64} (baseCell : Nat) :
-    ∀ (count n : Nat) (es : ESt),
-      SemWP V g true n es (readRespsFromW baseCell count) (fun rs n' es' =>
-        n ≤ n' ∧
-        rs.length = count ∧
-        (∀ r ∈ rs, r.id < n') ∧
-        (∃ extra, es'.log = es.log ++ extra) ∧
-        (LogOk heap H es'.log →
-          ∀ k, k < count → V (rs.getD k ⟨0⟩).id = (heap (BitVec.ofNat 64 (baseCell + k))).1))
-  | 0, n, es =>
-    SemWP.pure fun _ _ _ => ⟨Nat.le_refl n, rfl, (fun _ h => nomatch h), ⟨[], (List.append_nil _).symm⟩,
-      fun _ _ hk => absurd hk (Nat.not_lt_zero _)⟩
-  | k + 1, n, es => by
-    unfold readRespsFromW
-    apply (wp_readRespsFromW (V := V) (g := g) (heap := heap) (H := H) baseCell k n es).step
-    intro rest n₁ es₁ hle₁ ⟨_, hlenR, hltR, ⟨ex₁, hlog₁⟩, hvalR⟩
-    apply (wp_constConsPtrW (BitVec.ofNat 64 (baseCell + k))).step
-    intro ptr n₂ es₂ hle₂ ⟨_, hptrLt, hlog₂, hvptr⟩
-    apply (wp_consReadW_ok (heap := heap) (H := H) hptrLt).step
-    intro ⟨respW, _⟩ n₃ es₃ hle₃ ⟨_, hrespLt, _, ⟨ex₃, hlog₃⟩, hvalLast⟩
-    dsimp only at hrespLt hvalLast
-    refine SemWP.pure fun _ _ _ => ?_
-    have hlogAll : ∃ ex, es₃.log = es.log ++ ex :=
-      ⟨ex₁ ++ ex₃, by rw [hlog₃, hlog₂, hlog₁, List.append_assoc]⟩
-    refine ⟨Nat.le_trans hle₁ (Nat.le_trans hle₂ hle₃), by simp [hlenR], ?_, hlogAll, ?_⟩
-    · intro r hr
-      rcases List.mem_append.mp hr with h1 | h2
-      · exact Nat.lt_of_lt_of_le (hltR r h1) (Nat.le_trans hle₂ hle₃)
-      · simp only [List.mem_singleton] at h2; subst h2; exact hrespLt
-    · intro hok j hj
-      by_cases hlt : j < k
-      · have hok₁ : LogOk heap H es₁.log :=
-          logOk_of_append (extra := ex₃) (by rw [hlog₃, hlog₂]) hok
-        have hget : (rest ++ [respW]).getD j ⟨0⟩ = rest.getD j ⟨0⟩ := by
-          simp [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega : j < rest.length)]
-        rw [hget]
-        exact hvalR hok₁ j hlt
-      · have hjeq : j = k := by omega
-        subst j
-        have hget : (rest ++ [respW]).getD k ⟨0⟩ = respW := by
-          simp [List.getD_eq_getElem?_getD, hlenR]
-        rw [hget, (hvalLast hok).1, hvptr]
+/-! ## 4. Hashes in the region: reflection of `crepSpecExpr`, and `busCommit48` -/
 
 /-- 4-wire tuple representing a 256-bit hash inside `SemM`. -/
 abbrev Hash256W := W .u64 × W .u64 × W .u64 × W .u64
@@ -1550,62 +1370,6 @@ def hash384AllLt (n : Nat) (h : Hash384W) : Prop :=
 
 def hash384Val (V : Nat → BitVec 64) (h : Hash384W) : Hash384 :=
   (V h.1.id, V h.2.1.id, V h.2.2.1.id, V h.2.2.2.1.id, V h.2.2.2.2.1.id, V h.2.2.2.2.2.id)
-
-/-- Fold emitted `RamEventW` stream into rolling `TurboShake12` digest `eventsDigestFrom`. -/
-def foldEventsHashW (acc : Hash256W) : List RamEventW → SemM Hash256W
-  | [] => pure acc
-  | ev :: rest => do
-    let liveBit ← maskToBoolWordW ev.liveW
-    let wrBit ← maskToBoolWordW ev.isWriteW
-    let acc' ← hash8W acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 liveBit wrBit ev.addrW ev.valW
-    foldEventsHashW acc' rest
-
-theorem wp_foldEventsHashW {V : Nat → BitVec 64} {g : W .mask}
-    {heap : BitVec 64 → BitVec 64 × BitVec 64} {H : Sponge64}
-    {evsW : List RamEventW} {evs : List RamEvent}
-    (hMatch : EventsMatch V evsW evs) :
-    ∀ (acc : Hash256W) (n : Nat) (es : ESt),
-      hash256AllLt n acc →
-      (∀ ev ∈ evsW, ev.AllLt n) →
-      SemWP V g true n es (foldEventsHashW acc evsW) (fun out n' es' =>
-        n ≤ n' ∧
-        hash256AllLt n' out ∧
-        (∃ extra, es'.log = es.log ++ extra) ∧
-        (LogOk heap H es'.log → hash256Val V out = eventsDigestFrom H (hash256Val V acc) evs)) := by
-  induction hMatch with
-  | nil =>
-    intro acc n es haccLt _
-    exact SemWP.pure fun _ _ _ =>
-      ⟨Nat.le_refl n, haccLt, ⟨[], (List.append_nil _).symm⟩, fun _ => rfl⟩
-  | @cons ew e _ _ hm _ ih =>
-    intro acc n es haccLt hevLt
-    unfold foldEventsHashW
-    have hev0 := hevLt ew List.mem_cons_self
-    apply (wp_maskToBoolWordW hev0.1 hm.1).step
-    intro liveBit n₁ es₁ hle₁ ⟨_, hliveLt, hlog₁, hvlive⟩
-    apply (wp_maskToBoolWordW (Nat.lt_of_lt_of_le hev0.2.1 hle₁) hm.2.1).step
-    intro wrBit n₂ es₂ hle₂ ⟨_, hwrLt, hlog₂, hvwr⟩
-    have hle12 : n ≤ n₂ := Nat.le_trans hle₁ hle₂
-    apply (wp_hash8W_ok (heap := heap) (H := H)
-      (Nat.lt_of_lt_of_le haccLt.1 hle12) (Nat.lt_of_lt_of_le haccLt.2.1 hle12)
-      (Nat.lt_of_lt_of_le haccLt.2.2.1 hle12) (Nat.lt_of_lt_of_le haccLt.2.2.2 hle12)
-      (Nat.lt_of_lt_of_le hliveLt hle₂) hwrLt
-      (Nat.lt_of_lt_of_le hev0.2.2.1 hle12) (Nat.lt_of_lt_of_le hev0.2.2.2 hle12)).step
-    intro acc' n₃ es₃ hle₃ ⟨_, ha0, ha1, ha2, ha3, ⟨ex₃, hlog₃⟩, hvalAcc'⟩
-    have hle13 : n ≤ n₃ := Nat.le_trans hle12 hle₃
-    refine (ih acc' n₃ es₃ ⟨ha0, ha1, ha2, ha3⟩
-      (fun ev hev => (hevLt ev (List.mem_cons_of_mem _ hev)).mono hle13)).weaken
-      fun out n₄ es₄ hle₄ ⟨_, houtLt, ⟨ex₄, hlog₄⟩, hvalOut⟩ => ?_
-    refine ⟨Nat.le_trans hle13 hle₄, houtLt,
-      ⟨ex₃ ++ ex₄, by rw [hlog₄, hlog₃, hlog₂, hlog₁, List.append_assoc]⟩, fun hok => ?_⟩
-    have hok₃ : LogOk heap H es₃.log := logOk_of_append hlog₄ hok
-    have hstep : hash256Val V acc' = H ((hash256Val V acc).1, (hash256Val V acc).2.1,
-        (hash256Val V acc).2.2.1, (hash256Val V acc).2.2.2,
-        boolWord e.live, boolWord e.isWrite, e.addr, e.val) := by
-      unfold hash256Val
-      rw [hvalAcc' hok₃, hvlive, hvwr, hm.2.2.1, hm.2.2.2]
-    rw [hvalOut hok, hstep]
-    rfl
 
 /-- Apply four `LitNat` wires `w` to expression hash `hCur` in-circuit (`12` `hash8W` calls). -/
 def reflectAppQuadHashW (hCur w : Hash256W) : SemM Hash256W := do
@@ -1880,7 +1644,592 @@ theorem wp_busCommit48W {V : Nat → BitVec 64} {g : W .mask}
   dsimp only at hi0 hi1
   rw [lo0, lo1, lo2, lo3, hi0, hi1]
 
-/-! ## 5. Complete Welded `SemM` Region & `SemBook` (`pancakeWeldProg`, `pancakeWeldBook`) -/
+/-! ## 5. The page: a memory port that holds the program's cells
+
+The book keeps the page in one Twist port of its own region (`SemVmTwist`): it writes the image it
+was given into the port, runs the program's `RamEvent`s against the port, and reads every cell back.
+The words the port returns are the memory's (`SemVmTwist.twist_table_sound`), whatever the port held
+before the lane, so the lemmas below start from any state of the walk. -/
+
+open PanZk.Zkvm.SemVmTwist (Mem WSt walk wstep setMem walk_cons_some)
+open PanZk.Zkvm.SemVmTwistBooks (alignUp)
+
+theorem walk_append (P : TwistPort) : ∀ (a b : List (Query × Reply)) (s s' : WSt),
+    walk P s (a ++ b) = some s' → ∃ m, walk P s a = some m ∧ walk P m b = some s'
+  | [], _, s, _, h => ⟨s, rfl, h⟩
+  | qr :: a, b, s, s', h => by
+    simp only [List.cons_append, walk] at h ⊢
+    cases hw : wstep P s qr with
+    | none => rw [hw] at h; cases h
+    | some s₁ => rw [hw] at h; exact walk_append P a b s₁ s' h
+
+/-- A read of the port that ran, then its write: the word read is the memory's, and the word
+written replaces it. Whatever access was open before is gone. -/
+theorem walk_access {P : TwistPort} {cell : Nat} {a v : BitVec 64} {r r' : Reply} {s s' : WSt}
+    (h : walk P s [(.twistRd P cell a, r), (.twistWr cell v, r')] = some s') :
+    r.getD 0 0#64 = s.mem (a.toNat % 2 ^ P.logK) ∧
+      s' = ⟨setMem s.mem (a.toNat % 2 ^ P.logK) v, none⟩ := by
+  by_cases hr : r = [s.mem (a.toNat % 2 ^ P.logK)]
+  · subst hr
+    simp [walk, wstep] at h
+    exact ⟨rfl, h.symm⟩
+  · simp [walk, wstep, hr] at h
+
+/-- The write alone, when no access is open, changes nothing. -/
+theorem walk_lone_write {P : TwistPort} {cell : Nat} {v : BitVec 64} {r : Reply} {s s' : WSt}
+    (ho : s.opened = none) (h : walk P s [(.twistWr cell v, r)] = some s') : s' = s := by
+  simp [walk, wstep, ho] at h
+  exact h.symm
+
+/-- Write the words `ws` at the addresses `i, i + 1, ..`, one access each from slot `i`. -/
+def storeImageW (P : TwistPort) (cell : Nat → Nat) : Nat → List (W .u64) → SemM Unit
+  | _, [] => pure ()
+  | i, w :: ws => do
+    let a ← constW (BitVec.ofNat 64 i)
+    let _ ← twistRdW P (cell i) a
+    twistWrW (cell i) w
+    storeImageW P cell (i + 1) ws
+
+theorem ofNat_addr {k i : Nat} (hk : k ≤ 63) (hi : i < 2 ^ k) : (BitVec.ofNat 64 i).toNat % 2 ^ k = i := by
+  have h : 2 ^ k ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) hk
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : i < 2 ^ 64), Nat.mod_eq_of_lt hi]
+
+theorem wp_storeImageW {V : Nat → BitVec 64} {g : W .mask} (P : TwistPort) (hk : P.logK ≤ 63) (cell : Nat → Nat) :
+    ∀ (ws : List (W .u64)) (i n : Nat) (es : ESt), i + ws.length ≤ 2 ^ P.logK → (∀ w ∈ ws, w.id < n) →
+      SemWP V g true n es (storeImageW P cell i ws) (fun _ n' es' =>
+        n ≤ n' ∧ ∃ extra, es'.log = es.log ++ extra ∧ ∀ s s', walk P s extra = some s' →
+          (ws ≠ [] ∨ s.opened = none → s'.opened = none) ∧
+          (∀ x, x < i → s'.mem x = s.mem x) ∧
+          ∀ j, j < ws.length → s'.mem (i + j) = V (ws.getD j ⟨0⟩).id)
+  | [], i, n, es, _, _ => SemWP.pure fun _ _ _ => by
+    refine ⟨Nat.le_refl n, [], (List.append_nil _).symm, fun s s' h => ?_⟩
+    cases h
+    exact ⟨fun h => h.resolve_left (fun h => h rfl), fun _ _ => rfl, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
+  | w :: ws, i, n, es, hlen, hlt => by
+    simp only [List.length_cons] at hlen
+    unfold storeImageW
+    apply (wp_constW (BitVec.ofNat 64 i)).step; intro a n₁ es₁ hle₁ ⟨_, haLt, hlog₁, hva⟩
+    apply (wp_twistRdW haLt).step; intro rv n₂ es₂ hle₂ ⟨_, _, hrd, _⟩
+    obtain ⟨hlog₂, _⟩ := hrd rfl
+    have hwLt : w.id < n₂ := Nat.lt_of_lt_of_le (hlt w List.mem_cons_self) (Nat.le_trans hle₁ hle₂)
+    apply (wp_twistWrW hwLt).step; intro _ n₃ es₃ _ ⟨hn₃, hlog₃⟩
+    subst hn₃
+    refine (wp_storeImageW P hk cell ws (i + 1) n₃ es₃ (by omega)
+      (fun u hu => Nat.lt_of_lt_of_le (hlt u (List.mem_cons_of_mem _ hu)) (Nat.le_trans hle₁ hle₂))).weaken
+      fun _ n₄ es₄ hle₄ ⟨_, ex, hlog₄, hex⟩ => ?_
+    refine ⟨by omega, [(.twistRd P (cell i) (V a.id), es₁.reply), (.twistWr (cell i) (V w.id), es₂.reply)] ++ ex,
+      by rw [hlog₄, hlog₃, hlog₂, hlog₁]; simp, fun s s' h => ?_⟩
+    obtain ⟨m, hm, hrest⟩ := walk_append P _ _ _ _ h
+    obtain ⟨_, hmEq⟩ := walk_access hm
+    rw [hva, ofNat_addr hk (by omega : i < 2 ^ P.logK)] at hmEq
+    obtain ⟨ho, hkeep, hnew⟩ := hex m s' hrest
+    refine ⟨fun _ => ho (Or.inr (by rw [hmEq])), fun x hx => ?_, fun j hj => ?_⟩
+    · rw [hkeep x (by omega), hmEq]
+      show (if x = i then _ else _) = _
+      rw [ite_eq_right (by omega)]
+    · cases j with
+      | zero =>
+        rw [Nat.add_zero, hkeep i (by omega), hmEq]
+        show (if i = i then _ else _) = _
+        rw [ite_eq_left rfl]; rfl
+      | succ j =>
+        have := hnew j (by simpa using hj)
+        rw [show i + (j + 1) = i + 1 + j by omega, this]; rfl
+
+/-- The addresses past a page of `2 ^ k` cells, and the ones that are not a cell's: the bits of an
+address that are zero for a cell of the page. -/
+def pageMask (k : Nat) : BitVec 64 := ~~~(BitVec.ofNat 64 (2 ^ k - 1) <<< 3)
+
+theorem cell_of_pageMask {k : Nat} (hk : k ≤ 60) {a : BitVec 64} (h : a &&& pageMask k = 0#64) :
+    (a >>> 3).toNat < 2 ^ k ∧ a = cellAddr 0#64 (a >>> 3).toNat := by
+  have hbit : ∀ i, i < 64 → (i < 3 ∨ 3 + k ≤ i) → a.getLsbD i = false := by
+    intro i hi hc
+    have hb := congrArg (fun x => x.getLsbD i) h
+    have hm : (pageMask k).getLsbD i = true := by
+      unfold pageMask
+      rw [BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft]
+      rcases hc with hc | hc
+      · simp [hi, hc]
+      · have : ¬ (i - 3 < k) := by omega
+        simp [hi, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one, this]
+    simpa [BitVec.getLsbD_and, hm] using hb
+  have hlt : (a >>> 3).toNat < 2 ^ k := by
+    refine Nat.lt_pow_two_of_testBit _ fun i hi => ?_
+    show (a >>> 3).getLsbD i = false
+    rw [BitVec.getLsbD_ushiftRight]
+    by_cases h64 : 3 + i < 64
+    · exact hbit _ h64 (Or.inr (by omega))
+    · exact BitVec.getLsbD_of_ge _ _ (by omega)
+  refine ⟨hlt, ?_⟩
+  have h8 : a.toNat % 8 = 0 := by
+    have : a.toNat % 2 ^ 3 = 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_mod_two_pow, Nat.zero_testBit]
+      by_cases hi : i < 3
+      · have := hbit i (by omega) (Or.inl hi)
+        simp only [BitVec.getLsbD] at this
+        simp [hi, this]
+      · simp [hi]
+    simpa using this
+  apply BitVec.eq_of_toNat_eq
+  have hs : (a >>> 3).toNat = a.toNat / 8 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hp : 2 ^ k ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) hk
+  have ha := a.isLt
+  simp only [cellAddr, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ofNat, hs]
+  omega
+
+theorem getD_set_self {xs : List Word} {i : Nat} {v : Word} (hi : i < xs.length) : (xs.set i v).getD i 0 = v := by
+  simp [List.getD_eq_getElem?_getD, hi]
+
+theorem getD_set_other {xs : List Word} {i j : Nat} {v : Word} (hne : j ≠ i) : (xs.set i v).getD j 0 = xs.getD j 0 := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hne)]
+
+/-- One `RamEvent` as the access of `cell`. Under the event's `live` mask: the address is a cell of
+the page, and a load's word is the word the port returned. The write stores the event's word, which
+for a load is the word that was there. -/
+def ramEventW (P : TwistPort) (cell : Nat) (ev : RamEventW) : SemM Unit :=
+  withGuard ev.liveW do
+    let idx ← shrW ev.addrW 3
+    let rv ← twistRdW P cell idx
+    twistWrW cell ev.valW
+    let m ← constW (pageMask P.logK)
+    let off ← andW ev.addrW m
+    let inPage ← isZeroW off
+    let same ← (rv === ev.valW)
+    let served ← (ev.isWriteW ||w same)
+    let ok ← (inPage &&w served)
+    requireW ok
+
+/-- The port's memory holds the page `mem`. -/
+def Holds (k : Nat) (mem : List Word) (M : Mem) : Prop := mem.length = 2 ^ k ∧ MemMatches mem M
+
+theorem wp_ramEventW {V : Nat → BitVec 64} {g : W .mask} (P : TwistPort) (hk : P.logK ≤ 60) (cell : Nat)
+    {n : Nat} {es : ESt} {evW : RamEventW} {ev : RamEvent} (hm : evW.Matches V ev) (hlt : evW.AllLt n) :
+    SemWP V g true n es (ramEventW P cell evW) (fun _ n' es' =>
+      n ≤ n' ∧ ∃ extra, es'.log = es.log ++ extra ∧ ∀ s s', walk P s extra = some s' → s.opened = none →
+        s'.opened = none ∧ ∀ mem, Holds P.logK mem s.mem →
+          (stepRam 0#64 mem ev).2 = true ∧ Holds P.logK (stepRam 0#64 mem ev).1 s'.mem) := by
+  obtain ⟨hvl, hvw, hva, hvv⟩ := hm
+  obtain ⟨hl, hw, ha, hv⟩ := hlt
+  unfold ramEventW
+  apply wp_withGuard_tail hl
+  intro g' n₀ es₀ hn₀ hg' hlog₀
+  have hgv : (true && (V evW.liveW.id).getLsbD 0) = ev.live := by
+    rw [hvl]; cases ev.live <;> decide
+  rw [hgv]
+  apply (wp_shrW (by omega : evW.addrW.id < n₀)).step; intro idx n₁ es₁ hle₁ ⟨_, hidx, hlog₁, hvi⟩
+  apply (wp_twistRdW hidx).step; intro rv n₂ es₂ hle₂ ⟨_, hrvLt, hon, hoff⟩
+  apply (wp_twistWrW (by omega : evW.valW.id < n₂)).step; intro _ n₃ es₃ _ ⟨hn₃, hlog₃⟩
+  subst hn₃
+  apply (wp_constW (pageMask P.logK)).step; intro m n₄ es₄ hle₄ ⟨_, hmLt, hlog₄, hvm⟩
+  apply (wp_andW (by omega : evW.addrW.id < n₄) hmLt).step; intro off n₅ es₅ hle₅ ⟨_, hoLt, hlog₅, hvo⟩
+  apply (wp_isZeroW hoLt).step; intro inPage n₆ es₆ hle₆ ⟨_, hipLt, hlog₆, hvip⟩
+  apply (wp_eqW (by omega : rv.id < n₆) (by omega : evW.valW.id < n₆)).step
+  intro same n₇ es₇ hle₇ ⟨_, hsLt, hlog₇, hvs⟩
+  apply (wp_orW (by omega : evW.isWriteW.id < n₇) hsLt).step; intro served n₈ es₈ hle₈ ⟨_, hsvLt, hlog₈, hvsv⟩
+  apply (wp_andW (by omega : inPage.id < n₈) hsvLt).step; intro ok n₉ es₉ hle₉ ⟨_, hokLt, hlog₉, hvok⟩
+  refine (wp_requireW hokLt).weaken fun _ n₁₀ es₁₀ hle₁₀ ⟨_, hlog₁₀, hreq⟩ => ?_
+  refine ⟨by omega, ?_⟩
+  have hlogs : es₁₀.log = es₂.log ++ [(.twistWr cell (V evW.valW.id), es₂.reply)] := by
+    rw [hlog₁₀, hlog₉, hlog₈, hlog₇, hlog₆, hlog₅, hlog₄, hlog₃]
+  cases hlive : ev.live with
+  | false =>
+    obtain ⟨hlog₂, _⟩ := hoff hlive
+    refine ⟨[(.twistWr cell (V evW.valW.id), es₂.reply)], by rw [hlogs, hlog₂, hlog₁, hlog₀], fun s s' h ho => ?_⟩
+    have := walk_lone_write ho h
+    subst this
+    refine ⟨ho, fun mem hM => ?_⟩
+    simp only [stepRam, hlive, Bool.not_false, ↓reduceIte]
+    exact ⟨trivial, hM⟩
+  | true =>
+    obtain ⟨hlog₂, hvrv⟩ := hon hlive
+    have hchk := hreq hlive
+    rw [hvok, BitVec.getLsbD_and, Bool.and_eq_true, hvip, hvsv, BitVec.getLsbD_or, hvw, hvs, hvv] at hchk
+    obtain ⟨hpg, hsv⟩ := hchk
+    have hpage : V evW.addrW.id &&& pageMask P.logK = 0#64 := by
+      rw [hvo, hvm] at hpg
+      by_cases hz : V evW.addrW.id &&& pageMask P.logK = 0#64
+      · exact hz
+      · simp [hz, maskOf] at hpg
+    rw [hva] at hpage
+    obtain ⟨hcell, hcAddr⟩ := cell_of_pageMask hk hpage
+    have hidxV : V idx.id = ev.addr >>> 3 := by rw [hvi, hva]; rfl
+    refine ⟨[(.twistRd P cell (V idx.id), es₁.reply), (.twistWr cell (V evW.valW.id), es₂.reply)],
+      by rw [hlogs, hlog₂, hlog₁, hlog₀]; simp, fun s s' h _ => ?_⟩
+    obtain ⟨hrd, hs'⟩ := walk_access h
+    rw [hidxV, Nat.mod_eq_of_lt hcell] at hrd hs'
+    rw [hvv] at hs'
+    subst hs'
+    refine ⟨rfl, fun mem ⟨hlen, hM⟩ => ?_⟩
+    have hklt : (ev.addr >>> 3).toNat < mem.length := by rw [hlen]; exact hcell
+    have h61 : mem.length < 2 ^ 61 := by
+      rw [hlen]; exact Nat.pow_lt_pow_right (by decide) (by omega)
+    have hload := selLoad_cellAddr mem 0#64 _ h61 hklt
+    have hstore := selStore_cellAddr mem 0#64 ev.val _ h61 hklt
+    rw [← hcAddr] at hload hstore
+    cases hwr : ev.isWrite with
+    | true =>
+      simp only [stepRam, hlive, hwr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hload, hstore]
+      refine ⟨trivial, by rw [List.length_set]; exact hlen, fun x hx => ?_⟩
+      rw [List.length_set] at hx
+      show _ = (if x = _ then ev.val else s.mem x)
+      by_cases hxe : x = (ev.addr >>> 3).toNat
+      · subst hxe
+        rw [ite_eq_left rfl]; exact getD_set_self hx
+      · rw [ite_eq_right hxe, ← hM x hx]; exact getD_set_other hxe
+    | false =>
+      have hsame : V rv.id = ev.val := by
+        rw [hwr] at hsv
+        by_cases hz : V rv.id = ev.val
+        · exact hz
+        · simp [hz, maskOf] at hsv
+      have hval : mem.getD (ev.addr >>> 3).toNat 0 = ev.val := by
+        rw [hM _ hklt, ← hrd, ← hvrv]; exact hsame
+      simp only [stepRam, hlive, hwr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hload]
+      refine ⟨by rw [hval]; exact beq_self_eq_true _, hlen, fun x hx => ?_⟩
+      show _ = (if x = _ then ev.val else s.mem x)
+      by_cases hxe : x = (ev.addr >>> 3).toNat
+      · subst hxe; rw [ite_eq_left rfl]; exact hval
+      · rw [ite_eq_right hxe]; exact hM x hx
+
+/-- The events in order, one access each from slot `slot`. -/
+def ramEventsW (P : TwistPort) (cell : Nat → Nat) : Nat → List RamEventW → SemM Unit
+  | _, [] => pure ()
+  | slot, ev :: rest => do
+    ramEventW P (cell slot) ev
+    ramEventsW P cell (slot + 1) rest
+
+/-- **The events run the port as `checkRam` runs the page**: every load that ran returned the word
+last written at its address. -/
+theorem wp_ramEventsW {V : Nat → BitVec 64} {g : W .mask} (P : TwistPort) (hk : P.logK ≤ 60) (cell : Nat → Nat)
+    {evsW : List RamEventW} {evs : List RamEvent} (hm : EventsMatch V evsW evs) :
+    ∀ (slot n : Nat) (es : ESt), (∀ ev ∈ evsW, ev.AllLt n) →
+      SemWP V g true n es (ramEventsW P cell slot evsW) (fun _ n' es' =>
+        n ≤ n' ∧ ∃ extra, es'.log = es.log ++ extra ∧ ∀ s s', walk P s extra = some s' → s.opened = none →
+          s'.opened = none ∧ ∀ mem, Holds P.logK mem s.mem →
+            (checkRam 0#64 mem evs).2 = true ∧ Holds P.logK (checkRam 0#64 mem evs).1 s'.mem) := by
+  induction hm with
+  | nil =>
+    intro slot n es _
+    refine SemWP.pure fun _ _ _ => ⟨Nat.le_refl n, [], (List.append_nil _).symm, fun s s' h ho => ?_⟩
+    cases h
+    exact ⟨ho, fun mem hM => ⟨rfl, hM⟩⟩
+  | @cons ew e _ _ hm₀ _ ih =>
+    intro slot n es hlt
+    unfold ramEventsW
+    apply (wp_ramEventW P hk (cell slot) hm₀ (hlt ew List.mem_cons_self)).step
+    intro _ n₁ es₁ _ ⟨hle₁, ex₁, hlog₁, h₁⟩
+    refine (ih (slot + 1) n₁ es₁ fun ev hev => (hlt ev (List.mem_cons_of_mem _ hev)).mono hle₁).weaken
+      fun _ n₂ es₂ _ ⟨hle₂, ex₂, hlog₂, h₂⟩ => ?_
+    refine ⟨Nat.le_trans hle₁ hle₂, ex₁ ++ ex₂, by rw [hlog₂, hlog₁, List.append_assoc], fun s s' h ho => ?_⟩
+    obtain ⟨m, hm₁, hm₂⟩ := walk_append P _ _ _ _ h
+    obtain ⟨hom, hstep⟩ := h₁ s m hm₁ ho
+    obtain ⟨hos, hrest⟩ := h₂ m s' hm₂ hom
+    refine ⟨hos, fun mem hM => ?_⟩
+    obtain ⟨hok₁, hM₁⟩ := hstep mem hM
+    obtain ⟨hok₂, hM₂⟩ := hrest _ hM₁
+    simp only [checkRam]
+    exact ⟨by rw [hok₁, hok₂]; rfl, hM₂⟩
+
+/-- Read the cells `i, i + 1, .., i + count - 1` back, one access each from slot `slot`. -/
+def loadImageW (P : TwistPort) (cell : Nat → Nat) : Nat → Nat → Nat → SemM (List (W .u64))
+  | _, _, 0 => pure []
+  | slot, i, count + 1 => do
+    let a ← constW (BitVec.ofNat 64 i)
+    let rv ← twistRdW P (cell slot) a
+    twistWrW (cell slot) rv
+    let rest ← loadImageW P cell (slot + 1) (i + 1) count
+    pure (rv :: rest)
+
+theorem wp_loadImageW {V : Nat → BitVec 64} {g : W .mask} (P : TwistPort) (hk : P.logK ≤ 63) (cell : Nat → Nat) :
+    ∀ (count slot i n : Nat) (es : ESt), i + count ≤ 2 ^ P.logK →
+      SemWP V g true n es (loadImageW P cell slot i count) (fun out n' es' =>
+        n ≤ n' ∧ out.length = count ∧ (∀ w ∈ out, w.id < n') ∧
+        ∃ extra, es'.log = es.log ++ extra ∧ ∀ s s', walk P s extra = some s' →
+          ∀ j, j < count → V (out.getD j ⟨0⟩).id = s.mem (i + j))
+  | 0, slot, i, n, es, _ => SemWP.pure fun _ _ _ =>
+    ⟨Nat.le_refl n, rfl, (fun _ h => nomatch h), [], (List.append_nil _).symm,
+      fun _ _ _ _ hj => absurd hj (Nat.not_lt_zero _)⟩
+  | count + 1, slot, i, n, es, hlen => by
+    unfold loadImageW
+    apply (wp_constW (BitVec.ofNat 64 i)).step; intro a n₁ es₁ hle₁ ⟨_, haLt, hlog₁, hva⟩
+    apply (wp_twistRdW haLt).step; intro rv n₂ es₂ hle₂ ⟨_, hrvLt, hrd, _⟩
+    obtain ⟨hlog₂, hvrv⟩ := hrd rfl
+    apply (wp_twistWrW hrvLt).step; intro _ n₃ es₃ _ ⟨hn₃, hlog₃⟩
+    subst hn₃
+    apply (wp_loadImageW P hk cell count (slot + 1) (i + 1) n₃ es₃ (by omega)).step
+    intro rest n₄ es₄ hle₄ ⟨_, hrl, hrlt, ex, hlog₄, hex⟩
+    refine SemWP.pure fun _ _ _ => ⟨by omega, by simp [hrl], ?_,
+      [(.twistRd P (cell slot) (V a.id), es₁.reply), (.twistWr (cell slot) (V rv.id), es₂.reply)] ++ ex,
+      by rw [hlog₄, hlog₃, hlog₂, hlog₁]; simp, fun s s' h j hj => ?_⟩
+    · intro w hw
+      rcases List.mem_cons.mp hw with rfl | hw
+      · omega
+      · exact hrlt w hw
+    · obtain ⟨m, hm, hrest⟩ := walk_append P _ _ _ _ h
+      obtain ⟨hr, hmEq⟩ := walk_access hm
+      rw [hva, ofNat_addr hk (by omega : i < 2 ^ P.logK)] at hr hmEq
+      cases j with
+      | zero => show V rv.id = _; rw [hvrv, hr]; rfl
+      | succ j =>
+        have hj' := hex m s' hrest j (by omega)
+        show V (rest.getD j ⟨0⟩).id = _
+        rw [hj', hmEq, show i + (j + 1) = i + 1 + j by omega]
+        show (if i + 1 + j = i then _ else _) = _
+        by_cases he : i + 1 + j = i
+        · omega
+        · rw [ite_eq_right he]
+
+/-- The unused slots of the port's block: accesses that do not run. -/
+def padSlotsW (P : TwistPort) (cell : Nat → Nat) (off : W .mask) (z : W .u64) : Nat → Nat → SemM Unit
+  | _, 0 => pure ()
+  | slot, count + 1 => do
+    let rv ← withGuard off (twistRdW P (cell slot) z)
+    twistWrW (cell slot) rv
+    padSlotsW P cell off z (slot + 1) count
+
+theorem wp_padSlotsW {V : Nat → BitVec 64} {g : W .mask} (P : TwistPort) (cell : Nat → Nat) {off : W .mask} {z : W .u64} :
+    ∀ (count slot n : Nat) (es : ESt), off.id < n → z.id < n → V off.id = 0#64 →
+      SemWP V g true n es (padSlotsW P cell off z slot count) (fun _ n' es' =>
+        n ≤ n' ∧ ∃ extra, es'.log = es.log ++ extra)
+  | 0, slot, n, es, _, _, _ => SemWP.pure fun _ _ _ => ⟨Nat.le_refl n, [], (List.append_nil _).symm⟩
+  | count + 1, slot, n, es, ho, hz, hv => by
+    unfold padSlotsW
+    apply wp_withGuard_bind ho
+    intro g' n₀ es₀ hn₀ _ hlog₀
+    refine (wp_twistRdW (by omega : z.id < n₀)).weaken fun rv n₁ es₁ hle₁ ⟨_, hrv, _, hoff⟩ => ?_
+    obtain ⟨hlog₁, _⟩ := hoff (by rw [hv]; decide)
+    apply (wp_twistWrW hrv).step; intro _ n₂ es₂ _ ⟨hn₂, hlog₂⟩
+    subst hn₂
+    refine (wp_padSlotsW P cell count (slot + 1) n₂ es₂ (by omega) (by omega) hv).weaken
+      fun _ n₃ es₃ _ ⟨hle₃, ex, hlog₃⟩ => ⟨by omega, _ :: ex, by rw [hlog₃, hlog₂, hlog₁, hlog₀, List.append_assoc]; rfl⟩
+
+/-! ## 6. Salted page roots, and the page and responses read from the arena -/
+
+/-- Domain tag `"PNKPAGE1"` of a page's root. -/
+def domPancakePage : BitVec 64 := 0x504E4B5041474531#64
+
+/-- The words absorbed four at a time, the last block filled up with zeros. -/
+def pageAbsorb (H : Sponge64) : Hash256 → List Word → Hash256
+  | acc, [] => acc
+  | acc, [a] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, 0#64, 0#64, 0#64)
+  | acc, [a, b] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, 0#64, 0#64)
+  | acc, [a, b, c] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, c, 0#64)
+  | acc, a :: b :: c :: d :: rest =>
+    pageAbsorb H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, c, d)) rest
+
+/-- The blocks `pageAbsorb` hashes. -/
+def pageAbsorbBlocks (H : Sponge64) : Hash256 → List Word → List Block64
+  | _, [] => []
+  | acc, [a] => [(acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, 0#64, 0#64, 0#64)]
+  | acc, [a, b] => [(acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, 0#64, 0#64)]
+  | acc, [a, b, c] => [(acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, c, 0#64)]
+  | acc, a :: b :: c :: d :: rest =>
+    (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, c, d) ::
+      pageAbsorbBlocks H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, a, b, c, d)) rest
+
+def pageHeader (salt : Hash256) (len : Nat) : Block64 :=
+  (domPancakePage, BitVec.ofNat 64 len, 0#64, 0#64, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2)
+
+/-- The root of a page: its salt and length, then its words. The salt hides the words. -/
+def pageRoot (H : Sponge64) (salt : Hash256) (mem : List Word) : Hash256 :=
+  pageAbsorb H (H (pageHeader salt mem.length)) mem
+
+def pageRootBlocks (H : Sponge64) (salt : Hash256) (mem : List Word) : List Block64 :=
+  pageHeader salt mem.length :: pageAbsorbBlocks H (H (pageHeader salt mem.length)) mem
+
+theorem pageAbsorb_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) :
+    ∀ {xs ys : List Word} {acc₁ acc₂ : Hash256}, xs.length = ys.length →
+      (∀ b ∈ pageAbsorbBlocks H acc₁ xs, Q b) → (∀ b ∈ pageAbsorbBlocks H acc₂ ys, Q b) →
+      pageAbsorb H acc₁ xs = pageAbsorb H acc₂ ys → acc₁ = acc₂ ∧ xs = ys
+  | [], [], _, _, _, _, _, h => ⟨h, rfl⟩
+  | [a], [a'], _, _, _, h₁, h₂, h => by
+    obtain ⟨h0, h1, h2, h3, h4, _⟩ := block64_eq (hH _ _ (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) h)
+    exact ⟨hash256_ext' h0 h1 h2 h3, by rw [show a = a' from h4]⟩
+  | [a, b], [a', b'], _, _, _, h₁, h₂, h => by
+    obtain ⟨h0, h1, h2, h3, h4, h5, _⟩ := block64_eq (hH _ _ (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) h)
+    exact ⟨hash256_ext' h0 h1 h2 h3, by rw [show a = a' from h4, show b = b' from h5]⟩
+  | [a, b, c], [a', b', c'], _, _, _, h₁, h₂, h => by
+    obtain ⟨h0, h1, h2, h3, h4, h5, h6, _⟩ :=
+      block64_eq (hH _ _ (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) h)
+    exact ⟨hash256_ext' h0 h1 h2 h3, by rw [show a = a' from h4, show b = b' from h5, show c = c' from h6]⟩
+  | a :: b :: c :: d :: xs, a' :: b' :: c' :: d' :: ys, _, _, hl, h₁, h₂, h => by
+    simp only [List.length_cons] at hl
+    simp only [pageAbsorb] at h
+    obtain ⟨hacc, hrest⟩ := pageAbsorb_inj_on hH (by omega)
+      (fun x hx => h₁ x (List.mem_cons_of_mem _ hx)) (fun x hx => h₂ x (List.mem_cons_of_mem _ hx)) h
+    obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ :=
+      block64_eq (hH _ _ (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) hacc)
+    exact ⟨hash256_ext' h0 h1 h2 h3, by
+      rw [show a = a' from h4, show b = b' from h5, show c = c' from h6, show d = d' from h7, hrest]⟩
+
+/-- **A root names one page**: two pages of one length with one root, and no collision among the
+blocks hashed for the two, are the same page under the same salt. -/
+theorem pageRoot_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q) {s₁ s₂ : Hash256}
+    {m₁ m₂ : List Word} (hl : m₁.length = m₂.length)
+    (h₁ : ∀ b ∈ pageRootBlocks H s₁ m₁, Q b) (h₂ : ∀ b ∈ pageRootBlocks H s₂ m₂, Q b)
+    (h : pageRoot H s₁ m₁ = pageRoot H s₂ m₂) : s₁ = s₂ ∧ m₁ = m₂ := by
+  obtain ⟨hhd, hm⟩ := pageAbsorb_inj_on hH hl
+    (fun x hx => h₁ x (List.mem_cons_of_mem _ hx)) (fun x hx => h₂ x (List.mem_cons_of_mem _ hx)) h
+  obtain ⟨_, _, _, _, h4, h5, h6, h7⟩ :=
+    block64_eq (hH _ _ (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) hhd)
+  exact ⟨hash256_ext' h4 h5 h6 h7, hm⟩
+
+/-- `pageAbsorb` in the region. -/
+def pageAbsorbW (z : W .u64) : Hash256W → List (W .u64) → SemM Hash256W
+  | acc, [] => pure acc
+  | acc, [a] => hash8W acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 a z z z
+  | acc, [a, b] => hash8W acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 a b z z
+  | acc, [a, b, c] => hash8W acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 a b c z
+  | acc, a :: b :: c :: d :: rest => do
+    let acc' ← hash8W acc.1 acc.2.1 acc.2.2.1 acc.2.2.2 a b c d
+    pageAbsorbW z acc' rest
+
+theorem wp_pageAbsorbW {V : Nat → BitVec 64} {g : W .mask}
+    {heap : BitVec 64 → BitVec 64 × BitVec 64} {H : Sponge64} {z : W .u64} (hvz : V z.id = 0#64) :
+    ∀ (ws : List (W .u64)) (acc : Hash256W) (n : Nat) (es : ESt), z.id < n → hash256AllLt n acc →
+      (∀ w ∈ ws, w.id < n) →
+      SemWP V g true n es (pageAbsorbW z acc ws) (fun out n' es' =>
+        n ≤ n' ∧ hash256AllLt n' out ∧ (∃ extra, es'.log = es.log ++ extra) ∧
+        (LogOk heap H es'.log → hash256Val V out = pageAbsorb H (hash256Val V acc) (ws.map fun w => V w.id)))
+  | [], acc, n, es, _, ha, _ => SemWP.pure fun _ _ _ =>
+    ⟨Nat.le_refl n, ha, ⟨[], (List.append_nil _).symm⟩, fun _ => rfl⟩
+  | [a], acc, n, es, hz, ⟨h0, h1, h2, h3⟩, hw => by
+    have ha := hw a (by simp)
+    refine (wp_hash8W_ok (heap := heap) (H := H) h0 h1 h2 h3 ha hz hz hz).weaken
+      fun out n' es' _ ⟨hn, o0, o1, o2, o3, hlog, hv⟩ => ⟨by omega, ⟨o0, o1, o2, o3⟩, hlog, fun hok => ?_⟩
+    have := hv hok
+    rw [hvz] at this
+    exact this
+  | [a, b], acc, n, es, hz, ⟨h0, h1, h2, h3⟩, hw => by
+    have ha := hw a (by simp)
+    have hb := hw b (by simp)
+    refine (wp_hash8W_ok (heap := heap) (H := H) h0 h1 h2 h3 ha hb hz hz).weaken
+      fun out n' es' _ ⟨hn, o0, o1, o2, o3, hlog, hv⟩ => ⟨by omega, ⟨o0, o1, o2, o3⟩, hlog, fun hok => ?_⟩
+    have := hv hok
+    rw [hvz] at this
+    exact this
+  | [a, b, c], acc, n, es, hz, ⟨h0, h1, h2, h3⟩, hw => by
+    have ha := hw a (by simp)
+    have hb := hw b (by simp)
+    have hc := hw c (by simp)
+    refine (wp_hash8W_ok (heap := heap) (H := H) h0 h1 h2 h3 ha hb hc hz).weaken
+      fun out n' es' _ ⟨hn, o0, o1, o2, o3, hlog, hv⟩ => ⟨by omega, ⟨o0, o1, o2, o3⟩, hlog, fun hok => ?_⟩
+    have := hv hok
+    rw [hvz] at this
+    exact this
+  | a :: b :: c :: d :: rest, acc, n, es, hz, ⟨h0, h1, h2, h3⟩, hw => by
+    unfold pageAbsorbW
+    apply (wp_hash8W_ok (heap := heap) (H := H) h0 h1 h2 h3 (hw a (by simp)) (hw b (by simp))
+      (hw c (by simp)) (hw d (by simp))).step
+    intro acc' n₁ es₁ hle₁ ⟨_, o0, o1, o2, o3, ⟨ex₁, hlog₁⟩, hv₁⟩
+    refine (wp_pageAbsorbW (heap := heap) (H := H) hvz rest acc' n₁ es₁ (by omega) ⟨o0, o1, o2, o3⟩
+      (fun w h => Nat.lt_of_lt_of_le (hw w (by simp [h])) hle₁)).weaken
+      fun out n₂ es₂ _ ⟨hle₂, hout, ⟨ex₂, hlog₂⟩, hv₂⟩ =>
+        ⟨by omega, hout, ⟨ex₁ ++ ex₂, by rw [hlog₂, hlog₁, List.append_assoc]⟩, fun hok => ?_⟩
+    rw [hv₂ hok, show hash256Val V acc' = _ from hv₁ (logOk_of_append hlog₂ hok)]
+    rfl
+
+/-- `pageRoot` in the region. -/
+def pageRootW (z : W .u64) (salt : Hash256W) (ws : List (W .u64)) : SemM Hash256W := do
+  let d ← constW domPancakePage
+  let l ← constW (BitVec.ofNat 64 ws.length)
+  let hd ← hash8W d l z z salt.1 salt.2.1 salt.2.2.1 salt.2.2.2
+  pageAbsorbW z hd ws
+
+theorem wp_pageRootW {V : Nat → BitVec 64} {g : W .mask}
+    {heap : BitVec 64 → BitVec 64 × BitVec 64} {H : Sponge64} {z : W .u64} (hvz : V z.id = 0#64)
+    {salt : Hash256W} {ws : List (W .u64)} {n : Nat} {es : ESt} (hz : z.id < n) (hs : hash256AllLt n salt)
+    (hw : ∀ w ∈ ws, w.id < n) :
+    SemWP V g true n es (pageRootW z salt ws) (fun out n' es' =>
+      n ≤ n' ∧ hash256AllLt n' out ∧ (∃ extra, es'.log = es.log ++ extra) ∧
+      (LogOk heap H es'.log → hash256Val V out = pageRoot H (hash256Val V salt) (ws.map fun w => V w.id))) := by
+  obtain ⟨s0, s1, s2, s3⟩ := hs
+  unfold pageRootW
+  apply (wp_constW domPancakePage).step; intro d n₁ es₁ hle₁ ⟨_, hd, hlog₁, hvd⟩
+  apply (wp_constW (BitVec.ofNat 64 ws.length)).step; intro l n₂ es₂ hle₂ ⟨_, hl, hlog₂, hvl⟩
+  apply (wp_hash8W_ok (heap := heap) (H := H) (by omega : d.id < n₂) hl (by omega : z.id < n₂) (by omega : z.id < n₂)
+    (by omega) (by omega) (by omega) (by omega)).step
+  intro hd n₃ es₃ hle₃ ⟨_, o0, o1, o2, o3, ⟨ex₃, hlog₃⟩, hv₃⟩
+  refine (wp_pageAbsorbW (heap := heap) (H := H) hvz ws hd n₃ es₃ (by omega) ⟨o0, o1, o2, o3⟩
+    (fun w h => Nat.lt_of_lt_of_le (hw w h) (by omega))).weaken
+    fun out n₄ es₄ _ ⟨hle₄, hout, ⟨ex₄, hlog₄⟩, hv₄⟩ =>
+      ⟨by omega, hout, ⟨ex₃ ++ ex₄, by rw [hlog₄, hlog₃, hlog₂, hlog₁, List.append_assoc]⟩, fun hok => ?_⟩
+  have hhd := hv₃ (logOk_of_append hlog₄ hok)
+  rw [hvd, hvl, hvz] at hhd
+  rw [hv₄ hok, show hash256Val V hd = _ from hhd]
+  unfold pageRoot pageHeader hash256Val
+  rw [List.length_map]
+
+/-- Word `k` of a run of words stored two to a cell from cell `base`. -/
+def arenaWord (heap : BitVec 64 → BitVec 64 × BitVec 64) (base k : Nat) : Word :=
+  let c := heap (BitVec.ofNat 64 (base + k / 2))
+  if k % 2 = 0 then c.1 else c.2
+
+/-- The first `n` words of the run. -/
+def arenaWords (heap : BitVec 64 → BitVec 64 × BitVec 64) (base n : Nat) : List Word :=
+  (List.range n).map (arenaWord heap base)
+
+theorem arenaWords_getD (heap : BitVec 64 → BitVec 64 × BitVec 64) (base n k : Nat) (hk : k < n) :
+    (arenaWords heap base n).getD k 0 = arenaWord heap base k := by
+  simp [arenaWords, List.getD_eq_getElem?_getD, hk]
+
+/-- Read the words of `cells` arena cells from cell `base`, both words of each. -/
+def readWordsW (base : Nat) : Nat → SemM (List (W .u64))
+  | 0 => pure []
+  | k + 1 => do
+    let rest ← readWordsW base k
+    let ptr ← constConsPtrW (BitVec.ofNat 64 (base + k))
+    let c ← consReadW ptr
+    return rest ++ [c.1, c.2]
+
+theorem wp_readWordsW {V : Nat → BitVec 64} {g : W .mask}
+    {heap : BitVec 64 → BitVec 64 × BitVec 64} {H : Sponge64} (base : Nat) :
+    ∀ (count n : Nat) (es : ESt),
+      SemWP V g true n es (readWordsW base count) (fun rs n' es' =>
+        n ≤ n' ∧ rs.length = 2 * count ∧ (∀ r ∈ rs, r.id < n') ∧ (∃ extra, es'.log = es.log ++ extra) ∧
+        (LogOk heap H es'.log → ∀ k, k < 2 * count → V (rs.getD k ⟨0⟩).id = arenaWord heap base k))
+  | 0, n, es => SemWP.pure fun _ _ _ => ⟨Nat.le_refl n, rfl, (fun _ h => nomatch h), ⟨[], (List.append_nil _).symm⟩,
+      fun _ _ hk => absurd hk (Nat.not_lt_zero _)⟩
+  | k + 1, n, es => by
+    unfold readWordsW
+    apply (wp_readWordsW (V := V) (g := g) (heap := heap) (H := H) base k n es).step
+    intro rest n₁ es₁ hle₁ ⟨_, hlen, hlt, ⟨ex₁, hlog₁⟩, hv₁⟩
+    apply (wp_constConsPtrW (BitVec.ofNat 64 (base + k))).step
+    intro ptr n₂ es₂ hle₂ ⟨_, hptr, hlog₂, hvp⟩
+    apply (wp_consReadW_ok (heap := heap) (H := H) hptr).step
+    intro c n₃ es₃ hle₃ ⟨_, hc0, hc1, ⟨ex₃, hlog₃⟩, hv₃⟩
+    refine SemWP.pure fun _ _ _ => ⟨by omega, by simp [hlen]; omega, fun r hr => ?_,
+      ⟨ex₁ ++ ex₃, by rw [hlog₃, hlog₂, hlog₁, List.append_assoc]⟩, fun hok j hj => ?_⟩
+    · rcases List.mem_append.mp hr with h | h
+      · exact Nat.lt_of_lt_of_le (hlt r h) (by omega)
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl
+        · exact hc0
+        · exact hc1
+    · obtain ⟨h0, h1⟩ := hv₃ hok
+      rw [hvp] at h0 h1
+      by_cases hjk : j < 2 * k
+      · rw [← hv₁ (logOk_of_append (extra := ex₃) (by rw [hlog₃, hlog₂]) hok) j hjk]
+        simp [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega : j < rest.length)]
+      · rcases (by omega : j = 2 * k ∨ j = 2 * k + 1) with rfl | rfl
+        · have hg : (rest ++ [c.1, c.2]).getD (2 * k) ⟨0⟩ = c.1 := by
+            simp [List.getD_eq_getElem?_getD, hlen]
+          rw [hg, h0]
+          simp [arenaWord, Nat.mul_div_cancel_left k (by decide : 0 < 2)]
+        · have hg : (rest ++ [c.1, c.2]).getD (2 * k + 1) ⟨0⟩ = c.2 := by
+            simp [List.getD_eq_getElem?_getD, hlen]
+          rw [hg, h1]
+          simp [arenaWord, show (2 * k + 1) / 2 = k by omega, show (2 * k + 1) % 2 = 1 by omega]
+
+/-- Words of the lane set aside: nothing is computed and nothing asked. -/
+theorem wp_reserveW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} (k : Nat) :
+    SemWP V g gVal n es (reserveW k) (fun _ n' es' => n' = n ∧ es' = es) :=
+  ⟨fun _ _ _ _ _ => ⟨rfl, rfl⟩⟩
+
+/-! ## 7. The welded region and its book (`pancakeWeldProg`, `pancakeWeldBook`) -/
 
 /-- Build initial Pancake `nv` variable wires (`v0 := arg0`, `v1 := arg1`, `v2..v_{nv-1} := 0`). -/
 def initVarsW (nv : Nat) (a0 a1 z : W .u64) : List (W .u64) :=
@@ -1917,49 +2266,75 @@ theorem initVarsW_allLt (nv : Nat) {a0 a1 z : W .u64} {n : Nat}
     · exact ha1
     · exact hz
 
-/-- **Complete Welded Pancake `SemM` Region (`pancakeWeldProg`):**
-1. Reads `busSalt` (`ptr 0`), `preMemRoot` (`ptr 2`), `postMemRoot` (`ptr 4`), `initClock` (`ptr 6`),
-   and `p.ramEvents` Twist load responses (`ptr 7 .. 7 + E - 1`) from the `sem_vm` arena.
-2. Runs `compileFStmt` on `p : FStmt` from `(arg0, arg1, 0, ..., 0)` and `initClock`, trapping
-   via `requireW stOut.okW` if any loop bound or clock was exhausted.
-3. Folds all emitted `RamEventW`s into `eventsDigest`, binds `(preMemRoot, postMemRoot, progTag,
-   arg0, arg1, outVar0, finalClock, evs)` into `pancakeStmtPayload`, reflects `crepSpecExpr` into
-   its exact `.zolean` `exprHash`, computes the 48-byte `DRGLINK/BUS/v1` `busCommit48`, and pins
-   `(preMemRoot, postMemRoot, schema, busCommit48)` in `settledRoot` via `hashAllocW`. -/
-def pancakeWeldProg (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
+/-- Domain tag `"PNKSTMT1"` of the statement's inputs and outputs. -/
+def domPancakeStmt : BitVec 64 := 0x504E4B53544D5431#64
+
+/-- Digest of the call: the program, its arguments, its first variable and clock at the end, and the
+clock it started with. -/
+def pancakeIoHash (H : Sponge64) (progTag arg0 arg1 outVar0 initClock finalClock : BitVec 64) : Hash256 :=
+  H (domPancakeStmt, progTag, arg0, arg1, outVar0, initClock, finalClock, 0#64)
+
+/-- The statement payload: the page's roots before and after, and the call. -/
+def pancakeStmtPayload (H : Sponge64) (progTag arg0 arg1 outVar0 initClock finalClock : BitVec 64)
+    (preMemRoot postMemRoot : Hash256) : Hash256 :=
+  hashPair H (hashPair H preMemRoot postMemRoot) (pancakeIoHash H progTag arg0 arg1 outVar0 initClock finalClock)
+
+/-- Access slots of a page of `n` cells under `e` events: a power of two that holds `n` writes, the
+events and `n` reads. -/
+def weldSlots (n e : Nat) : Nat := 2 ^ (Nat.log2 (2 * n + e - 1) + 1)
+
+/-- The first word of the port's block. The region's first free word is `7`. -/
+def weldBase (slots : Nat) : Nat := alignUp 7 (4 * slots)
+
+/-- The cell of an access slot. -/
+def weldCell (slots slot : Nat) : Nat := weldBase slots + 4 * slot
+
+/-- The welded region of `p` over a page of `2 ^ P.logK` cells held in the port `P`.
+
+1. Arena cells `0`, `2` and `4` hold three 256-bit salts (the bus commitment's, the roots' before and
+   after), cell `6` the clock, then the page two words to a cell, then the words `p`'s loads take.
+2. `compileFStmt` lowers `p`, which emits its `RamEvent`s.
+3. The page is written to the port, the events run against it, and the page is read back. A load
+   whose word is not the port's traps, as does an address outside the page.
+4. The roots of the two pages, the statement payload, `crepSpecExpr`'s hash and the 48-byte
+   `DRGLINK/BUS/v1` commitment are hashed into `settledRoot`. -/
+def pancakeWeldProg (P : TwistPort) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
     (crepSpecConstId : Nat) : SemM (W .hashPtr) := do
+  let n := 2 ^ P.logK
+  let slots := weldSlots n p.ramEvents
+  let cell := weldCell slots
+  reserveW (weldBase slots + 4 * slots - 7)
   let a0 ← arg0W .u64
   let a1 ← arg1W .u64
   let z ← constW 0#64
   let trueMask ← trueW
-  -- 1. Read private DRGLINK/BUS/v1 salt, pre/post Twist/PrefixUmem roots, initial clock & responses:
+  let offMask ← falseW
   let saltPtr ← constHashPtrW 0#64
   let saltW ← hashReadW saltPtr
   let prePtr ← constHashPtrW 2#64
-  let preMemW ← hashReadW prePtr
+  let preSaltW ← hashReadW prePtr
   let postPtr ← constHashPtrW 4#64
-  let postMemW ← hashReadW postPtr
+  let postSaltW ← hashReadW postPtr
   let clkPtr ← constConsPtrW 6#64
-  let (initClkW, _) ← consReadW clkPtr
-  let respsW ← readRespsFromW 7 p.ramEvents
-  -- 2. Execute verified Pancake FStmt lowering and trap unless `ok = true`:
-  let stInW : TStW := ⟨initVarsW nv a0 a1 z, initClkW, trueMask⟩
-  let (stOutW, evsW) ← compileFStmt respsW p trueMask 0 stInW
-  requireW stOutW.okW
-  let outVar0W := stOutW.varsW.getD 0 z
-  -- 3. Hash emitted RamEvent stream & build canonical transition statement payload:
-  let dEv ← constW domPancakeEv
+  let clkW ← consReadW clkPtr
+  let imageW ← readWordsW 7 (n / 2)
+  let respsW ← readWordsW (7 + n / 2) ((p.ramEvents + 1) / 2)
+  let out ← compileFStmt respsW p trueMask 0 ⟨initVarsW nv a0 a1 z, clkW.1, trueMask⟩
+  storeImageW P cell 0 imageW
+  ramEventsW P cell n out.2
+  let finalW ← loadImageW P cell (n + p.ramEvents) 0 n
+  padSlotsW P cell offMask z (2 * n + p.ramEvents) (slots - (2 * n + p.ramEvents))
+  requireW out.1.okW
+  let preMemW ← pageRootW z preSaltW imageW
+  let postMemW ← pageRootW z postSaltW finalW
+  let dStmt ← constW domPancakeStmt
   let pTagW ← constW progTag
-  let evAcc ← foldEventsHashW (dEv, pTagW, a0, a1) evsW
-  let evCntW ← constW (BitVec.ofNat 64 p.ramEvents)
-  let ioHash ← hash8W evAcc.1 evAcc.2.1 evAcc.2.2.1 evAcc.2.2.2 outVar0W stOutW.clockW z evCntW
+  let ioHash ← hash8W dStmt pTagW a0 a1 (out.1.varsW.getD 0 z) clkW.1 out.1.clockW z
   let memHash ← hash8W preMemW.1 preMemW.2.1 preMemW.2.2.1 preMemW.2.2.2
                        postMemW.1 postMemW.2.1 postMemW.2.2.1 postMemW.2.2.2
   let payloadW ← hash8W memHash.1 memHash.2.1 memHash.2.2.1 memHash.2.2.2
                         ioHash.1 ioHash.2.1 ioHash.2.2.1 ioHash.2.2.2
-  -- 4. Reflect `crepSpecExpr crepSpecConstId preMemRoot postMemRoot payload` into exact `.zolean` `exprHash`:
   let ehW ← reflectCrepSpecHashW (BitVec.ofNat 64 crepSpecConstId) preMemW postMemW payloadW
-  -- 5. Compute salted 48-byte `DRGLINK/BUS/v1` `busCommit48` and pin in `settled_root`:
   let c48W ← busCommit48W schema ehW saltW
   let dBus ← constW domPancakeWeldBus
   let schW ← constW schema
@@ -1969,35 +2344,70 @@ def pancakeWeldProg (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
   hashAllocW settledW.1 settledW.2.1 settledW.2.2.1 settledW.2.2.2
 
 /-- Compiled `SemSrc` region (`regionId = 0`, `cost = 2`, 0 carried inputs) for `p : FStmt`. -/
-def pancakeWeldSrc (name : String) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
+def pancakeWeldSrc (name : String) (P : TwistPort) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
     (crepSpecConstId : Nat) : SemSrc :=
-  SemM.region 0 name 2 (pancakeWeldProg nv p progTag schema crepSpecConstId)
+  SemM.region 0 name 2 (pancakeWeldProg P nv p progTag schema crepSpecConstId)
 
 /-- Complete `SemBook` hosting `pancakeWeldSrc` under `TurboShake12` + `ArenaHashPtr`. -/
-def pancakeWeldBook (name : String) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
+def pancakeWeldBook (name : String) (P : TwistPort) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
     (crepSpecConstId : Nat) : SemBook where
   name     := name
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
-  srcs     := [pancakeWeldSrc name nv p progTag schema crepSpecConstId]
+  srcs     := [pancakeWeldSrc name P nv p progTag schema crepSpecConstId]
 
-/-- Functional specification extracted from a non-trapping `pancakeWeldProg` run under `(heap, H)`. -/
-def PancakeWeldRunSpec (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
+/-! ### What the arena holds, and the run it determines -/
+
+section Run
+
+variable (P : TwistPort) (nv : Nat) (p : FStmt) (H : Sponge64) (progTag : BitVec 64)
+  (heap : BitVec 64 → BitVec 64 × BitVec 64) (a0 a1 : BitVec 64)
+
+/-- The page before the call. -/
+def weldPage : List Word := arenaWords heap 7 (2 ^ P.logK)
+
+/-- The word load `k` takes. -/
+def weldResps (k : Nat) : Word := arenaWord heap (7 + 2 ^ P.logK / 2) k
+
+/-- The state `p` starts from. -/
+def weldIn : TSt := ⟨initVars nv a0 a1, (heap 6#64).1, true⟩
+
+/-- `p`'s run on the words its loads took: its state at the end and its RAM events. -/
+def weldRun : TSt × List RamEvent := texec (weldResps P heap) p true 0 (weldIn nv heap a0 a1)
+
+/-- The page after the call: the events run against the page. -/
+def weldPageAfter : List Word := (checkRam 0#64 (weldPage P heap) (weldRun P nv p heap a0 a1).2).1
+
+def weldPreRoot : Hash256 := pageRoot H (heapHash heap 2#64) (weldPage P heap)
+
+def weldPostRoot : Hash256 := pageRoot H (heapHash heap 4#64) (weldPageAfter P nv p heap a0 a1)
+
+def weldPayload : Hash256 :=
+  pancakeStmtPayload H progTag a0 a1 ((weldRun P nv p heap a0 a1).1.vars.getD 0 0#64) (heap 6#64).1
+    (weldRun P nv p heap a0 a1).1.clock (weldPreRoot P H heap) (weldPostRoot P nv p H heap a0 a1)
+
+end Run
+
+/-- What a run of the region that did not trap says: the program ended inside its clock and loop
+bounds, every load took the page's word, and the record returned commits to the page before, the
+page after and the statement. -/
+def PancakeWeldRunSpec (P : TwistPort) (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
     (crepSpecConstId : Nat) (heap : BitVec 64 → BitVec 64 × BitVec 64) (H : Sponge64)
     (a0 a1 retPtr : BitVec 64) : Prop :=
-  let salt := heapHash heap 0#64
-  let preMemRoot := heapHash heap 2#64
-  let postMemRoot := heapHash heap 4#64
-  let initClock := (heap 6#64).1
-  let resps : Nat → Word := fun k => (heap (BitVec.ofNat 64 (7 + k))).1
-  let sIn : TSt := ⟨initVars nv a0 a1, initClock, true⟩
-  let run := texec resps p true 0 sIn
-  let outVar0 := run.1.vars.getD 0 0#64
-  let payload := pancakeStmtPayload H progTag a0 a1 outVar0 run.1.clock preMemRoot postMemRoot run.2
-  let eh := crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId) preMemRoot postMemRoot payload
-  let c48 := busCommit48 H schema eh salt
-  run.1.ok = true ∧
-  heapHash heap retPtr = pancakeSettledRoot H preMemRoot postMemRoot schema c48
+  (weldRun P nv p heap a0 a1).1.ok = true ∧
+  (checkRam 0#64 (weldPage P heap) (weldRun P nv p heap a0 a1).2).2 = true ∧
+  heapHash heap retPtr = pancakeSettledRoot H (weldPreRoot P H heap) (weldPostRoot P nv p H heap a0 a1) schema
+    (busCommit48 H schema
+      (crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId) (weldPreRoot P H heap)
+        (weldPostRoot P nv p H heap a0 a1) (weldPayload P nv p H progTag heap a0 a1))
+      (heapHash heap 0#64))
+
+theorem map_val_eq {V : Nat → BitVec 64} {ws : List (W .u64)} {xs : List Word} (hl : ws.length = xs.length)
+    (h : ∀ j, j < ws.length → V (ws.getD j ⟨0⟩).id = xs.getD j 0) : (ws.map fun w => V w.id) = xs := by
+  refine List.ext_getElem (by simpa using hl) fun j h₁ h₂ => ?_
+  have hj : j < ws.length := by simpa using h₁
+  have := h j hj
+  simpa [List.getD_eq_getElem?_getD, hj, h₂] using this
 
 private theorem texecE_congr (r₁ r₂ : Nat → Word) (en : Bool) (off : Nat) (s : TSt) (e : FExp)
     (hr : ∀ k, off ≤ k → k < off + e.loads → r₁ k = r₂ k) :
@@ -2058,93 +2468,100 @@ private theorem texec_congr (r₁ r₂ : Nat → Word) :
     simp only [FStmt.ramEvents] at hr
     exact tloop_congr r₁ r₂ c b (fun en' off' s' hr' => texec_congr r₁ r₂ b en' off' s' hr') bound en off s hr
 
-/-- **Master WP Theorem for `pancakeWeldProg` (`pancakeWeldProg_wp`):**
-Every non-trapping execution of `pancakeWeldProg` over any well-formed `FStmt` with `LogOk heap H`
-satisfies `PancakeWeldRunSpec`! -/
-theorem pancakeWeldProg_wp (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
-    (crepSpecConstId : Nat) (hwf : p.WF ⟨nv, 0, 0⟩)
+/-- **The region's run.** If the replies are the arena's and the sponge's (`LogOk`) and the port's
+accesses are one run of a memory (`walk`), from any state of it, the run is `PancakeWeldRunSpec`. -/
+theorem pancakeWeldProg_wp (P : TwistPort) (h1K : 1 ≤ P.logK) (hK : P.logK ≤ 60) (nv : Nat) (p : FStmt)
+    (progTag schema : BitVec 64) (crepSpecConstId : Nat) (hwf : p.WF ⟨nv, 0, 0⟩)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (H : Sponge64)
-    (V : Nat → BitVec 64) (es₁ : ESt) (a0 a1 : BitVec 64)
-    (h0 : V 0 = a0) (h1 : V 1 = a1) :
-    SemWP V ⟨2⟩ true 3 es₁ (pancakeWeldProg nv p progTag schema crepSpecConstId)
-      (fun retW _ esF =>
-        LogOk heap H esF.log →
-        PancakeWeldRunSpec nv p progTag schema crepSpecConstId heap H a0 a1 (V retW.id)) := by
+    (V : Nat → BitVec 64) (es₁ : ESt) (a0 a1 : BitVec 64) (h0 : V 0 = a0) (h1 : V 1 = a1) :
+    SemWP V ⟨2⟩ true 3 es₁ (pancakeWeldProg P nv p progTag schema crepSpecConstId)
+      (fun retW _ esF => LogOk heap H esF.log → (∃ s s', walk P s esF.log = some s') →
+        PancakeWeldRunSpec P nv p progTag schema crepSpecConstId heap H a0 a1 (V retW.id)) := by
+  have heven : 2 * (2 ^ P.logK / 2) = 2 ^ P.logK := by
+    obtain ⟨k, hk⟩ : ∃ k, P.logK = k + 1 := ⟨P.logK - 1, by omega⟩
+    rw [hk, Nat.pow_succ]; omega
+  have hpos : 0 < 2 ^ P.logK := Nat.two_pow_pos _
   unfold pancakeWeldProg
+  dsimp only
+  apply (wp_reserveW _).step; intro _ _ _ _ ⟨hn0, hes0⟩
+  subst hn0; subst hes0
   apply (wp_arg0W .u64 (by decide)).step; intro wa0 _ _ _ ⟨hn1, hes1, _, hwa0, hva0⟩
   subst hn1; subst hes1
   apply (wp_arg1W .u64 (by decide)).step; intro wa1 _ _ _ ⟨hn2, hes2, _, hwa1, hva1⟩
   subst hn2; subst hes2
   apply (wp_constW 0#64).step; intro z _ _ hleZ ⟨_, hzLt, hlZ, hvz⟩
   apply (wp_trueW (V := V) (g := ⟨2⟩) (gVal := true)).step; intro trueMask _ _ hleTM ⟨_, htmLt, hlTM, hvtm⟩
+  apply (wp_falseW (V := V) (g := ⟨2⟩) (gVal := true)).step; intro offMask _ _ hleOM ⟨_, homLt, hlOM, hvom⟩
   apply (wp_constHashPtrW 0#64).step; intro saltPtr _ _ hleSP ⟨_, hspLt, hlSP, hvsp⟩
   apply (wp_hashReadW_ok (heap := heap) (H := H) hspLt).step
   intro saltW _ _ hleS ⟨_, hs0, hs1, hs2, hs3, ⟨exSalt, hlogSalt⟩, hvsalt⟩
   apply (wp_constHashPtrW 2#64).step; intro prePtr _ _ hlePP ⟨_, hppLt, hlPP, hvpp⟩
   apply (wp_hashReadW_ok (heap := heap) (H := H) hppLt).step
-  intro preMemW _ _ hlePre ⟨_, hpre0, hpre1, hpre2, hpre3, ⟨exPre, hlogPre⟩, hvpre⟩
+  intro preSaltW _ _ hlePre ⟨_, hps0, hps1, hps2, hps3, ⟨exPre, hlogPre⟩, hvpre⟩
   apply (wp_constHashPtrW 4#64).step; intro postPtr _ _ hlePoP ⟨_, hpopLt, hlPoP, hvpop⟩
   apply (wp_hashReadW_ok (heap := heap) (H := H) hpopLt).step
-  intro postMemW _ _ hlePost ⟨_, hpost0, hpost1, hpost2, hpost3, ⟨exPost, hlogPost⟩, hvpost⟩
+  intro postSaltW _ _ hlePost ⟨_, hqs0, hqs1, hqs2, hqs3, ⟨exPost, hlogPost⟩, hvpost⟩
   apply (wp_constConsPtrW 6#64).step; intro clkPtr _ _ hleCP ⟨_, hcpLt, hlCP, hvcp⟩
   apply (wp_consReadW_ok (heap := heap) (H := H) hcpLt).step
-  intro ⟨initClkW, _⟩ _ _ hleClk ⟨_, hclkLt, _, ⟨exClk, hlogClk⟩, hvclk⟩
-  dsimp only at hclkLt hvclk
-  apply (wp_readRespsFromW (heap := heap) (H := H) 7 p.ramEvents _ _).step
-  intro respsW nR esR hleR ⟨_, hrespsLen, hrespsLt, ⟨exR, hlogR⟩, hvresps⟩
-  let resps : Nat → Word := fun k => (heap (BitVec.ofNat 64 (7 + k))).1
-  let sIn : TSt := ⟨initVars nv a0 a1, (heap 6#64).1, true⟩
+  intro clkW _ _ hleClk ⟨_, hclkLt, _, ⟨exClk, hlogClk⟩, hvclk⟩
+  apply (wp_readWordsW (heap := heap) (H := H) 7 (2 ^ P.logK / 2) _ _).step
+  intro imageW _ _ hleI ⟨_, hiLen, hiLt, ⟨exI, hlogI⟩, hvI⟩
+  apply (wp_readWordsW (heap := heap) (H := H) (7 + 2 ^ P.logK / 2) ((p.ramEvents + 1) / 2) _ _).step
+  intro respsW nR esR hleR ⟨_, hrLen, hrLt, ⟨exR, hlogR⟩, hvR⟩
+  rw [heven] at hiLen hvI
   let respsActual : Nat → Word := fun k => V (respsW.getD k ⟨0⟩).id
-  let sInActual : TSt := ⟨initVars nv a0 a1, V initClkW.id, true⟩
-  have hstInMatch : (⟨initVarsW nv wa0 wa1 z, initClkW, trueMask⟩ : TStW).Matches V sInActual := by
+  let sInActual : TSt := ⟨initVars nv a0 a1, V clkW.1.id, true⟩
+  have hstInMatch : (⟨initVarsW nv wa0 wa1 z, clkW.1, trueMask⟩ : TStW).Matches V sInActual := by
     refine ⟨?_, rfl, hvtm⟩
     have hm := initVarsW_matches (V := V) nv (a0 := wa0) (a1 := wa1) (z := z) hvz
     rw [hva0, h0, hva1, h1] at hm
     exact hm
-  have hstInLt : (⟨initVarsW nv wa0 wa1 z, initClkW, trueMask⟩ : TStW).AllLt nR :=
+  have hstInLt : (⟨initVarsW nv wa0 wa1 z, clkW.1, trueMask⟩ : TStW).AllLt nR :=
     ⟨initVarsW_allLt nv (by omega) (by omega) (by omega), by dsimp only; omega, by dsimp only; omega⟩
   apply (wp_compileFStmt respsW respsActual (fun _ _ => rfl) nv p trueMask true 0 nR esR
-    ⟨initVarsW nv wa0 wa1 z, initClkW, trueMask⟩ sInActual hwf (by omega) hvtm hstInMatch
-    (initVars_length nv a0 a1) hrespsLt (by omega) hstInLt).step
-  intro ⟨stOutW, evsW⟩ nOut esOut hleOut ⟨_, hstOutLt, hevsOutLt, hlogOut, hstOutMatch, hevsOutMatch⟩
-  dsimp only at hstOutLt hevsOutLt hstOutMatch hevsOutMatch
-  apply (wp_requireW hstOutLt.2.2).step; intro _ nReq esReq hleReq ⟨_, hlogReq, hreqOk⟩
-  apply (wp_constW domPancakeEv).step; intro dEv nDEv _ hleDEv ⟨_, hdEvLt, hlDEv, hvdEv⟩
+    ⟨initVarsW nv wa0 wa1 z, clkW.1, trueMask⟩ sInActual hwf (by omega) hvtm hstInMatch
+    (initVars_length nv a0 a1) hrLt (by omega) hstInLt).step
+  intro out nOut esOut hleOut ⟨_, hstOutLt, hevsOutLt, hlogOut, hstOutMatch, hevsOutMatch⟩
+  apply (wp_storeImageW P (by omega) _ imageW 0 nOut esOut (by omega)
+    (fun w hw => Nat.lt_of_lt_of_le (hiLt w hw) (by omega))).step
+  intro _ nSt esSt hleSt ⟨_, exSt, hlogSt, hSt⟩
+  apply (wp_ramEventsW P hK _ hevsOutMatch (2 ^ P.logK) nSt esSt (fun e he => (hevsOutLt e he).mono hleSt)).step
+  intro _ nEv esEv hleEv ⟨_, exEv, hlogEv, hEv⟩
+  apply (wp_loadImageW P (by omega) _ (2 ^ P.logK) (2 ^ P.logK + p.ramEvents) 0 nEv esEv (by omega)).step
+  intro finalW nLd esLd hleLd ⟨_, hfLen, hfLt, exLd, hlogLd, hLd⟩
+  apply (wp_padSlotsW P _ _ _ nLd esLd (by omega) (by omega) hvom).step
+  intro _ nPad esPad hlePad ⟨_, exPad, hlogPad⟩
+  apply (wp_requireW (by have := hstOutLt.2.2; omega : out.1.okW.id < nPad)).step
+  intro _ nReq esReq hleReq ⟨_, hlogReq, hreqOk⟩
+  apply (wp_pageRootW (heap := heap) (H := H) hvz (salt := preSaltW) (ws := imageW) (by omega : z.id < nReq)
+    ⟨by omega, by omega, by omega, by omega⟩ (fun w hw => Nat.lt_of_lt_of_le (hiLt w hw) (by omega))).step
+  intro preMemW _ _ hlePr ⟨_, ⟨hpre0, hpre1, hpre2, hpre3⟩, ⟨exPr, hlogPr⟩, hvPr⟩
+  apply (wp_pageRootW (heap := heap) (H := H) hvz (salt := postSaltW) (ws := finalW) (by omega)
+    ⟨by omega, by omega, by omega, by omega⟩ (fun w hw => Nat.lt_of_lt_of_le (hfLt w hw) (by omega))).step
+  intro postMemW _ _ hlePo ⟨_, ⟨hpost0, hpost1, hpost2, hpost3⟩, ⟨exPo, hlogPo⟩, hvPo⟩
+  apply (wp_constW domPancakeStmt).step; intro dStmt _ _ hleDS ⟨_, hdsLt, hlDS, hvDS⟩
   apply (wp_constW progTag).step; intro pTagW nPTag _ hlePTag ⟨_, hpTagLt, hlPTag, hvpTag⟩
-  have hevAccLt : hash256AllLt nPTag (dEv, pTagW, wa0, wa1) :=
-    ⟨by dsimp only; omega, hpTagLt, by dsimp only; omega, by dsimp only; omega⟩
-  apply (wp_foldEventsHashW (heap := heap) (H := H) hevsOutMatch
-    (dEv, pTagW, wa0, wa1) _ _ hevAccLt (fun e he => (hevsOutLt e he).mono (by omega))).step
-  intro evAcc _ _ hleEv ⟨_, hevAccOutLt, ⟨exEv, hlogEv⟩, hvevAcc⟩
-  obtain ⟨hev0, hev1, hev2, hev3⟩ := hevAccOutLt
-  apply (wp_constW (BitVec.ofNat 64 p.ramEvents)).step; intro evCntW nEvCnt _ hleEvCnt ⟨_, hevCntLt, hlEvCnt, hvevCnt⟩
-  have houtVar0Lt : (stOutW.varsW.getD 0 z).id < nEvCnt := by
-    cases hv : stOutW.varsW with
+  have houtVar0Lt : (out.1.varsW.getD 0 z).id < nPTag := by
+    cases hv : out.1.varsW with
     | nil => simp; omega
     | cons w0 _ =>
       simp only [List.getD_eq_getElem?_getD, List.getElem?_cons_zero, Option.getD_some]
       have := hstOutLt.1 w0 (by rw [hv]; exact List.mem_cons_self)
       omega
-  have hstOutClkLt : stOutW.clockW.id < nOut := hstOutLt.2.1
-  apply (wp_hash8W_ok (heap := heap) (H := H)
-    (by omega) (by omega) (by omega) (by omega)
-    houtVar0Lt (by omega) (by omega) hevCntLt).step
+  have hstOutClkLt : out.1.clockW.id < nOut := hstOutLt.2.1
+  apply (wp_hash8W_ok (heap := heap) (H := H) (by omega) hpTagLt (by omega) (by omega)
+    houtVar0Lt (by omega) (by omega) (by omega)).step
   intro ioHash _ _ hleIo ⟨_, hio0, hio1, hio2, hio3, ⟨exIo, hlogIo⟩, hvIo⟩
   apply (wp_hash8W_ok (heap := heap) (H := H)
-    (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)).step
+    (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step
   intro memHash _ _ hleMem ⟨_, hm0, hm1, hm2, hm3, ⟨exMem, hlogMem⟩, hvMem⟩
   apply (wp_hash8W_ok (heap := heap) (H := H)
-    (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)).step
+    (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step
   intro payloadW _ _ hlePay ⟨_, hp0, hp1, hp2, hp3, ⟨exPay, hlogPay⟩, hvPay⟩
   apply (wp_reflectCrepSpecHashW (heap := heap) (H := H) (BitVec.ofNat 64 crepSpecConstId)
-    ⟨by omega, by omega, by omega, by omega⟩
-    ⟨by omega, by omega, by omega, by omega⟩
-    ⟨hp0, hp1, hp2, hp3⟩).step
+    ⟨by omega, by omega, by omega, by omega⟩ ⟨by omega, by omega, by omega, by omega⟩ ⟨hp0, hp1, hp2, hp3⟩).step
   intro ehW _ _ hleEh ⟨_, hehLt, ⟨exEh, hlogEh⟩, hvEh⟩
-  apply (wp_busCommit48W (heap := heap) (H := H) schema hehLt
-    ⟨by omega, by omega, by omega, by omega⟩).step
+  apply (wp_busCommit48W (heap := heap) (H := H) schema hehLt ⟨by omega, by omega, by omega, by omega⟩).step
   intro c48W _ _ hleC48 ⟨_, hc48Lt, ⟨exC48, hlogC48⟩, hvC48⟩
   obtain ⟨hc0, hc1, hc2, hc3, hc4, hc5⟩ := hc48Lt
   apply (wp_constW domPancakeWeldBus).step; intro dBus _ _ hleDBus ⟨_, hdBusLt, hlDBus, hvdBus⟩
@@ -2153,12 +2570,11 @@ theorem pancakeWeldProg_wp (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
     (by omega) hschLt (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)).step
   intro busDigest _ _ hleBD ⟨_, hbd0, hbd1, hbd2, hbd3, ⟨exBD, hlogBD⟩, hvBD⟩
   apply (wp_hash8W_ok (heap := heap) (H := H)
-    (by omega) (by omega) (by omega) (by omega)
-    hbd0 hbd1 hbd2 hbd3).step
+    (by omega) (by omega) (by omega) (by omega) hbd0 hbd1 hbd2 hbd3).step
   intro settledW _ _ hleSet ⟨_, hset0, hset1, hset2, hset3, ⟨exSet, hlogSet⟩, hvSet⟩
   refine (wp_hashAllocW_ok (heap := heap) (H := H) hset0 hset1 hset2 hset3).weaken
-    fun retW _ esF _ ⟨_, _, ⟨exAl, hlogAl⟩, hvAl⟩ => fun hokF => ?_
-  -- Propagate `LogOk` backwards across every append-only log extension:
+    fun retW _ esF _ ⟨_, _, ⟨exAl, hlogAl⟩, hvAl⟩ => fun hokF ⟨sA, sZ, hwalk⟩ => ?_
+  -- The log of every step is a prefix of the last one's.
   have hokSet := logOk_of_append hlogAl hokF
   have hokBD := logOk_of_append hlogSet hokSet
   have hokC48 := logOk_of_append (extra := exBD) (by rw [hlogBD, hlSch, hlDBus]) hokBD
@@ -2166,273 +2582,291 @@ theorem pancakeWeldProg_wp (nv : Nat) (p : FStmt) (progTag schema : BitVec 64)
   have hokPay := logOk_of_append hlogEh hokEh
   have hokMem := logOk_of_append hlogPay hokPay
   have hokIo := logOk_of_append hlogMem hokMem
-  have hokEv := logOk_of_append (extra := exIo) (by rw [hlogIo, hlEvCnt]) hokIo
-  have hokR := logOk_of_append (extra := exEv) (by rw [hlogEv, hlPTag, hlDEv, hlogReq, hlogOut]) hokEv
-  have hokClk := logOk_of_append hlogR hokR
+  have hokPo := logOk_of_append (extra := exIo) (by rw [hlogIo, hlPTag, hlDS]) hokIo
+  have hokPr := logOk_of_append hlogPo hokPo
+  have hokR : LogOk heap H esR.log := logOk_of_append (extra := exSt ++ exEv ++ exLd ++ exPad ++ exPr)
+    (by rw [hlogPr, hlogReq, hlogPad, hlogLd, hlogEv, hlogSt, hlogOut]; simp [List.append_assoc]) hokPr
+  have hokI := logOk_of_append hlogR hokR
+  have hokClk := logOk_of_append hlogI hokI
   have hokPost := logOk_of_append (extra := exClk) (by rw [hlogClk, hlCP]) hokClk
   have hokPre := logOk_of_append (extra := exPost) (by rw [hlogPost, hlPoP]) hokPost
   have hokSalt := logOk_of_append (extra := exPre) (by rw [hlogPre, hlPP]) hokPre
-  -- Relate `respsActual` and `sInActual` to `resps` and `sIn` under `hokR`/`hokClk`:
-  have hClkEq : V initClkW.id = (heap 6#64).1 := by
-    rw [(hvclk hokClk).1, hvcp]
-  have hsInEq : sInActual = sIn := by
-    simp [sInActual, sIn, hClkEq]
-  have hRespsAgree : ∀ k, k < p.ramEvents → respsActual k = resps k := fun k hk => hvresps hokR k hk
-  have hRunEq : texec respsActual p true 0 sInActual = texec resps p true 0 sIn := by
-    rw [hsInEq]
-    exact texec_congr respsActual resps p true 0 sIn (fun k _ hk => hRespsAgree k (by omega))
-  -- Extract `ok = true`, `outVar0`, and `finalClock`:
-  have hOkTrue : (texec resps p true 0 sIn).1.ok = true := by
+  -- The run on the arena's words.
+  have hRunEq : texec respsActual p true 0 sInActual = weldRun P nv p heap a0 a1 := by
+    have hs : sInActual = weldIn nv heap a0 a1 := by
+      simp only [sInActual, weldIn, (hvclk hokClk).1, hvcp]
+    rw [hs]
+    exact texec_congr _ _ p true 0 _ (fun k _ hk => hvR hokR k (by omega))
+  rw [hRunEq] at hstOutMatch hevsOutMatch hEv
+  -- The port's part of the log is one run of the page.
+  obtain ⟨tail, hlogF⟩ : ∃ tail, esF.log = esR.log ++ (exSt ++ (exEv ++ (exLd ++ tail))) :=
+    ⟨exPad ++ exPr ++ exPo ++ exIo ++ exMem ++ exPay ++ exEh ++ exC48 ++ exBD ++ exSet ++ exAl, by
+      rw [hlogAl, hlogSet, hlogBD, hlSch, hlDBus, hlogC48, hlogEh, hlogPay, hlogMem, hlogIo, hlPTag, hlDS, hlogPo,
+        hlogPr, hlogReq, hlogPad, hlogLd, hlogEv, hlogSt, hlogOut]
+      simp only [List.append_assoc]⟩
+  rw [hlogF] at hwalk
+  obtain ⟨s₀, _, hw₀⟩ := walk_append P _ _ _ _ hwalk
+  obtain ⟨s₁, hw₁, hw₁'⟩ := walk_append P _ _ _ _ hw₀
+  obtain ⟨s₂, hw₂, hw₂'⟩ := walk_append P _ _ _ _ hw₁'
+  obtain ⟨s₃, hw₃, _⟩ := walk_append P _ _ _ _ hw₂'
+  obtain ⟨ho₁, _, hmem₁⟩ := hSt s₀ s₁ hw₁
+  have hpageLen : (weldPage P heap).length = 2 ^ P.logK := by simp [weldPage, arenaWords]
+  have hHolds : Holds P.logK (weldPage P heap) s₁.mem := by
+    refine ⟨hpageLen, fun x hx => ?_⟩
+    rw [hpageLen] at hx
+    have := hmem₁ x (by omega)
+    rw [Nat.zero_add] at this
+    rw [this, hvI hokI x hx]
+    exact arenaWords_getD heap 7 _ x hx
+  have hne : imageW ≠ [] := fun h => by rw [h] at hiLen; simp at hiLen; omega
+  obtain ⟨_, hrun⟩ := hEv s₁ s₂ hw₂ (ho₁ (Or.inl hne))
+  obtain ⟨hchk, hafterLen, hafter⟩ := hrun _ hHolds
+  have hImg : (imageW.map fun w => V w.id) = weldPage P heap :=
+    map_val_eq (by rw [hiLen, hpageLen]) fun j hj => by
+      rw [hvI hokI j (by omega)]; exact (arenaWords_getD heap 7 _ j (by omega)).symm
+  have hFin : (finalW.map fun w => V w.id) = weldPageAfter P nv p heap a0 a1 := by
+    refine map_val_eq (by rw [hfLen]; exact hafterLen.symm) fun j hj => ?_
+    have := hLd s₂ s₃ hw₃ j (by omega)
+    rw [Nat.zero_add] at this
+    rw [this]
+    exact (hafter j (by rw [hafterLen]; omega)).symm
+  have hOkTrue : (weldRun P nv p heap a0 a1).1.ok = true := by
     have hb := hreqOk rfl
-    rw [hstOutMatch.2.2, hRunEq, maskOf_getLsbD_zero'] at hb
+    rw [hstOutMatch.2.2, maskOf_getLsbD_zero'] at hb
     exact hb
-  have hOutVar0 : V (stOutW.varsW.getD 0 z).id = (texec resps p true 0 sIn).1.vars.getD 0 0#64 := by
+  have hOutVar0 : V (out.1.varsW.getD 0 z).id = (weldRun P nv p heap a0 a1).1.vars.getD 0 0#64 := by
     have hvars := hstOutMatch.1
-    rw [hRunEq] at hvars
-    cases hv : stOutW.varsW with
+    cases hv : out.1.varsW with
     | nil => rw [hv] at hvars; simp [← hvars, hvz]
     | cons w0 ws => rw [hv] at hvars; simp [← hvars]
-  have hOutClk : V stOutW.clockW.id = (texec resps p true 0 sIn).1.clock := by
-    rw [hstOutMatch.2.1, hRunEq]
-  -- Chain every hash equality cleanly to `pancakeSettledRoot`:
+  -- Every hash, up to the record returned.
   have hSaltEq : hash256Val V saltW = heapHash heap 0#64 := by
     unfold hash256Val; rw [hvsalt hokSalt, hvsp]
-  have hPreEq : hash256Val V preMemW = heapHash heap 2#64 := by
-    unfold hash256Val; rw [hvpre hokPre, hvpp]
-  have hPostEq : hash256Val V postMemW = heapHash heap 4#64 := by
-    unfold hash256Val; rw [hvpost hokPost, hvpop]
-  have hEvEq : hash256Val V evAcc = eventsDigest H progTag a0 a1 (texec resps p true 0 sIn).2 := by
-    rw [hvevAcc hokEv, hRunEq]
-    unfold hash256Val eventsDigest
-    rw [hvdEv, hvpTag, hva0, h0, hva1, h1]
-  have hEvLen : (texec resps p true 0 sIn).2.length = p.ramEvents := texec_length resps p true 0 sIn
+  have hPreEq : hash256Val V preMemW = weldPreRoot P H heap := by
+    have hs : hash256Val V preSaltW = heapHash heap 2#64 := by unfold hash256Val; rw [hvpre hokPre, hvpp]
+    rw [hvPr hokPr, hs, hImg]; rfl
+  have hPostEq : hash256Val V postMemW = weldPostRoot P nv p H heap a0 a1 := by
+    have hs : hash256Val V postSaltW = heapHash heap 4#64 := by unfold hash256Val; rw [hvpost hokPost, hvpop]
+    rw [hvPo hokPo, hs, hFin]; rfl
   have hIoEq : hash256Val V ioHash = pancakeIoHash H progTag a0 a1
-      ((texec resps p true 0 sIn).1.vars.getD 0 0#64) (texec resps p true 0 sIn).1.clock
-      (texec resps p true 0 sIn).2 := by
+      ((weldRun P nv p heap a0 a1).1.vars.getD 0 0#64) (heap 6#64).1 (weldRun P nv p heap a0 a1).1.clock := by
     unfold hash256Val pancakeIoHash
-    obtain ⟨e0, e1, e2, e3⟩ := hash256_proj hEvEq
-    dsimp only [hash256Val] at e0 e1 e2 e3
-    rw [hvIo hokIo, hOutVar0, hOutClk, hvz, hvevCnt, ← hEvLen, e0, e1, e2, e3]
-  have hMemEq : hash256Val V memHash = hashPair H (heapHash heap 2#64) (heapHash heap 4#64) := by
-    unfold hash256Val hashPair
-    obtain ⟨p0, p1, p2, p3⟩ := hash256_proj hPreEq
-    obtain ⟨q0, q1, q2, q3⟩ := hash256_proj hPostEq
-    dsimp only [hash256Val] at p0 p1 p2 p3 q0 q1 q2 q3
-    rw [hvMem hokMem, p0, p1, p2, p3, q0, q1, q2, q3]
-  have hPayEq : hash256Val V payloadW = pancakeStmtPayload H progTag a0 a1
-      ((texec resps p true 0 sIn).1.vars.getD 0 0#64) (texec resps p true 0 sIn).1.clock
-      (heapHash heap 2#64) (heapHash heap 4#64) (texec resps p true 0 sIn).2 := by
-    unfold hash256Val pancakeStmtPayload hashPair
-    obtain ⟨m0, m1, m2, m3⟩ := hash256_proj hMemEq
-    obtain ⟨i0, i1, i2, i3⟩ := hash256_proj hIoEq
-    dsimp only [hash256Val] at m0 m1 m2 m3 i0 i1 i2 i3
-    rw [hvPay hokPay, m0, m1, m2, m3, i0, i1, i2, i3]; rfl
-  have hEhEq : hash256Val V ehW = crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId)
-      (heapHash heap 2#64) (heapHash heap 4#64)
-      (pancakeStmtPayload H progTag a0 a1
-        ((texec resps p true 0 sIn).1.vars.getD 0 0#64) (texec resps p true 0 sIn).1.clock
-        (heapHash heap 2#64) (heapHash heap 4#64) (texec resps p true 0 sIn).2) := by
-    rw [hvEh hokEh, hPreEq, hPostEq, hPayEq]
-  have hC48Eq : hash384Val V c48W = busCommit48 H schema (hash256Val V ehW) (heapHash heap 0#64) := by
-    rw [hvC48 hokC48, hSaltEq]
+    rw [hvIo hokIo, hOutVar0, hstOutMatch.2.1, hvz, hvDS, hvpTag, hva0, h0, hva1, h1, (hvclk hokClk).1, hvcp]
+  have hMemEq : hash256Val V memHash = hashPair H (weldPreRoot P H heap) (weldPostRoot P nv p H heap a0 a1) := by
+    rw [← hPreEq, ← hPostEq]; exact hvMem hokMem
+  have hPayEq : hash256Val V payloadW = weldPayload P nv p H progTag heap a0 a1 := by
+    unfold weldPayload pancakeStmtPayload
+    rw [← hMemEq, ← hIoEq]; exact hvPay hokPay
+  have hEhEq := hvEh hokEh
+  rw [hPreEq, hPostEq, hPayEq] at hEhEq
+  have hC48Eq := hvC48 hokC48
+  rw [hEhEq, hSaltEq] at hC48Eq
   have hBDEq : hash256Val V busDigest = H (domPancakeWeldBus, schema,
       (hash384Val V c48W).1, (hash384Val V c48W).2.1, (hash384Val V c48W).2.2.1,
       (hash384Val V c48W).2.2.2.1, (hash384Val V c48W).2.2.2.2.1, (hash384Val V c48W).2.2.2.2.2) := by
     unfold hash256Val hash384Val
     rw [hvBD hokBD, hvdBus, hvSch]
-  have hSetEq : hash256Val V settledW = pancakeSettledRoot H (heapHash heap 2#64) (heapHash heap 4#64)
-      schema (hash384Val V c48W) := by
-    unfold hash256Val pancakeSettledRoot hashPair
-    obtain ⟨m0, m1, m2, m3⟩ := hash256_proj hMemEq
-    obtain ⟨b0, b1, b2, b3⟩ := hash256_proj hBDEq
-    dsimp only [hash256Val] at m0 m1 m2 m3 b0 b1 b2 b3
-    rw [hvSet hokSet, m0, m1, m2, m3, b0, b1, b2, b3]; rfl
-  refine ⟨hOkTrue, ?_⟩
-  rw [hvAl hokF]
-  change hash256Val V settledW = _
-  rw [hSetEq, hC48Eq, hEhEq]
+  refine ⟨hOkTrue, hchk, ?_⟩
+  rw [hvAl hokF, ← hC48Eq]
+  unfold pancakeSettledRoot
+  dsimp only
+  rw [← hMemEq, ← hBDEq]
+  exact hvSet hokSet
 
-/-! ## 6. End-to-End Refinement & Soundness (`pancake_semvm_bus_weld_sound`) -/
+/-! ## 8. Soundness (`pancake_semvm_bus_weld_sound`) -/
 
-/-- Semantic `Crep.evaluate` transition predicate linking `memInit` to `memFinal`. -/
+open PanZk.ZkLean.SemVmBookSound (exprHashBlocks exprHash_inj_on)
+open PanZk.Zkvm.SemVmTwist (Mem WSt walk TwistFact LanesRun zeroMem twist_table_sound twistWF)
+
+/-- `Crep.evaluate` takes `p` from the page `memInit` to the page `memFinal`. -/
 def CrepSpec (p : FStmt) (L : Layout) (amb : CrepState) (sIn sOut : TSt)
     (memInit memFinal : List Word) : Prop :=
   memFinal.length = L.ncells ∧
   Crep.evaluate p.toCrep ((withMem { sIn with ok := true } memInit).toCrep amb L.base) =
     .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base)
 
-/-- **End-to-End Refinement & Soundness of the Pancake ↔ `sem_vm` ↔ `TwistRam` ↔ `PrefixUmem` ↔ `.zolean` Weld
-(`pancake_semvm_bus_weld_sound`):**
+/-- Every lane of a table that runs the port is a run of it from some memory. -/
+theorem lane_of_lanesRun {P : TwistPort} {effs : List Effect} : ∀ {ws : List (Nat → BitVec 64)} {M M' : Mem},
+    LanesRun P effs M ws M' → ∀ w ∈ ws, ∃ s s', walk P s (effs.filterMap (portQR w)) = some s'
+  | w :: _, M, _, ⟨M₁, hw, hrest⟩, v, hv => by
+    rcases List.mem_cons.mp hv with rfl | hv
+    · exact ⟨⟨M, none⟩, ⟨M₁, none⟩, hw⟩
+    · exact lane_of_lanesRun hrest v hv
 
-Suppose:
-1. The compiled `SemBook` (`pancakeWeldSrc`) satisfies its `WordCircuit` on an enabled lane
-   (`w wEn = allOnes`, `status = 0`) with honest `(heap, H)` effect replies (`LogOk`, `SpongeCollisionFree H`);
-2. `TwistRealizes L.base memInit evs tr inc` holds over the emitted `RamEvent` stream `evs`;
-3. `preTree` has an atomic `UmemLeaf.rwTwistPage logWords prePageCommit` at `pActive`, updated to
-   `postPageCommit` yielding `postTree`, with any disjoint sibling subtree `pFrame` (`Frameable`);
-4. Any semantic Hoare/safety theorem `hSafety : ∀ m0 m1, CrepSpec p L amb sIn sOut m0 m1 → SafetyInvariant m1`
-   holds for `p`;
-5. A `.zolean` implication certificate `hImpCert : HasType ⟨env, []⟩ [] pfImp (.forallE P₁ Q)` links
-   across the 48-byte `DRGLINK/BUS/v1` commitment (`busCommit48`) pinned inside `settledRoot`.
+/-- The blocks `pancakeSettledRoot` hashes. -/
+def settledRootBlocks (H : Sponge64) (pre post : Hash256) (schema : BitVec 64) (c : Hash384) : List Block64 :=
+  let bus : Block64 := (domPancakeWeldBus, schema, c.1, c.2.1, c.2.2.1, c.2.2.2.1, c.2.2.2.2.1, c.2.2.2.2.2)
+  [hashPairBlock pre post, bus, hashPairBlock (H (hashPairBlock pre post)) (H bus)]
 
-Then:
-* `Crep.evaluate p.toCrep` transitions `memInit` cleanly to `memFinal` (`CrepSpec`);
-* `SafetyInvariant memFinal` holds on `memFinal`;
-* `settledRoot` cryptographically commits `(preMemRoot, postMemRoot, schema, busCommit48)`;
-* `P₁ = crepSpecExpr crepSpecConstId payload`, `salt₁ = salt`, AND any kernel reflection witness
-  `pfHyp : HasType ⟨env, []⟩ [] pfHyp (crepSpecExpr crepSpecConstId payload)` yields closed kernel
-  inhabitation `HasType ⟨env, []⟩ [] (.app pfImp pfHyp) Q`;
-* Blinding `pFrame` preserves exact `PrefixUmem` roots before AND after the transition. -/
-theorem pancake_semvm_bus_weld_sound
-    (name : String) (L : Layout) (amb : CrepState) (p : FStmt)
-    (progTag schema : BitVec 64) (crepSpecConstId : Nat)
-    (heap : BitVec 64 → BitVec 64 × BitVec 64) (H : Sponge64) (hH : SpongeCollisionFree H)
-    (env : PanZk.ZkLean.Env) (hNoCtor : isCtorConst env crepSpecConstId = false)
-    (hConstIdLt : crepSpecConstId < 2 ^ 64)
-    (hwf : p.WF L) (hmemLt : L.ncells < 2 ^ 61)
-    -- Compiled SemBook satisfaction:
-    (w : Nat → BitVec 64)
-    (hsat : (SemReg.compile (pancakeWeldSrc name L.nvars p progTag schema crepSpecConstId)).circuit.Sat w)
+theorem pancakeSettledRoot_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
+    {pre₁ pre₂ post₁ post₂ : Hash256} {sc₁ sc₂ : BitVec 64} {c₁ c₂ : Hash384}
+    (h₁ : ∀ b ∈ settledRootBlocks H pre₁ post₁ sc₁ c₁, Q b) (h₂ : ∀ b ∈ settledRootBlocks H pre₂ post₂ sc₂ c₂, Q b)
+    (h : pancakeSettledRoot H pre₁ post₁ sc₁ c₁ = pancakeSettledRoot H pre₂ post₂ sc₂ c₂) :
+    pre₁ = pre₂ ∧ post₁ = post₂ ∧ sc₁ = sc₂ ∧ c₁ = c₂ := by
+  have t : ∀ {α : Type} {a b c : α}, c ∈ [a, b, c] := fun {_ _ _ _} =>
+    List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  have m : ∀ {α : Type} {a b c : α}, b ∈ [a, b, c] := fun {_ _ _ _} => List.mem_cons_of_mem _ List.mem_cons_self
+  obtain ⟨hm, hb⟩ := hH.hashPair_inj (h₁ _ t) (h₂ _ t) h
+  obtain ⟨hpre, hpost⟩ := hH.hashPair_inj (h₁ _ List.mem_cons_self) (h₂ _ List.mem_cons_self) hm
+  obtain ⟨_, hsc, h0, h1, h2, h3, h4, h5⟩ := block64_eq (hH _ _ (h₁ _ m) (h₂ _ m) hb)
+  exact ⟨hpre, hpost, hsc, Prod.ext h0 (Prod.ext h1 (Prod.ext h2 (Prod.ext h3 (Prod.ext h4 h5))))⟩
+
+theorem busCommit48_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
+    {sc₁ sc₂ : BitVec 64} {w₁ s₁ w₂ s₂ : Hash256}
+    (h₁ : ∀ b ∈ drglinkBusCommit48Blocks H sc₁ w₁ s₁, Q b) (h₂ : ∀ b ∈ drglinkBusCommit48Blocks H sc₂ w₂ s₂, Q b)
+    (h : busCommit48 H sc₁ w₁ s₁ = busCommit48 H sc₂ w₂ s₂) : sc₁ = sc₂ ∧ w₁ = w₂ ∧ s₁ = s₂ := by
+  obtain ⟨h0, h1, h2, h3, h4, h5⟩ := hash384_eq h
+  refine drglinkBusCommit48_inj_on hH h₁ h₂ ?_
+  unfold drglinkBusCommit48
+  rw [Digest48.mk.injEq]
+  exact ⟨hash256_ext' h0 h1 h2 h3, h4, h5⟩
+
+section Sound
+
+variable (name : String) (P : TwistPort) (L : Layout) (p : FStmt) (progTag schema : BitVec 64) (crepSpecConstId : Nat)
+  (heap : BitVec 64 → BitVec 64 × BitVec 64) (H : Sponge64) (env : PanZk.ZkLean.Env)
+
+/-- The proposition a lane of the welded region exports: `CrepSpec` of its two roots and payload. -/
+def weldExpr (a0 a1 : BitVec 64) : PanZk.ZkLean.Expr :=
+  crepSpecExpr crepSpecConstId (weldPreRoot P H heap) (weldPostRoot P L.nvars p H heap a0 a1)
+    (weldPayload P L.nvars p H progTag heap a0 a1)
+
+/-- The blocks hashed for the public values `(pre, post, c)` with the linked proposition `P₁`, and for
+the lane's own. -/
+def weldBlocks (a0 a1 : BitVec 64) (pre post : Hash256) (P₁ : PanZk.ZkLean.Expr) (salt₁ : Hash256) : List Block64 :=
+  let E := weldExpr P L p progTag crepSpecConstId heap H a0 a1
+  settledRootBlocks H pre post schema (busCommit48 H schema (exprHash H env P₁) salt₁) ++
+  settledRootBlocks H (weldPreRoot P H heap) (weldPostRoot P L.nvars p H heap a0 a1) schema
+    (busCommit48 H schema (exprHash H env E) (heapHash heap 0#64)) ++
+  drglinkBusCommit48Blocks H schema (exprHash H env P₁) salt₁ ++
+  drglinkBusCommit48Blocks H schema (exprHash H env E) (heapHash heap 0#64) ++
+  exprHashBlocks H env P₁ ++ exprHashBlocks H env E
+
+/-- **Soundness of the welded region.** A receiver holds the public values: the page roots `pre` and
+`post`, and a `.zolean` proof of `P₁ → G` whose import port is a 48-byte commitment. It has checked that
+the returned record is `pancakeSettledRoot` of them (`hRoot`). The hiding proof gives a table `ws` of
+the region that satisfies its circuit, with the Twist argument of its port (`TwistFact`), an
+enabled lane `w` that did not trap, and replies that are the arena's and the sponge's (`LogOk`).
+Nothing is assumed about the words the loads took.
+
+Then `p` ran under `Crep.evaluate` from the page `memInit` to the page `memFinal`, so every property
+`hSafety` proves of such runs holds of `memFinal`; the lane's record commits to the salted roots of
+these two pages; and, unless two of the blocks listed in `weldBlocks` collide, `pre` and `post` are
+those roots, `P₁` is the lane's own `CrepSpec` proposition, and a proof of it gives one of `G`. In a
+`PrefixUmem` that holds the page at `pActive`, the update from `pre` to `post` leaves every disjoint
+subtree as it was. -/
+theorem pancake_semvm_bus_weld_sound (amb : CrepState)
+    (h1K : 1 ≤ P.logK) (hK : P.logK ≤ 60) (hbase : L.base = 0#64) (hcells : L.ncells = 2 ^ P.logK)
+    (hNoCtor : isCtorConst env crepSpecConstId = false) (hConstIdLt : crepSpecConstId < 2 ^ 64) (hwf : p.WF L)
+    -- The committed table of the region, and the lane:
+    (ws : List (Nat → BitVec 64)) (w : Nat → BitVec 64) (hw : w ∈ ws)
+    (hsat : ∀ v ∈ ws, (compile (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId)).circuit.Sat v)
+    (hTwistWf : twistWF (compile (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId)).effects = true)
+    (hTwist : TwistFact P (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId) ws)
     (hen : w wEn = BitVec.allOnes 64)
-    (hok : w (SemReg.compile (pancakeWeldSrc name L.nvars p progTag schema crepSpecConstId)).statusWord = 0#64)
+    (hok : w (compile (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId)).statusWord = 0#64)
     (hLogOk : LogOk heap H
-      ((SemReg.compile (pancakeWeldSrc name L.nvars p progTag schema crepSpecConstId)).effects.filterMap (portQR w)))
-    -- Twist RAM consistency over the emitted event stream:
-    (memInit : List Word) (hmemLen : memInit.length = L.ncells)
-    (tr : Nat → Twist.Cycle Word) (inc : Nat → Word)
-    (hTwist : TwistRealizes L.base memInit
-      (texec (fun k => (heap (BitVec.ofNat 64 (7 + k))).1) p true 0
-        ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩).2 tr inc)
-    -- PrefixUmem atomic rwTwistPage framing:
-    (H_umem : UmemHash) (preTree postTree : UmemTree) (pActive pFrame : BitPrefix)
-    (logWords : Nat) (prePageCommit postPageCommit : Dsig.Digest50)
-    (hFrame : Frameable preTree pActive pFrame)
-    (hPreLeaf : preTree.getAt pActive = some (.leaf (.rwTwistPage logWords prePageCommit)))
-    (hUmemStep : preTree.setAt pActive (.leaf (.rwTwistPage logWords postPageCommit)) = some postTree)
-    -- Semantic Hoare / safety invariant theorem:
+      ((compile (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId)).effects.filterMap (portQR w)))
+    -- The receiver's public values and the linked `.zolean` proof:
+    (pre post : Hash256) (P₁ G pfImp : PanZk.ZkLean.Expr) (salt₁ : Hash256)
+    (hRoot : heapHash heap (w (compile (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId)).ret0Word) =
+      pancakeSettledRoot H pre post schema (busCommit48 H schema (exprHash H env P₁) salt₁))
+    (hbP₁ : exprBounded64 P₁) (hClosedG : G.bvarRange = 0)
+    (hImpCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfImp (.forallE P₁ G))
+    -- What is proved of `p`:
     (SafetyInvariant : List Word → Prop)
-    (hSafety : ∀ m0 m1,
-      CrepSpec p L amb
-        ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩
-        (texec (fun k => (heap (BitVec.ofNat 64 (7 + k))).1) p true 0
-          ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩).1
-        m0 m1 →
-      SafetyInvariant m1)
-    -- Linked `.zolean` Hoare certificate across 48-byte `DRGLINK/BUS/v1`:
-    (P₁ Q pfImp : PanZk.ZkLean.Expr) (salt₁ : Hash256)
-    (hbP₁ : exprBounded64 P₁) (hClosedQ : Q.bvarRange = 0)
-    (hImpCert : PanZk.ZkLean.HasType ⟨env, []⟩ [] pfImp (.forallE P₁ Q))
-    (hBusLink :
-      let resps : Nat → Word := fun k => (heap (BitVec.ofNat 64 (7 + k))).1
-      let sIn : TSt := ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩
-      let run := texec resps p true 0 sIn
-      let payload := pancakeStmtPayload H progTag (w wArg0) (w wArg1)
-        (run.1.vars.getD 0 0#64) run.1.clock (heapHash heap 2#64) (heapHash heap 4#64) run.2
-      busCommit48 H schema (exprHash H env P₁) salt₁ =
-        busCommit48 H schema
-          (crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId) (heapHash heap 2#64) (heapHash heap 4#64) payload)
-          (heapHash heap 0#64)) :
-    let resps : Nat → Word := fun k => (heap (BitVec.ofNat 64 (7 + k))).1
-    let sIn : TSt := ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩
-    let run := texec resps p true 0 sIn
-    let payload := pancakeStmtPayload H progTag (w wArg0) (w wArg1)
-      (run.1.vars.getD 0 0#64) run.1.clock (heapHash heap 2#64) (heapHash heap 4#64) run.2
-    let c48 := busCommit48 H schema
-      (exprHash H env (crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload))
-      (heapHash heap 0#64)
-    (∃ memFinal : List Word,
-      CrepSpec p L amb sIn run.1 memInit memFinal ∧
-      MemMatches memFinal (Twist.memAt (fun k => memInit.getD k 0) tr p.ramEvents) ∧
-      SafetyInvariant memFinal) ∧
-    heapHash heap (w (SemReg.compile (pancakeWeldSrc name L.nvars p progTag schema crepSpecConstId)).ret0Word) =
-      pancakeSettledRoot H (heapHash heap 2#64) (heapHash heap 4#64) schema c48 ∧
-    (P₁ = crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload ∧
-      salt₁ = heapHash heap 0#64) ∧
-    (∀ pfHyp,
-      PanZk.ZkLean.HasType ⟨env, []⟩ [] pfHyp
-        (crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload) →
-      PanZk.ZkLean.HasType ⟨env, []⟩ [] (.app pfImp pfHyp) Q) ∧
+    (hSafety : ∀ m0 m1, CrepSpec p L amb (weldIn L.nvars heap (w wArg0) (w wArg1))
+      (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 m0 m1 → SafetyInvariant m1)
+    -- The page inside a `PrefixUmem`:
+    (H_umem : UmemHash) (pageCommit : Hash256 → Dsig.Digest50) (preTree postTree : UmemTree)
+    (pActive pFrame : BitPrefix) (hFrame : Frameable preTree pActive pFrame)
+    (hPreLeaf : preTree.getAt pActive = some (.leaf (.rwTwistPage P.logK (pageCommit pre))))
+    (hUmemStep : preTree.setAt pActive (.leaf (.rwTwistPage P.logK (pageCommit post))) = some postTree) :
+    (∃ memInit memFinal : List Word, memInit.length = L.ncells ∧
+      CrepSpec p L amb (weldIn L.nvars heap (w wArg0) (w wArg1))
+        (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 memInit memFinal ∧
+      SafetyInvariant memFinal ∧
+      (CollisionAmong H (· ∈ weldBlocks P L p progTag schema crepSpecConstId heap H env (w wArg0) (w wArg1)
+          pre post P₁ salt₁) ∨
+        (pre = pageRoot H (heapHash heap 2#64) memInit ∧ post = pageRoot H (heapHash heap 4#64) memFinal ∧
+          P₁ = weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1) ∧ salt₁ = heapHash heap 0#64 ∧
+          ∀ pfHyp, PanZk.ZkLean.HasType ⟨env, []⟩ [] pfHyp
+              (weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1)) →
+            PanZk.ZkLean.HasType ⟨env, []⟩ [] (.app pfImp pfHyp) G))) ∧
     (∃ tBlind tBlind' : UmemTree,
-      preTree.blindAt H_umem pFrame = some tBlind ∧
-      tBlind.root H_umem = preTree.root H_umem ∧
-      tBlind.getAt pActive = some (.leaf (.rwTwistPage logWords prePageCommit)) ∧
-      tBlind.setAt pActive (.leaf (.rwTwistPage logWords postPageCommit)) = some tBlind' ∧
-      postTree.blindAt H_umem pFrame = some tBlind' ∧
-      tBlind'.root H_umem = postTree.root H_umem) := by
+      preTree.blindAt H_umem pFrame = some tBlind ∧ tBlind.root H_umem = preTree.root H_umem ∧
+      tBlind.getAt pActive = some (.leaf (.rwTwistPage P.logK (pageCommit pre))) ∧
+      tBlind.setAt pActive (.leaf (.rwTwistPage P.logK (pageCommit post))) = some tBlind' ∧
+      postTree.blindAt H_umem pFrame = some tBlind' ∧ tBlind'.root H_umem = postTree.root H_umem) := by
   have hwf0 := (wf_ignore_mem L p).mp hwf
-  have hSpec := (SemM.compiled_region_wp 0 name 2 (by decide) (by decide)
-    (pancakeWeldProg L.nvars p progTag schema crepSpecConstId) w hsat hen hok
-    (fun ret log =>
-      LogOk heap H log →
-      PancakeWeldRunSpec L.nvars p progTag schema crepSpecConstId heap H (w wArg0) (w wArg1) ret)
-    (fun V es₁ h0 h1 _ =>
-      pancakeWeldProg_wp L.nvars p progTag schema crepSpecConstId hwf0 heap H V es₁ (w wArg0) (w wArg1) h0 h1)).2 hLogOk
-  obtain ⟨hokRun, hSettled⟩ := hSpec
-  -- 1. TwistRam -> mexec -> Crep.evaluate + SafetyInvariant:
-  have ⟨hcheckOk, hmemMatches⟩ := checkRam_of_twistRealizes (by omega) hTwist
-  let resps : Nat → Word := fun k => (heap (BitVec.ofNat 64 (7 + k))).1
-  let sIn : TSt := ⟨initVars L.nvars (w wArg0) (w wArg1), (heap 6#64).1, true⟩
-  let run := texec resps p true 0 sIn
-  let memFinal := (checkRam L.base memInit run.2).1
-  have hmexec := texec_sound_mexec L resps p true 0 sIn memInit hcheckOk
-  have hCrep := mexec_sound L amb p (withMem sIn memInit) hwf
-    ⟨initVars_length L.nvars (w wArg0) (w wArg1), hmemLen⟩ (by rw [hmexec]; exact hokRun)
-  rw [hmexec] at hCrep
-  have hmemFinalLen : memFinal.length = L.ncells := by
-    rw [checkRam_length]; exact hmemLen
-  have hCrepSpec : CrepSpec p L amb sIn run.1 memInit memFinal := by
-    refine ⟨hmemFinalLen, ?_⟩
-    have hsInEq : ({ sIn with ok := true } : TSt) = sIn := rfl
-    have hrunEq : ({ run.1 with ok := true } : TSt) = run.1 := by
-      cases hr : run.1 with | mk vs clk ok =>
-        have hok' : ok = true := by
-          have h1 : run.1.ok = true := hokRun
-          rw [hr] at h1
-          exact h1
-        subst hok'; rfl
-    rw [hsInEq, hrunEq]
+  have hcost : (pancakeWeldSrc name P L.nvars p progTag schema crepSpecConstId).cost = 2 :=
+    congrArg SemSrc.cost (semRegion_no_slots 0 name 2 _).1
+  -- The port's accesses in this lane are a run of a memory.
+  obtain ⟨M', hlanes, _⟩ := twist_table_sound P (by omega) _ (by rw [hcost]; decide) (by rw [hcost]; decide) ws hsat hTwistWf hTwist
+  have hwalk := lane_of_lanesRun hlanes w hw
+  obtain ⟨hokRun, hchk, hSettled⟩ := (SemM.compiled_region_wp 0 name 2 (by decide) (by decide)
+    (pancakeWeldProg P L.nvars p progTag schema crepSpecConstId) w (hsat w hw) hen hok
+    (fun ret log => LogOk heap H log → (∃ s s', walk P s log = some s') →
+      PancakeWeldRunSpec P L.nvars p progTag schema crepSpecConstId heap H (w wArg0) (w wArg1) ret)
+    (fun V es₁ h0 h1 _ => pancakeWeldProg_wp P h1K hK L.nvars p progTag schema crepSpecConstId hwf0 heap H V es₁
+      (w wArg0) (w wArg1) h0 h1)).2 hLogOk hwalk
+  have hpageLen : (weldPage P heap).length = L.ncells := by rw [hcells]; simp [weldPage, arenaWords]
+  -- `p` ran on the page.
+  have hmexec := texec_sound_mexec L (weldResps P heap) p true 0 (weldIn L.nvars heap (w wArg0) (w wArg1))
+    (weldPage P heap) (by rw [hbase]; exact hchk)
+  have hCrep := mexec_sound L amb p (withMem (weldIn L.nvars heap (w wArg0) (w wArg1)) (weldPage P heap)) hwf
+    ⟨initVars_length L.nvars (w wArg0) (w wArg1), hpageLen⟩ (by rw [hmexec]; exact hokRun)
+  rw [hmexec, hbase] at hCrep
+  have hCrepSpec : CrepSpec p L amb (weldIn L.nvars heap (w wArg0) (w wArg1))
+      (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 (weldPage P heap)
+      (weldPageAfter P L.nvars p heap (w wArg0) (w wArg1)) := by
+    refine ⟨by unfold weldPageAfter; rw [checkRam_length]; exact hpageLen, ?_⟩
+    have hrunEq : ({ (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 with ok := true } : TSt) =
+        (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 := by
+      cases hr : (weldRun P L.nvars p heap (w wArg0) (w wArg1)).1 with
+      | mk vs clk ok => rw [hr] at hokRun; subst hokRun; rfl
+    rw [hrunEq, hbase]
     exact hCrep
-  have hSafe : SafetyInvariant memFinal := hSafety memInit memFinal hCrepSpec
-  -- 2. Direct exprHash equality & DRGLINK/BUS/v1 busCommit48 linking:
-  let payload := pancakeStmtPayload H progTag (w wArg0) (w wArg1)
-    (run.1.vars.getD 0 0#64) run.1.clock (heapHash heap 2#64) (heapHash heap 4#64) run.2
-  have hEhEq : crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId)
-      (heapHash heap 2#64) (heapHash heap 4#64) payload =
-      exprHash H env (crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload) :=
-    crepSpecExprHashDirect_eq_exprHash H env crepSpecConstId hNoCtor (heapHash heap 2#64) (heapHash heap 4#64) payload
-  have hSettled' : heapHash heap (w (SemReg.compile (pancakeWeldSrc name L.nvars p progTag schema crepSpecConstId)).ret0Word) =
-      pancakeSettledRoot H (heapHash heap 2#64) (heapHash heap 4#64) schema
-        (busCommit48 H schema
-          (exprHash H env (crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload))
-          (heapHash heap 0#64)) := by
-    rw [← hEhEq]
-    exact hSettled
-  have hBusLink' : busCommit48 H schema (exprHash H env P₁) salt₁ =
-      busCommit48 H schema
-        (exprHash H env (crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload))
-        (heapHash heap 0#64) := by
-    rw [← hEhEq]; exact hBusLink
-  obtain ⟨_, hExprHashEq, hSaltEq⟩ := busCommit48_inj hH hBusLink'
-  have hP₁Eq : P₁ = crepSpecExpr crepSpecConstId (heapHash heap 2#64) (heapHash heap 4#64) payload :=
-    exprHash_inj hH env hbP₁
-      (crepSpecExpr_bounded64 crepSpecConstId hConstIdLt (heapHash heap 2#64) (heapHash heap 4#64) payload)
-      hExprHashEq
-  -- 3. PrefixUmem blind-frame invariance:
-  obtain ⟨tBlind, tBlind', hb1, hb2, hb3, hb4, hb5, hb6⟩ :=
-    blindFrame_root_invariant H_umem preTree postTree (.leaf (.rwTwistPage logWords postPageCommit))
-      pActive pFrame hFrame hUmemStep
-  refine ⟨⟨memFinal, hCrepSpec, by simpa [texec_length] using hmemMatches, hSafe⟩,
-    hSettled', ⟨hP₁Eq, hSaltEq⟩, ?_,
-    ⟨tBlind, tBlind', hb1, hb2, hb3.trans hPreLeaf, hb4, hb5, hb6⟩⟩
-  intro pfHyp hHyp
-  rw [hP₁Eq] at hImpCert
-  have happ := PanZk.ZkLean.HasType.app hImpCert hHyp
-  have hinst : PanZk.ZkLean.Expr.inst1 Q pfHyp = Q :=
-    PanZk.ZkLean.Expr.instAt_of_range_le Q 0 pfHyp (by omega)
-  rw [hinst] at happ
-  exact happ
+  refine ⟨⟨_, _, hpageLen, hCrepSpec, hSafety _ _ hCrepSpec, ?_⟩, ?_⟩
+  · rcases collisionAmong_or_injOn H (· ∈ weldBlocks P L p progTag schema crepSpecConstId heap H env (w wArg0)
+      (w wArg1) pre post P₁ salt₁) with hcol | hinj
+    · exact Or.inl hcol
+    refine Or.inr ?_
+    have hQ : ∀ b, (((((b ∈ settledRootBlocks H pre post schema (busCommit48 H schema (exprHash H env P₁) salt₁) ∨
+        b ∈ settledRootBlocks H (weldPreRoot P H heap) (weldPostRoot P L.nvars p H heap (w wArg0) (w wArg1)) schema
+          (busCommit48 H schema (exprHash H env (weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1)))
+            (heapHash heap 0#64))) ∨
+        b ∈ drglinkBusCommit48Blocks H schema (exprHash H env P₁) salt₁) ∨
+        b ∈ drglinkBusCommit48Blocks H schema
+          (exprHash H env (weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1))) (heapHash heap 0#64)) ∨
+        b ∈ exprHashBlocks H env P₁) ∨
+        b ∈ exprHashBlocks H env (weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1))) → b ∈ weldBlocks P L p progTag schema crepSpecConstId heap H env (w wArg0) (w wArg1) pre post P₁ salt₁ :=
+      fun b h => by unfold weldBlocks; simpa only [List.mem_append] using h
+    have hE : crepSpecExprHashDirect H (BitVec.ofNat 64 crepSpecConstId) (weldPreRoot P H heap)
+        (weldPostRoot P L.nvars p H heap (w wArg0) (w wArg1)) (weldPayload P L.nvars p H progTag heap (w wArg0) (w wArg1)) =
+        exprHash H env (weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1)) :=
+      crepSpecExprHashDirect_eq_exprHash H env crepSpecConstId hNoCtor _ _ _
+    rw [hE] at hSettled
+    obtain ⟨hpre, hpost, _, hc⟩ := pancakeSettledRoot_inj_on hinj
+      (fun b hb => hQ b (.inl (.inl (.inl (.inl (.inl hb)))))) (fun b hb => hQ b (.inl (.inl (.inl (.inl (.inr hb))))))
+      (hRoot.symm.trans hSettled)
+    obtain ⟨_, heq, hsalt⟩ := busCommit48_inj_on hinj (fun b hb => hQ b (.inl (.inl (.inl (.inr hb)))))
+      (fun b hb => hQ b (.inl (.inl (.inr hb)))) hc
+    have hP₁ : P₁ = weldExpr P L p progTag crepSpecConstId heap H (w wArg0) (w wArg1) :=
+      exprHash_inj_on hinj env (fun b hb => hQ b (.inl (.inr hb))) (fun b hb => hQ b (.inr hb)) hbP₁
+        (crepSpecExpr_bounded64 crepSpecConstId hConstIdLt _ _ _) heq
+    refine ⟨hpre, hpost, hP₁, hsalt, fun pfHyp hHyp => ?_⟩
+    have happ := PanZk.ZkLean.HasType.app hImpCert (hP₁ ▸ hHyp)
+    have hinst : PanZk.ZkLean.Expr.inst1 G pfHyp = G := PanZk.ZkLean.Expr.instAt_of_range_le G 0 pfHyp (by omega)
+    rwa [hinst] at happ
+  · obtain ⟨tBlind, tBlind', hb1, hb2, hb3, hb4, hb5, hb6⟩ :=
+      blindFrame_root_invariant H_umem preTree postTree (.leaf (.rwTwistPage P.logK (pageCommit post)))
+        pActive pFrame hFrame hUmemStep
+    exact ⟨tBlind, tBlind', hb1, hb2, hb3.trans hPreLeaf, hb4, hb5, hb6⟩
 
-/-! ## 7. Verified Stateful Systems Kernel: Bounded Capability Ring-Buffer Mutator (`capRingPushProg`) -/
+end Sound
+
+/-! ## 9. A bounded capability ring (`capRingPushProg`) -/
 
 /-- Canonical 16-cell RAM layout (`8` local registers, `16` 64-bit cells at `base = 0`):
 * Cell `0` (`addr 0`): `head` (`0 ≤ head < 8`)
@@ -2546,14 +2980,6 @@ def capRingPushStep (newCap reqMask : Word) (mem : List Word) : List Word × Wor
   else
     (mem, 0#64)
 
-private theorem set_getD_eq {xs : List Word} {i : Nat} {v : Word} (hi : i < xs.length) :
-    (xs.set i v).getD i 0 = v := by
-  simp [List.getD_eq_getElem?_getD, hi]
-
-private theorem set_getD_ne {xs : List Word} {i j : Nat} {v : Word} (hne : j ≠ i) :
-    (xs.set i v).getD j 0 = xs.getD j 0 := by
-  simp [List.getD_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hne)]
-
 /-- **Hoare Safety Preservation Theorem (`capRingPushStep_preserves_safety`):**
 For EVERY safe 16-cell memory state `mem`, `capRingPushStep` preserves `CapRingSafe` (never
 overflows `count ≤ 8`, preserves `head < 8`, preserves exact XOR checksum integrity) AND advances
@@ -2586,17 +3012,17 @@ theorem capRingPushStep_preserves_safety (newCap reqMask : Word) (mem : List Wor
     have hm4Len : m4.length = 16 := by simp [m4, hm3Len]
     have hhead4 : m4.getD 0 0 = mem.getD 0 0 := by
       simp only [m4, m3, m2, m1]
-      rw [set_getD_ne (by decide), set_getD_ne (by decide), set_getD_ne (by decide), set_getD_ne (by omega)]
+      rw [getD_set_other (by decide), getD_set_other (by decide), getD_set_other (by decide), getD_set_other (by omega)]
     have hcnt4 : m4.getD 1 0 = mem.getD 1 0 + 1#64 := by
       simp only [m4, m3, m2]
-      rw [set_getD_ne (by decide), set_getD_ne (by decide), set_getD_eq (by omega)]
+      rw [getD_set_other (by decide), getD_set_other (by decide), getD_set_self (by omega)]
     have hepoch4 : m4.getD 2 0 = mem.getD 2 0 + 1#64 := by
       simp only [m4, m3]
-      rw [set_getD_ne (by decide), set_getD_eq (by omega)]
+      rw [getD_set_other (by decide), getD_set_self (by omega)]
     have hchk4 : m4.getD 3 0 = capRingChecksum m4 := by
-      have h3 : m4.getD 3 0 = capRingChecksum m3 := set_getD_eq (by omega)
+      have h3 : m4.getD 3 0 = capRingChecksum m3 := getD_set_self (by omega)
       have hslot : ∀ j, 4 ≤ j → m4.getD j 0 = m3.getD j 0 := fun j hj =>
-        set_getD_ne (by omega)
+        getD_set_other (by omega)
       rw [h3]
       unfold capRingChecksum
       rw [hslot 4 (by decide), hslot 5 (by decide), hslot 6 (by decide), hslot 7 (by decide),
@@ -2614,15 +3040,22 @@ theorem capRingPushStep_preserves_safety (newCap reqMask : Word) (mem : List Wor
       Or.inl ⟨hretNz, hcnt4, hepoch4⟩⟩
   · exact ⟨⟨hlen, hhead, hcnt, hchk⟩, Or.inr ⟨rfl, rfl⟩⟩
 
+/-- The ring's page: one port of sixteen words. -/
+def capRingPort : TwistPort := ⟨0, [5]⟩
+
 /-- Canonical `SemSrc` region for `capRingPushProg` (`regionId = 0`, `cost = 2`). -/
 def pancakeCapRingSrc : SemSrc :=
-  pancakeWeldSrc "pancake_cap_ring" capRingLayout.nvars capRingPushProg
+  pancakeWeldSrc "pancake_cap_ring" capRingPort capRingLayout.nvars capRingPushProg
     progTagCapRingV1 schemaZoleanPropV1 crepSpecConstIdCapRing
 
 /-- Complete `SemBook` hosting `pancakeCapRingSrc` (`TurboShake12` + `ArenaHashPtr`). -/
 def pancakeCapRingBook : SemBook :=
-  pancakeWeldBook "pancake_cap_ring" capRingLayout.nvars capRingPushProg
+  pancakeWeldBook "pancake_cap_ring" capRingPort capRingLayout.nvars capRingPushProg
     progTagCapRingV1 schemaZoleanPropV1 crepSpecConstIdCapRing
+
+/-- The region's memory accesses are bracketed. -/
+theorem pancakeCapRing_twistWf : twistWF (compile pancakeCapRingSrc).effects = true :=
+  PanZk.Zkvm.SemVmTwist.twistWF_of_ops _ (by kernel_decide)
 
 /-- Canonical Lean-emitted `SVB6` bytes of `pancakeCapRingBook`. -/
 def pancakeCapRingSemBook : ByteArray :=
@@ -2635,7 +3068,7 @@ def emitPancakeCapRingSemBook (outPath : String) : IO Unit := do
   for r in pancakeCapRingBook.regions do
     IO.println s!"pancake_cap_ring region {r.src.name}: words={r.circuit.numWords} andRows={r.circuit.andRows.length} effects={r.effects.length} bytes={bytes.size}"
 
-/-! ## 8. Negative Teeth (Forged RAM Load, Mismatched Bus Port, Clock Exhaustion, Refused Mutation) -/
+/-! ## 10. Runs the weld refuses, and one it accepts -/
 
 /-- Sample valid initial 16-cell capability ring memory (`head = 1`, `count = 2`, `epoch = 5`,
 `slots[0] = 0x11`, `slots[1] = 0x22`, `checksum = 0x33`, `permMask = 0xFF`). -/
@@ -2644,97 +3077,71 @@ def sampleCapRingMem : List Word :=
    0x11#64, 0x22#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64,
    0xFF#64, 0#64, 0#64, 0#64]
 
-/-- **Negative Tooth 1 (`tooth_pancake_weld_forged_ram_load_rejected`):**
-Forging `permMask` (supplying `0xFF` when cell `12` actually holds `0x00`) lets the memory-free
-`texec` accept and emit a live load event `(live = true, isWrite = false, addr = 96, val = 0xFF)`,
-which is **unconditionally rejected** by `checkRam` AND admits NO consistent `TwistRealizes` trace! -/
-theorem tooth_pancake_weld_forged_ram_load_rejected :
-    let unauthMem : List Word := sampleCapRingMem.set 12 0#64
-    let forgedResps : Nat → Word := fun k =>
-      if k == 0 then 1#64
-      else if k == 1 then 2#64
-      else if k == 2 then 5#64
-      else if k == 3 then 0xFF#64
-      else if k == 4 then 0x33#64
-      else if k == 5 then 0x11#64
-      else if k == 6 then 0x22#64
-      else 0#64
-    let sIn : TSt := ⟨initVars 8 0xCAFE#64 0x0F#64, 16#64, true⟩
-    let run := texec forgedResps capRingPushProg true 0 sIn
-    run.1.ok = true ∧
-    (checkRam 0#64 unauthMem run.2).2 = false ∧
-    ∀ tr inc, ¬ TwistRealizes 0#64 unauthMem run.2 tr inc := by
-  refine ⟨by decide, by decide, fun tr inc hTw => ?_⟩
-  have hck := (checkRam_of_twistRealizes (by decide) hTw).1
-  have hfalse : (checkRam 0#64 (sampleCapRingMem.set 12 0#64)
-      (texec (fun k => if k == 0 then 1#64 else if k == 1 then 2#64 else if k == 2 then 5#64 else if k == 3 then 0xFF#64 else if k == 4 then 0x33#64 else if k == 5 then 0x11#64 else if k == 6 then 0x22#64 else 0#64)
-        capRingPushProg true 0 ⟨initVars 8 0xCAFE#64 0x0F#64, 16#64, true⟩).2).2 = false := by
-    decide
-  rw [hfalse] at hck
-  cases hck
+/-- An arena that holds the words `ws`, two to a cell. -/
+def arenaHeap (ws : List Word) (c : BitVec 64) : BitVec 64 × BitVec 64 := (ws.getD (2 * c.toNat) 0, ws.getD (2 * c.toNat + 1) 0)
 
-/-- **Negative Tooth 2 (`tooth_pancake_weld_mismatched_bus_port_rejected`):**
-Under `SpongeCollisionFree H`, mutating `postMemRoot`, `schema`, or the linked payload strictly
-changes `pancakeSettledRoot` and cannot match the honest 48-byte `DRGLINK/BUS/v1` `busCommit48`! -/
-theorem tooth_pancake_weld_mismatched_bus_port_rejected {H : Sponge64} (hH : SpongeCollisionFree H)
-    (pre post₁ post₂ : Hash256) (sc₁ sc₂ : BitVec 64) (p₁ p₂ s₁ s₂ : Hash256)
-    (hDiff : post₁ ≠ post₂ ∨ sc₁ ≠ sc₂ ∨ p₁ ≠ p₂) :
-    pancakeSettledRoot H pre post₁ sc₁ (busCommit48 H sc₁ p₁ s₁) ≠
-      pancakeSettledRoot H pre post₂ sc₂ (busCommit48 H sc₂ p₂ s₂) := by
-  intro heq
-  obtain ⟨_, hpost, hsc, hc48⟩ := pancakeSettledRoot_inj hH heq
-  obtain ⟨_, hp, _⟩ := busCommit48_inj hH hc48
-  rcases hDiff with h1 | h2 | h3
-  · exact h1 hpost
-  · exact h2 hsc
-  · exact h3 hp
+/-- The arena the ring's region reads: three salts, the clock, the page and the words its loads take. -/
+def capRingArena (clock : Word) (page resps : List Word) : List Word :=
+  List.replicate 12 0#64 ++ [clock, 0#64] ++ page ++ resps
 
-/-- **Negative Tooth 3 (`tooth_pancake_weld_insufficient_clock_traps`):**
-Executing `capRingPushProg` with an insufficient Pancake clock (`clock = 2` for an 8-iteration
-checksum loop) makes `texec` set `ok = false` AND makes `evalSrc pancakeCapRingSrc` unconditionally
-fail (`status ≠ 0#64`) under any honest `(heap, H)`! -/
-theorem tooth_pancake_weld_insufficient_clock_traps (heap : BitVec 64 → BitVec 64 × BitVec 64)
-    (H : Sponge64) (fuelIn : BitVec 64) (rs : List Reply)
-    (hClk : (heap 6#64).1 = 2#64)
-    (hR0 : (heap 7#64).1 = 1#64) (hR1 : (heap 8#64).1 = 2#64)
-    (hR2 : (heap 9#64).1 = 5#64) (hR3 : (heap 10#64).1 = 0xFF#64)
-    (hLog : LogOk heap H (evalSrc pancakeCapRingSrc 0xCAFE#64 0x0F#64 fuelIn [] rs).log) :
-    (evalSrc pancakeCapRingSrc 0xCAFE#64 0x0F#64 fuelIn [] rs).status ≠ 0#64 := by
-  intro hst
-  have hwf0 := (wf_ignore_mem capRingLayout capRingPushProg).mp capRingPushProg_wf
-  have hSpec := (SemM.evalSrc_wp 0 "pancake_cap_ring" 2
-    (pancakeWeldProg capRingLayout.nvars capRingPushProg progTagCapRingV1 schemaZoleanPropV1 crepSpecConstIdCapRing)
+/-- The words the ring's loads take on `sampleCapRingMem` when `0xCAFE` is pushed. -/
+def sampleResps : List Word :=
+  [1#64, 2#64, 5#64, 0xFF#64, 0x33#64, 0x11#64, 0x22#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64,
+   0#64, 0#64, 0#64, 0x11#64, 0x22#64, 0#64, 0xCAFE#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64]
+
+/-- The region does not end without a trap on this arena: whatever the replies, either one of them
+is not the arena's or the sponge's, or the port's accesses are no run of a memory. -/
+def Refused (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop :=
+  ∀ (H : Sponge64) (fuelIn : BitVec 64) (rs : List Reply),
+    let out := evalSrc pancakeCapRingSrc 0xCAFE#64 0x0F#64 fuelIn [] rs
+    LogOk heap H out.log → (∃ s s', walk capRingPort s out.log = some s') → out.status ≠ 0#64
+
+theorem refused_of {heap : BitVec 64 → BitVec 64 × BitVec 64}
+    (h : ((weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).1.ok &&
+      (checkRam 0#64 (weldPage capRingPort heap) (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).2).2) = false) :
+    Refused heap := by
+  intro H fuelIn rs out hLog hWalk hst
+  have hspec := (SemM.evalSrc_wp 0 "pancake_cap_ring" 2
+    (pancakeWeldProg capRingPort capRingLayout.nvars capRingPushProg progTagCapRingV1 schemaZoleanPropV1 crepSpecConstIdCapRing)
     0xCAFE#64 0x0F#64 fuelIn rs
-    (fun ret log => LogOk heap H log →
-      PancakeWeldRunSpec capRingLayout.nvars capRingPushProg progTagCapRingV1 schemaZoleanPropV1
+    (fun ret log => LogOk heap H log → (∃ s s', walk capRingPort s log = some s') →
+      PancakeWeldRunSpec capRingPort capRingLayout.nvars capRingPushProg progTagCapRingV1 schemaZoleanPropV1
         crepSpecConstIdCapRing heap H 0xCAFE#64 0x0F#64 ret)
-    (fun V es₁ h0 h1 _ =>
-      pancakeWeldProg_wp capRingLayout.nvars capRingPushProg progTagCapRingV1 schemaZoleanPropV1
-        crepSpecConstIdCapRing hwf0 heap H V es₁ 0xCAFE#64 0x0F#64 h0 h1) hst).2 hLog
-  have hokTrue := hSpec.1
-  dsimp only [capRingLayout] at hokTrue
-  rw [hClk] at hokTrue
-  have hrespsEq : ∀ k, 0 ≤ k → k < 0 + capRingPushProg.ramEvents →
-      (heap (BitVec.ofNat 64 (7 + k))).1 =
-        (if k == 0 then 1#64 else if k == 1 then 2#64 else if k == 2 then 5#64 else if k == 3 then 0xFF#64 else (heap (BitVec.ofNat 64 (7 + k))).1) := by
-    intro k _ _
-    cases k with
-    | zero => simpa using hR0
-    | succ k => cases k with
-      | zero => simpa using hR1
-      | succ k => cases k with
-        | zero => simpa using hR2
-        | succ k => cases k with
-          | zero => simpa using hR3
-          | succ k => rfl
-  have hFalse : (texec (fun k => if k == 0 then 1#64 else if k == 1 then 2#64 else if k == 2 then 5#64 else if k == 3 then 0xFF#64 else (heap (BitVec.ofNat 64 (7 + k))).1)
-      capRingPushProg true 0 ⟨initVars 8 0xCAFE#64 0x0F#64, 2#64, true⟩).1.ok = false := by
-    simp [capRingPushProg, initVars, texec, texecE, tloop, FStmt.ramEvents, FExp.loads,
-      binopW, shiftW, wordCmp, boolWord, Bool.and_false]
-  rw [texec_congr _ _ capRingPushProg true 0 _ hrespsEq, hFalse] at hokTrue
-  cases hokTrue
+    (fun V es₁ h0 h1 _ => pancakeWeldProg_wp capRingPort (by decide) (by decide) capRingLayout.nvars capRingPushProg
+      progTagCapRingV1 schemaZoleanPropV1 crepSpecConstIdCapRing
+      ((wf_ignore_mem capRingLayout capRingPushProg).mp capRingPushProg_wf) heap H V es₁ 0xCAFE#64 0x0F#64 h0 h1) hst).2
+    hLog hWalk
+  have h1 : (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).1.ok = true := hspec.1
+  have h2 : (checkRam 0#64 (weldPage capRingPort heap) (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).2).2 = true :=
+    hspec.2.1
+  rw [h1, h2] at h
+  cases h
 
-/-- **Negative Tooth 4 (`tooth_pancake_weld_full_ring_refuses_mutation`):**
+/-- **A false load.** The page's `permMask` is `0`, so the push is not authorized; the arena hands the
+load the word `0xFF`. The program alone accepts (`ok = true`, the capability is pushed), and the
+region refuses: the port returns `0` for that cell. -/
+theorem tooth_pancake_weld_forged_ram_load_rejected :
+    let heap := arenaHeap (capRingArena 16#64 (sampleCapRingMem.set 12 0#64) sampleResps)
+    ((weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).1.ok = true ∧
+      (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).1.vars.getD 0 0 = 0x100000003#64) ∧
+    Refused heap :=
+  ⟨by kernel_decide, refused_of (by kernel_decide)⟩
+
+/-- **A clock too short** for the eight steps of the checksum loop. -/
+theorem tooth_pancake_weld_insufficient_clock_traps :
+    Refused (arenaHeap (capRingArena 2#64 sampleCapRingMem sampleResps)) := refused_of (by kernel_decide)
+
+/-- The same arena with clock `16` and the page's own words is a run of the program that ends well,
+every load the page's, at the page `capRingPushStep` gives. -/
+theorem capRing_honest_arena_runs :
+    let heap := arenaHeap (capRingArena 16#64 sampleCapRingMem sampleResps)
+    (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).1.ok = true ∧
+    (checkRam 0#64 (weldPage capRingPort heap) (weldRun capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64).2).2 = true ∧
+    weldPageAfter capRingPort 8 capRingPushProg heap 0xCAFE#64 0x0F#64 =
+      (capRingPushStep 0xCAFE#64 0x0F#64 sampleCapRingMem).1 := by
+  kernel_decide
+
+/-- **A full ring, or no authorization.**
 When the capability ring is full (`count = 8`) or unauthorized (`perm = 0`, `reqMask = 0x0F`),
 `capRingPushProg` accepts cleanly under `mexec` with `ok = true`, sets `v0 = 0`, and leaves
 every single cell of the 16-cell memory completely unchanged! -/
@@ -2759,7 +3166,7 @@ theorem capRingPush_honest_golden_matches_step :
     mOut.mem.getD 7 0 = 0xCAFE#64 ∧ mOut.mem.getD 3 0 = 0xCACD#64 := by
   decide
 
-/-- **Negative Tooth 5 (`tooth_pancake_weld_unsafe_prestate_traps`):**
+/-- **An unsafe page before the call.**
 Unsafe initial states violating `CapRingSafe` — `head = 8` (`¬ head < 8`), `count = 9` (`¬ count ≤ 8`),
 or a corrupted XOR checksum (`mem[3] ≠ capRingChecksum mem`) — unconditionally fail `mexec`
 (`ok = false`)! -/
@@ -2772,21 +3179,11 @@ theorem tooth_pancake_weld_unsafe_prestate_traps :
     (mexec capRingLayout capRingPushProg true ⟨initVars 8 0xCAFE#64 0x0F#64, badChkMem, 16#64, true⟩).ok = false := by
   decide
 
-end PanZk.Zkvm.PancakeSemVmWeld
+#assert_std_axioms pageRoot_inj_on pancakeSettledRoot_inj_on busCommit48_inj_on crepSpecExprHashDirect_eq_exprHash
+  wp_compileFExp wp_compileFStmt wp_storeImageW wp_ramEventsW wp_loadImageW pancakeWeldProg_wp
+  pancake_semvm_bus_weld_sound pancakeCapRing_twistWf capRingPushStep_preserves_safety
+  tooth_pancake_weld_forged_ram_load_rejected tooth_pancake_weld_insufficient_clock_traps capRing_honest_arena_runs
+  tooth_pancake_weld_full_ring_refuses_mutation capRingPush_honest_golden_matches_step
+  tooth_pancake_weld_unsafe_prestate_traps
 
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.busCommit48_inj
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.eventsDigest_inj
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.pancakeStmtPayload_inj
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.pancakeSettledRoot_inj
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.crepSpecExprHashDirect_eq_exprHash
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.wp_compileFExp
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.wp_compileFStmt
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.pancakeWeldProg_wp
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.pancake_semvm_bus_weld_sound
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.capRingPushStep_preserves_safety
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.tooth_pancake_weld_forged_ram_load_rejected
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.tooth_pancake_weld_mismatched_bus_port_rejected
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.tooth_pancake_weld_insufficient_clock_traps
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.tooth_pancake_weld_full_ring_refuses_mutation
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.capRingPush_honest_golden_matches_step
-#assert_std_axioms PanZk.Zkvm.PancakeSemVmWeld.tooth_pancake_weld_unsafe_prestate_traps
+end PanZk.Zkvm.PancakeSemVmWeld

@@ -743,20 +743,30 @@ theorem below_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all (
 
 /-! ## 6. A compiled region -/
 
-/-- The layout author reserves the Twist blocks at the very start. Count those
+/-- The words a list of operations sets aside at its start. A constant takes no word of the lane, and
+`SemM.region` emits its guard before the program, so constants before the reservation are passed over. -/
+def leadingReserve : List SOp → Nat
+  | .const _ :: ops => leadingReserve ops
+  | .reserve n :: _ => n
+  | _ => 0
+
+theorem leadingReserve_le (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
+    p.1.next + leadingReserve ops ≤ (ops.foldl (stepX sb) p).1.next
+  | [], _ => Nat.le_refl _
+  | op :: ops, p => by
+    have h := Nat.le_trans (stepX_grow sb p op).1 (fold_grow sb ops (stepX sb p op)).1
+    cases op
+    case const c => exact leadingReserve_le sb ops (stepX sb p (.const c))
+    case reserve n => exact (fold_grow sb ops (stepX sb p (.reserve n))).1
+    all_goals exact h
+
+/-- The layout author reserves the Twist blocks at the start. Count those
 words, the fixed header, carry and final two words, without evaluating the compiler. -/
-def floorWords (src : SemSrc) : Nat :=
-  7 + src.ncarry + (match src.ops with | .reserve n :: _ => n | _ => 0) + 2
+def floorWords (src : SemSrc) : Nat := 7 + src.ncarry + leadingReserve src.ops + 2
 
 theorem floor_le (src : SemSrc) : floorWords src ≤ (compile src).circuit.numWords := by
-  have h : 7 + src.ncarry + (match src.ops with | .reserve n :: _ => n | _ => 0) ≤ (run2 src).1.next := by
-    unfold run2
-    cases src.ops with
-    | nil => exact Nat.le_refl _
-    | cons op ops =>
-      have h := (fold_grow src.slotBase ops (stepX src.slotBase (initSt src.regionId src.cost src.ncarry, x0) op)).1
-      have g := (stepX_grow src.slotBase (initSt src.regionId src.cost src.ncarry, x0) op).1
-      cases op <;> first | exact h | exact Nat.le_trans g h
+  have h : 7 + src.ncarry + leadingReserve src.ops ≤ (run2 src).1.next :=
+    leadingReserve_le src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)
   exact Nat.le_trans (Nat.add_le_add_right (Nat.le_trans h (next_mat _ _)) 2) (fuelOut_le_numWords src)
 
 theorem tidy_mono {m n : Nat} (hm : m ≤ n) (op : SOp) (h : tidyOp m op = true) : tidyOp n op = true := by

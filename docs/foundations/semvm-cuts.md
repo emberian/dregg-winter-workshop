@@ -93,13 +93,13 @@ and the existing public event digest. Target four openings instead of five.
 
 ## When an epoch needs a checkpoint
 
-The [RAM control](../../panzk/crates/panzk-zkvm/examples/umem_turn_profile.rs#L94-L136)
+The [RAM control](../../panzk/crates/panzk-zkvm/examples/umem_turn_profile.rs#L103-L145)
 fuses four accepted pushes from epoch 5 to 9. Every increment still runs.
-The [Lean step](../../panzk/lean/PanZk/Zkvm/PancakeSemVmWeld.lean#L2532-L2568)
+The [Lean step](../../panzk/lean/PanZk/Zkvm/PancakeSemVmWeld.lean#L2966-L2982)
 specifies 64-bit addition on acceptance and unchanged memory on refusal.
-It gives no unbounded freshness guarantee. The [16-event benchmark and
-25-event Lean source](../../panzk/docs/DRIFT_LEDGER.md#capability-ring-book-and-source-observed-2026-12-14)
-also differ. This control measures RAM alone.
+It gives no unbounded freshness guarantee. The ring's own proof holds its
+page in the book's table and has no memory chain. This control measures
+the chain alone.
 
 If another party must resume from epoch 6, retain that cut. The
 [chain](../../dsig-v2/crates/dsig-slab/src/twist.rs#L616-L728)

@@ -303,12 +303,12 @@ pinned regions, and no bytes of a small proof.
   The median VM proof was 155,440 B. The policy assumes supplied facts.
   Checking it does not move funds or authenticate an external quote.
 * A capability-ring push advanced the epoch from 5 to 6 and preserved a
-  sibling in prefix memory. Median 377.74 ms to prove and 27.08 ms to verify.
-  In one run the VM accounted for 202,952 B, the theorem certificate 414,992 B,
-  Twist 5,136 B, RAM opening 71,328 B and two boundary openings 202,448 B.
-  Five openings across these parts account for 692,976 of 896,856 B. This
-  subtotal excludes framing, roots, claims and public inputs. It uses the
-  [16-event artifact](DRIFT_LEDGER.md#capability-ring-book-and-source-observed-2026-12-14).
+  sibling in prefix memory. Median 341 ms to prove and 49 ms to verify over
+  three warm runs with two threads on a shared 16-vCPU box. In one run the VM
+  proof was 155,064 B and the theorem certificate 323,248 B, 478,312 B in all.
+  The ring's page is a Twist port of the VM's own table (7,648 B of its proof),
+  so the push has two openings. A memory chain beside the book had five, and
+  896,856 B. This excludes framing, roots and public inputs.
 * The [small zkML adapter](../crates/panzk-zkvm/examples/zkml_layer_profile.rs)
   took a five-run warm median of 15.67 ms to prove and 0.36 ms to verify.
   A synthetic public 16×256 ternary projection plus eight six-bit nonlinear

@@ -16,12 +16,23 @@ use dsig_slab::{
     Layout,
     twist::{UmemChainError, params, prove_umem_chain, segments, verify_umem_chain},
 };
-use dsig_twist::{Init, TwistWitness, UmemError};
+use dsig_twist::{Init, Op, TwistWitness, UmemError};
 use panzk_zkvm::pancake_weld::{
-    CAP_RING_LOG_K, CAP_RING_LOG_T, CapRingState, CapRingTrace, trace_cap_ring_push,
+    CAP_RING_LOG_K, CapRingState, CapRingTrace, RamEvent, trace_cap_ring_push,
 };
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
+/// Cycle bits of a push: a cycle per event, padded with reads of cell 0.
+const PUSH_LOG_T: usize = 5;
+
+fn cycles(push: &CapRingTrace) -> impl Iterator<Item = Op> {
+    let ops = push.events.iter().map(|ev| match *ev {
+        RamEvent { live: false, .. } => Op::Read(0),
+        RamEvent { is_write: false, addr, .. } => Op::Read((addr / 8) as u32),
+        RamEvent { addr, val, .. } => Op::Write((addr / 8) as u32, val),
+    });
+    ops.chain(core::iter::repeat(Op::Read(0))).take(1 << PUSH_LOG_T)
+}
 
 #[derive(Default)]
 struct Stats {
@@ -40,7 +51,7 @@ impl Stats {
         fuse: usize,
         rng: &mut XofRng,
     ) -> Result<(), UmemChainError> {
-        let p = params(log_k, CAP_RING_LOG_T + fuse.ilog2() as usize)?;
+        let p = params(log_k, PUSH_LOG_T + fuse.ilog2() as usize)?;
         let names = segments(&p).map(|(name, bits)| (format!("ram/{name}"), bits));
         let layout =
             Layout::new(&names.each_ref().map(|(name, bits)| (name.as_str(), *bits))).unwrap();
@@ -52,7 +63,7 @@ impl Stats {
         for chunk in trace.chunks(fuse) {
             let ops: Vec<_> = chunk
                 .iter()
-                .flat_map(|push| push.twist_ops.iter().copied())
+                .flat_map(cycles)
                 .collect();
             let (witness, after) = TwistWitness::execute_ops(&p, &Init::Image(memory), &ops)?;
             let mut expected = chunk.last().unwrap().final_mem.to_vec();
