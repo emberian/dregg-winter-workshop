@@ -9,6 +9,7 @@ import Qsag.Protocol.Signing.Fips205
 import Qsag.Protocol.Signing.PorsFpSecurity
 import Qsag.Protocol.Signing.FrontierCompact1122AndCorduroySecurity
 import Qsag.Coding.WhirProfiles
+import Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert
 import Qsag.Protocol.Aggregation.Aggregation
 import Qsag.Protocol.Aggregation.SuccinctAggregationIop
 import Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness
@@ -539,6 +540,12 @@ def main : IO Unit := do
       s!"\"merge_root_hex\":\"{bytesToHex mergeR}\"" ++
     "}"
 
+  -- 11. The certified WHIR schedule at every size: per stage, log blowup, folded variables, queries
+  let whirRows := (List.range 13).map fun i =>
+    let nv := 16 + i
+    let stages := (ZkHemV2Cert.zkHemV2ProdStages nv).map fun st => jsonNatNumList [st.logInvRate, st.foldK, st.queryCount]
+    "{" ++ s!"\"nv\":{nv}," ++ "\"stages\":[" ++ String.intercalate "," stages ++ "]}"
+
   -- 12. Aggregate signature profiles (`JortsPoseidon2` `4,328 B` & `CorduroyPoseidon2` `76,896 B`, `maxSigsLog2 = 20`)
   let jortsGeom := xmssPoseidon2Geom
   let cordGeom := corduroyPoseidon2Geom
@@ -615,6 +622,7 @@ def main : IO Unit := do
   IO.println "  },"
   IO.println ("  \"pors_fp_and_baggy\": " ++ porsJson ++ ",")
   IO.println ("  \"frontier_sum_fts\": [" ++ String.intercalate ", " ftsRows ++ "],")
+  IO.println ("  \"whir_schedule\": [" ++ String.intercalate ", " whirRows ++ "],")
   IO.println ("  \"agg_sig_profiles\": " ++ aggSigJson)
   IO.println "}"
 

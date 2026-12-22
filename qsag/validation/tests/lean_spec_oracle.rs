@@ -65,8 +65,6 @@ const WORKSPACE_KAT_VECTORS_JSON: &str = include_str!("../../tests/kat_vectors.j
 struct ExternalOracleRoot {
     generator: String,
     goldilocks_edges: Vec<GoldilocksEdgeVec>,
-    #[serde(default)]
-    goldilocks_ext4: Vec<serde_json::Value>,
     poseidon2_12: Vec<Poseidon2PermVec>,
     poseidon2_hash32: Vec<Poseidon2HashVec>,
     sponges: Vec<SpongeVec>,
@@ -80,7 +78,7 @@ struct ExternalOracleRoot {
     fips205_slh_dsa_shake_128f: LeanFips205FullSigVec,
     pors_fp_and_baggy: LeanPorsFpAndBaggyVec,
     frontier_sum_fts: Vec<LeanFrontierFtsVec>,
-    whir_high_cap_and_regimes: LeanWhirHighCapVec,
+    whir_schedule: Vec<LeanWhirScheduleVec>,
     agg_sig_profiles: LeanAggSigProfilesVec,
 }
 
@@ -277,28 +275,11 @@ struct LeanFrontierFtsVec {
     merge_root_hex: String,
 }
 
+/// The Lean schedule at `2^nv` cells: per stage, log blowup, folded variables and queries.
 #[derive(Deserialize)]
-struct LeanWhirHighCapVec {
-    max_pcs_num_vars: usize,
-    max_batch_polys: usize,
-    ood_samples: usize,
-    retired_wire_tags: Vec<u8>,
-    stage_geometries: Vec<LeanWhirGeomVec>,
-    regimes: Vec<LeanWhirRegimeVec>,
-}
-
-#[derive(Deserialize)]
-struct LeanWhirGeomVec {
+struct LeanWhirScheduleVec {
     nv: usize,
-    stages: Vec<[usize; 2]>,
-    folding_sum: usize,
-}
-
-#[derive(Deserialize)]
-struct LeanWhirRegimeVec {
-    wire_tag: u8,
-    pow_bits: u8,
-    query_counts: [usize; 4],
+    stages: Vec<[usize; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -344,7 +325,6 @@ fn qsag_sha3_512(input: &[u8]) -> [u8; 64] {
 fn lean_external_spec_oracle_agrees_with_qsag_rust_and_upstream_crates() {
     let oracle = load_external_oracle();
     assert!(oracle.generator.contains("ExternalSpecOracle"));
-    let _ = &oracle.goldilocks_ext4;
     for (name, len) in [
         ("goldilocks_edges", oracle.goldilocks_edges.len()),
         ("poseidon2_12", oracle.poseidon2_12.len()),
@@ -824,7 +804,7 @@ fn lean_external_spec_oracle_agrees_with_qsag_rust_and_upstream_crates() {
 }
 
 #[test]
-fn lean_cross_kat_277_records_and_canonical_snapshot_match_rust_and_upstream() {
+fn lean_cross_kat_records_and_canonical_snapshot_match_rust_and_upstream() {
     let raw_jsonl = match std::env::var("QSAG_LEAN_CROSS_KAT_JSONL") {
         Ok(path) if !path.is_empty() => {
             std::fs::read_to_string(&path).expect("read QSAG_LEAN_CROSS_KAT_JSONL")
@@ -889,9 +869,6 @@ fn lean_cross_kat_277_records_and_canonical_snapshot_match_rust_and_upstream() {
                 let p_str = format!("{},{}", ps[0].as_canonical_u64(), ps[1].as_canonical_u64());
                 assert_eq!(q_str, *expected, "qsag ext2 mismatch on {req}");
                 assert_eq!(p_str, *expected, "p3 ext2 mismatch on {req}");
-            }
-            "ext4" => {
-                // Retired quartic extension lines in static JSONL fixture are ignored in Stage 2.
             }
             "tower" => {
                 let k: u32 = parts[2].parse().unwrap();
@@ -1313,7 +1290,7 @@ fn lean_cross_kat_277_records_and_canonical_snapshot_match_rust_and_upstream() {
             other => panic!("unexpected CrossKat tag {other}"),
         }
     }
-    assert_eq!(count, 331, "expected all 331 Lean CrossKat records");
+    assert_eq!(count, 306, "expected all 306 Lean CrossKat records");
 
     // The `qsag-kat` snapshot is the same artifact as the workspace `tests/kat_vectors.json`.
     assert_eq!(
@@ -1585,33 +1562,22 @@ fn lean_external_oracle_pors_fts_whir_and_corduroy_vectors() {
         }
     }
 
-    // 3. Quintic `[DKT26]` WHIR high-capacity geometries (`nv = 16..=28`) & retired tag burial (`0..=15`)
-    {
-        let whir = &oracle.whir_high_cap_and_regimes;
-        assert_eq!(whir.max_pcs_num_vars, MAX_PCS_NUM_VARS);
-        let _ = (whir.max_batch_polys, whir.ood_samples, &whir.retired_wire_tags, &whir.regimes);
-        for reg in &whir.regimes {
-            let _ = (reg.wire_tag, reg.pow_bits, reg.query_counts);
-        }
-        for retired_tag in 0u8..=15 {
-            assert_eq!(ZkHemV2Profile::from_wire_tag(retired_tag), None);
-        }
-        for geom in whir.stage_geometries.iter().filter(|g| g.nv >= 16) {
-            let sched = zkhem_v2_schedule(geom.nv).expect("certified DKT26 schedule");
-            let rust_stages: Vec<[usize; 2]> = sched
-                .stages
-                .iter()
-                .map(|s| [s.blowup.trailing_zeros() as usize, s.step_vars])
-                .collect();
-            assert_eq!(
-                rust_stages, geom.stages,
-                "nv={} Lean <-> Rust stage geometry",
-                geom.nv
-            );
-            let sum: usize = sched.stages.iter().map(|s| s.step_vars).sum();
-            assert_eq!(sum, geom.folding_sum);
-            assert_eq!(sum + sched.early_stop_vars, geom.nv);
-        }
+    // 3. The certified WHIR schedule at every size (`nv = 16..=28`), and the retired wire tags
+    for retired_tag in 0u8..=15 {
+        assert_eq!(ZkHemV2Profile::from_wire_tag(retired_tag), None);
+    }
+    let sizes: Vec<usize> = oracle.whir_schedule.iter().map(|row| row.nv).collect();
+    assert_eq!(sizes, (16..=MAX_PCS_NUM_VARS).collect::<Vec<_>>());
+    for row in &oracle.whir_schedule {
+        let sched = zkhem_v2_schedule(row.nv).expect("certified schedule");
+        let stages: Vec<[usize; 3]> = sched
+            .stages
+            .iter()
+            .map(|s| [s.blowup.trailing_zeros() as usize, s.step_vars, s.num_queries])
+            .collect();
+        assert_eq!(stages, row.stages, "nv={}: Rust and Lean stages", row.nv);
+        let folded: usize = stages.iter().map(|s| s[1]).sum();
+        assert_eq!(folded + sched.early_stop_vars, row.nv);
     }
 
     // 4. Aggregation signature profiles (`JortsPoseidon2` & `CorduroyPoseidon2`)

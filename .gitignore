@@ -937,6 +937,8 @@ dreggference/web/public/*.wasm
 /qsag/tests/kat_vectors.json
 /qsag/validation/tests/fixtures/lean_kat_snapshot.json
 /qsag/validation/tests/fixtures/lean_cross_kat.jsonl
+/qsag/validation/tests/fixtures/lean_external_oracle_vectors.json
+/qsag/validation/tests/fixtures/lean_pack256_limbs56.jsonl
 /qsag/crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so.stepbound
