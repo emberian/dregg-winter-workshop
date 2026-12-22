@@ -67,6 +67,8 @@
 //!   input and output slot words with the low `w` bits of their witness words. Lean
 //!   `ArxBlock.sat_of_rel` turns the per-instance `Arx.Rel` these enforce into `ArxBlock.Sat`,
 //!   which `SlabCall.ofArxBlock_sat` says is the call block's meaning.
+//!   A program with products (`mul`, `mulhi`) also has one [`IntMulCo`] per part on the part's own
+//!   segment, among the circuit's multipliers after those of its rows ([`arx_multipliers`]).
 //! * `arx2` with a 32-bit `ARXP` program of an even number of inputs and outputs (Lean
 //!   `SlabCall.arxCoPacked`): ports hold two values a word, value `2 k` in bits `0 .. 31` of port
 //!   `k` and value `2 k + 1` in bits `32 .. 63`, so the program has `inputs / 2` input and
@@ -515,6 +517,44 @@ fn arx_segments(groups: &[ArxGroup<'_>], prefix: &str) -> Vec<(String, usize)> {
         .enumerate()
         .flat_map(|(g, group)| ArxCo::segments(group.program, &format!("{prefix}arx_{g}"), group.capacity()))
         .collect()
+}
+
+/// The mask segments of the multipliers of `groups`' programs with products: per part of the
+/// group's coprocessor one [`IntMulCo`] on the part's own segment ([`arx_multipliers`]), masked in
+/// `{prefix}arxmul_{g}_{p}`.
+fn arx_mul_segments<E: MulField>(groups: &[ArxGroup<'_>], prefix: &str) -> Vec<(String, usize)> {
+    let word = SumShape::from(MulShape::WORD);
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| !group.program.mul_pairs().is_empty())
+        .flat_map(|(g, group)| {
+            let parts = ArxCo::segments(group.program, "", group.capacity()).len();
+            let vars = mask_vars_in::<E>([&word]);
+            (0..parts).map(move |p| (format!("{prefix}arxmul_{g}_{p}"), vars))
+        })
+        .collect()
+}
+
+/// The multipliers of `arx_cos`' programs with products, in group and part order. An [`ArxCo`]
+/// leaves the registers of `mul` and `mulhi` free; these prove `x * y = lo + 2^64 hi` for every
+/// product pair of every instance, in place on the part's segment ([`ArxCo::mul_templates`]).
+fn arx_multipliers<E: MulField>(arx_cos: &[ArxCo<'_>], layout: &Layout, prefix: &str) -> Result<Vec<IntMulCo<E>>, SlabCircuitError> {
+    let mut out = Vec::new();
+    for (g, co) in arx_cos.iter().enumerate() {
+        for (p, (seg, template, stride, count)) in co.mul_templates().into_iter().enumerate() {
+            let mask = format!("{prefix}arxmul_{g}_{p}");
+            let mul = IntMulCo::strided(layout, &layout.segment(seg).name, &mask, MulShape::WORD.into(), template, 0, stride, count);
+            out.push(mul.map_err(SlabCircuitError::IntMul)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an arx program of `circuits` has products, which only the circuit's own proof
+/// ([`LoadedSlabCircuit::build_plan`]) carries multipliers for.
+fn has_arx_products(circuits: &[&LoadedSlabCircuit]) -> bool {
+    circuits.iter().flat_map(|c| &c.arx).any(|b| !b.program.mul_pairs().is_empty())
 }
 
 /// One [`ArxCo`] per group of `circuits`' arx blocks on `layout`'s `{prefix}arx_{g}` segments,
@@ -1941,6 +1981,7 @@ impl LoadedSlabCircuit {
     fn plan_segments<E: MulField>(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments::<E>(prefix);
         segments.extend(arx_segments(&arx_groups(&[self]), prefix));
+        segments.extend(arx_mul_segments::<E>(&arx_groups(&[self]), prefix));
         segments
     }
 
@@ -2016,9 +2057,10 @@ impl LoadedSlabCircuit {
         wiring: &mut Wiring,
     ) -> Result<InstanceCos<'_, E>, SlabCircuitError> {
         let mut laps = crate::slab::PhaseTimer::start();
-        let (word_co, mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
+        let (word_co, mut mul_cos, shout_cos) = self.lower_base(layout, prefix, pub_io, wiring)?;
         laps.lap("plan: word system, multipliers and lookups");
         let arx_cos = lower_arx(&[self], &[&word_co], layout, prefix, wiring)?;
+        mul_cos.extend(arx_multipliers(&arx_cos, layout, prefix)?);
         laps.lap("plan: arx blocks");
         Ok((word_co, mul_cos, shout_cos, arx_cos))
     }
@@ -2090,6 +2132,9 @@ impl LoadedSlabCircuit {
         pub_io: &[u64],
         ports: &[(String, usize)],
     ) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
+        if has_arx_products(&[self]) {
+            return Err(SlabCircuitError::Unsupported("products in a deferred arx program"));
+        }
         let mut segments = self.base_segments::<BinExt>("");
         segments.extend_from_slice(ports);
         let layout = layout_of(&segments)?;
@@ -3428,6 +3473,9 @@ fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>
         members.push(circuits[i].lower_base::<BinExt>(&layout, &batch_prefix(i), item.pub_io, &mut wiring)?);
     }
     let word_cos: Vec<&WordAndCo<'_>> = members.iter().map(|m| &m.0).collect();
+    if has_arx_products(&circuits) {
+        return Err(SlabCircuitError::Unsupported("products in an arx program of a batch"));
+    }
     let arx_cos = lower_arx(&circuits, &word_cos, &layout, "", &mut wiring)?;
     Ok(SlabBatchPlan { layout, members, arx_cos, wiring })
 }
@@ -3823,6 +3871,7 @@ mod tests {
 
     use super::*;
 
+    mod arx_products;
     mod whole_proof;
     mod mem_call;
 
