@@ -43,6 +43,7 @@
 
 set -euo pipefail
 # HBV_ROOT/HBV_TARGET/HBV_LEAN_MEM let scripts/integrator.sh run the Lean step in its own tree on persvati.
+# HBV_TARGET=/tank/... also puts the cargo target on the slow disk when the nvme is short of room.
 D=${HBV_ROOT:-/tank/lanes/dww-integ}
 T=${HBV_TARGET:-/home/hbox/lanes/dww-integ/target-head}
 LEAN_MEM=${HBV_LEAN_MEM:-48G}
@@ -297,7 +298,7 @@ rsync -rlc --no-times --delete --exclude .lake/ --exclude /target/ ${PROTECT[@]+
   -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
 # Only nohup is backgrounded (`cd X && nohup ... &` would leave a subshell holding ssh's channel
 # until the run ends, and $! would name that subshell instead of timeout, the group leader).
-"${SSH[@]}" "cd $D/src || exit 1; nohup setsid timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; rmdir $D/run/claim; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} ${OVERLAY[*]+overlay ${OVERLAY[*]}} > $D/logs/$RUN/rev"
+"${SSH[@]}" "cd $D/src || exit 1; nohup setsid env HBV_ROOT=$D HBV_TARGET=$T HBV_LEAN_MEM=$LEAN_MEM timeout 8h bash scripts/hbox_verdict.sh --on-hbox $D/logs/$RUN ${SEL[*]+${SEL[*]}} > $D/logs/$RUN/driver.log 2>&1 < /dev/null & echo \$! > $D/run/verdict.pid; rmdir $D/run/claim; echo $REV $SHA ${WITH[*]+with ${WITH[*]}} ${OVERLAY[*]+overlay ${OVERLAY[*]}} > $D/logs/$RUN/rev"
 echo "hbox_verdict: run $RUN ($REV = $SHA) started; scripts/hbox_verdict.sh --show $RUN"
 if [ "$WAIT" -eq 1 ]; then
   while running; do sleep 60; done

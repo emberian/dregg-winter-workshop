@@ -219,7 +219,16 @@ status=0 differ=0 same=0
 for i in "${!N[@]}"; do
   [ "${STATE[$i]}" = ok ] || continue
   for o in ${O[$i]}; do
-    if [[ $o == */ ]]; then files=$(cd "$OUT/$o" && find . -type f | sed "s#^\./#$o#" | sort)
+    if [[ $o == */ && $CHECK = 0 && -d $OUT/$o ]]; then
+      # A directory (a recorded block's is 55,000 files) in one pass with the same rules: contents
+      # compared, a changed file replaced by rename, an identical one left with its timestamp.
+      mkdir -p "$REPO/$o"
+      all=$(find "$OUT/$o" -type f ! -name '*.gz' | wc -l)
+      new=$(rsync -rci --no-times --exclude='*.gz' "$OUT/$o" "$REPO/$o" | sed -n 's/^>f[^ ]* //p')
+      n=$(grep -c . <<<"$new"); differ=$((differ + n)); same=$((same + all - n))
+      [ "$n" = 0 ] || sed "s#^\(.*\)#installed    $o\1  (${N[$i]})#" <<<"$new"
+      files=$(cd "$OUT/$o" && find . -type f -name '*.gz' | sed "s#^\./#$o#" | sort)
+    elif [[ $o == */ ]]; then files=$(cd "$OUT/$o" && find . -type f | sed "s#^\./#$o#" | sort)
     else files=$o; fi
     for f in $files; do
       if [ ! -f "$OUT/$f" ]; then echo "NOT EMITTED  $f  (${N[$i]})"; differ=$((differ + 1)); status=1
