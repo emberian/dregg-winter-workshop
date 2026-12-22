@@ -44,6 +44,7 @@ public import Qsag.Protocol.Signing.FullAdaptiveEufCma
 public import Qsag.Protocol.Signing.ClosedGameGuardTeeth
 public import Qsag.Protocol.Signing.AdrsSeparationGuardTeeth
 public import Qsag.Protocol.Signing.HulsingMultiHopReduction
+public import Qsag.Protocol.Signing.JortsKeccakProfiles
 public import Qsag.Protocol.Signing.PreprocessingSeedSeparation
 public import Qsag.Protocol.Signing.FrontierCompact1122AndCorduroySecurity
 public import Qsag.Protocol.Credentials.AdvancedMpcAndCreds
@@ -143,6 +144,8 @@ public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf
 public import Qsag.Protocol.Credentials.BlindVcCollisionFinder
 public import Qsag.Protocol.Credentials.RepetitionCutAndChoose
 public import Qsag.Protocol.Credentials.BlindVcQromSecurity
+public import Qsag.Cred.BoundedCounterSplit
+public import Qsag.Cred.TabAllowance
 public import Qsag.Protocol.Aggregation.ClosedFsQromCompile
 public import Qsag.Protocol.Aggregation.ClosedWhirSchedule
 public import Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
