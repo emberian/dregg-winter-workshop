@@ -405,10 +405,10 @@ which side is stronger. None is fixed unless it says so.
   proves one layer sound to `(46 + 3 (Y + 11) + 2) / |S|` (`layer_sound`);
   `Dsig/Piop/KeccakGkrSound.lean` composes the output point, the layers and the input reduction
   (`keccakGkr_sound_rcs`) and, with Keccak's constants, `keccakGkr_24round_sound`
-  (`keccakGkrError b = 1697 + 73 b` for `b ≥ 4` instance bits). Compared by a test, not proved
-  (written 2026-12-22, not yet run): `crates/dsig-keccak-gkr/tests/lean_conformance.rs` compares
-  the closed forms of `wiring.rs` with the Lean transpose, and the constants and the error count
-  with the proofs' shapes. Not
+  (`keccakGkrError b = 1697 + 73 b` for `b ≥ 4` instance bits). Tested, not proved:
+  `crates/dsig-keccak-gkr/tests/lean_conformance.rs` compares the closed forms of `wiring.rs` with
+  the Lean transpose, and the constants and the error count with the shapes of real `Keccak24`
+  proofs (green on hbox, 3 of 3, origin/main `7b2e50983`, 2026-12-22). Not
   modelled: the checkpointed modes (`Keccak24Checkpointed`, compact, quarter: iota mixed by
   segment), the hiding variant (`zk.rs`), `eq_prefix_1600`, the generator draw of `s` (the model
   draws it from the challenge set), and Fiat–Shamir. `PortChecks.mle_blocks` covers the in-place
