@@ -165,8 +165,8 @@ changed byte of the proof by the second.
 | The program | 320,144 B, heap 27,824 of 32,768 |
 
 Of the 100 s: the table's code and tree 46.7 s, the hashing's check 25.8 s, the circuit's code and tree 18.3 s (in the prover's run, once a room
-otherwise), the second code and tree 9.8 s, the cells' check 4.1 s. The prover was that of `340a5c191`; the program was written from `main` of the same
-hour. What an accepted proof says of the binary proof is `TransparentOpeningAcceptedQueries.accepted_verifier` (above).
+otherwise), the second code and tree 9.8 s, the cells' check 4.1 s. The prover was that of `340a5c191`; `main`'s since `e3836b577` makes the same bytes with 6.9 GB less. The program was written from
+`main` of the same hour. A second run of the same prover on four shared threads made the same proof in 75.5 s. What an accepted proof says of the binary proof is `TransparentOpeningAcceptedQueries.accepted_verifier` (above).
 
 ### A real batch
 
