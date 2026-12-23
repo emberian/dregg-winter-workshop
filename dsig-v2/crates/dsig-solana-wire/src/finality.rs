@@ -186,9 +186,10 @@ pub fn quorum(signed: u64, total: u64) -> bool {
     2 * u128::from(total) < 3 * u128::from(signed)
 }
 
-/// The seats of `stake` when `of` equal seats stand for `total` (Lean `seats`), rounded down. None for an empty table.
+/// The seats of `stake` when `of` equal seats stand for `total` (Lean `seats`), rounded down: none in an empty table, and no more than `of` for a
+/// stake that is in the total.
 pub fn seats(of: u64, total: u64, stake: u64) -> u64 {
-    if total == 0 { 0 } else { (u128::from(stake) * u128::from(of) / u128::from(total)) as u64 }
+    if total == 0 { 0 } else { (u128::from(stake.min(total)) * u128::from(of) / u128::from(total)) as u64 }
 }
 
 /// The stake of a statement's signers as it is added up: each staker once, in ascending order of its key.
@@ -311,6 +312,7 @@ mod tests {
         }
         assert!(quorums > 100 && reached > 20, "{quorums} {reached}");
         assert_eq!((seats(10, 0, 5), seats(0, 9, 5), seats(u64::MAX, u64::MAX, u64::MAX)), (0, 0, u64::MAX));
+        assert_eq!((seats(u64::MAX, 1, u64::MAX), seats(7, 3, 9)), (u64::MAX, 7), "a stake above the total has all the seats and no more");
     }
 
     #[test]
