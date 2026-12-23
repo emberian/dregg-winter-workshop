@@ -174,14 +174,22 @@ impl Summary {
         let next = self.step_density(p, b.slot)?;
         let crossing = next.epoch != self.epoch;
         let early = p.in_seed_range(b.slot);
+        // This header is before the cutoff of the block's epoch, so it is that epoch's lock checkpoint so far (Lean `Params.parentEarly`).
+        let parent_early = crossing || self.slot_in_epoch < p.seed_cutoff;
         let (seed_eta, staking_root) = self.drawn_with(p, b.slot);
         Some(Summary {
             seed_eta,
             next_seed_eta: if early { h(self.next_seed_eta, b.vrf_out) } else { self.next_seed_eta },
             staking_root,
             next_staking_root: if crossing { b.parent_stakes } else { self.next_staking_root },
-            staking_lock: if crossing { self.next_lock } else { self.staking_lock },
-            next_lock: if early { b.parent_hash } else { self.next_lock },
+            staking_lock: if !crossing {
+                self.staking_lock
+            } else if next.epoch == self.epoch + 1 && self.slot_in_epoch >= p.seed_cutoff {
+                self.next_lock
+            } else {
+                b.parent_hash
+            },
+            next_lock: if parent_early { b.parent_hash } else { self.next_lock },
             last_vrf_out: b.vrf_out,
             boundaries: if self.passes(p, b.slot) { h(self.boundaries, self.record(b.parent_hash).leaf()) } else { self.boundaries },
             ..next
@@ -420,9 +428,17 @@ impl Tip {
         (self.summary.chain_length, self.summary.last_vrf_out, self.hash)
     }
 
-    /// The lock checkpoint of the epoch before `now`'s (Lean `anchorAt`).
+    /// The lock checkpoint of the epoch before `now`'s (Lean `anchorAt`): the chain's last block before that epoch's cutoff, which a tip
+    /// before it is itself (Lean `anchorAt_eq`).
     fn anchor(&self, p: &Params, now: u64) -> Root {
-        if p.epoch_of(now) == self.summary.epoch { self.summary.staking_lock } else { self.summary.next_lock }
+        let (e, s) = (p.epoch_of(now), &self.summary);
+        if e <= s.epoch {
+            s.staking_lock
+        } else if e == s.epoch + 1 && s.slot_in_epoch >= p.seed_cutoff {
+            s.next_lock
+        } else {
+            self.hash
+        }
     }
 }
 
