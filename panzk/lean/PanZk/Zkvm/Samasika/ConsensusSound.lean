@@ -5,7 +5,29 @@ import PanZk.Zkvm.Samasika.VrfThreshold
 /-!
 # What the Samasika rules give a chain
 
-* Seed freeze: past the cutoff of an epoch, blocks no longer move the seed of the next one.
+* Seed freeze (`next_epoch_seed_fixed`): past the cutoff of an epoch, blocks no longer move the seed or the stake of the
+  next one.
+* Chain growth (`chain_growth`): with messages delivered within `delay` slots, the honest chain grows by a block for
+  every isolated honest slot.
+* Short range (`short_range_persistence`): a reader keeps its chain, and with it every block up to the fork, against a
+  chain whose later blocks are all in slots won by producers off the rules. A fork after the cutoff is short-range for a
+  reader in the next epoch (`fork_after_cutoff_is_short_range`).
+* Long range (`honest_chain_beats_long_range_fork`): a chain whose minimum window density is above the slots won off the
+  rules in the ten sub-windows after the fork beats that fork, however long and dense the fork is later.
+
+## What is assumed
+
+The theorems are about the slots really won, by the integer threshold of `VrfThreshold`. How likely a margin is, given
+the honest fraction of the stake, is a statement about random VRF outputs and is NOT proved here. It enters as two named
+hypotheses, `ShortRangeMargin` and `LongRangeMargin`: comparisons between counts of won slots. Of the stake itself Lean
+has `split_list_never_gains`: dividing a stake into more keys does not raise its chance at a slot.
+
+`Delivery` is the network's delay bound together with the longest-chain rule for honest producers. `example_delivery`,
+`example_short_margin` and `example_long_margin` establish all three for one run of two producers.
+
+A lock checkpoint is a block hash that a chain carries, not a vote: no quorum signs it. It decides which rule applies.
+
+Not covered: honest producers building on both sides of a fork. The other chain has none of their blocks after it.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -366,5 +388,90 @@ theorem margin_beats_long_range_fork {p : Params} {mix : Dg → Dg → Dg} {seed
       ⟨replay p mix (genesis p seed stakes hash) fs, h₂⟩ = true :=
   honest_chain_beats_long_range_fork asc' last' slots m.measured m.over
     (Nat.lt_of_lt_of_le m.critical (floor_le_density m asc last kept)) long
+
+/-! ## A run, and what goes wrong otherwise
+
+Two producers on `toyParams`, a delay of one slot. The honest one, with 600 of 1000, wins every even slot. The other wins
+one slot in eight, and every slot from 50 on: by then its old stake is worth nothing and only its own fork counts it. -/
+
+def exampleProducers : List Producer :=
+  let out (b : Bool) : Dg := ⟨if b then 0#64 else BitVec.allOnes 64, 0#64, 0#64, 0#64⟩
+  [⟨600, true, fun t => out (t % 2 == 0)⟩, ⟨400, false, fun t => out (t % 8 == 7 || decide (50 ≤ t))⟩]
+
+theorem wins_example {stake total : Nat} (h : 0 < thresholdValue stake total) (c : Bool) :
+    wins ⟨if c then 0#64 else BitVec.allOnes 64, 0#64, 0#64, 0#64⟩ stake total = c := by
+  have h1 := threshold_lt stake total
+  have h2 : thresholdValue stake total ≤ 2 ^ 64 - 1 := by omega
+  cases c
+  · simpa [wins] using h2
+  · simpa [wins] using h
+
+theorem example_honest : won exampleProducers 1000 true = fun t => t % 2 == 0 := by
+  funext t
+  have h : 0 < thresholdValue 600 1000 := by decide +kernel
+  simp only [won, exampleProducers, List.any_cons, List.any_nil, wins_example h]
+  simp
+
+theorem example_off : won exampleProducers 1000 false = fun t => t % 8 == 7 || decide (50 ≤ t) := by
+  funext t
+  have h : 0 < thresholdValue 400 1000 := by decide +kernel
+  simp only [won, exampleProducers, List.any_cons, List.any_nil, wins_example h]
+  simp
+
+theorem example_delivery : Delivery 1 (won exampleProducers 1000 true) (fun t => t / 2 + 1) where
+  delay_pos := by decide
+  keeps t := by omega
+  extends_seen t h hw := by
+    rw [example_honest] at hw
+    have : t % 2 = 0 := by simpa using hw
+    omega
+
+theorem example_short_margin : ShortRangeMargin exampleProducers 1000 1 0 40 where
+  heard := by decide
+  more := by rw [example_honest, example_off]; decide +kernel
+
+theorem example_long_margin : LongRangeMargin toyParams exampleProducers 1000 1 1 100 10 where
+  measured := by decide
+  over := by decide
+  critical := by rw [example_off]; decide +kernel
+  every s _ h := by
+    rw [example_honest]
+    have hs : s < 41 := by
+      have : toyParams.subWindow 100 = 50 := rfl
+      have : windowLen = 10 := rfl
+      omega
+    have all : ∀ s, s < 41 → 10 ≤ slotsIn (isolated 1 fun t => t % 2 == 0) (s * toyParams.subWindowSlots)
+        (s * toyParams.subWindowSlots + toyParams.fullDensity) := by decide +kernel
+    exact all s hs
+
+/-- Blocks at the given slots, on parents called `name`. -/
+def exampleBlocks (name : Nat) (slots : List Nat) : List Block :=
+  slots.map fun t => ⟨t, Dg.zero, ⟨BitVec.ofNat 64 name, 0#64, 0#64, 0#64⟩, Dg.zero⟩
+
+def exampleChain (name : Nat) (slots : List Nat) : Tip :=
+  ⟨replay toyParams (fun x _ => x) (genesis toyParams Dg.zero Dg.zero Dg.zero) (exampleBlocks name slots),
+    ⟨BitVec.ofNat 64 name, 0#64, 0#64, 0#64⟩⟩
+
+/-- **A weak window before the fork.** The chain both share has no block for twelve sub-windows, so both minima are 0 for
+ever. After the fork the honest chain has 10 blocks in the critical window against 3, and still loses: the densities tie
+and the other chain, which fills every slot from 46 on, is longer. More honest blocks in the critical window alone are not
+enough; the honest chain's density must hold in every window. -/
+#tooth tooth_a_weak_window_before_the_fork :
+    let honest := exampleChain 1 (25 :: (List.range 38).map (2 * · + 26))
+    let fork := exampleChain 2 ([25, 27, 31, 35] ++ (List.range 55).map (· + 46))
+    let slots (l : List Nat) := blocksIn l 26 46
+    slots [25, 27, 31, 35] = 3 ∧ slots ((List.range 38).map (2 * · + 26)) = 10 ∧
+      shortRange toyParams 100 honest fork = false ∧ betterChain toyParams 100 fork honest = true := by decide +kernel
+
+/-- **The run itself.** The fork leaves at genesis, is longer at slot 100, 58 blocks against 51, and loses. -/
+#tooth tooth_a_longer_fork_loses :
+    let honest := exampleChain 1 ((List.range 50).map (2 * · + 2))
+    let fork := exampleChain 2 ([7, 15, 23, 31, 39, 47] ++ (List.range 51).map (· + 50))
+    honest.summary.chainLength = 51 ∧ fork.summary.chainLength = 58 ∧
+      betterChain toyParams 100 honest fork = true := by decide +kernel
+
+#assert_std_axioms chain_growth short_range_persistence fork_after_cutoff_is_short_range
+  honest_chain_beats_long_range_fork margin_beats_long_range_fork example_delivery example_short_margin
+  example_long_margin tooth_a_weak_window_before_the_fork tooth_a_longer_fork_loses
 
 end PanZk.Zkvm.Samasika
