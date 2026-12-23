@@ -183,17 +183,17 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with seed e4
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with stakes e5
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextStakes e6
-  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with lock e7
+  bstep cut e8
+  refine SemBWP.step (locksM_bwp (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) e3 e8 k1) ?_
+  intro lk _ _ _ ⟨_, ⟨_, _⟩, e7, e12⟩
   refine SemBWP.step (leadM_bwp hs (by wlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) k0 k1) ?_
   intro vw _ _ _ ⟨_, ⟨hv₁, hv₂⟩, drew⟩
   have ⟨_, _, _, _⟩ := hv₁
   have ⟨_, _, _, _⟩ := hv₂
-  bstep cut e8
   refine (SemBWP.of_semWP (wp_ltW (by wlt) (by wlt))).step ?_
   intro early _ _ _ ⟨_, _, _, e9⟩
   bfrag hashD_bwp hs (by dlt) (by dlt) with mixed e10
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextSeed e11
-  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextLock e12
   refine SemBWP.step (boundaryM_bwp hs (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) k0) ?_
   intro bdy _ _ _ ⟨_, hbd, eb, qb⟩
   refine SemBWP.step (chainM_bwp hs _ (by dlt)
@@ -247,20 +247,23 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
   -- The block.
   have h2 : V n.id = a1 := (by assumption : V n.id = V 1).trans e1
   rw [HW.blocks_v, dw0 k0] at e1' e13
-  rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e7 e15 e16
-  rw [e9, maskOf_getLsbD_zero, e8] at e11 e12
-  have sl : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩).clock.b = V t.a.id := tick.slot_
-  have sm : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩).summary =
+  rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e15 e16
+  rw [e9, maskOf_getLsbD_zero, e8] at e11
+  have sl : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vw.1, ledger, bdy⟩).clock.b = V t.a.id := tick.slot_
+  have sm : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vw.1, ledger, bdy⟩).summary =
       step ssqParams H (h.v V).summary ⟨(V t.a.id).toNat, vw.1.v V, DW.v V (dwAt 2), taken.v V⟩ := by
-    have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩)
+    have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vw.1, ledger, bdy⟩)
     have ep : (V t.b.id).toNat = ssqParams.epochOf (V t.a.id).toNat := by rw [← e17]; exact tick.epoch
     have pl : (V t.c.id).toNat = (V t.a.id).toNat % ssqParams.slotsPerEpoch := by rw [← e18]; exact tick.place
     have cross : (ssqParams.epochOf (V t.a.id).toNat ≠ (h.v V).summary.epoch) ↔ ¬ V t.b.id = V h.clock.c.id := by
       rw [← ep, ← BitVec.toNat_inj]; exact Iff.rfl
     have range : ssqParams.inSeedRange (V t.a.id).toNat = decide ((V t.c.id).toNat < 688128) := by
       unfold Params.inSeedRange; rw [← pl]; rfl
-    unfold step
-    simp only [ts, range, cross]
+    have nxt : (ssqParams.epochOf (V t.a.id).toNat = (h.v V).summary.epoch + 1) ↔ (V t.b.id).toNat = (V h.clock.c.id).toNat + 1 := by
+      rw [← ep]; exact Iff.rfl
+    have sc : ssqParams.seedCutoff = 688128 := rfl
+    unfold step Params.parentEarly
+    simp only [ts, range, cross, nxt]
     unfold Head.summary HW.v
     dsimp only
     rw [e4, e5, e6, e7, e11, e12, e10.1, eb]
@@ -268,9 +271,11 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
       fun x => by simp [boundaryLeaf]
     by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 688128 <;>
       by_cases w : ssqParams.subWindow (V h.clock.b.id).toNat < ssqParams.subWindow (V t.a.id).toNat <;>
-      simp [c, k, w, Params.passes, bl, DW.v]
+      by_cases pk : (V h.clock.d.id).toNat < 688128 <;>
+      by_cases nx : (V t.b.id).toNat = (V h.clock.c.id).toNat + 1 <;>
+      simp [c, k, w, pk, nx, sc, Params.passes, bl, DW.v]
   have link : Link H Q (DW.v V (dwAt 2)) (r₁.v V) (h.v V)
-      (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩) (taken.v V) := by
+      (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vw.1, ledger, bdy⟩) (taken.v V) := by
     obtain ⟨i, drew⟩ := drew
     refine ⟨⟨e1'.2, e1'.1.symm.trans e2⟩, ⟨e13.2, e13.1.symm⟩, ?_, ?_, ?_, nonce.v V, e19.2, ?_, vw.2.v V, i, ?_, ?_⟩
     · rw [sl]; exact tick.later
@@ -286,7 +291,7 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
       rw [c7, dw0 k0, k0, e20.1, e19.1] at e21
       exact e21
   have tp : [h.ledger, ledger, o, (⟨o₀, zero, zero, zero⟩ : DW)].map (DW.v V) =
-      tapeOf (h.v V) (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩) (taken.v V) := by
+      tapeOf (h.v V) (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vw.1, ledger, bdy⟩) (taken.v V) := by
     show [h.ledger.v V, ledger.v V, o.v V, (⟨V o₀.id, V zero.id, V zero.id, V zero.id⟩ : Dg)] =
       [h.ledger.v V, ledger.v V] ++ (if (cw'.1.v V).c = V h.clock.c.id then [Dg.zero, Dg.zero]
         else [taken.v V, ⟨(cw'.1.v V).c, 0#64, 0#64, 0#64⟩])

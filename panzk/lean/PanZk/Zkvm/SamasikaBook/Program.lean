@@ -138,6 +138,20 @@ def boundaryM (pre c bd : DW) (slot zero : W .u64) : SemM DW := do
     hashD bd leaf)
   muxD pass next bd
 
+/-- The two lock checkpoints after a block of epoch `e` on the header under `pre`, whose clock is `c` (`Samasika.step`). A header before its
+epoch's cutoff is that epoch's checkpoint so far, and `pre` names it. `same` says that `e` is the header's own epoch. -/
+def locksM (pre c lock nextLock : DW) (e : W .u64) (same : W .mask) (cut one : W .u64) : SemM (DW × DW) := do
+  let early ← c.d <w cut
+  let inner ← muxD early pre nextLock
+  let below ← c.c <w e
+  let prev ← e -w one
+  let next ← prev === c.c
+  let inner₂ ← muxD next inner pre
+  let cross ← muxD below inner₂ pre
+  let lock' ← muxD same lock cross
+  let nextLock' ← muxD same inner pre
+  pure (lock', nextLock')
+
 /-- The VRF's output at `slot` under `seed`, for a key of the table `stakes` that wins with it. -/
 def drawM (seed stakes : DW) (slot zero one : W .u64) : SemM DW := do
   let sk ← cellM 22
@@ -176,14 +190,13 @@ def blockProg : SemM (W .u64) := do
   let seed ← muxD same h.seed h.nextSeed
   let stakes ← muxD same h.stakes h.nextStakes
   let nextStakes ← muxD same h.nextStakes taken
-  let lock ← muxD same h.lock h.nextLock
+  let cut ← constW 688128#64
+  let (lock, nextLock) ← locksM pre h.clock h.lock h.nextLock t.b same cut one
   let vrf ← drawM seed stakes t.a zero one
   -- The next epoch's seed takes this output in only before the cutoff.
-  let cut ← constW 688128#64
   let early ← t.c <w cut
   let mixed ← hashD h.nextSeed vrf
   let nextSeed ← muxD early mixed h.nextSeed
-  let nextLock ← muxD early pre h.nextLock
   let boundaries ← boundaryM pre h.clock h.boundaries t.a zero
   let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
   let r₁ ← chainM z h'.blocks

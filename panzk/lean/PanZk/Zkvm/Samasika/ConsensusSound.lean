@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.Samasika.ForkChoice
+import PanZk.Zkvm.Samasika.Lock
 import PanZk.Zkvm.Samasika.VrfThreshold
 
 /-!
@@ -10,8 +10,8 @@ import PanZk.Zkvm.Samasika.VrfThreshold
 * Chain growth (`chain_growth`): with messages delivered within `delay` slots, the honest chain grows by a block for
   every isolated honest slot.
 * Short range (`short_range_persistence`): a reader keeps its chain, and with it every block up to the fork, against a
-  chain whose later blocks are all in slots won by producers off the rules. A fork after the cutoff is short-range for a
-  reader in the next epoch (`fork_after_cutoff_is_short_range`).
+  chain whose later blocks are all in slots won by producers off the rules. Which forks are short-range, and that they
+  are drawn with one seed, is in `Lock`.
 * Long range (`honest_chain_beats_long_range_fork`): a chain whose minimum window density is above the slots won off the
   rules in the ten sub-windows after the fork beats that fork, however long and dense the fork is later.
 
@@ -28,7 +28,8 @@ given the honest fraction of the stake, is in `MarginOdds` (the fraction of unif
 
 A lock checkpoint is a block hash that a chain carries, not a vote: no quorum signs it. It decides which rule applies.
 
-Not covered: honest producers building on both sides of a fork. The other chain has none of their blocks after it.
+The chain compared with has, after the fork, only blocks by producers off the rules. `Execution` has producers on the
+rules on both sides of a fork, and what then stands for these hypotheses.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -55,14 +56,14 @@ theorem pastCutoff_of_slot {p : Params} {e : Nat} {b : Block} (h : e * p.slotsPe
   · rw [Params.inSeedRange, hr, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
     exact decide_eq_false (by omega)
 
-/-- Blocks past the cutoff leave the epoch and everything the next epoch starts from as they were. -/
+/-- Blocks past the cutoff leave the epoch, and the seed and the stake the next epoch starts from, as they were. -/
 theorem replay_past_cutoff {p : Params} {mix : Dg → Dg → Dg} {bs : List Block} {s : SamasikaSummary}
     (h : ∀ b, b ∈ bs → PastCutoff p s.epoch b) :
     let r := replay p mix s bs
     r.epoch = s.epoch ∧ r.nextSeedEta = s.nextSeedEta ∧ r.nextStakingRoot = s.nextStakingRoot ∧
-      r.nextLock = s.nextLock ∧ r.stakingLock = s.stakingLock := by
+      r.stakingLock = s.stakingLock := by
   induction bs generalizing s with
-  | nil => exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  | nil => exact ⟨rfl, rfl, rfl, rfl⟩
   | cons b bs ih =>
     obtain ⟨he, hr⟩ := h b (by simp)
     have e1 : (step p mix s b).epoch = s.epoch := he
@@ -76,8 +77,8 @@ theorem next_epoch_seed_fixed {p : Params} {mix : Dg → Dg → Dg} {s : Samasik
     (hb : p.epochOf b.slot ≠ s.epoch) (hc : p.epochOf c.slot ≠ s.epoch) :
     (replay p mix s (bs ++ [b])).seedEta = (replay p mix s (cs ++ [c])).seedEta ∧
       (replay p mix s (bs ++ [b])).stakingRoot = (replay p mix s (cs ++ [c])).stakingRoot := by
-  obtain ⟨e1, s1, r1, _, _⟩ := replay_past_cutoff (mix := mix) hbs
-  obtain ⟨e2, s2, r2, _, _⟩ := replay_past_cutoff (mix := mix) hcs
+  obtain ⟨e1, s1, r1, _⟩ := replay_past_cutoff (mix := mix) hbs
+  obtain ⟨e2, s2, r2, _⟩ := replay_past_cutoff (mix := mix) hcs
   simp only [replay_append]
   generalize replay p mix s bs = u at *
   generalize replay p mix s cs = v at *
@@ -292,33 +293,6 @@ theorem replay_same_epoch {p : Params} {mix : Dg → Dg → Dg} {bs : List Block
     have := ih (s := step p mix s b) fun c hc => e1 ▸ h c (by simp [hc])
     simpa [replay, step, stepDensity, e] using this
 
-/-- What a reader in the epoch after `s`'s finds as the anchor, whether the chain has reached that epoch or not. -/
-theorem anchor_after_cutoff {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary} {bs cs : List Block} {now : Nat}
-    (hbs : ∀ b, b ∈ bs → PastCutoff p s.epoch b) (hn : p.epochOf now ≠ s.epoch)
-    (hcs : ∀ b, b ∈ cs → p.epochOf b.slot = p.epochOf now) :
-    anchorAt p now (replay p mix s (bs ++ cs)) = s.nextLock := by
-  obtain ⟨e, _, _, l, _⟩ := replay_past_cutoff (mix := mix) hbs
-  rw [replay_append]
-  generalize replay p mix s bs = u at *
-  cases cs with
-  | nil => simp [replay, anchorAt, e, hn, l]
-  | cons c cs =>
-    have hc := hcs c (by simp)
-    have e1 : (step p mix u c).epoch = p.epochOf now := hc
-    obtain ⟨e2, l2⟩ := replay_same_epoch (p := p) (mix := mix) (bs := cs) (s := step p mix u c)
-      fun b hb => (hcs b (by simp [hb])).trans e1.symm
-    have l3 : (step p mix u c).stakingLock = u.nextLock := by simp [step, hc, e, hn]
-    change anchorAt p now (replay p mix (step p mix u c) cs) = _
-    rw [anchorAt, ite_eq_left (by rw [e2, e1]), l2, l3, l]
-
-/-- **A fork after the cutoff is short-range** for a reader in the next epoch. -/
-theorem fork_after_cutoff_is_short_range {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary}
-    {bs cs bs' cs' : List Block} {now : Nat} {h₁ h₂ : Dg} (hn : p.epochOf now ≠ s.epoch)
-    (hbs : ∀ b, b ∈ bs → PastCutoff p s.epoch b) (hcs : ∀ b, b ∈ cs → p.epochOf b.slot = p.epochOf now)
-    (hbs' : ∀ b, b ∈ bs' → PastCutoff p s.epoch b) (hcs' : ∀ b, b ∈ cs' → p.epochOf b.slot = p.epochOf now) :
-    shortRange p now ⟨replay p mix s (bs ++ cs), h₁⟩ ⟨replay p mix s (bs' ++ cs'), h₂⟩ = true :=
-  shortRange_iff.mpr ((anchor_after_cutoff hbs hn hcs).trans (anchor_after_cutoff hbs' hn hcs').symm)
-
 /-! ## Long range -/
 
 /-- The first slot of the critical window: the first sub-window that starts after the fork. -/
@@ -484,7 +458,7 @@ enough; the honest chain's density must hold in every window. -/
     honest.summary.chainLength = 51 ∧ fork.summary.chainLength = 58 ∧
       betterChain toyParams 100 honest fork = true := by decide +kernel
 
-#assert_std_axioms chain_growth short_range_persistence fork_after_cutoff_is_short_range
+#assert_std_axioms chain_growth short_range_persistence
   honest_chain_beats_long_range_fork margin_beats_long_range_fork example_delivery example_short_margin
   example_long_margin tooth_a_weak_window_before_the_fork tooth_a_longer_fork_loses
 

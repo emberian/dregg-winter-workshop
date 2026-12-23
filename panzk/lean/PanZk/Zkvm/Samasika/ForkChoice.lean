@@ -6,8 +6,8 @@ import PanZk.Zkvm.Samasika.WindowDensity
 
 Two tips are compared at the reader's clock slot `now`; a tip later than `now` is not a candidate.
 
-* `anchorAt`: the lock checkpoint of the epoch before `now`'s, as the summary has it. Tips with equal
-  anchors count as a short-range fork.
+* `anchorAt`: the lock checkpoint of the epoch before `now`'s, as the tip's chain has it: its last block before that
+  epoch's cutoff. Tips with equal anchors count as a short-range fork.
 * Short range: the longer chain. Long range: the higher minimum window density at `now`, then the longer chain. Ties go
   to the larger last VRF output, then to the larger hash.
 
@@ -37,12 +37,15 @@ set_option autoImplicit false
 def tieRank (t : Tip) : Nat :=
   (t.summary.chainLength * 2 ^ 256 + dgNat t.summary.lastVrfOut) * 2 ^ 256 + dgNat t.hash
 
-/-- The lock checkpoint of the epoch before `now`'s. -/
-def anchorAt (p : Params) (now : Nat) (s : SamasikaSummary) : Dg :=
-  if p.epochOf now = s.epoch then s.stakingLock else s.nextLock
+/-- The lock checkpoint of the epoch before `now`'s, as the tip's chain has it: its last block before that epoch's
+cutoff. A tip of that epoch that is before the cutoff, or of an earlier one, is that block itself. -/
+def anchorAt (p : Params) (now : Nat) (t : Tip) : Dg :=
+  if p.epochOf now ≤ t.summary.epoch then t.summary.stakingLock
+  else if p.epochOf now = t.summary.epoch + 1 ∧ ¬ t.summary.slotInEpoch < p.seedCutoff then t.summary.nextLock
+  else t.hash
 
 def shortRange (p : Params) (now : Nat) (a b : Tip) : Bool :=
-  decide (anchorAt p now a.summary = anchorAt p now b.summary)
+  decide (anchorAt p now a = anchorAt p now b)
 
 /-- `a` is strictly better than `b`. -/
 def betterChain (p : Params) (now : Nat) (a b : Tip) : Bool :=
@@ -66,7 +69,7 @@ theorem tieRank_of_longer {a b : Tip} (h : a.summary.chainLength < b.summary.cha
   unfold tieRank; omega
 
 theorem shortRange_iff {p : Params} {now : Nat} {a b : Tip} :
-    shortRange p now a b = true ↔ anchorAt p now a.summary = anchorAt p now b.summary := decide_eq_true_iff
+    shortRange p now a b = true ↔ anchorAt p now a = anchorAt p now b := decide_eq_true_iff
 
 theorem better_short {p : Params} {now : Nat} {a b : Tip} (h : shortRange p now a b = true) :
     betterChain p now a b = true ↔ tieRank b < tieRank a := by simp [betterChain, h]

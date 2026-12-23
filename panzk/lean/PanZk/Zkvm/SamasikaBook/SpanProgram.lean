@@ -188,14 +188,13 @@ def stepProg : SemM (W .u64) := do
   let seed ← muxD same h.seed h.nextSeed
   let stakes ← muxD same h.stakes h.nextStakes
   let nextStakes ← muxD same h.nextStakes taken
-  let lock ← muxD same h.lock h.nextLock
+  let cut ← constW 688128#64
+  let (lock, nextLock) ← locksM pre h.clock h.lock h.nextLock t.b same cut one
   let (vrf, w) ← leadM p seed stakes t.a t.b t.c zero one
   -- The next epoch's seed takes this output in only before the cutoff.
-  let cut ← constW 688128#64
   let early ← t.c <w cut
   let mixed ← hashD h.nextSeed vrf
   let nextSeed ← muxD early mixed h.nextSeed
-  let nextLock ← muxD early pre h.nextLock
   let boundaries ← boundaryM pre h.clock h.boundaries t.a zero
   let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
   let r₁ ← chainM z h'.blocks

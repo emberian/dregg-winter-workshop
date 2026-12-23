@@ -170,7 +170,7 @@ theorem drawn_same_epoch {p : Params} {mix : Dg → Dg → Dg} {bs : List Block}
 theorem drawn_next_epoch {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary} {early late : List Block}
     (h1 : ∀ b, b ∈ early → PastCutoff p s.epoch b) (h2 : ∀ b, b ∈ late → p.epochOf b.slot = s.epoch + 1) (some_ : late ≠ []) :
     (replay p mix s (early ++ late)).seedEta = s.nextSeedEta ∧ (replay p mix s (early ++ late)).stakingRoot = s.nextStakingRoot := by
-  obtain ⟨e, a, b, _, _⟩ := replay_past_cutoff (mix := mix) h1
+  obtain ⟨e, a, b, _⟩ := replay_past_cutoff (mix := mix) h1
   rw [replay_append]
   generalize replay p mix s early = u at *
   match late, some_ with
@@ -223,28 +223,31 @@ theorem fork_draws_alike {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSumm
     obtain ⟨z, w⟩ := (one hc nc).2 (same ▸ e)
     exact ⟨x.trans z.symm, y.trans w.symm⟩
 
-/-- **Chains that are compared by density parted long ago.** Two chains leave `s`, with no block later than `now`. If their lock checkpoints differ for a reader at
-`now`, more than `quiet` slots have passed since. -/
-theorem long_range_is_old {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary} {bs cs : List Block} {now : Nat} {h₁ h₂ : Dg}
-    (at_ : s.epoch = p.epochOf s.globalSlot) (since : s.globalSlot ≤ now) (hb : Ascending s.globalSlot bs) (hc : Ascending s.globalSlot cs)
-    (nb : ∀ x, x ∈ bs → x.slot ≤ now) (nc : ∀ x, x ∈ cs → x.slot ≤ now)
-    (long : shortRange p now ⟨replay p mix s bs, h₁⟩ ⟨replay p mix s cs, h₂⟩ = false) : s.globalSlot + p.quiet < now := by
-  refine Nat.lt_of_not_le fun near => ?_
-  have one : ∀ {l : List Block}, Ascending s.globalSlot l → (∀ x, x ∈ l → x.slot ≤ now) →
-      anchorAt p now (replay p mix s l) = if p.epochOf now = s.epoch then s.stakingLock else s.nextLock := by
-    intro l asc nl
-    rcases quiet_slot since near with e | ⟨e, cut⟩
-    · have ⟨h1, h2⟩ := replay_same_epoch (p := p) (mix := mix) (bs := l) (s := s) fun y hy => by
-        have a : p.epochOf s.globalSlot ≤ p.epochOf y.slot := Nat.div_le_div_right (Nat.le_of_lt (later_slots asc y hy))
-        have b : p.epochOf y.slot ≤ p.epochOf now := Nat.div_le_div_right (nl y hy)
-        omega
-      rw [anchorAt, h1, ite_eq_left (e.trans at_.symm), ite_eq_left (e.trans at_.symm), h2]
-    · obtain ⟨early, late, rfl, h1, h2⟩ := split_at_epoch cut asc fun y hy => Nat.le_trans (nl y hy) near
-      rw [← at_] at h1 h2 e
-      rw [anchor_after_cutoff h1 (by omega) fun y hy => (h2 y hy).trans e.symm, ite_eq_right (by omega)]
-  have : shortRange p now ⟨replay p mix s bs, h₁⟩ ⟨replay p mix s cs, h₂⟩ = true :=
-    shortRange_iff.mpr ((one hb nb).trans (one hc nc).symm)
-  rw [this] at long
+/-- **Chains that are compared by density parted long ago.** Two chains whose blocks name their parents have the blocks `pre` in common, and no
+block later than `now`. If a reader at `now` finds them long-range, one of them has, after `pre`, a block before the cutoff of the epoch before
+`now`'s: more than `quiet` slots old. -/
+theorem long_range_is_old {p : Params} {mix : Dg → Dg → Dg} {name : List Block → Dg} {seed stakes : Dg} {pre bs cs : List Block} {now : Nat}
+    (ab : Ascending 0 (pre ++ bs)) (lb : Linked name [] (pre ++ bs)) (ac : Ascending 0 (pre ++ cs)) (lc : Linked name [] (pre ++ cs))
+    (hb : (tipOf p mix name seed stakes (pre ++ bs)).summary.globalSlot ≤ now)
+    (hc : (tipOf p mix name seed stakes (pre ++ cs)).summary.globalSlot ≤ now)
+    (long : shortRange p now (tipOf p mix name seed stakes (pre ++ bs)) (tipOf p mix name seed stakes (pre ++ cs)) = false) :
+    ∃ x, (x ∈ bs ∨ x ∈ cs) ∧ x.slot + p.quiet < now := by
+  refine Classical.byContradiction fun no => ?_
+  have lo := p.epoch_lo now
+  have C := p.seedCutoff_le
+  have none : ∀ l : List Block, (∀ x, x ∈ l → x ∈ bs ∨ x ∈ cs) → startOf p now (pre ++ l) = startOf p now pre := by
+    intro l sub
+    have e : l.filter (fun b => p.beforeLock (p.epochOf now) b.slot) = [] := by
+      refine List.filter_eq_nil_iff.mpr fun x hx => ?_
+      have far : ¬ x.slot + p.quiet < now := fun h => no ⟨x, sub x hx, h⟩
+      simp only [Params.beforeLock, decide_eq_true_eq]
+      unfold Params.quiet at far
+      omega
+    unfold startOf
+    rw [List.filter_append, e, List.append_nil]
+  have same : startOf p now (pre ++ bs) = startOf p now (pre ++ cs) :=
+    (none bs fun _ h => .inl h).trans (none cs fun _ h => .inr h).symm
+  rw [shortRange_of_same_start ab lb ac lc hb hc same] at long
   exact absurd long (by decide)
 
 /-- **Then the window that decides is over.** The stretch in which honest producers may still be on both sides (`sCG + delay`), the wait for a sub-window and a

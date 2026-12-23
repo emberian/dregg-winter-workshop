@@ -14,10 +14,14 @@ seeds, the two staking roots, the two lock checkpoints, eleven sub-window counts
   completed, and `minWindowDensity` takes the minimum with their sum (`projectedMin`).
 * The block of a new epoch moves `nextSeedEta`, `nextStakingRoot` and `nextLock` to `seedEta`, `stakingRoot` and
   `stakingLock`. A slot is won against the seed and the root of the state *after* that move.
-* `nextSeedEta` and `nextLock` move only in the first `seedCutoff` slots of an epoch.
+* `nextSeedEta` moves only in the first `seedCutoff` slots of an epoch.
 
-A lock checkpoint is the hash of the parent of the last block before the cutoff. A chain's length says nothing about
-where it left another chain, and equal lock checkpoints do (`ForkChoice`).
+An epoch's lock checkpoint is the chain's last block before that epoch's cutoff, as in Ouroboros Samasika (ePrint
+2020/352, section 7.7): the next epoch's seed is gathered from exactly the blocks up to it. A block cannot hold its own
+hash, so the block after it records it (`nextLock`), and a tip that is itself before the cutoff is its own checkpoint
+(`ForkChoice.anchorAt`). Mina's code records the parent of the last block of the seed range instead, and two chains
+with that in common can differ in the last block and so in the seed (`ForkChoice.tooth_parent_as_lock`). A chain's
+length says nothing about where it left another chain, and equal lock checkpoints do.
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -92,9 +96,9 @@ def Params.inSeedRange (p : Params) (slot : Nat) : Bool := decide (slot % p.slot
   stakingRoot : Dg
   /-- The stake snapshotted at this epoch's first block, drawn with in the next. -/
   nextStakingRoot : Dg
-  /-- The previous epoch's lock checkpoint. -/
+  /-- The previous epoch's lock checkpoint: the chain's last block before that epoch's cutoff. -/
   stakingLock : Dg
-  /-- This epoch's lock checkpoint so far. -/
+  /-- This epoch's lock checkpoint as far as the blocks before this one: the last of them before this epoch's cutoff. -/
   nextLock : Dg
   /-- Eleven counts, the current sub-window first. -/
   subWindows : List Nat
@@ -150,6 +154,11 @@ def boundaryLeaf (mix : Dg → Dg → Dg) (hash : Dg) (length slot : Nat) : Dg :
 def Params.passes (p : Params) (s : SamasikaSummary) (slot : Nat) : Bool :=
   decide (p.subWindow s.globalSlot < p.subWindow slot)
 
+/-- The parent of a block at `slot` is before the cutoff of that slot's epoch: it is of an earlier epoch, or of the first
+`seedCutoff` slots of this one. -/
+def Params.parentEarly (p : Params) (s : SamasikaSummary) (slot : Nat) : Bool :=
+  decide (p.epochOf slot ≠ s.epoch) || decide (s.slotInEpoch < p.seedCutoff)
+
 /-- One block. `mix` folds a VRF output into the gathered seed, and a boundary record into the chain of them. -/
 def step (p : Params) (mix : Dg → Dg → Dg) (s : SamasikaSummary) (b : Block) : SamasikaSummary :=
   let crossing := p.epochOf b.slot ≠ s.epoch
@@ -158,8 +167,10 @@ def step (p : Params) (mix : Dg → Dg → Dg) (s : SamasikaSummary) (b : Block)
     nextSeedEta := if p.inSeedRange b.slot then mix s.nextSeedEta b.vrfOut else s.nextSeedEta
     stakingRoot := if crossing then s.nextStakingRoot else s.stakingRoot
     nextStakingRoot := if crossing then b.parentStakes else s.nextStakingRoot
-    stakingLock := if crossing then s.nextLock else s.stakingLock
-    nextLock := if p.inSeedRange b.slot then b.parentHash else s.nextLock
+    stakingLock := if crossing then
+        (if p.epochOf b.slot = s.epoch + 1 ∧ ¬ s.slotInEpoch < p.seedCutoff then s.nextLock else b.parentHash)
+      else s.stakingLock
+    nextLock := if p.parentEarly s b.slot then b.parentHash else s.nextLock
     lastVrfOut := b.vrfOut
     boundaries := if p.passes s b.slot then
         mix s.boundaries (boundaryLeaf mix b.parentHash s.chainLength s.globalSlot)

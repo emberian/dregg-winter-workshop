@@ -10,7 +10,7 @@ import PanZk.Zkvm.SemVmBookDigest
   under the root before, by a block whose VRF output won its slot against the seed and the stakes of the slot's epoch.
 * `one_output`: a place of the stake table has one VRF output for a seed and a slot, whoever makes the proof: two blocks of one win
   carry the same `lastVrfOut`.
-* `OneBlock.frozen`: past the cutoff a block changes neither the next epoch's seed nor its lock checkpoint.
+* `OneBlock.frozen`: past the cutoff a block does not change the next epoch's seed.
 -/
 
 namespace PanZk.Zkvm.Samasika.Book
@@ -105,15 +105,14 @@ theorem one_output (nb : ¬ Broken H Q) {seed stakes out out' pk pk' : Dg} {slot
 
 theorem OneBlock.frozen {pre post : Dg} {outs : List Word} (h : OneBlock H Q pre post outs) :
     ∃ a b : Head, Opens H Q a pre ∧ Opens H Q b post ∧
-      (ssqParams.inSeedRange b.clock.b.toNat = false → b.nextSeed = a.nextSeed ∧ b.nextLock = a.nextLock) := by
+      (ssqParams.inSeedRange b.clock.b.toNat = false → b.nextSeed = a.nextSeed) := by
   obtain ⟨a, b, slot, stakes, oa, ob, _, e, _⟩ := h
   refine ⟨a, b, oa, ob, fun late => ?_⟩
   have hs : b.clock.b.toNat = slot.toNat := congrArg SamasikaSummary.globalSlot e
   have hn := congrArg SamasikaSummary.nextSeedEta e
-  have hl := congrArg SamasikaSummary.nextLock e
   rw [hs] at late
-  simp only [step, late, Bool.false_eq_true, ite_false] at hn hl
-  exact ⟨hn, hl⟩
+  simp only [step, late, Bool.false_eq_true, ite_false] at hn
+  exact hn
 
 /-- The digest that names the state book in a statement. -/
 def samasikaBookDigest : List UInt8 :=

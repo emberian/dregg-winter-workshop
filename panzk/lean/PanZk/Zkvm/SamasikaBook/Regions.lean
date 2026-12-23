@@ -111,6 +111,56 @@ theorem boundaryM_bwp (hs : IsComp H Q sponge) {pre c bd : DW} {slot zero : W .u
     rw [(h4 t).1] at q
     exact ⟨(h4 t).2, q⟩
 
+/-- The epoch after: without the wrap of a word. -/
+theorem next_epoch_iff (x c : Word) : x.toNat = c.toNat + 1 ↔ c.toNat < x.toNat ∧ x - 1#64 = c := by
+  have hx := x.isLt
+  have hc := c.isLt
+  constructor
+  · intro h
+    refine ⟨by omega, BitVec.eq_of_toNat_eq ?_⟩
+    rw [BitVec.toNat_sub]
+    simp only [BitVec.toNat_ofNat]
+    omega
+  · rintro ⟨_, e⟩
+    have := congrArg BitVec.toNat e
+    rw [BitVec.toNat_sub] at this
+    simp only [BitVec.toNat_ofNat] at this
+    omega
+
+/-- **The lock checkpoints' half of a step.** -/
+theorem locksM_bwp {pre c lock nextLock : DW} {e : W .u64} {same : W .mask} {cut one : W .u64} (hp : pre.Lt n) (hc : c.Lt n) (hl : lock.Lt n)
+    (hn : nextLock.Lt n) (he : e.id < n) (hsm : same.id < n) (hcut : cut.id < n) (ho : one.id < n)
+    (sm : V same.id = maskOf (decide (V e.id = V c.c.id))) (ct : V cut.id = 688128#64) (o : V one.id = 1#64) :
+    SemBWP mem sponge CallOk V g true n es (locksM pre c lock nextLock e same cut one) (fun x n' _ => n ≤ n' ∧ (x.1.Lt n' ∧ x.2.Lt n') ∧
+      x.1.v V = (if V e.id = V c.c.id then lock.v V else
+        if (V e.id).toNat = (V c.c.id).toNat + 1 ∧ ¬ (V c.d.id).toNat < 688128 then nextLock.v V else pre.v V) ∧
+      x.2.v V = (if ¬ V e.id = V c.c.id ∨ (V c.d.id).toNat < 688128 then pre.v V else nextLock.v V)) := by
+  obtain ⟨_, _, _, _⟩ := hp
+  obtain ⟨_, _, _, _⟩ := hc
+  obtain ⟨_, _, _, _⟩ := hl
+  obtain ⟨_, _, _, _⟩ := hn
+  unfold locksM
+  refine (SemBWP.of_semWP (wp_ltW (by wlt) (by wlt))).step ?_
+  intro early _ _ _ ⟨_, _, _, h1⟩
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with inner h2
+  refine (SemBWP.of_semWP (wp_ltW (by wlt) (by wlt))).step ?_
+  intro below _ _ _ ⟨_, _, _, h3⟩
+  bstep prev h4
+  bstep next h5
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with inner₂ h6
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with cross h7
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with lock' h8
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextLock' h9
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt⟩, ?_, ?_⟩
+  · have nx := next_epoch_iff (V e.id) (V c.c.id)
+    show lock'.v V = _
+    rw [h8, sm, maskOf_getLsbD_zero, h7, h3, maskOf_getLsbD_zero, h6, h5, maskOf_getLsbD_zero, h4, o, h2, h1, maskOf_getLsbD_zero, ct]
+    by_cases a : V e.id = V c.c.id <;> by_cases b : (V c.c.id).toNat < (V e.id).toNat <;> by_cases d : V e.id - 1#64 = V c.c.id <;>
+      by_cases k : (V c.d.id).toNat < 688128 <;> simp [a, b, d, k, nx]
+  · show nextLock'.v V = _
+    rw [h9, sm, maskOf_getLsbD_zero, h2, h1, maskOf_getLsbD_zero, ct]
+    by_cases a : V e.id = V c.c.id <;> by_cases k : (V c.d.id).toNat < 688128 <;> simp [a, k]
+
 /-- **The draw**: what comes back is a winning output of a key of the table. -/
 theorem drawM_bwp (hs : IsComp H Q sponge) {seed stakes : DW} {slot zero one : W .u64} (h₁ : seed.Lt n) (h₂ : stakes.Lt n) (h₃ : slot.id < n)
     (hz : zero.id < n) (ho : one.id < n) (z : V zero.id = 0#64) (o : V one.id = 1#64) :
@@ -205,14 +255,14 @@ theorem block_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasika
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with seed e4
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with stakes e5
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextStakes e6
-  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with lock e7
-  bfrag drawM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) k0 k1 with vrf won
   bstep cut e8
+  refine SemBWP.step (locksM_bwp (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) e3 e8 k1) ?_
+  intro lk _ _ _ ⟨_, ⟨_, _⟩, e7, e12⟩
+  bfrag drawM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) k0 k1 with vrf won
   refine (SemBWP.of_semWP (wp_ltW (by wlt) (by wlt))).step ?_
   intro early _ _ _ ⟨_, _, _, e9⟩
   bfrag hashD_bwp hs (by dlt) (by dlt) with mixed e10
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextSeed e11
-  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextLock e12
   refine SemBWP.step (boundaryM_bwp hs (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) k0) ?_
   intro bdy _ _ _ ⟨_, hbd, eb, qb⟩
   bfrag chainM_bwp hs _ (by dlt) (HW.Lt.blocks ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩) with r₁ e13
@@ -237,20 +287,23 @@ theorem block_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasika
   bstep ret qr
   refine .pure fun _ _ _ => ?_
   rw [HW.blocks_v, dw0 k0] at e1 e13
-  rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e7 e15 e16
-  rw [e9, maskOf_getLsbD_zero, e8] at e11 e12
-  refine ⟨h.v V, HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, bdy⟩, V t.a.id, taken.v V,
+  rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e15 e16
+  rw [e9, maskOf_getLsbD_zero, e8] at e11
+  refine ⟨h.v V, HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vrf, ledger, bdy⟩, V t.a.id, taken.v V,
     ⟨e1.2, e1.1.symm.trans e2⟩, ⟨e13.2, ?_⟩, tick.later, ?_, won, qb, ?_⟩
   · rw [qr]; exact (e14.trans e13.1).symm
-  · have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, bdy⟩)
+  · have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vrf, ledger, bdy⟩)
     have ep : (V t.b.id).toNat = ssqParams.epochOf (V t.a.id).toNat := by rw [← e17]; exact tick.epoch
     have pl : (V t.c.id).toNat = (V t.a.id).toNat % ssqParams.slotsPerEpoch := by rw [← e18]; exact tick.place
     have cross : (ssqParams.epochOf (V t.a.id).toNat ≠ (h.v V).summary.epoch) ↔ ¬ V t.b.id = V h.clock.c.id := by
       rw [← ep, ← BitVec.toNat_inj]; exact Iff.rfl
     have range : ssqParams.inSeedRange (V t.a.id).toNat = decide ((V t.c.id).toNat < 688128) := by
       unfold Params.inSeedRange; rw [← pl]; rfl
-    unfold step
-    simp only [ts, range, cross]
+    have nxt : (ssqParams.epochOf (V t.a.id).toNat = (h.v V).summary.epoch + 1) ↔ (V t.b.id).toNat = (V h.clock.c.id).toNat + 1 := by
+      rw [← ep]; exact Iff.rfl
+    have sc : ssqParams.seedCutoff = 688128 := rfl
+    unfold step Params.parentEarly
+    simp only [ts, range, cross, nxt]
     unfold Head.summary HW.v
     dsimp only
     rw [e4, e5, e6, e7, e11, e12, e10.1, eb]
@@ -258,11 +311,13 @@ theorem block_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasika
       fun x => by simp [boundaryLeaf]
     by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 688128 <;>
       by_cases w : ssqParams.subWindow (V h.clock.b.id).toNat < ssqParams.subWindow (V t.a.id).toNat <;>
-      simp [c, k, w, Params.passes, bl, DW.v]
+      by_cases pk : (V h.clock.d.id).toNat < 688128 <;>
+      by_cases nx : (V t.b.id).toNat = (V h.clock.c.id).toNat + 1 <;>
+      simp [c, k, w, pk, nx, sc, Params.passes, bl, DW.v]
   · rw [qr]
     simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12]
     unfold takenOf
-    rw [show (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, bdy⟩).clock.c = V t.b.id from e17,
+    rw [show (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lk.1, lk.2, vrf, ledger, bdy⟩).clock.c = V t.b.id from e17,
       show (h.v V).clock.c = V h.clock.c.id from rfl]
     rw [dw0 k0] at e16
     have e₁ : V o.a.id = (o.v V).a := rfl
