@@ -170,7 +170,7 @@ impl Known {
         let (most, no) = match what {
             What::Look => (l.looks, "you ask too often: wait some seconds"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
-            What::Faucet => (l.faucet, "the faucet has paid your address today"),
+            What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         if !self.each.entry((who, what)).or_insert(Bucket { left: f64::from(most), at: now }).take(most, SPAN(what), now) {
             return Err(no);
