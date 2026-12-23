@@ -68,8 +68,54 @@ combination of the one candidate that has the commitment's out-of-domain values,
 candidate's rows have the values the prover sent. Two facts enter it as hypotheses in the form
 their own theorems have: the candidate list is complete (its size is the Johnson bound), and a
 line has at most `e` exceptional coefficients.
-`Dsig.ConcreteSecurity.Whir.liftedPlans_checked` evaluates every term of the three plans below
-in exact arithmetic against the budget.
+`Dsig.ConcreteSecurity.Whir.liftedPlans_checked` evaluates every term of every shipped plan in
+exact arithmetic against the budget: one plan for each table of `2^10` to `2^30` cells
+(`dsig_whir::plans::LIFT_PLANS`), the three measured below among them. A test of the crate
+holds its table to the rows Lean checks.
+
+## Plans
+
+`LiftParams::new(n)` reads its plan from a table, as the plain plans are read; `plan_table lift`
+writes the table and the Lean rows from the search `LiftParams::optimized`. All 21 plans are
+`JohnsonLinear`. Rows are at rate 1/16 up to `2^21` cells and at 1/4 above, the plain plans'
+policy, so a commitment's rows take the memory a plain codeword of the table takes (`2^30`:
+rate 1/2). `2^10` and `2^11` have rows of 128 and 256 coefficients at rate 1/2 and read every
+leaf. A table smaller than `2^10` cells has no plan; the two users below lay it in `2^10`.
+
+## Where it is used
+
+A lifted commitment is not blinded and is opened by reference, so it fits a table that is
+published once and opened for every proof. Both places in the tree that held a plain
+commitment for that (`ProverState::open_transparent`) hold a lifted one now:
+
+* `dsig_projection::folded::FoldedCheckpoint`, a group of published matrices laid in one table
+  and opened once for a batch of projections; `dreggference-moe-verify`'s receipts carry its
+  proofs. The 32-byte digest a verifier pins covers the root and the rows' out-of-domain values.
+* `bonsai_model::four_russians_sumcheck::whir::WhirModelCheckpoint`, a checkpoint's joint weight
+  table, opened once for a prefill block.
+
+Their claims are on slots of the table: the high coordinates of a point are bits. A row's value
+is its coefficients against the point's monomials, and the opening visits only the nonzero ones
+(`mono_entries`), so a claim costs its slot's size times `2^ones` for every row, not the table's.
+
+A group of the shape of one Qwen MoE layer (`segmented_release qwen-group`: a router and eight
+active experts' three matrices each, 25 matrices, 38,010,880 weights, a table of `2^26` cells,
+one batch of 25 projections), on one isolated core as below, one run each:
+
+| | Plain | Lifted | |
+|:--|--:|--:|--:|
+| Commit the group | 30.09 s | 34.62 s | 1.15× |
+| Prove the batch (its sum-checks and the opening) | 82.60 s | 28.10 s | 2.94× faster |
+| Decode and verify | 14.80 ms | 15.63 ms | 1.06× |
+| Proof | 627,864 B | 716,812 B | 1.14× |
+| of which the opening | 592,298 B | 680,918 B | |
+| Peak memory | 5.79 GiB | 4.47 GiB | 1.32 GiB less |
+| Instructions, user, the whole run | 1,643.8 G | 801.7 G | |
+
+The last proof before Solana (`dsig-lastproof`) is not a user and needs none of this: it is over
+another field with its own code, and that code is already committed as rows, 64 to a leaf, with
+the circuit's ten words encoded once a key (`SolanaLift.LastProof.Plan`: "WHIR on interleaved
+words").
 
 ## Measurements
 
@@ -127,8 +173,29 @@ in the later rounds: after a fold of 2 the second code has rate `2^-5` where the
 after a fold of 5, has `2^-8`, so those rounds take 101 and 72 queries for 64 and 52. The 8 row
 values add 320 bytes per claim.
 
-`LiftParams::new` searches for its plan on every call, about 25 ms on that core; the plain
-plans come from a table.
+### Larger tables
+
+The same core and binary profile, `lift_bench --reps 3 22 24` and `--reps 2 26`, least in
+milliseconds (every median within 2% of its least). From `2^22` cells both schemes commit at
+rate 1/4.
+
+| n | Scheme | Commit | Open | Verify | Proof bytes |
+|--:|:--|--:|--:|--:|--:|
+| 22 | plain | 1,615.66 | 5,077.78 | 6.540 | 392,680 |
+| 22 | lifted | 1,839.02 | 1,020.15 | 7.423 | 459,154 |
+| 24 | plain | 6,869.14 | 22,615.98 | 7.412 | 486,796 |
+| 24 | lifted | 8,013.99 | 4,175.74 | 7.815 | 563,068 |
+| 26 | plain | 28,185.68 | 79,416.57 | 8.360 | 592,548 |
+| 26 | lifted | 33,516.24 | 18,631.48 | 8.980 | 664,208 |
+
+| n | Open, plain / lifted | Commit + open, plain / lifted | Commit, lifted / plain | Proof bytes, lifted / plain |
+|--:|--:|--:|--:|--:|
+| 22 | 4.98× | 2.34× | 1.14× | 1.169× |
+| 24 | 5.42× | 2.42× | 1.17× | 1.157× |
+| 26 | 4.26× | 2.06× | 1.19× | 1.121× |
+
+The lifted commitment is the slower one at these sizes: eight transforms of a row, then the
+rows' symbols moved into the leaves in a second pass.
 
 ### hbox
 

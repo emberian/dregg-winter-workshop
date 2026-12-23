@@ -170,9 +170,17 @@ fn mutated_weight_root_forged_scale_and_forged_claims_are_rejected() {
     let (proof, res) = prove_verify(&cp, &blocks, WeightAuth::WhirCheckpoint, ActivationBinding::Opened);
     res.unwrap();
 
-    // Mutated weight root on the verifier's side.
+    // Mutated weight root on the verifier's side, and a mutated out-of-domain value of a row.
     let mut bad_public = cp.public().unwrap().clone();
-    bad_public.root[0] ^= 1;
+    bad_public.commitment.root[0] ^= 1;
+    let mut tv = FourRussiansTranscript::new(b"prefill-test");
+    assert_eq!(
+        verify_batched_prefill_four_russians_whir(&mut tv, &proof, &bad_public),
+        Err(SumcheckVerifyError::WeightCommitmentMismatch)
+    );
+    let mut bad_public = cp.public().unwrap().clone();
+    assert_eq!(bad_public.commitment.deep.len() % 8, 0, "a value for each of the eight rows at every point");
+    bad_public.commitment.deep[5] = bad_public.commitment.deep[5] + B61Ext5::ONE;
     let mut tv = FourRussiansTranscript::new(b"prefill-test");
     assert_eq!(
         verify_batched_prefill_four_russians_whir(&mut tv, &proof, &bad_public),
@@ -186,7 +194,7 @@ fn mutated_weight_root_forged_scale_and_forged_claims_are_rejected() {
     forged_m0.set_group_scale_i64(0, 0, g0 + 1).unwrap();
     let mut forged_cp =
         WhirModelCheckpoint::new(vec![forged_m0.clone(), cp.matrix(1).clone(), cp.matrix(2).clone()]).unwrap();
-    assert_ne!(forged_cp.commit().unwrap().root, cp.public().unwrap().root);
+    assert_ne!(forged_cp.commit().unwrap().commitment.root, cp.public().unwrap().commitment.root);
     let (fx, fy) = block(&forged_m0, 16, 9);
     let fblocks = [PrefillProjection { matrix_idx: 0, t_tok: 16, x: &fx, y: &fy }];
     let prove_forged = |fcp: &WhirModelCheckpoint, auth| {
@@ -299,7 +307,7 @@ fn bench_three_gear_batched_prefill() {
         "CHECKPOINT joint WHIR table 2^{} (both matrices, PTQ1_0 effective weights) commit_ms={:.1} root={:02x?}",
         public.layout.num_vars,
         ms(t),
-        &public.root[..6]
+        &public.commitment.root[..6]
     );
     println!("backend={}", super::super::four_russians_simd_backend());
     println!("| matrix | T | GEMV ms/token | Gear2 prove ms | Gear2 verify ms | Gear2 bytes | Gear3 prove ms | Gear3 verify ms | Gear3 bytes | Gear3 weight-opening bytes | Gear3+WHIR-acts prove ms | verify ms | bytes |");

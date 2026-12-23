@@ -44,13 +44,13 @@ use dsig_field::ext5::dot_base;
 use dsig_field::poly::eq_table;
 use dsig_field::{Ext5, Fp, WordChannel, par};
 
-use crate::domain::{bit_reverse, encode, fiber_base, fold_fiber, for_each_block_mut, mobius, mono_table, pow_point};
+use crate::domain::{bit_reverse, encode, fiber_base, fold_fiber, for_each_block_mut, mobius, mono_entries, pow_point};
 use crate::merkle::{TurboShake400, WhirHash, hash_leaves_with};
 use crate::params::WhirParams;
 use crate::proof::{Opening, Reader, RoundProof, WhirError, WhirProof, Writer};
-use crate::prover::{Round0, eval_base_polys, finish_rounds, padded_zeta};
+use crate::prover::{Round0, eval_base_polys, finish_rounds, padded_zeta, residue};
 use crate::schedule::{
-    Config, DEFAULT_GRIND_BITS, DEFAULT_TARGET_BITS, EXT_BYTES, FINAL_VARS, MAX_CLAIMS, Regime, RoundSpec, Schedule,
+    Config, DEFAULT_TARGET_BITS, EXT_BYTES, FINAL_VARS, MAX_CLAIMS, Regime, RoundSpec, Schedule,
     ScheduleError,
 };
 use crate::sumcheck::{Term, add_ext_term};
@@ -62,6 +62,10 @@ pub const DEFAULT_LOG_ROWS: usize = 3;
 pub const DEFAULT_FIRST_FOLD: usize = 2;
 /// Largest `log2` of the number of rows.
 pub const MAX_LOG_ROWS: usize = 6;
+/// Variables of the smallest table with a shipped plan ([`LiftParams::new`]).
+pub const MIN_VARS: usize = DEFAULT_LOG_ROWS + FINAL_VARS + 1;
+/// Variables of the largest table with a shipped plan.
+pub const MAX_VARS: usize = 30;
 
 /// Parameters of a lifted commitment: the shape and the schedule of the combined row.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,23 +81,41 @@ pub struct LiftParams {
 }
 
 impl LiftParams {
-    /// `m = 8` rows, first fold `2`, the proven regime with the smallest proof, 128 QROM bits at
-    /// `2^64` queries and 16 bits of proof of work on every query challenge.
+    /// The shipped plan of `num_vars` ([`crate::plans::lift_plan`]): `m = 8` rows, first fold
+    /// `2`, a proven regime, 128 QROM bits at `2^64` queries and 16 bits of proof of work on
+    /// every query challenge. No search is run.
     pub fn new(num_vars: usize) -> Result<Self, ScheduleError> {
-        Self::optimized(num_vars, DEFAULT_LOG_ROWS, DEFAULT_FIRST_FOLD, DEFAULT_TARGET_BITS, DEFAULT_GRIND_BITS)
+        let p = crate::plans::lift_plan(num_vars).ok_or(ScheduleError::Size)?;
+        Self::from_plan(
+            num_vars,
+            p.log_rows,
+            p.regime,
+            DEFAULT_TARGET_BITS,
+            p.log_domains.to_vec(),
+            p.folds.to_vec(),
+            p.grind_bits,
+        )
+    }
+
+    /// The widest initial rate the shipped plans search, as `log2` of its inverse: `1/16` up to
+    /// `2^21` cells and `1/4` above, as the plain plans do, so that a commitment's rows take the
+    /// memory of a plain codeword of the table.
+    pub fn shipped_log_inv_rate(num_vars: usize) -> usize {
+        if num_vars <= 21 { 4 } else { 2 }
     }
 
     /// The plan with the smallest proof bound among the proven regimes, initial rates `1/2` to
-    /// `1/16`, and later folds of `2..=6` variables with the domain steps of
+    /// `2^-max_log_inv_rate`, and later folds of `2..=6` variables with the domain steps of
     /// [`Schedule::adaptive_domains`], for `2^log_rows` rows and a first fold of `first_fold`.
     pub fn optimized(
         num_vars: usize,
         log_rows: usize,
         first_fold: usize,
+        max_log_inv_rate: usize,
         target_bits: f64,
         grind: usize,
     ) -> Result<Self, ScheduleError> {
-        if !(1..=MAX_LOG_ROWS).contains(&log_rows) || num_vars <= log_rows + FINAL_VARS {
+        if !(1..=MAX_LOG_ROWS).contains(&log_rows) || num_vars <= log_rows + FINAL_VARS || max_log_inv_rate == 0 {
             return Err(ScheduleError::Size);
         }
         if !(1..=8).contains(&first_fold) {
@@ -133,7 +155,7 @@ impl LiftParams {
             }
         }
         for regime in [Regime::JohnsonLinear, Regime::UniqueDecoding] {
-            for d0 in c + 1..=(c + 4).min(dsig_field::fp::TWO_ADICITY) {
+            for d0 in c + 1..=(c + max_log_inv_rate).min(dsig_field::fp::TWO_ADICITY) {
                 let mut folds = vec![first_fold];
                 tails(c, &mut folds, &mut |f| try_plan(regime, d0, f));
             }
@@ -207,6 +229,37 @@ impl LiftParams {
             + 8 * (self.rows() - 1) * (q << r0.fold_vars)
             + 4
             + EXT_BYTES * self.rows() * claims
+    }
+
+    /// This plan as a row of `liftedPlans` in `lean/Dsig/ConcreteSecurity/WhirLift.lean`, where
+    /// `liftCheck` decides every term of its schedule in exact arithmetic: the regime, the
+    /// variables of the combined row, the out-of-domain points, and per round the fold, the
+    /// domain, the queries, the out-of-domain samples of the next oracle and `j` of
+    /// `eta = sqrt(rho) j / 1024`.
+    pub fn lean_row(&self) -> String {
+        let s = &self.schedule;
+        let regime = match s.config.regime {
+            Regime::UniqueDecoding => "uniqueDecoding",
+            Regime::Johnson => "johnson",
+            Regime::JohnsonLinear => "johnsonLinear",
+            Regime::ChaiFan => "chaiFan",
+        };
+        let rounds: Vec<String> = s
+            .rounds
+            .iter()
+            .map(|r| {
+                let eta = (r.eta * 1024.0 / r.rate.sqrt()).round() as usize;
+                format!("({},{},{},{},{})", r.fold_vars, r.log_domain, r.queries, r.ood_next, eta)
+            })
+            .collect();
+        format!(
+            "({}, buildWithDomains .{regime} {} false {} [{}] {})",
+            self.num_vars,
+            s.config.num_vars,
+            s.ood0,
+            rounds.join(","),
+            s.rounds[0].grind_bits
+        )
     }
 
     /// The shape is in range and the schedule is the one its plan gives.
@@ -317,12 +370,22 @@ pub fn commit_with<T: WordChannel, H: WhirHash>(
     evals: &[Fp],
     t: &mut T,
 ) -> (LiftCommitment<H>, LiftState<H>) {
+    commit_owned(params, evals.to_vec(), t)
+}
+
+/// [`commit_with`] of a table the caller gives up: the state keeps it, as the rows' coefficients,
+/// and no second copy of the table is made.
+pub fn commit_owned<T: WordChannel, H: WhirHash>(
+    params: &LiftParams,
+    evals: Vec<Fp>,
+    t: &mut T,
+) -> (LiftCommitment<H>, LiftState<H>) {
     assert_eq!(evals.len(), 1 << params.num_vars, "evaluation table length");
     let (m, k) = (params.rows(), params.row_dim());
     let r0 = params.schedule.rounds[0];
     let (k0, bits) = (r0.fold_vars, r0.log_domain - r0.fold_vars);
     let (width, leaf) = (1usize << k0, m << k0);
-    let mut coeffs = evals.to_vec();
+    let mut coeffs = evals;
     for row in coeffs.chunks_exact_mut(k) {
         mobius(row);
     }
@@ -458,17 +521,6 @@ fn fold_lifted(spec: RoundSpec, m: usize, base: &[Fp], queries: &[usize], r: &[E
         .collect()
 }
 
-/// `<a, b>` over long vectors, in parallel.
-fn dot_long(a: &[Ext5], b: &[Fp]) -> Ext5 {
-    const PART: usize = 1 << 12;
-    par::map_range(a.len().div_ceil(PART), 4, |p| {
-        let end = ((p + 1) * PART).min(a.len());
-        dot_base(&a[p * PART..end], &b[p * PART..end])
-    })
-    .into_iter()
-    .sum()
-}
-
 /// Prove `f(point_i) = value_i` for every claim on the committed polynomial. The statement (the
 /// parameters, the commitment with its points, the claims) is absorbed into `t` first, so `t`
 /// may be a fresh channel or the one [`commit`] ran on.
@@ -484,10 +536,13 @@ pub fn open<T: WordChannel, H: WhirHash>(
     bind(params, &state.pinned, claims, t)?;
     let (m, k, c) = (params.rows(), params.row_dim(), params.row_vars());
     let coeffs = &state.coeffs;
+    // A row's value is its coefficients against the point's monomials, of which only the nonzero
+    // ones are visited: a claim on a slot of the table (Boolean high coordinates) costs the slot's
+    // size times the ones among them, for every row, and not the table's.
     let mut rows = Vec::with_capacity(claims.len() * m);
     for (z, _) in claims {
-        let mono = mono_table(&z[..c], k);
-        rows.extend((0..m).map(|i| dot_long(&mono, &coeffs[i * k..(i + 1) * k])));
+        let mono = mono_entries(&z[..c], k);
+        rows.extend((0..m).map(|i| residue(&coeffs[i * k..(i + 1) * k], 0, &mono)[0]));
     }
     t.absorb_field(b"whir/lift-rows", &rows);
     let r = draw_exts(t, m);
@@ -655,6 +710,38 @@ mod tests {
         }
     }
 
+    /// Claims on slots of the table: Boolean coordinates among a row's own variables and among
+    /// the row index. The row values are still every row's evaluation at the low point, the
+    /// opening verifies, and a claim on the neighbouring slot with the same value does not.
+    #[test]
+    fn claims_with_boolean_coordinates_open() {
+        let n = 13;
+        let mut i = instance(n, 1, 21);
+        let (m, k, c) = (i.params.rows(), i.params.row_dim(), i.params.row_vars());
+        let mut rng = XofRng::from_seed([77; 32]);
+        // Slots of 2^6 cells at five offsets, zero and one bits in both parts of the address.
+        i.claims = [0usize, 0b0101101, 0b1111111, 0b1000000, 0b0010010]
+            .into_iter()
+            .map(|slot| {
+                let mut z: Vec<Ext5> = (0..6).map(|_| rng.ext5()).collect();
+                z.extend((0..n - 6).map(|b| Ext5::from_u64((slot >> b & 1) as u64)));
+                let v = mle_eval_base(&i.evals, &z);
+                (z, v)
+            })
+            .collect();
+        let proof = prove(&i);
+        for (j, (z, _)) in i.claims.iter().enumerate() {
+            for row in 0..m {
+                assert_eq!(proof.rows[j * m + row], mle_eval_base(&i.evals[row * k..(row + 1) * k], &z[..c]), "claim {j}, row {row}");
+            }
+        }
+        let pinned = pin(&i);
+        assert_eq!(check(&i, &pinned, &i.claims, &proof), Ok(()));
+        let mut moved = i.claims.clone();
+        moved[1].0[7] = Ext5::ONE - moved[1].0[7];
+        assert!(check(&i, &pinned, &moved, &proof).is_err());
+    }
+
     #[test]
     fn false_and_inconsistent_statements_are_refused() {
         let i = instance(12, 2, 9);
@@ -761,7 +848,7 @@ mod tests {
 
     #[test]
     fn schedule_counts_the_row_challenge_and_meets_its_target() {
-        for n in [12usize, 16, 18, 20] {
+        for n in MIN_VARS..=MAX_VARS {
             let p = LiftParams::new(n).unwrap();
             let s = &p.schedule;
             assert_eq!((p.rows(), s.rounds[0].fold_vars, s.config.num_vars), (8, 2, n - 3));
@@ -787,34 +874,41 @@ mod tests {
         }
     }
 
-    /// The plans `Dsig.ConcreteSecurity.Whir.liftedPlans` checks in exact arithmetic
-    /// (`lean/Dsig/ConcreteSecurity/WhirLift.lean`): per round the fold, the domain, the queries,
-    /// the out-of-domain samples of the next oracle and `j` of `eta = sqrt(rho) j / 1024`.
+    /// Every shipped plan is a row of `Dsig.ConcreteSecurity.Whir.liftedPlans`, which
+    /// `liftedPlans_checked` checks in exact arithmetic, and Lean has no other row: the rows of
+    /// the Lean source are those the shipped plans print, in order.
     #[test]
-    fn default_plans_are_the_ones_lean_checks() {
-        let pinned: [(usize, &[(usize, usize, usize, usize, usize)]); 3] = [
-            (16, &[(2, 17, 126, 1, 15), (3, 16, 100, 0, 8)]),
-            (18, &[(2, 19, 127, 1, 25), (3, 18, 101, 1, 13), (2, 17, 72, 0, 16)]),
-            (20, &[(2, 21, 128, 1, 40), (3, 20, 101, 1, 21), (4, 19, 72, 0, 26)]),
-        ];
-        for (n, rounds) in pinned {
-            let s = LiftParams::new(n).unwrap().schedule;
-            assert_eq!((s.config.regime, s.ood0, s.rounds[0].grind_bits), (Regime::JohnsonLinear, 1, 16), "n = {n}");
-            let got: Vec<_> = s
-                .rounds
-                .iter()
-                .map(|r| (r.fold_vars, r.log_domain, r.queries, r.ood_next, (r.eta * 1024.0 / r.rate.sqrt()).round() as usize))
-                .collect();
-            assert_eq!(got, rounds, "n = {n}");
+    fn shipped_plans_are_the_ones_lean_checks() {
+        const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/WhirLift.lean");
+        let lean: Vec<&str> = LEAN
+            .lines()
+            .skip_while(|l| !l.starts_with("def liftedPlans"))
+            .skip(1)
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| l.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches(','))
+            .collect();
+        let shipped: Vec<String> =
+            crate::plans::LIFT_PLANS.iter().map(|p| LiftParams::new(p.num_vars).unwrap().lean_row()).collect();
+        assert_eq!(lean, shipped);
+        // The three sizes the note measures, as they were first checked.
+        for (n, row) in [
+            (16, "(16, buildWithDomains .johnsonLinear 13 false 1 [(2,17,126,1,15),(3,16,100,0,8)] 16)"),
+            (18, "(18, buildWithDomains .johnsonLinear 15 false 1 [(2,19,127,1,25),(3,18,101,1,13),(2,17,72,0,16)] 16)"),
+            (20, "(20, buildWithDomains .johnsonLinear 17 false 1 [(2,21,128,1,40),(3,20,101,1,21),(4,19,72,0,26)] 16)"),
+        ] {
+            assert_eq!(LiftParams::new(n).unwrap().lean_row(), row);
         }
     }
 
     #[test]
     fn shapes_outside_the_range_are_refused() {
-        assert_eq!(LiftParams::optimized(9, 3, 2, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
-        assert_eq!(LiftParams::optimized(16, 0, 2, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
-        assert_eq!(LiftParams::optimized(16, 7, 2, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
-        assert_eq!(LiftParams::optimized(16, 3, 0, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Fold));
+        assert_eq!(LiftParams::optimized(9, 3, 2, 4, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
+        assert_eq!(LiftParams::optimized(16, 0, 2, 4, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
+        assert_eq!(LiftParams::optimized(16, 7, 2, 4, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
+        assert_eq!(LiftParams::optimized(16, 3, 2, 0, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));
+        assert_eq!(LiftParams::optimized(16, 3, 0, 4, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Fold));
+        assert_eq!(LiftParams::new(9).err(), Some(ScheduleError::Size));
+        assert_eq!(LiftParams::new(31).err(), Some(ScheduleError::Size));
         let mut p = LiftParams::new(12).unwrap();
         p.log_rows = 2;
         assert_eq!(p.check(), Err(WhirError::Shape));

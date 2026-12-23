@@ -314,11 +314,20 @@ fn folded_ragged_group_is_weightless_and_canonical() {
     let mut longer = wire.clone();
     longer.push(0);
     assert!(FoldedProof::from_bytes(&longer).is_err());
-    for i in [0, 50, 58, 58 + 44 * ms.len() + 16, wire.len()/2, wire.len()-1] {
+    // The root, the count of out-of-domain values, the first of them, and every 97th byte after.
+    for i in [0, 50, 58].into_iter().chain((59..wire.len()).step_by(97)).chain([wire.len() - 1]) {
         let mut bad = wire.clone();
         bad[i] ^= 1;
-        assert!(FoldedProof::from_bytes(&bad).and_then(|p| p.verify(&mut tr(), &pin, &ps)).is_err());
+        assert!(FoldedProof::from_bytes(&bad).and_then(|p| p.verify(&mut tr(), &pin, &ps)).is_err(), "byte {i}");
     }
+    // The same proof under a header with another out-of-domain value is another group: its digest
+    // differs, and a verifier pinning that digest refuses the proof too, since the digest seeds
+    // the transcript (`dsig_whir::lift` has the case of an opening made for changed values).
+    let mut other = wire.clone();
+    other[58] ^= 1;
+    let other = FoldedProof::from_bytes(&other).unwrap();
+    assert_ne!(other.digest(), pin);
+    assert!(other.verify(&mut tr(), &other.digest(), &ps).is_err());
     let mut wrong = pin;
     wrong[0] ^= 1;
     assert!(pf.verify(&mut tr(), &wrong, &ps).is_err());
@@ -428,10 +437,19 @@ fn folded_single_row_and_duplicate_matrix_use_independent_activations() {
         Projection { id: m.id, t_tok: 5, x: &acts5, y: &y5 },
     ];
     let cp = FoldedCheckpoint::build(&src, &[m]).unwrap();
+    // 384 cells, laid in the smallest table that has a lifted plan.
+    assert_eq!(cp.num_vars(), 10);
     let pin = cp.digest();
     let first = cp.prove(&mut tr(), &src, &ps).unwrap();
-    assert_eq!(cp.prove_once(&mut tr(), &src, &ps).unwrap(), first);
     first.verify(&mut tr(), &pin, &ps).unwrap();
+    // The commitment is opened by reference: the same batch again is the same proof, and another
+    // batch is opened from the same state.
+    assert_eq!(cp.prove(&mut tr(), &src, &ps).unwrap(), first);
+    let again = [ps[1]];
+    let second = cp.prove(&mut tr(), &src, &again).unwrap();
+    second.verify(&mut tr(), &pin, &again).unwrap();
+    assert!(second.verify(&mut tr(), &pin, &ps).is_err());
+    assert_eq!(second.opening.rows.len(), 8 * 2, "eight row values for each of the batch's two subcube claims");
     let b = first.to_bytes();
     for i in 0..b.len() {
         assert!(FoldedProof::from_bytes(&b[..i]).is_err());

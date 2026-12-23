@@ -9,39 +9,53 @@
 //! This pays padding once for the group, not once per axis per matrix. The
 //! source still serves at most one row tile per read. WHIR holds the group code.
 //! All projection sumchecks precede the one WHIR claim batch.
+//!
+//! The group is committed as rows ([`dsig_whir::lift`]) and every batch is opened
+//! by reference: an opening encodes and hashes nothing of the group's size. The
+//! digest a verifier pins covers the root and the rows' out-of-domain values.
 
-use dsig_field::rng::XofRng;
-use dsig_whir::merkle::Digest;
-use dsig_whir::{Commitment, ProverState, WhirProof};
+use dsig_field::transcript::Transcript as WhirTranscript;
+use dsig_whir::lift::{self, LiftCommitment, LiftParams, LiftProof, LiftState};
 
 use super::release::{BlockSource, ExpertOutput, MatrixId, MatrixShape, MoeBlock, Projection, check_activations, dot, shape, verify_rounds};
 use super::{
     ACTIVATION_COMMIT_DOMAIN, B61Ext5, Fp, MAX_WHIR_TABLE_VARS, Result, SumcheckVerifyError, TableLayout, Tile, Transcript,
     TurboShake256, WeightFormat, bind_x_rows, chained_whir_transcript, commit_fp_matrix, eq_evals, log2_ceil, prove_inner_sumcheck,
-    whir_params,
 };
 
 type Claim = (Vec<B61Ext5>, B61Ext5);
-const DOMAIN: &[u8] = b"dww/4r-folded/v1";
+const DOMAIN: &[u8] = b"dww/4r-folded/v2";
+/// The channel a group's commitment phase runs on: the publisher's and every verifier's.
+const COMMIT_DOMAIN: &[u8] = b"dww/4r-folded/commit/v2";
+
+/// The lifted plan of a group table.
+fn group_params(num_vars: usize) -> Result<LiftParams> {
+    LiftParams::new(num_vars)
+        .map_err(|e| SumcheckVerifyError::InvalidShape(format!("no shipped lifted WHIR plan for 2^{num_vars}: {e:?}")))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Header {
     matrices: Vec<(MatrixShape, u64)>,
-    root: Digest,
+    commitment: LiftCommitment,
 }
 
 impl Header {
     fn new(matrices: &[MatrixShape]) -> Self {
         let mut header = Header {
             matrices: matrices.iter().map(|m| (*m, 0)).collect(),
-            root: [0; dsig_whir::merkle::DIGEST_BYTES],
+            commitment: LiftCommitment { root: [0; dsig_whir::merkle::DIGEST_BYTES], deep: Vec::new() },
         };
         header.matrices.sort_by_key(|(m, _)| m.id);
         header
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut b = self.root.to_vec();
+        let mut b = self.commitment.root.to_vec();
+        b.extend_from_slice(&(self.commitment.deep.len() as u64).to_le_bytes());
+        for v in &self.commitment.deep {
+            b.extend_from_slice(&v.to_bytes());
+        }
         b.extend_from_slice(&(self.matrices.len() as u64).to_le_bytes());
         for (m, max) in &self.matrices {
             for x in [m.id.layer, m.id.slot, m.id.expert] {
@@ -155,10 +169,11 @@ impl Plan {
             }
             grids.push(grid);
         }
-        Ok(Self {
-            grids,
-            layout: TableLayout::plan(&shapes)?,
-        })
+        // Cells outside every slot are zero, so a small group is laid in the smallest table
+        // that has a lifted plan.
+        let mut layout = TableLayout::plan(&shapes)?;
+        layout.num_vars = layout.num_vars.max(lift::MIN_VARS);
+        Ok(Self { grids, layout })
     }
 
     fn bind(
@@ -233,8 +248,8 @@ pub fn proof_bytes_bound(matrices: &[MatrixShape], ids: &[MatrixId]) -> Result<u
     }
     let header = Header::new(matrices);
     let plan = Plan::new(&header)?;
-    let schedule = whir_params(plan.layout.num_vars, false)?.schedule;
-    let mut bytes = header.encode().len() + 8 + schedule.proof_bytes_bound();
+    let params = group_params(plan.layout.num_vars)?;
+    let mut bytes = header.encode().len() + 40 * params.deep_points() * params.rows() + 8;
     let mut count = 0;
     for &id in ids {
         let j = header.find(id)?;
@@ -246,22 +261,22 @@ pub fn proof_bytes_bound(matrices: &[MatrixShape], ids: &[MatrixId]) -> Result<u
         }
         bytes += 16 + 120 * log2_ceil(header.matrices[j].0.cols) + 40 * claims;
     }
-    Ok(bytes)
+    Ok(bytes + params.proof_bytes_bound(count))
 }
 
-/// A reusable transparent group. The prover can also consume it with
-/// [`Self::prove_once`] to release the coefficients after WHIR round zero.
+/// A group committed once, without blinding, and opened by reference for every batch.
 pub struct FoldedCheckpoint {
     header: Header,
     plan: Plan,
-    state: ProverState,
+    params: LiftParams,
+    state: LiftState,
 }
 
 impl FoldedCheckpoint {
     pub fn build(src: &impl BlockSource, matrices: &[MatrixShape]) -> Result<Self> {
         let mut header = Header::new(matrices);
         let plan = Plan::new(&header)?;
-        let params = whir_params(plan.layout.num_vars, false)?;
+        let params = group_params(plan.layout.num_vars)?;
         let mut table = vec![Fp::ZERO; 1 << plan.layout.num_vars];
         for ((m, max), grid) in header.matrices.iter_mut().zip(&plan.grids) {
             for (i, a) in grid.rows.iter().enumerate() {
@@ -280,11 +295,12 @@ impl FoldedCheckpoint {
                 })?;
             }
         }
-        let (c, state) = dsig_whir::commit_owned(&params, table, &mut XofRng::from_seed([0; 32]));
-        header.root = c.root;
+        let (commitment, state) = lift::commit_owned(&params, table, &mut WhirTranscript::new(COMMIT_DOMAIN));
+        header.commitment = commitment;
         Ok(Self {
             header,
             plan,
+            params,
             state,
         })
     }
@@ -351,7 +367,8 @@ impl FoldedCheckpoint {
         Ok((projections, claims))
     }
 
-    /// Open another batch without copying or re-encoding the committed group.
+    /// Open a batch. The committed group is neither copied nor encoded again: the rounds run
+    /// on one combination of its rows, an eighth of its size.
     pub fn prove(
         &self,
         tr: &mut Transcript,
@@ -360,33 +377,11 @@ impl FoldedCheckpoint {
     ) -> Result<FoldedProof> {
         let (projections, claims) = self.sumchecks(tr, src, ps)?;
         let mut wt = chained_whir_transcript(tr, DOMAIN);
-        let opening = self
-            .state
-            .open_transparent(&claims, &mut wt)
+        let opening = lift::open(&self.params, &self.state, &claims, &mut wt)
             .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
         tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
         Ok(FoldedProof {
             header: self.header.clone(),
-            projections,
-            opening,
-        })
-    }
-
-    /// Release the coefficients during the opening when this is the only batch.
-    pub fn prove_once(
-        self,
-        tr: &mut Transcript,
-        src: &impl BlockSource,
-        ps: &[Projection<'_>],
-    ) -> Result<FoldedProof> {
-        let (projections, claims) = self.sumchecks(tr, src, ps)?;
-        let mut wt = chained_whir_transcript(tr, DOMAIN);
-        let params = whir_params(self.num_vars(), false)?;
-        let opening = dsig_whir::open(&params, self.state, &claims, &mut wt)
-            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
-        tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
-        Ok(FoldedProof {
-            header: self.header,
             projections,
             opening,
         })
@@ -403,7 +398,7 @@ struct ProjectionProof {
 pub struct FoldedProof {
     header: Header,
     projections: Vec<ProjectionProof>,
-    pub opening: WhirProof,
+    pub opening: LiftProof,
 }
 
 impl FoldedProof {
@@ -446,19 +441,17 @@ impl FoldedProof {
                 return Err(SumcheckVerifyError::FinalEvaluationMismatch);
             }
         }
-        let c = Commitment {
-            root: self.header.root,
-            tree_nonce: None,
-        };
+        let params = group_params(plan.layout.num_vars)?;
+        // The out-of-domain points follow from the root on the publisher's channel; the values
+        // there are in the header, under the pinned digest.
+        let pinned = self
+            .header
+            .commitment
+            .pin(&params, &mut WhirTranscript::new(COMMIT_DOMAIN))
+            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
         let mut wt = chained_whir_transcript(tr, DOMAIN);
-        dsig_whir::verify(
-            &whir_params(plan.layout.num_vars, false)?,
-            &c,
-            &claims,
-            &self.opening,
-            &mut wt,
-        )
-        .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+        lift::verify(&params, &pinned, &claims, &self.opening, &mut wt)
+            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
         tr.absorb_bytes(b"group-done", &wt.challenge_bytes32());
         Ok(())
     }
@@ -505,6 +498,7 @@ impl FoldedProof {
             B61Ext5::from_bytes(&take(b)?).ok_or_else(|| shape("noncanonical group element"))
         }
         let root = take(&mut b)?;
+        let deep = (0..count(&mut b, 40)?).map(|_| ext(&mut b)).collect::<Result<_>>()?;
         let matrices = (0..count(&mut b, 44)?)
             .map(|_| {
                 let [layer, slot, expert] = [
@@ -537,14 +531,14 @@ impl FoldedProof {
                 Ok(ProjectionProof { rounds, values })
             })
             .collect::<Result<_>>()?;
-        let opening = WhirProof::from_bytes(b).map_err(|_| shape("WHIR encoding"))?;
+        let opening: LiftProof = LiftProof::decode(b).map_err(|_| shape("WHIR encoding"))?;
         // The general codec also represents schedules without grinding.
         // Every shipped group schedule carries a nonce for every round.
-        if opening.rounds.is_empty() || opening.pow_nonces.len() != opening.rounds.len() {
+        if opening.inner.rounds.is_empty() || opening.inner.pow_nonces.len() != opening.inner.rounds.len() {
             return Err(shape("WHIR nonce count"));
         }
         Ok(Self {
-            header: Header { matrices, root },
+            header: Header { matrices, commitment: LiftCommitment { root, deep } },
             projections,
             opening,
         })

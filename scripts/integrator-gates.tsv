@@ -514,4 +514,6 @@ structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-in
 zolean-ratchet	panzk-zkvm	test:zklean_ratchet	-	a_cheaper_circuit the_way_back	heavy	-	--nocapture
 zolean-ratchet	panzk-zkvm	lib	-	an_interface_that_defines_a_constant_by_itself	light	-	-
 liftwhir	dsig-whir	lib	-	lift::	light	-	-
+liftwhir	dsig-whir	lib	-	plans::tests::lift_rows_build	light	-	-
+liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
 shared-rounds	dsig-slab	lib	-	pointer_link::	light	-	-

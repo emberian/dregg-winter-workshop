@@ -8,9 +8,11 @@
 //! 1. [`WhirModelCheckpoint`] lays every projection matrix of a checkpoint release (exact dyadic
 //!    effective weights `W[r, k] = T[r, k] * M[r, k / 128]`, `M = f16 * 2^24`, or the bare trits of
 //!    an unscaled matrix) into ONE multilinear table over `Fp61` ([`TableLayout`]: each matrix in
-//!    a power-of-two slot aligned to its own size) and commits it once with transparent
-//!    (deterministic, non-zero-knowledge) `dsig-whir` at the `Standard128` shipped schedule. Anyone
-//!    holding the weights recomputes the same [`WhirCheckpointPublic`].
+//!    a power-of-two slot aligned to its own size) and commits it once, as rows and without
+//!    blinding ([`dsig_whir::lift`], the shipped lifted plan at 128 QROM bits). The commitment is
+//!    deterministic: anyone holding the weights recomputes the same [`WhirCheckpointPublic`].
+//!    Every proof opens it by reference, and an opening encodes and hashes nothing of the
+//!    table's size.
 //! 2. [`prove_batched_prefill_four_russians_whir`] proves a block of projections
 //!    `Y_p = X_p W_{i_p}^T` (`T_p` tokens each) with one Thaler sumcheck per projection over the
 //!    inner dimension, `Y~(r_t, r_n) = sum_k X~(r_t, k) W~(r_n, k)`, binding `W` with the hoisted
@@ -30,7 +32,8 @@
 //!    of linear information about `X * W^T`).
 
 use dsig_field::rng::XofRng;
-use dsig_whir::merkle::Digest as WhirDigest;
+use dsig_field::transcript::Transcript as WhirTranscript;
+use dsig_whir::lift::{self, LiftCommitment, LiftParams, LiftProof, LiftState};
 use dsig_whir::{Commitment, ProverState, WhirParams, WhirProof};
 
 use dsig_projection::{chained_whir_transcript, prove_inner_sumcheck, whir_params, TableLayout, MAX_PREFILL_TOKENS};
@@ -42,10 +45,12 @@ use super::{
     PTQ1_0_BLOCK_ELEMS,
 };
 
-const CHECKPOINT_DOMAIN: &[u8] = b"dww/4r-whir-checkpoint/v1";
+const CHECKPOINT_DOMAIN: &[u8] = b"dww/4r-whir-checkpoint/v2";
+/// The channel a checkpoint's commitment phase runs on: the publisher's and every verifier's.
+const CHECKPOINT_COMMIT_TR: &[u8] = b"dww/4r-whir-checkpoint/commit/v2";
 const OPEN_WEIGHT_DOMAIN: &[u8] = b"dww/4r-open-weights/v1";
 const BATCH_DOMAIN: &[u8] = b"dww/4r-batched-prefill/v1";
-const WHIR_WEIGHTS_TR: &[u8] = b"dww/4r-whir-weights/v1";
+const WHIR_WEIGHTS_TR: &[u8] = b"dww/4r-whir-weights/v2";
 const WHIR_ACTS_TR: &[u8] = b"dww/4r-whir-activations/v1";
 
 // =================================================================================================
@@ -53,33 +58,36 @@ const WHIR_ACTS_TR: &[u8] = b"dww/4r-whir-activations/v1";
 // =================================================================================================
 
 /// What a weightless verifier holds of a checkpoint release: the layout of its matrices and the
-/// root of the transparent WHIR commitment to their effective weights.
+/// commitment to their effective weights, a root over the table's rows and the rows' values at
+/// the out-of-domain points the root gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhirCheckpointPublic {
     pub layout: TableLayout,
-    pub root: WhirDigest,
+    pub commitment: LiftCommitment,
 }
 
 impl WhirCheckpointPublic {
-    /// `TurboSHAKE256(domain || layout || root)`: the 32-byte checkpoint identity proofs bind.
+    /// `TurboSHAKE256(domain || layout || commitment)`: the 32-byte checkpoint identity proofs bind.
     pub fn digest(&self) -> [u8; 32] {
-        let mut inp = Vec::with_capacity(CHECKPOINT_DOMAIN.len() + 64 + self.root.len());
-        inp.extend_from_slice(CHECKPOINT_DOMAIN);
+        let mut inp = CHECKPOINT_DOMAIN.to_vec();
         inp.extend_from_slice(&self.layout.to_bytes());
-        inp.extend_from_slice(&self.root);
+        inp.extend_from_slice(&self.commitment.to_bytes());
         let mut out = [0u8; 32];
         turboshake256(&inp, 0x1F, &mut out);
         out
     }
+}
 
-    fn commitment(&self) -> Commitment {
-        Commitment { root: self.root, tree_nonce: None }
-    }
+/// The lifted plan of a checkpoint table.
+fn checkpoint_params(num_vars: usize) -> Result<LiftParams, SumcheckVerifyError> {
+    LiftParams::new(num_vars)
+        .map_err(|e| SumcheckVerifyError::InvalidShape(format!("no shipped lifted WHIR plan for 2^{num_vars}: {e:?}")))
 }
 
 struct CommittedCheckpoint {
     public: WhirCheckpointPublic,
-    state: ProverState,
+    params: LiftParams,
+    state: LiftState,
 }
 
 /// The matrices of one checkpoint release, their joint [`TableLayout`], and (after
@@ -241,7 +249,10 @@ impl WhirModelCheckpoint {
     /// Lay out `matrices` (in order: matrix `i` is `matrix_idx = i`). Commits nothing yet.
     pub fn new(matrices: Vec<PackedFourRussiansTernary>) -> Result<Self, SumcheckVerifyError> {
         let shapes: Vec<(usize, usize)> = matrices.iter().map(|m| (m.rows, m.cols)).collect();
-        let layout = TableLayout::plan(&shapes)?;
+        // Cells outside every slot are zero, so a small checkpoint is laid in the smallest table
+        // that has a lifted plan.
+        let mut layout = TableLayout::plan(&shapes)?;
+        layout.num_vars = layout.num_vars.max(lift::MIN_VARS);
         let open_weight_digest = open_weight_digest(&matrices);
         Ok(Self { matrices, layout, open_weight_digest, committed: None })
     }
@@ -273,17 +284,15 @@ impl WhirModelCheckpoint {
         table
     }
 
-    /// Commit the joint table once (transparent `Standard128` WHIR; deterministic, so anyone
-    /// holding the weights reproduces the same root). Idempotent.
+    /// Commit the joint table once, as rows and without blinding (deterministic, so anyone
+    /// holding the weights reproduces the same commitment). Idempotent.
     pub fn commit(&mut self) -> Result<&WhirCheckpointPublic, SumcheckVerifyError> {
         if self.committed.is_none() {
-            let params = whir_params(self.layout.num_vars, false)?;
+            let params = checkpoint_params(self.layout.num_vars)?;
             let table = self.effective_weight_table();
-            // A transparent commitment draws no randomness; the generator is never read.
-            let mut rng = XofRng::from_seed([0u8; 32]);
-            let (commitment, state) = dsig_whir::commit_owned(&params, table, &mut rng);
-            let public = WhirCheckpointPublic { layout: self.layout.clone(), root: commitment.root };
-            self.committed = Some(CommittedCheckpoint { public, state });
+            let (commitment, state) = lift::commit_owned(&params, table, &mut WhirTranscript::new(CHECKPOINT_COMMIT_TR));
+            let public = WhirCheckpointPublic { layout: self.layout.clone(), commitment };
+            self.committed = Some(CommittedCheckpoint { public, params, state });
         }
         Ok(&self.committed.as_ref().expect("committed").public)
     }
@@ -376,7 +385,7 @@ pub struct BatchedPrefillProof {
     pub projections: Vec<BatchedProjectionProof>,
     pub activations: ActivationOpening,
     /// Present exactly for [`WeightAuth::WhirCheckpoint`].
-    pub weight_opening: Option<WhirProof>,
+    pub weight_opening: Option<LiftProof>,
 }
 
 impl BatchedPrefillProof {
@@ -557,7 +566,7 @@ pub fn prove_batched_prefill_four_russians_whir(
                 .map(|(pp, c)| (cp.public.layout.point(pp.matrix_idx, &c.r_n, &c.r_k), pp.eval_w))
                 .collect();
             let mut wt = chained_whir_transcript(transcript, WHIR_WEIGHTS_TR);
-            let pf = cp.state.open_transparent(&claims, &mut wt).map_err(whir_err_weights)?;
+            let pf = lift::open(&cp.params, &cp.state, &claims, &mut wt).map_err(whir_err_weights)?;
             transcript.absorb_bytes(b"whir_weights_done", &wt.challenge_bytes32());
             Some(pf)
         }
@@ -722,15 +731,17 @@ fn verify_batched(
     }
 
     if let (WeightVerifier::Checkpoint(public), Some(wp)) = (&wv, &proof.weight_opening) {
-        let params = whir_params(public.layout.num_vars, false)?;
+        let params = checkpoint_params(public.layout.num_vars)?;
         let claims: Vec<(Vec<B61Ext5>, B61Ext5)> = proof
             .projections
             .iter()
             .zip(&chals)
             .map(|(pp, c)| (public.layout.point(pp.matrix_idx, &c.r_n, &c.r_k), pp.eval_w))
             .collect();
+        // The out-of-domain points follow from the root on the publisher's channel.
+        let pinned = public.commitment.pin(&params, &mut WhirTranscript::new(CHECKPOINT_COMMIT_TR)).map_err(whir_err_weights)?;
         let mut wt = chained_whir_transcript(transcript, WHIR_WEIGHTS_TR);
-        dsig_whir::verify(&params, &public.commitment(), &claims, wp, &mut wt).map_err(whir_err_weights)?;
+        lift::verify(&params, &pinned, &claims, wp, &mut wt).map_err(whir_err_weights)?;
         transcript.absorb_bytes(b"whir_weights_done", &wt.challenge_bytes32());
     }
 

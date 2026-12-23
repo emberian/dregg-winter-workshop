@@ -1,4 +1,6 @@
 //! `plan_table [n_min n_max [grind_bits]]`: generates `crates/dsig-whir/src/plans.rs`.
+//! `plan_table lift [n_min n_max]`: generates its `LIFT_PLANS`, and after them the rows of
+//! `liftedPlans` in `lean/Dsig/ConcreteSecurity/WhirLift.lean`.
 //!
 //! Searches wider initial rates (`rate 1/2..1/16` for `n <= 21`, `1/2..1/4` for `n >= 22`),
 //! adaptive per-round domain shrinkage (`log_domains`), fold plans (up to six rounds, folds
@@ -180,8 +182,69 @@ fn row(n: usize, zk: bool) -> Row {
     Row { single: Some(single), pair, note }
 }
 
+/// The lifted plans of `lo..=hi` variables: 8 rows, first fold 2, the widest initial rate of
+/// [`LiftParams::shipped_log_inv_rate`]. A size without a plan is a comment.
+fn lift_table(lo: usize, hi: usize) {
+    use dsig_whir::lift::{DEFAULT_FIRST_FOLD, DEFAULT_LOG_ROWS, LiftParams};
+    let rows: Vec<Result<LiftParams, String>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (lo..=hi)
+            .map(|n| {
+                sc.spawn(move || {
+                    LiftParams::optimized(
+                        n,
+                        DEFAULT_LOG_ROWS,
+                        DEFAULT_FIRST_FOLD,
+                        LiftParams::shipped_log_inv_rate(n),
+                        DEFAULT_TARGET_BITS,
+                        DEFAULT_GRIND_BITS,
+                    )
+                    .map_err(|e| format!("// n = {n}: no lifted plan ({e:?})"))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("row")).collect()
+    });
+    println!("pub const LIFT_PLANS: &[LiftPlan] = &[");
+    for r in &rows {
+        match r {
+            Err(note) => println!("    {note}"),
+            Ok(p) => {
+                let s = &p.schedule;
+                let lds: Vec<usize> = s.rounds.iter().map(|r| r.log_domain).collect();
+                let folds: Vec<usize> = s.rounds.iter().map(|r| r.fold_vars).collect();
+                println!(
+                    "    LiftPlan {{ num_vars: {}, log_rows: {}, regime: Regime::{}, log_domains: &[{}], folds: &[{}], grind_bits: {} }}, // {} bytes (bound, one claim), rows at rate 1/{}",
+                    p.num_vars,
+                    p.log_rows,
+                    regime_name(s.config.regime),
+                    fmt(&lds),
+                    fmt(&folds),
+                    s.rounds[0].grind_bits,
+                    p.proof_bytes_bound(1),
+                    1usize << (lds[0] - s.config.num_vars),
+                );
+            }
+        }
+    }
+    println!("];");
+    println!("-- liftedPlans");
+    for p in rows.iter().flatten() {
+        println!("   {},", p.lean_row());
+    }
+}
+
 fn main() {
-    let a: Vec<usize> = std::env::args().skip(1).map(|x| x.parse().expect("sizes")).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "lift") {
+        let n: Vec<usize> = args[1..].iter().map(|x| x.parse().expect("sizes")).collect();
+        match n.as_slice() {
+            [] => lift_table(10, 30),
+            [l, h] => lift_table(*l, *h),
+            _ => panic!("usage: plan_table lift [n_min n_max]"),
+        }
+        return;
+    }
+    let a: Vec<usize> = args.iter().map(|x| x.parse().expect("sizes")).collect();
     let (lo, hi, g) = match a.as_slice() {
         [] => (1, 30, DEFAULT_GRIND_BITS),
         [l, h] => (*l, *h, DEFAULT_GRIND_BITS),

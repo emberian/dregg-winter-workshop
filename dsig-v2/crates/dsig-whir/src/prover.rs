@@ -219,7 +219,7 @@ fn commit_inner<H: WhirHash>(
 
 /// `out[t] = sum_h mono[h] c[t + 2^k h]`: the `k`-variate residue, monomial coefficients, over
 /// the nonzero monomials `(h, mono[h])` of [`mono_entries`].
-fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
+pub(crate) fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
     let width = 1usize << k;
     let block = 4096usize;
     let parts = par::map_range(mono.len().div_ceil(block), 1, |ci| {

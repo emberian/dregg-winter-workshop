@@ -334,7 +334,7 @@ fn layer(g: &Gguf, layer: u32, tensor: Option<&str>) {
     run_group(
         g,
         &mats,
-        |tr, cp| cp.prove_once(tr, g, &ps).unwrap(),
+        |tr, cp| cp.prove(tr, g, &ps).unwrap(),
         |tr, pin, pf| pf.verify(tr, pin, &ps),
     );
 }
