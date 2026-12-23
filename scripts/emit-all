@@ -69,6 +69,24 @@ done
 LEAN_ORDER=(dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
   hfhss/crates/witness-enc/lean dreggference/lean solana-lift/lean consensus docs activities)
 
+# A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is
+# this run's staging directory and starts empty.
+grown=${#SEL[@]}
+while [ "$grown" -gt 0 ]; do
+  grown=0
+  while IFS=$'\t' read -r name _ _ _ _ _ _ after; do
+    case $name in ''|'#'*|name) continue ;; esac
+    [ "${after:--}" != - ] || continue
+    for s in "${SEL[@]}"; do
+      [ "$s" = "$name" ] || [ "$s" = "${name%%/*}" ] || continue
+      for d in ${after//,/ }; do
+        case " ${SEL[*]} " in *" $d "*|*" ${d%%/*} "*) ;; *) SEL+=("$d"); grown=1 ;; esac
+      done
+      break
+    done
+  done < "$MANIFEST"
+done
+
 N=() K=() D=() T=() A=() O=() C=() F=()
 while IFS=$'\t' read -r name kind dir target args outputs cap after; do
   case $name in ''|'#'*|name) continue ;; esac
