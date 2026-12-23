@@ -88,30 +88,27 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 
 # Builds: quick check here, everything else in the integrator's batches
 
-The batch integrator (xbus peer `integrator`, `scripts/integrator.sh`) tests the Mac working tree,
-uncommitted edits included: where a crate does not compile, it takes the files the errors name (then
-the crate's directory) from HEAD or from the last tree in which that crate built, says so in the
-verdict and tells the lane, and runs every gate whose crate then builds. Nobody waits on anyone's
-broken file, and you need not commit to be tested (commit and push each checked step anyway).
+A commit does not wait for a test run. Commit and push a piece when its Lean file checks and its crate
+type-checks; the batch integrator (`scripts/integrator.py`, xbus peer `integrator`) takes `origin/main`,
+builds it once on hbox, runs every registered test whose executable or data changed, emits the artifacts
+whose emitters changed and builds the Lean projects that changed, then starts again on the newest commit.
+A red on `main` is fixed forward by whoever can.
 
-* Requests on the bus to `integrator`, each answered with the result and log path:
-  `test <crate> [lib|<test file>|--bin X|--bench X] <filters…>` (in the request lane, beside the batch;
-  a registered gate's line too), `bin <crate> <target>` (built, not run: the binary's path on hbox and
-  persvati, for measurements), `check <crate> [lib|tests|all]` (cargo check of it and its dependents'
-  libs, in minutes). Each runs on the Mac working tree as it is when the request starts, never on an
-  older one, and the reply names that tree's time. `--head` uses HEAD of then instead; `--with
-  <path>...` lays exactly those files of yours over HEAD, or over the working tree with the last
-  batch's substitutions for crates that did not compile (so another lane's broken file does not stop you).
-* Your quick check is that `check` request; `cargo check --locked -j4 -p <crate> --lib` on the
-  Mac works when the tree happens to compile. Lean: a single-file `lake env lean -M 4096`, one at a
-  time (a module that needs more goes to hbox or persvati under `swarm-build`). Nothing more runs on
-  the Mac.
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
-  `xbus lock <you> file:scripts/integrator-gates.tsv`.
-* The verdict, `~/.dww-xbus/integrator/verdict.txt`: the substitutions, the working tree's compile
-  state, Lean, the gates not green (every gate in `verdict-detail.txt`). Read it; do not wait on it.
-* A timing comes from a `measure`-profile binary (`bin` requests and timing gates are built with it);
-  a `cargo test` binary's time includes debug assertions.
+  `xbus lock <you> file:scripts/integrator-gates.tsv`. Class `heavy` (over 8 GB or 4 minutes) runs in a
+  slower loop beside the batches; a light test that passes those limits is moved there by itself.
+* For one run, a bus message to `integrator`: `test <crate> [lib|all|test:<name>|bin:<name>] <filters...>`.
+  It runs in the next batch, on `origin/main`, and the answer names the commit and the log.
+* The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch and where its time went, what is
+  not green, since which commit, and each log's path on hbox; `verdict-detail.txt` has every gate with
+  its seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch
+  takes the files its errors name (then the crate's directory) from the last commit in which it did, and
+  the verdict names each substitution.
+* On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
+  a time. Nothing heavier.
+* A measurement, or a question you need answered before you can go on: `scripts/hbox_gate.sh <you> --run
+  '<one filtered command>' <paths>`, on `origin/main` plus your files, in a tree lanes take in turn.
+  A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
 * Timings: single-core work on persvati's isolated bench cores (`bench-mode exec`,
   ~/swarm/MACHINES.md), with deterministic counts (`perf stat -e instructions:u,cycles:u`, rows,
   bytes, field products) beside any multi-threaded wall time. A build you run yourself on hbox or
@@ -156,7 +153,7 @@ to copy this checkout's as they are on disk (`scripts/hbox_gate.sh` does that).
 
 * When you change an emitter, commit the emitter and any pin of the artifact's hash; the
   artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`
-  so your builds and the integrator's synced tree read the new bytes.
+  so your builds read the new bytes; the integrator emits its own from `origin/main`.
 * A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
   blocks of `.gitignore` (`xbus lock <you> file:<path>` for both).
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded

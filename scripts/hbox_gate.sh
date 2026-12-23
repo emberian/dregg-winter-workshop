@@ -23,6 +23,8 @@
 #                        (a filtered `cargo test -p <crate> --lib -- <names>`, never a bare suite):
 #                        the narrowest test that could refute your change, on the warm target
 #
+# This is for a measurement, or a question you need answered before you can go on. A commit does not
+# wait for it: scripts/integrator.py runs every registered test on origin/main, in a tree of its own.
 # One gate runs at a time (xbus lock `hbox-gate`); the source is synced by checksum
 # without touching timestamps, so cargo rebuilds only what differs from the last gate.
 #

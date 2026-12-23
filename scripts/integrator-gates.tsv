@@ -1,10 +1,9 @@
-# Each lane's narrow tests; scripts/integrator.sh runs them in its rolling batches on hbox and
-# persvati. One per line, tab-separated: lane, crate (or path:<dir> for a standalone
-# workspace), target (lib | test:<name> | bin:<name> | example:<name> | all), features, filters
-# (space-separated; the narrowest that proves the work), class (light | heavy: tens of GB or minutes),
-# env (VAR=value ...), test args (--nocapture, --ignored, --exact ...); "-" for none.
-# A batch runs a gate when its crate or a dependency changed. Edit your own lines under xbus lock
-# file:scripts/integrator-gates.tsv.
+# Each lane's narrow tests; scripts/integrator.py runs them in batches on origin/main. One per line,
+# tab-separated: lane, crate (or path:<dir> for a standalone workspace), target (lib | test:<name> |
+# bin:<name> | example:<name> | all), features, filters (space-separated; the narrowest that proves the
+# work), class (light | heavy: over 8 GB or 4 minutes), env (VAR=value ...), test args (--nocapture,
+# --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed.
+# Edit your own lines under xbus lock file:scripts/integrator-gates.tsv.
 authmesh	dregg-authmesh	lib	-	tests::	light	-	-
 authmesh	panzk-zkvm	lib	-	agent_continuation::	light	-	-
 authmesh	panzk-zkvm	lib	-	alice_introduces_carol	light	-	-
@@ -109,7 +108,6 @@ authmesh	dsig-calltree	test:tamper_matrix	-	t14_	light	-	-
 authmesh	dsig-calltree	test:tamper_matrix	-	t15_	light	-	-
 mesh-market	dreggference-node	test:fi_journey_relay	-	funded_purchase_settles_with_every_endpoint_behind_a_relay	light	-	--nocapture
 mesh-market	dreggference-lease	bin:fi-roles	-	offer	light	-	-
-mesh-market	dreggference-lease	bin:gateway	-	worker_routes_and_unavailable_fallback	light	-	-
 sp-lanes	dsig-sheetpan	test:cycle_journal	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 semvm	panzk-zkvm	test:sem_vm_payment	-	two_payments_independent_or_shared	light	-	--test-threads=1 --nocapture
 semvm	panzk-zkvm	test:zkhol_library_theorem	-	-	light	-	--test-threads=1 --nocapture

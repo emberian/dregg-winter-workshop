@@ -31,8 +31,8 @@
 # is put where other lanes build. The export is synced by checksum into ONE warm tree,
 # hbox:/tank/lanes/dww-integ/src, with each project's .lake kept between runs (Lean reads its
 # oleans through the ZFS cache, so the slow disk costs little); the cargo target, which writes many
-# small files, is on the nvme at /home/hbox/lanes/dww-integ/target-head (scripts/integrator.sh
-# keeps the working-tree target beside it). Keep 60 GB free on the nvme. Each step runs under `swarm-build` with its own memory cap, one step at a time; the run is
+# small files, is on the nvme at /home/hbox/lanes/dww-integ/target-head. scripts/integrator.py builds
+# origin/main in the same tree, under the same claim (run/claim). Keep 60 GB free on the nvme. Each step runs under `swarm-build` with its own memory cap, one step at a time; the run is
 # detached (setsid, `timeout`, PID file at /tank/lanes/dww-integ/run/verdict.pid), so it survives
 # the Mac losing its connection. Logs: /tank/lanes/dww-integ/logs/<run>/, one file per step, and
 # verdict.tsv with one line per step: step, status (green | red | oom | timeout), wall seconds,
@@ -42,7 +42,7 @@
 # Only one verdict runs at a time; a second invocation while one is running refuses to sync.
 
 set -euo pipefail
-# HBV_ROOT/HBV_TARGET/HBV_LEAN_MEM let scripts/integrator.sh run the Lean step in its own tree on persvati.
+# HBV_ROOT/HBV_TARGET/HBV_LEAN_MEM name another tree, target or memory cap for the Lean steps.
 # HBV_TARGET=/tank/... also puts the cargo target on the slow disk when the nvme is short of room.
 D=${HBV_ROOT:-/tank/lanes/dww-integ}
 T=${HBV_TARGET:-/home/hbox/lanes/dww-integ/target-head}
@@ -190,8 +190,9 @@ on_hbox() {
         ;;
     esac
   done
-  # Cargo and the gate read the emitted artifacts, which the export does not hold.
-  printf '%s\n' "${steps[@]}" | grep -qE '^(cargo:|gate$)' && steps+=(emit)
+  # Cargo and the gate read the emitted artifacts, which the export does not hold. A caller that has
+  # just emitted them (scripts/integrator.py) says so with HBV_EMITTED.
+  [ -n "${HBV_EMITTED:-}" ] || ! printf '%s\n' "${steps[@]}" | grep -qE '^(cargo:|gate$)' || steps+=(emit)
   # Keep the selected steps in canonical order, once each.
   local order=() x
   for p in "${projs[@]}"; do order+=("lean:$p"); done
