@@ -471,13 +471,14 @@ fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_qu
 core-vault	path:dsig-v2/crates/dsig-lastproof	test:core_vault	-	a_vaults_life	light	-	--nocapture
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_ tables_that rows_that rows_not_opened a_check_in a_statement_or a_changed_proof a_state_that a_state_account	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_are a_changed_cell	light	-	--nocapture
+last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	heavy	-	--nocapture
 last-proof	solana-squared-node	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 wallet-authority	wallet-authority	test:decode	-	-	light	-	-
 wallet-authority	wallet-authority	test:e2e_custody	-	-	light	-	--nocapture
 ssq-mempool	panzk-zkvm	test:solana_squared_e2e	-	mempool::	light	-	--nocapture
 samasika-book	panzk-zkvm	lib	-	solana_squared::samasika::	light	-	--nocapture
 semvm	panzk-zkvm	lib	-	zolean::hol_to_lean::tests word_ivc::arena::tests	light	-	--nocapture
-prover-ceiling	path:dsig-v2/crates/dsig-lastproof	lib	-	code:: hash:: lanes::	light	-	-
+prover-ceiling	path:dsig-v2/crates/dsig-lastproof	lib	-	code:: hash:: lanes:: packed::	light	-	-
 prover-ceiling	dsig-binfield	lib	-	vector_reductions keccak_batches made_by_parts	light	-	-
 ssq-home	panzk-zkvm	test:solana_squared_home	-	a_wallet_lets	light	-	-
 ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-	-

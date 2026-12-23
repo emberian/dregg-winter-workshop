@@ -8,7 +8,11 @@
 //!
 //! [`form`] is `hashForm` as Lean has it, over any ring. The rounds of the rows' variables do not go through it: a row has one kind, or after
 //! some rounds a few, and a kind's equation is sums over a word's 64 places of products of at most four cells, which are made eight places
-//! at a time ([`crate::lanes`]). Chi of a row's state is read by the rows one and two below it and is made once.
+//! at a time ([`crate::lanes`]). Chi of a row's state is read by the rows one and two below it and is made once. A table of digits is bound
+//! where a round reads it ([`packed`]), and becomes a table of elements after the first few rounds.
+
+mod packed;
+mod second;
 
 use crate::circuit::ROW;
 use crate::field::{E, P, wide};
@@ -17,6 +21,7 @@ use crate::lanes::{self, By, Eight, Es, Plain, factor, plain};
 use crate::prover::{Wire, eq_table, fold};
 use crate::wired::{EqRounds, interpolate};
 use dsig_field::keccak::{PI_SRC, RHO};
+use packed::Packed;
 use rayon::prelude::*;
 
 /// The ways the check reads the table, and its public tables.
@@ -839,45 +844,52 @@ impl Near {
     }
 }
 
-/// `eq` of the words and the places, a coordinate of an element at a time; and for sums that have grown, as elements.
+/// `eq` of the words and the places of the 26 words that have equations, a coordinate of an element at a time.
 struct ByCell {
     limbs: Vec<[[i64; 64]; 6]>,
-    whole: Vec<[E; 64]>,
 }
 
-/// The sums of a pair's cells at a point, each times its weight: the coordinates unreduced, and what was too large for that.
+impl ByCell {
+    fn new(r: &Round) -> ByCell {
+        ByCell { limbs: (0..26).map(|b| std::array::from_fn(|c| std::array::from_fn(|u| (r.eqw[b] * r.eqp[u]).0[c] as i64))).collect() }
+    }
+}
+
+/// The sum of cells' whole numbers, each times its weight: the coordinates unreduced.
 #[derive(Clone, Copy)]
 struct Summed {
     limbs: [i64; 6],
-    rest: E,
 }
 
 impl Summed {
-    const NONE: Summed = Summed { limbs: [0; 6], rest: E::ZERO };
-    /// A word's 64 values. Below `2^17` in size, 32 words of them stay within 63 bits.
+    const NONE: Summed = Summed { limbs: [0; 6] };
+    /// A word's 64 values. Below `2^17` in size, 32 words of them stay within 63 bits; larger ones go in two halves of 16 bits. A sum takes
+    /// a few hundred words.
     #[inline(always)]
     fn add(&mut self, f: &Ints, by: &ByCell, b: usize) {
         let most = f.iter().fold(0, |m, x| m | x.unsigned_abs());
         if most == 0 {
             return;
         }
-        if most < 1 << 17 {
-            for (s, w) in self.limbs.iter_mut().zip(&by.limbs[b]) {
+        for (s, w) in self.limbs.iter_mut().zip(&by.limbs[b]) {
+            if most < 1 << 17 {
                 let mut sum = 0i64;
                 for u in 0..64 {
                     sum += f[u] as i64 * w[u];
                 }
                 *s += sum;
-            }
-        } else {
-            for (x, w) in f.iter().zip(&by.whole[b]) {
-                let scaled = w.scale(x.unsigned_abs() % P);
-                self.rest = if *x < 0 { self.rest - scaled } else { self.rest + scaled };
+            } else {
+                let (mut low, mut high) = (0i64, 0i64);
+                for u in 0..64 {
+                    low += (f[u] & 0xffff) as i64 * w[u];
+                    high += (f[u] >> 16) as i64 * w[u];
+                }
+                *s += low % P as i64 + ((high % P as i64) << 16);
             }
         }
     }
     fn value(&self) -> E {
-        E(self.limbs.map(|x| x.rem_euclid(P as i64) as u32)) + self.rest
+        E(self.limbs.map(|x| x.rem_euclid(P as i64) as u32))
     }
 }
 
@@ -1057,10 +1069,7 @@ fn first_pairs(table: &[u8], r: &Round, by: &ByCell, from: usize, to: usize, w: 
 /// The first round, on a table of digits.
 fn first_round(table: &[u8], r: &Round) -> [E; 6] {
     const SOME: usize = 1 << 6;
-    let by = ByCell {
-        limbs: (0..26).map(|b| std::array::from_fn(|c| std::array::from_fn(|u| (r.eqw[b] * r.eqp[u]).0[c] as i64))).collect(),
-        whole: (0..26).map(|b| std::array::from_fn(|u| r.eqw[b] * r.eqp[u])).collect(),
-    };
+    let by = ByCell::new(r);
     let whole = || {
         let (rows, lanes) = ([[0; 64]; 32], [[0; 64]; 25]);
         Box::new(Whole { near: Near::new(), own: rows, up1: rows, up2: rows, state: lanes, chi1: lanes, chi2: lanes, first: [[0; 64]; 26], second: lanes })
@@ -1086,7 +1095,7 @@ pub(crate) struct Ended {
 }
 
 /// The check on a table of `2^k` rows: the coin of the two equations and the point are drawn, the rounds sent, and the 42 values. `digits`:
-/// every cell is below five, and the first round is made on whole numbers. `told` is given the seconds of its parts.
+/// every cell is below five, so that the first round is made on whole numbers and the next few on the digits. `told` is given the seconds of its parts.
 pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Ended {
     let n = ROW + k;
     assert_eq!(table.len(), 1 << n);
@@ -1095,6 +1104,8 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
     let (eqw, eqp) = (eq_table(&tau[k..k + 5]), eq_table(&tau[k + 5..]));
     let mut rounds = EqRounds::new(&tau);
     let mut bound: Option<Bound> = None;
+    // The variables bound when the table of elements is built.
+    let cut = if digits { packed::CUT.min(k) } else { 1 };
     // Seconds: the first round, the second, the later ones, the table's folds.
     let mut spent = [0f64; 4];
     for m in 0..k {
@@ -1104,6 +1115,9 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
         let rest: Vec<E> = tau[m + 1..k].iter().rev().copied().collect();
         let r = Round { half, eqr: &eq_table(&rest), eqw: &eqw, eqp: &eqp, lam };
         let values = match &bound {
+            // The second round on the digits themselves, whatever the table is by then.
+            _ if m == 1 && digits && half >= 2 => second::round(table, &r, rounds.at[0]),
+            None if m > 0 => Packed::new(table, k, &rounds.at).round(&r),
             None if digits => first_round(table, &r),
             None => round(&Bytes { table, factors: std::array::from_fn(|d| factor(E::base(d as u32)).0[0]) }, &r),
             Some(rows) => round(rows, &r),
@@ -1112,6 +1126,8 @@ pub(crate) fn check(table: &[u8], k: usize, digits: bool, wire: &mut Wire, told:
         spent[m.min(2)] += clock.elapsed().as_secs_f64();
         let clock = std::time::Instant::now();
         match &mut bound {
+            None if m + 1 < cut => (),
+            None if digits => bound = Some(Packed::new(table, k, &rounds.at).bound()),
             None => bound = Some(Bound::first(table, half, x)),
             Some(rows) => rows.fold(half, x),
         }
