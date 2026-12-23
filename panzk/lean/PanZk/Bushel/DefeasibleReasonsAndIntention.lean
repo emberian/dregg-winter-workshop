@@ -2394,11 +2394,12 @@ theorem runFillChain64_conserves_total :
         | some f' =>
           f'.Inv ∧
           f'.cumSold.toNat = f.cumSold.toNat + sumSold ∧
-          f'.cumBuyRcvd.toNat = f.cumBuyRcvd.toNat + sumBuy
+          f'.cumBuyRcvd.toNat = f.cumBuyRcvd.toNat + sumBuy ∧
+          f'.totalSell = f.totalSell ∧ f'.totalMinBuy = f.totalMinBuy
   | [], f, hInv, turns, rem?, hok => by
     simp only [runFillChain64, Except.ok.injEq, Prod.mk.injEq] at hok
     obtain ⟨rfl, rfl⟩ := hok
-    exact ⟨hInv, rfl, rfl⟩
+    exact ⟨hInv, rfl, rfl, rfl, rfl⟩
   | s :: ss, f, hInv, turns, rem?, hok => by
     simp only [runFillChain64] at hok
     cases hst : stepFill64 f s with
@@ -2434,7 +2435,7 @@ theorem runFillChain64_conserves_total :
             omega
           | some f'' =>
             simp only [List.map_cons, List.sum_cons] at ih ⊢
-            exact ⟨ih.1, by omega, by omega⟩
+            exact ⟨ih.1, by omega, by omega, ih.2.2.2.1.trans hTotS', ih.2.2.2.2.trans hTotB'⟩
 
 /-- Negative tooth: 64-bit cumulative overflow in `buyDelivered` is strictly rejected (`overflow64`). -/
 theorem tooth_stepFill64_overflow_rejected :
