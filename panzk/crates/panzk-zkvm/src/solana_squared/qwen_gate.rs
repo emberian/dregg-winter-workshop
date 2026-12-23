@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A gate account that holds many withdrawals and releases each on the verdict of Qwen3.5-0.8B, all 24 layers
+//! A gate account that holds many withdrawals and releases each on the verdict of a committed network ([`Judge`]): Qwen3.5-0.8B,
+//! all 24 layers, one withdrawal to a receipt; or a mixture of `MXFP4` experts, a window of withdrawals to a receipt
 //! (Lean `PanZk.Zkvm.InferenceGateVault`, over the ERC-8551 machine of `InferenceGateModel`).
 //!
 //! Its key ([`GateKey`]) is three quorums of ML-DSA-65 devices and three periods. Its commitment is the digest of a [`Gate`].
@@ -8,9 +9,10 @@
 //! leaves and this module discharges ([`step::claims`](super::step::claims)).
 //!
 //! **Gear A, a receipt.** [`Move::Settle`] carries a receipt of the published weights over the withdrawal
-//! (`dreggference_qwen_verify`), hash-based and transparent. The receipt is bound to one action: the ledger's address, the gate's,
-//! the action's number, the recipient, the amount and the free balance when it was queued. `" safe"` pays in the same
-//! transaction; `" fraud"` holds the withdrawal for [`GateKey::lock`] slots.
+//! (`dreggference_qwen_verify`, `dreggference_moe_verify`), hash-based and transparent. The receipt is bound to its actions: the
+//! ledger's address, the gate's, and each action's number, recipient, amount and free balance when it was queued. A clean verdict
+//! pays in the same transaction; a suspicious one holds the withdrawal for [`GateKey::lock`] slots. A window is settled one
+//! withdrawal after the other, all or none (Lean `Moves`).
 //!
 //! **Gear B, a bond.** The operator posts a verdict without a receipt ([`Move::Post`]). It settles the withdrawal once its window
 //! has passed ([`Move::Mature`]). Until the bond is gone anybody can show a receipt that says otherwise ([`Move::Challenge`]): nine
@@ -29,6 +31,7 @@
 
 use std::collections::BTreeMap;
 
+use dreggference_moe_verify::screen::MoeScreen;
 use dreggference_qwen_verify::claim::{Ruling, Screen, Withdrawal, Word, uint};
 
 use super::evidence::Address;
@@ -82,7 +85,7 @@ impl GateKey {
 /// The configuration of an epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// [`Screen::model_commitment`] and [`Screen::policy_commitment`].
+    /// What [`Screens::add`] returns: the network's commitment and its policy's.
     pub model: Word,
     pub policy: Word,
     /// The assurance classes a verdict may have.
@@ -164,8 +167,8 @@ pub enum Move {
     Fund { amount: u64 },
     /// The owner.
     Queue { recipient: Address, amount: u64 },
-    /// Anyone, with a receipt.
-    Settle { id: u64, evidence: Vec<u8> },
+    /// Anyone, with one receipt for all of `ids`, which are of one epoch.
+    Settle { ids: Vec<u64>, evidence: Vec<u8> },
     /// Anyone adds to the operator's bond.
     Bond { amount: u64 },
     /// The operator.
@@ -202,19 +205,66 @@ pub struct Place {
     pub gate: Address,
 }
 
-/// The screens a receiver knows, by model and policy.
+/// A network that rules on withdrawals.
+pub enum Judge {
+    /// `" safe"` or `" fraud"` after sixteen tokens. A receipt is for one withdrawal.
+    Qwen(Screen),
+    /// A receipt is for a window.
+    Moe(MoeScreen),
+}
+
+impl From<Screen> for Judge {
+    fn from(s: Screen) -> Self {
+        Judge::Qwen(s)
+    }
+}
+
+impl From<MoeScreen> for Judge {
+    fn from(s: MoeScreen) -> Self {
+        Judge::Moe(s)
+    }
+}
+
+impl Judge {
+    fn commitments(&self) -> (Word, Word) {
+        match self {
+            Judge::Qwen(s) => (s.model_commitment(), s.policy_commitment()),
+            Judge::Moe(s) => (s.model_commitment(), s.policy_commitment()),
+        }
+    }
+
+    /// The ruling on each withdrawal that `evidence` is a receipt for.
+    fn rule(&self, window: &[Withdrawal], evidence: &[u8]) -> Result<Vec<Ruling>, String> {
+        match (self, window) {
+            (Judge::Qwen(s), [w]) => Ok(vec![s.rule(w, evidence)?]),
+            (Judge::Qwen(_), _) => no("a receipt of this model is for one withdrawal"),
+            (Judge::Moe(s), _) => s.rule(window, evidence),
+        }
+    }
+
+    /// Whether `evidence` is a receipt for `w` whose output is not `posted`. An output that is no ruling is not it either.
+    fn refutes(&self, w: &Withdrawal, evidence: &[u8], posted: Ruling) -> Result<bool, String> {
+        Ok(match self {
+            Judge::Qwen(s) => Ruling::of_token(s.token(w, evidence)?) != Some(posted),
+            Judge::Moe(s) => s.rule(std::slice::from_ref(w), evidence)? != [posted],
+        })
+    }
+}
+
+/// The judges a receiver knows, by model and policy.
 #[derive(Default)]
-pub struct Screens(BTreeMap<(Word, Word), Screen>);
+pub struct Screens(BTreeMap<(Word, Word), Judge>);
 
 impl Screens {
-    /// Know `screen`: its model's and policy's commitments.
-    pub fn add(&mut self, screen: Screen) -> (Word, Word) {
-        let k = (screen.model_commitment(), screen.policy_commitment());
-        self.0.insert(k, screen);
+    /// Know `judge`: its model's and policy's commitments.
+    pub fn add(&mut self, judge: impl Into<Judge>) -> (Word, Word) {
+        let judge = judge.into();
+        let k = judge.commitments();
+        self.0.insert(k, judge);
         k
     }
 
-    fn of(&self, c: &Config) -> Result<&Screen, String> {
+    fn of(&self, c: &Config) -> Result<&Judge, String> {
         self.0.get(&(c.model, c.policy)).ok_or_else(|| "a model or policy this receiver does not know".into())
     }
 }
@@ -401,16 +451,24 @@ impl Gate {
                     released: false,
                 });
             }
-            Move::Settle { id, evidence } => {
-                let config = self.config(self.action(*id)?)?;
+            Move::Settle { ids, evidence } => {
+                let epoch = self.action(*ids.first().ok_or("no withdrawals")?)?.epoch;
+                if ids.iter().any(|id| self.action(*id).map_or(true, |a| a.epoch != epoch)) {
+                    return no("not withdrawals of one epoch");
+                }
+                let config = self.config(self.action(ids[0])?)?;
                 if config.classes & VALIDITY_PROOF == 0 {
                     return no("the withdrawal's epoch takes no receipts");
                 }
-                let ruling = screens.of(config)?.rule(&self.withdrawal(at, *id)?, evidence)?;
-                if self.posted.iter().any(|p| p.id == *id && p.ruling != ruling) {
-                    return no("the posted verdict is false: it is challenged first");
+                let window = ids.iter().map(|id| self.withdrawal(at, *id)).collect::<Result<Vec<_>, _>>()?;
+                let rulings = screens.of(config)?.rule(&window, evidence)?;
+                for (id, ruling) in ids.iter().zip(rulings) {
+                    if self.posted.iter().any(|p| p.id == *id && p.ruling != ruling) {
+                        return no("the posted verdict is false: it is challenged first");
+                    }
+                    // A withdrawal named twice is not pending the second time.
+                    g.settle(key, slot, *id, ruling, &mut flow)?;
                 }
-                g.settle(key, slot, *id, ruling, &mut flow)?;
             }
             Move::Post { id, ruling } => {
                 let a = self.action(*id)?;
@@ -439,8 +497,7 @@ impl Gate {
             }
             Move::Challenge { id, finder, evidence } => {
                 let p = self.posted.iter().find(|p| p.id == *id).ok_or("no verdict is posted")?;
-                let token = screens.of(self.config(self.action(*id)?)?)?.token(&self.withdrawal(at, *id)?, evidence)?;
-                if Ruling::of_token(token) == Some(p.ruling) {
+                if !screens.of(self.config(self.action(*id)?)?)?.refutes(&self.withdrawal(at, *id)?, evidence, p.ruling)? {
                     return no("the posted verdict is true");
                 }
                 let (burned, bounty) = slash(self.bond);

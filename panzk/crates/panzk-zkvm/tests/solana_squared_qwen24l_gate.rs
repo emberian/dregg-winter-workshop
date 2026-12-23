@@ -4,6 +4,8 @@
 //! 1,000 to a new one. The gate stands where the receipts were made for: its ledger, its account and its recipients have the
 //! addresses the receipts are bound to, and nothing about them is replaced.
 //!
+//! The tests of a window put the same gate under a network of `MXFP4` experts (`dreggference-moe-verify`), whose receipts are made here.
+//!
 //! `a_proved_batch_settles_by_a_receipt` proves a batch of the step book and settles it with its claims. The other tests check
 //! the claims alone, which is what their refusals are about. Every refusal stands beside a control that is accepted.
 
@@ -11,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use dreggference_moe_verify::screen::demonstration_screen;
 use dreggference_qwen_verify::WeightModelRoot24L;
 use dreggference_qwen_verify::claim::{Ruling, Screen, evm_address, uint};
 use dsig_binfield::BinZkProfile;
@@ -125,7 +128,10 @@ impl Run {
     }
 
     fn at(profile: BinZkProfile, held: u64) -> Self {
-        let k = known();
+        Self::under(known(), profile, held)
+    }
+
+    fn under(k: Known, profile: BinZkProfile, held: u64) -> Self {
         let of = StepChain { id: solana_key(&ledger_name()), profile, solana: None, floors: None };
         let funder = Keys::new([0x46; 32]);
         let from = Ledger::genesis(vec![(key_of(&FUNDER), account(&funder.vk(), &[1, 0, 0, 0]))], &[]).unwrap();
@@ -228,7 +234,7 @@ impl Run {
     /// The ordinary withdrawal paid and made good, so that the drain is number 2 of 1,000 free coins.
     fn drain(&mut self) {
         self.ordinary();
-        self.go(Move::Settle { id: 1, evidence: SAFE.to_vec() });
+        self.go(Move::Settle { ids: vec![1], evidence: SAFE.to_vec() });
         self.pay_in(Move::Fund { amount: 2 * COIN });
         self.go(Move::Queue { recipient: stranger(), amount: 900 * COIN });
         assert!(self.gate.action(2).unwrap().is_new);
@@ -262,7 +268,7 @@ fn a_proved_batch_settles_by_a_receipt_at_128_bits() {
 fn settles_at(profile: BinZkProfile) {
     let mut r = Run::at(profile, 1_000);
     r.ordinary();
-    let paid = r.go(Move::Settle { id: 1, evidence: SAFE.to_vec() });
+    let paid = r.go(Move::Settle { ids: vec![1], evidence: SAFE.to_vec() });
     assert_eq!(paid.paid, [(regular(), 2 * COIN)], "the model says safe");
     assert_eq!((r.gate.held, r.port()), (998 * COIN, 998 * COIN as i128));
     // Nobody but the gate's key holds the claims: funding, the owner's queueing, the receipt.
@@ -290,7 +296,7 @@ fn settles_at(profile: BinZkProfile) {
     let with = |evidence: Vec<u8>| {
         let mut b = bundle.clone();
         let Proof::QwenGate(leg) = &mut b.proofs[2] else { panic!("the settlement") };
-        leg.action = Move::Settle { id: 1, evidence };
+        leg.action = Move::Settle { ids: vec![1], evidence };
         settles(regular(), 2 * COIN, &b).unwrap_err()
     };
     let mut bent = SAFE.to_vec();
@@ -304,7 +310,7 @@ fn settles_at(profile: BinZkProfile) {
 fn a_safe_receipt_pays_its_recipient_its_amount_and_nothing_else() {
     let mut r = Run::new(1_000);
     r.ordinary();
-    let settle = Move::Settle { id: 1, evidence: SAFE.to_vec() };
+    let settle = Move::Settle { ids: vec![1], evidence: SAFE.to_vec() };
     let (after, flow) = r.step(&settle).unwrap();
     // The thief as the exit's recipient, and one lamport more or less for the right one.
     assert_eq!(r.refuses(&settle, &after, &[(THIEF, 2 * COIN)]), "the transaction pays somebody else");
@@ -317,7 +323,7 @@ fn a_safe_receipt_pays_its_recipient_its_amount_and_nothing_else() {
         let mut e = SAFE.to_vec();
         let at = SAFE.len() / 12 * i;
         e[at] ^= 1 << (i % 8);
-        r.refuses(&Move::Settle { id: 1, evidence: e }, &after, &flow.paid);
+        r.refuses(&Move::Settle { ids: vec![1], evidence: e }, &after, &flow.paid);
     }
     // Nobody but the owner queues, though the leg is right in all else.
     let queue = Move::Queue { recipient: THIEF, amount: COIN };
@@ -351,7 +357,7 @@ fn a_safe_receipt_pays_its_recipient_its_amount_and_nothing_else() {
 fn a_gate_pays_alone() {
     let mut r = Run::new(1_000);
     r.ordinary();
-    let settle = Move::Settle { id: 1, evidence: SAFE.to_vec() };
+    let settle = Move::Settle { ids: vec![1], evidence: SAFE.to_vec() };
     let (after, flow) = r.step(&settle).unwrap();
     let (key, exits) = (key_of(&gate_at()), [Crossing::value(key_of(&regular()), 2 * COIN)]);
     let tx = |keys: &[Root]| tx_of(&[99, 0, 0, 0], &exits, keys.iter().copied());
@@ -380,13 +386,13 @@ fn a_fraud_receipt_holds_the_drain_and_the_council_cancels_it() {
     // The receipt does not pay, and the other withdrawal's does not either.
     let (paid, exit) = (r.as_if_paid(2), [(stranger(), 900 * COIN)]);
     for (m, why) in [
-        (Move::Settle { id: 2, evidence: FRAUD.to_vec() }, "the gate's state after"),
-        (Move::Settle { id: 2, evidence: SAFE.to_vec() }, "receipt was made for another claim"),
+        (Move::Settle { ids: vec![2], evidence: FRAUD.to_vec() }, "the gate's state after"),
+        (Move::Settle { ids: vec![2], evidence: SAFE.to_vec() }, "receipt was made for another claim"),
         (Move::Release { id: 2 }, "the withdrawal's review is not over, or it is closed"),
     ] {
         assert_eq!(r.refuses(&m, &paid, &exit), why);
     }
-    let flow = r.go(Move::Settle { id: 2, evidence: FRAUD.to_vec() });
+    let flow = r.go(Move::Settle { ids: vec![2], evidence: FRAUD.to_vec() });
     let a = r.gate.action(2).unwrap();
     assert_eq!((flow.paid.len(), a.released, a.unlock_at), (0, false, r.slot() + LOCK), "held for review");
     // What is owed stays owed: the owner cannot queue it again.
@@ -423,7 +429,7 @@ fn a_fraud_receipt_holds_the_drain_and_the_council_cancels_it() {
 fn a_held_drain_is_paid_after_its_review() {
     let mut r = Run::new(1_000);
     r.drain();
-    r.go(Move::Settle { id: 2, evidence: FRAUD.to_vec() });
+    r.go(Move::Settle { ids: vec![2], evidence: FRAUD.to_vec() });
     r.wait(LOCK);
     assert!(r.step(&Move::Cancel { id: 2 }).is_err(), "the council's time is over");
     let flow = r.go(Move::Release { id: 2 });
@@ -438,7 +444,7 @@ fn a_withdrawal_without_a_verdict_is_paid_after_a_review() {
     r.wait(GRACE);
     assert!(r.step(&Move::Fallback { id: 1 }).is_err(), "the deadline is not past");
     r.wait(GRACE + 1);
-    let late = Move::Settle { id: 1, evidence: SAFE.to_vec() };
+    let late = Move::Settle { ids: vec![1], evidence: SAFE.to_vec() };
     let paid = r.as_if_paid(1);
     assert_eq!(r.refuses(&late, &paid, &[(regular(), 2 * COIN)]), "the deadline is past");
     r.go(Move::Fallback { id: 1 });
@@ -508,7 +514,7 @@ fn a_receipt_convicts_a_false_verdict() {
     r.pay_in(Move::Bond { amount: 2 * COIN });
     r.go(post);
     // The true verdict does not settle past the false one, which is challenged first.
-    let settle = Move::Settle { id: 2, evidence: FRAUD.to_vec() };
+    let settle = Move::Settle { ids: vec![2], evidence: FRAUD.to_vec() };
     assert_eq!(r.step(&settle).unwrap_err(), "the posted verdict is false: it is challenged first");
     let challenge = Move::Challenge { id: 2, finder: FINDER, evidence: FRAUD.to_vec() };
     let (after, _) = r.step(&challenge).unwrap();
@@ -543,9 +549,9 @@ fn a_withdrawal_keeps_its_epoch() {
     r.wait(5);
     r.go(Move::Apply);
     assert_eq!(r.gate.configs.len(), 2);
-    r.go(Move::Settle { id: 1, evidence: SAFE.to_vec() });
+    r.go(Move::Settle { ids: vec![1], evidence: SAFE.to_vec() });
     r.go(Move::Queue { recipient: regular(), amount: COIN });
-    assert_eq!(r.step(&Move::Settle { id: 2, evidence: SAFE.to_vec() }).unwrap_err(), "the withdrawal's epoch takes no receipts");
+    assert_eq!(r.step(&Move::Settle { ids: vec![2], evidence: SAFE.to_vec() }).unwrap_err(), "the withdrawal's epoch takes no receipts");
     r.check().unwrap();
 }
 
@@ -592,7 +598,7 @@ fn a_kernel_ledger_pays_by_its_message() {
     };
     let gate = run(&gate, Move::Fund { amount: 1_000 * COIN }, transfer(1_000 * COIN)).unwrap();
     let gate = run(&gate, Move::Queue { recipient: regular(), amount: 2 * COIN }, transfer(0)).unwrap();
-    let settle = Move::Settle { id: 1, evidence: SAFE.to_vec() };
+    let settle = Move::Settle { ids: vec![1], evidence: SAFE.to_vec() };
     let theft = run(&gate, settle.clone(), exit(THIEF, 2 * COIN)).unwrap_err();
     assert!(matches!(theft, BatchError::Refused(_, Refused::Leg, Some(why)) if why == "the transaction pays somebody else"));
     run(&gate, settle, exit(regular(), 2 * COIN)).unwrap();
@@ -601,4 +607,113 @@ fn a_kernel_ledger_pays_by_its_message() {
     assert_eq!(got.exits, [Exit::pay(regular(), 2 * COIN)]);
     let held = |s: &panzk_zkvm::solana_squared::State| s.accounts.get(&solana_key(&gate_at())).unwrap().map(Account::holds);
     assert_eq!(net(&held(&got.post).unwrap(), NATIVE), 998 * COIN as i128);
+}
+
+/// The gate of [`known`] under the demonstration network of experts, what proves its receipts, and withdrawals in the queue: `(amount in
+/// coins, to a new recipient)`.
+fn window(queue: &[(u64, bool)]) -> (Run, impl Fn(&Run, &[u64]) -> Vec<u8>) {
+    let (screen, groups, weights) = demonstration_screen().unwrap();
+    let (prover, _, _) = demonstration_screen().unwrap();
+    let mut k = known();
+    (k.config.model, k.config.policy) = k.world.screens.add(screen);
+    let mut r = Run::under(k, E80, 1_000);
+    for (i, &(amount, new)) in queue.iter().enumerate() {
+        let recipient = if new { evm_address(&[0xb0 + i as u8; 20]) } else { regular() };
+        r.go(Move::Queue { recipient, amount: amount * COIN });
+        assert_eq!(r.gate.action(i as u64 + 1).unwrap().is_new, new);
+    }
+    let prove = move |r: &Run, ids: &[u64]| {
+        let at = Place { ledger: ledger_name(), gate: gate_at() };
+        let w: Vec<_> = ids.iter().map(|id| r.gate.withdrawal(&at, *id).unwrap()).collect();
+        prover.prove(&groups, &weights, &w).unwrap().1
+    };
+    (r, prove)
+}
+
+/// Sixteen withdrawals, one receipt, one leg: fourteen are paid and two held. The batch is proved and settled.
+#[test]
+fn a_window_of_sixteen_settles_by_one_receipt() {
+    // The fourth is more than a tenth of what is free, to a new recipient; the last more than half of it, to a known one.
+    let mut queue = vec![(10, false); 16];
+    (queue[1], queue[3], queue[15]) = ((9, true), (100, true), (500, false));
+    let (mut r, prove) = window(&queue);
+    let ids: Vec<u64> = (1..=16).collect();
+    let evidence = prove(&r, &ids);
+    let t = Instant::now();
+    let paid = r.go(Move::Settle { ids, evidence: evidence.clone() });
+    println!("window of 16: a receipt of {} bytes, settled by the machine in {:?}", evidence.len(), t.elapsed());
+    let held: Vec<u64> = (1..=16).filter(|id| !r.gate.action(*id).unwrap().released).collect();
+    assert_eq!((paid.paid.len(), held), (14, vec![4, 16]));
+    assert_eq!(paid.paid.iter().map(|e| e.1).sum::<u64>(), 139 * COIN);
+    assert!(r.gate.action(4).unwrap().unlock_at == r.slot() + LOCK);
+    let t = Instant::now();
+    r.check().unwrap();
+    println!("{} claims checked in {:?}", r.proofs.len(), t.elapsed());
+
+    let Run { k, of, b, from, proofs, .. } = r;
+    let (z, after) = b.prove(E80, [5; 32]).unwrap();
+    let bundle = ClaimBundle { proofs, pq: None };
+    let exits: Vec<_> = paid.paid.iter().map(|(to, n)| Exit::pay(*to, *n)).collect();
+    let deposit = [Deposit::value(DEPOSIT, solana_key(&FUNDER))];
+    let settles = |exits: &[Exit], bundle: &ClaimBundle| of.verify(&k.world, &from.commitment(), &after.commitment(), &deposit, exits, &z, bundle);
+    settles(&exits, &bundle).expect("the batch settles");
+    // One recipient exchanged, one exit dropped, one byte of the receipt.
+    let mut other = exits.clone();
+    other[7] = Exit::pay(THIEF, paid.paid[7].1);
+    assert!(settles(&other, &bundle).unwrap_err().contains("batch"));
+    assert!(settles(&exits[1..], &bundle).unwrap_err().contains("batch"));
+    let mut bent = bundle.clone();
+    let Proof::QwenGate(leg) = bent.proofs.last_mut().unwrap() else { panic!("the settlement") };
+    let mut e = evidence;
+    let middle = e.len() / 2;
+    e[middle] ^= 1;
+    leg.action = Move::Settle { ids: (1..=16).collect(), evidence: e };
+    assert!(settles(&exits, &bent).is_err());
+}
+
+#[test]
+fn a_window_is_all_or_nothing_and_for_its_own_withdrawals() {
+    let (mut r, prove) = window(&[(10, false), (20, false), (100, true), (30, false)]);
+    let settle = |ids: &[u64], evidence: &[u8]| Move::Settle { ids: ids.to_vec(), evidence: evidence.to_vec() };
+    let e = prove(&r, &[1, 2, 3]);
+    r.step(&settle(&[1, 2, 3], &e)).unwrap();
+    // Fewer, more, another order, another one in place of the held.
+    for ids in [&[1, 2][..], &[1, 2, 3, 4], &[2, 1, 3], &[1, 2, 4], &[3]] {
+        assert!(r.step(&settle(ids, &e)).is_err(), "{ids:?}");
+    }
+    assert_eq!(r.step(&settle(&[], &e)).unwrap_err(), "no withdrawals");
+    assert_eq!(r.step(&settle(&[1, 9], &e)).unwrap_err(), "not withdrawals of one epoch");
+    // The same withdrawal twice, with a true receipt for just that: paid once or not at all.
+    assert_eq!(r.step(&settle(&[1, 1], &prove(&r, &[1, 1]))).unwrap_err(), "the withdrawal is not pending");
+
+    // A leg that pays the held one as well, or keeps one payment back.
+    let (after, flow) = r.step(&settle(&[1, 2, 3], &e)).unwrap();
+    assert_eq!(flow.paid, [(regular(), 10 * COIN), (regular(), 20 * COIN)]);
+    let mut paid = r.gate.clone();
+    (paid.actions, paid.held) = (after.actions.clone(), after.held - 100 * COIN);
+    (paid.actions[2].released, paid.actions[2].unlock_at) = (true, 0);
+    let exits = [flow.paid.clone(), vec![(r.gate.action(3).unwrap().recipient, 100 * COIN)]].concat();
+    assert_eq!(r.refuses(&settle(&[1, 2, 3], &e), &paid, &exits), "the gate's state after");
+    assert_eq!(r.refuses(&settle(&[1, 2, 3], &e), &after, &flow.paid[..1]), "the leg does not move what the gate does");
+
+    // A posted verdict that the window's receipt contradicts holds the whole window up until it is challenged, by a receipt for it alone.
+    r.pay_in(Move::Bond { amount: 1_000 * COIN });
+    r.go(Move::Post { id: 3, ruling: Ruling::Clean });
+    assert_eq!(r.step(&settle(&[1, 2, 3], &e)).unwrap_err(), "the posted verdict is false: it is challenged first");
+    let alone = prove(&r, &[3]);
+    let flow = r.go(Move::Challenge { id: 3, finder: FINDER, evidence: alone });
+    assert_eq!(flow.paid, [(INCINERATOR, 900 * COIN), (FINDER, 100 * COIN)]);
+    let flow = r.go(settle(&[1, 2, 3], &e));
+    assert_eq!(flow.paid.len(), 2);
+    r.check().unwrap();
+}
+
+/// A model whose receipts are for one withdrawal is not asked about two.
+#[test]
+fn a_window_under_the_language_model_is_refused() {
+    let mut r = Run::new(1_000);
+    r.ordinary();
+    r.go(Move::Queue { recipient: regular(), amount: 3 * COIN });
+    let two = Move::Settle { ids: vec![1, 2], evidence: SAFE.to_vec() };
+    assert_eq!(r.step(&two).unwrap_err(), "a receipt of this model is for one withdrawal");
 }

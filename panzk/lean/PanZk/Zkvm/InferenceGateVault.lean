@@ -7,7 +7,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 
 The machine of `panzk_zkvm::solana_squared::qwen_gate`: the ERC-8551 gate machine (`InferenceGate.Step`) with the lamports it may
 pay (`held`), an operator's bond, and the verdicts that operator posted on it. A leg of such an account shows the state before and
-one `Move`; its receiver makes the move itself.
+what is done, one `Move` or several settlements by one receipt (`Moves`); its receiver makes the moves itself.
 
 * `Move.good`: what is owed is held, and the verdicts still in their window are covered by the bond **as a sum**
   (`Vault.Law`), after every move;
@@ -17,6 +17,9 @@ one `Move`; its receiver makes the move itself.
 * `false_verdict_falls`, `false_verdict_blocks_receipt`: while a posted verdict stands, a receipt that says otherwise takes the whole
   bond, and no receipt settles the withdrawal before that;
 * `fallback_open`, `release_open`: the way out asks for no verdict, no bond and no signature;
+* `Moves.good`, `Moves.conserves`, `Moves.paid_for`: all of it for a window of moves, where every single payment is one of a move
+  from a good state;
+* `window_receipts`: a receipt read before the window is still one for each of its withdrawals when its turn comes;
 * `vault_release`: in the kernel, the account's balance falls by such moves alone;
 * `exit_is_the_recipients`: in the step book, the exits of the gate's transaction are what the move pays.
 -/
@@ -278,6 +281,52 @@ theorem paid_for (m : Move R k slot v v' paid taken) (h : v.Good slot) (some_ : 
   | unbond to idle => exact .inr ⟨rfl, rfl, rfl, by simp [total], .inr ⟨idle, to, rfl⟩⟩
   | tidy _ _ _ _ ih => exact ih some_
 
+/-! ## A window -/
+
+/-- Moves of one leg, in one slot, one after the other. -/
+inductive Moves (R : Rules) (k : Key) (slot : Nat) : Vault → Vault → List (Nat × Nat) → Nat → Prop where
+  | one {v w : Vault} {paid : List (Nat × Nat)} {taken : Nat} (move : Move R k slot v w paid taken) : Moves R k slot v w paid taken
+  | more {v w x : Vault} {paid paid' : List (Nat × Nat)} {taken taken' : Nat} (move : Move R k slot v w paid taken)
+      (rest : Moves R k slot w x paid' taken') : Moves R k slot v x (paid ++ paid') (taken + taken')
+
+theorem Moves.good (m : Moves R k slot v v' paid taken) (h : v.Good slot) : v'.Good slot := by
+  induction m with
+  | one move => exact move.good h
+  | more move _ ih => exact ih (move.good h)
+
+theorem Moves.conserves (m : Moves R k slot v v' paid taken) (h : v.Good slot) : v'.held + v'.bond + total paid = v.held + v.bond + taken := by
+  induction m with
+  | one move => exact move.conserves h
+  | more move _ ih =>
+    have a := move.conserves h
+    have b := ih (move.good h)
+    simp only [total, List.map_append, List.sum_append] at a b ⊢; omega
+
+/-- A payment is part of a move from a good state that closes a withdrawal or gives up the bond. -/
+def Accounted (R : Rules) (k : Key) (slot : Nat) (e : Nat × Nat) : Prop :=
+  ∃ (a b : Vault) (paid : List (Nat × Nat)), a.Good slot ∧ e ∈ paid ∧ (Closes R k slot a b paid ∨ Forfeits R k slot a b paid)
+
+/-- **Every payment of a window is for something.** -/
+theorem Moves.paid_for (m : Moves R k slot v v' paid taken) (h : v.Good slot) : ∀ e ∈ paid, Accounted R k slot e := by
+  induction m with
+  | one move => exact fun e he => ⟨_, _, _, h, he, InferenceGateVault.paid_for move h (List.ne_nil_of_mem he)⟩
+  | more move _ ih =>
+    intro e he
+    rcases List.mem_append.1 he with he | he
+    · exact ⟨_, _, _, h, he, InferenceGateVault.paid_for move h (List.ne_nil_of_mem he)⟩
+    · exact ih (move.good h) e he
+
+/-- **One receipt for the window.** The receiver reads the claims of all the withdrawals from the state before. Settling one of them
+leaves the claim about every other as it was, so the receipt that showed it still does. -/
+theorem window_receipts {id j out out' : Nat} (other : j ≠ id) : claimOf R k (settled R slot v.view id out') j out = claimOf R k v.view j out := by
+  unfold settled claimOf
+  split <;> simp only [set_ne _ _ other]
+
+/-- A withdrawal cannot be settled twice in a window. -/
+theorem settled_once {id out : Nat} : ((settled R slot v.view id out).action id).status ≠ 1 := by
+  unfold settled
+  split <;> simp
+
 /-! ## The bond -/
 
 /-- **Deterrence for the whole bond.** While any verdict of the operator is in its window, all it could gain by the ones in their
@@ -352,9 +401,9 @@ theorem cancel_open {id : Nat} (known : (v.view.action id).status ≠ 0) (live :
 
 /-! ## In the kernel -/
 
-/-- What an accepted leg of the gate's account is. -/
+/-- What an accepted leg of the gate's account is: moves from the state it shows to the state it leaves, and exactly their payments. -/
 def VaultMove (R : Rules) (commit : Vault → Digest) (pays : Key → Digest → List (Nat × Nat) → Prop) (st : LegStatement) : Prop :=
-  ∃ v v' paid taken, commit v = st.before ∧ commit v' = st.after ∧ v.Good st.slot ∧ Move R st.key st.slot v v' paid taken ∧
+  ∃ v v' paid taken, commit v = st.before ∧ commit v' = st.after ∧ v.Good st.slot ∧ Moves R st.key st.slot v v' paid taken ∧
     DeltaVec.net st.deltas native = (taken : Int) - total paid ∧ (∀ a, a ≠ native → DeltaVec.net st.deltas a = 0) ∧ (paid ≠ [] → pays st.key st.tx paid)
 
 section Kernel
@@ -376,15 +425,15 @@ theorem moves_of_updated {tx : Digest} {slot : Nat} {k : Key} {v w : VkAccount} 
       simp only [VkAccount.after, net_adjust, net_ofDeltas, List.map_cons, List.sum_cons, VkAccount.states]; omega
 
 /-- **The gate's lamports leave by its moves alone.** If any action of the kernel lowers the lamports of an account whose key takes
-only `VaultMove`s, it was an execution, and one of its legs between two committed states of the gate paid: it closed one
-withdrawal, on a clean verdict or after the review, or it paid the bond away. The transaction gives what was paid to whom the
-move names. -/
+only `VaultMove`s, it was an execution, and one of its legs between two committed states of the gate paid: each payment closed one
+withdrawal, on a clean verdict or after the review, or paid the bond away. The transaction gives what was paid to whom the
+moves name. -/
 theorem vault_release {cfg : SolanaSquared.Config} {s s' : L2State} {act : SolanaSquared.Action P} (h : apply cfg be s act = some s') {k : Key} {v w : VkAccount}
     (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hk : ∀ st p, be.leg v.vk st p = true → VaultMove R commit pays st)
     (less : net w.port native < net v.port native) :
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (a b : Vault) (paid : List (Nat × Nat)),
       Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ commit a = st.before ∧ commit b = st.after ∧ a.Good s.slot ∧ paid ≠ [] ∧ pays k e.tx paid ∧
-        (Closes R k s.slot a b paid ∨ Forfeits R k s.slot a b paid) := by
+        (∃ taken, Moves R k s.slot a b paid taken) ∧ ∀ e ∈ paid, Accounted R k s.slot e := by
   obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
   rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
@@ -398,7 +447,7 @@ theorem vault_release {cfg : SolanaSquared.Config} {s s' : L2State} {act : Solan
     rw [hkey] at move
     have p := pay ne
     rw [htx, hkey] at p
-    exact ⟨e, rfl, sts, st, a, b, paid, h0, hst, c0, c1, good, ne, p, paid_for move good ne⟩
+    exact ⟨e, rfl, sts, st, a, b, paid, h0, hst, c0, c1, good, ne, p, ⟨taken, move⟩, move.paid_for good⟩
   · rw [up.after] at less; exact absurd less (Int.lt_irrefl _)
   · simp only [net_bump] at less; split at less <;> omega
 
@@ -462,7 +511,7 @@ clean settlement before slot 4, nor by the receipt. -/
 
 end Teeth
 
-#assert_std_axioms Vault.Law.later Move.good Move.conserves paid_for posted_deterred false_verdict_falls false_verdict_blocks_receipt fraud_is_held fallback_open
+#assert_std_axioms Vault.Law.later Move.good Move.conserves paid_for Moves.good Moves.conserves Moves.paid_for window_receipts settled_once posted_deterred false_verdict_falls false_verdict_blocks_receipt fraud_is_held fallback_open
   release_open cancel_open vault_release exit_is_the_recipients gate_is_alone tooth_the_third_verdict tooth_unmatured_verdict
 
 end PanZk.Zkvm.InferenceGateVault

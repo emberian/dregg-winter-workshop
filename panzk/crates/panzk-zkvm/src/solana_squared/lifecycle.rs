@@ -285,7 +285,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     out.time(&what, || {
         g.go(Move::Fund { amount: 1_000 * SOL })?;
         g.go(Move::Queue { recipient: payee(), amount: RELEASED })?;
-        g.go(Move::Settle { id: 1, evidence: receipt })
+        g.go(Move::Settle { ids: vec![1], evidence: receipt })
     })?;
     let (b, proofs) = (g.b, g.proofs);
     let (z, after) = out.time("L3 batch proved", || b.prove(PROFILE, seed()?).map_err(why))?;
