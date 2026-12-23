@@ -1,0 +1,1251 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A network of nine processes and its L1, over sockets: the vault program `solana_squared_sbf.so` in an L1 server, four committee
+//! members, a sequencer, two provers, a watchtower and a light client's gateway. This process is their users: it holds the users'
+//! keys, speaks HTTP and WebSocket to the nodes and Solana's JSON-RPC to L1, and calls no node's code.
+//!
+//! `SOLANA_SQUARED_SBF_SO` names the L1 program (default: where `cargo build-sbf` leaves it), and `SSQ_ADMISSIONS` the directory of
+//! `.zolean` certificates kept from before; without them the certificates are made, which takes minutes.
+#![cfg(feature = "litesvm-backend")]
+
+use std::cell::Cell;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
+use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, Preconf, cert_message};
+use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signer as _, SigningKey};
+use futures_util::StreamExt as _;
+use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
+use panzk_zkvm::solana_squared::batch::Place;
+use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
+use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc};
+use panzk_zkvm::solana_squared::fission::{Ask, Order};
+use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
+use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Offer, Opening, Owned, Spending};
+use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, intent_notes, swap_binding};
+use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, consent_digest, key_of, vk_of};
+use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
+use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening as AccountOpening, Settled, light_verify};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
+use panzk_zkvm::solana_squared::vault::{self, VaultProof};
+use panzk_zkvm::solana_squared::{Account, NATIVE, net, solana_key};
+use serde_json::{Value, json};
+use solana_squared_node::book::{
+    DeskState, Env, PoolEnv, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits,
+};
+use solana_squared_node::cli::{KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
+use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, RoleConfig, load_ed25519_signing_key, load_secret_32};
+use solana_squared_node::l1::{L1Action, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client};
+use solana_squared_node::wire::{
+    BinReader, BinWriter, MempoolAction, PeerId, Sequencing, WireMsg, WsEvent, decode_availability, decode_ticket_key, decode_vote, encode_availability,
+    encode_blind_batch, encode_blind_cert, encode_onetime_sig, encode_settled_step_batch, read_op_cert, write_claim_proof, write_sealed_order,
+    write_vk_desc,
+};
+
+/// The wallet's own light client, which checks what the gateway shows it.
+#[macro_use]
+#[allow(dead_code, unused_macros)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
+mod light;
+mod engine {
+    pub use panzk_zkvm::solana_squared::operator;
+}
+
+const TOKEN: &str = "a token the nodes of this network share";
+/// Long for a proof on a busy machine. Nothing waits for a fixed time.
+const PATIENCE: Duration = Duration::from_secs(180);
+/// What an empty account has to have on L1, and some.
+const RENT: u64 = 1_000_000;
+
+fn artifacts() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts")
+}
+
+fn vault_program() -> PathBuf {
+    let built = "../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so";
+    let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(built), PathBuf::from);
+    assert!(so.is_file(), "{}: build the L1 program, or name it in SOLANA_SQUARED_SBF_SO", so.display());
+    so
+}
+
+fn addr(k: &SigningKey) -> [u8; 32] {
+    k.verifying_key().to_bytes()
+}
+
+fn user(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn hex_of(k: &Root) -> String {
+    hex::encode(&wide(k)[..32])
+}
+
+/// A number, as a wallet's JSON or a node's status writes it.
+fn num(v: &Value) -> u64 {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
+#[track_caller]
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_else(|| panic!("not a text: {v}"))
+}
+
+#[track_caller]
+fn unhex(v: &Value) -> Vec<u8> {
+    hex::decode(text(v)).unwrap()
+}
+
+#[track_caller]
+fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let begun = Instant::now();
+    loop {
+        if let Some(x) = f() {
+            return x;
+        }
+        assert!(begun.elapsed() < PATIENCE, "{what}: not in {PATIENCE:?}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// A request, and the answer with its status.
+fn http(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> (u16, ureq::Response) {
+    let mut r = ureq::request(method, url).timeout(PATIENCE);
+    for (k, v) in headers {
+        r = r.set(k, v);
+    }
+    match body.map_or_else(|| r.clone().call(), |b| r.clone().send_bytes(b)) {
+        Ok(a) | Err(ureq::Error::Status(_, a)) => (a.status(), a),
+        Err(e) => panic!("{method} {url}: {e}"),
+    }
+}
+
+/// `{"ok": …}` or `{"error": …}`, as the wallet and the web desk read them.
+fn ask(method: &str, url: &str, body: Option<&Value>) -> Result<Value, String> {
+    let bytes = body.map(|b| b.to_string().into_bytes());
+    let (status, r) = http(method, url, &[], bytes.as_deref());
+    let mut v: Value = serde_json::from_reader(r.into_reader()).unwrap_or_else(|e| panic!("{url}: {e}"));
+    match (status, v.get_mut("ok").map(Value::take)) {
+        (200, Some(v)) => Ok(v),
+        (200, None) => panic!("{url}: {v}"),
+        _ => Err(v["error"].as_str().unwrap_or_else(|| panic!("{url}: {status}, {v}")).to_string()),
+    }
+}
+
+// --- The network ---
+
+/// Its processes stop when this is dropped, by the numbers in their pid files.
+struct Net {
+    of: LocalnetHandle,
+    l1: SolanaRpcL1Client,
+    gateway: String,
+    sequencer: String,
+    tower: String,
+    chain: StepChain,
+    inst: Root,
+    /// Transactions are told apart by it.
+    salts: Cell<u64>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for p in &self.of.processes {
+                let log = std::fs::read(self.of.dir.join("logs").join(format!("{}.log", p.name))).unwrap_or_default();
+                let log = String::from_utf8_lossy(&log);
+                let lines: Vec<&str> = log.lines().collect();
+                eprintln!("--- {}\n{}", p.name, lines[lines.len().saturating_sub(25)..].join("\n"));
+            }
+        }
+        if let Err(e) = self.of.down() {
+            eprintln!("the network did not stop: {e}");
+        }
+    }
+}
+
+/// An account as its light proof shows it.
+struct Shown {
+    account: Account,
+    nonce: u64,
+    lamports: u64,
+}
+
+impl Shown {
+    fn holds(&self, asset: u64) -> i128 {
+        net(&self.account.holds(), asset)
+    }
+}
+
+impl Net {
+    /// A network on ports that nobody has.
+    fn up(execution: L1ExecutionKind) -> Net {
+        let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { base_port: free_ports(), execution, ..KeygenOptions::new(dir.path()) }).unwrap();
+        for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
+            let c = RoleConfig::load(path).unwrap();
+            RoleConfig { auth_token: Some(TOKEN.into()), poll_interval_ms: 50, ..c }.save(path).unwrap();
+        }
+        let options = LocalnetOptions { program: Some(vault_program()), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
+        let of = localnet_up(&options).unwrap();
+        let m = &of.manifest;
+        let l1 = SolanaRpcL1Client::from_manifest(m, Some(&made.keys_dir.join("payer.key")), None).unwrap();
+        let chain = m.step_chain().unwrap();
+        let url = |s: &str| s.trim_end_matches('/').to_string();
+        let (gateway, sequencer, tower) = (url(&m.light_client_url), url(&m.sequencer_url), url(&m.watchtower_urls[0]));
+        Net { gateway, sequencer, tower, l1, inst: chain.instance(), chain, salts: Cell::new(0), of, _dir: dir }
+    }
+
+    fn m(&self) -> &NetworkManifest {
+        &self.of.manifest
+    }
+
+    fn vault(&self) -> [u8; 32] {
+        self.m().vault_address().unwrap()
+    }
+
+    fn see(&self) -> L1VaultSnapshot {
+        self.l1.observe_vault().unwrap()
+    }
+
+    fn key(&self, name: &str) -> SigningKey {
+        load_ed25519_signing_key(self.of.dir.join("keys").join(name)).unwrap()
+    }
+
+    fn salt(&self) -> Root {
+        self.salts.set(self.salts.get() + 1);
+        [self.salts.get(), 0xe2e, 0, 0]
+    }
+
+    fn status(&self) -> Value {
+        ask("GET", &format!("{}/status", self.sequencer), None).unwrap()
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        ask("POST", &format!("{}{path}", self.gateway), Some(body))
+    }
+
+    /// Wait until every batch there is settled on L1 and known at the gateway, and no deposit waits: the number of the next batch and
+    /// its slot.
+    fn still(&self) -> (u64, u64) {
+        until("the network to come to rest", || {
+            let (s, l1) = (self.status(), self.see());
+            let next = num(&s["next_seq"]);
+            let seen = num(&ask("GET", &format!("{}/state", self.gateway), None).unwrap()["batches"]);
+            (l1.seq == next && l1.inbox == l1.deposits_total_count && seen == next).then(|| (next, num(&s["next_slot"])))
+        })
+    }
+
+    /// Submit what `make` makes for the slot of the next batch, again if the batch went without it, and wait until it is settled.
+    #[track_caller]
+    fn act(&self, make: impl Fn(u64) -> MempoolAction) -> u64 {
+        let mut last = String::new();
+        for _ in 0..8 {
+            let (_, slot) = self.still();
+            match self.post("/submit", &serde_json::to_value(make(slot)).unwrap()) {
+                Ok(r) => {
+                    let seq = num(&r["seq"]);
+                    until("the action's batch to settle", || (self.see().seq > seq).then_some(()));
+                    self.still();
+                    return seq;
+                }
+                Err(e) => last = e,
+            }
+        }
+        panic!("the action is refused: {last}");
+    }
+
+    /// An action that has to be refused: why. The ledger is as it was.
+    #[track_caller]
+    fn refused(&self, what: &str, make: impl Fn(u64) -> MempoolAction) -> String {
+        let (seq, slot) = self.still();
+        let state = self.see().state;
+        let Err(why) = self.post("/submit", &serde_json::to_value(make(slot)).unwrap()) else { panic!("accepted: {what}") };
+        assert_eq!(self.still().0, seq, "{what}: no batch was made of it");
+        assert_eq!(self.see().state, state);
+        println!("  refused: {what}: {why}");
+        why
+    }
+
+    /// The account at `key` as the gateway shows it, checked here as a light client that has only the manifest's first roster.
+    #[track_caller]
+    fn shown(&self, key: &Root) -> Shown {
+        let v = ask("GET", &format!("{}/light/account/{}", self.gateway, hex_of(key)), None).unwrap_or_else(|e| panic!("{}: {e}", hex_of(key)));
+        let (bytes, handoff) = (unhex(&v["account_hex"]), self.m().handoff().unwrap());
+        let mut rest = &bytes[..];
+        let account = Account::read(&mut rest).filter(|_| rest.is_empty()).expect("an account");
+        // The header with its certificate and sample, by the wallet's code.
+        let package = unhex(&v["package_hex"]);
+        let checked = light::verify(&handoff.to_bytes(), &package).unwrap();
+        assert_eq!(checked.seq.0, num(&v["seq"]));
+        let mut bent = package.clone();
+        bent[1 + 60] ^= 1;
+        assert!(light::verify(&handoff.to_bytes(), &bent).is_err(), "another header under the same signatures");
+        // The account under it, by the engine's, from what a committee member serves.
+        let s = self.served(1, num(&v["seq"]));
+        assert_eq!(s.header.post_state, checked.post_state.0);
+        let opening = AccountOpening::from_bytes(&unhex(&v["opening_hex"])).expect("an opening");
+        let p = LightProof { walk: vec![], header: s.header, cert: s.cert, availability: s.availability, opening };
+        light_verify(&handoff, &p, key, &account).unwrap();
+        if let Account::Vk(a) = &account {
+            let mut lie = a.clone();
+            lie.nonce += 1;
+            assert!(light_verify(&handoff, &p, key, &Account::Vk(lie)).is_err(), "another account under the same root");
+        }
+        Shown { nonce: account.as_vk().map_or(0, |a| a.nonce), lamports: net(&account.holds(), NATIVE) as u64, account }
+    }
+
+    /// A published batch, from member `i` itself.
+    fn served(&self, i: usize, seq: u64) -> Served {
+        let msg = json!({ "from": PeerId::Client(1), "msg": WireMsg::SampleDa { seq, include_full_data: true } });
+        let url = format!("{}/peer", self.m().members[i].endpoint.trim_end_matches('/'));
+        let answers = until("a member to serve a batch", || {
+            let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+            let (status, r) = http("POST", &url, &headers, Some(msg.to_string().as_bytes()));
+            let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
+            (status == 200).then(|| serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()).filter(|l| !l.is_empty())
+        });
+        let [WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), .. }] = &answers[..] else {
+            panic!("not one batch: {answers:?}")
+        };
+        let header: [u8; HEADER_BYTES] = hex::decode(header_bytes_hex).unwrap().try_into().unwrap();
+        let cert = hex::decode(cert_wire_hex).unwrap();
+        Served {
+            header: Header::from_bytes(&header),
+            cert: read_op_cert(&mut BinReader::new(&cert)).unwrap(),
+            availability: decode_availability(&hex::decode(availability_wire_hex).unwrap()).unwrap(),
+            data: hex::decode(data).unwrap(),
+        }
+    }
+
+    /// Pay an L1 deposit in for `to`, and wait until a batch has it.
+    #[track_caller]
+    fn deposit(&self, to: &[u8; 32], lamports: u64) {
+        self.l1.deposit(lamports, &solana_key(to), None).unwrap();
+        self.still();
+    }
+
+    /// Everybody whom batch `seq` pays has it on L1, claimed here where nobody has.
+    #[track_caller]
+    fn paid_out(&self, seq: u64, want: &[([u8; 32], u64)], before: &[u64]) {
+        let s = self.served(2, seq);
+        let (_, exits) = flows_of(&s.data).unwrap();
+        let got: Vec<_> = exits.iter().map(|e| (e.recipient, e.amount)).collect();
+        assert_eq!(got, want, "the exits of batch {seq}");
+        for (i, (to, n)) in want.iter().enumerate() {
+            let has = |l1: &SolanaRpcL1Client| l1.balance(to).unwrap();
+            if has(&self.l1) == before[i] {
+                let units = self.l1.execute_action(&L1Action::ClaimExit { header: s.header, exits: exits.clone(), index: i });
+                println!("  L1 pays {n} lamports: {units:?} units");
+            }
+            assert_eq!(has(&self.l1), before[i] + n);
+        }
+    }
+
+    fn balances(&self, of: &[[u8; 32]]) -> Vec<u64> {
+        of.iter().map(|k| self.l1.balance(k).unwrap()).collect()
+    }
+
+    /// What the owner of an account signs of a leg.
+    fn leg(&self, tx: &Root, key: &Root, of: &Shown, vk: &Root, after: &Root, moves: Moves, nonce: u64, slot: u64) -> Root {
+        let before = step::narrow(&of.account.as_vk().unwrap().commitment).unwrap();
+        Claim::Leg { tx: *tx, key: *key, commitment: *after, moves, before, vk: *vk, nonce, slot }.digest(&self.inst).unwrap()
+    }
+
+    /// `from` moves lamports to another account here, whose key signs too, or to an address on L1.
+    fn transfer(&self, salt: Root, from: &SigningKey, to: To<'_>, lamports: u64, nonce: Option<u64>, slot: u64) -> MempoolAction {
+        let sign = |k: &SigningKey, tx: &Root, n: i64, nonce: Option<u64>| {
+            let (key, s) = (key_of(&addr(k)), self.shown(&key_of(&addr(k))));
+            let m = self.leg(tx, &key, &s, &vk_of(&VkDesc::Signer(addr(k))), &COMMITMENT, Moves::lamports(n), nonce.unwrap_or(s.nonce), slot);
+            hex::encode(k.sign(&wide(&m)).to_bytes())
+        };
+        let (a, n) = (key_of(&addr(from)), lamports as i64);
+        let (tx, second) = match to {
+            To::Account(b) => (tx_of(&salt, &[], [a, key_of(&addr(b))].into_iter()), Some(b)),
+            To::Above(r) => (tx_of(&salt, &[(key_of(&r), lamports)], std::iter::once(a)), None),
+        };
+        let join = |x: String, y: Option<String>| y.map_or(x.clone(), |y| format!("{x},{y}"));
+        MempoolAction::TransferOrExit {
+            salt,
+            from: a,
+            from_new_commitment: COMMITMENT,
+            to: second.map(|b| key_of(&addr(b))),
+            to_new_commitment: second.map(|_| COMMITMENT),
+            exit_recipient_hex: if let To::Above(r) = to { Some(hex::encode(r)) } else { None },
+            lamports,
+            asset: NATIVE,
+            token_amount: 0,
+            fee: 0,
+            auth_hex: join(sign(from, &tx, -n, nonce), second.map(|b| sign(b, &tx, n, None))),
+            signer_pubkey_hex: Some(join(hex::encode(addr(from)), second.map(|b| hex::encode(addr(b))))),
+        }
+    }
+
+    fn open_account(&self, k: &SigningKey) {
+        self.act(|_| MempoolAction::CreateAccount {
+            key: key_of(&addr(k)),
+            vk: vk_of(&VkDesc::Signer(addr(k))),
+            commitment: COMMITMENT,
+            signer_pubkey_hex: Some(hex::encode(addr(k))),
+        });
+    }
+}
+
+/// The commitment of every account of an Ed25519 key here.
+const COMMITMENT: Root = [1, 0, 0, 0];
+
+#[derive(Clone, Copy)]
+enum To<'a> {
+    Account(&'a SigningKey),
+    Above([u8; 32]),
+}
+
+struct Served {
+    header: Header,
+    cert: panzk_zkvm::solana_squared::operator::Certificate,
+    availability: panzk_zkvm::solana_squared::batch::Availability,
+    data: Vec<u8>,
+}
+
+/// A port with nobody on it or on the next eighty. Networks of one process take turns, so each gets its own.
+fn free_ports() -> u16 {
+    static TURN: AtomicU16 = AtomicU16::new(0);
+    let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
+    let first = (std::process::id() % 100) as u16 * 2;
+    (0..150u16)
+        .map(|_| 20_000 + (first + TURN.fetch_add(1, Ordering::Relaxed)) % 150 * 80)
+        .find(|b| (0..80).all(|i| free(b + i)))
+        .expect("eighty free ports")
+}
+
+// --- The events ---
+
+/// A WebSocket to a node, read on a thread of its own.
+struct Events {
+    seen: Arc<Mutex<Vec<WsEvent>>>,
+}
+
+impl Events {
+    fn of(url: &str) -> Events {
+        let (seen, host) = (Arc::new(Mutex::new(Vec::new())), url.trim_start_matches("http://").to_string());
+        let (ready, open) = std::sync::mpsc::channel();
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                let tcp = tokio::net::TcpStream::connect(&host).await.unwrap();
+                let (mut ws, answer) = tokio_tungstenite::client_async(format!("ws://{host}/ws"), tcp).await.unwrap();
+                ready.send(answer.status().as_u16()).unwrap();
+                while let Some(Ok(m)) = ws.next().await {
+                    if let Ok(t) = m.to_text()
+                        && let Ok(e) = serde_json::from_str(t)
+                    {
+                        sink.lock().unwrap().push(e);
+                    }
+                }
+            });
+        });
+        assert_eq!(open.recv_timeout(Duration::from_secs(20)).unwrap(), 101);
+        Events { seen }
+    }
+
+    #[track_caller]
+    fn find<T>(&self, what: &str, f: impl Fn(&WsEvent) -> Option<T>) -> T {
+        until(what, || self.seen.lock().unwrap().iter().find_map(&f))
+    }
+}
+
+// --- What the server refuses ---
+
+fn the_transport_keeps_its_limits(n: &Net) {
+    let member = n.m().members[2].endpoint.trim_end_matches('/').to_string();
+    let error = |r: ureq::Response| serde_json::from_reader::<_, Value>(r.into_reader()).unwrap()["error"].as_str().map(str::to_owned);
+    // Strangers, and web pages, do not speak for peers.
+    let poll = json!({ "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
+    let bearer = format!("Bearer {TOKEN}");
+    let (typed, wrong) = (("Content-Type", "application/json"), ("Authorization", "Bearer something else"));
+    for (headers, status) in [(vec![typed], 401), (vec![typed, wrong], 401), (vec![("Authorization", &bearer[..])], 415)] {
+        assert_eq!(http("POST", &format!("{}/peer", n.sequencer), &headers, Some(poll.as_bytes())).0, status);
+    }
+    let tunnel = json!({ "method": "peer_message", "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
+    let (status, r) = http("POST", &format!("{}/rpc", n.sequencer), &[], Some(tunnel.as_bytes()));
+    assert_eq!((status, r.header("Access-Control-Allow-Origin")), (400, Some("*")));
+    let (status, r) = http("OPTIONS", &format!("{}/swap", n.gateway), &[("Origin", "https://desk.example")], None);
+    assert_eq!((status, r.header("Access-Control-Allow-Methods")), (204, Some("GET, POST, OPTIONS")));
+    assert_eq!(http("OPTIONS", &format!("{member}/peer"), &[], None).1.header("Access-Control-Allow-Origin"), None);
+    let (status, r) = http("GET", &format!("{}/nothing", n.gateway), &[], None);
+    assert_eq!((status, error(r)), (404, Some("no such thing here".into())));
+    // A body over the limit is refused by its length, before it is sent; and by its bytes, where it does not say.
+    let host = member.trim_start_matches("http://");
+    let answer = |head: &str, chunk: Option<&[u8]>| {
+        let mut s = TcpStream::connect(host).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        if let Some(c) = chunk {
+            // It may close before it has read them all.
+            for _ in 0..20 {
+                if s.write_all(format!("{:x}\r\n", c.len()).as_bytes()).and_then(|()| s.write_all(c)).and_then(|()| s.write_all(b"\r\n")).is_err() {
+                    break;
+                }
+            }
+        }
+        let mut got = [0; 12];
+        s.read_exact(&mut got).map(|()| String::from_utf8_lossy(&got).into_owned())
+    };
+    let head = |more: &str| format!("POST /submit HTTP/1.1\r\nHost: {host}\r\n{more}\r\n\r\n");
+    assert_eq!(answer(&head("Content-Length: 16777217"), None).unwrap(), "HTTP/1.1 413");
+    // The refusal may be lost with the connection, when more was on its way.
+    if let Ok(a) = answer(&head("Transfer-Encoding: chunked"), Some(&vec![b' '; 1 << 20])) {
+        assert_eq!(a, "HTTP/1.1 413");
+    }
+    let (_, r) = http("GET", &format!("{member}/health"), &[], None);
+    let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
+    assert_eq!(v, json!({ "ok": { "status": "ready", "role": "committee" } }));
+}
+
+// --- 1. Deposits, transfers, sealed orders, exits ---
+
+fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKey, bob: &SigningKey) {
+    let (a, b) = (key_of(&addr(alice)), key_of(&addr(bob)));
+    n.open_account(alice);
+    n.open_account(bob);
+    n.deposit(&addr(alice), 50_000_000);
+    n.deposit(&addr(bob), 7_000_000);
+    assert_eq!((n.shown(&a).lamports, n.shown(&b).lamports), (50_000_000, 7_000_000));
+
+    let salt = n.salt();
+    let seq = n.act(|slot| n.transfer(salt, alice, To::Account(bob), 1_500_000, None, slot));
+    assert_eq!((n.shown(&a).lamports, n.shown(&b).lamports), (48_500_000, 8_500_000));
+    events.find("the promise of the transfer", |e| matches!(e, WsEvent::PreconfIssued(r) if r.seq == seq && r.promised).then_some(()));
+    let units = events.find("the transfer's batch on L1", |e| if let WsEvent::BatchSettledOnL1 { seq: s, units, .. } = e { (*s == seq).then_some(*units) } else { None });
+    println!("a transfer: batch {seq}, settled for {units} units");
+    let salt = n.salt();
+    let e = n.refused("a transfer that Bob signs for Alice", |slot| {
+        let MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex } =
+            n.transfer(salt, alice, To::Account(bob), 1_000, None, slot)
+        else {
+            unreachable!()
+        };
+        let auth_hex = auth_hex.split(',').rev().collect::<Vec<_>>().join(",");
+        MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex }
+    });
+    assert!(!e.is_empty());
+
+    // A ticket in the next batch, and an order for the one after, sealed to two of the four members.
+    n.still();
+    let of = num(&n.status()["reservation_seq"]);
+    let r = Reservation { payer: addr(alice), signature: alice.sign(&Reservation::message(&n.vault(), of, &addr(alice))).to_bytes() };
+    let got = n.post("/submit", &serde_json::to_value(MempoolAction::ReserveBlindTicket { payer_hex: hex::encode(r.payer), signature_hex: hex::encode(r.signature) }).unwrap()).unwrap();
+    let (seq, ticket) = (num(&got["seq"]), num(&got["ticket"]) as u32);
+    let open = until("the batch the order is for", || {
+        let s = n.status();
+        (num(&s["next_seq"]) == seq).then(|| num(&s["next_slot"]))
+    });
+    let m = n.m();
+    let com = Committee::new(m.handoff().unwrap(), &m.member_pubkeys().unwrap(), m.ticket_bits, &m.member_registrations().unwrap()).unwrap();
+    let keys = ask("GET", &format!("{}/ticket-keys?seq={seq}&round=0&ticket={ticket}", n.gateway), None).unwrap();
+    let lane = com.lane(seq, 0);
+    assert_eq!(text(&keys["lane_hex"]), hex::encode(lane.bytes()));
+    let keys: Vec<_> = keys["keys"].as_array().unwrap().iter().map(|k| decode_ticket_key(&unhex(k)).unwrap()).collect();
+    assert_eq!(keys.len(), 4);
+    // The keys are checked against the members' registered roots here.
+    let access = com.access(&lane, ticket, &keys).unwrap();
+    let home = addr(&user(70));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let was = n.balances(&[home]);
+    until("Alice's account at rest", || (n.shown(&a).lamports == 48_500_000).then_some(()));
+    let me = n.shown(&a);
+    let hidden = n.transfer(n.salt(), alice, To::Above(home), 2_000_000, Some(me.nonce + 1), open);
+    let ciphertext = blind_seq::seal(&access, &lane, &addr(alice), &blind_payload(&hidden)).unwrap();
+    let bits = transfer_bits(1, 1);
+    let prices = RoleConfig::load(n.of.dir.join("sequencer.toml")).unwrap().prices.as_prices();
+    let pays = blind_fee(&prices, ciphertext.len(), bits, 0).unwrap();
+    let fee = blind_fee_message(&n.inst, &addr(alice), &COMMITMENT, me.nonce, open, &ciphertext, pays);
+    let fee_signature = alice.sign(&fee).to_bytes();
+    let mut o = SealedOrder { ticket, payer: addr(alice), ciphertext, bits, tip: 0, fee, fee_signature, signature: [0; 64] };
+    o.signature = alice.sign(&o.digest(&lane)).to_bytes();
+    let wire = |o: &SealedOrder| {
+        let mut w = BinWriter::new();
+        write_sealed_order(&mut w, o);
+        serde_json::to_value(MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane.bytes()), order_wire_hex: hex::encode(w.finish()) }).unwrap()
+    };
+    // A copy of the ciphertext under Bob's name is refused unread.
+    let mut copy = SealedOrder { payer: addr(bob), ..o.clone() };
+    copy.fee_signature = bob.sign(&copy.fee).to_bytes();
+    copy.signature = bob.sign(&copy.digest(&lane)).to_bytes();
+    println!("  refused: a copied order: {}", n.post("/submit", &wire(&copy)).unwrap_err());
+    n.post("/submit", &wire(&o)).unwrap();
+    let (round, root) = events.find("the lock of the sealed order's batch", |e| match e {
+        WsEvent::BlindBatchLocked { seq: s, round, blind_root_hex, tickets } if *s == seq => {
+            assert_eq!(tickets, &[ticket]);
+            Some((*round, blind_root_hex.clone()))
+        }
+        _ => None,
+    });
+    println!("a sealed order: batch {seq} locked in round {round} as {}…, for {pays} lamports", &root[..16]);
+    until("the sealed order's batch to settle", || (n.see().seq > seq).then_some(()));
+    n.still();
+    assert_eq!(n.shown(&a).lamports, 48_500_000 - pays - 2_000_000);
+    n.paid_out(seq, &[(home, 2_000_000)], &was);
+}
+
+// --- 2. The public pool and the shielded account ---
+
+struct Notes {
+    sk: [u8; 32],
+    wallet: Wallet,
+}
+
+impl Notes {
+    fn payee(&self, n: u8) -> Payee {
+        self.wallet.address(&self.wallet.index(&[n; 8]))
+    }
+
+    /// The notes of a ledger's state that are this wallet's, and the tree they are in.
+    fn find(&self, state: &Value) -> (Vec<(u32, Owned)>, SparsePool5Tree) {
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        for l in state["of"]["leaves"].as_array().unwrap() {
+            tree.insert(unhex(l).try_into().unwrap()).unwrap();
+        }
+        let mine = state["of"]["records"].as_array().unwrap().iter().filter_map(|r| {
+            let fields: std::collections::BTreeSet<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(fields.into_iter().collect::<Vec<_>>(), ["body", "ciphertext", "commitment", "leafIndex", "paid"], "the wallet reads no other fields");
+            let of = NoteRecord {
+                kem: Box::new(unhex(&r["ciphertext"]).try_into().unwrap()),
+                body: unhex(&r["body"]).try_into().unwrap(),
+                cm: unhex(&r["commitment"]).try_into().unwrap(),
+            };
+            Some((num(&r["leafIndex"]) as u32, of.open(&self.wallet, &self.sk, r["paid"].as_str().map(|p| p.parse().unwrap()))?))
+        });
+        (mine.collect(), tree)
+    }
+}
+
+fn record(r: &NoteRecord) -> Value {
+    json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "paid": null })
+}
+
+fn trades_in_the_open_and_shielded(n: &Net, alice: &SigningKey) {
+    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
+    let (a, usd) = (key_of(&addr(alice)), env.amm.asset);
+    let had = n.shown(&a);
+    // An order in the open, signed before anybody knows what it is paid.
+    let pool = n.shown(&env.pool);
+    let ask_ = Ask { sell: false, amount: 4_000_000, least: 1 };
+    let order = |slot: u64, least: u64| Order { pool: wide(&env.pool), asset: usd, ask: Ask { least, ..ask_ }, fee: 5_000, until: slot + 5 };
+    let act = |slot: u64, least: u64| {
+        let o = order(slot, least);
+        MempoolAction::FissionOrder {
+            owner_key: a,
+            signer_pubkey_hex: hex::encode(addr(alice)),
+            sell: false,
+            amount: o.ask.amount,
+            least,
+            fee: o.fee,
+            until: o.until,
+            signature_hex: hex::encode(alice.sign(&o.signed_digest(&n.inst, &a, n.shown(&a).nonce)).to_bytes()),
+        }
+    };
+    n.act(|slot| act(slot, 1));
+    let has = n.shown(&a);
+    let got = has.holds(usd) - had.holds(usd);
+    assert_eq!(has.lamports, had.lamports - 4_000_000 - 5_000);
+    assert_eq!(n.shown(&env.pool).holds(usd), pool.holds(usd) - got);
+    assert!(got > 0);
+    println!("an order in the open: 4,000,000 lamports for {got} units");
+    n.refused("an order whose signature is of another limit", |slot| {
+        let MempoolAction::FissionOrder { owner_key, signer_pubkey_hex, sell, amount, fee, until, signature_hex, .. } = act(slot, 1) else { unreachable!() };
+        MempoolAction::FissionOrder { owner_key, signer_pubkey_hex, sell, amount, least: 2, fee, until, signature_hex }
+    });
+
+    // The wallet's way, at the gateway: two notes from the faucet, a swap of one of them, and an exit.
+    let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+    assert_eq!((text(&network["vault"]), text(&network["instance"])), (&*hex::encode(n.vault()), &*hex_of(&n.inst)));
+    light::anchor(&unhex(&network["anchor"]).try_into().unwrap()).unwrap();
+    let sk = [0x41; 32];
+    let w = Notes { sk, wallet: Wallet::from_seed(&[0x92; 32], &pool5_pk_prf(&sk)) };
+    let state = || ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+    let paid = n.post("/faucet", &json!({ "address": hex::encode(w.payee(1).0) })).unwrap();
+    // The gateway knows the batch when it answers.
+    let s = state();
+    let (mine, tree) = w.find(&s);
+    assert_eq!(mine.iter().map(|m| m.1.note.amount).collect::<Vec<_>>(), [num(&paid["lamports"]), num(&paid["tokens"])]);
+    light::verify(&n.m().handoff().unwrap().to_bytes(), &unhex(&s["light"])).unwrap();
+
+    let (inst_scope, profile) = (amm::scope(&n.inst, &env.notes), n.m().bin_profile());
+    let (at, note) = mine[0];
+    let give = 1_000_000_000u64;
+    let pays = num(&n.post("/quote", &json!({ "sell": false, "amount": give.to_string() })).unwrap()["pays"]);
+    assert_eq!(num(&n.post("/quote", &json!({ "sell": false, "amount": give })).unwrap()["pays"]), pays, "a number is as good as a string");
+    let (to, change_to) = (w.payee(2), w.payee(3));
+    let (blank, payout) = amm::pay_to(&to, usd, 0, &[0xa1; 32]).unwrap();
+    let left = note.note.amount - give;
+    let (change_note, change) = amm::pay_to(&change_to, NATIVE, left, &[0xa2; 32]).unwrap();
+    let offer = Offer { sell: false, amount: give, least: pays / 100 * 99, owner: to.owner_root(), salt_in: [0x21; 24], salt_out: blank.salt };
+    let last = num(&s["slot"]) + 20;
+    let made = intent_notes(usd, &note, &offer, (change_to.owner_root(), change_note.salt)).unwrap();
+    let t = Instant::now();
+    let spend = Spending::new(inst_scope, swap_binding(&inst_scope, &env.shielded.digest(), last), &note, at, &tree, made, 0).unwrap().prove(profile, [0x31; 32]).unwrap();
+    println!("a shielded swap: the owner proves its spend in {:.2?}, {} bytes", t.elapsed(), spend.to_bytes().len());
+    let request = |least: u64| {
+        json!({
+            "offer": { "sell": false, "amount": give.to_string(), "least": least.to_string(), "owner": hex::encode(offer.owner),
+                "saltIn": hex::encode(offer.salt_in), "saltOut": hex::encode(offer.salt_out) },
+            "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "payout": record(&payout), "change": record(&change),
+        })
+    };
+    println!("  refused: a swap with another limit than was proved: {}", n.post("/swap", &request(offer.least - 1)).unwrap_err());
+    let done = n.post("/swap", &request(offer.least)).unwrap();
+    assert_eq!(num(&done["paid"]), pays);
+    println!("  refused: the same note again: {}", n.post("/swap", &request(offer.least)).unwrap_err());
+    let (mine, _) = w.find(&state());
+    let bought = mine.iter().find(|m| hex::encode(m.1.note.commitment()) == text(&done["commitment"])).expect("the payout is found by scanning");
+    assert_eq!((bought.1.note.amount, bought.1.note.asset_id), (pays, amm::note_asset(usd)));
+
+    // The change leaves for an address on L1.
+    let s = state();
+    let (mine, tree) = w.find(&s);
+    let (at, note) = *mine.iter().find(|m| m.1.note.commitment() == change_note.commitment()).expect("the change is found");
+    let (home, lamports, fee) = (addr(&user(71)), 30_000_000u64, 5_000u64);
+    let left = note.note.amount - lamports - fee;
+    let (rest, change) = amm::pay_to(&w.payee(4), NATIVE, left, &[0xa3; 32]).unwrap();
+    let made = exit_notes(&note, lamports + fee, (w.payee(4).owner_root(), rest.salt)).unwrap();
+    let binding = exit_binding(&inst_scope, &key_of(&home), lamports, fee);
+    let spend = Spending::new(inst_scope, binding, &note, at, &tree, made, lamports + fee).unwrap().prove(profile, [0x32; 32]).unwrap();
+    let request = |to: [u8; 32]| {
+        json!({ "to": hex::encode(to), "lamports": lamports.to_string(), "fee": fee.to_string(), "spend": hex::encode(spend.to_bytes()), "change": record(&change) })
+    };
+    println!("  refused: the exit to another address: {}", n.post("/exit", &request([9; 32])).unwrap_err());
+    let was = n.balances(&[home]);
+    let done = n.post("/exit", &request(home)).unwrap();
+    assert_eq!(num(&done["lamports"]), lamports);
+    let (next, _) = n.still();
+    n.paid_out(next - 1, &[(home, lamports)], &was);
+}
+
+// --- 3. A private child ---
+
+/// A vault in sBPF v3. Its data: lamports, units, asset, withdrawals so far, and the address that may withdraw. Its instruction: the
+/// caller's address, then `0` to pay an amount in, or `1` to take one out, of which a hundredth stays.
+fn private_vault() -> App {
+    use insn::*;
+    let v = SbpfVersion::V3;
+    // The instruction's data begins 10,416 bytes into the input: a header, 64 bytes of data and the room to grow.
+    let (caller, op, amount) = (10_416i16, 10_448i16, 10_456i16);
+    let refuse = 40;
+    let mut code = vec![
+        mov64_reg(6, 1),
+        ldxdw(v, 2, 6, op),
+        ldxdw(v, 3, 6, amount),
+        ldxdw(v, 4, 6, 96),
+        ldxdw(v, 9, 6, 120),
+        jne_imm(2, 0, 5),
+        add64_reg(4, 3),
+        jlt_reg(4, 3, refuse - 8),
+        stxdw(v, 6, 4, 96),
+        mov64_imm(0, 0),
+        exit(),
+    ];
+    for i in 0..4 {
+        let at = code.len() as i16;
+        code.extend([ldxdw(v, 7, 6, caller + 8 * i), ldxdw(v, 8, 6, 128 + 8 * i), jne_reg(7, 8, refuse - (at + 3))]);
+    }
+    let at = code.len() as i16;
+    code.extend([
+        jgt_reg(3, 4, refuse - (at + 1)),
+        mov64_reg(5, 3),
+        div64_imm(v, 5, 100),
+        stxdw(v, 10, 5, -8),
+        ldxdw(v, 7, 10, -8),
+        sub64_reg(3, 7),
+        sub64_reg(4, 3),
+        stxdw(v, 6, 4, 96),
+        add64_imm(9, 1),
+        stxdw(v, 6, 9, 120),
+        mov64_imm(0, 0),
+        exit(),
+    ]);
+    code.resize(refuse as usize, exit());
+    code.extend([mov64_imm(0, 1), exit()]);
+    App::new(code)
+}
+
+fn a_private_child_settles(n: &Net, alice: &SigningKey) {
+    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
+    let (a, child_key) = (key_of(&addr(alice)), key_of(&[0xd3; 32]));
+    let child = StepChain { id: wide(&child_key), profile: n.chain.profile, solana: None, floors: None };
+    let inner = child.instance();
+    let app = private_vault();
+    let (keys, who, vault): (_, Root, Root) = (Keys::new([77; 32]), [0xa11ce, 0x5a17, 7, 8], [0x7a017, 0x5a18, 9, 10]);
+    let mut data: Data = [0, 0, 0, 0, who[0], who[1], who[2], who[3]];
+    let l3 = Ledger::genesis(vec![(who, step::account(&keys.vk(), &[0x5ec, 1, 2, 3])), (vault, private_l3::account(&app, &data))], &[]).unwrap();
+    n.act(|_| MempoolAction::CreateAccount { key: child_key, vk: vk_of(&VkDesc::PrivateStep(child.digest())), commitment: l3.root(), signer_pubkey_hex: None });
+
+    let wire = |l: private_l3::PrivateLeg| {
+        let mut w = BinWriter::new();
+        write_claim_proof(&mut w, &Proof::PrivateStep(Box::new(l)), &[]).unwrap();
+        hex::encode(w.finish())
+    };
+    // Alice pays into the child, for its user.
+    let paid_in = vec![(who, 2_000_000)];
+    let mut c = Batch::new(inner, &l3);
+    c.deposit(who, 2_000_000).unwrap();
+    c.tick();
+    let (salt, order) = (private_l3::settle_salt(&paid_in, 1), vec![a, child_key]);
+    let tx = tx_of(&salt, &[], order.iter().copied());
+    let (leg, l3) = private_l3::prove(&child, c, &[], paid_in, vec![], 1, Opening { exits: vec![], keys: order }, [21; 32]).unwrap();
+    let leg = wire(leg);
+    let had = n.shown(&a).lamports;
+    n.act(|slot| {
+        let s = n.shown(&a);
+        let m = n.leg(&tx, &a, &s, &vk_of(&VkDesc::Signer(addr(alice))), &COMMITMENT, Moves::lamports(-2_000_000), s.nonce, slot);
+        MempoolAction::PrivateL3Settle {
+            child_account: child_key,
+            funder_account: Some(a),
+            funder_auth_hex: Some(hex::encode(alice.sign(&wide(&m)).to_bytes())),
+            funder_signer_pubkey_hex: Some(hex::encode(addr(alice))),
+            private_leg_wire_hex: leg.clone(),
+        }
+    });
+    assert_eq!((n.shown(&a).lamports, n.shown(&child_key).lamports), (had - 2_000_000, 2_000_000));
+
+    // Inside, the user pays into the program's vault and takes some out, and buys from the public pool for a shielded note.
+    let buyer = [0x43; 32];
+    let buy = Buy {
+        pool: env.shielded.pool, asset: env.amm.asset, lamports: 600_000, least: 1, fee: 5_000, until: n.still().1 + 50,
+        owner: amm::owner_of(&buyer, &[0; 32]), salt: [0x33; 24], shielded: env.notes,
+    };
+    let mut c = Batch::new(inner, &l3);
+    let mut called = Vec::new();
+    let out = Pays::Order(buy).exit().unwrap();
+    for (i, (args, exits)) in [([0, 1_234_567], vec![]), ([1, 1_000_000], vec![out])].into_iter().enumerate() {
+        let call = app.call(vault, who, args, &data).unwrap();
+        let salt: Root = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4 * i as u64 + k as u64 + 1));
+        let tx = tx_of(&salt, &exits, [who, vault].into_iter());
+        let gone: i64 = exits.iter().map(|e| e.1 as i64).sum();
+        let (moves, com) = (Moves::lamports(-call.moves().lamports - gone), [i as u64, 0x5ec, 1, 1]);
+        let m = c.leg_digest(&tx, &who, &com, &moves).unwrap();
+        let nonce = c.ledger().get(&who).unwrap().as_vk().unwrap().nonce;
+        let mine = StepLeg { key: who, commitment: com, moves, auth: Auth::Signed(keys.sign(nonce, &m).unwrap()) };
+        let theirs = StepLeg { key: vault, commitment: private_l3::commit(&call.after), moves: call.moves(), auth: Auth::Claimed };
+        c.transaction(&Transaction { salt, legs: vec![mine, theirs], exits: exits.clone(), ..Transaction::default() }).unwrap();
+        data = call.after;
+        called.push(Called { call, salt, exits });
+    }
+    let t = Instant::now();
+    let opening = Opening { exits: vec![], keys: vec![child_key, env.notes, env.pool] };
+    let (leg, after) = private_l3::prove(&child, c, &called, vec![], vec![Pays::Order(buy)], 2, opening, [22; 32]).unwrap();
+    println!("a private child: two sBPF calls proved in {:.2?}, {:?} bytes of batch, runs and links", t.elapsed(), leg.proof_bytes());
+    // Nothing of its accounts, program or amounts is in what the parent gets.
+    let (words, hidden) = (leg.public_words(), [&who[..2], &vault[..2], &app.vk(), &keys.vk(), &[1_234_567, 990_000, data[0]]].concat());
+    assert!(hidden.iter().all(|w| !words.contains(w)));
+    let mut bent = leg.clone();
+    bent.calls.swap(0, 1);
+    let settle = |leg: String| MempoolAction::PrivateL3Settle {
+        child_account: child_key, funder_account: None, funder_auth_hex: None, funder_signer_pubkey_hex: None, private_leg_wire_hex: leg,
+    };
+    let (good, bent) = (wire(leg), wire(bent));
+    n.refused("a child's batch with its runs exchanged", |_| settle(bent.clone()));
+    let pool = n.shown(&env.pool).holds(env.amm.asset);
+    n.act(|_| settle(good.clone()));
+    let c = n.shown(&child_key);
+    assert_eq!((c.lamports, step::narrow(&c.account.as_vk().unwrap().commitment)), (2_000_000 - 605_000, Some(after.root())));
+    assert!(n.shown(&env.pool).holds(env.amm.asset) < pool, "the pool sold to the child");
+}
+
+// --- 4. A treasury that replaces its key ---
+
+fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
+    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
+    let t = Instant::now();
+    let c = Candidates::load(&artifacts(), Some(&kept)).unwrap();
+    println!("a treasury: certificates at hand in {:.2?}", t.elapsed());
+    let face = interface(&artifacts()).unwrap();
+    let floor = face.floor_digest(&c.v1.floor);
+    let mut t = Treasury { address: [0x7e; 32], floor, owner: user(10), circuit: c.v1.circuit.clone(), released: 0 };
+    let (key, address_hex) = (key_of(&t.address), hex::encode(t.address));
+    let owner_pubkey_hex = hex::encode(addr(&t.owner));
+    // One member loses its power before the treasury is made, and does not see its circuit admitted.
+    n.of.kill("committee-3").unwrap();
+    n.act(|_| MempoolAction::TreasuryCreate {
+        address_hex: address_hex.clone(),
+        owner_pubkey_hex: owner_pubkey_hex.clone(),
+        floor_hex: hex::encode(floor),
+        circuit_code_hex: hex::encode(c.v1.circuit.code()),
+        statement_words: c.v1.statement.clone(),
+        zolean_cert_hex: hex::encode(&c.v1.cert),
+    });
+    n.deposit(&t.address, 1_000_000);
+    // It is back, and another is gone: the quorum of the first payment needs it.
+    n.of.start("committee-3").unwrap();
+    n.of.kill("committee-0").unwrap();
+
+    // An update that pays `to`, by the circuit and key the treasury has.
+    let pay = |t: &Treasury, to: &[([u8; 32], u64)], slot: u64| {
+        let (s, total) = (n.shown(&key), to.iter().map(|p| p.1).sum::<u64>());
+        let w = t.witness(&to.iter().map(|p| p.1).collect::<Vec<_>>()).expect("the circuit has such an update");
+        let exits: Vec<(Root, u64)> = to.iter().map(|(k, n)| (key_of(k), *n)).collect();
+        let tx = tx_of(&[s.nonce, 0, 0, 0], &exits, std::iter::once(key));
+        let after = t.released + total;
+        let m = n.leg(&tx, &key, &s, &vk_of(&t.desc()), &step::short(&vault::commitment(after)), Moves::lamports(-(total as i64)), s.nonce, slot);
+        let p = VaultProof::prove(&t.floor, &t.circuit, &t.owner, t.released, after, &w, &wide(&m), [slot as u8; 32]).unwrap();
+        let mut out = BinWriter::new();
+        write_claim_proof(&mut out, &p, &[]).unwrap();
+        let payouts = to.iter().map(|(k, n)| (hex::encode(k), *n)).collect();
+        MempoolAction::TreasuryPay { address_hex: address_hex.clone(), payouts, vault_proof_wire_hex: hex::encode(out.finish()), wires: vec![] }
+    };
+    let people: Vec<[u8; 32]> = (0xa1..=0xa5).map(|n| addr(&user(n))).collect();
+    people.iter().for_each(|k| n.l1.airdrop_rpc(k, RENT).unwrap());
+    let first = [(people[0], 3_000)];
+    let was = n.balances(&people[..1]);
+    let seq = n.act(|slot| pay(&t, &first, slot));
+    t.released += 3_000;
+    n.paid_out(seq, &first, &was);
+    n.of.start("committee-0").unwrap();
+    let mixed = [(people[1], 5_000), (people[2], 1_234), (people[3], 4_321), (people[4], 2_500)];
+    assert!(t.witness(&mixed.map(|p| p.1)).is_err(), "v1 pays one amount and no other");
+
+    let upgrade = |t: &Treasury, next: &panzk_zkvm::vk_refine::CircuitDesc, to: &[u8; 50], shown: Option<(&Vec<u64>, &Vec<u8>)>, by: &SigningKey| {
+        let desc = VkDesc::Vault { floor: *to, circuit: next.digest(), owner: addr(&t.owner) };
+        let mut now = BinWriter::new();
+        write_vk_desc(&mut now, &t.desc()).unwrap();
+        let consent = by.sign(&consent_digest(&n.inst, &key, &vk_of(&desc), n.shown(&key).nonce)).to_bytes();
+        MempoolAction::TreasuryUpgrade {
+            address_hex: address_hex.clone(),
+            current_desc_wire_hex: hex::encode(now.finish()),
+            next_circuit_code_hex: hex::encode(next.code()),
+            next_floor_hex: hex::encode(to),
+            owner_pubkey_hex: owner_pubkey_hex.clone(),
+            consent_signature_hex: hex::encode(consent),
+            statement_words: shown.map(|s| s.0.clone()),
+            zolean_cert_hex: shown.map(|s| hex::encode(s.1)),
+        }
+    };
+    let (v2, over) = (Some((&c.v2.statement, &c.v2.cert)), Some((&c.over.statement, &c.over.cert)));
+    let lax = face.floor_digest(&c.over.floor);
+    n.refused("a circuit one lamport over the floor, with its genuine proof for a larger floor", |_| upgrade(&t, &c.over.circuit, &lax, over, &t.owner));
+    n.refused("the same circuit named for this floor, with v2's proof", |_| upgrade(&t, &c.over.circuit, &floor, v2, &t.owner));
+    n.refused("v2 without its proof", |_| upgrade(&t, &c.v2.circuit, &floor, None, &t.owner));
+    n.refused("v2 with its proof and a thief's consent", |_| upgrade(&t, &c.v2.circuit, &floor, v2, &user(0x7f)));
+    let before = n.shown(&key);
+    n.act(|_| upgrade(&t, &c.v2.circuit, &floor, v2, &t.owner));
+    let old = Treasury { address: t.address, floor, owner: t.owner.clone(), circuit: t.circuit.clone(), released: t.released };
+    t.circuit = c.v2.circuit.clone();
+    let after = n.shown(&key);
+    let (x, y) = (before.account.as_vk().unwrap(), after.account.as_vk().unwrap());
+    assert_eq!((x.floor, x.commitment, &x.port), (y.floor, y.commitment, &y.port), "floor, count and balance stay");
+    assert_ne!(x.vk, y.vk);
+    n.refused("a payment under the key it had", |slot| pay(&old, &[(people[0], 3_000)], slot));
+    let was = n.balances(&people[1..]);
+    let seq = n.act(|slot| pay(&t, &mixed, slot));
+    n.paid_out(seq, &mixed, &was);
+    assert_eq!(n.shown(&key).lamports, 1_000_000 - 3_000 - 13_055);
+    (t, c)
+}
+
+// --- 5. Two promises of one number ---
+
+fn two_promises_cost_the_bond(n: &Net) {
+    n.still();
+    let (operator, before) = (n.key("operator.key"), n.see());
+    assert!(before.bonded >= before.min_bond && before.seated);
+    let said = |digest: [u8; 32], by: &SigningKey| {
+        let p = Preconf { instance: n.vault(), seq: before.seq + 3, digest };
+        json!({ "instance_hex": hex::encode(p.instance), "seq": p.seq, "digest_hex": hex::encode(p.digest), "signature_hex": hex::encode(by.sign(&p.to_bytes()).to_bytes()) })
+    };
+    let tell = |v: Value| ask("POST", &format!("{}/watchtower/preconf", n.tower), Some(&v));
+    // One promise, twice, and one that somebody else signed, convict nobody.
+    tell(said([1; 32], &operator)).unwrap();
+    tell(said([1; 32], &operator)).unwrap();
+    let _ = tell(said([2; 32], &user(200)));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((n.see().bonded, n.see().dregg_supply), (before.bonded, before.dregg_supply));
+    tell(said([2; 32], &operator)).unwrap();
+    let after = until("the operator to be slashed", || Some(n.see()).filter(|s| s.bonded == 0));
+    let (all, finders) = (before.bonded + before.unbonding, before.bonded.div_euclid(10));
+    println!("two promises: of a bond of {all}, {} burnt and {} to the finder", before.dregg_supply - after.dregg_supply, after.finder_dregg - before.finder_dregg);
+    assert_eq!(after.finder_dregg - before.finder_dregg, finders);
+    assert_eq!(before.dregg_supply - after.dregg_supply, all - finders);
+}
+
+// --- 5b. An operator that goes around its own sequencer ---
+
+/// Whoever has the operator's place gets the members to lock a batch with an upgrade over the floor in it, proves a batch that makes
+/// the upgrade, and asks each member for its signature. A member makes the header again from what it locked, where the upgrade is
+/// refused, so it signs the batch without it and no other. This uses up the sequencer's next number: it is the last thing here.
+fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c: &Candidates) {
+    let (seq, _) = n.still();
+    let m = n.m();
+    let com = Committee::new(m.handoff().unwrap(), &m.member_pubkeys().unwrap(), m.ticket_bits, &m.member_registrations().unwrap()).unwrap();
+    let to_member = |i: usize, msg: &WireMsg| -> Result<Vec<WireMsg>, String> {
+        let url = format!("{}/peer", m.members[i].endpoint.trim_end_matches('/'));
+        let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+        let body = json!({ "from": PeerId::Sequencer, "msg": msg }).to_string();
+        let (status, r) = http("POST", &url, &headers, Some(body.as_bytes()));
+        let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
+        if status == 200 { Ok(serde_json::from_value(v["ok"].clone()).unwrap()) } else { Err(v["error"].to_string()) }
+    };
+    // The state after the last batch, as a member serves it to a light client that was away.
+    let url = format!("{}/peer", m.members[0].endpoint.trim_end_matches('/'));
+    let body = json!({ "from": PeerId::LightClient(9), "msg": WireMsg::SampleDa { seq: seq - 1, include_full_data: true } }).to_string();
+    let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+    let v: Value = serde_json::from_reader(http("POST", &url, &headers, Some(body.as_bytes())).1.into_reader()).unwrap();
+    let state = match &serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()[..] {
+        [WireMsg::PublishDaStrip { ledger_snapshot_hex: Some(s), .. }] => hex::decode(s).unwrap(),
+        other => panic!("not a batch with its state: {other:?}"),
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let mut env = Env::new(m, [9; 32], None, scratch.path()).unwrap();
+    let pre = DeskState::from_bytes(&env, &state).unwrap();
+    assert_eq!((pre.seq, pre.ledger.commitment().to_vec()), (seq, n.see().state));
+
+    // The upgrade: v2's circuit gives way to one that pays a lamport over the floor, with the owner's consent and v2's genuine proof.
+    let (key, next) = (key_of(&t.address), VkDesc::Vault { floor: t.floor, circuit: c.over.circuit.digest(), owner: addr(&t.owner) });
+    let nonce = pre.ledger.get(&key).and_then(Account::as_vk).unwrap().nonce;
+    let consent = t.owner.sign(&consent_digest(&n.inst, &key, &vk_of(&next), nonce)).to_bytes();
+    let mut now = BinWriter::new();
+    write_vk_desc(&mut now, &t.desc()).unwrap();
+    let action = MempoolAction::TreasuryUpgrade {
+        address_hex: hex::encode(t.address),
+        current_desc_wire_hex: hex::encode(now.finish()),
+        next_circuit_code_hex: hex::encode(c.over.circuit.code()),
+        next_floor_hex: hex::encode(t.floor),
+        owner_pubkey_hex: hex::encode(addr(&t.owner)),
+        consent_signature_hex: hex::encode(consent),
+        statement_words: Some(c.v2.statement.clone()),
+        zolean_cert_hex: Some(hex::encode(&c.v2.cert)),
+    };
+    let public = PublicPart { deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000] };
+
+    // Four members lock it in two votes.
+    let prev = events.find("the lock before", |e| match e {
+        WsEvent::BlindBatchLocked { seq: s, blind_root_hex, .. } if s + 1 == seq => Some(hex::decode(blind_root_hex).unwrap().try_into().unwrap()),
+        _ => None,
+    });
+    let lane = com.lane(seq, 0);
+    let (blind, opening) = BlindBatch::new(lane, prev, vec![], vec![], PublicPart::digest(&public.to_bytes())).unwrap();
+    let votes = |msg: WireMsg| -> Vec<Vote> {
+        (0..4)
+            .map(|i| match &to_member(i, &msg).unwrap()[..] {
+                [WireMsg::CastVote { vote_wire_hex }] => decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap(),
+                other => panic!("member {i} did not vote: {other:?}"),
+            })
+            .collect()
+    };
+    let batch_wire_hex = hex::encode(encode_blind_batch(&blind));
+    let prevotes = votes(WireMsg::ProposeBlind {
+        lane_hex: hex::encode(lane.bytes()),
+        batch_wire_hex: batch_wire_hex.clone(),
+        availability_wire_hex: hex::encode(encode_availability(&opening)),
+        valid_polka_hex: None,
+    });
+    let polka = Certificate::gather(&com, Ballot { lane, phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
+    let precommits = votes(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) });
+    let lock = Certificate::gather(&com, Ballot { phase: Phase::Precommit, ..polka.ballot }, &precommits).unwrap();
+
+    // What was locked, as every honest node reads it: the upgrade is refused and the batch is a tick.
+    let honest = assemble(&mut env, &pre, &public, &[], true).unwrap();
+    println!("  the locked batch leaves the upgrade out: {}", honest.results[0].as_ref().unwrap_err());
+    let settled = |batch: Batch, proofs: Vec<Proof>, at: &Place| {
+        let data = batch.published();
+        let (zk, after) = batch.prove(m.bin_profile(), [0x55; 32]).unwrap();
+        (Settled::new(at, &pre.ledger, zk, ClaimBundle { proofs, pq: None }, vec![], vec![], data).unwrap(), after)
+    };
+    let mut b = Batch::new(n.inst, &pre.ledger);
+    b.tick();
+    b.register(vk_of(&next)).unwrap();
+    b.upgrade(key, vk_of(&next)).unwrap();
+    let shown = Some((c.v2.statement.clone(), c.v2.cert.clone()));
+    let (bad, after) = settled(b, vec![Proof::Signed { desc: t.desc(), signature: consent }, Proof::Floor { desc: next.clone(), admission: shown }], &honest.place);
+    assert_eq!(after.get(&key).and_then(Account::as_vk).unwrap().vk, wide(&vk_of(&next)), "its own proof is good: only the claim is false");
+    let ask = |s: &Settled, after: &DeskState| WireMsg::CertifySettledBatch {
+        at_instance_hex: hex::encode(honest.place.instance),
+        at_epoch: honest.place.epoch,
+        at_seq: seq,
+        at_inbox_chain_hex: hex::encode(honest.place.inbox_chain),
+        inbox: pre.ledger.inbox,
+        pre_state_hex: hex::encode(pre.ledger.commitment()),
+        settled_wire_hex: hex::encode(encode_settled_step_batch(s, &Default::default()).unwrap()),
+        sequencing: Sequencing {
+            batch_wire_hex: batch_wire_hex.clone(),
+            lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()),
+            public_hex: hex::encode(public.to_bytes()),
+            ticket_keys: vec![],
+            releases: vec![],
+            after_hex: hex::encode(after.to_bytes()),
+        },
+    };
+    let msg = ask(&bad, &DeskState { ledger: after, ..honest.after.clone() });
+    for i in 0..4 {
+        let why = to_member(i, &msg).unwrap_err();
+        assert!(why.contains("not of the batch that was locked"), "member {i}: {why}");
+        println!("  member {i} does not sign the upgrade: {why}");
+    }
+    // The same lock with the batch it is of has all four signatures, so it was the upgrade that had none.
+    let good = settled(honest.batch.clone(), honest.proofs.clone(), &honest.place).0;
+    assert_eq!(good.header, honest.header);
+    let msg = ask(&good, &honest.after);
+    for i in 0..4 {
+        let [WireMsg::HeaderSignatureReply { member, header_bytes_hex, signature_hex, .. }] = &to_member(i, &msg).unwrap()[..] else { panic!("member {i} does not sign") };
+        assert_eq!((*member as usize, header_bytes_hex), (i, &hex::encode(good.header.to_bytes())));
+        let signature: [u8; 64] = hex::decode(signature_hex).unwrap().try_into().unwrap();
+        assert!(signed_by(&m.member_pubkeys().unwrap()[i], &cert_message(&good.header.digest(&HostKeccak256)), &signature));
+    }
+}
+
+fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
+    let t = Instant::now();
+    let r = f();
+    println!("{what}: {:.2?}\n", t.elapsed());
+    r
+}
+
+#[test]
+fn nine_processes_run_the_whole_ledger() {
+    let t = Instant::now();
+    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    println!("ten processes answer after {:.2?}", t.elapsed());
+    let pids: std::collections::BTreeSet<i32> = n.of.processes.iter().map(|p| n.of.pid(&p.name).unwrap()).collect();
+    assert_eq!((n.of.processes.len(), pids.len()), (10, 10));
+    // Each member has its own key and log.
+    let logs: std::collections::BTreeSet<PathBuf> = (0..4).map(|i| RoleConfig::load(n.of.dir.join(format!("committee-{i}.toml"))).unwrap().wal_dir).collect();
+    let secrets: std::collections::BTreeSet<_> = (0..4).map(|i| load_secret_32(n.of.dir.join(format!("keys/committee-{i}.master.key"))).unwrap()).collect();
+    assert_eq!((logs.len(), secrets.len()), (4, 4));
+    the_transport_keeps_its_limits(&n);
+    let events = Events::of(&n.sequencer);
+    let (alice, bob) = (user(60), user(61));
+    timed("deposits, transfers and a sealed order", || a_sealed_order_is_opened_and_paid(&n, &events, &alice, &bob));
+    timed("trades", || trades_in_the_open_and_shielded(&n, &alice));
+    timed("a private child", || a_private_child_settles(&n, &alice));
+    let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
+    timed("an equivocation", || two_promises_cost_the_bond(&n));
+    timed("a corrupt operator", || members_sign_only_what_they_locked(&n, &events, &treasury, &candidates));
+}
+
+// --- 6. The end of a vault ---
+
+/// The sequencer and the committee stop for good, with deposits that no batch took and accounts in the last settled ledger. The
+/// watchtower freezes the vault when the slots are over, and everything in it goes to whose it is, on what the light client serves.
+#[test]
+fn a_dead_committee_leaves_nothing_in_the_vault() {
+    // L1 runs each batch of this ledger itself, so it can open its state. A pool's account has no holder to escape with: there is none.
+    let n = Net::up(L1ExecutionKind::StepLedgerRun);
+    assert!(n.m().genesis_pool.is_none());
+    let rent = n.see().rent_exempt_minimum;
+    assert_eq!(n.see().vault_lamports, rent);
+    // Two accounts of one-time keys, one of an Ed25519 key, and one of L1's own, which signs there.
+    let keys = [Keys::new([31; 32]), Keys::new([32; 32])];
+    let hashes: [[u8; 32]; 2] = [[0x51; 32], [0x52; 32]];
+    let at = hashes.map(|a| key_of(&a));
+    let (holder, carol) = (user(66), addr(&user(67)));
+    for (k, key) in keys.iter().zip(at) {
+        n.act(|_| MempoolAction::CreateAccount { key, vk: k.vk(), commitment: COMMITMENT, signer_pubkey_hex: None });
+    }
+    n.open_account(&holder);
+    for (to, amount) in [(hashes[0], 5_000_000), (addr(&holder), 3_000_000), (carol, 2_000_000)] {
+        n.deposit(&to, amount);
+    }
+    // One pays the other, and somebody on L1: transactions that L1 runs, with their one-time signatures.
+    let home = addr(&user(72));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let pay = |to: Option<Root>, lamports: u64, slot: u64, salt: Root| {
+        let exits: Vec<(Root, u64)> = if to.is_none() { vec![(key_of(&home), lamports)] } else { vec![] };
+        let tx = tx_of(&salt, &exits, std::iter::once(at[0]).chain(to));
+        let sign = |i: usize, amount: i64| {
+            let s = n.shown(&at[i]);
+            let m = n.leg(&tx, &at[i], &s, &keys[i].vk(), &COMMITMENT, Moves::lamports(amount), s.nonce, slot);
+            hex::encode(encode_onetime_sig(&keys[i].sign(s.nonce, &m).unwrap()))
+        };
+        let mut auth_hex = sign(0, -(lamports as i64));
+        if to.is_some() {
+            auth_hex = format!("{auth_hex},{}", sign(1, lamports as i64));
+        }
+        MempoolAction::TransferOrExit {
+            salt, from: at[0], from_new_commitment: COMMITMENT, to, to_new_commitment: to.map(|_| COMMITMENT),
+            exit_recipient_hex: to.is_none().then(|| hex::encode(home)), lamports, asset: NATIVE, token_amount: 0, fee: 0, auth_hex, signer_pubkey_hex: None,
+        }
+    };
+    let salt = n.salt();
+    n.act(|slot| pay(Some(at[1]), 1_000_000, slot, salt));
+    let (salt, was) = (n.salt(), n.balances(&[home]));
+    let last = n.act(|slot| pay(None, 1_200_000, slot, salt));
+    n.paid_out(last, &[(home, 1_200_000)], &was);
+    let in_ledger = 5_000_000 + 3_000_000 + 2_000_000 - 1_200_000;
+    assert_eq!(n.see().vault_lamports, rent + in_ledger);
+
+    // The end of them. Three more deposits come in, one with an address for its return.
+    n.of.stop("sequencer").unwrap();
+    (0..4).for_each(|i| n.of.stop(&format!("committee-{i}")).unwrap());
+    let alive = |name: &str| n.of.status().unwrap().into_iter().find(|p| p.name == name).unwrap().alive;
+    assert!(!alive("sequencer") && (0..4).all(|i| !alive(&format!("committee-{i}"))) && alive("watchtower") && alive("light-client"));
+    let first = n.see().inbox;
+    let maker = addr(&user(68));
+    n.l1.deposit(2_000_000, &solana_key(&carol), None).unwrap();
+    n.l1.deposit(3_000_000, &solana_key(&hashes[0]), Some(maker)).unwrap();
+    n.l1.deposit(1_500_000, &solana_key(&home), None).unwrap();
+    let s = n.see();
+    assert_eq!((s.inbox, s.deposits_total_count, s.vault_lamports), (first, first + 3, rent + in_ledger + 6_500_000));
+    let refund = |index: u64, recipient: [u8; 32]| n.l1.execute_action(&L1Action::ReclaimDeposit { index, recipient });
+    refund(first, carol).unwrap_err();
+
+    // Not a slot early.
+    n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots / 2).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!n.see().frozen);
+    n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots).unwrap();
+    until("the watchtower to wind the vault out", || n.see().frozen.then_some(()));
+    println!("the watchtower froze the vault in slot {}", n.see().slot);
+
+    for (i, to, amount) in [(1, maker, 3_000_000), (0, carol, 2_000_000), (2, home, 1_500_000)] {
+        let was = n.l1.balance(&to).unwrap();
+        refund(first + i, to).unwrap();
+        // With what the deposit's record held.
+        assert!(n.l1.balance(&to).unwrap() >= was + amount);
+        refund(first + i, to).unwrap_err();
+    }
+    assert_eq!(n.see().vault_lamports, rent + in_ledger);
+
+    // What L1 has to be shown of an account: the light client has it, and still answers.
+    let shows = |key: &Root, how: &str| unhex(&ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(key)), None).unwrap()["escape"][how]);
+    let escape = |key: &Root, recipient: [u8; 32], escape_data: Vec<u8>, signed: Option<[u8; 64]>, run: Option<[u8; 32]>| {
+        let message = escape_message(&n.vault(), key, &recipient).to_vec();
+        n.l1.execute_action(&L1Action::EscapeAccount {
+            place: key[0] as u32,
+            recipient,
+            escape_data,
+            ed25519_consent: signed.map(|s| ((addr(&holder), s, message), vec![])),
+            onetime_consent_run: run,
+        })
+    };
+    let homes = [[0xe1; 32], [0xe2; 32], [0xe3; 32]];
+    let thief = [0x7e; 32];
+    homes.iter().for_each(|k| n.l1.airdrop_rpc(k, RENT).unwrap());
+    let was = n.balances(&[carol, homes[0], homes[1], homes[2]]);
+    let c = key_of(&carol);
+    escape(&c, thief, shows(&c, "self"), None, None).unwrap_err();
+    escape(&c, carol, shows(&c, "self"), None, None).unwrap();
+    escape(&c, carol, shows(&c, "self"), None, None).unwrap_err();
+    let h = key_of(&addr(&holder));
+    let consent = holder.sign(&escape_message(&n.vault(), &h, &homes[0])).to_bytes();
+    escape(&h, thief, shows(&h, "signer"), Some(consent), None).unwrap_err();
+    escape(&h, homes[0], shows(&h, "signer"), Some(consent), None).unwrap();
+    for i in 0..2 {
+        let run = n.l1.record_onetime_escape_consent(40 + i as u64, &at[i], &keys[i], homes[1 + i]).unwrap();
+        escape(&at[i], thief, shows(&at[i], "one_time"), None, Some(run)).unwrap_err();
+        escape(&at[i], homes[1 + i], shows(&at[i], "one_time"), None, Some(run)).unwrap();
+    }
+    let now = n.balances(&[carol, homes[0], homes[1], homes[2]]);
+    assert_eq!(now.iter().zip(&was).map(|(a, b)| a - b).collect::<Vec<_>>(), [2_000_000, 3_000_000, 2_800_000, 1_000_000]);
+    let end = n.see();
+    assert_eq!(end.vault_lamports, end.rent_exempt_minimum, "nothing of anybody's is left");
+    println!("the vault holds its rent, {} lamports, and nothing else", end.vault_lamports);
+}

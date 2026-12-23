@@ -1,0 +1,1088 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A cluster on a network that delays, drops, doubles, reorders and partitions, with nodes that crash and members that cheat.
+//!
+//! The nodes are [`NodeCore`]s with their logs on disk, the proofs are proofs, and L1 is the vault's program in LiteSVM. Only time and the
+//! network are made here: one queue of events, ordered by a clock that nothing waits for, from one seed. An auditor reads every message
+//! when it is sent, whether it arrives or not, so what an honest node ever signed is what is judged at the end.
+//!
+//!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test --profile measure -p solana-squared-node --test chaos_netsim -- --nocapture
+
+#![cfg(feature = "litesvm-backend")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dsig_solana_wire::bridge_vault::{Header, Preconf};
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::blind_seq::{
+    Ballot, BlindBatch, Certificate, Committee, Lane, Member, Phase, Reservation, SealedOrder, Vote, seal,
+};
+use panzk_zkvm::solana_squared::economics::Prices;
+use panzk_zkvm::solana_squared::evidence::VkDesc;
+use panzk_zkvm::solana_squared::fission::{Ask, Order};
+use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
+use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, tx_of, wide};
+use panzk_zkvm::solana_squared::vault::{self, VaultProof};
+use panzk_zkvm::solana_squared::{Account, VkAccount, net, solana_key};
+use pqtr_sched::{PublishedTicketKey, TicketRelease};
+use serde_json::Value;
+use solana_squared_node::book::{blind_fee, blind_fee_message, blind_payload, transfer_bits};
+use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
+use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_secret_32, load_solana_keypair};
+use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
+use solana_squared_node::wal::Wal;
+use solana_squared_node::wire::{
+    MempoolAction, PeerId, PreconfReceipt, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
+    decode_ticket_release, decode_vote, encode_blind_batch, encode_blind_cert, encode_vote,
+};
+
+/// The wallet's own light client reads what the nodes hand to wallets.
+mod engine {
+    pub use panzk_zkvm::solana_squared::operator;
+}
+#[macro_use]
+#[allow(dead_code, unused_macros)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
+mod light;
+
+const TICK: u64 = 50;
+/// Milliseconds of a slot, and between two observations of L1.
+const SLOT: u64 = 400;
+const SEQ: PeerId = PeerId::Sequencer;
+const SOL: u64 = 1_000_000_000;
+/// What every user's account commits to.
+const PLAIN: Root = [7, 0, 0, 0];
+const USERS: usize = 24;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn percent(&mut self, p: u64) -> bool {
+        self.below(100) < p
+    }
+}
+
+fn user(n: usize) -> SigningKey {
+    SigningKey::from_bytes(&[n as u8 + 0x40; 32])
+}
+
+fn address(k: &SigningKey) -> [u8; 32] {
+    k.verifying_key().to_bytes()
+}
+
+// --- A cluster's files ---
+
+struct Cluster {
+    made: GeneratedCluster,
+    manifest: NetworkManifest,
+    so: Vec<u8>,
+    _dir: tempfile::TempDir,
+}
+
+fn cluster((n, f): (u32, u32), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
+    let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
+    let made = generate_cluster_configs(&o).unwrap();
+    let mut manifest = made.manifest.clone();
+    // The users have accounts from the start, with tokens; their lamports are deposits.
+    let from = manifest.genesis_ledger().unwrap();
+    let usd = manifest.genesis_pool.as_ref().unwrap().usd_asset;
+    let mut accounts: Vec<(Root, Account)> = from.accounts().map(|(k, a)| (*k, a.clone())).collect();
+    for u in (0..USERS).map(user) {
+        let pk = address(&u);
+        let v = VkAccount { vk: wide(&vk_of(&VkDesc::Signer(pk))), floor: None, commitment: wide(&PLAIN), port: vec![(0, 0), (usd, 1 << 40)], nonce: 0 };
+        accounts.push((key_of(&pk), Account::Vk(v)));
+    }
+    manifest.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    change(&mut manifest);
+    Arc::new(Cluster { made, manifest, so: std::fs::read(&so).unwrap(), _dir: dir })
+}
+
+impl Cluster {
+    fn key(&self, name: &str) -> PathBuf {
+        self.made.keys_dir.join(name)
+    }
+
+    fn config(&self, p: PeerId) -> RoleConfig {
+        let path = match p {
+            PeerId::Sequencer => &self.made.sequencer,
+            PeerId::Committee(i) => &self.made.committee[i as usize],
+            PeerId::Prover(i) => &self.made.provers[i as usize],
+            PeerId::Watchtower(_) => &self.made.watchtower,
+            _ => &self.made.light_client,
+        };
+        RoleConfig { poll_interval_ms: TICK, round_timeout_ms: 1_500, ..RoleConfig::load(path).unwrap() }
+    }
+
+    /// The members whose secrets a cheater has.
+    fn member(&self, i: u32) -> Member {
+        let m = &self.manifest;
+        let secret = load_secret_32(self.key(&format!("committee-{i}.master.key"))).unwrap();
+        Member::new(&m.handoff().unwrap(), i, &secret, 0..m.max_seqs_per_epoch, m.max_rounds, m.ticket_bits).unwrap()
+    }
+
+    fn committee(&self) -> Committee {
+        let m = &self.manifest;
+        Committee::new(m.handoff().unwrap(), &m.member_pubkeys().unwrap(), m.ticket_bits, &m.member_registrations().unwrap()).unwrap()
+    }
+}
+
+// --- What was sent ---
+
+/// What the auditor has seen signed or handed out, by whom.
+#[derive(Default)]
+struct Audit {
+    votes: Vec<Vote>,
+    /// The proposals: round of the vote, and the batch.
+    proposals: BTreeMap<(u64, u8), BlindBatch>,
+    locks: Vec<(BlindBatch, Certificate)>,
+    releases: Vec<(u32, u64, TicketRelease)>,
+    promises: Vec<Preconf>,
+    headers: BTreeMap<(u32, u64), BTreeSet<Vec<u8>>>,
+}
+
+impl Audit {
+    fn see(&mut self, com: &Committee, from: PeerId, msg: &WireMsg) {
+        let raw = |s: &str| hex::decode(s).unwrap();
+        match msg {
+            WireMsg::CastVote { vote_wire_hex } => self.votes.push(decode_vote(&raw(vote_wire_hex)).unwrap()),
+            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, .. } if from == SEQ => {
+                let (lane, b) = (raw(lane_hex), decode_blind_batch(&raw(batch_wire_hex)).unwrap());
+                let was = self.proposals.insert((b.lane.seq, lane[48]), b.clone());
+                assert!(was.is_none_or(|w| w.root() == b.root()), "one round, two proposals");
+            }
+            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex } if from == SEQ => {
+                let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
+                if self.locks.iter().all(|l| l.0.root() != b.root()) {
+                    let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
+                    com.locks(&c, &b).unwrap();
+                    self.locks.push((b, c));
+                }
+            }
+            WireMsg::TicketReleaseReply { member, seq, release_wire_hex: Some(r), .. } => {
+                self.releases.push((*member, *seq, decode_ticket_release(&raw(r)).unwrap()));
+            }
+            WireMsg::PreconfGossip { instance_hex, seq, digest_hex, .. } => {
+                self.promises.push(Preconf { instance: raw(instance_hex).try_into().unwrap(), seq: *seq, digest: raw(digest_hex).try_into().unwrap() });
+            }
+            WireMsg::HeaderSignatureReply { member, seq, header_bytes_hex, .. } => {
+                self.headers.entry((*member, *seq)).or_default().insert(raw(header_bytes_hex));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whom the votes convict.
+    fn double_voters(&self, com: &Committee) -> BTreeSet<u32> {
+        let mut by: BTreeMap<(Vec<u8>, Phase, u32), BTreeMap<[u8; 50], &Vote>> = BTreeMap::new();
+        for v in &self.votes {
+            by.entry((v.ballot.lane.bytes().to_vec(), v.ballot.phase, v.signed.member)).or_default().entry(v.ballot.batch).or_insert(v);
+        }
+        by.values()
+            .filter(|m| m.len() > 1)
+            .flat_map(|m| {
+                let l: Vec<_> = m.values().collect();
+                com.convicts_votes(l[0], l[1])
+            })
+            .collect()
+    }
+
+    /// Whom the seeds convict that were handed out, for any ticket that the lock of its number did not ask for.
+    fn leakers(&self, com: &Committee, tickets: u32) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for (member, seq, r) in &self.releases {
+            let Some((b, lock)) = self.locks.iter().find(|l| l.0.lane.seq == *seq) else { continue };
+            for t in (0..tickets).filter(|t| r.covers(*t)) {
+                if com.convicts_opening(lock, b, &r.opening(t).unwrap()) {
+                    out.insert(*member);
+                }
+            }
+        }
+        out
+    }
+
+    /// Nothing an honest node sent can be held against it: no two votes of a round, no seed beyond a lock, no two promises or headers of
+    /// a number; and no number has two locks.
+    fn honest_are_clean(&self, com: &Committee, corrupt: u32, bits: u8) {
+        let n = com.roster.committee_size;
+        let honest = |l: BTreeSet<u32>| l.into_iter().filter(|m| *m < n - corrupt).collect::<Vec<_>>();
+        assert_eq!(honest(self.double_voters(com)), [0u32; 0], "an honest member voted twice");
+        assert_eq!(honest(self.leakers(com, 1 << bits)), [0u32; 0], "an honest member gave a seed that no lock asked for");
+        for (i, p) in self.promises.iter().enumerate() {
+            assert!(self.promises[..i].iter().all(|q| !p.conflicts(q)), "the sequencer promised two batches at {}", p.seq);
+        }
+        for ((m, seq), h) in self.headers.iter().filter(|h| h.0.0 < n - corrupt) {
+            assert_eq!(h.len(), 1, "member {m} signed two headers of {seq}");
+        }
+        let mut locked = BTreeMap::new();
+        for (b, _) in &self.locks {
+            assert!(locked.insert(b.lane.seq, b.root()).is_none_or(|r| r == b.root()), "two locks at {}", b.lane.seq);
+        }
+    }
+}
+
+// --- The network ---
+
+#[derive(Clone, Copy)]
+struct Faults {
+    /// The longest delay of a packet, and how many in a hundred are dropped or sent twice.
+    delay: u64,
+    drop: u64,
+    double: u64,
+}
+
+const CALM: Faults = Faults { delay: 20, drop: 0, double: 0 };
+
+/// Where a node is when it goes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    Propose,
+    Prevote,
+    Precommit,
+    Release,
+    Promise,
+    Header,
+}
+
+struct Crash {
+    who: PeerId,
+    at: Moment,
+    /// The messages of that moment are lost: the log has them and nobody else.
+    silent: bool,
+    torn: bool,
+    down: u64,
+}
+
+enum Event {
+    Packet { from: PeerId, to: PeerId, msg: WireMsg },
+    Proved { by: PeerId, output: ProverOutput },
+    Up(PeerId),
+}
+
+type Cut = Box<dyn Fn(PeerId, PeerId, &WireMsg) -> bool>;
+
+struct Sim {
+    c: Arc<Cluster>,
+    com: Committee,
+    dir: tempfile::TempDir,
+    l1: InMemoryLiteSvmL1,
+    /// The same L1 with the watchtower's purse.
+    finder: InMemoryLiteSvmL1,
+    nodes: BTreeMap<PeerId, Option<NodeCore>>,
+    risk: Option<RiskToml>,
+    queue: BTreeMap<(u64, u64), Event>,
+    count: u64,
+    now: u64,
+    rng: Rng,
+    faults: Faults,
+    /// What does not get through.
+    cuts: Vec<Cut>,
+    /// Provers whose results are kept back, and the results.
+    held: BTreeSet<PeerId>,
+    kept: Vec<(PeerId, ProverOutput)>,
+    crashes: Vec<Crash>,
+    crashed: Vec<(PeerId, Moment, u64)>,
+    /// The sequencer goes down when it is about to settle.
+    dies_settling: bool,
+    corrupt: BTreeMap<u32, Member>,
+    audit: Audit,
+    replies: BTreeMap<u64, Result<Value, String>>,
+    asked: u64,
+    alerts: Vec<(PeerId, String)>,
+    acts: Vec<(PeerId, &'static str, Result<u64, String>)>,
+}
+
+fn name(a: &L1Action) -> &'static str {
+    match a {
+        L1Action::SettleBatch { as_operator: true, .. } => "settle",
+        L1Action::SettleBatch { .. } => "rescue",
+        L1Action::SlashEquivocation { .. } => "slash equivocation",
+        L1Action::SlashLease => "slash lease",
+        L1Action::WindOut => "wind out",
+        _ => "other",
+    }
+}
+
+impl Sim {
+    fn new(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>) -> Self {
+        let l1 = bootstrap_l1(&c.manifest, &c.so, &c.made.keys_dir).unwrap();
+        for u in (0..USERS).map(user) {
+            l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
+        }
+        let purse = Arc::new(load_solana_keypair(c.key("finder.key")).unwrap());
+        let finder = InMemoryLiteSvmL1::new(l1.rpc.clone(), &c.manifest, Some(purse), None).unwrap();
+        let n = c.manifest.members.len() as u32;
+        let mut s = Sim {
+            com: c.committee(),
+            c: c.clone(),
+            dir: tempfile::tempdir().unwrap(),
+            l1,
+            finder,
+            nodes: BTreeMap::new(),
+            risk,
+            queue: BTreeMap::new(),
+            count: 0,
+            now: 0,
+            rng: Rng(seed),
+            faults: CALM,
+            cuts: vec![],
+            held: BTreeSet::new(),
+            kept: vec![],
+            crashes: vec![],
+            crashed: vec![],
+            dies_settling: false,
+            corrupt: (n - corrupt..n).map(|i| (i, c.member(i))).collect(),
+            audit: Audit::default(),
+            replies: BTreeMap::new(),
+            asked: 0,
+            alerts: vec![],
+            acts: vec![],
+        };
+        let all = (0..n).map(PeerId::Committee).chain([SEQ, PeerId::Prover(0), PeerId::Prover(1), PeerId::Watchtower(0), PeerId::LightClient(0)]);
+        all.for_each(|p| s.up(p));
+        s
+    }
+
+    fn wal(&self, p: PeerId) -> PathBuf {
+        self.dir.path().join(format!("{p:?}"))
+    }
+
+    fn up(&mut self, p: PeerId) {
+        let mut cfg = RoleConfig { wal_dir: self.wal(p), ..self.c.config(p) };
+        cfg.risk = self.risk.unwrap_or(cfg.risk);
+        let node = NodeCore::open(&cfg, &self.c.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        assert_eq!(node.peer_id, p);
+        self.nodes.insert(p, Some(node));
+        // A daemon looks at L1 when it starts.
+        let l1 = self.l1.observe_vault().unwrap();
+        self.feed(p, NodeIn::L1Observed(l1));
+    }
+
+    /// Take a node down, as a lost process: with nothing but its log.
+    fn down(&mut self, p: PeerId, torn: bool) {
+        self.nodes.insert(p, None);
+        if torn {
+            // A frame whose write the crash cut short: its header, and some of the bytes it promises.
+            let (wal, _) = Wal::open(self.wal(p)).unwrap();
+            let (path, next) = (wal.path().to_path_buf(), wal.next_seq());
+            drop(wal);
+            let mut frame = [&b"SSQW"[..], &900u32.to_le_bytes(), &next.to_le_bytes()].concat();
+            frame.extend((0..8 + self.rng.below(800)).map(|i| (i * 7) as u8));
+            let cut = 1 + self.rng.below(frame.len() as u64 - 1) as usize;
+            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&frame[..cut]).unwrap();
+        }
+    }
+
+    fn at(&mut self, when: u64, e: Event) {
+        self.count += 1;
+        self.queue.insert((when, self.count), e);
+    }
+
+    fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
+        self.audit.see(&self.com, from, &msg);
+        if self.cuts.iter().any(|c| c(from, to, &msg)) || self.rng.percent(self.faults.drop) {
+            return;
+        }
+        for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
+            let when = self.now + 1 + self.rng.below(self.faults.delay);
+            self.at(when, Event::Packet { from, to, msg: msg.clone() });
+        }
+    }
+
+    fn feed(&mut self, p: PeerId, input: NodeIn) {
+        let Some(node) = self.nodes.get_mut(&p).and_then(Option::as_mut) else { return };
+        // A node that refuses a message says why, and goes on.
+        let effects = node.handle(input).unwrap_or_else(|e| {
+            if std::env::var_os("CHAOS_LOG").is_some() {
+                println!("{:>7} {p:?} refused: {e}", self.now);
+            }
+            vec![]
+        });
+        if let Some((covered, _)) = node.covered() {
+            assert!(covered, "the desk promised more than its bond is good for");
+        }
+        self.carry(p, effects);
+    }
+
+    fn moment(e: &NodeEffect) -> Option<Moment> {
+        Some(match e {
+            NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { .. }, .. } => Moment::Propose,
+            NodeEffect::Broadcast { msg: WireMsg::PreconfGossip { .. }, .. } => Moment::Promise,
+            NodeEffect::Send { msg: WireMsg::TicketReleaseReply { .. }, .. } => Moment::Release,
+            NodeEffect::Send { msg: WireMsg::HeaderSignatureReply { .. }, .. } => Moment::Header,
+            NodeEffect::Send { msg: WireMsg::CastVote { vote_wire_hex }, .. } => match decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap().ballot.phase {
+                Phase::Prevote => Moment::Prevote,
+                Phase::Precommit => Moment::Precommit,
+            },
+            _ => return None,
+        })
+    }
+
+    fn carry(&mut self, p: PeerId, effects: Vec<NodeEffect>) {
+        let hit = self.crashes.iter().position(|c| c.who == p && effects.iter().any(|e| Self::moment(e) == Some(c.at)));
+        let crash = hit.map(|i| self.crashes.remove(i));
+        for e in effects {
+            if self.dies_settling && matches!(&e, NodeEffect::SubmitL1(L1Action::SettleBatch { .. })) && p == SEQ {
+                self.down(SEQ, false);
+                return;
+            }
+            if crash.as_ref().is_some_and(|c| c.silent) {
+                // Signed and lost: an auditor does not see what nobody ever got.
+                continue;
+            }
+            match e {
+                NodeEffect::Send { to, msg } => self.send(p, to, msg),
+                NodeEffect::Broadcast { target, msg } => {
+                    let to: Vec<PeerId> = self.nodes.keys().copied().filter(|q| *q != p && match target {
+                        BroadcastTarget::AllCommittee => matches!(q, PeerId::Committee(_)),
+                        BroadcastTarget::AllProvers => matches!(q, PeerId::Prover(_)),
+                        BroadcastTarget::AllWatchtowers => matches!(q, PeerId::Watchtower(_)),
+                        BroadcastTarget::AllLightClients => matches!(q, PeerId::LightClient(_)),
+                    }).collect();
+                    to.into_iter().for_each(|q| self.send(p, q, msg.clone()));
+                }
+                NodeEffect::RpcReply { req_id, resp } => {
+                    let r = match resp {
+                        RpcResponse::Ok(v) => Ok(v),
+                        RpcResponse::Err(e) => Err(e),
+                    };
+                    assert!(self.replies.insert(req_id, r).is_none(), "a request answered twice");
+                }
+                NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) => self.alerts.push((p, kind)),
+                NodeEffect::WsBroadcast(_) => {}
+                NodeEffect::RunProverJob(job) => {
+                    let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
+                    let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
+                    if self.held.contains(&p) {
+                        self.kept.push((p, output));
+                    } else {
+                        let when = self.now + 100 + self.rng.below(200);
+                        self.at(when, Event::Proved { by: p, output });
+                    }
+                }
+                NodeEffect::SubmitL1(a) => {
+                    let by = if p == SEQ || matches!(p, PeerId::Prover(_)) { &self.l1 } else { &self.finder };
+                    let r = by.execute_action(&a);
+                    if std::env::var_os("CHAOS_LOG").is_some() {
+                        println!("{:>7} {p:?} {}: {r:?}", self.now, name(&a));
+                    }
+                    self.acts.push((p, name(&a), r));
+                    let seen = self.l1.observe_vault().unwrap();
+                    self.feed(p, NodeIn::L1Observed(seen));
+                }
+            }
+        }
+        if let Some(c) = crash {
+            self.down(p, c.torn);
+            self.crashed.push((p, c.at, self.now));
+            self.at(self.now + c.down, Event::Up(p));
+        }
+    }
+
+    /// A corrupt member that gets a proposal votes for it as its node does, and for a batch of its own, and gives away the seeds of every
+    /// ticket of the round.
+    fn cheat(&mut self, i: u32, msg: &WireMsg) {
+        let WireMsg::ProposeBlind { lane_hex, batch_wire_hex, .. } = msg else { return };
+        let b = decode_blind_batch(&hex::decode(batch_wire_hex).unwrap()).unwrap();
+        let round = hex::decode(lane_hex).unwrap()[48];
+        let lane = Lane { round, ..b.lane };
+        let m = &self.corrupt[&i];
+        let other = Ballot { lane, phase: Phase::Prevote, batch: [0xBB; 50] };
+        let votes = m.sign(&[other, Ballot { phase: Phase::Precommit, ..other }]);
+        let all: Vec<u32> = (0..1 << self.com.bits).collect();
+        let leak = m.leak(&b.lane, &all).unwrap();
+        for v in votes {
+            self.send(PeerId::Committee(i), SEQ, WireMsg::CastVote { vote_wire_hex: hex::encode(encode_vote(&v)) });
+        }
+        let release_wire_hex = Some(hex::encode(solana_squared_node::wire::encode_ticket_release(&leak).unwrap()));
+        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex });
+    }
+
+    /// Let `ms` pass.
+    fn run(&mut self, ms: u64) {
+        let end = self.now + ms;
+        while self.now < end {
+            let tick = (self.now / TICK + 1) * TICK;
+            while let Some(e) = self.queue.first_entry().filter(|e| e.key().0 <= tick) {
+                let ((when, _), e) = e.remove_entry();
+                self.now = self.now.max(when);
+                match e {
+                    Event::Packet { from, to, msg } => {
+                        if let PeerId::Committee(i) = to {
+                            if self.corrupt.contains_key(&i) {
+                                self.cheat(i, &msg);
+                            }
+                        }
+                        self.feed(to, NodeIn::Net { from, msg });
+                    }
+                    Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
+                    Event::Up(p) => self.up(p),
+                }
+            }
+            self.now = tick;
+            if self.now % SLOT == 0 {
+                self.l1.warp_slots(1).unwrap();
+            }
+            let l1 = self.l1.observe_vault().unwrap();
+            for p in self.nodes.keys().copied().collect::<Vec<_>>() {
+                if self.now % SLOT == 0 {
+                    self.feed(p, NodeIn::L1Observed(l1.clone()));
+                }
+                self.feed(p, NodeIn::Tick { now_ms: self.now, l1_slot: l1.slot });
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, most: u64, done: impl Fn(&Self) -> bool) {
+        let end = self.now + most;
+        while !done(self) {
+            assert!(self.now < end, "{what}: not in {most} ms; L1 is at {}, the sequencer says {:?}", self.vault().seq, self.sequencer().map(|s| s.status()));
+            self.run(TICK);
+        }
+    }
+
+    fn vault(&self) -> L1VaultSnapshot {
+        self.l1.observe_vault().unwrap()
+    }
+
+    fn sequencer(&self) -> Option<&NodeCore> {
+        self.nodes[&SEQ].as_ref()
+    }
+
+    fn status(&self, key: &str) -> Option<u64> {
+        self.sequencer()?.status()[key].as_u64()
+    }
+
+    /// The number of the batch that is open: nothing is with the committee, and the state before it is known.
+    fn open(&self) -> Option<u64> {
+        let s = self.sequencer()?;
+        let head = s.head()?.seq;
+        (self.status("next_seq") == Some(head) && s.status()["tickets"].is_array() || head == 0).then_some(head)
+    }
+
+    fn ask(&mut self, to: PeerId, req: RpcRequest) -> u64 {
+        self.asked += 1;
+        let id = self.asked;
+        self.feed(to, NodeIn::ClientRpc { req_id: id, req });
+        id
+    }
+
+    fn submit(&mut self, action: MempoolAction) -> u64 {
+        self.ask(SEQ, RpcRequest::SubmitAction { action })
+    }
+
+    fn receipt(&self, id: u64) -> Option<PreconfReceipt> {
+        self.replies.get(&id).map(|r| serde_json::from_value(r.clone().unwrap()).unwrap())
+    }
+
+    fn account(&self, u: &SigningKey) -> VkAccount {
+        self.sequencer().unwrap().head().unwrap().ledger.get(&key_of(&address(u))).unwrap().as_vk().unwrap().clone()
+    }
+
+    fn slot(&self) -> u64 {
+        self.sequencer().unwrap().head().unwrap().ledger.slot + 1
+    }
+
+    fn inst(&self) -> Root {
+        self.sequencer().unwrap().env().inst
+    }
+
+    // --- Users ---
+
+    /// `u` sends `lamports` to `to` on L1, signed for the open batch and its account `later` updates from now.
+    fn pay(&self, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
+        let (key, salt) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9]);
+        let exits = vec![(key_of(&to), lamports)];
+        let claim = Claim::Leg {
+            tx: tx_of(&salt, &exits, std::iter::once(key)),
+            key,
+            commitment: PLAIN,
+            moves: Moves::lamports(-(lamports as i64)),
+            before: PLAIN,
+            vk: vk_of(&VkDesc::Signer(address(u))),
+            nonce: self.account(u).nonce + later,
+            slot: self.slot(),
+        };
+        MempoolAction::TransferOrExit {
+            salt,
+            from: key,
+            from_new_commitment: PLAIN,
+            to: None,
+            to_new_commitment: None,
+            exit_recipient_hex: Some(hex::encode(to)),
+            lamports,
+            asset: 0,
+            token_amount: 0,
+            fee: 0,
+            auth_hex: hex::encode(u.sign(&wide(&claim.digest(&self.inst()).unwrap())).to_bytes()),
+            signer_pubkey_hex: Some(hex::encode(address(u))),
+        }
+    }
+
+    fn trade(&self, u: &SigningKey, sell: bool, amount: u64) -> MempoolAction {
+        let p = self.sequencer().unwrap().env().pool.clone().unwrap();
+        let (key, until) = (key_of(&address(u)), self.slot() + 50);
+        let order = Order { pool: wide(&p.pool), asset: p.amm.asset, ask: Ask { sell, amount, least: 1 }, fee: 1_000, until };
+        let signature = u.sign(&order.signed_digest(&self.inst(), &key, self.account(u).nonce)).to_bytes();
+        MempoolAction::FissionOrder {
+            owner_key: key,
+            signer_pubkey_hex: hex::encode(address(u)),
+            sell,
+            amount,
+            least: 1,
+            fee: 1_000,
+            until,
+            signature_hex: hex::encode(signature),
+        }
+    }
+
+    fn reserve(&mut self, u: &SigningKey) -> u64 {
+        let seq = self.status("reservation_seq").unwrap();
+        let m = Reservation::message(&self.c.manifest.vault_address().unwrap(), seq, &address(u));
+        let a = MempoolAction::ReserveBlindTicket { payer_hex: hex::encode(address(u)), signature_hex: hex::encode(u.sign(&m).to_bytes()) };
+        self.submit(a)
+    }
+
+    /// `plain`, sealed to the ticket with the keys the sequencer gathered, and paid for.
+    fn seal(&self, u: &SigningKey, lane: Lane, ticket: u32, keys: &Value, plain: &[u8]) -> SealedOrder {
+        let keys: Vec<PublishedTicketKey> =
+            keys["keys"].as_array().unwrap().iter().map(|k| decode_ticket_key(&hex::decode(k.as_str().unwrap()).unwrap()).unwrap()).collect();
+        let me = address(u);
+        let ciphertext = seal(&self.com.access(&lane, ticket, &keys).unwrap(), &lane, &me, plain).unwrap();
+        let (bits, tip) = (transfer_bits(1, 1), 10);
+        let prices = &self.sequencer().unwrap().status()["prices"];
+        let p = |k: &str| prices[k].as_u64().unwrap();
+        let lamports = blind_fee(&Prices { byte: p("byte"), bit: p("bit"), margin: p("margin") }, ciphertext.len(), bits, tip).unwrap();
+        let fee = blind_fee_message(&self.inst(), &me, &PLAIN, self.account(u).nonce, self.slot(), &ciphertext, lamports);
+        let mut o = SealedOrder { ticket, payer: me, ciphertext, bits, tip, fee_signature: u.sign(&fee).to_bytes(), fee, signature: [0; 64] };
+        o.signature = u.sign(&o.digest(&lane)).to_bytes();
+        o
+    }
+
+    fn order_action(lane: &Lane, o: &SealedOrder) -> MempoolAction {
+        let mut w = solana_squared_node::wire::BinWriter::new();
+        solana_squared_node::wire::write_sealed_order(&mut w, o);
+        MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane.bytes()), order_wire_hex: hex::encode(w.finish()) }
+    }
+
+    /// The members' keys of a ticket, asked for until there is an answer: a sequencer that goes down forgets who asked.
+    fn keys(&mut self, seq: u64, ticket: u32) -> Value {
+        loop {
+            self.until("a sequencer", 60_000, |s| s.sequencer().is_some());
+            let id = self.ask(SEQ, RpcRequest::GetTicketKeys { seq, round: 0, ticket });
+            for _ in 0..60 {
+                if let Some(r) = self.replies.get(&id) {
+                    return r.clone().unwrap();
+                }
+                self.run(TICK);
+            }
+        }
+    }
+
+    /// The light client's last batch passes the wallet's own verifier.
+    fn wallet_check(&mut self) -> u64 {
+        let id = self.ask(PeerId::LightClient(0), RpcRequest::GetDeskState);
+        let v = self.replies[&id].clone().unwrap();
+        let package = hex::decode(v["light"].as_str().unwrap()).unwrap();
+        let checked = light::verify(&self.c.manifest.handoff().unwrap().to_bytes(), &package).unwrap();
+        assert_eq!(hex::encode(checked.post_state.0), v["commitment"].as_str().unwrap());
+        assert_eq!(v["batches"].as_str().unwrap(), (checked.seq.0 + 1).to_string());
+        checked.seq.0
+    }
+}
+
+/// A price of `$DREGG` at which the operator's bond is worth `lamports`.
+fn worth(c: &Cluster, lamports: u64) -> RiskToml {
+    let price = u64::try_from(u128::from(lamports) * 1_000_000_000 / u128::from(c.manifest.min_bond)).unwrap();
+    RiskToml { audit_bps: 10_000, price, haircut_bps: 0 }
+}
+
+fn recipient(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+// --- A partition around a lock ---
+
+/// A quorum locks batch A in round 0 and hands out its seeds, but no precommit reaches the sequencer. Its rounds go by, and each has
+/// batch A again; nothing else is locked or opened. The order that was left out stays shut, and who cheated is known.
+#[test]
+fn lock_across_partition_carries_batch_a_general_t_n() {
+    for (n, f) in [(4, 1), (7, 2)] {
+        partition(n, f);
+    }
+}
+
+fn partition(n: u32, f: u32) {
+    let c = cluster((n, f), |_| ());
+    let mut s = Sim::new(&c, 1, f, None);
+    let (q, t) = (s.com.roster.quorum as usize, s.com.threshold);
+    assert_eq!((q, t), if n == 4 { (3, 2) } else { (5, 3) });
+    let (alice, bob) = (user(0), user(1));
+    let tickets = [s.reserve(&alice), s.reserve(&bob)].map(|id| s.replies[&id].clone().unwrap());
+    assert_eq!(tickets.each_ref().map(|t| (t["seq"].as_u64(), t["ticket"].as_u64())), [(Some(1), Some(0)), (Some(1), Some(1))]);
+    s.until("batch 0", 30_000, |s| s.open() == Some(1));
+
+    // Two orders are sealed to round 0 of batch 1, and one of them comes too late.
+    let lane = s.com.lane(1, 0);
+    let keys = [s.keys(1, 0), s.keys(1, 1)];
+    let inner = |s: &Sim, u: &SigningKey, to: u8| blind_payload(&s.pay(u, recipient(to), 3 * SOL, 1));
+    let first = s.seal(&alice, lane, 0, &keys[0], &inner(&s, &alice, 0xA1));
+    let second = s.seal(&bob, lane, 1, &keys[1], &inner(&s, &bob, 0xB1));
+    // No precommit gets to the sequencer from here on, though all it sends gets out.
+    s.cuts.push(Box::new(|from, to, m| {
+        let WireMsg::CastVote { vote_wire_hex } = m else { return false };
+        matches!(from, PeerId::Committee(_)) && to == SEQ && decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap().ballot.phase == Phase::Precommit
+    }));
+    let paid = s.submit(Sim::order_action(&lane, &first));
+    s.until("a proposal", 10_000, |s| s.audit.proposals.contains_key(&(1, 0)));
+    let late = s.submit(Sim::order_action(&lane, &second));
+    let a = s.audit.proposals[&(1, 0)].clone();
+    let root = a.root();
+    assert_eq!(a.tickets(), [0]);
+    let precommits = |s: &Sim| -> Vec<Vote> {
+        s.audit.votes.iter().filter(|v| v.ballot.phase == Phase::Precommit && v.ballot.batch == root && v.ballot.lane.round == 0).cloned().collect()
+    };
+    s.until("a quorum's precommits", 10_000, |s| precommits(s).iter().map(|v| v.signed.member).collect::<BTreeSet<_>>().len() >= q);
+
+    // Somebody else has the votes. The lock is as good in its hands: a quorum gives it the seeds of batch A.
+    let lock = Certificate::gather(&s.com, Ballot { lane, phase: Phase::Precommit, batch: root }, &precommits(&s)).unwrap();
+    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()) };
+    let honest = n - f;
+    for i in 0..q as u32 {
+        s.feed(PeerId::Committee(i), NodeIn::Net { from: PeerId::Prover(1), msg: ask.clone() });
+    }
+    let given: BTreeMap<u32, TicketRelease> = s.audit.releases.iter().filter(|r| r.0 < honest && r.1 == 1).map(|r| (r.0, r.2.clone())).collect();
+    assert_eq!(given.len(), q);
+    assert!(given.values().all(|r| r.covers(0) && !r.covers(1)));
+
+    // The rounds go by. A batch B with the certificate of nothing gets no vote of an honest member in any.
+    s.until("round 2", 20_000, |s| s.audit.proposals.contains_key(&(1, 2)));
+    let (b, open) = BlindBatch::new(s.com.lane(1, 2), a.prev, vec![], vec![], [9; 50]).unwrap();
+    let rival = WireMsg::ProposeBlind {
+        lane_hex: hex::encode(b.lane.bytes()),
+        batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+        availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
+        valid_polka_hex: None,
+    };
+    for i in 0..honest {
+        s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: rival.clone() });
+    }
+    assert!(s.audit.votes.iter().all(|v| v.ballot.batch != b.root()));
+    assert!(s.audit.locks.iter().all(|l| l.0.lane.seq != 1), "the sequencer has no lock");
+    assert_eq!(s.vault().seq, 1);
+
+    s.cuts.clear();
+    s.until("batch 1 on L1", 60_000, |s| s.vault().seq >= 2);
+    let rounds: Vec<u8> = s.audit.proposals.iter().filter(|(k, p)| k.0 == 1 && p.root() == root).map(|(k, _)| k.1).collect();
+    assert!(rounds.len() >= 3 && s.audit.proposals.iter().all(|(k, p)| k.0 != 1 || p.root() == root), "{rounds:?}");
+    let at_one: Vec<_> = s.audit.locks.iter().filter(|l| l.0.lane.seq == 1).collect();
+    assert!(at_one.len() == 1 && at_one[0].0.root() == root);
+
+    // Alice's order ran: its exit is in the ledger's vault, and her account moved twice, for the fee and for the transfer. Bob's did not.
+    assert!(s.receipt(paid).unwrap().seq == 1);
+    assert!(s.replies[&late].is_err());
+    let (now_a, now_b) = (s.account(&alice), s.account(&bob));
+    assert_eq!((now_a.nonce, now_b.nonce), (2, 0));
+    assert!(net(&now_a.port, 0) < i128::from(97 * SOL) && net(&now_b.port, 0) == i128::from(100 * SOL));
+
+    // Nobody can open Bob's: the corrupt members' seeds are too few, and what the honest gave does not reach it.
+    let (alone, _) = BlindBatch::new(lane, a.prev, vec![second], vec![], [0; 50]).unwrap();
+    let leaks: Vec<TicketRelease> = s.corrupt.values().map(|m| m.leak(&lane, &[1]).unwrap()).collect();
+    let mut all: Vec<TicketRelease> = s.audit.releases.iter().filter(|r| r.1 == 1).map(|r| r.2.clone()).collect();
+    all.extend(leaks.iter().cloned());
+    let bobs: Vec<PublishedTicketKey> =
+        keys[1]["keys"].as_array().unwrap().iter().map(|k| decode_ticket_key(&hex::decode(k.as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert!(s.com.open(&alone, &|_| Ok(bobs.clone()), &all).is_err());
+    assert!(s.audit.releases.iter().filter(|r| r.0 < honest).all(|r| !(r.1 == 1 && r.2.covers(1))));
+
+    // Every cheater is convicted twice over, and nobody else.
+    let cheats: BTreeSet<u32> = (honest..n).collect();
+    assert_eq!(s.audit.double_voters(&s.com), cheats);
+    assert_eq!(s.audit.leakers(&s.com, 4), cheats);
+    for l in &leaks {
+        assert!(s.com.convicts_opening(&at_one[0].1, &a, &l.opening(1).unwrap()));
+    }
+    s.audit.honest_are_clean(&s.com, f, c.manifest.ticket_bits);
+    assert!(s.alerts.iter().any(|a| a.0 == SEQ && a.1 == "committee_double_vote"));
+    s.until("the light client", 20_000, |s| s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().is_some_and(|v| v.header.seq >= 1));
+    assert!(s.wallet_check() >= 1);
+    println!("n = {n}, f = {f}: batch A in rounds {rounds:?}, {} votes, {} releases, {} ms", s.audit.votes.len(), s.audit.releases.len(), s.now);
+}
+
+// --- Crashes ---
+
+/// Every seed takes the sequencer and members down in the middle of what they sign, on a network that loses, doubles and reorders. They come
+/// back from their logs, some with a torn write at the end, and never contradict what they sent. Every batch settles.
+#[test]
+fn crash_and_wal_restart_mid_round_55_seeds_zero_honest_equivocations() {
+    let c = cluster((4, 1), |_| ());
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let only = std::env::var("CHAOS_SEED").ok().map(|s| s.parse::<u64>().unwrap());
+    let totals = std::sync::Mutex::new((0usize, 0usize, 0usize, BTreeMap::<String, usize>::new(), 0usize));
+    std::thread::scope(|sc| {
+        for _ in 0..if only.is_some() { 1 } else { 8 } {
+            sc.spawn(|| {
+                loop {
+                    let seed = only.unwrap_or_else(|| next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                    if seed >= 55 {
+                        return;
+                    }
+                    let (crashes, torn, batches, blind) = crashes(&c, seed);
+                    let mut t = totals.lock().unwrap();
+                    (t.0, t.1, t.2, t.4) = (t.0 + crashes.len(), t.1 + torn, t.2 + batches, t.4 + blind);
+                    for (p, at) in crashes {
+                        let who = if p == SEQ { "sequencer" } else { "member" };
+                        *t.3.entry(format!("{who} at {at:?}")).or_default() += 1;
+                    }
+                    if only.is_some() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let (crashes, torn, batches, kinds, blind) = totals.into_inner().unwrap();
+    println!("{crashes} crashes, {torn} with a torn frame, {batches} batches settled, {blind} blind orders opened: {kinds:?}");
+    if only.is_none() {
+        assert!(torn >= 15 && crashes >= 110 && blind >= 55, "the script does too little");
+        for at in ["sequencer at Propose", "sequencer at Promise", "member at Prevote", "member at Precommit", "member at Release", "member at Header"] {
+            assert!(kinds.contains_key(at), "nobody crashed: {at}");
+        }
+    }
+}
+
+fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize, usize) {
+    let mut s = Sim::new(c, seed, 1, Some(worth(c, 1_000 * SOL)));
+    s.faults = Faults { delay: 150, drop: 8, double: 15 };
+    // The corrupt member's node is up: with it down too, an honest one that crashes would leave no quorum until it is back.
+    let mut torn = 0;
+    let moments = [Moment::Prevote, Moment::Precommit, Moment::Release, Moment::Header];
+    for i in 0..4 {
+        let sequencer = i < 2;
+        let at = if sequencer { [Moment::Propose, Moment::Promise][i] } else { moments[(seed as usize + i) % 4] };
+        let who = if sequencer { SEQ } else { PeerId::Committee(s.rng.below(3) as u32) };
+        let (silent, tears, down) = (s.rng.percent(50), s.rng.percent(50), 100 + s.rng.below(900));
+        torn += usize::from(tears);
+        s.crashes.push(Crash { who, at, silent, torn: tears, down });
+    }
+    let mut paid = Vec::new();
+    for round in 0..3usize {
+        // A batch with a payment in it, and with a blind order from its second on.
+        s.until("a sequencer with a draft", 120_000, |s| s.open().is_some());
+        let (u, v) = (user(3 * round), user(3 * round + 1));
+        let ticket = s.reserve(&v);
+        let to = recipient(0x20 + round as u8);
+        let (before, want) = (s.account(&u).nonce, SOL + seed);
+        // A client whose sequencer went down asks again; one whose payment is in the ledger does not.
+        let mut id = None;
+        let end = s.now + 240_000;
+        while s.sequencer().is_none() || s.account(&u).nonce == before {
+            assert!(s.now < end, "seed {seed}: a payment never ran: {:?}", s.sequencer().map(|s| s.status()));
+            if s.open().is_some() && id.is_none_or(|i| s.replies.get(&i).is_some_and(|r| r.is_err()) || s.now % 2_000 == 0) {
+                let a = s.pay(&u, to, want, 0);
+                id = Some(s.submit(a));
+            }
+            s.run(TICK);
+        }
+        paid.push((u, before));
+        // The ticket, if the reservation got into the batch that is before the open one.
+        if let (Some(Ok(r)), Some(open)) = (s.replies.get(&ticket).cloned(), s.open()) {
+            let mine = hex::encode(address(&v));
+            let holds = s.sequencer().unwrap().status()["tickets"].as_array().is_some_and(|l| l.first().is_some_and(|x| x.as_str() == Some(&mine)));
+            if r["seq"].as_u64() == Some(open) && holds {
+                let keys = s.keys(open, 0);
+                if s.open() == Some(open) {
+                    let lane = s.com.lane(open, 0);
+                    let o = s.seal(&v, lane, 0, &keys, &blind_payload(&s.pay(&v, recipient(0x30), SOL, 1)));
+                    s.submit(Sim::order_action(&lane, &o));
+                }
+            }
+        }
+    }
+    s.until("all batches on L1", 240_000, |s| s.crashes.is_empty() && s.open().is_some_and(|o| s.vault().seq == o && o >= 3) || (s.now > 200_000 && s.vault().seq >= 3));
+    for (u, before) in &paid {
+        assert_eq!(s.account(u).nonce, before + 1, "seed {seed}: a payment ran twice, or not at all");
+    }
+    s.audit.honest_are_clean(&s.com, 1, c.manifest.ticket_bits);
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("slash")), "seed {seed}: {:?}", s.acts);
+    let v = s.vault();
+    assert!(v.seated && v.bonded == c.manifest.min_bond);
+    assert_eq!(s.sequencer().unwrap().head().unwrap().ledger.commitment()[..], v.state[..], "seed {seed}");
+    // Bob's evidence: had anybody honest contradicted itself, these would convict. The corrupt member they do.
+    assert_eq!(s.audit.double_voters(&s.com), BTreeSet::from([3]));
+    let done = s.crashed.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>();
+    let torn = torn.saturating_sub(s.crashes.iter().filter(|x| x.torn).count());
+    println!("seed {seed}: {} batches in {} ms, crashes {done:?}", v.seq, s.now);
+    let blind = s.audit.locks.iter().map(|l| l.0.orders.len()).sum();
+    (done, torn, v.seq as usize, blind)
+}
+
+// --- The bond, the lease and a backup prover ---
+
+/// With no proofs, nothing settles and the promises use the bond up: batches go on without promises, and are promised again when L1 has settled
+/// the ones before. Then the sequencer and its prover are gone with a certified batch, the lease ends, the watchtower takes the bond, and
+/// another prover settles the batch with what the committee kept.
+#[test]
+fn prover_backlog_var_backpressure_and_lease_expiry_backup_prover_takeover() {
+    let c = cluster((4, 1), |_| ());
+    // The bond is worth this much; a payment is of one SOL.
+    let mut s = Sim::new(&c, 3, 0, Some(worth(&c, 12 * SOL)));
+    s.held.insert(PeerId::Prover(0));
+    // The other prover hears nothing of the sequencer, whose batches it does not see.
+    s.cuts.push(Box::new(|a, b, _| [a, b].contains(&PeerId::Prover(1)) && [a, b].contains(&SEQ)));
+
+    let (mut asked, mut n) = (Vec::new(), 0usize);
+    let ticket = {
+        s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
+        s.reserve(&user(20))
+    };
+    for round in 0..5u64 {
+        s.until("the next draft", 30_000, |s| s.open() == Some(round));
+        if round == 1 {
+            // A blind order among them.
+            assert_eq!(s.replies[&ticket].clone().unwrap()["ticket"].as_u64(), Some(0));
+            let (lane, keys, u) = (s.com.lane(1, 0), s.keys(1, 0), user(20));
+            let o = s.seal(&u, lane, 0, &keys, &blind_payload(&s.pay(&u, recipient(0x71), SOL, 1)));
+            asked.push(s.submit(Sim::order_action(&lane, &o)));
+        }
+        for k in 0..4 {
+            let u = user(n % 20);
+            let a = if k == 3 { s.trade(&u, round % 2 == 0, SOL) } else { s.pay(&u, recipient(0x50 + k), 2 * SOL, 0) };
+            asked.push(s.submit(a));
+            n += 1;
+        }
+    }
+    s.until("the last receipts", 30_000, |s| asked.iter().all(|i| s.replies.contains_key(i)));
+    let got: Vec<PreconfReceipt> = asked.iter().map(|i| s.receipt(*i).unwrap()).collect();
+    let promised: Vec<bool> = got.iter().map(|r| r.promised).collect();
+    assert!(promised[0] && promised.iter().any(|p| !p), "{promised:?}");
+    assert!(got.iter().all(|r| r.promised == r.operator_signature_hex.is_some()));
+    // Batches kept coming, and L1 has none of them.
+    assert!(s.open().is_some_and(|o| o >= 5) && s.vault().seq == 0);
+    let last_round = &got[got.len() - 4..];
+    assert!(last_round.iter().any(|r| !r.promised) && last_round.iter().all(|r| r.seq == 4));
+    let (_, open) = s.sequencer().unwrap().covered().unwrap();
+    assert_eq!(open, got.iter().filter(|r| r.promised).map(|r| u128::from(r.value_at_risk)).sum::<u128>());
+
+    // The proofs come, L1 settles, and there is room for promises again.
+    s.held.clear();
+    for (by, output) in std::mem::take(&mut s.kept) {
+        s.feed(by, NodeIn::ProverCompleted(output));
+    }
+    s.until("the backlog on L1", 120_000, |s| s.vault().seq >= 5);
+    s.until("the bond free", 10_000, |s| s.sequencer().unwrap().covered().unwrap().1 == 0);
+    s.until("a draft", 10_000, |s| s.open().is_some());
+    let u = user(21);
+    let a = s.pay(&u, recipient(0x60), 2 * SOL, 0);
+    let again = s.submit(a);
+    // The sequencer is lost when it would settle this batch. Everybody has it but L1.
+    s.dies_settling = true;
+    s.until("the sequencer gone", 60_000, |s| s.sequencer().is_none());
+    assert!(s.receipt(again).unwrap().promised);
+    s.nodes.insert(PeerId::Prover(0), None);
+    let v = s.vault();
+    let (dregg, seq) = ((v.dregg_supply, v.bonded, v.finder_dregg), v.seq);
+    assert_eq!(s.receipt(again).unwrap().seq, seq);
+    let certified = s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().map(|v| v.header);
+
+    // In time, nobody may touch the bond or the batch.
+    s.run(2_000);
+    assert!(s.acts.iter().all(|a| a.1 != "slash lease" && a.1 != "rescue"));
+    s.l1.warp_slots(c.manifest.lease_slots + 2).unwrap();
+    s.until("the batch on L1", 60_000, |s| s.vault().seq > seq);
+    s.until("the slash", 30_000, |s| s.vault().bonded == 0);
+    let v = s.vault();
+    let (burnt, bounty) = (dregg.1 / 10 * 9, dregg.1 / 10);
+    assert_eq!((v.dregg_supply, v.bonded, v.finder_dregg), (dregg.0 - burnt, 0, dregg.2 + bounty));
+    let of = |what: &str| s.acts.iter().filter(|a| a.1 == what).map(|a| (a.0, a.2.is_ok())).collect::<Vec<_>>();
+    assert_eq!(of("slash lease"), [(PeerId::Watchtower(0), true)], "once a lease");
+    assert!(of("rescue").contains(&(PeerId::Prover(1), true)), "{:?}", s.acts);
+    let h: Header = s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().map(|v| v.header).or(certified).unwrap();
+    assert_eq!((h.seq, &h.post_state[..]), (seq, &v.state[..]), "L1 has the batch the committee certified");
+    assert_eq!(s.wallet_check(), seq);
+    s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
+    println!("{} of {} requests promised; {} batches; slashed and settled in {} ms", promised.iter().filter(|p| **p).count(), promised.len(), v.seq, s.now);
+}
+
+// --- What a member that was away does not know ---
+
+/// A treasury's circuit is admitted while a member is down. When it is back, another is down, and the quorum for the treasury's payment is
+/// exactly the ones left: the member gets the state and the circuit's certificate from the others, checks them, and signs.
+#[test]
+fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    let artifacts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts");
+    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| artifacts.join("../../../../target/solana-squared-certs"), PathBuf::from);
+    let v1 = Candidates::load(&artifacts, Some(&kept)).unwrap().v1;
+    let floor = interface(&artifacts).unwrap().floor_digest(&v1.floor);
+    let t = Treasury { address: [0x7e; 32], floor, owner: user(22), circuit: v1.circuit.clone(), released: 0 };
+    let (key, away, other) = (key_of(&t.address), PeerId::Committee(2), PeerId::Committee(0));
+
+    s.until("batch 0", 30_000, |s| s.vault().seq == 1 && s.open() == Some(1));
+    s.down(away, false);
+    let made = s.submit(MempoolAction::TreasuryCreate {
+        address_hex: hex::encode(t.address),
+        owner_pubkey_hex: hex::encode(address(&t.owner)),
+        floor_hex: hex::encode(floor),
+        circuit_code_hex: hex::encode(v1.circuit.code()),
+        statement_words: v1.statement.clone(),
+        zolean_cert_hex: hex::encode(&v1.cert),
+    });
+    s.until("the treasury on L1", 60_000, |s| s.vault().seq >= 2);
+    assert_eq!(s.receipt(made).unwrap().seq, 1);
+    s.l1.deposit(1_000_000, &solana_key(&t.address), None).unwrap();
+    s.until("its lamports", 60_000, |s| s.vault().seq >= 3 && s.open() == Some(3));
+    assert!(s.audit.headers.keys().all(|(m, seq)| *m != 2 || *seq == 0));
+
+    s.up(away);
+    s.down(other, true);
+    let (total, slot) = (3_000, s.slot());
+    let exits = vec![(key_of(&recipient(0x7a)), total)];
+    let commit = |n: u64| panzk_zkvm::solana_squared::step::short(&vault::commitment(n));
+    let claim = Claim::Leg {
+        tx: tx_of(&[0; 4], &exits, std::iter::once(key)),
+        key,
+        commitment: commit(total),
+        moves: Moves::lamports(-(total as i64)),
+        before: commit(0),
+        vk: vk_of(&t.desc()),
+        nonce: 0,
+        slot,
+    };
+    let usage = wide(&claim.digest(&s.inst()).unwrap());
+    let proof = VaultProof::prove(&floor, &t.circuit, &t.owner, 0, total, &t.witness(&[total]).unwrap(), &usage, [8; 32]).unwrap();
+    let mut w = solana_squared_node::wire::BinWriter::new();
+    solana_squared_node::wire::write_claim_proof(&mut w, &proof, &[]).unwrap();
+    let pay = s.submit(MempoolAction::TreasuryPay {
+        address_hex: hex::encode(t.address),
+        payouts: vec![(hex::encode(recipient(0x7a)), total)],
+        vault_proof_wire_hex: hex::encode(w.finish()),
+        wires: vec![],
+    });
+    s.until("the payment on L1", 90_000, |s| s.vault().seq >= 4);
+    assert_eq!(s.receipt(pay).unwrap().seq, 3);
+    let signed: BTreeSet<u32> = s.audit.headers.keys().filter(|h| h.1 == 3).map(|h| h.0).collect();
+    assert_eq!(signed, BTreeSet::from([1, 2, 3]));
+    let left = s.sequencer().unwrap().head().unwrap().ledger.get(&key).unwrap().as_vk().unwrap().clone();
+    assert_eq!((left.nonce, net(&left.port, 0)), (1, i128::from(1_000_000 - total)));
+    s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
+}

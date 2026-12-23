@@ -1,0 +1,1027 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! HTTP/JSON-RPC and WebSocket transport that drives a [`NodeCore`].
+//!
+//! The state machine runs on a thread of its own and takes events from one bounded queue, so no lock is held while a batch is
+//! checked. What it emits is carried out elsewhere and never blocks it: messages by one ordered queue a peer, L1 transactions and
+//! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread.
+//!
+//! **Peers.** A message is a `POST /peer` of `{"from": PeerId, "msg": WireMsg}`. What the receiver's state machine answers its sender
+//! at once goes back in the response, and the sender takes it as a message of that peer. So a peer that nobody can connect to, such
+//! as a prover behind a NAT, gets its jobs in the answers to its polls. `from` is what the sender says: votes, headers, releases and
+//! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint.
+//!
+//! **Wallets.** `/network`, `/state`, `/quote`, `/faucet`, `/swap` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
+//! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
+//! changes the ledger on to the sequencer and answers the rest itself.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use panzk_zkvm::solana_squared::step::Root;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+
+use crate::config::{NetworkManifest, RoleConfig, RoleKind};
+use crate::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
+use crate::wire::{MempoolAction, PeerId, ProverJob, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
+
+/// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
+pub const MAX_BODY: usize = 16 << 20;
+/// The largest message of a peer: a batch for its members has the actions as they were sent and the proofs made of them, in hex.
+pub const MAX_PEER_BODY: usize = 64 << 20;
+/// The largest answer taken from a peer.
+const MAX_REPLY: usize = 64 << 20;
+/// Events that wait for the state machine before senders wait.
+const CORE_QUEUE: usize = 1_024;
+/// Messages that wait for one peer. More are dropped, as a network would: the protocol's timers send again.
+const PEER_QUEUE: usize = 1_024;
+const MAX_CONNECTIONS: usize = 1_024;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a request may wait for the batch it is in.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tries of one message to a peer that does not answer the connection.
+const TRIES: u32 = 4;
+/// How long a gateway waits to see a batch that the sequencer says is settled.
+const CATCH_UP: Duration = Duration::from_secs(20);
+
+// --- The state machine's thread ---
+
+enum CoreCmd {
+    Event(NodeIn),
+    Peer { from: PeerId, msg: WireMsg, reply: oneshot::Sender<Result<Vec<WireMsg>, String>> },
+    Rpc { req: RpcRequest, reply: oneshot::Sender<RpcResponse> },
+    Stop,
+}
+
+/// What [`NodeEffect`]s are carried out with. No call here blocks.
+struct Effects {
+    role: RoleKind,
+    me: PeerId,
+    committee: Vec<u32>,
+    watchtowers: u32,
+    outboxes: HashMap<PeerId, mpsc::Sender<WireMsg>>,
+    ws: broadcast::Sender<WsEvent>,
+    l1: std_mpsc::Sender<L1Action>,
+    prover: std_mpsc::Sender<ProverJob>,
+    pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
+}
+
+impl Effects {
+    fn send(&self, to: PeerId, msg: WireMsg) {
+        match self.outboxes.get(&to) {
+            Some(q) => {
+                if q.try_send(msg).is_err() {
+                    eprintln!("[{}] {to:?} is behind: a message to it is dropped", self.role.as_str());
+                }
+            }
+            None => eprintln!("[{}] no address for {to:?}: a message to it is dropped", self.role.as_str()),
+        }
+    }
+
+    /// Carry out `effects`. What is for `asker` is returned.
+    fn run(&mut self, effects: Vec<NodeEffect>, asker: Option<PeerId>) -> Vec<WireMsg> {
+        let mut answers = Vec::new();
+        for e in effects {
+            match e {
+                NodeEffect::Send { to, msg } if Some(to) == asker => answers.push(msg),
+                NodeEffect::Send { to, msg } => self.send(to, msg),
+                NodeEffect::Broadcast { target, msg } => {
+                    let to: Vec<PeerId> = match target {
+                        BroadcastTarget::AllCommittee => self.committee.iter().map(|i| PeerId::Committee(*i)).collect(),
+                        BroadcastTarget::AllWatchtowers => (0..self.watchtowers).map(PeerId::Watchtower).collect(),
+                        BroadcastTarget::AllLightClients => vec![PeerId::LightClient(0)],
+                        // Provers poll.
+                        BroadcastTarget::AllProvers => Vec::new(),
+                    };
+                    to.into_iter().filter(|p| *p != self.me).for_each(|p| self.send(p, msg.clone()));
+                }
+                NodeEffect::RpcReply { req_id, resp } => {
+                    if let Some(reply) = self.pending.remove(&req_id) {
+                        // Whoever asked may have gone.
+                        let _ = reply.send(resp);
+                    }
+                }
+                NodeEffect::WsBroadcast(ev) => {
+                    // An error says that nobody listens.
+                    let _ = self.ws.send(ev);
+                }
+                NodeEffect::RunProverJob(job) => {
+                    let _ = self.prover.send(job);
+                }
+                NodeEffect::SubmitL1(action) => {
+                    let _ = self.l1.send(action);
+                }
+            }
+        }
+        answers
+    }
+}
+
+fn core_loop(core: &mut NodeCore, fx: &mut Effects, rx: &mut mpsc::Receiver<CoreCmd>) {
+    let mut next_id = 0u64;
+    let failed = |role: RoleKind, e: &str| eprintln!("[{}] {e}", role.as_str());
+    while let Some(cmd) = rx.blocking_recv() {
+        match cmd {
+            CoreCmd::Stop => return,
+            CoreCmd::Event(input) => match core.handle(input) {
+                Ok(effects) => drop(fx.run(effects, None)),
+                Err(e) => failed(fx.role, &e),
+            },
+            CoreCmd::Peer { from, msg, reply } => match core.handle(NodeIn::Net { from, msg }) {
+                Ok(effects) => {
+                    let answers = fx.run(effects, Some(from));
+                    // The connection is gone: what has an address still gets it.
+                    if let Err(Ok(unsent)) = reply.send(Ok(answers)) {
+                        unsent.into_iter().for_each(|m| fx.send(from, m));
+                    }
+                }
+                Err(e) => {
+                    failed(fx.role, &format!("a message of {from:?}: {e}"));
+                    let _ = reply.send(Err(e));
+                }
+            },
+            CoreCmd::Rpc { req, reply } => {
+                next_id += 1;
+                fx.pending.retain(|_, r| !r.is_closed());
+                fx.pending.insert(next_id, reply);
+                match core.handle(NodeIn::ClientRpc { req_id: next_id, req }) {
+                    Ok(effects) => drop(fx.run(effects, None)),
+                    Err(e) => {
+                        if let Some(reply) = fx.pending.remove(&next_id) {
+                            let _ = reply.send(RpcResponse::Err(e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new().name(name).stack_size(64 << 20).spawn(f).map_err(|e| format!("a thread: {e}"))
+}
+
+// --- L1 ---
+
+/// Observe the vault every `every`, and carry out what the state machine submits, one after another.
+fn l1_loop(
+    role: RoleKind, client: &SolanaRpcL1Client, every: Duration, actions: &std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
+    ws: &broadcast::Sender<WsEvent>,
+) {
+    let mut down: Option<String> = None;
+    let mut due = Instant::now();
+    loop {
+        match actions.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(action) => {
+                let settled = match &action {
+                    L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
+                    _ => None,
+                };
+                match client.execute_action(&action) {
+                    Ok(units) => {
+                        if let Some(seq) = settled {
+                            let _ = ws.send(WsEvent::BatchSettledOnL1 { seq, l1_slot: *slot.borrow(), units });
+                        }
+                    }
+                    Err(e) => eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action)),
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        match client.observe_vault() {
+            Ok(snap) => {
+                if down.take().is_some() {
+                    eprintln!("[{}] L1 answers again", role.as_str());
+                }
+                slot.send_replace(snap.slot);
+                if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                if down.as_ref() != Some(&e) {
+                    eprintln!("[{}] L1 does not answer: {e}", role.as_str());
+                    down = Some(e);
+                }
+            }
+        }
+        due = Instant::now() + every;
+    }
+}
+
+fn name_of(a: &L1Action) -> String {
+    let text = format!("{a:?}");
+    text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_string()
+}
+
+// --- Messages to peers ---
+
+/// The body of `POST /peer`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerEnvelope {
+    pub from: PeerId,
+    pub msg: WireMsg,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PeerBody {
+    Envelope(PeerEnvelope),
+    Pair(PeerId, WireMsg),
+}
+
+#[derive(Deserialize)]
+struct PeerAnswer {
+    ok: Vec<WireMsg>,
+}
+
+fn base_url(u: &str) -> String {
+    let u = u.trim().trim_end_matches('/');
+    if u.contains("://") { u.to_string() } else { format!("http://{u}") }
+}
+
+/// Where each peer that has an address takes messages.
+fn addresses(m: &NetworkManifest) -> HashMap<PeerId, String> {
+    let mut a = HashMap::from([(PeerId::Sequencer, base_url(&m.sequencer_url)), (PeerId::LightClient(0), base_url(&m.light_client_url))]);
+    a.extend(m.members.iter().map(|e| (PeerId::Committee(e.index), base_url(&e.endpoint))));
+    a.extend(m.watchtower_urls.iter().enumerate().map(|(i, u)| (PeerId::Watchtower(i as u32), base_url(u))));
+    a
+}
+
+async fn read_limited(mut r: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + c.len() > MAX_REPLY {
+            return Err("an answer that is too large".into());
+        }
+        out.extend_from_slice(&c);
+    }
+    Ok(out)
+}
+
+struct Outbox {
+    to: PeerId,
+    url: String,
+    me: PeerId,
+    token: Option<String>,
+    http: reqwest::Client,
+    core: mpsc::Sender<CoreCmd>,
+}
+
+impl Outbox {
+    /// Send a peer its messages in order, and take what it answers.
+    async fn run(self, mut rx: mpsc::Receiver<WireMsg>) {
+        while let Some(msg) = rx.recv().await {
+            match self.post(&msg).await {
+                Ok(answers) => {
+                    for msg in answers {
+                        if self.core.send(CoreCmd::Event(NodeIn::Net { from: self.to, msg })).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => eprintln!("a message to {:?} is lost: {e}", self.to),
+            }
+        }
+    }
+
+    async fn post(&self, msg: &WireMsg) -> Result<Vec<WireMsg>, String> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            from: PeerId,
+            msg: &'a WireMsg,
+        }
+        let body = Bytes::from(serde_json::to_vec(&Out { from: self.me, msg }).map_err(|e| e.to_string())?);
+        let mut wait = Duration::from_millis(50);
+        let mut tried = 0;
+        let r = loop {
+            let mut req = self.http.post(format!("{}/peer", self.url)).header(header::CONTENT_TYPE, "application/json").body(body.clone());
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            match req.send().await {
+                Ok(r) => break r,
+                // Nothing was delivered.
+                Err(e) if e.is_connect() && tried + 1 < TRIES => {
+                    tried += 1;
+                    tokio::time::sleep(wait).await;
+                    wait *= 4;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let status = r.status();
+        let bytes = read_limited(r).await?;
+        if !status.is_success() {
+            return Err(format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)])));
+        }
+        serde_json::from_slice::<PeerAnswer>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"))
+    }
+}
+
+// --- The JSON of wallets ---
+
+/// A 64-bit number, as a decimal string (what wallets write) or a JSON integer.
+#[derive(Clone, Copy, Debug)]
+struct Num(u64);
+
+impl<'de> Deserialize<'de> for Num {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Number(u64),
+            Text(String),
+        }
+        match Either::deserialize(d) {
+            Ok(Either::Number(n)) => Ok(Num(n)),
+            Ok(Either::Text(s)) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => s.parse().map(Num).map_err(|_| serde::de::Error::custom("not a 64-bit number")),
+            _ => Err(serde::de::Error::custom("not a 64-bit number")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WalletRecord {
+    commitment: String,
+    leaf_index: Num,
+    ciphertext: String,
+    body: String,
+    #[serde(default)]
+    paid: Option<Num>,
+}
+
+impl From<WalletRecord> for ShieldedRecordWire {
+    fn from(r: WalletRecord) -> Self {
+        ShieldedRecordWire { commitment_hex: r.commitment, leaf_index: r.leaf_index.0, ciphertext_hex: r.ciphertext, body_hex: r.body, paid: r.paid.map(|n| n.0) }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WalletOffer {
+    sell: bool,
+    amount: Num,
+    least: Num,
+    owner: String,
+    salt_in: String,
+    salt_out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwapRequest {
+    offer: WalletOffer,
+    until: Num,
+    spend: String,
+    payout: WalletRecord,
+    #[serde(default)]
+    change: Option<WalletRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitRequest {
+    to: String,
+    lamports: Num,
+    fee: Num,
+    spend: String,
+    #[serde(default)]
+    change: Option<WalletRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FaucetRequest {
+    address: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteRequest {
+    sell: bool,
+    amount: Num,
+}
+
+#[derive(Deserialize)]
+struct NullifierRequest {
+    #[serde(alias = "nk", alias = "nkHex")]
+    nk_hex: String,
+    born: Num,
+    horizon: Num,
+}
+
+#[derive(Deserialize)]
+struct PromiseRequest {
+    #[serde(alias = "instance", alias = "instanceHex")]
+    instance_hex: String,
+    seq: Num,
+    #[serde(alias = "digest", alias = "digestHex")]
+    digest_hex: String,
+    #[serde(alias = "signature", alias = "signatureHex")]
+    signature_hex: String,
+}
+
+fn parse<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, String> {
+    serde_json::from_slice(b).map_err(|e| format!("the request: {e}"))
+}
+
+fn swap_action(r: SwapRequest) -> MempoolAction {
+    MempoolAction::ShieldedSwap {
+        sell: r.offer.sell,
+        amount: r.offer.amount.0,
+        least: r.offer.least.0,
+        owner_hex: r.offer.owner,
+        salt_in_hex: r.offer.salt_in,
+        salt_out_hex: r.offer.salt_out,
+        until: r.until.0,
+        spend_wire_hex: r.spend,
+        payout: r.payout.into(),
+        change: r.change.map(Into::into),
+    }
+}
+
+fn exit_action(r: ExitRequest) -> MempoolAction {
+    MempoolAction::ShieldedExit { to_hex: r.to, lamports: r.lamports.0, fee: r.fee.0, spend_wire_hex: r.spend, change: r.change.map(Into::into) }
+}
+
+/// The key of an account in a path: its four words, little-endian.
+fn root_of_hex(s: &str) -> Result<Root, String> {
+    let b = crate::config::decode_hex_exact::<32>("account", s)?;
+    Ok(std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes"))))
+}
+
+fn query<'a>(q: Option<&'a str>, name: &str) -> Result<&'a str, String> {
+    q.unwrap_or("").split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v).ok_or_else(|| format!("no {name} in the query"))
+}
+
+fn query_num<T: std::str::FromStr>(q: Option<&str>, name: &str) -> Result<T, String> {
+    query(q, name)?.parse().map_err(|_| format!("{name} is not a number of its size"))
+}
+
+// --- The server ---
+
+/// Until the flag is up, or its other side is gone.
+async fn set(flag: &mut watch::Receiver<bool>) {
+    let _ = flag.wait_for(|f| *f).await;
+}
+
+type Reply = Response<Full<Bytes>>;
+
+struct Server {
+    role: RoleKind,
+    token: Option<String>,
+    sequencer: String,
+    http: reqwest::Client,
+    core: mpsc::Sender<CoreCmd>,
+    ws: broadcast::Sender<WsEvent>,
+    stop: watch::Receiver<bool>,
+}
+
+fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
+    let mut r = Response::new(Full::new(Bytes::from(body)));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if any_origin {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, Authorization"));
+    }
+    r
+}
+
+fn refuse(status: StatusCode, why: &str) -> Reply {
+    reply(status, json!({ "error": why }).to_string().into_bytes(), true)
+}
+
+fn answer(r: RpcResponse) -> Reply {
+    match r {
+        RpcResponse::Ok(v) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
+        RpcResponse::Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+/// Equal, in a time that does not tell where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+impl Server {
+    async fn ask(&self, req: RpcRequest) -> Result<RpcResponse, Reply> {
+        let (reply, got) = oneshot::channel();
+        let gone = || refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping");
+        self.core.send(CoreCmd::Rpc { req, reply }).await.map_err(|_| gone())?;
+        match tokio::time::timeout(ANSWER_TIMEOUT, got).await {
+            Ok(r) => r.map_err(|_| gone()),
+            Err(_) => Err(refuse(StatusCode::GATEWAY_TIMEOUT, "no answer yet: the request may still be carried out")),
+        }
+    }
+
+    async fn asked(&self, req: RpcRequest) -> Reply {
+        self.ask(req).await.map_or_else(|r| r, answer)
+    }
+
+    /// Pass a request on to the sequencer as it came.
+    async fn forward(&self, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let req = self.http.request(method, format!("{}{path}", self.sequencer)).timeout(ANSWER_TIMEOUT);
+        let sent = req.header(header::CONTENT_TYPE, "application/json").body(body).send().await;
+        let failed = |e: String| (StatusCode::BAD_GATEWAY, json!({ "error": format!("the sequencer: {e}") }).to_string().into_bytes());
+        match sent {
+            Ok(r) => {
+                let status = r.status();
+                read_limited(r).await.map_or_else(failed, |b| (status, b))
+            }
+            Err(e) => failed(e.to_string()),
+        }
+    }
+
+    /// Batches so far, as `/state` has them.
+    fn batches(v: &Value) -> Option<u64> {
+        v.get("batches")?.as_str()?.parse().ok()
+    }
+
+    /// Wait until this node has seen every batch the sequencer has, so that a wallet that reads `/state` next finds its notes.
+    async fn catch_up(&self) {
+        let (_, b) = self.forward(Method::GET, "/state", Vec::new()).await;
+        let Some(want) = serde_json::from_slice::<Value>(&b).ok().and_then(|v| Self::batches(v.get("ok")?)) else { return };
+        let end = Instant::now() + CATCH_UP;
+        while Instant::now() < end {
+            match self.ask(RpcRequest::GetDeskState).await {
+                Ok(RpcResponse::Ok(v)) if Self::batches(&v).is_some_and(|n| n >= want) => return,
+                Err(_) => return,
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    fn authorized(&self, h: &HeaderMap) -> bool {
+        let Some(want) = &self.token else { return true };
+        let got = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        got.is_some_and(|g| same(g.as_bytes(), want.as_bytes()))
+    }
+
+    async fn peer(&self, headers: &HeaderMap, body: &[u8]) -> Reply {
+        // A web page can send this type only where the answer to a preflight allows it, and here it does not.
+        let json_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
+        if !json_type {
+            return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({ "error": "a peer sends application/json" }).to_string().into_bytes(), false);
+        }
+        let read = parse::<PeerBody>(body).map(|b| match b {
+            PeerBody::Envelope(PeerEnvelope { from, msg }) | PeerBody::Pair(from, msg) => (from, msg),
+        });
+        let (from, msg) = match read.or_else(|e| match serde_json::from_slice(body) {
+            Ok(RpcRequest::PeerMessage { from, msg }) => Ok((from, msg)),
+            _ => Err(e),
+        }) {
+            Ok(x) => x,
+            Err(e) => return reply(StatusCode::BAD_REQUEST, json!({ "error": e }).to_string().into_bytes(), false),
+        };
+        let (tx, got) = oneshot::channel();
+        if self.core.send(CoreCmd::Peer { from, msg, reply: tx }).await.is_err() {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false);
+        }
+        match got.await {
+            Ok(Ok(answers)) => match serde_json::to_vec(&json!({ "ok": answers })) {
+                Ok(b) => reply(StatusCode::OK, b, false),
+                Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }).to_string().into_bytes(), false),
+            },
+            Ok(Err(why)) => reply(StatusCode::BAD_REQUEST, json!({ "error": why }).to_string().into_bytes(), false),
+            Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false),
+        }
+    }
+
+    /// Whether the sequencer has to be asked, because this node only serves wallets.
+    fn gateway(&self) -> bool {
+        self.role == RoleKind::LightClient
+    }
+
+    async fn rpc(&self, body: Vec<u8>) -> Reply {
+        let req = match parse::<RpcRequest>(&body) {
+            Ok(RpcRequest::PeerMessage { .. }) => return refuse(StatusCode::BAD_REQUEST, "messages of peers go to /peer"),
+            Ok(r) => r,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
+        };
+        if self.gateway() && matches!(req, RpcRequest::SubmitAction { .. } | RpcRequest::GetTicketKeys { .. }) {
+            let (status, b) = self.forward(Method::POST, "/rpc", body).await;
+            return reply(status, b, true);
+        }
+        match self.ask(req).await {
+            Ok(r) => match serde_json::to_vec(&r) {
+                Ok(b) => reply(StatusCode::OK, b, true),
+                Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            },
+            Err(r) => r,
+        }
+    }
+
+    /// An action for the sequencer, of a request that `read` understands.
+    async fn act(&self, path: &str, body: Vec<u8>, read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Reply {
+        let action = match read(&body) {
+            Ok(a) => a,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
+        };
+        if !self.gateway() {
+            return self.asked(RpcRequest::SubmitAction { action }).await;
+        }
+        let (status, b) = self.forward(Method::POST, path, body).await;
+        // A receipt is a promise; the others are answered when their batch is there.
+        if status.is_success() && path != "/submit" {
+            self.catch_up().await;
+        }
+        reply(status, b, true)
+    }
+
+    async fn route(&self, method: &Method, path: &str, q: Option<&str>, headers: &HeaderMap, body: Vec<u8>) -> Reply {
+        let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        if method == Method::GET {
+            if let Some(key) = path.strip_prefix("/light/account/") {
+                return match root_of_hex(key) {
+                    Ok(account_key) => self.asked(RpcRequest::GetAccountLightProof { account_key }).await,
+                    Err(e) => bad(e),
+                };
+            }
+            return match path {
+                "/health" if self.core.is_closed() => refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
+                "/health" => answer(RpcResponse::Ok(json!({ "status": "ready", "role": self.role.as_str() }))),
+                "/status" => self.asked(RpcRequest::Status).await,
+                "/network" => self.asked(RpcRequest::GetNetwork).await,
+                "/state" => self.asked(RpcRequest::GetDeskState).await,
+                "/ticket-keys" => {
+                    let read = || Ok::<_, String>((query_num(q, "seq")?, query_num(q, "round")?, query_num(q, "ticket")?));
+                    match read() {
+                        // The keys are checked against the members' roots by whoever seals to them.
+                        Ok((seq, round, ticket)) if self.gateway() => {
+                            let (seq, round, ticket): (u64, u8, u32) = (seq, round, ticket);
+                            let (status, b) = self.forward(Method::GET, &format!("/ticket-keys?seq={seq}&round={round}&ticket={ticket}"), Vec::new()).await;
+                            reply(status, b, true)
+                        }
+                        Ok((seq, round, ticket)) => self.asked(RpcRequest::GetTicketKeys { seq, round, ticket }).await,
+                        Err(e) => bad(e),
+                    }
+                }
+                _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+            };
+        }
+        if method != Method::POST {
+            return refuse(StatusCode::METHOD_NOT_ALLOWED, "GET or POST");
+        }
+        match path {
+            "/rpc" => self.rpc(body).await,
+            "/peer" => self.peer(headers, &body).await,
+            "/quote" => match parse::<QuoteRequest>(&body) {
+                Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
+                Err(e) => bad(e),
+            },
+            "/submit" => self.act(path, body, |b| parse(b)).await,
+            "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
+            "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
+            "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
+            "/light/routed-nullifier" => match parse::<NullifierRequest>(&body) {
+                Ok(r) => self.asked(RpcRequest::GetRoutedNullifierWitness { nk_hex: r.nk_hex, born: r.born.0, horizon: r.horizon.0 }).await,
+                Err(e) => bad(e),
+            },
+            "/watchtower/preconf" => match parse::<PromiseRequest>(&body) {
+                Ok(r) => {
+                    let req = RpcRequest::ReportPreconf { instance_hex: r.instance_hex, seq: r.seq.0, digest_hex: r.digest_hex, signature_hex: r.signature_hex };
+                    self.asked(req).await
+                }
+                Err(e) => bad(e),
+            },
+            _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+        }
+    }
+
+    /// Open a WebSocket that gets every [`WsEvent`] from now on, one JSON text a frame.
+    fn upgrade(&self, req: &mut Request<Incoming>) -> Reply {
+        let has = |name: header::HeaderName, token: &str| {
+            let v = req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+            v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+        };
+        let key = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned();
+        let (true, true, Some(key)) = (has(header::CONNECTION, "upgrade"), has(header::UPGRADE, "websocket"), key) else {
+            return refuse(StatusCode::BAD_REQUEST, "not a WebSocket handshake");
+        };
+        if !has(header::SEC_WEBSOCKET_VERSION, "13") {
+            let mut r = refuse(StatusCode::UPGRADE_REQUIRED, "WebSocket version 13");
+            r.headers_mut().insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+            return r;
+        }
+        let Ok(accept) = HeaderValue::from_str(&derive_accept_key(key.as_bytes())) else {
+            return refuse(StatusCode::BAD_REQUEST, "the handshake's key");
+        };
+        // From before the answer, so that nothing after it is missed.
+        let (events, stop, upgraded) = (self.ws.subscribe(), self.stop.clone(), hyper::upgrade::on(req));
+        tokio::spawn(async move {
+            if let Ok(io) = upgraded.await {
+                let config = WebSocketConfig::default().max_message_size(Some(64 << 10)).max_frame_size(Some(64 << 10));
+                stream_events(WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await, events, stop).await;
+            }
+        });
+        let mut r = Response::new(Full::new(Bytes::new()));
+        *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let h = r.headers_mut();
+        h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+        r
+    }
+
+    async fn serve(&self, mut req: Request<Incoming>) -> Reply {
+        let path = req.uri().path().to_string();
+        if req.method() == Method::OPTIONS {
+            return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
+        }
+        if path == "/ws" && req.method() == Method::GET {
+            return self.upgrade(&mut req);
+        }
+        // Before its body is read.
+        if path == "/peer" && req.method() == Method::POST && !self.authorized(req.headers()) {
+            return reply(StatusCode::UNAUTHORIZED, json!({ "error": "no such peer" }).to_string().into_bytes(), false);
+        }
+        let most = if path == "/peer" { MAX_PEER_BODY } else { MAX_BODY };
+        let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("a body of more than {} MiB", most >> 20));
+        let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        if length.is_some_and(|n| n > most as u64) {
+            return too_large();
+        }
+        let (parts, body) = req.into_parts();
+        let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, most).collect()).await {
+            Ok(Ok(b)) => b.to_bytes().to_vec(),
+            Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => return too_large(),
+            Ok(Err(e)) => return refuse(StatusCode::BAD_REQUEST, &format!("the body: {e}")),
+            Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
+        };
+        self.route(&parts.method, &path, parts.uri.query(), &parts.headers, body).await
+    }
+}
+
+async fn stream_events(mut ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, mut events: broadcast::Receiver<WsEvent>, mut stop: watch::Receiver<bool>) {
+    let mut alive = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            () = set(&mut stop) => {
+                let _ = ws.close(None).await;
+                return;
+            }
+            _ = alive.tick() => {
+                if ws.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return;
+                }
+            }
+            ev = events.recv() => match ev {
+                Ok(ev) => {
+                    let Ok(text) = serde_json::to_string(&ev) else { continue };
+                    if ws.send(Message::text(text)).await.is_err() {
+                        return;
+                    }
+                }
+                // It reads too slowly: it goes on from the oldest event there is.
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            // Reading answers pings and closes.
+            m = ws.next() => match m {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+async fn accept_loop(listener: TcpListener, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+    let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut open = JoinSet::new();
+    loop {
+        while open.try_join_next().is_some() {}
+        let (permit, stream) = tokio::select! {
+            () = set(&mut stop) => break,
+            r = async {
+                let permit = room.clone().acquire_owned().await.expect("the semaphore stays open");
+                (permit, listener.accept().await)
+            } => match r {
+                (permit, Ok((stream, _))) => (permit, stream),
+                // Out of descriptors, or a connection that ended early.
+                (_, Err(_)) => { tokio::time::sleep(Duration::from_millis(20)).await; continue }
+            },
+        };
+        let _ = stream.set_nodelay(true);
+        let server = server.clone();
+        open.spawn(async move {
+            let _permit = permit;
+            let service = service_fn(move |req| {
+                let server = server.clone();
+                async move { Ok::<_, Infallible>(server.serve(req).await) }
+            });
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT);
+            // An error is the other side's.
+            let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
+        });
+    }
+    // Answers under way have a moment to leave.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while open.join_next().await.is_some() {} }).await;
+}
+
+// --- The daemon ---
+
+/// A node that runs in this process.
+pub struct Daemon {
+    pub addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    core: mpsc::Sender<CoreCmd>,
+    ended: watch::Receiver<bool>,
+    tasks: JoinSet<()>,
+}
+
+impl Daemon {
+    /// Until the state machine's thread ends, which it does by itself only on a panic.
+    pub async fn ended(&mut self) {
+        set(&mut self.ended).await;
+    }
+
+    pub async fn shutdown(mut self) {
+        self.stop.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = self.core.send(CoreCmd::Stop).await;
+            self.ended().await;
+        })
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async { while self.tasks.join_next().await.is_some() {} }).await;
+    }
+}
+
+/// Tells that the state machine's thread is over, however it ends.
+struct Ended(watch::Sender<bool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Start a node. It serves when this returns.
+pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManifest) -> Result<Daemon, String> {
+    let role = cfg.role;
+    let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
+    let (core_tx, mut core_rx) = mpsc::channel(CORE_QUEUE);
+    let (ws, _) = broadcast::channel(4_096);
+    let (stop, stopping) = watch::channel(false);
+    let (ended_tx, ended) = watch::channel(false);
+    let (l1_tx, l1_rx) = std_mpsc::channel();
+    let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
+    let slot = Arc::new(watch::Sender::new(0u64));
+    let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
+
+    // The state machine, which reads its log first.
+    let (ready_tx, ready) = oneshot::channel();
+    let (core_cfg, core_manifest, core_ws) = (cfg.clone(), manifest.clone(), ws.clone());
+    let queues: Arc<Mutex<HashMap<PeerId, mpsc::Sender<WireMsg>>>> = Arc::default();
+    let core_queues = queues.clone();
+    let (go_tx, go) = std_mpsc::channel::<()>();
+    thread(format!("ssq-{}", role.as_str()), move || {
+        let _ended = Ended(ended_tx);
+        let mut core = match NodeCore::open(&core_cfg, &core_manifest) {
+            Ok(c) => c,
+            Err(e) => return drop(ready_tx.send(Err(e))),
+        };
+        let _ = ready_tx.send(Ok(core.peer_id));
+        if go.recv().is_err() {
+            return;
+        }
+        let mut fx = Effects {
+            role,
+            me: core.peer_id,
+            committee: core_manifest.members.iter().map(|m| m.index).collect(),
+            watchtowers: core_manifest.watchtower_urls.len() as u32,
+            outboxes: std::mem::take(&mut *core_queues.lock().expect("no holder panics")),
+            ws: core_ws,
+            l1: l1_tx,
+            prover: prover_tx,
+            pending: HashMap::new(),
+        };
+        core_loop(&mut core, &mut fx, &mut core_rx);
+    })?;
+    let me: PeerId = ready.await.map_err(|_| "the node's thread ended at its start".to_string())??;
+
+    let mut tasks = JoinSet::new();
+    for (to, url) in addresses(&manifest).into_iter().filter(|(p, _)| *p != me) {
+        let (tx, rx) = mpsc::channel(PEER_QUEUE);
+        queues.lock().expect("no holder panics").insert(to, tx);
+        let out = Outbox { to, url, me, token: cfg.auth_token.clone(), http: http.clone(), core: core_tx.clone() };
+        let mut stopping = stopping.clone();
+        tasks.spawn(async move {
+            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx) => {} }
+        });
+    }
+    let _ = go_tx.send(());
+
+    // L1. The client may block, and is made, used and dropped on its own thread.
+    let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone());
+    let (made_tx, made) = oneshot::channel();
+    thread("ssq-l1".into(), move || {
+        let operator = l1_cfg.secret_key_file.as_deref().filter(|_| role == RoleKind::Sequencer);
+        match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
+            Ok(client) => {
+                let _ = made_tx.send(Ok(()));
+                l1_loop(role, &client, every, &l1_rx, &l1_core, &l1_slot, &l1_ws);
+            }
+            Err(e) => drop(made_tx.send(Err(e))),
+        }
+    })?;
+    if let Err(e) = made.await.map_err(|_| "the L1 thread ended at its start".to_string()).and_then(|r| r) {
+        let _ = core_tx.send(CoreCmd::Stop).await;
+        return Err(format!("the L1 client: {e}"));
+    }
+
+    let (gpu, profile, prover_id, prover_core) = (cfg.gpu, manifest.bin_profile(), cfg.prover_id.unwrap_or(0), core_tx.clone());
+    thread("ssq-prover".into(), move || {
+        while let Ok(job) = prover_rx.recv() {
+            match execute_prover_job(&job, profile, prover_id, gpu) {
+                Ok(out) => {
+                    if prover_core.blocking_send(CoreCmd::Event(NodeIn::ProverCompleted(out))).is_err() {
+                        return;
+                    }
+                }
+                // Its lease runs out, and the sequencer gives it to another.
+                Err(e) => eprintln!("[{}] a proof was not made: {e}", role.as_str()),
+            }
+        }
+    })?;
+
+    let (tick_core, mut tick_stop, start) = (core_tx.clone(), stopping.clone(), Instant::now());
+    tasks.spawn(async move {
+        let mut timer = tokio::time::interval(every);
+        // A state machine that was busy gets one tick for all it missed.
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! { () = set(&mut tick_stop) => return, _ = timer.tick() => {} }
+            let tick = NodeIn::Tick { now_ms: start.elapsed().as_millis() as u64, l1_slot: *slot.borrow() };
+            if tick_core.send(CoreCmd::Event(tick)).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let server = Server { role, token: cfg.auth_token, sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, stop: stopping.clone() };
+    tasks.spawn(accept_loop(listener, Arc::new(server), stopping));
+    Ok(Daemon { addr, stop, core: core_tx, ended, tasks })
+}
+
+async fn stop_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r.map_err(|e| e.to_string()),
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())
+}
+
+/// Run a node until `SIGINT` or `SIGTERM`. An error when its state machine ends before that: what it promised is in its log, and it
+/// can be started again.
+pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Result<(), String> {
+    let role = role_cfg.role.as_str();
+    let mut node = spawn_daemon_with_shutdown(role_cfg, manifest).await?;
+    eprintln!("[{role}] serving http://{}", node.addr);
+    tokio::select! {
+        r = stop_signal() => {
+            r?;
+            eprintln!("[{role}] stopping");
+            node.shutdown().await;
+            Ok(())
+        }
+        () = node.ended() => Err(format!("the {role}'s state machine ended")),
+    }
+}

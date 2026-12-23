@@ -1,0 +1,998 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Zero-Kubernetes operator CLI (`solana-squared` & `solana-squared-node`):
+//! `keygen`, `node`, `l1-server`, `localnet up|status|down`, and `deploy-systemd`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand, ValueEnum};
+use dsig_solana_wire::bridge_vault::{Handoff, MAX_MEMBERS, members_root, two_thirds_rule};
+use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
+use panzk_zkvm::solana_squared::evidence::VkDesc;
+use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
+use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
+use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
+use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
+use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, RoleConfig, RoleKind, write_secret_0600,
+};
+use crate::deploy::role_config;
+use crate::l1::{associated_token_address, vault_address};
+
+#[derive(Debug, Parser)]
+#[command(name = "solana-squared", about = "SolanaSquared production node & zero-Kubernetes cluster manager")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Generate operator, `(t, N)` committee, `pqtr-sched` epoch schedules, prover & watchtower keys + `network.toml`.
+    Keygen {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        committee_size: u32,
+        #[arg(long, default_value_t = 1)]
+        fault_bound: u32,
+        #[arg(long, default_value_t = 2)]
+        provers: u32,
+        #[arg(long, default_value_t = 5)]
+        ticket_bits: u8,
+        #[arg(long, default_value_t = 18900)]
+        base_port: u16,
+        #[arg(long)]
+        l1_rpc_url: Option<String>,
+        /// What L1 checks of a batch: the committee's word, or a run of its items.
+        #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
+        execution: ExecutionArg,
+        /// Provers use a GPU.
+        #[arg(long)]
+        gpu: bool,
+    },
+    /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
+    Node {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        role: Option<RoleKind>,
+        #[arg(long)]
+        gpu: bool,
+    },
+    /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server loaded with real `solana_squared_sbf.so`.
+    L1Server {
+        #[arg(long)]
+        bind_addr: String,
+        #[arg(long)]
+        program: PathBuf,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        bootstrap_keys_dir: Option<PathBuf>,
+    },
+    /// Manage a zero-Docker, zero-Kubernetes multi-process local cluster with PID files and per-role logs.
+    Localnet {
+        #[command(subcommand)]
+        action: LocalnetAction,
+    },
+    /// Emit hardened `systemd` user units and an idempotent SSH/rsync rollout script from `cluster.toml`.
+    DeploySystemd {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LocalnetAction {
+    /// Spawn real OS processes for L1 + Sequencer + Committee `1..N` + Provers `1..M` + Watchtower + Light Client.
+    Up {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        committee_size: u32,
+        #[arg(long, default_value_t = 1)]
+        fault_bound: u32,
+        #[arg(long, default_value_t = 2)]
+        provers: u32,
+        #[arg(long, default_value_t = 18900)]
+        base_port: u16,
+        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`).
+        #[arg(long)]
+        program: Option<PathBuf>,
+        #[arg(long)]
+        gpu: bool,
+        #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
+        execution: ExecutionArg,
+    },
+    /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
+    Status {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Stop all spawned localnet processes strictly by their `<role>.pid` files.
+    Down {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+/// The ways of settling that `keygen` makes a vault for. A vault that checks proofs is named by its room's sealed key, which is made
+/// after the network: its manifest is written with [`KeygenOptions::execution`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ExecutionArg {
+    CommitteeFastPath,
+    StepLedgerRun,
+}
+
+impl From<ExecutionArg> for L1ExecutionKind {
+    fn from(a: ExecutionArg) -> Self {
+        match a {
+            ExecutionArg::CommitteeFastPath => L1ExecutionKind::CommitteeFastPath,
+            ExecutionArg::StepLedgerRun => L1ExecutionKind::StepLedgerRun,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "solana-squared-node", about = "SolanaSquared single-role production daemon")]
+pub struct NodeDaemonArgs {
+    #[arg(long)]
+    pub config: PathBuf,
+    #[arg(long)]
+    pub role: Option<RoleKind>,
+    #[arg(long)]
+    pub gpu: bool,
+}
+
+pub fn run_cli(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu } => {
+            let made = generate_cluster_configs(&KeygenOptions {
+                committee_size,
+                fault_bound,
+                provers,
+                ticket_bits,
+                base_port,
+                l1_rpc_url,
+                gpu,
+                execution: execution.into(),
+                ..KeygenOptions::new(out_dir)
+            })?;
+            println!("vault     {}", made.manifest.vault_address_hex);
+            println!("network   {}", made.network.display());
+            println!("cluster   {}", made.cluster.display());
+            println!("keys      {} (mode 0600: back them up, and give each host only its own)", made.keys_dir.display());
+            Ok(())
+        }
+        Commands::Node { config, role, gpu } => {
+            let mut role_cfg = RoleConfig::load(&config)?;
+            role_cfg.role = role.unwrap_or(role_cfg.role);
+            role_cfg.gpu |= gpu;
+            let manifest = NetworkManifest::load(&role_cfg.network_manifest)?;
+            runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
+        }
+        Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
+            l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
+        }
+        Commands::Localnet { action } => match action {
+            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution } => {
+                let net = localnet_up(&LocalnetOptions {
+                    committee_size,
+                    fault_bound,
+                    provers,
+                    base_port,
+                    program,
+                    gpu,
+                    execution: execution.into(),
+                    ..LocalnetOptions::new(dir)
+                })?;
+                for p in &net.processes {
+                    println!("{:<14} {}", p.name, p.url);
+                }
+                println!("stop it with: solana-squared localnet down --dir {}", net.dir.display());
+                Ok(())
+            }
+            LocalnetAction::Status { dir } => {
+                let all = localnet_status(&dir)?;
+                for s in &all {
+                    let pid = s.pid.map_or_else(|| "-".into(), |p| p.to_string());
+                    let state = if s.alive { if s.healthy { "healthy" } else { "no answer" } } else { "stopped" };
+                    println!("{:<14} pid {pid:<8} {state:<10} {}", s.name, s.url);
+                    if let Some(t) = &s.telemetry {
+                        println!("{:<14} {t}", "");
+                    }
+                }
+                match all.iter().filter(|s| !s.healthy).count() {
+                    0 => Ok(()),
+                    n => Err(format!("{n} of {} processes are not healthy", all.len())),
+                }
+            }
+            LocalnetAction::Down { dir } => {
+                for line in localnet_down(&dir)? {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+        },
+        Commands::DeploySystemd { manifest, out_dir } => {
+            for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {
+                println!("{}", p.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn run_node_daemon_cli(args: NodeDaemonArgs) -> Result<(), String> {
+    run_cli(Cli {
+        command: Commands::Node {
+            config: args.config,
+            role: args.role,
+            gpu: args.gpu,
+        },
+    })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))
+}
+
+// --- keygen ---
+
+/// Slots the operator has to settle the next batch, the window an unbonding waits out, and the slots past the lease after which a vault
+/// of a step ledger may be frozen.
+const LEASE_SLOTS: u64 = 100;
+const UNBOND_SLOTS: u64 = 50;
+const WIND_SLOTS: u64 = 1_000;
+/// The operator's bond: 1,000,000 `$DREGG` of six decimals. At the sequencer's default prices it covers promises of 810 SOL at once,
+/// where the faucet pays 5.
+const MIN_BOND: u64 = 1_000_000_000_000;
+/// The web desk's pool, shielded account and token, so that a wallet meets the same ledger on either.
+const POOL: [u8; 32] = [0xb0; 32];
+const NOTES: [u8; 32] = [0xc5; 32];
+const USD: u64 = 7_777;
+const POOL_LAMPORTS: u64 = 400_000_000_000;
+const POOL_TOKENS: u64 = 90_000_000_000;
+/// The faucet pays 5 SOL at once, two thousand times.
+const FAUCET_LAMPORTS: u64 = 10_000_000_000_000;
+const FAUCET_TOKENS: u64 = 1 << 50;
+
+/// What `solana-squared keygen` makes.
+#[derive(Clone, Debug)]
+pub struct KeygenOptions {
+    pub out_dir: PathBuf,
+    pub name: String,
+    pub committee_size: u32,
+    pub fault_bound: u32,
+    pub provers: u32,
+    pub ticket_bits: u8,
+    /// L1 is served here when `l1_rpc_url` names no other, and the nodes on the ports after it ([`Ports`]).
+    pub base_port: u16,
+    pub l1_rpc_url: Option<String>,
+    pub gpu: bool,
+    pub execution: L1ExecutionKind,
+    /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
+    pub max_seqs: u64,
+    pub max_rounds: u8,
+}
+
+impl KeygenOptions {
+    /// Four members of whom one may be corrupt, and two provers.
+    pub fn new(out_dir: impl Into<PathBuf>) -> Self {
+        KeygenOptions {
+            out_dir: out_dir.into(),
+            name: "Solana² localnet".into(),
+            committee_size: 4,
+            fault_bound: 1,
+            provers: 2,
+            ticket_bits: 5,
+            base_port: 18_900,
+            l1_rpc_url: None,
+            gpu: false,
+            execution: L1ExecutionKind::CommitteeFastPath,
+            max_seqs: 256,
+            max_rounds: 4,
+        }
+    }
+}
+
+/// Where a cluster on one machine listens.
+#[derive(Clone, Copy, Debug)]
+pub struct Ports(u16);
+
+impl Ports {
+    fn new(base: u16, committee: u32, provers: u32) -> Result<Self, String> {
+        // The members' ports begin after ten, the provers' after the most members there may be.
+        let last = u32::from(base) + 10 + MAX_MEMBERS as u32 + provers;
+        if base == 0 || committee > MAX_MEMBERS as u32 || last > u32::from(u16::MAX) {
+            return Err(format!("no ports for {committee} members and {provers} provers from {base} on"));
+        }
+        Ok(Ports(base))
+    }
+
+    pub fn l1(&self) -> u16 {
+        self.0
+    }
+
+    pub fn of(&self, role: RoleKind, index: u32) -> u16 {
+        self.0
+            + match role {
+                RoleKind::Sequencer => 1,
+                RoleKind::LightClient => 2,
+                RoleKind::Watchtower => 3,
+                RoleKind::Committee => 10 + index as u16,
+                RoleKind::Prover => 10 + MAX_MEMBERS as u16 + index as u16,
+            }
+    }
+}
+
+/// The files of a new cluster.
+#[derive(Clone, Debug)]
+pub struct GeneratedCluster {
+    pub manifest: NetworkManifest,
+    pub keys_dir: PathBuf,
+    pub network: PathBuf,
+    pub sequencer: PathBuf,
+    pub committee: Vec<PathBuf>,
+    pub provers: Vec<PathBuf>,
+    pub watchtower: PathBuf,
+    pub light_client: PathBuf,
+    /// For `solana-squared deploy-systemd`, with every node on this machine until its hosts are filled in.
+    pub cluster: PathBuf,
+}
+
+/// A name of a role's node: `committee-2`, `sequencer`.
+fn node_name(role: RoleKind, index: u32) -> String {
+    match role {
+        RoleKind::Committee | RoleKind::Prover => format!("{}-{index}", role.as_str()),
+        _ => role.as_str().into(),
+    }
+}
+
+/// The nodes of a cluster, in the order they are started in.
+fn nodes(committee: u32, provers: u32) -> Vec<(RoleKind, u32)> {
+    let members = (0..committee).map(|i| (RoleKind::Committee, i));
+    let rest = [(RoleKind::Sequencer, 0), (RoleKind::Watchtower, 0), (RoleKind::LightClient, 0)];
+    members.chain(rest).chain((0..provers).map(|j| (RoleKind::Prover, j))).collect()
+}
+
+fn fresh_secret() -> Result<[u8; 32], String> {
+    panzk_zkvm::fresh_zk_seed(b"solana-squared/keygen/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))
+}
+
+/// The genesis of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
+/// ledger begins without any.
+fn genesis_ledger(pool: &GenesisPoolConfig, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
+    let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
+    let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
+    let key = ShieldedKey {
+        asset: pool.usd_asset,
+        pool: solana_key(&POOL),
+        slack: pool.shielded_slack,
+        floor: pool.shielded_floor,
+        epoch_slots: pool.epoch_slots,
+    };
+    let notes = Shielded::new(key, instance, key_of(&NOTES), 0);
+    let account = |desc: &VkDesc, commitment: Root, tokens: u64| {
+        let port = vec![(NATIVE, 0), (pool.usd_asset, i128::from(tokens))];
+        Account::Vk(VkAccount { vk: wide(&vk_of(desc)), floor: None, commitment: wide(&commitment), port, nonce: 0 })
+    };
+    let accounts = vec![
+        (key_of(&faucet), account(&VkDesc::Signer(faucet), [1, 0, 0, 0], pool.faucet_tokens)),
+        (key_of(&POOL), account(&VkDesc::FissionedPool(PoolKey { terms, asset: pool.usd_asset }), start.commitment(), start.tokens)),
+        (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
+    ];
+    Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))
+}
+
+/// Make a cluster's secrets, its genesis and the configuration of each of its nodes. A directory that has a network keeps it: this never
+/// writes over keys.
+pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
+    let (n, f) = (o.committee_size, o.fault_bound);
+    if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
+        return Err(format!("a committee of {n} with {f} corrupt: it has 1 to {MAX_MEMBERS} members, and not all of them corrupt"));
+    }
+    let quorum = two_thirds_rule(n, f);
+    if quorum > n || quorum.saturating_sub(f) <= f {
+        return Err(format!("a committee of {n} cannot bear {f} corrupt members: a quorum of {quorum} has too few honest ones to open an order"));
+    }
+    let ports = Ports::new(o.base_port, n, o.provers)?;
+    fs::create_dir_all(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
+    let dir = fs::canonicalize(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
+    let (keys_dir, network) = (dir.join("keys"), dir.join("network.toml"));
+    if network.exists() || keys_dir.exists() {
+        return Err(format!("{} has a network already, and its keys are not written over", dir.display()));
+    }
+
+    let secret = |name: &str| -> Result<[u8; 32], String> {
+        let s = fresh_secret()?;
+        write_secret_0600(keys_dir.join(name), &s)?;
+        Ok(s)
+    };
+    let public = |s: &[u8; 32]| SigningKey::from_bytes(s).verifying_key().to_bytes();
+    let authority = public(&secret("authority.key")?);
+    let operator = public(&secret("operator.key")?);
+    let finder = public(&secret("finder.key")?);
+    let faucet = public(&secret("faucet.key")?);
+    // The addresses the program and the token are deployed at, where they are not there yet.
+    let program_id = public(&secret("program.key")?);
+    let mint = public(&secret("dregg-mint.key")?);
+    secret("payer.key")?;
+    (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
+    let members = (0..n)
+        .map(|i| Ok((SigningKey::from_bytes(&secret(&format!("committee-{i}.ed25519.key"))?), secret(&format!("committee-{i}.master.key"))?)))
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let namespace = fresh_secret()?;
+    let vault = vault_address(&program_id, &authority, &namespace);
+    let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
+    let roster = Handoff {
+        instance: vault,
+        epoch: 0,
+        prev_entry: [0; 32],
+        prev_closing_batch: [0; 32],
+        members_root: members_root(&HostKeccak256, addresses.as_flattened()),
+        committee_size: n,
+        fault_bound: f,
+        quorum,
+    };
+    // Each member's keys for every ticket of the epoch, on as many threads.
+    let registrations = std::thread::scope(|s| {
+        let work: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(i, (key, master))| {
+                let roster = &roster;
+                s.spawn(move || {
+                    let m = Member::new(roster, i as u32, master, 0..o.max_seqs, o.max_rounds, o.ticket_bits).map_err(|e| format!("member {i}: {e:?}"))?;
+                    Ok(m.register(roster, |b| key.sign(b).to_bytes()))
+                })
+            })
+            .collect();
+        work.into_iter().map(|w| w.join().map_err(|_| "a member's keys".to_string())?).collect::<Result<Vec<_>, String>>()
+    })?;
+    // What every node does with them when it starts.
+    Committee::new(roster, &addresses, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
+
+    let url = |port: u16| format!("http://127.0.0.1:{port}");
+    let pool = GenesisPoolConfig {
+        pool_address_hex: hex::encode(POOL),
+        notes_address_hex: hex::encode(NOTES),
+        faucet_pubkey_hex: hex::encode(faucet),
+        usd_asset: USD,
+        pool_fee_parts: 30,
+        pool_lamports: POOL_LAMPORTS,
+        pool_tokens: POOL_TOKENS,
+        faucet_lamports: FAUCET_LAMPORTS,
+        faucet_tokens: FAUCET_TOKENS,
+        shielded_slack: [1 << 12; 2],
+        shielded_floor: 1_000,
+        epoch_slots: 16,
+    };
+    let mut manifest = NetworkManifest {
+        name: o.name.clone(),
+        program_id_hex: hex::encode(program_id),
+        vault_address_hex: hex::encode(vault),
+        authority_pubkey_hex: hex::encode(authority),
+        namespace_hex: hex::encode(namespace),
+        dregg_mint_hex: hex::encode(mint),
+        bond_account_hex: hex::encode(associated_token_address(&vault, &mint)),
+        operator_tokens_hex: hex::encode(associated_token_address(&operator, &mint)),
+        finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
+        finder_pubkey_hex: hex::encode(finder),
+        operator_pubkey_hex: hex::encode(operator),
+        lease_slots: LEASE_SLOTS,
+        unbond_slots: UNBOND_SLOTS,
+        min_bond: MIN_BOND,
+        wind_slots: WIND_SLOTS,
+        ticket_bits: o.ticket_bits,
+        max_rounds: o.max_rounds,
+        max_seqs_per_epoch: o.max_seqs,
+        profile: "everyday80".into(),
+        execution: o.execution.clone(),
+        handoff_hex: hex::encode(roster.to_bytes()),
+        chain_digest_hex: String::new(),
+        step_instance_hex: String::new(),
+        l1_rpc_url: o.l1_rpc_url.clone().unwrap_or_else(|| url(ports.l1())),
+        sequencer_url: url(ports.of(RoleKind::Sequencer, 0)),
+        light_client_url: url(ports.of(RoleKind::LightClient, 0)),
+        watchtower_urls: vec![url(ports.of(RoleKind::Watchtower, 0))],
+        members: (0..n)
+            .map(|i| MemberManifestEntry {
+                index: i,
+                ed25519_pubkey_hex: hex::encode(addresses[i as usize]),
+                endpoint: url(ports.of(RoleKind::Committee, i)),
+                registration_hex: hex::encode(crate::wire::encode_registration(&registrations[i as usize])),
+            })
+            .collect(),
+        genesis_pool: None,
+        genesis_ledger_hex: String::new(),
+    };
+    let chain = manifest.step_chain()?;
+    manifest.chain_digest_hex = hex::encode(chain.digest());
+    manifest.step_instance_hex = hex::encode(&wide(&chain.instance())[..32]);
+    // A vault that names its step ledger can be frozen, and then an account leaves by its holder's word. A pool and a shielded account
+    // have no holder, so their lamports would stay for good: such a network begins with an empty ledger.
+    let pool = (o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
+    let genesis = match &pool {
+        Some(p) => genesis_ledger(p, faucet, chain.instance())?,
+        None => Ledger::genesis(Vec::new(), &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?,
+    };
+    manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
+    manifest.genesis_pool = pool;
+
+    let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
+    let mut specs = Vec::new();
+    let mut configs = BTreeMap::new();
+    for (role, index) in nodes(n, o.provers) {
+        let (name, gpu) = (node_name(role, index), o.gpu && role == RoleKind::Prover);
+        let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
+        let path = dir.join(format!("{name}.toml"));
+        role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).save(&path)?;
+        specs.push(ClusterNodeSpec {
+            unit_name: name.clone(),
+            role,
+            ssh_host: "127.0.0.1".into(),
+            ssh_user: me.clone(),
+            public_url: format!("http://{bind_addr}"),
+            bind_addr,
+            remote_dir: format!("/home/{me}/solana-squared/{name}"),
+            member_index: (role == RoleKind::Committee).then_some(index),
+            prover_id: (role == RoleKind::Prover).then_some(index),
+            gpu,
+        });
+        configs.insert((role, index), path);
+    }
+    let cluster = dir.join("cluster.toml");
+    ClusterManifest {
+        cluster_name: "solana-squared".into(),
+        l1_rpc_url: manifest.l1_rpc_url.clone(),
+        binary_path: "target/release/solana-squared".into(),
+        network_manifest: network.clone(),
+        fault_bound: f,
+        nodes: specs,
+    }
+    .save(&cluster)?;
+    // Last: a directory with a network has all of it.
+    manifest.save(&network)?;
+    let of = |role, index| configs[&(role, index)].clone();
+    Ok(GeneratedCluster {
+        keys_dir,
+        network,
+        sequencer: of(RoleKind::Sequencer, 0),
+        committee: (0..n).map(|i| of(RoleKind::Committee, i)).collect(),
+        provers: (0..o.provers).map(|j| of(RoleKind::Prover, j)).collect(),
+        watchtower: of(RoleKind::Watchtower, 0),
+        light_client: of(RoleKind::LightClient, 0),
+        cluster,
+        manifest,
+    })
+}
+
+// --- l1-server ---
+
+/// Lamports each of the nodes' own payers is given on an embedded L1.
+#[cfg(feature = "litesvm-backend")]
+const NODE_PURSE: u64 = 1_000_000_000_000;
+
+/// The embedded L1 with the manifest's vault opened from the keys in `keys_dir`, the operator bonded, the nodes' payers funded, and the
+/// lamports of the genesis pool and faucet deposited for the first batch to take in.
+#[cfg(feature = "litesvm-backend")]
+pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path) -> Result<crate::l1::InMemoryLiteSvmL1, String> {
+    use crate::config::{decode_hex_exact, load_solana_keypair};
+    use crate::l1::L1Adapter as _;
+    use solana_signer::Signer as _;
+
+    let key = |name: &str| load_solana_keypair(keys_dir.join(name));
+    let l1 = crate::l1::InMemoryLiteSvmL1::open_from_manifest(manifest, program, key("authority.key")?, key("payer.key")?, key("operator.key")?)?;
+    l1.airdrop(&manifest.finder_pubkey()?, NODE_PURSE)?;
+    for j in 0.. {
+        let name = format!("prover-{j}.key");
+        if !keys_dir.join(&name).exists() {
+            break;
+        }
+        l1.airdrop(&key(&name)?.pubkey().to_bytes(), NODE_PURSE)?;
+    }
+    if let Some(p) = &manifest.genesis_pool {
+        for (to, lamports) in [(&p.faucet_pubkey_hex, p.faucet_lamports), (&p.pool_address_hex, p.pool_lamports)] {
+            l1.deposit(lamports, &solana_key(&decode_hex_exact("genesis_pool address", to)?), None)?;
+        }
+    }
+    Ok(l1)
+}
+
+#[cfg(feature = "litesvm-backend")]
+fn l1_server(bind_addr: &str, program: &Path, manifest: Option<&Path>, keys_dir: Option<&Path>) -> Result<(), String> {
+    use crate::l1::{LiteSvmRpc, LiteSvmRpcServer};
+
+    let so = fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
+    let manifest = manifest.map(NetworkManifest::load).transpose()?;
+    // The vault is there before anybody is answered.
+    let rpc = match (&manifest, keys_dir) {
+        (Some(m), Some(keys)) => bootstrap_l1(m, &so, keys)?.rpc,
+        (Some(m), None) => LiteSvmRpc::new(&m.program_id()?, &so)?.into(),
+        (None, Some(_)) => return Err("--bootstrap-keys-dir opens the vault of a --manifest".into()),
+        (None, None) => return Err("--manifest says at which address the program is".into()),
+    };
+    runtime()?.block_on(async {
+        let server = LiteSvmRpcServer::bind_rpc(rpc, bind_addr).await?;
+        println!("L1 at http://{}", server.local_addr()?);
+        server.serve(stop_signal()?).await;
+        Ok(())
+    })
+}
+
+#[cfg(not(feature = "litesvm-backend"))]
+fn l1_server(_bind_addr: &str, _program: &Path, _manifest: Option<&Path>, _keys_dir: Option<&Path>) -> Result<(), String> {
+    Err("this binary is built without the embedded L1 (feature `litesvm-backend`)".into())
+}
+
+/// Done at the first SIGINT or SIGTERM.
+#[cfg(feature = "litesvm-backend")]
+fn stop_signal() -> Result<impl Future<Output = ()>, String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let of = |k| signal(k).map_err(|e| format!("signals: {e}"));
+    let (mut int, mut term) = (of(SignalKind::interrupt())?, of(SignalKind::terminate())?);
+    Ok(async move {
+        tokio::select! {
+            _ = int.recv() => {}
+            _ = term.recv() => {}
+        }
+    })
+}
+
+// --- localnet ---
+
+/// How long a process may take to answer after it is started, and to end after it is asked to.
+const READY_WITHIN: Duration = Duration::from_secs(120);
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// What `solana-squared localnet up` starts.
+#[derive(Clone, Debug)]
+pub struct LocalnetOptions {
+    /// Holds the network, and `pids`, `logs` and `wal` of its processes. A network that `keygen` made there is taken as it is, and then
+    /// the numbers here are not used.
+    pub dir: PathBuf,
+    pub committee_size: u32,
+    pub fault_bound: u32,
+    pub provers: u32,
+    pub base_port: u16,
+    pub gpu: bool,
+    pub execution: L1ExecutionKind,
+    /// `solana_squared_sbf.so`; `$SOLANA_SQUARED_SBF_SO` when it is not named.
+    pub program: Option<PathBuf>,
+    /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
+    pub binary: Option<PathBuf>,
+}
+
+impl LocalnetOptions {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let k = KeygenOptions::new("");
+        LocalnetOptions {
+            dir: dir.into(),
+            committee_size: k.committee_size,
+            fault_bound: k.fault_bound,
+            provers: k.provers,
+            base_port: k.base_port,
+            gpu: false,
+            execution: k.execution,
+            program: None,
+            binary: None,
+        }
+    }
+}
+
+/// A process of a localnet, as `<dir>/localnet.json` keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProcess {
+    pub name: String,
+    pub url: String,
+    pub binary: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// A localnet. Its processes outlive this: [`LocalnetHandle::down`] stops them, or `localnet down` in another process.
+#[derive(Clone, Debug)]
+pub struct LocalnetHandle {
+    pub dir: PathBuf,
+    pub manifest: NetworkManifest,
+    pub processes: Vec<LocalProcess>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessStatus {
+    pub name: String,
+    pub url: String,
+    pub pid: Option<i32>,
+    pub alive: bool,
+    pub healthy: bool,
+    /// What `/status` answered.
+    pub telemetry: Option<serde_json::Value>,
+}
+
+fn pid_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join("pids").join(format!("{name}.pid"))
+}
+
+fn log_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join("logs").join(format!("{name}.log"))
+}
+
+fn read_pid(path: &Path) -> Option<i32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok().filter(|p| *p > 1)
+}
+
+/// The command line of a running process; `None` when it has ended. A child of this process that ended is reaped.
+fn command_line(pid: i32) -> Option<String> {
+    let mut status = 0;
+    // SAFETY: `status` is a valid place for the result, and a process that is no child of this one is left alone.
+    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+        return None;
+    }
+    let out = Command::new("ps").args(["-ww", "-o", "stat=,args=", "-p", &pid.to_string()]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (state, args) = text.trim().split_once(char::is_whitespace)?;
+    (!state.starts_with('Z')).then(|| args.trim().to_owned())
+}
+
+/// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
+fn ours(args: &str, dir: &Path) -> bool {
+    args.contains("solana-squared") && [" l1-server ", " node "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+}
+
+fn canonical(dir: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn log_tail(dir: &Path, name: &str) -> String {
+    let text = fs::read(log_file(dir, name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(30)..].join("\n")
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build()
+}
+
+fn healthy(agent: &ureq::Agent, url: &str) -> bool {
+    agent.get(&format!("{url}/health")).call().is_ok()
+}
+
+fn processes_of(dir: &Path) -> Result<Vec<LocalProcess>, String> {
+    let path = dir.join("localnet.json");
+    let text = fs::read(&path).map_err(|e| format!("{}: {e} (no localnet was started there)", path.display()))?;
+    serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+impl LocalnetHandle {
+    /// The localnet that was started in `dir`.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let dir = canonical(dir)?;
+        Ok(LocalnetHandle { manifest: NetworkManifest::load(dir.join("network.toml"))?, processes: processes_of(&dir)?, dir })
+    }
+
+    fn process(&self, name: &str) -> Result<&LocalProcess, String> {
+        self.processes.iter().find(|p| p.name == name).ok_or_else(|| format!("no process {name} in this localnet"))
+    }
+
+    pub fn pid(&self, name: &str) -> Option<i32> {
+        read_pid(&pid_file(&self.dir, name))
+    }
+
+    /// Start a process, the leader of its own group, and write its number down.
+    fn spawn(&self, p: &LocalProcess) -> Result<(), String> {
+        use std::os::unix::process::CommandExt as _;
+        if let Some(pid) = self.pid(&p.name)
+            && command_line(pid).is_some_and(|a| ours(&a, &self.dir))
+        {
+            return Err(format!("{} runs already, as {pid}", p.name));
+        }
+        let log = fs::OpenOptions::new().create(true).append(true).open(log_file(&self.dir, &p.name)).map_err(|e| format!("{}'s log: {e}", p.name))?;
+        let errors = log.try_clone().map_err(|e| e.to_string())?;
+        let child = Command::new(&p.binary)
+            .args(&p.args)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(errors)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("{}: {e}", p.binary.display()))?;
+        fs::write(pid_file(&self.dir, &p.name), format!("{}\n", child.id())).map_err(|e| format!("{}'s pid: {e}", p.name))
+    }
+
+    /// Wait until each of `names` answers; an error, with the end of its log, once one has ended.
+    fn wait_healthy(&self, names: &[&str]) -> Result<(), String> {
+        let (agent, begun) = (agent(), Instant::now());
+        for name in names {
+            let p = self.process(name)?;
+            while !healthy(&agent, &p.url) {
+                if self.pid(name).and_then(command_line).is_none() {
+                    return Err(format!("{name} ended before it answered:\n{}", log_tail(&self.dir, name)));
+                }
+                if begun.elapsed() > READY_WITHIN {
+                    return Err(format!("{name} does not answer {}/health:\n{}", p.url, log_tail(&self.dir, name)));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // Something else may have answered on the port of one that could not take it.
+        match names.iter().find(|n| self.pid(n).and_then(command_line).is_none()) {
+            Some(n) => Err(format!("{n} ended, and something else answers in its place:\n{}", log_tail(&self.dir, n))),
+            None => Ok(()),
+        }
+    }
+
+    /// Start a process that was stopped or killed, on the files it left, and wait until it answers.
+    pub fn start(&self, name: &str) -> Result<(), String> {
+        self.spawn(self.process(name)?)?;
+        self.wait_healthy(&[name])
+    }
+
+    /// Stop one process as `localnet down` does.
+    pub fn stop(&self, name: &str) -> Result<(), String> {
+        self.process(name)?;
+        end(&self.dir, name, libc::SIGTERM).map(|_| ())
+    }
+
+    /// End one process at once, as a power cut would.
+    pub fn kill(&self, name: &str) -> Result<(), String> {
+        self.process(name)?;
+        end(&self.dir, name, libc::SIGKILL).map(|_| ())
+    }
+
+    pub fn status(&self) -> Result<Vec<ProcessStatus>, String> {
+        localnet_status(&self.dir)
+    }
+
+    pub fn down(&self) -> Result<(), String> {
+        localnet_down(&self.dir).map(|_| ())
+    }
+}
+
+/// End the process whose number is in `<dir>/pids/<name>.pid`, with its group, and remove the file. What was done, in words.
+fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
+    let file = pid_file(dir, name);
+    let Some(pid) = read_pid(&file) else {
+        return Err(format!("{} holds no process number", file.display()));
+    };
+    let done = |what: String| fs::remove_file(&file).map(|()| what).map_err(|e| format!("{}: {e}", file.display()));
+    match command_line(pid) {
+        None => return done(format!("{name} ({pid}) had ended")),
+        Some(a) if !ours(&a, dir) => return done(format!("{name} had ended: {pid} is another program's now, and was left alone")),
+        Some(_) => {}
+    }
+    // SAFETY: a plain system call. The process leads its own group, which `spawn` made, and was just seen to be one of this localnet's.
+    let send = |signal: i32| unsafe { libc::kill(-pid, signal) == 0 || libc::kill(pid, signal) == 0 };
+    if !send(signal) && command_line(pid).is_some() {
+        return Err(format!("{name} ({pid}): {}", std::io::Error::last_os_error()));
+    }
+    let gone = |within: Duration| {
+        let begun = Instant::now();
+        while command_line(pid).is_some_and(|a| ours(&a, dir)) {
+            if begun.elapsed() > within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    if gone(ENDS_WITHIN) {
+        return done(format!("{name} ({pid}) stopped"));
+    }
+    send(libc::SIGKILL);
+    if gone(ENDS_WITHIN) { done(format!("{name} ({pid}) did not stop within {ENDS_WITHIN:?} and was killed")) } else { Err(format!("{name} ({pid}) does not end")) }
+}
+
+/// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. When this returns they all answer; on an error
+/// none is left running.
+pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
+    let program = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from)).ok_or("--program, or $SOLANA_SQUARED_SBF_SO, names solana_squared_sbf.so")?;
+    let program = canonical(&program)?;
+    let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
+        Some(b) => canonical(&b)?,
+        None => std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?,
+    };
+    fs::create_dir_all(&o.dir).map_err(|e| format!("{}: {e}", o.dir.display()))?;
+    let dir = canonical(&o.dir)?;
+    if dir.join("wal").exists() || dir.join("localnet.json").exists() {
+        return Err(format!("{} has had a localnet. Its L1 ended with it, and the nodes' logs are of that one: use a new directory", dir.display()));
+    }
+    let network = dir.join("network.toml");
+    if !network.exists() {
+        generate_cluster_configs(&KeygenOptions {
+            committee_size: o.committee_size,
+            fault_bound: o.fault_bound,
+            provers: o.provers,
+            base_port: o.base_port,
+            gpu: o.gpu,
+            execution: o.execution.clone(),
+            ..KeygenOptions::new(&dir)
+        })?;
+    }
+    let manifest = NetworkManifest::load(&network)?;
+    let l1_addr = manifest.l1_rpc_url.strip_prefix("http://127.0.0.1:").map(|port| format!("127.0.0.1:{}", port.trim_end_matches('/')));
+    let l1_addr = l1_addr.ok_or_else(|| format!("a localnet has its own L1, and this network's is {}", manifest.l1_rpc_url))?;
+    let word = |p: &Path| p.to_string_lossy().into_owned();
+    let process = |name: String, url: String, args: Vec<String>| LocalProcess { name, url, binary: binary.clone(), args };
+    let mut processes = vec![process(
+        "l1-server".into(),
+        format!("http://{l1_addr}"),
+        ["l1-server", "--bind-addr", &l1_addr, "--program", &word(&program), "--manifest", &word(&network), "--bootstrap-keys-dir", &word(&dir.join("keys"))]
+            .map(String::from)
+            .to_vec(),
+    )];
+    let provers = (0..).take_while(|j| dir.join(format!("prover-{j}.toml")).exists()).count() as u32;
+    for (role, index) in nodes(manifest.members.len() as u32, provers) {
+        let name = node_name(role, index);
+        let path = dir.join(format!("{name}.toml"));
+        let config = RoleConfig::load(&path)?;
+        processes.push(process(name, format!("http://{}", config.bind_addr), vec!["node".into(), "--config".into(), word(&path)]));
+    }
+    // A port that is taken would answer for the process that wanted it.
+    for p in &processes {
+        let addr = p.url.trim_start_matches("http://");
+        std::net::TcpListener::bind(addr).map_err(|e| format!("{} cannot listen at {addr}: {e}", p.name))?;
+    }
+    for sub in ["pids", "logs"] {
+        fs::create_dir_all(dir.join(sub)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text = serde_json::to_vec_pretty(&processes).map_err(|e| e.to_string())?;
+    fs::write(dir.join("localnet.json"), text).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let net = LocalnetHandle { dir, manifest, processes };
+    let started = (|| {
+        let (l1, rest) = net.processes.split_first().ok_or("no processes")?;
+        net.spawn(l1)?;
+        net.wait_healthy(&[&l1.name])?;
+        rest.iter().try_for_each(|p| net.spawn(p))?;
+        net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
+    })();
+    match started {
+        Ok(()) => Ok(net),
+        Err(e) => match net.down() {
+            Ok(()) => Err(e),
+            Err(left) => Err(format!("{e}\nand then: {left}")),
+        },
+    }
+}
+
+/// Which processes of the localnet in `dir` run and answer, and what they say of themselves.
+pub fn localnet_status(dir: &Path) -> Result<Vec<ProcessStatus>, String> {
+    let (dir, agent) = (canonical(dir)?, agent());
+    let of = |p: LocalProcess| {
+        let pid = read_pid(&pid_file(&dir, &p.name));
+        let alive = pid.and_then(command_line).is_some_and(|a| ours(&a, &dir));
+        let telemetry = || agent.get(&format!("{}/status", p.url)).call().ok()?.into_json().ok();
+        ProcessStatus { alive, healthy: alive && healthy(&agent, &p.url), telemetry: if alive { telemetry() } else { None }, pid, name: p.name, url: p.url }
+    };
+    Ok(processes_of(&dir)?.into_iter().map(of).collect())
+}
+
+/// Stop every process whose number is under `<dir>/pids`, the nodes before the L1 they write to: what was done about each.
+pub fn localnet_down(dir: &Path) -> Result<Vec<String>, String> {
+    let dir = canonical(dir)?;
+    let mut names: Vec<String> = match fs::read_dir(dir.join("pids")) {
+        Ok(files) => files.flatten().filter_map(|f| Some(f.file_name().to_str()?.strip_suffix(".pid")?.to_owned())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    names.sort_by_key(|n| (n == "l1-server", n.clone()));
+    // One that does not end keeps none of the others running.
+    let (done, left): (Vec<_>, Vec<_>) = names.iter().map(|n| end(&dir, n, libc::SIGTERM)).partition(Result::is_ok);
+    let words = |l: Vec<Result<String, String>>| l.into_iter().map(|r| r.unwrap_or_else(|e| e)).collect::<Vec<_>>();
+    if left.is_empty() { Ok(words(done)) } else { Err(words(left).join("\n")) }
+}
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

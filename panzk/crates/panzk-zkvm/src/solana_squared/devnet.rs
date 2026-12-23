@@ -66,6 +66,11 @@ solana_program_runtime::declare_process_instruction!(Ed25519Precompile, 1, |invo
     ed25519_precompile(&data).ok_or(solana_program_runtime::__private::InstructionError::Custom(2))
 });
 
+/// Give `svm` the Ed25519 precompile, at its address.
+pub fn add_ed25519(svm: &mut LiteSVM) {
+    svm.add_builtin(ED25519, Ed25519Precompile::register);
+}
+
 /// The precompile's instruction for signatures on messages.
 fn ed25519_ix(signed: &[(Address, [u8; 64], Vec<u8>)]) -> Instruction {
     let mut data = vec![signed.len() as u8, 0];
@@ -158,7 +163,7 @@ impl Devnet {
     pub fn open(so: &[u8], genesis: &Digest, execution: [u8; 32]) -> Result<Self, String> {
         let mut svm = LiteSVM::new();
         svm.add_program(PROGRAM, so).map_err(|e| format!("the vault program: {e:?}"))?;
-        svm.add_builtin(ED25519, Ed25519Precompile::register);
+        add_ed25519(&mut svm);
         let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));
         for k in [&payer, &operator] {
             units(svm.airdrop(&k.pubkey(), 100_000_000_000_000))?;

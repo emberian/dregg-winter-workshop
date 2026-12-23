@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Clean TOML configuration schemas (`network.toml`, per-role `*.toml`, bare-metal `cluster.toml`),
+//! `0600` keypair/secret file I/O, and `Solana² Cipherclerk` `/network` JSON projection.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::ValueEnum;
+use dsig_binfield::BinZkProfile;
+use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
+use ed25519_dalek::SigningKey;
+use panzk_zkvm::solana_squared::blind_seq::Registration;
+use panzk_zkvm::solana_squared::economics::{Prices, Risk};
+use panzk_zkvm::solana_squared::evidence::StepChain;
+use panzk_zkvm::solana_squared::solana_key;
+use panzk_zkvm::solana_squared::step::{self, wide};
+use serde::{Deserialize, Serialize};
+use solana_keypair::Keypair;
+
+/// Composable node role selectable via `--role` or `role.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleKind {
+    Sequencer,
+    Committee,
+    Prover,
+    Watchtower,
+    LightClient,
+}
+
+impl RoleKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoleKind::Sequencer => "sequencer",
+            RoleKind::Committee => "committee",
+            RoleKind::Prover => "prover",
+            RoleKind::Watchtower => "watchtower",
+            RoleKind::LightClient => "light-client",
+        }
+    }
+}
+
+/// How L1 validates settled batches for this vault (`bridge_vault::V_EXECUTION`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum L1ExecutionKind {
+    /// Vault trusts a `(t, N)` committee quorum (`V_EXECUTION == [0; 32]`).
+    CommitteeFastPath,
+    /// L1 executes the step ledger's items directly (`RUN_OPEN` + `RUN_ITEMS`).
+    StepLedgerRun,
+    /// L1 verifies transparent `SemVm` proofs over `GF(2^192)` (`CHECK_*`) and establishes claims (`CLAIMS_*`).
+    L1ZkProof {
+        room: String,
+        #[serde(default)]
+        floors_enabled: bool,
+    },
+}
+
+/// One committee member's public identity, network endpoint, and epoch-0 `pqtr-sched` registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberManifestEntry {
+    pub index: u32,
+    pub ed25519_pubkey_hex: String,
+    pub endpoint: String,
+    pub registration_hex: String,
+}
+
+/// Genesis parameters for the public `ProofFission` pool, `ShieldedAmm` (`DRGPOOL5`) account, and devnet faucet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisPoolConfig {
+    pub pool_address_hex: String,
+    pub notes_address_hex: String,
+    pub faucet_pubkey_hex: String,
+    pub usd_asset: u64,
+    pub pool_fee_parts: u64,
+    pub pool_lamports: u64,
+    pub pool_tokens: u64,
+    pub faucet_lamports: u64,
+    pub faucet_tokens: u64,
+    pub shielded_slack: [u64; 2],
+    pub shielded_floor: u64,
+    /// Slots of a nullifier epoch of the shielded account.
+    #[serde(default = "default_epoch_slots")]
+    pub epoch_slots: u64,
+}
+
+fn default_epoch_slots() -> u64 {
+    16
+}
+
+/// Shared cluster genesis and L1 anchor (`network.toml`), readable by all roles and wallets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkManifest {
+    pub name: String,
+    pub program_id_hex: String,
+    pub vault_address_hex: String,
+    pub authority_pubkey_hex: String,
+    pub namespace_hex: String,
+    pub dregg_mint_hex: String,
+    pub bond_account_hex: String,
+    pub operator_tokens_hex: String,
+    pub finder_tokens_hex: String,
+    /// Who owns the account `finder_tokens_hex`, which a slash's bounty goes to.
+    #[serde(default)]
+    pub finder_pubkey_hex: String,
+    pub operator_pubkey_hex: String,
+    pub lease_slots: u64,
+    pub unbond_slots: u64,
+    pub min_bond: u64,
+    pub wind_slots: u64,
+    pub ticket_bits: u8,
+    pub max_rounds: u8,
+    pub max_seqs_per_epoch: u64,
+    pub profile: String,
+    pub execution: L1ExecutionKind,
+    /// Full 156-byte `Handoff::to_bytes()` anchor in hex.
+    pub handoff_hex: String,
+    /// 50-byte `StepChain::digest()` in hex.
+    pub chain_digest_hex: String,
+    /// 32-byte `StepChain::instance()` in hex.
+    pub step_instance_hex: String,
+    pub l1_rpc_url: String,
+    pub sequencer_url: String,
+    pub light_client_url: String,
+    /// Where watchtowers take gossiped promises. They need no address here to watch L1.
+    #[serde(default)]
+    pub watchtower_urls: Vec<String>,
+    pub members: Vec<MemberManifestEntry>,
+    #[serde(default)]
+    pub genesis_pool: Option<GenesisPoolConfig>,
+    /// `step::Ledger::to_snapshot_bytes()` in hex.
+    pub genesis_ledger_hex: String,
+}
+
+pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
+    let bytes = hex::decode(s.trim()).map_err(|e| format!("{field}: invalid hex ({e})"))?;
+    bytes.try_into().map_err(|v: Vec<u8>| format!("{field}: expected {N} bytes, got {}", v.len()))
+}
+
+impl NetworkManifest {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("serialize network.toml: {e}"))?;
+        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    pub fn program_id(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("program_id_hex", &self.program_id_hex)
+    }
+
+    pub fn vault_address(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("vault_address_hex", &self.vault_address_hex)
+    }
+
+    pub fn authority_pubkey(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("authority_pubkey_hex", &self.authority_pubkey_hex)
+    }
+
+    pub fn namespace(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("namespace_hex", &self.namespace_hex)
+    }
+
+    pub fn dregg_mint(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("dregg_mint_hex", &self.dregg_mint_hex)
+    }
+
+    pub fn bond_account(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("bond_account_hex", &self.bond_account_hex)
+    }
+
+    pub fn operator_tokens(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("operator_tokens_hex", &self.operator_tokens_hex)
+    }
+
+    pub fn finder_tokens(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("finder_tokens_hex", &self.finder_tokens_hex)
+    }
+
+    pub fn finder_pubkey(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("finder_pubkey_hex", &self.finder_pubkey_hex)
+    }
+
+    pub fn operator_pubkey(&self) -> Result<[u8; 32], String> {
+        decode_hex_exact("operator_pubkey_hex", &self.operator_pubkey_hex)
+    }
+
+    pub fn bin_profile(&self) -> BinZkProfile {
+        match self.profile.to_ascii_lowercase().as_str() {
+            "standard128" => BinZkProfile::Standard128,
+            _ => BinZkProfile::Everyday80,
+        }
+    }
+
+    pub fn handoff(&self) -> Result<Handoff, String> {
+        let raw = decode_hex_exact::<HANDOFF_BYTES>("handoff_hex", &self.handoff_hex)?;
+        if raw[..8] != HANDOFF_TAG[..] {
+            return Err("handoff_hex: bad SSQHAND1 tag".into());
+        }
+        let instance: [u8; 32] = raw[8..40].try_into().expect("32 bytes");
+        let body: &[u8; HANDOFF_BODY] = raw[40..].try_into().expect("body");
+        let h = Handoff::from_body(instance, body);
+        if !h.numbers_sound() {
+            return Err("handoff_hex: unsound (n, f, q) quorum parameters".into());
+        }
+        Ok(h)
+    }
+
+    pub fn step_chain(&self) -> Result<StepChain, String> {
+        let vault = self.vault_address()?;
+        Ok(StepChain {
+            id: solana_key(&vault),
+            profile: self.bin_profile(),
+            solana: None,
+            floors: None,
+        })
+    }
+
+    pub fn genesis_ledger(&self) -> Result<step::Ledger, String> {
+        let bytes = hex::decode(self.genesis_ledger_hex.trim()).map_err(|e| format!("genesis_ledger_hex: {e}"))?;
+        step::Ledger::from_snapshot_bytes(&bytes).ok_or_else(|| "genesis_ledger_hex: corrupt or mismatched ledger snapshot".into())
+    }
+
+    pub fn member_pubkeys(&self) -> Result<Vec<[u8; 32]>, String> {
+        self.members
+            .iter()
+            .map(|m| decode_hex_exact("ed25519_pubkey_hex", &m.ed25519_pubkey_hex))
+            .collect()
+    }
+
+    pub fn member_registrations(&self) -> Result<Vec<Registration>, String> {
+        self.members
+            .iter()
+            .map(|m| {
+                let raw = hex::decode(m.registration_hex.trim()).map_err(|e| format!("member {} registration_hex: {e}", m.index))?;
+                crate::wire::decode_registration(&raw).ok_or_else(|| format!("member {} registration_hex: malformed", m.index))
+            })
+            .collect()
+    }
+
+    /// Exact `Network` JSON expected by `Solana² Cipherclerk` (`dreggference/web/wallet-ext/src/wallet.ts` `readNetwork`).
+    pub fn cipherclerk_network_json(&self, rpc_override: Option<&str>, seq_override: Option<&str>) -> Result<serde_json::Value, String> {
+        let bridge = self.program_id()?;
+        let vault = self.vault_address()?;
+        let step_chain = self.step_chain()?;
+        let instance: [u8; 32] = wide(&step_chain.instance())[..32].try_into().expect("32 bytes");
+        let handoff = self.handoff()?;
+        let _ = digest50_framed; // keep framing domain import clean
+        Ok(serde_json::json!({
+            "name": self.name,
+            "rpc": rpc_override.unwrap_or(&self.light_client_url),
+            "sequencer": seq_override.unwrap_or(&self.sequencer_url),
+            "bridge": hex::encode(bridge),
+            "vault": hex::encode(vault),
+            "chain": hex::encode(step_chain.digest()),
+            "instance": hex::encode(instance),
+            "anchor": hex::encode(handoff.to_bytes()),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskToml {
+    pub audit_bps: u16,
+    pub price: u64,
+    pub haircut_bps: u16,
+}
+
+impl Default for RiskToml {
+    fn default() -> Self {
+        RiskToml {
+            audit_bps: 10_000,
+            price: 1_000_000_000,
+            haircut_bps: 1_000,
+        }
+    }
+}
+
+impl From<RiskToml> for Risk {
+    fn from(r: RiskToml) -> Self {
+        Risk {
+            audit_bps: r.audit_bps,
+            price: r.price,
+            haircut_bps: r.haircut_bps,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricesToml {
+    pub byte: u64,
+    pub bit: u64,
+    pub margin: u64,
+    pub seat_bps: u16,
+}
+
+impl Default for PricesToml {
+    fn default() -> Self {
+        PricesToml {
+            byte: 1,
+            bit: 1,
+            margin: 1_000,
+            seat_bps: 5_000,
+        }
+    }
+}
+
+impl PricesToml {
+    pub fn as_prices(&self) -> Prices {
+        Prices {
+            byte: self.byte,
+            bit: self.bit,
+            margin: self.margin,
+        }
+    }
+}
+
+/// Per-node TOML configuration (`sequencer.toml`, `committee-i.toml`, `prover-i.toml`, `watchtower.toml`, `light-client.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleConfig {
+    pub role: RoleKind,
+    pub bind_addr: String,
+    pub wal_dir: PathBuf,
+    pub network_manifest: PathBuf,
+    /// Path to this role's own Ed25519 secret key (holding ONLY its own role key).
+    #[serde(default)]
+    pub secret_key_file: Option<PathBuf>,
+    /// Optional L1 transaction fee-payer keypair file (for Sequencer, Prover, or Watchtower submitting L1 txs).
+    #[serde(default)]
+    pub payer_key_file: Option<PathBuf>,
+    /// Committee member index `0..N` (required when `role == Committee`).
+    #[serde(default)]
+    pub member_index: Option<u32>,
+    /// Path to the 32-byte `pqtr-sched` master secret file (required when `role == Committee`).
+    #[serde(default)]
+    pub member_master_seed_file: Option<PathBuf>,
+    /// Prover worker identifier `0..M` (used when `role == Prover`).
+    #[serde(default)]
+    pub prover_id: Option<u32>,
+    #[serde(default)]
+    pub gpu: bool,
+    #[serde(default = "default_span_target")]
+    pub span_batch_target: usize,
+    #[serde(default = "default_poll_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_round_timeout_ms")]
+    pub round_timeout_ms: u64,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub risk: RiskToml,
+    #[serde(default)]
+    pub prices: PricesToml,
+    #[serde(default)]
+    pub certs_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub sbf_program_path: Option<PathBuf>,
+}
+
+fn default_span_target() -> usize {
+    1
+}
+
+fn default_poll_ms() -> u64 {
+    100
+}
+
+fn default_round_timeout_ms() -> u64 {
+    1_500
+}
+
+impl RoleConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("serialize role config: {e}"))?;
+        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+}
+
+/// Bare-metal host assignment inside `cluster.toml` for `solana-squared deploy-systemd`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterNodeSpec {
+    pub unit_name: String,
+    pub role: RoleKind,
+    pub ssh_host: String,
+    pub ssh_user: String,
+    pub bind_addr: String,
+    pub public_url: String,
+    pub remote_dir: String,
+    #[serde(default)]
+    pub member_index: Option<u32>,
+    #[serde(default)]
+    pub prover_id: Option<u32>,
+    #[serde(default)]
+    pub gpu: bool,
+}
+
+/// Bare-metal multi-host cluster deployment manifest (`cluster.toml`) — zero Kubernetes, zero Docker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterManifest {
+    pub cluster_name: String,
+    pub l1_rpc_url: String,
+    pub binary_path: PathBuf,
+    pub network_manifest: PathBuf,
+    pub fault_bound: u32,
+    pub nodes: Vec<ClusterNodeSpec>,
+}
+
+impl ClusterManifest {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("serialize cluster manifest: {e}"))?;
+        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+    }
+}
+
+/// Write a 32-byte secret (hex-encoded) with strict `0600` owner-only permissions on Unix.
+pub fn write_secret_0600(path: impl AsRef<Path>, secret: &[u8; 32]) -> Result<(), String> {
+    let p = path.as_ref();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let hex_line = format!("{}\n", hex::encode(secret));
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(p)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        f.write_all(hex_line.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
+        f.sync_all().map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(p, hex_line).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// Load a 32-byte secret seed from either:
+/// - a 64-char hex file (`write_secret_0600`),
+/// - a Solana CLI 64-byte JSON keypair array `[b0, b1, ..., b63]` (taking the 32-byte secret scalar seed),
+/// - or raw 32 bytes.
+pub fn load_secret_32(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
+    let p = path.as_ref();
+    let raw = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if raw.len() == 32 {
+        return Ok(raw.try_into().expect("32 bytes"));
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') {
+        let arr: Vec<u8> = serde_json::from_str(trimmed).map_err(|e| format!("{}: invalid Solana JSON keypair ({e})", p.display()))?;
+        if arr.len() != 64 && arr.len() != 32 {
+            return Err(format!("{}: expected 32 or 64 bytes in JSON keypair, got {}", p.display(), arr.len()));
+        }
+        return Ok(arr[..32].try_into().expect("32 bytes"));
+    }
+    decode_hex_exact::<32>(&p.display().to_string(), trimmed)
+}
+
+pub fn load_ed25519_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, String> {
+    Ok(SigningKey::from_bytes(&load_secret_32(path)?))
+}
+
+pub fn load_solana_keypair(path: impl AsRef<Path>) -> Result<Keypair, String> {
+    Ok(Keypair::new_from_array(load_secret_32(path)?))
+}

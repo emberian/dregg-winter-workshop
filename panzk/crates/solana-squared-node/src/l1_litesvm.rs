@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! L1 in this process: `solana_squared_sbf.so` in LiteSVM behind a lock, for one process ([`InMemoryLiteSvmL1`]), or for several that
+//! speak Solana's JSON-RPC to it ([`LiteSvmRpcServer`]).
+//!
+//! The program, its accounts, its compute limits and the sizes of transactions are a cluster's. The Ed25519 precompile is a builtin
+//! that decides as Solana's does and costs one unit. The clock stands still until somebody moves it.
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::MutexGuard;
+
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use litesvm::LiteSVM;
+use panzk_zkvm::solana_squared::devnet::add_ed25519;
+use solana_account::Account as SvmAccount;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+use super::*;
+
+/// Blockhashes a transaction may name, the last ones given out, as on a cluster.
+const RECENT: usize = 300;
+/// Transactions whose outcome is remembered.
+const REMEMBERED: usize = 1 << 14;
+/// What the faucet has.
+const FAUCET: u64 = 1 << 62;
+/// What the operator's token account holds, in least bonds.
+const BONDS: u64 = 5;
+/// Lamports the payer, the operator and the authority begin with.
+const PURSE: u64 = 100_000_000_000_000;
+const MOST_BODY: usize = 1 << 20;
+
+/// What became of a transaction.
+#[derive(Clone, Debug)]
+struct Landed {
+    slot: u64,
+    err: Option<String>,
+    units: u64,
+    fee: u64,
+    logs: Vec<String>,
+}
+
+struct Svm {
+    svm: LiteSVM,
+    recent: VecDeque<Hash>,
+    landed: HashMap<Signature, Landed>,
+    order: VecDeque<Signature>,
+    last_units: u64,
+}
+
+impl Svm {
+    fn slot(&self) -> u64 {
+        self.svm.get_sysvar::<solana_clock::Clock>().slot
+    }
+
+    /// A blockhash nobody was given before.
+    fn fresh_blockhash(&mut self) -> Hash {
+        self.svm.expire_blockhash();
+        let hash = self.svm.latest_blockhash();
+        self.recent.push_back(hash);
+        if self.recent.len() > RECENT {
+            self.recent.pop_front();
+        }
+        hash
+    }
+
+    fn remember(&mut self, signature: Signature, of: Landed) {
+        self.last_units = of.units;
+        if self.landed.insert(signature, of).is_none() {
+            self.order.push_back(signature);
+        }
+        if self.order.len() > REMEMBERED
+            && let Some(old) = self.order.pop_front()
+        {
+            self.landed.remove(&old);
+        }
+    }
+
+    fn submit(&mut self, tx: VersionedTransaction) -> Result<(Signature, u64), String> {
+        encode_transaction(&tx)?;
+        let signature = *tx.signatures.first().ok_or("SignatureFailure")?;
+        if self.landed.contains_key(&signature) {
+            return Err("AlreadyProcessed".into());
+        }
+        if !self.recent.contains(tx.message.recent_blockhash()) {
+            return Err("BlockhashNotFound".into());
+        }
+        let slot = self.slot();
+        let (meta, err) = match self.svm.send_transaction(tx) {
+            Ok(meta) => (meta, None),
+            Err(e) => (e.meta, Some(format!("{:?}", e.err))),
+        };
+        // One that was turned away before it ran took no fee and may be sent again.
+        if meta.signature == signature {
+            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs });
+        }
+        err.map_or(Ok((signature, meta.compute_units_consumed)), Err)
+    }
+
+    fn airdrop(&mut self, to: &Pubkey, lamports: u64) -> Result<Signature, String> {
+        self.fresh_blockhash();
+        let slot = self.slot();
+        let meta = self.svm.airdrop(to, lamports).map_err(|e| format!("{:?}", e.err))?;
+        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs };
+        self.remember(meta.signature, landed);
+        Ok(meta.signature)
+    }
+
+    fn account(&self, key: &Pubkey) -> Option<L1Account> {
+        let a = self.svm.get_account(key).filter(|a| a.lamports > 0)?;
+        Some(L1Account { lamports: a.lamports, owner: a.owner.to_bytes(), executable: a.executable, data: a.data })
+    }
+}
+
+/// The embedded cluster, with one program.
+pub struct LiteSvmRpc {
+    svm: Mutex<Svm>,
+}
+
+impl LiteSvmRpc {
+    /// A cluster with the program `so` at `program_id`.
+    pub fn new(program_id: &Address, so: &[u8]) -> Result<Self, String> {
+        // It is `Svm::submit` that knows which blockhashes are recent: LiteSVM knows only the last, and several clients each ask for one.
+        let mut svm = LiteSVM::new().with_lamports(FAUCET).with_blockhash_check(false);
+        svm.add_program(Pubkey::new_from_array(*program_id), so).map_err(|e| format!("the vault program: {e:?}"))?;
+        add_ed25519(&mut svm);
+        Ok(LiteSvmRpc { svm: Mutex::new(Svm { svm, recent: VecDeque::new(), landed: HashMap::new(), order: VecDeque::new(), last_units: 0 }) })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Svm>, String> {
+        self.svm.lock().map_err(|_| "the embedded L1 stopped in the middle of a transaction".into())
+    }
+
+    /// Move the clock on by `slots`: the slot it is at then.
+    pub fn warp_slots(&self, slots: u64) -> Result<u64, String> {
+        let mut l = self.lock()?;
+        let to = l.slot().checked_add(slots).ok_or("a slot past the last")?;
+        l.svm.warp_to_slot(to);
+        Ok(to)
+    }
+
+    pub fn airdrop(&self, to: &Address, lamports: u64) -> Result<Signature, String> {
+        self.lock()?.airdrop(&Pubkey::new_from_array(*to), lamports)
+    }
+
+    /// Make the manifest's `$DREGG`: its mint, the vault's bond account, the operator's tokens and the finder's account.
+    fn make_dregg(&self, m: &NetworkManifest) -> Result<(), String> {
+        let (mint, supply) = (m.dregg_mint()?, m.min_bond.checked_mul(BONDS).ok_or("the least bond is too large")?);
+        let mut mint_data = vec![0; 82];
+        mint_data[36..44].copy_from_slice(&supply.to_le_bytes());
+        // Six decimals, and initialized.
+        (mint_data[44], mint_data[45]) = (6, 1);
+        let holds = |owner: Address, amount: u64| {
+            let mut d = vec![0; 165];
+            d[..32].copy_from_slice(&mint);
+            d[32..64].copy_from_slice(&owner);
+            d[64..72].copy_from_slice(&amount.to_le_bytes());
+            d[108] = 1;
+            d
+        };
+        let accounts = [
+            (mint, mint_data),
+            (m.bond_account()?, holds(m.vault_address()?, 0)),
+            (m.operator_tokens()?, holds(m.operator_pubkey()?, supply)),
+            (m.finder_tokens()?, holds(m.finder_pubkey()?, 0)),
+        ];
+        let mut l = self.lock()?;
+        for (key, data) in accounts {
+            let lamports = l.svm.minimum_balance_for_rent_exemption(data.len());
+            let account = SvmAccount { lamports, data, owner: TOKEN, executable: false, rent_epoch: u64::MAX };
+            l.svm.set_account(Pubkey::new_from_array(key), account).map_err(|e| format!("a $DREGG account: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl L1Rpc for LiteSvmRpc {
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        let l = self.lock()?;
+        Ok(keys.iter().map(|k| l.account(k)).collect())
+    }
+
+    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.lock()?.account(key).map(|mut a| {
+            a.data.truncate(len);
+            a.data
+        }))
+    }
+
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        Ok(self.lock()?.svm.minimum_balance_for_rent_exemption(len))
+    }
+
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        Ok(self.lock()?.fresh_blockhash())
+    }
+
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, String> {
+        self.lock()?.submit(tx.clone()).map(|(_, units)| units)
+    }
+}
+
+/// L1 for one process.
+pub type InMemoryLiteSvmL1 = VaultClient<LiteSvmRpc>;
+
+impl VaultClient<LiteSvmRpc> {
+    /// A new L1 with the program `so_bytes`, the manifest's `$DREGG` and its vault, opened in the genesis state, the operator bonded.
+    pub fn open_from_manifest(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair) -> Result<Self, String> {
+        let rpc = LiteSvmRpc::new(&manifest.program_id()?, so_bytes)?;
+        for k in [&payer, &operator, &authority] {
+            rpc.airdrop(&k.pubkey().to_bytes(), PURSE)?;
+        }
+        rpc.make_dregg(manifest)?;
+        let l1 = Self::new(Arc::new(rpc), manifest, Some(Arc::new(payer)), Some(Arc::new(operator)))?;
+        l1.open_and_bond(manifest, &authority)?;
+        Ok(l1)
+    }
+
+    /// Move the clock on by `slots`: the slot it is at then.
+    pub fn warp_slots(&self, slots: u64) -> Result<u64, String> {
+        self.rpc.warp_slots(slots)
+    }
+
+    pub fn airdrop(&self, pubkey: &Address, lamports: u64) -> Result<(), String> {
+        self.rpc.airdrop(pubkey, lamports).map(|_| ())
+    }
+}
+
+// --- JSON-RPC ---
+
+const PARAMS: i64 = -32602;
+const FAILED: i64 = -32002;
+
+type Reply = Result<Value, (i64, String)>;
+
+fn bad(why: impl Into<String>) -> (i64, String) {
+    (PARAMS, why.into())
+}
+
+fn broken(why: String) -> (i64, String) {
+    (-32603, why)
+}
+
+fn key_of(v: &Value) -> Result<Pubkey, (i64, String)> {
+    let bytes = v.as_str().and_then(|s| bs58::decode(s).into_vec().ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+    bytes.map(Pubkey::new_from_array).ok_or_else(|| bad("not an address"))
+}
+
+fn number(v: &Value) -> Result<u64, (i64, String)> {
+    v.as_u64().ok_or_else(|| bad("not a number"))
+}
+
+fn account_json(a: Option<L1Account>, config: &Value) -> Reply {
+    if !matches!(config["encoding"].as_str(), Some("base64" | "jsonParsed")) {
+        return Err(bad("accounts are served in base64"));
+    }
+    let Some(a) = a else { return Ok(Value::Null) };
+    let space = a.data.len();
+    let data = match &config["dataSlice"] {
+        Value::Null => &a.data[..],
+        s => {
+            let (from, len) = (number(&s["offset"])? as usize, number(&s["length"])? as usize);
+            let from = from.min(space);
+            &a.data[from..from.saturating_add(len).min(space)]
+        }
+    };
+    Ok(json!({
+        "data": [BASE64.encode(data), "base64"], "executable": a.executable, "lamports": a.lamports,
+        "owner": bs58::encode(a.owner).into_string(), "rentEpoch": u64::MAX, "space": space,
+    }))
+}
+
+impl LiteSvmRpc {
+    fn method(&self, method: &str, p: &Value) -> Reply {
+        let mut l = self.lock().map_err(broken)?;
+        let slot = l.slot();
+        let with = |value: Value| Ok(json!({ "context": { "slot": slot }, "value": value }));
+        match method {
+            "getHealth" => Ok(json!("ok")),
+            "getVersion" => Ok(json!({ "solana-core": "2.1.0", "feature-set": 1 })),
+            "getSlot" | "getBlockHeight" => Ok(json!(slot)),
+            "getLatestBlockhash" => {
+                let hash = l.fresh_blockhash().to_string();
+                with(json!({ "blockhash": hash, "lastValidBlockHeight": slot + 150 }))
+            }
+            "getBalance" => with(json!(l.account(&key_of(&p[0])?).map_or(0, |a| a.lamports))),
+            "getMinimumBalanceForRentExemption" => Ok(json!(l.svm.minimum_balance_for_rent_exemption(number(&p[0])? as usize))),
+            "getAccountInfo" => with(account_json(l.account(&key_of(&p[0])?), &p[1])?),
+            "getMultipleAccounts" => {
+                let keys = p[0].as_array().filter(|k| k.len() <= MOST_ACCOUNTS).ok_or_else(|| bad("a list of at most 100 addresses"))?;
+                with(keys.iter().map(|k| account_json(l.account(&key_of(k)?), &p[1])).collect::<Result<Vec<_>, _>>()?.into())
+            }
+            "requestAirdrop" => {
+                let signature = l.airdrop(&key_of(&p[0])?, number(&p[1])?).map_err(|e| (FAILED, e))?;
+                Ok(json!(signature.to_string()))
+            }
+            "sendTransaction" => {
+                let text = p[0].as_str().ok_or_else(|| bad("a transaction is a string"))?;
+                let bytes = match p[1]["encoding"].as_str() {
+                    Some("base64") => BASE64.decode(text).map_err(|e| bad(format!("not base64: {e}")))?,
+                    None | Some("base58") => bs58::decode(text).into_vec().map_err(|e| bad(format!("not base58: {e}")))?,
+                    Some(e) => return Err(bad(format!("no encoding {e}"))),
+                };
+                let (signature, _) = l.submit(decode_transaction(&bytes).map_err(bad)?).map_err(|e| (FAILED, e))?;
+                Ok(json!(signature.to_string()))
+            }
+            "getSignatureStatuses" => {
+                let list = p[0].as_array().filter(|k| k.len() <= 256).ok_or_else(|| bad("a list of at most 256 signatures"))?;
+                let status = |s: &Value| {
+                    let signature = s.as_str().and_then(|s| s.parse::<Signature>().ok()).ok_or_else(|| bad("not a signature"))?;
+                    Ok(l.landed.get(&signature).map_or(Value::Null, |t| {
+                        let of = t.err.as_ref().map_or_else(|| json!({ "Ok": null }), |e| json!({ "Err": e }));
+                        json!({ "slot": t.slot, "confirmations": null, "err": t.err, "status": of, "confirmationStatus": "finalized" })
+                    }))
+                };
+                with(list.iter().map(status).collect::<Result<Vec<_>, (i64, String)>>()?.into())
+            }
+            // The outcome; the transaction's bytes are not kept.
+            "getTransaction" => {
+                let signature = p[0].as_str().and_then(|s| s.parse::<Signature>().ok()).ok_or_else(|| bad("not a signature"))?;
+                Ok(l.landed.get(&signature).map_or(Value::Null, |t| {
+                    json!({ "slot": t.slot, "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs } })
+                }))
+            }
+            "solanasquared_warpSlots" => {
+                drop(l);
+                self.warp_slots(number(&p[0])?).map(|s| json!(s)).map_err(bad)
+            }
+            "solanasquared_getLastUnits" => Ok(json!(l.last_units)),
+            _ => Err((-32601, format!("no method {method}"))),
+        }
+    }
+
+    fn one(&self, call: &Value) -> Value {
+        let id = call["id"].clone();
+        let r = match call["method"].as_str() {
+            Some(m) => self.method(m, &call["params"]),
+            None => Err((-32600, "not a JSON-RPC request".into())),
+        };
+        match r {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        }
+    }
+
+    /// Answer the body of a JSON-RPC request, one call or a list of them.
+    pub fn answer(&self, body: &[u8]) -> Value {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Array(calls)) if !calls.is_empty() => calls.iter().map(|c| self.one(c)).collect::<Vec<_>>().into(),
+            Ok(call) => self.one(&call),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("not JSON: {e}") } }),
+        }
+    }
+}
+
+/// The embedded cluster behind HTTP, for processes that share one L1.
+pub struct LiteSvmRpcServer {
+    rpc: Arc<LiteSvmRpc>,
+    listener: TcpListener,
+}
+
+impl LiteSvmRpcServer {
+    /// Serve the cluster of `l1` at `addr`; port zero takes a free one.
+    pub async fn bind(l1: &InMemoryLiteSvmL1, addr: &str) -> Result<Self, String> {
+        Self::bind_rpc(l1.rpc.clone(), addr).await
+    }
+
+    pub async fn bind_rpc(rpc: Arc<LiteSvmRpc>, addr: &str) -> Result<Self, String> {
+        let listener = TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
+        Ok(LiteSvmRpcServer { rpc, listener })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, String> {
+        self.listener.local_addr().map_err(|e| e.to_string())
+    }
+
+    /// Serve until `stop` is done.
+    pub async fn serve(self, stop: impl Future<Output = ()>) {
+        let mut connections = tokio::task::JoinSet::new();
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                () = &mut stop => return,
+                Some(_) = connections.join_next() => {}
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let rpc = self.rpc.clone();
+                        connections.spawn(async move {
+                            let service = service_fn(move |r| respond(rpc.clone(), r));
+                            // A client that hangs up is no fault of the server's.
+                            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+                        });
+                    }
+                    // No descriptor is free: one will be.
+                    Err(e) => {
+                        eprintln!("l1-server: accept: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Serve `l1` at `addr` from a thread of its own, until the handle is dropped.
+    pub fn spawn(l1: &InMemoryLiteSvmL1, addr: &str) -> Result<RpcServerHandle, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+        let server = runtime.block_on(Self::bind(l1, addr))?;
+        let url = format!("http://{}", server.local_addr()?);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            runtime.block_on(server.serve(async {
+                let _ = stopped.await;
+            }));
+        });
+        Ok(RpcServerHandle { url, stop: Some(stop), thread: Some(thread) })
+    }
+}
+
+/// A running [`LiteSvmRpcServer`]. It stops when this is dropped.
+pub struct RpcServerHandle {
+    pub url: String,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RpcServerHandle {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn respond(rpc: Arc<LiteSvmRpc>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    let reply = |status, kind, body: Vec<u8>| {
+        let mut r = Response::new(Full::new(Bytes::from(body)));
+        *r.status_mut() = status;
+        r.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static(kind));
+        r
+    };
+    let text = |status, s: &str| reply(status, "text/plain", s.into());
+    Ok(match (request.method(), request.uri().path()) {
+        (&Method::GET, "/health") => text(StatusCode::OK, "ok"),
+        (&Method::POST, _) => match Limited::new(request.into_body(), MOST_BODY).collect().await {
+            Ok(body) => {
+                let body = body.to_bytes();
+                match tokio::task::spawn_blocking(move || rpc.answer(&body)).await {
+                    Ok(v) => reply(StatusCode::OK, "application/json", v.to_string().into_bytes()),
+                    Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                }
+            }
+            Err(e) => text(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
+        },
+        _ => text(StatusCode::METHOD_NOT_ALLOWED, "POST a JSON-RPC request"),
+    })
+}

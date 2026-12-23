@@ -35,6 +35,7 @@ members = [
     "panzk/crates/panzk-xorand",
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-zkvm",
+    "panzk/crates/solana-squared-node",
     "panzk/benchmarks/zklean_reproducible/wasm-bench",
 
     # hfhss (edition 2021)
@@ -154,6 +155,7 @@ panzk-voleith = { path = "panzk/crates/panzk-voleith" }
 panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
+solana-squared-node = { path = "panzk/crates/solana-squared-node" }
 
 bonsai-lora = { path = "hfhss/crates/bonsai-lora" }
 bonsai-model = { path = "hfhss/crates/bonsai-model" }

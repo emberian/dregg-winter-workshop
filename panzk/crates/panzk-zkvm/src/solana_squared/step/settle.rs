@@ -141,6 +141,49 @@ impl Opening {
     pub fn byte_len(&self) -> usize {
         32 * (self.siblings.len() + 2) + 40
     }
+
+    /// Canonical wire encoding of an account opening (`32 * (DEPTH + 2) + 40` bytes).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.byte_len());
+        out.extend((self.siblings.len() as u32).to_le_bytes());
+        for s in &self.siblings {
+            out.extend(s.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        for r in [&self.done, &self.registry] {
+            out.extend(r.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        for v in [self.fees, self.inbox, self.vault, self.slot, self.bond_pool] {
+            out.extend(v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode [`Self::to_bytes`].
+    pub fn from_bytes(mut b: &[u8]) -> Option<Self> {
+        fn take_u32(b: &mut &[u8]) -> Option<u32> {
+            let (c, rest) = b.split_first_chunk::<4>()?;
+            *b = rest;
+            Some(u32::from_le_bytes(*c))
+        }
+        fn take_u64(b: &mut &[u8]) -> Option<u64> {
+            let (c, rest) = b.split_first_chunk::<8>()?;
+            *b = rest;
+            Some(u64::from_le_bytes(*c))
+        }
+        fn take_root(b: &mut &[u8]) -> Option<Root> {
+            Some([take_u64(b)?, take_u64(b)?, take_u64(b)?, take_u64(b)?])
+        }
+        let n = take_u32(&mut b)? as usize;
+        if n != DEPTH {
+            return None;
+        }
+        let siblings = (0..n).map(|_| take_root(&mut b)).collect::<Option<Vec<_>>>()?;
+        let done = take_root(&mut b)?;
+        let registry = take_root(&mut b)?;
+        let (fees, inbox, vault, slot, bond_pool) =
+            (take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?);
+        b.is_empty().then_some(Opening { siblings, done, registry, fees, inbox, vault, slot, bond_pool })
+    }
 }
 
 /// What shows a light client an account of a step ledger.

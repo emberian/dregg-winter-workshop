@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The roles that hold no promise of their own: the prover, the watchtower and the light client.
+
+use std::collections::BTreeMap;
+
+use dsig_solana_wire::bridge_vault::{Preconf, abandoned, lapsed};
+use panzk_zkvm::solana_squared::operator::{Fault, Lease, judge, signed_by};
+use panzk_zkvm::solana_squared::step::settle::header_of;
+use panzk_zkvm::solana_squared::step::narrow;
+
+use super::{
+    BroadcastTarget, Common, Effects, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, Strip, Value, WireMsg, alert, decode_hex_exact, json, keep, send,
+    strip_message, to_all, why,
+};
+use crate::book::flows_of;
+use crate::config::L1ExecutionKind;
+
+/// The number of the job in which a prover proves a lapsed batch by itself.
+const OWN_JOB: u64 = 1 << 63;
+
+// --- The prover ---
+
+/// Takes jobs from the sequencer one at a time. When the operator lets its lease lapse, anybody may settle what the committee certified:
+/// a prover gets it from the committee and does.
+pub(super) struct Worker {
+    id: u32,
+    /// The job at hand and since when.
+    busy: Option<(u64, u64)>,
+    /// The last result, for a sequencer that did not get it.
+    done: Option<(u64, WireMsg)>,
+    asked_ms: Option<u64>,
+    strips: BTreeMap<u64, Strip>,
+    /// The batch it settles itself, and when it last tried.
+    rescue: Option<(u64, u64)>,
+}
+
+fn job_id(j: &ProverJob) -> u64 {
+    match j {
+        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } => *job_id,
+    }
+}
+
+impl Worker {
+    pub(super) fn new(id: u32) -> Self {
+        Worker { id, busy: None, done: None, asked_ms: None, strips: BTreeMap::new(), rescue: None }
+    }
+
+    pub(super) fn status(&self) -> Value {
+        json!({ "prover": self.id, "job": self.busy.map(|b| b.0.to_string()), "rescues": self.rescue.map(|r| r.0) })
+    }
+
+    pub(super) fn tick(&mut self, c: &mut Common) -> Result<Effects, String> {
+        let mut out = self.rescue(c)?;
+        // A job that nothing came of is given up when the sequencer has long given it to another.
+        if self.busy.is_some_and(|(_, since)| c.now_ms.saturating_sub(since) > 2 * super::sequencer::lease_ms(c)) {
+            self.busy = None;
+        }
+        if self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
+            self.asked_ms = Some(c.now_ms);
+            out.push(send(PeerId::Sequencer, WireMsg::PollProverJob { prover_id: self.id }));
+        }
+        Ok(out)
+    }
+
+    /// Settle the next batch for an operator whose lease on it is over.
+    fn rescue(&mut self, c: &mut Common) -> Result<Effects, String> {
+        let Some(l1) = &c.l1 else { return Ok(vec![]) };
+        // As L1 decides it: the lease is over, or a slash has cleared the seat and nobody holds one.
+        let lapsed = !l1.seated || lapsed(Some(l1.deadline), None, c.l1_slot);
+        let wait = 4 * c.retry_ms();
+        if !lapsed || l1.frozen || self.rescue.is_some_and(|(s, t)| s == l1.seq && c.now_ms.saturating_sub(t) < wait) {
+            return Ok(vec![]);
+        }
+        let seq = l1.seq;
+        self.rescue = Some((seq, c.now_ms));
+        let Some(s) = self.strips.get(&seq).filter(|s| s.header.prev_state[..] == l1.state[..]) else {
+            return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
+        };
+        let (header, cert) = (s.header, s.cert.clone());
+        match &c.manifest.execution {
+            L1ExecutionKind::CommitteeFastPath => {
+                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert, as_operator: false, check_account: None })])
+            }
+            L1ExecutionKind::L1ZkProof { room, .. } => {
+                let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
+                let at = l1.place(c.env.instance)?;
+                let made = header_of(&at, l1.inbox, &header.prev_state, &header.post_state, &deposits, &exits, header.zoda).map_err(why)?;
+                if made != header {
+                    return Err("the published batch does not take L1's deposits".into());
+                }
+                let root = |d: &[u8; 50]| narrow(d).ok_or("a digest of more than 32 bytes");
+                let flows = |l: &[([u8; 50], u64)]| l.iter().map(|(k, n)| Ok((root(k)?, *n))).collect::<Result<Vec<_>, String>>();
+                let above = |e: &panzk_zkvm::solana_squared::evidence::Exit| (panzk_zkvm::solana_squared::solana_key(&e.recipient), e.amount);
+                let job = ProverJob::PermissionlessDaFallback {
+                    job_id: OWN_JOB | seq,
+                    seq,
+                    room_name: room.clone(),
+                    inst: c.env.inst,
+                    pre_root: root(&header.prev_state)?,
+                    header_bytes_hex: hex::encode(header.to_bytes()),
+                    cert_wire_hex: super::cert_to_hex(&cert),
+                    published_da_hex: hex::encode(&s.data),
+                    deposits: flows(&deposits.iter().map(|d| (d.to, d.amount)).collect::<Vec<_>>())?,
+                    exits: flows(&exits.iter().map(above).collect::<Vec<_>>())?,
+                };
+                if self.busy.is_some_and(|b| b.0 == OWN_JOB | seq) {
+                    return Ok(vec![]);
+                }
+                self.busy = Some((OWN_JOB | seq, c.now_ms));
+                Ok(vec![NodeEffect::RunProverJob(job)])
+            }
+            // The run's items are the operator's: they are not in this form in the published data.
+            L1ExecutionKind::StepLedgerRun => Ok(vec![alert("lease_lapsed", format!("batch {seq} waits for its operator: L1 runs this vault's items"))]),
+        }
+    }
+
+    pub(super) fn on_output(&mut self, _: &mut Common, o: ProverOutput) -> Result<Effects, String> {
+        let id = match &o {
+            ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } => *job_id,
+        };
+        if self.busy.is_some_and(|b| b.0 == id) {
+            self.busy = None;
+        }
+        if let (true, ProverOutput::L1TransparentSpan { first_seq, vk_words, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
+            let s = self.strips.get(first_seq).ok_or("a batch it does not have")?;
+            return Ok(vec![NodeEffect::SubmitL1(L1Action::SettleTrustlessProof {
+                header: s.header,
+                cert: s.cert.clone(),
+                as_operator: false,
+                vk_words: vk_words.clone(),
+                proof_words: proof_words.clone(),
+                deposits: deposits.clone(),
+                exits: exits.clone(),
+            })]);
+        }
+        let msg = WireMsg::SubmitProverOutput { output: o };
+        self.done = Some((id, msg.clone()));
+        self.asked_ms = None;
+        Ok(vec![send(PeerId::Sequencer, msg)])
+    }
+
+    pub(super) fn on_msg(&mut self, c: &mut Common, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
+        match msg {
+            WireMsg::ProverJobAssigned { job: None } => Ok(vec![]),
+            WireMsg::ProverJobAssigned { job: Some(job) } => {
+                if from != PeerId::Sequencer {
+                    return Err("jobs are the sequencer's to give".into());
+                }
+                let id = job_id(&job) & !OWN_JOB;
+                if let Some((_, msg)) = self.done.as_ref().filter(|d| d.0 == id) {
+                    return Ok(vec![send(from, msg.clone())]);
+                }
+                if self.busy.is_some() {
+                    return Ok(vec![]);
+                }
+                self.busy = Some((id, c.now_ms));
+                Ok(vec![NodeEffect::RunProverJob(job)])
+            }
+            WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { data_hex: Some(_), .. } => {
+                let s = Strip::read(&msg)?;
+                if self.strips.contains_key(&s.header.seq) {
+                    return Ok(vec![]);
+                }
+                c.check_strip(&s)?;
+                keep(&mut self.strips, s.header.seq, s);
+                // It may be the one it asked for.
+                self.rescue = None;
+                self.rescue(c)
+            }
+            WireMsg::DaSampleReply { .. } => Ok(vec![]),
+            _ => Err("not a message for a prover".into()),
+        }
+    }
+}
+
+// --- The watchtower ---
+
+#[derive(Default)]
+pub(super) struct Tower {
+    /// The first promise it saw of each number.
+    seen: BTreeMap<u64, (Preconf, [u8; 64])>,
+    /// A conviction it has asked L1 for.
+    convicted: Option<[(Preconf, [u8; 64]); 2]>,
+    /// The lapsed lease it has shown L1 (its deadline), and the slot in which it did.
+    lease: Option<(u64, u64)>,
+    wound: Option<u64>,
+}
+
+impl Tower {
+    pub(super) fn status(&self) -> Value {
+        json!({ "promises": self.seen.len(), "equivocation": self.convicted.is_some(), "lease_shown": self.lease.map(|l| l.0) })
+    }
+
+    fn promise(&mut self, c: &Common, p: Preconf, sig: [u8; 64]) -> Result<Effects, String> {
+        let operator = c.operator()?;
+        if p.instance != c.env.instance || !signed_by(&operator, &p.to_bytes(), &sig) {
+            return Err("not a promise of this operator".into());
+        }
+        let Some((was, by)) = self.seen.get(&p.seq) else {
+            self.seen.insert(p.seq, (p, sig));
+            return Ok(vec![]);
+        };
+        let evidence = [(*was, *by), (p, sig)];
+        if !p.conflicts(was) || self.convicted.is_some() {
+            return Ok(vec![]);
+        }
+        self.convicted = Some(evidence);
+        let detail = format!("the operator promised two batches at {}: {} and {}", p.seq, hex::encode(was.digest), hex::encode(p.digest));
+        Ok(vec![NodeEffect::SubmitL1(L1Action::SlashEquivocation { evidence }), alert("equivocation", detail)])
+    }
+
+    /// What L1 says of the operator's lease and of the vault.
+    pub(super) fn look(&mut self, c: &mut Common) -> Result<Effects, String> {
+        let Some(l1) = &c.l1 else { return Ok(vec![]) };
+        let (mut out, now) = (Vec::new(), c.l1_slot);
+        let open = l1.late || (l1.seated && l1.deadline > 0 && lapsed(Some(l1.deadline), None, now));
+        // Once a lease. If L1 still has the bond a quarter of a lease later, the transaction was lost.
+        let again = |(deadline, at): (u64, u64)| deadline != l1.deadline || now > at + (l1.lease_slots / 4).max(1);
+        if l1.bonded.saturating_add(l1.unbonding) > 0 && open && self.lease.is_none_or(again) {
+            self.lease = Some((l1.deadline, now));
+            out.push(NodeEffect::SubmitL1(L1Action::SlashLease));
+            out.push(alert("lease_lapsed", format!("batch {} was due in slot {}, and it is slot {now}", l1.seq, l1.deadline)));
+        }
+        if !l1.frozen && abandoned(l1.last_settled_slot, l1.lease_slots, l1.wind_slots, now) && self.wound.is_none_or(|at| now > at + 16) {
+            self.wound = Some(now);
+            out.push(NodeEffect::SubmitL1(L1Action::WindOut));
+            out.push(alert("wind_out", format!("no batch since slot {}", l1.last_settled_slot)));
+        }
+        Ok(out)
+    }
+
+    fn strip(&self, c: &Common, msg: &WireMsg) -> Result<Effects, String> {
+        let s = Strip::read(msg)?;
+        let (operator, signature, seq) = (c.operator()?, s.operator_sig, s.header.seq);
+        let opens = |s: &Strip| (strip_message(&s.header, &s.data, &s.availability).to_vec(), s.availability.binds(&s.header, &s.data));
+        let fault = Fault::ZodaStrip { strip: s, signature };
+        if judge(&operator, c.l1_slot, |_| Lease::default(), opens, &fault) {
+            return Ok(vec![alert("zoda_strip", format!("the operator signed data of batch {seq} that does not open under its header"))]);
+        }
+        Ok(vec![])
+    }
+
+    pub(super) fn on_msg(&mut self, c: &mut Common, msg: WireMsg) -> Result<Effects, String> {
+        match &msg {
+            WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex } => {
+                let p = Preconf { instance: decode_hex_exact("instance_hex", instance_hex)?, seq: *seq, digest: decode_hex_exact("digest_hex", digest_hex)? };
+                self.promise(c, p, decode_hex_exact("signature_hex", signature_hex)?)
+            }
+            WireMsg::PublishDaStrip { .. } => self.strip(c, &msg),
+            _ => Err("not a message for a watchtower".into()),
+        }
+    }
+}
+
+// --- The light client ---
+
+#[derive(Default)]
+pub(super) struct Follower {
+    asked_ms: u64,
+}
+
+impl Follower {
+    /// Ask for the batch L1 has and this client does not.
+    pub(super) fn tick(&mut self, c: &mut Common) -> Effects {
+        let have = c.view.as_ref().map_or(0, |v| v.header.seq + 1);
+        let behind = c.l1.as_ref().is_some_and(|l| l.seq > have);
+        if !behind || c.now_ms.saturating_sub(self.asked_ms) < 2 * c.retry_ms() {
+            return vec![];
+        }
+        self.asked_ms = c.now_ms;
+        let ask = WireMsg::SampleDa { seq: c.l1.as_ref().map_or(0, |l| l.seq - 1), include_full_data: true };
+        vec![send(PeerId::Sequencer, ask.clone()), to_all(BroadcastTarget::AllCommittee, ask)]
+    }
+
+    pub(super) fn on_msg(&mut self, c: &mut Common, msg: WireMsg) -> Result<Effects, String> {
+        match &msg {
+            WireMsg::PublishDaStrip { .. } => {
+                let s = Strip::read(&msg)?;
+                c.check_strip(&s)?;
+                if !c.follow(&s)? {
+                    return Ok(vec![]);
+                }
+                let ev = super::WsEvent::BatchCertified {
+                    seq: s.header.seq,
+                    post_state_hex: hex::encode(s.header.post_state),
+                    zoda_hex: hex::encode(s.header.zoda),
+                };
+                Ok(vec![NodeEffect::WsBroadcast(ev)])
+            }
+            WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, .. } => {
+                let (h, cert) = (super::header_of_hex(header_bytes_hex)?, super::cert_of_hex(cert_wire_hex)?);
+                let a = super::decode_availability(&super::unhex("an opening", availability_wire_hex)?).ok_or("not an opening")?;
+                if !c.certified(&h, &cert) || !a.sample_ok(&h) {
+                    return Err("a sample that does not open under a certified header".into());
+                }
+                Ok(vec![])
+            }
+            WireMsg::PreconfGossip { .. } => Ok(vec![]),
+            _ => Err("not a message for a light client".into()),
+        }
+    }
+}

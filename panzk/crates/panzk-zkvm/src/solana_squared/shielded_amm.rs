@@ -583,6 +583,44 @@ impl Shielded {
         &self.view.nullifiers
     }
 
+    /// The account from its public history: every note's commitment in order, the roots it keeps, and the nullifiers spent, in order and
+    /// each with its epoch; its nullifiers are then rolled over to `epoch`. Whoever is given these compares [`Self::commitment`] with
+    /// the ledger's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        key: ShieldedKey, inst: Root, address: Root, slot: u64, leaves: &[Hash], anchors: Vec<Hash>, spent: &[(Hash, u64)], epoch: u64,
+    ) -> Result<Self, String> {
+        if anchors.len() > ANCHORS {
+            return Err("more roots than the account keeps".into());
+        }
+        let mut s = Self::new(key, inst, address, slot);
+        s.view.add(leaves.iter().copied())?;
+        leaves.iter().try_for_each(|c| s.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
+        s.leaves = leaves.to_vec();
+        s.view.anchors = anchors;
+        let born = s.view.nullifiers.start();
+        for (nf, at) in spent {
+            s.view.advance(*at)?;
+            s.archive.advance_to(*at);
+            let tx = s.archive.spend(nf, born, *at).ok_or("a note spent before")?;
+            let inserts = s.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            s.view.spend(&[*nf], &[Routed { inserts, tx }])?;
+        }
+        s.view.advance(epoch)?;
+        s.archive.advance_to(epoch);
+        Ok(s)
+    }
+
+    /// Every nullifier block's full tree.
+    pub fn archive(&self) -> &RoutedArchive {
+        &self.archive
+    }
+
+    /// The roots notes may be spent under, newest last.
+    pub fn anchors(&self) -> &[Hash] {
+        &self.view.anchors
+    }
+
     pub fn commitment(&self) -> Root {
         self.view.commitment()
     }

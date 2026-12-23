@@ -446,3 +446,7 @@ webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 authmesh	dsig-mldsa	lib	-	-	light	-	-
 mesh-market	dregg-belt	lib	std	-	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
+ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests	light	-	--nocapture
+ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee	heavy	-	--nocapture --test-threads=1
+ssq-node	solana-squared-node	lib	-	book::tests core::sequencer::tests wal::tests	light	-	--nocapture
+ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed	light	-	--nocapture

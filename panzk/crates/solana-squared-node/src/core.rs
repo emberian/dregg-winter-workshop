@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The state machine of a node, of any of the five roles, without I/O but its log.
+//!
+//! Messages, requests, L1's state, finished proofs and time come in as [`NodeIn`], and what is to be done goes out as [`NodeEffect`]s.
+//! What a node signs or hands out is in its [`Wal`], and on the disk, before the effect that sends it is returned. So the daemons
+//! ([`crate::net`]) and the tests of partitions and crashes run the same code.
+//!
+//! **One batch.** The sequencer takes actions into a draft ([`crate::book`]), and closes it: a blind batch, whose `public` digest is of the
+//! draft's public part. The committee locks it in two votes a round; a round that ends without a lock is followed by one with the
+//! same batch and the certificate of its prevotes. The lock opens its orders. Now the batch is a function of what was locked, so its header
+//! is known before any proof, and the sequencer promises it: the digest of a [`Preconf`](dsig_solana_wire::bridge_vault::Preconf) is
+//! the digest L1 records when the batch settles. A prover proves it, each member makes the header again from the lock and the
+//! releases, checks the proofs and signs, and the batch is published and settled. The next batch is sequenced meanwhile.
+//!
+//! **What clients send and get.**
+//!
+//! * A blind order seals [`crate::book::blind_payload`] of a `TransferOrExit`, and its `fee` is
+//!   [`crate::book::blind_fee_message`]. `ReserveBlindTicket` signs `Reservation::message` for the `reservation_seq` of `Status` and is
+//!   answered at once with `{seq, ticket}`; `GetTicketKeys` with `{lane_hex, seq, round, ticket, keys}`.
+//! * A transfer inside the ledger moves two accounts, and both sign: `auth_hex`, and `signer_pubkey_hex`, have the sender's and then the
+//!   receiver's, with a comma between. A leg is signed for the slot of its batch, `next_slot` of `Status`.
+//! * Actions are answered when their batch is sequenced, with a [`PreconfReceipt`](crate::wire::PreconfReceipt); one that the ledger
+//!   refuses with an error, and the ledger is as it was. A faucet's payment, a swap and a shielded exit are answered when the batch is
+//!   certified, with the desk's JSON: `{lamports, tokens}`, `{paid, commitment}`, `{lamports}`.
+//! * The [`StepChain`](panzk_zkvm::solana_squared::evidence::StepChain) of a private child has the account's key here as its `id` and the
+//!   manifest's profile ([`crate::book::Env::child_of`]).
+
+mod committee;
+mod observer;
+mod sequencer;
+
+use dsig_binfield::{BinExt192, BinZkProfile};
+use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::wind_out;
+use panzk_zkvm::sem_vm::SemTileCounts;
+use panzk_zkvm::solana_squared::batch::{Availability, Place};
+use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member};
+use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
+use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
+use panzk_zkvm::solana_squared::step::l1::{Opening1, ROOMS, room_dir};
+use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
+use panzk_zkvm::solana_squared::step::{Ledger, Root, prove_published_da_l1_in, wide};
+use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::book::{CLEARING_FEE, DeskState, Env, unhex};
+use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
+use crate::l1::{L1Action, L1VaultSnapshot};
+use crate::wal::{ReplayState, Wal, WalRecord};
+use crate::wire::{
+    self, BinReader, BinWriter, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
+    read_claim_proof, read_op_cert, write_op_cert,
+};
+
+use committee::Seat;
+use observer::{Follower, Tower, Worker};
+use sequencer::Sequencer;
+
+pub use sequencer::Proposal;
+
+/// Logical destination for broadcast messages emitted by `NodeCore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BroadcastTarget {
+    AllCommittee,
+    AllProvers,
+    AllWatchtowers,
+    AllLightClients,
+}
+
+/// Deterministic input event fed into [`NodeCore::handle`].
+#[derive(Clone, Debug)]
+pub enum NodeIn {
+    /// Peer-to-peer protocol message received over TCP/HTTP or simulated packet router.
+    Net { from: PeerId, msg: WireMsg },
+    /// Client/Wallet HTTP or JSON-RPC request (`req_id` correlates [`NodeEffect::RpcReply`], which may come with a later event).
+    ClientRpc { req_id: u64, req: RpcRequest },
+    /// Latest L1 vault state & slot polled from `L1Adapter`.
+    L1Observed(L1VaultSnapshot),
+    /// Prover worker job completion (local worker thread/GPU or remote worker callback).
+    ProverCompleted(ProverOutput),
+    /// Monotonic timer tick (`now_ms`, current observed `l1_slot`).
+    Tick { now_ms: u64, l1_slot: u64 },
+}
+
+/// Deterministic output side-effect produced by [`NodeCore::handle`].
+#[derive(Clone, Debug)]
+pub enum NodeEffect {
+    /// Unicast a protocol message to `to`.
+    Send { to: PeerId, msg: WireMsg },
+    /// Broadcast a protocol message to all peers of `target`.
+    Broadcast { target: BroadcastTarget, msg: WireMsg },
+    /// Reply to client RPC `req_id`.
+    RpcReply { req_id: u64, resp: RpcResponse },
+    /// Push a real-time event to subscribed WebSocket clients.
+    WsBroadcast(WsEvent),
+    /// Execute a proving job (on a Prover Worker or local prover pool).
+    RunProverJob(ProverJob),
+    /// Submit an L1 transaction via `L1Adapter`.
+    SubmitL1(L1Action),
+}
+
+type Effects = Vec<NodeEffect>;
+
+fn why<E: std::fmt::Debug>(e: E) -> String {
+    format!("{e:?}")
+}
+
+fn send(to: PeerId, msg: WireMsg) -> NodeEffect {
+    NodeEffect::Send { to, msg }
+}
+
+fn to_all(target: BroadcastTarget, msg: WireMsg) -> NodeEffect {
+    NodeEffect::Broadcast { target, msg }
+}
+
+fn alert(kind: &str, detail: String) -> NodeEffect {
+    NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind: kind.into(), detail })
+}
+
+fn header_of_hex(s: &str) -> Result<Header, String> {
+    Ok(Header::from_bytes(&decode_hex_exact::<HEADER_BYTES>("a header", s)?))
+}
+
+fn digest_of(h: &Header) -> [u8; 32] {
+    h.digest(&HostKeccak256)
+}
+
+fn cert_to_hex(c: &Certificate) -> String {
+    let mut w = BinWriter::new();
+    write_op_cert(&mut w, c);
+    hex::encode(w.finish())
+}
+
+fn cert_of_hex(s: &str) -> Result<Certificate, String> {
+    let b = unhex("a certificate", s)?;
+    let mut r = BinReader::new(&b);
+    read_op_cert(&mut r).filter(|_| r.is_empty()).ok_or_else(|| "not a certificate".into())
+}
+
+fn lane_of_hex(s: &str) -> Result<Lane, String> {
+    let b = decode_hex_exact::<49>("a lane", s)?;
+    wire::read_lane(&mut BinReader::new(&b)).ok_or_else(|| "not a lane".into())
+}
+
+// --- A published batch ---
+
+/// What the operator signs of the data it serves: the header, the data and its opening.
+pub fn strip_message(header: &Header, data: &[u8], a: &Availability) -> Digest {
+    digest50_framed(b"solana-squared.da-strip/v1", &[&header.to_bytes(), data, &encode_availability(a)])
+}
+
+/// A batch as it is published.
+#[derive(Clone, Debug)]
+pub struct Strip {
+    pub header: Header,
+    pub cert: Certificate,
+    pub data: Vec<u8>,
+    pub availability: Availability,
+    pub operator_sig: [u8; 64],
+    /// [`DeskState::to_bytes`] after it.
+    pub state: Option<Vec<u8>>,
+}
+
+impl Strip {
+    fn read(msg: &WireMsg) -> Result<Self, String> {
+        let (header, cert, data, a, sig, state) = match msg {
+            WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex, .. } => {
+                (header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex.as_ref())
+            }
+            WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), operator_sig_hex, .. } => {
+                (header_bytes_hex, cert_wire_hex, data, availability_wire_hex, operator_sig_hex, None)
+            }
+            _ => return Err("not a published batch".into()),
+        };
+        Ok(Strip {
+            header: header_of_hex(header)?,
+            cert: cert_of_hex(cert)?,
+            data: unhex("published data", data)?,
+            availability: decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?,
+            operator_sig: decode_hex_exact("the operator's signature", sig)?,
+            state: state.map(|s| unhex("a state", s)).transpose()?,
+        })
+    }
+
+    fn to_msg(&self, state: Option<&DeskState>) -> WireMsg {
+        let (snapshot, pool) = (self.state.as_ref().map(hex::encode), state.and_then(|s| s.pool).map(|p| (p.lamports, p.tokens)));
+        WireMsg::PublishDaStrip {
+            seq: self.header.seq,
+            header_bytes_hex: hex::encode(self.header.to_bytes()),
+            cert_wire_hex: cert_to_hex(&self.cert),
+            data_hex: hex::encode(&self.data),
+            availability_wire_hex: hex::encode(encode_availability(&self.availability)),
+            operator_sig_hex: hex::encode(self.operator_sig),
+            pool_snapshot: pool,
+            shielded_leaves_hex: state.map_or(vec![], |s| s.leaves.iter().map(hex::encode).collect()),
+            shielded_spent_hex: state.map_or(vec![], |s| s.spent.iter().map(|x| hex::encode(x.0)).collect()),
+            shielded_records: state.map_or(vec![], |s| s.records.clone()),
+            ledger_snapshot_hex: snapshot,
+        }
+    }
+
+    fn sample(&self, full: bool) -> WireMsg {
+        WireMsg::DaSampleReply {
+            seq: self.header.seq,
+            header_bytes_hex: hex::encode(self.header.to_bytes()),
+            cert_wire_hex: cert_to_hex(&self.cert),
+            availability_wire_hex: hex::encode(encode_availability(&self.availability)),
+            data_hex: full.then(|| hex::encode(&self.data)),
+            operator_sig_hex: hex::encode(self.operator_sig),
+        }
+    }
+}
+
+/// The last certified batch that a node has checked, and the state after it.
+#[derive(Clone)]
+pub struct View {
+    pub header: Header,
+    pub cert: Certificate,
+    pub availability: Availability,
+    pub state: DeskState,
+}
+
+impl View {
+    /// `Package::to_bytes` of the wallet's light client: no hand-offs, the header, its certificate, and the sample of its data.
+    pub fn package(&self) -> Vec<u8> {
+        let mut out = vec![0];
+        out.extend(self.header.to_bytes());
+        out.extend([self.cert.members.len() as u8, self.cert.signatures.len() as u8]);
+        out.extend(self.cert.members.as_flattened());
+        for (i, s) in &self.cert.signatures {
+            out.push(*i as u8);
+            out.extend(s);
+        }
+        out.push(self.availability.word_vars);
+        out.extend(self.availability.published);
+        out.extend(self.availability.sample.to_bytes());
+        out
+    }
+}
+
+/// How many published batches a node keeps for others.
+const KEPT: usize = 64;
+
+fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
+    m.insert(seq, v);
+    while m.len() > KEPT {
+        m.pop_first();
+    }
+}
+
+// --- What every role has ---
+
+struct Common {
+    manifest: NetworkManifest,
+    env: Env,
+    com: Committee,
+    /// The committee's keys, in the roster's order.
+    roster: Vec<[u8; 32]>,
+    genesis: DeskState,
+    l1: Option<L1VaultSnapshot>,
+    l1_slot: u64,
+    now_ms: u64,
+    poll_ms: u64,
+    round_ms: u64,
+    view: Option<View>,
+}
+
+impl Common {
+    /// After how long a message with no answer is sent again.
+    fn retry_ms(&self) -> u64 {
+        (self.round_ms / 3).max(2 * self.poll_ms).max(1)
+    }
+
+    fn operator(&self) -> Result<[u8; 32], String> {
+        self.manifest.operator_pubkey()
+    }
+
+    fn certified(&self, h: &Header, cert: &Certificate) -> bool {
+        (h.instance, h.epoch) == (self.env.instance, self.env.epoch) && certified(&self.com.roster, &cert_message(&digest_of(h)), cert)
+    }
+
+    /// The batch is certified, its data opens under its header, and the operator served it.
+    fn check_strip(&self, s: &Strip) -> Result<(), String> {
+        if !self.certified(&s.header, &s.cert) {
+            return Err("no quorum of the committee signed the header".into());
+        }
+        if !signed_by(&self.operator()?, &strip_message(&s.header, &s.data, &s.availability), &s.operator_sig) {
+            return Err("the operator did not serve this".into());
+        }
+        if !s.availability.sample_ok(&s.header) || !s.availability.binds(&s.header, &s.data) {
+            return Err("the data does not open under the header".into());
+        }
+        Ok(())
+    }
+
+    /// The state after a checked batch, as it says itself: the header's.
+    fn state_of(&self, h: &Header, bytes: &[u8]) -> Result<DeskState, String> {
+        let s = DeskState::from_bytes(&self.env, bytes)?;
+        if s.ledger.commitment() != h.post_state || (s.seq, s.inbox_chain) != (h.seq + 1, h.inbox_chain) {
+            return Err("a state that is not the header's".into());
+        }
+        Ok(s)
+    }
+
+    /// Take a published batch that is newer than the last one.
+    fn follow(&mut self, s: &Strip) -> Result<bool, String> {
+        if self.view.as_ref().is_some_and(|v| v.header.seq >= s.header.seq) {
+            return Ok(false);
+        }
+        let Some(bytes) = &s.state else { return Ok(false) };
+        let state = self.state_of(&s.header, bytes)?;
+        self.view = Some(View { header: s.header, cert: s.cert.clone(), availability: s.availability.clone(), state });
+        Ok(true)
+    }
+
+    /// Answer a member that asks for a circuit's certificate.
+    fn admission(&self, to: PeerId, floor: &str, circuit: &str) -> Result<Effects, String> {
+        let of = (decode_hex_exact("floor_hex", floor)?, decode_hex_exact("circuit_hex", circuit)?);
+        let reply = |(statement_words, cert): (Vec<u64>, Vec<u8>)| send(to, WireMsg::AdmissionReply { statement_words, zolean_cert_hex: hex::encode(cert) });
+        Ok(self.env.admission(&of).map(reply).into_iter().collect())
+    }
+
+    fn state(&self) -> &DeskState {
+        self.view.as_ref().map_or(&self.genesis, |v| &v.state)
+    }
+
+    // --- Answers to wallets ---
+
+    fn desk_state(&self) -> Value {
+        let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
+        let hashes = |l: &mut dyn Iterator<Item = &Hash>| l.map(|h| Value::String(hex::encode(h))).collect::<Vec<_>>();
+        let of = self.env.pool.as_ref().map(|p| {
+            let k = &p.shielded;
+            let records: Vec<Value> = s
+                .records
+                .iter()
+                .map(|r| {
+                    let paid = r.paid.map_or(Value::Null, dec);
+                    json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "paid": paid })
+                })
+                .collect();
+            json!({
+                "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
+                "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
+                "leaves": hashes(&mut s.leaves.iter()), "spent": hashes(&mut s.spent.iter().map(|x| &x.0)), "records": records,
+            })
+        });
+        json!({
+            "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
+            "light": self.view.as_ref().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
+            "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
+        })
+    }
+
+    fn quote(&self, sell: bool, amount: u64) -> Result<Value, String> {
+        let (p, pool) = self.env.pool.as_ref().zip(self.state().pool).ok_or("no pool")?;
+        if amount >= panzk_zkvm::solana_squared::step::LIMIT {
+            return Err("an amount".into());
+        }
+        let offer = Offer { sell, amount, least: 1, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] };
+        let c = amm::clear(&p.shielded, &p.amm, &pool, &[offer], CLEARING_FEE).map_err(|_| "the pool does not serve this amount")?;
+        Ok(json!({ "pays": c.payouts[0].to_string() }))
+    }
+
+    /// An account with what shows it, which has passed the light client's own check here.
+    fn account_proof(&self, key: &Root) -> Result<Value, String> {
+        let v = self.view.as_ref().ok_or("no certified batch yet")?;
+        let account = v.state.ledger.get(key).ok_or("no account there")?;
+        let p = LightProof {
+            walk: Vec::new(),
+            header: v.header,
+            cert: v.cert.clone(),
+            availability: v.availability.clone(),
+            opening: v.state.ledger.open(key),
+        };
+        light_verify(&self.manifest.handoff()?, &p, key, account).map_err(why)?;
+        let (vk, escape) = (account.as_vk(), |by| v.state.ledger.escape(key, by).map(hex::encode));
+        Ok(json!({
+            "key_hex": hex::encode(&wide(key)[..32]), "seq": v.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
+            "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(v.package()),
+            "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
+            "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
+            // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
+            "place": key[0] & 0xffff_ffff,
+            "escape": {
+                "self": escape(wind_out::SELF), "signer": escape(wind_out::SIGNER), "owner": escape(wind_out::OWNER), "one_time": escape(wind_out::ONE_TIME),
+                "runs": escape(wind_out::RUNS), "treasury": escape(wind_out::TREASURY),
+            },
+        }))
+    }
+
+    /// That the nullifier `nk` was not spent in the epochs from `born` to `horizon`, by openings against the closed blocks' roots.
+    fn nullifier_witness(&self, nk: &str, born: u64, horizon: u64) -> Result<Value, String> {
+        let (nk, notes) = (decode_hex_exact::<32>("nk_hex", nk)?, self.state().notes.as_ref().ok_or("no shielded account")?);
+        if born > horizon {
+            return Err("a birth after the horizon".into());
+        }
+        let tx = notes.archive().clone().spend(&nk, born, horizon).ok_or("spent, or a horizon that has not closed")?;
+        notes.nullifiers().accept_born_attested(&tx).map_err(|e| format!("not a history the account takes: {e:?}"))?;
+        let openings: Vec<Value> = tx
+            .openings
+            .iter()
+            .map(|o| {
+                let path: Vec<String> = o.siblings.iter().map(hex::encode).collect();
+                json!({ "slot": o.idx.to_string(), "lo": hex::encode(o.leaf.lo), "hi": hex::encode(o.leaf.hi), "siblings": path })
+            })
+            .collect();
+        Ok(json!({
+            "nk": hex::encode(nk), "born": born.to_string(), "horizon": horizon.to_string(), "epoch": notes.nullifiers().epoch().to_string(),
+            "firstEpoch": notes.nullifiers().start().to_string(), "roots": tx.roots.iter().map(hex::encode).collect::<Vec<_>>(), "openings": openings,
+        }))
+    }
+}
+
+// --- The node ---
+
+enum Role {
+    Sequencer(Box<Sequencer>),
+    Committee(Box<Seat>),
+    Prover(Box<Worker>),
+    Watchtower(Box<Tower>),
+    LightClient(Box<Follower>),
+}
+
+/// Pure role-parameterized `SolanaSquared` node state machine backed by a crash-safe [`Wal`].
+pub struct NodeCore {
+    pub role: RoleKind,
+    pub peer_id: PeerId,
+    pub wal: Wal,
+    common: Common,
+    of: Role,
+}
+
+impl NodeCore {
+    /// Open or recover a `NodeCore` instance from its `RoleConfig` (replaying its disk [`Wal`]) and `NetworkManifest`.
+    pub fn open(cfg: &RoleConfig, manifest: &NetworkManifest) -> Result<Self, String> {
+        let (wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
+        let replay = ReplayState::from_records(&records);
+        let key = || load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?);
+        let roster = manifest.member_pubkeys()?;
+        let handoff = manifest.handoff()?;
+        let com = Committee::new(handoff, &roster, manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
+        let entropy = match &cfg.secret_key_file {
+            Some(p) => load_secret_32(p)?,
+            None => handoff.members_root,
+        };
+        let env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
+        let genesis = DeskState::genesis(&env, manifest)?;
+        let mut common = Common {
+            manifest: manifest.clone(),
+            env,
+            com,
+            roster,
+            genesis,
+            l1: None,
+            l1_slot: 0,
+            now_ms: 0,
+            poll_ms: cfg.poll_interval_ms,
+            round_ms: cfg.round_timeout_ms,
+            view: None,
+        };
+        let (peer_id, of) = match cfg.role {
+            RoleKind::Sequencer => (PeerId::Sequencer, Role::Sequencer(Box::new(Sequencer::open(&mut common, cfg, key()?, replay)?))),
+            RoleKind::Committee => {
+                let i = cfg.member_index.ok_or("committee role requires member_index")?;
+                let secret = load_secret_32(cfg.member_master_seed_file.as_ref().ok_or("committee role requires member_master_seed_file")?)?;
+                let m = Member::new(&handoff, i, &secret, 0..manifest.max_seqs_per_epoch, manifest.max_rounds, manifest.ticket_bits).map_err(why)?;
+                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, key()?, replay)?)))
+            }
+            RoleKind::Prover => {
+                let id = cfg.prover_id.unwrap_or(0);
+                (PeerId::Prover(id), Role::Prover(Box::new(Worker::new(id))))
+            }
+            RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::default())),
+            RoleKind::LightClient => (PeerId::LightClient(0), Role::LightClient(Box::default())),
+        };
+        Ok(NodeCore { role: cfg.role, peer_id, wal, common, of })
+    }
+
+    /// Process one deterministic event and return resulting network, RPC, prover, or L1 effects. An error says that the event was not
+    /// taken, and nothing of it is signed.
+    pub fn handle(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
+        let (c, wal) = (&mut self.common, &mut self.wal);
+        match input {
+            NodeIn::Tick { now_ms, l1_slot } => {
+                (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
+                match &mut self.of {
+                    Role::Sequencer(s) => s.tick(c, wal),
+                    Role::Committee(_) => Ok(vec![]),
+                    Role::Prover(w) => w.tick(c),
+                    Role::Watchtower(t) => t.look(c),
+                    Role::LightClient(f) => Ok(f.tick(c)),
+                }
+            }
+            NodeIn::L1Observed(l1) => {
+                c.l1_slot = c.l1_slot.max(l1.slot);
+                // An observation that another one overtook says nothing new.
+                if c.l1.as_ref().is_some_and(|old| (l1.slot, l1.seq) < (old.slot, old.seq)) {
+                    return Ok(vec![]);
+                }
+                c.l1 = Some(l1);
+                match &mut self.of {
+                    Role::Sequencer(s) => s.on_l1(c, wal),
+                    Role::Prover(w) => w.tick(c),
+                    Role::Watchtower(t) => t.look(c),
+                    _ => Ok(vec![]),
+                }
+            }
+            NodeIn::ProverCompleted(output) => match &mut self.of {
+                Role::Sequencer(s) => s.on_output(c, output),
+                Role::Prover(w) => w.on_output(c, output),
+                _ => Ok(vec![]),
+            },
+            NodeIn::Net { from, msg } => match &mut self.of {
+                Role::Sequencer(s) => s.on_msg(c, wal, from, msg),
+                Role::Committee(s) => s.on_msg(c, wal, from, msg),
+                Role::Prover(w) => w.on_msg(c, from, msg),
+                Role::Watchtower(t) => t.on_msg(c, msg),
+                Role::LightClient(f) => f.on_msg(c, msg),
+            },
+            NodeIn::ClientRpc { req_id, req } => {
+                if let RpcRequest::PeerMessage { from, msg } = req {
+                    let mut out = self.handle(NodeIn::Net { from, msg })?;
+                    out.push(NodeEffect::RpcReply { req_id, resp: RpcResponse::Ok(Value::Null) });
+                    return Ok(out);
+                }
+                self.rpc(req_id, req)
+            }
+        }
+    }
+
+    fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
+        let c = &mut self.common;
+        let answer = match req {
+            RpcRequest::Health => Ok(json!({ "status": "ready", "role": self.role.as_str() })),
+            RpcRequest::Status => Ok(self.status()),
+            RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(None, None),
+            RpcRequest::GetDeskState => Ok(c.desk_state()),
+            RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
+            RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
+            RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
+            RpcRequest::SubmitAction { action } => match &mut self.of {
+                Role::Sequencer(s) => return s.submit(c, req_id, action),
+                _ => Err("the sequencer takes actions".into()),
+            },
+            RpcRequest::GetTicketKeys { seq, round, ticket } => match &mut self.of {
+                Role::Sequencer(s) => return Ok(s.ticket_keys(c, req_id, seq, round, ticket)),
+                _ => Err("the sequencer gathers the members' keys".into()),
+            },
+            RpcRequest::ReportPreconf { instance_hex, seq, digest_hex, signature_hex } => match &mut self.of {
+                Role::Watchtower(t) => {
+                    let mut out = t.on_msg(c, WireMsg::PreconfGossip { instance_hex, seq, digest_hex, signature_hex });
+                    let resp = match &out {
+                        Ok(_) => RpcResponse::Ok(json!({ "taken": true })),
+                        Err(e) => RpcResponse::Err(e.clone()),
+                    };
+                    let mut out = std::mem::replace(&mut out, Ok(vec![])).unwrap_or_default();
+                    out.push(NodeEffect::RpcReply { req_id, resp });
+                    return Ok(out);
+                }
+                _ => Err("a watchtower takes promises".into()),
+            },
+            RpcRequest::PeerMessage { .. } => Err("a peer's message".into()),
+        };
+        Ok(vec![NodeEffect::RpcReply { req_id, resp: answer.map_or_else(RpcResponse::Err, RpcResponse::Ok) }])
+    }
+
+    /// What this node is and where it stands.
+    pub fn status(&self) -> Value {
+        let c = &self.common;
+        let mut v = json!({
+            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.env.epoch, "certified_seq": c.view.as_ref().map(|v| v.header.seq),
+            "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(),
+        });
+        let more = match &self.of {
+            Role::Sequencer(s) => s.status(c),
+            Role::Committee(s) => s.status(),
+            Role::Prover(w) => w.status(),
+            Role::Watchtower(t) => t.status(),
+            Role::LightClient(_) => Value::Null,
+        };
+        if let (Value::Object(v), Value::Object(more)) = (&mut v, more) {
+            v.extend(more);
+        }
+        v
+    }
+
+    /// The last certified batch this node has checked.
+    pub fn view(&self) -> Option<&View> {
+        self.common.view.as_ref()
+    }
+
+    /// The public side of the committee.
+    pub fn committee(&self) -> &Committee {
+        &self.common.com
+    }
+
+    pub fn env(&self) -> &Env {
+        &self.common.env
+    }
+
+    /// The ledger that the sequencer's next batch starts from, and that batch's number.
+    pub fn head(&self) -> Option<&DeskState> {
+        if let Role::Sequencer(s) = &self.of { Some(s.head()) } else { None }
+    }
+
+    /// Whether the sequencer's promises are within what its bond is good for (Lean `Covered`), and the lamports promised.
+    pub fn covered(&self) -> Option<(bool, u128)> {
+        if let Role::Sequencer(s) = &self.of { Some(s.covered()) } else { None }
+    }
+}
+
+// --- Proofs ---
+
+/// `f` with its proofs made on the device, when `gpu` asks for one.
+fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
+    if !gpu {
+        return Ok(f());
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        use dsig_slab::gpu::{GpuService, try_with_gpu};
+        thread_local!(static DEVICE: std::cell::OnceCell<Result<GpuService, String>> = const { std::cell::OnceCell::new() });
+        DEVICE.with(|d| {
+            let device = d.get_or_init(|| GpuService::start().map_err(|e| format!("the device: {e}"))).as_ref().map_err(Clone::clone)?;
+            Ok(try_with_gpu(&device.client(), f).map_err(|e| format!("the device: {e:?}"))?.0)
+        })
+    }
+    #[cfg(not(feature = "vulkan"))]
+    Err("a device needs a build with the vulkan feature".into())
+}
+
+/// The counts of the room `name`, which take a whole batch to make.
+fn room(name: &str) -> Result<SemTileCounts, String> {
+    static MADE: Mutex<BTreeMap<String, SemTileCounts>> = Mutex::new(BTreeMap::new());
+    let mut made = MADE.lock().map_err(why)?;
+    if let Some(c) = made.get(name) {
+        return Ok(c.clone());
+    }
+    let of = ROOMS.iter().find(|r| r.0 == name).ok_or_else(|| format!("{name}: no such room"))?;
+    let c = of.1.counts().map_err(why)?;
+    made.insert(name.into(), c.clone());
+    Ok(c)
+}
+
+/// Lean's programs for L1's check of a proof in the room `name` over `GF(2^192)`.
+fn room_programs(name: &str) -> Result<Vec<u8>, String> {
+    let base = std::env::var_os("SSQ_L1_DIR")
+        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
+    let path = base.join(room_dir::<BinExt192>(name)).join("verifier.vops");
+    std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
+}
+
+fn l1_opening(profile: BinZkProfile) -> Opening1 {
+    if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::COMMON }
+}
+
+/// The note commitments that a shielded leg's encoding carries before it, for whoever encodes the leg again.
+fn notes_before(proof: &[u8]) -> Option<Vec<Hash>> {
+    let mut r = BinReader::new(proof);
+    if r.u8()? != 5 {
+        return Some(vec![]);
+    }
+    wire::read_shielded_key(&mut r)?;
+    (0..r.u32()?).map(|_| r.fixed::<32>()).collect()
+}
+
+/// Do a proving job, on this thread. The daemon's worker and the tests both call it.
+pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
+    let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
+    match job {
+        ProverJob::OffchainStepBatch {
+            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, pre_ledger_snapshot_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
+        } => {
+            let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
+            let pre = Ledger::from_snapshot_bytes(&unhex("a ledger", pre_ledger_snapshot_hex)?).ok_or("not a ledger")?;
+            let (mut proofs, mut before) = (Vec::new(), BTreeMap::new());
+            for (i, p) in claim_proofs_wire_hex.iter().enumerate() {
+                let raw = unhex("a claim's proof", p)?;
+                let mut r = BinReader::new(&raw);
+                proofs.push(read_claim_proof(&mut r).filter(|_| r.is_empty()).ok_or("not a claim's proof")?);
+                before.insert(i, notes_before(&raw).ok_or("not a claim's proof")?);
+            }
+            let deposits = deposits_wire.iter().map(|(to, n)| Ok(Deposit { asset: NATIVE, amount: *n, to: decode_hex_exact("a deposit", to)? }));
+            let deposits = deposits.collect::<Result<Vec<_>, String>>()?;
+            let exits = exits_wire.iter().map(|(to, n)| Ok(panzk_zkvm::solana_squared::evidence::Exit { recipient: decode_hex_exact("an exit", to)?, amount: *n }));
+            let exits = exits.collect::<Result<Vec<_>, String>>()?;
+            let at = Place {
+                instance: decode_hex_exact("at_instance_hex", at_instance_hex)?,
+                epoch: *at_epoch,
+                seq: *seq,
+                inbox_chain: decode_hex_exact("at_inbox_chain_hex", at_inbox_chain_hex)?,
+            };
+            let batch = on_device(gpu, || tape.prove_offchain(profile, seed))?.map_err(why)?;
+            let settled = Settled::new(&at, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
+            let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled, &before)?);
+            Ok(ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id, seq: *seq, settled_wire_hex })
+        }
+        ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {
+            let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
+            let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
+            let p = on_device(gpu, || tape.prove_l1_in::<BinExt192>(l1_opening(profile), &counts, seed))?.map_err(why)?;
+            Ok(ProverOutput::L1TransparentSpan {
+                job_id: *job_id,
+                prover_id,
+                first_seq: *first_seq,
+                last_seq: *last_seq,
+                vk_words: p.key(&programs).map_err(why)?,
+                proof_words: p.words().map_err(why)?,
+                post_root: tape.post,
+                deposits: tape.deposits,
+                exits: tape.exits,
+            })
+        }
+        ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {
+            let (counts, programs, data) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
+            let made = on_device(gpu, || prove_published_da_l1_in::<BinExt192>(inst, pre_root, &data, l1_opening(profile), &counts, seed))?;
+            let p = made.map_err(why)?;
+            Ok(ProverOutput::L1TransparentSpan {
+                job_id: *job_id,
+                prover_id,
+                first_seq: *seq,
+                last_seq: *seq,
+                vk_words: p.key(&programs).map_err(why)?,
+                proof_words: p.words().map_err(why)?,
+                post_root: p.statement.settled_root,
+                deposits: deposits.clone(),
+                exits: exits.clone(),
+            })
+        }
+    }
+}

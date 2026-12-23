@@ -167,6 +167,11 @@ impl Committee {
         Lane { instance: self.roster.instance, epoch: self.roster.epoch, seq, round }
     }
 
+    /// The members' committed `pqtr-sched` schedules, in the roster's order.
+    pub fn schedules(&self) -> &[Commitment] {
+        &self.schedules
+    }
+
     /// The policy of a ticket: `t` of the members, by the keys each published for it. The keys are checked against the
     /// members' roots, so whoever serves them is not trusted.
     pub fn access(&self, lane: &Lane, ticket: u32, keys: &[PublishedTicketKey]) -> Result<Access, BlindError> {
@@ -175,6 +180,12 @@ impl Committee {
         }
         let members: Vec<_> = self.schedules.iter().copied().zip(keys.iter().cloned()).collect();
         Ok(Access::ticket_threshold(lane.ticket(self.bits, ticket)?, self.threshold, &members)?)
+    }
+
+    /// Whether `key` is what `member` committed to for the ticket.
+    pub fn key_ok(&self, lane: &Lane, ticket: u32, member: u32, key: &PublishedTicketKey) -> bool {
+        let (Some(c), Ok(t)) = (self.schedules.get(member as usize), lane.ticket(self.bits, ticket)) else { return false };
+        key.member == member && key.verify(c, t).is_ok()
     }
 
     /// Whether a member's release is of the batch's tickets and of no other.
@@ -557,15 +568,18 @@ impl Certificate {
 
 // --- A member ---
 
-/// Where a member stands in a sequence number.
-#[derive(Clone, Debug, Default)]
-struct Stand {
-    prevoted: BTreeSet<u8>,
-    precommitted: BTreeSet<u8>,
+/// Durable consensus and release state of a [`Member`] for one sequence number, persisted to a crash-safe WAL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StandSnapshot {
+    pub prevoted: BTreeSet<u8>,
+    pub precommitted: BTreeSet<u8>,
     /// The last batch it precommitted, and the round.
-    locked: Option<(u8, Digest)>,
-    released: bool,
+    pub locked: Option<(u8, Digest)>,
+    pub released: bool,
 }
+
+/// Where a member stands in a sequence number.
+type Stand = StandSnapshot;
 
 /// A member of a committee for an epoch.
 pub struct Member {
@@ -701,6 +715,39 @@ impl Member {
             self.master.puncture_lane(Lane { round, ..batch.lane }.tag()?);
         }
         Ok(r)
+    }
+
+    /// The member's index in the roster.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Ticket address space exponent (`2^bits` tickets per round).
+    pub fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    /// Maximum rounds derived in this member's schedule for each sequence number.
+    pub fn rounds(&self) -> u8 {
+        self.rounds
+    }
+
+    /// Snapshot of this member's consensus/release state for `seq`, for crash-safe WAL persistence.
+    pub fn stand(&self, seq: u64) -> Option<StandSnapshot> {
+        self.stands.get(&seq).cloned()
+    }
+
+    /// Restore durable consensus/release state for `seq` from a crash-safe WAL, puncturing `master`
+    /// across all rounds of `seq` whenever `snap.released` is set.
+    pub fn restore_stand(&mut self, seq: u64, snap: StandSnapshot) -> Result<(), BlindError> {
+        if snap.released {
+            for round in 0..self.rounds {
+                let lane = Lane { instance: self.instance, epoch: self.roster_epoch, seq, round };
+                self.master.puncture_lane(lane.tag()?);
+            }
+        }
+        self.stands.insert(seq, snap);
+        Ok(())
     }
 
     /// A corrupt member's share of whatever it likes, for the simulator and tests.

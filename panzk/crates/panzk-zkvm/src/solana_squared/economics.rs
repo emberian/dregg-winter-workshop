@@ -178,6 +178,22 @@ impl Desk {
         self.risk.capacity(&self.bond).saturating_sub(self.at_risk())
     }
 
+    /// Lamports currently promised by pre-confirmations and not yet settled on L1.
+    pub fn promised(&self) -> u128 {
+        self.promised
+    }
+
+    /// Lamports currently held open on bonded gate verdicts.
+    pub fn gated(&self) -> u128 {
+        self.gated
+    }
+
+    /// Restore a [`Desk`] from a crash-safe WAL, refusing any state that violates Lean `Covered`.
+    pub fn restore(risk: Risk, bond: Bond, promised: u128, gated: u128) -> Option<Self> {
+        let d = Desk { risk, bond, promised, gated };
+        d.covered().then_some(d)
+    }
+
     /// Lean `Covered`.
     pub fn covered(&self) -> bool {
         self.at_risk() <= self.risk.capacity(&self.bond)

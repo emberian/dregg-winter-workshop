@@ -141,7 +141,8 @@ impl Treasury {
         self.desc_of(&self.circuit)
     }
 
-    fn witness(&self, payouts: &[u64]) -> Result<Witness, VkError> {
+    /// The wires of an update that pays `payouts`. An error when the circuit has none.
+    pub fn witness(&self, payouts: &[u64]) -> Result<Witness, VkError> {
         let after = self.released + payouts.iter().sum::<u64>();
         if self.circuit.rows == 1 { self.circuit.solve(self.released, after) } else { payments(&self.circuit, self.released, payouts) }
     }

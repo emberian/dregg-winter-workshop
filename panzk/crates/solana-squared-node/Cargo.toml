@@ -1,0 +1,77 @@
+[package]
+name = "solana-squared-node"
+description = "Production networked SolanaSquared nodes (Sequencer/Desk, Committee, Prover Worker, Watchtower, Light Client & Cipherclerk Gateway), crash-safe fsync WAL, pluggable Solana RPC / LiteSVM L1 adapter, and zero-Kubernetes CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "solana_squared_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "solana-squared"
+path = "src/bin/solana_squared.rs"
+
+[[bin]]
+name = "solana-squared-node"
+path = "src/bin/solana_squared_node.rs"
+
+[dependencies]
+panzk-zkvm = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+dsig-binfield = { workspace = true }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-realcrypto = { workspace = true }
+dsig-slab = { workspace = true }
+dreggference-wire = { workspace = true, features = ["std"] }
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+
+base64 = { workspace = true }
+bincode = "1.3"
+blake3 = { workspace = true }
+bs58 = "0.5"
+bytes = { workspace = true }
+clap = { workspace = true }
+ed25519-dalek = "2.2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+toml = { workspace = true }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+solana-account = { version = "4.3.0", optional = true }
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
+solana-clock = { version = "~3.2.0", optional = true }
+solana-compute-budget-interface = "~3.1.0"
+solana-hash = "4.6.0"
+solana-instruction = "~3.5.0"
+solana-keypair = "3.1.2"
+solana-message = { version = "4.2.4", features = ["wincode"] }
+solana-signature = "3.5.2"
+solana-signer = "3.0.1"
+solana-system-interface = { version = "3.2.0", features = ["bincode"] }
+solana-transaction = { version = "4.1.5", features = ["verify", "serde", "wincode"] }
+litesvm = { version = "0.18.3", optional = true }
+
+[features]
+default = ["litesvm-backend"]
+litesvm-backend = [
+    "dep:litesvm",
+    "dep:solana-account",
+    "dep:solana-clock",
+    "panzk-zkvm/devnet",
+]
+vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan"]

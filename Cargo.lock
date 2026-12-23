@@ -8437,6 +8437,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-squared-node"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bincode",
+ "blake3",
+ "bs58",
+ "bytes",
+ "clap",
+ "dreggference-wire",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-realcrypto",
+ "dsig-slab",
+ "dsig-solana-wire",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "litesvm",
+ "panzk-zkvm",
+ "pqtr-core",
+ "pqtr-sched",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "solana-account",
+ "solana-address 2.8.0",
+ "solana-clock 3.2.1",
+ "solana-compute-budget-interface",
+ "solana-hash",
+ "solana-instruction 3.5.1",
+ "solana-keypair",
+ "solana-message",
+ "solana-signature",
+ "solana-signer",
+ "solana-system-interface",
+ "solana-transaction",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "solana-stable-layout"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

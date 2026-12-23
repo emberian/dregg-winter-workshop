@@ -1,0 +1,1787 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Canonical binary & JSON wire codecs for `SolanaSquared` networked nodes:
+//! - Peer-to-peer consensus (`Registration`, `PublishedTicketKey`, `BlindBatch`, `Vote`, `Certificate`,
+//!   `TicketRelease`, `Settled`, ZODA `Availability` & DA strips),
+//! - Authenticated Mempool / Desk submissions (plain transfers, `pqtr-sched` blind orders, `ProofFission`
+//!   AMM orders, `ShieldedAmm` Pool5 swap/exit intents, `PrivateL3` sBPF legs, `.zolean` treasury upgrades),
+//! - Horizontal Prover Worker queue (`ProverJob` single-batch & `GF(2^192)` `BatchSpan`, `ProverOutput`),
+//! - Watchtower gossip (`Preconf`) and `Solana² Cipherclerk` / Web Desk light-client RPC payloads.
+
+use std::collections::BTreeMap;
+
+use dreggference_wire::pool5::DrgPool5Note;
+use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_slab::slab_circuit::SlabCircuitProof;
+use dsig_solana_wire::bridge_vault::{HEADER_BYTES, HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff, Header};
+use panzk_zkvm::sem_vm::SemVmZkProof;
+use panzk_zkvm::solana_squared::batch::Availability;
+use panzk_zkvm::solana_squared::blind_seq::{
+    self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Seal, SealedOrder, Tick, Vote,
+};
+use panzk_zkvm::solana_squared::evidence::{Exit, Proof, VkDesc};
+use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
+use panzk_zkvm::solana_squared::operator;
+use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
+use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
+use panzk_zkvm::solana_squared::shielded_amm::{
+    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView,
+};
+use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
+use panzk_zkvm::solana_squared::step::{
+    BatchZk, HiddenBatch, Moves, ProvingTape, Root, Signature as OneTimeSig,
+};
+use panzk_zkvm::solana_squared::vault::VaultProof;
+use panzk_zkvm::solana_squared::{Account, Deposit};
+use pqtr_core::merkle::Path as MerklePath;
+use pqtr_sched::{Commitment, PublishedTicketKey, TicketRelease};
+use serde::{Deserialize, Serialize};
+
+/// Logical peer address across both `chaos_netsim` and TCP/HTTP daemons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PeerId {
+    Sequencer,
+    Committee(u32),
+    Prover(u32),
+    Watchtower(u32),
+    LightClient(u32),
+    Client(u64),
+}
+
+// ============================================================================
+// Low-level Bounds-Checked Binary Cursor (`BinWriter` / `BinReader`)
+// ============================================================================
+
+pub struct BinWriter(pub Vec<u8>);
+
+impl BinWriter {
+    pub fn new() -> Self {
+        BinWriter(Vec::new())
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        BinWriter(Vec::with_capacity(cap))
+    }
+
+    pub fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    pub fn bool(&mut self, v: bool) {
+        self.0.push(u8::from(v));
+    }
+
+    pub fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn fixed<const N: usize>(&mut self, b: &[u8; N]) {
+        self.0.extend_from_slice(b);
+    }
+
+    pub fn root(&mut self, r: &Root) {
+        for w in r {
+            self.u64(*w);
+        }
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+    }
+
+    pub fn u64_slice(&mut self, s: &[u64]) {
+        self.u32(s.len() as u32);
+        for &w in s {
+            self.u64(w);
+        }
+    }
+
+    pub fn opt<T>(&mut self, v: Option<&T>, f: impl FnOnce(&mut Self, &T)) {
+        match v {
+            None => self.u8(0),
+            Some(x) => {
+                self.u8(1);
+                f(self, x);
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Default for BinWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct BinReader<'a>(pub &'a [u8]);
+
+impl<'a> BinReader<'a> {
+    pub fn new(b: &'a [u8]) -> Self {
+        BinReader(b)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, tail) = self.0.split_first_chunk::<N>()?;
+        self.0 = tail;
+        Some(*head)
+    }
+
+    pub fn u8(&mut self) -> Option<u8> {
+        Some(self.fixed::<1>()?[0])
+    }
+
+    pub fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.fixed::<2>()?))
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.fixed::<4>()?))
+    }
+
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.fixed::<8>()?))
+    }
+
+    pub fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.fixed::<8>()?))
+    }
+
+    pub fn root(&mut self) -> Option<Root> {
+        Some([self.u64()?, self.u64()?, self.u64()?, self.u64()?])
+    }
+
+    pub fn slice(&mut self, max_len: usize) -> Option<&'a [u8]> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return None;
+        }
+        let (chunk, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(chunk)
+    }
+
+    pub fn vec(&mut self, max_len: usize) -> Option<Vec<u8>> {
+        Some(self.slice(max_len)?.to_vec())
+    }
+
+    pub fn u64_vec(&mut self, max_elems: usize) -> Option<Vec<u64>> {
+        let n = self.u32()? as usize;
+        if n > max_elems || self.0.len() < n.saturating_mul(8) {
+            return None;
+        }
+        (0..n).map(|_| self.u64()).collect()
+    }
+
+    pub fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => f(self).map(Some),
+            _ => None,
+        }
+    }
+}
+
+// ============================================================================
+// Core Protocol Binary Codecs
+// ============================================================================
+
+pub fn write_lane(w: &mut BinWriter, lane: &Lane) {
+    w.fixed(&lane.bytes());
+}
+
+pub fn read_lane(r: &mut BinReader<'_>) -> Option<Lane> {
+    let b = r.fixed::<49>()?;
+    Some(Lane {
+        instance: b[..32].try_into().expect("32 bytes"),
+        epoch: u64::from_le_bytes(b[32..40].try_into().expect("8 bytes")),
+        seq: u64::from_le_bytes(b[40..48].try_into().expect("8 bytes")),
+        round: b[48],
+    })
+}
+
+pub fn write_commitment(w: &mut BinWriter, c: &Commitment) {
+    w.u32(c.member);
+    w.u64(c.chain_id);
+    w.u64(c.epoch);
+    w.u32(c.count);
+    w.fixed(&c.root);
+}
+
+pub fn read_commitment(r: &mut BinReader<'_>) -> Option<Commitment> {
+    Some(Commitment {
+        member: r.u32()?,
+        chain_id: r.u64()?,
+        epoch: r.u64()?,
+        count: r.u32()?,
+        root: r.fixed::<32>()?,
+    })
+}
+
+pub fn encode_registration(reg: &Registration) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_commitment(&mut w, &reg.schedule);
+    w.bytes(&reg.votes);
+    w.fixed(&reg.signature);
+    w.finish()
+}
+
+pub fn decode_registration(b: &[u8]) -> Option<Registration> {
+    let mut r = BinReader::new(b);
+    let schedule = read_commitment(&mut r)?;
+    let votes = r.vec(16_384)?;
+    let signature = r.fixed::<64>()?;
+    r.is_empty().then_some(Registration { schedule, votes, signature })
+}
+
+pub fn write_availability(w: &mut BinWriter, a: &Availability) {
+    w.u8(a.word_vars);
+    w.fixed(&a.published);
+    w.bytes(&a.sample.to_bytes());
+}
+
+pub fn read_availability(r: &mut BinReader<'_>) -> Option<Availability> {
+    let word_vars = r.u8()?;
+    let published = r.fixed::<50>()?;
+    let sample_bytes = r.slice(16 << 20)?;
+    let plan = TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128).ok()?;
+    let sample = ZodaSampleProof::from_bytes(&plan, sample_bytes)?;
+    Some(Availability { word_vars, published, sample })
+}
+
+pub fn encode_availability(a: &Availability) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_availability(&mut w, a);
+    w.finish()
+}
+
+pub fn decode_availability(b: &[u8]) -> Option<Availability> {
+    let mut r = BinReader::new(b);
+    let a = read_availability(&mut r)?;
+    r.is_empty().then_some(a)
+}
+
+pub fn write_sealed_order(w: &mut BinWriter, o: &SealedOrder) {
+    w.u32(o.ticket);
+    w.fixed(&o.payer);
+    w.bytes(&o.ciphertext);
+    w.u64(o.bits);
+    w.u64(o.tip);
+    w.bytes(&o.fee);
+    w.fixed(&o.fee_signature);
+    w.fixed(&o.signature);
+}
+
+pub fn read_sealed_order(r: &mut BinReader<'_>) -> Option<SealedOrder> {
+    Some(SealedOrder {
+        ticket: r.u32()?,
+        payer: r.fixed::<32>()?,
+        ciphertext: r.vec(4 << 20)?,
+        bits: r.u64()?,
+        tip: r.u64()?,
+        fee: r.vec(65_536)?,
+        fee_signature: r.fixed::<64>()?,
+        signature: r.fixed::<64>()?,
+    })
+}
+
+pub fn write_blind_batch(w: &mut BinWriter, b: &BlindBatch) {
+    write_lane(w, &b.lane);
+    w.fixed(&b.prev);
+    w.u32(b.orders.len() as u32);
+    for o in &b.orders {
+        write_sealed_order(w, o);
+    }
+    w.u32(b.next.len() as u32);
+    for res in &b.next {
+        w.fixed(&res.payer);
+        w.fixed(&res.signature);
+    }
+    w.fixed(&b.public);
+    w.fixed(&b.zoda);
+}
+
+pub fn read_blind_batch(r: &mut BinReader<'_>) -> Option<BlindBatch> {
+    let lane = read_lane(r)?;
+    let prev = r.fixed::<50>()?;
+    let n_orders = r.u32()? as usize;
+    if n_orders > 4096 {
+        return None;
+    }
+    let orders = (0..n_orders).map(|_| read_sealed_order(r)).collect::<Option<Vec<_>>>()?;
+    let n_next = r.u32()? as usize;
+    if n_next > 4096 {
+        return None;
+    }
+    let next = (0..n_next)
+        .map(|_| Some(Reservation { payer: r.fixed::<32>()?, signature: r.fixed::<64>()? }))
+        .collect::<Option<Vec<_>>>()?;
+    let public = r.fixed::<50>()?;
+    let zoda = r.fixed::<144>()?;
+    Some(BlindBatch { lane, prev, orders, next, public, zoda })
+}
+
+pub fn encode_blind_batch(b: &BlindBatch) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_blind_batch(&mut w, b);
+    w.finish()
+}
+
+pub fn decode_blind_batch(b: &[u8]) -> Option<BlindBatch> {
+    let mut r = BinReader::new(b);
+    let batch = read_blind_batch(&mut r)?;
+    r.is_empty().then_some(batch)
+}
+
+pub fn write_ballot(w: &mut BinWriter, b: &Ballot) {
+    write_lane(w, &b.lane);
+    w.u8(b.phase as u8);
+    w.fixed(&b.batch);
+}
+
+pub fn read_ballot(r: &mut BinReader<'_>) -> Option<Ballot> {
+    let lane = read_lane(r)?;
+    let phase = match r.u8()? {
+        0 => Phase::Prevote,
+        1 => Phase::Precommit,
+        _ => return None,
+    };
+    let batch = r.fixed::<50>()?;
+    Some(Ballot { lane, phase, batch })
+}
+
+pub fn write_merkle_path(w: &mut BinWriter, p: &MerklePath) {
+    w.u32(p.index);
+    w.u32(p.siblings.len() as u32);
+    for s in &p.siblings {
+        w.fixed(s);
+    }
+}
+
+pub fn read_merkle_path(r: &mut BinReader<'_>) -> Option<MerklePath> {
+    let index = r.u32()?;
+    let n = r.u32()? as usize;
+    if n > 64 {
+        return None;
+    }
+    let siblings = (0..n).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+    Some(MerklePath { index, siblings })
+}
+
+pub fn write_vote(w: &mut BinWriter, v: &Vote) {
+    write_ballot(w, &v.ballot);
+    w.u32(v.signed.member);
+    w.u32(v.signed.count);
+    w.fixed(&v.signed.root);
+    write_merkle_path(w, &v.path);
+    w.bytes(&v.signature);
+}
+
+pub fn read_vote(r: &mut BinReader<'_>) -> Option<Vote> {
+    let ballot = read_ballot(r)?;
+    let signed = Tick {
+        member: r.u32()?,
+        count: r.u32()?,
+        root: r.fixed::<32>()?,
+    };
+    let path = read_merkle_path(r)?;
+    let signature = r.vec(16_384)?;
+    Some(Vote { ballot, signed, path, signature })
+}
+
+pub fn encode_vote(v: &Vote) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_vote(&mut w, v);
+    w.finish()
+}
+
+pub fn decode_vote(b: &[u8]) -> Option<Vote> {
+    let mut r = BinReader::new(b);
+    let v = read_vote(&mut r)?;
+    r.is_empty().then_some(v)
+}
+
+pub fn write_blind_cert(w: &mut BinWriter, c: &blind_seq::Certificate) -> Result<(), String> {
+    write_ballot(w, &c.ballot);
+    w.u32(c.votes.len() as u32);
+    for (tick, path) in &c.votes {
+        w.u32(tick.member);
+        w.u32(tick.count);
+        w.fixed(&tick.root);
+        write_merkle_path(w, path);
+    }
+    match &c.seal {
+        Seal::Signed(sigs) => {
+            w.u8(0);
+            w.u32(sigs.len() as u32);
+            for s in sigs {
+                w.bytes(s);
+            }
+            Ok(())
+        }
+        Seal::Proved(_) => Err("Seal::Proved wire serialization uses Signed certificates for committee locks".into()),
+    }
+}
+
+pub fn read_blind_cert(r: &mut BinReader<'_>) -> Option<blind_seq::Certificate> {
+    let ballot = read_ballot(r)?;
+    let n_votes = r.u32()? as usize;
+    if n_votes > 512 {
+        return None;
+    }
+    let mut votes = Vec::with_capacity(n_votes);
+    for _ in 0..n_votes {
+        let tick = Tick {
+            member: r.u32()?,
+            count: r.u32()?,
+            root: r.fixed::<32>()?,
+        };
+        let path = read_merkle_path(r)?;
+        votes.push((tick, path));
+    }
+    let tag = r.u8()?;
+    if tag != 0 {
+        return None;
+    }
+    let n_sigs = r.u32()? as usize;
+    if n_sigs != n_votes {
+        return None;
+    }
+    let sigs = (0..n_sigs).map(|_| r.vec(16_384)).collect::<Option<Vec<_>>>()?;
+    Some(blind_seq::Certificate {
+        ballot,
+        votes,
+        seal: Seal::Signed(sigs),
+    })
+}
+
+pub fn encode_blind_cert(c: &blind_seq::Certificate) -> Result<Vec<u8>, String> {
+    let mut w = BinWriter::new();
+    write_blind_cert(&mut w, c)?;
+    Ok(w.finish())
+}
+
+pub fn decode_blind_cert(b: &[u8]) -> Option<blind_seq::Certificate> {
+    let mut r = BinReader::new(b);
+    let c = read_blind_cert(&mut r)?;
+    r.is_empty().then_some(c)
+}
+
+pub fn write_op_cert(w: &mut BinWriter, c: &operator::Certificate) {
+    w.u32(c.members.len() as u32);
+    for m in &c.members {
+        w.fixed(m);
+    }
+    w.u32(c.signatures.len() as u32);
+    for (idx, sig) in &c.signatures {
+        w.u32(*idx);
+        w.fixed(sig);
+    }
+}
+
+pub fn read_op_cert(r: &mut BinReader<'_>) -> Option<operator::Certificate> {
+    let n_m = r.u32()? as usize;
+    if n_m > 256 {
+        return None;
+    }
+    let members = (0..n_m).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+    let n_s = r.u32()? as usize;
+    if n_s > n_m {
+        return None;
+    }
+    let signatures = (0..n_s).map(|_| Some((r.u32()?, r.fixed::<64>()?))).collect::<Option<Vec<_>>>()?;
+    Some(operator::Certificate { members, signatures })
+}
+
+pub fn write_handoff_step(w: &mut BinWriter, s: &operator::Step) {
+    w.fixed(&s.next.to_bytes());
+    w.fixed(&s.closing);
+    write_op_cert(w, &s.cert);
+}
+
+pub fn read_handoff_step(r: &mut BinReader<'_>) -> Option<operator::Step> {
+    let raw = r.fixed::<HANDOFF_BYTES>()?;
+    if raw[..8] != HANDOFF_TAG[..] {
+        return None;
+    }
+    let instance: [u8; 32] = raw[8..40].try_into().expect("32 bytes");
+    let body: &[u8; HANDOFF_BODY] = raw[40..].try_into().expect("body");
+    let next = Handoff::from_body(instance, body);
+    let closing = r.fixed::<32>()?;
+    let cert = read_op_cert(r)?;
+    Some(operator::Step { next, closing, cert })
+}
+
+pub fn write_moves(w: &mut BinWriter, m: &Moves) {
+    w.i64(m.lamports);
+    w.u64(m.asset);
+    w.i64(m.amount);
+}
+
+pub fn read_moves(r: &mut BinReader<'_>) -> Option<Moves> {
+    Some(Moves {
+        lamports: r.i64()?,
+        asset: r.u64()?,
+        amount: r.i64()?,
+    })
+}
+
+pub fn write_claim(w: &mut BinWriter, c: &Claim) {
+    match c {
+        Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } => {
+            w.u8(0);
+            w.root(tx);
+            w.root(key);
+            w.root(commitment);
+            write_moves(w, moves);
+            w.root(before);
+            w.root(vk);
+            w.u64(*nonce);
+            w.u64(*slot);
+        }
+        Claim::Consent { vk, key, next, nonce } => {
+            w.u8(1);
+            w.root(vk);
+            w.root(key);
+            w.root(next);
+            w.u64(*nonce);
+        }
+        Claim::Floor { floor, vk } => {
+            w.u8(2);
+            w.root(floor);
+            w.root(vk);
+        }
+        Claim::Evidence { tx, slot, fee, items } => {
+            w.u8(3);
+            w.root(tx);
+            w.u64(*slot);
+            w.u64(*fee);
+            w.u32(items.len() as u32);
+            for item in items {
+                match item {
+                    EvItem::Write { key, old, new } => {
+                        w.u8(0);
+                        w.root(key);
+                        w.opt(old.as_ref(), |w, a| w.bytes(&a.to_bytes()));
+                        w.bytes(&new.to_bytes());
+                    }
+                    EvItem::Call { key, commitment, moves } => {
+                        w.u8(1);
+                        w.root(key);
+                        w.root(commitment);
+                        write_moves(w, moves);
+                    }
+                    EvItem::Exit { to, lamports } => {
+                        w.u8(2);
+                        w.root(to);
+                        w.u64(*lamports);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn read_claim(r: &mut BinReader<'_>) -> Option<Claim> {
+    match r.u8()? {
+        0 => Some(Claim::Leg {
+            tx: r.root()?,
+            key: r.root()?,
+            commitment: r.root()?,
+            moves: read_moves(r)?,
+            before: r.root()?,
+            vk: r.root()?,
+            nonce: r.u64()?,
+            slot: r.u64()?,
+        }),
+        1 => Some(Claim::Consent {
+            vk: r.root()?,
+            key: r.root()?,
+            next: r.root()?,
+            nonce: r.u64()?,
+        }),
+        2 => Some(Claim::Floor {
+            floor: r.root()?,
+            vk: r.root()?,
+        }),
+        3 => {
+            let tx = r.root()?;
+            let slot = r.u64()?;
+            let fee = r.u64()?;
+            let n = r.u32()? as usize;
+            if n > 4096 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(match r.u8()? {
+                    0 => {
+                        let key = r.root()?;
+                        let old = r.opt(|r| {
+                            let mut s = r.slice(1 << 20)?;
+                            let a = Account::read(&mut s)?;
+                            s.is_empty().then_some(a)
+                        })?;
+                        let mut ns = r.slice(1 << 20)?;
+                        let new = Account::read(&mut ns)?;
+                        if !ns.is_empty() {
+                            return None;
+                        }
+                        EvItem::Write { key, old, new }
+                    }
+                    1 => EvItem::Call {
+                        key: r.root()?,
+                        commitment: r.root()?,
+                        moves: read_moves(r)?,
+                    },
+                    2 => EvItem::Exit {
+                        to: r.root()?,
+                        lamports: r.u64()?,
+                    },
+                    _ => return None,
+                });
+            }
+            Some(Claim::Evidence { tx, slot, fee, items })
+        }
+        _ => None,
+    }
+}
+
+pub fn write_proving_tape(w: &mut BinWriter, t: &ProvingTape) {
+    w.root(&t.inst);
+    w.root(&t.pre);
+    w.root(&t.post);
+    w.u64_slice(&t.tape);
+    w.u32(t.far.len() as u32);
+    for f in &t.far {
+        w.root(f);
+    }
+    w.u32(t.refs.len() as u32);
+    for &idx in &t.refs {
+        w.u64(idx as u64);
+    }
+    w.u32(t.claims.len() as u32);
+    for c in &t.claims {
+        write_claim(w, c);
+    }
+    w.u32(t.deposits.len() as u32);
+    for (to, amt) in &t.deposits {
+        w.root(to);
+        w.u64(*amt);
+    }
+    w.u32(t.exits.len() as u32);
+    for (to, amt) in &t.exits {
+        w.root(to);
+        w.u64(*amt);
+    }
+    w.u64(t.acts);
+}
+
+pub fn read_proving_tape(r: &mut BinReader<'_>) -> Option<ProvingTape> {
+    let inst = r.root()?;
+    let pre = r.root()?;
+    let post = r.root()?;
+    let tape = r.u64_vec(8 << 20)?;
+    let n_far = r.u32()? as usize;
+    if n_far > 4 << 20 {
+        return None;
+    }
+    let far = (0..n_far).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
+    let n_refs = r.u32()? as usize;
+    if n_refs > 4 << 20 {
+        return None;
+    }
+    let refs = (0..n_refs).map(|_| r.u64().and_then(|v| usize::try_from(v).ok())).collect::<Option<Vec<_>>>()?;
+    let n_claims = r.u32()? as usize;
+    if n_claims > 65_536 {
+        return None;
+    }
+    let claims = (0..n_claims).map(|_| read_claim(r)).collect::<Option<Vec<_>>>()?;
+    let n_dep = r.u32()? as usize;
+    if n_dep > 65_536 {
+        return None;
+    }
+    let deposits = (0..n_dep).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let n_ex = r.u32()? as usize;
+    if n_ex > 65_536 {
+        return None;
+    }
+    let exits = (0..n_ex).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let acts = r.u64()?;
+    Some(ProvingTape { inst, pre, post, tape, far, refs, claims, deposits, exits, acts })
+}
+
+pub fn encode_proving_tape(t: &ProvingTape) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_proving_tape(&mut w, t);
+    w.finish()
+}
+
+pub fn decode_proving_tape(b: &[u8]) -> Option<ProvingTape> {
+    let mut r = BinReader::new(b);
+    let t = read_proving_tape(&mut r)?;
+    r.is_empty().then_some(t)
+}
+
+pub fn write_batch_zk(w: &mut BinWriter, b: &BatchZk) {
+    w.root(&b.post);
+    w.u64(b.acts);
+    w.u32(b.claims.len() as u32);
+    for c in &b.claims {
+        write_claim(w, c);
+    }
+    w.u64(b.ret0);
+    w.u64(b.fuel_out);
+    w.bytes(&b.proof.to_bytes());
+}
+
+pub fn read_batch_zk(r: &mut BinReader<'_>) -> Option<BatchZk> {
+    let post = r.root()?;
+    let acts = r.u64()?;
+    let n_claims = r.u32()? as usize;
+    if n_claims > 65_536 {
+        return None;
+    }
+    let claims = (0..n_claims).map(|_| read_claim(r)).collect::<Option<Vec<_>>>()?;
+    let ret0 = r.u64()?;
+    let fuel_out = r.u64()?;
+    let proof_bytes = r.slice(32 << 20)?;
+    let proof = SemVmZkProof::from_bytes(proof_bytes)?;
+    Some(BatchZk { post, acts, claims, ret0, fuel_out, proof })
+}
+
+pub fn write_pool_key(w: &mut BinWriter, k: &PoolKey) {
+    w.u64(k.terms.fee.parts);
+    w.u64(k.terms.fee.cap);
+    w.u64(k.terms.transfer.parts);
+    w.u64(k.terms.transfer.cap);
+    w.u64(k.asset);
+}
+
+pub fn read_pool_key(r: &mut BinReader<'_>) -> Option<PoolKey> {
+    Some(PoolKey {
+        terms: PoolTerms {
+            fee: Rate { parts: r.u64()?, cap: r.u64()? },
+            transfer: Rate { parts: r.u64()?, cap: r.u64()? },
+        },
+        asset: r.u64()?,
+    })
+}
+
+pub fn write_shielded_key(w: &mut BinWriter, k: &ShieldedKey) {
+    w.u64(k.asset);
+    w.fixed(&k.pool);
+    w.u64(k.slack[0]);
+    w.u64(k.slack[1]);
+    w.u64(k.floor);
+    w.u64(k.epoch_slots);
+}
+
+pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
+    Some(ShieldedKey {
+        asset: r.u64()?,
+        pool: r.fixed::<50>()?,
+        slack: [r.u64()?, r.u64()?],
+        floor: r.u64()?,
+        epoch_slots: r.u64()?,
+    })
+}
+
+pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
+    match d {
+        VkDesc::Signer(pk) => {
+            w.u8(0);
+            w.fixed(pk);
+        }
+        VkDesc::Program { prog, circuit, owner } => {
+            w.u8(1);
+            w.fixed(prog);
+            w.fixed(circuit);
+            w.fixed(owner);
+        }
+        VkDesc::Vault { floor, circuit, owner } => {
+            w.u8(2);
+            w.fixed(floor);
+            w.fixed(circuit);
+            w.fixed(owner);
+        }
+        VkDesc::Step(chain) => {
+            w.u8(3);
+            w.fixed(chain);
+        }
+        VkDesc::FissionedPool(pk) => {
+            w.u8(4);
+            write_pool_key(w, pk);
+        }
+        VkDesc::Shielded(sk) => {
+            w.u8(5);
+            write_shielded_key(w, sk);
+        }
+        VkDesc::PrivateStep(chain) => {
+            w.u8(6);
+            w.fixed(chain);
+        }
+        other => return Err(format!("unsupported VkDesc wire variant: {other:?}")),
+    }
+    Ok(())
+}
+
+pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
+    Some(match r.u8()? {
+        0 => VkDesc::Signer(r.fixed::<32>()?),
+        1 => VkDesc::Program {
+            prog: r.fixed::<50>()?,
+            circuit: r.fixed::<50>()?,
+            owner: r.fixed::<32>()?,
+        },
+        2 => VkDesc::Vault {
+            floor: r.fixed::<50>()?,
+            circuit: r.fixed::<50>()?,
+            owner: r.fixed::<32>()?,
+        },
+        3 => VkDesc::Step(r.fixed::<50>()?),
+        4 => VkDesc::FissionedPool(read_pool_key(r)?),
+        5 => VkDesc::Shielded(read_shielded_key(r)?),
+        6 => VkDesc::PrivateStep(r.fixed::<50>()?),
+        _ => return None,
+    })
+}
+
+pub fn write_tx_opening(w: &mut BinWriter, o: &TxOpening) {
+    w.u32(o.exits.len() as u32);
+    for (to, amt) in &o.exits {
+        w.root(to);
+        w.u64(*amt);
+    }
+    w.u32(o.keys.len() as u32);
+    for k in &o.keys {
+        w.root(k);
+    }
+}
+
+pub fn read_tx_opening(r: &mut BinReader<'_>) -> Option<TxOpening> {
+    let ne = r.u32()? as usize;
+    if ne > 1024 {
+        return None;
+    }
+    let exits = (0..ne).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let nk = r.u32()? as usize;
+    if nk > 1024 {
+        return None;
+    }
+    let keys = (0..nk).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
+    Some(TxOpening { exits, keys })
+}
+
+pub fn write_buy(w: &mut BinWriter, b: &Buy) {
+    w.fixed(&b.pool);
+    w.u64(b.asset);
+    w.u64(b.lamports);
+    w.u64(b.least);
+    w.u64(b.fee);
+    w.u64(b.until);
+    w.fixed(&b.owner);
+    w.fixed(&b.salt);
+    w.root(&b.shielded);
+}
+
+pub fn read_buy(r: &mut BinReader<'_>) -> Option<Buy> {
+    Some(Buy {
+        pool: r.fixed::<50>()?,
+        asset: r.u64()?,
+        lamports: r.u64()?,
+        least: r.u64()?,
+        fee: r.u64()?,
+        until: r.u64()?,
+        owner: r.fixed::<32>()?,
+        salt: r.fixed::<24>()?,
+        shielded: r.root()?,
+    })
+}
+
+/// Encode a `Proof` inside a `ClaimBundle`. For `Proof::Shielded`, `prior_shielded_leaves` carries the public note
+/// commitments pushed before that leg so receivers reconstruct `Frontier` bit-for-bit identically.
+pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[Hash]) -> Result<(), String> {
+    match p {
+        Proof::Signed { desc, signature } => {
+            w.u8(0);
+            write_vk_desc(w, desc)?;
+            w.fixed(signature);
+        }
+        Proof::Vault(vp) => {
+            w.u8(1);
+            w.fixed(&vp.floor);
+            w.fixed(&vp.circuit);
+            w.fixed(&vp.owner);
+            w.u64(vp.before);
+            w.u64(vp.after);
+            w.bytes(&vp.proof.to_bytes());
+            w.fixed(&vp.signature);
+        }
+        Proof::Floor { desc, admission } => {
+            w.u8(2);
+            write_vk_desc(w, desc)?;
+            w.opt(admission.as_ref(), |w, (stmt, cert)| {
+                w.u64_slice(stmt);
+                w.bytes(cert);
+            });
+        }
+        Proof::FissionedPool(pl) => {
+            w.u8(3);
+            write_pool_key(w, &pl.key);
+            w.u64(pl.orders);
+            w.root(&pl.fills);
+            w.u64(pl.ret0);
+            w.u64(pl.fuel_out);
+            w.bytes(&pl.proof.to_bytes());
+        }
+        Proof::Filled(fl) => {
+            w.u8(4);
+            w.fixed(&fl.signer);
+            w.fixed(&fl.order.pool);
+            w.u64(fl.order.asset);
+            w.bool(fl.order.ask.sell);
+            w.u64(fl.order.ask.amount);
+            w.u64(fl.order.ask.least);
+            w.u64(fl.order.fee);
+            w.u64(fl.order.until);
+            w.fixed(&fl.signature);
+            w.u64(fl.paid);
+        }
+        Proof::Shielded(sl) => {
+            w.u8(5);
+            write_shielded_key(w, &sl.key);
+            w.u32(prior_shielded_leaves.len() as u32);
+            for cm in prior_shielded_leaves {
+                w.fixed(cm);
+            }
+            w.u32(sl.before.anchors.len() as u32);
+            for a in &sl.before.anchors {
+                w.fixed(a);
+            }
+            w.bytes(&sl.before.nullifiers.to_bytes());
+            w.u32(sl.routed.len() as u32);
+            for x in &sl.routed {
+                w.bytes(&spend_to_bytes(&x.tx, &x.inserts));
+            }
+            match &sl.op {
+                ShieldedOp::Shield { notes, nonce, opening } => {
+                    w.u8(0);
+                    w.u32(notes.len() as u32);
+                    for n in notes {
+                        w.fixed(&n.asset_id);
+                        w.u64(n.amount);
+                        w.fixed(&n.owner_root);
+                        w.fixed(&n.app_tag);
+                        w.fixed(&n.salt);
+                    }
+                    w.u64(*nonce);
+                    write_tx_opening(w, opening);
+                }
+                ShieldedOp::Swap(sw) => {
+                    w.u8(1);
+                    w.u64(sw.until);
+                    w.bool(sw.ask.sell);
+                    w.u64(sw.ask.amount);
+                    w.u64(sw.ask.least);
+                    w.u64(sw.paid);
+                    w.u64(sw.fee);
+                    w.u32(sw.intents.len() as u32);
+                    for sp in &sw.intents {
+                        w.bytes(&sp.to_bytes());
+                    }
+                    w.u32(sw.payouts.len() as u32);
+                    for po in &sw.payouts {
+                        w.fixed(po);
+                    }
+                    w.bytes(&sw.proof.to_bytes());
+                }
+                ShieldedOp::Bought(buys) => {
+                    w.u8(2);
+                    w.u32(buys.len() as u32);
+                    for (b, paid) in buys {
+                        write_buy(w, b);
+                        w.u64(*paid);
+                    }
+                }
+                ShieldedOp::Exit { spend, to, lamports, fee, salt } => {
+                    w.u8(3);
+                    w.bytes(&spend.to_bytes());
+                    w.root(to);
+                    w.u64(*lamports);
+                    w.u64(*fee);
+                    w.root(salt);
+                }
+            }
+        }
+        Proof::PrivateStep(pl) => {
+            w.u8(6);
+            w.fixed(&pl.chain);
+            w.root(&pl.batch.post);
+            w.u64(pl.batch.acts);
+            w.root(&pl.batch.claims);
+            w.u64(pl.batch.ret0);
+            w.u64(pl.batch.fuel_out);
+            w.bytes(&pl.batch.proof.to_bytes());
+            w.u32(pl.calls.len() as u32);
+            for c in &pl.calls {
+                w.root(&c.run.root);
+                w.u64(c.run.fuel_limit);
+                w.u64(c.run.ret0);
+                w.u64(c.run.fuel_out);
+                w.bytes(&c.run.proof.to_bytes());
+                w.root(&c.claims);
+                w.bytes(&c.link.to_bytes());
+            }
+            w.u32(pl.deposits.len() as u32);
+            for (to, amt) in &pl.deposits {
+                w.root(to);
+                w.u64(*amt);
+            }
+            w.u32(pl.pays.len() as u32);
+            for p in &pl.pays {
+                match p {
+                    Pays::Order(b) => {
+                        w.u8(0);
+                        write_buy(w, b);
+                    }
+                    Pays::Above { to, lamports } => {
+                        w.u8(1);
+                        w.root(to);
+                        w.u64(*lamports);
+                    }
+                }
+            }
+            w.u64(pl.nonce);
+            write_tx_opening(w, &pl.opening);
+        }
+        other => return Err(format!("unsupported Proof wire variant: {other:?}")),
+    }
+    Ok(())
+}
+
+pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
+    Some(match r.u8()? {
+        0 => Proof::Signed {
+            desc: read_vk_desc(r)?,
+            signature: r.fixed::<64>()?,
+        },
+        1 => Proof::Vault(Box::new(VaultProof {
+            floor: r.fixed::<50>()?,
+            circuit: r.fixed::<50>()?,
+            owner: r.fixed::<32>()?,
+            before: r.u64()?,
+            after: r.u64()?,
+            proof: SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?,
+            signature: r.fixed::<64>()?,
+        })),
+        2 => Proof::Floor {
+            desc: read_vk_desc(r)?,
+            admission: r.opt(|r| Some((r.u64_vec(65_536)?, r.vec(16 << 20)?)))?,
+        },
+        3 => Proof::FissionedPool(Box::new(PoolLeg {
+            key: read_pool_key(r)?,
+            orders: r.u64()?,
+            fills: r.root()?,
+            ret0: r.u64()?,
+            fuel_out: r.u64()?,
+            proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)?,
+        })),
+        4 => Proof::Filled(Box::new(Filled {
+            signer: r.fixed::<32>()?,
+            order: FissionOrder {
+                pool: r.fixed::<50>()?,
+                asset: r.u64()?,
+                ask: Ask {
+                    sell: r.bool()?,
+                    amount: r.u64()?,
+                    least: r.u64()?,
+                },
+                fee: r.u64()?,
+                until: r.u64()?,
+            },
+            signature: r.fixed::<64>()?,
+            paid: r.u64()?,
+        })),
+        5 => {
+            let key = read_shielded_key(r)?;
+            let n_leaves = r.u32()? as usize;
+            if n_leaves > 1 << 20 {
+                return None;
+            }
+            let mut notes = Frontier::default();
+            for _ in 0..n_leaves {
+                notes.push(&r.fixed::<32>()?)?;
+            }
+            let n_anc = r.u32()? as usize;
+            if n_anc > 128 {
+                return None;
+            }
+            let anchors = (0..n_anc).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+            let nullifiers = RoutedVerifier::from_bytes(r.slice(16 << 20)?)?;
+            let before = ShieldedView { notes, anchors, nullifiers };
+            let n_routed = r.u32()? as usize;
+            if n_routed > 128 {
+                return None;
+            }
+            let routed = (0..n_routed)
+                .map(|_| spend_from_bytes(r.slice(16 << 20)?).map(|(tx, inserts)| Routed { tx, inserts }))
+                .collect::<Option<Vec<_>>>()?;
+            let op = match r.u8()? {
+                0 => {
+                    let nn = r.u32()? as usize;
+                    if nn > 256 {
+                        return None;
+                    }
+                    let mut created = Vec::with_capacity(nn);
+                    for _ in 0..nn {
+                        created.push(DrgPool5Note {
+                            asset_id: r.fixed::<32>()?,
+                            amount: r.u64()?,
+                            owner_root: r.fixed::<32>()?,
+                            app_tag: r.fixed::<32>()?,
+                            salt: r.fixed::<24>()?,
+                        });
+                    }
+                    ShieldedOp::Shield {
+                        notes: created,
+                        nonce: r.u64()?,
+                        opening: read_tx_opening(r)?,
+                    }
+                }
+                1 => {
+                    let until = r.u64()?;
+                    let ask = Ask {
+                        sell: r.bool()?,
+                        amount: r.u64()?,
+                        least: r.u64()?,
+                    };
+                    let paid = r.u64()?;
+                    let fee = r.u64()?;
+                    let ni = r.u32()? as usize;
+                    if ni > 32 {
+                        return None;
+                    }
+                    let intents = (0..ni).map(|_| Spend::from_bytes(r.slice(8 << 20)?)).collect::<Option<Vec<_>>>()?;
+                    let np = r.u32()? as usize;
+                    if np != ni {
+                        return None;
+                    }
+                    let payouts = (0..np).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+                    let proof = SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?;
+                    ShieldedOp::Swap(Box::new(ShieldedSwap {
+                        until,
+                        ask,
+                        paid,
+                        fee,
+                        intents,
+                        payouts,
+                        proof,
+                    }))
+                }
+                2 => {
+                    let nb = r.u32()? as usize;
+                    if nb > 256 {
+                        return None;
+                    }
+                    let buys = (0..nb).map(|_| Some((read_buy(r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+                    ShieldedOp::Bought(buys)
+                }
+                3 => ShieldedOp::Exit {
+                    spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?),
+                    to: r.root()?,
+                    lamports: r.u64()?,
+                    fee: r.u64()?,
+                    salt: r.root()?,
+                },
+                _ => return None,
+            };
+            Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))
+        }
+        6 => {
+            let chain = r.fixed::<50>()?;
+            let batch = HiddenBatch {
+                post: r.root()?,
+                acts: r.u64()?,
+                claims: r.root()?,
+                ret0: r.u64()?,
+                fuel_out: r.u64()?,
+                proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)?,
+            };
+            let nc = r.u32()? as usize;
+            if nc > 256 {
+                return None;
+            }
+            let mut calls = Vec::with_capacity(nc);
+            for _ in 0..nc {
+                let run = HiddenRun {
+                    root: r.root()?,
+                    fuel_limit: r.u64()?,
+                    ret0: r.u64()?,
+                    fuel_out: r.u64()?,
+                    proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)?,
+                };
+                let claims = r.root()?;
+                let link = SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?;
+                calls.push(HiddenCall { run, claims, link });
+            }
+            let nd = r.u32()? as usize;
+            if nd > 1024 {
+                return None;
+            }
+            let deposits = (0..nd).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+            let np = r.u32()? as usize;
+            if np > 1024 {
+                return None;
+            }
+            let mut pays = Vec::with_capacity(np);
+            for _ in 0..np {
+                pays.push(match r.u8()? {
+                    0 => Pays::Order(read_buy(r)?),
+                    1 => Pays::Above {
+                        to: r.root()?,
+                        lamports: r.u64()?,
+                    },
+                    _ => return None,
+                });
+            }
+            let nonce = r.u64()?;
+            let opening = read_tx_opening(r)?;
+            Proof::PrivateStep(Box::new(PrivateLeg {
+                chain,
+                batch,
+                calls,
+                deposits,
+                pays,
+                nonce,
+                opening,
+            }))
+        }
+        _ => return None,
+    })
+}
+
+pub fn encode_settled_step_batch(
+    settled: &panzk_zkvm::solana_squared::step::settle::Settled,
+    shielded_leaves_by_claim: &BTreeMap<usize, Vec<Hash>>,
+) -> Result<Vec<u8>, String> {
+    if settled.claims.pq.is_some() {
+        return Err("Settled wire codec expects individual claim proofs without PQ aggregate".into());
+    }
+    let mut w = BinWriter::new();
+    w.fixed(&settled.header.to_bytes());
+    write_batch_zk(&mut w, &settled.batch);
+    w.u32(settled.claims.proofs.len() as u32);
+    for (idx, p) in settled.claims.proofs.iter().enumerate() {
+        let leaves = shielded_leaves_by_claim.get(&idx).map_or(&[][..], Vec::as_slice);
+        write_claim_proof(&mut w, p, leaves)?;
+    }
+    w.u32(settled.deposits.len() as u32);
+    for d in &settled.deposits {
+        w.u64(d.asset);
+        w.u64(d.amount);
+        w.fixed(&d.to);
+    }
+    w.u32(settled.exits.len() as u32);
+    for e in &settled.exits {
+        w.fixed(&e.recipient);
+        w.u64(e.amount);
+    }
+    w.bytes(&settled.data);
+    write_availability(&mut w, &settled.availability);
+    Ok(w.finish())
+}
+
+pub fn decode_settled_step_batch(b: &[u8]) -> Option<panzk_zkvm::solana_squared::step::settle::Settled> {
+    let mut r = BinReader::new(b);
+    let header = Header::from_bytes(&r.fixed::<HEADER_BYTES>()?);
+    let batch = read_batch_zk(&mut r)?;
+    let n_proofs = r.u32()? as usize;
+    if n_proofs > 65_536 {
+        return None;
+    }
+    let proofs = (0..n_proofs).map(|_| read_claim_proof(&mut r)).collect::<Option<Vec<_>>>()?;
+    let n_dep = r.u32()? as usize;
+    if n_dep > 65_536 {
+        return None;
+    }
+    let deposits = (0..n_dep)
+        .map(|_| {
+            Some(Deposit {
+                asset: r.u64()?,
+                amount: r.u64()?,
+                to: r.fixed::<50>()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let n_ex = r.u32()? as usize;
+    if n_ex > 65_536 {
+        return None;
+    }
+    let exits = (0..n_ex)
+        .map(|_| {
+            Some(Exit {
+                recipient: r.fixed::<32>()?,
+                amount: r.u64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let data = r.vec(32 << 20)?;
+    let availability = read_availability(&mut r)?;
+    r.is_empty().then_some(panzk_zkvm::solana_squared::step::settle::Settled {
+        header,
+        batch,
+        claims: ClaimBundle { proofs, pq: None },
+        deposits,
+        exits,
+        data,
+        availability,
+    })
+}
+
+pub fn encode_onetime_sig(s: &OneTimeSig) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(17_000);
+    w.u32(s.pairs.len() as u32);
+    for (x, y) in &s.pairs {
+        w.root(x);
+        w.root(y);
+    }
+    w.u32(s.path.len() as u32);
+    for p in &s.path {
+        w.root(p);
+    }
+    w.finish()
+}
+
+pub fn decode_onetime_sig(b: &[u8]) -> Option<OneTimeSig> {
+    let mut r = BinReader::new(b);
+    let np = r.u32()? as usize;
+    if np > 512 {
+        return None;
+    }
+    let pairs = (0..np).map(|_| Some((r.root()?, r.root()?))).collect::<Option<Vec<_>>>()?;
+    let nl = r.u32()? as usize;
+    if nl > 64 {
+        return None;
+    }
+    let path = (0..nl).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
+    r.is_empty().then_some(OneTimeSig { pairs, path })
+}
+
+// ============================================================================
+// High-Level Node Protocol, Mempool, Prover Queue & Wallet Gateway Messages
+// ============================================================================
+
+/// Published shielded note record matching `Solana² Cipherclerk` & `solana2.ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldedRecordWire {
+    pub commitment_hex: String,
+    pub leaf_index: u64,
+    pub ciphertext_hex: String,
+    pub body_hex: String,
+    pub paid: Option<u64>,
+}
+
+/// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MempoolAction {
+    /// Register a verifier key and create an account under it.
+    CreateAccount {
+        key: Root,
+        vk: Root,
+        commitment: Root,
+        /// Optional Ed25519 pubkey when creating an Ed25519 `VkDesc::Signer` account.
+        signer_pubkey_hex: Option<String>,
+    },
+    /// Transfer or L1 exit from a one-time-key (`step::Keys`) or Ed25519 `VkDesc::Signer` account.
+    TransferOrExit {
+        salt: Root,
+        from: Root,
+        from_new_commitment: Root,
+        to: Option<Root>,
+        to_new_commitment: Option<Root>,
+        exit_recipient_hex: Option<String>,
+        lamports: u64,
+        asset: u64,
+        token_amount: u64,
+        fee: u64,
+        /// Either `encode_onetime_sig` hex or 64-byte Ed25519 signature hex (+ `signer_pubkey_hex`).
+        auth_hex: String,
+        signer_pubkey_hex: Option<String>,
+    },
+    /// Reserve a `pqtr-sched` blind ticket for the next sequence number.
+    ReserveBlindTicket {
+        payer_hex: String,
+        signature_hex: String,
+    },
+    /// Submit a `pqtr-sched` threshold-encrypted `SealedOrder` for `(seq, round)`.
+    SubmitBlindOrder {
+        lane_hex: String,
+        order_wire_hex: String,
+    },
+    /// Submit a signed `ProofFission` public AMM swap order (`cpmmFissionBook`).
+    FissionOrder {
+        owner_key: Root,
+        signer_pubkey_hex: String,
+        sell: bool,
+        amount: u64,
+        least: u64,
+        fee: u64,
+        until: u64,
+        signature_hex: String,
+    },
+    /// Request devnet faucet notes to a diversified ML-KEM payment address (`Cipherclerk`).
+    ShieldedFaucet {
+        payment_address_hex: String,
+    },
+    /// Submit a `ShieldedAmm` (`DRGPOOL5` + `swap_clear_8`) spend intent (`Cipherclerk` `/swap`).
+    ShieldedSwap {
+        sell: bool,
+        amount: u64,
+        least: u64,
+        owner_hex: String,
+        salt_in_hex: String,
+        salt_out_hex: String,
+        until: u64,
+        spend_wire_hex: String,
+        payout: ShieldedRecordWire,
+        change: Option<ShieldedRecordWire>,
+    },
+    /// Submit a `ShieldedAmm` exit to L1 (`Cipherclerk` `/exit`).
+    ShieldedExit {
+        to_hex: String,
+        lamports: u64,
+        fee: u64,
+        spend_wire_hex: String,
+        change: Option<ShieldedRecordWire>,
+    },
+    /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.
+    PrivateL3Settle {
+        child_account: Root,
+        funder_account: Option<Root>,
+        funder_auth_hex: Option<String>,
+        funder_signer_pubkey_hex: Option<String>,
+        private_leg_wire_hex: String,
+    },
+    /// Create a `.zolean` floor-protected treasury (`VaultFloor`).
+    TreasuryCreate {
+        address_hex: String,
+        owner_pubkey_hex: String,
+        floor_hex: String,
+        circuit_code_hex: String,
+        statement_words: Vec<u64>,
+        zolean_cert_hex: String,
+    },
+    /// Pay L1 recipients out of a `.zolean` treasury under its active admitted circuit.
+    TreasuryPay {
+        address_hex: String,
+        payouts: Vec<(String, u64)>,
+        vault_proof_wire_hex: String,
+        wires: Vec<u64>,
+    },
+    /// Self-upgrade a treasury's verifier key on a `.zolean` proof of `VaultAdmits` + owner consent.
+    TreasuryUpgrade {
+        address_hex: String,
+        current_desc_wire_hex: String,
+        next_circuit_code_hex: String,
+        next_floor_hex: String,
+        owner_pubkey_hex: String,
+        consent_signature_hex: String,
+        statement_words: Option<Vec<u64>>,
+        zolean_cert_hex: Option<String>,
+    },
+}
+
+/// Pre-confirmation receipt returned by the Sequencer (`Answer::Promised` vs VaR-throttled `Answer::Sequenced`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreconfReceipt {
+    pub seq: u64,
+    pub promised: bool,
+    pub value_at_risk: u64,
+    pub desk_load_bps: u64,
+    pub preconf_digest_hex: String,
+    pub operator_signature_hex: Option<String>,
+}
+
+/// How a batch came to be: the locked blind batch, what it did in public, and the members' keys and releases that open its orders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sequencing {
+    pub batch_wire_hex: String,
+    pub lock_cert_hex: String,
+    /// `book::PublicPart::to_bytes`, whose digest the batch names.
+    pub public_hex: String,
+    /// For each ticket, every member's key.
+    pub ticket_keys: Vec<(u32, Vec<String>)>,
+    pub releases: Vec<String>,
+    /// `book::DeskState::to_bytes` after the batch.
+    pub after_hex: String,
+}
+
+/// Peer-to-peer protocol messages exchanged among `NodeCore` instances.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMsg {
+    /// Request a committee member's published `pqtr-sched` ticket key for `(lane, ticket)`.
+    FetchTicketKey {
+        lane_hex: String,
+        ticket: u32,
+    },
+    TicketKeyReply {
+        member: u32,
+        key_wire_hex: String,
+    },
+    /// Sequencer proposes a `BlindBatch` for `(seq, round)`, optionally carrying a prior `valid_polka` certificate.
+    ProposeBlind {
+        lane_hex: String,
+        batch_wire_hex: String,
+        availability_wire_hex: String,
+        valid_polka_hex: Option<String>,
+    },
+    /// Sequencer broadcasts a gathered `Phase::Prevote` quorum certificate (`polka`) to trigger `Precommit`.
+    PolkaReached {
+        polka_cert_hex: String,
+    },
+    /// Committee member casts a signed Tendermint `Vote` (`Prevote` or `Precommit`).
+    CastVote {
+        vote_wire_hex: String,
+    },
+    /// Sequencer (or peer) presents a `Phase::Precommit` lock certificate requesting `256 B` ticket cover seeds.
+    RequestTicketRelease {
+        batch_wire_hex: String,
+        lock_cert_hex: String,
+    },
+    TicketReleaseReply {
+        member: u32,
+        seq: u64,
+        round: u8,
+        release_wire_hex: Option<String>,
+    },
+    /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
+    CertifySettledBatch {
+        at_instance_hex: String,
+        at_epoch: u64,
+        at_seq: u64,
+        at_inbox_chain_hex: String,
+        inbox: u64,
+        pre_state_hex: String,
+        settled_wire_hex: String,
+        /// The lock of the batch and what it opened to, from which a member makes the header again.
+        sequencing: Sequencing,
+    },
+    HeaderSignatureReply {
+        member: u32,
+        seq: u64,
+        header_bytes_hex: String,
+        signature_hex: String,
+    },
+    /// Sequencer publishes a certified batch header + ZODA DA strip + operator signature to Committee, Light Clients, and Watchtowers.
+    PublishDaStrip {
+        seq: u64,
+        header_bytes_hex: String,
+        cert_wire_hex: String,
+        data_hex: String,
+        availability_wire_hex: String,
+        operator_sig_hex: String,
+        pool_snapshot: Option<(u64, u64)>,
+        shielded_leaves_hex: Vec<String>,
+        shielded_spent_hex: Vec<String>,
+        shielded_records: Vec<ShieldedRecordWire>,
+        ledger_snapshot_hex: Option<String>,
+    },
+    /// Light Client or permissionless Backup Prover samples DA for `seq` from a Committee member.
+    SampleDa {
+        seq: u64,
+        include_full_data: bool,
+    },
+    DaSampleReply {
+        seq: u64,
+        header_bytes_hex: String,
+        cert_wire_hex: String,
+        availability_wire_hex: String,
+        data_hex: Option<String>,
+        operator_sig_hex: String,
+    },
+    /// A member that caught up by a state asks for the certificate that a circuit in it was admitted by.
+    FetchAdmission {
+        floor_hex: String,
+        circuit_hex: String,
+    },
+    AdmissionReply {
+        statement_words: Vec<u64>,
+        zolean_cert_hex: String,
+    },
+    /// Pre-confirmation promise gossip observed by Watchtowers.
+    PreconfGossip {
+        instance_hex: String,
+        seq: u64,
+        digest_hex: String,
+        signature_hex: String,
+    },
+    /// Prover Worker polls Sequencer for the next unassigned or lease-expired proving job.
+    PollProverJob {
+        prover_id: u32,
+    },
+    ProverJobAssigned {
+        job: Option<ProverJob>,
+    },
+    /// Prover Worker delivers a finished `BatchZk` or `L1Proof` back to Sequencer.
+    SubmitProverOutput {
+        output: ProverOutput,
+    },
+}
+
+/// Horizontal Prover Worker assignment (`snark_worker` equivalent: single batch, `GF(2^192)` `BatchSpan`, or permissionless DA takeover).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProverJob {
+    OffchainStepBatch {
+        job_id: u64,
+        seq: u64,
+        at_instance_hex: String,
+        at_epoch: u64,
+        at_inbox_chain_hex: String,
+        pre_ledger_snapshot_hex: String,
+        tape_wire_hex: String,
+        claim_proofs_wire_hex: Vec<String>,
+        deposits_wire: Vec<(String, u64)>,
+        exits_wire: Vec<(String, u64)>,
+        lease_deadline_slot: u64,
+    },
+    L1TransparentSpan {
+        job_id: u64,
+        first_seq: u64,
+        last_seq: u64,
+        room_name: String,
+        tape_wire_hex: String,
+        lease_deadline_slot: u64,
+    },
+    PermissionlessDaFallback {
+        job_id: u64,
+        seq: u64,
+        room_name: String,
+        inst: Root,
+        pre_root: Root,
+        header_bytes_hex: String,
+        cert_wire_hex: String,
+        published_da_hex: String,
+        deposits: Vec<(Root, u64)>,
+        exits: Vec<(Root, u64)>,
+    },
+}
+
+/// Completed proof returned by a `Prover` worker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProverOutput {
+    OffchainStepBatch {
+        job_id: u64,
+        prover_id: u32,
+        seq: u64,
+        settled_wire_hex: String,
+    },
+    L1TransparentSpan {
+        job_id: u64,
+        prover_id: u32,
+        first_seq: u64,
+        last_seq: u64,
+        vk_words: Vec<u64>,
+        proof_words: Vec<u64>,
+        post_root: Root,
+        deposits: Vec<(Root, u64)>,
+        exits: Vec<(Root, u64)>,
+    },
+    PermissionlessSettledOnL1 {
+        job_id: u64,
+        prover_id: u32,
+        seq: u64,
+        l1_units: u64,
+    },
+}
+
+/// Client/Operator HTTP & JSON-RPC requests handled by `NodeCore`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum RpcRequest {
+    Health,
+    Status,
+    /// `GET /network` (`Solana² Cipherclerk` network descriptor).
+    GetNetwork,
+    /// `GET /state` (`Solana²` Web Desk & Cipherclerk shielded state + `Package` light header).
+    GetDeskState,
+    /// `POST /quote { sell, amount }`.
+    QuoteAmm { sell: bool, amount: u64 },
+    /// Submit any [`MempoolAction`] to the Sequencer / Gateway.
+    SubmitAction { action: MempoolAction },
+    /// Fetch published ticket keys for `(seq, round, ticket)` across all committee members so clients can `blind_seq::seal`.
+    GetTicketKeys { seq: u64, round: u8, ticket: u32 },
+    /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
+    GetAccountLightProof { account_key: Root },
+    /// Fetch horizon-routed nullifier interval gap openings (`routed_nullifiers::SpendTx`) for `(nk, born, horizon)`.
+    GetRoutedNullifierWitness { nk_hex: String, born: u64, horizon: u64 },
+    /// Submit an observed `Preconf` directly to a Watchtower.
+    ReportPreconf { instance_hex: String, seq: u64, digest_hex: String, signature_hex: String },
+    /// Peer protocol message tunnelled over `POST /peer`.
+    PeerMessage { from: PeerId, msg: WireMsg },
+}
+
+/// Deterministic RPC reply produced by `NodeCore`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RpcResponse {
+    Ok(serde_json::Value),
+    Err(String),
+}
+
+/// Real-time WebSocket event pushed on `/ws`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WsEvent {
+    PreconfIssued(PreconfReceipt),
+    BlindBatchLocked { seq: u64, round: u8, blind_root_hex: String, tickets: Vec<u32> },
+    BatchCertified { seq: u64, post_state_hex: String, zoda_hex: String },
+    BatchSettledOnL1 { seq: u64, l1_slot: u64, units: u64 },
+    WatchtowerAlert { kind: String, detail: String },
+}
+
+pub fn decode_ticket_key(b: &[u8]) -> Option<PublishedTicketKey> {
+    PublishedTicketKey::decode(b).ok()
+}
+
+pub fn encode_ticket_key(k: &PublishedTicketKey) -> Result<Vec<u8>, String> {
+    k.encode().map_err(|e| format!("{e:?}"))
+}
+
+pub fn decode_ticket_release(b: &[u8]) -> Option<TicketRelease> {
+    TicketRelease::decode(b).ok()
+}
+
+pub fn encode_ticket_release(r: &TicketRelease) -> Result<Vec<u8>, String> {
+    r.encode().map_err(|e| format!("{e:?}"))
+}

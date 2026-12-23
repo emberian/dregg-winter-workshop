@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The vault driven through both backends. They need `solana_squared_sbf.so` (`SOLANA_SQUARED_SBF_SO`, or the program crate's
+//! `target/deploy`), and the one that settles by a proof the artifacts of `scripts/emit-all panzk/solana-squared-l1`.
+
+use std::path::PathBuf;
+
+use dsig_binfield::BinExt192;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::batch::publish;
+use panzk_zkvm::solana_squared::solana_key;
+use panzk_zkvm::solana_squared::step::l1::{Opening1, ROOMS, room_dir};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, StepLeg, Transaction, tx_of};
+
+use super::*;
+use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
+use crate::config::load_ed25519_signing_key;
+
+const DENIED: &str = "MissingRequiredSignature";
+const STATE: &str = "InvalidAccountData";
+const A: Address = [0xA1; 32];
+const B: Address = [0xB2; 32];
+
+fn workshop() -> PathBuf {
+    std::env::var_os("WORKSHOP_ROOT").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into(), Into::into)
+}
+
+fn program() -> Vec<u8> {
+    let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").map_or_else(|| workshop().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), Into::into);
+    std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
+}
+
+struct Net {
+    _dir: tempfile::TempDir,
+    keys: PathBuf,
+    manifest: NetworkManifest,
+    committee: Vec<SigningKey>,
+}
+
+/// A network without a genesis pool, so that its vault begins without deposits.
+fn net() -> Net {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    Net { _dir: dir, keys: made.keys_dir, manifest: NetworkManifest { genesis_pool: None, ..made.manifest }, committee }
+}
+
+impl Net {
+    fn open(&self) -> InMemoryLiteSvmL1 {
+        bootstrap_l1(&self.manifest, &program(), &self.keys).unwrap()
+    }
+
+    /// A client of `url` with the network's payer, and its operator.
+    fn client(&self, url: &str) -> SolanaRpcL1Client {
+        let m = NetworkManifest { l1_rpc_url: url.into(), ..self.manifest.clone() };
+        SolanaRpcL1Client::from_manifest(&m, Some(&self.keys.join("payer.key")), Some(&self.keys.join("operator.key"))).unwrap()
+    }
+
+    fn sign(&self, message: &[u8], who: &[usize]) -> Certificate {
+        Certificate {
+            members: self.committee.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+            signatures: who.iter().map(|&i| (i as u32, self.committee[i].sign(message).to_bytes())).collect(),
+        }
+    }
+
+    fn certify(&self, h: &Header, who: &[usize]) -> Certificate {
+        self.sign(&cert_message(&h.digest(&HostKeccak256)), who)
+    }
+
+    fn promise(&self, digest: u8) -> (Preconf, [u8; 64]) {
+        let p = Preconf { instance: self.manifest.vault_address().unwrap(), seq: 0, digest: [digest; 32] };
+        (p, load_ed25519_signing_key(self.keys.join("operator.key")).unwrap().sign(&p.to_bytes()).to_bytes())
+    }
+}
+
+/// The header of the vault's next batch, which takes every deposit there is.
+fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Header {
+    let s = l.observe_vault().unwrap();
+    let at = s.place(vault).unwrap();
+    let inbox_chain = s.pending_deposits.iter().fold(s.inbox_chain, |c, d| {
+        vault::deposit_link(&HostKeccak256, &c, d.index, d.amount, &d.to_deposit().unwrap().to)
+    });
+    Header {
+        instance: vault,
+        epoch: at.epoch,
+        seq: at.seq,
+        prev_state: s.state_digest().unwrap(),
+        post_state: post,
+        zoda: publish(b"the batch's items").unwrap().0,
+        inbox: s.deposits_total_count,
+        inbox_chain,
+        exits_root: exit_tree(&at, exits).0,
+        exits_total: exits.iter().map(|e| e.amount).sum(),
+    }
+}
+
+fn settle(h: &Header, cert: Certificate, as_operator: bool) -> L1Action {
+    L1Action::SettleBatch { header: *h, cert, as_operator, check_account: None }
+}
+
+fn refused(r: Result<u64, String>, why: &str) {
+    let e = r.expect_err(why);
+    assert!(e.contains(why), "{e}, and not {why}");
+}
+
+/// The committee's vault over HTTP, by the calls a real cluster has: opened and bonded, two deposits, a batch, its exits claimed, an
+/// operator that promised twice slashed, and the next committee.
+#[test]
+fn a_committee_vault_over_http() {
+    let n = net();
+    let local = n.open();
+    let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
+    let l = n.client(&server.url);
+    let vault = l.vault_address;
+    let bond = n.manifest.min_bond;
+
+    let s = l.observe_vault().unwrap();
+    assert_eq!(s, local.observe_vault().unwrap());
+    assert!(s.seated && !s.frozen && s.pending_deposits.is_empty());
+    assert_eq!((s.operator, s.bonded, s.dregg_supply, s.finder_dregg), (n.manifest.operator_pubkey().unwrap(), bond, 5 * bond, 0));
+    assert_eq!(s.roster.to_handoff().unwrap(), n.manifest.handoff().unwrap());
+    assert_eq!(s.state, n.manifest.genesis_ledger().unwrap().commitment());
+    assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, 0, [0; 32]));
+
+    assert!(l.deposit(5_000_000, &solana_key(&A), None).unwrap() > 0, "the server says what a transaction took");
+    l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
+    let s = l.observe_vault().unwrap();
+    let seen: Vec<_> = s.pending_deposits.iter().map(|d| (d.index, d.amount, d.to_deposit().unwrap().to, d.back_pubkey)).collect();
+    assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
+    assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
+
+    // Two exits: one to an account that is not there, of less than an account's rent.
+    let exits = [Exit { recipient: [0xE0; 32], amount: 100 }, Exit { recipient: [0xE1; 32], amount: 2_000_000 }];
+    let h = next(&l, vault, [9; 50], &exits);
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]), true)), "a quorum of 3");
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), DENIED);
+    let mut other = h;
+    other.exits_total += 1;
+    refused(l.execute_action(&settle(&other, n.certify(&h, &[0, 1, 2]), true)), "a quorum of 3");
+    // One bad signature among enough good ones does not stop the batch.
+    let mut cert = n.certify(&h, &[0, 1, 2, 3]);
+    cert.signatures[1].1[0] ^= 1;
+    l.execute_action(&settle(&h, cert, true)).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.seq, s.inbox, s.state.clone(), s.pending_deposits.len()), (1, 2, vec![9; 50], 0));
+    assert_eq!(s.last_batch, h.digest(&HostKeccak256));
+
+    let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
+    for i in 0..2 {
+        l.execute_action(&claim(i)).unwrap();
+    }
+    assert_eq!(l.balance(&exits[0].recipient).unwrap(), l.rpc.rent_exempt_minimum(0).unwrap());
+    assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
+    refused(l.execute_action(&claim(1)), STATE);
+
+    // A frozen vault is a step ledger's; this one never winds out.
+    l.warp_slots_rpc(1 << 40).unwrap();
+    refused(l.execute_action(&L1Action::WindOut), STATE);
+
+    let heir = Handoff { epoch: 1, prev_entry: n.manifest.handoff().unwrap().digest(&HostKeccak256), prev_closing_batch: s.last_batch, ..n.manifest.handoff().unwrap() };
+    refused(l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[0]) }), "a quorum of 3");
+    l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[1, 2, 3]) }).unwrap();
+    assert_eq!(l.observe_vault().unwrap().roster.to_handoff().unwrap(), heir);
+
+    // The same promise twice is no fault; two are, once.
+    refused(l.execute_action(&L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(1)] }), STATE);
+    let slash = L1Action::SlashEquivocation { evidence: [n.promise(1), n.promise(2)] };
+    l.execute_action(&slash).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.seated, s.bonded, s.finder_dregg, s.dregg_supply), (false, 0, bond / 10, 5 * bond - (bond - bond / 10)));
+    assert!(l.execute_action(&slash).is_err());
+}
+
+/// An operator lets its lease lapse: another prover settles its batch, and it is slashed for being late.
+#[test]
+fn a_lapsed_lease_is_anybodys() {
+    let n = net();
+    let l = n.open();
+    let h = next(&l, l.vault_address, [9; 50], &[]);
+    refused(l.execute_action(&L1Action::SlashLease), STATE);
+    l.warp_slots(n.manifest.lease_slots + 1).unwrap();
+    l.execute_action(&settle(&h, n.certify(&h, &[1, 2, 3]), false)).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert!(s.late && s.seq == 1);
+    l.execute_action(&L1Action::SlashLease).unwrap();
+    let (s, bond) = (l.observe_vault().unwrap(), n.manifest.min_bond);
+    assert_eq!((s.seated, s.finder_dregg, s.dregg_supply), (false, bond / 10, 5 * bond - (bond - bond / 10)));
+}
+
+/// What a client that is not ours may ask, and what it is told.
+#[test]
+fn the_server_speaks_solanas_json_rpc() {
+    let n = net();
+    let local = n.open();
+    let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
+    let c = HttpRpc::new(server.url.clone());
+    assert_eq!(c.call("getHealth", json!([])).unwrap(), "ok");
+    assert_eq!(ureq::get(&format!("{}/health", server.url)).call().unwrap().status(), 200);
+    assert_eq!(c.call("getVersion", json!([])).unwrap()["feature-set"], 1);
+    let slot = c.call("getSlot", json!([])).unwrap().as_u64().unwrap();
+    assert_eq!(c.call("solanasquared_warpSlots", json!([5])).unwrap(), slot + 5);
+    let hashes = [0; 2].map(|_| c.call("getLatestBlockhash", json!([])).unwrap()["value"]["blockhash"].clone());
+    assert_ne!(hashes[0], hashes[1]);
+
+    let to = Pubkey::new_from_array([0x5E; 32]).to_string();
+    assert_eq!(c.call("getAccountInfo", json!([to, { "encoding": "base64" }])).unwrap()["value"], Value::Null);
+    let signature = c.call("requestAirdrop", json!([to, 2_000_000])).unwrap();
+    let status = &c.call("getSignatureStatuses", json!([[signature, Signature::default().to_string()]])).unwrap()["value"];
+    assert_eq!((status[0]["err"].clone(), status[1].clone()), (Value::Null, Value::Null));
+    assert_eq!(status[0]["confirmationStatus"], "finalized");
+    assert_eq!(c.call("getBalance", json!([to])).unwrap()["value"], 2_000_000);
+
+    // Two transfers alike in all but their blockhash both land, in either encoding; one sent twice does not.
+    let payer = load_solana_keypair(n.keys.join("payer.key")).unwrap();
+    let pay = solana_system_interface::instruction::transfer(&payer.pubkey(), &Pubkey::new_from_array([0x5E; 32]), 7);
+    let [first, second] = [0; 2].map(|_| signed_tx(std::slice::from_ref(&pay), &[&payer], 10_000, c.latest_blockhash().unwrap()).unwrap());
+    let (a, b) = (encode_transaction(&first).unwrap(), encode_transaction(&second).unwrap());
+    let sent = c.call("sendTransaction", json!([BASE64.encode(&a), { "encoding": "base64" }])).unwrap();
+    assert_eq!(sent, first.signatures[0].to_string());
+    c.call("sendTransaction", json!([bs58::encode(&b).into_string()])).unwrap();
+    let units = c.call("solanasquared_getLastUnits", json!([])).unwrap();
+    assert_eq!(c.call("getTransaction", json!([second.signatures[0].to_string()])).unwrap()["meta"]["computeUnitsConsumed"], units);
+    assert_eq!(c.call("getBalance", json!([to])).unwrap()["value"], 2_000_014);
+    let e = c.call("sendTransaction", json!([BASE64.encode(&a), { "encoding": "base64" }])).unwrap_err();
+    assert!(e.contains("AlreadyProcessed") && e.contains("-32002"), "{e}");
+
+    let mut forged = a.clone();
+    forged[1] ^= 1;
+    assert!(c.call("sendTransaction", json!([BASE64.encode(&forged), { "encoding": "base64" }])).is_err());
+    let old = signed_tx(&[pay], &[&payer], 10_000, Hash::new_from_array([1; 32])).unwrap();
+    let e = c.call("sendTransaction", json!([BASE64.encode(encode_transaction(&old).unwrap()), { "encoding": "base64" }])).unwrap_err();
+    assert!(e.contains("BlockhashNotFound"), "{e}");
+    assert!(c.call("nothing", json!([])).unwrap_err().contains("-32601"));
+    assert!(c.call("getBalance", json!(["not an address"])).unwrap_err().contains("-32602"));
+}
+
+#[test]
+fn transactions_read_back_as_they_were_written() {
+    let k = Keypair::new_from_array([1; 32]);
+    let ix = |len: usize| Instruction { program_id: Pubkey::new_from_array([2; 32]), accounts: vec![signer(&k)], data: vec![3; len] };
+    for (len, is_v1) in [(10, false), (1_000, false), (1_200, true), (3_800, true)] {
+        let tx = signed_tx(&[ix(len)], &[&k], 1_000, Hash::new_from_array([4; 32])).unwrap();
+        assert_eq!(matches!(tx.message, VersionedMessage::V1(_)), is_v1, "{len}");
+        assert!(tx.verify_with_results().iter().all(|ok| *ok));
+        let bytes = encode_transaction(&tx).unwrap();
+        assert_eq!(decode_transaction(&bytes).unwrap(), tx);
+        assert!(decode_transaction(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_transaction(&[&bytes[..], &[0]].concat()).is_err());
+    }
+    let long = signed_tx(&[ix(4_096)], &[&k], 1_000, Hash::default()).unwrap();
+    assert!(encode_transaction(&long).unwrap_err().contains("the cluster takes 4096"));
+    // A message many sign is carried once.
+    let same = ed25519_ix(&[([1; 32], [2; 64], vec![9; 40]), ([3; 32], [4; 64], vec![9; 40])]).unwrap();
+    assert_eq!(same.data.len(), 2 + 2 * 14 + 2 * 96 + 40);
+}
+
+// --- Vaults of a step ledger ---
+
+fn root_of(a: &Address) -> Root {
+    step::narrow(&solana_key(a)).unwrap()
+}
+
+/// The network with a ledger of `A` and `B`, accounts of one-time keys, settled as `execution` says.
+fn step_net(execution: impl FnOnce(&NetworkManifest) -> L1ExecutionKind) -> (Net, Ledger, [Keys; 2]) {
+    let (mut n, keys) = (net(), [21, 22].map(|k| Keys::new([k; 32])));
+    let accounts = [A, B].iter().zip(&keys).map(|(k, v)| (root_of(k), step::account(&v.vk(), &[1, 0, 0, 0]))).collect();
+    let ledger = Ledger::genesis(accounts, &[]).unwrap();
+    n.manifest.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
+    n.manifest.execution = execution(&n.manifest);
+    (n, ledger, keys)
+}
+
+/// Take in 20,000,000 for `A`, move 1,000 from it to `B`, and pay 1,000,000 of it to `to`.
+fn batch(m: &NetworkManifest, ledger: &Ledger, keys: &[Keys; 2], to: &Address) -> Batch {
+    let mut b = Batch::new(m.step_chain().unwrap().instance(), ledger);
+    b.deposit(root_of(&A), 20_000_000).unwrap();
+    for (salt, moves, exits) in [(1, vec![(0, -1_000), (1, 1_000)], vec![]), (2, vec![(0, -1_000_000)], vec![(root_of(to), 1_000_000)])] {
+        let salt = [salt, 7, 0, 0];
+        let key = |i: usize| root_of(&[A, B][i]);
+        let tx = tx_of(&salt, &exits, moves.iter().map(|m| key(m.0)));
+        let legs = moves
+            .iter()
+            .map(|&(i, n)| {
+                let (key, moves, commitment) = (key(i), Moves::lamports(n), [salt[0], 1, 0, 0]);
+                let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
+                let signature = keys[i].sign(nonce, &b.leg_digest(&tx, &key, &commitment, &moves).unwrap()).unwrap();
+                StepLeg { key, commitment, moves, auth: Auth::Signed(signature) }
+            })
+            .collect();
+        b.transaction(&Transaction { salt, legs, exits, ..Transaction::default() }).unwrap();
+    }
+    b
+}
+
+/// The committee is gone with a settled ledger: the vault is frozen, a deposit no batch took goes back, the settled exit is paid, and
+/// both accounts leave by their holders' one-time signatures. Nothing is left but the vault's rent.
+fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> u64, last: &Ledger, keys: &[Keys; 2], h: &Header, exits: &[Exit]) {
+    l.deposit(3_000_000, &solana_key(&B), Some([0xD0; 32])).unwrap();
+    let reclaim = L1Action::ReclaimDeposit { index: 1, recipient: [0xD0; 32] };
+    refused(l.execute_action(&L1Action::WindOut), STATE);
+    refused(l.execute_action(&reclaim), STATE);
+    warp(n.manifest.lease_slots + n.manifest.wind_slots);
+    refused(l.execute_action(&L1Action::WindOut), STATE);
+    warp(1);
+    l.execute_action(&L1Action::WindOut).unwrap();
+    assert!(l.observe_vault().unwrap().frozen);
+    refused(l.deposit(1, &solana_key(&B), None), STATE);
+
+    refused(l.execute_action(&L1Action::ReclaimDeposit { index: 1, recipient: B }), STATE);
+    l.execute_action(&reclaim).unwrap();
+    assert!(l.balance(&[0xD0; 32]).unwrap() > 3_000_000, "with its record's rent");
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.reclaimed, s.pending_deposits.len()), (3_000_000, 0));
+    l.execute_action(&L1Action::ClaimExit { header: *h, exits: exits.to_vec(), index: 0 }).unwrap();
+    assert_eq!(l.balance(&exits[0].recipient).unwrap(), 1_000_000);
+
+    for (i, (k, home, lamports)) in [(A, [0xF1; 32], 18_999_000), (B, [0xF2; 32], 1_000)].into_iter().enumerate() {
+        // An account that is there takes less than an account's rent; a new one cannot.
+        l.give(&home);
+        let was = l.balance(&home).unwrap();
+        let run = l.record_onetime_escape_consent(40 + i as u64, &root_of(&k), &keys[i], home).unwrap();
+        let escape = |recipient| L1Action::EscapeAccount {
+            place: root_of(&k)[0] as u32,
+            recipient,
+            escape_data: last.escape(&root_of(&k), wind_out::ONE_TIME).unwrap(),
+            ed25519_consent: None,
+            onetime_consent_run: Some(run),
+        };
+        refused(l.execute_action(&escape([0x7E; 32])), DENIED);
+        l.execute_action(&escape(home)).unwrap();
+        assert_eq!(l.balance(&home).unwrap(), was + lamports);
+        refused(l.execute_action(&escape(home)), STATE);
+    }
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.vault_lamports, s.escaped), (s.rent_exempt_minimum, 19_000_000));
+}
+
+trait Give {
+    fn give(&self, to: &Address);
+}
+
+impl Give for InMemoryLiteSvmL1 {
+    fn give(&self, to: &Address) {
+        self.airdrop(to, 1_000_000).unwrap();
+    }
+}
+
+impl Give for SolanaRpcL1Client {
+    fn give(&self, to: &Address) {
+        self.airdrop_rpc(to, 1_000_000).unwrap();
+    }
+}
+
+/// L1 runs the batch's items, whatever the quorum signs, and then lets everybody out. Over HTTP.
+#[test]
+fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
+    let (n, ledger, keys) = step_net(|_| L1ExecutionKind::StepLedgerRun);
+    let local = n.open();
+    let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
+    let l = n.client(&server.url);
+    l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
+    let b = batch(&n.manifest, &ledger, &keys, &exits[0].recipient);
+    let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
+    let run = |h: &Header| L1Action::SettleLedgerRun {
+        header: *h,
+        cert: n.certify(h, &[0, 1, 2]),
+        as_operator: true,
+        opening: ledger.l1_opening(),
+        items: b.l1_items(RUN_PAIRS).unwrap(),
+    };
+    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2, 3]), true)), "InvalidInstructionData");
+    // All of them sign a state the batch does not leave. The run is closed again, so the good one can be made.
+    refused(l.execute_action(&run(&Header { post_state: [9; 50], ..h })), DENIED);
+    let units = l.execute_action(&run(&h)).unwrap();
+    println!("a batch of three actions run and settled: {units} units");
+    everybody_leaves(&n, &l, &|n| l.warp_slots_rpc(n).unwrap(), b.ledger(), &keys, &h, &exits);
+}
+
+/// L1 checks a proof of the batch under the key its vault names, and settles by it.
+#[test]
+fn a_vault_that_checks_proofs_settles_by_one() {
+    let artifacts = workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1").join(room_dir::<BinExt192>("small")).join("verifier.vops");
+    let programs = std::fs::read(&artifacts).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", artifacts.display()));
+    let counts = ROOMS[0].1.counts().unwrap();
+    let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
+    // The key names the vault, so the proof is made before there is one.
+    let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
+    let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), floors_enabled: false };
+    assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(sealed_key_digest(&vk_words))), floors_enabled: false };
+
+    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+    assert_eq!(room_name(room), ROOMS[0].0);
+
+    let l = n.open();
+    l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+    let h = next(&l, l.vault_address, after.commitment(), &exits);
+    let by_proof = |h: &Header, proof_words: &[u64]| L1Action::SettleTrustlessProof {
+        header: *h,
+        cert: n.certify(h, &[0, 1, 2]),
+        as_operator: true,
+        vk_words: vk_words.clone(),
+        proof_words: proof_words.to_vec(),
+        deposits: vec![(root_of(&A), 20_000_000)],
+        exits: vec![(root_of(&exits[0].recipient), 1_000_000)],
+    };
+    refused(l.execute_action(&by_proof(&Header { post_state: [9; 50], ..h }, &proof_words)), DENIED);
+    let mut bad = proof_words.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    refused(l.execute_action(&by_proof(&h, &bad)), "Custom(");
+    // A client that did not seal the key finds it sealed.
+    let payer = load_solana_keypair(n.keys.join("payer.key")).unwrap();
+    let operator = load_solana_keypair(n.keys.join("operator.key")).unwrap();
+    let l = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(payer)), Some(Arc::new(operator))).unwrap();
+    let units = l.execute_action(&by_proof(&h, &proof_words)).unwrap();
+    println!("a batch settled by its proof of {} bytes: {units} units", 8 * proof_words.len());
+    assert_eq!(l.observe_vault().unwrap().state, after.commitment());
+    everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
+}

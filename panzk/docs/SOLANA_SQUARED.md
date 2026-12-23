@@ -4,9 +4,8 @@ SolanaSquared is a ledger of Solana accounts and of accounts that belong to a ve
 An instance can be an account of another instance. The engine is `panzk_zkvm::solana_squared`, the L1 vault is an
 instruction family of `solana-squared-sbf`, and what the two agree on is `dsig_solana_wire::bridge_vault`.
 
-`solana_squared` runs all of it on one machine, with the L1 program in LiteSVM. **There is no network node in this
-repository**: no RPC, no mempool, no transport between operator, committee and watchtowers. The program plays every role in
-one process, with fixed keys.
+`solana_squared` runs all of it in one process, with fixed keys and the L1 program in LiteSVM: a demonstration. The network is
+`panzk/crates/solana-squared-node`, where each role is a process with its own key and log (section 6).
 
 ## 1. Build and run
 
@@ -169,7 +168,74 @@ lease has lapsed. No node makes this exit yet, and the fees the kernel collects 
 L1's own check of claims, a treasury's among them, spans, and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`, `ssq34-*`), not by
 this program.
 
-## 6. Lean and Rust
+## 6. The network
+
+`panzk/crates/solana-squared-node` has two programs: `solana-squared`, which makes a network's keys and runs its processes, and
+`solana-squared-node`, which is one node.
+
+```sh
+cargo build --release -p solana-squared-node
+# L1 in LiteSVM, four members, a sequencer, two provers, a watchtower and a light client: ten processes.
+target/release/solana-squared localnet up --dir /tmp/ssq --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+target/release/solana-squared localnet status --dir /tmp/ssq
+target/release/solana-squared localnet down --dir /tmp/ssq
+```
+
+| Role (`--role`) | Holds | Does |
+|---|---|---|
+| `sequencer` | The operator's key, and the faucet's | Takes actions, proposes each batch to the committee, promises its header, hands out proving jobs, publishes and settles |
+| `committee` | One member's Ed25519 key and the seed of its votes and ticket keys | Votes twice on a batch, releases the keys of its tickets, makes the header again from what was locked, checks the proofs, signs; serves the published data |
+| `prover` | A key that pays for L1 transactions | Asks the sequencer for a batch and proves it. When the operator's lease is over, settles what the committee certified |
+| `watchtower` | The same, for the finder | Compares promises; sends `SLASH_EQUIVOCATION`, `SLASH_LEASE`, `WIND_OUT` |
+| `light-client` | Nothing | Follows certified headers and answers wallets |
+
+**A batch.** The committee locks it by two votes of a quorum before anybody can read its sealed orders. The lock opens them. The batch is then a
+function of what was locked, so its header is known before its proof is, and a member signs no other: an operator that leaves out an order,
+moves one or adds one gets no certificate.
+
+**The log** (`wal.rs`). What a node promises, votes, releases or signs is in a log on its disk, with `fsync`, before it is sent. A node that is
+killed starts again from it and answers as it did. A record that was half written when the power went is cut off.
+
+**L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
+the same calls and one more that moves its clock. `--execution` says what the vault asks of a batch: `committee-fast-path` or `step-ledger-run`,
+the two kinds of section 5.
+
+**Between nodes** (`net.rs`). A message is a `POST /peer`, and what the receiver has to say to it at once comes back in the answer. So a prover
+needs no address: it asks for work. `auth_token` in a node's configuration, one for the whole network, keeps others from that endpoint;
+`keygen` sets none. It is sent as it is: between machines, put the nodes on a private network or behind TLS. Votes, headers, releases and promises carry
+their own signatures and do not rest on it.
+
+**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
+Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
+
+| Request | Answer |
+|---|---|
+| `GET /network`, `GET /state` | What a wallet pins; the shielded account, the pool, and the last header with its certificate and a sample |
+| `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified |
+| `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
+| `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
+| `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out |
+| `POST /light/routed-nullifier` | That a nullifier was not spent, by openings against the closed epochs' roots |
+| `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
+| `GET /ws` | Promises, locks, certificates and settlements as they happen |
+
+**On several machines**, `solana-squared keygen` writes the keys and a `cluster.toml`. Fill in its hosts, and
+`solana-squared deploy-systemd` writes a systemd user unit for each node and a script that rolls them out over ssh, one at a time. Each
+host gets its own nodes' keys and no others. There is no container and no orchestrator.
+
+**What is tested.**
+
+| Test | What it runs |
+|---|---|
+| `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
+| `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent |
+
+**What it does not do.** One sequencer has the seat, and the network does not choose another: when it is gone, provers settle what was certified and
+nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run
+or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
+of a public pool and of shielded notes have no holder it knows. So `keygen` gives a vault that can be wound out neither.
+
+## 7. Lean and Rust
 
 | Theorem | Says | Rust |
 |---|---|---|

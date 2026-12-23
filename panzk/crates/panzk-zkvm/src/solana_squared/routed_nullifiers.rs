@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use dsig_field::keccak::{cmp_digest50, turboshake256};
 use dsig_sheetpan::sorted_gap_nft::{
-    BatchInsertWitness, Digest50, GapLeaf, SortedGapTree, merkle_root_from_path,
+    BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapRun, SlotUpdateWitness, SortedGapTree, merkle_root_from_path,
 };
 
 use super::tree::{Trie, value_hash};
@@ -567,6 +567,176 @@ impl RoutedArchive {
     }
 }
 
+// --- Bytes ---
+
+/// The most levels, siblings, openings or values of one kind that bytes from a peer may name.
+const MOST_LEVELS: u32 = 32;
+const MOST_PATH: usize = 63;
+const MOST_ITEMS: usize = 1 << 16;
+
+fn put_list<T>(out: &mut Vec<u8>, l: &[T], mut one: impl FnMut(&mut Vec<u8>, &T)) {
+    out.extend((l.len() as u32).to_le_bytes());
+    l.iter().for_each(|x| one(out, x));
+}
+
+fn put_digests(out: &mut Vec<u8>, l: &[Digest50]) {
+    put_list(out, l, |out, d| out.extend(d));
+}
+
+fn put_leaf(out: &mut Vec<u8>, l: &GapLeaf) {
+    out.extend(l.lo);
+    out.extend(l.hi);
+}
+
+struct Bytes<'a>(&'a [u8]);
+
+impl Bytes<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (a, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*a)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take().map(u64::from_le_bytes)
+    }
+
+    /// Items of at least one byte each, at most `most`: a count is believed only as far as there are bytes for it.
+    fn list<T>(&mut self, most: usize, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.u32()? as usize;
+        if n > most || n > self.0.len() {
+            return None;
+        }
+        (0..n).map(|_| one(self)).collect()
+    }
+
+    fn digests(&mut self, most: usize) -> Option<Vec<Digest50>> {
+        self.list(most, |b| b.take())
+    }
+
+    fn leaf(&mut self) -> Option<GapLeaf> {
+        Some(GapLeaf { lo: self.take()?, hi: self.take()? })
+    }
+
+    fn insert(&mut self) -> Option<BatchInsertWitness> {
+        let statement = BatchInsertStatement {
+            depth: self.u32()? as usize,
+            pre_state_digest: self.take()?,
+            post_state_digest: self.take()?,
+            nullifiers: self.digests(MOST_ITEMS)?,
+        };
+        Some(BatchInsertWitness {
+            statement,
+            pre_root: self.take()?,
+            post_root: self.take()?,
+            pre_next_free_idx: self.u64()?,
+            post_next_free_idx: self.u64()?,
+            runs: self.list(MOST_ITEMS, |b| Some(GapRun { slot: b.u64()?, pre_leaf: b.leaf()?, nullifiers: b.digests(MOST_ITEMS)? }))?,
+            updates: self.list(MOST_ITEMS, |b| {
+                Some(SlotUpdateWitness {
+                    idx: b.u64()?,
+                    old_leaf: b.leaf()?,
+                    new_leaf: b.leaf()?,
+                    siblings: b.digests(MOST_PATH)?,
+                    old_root: b.take()?,
+                    new_root: b.take()?,
+                })
+            })?,
+        })
+    }
+}
+
+/// A spend and its insertions, as an operator sends them to whoever checks the leg.
+pub fn spend_to_bytes(tx: &SpendTx, inserts: &[BatchInsertWitness]) -> Vec<u8> {
+    let mut out = tx.nk.to_vec();
+    out.extend(tx.born.to_le_bytes());
+    out.extend(tx.horizon.to_le_bytes());
+    put_list(&mut out, &tx.openings, |out, o| {
+        out.extend(o.idx.to_le_bytes());
+        put_leaf(out, &o.leaf);
+        put_digests(out, &o.siblings);
+    });
+    put_digests(&mut out, &tx.roots);
+    put_list(&mut out, inserts, |out, w| {
+        out.extend((w.statement.depth as u32).to_le_bytes());
+        out.extend(w.statement.pre_state_digest);
+        out.extend(w.statement.post_state_digest);
+        put_digests(out, &w.statement.nullifiers);
+        out.extend(w.pre_root);
+        out.extend(w.post_root);
+        out.extend(w.pre_next_free_idx.to_le_bytes());
+        out.extend(w.post_next_free_idx.to_le_bytes());
+        put_list(out, &w.runs, |out, r| {
+            out.extend(r.slot.to_le_bytes());
+            put_leaf(out, &r.pre_leaf);
+            put_digests(out, &r.nullifiers);
+        });
+        put_list(out, &w.updates, |out, u| {
+            out.extend(u.idx.to_le_bytes());
+            put_leaf(out, &u.old_leaf);
+            put_leaf(out, &u.new_leaf);
+            put_digests(out, &u.siblings);
+            out.extend(u.old_root);
+            out.extend(u.new_root);
+        });
+    });
+    out
+}
+
+/// Read [`spend_to_bytes`]. Nothing is checked but the form.
+pub fn spend_from_bytes(b: &[u8]) -> Option<(SpendTx, Vec<BatchInsertWitness>)> {
+    let mut b = Bytes(b);
+    let tx = SpendTx {
+        nk: b.take()?,
+        born: b.u64()?,
+        horizon: b.u64()?,
+        openings: b.list(MOST_ITEMS, |b| Some(Opening { idx: b.u64()?, leaf: b.leaf()?, siblings: b.digests(MOST_PATH)? }))?,
+        roots: b.digests(MOST_ITEMS)?,
+    };
+    let inserts = b.list(MOST_LEVELS as usize + 1, Bytes::insert)?;
+    b.0.is_empty().then_some((tx, inserts))
+}
+
+impl RoutedVerifier {
+    /// The state, or the part of it that [`Self::prune`] left.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.params.levels.to_le_bytes().to_vec();
+        out.extend((self.params.depth as u32).to_le_bytes());
+        out.extend(self.start.to_le_bytes());
+        out.extend(self.cur.to_le_bytes());
+        put_digests(&mut out, &self.prev);
+        put_digests(&mut out, &self.current);
+        put_list(&mut out, &self.open, |out, o| {
+            out.extend(o.run.to_le_bytes());
+            out.extend(o.root);
+            out.extend(o.next.to_le_bytes());
+        });
+        out.extend(self.closed.to_bytes());
+        out
+    }
+
+    /// Read [`Self::to_bytes`]. That it is the state of a history is for [`Self::commitment`] to show.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut b = Bytes(b);
+        let params = RoutedParams { levels: b.u32()?, depth: b.u32()? as usize };
+        let (start, cur) = (b.u64()?, b.u64()?);
+        if params.levels > MOST_LEVELS || params.depth >= MOST_PATH || start > cur {
+            return None;
+        }
+        let (prev, current) = (b.digests(MOST_ITEMS)?, b.digests(MOST_ITEMS)?);
+        let open = b.list(MOST_LEVELS as usize + 1, |b| Some(OpenRun { run: b.u64()?, root: b.take()?, next: b.u64()? }))?;
+        if open.len() != params.levels as usize + 1 {
+            return None;
+        }
+        let genesis_root = SortedGapTree::new(params.depth).ok()?.root();
+        Some(Self { params, start, cur, prev, current, open, closed: Trie::from_bytes(b.0)?, genesis_root })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,10 +929,20 @@ mod tests {
         let tx = lg.a.spend(&nk(100), 0, 23).unwrap();
         let mut blocks = cover(4, 0, 23);
         blocks.extend(closing(4, 23, 24));
-        let mut part = lg.v.prune(&blocks);
+        let part = lg.v.prune(&blocks);
         assert_eq!(part.commitment(), lg.v.commitment());
         part.accept(&tx).unwrap();
         let ws = lg.a.insert(&tx).unwrap();
+        // The part, the spend and its insertions as they come over a wire: the checks below are of what was read.
+        let sent = (part.to_bytes(), spend_to_bytes(&tx, &ws));
+        assert!((0..sent.0.len()).step_by(97).all(|n| RoutedVerifier::from_bytes(&sent.0[..n]).is_none()));
+        assert!((0..sent.1.len()).step_by(997).all(|n| spend_from_bytes(&sent.1[..n]).is_none()));
+        assert!(spend_from_bytes(&[&sent.1[..], &[0]].concat()).is_none());
+        let mut part = RoutedVerifier::from_bytes(&sent.0).unwrap();
+        assert_eq!(part.commitment(), lg.v.commitment());
+        let (tx, read) = spend_from_bytes(&sent.1).unwrap();
+        assert_eq!(read, ws);
+        part.accept(&tx).unwrap();
         part.commit(&tx, &ws).unwrap();
         lg.v.commit(&tx, &ws).unwrap();
         part.end_epoch().unwrap();

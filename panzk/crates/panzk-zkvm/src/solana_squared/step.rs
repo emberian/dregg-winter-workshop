@@ -390,6 +390,78 @@ impl Ledger {
     pub fn commitment(&self) -> Digest {
         wide(&self.root())
     }
+
+    /// Deterministic binary snapshot of the full step [`Ledger`], verified against [`Self::root`] on decode.
+    pub fn to_snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"SSQLED01");
+        let put_root = |out: &mut Vec<u8>, r: &Root| out.extend(r.iter().flat_map(|w| w.to_le_bytes()));
+        put_root(&mut out, &self.root());
+        for v in [self.vault, self.fees, self.inbox, self.slot, self.bond_pool] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend((self.accounts.len() as u32).to_le_bytes());
+        for (k, a) in &self.accounts {
+            put_root(&mut out, k);
+            let ab = a.to_bytes();
+            out.extend((ab.len() as u32).to_le_bytes());
+            out.extend(ab);
+        }
+        for tree in [&self.done, &self.registry] {
+            let mut leaves: Vec<(u64, Root)> =
+                tree.nodes.iter().filter_map(|(&(lvl, idx), &val)| (lvl == 0 && val != ZERO).then_some((idx, val))).collect();
+            leaves.sort_by_key(|e| e.0);
+            out.extend((leaves.len() as u32).to_le_bytes());
+            for (idx, val) in leaves {
+                out.extend(idx.to_le_bytes());
+                put_root(&mut out, &val);
+            }
+        }
+        out
+    }
+
+    /// Restore a step [`Ledger`] from [`Self::to_snapshot_bytes`], checking the reconstructed root matches.
+    pub fn from_snapshot_bytes(mut b: &[u8]) -> Option<Self> {
+        b = b.strip_prefix(b"SSQLED01")?;
+        fn take_u32(b: &mut &[u8]) -> Option<u32> {
+            let (c, rest) = b.split_first_chunk::<4>()?;
+            *b = rest;
+            Some(u32::from_le_bytes(*c))
+        }
+        fn take_u64(b: &mut &[u8]) -> Option<u64> {
+            let (c, rest) = b.split_first_chunk::<8>()?;
+            *b = rest;
+            Some(u64::from_le_bytes(*c))
+        }
+        fn take_root(b: &mut &[u8]) -> Option<Root> {
+            Some([take_u64(b)?, take_u64(b)?, take_u64(b)?, take_u64(b)?])
+        }
+        let expected_root = take_root(&mut b)?;
+        let (vault, fees, inbox, slot, bond_pool) =
+            (take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?);
+        let mut l = Ledger { vault, fees, inbox, slot, bond_pool, ..Ledger::default() };
+        let n_acc = take_u32(&mut b)? as usize;
+        for _ in 0..n_acc {
+            let k = take_root(&mut b)?;
+            let alen = take_u32(&mut b)? as usize;
+            let (mut ab, rest) = b.split_at_checked(alen)?;
+            b = rest;
+            let acc = Account::read(&mut ab)?;
+            if !ab.is_empty() {
+                return None;
+            }
+            l.put(k, acc).ok()?;
+        }
+        for tree in [&mut l.done, &mut l.registry] {
+            let n_leaves = take_u32(&mut b)? as usize;
+            for _ in 0..n_leaves {
+                let idx = take_u64(&mut b)?;
+                let val = take_root(&mut b)?;
+                tree.put(idx, val);
+            }
+        }
+        (b.is_empty() && l.root() == expected_root).then_some(l)
+    }
 }
 
 /// An empty account of the verifier key `vk`.
@@ -841,6 +913,151 @@ impl Batch {
         debug_assert_eq!(b.statement(&self.inst, &self.pre, &self.deposits, &self.exits).as_ref(), Some(s));
         Ok((b, self.ledger))
     }
+
+    /// Extract a self-contained [`ProvingTape`] for dispatching this batch (or concatenating a multi-batch span)
+    /// to a remote prover worker without shipping the full [`Ledger`].
+    pub fn proving_tape(&self) -> ProvingTape {
+        ProvingTape {
+            inst: self.inst,
+            pre: self.pre,
+            post: self.ledger.root(),
+            tape: self.tape.clone(),
+            far: self.far.clone(),
+            refs: self.refs.clone(),
+            claims: self.claims.clone(),
+            deposits: self.deposits.clone(),
+            exits: self.exits.clone(),
+            acts: self.acts,
+        }
+    }
+}
+
+/// Self-contained proving payload for one step batch or a concatenated span of consecutive batches,
+/// suitable for dispatching over the network to stateless horizontal prover workers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvingTape {
+    pub inst: Root,
+    pub pre: Root,
+    pub post: Root,
+    pub tape: Vec<u64>,
+    pub far: Vec<Root>,
+    pub refs: Vec<usize>,
+    pub claims: Vec<Claim>,
+    pub deposits: Vec<(Root, u64)>,
+    pub exits: Vec<(Root, u64)>,
+    pub acts: u64,
+}
+
+impl ProvingTape {
+    /// Words of a tape before its first item: the header's cells.
+    const HEADER: usize = 20;
+
+    /// Concatenate `next` onto this tape as one consecutive span run (`SolanaSquaredBook/BatchSpan`).
+    pub fn push(&mut self, next: ProvingTape) -> Result<(), StepError> {
+        if next.inst != self.inst {
+            return Err(StepError::Shape("a batch of another instance"));
+        }
+        if next.pre != self.post {
+            return Err(StepError::Shape("a batch that does not begin where the last one ends"));
+        }
+        if self.exits.len() + next.exits.len() > dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
+        if next.tape.len() < Self::HEADER {
+            return Err(StepError::Shape("a tape shorter than the header"));
+        }
+        let (cells, digests) = (self.tape.len(), self.far.len() as u64);
+        self.tape.extend(&next.tape[Self::HEADER..]);
+        for i in next.refs {
+            if i < Self::HEADER || i - Self::HEADER + cells >= self.tape.len() {
+                return Err(StepError::Shape("a far pointer outside the tape"));
+            }
+            let idx = i - Self::HEADER + cells;
+            self.tape[idx] += digests;
+            self.refs.push(idx);
+        }
+        self.far.extend(next.far);
+        self.claims.extend(next.claims);
+        self.deposits.extend(next.deposits);
+        self.exits.extend(next.exits);
+        self.acts += next.acts;
+        self.post = next.post;
+        Ok(())
+    }
+
+    /// The run's arena words.
+    pub fn arena(&self) -> Vec<u64> {
+        let mut a = self.tape.clone();
+        a.extend([3, 0, 0, 0]);
+        let base = a.len() as u64 / 2;
+        for &i in &self.refs {
+            a[i] = base + 2 * a[i];
+        }
+        a.extend(self.far.as_flattened());
+        a
+    }
+
+    /// The published ZODA data bytes ([`Batch::published`]).
+    pub fn published(&self) -> Vec<u8> {
+        self.arena().iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Execute `solanaSquaredStepBook` on this tape and check its post-root matches `self.post`.
+    pub fn run(&self) -> Result<SemExecution, StepError> {
+        if self.refs.iter().any(|&i| i >= self.tape.len()) {
+            return Err(StepError::Shape("a far pointer outside the tape"));
+        }
+        let exec = step_book().execute_with_args(0, 0, 0, &self.inst, FUEL, self.pre, self.arena())?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(StepError::Refused);
+        }
+        if exec.statement.settled_root != self.post {
+            return Err(StepError::Shape("a ledger that is not the one the program leaves"));
+        }
+        Ok(exec)
+    }
+
+    /// Generate the hiding off-chain [`BatchZk`] proof for committee verification.
+    pub fn prove_offchain(&self, profile: BinZkProfile, entropy: [u8; 32]) -> Result<BatchZk, StepError> {
+        let exec = self.run()?;
+        let s = &exec.statement;
+        let proof = step_book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
+        Ok(BatchZk { post: s.settled_root, acts: self.acts, claims: self.claims.clone(), ret0: s.ret0, fuel_out: s.fuel_out, proof })
+    }
+
+    /// Generate the transparent L1 [`l1::L1Proof`] in `room` over challenge field `E` (e.g. `BinExt192` or `BinExt`).
+    pub fn prove_l1_in<E: crate::sem_vm::SemField>(
+        &self,
+        opening: l1::Opening1,
+        room: &crate::sem_vm::SemTileCounts,
+        entropy: [u8; 32],
+    ) -> Result<l1::L1Proof<E>, StepError> {
+        if self.exits.len() > dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
+        Ok(l1::L1Proof::of(step_book(), self.run()?, opening, room, entropy)?)
+    }
+}
+
+/// Permissionlessly prove a locked batch directly from its ZODA-published DA bytes (`published`) when an
+/// operator's L1 lease lapses (`FractalSolanaSquared.lease_lapse_opens_proving`).
+pub fn prove_published_da_l1_in<E: crate::sem_vm::SemField>(
+    inst: &Root,
+    pre: &Root,
+    published: &[u8],
+    opening: l1::Opening1,
+    room: &crate::sem_vm::SemTileCounts,
+    entropy: [u8; 32],
+) -> Result<l1::L1Proof<E>, StepError> {
+    if published.len() % 8 != 0 {
+        return Err(StepError::Shape("published data is not 64-bit words"));
+    }
+    let words: Vec<u64> = published.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
+    let exec = step_book().execute_with_args(0, 0, 0, inst, FUEL, *pre, words)?;
+    if exec.statement.outcome != SemOutcome::Ok {
+        return Err(StepError::Refused);
+    }
+    Ok(l1::L1Proof::of(step_book(), exec, opening, room, entropy)?)
 }
 
 /// Lean `inBlocks` and `outBlocks`, chained.
