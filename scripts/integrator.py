@@ -849,11 +849,15 @@ def record(g, res, commit, batch, exesha, seq):
 
 
 def batch_loop():
-    last = None
+    last, start = None, time.time()
     while True:
         try:
             head = fetch()
             e = S["emitted"]
+            if not e and time.time() - start < ARTIFACT_WAIT_S and not (LOOP / "pin").exists():
+                doing("batch", "waiting for the first artifacts")
+                time.sleep(15)
+                continue
             reqs = list((LOOP / "requests").glob("*.json"))
             pick = head
             if e and e["commit"] != head:
