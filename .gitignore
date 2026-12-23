@@ -559,7 +559,7 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_3.in
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_run_3.wprg
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_run.roots
-/dreggference/crates/dreggference-sdk/artifacts/oblivious_name_v1.slbc
+/dreggference/crates/oblivious-naming/artifacts/oblivious_name_v1.slbc
 /dreggference/crates/dreggference-moe-verify/artifacts/private_4_32_32.slbc
 /dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc
 /dreggference/evm/artifacts/kats/zku1_roundchain.json

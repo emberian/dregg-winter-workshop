@@ -58,6 +58,7 @@ fn resolve_names(keys: [&PublicKey; 3]) -> Vec<ResolvedNameRecord> {
             owner_cap_commit: principal_pin(*key),
             lease_era: 100,
             record_seq: 0,
+            solana2: None,
         };
         let NamingScopeMode::ScopedSecret { secret_salt, label } = mode(i) else { unreachable!() };
         dir.register_scoped_secret(&secret_salt, &label, wallet.owner_root, &record, [0x90 + i as u8; 32]).unwrap();

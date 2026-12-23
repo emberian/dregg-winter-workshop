@@ -1188,16 +1188,16 @@ impl TensorFault {
 
 /// Seed source of the key of one `(call, K-block, plaintext prime)`. `OsEntropy` stays `OsEntropy`: every draw
 /// is fresh, and the key counts its samples in a durable [`crate::xof::RowLedger`]. A benchmark source stays
-/// a benchmark source, re-keyed into `slot` so that calls, blocks and primes do not share `(s, a, e)`.
+/// a benchmark source, and drawn bytes stay drawn bytes, re-keyed into `slot` so that calls, blocks and primes do not share `(s, a, e)`.
 fn lora_block_seeds<'a>(seeds: &SeedSource<'_>, slot: &'a mut Digest, call: u64, kb: usize, t_plain: u64) -> SeedSource<'a> {
     match seeds {
         SeedSource::OsEntropy => SeedSource::OsEntropy,
-        SeedSource::FixedForBenchmark(_) => {
+        SeedSource::FixedForBenchmark(_) | SeedSource::Drawn(_) => {
             let mut h = Ts::new(ds::SEED);
             h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
             *slot = h.digest();
             let base: &'a Digest = slot;
-            SeedSource::FixedForBenchmark(base)
+            if matches!(seeds, SeedSource::Drawn(_)) { SeedSource::Drawn(base) } else { SeedSource::FixedForBenchmark(base) }
         }
     }
 }

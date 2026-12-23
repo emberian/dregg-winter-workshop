@@ -7,6 +7,8 @@
 //! ([`scan_slash`]), and chunked on-chain `Ed448` operator identity / fraud slashing
 //! ([`ed448_slash`]).
 
+pub use oblivious_naming;
+
 pub mod bond_dispute;
 pub mod calltree_delivery;
 pub mod capability_directory;
@@ -15,7 +17,6 @@ pub mod delegated_watch;
 pub mod dreggfi_router;
 pub mod fiat_escrow;
 pub mod ed448_slash;
-pub mod oblivious_naming;
 pub mod operator_endpoint;
 pub mod named_recipient;
 pub mod pay_channel;

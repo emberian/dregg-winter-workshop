@@ -8854,6 +8854,28 @@ impl BsgsSubringSession {
         Ok(out)
     }
 
+    /// Decrypt a reply that no sketch has checked, for a caller who has the layer from the worker itself and
+    /// authenticates the plaintext afterwards (a row that carries its Merkle opening).
+    ///
+    /// A worker who learns that a reply of its own making did not check has learned something of `v`. So the caller
+    /// goes on after a failure exactly as after a success, and makes no further query with this session.
+    pub fn decrypt_unchecked_slice(
+        &self,
+        pending: BsgsSubringPending,
+        lp: &BsgsSubringLayerParams,
+        resp: &BsgsSubringResponse,
+        mask: &BsgsPublicMask,
+    ) -> Result<Vec<i64>, StreamReject> {
+        lp.check_ranges().map_err(|_| StreamReject::Shape)?;
+        epoch_client::check_mask(lp, mask)?;
+        self.check_reply_shape(&pending, lp, resp)?;
+        let mut out = vec![0; resp.b_star.len()];
+        self.phase_products(mask, |ob, phase| {
+            epoch_client::round_block(lp, resp, ob, phase, &mut out);
+        });
+        Ok(out)
+    }
+
     fn check_reply_shape(
         &self,
         pending: &BsgsSubringPending,

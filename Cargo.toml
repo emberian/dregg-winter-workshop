@@ -59,6 +59,7 @@ members = [
     "dreggference/crates/dreggference-qwen-verify",
     "dreggference/crates/dreggference-moe-verify",
     "dreggference/crates/dreggference-sdk",
+    "dreggference/crates/oblivious-naming",
     "dreggference/crates/dreggference-node",
     "dreggference/crates/dreggference-sync-bls",
 
@@ -179,6 +180,7 @@ dreggference-wire = { path = "dreggference/crates/dreggference-wire", default-fe
 dreggference-moe-verify = { path = "dreggference/crates/dreggference-moe-verify" }
 dreggference-qwen-verify = { path = "dreggference/crates/dreggference-qwen-verify" }
 dreggference-sdk = { path = "dreggference/crates/dreggference-sdk" }
+oblivious-naming = { path = "dreggference/crates/oblivious-naming" }
 dreggference-node = { path = "dreggference/crates/dreggference-node" }
 
 dragons-breath-core = { path = "dragons-breath/crates/dragons-breath-core", default-features = false }

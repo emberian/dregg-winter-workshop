@@ -46,7 +46,7 @@ mesh-market	panzk-zkvm	lib	-	pool5_joinsplit_poi::tests::association_batch_prove
 mesh-market	dreggference-wire	lib	-	pool5_association init_rejects_zero_or_equal_vk_digests pool5_state_load_enforces_vk_distinctness_invariant market_pool_init_requires_five_keys_and_explicit_tier	light	-	-
 mesh-market	dreggference-node	lib	-	pool5_events	light	-	-
 mesh-market	dreggference-wire	lib	-	pool5_memo	light	-	-
-naming	dreggference-sdk	lib	-	oblivious_naming::tests::principals oblivious_naming::tests::naming_scoped_reader_sidecar_authentication oblivious_naming::tests::four_pki_modes_and_unified_address_resolver	light	-	-
+naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_name_is_looked_up_over_bytes_alone tests::one_step_zero_reveal mail::tests persistence::tests	light	-	--nocapture
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
 naming	dreggference-sdk	test:named_invoice	-	signed_delivery_is_bound_to_contact_lease_and_chain missing_or_stale_directory signed_eth_order signed_invoice_survives_alias_replacement	light	-	-

@@ -100,6 +100,7 @@ impl<R: Copy> Directory<R> {
             owner_cap_commit: issuer,
             lease_era: binding.lease_era,
             record_seq: binding.record_seq,
+            solana2: None,
         };
         dir.register_scoped_secret(&salt, label, receiver.owner_root, &record, [64; 32])
             .unwrap();

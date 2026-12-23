@@ -119,6 +119,7 @@ fn address_watch_ticket<
         owner_cap_commit: [63; 32],
         lease_era: 100,
         record_seq: 0,
+        solana2: None,
     };
     dir.register_scoped_secret(&salt, label, registry_owner(55), &record, [64; 32])
         .unwrap();

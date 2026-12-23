@@ -63,6 +63,9 @@ impl BatchCounter {
 pub enum SeedSource<'a> {
     OsEntropy,
     FixedForBenchmark(&'a [u8]),
+    /// 32 bytes the caller has just drawn from its platform's CSPRNG, where this crate has no way to one (a browser's
+    /// WebAssembly). Each `draw` derives from them by its label, so they are good for one key object and are not kept.
+    Drawn(&'a [u8; 32]),
 }
 
 pub use hfhss_benches::row_ledger::RowLedger;
@@ -87,6 +90,11 @@ impl SeedSource<'_> {
             SeedSource::FixedForBenchmark(base) => {
                 let mut h = Ts::new(ds::SEED);
                 h.absorb_u64(base.len() as u64).absorb(base).absorb(label);
+                h.digest()
+            }
+            SeedSource::Drawn(seed) => {
+                let mut h = Ts::new(ds::SEED);
+                h.absorb(b"dark-pouw/drawn-entropy/v1").absorb(*seed).absorb(label);
                 h.digest()
             }
         }

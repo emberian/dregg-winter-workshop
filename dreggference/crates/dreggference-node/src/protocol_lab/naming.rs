@@ -184,6 +184,7 @@ impl NamingLab {
             owner_cap_commit: self.guardian_root,
             lease_era: self.dir.epoch(),
             record_seq: 0,
+            solana2: None,
         }
     }
 

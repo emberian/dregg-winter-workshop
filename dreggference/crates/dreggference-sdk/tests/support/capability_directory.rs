@@ -149,6 +149,7 @@ impl Fixture {
                 owner_cap_commit: principal_pin(&solver_keys[i]),
                 lease_era: 100,
                 record_seq: 0,
+                solana2: None,
             };
             let name = mode(i);
             let NamingScopeMode::ScopedSecret { secret_salt, label } = &name else {

@@ -20,10 +20,10 @@ An agent with access to [Cipherclerk](../../dreggference/web/API.md) can call `r
 
 ## Resolving pinned names from the SDK
 
-[Chapter 9](../manual/ch09-naming-and-pq-authmesh.typ#L25) describes four delivery regimes. The [SDK resolver](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L3927) already combines three. The SDK and the new watcher integration exercise it. The browser send form still uses a wallet descriptor directly. The role envelope is a separate choice.
+[Chapter 9](../manual/ch09-naming-and-pq-authmesh.typ#L25) describes four delivery regimes. The [SDK resolver](../../dreggference/crates/oblivious-naming/src/lib.rs) already combines three. The SDK and the new watcher integration exercise it. The browser send form still uses a wallet descriptor directly. The role envelope is a separate choice.
 
-* Choose a [name scope](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L1645) independently of the delivery method. A scoped secret uses a private salt. Publicly guessable handles remain guessable even when their syntax was proved privately.
-* A verified hit checks local [petname pins and sequence](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L3764) before sealing a direct envelope. Persist that book across wallet restarts. Require explicit confirmation for an owner change.
+* Choose a [name scope](../../dreggference/crates/oblivious-naming/src/lib.rs) independently of the delivery method. A scoped secret uses a private salt. Publicly guessable handles remain guessable even when their syntax was proved privately.
+* A verified hit checks local [petname pins and sequence](../../dreggference/crates/oblivious-naming/src/lib.rs) before sealing a direct envelope. Persist that book across wallet restarts. Require explicit confirmation for an owner change.
 * A verified gap for an eligible web domain can select a committee slot assigned to its DNS-origin gate. A failed lookup or timeout supplies no such proof.
 * With an explicit offline context the resolver can build a DRGBLE1 escrow for a note key. Track who retains the ciphertext, receipt and directory state needed for that path.
 
@@ -60,7 +60,7 @@ DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- everyday
 
 The [strict recipient API](../../dreggference/crates/dreggference-sdk/src/named_recipient.rs) returns a checked wallet descriptor for an existing local contact. Supply the exact local name, verified directory scope, pinned discovery key ID, guardian root and trusted era. It refuses a missing record, an expired lease and an unconfirmed change of owner. The issuer must authenticate the directory snapshot separately. A successful lookup advances the contact's minimum record sequence and epoch.
 
-Use [PetnameBook::snapshot](../../dreggference/crates/dreggference-sdk/src/oblivious_naming/persistence.rs) to serialize the book privately. Persist the new bytes before advancing their independently protected digest. Restoring both bytes and digest from the same stale backup cannot establish freshness. The snapshot does not include separate delivery-key pins. Retain those with the wallet's trusted configuration.
+Use [PetnameBook::snapshot](../../dreggference/crates/oblivious-naming/src/persistence.rs) to serialize the book privately. Persist the new bytes before advancing their independently protected digest. Restoring both bytes and digest from the same stale backup cannot establish freshness. The snapshot does not include separate delivery-key pins. Retain those with the wallet's trusted configuration.
 
 The [joined test](../../dreggference/crates/dreggference-sdk/tests/market_delivery.rs) registers a scoped secret name and uses Everyday80 EpochPIR. After an owner mismatch, explicit confirmation of the replacement allows a fresh lookup. The updated book survives serialization. The previous custodian cannot open the new ticket. The replacement retrieves the watch over loopback, checks the separately retained digest and observes three earned ticks. The controller accepts a matching authenticated recommendation once.
 
@@ -76,7 +76,7 @@ Sixteen additional checks passed from existing compiled test executables in this
 
 | Crate and test filter | Passed |
 | --- | ---: |
-| dreggference-sdk · [oblivious_naming::tests](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L4133) | 6 |
+| oblivious-naming · [tests](../../dreggference/crates/oblivious-naming/src/lib.rs) | 6 |
 | panzk-zkvm · [bushel_cap_fold::tests](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs#L373) | 4 |
 | panzk-zkvm · [third-party caveat](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L7675) and [target-bound discharge](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L7986) | 2 |
 | panzk-passkey · [role KEM](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L3195) and the one-time seat key tree | 2 |

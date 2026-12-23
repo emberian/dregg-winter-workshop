@@ -94,7 +94,7 @@ dsig/structured-kernels	lean	dsig-v2/lean	structured-emit	@OUT@/dsig-v2/crates/d
 dsig/clear-infer	lean	dsig-v2/lean	infer-emit	@OUT@/dsig-v2	dsig-v2/crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor	8	-
 # dsig/kernel-pins is not a job: its producer (DSIGC_BIN=dsig-v2/lean/.lake/build/bin/dsigc cargo run -p dsig-catena --example pin_kernels) links dsig-hypergraph, which include_bytes! the file it writes, so a checkout without the file cannot build it; the file stays tracked.
 dregg/weth9	lean	dreggference/lean	emit-evm-weth9	@SRC@/dreggference/fixtures/evm/weth9-transfer-anvil.json @OUT@/dreggference/crates/dreggference-sdk/artifacts/evm	dreggference/crates/dreggference-sdk/artifacts/evm/	4	-
-dregg/oblivious-name	lean	dreggference/lean	emit-oblivious-name	@OUT@/dreggference/crates/dreggference-sdk/artifacts/oblivious_name_v1.slbc	dreggference/crates/dreggference-sdk/artifacts/oblivious_name_v1.slbc	1	-
+dregg/oblivious-name	lean	dreggference/lean	emit-oblivious-name	@OUT@/dreggference/crates/oblivious-naming/artifacts/oblivious_name_v1.slbc	dreggference/crates/oblivious-naming/artifacts/oblivious_name_v1.slbc	1	-
 dregg/moe-private	lean	dreggference/lean	emit-moe-private	4 32 32 @OUT@/dreggference/crates/dreggference-moe-verify/artifacts/private_4_32_32.slbc	dreggference/crates/dreggference-moe-verify/artifacts/private_4_32_32.slbc	1	-
 dregg/flappy-run	lean	dreggference/lean	emit-flappy-run	@OUT@/dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc	dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc	1	-
 dregg/zku1-roundchain-kat	lean	dreggference/lean	zku1-roundchain-kat	@OUT@/dreggference/evm/artifacts/kats/zku1_roundchain.json	dreggference/evm/artifacts/kats/zku1_roundchain.json	1	-

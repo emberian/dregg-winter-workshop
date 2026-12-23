@@ -2268,6 +2268,7 @@ dependencies = [
  "hex",
  "litesvm",
  "litesvm-token",
+ "oblivious-naming",
  "panzk-passkey",
  "panzk-passkey-wasm",
  "panzk-zktls",
@@ -5330,6 +5331,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "oblivious-naming"
+version = "0.1.0"
+dependencies = [
+ "dark-pouw",
+ "dregg-authmesh",
+ "dregg-onion",
+ "dreggference-wire",
+ "dsig-binfield",
+ "dsig-dark-coord",
+ "dsig-field",
+ "dsig-mldsa",
+ "dsig-realcrypto",
+ "dsig-sheetpan",
+ "dsig-slab",
+ "panzk-passkey",
+ "panzk-zktls",
+ "zeroize",
 ]
 
 [[package]]
