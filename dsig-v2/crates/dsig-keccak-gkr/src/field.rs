@@ -2,8 +2,9 @@
 //!
 //! Every pass of a layer has one implementation over the field's words ([`crate::layer`],
 //! [`crate::tail`]). A field may answer a pass with a kernel of its own ([`sealed::Kernels`]); what
-//! it returns is what the common pass returns, which the tests of each kernel compare. `GF(2^320)`
-//! has the GFNI and AVX-512 kernels; both have the device trace ([`crate::accel`]).
+//! it returns is what the common pass returns, which the tests of each kernel compare. Both fields
+//! have the GFNI and AVX-512 kernels (where the CPU does, and [`vector`] allows them) and the device
+//! trace ([`crate::accel`]).
 
 use dsig_binfield::{BinExt, BinExt192};
 use dsig_field::arena::Buf;
@@ -65,9 +66,47 @@ pub trait GkrField: sealed::Kernels {}
 
 impl GkrField for BinExt {}
 
-impl sealed::Kernels for BinExt192 {
-    fn device_trace(variant: Variant, inputs: &[State], total: usize) -> Option<Box<dyn DeviceTrace<Self>>> {
-        Some(crate::accel::device_trace(variant, inputs, total)?)
+impl GkrField for BinExt192 {}
+
+/// Whether the vector kernels may run: always, unless `DSIG_CLMUL` has chosen the portable tier
+/// ([`dsig_binfield::clmul::clmul_tier`]). Each kernel asks the CPU for its own features besides.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn vector() -> bool {
+    #[cfg(test)]
+    if portable::on() {
+        return false;
+    }
+    dsig_binfield::clmul::clmul_tier() != "portable"
+}
+
+/// One computation with the vector kernels and with the common passes, in one process.
+#[cfg(test)]
+pub(crate) mod portable {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    /// Held over both runs, so neither meets another test's switch.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(super) fn on() -> bool {
+        ON.load(Ordering::SeqCst)
+    }
+
+    /// What `f` gives as the process runs it, and with every pass the common one, on whichever
+    /// threads it runs.
+    pub(crate) fn both<T>(f: impl Fn() -> T) -> (T, T) {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                ON.store(false, Ordering::SeqCst);
+            }
+        }
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let kernels = f();
+        let _off = Off;
+        ON.store(true, Ordering::SeqCst);
+        (kernels, f())
     }
 }
-impl GkrField for BinExt192 {}

@@ -152,16 +152,50 @@ fn hex(bytes: &[u8]) -> String {
 /// that field alone (its Keccak-256): the passes over the field's words are the same sums.
 #[test]
 fn the_proofs_at_320_bits_are_the_pinned_ones() {
-    let got: Vec<String> = PINNED
-        .iter()
-        .map(|&(variant, count, _)| {
-            let inputs = states(count, 7);
-            let (_, proof) = crate::prove(variant, b"pinned", &inputs, &mut BinTranscript::new(b"pinned"));
-            hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
-        })
-        .collect();
-    for (g, (variant, count, want)) in got.iter().zip(PINNED) {
-        assert_eq!(g, want, "{variant:?} x{count}: {got:?}");
+    pinned::<dsig_binfield::BinExt>(PINNED.map(|(_, _, want)| want));
+}
+
+/// The proofs of [`PINNED`]'s batches at `GF(2^192)`, as the common passes write them: every machine
+/// and every kernel writes these bytes.
+#[test]
+fn the_proofs_at_192_bits_are_the_pinned_ones() {
+    pinned::<dsig_binfield::BinExt192>(PINNED_192);
+}
+
+const PINNED_192: [&str; 6] = [
+    "cc50eb94ddf120a34caa03aa76baa136e56176719ce4118b178f54354087ebb6",
+    "9dbf3549d90df40628c03e09f9e2d306a1020f9bdd12ebdf77b149a2c1f1de56",
+    "29d9240fc9e3f1bba3e6a6880f6b943d5c5ac7b01cf479a698a3caafd7667e82",
+    "059e1b0c5836ad3c735eb5d4a09cecfb97fc1ea8bae42c51154f8f4c220ca07d",
+    "507f8a48579941ad0d0c1b33ebfcb2d2edeee26b7bfd96a35f885e809a26b3ef",
+    "2ab8b2f8521d0779b01327afbadb212b304600a23d6f17d01d0f3a9c5edbc73a",
+];
+
+fn pinned<E: crate::GkrField>(want: [&str; 6]) {
+    let got = PINNED.map(|(variant, count, _)| {
+        let inputs = states(count, 7);
+        let (_, proof) = crate::prove_in::<E>(variant, b"pinned", &inputs, &mut BinTranscript::new(b"pinned"));
+        hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
+    });
+    assert_eq!(got, want);
+}
+
+/// The whole proof over either field with the vector kernels and with the common passes, at every
+/// shape: the same bytes, the same claims.
+#[test]
+fn the_vector_kernels_write_the_common_passes_proof() {
+    use dsig_binfield::{BinExt, BinExt192};
+    fn both<E: crate::GkrField>(variant: Variant, count: usize) {
+        let inputs = states(count, 23 + count as u64);
+        let (kernels, common) = crate::field::portable::both(|| {
+            let (boundary, proof) = crate::prove_in::<E>(variant, b"kernels", &inputs, &mut BinTranscript::new(b"kernels"));
+            (proof.to_bytes(), boundary.claims)
+        });
+        assert!(kernels == common, "{} {variant:?} x{count}", core::any::type_name::<E>());
+    }
+    for (variant, count, _) in PINNED {
+        both::<BinExt192>(variant, count);
+        both::<BinExt>(variant, count);
     }
 }
 

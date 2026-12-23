@@ -2,32 +2,36 @@
 //! GFNI): row `g`, position `j` is `sum over the group's packs k of eq(rho, k) e(u_k[j])(s)`.
 //!
 //! A position's value is GF(2)-linear in the group's 256 bits at that position, 32 bytes, so each
-//! of its 40 bytes is a sum of one 8x8 bit matrix applied to each input byte. A register holds one
+//! of its bytes (40 at `GF(2^320)`, 24 at `GF(2^192)`) is a sum of one 8x8 bit matrix applied to each input byte. A register holds one
 //! byte of 64 consecutive positions: the group's four words at those positions are byte-transposed
-//! into 32 registers, each output byte is 32 affine byte maps (GF2P8AFFINEQB), and the 40 output
-//! registers are transposed back into the positions' five words.
+//! into 32 registers, each output byte is 32 affine byte maps (GF2P8AFFINEQB), and the output
+//! registers are transposed back into the positions' words.
 //!
 //! The scheme is leanVM's `table_maps` (github.com/leanEthereum/leanVM, `crates/prover/keccak_gkr`,
 //! MIT/Apache-2.0, after hashmancer-keccak), there at 24-byte values in the power basis; here the
-//! values are 40-byte elements in the standard basis, written a word plane at a time as the
+//! values are elements of either field in the standard basis, written a word plane at a time as the
 //! tail's passes read them ([`crate::tail`]).
 
 use core::arch::x86_64::*;
 
-use dsig_binfield::BinExt;
+use dsig_binfield::ChallengeField;
 use dsig_field::keccak::bitsliced::Block;
 
 use crate::gf2p8::byte_map;
 
-/// Bytes of a group at one position (sixteen packs of sixteen bits) and of a value.
+/// Bytes of a group at one position (sixteen packs of sixteen bits).
 const IN_BYTES: usize = 32;
-const OUT_BYTES: usize = 40;
 const BITS: usize = 1600;
 /// Positions a register holds.
 const POSITIONS: usize = 64;
 
 /// Whether this process runs the byte-map table.
 pub(crate) fn available() -> bool {
+    crate::field::vector() && cpu()
+}
+
+/// Whether the CPU has the kernel's features.
+fn cpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::arch::is_x86_feature_detected!("gfni")
@@ -39,46 +43,38 @@ pub(crate) fn available() -> bool {
 
 /// The byte maps of one layer: `matrices[o][t]` sends input byte `t` (byte `t % 8` of the group's
 /// word `t / 8`: bits `8 (t % 2) ..` of pack `t / 2`) to output byte `o` of the value.
-pub(crate) struct TableMaps {
+pub(crate) struct TableMaps<E> {
     matrices: Vec<[u64; IN_BYTES]>,
+    field: core::marker::PhantomData<E>,
 }
 
-impl TableMaps {
+impl<E: ChallengeField> TableMaps<E> {
     /// From the image of each of the group's 256 bits: bit `i` of pack `k` is worth
     /// `eq_k[k] mu[i]`.
-    pub(crate) fn new(eq_k: &[BinExt], mu: &[BinExt]) -> Self {
+    pub(crate) fn new(eq_k: &[E], mu: &[E]) -> Self {
         assert!(eq_k.len() == 16 && mu.len() == 16);
-        let byte = |v: BinExt, o: usize| (v.0[o / 8].0 >> (8 * (o % 8))) as u8;
-        let mut matrices = vec![[0u64; IN_BYTES]; OUT_BYTES];
+        let byte = |v: E, o: usize| (v.words()[o / 8].0 >> (8 * (o % 8))) as u8;
+        let mut matrices = vec![[0u64; IN_BYTES]; E::BYTES];
         for t in 0..IN_BYTES {
             let (k, h) = (t / 2, t % 2);
-            let images: [BinExt; 8] = core::array::from_fn(|i| eq_k[k] * mu[8 * h + i]);
+            let images: [E; 8] = core::array::from_fn(|i| eq_k[k] * mu[8 * h + i]);
             for (o, m) in matrices.iter_mut().enumerate() {
                 m[t] = byte_map(core::array::from_fn(|i| byte(images[i], o)));
             }
         }
-        Self { matrices }
+        Self { matrices, field: core::marker::PhantomData }
     }
 
-    /// The group's row (1600 values, five planes of words: [`crate::tail::ROW`]) from its four
+    /// The group's row (1600 values, a plane for each word: [`crate::tail::row_words`]) from its four
     /// blocks of `u = L(A)`.
     pub(crate) fn row(&self, bs: &[&Block], out: &mut [u64]) {
-        assert!(bs.len() == 4 && out.len() == 5 * BITS && available());
-        // SAFETY: `available` found the features.
-        unsafe { self.row_512::<5>(bs, out) }
-    }
-
-    /// Prototype, unproved, for timing only: the row's first three words, the work of 24-byte
-    /// (192-bit) values.
-    #[cfg(test)]
-    pub(crate) fn row_narrow(&self, bs: &[&Block], out: &mut [u64]) {
-        assert!(bs.len() == 4 && out.len() == 5 * BITS && available());
-        // SAFETY: `available` found the features.
-        unsafe { self.row_512::<3>(bs, out) }
+        assert!(bs.len() == 4 && bs.iter().all(|b| b.len() == BITS) && out.len() == E::WORDS * BITS && cpu());
+        // SAFETY: `cpu` found the features.
+        unsafe { self.row_512(bs, out) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
-    unsafe fn row_512<const LIMBS: usize>(&self, bs: &[&Block], out: &mut [u64]) {
+    unsafe fn row_512(&self, bs: &[&Block], out: &mut [u64]) {
         unsafe {
             let perm = _mm512_loadu_si512(TRANSPOSE_8X8.as_ptr().cast());
             let mut inputs = [_mm512_setzero_si512(); IN_BYTES];
@@ -97,7 +93,7 @@ impl TableMaps {
                     }
                 }
                 // Output bytes eight at a time, then back to a word of each position.
-                for limb in 0..LIMBS {
+                for limb in 0..E::WORDS {
                     let mut planes = [_mm512_setzero_si512(); 8];
                     for c in 0..8 {
                         let m = &self.matrices[8 * limb + c];

@@ -209,14 +209,11 @@ mod x86 {
     }
 
     /// Whether this process runs the kernel: the CPU has `PCLMULQDQ` and `SSSE3`, and
-    /// `DSIG_CLMUL` has not chosen the portable tier (found once).
+    /// the vector kernels are on ([`crate::field::vector`]).
     pub(crate) fn available() -> bool {
-        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            dsig_binfield::clmul::clmul_tier() != "portable"
-                && std::arch::is_x86_feature_detected!("pclmulqdq")
-                && std::arch::is_x86_feature_detected!("ssse3")
-        })
+        static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cpu = *CPU.get_or_init(|| std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("ssse3"));
+        crate::field::vector() && cpu
     }
 
     /// # Safety

@@ -24,7 +24,8 @@
 //! `Round::pass`, MIT/Apache-2.0), there in the power basis of `s` over `GF(2^192)`; here the
 //! elements stay in the standard basis of the challenge field. At `GF(2^320)` the vector kernel's
 //! product is a Karatsuba product of five words with nine 128-bit coefficients, folded by
-//! `Y^5 = Y^2 + 1` and reduced a word at a time; the portable kernels are the field's slice
+//! `Y^5 = Y^2 + 1` and reduced a word at a time; at `GF(2^192)` it is one of three words with five
+//! coefficients, folded by `Z^3 = Z + 1`; the portable kernels are the field's slice
 //! products at either width.
 //!
 //! # Layout
@@ -35,7 +36,7 @@
 //! products are the `0x00` carry-less products of a register pair and the odd ones' the `0x11`
 //! products.
 
-use dsig_binfield::{ChallengeField, GF2_64};
+use dsig_binfield::{BinExt192, ChallengeField, GF2_64};
 use dsig_field::keccak::bitsliced::maps;
 use dsig_field::arena::Buf;
 use dsig_field::par;
@@ -73,9 +74,7 @@ pub(crate) fn set<E: ChallengeField>(row: &mut [u64], j: usize, v: E) {
 
 /// The weights of a layer's passes, as rows: `w`, and `c[j] = kappa (w[j] + w[j2])`.
 pub struct Weights<E: ChallengeField> {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) w: Vec<u64>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) c: Vec<u64>,
     field: core::marker::PhantomData<E>,
 }
@@ -122,6 +121,17 @@ pub(crate) fn quad_sums_320(weights: &Weights<dsig_binfield::BinExt>, rows: [&[u
     if x86::available() {
         // SAFETY: `available` found the features; every row is `ROW` words.
         return Some(unsafe { x86::quad_sums(weights, rows) });
+    }
+    let _ = (weights, rows);
+    None
+}
+
+/// [`quad_sums`] by the vector kernel at `GF(2^192)`, on a CPU that has it.
+pub(crate) fn quad_sums_192(weights: &Weights<BinExt192>, rows: [&[u64]; 4]) -> Option<Sums<BinExt192>> {
+    #[cfg(target_arch = "x86_64")]
+    if x86::available() {
+        // SAFETY: `available` found the features.
+        return Some(unsafe { x86_192::quad_sums(weights, rows) });
     }
     let _ = (weights, rows);
     None
@@ -192,6 +202,18 @@ pub(crate) fn fold_320(dst: &mut [u64], src: &[&[u64]], e: &[dsig_binfield::BinE
     if x86::available() {
         // SAFETY: `available` found the features; every row is `ROW` words.
         unsafe { x86::fold(dst, src, e) };
+        return true;
+    }
+    let _ = (dst, src, e);
+    false
+}
+
+/// [`fold`] by the vector kernel at `GF(2^192)`, on a CPU that has it: whether it ran.
+pub(crate) fn fold_192(dst: &mut [u64], src: &[&[u64]], e: &[BinExt192]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if x86::available() {
+        // SAFETY: `available` found the features.
+        unsafe { x86_192::fold(dst, src, e) };
         return true;
     }
     let _ = (dst, src, e);
@@ -395,9 +417,17 @@ mod x86 {
     use crate::layout::STATE_BITS;
     use dsig_binfield::{BinExt, GF2_64};
 
+    /// Whether this process runs the vector kernels of either field: every feature their entry
+    /// points enable.
     pub(super) fn available() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("vpclmulqdq"))
+        let cpu = *ON.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("vpclmulqdq")
+        });
+        crate::field::vector() && cpu
     }
 
     type V5 = [__m512i; 5];
@@ -408,7 +438,7 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+    pub(super) fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
         _mm512_ternarylogic_epi64::<0x96>(a, b, c)
     }
 
@@ -499,7 +529,7 @@ mod x86 {
     /// The low word of each lane: the lane's 128-bit value modulo `X^64 + X^4 + X^3 + X + 1`.
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
-    fn reduce(v: __m512i, k: __m512i) -> __m512i {
+    pub(super) fn reduce(v: __m512i, k: __m512i) -> __m512i {
         let t = _mm512_clmulepi64_epi128::<0x01>(v, k);
         let u = _mm512_clmulepi64_epi128::<0x01>(t, k);
         xor3(v, t, u)
@@ -558,7 +588,7 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
     pub(super) unsafe fn quad_sums(weights: &Weights<BinExt>, rows: [&[u64]; 4]) -> Sums<BinExt> {
         unsafe {
-            debug_assert!(rows.iter().all(|r| r.len() >= ROW));
+            assert!(rows.iter().all(|r| r.len() >= ROW));
             let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
             let mut acc = [[_mm512_setzero_si512(); 15]; 8];
             let mut b = [[[_mm512_setzero_si512(); 5]; 8]; 4];
@@ -640,23 +670,23 @@ mod x86 {
     }
 }
 
-/// Prototype, unproved, for timing only: the passes' kernels over `GF(2^192) = GF(2^64)[Z] /
-/// (Z^3 + Z + 1)`, three planes a row, Karatsuba-3. Nothing proves with them.
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) mod k192 {
+/// The passes' kernels over `GF(2^192) = GF(2^64)[Z] / (Z^3 + Z + 1)`, three planes a row.
+#[cfg(target_arch = "x86_64")]
+mod x86_192 {
     use core::arch::x86_64::*;
 
+    use super::x86::{reduce, xor3};
+    use super::{Sums, TERMS, Weights};
     use crate::layout::STATE_BITS;
+    use dsig_binfield::{BinExt192, GF2_64};
+
+    const ROW: usize = 3 * STATE_BITS;
 
     type V3 = [__m512i; 3];
+    /// Karatsuba's six products of two three-word values: `a_i b_i`, then
+    /// `(a_i + a_k)(b_i + b_k)` for the pairs below, in order.
     type Raw = [__m512i; 6];
     const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
-
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
-        _mm512_ternarylogic_epi64::<0x96>(a, b, c)
-    }
 
     #[inline]
     #[target_feature(enable = "avx512f")]
@@ -670,6 +700,7 @@ pub(crate) mod k192 {
         }
     }
 
+    /// The pair sums of a value's words.
     #[inline]
     #[target_feature(enable = "avx512f")]
     fn pair_sums(a: &V3) -> V3 {
@@ -680,6 +711,7 @@ pub(crate) mod k192 {
         out
     }
 
+    /// `acc += ` the six products of `a`, `b` at both halves of every lane.
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
     fn add_raw(acc: &mut Raw, a: &V3, b: &V3) {
@@ -692,6 +724,8 @@ pub(crate) mod k192 {
         }
     }
 
+    /// The six products of one half of every lane (`IMM` `0x00` or `0x11`), `b` given with its pair
+    /// sums.
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
     fn raw_half<const IMM: i32>(a: &V3, b: &V3, sb: &V3) -> Raw {
@@ -719,14 +753,7 @@ pub(crate) mod k192 {
         [_mm512_xor_si512(c0, c3), xor3(c1, c3, c4), _mm512_xor_si512(c2, c4)]
     }
 
-    #[inline]
-    #[target_feature(enable = "avx512f,vpclmulqdq")]
-    fn reduce(v: __m512i, k: __m512i) -> __m512i {
-        let t = _mm512_clmulepi64_epi128::<0x01>(v, k);
-        let u = _mm512_clmulepi64_epi128::<0x01>(t, k);
-        xor3(v, t, u)
-    }
-
+    /// The products of eight positions' values `a` by `b` (pair sums `sb`), reduced.
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
     fn mul(a: &V3, b: &V3, sb: &V3, k: __m512i) -> V3 {
@@ -739,20 +766,22 @@ pub(crate) mod k192 {
         out
     }
 
+    /// A sum of 128-bit coefficients over every lane, reduced: one element.
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn finish(r: &Raw) -> [u64; 3] {
+    fn finish(r: &Raw) -> BinExt192 {
         let c = combine(r);
-        let mut out = [0u64; 3];
+        let mut out = [GF2_64(0); 3];
         for w in 0..3 {
             let s = _mm256_xor_si256(_mm512_extracti64x4_epi64::<0>(c[w]), _mm512_extracti64x4_epi64::<1>(c[w]));
             let s = _mm_xor_si128(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
             let (lo, hi) = (_mm_cvtsi128_si64(s) as u64, _mm_extract_epi64::<1>(s) as u64);
-            out[w] = dsig_binfield::gf64::reduce128((hi as u128) << 64 | lo as u128);
+            out[w] = GF2_64(dsig_binfield::gf64::reduce128((hi as u128) << 64 | lo as u128));
         }
-        out
+        BinExt192(out)
     }
 
+    /// One term of [`Sums`] over a run of 64 positions: `sum_z (B[mask] + c?) y[mask]`.
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
     fn term<const MASK: u8, const C: bool>(acc: &mut Raw, b: &[[V3; 8]; 4], y: &[[V3; 8]; 4], c: &[V3; 8]) {
@@ -771,10 +800,11 @@ pub(crate) mod k192 {
         }
     }
 
-    /// [`super::quad_sums`] at three words: `w`, `c` and the rows hold three planes.
+    /// [`super::quad_sums`] at three words.
     #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
-    pub(crate) unsafe fn quad_sums(w: &[u64], c: &[u64], rows: [&[u64]; 4]) -> [[u64; 3]; 8] {
+    pub(super) unsafe fn quad_sums(weights: &Weights<BinExt192>, rows: [&[u64]; 4]) -> Sums<BinExt192> {
         unsafe {
+            assert!(rows.iter().all(|r| r.len() >= ROW));
             let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
             let mut acc = [[_mm512_setzero_si512(); 6]; 8];
             let mut b = [[[_mm512_setzero_si512(); 3]; 8]; 4];
@@ -785,24 +815,24 @@ pub(crate) mod k192 {
                 let (l1, l2) = (64 * ((x + 1) % 5 + 5 * ry), 64 * ((x + 2) % 5 + 5 * ry));
                 for blk in 0..8 {
                     let j = 64 * lane + 8 * blk;
-                    let wv = load3(w.as_ptr(), j);
+                    let wv = load3(weights.w.as_ptr(), j);
                     let sw = pair_sums(&wv);
-                    cc[blk] = load3(c.as_ptr(), j);
+                    cc[blk] = load3(weights.c.as_ptr(), j);
                     for r in 0..4 {
                         b[r][blk] = mul(&load3(rows[r].as_ptr(), l1 + 8 * blk), &wv, &sw, k);
                         y[r][blk] = load3(rows[r].as_ptr(), l2 + 8 * blk);
                     }
                 }
-                term::<0b0001, true>(&mut acc[0], &b, &y, &cc);
-                term::<0b0011, false>(&mut acc[1], &b, &y, &cc);
-                term::<0b0100, true>(&mut acc[2], &b, &y, &cc);
-                term::<0b1100, false>(&mut acc[3], &b, &y, &cc);
-                term::<0b0010, true>(&mut acc[4], &b, &y, &cc);
-                term::<0b0101, false>(&mut acc[5], &b, &y, &cc);
-                term::<0b1010, false>(&mut acc[6], &b, &y, &cc);
-                term::<0b1111, false>(&mut acc[7], &b, &y, &cc);
+                term::<{ TERMS[0].0 }, { TERMS[0].1 }>(&mut acc[0], &b, &y, &cc);
+                term::<{ TERMS[1].0 }, { TERMS[1].1 }>(&mut acc[1], &b, &y, &cc);
+                term::<{ TERMS[2].0 }, { TERMS[2].1 }>(&mut acc[2], &b, &y, &cc);
+                term::<{ TERMS[3].0 }, { TERMS[3].1 }>(&mut acc[3], &b, &y, &cc);
+                term::<{ TERMS[4].0 }, { TERMS[4].1 }>(&mut acc[4], &b, &y, &cc);
+                term::<{ TERMS[5].0 }, { TERMS[5].1 }>(&mut acc[5], &b, &y, &cc);
+                term::<{ TERMS[6].0 }, { TERMS[6].1 }>(&mut acc[6], &b, &y, &cc);
+                term::<{ TERMS[7].0 }, { TERMS[7].1 }>(&mut acc[7], &b, &y, &cc);
             }
-            let mut out = [[0u64; 3]; 8];
+            let mut out = [BinExt192::ZERO; 8];
             for t in 0..8 {
                 out[t] = finish(&acc[t]);
             }
@@ -812,14 +842,16 @@ pub(crate) mod k192 {
 
     /// [`super::fold`] at three words.
     #[target_feature(enable = "avx512f,avx512vl,avx512dq,vpclmulqdq")]
-    pub(crate) unsafe fn fold(dst: &mut [u64], src: &[&[u64]], e: &[[u64; 3]]) {
+    pub(super) unsafe fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt192]) {
         unsafe {
+            assert!(dst.len() >= ROW && src.len() == e.len() && (2..=4).contains(&src.len()));
+            assert!(src.iter().all(|r| r.len() >= ROW));
             let k = _mm512_set1_epi64(dsig_binfield::gf64::MOD_POLY_LOW as i64);
             let mut ew = [[_mm512_setzero_si512(); 3]; 4];
             let mut es = [[_mm512_setzero_si512(); 3]; 4];
             for b in 1..src.len() {
                 for w in 0..3 {
-                    ew[b][w] = _mm512_set1_epi64(e[b][w] as i64);
+                    ew[b][w] = _mm512_set1_epi64(e[b].0[w].0 as i64);
                 }
                 es[b] = pair_sums(&ew[b]);
             }

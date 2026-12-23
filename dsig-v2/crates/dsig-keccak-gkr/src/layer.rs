@@ -55,7 +55,7 @@
 
 use dsig_binfield::ext::{dot, mul_add_slice};
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
+use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField};
 use dsig_field::keccak::bitsliced::{Block, maps};
 use dsig_field::arena::Buf;
 use dsig_field::par;
@@ -441,16 +441,16 @@ fn product_sums<E: GkrField>(trace: &Trace, layer: usize, shape: Shape, claim: &
 }
 
 /// [`product_sums`] by outer products ([`crate::products_gfni`]), a block of two groups a task:
-/// the same sums.
+/// the same sums. `B` is `E::BYTES`.
 #[cfg(target_arch = "x86_64")]
-fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
+fn product_sums_gfni<E: ChallengeField, const B: usize>(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<E>) -> Vec<[E; PRODUCT_BITS]> {
     use crate::products_gfni::{ProductSums, VALUE_BITS, coefficients};
-    let kernel = ProductSums::new(&claim.weights);
+    let kernel = ProductSums::<B>::new(&claim.weights);
     let eq_hi = group_weights(trace, shape, &eq_table(&claim.point[shape.skip..]), true);
     let sums = par::fold_range(
         eq_hi.len() / 2,
         1,
-        || (kernel.scratch(), vec![BinExt::ZERO; PACK * VALUE_BITS], vec![BinExt::ZERO; PACK * VALUE_BITS]),
+        || (kernel.scratch(), vec![E::ZERO; PACK * VALUE_BITS], vec![E::ZERO; PACK * VALUE_BITS]),
         |(mut scratch, mut vals, mut acc), b| {
             let mut bs = group_u(trace, layer, shape, 2 * b);
             bs.extend(group_u(trace, layer, shape, 2 * b + 1));
@@ -473,7 +473,7 @@ fn product_sums_gfni(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -
         },
     )
     .2;
-    let bits: Vec<[BinExt; VALUE_BITS]> = sums.chunks_exact(VALUE_BITS).map(|c| c.try_into().unwrap()).collect();
+    let bits: Vec<[E; VALUE_BITS]> = sums.chunks_exact(VALUE_BITS).map(|c| c.try_into().unwrap()).collect();
     coefficients(&bits)
 }
 
@@ -612,24 +612,24 @@ fn mixed_sums_rows<E: ChallengeField>(
 
 /// [`mixed_sums`] on residues ([`crate::skip_gfni`]), a group a task: the same sums.
 #[cfg(target_arch = "x86_64")]
-fn mixed_sums_gfni(
+fn mixed_sums_gfni<E: crate::skip_gfni::Residues>(
     trace: &Trace,
     layer: usize,
     shape: Shape,
-    eq_hi: &[BinExt],
+    eq_hi: &[E],
     wpoly: &[Poly5],
-    basis: &PowerBasis,
+    basis: &PowerBasis<E>,
     grid: &Grid,
-) -> Vec<BinExt> {
+) -> Vec<E> {
     use crate::skip_gfni::{MIXED, Scratch, Weights, eval_group, group_sums, mixed_points};
-    let weights = Weights::new(wpoly);
+    let weights = Weights::<E>::new(wpoly);
     let points = mixed_points();
     let order: [usize; MIXED] =
         core::array::from_fn(|i| grid.mixed.iter().position(|&t| t == points[i]).expect("a mixed point of the grid"));
     par::fold_range(
         eq_hi.len(),
         1,
-        || (Vec::<&Block>::new(), vec![BinExt::ZERO; MIXED], Scratch::new()),
+        || (Vec::<&Block>::new(), vec![E::ZERO; MIXED], Scratch::new()),
         |(_, mut out, mut scratch), g| {
             let bs = group_u(trace, layer, shape, g);
             let sums = group_sums(&bs, &weights, &mut scratch);
@@ -712,15 +712,15 @@ fn table<E: GkrField>(trace: &Trace, layer: usize, shape: Shape, rho: &[E], mu: 
 
 /// [`table`] by byte maps ([`crate::table_gfni`]), a group a task: the same `groups` rows.
 #[cfg(target_arch = "x86_64")]
-fn table_gfni(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Buf<u64> {
-    use crate::tail::ROW;
+fn table_gfni<E: ChallengeField>(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[E], mu: &[E]) -> Buf<u64> {
+    let row_len = crate::tail::row_words::<E>();
     let maps = crate::table_gfni::TableMaps::new(eq_k, mu);
     // SAFETY: [`crate::table_gfni::TableMaps::row`] writes every word of a row.
-    let mut out = unsafe { dsig_field::arena::uninit::<u64>(groups * ROW) };
+    let mut out = unsafe { dsig_field::arena::uninit::<u64>(groups * row_len) };
     dsig_field::traffic::stream(trace.layers.len() * core::mem::size_of::<Block>(), 8 * out.len());
-    par::for_each_aligned_chunk_mut(&mut out, ROW, 1, |off, rows| {
-        for (i, row) in rows.chunks_exact_mut(ROW).enumerate() {
-            maps.row(&group_u(trace, layer, shape, off / ROW + i), row);
+    par::for_each_aligned_chunk_mut(&mut out, row_len, 1, |off, rows| {
+        for (i, row) in rows.chunks_exact_mut(row_len).enumerate() {
+            maps.row(&group_u(trace, layer, shape, off / row_len + i), row);
         }
     });
     out
@@ -1128,19 +1128,19 @@ pub(crate) fn layer_shape(shape: Shape) -> (usize, usize, usize, usize) {
     (if shape.identity() { 0 } else { PRODUCT_BITS }, 2 * shape.y_vars, 3 * ROW_VARS, 3)
 }
 
-/// `GF(2^320)`'s kernels: the outer-product sums, the residue kernel and the byte-map table on
+/// The kernels of both fields: the outer-product sums, the residue kernel and the byte-map table on
 /// GFNI, the passes' AVX-512 kernels, and the device trace.
 impl crate::field::sealed::Kernels for BinExt {
-    fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Option<Vec<[BinExt; PRODUCT_BITS]>> {
+    fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<Self>) -> Option<Vec<[Self; PRODUCT_BITS]>> {
         #[cfg(target_arch = "x86_64")]
         if shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0 && crate::products_gfni::available() {
-            return Some(product_sums_gfni(trace, layer, shape, claim));
+            return Some(product_sums_gfni::<Self, { BinExt::BYTES }>(trace, layer, shape, claim));
         }
         let _ = (trace, layer, shape, claim);
         None
     }
 
-    fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, eq_hi: &[BinExt], wpoly: &[Poly5], basis: &PowerBasis, grid: &Grid) -> Option<Vec<BinExt>> {
+    fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, eq_hi: &[Self], wpoly: &[Poly5], basis: &PowerBasis<Self>, grid: &Grid) -> Option<Vec<Self>> {
         #[cfg(target_arch = "x86_64")]
         if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
             return Some(mixed_sums_gfni(trace, layer, shape, eq_hi, wpoly, basis, grid));
@@ -1149,7 +1149,7 @@ impl crate::field::sealed::Kernels for BinExt {
         None
     }
 
-    fn table(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[BinExt], mu: &[BinExt]) -> Option<Buf<u64>> {
+    fn table(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[Self], mu: &[Self]) -> Option<Buf<u64>> {
         #[cfg(target_arch = "x86_64")]
         if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
             return Some(table_gfni(trace, layer, groups, shape, eq_k, mu));
@@ -1158,15 +1158,56 @@ impl crate::field::sealed::Kernels for BinExt {
         None
     }
 
-    fn quad_sums(weights: &crate::tail::Weights<BinExt>, rows: [&[u64]; 4]) -> Option<crate::tail::Sums<BinExt>> {
+    fn quad_sums(weights: &crate::tail::Weights<Self>, rows: [&[u64]; 4]) -> Option<crate::tail::Sums<Self>> {
         crate::tail::quad_sums_320(weights, rows)
     }
 
-    fn fold(dst: &mut [u64], src: &[&[u64]], e: &[BinExt]) -> bool {
+    fn fold(dst: &mut [u64], src: &[&[u64]], e: &[Self]) -> bool {
         crate::tail::fold_320(dst, src, e)
     }
 
-    fn device_trace(variant: crate::layout::Variant, inputs: &[dsig_field::keccak::State], total: usize) -> Option<Box<dyn DeviceTrace>> {
+    fn device_trace(variant: crate::layout::Variant, inputs: &[dsig_field::keccak::State], total: usize) -> Option<Box<dyn DeviceTrace<Self>>> {
+        Some(crate::accel::device_trace(variant, inputs, total)?)
+    }
+}
+
+impl crate::field::sealed::Kernels for BinExt192 {
+    fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim<Self>) -> Option<Vec<[Self; PRODUCT_BITS]>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && shape.groups() % 2 == 0 && crate::products_gfni::available() {
+            return Some(product_sums_gfni::<Self, { BinExt192::BYTES }>(trace, layer, shape, claim));
+        }
+        let _ = (trace, layer, shape, claim);
+        None
+    }
+
+    fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, eq_hi: &[Self], wpoly: &[Poly5], basis: &PowerBasis<Self>, grid: &Grid) -> Option<Vec<Self>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::skip_gfni::available() {
+            return Some(mixed_sums_gfni(trace, layer, shape, eq_hi, wpoly, basis, grid));
+        }
+        let _ = (trace, layer, shape, eq_hi, wpoly, basis, grid);
+        None
+    }
+
+    fn table(trace: &Trace, layer: usize, groups: usize, shape: Shape, eq_k: &[Self], mu: &[Self]) -> Option<Buf<u64>> {
+        #[cfg(target_arch = "x86_64")]
+        if shape.pack() == PACK && shape.skip == MAX_SKIP && crate::table_gfni::available() {
+            return Some(table_gfni(trace, layer, groups, shape, eq_k, mu));
+        }
+        let _ = (trace, layer, groups, shape, eq_k, mu);
+        None
+    }
+
+    fn quad_sums(weights: &crate::tail::Weights<Self>, rows: [&[u64]; 4]) -> Option<crate::tail::Sums<Self>> {
+        crate::tail::quad_sums_192(weights, rows)
+    }
+
+    fn fold(dst: &mut [u64], src: &[&[u64]], e: &[Self]) -> bool {
+        crate::tail::fold_192(dst, src, e)
+    }
+
+    fn device_trace(variant: crate::layout::Variant, inputs: &[dsig_field::keccak::State], total: usize) -> Option<Box<dyn DeviceTrace<Self>>> {
         Some(crate::accel::device_trace(variant, inputs, total)?)
     }
 }
@@ -1315,7 +1356,7 @@ mod tests {
                     claim.weights[3] = BinExt::ONE;
                 }
                 let buckets = product_sums_buckets(&trace, layer, shape, &claim);
-                let outer = product_sums_gfni(&trace, layer, shape, &claim);
+                let outer = product_sums_gfni::<BinExt, { BinExt::BYTES }>(&trace, layer, shape, &claim);
                 assert!(outer == buckets, "count {count} mixed {mixed} layer {layer} sparse {sparse}");
             }
         }
@@ -1411,19 +1452,34 @@ mod tests {
     #[test]
     #[ignore]
     fn time_layer_passes() {
+        eprintln!("GF(2^320)");
+        time_passes::<BinExt>();
+        eprintln!("GF(2^192)");
+        time_passes::<BinExt192>();
+    }
+
+    fn time_passes<E: GkrField>() {
         let log: usize = std::env::var("GKR_TIME_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
         let count = 1usize << log;
         let mut rng = SplitMix64::new(1);
         let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+        let mut rand = {
+            let mut rng = SplitMix64::new(2);
+            move || {
+                let mut v = E::ZERO;
+                v.words_mut().iter_mut().for_each(|w| w.0 = rng.next_u64());
+                v
+            }
+        };
         let (trace, _, _) = Trace::build(Variant::Keccak24, &inputs);
         let shape = Shape::new(log, false);
         let claim = Claim {
-            value: BinExt::ZERO,
-            mu: (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect(),
-            point: (0..shape.y_vars).map(|_| rand_ext(&mut rng)).collect(),
-            weights: (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect(),
+            value: E::ZERO,
+            mu: (0..shape.pack()).map(|_| rand()).collect(),
+            point: (0..shape.y_vars).map(|_| rand()).collect(),
+            weights: (0..STATE_BITS).map(|_| rand()).collect(),
         };
-        let s = rand_ext(&mut rng);
+        let s = rand();
         let (mu, kappa) = place_weights(s, shape.pack());
         let grid = Grid::new(shape.skip);
         let per = |label: &str, f: &mut dyn FnMut()| {
@@ -1440,7 +1496,7 @@ mod tests {
         });
         let digits = Digits::new(&claim.weights, 0, STATE_BITS);
         let payloads: Vec<Part> = (0..STATE_BITS).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
-        let mut rows = [[0u64; PART]; 320];
+        let mut rows = vec![[0u64; PART]; E::BITS];
         per("digit rows", &mut || {
             for _ in 0..shape.groups() {
                 digits.rows(&payloads, &mut rows);
@@ -1449,7 +1505,7 @@ mod tests {
         });
         per("columns", &mut || {
             for _ in 0..shape.groups() {
-                std::hint::black_box(columns::<BinExt>(&rows));
+                std::hint::black_box(columns::<E>(&rows));
             }
         });
         per("basis", &mut || {
@@ -1459,166 +1515,21 @@ mod tests {
         per("mixed", &mut || {
             std::hint::black_box(mixed_sums(&trace, 3, shape, &claim, &basis, &grid));
         });
-        let rho: Vec<BinExt> = (0..shape.skip).map(|_| rand_ext(&mut rng)).collect();
+        let rho: Vec<E> = (0..shape.skip).map(|_| rand()).collect();
         per("table", &mut || {
             std::hint::black_box(table(&trace, 3, shape, &rho, &mu));
         });
         let rows = table(&trace, 3, shape, &rho, &mu);
         let weights = crate::tail::Weights::new(&claim.weights, kappa);
         per("tail", &mut || {
-            let (mut value, mut packs, mut rho_y) = (BinExt::ZERO, Vec::new(), Vec::new());
+            let (mut value, mut packs, mut rho_y) = (E::ZERO, Vec::new(), Vec::new());
             let mut t = BinTranscript::new(b"time");
             std::hint::black_box(crate::tail::prove_tail(rows.clone(), None, &weights, &claim.point[shape.skip..], &mut value, &mut t, &mut packs, &mut rho_y));
         });
         per("whole layer", &mut || {
             let mut t = BinTranscript::new(b"time");
-            std::hint::black_box(prove_layer(&trace, 3, shape, &claim, &mut t));
+            std::hint::black_box(prove_layer_with(&trace, None, 3, shape, &claim, &mut t));
         });
-    }
-
-    /// Prototype, unproved: the time of one layer's kernels at the field's 320 bits and at the
-    /// shape of 192 bits (skip on one weight piece, products on three weight chunks, the table's
-    /// first three words, the tail passes at three words), in microseconds per permutation for
-    /// the whole proof (24 layers). Run with `--ignored --nocapture`, `DSIG_THREADS=1`,
-    /// `GKR_TIME_LOG` (default 16).
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    #[ignore]
-    fn narrow_field_prototype_timing() {
-        if !(crate::skip_gfni::available() && crate::table_gfni::available()) {
-            eprintln!("needs AVX-512 VBMI and GFNI");
-            return;
-        }
-        // What `tail::k192`'s kernels enable; the tests above say nothing of these.
-        if !(std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-            && std::arch::is_x86_feature_detected!("vpclmulqdq"))
-        {
-            eprintln!("needs AVX-512 VL and DQ and VPCLMULQDQ");
-            return;
-        }
-        let log: usize = std::env::var("GKR_TIME_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
-        let count = 1usize << log;
-        let mut rng = SplitMix64::new(1);
-        let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
-        let (trace, _, _) = Trace::build(Variant::Keccak24, &inputs);
-        let shape = Shape::new(log, false);
-        let layer = 3;
-        let weights: Vec<BinExt> = (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect();
-        let s = rand_ext(&mut rng);
-        let (mu, kappa) = place_weights(s, shape.pack());
-        let basis = PowerBasis::new(s).unwrap();
-        let per = |f: &mut dyn FnMut()| {
-            let mut best = f64::MAX;
-            for _ in 0..3 {
-                let t = std::time::Instant::now();
-                f();
-                best = best.min(t.elapsed().as_secs_f64());
-            }
-            best * 1e6 * 24.0 / count as f64
-        };
-        let groups = shape.groups();
-        // Skip.
-        let wpoly: Vec<Poly5> = weights.iter().map(|&w| basis.to_poly(w)).collect();
-        let sw = crate::skip_gfni::Weights::new(&wpoly);
-        let mut scratch = crate::skip_gfni::Scratch::new();
-        let skip320 = per(&mut || {
-            for g in 0..groups {
-                std::hint::black_box(crate::skip_gfni::group_sums(&group_u(&trace, layer, shape, g), &sw, &mut scratch));
-            }
-        });
-        let skip192 = per(&mut || {
-            for g in 0..groups {
-                // SAFETY: `available` above.
-                std::hint::black_box(unsafe { crate::skip_gfni::group_sums_one_piece_512(&group_u(&trace, layer, shape, g), &sw, &mut scratch) });
-            }
-        });
-        // Products.
-        let kernel = crate::products_gfni::ProductSums::new(&weights);
-        let mut ps = kernel.scratch();
-        let blocks = |b: usize| {
-            let mut bs = group_u(&trace, layer, shape, 2 * b);
-            bs.extend(group_u(&trace, layer, shape, 2 * b + 1));
-            bs
-        };
-        let prod320 = per(&mut || {
-            for b in 0..groups / 2 {
-                kernel.block_sums(&mut ps, &blocks(b));
-            }
-        });
-        let prod192 = per(&mut || {
-            for b in 0..groups / 2 {
-                // SAFETY: `available` above.
-                unsafe { kernel.block_sums_narrow_512(&mut ps, &blocks(b)) };
-            }
-        });
-        // Table.
-        let rho: Vec<BinExt> = (0..shape.skip).map(|_| rand_ext(&mut rng)).collect();
-        let maps = crate::table_gfni::TableMaps::new(&eq_table(&rho), &mu);
-        let mut row = vec![0u64; crate::tail::ROW];
-        let table320 = per(&mut || {
-            for g in 0..groups {
-                maps.row(&group_u(&trace, layer, shape, g), &mut row);
-            }
-        });
-        let table192 = per(&mut || {
-            for g in 0..groups {
-                maps.row_narrow(&group_u(&trace, layer, shape, g), &mut row);
-            }
-        });
-        // Tail passes: sums over quads, then folds of four rows into one, down to one row.
-        let rows = table(&trace, layer, shape, &rho, &mu);
-        let tw = crate::tail::Weights::new(&weights, kappa);
-        let e: Vec<BinExt> = (0..4).map(|_| rand_ext(&mut rng)).collect();
-        let e3: Vec<[u64; 3]> = e.iter().map(|v| [v.0[0].0, v.0[1].0, v.0[2].0]).collect();
-        let wrow: Vec<u64> = (0..crate::tail::ROW).map(|_| rng.next_u64()).collect();
-        fn row_of(buf: &[u64], r: usize) -> &[u64] {
-            &buf[r * crate::tail::ROW..(r + 1) * crate::tail::ROW]
-        }
-        let run_tail = |narrow: bool| {
-            let mut src = rows.to_vec();
-            let mut dst = vec![0u64; src.len() / 4];
-            let mut n = groups;
-            loop {
-                for q in 0..n / 4 {
-                    let quad = [row_of(&src, 4 * q), row_of(&src, 4 * q + 1), row_of(&src, 4 * q + 2), row_of(&src, 4 * q + 3)];
-                    if narrow {
-                        // SAFETY: AVX-512 F, VL and DQ and VPCLMULQDQ were detected above.
-                        std::hint::black_box(unsafe { crate::tail::k192::quad_sums(&wrow, &wrow, quad) });
-                    } else {
-                        std::hint::black_box(crate::tail::quad_sums(&tw, quad));
-                    }
-                }
-                if n < 16 {
-                    break;
-                }
-                for r in 0..n / 4 {
-                    let from = [row_of(&src, 4 * r), row_of(&src, 4 * r + 1), row_of(&src, 4 * r + 2), row_of(&src, 4 * r + 3)];
-                    let out = &mut dst[r * crate::tail::ROW..(r + 1) * crate::tail::ROW];
-                    if narrow {
-                        // SAFETY: as above.
-                        unsafe { crate::tail::k192::fold(out, &from, &e3) };
-                    } else {
-                        crate::tail::fold(out, &from, &e);
-                    }
-                }
-                n /= 4;
-                core::mem::swap(&mut src, &mut dst);
-            }
-        };
-        let tail320 = per(&mut || run_tail(false));
-        let tail192 = per(&mut || run_tail(true));
-        eprintln!("prototype, unproved: kernel us/perm (24 layers, 2^{log}): 320-bit / 192-bit shape");
-        eprintln!("skip     {skip320:7.3} {skip192:7.3}");
-        eprintln!("products {prod320:7.3} {prod192:7.3}");
-        eprintln!("table    {table320:7.3} {table192:7.3}");
-        eprintln!("tail     {tail320:7.3} {tail192:7.3}");
-        eprintln!(
-            "sum      {:7.3} {:7.3}",
-            skip320 + prod320 + table320 + tail320,
-            skip192 + prod192 + table192 + tail192
-        );
     }
 
     /// A pack coordinate at zero makes the table round compute `q(1)` directly instead of
@@ -1654,6 +1565,103 @@ mod tests {
         bad.value ^= BinExt::ONE;
         let (proof, _) = prove_layer(&trace, 7, shape, &bad, &mut BinTranscript::new(b"zero"));
         assert_eq!(verify_layer(shape, &bad, &proof, &mut BinTranscript::new(b"zero")), Err(true));
+    }
+
+    /// Every pass of a layer over `E` as the field's kernels answer it and as the common pass does,
+    /// at the shapes the kernels take, dense and with zero weights: the same sums, word for word.
+    fn passes_agree<E: GkrField>(seed: u64) {
+        use crate::field::portable::both;
+        let mut rng = SplitMix64::new(seed);
+        let mut rand = |n: usize| -> Vec<E> {
+            (0..n)
+                .map(|_| {
+                    let mut v = E::ZERO;
+                    v.words_mut().iter_mut().for_each(|w| w.0 = rng.next_u64());
+                    v
+                })
+                .collect()
+        };
+        let mut inputs_rng = SplitMix64::new(seed ^ 1);
+        for (count, mixed) in [(256usize, false), (512, false), (2048, false), (1024, true)] {
+            let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| inputs_rng.next_u64())).collect();
+            let variant = if mixed { Variant::Keccak24Checkpointed } else { Variant::Keccak24 };
+            let (trace, _, _) = Trace::build(variant, &inputs);
+            let shape = Shape::new(count.trailing_zeros() as usize, mixed);
+            let grid = Grid::new(shape.skip);
+            // Where the CPU has a kernel's features, the first of `both`'s runs is the kernel's.
+            #[cfg(target_arch = "x86_64")]
+            if dsig_binfield::clmul::clmul_tier() != "portable" && dsig_binfield::clmul::has_avx512_gfni_vbmi() {
+                let used = || {
+                    [crate::products_gfni::available(), crate::skip_gfni::available(), crate::table_gfni::available()]
+                };
+                assert_eq!(both(used), ([true; 3], [false; 3]));
+                assert!(shape.pack() == PACK && shape.skip == MAX_SKIP);
+            }
+            for (layer, sparse) in [(0, false), (7, true), (11, false)] {
+                let at = format!("count {count} mixed {mixed} layer {layer} sparse {sparse}");
+                let mut claim = Claim { value: E::ZERO, mu: rand(shape.pack()), point: rand(shape.y_vars), weights: rand(STATE_BITS) };
+                if sparse {
+                    for (j, w) in claim.weights.iter_mut().enumerate() {
+                        if (j / 8) % 3 == 1 || j / 320 == 2 || j % 7 == 0 {
+                            *w = E::ZERO;
+                        }
+                    }
+                    claim.weights[3] = E::ONE;
+                }
+                let (got, per_pack) = both(|| product_sums(&trace, layer, shape, &claim));
+                assert!(got == per_pack, "products, {at}");
+
+                let s = rand(1)[0];
+                let basis = PowerBasis::new(s).expect("a random element generates");
+                let (got, want) = both(|| mixed_sums(&trace, layer, shape, &claim, &basis, &grid));
+                assert!(got == want, "mixed points, {at}");
+
+                let (rho, (mu, kappa)) = (rand(shape.skip), place_weights(s, shape.pack()));
+                let (got, want) = both(|| table(&trace, layer, shape, &rho, &mu));
+                assert!(got[..] == want[..], "table, {at}");
+
+                let row = crate::tail::row_words::<E>();
+                let groups: Vec<&[u64]> = want.chunks_exact(row).collect();
+                let quad: [&[u64]; 4] = core::array::from_fn(|r| groups[r % groups.len()]);
+                let weights = crate::tail::Weights::new(&claim.weights, kappa);
+                let (got, want) = both(|| crate::tail::quad_sums(&weights, quad));
+                assert!(got == want, "quad sums, {at}");
+
+                for fan in [2usize, 4] {
+                    let e = eq_table(&rand(fan.trailing_zeros() as usize));
+                    let (got, want) = both(|| {
+                        let mut dst = vec![0u64; row];
+                        crate::tail::fold(&mut dst, &quad[..fan], &e);
+                        dst
+                    });
+                    assert!(got == want, "fold of {fan}, {at}");
+                }
+
+                // The whole layer: every message, and the claim it leaves.
+                // Its claim is the true one, as the prover's own checks ask.
+                let eq_lo = eq_table(&claim.point[..shape.skip]);
+                let pi = projection(&claim.mu);
+                claim.value = (0..PRODUCT_BITS).fold(E::ZERO, |a, c| {
+                    a ^ pi[c] * per_pack.iter().zip(&eq_lo).fold(E::ZERO, |a, (v, &e)| a ^ e * v[c])
+                });
+                let (got, want) = both(|| {
+                    let mut t = BinTranscript::new(b"passes");
+                    let (proof, next) = prove_layer_with(&trace, None, layer + 1, shape, &claim, &mut t);
+                    (proof, next, t.challenge_field::<E>())
+                });
+                assert!(got == want, "the layer, {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_kernels_at_192_bits_are_the_common_passes() {
+        passes_agree::<BinExt192>(192);
+    }
+
+    #[test]
+    fn the_kernels_at_320_bits_are_the_common_passes() {
+        passes_agree::<BinExt>(320);
     }
 
     #[test]

@@ -17,11 +17,12 @@
 //!
 //! The scheme, its layout tables ([`SLOT`], [`SPLIT`]) and the transposes are leanVM's
 //! `products_gfni` (github.com/leanEthereum/leanVM, `crates/prover/keccak_gkr`, MIT/Apache-2.0,
-//! after hashmancer-keccak's GFNI kernels), there at 24-byte weights; here a weight is 40 bytes.
+//! after hashmancer-keccak's GFNI kernels), there at 24-byte weights; here a weight is an element of
+//! either challenge field, `B` bytes: 40 at `GF(2^320)`, 24 at `GF(2^192)`.
 
 use core::arch::x86_64::*;
 
-use dsig_binfield::{BinExt, GF2_64};
+use dsig_binfield::{ChallengeField, GF2_64};
 use dsig_field::keccak::bitsliced::Block;
 
 use crate::gf2p8::{byte_map, powers, value_at};
@@ -34,8 +35,8 @@ pub(crate) const PACKS: usize = 2 * PACK;
 const PAYLOAD_BITS: usize = 8 * POINTS * PACKS;
 /// Staged registers per active lane byte: 32 column bytes each.
 const STAGED: usize = PAYLOAD_BITS / 32;
-/// Bytes of a weight.
-const WEIGHT_BYTES: usize = 40;
+/// Bytes of the widest weight, the chunks [`ProductSums::accumulate_512`] names.
+const MAX_WEIGHT_BYTES: usize = 40;
 const BITS: usize = 1600;
 const _: () = assert!(PRODUCT_BITS <= 8 * POINTS && STAGED == 8 * POINTS);
 
@@ -200,7 +201,7 @@ fn tier() -> Option<Tier> {
 
 /// Whether this process runs the outer-product kernel.
 pub(crate) fn available() -> bool {
-    tier().is_some()
+    crate::field::vector() && tier().is_some()
 }
 
 /// Where staged register `r` of active lane byte `a` lies (`n_active` active lane bytes): the pairs
@@ -210,11 +211,11 @@ const fn staged_index(r: usize, a: usize, n_active: usize) -> usize {
     2 * ((r / 2) * n_active + a) + r % 2
 }
 
-/// The 40 matrices of a lane byte's weights: `M_b` maps a column byte (bit `i` = position
+/// The `B` matrices of a lane byte's weights: `M_b` maps a column byte (bit `i` = position
 /// `COLUMN_BIT_POSITION[i]`) to byte `b` of the sum of the weights it selects; output bit `i` is
 /// matrix byte `7 - i`, whose bit `k` is bit `8 b + i` of `w[COLUMN_BIT_POSITION[k]]`.
-fn lane_byte_matrices(w: &[BinExt]) -> [u64; WEIGHT_BYTES] {
-    let bit = |w: BinExt, n: usize| (w.0[n / 64].0 >> (n % 64)) as u8 & 1;
+fn lane_byte_matrices<E: ChallengeField, const B: usize>(w: &[E]) -> [u64; B] {
+    let bit = |w: E, n: usize| (w.words()[n / 64].0 >> (n % 64)) as u8 & 1;
     core::array::from_fn(|b| {
         (0..8).fold(0u64, |m, i| {
             let row = (0..8).fold(0u8, |row, k| row | bit(w[COLUMN_BIT_POSITION[k]], 8 * b + i) << k);
@@ -225,28 +226,30 @@ fn lane_byte_matrices(w: &[BinExt]) -> [u64; WEIGHT_BYTES] {
 
 /// One layer's product sums by outer products: the weights' matrices, in the order the blocks
 /// visit the lane bytes.
-pub(crate) struct ProductSums {
+pub(crate) struct ProductSums<const B: usize> {
     /// Row bytes `(y, z / 8)` with a nonzero weight, and the mask of their active lanes `x`.
     row_bytes: Vec<(u8, u8, u8)>,
     /// The active lane bytes' matrices, in the order the row bytes visit them.
-    matrices: Vec<[u64; WEIGHT_BYTES]>,
+    matrices: Vec<[u64; B]>,
 }
 
 /// A thread's buffers.
-pub(crate) struct Scratch {
+pub(crate) struct Scratch<const B: usize> {
     staged: Vec<V>,
     acc: Vec<V>,
     /// Per payload bit, the bytes of its weighted sum.
-    out: Vec<[u8; WEIGHT_BYTES]>,
+    out: Vec<[u8; B]>,
 }
 
-impl ProductSums {
-    pub(crate) fn new(weights: &[BinExt]) -> Self {
+impl<const B: usize> ProductSums<B> {
+    /// From the weights, elements of `B` bytes.
+    pub(crate) fn new<E: ChallengeField>(weights: &[E]) -> Self {
+        const { assert!(E::BYTES == B && B % 8 == 0 && B <= MAX_WEIGHT_BYTES) };
         assert!(weights.len() >= BITS);
-        let lane_bytes: Vec<Option<[u64; WEIGHT_BYTES]>> = (0..BITS / 8)
+        let lane_bytes: Vec<Option<[u64; B]>> = (0..BITS / 8)
             .map(|o| {
                 let w = &weights[8 * o..8 * o + 8];
-                w.iter().any(|&x| x != BinExt::ZERO).then(|| lane_byte_matrices(w))
+                w.iter().any(|&x| x != E::ZERO).then(|| lane_byte_matrices(w))
             })
             .collect();
         let mut row_bytes = Vec::new();
@@ -264,20 +267,20 @@ impl ProductSums {
         Self { row_bytes, matrices }
     }
 
-    pub(crate) fn scratch(&self) -> Scratch {
+    pub(crate) fn scratch(&self) -> Scratch<B> {
         // SAFETY: an all-zero `__m256i` is a valid value.
         let zero: V = unsafe { core::mem::zeroed() };
         Scratch {
             staged: vec![zero; STAGED * self.matrices.len().max(1)],
-            acc: vec![zero; STAGED * WEIGHT_BYTES],
-            out: vec![[0u8; WEIGHT_BYTES]; PAYLOAD_BITS],
+            acc: vec![zero; STAGED * B],
+            out: vec![[0u8; B]; PAYLOAD_BITS],
         }
     }
 
     /// The weighted value-bit sums of a block (`bs`: its eight blocks of 64 instances of `u = L(A)`):
     /// `sum over j of weights[j] * bit t of the value of product(q, j) at point i`, for pack `q` of
     /// the block, as `(q, 8 i + t, sum)` in [`Scratch::sum`].
-    pub(crate) fn block_sums(&self, s: &mut Scratch, bs: &[&Block]) {
+    pub(crate) fn block_sums(&self, s: &mut Scratch<B>, bs: &[&Block]) {
         assert_eq!(bs.len(), PACKS * PACK / 64, "a block is eight words a position");
         // SAFETY: `available` found the tier's features on this CPU.
         unsafe {
@@ -289,30 +292,17 @@ impl ProductSums {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
-    unsafe fn block_sums_512(&self, s: &mut Scratch, bs: &[&Block]) {
+    unsafe fn block_sums_512(&self, s: &mut Scratch<B>, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
             self.stage_512(bs, &mut s.staged, n_active);
-            self.accumulate_512::<5>(&s.staged, n_active, &mut s.acc);
-            to_bytes(&s.acc, &mut s.out);
-        }
-    }
-
-    /// Prototype, unproved, for timing only: [`Self::block_sums`] with three weight chunks of eight
-    /// bytes instead of five, the work of 24-byte (192-bit) weights. Its sums are not a layer's.
-    #[cfg(test)]
-    #[target_feature(enable = "avx512f,avx512bw,gfni,avx2")]
-    pub(crate) unsafe fn block_sums_narrow_512(&self, s: &mut Scratch, bs: &[&Block]) {
-        unsafe {
-            let n_active = self.matrices.len();
-            self.stage_512(bs, &mut s.staged, n_active);
-            self.accumulate_512::<3>(&s.staged, n_active, &mut s.acc);
+            self.accumulate_512(&s.staged, n_active, &mut s.acc);
             to_bytes(&s.acc, &mut s.out);
         }
     }
 
     #[target_feature(enable = "avx2,gfni")]
-    unsafe fn block_sums_256(&self, s: &mut Scratch, bs: &[&Block]) {
+    unsafe fn block_sums_256(&self, s: &mut Scratch<B>, bs: &[&Block]) {
         unsafe {
             let n_active = self.matrices.len();
             self.stage(bs, &mut s.staged, n_active);
@@ -394,14 +384,14 @@ impl ProductSums {
         }
     }
 
-    /// Phase 2 on 256-bit registers: per staged register, every active lane byte through its 40
+    /// Phase 2 on 256-bit registers: per staged register, every active lane byte through its `B`
     /// matrices, eight accumulators at a time.
     #[inline(always)]
     unsafe fn accumulate_256(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
         unsafe {
-            assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * WEIGHT_BYTES);
+            assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * B);
             for r in 0..STAGED {
-                for b0 in (0..WEIGHT_BYTES).step_by(8) {
+                for b0 in (0..B).step_by(8) {
                     let mut a8 = [_mm256_setzero_si256(); 8];
                     for a in 0..n_active {
                         let column = *staged.get_unchecked(staged_index(r, a, n_active));
@@ -412,7 +402,7 @@ impl ProductSums {
                         }
                     }
                     for o in 0..8 {
-                        acc[r * WEIGHT_BYTES + b0 + o] = a8[o];
+                        acc[r * B + b0 + o] = a8[o];
                     }
                 }
             }
@@ -423,27 +413,29 @@ impl ProductSums {
     /// byte through eight of its matrices at a time ([`accumulate_chunk`]), the accumulators in
     /// registers, two lane bytes per three-way XOR.
     #[inline(always)]
-    unsafe fn accumulate_512<const CHUNKS: usize>(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
+    unsafe fn accumulate_512(&self, staged: &[V], n_active: usize, acc: &mut [V]) {
         unsafe {
-            assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * WEIGHT_BYTES);
+            assert!(staged.len() >= STAGED * n_active && acc.len() >= STAGED * B);
             for pair in 0..STAGED / 2 {
                 let columns = staged.as_ptr().add(staged_index(2 * pair, 0, n_active));
-                accumulate_chunk::<0>(columns, &self.matrices, pair, acc);
-                accumulate_chunk::<8>(columns, &self.matrices, pair, acc);
-                accumulate_chunk::<16>(columns, &self.matrices, pair, acc);
-                if CHUNKS > 3 {
-                    accumulate_chunk::<24>(columns, &self.matrices, pair, acc);
-                    accumulate_chunk::<32>(columns, &self.matrices, pair, acc);
-                }
+                accumulate_chunk::<0, B>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<8, B>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<16, B>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<24, B>(columns, &self.matrices, pair, acc);
+                accumulate_chunk::<32, B>(columns, &self.matrices, pair, acc);
             }
         }
     }
 }
 
 /// Weight bytes `B0 .. B0 + 8` of [`ProductSums::accumulate_512`]'s pair `pair`: `columns` the pair's
-/// registers of lane byte 0 (lane byte `a`'s at `2 a` registers further).
+/// registers of lane byte 0 (lane byte `a`'s at `2 a` registers further). Nothing where the weight
+/// has no such bytes.
 #[inline(always)]
-unsafe fn accumulate_chunk<const B0: usize>(columns: *const V, matrices: &[[u64; WEIGHT_BYTES]], pair: usize, acc: &mut [V]) {
+unsafe fn accumulate_chunk<const B0: usize, const B: usize>(columns: *const V, matrices: &[[u64; B]], pair: usize, acc: &mut [V]) {
+    if B0 >= B {
+        return;
+    }
     unsafe {
         let n_active = matrices.len();
         let mut sums = [_mm512_setzero_si512(); 8];
@@ -468,31 +460,35 @@ unsafe fn accumulate_chunk<const B0: usize>(columns: *const V, matrices: &[[u64;
         }
         // The low half is staged register `2 pair`, the high one `2 pair + 1`.
         for b in 0..8 {
-            acc[2 * pair * WEIGHT_BYTES + B0 + b] = _mm512_castsi512_si256(sums[b]);
-            acc[(2 * pair + 1) * WEIGHT_BYTES + B0 + b] = _mm512_extracti64x4_epi64::<1>(sums[b]);
+            acc[2 * pair * B + B0 + b] = _mm512_castsi512_si256(sums[b]);
+            acc[(2 * pair + 1) * B + B0 + b] = _mm512_extracti64x4_epi64::<1>(sums[b]);
         }
     }
 }
 
-impl Scratch {
-    /// The block's weighted sum of bit `t` of pack `q`'s value at point `i` (`bit = 8 i + t`), as
-    /// limbs.
+impl<const B: usize> Scratch<B> {
+    /// The block's weighted sum of bit `t` of pack `q`'s value at point `i` (`bit = 8 i + t`), an
+    /// element of `B` bytes.
     #[inline]
-    pub(crate) fn sum(&self, q: usize, bit: usize) -> BinExt {
+    pub(crate) fn sum<E: ChallengeField>(&self, q: usize, bit: usize) -> E {
         let b = &self.out[SLOT[q][bit] as usize];
-        BinExt(core::array::from_fn(|k| GF2_64(u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap()))))
+        let mut sum = E::ZERO;
+        for (word, bytes) in sum.words_mut().iter_mut().zip(b.chunks_exact(8)) {
+            *word = GF2_64(u64::from_le_bytes(bytes.try_into().expect("eight bytes")));
+        }
+        sum
     }
 }
 
 /// The accumulators as bytes: register `r`'s accumulator `b`, byte `n`, is byte `b` of payload bit
 /// `32 r + n`'s sum.
 #[inline(always)]
-unsafe fn to_bytes(acc: &[V], out: &mut [[u8; WEIGHT_BYTES]]) {
+unsafe fn to_bytes<const B: usize>(acc: &[V], out: &mut [[u8; B]]) {
     unsafe {
         let mut bytes = [0u8; 32];
         for r in 0..STAGED {
-            for b in 0..WEIGHT_BYTES {
-                _mm256_storeu_si256(bytes.as_mut_ptr().cast(), acc[r * WEIGHT_BYTES + b]);
+            for b in 0..B {
+                _mm256_storeu_si256(bytes.as_mut_ptr().cast(), acc[r * B + b]);
                 for n in 0..32 {
                     out[32 * r + n][b] = bytes[n];
                 }
@@ -619,12 +615,12 @@ unsafe fn stage_lane_byte(e0: &[[V; POINTS]; 8], e1: &[[V; POINTS]; 8], e2: &[[V
 
 /// Per pack of a group, the product polynomial's coefficients from its value-bit sums
 /// (`sums[k][8 i + t]`).
-pub(crate) fn coefficients(sums: &[[BinExt; 8 * POINTS]]) -> Vec<[BinExt; PRODUCT_BITS]> {
+pub(crate) fn coefficients<E: ChallengeField>(sums: &[[E; 8 * POINTS]]) -> Vec<[E; PRODUCT_BITS]> {
     sums.iter()
         .map(|bits| {
             core::array::from_fn(|n| {
                 let mut mask = CRT[n];
-                let mut c = BinExt::ZERO;
+                let mut c = E::ZERO;
                 while mask != 0 {
                     c ^= bits[mask.trailing_zeros() as usize];
                     mask &= mask - 1;
