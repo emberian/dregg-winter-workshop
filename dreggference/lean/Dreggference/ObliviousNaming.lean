@@ -9,37 +9,31 @@ import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `Dreggference.ObliviousNaming` — 1-Step Zero-Reveal Coordinator-Free Oblivious Naming & EpochPIR
+# The oblivious name directory
 
-Single-source Lean 4 specification, `Dsig.Compiler.SlabDsl` (`SLBC`) 1-step zero-reveal ZK circuit,
-coordinator-free `SortedGapTree` + L1 forced-inclusion state machine, `BsgsSubringEngine` EpochPIR
-bucket coverage and Merkle existence/non-existence soundness, non-reflexive `pRHL` privacy proofs,
-Sprague–Miller `PetnameBook` invariants, and negative `#tooth` refuters.
+A name is registered under `name_key`, a digest of the name, by one zero-knowledge proof. The proof
+shows that the hidden name is well formed, so no later step publishes the name.
 
-## Architectural Breakthrough: Why Zero `Reveal` Step Is Needed
-Classical on-chain registries required `Commit → Reveal` solely because they published cleartext
-names on-chain to validate ASCII/length syntax. Here:
-1. **`obliviousNameCircuit` (Single-Source `SLBC`):** Proves in zero knowledge in ONE step:
-   - Secret 64-byte zero-padded name has length `3 ≤ L ≤ 63`, every active byte `i < L` is in
-     `[a-z0-9-]`, no leading `'-'` (`byte 0 ≠ 0x2D`), no trailing `'-'` (`byte (L - 1) ≠ 0x2D`),
-     and every inactive byte `i ≥ L` is strictly `0x00`.
-   - `name_key : Digest50 = TurboSHAKE256("DRGNAME/KEY/v1" || le8(L) || name64, 0x1F)[0..50]`.
-   - FaceID-PRF ownership binding (`pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)` and
-     `auth_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guardian_policy_root)`).
-   - Single-use `fee_nullifier` (`"DRGNAME/FEENF/v1"`) and tamper-proof `action_digest`
-     (`"DRGNAME/ACT/v1"`) binding `record_ct_digest`, `new_owner_auth_root`, `lease_era`, and
-     `action_kind ∈ {0 (Register), 1 (Update)}` (`action_kind = 0 → new_owner_auth_root = auth_root`).
-2. **Coordinator-Free `SortedGapTree` + L1 Forced-Inclusion Box (`zero_reveal_name_syntax_and_gap_uniqueness_sound`):**
-   Zero privileged coordinator; `PartitionsDomain` prevents duplicate `name_key`, and L1
-   forced-inclusion blocks any epoch advance past `enqueuedSlot + forceWindow` while providing
-   permissionless `drainForcedOne` progress.
-3. **Zero-Leak EpochPIR Lookup + Gap-Verified Non-Existence (`pir_lookup_gap_verifies_existence_and_nonexistence`,
-   `directory_zone_non_enumerable_pRHL`, `pir_query_zero_leak_pRHL`):**
-   Every key's witnessing gap leaf (existence `lo = k` or non-existence `lo < k < hi`) is guaranteed
-   to overlap its top-`b`-bit PIR bucket; Merkle openings against `DirectoryRoot` cryptographically
-   authenticate existence and non-existence with mutual exclusion; non-reflexive `PrhlTriple`
-   bijection couplings prove exact `0` distinguishing advantage against zone enumeration and untrusted
-   PIR mirror observation.
+1. **The circuit** `obliviousNameCircuit` (`SLBC`, compiled from `obliviousNameBody`).
+   `obliviousNameCircuit_sound`: a satisfying trace holds a 64-byte zero-padded name of length
+   `3 ≤ L ≤ 63` over `[a-z0-9-]` with no hyphen at either end, and
+   * `name_key = TurboSHAKE256("DRGNAME/KEY/v1" || le8(L) || name64, 0x1F)[0..50]`;
+   * `auth_root = H("DRGOWN/v1" || H("DRGPOOL5/PK/v1" || sk_spend) || guardian_policy_root)`;
+   * `fee_nullifier` (`"DRGNAME/FEENF/v1"`) and `action_digest` (`"DRGNAME/ACT/v1"`) over the record
+     digest, the new owner, the lease era and the action kind (0 registers, 1 updates; a registration
+     keeps `new_owner_auth_root = auth_root`).
+2. **The directory** (`DirectoryState`): the gaps between registered keys, a sealed entry for each key,
+   the spent fee nullifiers and a forced-inclusion queue. `DirectoryInv` holds at genesis and after every
+   transaction, drain, batch and epoch (`Reachable.inv`); a key is registered at most once, and an
+   epoch does not close over an overdue queue item.
+3. **Privacy in ideal models**: `directory_zone_non_enumerable_pRHL` for salted names under a uniform
+   salt, `pir_query_zero_leak_pRHL` for a query under a one-time pad. Neither is a statement about a
+   hash or about RLWE. The key of a global handle can be tested against a dictionary of guesses
+   (`globalHandle_dictionary_test`).
+4. **Petnames**: a local book in which skeletons, owners and name keys are each unique.
+
+`Dreggference.ObliviousNamingLookup` has the directory's commitment and what a light client learns from
+an opening of it.
 -/
 
 namespace Dreggference.ObliviousNaming
@@ -58,7 +52,7 @@ open Dsig.Spine.StatelessGapAndClockWheel
 
 set_option autoImplicit false
 
-/-! ## 1. Canonical Name Syntax, Domain Tags, & 1-Block `TurboSHAKE256` Specifications -/
+/-! ## 1. Name syntax, domain tags and one-block digests -/
 
 /-- Minimum canonical name length (`3` ASCII bytes). -/
 def nameMinLen : Nat := 3
@@ -206,7 +200,7 @@ theorem naming_preimages_fit_one_block
   have h6 : actionTag.length = 14 := rfl
   omega
 
-/-! ## 2. Single-Source Law #1 `SlabM` 1-Step Zero-Reveal ZK Circuit (`obliviousNameCircuit`) -/
+/-! ## 2. The circuit -/
 
 /-- Byte-lane LSB mask `0x0101_0101_0101_0101`. -/
 def mask01 : BitVec 64 := 0x0101010101010101#64
@@ -248,8 +242,7 @@ def swarByteHyphen (b : UInt8) : Bool :=
   let q7 := b.toBitVec.getLsbD 7
   (((!q7) && (!q6)) && (q5 && (!q4))) && ((q3 && q2) && ((!q1) && q0))
 
-/-- Exhaustive kernel-checked verification over all 256 byte values: the SWAR boolean formulas
-match `isCanonicalNameByte` and `b == 0x2D` identically! -/
+/-- The bit-plane formulas agree with `isCanonicalNameByte` and `b == 0x2D` on all 256 byte values. -/
 theorem swarByte_equiv_all256 :
     ∀ b : UInt8, swarByteValid b = isCanonicalNameByte b ∧ swarByteHyphen b = (b == 0x2D) := by
   decide
@@ -1207,7 +1200,7 @@ theorem checkNameSyntax64W_sound (w : Nat → BitVec 64) (nameWords : WVec 8) (n
     · exact hoff _ _ _ hM5 hL5eq i hi hmod
     · exact hoff _ _ _ hM6 hL6eq i hi hmod
     · exact hoff7 _ _ hM7 hL7Row i hi hmod
-  -- Show `(nameLen.val w).toNat = L` using `checkNameSyntax64W_sound_aux`!
+  -- Show `(nameLen.val w).toNat = L` using `checkNameSyntax64W_sound_aux`.
   have hBits := checkNameSyntax64W_sound_aux
     (ac0.val w) (ac1.val w) (ac2.val w) (ac3.val w) (ac4.val w) (ac5.val w) (ac6.val w) (ac7.val w)
     (ls0.val w) (ls1.val w) (ls2.val w) (ls3.val w) (ls4.val w) (ls5.val w) (ls6.val w) (ls7.val w)
@@ -1331,7 +1324,7 @@ theorem checkNameSyntax64W_sound (w : Nat → BitVec 64) (nameWords : WVec 8) (n
     · exact (hW6 ((L - 1) % 8) (Nat.mod_lt _ (by decide))).2.2.1 hLastT
     · exact (hW7 ((L - 1) % 8) (Nat.mod_lt _ (by decide))).2.2.1 hLastT
 
-/-- Wire handles returned by `obliviousNameBody` (zero hardcoded magic offsets). -/
+/-- The wires `obliviousNameBody` allocates, by name. -/
 structure ObliviousNameHandles where
   pubNameKey        : WVec 7
   pubAuthRoot       : WVec 4
@@ -1363,7 +1356,7 @@ def wvecSingle (x : WWord) : WVec 1 := ⟨[x], rfl⟩
 @[simp] theorem wvecSingle_vals (x : WWord) (w : Nat → BitVec 64) :
     (wvecSingle x).vals w = [x.val w] := rfl
 
-/-- Exact 33-word public I/O list for `obliviousNameCircuit`. -/
+/-- The 33 public words, in order. -/
 def mkNamingPubIo
     (nameKey authRoot newOwnerRoot directoryScope feeNullifier recordCtDigest : List (BitVec 64))
     (leaseEra actionKind : BitVec 64)
@@ -1371,9 +1364,9 @@ def mkNamingPubIo
   nameKey ++ authRoot ++ newOwnerRoot ++ directoryScope ++ feeNullifier ++ recordCtDigest ++
     [leaseEra, actionKind] ++ actionDigest
 
-/-- Single-source `SlabM` builder for the 1-Step Zero-Reveal Registration & Unlinkable Update ZK circuit. -/
+/-- The circuit of a registration or an update. -/
 def obliviousNameBody : SlabM ObliviousNameHandles := do
-  -- Public I/O (33 words total; zero cleartext name bytes!)
+  -- Public words (33); none holds a byte of the name.
   let pubNameKey ← allocPubVec 7
   let pubAuthRoot ← allocPubVec 4
   let pubNewOwnerRoot ← allocPubVec 4
@@ -1403,7 +1396,7 @@ def obliviousNameBody : SlabM ObliviousNameHandles := do
   let nkTail ← andLinW (nkState.words.getD 6 ⟨0⟩).lin (SlabLin.const 0xFFFF#64)
   let nkComputed : WVec 7 := ⟨nkState.words.take 6 ++ [nkTail], by simp [nkState.len_eq]⟩
   assertEqVec pubNameKey nkComputed
-  -- 4. FaceID-PRF ownership auth root: `pk_prf = H(sk_spend)`, `auth_root = H(pk_prf || guardianRoot)`.
+  -- 4. Owner root: `pk_prf = H(sk_spend)`, `auth_root = H(pk_prf || guardianRoot)`.
   let pkPrf ← turboShake1BlockW pkPrfTag privSkSpend namingDomain
   let authRoot ← turboShake1BlockW ownerRootTag (wvecAppend pkPrf privGuardianRoot) namingDomain
   assertEqVec pubAuthRoot authRoot
@@ -1414,7 +1407,7 @@ def obliviousNameBody : SlabM ObliviousNameHandles := do
       (wvecAppend (wvecSingle privFeeNonce) (wvecSingle pubActionKind))
   let nfComputed ← turboShake1BlockW feeNullifierTag nfMsg namingDomain
   assertEqVec pubFeeNullifier nfComputed
-  -- 6. Tamper-proof action digest binding `(record_ct_digest, new_owner_auth_root, fee_nullifier, lease_era, action_kind)`.
+  -- 6. Action digest over `(record_ct_digest, new_owner_auth_root, fee_nullifier, lease_era, action_kind)`.
   let actMsg : WVec 14 :=
     wvecAppend (wvecAppend (wvecAppend pubRecordCtDigest pubNewOwnerRoot) pubFeeNullifier)
       (wvecAppend (wvecSingle pubLeaseEra) (wvecSingle pubActionKind))
@@ -1425,13 +1418,13 @@ def obliviousNameBody : SlabM ObliviousNameHandles := do
       pubRecordCtDigest, pubLeaseEra, pubActionKind, pubActionDigest,
       privNameWords, privNameLen, privSkSpend, privGuardianRoot, privFeeNonce, privIsUpdateMask }
 
-/-- The compiled single-source `SlabCircuit` for 1-Step Zero-Reveal Naming (`SLBC` v1). -/
+/-- The compiled circuit. -/
 def obliviousNameCircuit : SlabCircuit := SlabM.build obliviousNameBody
 
-/-- Canonical `SLBC` binary bytes emitted directly from Lean (`Single-Source Law #1`). -/
+/-- Its `SLBC` v1 bytes, `oblivious_name_v1.slbc`. -/
 def obliviousNameSlbc : ByteArray := encodeSlabCircuitSlbc obliviousNameCircuit
 
-/-- Exact extracted witness validity predicate guaranteed by `obliviousNameCircuit`. -/
+/-- What a satisfying trace of `obliviousNameCircuit` holds. -/
 structure ValidZeroRevealOpening
     (nameKey authRoot newOwnerRoot directoryScope feeNullifier recordCtDigest : List (BitVec 64))
     (leaseEra actionKind : BitVec 64) (actionDigest : List (BitVec 64)) where
@@ -1602,11 +1595,10 @@ theorem obliviousNameBody_pubSound (w : Nat → BitVec 64) :
     hRegOwner := hRegEq
   }⟩⟩
 
-/-- **Main 1-Step Zero-Reveal Circuit Soundness (`obliviousNameCircuit_sound`):**
-Every trace `w` satisfying `obliviousNameCircuit.Sat pubIo w` for a public 33-word statement
-extracts a valid canonical `3..=63`-byte lowercase `[a-z0-9-]` name (zero leading/trailing `-`,
-zero trailing garbage), exact 50-byte `name_key`, exact FaceID-PRF `owner_auth_root`, exact
-`fee_nullifier`, exact `action_digest`, and register/update authorization binding. -/
+/-- **What the circuit proves.** A trace that satisfies `obliviousNameCircuit` for 33 public words
+holds a name of 3 to 63 bytes over `[a-z0-9-]` with no hyphen at either end and zero padding, whose key
+is `nameKey`, and secrets whose owner root, fee nullifier and action digest are the public ones. The
+length hypotheses hold of every statement Rust's `to_pub_io` packs. -/
 theorem obliviousNameCircuit_sound
     (nameKey authRoot newOwnerRoot directoryScope feeNullifier recordCtDigest : List (BitVec 64))
     (leaseEra actionKind : BitVec 64) (actionDigest : List (BitVec 64))
@@ -1654,7 +1646,7 @@ private theorem slabSoundPub_pubLen {α : Type} {m : SlabM α} {w : Nat → BitV
   simp only [List.length_map] at hlen
   exact ⟨hlen.trans (hk _), rfl, rfl⟩
 
-/-- Exact structural shape of `obliviousNameCircuit` (33 public words, no lookups). -/
+/-- 33 public words and no lookups. -/
 theorem obliviousNameCircuit_shape :
     obliviousNameCircuit.pubIoWords.length = 33 ∧
     obliviousNameCircuit.shoutTables = [] ∧
@@ -1665,18 +1657,16 @@ theorem obliviousNameCircuit_shape :
 -- The naming circuit has AND rows only.
 #guard obliviousNameCircuit.mulRows.isEmpty
 
-/-! ## 3. Coordinator-Free `SortedGapTree` Directory + L1 Forced-Inclusion Anti-Censorship
-(Reuses single-source `GapLeaf`, `PartitionsDomain`, `InSomeGap`, `applyGapSplit`, and
-`applyGapSplit_preserves_partition` from `Dsig.Spine.StatelessGapAndClockWheel` — `AUDIT_W5_09 F3`!) -/
+/-! ## 3. The directory
 
-/-- Canonical 400-bit maximum sentinel key `2^400 - 1` matching `Digest50.max`. -/
+Gap leaves, their partition of the key space and the split of a gap are those of
+`Dsig.Spine.StatelessGapAndClockWheel`. -/
+
+/-- The largest key, `2^400 - 1` (`KEY_MAX`): a sentinel, never registered. -/
 def maxKey400 : Nat := 2 ^ 400 - 1
 
-/-- Explicit 4-mode PKI & privacy taxonomy for DreggOS oblivious naming (`AUDIT_W5_09 C1`).
-Separates secret-salted dead drops (`scopedSecret`, the ONLY mode providing offline dictionary
-non-enumerability), SDSI reader-encrypted relative names (`scopedPublic`), PQ-TLS 1.3
-(`X25519MLKEM768`) web-attested domains (`webAttested`), and pseudonymous public-existence global
-handles (`globalHandle`, 0-leak EpochPIR reads with ClockWheel lease expiry). -/
+/-- How a directory key is derived: under a secret salt, under an owner's root, for a domain proved by
+a TLS attestation, or from the handle alone. -/
 inductive NamingScopeMode where
   | scopedSecret (secretSalt : Nat) (label : List UInt8)
   | scopedPublic (ownerRoot : Nat) (label : List UInt8)
@@ -1684,25 +1674,26 @@ inductive NamingScopeMode where
   | globalHandle (handle : List UInt8)
   deriving DecidableEq, Repr
 
-/-- Only `scopedSecret` supplies fresh 256-bit secret salt entropy resisting offline dictionary
-enumeration of published directory keys (`AUDIT_W5_09 C1`). -/
+/-- Only a secret salt keeps a published key from being tested against a dictionary of guesses. -/
 def NamingScopeMode.hasOfflineEntropy : NamingScopeMode → Bool
   | .scopedSecret _ _ => true
   | .scopedPublic _ _ => false
   | .webAttested _ _ => false
   | .globalHandle _ => false
 
-/-- Sealed directory entry committed on-chain (`0` cleartext name bytes). -/
+/-- A directory entry. `controller` commits to the principal who may update a scoped name; it is 0 for
+the names that a zero-knowledge transaction registers or updates. -/
 structure SealedEntry where
   nameKey       : Nat
+  controller    : Nat
   ownerAuthRoot : Nat
   ctDigest      : Nat
   leaseEra      : Nat
   recordSeq     : Nat
   deriving DecidableEq, Repr
 
-/-- A self-verifying 1-step zero-reveal transaction (`Register` or `Update`), binding
-`expectedRecordSeq` for strict compare-and-swap update ordering (`AUDIT_W5_09 M2`). -/
+/-- A registration or an update. `expectedRecordSeq` must be the entry's sequence number, so an update is
+good once. -/
 structure ZeroRevealTx where
   isUpdate          : Bool
   nameKey           : Nat
@@ -1712,19 +1703,16 @@ structure ZeroRevealTx where
   feeNullifier      : Nat
   leaseEra          : Nat
   expectedRecordSeq : Nat
-  /-- Witness flag (discharged directly from `obliviousNameCircuit.Sat` via [`VerifiedZeroRevealTx`]). -/
+  /-- The receiver's verdict on the proof. `VerifiedZeroRevealTx.toTx` sets it from a satisfying trace. -/
   zkValid           : Bool
   deriving DecidableEq, Repr
 
-/-- Little-endian natural number decoded from a list of 64-bit words (`words[0] + 2^64 * words[1] + ...`). -/
+/-- The natural number of little-endian 64-bit words. -/
 def wordsToNat : List (BitVec 64) → Nat
   | [] => 0
   | w :: ws => w.toNat + (2 ^ 64) * wordsToNat ws
 
-/-- **Circuit-Verified 1-Step Zero-Reveal Transaction (`VerifiedZeroRevealTx`, `AUDIT_W5_09 H8`).**
-Eliminates the bare `zkValid : Bool` oracle by carrying an actual satisfying trace `w` of the
-single-source `obliviousNameCircuit` (`SlabCircuit.Sat`) directly alongside the public I/O words,
-so every accepted transition inherits `obliviousNameCircuit_sound`! -/
+/-- A transaction with a satisfying trace of `obliviousNameCircuit` for its public words. -/
 structure VerifiedZeroRevealTx where
   nameKeyWords      : List (BitVec 64)
   authRootWords     : List (BitVec 64)
@@ -1748,8 +1736,7 @@ structure VerifiedZeroRevealTx where
     (mkNamingPubIo nameKeyWords authRootWords newOwnerRootWords dirScopeWords feeNullifierWords
       ctDigestWords leaseEraWord actionKindWord actionDigestWords) trace
 
-/-- Project a circuit-verified [`VerifiedZeroRevealTx`] into a [`ZeroRevealTx`] whose `zkValid = true`
-is backed by an actual `obliviousNameCircuit.Sat` witness rather than a boolean assumption! -/
+/-- The directory transaction of a circuit-checked one. -/
 def VerifiedZeroRevealTx.toTx (vtx : VerifiedZeroRevealTx) : ZeroRevealTx where
   isUpdate := vtx.actionKindWord == 1#64
   nameKey := wordsToNat vtx.nameKeyWords
@@ -1761,14 +1748,14 @@ def VerifiedZeroRevealTx.toTx (vtx : VerifiedZeroRevealTx) : ZeroRevealTx where
   expectedRecordSeq := vtx.expectedRecordSeq
   zkValid := true
 
-/-- Pending L1 forced-inclusion box item (timestamped by L1 slot). -/
+/-- A queued transaction and the slot it was queued at. -/
 structure ForcedItem where
   tx           : ZeroRevealTx
   enqueuedSlot : Nat
   deriving DecidableEq, Repr
 
-/-- Coordinator-free directory state combining `SortedGapTree` leaves, sealed records, fee nullifiers,
-and the L1 forced-inclusion box. -/
+/-- The directory. Leaf `i` of `gapLeaves` is slot `i` of the gap tree. Slot 0 starts at the sentinel
+key 0 and slot `i + 1` at the key of `entries[i]` (`DirectoryInv.hSlots`). -/
 structure DirectoryState where
   gapLeaves          : List GapLeaf
   registered         : List Nat
@@ -1780,8 +1767,7 @@ structure DirectoryState where
   epoch              : Nat
   deriving DecidableEq, Repr
 
-/-- Genesis coordinator-free directory state (`[⟨0, 2^400 - 1⟩]`, `forceWindow ≥ 1` matching Rust
-`force_inclusion_window.max(1)` — `AUDIT_W5_09 F3`). -/
+/-- The empty directory: one gap over all keys. The window is at least 1, as in Rust. -/
 def DirectoryState.genesis (forceWindow : Nat) : DirectoryState where
   gapLeaves := [⟨0, maxKey400⟩]
   registered := []
@@ -1792,26 +1778,24 @@ def DirectoryState.genesis (forceWindow : Nat) : DirectoryState where
   forceWindow := max forceWindow 1
   epoch := 0
 
-/-- Find the slot index of the gap leaf `(lo, hi)` strictly containing `k` (`lo < k < hi`). -/
+/-- The slot of the gap that strictly contains `k`. -/
 def findContainingGapIdx? (leaves : List GapLeaf) (k : Nat) : Option Nat :=
   leaves.findIdx? fun g => decide (g.lo < k ∧ k < g.hi)
 
-/-- Lookup a committed sealed entry by `nameKey`. -/
+/-- The entry under `k`. -/
 def findEntry? (entries : List SealedEntry) (k : Nat) : Option SealedEntry :=
   entries.find? fun e => decide (e.nameKey = k)
 
-/-- Update a committed sealed entry in place by `nameKey`. -/
+/-- Put `eNew` in place of the entry under its key. -/
 def replaceEntry (entries : List SealedEntry) (eNew : SealedEntry) : List SealedEntry :=
   entries.map fun e => if e.nameKey = eNew.nameKey then eNew else e
 
-/-- Permissionless 1-step registration or unlinkable update directly into `DirectoryState`
-(zero privileged coordinator signature required!). -/
+/-- Register a key or update its entry. The transaction carries its own authority; there is no operator. -/
 def applyZeroRevealTx (st : DirectoryState) (tx : ZeroRevealTx) : Option DirectoryState :=
   if !tx.zkValid then none
   else if tx.feeNullifier ∈ st.spentFeeNullifiers then none
   else if !(0 < tx.nameKey ∧ tx.nameKey < maxKey400) then none
   else if !tx.isUpdate then
-    -- 1-Step Zero-Reveal Registration (initial sequence must be `0`)
     if tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0 then none
     else
       match findContainingGapIdx? st.gapLeaves tx.nameKey with
@@ -1819,7 +1803,7 @@ def applyZeroRevealTx (st : DirectoryState) (tx : ZeroRevealTx) : Option Directo
       | some idx =>
         let newLeaves := applyGapSplit st.gapLeaves idx tx.nameKey
         let entry : SealedEntry :=
-          ⟨tx.nameKey, tx.authRoot, tx.ctDigest, tx.leaseEra, 0⟩
+          ⟨tx.nameKey, 0, tx.authRoot, tx.ctDigest, tx.leaseEra, 0⟩
         some
           { st with
             gapLeaves := newLeaves
@@ -1827,25 +1811,23 @@ def applyZeroRevealTx (st : DirectoryState) (tx : ZeroRevealTx) : Option Directo
             entries := st.entries ++ [entry]
             spentFeeNullifiers := tx.feeNullifier :: st.spentFeeNullifiers }
   else
-    -- 1-Step Unlinkable Update / Ownership Rotation with strict CAS `expectedRecordSeq` (`M2`)
     match findEntry? st.entries tx.nameKey with
     | none => none
     | some oldE =>
       if oldE.ownerAuthRoot ≠ tx.authRoot ∨ oldE.recordSeq ≠ tx.expectedRecordSeq then none
       else
         let newE : SealedEntry :=
-          ⟨tx.nameKey, tx.newOwnerRoot, tx.ctDigest, tx.leaseEra, oldE.recordSeq + 1⟩
+          ⟨tx.nameKey, 0, tx.newOwnerRoot, tx.ctDigest, tx.leaseEra, oldE.recordSeq + 1⟩
         some
           { st with
             entries := replaceEntry st.entries newE
             spentFeeNullifiers := tx.feeNullifier :: st.spentFeeNullifiers }
 
-/-- Post a valid transaction directly to the L1 forced-inclusion box (bypassing any censoring aggregator). -/
+/-- Queue a transaction for forced inclusion. -/
 def enqueueForced (st : DirectoryState) (tx : ZeroRevealTx) : DirectoryState :=
   { st with forcedBox := st.forcedBox ++ [⟨tx, st.currentSlot⟩] }
 
-/-- Permissionless L1 forced-inclusion drain: pops the head item and applies it if valid
-(invalid/stale items are dropped with an auditable rejection, strictly shrinking `forcedBox`). -/
+/-- Take the head of the queue and apply it; one that is refused is dropped. Anyone may do this. -/
 def drainForcedOne (st : DirectoryState) : Option DirectoryState :=
   match st.forcedBox with
   | [] => none
@@ -1855,8 +1837,7 @@ def drainForcedOne (st : DirectoryState) : Option DirectoryState :=
     | some st' => some st'
     | none => some base
 
-/-- Advance epoch to `newSlot`: **FORBIDDEN (`none`)** if ANY pending item in `forcedBox` has
-reached or passed its L1 forced-inclusion deadline `enqueuedSlot + forceWindow`! -/
+/-- Close the epoch at `newSlot`; refused while a queued item is `forceWindow` slots old. -/
 def finalizeEpoch (st : DirectoryState) (newSlot : Nat) : Option DirectoryState :=
   if newSlot < st.currentSlot then none
   else if st.forcedBox.any (fun item => decide (item.enqueuedSlot + st.forceWindow ≤ newSlot)) then
@@ -1864,16 +1845,67 @@ def finalizeEpoch (st : DirectoryState) (newSlot : Nat) : Option DirectoryState 
   else
     some { st with currentSlot := newSlot, epoch := st.epoch + 1 }
 
-/-- Core directory safety invariant preserved across every permissionless action. -/
+/-- What every reachable directory satisfies: the leaves partition the key space around the registered
+keys, no key is registered twice, and the entries are those of the registered keys, slot by slot. -/
 structure DirectoryInv (st : DirectoryState) : Prop where
-  hPart     : PartitionsDomain maxKey400 st.gapLeaves st.registered
-  hNodup    : st.registered.Nodup
-  hEntryKey : ∀ k, k ∈ st.registered ↔ ∃ e ∈ st.entries, e.nameKey = k
+  hPart  : PartitionsDomain maxKey400 st.gapLeaves st.registered
+  hNodup : st.registered.Nodup
+  hKeys  : st.registered = st.entries.map (·.nameKey)
+  hSlots : st.gapLeaves.map (·.lo) = 0 :: st.entries.map (·.nameKey)
+
+theorem DirectoryInv.mem_registered {st : DirectoryState} (h : DirectoryInv st) (k : Nat) :
+    k ∈ st.registered ↔ ∃ e ∈ st.entries, e.nameKey = k := by rw [h.hKeys, List.mem_map]
 
 theorem directory_genesis_inv (fw : Nat) : DirectoryInv (DirectoryState.genesis fw) where
   hPart := genesis_partitions_domain (by unfold maxKey400; omega)
   hNodup := List.nodup_nil
-  hEntryKey := by intro k; simp [DirectoryState.genesis]
+  hKeys := rfl
+  hSlots := rfl
+
+private theorem applyGapSplit_lo {leaves : List GapLeaf} {idx k : Nat} (h : idx < leaves.length) :
+    (applyGapSplit leaves idx k).map (·.lo) = leaves.map (·.lo) ++ [k] := by
+  unfold applyGapSplit
+  rw [List.getElem?_eq_getElem h]
+  simp only [List.map_append, List.map_set, List.map_cons, List.map_nil]
+  congr 1
+  apply List.ext_getElem (by simp)
+  intro i h1 h2
+  rw [List.getElem_set]
+  split
+  · subst_vars; simp
+  · rfl
+
+/-- **A new entry** in the gap that holds its key keeps the invariant. The other registrations of the
+Rust directory (scoped, web-attested and gate names) do this too. -/
+theorem DirectoryInv.register {st st' : DirectoryState} (h : DirectoryInv st) {idx : Nat} {e : SealedEntry}
+    (hs : ValidGapSplit st.gapLeaves idx e.nameKey)
+    (hg : st'.gapLeaves = applyGapSplit st.gapLeaves idx e.nameKey)
+    (hr : st'.registered = st.registered ++ [e.nameKey]) (he : st'.entries = st.entries ++ [e]) :
+    DirectoryInv st' := by
+  have hb := hs
+  obtain ⟨hIdx, hLo, hHi⟩ := hb
+  have hB := h.hPart.validBounds _ (List.getElem_mem hIdx)
+  have hNew : e.nameKey ∉ st.registered :=
+    (inSomeGap_iff_not_spent h.hPart (by omega) (by omega)).mp ⟨_, List.getElem_mem hIdx, hLo, hHi⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [hg, hr]; exact applyGapSplit_preserves_partition h.hPart hs
+  · rw [hr, List.nodup_append]
+    refine ⟨h.hNodup, by simp, fun a ha b hb hab => ?_⟩
+    rw [List.mem_singleton] at hb
+    exact hNew (hb ▸ hab ▸ ha)
+  · rw [hr, he, List.map_append, h.hKeys]; rfl
+  · rw [hg, he, applyGapSplit_lo hIdx, h.hSlots, List.map_append]; rfl
+
+/-- **A new entry in place of the one under its key** keeps the invariant, whoever authorized it. -/
+theorem DirectoryInv.replace {st st' : DirectoryState} (h : DirectoryInv st) {e : SealedEntry}
+    (hg : st'.gapLeaves = st.gapLeaves) (hr : st'.registered = st.registered)
+    (he : st'.entries = replaceEntry st.entries e) : DirectoryInv st' := by
+  have hk : (replaceEntry st.entries e).map (·.nameKey) = st.entries.map (·.nameKey) := by
+    unfold replaceEntry
+    rw [List.map_map]
+    refine List.map_congr_left fun x _ => ?_
+    by_cases q : x.nameKey = e.nameKey <;> simp [q]
+  exact ⟨hg ▸ hr ▸ h.hPart, hr ▸ h.hNodup, by rw [hr, he, hk, h.hKeys], by rw [hg, he, hk, h.hSlots]⟩
 
 private theorem findIdx?_spec {α : Type} {p : α → Bool} :
     ∀ {xs : List α} {idx : Nat},
@@ -1901,75 +1933,63 @@ private theorem findIdx?_spec {α : Type} {p : α → Bool} :
     obtain ⟨hlt, _, hp⟩ := hgo (x :: xs) 0 idx h
     exact ⟨by simpa using hlt, by simpa using hp⟩
 
+/-- What an accepted transaction did. -/
+theorem applyZeroRevealTx_some {st st' : DirectoryState} {tx : ZeroRevealTx}
+    (h : applyZeroRevealTx st tx = some st') :
+    tx.zkValid = true ∧ tx.feeNullifier ∉ st.spentFeeNullifiers ∧
+    ((tx.isUpdate = false ∧ tx.newOwnerRoot = tx.authRoot ∧ ∃ idx, ValidGapSplit st.gapLeaves idx tx.nameKey ∧
+        st' = { st with
+          gapLeaves := applyGapSplit st.gapLeaves idx tx.nameKey
+          registered := st.registered ++ [tx.nameKey]
+          entries := st.entries ++ [⟨tx.nameKey, 0, tx.authRoot, tx.ctDigest, tx.leaseEra, 0⟩]
+          spentFeeNullifiers := tx.feeNullifier :: st.spentFeeNullifiers }) ∨
+     (tx.isUpdate = true ∧ ∃ old, findEntry? st.entries tx.nameKey = some old ∧
+        old.ownerAuthRoot = tx.authRoot ∧ old.recordSeq = tx.expectedRecordSeq ∧
+        st' = { st with
+          entries := replaceEntry st.entries
+            ⟨tx.nameKey, 0, tx.newOwnerRoot, tx.ctDigest, tx.leaseEra, old.recordSeq + 1⟩
+          spentFeeNullifiers := tx.feeNullifier :: st.spentFeeNullifiers })) := by
+  unfold applyZeroRevealTx at h
+  split at h
+  · nomatch h
+  rename_i hz
+  split at h
+  · nomatch h
+  rename_i hn
+  split at h
+  · nomatch h
+  refine ⟨by simpa using hz, hn, ?_⟩
+  split at h
+  · rename_i hu
+    split at h
+    · nomatch h
+    rename_i ho
+    split at h
+    · nomatch h
+    rename_i idx hf
+    obtain ⟨hi, hp⟩ := findIdx?_spec hf
+    rw [decide_eq_true_eq] at hp
+    exact .inl ⟨by simpa using hu, Classical.byContradiction fun q => ho (.inl q), idx, ⟨hi, hp.1, hp.2⟩,
+      (Option.some.inj h).symm⟩
+  · rename_i hu
+    split at h
+    · nomatch h
+    rename_i old hf
+    split at h
+    · nomatch h
+    rename_i ho
+    exact .inr ⟨by simpa using hu, old, hf, Classical.byContradiction fun q => ho (.inl q),
+      Classical.byContradiction fun q => ho (.inr q), (Option.some.inj h).symm⟩
+
 theorem applyZeroRevealTx_preserves_inv {st st' : DirectoryState} {tx : ZeroRevealTx}
-    (hInv : DirectoryInv st) (hStep : applyZeroRevealTx st tx = some st') :
-    DirectoryInv st' := by
-  unfold applyZeroRevealTx at hStep
-  by_cases hZk : (!tx.zkValid) = true
-  · simp [hZk] at hStep
-  simp only [hZk, Bool.false_eq_true, ↓reduceIte] at hStep
-  by_cases hNf : tx.feeNullifier ∈ st.spentFeeNullifiers
-  · simp [hNf] at hStep
-  simp only [hNf, ↓reduceIte] at hStep
-  by_cases hRng : 0 < tx.nameKey ∧ tx.nameKey < maxKey400
-  · simp only [hRng.1, hRng.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hStep
-    by_cases hUpd : tx.isUpdate = false
-    · simp only [hUpd, Bool.not_false, ↓reduceIte] at hStep
-      by_cases hOwn : tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0
-      · simp [hOwn] at hStep
-      simp only [hOwn, ↓reduceIte] at hStep
-      cases hFind : findContainingGapIdx? st.gapLeaves tx.nameKey with
-      | none => rw [hFind] at hStep; nomatch hStep
-      | some idx =>
-        rw [hFind] at hStep
-        injection hStep with hEq
-        subst hEq
-        obtain ⟨hIdx, hGapB⟩ := findIdx?_spec hFind
-        simp only [decide_eq_true_eq] at hGapB
-        have hSplit : ValidGapSplit st.gapLeaves idx tx.nameKey := ⟨hIdx, hGapB.1, hGapB.2⟩
-        have hNotIn : tx.nameKey ∉ st.registered :=
-          (inSomeGap_iff_not_spent hInv.hPart hRng.1 hRng.2).mp
-            ⟨st.gapLeaves[idx], List.getElem_mem hIdx, hGapB.1, hGapB.2⟩
-        refine ⟨applyGapSplit_preserves_partition hInv.hPart hSplit, ?_, ?_⟩
-        · rw [List.nodup_append]
-          refine ⟨hInv.hNodup, by simp, fun a ha b hb hab => ?_⟩
-          simp only [List.mem_singleton] at hb
-          subst hb; subst hab
-          exact hNotIn ha
-        · intro k
-          simp only [List.mem_append, List.mem_singleton]
-          constructor
-          · intro hk
-            rcases hk with hk | rfl
-            · obtain ⟨e, he, hek⟩ := (hInv.hEntryKey k).mp hk
-              exact ⟨e, Or.inl he, hek⟩
-            · exact ⟨⟨tx.nameKey, tx.authRoot, tx.ctDigest, tx.leaseEra, 0⟩, Or.inr rfl, rfl⟩
-          · rintro ⟨e, he | rfl, rfl⟩
-            · exact Or.inl ((hInv.hEntryKey e.nameKey).mpr ⟨e, he, rfl⟩)
-            · exact Or.inr rfl
-    · have hUpdT : tx.isUpdate = true := by cases h : tx.isUpdate <;> simp_all
-      simp only [hUpdT, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hStep
-      cases hFind : findEntry? st.entries tx.nameKey with
-      | none => rw [hFind] at hStep; nomatch hStep
-      | some oldE =>
-        rw [hFind] at hStep
-        by_cases hAuth : oldE.ownerAuthRoot ≠ tx.authRoot ∨ oldE.recordSeq ≠ tx.expectedRecordSeq
-        · simp [hAuth] at hStep
-        simp only [hAuth, ↓reduceIte, Option.some.injEq] at hStep
-        subst hStep
-        refine ⟨hInv.hPart, hInv.hNodup, ?_⟩
-        intro k
-        rw [hInv.hEntryKey k]
-        constructor
-        · rintro ⟨e, he, rfl⟩
-          refine ⟨if e.nameKey = tx.nameKey then ⟨tx.nameKey, tx.newOwnerRoot, tx.ctDigest, tx.leaseEra, oldE.recordSeq + 1⟩ else e,
-            List.mem_map.mpr ⟨e, he, rfl⟩, ?_⟩
-          by_cases hk : e.nameKey = tx.nameKey <;> simp [hk]
-        · rintro ⟨e', he', rfl⟩
-          obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
-          refine ⟨e, he, ?_⟩
-          by_cases hk : e.nameKey = tx.nameKey <;> simp [hk]
-  · simp [hRng] at hStep
+    (hInv : DirectoryInv st) (hStep : applyZeroRevealTx st tx = some st') : DirectoryInv st' := by
+  obtain ⟨_, _, ⟨_, _, idx, hs, rfl⟩ | ⟨_, old, _, _, _, rfl⟩⟩ := applyZeroRevealTx_some hStep
+  · exact hInv.register (e := ⟨tx.nameKey, 0, tx.authRoot, tx.ctDigest, tx.leaseEra, 0⟩) hs rfl rfl rfl
+  · exact hInv.replace rfl rfl rfl
+
+theorem applyZeroRevealTx_forcedBox {st st' : DirectoryState} {tx : ZeroRevealTx}
+    (hStep : applyZeroRevealTx st tx = some st') : st'.forcedBox = st.forcedBox := by
+  obtain ⟨_, _, ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩⟩ := applyZeroRevealTx_some hStep <;> rfl
 
 theorem drainForcedOne_preserves_inv {st st' : DirectoryState}
     (hInv : DirectoryInv st) (hStep : drainForcedOne st = some st') :
@@ -1981,7 +2001,7 @@ theorem drainForcedOne_preserves_inv {st st' : DirectoryState}
     rw [hf] at hStep
     dsimp only at hStep
     have hBase : DirectoryInv { st with forcedBox := rest } :=
-      ⟨hInv.hPart, hInv.hNodup, hInv.hEntryKey⟩
+      ⟨hInv.hPart, hInv.hNodup, hInv.hKeys, hInv.hSlots⟩
     cases ha : applyZeroRevealTx { st with forcedBox := rest } item.tx with
     | none =>
       rw [ha] at hStep; injection hStep with hEq; subst hEq; exact hBase
@@ -1989,54 +2009,32 @@ theorem drainForcedOne_preserves_inv {st st' : DirectoryState}
       rw [ha] at hStep; injection hStep with hEq; subst hEq
       exact applyZeroRevealTx_preserves_inv hBase ha
 
-/-- **Unified 1-Step Zero-Reveal Soundness, Gap Uniqueness, & Anti-Censorship Progress
-(`zero_reveal_name_syntax_and_gap_uniqueness_sound`):**
-1. Any accepted 1-step registration/update ZK witness (`obliviousNameCircuit.Sat`) enforces strict
-   canonical `3..=63`-byte `[a-z0-9-]` syntax (`IsCanonicalName`) and binds `name_key` & FaceID-PRF `auth_root`.
-2. Any duplicate registration of an already-registered `name_key` is unconditionally rejected (`= none`)
-   while `applyZeroRevealTx` preserves `PartitionsDomain` and `registered.Nodup`.
-3. Anti-censorship progress: if a valid item is in `forcedBox` at `enqueuedSlot`, `finalizeEpoch`
-   at any `newSlot ≥ enqueuedSlot + forceWindow` is unconditionally rejected (`= none`), whereas
-   permissionless `drainForcedOne` on a head valid registration strictly shrinks `forcedBox.length`
-   and inserts the user's `name_key` into `registered`. -/
+/-- **Registration and forced inclusion.** In a directory that satisfies the invariant:
+(a) a registration of a registered key is refused;
+(b) no epoch closes at a slot by which a queued item is overdue;
+(c) if the head of the queue is acceptable, draining applies it, shortens the queue and keeps the
+invariant. -/
 theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
     (st : DirectoryState) (hInv : DirectoryInv st) :
-    -- (a) No duplicate `name_key` registration can ever succeed
     (∀ tx : ZeroRevealTx, tx.isUpdate = false → tx.nameKey ∈ st.registered →
       applyZeroRevealTx st tx = none) ∧
-    -- (b) Overdue L1 forced-inclusion item blocks any coordinator epoch finalization
     (∀ item ∈ st.forcedBox, ∀ newSlot : Nat,
       item.enqueuedSlot + st.forceWindow ≤ newSlot →
       finalizeEpoch st newSlot = none) ∧
-    -- (c) Permissionless L1 drain of a valid head registration succeeds and includes `nameKey`
     (∀ item rest, st.forcedBox = item :: rest →
       ∀ st', applyZeroRevealTx { st with forcedBox := rest } item.tx = some st' →
         drainForcedOne st = some st' ∧ st'.forcedBox.length < st.forcedBox.length ∧
         DirectoryInv st') := by
   refine ⟨?_, ?_, ?_⟩
   · intro tx hReg hMem
-    unfold applyZeroRevealTx
-    by_cases h1 : (!tx.zkValid) = true
-    · simp [h1]
-    · simp only [h1, Bool.false_eq_true, ↓reduceIte]
-      by_cases h2 : tx.feeNullifier ∈ st.spentFeeNullifiers
-      · simp [h2]
-      · simp only [h2, ↓reduceIte]
-        by_cases h3 : 0 < tx.nameKey ∧ tx.nameKey < maxKey400
-        · simp only [h3.1, h3.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hReg, Bool.not_false]
-          by_cases h4 : tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0
-          · simp [h4]
-          · simp only [h4, ↓reduceIte]
-            cases hFind : findContainingGapIdx? st.gapLeaves tx.nameKey with
-            | none => rfl
-            | some idx =>
-              exfalso
-              obtain ⟨hIdx, hGap⟩ := findIdx?_spec hFind
-              simp only [decide_eq_true_eq] at hGap
-              have hNotMem := (inSomeGap_iff_not_spent hInv.hPart h3.1 h3.2).mp
-                ⟨st.gapLeaves[idx], List.getElem_mem hIdx, hGap.1, hGap.2⟩
-              exact hNotMem hMem
-        · simp [h3]
+    cases h : applyZeroRevealTx st tx with
+    | none => rfl
+    | some st' =>
+      obtain ⟨_, _, ⟨_, _, idx, ⟨hi, hlo, hhi⟩, _⟩ | ⟨hu, _⟩⟩ := applyZeroRevealTx_some h
+      · have hB := hInv.hPart.validBounds _ (List.getElem_mem hi)
+        exact absurd hMem ((inSomeGap_iff_not_spent hInv.hPart (by omega) (by omega)).mp
+          ⟨_, List.getElem_mem hi, hlo, hhi⟩)
+      · rw [hReg] at hu; nomatch hu
   · intro item hItem newSlot hDue
     unfold finalizeEpoch
     by_cases hlt : newSlot < st.currentSlot
@@ -2051,46 +2049,12 @@ theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
       rw [hHead]
       dsimp only
       rw [hApp]
-    have hLen : st'.forcedBox.length < st.forcedBox.length := by
-      have hUnch : st'.forcedBox = rest := by
-        unfold applyZeroRevealTx at hApp
-        by_cases h1 : (!item.tx.zkValid) = true
-        · simp [h1] at hApp
-        simp only [h1, Bool.false_eq_true, ↓reduceIte] at hApp
-        by_cases h2 : item.tx.feeNullifier ∈ st.spentFeeNullifiers
-        · simp [h2] at hApp
-        simp only [h2, ↓reduceIte] at hApp
-        by_cases h3 : 0 < item.tx.nameKey ∧ item.tx.nameKey < maxKey400
-        · simp only [h3.1, h3.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hApp
-          by_cases hu : item.tx.isUpdate = false
-          · simp only [hu, Bool.not_false, ↓reduceIte] at hApp
-            by_cases h4 : item.tx.newOwnerRoot ≠ item.tx.authRoot ∨ item.tx.expectedRecordSeq ≠ 0
-            · simp [h4] at hApp
-            simp only [h4, ↓reduceIte] at hApp
-            cases hf : findContainingGapIdx? st.gapLeaves item.tx.nameKey with
-            | none => rw [hf] at hApp; nomatch hApp
-            | some idx => rw [hf] at hApp; injection hApp with heq; subst heq; rfl
-          · have huT : item.tx.isUpdate = true := by cases h : item.tx.isUpdate <;> simp_all
-            simp only [huT, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hApp
-            cases hf : findEntry? st.entries item.tx.nameKey with
-            | none => rw [hf] at hApp; nomatch hApp
-            | some oldE =>
-              rw [hf] at hApp
-              by_cases h5 : oldE.ownerAuthRoot ≠ item.tx.authRoot ∨ oldE.recordSeq ≠ item.tx.expectedRecordSeq
-              · simp [h5] at hApp
-              simp only [h5, ↓reduceIte, Option.some.injEq] at hApp
-              subst hApp; rfl
-        · simp [h3] at hApp
-      rw [hUnch, hHead]
-      simp
-    exact ⟨hDrain, hLen, drainForcedOne_preserves_inv hInv hDrain⟩
+    refine ⟨hDrain, ?_, drainForcedOne_preserves_inv hInv hDrain⟩
+    rw [applyZeroRevealTx_forcedBox hApp, hHead]
+    simp
 
-/-- **Circuit-Backed Transition Soundness (`verified_zero_reveal_tx_sound_and_preserves_inv`,
-`AUDIT_W5_09 H8`).**
-Connects `obliviousNameCircuit.Sat` directly to `applyZeroRevealTx`: any [`VerifiedZeroRevealTx`]
-accepted by `applyZeroRevealTx` simultaneously extracts a real canonical `3..=63`-byte
-`[a-z0-9-]` opening (`ValidZeroRevealOpening` + `IsCanonicalName`) AND preserves `DirectoryInv`
-with zero bare `zkValid : Bool` oracle assumptions! -/
+/-- An accepted transaction whose verdict comes from a satisfying trace registers or updates a well
+formed name and keeps the invariant. -/
 theorem verified_zero_reveal_tx_sound_and_preserves_inv
     {st st' : DirectoryState} (hInv : DirectoryInv st) (vtx : VerifiedZeroRevealTx)
     (hStep : applyZeroRevealTx st vtx.toTx = some st') :
@@ -2107,29 +2071,127 @@ theorem verified_zero_reveal_tx_sound_and_preserves_inv
       vtx.trace vtx.hCircuitSat,
    applyZeroRevealTx_preserves_inv hInv hStep⟩
 
-/-! ## 4. EpochPIR Bucket Coverage, Gap-Verified Lookup Soundness, & Non-Reflexive `pRHL` Privacy -/
+/-! ### Batches
 
-/-- Top-`b`-bit uniform range-bucket index of a 400-bit `nameKey` (`b ≤ 16`). -/
+A batch first drains the forced queue and then applies a list of transactions in order. A refused
+transaction leaves the directory as it was. -/
+
+/-- Apply a transaction, or leave the directory as it is when it is refused. -/
+def applyOrSkip (st : DirectoryState) (tx : ZeroRevealTx) : DirectoryState := (applyZeroRevealTx st tx).getD st
+
+/-- Drain up to `n` items of the queue. -/
+def drainForcedN : Nat → DirectoryState → DirectoryState
+  | 0, st => st
+  | n + 1, st => match drainForcedOne st with
+    | some st' => drainForcedN n st'
+    | none => st
+
+/-- Drain the queue, then apply `txs` in order. -/
+def applyBatch (st : DirectoryState) (txs : List ZeroRevealTx) : DirectoryState :=
+  txs.foldl applyOrSkip (drainForcedN st.forcedBox.length st)
+
+theorem applyOrSkip_preserves_inv {st : DirectoryState} (h : DirectoryInv st) (tx : ZeroRevealTx) :
+    DirectoryInv (applyOrSkip st tx) := by
+  unfold applyOrSkip
+  cases ha : applyZeroRevealTx st tx with
+  | none => exact h
+  | some st' => exact applyZeroRevealTx_preserves_inv h ha
+
+/-- No transaction reads the queue. -/
+theorem applyOrSkip_box (st : DirectoryState) (b : List ForcedItem) (tx : ZeroRevealTx) :
+    applyOrSkip { st with forcedBox := b } tx = { applyOrSkip st tx with forcedBox := b } := by
+  have h : applyZeroRevealTx { st with forcedBox := b } tx =
+      (applyZeroRevealTx st tx).map fun s => { s with forcedBox := b } := by
+    unfold applyZeroRevealTx
+    dsimp only
+    repeat' first | rfl | split
+  unfold applyOrSkip
+  rw [h]
+  cases applyZeroRevealTx st tx <;> rfl
+
+theorem applyOrSkip_forcedBox (st : DirectoryState) (tx : ZeroRevealTx) :
+    (applyOrSkip st tx).forcedBox = st.forcedBox := by
+  unfold applyOrSkip
+  cases ha : applyZeroRevealTx st tx with
+  | none => rfl
+  | some st' => exact applyZeroRevealTx_forcedBox ha
+
+theorem drainForcedN_eq : ∀ (box : List ForcedItem) (st : DirectoryState), st.forcedBox = box →
+    drainForcedN box.length st = (box.map (·.tx)).foldl applyOrSkip { st with forcedBox := [] }
+  | [], st, h => by cases st; cases h; rfl
+  | item :: rest, st, h => by
+    have h1 : drainForcedOne st = some (applyOrSkip { st with forcedBox := rest } item.tx) := by
+      unfold drainForcedOne applyOrSkip
+      rw [h]
+      dsimp only
+      cases applyZeroRevealTx { st with forcedBox := rest } item.tx <;> rfl
+    rw [List.length_cons, drainForcedN, h1]
+    dsimp only
+    rw [drainForcedN_eq rest _ (applyOrSkip_forcedBox _ _), ← applyOrSkip_box, List.map_cons, List.foldl_cons]
+
+/-- **A batch is the queued transactions, oldest first, and then its own**, applied to the directory
+with an empty queue: no transaction of the batch comes before a queued one. -/
+theorem applyBatch_eq (st : DirectoryState) (txs : List ZeroRevealTx) :
+    applyBatch st txs = (st.forcedBox.map (·.tx) ++ txs).foldl applyOrSkip { st with forcedBox := [] } := by
+  rw [applyBatch, drainForcedN_eq _ st rfl, List.foldl_append]
+
+/-- **Any batch keeps the invariant and empties the queue**, whatever its transactions are. The invariant
+before it is `directory_genesis_inv` or that of the batch before (`Reachable.inv`). -/
+theorem applyBatch_preserves_inv {st : DirectoryState} (h : DirectoryInv st) (txs : List ZeroRevealTx) :
+    DirectoryInv (applyBatch st txs) ∧ (applyBatch st txs).forcedBox = [] := by
+  have hf : ∀ (l : List ZeroRevealTx) (s : DirectoryState), DirectoryInv s ∧ s.forcedBox = [] →
+      DirectoryInv (l.foldl applyOrSkip s) ∧ (l.foldl applyOrSkip s).forcedBox = [] := by
+    intro l
+    induction l with
+    | nil => exact fun _ hs => hs
+    | cons tx l ih =>
+      exact fun s hs => ih _ ⟨applyOrSkip_preserves_inv hs.1 tx, (applyOrSkip_forcedBox s tx).trans hs.2⟩
+  rw [applyBatch_eq]
+  exact hf _ _ ⟨⟨h.hPart, h.hNodup, h.hKeys, h.hSlots⟩, rfl⟩
+
+/-- The directories that queueing, batches and epochs lead to from genesis with window `fw`. -/
+inductive Reachable (fw : Nat) : DirectoryState → Prop where
+  | genesis : Reachable fw (DirectoryState.genesis fw)
+  | enqueue {st : DirectoryState} (tx : ZeroRevealTx) : Reachable fw st → Reachable fw (enqueueForced st tx)
+  | batch {st : DirectoryState} (txs : List ZeroRevealTx) : Reachable fw st → Reachable fw (applyBatch st txs)
+  | epoch {st st' : DirectoryState} {newSlot : Nat} : Reachable fw st → finalizeEpoch st newSlot = some st' →
+      Reachable fw st'
+
+theorem Reachable.inv {fw : Nat} {st : DirectoryState} (h : Reachable fw st) : DirectoryInv st := by
+  induction h with
+  | genesis => exact directory_genesis_inv fw
+  | enqueue tx _ ih => exact ⟨ih.hPart, ih.hNodup, ih.hKeys, ih.hSlots⟩
+  | batch txs _ ih => exact (applyBatch_preserves_inv ih txs).1
+  | epoch _ hf ih =>
+    unfold finalizeEpoch at hf
+    split at hf
+    · nomatch hf
+    split at hf
+    · nomatch hf
+    cases hf
+    exact ⟨ih.hPart, ih.hNodup, ih.hKeys, ih.hSlots⟩
+
+/-! ## 4. Buckets and privacy in ideal models -/
+
+/-- The bucket of a key: its top `b` bits. -/
 def bucketOf (b : Nat) (k : Nat) : Nat :=
   k / 2 ^ (400 - b)
 
-/-- Lower inclusive bound of range bucket `p < 2^b`. -/
+/-- The least key of bucket `p`. -/
 def bucketLo (b p : Nat) : Nat :=
   p * 2 ^ (400 - b)
 
-/-- Upper inclusive bound of range bucket `p < 2^b`. -/
+/-- The greatest key of bucket `p`. -/
 def bucketHi (b p : Nat) : Nat :=
   (p + 1) * 2 ^ (400 - b) - 1
 
-/-- Predicate: gap leaf `g` overlaps range bucket `p` (must be indexed in PIR Table 1 row `p`). -/
+/-- The leaf is listed in bucket `p`. -/
 def leafOverlapsBucket (b p : Nat) (g : GapLeaf) : Prop :=
   g.lo ≤ bucketHi b p ∧ bucketLo b p < g.hi
 
-/-- **Bucket Coverage Completeness (`bucket_contains_witnessing_leaf`):**
-Under `PartitionsDomain`, for EVERY open-domain `nameKey` (`0 < k < 2^400 - 1`), its unique
-witnessing leaf (either `g.lo = k` if registered, or `g.lo < k < g.hi` if unregistered) overlaps
-bucket `p = bucketOf b k`, so a client fetching ONLY bucket `p` via `BsgsSubringEngine` EpochPIR
-is guaranteed to receive its cryptographic proof! -/
+/-- **A key's bucket holds the leaf that answers for it**: the leaf that starts at the key if it is
+registered, the gap around it if not. So a client that fetches only that bucket can check the answer.
+`hP` is `DirectoryInv.hPart` of the directory the mirror serves. -/
 theorem bucket_contains_witnessing_leaf {leaves : List GapLeaf} {spent : List Nat}
     (hP : PartitionsDomain maxKey400 leaves spent)
     (b k : Nat) (_hb : b ≤ 16) (hk0 : 0 < k) (hkM : k < maxKey400) :
@@ -2159,143 +2221,9 @@ theorem bucket_contains_witnessing_leaf {leaves : List GapLeaf} {spent : List Na
     obtain ⟨g, hg, hlo, hhi⟩ := (inSomeGap_iff_not_spent hP hk0 hkM).mpr hNotSpent
     exact ⟨g, hg, hlo, hhi, by unfold leafOverlapsBucket; omega⟩
 
-/-- Committed directory root binding `gapRoot` and `recordRoot` over a Merkle hash function `H`. -/
-structure CommittedDirRoot (D : Type) where
-  gapRoot    : D
-  recordRoot : D
-  depth      : Nat
+/-! ### Salted names and masked queries -/
 
-/-- Binary Merkle commitment of a list of leaves at fixed depth `d` (indexed by slot `idx`). -/
-def ValidMerkleOpen {D : Type} (nodeHash : D → D → D) (root leafHash : D)
-    (idx depth : Nat) (path : List D) : Prop :=
-  path.length = depth ∧ merkleFold nodeHash leafHash idx path = root
-
-/-- Explicit internal Merkle-node hash collision witness (`AUDIT_W5_09 H7`: replaces uninhabited
-`800 → 400`-bit `Function.Injective` hypotheses!). -/
-def HashPairCollision {D : Type} (nodeHash : D → D → D) : Prop :=
-  ∃ l₁ r₁ l₂ r₂, nodeHash l₁ r₁ = nodeHash l₂ r₂ ∧ (l₁ ≠ l₂ ∨ r₁ ≠ r₂)
-
-/-- Explicit leaf/entry hash collision witness (`AUDIT_W5_09 H7`). -/
-def HashCollision {A D : Type} (h : A → D) : Prop :=
-  ∃ x y, h x = h y ∧ x ≠ y
-
-/-- **Collision-or-Unique-Leaf Merkle Fold Lemma (`merkleFold_same_index_unique_or_collision`, `H7`).**
-Zero injectivity assumptions: any two equal-depth Merkle paths at the same slot index hashing to
-the same root EITHER open to identical leaf hashes OR exhibit an explicit `HashPairCollision`! -/
-theorem merkleFold_same_index_unique_or_collision {D : Type} (nodeHash : D → D → D) :
-    ∀ (p₁ p₂ : List D) (leaf₁ leaf₂ : D) (idx : Nat),
-      p₁.length = p₂.length →
-      merkleFold nodeHash leaf₁ idx p₁ = merkleFold nodeHash leaf₂ idx p₂ →
-      leaf₁ = leaf₂ ∨ HashPairCollision nodeHash
-  | [], [], leaf₁, leaf₂, _, _, hEq => Or.inl hEq
-  | _ :: _, [], _, _, _, hLen, _ => absurd hLen (by simp)
-  | [], _ :: _, _, _, _, hLen, _ => absurd hLen (by simp)
-  | s₁ :: r₁, s₂ :: r₂, leaf₁, leaf₂, idx, hLen, hEq => by
-    simp only [List.length_cons, Nat.add_right_cancel_iff] at hLen
-    dsimp only [merkleFold] at hEq
-    rcases merkleFold_same_index_unique_or_collision nodeHash r₁ r₂ _ _ (idx / 2) hLen hEq with
-      hParentEq | hCol
-    · by_cases hEven : idx % 2 = 0
-      · rw [ite_eq_left hEven, ite_eq_left hEven] at hParentEq
-        by_cases hL : leaf₁ = leaf₂
-        · exact Or.inl hL
-        · exact Or.inr ⟨leaf₁, s₁, leaf₂, s₂, hParentEq, Or.inl hL⟩
-      · rw [ite_eq_right hEven, ite_eq_right hEven] at hParentEq
-        by_cases hL : leaf₁ = leaf₂
-        · exact Or.inl hL
-        · exact Or.inr ⟨s₁, leaf₁, s₂, leaf₂, hParentEq, Or.inr hL⟩
-    · exact Or.inr hCol
-
-/-- **Gap-Verified PIR Lookup Soundness with Explicit Collision Extraction
-(`pir_lookup_gap_verifies_existence_and_nonexistence`, `AUDIT_W5_09 H7`):**
-Requires **ZERO** uninhabited `Function.Injective` assumptions on compressing 800→400-bit hashes!
-Against any committed `DirectoryRoot` whose leaves satisfy `PartitionsDomain`:
-1. A verified **existence opening** (`leaf.lo = nameKey`) plus record opening at `slot` guarantees
-   EITHER `(nameKey ∈ registered ∧ e = e0)` OR an explicit hash collision in `nodeHash`,
-   `gapLeafHash`, or `entryHash`.
-2. A verified **non-existence opening** (`leaf.lo < nameKey < leaf.hi`) guarantees EITHER
-   `nameKey ∉ registered` OR an explicit hash collision in `nodeHash` or `gapLeafHash`.
-3. **Mutual exclusion**: simultaneously presenting valid existence and non-existence openings for
-   the same `nameKey` extracts an explicit hash collision in `nodeHash` or `gapLeafHash`! -/
-theorem pir_lookup_gap_verifies_existence_and_nonexistence
-    {D : Type} (nodeHash : D → D → D) (gapLeafHash : GapLeaf → D) (entryHash : SealedEntry → D)
-    (leaves : List GapLeaf) (registered : List Nat) (slotEntry : Nat → Option SealedEntry)
-    (hPart : PartitionsDomain maxKey400 leaves registered)
-    (root : CommittedDirRoot D)
-    (hGapTree : ∀ idx (h : idx < leaves.length), ∃ p, ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash leaves[idx]) idx root.depth p)
-    (hRecTree : ∀ idx e, slotEntry idx = some e → ∃ p, ValidMerkleOpen nodeHash root.recordRoot (entryHash e) idx root.depth p)
-    (nameKey : Nat) (hk0 : 0 < nameKey) (hkM : nameKey < maxKey400) :
-    -- (1) Verified existence opening => authentic entry OR explicit hash collision
-    (∀ slot (_hSlot : slot < leaves.length) (g : GapLeaf) (pGap : List D) (e : SealedEntry) (pRec : List D),
-      ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth pGap →
-      g.lo = nameKey → g.lo < g.hi →
-      (∀ e0, slotEntry slot = some e0 →
-        ValidMerkleOpen nodeHash root.recordRoot (entryHash e) slot root.depth pRec →
-        (nameKey ∈ registered ∧ e = e0) ∨
-          HashPairCollision nodeHash ∨ HashCollision gapLeafHash ∨ HashCollision entryHash)) ∧
-    -- (2) Verified non-existence opening => `nameKey ∉ registered` OR explicit hash collision
-    (∀ slot (_hSlot : slot < leaves.length) (g : GapLeaf) (pGap : List D),
-      ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth pGap →
-      g.lo < nameKey → nameKey < g.hi →
-      nameKey ∉ registered ∨ HashPairCollision nodeHash ∨ HashCollision gapLeafHash) ∧
-    -- (3) Mutual exclusion: existence + non-existence simultaneously extracts an explicit hash collision
-    (∀ slot₁ slot₂ (_h1 : slot₁ < leaves.length) (_h2 : slot₂ < leaves.length)
-       (g₁ g₂ : GapLeaf) (p₁ p₂ : List D),
-      ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g₁) slot₁ root.depth p₁ →
-      ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g₂) slot₂ root.depth p₂ →
-      g₁.lo = nameKey → g₂.lo < nameKey → nameKey < g₂.hi →
-      HashPairCollision nodeHash ∨ HashCollision gapLeafHash) := by
-  have hLeafOrCol : ∀ slot (hSlot : slot < leaves.length) (g : GapLeaf) (p : List D),
-      ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth p →
-      g = leaves[slot] ∨ HashPairCollision nodeHash ∨ HashCollision gapLeafHash := by
-    intro slot hSlot g p ⟨hpLen, hpRoot⟩
-    obtain ⟨p0, hp0Len, hp0Root⟩ := hGapTree slot hSlot
-    rcases merkleFold_same_index_unique_or_collision nodeHash p p0
-        (gapLeafHash g) (gapLeafHash leaves[slot]) slot (hpLen.trans hp0Len.symm)
-        (hpRoot.trans hp0Root.symm) with hHashEq | hNodeCol
-    · by_cases hEq : g = leaves[slot]
-      · exact Or.inl hEq
-      · exact Or.inr (Or.inr ⟨g, leaves[slot], hHashEq, hEq⟩)
-    · exact Or.inr (Or.inl hNodeCol)
-  refine ⟨?_, ?_, ?_⟩
-  · intro slot hSlot g pGap e pRec hOpenG hLo _ e0 hSlotE hOpenR
-    rcases hLeafOrCol slot hSlot g pGap hOpenG with hgEq | hNodeCol | hGapCol
-    · subst hgEq
-      have hReg : nameKey ∈ registered :=
-        (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot], List.getElem_mem hSlot, hLo⟩
-      obtain ⟨p0, hp0Len, hp0Root⟩ := hRecTree slot e0 hSlotE
-      rcases merkleFold_same_index_unique_or_collision nodeHash pRec p0
-          (entryHash e) (entryHash e0) slot (hOpenR.1.trans hp0Len.symm)
-          (hOpenR.2.trans hp0Root.symm) with hEHash | hNodeCol
-      · by_cases hEq : e = e0
-        · exact Or.inl ⟨hReg, hEq⟩
-        · exact Or.inr (Or.inr (Or.inr ⟨e, e0, hEHash, hEq⟩))
-      · exact Or.inr (Or.inl hNodeCol)
-    · exact Or.inr (Or.inl hNodeCol)
-    · exact Or.inr (Or.inr (Or.inl hGapCol))
-  · intro slot hSlot g pGap hOpenG hLo hHi
-    rcases hLeafOrCol slot hSlot g pGap hOpenG with hgEq | hNodeCol | hGapCol
-    · subst hgEq
-      exact Or.inl ((inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot], List.getElem_mem hSlot, hLo, hHi⟩)
-    · exact Or.inr (Or.inl hNodeCol)
-    · exact Or.inr (Or.inr hGapCol)
-  · intro slot₁ slot₂ h1 h2 g₁ g₂ p₁ p₂ hO1 hO2 hEq1 hLo2 hHi2
-    rcases hLeafOrCol slot₁ h1 g₁ p₁ hO1 with hg1 | hNodeCol | hGapCol
-    · rcases hLeafOrCol slot₂ h2 g₂ p₂ hO2 with hg2 | hNodeCol | hGapCol
-      · subst hg1; subst hg2
-        have hIn : nameKey ∈ registered :=
-          (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot₁], List.getElem_mem h1, hEq1⟩
-        have hOut : nameKey ∉ registered :=
-          (inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot₂], List.getElem_mem h2, hLo2, hHi2⟩
-        exact False.elim (hOut hIn)
-      · exact Or.inl hNodeCol
-      · exact Or.inr hGapCol
-    · exact Or.inl hNodeCol
-    · exact Or.inr hGapCol
-
-/-! ### Non-Reflexive `pRHL` Privacy Proofs (Zero Zone Enumeration & Zero-Leak PIR Query) -/
-
-/-- Additive cyclic shift on `Fin n` (for `n > 0`): `x ↦ (x + delta) % n`. -/
+/-- Add `delta` modulo `n`. -/
 def finAddShift {n : Nat} (hn : 0 < n) (delta : Nat) (x : Fin n) : Fin n :=
   ⟨(x.val + delta) % n, Nat.mod_lt _ hn⟩
 
@@ -2316,27 +2244,23 @@ theorem finAddShift_injective {n : Nat} (hn : 0 < n) (delta : Nat) :
     rw [← hinv x, ← hinv y, hv]
   exact Fin.ext hEq
 
-/-- Real public directory view of one sealed entry `(nameKey, ct)` under idealized PRF/keystream
-coins `(rKey, rCt) ∈ Fin nKey × Fin nCt` encoded over `Fin (nKey * nCt)`. -/
+/-- An ideal model of one published entry under uniform coins: the key is the name's digest shifted by
+a uniform salt and the ciphertext the record shifted by a uniform pad. It stands for a keyed derivation
+that behaves as a random function of its salt and for a one-time pad; it is not the hash or the AEAD. -/
 def realDirEntryView (nKey nCt : Nat) (hnK : 0 < nKey) (hnC : 0 < nCt)
     (nameDigest recPlaintext : Nat) : Dist (nKey * nCt) (Fin nKey × Fin nCt) :=
   fun u =>
     let p := finProdSplit u
     (finAddShift hnK nameDigest p.1, finAddShift hnC recPlaintext p.2)
 
-/-- Ideal name-independent uniform directory view (`0` dependence on secret name or record). -/
+/-- A uniform pair, which depends on neither the name nor the record. -/
 def idealDirEntryView (nKey nCt : Nat) : Dist (nKey * nCt) (Fin nKey × Fin nCt) :=
   fun u => finProdSplit u
 
-/-- **Scoped-Secret Zone Non-Enumerability & Record Confidentiality
-(`directory_zone_non_enumerable_pRHL`, explicitly scoped to `NamingScopeMode.scopedSecret` — `C1`):**
-When the registration uses [`NamingScopeMode.scopedSecret`] (supplying a uniform secret salt
-`rKey ∈ Fin nKey` unknown to offline zone scrapers, plus fresh AEAD keystream `rCt ∈ Fin nCt`),
-the published `(name_key, AEAD_ct)` distribution for ANY two labels and equal-width plaintext
-records is coupled to the uniform distribution via an explicit **non-identity** bijection `π`
-(`PrhlTriple` with `0` error!), yielding exact `0` advantage (`c₀.mass D = c₁.mass D`) for EVERY
-zone-walking / offline dictionary distinguisher `D`!
-(Contrast `#tooth tooth_global_handle_offline_dictionary_enumerable` for unkeyed `GlobalHandle`!) -/
+/-- **Salted names only.** In the model `realDirEntryView`, the published pair has one distribution for any two
+names and any two records, so no observer tells them apart. The uniform salt is the one that
+`NamingScopeMode.scopedSecret` supplies. It says nothing of a global handle, whose key has no salt
+(`globalHandle_dictionary_test`). -/
 theorem directory_zone_non_enumerable_pRHL (nKey nCt : Nat) (hnK : 0 < nKey) (hnC : 0 < nCt)
     (nameDigest₀ rec₀ nameDigest₁ rec₁ : Nat) :
     PrhlTriple (nKey * nCt)
@@ -2369,14 +2293,14 @@ theorem directory_zone_non_enumerable_pRHL (nKey nCt : Nat) (hnK : 0 < nKey) (hn
   have he1 := (natAbsDiff_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero h1)
   exact he0.trans he1.symm
 
-/-- Idealized RLWE-masked EpochPIR query distribution `b = (mask + Δ * queryIdx) mod q` over `Fin q`. -/
+/-- A one-time-pad model of a masked query: the scaled bucket index plus a uniform mask modulo `q`. The
+deployed query masks with RLWE samples, which are not uniform; that they look uniform is an assumption
+this file does not state or use. -/
 def maskedPirQueryDist (q : Nat) (hq : 0 < q) (delta queryVal : Nat) : Dist q (Fin q) :=
   fun r => finAddShift hq (delta * queryVal) r
 
-/-- **Zero-Leak EpochPIR Query Obliviousness (`pir_query_zero_leak_pRHL`):**
-For ANY two distinct bucket queries `bucket₀ ≠ bucket₁`, an explicit non-identity modular-shift
-bijection couples `maskedPirQueryDist q hq delta bucket₀` to `maskedPirQueryDist q hq delta bucket₁`
-with exact `0` error (`PrhlTriple` + `mass D` equality for every untrusted mirror distinguisher `D`). -/
+/-- In the one-time-pad model `maskedPirQueryDist`, queries for any two buckets have one distribution. This
+is not a proof about RLWE. -/
 theorem pir_query_zero_leak_pRHL (q : Nat) (hq : 0 < q) (delta bucket₀ bucket₁ : Nat) :
     PrhlTriple q
       (maskedPirQueryDist q hq delta bucket₀)
@@ -2396,21 +2320,19 @@ theorem pir_query_zero_leak_pRHL (q : Nat) (hq : 0 < q) (delta bucket₀ bucket�
   have he1 := (natAbsDiff_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero h1)
   exact he0.trans he1.symm
 
-/-! ## 5. Sprague–Miller `PetnameBook` Model & Collision/Pin-Swap Invariants -/
+/-! ## 5. Petnames -/
 
-/-- A pinned local petname binding a human-assigned petname (via its confusable skeleton)
-bidirectionally to a cryptographic `(ownerAuthRoot, nameKey)`. -/
+/-- A petname, by its confusable skeleton, pinned to an owner and a name key. -/
 structure PetnameRecord where
   skeleton      : List UInt8
   ownerAuthRoot : Nat
   pinnedNameKey : Nat
   deriving DecidableEq, Repr
 
-/-- Local Sprague–Miller Petname Book. -/
+/-- The petnames of one device. -/
 abbrev PetnameBook := List PetnameRecord
 
-/-- Insert a new petname binding, refusing any confusable skeleton collision, duplicate owner
-key, OR duplicate `pinnedNameKey` (`AUDIT_W5_09 M5` parity with Rust `PetnameBook::pin_petname`). -/
+/-- Pin a petname; refused if its skeleton, owner or name key is already pinned. -/
 def addPetname (book : PetnameBook) (rec : PetnameRecord) : Option PetnameBook :=
   if rec.skeleton.isEmpty then none
   else if book.any (fun r => decide (
@@ -2421,15 +2343,13 @@ def addPetname (book : PetnameBook) (rec : PetnameRecord) : Option PetnameBook :
   else
     some (rec :: book)
 
-/-- All-three-index uniqueness invariant on [`PetnameBook`] (`skeleton`, `ownerAuthRoot`, AND
-`pinnedNameKey`, `AUDIT_W5_09 M5`). -/
+/-- Skeletons, owners and name keys are each unique in the book. -/
 structure PetnameBookUnique (book : PetnameBook) : Prop where
   uniqueSkeleton : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.skeleton = r₂.skeleton → r₁ = r₂
   uniqueOwner    : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.ownerAuthRoot = r₂.ownerAuthRoot → r₁ = r₂
   uniqueNameKey  : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.pinnedNameKey = r₂.pinnedNameKey → r₁ = r₂
 
-/-- Verify a PIR-resolved `(nameKey, ownerAuthRoot)` against local petname pins:
-if `nameKey` is pinned in `book`, the resolved `ownerAuthRoot` MUST equal the pinned owner! -/
+/-- A resolved owner agrees with the pin of its name key, if there is one. -/
 def verifyPetnamePin (book : PetnameBook) (nameKey resolvedOwner : Nat) : Bool :=
   match book.find? (fun r => decide (r.pinnedNameKey = nameKey)) with
   | none => true
@@ -2524,14 +2444,11 @@ theorem addPetname_preserves_unique_skeletons {book book' : PetnameBook} {rec : 
       · exact False.elim (hNone r₁ h1 hSkel)
       · exact hNoDup r₁ h1 r₂ h2 hSkel
 
-/-! ## 6. Negative `#tooth` Refuters (Zero-Mercy Adversarial Counterexamples) -/
+/-! ## 6. Examples and counterexamples -/
 
 set_option exponentiation.threshold 512 in
-/-- **Tooth 1 (`tooth_coordinator_censorship_bypassed_by_l1_forced_box`):**
-A malicious coordinator that tries to finalize epoch `100` while ignoring a valid user registration
-queued in the L1 `forcedBox` at slot `0` (`forceWindow = 50`) is unconditionally REJECTED (`= none`),
-while permissionless `drainForcedOne` succeeds without any coordinator and inserts `nameKey = 777`
-into the `SortedGapTree`! -/
+/-- With a registration queued at slot 0 and a window of 50, no epoch closes at slot 100; draining the
+queue registers key 777. -/
 #tooth tooth_coordinator_censorship_bypassed_by_l1_forced_box :
     let tx : ZeroRevealTx := ⟨false, 777, 1001, 1001, 9999, 42, 1, 0, true⟩
     let st0 := enqueueForced (DirectoryState.genesis 50) tx
@@ -2548,15 +2465,12 @@ into the `SortedGapTree`! -/
   refine ⟨{ (DirectoryState.genesis 50) with
       gapLeaves := [⟨0, 777⟩, ⟨777, maxKey400⟩]
       registered := [777]
-      entries := [⟨777, 1001, 9999, 1, 0⟩]
+      entries := [⟨777, 0, 1001, 9999, 1, 0⟩]
       spentFeeNullifiers := [42] }, ?_, by simp, rfl⟩
   simp [drainForcedOne, enqueueForced, DirectoryState.genesis, applyZeroRevealTx,
     findContainingGapIdx?, List.findIdx?, List.findIdx?.go, applyGapSplit, h777]
 
-/-- **Tooth 2 (`tooth_lying_mirror_nonexistence_spoof_caught_by_gap_check`):**
-Once `nameKey = 777` is registered in the `SortedGapTree` (`leaves = [⟨0, 777⟩, ⟨777, maxKey400⟩]`),
-NO leaf `(lo, hi)` in the tree satisfies `lo < 777 < hi` — any lying PIR mirror attempting to spoof
-non-existence for `777` is mathematically caught by the gap inequality! -/
+/-- Once 777 is registered, no leaf is a gap around it. -/
 #tooth tooth_lying_mirror_nonexistence_spoof_caught_by_gap_check :
     let leaves : List GapLeaf := [⟨0, 777⟩, ⟨777, maxKey400⟩]
     ∀ g ∈ leaves, ¬ (g.lo < 777 ∧ 777 < g.hi) := by
@@ -2564,15 +2478,8 @@ non-existence for `777` is mathematically caught by the gap inequality! -/
   simp only [leaves, List.mem_cons, List.not_mem_nil, or_false] at hg
   rcases hg with rfl | rfl <;> dsimp only at hgap <;> omega
 
-/-- **Tooth 3 (`tooth_uppercase_and_homograph_name_rejected_in_zk`):**
-Directly refutes malformed names against our actual single-source `obliviousNameCircuit`:
-1. Uppercase `"Alice"` (`0x41` at byte 0),
-2. Non-ASCII Cyrillic homograph (`0xD0` at byte 0),
-3. Leading hyphen `"-alice"` (`0x2D` at byte 0),
-4. Trailing hyphen `"alice-"` (`0x2D` at byte 5, `L = 6`),
-5. Too-short `"ab"` (`L = 2`),
-ALL fail `IsCanonicalName`, and **NO** trace `w` can satisfy `obliviousNameCircuit` without
-extracting a valid canonical name (`IsCanonicalName`) matching `pubNameKey`! -/
+/-- `Alice`, a name that starts with the byte `0xD0`, `-alice`, `alice-` and `ab` are not canonical, and every
+satisfying trace of the circuit holds a canonical name. -/
 #tooth tooth_uppercase_and_homograph_name_rejected_in_zk :
     ¬ IsCanonicalName [0x41, 0x6C, 0x69, 0x63, 0x65] ∧
     ¬ IsCanonicalName [0xD0, 0x6C, 0x69, 0x63, 0x65] ∧
@@ -2593,10 +2500,7 @@ extracting a valid canonical name (`IsCanonicalName`) matching `pubNameKey`! -/
     obtain ⟨_, hPadded, _⟩ := SlabM.run_sound (obliviousNameBody_pubSound w) hsat
     exact extractNameBytes_canonical hPadded
 
-/-- **Tooth 4 (`tooth_petname_confusable_and_owner_swap_rejected`):**
-A confusable lookalike petname with the same canonical skeleton (`"alice"`) is unconditionally
-refused by `addPetname`, and a PIR-resolved record whose `ownerAuthRoot` silently swapped from
-pinned `1001` to attacker `2002` is unconditionally caught by `verifyPetnamePin` (`= false`)! -/
+/-- A second petname with the skeleton `alice` is refused, and so is a changed owner under a pinned key. -/
 #tooth tooth_petname_confusable_and_owner_swap_rejected :
     let alice : PetnameRecord := ⟨[0x61, 0x6C, 0x69, 0x63, 0x65], 1001, 777⟩
     let lookalike : PetnameRecord := ⟨[0x61, 0x6C, 0x69, 0x63, 0x65], 2002, 888⟩
@@ -2605,22 +2509,12 @@ pinned `1001` to attacker `2002` is unconditionally caught by `verifyPetnamePin`
     verifyPetnamePin [alice] 777 1001 = true := by
   decide
 
-/-- **Tooth 5 (`tooth_petname_duplicate_name_key_rejected`, `AUDIT_W5_09 M5`):**
-Attempting to bind a second distinct petname & owner to an already-pinned `pinnedNameKey = 777`
-is unconditionally rejected (`addPetname [alice] dupKey = none`), closing the Lean/Rust gap! -/
-#tooth tooth_petname_duplicate_name_key_rejected :
-    let alice : PetnameRecord := ⟨[0x61, 0x6C, 0x69, 0x63, 0x65], 1001, 777⟩
-    let dupKey : PetnameRecord := ⟨[0x62, 0x6F, 0x62], 2002, 777⟩
-    addPetname [alice] dupKey = none := by
-  decide
+/-- A second petname for a pinned name key is refused. -/
+example : addPetname [⟨[0x61, 0x6C, 0x69, 0x63, 0x65], 1001, 777⟩] ⟨[0x62, 0x6F, 0x62], 2002, 777⟩ = none := by decide
 
-/-- **Tooth 6 (`tooth_global_handle_offline_dictionary_enumerable`, `AUDIT_W5_09 C1`):**
-Proves that unkeyed deterministic public key derivation (`GlobalHandle`, zero secret salt) is
-**NOT** offline-dictionary non-enumerable: for any deterministic public key function `Hpub`
-distinguishing two handles `h₀, h₁` (`Hpub h₀ ≠ Hpub h₁`), the offline dictionary distinguisher
-`D(k) := decide (k = Hpub h₀)` achieves distinguishing advantage `1` (full mass separation `n vs 0`),
-demonstrating why offline non-enumerability holds ONLY for `NamingScopeMode.scopedSecret`! -/
-#tooth tooth_global_handle_offline_dictionary_enumerable :
+/-- **A key without a salt can be tested against guesses**: for any public derivation `Hpub`, whoever holds
+a key and guesses `h₀` learns whether it is `h₀`'s. -/
+theorem globalHandle_dictionary_test :
     ∀ (Hpub : List UInt8 → Nat) (h₀ h₁ : List UInt8),
       Hpub h₀ ≠ Hpub h₁ →
       let D : Nat → Bool := fun k => decide (k = Hpub h₀)
@@ -2636,14 +2530,10 @@ demonstrating why offline non-enumerability holds ONLY for `NamingScopeMode.scop
   · unfold Dist.mass countFin count qsum
     simp [D, dist₁, Ne.symm hne]
 
-/-- **Tooth 7 (`tooth_zero_force_window_normalized`, `AUDIT_W5_09 F3`):**
-Confirms `DirectoryState.genesis 0` normalizes `forceWindow` to `1` (matching Rust). -/
-#tooth tooth_zero_force_window_normalized :
-    (DirectoryState.genesis 0).forceWindow = 1 := by
-  decide
+/-- A window of 0 is taken as 1. -/
+example : (DirectoryState.genesis 0).forceWindow = 1 := by decide
 
-/-- Emit the single-source `SLBC` binary for `obliviousNameCircuit` to `outPath` and print
-exact circuit dimensions for Rust pin verification. -/
+/-- Write the circuit's bytes to `outPath` and print the dimensions that Rust pins. -/
 def emitObliviousNameSlbc (outPath : String) : IO Unit := do
   let (h, c) := SlabM.buildWith obliviousNameBody
   let bytes := encodeSlabCircuitSlbc c
@@ -2666,13 +2556,17 @@ end Dreggference.ObliviousNaming
   Dreggference.ObliviousNaming.obliviousNameCircuit_sound
   Dreggference.ObliviousNaming.obliviousNameCircuit_shape
   Dreggference.ObliviousNaming.directory_genesis_inv
+  Dreggference.ObliviousNaming.DirectoryInv.register
+  Dreggference.ObliviousNaming.DirectoryInv.replace
+  Dreggference.ObliviousNaming.applyZeroRevealTx_some
   Dreggference.ObliviousNaming.applyZeroRevealTx_preserves_inv
   Dreggference.ObliviousNaming.drainForcedOne_preserves_inv
   Dreggference.ObliviousNaming.zero_reveal_name_syntax_and_gap_uniqueness_sound
   Dreggference.ObliviousNaming.verified_zero_reveal_tx_sound_and_preserves_inv
+  Dreggference.ObliviousNaming.applyBatch_eq
+  Dreggference.ObliviousNaming.applyBatch_preserves_inv
+  Dreggference.ObliviousNaming.Reachable.inv
   Dreggference.ObliviousNaming.bucket_contains_witnessing_leaf
-  Dreggference.ObliviousNaming.merkleFold_same_index_unique_or_collision
-  Dreggference.ObliviousNaming.pir_lookup_gap_verifies_existence_and_nonexistence
   Dreggference.ObliviousNaming.finAddShift_injective
   Dreggference.ObliviousNaming.directory_zone_non_enumerable_pRHL
   Dreggference.ObliviousNaming.pir_query_zero_leak_pRHL
@@ -2682,6 +2576,4 @@ end Dreggference.ObliviousNaming
   Dreggference.ObliviousNaming.tooth_lying_mirror_nonexistence_spoof_caught_by_gap_check
   Dreggference.ObliviousNaming.tooth_uppercase_and_homograph_name_rejected_in_zk
   Dreggference.ObliviousNaming.tooth_petname_confusable_and_owner_swap_rejected
-  Dreggference.ObliviousNaming.tooth_petname_duplicate_name_key_rejected
-  Dreggference.ObliviousNaming.tooth_global_handle_offline_dictionary_enumerable
-  Dreggference.ObliviousNaming.tooth_zero_force_window_normalized
+  Dreggference.ObliviousNaming.globalHandle_dictionary_test

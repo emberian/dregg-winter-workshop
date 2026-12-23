@@ -11,7 +11,10 @@ import Dreggference.AvailabilityAndIcGames
 import Dreggference.CourtNoFramingReduction
 import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
+import Dreggference.MerkleOpening
 import Dreggference.ObliviousNaming
+import Dreggference.ObliviousNamingCheck
+import Dreggference.ObliviousNamingLookup
 import Dreggference.FlappyRunSlabEmit
 import Dreggference.Moe.Mxfp4
 import Dreggference.Moe.Mxfp4Dot
@@ -91,11 +94,15 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   function table, evaluate the word system that the key's bytes describe (`WordRowsSpec`), or revert.
 - `Dreggference.Evm.Erc8551Envelope`: a payment by the compiled ERC-8551 gate rests on an envelope that carries the pinned
   key and the claim's public words, a class stored on such an envelope, or a bond whose window is over.
-- `Dreggference.ObliviousNaming`: 1-step zero-reveal coordinator-free oblivious naming and EpochPIR
-  lookup (`obliviousNameCircuit` single-source `SlabDsl` `SLBC`, `zero_reveal_name_syntax_and_gap_uniqueness_sound`,
-  `directory_zone_non_enumerable_pRHL`, `pir_query_zero_leak_pRHL`,
-  `pir_lookup_gap_verifies_existence_and_nonexistence`, Sprague–Miller `PetnameBook` collision/pin
-  invariants, and four negative `#tooth` refuters).
+- `Dreggference.MerkleOpening`: a path to the root of a binary tree starts from the tree's own leaf, or two of the pairs
+  hashed along the two paths collide.
+- `Dreggference.ObliviousNaming`: the name directory. The registration circuit (`obliviousNameCircuit_sound`), one entry a
+  key and forced inclusion (`zero_reveal_name_syntax_and_gap_uniqueness_sound`), batches (`applyBatch_preserves_inv`),
+  privacy in ideal models (`directory_zone_non_enumerable_pRHL` for salted names, `pir_query_zero_leak_pRHL` for a
+  one-time pad) and the petname book.
+- `Dreggference.ObliviousNamingCheck`: the compiled witness check decides the naming circuit's `Sat` on its emitted bytes.
+- `Dreggference.ObliviousNamingLookup`: what the holder of the directory's digest learns from an opened answer
+  (`settled_name_lookup`), and that the directory has one for every key.
 - `Dreggference.FlappyRunSlabEmit`: single-source `SlabDsl` `SLBC` circuit (`flappy_run_v1.slbc`)
   for Flappy DREGGon post-quantum `MicroVoleith` run attestation & `DRGPOOL5` bounty claim policy
   (full-width 35-word public I/O, `proverPkCommit` key anchor, 2-stage chained `TurboSHAKE256`

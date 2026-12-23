@@ -9,6 +9,10 @@ import Dsig.Tactics.StdAxioms
 a linear form, three forms for an AND row, four for a multiplication row, and so on up to the header.
 `specBytes_length` and `specBytes4_length` say so for every circuit, so a bound on the length is
 decided on a number that no byte list is built for.
+
+For a large circuit of AND rows, `format_of_rowsSmall` gives both hypotheses of `check_encode_iff_sat`,
+`FitsU32` and the bound, from one walk over the terms (`rowsSmall`) that may be decided a stretch of rows
+at a time (`rowsSmall_of_stretches`), so the kernel holds the terms of one stretch.
 -/
 
 namespace Dsig.Verifier.SlbcLength
@@ -127,6 +131,116 @@ theorem check_encode_iff_sat_of_size (c : SlabCircuit) (pub : List (BitVec 64)) 
       ↔ c.Sat pub w :=
   check_encode_iff_sat c pub w hfit htw (by rw [toL_encode, specBytes_length]; exact hlen) hpub
 
-#assert_std_axioms specBytes4_length specBytes_length check_encode_iff_sat_of_size
+/-! ## Circuits of AND rows, by one walk over the terms -/
+
+/-- At most `n` terms, each of an index within a `u32`. -/
+def termsSmall : List (Nat × SlabShiftOp) → Nat → Bool
+  | [], _ => true
+  | _ :: _, 0 => false
+  | t :: ts, n + 1 => match Nat.ble t.1 4294967295 with
+    | true => termsSmall ts n
+    | false => false
+
+def linSmall (l : SlabLin) : Bool := termsSmall l.terms 65535
+
+def rowSmall (r : SlabAndRow) : Bool :=
+  match linSmall r.a with
+  | true => match linSmall r.b with
+    | true => linSmall r.c
+    | false => false
+  | false => false
+
+/-- Every linear form of the rows has at most 65,535 terms, each of an index within a `u32`. -/
+def rowsSmall : List SlabAndRow → Bool
+  | [] => true
+  | r :: rs => match rowSmall r with
+    | true => rowsSmall rs
+    | false => false
+
+theorem termsSmall_spec : ∀ {ts : List (Nat × SlabShiftOp)} {n : Nat}, termsSmall ts n = true →
+    ts.length ≤ n ∧ (∀ t ∈ ts, t.1 < 2 ^ 32) ∧ termsSize ts ≤ 10 * n
+  | [], n, _ => ⟨Nat.zero_le _, by simp, Nat.zero_le _⟩
+  | _ :: _, 0, h => nomatch h
+  | t :: ts, n + 1, h => by
+    rw [termsSmall] at h
+    split at h
+    · rename_i hb
+      obtain ⟨h1, h2, h3⟩ := termsSmall_spec h
+      have ht := Nat.le_of_ble_eq_true hb
+      have ho : opSize t.2 ≤ 6 := by unfold opSize; split <;> omega
+      refine ⟨Nat.succ_le_succ h1, fun x hx => ?_, ?_⟩
+      · rcases List.mem_cons.1 hx with rfl | hx
+        · omega
+        · exact h2 x hx
+      · unfold termsSize at h3 ⊢
+        rw [List.map_cons, List.sum_cons]
+        omega
+    · nomatch h
+
+theorem linSmall_spec {l : SlabLin} (h : linSmall l = true) : l.FitsU32 ∧ linSize l ≤ 655362 := by
+  obtain ⟨h1, h2, h3⟩ := termsSmall_spec h
+  exact ⟨⟨by omega, h2⟩, by unfold linSize; omega⟩
+
+theorem rowSmall_spec {r : SlabAndRow} (h : rowSmall r = true) : r.FitsU32 ∧ andRowSize r ≤ 1966086 := by
+  unfold rowSmall at h
+  split at h
+  · split at h
+    · rename_i ha _ hb
+      obtain ⟨a1, a2⟩ := linSmall_spec ha
+      obtain ⟨b1, b2⟩ := linSmall_spec hb
+      obtain ⟨c1, c2⟩ := linSmall_spec h
+      exact ⟨⟨a1, b1, c1⟩, by unfold andRowSize; omega⟩
+    · nomatch h
+  · nomatch h
+
+theorem rowsSmall_iff : ∀ {rs : List SlabAndRow}, rowsSmall rs = true ↔ ∀ r ∈ rs, rowSmall r = true
+  | [] => by simp [rowsSmall]
+  | r :: rs => by
+    rw [rowsSmall, List.forall_mem_cons, ← rowsSmall_iff]
+    cases rowSmall r <;> simp
+
+/-- The walk, `k` rows at a time. -/
+theorem rowsSmall_of_stretches {rs : List SlabAndRow} (n k : Nat) (hn : rs.length ≤ n * k)
+    (h : ∀ i, i < n → rowsSmall ((rs.drop (i * k)).take k) = true) : rowsSmall rs = true := by
+  refine rowsSmall_iff.2 fun r hr => ?_
+  obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hr
+  have hk : 0 < k := Nat.pos_of_ne_zero fun q => by subst q; omega
+  have hi : j / k < n := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+  have hm := Nat.mod_lt j hk
+  have hd : j / k * k + j % k = j := Nat.div_add_mod' j k
+  refine rowsSmall_iff.1 (h _ hi) _ (List.mem_of_getElem? (i := j % k) ?_)
+  rw [List.getElem?_take_of_lt hm, List.getElem?_drop, hd, List.getElem?_eq_getElem hj]
+
+theorem sum_map_le {α : Type} {f : α → Nat} {b : Nat} : ∀ {l : List α}, (∀ x ∈ l, f x ≤ b) → (l.map f).sum ≤ b * l.length
+  | [], _ => Nat.zero_le _
+  | x :: l, h => by
+    have h1 := h x List.mem_cons_self
+    have h2 := sum_map_le fun y hy => h y (List.mem_cons_of_mem _ hy)
+    rw [List.map_cons, List.sum_cons, List.length_cons, Nat.mul_succ]
+    omega
+
+/-- **A circuit of AND rows is within the format** when its counts and indices are and `rowsSmall` holds. -/
+theorem format_of_rowsSmall {c : SlabCircuit}
+    (h : c.numWords < 2 ^ 32 ∧ c.pubIoWords.length < 2 ^ 32 ∧ (∀ i ∈ c.pubIoWords, i < 2 ^ 32) ∧
+      c.andRows.length < 2 ^ 32 ∧ c.mulRows.length = 0 ∧ c.shoutTables.length = 0 ∧ c.shoutReads.length = 0 ∧
+      c.blocks.length = 0) (hr : rowsSmall c.andRows = true) :
+    c.FitsU32 ∧ slbcSize c < 2 ^ 64 - 1 := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
+  have hs := fun r m => rowSmall_spec (rowsSmall_iff.1 hr r m)
+  have e5 := List.eq_nil_of_length_eq_zero h5
+  have e6 := List.eq_nil_of_length_eq_zero h6
+  have e7 := List.eq_nil_of_length_eq_zero h7
+  have e8 := List.eq_nil_of_length_eq_zero h8
+  constructor
+  · unfold SlabCircuit.FitsU32
+    rw [e5, e6, e7, e8]
+    exact ⟨h1, h2, h3, h4, fun r m => (hs r m).1, by simp, by simp, by simp, by simp, by simp, by simp, by simp, by simp⟩
+  · have hb := sum_map_le fun r m => (hs r m).2
+    unfold slbcSize bodySize
+    rw [e5, e6, e7, e8]
+    simp only [List.isEmpty_nil, ite_true, List.map_nil, List.sum_nil]
+    omega
+
+#assert_std_axioms format_of_rowsSmall specBytes4_length specBytes_length check_encode_iff_sat_of_size
 
 end Dsig.Verifier.SlbcLength

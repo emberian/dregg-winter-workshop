@@ -268,4 +268,3 @@ shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_branch_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.stateRoot_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.tree_binds
-shape[unlocated-collision]	Dreggference.ObliviousNaming.merkleFold_same_index_unique_or_collision
