@@ -31,6 +31,11 @@ pub const ZERO: Dg = [0; 4];
 /// Levels of the ledger's trees (Lean `depth`), and of the tree of one-time keys (`keyDepth`).
 pub const DEPTH: usize = 32;
 pub const KEY_DEPTH: usize = 10;
+/// The chains of a one-time key (Lean `sigChains`): one for each two bits of a digest. A chain is three steps long.
+pub const SIG_CHAINS: usize = 128;
+/// What the base-four digits of a signed message add up to (Lean `sigSum`). One salt in about eight thousand gives this sum, and the
+/// signature is then checked by `3 * 128 - 234 = 150` steps of chains.
+pub const SIG_SUM: u64 = 234;
 pub const LIMIT: u64 = 1 << 62;
 const TAG_PLAIN: u64 = 5;
 const TAG_FLOOR: u64 = 6;
@@ -48,8 +53,8 @@ pub const CREATE: u8 = 14;
 pub const REGISTER: u8 = 15;
 pub const BOUNCE: u8 = 17;
 pub const ARRIVE: u8 = 18;
-/// Pairs of the signature under way: how many, then `(preimage, other hash)` each.
-pub const PAIRS: u8 = 32;
+/// Values of the signature under way: how many, then one of a chain each.
+pub const SHOWN: u8 = 32;
 /// The siblings of its one-time key.
 pub const KEY_PATH: u8 = 33;
 
@@ -138,6 +143,31 @@ pub fn compress(a: &Dg, b: &Dg) -> Dg {
 
 pub fn chain_from(x: Dg, l: &[Dg]) -> Dg {
     l.iter().fold(x, |x, y| compress(&x, y))
+}
+
+/// The value `steps` along a chain from `x` (Lean `walk`).
+pub fn walk(x: Dg, steps: u64) -> Dg {
+    (0..steps).fold(x, |x, _| compress(&x, &ZERO))
+}
+
+/// The message whose digits a signature of `m` with the salt `salt` opens (Lean `salted`).
+pub fn salted(m: &Dg, salt: u64) -> Dg {
+    compress(m, &[salt, 0, 0, 0])
+}
+
+/// The sum of the base-four digits of `m` (Lean `digitSum sigChains`).
+pub fn digit_sum(m: &Dg) -> u64 {
+    // Each pair of bits is its low bit and twice its high one.
+    m.iter().map(|w| (w & 0x5555_5555_5555_5555).count_ones() as u64 + 2 * (w & 0xAAAA_AAAA_AAAA_AAAA).count_ones() as u64).sum()
+}
+
+/// One chain of a signature (Lean `ends`): the value shown at the lowest digit of `*m` is walked to the chain's end and hashed into the
+/// one-time key so far; `*m` loses the digit, which is returned.
+pub fn open_chain(m: &mut Dg, acc: &mut Dg, shown: &Dg) -> u64 {
+    let d = m[0] & 3;
+    *acc = compress(acc, &walk(*shown, 3 - d));
+    *m = core::array::from_fn(|i| m[i] >> 2 | m.get(i + 1).map_or(0, |w| w << 62));
+    d
 }
 
 /// The engine's digest that these four words are (Lean `wide`).
@@ -249,7 +279,7 @@ pub struct Counters {
     nm: Dg,
     /// What the transaction still has to pay (Lean `Cx.pay`).
     pay: Dg,
-    /// The statement being signed, less the bits read; the one-time key so far; the account's key.
+    /// The statement being signed with its salt, less the digits read; the one-time key so far; the account's key.
     sig_m: Dg,
     sig_acc: Dg,
     sig_vk: Dg,
@@ -264,8 +294,10 @@ pub struct Counters {
     /// `0` between transactions, `1` in one, `2` once it has a leg; [`CONSENT`]: no batch's run, but a signature alone.
     op: u64,
     sig_nonce: u64,
-    /// Pairs still to be read, and one for the path; `0`: no signature is under way.
+    /// Values still to be read, and one for the path; `0`: no signature is under way.
     sig_left: u64,
+    /// The sum of the digits read.
+    sig_sum: u64,
     pub acts: u64,
     pub seq: u64,
     pub exits: u64,
@@ -323,9 +355,10 @@ impl Run {
         Run { payer, vault, c, inbox_chain, frontier: [[0; 32]; EXIT_DEPTH + 1] }
     }
 
-    /// Begin to read a signature of `m` by the last one-time key of `vk`: [`PAIRS`] and a [`KEY_PATH`], and nothing else.
-    pub fn consent(payer: Digest, vault: Digest, m: Dg, vk: Dg) -> Self {
-        let c = Counters { op: CONSENT, tx: m, sig_m: m, sig_vk: vk, sig_nonce: LAST_KEY, sig_left: 257, ..Counters::default() };
+    /// Begin to read a signature of `m` with the salt `salt` by the last one-time key of `vk`: [`SHOWN`] and a [`KEY_PATH`], and nothing else.
+    pub fn consent(payer: Digest, vault: Digest, m: Dg, vk: Dg, salt: u64) -> Self {
+        let sig_left = SIG_CHAINS as u64 + 1;
+        let c = Counters { op: CONSENT, tx: m, sig_m: salted(&m, salt), sig_vk: vk, sig_nonce: LAST_KEY, sig_left, ..Counters::default() };
         Run { payer, vault, c, inbox_chain: [0; 32], frontier: [[0; 32]; EXIT_DEPTH + 1] }
     }
 
@@ -374,13 +407,13 @@ impl Run {
 
     /// One item, by the rule of its region (Lean `Step`).
     fn item(&mut self, h: &impl Keccak256Oracle, tag: u8, b: &mut Reader<'_>) -> Result<(), Refused> {
-        if self.c.op == CONSENT && !matches!(tag, PAIRS | KEY_PATH) {
+        if self.c.op == CONSENT && !matches!(tag, SHOWN | KEY_PATH) {
             return Err(Refused::Order);
         }
         // A signature is read whole before anything else happens.
         match (self.c.sig_left, tag) {
-            (0, PAIRS | KEY_PATH) => return Err(Refused::Order),
-            (0, _) | (2.., PAIRS) | (1, KEY_PATH) => {}
+            (0, SHOWN | KEY_PATH) => return Err(Refused::Order),
+            (0, _) | (2.., SHOWN) | (1, KEY_PATH) => {}
             _ => return Err(Refused::Order),
         }
         match tag {
@@ -394,7 +427,7 @@ impl Run {
             ARRIVE => self.arrive(h, b),
             BEGIN => self.begin(b),
             LEG => self.leg(b),
-            PAIRS => self.pairs(b),
+            SHOWN => self.shown(b),
             KEY_PATH => self.key_path(b),
             EXIT => self.exit(h, b),
             END => self.end(b),
@@ -571,7 +604,7 @@ impl Run {
         Ok(())
     }
 
-    /// The record, the commitment after, `(lamports, asset, amount)`, the siblings. Its signature follows.
+    /// The record, the commitment after, `(lamports, asset, amount)`, the siblings, the signature's salt. The signature follows.
     #[inline(never)]
     fn leg(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.inside()?;
@@ -584,11 +617,12 @@ impl Run {
         let head = chain_from(ZERO, &[k, vk]);
         let old = chain_from(head, &[m, fl, cm, pt]);
         put(b, DEPTH, place(&k), old, chain_from(head, &[[m[0], nonce, m[2], m[3]], fl, com, new]), &mut self.c.acc)?;
+        let salt = b.word()?;
         let c = &mut self.c;
         c.nm = compress(&c.nm, &k);
         c.op = 2;
-        c.sig_m = chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, m[1], c.slot, 0]]);
-        (c.sig_acc, c.sig_vk, c.sig_nonce, c.sig_left) = (ZERO, vk, m[1], 257);
+        c.sig_m = salted(&chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, m[1], c.slot, 0]]), salt);
+        (c.sig_acc, c.sig_vk, c.sig_nonce, c.sig_left, c.sig_sum) = (ZERO, vk, m[1], SIG_CHAINS as u64 + 1, 0);
         Ok(())
     }
 
@@ -612,9 +646,9 @@ impl Run {
         Ok(())
     }
 
-    /// Lean `openKey`, some bits of it.
+    /// Some chains of a signature (Lean `ends`, and `chain` of them).
     #[inline(never)]
-    fn pairs(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+    fn shown(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         let (&n, rest) = b.0.split_first().ok_or(Refused::Shape)?;
         b.0 = rest;
         let c = &mut self.c;
@@ -622,10 +656,7 @@ impl Run {
             return Err(Refused::Shape);
         }
         for _ in 0..n {
-            let (x, y) = (compress(&b.dg()?, &ZERO), b.dg()?);
-            let (l, r) = if c.sig_m[0] & 1 == 1 { (y, x) } else { (x, y) };
-            c.sig_acc = compress(&compress(&c.sig_acc, &l), &r);
-            c.sig_m = core::array::from_fn(|i| c.sig_m[i] >> 1 | c.sig_m.get(i + 1).map_or(0, |w| w << 63));
+            c.sig_sum += open_chain(&mut c.sig_m, &mut c.sig_acc, &b.dg()?);
         }
         c.sig_left -= n as u64;
         Ok(())
@@ -634,8 +665,9 @@ impl Run {
     #[inline(never)]
     fn key_path(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         let c = &mut self.c;
-        // The account's nonce says which of the key's one-time keys signs, once.
-        if c.sig_nonce >> KEY_DEPTH != 0 {
+        // The account's nonce says which of the key's one-time keys signs, once. Another message under that key has a digit
+        // below this one's somewhere, because their digits add up to the same.
+        if c.sig_nonce >> KEY_DEPTH != 0 || c.sig_sum != SIG_SUM {
             return Err(Refused::Signature);
         }
         let mut v = c.sig_acc;

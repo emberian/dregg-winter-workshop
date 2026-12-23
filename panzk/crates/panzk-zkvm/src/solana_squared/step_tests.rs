@@ -266,6 +266,29 @@ fn claims_are_what_the_program_does_not_check() {
     assert_eq!((s.vault, s.fees), (vec![(NATIVE, 997)], 7));
 }
 
+/// Lean `sig_once` on real hashes: a key that signs two messages at one nonce shows, in each signature, a value from which the other's
+/// value of that chain is reached by steps of the hash. The digits of each add up to the sum, and the sum is counted as L1 counts it.
+#[test]
+fn a_key_that_signs_twice_shows_what_it_kept() {
+    use super::keys::digit;
+    use wire::{SIG_CHAINS, SIG_SUM};
+    let (k, m) = (keys(0), [r(5), r(6)]);
+    let s = m.map(|m| k.sign(3, &m).unwrap());
+    let d = [0, 1].map(|i| wire::salted(&m[i], s[i].salt));
+    for i in [0, 1] {
+        assert!(sig_ok(&k.vk(), 3, &m[i], &s[i]) && !sig_ok(&k.vk(), 3, &m[1 - i], &s[i]) && !sig_ok(&k.vk(), 4, &m[i], &s[i]));
+        assert_eq!((0..SIG_CHAINS).map(|j| digit(&d[i], j)).sum::<u64>(), SIG_SUM);
+        // Where the other's digit is smaller, its value is before this one's, and never the other way.
+        let before: Vec<usize> = (0..SIG_CHAINS).filter(|&j| digit(&d[1 - i], j) < digit(&d[i], j)).collect();
+        assert!(!before.is_empty());
+        for j in before {
+            let steps = digit(&d[i], j) - digit(&d[1 - i], j);
+            assert_eq!(wire::walk(s[1 - i].shown[j], steps), s[i].shown[j]);
+            assert_ne!(wire::walk(s[i].shown[j], steps), s[1 - i].shown[j]);
+        }
+    }
+}
+
 /// What the program refuses, each beside the batch it was made from, which runs.
 #[test]
 fn the_program_refuses() {
@@ -296,17 +319,19 @@ fn the_program_refuses() {
     let mut other = good.clone();
     other.legs[0].commitment = r(5);
     assert_eq!(run(&other), refused);
-    // The same with the one-time key that did sign beside it: the account has that key, and the signature does not open to it.
-    let once = |t: &Transaction| {
-        let mut b = Batch::new(INST, &from);
-        b.transaction(t).unwrap();
-        let at = b.tape[item_at(&b, 8) + 35] as usize;
-        (b, at)
-    };
-    let ((b, at), (mut false_, there)) = (once(&good), once(&other));
-    assert_ne!(false_.far[there], b.far[at]);
-    false_.far[there] = b.far[at];
-    assert!(matches!(false_.run(), Err(StepError::Refused)));
+    // The owner's own values at the digits of a salt whose digits do not add up to the sum: they open to the account's key, and the
+    // program refuses them, as L1 does. Without that sum the values of one signature could be walked on to another's.
+    let Auth::Signed(s) = &good.legs[0].auth else { unreachable!() };
+    let nonce = from.get(&r(1)).unwrap().as_vk().unwrap().nonce;
+    let tx = tx_of(&good.salt, &good.exits, good.legs.iter().map(|g| g.key));
+    let m = Batch::new(INST, &from).leg_digest(&tx, &r(1), &good.legs[0].commitment, &good.legs[0].moves).unwrap();
+    let salt = (0..).find(|salt| wire::digit_sum(&wire::salted(&m, *salt)) != wire::SIG_SUM).unwrap();
+    let shown = keys(0).show(nonce, &m, salt);
+    assert_eq!(shown.one_time_key(&m), s.one_time_key(&m));
+    assert!(sig_ok(&keys(0).vk(), nonce, &m, s) && !sig_ok(&keys(0).vk(), nonce, &m, &shown));
+    let mut loose = good.clone();
+    loose.legs[0].auth = Auth::Signed(shown);
+    assert_eq!(run(&loose), refused);
     let mut stolen = good.clone();
     stolen.legs[0].auth = stolen.legs[1].auth.clone();
     assert_eq!(run(&stolen), refused);

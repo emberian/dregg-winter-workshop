@@ -402,7 +402,7 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
         header: *h,
         cert: n.certify(h, &[0, 1, 2]).into(),
         opening: ledger.l1_opening(),
-        items: b.l1_items(RUN_PAIRS).unwrap(),
+        items: b.l1_items(RUN_SHOWN).unwrap(),
     };
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2, 3]))), "InvalidInstructionData");
     // All of them sign a state the batch does not leave. The run is closed again, so the good one can be made.
@@ -833,7 +833,7 @@ fn a_run_goes_on_where_it_stopped() {
         opening: ledger.l1_opening(),
         items,
     };
-    let items = b.l1_items(RUN_PAIRS).unwrap();
+    let items = b.l1_items(RUN_SHOWN).unwrap();
     // It is made, given its items, and settled by, which closes it.
     let sends = pack_items(&items).len() as u64 + 2;
     for loses in [Loses::Answers, Loses::Both] {

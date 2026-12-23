@@ -51,7 +51,7 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
     b.create(key, vk, None, [1; 4]).unwrap();
     b.deposit(key, HELD).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
     let last = b.ledger().clone();
     let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();

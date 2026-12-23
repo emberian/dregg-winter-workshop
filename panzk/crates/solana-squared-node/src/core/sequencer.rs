@@ -32,7 +32,7 @@ use super::{
 };
 use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
-use crate::l1::RUN_PAIRS;
+use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
 use crate::l1_proof::{self, Claimed, Words};
 use crate::wal::RecordedPreconf;
@@ -1578,7 +1578,7 @@ impl Sequencer {
         let action = match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert },
             L1ExecutionKind::StepLedgerRun => {
-                let items = q.a.batch.l1_items(RUN_PAIRS).ok_or("a batch with a claim that L1 has nobody to check")?;
+                let items = q.a.batch.l1_items(RUN_SHOWN).ok_or("a batch with a claim that L1 has nobody to check")?;
                 L1Action::SettleLedgerRun { header, cert, opening: q.opening.clone(), items }
             }
             L1ExecutionKind::L1ZkProof { .. } => {

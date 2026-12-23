@@ -776,7 +776,7 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 #[inline(never)]
 fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
-    if data.len() != 8 + 3 * 32 || system.address() != &pinocchio_system::ID {
+    if data.len() != 8 + 3 * 32 + 8 || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     frozen(id, vault)?;
@@ -784,7 +784,9 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     let m = wind_out::consent(vault, &words(&data[8..]), &digest_at(data, 72));
     let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
     create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
-    save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..])))
+    // The salt of the signature to come is the last word.
+    let salt = u64::from_le_bytes(*data[104..].first_chunk().ok_or(BAD)?);
+    save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), salt))
 }
 
 /// Mark the place of an account of the last settled state left, in the record of the places around it: for the first time, unless it is `again`.

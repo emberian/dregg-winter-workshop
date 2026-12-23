@@ -11,9 +11,9 @@
 //! * [`Ledger`] is the state as its operator holds it, committed by trees of [`DEPTH`] levels in which a
 //!   record's place is the low bits of its key (Lean `rootOf`). Two keys with one place cannot both be
 //!   there: the operator refuses the second.
-//! * [`Keys`] are the account keys the program checks itself: a tree of one-time keys made of hashes,
+//! * [`Keys`] are the account keys the program checks itself: a tree of one-time keys made of hash chains,
 //!   one an update, chosen by the account's nonce (Lean `SigOk`). An owner signs [`Batch::leg_digest`]. A key
-//!   that signs two statements at one nonce gives itself away.
+//!   that signs two statements at one nonce shows, in each signature, a value the other kept (Lean `sig_once`).
 //! * What the program cannot check it leaves as [`claims`]: a digest of a statement that somebody else must
 //!   check (Lean `Meaning`). [`BatchZk::claims`] lists them, and a [`claims::ClaimBundle`] shows them to a receiver: the
 //!   evidence of a Solana transaction, the proof of a leg under a key the program does not read, a consent, a floor.
@@ -832,9 +832,9 @@ impl Batch {
                 Auth::Signed(s) => {
                     self.tape.push(1);
                     self.far(sibs);
-                    self.far(s.pairs.iter().flat_map(|(x, y)| [*x, *y]));
+                    self.far(s.shown.iter().copied());
                     self.far(s.path.iter().copied());
-                    self.far([s.one_time_key(&claim.digest(&self.inst).ok_or(StepError::Shape("an account"))?)]);
+                    self.tape.push(s.salt);
                 }
                 Auth::Claimed => {
                     self.tape.push(0);
@@ -867,8 +867,8 @@ impl Batch {
     }
 
     /// The tape as the L1 program reads it, item by item: [`ledger_run`]'s bytes, a signature in as many items
-    /// as `pairs` at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it.
-    pub fn l1_items(&self, pairs: usize) -> Option<Vec<Vec<u8>>> {
+    /// as `shown` values at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it.
+    pub fn l1_items(&self, shown: usize) -> Option<Vec<Vec<u8>>> {
         use dsig_solana_wire::ledger_run as l1;
         let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let far = |at: u64, n: usize| self.far[at as usize..at as usize + n].as_flattened();
@@ -891,9 +891,9 @@ impl Batch {
                     12
                 }
                 l1::LEG if words[31] == 1 => {
-                    out.push(item(l1::LEG, &[&words[..31], far(words[32], DEPTH)]));
-                    for some in far(words[33], 512).chunks(8 * pairs) {
-                        out.push([&[l1::PAIRS, (some.len() / 8) as u8][..], &le(some)].concat());
+                    out.push(item(l1::LEG, &[&words[..31], far(words[32], DEPTH), &words[35..36]]));
+                    for some in far(words[33], l1::SIG_CHAINS).chunks(4 * shown) {
+                        out.push([&[l1::SHOWN, (some.len() / 4) as u8][..], &le(some)].concat());
                     }
                     out.push(item(l1::KEY_PATH, &[far(words[34], KEY_DEPTH)]));
                     36

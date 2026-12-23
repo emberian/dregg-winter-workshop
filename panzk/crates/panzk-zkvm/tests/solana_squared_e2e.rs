@@ -1743,8 +1743,8 @@ fn a_child_settles_with_what_it_claims() {
 const HASH_UNITS: usize = 6_000;
 const ITEM_UNITS: usize = 1_250_000;
 const ITEM_BYTES: usize = 3_600;
-/// Pairs of a signature in one item.
-const PAIRS: usize = 27;
+/// Values of a signature in one item.
+const SHOWN: usize = 52;
 
 /// The hashes an item makes.
 fn hashes(item: &[u8]) -> usize {
@@ -1754,8 +1754,8 @@ fn hashes(item: &[u8]) -> usize {
         run::CREDIT | run::REFUND | run::CREATE => 76,
         run::REGISTER => 64,
         run::BEGIN | run::EXIT => 4,
-        run::LEG => 83,
-        run::PAIRS => 3 * item[1] as usize,
+        run::LEG => 84,
+        run::SHOWN => 4 * item[1] as usize,
         run::KEY_PATH => 10,
         run::END => 64,
         _ => 1,
@@ -1823,7 +1823,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     b.transaction(&t).unwrap();
     let t = c.transaction(&b, &[(0, -1_200_000)], vec![Crossing::value(root_of(&bob), 1_200_000)]);
     b.transaction(&t).unwrap();
-    let items = b.l1_items(PAIRS).unwrap();
+    let items = b.l1_items(SHOWN).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
     let units = l.run_batch(r, &items).unwrap();
     let (n, bytes) = (items.iter().map(|i| hashes(i)).sum::<usize>(), items.concat().len());
@@ -1889,15 +1889,17 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     let exit = first(&items, run::EXIT);
     let (leg, end) = (first(&items, run::LEG), first(&items, run::END));
     let bump = |at: usize, by: usize| move |i: &mut Vec<Vec<u8>>| i[at][by] ^= 1;
-    // More to the exit than its transaction names, or to another; another commitment than the one signed; a preimage; a sibling.
+    // More to the exit than its transaction names, or to another; another commitment than the one signed; a value of a chain; a sibling.
     assert_eq!(tamper(&mut l, 2, &bump(exit, 65)), no(No::Names));
     assert_eq!(tamper(&mut l, 12, &bump(exit, 1)), no(No::Names));
     assert_eq!(tamper(&mut l, 3, &bump(leg, 1 + 192)), no(No::Signature));
     assert_eq!(tamper(&mut l, 4, &bump(leg + 1, 2)), no(No::Signature));
+    // Another salt: the digits are other ones, and do not add up.
+    assert_eq!(tamper(&mut l, 13, &|i| *i[leg].iter_mut().nth_back(7).unwrap() ^= 1), no(No::Signature));
     assert_eq!(tamper(&mut l, 5, &bump(end, 9)), no(No::Opening));
     // The record of an account richer than it is; no signature; a transaction that leaves out an account it names.
     assert_eq!(tamper(&mut l, 6, &bump(leg, 1 + 5 * 32 + 8)), no(No::Opening));
-    assert_eq!(tamper(&mut l, 7, &|i| drop(i.drain(leg + 1..=leg + 1 + 256usize.div_ceil(PAIRS)))), no(No::Order));
+    assert_eq!(tamper(&mut l, 7, &|i| drop(i.drain(leg + 1..=leg + 1 + run::SIG_CHAINS.div_ceil(SHOWN)))), no(No::Order));
     let begin = first(&items, run::BEGIN);
     assert_eq!(tamper(&mut l, 8, &|i| i[begin][33] ^= 1), no(No::Names));
     // The payment to bob made twice: the second finds the account as the first left it.
@@ -1953,7 +1955,7 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
     let mut b = c.batch();
     queue.iter().for_each(|x| b.deposit(x.to, x.n).unwrap());
     let r = l.open_run(1, &genesis).unwrap();
-    let units = l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    let units = l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
     println!("two deposits run on L1: {units:?} units");
     // It goes back, as the entry it was.
     let paid = [Crossing::given_back(root_of(&squat), 2_000_000, 0)];
@@ -2295,7 +2297,7 @@ fn settle_paid(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1
     let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
     let (counts, programs) = room(name);
     let Paid { batch, deposits, exits } = p;
-    let items = batch.l1_items(PAIRS).unwrap();
+    let items = batch.l1_items(SHOWN).unwrap();
     let t = Instant::now();
     let (proof, after) = batch.prove_l1(opening, &counts, [5; 32]).unwrap();
     let proved = t.elapsed();
@@ -2394,7 +2396,7 @@ fn a_run_pays_who_carried_it() {
     l.deposit(20_000_000, A);
     let Paid { batch, exits, .. } = paid(&mut c, 2, l1::SETTLER);
     let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &batch.l1_items(PAIRS).unwrap()).unwrap();
+    l.run_batch(r, &batch.l1_items(SHOWN).unwrap()).unwrap();
     let above: Vec<Exit> = exits.iter().map(|e| Exit::pay(l1::SETTLER, e.n)).collect();
     let h = header_of(&l, &genesis.commitment(), batch.ledger().commitment(), &above);
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
@@ -3316,14 +3318,13 @@ impl L1 {
         let run = self.run_address(salt);
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(run), ro(Pubkey::default())];
         let vk = keys.vk();
-        let data = [&[l1::ESCAPE_CONSENT][..], &salt.to_le_bytes(), claimed::bytes(key), claimed::bytes(&vk), &to].concat();
+        let s = keys.sign(dsig_solana_wire::ledger_run::LAST_KEY, &wind_out::consent(&self.vault.to_bytes(), key, &to)).unwrap();
+        let data = [&[l1::ESCAPE_CONSENT][..], &salt.to_le_bytes(), claimed::bytes(key), claimed::bytes(&vk), &to, &s.salt.to_le_bytes()].concat();
         if let r @ Err(_) = self.send(&[self.ix(accounts, data)], false) {
             return Err(error_of(r));
         }
-        let s = keys.sign(dsig_solana_wire::ledger_run::LAST_KEY, &wind_out::consent(&self.vault.to_bytes(), key, &to)).unwrap();
         let le = |l: &[Root]| l.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let pairs: Vec<Root> = s.pairs.iter().flat_map(|(x, y)| [*x, *y]).collect();
-        let mut items: Vec<Vec<u8>> = pairs.chunks(2 * PAIRS).map(|c| [&[dsig_solana_wire::ledger_run::PAIRS, (c.len() / 2) as u8][..], &le(c)].concat()).collect();
+        let mut items: Vec<Vec<u8>> = s.shown.chunks(SHOWN).map(|c| [&[dsig_solana_wire::ledger_run::SHOWN, c.len() as u8][..], &le(c)].concat()).collect();
         items.push([&[dsig_solana_wire::ledger_run::KEY_PATH][..], &le(&s.path)].concat());
         self.run_batch(run, &items).map(|_| run)
     }
@@ -3357,7 +3358,7 @@ fn a_dead_committee_locks_nothing() {
     let t = c.transaction(&b, &[(0, -1_200_000)], vec![Crossing::value(of(&bob), 1_200_000)]);
     b.transaction(&t).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
     let exits = [Exit::pay(bob, 1_200_000)];
     let last = b.ledger().clone();
     let h = Header { inbox: 4, ..header_of(&l, &genesis.commitment(), last.commitment(), &exits) };
@@ -3372,7 +3373,7 @@ fn a_dead_committee_locks_nothing() {
     let mut next = Batch::new(c.chain.instance(), &last);
     next.tick();
     let r = l.open_run(2, &last).unwrap();
-    l.run_batch(r, &next.l1_items(PAIRS).unwrap()).unwrap();
+    l.run_batch(r, &next.l1_items(SHOWN).unwrap()).unwrap();
     let late = Header { seq: 1, inbox: 4, inbox_chain: l.vault_32(l1::V_INBOX_CHAIN), ..header_of(&l, &last.commitment(), next.ledger().commitment(), &[]) };
 
     // Not a slot early, and nothing leaves a vault that is not frozen. What stakers do does not put it off.
@@ -3495,7 +3496,7 @@ fn a_frozen_vault_keeps_the_floors() {
         b.deposit(root_of(to), *n).unwrap();
     }
     let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
     let last = b.ledger().clone();
     let h = Header { inbox: 3, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();

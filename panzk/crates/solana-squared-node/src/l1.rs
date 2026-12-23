@@ -317,7 +317,7 @@ pub enum L1Action {
         cert: Warrant,
         /// `Ledger::l1_opening` of the ledger the batch starts from.
         opening: Vec<u8>,
-        /// `Batch::l1_items` with [`RUN_PAIRS`] pairs of a signature to an item.
+        /// `Batch::l1_items` with [`RUN_SHOWN`] values of a signature to an item.
         items: Vec<Vec<u8>>,
     },
     /// Close what an attempt that was stopped after its batch settled left on L1: the account of its work, and the records of deposits taken in. Only when this
@@ -429,10 +429,11 @@ const CRANK_UNITS: u32 = 1_350_000;
 const LANDED_INLINE: usize = 2_560;
 /// Bytes of an account and its opening that one has room for.
 const ESCAPED_INLINE: usize = 3_340;
-/// Pairs of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]).
-pub const RUN_PAIRS: usize = 27;
-/// Pairs of a consent's signature in one transaction, which is then a legacy one.
-const CONSENT_PAIRS: usize = 8;
+/// Values of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]): as many as one transaction's units pay for when
+/// every chain is walked its whole length.
+pub const RUN_SHOWN: usize = 52;
+/// Values of a consent's signature in one transaction, which is then a legacy one.
+const CONSENT_SHOWN: usize = 16;
 /// Compute units a run's item takes for each hash it makes, rounded up, and what a transaction of items may use.
 const HASH_UNITS: usize = 6_000;
 const ITEM_UNITS: usize = 1_250_000;
@@ -589,8 +590,9 @@ fn item_hashes(item: &[u8]) -> usize {
         Some(&(ledger_run::CREDIT | ledger_run::REFUND | ledger_run::CREATE)) => 76,
         Some(&(ledger_run::REGISTER | ledger_run::END)) => 64,
         Some(&(ledger_run::BEGIN | ledger_run::EXIT)) => 4,
-        Some(&ledger_run::LEG) => 83,
-        Some(&ledger_run::PAIRS) => 3 * item.get(1).copied().unwrap_or(0) as usize,
+        Some(&ledger_run::LEG) => 84,
+        // Three steps of a chain at most, and one into the key.
+        Some(&ledger_run::SHOWN) => 4 * item.get(1).copied().unwrap_or(0) as usize,
         Some(&ledger_run::KEY_PATH) => 10,
         _ => 1,
     }
@@ -1456,11 +1458,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let (payer, run) = (self.payer()?, self.run_address(salt)?);
         let message = wind_out::consent(&self.vault_address, account_key, &recipient);
         let signature = keys.sign(ledger_run::LAST_KEY, &message).ok_or("the account's one-time keys have no last one")?;
-        let data = [&[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient].concat();
+        let data = [&[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient, &signature.salt.to_le_bytes()].concat();
         self.send(&[self.ix(vec![signer(payer), ro(self.vault()), rw(run), ro(SYSTEM)], data)], &[payer], CALL_UNITS)?;
-        for some in signature.pairs.chunks(CONSENT_PAIRS) {
-            let words: Vec<u64> = some.iter().flat_map(|(x, y)| [*x, *y].concat()).collect();
-            self.add_items(run, &[&[ledger_run::PAIRS, some.len() as u8][..], &le(&words)].concat())?;
+        for some in signature.shown.chunks(CONSENT_SHOWN) {
+            self.add_items(run, &[&[ledger_run::SHOWN, some.len() as u8][..], &le(some.as_flattened())].concat())?;
         }
         self.add_items(run, &[&[ledger_run::KEY_PATH][..], &le(signature.path.as_flattened())].concat())?;
         Ok(run.to_bytes())
