@@ -2672,7 +2672,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         if ((S->nonlin || !S->custodian_endpoints.empty()) && !env_bool_strict("DPW_NONLIN_CLIENT_OWNED_HOOK", false)) {
             GGML_ABORT(
                 "dark-pouw: DPW_NONLIN / DPW_CUSTODIAN_ENDPOINTS terminates all 3 custodian share pipes in this local "
-                "hook process (sovereign data-owner client hook, NOT multi-host oblivious custody); "
+                "process (it sees all three output shares, so it must belong to the data owner); "
                 "set DPW_NONLIN_CLIENT_OWNED_HOOK=1 only when this process runs on the data-owner host");
         }
         if (S->nonlin && S->custodian_endpoints.empty()) {

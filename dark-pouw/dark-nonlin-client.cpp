@@ -1,6 +1,5 @@
 // Client of the three-custodian nonlinear-op service; protocol in dark_custodiand.rs of the dark-pouw reference crate.
-// Terminates all 3 custodian pipes in this sovereign data-owner client hook process (requires DPW_NONLIN_CLIENT_OWNED_HOOK=1);
-// forwards per-custodian F_p61 shares on input and reconstructs MAC2-verified outputs into *y_opt when requested.
+// See dark-nonlin-client.h for who may run it.
 #include "dark-nonlin-client.h"
 #include "dark-pouw.h"
 #include "ggml.h"
@@ -130,7 +129,7 @@ static void require_client_owned_hook(const char * where) {
     if (!env_bool_strict("DPW_NONLIN_CLIENT_OWNED_HOOK", false)) {
         GGML_ABORT(
             "dark-nonlin: %s terminates all 3 custodian share pipes in this local process "
-            "(sovereign data-owner client hook, NOT multi-host oblivious custody); "
+            "(this process sees all three output shares, so it must belong to the data owner); "
             "set DPW_NONLIN_CLIENT_OWNED_HOOK=1 only when this host is the data owner",
             where);
     }

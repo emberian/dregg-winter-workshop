@@ -1,19 +1,13 @@
 // Client side of the three-custodian nonlinear-op service (`dark_custodiand` in the dark-pouw reference crate),
 // request magic DNL2.
 //
-// TRUST MODEL — SOVEREIGN DATA-OWNER CLIENT HOOK vs. MULTI-HOST OBLIVIOUS CUSTODY:
-//   - `dnl_client` terminates ALL THREE custodian channels in this single local process (either three spawned local
-//     `dark_custodiand` child processes over Unix sockets or three TCP endpoints).
-//   - Input handoff (`*_shares`) forwards each custodian only its own F_p61 share array, but `call_shares` receives
-//     ALL THREE output shares back into this process, verifies MAC2, and when `y_opt != nullptr` (as in
-//     `dark-pouw-hook.cpp` returning tensors to `ggml`) reconstructs the cleartext f32 activation locally.
-//   - Accordingly, this client hook is ONLY valid on the sovereign data-owner client host reconstructing its own
-//     activations — NOT as an untrusted server enforcing multi-host oblivious custody. Constructing `dnl_client` or
-//     calling `call_shares` therefore requires explicit `DPW_NONLIN_CLIENT_OWNED_HOOK=1` (strictly parsed; any
-//     unrecognized value aborts fail-closed).
-//   - True multi-host oblivious custody requires keeping custodian shares strictly separated across 3 non-colluding
-//     custodian hosts (e.g. `dpd2_decrypt(..., sealed=true, z_client=nullptr)`) without terminating all 3 share pipes
-//     in one hook process.
+// Who may run this: the owner of the data, on its own host. One process holds the channels to all three custodians
+// (local `dark_custodiand` children over Unix sockets, or three TCP endpoints). Each custodian receives only its own
+// F_p61 shares, but `call_shares` gets all three output shares back, verifies MAC2 and, when `y_opt != nullptr`,
+// reconstructs the activation in the clear (`dark-pouw-hook.cpp` returns it to ggml). So constructing a `dnl_client`
+// or calling `call_shares` requires DPW_NONLIN_CLIENT_OWNED_HOOK=1; a value that is not a boolean aborts.
+// Custody spread over three hosts must keep the output shares apart instead, as
+// `dpd2_decrypt(..., sealed=true, z_client=nullptr)` does.
 #pragma once
 
 #include "dark-custodian-channel.h"
@@ -78,7 +72,7 @@ class dnl_client {
     // Share-native API: forwards each custodian only its own F_p61 input share array (never computes cleartext Z/amax/
     // row-max on input). Receives all 3 custodian output shares in this local client-owned process, verifies MAC2,
     // stores output F_p61 shares when out_shares != nullptr, and reconstructs cleartext f32 into *y_opt when
-    // y_opt != nullptr (sovereign data-owner client hook only; requires DPW_NONLIN_CLIENT_OWNED_HOOK=1).
+    // y_opt != nullptr (on the data owner's host only; requires DPW_NONLIN_CLIENT_OWNED_HOOK=1).
     void rms_norm_shares(const std::array<std::vector<uint64_t>, 3> & x24_sh,
                          const std::array<std::vector<uint64_t>, 3> & x20_sh,
                          int64_t rows, int64_t d, float eps, int pub_scale_exp,
