@@ -11,14 +11,28 @@ import SolanaLift.Refine.Run
   program that has them, comes back with what `mul_exec`, `cook_exec` and `prod_exec` say, in so many steps and units.
 * `build`: the program of `SolanaLift.Asm.Tower` with its tables, written only when the tables pass `tablesCheck`.
   `build_is`: what was written is that program, and its tables satisfy `TablesOk` in a machine that has them.
-* `Exec.svm`: a run of an assembled program from its entry is a completed `Svm.run`, by
+* `Exec.svm`: a run of an assembled program from its entry that makes no system call is a completed `Svm.run`, by
   `SolanaLift.Refine.runRefinesWithoutSyscalls`; `product_svm` is that for the program whose entry is `prod`.
+  (`SolanaLift.Asm.System` has the runs that make system calls.)
 -/
 
 namespace SolanaLift.Asm
 open Trjitt Trjitt.Sbpf Dsig.BinField Dsig.Piop
 
 set_option autoImplicit false
+
+namespace Tower
+
+theorem mul_local : mul.local = true := by decide +kernel
+theorem cook_local : cook.local = true := by decide +kernel
+
+/-- The product makes no system call. -/
+theorem prod_free {fs : List Code} {cookFn mulFn : Nat} (hk : fs[cookFn]? = some cook) (hm : fs[mulFn]? = some mul) :
+    Free fs (prod cookFn mulFn) :=
+  .seq (Free.of_local _ rfl) (.seq (.call hk (Free.of_local _ cook_local))
+    (.seq (Free.of_local _ rfl) (.call hm (Free.of_local _ mul_local))))
+
+end Tower
 
 /-- The machine is about to call function `f` of `fs`. -/
 structure AtCall (prog : VerifiedProgram) (fs : List Code) (f : Nat) (vm : VmState) : Prop where
@@ -29,13 +43,13 @@ structure AtCall (prog : VerifiedProgram) (fs : List Code) (f : Nat) (vm : VmSta
 theorem AtCall.rel {prog : VerifiedProgram} {fs : List Code} {f : Nat} {vm : VmState} (A : AtCall prog fs f vm) :
     VRel vm (stOf vm) := ⟨A.regs, fun _ _ => rfl, A.flat, rfl⟩
 
-/-- A call of a function, from where the machine stands, to where it comes back. -/
+/-- A call of a function that makes no system call, from where the machine stands, to where it comes back. -/
 theorem call_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f : Nat} {c : Code} (hf : fs[f]? = some c)
-    {vm : VmState} (A : AtCall prog fs f vm) {t : St} {n d : Nat} (E : Exec fs d c (stOf vm).enter n t)
+    (F : Free fs c) {vm : VmState} (A : AtCall prog fs f vm) {t : St} {n d : Nat} (E : Exec fs d c (stOf vm).enter n t)
     (hc : (n + 2 : Int) ≤ vm.cu.toInt) (hd : vm.frames.size + d < 62) :
     ∃ vm', Ends prog vm (n + 2) ((stOf vm).leave t) (vm.pc + 1) vm' := by
   have X : Exec fs (d + 1) (.call f) (stOf vm) (n + 2) ((stOf vm).leave t) := .call hf E
-  exact X.run P rfl A.rel (fun i hi => by
+  exact X.run_free P _ (.call hf F) rfl A.rel (fun i hi => by
     have : i = 0 := by simpa [Code.emit] using hi
     subst this
     exact A.insn) (by exact_mod_cast hc) (by omega)
@@ -52,7 +66,7 @@ theorem mul_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f :
           (val3 (get64 (memOf vm.mem).byte (vm.getReg r2)) (get64 (memOf vm.mem).byte (vm.getReg r2 + 8))
             (get64 (memOf vm.mem).byte (vm.getReg r2 + 16))) := by
   obtain ⟨n, t, X, B, hv, -⟩ := Tower.mul_exec fs 0 (stOf vm).enter a0 a1 a2 M
-  obtain ⟨vm', E⟩ := call_runs P hf A X (by omega) (by omega)
+  obtain ⟨vm', E⟩ := call_runs P hf (Free.of_local _ Tower.mul_local) A X (by omega) (by omega)
   refine ⟨n + 2, vm', by omega, E.steps, E.pc, E.cu, E.frames, ?_⟩
   rw [enter_reg _ r3 (by decide), enter_reg _ r2 (by decide), enter_mem] at hv
   rw [E.rel.mem, leave_mem]
@@ -67,7 +81,7 @@ theorem cook_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f 
       Tower.Prepared (memOf vm'.mem).byte (vm.getReg r2) (get64 (memOf vm.mem).byte (vm.getReg r1))
         (get64 (memOf vm.mem).byte (vm.getReg r1 + 8)) (get64 (memOf vm.mem).byte (vm.getReg r1 + 16)) := by
   obtain ⟨n, t, X, B, hv, -⟩ := Tower.cook_exec fs 0 (stOf vm).enter C
-  obtain ⟨vm', E⟩ := call_runs P hf A X (by omega) (by omega)
+  obtain ⟨vm', E⟩ := call_runs P hf (Free.of_local _ Tower.cook_local) A X (by omega) (by omega)
   refine ⟨n + 2, vm', by omega, E.steps, E.pc, E.cu, E.frames, ?_⟩
   rw [enter_reg _ r2 (by decide), enter_reg _ r1 (by decide), enter_mem] at hv
   rw [E.rel.mem, leave_mem]
@@ -89,7 +103,7 @@ theorem prod_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f 
           (val3 (get64 (memOf vm.mem).byte (vm.getReg r2)) (get64 (memOf vm.mem).byte (vm.getReg r2 + 8))
             (get64 (memOf vm.mem).byte (vm.getReg r2 + 16))) := by
   obtain ⟨n, t, X, B, hv, -⟩ := Tower.prod_exec fs 0 cookFn mulFn hk hm (stOf vm).enter Q
-  obtain ⟨vm', E⟩ := call_runs P hf A X (by omega) (by omega)
+  obtain ⟨vm', E⟩ := call_runs P hf (Tower.prod_free hk hm) A X (by omega) (by omega)
   refine ⟨n + 2, vm', by omega, E.steps, E.pc, E.cu, E.frames, ?_⟩
   rw [enter_reg _ r3 (by decide), enter_reg _ r2 (by decide), enter_reg _ r1 (by decide), enter_mem] at hv
   rw [E.rel.mem, leave_mem]
@@ -118,15 +132,15 @@ end Tower
 /-! ## In the runtime's interpreter -/
 
 /-- **A run of an assembled program is a run of `Svm`.** Where the two loaders gave the same program and the two
-machines start alike, what `Exec` says of the entry function is what `Svm.run` ends with: it exits, in a state that
-trjitt's end state, which is `t`, is related to. -/
+machines start alike, what `Exec` says of an entry function that makes no system call is what `Svm.run` ends with,
+under every handler: it exits, in a state that trjitt's end state, which is `t`, is related to. -/
 theorem Exec.svm {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {d : Nat} {c : Code} {s t : St} {n : Nat}
-    (hf : fs[0]? = some c) (E : Exec fs d c s n t) {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0)
+    (hf : fs[0]? = some c) (E : Exec fs d c s n t) (F : Free fs c) {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0)
     (hfr : vm.frames = #[]) (hd : d < 63) (hc : (n + 1 : Int) ≤ vm.cu.toInt)
     {σ : Type} (p : Svm.Program) (h : Svm.SyscallHandler σ) (sv : Svm.VmState) (env : σ)
     (PR : Refine.ProgRel prog p) (SR : Refine.StateRel p vm sv) :
     ∃ sv' vm', Svm.run p h sv env = .exit sv' env ∧ Refine.StateRel p vm' sv' ∧ VRel vm' t := by
-  obtain ⟨vm', hr, R', -⟩ := E.halts P hf R hp hfr hd hc
+  obtain ⟨vm', hr, R', -⟩ := E.halts_free P _ hf F R hp hfr hd hc
   obtain ⟨s', run, rel, -⟩ := Refine.runRefinesWithoutSyscalls prog p h (n + 1) vm vm' sv env PR SR hr
   exact ⟨s', vm', run, rel, R'⟩
 
@@ -149,7 +163,7 @@ theorem product_svm {prog : VerifiedProgram} (P : Is prog Tower.productProgram) 
           (val3 (get64 (memOf vm.mem).byte (vm.getReg r2)) (get64 (memOf vm.mem).byte (vm.getReg r2 + 8))
             (get64 (memOf vm.mem).byte (vm.getReg r2 + 16))) := by
   obtain ⟨n, t, X, B, hv, -⟩ := Tower.prod_exec Tower.productProgram 0 1 2 rfl rfl (stOf vm) Q
-  obtain ⟨sv', vm', run, rel, R'⟩ := X.svm P rfl (⟨hr, fun _ _ => rfl, F, rfl⟩ : VRel vm (stOf vm)) hp hfr (by decide)
+  obtain ⟨sv', vm', run, rel, R'⟩ := X.svm P rfl (Tower.prod_free rfl rfl) (⟨hr, fun _ _ => rfl, F, rfl⟩ : VRel vm (stOf vm)) hp hfr (by decide)
     (by omega) p h sv env PR SR
   refine ⟨sv', vm', run, rel, ?_⟩
   rw [R'.mem]

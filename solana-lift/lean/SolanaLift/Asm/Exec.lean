@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Asm.Code
+import Dsig.Emit.Sha256Bytes
 
 /-!
 # What a `Code` does
@@ -7,6 +8,10 @@ import SolanaLift.Asm.Code
 A state is the registers, a function of their number, and the memory, a function of the address: the byte there, and
 whether a program may read and write it. `Exec fs d c s n s'` says that `c`, a piece of the program `fs`, takes `s`
 to `s'` in `n` compute units, calling at most `d` deep. `SolanaLift.Asm.Run` proves that the machine does so.
+
+A program may make four system calls (`Sys`): `sol_sha256`, whose digest is `Dsig.Sha256.sha256` of the bytes of its
+slices, `sol_memcpy_`, `sol_memset_` and `sol_log_compute_units_`, each with the units the runtime charges for it and
+the conditions under which it does not fault. `SolanaLift.Asm.System` proves that trjitt's machine makes them so.
 -/
 
 namespace SolanaLift.Asm
@@ -86,6 +91,69 @@ def St.enter (s : St) : St := s.set fp (s.reg fp + 4096)
 def St.leave (s t : St) : St :=
   { t with reg := fun q => if 6 ≤ q ∧ q ≤ 10 then s.reg q else t.reg q }
 
+/-! ## System calls -/
+
+/-- The system calls a program may make, by the numbers the runtime knows them by (murmur3 of their names). -/
+abbrev sysSha256 : UInt32 := 0x11f49d86
+abbrev sysMemcpy : UInt32 := 0x717cc4a3
+abbrev sysMemset : UInt32 := 0x3770fb22
+abbrev sysLogUnits : UInt32 := 0x52ba5096
+
+def sysKeys : List UInt32 := [sysSha256, sysMemcpy, sysMemset, sysLogUnits]
+
+/-- The `n` bytes from `a` on. -/
+def bytesAt (b : UInt64 → UInt8) (a : UInt64) (n : Nat) : List UInt8 := (List.range n).map fun i => b (a + UInt64.ofNat i)
+
+/-- The bytes with `l` written from `a` on. -/
+def putBytes (b : UInt64 → UInt8) (a : UInt64) (l : List UInt8) : UInt64 → UInt8 := fun x =>
+  if (x - a).toNat < l.length then l.getD (x - a).toNat 0 else b x
+
+/-- The state with `l` written from `a` on. -/
+def St.put (s : St) (a : UInt64) (l : List UInt8) : St := { s with mem := { s.mem with byte := putBytes s.mem.byte a l } }
+
+/-- Slice `i` of an array of slices at `a`, two words: its address and its length. -/
+def slicePtr (b : UInt64 → UInt8) (a : UInt64) (i : Nat) : UInt64 := get64 b (a + UInt64.ofNat (16 * i))
+def sliceLen (b : UInt64 → UInt8) (a : UInt64) (i : Nat) : UInt64 := get64 b (a + UInt64.ofNat (16 * i + 8))
+
+/-- What `sol_sha256` hashes: the `n` slices of the array at `a`, one after another. -/
+def hashInput (b : UInt64 → UInt8) (a : UInt64) (n : Nat) : List UInt8 :=
+  (List.range n).flatMap fun i => bytesAt b (slicePtr b a i) (sliceLen b a i).toNat
+
+/-- The units of `sol_sha256`: 85, and for each slice the larger of 10 and half its length. -/
+def hashUnits (b : UInt64 → UInt8) (a : UInt64) (n : Nat) : Nat :=
+  85 + ((List.range n).map fun i => max 10 ((sliceLen b a i).toNat / 2)).sum
+
+/-- The units `sol_memcpy_` and `sol_memset_` charge for `len` bytes. -/
+def memUnits (len : UInt64) : Nat := max 10 (len.toNat / 250)
+
+def absDiff (a b : UInt64) : UInt64 := if b ≤ a then a - b else b - a
+
+/-- What one system call does, and the units it charges besides those of its instruction. -/
+inductive Sys : UInt32 → St → Nat → St → Prop where
+  /-- The digest of the `r2` slices of the array at `r1`, to the 32 bytes at `r3`. There are at most 20,000 slices, and
+  their array is on a multiple of 8 and below the input region (on the stack, the heap or the read-only data). -/
+  | sha256 (s : St) :
+      s.reg r2 ≤ 20000 →
+      s.mem.reads (s.reg r1) (s.reg r2 * 16) →
+      (s.reg r2 ≠ 0 → s.reg r1 % 8 = 0 ∧ s.reg r1 < 0x400000000) →
+      (∀ i, i < (s.reg r2).toNat →
+        s.mem.reads (slicePtr s.mem.byte (s.reg r1) i) (sliceLen s.mem.byte (s.reg r1) i)) →
+      s.mem.writes (s.reg r3) 32 →
+      Sys sysSha256 s (hashUnits s.mem.byte (s.reg r1) (s.reg r2).toNat)
+        ((s.put (s.reg r3) (Dsig.Sha256.sha256 (hashInput s.mem.byte (s.reg r1) (s.reg r2).toNat))).set r0 0)
+  /-- The `r3` bytes at `r2`, to `r1`; the two do not overlap. -/
+  | memcpy (s : St) :
+      s.mem.writes (s.reg r1) (s.reg r3) → s.mem.reads (s.reg r2) (s.reg r3) →
+      (s.reg r3 = 0 ∨ s.reg r3 ≤ absDiff (s.reg r1) (s.reg r2)) →
+      Sys sysMemcpy s (memUnits (s.reg r3))
+        ((s.put (s.reg r1) (bytesAt s.mem.byte (s.reg r2) (s.reg r3).toNat)).set r0 0)
+  /-- The `r3` bytes at `r1`, set to the low byte of `r2`. -/
+  | memset (s : St) :
+      s.mem.writes (s.reg r1) (s.reg r3) →
+      Sys sysMemset s (memUnits (s.reg r3))
+        ((s.put (s.reg r1) (List.replicate (s.reg r3).toNat (s.reg r2).toUInt8)).set r0 0)
+  | logUnits (s : St) : Sys sysLogUnits s 100 (s.set r0 0)
+
 inductive Exec (fs : List Code) : Nat → Code → St → Nat → St → Prop where
   | ops {d is s t} : Ops is s t → Exec fs d (.ops is) s is.length t
   | seq {d a b s t u n m} : Exec fs d a s n t → Exec fs d b t m u → Exec fs d (.seq a b) s (n + m) u
@@ -95,6 +163,8 @@ inductive Exec (fs : List Code) : Nat → Code → St → Nat → St → Prop wh
   | again {d c b s t u n m} : Exec fs d b s n t → c.holds t = true → Exec fs d (.loop b c) t m u →
       Exec fs d (.loop b c) s (n + 1 + m) u
   | call {d f b s t n} : fs[f]? = some b → Exec fs d b s.enter n t → Exec fs (d + 1) (.call f) s (n + 2) (s.leave t)
+  /-- A system call: its units and the instruction's. -/
+  | sys {d k s n t} : Sys k s n t → Exec fs d (.ops [.callSyscall k]) s (n + 1) t
 
 /-! ## Reading what was written -/
 
