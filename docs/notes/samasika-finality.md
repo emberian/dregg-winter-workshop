@@ -36,10 +36,16 @@ without locks would let it, helps both to a quorum and is convicted of nothing.
 ## How long a table certifies
 
 The statement after a block is signed with the table of the block's epoch, whenever the signatures are made. A stake that left that table is paid
-back at the end of the following epoch and the vault's window, and from then on its signature costs nothing. So L1 takes a certificate only
-while every stake of its table is still at risk, less the time that evidence of two statements needs to land, and counts a signer for no more
-than it still has there. Past that the chain of statements moves on L1 by a batch that L1 itself knows, settled by a proof or a run, and by nobody's
-signatures. A reader that was away for longer starts from L1's last statement, as it starts from L1's checkpoint for the lottery's chain.
+back some time later, and from then on its signature costs nothing. So L1 takes a certificate by a table only until the second epoch after the
+block's begins, and keeps every stake of that table at risk for the vault's whole window after that, which is the time evidence of two
+statements has to land (`Certify.slashable_while_certifying`, `evidence_takes_it`). Past that no signature moves L1's chain of statements: anybody
+has the same next statement measured by the table of the epoch before the present one. A reader that was away for longer starts from L1's last
+statement, as it starts from L1's checkpoint for the lottery's chain.
+
+**After a conviction** the convicted stake signs nothing more, and it leaves the total that a quorum is two thirds of. Two quorums of what was
+left of one table at two times still show that the stake convicted by then and the stake that signed both are more than a third of the whole
+table (`Table.quorums_share_without`), so a table that lost a third to convictions certifies again by the rest, and conflicting statements cost
+what they did.
 
 ## Stake and signers
 
@@ -105,7 +111,7 @@ A packet carries about 3,600 bytes of proof (4,096-byte transactions); a transac
 | QUASI, 85 shares | about 0.7M | 9 | estimate: 3,272 calls; its hash is Keccak-256 already |
 | Any proof of signatures | 55 to 77M today; 3 to 5M with the last proof | 61 to 84; 55 and more | `last-proof.md`, its rows for a batch's proof: the bytes set the count |
 | Any form, checked inside the proof that settles the batch | nothing more on L1 | none | the span's book checks it |
-| Ed25519 by the staker's key, as blocks and promises are signed today | the block's cost, not the program's | one for about 30 signers | the precompile |
+| The staker's key of today (Ed25519), as built: `CERTIFY` | 9,127 for 3 signers; 84,610 for 24, the most one transaction holds | one, of 957 and 3,960 bytes; then `SETTLE` of the certified batch, 2,219 units | measured on LiteSVM, the program of `f9fbda7e0` |
 
 ## The choice
 
@@ -126,7 +132,8 @@ inside a proof and not to be short, the same quorums are 64 kB, 127 kB and 388 k
 would be about a megabyte and minutes to make: seats are the better answer to that size too.
 
 **On Solana**, a vault that settles by a proof has the certificate checked in that proof and pays nothing more. A vault that settles on a quorum
-takes the stakers' signatures in place of the committee's: one transaction for about 30 signers of the staker keys of today. The threshold
+takes the stakers' signatures in place of the committee's: one transaction of 84,610 units for 24 signers of the staker keys of today, and more
+signers need the certificate in parts, which is not built. The threshold
 signature would be the cheapest check there for a table of hundreds, at about 2M units as it stands. It can be added beside the certificate once a
 ceremony exists, for a vault that accepts that it convicts nobody.
 
