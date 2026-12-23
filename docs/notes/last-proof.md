@@ -201,10 +201,17 @@ anywhere in the proof or statement between the calls, a second call without the 
 calls: each refused), not proved. So are three calls. No time was taken on a quiet
 machine with many threads.
 
-**`2^18` rows** (`2^29` cells), measured on a made-up circuit of 87,459 gates and 164,319 rows that hash, by the prover and program that have the
-switched-off rows: three calls of **814,355, 875,975 and 586,930 units**, 18,888 bytes of state; 205,313 bytes of proof, 58 uploads; 80.8 s of one isolated core at
-4.0 GHz with the machine's others at load 45, 719 G instructions with the circuit's own tree (14.5 s) in them, 22.8 GB. The first call ends after the first round's rows
-and the last begins before the weights of the claim, so a check more has 585,000 units for its rounds and 813,000 for the weights of its values.
+**`2^18` rows** (`2^29` cells), by the prover and program that have the hashing's check and the columns'. The table of a real proof of `large`
+(121,924 gates, 94,434 rows that hash: 1,772 calls of the transcript and 1,398 messages of the trees; the lanes by columns): every gate
+holds, no cell fails a hashing equation, the columns are the lanes' bits, and its last proof is accepted in LiteSVM by the program Lean writes
+for its commitment in three calls of **891,628, 879,391 and 759,952 units**, 19,920 bytes of state, on 209,961 bytes of proof, 59 uploads.
+A changed word of the statement, a changed byte in the middle of the proof and another circuit's proof are refused. The prover took 75.5 s on four
+shared threads of a machine at load 26 to 50 (927 G instructions, the circuit's own tree, 13 s, in them), of which the hashing's check 25 s;
+not yet timed on a quiet core. A made-up circuit of 87,459 gates and 164,319 rows that hash, without lanes: 905,313, 880,531 and 744,558
+units, 210,193 bytes; 105.8 s of one isolated core at 4.0 GHz (1,035 G instructions, 26.2 GB), the hashing's check 49.0 s of it with its
+second round still in the field (13.9 s; it is 2.1 s of four threads on the digits) and its bound table whole (6.9 GB since saved). Before the
+hashing's check that circuit took 80.8 s and 22.8 GB. The first call ends after the first round's rows and the last begins before the
+weights of the claim; the calls have 495,000, 519,000 and 640,000 units left.
 
 With the hashing's check the same circuit took the prover 26.2 GB, since the check held the table with one variable bound, in the field, 6.4 GB of it. Its
 rounds two to five now make the rows they read from the digits (`dsig_lastproof::hashed::packed`; Lean: `Dsig.LastProof.BoundRows`), and the table of
