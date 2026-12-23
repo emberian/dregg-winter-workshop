@@ -145,7 +145,7 @@ try {
     await toolbar.locator("textarea[name=network]").fill(JSON.stringify(n));
     await toolbar.getByRole("button", { name: "Review the change" }).click();
   };
-  await answering(() => setNetwork(network), press("Pin the new one"));
+  await answering(() => setNetwork(network), press("Pin it"));
   await toolbar.getByText("Pinned.").waitFor();
   assert.match(said.at(-1), /3 of 4 sign, in epoch 0/);
   await answering(() => setNetwork({ ...network, sequencer: "https://evil.example/" }), press("Keep the old one"));

@@ -95,10 +95,10 @@ main > .panel + .panel, main > .panel + .columns, .bridge + *, .bridge + .panel 
 .notes li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 8px 0; }
 .notes li > span { color: var(--soft); font-size: 13px; margin-right: auto; }
 .notes li[data-spent] strong { color: var(--soft); text-decoration: line-through; font-weight: 500; }
-.log li { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; padding: 8px 0; font-size: 14px; }
-.log strong { font-weight: 560; } .log span { color: var(--soft); font-size: 13px; }
-.log p { grid-column: 1 / -1; margin: 2px 0 0; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
-.log li[data-is=failed] strong { color: var(--bad); } .log li[data-is=working] span { color: var(--wait); }
+.log > li { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; padding: 8px 0; font-size: 14px; }
+.log > li > strong { font-weight: 560; } .log > li > span { color: var(--soft); font-size: 13px; }
+.log > li > p { grid-column: 1 / -1; margin: 2px 0 0; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+.log > li[data-is=failed] strong { color: var(--bad); } .log > li[data-is=working] > span { color: var(--wait); }
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
 th { padding: 0 14px 7px 0; color: var(--soft); font-weight: 500; font-size: 13px; text-align: left; white-space: nowrap; }

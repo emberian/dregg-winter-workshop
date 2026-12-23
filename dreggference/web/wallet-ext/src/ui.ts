@@ -81,10 +81,21 @@ function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passk
 }
 
 function network(root: HTMLElement, d: { diff: { field: string; from: string | null; to: string }[]; anchor: Record<string, unknown> }, line: Line) {
+  const committee = el("p", "quiet", `Committee: ${d.anchor.quorum} of ${d.anchor.committeeSize} sign, in epoch ${d.anchor.epoch}`);
+  // The first one changes nothing: what it is comes before the bytes that the wallet will hold it to.
+  if (d.diff.every(x => x.from === null)) {
+    const plain = ["name", "sequencer", "rpc", "vault", "programs"], called: Record<string, string> = { name: "Network", sequencer: "Its node", rpc: "Solana, by", vault: "Vault on Solana", programs: "Programs it runs" };
+    const row = (x: { field: string; to: string }) => [el("dt", "info", called[x.field] ?? x.field), el("dd", "info", x.to)];
+    return root.replaceChildren(el("h1", "", "Pin this network"),
+      el("p", "", "The wallet will work this network, and no other until you say so. It checks what the network's node tells it against what is pinned here."),
+      el("dl", "effects", ...plain.flatMap(f => d.diff.filter(x => x.field === f).flatMap(row))), committee,
+      el("details", "", el("summary", "", "Everything that is pinned"), ...d.diff.filter(x => !plain.includes(x.field)).map(x => el("div", "change", el("strong", "", x.field), el("code", "to", x.to)))),
+      el("div", "row", button("Not now", "", () => line.decide(false)), button("Pin it", "primary", () => line.decide(true))));
+  }
   root.replaceChildren(el("h1", "", "Change the pinned network"),
     el("p", "danger", "The wallet will read bridge transactions and check batches against what is below. Change it only for a deployment you know. Every site's permissions end."),
     ...d.diff.map(x => el("div", "change", el("strong", "", x.field), el("code", "from", x.from ?? "not set"), el("code", "to", x.to))),
-    el("p", "quiet", `Committee: ${d.anchor.quorum} of ${d.anchor.committeeSize} sign, in epoch ${d.anchor.epoch}`),
+    committee,
     el("div", "row", button("Keep the old one", "", () => line.decide(false)), button("Pin the new one", "primary", () => line.decide(true))));
 }
 

@@ -111,7 +111,7 @@ try {
     await box.locator("input[name=code]").fill(code.split("-").at(-1));
     for (const n of ["passphrase", "again"]) await box.locator(`input[name=${n}]`).fill(PASS);
     await box.getByRole("button", { name: "Create vault" }).click();
-    assert((await u.wallet("Change the pinned network", "Pin the new one")).includes(named("vault_address_hex")));
+    assert((await u.wallet("Pin this network", "Pin it")).includes(named("vault_address_hex")));
     await u.wallet("Connect", "Allow");
     return u;
   }
@@ -138,7 +138,7 @@ try {
     await own.getByRole("button", { name: "Create vault" }).click();
     await own.locator("input[name=node]").fill(NODE);
     await own.getByRole("button", { name: "Connect" }).click();
-    await inWindow("Change the pinned network", "Pin the new one");
+    await inWindow("Pin this network", "Pin it");
     const u = await user(who, context, () => inWindow);
     await u.go("", "Private cash, private activity, public liquidity");
     await u.press("Connect wallet");

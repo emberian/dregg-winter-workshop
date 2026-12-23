@@ -20,16 +20,18 @@ export function Pay(p: { chain: Chain; session: Session }) {
   const account = () => good(session.view()?.account), solana = () => good(session.view()?.solana), light = () => good(chain.light());
   return <>
     <h1>Accounts and payments that Solana checks by proof</h1>
+    <p class="lead">Solana² is a small ledger beside Solana. You hold an account here and pay from it in seconds. Every few payments make a batch, and Solana takes a batch
+      only when its own program has checked a proof that the batch keeps the rules. You can take your SOL back to Solana when its batch has settled.</p>
     <dl class="plates">
       <Plate name="Your SOL here" value={account() ? dial(BigInt(account()!.lamports), 9) : undefined} note={session.me() ? account() ? "test SOL, as batch " + account()!.seq + " has it" : "no account yet" : "connect a wallet"} />
       <Plate name="Your SOL on Solana" value={solana() ? dial(BigInt(solana()!.balance), 9) : undefined} note="Devnet" />
       <Plate name="Last batch" value={light() ? count(BigInt(light()!.seq)) : undefined} tone={bad(chain.light()) ? "bad" : undefined} note={bad(chain.light()) ?? (light() ? `checked here in ${light()!.ms.toFixed(1)} ms` : "none certified yet")} />
-      <Plate name="Settled on Solana" value={chain.status()?.vault ? count(chain.status()!.vault!.seq) : undefined} note={waiting(chain)} />
+      <Plate name="Settled on Solana" value={chain.status()?.vault?.seq ? "to " + count(chain.status()!.vault!.seq - 1) : undefined} note={waiting(chain)} />
     </dl>
     <div class="columns">
       <div class="stack wide">
         <Switch>
-          <Match when={!session.me()}><Panel title="Begin" note="You need nothing but this page. It opens a wallet here, or uses the Solana² Cipherclerk extension if you have it.">
+          <Match when={!session.me()}><Panel title="Begin" note="Open a wallet, get an account with some test SOL, and pay somebody. You need nothing but this page. If you have the Solana² Cipherclerk extension, it is used instead.">
             <Begin session={session} chain={chain} /></Panel></Match>
           <Match when={session.elsewhere()}><Panel title="Your wallet"><p class="empty">The wallet is on another network.</p></Panel></Match>
           <Match when={bad(session.view()?.account)}>{e => <Panel title="Your account"><p class="outcome" data-is="failed" role="alert">{e()}</p></Panel>}</Match>
@@ -175,7 +177,7 @@ export function Trust(p: { chain: Chain }) {
       <li>That an exit is one of a settled batch, and is paid once.</li>
     </ul></Panel>
     <Panel title="What you take on trust"><ul class="plain">
-      <li>All the committee's keys are one operator's, so its signatures are one party's word. That word is what says that the data of a batch was published.</li>
+      <li>All the committee's keys are one operator's, so its signatures are one party's word. Only that word says that a batch's data can be had by everybody.</li>
       <li>The operator picks what goes into a batch and when. It can leave a payment out, and it can stop.</li>
       <li>The operator can replace the vault's program on Solana, and by that take what the vault holds.</li>
       <li>This page and the wallet in it come from the operator too. The wallet's keys are in this browser alone: clear its data and they are gone.</li>

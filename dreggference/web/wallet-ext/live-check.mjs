@@ -168,7 +168,7 @@ try {
   await rpc("requestAirdrop", address, 10_000_000_000);
   await wallet.locator("input[name=node]").fill(url);
   await wallet.getByRole("button", { name: "Connect" }).click();
-  const pinned = await window_("Change the pinned network", "Pin the new one");
+  const pinned = await window_("Pin this network", "Pin it");
   assert(pinned.includes(url) && pinned.includes(named("vault_address_hex")) && pinned.includes(hex(COUNTERS)) && /3 of 4 sign/.test(pinned), pinned);
   const facts = wallet.locator(".facts"), fact = name => facts.locator("dt", { hasText: name }).locator("+ dd").innerText();
   await facts.getByText("On Solana").waitFor();

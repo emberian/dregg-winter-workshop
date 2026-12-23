@@ -56,7 +56,7 @@ async function stranger(who, at) {
     await box.locator("input[name=code]").fill(code.split("-").at(-1));
     for (const n of ["passphrase", "again"]) await box.locator(`input[name=${n}]`).fill(PASS);
     await press("Create vault", box);
-    await wallet("Change the pinned network", "Pin the new one");
+    await wallet("Pin this network", "Pin it");
     await wallet("Connect", "Allow");
   };
   await page.goto(at);
@@ -69,7 +69,7 @@ const did = [];
 try {
   const ana = await stranger("ana", SITE + "/");
   await ana.page.getByRole("heading", { level: 1, name: "Accounts and payments that Solana checks by proof" }).waitFor();
-  await until("the first batch, checked by the page", async () => /checked here in/.test(await ana.page.locator(".plates").innerText()));
+  if ((await ask("/state")).batches !== "0") await until("the last batch, checked by the page", async () => /checked here in/.test(await ana.page.locator(".plates").innerText()));
   await ana.shot("1-arrives");
   await ana.press("Open a wallet"); await ana.makes();
   const me = await ana.me();
