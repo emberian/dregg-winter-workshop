@@ -134,14 +134,16 @@ program Lean writes for this circuit's commitment accepts it in LiteSVM.
 |---|---|
 | Units, one call with the limit raised | 1,804,878 |
 | Proof | 194,641 B, 55 uploads |
-| One core at 4.0 GHz, isolated, the machine quiet, with the prover of `9cea05489` and huge pages off | **39.2 s**, 525 G instructions |
+| One core at 4.0 GHz, isolated, the machine's others busy, with the prover of `77451f555` (`prover-ceiling.md`) | **26.2 s**, 356 G instructions, 11.4 GB |
+| Three such cores | 11.0 s |
+| One core at 4.0 GHz, isolated, the machine quiet, with the prover of `9cea05489` and huge pages off | 39.2 s, 525 G instructions |
 | The same with huge pages as the crate asks for them by default | 54.3 s: 13,945 stalls of the kernel's compaction |
 | The same core with the prover as it landed (`f07f43e4f`), the machine's other cores at load 20 | 66.7 s, 790 G instructions |
-| Memory | 33.3 GB |
+| Memory of the provers before `77451f555` | 33.3 GB |
 | 8 threads of a machine at load 17 (the same room as first compiled, 99,121 rows) | 17.6 s |
 | The circuit's own tree, once a room | 14 s of one core |
 
-The three provers make the same bytes. Of the 39.2 s: the first code and its tree 22.3 s (transforms 12.7, rows' digests 5.6, tree 2.8), the second
+The four provers make the same bytes. Of the 39.2 s: the first code and its tree 22.3 s (transforms 12.7, rows' digests 5.6, tree 2.8), the second
 code and its tree 7.8 s, the cells' check 2.5 s, the three other sum-checks 1.9 s, the rows read and the later rounds 2.8 s. Of
 the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
 four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in two calls (`Verifier.twoCalls`; a plan says after which round's rows it is
@@ -225,8 +227,8 @@ The cells' check and the weights of the opening were passes over `2^27` elements
 * The table is half the size, and the second code is at rate `2^-6`; nine more rows are read for it.
 * A code's points are cosets of the roots of the word's own size, so a word of `2^20` coefficients is sixteen transforms of `2^20`, each in cache, and not one of
   `2^24`. A transform is eight residues at a time, its coset shift and three widest passes one sweep.
-* The trees and the transcript are SHA-256, which Solana charges as Keccak and processors have instructions for. A code stays word by word, as the
-  transforms write it; a row is gathered only to be hashed, and the tree is built in that order.
+* The trees and the transcript are SHA-256, which Solana charges as Keccak and processors have instructions for. Since
+  `77451f555` a code's words lie side by side and a row is hashed as it is made and not kept (`prover-ceiling.md`).
 * No pass is made over `2^26` elements of the extension. A cell is a digit, so a sum over cells is a sum of small multiples kept unreduced; the first three rounds of
   the cells' check sort pairs, fours and eights of digits into classes that share a polynomial; the opening's weight is a sum of three products of a function of a
   cell's first six bits and a function of the rest.
@@ -314,5 +316,5 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
    fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.
-5. **The prover.** At `2^28` cells the plan in the tree is 39 s of one core, more than half of it the first code. The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
+5. **The prover.** At `2^28` cells the plan in the tree is 26 s of one core, half of it the first code, and near what the processor can do (`prover-ceiling.md`). The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
    of the plan's at 41% more units on the run.
