@@ -213,8 +213,9 @@ pub fn verify(dir: &Path) -> Result<Summary, String> {
             return Err("header numbers not consecutive".into());
         }
     }
-    let n = headers.last().ok_or("no headers")?;
-    let parent = &headers[headers.len() - 2];
+    let [.., parent, n] = headers.as_slice() else {
+        return Err("block N and its parent need two headers".into());
+    };
     let number = bj.get("number").and_then(Value::as_u64).ok_or("no number")?;
     if n.u64("number")? != number || hex(&n.hash) != s("hash")? {
         return Err("block N's header does not hash to the recorded hash".into());

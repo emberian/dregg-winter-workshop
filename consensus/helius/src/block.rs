@@ -171,6 +171,7 @@ pub fn derive(b: &Block) -> Result<Derived, String> {
             } else if t.lamports_after != pre[i] {
                 t.breaks.push(format!("lamports {} after transaction {}, {} before {}", t.lamports_after, t.last_tx, pre[i], it.index));
             }
+            let before = t.last_tx;
             t.uses += 1;
             t.writes += usize::from(u.writable);
             t.last_tx = it.index;
@@ -178,7 +179,7 @@ pub fn derive(b: &Block) -> Result<Derived, String> {
             if let Some((mint, owner, amount)) = pre_tok.get(&i) {
                 match t.token_after {
                     None if t.token_before.is_none() => t.token_before = Some(*amount),
-                    Some(prev) if prev != *amount => t.breaks.push(format!("token amount {prev} after transaction {}, {amount} before {}", t.last_tx, it.index)),
+                    Some(prev) if prev != *amount => t.breaks.push(format!("token amount {prev} after transaction {before}, {amount} before {}", it.index)),
                     _ => {}
                 }
                 t.token.get_or_insert_with(|| (mint.clone(), owner.clone()));

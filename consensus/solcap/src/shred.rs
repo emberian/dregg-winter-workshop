@@ -87,6 +87,9 @@ impl Shred {
     /// the shred's position in the batch, data shreds first.
     pub fn merkle_root(&self) -> Result<[u8; 32], String> {
         use sha2::{Digest, Sha256};
+        if !self.is_data() {
+            return Err(format!("shred {} of slot {}: not a whole chained data shred", self.index, self.slot));
+        }
         let proof_at = self.body_end() + 32;
         let leaf: [u8; 32] = Sha256::new().chain_update(LEAF).chain_update(&self.payload[64..proof_at]).finalize().into();
         let mut node = leaf;
