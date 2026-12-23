@@ -1074,7 +1074,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
       qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
   · exact Or.inl hv
 
-/-! ## 7. Non-Vacuous Commitment-Blinding Hiding, Witness-Indistinguishability & Negative Floor Checks -/
+/-! ## Hiding of the key commitment -/
 
 /-- Salted credential commitment evaluated under hash function `H`:
 `H(es256Template qx qy ‖ blind)`. Matches `blindedKeyCommitment` when `H = sha256`. -/
@@ -1241,16 +1241,9 @@ private theorem count_listProd_pair {D : Type} [DecidableEq D] (univ : List D)
         simp [hx]
   rw [hflat univ, hsingle1]
 
-/-- **Main Theorem 3A (Non-Vacuous Commitment-Blinding Witness-Indistinguishability):**
-Over the actual `es256Template` and `commitmentPreimage` (`saltedCommit H qx qy blind`), for ANY
-two distinct credential-blind witnesses `(qx1, qy1, b1) ≠ (qx2, qy2, b2)` and ANY adversary query
-transcript `Q` that does not guess the secret 109-byte preimages `p1, p2` (even when `Q` includes
-BOTH public keys `es256Template qx1 qy1` and `es256Template qx2 qy2`!):
-1. `p1 ≠ p2` and neither `es256Template qx1 qy1` nor `es256Template qx2 qy2` can equal `p1` or `p2`;
-2. `swapOracle p1 p2` is an explicit involutive bijection on hash oracles that preserves EVERY
-   adversary query `q ∈ Q` identically;
-3. `swapOracle p1 p2` maps the commitment of witness 2 to witness 1's exact digest (and vice versa):
-   `saltedCommit (swapOracle p1 p2 H) qx2 qy2 b2 = saltedCommit H qx1 qy1 b1`! -/
+/-- Swapping the oracle at the two blinded preimages is an involution that changes no answer in
+`Qpub` (any queries but those two, both unblinded templates included) and exchanges the two
+commitments. -/
 theorem salted_commitment_witness_indistinguishable
     {D : Type} (H : List UInt8 → D)
     (qx1 qy1 b1 qx2 qy2 b2 : Vector UInt8 32)
@@ -1287,16 +1280,8 @@ theorem salted_commitment_witness_indistinguishable
   · exact swapOracle_right p1 p2 H
   · exact swapOracle_left p1 p2 H
 
-/-- **Main Theorem 3B (Exact Finite-Domain Counting Witness-Indistinguishability & Cross-Channel
-Independence):**
-For any finite digest universe `univ` (`Nodup`, exhaustive) and base oracle `H0`, given any two
-distinct salted commitment preimages `(qx1, qy1, b1) ≠ (qx2, qy2, b2)` and any query list `Q`
-avoiding `p1, p2` (augmented with BOTH public keys `es256Template qx1 qy1` and `es256Template qx2 qy2`):
-1. Every `(d1, d2) ∈ univ × univ` leaves EVERY query `q ∈ Qpub` invariant (`patch2 H0 p1 p2 d1 d2 q = H0 q`);
-2. For EVERY target digest `t ∈ univ`, witness 1 and witness 2 achieve the EXACT SAME uniform count
-   `univ.length` (out of `univ.length²`, i.e., probability `1 / |univ|`);
-3. Jointly across both channels, EVERY target pair `(t1, t2) ∈ univ × univ` has exact count `1`
-   (probability `1 / |univ|²`, proving mutual statistical independence of the two commitments!). -/
+/-- Over uniform oracle values at the two blinded preimages, with every answer in `Qpub` fixed, each
+commitment takes each value equally often, and each pair of values exactly once. -/
 theorem salted_commitment_exact_count_wi
     {D : Type} [DecidableEq D] (univ : List D) (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ)
     (H0 : List UInt8 → D)
@@ -1357,12 +1342,9 @@ theorem salted_commitment_exact_count_wi
     rw [h12]
     exact count_listProd_pair univ hnd hall t1 t2
 
-/-- **Main Theorem 3C (Cross-Channel `DRGDEL02` Unlinkability for the SAME Hardware Passkey):**
-Given ONE hardware passkey `(qx, qy)` and ONE secret `salt` used across two distinct channel
-delegations `(pk1, ep1, sc1) ≠ (pk2, ep2, sc2)`: either a `137`-byte SHA-256 collision occurs in
-`deriveChannelBlind`, OR the two derived channel commitments `(channelSaltedCommit ... ctx1,
-channelSaltedCommit ... ctx2)` are mutually independent and uniform (`count = 1` for every pair
-`(t1, t2) ∈ univ × univ`), indistinguishable from two completely unrelated passkeys! -/
+/-- One credential's commitments for two different `(key, epoch, scope)`: either their blinds are a
+SHA-256 collision, or over uniform oracle values at the two blinded preimages the pair of
+commitments takes each pair of values exactly once. -/
 theorem channel_salted_cross_channel_unlinkable
     {D : Type} [DecidableEq D] (univ : List D) (hnd : univ.Nodup) (hall : ∀ d : D, d ∈ univ)
     (H0 : List UInt8 → D)
@@ -1484,7 +1466,7 @@ theorem unblinded_and_static_fail_cross_channel_unlinkability :
     unblinded_fails_known_key_hiding_floor id testQx1 testQy1
       (unblindedCommit id testQx2 testQy2) hidDiff⟩
 
-/-- **Main Theorem 4: Cross-Channel Unlinkable `DRGDEL02` Interface HVZK (`delegation_cross_channel_mac_hvzk`).**
+/-- **The revealed MACs of two delegations are uniform over the masks.**
 Across any two distinct channel delegations `(pkChan1, epoch1, scope1) ≠ (pkChan2, epoch2, scope2)`:
 1. The `114`-byte `delegationPreimage`s are strictly distinct;
 2. The `137`-byte `channelBlindPreimage`s are strictly distinct even under the same `salt`;
@@ -1532,7 +1514,7 @@ theorem delegation_cross_channel_mac_hvzk
 
 /-! ## 8. Known-Answer Vector Guards & Axiom Pins -/
 
--- RFC 5869 Appendix A.1 Test Case 1: matches `crates/panzk-passkey-wasm/tests/chan.rs` byte-for-byte!
+-- RFC 5869 Appendix A.1 Test Case 1: the vector of `crates/panzk-passkey-wasm/tests/chan.rs`.
 #guard hkdf32
     [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]
     (List.replicate 22 0x0b)

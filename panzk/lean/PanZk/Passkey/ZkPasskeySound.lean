@@ -479,7 +479,7 @@ theorem zk_passkey_rbr_sound {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.I
   have hmacB := zp.ok_mac hzp
   refine ⟨fun blocks S hS hsupp => kos_round_voleHash zp.vole hvok hfb blocks S hS hsupp, ?_⟩
   by_cases hdef : ∀ c ∈ constraints C claims, c.defect (bits C.rows w0) = false
-  · -- Binary VOLE circuit holds, so `BinaryHalfHolds` holds; since `¬ Relation st`, the 6 MAC blocks MUST differ!
+  · -- Binary VOLE circuit holds, so `BinaryHalfHolds` holds; since `¬ Relation st`, the six MAC blocks differ.
     right
     obtain ⟨hsat, hcl⟩ := sat_of_defects C hord claims w0 hdef
     have hbin := hbinExtract hsat hcl

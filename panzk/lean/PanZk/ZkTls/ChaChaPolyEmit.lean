@@ -1,10 +1,11 @@
 import PanZk.Zkvm.WordCompile
 import Dsig.Tactics.StdAxioms
-/-! # `PanZk.ZkTls.ChaChaPolyEmit` — Single-Source Lean 4 `ChaCha20-Poly1305` Word-Spine Emitter & Soundness Proofs
+/-! # ChaCha20-Poly1305 (RFC 8439) as word circuits
 
-Authors and machine-checks the five data-independent 64-bit word sub-circuits used by `panzk-zktls`'s
-native `ChaCha20-Poly1305` word spine (`WordAndZkCo` + `IntMulZkCo` + `WiringZk`), emitting
-canonical 20-byte-header CSR `WPRG` v1 binaries matching `dsig_slab::word_ops::WordSystem::from_csr_wprg_bytes`:
+The five gadgets `panzk-zktls` composes into a record proof, written as `WPRG` v1
+(`dsig_slab::word_ops::WordSystem::from_csr_wprg_bytes`), each with what a satisfying assignment
+gives. The product `sum * r` of a Poly1305 step is `panzk-zktls`'s integer multiplication, outside
+these rows.
 
 1. `chacha20_otk.wprog` (`chacha20OtkProg`, `chacha20Otk_sound`):
    RFC 8439 block 0 (`counter = 0`) generating the 32-byte Poly1305 one-time key `r_raw || s`
