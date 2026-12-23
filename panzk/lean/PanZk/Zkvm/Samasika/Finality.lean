@@ -26,7 +26,8 @@ before it. That is all the safety of certificates rests on:
 **When a staker may sign.** A number that honest stakers split their one signature over never gets a quorum. So they
 first agree by two votes with a lock, as Tendermint does (`Votes`, `Follows`), weighted by stake: `one_lock` is
 `BlindSequencing.one_lock_per_seq` by stake. A staker signs the statement of a block it holds the lock of
-(`SignsLocked`), and then all stakers on the rules sign one statement a number (`signers_agree`). A staker that signed
+(`SignsLocked`), and then all stakers on the rules sign one statement a number (`signers_agree`), that of the one block
+the number can have (`locked_takes_the_number`: so whoever holds a lock keeps its block as it keeps a certified one). A staker that signed
 what it merely voted for would have signed two statements of one number as soon as a later round locks another block,
 and be convicted while following its rules (`tooth_signing_a_vote_convicts`).
 
@@ -405,6 +406,15 @@ theorem signers_agree {S : ι → β → Bool} (hV : Follows T off V) (ho : T.Th
   obtain ⟨r, lv⟩ := hS i v hi si
   obtain ⟨r', lw⟩ := hS j w hj sj
   exact one_lock hV ho lv lw
+
+/-- **A locked block is the only one its number can have.** Whatever a staker on the rules signs for the number is the
+block that any lock of the number shows. So a block that is locked and not yet certified is not given up by those who
+hold its lock, as a certified one is not: no other block can take its number, and a chain without it would never be
+certified again. -/
+theorem locked_takes_the_number {S : ι → β → Bool} (hV : Follows T off V) (ho : T.Third off) (hS : SignsLocked T off V S)
+    {r : Nat} {v w : β} (lv : Locked T V r v) {i : ι} (hi : off i = false) (si : S i w = true) : w = v := by
+  obtain ⟨r', lw⟩ := hS i w hi si
+  exact one_lock hV ho lw lv
 
 end Lock
 
@@ -875,7 +885,7 @@ theorem after_certificate_growth (R : CertRun slot W delay upto) {s₁ s₂ now 
 end Growth
 
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers seat_quorum_is_stake_quorum stake_reaches_seats
-  third_of_stake_third_of_seats one_lock signers_agree tooth_signing_a_vote_convicts ruled_never_convicted
+  third_of_stake_third_of_seats one_lock signers_agree locked_takes_the_number tooth_signing_a_vote_convicts ruled_never_convicted
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
   tooth_two_signatures_two_chains tooth_a_chain_on_the_rules CertRun.ofTree certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
