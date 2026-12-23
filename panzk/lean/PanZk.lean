@@ -274,6 +274,7 @@ import PanZk.ZkLean.LeanProver
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.VkRefinement
 import PanZk.ZkLean.VaultFloor
+import PanZk.ZkLean.ParetoRatchet
 import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.ParetoRatchetFloor
 import PanZk.ZkLean.ParetoBountyAccount
