@@ -24,12 +24,14 @@ before it. That is all the safety of certificates rests on:
   convict more than a third of one table.
 
 **When a staker may sign.** A number that honest stakers split their one signature over never gets a quorum. So they
-first agree by two votes with a lock, as Tendermint does (`Votes`, `Follows`), weighted by stake: `one_lock` is
-`BlindSequencing.one_lock_per_seq` by stake. A staker signs the statement of a block it holds the lock of
-(`SignsLocked`), and then all stakers on the rules sign one statement a number (`signers_agree`), that of the one block
-the number can have (`locked_takes_the_number`: so whoever holds a lock keeps its block as it keeps a certified one). A staker that signed
-what it merely voted for would have signed two statements of one number as soon as a later round locks another block,
-and be convicted while following its rules (`tooth_signing_a_vote_convicts`).
+first agree by two votes with a lock, the committee's of `BlindSequencing` weighted by stake (`Votes`, `Follows`,
+`one_lock`). A staker signs a statement whose blocks were each locked in their turn (`SignsLockedChain`); which
+statements it has seen certified does not enter, so stakers on the rules sign one statement a number between them, the
+same history and the same block (`stakers_sign_one_statement`). A locked block is the only one its number can have
+(`locked_takes_the_number`), so whoever holds a lock keeps its block as it keeps a certified one. A staker that signed
+what it merely voted for is convicted while following the rules of the votes as soon as a later round locks another
+block (`tooth_signing_a_vote_convicts`). What stakers on the rules check before they sign, every certified statement
+has (`final_checked`): that the block is one the ledger allows, that its data is there.
 
 **Stake behind a signer.** A staker stands behind a seat holder (`behind`); the table lists seat holders, as few as the
 certificate should have signers. `quorum_of_seats_is_of_stakers`: a quorum of such a table is more than two thirds of
@@ -50,12 +52,18 @@ build on chains that have the certified block, and among those on one at least a
 that has it too and is `delay` slots old. `CertRun.tree`: the blocks after the certified one are a `Tree`
 (`Execution`), with the slots before `from_` counted as won off the rules. So common prefix, chain growth and chain
 quality hold after a certificate as they do from the genesis block, whether or not another certificate ever comes
-(`after_certificate_common_prefix`, `after_certificate_growth`). A run of `Execution` is the case in which only the
-genesis block is certified (`CertRun.genesis`).
+(`after_certificate_common_prefix`, `after_certificate_growth`, `after_certificate_quality`). A run of `Execution` is
+the case in which only the genesis block is certified (`CertRun.genesis`). `CertRun` is about any block that the
+producers on the rules all build on from some slot; a certificate is what makes them (`takeTip_has`).
 
-Not covered: that a quorum signs when two thirds of the stake are awake and on the rules (liveness of the two votes
-under delays); the signatures themselves; that a statement's digest is what was signed (`Digest.names_one` is the part
-about the hashing).
+The genesis block is the empty chain, as in `Execution`, so the first statement's block has it.
+
+Not covered: that a quorum signs when more than two thirds of the stake are awake and on the rules (liveness of the two
+votes under delays); that every producer on the rules has a certificate by `from_`; the signatures themselves, and
+that a signature on a vote is none on a statement; that a block's hash names its chain (`Lock`, `Boundaries`) and a
+statement's digest is what was signed (`Digest.names_one` is the hashing of a history, which the wire's statement
+does link by link); that a table's stake is still at risk when it signs, without which a conviction takes nothing
+(`Slashing`, for the vault).
 -/
 
 namespace PanZk.Zkvm.Samasika.Finality
@@ -135,6 +143,8 @@ structure Table (ι : Type) where
   stake : ι → Nat
   total : Nat
   total_ge : weight stake voters (fun _ => true) ≤ total
+  /-- A staker is on the list once. -/
+  nodup : voters.Nodup
 
 /-- The stake of the table's signers that `s` marks. -/
 def Table.signed (T : Table ι) (s : ι → Bool) : Nat := weight T.stake T.voters s
@@ -237,6 +247,7 @@ def seatTable (stake : ι → Nat) (l : List ι) (to : ι → σ) (holders : Lis
   total_ge := by
     rw [weight_behind stake l to _ holders nd]
     exact weight_le_all ..
+  nodup := nd
 
 /-- **A quorum of seat holders is more than two thirds of all stake**, by the stakers behind those who signed. -/
 theorem quorum_of_seats_is_of_stakers (stake : ι → Nat) (l : List ι) (to : ι → σ) (holders : List σ) (nd : holders.Nodup)
@@ -421,7 +432,7 @@ end Lock
 /-! ### A signature that rides on a vote -/
 
 /-- Four stakers of one stake each; the fourth is off the rules. -/
-def toyTable : Table Nat := ⟨[0, 1, 2, 3], fun _ => 1, 4, by decide⟩
+def toyTable : Table Nat := ⟨[0, 1, 2, 3], fun _ => 1, 4, by decide, by decide⟩
 def toyOff : Nat → Bool := fun i => decide (i = 3)
 
 /-- Three rounds of one number. Staker 0 alone hears the prevotes for block 7 in time and precommits it; round 1
@@ -445,16 +456,6 @@ theorem toyVotes_follow : Follows toyTable toyOff toyVotes where
     · have : w = 8 := by omega
       subst this
       decide
-
-/-- **Signing what one voted for convicts a staker on the rules.** In `toyVotes` staker 0 follows the rules of the two
-votes and precommits block 7 and then block 8, of which the number locks only block 8. A signature that rode on its
-precommits would be on two statements of the number. Signing after the lock, it signs one (`signers_agree`). -/
-theorem tooth_signing_a_vote_convicts :
-    Follows toyTable toyOff toyVotes ∧ toyOff 0 = false ∧ toyVotes.precommit 0 0 7 = true ∧
-      toyVotes.precommit 2 0 8 = true ∧ Locked toyTable toyVotes 2 8 ∧ ∀ r, ¬ Locked toyTable toyVotes r 7 := by
-  refine ⟨toyVotes_follow, by decide, by decide, by decide, by decide, fun r l => ?_⟩
-  have := one_lock toyVotes_follow (by decide) l (show Locked toyTable toyVotes 2 8 by decide)
-  omega
 
 /-! ## Certificates -/
 
@@ -503,6 +504,30 @@ variable {N}
 /-- **A staker on the rules is never convicted**, whatever the others do. -/
 theorem ruled_never_convicted {i : ι} (r : N.Ruled i) : ¬ N.Convicted i := fun ⟨h, h', s, s', e, ne⟩ =>
   ne (r.once h h' s s' e)
+
+/-! ### A signature that rides on a vote -/
+
+/-- Stakers that sign the statement of every block they precommit. -/
+def toyRiding : Net Nat Nat where
+  table _ := toyTable
+  signs i h := ∃ r v, toyVotes.precommit r i v = true ∧ h = [[v]]
+
+/-- Stakers that sign the statement of a block that is locked. -/
+def toyDecided : Net Nat Nat where
+  table _ := toyTable
+  signs _ h := ∃ v, (∃ r, Locked toyTable toyVotes r v) ∧ h = [[v]]
+
+/-- **Signing what one voted for convicts a staker on the rules.** In `toyVotes` staker 0 follows the rules of the two
+votes and precommits block 7 and then block 8, of which the number locks only block 8. Had its signature ridden on its
+precommits, it would be on two statements of the number, and the staker convicted. Signing after the lock convicts
+nobody, whatever the fourth staker does. -/
+theorem tooth_signing_a_vote_convicts :
+    Follows toyTable toyOff toyVotes ∧ toyOff 0 = false ∧ toyRiding.Convicted 0 ∧ ∀ i, ¬ toyDecided.Convicted i := by
+  refine ⟨toyVotes_follow, by decide, ⟨[[7]], [[8]], ⟨0, 7, by decide, rfl⟩, ⟨2, 8, by decide, rfl⟩, rfl, by decide⟩,
+    fun i ⟨h, h', s, s', _, ne⟩ => ?_⟩
+  obtain ⟨v, ⟨r, lv⟩, rfl⟩ := s
+  obtain ⟨w, ⟨r', lw⟩, rfl⟩ := s'
+  exact ne (by rw [one_lock toyVotes_follow (by decide) lv lw])
 
 theorem final_suffix : ∀ {h g : Statement α}, N.Final h → g <:+ h → N.Final g
   | [], g, f, s => by rw [List.eq_nil_of_suffix_nil s]; exact f
@@ -626,6 +651,53 @@ theorem conflicting_blocks_convict {off : ι → Bool} (two : ∀ g, (N.table g)
   · exact ((final_linear two ruled f').comparable x (s.subset hx) y hy).elim n₁ n₂
   · exact ((final_linear two ruled f).comparable x hx y (s.subset hy)).elim n₁ n₂
 
+/-- **What stakers on the rules check before they sign, a certified statement has**, while at most two thirds of each
+table's stake are off the rules: that its block is a block the ledger's rules allow, that its data is there, whatever
+`P` they sign only with. -/
+theorem final_checked {off : ι → Bool} (two : ∀ g, (N.table g).TwoThirds off) {P : Statement α → Prop}
+    (hP : ∀ i, off i = false → ∀ s, N.signs i s → P s) {h : Statement α} (f : N.Final h) :
+    ∀ g, g <:+ h → g ≠ [] → P g
+  | [], _, ne => absurd rfl ne
+  | b :: g, sf, _ => by
+    obtain ⟨s, hs, q⟩ := (final_suffix f sf).1
+    obtain ⟨i, hi, si, oi⟩ := Table.quorum_has (two g) q
+    exact hP i oi _ (hs i hi si)
+
+/-! ### The votes and the statements together -/
+
+/-- Every block of the statement was locked in its turn, by the votes after the statement before it and with that
+statement's table. -/
+def LockedChain (N : Net ι α) (V : Statement α → Votes ι (List α)) : Statement α → Prop
+  | [] => True
+  | b :: h => (∃ r, Locked (N.table h) (V h) r b) ∧ LockedChain N V h
+
+/-- **The decision rule, for statements.** A staker on the rules signs a statement of blocks that were each locked in
+their turn. Which statements were certified before, and which of them a staker has seen, does not enter. -/
+def SignsLockedChain (N : Net ι α) (off : ι → Bool) (V : Statement α → Votes ι (List α)) : Prop :=
+  ∀ i s, off i = false → N.signs i s → LockedChain N V s
+
+theorem lockedChain_unique {off : ι → Bool} {V : Statement α → Votes ι (List α)}
+    (hV : ∀ h, Follows (N.table h) off (V h)) (ho : ∀ h, (N.table h).Third off) :
+    ∀ s s' : Statement α, LockedChain N V s → LockedChain N V s' → s.length = s'.length → s = s'
+  | [], [], _, _, _ => rfl
+  | [], _ :: _, _, _, e => absurd e (by simp)
+  | _ :: _, [], _, _, e => absurd e (by simp)
+  | b :: h, b' :: h', l, l', e => by
+    have eh := lockedChain_unique hV ho h h' l.2 l'.2 (by simpa using e)
+    subst eh
+    obtain ⟨r, lb⟩ := l.1
+    obtain ⟨r', lb'⟩ := l'.1
+    rw [one_lock (hV h) (ho h) lb lb']
+
+/-- **Stakers on the rules sign one statement a number between them**, while at most a third of each table's stake is
+off the rules: the same history and the same block, so their signatures add up. Each then also signs one statement a
+number itself (`Ruled.once`), which it does in any case by what it wrote down before it signed. -/
+theorem stakers_sign_one_statement {off : ι → Bool} {V : Statement α → Votes ι (List α)}
+    (hV : ∀ h, Follows (N.table h) off (V h)) (ho : ∀ h, (N.table h).Third off) (hS : SignsLockedChain N off V)
+    {i j : ι} (hi : off i = false) (hj : off j = false) {s s' : Statement α} (si : N.signs i s) (sj : N.signs j s')
+    (e : s.length = s'.length) : s = s' :=
+  lockedChain_unique hV ho s s' (hS i s hi si) (hS j s' hj sj) e
+
 /-! ### Two signatures of one number -/
 
 /-- Stakers 1 and 3 of `toyTable` sign two statements of number 1. -/
@@ -651,12 +723,11 @@ def toyChain : Net Nat Nat where
   table _ := toyTable
   signs i h := i < 3 ∧ (h = [[7]] ∨ h = [[8, 7], [7]])
 
-/-- **The rule can be kept, and then says something.** In `toyChain` every staker is on the rules, the two statements
-are a chain of certificates, and a third statement of the same stakers for a block without block 7 would not be. -/
-theorem tooth_a_chain_on_the_rules :
-    (∀ i, toyChain.Ruled i) ∧ toyChain.Final [[8, 7], [7]] ∧ ¬ toyChain.Final [[9], [7]] := by
-  refine ⟨fun i => ⟨fun h h' s s' e => ?_, fun b c h s => ?_⟩, ⟨⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩,
-    ⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩, trivial⟩, fun f => ?_⟩
+/-- **The rule can be kept.** In `toyChain` every staker is on the rules and the two statements are a chain of
+certificates. -/
+theorem tooth_a_chain_on_the_rules : (∀ i, toyChain.Ruled i) ∧ toyChain.Final [[8, 7], [7]] := by
+  refine ⟨fun i => ⟨fun h h' s s' e => ?_, fun b c h s => ?_⟩, ⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩,
+    ⟨fun i => decide (i < 3), fun i _ hs => ?_, by decide⟩, trivial⟩
   · rcases s.2 with rfl | rfl <;> rcases s'.2 with rfl | rfl <;> first | rfl | exact absurd e (by decide)
   · rcases s.2 with e | e
     · exact absurd (congrArg List.length e) (by simp)
@@ -665,9 +736,6 @@ theorem tooth_a_chain_on_the_rules :
       exact List.suffix_cons _ _
   · exact ⟨by simpa using hs, .inr rfl⟩
   · exact ⟨by simpa using hs, .inl rfl⟩
-  · obtain ⟨s, hs, q⟩ := f.1
-    obtain ⟨i, hi, si, -⟩ := Table.quorum_has (off := fun _ => false) (by decide) q
-    rcases (hs i hi si).2 with e | e <;> exact absurd e (by decide)
 
 /-! ## The chain a reader takes -/
 
@@ -882,10 +950,20 @@ theorem after_certificate_growth (R : CertRun slot W delay upto) {s₁ s₂ now 
     slotsIn (isolated delay (W.after R.from_).hon) (s₁ + delay) (s₂ + 1) ≤ inSpan slot (s₁ + 1) (s₂ + 1) t :=
   R.tree.growth p₁ p₂ lt v h u
 
+/-- **Chain quality after a certificate**: of a chain that a party on the rules holds, the blocks on the rules between
+two pivots and the slots won off the rules there are at least the slots a producer on the rules won alone. -/
+theorem after_certificate_quality (R : CertRun slot W delay upto) {s₁ s₂ now : Nat} {t : List β}
+    (p₁ : Pivot (W.after R.from_) delay s₁) (p₂ : Pivot (W.after R.from_) delay s₂) (lt : s₁ < s₂)
+    (v : R.tree.Viable now t) (h : s₂ + delay ≤ now) (u : now ≤ upto) :
+    slotsIn (isolated delay (W.after R.from_).hon) (s₁ + delay) (s₂ + 1) ≤
+      R.tree.ruledIn (s₁ + 1) (s₂ + 1) t + slotsIn (W.after R.from_).off (s₁ + 1) (s₂ + 1) :=
+  R.tree.quality p₁ p₂ lt v h u
+
 end Growth
 
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree locked_takes_the_number tooth_signing_a_vote_convicts ruled_never_convicted
+  final_checked stakers_sign_one_statement after_certificate_quality
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
   tooth_two_signatures_two_chains tooth_a_chain_on_the_rules CertRun.ofTree certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
