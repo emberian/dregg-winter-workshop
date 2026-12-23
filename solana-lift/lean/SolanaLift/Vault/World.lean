@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Vault.Alone
 import SolanaLift.Vault.Claims
 import SolanaLift.Vault.Leaves
 import SolanaLift.Vault.Sends
@@ -94,9 +95,10 @@ theorem any_run_is_the_models {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVau
 open Life Settle in
 /-- **What the instructions below take for granted** of the accounts beside the vault, each for itself: that the runtime gave different accounts where it says so, that a record of this program is the port's
 (at its address, for a deposit, a batch or the places paid), and, where a path is shown to an exit, that among what was hashed on it and in the batch's own tree no two inputs have one digest. `K` is the hash of the runtime, `Q` the blocks that the ledger hashed. -/
-structure Fit (Q : Asked) (S : Runtime) (K : List UInt8 → Nat → UInt64) (P : Port) (g : GuestMem) (_c : Nat) (A : Nat → Nat) (D l : Nat) : Prop where
+structure Fit (Q : Asked) (S : Runtime) (K : List UInt8 → Nat → UInt64) (P : Port) (g : GuestMem) (c : Nat) (A : Nat → Nat) (D l : Nat) : Prop where
   deposit : wd g tagAt = some (.ofNat Life.opDeposit) → Whole g D l ∧ (∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) ∧ (∀ e ∈ P.v.deposits, 0 < e.2) ∧ Slots S P
   fill : wd g tagAt = some (.ofNat OrderFill.opFill) → Whole g D l ∧ (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) ∧ (∀ e ∈ P.v.deposits, 0 < e.2) ∧ Slots S P
+  close : wd g tagAt = some (.ofNat Life.opDepositClose) → c = 3 → Same 3 A id
   reclaim : wd g tagAt = some (.ofNat Life.opReclaim) → (∃ who, (who = id ∨ who = payerToo) ∧ Same 4 A who) ∧
     ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 1) dIndex = some i → IsEntry P g (A 1) i.toNat) ∧
     (∃ i, dw g (A 1) dIndex = some i) ∧ (∃ x : Nat → UInt64, ∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = some (x j)) ∧ ∃ y, wd g (A 2 + aLamports) = some y
@@ -126,6 +128,12 @@ theorem freeze_refines (T : Tidy' S) (asks : Asks) : Refines H Q N vault S asks 
   obtain ⟨-, t, told, acts, held, -, kept⟩ := Life.freeze_acts (H := H) (Q := Q) (N := N) (vault := vault) T B r hV
   obtain rfl := clk t told
   exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
+
+open Life Settle in
+/-- It has a vault and changes nothing of it. -/
+theorem deposit_close_refines (T : Tidy' S) : Refines H Q N vault S (Fit Q S K) Life.opDepositClose 0 Life.depositClose := fun B t r _ _ _ _ _ _ _ hV f => by
+  obtain ⟨-, held, kept⟩ := Life.deposit_close T B r (f.close t) hV
+  exact ⟨⟨_, [], .inl rfl, held⟩, kept⟩
 
 open Life Settle in
 theorem deposit_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N vault S (Fit Q S K) Life.opDeposit 1 Life.deposit := fun B t r _ _ _ _ _ clk since hV f => by
@@ -176,10 +184,10 @@ theorem settle_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refi
   exact ⟨⟨_, _, .inr acts, held⟩, kept⟩
 
 /-- The instructions whose `Refines` is a theorem of this file. One that is added leaves `owed`. -/
-def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, OrderFill.opFill]
+def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opFreeze, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill]
 /-- **What is still a premise of `whatever_anybody_sends`**, and all of it. -/
 def owed : List Nat := (onVault.map (·.1)).filter fun op => !shown.contains op
-example : owed = [Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, Life.opDepositClose, Life.opPost, OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
+example : owed = [Life.opHandOff, Settle.opFlows, Settle.opCheckSettle, Life.opPost, OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve, Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape, Crossing.opReclaim] := by decide
 
 /-! ## A life -/
 
@@ -254,7 +262,7 @@ theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVaul
   obtain ⟨P, rent, _, _, since, held⟩ := whatever_anybody_sends all b hS life
   exact ⟨P, rent, held, (port_solvent since).1, (port_once since).1, (port_once since).2.1⟩
 
-#assert_std_axioms freeze_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
+#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
 
 end
 end SolanaLift.Vault
