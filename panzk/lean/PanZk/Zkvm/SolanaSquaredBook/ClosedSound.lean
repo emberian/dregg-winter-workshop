@@ -55,7 +55,7 @@ theorem closedStepBook_semantics (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
 
 /-- What a proof of the closed book says of its public words: roots, instance and outputs. -/
 def ClosedStep (H : Comp) (Q : Asked) (P : Permutation) (pre inst post : Dg) (outs : List Word) : Prop :=
-  ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (∃ here, Names P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
+  ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
     outs = ({ zeroAc.after H x with claims := Dg.zero } : Ac).words
 
 /-- **What an accepted proof of the closed step book says**, under the hypotheses of `solanaSquaredStepBook_sound`. -/
@@ -93,7 +93,7 @@ theorem closedStepBook_sound (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (ob
 
 /-- The verifiers take an order that runs, of a message for the instance `inst`, as the evidence of what it did. -/
 def TakesOrders (H : Comp) (Q : Asked) (P : Permutation) (be : Backend E) (inst : Dg) : Prop :=
-  ∀ o : Order, o.Runs H → Names P inst o.here → o.Hashed H Q P → ∃ p, be.ordered (stOf (o.tx H P) o.slot feeW (o.items H P)) p = true
+  ∀ o : Order, o.Runs H → RunsHere P inst o.here → o.Hashed H Q P → ∃ p, be.ordered (stOf (o.tx H P) o.slot feeW (o.items H P)) p = true
 
 theorem wallet_good {n : Word} (h : n.toNat < lim) : goodSol (wallet n) = true := by
   simp only [wallet, goodSol, Bool.and_eq_true, decide_eq_true_eq, nar_wide]
@@ -152,7 +152,7 @@ theorem Order.Runs.shape {o : Order} (r : o.Runs H) :
       exact ⟨trivial, ⟨g₁, wallet_good r.payer⟩, ⟨g₂, tokens_good r.lamports.1 r.asset r.held⟩, g₃, tokens_good r.lamports.2 r.asset r.others⟩
 
 /-- **A claim that was checked holds**, for verifiers that take orders. -/
-theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrders H Q P be inst) (names : Names P inst here) (h : Shown H Q P here y) :
+theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrders H Q P be inst) (names : RunsHere P inst here) (h : Shown H Q P here y) :
     Held H Q be inst y := by
   obtain ⟨o, runs, rfl, hashed⟩ := h
   obtain ⟨p, ok⟩ := takes o runs names hashed
@@ -197,7 +197,7 @@ evidence is good, and no upgrade or floor. -/
 noncomputable def closedBackend (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) : Backend Seal where
   builtin _ _ := false
   bytecode _ _ := false
-  ordered st p := p.elim (fun o => decide (o.Runs H ∧ Names P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))) fun _ => false
+  ordered st p := p.elim (fun o => decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))) fun _ => false
   leg vk st p := p.elim (fun _ => false) ((sigBackend H Q inst).leg vk st)
   handover _ _ _ _ _ _ := false
   floor _ _ _ := false
@@ -235,7 +235,7 @@ the message whose digest is the order's. -/
 structure RanAt (H : Comp) (P : Permutation) (cfg : Config) (inst : Dg) (m : L2State) (e : Exec Seal) (o : Order) : Prop where
   runs : o.Runs H
   /-- Its message was written for this instance. -/
-  names : Names P inst o.here
+  names : RunsHere P inst o.here
   tx : e.tx = wide (o.tx H P)
   fee : e.fee = 5000
   slot : m.slot = o.slot.toNat
@@ -279,7 +279,7 @@ theorem exec_is_order (bc : BookCfg H Q cfg) {inst : Dg} {m m' : L2State} {e : E
     cases p with
     | inr p => cases acc
     | inl o =>
-      obtain ⟨runs, names, hashed, st⟩ := of_decide_eq_true (show decide (o.Runs H ∧ Names P inst o.here ∧ o.Hashed H Q P ∧
+      obtain ⟨runs, names, hashed, st⟩ := of_decide_eq_true (show decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧
         statementOf m e = stOf (o.tx H P) o.slot feeW (o.items H P)) = true from acc)
       have tx : e.tx = wide (o.tx H P) := congrArg SvmStatement.tx st
       obtain ⟨d, x, pos, there, call, salt⟩ := ordered_in_turn clear some_ ev

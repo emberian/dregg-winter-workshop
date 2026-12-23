@@ -15,7 +15,7 @@ It is one run and one proof. No proof is verified inside another: what a claim's
 **What is checked here**: an `Order`, a message that an entry of the queue ordered (`posted`): one System transfer (`Sent`), or one `Transfer` of the SPL Token
 program by the owner of the account (`Paid`). Its signer signed it above, so it carries no signature. The lane makes the bytes of the message from the transfer,
 its digest by two permutations, the transaction's digest of that, and the claim from what the transfer does to the accounts; of a Token account it opens the
-digest of the data, for the mint, the owner and the state. The message names this instance (`Names`). Any other claim has no region here and the run does not
+digest of the data, for the mint, the owner and the state. The message names this instance (`RunsHere`). Any other claim has no region here and the run does not
 end; such a batch is settled with its claims, as before.
 -/
 
@@ -194,7 +194,7 @@ def instanceBlocks (id : D50) (book : List Word) : List Word :=
     [id.g >>> 8 ^^^ 0x3000#64] ++ spill 8 56 0#64 book ++ [book.getD 5 0#64 >>> 56 ^^^ 0x1f00#64] ++ List.replicate 13 0#64 ++ [0x8000000000000000#64]
 
 /-- **The instance `inst` runs the messages whose lifetime begins with `here`**: `inst` is made of a configuration whose digest does. -/
-def Names (P : Permutation) (inst : Dg) (here : Word × Word × Word) : Prop :=
+def RunsHere (P : Permutation) (inst : Dg) (here : Word × Word × Word) : Prop :=
   ∃ (id chain : D50) (book : List Word), book.length = 6 ∧ id.g.toNat < 2 ^ 16 ∧ chain.g.toNat < 2 ^ 16 ∧ here = (chain.a, chain.b, chain.c) ∧
     inst = headDg (twoBlocks P (instanceBlocks (headD50 (twoBlocks P (solanaBlocks id chain))) book))
 

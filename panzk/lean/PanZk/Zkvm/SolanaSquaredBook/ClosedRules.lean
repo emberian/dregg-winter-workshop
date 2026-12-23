@@ -21,7 +21,7 @@ variable {H : Comp} {Q : Asked} {P : Permutation}
 
 /-- What the entry proves: a step of the book, and that what it claims was checked. The outputs are the step's, and of claims none. -/
 def Closes (H : Comp) (Q : Asked) (P : Permutation) (mem : Heap) (pre inst : Dg) (ret : Word) : Prop :=
-  ∃ x : Left, BookStep H Q pre inst (recAt mem (mem ret).1) x ∧ zeroAc.In H Q x ∧ (∃ here, Names P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
+  ∃ x : Left, BookStep H Q pre inst (recAt mem (mem ret).1) x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
     (List.range 13).map (spineWord mem (mem ret).2) = ({ zeroAc.after H x with claims := Dg.zero } : Ac).words
 
 /-- What the lanes of claims are told of the instance. -/
@@ -223,7 +223,7 @@ set_option maxHeartbeats 2000000 in
 /-- **The opening of an instance** gives a name of its messages. -/
 theorem hereM_bwp (hp : IsPerm P sponge) {p : W .u64} {inst : DW} {zero : W .u64} (h₁ : p.id < n) (h₂ : inst.Lt n) (hz : zero.id < n) (z : V zero.id = 0#64) :
     SemBWP mem sponge CallOk V g true n es (hereM p inst zero) (fun o n' _ => n ≤ n' ∧ (o.1.id < n' ∧ o.2.1.id < n' ∧ o.2.2.id < n') ∧
-      Names P (inst.v V) (V o.1.id, V o.2.1.id, V o.2.2.id)) := by
+      RunsHere P (inst.v V) (V o.1.id, V o.2.1.id, V o.2.2.id)) := by
   unfold hereM
   refine SemBWP.step (cellsM_bwp 10 h₁) ?_
   intro l _ _ _ ⟨_, len, hl⟩
