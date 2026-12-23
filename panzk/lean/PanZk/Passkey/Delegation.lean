@@ -2,56 +2,32 @@ import PanZk.Passkey.ZkPasskeySound
 import PanZk.Passkey.DelegationGrant
 import Dsig.Tactics.StdAxioms
 
-/-! # Unlinkable Channel-Scoped Passkey Delegation (`DRGDEL02`) & Non-Vacuous Commitment Hiding
+/-! # A passkey's delegation of a channel key (`DRGDEL02`)
 
-Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`), `keygate`, and off-chain
-`DRGTAB01` (`dregg-tab` `DVCH0001` PayWord) post-quantum tab vouchers
-(`crates/panzk-passkey/src/delegation.rs`, `crates/panzk-passkey-wasm/src/chan.rs`,
-`keygate/crates/keygate-solana-policy/src/passkey.rs`):
+What `panzk-passkey`'s `delegation.rs`, `panzk-passkey-wasm`'s `chan.rs` and
+`keygate-solana-policy`'s `passkey.rs` put on the wire, and what an accepted delegation says.
 
-1. **Exact Channel-Scoped Wire Codecs & Bijections (`delegationPreimage`, `channelBlindPreimage`,
-   `encodeTabVoucherBinding`, `decodeTabVoucherBinding`):**
-   - `delegationChallenge pkChan epoch scope = SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" ‖ pkChan ‖
-     leBytes 8 epoch ‖ scope.channelId ‖ leBytes 8 scope.spendCap ‖ leBytes 8 scope.expiryEpoch)`
-     (`114`-byte domain-separated preimage, injective in all 5 fields);
-   - `deriveChannelBlind salt pkChan epoch scope = SHA-256("DRGDEL/KEY-COMMIT" ‖ salt ‖ pkChan ‖
-     leBytes 8 epoch ‖ scope.channelId ‖ leBytes 8 scope.spendCap ‖ leBytes 8 scope.expiryEpoch)`
-     (`137`-byte domain-separated preimage, injective in all 6 fields) feeding
-     `blindedKeyCommitment qx qy blind = SHA-256(es256Template qx qy ‖ blind)` (`109`-byte circuit
-     input);
-   - `encodeTabVoucherBinding` / `decodeTabVoucherBinding` for the `184`-byte `DVCH0001`
-     `TabVoucherBinding`, proved bijective, domain-disjoint from `delegationPreimage` (`184 ≠ 114`),
-     and non-confusable with any Solana legacy or v0 transaction message.
-2. **Client-Data Challenge Uniqueness (`base64url_inj`, `clientDataOk_challenge_unique`):**
-   - Proves `base64url` injective on all `List UInt8` and deduces that any `clientDataJSON` passing
-     `clientDataOk` binds a *unique* challenge byte string `c`; hence any attempt to reuse an
-     assertion across distinct `(pkChan, epoch, channelId, spendCap, expiryEpoch)` tuples requires
-     an explicit 114-byte SHA-256 collision.
-3. **End-to-End Scoped Passkey-to-Tab Delegation Soundness (`passkey_channel_delegation_sound`,
-   `passkey_channel_delegation_rbr_sound_qromS`):**
-   - Composes `ZkPasskeySound.zk_passkey_sound` (and `zk_passkey_rbr_sound_qromS` at `B = 265`,
-     `3 × GF(2^128)` `MacLink`) with `verifyScopedTabVoucher` under `scope`: an accepted
-     `DRGDEL02` bundle binds `(tabId, allowanceId, tick ≤ maxTicks, preimage, chainId, payRoot,
-     maxTicks * unitPrice ≤ spendCap)` and `epoch ≤ expiryEpoch` to a valid WebAuthn §7.2 P-256
-     ECDSA assertion from the exact ES256 credential `(qx, qy)` committed behind `pkCommit`.
-   - The scope is the Authmesh grant of `PanZk.Passkey.DelegationGrant`, and the voucher is
-     decided by that grant's linked decisions (`liveAt`, `admitsSpend`): the escrow is the
-     channel's, all 32 bytes of the address (`admitsSpend_iff`).
-4. **Non-Vacuous Commitment-Blinding Witness-Indistinguishability, Cross-Channel Unlinkability &
-   Negative Floor Checks (`salted_commitment_witness_indistinguishable`,
-   `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`,
-   `unblinded_fails_known_key_hiding_floor`, `unblinded_and_static_fail_cross_channel_unlinkability`):**
-   - Operates directly on the real `es256Template`, `commitmentPreimage`, `deriveChannelBlind`,
-     `blindedKeyCommitment`, and `unblindedKeyCommitment` functions (zero ignored secret arguments!);
-   - Proves an explicit involutive oracle-reprogramming bijection `swapOracle` and exact finite-domain
-     uniform preimage counts showing that `saltedCommit` hides `(qx, qy)` even when the adversary
-     queries `es256Template qx1 qy1` and `es256Template qx2 qy2`, and that `channelSaltedCommit`
-     yields independent uniform commitments across distinct channels from the same hardware passkey;
-   - Proves explicit negative floor checks establishing that `unblindedKeyCommitment` provably fails
-     known-key hiding (count `0` for every non-matching digest; concrete `sha256` counterexample)
-     and that both `unblindedKeyCommitment` and static-blind `DRGDEL01` fail cross-channel
-     unlinkability with advantage `1`, whereas concrete `DRGDEL02` `channelKeyCommitment` separates
-     channels under real `sha256`. -/
+* The challenge is SHA-256 of `delegationPreimage`, 114 bytes, injective in the channel key, epoch and
+  scope (`delegationPreimage_inj`); the commitment blind is SHA-256 of `channelBlindPreimage`,
+  137 bytes, injective in the salt and the same fields. `TabVoucherBinding` (`DVCH0001`) has a
+  184-byte encoding with an exact decoder (`decodeTabVoucherBinding_iff`), which is no
+  `delegationPreimage` and no Solana message.
+* `clientDataOk_challenge_unique`: a clientDataJSON passes the checks for one challenge only, so an
+  assertion accepted for two delegations is a SHA-256 collision (`delegationChallenge_binding_or_collision`).
+* `passkey_channel_delegation_sound`: a bundle whose two halves hold and whose voucher
+  `verifyScopedTabVoucher` accepts comes with a WebAuthn assertion, by the credential behind the key
+  commitment, for exactly this channel key, epoch and scope; the voucher's escrow, deposit and epoch
+  are inside the scope, by the linked decisions of its Authmesh grant (`DelegationGrant`).
+  `passkey_channel_delegation_rbr_sound_qromS` adds the round-by-round bounds of
+  `zk_passkey_rbr_sound_qromS`, with the reading its module gives them.
+* Hiding of the key commitment, for an oracle `H` with uniform values and a reader who never asks it
+  for a blinded preimage (the hypotheses `∉ Q`; the blinds themselves are `sha256` of distinct
+  preimages, so the last statement excepts a SHA-256 collision):
+  `salted_commitment_witness_indistinguishable` and `salted_commitment_exact_count_wi` (the blinded
+  commitment to two keys has the same counts, also for a reader who evaluates `H` on both unblinded
+  templates) and `channel_salted_cross_channel_unlinkable` (commitments of one key for two channels
+  are jointly uniform). `unblinded_fails_known_key_hiding_floor` and
+  `unblinded_and_static_fail_cross_channel_unlinkability` say why the blind is per channel. -/
 
 namespace PanZk.Passkey.Delegation
 
@@ -960,7 +936,7 @@ theorem verifies_extract_committed_es256 (st : Statement) (a : Assertion)
     · intro hreq; simp [hreq] at huvB; exact huvB
     · rw [hbx, hby]; exact hsig
 
-/-- **Main Theorem 1: Scoped Passkey-to-Tab Delegation Soundness (`passkey_channel_delegation_sound`).**
+/-- **What an accepted delegation and voucher say.**
 
 An accepted `DRGDEL02` bundle binds `(v.tabId = scope.channelId, v.maxTicks * v.unitPrice ≤
 scope.spendCap, v.tick ≤ v.maxTicks, epoch ≤ scope.expiryEpoch)`, the decisions of the grant the scope
@@ -975,12 +951,12 @@ theorem passkey_channel_delegation_sound
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
     (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word)
-    (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
+    (resp : List Pancake.Word) (k : Nat) (wGlue : Nat → Bool)
     (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (voucherBytes : List UInt8) (v : TabVoucherBinding)
     (hbin : BinaryHalfHolds sh
       (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope)
-      base mem resp k wGlue wDfa qxVole qyVole eVole)
+      base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (interfaceBits qxFp qyFp eFp))
@@ -1020,7 +996,7 @@ theorem passkey_channel_delegation_sound
     verifyScopedTabVoucher_sound paywordVerify epoch scope voucherBytes v hvoucher
   obtain ⟨hv0, hlegacy⟩ := tabVoucherBinding_not_solana_tx v
   have hrel : Relation st :=
-    zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
+    zk_passkey_sound pack128 hpack sh st base mem resp k wGlue
       qxVole qyVole eVole qxFp qyFp eFp r s hbin hfp hlink
   obtain ⟨a, hver⟩ := hrel
   obtain ⟨qxB, qyB, hqxL, hqyL, htmpl, hblL, hkc, hcd, hrp, _, _, _, hecdsa⟩ :=
@@ -1036,8 +1012,8 @@ theorem passkey_channel_delegation_sound
   exact delegationChallenge_binding_or_collision pkChan' pkChan epoch' epoch scope' scope hchalEq
 
 open Classical in
-/-- **Main Theorem 2: Composed RBR Soundness for Scoped `DRGDEL02` Passkey-Delegated `DRGTAB01`
-Vouchers (`passkey_channel_delegation_rbr_sound_qromS`).** -/
+/-- When no assertion authorizes the delegation or the voucher does not verify under it, either the
+voucher is refused or the round-by-round bounds of `zk_passkey_rbr_sound_qromS` hold. -/
 theorem passkey_channel_delegation_rbr_sound_qromS
     {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
@@ -1055,11 +1031,11 @@ theorem passkey_channel_delegation_rbr_sound_qromS
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
       BinaryHalfHolds sh
         (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope)
-        base mem resp k wGlue wDfa qxVole qyVole eVole)
+        base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     verifyScopedTabVoucher paywordVerify epoch scope voucherBytes ≠ some v ∨
@@ -1094,7 +1070,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
       fun hrel => hunauth ⟨hrel, hv⟩
     exact zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
       (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) hnoRel
-      C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+      C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
       qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
   · exact Or.inl hv
 

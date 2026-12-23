@@ -243,9 +243,9 @@ theorem sidecar_passkey_sound (hG : Dsig.Curves.P256.GroupLaw)
     {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (sh : Shape) (st : Statement) (base : Pancake.Word) (mem : List Pancake.Word)
-    (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
+    (resp : List Pancake.Word) (k : Nat) (wGlue : Nat → Bool)
     (qxVole qyVole eVole : List UInt8)
-    (hbin : BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hbin : BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     {input : Nat → Dsig.Curves.P256.K} (hside : Dsig.Sidecar.P256.circuit.Holds input)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (linkedBits input)) :
@@ -254,7 +254,7 @@ theorem sidecar_passkey_sound (hG : Dsig.Curves.P256.GroupLaw)
   have hbits : interfaceBits qxVole qyVole eVole = linkedBits input :=
     blocksOf768_inj pack128 hpack _ _
       (length_interfaceBits qxVole qyVole eVole hbin.hqxLen hbin.hqyLen hbin.heLen) hlen hlink
-  exact zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
+  exact zk_passkey_sound pack128 hpack sh st base mem resp k wGlue
     qxVole qyVole eVole qxVole qyVole eVole _ _ hbin
     (primeHalf_of_sidecar hG hside qxVole qyVole eVole hbin.hqxLen hbin.hqyLen hbin.heLen hbits) rfl
 
@@ -282,9 +282,9 @@ theorem sidecar_passkey_rbr_sound (hG : Dsig.Curves.P256.GroupLaw)
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole : List UInt8)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole : List UInt8)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     {input : Nat → Dsig.Curves.P256.K} (hside : Dsig.Sidecar.P256.circuit.Holds input)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = zp.macReps) (hbF : bsFp.length = zp.macReps) :
     (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
@@ -315,7 +315,7 @@ theorem sidecar_passkey_rbr_sound (hG : Dsig.Curves.P256.GroupLaw)
   have hfp := primeHalf_of_sidecar hG hside _ _ _ (length_be32 _) (length_be32 _) (length_be32 _)
     (interfaceBits_eq_linkedBits hside)
   have hr := zk_passkey_rbr_sound zp hzp univMac hndMac hcardMac pack128 hpack st hno C hord claims
-    q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa qxVole qyVole eVole
+    q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue qxVole qyVole eVole
     _ _ _ _ _ hbinExtract hfp bsVole bsFp hbV hbF
   rw [interfaceBits_eq_linkedBits hside] at hr
   exact hr

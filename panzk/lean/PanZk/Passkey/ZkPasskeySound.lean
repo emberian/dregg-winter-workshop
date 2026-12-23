@@ -6,37 +6,21 @@ import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.VoleQsRbr
 import Dsig.Tactics.StdAxioms
 
-/-! # Composed soundness and HVZK of `ZkPasskeySystem`
+/-! # The passkey's two halves compose to the WebAuthn relation
 
-Composes all verified pieces of the zero-knowledge WebAuthn passkey proof system
-(`crates/panzk-passkey/src/zk_passkey.rs`):
-
-1. **Prefix-folded clientDataJSON automaton (`cdjSuffixCircuit_sound`):** folds the public
-   §5.8.1.2 prefix `limitedExpected st.challenge st.originCps` into the initial state of `cdjDfa`
-   and checks only the suffix bytes `cdj.drop prefixLen` for any valid WebAuthn origin and any
-   shape `1 ≤ prefixLen < cdjLen ≤ cdjMaxLen` (`DfaXorAnd.dfaCircuitPrefixFolded_sound`).
-2. **768-bit interface packing (`interfaceBits`, `blocksOf768`, `blocksOf768_inj`):** exact
-   big-endian-byte to LSB-first-bit packing of `(qx, qy, e)` matching `vole.rs`, `mac.rs`, and
-   `dsig-sidecar`'s `mac_link.rs`, proved injective from the 6 `GF(2^128)` MAC blocks back to `(beNat qx, beNat qy,
-   beNat e)`.
-3. **Deterministic composed soundness (`zk_passkey_sound`):** connects the lowered Pancake glue
-   (`GatesXorAnd.lowerSat`, `Final.passkey_run_eq_runF`, `Gates.binary_mexec`, `GlueSound`),
-   the 3× SHA-256 calls, the prefix-folded `cdjSuffixCircuit`, the ES256 template decoder
-   (`Cose.es256Key_iff`), the 768-bit MAC-link equality `X_vole = X_fp`, and P-256 ECDSA
-   soundness (`ecdsaP256Verify (beNat qx, beNat qy) (beNat e) r s = true`, the conclusion of
-   `p256Ecdsa_sound` / `p256EcdsaA_sound`) to conclude `Passkey.Relation st`.
-4. **Composed round-by-round soundness (`zk_passkey_rbr_sound`, `zk_passkey_rbr_sound_qromS`):**
-   takes the deployed parameter set `zp : ZkPasskeyParams` (`deployedQromS`, feeding
-   `VoleQsRbr.qromS` with `B = 265` and `MacLink.REPS = 3`, `128` directly as inputs!) and proves
-   that whenever `¬ Relation st`, every round's error is at most `2^-zp.vole.B`:
-   - Round 1 (KOS consistency on `BinExt320` via `voleHashExt`): `≤ |keys| / 2^B`;
-   - Either the binary VOLE half fails some constraint (`χ` round `≤ |BinExt320| / 2^B` and
-     `Δ`-grinding round `≤ 2^(nΔ + w) / 2^B` via `embBinExt320`),
-   - Or the 768-bit interface disagrees (`X_vole ≠ X_fp`), in which case at most
-     `|F_mac|^{3 * 5}` of `|F_mac|^{3 * 6}` challenge tuples (`2^-384 ≤ 2^-B`) agree across the 3
-     independent `GF(2^128)` MAC repetitions (`MacLink.mac_reps_sound`).
-5. **Interface MAC joint HVZK (`zk_passkey_mac_hvzk`):** instantiates `MacLink.mac_reps_hiding` and
-   `mac_reps_hiding_count` for the 3-mask tuple over the 6 interface blocks. -/
+* `cdjSuffixCircuit_sound`: the clientDataJSON automaton as an XOR-AND circuit over the bytes after
+  the public prefix `limitedExpected st.challenge st.originCps`, for every origin and length.
+* `interfaceBits`, `blocksOf768`, `blocksOf768_inj`: `(qx, qy, e)` as 768 bits, least significant
+  first, in six 128-bit blocks, as `mac.rs` and `dsig-sidecar`'s `mac_link.rs` pack them.
+* `zk_passkey_sound`: a binary half that holds (`BinaryHalfHolds`: the lowered glue, the SHA-256
+  calls, the automaton, the ES256 template), a P-256 half that holds (`PrimeHalfHolds`) and equal
+  MAC blocks give `Relation st`. No proof system occurs in it.
+* `zk_passkey_rbr_sound`, `zk_passkey_rbr_sound_qromS`: the round-by-round errors when the binary
+  half is proved by VOLE in the head (`VoleQsRbr`, `B = 265`) and the halves are linked by three
+  `GF(2^128)` MACs: each round's error is at most `2^-B` when `¬ Relation st`. The prover of
+  `crates/panzk-passkey` proves the binary half on the `GF(2^64)` slab spine instead, so of these
+  bounds only the MAC round (`MacLink.mac_reps_sound`) is about it.
+* `zk_passkey_mac_hvzk`: the three revealed MACs are uniform over the masks, whatever `(qx, qy, e)`. -/
 
 namespace PanZk.Passkey.ZkPasskeySound
 
@@ -88,12 +72,9 @@ theorem dfaAnswer_of_cdjSuffixCircuit (pfx cdj : List UInt8) (cdjLen : Nat) (w :
   rw [hbytes, ← List.map_append, hjoin] at hacc
   exact hacc
 
-/-- **Prefix-folded `clientDataJSON` soundness for arbitrary valid origin and shape
-`1 ≤ prefixLen < cdjLen ≤ cdjMaxLen`.** -/
+/-- A clientDataJSON that starts with the statement's prefix and whose suffix satisfies
+`cdjSuffixCircuit` passes the client data checks. -/
 theorem cdjSuffixCircuit_sound (st : Statement) (cdj : List UInt8) (w : Nat → Bool)
-    (hpre1 : 1 ≤ (limitedExpected st.challenge st.originCps).length)
-    (hlt : (limitedExpected st.challenge st.originCps).length < cdj.length)
-    (hleMax : cdj.length ≤ cdjMaxLen)
     (htake : cdj.take (limitedExpected st.challenge st.originCps).length =
       limitedExpected st.challenge st.originCps)
     (hnext : cdj[(limitedExpected st.challenge st.originCps).length]? = some 0x7D ∨
@@ -105,7 +86,6 @@ theorem cdjSuffixCircuit_sound (st : Statement) (cdj : List UInt8) (w : Nat → 
     (hw : ∀ i (hi : i < cdj.length - (limitedExpected st.challenge st.originCps).length), ∀ j < 8,
       w (8 * i + j) = ((cdj.drop (limitedExpected st.challenge st.originCps).length)[i]'(by simp; omega)).toNat.testBit j) :
     clientDataOk cdj st.challenge st.originCps = true := by
-  have _ := hpre1; have _ := hlt; have _ := hleMax
   have hacc := dfaAnswer_of_cdjSuffixCircuit (limitedExpected st.challenge st.originCps) cdj cdj.length w
     rfl htake hsat hout hw
   have hlim : limitedVerify cdj st.challenge st.originCps = true := by
@@ -216,9 +196,9 @@ def ZkPasskeyParams.ok (zp : ZkPasskeyParams) : Bool :=
 
 /-- The deployed post-quantum zero-knowledge passkey parameter set (`qrom-s`, `B = 265`,
 `3` repetitions over `GF(2^128)` giving `2^-384 ≤ 2^-265`). -/
-def deployedQromS : ZkPasskeyParams := ⟨VoleQsRbr.qromS, MacLink.REPS, 128⟩
+def voleQromS : ZkPasskeyParams := ⟨VoleQsRbr.qromS, MacLink.REPS, 128⟩
 
-theorem deployedQromS_ok : deployedQromS.ok = true := by decide
+theorem voleQromS_ok : voleQromS.ok = true := by decide
 
 /-- Negative check: `2` MAC repetitions over `GF(2^128)` (`256` bits) fail `qromS` (`B = 265`). -/
 theorem deployed_two_rep_mac_not_ok : (⟨VoleQsRbr.qromS, 2, 128⟩ : ZkPasskeyParams).ok = false := by
@@ -248,19 +228,21 @@ to the exact `clientDataJSON` bytes extracted from `mem`. -/
 def binaryJsonInterface (sh : Shape) (mem : List Pancake.Word) (cdj : List UInt8) : Bool :=
   decide (cdj = GlueSound.cdjBytes sh mem)
 
-/-- **The binary VOLE half holds** for statement `st`, shape `sh` (`1 ≤ prefixLen < cdjLen ≤ cdjMaxLen`),
-lowered Pancake glue witness `wGlue`, prefix-folded suffix DFA witness `wDfa`, and committed
+/-- **What the binary half establishes** for statement `st`, shape `sh`, glue assignment `wGlue` and
 interface bytes `(qxVole, qyVole, eVole)`:
 - the lowered XOR-AND glue circuit is satisfied (`GatesXorAnd.lower`), with `inputVars sh st base
   resp` and `ok = 1` on its input rows, and `ok = 1`, `result = 0` on its output rows;
-- the two-end handlers (`Final.runF`) accept the 3× SHA-256 calls, the binary P-256 interface
-  pinning (`binaryP256Interface qxVole qyVole eVole`), and the prefix-folded suffix DFA
-  (`cdjSuffixCircuit`) on `cdj.drop sh.prefixLen`. -/
+- the handlers on the run's two ends (`Final.runF`) accept the SHA-256 calls and the binary P-256
+  interface (`binaryP256Interface qxVole qyVole eVole`);
+- the clientDataJSON automaton accepts the clientDataJSON (`hdfa`). Any circuit that decides the
+  automaton gives this: `dfaAnswer_of_cdjSuffixCircuit` does for the circuit Lean emits. The circuit
+  `binary_half.rs` proves is built in Rust from the same transition table with unreachable states
+  removed (`glue_gen::build_cdj_xorand_after_prefix`); that it decides the automaton is tested, not
+  proved. -/
 structure BinaryHalfHolds (sh : Shape) (st : Statement) (base : Pancake.Word) (mem : List Pancake.Word)
-    (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
+    (resp : List Pancake.Word) (k : Nat) (wGlue : Nat → Bool)
     (qxVole qyVole eVole : List UInt8) : Prop where
   hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length
-  hpre1 : 1 ≤ sh.prefixLen
   hlt : sh.prefixLen < sh.cdjLen
   hleMax : sh.cdjLen ≤ cdjMaxLen
   hrpLen : st.rpId.length < 2 ^ 61
@@ -282,12 +264,7 @@ structure BinaryHalfHolds (sh : Shape) (st : Statement) (base : Pancake.Word) (m
   hres : (decodeState (sh.layout 0) (outputWords wGlue
     (regionGatesBit (fragRegion (sh.layout 0) (externalize sh.program))).length
     (nPorts (sh.layout 0)))).vars.getD Shape.vResult 1 = 0
-  hcdjTake : (GlueSound.cdjBytes sh mem).take sh.prefixLen = limitedExpected st.challenge st.originCps
-  hdfaSat : Sat (cdjSuffixCircuit (limitedExpected st.challenge st.originCps) sh.cdjLen) wDfa
-  hdfaOut : ∀ o ∈ (cdjSuffixCircuit (limitedExpected st.challenge st.originCps) sh.cdjLen).outputs,
-    o.val wDfa = true
-  hdfaWires : ∀ i (hi : i < (GlueSound.cdjBytes sh mem).length - sh.prefixLen), ∀ j < 8,
-    wDfa (8 * i + j) = (((GlueSound.cdjBytes sh mem).drop sh.prefixLen)[i]'(by simp; omega)).toNat.testBit j
+  hdfa : dfaAnswer (GlueSound.cdjBytes sh mem) = true
   hhandlers : (runF (calls sh (binaryP256Interface qxVole qyVole eVole) (binaryJsonInterface sh mem)) base
     (decodeState (sh.layout 0) (decodeWords wGlue 0 (nPorts (sh.layout 0))))
     (decodeState (sh.layout 0) (outputWords wGlue
@@ -389,21 +366,14 @@ private theorem passkey_sound_xorand_for (sh : Shape) (st : Statement) (base : P
   · rw [hmove, setMem_ok]; exact hokOutM hokOut
   · rw [hmove, setMem_vars, ← hvars]; exact hres
 
-/-- **Composed `ZkPasskeySystem` soundness.**
-Given:
-1. the binary VOLE half (`BinaryHalfHolds`: lowered Pancake glue + 3× SHA-256 + prefix-folded
-   `cdjSuffixCircuit` for arbitrary valid origin and `1 ≤ prefixLen < cdjLen ≤ cdjMaxLen` + ES256
-   template pinning),
-2. the prime-field P-256 half (`PrimeHalfHolds`: `ecdsaP256Verify (beNat qxFp, beNat qyFp) (beNat eFp) r s = true`),
-3. the 768-bit interface MAC link equality (`blocksOf768 pack128 X_vole = blocksOf768 pack128 X_fp`),
-
-concludes `Passkey.Relation st`! -/
+/-- **The two halves and equal MAC blocks give the relation.** `BinaryHalfHolds` and
+`PrimeHalfHolds` name their own copies of `(qx, qy, e)`; equal blocks make them one. -/
 theorem zk_passkey_sound {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
     (sh : Shape) (st : Statement) (base : Pancake.Word) (mem : List Pancake.Word)
-    (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
+    (resp : List Pancake.Word) (k : Nat) (wGlue : Nat → Bool)
     (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
-    (hbin : BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hbin : BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) :
@@ -415,8 +385,6 @@ theorem zk_passkey_sound {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
       hlink
   obtain ⟨hqxEq, hqyEq, heEq⟩ := interfaceBits_inj qxVole qyVole eVole qxFp qyFp eFp
     hbin.hqxLen hbin.hqyLen hbin.heLen hfp.hqxLen hfp.hqyLen hfp.heLen hbits
-  have hcdjLen : (GlueSound.cdjBytes sh mem).length = sh.cdjLen :=
-    GlueSound.length_cdj sh mem hbin.hmem
   have hMaxLt : cdjMaxLen < 2 ^ 61 := by decide
   have hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61 :=
     ⟨hbin.hrpLen, Nat.lt_of_le_of_lt hbin.hleMax hMaxLt⟩
@@ -436,23 +404,15 @@ theorem zk_passkey_sound {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
   · intro cdj hok hlast hlim
     simp only [binaryJsonInterface, decide_eq_true_eq] at hok
     subst hok
-    have htake' : (GlueSound.cdjBytes sh mem).take (limitedExpected st.challenge st.originCps).length =
-        limitedExpected st.challenge st.originCps := hbin.hpre ▸ hbin.hcdjTake
-    have hw' : ∀ i (hi : i < (GlueSound.cdjBytes sh mem).length - (limitedExpected st.challenge st.originCps).length),
-        ∀ j < 8, wDfa (8 * i + j) =
-          (((GlueSound.cdjBytes sh mem).drop (limitedExpected st.challenge st.originCps).length)[i]'(by simp; omega)).toNat.testBit j :=
-      hbin.hpre ▸ hbin.hdfaWires
-    have hacc := dfaAnswer_of_cdjSuffixCircuit (limitedExpected st.challenge st.originCps)
-      (GlueSound.cdjBytes sh mem) sh.cdjLen wDfa hcdjLen htake' hbin.hdfaSat hbin.hdfaOut hw'
     exact cdjDfa_sound _ st.challenge st.originCps (cdjMaxLen - (GlueSound.cdjBytes sh mem).length)
-      hacc hlast (Statement.originCps_scalar st) hlim
+      hbin.hdfa hlast (Statement.originCps_scalar st) hlim
 
-/-! ## 6. Composed round-by-round soundness with deployed `qromS` parameters -/
+/-! ## 6. Round-by-round soundness with the binary half as VOLE in the head -/
 
 open Classical in
 /-- **Composed `ZkPasskeySystem` round-by-round soundness (`zk_passkey_rbr_sound`).**
-Takes the deployed parameter set `zp : ZkPasskeyParams` (`zp.ok = true`, e.g. `deployedQromS` with
-`VoleQsRbr.qromS`, `B = 265`, `REPS = 3`, `GF(2^128)`) directly as an input parameter!
+`zp` is any parameter set with `zp.ok = true`; `voleQromS` is `VoleQsRbr.qromS` (`B = 265`) with
+three `GF(2^128)` MACs.
 
 For any statement `st` that has NO valid WebAuthn assertion (`¬ Relation st`), any ordered binary
 VOLE circuit `(C, claims)` whose satisfaction implies `BinaryHalfHolds`, any prime-field P-256
@@ -482,9 +442,9 @@ theorem zk_passkey_rbr_sound {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.I
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = zp.macReps) (hbF : bsFp.length = zp.macReps) :
     -- 1. Round 1 (KOS consistency over `BinExt320` + `voleHashExt`)
@@ -525,7 +485,7 @@ theorem zk_passkey_rbr_sound {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.I
     have hbin := hbinExtract hsat hcl
     have hne : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) ≠
         blocksOf768 pack128 (interfaceBits qxFp qyFp eFp) := fun heq =>
-      hno (zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
+      hno (zk_passkey_sound pack128 hpack sh st base mem resp k wGlue
         qxVole qyVole eVole qxFp qyFp eFp r s hbin hfp heq)
     obtain ⟨hc, hr⟩ := mac_reps_sound univMac hndMac zp.macReps MacLink.BLOCKS (by decide)
       (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole))
@@ -560,9 +520,7 @@ theorem zk_passkey_rbr_sound {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.I
       hstar χ _ at' bt x y z hxy hxz hyz ax ay az)
 
 open Classical in
-/-- **Deployed `qromS` (`B = 265`, `REPS = 3`, `GF(2^128)`, `BinExt320`) instantiation** of
-`zk_passkey_rbr_sound`: feeds `deployedQromS` (`VoleQsRbr.qromS`, `B = 265`) directly into the
-composed RBR error theorem! -/
+/-- `zk_passkey_rbr_sound` at `VoleQsRbr.qromS` (`B = 265`) and three `GF(2^128)` MACs. -/
 theorem zk_passkey_rbr_sound_qromS {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2]
     [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
@@ -575,9 +533,9 @@ theorem zk_passkey_rbr_sound_qromS {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.G
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
@@ -605,8 +563,8 @@ theorem zk_passkey_rbr_sound_qromS {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.G
         decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
           macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
         2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length)) :=
-  zk_passkey_rbr_sound deployedQromS deployedQromS_ok univMac hndMac hcardMac pack128 hpack
-    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+  zk_passkey_rbr_sound voleQromS voleQromS_ok univMac hndMac hcardMac pack128 hpack
+    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
 
 /-! ## 7. Joint 3-mask HVZK of the interface MAC link -/
@@ -684,9 +642,9 @@ theorem zk_passkey_joint_staggered_rbr_sound
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     -- 1. Certified 3-commitment staggered WHIR alignment, RBR ≤ 2^-264, and QROM ≤ 2^-128
@@ -739,14 +697,14 @@ theorem zk_passkey_joint_staggered_rbr_sound
   have hwhir := staggeredTripleCheck_sound hsched
   rcases hfpOrStack with hfp | hstack
   · obtain ⟨hkos, hdic⟩ := zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
-      st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+      st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
       qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
     refine ⟨hwhir, hkos, ?_⟩
     rcases hdic with hvole | hmac
     · exact Or.inl hvole
     · exact Or.inr (Or.inl hmac)
-  · have hvok := deployedQromS.ok_vole deployedQromS_ok
-    have hfb := deployedQromS.ok_fieldBits deployedQromS_ok
+  · have hvok := voleQromS.ok_vole voleQromS_ok
+    have hfb := voleQromS.ok_fieldBits voleQromS_ok
     have hkos : ∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
         S.length ≤ 2 ^ qromS.nΔ →
         (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
@@ -779,9 +737,9 @@ theorem zk_passkey_compressed_staggered_rbr_sound
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     (p256LinkedCompressedSchedule.varsA - p256LinkedCompressedSchedule.r0A.fold =
@@ -833,7 +791,7 @@ theorem zk_passkey_compressed_staggered_rbr_sound
         (challengePairs Sext).length ≤ ⟨2, Sext.length, hSextPos⟩)) :=
   zk_passkey_joint_staggered_rbr_sound p256LinkedCompressedSchedule p256LinkedCompressedSchedule_ok
     Sext hSext hSextPos valA sigA valB sigB valRem sigRem univMac hndMac hcardMac pack128 hpack
-    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
 
 open Classical in
@@ -857,9 +815,9 @@ theorem zk_passkey_joint_3752663_rbr_sound
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     (p256LinkedJointSchedule_3752663.varsA - p256LinkedJointSchedule_3752663.r0A.fold =
@@ -911,7 +869,7 @@ theorem zk_passkey_joint_3752663_rbr_sound
         (challengePairs Sext).length ≤ ⟨2, Sext.length, hSextPos⟩)) :=
   zk_passkey_joint_staggered_rbr_sound p256LinkedJointSchedule_3752663 p256LinkedJointSchedule_3752663_ok
     Sext hSext hSextPos valA sigA valB sigB valRem sigRem univMac hndMac hcardMac pack128 hpack
-    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
 
 open Classical in
@@ -936,9 +894,9 @@ theorem zk_passkey_ring71_tail_rbr_sound
     (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
     (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
-    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (wGlue : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
     (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
-      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+      BinaryHalfHolds sh st base mem resp k wGlue qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
     -- 1. Certified 400-bit Merkle WHIR Round-0 + Ring71 tail schedule (capacity, RBR ≤ 2^-264, QROM ≤ 2^-128)
@@ -977,7 +935,7 @@ theorem zk_passkey_ring71_tail_rbr_sound
         2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length)) :=
   ⟨whirR0Ring71TailCheck_sound p256LinkedRing71TailSchedule_ok,
    zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
-     st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+     st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue
      qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF⟩
 
 /-! ## 9. Axiom Verification Pins -/
