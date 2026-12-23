@@ -200,4 +200,87 @@ theorem chain_growth {delay : Nat} {w : Nat → Bool} {len : Nat → Nat} (d : D
       · rw [ite_eq_right fun x => iso x.2]
         exact Nat.le_trans (ih S (by omega) (by omega)) (d.keeps S)
 
+/-! ## Short range -/
+
+/-- The margin a short-range comparison needs, on the slots really won after the fork at `t₀`: producers off the rules
+win fewer slots up to `now` than honest producers win isolated slots the reader has already heard of. -/
+structure ShortRangeMargin (ps : List Producer) (total delay t₀ now : Nat) : Prop where
+  heard : t₀ + delay ≤ now
+  more : slotsIn (won ps total false) (t₀ + 1) (now + 1) <
+    slotsIn (isolated delay (won ps total true)) (t₀ + delay) (now - delay + 1)
+
+theorem ascending_length {t c : Nat} {bs : List Block} (h : Ascending t bs) (hc : ∀ b, b ∈ bs → b.slot ≤ c) :
+    bs.length = blocksIn (bs.map Block.slot) (t + 1) (c + 1) := by
+  have hp := (List.pairwise_cons.mp (ascending_pairwise h)).1
+  rw [blocksIn, ← List.length_map (f := Block.slot), eq_comm, List.countP_eq_length]
+  intro u hu
+  have h1 := hp u hu
+  obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hu
+  have h2 := hc b hb
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+
+/-- **Persistence.** The reader's chain and another one leave a common state `s`. The reader holds a chain at least as
+long as every honest one it has heard of; the other's blocks after `s` are in slots won by producers off the rules. With
+the margin, a short-range comparison keeps the reader's chain, and with it every block up to `s`. -/
+theorem short_range_persistence {p : Params} {mix : Dg → Dg → Dg} {ps : List Producer} {total delay now : Nat}
+    {len : Nat → Nat} {s : SamasikaSummary} {hs fs : List Block} {h₁ h₂ : Dg}
+    (d : Delivery delay (won ps total true) len) (base : s.chainLength ≤ len s.globalSlot)
+    (seen : len (now - delay) ≤ (replay p mix s hs).chainLength) (asc : Ascending s.globalSlot fs)
+    (slots : ∀ b, b ∈ fs → b.slot ≤ now ∧ won ps total false b.slot = true)
+    (margin : ShortRangeMargin ps total delay s.globalSlot now)
+    (short : shortRange p now ⟨replay p mix s fs, h₂⟩ ⟨replay p mix s hs, h₁⟩ = true) :
+    selectChain p now ⟨replay p mix s hs, h₁⟩ ⟨replay p mix s fs, h₂⟩ = ⟨replay p mix s hs, h₁⟩ := by
+  have grow := chain_growth d (t₀ := s.globalSlot) (T := now - delay) (by have := margin.heard; omega)
+  have fork : fs.length ≤ slotsIn (won ps total false) (s.globalSlot + 1) (now + 1) := by
+    rw [ascending_length asc fun b hb => (slots b hb).1]
+    refine blocksIn_le_slotsIn (List.pairwise_cons.mp (ascending_pairwise asc)).2 fun t ht _ _ => ?_
+    obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ht
+    exact (slots b hb).2
+  have more := margin.more
+  have longer : (replay p mix s fs).chainLength < (replay p mix s hs).chainLength := by
+    rw [replay_length p mix s fs]; omega
+  have := tieRank_of_longer (a := ⟨replay p mix s fs, h₂⟩) (b := ⟨replay p mix s hs, h₁⟩) longer
+  have no : ¬ betterChain p now ⟨replay p mix s fs, h₂⟩ ⟨replay p mix s hs, h₁⟩ = true := by
+    rw [better_short short]; omega
+  simp [selectChain, no]
+
+/-- Blocks of the state's own epoch leave its lock. -/
+theorem replay_same_epoch {p : Params} {mix : Dg → Dg → Dg} {bs : List Block} {s : SamasikaSummary}
+    (h : ∀ b, b ∈ bs → p.epochOf b.slot = s.epoch) :
+    (replay p mix s bs).epoch = s.epoch ∧ (replay p mix s bs).stakingLock = s.stakingLock := by
+  induction bs generalizing s with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons b bs ih =>
+    have e := h b (by simp)
+    have e1 : (step p mix s b).epoch = s.epoch := e
+    have := ih (s := step p mix s b) fun c hc => e1 ▸ h c (by simp [hc])
+    simpa [replay, step, stepDensity, e] using this
+
+/-- What a reader in the epoch after `s`'s finds as the anchor, whether the chain has reached that epoch or not. -/
+theorem anchor_after_cutoff {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary} {bs cs : List Block} {now : Nat}
+    (hbs : ∀ b, b ∈ bs → PastCutoff p s.epoch b) (hn : p.epochOf now ≠ s.epoch)
+    (hcs : ∀ b, b ∈ cs → p.epochOf b.slot = p.epochOf now) :
+    anchorAt p now (replay p mix s (bs ++ cs)) = s.nextLock := by
+  obtain ⟨e, _, _, l, _⟩ := replay_past_cutoff (mix := mix) hbs
+  rw [replay_append]
+  generalize replay p mix s bs = u at *
+  cases cs with
+  | nil => simp [replay, anchorAt, e, hn, l]
+  | cons c cs =>
+    have hc := hcs c (by simp)
+    have e1 : (step p mix u c).epoch = p.epochOf now := hc
+    obtain ⟨e2, l2⟩ := replay_same_epoch (p := p) (mix := mix) (bs := cs) (s := step p mix u c)
+      fun b hb => (hcs b (by simp [hb])).trans e1.symm
+    have l3 : (step p mix u c).stakingLock = u.nextLock := by simp [step, hc, e, hn]
+    change anchorAt p now (replay p mix (step p mix u c) cs) = _
+    rw [anchorAt, ite_eq_left (by rw [e2, e1]), l2, l3, l]
+
+/-- **A fork after the cutoff is short-range** for a reader in the next epoch. -/
+theorem fork_after_cutoff_is_short_range {p : Params} {mix : Dg → Dg → Dg} {s : SamasikaSummary}
+    {bs cs bs' cs' : List Block} {now : Nat} {h₁ h₂ : Dg} (hn : p.epochOf now ≠ s.epoch)
+    (hbs : ∀ b, b ∈ bs → PastCutoff p s.epoch b) (hcs : ∀ b, b ∈ cs → p.epochOf b.slot = p.epochOf now)
+    (hbs' : ∀ b, b ∈ bs' → PastCutoff p s.epoch b) (hcs' : ∀ b, b ∈ cs' → p.epochOf b.slot = p.epochOf now) :
+    shortRange p now ⟨replay p mix s (bs ++ cs), h₁⟩ ⟨replay p mix s (bs' ++ cs'), h₂⟩ = true :=
+  shortRange_iff.mpr ((anchor_after_cutoff hbs hn hcs).trans (anchor_after_cutoff hbs' hn hcs').symm)
+
 end PanZk.Zkvm.Samasika
