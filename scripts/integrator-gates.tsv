@@ -454,6 +454,6 @@ ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests	light	-	--
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	book::tests core::sequencer::tests wal::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed	light	-	--nocapture
-last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_table_that a_run_of_64 a_run_of_256 a_run_of_1024	light	-	--nocapture
+last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_table_that a_run_of_64 a_run_of_256 a_run_of_1024 rows_not_opened	light	-	--nocapture
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
