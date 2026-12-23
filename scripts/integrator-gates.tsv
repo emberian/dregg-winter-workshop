@@ -480,3 +480,15 @@ prover-ceiling	dsig-binfield	lib	-	vector_reductions keccak_batches made_by_part
 ssq-home	panzk-zkvm	test:solana_squared_home	-	a_wallet_lets	light	-	-
 ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-	-
 ssq-home	panzk-zkvm	lib	-	solana_squared::home::	light	-	-
+fast-gate	dsig-field	lib	-	par::	light	-	-
+fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
+fast-gate	dsig-slab	lib	-	binext_mul adjacent_link keccak_in_place hidden::	light	-	-
+fast-gate	dsig-slab	lib	-	word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks	light	-	-
+fast-gate	dsig-slab	test:slab	-	-	light	-	-
+fast-gate	dsig-compress	test:wrap	-	-	light	-	-
+fast-gate	dsig-sheetpan	lib	-	step_vk_build_and_genesis_witness_check keccak_gkr::tests all_compact_gadgets_match_ground_truth_verifiers measure_vm_demand	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_v2	-	-	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_fields	-	-	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_ports	-	-	light	-	-
+fast-gate	panzk-zkvm	lib	-	sem_vm:: perm_chain layerless_spine::tests bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent	light	-	-
+fast-gate	dsig-sidecar	test:lean_concrete_security	-	-	light	-	-

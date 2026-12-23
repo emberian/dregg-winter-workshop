@@ -71,6 +71,13 @@ SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/c
     ("VOICE_RS_SO", "dreggference/crates/voice-cell-rs", "voice_cell_rs.so", None, "--arch v3 -- --locked"),
 ]
 
+# Compile checks of feature sets no gate and no whole-workspace check turns on (scripts/fast_gate.sh).
+FEATURE_CHECKS = [
+    ("cargo:panzk-zkvm without features", "cargo check --locked -p panzk-zkvm --no-default-features"),
+    ("cargo:panzk-zkvm with cap-fold alone", "cargo check --locked -p panzk-zkvm --no-default-features --features cap-fold"),
+    ("cargo:dreggference-wire with its vector features", "cargo check --locked -p dreggference-wire --all-targets --features row-lab,evm-fixtures"),
+]
+
 # ---------------------------------------------------------------------------------------------
 # State: one JSON file, one lock
 # ---------------------------------------------------------------------------------------------
@@ -580,15 +587,31 @@ def lean_verdict(c):
         if st == "skipped":
             continue
         got[n] = {"status": st, "secs": int(s), "peak": int(pk), "log": str(d / lg), "commit": c}
+    if "cargo:workspace" in sel:
+        for n, cmd in FEATURE_CHECKS:
+            doing("lean", f"{n} at {c[:9]}")
+            got[n] = check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", "lean", {"CARGO_TARGET_DIR": str(ROOT / "target-head")})
+    note(got, c)
+    if "cargo:workspace" in sel:
+        with LOCK:
+            S["cargo_checked"] = {"commit": c, "at": time.time()}
+    log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
+    save()
+
+
+def check(name, cmd, c, src, lg, who, env):
+    """One command whose exit code is its verdict."""
+    rc, s, pk, oom = step(who, name, cmd, lg, "24G", 3600, src, env)
+    return {"status": "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green", "secs": s, "peak": pk, "log": str(lg), "commit": c}
+
+
+def note(got, c):
+    """Record check results by name, keeping since when each has not been green."""
     with LOCK:
         for n, g in got.items():
             old = S["lean"].get(n, {})
             g["since"] = old.get("since", c) if g["status"] != "green" and old.get("status", "green") != "green" else c
             S["lean"][n] = g
-        if "cargo:workspace" in sel:
-            S["cargo_checked"] = {"commit": c, "at": time.time()}
-    log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
-    save()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -929,6 +952,7 @@ def batch(c):
         BINS.release()
     # The light gates run from the target itself: nothing rebuilds it before this batch ends.
     left = [len(light)]
+    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {})}, c)
 
     def one(i_g):
         i, g = i_g
