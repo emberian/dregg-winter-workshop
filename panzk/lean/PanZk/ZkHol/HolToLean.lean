@@ -1183,14 +1183,6 @@ theorem deriv_to_lean_pure {hs : List Term} {c : Term} (d : Deriv [] hs c) {V : 
 
 end
 
-/-- A proof of `goal` from a hypothesis `x : P`, applied to a proof of `P`. -/
-theorem discharge {T : TCtx} {Γ : LCtx} {x : Nat} {P goal p q : Expr} (hf : Γ.fresh x = true)
-    (hP : HasType T Γ P propE) (hx : goal.hasFVarId x = false) (hc : goal.bvarRange = 0)
-    (hq : HasType T (.cdecl x P :: Γ) q goal) (hp : HasType T Γ p P) :
-    HasType T Γ (.app (.lam P (Expr.abstractAt x 0 q)) p) goal := by
-  have h := HasType.app (HasType.lam hf hP hq) hp
-  rwa [Expr.abstractAt_of_not_hasFVarId goal x 0 hx, Expr.inst1, Expr.instAt_of_range_le goal 0 p (by omega)] at h
-
 /-! ## Valuations from carriers
 
 HOL types are inhabited, so a valuation must give a value at every type. `Carriers` gives the type
@@ -1506,6 +1498,5 @@ end PanZk.ZkHol.HolToLean
   PanZk.ZkHol.HolToLean.trTm_hasType
   PanZk.ZkHol.HolToLean.deriv_to_lean
   PanZk.ZkHol.HolToLean.deriv_to_lean_seq
-  PanZk.ZkHol.HolToLean.discharge
   PanZk.ZkHol.HolToLean.Carriers.val_ok
   PanZk.ZkHol.HolToLean.pure_hol_in_lean
