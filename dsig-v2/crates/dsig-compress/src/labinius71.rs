@@ -6151,6 +6151,10 @@ impl SlabLaBinius71ZkProver {
         Ok(proof)
     }
 
+    /// Record claims that enter from outside, absorbing each point and value where they enter.
+    /// No [`BoundClaims`] is kept for the opening: its batch absorbs every claim's point and
+    /// value again before it draws the batching coefficient (`zk_bind_claims`), so it takes no
+    /// evidence that the points were bound earlier.
     pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
         let added: Vec<Claim> = claims.into_iter().collect();
         BoundClaims::empty().bind_external(&added, t);
@@ -6218,6 +6222,8 @@ impl SlabLaBinius71ZkVerifier {
         Ok(())
     }
 
+    /// The receiver's side of [`SlabLaBinius71ZkProver::push_claims`]: the same claims, absorbed
+    /// at the same place.
     pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
         let added: Vec<Claim> = claims.into_iter().collect();
         BoundClaims::empty().bind_external(&added, t);

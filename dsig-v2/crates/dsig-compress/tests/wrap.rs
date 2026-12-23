@@ -1090,3 +1090,80 @@ fn bare_claim_batch_and_tier0_bind_external_claim_points() {
     )
     .unwrap();
 }
+
+/// The `SLBZ` v2 drivers take claims from outside through
+/// `SlabLaBinius71ZkProver::push_claims` / `SlabLaBinius71ZkVerifier::push_claims`. Such a claim
+/// is part of the statement: the opening's batch absorbs each claim's point and value before it
+/// draws the batching coefficient, and `push_claims` absorbs them once more where they enter. A
+/// receiver therefore accepts only with the sender's points and values, and a claim the table
+/// does not satisfy has no accepted opening here.
+#[test]
+fn slbz_pushed_claims_are_part_of_the_statement() {
+    use dsig_binfield::GF2_64;
+    use dsig_compress::{
+        LaBinius71Error, SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
+        SlabLaBinius71ZkVerifier,
+    };
+    use dsig_slab::Layout;
+
+    type Claims = Vec<(Vec<BinExt>, BinExt)>;
+
+    let layout = Layout::new(&[("w", 12)]).unwrap();
+    let n = layout.bit_vars();
+    let params = SlabLaBinius71ZkParams::for_layout_with_tier(&layout, SecurityTier::Everyday80).unwrap();
+    let mut rng = XofRng::from_seed([0xB5; 32]);
+    let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+    let mut point = || -> Vec<BinExt> { (0..n).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect() };
+    let (z0, z1) = (point(), point());
+    let claims: Claims = vec![(z0.clone(), mle_eval_bits(&words, &z0)), (z1.clone(), mle_eval_bits(&words, &z1))];
+
+    // The sender. An opening may refuse its own mask (`ParityMaskRejected`), and the sender then
+    // commits again; `None` when eight commitments in a row end that way.
+    let prove = |pushed: &Claims, seed: u8| -> Option<Result<SlabLaBinius71ZkProof, LaBinius71Error>> {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        for _ in 0..8 {
+            let mut t = BinTranscript::new(b"slbz-pushed-claims");
+            let mut sp = match SlabLaBinius71ZkProver::commit(params.clone(), layout.clone(), words.clone(), b"stmt", &mut rng, &mut t) {
+                Ok(sp) => sp,
+                Err(e) => return Some(Err(e)),
+            };
+            sp.push_claims(pushed.clone(), &mut t);
+            match sp.open(&mut rng, &mut t) {
+                Err(LaBinius71Error::ParityMaskRejected | LaBinius71Error::RowFoldRejected) => continue,
+                other => return Some(other),
+            }
+        }
+        None
+    };
+    let verify = |pushed: &Claims, proof: &SlabLaBinius71ZkProof| -> Result<(), LaBinius71Error> {
+        let mut t = BinTranscript::new(b"slbz-pushed-claims");
+        let mut sv = SlabLaBinius71ZkVerifier::new(params.clone(), layout.clone(), &proof.root, b"stmt", &mut t)?;
+        sv.push_claims(pushed.clone(), &mut t);
+        sv.finish(proof, &mut t)
+    };
+
+    let proof = prove(&claims, 0x51).expect("an opening within eight commitments").unwrap();
+    verify(&claims, &proof).unwrap();
+
+    // Another value.
+    let mut other_value = claims.clone();
+    other_value[1].1 ^= BinExt::ONE;
+    assert!(verify(&other_value, &proof).is_err(), "a pushed claim's value is part of the statement");
+
+    // Another point, with the value the table has there: a true claim, and not the one proved.
+    let mut other_point = claims.clone();
+    other_point[0].0[3] ^= BinExt::ONE;
+    other_point[0].1 = mle_eval_bits(&words, &other_point[0].0);
+    assert!(verify(&other_point, &proof).is_err(), "a pushed claim's point is part of the statement");
+
+    // One claim fewer, and the same claims in the other order.
+    assert!(verify(&claims[..1].to_vec(), &proof).is_err(), "the number of pushed claims is part of the statement");
+    let swapped: Claims = vec![claims[1].clone(), claims[0].clone()];
+    assert!(verify(&swapped, &proof).is_err(), "the order of pushed claims is part of the statement");
+
+    // A claim the table does not satisfy, pushed by both sides: whatever the sender's opening
+    // returns, the receiver does not accept it.
+    if let Some(Ok(opened)) = prove(&other_value, 0x52) {
+        assert!(verify(&other_value, &opened).is_err(), "a false pushed claim has no accepted opening");
+    }
+}
