@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Tactics
+import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -26,9 +27,9 @@ what their verdicts mean.
 6. **Rank.** Projected Kronecker blocks, also with up to 21 edited columns, have rank below 12 in one
    half (`kron_projection_rejects_rank1_plus_sparse_edits`).
 
-`honest_miner_never_slashed` and `leaf_step_exonerates_or_collision` have an alternative that only
-says some collision exists, which is true of every function from pairs of digests to digests. The
-bisection court's theorem instead computes the colliding pair from the transcript.
+`honest_miner_never_slashed` and `leaf_step_exonerates_or_collision` locate any hash collision
+among the finite inputs hashed by the two compared openings (`Dsig.CollisionIn`). The bisection
+court's theorem likewise computes the colliding pair from the transcript.
 
 The bond's lock and withdrawal rules are in `VaultInvariants`.
 -/
@@ -408,35 +409,49 @@ structure TileTreeHasher where
   leafHash : Nat → Nat → List UInt8 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
 
-/-- Two different pairs of digests with the same node hash exist. -/
-def HasNodeCollision (nodeHash : Digest32 → Digest32 → Digest32) : Prop :=
-  ∃ l₁ r₁ l₂ r₂ : Digest32, (l₁ ≠ l₂ ∨ r₁ ≠ r₂) ∧ nodeHash l₁ r₁ = nodeHash l₂ r₂
+/-- The `(left, right)` digest pairs `merkleFold nodeHash leaf idx path` passes to `nodeHash`. -/
+def merkleFoldNodeInputs (nodeHash : Digest32 → Digest32 → Digest32) :
+    Digest32 → Nat → List Digest32 → List (Digest32 × Digest32)
+  | _, _, [] => []
+  | leaf, idx, s :: r =>
+    let pair := if idx % 2 = 0 then (leaf, s) else (s, leaf)
+    pair :: merkleFoldNodeInputs nodeHash (nodeHash pair.1 pair.2) (idx / 2) r
 
-/-- Two different leaves or node pairs with the same hash exist. -/
-def HasTileTreeCollision (H : TileTreeHasher) : Prop :=
-  (∃ bl₁ bj₁ t₁ bl₂ bj₂ t₂,
-      (bl₁ ≠ bl₂ ∨ bj₁ ≠ bj₂ ∨ t₁ ≠ t₂) ∧ H.leafHash bl₁ bj₁ t₁ = H.leafHash bl₂ bj₂ t₂) ∨
-  HasNodeCollision H.nodeHash
+/-- The tile leaf preimages hashed by `importGroupSeq` starting at stored length `k`. -/
+def importGroupSeqLeafInputs (j : Nat) :
+    Nat → List (List UInt8 × List Digest32) → List (Nat × Nat × List UInt8)
+  | _, [] => []
+  | k, (tile, _) :: rest => (k, j / 128, tile) :: importGroupSeqLeafInputs j (k + 1) rest
+
+/-- The tile-tree node pairs hashed by `importGroupSeq` starting at stored length `k`. -/
+def importGroupSeqNodeInputs (H : TileTreeHasher) (n j : Nat) :
+    Nat → List (List UInt8 × List Digest32) → List (Digest32 × Digest32)
+  | _, [] => []
+  | k, (tile, path) :: rest =>
+    merkleFoldNodeInputs H.nodeHash (H.leafHash k (j / 128) tile) (k * (n / 128) + j / 128) path ++
+      importGroupSeqNodeInputs H n j (k + 1) rest
+
+/-- Located tile-tree collision among named leaf inputs `lqs` and node inputs `nqs`. -/
+def TileTreeCollisionIn (H : TileTreeHasher)
+    (lqs : List (Nat × Nat × List UInt8)) (nqs : List (Digest32 × Digest32)) : Prop :=
+  Dsig.CollisionIn (fun p => H.leafHash p.1 p.2.1 p.2.2) lqs ∨
+    Dsig.CollisionIn (fun p => H.nodeHash p.1 p.2) nqs
 
 structure ShaMatrixHasher where
   rowLeaf : Nat → Vector (Vector (Vector UInt8 5) 128) 40 → Digest32
   outputLeaf : Nat → Nat → UInt64 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
 
-/-- One of the court's hashes has two different inputs with the same output. -/
-def ExplicitHashCollisionExtracted (H : TileTreeHasher) (S : ShaMatrixHasher) : Prop :=
-  HasTileTreeCollision H ∨
-  (∃ t₁ r₁ t₂ r₂, (t₁ ≠ t₂ ∨ r₁ ≠ r₂) ∧ S.rowLeaf t₁ r₁ = S.rowLeaf t₂ r₂) ∨
-  (∃ t₁ j₁ y₁ t₂ j₂ y₂, (t₁ ≠ t₂ ∨ j₁ ≠ j₂ ∨ y₁ ≠ y₂) ∧ S.outputLeaf t₁ j₁ y₁ = S.outputLeaf t₂ j₂ y₂) ∨
-  HasNodeCollision S.nodeHash
-
 /-- Two paths of equal length at one index with the same root start from the same leaf digest, or
-`nodeHash` has a collision. -/
+two of the digest pairs hashed along those paths collide under `nodeHash`. -/
 theorem merkleFold_same_index_eq_or_collision (nodeHash : Digest32 → Digest32 → Digest32) :
     ∀ (p₁ p₂ : List Digest32) (leaf₁ leaf₂ : Digest32) (idx : Nat),
       p₁.length = p₂.length →
       merkleFold nodeHash leaf₁ idx p₁ = merkleFold nodeHash leaf₂ idx p₂ →
-      leaf₁ = leaf₂ ∨ HasNodeCollision nodeHash
+      leaf₁ = leaf₂ ∨
+        Dsig.CollisionIn (fun p => nodeHash p.1 p.2)
+          (merkleFoldNodeInputs nodeHash leaf₁ idx p₁ ++
+            merkleFoldNodeInputs nodeHash leaf₂ idx p₂)
   | [], [], leaf₁, leaf₂, _, _, hEq => Or.inl hEq
   | _ :: _, [], _, _, _, hLen, _ => absurd hLen (by simp)
   | [], _ :: _, _, _, _, hLen, _ => absurd hLen (by simp)
@@ -448,12 +463,31 @@ theorem merkleFold_same_index_eq_or_collision (nodeHash : Digest32 → Digest32 
       · rw [ite_eq_left hEven, ite_eq_left hEven] at hPar
         by_cases hl : leaf₁ = leaf₂
         · exact Or.inl hl
-        · exact Or.inr ⟨leaf₁, s₁, leaf₂, s₂, Or.inl hl, hPar⟩
+        · exact Or.inr ⟨(leaf₁, s₁),
+            List.mem_append_left _ (by simp [merkleFoldNodeInputs, hEven]),
+            (leaf₂, s₂),
+            List.mem_append_right _ (by simp [merkleFoldNodeInputs, hEven]),
+            fun e => hl (Prod.mk.inj e).1, hPar⟩
       · rw [ite_eq_right hEven, ite_eq_right hEven] at hPar
         by_cases hl : leaf₁ = leaf₂
         · exact Or.inl hl
-        · exact Or.inr ⟨s₁, leaf₁, s₂, leaf₂, Or.inr hl, hPar⟩
-    · exact Or.inr hColl
+        · exact Or.inr ⟨(s₁, leaf₁),
+            List.mem_append_left _ (by simp [merkleFoldNodeInputs, hEven]),
+            (s₂, leaf₂),
+            List.mem_append_right _ (by simp [merkleFoldNodeInputs, hEven]),
+            fun e => hl (Prod.mk.inj e).2, hPar⟩
+    · refine Or.inr (hColl.mono fun p hp => ?_)
+      by_cases hEven : idx % 2 = 0
+      · rw [ite_eq_left hEven, ite_eq_left hEven] at hp
+        simp only [merkleFoldNodeInputs, hEven, ↓reduceIte, List.mem_append, List.mem_cons] at hp ⊢
+        rcases hp with hp | hp
+        · exact .inl (.inr hp)
+        · exact .inr (.inr hp)
+      · rw [ite_eq_right hEven, ite_eq_right hEven] at hp
+        simp only [merkleFoldNodeInputs, hEven, ↓reduceIte, List.mem_append, List.mem_cons] at hp ⊢
+        rcases hp with hp | hp
+        · exact .inl (.inr hp)
+        · exact .inr (.inr hp)
 
 def extractColumnGroup (tile : List UInt8) (hSize : tile.length = tileBytes)
     (col : Fin 128) : Vector UInt8 29 :=
@@ -486,7 +520,12 @@ theorem importGroupSeq_unique_slices (H : TileTreeHasher)
       steps₁.length = steps₂.length →
       importGroupSeq H modelRoot n j tileDepth acc steps₁ = some res₁ →
       importGroupSeq H modelRoot n j tileDepth acc steps₂ = some res₂ →
-      res₁ = res₂ ∨ HasTileTreeCollision H
+      res₁ = res₂ ∨
+        TileTreeCollisionIn H
+          (importGroupSeqLeafInputs j acc.length steps₁ ++
+            importGroupSeqLeafInputs j acc.length steps₂)
+          (importGroupSeqNodeInputs H n j acc.length steps₁ ++
+            importGroupSeqNodeInputs H n j acc.length steps₂)
   | [], [], acc, res₁, res₂, _, h₁, h₂ => by
     simp only [importGroupSeq, Option.some.injEq] at h₁ h₂
     exact Or.inl (h₁.symm.trans h₂)
@@ -519,10 +558,29 @@ theorem importGroupSeq_unique_slices (H : TileTreeHasher)
               (hG₁.2.2.2.2.1.trans hG₂.2.2.2.2.1.symm) hRootEq with hLeafEq | hNodeColl
             · by_cases hTileEq : t₁ = t₂
               · subst hTileEq
-                exact importGroupSeq_unique_slices H modelRoot n j tileDepth r₁ r₂ _ res₁ res₂ hL h₁ h₂
-              · exact Or.inr (Or.inl ⟨acc.length, j / 128, t₁, acc.length, j / 128, t₂,
-                  Or.inr (Or.inr hTileEq), hLeafEq⟩)
-            · exact Or.inr (Or.inr hNodeColl)
+                rcases importGroupSeq_unique_slices H modelRoot n j tileDepth r₁ r₂ _ res₁ res₂ hL h₁ h₂ with
+                  hEq | hColl
+                · exact Or.inl hEq
+                · simp only [List.length_append, List.length_singleton] at hColl
+                  refine Or.inr (hColl.imp (fun c => c.mono fun p hp => ?_) (fun c => c.mono fun p hp => ?_))
+                  · simp only [importGroupSeqLeafInputs, List.mem_append, List.mem_cons] at hp ⊢
+                    rcases hp with hp | hp
+                    · exact .inl (.inr hp)
+                    · exact .inr (.inr hp)
+                  · simp only [importGroupSeqNodeInputs, List.mem_append] at hp ⊢
+                    rcases hp with hp | hp
+                    · exact .inl (.inr hp)
+                    · exact .inr (.inr hp)
+              · exact Or.inr (Or.inl ⟨(acc.length, j / 128, t₁),
+                  List.mem_append_left _ List.mem_cons_self,
+                  (acc.length, j / 128, t₂),
+                  List.mem_append_right _ List.mem_cons_self,
+                  fun e => hTileEq (Prod.mk.inj (Prod.mk.inj e).2).2, hLeafEq⟩)
+            · refine Or.inr (Or.inr (hNodeColl.mono fun p hp => ?_))
+              simp only [importGroupSeqNodeInputs, List.mem_append] at hp ⊢
+              rcases hp with hp | hp
+              · exact .inl (.inl hp)
+              · exact .inr (.inl hp)
           · cases hg₂
         · cases hg₁
 
@@ -532,6 +590,24 @@ structure FullDisputeWitness where
   rowPath : List Digest32
   claimed : UInt64
   outputPath : List Digest32
+
+/-- Located hash collision among the finite inputs hashed by `w` and the honest miner's openings
+in `resolveFullDispute`. -/
+def FullDisputeCollision (H : TileTreeHasher) (S : ShaMatrixHasher)
+    (n t j : Nat) (w : FullDisputeWitness)
+    (honestTileSteps : List (List UInt8 × List Digest32))
+    (honestRow : Vector (Vector (Vector UInt8 5) 128) 40) (honestRowPath : List Digest32)
+    (honestClaim : UInt64) (honestOutPath : List Digest32) : Prop :=
+  TileTreeCollisionIn H
+    (importGroupSeqLeafInputs j 0 w.tileOpenings ++ importGroupSeqLeafInputs j 0 honestTileSteps)
+    (importGroupSeqNodeInputs H n j 0 w.tileOpenings ++ importGroupSeqNodeInputs H n j 0 honestTileSteps) ∨
+  Dsig.CollisionIn (fun p => S.rowLeaf p.1 p.2) [(t, w.row), (t, honestRow)] ∨
+  Dsig.CollisionIn (fun p => S.outputLeaf p.1 p.2.1 p.2.2) [(t, j, w.claimed), (t, j, honestClaim)] ∨
+  Dsig.CollisionIn (fun p => S.nodeHash p.1 p.2)
+    (merkleFoldNodeInputs S.nodeHash (S.rowLeaf t w.row) t w.rowPath ++
+     merkleFoldNodeInputs S.nodeHash (S.rowLeaf t honestRow) t honestRowPath ++
+     merkleFoldNodeInputs S.nodeHash (S.outputLeaf t j w.claimed) (t * n + j) w.outputPath ++
+     merkleFoldNodeInputs S.nodeHash (S.outputLeaf t j honestClaim) (t * n + j) honestOutPath)
 
 def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
@@ -552,7 +628,8 @@ def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
       else none
   else none
 
-/-- An honest miner is not slashed, or `ExplicitHashCollisionExtracted H S` holds. -/
+/-- An honest miner is not slashed, or two of the inputs hashed for the dispute witness and the
+honest openings collide (`FullDisputeCollision`). -/
 theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
     (n m t j tileDepth rowDepth outputDepth : Nat)
@@ -573,7 +650,7 @@ theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
     (w : FullDisputeWitness) :
     resolveFullDispute H S modelRoot inputRoot outputRoot n m t j tileDepth rowDepth outputDepth w ≠
       some (2, 3) ∨
-    ExplicitHashCollisionExtracted H S := by
+    FullDisputeCollision H S n t j w honestTileSteps honestRow honestRowPath honestClaim honestOutPath := by
   by_cases hSlash :
       resolveFullDispute H S modelRoot inputRoot outputRoot n m t j tileDepth rowDepth outputDepth w =
         some (2, 3)
@@ -607,11 +684,22 @@ theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
                         subst hSlicesEq; rfl
                       rw [hRowEq, hClaimEq, hVecEq, ← hHonestEq] at hSlash
                       simp at hSlash
-                    · exact Or.inr (Or.inr (Or.inl ⟨t, j, w.claimed, t, j, honestClaim,
-                        Or.inr (Or.inr hClaimEq), hOutLeafEq⟩))
-                  · exact Or.inr (Or.inr (Or.inr hOutNodeColl))
-                · exact Or.inr (Or.inl ⟨t, w.row, t, honestRow, Or.inr hRowEq, hRowLeafEq⟩)
-              · exact Or.inr (Or.inr (Or.inr hRowNodeColl))
+                    · exact Or.inr (Or.inr (Or.inl ⟨(t, j, w.claimed), List.mem_cons_self,
+                        (t, j, honestClaim), List.mem_cons_of_mem _ List.mem_cons_self,
+                        fun e => hClaimEq (Prod.mk.inj (Prod.mk.inj e).2).2, hOutLeafEq⟩))
+                  · exact Or.inr (Or.inr (Or.inr (hOutNodeColl.mono fun p hp => by
+                      simp only [List.mem_append] at hp ⊢
+                      rcases hp with hp | hp
+                      · exact .inl (.inr hp)
+                      · exact .inr hp)))
+                · exact Or.inr (Or.inl ⟨(t, w.row), List.mem_cons_self,
+                    (t, honestRow), List.mem_cons_of_mem _ List.mem_cons_self,
+                    fun e => hRowEq (Prod.mk.inj e).2, hRowLeafEq⟩)
+              · exact Or.inr (Or.inr (Or.inr (hRowNodeColl.mono fun p hp => by
+                  simp only [List.mem_append] at hp ⊢
+                  rcases hp with hp | hp
+                  · exact .inl (.inl (.inl hp))
+                  · exact .inl (.inl (.inr hp)))))
             · exact Or.inl hTileColl
           · cases hSlash
         · cases hSlash
@@ -2315,8 +2403,9 @@ def adjudicateDispute58LeafStep {Leaf : Type}
   else
     .exonerateWorker
 
-/-- An honest leaf's address: any opening there exonerates the worker, or opens a different leaf with
-the same digest, or gives a node collision. -/
+/-- An honest leaf's address: any opening there exonerates the worker, or `leafHash` collides on
+`[openedLeaf, honestLeaf]`, or `nodeHash` collides among the digest pairs folded along the two
+paths. -/
 theorem leaf_step_exonerates_or_collision {Leaf : Type} [DecidableEq Leaf]
     (leafHash : Leaf → Digest32) (nodeHash : Digest32 → Digest32 → Digest32)
     (stepVal : Leaf → Fin Q_STREAM)
@@ -2327,8 +2416,10 @@ theorem leaf_step_exonerates_or_collision {Leaf : Type} [DecidableEq Leaf]
     let root := merkleFold nodeHash (leafHash honestLeaf) idx honestPath
     adjudicateDispute58LeafStep leafHash nodeHash stepVal root idx depth expectedH openedLeaf path =
       .exonerateWorker ∨
-    (openedLeaf ≠ honestLeaf ∧ leafHash openedLeaf = leafHash honestLeaf) ∨
-    HasNodeCollision nodeHash := by
+    Dsig.CollisionIn leafHash [openedLeaf, honestLeaf] ∨
+    Dsig.CollisionIn (fun p => nodeHash p.1 p.2)
+      (merkleFoldNodeInputs nodeHash (leafHash openedLeaf) idx path ++
+        merkleFoldNodeInputs nodeHash (leafHash honestLeaf) idx honestPath) := by
   intro root
   unfold adjudicateDispute58LeafStep
   by_cases hOpen : path.length = depth ∧ merkleFold nodeHash (leafHash openedLeaf) idx path = root
@@ -2339,7 +2430,8 @@ theorem leaf_step_exonerates_or_collision {Leaf : Type} [DecidableEq Leaf]
     · by_cases hLeafEq : openedLeaf = honestLeaf
       · subst hLeafEq
         rw [ite_eq_left hHonVal]; exact Or.inl rfl
-      · exact Or.inr (Or.inl ⟨hLeafEq, hLeafDigestEq⟩)
+      · exact Or.inr (Or.inl ⟨openedLeaf, List.mem_cons_self,
+          honestLeaf, List.mem_cons_of_mem _ List.mem_cons_self, hLeafEq, hLeafDigestEq⟩)
     · exact Or.inr (Or.inr hNodeColl)
   · rw [ite_eq_right hOpen]; exact Or.inl rfl
 

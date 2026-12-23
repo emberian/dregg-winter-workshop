@@ -2,7 +2,7 @@
   "spec_locks": {
     "dragons-breath/lean/DragonsBreath/CauchyRampAndFloors.lean": "f9663b5fa7022907a42ec31b1b6ed4513dea426fb5c7ad06a972207cf8d03d15",
     "dragons-breath/lean/DragonsBreath/OnionHybridKemGame.lean": "80b17a5e2107e881e5c7fab85bae933f8a9f524d6fca0048dca5f3d416fef0e6",
-    "dreggference/lean/Dreggference/ColDispute.lean": "b81e77967ddabc8a7bbb88ea9152d2dfb167e156cba0c831d54c849c72d8c893",
+    "dreggference/lean/Dreggference/ColDispute.lean": "44495e780848c1fa04ecffe372d217a99301c6e9d93c72b9db641a4c4964bfaf",
     "dreggference/lean/Dreggference/CourtNoFramingReduction.lean": "c11653e9bae9bf0a348f830c4f988a0667423a2948f0d0ef0b8a5cc61d717cd5",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "19e6c7fcf51db30a7f8b47515d5639eff3d6f840bdc7be4601dc319776c50222",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "930cd92d4059aa095a5a0bd80ecabf14690a5cdbd5f75f903b8ddb4f858c9ffa",
