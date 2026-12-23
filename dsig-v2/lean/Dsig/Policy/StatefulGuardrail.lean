@@ -689,15 +689,27 @@ theorem slashTag_zero_point (b k : Fp61) : slashTag b k zero = b := by
 
 /-! ## 5. Envelope: commitment, nullifier, call point and public view
 
-The hash is a parameter; its only property used is the absence of a collision, stated as the
-alternative `Collision H` in each conclusion. The proof system is not modelled: `Opens` is the
+The hash is a parameter; its only property used is the absence of a collision among the inputs a
+statement names, the alternative `CollisionIn H qs` in each conclusion. The proof system is not modelled: `Opens` is the
 statement a verified turn proof establishes. Accumulator membership is the predicate `issued`. -/
 
 /-- Twelve rate inputs to four limbs. -/
 abbrev Hash := List Fp61 → Limbs4
 
-/-- Two distinct inputs with one digest. -/
-def Collision (H : Hash) : Prop := ∃ a b : List Fp61, a ≠ b ∧ H a = H b
+/-- Two distinct inputs among `qs` with one digest. That some two inputs collide is true of every
+hash by counting; `qs` are the inputs the statement at hand hashed, so a collision here is one its
+prover found. -/
+def CollisionIn (H : Hash) (qs : List (List Fp61)) : Prop :=
+  ∃ a ∈ qs, ∃ b ∈ qs, a ≠ b ∧ H a = H b
+
+theorem CollisionIn.mono {H : Hash} {qs qs' : List (List Fp61)} (h : CollisionIn H qs)
+    (hs : ∀ q ∈ qs, q ∈ qs') : CollisionIn H qs' := by
+  obtain ⟨a, ha, b, hb, hab⟩ := h
+  exact ⟨a, hs a ha, b, hs b hb, hab⟩
+
+theorem CollisionIn.pair {H : Hash} {a b : List Fp61} (hne : a ≠ b) (h : H a = H b) :
+    CollisionIn H [a, b] :=
+  ⟨a, List.mem_cons_self, b, List.mem_cons_of_mem _ List.mem_cons_self, hne, h⟩
 
 abbrev Salt := Fp61 × Fp61
 
@@ -777,21 +789,21 @@ theorem keyedInput_dom_ne {d d' : Nat} (hd : Fp61.ofNat d ≠ Fp61.ofNat d') (b 
   fun h => hd (List.head_eq_of_cons_eq h)
 
 /-- **The commitment binds the whole state.** Two openings of one commitment are the same state
-    and salt, or exhibit a collision. -/
+    and salt, or their two inputs collide. -/
 theorem commitment_binding (H : Hash) {S S' : State} {salt salt' : Salt} (hS : S.Inv)
     (hS' : S'.Inv) (h : commitment H S salt = commitment H S' salt') :
-    Collision H ∨ (S = S' ∧ salt = salt') := by
+    CollisionIn H [commitInput S salt, commitInput S' salt'] ∨ (S = S' ∧ salt = salt') := by
   by_cases hq : commitInput S salt = commitInput S' salt'
   · exact .inr (commitInput_inj hS hS' hq)
-  · exact .inl ⟨_, _, hq, h⟩
+  · exact .inl (.pair hq h)
 
 /-- **The nullifier binds the secret and the epoch.** -/
 theorem nullifier_binding (H : Hash) {b b' : Limbs4} {e e' : Nat} (he : e < 2 ^ 40)
     (he' : e' < 2 ^ 40) (h : nullifier H b e = nullifier H b' e') :
-    Collision H ∨ (b = b' ∧ e = e') := by
+    CollisionIn H [keyedInput 2 b e, keyedInput 2 b' e'] ∨ (b = b' ∧ e = e') := by
   by_cases hq : keyedInput 2 b e = keyedInput 2 b' e'
   · exact .inr (keyedInput_inj he he' hq)
-  · exact .inl ⟨_, _, hq, h⟩
+  · exact .inl (.pair hq h)
 
 /-- The call point of a challenge: the challenge itself, with zero replaced by one. -/
 def callPoint (c : Fp61) : Fp61 := if c = zero then one else c
@@ -861,14 +873,15 @@ structure Opens (H : Hash) (P : Policy) (issued : Limbs4 → Prop) (score cost t
 
 /-- **Two uses of one state reveal the committed slashing secret.** Two opened views with the
     same nullifier at distinct call points come from states with the same secret and epoch, and
-    the two tags give that secret; otherwise the hash has a collision. -/
+    the two tags give that secret; otherwise their two nullifier inputs collide. -/
 theorem rollback_reveals_committed_secret (H : Hash) (P : Policy) (issued : Limbs4 → Prop)
     {sc₁ co₁ tl₁ sc₂ co₂ tl₂ : Nat} {c₁ c₂ : Fp61} {v₁ v₂ : TurnView}
     {S₁ S₁' S₂ S₂' : State} {s₁ s₁' s₂ s₂' : Salt}
     (h₁ : Opens H P issued sc₁ co₁ tl₁ c₁ v₁ S₁ s₁ S₁' s₁')
     (h₂ : Opens H P issued sc₂ co₂ tl₂ c₂ v₂ S₂ s₂ S₂' s₂')
     (hnul : v₁.nul = v₂.nul) (hpt : v₁.point ≠ v₂.point) :
-    Collision H ∨ (S₁.slashBase = S₂.slashBase ∧ S₁.epoch = S₂.epoch ∧
+    CollisionIn H [keyedInput 2 S₁.slashBase S₁.epoch, keyedInput 2 S₂.slashBase S₂.epoch] ∨
+     (S₁.slashBase = S₂.slashBase ∧ S₁.epoch = S₂.epoch ∧
       extractSlashSecret4 v₁.point v₁.tag v₂.point v₂.tag = S₂.slashBase) := by
   rw [h₁.view, h₂.view] at hnul hpt ⊢
   simp only [turnView] at hnul hpt ⊢
@@ -907,16 +920,19 @@ theorem judge_refuses_reuse {spent : List TurnView} {v f : TurnView} (hf : f ∈
     split <;> exact fun h => Verdict.noConfusion h
 
 /-- **A slash takes the secret committed in the state.** If every accepted view and the new view
-    are opened, the secret in a `slash` verdict is the slashing secret of the state behind the new
-    view, or the hash has a collision. -/
+    are opened (`opened f` is the state behind the accepted view `f`), the secret in a `slash`
+    verdict is the slashing secret of the state behind the new view, or two of those states'
+    nullifier inputs collide. -/
 theorem judge_slash_is_committed_secret (H : Hash) (P : Policy) (issued : Limbs4 → Prop)
-    {spent : List TurnView} {v : TurnView}
-    (hspent : ∀ f ∈ spent, ∃ (sc co tl : Nat) (c : Fp61) (S : State) (s : Salt) (S' : State)
-      (s' : Salt), Opens H P issued sc co tl c f S s S' s')
+    {spent : List TurnView} {v : TurnView} (opened : TurnView → State)
+    (hspent : ∀ f ∈ spent, ∃ (sc co tl : Nat) (c : Fp61) (s : Salt) (S' : State)
+      (s' : Salt), Opens H P issued sc co tl c f (opened f) s S' s')
     {sc co tl : Nat} {c : Fp61} {S S' : State} {s s' : Salt}
     (hv : Opens H P issued sc co tl c v S s S' s')
     {secret : Limbs4} (hj : judge spent v = .slash secret) :
-    Collision H ∨ secret = S.slashBase := by
+    CollisionIn H (keyedInput 2 S.slashBase S.epoch ::
+        spent.map fun f => keyedInput 2 (opened f).slashBase (opened f).epoch) ∨
+      secret = S.slashBase := by
   unfold judge at hj
   cases hfind : spent.find? (fun f => decide (f.nul = v.nul)) with
   | none => rw [hfind] at hj; exact Verdict.noConfusion hj
@@ -925,13 +941,16 @@ theorem judge_slash_is_committed_secret (H : Hash) (P : Policy) (issued : Limbs4
     dsimp only at hj
     have hg : g ∈ spent := List.mem_of_find?_eq_some hfind
     have hn : g.nul = v.nul := by simpa using List.find?_some hfind
-    obtain ⟨sc', co', tl', c', T, t, T', t', hgo⟩ := hspent g hg
+    obtain ⟨sc', co', tl', c', t, T', t', hgo⟩ := hspent g hg
     by_cases hpt : g.point = v.point
     · simp only [hpt, ↓reduceIte] at hj
       exact Verdict.noConfusion hj
     · simp only [hpt, ↓reduceIte] at hj
       rcases rollback_reveals_committed_secret H P issued hgo hv hn hpt with hc | ⟨_, _, hx⟩
-      · exact .inl hc
+      · refine .inl (hc.mono fun q hq => ?_)
+        rcases List.mem_cons.mp hq with rfl | hq
+        · exact List.mem_cons_of_mem _ (List.mem_map.mpr ⟨g, hg, rfl⟩)
+        · rw [List.mem_singleton.mp hq]; exact List.mem_cons_self
       · exact .inr ((Verdict.slash.inj hj).symm.trans hx)
 
 /-! ### What the view exposes -/
@@ -1036,12 +1055,13 @@ theorem token_binds_commitment_and_epoch {Sig : Type} (T : TokenScheme Sig)
 
 /-- **A token authenticates one state.** A verified token on a commitment was issued for it, and
     every opening of that commitment under the invariant is the same state, epoch and secret
-    included, with the same salt; otherwise the hash has a collision. -/
+    included, with the same salt; otherwise the two openings' inputs collide. -/
 theorem token_authenticates_one_state {Sig : Type} (T : TokenScheme Sig) (hT : T.Unforgeable)
     (H : Hash) {S S' : State} {salt salt' : Salt} {e : Nat} {σ : Sig} (he : e < 2 ^ 40)
     (hS : S.Inv) (hS' : S'.Inv) (hv : T.verify (tokenMessage (commitment H S salt) e) σ)
     (hopen : commitment H S' salt' = commitment H S salt) :
-    T.admitted (commitment H S salt) e ∧ (Collision H ∨ (S' = S ∧ salt' = salt)) :=
+    T.admitted (commitment H S salt) e ∧
+      (CollisionIn H [commitInput S' salt', commitInput S salt] ∨ (S' = S ∧ salt' = salt)) :=
   ⟨token_binds_commitment_and_epoch T hT he hv, commitment_binding H hS' hS hopen⟩
 
 /-- The source state of an opened view was admitted by the issuer, when membership is carried by

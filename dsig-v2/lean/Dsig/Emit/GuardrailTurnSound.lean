@@ -23,7 +23,7 @@ import Dsig.Tactics
   `poseidonHash` commitments, nullifier, slope, and limbwise `slashTag4` of the turn.
 * `guardrailTurn_merkle` and `guardrailTurn_merkle_extract`: proves from the `merkle_chain`
   `LinMem` bus and `merkleGates` that rows `4 .. 23` of `"perm"` form a valid depth-20 Merkle path
-  from `decodeCold w` to `pub.root`, extracting leaf membership up to a `poseidonHash` collision.
+  from `decodeCold w` to `pub.root`, extracting leaf membership up to a collision among the inputs it names.
 * `genesisDescriptor_sound`, `commitInput_inj_of_lt_p61`, `guardrailTurn_inductive_step`,
   `guardrailTurn_merkle_inductive_step`, and `guardrailChain_sound`: proves `genesisDescriptor`
   establishes `State.Inv` at epoch `0`, breaks commitment-binding circularity via canonical `< p61`
@@ -2176,11 +2176,40 @@ theorem list_snoc_of_succ {α : Type} : ∀ {xs : List α} {n : Nat},
       obtain ⟨init, last, heq, hlen⟩ := list_snoc_of_succ (xs := y :: ys) (n := m) (by simpa using h)
       exact ⟨x :: init, last, by rw [heq]; rfl, by simp [hlen]⟩
 
+/-- The node inputs an opening path hashes, from the leaf up. -/
+def merkleFoldInputs (H : Hash) : Limbs4 → List (Bool × Limbs4) → List (List Fp61)
+  | _, [] => []
+  | cur, (dir, sib) :: rest =>
+    let q := if dir then merkleNodeInput sib cur else merkleNodeInput cur sib
+    q :: merkleFoldInputs H (H q) rest
+
+theorem merkleFoldInputs_append (H : Hash) :
+    ∀ (s₁ s₂ : List (Bool × Limbs4)) (cur : Limbs4),
+      merkleFoldInputs H cur (s₁ ++ s₂) =
+        merkleFoldInputs H cur s₁ ++ merkleFoldInputs H (merkleFold H cur s₁) s₂
+  | [], _, _ => rfl
+  | (dir, sib) :: s₁, s₂, cur => by
+    simp only [List.cons_append, merkleFoldInputs, merkleFold, merkleFoldInputs_append H s₁ s₂]
+    cases dir <;> rfl
+
+/-- The node inputs of the tree over `leaves` below node `idx` of height `d`. -/
+def merkleSubtreeInputs (H : Hash) (leaves : List Limbs4) : Nat → Nat → List (List Fp61)
+  | 0, _ => []
+  | d + 1, idx =>
+    merkleNodeInput (merkleSubtree H leaves d (2 * idx)) (merkleSubtree H leaves d (2 * idx + 1)) ::
+      (merkleSubtreeInputs H leaves d (2 * idx) ++ merkleSubtreeInputs H leaves d (2 * idx + 1))
+
+/-- What an opening against the tree over `leaves` hashes: its path and the tree's nodes. -/
+def merkleOpenInputs (H : Hash) (leaves : List Limbs4) (leaf : Limbs4) (steps : List (Bool × Limbs4))
+    (d idx : Nat) : List (List Fp61) :=
+  merkleFoldInputs H leaf steps ++ merkleSubtreeInputs H leaves d idx
+
 theorem merkleSubtree_extract (H : Hash) (leaves : List Limbs4) :
     ∀ (d : Nat) (steps : List (Bool × Limbs4)) (leaf : Limbs4) (idx : Nat),
       steps.length = d →
       merkleFold H leaf steps = merkleSubtree H leaves d idx →
-      Collision H ∨ leaf = leaves.getD (idx * 2 ^ d + pathIndex (steps.map Prod.fst)) zeroLimbs
+      CollisionIn H (merkleOpenInputs H leaves leaf steps d idx) ∨
+        leaf = leaves.getD (idx * 2 ^ d + pathIndex (steps.map Prod.fst)) zeroLimbs
   | 0, steps, leaf, idx, hlen, hroot => by
     have : steps = [] := List.eq_nil_of_length_eq_zero hlen
     subst this
@@ -2198,30 +2227,50 @@ theorem merkleSubtree_extract (H : Hash) (leaves : List Limbs4) :
     rw [hlenFst]
     have hmul2 : (2 * idx) * 2 ^ d = idx * 2 ^ (d + 1) := by
       rw [Nat.pow_succ, Nat.mul_comm 2 idx, Nat.mul_assoc, Nat.mul_comm 2 (2 ^ d)]
+    have hpath : ∀ q ∈ merkleFoldInputs H leaf init, q ∈ merkleOpenInputs H leaves leaf (init ++ [(dir, sib)]) (d + 1) idx :=
+      fun q hq => by
+        rw [merkleOpenInputs, merkleFoldInputs_append]
+        exact List.mem_append_left _ (List.mem_append_left _ hq)
+    have hlast : (if dir then merkleNodeInput sib mid else merkleNodeInput mid sib) ∈
+        merkleOpenInputs H leaves leaf (init ++ [(dir, sib)]) (d + 1) idx := by
+      rw [merkleOpenInputs, merkleFoldInputs_append]
+      exact List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)
+    have htop : merkleNodeInput (merkleSubtree H leaves d (2 * idx)) (merkleSubtree H leaves d (2 * idx + 1)) ∈
+        merkleOpenInputs H leaves leaf (init ++ [(dir, sib)]) (d + 1) idx :=
+      List.mem_append_right _ List.mem_cons_self
+    have hsub : ∀ (k : Nat), k = 2 * idx ∨ k = 2 * idx + 1 → ∀ q ∈ merkleOpenInputs H leaves leaf init d k,
+        q ∈ merkleOpenInputs H leaves leaf (init ++ [(dir, sib)]) (d + 1) idx := by
+      intro k hk q hq
+      rcases List.mem_append.mp hq with hq | hq
+      · exact hpath q hq
+      · refine List.mem_append_right _ (List.mem_cons_of_mem _ ?_)
+        rcases hk with rfl | rfl
+        · exact List.mem_append_left _ hq
+        · exact List.mem_append_right _ hq
     cases dir with
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at hroot ⊢
+      simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at hroot hlast ⊢
       by_cases hinEq : merkleNodeInput mid sib =
           merkleNodeInput (merkleSubtree H leaves d (2 * idx)) (merkleSubtree H leaves d (2 * idx + 1))
       · obtain ⟨hmid, _⟩ := merkleNodeInput_inj hinEq
         rcases merkleSubtree_extract H leaves d init leaf (2 * idx) hinitLen hmid with hc | hleaf
-        · exact .inl hc
+        · exact .inl (hc.mono (hsub _ (.inl rfl)))
         · right
           rw [hleaf, hmul2]
-      · exact .inl ⟨_, _, hinEq, hroot⟩
+      · exact .inl ⟨_, hlast, _, htop, hinEq, hroot⟩
     | true =>
-      simp only [↓reduceIte] at hroot ⊢
+      simp only [↓reduceIte] at hroot hlast ⊢
       by_cases hinEq : merkleNodeInput sib mid =
           merkleNodeInput (merkleSubtree H leaves d (2 * idx)) (merkleSubtree H leaves d (2 * idx + 1))
       · obtain ⟨_, hmid⟩ := merkleNodeInput_inj hinEq
         rcases merkleSubtree_extract H leaves d init leaf (2 * idx + 1) hinitLen hmid with hc | hleaf
-        · exact .inl hc
+        · exact .inl (hc.mono (hsub _ (.inr rfl)))
         · right
           rw [hleaf]
           congr 1
           rw [Nat.add_mul, Nat.one_mul, hmul2]
           omega
-      · exact .inl ⟨_, _, hinEq, hroot⟩
+      · exact .inl ⟨_, hlast, _, htop, hinEq, hroot⟩
 
 /-- The 20 `(dir, sib)` steps read off rows `4 .. 23` of `"perm"`. -/
 def decodeMerkleSteps (w : TableAssignment) : List (Bool × Limbs4) :=
@@ -2266,12 +2315,12 @@ theorem guardrailMerklePath_fold {pub w : TableAssignment} (hp : GuardrailMerkle
     show 4 + (20 - 1) = 23 by decide, hp.root_eq] using h20
 
 /-- **Merkle tree extraction for `guardrailTurnDescriptor`.** Against any leaf list `leaves` whose
-depth-20 Merkle root equals `pub.root`, either `poseidonHash` has a collision or `decodeCold w`
+depth-20 Merkle root equals `pub.root`, either two of the inputs hashed (`merkleOpenInputs`) collide or `decodeCold w`
 equals the leaf at `decodeMerkleIndex w < 2^20`. -/
 theorem guardrailTurn_merkle_extract {pub w : TableAssignment} {leaves : List Limbs4}
     (h : Sat guardrailTurnDescriptor pub w)
     (hroot : merkleRoot poseidonHash leaves = decodePubLimbs pub "root") :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash (merkleOpenInputs poseidonHash leaves (decodeCold w) (decodeMerkleSteps w) 20 0) ∨
       (decodeMerkleIndex w < 2 ^ 20 ∧
        decodeCold w = leaves.getD (decodeMerkleIndex w) zeroLimbs) := by
   have hfold := guardrailMerklePath_fold (guardrailTurn_merkle h)
@@ -2525,16 +2574,17 @@ residue `< p61`, matching `commitment H (decodeState w) (decodeSalt w)` against 
 theorem commitInput_inj_of_lt_p61 {H : Hash} {w : TableAssignment}
     {S_prev : State} {salt_prev : Salt} (hPrev : S_prev.Inv)
     (h : commitment H (decodeState w) (decodeSalt w) = commitment H S_prev salt_prev) :
-    Collision H ∨ (decodeState w = S_prev ∧ decodeSalt w = salt_prev) := by
+    CollisionIn H [commitInput (decodeState w) (decodeSalt w), commitInput S_prev salt_prev] ∨
+      (decodeState w = S_prev ∧ decodeSalt w = salt_prev) := by
   by_cases hq : commitInput (decodeState w) (decodeSalt w) = commitInput S_prev salt_prev
   · exact .inr (commitInput_inj_lt_p61 (decodeState_lt_p61 w) (stateLtP61_of_inv hPrev) hq)
-  · exact .inl ⟨_, _, hq, h⟩
+  · exact .inl (.pair hq h)
 
 /-! ## Inductive multi-turn soundness and epoch-wrap falsifier -/
 
 /-- **Inductive turn soundness (direct commitment link).** When `decodeCold w` equals the
 commitment of a valid predecessor state `S_prev` (`S_prev.Inv`), `Sat guardrailTurnDescriptor pub w`
-implies—up to a `poseidonHash` collision—that `(decodeState w).Inv` holds (`decodeState w = S_prev`,
+implies—up to a collision among the inputs it names—that `(decodeState w).Inv` holds (`decodeState w = S_prev`,
 preventing any modulo-`p61` counter wrap), the integer `step` succeeds with `S'` satisfying `S'.Inv`,
 and `cnew`, `nul`, `tier`, and `tag` equal the authentic outputs of the transition. -/
 theorem guardrailTurn_inductive_step {pub w : TableAssignment} {tool : Nat}
@@ -2544,7 +2594,7 @@ theorem guardrailTurn_inductive_step {pub w : TableAssignment} {tool : Nat}
     (hPrev : S_prev.Inv)
     (hLink : decodeCold w = commitment poseidonHash S_prev salt_prev)
     (h : Sat guardrailTurnDescriptor pub w) :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash [commitInput (decodeState w) (decodeSalt w), commitInput S_prev salt_prev] ∨
       (decodeState w = S_prev ∧ decodeSalt w = salt_prev ∧ (decodeState w).Inv ∧
        ∃ S' : State,
          step (decodePolicy pub) S_prev (pubNat pub "score") (pubNat pub "cost") tool = some S' ∧
@@ -2570,9 +2620,27 @@ theorem guardrailTurn_inductive_step {pub w : TableAssignment} {tool : Nat}
     rw [hslope] at htag
     exact ⟨hSeq, hSalt, hInv, S', hstep, hS'Inv, hcnew, hnul, htier, htag⟩
 
+/-- What a turn against the tree over committed `entries` hashes: its opening path, the tree, its own
+state's commitment and the entries' commitments. -/
+def merkleTurnInputs (entries : List (State × Salt)) (w : TableAssignment) : List (List Fp61) :=
+  merkleOpenInputs poseidonHash (entries.map fun p => commitment poseidonHash p.1 p.2) (decodeCold w)
+      (decodeMerkleSteps w) 20 0 ++
+    commitInput (decodeState w) (decodeSalt w) :: entries.map fun p => commitInput p.1 p.2
+
+theorem merkleTurnInputs_pair {entries : List (State × Salt)} {w : TableAssignment} {i : Nat}
+    (hi : i < entries.length) :
+    ∀ q ∈ [commitInput (decodeState w) (decodeSalt w), commitInput entries[i].1 entries[i].2],
+      q ∈ merkleTurnInputs entries w := by
+  intro q hq
+  refine List.mem_append_right _ ?_
+  rcases List.mem_cons.mp hq with rfl | hq
+  · exact List.mem_cons_self
+  · rw [List.mem_singleton.mp hq]
+    exact List.mem_cons_of_mem _ (List.mem_map.mpr ⟨_, List.getElem_mem hi, rfl⟩)
+
 /-- **Inductive turn soundness (Merkle-authenticated membership).** When `pub.root` is the depth-20
 Merkle root of `2^20` committed `(State × Salt)` entries each satisfying `State.Inv`, a satisfying
-turn proof either exhibits a `poseidonHash` collision or opens the leaf at `decodeMerkleIndex w`
+turn proof either exhibits a collision among `merkleTurnInputs` or opens the leaf at `decodeMerkleIndex w`
 to a valid predecessor state and executes the exact integer `step` to a valid successor `S'`. -/
 theorem guardrailTurn_merkle_inductive_step {pub w : TableAssignment} {tool : Nat}
     {entries : List (State × Salt)}
@@ -2583,7 +2651,7 @@ theorem guardrailTurn_merkle_inductive_step {pub w : TableAssignment} {tool : Na
     (hroot : merkleRoot poseidonHash (entries.map fun p => commitment poseidonHash p.1 p.2) =
       decodePubLimbs pub "root")
     (h : Sat guardrailTurnDescriptor pub w) :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash (merkleTurnInputs entries w) ∨
       (∃ (hidx : decodeMerkleIndex w < entries.length),
         let prev := entries[decodeMerkleIndex w]
         decodeState w = prev.1 ∧ decodeSalt w = prev.2 ∧ (decodeState w).Inv ∧
@@ -2598,7 +2666,7 @@ theorem guardrailTurn_merkle_inductive_step {pub w : TableAssignment} {tool : Na
               (slope poseidonHash prev.1.slashBase prev.1.epoch)
               (pub "turn" "x" 0)) := by
   rcases guardrailTurn_merkle_extract h hroot with hcol | ⟨hidx20, hcoldEq⟩
-  · exact .inl hcol
+  · exact .inl (hcol.mono fun _ hq => List.mem_append_left _ hq)
   · have hidx : decodeMerkleIndex w < entries.length := hlen ▸ hidx20
     have hmapGet : (entries.map fun p => commitment poseidonHash p.1 p.2).getD
         (decodeMerkleIndex w) zeroLimbs =
@@ -2607,7 +2675,7 @@ theorem guardrailTurn_merkle_inductive_step {pub w : TableAssignment} {tool : Na
     rw [hmapGet] at hcoldEq
     have hPrev : entries[decodeMerkleIndex w].1.Inv := hEntries _ (List.getElem_mem hidx)
     rcases guardrailTurn_inductive_step hP hscore hcost htool hPrev hcoldEq h with hcol | hres
-    · exact .inl hcol
+    · exact .inl (hcol.mono (merkleTurnInputs_pair hidx))
     · exact .inr ⟨hidx, hres⟩
 
 /-- Verified turn bundle in a multi-turn execution chain. -/
@@ -2649,11 +2717,21 @@ def ChainSteps : State → Salt → List TurnBundle → List (State × Salt) →
     ChainSteps S' salt' ts rest
   | _, _, _, _ => False
 
+/-- The commitment inputs of a chain run from `(S, salt)`: each turn's opened state and the state
+the specification has reached before it. -/
+def chainInputs : State → Salt → List TurnBundle → List (List Fp61)
+  | _, _, [] => []
+  | S, salt, t :: ts =>
+    commitInput (decodeState t.w) (decodeSalt t.w) :: commitInput S salt ::
+      match step (decodePolicy t.pub) S (pubNat t.pub "score") (pubNat t.pub "cost") t.tool with
+      | some S' => chainInputs S' (decodeNextSalt t.w) ts
+      | none => []
+
 theorem guardrailChain_steps {turns : List TurnBundle} :
     ∀ {S : State} {salt : Salt},
       S.Inv →
       ChainCommits (commitment poseidonHash S salt) turns →
-      Collision poseidonHash ∨
+      CollisionIn poseidonHash (chainInputs S salt turns) ∨
         ∃ traj : List (State × Salt),
           traj.length = turns.length ∧ ChainSteps S salt turns traj := by
   induction turns with
@@ -2664,17 +2742,22 @@ theorem guardrailChain_steps {turns : List TurnBundle} :
     intro S salt hS ⟨hlink, hrest⟩
     rcases guardrailTurn_inductive_step t.policy_wf t.score_lt t.cost_lt t.tool_onehot
         hS hlink t.sat with hcol | ⟨hSeq, hSalt, _, S', hstep, hS'Inv, hcnew, hnul, htier, htag⟩
-    · exact .inl hcol
+    · refine .inl (hcol.mono fun q hq => ?_)
+      rcases List.mem_cons.mp hq with rfl | hq
+      · exact List.mem_cons_self
+      · rw [List.mem_singleton.mp hq]; exact List.mem_cons_of_mem _ List.mem_cons_self
     · rw [hcnew] at hrest
       rcases ih hS'Inv hrest with hcol | ⟨traj, hlen, hsteps⟩
-      · exact .inl hcol
+      · refine .inl (hcol.mono fun q hq => ?_)
+        simp only [chainInputs, hstep]
+        exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hq)
       · refine .inr ⟨(S', decodeNextSalt t.w) :: traj, by simp [hlen], ?_⟩
         exact ⟨hSeq, hSalt, hS, rfl, hstep, hS'Inv, hcnew, hnul, htier, htag,
           guardrailTurn_merkle t.sat, hsteps⟩
 
 /-- **End-to-end multi-turn chain soundness from `genesisDescriptor`.** Starting from a satisfying
 genesis proof (`pub0.cap < 2^32`) and an arbitrary list of verified turns chained by commitments,
-either `poseidonHash` has a collision, or EVERY turn in the chain satisfies `State.Inv`, executes
+either two of `chainInputs` collide, or EVERY turn in the chain satisfies `State.Inv`, executes
 the exact integer `step` from `S_0 = decodeGenesisState pub0 w0` without modulo-`p61` wrap,
 verifies its depth-20 Merkle path, and emits authentic nullifiers, tiers, slash tags, and
 successor commitments. -/
@@ -2682,7 +2765,7 @@ theorem guardrailChain_sound {pub0 w0 : TableAssignment} (turns : List TurnBundl
     (hcap : (pub0 "gen" "cap" 0).val < 2 ^ 32)
     (hgen : Sat genesisDescriptor pub0 w0)
     (hchain : ChainCommits (decodeGenPubLimbs pub0 "c0") turns) :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash (chainInputs (decodeGenesisState pub0 w0) (decodeGenesisSalt w0) turns) ∨
       ((decodeGenesisState pub0 w0).Inv ∧
        decodeGenPubLimbs pub0 "c0" =
          commitment poseidonHash (decodeGenesisState pub0 w0) (decodeGenesisSalt w0) ∧
@@ -4062,7 +4145,7 @@ theorem guardrailTurnExt5_merkle {pub w : TableAssignment}
 theorem guardrailTurnExt5_merkle_extract {pub w : TableAssignment} {leaves : List Limbs4}
     (h : Sat guardrailTurnExt5Descriptor pub w)
     (hroot : merkleRoot poseidonHash leaves = decodePubLimbs pub "root") :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash (merkleOpenInputs poseidonHash leaves (decodeCold w) (decodeMerkleSteps w) 20 0) ∨
       (decodeMerkleIndex w < 2 ^ 20 ∧
        decodeCold w = leaves.getD (decodeMerkleIndex w) zeroLimbs) := by
   have hfold := guardrailMerklePath_fold (guardrailTurnExt5_merkle h)
@@ -4110,7 +4193,7 @@ theorem guardrailTurnExt5Descriptor_sound {pub w : TableAssignment} {tool : Nat}
 
 /-- **Non-circular Merkle-authenticated inductive soundness of `guardrailTurnExt5Descriptor`.**
     Against any depth-20 Merkle root of `2^20` committed `(State × Salt)` entries satisfying
-    `State.Inv`, `Sat guardrailTurnExt5Descriptor pub w` implies — up to a `poseidonHash` collision —
+    `State.Inv`, `Sat guardrailTurnExt5Descriptor pub w` implies — up to a collision among the inputs it names —
     that `(decodeState w).Inv` holds unconditionally, `step` succeeds to `S'`, and `cnew`, `nul`,
     `tier`, and the full `Ext5` slash tag `tag` are authentic. -/
 theorem guardrailTurnExt5_merkle_inductive_step {pub w : TableAssignment} {tool : Nat}
@@ -4122,7 +4205,7 @@ theorem guardrailTurnExt5_merkle_inductive_step {pub w : TableAssignment} {tool 
     (hroot : merkleRoot poseidonHash (entries.map fun p => commitment poseidonHash p.1 p.2) =
       decodePubLimbs pub "root")
     (h : Sat guardrailTurnExt5Descriptor pub w) :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash (merkleTurnInputs entries w) ∨
       (∃ (hidx : decodeMerkleIndex w < entries.length),
         let prev := entries[decodeMerkleIndex w]
         decodeState w = prev.1 ∧ decodeSalt w = prev.2 ∧ (decodeState w).Inv ∧
@@ -4137,7 +4220,7 @@ theorem guardrailTurnExt5_merkle_inductive_step {pub w : TableAssignment} {tool 
               (slopeExt5 prev.1.slashBase prev.1.epoch)
               (decodePubExt5 pub "x")) := by
   rcases guardrailTurnExt5_merkle_extract h hroot with hcol | ⟨hidx20, hcoldEq⟩
-  · exact .inl hcol
+  · exact .inl (hcol.mono fun _ hq => List.mem_append_left _ hq)
   · have hidx : decodeMerkleIndex w < entries.length := hlen ▸ hidx20
     have hmapGet : (entries.map fun p => commitment poseidonHash p.1 p.2).getD
         (decodeMerkleIndex w) zeroLimbs =
@@ -4147,7 +4230,7 @@ theorem guardrailTurnExt5_merkle_inductive_step {pub w : TableAssignment} {tool 
     have hPrev : entries[decodeMerkleIndex w].1.Inv := hEntries _ (List.getElem_mem hidx)
     obtain ⟨hcold, hnul, _, _, htag⟩ := guardrailTurnExt5_hashes h
     rcases commitInput_inj_of_lt_p61 hPrev (hcold.symm.trans hcoldEq) with hcol | ⟨hSeq, hSalt⟩
-    · exact .inl hcol
+    · exact .inl (hcol.mono (merkleTurnInputs_pair hidx))
     · right
       have hInv : (decodeState w).Inv := hSeq ▸ hPrev
       obtain ⟨S', hstep, hS'Inv, htier, _, _, _, hcnew, _, _⟩ :=
@@ -4165,7 +4248,8 @@ theorem guardrailTurnExt5_rollback_extract {pub1 w1 pub2 w2 : TableAssignment}
     (h2 : Sat guardrailTurnExt5Descriptor pub2 w2)
     (hnul : decodePubLimbs pub1 "nul" = decodePubLimbs pub2 "nul")
     (hx : decodePubExt5 pub1 "x" ≠ decodePubExt5 pub2 "x") :
-    Collision poseidonHash ∨
+    CollisionIn poseidonHash [keyedInput 2 (decodeState w1).slashBase (decodeState w1).epoch,
+        keyedInput 2 (decodeState w2).slashBase (decodeState w2).epoch] ∨
       ((decodeState w1).slashBase = (decodeState w2).slashBase ∧
        (decodeState w1).epoch = (decodeState w2).epoch ∧
        extractSlashSecretExt5
