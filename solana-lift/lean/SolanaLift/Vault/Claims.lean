@@ -1154,7 +1154,7 @@ structure Closed (g : GuestMem) (a : Nat) : Prop where
 def sibsOf (g : GuestMem) (D : Nat) : List Dg := (List.range 8).map fun l => dgOf g (.ofNat (D + (cPath + 32 * l)))
 
 /-- The port after its exit `i` was claimed, of `n` lamports. -/
-def claimedPort (P : Port) (i n : Nat) : Port := ⟨{ P.v with claimed := i :: P.v.claimed, lamports := P.v.lamports - n }, P.sent, P.window⟩
+def claimedPort (P : Port) (i n : Nat) : Port := ⟨{ P.v with claimed := i :: P.v.claimed, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩
 
 theorem rich_exit {v : Vault} (k : Kept' v) {i n : Nat} {to : Dg} (is : v.exits[i]? = some (to, n)) (fresh : i ∉ v.claimed) : n ≤ v.lamports := by
   have h0 := still_ge fresh v.exits 0 (Nat.zero_le _) is
@@ -1327,7 +1327,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
       rwa [b1] at this
     have go : ∀ {o' : Nat}, o' ∈ fields → ∀ {p : UInt64 → Prop}, (∃ x, dw g (A 0) o' = some x ∧ p x) → ∃ x, dw u (A 0) o' = some x ∧ p x := fun ho _ ⟨x, e, q⟩ => ⟨x, kw _ ho x e, q⟩
     refine ⟨rr, g1, by omega, ⟨?_, go (by decide) hV.made, go (by decide) hV.sum, go (by decide) hV.inbox, go (by decide) hV.taken, go (by decide) hV.exited, go (by decide) hV.reclaimed,
-      go (by decide) hV.escaped, go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, ?_, ⟨_, after mem.1 b1 (by decide) ll v1', ?_⟩⟩,
+      go (by decide) hV.escaped, go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, go (by decide) hV.gap, go (by decide) hV.next, ?_, ⟨_, after mem.1 b1 (by decide) ll v1', ?_⟩⟩,
       ⟨⟨_, after mem.1 b1 (by decide) lc c1', ?_⟩⟩⟩
     · have z := (o02 (w := .b1) (o := aData + vFrozen) (.inl rfl) (by decide)).trans hV.frozen
       exact (after mem.1 b1 (by decide) lf z).trans (congrArg some (old b1 z))

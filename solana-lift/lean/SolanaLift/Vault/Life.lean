@@ -73,7 +73,8 @@ def iQueue := iLease + 72
 def queueLen := 43
 def iGenesis := iQueue + queueLen
 def iSlotLen := iGenesis + 8
-def openLen := iSlotLen + 8
+def iGap := iSlotLen + 8
+def openLen := iGap + 8
 
 def oNow := own
 def oGenesis := own + 8
@@ -101,6 +102,8 @@ def openChecks : Stm :=
     put oDigest (noBody ixd iBody), soundNumbers 503 ixd iBody [eq (at_ oDigest) 0], must 504 (eq (w8 ixd iBody) 0),
     must 505 (ne (w8 ixd iLease) 0), must 506 (ne (w8 ixd iMinBond) 0),
     must 507 (ne (w8 ixd iWindow) 0), must 507 (le (w8 ixd iWindow) (lit maxWind)),
+    -- Without a gap whoever sends more in one slot than a window of batches takes would stop them all (`tooth_many_entries_stop_a_vault_without_gaps`).
+    must 524 (ne (w8 ixd iGap) 0), must 524 (le (w8 ixd iGap) (w8 ixd iWindow)),
     -- It ends some day, and what it names is a step ledger; or it says that it does not.
     .unless (ne (w8 ixd iWind) 0) <| allZero 508 32 ixd iExecution,
     .unless (eq (w8 ixd iWind) 0) <| .all [must 509 (le (w8 ixd iLease) (lit maxWind)), must 509 (le (w8 ixd iWind) (lit maxWind)), must 509 (le (w8 ixd iLease + w8 ixd iWind) (lit maxWind))],
@@ -122,7 +125,7 @@ def openChecks : Stm :=
     must 520 (eq (w4 bond (aData + 72)) 0), must 521 (eq (w1 bond (aData + 108)) 1), must 522 (eq (w4 bond (aData + 129)) 0)]
 
 /-- Data: namespace, mint, the first state, the committee (zero: the stakers certify), lease, the stakers' window, the least bond, the slots past the lease, the step ledger's name, how long an
-entry may wait, the key holders, and the ledger's first slot and the length of its slots. Accounts: authority (signer), vault, the bonds' token account, System program. -/
+entry may wait, the key holders, the ledger's first slot and the length of its slots, and the slots between two entries. Accounts: authority (signer), vault, the bonds' token account, System program. -/
 def open_ : Stm :=
   let v := acct 1
   let c (n i o : Nat) : Stm := copy n v ixd (aData + o) i
@@ -137,7 +140,7 @@ def open_ : Stm :=
     .all <| emptyTable.zipIdx.map fun (w, i) => .st .b8 v (aData + vTable + 8 * i) (.lit w),
     -- The first certified statement is of the first state.
     hash (lit oDigest) [(ixd + lit iState, 50)], copy 32 v (lit oDigest) (aData + vFinal + 48) 0,
-    c 32 iExecution vExecution, c queueLen iQueue vKeys]
+    c 32 iExecution vExecution, c queueLen iQueue vKeys, c 8 iGap vGap]
 
 /-! ## Entries -/
 

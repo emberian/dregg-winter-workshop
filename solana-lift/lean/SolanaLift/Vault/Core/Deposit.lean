@@ -12,7 +12,7 @@ variable {M : Type} {H : Comp} {Q : Asked} {N : Native M} {name : Dg}
 
 /-- **An accepted deposit is the model's**: the lamports it names came into the account and were counted by nobody. -/
 theorem deposit_acts {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 28) (after : 4702 ≤ k) (h : depositF.on callsOn p = .ok q) {P : Port}
-    {clock : Nat} (since : Since H Q N name clock P) (hP : Holds P (p.inp (lamports V)) (vw p.inp)) :
+    {clock : Nat} (since : Since H Q N name clock P) (hP : Holds P (p.inp (lamports V)) (vw p.inp)) (on : clock ≤ (p.inp (dat A1)).toNat) :
     ClockAt p.inp A1 ∧ ∃ P', Acts H Q N name (p.inp (dat A1)).toNat P [] P' ∧ Holds P' (q.inp (lamports V)) (vw q.inp) := by
   unfold depositF at h
   simp only [on_append] at h
@@ -35,6 +35,7 @@ theorem deposit_acts {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0)
   have live : P.v.frozen = false := hP.live (by unfold vw; places; exact Eq.symm ‹UInt64.ofNat 0 = p.inp 13›)
   have kept := reached_kept (port_reached since)
   refine ⟨clockAt (by assumption) (by assumption) (by assumption) (by assumption), _, .send P (dgF p.inp (k + 7)) (p.inp (k + 2)).toNat live, ?_⟩
+  rw [counts_now since hP.gap on]
   have e24 : vw p.inp 24 = p.inp 36 := rfl
   have em : 12 + ent (p.inp 36).toNat = m := by unfold ent queue; omega
   have at_ : ∀ i, v (ent (p.inp 36).toNat + i) = m + i := fun i => by places; omega

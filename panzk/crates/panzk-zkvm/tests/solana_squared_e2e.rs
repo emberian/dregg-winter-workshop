@@ -343,6 +343,8 @@ const BOND: u64 = 1_000;
 const UNBOND_WINDOW: u64 = 50;
 /// Slots past the lease after which a vault of a step ledger may be frozen.
 const WIND_SLOTS: u64 = 500;
+/// Slots between two entries of the queue, from which their waiting is counted.
+const ENTRY_GAP: u64 = 2;
 /// Slots a deposit may wait while batches settle.
 const WINDOW: u64 = 100_000;
 
@@ -488,7 +490,7 @@ impl L1 {
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_WINDOW, BOND, wind].map(u64::to_le_bytes).concat();
         let (body, begins) = if later == 0 { (roster.body(), 0) } else { ([0; l1::HANDOFF_BODY], l.now() + later) };
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &body, &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &begins.to_le_bytes(), &1u64.to_le_bytes()].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &body, &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &begins.to_le_bytes(), &1u64.to_le_bytes(), &ENTRY_GAP.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         if queue.entries {

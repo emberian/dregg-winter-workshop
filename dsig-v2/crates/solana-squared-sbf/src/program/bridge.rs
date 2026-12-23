@@ -138,7 +138,9 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let window = rd_u64(rest, 64);
-    if window == 0 || window > MAX_WIND_SLOTS {
+    // Without a gap whoever sends more in one slot than a window of batches takes would stop them all (Lean `tooth_many_entries_stop_a_vault_without_gaps`).
+    let gap = rd_u64(rest, 88 + MEMPOOL);
+    if window == 0 || window > MAX_WIND_SLOTS || !(1..=window).contains(&gap) {
         return Err(BAD);
     }
     // To name when a vault may end without its committee is to say that its state is a step ledger's, the only one this program opens. A vault
@@ -188,6 +190,7 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     wr_u64(&mut v, V_LEASE_SLOTS, lease);
     wr_u64(&mut v, V_UNBOND_WINDOW, unbond);
     wr_u64(&mut v, V_WINDOW, window);
+    wr_u64(&mut v, V_GAP, gap);
     wr_u64(&mut v, V_MIN_BOND, least);
     wr_u64(&mut v, V_WIND_SLOTS, wind);
     wr_u64(&mut v, V_SETTLED, genesis);
@@ -269,6 +272,10 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
     let chain = if resolved { deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to, kind, &data) } else { [0; 32] };
     let (at, len) = (index.to_le_bytes(), DEPOSIT_LEN + message.len());
     create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], len, len)?;
+    let (from, next) = {
+        let b = vault.try_borrow()?;
+        counts(rd_u64(&b[..], V_GAP), rd_u64(&b[..], V_NEXT), Clock::get()?.slot)
+    };
     {
         let mut r = record.try_borrow_mut()?;
         r[..8].copy_from_slice(DEPOSIT_SEED);
@@ -281,11 +288,12 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
         r[D_PAYER..D_KIND].copy_from_slice(payer.address().as_ref());
         wr_u64(&mut r, D_KIND, kind);
         r[D_DATA..D_SLOT].copy_from_slice(&data);
-        wr_u64(&mut r, D_SLOT, Clock::get()?.slot);
+        wr_u64(&mut r, D_SLOT, from);
         r[DEPOSIT_LEN..].copy_from_slice(message);
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
+    wr_u64(&mut v, V_NEXT, next);
     if resolved {
         wr_u64(&mut v, V_RESOLVED, index + 1);
         v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);

@@ -7,11 +7,15 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 
 What crosses is a `Crossing`, either way: `n` lamports for `to`, of a kind, with the digest of what comes along. A ledger's entries wait in a
 queue above it, and its batches take them in order; its exits are claimed above. This file is that queue with a clock (`Port`): an entry has
-the slot it was made in, and **no batch settles that leaves behind an entry older than the window** (`Acts.settle`, `bridge.rs`'s `settle`).
+the slot its waiting is counted from, and **no batch settles that leaves behind an entry older than the window** (`Acts.settle`, `bridge.rs`'s `settle`).
+That slot is the one it was made in, or `gap` slots after the one before it is counted from, if that is later (`Port.counts`). So whoever makes many entries
+has them wait, and whoever comes after, for `gap` slots each; and a settler who takes entries as fast as one in `gap` slots is never refused, whatever is sent.
 
 * `taken_or_returned`: from `window + lease + wind` slots after it was made, an entry has been taken in by a batch, or was given back, or
   whoever asks has it back at once, by two instructions that ask nobody. The sender can add that slot up when it sends. The rule on batches is one
   comparison: the slots of a queue only grow, so the oldest entry left behind speaks for all.
+* `many_entries_stop_nobody`: a settler that has kept up, and whose next batch takes as many entries as the slots between two batches have gaps, settles it, and has
+  kept up again; whoever sent whatever in between. `tooth_many_entries_stop_a_vault_without_gaps`: with no gap, more entries in one slot than a window of batches takes stop every batch.
 * `port_solvent`, `port_once`: what the port holds is what waits, what is owed and what the ledger below holds; nothing is paid or
   given back twice, and nothing both.
 * `calls_answered` (`Pays.lean`): an entry that is a call, once taken, ran in that batch as the message its sender signed, or went back in it.
@@ -29,27 +33,40 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {M : Type} {N : Native M} {vault : Dg}
 
-/-- A vault, the slot each of its entries was made in, and how many slots an entry may wait while batches settle. -/
+/-- A vault, the slot that the waiting of each of its entries is counted from, how many slots an entry may wait while batches settle, and how many lie between
+the slots of two entries at least. -/
 structure Port where
   v : Vault
   sent : List Nat
   window : Nat
+  gap : Nat
+
+/-- The slot that an entry made in slot `now` is counted from. The vault has a word for it, so whoever sends an entry knows it. -/
+def Port.counts (p : Port) (now : Nat) : Nat :=
+  match p.sent.getLast? with
+  | none => now
+  | some t => max now (t + p.gap)
+
+theorem Port.counts_from (p : Port) (now : Nat) : now ≤ p.counts now := by
+  unfold Port.counts; split
+  · exact Nat.le_refl _
+  · exact Nat.le_max_left _ _
 
 /-- One instruction in slot `now`, with whom it pays. -/
 inductive Acts (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Port → List (Dg × Nat) → Port → Prop where
   | send (p : Port) (back : Dg) (n : Nat) (live : p.v.frozen = false) :
-      Acts H Q N vault now p [] ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [now], p.window⟩
+      Acts H Q N vault now p [] ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [p.counts now], p.window, p.gap⟩
   | settle (p : Port) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) (live : p.v.frozen = false) (on : p.v.inbox ≤ inbox')
       (recorded : inbox' ≤ p.v.deposits.length) (covered : amt (p.v.exits ++ es) ≤ amt (p.v.deposits.take inbox'))
       (timely : ∀ t, p.sent[inbox']? = some t → now ≤ t + p.window) :
-      Acts H Q N vault now p [] ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ es, root := root', settledAt := now }, p.sent, p.window⟩
+      Acts H Q N vault now p [] ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ es, root := root', settledAt := now }, p.sent, p.window, p.gap⟩
   /-- A claim, a freeze, a reclaim or an escape. -/
   | rest (p : Port) (ps : List (Dg × Nat)) (v' : Vault) (m : Moves H Q N vault now p.v ps v') (deposits : v'.deposits = p.v.deposits)
-      (inbox : v'.inbox = p.v.inbox) (settled : v'.settledAt = p.v.settledAt) : Acts H Q N vault now p ps ⟨v', p.sent, p.window⟩
+      (inbox : v'.inbox = p.v.inbox) (settled : v'.settledAt = p.v.settledAt) : Acts H Q N vault now p ps ⟨v', p.sent, p.window, p.gap⟩
 
 /-- A port some instructions led to, the last of them in slot `clock`. -/
 inductive Since (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Port → Prop where
-  | opened (root : Dg) (now lease wind window : Nat) : Since H Q N vault now ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩, [], window⟩
+  | opened (root : Dg) (now lease wind window gap : Nat) : Since H Q N vault now ⟨⟨[], 0, [], root, now, lease, wind, false, [], [], [], [], 0⟩, [], window, gap⟩
   | then_ {clock : Nat} {p p' : Port} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Since H Q N vault clock p)
       (m : Acts H Q N vault now p ps p') : Since H Q N vault now p'
 
@@ -66,52 +83,88 @@ theorem port_reached {clock : Nat} {p : Port} (h : Since H Q N vault clock p) : 
 /-- What every instruction keeps of the slots. -/
 structure Timed (clock : Nat) (p : Port) : Prop where
   all : p.sent.length = p.v.deposits.length
-  grow : p.sent.Pairwise (· ≤ ·)
-  past : ∀ t ∈ p.sent, t ≤ clock
+  /-- An entry is counted from `gap` slots after the one before it, at least. -/
+  apart : ∀ i t u, p.sent[i]? = some t → p.sent[i + 1]? = some u → t + p.gap ≤ u
   settled : p.v.settledAt ≤ clock
   /-- The last batch left nothing behind that was over its time then. -/
   waits : ∀ i t, p.v.inbox ≤ i → p.sent[i]? = some t → p.v.settledAt ≤ t + p.window
 
+theorem Timed.grow {clock : Nat} {p : Port} (k : Timed clock p) : ∀ (n i : Nat) (t u : Nat), p.sent[i]? = some t → p.sent[i + n]? = some u → t + n * p.gap ≤ u
+  | 0, i, t, u, ht, hu => by rw [Nat.add_zero, ht] at hu; cases hu; omega
+  | n + 1, i, t, u, ht, hu => by
+    obtain ⟨w, hw⟩ : ∃ w, p.sent[i + n]? = some w := ⟨_, List.getElem?_eq_getElem (by have := (List.getElem?_eq_some_iff.1 hu).1; omega)⟩
+    have a := k.grow n i t w ht hw
+    have b := k.apart (i + n) w u hw hu
+    rw [Nat.succ_mul]; omega
+
 theorem since_timed {clock : Nat} {p : Port} (h : Since H Q N vault clock p) : Timed clock p := by
   induction h with
-  | opened root now lease wind window => exact ⟨rfl, .nil, by simp, Nat.le_refl _, by simp⟩
+  | opened root now lease wind window gap => exact ⟨rfl, by simp, Nat.le_refl _, by simp⟩
   | @then_ clock p p' ps now on _ m k =>
     cases m with
     | send back n live =>
-      refine ⟨by simp [k.all], ?_, ?_, Nat.le_trans k.settled on, fun i t hi ht => ?_⟩
-      · exact List.pairwise_append.2 ⟨k.grow, by simp, fun a ha b hb => by
-          rw [List.mem_singleton.1 hb]; exact Nat.le_trans (k.past a ha) on⟩
-      · intro t ht
-        rcases List.mem_append.1 ht with ht | ht
-        · exact Nat.le_trans (k.past t ht) on
-        · rw [List.mem_singleton.1 ht]; exact Nat.le_refl _
+      refine ⟨by simp [k.all], fun i t u ht hu => ?_, Nat.le_trans k.settled on, fun i t hi ht => ?_⟩
+      · have lt := (List.getElem?_eq_some_iff.1 hu).1
+        simp only [List.length_append, List.length_singleton] at lt
+        rw [List.getElem?_append_left (by omega)] at ht
+        by_cases q : i + 1 < p.sent.length
+        · rw [List.getElem?_append_left q] at hu; exact k.apart i t u ht hu
+        · -- The new one, after the last.
+          rw [List.getElem?_append_right (by omega), show i + 1 - p.sent.length = 0 by omega] at hu
+          have last : p.sent.getLast? = some t := by rw [List.getLast?_eq_getElem?, show p.sent.length - 1 = i by omega]; exact ht
+          cases hu
+          show t + p.gap ≤ p.counts now
+          unfold Port.counts; rw [last]; exact Nat.le_max_right _ _
       · by_cases q : i < p.sent.length
         · rw [List.getElem?_append_left q] at ht; exact k.waits i t hi ht
         · rw [List.getElem?_append_right (by omega)] at ht
-          have := List.mem_of_getElem? ht
-          rw [List.mem_singleton.1 this]
-          have := k.settled
-          show p.v.settledAt ≤ now + p.window
+          have e := List.mem_singleton.1 (List.mem_of_getElem? ht)
+          have := k.settled; have := p.counts_from now
+          show p.v.settledAt ≤ t + p.window
           omega
     | settle inbox' es root' live le recorded covered timely =>
-      refine ⟨k.all, k.grow, fun t ht => Nat.le_trans (k.past t ht) on, Nat.le_refl _, fun i t hi ht => ?_⟩
+      refine ⟨k.all, k.apart, Nat.le_refl _, fun i t hi ht => ?_⟩
       -- The oldest one left behind is no older than this one.
       obtain ⟨li, ei⟩ := List.getElem?_eq_some_iff.1 ht
       have lj : inbox' < p.sent.length := Nat.lt_of_le_of_lt hi li
       have first := timely _ (List.getElem?_eq_getElem lj)
-      have : p.sent[inbox'] ≤ t := by
-        rcases Nat.lt_or_eq_of_le hi with q | q
-        · rw [← ei]; exact List.pairwise_iff_getElem.1 k.grow _ _ lj li q
-        · subst q; rw [← ei]; exact Nat.le_refl _
+      have := k.grow (i - inbox') inbox' _ t (List.getElem?_eq_getElem lj) (by rw [show inbox' + (i - inbox') = i by have : inbox' ≤ i := hi; omega]; exact ht)
       show now ≤ t + p.window
       omega
     | rest ps v' m d i s =>
-      refine ⟨by rw [d]; exact k.all, k.grow, fun t ht => Nat.le_trans (k.past t ht) on, by rw [s]; exact Nat.le_trans k.settled on, ?_⟩
+      refine ⟨by rw [d]; exact k.all, k.apart, by rw [s]; exact Nat.le_trans k.settled on, ?_⟩
       show ∀ i t, v'.inbox ≤ i → p.sent[i]? = some t → v'.settledAt ≤ t + p.window
       rw [i, s]; exact k.waits
 
-/-- **An entry is taken or returned by a slot its sender can compute**, whatever the operator and the committee do. The entry number `i` was made
-in slot `t`. Once `window + lease + wind` slots are over, a batch has taken it in; or it was given back; or it can be given back now: the vault is
+/-- Without a gap an entry is counted from the slot it was made in. -/
+theorem counts_now {clock now : Nat} {p : Port} (h : Since H Q N vault clock p) (none_ : p.gap = 0) (on : clock ≤ now) : p.counts now = now := by
+  have past : ∀ t ∈ p.sent, t ≤ clock := by
+    clear on
+    induction h with
+    | opened => simp
+    | @then_ clock p p' ps later on _ m ih =>
+      have old : ∀ {p : Port}, p.gap = 0 → (∀ t ∈ p.sent, t ≤ clock) → ∀ t ∈ p.sent ++ [p.counts later], t ≤ later := fun {p} z ih t ht => by
+        rcases List.mem_append.1 ht with ht | ht
+        · exact Nat.le_trans (ih t ht) on
+        · rw [List.mem_singleton.1 ht]; unfold Port.counts
+          split
+          · exact Nat.le_refl _
+          · rename_i u last
+            have := ih u (List.mem_of_getLast? last)
+            omega
+      cases m with
+      | send => exact old none_ (ih none_)
+      | settle => exact fun t ht => Nat.le_trans (ih none_ t ht) on
+      | rest => exact fun t ht => Nat.le_trans (ih none_ t ht) on
+  unfold Port.counts
+  split
+  · rfl
+  · rename_i u last
+    have := past u (List.mem_of_getLast? last)
+    omega
+
+/-- **An entry is taken or returned by a slot its sender can compute**, whatever the operator and the committee do. The entry number `i` is counted
+from slot `t`, which the vault said when it was made. Once `window + lease + wind` slots are over, a batch has taken it in; or it was given back; or it can be given back now: the vault is
 frozen, or anybody freezes it, and then it pays the entry to whom it names. -/
 theorem taken_or_returned {clock : Nat} {p : Port} (h : Since H Q N vault clock p) {i t n now : Nat} {back : Dg} (at_ : p.sent[i]? = some t)
     (is : p.v.deposits[i]? = some (back, n)) (over : t + p.window + p.v.lease + p.v.wind < now) :
@@ -159,18 +212,83 @@ theorem port_solvent {clock : Nat} {p : Port} (h : Since H Q N vault clock p) :
 theorem port_once {clock : Nat} {p : Port} (h : Since H Q N vault clock p) :
     p.v.claimed.Nodup ∧ p.v.reclaimed.Nodup ∧ ∀ i ∈ p.v.reclaimed, p.v.inbox ≤ i := windout_no_double_claim (port_reached h)
 
+/-! ## Many entries -/
+
+/-- A settler has kept up in slot `now`: every entry before slot `u` is taken, and `u` is no more than the window ago. -/
+def KeptUp (p : Port) (now : Nat) : Prop := ∃ u, u ≤ now ∧ now ≤ u + p.window ∧ ∀ t, p.sent[p.v.inbox]? = some t → u ≤ t
+
+/-- An entry that anybody sends changes nothing of that. -/
+theorem KeptUp.send {p : Port} {now later : Nat} (k : KeptUp p now) (on : now ≤ later) (back : Dg) (n : Nat) :
+    KeptUp ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [p.counts later], p.window, p.gap⟩ now := by
+  obtain ⟨u, a, b, c⟩ := k
+  refine ⟨u, a, b, fun t ht => ?_⟩
+  change (p.sent ++ [p.counts later])[p.v.inbox]? = some t at ht
+  by_cases q : p.v.inbox < p.sent.length
+  · rw [List.getElem?_append_left q] at ht; exact c t ht
+  · rw [List.getElem?_append_right (by omega)] at ht
+    have e := List.mem_singleton.1 (List.mem_of_getElem? ht)
+    have := p.counts_from later
+    omega
+
+/-- **Whoever sends however much, the settler goes on.** It had kept up at its last batch, in slot `was`. Its next is no more than `most` gaps later, and takes `most` entries, or all there
+are. That batch settles, and it has kept up again. So a proof with room for `most` entries is enough for ever, and what a stranger sends in between is for the ones behind it to wait for. -/
+theorem many_entries_stop_nobody {clock now was most : Nat} {p : Port} (h : Since H Q N vault clock p) (live : p.v.frozen = false) (k : KeptUp p was)
+    (pace : now ≤ was + most * p.gap) (root' : Dg) (inb : p.v.inbox ≤ p.v.deposits.length) :
+    let inbox' := min (p.v.inbox + most) p.v.deposits.length
+    let p' : Port := ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ [], root := root', settledAt := now }, p.sent, p.window, p.gap⟩
+    Acts H Q N vault now p [] p' ∧ KeptUp p' now := by
+  intro inbox' p'
+  have timed := since_timed h
+  have kept := reached_kept (port_reached h)
+  obtain ⟨u, a, b, c⟩ := k
+  -- The first left behind is `most` gaps after the first that waited.
+  have first : ∀ t, p.sent[inbox']? = some t → u + most * p.gap ≤ t := fun t ht => by
+    have lt := (List.getElem?_eq_some_iff.1 ht).1
+    rw [timed.all] at lt
+    have e : inbox' = p.v.inbox + most := by simp only [inbox'] at lt ⊢; omega
+    obtain ⟨t₀, h₀⟩ : ∃ t, p.sent[p.v.inbox]? = some t := ⟨_, List.getElem?_eq_getElem (by rw [timed.all]; omega)⟩
+    have := timed.grow most p.v.inbox t₀ t h₀ (by rw [← e]; exact ht)
+    have := c t₀ h₀
+    omega
+  have more : p.v.inbox ≤ inbox' := by simp only [inbox']; omega
+  refine ⟨.settle p inbox' [] root' live more (Nat.min_le_right _ _) ?_ fun t ht => by have := first t ht; omega, min now (u + most * p.gap), Nat.min_le_left _ _, ?_, fun t ht => ?_⟩
+  · rw [List.append_nil]
+    have := kept.covered
+    have := amt_take_drop (p.v.deposits.take inbox') p.v.inbox
+    rw [List.take_take, Nat.min_eq_left more] at this
+    unfold Vault.taken at *
+    omega
+  · show now ≤ min now (u + most * p.gap) + p.window
+    omega
+  · exact Nat.le_trans (Nat.min_le_right _ _) (first t ht)
+
 /-! ## The rule on batches is needed -/
+
+/-- **Without a gap whoever sends more in one slot than a window of batches takes has stopped the vault.** `n` entries of slot 0 wait; once the window is over no batch that
+takes fewer than all of them settles, and one has room for `most`. -/
+#tooth tooth_many_entries_stop_a_vault_without_gaps : ∀ (lease wind window most n now : Nat) (back root : Dg), most < n → window < now →
+    let p : Port := ⟨⟨List.replicate n (back, 1), 0, [], root, 0, lease, wind, false, [], [], [], [], n⟩, List.replicate n 0, window, 0⟩
+    ∀ p', Acts H Q N vault now p [] p' → p'.v.inbox ≤ most → p'.v.settledAt = 0 := by
+  intro lease wind window most n now back root few late p p' m room
+  cases m with
+  | send => rfl
+  | settle inbox' es root' live on recorded covered timely =>
+    have room : inbox' ≤ most := room
+    have := timely 0 (by simp only [p, List.getElem?_replicate]; rw [ite_eq_left (by omega)])
+    simp only [p] at this
+    omega
+  | rest ps v' m d i s => exact s
 
 /-- A batch that may leave anything behind: `settle` without `timely`. -/
 def SettlesAnyway (now : Nat) (p p' : Port) : Prop :=
-  ∃ root', p' = ⟨{ p.v with root := root', settledAt := now }, p.sent, p.window⟩
+  ∃ root', p' = ⟨{ p.v with root := root', settledAt := now }, p.sent, p.window, p.gap⟩
 
 /-- **Without it an operator that goes on settling keeps an entry for ever**: whatever the slot, it is not taken in and the vault cannot be frozen. -/
 #tooth tooth_an_entry_left_behind : ∀ (now lease wind window n : Nat) (back root : Dg),
-    let p : Port := ⟨⟨[(back, n)], 0, [], root, 0, lease, wind, false, [], [], [], [], n⟩, [0], window⟩
+    let p : Port := ⟨⟨[(back, n)], 0, [], root, 0, lease, wind, false, [], [], [], [], n⟩, [0], window, 0⟩
     ∃ p', SettlesAnyway now p p' ∧ p'.v.inbox = 0 ∧ ∀ v', Moves H Q N vault (now + lease + wind) p'.v [] v' → v'.frozen = false := by
   intro now lease wind window n back root p
-  refine ⟨⟨{ p.v with root := root, settledAt := now }, p.sent, p.window⟩, ⟨root, rfl⟩, rfl, fun v' m => ?_⟩
+  refine ⟨⟨{ p.v with root := root, settledAt := now }, p.sent, p.window, p.gap⟩, ⟨root, rfl⟩, rfl, fun v' m => ?_⟩
   generalize e : ([] : List (Dg × Nat)) = ps at m
   cases m with
   | deposit _ _ live | settle _ _ _ live => exact live
@@ -244,22 +362,23 @@ theorem AtOnce.trans {now : Nat} {a b c : Port} {ps qs : List (Dg × Nat)} (h : 
   | none_ => exact h'
   | one m _ ih => rw [List.append_assoc]; exact .one m (ih h')
 
-theorem sends (now : Nat) : ∀ (ds : List (Dg × Nat)) (p : Port), p.v.frozen = false → AtOnce H Q N vault now p []
-    ⟨{ p.v with deposits := p.v.deposits ++ ds, lamports := p.v.lamports + amt ds }, p.sent ++ ds.map fun _ => now, p.window⟩
-  | [], p, _ => by simpa [amt] using AtOnce.none_ p
+theorem sends (now : Nat) : ∀ (ds : List (Dg × Nat)) (p : Port), p.v.frozen = false → ∃ ts : List Nat, ts.length = ds.length ∧ AtOnce H Q N vault now p []
+    ⟨{ p.v with deposits := p.v.deposits ++ ds, lamports := p.v.lamports + amt ds }, p.sent ++ ts, p.window, p.gap⟩
+  | [], p, _ => ⟨[], rfl, by simpa [amt] using AtOnce.none_ p⟩
   | (back, n) :: ds, p, live => by
-    have := AtOnce.one (.send p back n live) (sends now ds ⟨_, p.sent ++ [now], p.window⟩ live)
-    simpa [amt, Nat.add_assoc] using this
+    obtain ⟨ts, l, h⟩ := sends now ds ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [p.counts now], p.window, p.gap⟩ live
+    have := AtOnce.one (.send p back n live) h
+    exact ⟨p.counts now :: ts, by simp [l], by simpa [amt, Nat.add_assoc] using this⟩
 
 theorem claims (now : Nat) : ∀ (es pre : List (Dg × Nat)) (p : Port), p.v.exits = pre ++ es → (∀ i, i ∈ p.v.claimed ↔ i < pre.length) →
     amt es ≤ p.v.lamports → ∃ c, (∀ i, i ∈ c ↔ i < p.v.exits.length) ∧
-      AtOnce H Q N vault now p es ⟨{ p.v with claimed := c, lamports := p.v.lamports - amt es }, p.sent, p.window⟩
+      AtOnce H Q N vault now p es ⟨{ p.v with claimed := c, lamports := p.v.lamports - amt es }, p.sent, p.window, p.gap⟩
   | [], pre, p, e, c, _ => ⟨p.v.claimed, by simpa [e] using c, by simpa [amt] using AtOnce.none_ p⟩
   | (to, n) :: es, pre, p, e, c, le => by
     have split_ : amt ((to, n) :: es) = n + amt es := by simp [amt]
     rw [split_] at le ⊢
     have is : p.v.exits[pre.length]? = some (to, n) := by rw [e]; simp
-    let p₁ : Port := ⟨{ p.v with claimed := pre.length :: p.v.claimed, lamports := p.v.lamports - n }, p.sent, p.window⟩
+    let p₁ : Port := ⟨{ p.v with claimed := pre.length :: p.v.claimed, lamports := p.v.lamports - n }, p.sent, p.window, p.gap⟩
     have m : Acts H Q N vault now p [(to, n)] p₁ :=
       .rest p _ _ (.claim p.v pre.length to n is (fun q => Nat.lt_irrefl _ ((c _).1 q)) (by omega)) rfl rfl rfl
     obtain ⟨c', hc, h⟩ := claims now es (pre ++ [(to, n)]) p₁ (by simp [p₁, e])
@@ -290,18 +409,19 @@ theorem below_is_a_port {clock now : Nat} {p : Port} (h : Since H Q N vault cloc
     rw [this p.v.exits 0 fun j _ b => (q.paid j).2 (by omega)] at a; exact a
   have sum := k.sum
   simp only [Vault.untaken, q.taken, List.drop_length, gone, Vault.left, x, List.map_nil, List.sum_nil, all] at sum
-  let a : Port := ⟨{ p.v with deposits := p.v.deposits ++ ds, lamports := p.v.lamports + amt ds }, p.sent ++ ds.map fun _ => now, p.window⟩
+  obtain ⟨ts, tl, sent⟩ := sends (H := H) (Q := Q) (N := N) (vault := vault) now ds p q.live
+  let a : Port := ⟨{ p.v with deposits := p.v.deposits ++ ds, lamports := p.v.lamports + amt ds }, p.sent ++ ts, p.window, p.gap⟩
   have len := (since_timed h).all
-  let b : Port := ⟨{ a.v with inbox := a.v.deposits.length, exits := a.v.exits ++ es, root := root', settledAt := now }, a.sent, a.window⟩
+  let b : Port := ⟨{ a.v with inbox := a.v.deposits.length, exits := a.v.exits ++ es, root := root', settledAt := now }, a.sent, a.window, a.gap⟩
   have s : Acts H Q N vault now a [] b := .settle a a.v.deposits.length es root' q.live
     (by show p.v.inbox ≤ (p.v.deposits ++ ds).length; rw [q.taken, List.length_append]; omega) (Nat.le_refl _)
     (by rw [List.take_length]; show amt (p.v.exits ++ es) ≤ amt (p.v.deposits ++ ds); rw [amt_append, amt_append]; omega)
     (fun t ht => by
-      have : (p.sent ++ ds.map fun _ => now)[(p.v.deposits ++ ds).length]? = none := by simp [len]
+      have : (p.sent ++ ts)[(p.v.deposits ++ ds).length]? = none := by simp [len, tl]
       exact absurd (this.symm.trans ht) (by simp))
   obtain ⟨c, hc, claimed⟩ := claims (H := H) (Q := Q) (N := N) (vault := vault) now es p.v.exits b rfl q.paid enough
-  exact ⟨_, (sends now ds p q.live).trans (.one s claimed), ⟨q.live, rfl, hc⟩, rfl, rfl⟩
+  exact ⟨_, sent.trans (.one s claimed), ⟨q.live, rfl, hc⟩, rfl, rfl⟩
 
-#assert_std_axioms port_reached since_timed taken_or_returned port_solvent port_once tooth_an_entry_left_behind read_true ran_true below_is_a_port
+#assert_std_axioms port_reached since_timed counts_now taken_or_returned many_entries_stop_nobody tooth_many_entries_stop_a_vault_without_gaps port_solvent port_once tooth_an_entry_left_behind read_true ran_true below_is_a_port
 
 end PanZk.Zkvm.SolanaSquared.Book

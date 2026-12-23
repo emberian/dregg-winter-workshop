@@ -150,9 +150,9 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
     intro j x hx
     refine ⟨?_, ?_⟩
     · rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ handlers.map (·.2) from rfl,
-        List.getElem?_append_right (by show 11 ≤ fHandlers + (0 + j); simp only [fHandlers]; omega), List.getElem?_map,
+        List.getElem?_append_right (by show 12 ≤ fHandlers + (0 + j); simp only [fHandlers]; omega), List.getElem?_map,
         show fHandlers + (0 + j) - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts).length = j from by
-          show fHandlers + (0 + j) - 11 = j; simp only [fHandlers]; omega, hx]; rfl
+          show fHandlers + (0 + j) - 12 = j; simp only [fHandlers]; omega, hx]; rfl
     · have small : handlers.all (fun x => decide (x.1 < 256)) = true := by decide
       exact of_decide_eq_true (List.all_eq_true.mp small x (List.mem_of_getElem? hx))
   rcases dispatch (by decide) handlers 0 places (by decide) (fun x hx => of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) x hx)) _ ht h6 with a | a

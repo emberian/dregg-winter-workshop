@@ -81,7 +81,8 @@ variable (S : Sealing K M C E) (n t keys : Nat) (says : Nat → Word_ K M → Pr
 
 /-- One instruction of the queue in slot `now`. Only the first entry that is not resolved can be. -/
 inductive Turn (now : Nat) : Queue C E → Queue C E → Prop where
-  | post (q : Queue C E) (p : Post C E) : Turn now q { q with posts := q.posts ++ [(now, p)] }
+  /-- Its time is counted from slot `s`, which is this one or later (`Port.counts`, in `Boundary`). -/
+  | post (q : Queue C E) (p : Post C E) (s : Nat) (from_ : now ≤ s) : Turn now q { q with posts := q.posts ++ [(s, p)] }
   | pass (q : Queue C E) (s : Nat) (d : Deposit) (at_ : q.posts[q.outs.length]? = some (s, .clear d)) :
       Turn now q { q with outs := q.outs ++ [d] }
   | opened (q : Queue C E) (s : Nat) (to : Key) (l : Nat) (c : C) (e : E) (k : K) (m : M)

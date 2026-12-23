@@ -158,7 +158,9 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 * **A message runs as it is taken in.** The batch that takes a call either runs its message as the next transaction, with evidence that says it was ordered
   above and not signed here, or gives the lamports back (Lean `calls_answered`). That it could not run is a claim, which the committee checks
   or L1 establishes (`claim_run::stuck`).
-* **In time.** A vault has a window (`V_WINDOW`). No batch settles that leaves behind an entry older than that. So an entry made in slot `t` is taken in, or can
+* **In time.** A vault has a window (`V_WINDOW`). No batch settles that leaves behind an entry older than that. An entry is counted from the slot `t` it was made in, or
+  from `V_GAP` slots after the one before it is counted from, if that is later; the vault says which in `V_NEXT`, and the record in `D_SLOT`. So whoever sends many has them wait, and does not
+  stop the batches: a settler that takes an entry in `V_GAP` slots is never refused (`many_entries_stop_nobody`). An entry counted from slot `t` is taken in, or can
   be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`taken_or_returned`).
 * **Once.** An exit has one bit in its batch's record. A call that its program refuses has not happened, and waits. Whoever sends `INVOKE` pays for its compute.
 * **Who is calling.** The vault signs no call itself, because it owns the stakers' bonds. A program that has never heard of the ledger sees an ordinary signature
@@ -263,7 +265,7 @@ A vault opened with `Mempool { entries: true, .. }` takes entries of its queue a
   order that never landed stays shut (`unplaced_stays_sealed`). L1 takes the key and the message on `t` signatures against the commitment. An envelope that is not sound is refused on
   `t` signatures, and one nobody opened in `V_KEYS` slots is void by anybody's call. Both go back.
 * **What the holders can do** to a sound entry is open it or be silent until its time is over (`holders_open_or_are_silent`). The entries behind it wait as long, and keep their places.
-* **An entry is taken or returnable** by slot `t + window + keys + lease + wind`.
+* **An entry is taken or returnable** by slot `t + window + keys + lease + wind`, where `t` is the slot it is counted from.
 
 What it asks of a message is that its effect is fixed when it is posted (`a_law_there_is`). One that needs a leg of a verifier key's account does not run here: that account's holder picks the next
 commitment later (`tooth_a_leg_picked_later`). So such an account takes lamports in this kind of vault and does not act. The ledger's clock stands still too: only a tick moves it, and that

@@ -20,7 +20,7 @@ theorem freeze_acts {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (hk : k < 2 ^ 28) (
   subst h
   have live : P.v.frozen = false := hP.live (by unfold vw; places; exact Eq.symm ‹UInt64.ofNat 0 = p.inp 13›)
   have late : ((p.inp 35 + p.inp 33) + p.inp 34).toNat < (p.inp 3416).toNat := by assumption
-  refine ⟨clockAt (by assumption) (by assumption) (by assumption) (by assumption), ⟨{ P.v with frozen := true }, P.sent, P.window⟩,
+  refine ⟨clockAt (by assumption) (by assumption) (by assumption) (by assumption), ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩,
     .rest P [] _ (.windOut P.v live ?_) rfl rfl rfl, hP.freeze ?_ ?_ fun i h1 hi => ?_⟩
   · obtain ⟨b1, b2, b3⟩ := hP.bounds
     have e1 := hP.settled; have e2 := hP.lease; have e3 := hP.wind; have e4 := hP.early

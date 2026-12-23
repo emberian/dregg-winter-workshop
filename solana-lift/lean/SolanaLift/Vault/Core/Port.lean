@@ -46,6 +46,8 @@ structure Holds (P : Port) (L : UInt64) (f : Nat → UInt64) : Prop where
   exits : (f 29).toNat = amt P.v.exits
   left : (f 32).toNat = P.v.left
   few : P.v.deposits.length ≤ P.v.inbox + queue
+  /-- An entry is counted from the slot it was made in: this vault has a queue of its own size. -/
+  gap : P.gap = 0
   /-- The entries no batch took. -/
   waits : ∀ i to n t, P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some t → Entry P f i to n t
 
@@ -108,10 +110,10 @@ theorem Holds.ended {P : Port} {L : UInt64} {f : Nat → UInt64} (h : Holds P L 
 /-! ## The end begins -/
 
 theorem Holds.freeze {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Holds P L f) (l : L' = L) (e : g 1 = 1) (same : ∀ i, i ≠ 1 → i < vaultWords → g i = f i) :
-    Holds ⟨{ P.v with frozen := true }, P.sent, P.window⟩ L' g := by
+    Holds ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ L' g := by
   subst l
   have s : ∀ i, i ≠ 1 → i < 2112 → g i = f i := same
-  refine ⟨?_, e, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
+  refine ⟨?_, e, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, h.gap, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
   · rw [s 0 (by decide) (by decide)]; exact h.tag
   · rw [s 3 (by decide) (by decide)]; exact h.held
   · rw [s 2 (by decide) (by decide), s 3 (by decide) (by decide)]; exact h.rent
@@ -142,7 +144,7 @@ theorem Holds.deposit {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Hol
     (gb : dgF g (ent (f 24).toNat + 4) = b) (gn : g (ent (f 24).toNat + 12) = n) (gt : g (ent (f 24).toNat + 13) = t)
     (gs : g (ent (f 24).toNat + 14) = f 26 + n) (gd : g (ent (f 24).toNat + 15) = 1)
     (same : ∀ i, i < 2112 → i ≠ 3 → i ≠ 24 → i ≠ 26 → (i < ent (f 24).toNat ∨ ent (f 24).toNat + 16 ≤ i) → g i = f i) :
-    Holds ⟨{ P.v with deposits := P.v.deposits ++ [(b, n.toNat)], lamports := P.v.lamports + n.toNat }, P.sent ++ [t.toNat], P.window⟩ L' g := by
+    Holds ⟨{ P.v with deposits := P.v.deposits ++ [(b, n.toNat)], lamports := P.v.lamports + n.toNat }, P.sent ++ [t.toNat], P.window, P.gap⟩ L' g := by
   subst l
   have a := h.rent; have a3 := h.held; have a24 := h.made; have a25 := h.inbox; have a26 := h.sum; have aL := L'.toNat_lt; have sum62 := h.sum62
   have in_ : (f 25).toNat ≤ (f 24).toNat := by omega
@@ -157,7 +159,7 @@ theorem Holds.deposit {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Hol
   have s3 : (f 24 + 1).toNat = (f 24).toNat + 1 := by rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; omega
   have tk : ∀ i, i ≤ P.v.deposits.length → (P.v.deposits ++ [(b, n.toNat)]).take i = P.v.deposits.take i := fun i hi => List.take_append_of_le_length hi
   have all : amt (P.v.deposits ++ [(b, n.toNat)]) = amt P.v.deposits + n.toNat := by rw [amt_append]; simp [amt]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, fun i to m u hi hd hs => ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.gap, fun i to m u hi hd hs => ?_⟩
   · rw [low 0 (by decide) (by decide) (by decide) (by decide)]; exact h.tag
   · rw [low 1 (by decide) (by decide) (by decide) (by decide)]; exact h.frozen
   · rw [g3, s1, a3]
@@ -207,7 +209,7 @@ theorem Holds.deposit {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Hol
 theorem Holds.reclaim {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Holds P L f) {i m : Nat} {to : Dg} {a : UInt64} (hi : P.v.inbox ≤ i)
     (is : P.v.deposits[i]? = some (to, m)) (am : a.toNat = m) (rich : m ≤ P.v.lamports) (l : L' = L - a) (g3 : g 3 = f 3 - a) (gd : g (ent i + 15) = 0)
     (same : ∀ j, j < 2112 → j ≠ 3 → j ≠ 31 → j ≠ ent i + 15 → g j = f j) :
-    Holds ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window⟩ L' g := by
+    Holds ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ L' g := by
   subst l; subst am
   have r := h.rent; have a3 := h.held
   have lt := (List.getElem?_eq_some_iff.1 is).1
@@ -216,7 +218,7 @@ theorem Holds.reclaim {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Hol
   have s1 : (f 3 - a).toNat = (f 3).toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have s2 : (L - a).toNat = L.toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have low : ∀ j, j < 64 → j ≠ 3 → j ≠ 31 → g j = f j := fun j hj a b => same j (by omega) a b (by omega)
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, fun j to' m' u hj hd hs => ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, h.gap, fun j to' m' u hj hd hs => ?_⟩
   · rw [low 0 (by decide) (by decide) (by decide)]; exact h.tag
   · rw [low 1 (by decide) (by decide) (by decide)]; exact h.frozen
   · rw [g3, s1, a3]

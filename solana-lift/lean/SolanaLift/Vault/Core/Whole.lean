@@ -215,7 +215,7 @@ theorem Ran.handler {vm v : VmState} (R : Ran vm v) : v.getReg 0 = 0 ∧ argsAt 
 
 theorem Holds.congr {P : Port} {L L' : UInt64} {f f' : Nat → UInt64} (h : Holds P L f) (l : L' = L) (e : ∀ i, i < 2112 → f' i = f i) : Holds P L' f' := by
   subst l
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, h.gap, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
   · rw [e 0 (by decide)]; exact h.tag
   · rw [e 1 (by decide)]; exact h.frozen
   · rw [e 3 (by decide)]; exact h.held
@@ -303,9 +303,9 @@ theorem Ran.opens (R : Ran vm v) (op : (inputOf vm (argsAt vm + 1)).toNat = 0) :
   rw [hr] at c s e
   exact ⟨c, P, s, hP.congr (hv _ (by places; omega)) fun i hi => hv _ (by places; omega), e⟩
 
-/-- **A deposit.** -/
+/-- **A deposit**, in no earlier slot than what came before it. -/
 theorem Ran.deposits (R : Ran vm v) (op : (inputOf vm (argsAt vm + 1)).toNat = 1) {P : Port} {clock : Nat} (since : Since turbo Q N name clock P)
-    (hP : Holds P (inputOf vm (lamports V)) (vw (inputOf vm))) :
+    (hP : Holds P (inputOf vm (lamports V)) (vw (inputOf vm))) (on : clock ≤ (inputOf vm (dat A1)).toNat) :
     ClockAt (inputOf vm) A1 ∧ ∃ P', Acts turbo Q N name (inputOf vm (dat A1)).toNat P [] P' ∧ Holds P' (inputOf v (lamports V)) (vw (inputOf v)) := by
   obtain ⟨-, hk, a, r, t, ha', hr, h6, h9, h, hv⟩ := R.handler
   rw [op] at ha'
@@ -313,7 +313,7 @@ theorem Ran.deposits (R : Ran vm v) (op : (inputOf vm (argsAt vm + 1)).toNat = 1
   obtain ⟨l0, l1, l2⟩ := deposit_lens h6 hk h
   have at_ : argsAt vm = 4702 := by
     unfold argsAt; rw [← hr, acct_two l0 l1, l2]; rfl
-  obtain ⟨c, P', s, hP'⟩ := deposit_acts h6 h9 (by omega) (by omega) h since (by rw [hr]; exact hP)
+  obtain ⟨c, P', s, hP'⟩ := deposit_acts h6 h9 (by omega) (by omega) h since (by rw [hr]; exact hP) (by rw [hr]; exact on)
   rw [hr] at c s
   exact ⟨c, P', s, hP'.congr (hv _ (by places; omega)) fun i hi => hv _ (by places; omega)⟩
 

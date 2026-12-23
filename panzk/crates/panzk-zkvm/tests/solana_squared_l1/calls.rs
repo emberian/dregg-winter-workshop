@@ -183,7 +183,11 @@ fn a_message_is_taken_or_returned_in_time() {
     let ready = d.l.svm.clone();
     units(d.settle(&early));
     d.l.svm = ready;
-    d.l.svm.warp_to_slot(slot + WINDOW + 1);
+    d.l.svm.warp_to_slot(slot + ENTRY_GAP + WINDOW);
+    let ready = d.l.svm.clone();
+    units(d.settle(&early));
+    d.l.svm = ready;
+    d.l.svm.warp_to_slot(slot + ENTRY_GAP + WINDOW + 1);
     assert!(d.settle(&early).is_err());
 
     // One that gives it back settles, and the lamports are the desk's again, by anybody's claim, once.
@@ -197,4 +201,47 @@ fn a_message_is_taken_or_returned_in_time() {
     units(d.l.claim(&h, &exits, 0, 1_000_000));
     assert_eq!(d.l.svm.get_account(&d.desk).unwrap().lamports, held + 1_000_000);
     assert!(d.l.claim(&h, &exits, 0, 1_000_000).is_err());
+}
+
+/// A stranger sends more entries in one slot than a batch has room for, and the settler goes on (Lean `Boundary.many_entries_stop_nobody`). Without the gap between them the second batch here
+/// would leave behind an entry past its time, and so would every batch after it.
+#[test]
+fn many_entries_wait_and_stop_nobody() {
+    const ROOM: u64 = 4;
+    const SENT: u64 = 3 * ROOM;
+    let mut d = Desk::new();
+    let made = d.l.svm.get_sysvar::<solana_clock::Clock>().slot;
+    for _ in 0..SENT {
+        d.l.deposit(1, A);
+    }
+    let from: Vec<u64> = (0..SENT).map(|i| rd(&d.l.svm.get_account(&d.l.record(l1::DEPOSIT_SEED, i)).unwrap().data, l1::D_SLOT)).collect();
+    assert_eq!(from, (0..SENT).map(|i| made + ENTRY_GAP * i).collect::<Vec<_>>());
+    assert_eq!(d.l.vault_u64(l1::V_NEXT), made + ENTRY_GAP * SENT);
+
+    // The vault checks a quorum's word here, and not what the states are.
+    let mut state = d.genesis.commitment();
+    for (n, inbox) in (ROOM..=SENT).step_by(ROOM as usize).enumerate() {
+        // The last slot in which the entries before `inbox` may still be waiting.
+        d.l.svm.warp_to_slot(from[inbox as usize - 1] + WINDOW);
+        let of = |d: &Desk, inbox: u64| Header { prev_state: state, ..d.header([n as u8 + 1; 50], inbox, &[]) };
+        if inbox < SENT {
+            let (ready, short) = (d.l.svm.clone(), of(&d, inbox - 1));
+            d.l.svm.warp_to_slot(from[inbox as usize - 1] + WINDOW + 1);
+            assert!(d.settle(&short).is_err(), "a batch leaves behind an entry past its time");
+            d.l.svm = ready;
+        }
+        let h = of(&d, inbox);
+        units(d.settle(&h));
+        state = h.post_state;
+    }
+    assert_eq!(d.l.vault_u64(l1::V_INBOX), SENT);
+
+    // An entry made when nothing waits is counted from its own slot.
+    let now = d.l.svm.get_sysvar::<solana_clock::Clock>().slot;
+    d.l.deposit(1, A);
+    assert_eq!(rd(&d.l.svm.get_account(&d.l.record(l1::DEPOSIT_SEED, SENT)).unwrap().data, l1::D_SLOT), now);
+}
+
+fn rd(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }

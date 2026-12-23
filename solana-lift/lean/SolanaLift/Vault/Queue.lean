@@ -42,10 +42,13 @@ def vHolders := vKeys + 8
 def vHoldersN := vHolders + 32
 def vHoldersT := vHoldersN + 1
 def vEntries := vHoldersT + 1
-/-- The account's size: the fields, the digests of the last 256 settled batches, and the ledger's consensus (its tip, the least density, the stakes of
+/-- After the fields come the digests of the last 256 settled batches, and the ledger's consensus (its tip, the least density, the stakes of
 four epochs, the last certified statement, four renewals of its table, and the convicted weight in
-four tables), which none of these handlers reads. -/
-def vaultLen := vEntries + 1 + 32 * 256 + (38 + 4 + 8 + 4 * 40 + (8 + 32 + 8 + 32 + 8) + 4 * 16 + 4 * 8)
+four tables), which none of these handlers reads. Then how many slots lie between those of two entries at least, and the first that the next can be counted from (`Port.counts`). -/
+def vGap := vEntries + 1 + 32 * 256 + (38 + 4 + 8 + 4 * 40 + (8 + 32 + 8 + 32 + 8) + 4 * 16 + 4 * 8)
+def vNext := vGap + 8
+/-- The account's size. -/
+def vaultLen := vNext + 8
 
 def dIndex := 8
 def dAmount := 16
@@ -143,13 +146,24 @@ def eSum := shared + 816
 def eData := shared + 824
 def eChain := shared + 856
 def eResolved := shared + 888
+/-- The slot its waiting is counted from, and a word for the next one's. -/
+def eFrom := shared + 896
+def eNext := shared + 904
 
 /-- The words that handlers share end before those of a handler. -/
-example : eResolved + 8 ≤ own := by decide
+example : eNext + 8 ≤ own := by decide
 
 /-- The hash that goes on the chain of `chain` for an entry: `deposit_link`. -/
 def link (out chain index amount to kind data : E) : Stm := .all [
   putName 0 "SSQDLNK2", hash out [(lit (nameAt 0), 8), (chain, 32), (index, 8), (amount, 8), (to, 50), (kind, 8), (data, 32)]]
+
+/-- The slot that an entry made now is counted from, at `eFrom`: this one, or the first that the vault can count its next from. And the first for the one after it (`Port.counts`). -/
+def countF : Stm :=
+  let v := at_ eVault
+  .all [clock, put eFrom slotNow, .unless (le (field v vNext) slotNow) <| put eFrom (field v vNext),
+    put eNext (at_ eFrom), .unless (le (field v vGap) (.lit 0xffffffffffffffff - at_ eFrom)) <| put eNext (.lit 0xffffffffffffffff - field v vGap),
+    .st .b8 v (aData + vNext) (at_ eNext + field v vGap)]
+def fCount := 11
 
 def enqueueF : Stm :=
   let v := at_ eVault
@@ -176,7 +190,7 @@ def enqueueF : Stm :=
     .st .b8 r (d 0) (.lit (word "SSQDEPST")), .st .b8 r (d dIndex) (at_ eIndex), .st .b8 r (d dAmount) (at_ eAmount),
     copy 50 r (lit eTo) (d dTo) 0, copy 32 r (lit eChain) (d dChain) 0, .st .b8 r (d dSum) (at_ eSum),
     copy 32 r (lit eBack) (d dBack) 0, copy 32 r (at_ ePayer) (d dPayer) aKey, .st .b8 r (d dKind) (at_ eKind),
-    copy 32 r (lit eData) (d dData) 0, clock, .st .b8 r (d dSlot) slotNow,
+    copy 32 r (lit eData) (d dData) 0, .call fCount, .st .b8 r (d dSlot) (at_ eFrom),
     copyN (r + lit (d depositLen)) (at_ eMessage) (at_ eMessageLen),
     .st .b8 v (d vDeposits) (at_ eIndex + 1), .st .b8 v (d vDeposited) (at_ eSum),
     .unless (ne (at_ eResolved) 1) <| .st .b8 v (d vResolved) (at_ eIndex + 1) ++ copy 32 v (lit eChain) (d vChain) 0]

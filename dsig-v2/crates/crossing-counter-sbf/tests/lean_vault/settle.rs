@@ -222,9 +222,11 @@ fn a_header_is_the_checks() {
             assert_eq!(settle(&mut b, &Header { zoda: [1; 144], ..good }), Err(Some(636)));
         }
         // The entry left behind has waited too long, or not quite.
-        b.clock(301, 1_000);
+        let left = b.get(&sealed::entry(&b, good.inbox)).data;
+        let last = word(&left, D_SLOT) + word(&b.get(&b.vault).data, V_WINDOW);
+        b.clock(last + 1, 1_000);
         assert_eq!(settle(&mut b, &good), Err(Some(624)));
-        b.clock(300, 1_000);
+        b.clock(last, 1_000);
         settle(&mut b, &good).unwrap();
     }
 }

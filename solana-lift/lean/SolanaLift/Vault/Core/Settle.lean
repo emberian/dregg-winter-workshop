@@ -217,11 +217,11 @@ theorem Holds.settle {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Hold
     (lo : P.v.inbox ≤ e) (g25 : (g 25).toNat = e) (g27 : (g 27).toNat = amt (P.v.deposits.take e)) (g29 : (g 29).toNat = amt (P.v.exits ++ es))
     (g23 : (g 23).toNat = now) (n62 : now < 2 ^ 62) (gr : dgF g 4 = root)
     (same : ∀ i, i < 2112 → i ≠ 27 → i ≠ 29 → i ≠ 25 → i ≠ 23 → i ≠ 28 → (i < 4 ∨ 8 ≤ i) → g i = f i) :
-    Holds ⟨{ P.v with inbox := e, exits := P.v.exits ++ es, root := root, settledAt := now }, P.sent, P.window⟩ L' g := by
+    Holds ⟨{ P.v with inbox := e, exits := P.v.exits ++ es, root := root, settledAt := now }, P.sent, P.window, P.gap⟩ L' g := by
   subst l
   have few := h.few
   have low : ∀ i, i < 64 → i ≠ 27 → i ≠ 29 → i ≠ 25 → i ≠ 23 → i ≠ 28 → (i < 4 ∨ 8 ≤ i) → g i = f i := fun i hi => same i (by omega)
-  refine ⟨?_, ?_, ?_, ?_, gr, ?_, ?_, ?_, ?_, g23, by rw [g23]; exact n62, ?_, g25, ?_, ?_, g27, g29, ?_, by show P.v.deposits.length ≤ e + queue; omega, fun i to m u a hd hs => ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, gr, ?_, ?_, ?_, ?_, g23, by rw [g23]; exact n62, ?_, g25, ?_, ?_, g27, g29, ?_, by show P.v.deposits.length ≤ e + queue; omega, h.gap, fun i to m u a hd hs => ?_⟩
   · rw [low 0] <;> first | exact h.tag | decide
   · rw [low 1] <;> first | exact h.frozen | decide
   · rw [low 3] <;> first | exact h.held | decide

@@ -43,8 +43,8 @@ structure Mail (C E : Type) where
 /-- One instruction in slot `now`, with whom it pays. -/
 inductive Goes (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Mail C E → List (Dg × Nat) → Mail C E → Prop where
   | post (m : Mail C E) (x : Post C E) (back : Dg) (l : Nat) (live : m.p.v.frozen = false) :
-      Goes H Q N vault now m [] ⟨⟨{ m.p.v with deposits := m.p.v.deposits ++ [(back, l)], lamports := m.p.v.lamports + l }, m.p.sent ++ [now], m.p.window⟩,
-        { m.q with posts := m.q.posts ++ [(now, x)] }⟩
+      Goes H Q N vault now m [] ⟨⟨{ m.p.v with deposits := m.p.v.deposits ++ [(back, l)], lamports := m.p.v.lamports + l }, m.p.sent ++ [m.p.counts now], m.p.window, m.p.gap⟩,
+        { m.q with posts := m.q.posts ++ [(m.p.counts now, x)] }⟩
   /-- The first entry that waits becomes what its post allows. -/
   | resolve (m : Mail C E) (q' : Queue C E) (turn : Turn S n t keys says now m.q q') (same : q'.posts = m.q.posts) : Goes H Q N vault now m [] ⟨m.p, q'⟩
   /-- A batch takes resolved entries alone; a claim, a freeze, a reclaim and a way out take none. -/
@@ -53,8 +53,8 @@ inductive Goes (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : 
 
 /-- The two after some instructions, the last of them in slot `clock`. -/
 inductive Running (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Mail C E → Prop where
-  | opened (root : Dg) (lease wind window : Nat) :
-      Running H Q N vault 0 ⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0⟩, [], window⟩, ⟨[], []⟩⟩
+  | opened (root : Dg) (lease wind window gap : Nat) :
+      Running H Q N vault 0 ⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0⟩, [], window, gap⟩, ⟨[], []⟩⟩
   | then_ {clock : Nat} {m m' : Mail C E} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Running H Q N vault clock m)
       (g : Goes S n t keys says H Q N vault now m ps m') : Running H Q N vault now m'
 
@@ -70,11 +70,11 @@ structure Paired (S : Sealing K X C E) (n t keys : Nat) (says : Nat → Word_ K 
 
 theorem running_paired {clock : Nat} {m : Mail C E} (h : Running S n t keys says H Q N vault clock m) : Paired S n t keys says H Q N vault clock m := by
   induction h with
-  | opened root lease wind window => exact ⟨⟨0, Nat.le_refl _, .opened root 0 lease wind window⟩, .start, rfl, Nat.le_refl _⟩
+  | opened root lease wind window gap => exact ⟨⟨0, Nat.le_refl _, .opened root 0 lease wind window gap⟩, .start, rfl, Nat.le_refl _⟩
   | @then_ clock m m' ps now on _ g ih =>
     obtain ⟨c, le, port⟩ := ih.port
     cases g with
-    | post x back l live => exact ⟨⟨now, Nat.le_refl _, .then_ now (Nat.le_trans le on) port (.send _ back l live)⟩, .turn (.wait ih.queue on) (.post _ x), by simp [ih.slots], ih.resolved⟩
+    | post x back l live => exact ⟨⟨now, Nat.le_refl _, .then_ now (Nat.le_trans le on) port (.send _ back l live)⟩, .turn (.wait ih.queue on) (.post _ x _ (m.p.counts_from now)), by simp [ih.slots], ih.resolved⟩
     | resolve q' turn same =>
       refine ⟨⟨c, Nat.le_trans le on, port⟩, .turn (.wait ih.queue on) turn, by rw [same]; exact ih.slots, Nat.le_trans ih.resolved ?_⟩
       cases turn <;> simp
@@ -141,7 +141,7 @@ theorem silence_never_freezes {clock now margin : Nat} {m : Mail C E} (h : Runni
     ∃ q', Alone S keys now m.q q' ∧ q'.posts = m.q.posts ∧ (∃ c, c ≤ now ∧ Running S n t keys says H Q N vault c ⟨m.p, q'⟩) ∧
       amt m.p.v.exits ≤ amt (m.p.v.deposits.take q'.outs.length) ∧
       ∀ later es root', now ≤ later → later ≤ now + margin → amt (m.p.v.exits ++ es) ≤ amt (m.p.v.deposits.take q'.outs.length) →
-        let p' : Port := ⟨{ m.p.v with inbox := q'.outs.length, exits := m.p.v.exits ++ es, root := root', settledAt := later }, m.p.sent, m.p.window⟩
+        let p' : Port := ⟨{ m.p.v with inbox := q'.outs.length, exits := m.p.v.exits ++ es, root := root', settledAt := later }, m.p.sent, m.p.window, m.p.gap⟩
         Goes S n t keys says H Q N vault later ⟨m.p, q'⟩ [] ⟨p', q'⟩ ∧
           ∀ {last ps v'}, last ≤ later + m.p.v.lease + m.p.v.wind → Moves H Q N vault last p'.v ps v' → v'.frozen = false := by
   have pr := running_paired h
@@ -166,7 +166,7 @@ theorem l1_silence_never_freezes {clock now window : Nat} {m : Mail C E} (h : Ru
     (live : m.p.v.frozen = false) (rule : m.p.window = window + keys) :
     ∃ q', Alone S keys now m.q q' ∧ ∀ later root', now ≤ later → later ≤ now + window →
       Goes S n t keys says H Q N vault later ⟨m.p, q'⟩ []
-        ⟨⟨{ m.p.v with inbox := q'.outs.length, exits := m.p.v.exits ++ [], root := root', settledAt := later }, m.p.sent, m.p.window⟩, q'⟩ := by
+        ⟨⟨{ m.p.v with inbox := q'.outs.length, exits := m.p.v.exits ++ [], root := root', settledAt := later }, m.p.sent, m.p.window, m.p.gap⟩, q'⟩ := by
   obtain ⟨q', a, _, _, cov, all⟩ := silence_never_freezes h on live (margin := window) (by omega)
   exact ⟨q', a, fun later root' f t => (all later [] root' f t (by rw [List.append_nil]; exact cov)).1⟩
 
@@ -176,7 +176,7 @@ end Machine
 within the keys' nothing resolves it, and nothing settles without it. -/
 #tooth tooth_a_window_shorter_than_the_keys : ∀ {K X : Type} (S : Sealing K X Unit Unit) (keys window lease wind now l : Nat) (back root : Dg) (to : Key),
     window < now → now ≤ keys →
-    let m : Mail Unit Unit := ⟨⟨⟨[(back, l)], 0, [], root, 0, lease, wind, false, [], [], [], [], l⟩, [0], window⟩, ⟨[(0, .sealed to l () ())], []⟩⟩
+    let m : Mail Unit Unit := ⟨⟨⟨[(back, l)], 0, [], root, 0, lease, wind, false, [], [], [], [], l⟩, [0], window, 0⟩, ⟨[(0, .sealed to l () ())], []⟩⟩
     ∀ ps m', Goes S 3 1 keys (fun _ (_ : Word_ K X) => False) H Q N vault now m ps m' → m'.p.v.settledAt = 0 ∧ m'.q.outs = [] := by
   intro K X S keys window lease wind now l back root to past within m ps m' g
   have silent : ∀ w : Word_ K X, ¬ Mempool.Vouched 3 1 (fun _ (_ : Word_ K X) => False) w := fun w v => by

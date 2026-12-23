@@ -380,13 +380,13 @@ theorem escape_first {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0)
 
 theorem Holds.escape {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Holds P L f) {a : UInt64} {i : Nat} (rich : a.toNat ≤ P.v.lamports) (l : L' = L - a) (g3 : g 3 = f 3 - a)
     (g32 : (g 32).toNat = P.v.left + a.toNat) (same : ∀ i, i < 2112 → i ≠ 3 → i ≠ 32 → g i = f i) :
-    Holds ⟨{ P.v with escaped := (i, a.toNat) :: P.v.escaped, lamports := P.v.lamports - a.toNat }, P.sent, P.window⟩ L' g := by
+    Holds ⟨{ P.v with escaped := (i, a.toNat) :: P.v.escaped, lamports := P.v.lamports - a.toNat }, P.sent, P.window, P.gap⟩ L' g := by
   subst l
   have r := h.rent; have a3 := h.held
   have s1 : (f 3 - a).toNat = (f 3).toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have s2 : (L - a).toNat = L.toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have low : ∀ i, i < 64 → i ≠ 3 → i ≠ 32 → g i = f i := fun i hi a b => same i (by omega) a b
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, h.gap, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
   · rw [low 0] <;> first | exact h.tag | decide
   · rw [low 1] <;> first | exact h.frozen | decide
   · rw [g3, s1, a3]
@@ -477,7 +477,7 @@ theorem escape_acts {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) 
   rw [← hi] at op
   have fresh_ := links.fresh node lo up
   have some_ : 0 < (p.inp (k + 23)).toNat := Nat.pos_of_ne_zero fun e => n0 (UInt64.toNat_inj.mp e)
-  refine ⟨i, (p.inp (k + 23)).toNat, ⟨_, P.sent, P.window⟩, .rest P [(_, _)] _ (.escape P.v i _ (recOf p.inp k) none _ froz op ?_ some_ (by rw [fresh_, lam]; omega) (by omega) (by omega)) rfl rfl rfl,
+  refine ⟨i, (p.inp (k + 23)).toNat, ⟨_, P.sent, P.window, P.gap⟩, .rest P [(_, _)] _ (.escape P.v i _ (recOf p.inp k) none _ froz op ?_ some_ (by rw [fresh_, lam]; omega) (by omega) (by omega)) rfl rfl rfl,
     hP.escape (i := i) (a := p.inp (k + 23)) (by omega) ?_ ?_ ?_ fun j hj a b => ?_, by rw [hi, who], links.pay node lo up _, ?_, ?_, ?_, ?_, ?_⟩
   · rw [← who, ← lam]; exact .itself _ _ _ _ _ _ _ kind
   · places; far []; rw [s1]

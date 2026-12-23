@@ -10,7 +10,8 @@
 //! * A batch ([`Header`]) settles on a quorum of the committee over its digest, in order, from the
 //!   settled state. The vault itself checks that its lamports cover what the batch pays out.
 //! * A deposit may carry a message ([`POST`]), which runs below as its signers' own or goes back. No batch settles that leaves behind an entry older than
-//!   the vault's window ([`V_WINDOW`]; Lean `Boundary.taken_or_returned`).
+//!   the vault's window ([`V_WINDOW`]; Lean `Boundary.taken_or_returned`). Its waiting is counted from the slot it was made in, or [`V_GAP`] slots after the
+//!   entry before it is counted from: so many entries wait longer, and do not stop the batches (Lean `Boundary.many_entries_stop_nobody`).
 //! * An exit may be a call ([`INVOKE`], [`Call`]), made once, signed for the account that asked and never by the vault. [`READ`] says what the
 //!   settled ledger has.
 //! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]). One addressed to [`SETTLER`] is for the work of
@@ -204,8 +205,18 @@ pub const VAULT_LEN: usize = V_ENTRIES + 1;
 /// A batch's own record is no such evidence: it is there only when the batch pays an exit, and the last claim closes it. In a vault of the stakers the digest certified
 /// for a batch is at its place until the batch settles ([`crate::finality::certified_at`]).
 pub const HISTORY: usize = 256;
-/// The size of the vault's account. After the digests is its ledger's consensus ([`crate::samasika::V_TIP`]).
-pub const VAULT_SPACE: usize = crate::samasika::VAULT_END;
+/// After the digests is its ledger's consensus ([`crate::samasika::V_TIP`]), and then what the slots of its queue are counted by: how many lie between those of
+/// two entries at least, and the first that the next entry can be counted from ([`counts`]).
+pub const V_GAP: usize = crate::samasika::VAULT_END;
+pub const V_NEXT: usize = V_GAP + 8;
+/// The size of the vault's account.
+pub const VAULT_SPACE: usize = V_NEXT + 8;
+
+/// The slot that an entry made in slot `now` is counted from, and the vault's [`V_NEXT`] after it (Lean `Port.counts`).
+pub fn counts(gap: u64, next: u64, now: u64) -> (u64, u64) {
+    let from = now.max(next);
+    (from, from.saturating_add(gap))
+}
 
 pub fn settled_at(seq: u64) -> usize {
     VAULT_LEN + 32 * (seq % HISTORY as u64) as usize
@@ -236,7 +247,7 @@ pub const D_PAYER: usize = D_BACK + 32;
 /// The kind of the entry ([`crate::ledger_run::Crossing::kind`]) and its data ([`crate::ledger_run::carried`]).
 pub const D_KIND: usize = D_PAYER + 32;
 pub const D_DATA: usize = D_KIND + 8;
-/// The slot it was made in.
+/// The slot its waiting is counted from ([`counts`]).
 pub const D_SLOT: usize = D_DATA + 32;
 /// The message of a call follows.
 pub const DEPOSIT_LEN: usize = D_SLOT + 8;
@@ -263,8 +274,9 @@ pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body (zero: the stakers certify), lease slots,
 /// unbonding window, least bond, slots to the wind-out ([`V_WIND_SLOTS`]), the step ledger's name, slots an entry may wait, the [`Mempool`], and the slot
-/// of L1 in which the ledger's slot 0 begins (zero: this one) with the slots of L1 one of the ledger's has.
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL + 16;
+/// of L1 in which the ledger's slot 0 begins (zero: this one) with the slots of L1 one of the ledger's has, and the slots between two entries ([`V_GAP`]): as many as
+/// the vault's settler needs for one, for it is asked for no more than that.
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8 + MEMPOOL + 16 + 8;
 pub const MEMPOOL: usize = 8 + 32 + 1 + 1 + 1;
 
 /// What of a vault is about its queue: the vault's bytes from [`V_KEYS`] to [`VAULT_LEN`].

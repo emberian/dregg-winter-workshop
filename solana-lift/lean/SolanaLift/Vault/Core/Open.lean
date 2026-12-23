@@ -47,8 +47,8 @@ theorem open_acts {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (hk : k < 2 ^ 28) (af
   rw [big 62 (by decide)] at now62
   have e1 : (p.inp 3416).toNat = (g 3416).toNat := by rw [rest _ (by omega)]
   refine ⟨clockAt (by assumption) (by assumption) (by assumption) (by assumption), _,
-    .opened (dgF p.inp (k + 2)) (p.inp 3416).toNat (g (k + 19)).toNat (g (k + 20)).toNat (g (k + 18)).toNat, ?_, rfl, fun i hi => ?_⟩
-  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, fun i to m t _ hd => by simp at hd⟩
+    .opened (dgF p.inp (k + 2)) (p.inp 3416).toNat (g (k + 19)).toNat (g (k + 20)).toNat (g (k + 18)).toNat 0, ?_, rfl, fun i hi => ?_⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, fun i to m t _ hd => by simp at hd⟩
     all_goals (try unfold vw)
     all_goals (try places)
     · far []

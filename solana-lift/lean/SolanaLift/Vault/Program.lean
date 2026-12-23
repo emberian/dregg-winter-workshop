@@ -24,9 +24,9 @@ def handlers : List (Nat × Stm) := [
   (Crossing.opEscape, Crossing.escape), (Crossing.opReclaim, Crossing.reclaim)]
 
 /-- What more than one handler calls, or is long. -/
-def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF, Crossing.exitRootF, Settle.spanF]
+def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF, Crossing.exitRootF, Settle.spanF, countF]
 
-def fHandlers := 11
+def fHandlers := 12
 
 def tagAt := heap + 1176
 

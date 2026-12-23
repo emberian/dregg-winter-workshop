@@ -203,7 +203,7 @@ impl Devnet {
         // L1 can wind out a vault only when it can open its state, a step ledger's.
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_SLOTS, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &l1::Mempool::default().to_bytes(), &[0; 8], &1u64.to_le_bytes()].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes(), &l1::Mempool::default().to_bytes(), &[0; 8], &1u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(BOND_ACCOUNT), ro(Pubkey::default())];
         l.send(&[ix(accounts, data)], false, 400_000)?;
         let data = [&[l1::STAKER_BOND][..], &BOND.to_le_bytes(), &[0x5E; 32], l.operator.pubkey().as_ref()].concat();

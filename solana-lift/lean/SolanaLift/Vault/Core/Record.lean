@@ -52,13 +52,13 @@ structure Records (P : Port) (at_ : Nat → UInt64) (base : Nat) (r : Nat → UI
 def rw1 (g : Nat → UInt64) : Nat → UInt64 := fun i => g (dat A1 + i)
 
 theorem Holds.claim {P : Port} {L L' : UInt64} {f g : Nat → UInt64} (h : Holds P L f) {a : UInt64} {j : Nat} (rich : a.toNat ≤ P.v.lamports) (l : L' = L - a) (g3 : g 3 = f 3 - a)
-    (same : ∀ i, i < 2112 → i ≠ 3 → i ≠ 30 → g i = f i) : Holds ⟨{ P.v with claimed := j :: P.v.claimed, lamports := P.v.lamports - a.toNat }, P.sent, P.window⟩ L' g := by
+    (same : ∀ i, i < 2112 → i ≠ 3 → i ≠ 30 → g i = f i) : Holds ⟨{ P.v with claimed := j :: P.v.claimed, lamports := P.v.lamports - a.toNat }, P.sent, P.window, P.gap⟩ L' g := by
   subst l
   have r := h.rent; have a3 := h.held
   have s1 : (f 3 - a).toNat = (f 3).toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have s2 : (L - a).toNat = L.toNat - a.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))
   have low : ∀ i, i < 64 → i ≠ 3 → i ≠ 30 → g i = f i := fun i hi a b => same i (by omega) a b
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, h.few, h.gap, fun i to n t a b c => (h.waits i to n t a b c).congr (fun k hk => ?_) rfl .rfl⟩
   · rw [low 0 (by decide) (by decide) (by decide)]; exact h.tag
   · rw [low 1 (by decide) (by decide) (by decide)]; exact h.frozen
   · rw [g3, s1, a3]

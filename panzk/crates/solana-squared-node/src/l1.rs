@@ -424,6 +424,9 @@ const CHUNK: usize = 3_600;
 const CALL_UNITS: u32 = 400_000;
 /// How long before slot 0 a vault of many producers is opened.
 const STAKING_SLOTS: u64 = 300;
+/// Slots of L1 between two entries of the queue, from which each one's waiting is counted: a batch in the room `open` takes four of any kind, so the vault never asks for
+/// more than such a batch in 80 slots, whoever sends whatever.
+const ENTRY_GAP: u64 = 20;
 const HEAVY_UNITS: u32 = 1_400_000;
 const CRANK_UNITS: u32 = 1_350_000;
 /// Bytes of an account that a transaction has room for beside the path of its exit.
@@ -958,7 +961,7 @@ impl<R: L1Rpc> VaultClient<R> {
         // The ledger is a step ledger, whoever vouches for it, so the vault can end without its committee.
         // An entry of the queue may wait as long as a batch is waited for: then none settles without it. The ledger's clock is L1's, from `begins` or now on.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, manifest.wind_slots].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.vault_committee()?, &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &begins.to_le_bytes(), &manifest.slot_len.to_le_bytes()].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.vault_committee()?, &numbers, &execution, &manifest.lease_slots.to_le_bytes(), &vault::Mempool::default().to_bytes(), &begins.to_le_bytes(), &manifest.slot_len.to_le_bytes(), &ENTRY_GAP.min(manifest.lease_slots).to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         // Begun again after it was stopped, it goes on from what is there.
         let mut units = 0;

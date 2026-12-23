@@ -36,6 +36,7 @@ pub struct Terms {
     pub queue: Mempool,
     pub genesis: u64,
     pub slot_len: u64,
+    pub gap: u64,
 }
 
 impl Terms {
@@ -43,13 +44,13 @@ impl Terms {
         let mut state = [0; 50];
         state[..32].fill(0x51);
         let c = Handoff { instance: [0; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: members_root(&H, &sealed::keys(&members())), committee_size: 4, fault_bound: 1, quorum: 3 };
-        Terms { state, body: c.body(), lease: 200, least: 7, unbond: 9, wind: 300, execution: [6; 32], window: 100, queue: Mempool::default(), genesis: 0, slot_len: 2 }
+        Terms { state, body: c.body(), lease: 200, least: 7, unbond: 9, wind: 300, execution: [6; 32], window: 100, queue: Mempool::default(), genesis: 0, slot_len: 2, gap: 3 }
     }
     pub fn data(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
         [
             &[OPEN][..], &NAME, &MINT, &self.state, &self.body, &n(self.lease), &n(self.unbond), &n(self.least), &n(self.wind), &self.execution, &n(self.window), &self.queue.to_bytes(), &n(self.genesis),
-            &n(self.slot_len),
+            &n(self.slot_len), &n(self.gap),
         ]
         .concat()
     }
@@ -122,7 +123,7 @@ fn a_vault_is_opened_once_and_as_it_says() {
         f(&mut t);
         assert!(open(&mut unopened(), &t).is_ok(), "{what}");
     }
-    let no: [(&str, fn(&mut Terms), u64); 19] = [
+    let no: [(&str, fn(&mut Terms), u64); 21] = [
         ("a window that outlasts what accounts say", |t| t.unbond = 2 * 63 * (1 << 14), 523),
         ("a quorum larger than the committee", |t| t.body[112] = 5, 503),
         ("a quorum that two halves have", |t| t.body[112] = 2, 503),
@@ -131,6 +132,8 @@ fn a_vault_is_opened_once_and_as_it_says() {
         ("no lease", |t| t.lease = 0, 505),
         ("no bond", |t| t.least = 0, 506),
         ("no window", |t| t.window = 0, 507),
+        ("no gap between entries", |t| t.gap = 0, 524),
+        ("a gap longer than the window", |t| t.gap = t.window + 1, 524),
         ("a window without end", |t| t.window = MAX_WIND_SLOTS + 1, 507),
         ("a ledger's name, and no end", |t| t.wind = 0, 508),
         ("an end too far", |t| t.wind = MAX_WIND_SLOTS, 509),
@@ -169,7 +172,14 @@ fn a_deposit_is_the_next_entry() {
     deposit(&mut b, 3_000_000, who(1), Some(who(2))).unwrap();
     assert_eq!((of_vault(&b, V_DEPOSITS), of_vault(&b, V_RESOLVED), of_vault(&b, V_DEPOSITED), b.get(&b.vault).lamports), (2, 2, 8_000_000, rent + 8_000_000));
     let r = b.get(&sealed::entry(&b, 1)).data;
-    assert_eq!((&r[D_BACK..D_PAYER], word(&r, D_SUM), word(&r, D_SLOT)), (who(2).as_ref(), 8_000_000, 100));
+    // The second entry of a slot is counted from a gap after the first, and one made after that from its own slot.
+    assert_eq!((&r[D_BACK..D_PAYER], word(&r, D_SUM), word(&r, D_SLOT), of_vault(&b, V_NEXT)), (who(2).as_ref(), 8_000_000, 103, 106));
+    for (now, from) in [(105, 106), (110, 110), (u64::MAX - 1, u64::MAX - 1), (7, u64::MAX)] {
+        b.clock(now, 1_000);
+        deposit(&mut b, 1, who(1), None).unwrap();
+        let i = of_vault(&b, V_DEPOSITS) - 1;
+        assert_eq!((word(&b.get(&sealed::entry(&b, i)).data, D_SLOT), of_vault(&b, V_NEXT)), (from, from.saturating_add(3)));
+    }
     assert_eq!(deposit(&mut b, 0, who(1), None), Err(Some(30)));
     let a = depositing(&b);
     let mut long = to(&who(1));

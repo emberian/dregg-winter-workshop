@@ -43,6 +43,9 @@ structure Held (P : Port) (rent : Nat) (g : GuestMem) (a : Nat) : Prop where
   lease : ∃ x, dw g a Life.vLease = some x ∧ x.toNat = P.v.lease
   wind : ∃ x, dw g a vWindSlots = some x ∧ x.toNat = P.v.wind
   window : ∃ x, dw g a vWindow = some x ∧ x.toNat = P.window
+  gap : ∃ x, dw g a vGap = some x ∧ x.toNat = P.gap
+  /-- The first slot that the next entry can be counted from. -/
+  next : ∃ x, dw g a vNext = some x ∧ ∀ now, P.counts now = max now x.toNat
   root : ∃ x : Nat → UInt64, (∀ i, i < 4 → dw g a (vState + 8 * i) = some (x i)) ∧ dg4 x = P.v.root
   lamports : ∃ x, wd g (a + aLamports) = some x ∧ x.toNat = rent + P.v.lamports
 
@@ -108,7 +111,7 @@ def was (r o : Nat) : V := .old .b8 r (aData + o)
 
 /-- The words of a port that are as they were. -/
 def keeps (s : Sym) (r : Nat) (l : List Nat) : Bool := l.all fun o => Sym.look .b8 r (aData + o) s.cells = some (was r o) && aData + o + 8 ≤ room r
-def fields : List Nat := [vDeposits, vDeposited, vInbox, vTaken, vExited, vReclaimed, vEscaped, vSettled, vLease, vWindSlots, vWindow, vState, vState + 8, vState + 16, vState + 24]
+def fields : List Nat := [vDeposits, vDeposited, vInbox, vTaken, vExited, vReclaimed, vEscaped, vSettled, vLease, vWindSlots, vWindow, vGap, vNext, vState, vState + 8, vState + 16, vState + 24]
 
 theorem kept_word {ε : Env} {U : List Nat} {s : Sym} {u : GuestMem} (K : Holds ε U s u) {r : Nat} (hr : r ∈ U) {l : List Nat} (h : keeps s r l = true) {o : Nat} (ho : o ∈ l) {x : UInt64}
     (e : dw ε.g0 (ε.base r) o = some x) : dw u (ε.base r) o = some x := by
@@ -122,7 +125,7 @@ theorem kept_word {ε : Env} {U : List Nat} {s : Sym} {u : GuestMem} (K : Holds 
 /-- **A freeze is the model's**, in the slot the runtime told, and writes the vault's one byte. -/
 theorem freeze_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (h : freeze.eval S statements (n + 1) d g = .ok g')
     {P : Port} {rent : Nat} (hV : Held P rent g (A 0)) : c = 1 ∧ ∃ now, Clock S now ∧
-      Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window⟩ rent g' (A 0) ∧
+      Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ rent g' (A 0) ∧
       (∀ x, ¬ (heap ≤ x.toNat ∧ x.toNat < heap + 32768) → x.toNat ≠ A 0 + (aData + vFrozen) → (memOf g').byte x = (memOf g).byte x) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have c1 : c = 1 := count_first (N := 1) B (by decide) h
   subst c1
@@ -178,7 +181,7 @@ theorem freeze_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d 
   · exact .rest P [] _ (.windOut P.v live (by omega)) rfl rfl rfl
   · have go : ∀ {o : Nat}, o ∈ fields → ∀ {p : UInt64 → Prop}, (∃ x, dw g (A 0) o = some x ∧ p x) → ∃ x, dw g' (A 0) o = some x ∧ p x := fun ho _ ⟨x, e, q⟩ => ⟨x, kw _ ho x e, q⟩
     refine ⟨?_, go (by decide) hV.made, go (by decide) hV.sum, go (by decide) hV.inbox, go (by decide) hV.taken, go (by decide) hV.exited, go (by decide) hV.reclaimed, go (by decide) hV.escaped,
-      go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, ?_, ?_⟩
+      go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, go (by decide) hV.gap, go (by decide) hV.next, ?_, ?_⟩
     · have := K.field (w := .b1) (r := 1) (o := aData + vFrozen) (v := .low .b1 (.lit 1)) m1 (by decide) (by decide +kernel) (y := _) (by rw [e0, show ε.at_ 1 (aData + vFrozen) = .ofNat (A 0 + (aData + vFrozen)) by show UInt64.ofNat (ε.base 1 + _) = _; rw [b1]]; exact hV.frozen)
       rw [show ε.at_ 1 (aData + vFrozen) = .ofNat (A 0 + (aData + vFrozen)) by show UInt64.ofNat (ε.base 1 + _) = _; rw [b1]] at this
       rw [this]; show some (lowOf .b1 1) = some 1; exact congrArg some (by decide +kernel)
@@ -260,8 +263,8 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
     {who : Nat → Nat} (hw : who = id ∨ who = payerToo) (q : Same 4 A who) {P : Port} {rent now : Nat} (hV : Held P rent g (A 0)) (k : Kept' P.v)
     (hrec : (∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 1) dIndex = some i → IsEntry P g (A 1) i.toNat)
     (there : ∃ i, dw g (A 1) dIndex = some i) (key : ∃ x : Nat → UInt64, ∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = some (x j)) (pay : ∃ y, wd g (A 2 + aLamports) = some y) :
-    c = 4 ∧ ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window⟩ ∧
-      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window⟩ rent g' (A 0) ∧
+    c = 4 ∧ ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ ∧
+      Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' (A 0) ∧
       (∃ x : Nat → UInt64, (∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = some (x j)) ∧ dg4 x = to) ∧
       ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have c4 : c = 4 := count_first (N := 4) B (by decide) h
@@ -332,7 +335,7 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
       rwa [b1] at this
     have go : ∀ {o : Nat}, o ∈ fields.erase vReclaimed → ∀ {p : UInt64 → Prop}, (∃ x, dw g (A 0) o = some x ∧ p x) → ∃ x, dw g' (A 0) o = some x ∧ p x := fun ho _ ⟨x, e, q⟩ => ⟨x, kw _ ho x e, q⟩
     refine ⟨?_, go (by decide) hV.made, go (by decide) hV.sum, go (by decide) hV.inbox, go (by decide) hV.taken, go (by decide) hV.exited, ⟨_, after mem.1 b1 (by decide) lr r1, ?_⟩,
-      go (by decide) hV.escaped, go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, ?_, ⟨_, after mem.1 b1 (by decide) ll v1, ?_⟩⟩
+      go (by decide) hV.escaped, go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind, go (by decide) hV.window, go (by decide) hV.gap, go (by decide) hV.next, ?_, ⟨_, after mem.1 b1 (by decide) ll v1, ?_⟩⟩
     · have z := hV.frozen
       exact (after mem.1 b1 (by decide) lf z).trans (congrArg some (old b1 z))
     · show ((was 1 vReclaimed).val ε + (was 2 dAmount).val ε).toNat = _
@@ -361,7 +364,7 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
 /-- **A `WIND_OUT` that the deployed program takes is the model's freeze**, and the vault's account in the memory that the machine ends with is the frozen port. -/
 theorem vault_freezes {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
     (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
-      ∃ now, Clock S now ∧ Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window⟩ rent v.mem (A 0)) := by
+      ∃ now, Clock S now ∧ Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ rent v.mem (A 0)) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
   refine ⟨m, c, A, L, D, l, B, fun t P rent hV => ?_⟩
   obtain ⟨n, m', r, fin⟩ := r _ freeze (by simp only [handlers, List.mem_cons, true_or, or_true]) t
@@ -377,8 +380,8 @@ theorem vault_reclaims {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build 
       ∀ {P : Port} {rent now : Nat}, Held P rent m (A 0) → Kept' P.v →
       ((∀ j, j < 4 → ∀ x, wd m (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd m (D + l + 8 * j) = some y → x = y) → ∀ i, dw m (A 1) dIndex = some i → IsEntry P m (A 1) i.toNat) →
       (∃ i, dw m (A 1) dIndex = some i) → (∃ x : Nat → UInt64, ∀ j, j < 4 → wd m (A 2 + (aKey + 8 * j)) = some (x j)) → (∃ y, wd m (A 2 + aLamports) = some y) →
-      ∃ i to n, Acts H Q N vault now P [(to, n)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window⟩ ∧
-        Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window⟩ rent v.mem (A 0) ∧
+      ∃ i to n, Acts H Q N vault now P [(to, n)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩ ∧
+        Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩ rent v.mem (A 0) ∧
         ∃ y y', wd m (A 2 + aLamports) = some y ∧ wd v.mem (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
   refine ⟨m, c, A, L, D, l, B, fun t who hw q P rent now hV k hrec there key pay => ?_⟩
