@@ -3,7 +3,7 @@
 //!
 //! The programs are in `artifacts` (`scripts/emit-all solift/last-proof`), or where `LAST_PROOF` says.
 
-use dsig_lastproof::prover::{Plan, prove};
+use dsig_lastproof::prover::{Plan, prove, prove_in};
 use dsig_lastproof::run::Run;
 use litesvm::LiteSVM;
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -39,16 +39,19 @@ impl Chain {
     /// The units the check took, or those it had taken when it found the proof wrong (the program then reads address `0xdead00000000`,
     /// where nothing is). Any other end is a panic.
     fn check(&mut self, statement: &[u8], proof: &[u8]) -> Result<u64, u64> {
+        self.end(statement, proof).map_err(|log| {
+            assert!(log.contains("reading 8 bytes at address 0xdead00000000"), "{log}");
+            log.split(" consumed ").nth(1).and_then(|l| l.split(' ').next()).unwrap().parse().unwrap()
+        })
+    }
+    /// The units the check took, or the log of the transaction that failed.
+    fn end(&mut self, statement: &[u8], proof: &[u8]) -> Result<u64, String> {
         let data = [&[0u8; 64][..], statement, proof].concat();
         self.svm.set_account(PROOF, Account { lamports: 1 << 40, data, owner: PROGRAM, executable: false, rent_epoch: u64::MAX }).unwrap();
         let ix = Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new_readonly(PROOF, false)], data: vec![] };
         self.svm.expire_blockhash();
         let tx = Transaction::new_signed_with_payer(&[ix], Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
-        self.svm.send_transaction(tx).map(|r| r.compute_units_consumed).map_err(|e| {
-            let log = e.meta.logs.join("\n");
-            assert!(log.contains("reading 8 bytes at address 0xdead00000000"), "{log}");
-            log.split(" consumed ").nth(1).and_then(|l| l.split(' ').next()).unwrap().parse().unwrap()
-        })
+        self.svm.send_transaction(tx).map(|r| r.compute_units_consumed).map_err(|e| e.meta.logs.join("\n"))
     }
 }
 
@@ -70,7 +73,12 @@ fn run_of(k: usize) {
         std::fs::write(p, &proof).unwrap();
     }
     let units = chain.check(&run.statement(), &proof).expect("a good proof");
-    println!("2^{k} values: {units} units, {} B of proof, {} transactions of 3,600 B, proved in {took:.2?}", proof.len(), proof.len().div_ceil(3_600));
+    println!(
+        "2^{k} values: {units} units, {} B of proof ({} siblings read together), {} transactions of 3,600 B, proved in {took:.2?}",
+        proof.len(),
+        (proof.len() - plan.bytes) / 32,
+        proof.len().div_ceil(3_600)
+    );
 
     assert!(units <= LIMIT, "{units} units are more than a transaction may take");
 
@@ -112,6 +120,62 @@ fn a_table_that_is_not_a_run() {
     println!("stopped after: cells {cell}, rows {row}, the end {end}; a run takes {whole}");
     // The cells' check comes first, then the rows', and the ends are in the last comparison.
     assert!(cell < row && row < whole / 2 && end > whole - 1_000);
+}
+
+/// Openings of a round's rows that are not the one the drawn places have. In each every digest sent is a node of the tree.
+#[test]
+fn rows_not_opened_as_drawn() {
+    let dir = artifacts();
+    let plan = Plan::read(&std::fs::read_to_string(dir.join("last-proof-6.plan")).unwrap()).unwrap();
+    let mut chain = Chain::new(&std::fs::read(dir.join("last-proof-6.so")).unwrap());
+    let run = Run::sample(6);
+    let proof = prove(&plan, &run);
+    chain.check(&run.statement(), &proof).expect("a good proof");
+    // The siblings read together: one fewer, one more, the first one last. The program reads the sibling that is missing where the
+    // account's data has ended, which the machine does not let it do.
+    let fixed = plan.bytes;
+    assert!(proof.len() >= fixed + 64 && (proof.len() - fixed) % 32 == 0);
+    let log = chain.end(&run.statement(), &proof[..proof.len() - 32]).expect_err("the last sibling missing");
+    assert!(log.contains("account data too small"), "{log}");
+    let mut refused = |p: &[u8], what: &str| assert!(chain.check(&run.statement(), p).is_err(), "{what}");
+    refused(&[&proof[..], &[0u8; 32]].concat(), "32 bytes after the last sibling");
+    refused(&[&proof[..], &proof[proof.len() - 32..]].concat(), "the last sibling twice");
+    refused(&[&proof[..fixed], &proof[fixed + 32..], &proof[fixed..fixed + 32]].concat(), "the first sibling last");
+    for (i, r) in plan.rounds.iter().enumerate() {
+        let (at, (row, path)) = (plan.rows_at(i), plan.row(i));
+        let rows = at + r.t;
+        let whole = row + path;
+        // Two rows in each other's place, each with its number and its own siblings.
+        let mut p = proof.clone();
+        p.swap(at, at + 1);
+        let (first, second) = p[rows..rows + 2 * whole].split_at_mut(whole);
+        first.swap_with_slice(second);
+        refused(&p, "two rows out of the order of their places");
+        // A row said to answer another draw, a draw answered twice, a number no draw has.
+        let mut p = proof.clone();
+        p.swap(at, at + 1);
+        refused(&p, "two rows with each other's numbers");
+        let mut p = proof.clone();
+        p[at + 1] = p[at];
+        refused(&p, "one draw answered by two rows");
+        for none in [r.t as u8, 255] {
+            let mut p = proof.clone();
+            p[at + r.t - 1] = none;
+            refused(&p, "a number that is no draw's");
+        }
+        // A row read twice in place of its neighbour.
+        let mut p = proof.clone();
+        p.copy_within(rows..rows + whole, rows + whole);
+        refused(&p, "one row in two places");
+    }
+    // Proofs made with the rows in another order: every row is a drawn one and every sibling is the tree's, so each hash agrees.
+    let orders: [fn(&mut Vec<(usize, usize)>); 3] = [|_| (), |d| d.sort_by(|a, b| b.cmp(a)), |d| {
+        d.sort();
+        d.swap(7, 8)
+    }];
+    for order in orders {
+        refused(&prove_in(&plan, &run, &mut |_, _| (), &order), "rows in an order that is not that of their places");
+    }
 }
 
 #[test]

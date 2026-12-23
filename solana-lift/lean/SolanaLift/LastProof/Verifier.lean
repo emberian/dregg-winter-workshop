@@ -12,6 +12,11 @@ ends with a fault otherwise. It keeps its work in the heap and writes nothing to
 nothing taken in between makes it `sha256(s)`. The trees are of SHA-256 too: Solana charges it as it charges Keccak, and a prover's
 processor has instructions for it. A challenge in `E` is six fields of 40 bits of `s`, each modulo `p`: no value of
 a coordinate is likelier than `(1 + 2^-9) / p`.
+
+**The rows of a round** are opened together, as `Dsig.LastProof.Multiproof.opened` says: `fQueries + i` draws the places, reads the rows in
+the order of their places, takes each `own` levels up by its own siblings (`fPath`), and `fMerge` takes them the last `m` levels as one row
+of nodes, reading the siblings it lacks from `pool`, which starts where the plan's part of the proof ends. The program ends with a fault
+unless the last sibling read is the last bytes of the account.
 -/
 
 namespace SolanaLift.LastProof
@@ -42,14 +47,18 @@ def fWord := 17
 def fRootPower := 18
 def fMulAdd := 19
 def fRound6 := 20
+def fMerge := 21
 /-- The queries of round `i` are function `fQueries + i`. -/
-def fQueries := 21
+def fQueries := 22
 
 def heap : Nat := 0x300000000
 /-- The transcript's digest, and eight bytes more that a read of the last field may touch. -/
 def state : Nat := heap
 def slices : Nat := heap + 64
-def digest : Nat := heap + 96
+/-- Where the next sibling of those read together lies. -/
+def pool : Nat := heap + 96
+
+def ld8 (d s : Reg) (o : Int16) : Insn := .ldx .b1 d s o
 
 /-- `sol_sha256`: the digest of the `r2` slices at `r1`, to `r3`. -/
 def callHash : Code := .ops [.callSyscall 0x11f49d86]
@@ -68,17 +77,44 @@ def challengeF : Code := .ops <|
   [const r2 (.ofNat state), const r3 0xffffffffff] ++
   (List.range 6).flatMap fun i => [ld64 r0 r2 (i16 (5 * i)), and r0 r3, modp r0, st32 r1 (i16 (4 * i)) r0]
 
-/-- `fPath`: the leaf whose digest is at `digest` has index `r1` under the node of that index at `r4`, by the `r3` nodes at `r2`. -/
+/-- `fPath`: the node at `r4`, at place `r1`, becomes the node `r3` levels above it, by the `r3` siblings at `r2`. -/
 def pathF : Code :=
   .seq (.ops [mov r6 r1, mov r7 r2, mov r8 r3, mov r9 r4, const r1 (.ofNat slices), movi r0 32, st64 r1 8 r0, st64 r1 24 r0]) <|
-  .seq (.loop
-    (.seq [const r1 (.ofNat slices), const r3 (.ofNat digest), mov r4 r3, mov r5 r7, mov r0 r6, andi r0 1] <|
-     .seq (.unless ⟨.eq, r0, .imm 0⟩ [mov r4 r7, mov r5 r3]) <|
-     .seq [st64 r1 0 r4, st64 r1 16 r5, movi r2 2] <| .seq callHash
+  .unless ⟨.eq, r8, .imm 0⟩ <| .loop
+    (.seq [const r1 (.ofNat slices), mov r4 r9, mov r5 r7, mov r0 r6, andi r0 1] <|
+     .seq (.unless ⟨.eq, r0, .imm 0⟩ [mov r4 r7, mov r5 r9]) <|
+     .seq [st64 r1 0 r4, st64 r1 16 r5, movi r2 2, mov r3 r9] <| .seq callHash
       [rsh r6 1, addi r7 32, addi r8 (-1)])
+    ⟨.ne, r8, .imm 0⟩
+
+/-- `fMerge`: the nodes from `r1` up to `r2`, each 40 bytes, its place and its digest, with room for one more, climb `r3` levels together
+(`Dsig.LastProof.Multiproof.levels`) by the siblings at `pool`, and each node they come to is the node of its place among those at `r4`.
+
+In a level `r6` is the node read and `r7` where the node above it is written, which is never past the node read; a digest is written once
+both digests under it are hashed. A node at an even place whose successor is at the next place is hashed with it. The node after the last
+is given a place that follows none. -/
+def mergeF : Code :=
+  -- the frame: the nodes' end, the commitment, the first node
+  let node : Code :=
+    -- `r0` the place, `r4` and `r5` the left and the right digest, `r3` the bytes of `pool` read
+    .seq [ld64 r0 r6 0, mov r4 r6, addi r4 8, mov r5 r9, movi r3 32, mov r2 r0, andi r2 1] <|
+    .seq (.unless ⟨.eq, r2, .imm 0⟩ [mov r5 r4, mov r4 r9]) <|
+    .seq (.unless ⟨.ne, r2, .imm 0⟩ <| .seq [ld64 r1 r6 40, addi r1 (-1)] <|
+      .unless ⟨.ne, r1, .reg r0⟩ [mov r5 r6, addi r5 48, movi r3 0, addi r6 40]) <|
+    .seq [add r9 r3, rsh r0 1, st64 r7 0 r0, const r1 (.ofNat slices), st64 r1 0 r4, st64 r1 16 r5, movi r2 2, mov r3 r7, addi r3 8] <|
+    .seq callHash [addi r6 40, addi r7 40, ld64 r0 fp (-8)]
+  .seq (.ops [st64 fp (-8) r2, st64 fp (-16) r4, st64 fp (-24) r1, mov r8 r3, const r0 (.ofNat pool), ld64 r9 r0 0,
+    const r1 (.ofNat slices), movi r0 32, st64 r1 8 r0, st64 r1 24 r0]) <|
+  .seq (.unless ⟨.eq, r8, .imm 0⟩ <| .loop
+    (.seq [ld64 r1 fp (-8), movi r0 (-1), st64 r1 0 r0, ld64 r6 fp (-24), mov r7 r6, mov r0 r1] <|
+     .seq (.loop node ⟨.lt, r6, .reg r0⟩) [st64 fp (-8) r7, addi r8 (-1)])
     ⟨.ne, r8, .imm 0⟩) <|
-  .seq [lsh r6 5, add r9 r6, const r3 (.ofNat digest)] <|
-  .all <| (List.range 4).map fun i => .seq [ld64 r0 r3 (i16 (8 * i)), ld64 r4 r9 (i16 (8 * i))] (require ⟨.eq, r0, .reg r4⟩)
+  .seq [const r0 (.ofNat pool), st64 r0 0 r9, ld64 r6 fp (-24), ld64 r7 fp (-8), ld64 r8 fp (-16)] <|
+  .loop
+    (.seq [ld64 r1 r6 0, lsh r1 5, add r1 r8] <|
+     .seq (.all <| (List.range 4).map fun i => .seq [ld64 r0 r6 (i16 (8 + 8 * i)), ld64 r4 r1 (i16 (8 * i))] (require ⟨.eq, r0, .reg r4⟩))
+      [addi r6 40])
+    ⟨.lt, r6, .reg r7⟩
 
 /-- A temporary element of a function's frame. -/
 def frame (i : Nat) : List Insn := [mov r1 fp, addi r1 (-(24 * Int32.ofNat (i + 1)))]
@@ -232,20 +268,38 @@ structure Places where
   values : Nat
   /-- The rows' points of the code, a word each. -/
   points : Nat
+  /-- The drawn places, a word each: `place · 2^8 + number + 1`. -/
+  drawn : Nat
+  /-- The rows' nodes, for `fMerge`. -/
+  nodes : Nat
 
-/-- The queries of round `i`. Each: its index from the digest, eight to a digest; the row's digest; its path; the row's combination; its
-point. In the last round the combination is compared with the polynomial that was sent, at `final`. -/
-def queriesF (p : Plan) (i cap rows final : Nat) (w : Places) : Code :=
+/-- The rows of round `i`, whose part of the proof is at `at_`: a byte a row, the number of the draw it answers, then the rows, each with
+its own siblings. The places are drawn first, eight to a digest. A row's place with its number is more than that of the row before, so
+the rows are the drawn ones, in the one order that has their places increasing. Each row: its digest, to its node; its own path; its
+combination; its point. In the last round the combination is compared with the polynomial that was sent, at `final`. Then the nodes
+climb together to the commitment at `cap`. -/
+def queriesF (p : Plan) (i cap at_ final : Nat) (w : Places) : Code :=
   let r := p.rounds[i]!
   let len := p.rowBytes i
+  let own := Plan.own r
   let last := i + 1 = p.rounds.length
-  -- `r6` the row, `r7` the query, `r8` the index
-  .seq [const r6 (.ofNat rows), movi r7 0] <|
-  .loop (.all
+  -- the row's node, at `d`
+  let node (d : Reg) : List Insn := [mov d r7, muli d 40, const r0 (.ofNat w.nodes), add d r0]
+  .seq [movi r7 0] <|
+  .seq (.loop (.all
     [ .ops [mov r0 r7, andi r0 7], .unless ⟨.ne, r0, .imm 0⟩ (.call fNext),
-      .ops [mov r0 r7, andi r0 7, lsh r0 2, const r1 (.ofNat state), add r1 r0, ld32 r8 r1 0, andi r8 (Int32.ofNat (2 ^ r.D - 1))],
-      .ops [const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1, const r3 (.ofNat digest)], callHash,
-      .seq [mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat len), movi r3 (Int32.ofNat (r.D - r.cap)), const r4 (.ofNat cap)] (.call fPath),
+      .ops [mov r0 r7, andi r0 7, lsh r0 2, const r1 (.ofNat state), add r1 r0, ld32 r8 r1 0, andi r8 (Int32.ofNat (2 ^ r.D - 1)), lsh r8 8,
+        mov r1 r7, lsh r1 3, const r0 (.ofNat w.drawn), add r1 r0, addi r7 1, add r8 r7, st64 r1 0 r8] ])
+    ⟨.ne, r7, .imm (Int32.ofNat r.t)⟩) <|
+  -- `r6` the row, `r7` its number in the proof, `r8` its place, `r9` the place and number of the row before
+  .seq [const r6 (.ofNat (at_ + r.t)), movi r7 0, movi r9 0] <|
+  .seq (.loop (.all
+    [ .ops [const r1 (.ofNat at_), add r1 r7, ld8 r1 r1 0], require ⟨.lt, r1, .imm (Int32.ofNat r.t)⟩,
+      .ops [lsh r1 3, const r0 (.ofNat w.drawn), add r1 r0, ld64 r8 r1 0], require ⟨.gt, r8, .reg r9⟩,
+      .ops ([mov r9 r8, rsh r8 8] ++ node r3 ++
+        [addi r3 8, const r1 (.ofNat slices), st64 r1 0 r6, const r0 (.ofNat len), st64 r1 8 r0, movi r2 1]), callHash,
+      .seq ([mov r1 r8, mov r2 r6, addi r2 (Int32.ofNat len), movi r3 (Int32.ofNat own)] ++ node r4 ++ [addi r4 8]) (.call fPath),
+      .ops (node r1 ++ [mov r0 r8, rsh r0 (Int32.ofNat own), st64 r1 0 r0]),
       .ops [mov r1 r7, muli r1 24, const r0 (.ofNat w.values), add r1 r0, mov r2 r6, const r3 (.ofNat w.table)],
       if i = 0 then .seq [movi r4 (Int32.ofNat (2 ^ r.k / 4))] (.call fDotBase)
       else .seq [st64 fp (-8) r1, mov r2 r6, movi r3 (Int32.ofNat (2 ^ r.k))] <| .seq (.call fCanon)
@@ -258,7 +312,8 @@ def queriesF (p : Plan) (i cap rows final : Nat) (w : Places) : Code :=
         .all <| (List.range 3).map fun j => .seq [ld64 r0 r1 (i16 (8 * j)), ld64 r3 fp (-40 + 8 * i16 j)] (require ⟨.eq, r0, .reg r3⟩)
       else .ops [],
       .ops [addi r6 (Int32.ofNat (len + Plan.pathBytes r)), addi r7 1] ])
-    ⟨.ne, r7, .imm (Int32.ofNat r.t)⟩
+    ⟨.ne, r7, .imm (Int32.ofNat r.t)⟩) <|
+  .seq [const r1 (.ofNat w.nodes), const r2 (.ofNat (w.nodes + 40 * r.t)), movi r3 (Int32.ofNat r.m), const r4 (.ofNat cap)] (.call fMerge)
 
 /-- The whole check. The functions of the queries come out beside it, and where the products of three end. -/
 def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
@@ -266,6 +321,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let k := p.k
   let one ← constant 1
   let naught ← constant 0
+  put (.ops [const r1 (.ofNat pool), const r0 (.ofNat (proofAt + p.bytes)), st64 r1 0 r0])
   -- The statement and the commitment.
   put (.ops (const r1 (.ofNat state) :: (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r1 (i16 (8 * i)) r0])))
   take statementAt 96
@@ -364,7 +420,10 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
   let mut cap := cap0
   let mut batches : List (Nat × Nat × Nat × Nat × Nat) := []
   let table ← room (2 ^ ((p.rounds.map (·.k)).foldl max p.fin))
-  let wvalues ← room ((p.rounds.map (·.t)).foldl max 0)
+  let most := (p.rounds.map (·.t)).foldl max 0
+  let wvalues ← room most
+  let drawn ← room ((most + 2) / 3)
+  let nodes ← room ((5 * (most + 1) + 2) / 3)
   let mut final := 0
   for i in [0:p.rounds.length] do
     let rd := p.rounds[i]!
@@ -396,7 +455,7 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     take a 8
     put (.seq [const r1 (.ofNat state), ld64 r0 r1 0, const r2 (.ofNat (2 ^ p.grind - 1)), and r0 r2] (require ⟨.eq, r0, .imm 0⟩))
     a := a + 8
-    fs := fs ++ [queriesF p i cap a final ⟨table, wvalues, points⟩]
+    fs := fs ++ [queriesF p i cap a final ⟨table, wvalues, points, drawn, nodes⟩]
     put (.call (fQueries + i))
     if (p.rounds[i + 1]?).isSome then
       let g ← room 1
@@ -535,6 +594,8 @@ def mainG (p : Plan) (name : List UInt64) : Gen (List Code × Nat) := do
     addTo weight weight acc
   mulTo sent sent weight
   same sent claim
+  -- The last sibling read is the end of the account's data, whose length is the word before it.
+  put (.seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩))
   return (fs, cubes + 192 * threes)
 
 /-- Eight little-endian words of the plan's name, padded; the digest it starts from is not hashed, being the program's own constant. -/
@@ -546,7 +607,7 @@ def nameWords (p : Plan) : List UInt64 :=
 def verifier (p : Plan) : List Code × Nat :=
   let ((fs, ends), b) := (mainG p (nameWords p)).run {}
   ([.seq (.all b.code.toList) [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
-    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6] ++ fs,
+    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF] ++ fs,
     b.next - heap)
 
 end SolanaLift.LastProof

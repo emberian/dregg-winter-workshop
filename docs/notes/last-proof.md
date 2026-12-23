@@ -96,12 +96,13 @@ proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convent
 
 | Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
 |---|---|---|---|---|
-| 64 | 578,085 | 55,040 B | 16 tx | 0.08M |
-| 256 | 662,920 | 64,784 B | 18 tx | 0.32M |
-| 1,024 | 863,858 | 87,232 B | 25 tx | 1.27M |
-| 32,768 | 1,364,893 | 143,304 B | 40 tx | 40.7M |
+| 64 | 576,934 | 52,559 B | 15 tx | 0.08M |
+| 256 | 666,774 | 63,647 B | 18 tx | 0.32M |
+| 1,024 | 865,391 | 84,783 B | 24 tx | 1.27M |
+| 32,768 | 1,363,394 | 138,440 B | 39 tx | 40.7M |
 
-The units are of a statement with nearly every bit set, which costs about 10,000 more than a sparse one; the last row is 35,107 under a transaction's limit.
+The units are of a statement with nearly every bit set, which costs about 10,000 more than a sparse one; the last row is 36,606 under a transaction's limit.
+A proof's length depends on the places its rows are drawn at, by a few hundred bytes.
 
 A row of the table is 2,048 cells, each a digit below five: 192 for a value, 192 for its quotient, and three for each of 384 carries. Nothing in the
 identity asks for bits, only that no coefficient reach the prime, so one check of degree six says every cell is a digit, and a carry costs three cells where it
@@ -110,13 +111,42 @@ cost seven. The table of 32,768 products is `2^26` cells; it was `2^27`.
 * **Lean, proved** (`Dsig/LastProof`): the product identity over digits read modulo two; the table; both sum-checks against any prover; `accepted_run`: when
   the checks pass and the opening is true of the committed table, the digits are a run between the public ends, or the coins fell in one of six cases whose
   shares are bounded and sum to under `2^-170`.
+  `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would have alone.
 * **Lean, the program** (`SolanaLift/LastProof`): the field, the transcript, the paths and the whole check as sBPF, assembled and read back by trjitt's loader and verifier.
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused;
-  tables with a cell that is no digit, or a row that is no product, are stopped by the check meant for them.
+  tables with a cell that is no digit, or a row that is no product, are stopped by the check meant for them; so are rows in another order, under
+  another draw's number or sent twice, and siblings missing, added or moved.
 
 Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
 evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet).
 The trees' digests are 32 bytes of SHA-256.
+
+### Rows opened together
+
+The rows a round reads were opened one by one: each brought its whole path to the commitment, and at 32,768 products paths and commitments were 88,672
+of 143,304 bytes. Near the top of a tree the paths of 55 rows run through the same nodes. So the rows are now sent in the order of their places, each
+climbs alone only as far as two rows seldom meet, and from there the nodes in hand climb together: two that are siblings are hashed with each other, and
+a node reads a sibling only when it is not in hand (`Dsig.LastProof.Multiproof.level`). The siblings read together are the end of the proof.
+
+* `opened_paths`: an accepted opening gives every row the path it would have alone, to the node of the commitment above it, whatever the hash. What
+  holds of rows opened one by one holds of these.
+* `opened_tree`: a tree's own rows and siblings are accepted. `read_length`, `above_increasing`: no sibling is read that is in hand.
+* A row carries the number of the draw it answers, and the program takes the rows in one order only (place, then draw). The claims the rows make are
+  combined by the powers of a challenge in the order they come, so the order may not be the prover's to choose; a proof made in another order has every
+  hash right and is refused (`rows_not_opened_as_drawn`).
+
+Measured at 32,768 products, each line with the program Lean writes for it:
+
+| Commitments, in digests | Levels climbed together | Units | Proof | Uploads |
+|---|---|---|---|---|
+| 64, then 32 | none: rows one by one, as it was | 1,364,893 | 143,304 B | 40 |
+| 64, then 32 | 5, the plan in the tree | 1,363,394 | 138,440 B | 39 |
+| 128, then 64 | 4, then 3 | 1,350,966 | 141,768 B | 40 |
+| 8 | 8, 7, 7, 6, 6 | 1,382,972 | 136,680 B | 38 |
+| 1, the roots | 11, 10, 10, 9, 9 | 1,385,851 | 135,176 B | 38 |
+
+Each plan draws other places, so lines differ by a few hundred bytes of chance. It saves 5 to 8 KB of 143 and no units worth the name: one hash in
+twenty-five is saved, and keeping the nodes in order costs about as much. It does not make room for a faster code.
 
 ## The prover
 
@@ -153,10 +183,10 @@ program Lean writes for that plan.
 
 | Rates of the first and second code | One core | Memory | Units | Proof | Uploads |
 |---|---|---|---|---|---|
-| `2^-5`, `2^-7` | 29.1 s | 14.4 GB | 1,251,291 | 130,984 B | 37 |
-| `2^-4`, `2^-6`, the plan in the tree | 17.4 s | 7.4 GB | 1,364,893 | 143,304 B | 40 |
-| `2^-3`, `2^-5` | 11.5 s | 3.8 GB | 1,549,634 | 162,792 B | 46 |
-| `2^-2`, `2^-4` | 8.2 s | 2.1 GB | 1,919,787 | 202,376 B | 57 |
+| `2^-5`, `2^-7` | 29.1 s | 14.4 GB | 1,251,034 | 127,255 B | 36 |
+| `2^-4`, `2^-6`, the plan in the tree | 17.4 s | 7.4 GB | 1,363,394 | 138,440 B | 39 |
+| `2^-3`, `2^-5` | 11.5 s | 3.8 GB | 1,542,206 | 155,398 B | 44 |
+| `2^-2`, `2^-4` | 8.2 s | 2.1 GB | 1,905,765 | 190,975 B | 54 |
 
 One transaction holds the first two. The last two need the check split over two transactions, with its state kept in an account between them, which the
 program does not do yet. On the 22 loaded threads the plan in the tree took a quarter of the one core's time; what a quiet machine of sixteen cores gives

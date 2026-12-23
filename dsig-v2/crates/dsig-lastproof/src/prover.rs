@@ -17,6 +17,8 @@ pub struct Round {
     pub d: usize,
     pub t: usize,
     pub cap: usize,
+    /// The levels below the commitment that the rows read climb together.
+    pub m: usize,
 }
 
 /// A plan's file, as `solana-lift-last-proof` writes it.
@@ -36,13 +38,32 @@ impl Plan {
         let words: Vec<&str> = lines.next()?.split_whitespace().collect();
         let num = |i: usize| words.get(i).and_then(|w| w.parse::<usize>().ok());
         let mut rounds = vec![];
-        for r in words.get(7..)?.chunks(5) {
-            let [_, k, d, t, cap] = r else { return None };
-            rounds.push(Round { k: k.parse().ok()?, d: d.parse().ok()?, t: t.parse().ok()?, cap: cap.parse().ok()? });
+        for r in words.get(7..)?.chunks(6) {
+            let [_, k, d, t, cap, m] = r else { return None };
+            rounds.push(Round { k: k.parse().ok()?, d: d.parse().ok()?, t: t.parse().ok()?, cap: cap.parse().ok()?, m: m.parse().ok()? });
         }
         let bytes = lines.next()?.strip_prefix("bytes ")?.parse().ok()?;
         let name: Vec<u64> = lines.next()?.strip_prefix("name ")?.split_whitespace().filter_map(|w| w.parse().ok()).collect();
         Some(Plan { k: num(2)?, fin: num(4)?, grind: num(6)?, rounds, bytes, name: name.try_into().ok()? })
+    }
+    /// The bytes of a row read in round `i`, and of the siblings it climbs alone by.
+    pub fn row(&self, i: usize) -> (usize, usize) {
+        let r = &self.rounds[i];
+        ((if i == 0 { 4 } else { 24 }) << r.k, 32 * (r.d - r.cap - r.m))
+    }
+    /// Where the rows read in round `i` begin in the proof, at the numbers of their draws: `SolanaLift.LastProof.Plan.roundAt i` and
+    /// what the round sends before its rows.
+    pub fn rows_at(&self, i: usize) -> usize {
+        let n = ROW + self.k;
+        let mut at = (32 << self.rounds[0].cap) + 24 + (6 * 24 * n + 24) + (3 * 24 * self.k + 5 * 24);
+        for (j, r) in self.rounds.iter().enumerate().take(i + 1) {
+            at += 2 * 24 * r.k + self.rounds.get(j + 1).map_or(24 << self.fin, |s| (32 << s.cap) + 24) + 8;
+            if j < i {
+                let (row, path) = self.row(j);
+                at += r.t * (1 + row + path);
+            }
+        }
+        at
     }
 }
 
@@ -253,12 +274,33 @@ impl Committed {
         let top = self.tree.len() - 1;
         (0..self.tree[top].len()).flat_map(|i| self.tree[top][self.place(top, i)]).collect()
     }
-    fn open(&self, i: usize, out: &mut Vec<u8>) {
-        let (dim, at) = (1usize << self.log, self.place(0, i));
-        let row: Vec<u32> = (0..self.words).map(|w| self.rows[((at >> self.log) * self.words + w) * dim + at % dim]).collect();
-        out.extend(bytes_of(&row));
-        for (l, level) in self.tree[..self.tree.len() - 1].iter().enumerate() {
-            out.extend(level[self.place(l, (i >> l) ^ 1)]);
+    /// The rows at `places`, each followed by the siblings of the first `own` levels of its path, to `out`. To `pool`, the siblings read
+    /// when their nodes then climb together to the commitment: `Dsig.LastProof.Multiproof.readAll`. A node at an even place followed by
+    /// the node at the next place needs none.
+    fn open(&self, places: &[usize], own: usize, out: &mut Vec<u8>, pool: &mut Vec<u8>) {
+        let dim = 1usize << self.log;
+        for i in places {
+            let at = self.place(0, *i);
+            let row: Vec<u32> = (0..self.words).map(|w| self.rows[((at >> self.log) * self.words + w) * dim + at % dim]).collect();
+            out.extend(bytes_of(&row));
+            for (l, level) in self.tree[..own].iter().enumerate() {
+                out.extend(level[self.place(l, (i >> l) ^ 1)]);
+            }
+        }
+        let mut nodes: Vec<usize> = places.iter().map(|i| i >> own).collect();
+        for (l, level) in self.tree.iter().enumerate().take(self.tree.len() - 1).skip(own) {
+            let mut above = vec![];
+            let mut rest = &nodes[..];
+            while let [i, after @ ..] = rest {
+                rest = after;
+                if i % 2 == 0 && rest.first() == Some(&(i + 1)) {
+                    rest = &rest[1..];
+                } else {
+                    pool.extend(level[self.place(l, i ^ 1)]);
+                }
+                above.push(i / 2);
+            }
+            nodes = above;
         }
     }
 }
@@ -458,6 +500,13 @@ pub fn prove(plan: &Plan, run: &Run) -> Vec<u8> {
 /// As `prove`; `told` is given each part as it ends, and the seconds it took. A part whose name starts with a space is within the part
 /// told after it.
 pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> Vec<u8> {
+    prove_in(plan, run, told, &|drawn| drawn.sort())
+}
+
+/// As `prove_timed`, with the rows of each round sent in the order `order` leaves the drawn `(place, number of the draw)` in. The program
+/// takes one order, that of `sort`: in any other the rows and every sibling are still the tree's, and the claims they make are combined
+/// with other powers of the round's challenge.
+pub fn prove_in(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64), order: &dyn Fn(&mut Vec<(usize, usize)>)) -> Vec<u8> {
     let mut clock = Clock { told, last: std::time::Instant::now() };
     let (k, n) = (plan.k, ROW + plan.k);
     assert_eq!(run.table.len(), 1 << n);
@@ -599,6 +648,8 @@ pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> V
     };
     let (mut f, mut weight): (Vec<E>, Vec<E>) = (vec![], vec![]);
     let mut vars = n;
+    // The siblings the rows of a round read together, which end the proof.
+    let mut pool = vec![];
     for (i, rd) in plan.rounds.iter().enumerate() {
         let mut alpha = vec![];
         for _ in 0..rd.k {
@@ -661,16 +712,21 @@ pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> V
         };
         let nonce = (0u64..).find_map(|b| (b << 18..(b + 1) << 18).into_par_iter().find_first(good)).unwrap();
         wire.send(&nonce.to_le_bytes());
-        let mut read = vec![];
+        let mut drawn = vec![];
         for q in 0..rd.t {
             if q % 8 == 0 {
                 wire.next();
             }
             let at = q % 8 * 4;
-            let index = u32::from_le_bytes(wire.state[at..at + 4].try_into().unwrap()) as usize & ((1 << rd.d) - 1);
-            tree.open(index, &mut wire.out);
-            read.push(index);
+            drawn.push((u32::from_le_bytes(wire.state[at..at + 4].try_into().unwrap()) as usize & ((1 << rd.d) - 1), q));
         }
+        // The rows in the order of their places, and of their draws where two are of one place; before them, the number of each one's draw.
+        order(&mut drawn);
+        assert_eq!(wire.out.len(), plan.rows_at(i));
+        wire.out.extend(drawn.iter().map(|(_, q)| *q as u8));
+        let read: Vec<usize> = drawn.iter().map(|(index, _)| *index).collect();
+        assert_eq!(tree.tree.len() - 1, rd.d - rd.cap);
+        tree.open(&read, rd.d - rd.cap - rd.m, &mut wire.out, &mut pool);
         if let Some(c) = next {
             let g = wire.draw();
             // γ at the random point, γ^(q + 2) at row `q`: `eq` of the powers of the row's point, which is a word.
@@ -720,5 +776,6 @@ pub fn prove_timed(plan: &Plan, run: &Run, told: &mut dyn FnMut(&str, f64)) -> V
     }
     clock.part("the other rounds");
     assert_eq!(wire.out.len(), plan.bytes, "the proof's length and the plan's");
+    wire.out.extend(pool);
     wire.out
 }
