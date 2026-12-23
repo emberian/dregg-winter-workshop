@@ -93,6 +93,7 @@ impl WireWriter {
     }
 
     /// An Authmesh object: its bushel word, then its 50-byte name.
+    #[cfg(feature = "full")]
     pub fn target(&mut self, target: &dregg_authmesh::Target) {
         self.raw(&target.bytes());
     }
@@ -126,6 +127,7 @@ impl<'a> WireReader<'a> {
     }
 
     /// The bytes of [`WireWriter::target`].
+    #[cfg(feature = "full")]
     pub fn target(&mut self) -> Result<dregg_authmesh::Target, WireError> {
         let bushel = self.u64()?;
         Ok(dregg_authmesh::Target::new(bushel, dregg_authmesh::ObjectName(self.arr()?)))

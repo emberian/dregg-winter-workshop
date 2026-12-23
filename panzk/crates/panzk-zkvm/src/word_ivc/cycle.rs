@@ -172,6 +172,9 @@ pub fn tab_steps(copies: usize) -> Result<StepProgram, WordIvcError> {
 /// `PanZk.Zkvm.CycleTab.ports`, written by `CycleTabEmit.lean` after it
 /// compares the `tab_step.wprog` beside it with `tabStepWprg`.
 pub const TAB_STEP_PORTS: &[u8] = include_bytes!("../../artifacts/tab_step.ports");
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabStepProg`, the whole tab
+/// escrow step with its refusal reason (`43,132 B`), emitted by `panzk-cycle-tab-emit`.
+pub const TAB_STEP_WPROG_BYTES: &[u8] = include_bytes!("../../artifacts/tab_step.wprog");
 
 /// Decode the `WPRT` v3 bytes of `PanZk.Zkvm.CycleTab.encodePorts`: magic,
 /// version, the numbers of state-in, state-out, published and fixed words
@@ -236,7 +239,7 @@ pub fn ports_from_lean(bytes: &[u8]) -> Result<(Ports, Vec<HashPort>), StepError
 /// every satisfying trace under these ports is one call of `tabStep`. A
 /// caller gives the state and the seven argument words.
 pub fn tab_step() -> Result<StepProgram, WordIvcError> {
-    class_step(crate::bushel_host::TAB_STEP_WPROG_BYTES, TAB_STEP_PORTS)
+    class_step(TAB_STEP_WPROG_BYTES, TAB_STEP_PORTS)
 }
 
 /// A compiled bushel operation as a cycle program: the `WPRG` bytes Lean

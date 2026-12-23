@@ -1413,9 +1413,7 @@ pub const TAB_STEP_NCELLS: usize = 12;
 /// a loader pins it rather than inferring it from the port count.
 pub const TAB_STEP_NVARS: usize = 22;
 
-/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabStepProg`, the whole tab
-/// escrow step with its refusal reason (`43,132 B`), emitted by `panzk-cycle-tab-emit`.
-pub const TAB_STEP_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_step.wprog");
+pub use crate::word_ivc::cycle::TAB_STEP_WPROG_BYTES;
 
 /// Pinned SHA-256 hex digest of [`TAB_STEP_WPROG_BYTES`].
 pub const TAB_STEP_WPROG_SHA256: &str =

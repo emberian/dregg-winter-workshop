@@ -5537,6 +5537,7 @@ impl SemVmProgram {
 
     /// Of a proof under [`SemBinPcsPolicy::keccak`], for an L1 program: its opening's parameters, and where in its transcript the
     /// statement's words ([`SemVmStatement`]) and the root are.
+    #[cfg(feature = "full")]
     pub(crate) fn keccak_form<E: SemField>(
         &self,
         stmt: &SemVmStatement,
