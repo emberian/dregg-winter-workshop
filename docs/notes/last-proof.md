@@ -264,8 +264,9 @@ was not measured.
    table holds; `chain_of_hashed`, `draw_of_hashed`: calls one after another are the transcript's, and the word it draws is the table's at that place;
    `fillPerm_perm`: the rows of a permutation can be filled for every state. That is 114,000 rows for 3,000 permutations (*count*). Not built: the
    sum-check over cells that sums `hashDefect` (only its first count, `hash_point`), whose last claims are the table at places moved by a lane's rotation;
-   the fixed cell that switches a row's own product off, without which a hashing row cannot be among the rows `accepted_wired` speaks of; the prover and
-   the program for both; and the steps reading their absorbed and drawn words at these rows' addresses.
+   the rows' check with the fixed cell that switches a hashing row's own product off (`rowDefectR`: its equation and its count are proved, and the
+   check of `accepted_wired` does not use it yet, so a hashing row cannot be among the rows it speaks of); the prover and the program for both; and
+   the steps reading their absorbed and drawn words at these rows' addresses.
 2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
    over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
 3. **Settlement by it.** The L1 program would take a check's statement from this program's state account (owner, name, the word "checked", the
