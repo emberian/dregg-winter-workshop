@@ -2,43 +2,33 @@ import Dsig.Compiler.SlabDsl
 import PanZk.Pool.CoReceiptFillSlabEmit
 
 /-!
-# Pure-Keccak `UniformPlan` `BlindVC` + Zero-Hop-Leak `CapFold` in `SlabDsl` (`SlabM`, `SLBC` v2)
+# A credential and a delegated capability in one circuit (`panzk_zkvm::uniform_blind_vc`)
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, compact
-`SLBC` v2 (`UniformRowBlock` Keccak bank) emitter, negative caveat-escalation / impossible-range
-teeth, and machine-checked soundness theorems for `panzk_zkvm::uniform_blind_vc`:
+The holder of a credential proves, against public roots, all of the following. Every hash is one
+block of `TurboSHAKE256`.
 
-1. **1-Block `TurboSHAKE256` Blinded Attribute Leaf + Issuer PQ Key & Accumulator Binding:**
-   * `vcAttrLeaf = TurboSHAKE256("DRGVC/ATTR/v1" || schema_id || issuer_epoch || issuer_pk_digest || attrs[0..6] || holder_blind[0..3])[0..32]`
-     (`133 B ≤ 135 B`, strictly 1 `Keccak-p[1600,12]` block, zero Poseidon2).
-   * Authenticates `vcAttrLeaf` at exact leaf index `cred_leaf_idx < 4 ^ dCred` inside the issuer's
-     `ML-DSA-44`-attested 4-ary `TurboSHAKE256` credential accumulator (`cred_root`).
-2. **Selective Attribute Disclosure & Zero-Knowledge Range Predicate:**
-   * Enforces exact bit-masked selective disclosure across all `6` credential attributes
-     (`disclose_mask` bit `i = 1 → disclosed_attrs[i] = attrs[i]`; bit `i = 0 → disclosed_attrs[i] = 0`).
-   * Enforces overflow-free unsigned natural-number range predicate
-     `range_lo ≤ attrs[0] ≤ range_hi` (`assertLeW`).
-   * Optional scope-bound pseudonym/nullifier
-     `vcScopeNullifier = TurboSHAKE256("DRGVC/SCOPE/v1" || schema_id || holder_blind || scope)[0..32]`
-     (`78 B ≤ 135 B`, 1 block), gated by `has_scope` (`[0,0,0,0]` in unlinkable fresh mode).
-3. **Zero-Hop-Leak `CapFold` Delegation Attenuation (`hops` Masked Hops, `dReg` 4-Ary Registry):**
-   * Binds a pinned root capability `vcCapDigest root_cap = cap_root_digest` (`124 B ≤ 135 B`).
-   * Folds `hops` masked attenuation steps (`active_i ∈ {0, allOnes}`): active hops verify parent
-     hash-chain linkage, strict overflow-free caveat monotonicity (`budget`, `offset`,
-     `offset + budget`, `expiry`, and `ops` subset), and unrevoked (`flag = 0`) membership in the
-     4-ary grant registry `reg_root`; inactive passthrough hops preserve the running capability and
-     skip the registry root check, keeping the hop count `k ≤ hops` completely hidden.
-4. **Salted `DRGLINK/BUS/v1` Multi-ZKP Bus-Port Binding:**
-   * Optionally binds `bus_port_commit = TurboSHAKE256("DRGLINK/BUS/v1" || bus_schema || attr_leaf || leaf_holder || eff_budget || eff_ops || bus_salt)[0..32]`
-     (`134 B ≤ 135 B`, 1 block), sharing the exact `DRGLINK/BUS/v1` wire format with `DRGPOOL5`
-     `CoReceipt` proofs and `.zolean` theorem receipts.
-5. **Compact `SLBC` v2 `UniformRowBlock` Keccak Bank:**
-   * All `K = 4 + dCred + hops * (2 + dReg)` `Keccak-p[1600,12]` permutations (`300` chi-rows each)
-     live in ONE contiguous `UniformRowBlock` (`count = K`, `stride = 325`), letting `WordAndCo`
-     fold all `K * 300` Keccak rows in closed form during verification (`< 10 ms` verify and `> 10×`
-     smaller `.slbc` descriptor!).
+* **The credential is the issuer's.** `vcAttrLeaf` commits to the schema, the issuer's epoch and key
+  digest, six attributes and a blinding factor; it is a leaf of the issuer's 4-ary tree of depth
+  `dCred` with root `cred_root`.
+* **Some attributes.** Attribute `i` is public when bit `i` of `disclose_mask` is set; otherwise its
+  public word is `0`. Attribute `0` lies in `[range_lo, range_hi]` as a natural number.
+* **A pseudonym for a scope**, when `has_scope` is set: `vcScopeNullifier` of the schema, the
+  blinding factor and the scope. Otherwise the public words are `0`.
+* **A capability.** A root capability with public digest `cap_root_digest` leads to the effective
+  one in at most `hops` steps. Each step names its parent's digest, narrows budget interval, expiry
+  and operations, and is unrevoked in the grant registry `reg_root` (4-ary, depth `dReg`). A step may
+  be idle, and how many are is not public.
+* **A bus port**, when asked for: `bus_port_commit` commits to the credential, the capability's
+  holder, budget and operations under the tag `DRGLINK/BUS/v1` that `PanZk.Pool.CoReceiptFill` uses,
+  so another proof can refer to this one.
 
-Authored end-to-end in `Dsig.Compiler.SlabDsl` (`SlabM`) with **zero** hardcoded magic word offsets.
+The `4 + dCred + hops * (2 + dReg)` permutations are one uniform block of rows, which keeps the
+descriptor small and lets the verifier fold them together.
+
+`uniformBlindVcCircuit_sat_implies_valid` says what a satisfying trace holds, with no assumption on
+the hash; `uniformBlindVcCircuit_sound` relates the roots to actual trees, up to a collision among
+the hash calls of the trace. The two `tooth_` theorems show that a widened capability and an empty
+range have no satisfying trace.
 -/
 
 namespace PanZk.Authmesh.UniformBlindVc

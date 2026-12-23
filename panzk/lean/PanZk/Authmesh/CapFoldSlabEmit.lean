@@ -1,10 +1,11 @@
 import Dsig.Compiler.SlabKeccak
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Folded capability attenuation as one `SlabCircuit`
 
-"Capability attenuation IS incrementally verifiable computation. The verifier checks a single
-proof without seeing any intermediate states." (`PYANA_DESIGN.md:20`)
+One proof that a chain of delegations leads from a root capability to the one presented, each
+narrower than the one before and none revoked, without showing the chain.
 
 ## Capabilities
 
@@ -961,5 +962,7 @@ def emitMain (args : List String) : IO UInt32 := do
   | _ =>
     IO.eprintln "usage: OUT.slbc"
     return 2
+
+#assert_std_axioms capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation capFold_registry_sound
 
 end PanZk.Authmesh.CapFold

@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `DRGCONV01`: Sticky-cohort conveyor scheduler, fixed cell classes, middle-relay Fisher-Yates
-//! batch shuffling, end-to-end `worker_key` cell encryption, standard-Sphinx cover-frame injection,
-//! and loopback TCP 3-relay conveyor transport harness.
+//! `DRGCONV01`: fixed-size cells over three relays, one per client and tick, shuffled in batches.
 //!
-//! ## Threat Model
-//! - **Passive / Single-Relay / Mid-Path Active-Tamper Defense:** Fixed cell sizes, end-to-end
-//!   `worker_key` cell encryption ([`EpochLockedPacer`], [`pack_e2e_data_cell`]), Fisher-Yates
-//!   cohort shuffling at honest `R_2`, and standard-Sphinx opaque cover injection hide payload
-//!   lengths, real-vs-cover distinctions, and ingress-to-egress ordering from passive observers
-//!   and prevent a malicious `R_1` from delivering tagged frames to `R_3`.
-//! - **Active End-to-End `(R_1, R_3)` Drop / `n - 1` Boundary:** Because stateless HORNET circuits
-//!   reuse per-hop symmetric keys over `[t_start, t_end)`, `R_2` cannot impersonate a dropped victim
-//!   circuit's exit key at `R_3`. Colluding active `(R_1, R_3)` performing targeted drops or `n - 1`
-//!   flooding can therefore detect which persistent circuit disappeared on a dropped tick. Single-tick
-//!   circuits (`t_end = t_start + 1`) or multi-circuit erasure coding (`crate::coded`) are required
-//!   against active end-to-end drop correlation.
-//! - **Transport Harness Note:** [`LiveTcpConveyor`] uses unauthenticated loopback TCP between
-//!   relays for in-process testing and simulation; production deployments wrap inter-relay links in
-//!   authenticated `DRGNET01` channels and apply pre-session connection rate-limiting.
+//! A client sends one cell in every tick of its epoch, data or cover ([`EpochLockedPacer`]), sealed
+//! to the worker. The middle relay ([`ConveyorMiddleBatcher`]) collects the cells of a tick, replaces
+//! missing or altered ones by cover cells of its own that the exit relay accepts, shuffles, and
+//! passes on exactly one batch per tick. Replies return the same way.
+//!
+//! **What this hides.** From observers of the links and from any single relay: which client's cell is
+//! which worker cell, whether a client is active, and lengths.
+//!
+//! **What it does not.** If the first and last relay cooperate, they can drop one client's cell and see
+//! which circuit is missing at the exit: circuits live for many ticks, and the middle relay has no key
+//! to imitate the missing one. One-tick circuits, or spreading a payload with [`crate::coded`], limit
+//! what that shows. Over many ticks, membership of the batch itself narrows the candidates;
+//! [`StickyCohortGuard`] caps how fast it may change.
+//!
+//! [`LiveTcpConveyor`] runs all three relays in one process over loopback TCP, for tests and
+//! simulation: its links between relays are not authenticated.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -749,8 +748,8 @@ impl EpochLockedPacer {
 
 /// Pre-established exit-relay cover circuits held by honest middle relay `R_2`.
 ///
-/// Each cover circuit is established through `R_3`'s **standard** Decaf448 Sphinx setup endpoint
-/// (`process_sphinx_setup`) rather than a cover-only RPC, and emits opaque uniform random payloads
+/// Each cover circuit is established through `R_3`'s ordinary setup
+/// ([`RelayNode::process_pq_setup`]), and emits opaque uniform random payloads
 /// indistinguishable to `R_3` from `worker_key`-encrypted client cells. Whenever `R_1` tampers with
 /// a packet (causing `R_2`'s Poly1305 check to reject) or a cohort slot is idle, `R_2` injects a
 /// cover frame to keep the cohort batch size fixed at `B` and Fisher-Yates shuffled.

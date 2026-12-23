@@ -1,38 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `DRGSTMP2`: Post-quantum, ROS-immune, relay-bound unlinkable `$DREGG` bandwidth micro-stamps.
+//! `DRGSTMP2`: anonymous prepaid stamps for relay bandwidth.
 //!
-//! ## Cryptographic Design
-//! - **Zero Classical Primitives (100% Post-Quantum, ROS-Immune):**
-//!   Replaces Blind RSA-2048 with a hash-based Merkle-anonymous credential backed by a
-//!   single-source Lean 4 `SlabCircuit` (`PanZk.Authmesh.OnionStampSlabEmit`, embedded as
-//!   [`ONION_STAMP_D16_SLBC`]) and NIST FIPS 204 `ML-DSA-44` batch-root signatures
-//!   (`dsig_mldsa`). Because blind issuance is a single non-interactive commitment
-//!   admission (`leaf = TurboSHAKE256("DRGSTMP2/LEAF/v1" || epoch || relay_tier || auth_ticks || secret)`)
-//!   with zero linear interactive blind rounds, concurrent issuance has no ROS / Wagner `k`-tree
-//!   problem.
-//! - **Blind Relay-Binding & Public Tier Pricing (Zero Cross-Relay Spend, Zero Mint Leak):**
-//!   The client commits `(epoch, relay_id, tier, auth_ticks, secret)` into `leaf` before sending
-//!   only the 50-byte `leaf` digest to the mint. The mint learns `0` bits about `relay_id`,
-//!   `secret`, or `nullifier`, admits `leaf` into its depth-16 (`65,536`-slot) `TurboSHAKE256`
-//!   batch Merkle tree for `(epoch, tier)`, and signs
-//!   `"DRGSTMP2/BATCH_ROOT/v1" || epoch || tier || authorized_ticks || batch_id || root` under
-//!   that tier's distinct FIPS 204 `ML-DSA-44` key in [`TierMintKeys`] (which refuses any public
-//!   key shared across tiers).
-//! - **Unlinkable Zero-Knowledge Spend (128-bit QROM Soundness):**
-//!   At spend time the client reveals only `(root, batch_id, root_sig, nullifier, zk_proof)` where
-//!   `nullifier = TurboSHAKE256("DRGSTMP2/NULLIF/v1" || epoch || relay_tier || auth_ticks || secret)`
-//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZKU1`)
-//!   proving that a hidden 256-bit `secret` and 16-level Merkle path open to `root` and derive
-//!   `nullifier` under the public `(epoch, relay_id, tier, auth_ticks)`. By the Lean theorems
-//!   `onionStamp_batch_sound`, `onionStamp_distinct_nullifiers_collision`, and
-//!   `onionStamp_cross_context_collision`, a stamp can be spent at most once, strictly at its
-//!   committed `(epoch, relay_id, tier, authorized_ticks)`.
-//! - **Two Spend Modes:**
-//!   - **Mode A ([`EpochPass`]):** Verified once during 1-RTT post-quantum setup, authorizing up
-//!     to `authorized_ticks = tier.max_authorized_ticks()` sealed inside `FS_i` (`0` asymmetric or
-//!     ZK ops on steady-state conveyor ticks).
-//!   - **Mode B ([`BlindStamp`]):** Stateless per-packet stamp (`auth_ticks = 0`) attached inside
-//!     an onion layer for single-shot dead-drop PIR pickups or ad-hoc droplets.
+//! **Issuing.** The client draws a secret and sends the mint only
+//! `leaf = H("DRGSTMP2/LEAF/v1" || epoch || relay_tier || auth_ticks || secret)` (`TurboSHAKE256`, 50
+//! bytes), so the mint learns neither the relay nor the secret. The mint puts the leaf into a batch
+//! tree of [`STAMP_BATCH_CAPACITY`] slots and signs `(epoch, tier, ticks, batch_id, root)` with the
+//! ML-DSA-44 key of that tier. Since the leaf hides the tier too, each tier has a key of its own and
+//! [`TierMintKeys`] refuses one key for two: otherwise a stamp could be bought as a cheap tier and
+//! spent as a dear one.
+//!
+//! **Spending.** The client shows the signed root, a nullifier (the same hash under another tag) and a
+//! zero-knowledge proof (`BinZkProfile::Standard128`) that a leaf of that tree has this nullifier for
+//! this epoch, relay, tier and number of ticks. The circuit is emitted from
+//! `PanZk.Authmesh.OnionStampSlabEmit`, where `onionStamp_spends_use_distinct_slots` proves that
+//! accepted spends with distinct nullifiers use distinct slots of the batch, up to a collision of the
+//! hash; the relay's table refuses a nullifier it has seen. A relay counts the spends of its own epoch
+//! and id, which the stamp is bound to.
+//!
+//! **Two kinds.** An [`EpochPass`] is checked once, at circuit setup, and is good for its tier's
+//! number of ticks. A [`BlindStamp`] pays for one packet and travels with it.
 //!
 //! ## A spent stamp is an Authmesh grant
 //!

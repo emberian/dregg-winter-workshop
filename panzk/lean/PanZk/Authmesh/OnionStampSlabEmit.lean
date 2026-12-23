@@ -1,44 +1,31 @@
 import Dsig.Compiler.SlabKeccak
+import Dsig.Tactics.StdAxioms
 
 /-!
-# Post-Quantum Unlinkable Bandwidth Stamp Membership (`DRGSTMP2`) as one `SlabCircuit`
+# The circuit of anonymous relay stamps (`DRGSTMP2`)
 
-Replaces classical Blind RSA-2048 stamps with a pure-hash Merkle-anonymous epoch credential
-verified in zero knowledge over `TurboSHAKE256` (12 rounds, 50-byte `Digest50`, domain byte `0x1F`).
+**Issuing.** A mint sells stamps of one `(epoch, tier)`. The client draws a 256-bit `secret`, sends
+the mint `leaf = leafHash epoch relayTier authTicks secret` and nothing else, and the mint puts the
+leaf into a tree of `2^16` slots and signs its root. `relayTier` is the relay's id and the tier in
+one word; `authTicks` is the number of ticks a pass is good for, `0` for a one-packet stamp.
 
-## Issuance and Spend Protocol
+**Spending.** The client shows a relay `nullifier = nullifierHash epoch relayTier authTicks secret`
+and a zero-knowledge proof of this circuit against `(root, epoch, relayTier, authTicks, nullifier)`:
+it knows a secret whose leaf has a path to `root` and whose nullifier is this one. The relay refuses
+a nullifier it has seen.
 
-1. **Blind Issuance (1-round, ROS-immune):**
-   For a public `(epoch, tier)` desk (fixing `authTicks = tier.max_authorized_ticks` for Mode A
-   `EpochPass`, or `0` for Mode B stateless stamps), the client samples a private 256-bit `secret`
-   (4 words) and commits
-   `leaf = leafHash epoch relayTier authTicks secret`,
-   sending only `leaf` to the mint. The mint learns zero bits about `relay_id`, `secret`, or
-   `nullifier`, inserts `leaf` into its depth-16 (`65,536`-slot) batch Merkle tree, and signs
-   `(epoch, tier, authTicks, batch_id, root)` under that tier's distinct FIPS 204 `ML-DSA-44` key.
-2. **Unlinkable Relay Spend:**
-   The client reveals `nullifier = nullifierHash epoch relayTier authTicks secret` and proves in
-   zero knowledge against `(root, epoch, relayTier, authTicks, nullifier)` that there exist a
-   hidden 256-bit `secret` and 16-level authentication path reaching `root` from
-   `leafHash epoch relayTier authTicks secret`, with `nullifier = nullifierHash ... secret`.
+**What is proved here.** Every statement names the hash calls in which a collision would have to be;
+none assumes that collisions do not exist.
 
-## Soundness
+* `onionStampSlabCircuit_sat_implies_path`: a satisfying trace holds such a secret and path.
+* `StampSpend.admitted`: the path leads to an admitted slot holding the trace's own leaf.
+* `onionStamp_spends_use_distinct_slots`: accepted spends with distinct nullifiers occupy distinct
+  admitted slots, so a batch pays for at most as many spends as leaves the mint put into it.
+* `onionStamp_distinct_nullifiers_collision`, `onionStamp_cross_context_collision`: one leaf opened
+  with two nullifiers, or for two contexts, is a collision of the two leaf calls.
 
-* `onionStampSlabCircuit_sat_implies_member`: every satisfying trace yields a 4-word `secret`
-  and a 16-level path from `leafHash epoch relayTier authTicks secret` to `root`, with
-  `nullifier = nullifierHash epoch relayTier authTicks secret`. No hash assumption.
-  `onionStampSlabCircuit_sat_implies_path` names the secret and path: the trace's own.
-* `onionStamp_batch_sound`: against any mint batch `batch` with root `batchRootOf batch`, a
-  satisfying trace either exhibits a collision between two node calls of its own path check
-  (`QueryCollision (pathQueries ...)`: the path's node messages and the tree's beside them), or
-  its leaf hashing to the empty leaf, or an admitted slot `j < 2^16` whose leaf equals
-  `leafHash epoch relayTier authTicks secret` and whose deterministic nullifier equals
-  `nullifierHash epoch relayTier authTicks secret`.
-* `onionStamp_distinct_nullifiers_collision`: two distinct nullifiers opening the same admitted
-  leaf under the same `(epoch, relayTier, authTicks)` are a collision between those two leaf calls.
-* `onionStamp_cross_context_collision`: opening the same admitted leaf under two distinct
-  `(epoch, relayTier, authTicks)` contexts (e.g. two different relays or two different tiers)
-  is a collision between those two leaf calls.
+That the mint or the relays cannot tell which leaf was spent is a property of the proof system and
+the hash, and is not stated here.
 -/
 
 namespace PanZk.Authmesh.OnionStamp
@@ -493,53 +480,110 @@ theorem batchLeaf_length (batch : StampBatch) (hbatch : ∀ j d, batch j = some 
   | none => rfl
   | some d => exact hbatch j d hj
 
-/-- **Main Soundness Theorem (`DRGSTMP2`).** Against any mint batch `batch` with root
-`batchRootOf batch`, a satisfying trace `w` either exhibits, in its own path check, a collision
-between two node calls of that check (`QueryCollision (pathQueries ...)` of the trace's path
-`pathOf w stampDepth` from the leaf of its secret words), or its leaf hashing to the empty leaf,
-or an admitted slot `j < 2^16` whose leaf equals `leafHash epoch relayTier authTicks secret` for
-the trace's secret, whose nullifier is `nf`. -/
-theorem onionStamp_batch_sound (batch : StampBatch)
-    (hbatch : ∀ j d, batch j = some d → d.length = 7)
-    (epoch relayTier authTicks : BitVec 64) (nf : List (BitVec 64)) (hnf : nf.length = 7)
-    (w : Nat → BitVec 64)
-    (h : onionStampSlabCircuit.Sat
-      (batchRootOf batch ++ [epoch, relayTier, authTicks] ++ nf) w) :
-    QueryCollision (pathQueries (batchLeaf batch) (pathOf w stampDepth)
-        (leafHash epoch relayTier authTicks (secretWords.map w)) 0) ∨
-      leafHash epoch relayTier authTicks (secretWords.map w) = emptyLeaf ∨
-      ∃ (j : Nat) (secret : List (BitVec 64)),
-        j < 2 ^ stampDepth ∧ secret.length = 4 ∧
-        batch j = some (leafHash epoch relayTier authTicks secret) ∧
-        nf = nullifierHash epoch relayTier authTicks secret := by
+/-- One accepted spend against `batch`: the public context, the nullifier, and a satisfying trace. -/
+structure StampSpend (batch : StampBatch) where
+  epoch : BitVec 64
+  relayTier : BitVec 64
+  authTicks : BitVec 64
+  nf : List (BitVec 64)
+  w : Nat → BitVec 64
+  nf_length : nf.length = 7
+  sat : onionStampSlabCircuit.Sat (batchRootOf batch ++ [epoch, relayTier, authTicks] ++ nf) w
+
+namespace StampSpend
+
+variable {batch : StampBatch}
+
+/-- The secret in the spend's trace. -/
+def secret (s : StampSpend batch) : List (BitVec 64) := secretWords.map s.w
+
+/-- The message of the spend's leaf, which is also that of its nullifier under another tag. -/
+def message (s : StampSpend batch) : List (BitVec 64) :=
+  [s.epoch, s.relayTier, s.authTicks] ++ s.secret
+
+def leaf (s : StampSpend batch) : List (BitVec 64) :=
+  leafHash s.epoch s.relayTier s.authTicks s.secret
+
+/-- The slot of the batch the spend's path leads to. -/
+def slot (s : StampSpend batch) : Nat := pathIdx (pathOf s.w stampDepth) 0
+
+/-- The hash calls of checking the spend: its leaf, and the nodes of its path with the tree's nodes
+beside them. -/
+def queries (s : StampSpend batch) : List HashQuery :=
+  (leafTag, s.message) :: pathQueries (batchLeaf batch) (pathOf s.w stampDepth) s.leaf 0
+
+/-- **One spend.** Two of the spend's path calls collide, or its leaf is the empty leaf, or its slot
+is an admitted one holding its leaf; and its nullifier is that of its message in any case. -/
+theorem admitted (hbatch : ∀ j d, batch j = some d → d.length = 7) (s : StampSpend batch) :
+    s.nf = wordHash nfTag s.message ∧
+      (QueryCollision (pathQueries (batchLeaf batch) (pathOf s.w stampDepth) s.leaf 0) ∨
+        s.leaf = emptyLeaf ∨ (s.slot < 2 ^ stampDepth ∧ batch s.slot = some s.leaf)) := by
   have hroot_len : (batchRootOf batch).length = 7 :=
     treeNode_length (batchLeaf batch) (batchLeaf_length batch hbatch) stampDepth 0
   obtain ⟨hnull, hroot⟩ :=
-    onionStampSlabCircuit_sat_implies_path (batchRootOf batch) nf epoch relayTier authTicks
-      hroot_len hnf w h
-  have hlen : (pathOf w stampDepth).length = stampDepth := pathOf_length w _
-  have hroot' : pathRoot (pathOf w stampDepth) (leafHash epoch relayTier authTicks (secretWords.map w)) =
-      treeNode (batchLeaf batch) (pathOf w stampDepth).length 0 :=
+    onionStampSlabCircuit_sat_implies_path (batchRootOf batch) s.nf s.epoch s.relayTier s.authTicks
+      hroot_len s.nf_length s.w s.sat
+  refine ⟨hnull, ?_⟩
+  have hlen : (pathOf s.w stampDepth).length = stampDepth := pathOf_length s.w _
+  have hroot' : pathRoot (pathOf s.w stampDepth) s.leaf =
+      treeNode (batchLeaf batch) (pathOf s.w stampDepth).length 0 :=
     hroot.trans (congrArg (fun k => treeNode (batchLeaf batch) k 0) hlen.symm)
   rcases pathRoot_extract (batchLeaf batch) (batchLeaf_length batch hbatch) _ _ 0
-    (wordHash_length _ _) (pathOf_sib w _) hroot' with hc | hl
+    (wordHash_length _ _) (pathOf_sib s.w _) hroot' with hc | hl
   · exact Or.inl hc
-  · have hidx : pathIdx (pathOf w stampDepth) 0 < 2 ^ stampDepth := by
-      have := pathIdx_lt (pathOf w stampDepth) 0
+  · have hidx : s.slot < 2 ^ stampDepth := by
+      have := pathIdx_lt (pathOf s.w stampDepth) 0
       rw [hlen] at this
-      simpa using this
+      simpa [slot] using this
     unfold batchLeaf at hl
-    cases hj : batch (pathIdx (pathOf w stampDepth) 0) with
+    cases hj : batch s.slot with
     | none =>
-      rw [hj] at hl
+      rw [show batch (pathIdx (pathOf s.w stampDepth) 0) = none from hj] at hl
       exact Or.inr (Or.inl hl)
     | some d =>
-      rw [hj] at hl
-      dsimp only at hl
-      rw [← hl] at hj
-      exact Or.inr (Or.inr ⟨_, secretWords.map w, hidx, by simp [secretWords], hj, hnull⟩)
+      rw [show batch (pathIdx (pathOf s.w stampDepth) 0) = some d from hj] at hl
+      exact Or.inr (Or.inr ⟨hidx, congrArg some hl.symm⟩)
 
-/-- **Single-spend / deterministic-nullifier soundness:** opening the same admitted leaf under the
+end StampSpend
+
+/-- **A batch pays for as many spends as it has leaves.** Take any accepted spends against one
+batch, whatever their relays, epochs, tiers and denominations, with pairwise distinct nullifiers
+(which is what relays enforce). Then two of the hash calls of checking them collide, or one of
+their leaves is the empty leaf, or they occupy pairwise distinct admitted slots. The calls are the
+finite list the spends and the batch fix. -/
+theorem onionStamp_spends_use_distinct_slots (batch : StampBatch)
+    (hbatch : ∀ j d, batch j = some d → d.length = 7) (spends : List (StampSpend batch))
+    (hnf : (spends.map StampSpend.nf).Nodup) :
+    QueryCollision (spends.flatMap StampSpend.queries) ∨ (∃ s ∈ spends, s.leaf = emptyLeaf) ∨
+      ((spends.map StampSpend.slot).Nodup ∧
+        ∀ s ∈ spends, s.slot < 2 ^ stampDepth ∧ batch s.slot = some s.leaf) := by
+  by_cases hc : QueryCollision (spends.flatMap StampSpend.queries)
+  · exact Or.inl hc
+  by_cases he : ∃ s ∈ spends, s.leaf = emptyLeaf
+  · exact Or.inr (Or.inl he)
+  have hadm : ∀ s ∈ spends, s.slot < 2 ^ stampDepth ∧ batch s.slot = some s.leaf := by
+    intro s hs
+    rcases (s.admitted hbatch).2 with h | h | h
+    · exact absurd (h.mono fun q hq =>
+        List.mem_flatMap.2 ⟨s, hs, List.mem_cons_of_mem _ hq⟩) hc
+    · exact absurd ⟨s, hs, h⟩ he
+    · exact h
+  refine Or.inr (Or.inr ⟨?_, hadm⟩)
+  rw [List.Nodup, List.pairwise_map] at hnf ⊢
+  refine hnf.imp_of_mem fun {s t} hs ht hne hslot => hc ?_
+  have hleaf : s.leaf = t.leaf := by
+    have h := (hadm s hs).2
+    rw [hslot, (hadm t ht).2] at h
+    exact (Option.some.inj h).symm
+  have hmsg : s.message ≠ t.message := by
+    intro h
+    apply hne
+    rw [(s.admitted hbatch).1, (t.admitted hbatch).1, h]
+  exact ⟨leafTag, s.message, t.message,
+    List.mem_flatMap.2 ⟨s, hs, List.mem_cons_self ..⟩,
+    List.mem_flatMap.2 ⟨t, ht, List.mem_cons_self ..⟩, hmsg, hleaf⟩
+
+/-- Opening the same admitted leaf under the
 same `(epoch, relayTier, authTicks)` with two distinct nullifiers is a collision between the two
 leaf calls. -/
 theorem onionStamp_distinct_nullifiers_collision
@@ -555,7 +599,7 @@ theorem onionStamp_distinct_nullifiers_collision
     exact hne rfl
   exact QueryCollision.pair hseq hleaf
 
-/-- **Relay-binding & tier-binding soundness:** opening the same admitted leaf under two distinct
+/-- Opening the same admitted leaf under two distinct
 `(epoch, relayTier, authTicks)` tuples (different relay, epoch, tier, or denomination) is a
 collision between the two leaf calls. -/
 theorem onionStamp_cross_context_collision
@@ -569,6 +613,9 @@ theorem onionStamp_cross_context_collision
     obtain ⟨he, hrt, hat, -⟩ := heq
     exact hne (by rw [he, hrt, hat])
   exact QueryCollision.pair hmsg hleaf
+
+#assert_std_axioms StampSpend.admitted onionStamp_spends_use_distinct_slots
+  onionStamp_distinct_nullifiers_collision onionStamp_cross_context_collision
 
 /-! ## Emission -/
 

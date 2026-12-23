@@ -4,8 +4,8 @@
 
 use std::io::{Read, Write};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use rand::RngCore;
 use dsig_field::keccak::Shake256;
 use subtle::ConstantTimeEq;
@@ -175,27 +175,24 @@ impl<S: Read + Write> AuthenticatedChannel<S> {
         let seq = self.send_seq;
         let next_seq = seq.checked_add(1).ok_or(IdError::SequenceOverflow)?;
 
-        let mut plaintext = Vec::with_capacity(body_len_usize);
-        plaintext.push(tag);
-        plaintext.extend_from_slice(payload);
-
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.keys.send_key));
-        let nonce_bytes = derive_nonce(&self.keys.send_iv, seq);
-        let aad = frame_aad(seq, body_len);
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| IdError::AuthenticationFailed)?;
-        plaintext.zeroize();
+        // `body_len || ciphertext of (tag || payload) || AEAD tag`, encrypted in place, one write.
+        let mut frame = Vec::with_capacity(4 + body_len_usize + AEAD_TAG_LEN);
+        frame.extend_from_slice(&body_len.to_le_bytes());
+        frame.push(tag);
+        frame.extend_from_slice(payload);
+        let sealed = ChaCha20Poly1305::new(Key::from_slice(&self.keys.send_key)).encrypt_in_place_detached(
+            Nonce::from_slice(&derive_nonce(&self.keys.send_iv, seq)),
+            &frame_aad(seq, body_len),
+            &mut frame[4..],
+        );
+        let Ok(aead_tag) = sealed else {
+            frame.zeroize();
+            return Err(IdError::AuthenticationFailed);
+        };
+        frame.extend_from_slice(&aead_tag);
 
         self.send_seq = next_seq;
-        self.stream.write_all(&body_len.to_le_bytes())?;
-        self.stream.write_all(&ciphertext)?;
+        self.stream.write_all(&frame)?;
         self.stream.flush()?;
         Ok(())
     }
@@ -219,27 +216,23 @@ impl<S: Read + Write> AuthenticatedChannel<S> {
         let ct_len = body_len_usize
             .checked_add(AEAD_TAG_LEN)
             .ok_or(IdError::FrameTooLarge)?;
-        let mut ciphertext = vec![0u8; ct_len];
-        self.stream.read_exact(&mut ciphertext)?;
-
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.keys.recv_key));
-        let nonce_bytes = derive_nonce(&self.keys.recv_iv, seq);
-        let aad = frame_aad(seq, body_len);
-        let mut plaintext = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
+        let mut frame = vec![0u8; ct_len];
+        self.stream.read_exact(&mut frame)?;
+        let (body, aead_tag) = frame.split_at_mut(body_len_usize);
+        ChaCha20Poly1305::new(Key::from_slice(&self.keys.recv_key))
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&derive_nonce(&self.keys.recv_iv, seq)),
+                &frame_aad(seq, body_len),
+                body,
+                Tag::from_slice(aead_tag),
             )
             .map_err(|_| IdError::AuthenticationFailed)?;
 
         self.recv_seq = next_seq;
-        let tag = plaintext[0];
-        let payload = plaintext[1..].to_vec();
-        plaintext.zeroize();
-        Ok((tag, payload))
+        let tag = frame[0];
+        frame.truncate(body_len_usize);
+        frame.drain(..1);
+        Ok((tag, frame))
     }
 }
 
