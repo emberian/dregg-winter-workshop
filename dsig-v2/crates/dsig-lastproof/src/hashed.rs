@@ -233,6 +233,13 @@ fn fold_words(this: &mut [u32], with: &[u32], x: E) {
         }
     }
     #[cfg(target_arch = "x86_64")]
+    if crate::field::has_512() {
+        return wide(
+            #[inline(always)]
+            || go::<lanes::avx512::Avx512>(this, with, x),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         return wide(
             #[inline(always)]
@@ -773,6 +780,13 @@ fn pairs<T: Rows>(rows: &T, r: &Round, from: usize, to: usize, k: &mut Kept) -> 
             }
         }
         sum
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::field::has_512() {
+        return wide(
+            #[inline(always)]
+            || go::<lanes::avx512::Avx512, T>(rows, r, from, to, k),
+        );
     }
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {

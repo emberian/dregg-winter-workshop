@@ -303,6 +303,120 @@ pub(crate) mod avx2 {
     }
 }
 
+/// With vectors of 512 bits: to be called only within `wide`, where the processor has them.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512 {
+    use super::{E, Eight, INVERSE, P};
+    use std::arch::x86_64::*;
+
+    /// Eight residues, each in the low half of a place of 64 bits, so that a product of two is one multiplication.
+    #[derive(Clone, Copy)]
+    pub struct Avx512(__m512i);
+
+    #[inline(always)]
+    fn each(x: u64) -> __m512i {
+        unsafe { _mm512_set1_epi64(x as i64) }
+    }
+    /// A sum below `2 p 2^32` to one below `p 2^32`.
+    #[inline(always)]
+    fn lower(s: __m512i) -> __m512i {
+        unsafe { _mm512_min_epu64(s, _mm512_sub_epi64(s, each((P as u64) << 32))) }
+    }
+    #[inline(always)]
+    fn sum<const N: usize>(x: &[__m512i; N], from: usize, to: usize) -> __m512i {
+        let mut s = x[from];
+        for i in from + 1..to {
+            s = unsafe { _mm512_add_epi64(s, x[i]) };
+        }
+        if to - from > 2 { lower(s) } else { s }
+    }
+    /// A sum below `p 2^32`, over `2^32`.
+    #[inline(always)]
+    fn over(s: __m512i) -> Avx512 {
+        unsafe {
+            let q = _mm512_mul_epu32(_mm512_mul_epu32(s, each(INVERSE as u64)), each(P as u64));
+            let d = _mm512_sub_epi64(_mm512_srli_epi64(s, 32), _mm512_srli_epi64(q, 32));
+            Avx512(_mm512_min_epu64(d, _mm512_add_epi64(d, each(P as u64))))
+        }
+    }
+
+    impl Eight for Avx512 {
+        type Split = __m512i;
+        #[inline(always)]
+        fn all(x: u32) -> Self {
+            Avx512(each(x as u64))
+        }
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            unsafe {
+                let s = _mm512_add_epi64(self.0, o.0);
+                Avx512(_mm512_min_epu64(s, _mm512_sub_epi64(s, each(P as u64))))
+            }
+        }
+        #[inline(always)]
+        fn sub(self, o: Self) -> Self {
+            unsafe {
+                let d = _mm512_sub_epi64(self.0, o.0);
+                Avx512(_mm512_min_epu64(d, _mm512_add_epi64(d, each(P as u64))))
+            }
+        }
+        #[inline(always)]
+        fn split(self) -> Self::Split {
+            self.0
+        }
+        #[inline(always)]
+        fn dot<const N: usize>(pairs: [(Self::Split, Self::Split); N]) -> Self {
+            const { assert!(N <= 6) };
+            unsafe {
+                let mut products = [_mm512_setzero_si512(); N];
+                for i in 0..N {
+                    products[i] = _mm512_mul_epu32(pairs[i].0, pairs[i].1);
+                }
+                over(if N <= 3 { sum(&products, 0, N) } else { lower(_mm512_add_epi64(sum(&products, 0, N / 2), sum(&products, N / 2, N))) })
+            }
+        }
+        type Sums = __m512i;
+        #[inline(always)]
+        fn none() -> Self::Sums {
+            each(0)
+        }
+        #[inline(always)]
+        fn more(s: Self::Sums, [(a, b), (c, d)]: [(Self::Split, Self::Split); 2]) -> Self::Sums {
+            unsafe { lower(_mm512_add_epi64(s, _mm512_add_epi64(_mm512_mul_epu32(a, b), _mm512_mul_epu32(c, d)))) }
+        }
+        #[inline(always)]
+        fn done(s: Self::Sums) -> Self {
+            over(s)
+        }
+        #[inline(always)]
+        unsafe fn residues(p: *const u32) -> Self {
+            Avx512(unsafe { _mm512_cvtepu32_epi64(_mm256_loadu_si256(p.cast())) })
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const E, by: usize) -> [Self; 6] {
+            let e: [E; 8] = std::array::from_fn(|i| unsafe { *p.add(i * by) });
+            std::array::from_fn(|c| {
+                let x: [u32; 8] = std::array::from_fn(|i| e[i].0[c]);
+                unsafe { Self::residues(x.as_ptr()) }
+            })
+        }
+        #[inline(always)]
+        unsafe fn store(x: [Self; 6], p: *mut E) {
+            let mut out = [[0u32; 8]; 6];
+            for c in 0..6 {
+                unsafe { x[c].put(out[c].as_mut_ptr()) };
+            }
+            for i in 0..8 {
+                unsafe { *p.add(i) = E(std::array::from_fn(|c| out[c][i])) };
+            }
+        }
+        #[inline(always)]
+        unsafe fn put(self, p: *mut u32) {
+            unsafe { _mm256_storeu_si256(p.cast(), _mm512_cvtepi64_epi32(self.0)) };
+        }
+    }
+}
+
 /// Eight elements.
 pub(crate) type Es<V> = [V; 6];
 
