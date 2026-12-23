@@ -26,7 +26,9 @@ second, after the barrier of `Dsig.Crypto.BeltWal` has passed, the output share 
 * `Ceremony`: the instance whose barrier is `BeltWal.barrier` on a frozen vector of tags. A
   released signature is the authorized one, and its leaf is spent in every later run
   (`Ceremony.release_durable`); with `JortsKeccak.verify` after the opening, a wire that fails
-  the receiver's check is withheld and its leaf stays spent (`Ceremony.rejected_wire_is_spent`).
+  the receiver's check is withheld and its leaf stays spent (`Ceremony.rejected_wire_is_spent`),
+  and another message accepted on a released leaf comes with a hash pair or a chain preimage
+  (`Ceremony.second_message_on_released_leaf`).
 
 The commitment is modelled as perfectly hiding (a bijection of its blinding for each committed
 pair) and binding, and the MAC as exact, through the three hypotheses of `Spec`; `Ceremony` meets
@@ -812,6 +814,40 @@ theorem runJorts_verified (H : JortsKeccak.Bytes → JortsKeccak.Bytes)
     rw [← leafEq]
     exact ((JortsKeccak.verify_iff profile H seed root p.digest sig).mp verified).leaf
 
+/-- **Another message accepted on a released leaf.** The quorum releases one signature a leaf
+(`runJorts_verified`), so a second accepted message on that leaf is somebody else's: with the
+released wire it gives two message bindings with one hash, two different strings of the two
+verifications with one `nBytes` hash, or a chain on which the other signature's node walks
+forward to the released one (`JortsKeccak.two_signatures_one_leaf`). -/
+theorem second_message_on_released_leaf (H : JortsKeccak.Bytes → JortsKeccak.Bytes)
+    (hH : ∀ x, (H x).length = 32) (unit : mul p.alphaInv p.keys.alpha = one) (s s' : Latch)
+    (seed root sig : JortsKeccak.Bytes)
+    (adv : Rushing (List (MacShare R)) Q (8 * profile.wireBytes)) (hQ : 0 < Q)
+    (m : Masks Q (8 * profile.wireBytes)) (abortRule : View Q (8 * profile.wireBytes) → Bool)
+    (ok : p.runJorts profile H unit s seed root adv hQ m abortRule = (some sig, s'))
+    (msg' sig' : JortsKeccak.Bytes) (ok' : verify profile H seed root msg' sig' = true)
+    (leaf' : wireLeaf profile sig' = p.leaf) (ne : p.digest ≠ msg') :
+    JortsKeccak.Collide H
+        (JortsKeccak.bindInput profile seed root (JortsKeccak.wireSalt profile sig) p.digest p.leaf)
+        (JortsKeccak.bindInput profile seed root (JortsKeccak.wireSalt profile sig') msg' p.leaf) ∨
+      (∃ x ∈ JortsKeccak.queries profile H seed root p.digest sig p.leaf,
+        ∃ y ∈ JortsKeccak.queries profile H seed root msg' sig' p.leaf,
+          JortsKeccak.Collide (fun b => (H b).take profile.nBytes) x y) ∨
+      ∃ c, c < profile.chains ∧
+        JortsKeccak.digit profile (JortsKeccak.codeBytes profile H seed root msg' sig' p.leaf) c <
+          JortsKeccak.digit profile (JortsKeccak.codeBytes profile H seed root p.digest sig p.leaf) c ∧
+        JortsKeccak.advance (JortsKeccak.chainStep profile H seed p.leaf c)
+            (JortsKeccak.digit profile (JortsKeccak.codeBytes profile H seed root msg' sig' p.leaf) c)
+            (JortsKeccak.digit profile (JortsKeccak.codeBytes profile H seed root p.digest sig p.leaf) c -
+              JortsKeccak.digit profile (JortsKeccak.codeBytes profile H seed root msg' sig' p.leaf) c)
+            (JortsKeccak.wireNode profile sig' c) = JortsKeccak.wireNode profile sig c := by
+  obtain ⟨_, verified, leafEq, _⟩ := p.runJorts_verified profile H unit s s' seed root sig adv hQ m
+    abortRule ok
+  have h := JortsKeccak.two_signatures_one_leaf profile H hH seed root p.digest msg' sig sig'
+    verified ok' (leaf'.trans leafEq.symm) ne
+  rw [leafEq] at h
+  exact h
+
 /-- **A wire that fails the receiver's check is withheld, and its leaf stays spent**, also after
 a restart in any crash mode. -/
 theorem rejected_wire_is_spent (H : JortsKeccak.Bytes → JortsKeccak.Bytes)
@@ -868,6 +904,7 @@ theorem ceremony_witness :
   Ceremony.release_durable
   Ceremony.wire_exact
   Ceremony.runJorts_verified
+  Ceremony.second_message_on_released_leaf
   Ceremony.rejected_wire_is_spent
   ceremony_witness
 
