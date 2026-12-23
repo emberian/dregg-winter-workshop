@@ -213,6 +213,8 @@ struct Sequenced {
     passed: BTreeMap<u32, u64>,
     settled: Option<String>,
     signatures: BTreeMap<u32, [u8; 64]>,
+    /// Since when a quorum has signed.
+    reached_ms: Option<u64>,
     cert: Option<Certificate>,
     sent_ms: u64,
     /// Its proof for L1, where the vault asks for one: the job, and the action it makes.
@@ -1032,11 +1034,11 @@ impl Sequencer {
             return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
         }
         let lock = wire::decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
-        c.com.locks(&lock, &blind).map_err(why)?;
         let (block, public) = (Block::from_bytes(&unhex("a block", block)?).ok_or("not a block")?, unhex("a public part", public)?);
         if let Some(state) = self.turn.as_mut().filter(|_| seq > at).and_then(|t| t.ahead.take()).and_then(|a| a.1) {
             return self.jump(c, wal, state, blind, lock, block);
         }
+        c.com.locks(&lock, &blind).map_err(why)?;
         if !block.names(&blind) || block.public != PublicPart::digest(&public) || (blind.prev, blind.pair) != (self.prev(), self.pair()) {
             return Err("a locked batch with another's parts".into());
         }
@@ -1087,6 +1089,8 @@ impl Sequencer {
                 k.anchor(block)?;
             }
         }
+        // The stake certified the block. Its lock is for the members that come late, who check it too.
+        c.weigh();
         let (seq, inbox, inbox_chain, last) = (state.seq, state.ledger.inbox, state.inbox_chain, Some((blind, lock)));
         let ledger_snapshot = checkpoint(&state, &last, None)?;
         // What this node made and promised before is settled, or the batches after it would not be there.
@@ -1157,7 +1161,7 @@ impl Sequencer {
             return Ok(out);
         }
         let votes: Vec<Vote> = f.votes.range((b.lane.round, b.phase, 0)..=(b.lane.round, b.phase, u32::MAX)).map(|v| v.1.clone()).collect();
-        if votes.iter().filter(|v| v.ballot == b).count() < c.com.roster.quorum as usize {
+        if !c.com.reached(b.lane.seq, &votes.iter().filter(|v| v.ballot == b).map(|v| v.signed.member).collect()) {
             return Ok(out);
         }
         let done = match b.phase {
@@ -1205,11 +1209,13 @@ impl Sequencer {
             f.releases.insert(r.member, r);
         }
         if let (Some(k), Some(s)) = (k, &c.slots) {
-            let k = slots::decode_slot_key(&unhex("a key", k)?).ok_or("not a key of slot encryption")?;
-            if from != PeerId::Committee(k.1.member as u32) || !s.release_ok(&f.p.blind, &k) {
-                return Err("not the key the lock asks for".into());
+            for k in slots::decode_slot_keys(&unhex("keys", k)?).ok_or("not keys of slot encryption")? {
+                let seat = k.1.member as u32;
+                if s.seating.holder(seat).map(PeerId::Committee) != Some(from) || !s.release_ok(&f.p.blind, &k) {
+                    return Err("not the keys the lock asks for".into());
+                }
+                f.slot_keys.insert(seat, k.1);
             }
-            f.slot_keys.insert(k.1.member as u32, k.1);
         }
         self.try_open(c, wal)
     }
@@ -1381,6 +1387,7 @@ impl Sequencer {
             passed: BTreeMap::new(),
             settled: None,
             signatures: BTreeMap::new(),
+            reached_ms: None,
             cert: None,
             sent_ms: c.now_ms,
             l1_proof: None,
@@ -1508,11 +1515,23 @@ impl Sequencer {
             return Err("not the member's signature of this header".into());
         }
         q.signatures.insert(member, s);
+        self.signed(c, seq)
+    }
+
+    /// Publish batch `seq` when a quorum has signed its header. Where the members vote for stake, wallets still count them by the roster, so the signatures of that many are
+    /// waited for a while.
+    fn signed(&mut self, c: &mut Common, seq: u64) -> Result<Effects, String> {
+        let Some(q) = self.behind.get_mut(&seq).filter(|q| q.cert.is_none()) else { return Ok(vec![]) };
         let quorum = c.com.roster.quorum as usize;
-        if q.signatures.len() < quorum {
+        if !c.com.reached(seq, &q.signatures.keys().copied().collect()) {
             return Ok(vec![]);
         }
-        let cert = Certificate { members: c.roster.clone(), signatures: q.signatures.iter().take(quorum).map(|(i, s)| (*i, *s)).collect() };
+        let since = *q.reached_ms.get_or_insert(c.now_ms);
+        if q.signatures.len() < quorum && c.now_ms < since + 2 * c.round_ms {
+            return Ok(vec![]);
+        }
+        let most = if c.com.weights.is_some() { usize::MAX } else { quorum };
+        let cert = Certificate { members: c.roster.clone(), signatures: q.signatures.iter().take(most).map(|(i, s)| (*i, *s)).collect() };
         // Publish it.
         let operator_sig = self.key.sign(&strip_message(&q.a.header, &q.a.data, &q.a.availability)).to_bytes();
         let strip = Strip {
@@ -1566,6 +1585,9 @@ impl Sequencer {
                 out.extend(before.iter().cloned().chain([q.clone()]).map(|m| send(PeerId::Committee(i), m)));
             }
             out.extend(self.certify(seq, c)?);
+        }
+        if let Some(seq) = self.behind.iter().find(|(_, q)| q.cert.is_none()).filter(|(_, q)| q.reached_ms.is_some()).map(|q| *q.0) {
+            out.extend(self.signed(c, seq)?);
         }
         out.extend(c.show_l1(self.me(), standby_ms(c))?);
         let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen) else { return Ok(out) };

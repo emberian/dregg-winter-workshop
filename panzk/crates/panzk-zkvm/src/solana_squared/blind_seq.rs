@@ -37,6 +37,7 @@ use std::sync::Arc;
 use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES, Signature};
 use dsig_realcrypto::mldsa65_dovetail::KeyData;
 use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::finality::quorum;
 use dsig_solana_wire::keccak::HostKeccak256;
 use pqtr_core::merkle::{Path, Tree};
 use pqtr_core::sig::{self, SigningKey, VerifyKey};
@@ -132,6 +133,23 @@ pub struct Committee {
     votes: Vec<(VerifyKey, Arc<KeyData>)>,
     /// What a batch may have of orders under slot encryption. `None`: none.
     pub slots: Option<SlotRules>,
+    /// Where the members vote for stake: by the first number that it is of, what each member's vote weighs. `None`: a vote each, and the roster's quorum.
+    pub weights: Option<BTreeMap<u64, Weights>>,
+}
+
+/// What the votes of a roster's members weigh, in its order: the stake behind each, of `total`. Stake behind nobody on the roster is in the total alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Weights {
+    pub total: u64,
+    pub of: Vec<u64>,
+}
+
+impl Weights {
+    /// Whether the stake behind `members`, each once, is more than two thirds of it (Lean `Finality.Table.Quorum`).
+    pub fn reached(&self, members: &BTreeSet<u32>) -> bool {
+        let signed = members.iter().try_fold(0u64, |n, m| n.checked_add(*self.of.get(*m as usize)?));
+        signed.is_some_and(|n| quorum(n, self.total))
+    }
 }
 
 /// The committee's keys of slot encryption, as far as a batch is checked by them before it is opened.
@@ -177,11 +195,29 @@ impl Committee {
         if votes.iter().map(|v| &v.1.pk.bytes[..]).collect::<BTreeSet<_>>().len() != n {
             return no("a vote key named twice");
         }
-        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes, slots: None })
+        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes, slots: None, weights: None })
     }
 
     pub fn lane(&self, seq: u64, round: u8) -> Lane {
         Lane { instance: self.roster.instance, epoch: self.roster.epoch, seq, round }
+    }
+
+    /// From number `seq` on the members vote with these weights: those of the stakes that the block before leaves.
+    pub fn weigh(&mut self, seq: u64, w: Weights) {
+        let all = self.weights.get_or_insert_with(BTreeMap::new);
+        // What was said of later numbers was of another history.
+        all.split_off(&seq);
+        if all.last_key_value().is_none_or(|l| *l.1 != w) {
+            all.insert(seq, w);
+        }
+    }
+
+    /// Whether `members` are a quorum for number `seq`: by the roster, or by their stake (Lean `BlindSequencing.one_lock_per_seq`, `Finality.one_lock`).
+    pub fn reached(&self, seq: u64, members: &BTreeSet<u32>) -> bool {
+        match &self.weights {
+            None => members.len() >= self.roster.quorum as usize,
+            Some(w) => w.range(..=seq).next_back().is_some_and(|w| w.1.reached(members)),
+        }
     }
 
     /// The members' committed `pqtr-sched` schedules, in the roster's order.
@@ -245,7 +281,7 @@ impl Committee {
             return no("of another instance or epoch");
         }
         let members: BTreeSet<u32> = c.votes.iter().map(|v| v.0.member).collect();
-        if members.len() != c.votes.len() || members.len() < self.roster.quorum as usize {
+        if members.len() != c.votes.len() || !self.reached(b.lane.seq, &members) {
             return no("no quorum");
         }
         for (s, path) in &c.votes {
@@ -617,12 +653,13 @@ impl Certificate {
     /// Gather a quorum of valid votes; the others are left out.
     pub fn gather(com: &Committee, ballot: Ballot, votes: &[Vote]) -> Result<Self, BlindError> {
         let mut good: BTreeMap<u32, &Vote> = BTreeMap::new();
+        let reached = |good: &BTreeMap<u32, &Vote>| com.reached(ballot.lane.seq, &good.keys().copied().collect());
         for v in votes {
-            if good.len() < com.roster.quorum as usize && !good.contains_key(&v.signed.member) && v.ballot == ballot && com.vote_ok(v) {
+            if !reached(&good) && !good.contains_key(&v.signed.member) && v.ballot == ballot && com.vote_ok(v) {
                 good.insert(v.signed.member, v);
             }
         }
-        if good.len() < com.roster.quorum as usize {
+        if !reached(&good) {
             return Err(BlindError::Certificate("no quorum"));
         }
         let seal = Seal::Signed(good.values().map(|v| v.signature.clone()).collect());
@@ -761,8 +798,10 @@ impl Member {
             return None;
         }
         let s = self.stands.entry(b.lane.seq).or_default();
-        // A round before the one it is locked in is over for it.
-        if s.released || s.locked.is_some_and(|(r, _)| b.lane.round <= r) || !s.precommitted.insert(b.lane.round) {
+        // A round before the one it is locked in is over for it, and so is one before the last it prevoted in: that vote may be for another batch, and with a lock from before it
+        // it would have needed a quorum's later prevotes (Lean `Follows.locked`). Without this a quorum whose prevotes come late locks one batch, and the later round another.
+        let over = s.locked.is_some_and(|(r, _)| b.lane.round <= r) || s.prevoted.last().is_some_and(|r| b.lane.round < *r);
+        if s.released || over || !s.precommitted.insert(b.lane.round) {
             return None;
         }
         s.locked = Some((b.lane.round, b.batch));

@@ -77,7 +77,7 @@ pub enum WalRecord {
         batch_root: Digest,
         stand: StandSnapshot,
         release_wire: Option<Vec<u8>>,
-        /// Its key of slot encryption: `slots::encode_slot_key`.
+        /// Its keys of slot encryption: `slots::encode_slot_keys`.
         slot_key: Option<Vec<u8>>,
     },
     /// Committee member Ed25519 signature on a verified L1 settlement `Header`.

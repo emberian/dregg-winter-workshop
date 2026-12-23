@@ -32,7 +32,7 @@ mod producers;
 mod sequencer;
 mod shelf;
 
-use dsig_solana_wire::samasika::{Tip, epoch_of};
+use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
@@ -43,9 +43,9 @@ use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
-use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member};
+use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member, Weights};
 use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
-use panzk_zkvm::solana_squared::samasika::SlotProof;
+use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
@@ -72,7 +72,7 @@ use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
 use shelf::Shelf;
 
-pub use finals::{Certified, Finals, Named, Signed, Weights};
+pub use finals::{Certified, Finals, Named, Signed};
 pub use producers::{Block, Chain, Making, ProducerEntry, ProducersConfig, Verdict, made_by, signed_block, vrf_pubkey_hex, vrf_secret};
 pub use sequencer::Proposal;
 
@@ -285,6 +285,8 @@ struct Common {
     /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
     finals: Option<Finals>,
     finals_ms: u64,
+    /// The number, the block before it and the table by which the votes were weighed last ([`Self::weigh`]).
+    weighed: Option<(u64, Root, Option<finals::Weights>)>,
     /// The number of the statement that L1 lacks next, since when this node could show it, and when it last did.
     shown: Option<(u64, u64, Option<u64>)>,
     /// The committee's keys, in the roster's order.
@@ -320,6 +322,32 @@ impl Common {
     /// Where a producer or the one sequencer takes messages, by a number that goes round.
     fn maker(&self, turn: u64) -> PeerId {
         self.chain.as_ref().map_or(PeerId::Sequencer, |c| PeerId::Producer((turn % c.producers.list.len().max(1) as u64) as u32))
+    }
+
+    /// Where the members vote for stake: what the votes for the next number weigh. It is what the stakers' signatures of its block will, so the lock and the certificate are of one
+    /// table (Lean `Finality.one_lock`, `signers_agree`). The seats that have the keys of slot encryption are of the first table: orders are sealed to them as long as
+    /// they open for every quorum of this one and for no third.
+    fn weigh(&mut self) {
+        let Some(k) = &self.chain else { return };
+        let (seq, table) = (k.next_seq(), |h: &SlotHeader| drawn_with(epoch_of(h.summary.global_slot)));
+        let at = (seq, k.tip().root(), k.weights(table(k.tip())));
+        if self.weighed.as_ref() == Some(&at) {
+            return;
+        }
+        // One block more, or another chain: then all numbers again, for the locks that this node is shown of the last ones.
+        let goes_on = self.weighed.as_ref().is_some_and(|w| w.0 + 1 == seq && k.header_before(w.0).is_ok_and(|h| h.root() == w.1));
+        if !goes_on {
+            self.com.weights = Some(BTreeMap::new());
+        }
+        for n in if goes_on { seq } else { k.first() }..=seq {
+            let Some(w) = k.header_before(n).ok().and_then(|h| k.weights(table(h))) else { continue };
+            let of: Vec<u64> = self.roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect();
+            if n == seq {
+                self.com.slots = self.slots.as_ref().filter(|s| s.seating.opens(&of, w.total) && s.seating.shut(&of, w.total)).map(|s| s.com.rules());
+            }
+            self.com.weigh(n, Weights { total: w.total, of });
+        }
+        self.weighed = Some(at);
     }
 
     // --- What the stake certifies ---
@@ -392,7 +420,7 @@ impl Common {
         let action = if epoch_of(now) >= takes_until(table) {
             L1Action::Remeasure
         } else {
-            let Some((statement, signatures)) = k.weights_on_l1(table).and_then(|w| f.quorum_of(n, &w)) else { return Ok(vec![]) };
+            let Some((statement, signatures)) = k.weights(table).and_then(|w| f.quorum_of(n, &w)) else { return Ok(vec![]) };
             if !last.followed_by(&HostKeccak256, &statement) {
                 return Err(format!("L1 has another history of certified blocks than this node, up to number {}", last.number));
             }
@@ -465,11 +493,9 @@ impl Common {
     }
 
     /// Begin the chain again at a certified block, for a node that was away for longer than anybody can show it every block.
-    fn on_locked(&mut self, from: PeerId, batch: &str, lock: &str, block: &str) -> Result<Effects, String> {
+    fn on_locked(&mut self, from: PeerId, batch: &str, block: &str) -> Result<Effects, String> {
         let batch = wire::decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
-        let lock = wire::decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
         let block = Block::from_bytes(&unhex("a block", block)?).ok_or("not a block")?;
-        self.com.locks(&lock, &batch).map_err(why)?;
         if let Some(ask) = self.uncertified(block.seq) {
             return Ok(vec![send(from, ask)]);
         }
@@ -491,7 +517,18 @@ impl Common {
     }
 
     fn certified(&self, h: &Header, cert: &Certificate) -> bool {
-        (h.instance, h.epoch) == (self.env.instance, self.env.epoch) && certified(&self.com.roster, &cert_message(&digest_of(h)), cert)
+        if (h.instance, h.epoch) != (self.env.instance, self.env.epoch) {
+            return false;
+        }
+        let (Some(f), digest) = (&self.finals, digest_of(h)) else { return certified(&self.com.roster, &cert_message(&digest_of(h)), cert) };
+        // The stake's certificate of the block has the header of its batch. Before that is here, the members' signatures weigh by their stake.
+        if let Some(c) = f.certified(h.seq + 1) {
+            return c.named.header == digest;
+        }
+        let message = cert_message(&digest);
+        cert.members == self.roster
+            && self.com.reached(h.seq, &cert.signatures.iter().map(|s| s.0).collect())
+            && cert.signatures.iter().all(|(i, s)| self.roster.get(*i as usize).is_some_and(|k| signed_by(k, &message, s)))
     }
 
     /// The batch is certified, its data opens under its header, and the operator served it.
@@ -748,7 +785,12 @@ impl NodeCore {
             None => handoff.members_root,
         };
         let slots = slots::load(manifest, &cfg.network_manifest.with_file_name("slot-keys"))?;
-        com.slots = slots.as_ref().map(|s| s.com.rules());
+        if manifest.producers.is_some() {
+            // Nobody is a quorum before L1 has said whose stake it is.
+            com.weights = Some(BTreeMap::new());
+        } else {
+            com.slots = slots.as_ref().map(|s| s.com.rules());
+        }
         let mut env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = DeskState::genesis(&env, manifest)?;
@@ -759,6 +801,7 @@ impl NodeCore {
             slots,
             finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), cfg.wal_dir.join("statements"))).transpose()?,
             finals_ms: 0,
+            weighed: None,
             shown: None,
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, handoff.instance, manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
@@ -809,6 +852,7 @@ impl NodeCore {
     /// taken, and nothing of it is signed.
     pub fn handle(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
         let (c, wal) = (&mut self.common, &mut self.wal);
+        c.weigh();
         match input {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
@@ -858,8 +902,8 @@ impl NodeCore {
                     _ => blocks,
                 })
             }
-            NodeIn::Net { from, msg: WireMsg::LockedBatch { batch_wire_hex, lock_cert_hex, block_hex, .. } } if !matches!(self.of, Role::Sequencer(_)) => {
-                c.on_locked(from, &batch_wire_hex, &lock_cert_hex, &block_hex)
+            NodeIn::Net { from, msg: WireMsg::LockedBatch { batch_wire_hex, block_hex, .. } } if !matches!(self.of, Role::Sequencer(_)) => {
+                c.on_locked(from, &batch_wire_hex, &block_hex)
             }
             NodeIn::Net { from, msg: WireMsg::SignedStatement { signed_hex } } => {
                 let mut out = c.on_statement(from, &signed_hex)?;

@@ -39,8 +39,8 @@ pub(super) struct Seat {
     before: BTreeMap<u64, DeskState>,
     checkpoints: u32,
     follows: Follower,
-    /// Its secrets of slot encryption, by pair. One is taken when its key is made, and that is written before it is sent.
-    slots: Vec<Option<Secret>>,
+    /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
+    slots: Vec<Vec<Secret>>,
     /// Batches proposed for the next number that it has checked and not voted on: another winner of the slot may still come.
     heard: Vec<Heard>,
     /// Blocks for that number, and by round the block it voted for.
@@ -74,7 +74,7 @@ fn block_of(hex: Option<&str>) -> Result<Block, String> {
 }
 
 impl Seat {
-    pub(super) fn open(c: &Common, mut member: Member, mut slots: Vec<Option<Secret>>, key: SigningKey, said: ReplayState) -> Result<Self, String> {
+    pub(super) fn open(c: &Common, mut member: Member, mut slots: Vec<Vec<Secret>>, key: SigningKey, said: ReplayState) -> Result<Self, String> {
         if c.roster.get(member.index() as usize) != Some(&key.verifying_key().to_bytes()) {
             return Err("the key is not the member's in the roster".into());
         }
@@ -82,9 +82,9 @@ impl Seat {
             member.restore_stand(*seq, stand.clone()).map_err(why)?;
         }
         for r in said.committee_releases.values() {
-            let gave = r.slot_key.as_ref().map(|k| slots::decode_slot_key(k).ok_or("a key in the log that does not read")).transpose()?;
-            if let Some(s) = gave.and_then(|k| slots.get_mut(k.0 as usize)) {
-                *s = None;
+            let gave = r.slot_key.as_ref().map(|k| slots::decode_slot_keys(k).ok_or("keys in the log that do not read")).transpose()?;
+            if let Some(s) = gave.and_then(|k| slots.get_mut(k.first()?.0 as usize)) {
+                s.clear();
             }
         }
         let locked_on = said.committee_locked_on.as_ref().map(|(_, p)| Proposal::from_bytes(p).ok_or("a proposal in the log that does not read")).transpose()?;
@@ -264,7 +264,8 @@ impl Seat {
         let lock = decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
         self.release_locked(c, wal, &batch, &lock, block)?;
         let seq = batch.lane.seq;
-        let r = &self.said.committee_releases[&seq];
+        // Of a batch that was final before this member was back it has given nothing, and nobody needs it.
+        let Some(r) = self.said.committee_releases.get(&seq) else { return Ok(vec![]) };
         let (release_wire_hex, slot_key_hex) = (r.release.as_ref().map(hex::encode), r.slot_key.as_ref().map(hex::encode));
         Ok(vec![send(from, WireMsg::TicketReleaseReply { member: self.member.index(), seq, round: r.round, release_wire_hex, slot_key_hex })])
     }
@@ -272,6 +273,12 @@ impl Seat {
     /// See to it that this member's release of `batch`, which `lock` locks, is in the log.
     fn release_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert, block: Option<&str>) -> Result<(), String> {
         let (seq, root) = (batch.lane.seq, batch.root());
+        let next = Locked { root, pair: batch.next_pair(), holders: batch.next.iter().map(|r| r.payer).collect() };
+        if c.chain.as_ref().is_some_and(|k| k.block(seq).is_some_and(|b| b.batch == root && k.is_certified(b))) && c.com.locks(lock, batch).is_err() {
+            // This node began at it, by the stake's certificate, and does not know whose votes locked it.
+            keep(&mut self.locked, seq, next);
+            return Ok(());
+        }
         // The chain first: a member that has not the blocks before this one asks for them, and gives its keys then.
         if let Some(chain) = c.chain.as_mut().filter(|k| k.block(seq).is_none_or(|b| b.batch != root) || !self.locked.contains_key(&seq)) {
             let block = block_of(block)?;
@@ -294,7 +301,7 @@ impl Seat {
                 let r = self.member.release(&c.com, lock, batch).map_err(why)?;
                 let release_wire = r.as_ref().map(encode_ticket_release).transpose()?;
                 let stand = self.member.stand(seq).ok_or("a stand")?;
-                let slot_key = slots::release(&mut self.slots, batch).as_ref().map(slots::encode_slot_key);
+                let slot_key = slots::release(&mut self.slots, batch).as_ref().map(slots::encode_slot_keys);
                 self.unwritten.insert(seq, WalRecord::CommitteeRelease { seq, round: batch.lane.round, batch_root: root, stand, release_wire, slot_key });
             }
             let r = &self.unwritten[&seq];
@@ -304,7 +311,7 @@ impl Seat {
         }
         if !self.locked.contains_key(&seq) {
             // The root has all that the next batch is checked by.
-            keep(&mut self.locked, seq, Locked { root, pair: batch.next_pair(), holders: batch.next.iter().map(|r| r.payer).collect() });
+            keep(&mut self.locked, seq, next);
         }
         Ok(())
     }

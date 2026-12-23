@@ -498,7 +498,7 @@ samasika-keys	panzk-zkvm	lib	-	solana_squared::samasika_keys::	light	-	-
 samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	finals::	light	-	-
+ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
 last-proof	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::the_streams_are	light	-	--nocapture
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-

@@ -123,8 +123,9 @@ impl Certified {
         }
         let (mut t, bytes) = (Tally::NONE, s.to_bytes());
         for (k, sig) in &self.signatures {
-            let stake = by.of.get(k).ok_or("a signer without stake")?;
-            t = t.add(k, *stake).ok_or("a signer out of order")?;
+            // Of one that was convicted since, nothing.
+            let stake = by.of.get(k).copied().unwrap_or(0);
+            t = t.add(k, stake).ok_or("a signer out of order")?;
             if !signed_by(k, &bytes, sig) {
                 return Err("a signature of a statement".into());
             }
@@ -404,6 +405,13 @@ impl Finals {
             return Ok(News { twice: Some([w, s]), ..News::default() });
         }
         self.votes.entry(n).or_default().insert(s.staker, s);
+        if let Some(e) = self.line.get_mut(&n).filter(|e| !e.signatures.is_empty() && e.named == s.named) {
+            // One more on a certificate: when one of its signers is convicted, the others may still be a quorum of the stake that is left.
+            if let Err(at) = e.signatures.binary_search_by_key(&s.staker, |x| x.0) {
+                e.signatures.insert(at, (s.staker, s.signature));
+                self.save(n)?;
+            }
+        }
         self.go_on(by)
     }
 }

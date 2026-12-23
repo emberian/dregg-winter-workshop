@@ -429,7 +429,9 @@ tenth of a second to make), and a signature.
 * **Two winners after one block.** The members wait a quarter of a round for the second block, and vote for the one that `samasika::canonical_tip` takes (Lean `canonicalTip_congr`: all that
   have seen the same blocks take the same one). The other producer's actions go into the next batch. If the votes split all the same, the next winner has the next round,
   and proposes again what a quorum prevoted. A round is used up by a block that was won and by nothing else: a proposal for a later one brings the blocks before it.
-* **The lock** is the committee's, as before: no key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same
+* **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
+  table by which the block is certified (`Committee::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
+  weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. No key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same
   state after it. Its maker promises it against its own stake, has it proved, certified and settled; another does when the maker has not in twelve rounds.
 * **The certificate of the stake** (`core/finals.rs`, Lean `Samasika/Finality`). A producer that holds the lock of a batch and has opened it has made the header with which the batch
   settles. It signs the statement that the block and that header are the next final ones, after the statement before, so all that hold the lock sign the same 120 bytes. The signature is on its
@@ -441,8 +443,8 @@ tenth of a second to make), and a signature.
   shows L1 its certificate (`CERTIFY`), with as few signatures as make a quorum there, and then settles the batch; another producer does when the maker has not in twelve rounds. When the certificate
   comes so late that L1 does not take that table any more, they have the next block measured by the stakes of these days.
 * **Two statements of one number** with one staker's signature: whoever gets both hands them to the watchtowers, and L1 takes the stake, and what stood
-  behind that staker in the table (`STAKER_SHARE`). While a staker with a third or more of a table is
-  convicted, nobody else makes a quorum of that table, and nothing settles until a later table is used.
+  behind that staker in the table (`STAKER_SHARE`). What a quorum is
+  measured against is then the stake that is left, so the others go on, also where that staker had a third or more.
 * **Two blocks for one slot** with one producer's signature: a member that gets both hands them to the watchtowers, and L1 takes the stake (`STAKER_SLASH`).
 * **Actions** go to any producer and it passes them on.
 * **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_chain`): the longer of two that part late, and of two
@@ -453,7 +455,9 @@ tenth of a second to make), and a signature.
 sealed to a round, over the batch before: 2.3 kB beside what it holds for four members, 2.6 kB for 128. The sender asks for no ticket. It takes the members' keys for that batch from
 `GET /slot-keys` and checks each against the root in the manifest (`SlotSender`). A payer has one a round, and its ticket is a function of the round and the payer. It signs two fees for one
 nonce: the order's, and that with the price of the batch's key set. The ledger takes the second when nothing makes the ciphertext, so the order that was spoiled pays for the bytes that show
-it, and it costs the others nothing. Two things to know. An order that was sent, and that the batch of its round leaves out, is opened by the batch's keys all the same: a ticket's own key
+it, and it costs the others nothing. With many producers the keys are of equal seats, shared out by stake
+(`--seats`, `slots::Seating`): as many open an order as every quorum has, and no third of the stake has them. The seats are those of the stakes at the start. When the stakes have moved so far that this is
+no longer so, the network takes no such orders until its members register keys for new seats, which is not built. Two things to know. An order that was sent, and that the batch of its round leaves out, is opened by the batch's keys all the same: a ticket's own key
 keeps such an order shut. And with fewer than 85 members, one honest member's key for the locked batch may by chance fit an order sealed to a round that failed
 (`sealed_across_rounds` in `/status` is false); at four members it takes two such chances, about one in 90,000 a failed round.
 

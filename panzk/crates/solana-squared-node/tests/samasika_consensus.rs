@@ -109,7 +109,7 @@ impl Sim {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions {
-            max_seqs, provers: 1, producers: STAKES.to_vec(), slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
+            max_seqs, provers: 1, producers: STAKES.to_vec(), seats: 5, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
         };
         let t = Instant::now();
         let made = generate_cluster_configs(&o).unwrap();
@@ -138,9 +138,9 @@ impl Sim {
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
         };
         let t = Instant::now();
-        let all = (0..4).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
+        let all = (0..5).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
         all.for_each(|p| s.up(p));
-        println!("twelve nodes: {:.2?}", t.elapsed());
+        println!("thirteen nodes: {:.2?}", t.elapsed());
         s
     }
 
@@ -915,6 +915,15 @@ fn the_stake_certifies_blocks() {
     s.run(20_000);
     assert_eq!(s.settled(), n, "L1 settles what is certified and nothing else");
     assert_eq!(bond(&s), was, "a staker that was away lost something");
+    // With its member of the committee away too no batch is locked: the four others have 600 together. Nobody loses anything for that either.
+    s.nodes.insert(PeerId::Committee(0), None);
+    s.run(2_000);
+    let locked = s.producer(1).chain().unwrap().next_seq();
+    s.run(15_000);
+    assert_eq!(s.producer(1).chain().unwrap().next_seq(), locked, "four of five members are no quorum with less than two thirds of the stake");
+    assert_eq!(bond(&s), was);
+    s.up(PeerId::Committee(0));
+    s.until("a batch by the quorum that is back", 60_000, |s| s.producer(1).chain().unwrap().next_seq() > locked);
     // Those that go down in the meantime have what they signed on their disks.
     s.nodes.insert(PeerId::Producer(2), None);
     s.up(PeerId::Producer(2));
@@ -972,7 +981,7 @@ fn two_statements_of_one_number_cost_the_stake() {
     assert_eq!((before.remove(&address(&its)), before.remove(&address(&user(50)))), (Some(STAKES[3] * BOND), Some(60 * BOND)));
     assert_eq!(stakes(&s), before, "nobody else's stake moves");
     s.sign_twice = None;
-    // The others have 900 of the 1,060 of the table that still certifies, and its own signature counts for nothing on L1.
+    // Its signature counts for nothing any more, and what stood behind it is out of what a quorum is measured against.
     let n = s.settled();
     s.until("more batches on L1", 90_000, |s| s.settled() >= n + 3 && s.agree());
 }
@@ -997,9 +1006,9 @@ fn bad_network(seed: u64) {
                 s.up(p);
             }
         }
-        // Two at once at most, and one member of the four: the others are a quorum.
+        // Two at once at most, and one member of the five. Without the one with 400 of the 1,000 there is no quorum for a while.
         if down.len() < 2 && s.below(100) < 25 {
-            let p = if s.below(3) == 0 { PeerId::Committee(s.below(4) as u32) } else { PeerId::Producer(s.below(5) as u32) };
+            let p = if s.below(3) == 0 { PeerId::Committee(s.below(5) as u32) } else { PeerId::Producer(s.below(5) as u32) };
             let member = |p: &PeerId| matches!(p, PeerId::Committee(_));
             if s.nodes[&p].is_some() && !(member(&p) && down.iter().any(|d| member(&d.1))) {
                 s.nodes.insert(p, None);
@@ -1043,18 +1052,19 @@ fn whoever_was_away_for_long_comes_back() {
     println!("{} batches away, and back at {n}; {} on L1", 70, s.settled());
 }
 
-/// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain: it had less than a third of the stake.
+/// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain,
+/// though it had 400 of the 1,000: what a quorum is measured against is the stake that is left.
 #[test]
 fn two_blocks_for_one_slot_cost_the_stake() {
     let mut s = Sim::new();
     s.until("a batch", 60_000, |s| s.settled() >= 1);
     let before = s.l1.observe_vault().unwrap();
-    let me = key(&s, 1);
-    s.doubles = Some(load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap());
+    let me = key(&s, 0);
+    s.doubles = Some(load_ed25519_signing_key(s.made.keys_dir.join("operator.key")).unwrap());
     let has = |s: &Sim| s.l1.observe_vault().unwrap().stakers.iter().find(|x| x.key == me).map(|x| x.bonded);
-    assert_eq!(has(&s), Some(STAKES[1] * BOND));
+    assert_eq!(has(&s), Some(STAKES[0] * BOND));
     s.until("the stake to be taken", 200_000, |s| has(s).is_none());
-    assert_eq!(s.l1.observe_vault().unwrap().staked, before.staked - STAKES[1] * BOND);
+    assert_eq!(s.l1.observe_vault().unwrap().staked, before.staked - STAKES[0] * BOND);
     assert!(s.alerts.iter().any(|a| a.1 == "two_blocks"));
     s.doubles = None;
     let n = s.settled();

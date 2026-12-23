@@ -5,7 +5,9 @@
 //! the batch before, the pair) and the members' keys for that batch, which `GetSlotColumns` gives with the paths that tie each to its member's
 //! root in the manifest ([`SlotSender`]). The order is 2.6 kB. A payer has one a round.
 //!
-//! The members' registrations are 5.4 MB each and in files beside the manifest, `slot-keys/member-<i>.reg`. The manifest has the hash of each, and
+//! Where the members vote for stake they have the keys in equal seats, more of them for more stake ([`Seating`]).
+//!
+//! The seats' registrations are 5.4 MB each and in files beside the manifest, `slot-keys/member-<i>.reg`. The manifest has the hash of each, and
 //! a node checks the hash and the proof in it before it uses one.
 
 use std::collections::BTreeMap;
@@ -13,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::finality::seats;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Lane, Payload, SealedOrder, slot_ticket};
@@ -27,7 +30,10 @@ use crate::book::{Unsealed, blind_fee, blind_fee_message};
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::wire::{BinReader, BinWriter};
 
-/// A member's keys in the manifest.
+/// Seats whose keys are made or checked at once.
+const AT_ONCE: usize = 8;
+
+/// A seat's keys in the manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotMember {
     /// Of its registration's file.
@@ -40,28 +46,93 @@ pub struct SlotMember {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotKeysConfig {
     pub seed_hex: String,
+    pub seating: Seating,
     pub members: Vec<SlotMember>,
 }
 
-/// How many members' keys open an order: all but the corrupt ones. Every honest member releases for a locked batch, so they come; and the more it
-/// takes, the more keys of another batch leave an order shut ([`SlotBlindCommittee::seals_twins`]).
-pub fn threshold(r: &Handoff) -> usize {
-    (r.committee_size - r.fault_bound) as usize
+/// Who holds the keys, in equal seats: a member with more stake has more of them (Lean `Finality.seats`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seating {
+    /// Seats of each member of the roster, in its order. They are numbered through.
+    pub seats: Vec<u32>,
+    /// How many seats' keys open an order.
+    pub threshold: u32,
 }
 
-/// The mode with the shortest ciphertext that a committee's threshold allows: the packed one takes 16 members.
-pub fn mode(r: &Handoff) -> Mode {
-    if threshold(r) >= 16 { Mode::Ramp } else { Mode::Rom48 }
+impl Seating {
+    /// A seat each, and all but the corrupt ones open an order. Every honest member releases for a locked batch, so they come; and the more it
+    /// takes, the more keys of another batch leave an order shut ([`SlotBlindCommittee::seals_twins`]).
+    pub fn each(r: &Handoff) -> Self {
+        Seating { seats: vec![1; r.committee_size as usize], threshold: r.committee_size - r.fault_bound }
+    }
+
+    /// `of` seats by stake, rounded down, and the most of them that every quorum of the stake has. `None` where a third of the stake would have as many too: the
+    /// stake is in too few hands for so few seats.
+    pub fn by_stake(of: u32, stakes: &[u64]) -> Option<Self> {
+        let total = stakes.iter().try_fold(0u64, |n, s| n.checked_add(*s))?;
+        let seats: Vec<u32> = stakes.iter().map(|s| seats(of.into(), total, *s) as u32).collect();
+        let n: u32 = seats.iter().sum();
+        let all = (1..=n).rev().map(|threshold| Seating { seats: seats.clone(), threshold });
+        all.into_iter().find(|s| s.opens(stakes, total)).filter(|s| s.shut(stakes, total))
+    }
+
+    /// The least stake of members that have `k` seats together, by the number of seats: `None` where nobody has so many.
+    fn least(&self, stakes: &[u64]) -> Vec<Option<u64>> {
+        let n = self.seats.iter().sum::<u32>() as usize;
+        let mut least = vec![None; n + 1];
+        least[0] = Some(0u64);
+        for (seats, stake) in self.seats.iter().zip(stakes) {
+            for k in (0..=n).rev() {
+                let with = least[k.saturating_sub(*seats as usize)].map(|s: u64| s.saturating_add(*stake));
+                least[k] = [least[k], with].into_iter().flatten().min();
+            }
+        }
+        least
+    }
+
+    /// Whether every quorum of `stakes`, of `total`, has the seats to open an order: those that are left out of one have less than a third.
+    pub fn opens(&self, stakes: &[u64], total: u64) -> bool {
+        let n: u32 = self.seats.iter().sum();
+        let Some(out) = n.checked_sub(self.threshold) else { return false };
+        // Without `out + 1` seats too few are left. Who has those has a third, or the others are no quorum. Stake that is not on the roster signs nothing.
+        let away = total.saturating_sub(stakes.iter().sum());
+        self.least(stakes).get(out as usize + 1).copied().flatten().is_none_or(|s| 3 * (u128::from(s) + u128::from(away)) >= u128::from(total))
+    }
+
+    /// Whether no third of the stake has the seats to open an order.
+    pub fn shut(&self, stakes: &[u64], total: u64) -> bool {
+        self.least(stakes).get(self.threshold as usize).copied().flatten().is_none_or(|s| 3 * u128::from(s) > u128::from(total))
+    }
+
+    /// The seats of `member`.
+    pub fn of(&self, member: u32) -> std::ops::Range<u32> {
+        let first = self.seats.iter().take(member as usize).sum();
+        first..first + self.seats.get(member as usize).unwrap_or(&0)
+    }
+
+    pub fn holder(&self, seat: u32) -> Option<u32> {
+        (0..self.seats.len() as u32).find(|m| self.of(*m).contains(&seat))
+    }
+
+    /// Seats that a third of the stake may have: not enough to open an order.
+    fn corrupt(&self) -> usize {
+        (self.seats.iter().sum::<u32>() - self.threshold) as usize
+    }
+
+    /// The mode with the shortest ciphertext that the threshold allows: the packed one takes 16.
+    fn how(&self) -> (usize, Mode) {
+        (self.threshold as usize, if self.threshold >= 16 { Mode::Ramp } else { Mode::Rom48 })
+    }
 }
 
 pub fn epoch(r: &Handoff) -> Epoch {
     Epoch { number: r.epoch, first_slot: 0, slots: EPOCH_SLOTS }
 }
 
-/// The seed of a member's keys of slot encryption, from the one secret of its votes and tickets.
-fn member_seed(r: &Handoff, member: u32, secret: &[u8; 32]) -> Hash {
+/// The seed of a seat's keys of slot encryption, from the one secret of its holder's votes and tickets.
+fn member_seed(r: &Handoff, seat: u32, secret: &[u8; 32]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key("solana-squared-node slot encryption keys v1");
-    h.update(secret).update(&r.instance).update(&r.epoch.to_le_bytes()).update(&member.to_le_bytes());
+    h.update(secret).update(&r.instance).update(&r.epoch.to_le_bytes()).update(&seat.to_le_bytes());
     h.finalize().into()
 }
 
@@ -85,18 +156,23 @@ fn from_file(b: &[u8]) -> Option<Registration> {
     r.is_empty().then_some(of)
 }
 
-/// Make the members' keys and their registrations in `dir`, from the secrets of the roster's members in its order.
-pub fn keygen(roster: &Handoff, secrets: &[[u8; 32]], seed: Hash, dir: &Path) -> Result<SlotKeysConfig, String> {
+/// Make the keys of every seat and their registrations in `dir`, from the secrets of the roster's members in its order.
+pub fn keygen(roster: &Handoff, seating: &Seating, secrets: &[[u8; 32]], seed: Hash, dir: &Path) -> Result<SlotKeysConfig, String> {
+    let secrets: Vec<[u8; 32]> = secrets.iter().zip(&seating.seats).flat_map(|(s, n)| std::iter::repeat_n(*s, *n as usize)).collect();
     let setup = Arc::new(Setup::new(seed, secrets.len()).map_err(|e| format!("slot encryption: {e:?}"))?);
     let epoch = epoch(roster);
     let made: Vec<Registration> = std::thread::scope(|s| {
         let (setup, epoch) = (&setup, &epoch);
         let one = |(i, x): (usize, &[u8; 32])| {
             let seed = member_seed(roster, i as u32, x);
-            s.spawn(move || setup.register_seeded(epoch, i, seed).map(|r| r.0).map_err(|e| format!("member {i}'s keys: {e:?}")))
+            s.spawn(move || setup.register_seeded(epoch, i, seed).map(|r| r.0).map_err(|e| format!("seat {i}'s keys: {e:?}")))
         };
-        let work: Vec<_> = secrets.iter().enumerate().map(one).collect();
-        work.into_iter().map(|w| w.join().map_err(|_| "a member's keys".to_string())?).collect::<Result<_, String>>()
+        let mut all = vec![];
+        for some in secrets.iter().enumerate().collect::<Vec<_>>().chunks(AT_ONCE) {
+            let work: Vec<_> = some.iter().copied().map(one).collect();
+            all.extend(work.into_iter().map(|w| w.join().map_err(|_| "a seat's keys".to_string())?).collect::<Result<Vec<_>, String>>()?);
+        }
+        Ok::<_, String>(all)
     })?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut hashes = vec![];
@@ -105,19 +181,23 @@ pub fn keygen(roster: &Handoff, secrets: &[[u8; 32]], seed: Hash, dir: &Path) ->
         std::fs::write(file(dir, i), &b).map_err(|e| format!("{}: {e}", file(dir, i).display()))?;
         hashes.push(blake3::hash(&b).to_hex().to_string());
     }
-    let com = admit(&setup, roster, &made)?;
+    let com = admit(&setup, roster, seating, &made)?;
     let members = hashes.into_iter().zip(com.roots()).map(|(blake3_hex, r)| SlotMember { blake3_hex, root_hex: hex::encode(r) }).collect();
-    Ok(SlotKeysConfig { seed_hex: hex::encode(seed), members })
+    Ok(SlotKeysConfig { seed_hex: hex::encode(seed), seating: seating.clone(), members })
 }
 
-/// Check the members' registrations, each on a thread of its own.
-fn admit(setup: &Arc<Setup>, roster: &Handoff, all: &[Registration]) -> Result<SlotBlindCommittee, String> {
+/// Check the seats' registrations, each on a thread of its own.
+fn admit(setup: &Arc<Setup>, roster: &Handoff, seating: &Seating, all: &[Registration]) -> Result<SlotBlindCommittee, String> {
     let epoch = epoch(roster);
     let admitted = std::thread::scope(|s| {
-        let work: Vec<_> = all.iter().enumerate().map(|(i, r)| s.spawn(move || setup.admit(&epoch, i, r))).collect();
-        work.into_iter().map(|w| w.join().map_err(|_| "a registration".to_string())?.map_err(|e| format!("a registration of slot encryption: {e:?}"))).collect::<Result<_, _>>()
+        let mut done = vec![];
+        for some in all.iter().enumerate().collect::<Vec<_>>().chunks(AT_ONCE) {
+            let work: Vec<_> = some.iter().map(|&(i, r)| s.spawn(move || setup.admit(&epoch, i, r))).collect();
+            done.extend(work.into_iter().map(|w| w.join().map_err(|_| "a registration".to_string())?.map_err(|e| format!("a registration of slot encryption: {e:?}"))).collect::<Result<Vec<_>, _>>()?);
+        }
+        Ok::<_, String>(done)
     })?;
-    SlotBlindCommittee::from_admitted(setup.clone(), threshold(roster), mode(roster), admitted).map_err(|e| format!("slot encryption: {e:?}"))
+    SlotBlindCommittee::from_admitted(setup.clone(), seating.how().0, seating.how().1, admitted).map_err(|e| format!("slot encryption: {e:?}"))
 }
 
 /// The committee's keys as the manifest has them, from the files in `dir`. The nodes of one process share them.
@@ -130,8 +210,9 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
     if let Some(k) = loaded.get(&id) {
         return Ok(Some(k.clone()));
     }
-    if c.members.len() != roster.committee_size as usize {
-        return Err("slot_keys: a registration of each member".into());
+    let seats: u32 = c.seating.seats.iter().sum();
+    if c.seating.seats.len() != roster.committee_size as usize || c.members.len() != seats as usize || !(1..=seats).contains(&c.seating.threshold) {
+        return Err("slot_keys: a registration of each seat".into());
     }
     let mut all = vec![];
     for (i, s) in c.members.iter().enumerate() {
@@ -143,7 +224,7 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
         all.push(from_file(&b).ok_or_else(|| format!("{} does not read", path.display()))?);
     }
     let setup = Arc::new(Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, all.len()).map_err(|e| format!("slot encryption: {e:?}"))?);
-    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &all)?, setup, roster });
+    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all)?, setup, roster, seating: c.seating.clone() });
     loaded.insert(id, of.clone());
     Ok(Some(of))
 }
@@ -152,27 +233,33 @@ pub struct SlotKeys {
     pub com: SlotBlindCommittee,
     setup: Arc<Setup>,
     roster: Handoff,
+    pub seating: Seating,
 }
 
-/// The pair of a member's key and the key.
+/// The pair of a seat's key and the key.
 pub type SlotKey = (u32, Release);
 
 impl SlotKeys {
     /// Bytes of a batch's key set, which an order that does not open pays for.
     pub fn key_set(&self) -> usize {
-        self.setup.key_set_len(threshold(&self.roster))
+        self.setup.key_set_len(self.seating.how().0)
     }
 
     /// Whether what the honest members release for the batch they lock is too little, with the corrupt members' keys, to open what was sealed to
-    /// another. It is from 85 members on.
+    /// another. It is from 85 seats on.
     pub fn seals_twins(&self) -> bool {
-        self.com.seals_twins(self.roster.fault_bound as usize)
+        self.com.seals_twins(self.seating.corrupt())
     }
 
-    /// The secrets of `member`, without those before `pair`.
-    pub fn secrets(&self, member: u32, secret: &[u8; 32]) -> Result<Vec<Option<Secret>>, String> {
-        let all = self.setup.secrets(&epoch(&self.roster), member as usize, member_seed(&self.roster, member, secret));
-        Ok(all.map_err(|e| format!("slot encryption: {e:?}"))?.into_iter().map(Some).collect())
+    /// The secrets of `member`: for each pair, those of its seats.
+    pub fn secrets(&self, member: u32, secret: &[u8; 32]) -> Result<Vec<Vec<Secret>>, String> {
+        let mut by_pair: Vec<Vec<Secret>> = vec![];
+        for seat in self.seating.of(member) {
+            let all = self.setup.secrets(&epoch(&self.roster), seat as usize, member_seed(&self.roster, seat, secret)).map_err(|e| format!("slot encryption: {e:?}"))?;
+            by_pair.resize_with(all.len(), Vec::new);
+            all.into_iter().zip(&mut by_pair).for_each(|(s, of)| of.push(s));
+        }
+        Ok(by_pair)
     }
 
     pub fn release_ok(&self, b: &BlindBatch, k: &SlotKey) -> bool {
@@ -213,26 +300,31 @@ pub fn unsealed(b: &BlindBatch, ticketed: Vec<Option<Payload>>, slotted: Vec<Uns
     b.ticketed().cloned().zip(ticketed).map(|(order, holds)| Unsealed { order, holds, void: false }).chain(slotted).collect()
 }
 
-/// A member's key for the batch, by the wire.
-pub fn encode_slot_key(k: &SlotKey) -> Vec<u8> {
+/// A member's keys for the batch, by the wire.
+pub fn encode_slot_keys(all: &Vec<SlotKey>) -> Vec<u8> {
     let mut w = BinWriter::new();
-    w.u32(k.0);
-    w.u32(k.1.member as u32);
-    w.bytes(&k.1.bytes);
+    w.u32(all.len() as u32);
+    for k in all {
+        w.u32(k.0);
+        w.u32(k.1.member as u32);
+        w.bytes(&k.1.bytes);
+    }
     w.finish()
 }
 
-pub fn decode_slot_key(b: &[u8]) -> Option<SlotKey> {
+pub fn decode_slot_keys(b: &[u8]) -> Option<Vec<SlotKey>> {
     let mut r = BinReader::new(b);
-    let k = (r.u32()?, Release { member: r.u32()? as usize, bytes: r.vec(1 << 16)? });
-    r.is_empty().then_some(k)
+    let n = r.u32().filter(|n| *n <= 1 << 10)?;
+    let all = (0..n).map(|_| Some((r.u32()?, Release { member: r.u32()? as usize, bytes: r.vec(1 << 16)? }))).collect::<Option<_>>()?;
+    r.is_empty().then_some(all)
 }
 
-/// The key a member releases for the locked batch `b`.
-pub fn release(secrets: &mut [Option<Secret>], b: &BlindBatch) -> Option<SlotKey> {
+/// The keys a member releases for the locked batch `b`: of each of its seats. `None` where it has none to give.
+pub fn release(secrets: &mut [Vec<Secret>], b: &BlindBatch) -> Option<Vec<SlotKey>> {
     b.slotted().next()?;
-    let s = secrets.get_mut(b.pair as usize)?.take()?;
-    Some((b.pair, s.release(&batch_id(&b.lane, &b.prev))))
+    let of = std::mem::take(secrets.get_mut(b.pair as usize)?);
+    let all: Vec<SlotKey> = of.into_iter().map(|s| (b.pair, s.release(&batch_id(&b.lane, &b.prev)))).collect();
+    Some(all).filter(|a| !a.is_empty())
 }
 
 pub fn encode_key_part(p: &KeyPart) -> Vec<u8> {
@@ -276,6 +368,7 @@ pub struct SlotSender {
     setup: Setup,
     roots: Vec<Hash>,
     roster: Handoff,
+    seating: Seating,
 }
 
 /// The account that pays for an order, as the ledger has it when the order's batch runs.
@@ -300,7 +393,7 @@ impl SlotSender {
         let c = m.slot_keys.as_ref().ok_or("this network takes no orders under slot encryption")?;
         let roots = c.members.iter().map(|m| decode_hex_exact("slot_keys.root_hex", &m.root_hex)).collect::<Result<Vec<_>, _>>()?;
         let setup = Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, roots.len()).map_err(|e| format!("{e:?}"))?;
-        Ok(SlotSender { setup, roots, roster: m.handoff()? })
+        Ok(SlotSender { setup, roots, roster: m.handoff()?, seating: c.seating.clone() })
     }
 
     /// The ciphertext of an order of `payer` that holds `plaintext`, for the batch that `columns` (the answer to `GetSlotColumns`) is of.
@@ -320,7 +413,7 @@ impl SlotSender {
         };
         let list = columns["columns"].as_array().ok_or("columns")?.iter().map(one).collect::<Result<Vec<_>, String>>()?;
         let ticket = slot_ticket(&lane, &anchor, payer);
-        let how = (threshold(&self.roster), mode(&self.roster));
+        let how = self.seating.how();
         let ct = seal_by_columns(&self.setup, &self.roots, EPOCH_SLOTS, how, &lane, &anchor, pair, &list, ticket, payer, plaintext);
         Ok((lane, ticket, ct.map_err(|e| format!("the members' keys: {e:?}"))?))
     }
@@ -328,7 +421,7 @@ impl SlotSender {
     /// The whole order, with both its fees and the payer's signatures.
     pub fn order(&self, inst: &Root, by: &Payer<'_>, asks: &Asks, (lane, ticket, ciphertext): (Lane, u32, Vec<u8>)) -> Result<SealedOrder, String> {
         let payer = by.key.verifying_key().to_bytes();
-        let key_set = self.setup.key_set_len(threshold(&self.roster)) as u64;
+        let key_set = self.setup.key_set_len(self.seating.how().0) as u64;
         let fees = slot_fees(&asks.prices, key_set, ciphertext.len(), asks.bits, asks.tip).ok_or("an amount")?;
         let [fee, void] = fees.map(|n| blind_fee_message(inst, &payer, &by.commitment, by.nonce, by.slot, &ciphertext, n));
         let sign = |m: &[u8]| by.key.sign(m).to_bytes();
@@ -344,4 +437,51 @@ pub fn slot_fees(prices: &Prices, key_set: u64, ciphertext: usize, bits: u64, ti
     let fee = blind_fee(prices, ciphertext, bits, tip)?;
     let void = fee.checked_add(key_set.checked_mul(prices.byte)?)?;
     (void < panzk_zkvm::solana_squared::step::LIMIT).then_some([fee, void])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Seating;
+
+    /// Every quorum opens and no third does, for stakes drawn at random, by trying all sets of members.
+    #[test]
+    fn seats_open_for_a_quorum_and_for_no_third() {
+        let mut x = 5u64;
+        let mut draw = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let (mut made, mut refused) = (0, 0);
+        for _ in 0..400 {
+            let stakes: Vec<u64> = (0..2 + draw(6)).map(|_| 1 + draw(1_000)).collect();
+            let total: u64 = stakes.iter().sum();
+            let Some(s) = Seating::by_stake(1 + draw(40) as u32, &stakes) else {
+                refused += 1;
+                continue;
+            };
+            made += 1;
+            // The stakes move, and some leave the roster: `opens` and `shut` say what all sets say.
+            let later: Vec<u64> = stakes.iter().map(|n| if draw(3) == 0 { draw(1_500) } else { *n }).collect();
+            for (stakes, total) in [(&stakes, total), (&later, later.iter().sum::<u64>() + draw(300))] {
+                let (mut opens, mut shut) = (true, true);
+                for set in 0u32..1 << stakes.len() {
+                    let of = |l: &mut dyn Iterator<Item = u64>| l.enumerate().filter(|i| set >> i.0 & 1 == 1).map(|i| i.1).sum::<u64>();
+                    let (stake, seats) = (of(&mut stakes.iter().copied()), of(&mut s.seats.iter().map(|n| u64::from(*n))));
+                    opens &= !(3 * stake > 2 * total) || seats >= s.threshold.into();
+                    shut &= !(3 * stake <= total) || seats < s.threshold.into();
+                }
+                assert_eq!((s.opens(stakes, total), s.shut(stakes, total)), (opens, shut), "{s:?} {stakes:?} of {total}");
+            }
+            assert!(s.opens(&stakes, total) && s.shut(&stakes, total));
+        }
+        assert!(made > 100 && refused > 10, "{made} {refused}");
+    }
+
+    #[test]
+    fn a_seat_has_one_holder() {
+        let s = Seating::by_stake(20, &[400, 250, 200, 100, 50]).unwrap();
+        assert_eq!((&s.seats[..], s.threshold), (&[8, 5, 4, 2, 1][..], 14));
+        assert_eq!((0..20).map(|i| s.holder(i).unwrap()).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4]);
+        assert_eq!((s.of(3), s.holder(20)), (17..19, None));
+    }
 }

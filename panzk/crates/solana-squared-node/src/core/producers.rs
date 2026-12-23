@@ -249,8 +249,6 @@ pub struct Chain {
     /// Whose signatures count for how much, by the table of an epoch; and everybody that this node has seen on L1 with a stake.
     voters: BTreeMap<u64, Weights>,
     stakers: BTreeSet<[u8; 32]>,
-    /// Those that were convicted: L1 counts none of their signatures any more.
-    convicted: BTreeSet<[u8; 32]>,
     /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
     done: u64,
     certified: BTreeMap<u64, [u8; 32]>,
@@ -327,10 +325,13 @@ impl Chain {
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut c = Chain {
-            producers: producers.clone(), instance, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), convicted: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
+            producers: producers.clone(), instance, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
+        }
+        if let Ok(b) = std::fs::read(c.voters_file()) {
+            c.voters = Self::read_voters(&b).ok_or_else(|| format!("{} does not read", c.voters_file().display()))?;
         }
         if let Ok(b) = std::fs::read(c.dir.join("first")) {
             c.first = u64::from_le_bytes(b.try_into().map_err(|_| format!("{}: not a number", c.dir.join("first").display()))?);
@@ -383,10 +384,19 @@ impl Chain {
         self.clock = Some((l1.genesis, l1.slot_len));
         let now = table_of(&l1.stakers);
         self.stakers.extend(l1.voters.iter().map(|v| v.key));
-        self.convicted.extend(l1.voters.iter().filter(|v| v.convicted).map(|v| v.key));
+        let mut changed = false;
         for t in &l1.tables {
             let of = l1.voters.iter().filter_map(|v| Some((v.key, v.weights.iter().find(|w| w.0 == t.epoch && w.1 > 0)?.1))).collect();
-            self.voters.insert(t.epoch, Weights { total: t.total, of });
+            let w = Weights { total: t.left, of };
+            changed |= self.voters.get(&t.epoch) != Some(&w);
+            self.voters.insert(t.epoch, w);
+        }
+        if changed {
+            // Those that blocks and certificates may still be measured by.
+            while self.voters.len() > 64 {
+                self.voters.pop_first();
+            }
+            self.save_voters()?;
         }
         // Read a moment before or after a stake moved, it is not L1's, and the next look has it.
         if (wide(&now.root())[..32] == l1.table_root) && now.total() == l1.staked && self.known.last() != Some(&now) {
@@ -395,16 +405,9 @@ impl Chain {
         self.fill(&l1.tables)
     }
 
-    /// Whose signatures count for how much by the table of `epoch`, as L1 has it.
+    /// Whose signatures count for how much by the table of `epoch`, as L1 has it: without those that were convicted since.
     pub fn weights(&self, epoch: u64) -> Option<Weights> {
         self.voters.get(&epoch).cloned()
-    }
-
-    /// The same as L1 counts them now: nothing for a staker that was convicted since.
-    pub fn weights_on_l1(&self, epoch: u64) -> Option<Weights> {
-        let mut w = self.weights(epoch)?;
-        w.of.retain(|k, _| !self.convicted.contains(k));
-        Some(w)
     }
 
     /// Whether this node has seen a stake of `key` on L1.
@@ -456,6 +459,37 @@ impl Chain {
             self.save_stakes()?;
         }
         Ok(lacks)
+    }
+
+    fn voters_file(&self) -> PathBuf {
+        self.dir.join("voters")
+    }
+
+    /// Whose signatures count for how much, on the disk: L1 forgets it after a few epochs, and the last block may be older than that.
+    fn save_voters(&self) -> Result<(), String> {
+        let mut w = BinWriter::new();
+        w.u32(self.voters.len() as u32);
+        for (e, v) in &self.voters {
+            w.u64(*e);
+            w.u64(v.total);
+            w.u32(v.of.len() as u32);
+            v.of.iter().for_each(|(k, s)| {
+                w.fixed(k);
+                w.u64(*s);
+            });
+        }
+        let new = self.dir.join("new-voters");
+        std::fs::write(&new, w.finish()).and_then(|()| std::fs::rename(&new, self.voters_file())).map_err(|e| format!("{}: {e}", self.voters_file().display()))
+    }
+
+    fn read_voters(b: &[u8]) -> Option<BTreeMap<u64, Weights>> {
+        let mut r = BinReader::new(b);
+        let n = r.u32()?;
+        let all = (0..n).map(|_| {
+            let (e, total, n) = (r.u64()?, r.u64()?, r.u32()?);
+            Some((e, Weights { total, of: (0..n).map(|_| Some((r.fixed()?, r.u64()?))).collect::<Option<_>>()? }))
+        });
+        all.collect::<Option<_>>().filter(|_| r.is_empty())
     }
 
     fn stakes_file(&self) -> PathBuf {
@@ -518,7 +552,7 @@ impl Chain {
     }
 
     /// The header of the block before number `seq`, where this node has it.
-    fn header_before(&self, seq: u64) -> Result<&Header, String> {
+    pub(super) fn header_before(&self, seq: u64) -> Result<&Header, String> {
         let of = match seq.checked_sub(1) {
             None => Some(&self.genesis).filter(|_| self.first == 0),
             Some(s) => self.block(s).map(|b| &b.header),
@@ -558,6 +592,10 @@ impl Chain {
         self.done
     }
 
+    pub fn is_certified(&self, b: &Block) -> bool {
+        self.certified.get(&b.seq) == Some(&self.signed_digest(b))
+    }
+
     /// Whether `b` is another block than the certified one of its number.
     fn against(&self, b: &Block) -> bool {
         self.certified.get(&b.seq).is_some_and(|d| *d != self.signed_digest(b))
@@ -593,6 +631,11 @@ impl Chain {
         (self.first, self.seen, self.proved) = (b.seq, b.seq + 1, b.seq);
         self.blocks = vec![b];
         Ok(())
+    }
+
+    /// The number of the first block this node has.
+    pub fn first(&self) -> u64 {
+        self.first
     }
 
     pub fn blocks(&self) -> &[Block] {

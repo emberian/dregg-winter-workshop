@@ -208,11 +208,10 @@ pub fn table_of(stakers: &[Stake]) -> StakeTable {
     t
 }
 
-/// What stood behind a staker when each of the last epochs began; also of one that was convicted since, whose signatures count for nothing on L1 any more.
+/// What stood behind a staker when each of the last epochs began: nothing, of one that was convicted since.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Voter {
     pub key: Address,
-    pub convicted: bool,
     pub weights: Vec<(u64, u64)>,
 }
 
@@ -248,6 +247,8 @@ pub struct EpochTable {
     pub epoch: u64,
     pub root: [u64; 4],
     pub total: u64,
+    /// The total without the stake of those that were convicted since: what a quorum is measured against. The slots are drawn with the whole of it.
+    pub left: u64,
 }
 
 /// What convicts a staker: its own signatures.
@@ -803,7 +804,7 @@ impl<R: L1Rpc> VaultClient<R> {
             if s.bonded > 0 {
                 all.push(Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place });
             }
-            voters.push(Voter { key: s.key, convicted: s.convicted, weights: epochs.clone().filter_map(|e| Some((e, had(&s, e)?))).collect() });
+            voters.push(Voter { key: s.key, weights: epochs.clone().filter_map(|e| Some((e, s.weight_at(e)?))).collect() });
         }
         if ledger_run::bytes(&table_of(&all).root()) == *root {
             *last = ((*root, epochs.end), all.clone(), voters.clone());
@@ -1263,7 +1264,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let begun = now.map_or(0..0, |e| (e + 1).saturating_sub(samasika::SNAPSHOTS)..e + 1);
         let (stakers, voters) = self.stakers(&ledger_run::bytes(&samasika::table(&v).root), &begun)?;
         let certified = vault::of_stakers(&v).then(|| CertifiedWire { statement_hex: hex::encode(finality::last(&v, self.vault_address).to_bytes()), table_epoch: finality::table_epoch(&v) });
-        let tables = begun.filter_map(|epoch| samasika::table_at(&v, epoch).map(|t| EpochTable { epoch, root: t.root, total: t.total })).collect();
+        let tables = begun.filter_map(|epoch| samasika::table_at(&v, epoch).map(|t| EpochTable { epoch, root: t.root, total: t.total, left: samasika::left_at(&v, epoch).unwrap_or(t.total) })).collect();
         let (staked, held) = (samasika::table(&v), u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?);
         if held < staked.total {
             return Err(format!("the bond account holds {held} $DREGG and the vault counts {} staked", staked.total));

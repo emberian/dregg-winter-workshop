@@ -21,8 +21,9 @@ use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 use serde::{Deserialize, Serialize};
 use solana_address::Address as Pubkey;
 
+use crate::slots::Seating;
 use crate::config::{
-    load_ed25519_signing_key,
+    load_secret_32,
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
@@ -95,6 +96,10 @@ pub enum Commands {
         /// The stakes of many producers in least bonds, as `50,20,15,10,5`: each makes batches in the slots it wins. Without it the operator makes them all.
         #[arg(long, value_delimiter = ',')]
         producers: Vec<u64>,
+        /// Among how many equal seats the keys of slot encryption are shared out by stake, where there are many producers. More follow the stake more closely, and each
+        /// has 5.4 MB of keys that every node reads.
+        #[arg(long, default_value_t = 16)]
+        seats: u32,
         /// Where wallets outside reach the network, as they write it: `https://<host>/node`.
         #[arg(long)]
         public_url: Option<String>,
@@ -317,7 +322,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url, seats } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -333,6 +338,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 pool: !no_pool,
                 slot_orders,
                 producers,
+                seats,
                 public_url,
                 lease_slots,
                 unbond_slots,
@@ -493,6 +499,8 @@ pub struct KeygenOptions {
     pub name: String,
     pub committee_size: u32,
     pub fault_bound: u32,
+    /// Where there are many producers: the seats that have the keys of slot encryption, shared out by stake. Each has 5.4 MB of keys.
+    pub seats: u32,
     pub provers: u32,
     pub ticket_bits: u8,
     /// L1 is served here when `l1_rpc_url` names no other, and the nodes on the ports after it ([`Ports`]).
@@ -534,6 +542,7 @@ impl KeygenOptions {
             name: NAME.into(),
             committee_size: 4,
             fault_bound: 1,
+            seats: 16,
             provers: 2,
             ticket_bits: 5,
             base_port: 18_900,
@@ -653,7 +662,8 @@ fn genesis_ledger(pool: &GenesisPoolConfig, faucet: [u8; 32], instance: Root) ->
 /// Make a cluster's secrets, its genesis and the configuration of each of its nodes. A directory that has a network keeps it: this never
 /// writes over keys.
 pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
-    let (n, f) = (o.committee_size, o.fault_bound);
+    // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
+    let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
         return Err(format!("a committee of {n} with {f} corrupt: it has 1 to {MAX_MEMBERS} members, and not all of them corrupt"));
     }
@@ -691,9 +701,17 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let mint = public(&secret("dregg-mint.key")?);
     secret("payer.key")?;
     (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
-    let members = (0..n)
-        .map(|i| Ok((SigningKey::from_bytes(&secret(&format!("committee-{i}.ed25519.key"))?), secret(&format!("committee-{i}.master.key"))?)))
-        .collect::<Result<Vec<_>, String>>()?;
+    // A producer signs its blocks, its votes and its registration with one key: the one that has the stake on L1.
+    let own = |i: u32| match i {
+        0 => load_secret_32(keys_dir.join("operator.key")),
+        _ => secret(&format!("producer-{i}.key")),
+    };
+    let member = |i: u32| {
+        let name = format!("committee-{i}.ed25519.key");
+        let key = if o.producers.is_empty() { secret(&name)? } else { own(i).and_then(|s| write_secret_0600(keys_dir.join(name), &s).map(|()| s))? };
+        Ok((SigningKey::from_bytes(&key), secret(&format!("committee-{i}.master.key"))?))
+    };
+    let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
     let namespace = fresh_secret()?;
     let vault = vault_address(&program_id, &authority, &namespace);
@@ -728,14 +746,20 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
 
     let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
     let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution == L1ExecutionKind::CommitteeFastPath;
-    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
+    let seating = match &o.producers[..] {
+        [] => Seating::each(&roster),
+        stakes => Seating::by_stake(o.seats, stakes).ok_or_else(|| {
+            format!("no {} seats for these stakes open an order for every quorum and for no third of the stake: ask for more seats, or spread the stake", o.seats)
+        })?,
+    };
+    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
     let entry = |(i, stake): (u32, &u64)| {
-        let key = if i == 0 { load_ed25519_signing_key(keys_dir.join("operator.key"))? } else { SigningKey::from_bytes(&secret(&format!("producer-{i}.key"))?) };
+        let key = &members[i as usize].0;
         Ok::<_, String>(ProducerEntry {
             ed25519_pubkey_hex: hex::encode(key.verifying_key().to_bytes()),
-            vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(&key)),
+            vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(key)),
             stake: stake.checked_mul(MIN_BOND).ok_or("a stake that is too large")?,
             endpoint: url(ports.of(RoleKind::Sequencer, i)),
         })

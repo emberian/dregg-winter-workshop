@@ -180,6 +180,22 @@ fn one_sequence_number_locks_one_batch() {
     assert_eq!(f.com.locks(&lock, &other), Err(BlindError::Certificate("not a lock of this batch")));
 }
 
+/// The prevotes of round 0 come together only after three members have prevoted another batch in round 2: they precommit round 0 no more, and the number locks what
+/// round 2 does. A member that precommitted both would have been in two locks.
+#[test]
+fn a_late_quorum_of_prevotes_locks_nothing() {
+    let mut f = fix(0);
+    let u = key(10);
+    let (l0, l2) = (f.com.lane(7, 0), f.com.lane(7, 2));
+    let (b0, _) = f.batch(l0, vec![f.order(l0, 0, &u, &payload(1).to_bytes())]);
+    let (other, _) = f.batch(l2, vec![f.order(l2, 0, &u, &payload(2).to_bytes())]);
+    let late = f.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
+    let polka = f.prevote(&[1, 2, 3], 2, &other, None).unwrap();
+    assert!(f.members[0].precommit(&f.com, &late).is_some(), "it has voted in no later round");
+    assert!([1, 2].iter().all(|i| f.members[*i].precommit(&f.com, &late).is_none()));
+    assert!(f.precommit(&[1, 2, 3], &polka).is_ok());
+}
+
 #[test]
 fn orders_and_batches_refused() {
     let f = fix(0);

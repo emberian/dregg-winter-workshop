@@ -1697,7 +1697,7 @@ pub enum WireMsg {
         seq: u64,
         round: u8,
         release_wire_hex: Option<String>,
-        /// Its key of slot encryption, for a batch with such orders: `slots::encode_slot_key`.
+        /// The keys of its seats of slot encryption, for a batch with such orders: `slots::encode_slot_keys`.
         #[serde(default)]
         slot_key_hex: Option<String>,
     },
