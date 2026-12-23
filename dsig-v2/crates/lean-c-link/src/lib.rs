@@ -36,6 +36,42 @@ pub fn toolchain(project: &Path) -> String {
     )
 }
 
+/// `lean -c` on `module`, once for each content of the file and toolchain in a target directory: the
+/// file imports nothing beyond the prelude, so these two decide the C. Every feature set of a crate
+/// has a build script run of its own, and compiling its receivers takes minutes on a busy machine.
+/// An entry of `<profile directory>/lean-c` holds the source and the toolchain it was made from, which
+/// are compared whole, so the name's hash only finds it.
+fn lean_to_c(project: &Path, module: &str, version: &str, c: &Path) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let source = fs::read(project.join(module)).unwrap();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // OUT_DIR is <profile directory>/build/<package>-<hash>/out
+    let store = out.ancestors().nth(3).unwrap().join("lean-c");
+    let mut hasher = DefaultHasher::new();
+    (&source, version).hash(&mut hasher);
+    let entry = store.join(format!("{:016x}", hasher.finish()));
+    let made_from = |name: &str, bytes: &[u8]| fs::read(entry.join(name)).is_ok_and(|kept| kept == bytes);
+    if made_from("source.lean", &source) && made_from("toolchain", version.as_bytes()) {
+        fs::copy(entry.join("out.c"), c).unwrap();
+        return;
+    }
+    run(Command::new("lean")
+        .current_dir(project)
+        .arg(version)
+        .args(["-M", "4096", "-j1", "-c"])
+        .arg(c)
+        .arg(module));
+    // Whole or not at all: another build script may be making the same entry.
+    let new = store.join(format!("new-{}-{:016x}", std::process::id(), hasher.finish()));
+    fs::create_dir_all(&new).unwrap();
+    fs::copy(c, new.join("out.c")).unwrap();
+    fs::write(new.join("source.lean"), &source).unwrap();
+    fs::write(new.join("toolchain"), version).unwrap();
+    if fs::rename(&new, &entry).is_err() {
+        fs::remove_dir_all(&new).unwrap();
+    }
+}
+
 /// Compile `module` (a path relative to `project`, a file that imports nothing beyond the
 /// prelude) to C, build it for the target of this build script with the prototypes in
 /// `exports` (`%` stands for the name), and link it as `lib_name`.
@@ -46,12 +82,7 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
     }
     let version = toolchain(project);
     let c = format!("{lib_name}_lean.c");
-    run(Command::new("lean")
-        .current_dir(project)
-        .arg(&version)
-        .args(["-M", "4096", "-j1", "-c"])
-        .arg(out.join(&c))
-        .arg(module));
+    lean_to_c(project, module, &version, &out.join(&c));
 
     let lean_prefix = || {
         let prefix = run(Command::new("lean").args([&version, "--print-prefix"]));
