@@ -333,10 +333,6 @@ import Dsig.Compiler.WRegion
 import Dsig.Compiler.WRegionOpt
 import Dsig.Compiler.WRegionSlab
 import Dsig.Compiler.WRegionWord
-import Dsig.Compiler.Wqo
-import Dsig.Compiler.LoopSupercompile
-import Dsig.Compiler.LoopKernels
-import Dsig.Compiler.RvsdgLoops
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser
 import Dsig.Compiler.FutamuraWordMembrane
