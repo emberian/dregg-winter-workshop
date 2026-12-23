@@ -17,10 +17,11 @@ import PanZk.Zkvm.Samasika.VrfThreshold
 
 ## What is assumed
 
-The theorems are about the slots really won, by the integer threshold of `VrfThreshold`. How likely a margin is, given
-the honest fraction of the stake, is a statement about random VRF outputs and is NOT proved here. It enters as two named
-hypotheses, `ShortRangeMargin` and `LongRangeMargin`: comparisons between counts of won slots. Of the stake itself Lean
-has `split_list_never_gains`: dividing a stake into more keys does not raise its chance at a slot.
+The theorems are about the slots really won, by the integer threshold of `VrfThreshold`, and take two named
+hypotheses, `ShortRangeMargin` and `LongRangeMargin`: comparisons between counts of won slots. How likely a margin is,
+given the honest fraction of the stake, is in `MarginOdds` (the fraction of uniform VRF draws on which one fails) and
+`MarginNumbers` (the slots to finality, the floor at `ssqParams`). Of the stake itself Lean has
+`split_list_never_gains`: dividing a stake into more keys does not raise its chance at a slot.
 
 `Delivery` is the network's delay bound together with the longest-chain rule for honest producers. `example_delivery`,
 `example_short_margin` and `example_long_margin` establish all three for one run of two producers.

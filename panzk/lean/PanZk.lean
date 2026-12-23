@@ -398,6 +398,7 @@ import PanZk.Zkvm.Samasika.ConsensusSound
 import PanZk.Zkvm.Samasika.DrawCount
 import PanZk.Zkvm.Samasika.SlotOdds
 import PanZk.Zkvm.Samasika.MarginOdds
+import PanZk.Zkvm.Samasika.MarginNumbers
 import PanZk.Zkvm.Samasika.Parameters
 import PanZk.Zkvm.Samasika.Checkpoint
 import PanZk.Zkvm.Samasika.Slashing
