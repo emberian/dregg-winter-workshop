@@ -406,3 +406,38 @@ fn a_settler_has_no_choice() {
     assert!(n.check(0, &next.batch, &next.proofs, 0, (&took, &[])).is_err());
     n.batch(&one, 2);
 }
+
+/// What an action costs in this kind of vault, in a batch that has as many people act as its room has a place for.
+#[test]
+#[ignore = "a survey; prints"]
+fn what_an_action_costs() {
+    let mut n = Net::new();
+    let people: Vec<Keypair> = (10..18).map(person).collect();
+    people.iter().for_each(|p| drop(n.l.svm.airdrop(&p.pubkey(), 10_000_000_000).unwrap()));
+    let kept = |n: &Net, p: &Keypair| n.l.svm.get_balance(&p.pubkey()).unwrap();
+    for p in &people {
+        n.deposit(p, 5_000_000);
+    }
+    for (i, p) in people.iter().enumerate() {
+        let (was, m) = (kept(&n, p), n.pays(p, 0, [0x5A; 32], 1_000 + i as u64));
+        let (units, bytes) = n.post(p, 50_000, &m);
+        if i == 0 {
+            println!("a message in the clear: {units} units, {bytes} B, {} lamports beside the 50000 it brings", was - kept(&n, p) - 50_000);
+        }
+    }
+    let one = n.reader();
+    let t = std::time::Instant::now();
+    one.next(&n.world, &n.queue(), 16, [1; 32]).unwrap();
+    println!("a reader makes a batch of 16 entries in {:.2?}", t.elapsed());
+    let t = std::time::Instant::now();
+    let (_, _, _, spent) = n.batch(&one, 16);
+    println!("16 entries, 8 of them messages: {} units in {} transactions, at most {} in one; proved, checked and settled in {:.2?} with L1 run here", spent.units, spent.calls, spent.most, t.elapsed());
+
+    // The same action, sealed; and what its holders do.
+    let p = &people[0];
+    let (was, e) = (kept(&n, p), n.seal(p, 0x44, &n.pays(p, 1, [0x5A; 32], 1)));
+    let (units, bytes) = n.post_sealed(p, 50_000, &e);
+    let read = n.known.open(&e, &n.pads(&e, &[0, 1])).unwrap();
+    let (u, b) = n.resolve(1, &outcome(read.outcome()), &[0, 1]).unwrap();
+    println!("a sealed message: {units} units, {bytes} B, {} lamports beside the 50000 it brings; opened by its holders: {u} units, {b} B", was - kept(&n, p) - 50_000);
+}

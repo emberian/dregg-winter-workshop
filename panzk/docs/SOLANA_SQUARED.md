@@ -264,6 +264,29 @@ No account comes down to such a vault (`crossing::TAKE` and `SEND_TOKEN` refuse)
 What has to be kept is Solana's history from the vault's first slot. A validator keeps some days of it. Whoever joins later needs an archive, or a copy of the ledger from
 somebody, which its root checks.
 
+**What it costs.** Measured on LiteSVM with the program as deployed (`solana_squared_e2e` `what_an_action_costs`, a message of 150 bytes, three holders of whom two open), rent and
+limits as mainnet has them on 2026-12-23: 2,575 lamports a byte, 50M units a block and 20M an account in one, a block every 200 ms.
+
+| | Units | Bytes of transaction | Lamports |
+|---|---|---|---|
+| A message in the clear | 28,191 | 474 | 5,000; 1,297,800 held in its record, returned when that is closed |
+| A sealed one | 8,463 | 3,924 | 5,000; 1,076,350 held |
+| Opening it, by itself | 23,638 | 983 | 15,000: a signature, and two holders' |
+| A batch of 16 entries, half of them messages: checked, its claims shown, settled | 62.2M, at most 1.16M in one | 115 transactions | 575,000, or 35,900 an entry |
+| The same of 2 entries | 60.0M | 79 transactions | 395,000 |
+
+* **How many a second.** Every post writes the vault, so one vault can be sent 3,500 messages a second in the clear or 3,100 sealed. It cannot settle them: 60M units of a batch are the proof's
+  check, whatever is in it, and an entry adds 0.16M. With a tenth of all that Solana computes, batches of 16 settle six entries a second; with one hundredth, one in a second and a half.
+* **What moves that** is the fixed part. A room for 128 entries would settle 40 a second on the same tenth (*estimate*: the same check and 128 times 0.16M), and the last proof, at the
+  4M units its note expects, some 60 with 16 entries.
+* **How long.** Whoever has read the queue makes a batch of 16 in 0.16 s and proves it in about half a second (eight threads). The check writes one account, so it takes four blocks or more. On top
+  of that is the time until a post is final, and for a sealed entry its opening, or `V_KEYS` slots when its holders are silent. The delay over a network was not measured.
+* **Beside it**, a vault of a committee settles any batch in one transaction of 4,936 to 15,482 units, and an action in it is no transaction on Solana at all. It has the operator's promise at
+  once. For that its state rests on the committee's word, and on its data being kept.
+
+A posted entry is signed on Solana, so a batch of entries has none of the lanes that check one-time signatures, which are 96% of another batch's table: the `queue` room proves 38 actions in the
+table of `2^25` bits that `small` needs for four (`docs/notes/proof-size.md`).
+
 ## 5. The roles
 
 | Role | Holds | Does | Can do wrong, and what then |

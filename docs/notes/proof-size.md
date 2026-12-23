@@ -193,6 +193,10 @@ million bits, and the room is `2^26` (*estimate*): the prover's time and memory 
 transactions, and the proof loses two levels of every path and two rounds of every sum-check, about 10 KB. The Keccak run also loses the sum-check
 that today shows the 17 constant words are the constants.
 
+**A batch of posted entries has no signatures in it.** Solana checked who sent them. The `queue` room (30 entries, eight of them messages that run: 38 actions) has no lane of `ssq_sig`
+or of a leg: 31.9M bits in a table of `2^25`, which is what `small` has for four actions. Steps up the ledger's tree are 11.5M of them and the hashing 16.7M, so there the tree is
+what is left to make cheaper. Its proof is 243,840 bytes at rate `2^-4`, and is made in 0.4 to 0.5 s. The verifier's work on L1 hardly moves: 60M units.
+
 ## The last proof
 
 The thin thread at 32,768 products (`dsig-lastproof`, plan `k = 15`): **143,304 bytes**, every one of them placed by the plan.
@@ -249,7 +253,7 @@ factor of 150, and the choice of check by one and a half to four. What the proof
 | 60 s | `huge` | 1.8 | 0.44% | 0.03% | 42 s; 46 s |
 | 600 s | `span` | 1.7 | 0.05% | 0.003% | 382 s; 386 s |
 
-* **How often.** A binary check is 55 to 77M units against a block's 100M and, as far as is known here, 12M an account a block: five to seven
+* **How often.** A binary check is 55 to 77M units. A block has 50M and one account 20M of it, every 200 ms (100M and 40M while blocks took 400 ms): three or four
   blocks of one account's room, in 62 to 113 transactions. Settling every few seconds takes a tenth of the chain. The last proof's check is one
   transaction.
 * **How soon.** Half the interval, the proving, and the landing. At 6 s the last proof adds less than a `large` room's own proving; at the 216 s it
