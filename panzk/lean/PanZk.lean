@@ -108,6 +108,7 @@ import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.AccountBirths
 import PanZk.Zkvm.ActivationChannel
+import PanZk.Zkvm.AskedData
 import PanZk.Zkvm.BinExtRecursion
 import PanZk.Zkvm.FoldedWeight
 import PanZk.Zkvm.LinkMatrix
