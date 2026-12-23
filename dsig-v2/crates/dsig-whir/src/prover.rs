@@ -255,7 +255,7 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
 }
 
 /// `sum_i c_i x^i` at every point: shared parallel chunks, recombined with `x^(chunk start)`.
-fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
+pub(crate) fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
     let chunk = 1usize << 14;
     let parts = par::map_range(coeffs.len().div_ceil(chunk), 1, |k| {
         let end = ((k + 1) * chunk).min(coeffs.len());
@@ -272,17 +272,11 @@ fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
     })
 }
 
-fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
+pub(crate) fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
     let mut v = vec![Ext5::ZERO; 1 << vars];
     v[..coeffs.len()].copy_from_slice(coeffs);
     zeta(&mut v);
     v
-}
-
-/// The oracle being queried in the current round.
-pub(crate) enum Oracle<'a, H: WhirHash = TurboShake400> {
-    Initial(&'a ProverState<H>),
-    Later(Streamed<H>),
 }
 
 /// A later round's oracle, kept as its coefficients and its Merkle tree. The codeword is
@@ -414,28 +408,24 @@ impl<H: WhirHash> Streamed<H> {
     }
 }
 
-impl<H: WhirHash> Oracle<'_, H> {
-    pub(crate) fn open(&self, queries: &[usize]) -> Opening<H> {
-        match self {
-            Oracle::Initial(st) => {
-                let width = 1 << st.params.schedule.rounds[0].fold_vars;
-                let mut o = Opening { siblings: H::open(&st.tree, queries), ..Opening::default() };
-                match &st.initial {
-                    Initial::Streamed(plan) => plan.open(&st.coeffs, st.blinding.as_ref().unwrap(), queries, &mut o),
-                    Initial::Stored { leaves, masks } => {
-                        for &q in queries {
-                            o.base.extend_from_slice(&leaves[q * width..(q + 1) * width]);
-                            if let Some(b) = &st.blinding {
-                                o.ext.push(masks[q]);
-                                o.salts.push(b.salts[q]);
-                            }
-                        }
+impl<H: WhirHash> ProverState<H> {
+    /// Open the committed oracle at the fibers `queries`.
+    pub(crate) fn open_fibers(&self, queries: &[usize]) -> Opening<H> {
+        let width = 1 << self.params.schedule.rounds[0].fold_vars;
+        let mut o = Opening { siblings: H::open(&self.tree, queries), ..Opening::default() };
+        match &self.initial {
+            Initial::Streamed(plan) => plan.open(&self.coeffs, self.blinding.as_ref().unwrap(), queries, &mut o),
+            Initial::Stored { leaves, masks } => {
+                for &q in queries {
+                    o.base.extend_from_slice(&leaves[q * width..(q + 1) * width]);
+                    if let Some(b) = &self.blinding {
+                        o.ext.push(masks[q]);
+                        o.salts.push(b.salts[q]);
                     }
                 }
-                o
             }
-            Oracle::Later(streamed) => streamed.open(queries),
         }
+        o
     }
 }
 
@@ -576,12 +566,34 @@ pub fn open<T: WordChannel, H: WhirHash>(
 fn finish_open<T: WordChannel, H: WhirHash>(
     state: &ProverState<H>, start: Round0<H>, t: &mut T,
 ) -> Result<WhirProof<H>, WhirError> {
-    let s = &state.params.schedule;
+    let beta = start.beta;
+    finish_rounds(
+        &state.params.schedule,
+        start,
+        &|queries| state.open_fibers(queries),
+        &|spec, opening, queries, r| crate::verifier::fold_opened(spec, opening, queries, r, beta),
+        t,
+    )
+}
+
+/// Every round of an opening after its statement has become one weighted claim `start`.
+///
+/// `open0` opens the committed oracle at fibers and `fold0` folds the opened fibers by round 0's
+/// challenges, as the verifier will. When `start.r` is empty, round 0's sumcheck has not run and
+/// runs here on `start.hyp` and `start.w` like every later round's (a lifted opening,
+/// [`crate::lift`]); otherwise `start` is the state after it.
+pub(crate) fn finish_rounds<T: WordChannel, H: WhirHash>(
+    s: &crate::schedule::Schedule,
+    start: Round0<H>,
+    open0: &dyn Fn(&[usize]) -> Opening<H>,
+    fold0: &dyn Fn(crate::schedule::RoundSpec, &Opening<H>, &[usize], &[Ext5]) -> Vec<Ext5>,
+    t: &mut T,
+) -> Result<WhirProof<H>, WhirError> {
     let rounds = &s.rounds;
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } = start;
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } = start;
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
-    let mut oracle = Oracle::Initial(state);
+    let mut later: Option<Streamed<H>> = None;
     let mut pending = Some(first);
     for (i, spec) in rounds.iter().enumerate() {
         let mut rp = pending.take().unwrap_or(RoundProof {
@@ -592,7 +604,7 @@ fn finish_open<T: WordChannel, H: WhirHash>(
             opening: Opening::default(),
         });
         let mut r_round = if i == 0 { r0_chal.clone() } else { Vec::with_capacity(spec.fold_vars) };
-        if i > 0 {
+        if r_round.is_empty() {
             for _ in 0..spec.fold_vars {
                 let msg = quadratic_message(&hyp, &w);
                 let (r, next) = sumcheck_step(t, sigma, msg);
@@ -617,11 +629,15 @@ fn finish_open<T: WordChannel, H: WhirHash>(
             check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
             pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
-            rp.opening = oracle.open(&queries);
+            rp.opening = match &later {
+                None => open0(&queries),
+                Some(streamed) => streamed.open(&queries),
+            };
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let shift = crate::verifier::fold_opened(
-                *spec, &rp.opening, &queries, &r_round, if i == 0 { beta } else { None },
-            );
+            let shift = match &later {
+                None => fold0(*spec, &rp.opening, &queries, &r_round),
+                Some(_) => crate::verifier::fold_opened(*spec, &rp.opening, &queries, &r_round, None),
+            };
             let gamma = t.challenge::<Ext5>();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
@@ -630,16 +646,17 @@ fn finish_open<T: WordChannel, H: WhirHash>(
                 add_ext_term(&mut w, *c, &pow_point(*x, rem));
             }
             add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
-            oracle = Oracle::Later(streamed);
+            later = Some(streamed);
         } else {
             t.absorb_field(b"whir/final", &coef);
             let nonce = find_grinding_nonce(t, spec);
             check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
             pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
-            rp.opening = match &oracle {
-                Oracle::Later(streamed) if H::COMPRESSED_FINAL_LEAVES => streamed.open_compressed(&queries, &r_round),
-                _ => oracle.open(&queries),
+            rp.opening = match &later {
+                Some(streamed) if H::COMPRESSED_FINAL_LEAVES => streamed.open_compressed(&queries, &r_round),
+                Some(streamed) => streamed.open(&queries),
+                None => open0(&queries),
             };
         }
         proofs.push(rp);
@@ -694,7 +711,7 @@ mod tests {
         let end = p.schedule.rounds[0].fibers() - 1;
         // Include both ends, adjacent leaves and queries in the same NTT block.
         let queries = [0, 1, 2, end / 2 + 1, end - 1, end];
-        assert_eq!(Oracle::Initial(&stored).open(&queries), Oracle::Initial(&streamed).open(&queries));
+        assert_eq!(stored.open_fibers(&queries), streamed.open_fibers(&queries));
     }
 
     /// A committed word far from the code: half the initial fibers replaced by noise, the tree

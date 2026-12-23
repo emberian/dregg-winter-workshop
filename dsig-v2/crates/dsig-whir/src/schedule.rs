@@ -138,6 +138,9 @@ pub enum TermKind {
     Final,
     /// The challenge `xi` that adds the two round-0 claims of a [`PairSchedule`].
     Batch,
+    /// The row challenge `r` of a lifted opening ([`crate::lift`]): the committed rows are
+    /// replaced by their combination `sum_i r_i U_i`.
+    Lift,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -464,6 +467,19 @@ fn fold_term(r: &Radius) -> f64 {
     sum_bits(FIELD_BITS - (3.0 * r.list).log2(), r.mca_bits)
 }
 
+/// Bits of the row-combination term of a lifted opening over `rows` committed rows
+/// ([`crate::lift`]): `(rows - 1) err* + (l + 1) / |E|`.
+///
+/// The combination `sum_i r_i f_i` of `rows` words by independent coefficients is `rows - 1`
+/// lines, `r_i f_i + (sum_{j > i} r_j f_j)` for `i < rows`, each exceptional with probability
+/// `err*`, and a last word `r_rows f_rows` that stands for `f_rows` unless `r_rows = 0`. Outside
+/// those events every polynomial close to the combination is the combination of a candidate of
+/// the interleaved list, so a wrong statement survives only when a candidate that fails a claim
+/// as a vector of `rows` values passes it combined: one hyperplane in `r` per candidate, `l / |E|`.
+fn lift_term(r: &Radius, rows: usize) -> f64 {
+    sum_bits(r.mca_bits - ((rows - 1) as f64).log2(), FIELD_BITS - (r.list + 1.0).log2())
+}
+
 /// Bits of the mask-line term on the folded domain of round 0.
 fn mask_term(r: &Radius, folded_mca_bits: f64) -> f64 {
     sum_bits(folded_mca_bits, FIELD_BITS - (r.list + 1.0).log2())
@@ -479,6 +495,7 @@ fn choose_round(
     fold_vars: usize,
     total_folds: usize,
     mask: bool,
+    rows: usize,
     target: f64,
     grind: usize,
 ) -> Option<(Radius, usize)> {
@@ -489,6 +506,9 @@ fn choose_round(
         }
         r.mca_bits = codes_mca_bits(regime, dim, log_domain, fold_vars, rho, r.eta, total_folds);
         if fold_term(&r) < target {
+            return None;
+        }
+        if rows > 1 && lift_term(&r, rows) < target {
             return None;
         }
         if mask {
@@ -599,11 +619,30 @@ impl Schedule {
     /// prevents `rho` from collapsing exponentially and blowing up `[DKT26]`'s `1 / rho` term at large `n`.
     pub fn from_plan_with_domains(
         config: Config,
-        mut log_domains: Vec<usize>,
+        log_domains: Vec<usize>,
         folds: Vec<usize>,
         grind: usize,
     ) -> Result<Self, ScheduleError> {
+        Self::from_plan_rows(config, log_domains, folds, grind, 1)
+    }
+
+    /// [`Schedule::from_plan_with_domains`] for the folded row of a lifted opening over `rows`
+    /// committed rows ([`crate::lift`]; `rows = 1` is a plain schedule). The round-0 radius also
+    /// meets the row-combination term [`TermKind::Lift`], that term is among `terms`, and the row
+    /// challenge is one more challenge round. `ood0` counts the out-of-domain points of the
+    /// commitment, which pin one candidate of the interleaved list exactly as they pin one of a
+    /// single word's list.
+    pub(crate) fn from_plan_rows(
+        config: Config,
+        mut log_domains: Vec<usize>,
+        folds: Vec<usize>,
+        grind: usize,
+        rows: usize,
+    ) -> Result<Self, ScheduleError> {
         let Config { num_vars: n, fold, regime, target_bits, zk } = config;
+        if rows == 0 || (rows > 1 && zk) {
+            return Err(ScheduleError::Size);
+        }
         if grind > MAX_GRIND_BITS {
             return Err(ScheduleError::Grinding);
         }
@@ -629,7 +668,7 @@ impl Schedule {
         }
         let base = 1usize << n;
         let total_folds: usize = folds.iter().sum();
-        let k_bound = Self::challenge_round_bound(&folds, zk);
+        let k_bound = Self::challenge_round_bound(&folds, zk) + (rows > 1) as usize;
         let target = required_rbr_bits(target_bits, k_bound, LOG_QUERY_BUDGET);
         let (log_domain0, blind_cells) = if zk {
             Self::blinding_from(n, min_log_domain0, folds[0], regime, total_folds, target, grind)?
@@ -661,7 +700,8 @@ impl Schedule {
                 return Err(ScheduleError::Size);
             }
             let rho = max_rate(dim, log_domain, kv);
-            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, zk && i == 0, target, grind)
+            let lifted = if i == 0 { rows } else { 1 };
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, zk && i == 0, lifted, target, grind)
                 .ok_or(ScheduleError::Infeasible { round: i })?;
             rounds.push(RoundSpec {
                 fold_vars: kv,
@@ -688,9 +728,9 @@ impl Schedule {
             rounds[i].ood_next = ood_samples(rounds[i + 1].list, rounds[i + 1].dim, target, 0);
         }
 
-        let terms = Self::terms(regime, &rounds, ood0, zk, total_folds);
+        let terms = Self::terms(regime, &rounds, ood0, zk, total_folds, rows);
         let rbr_bits = terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min);
-        let challenge_rounds = Self::challenge_rounds(&rounds, ood0, zk);
+        let challenge_rounds = Self::challenge_rounds(&rounds, ood0, zk) + (rows > 1) as usize;
         let verifier_queries: usize = rounds.iter().map(|r| r.queries).sum();
         let max_depth = rounds.iter().map(|r| r.log_domain - r.fold_vars).max().unwrap_or(0);
         if challenge_rounds >= 1 << 9 || verifier_queries + challenge_rounds > 1 << 15 || max_depth > 28 {
@@ -840,7 +880,7 @@ impl Schedule {
                 if rho > ZK_MAX_RATE {
                     continue 'domains;
                 }
-                let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, target, grind)
+                let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, 1, target, grind)
                     .ok_or(ScheduleError::Infeasible { round: 0 })?;
                 let next = (t0.min(fibers) + 5 * ZK_OOD) << k0;
                 if next == b {
@@ -916,7 +956,7 @@ impl Schedule {
         k
     }
 
-    fn terms(regime: Regime, rounds: &[RoundSpec], ood0: usize, zk: bool, total_folds: usize) -> Vec<RbrTerm> {
+    fn terms(regime: Regime, rounds: &[RoundSpec], ood0: usize, zk: bool, total_folds: usize, rows: usize) -> Vec<RbrTerm> {
         let mut terms = Vec::new();
         let last = rounds.len() - 1;
         let r0 = &rounds[0];
@@ -929,6 +969,9 @@ impl Schedule {
         for (i, r) in rounds.iter().enumerate() {
             let mut rad = radius(regime, r.rate, r.log_domain, r.eta, total_folds);
             rad.mca_bits = codes_mca_bits(regime, r.dim, r.log_domain, r.fold_vars, r.rate, r.eta, total_folds);
+            if rows > 1 && i == 0 {
+                terms.push(RbrTerm { round: 0, kind: TermKind::Lift, bits: lift_term(&rad, rows) });
+            }
             for j in 0..r.fold_vars {
                 terms.push(RbrTerm { round: i, kind: TermKind::Fold(j), bits: fold_term(&rad) });
             }
@@ -1329,7 +1372,7 @@ impl PairSchedule {
             } else {
                 target
             };
-            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, false, round_target, grind)
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, false, 1, round_target, grind)
                 .ok_or(ScheduleError::Infeasible { round: prefix_rounds + i })?;
             g_rounds.push(RoundSpec {
                 fold_vars: kv,
@@ -1384,7 +1427,7 @@ impl PairSchedule {
         let comb = FIELD_BITS - (g0.list * (a_last.queries + b0.queries + g_ood + 1 + padding) as f64).log2();
         terms.push(RbrTerm { round: prefix_rounds - 1, kind: TermKind::Shift, bits: sum_bits(query, comb) });
         // 4. Optional `rem` round-0 terms + merge batching/shift terms.
-        let mut g_terms = Schedule::terms(regime, &g_rounds, g_ood, false, total_folds);
+        let mut g_terms = Schedule::terms(regime, &g_rounds, g_ood, false, total_folds, 1);
         if let Some(rm) = &rem_sched {
             let r0 = rm.single.rounds[0];
             let mr = rm.merge_g_round;
@@ -2027,13 +2070,13 @@ mod tests {
         for (i, r) in g.rounds.iter().enumerate() {
             let mut short = g.rounds.clone();
             short[i].queries -= 1;
-            let terms = Schedule::terms(cfg.regime, &short, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum());
+            let terms = Schedule::terms(cfg.regime, &short, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum(), 1);
             let rbr = terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min);
             assert!(rbr < g.required_rbr_bits, "round {i}: {} queries are not the least", r.queries);
             // And without the grinding bits the round's own count is short of the target.
             let mut unground = g.rounds.clone();
             unground[i].grind_bits = 0;
-            let terms = Schedule::terms(cfg.regime, &unground, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum());
+            let terms = Schedule::terms(cfg.regime, &unground, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum(), 1);
             assert!(terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min) < g.required_rbr_bits);
         }
         assert!(g.proof_bytes_max < plain.proof_bytes_max);

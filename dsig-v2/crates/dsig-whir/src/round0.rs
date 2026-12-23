@@ -18,7 +18,7 @@ use crate::domain::{fiber_point, mono_entries, pow_point};
 use crate::merkle::DIGEST_BYTES;
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, SALT_BYTES, WhirError};
-use crate::prover::{Oracle, ProverState, round0};
+use crate::prover::{ProverState, round0};
 use crate::schedule::{
     Config, DEFAULT_TARGET_BITS, FIELD_BITS, LOG_QUERY_BUDGET, MAX_CLAIMS, MAX_GRIND_BITS,
     RbrTerm, Regime, RoundSpec, Schedule, ScheduleError, TermKind, ZK_MAX_RATE, ZK_OOD,
@@ -227,7 +227,7 @@ pub fn prove_round0<T: WordChannel>(
 
 /// Open the queried Round-0 fibers of `state`.
 pub fn open_round0_queries(state: &ProverState, queries: &[usize]) -> Opening {
-    Oracle::Initial(state).open(queries)
+    state.open_fibers(queries)
 }
 
 /// Replay hiding Round-0 steps on the verifier, returning `(terms, sigma, r, beta)`.

@@ -38,7 +38,7 @@ use crate::proof::{
     Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round,
     read_sumcheck, write_opening, write_round, write_sumcheck,
 };
-use crate::prover::{Oracle, ProverState, Round0, Streamed, round0};
+use crate::prover::{ProverState, Round0, Streamed, round0};
 use crate::schedule::{Config, DEFAULT_GRIND_BITS, PairSchedule, RoundSpec, ScheduleError};
 use crate::sumcheck::{
     Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one,
@@ -603,7 +603,7 @@ pub fn open_pair_with_rem(
         round_idx += 1;
         let queries = sample_queries(t, &cur);
         let opening = if p == 0 {
-            Oracle::Initial(&sa).open(&queries)
+            sa.open_fibers(&queries)
         } else {
             a_streamed.as_ref().unwrap().open_slice(&queries)
         };
@@ -688,7 +688,7 @@ pub fn open_pair_with_rem(
     let q_b = if shared_queries { q_a.clone() } else { sample_queries(t, &b0) };
 
     let open_a_merge = if ps.prefix_rounds == 1 {
-        Oracle::Initial(&sa).open(&q_a)
+        sa.open_fibers(&q_a)
     } else {
         a_streamed.as_ref().unwrap().open_slice(&q_a)
     };
@@ -697,7 +697,7 @@ pub fn open_pair_with_rem(
     } else {
         prefix_proofs[ps.prefix_rounds - 2].opening = open_a_merge;
     }
-    let opening0_b = Oracle::Initial(&sb).open(&q_b);
+    let opening0_b = sb.open_fibers(&q_b);
 
     let shift_a = if ps.prefix_rounds == 1 {
         folded_values(&a_params, 0, &sa.commitment.root, sa.commitment.tree_nonce.as_ref(), &opening0_a, &q_a, &a_r_last, a_beta_last)?
@@ -797,7 +797,7 @@ pub fn open_pair_with_rem(
                 let q_g = sample_queries(t, spec);
                 let q_r = sample_queries(t, &rem0);
                 rp.opening = streamed.open_slice(&q_g);
-                let open_r = Oracle::Initial(&s_rem).open(&q_r);
+                let open_r = s_rem.open_fibers(&q_r);
 
                 let shift_g = folded_values_at(
                     *spec,

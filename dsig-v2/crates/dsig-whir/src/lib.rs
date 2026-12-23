@@ -13,6 +13,9 @@
 //!
 //! The security numbers come from [`schedule`]; the regime in force is in
 //! `params.schedule.config.regime`.
+//!
+//! [`lift`] commits to a table as rows and opens it by running the rounds on one combined row:
+//! the opening encodes and hashes nothing of the full size.
 
 #![deny(warnings)]
 
@@ -21,6 +24,7 @@ pub mod evm;
 pub mod fp_zoda;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
+pub mod lift;
 pub mod merkle;
 pub mod pair;
 pub mod params;
@@ -34,6 +38,7 @@ pub mod sumcheck;
 pub mod verifier;
 pub mod zk;
 
+pub use lift::{LiftCommitment, LiftParams, LiftProof, LiftState};
 pub use params::{SecurityTier, WhirParams};
 pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 pub use merkle::{Keccak256, TurboShake400, WhirHash};

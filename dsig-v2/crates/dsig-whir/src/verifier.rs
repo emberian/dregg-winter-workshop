@@ -322,30 +322,12 @@ fn verify_rounds_with_round0_inner<T: WordChannel, H: WhirHash>(
     absorb_claims: bool,
     round0_fold: &mut impl FnMut(&RoundSpec, &Opening<H>, &[usize], &[Ext5], Option<Ext5>, &H::Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
-    let first = s.rounds.first().ok_or(WhirError::Shape)?;
-    if zk != s.config.zk || s.rounds.len() > dsig_field::fp::TWO_ADICITY
-        || s.rounds.iter().any(|r| r.grind_bits != first.grind_bits)
-    {
-        return Err(WhirError::Shape);
-    }
-    let domains = s.rounds.iter().map(|r| r.log_domain).collect();
-    let folds = s.rounds.iter().map(|r| r.fold_vars).collect();
-    let canonical = crate::schedule::Schedule::from_plan_with_domains(s.config, domains, folds, first.grind_bits)
-        .map_err(|_| WhirError::Shape)?;
-    if *s != canonical {
-        return Err(WhirError::Shape);
-    }
+    check_canonical(s, zk, 1)?;
     if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != s.config.num_vars) {
         return Err(WhirError::Claims);
     }
     let m = s.vars;
-    let grind = first.grind_bits;
-    let nonces = if grind > 0 { s.rounds.len() } else { 0 };
-    if proof.ood.len() != s.ood0
-        || proof.rounds.len() != s.rounds.len()
-        || proof.final_poly.len() != s.final_dim
-        || proof.pow_nonces.len() != nonces
-    {
+    if proof.ood.len() != s.ood0 {
         return Err(WhirError::Shape);
     }
     if absorb_claims {
@@ -369,7 +351,45 @@ fn verify_rounds_with_round0_inner<T: WordChannel, H: WhirHash>(
         terms.push(Term { coef, offset: 0, point });
         coef *= gamma;
     }
+    verify_rounds_core(s, zk, root0, terms, sigma, proof, t, round0_fold)
+}
 
+/// `s` is the schedule its own plan gives for `rows` committed rows
+/// ([`crate::schedule::Schedule::from_plan_rows`]; `rows = 1` is a plain schedule).
+pub(crate) fn check_canonical(s: &crate::schedule::Schedule, zk: bool, rows: usize) -> Result<(), WhirError> {
+    let first = s.rounds.first().ok_or(WhirError::Shape)?;
+    if zk != s.config.zk || s.rounds.len() > dsig_field::fp::TWO_ADICITY
+        || s.rounds.iter().any(|r| r.grind_bits != first.grind_bits)
+    {
+        return Err(WhirError::Shape);
+    }
+    let domains = s.rounds.iter().map(|r| r.log_domain).collect();
+    let folds = s.rounds.iter().map(|r| r.fold_vars).collect();
+    let canonical = crate::schedule::Schedule::from_plan_rows(s.config, domains, folds, first.grind_bits, rows)
+        .map_err(|_| WhirError::Shape)?;
+    if *s == canonical { Ok(()) } else { Err(WhirError::Shape) }
+}
+
+/// The rounds of a proof whose statement is the weighted claim `sum_j coef_j P(point_j) = sigma`
+/// of `terms` on the committed polynomial `P`: every sumcheck, shift and final check. `s` has
+/// passed [`check_canonical`], and the transcript holds the statement and everything `terms` and
+/// `sigma` were derived from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_rounds_core<T: WordChannel, H: WhirHash>(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: H::Digest,
+    mut terms: Vec<Term>,
+    mut sigma: Ext5,
+    proof: &WhirProof<H>,
+    t: &mut T,
+    round0_fold: &mut impl FnMut(&RoundSpec, &Opening<H>, &[usize], &[Ext5], Option<Ext5>, &H::Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    let m = s.vars;
+    let nonces = if s.rounds[0].grind_bits > 0 { s.rounds.len() } else { 0 };
+    if proof.rounds.len() != s.rounds.len() || proof.final_poly.len() != s.final_dim || proof.pow_nonces.len() != nonces {
+        return Err(WhirError::Shape);
+    }
     let mut r_all = Vec::with_capacity(m);
     let mut root = root0;
     let last = s.rounds.len() - 1;

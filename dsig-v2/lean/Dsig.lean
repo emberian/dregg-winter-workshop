@@ -394,6 +394,7 @@ import Dsig.Crypto.DovetailBitLift
 import Dsig.Crypto.BinaryGkrDovetail
 import Dsig.Infer.SingleHopRoundingAndHiddenScale
 import Dsig.Crypto.TensorZoda
+import Dsig.Crypto.LiftWhirSound
 import Dsig.Crypto.QromSigAgg
 import Dsig.Crypto.QromSigAggSlabEmit
 import Dsig.Crypto.RmfeBinExt320

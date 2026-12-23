@@ -28,6 +28,8 @@ pub enum WhirError {
     /// The proof-of-work nonce of `round`'s query challenge does not produce `grind_bits` zero
     /// bits.
     ProofOfWork { round: usize },
+    /// The row values of a lifted opening ([`crate::lift`]) do not combine to the claimed value.
+    RowClaim,
 }
 
 /// The commitment: the root of the initial tree and, in zero-knowledge mode, its nonce.
