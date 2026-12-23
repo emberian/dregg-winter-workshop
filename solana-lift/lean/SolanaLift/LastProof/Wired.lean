@@ -310,9 +310,9 @@ def verifier (p : Plan) (cap : ByteArray) (marks : Bool := false) : Made :=
   let used := b.cut.map fun c => c.2 - heap
   let main : Code := match b.cut with
     | none => .all b.code.toList
-    | some (at_, next) => twoCalls name (next - heap) (.all (b.code.toList.take at_)) (.all (b.code.toList.drop at_)) marks
+    | some (at_, next) => twoCalls name statementBytes (next - heap) (.all (b.code.toList.take at_)) (.all (b.code.toList.drop at_)) marks
   ⟨[.seq main [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
     hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF] ++
-    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap, used.map stateBytes⟩
+    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap, used.map (stateBytes statementBytes)⟩
 
 end SolanaLift.LastProof

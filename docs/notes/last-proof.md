@@ -145,12 +145,14 @@ The three provers make the same bytes. Of the 39.2 s: the first code and its tre
 code and its tree 7.8 s, the cells' check 2.5 s, the three other sum-checks 1.9 s, the rows read and the later rounds 2.8 s. Of
 the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
 four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in two calls (`Verifier.twoCalls`; a plan says after which round's rows it is
-cut). The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address and a
-SHA-256 of the statement and the whole proof; the second finds that digest unchanged, puts the heap back and finishes, once. **982,824 and 1,017,487
-units**, each under a transaction's 1,400,000, about 97,700 of each for the digest of 195 KB; 16,024 bytes of state. A second call that succeeds says
-that one run of the whole check on the statement and proof now in the first account succeeded; that the two calls are one run is argued in the
-program's comment and tested (a changed byte anywhere in the proof or statement between the calls, a second call without the first or twice, another
-proof's state: each refused), not proved. No time was taken on a quiet
+cut). The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address, who
+opened the check, and a SHA-256 of the statement and the whole proof; the second finds that digest unchanged, puts the heap back, finishes, and
+writes the statement's 39 words beside a word that says "checked". **982,878 and 1,017,530 units**, each under a transaction's 1,400,000, about
+97,700 of each for the digest of 195 KB; 16,368 bytes of state. Whoever reads that account in a later transaction, a settlement, has from it the
+circuit's name and the statement of which one run of the whole check succeeded; it must check the account's owner and the name. Who opened the
+check closes it and has the rent back (162 units). That the two calls are one run is argued in the program's comment and tested (a changed byte
+anywhere in the proof or statement between the calls, a second call without the first or twice, another proof's state, a state closed between the
+calls: each refused), not proved. No time was taken on a quiet
 machine with many threads.
 
 **This is the runs and the claim batch of the binary check, not the whole of it.** The table does not yet say that the streams are the binary proof's
@@ -259,9 +261,8 @@ was not measured.
    or drawn word is one block of such a row, which is why the memory is by word.
 2. **The binary proof's opening as steps.** The folds, the last polynomial and the ring switch's weight are not among the emitted steps: for proofs
    over `GF(2^192)` Lean has them only as the Rust of `semvm/machine.rs`. They have to be written in Lean as the runs are.
-3. **Settlement by it.** The L1 program would take a check's statement from this program's verdict where it takes it from its own machine today,
-   beside today's check until 1 and 2 are done. The state account keeps a digest of the statement, not its 39 words, and nothing closes it yet: a
-   settlement in a later transaction needs the words there, and the rent back.
+3. **Settlement by it.** The L1 program would take a check's statement from this program's state account (owner, name, the word "checked", the
+   39 words) where it takes it from its own machine's account today, beside today's check until 1 and 2 are done. Not started.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
    fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.

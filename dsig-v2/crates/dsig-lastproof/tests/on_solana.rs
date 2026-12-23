@@ -92,9 +92,18 @@ struct Two {
     size: usize,
 }
 
-/// The two calls.
+/// The two calls, and the one that closes the state account.
 const FIRST: &[u8] = &[0];
 const SECOND: &[u8] = &[1];
+const CLOSE: &[u8] = &[2];
+
+/// Where the state account's data has the name of the plan and circuit, the digest of statement and proof, the opener's address, the
+/// statement, and the heap.
+const NAME: usize = 8;
+const DIGEST: usize = 72;
+const OPENER: usize = 104;
+const SAID: usize = 136;
+const HEAP: usize = SAID + 8 * WORDS;
 
 impl Two {
     /// `plan` is the text of the plan's file, which says the size of the state account; none if the plan has no cut.
@@ -113,19 +122,32 @@ impl Two {
     fn hold(&mut self, statement: &[u8], proof: &[u8]) {
         self.chain.put(PROOF, PROGRAM, [&[0u8; 64][..], statement, proof].concat());
     }
-    fn instruction(state: Address, half: &[u8]) -> Instruction {
-        Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new_readonly(PROOF, false), AccountMeta::new(state, false)], data: half.to_vec() }
+    /// A half of the check; the payer opens it.
+    fn instruction(&self, state: Address, half: &[u8]) -> Instruction {
+        let accounts = [vec![AccountMeta::new_readonly(PROOF, false), AccountMeta::new(state, false)], self.opener(half)].concat();
+        Instruction { program_id: PROGRAM, accounts, data: half.to_vec() }
+    }
+    /// The accounts a half has after the first two.
+    fn opener(&self, half: &[u8]) -> Vec<AccountMeta> {
+        if half.first() == Some(&0) { vec![AccountMeta::new_readonly(self.chain.payer.pubkey(), true)] } else { vec![] }
+    }
+    fn close(opener: AccountMeta, recipient: AccountMeta) -> Instruction {
+        Instruction { program_id: PROGRAM, accounts: vec![opener, AccountMeta::new(STATE, false), recipient], data: CLOSE.to_vec() }
     }
     fn call(&mut self, half: &[u8]) -> TransactionResult {
-        self.chain.run(&[Two::instruction(STATE, half)], &[])
+        let call = self.instruction(STATE, half);
+        self.chain.run(&[call], &[])
     }
     /// The program itself refuses the call, by a check of its own.
     fn refuses(&mut self, instruction: Instruction, what: &str) {
-        let log = self.chain.run(&[instruction], &[]).expect_err(what).meta.logs.join("\n");
+        self.refuses_signed(instruction, &[], what);
+    }
+    fn refuses_signed(&mut self, instruction: Instruction, signers: &[&Keypair], what: &str) {
+        let log = self.chain.run(&[instruction], signers).expect_err(what).meta.logs.join("\n");
         assert!(log.contains(REFUSED), "{what}: {log}");
     }
     fn refuses_second(&mut self, what: &str) {
-        self.refuses(Two::instruction(STATE, SECOND), what);
+        self.refuses(self.instruction(STATE, SECOND), what);
     }
 }
 
@@ -391,7 +413,7 @@ fn places(plan: &Plan, proof: &[u8]) -> Vec<usize> {
 /// The two halves in order, in transactions of the usual limit, the state account made in the first; and each half where it is not its turn.
 #[test]
 fn a_check_in_two_calls() {
-    let (_, statement, proof, mut two) = cut_circuit();
+    let (key, statement, proof, mut two) = cut_circuit();
     two.hold(&statement, &proof);
     // An account made for the program in the transaction of the first half: nobody else can have used it before.
     let state = Keypair::new();
@@ -401,13 +423,20 @@ fn a_check_in_two_calls() {
     data.extend(PROGRAM.to_bytes());
     let payer = two.chain.payer.pubkey();
     let make = Instruction { program_id: Address::default(), accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(state.pubkey(), true)], data };
-    let (first, second) = (Two::instruction(state.pubkey(), FIRST), Two::instruction(state.pubkey(), SECOND));
-    let word = |two: &Two| two.chain.svm.get_account(&state.pubkey()).unwrap().data[..8].to_vec();
+    let (first, second) = (two.instruction(state.pubkey(), FIRST), two.instruction(state.pubkey(), SECOND));
+    let held = |two: &Two| two.chain.svm.get_account(&state.pubkey()).unwrap().data;
     let one = two.chain.run(&[make, first.clone()], &[&state]).expect("the first half").compute_units_consumed;
-    assert_eq!(word(&two), 1u64.to_le_bytes());
+    let half = held(&two);
+    assert_eq!(half[..NAME], 1u64.to_le_bytes());
+    assert_eq!(half[OPENER..SAID], payer.to_bytes());
+    assert!(half[SAID..HEAP].iter().all(|b| *b == 0), "no statement before the check is done");
     two.refuses(first.clone(), "the first half twice");
     let other = two.chain.run(&[second.clone()], &[]).expect("the second half").compute_units_consumed;
-    assert_eq!(word(&two), 2u64.to_le_bytes());
+    // What another program reads: the word, the plan and circuit, the statement.
+    let done = held(&two);
+    assert_eq!(done[..NAME], 2u64.to_le_bytes());
+    assert_eq!(done[NAME..NAME + 32], key.name);
+    assert_eq!(done[SAID..HEAP], statement);
     println!("{one} and {other} units, {} B of state", two.size);
     two.refuses(second, "the second half twice");
     two.refuses(first, "the first half of a check that is done");
@@ -446,7 +475,7 @@ fn a_statement_or_proof_changed_between_the_calls() {
     let after = key.plan.rows_at(cut) - 8 - 24 - (32 << key.plan.rounds[cut + 1].cap);
     let commitment = after..after + (32 << key.plan.rounds[cut + 1].cap);
     // The siblings the two rounds before the cut read together, whose number is in the saved heap.
-    let pool = u64::from_le_bytes(saved[104 + 96..][..8].try_into().unwrap()) as usize - (0x400000060 + 64 + statement.len());
+    let pool = u64::from_le_bytes(saved[HEAP + 96..][..8].try_into().unwrap()) as usize - (0x400000060 + 64 + statement.len());
     assert!((key.plan.bytes..proof.len()).contains(&pool));
     let mut kept = [0; 2];
     // A node of the commitment may have no row under it, so its bytes are changed together, below.
@@ -455,7 +484,7 @@ fn a_statement_or_proof_changed_between_the_calls() {
         p[at] ^= 1;
         two.hold(&statement, &p);
         let mut state = saved.clone();
-        state[72..104].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
+        state[DIGEST..OPENER].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
         two.set(state);
         let read = (end..key.plan.bytes).contains(&at) || at >= pool;
         assert_eq!(two.call(SECOND).is_err(), read, "proof byte {at}");
@@ -466,7 +495,7 @@ fn a_statement_or_proof_changed_between_the_calls() {
     commitment.for_each(|at| p[at] ^= 1);
     two.hold(&statement, &p);
     let mut state = saved.clone();
-    state[72..104].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
+    state[DIGEST..OPENER].copy_from_slice(&Sha256::new().chain_update(&statement).chain_update(&p).finalize());
     two.set(state);
     two.refuses_second("another commitment");
 
@@ -513,7 +542,7 @@ fn a_state_that_is_not_the_first_halfs() {
     two.call(FIRST).expect("the first half");
     let saved = two.state();
     assert_ne!(saved, others);
-    for at in 0..104 {
+    for at in 0..OPENER {
         let mut s = saved.clone();
         s[at] ^= 1;
         two.set(s);
@@ -529,23 +558,83 @@ fn a_state_that_is_not_the_first_halfs() {
 
     let zeros = vec![0; two.size];
     for (half, state) in [(FIRST, &zeros), (SECOND, &saved)] {
+        let rest = two.opener(half);
+        let with = |accounts: Vec<AccountMeta>| Instruction { program_id: PROGRAM, accounts: [accounts, rest.clone()].concat(), data: half.to_vec() };
         two.chain.put(STATE, Address::new_from_array([0x44; 32]), state.clone());
-        two.refuses(Two::instruction(STATE, half), "a state account of another program");
+        two.refuses(two.instruction(STATE, half), "a state account of another program");
         two.set([&state[..], &[0; 8]].concat());
-        two.refuses(Two::instruction(STATE, half), "a state account too long");
+        two.refuses(two.instruction(STATE, half), "a state account too long");
         two.set(state[..state.len() - 8].to_vec());
-        two.refuses(Two::instruction(STATE, half), "a state account too short");
+        two.refuses(two.instruction(STATE, half), "a state account too short");
         two.set(state.clone());
-        two.refuses(with(vec![its.clone(), AccountMeta::new_readonly(STATE, false)], half), "a state account that may not be written");
-        two.refuses(with(vec![its.clone()], half), "no state account");
-        two.refuses(with(vec![its.clone(), its.clone()], half), "the proof's account twice");
-        two.refuses(with(vec![its.clone(), writes.clone(), its.clone()], half), "three accounts");
-        two.refuses(Two::instruction(STATE, &[half, &[0]].concat()), "two bytes of data");
-        two.refuses(Two::instruction(STATE, &[]), "no data");
-        two.refuses(Two::instruction(STATE, &[2]), "a half that is neither");
+        two.refuses(with(vec![its.clone(), AccountMeta::new_readonly(STATE, false)]), "a state account that may not be written");
+        two.refuses(with(vec![its.clone()]), "no state account");
+        two.refuses(with(vec![its.clone(), its.clone()]), "the proof's account twice");
+        two.refuses(with(vec![its.clone(), writes.clone(), its.clone()]), "an account too many");
+        two.refuses(two.instruction(STATE, &[half, &[0]].concat()), "two bytes of data");
+        two.refuses(two.instruction(STATE, &[]), "no data");
+        two.refuses(two.instruction(STATE, &[3]), "a call that is none of the three");
     }
+    two.set(zeros);
+    let unsigned = AccountMeta::new_readonly(elsewhere, false);
+    two.refuses(with(vec![its, writes, unsigned], FIRST), "an opener who did not sign");
     two.set(saved);
     two.call(SECOND).expect("the second half, after all that");
+}
+
+/// The opener, and nobody else, closes a state account, whether the check is done or not: its lamports go to the recipient, and nothing that
+/// reads as a check, or could be finished to one, is left.
+#[test]
+fn a_state_account_closed() {
+    let (_, statement, proof, mut two) = cut_circuit();
+    two.hold(&statement, &proof);
+    let (opener, other) = (Keypair::new(), Keypair::new());
+    let to = Address::new_from_array([0x55; 32]);
+    let [signed, others] = [&opener, &other].map(|k| AccountMeta::new_readonly(k.pubkey(), true));
+    let recipient = AccountMeta::new(to, false);
+    let mut first = two.instruction(STATE, FIRST);
+    first.accounts[2] = signed.clone();
+    let held = |two: &Two, at: Address| two.chain.svm.get_account(&at).map_or(0, |a| a.lamports);
+
+    two.refuses_signed(Two::close(signed.clone(), recipient.clone()), &[&opener], "a check nobody opened");
+    for done in [false, true] {
+        two.set(vec![0; two.size]);
+        two.chain.run(&[first.clone()], &[&opener]).expect("the first half");
+        if done {
+            two.call(SECOND).expect("the second half");
+        }
+        let before = two.state();
+        two.refuses_signed(Two::close(others.clone(), recipient.clone()), &[&other], "another signer");
+        two.refuses(Two::close(AccountMeta::new_readonly(opener.pubkey(), false), recipient.clone()), "the opener without a signature");
+        two.refuses_signed(Two::close(signed.clone(), AccountMeta::new(STATE, false)), &[&opener], "the state account as recipient");
+        two.refuses_signed(Two::close(signed.clone(), AccountMeta::new_readonly(to, false)), &[&opener], "a recipient that may not be written");
+        let mut two_accounts = Two::close(signed.clone(), recipient.clone());
+        two_accounts.accounts.pop();
+        two.refuses_signed(two_accounts, &[&opener], "no recipient");
+        assert_eq!(two.state(), before);
+
+        // The recipient another account, then the opener itself.
+        for recipient in [recipient.clone(), AccountMeta::new(opener.pubkey(), true)] {
+            two.set(before.clone());
+            let (lamports, had) = (held(&two, STATE), held(&two, recipient.pubkey));
+            let units = two.chain.run(&[Two::close(signed.clone(), recipient.clone())], &[&opener]).expect("closing").compute_units_consumed;
+            println!("closing: {units} units");
+            assert_eq!(held(&two, recipient.pubkey), had + lamports);
+            assert!(two.chain.svm.get_account(&STATE).is_none_or(|a| a.lamports == 0 && a.data.iter().all(|b| *b == 0)));
+            two.refuses_second("a second half after closing");
+            two.refuses_signed(Two::close(signed.clone(), recipient), &[&opener], "closing twice");
+        }
+
+        // Given lamports again in the transaction that closes it, the account stays, and is as it was first made.
+        two.set(before);
+        let payer = two.chain.payer.pubkey();
+        let mut data = 2u32.to_le_bytes().to_vec();
+        data.extend(200_000_000u64.to_le_bytes());
+        let give = Instruction { program_id: Address::default(), accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(STATE, false)], data };
+        two.chain.run(&[Two::close(signed.clone(), recipient.clone()), give], &[&opener]).expect("closing, and lamports after it");
+        assert_eq!(two.state(), vec![0; two.size]);
+        two.refuses_second("a second half on an account closed and kept");
+    }
 }
 
 /// The check of a proof made elsewhere: `LAST_PROOF_OF` is a directory with `lastproof.statement`, `lastproof.proof`, `last-proof.plan` (the
@@ -563,6 +652,7 @@ fn a_proof_made_elsewhere() {
         two.hold(&statement, &proof);
         let units = [FIRST, SECOND].map(|half| two.call(half).expect("a good proof").compute_units_consumed);
         println!("{units:?} units, {} B of state", two.size);
+        assert_eq!(two.state()[SAID..HEAP], statement);
         let mut marked = Two::new(&file("marked.so"), &plan, LIMIT).unwrap();
         marked.hold(&statement, &proof);
         for half in [FIRST, SECOND] {
