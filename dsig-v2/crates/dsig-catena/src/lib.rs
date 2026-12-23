@@ -1,10 +1,13 @@
-//! Catena kernels as dsig regions: upstream `catena-lang` compiles them, `dsigc` lowers them.
+//! Catena kernels as circuits: upstream `catena-lang` compiles them, the Lean compiler `dsigc` lowers them.
 //!
 //! ```text
 //! .hex sources --(metacat RawTheorySet)--> catena-lang: elaborate, typecheck, inline,
 //!     closure-convert, record boundary sizes, unpack products, codegen
 //!   --> runtime graphs: open_hypergraphs::lax::OpenHypergraph<Tree<(), Operation>, OperationWithBoundarySizes<Operation>>
-//!   --(lower)--> dsig Region (word nodes) --(prove_region)--> one Optic + Shout + WHIR proof
+//!   --(dsigc)--> WRegion (word operations, conditionals, loops, assertions)
+//!     --(catena_to_slab)--> SLBC circuit, all 64 bits, proved by dsig-slab
+//!     --(catena_to_region)--> Region, words of at most 59 bits, proved over Fp61
+//!     --(catena_to_wregion)--> the region itself, with RAM ports when asked
 //! ```
 //!
 //! Nothing in this crate parses `.hex`. [`CatenaProgram::compile`] runs the real catena-lang
@@ -18,7 +21,7 @@
 //! dispatch and type binding. The graphs lowered here are `report.unpacked_products`: the input
 //! of upstream code generation.
 //!
-//! [`lower`] gives those graphs meaning by following upstream code generation
+//! `Dsig.Compiler.CatenaLower` gives those graphs meaning by following upstream code generation
 //! (`catena-lang/src/codegen/default`) operation by operation:
 //!
 //! | operation | upstream codegen | here |
@@ -50,7 +53,12 @@
 //! refused with [`CatenaError::Unsupported`], as is a fold whose bound is not known when lowering
 //! ([`eval_memory`] runs it).
 //!
-//! A region is proved only while every word stays below the widths of
+//! A slab circuit ([`SlabKernel`]) has a witness exactly on the runs of the lowered region: words wrap at 64
+//! bits, and a zero divisor or a failed assertion leaves none (Lean
+//! `Dsig.Compiler.WRegion.Slab.compileOpt_sat_iff`). No theorem covers the step from upstream's graph to
+//! the region; the tests compare it with upstream's arithmetic.
+//!
+//! A [`catena_to_region`] region is proved only while every word stays below the widths of
 //! [`dsig_hypergraph::pancake_catena_weld::ProofSpec`] (at most 59 bits) and no subtraction
 //! underflows. There `u64` arithmetic does not wrap, so a verified output is upstream's. A division
 //! by zero or a failed assertion has no proof, as upstream stops on it.
@@ -74,7 +82,7 @@ use metacat::theory::ast::RawTheoryArrow;
 use metacat::theory::{RawTheorySet, TheoryId};
 
 pub use bridge::{
-    Memory, Obj, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_wregion,
+    Memory, Obj, SlabKernel, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_slab, catena_to_wregion,
     eval_memory, eval_u64, eval_words, eval_wregion, program_digest, region_pin_key,
 };
 

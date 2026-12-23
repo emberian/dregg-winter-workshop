@@ -15,7 +15,7 @@ use dsig_field::dcbor::{Cbor, decode as decode_cbor};
 use dsig_field::keccak::turboshake256;
 use dsig_hypergraph::dsigc::{
     CMD_EVAL_CATENA, CMD_EVAL_WREGION, CMD_LOAD_CATENA_PROG, CMD_LOWER_CATENA_REGION,
-    CMD_LOWER_CATENA_WREGION, CborBuf, DsigcError, call_keyed, call_uncached,
+    CMD_LOWER_CATENA_SLAB, CMD_LOWER_CATENA_WREGION, CborBuf, DsigcError, call_keyed, call_uncached,
     call_uncached_with_gen, current_generation,
 };
 use dsig_hypergraph::pancake_catena_weld::{Region, region_of_lean_term};
@@ -37,6 +37,22 @@ pub struct WRegionArtifact {
     pub node_count: usize,
     pub has_ram_ports: bool,
     pub has_shout_ports: bool,
+}
+
+/// A kernel as a slab circuit over all 64-bit words. Its public words are the inputs named when it was
+/// lowered, then the outputs; it has a witness exactly on the runs of the lowered region, which stop at a
+/// failed assertion (Lean `Dsig.Compiler.WRegion.Slab.compileOpt_sat_iff`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabKernel {
+    /// The circuit (`SLBC`), its digest the verifying key.
+    pub slbc: Vec<u8>,
+    /// The order in which a prover computes the words from the inputs (`SLRN`, whose values are the inputs).
+    pub slrn: Vec<u8>,
+    pub num_inputs: usize,
+    pub num_outputs: usize,
+    pub num_words: usize,
+    pub and_rows: usize,
+    pub mul_rows: usize,
 }
 
 /// Memory as `(address, cell)` pairs; an absent cell holds `0`. A cell is one element of the
@@ -292,6 +308,45 @@ pub fn catena_to_wregion(
         node_count: *ncnt as usize,
         has_ram_ports: *hram != 0,
         has_shout_ports: *hsh != 0,
+    })
+}
+
+/// Lower the compiled definition `def`, which must not touch memory, to a slab circuit whose public words are
+/// the inputs at `public_inputs`, then the outputs.
+pub fn catena_to_slab(prog: &CatenaProgram, def: &str, public_inputs: &[usize]) -> Result<SlabKernel, CatenaError> {
+    let write_public = |buf: &mut CborBuf| {
+        buf.array_head(public_inputs.len());
+        for &i in public_inputs {
+            buf.uint(i as u64);
+        }
+    };
+    let mut key = pin_key(prog, def)?;
+    write_public(&mut key);
+    let resp = call_keyed(CMD_LOWER_CATENA_SLAB, &key.into_bytes(), || {
+        let handle = ensure_loaded_handle(prog).map_err(|e| DsigcError::Compiler(compiler_text(&e)))?;
+        let mut buf = CborBuf::with_capacity(def.len() + 24 + 9 * public_inputs.len());
+        buf.array_head(3);
+        buf.uint(handle);
+        buf.text(def);
+        write_public(&mut buf);
+        call_uncached(CMD_LOWER_CATENA_SLAB, &buf.into_bytes())
+    })
+    .map_err(map_dsigc_err)?;
+    let malformed = || CatenaError::Graph("dsigc lower-catena-slab malformed response".into());
+    let Some(Cbor::Array(items)) = decode_cbor(&resp) else { return Err(malformed()) };
+    let Ok([Cbor::Bytes(slbc), Cbor::Bytes(slrn), Cbor::Uint(nin), Cbor::Uint(nout), Cbor::Uint(words), Cbor::Uint(ands), Cbor::Uint(muls)]) =
+        <[Cbor; 7]>::try_from(items)
+    else {
+        return Err(malformed());
+    };
+    Ok(SlabKernel {
+        slbc,
+        slrn,
+        num_inputs: nin as usize,
+        num_outputs: nout as usize,
+        num_words: words as usize,
+        and_rows: ands as usize,
+        mul_rows: muls as usize,
     })
 }
 

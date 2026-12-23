@@ -18,6 +18,8 @@ open-hypergraphs = "=0.3.2"
 
 [dev-dependencies]
 sha2 = "0.10"
+dsig-binfield = { path = "../dsig-binfield" }
+dsig-slab = { path = "../dsig-slab" }
 
 [lints]
 workspace = true

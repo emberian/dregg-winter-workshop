@@ -8,6 +8,7 @@ import Dsig.Hypergraph.DcborFast
 import Dsig.Compiler.Coeffects
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.CatenaLower
+import Dsig.Compiler.WRegionSlab
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.FarkasSpec
@@ -34,6 +35,7 @@ circuits, coeffect checks, certificates, Pancake programs and Catena programs gi
 - `dsigc eval-pan`        : `[prog, entry, flat_inputs]` -> `[flat_outputs...]`
 - `dsigc lower-catena-region`  : `[prog, def]` -> the `Weld.Region` as a Lean term
 - `dsigc lower-catena-wregion` : `[prog, def, allow_ram]` -> `[wregion, n_inputs, n_outputs, n_nodes, has_ram, has_shout]`
+- `dsigc lower-catena-slab`    : `[prog, def, public_inputs]` -> `[slbc, slrn, n_inputs, n_outputs, n_words, n_and, n_mul]`
 - `dsigc eval-catena`     : `[prog, def, inputs, memory]` -> `[outputs, memory]` (memory: `[[address, value]...]`)
 - `dsigc eval-wregion`    : `[wregion, inputs, tables, angelic, memory]` -> `[outputs, angelic, n_ram, n_shout, memory]`
 - `dsigc serve`           : persistent stdio server: 4-byte LE length-prefixed `[cmd_tag, payload_cbor]`
@@ -1017,6 +1019,27 @@ private def cmdLowerCatenaWRegion (store : Std.HashMap Nat CatenaProg) (req : Cb
     ])
   | .error e => throw e.encodeMsg
 
+/-- The kernel as a slab circuit whose public words are the inputs at `public_inputs`, then the outputs, with the
+order in which a prover computes its words from the inputs (`SLRN`). -/
+private def cmdLowerCatenaSlab (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
+  let .array [progC, .text defBs, .array pubC] := req
+    | throw "GRAPH|lower-catena-slab: expected [prog_or_handle, def, public_inputs]"
+  let prog ← resolveProg store progC
+  let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
+  let some pub := decodeUints pubC | throw "GRAPH|lower-catena-slab: invalid public inputs"
+  match lowerCatenaProgToWRegion prog defName false with
+  | .error e => throw e.encodeMsg
+  | .ok wr =>
+    let some c := Dsig.Compiler.WRegion.Slab.compile [] pub wr
+      | throw s!"UNSUPPORTED|{defName}|a node without a circuit, or a public input out of range"
+    let circuit : Dsig.Compiler.SlabCall.Circuit := ⟨c, []⟩
+    let ins := List.range wr.inputs.length
+    let order := circuit.schedule ins
+    if !circuit.runOkFast (fun _ => none) ins order then throw s!"UNSUPPORTED|{defName}|a word no row defines"
+    pure (.array [.bytes (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc c).toList,
+      .bytes (Dsig.Compiler.SlabCall.encodeRun circuit (ins.map fun i => (i, i)) order).toList,
+      .uint wr.inputs.length, .uint wr.outputs.length, .uint c.numWords, .uint c.andRows.length, .uint c.mulRows.length])
+
 /-- One memory cell, `[address, value]`. -/
 private def decodeCell : Cbor → Option (Nat × Nat)
   | .array [.uint a, .uint v] => some (a, v)
@@ -1084,6 +1107,7 @@ private def handleCmd (store : Std.HashMap Nat CatenaProg) (cmdTag : UInt8) (pay
     | 11 => cmdLowerCatenaWRegion store req
     | 12 => cmdEvalCatena store req
     | 13 => cmdEvalWRegion req
+    | 14 => cmdLowerCatenaSlab store req
     | t => throw s!"unknown command tag {t}"
   pure (encFast resp)
 
@@ -1200,6 +1224,7 @@ def main (args : List String) : IO UInt32 := do
   | ["lower-catena-wregion"] => Dsigc.runOne 11
   | ["eval-catena"] => Dsigc.runOne 12
   | ["eval-wregion"] => Dsigc.runOne 13
+  | ["lower-catena-slab"] => Dsigc.runOne 14
   | _ =>
     IO.eprintln "usage: dsigc <serve|lower-region|to-optic|training-step|chain-link|compile-cert|compile-model|check-coeffects|eval-pan|lower-catena-region|lower-catena-wregion|eval-catena|eval-wregion>"
     return 2
