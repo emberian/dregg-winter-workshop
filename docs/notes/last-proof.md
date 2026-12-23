@@ -209,7 +209,7 @@ A changed word of the statement, a changed byte in the middle of the proof and a
 shared threads of a machine at load 26 to 50 (927 G instructions, the circuit's own tree, 13 s, in them), of which the hashing's check 25 s;
 not yet timed on a quiet core. A made-up circuit of 87,459 gates and 164,319 rows that hash, without lanes: 905,313, 880,531 and 744,558
 units, 210,193 bytes; 105.8 s of one isolated core at 4.0 GHz (1,035 G instructions, 26.2 GB), the hashing's check 49.0 s of it with its
-second round still in the field (13.9 s; it is 2.1 s of four threads on the digits) and its bound table whole (6.9 GB since saved). Before the
+second round still in the field (13.9 s; it is 2.1 s of four threads on the digits) and its bound table whole (its first rows are since made from the digits, `e3836b577`). Before the
 hashing's check that circuit took 80.8 s and 22.8 GB. The first call ends after the first round's rows and the last begins before the
 weights of the claim; the calls have 495,000, 519,000 and 640,000 units left.
 
