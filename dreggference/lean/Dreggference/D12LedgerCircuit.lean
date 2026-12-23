@@ -368,7 +368,7 @@ theorem spend_exact {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
         release) ∧ ∀ x ∈ [enc nf0, enc nf1], NfAt s.leaves.length x) ∨
       Broken d (pool (os.take k)) := by
   obtain ⟨tx, eff0, eff1, o0, o1, o2, v0, v1, htx, -, -, -, -, slot0, slot1, ⟨vo0⟩, ⟨vo1⟩,
-      ⟨vo2⟩, bal, pub, neq⟩ :=
+      ⟨vo2⟩, bal, pub, neq, -⟩ :=
     pool5SpendCircuit_sound d hd (pool (os.take k)) (pool_length _) scope nf0 nf1 cm0 cm1 cm2
       pubAsset binding pubOut hscope hNf0 hNf1 hCm0 hCm1 hCm2 hPubA hBind w sat
   obtain ⟨p0, s0⟩ := shows n0 (by simp)

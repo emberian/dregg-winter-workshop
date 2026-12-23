@@ -1040,7 +1040,8 @@ Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
 * three valid 135-byte output notes over `txAsset`,
 * **exact natural-number conservation** `effIn0 + effIn1 = out0 + out1 + out2 + pubOut`
   over the naturals, and
-* `pubOut ≠ 0 → pubAsset = txAsset`. -/
+* `pubOut ≠ 0 → pubAsset = txAsset`, and `pubAsset` is `txAsset` or zero in any case (the
+  public-flow flag, word `41`, is the prover's: with `pubOut = 0` it may publish either). -/
 theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
     (pubOut : BitVec 64)
@@ -1063,7 +1064,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
       Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
       (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
-      nf0 ≠ nf1 := by
+      nf0 ≠ nf1 ∧
+      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   have hio' : poolRoot ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
@@ -1092,7 +1094,7 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   unfold conservation5Rows at hcons
   simp only [forall_mem_append', forall_mem_cons',
     forall_mem_map_range] at hcons
-  obtain ⟨⟨⟨⟨⟨⟨⟨hMaskB, hNzGate, _⟩, hPubEq⟩, _hPubZero⟩, hAddIn⟩, hAdd01⟩, hAdd012⟩, hAddTot⟩ := hcons
+  obtain ⟨⟨⟨⟨⟨⟨⟨hMaskB, hNzGate, _⟩, hPubEq⟩, hPubZero⟩, hAddIn⟩, hAdd01⟩, hAdd012⟩, hAddTot⟩ := hcons
   have hS1 := addNoOverflowRows_sound hAddIn
   have hS2 := addNoOverflowRows_sound hAdd01
   have hS3 := addNoOverflowRows_sound hAdd012
@@ -1112,9 +1114,25 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
         simp only [eval_xor, eval_word, hones, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at hr
         exact hr
       exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
+  have hPubCases : w4 w 28 = w4 w 37 ∨ w4 w 28 = List.replicate 4 0#64 := by
+    rcases boolRow_sat hMaskB with hzero | hones
+    · right
+      have f : ∀ k, k < 4 → w (28 + k) = 0#64 := fun k hk => by
+        have hr := hPubZero k hk
+        rw [andZero_sat_iff] at hr
+        simp only [eval_not, eval_word, hzero, BitVec.not_zero, BitVec.allOnes_and] at hr
+        exact hr
+      exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
+    · left
+      have f : ∀ k, k < 4 → w (28 + k) = w (37 + k) := fun k hk => by
+        have hr := hPubEq k hk
+        rw [andZero_sat_iff] at hr
+        simp only [eval_xor, eval_word, hones, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at hr
+        exact hr
+      exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
   rw [hRootEq, hScopeEq, hNf0Eq, hNf1Eq, hCm0Eq, hCm1Eq, hCm2Eq, hPubAEq, hpo]
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
-    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq⟩
+    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq, hPubCases⟩
 
 /-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
@@ -1168,17 +1186,18 @@ theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
       Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
       (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
-      nf0 ≠ nf1 := by
+      nf0 ≠ nf1 ∧
+      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
   obtain ⟨txAsset, eff0, eff1, o0, o1, o2, htx, ⟨v0, hcm0, hidx0⟩, ⟨v1, hcm1, hidx1⟩,
-      vo0, vo1, vo2, hbal, hpub, hneq⟩ :=
+      vo0, vo1, vo2, hbal, hpub, hneq, hpubz⟩ :=
     pool5SpendCircuit_sat_implies_valid d hd (pool5Root d leaves) poolScope nf0 nf1
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut hRootLen hScope hNf0 hNf1
       hCm0 hCm1 hCm2 hPubA hBind w h
   exact ⟨txAsset, eff0, eff1, o0, o1, o2, v0, v1, htx, hcm0, hidx0, hcm1, hidx1,
     validInput5_extract_slot d leaves hleaves v0, validInput5_extract_slot d leaves hleaves v1,
-    vo0, vo1, vo2, hbal, hpub, hneq⟩
+    vo0, vo1, vo2, hbal, hpub, hneq, hpubz⟩
 
 /-- **One commitment, one note.** Two distinct `DRGPOOL5` note tuples with equal `135 B`
 commitments are a one-block `TurboSHAKE256` collision between those two commitment calls. -/
@@ -1291,7 +1310,7 @@ theorem tooth_spend_duplicate_nullifier_unsat (d : Nat) (hd : 2 * d < 64)
       (poolRoot ++ poolScope ++ nf ++ nf ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
         pubAsset ++ [pubOut] ++ binding) w := by
   intro hsat
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hneq⟩ :=
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hneq, _⟩ :=
     pool5SpendCircuit_sat_implies_valid d hd poolRoot poolScope nf nf
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut
       hRoot hScope hNf hNf hCm0 hCm1 hCm2 hPubA hBind w hsat
