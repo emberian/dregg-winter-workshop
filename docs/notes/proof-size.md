@@ -102,7 +102,7 @@ lookup runs one row check a host (86, 70, 25, 5 and 23 rounds, at seven to four 
 parts of the widest, the longest 15), and the claim batch then runs once more over all 93 claims. Checks of one degree over disjoint segments can
 run as one, a shorter one entering at the round where as many variables are left as it has. `PointerLinkProof::shared_host_cost` prices that for
 a lookup's hosts on the proof it is given: 22,680 bytes of rows here. The parts' batches are 3,936 more and the regions' reductions 6,432, counted
-the same way. It is a model of the size: the shared checks need mixing coins of their own, a verifier and a soundness argument
+the same way (one reduction for all regions was in a working tree, not yet on main, as this was written). It is a model of the size: the shared checks need mixing coins of their own, a verifier and a soundness argument
 (`portal-recursion.md` has the same model on a RAM proof, 53 KB of 74).
 
 **3. Words L1 already has: 6.3 KB.** The header's 538 words are in the key, and the check compares them one by one (`semvm::machine`, `turn`); the

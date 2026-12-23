@@ -351,9 +351,7 @@ fn what_a_proof_is_made_of() {
                 ptr.1
             );
         }
-        // What sharing rounds would leave: of the regions' own reductions, and of each lookup's hosts by its own model.
-        let inners = &inner.regions.inners;
-        println!("  SHARED regions: {} rounds of their own, {} the longest", inners.iter().map(Vec::len).sum::<usize>(), inners.iter().map(Vec::len).max().unwrap_or(0));
+        // What sharing rounds would leave of each lookup's hosts, by its own model.
         for l in [inner.arena_link.as_ref(), inner.hash_link.as_ref()].into_iter().flatten().chain(&inner.exec_links) {
             let c = l.shared_host_cost();
             let parts = l.target_batches.iter().map(|b| b.rounds.len());
