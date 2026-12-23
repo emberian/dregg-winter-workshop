@@ -127,10 +127,10 @@ structure Tree (W : Wins) (delay upto : Nat) where
 
 variable {slot} {W : Wins} {delay upto : Nat} (T : Tree slot W delay upto)
 
-/-- A chain a party on the rules may hold at the beginning of slot `now`: of earlier blocks, and at least as long as
-every block on the rules that is `delay` slots old. -/
+/-- A chain a party on the rules may hold at slot `now`: of no later block, and at least as long as every block on the
+rules that is `delay` slots old. -/
 def Tree.Viable (now : Nat) (l : List β) : Prop :=
-  T.chain l ∧ label slot l < now ∧ ∀ l', T.ruled l' = true → label slot l' + delay ≤ now → l'.length ≤ l.length
+  T.chain l ∧ label slot l ≤ now ∧ ∀ l', T.ruled l' = true → label slot l' + delay ≤ now → l'.length ≤ l.length
 
 /-- The genesis block, or a block on the rules. -/
 def Tree.Base (l : List β) : Prop := l = [] ∨ T.ruled l = true
@@ -347,11 +347,9 @@ theorem Tree.viable_through_pivot {now : Nat} {t : List β} (hv : T.Viable now t
     rcases b₂ with e | r
     · rw [e]; exact Nat.zero_le _
     · exact hv.2.2 l₂ r (by omega)
-  have rt := p.right (now - 1) (by omega)
-  rw [show now - 1 + 1 = now by omega] at rt
-  have m1 := slotsIn_mono W.off (s + 1) (show label slot t + 1 ≤ now by have := hv.2.1; omega)
-  have m2 := slotsIn_mono (isolated delay W.hon) (s + delay) (show now - delay ≤ now - delay + 1 by omega)
-  rw [eP] at g₂
+  have rt := p.right now (by omega)
+  have m1 := slotsIn_mono W.off (s + 1) (show label slot t + 1 ≤ now + 1 by have := hv.2.1; omega)
+  rw [eP, show now - delay + 1 = now + 1 - delay by omega] at g₂
   omega
 
 end pivot
