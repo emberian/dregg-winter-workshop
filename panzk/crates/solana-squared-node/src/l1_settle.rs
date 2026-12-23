@@ -29,6 +29,12 @@ const FLOWS: usize = 20;
 const MAX_CRANKS: usize = 512;
 /// Compute units of a transaction that writes one piece of a proof. A block has so many for one account, and counts what is asked for.
 const WRITE_UNITS: u32 = 30_000;
+/// Lamports for the leader beside each, so that the pieces are taken before the calls that go out with them.
+const WRITE_TIP: u64 = 100;
+/// Calls sent beside those a check takes, when they go out with its pieces: some come before the piece they wait for, and do less.
+const SPARE_CRANKS: usize = 4;
+/// How long a blockhash is used for. It is good for 150 slots.
+const HASH_FOR: Duration = Duration::from_secs(10);
 /// How often an attempt looks at what a check lacks and sends it. More than twice is of blocks that were lost with what they had.
 const ROUNDS: usize = 16;
 /// The first bytes of a check: how far it is, and the batch.
@@ -150,6 +156,19 @@ pub(super) fn words(b: &[u8]) -> Vec<u64> {
     b.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect()
 }
 
+/// A transaction of the work, with the compute units it asks for.
+pub(super) struct Call {
+    pub instructions: Vec<Instruction>,
+    pub units: u32,
+    pub tip: u64,
+}
+
+impl Call {
+    pub fn new(instructions: Vec<Instruction>, units: u32) -> Self {
+        Call { instructions, units, tip: 0 }
+    }
+}
+
 /// One attempt.
 pub(super) struct Settling<'a, R> {
     pub(super) l1: &'a VaultClient<R>,
@@ -163,6 +182,8 @@ pub(super) struct Settling<'a, R> {
     slot: u64,
     /// The vault and the clock as [`SettlementOp::Next`] saw them.
     seen: Option<(Vec<u8>, L1Account)>,
+    /// The last blockhash there was, and when.
+    hash: Option<(Hash, Instant)>,
     /// Why the answers that were no were.
     refused: Vec<String>,
 }
@@ -172,7 +193,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>) -> Result<u64, String> {
         let by = self.payer()?;
-        let mut s = Settling { l1: self, h, cert, by, work, units: 0, slot: 0, seen: None, refused: vec![] };
+        let mut s = Settling { l1: self, h, cert, by, work, units: 0, slot: 0, seen: None, hash: None, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| {
@@ -251,13 +272,17 @@ impl<R: L1Rpc> Settling<'_, R> {
     }
 
     /// Send transactions that may land in any order: whether all did, in a block or, if it is to be `sure`, in confirmed ones.
-    pub(super) fn sent_all(&mut self, all: &[Vec<Instruction>], units: u32, sure: bool) -> Result<bool, String> {
+    pub(super) fn sent_all(&mut self, all: &[Call], sure: bool) -> Result<bool, String> {
         if all.is_empty() {
             return Ok(true);
         }
         let (l1, by) = (self.l1, self.by);
-        let blockhash = l1.rpc.latest_blockhash()?;
-        let txs = all.iter().map(|i| signed_tx(i, &[by], units, blockhash)).collect::<Result<Vec<_>, _>>()?;
+        let (hash, at) = match self.hash.filter(|h| h.1.elapsed() < HASH_FOR) {
+            Some(h) => h,
+            None => (l1.rpc.latest_blockhash()?, Instant::now()),
+        };
+        self.hash = Some((hash, at));
+        let txs = all.iter().map(|c| tipped_tx(&c.instructions, &[by], c.units, c.tip, hash)).collect::<Result<Vec<_>, _>>()?;
         match l1.rpc.submit_all(&txs, sure) {
             Ok(l) => {
                 self.units += l.units;
@@ -274,13 +299,17 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(self.l1.rpc.latest_prefix(account, len, self.slot)?.filter(|d| !d.is_empty()))
     }
 
-    /// Write the pieces of `bytes`, the proof called `id`, that `account` has no mark of, by instructions `op`.
-    pub(super) fn upload(&mut self, account: Pubkey, op: u8, id: [u8; 8], marks: &[u64], bytes: &[u8]) -> Result<bool, String> {
+    /// What writes the pieces of `bytes`, the proof called `id`, that `account` has no mark of, by instructions `op`.
+    pub(super) fn upload(&self, account: Pubkey, op: u8, id: [u8; 8], marks: &[u64], bytes: &[u8]) -> Result<Vec<Call>, String> {
         let l1 = self.l1;
         let accounts = vec![signer(l1.payer()?), rw(account)];
         let missing = bytes.chunks(pieces::PIECE).enumerate().filter(|(i, _)| !pieces::marked(marks, *i));
-        let write = |(i, piece): (usize, &[u8])| vec![l1.ix(accounts.clone(), [&[op][..], &id, &(i as u32).to_le_bytes(), piece].concat())];
-        self.sent_all(&missing.map(write).collect::<Vec<_>>(), WRITE_UNITS, false)
+        let write = |(i, piece): (usize, &[u8])| Call {
+            instructions: vec![l1.ix(accounts.clone(), [&[op][..], &id, &(i as u32).to_le_bytes(), piece].concat())],
+            units: WRITE_UNITS,
+            tip: WRITE_TIP,
+        };
+        Ok(missing.map(write).collect())
     }
 
     /// The vault, and the clock, as this attempt found them.
@@ -431,7 +460,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             _ => return Ok(false),
         };
         // Whatever is made after this goes on from it, so a block that has it is enough. But one that is refused is refused for good.
-        self.sent_all(&[all], CALL_UNITS, false)
+        self.sent_all(&[Call::new(all, CALL_UNITS)], false)
     }
 
     /// Send a call of the work. A refusal counts only if the account is as it was before: otherwise a transaction of an earlier attempt landed after all,
@@ -461,8 +490,8 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(true)
     }
 
-    /// Write what the check does not have of the proof, and check it. The pieces go out together, and then the calls, as many as it takes: which of them lands first makes
-    /// no difference, and one too many does nothing.
+    /// Write what the check does not have of the proof, and check it. The pieces go out, and right behind them the calls, as many as it takes and a few more: a call goes on
+    /// over the pieces that are there, whichever landed first, and one too many does nothing.
     fn check(&mut self) -> Result<bool, String> {
         let Work::Check(Check { vk_words, book_words, proof_words, flows }) = self.work else { return Ok(false) };
         let c = Check { vk_words, book_words, proof_words, flows };
@@ -474,22 +503,24 @@ impl<R: L1Rpc> Settling<'_, R> {
             if head[machine::c::PHASE] >= machine::DONE {
                 return Ok(true);
             }
-            let took = if machine::there(&head) < proof_words.len() as u64 {
-                self.upload(check, vault::CHECK_WRITE, pieces::id(own), &head[machine::c::MARKS..machine::c::LEN], own)?
+            let mut all = self.upload(check, vault::CHECK_WRITE, pieces::id(own), &head[machine::c::MARKS..machine::c::LEN], own)?;
+            let account = if head[machine::c::PHASE] == machine::UPLOAD {
+                c.begun()?
             } else {
-                let account = if head[machine::c::PHASE] == machine::UPLOAD {
-                    c.begun()?
-                } else {
-                    words(&self.now(&check, c.space()?)?.ok_or("the check's account is gone")?)
-                };
-                let Some(n) = c.calls(account) else { return self.no(format!("the check of the proof is not done after {MAX_CRANKS} calls")) };
-                let calls: Vec<_> = (nth..nth + n as u32)
-                    .map(|i| vec![l1.ix(accounts.clone(), [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &i.to_le_bytes()].concat())])
-                    .collect();
-                nth += n as u32;
-                self.sent_all(&calls, CRANK_UNITS, false)?
+                let mut w = words(&self.now(&check, c.space()?)?.ok_or("the check's account is gone")?);
+                // As it will be with the pieces that are on their way.
+                let from = w.len() - proof_words.len();
+                let first = machine::there(&w) as usize;
+                w[from + first..].copy_from_slice(&proof_words[first..]);
+                w
             };
-            if !took {
+            let Some(n) = c.calls(account) else { return self.no(format!("the check of the proof is not done after {MAX_CRANKS} calls")) };
+            let n = if all.is_empty() { n } else { n + SPARE_CRANKS } as u32;
+            all.extend((nth..nth + n).map(|i| {
+                Call::new(vec![l1.ix(accounts.clone(), [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &i.to_le_bytes()].concat())], CRANK_UNITS)
+            }));
+            nth += n;
+            if !self.sent_all(&all, false)? {
                 return Ok(false);
             }
         }
@@ -531,11 +562,11 @@ impl<R: L1Rpc> Settling<'_, R> {
             before += 1;
         }
         for tell in &tells[..before] {
-            if !self.sent_all(&[vec![tell.clone()]], HEAVY_UNITS, true)? {
+            if !self.sent_all(&[Call::new(vec![tell.clone()], HEAVY_UNITS)], true)? {
                 return Ok(false);
             }
         }
-        if self.sent_all(&[whole(&tells[before..])], HEAVY_UNITS, true)? {
+        if self.sent_all(&[Call::new(whole(&tells[before..]), HEAVY_UNITS)], true)? {
             return Ok(true);
         }
         // It was sent as soon as a block had the end of the check. If that block is gone it was refused for that, and the work is still to be gone on with.

@@ -12,7 +12,7 @@
 //! in a slot that it wins. When a batch is locked, whoever's it is, every producer opens it and has the same state after it ([`Sequencer::adopt`]). Its
 //! maker promises it, has it proved, certified and settled. Another producer does that when the maker does not in time: they all have what it takes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -250,8 +250,8 @@ pub(super) struct Sequencer {
     checkpoints: u32,
     /// Where there are many producers.
     turn: Option<Turn>,
-    /// Whether it has looked for what it left on L1 before it was started.
-    tidied: bool,
+    /// The batches that the log has a proposal of, until it is known whether what is on L1 of a settlement is one of theirs.
+    begun: Option<BTreeSet<u64>>,
 }
 
 /// The locked batches in `dir`.
@@ -378,6 +378,7 @@ impl Sequencer {
                 _ => drop(resume.insert(*seq, p)),
             }
         }
+        let begun = replay.sequencer_proposals.range((head.seq, 0)..).map(|p| p.0.0).collect();
         // What is promised from the checkpoint on is made again and let go of when L1 is seen to have it, also where the log has the
         // settlement and lost the checkpoint after it. So it all counts now.
         let open = replay.sequencer_preconfs.range(head.seq..).filter(|p| p.1.promised).map(|p| u128::from(p.1.value_at_risk)).sum();
@@ -405,7 +406,7 @@ impl Sequencer {
             strips: BTreeMap::new(),
             checkpoints: 0,
             turn,
-            tidied: false,
+            begun: Some(begun),
         })
     }
 
@@ -1600,8 +1601,8 @@ impl Sequencer {
         let bond = if l1.frozen || l1.convicted || l1.staker != self.me() { Bond { bonded: 0, unbonding: 0 } } else { Bond { bonded: l1.bonded, unbonding: l1.unbonding } };
         self.desk = Desk::restore(self.risk, bond, self.open, 0);
         // A batch from before a restart that L1 still waits for goes on in the account of its work. With none, whatever is there is of a settlement
-        // that ended without its last steps.
-        let left = !std::mem::replace(&mut self.tidied, true) && !self.resume.contains_key(&l1.seq);
+        // that ended without its last steps. The batch may have been proposed again since the start, before L1 answered.
+        let left = self.begun.take().is_some_and(|b| !b.contains(&l1.seq));
         let mut out = self.settled(c, wal)?;
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
         out.extend(self.push(c)?);

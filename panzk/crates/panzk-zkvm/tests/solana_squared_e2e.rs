@@ -2889,10 +2889,11 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         }
         let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, &id, None).unwrap().compute_units_consumed).collect();
         assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
-        // The program leaves what the machine leaves here: every register, and where it is.
+        // The program leaves what the machine leaves here: every register, and where it is. The words between are of how the proof came.
         let there = l.svm.get_account(&check).unwrap().data;
-        let of = 8 * machine::c::AT..8 * states;
-        assert!(there[of.clone()] == machine::bytes(&account)[of], "{what}: the program computes another value");
+        for of in [8 * machine::c::AT..8 * machine::c::ID, 8 * machine::c::LEN..8 * states] {
+            assert!(there[of.clone()] == machine::bytes(&account)[of], "{what}: the program computes another value");
+        }
         assert!(counted.iter().zip(&priced).all(|(c, p)| c <= p), "{what}: counted {counted:?}, priced {priced:?}");
         let (c, p) = (counted.iter().sum::<u64>(), priced.iter().sum::<u64>());
         println!("{what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());

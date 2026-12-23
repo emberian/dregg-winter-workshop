@@ -15,7 +15,7 @@ use dsig_solana_wire::semvm::last_proof::{self, CHECKED, P_ID, P_MARKS, P_STATEM
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
-use super::settling::{Settling, words};
+use super::settling::{Call, Settling, words};
 use super::*;
 
 /// The calls of the other program: the first of its check, and the one that closes. The state of a check that is not done says which call is next.
@@ -175,7 +175,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         let (at, l1, payer) = (self.last_at(p)?, self.l1, self.l1.payer()?);
         let mut all = self.made(&at.proof, P_STATEMENT + p.bytes.len(), &l1.program())?;
         all.push(l1.ix(vec![signer(payer), rw(at.proof.0)], [&[PROOF_OPEN][..], &pieces::id(&p.bytes)].concat()));
-        self.sent_all(&[all], CALL_UNITS, false)
+        self.sent_all(&[Call::new(all, CALL_UNITS)], false)
     }
 
     /// Write what is not there, have it checked, and make a check of it. Each waits for a block to have the one before: a call that ran without it is refused,
@@ -186,7 +186,8 @@ impl<R: L1Rpc> Settling<'_, R> {
             return Ok(true);
         }
         let head = self.now(&at.proof.0, P_STATEMENT)?.ok_or("the proof's account is gone")?;
-        if !self.upload(at.proof.0, PROOF_WRITE, pieces::id(&p.bytes), &words(&head[P_MARKS..]), &p.bytes)? {
+        let pieces = self.upload(at.proof.0, PROOF_WRITE, pieces::id(&p.bytes), &words(&head[P_MARKS..]), &p.bytes)?;
+        if !self.sent_all(&pieces, false)? {
             return Ok(false);
         }
         let call = |part: u8, more: Vec<AccountMeta>| Instruction {
@@ -200,7 +201,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             // The other program does not see which pieces are there.
             first.push(l1.ix(vec![ro(at.proof.0)], vec![PROOF_WHOLE]));
             first.push(call(FIRST, vec![AccountMeta::new_readonly(payer.pubkey(), true)]));
-            if !self.sent_all(&[first], HEAVY_UNITS, false)? {
+            if !self.sent_all(&[Call::new(first, HEAVY_UNITS)], false)? {
                 return Ok(false);
             }
         }
@@ -210,13 +211,13 @@ impl<R: L1Rpc> Settling<'_, R> {
                 break;
             }
             let part = u8::try_from(next).map_err(|_| "the state of the last proof's check names no call")?;
-            if !self.sent_all(&[vec![call(part, vec![])]], HEAVY_UNITS, false)? {
+            if !self.sent_all(&[Call::new(vec![call(part, vec![])], HEAVY_UNITS)], false)? {
                 return Ok(false);
             }
         }
         let mut taken = self.made(&at.check, 8 * last_proof::CHECK_WORDS, &l1.program())?;
         taken.push(l1.ix(vec![signer(payer), ro(at.state.0), rw(at.check.0)], vec![TAKE]));
         taken.extend(self.closed(p, &at, &Held { proof: Some(vec![]), state: Some(vec![]), check: None })?);
-        self.sent_all(&[taken], CALL_UNITS, false)
+        self.sent_all(&[Call::new(taken, CALL_UNITS)], false)
     }
 }

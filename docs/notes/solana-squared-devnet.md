@@ -85,7 +85,7 @@ together have 60 actions a minute. The faucet pays 50 accounts a day.
 **What a stranger cannot.** Reach `/peer`, `/rpc`, the provers' paths, the members, or a file of the machine: the front answers 404 to what it does not
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
-**What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes two minutes to settle there, so
+**What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, and two minutes with the program this vault has today (below), so
 settling falls behind by as much. They can use up the committee's keys, of which each batch takes one. `CreateAccount` needs no signature, so
 somebody can make the account at another's address first; the wallet says so and pays nothing in.
 
@@ -101,7 +101,8 @@ while the program stays what it is. The page says all of this.
 * **Money**: `payer.key` settles. It lends L1 the account of the check, and has it back with each batch. `bootstrap` tops it up.
 * **An idle network** settles an empty batch when L1 has waited for half of the time after which anybody may freeze the vault: about every two weeks. The committee has
   keys for 16,384 batches, made in 12 seconds. With one ticket a round nobody can seal an order ahead, and the front lets none through.
-* **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. While a batch settles there are two to three more.
+* **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. A batch that settles sends some 180 transactions within two
+  seconds, 32 requests at a time.
 
 ## The services
 
@@ -144,10 +145,26 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 |---|---|
 | The program, 1,028,856 bytes | 2.65 SOL of rent |
 | The sealed key (124,600 bytes) and its circuits (64,320), once for a payer | 0.49 SOL of rent |
-| A batch, whatever is in it | 116 transactions, 78.2 million units, 595,000 lamports of fees, 2 minutes 13 seconds |
+| A batch, whatever is in it | 182 transactions, 73.1 million units, 920,000 to 945,000 lamports of fees, 4.6 seconds |
 | A deposit; an exit claimed | 10,919 units; 3,998 |
 
-A batch takes that long because its transactions go one after another, each when the one before is confirmed. An action has its receipt, and its batch
+**Where the 4.6 seconds go.** The median of 36 batches one after another, on a vault of the measurement's own (program `7f5ETd2ix4zGu9ARFe7KQTedrTKA7KM9MPoWSth3fkem`);
+30 took 3.9 to 5.2 s, the others up to 7.7. A slot of Devnet was 0.24 s, and the sequencer's machine was at load 50 to 60.
+
+| | Seconds | What it waits for |
+|---|---|---|
+| The check's account is made | 1.1 | a block, 4 to 5 slots after it is sent |
+| 101 pieces of the proof and some 80 calls that check it, in one burst | 2.5 | the same, then the blocks that the calls fill |
+| Flows told, settled, account closed, in one transaction | 1.0 | its confirmation |
+
+A block has 20 million units for one account. The calls fill it: 19.1, 19.4, 19.4 and 14.8 million in four blocks. So 73.1 million units are at least four blocks, about a second, and the
+rest is three rounds to the cluster and back. Less of either needs a cheaper check (the last proof's is 2.1 million units, `last-proof.md`), or an account that is there before the
+proof is.
+
+Until 2d0e6f4a4 each of 112 transactions waited for the one before to be confirmed: 130 to 134 s, of which 120 to 125 were 104 pieces, each with a call. The public vault above still runs that
+program. Its upgrade needs a new vault, because the vault's own layout has changed since as well.
+
+An action has its receipt, and its batch
 the committee's certificate, in two to five seconds.
 
 The first run, on 2026-12-23 against an earlier vault (`5Ya1rLbFJXmAXgTDY5Hkoad1K6MdeZH9ueUECsGwFhav`, which the program no longer reads): two accounts opened, 20,000,000 lamports paid in, 5,000,000 paid on, 3,000,000 taken out and paid on L1. Five batches in 680 seconds,

@@ -569,15 +569,24 @@ pub fn decode_transaction(b: &[u8]) -> Result<VersionedTransaction, String> {
 /// A signed transaction of `instructions`, paid by the first of `by`. It is a legacy one, which every cluster takes, where it fits in
 /// 1,232 bytes, and a v1 one of up to 4,096 otherwise: a certificate or a path under a state is longer than a legacy packet.
 fn signed_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, blockhash: Hash) -> Result<VersionedTransaction, String> {
+    tipped_tx(instructions, by, units, 0, blockhash)
+}
+
+/// [`signed_tx`] with `tip` lamports for the leader, who takes those that give more for a unit before others that wait for the same account.
+fn tipped_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, tip: u64, blockhash: Hash) -> Result<VersionedTransaction, String> {
     let payer = by.first().ok_or("a transaction nobody pays for")?.pubkey();
     // Last, so that an instruction that names another by its place, and an error that does, mean the same in both forms.
     let mut budgeted = instructions.to_vec();
     budgeted.push(ComputeBudgetInstruction::set_compute_unit_limit(units));
+    if tip != 0 {
+        budgeted.push(ComputeBudgetInstruction::set_compute_unit_price(tip * 1_000_000 / u64::from(units)));
+    }
     let legacy = Message::new_with_blockhash(&budgeted, Some(&payer), &blockhash);
     let message = if 1 + 64 * by.len() + legacy.serialize().len() <= LEGACY_BYTES {
         VersionedMessage::Legacy(legacy)
     } else {
-        let config = v1::TransactionConfig::empty().with_compute_unit_limit(units).with_loaded_accounts_data_size_limit(64 << 20);
+        let mut config = v1::TransactionConfig::empty().with_compute_unit_limit(units).with_loaded_accounts_data_size_limit(64 << 20);
+        config.priority_fee = (tip != 0).then_some(tip);
         VersionedMessage::V1(v1::Message::try_compile_with_config(&payer, instructions, blockhash, config).map_err(|e| format!("{e:?}"))?)
     };
     VersionedTransaction::try_new(message, by).map_err(|e| format!("signing: {e:?}"))
