@@ -95,3 +95,21 @@ fn the_rows_of_a_file() {
     assert_eq!(first(&table), None);
     println!("{} rows from {} on, {} calls and {} sponges: every equation holds", c.hashing.rows, c.hashing.base, c.hashing.calls.len(), c.hashing.sponges.len());
 }
+
+/// Words of the trees read alone: the sixth stream has each before two zero words, and the file names every word of it.
+#[test]
+fn words_read_alone() {
+    let (mut c, streams) = sample_hashed(9, 200);
+    let trees = c.streams[3].at.clone();
+    c.streams[5].at = vec![trees[3], 0, 0, trees[40], 0, 0];
+    c.streams[5].read = 6;
+    c.alone = vec![3, u32::MAX, u32::MAX, 40, u32::MAX, u32::MAX];
+    c.check().unwrap();
+    assert_eq!(Circuit::read(&c.bytes()).unwrap(), c);
+    c.fill(&streams).unwrap();
+    for other in [vec![3, 40], vec![3, u32::MAX, u32::MAX, 41, u32::MAX, u32::MAX], vec![3, u32::MAX, 0, 40, u32::MAX, u32::MAX], vec![3, u32::MAX, u32::MAX, trees.len() as u32, u32::MAX, u32::MAX]] {
+        let mut c = c.clone();
+        c.alone = other;
+        assert!(c.check().is_err());
+    }
+}

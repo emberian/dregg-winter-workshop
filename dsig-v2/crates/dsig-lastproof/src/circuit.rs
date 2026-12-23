@@ -65,7 +65,8 @@ pub struct Stream {
 }
 
 /// Streams of a circuit: what the binary proof's transcript absorbs, what is drawn from it, what one run hands another, the words of the trees,
-/// the bits of the opening's 64 lanes by columns, and words of the trees again that are read alone, each before two zero words.
+/// the bits of the opening's 64 lanes by columns, and words of the trees again that are read alone, each before two zero words: every
+/// word of that last stream is named, the zero ones too.
 pub const STREAMS: usize = 6;
 const TREES: usize = 3;
 const COLUMNS: usize = 4;
@@ -84,7 +85,7 @@ pub struct Circuit {
     pub statement: Vec<u32>,
     /// Of the opening's lanes, the place of the first in the first stream, and the first of the 64 rows that copy them.
     pub lanes: Option<(u32, u32)>,
-    /// Of each word of the trees that is read alone, which word of the trees' stream it is.
+    /// Of each word of the stream of words read alone, which word of the trees' stream it is, or `u32::MAX` for the zero word.
     pub alone: Vec<u32>,
 }
 
@@ -233,7 +234,8 @@ impl Circuit {
         }
         // A word read alone is where the trees' stream has it.
         let trees = &self.streams[TREES].at;
-        if self.alone.iter().any(|w| *w as usize >= trees.len()) || !self.streams[ALONE].at.iter().copied().eq(self.alone.iter().flat_map(|w| [trees[*w as usize], 0, 0])) {
+        let alone = self.alone.iter().map(|w| if *w == u32::MAX { Some(0) } else { trees.get(*w as usize).copied() });
+        if !self.streams[ALONE].at.iter().map(|a| Some(*a)).eq(alone) {
             return Err("a word read alone is not where the trees' stream has it".into());
         }
         if self.statement.len() > WORDS || self.statement.iter().any(|o| *o as usize >= self.streams[0].at.len()) {
