@@ -18,10 +18,10 @@ import Dsig.Horn.LinearEmit
 import Dsig.Ir.EvalCheck
 import Dsig.Ir.SecondPhase
 
-/-! # `dsigc` — Native Lean dynamic compiler for `dsig`
+/-! # `dsigc`: the Lean compilers as a command
 
-Compiles unseen regions, optics, training steps, chain links, model circuits, coeffect checks,
-certificates, and emitted Pancake programs dynamically using the formally verified Lean compilers.
+Runs the Lean compilers of this project on regions, optics, training steps, chain links, model
+circuits, coeffect checks, certificates, Pancake programs and Catena programs given at run time.
 
 ## Subcommands (canonical RFC 8949 §4.2 dCBOR on stdin -> stdout)
 - `dsigc lower-region`    : `[region, input_bits]` -> `[hg, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints]`
@@ -32,6 +32,10 @@ certificates, and emitted Pancake programs dynamically using the formally verifi
 - `dsigc compile-model`   : model spec -> `hg`
 - `dsigc check-coeffects` : `[0, hg, input_grades, budget]` | `[1, region, input_grades, budget]` -> `[grades...]`
 - `dsigc eval-pan`        : `[prog, entry, flat_inputs]` -> `[flat_outputs...]`
+- `dsigc lower-catena-region`  : `[prog, def]` -> the `Weld.Region` as a Lean term
+- `dsigc lower-catena-wregion` : `[prog, def, allow_ram]` -> `[wregion, n_inputs, n_outputs, n_nodes, has_ram, has_shout]`
+- `dsigc eval-catena`     : `[prog, def, inputs, memory]` -> `[outputs, memory]` (memory: `[[address, value]...]`)
+- `dsigc eval-wregion`    : `[wregion, inputs, tables, angelic, memory]` -> `[outputs, angelic, n_ram, n_shout, memory]`
 - `dsigc serve`           : persistent stdio server: 4-byte LE length-prefixed `[cmd_tag, payload_cbor]`
                             -> 4-byte LE length-prefixed `[0, resp_cbor]` or `[1, err_utf8]`.
 -/
@@ -816,7 +820,7 @@ private def cmdEvalPan (req : Cbor) : Except String Cbor := do
 
 private partial def decodeCatenaObj : Cbor → Option CatenaObj
   | .array [.uint 0] => some .empty
-  | .array [.uint 1] => some .leaf
+  | .array [.uint 1, .uint i] => some (.leaf i)
   | .array [.uint 2, .text opBs, .uint ar, .array argsC] => do
     let op ← cborTextToString opBs
     let args ← argsC.mapM decodeCatenaObj
@@ -1013,19 +1017,31 @@ private def cmdLowerCatenaWRegion (store : Std.HashMap Nat CatenaProg) (req : Cb
     ])
   | .error e => throw e.encodeMsg
 
+/-- One memory cell, `[address, value]`. -/
+private def decodeCell : Cbor → Option (Nat × Nat)
+  | .array [.uint a, .uint v] => some (a, v)
+  | _ => none
+
+/-- Cells in address order. -/
+private def encodeCells (cells : List (Nat × Nat)) : Cbor :=
+  .array ((cells.toArray.qsort fun x y => x.1 < y.1).toList.map fun (a, v) => .array [.uint a, .uint v])
+
 private def cmdEvalCatena (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
-  let .array [progC, .text defBs, .array insC] := req
-    | throw "GRAPH|eval-catena: expected [prog_or_handle, def, inputs]"
+  let .array [progC, .text defBs, .array insC, .array ramC] := req
+    | throw "GRAPH|eval-catena: expected [prog_or_handle, def, inputs, memory]"
   let prog ← resolveProg store progC
   let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
   let some insNat := decodeUints insC | throw "GRAPH|eval-catena: invalid inputs"
-  match evalCatenaProgWords prog defName (insNat.map Nat.toUInt64) with
-  | .ok outs => pure (.array (outs.map fun w => .uint w.toNat))
+  let some cells := ramC.mapM decodeCell | throw "GRAPH|eval-catena: invalid memory"
+  let mem : CellMem := cells.foldl (fun m (a, v) => m.insert a.toUInt64 v.toUInt64) {}
+  match evalCatenaProgMem prog defName (insNat.map Nat.toUInt64) mem with
+  | .ok (outs, mem) => pure (.array [.array (outs.map fun w => .uint w.toNat),
+      encodeCells (mem.toList.map fun (a, v) => (a.toNat, v.toNat))])
   | .error e => throw e.encodeMsg
 
 private def cmdEvalWRegion (req : Cbor) : Except String Cbor := do
-  let .array [wrC, .array insC, .array tblsC, .array angC] := req
-    | throw "eval-wregion: expected [wregion, inputs, tables, angelic]"
+  let .array [wrC, .array insC, .array tblsC, .array angC, .array ramC] := req
+    | throw "eval-wregion: expected [wregion, inputs, tables, angelic, memory]"
   let some wr := decodeWRegion wrC | throw "eval-wregion: invalid wregion dCBOR"
   let some insNat := decodeUints insC | throw "eval-wregion: invalid inputs"
   let tblsOpt : Option (List (List Word64)) := tblsC.mapM fun c =>
@@ -1036,11 +1052,18 @@ private def cmdEvalWRegion (req : Cbor) : Except String Cbor := do
   let some angNat := decodeUints angC | throw "eval-wregion: invalid angelic tape"
   let ins : List WVal := insNat.map fun x => WVal.w64 (BitVec.ofNat 64 x)
   let ang : List Word64 := angNat.map fun x => BitVec.ofNat 64 x
-  match wr.eval ins (WExecState.empty tbls ang) with
+  let some cells := ramC.mapM decodeCell | throw "eval-wregion: invalid memory"
+  let mem : Std.HashMap Nat Nat := cells.foldl (fun m (a, v) => m.insert a v) {}
+  let start := { WExecState.empty tbls ang with ram := fun a => BitVec.ofNat 64 (mem.getD a.toNat 0) }
+  match wr.eval ins start with
   | some (outs, st') =>
     let outWs := outs.map fun (v : WVal) => Cbor.uint v.asWord64.toNat
     let extAng := (extractAngelicWitnesses st').map fun (w : Word64) => Cbor.uint w.toNat
-    pure (.array [.array outWs, .array extAng, .uint st'.ramTrace.length, .uint st'.shoutTrace.length])
+    -- The cells given and those written, with the last value of each.
+    let final := st'.ramTrace.foldl (fun m ev =>
+      if ev.live && ev.isWrite then m.insert ev.addr.toNat ev.val.toNat else m) mem
+    pure (.array [.array outWs, .array extAng, .uint st'.ramTrace.length, .uint st'.shoutTrace.length,
+      encodeCells final.toList])
   | none => throw "eval-wregion: WRegion evaluation trapped or guard rejected"
 
 /-! ## Dispatch & Framing -/

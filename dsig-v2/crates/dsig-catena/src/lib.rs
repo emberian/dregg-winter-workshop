@@ -1,4 +1,4 @@
-//! Prove Catena kernels with dsig, on top of the upstream Catena toolchain.
+//! Catena kernels as dsig regions: upstream `catena-lang` compiles them, `dsigc` lowers them.
 //!
 //! ```text
 //! .hex sources --(metacat RawTheorySet)--> catena-lang: elaborate, typecheck, inline,
@@ -23,33 +23,37 @@
 //!
 //! | operation | upstream codegen | here |
 //! |---|---|---|
-//! | `const.{u64,u32}.0x…`, `stdlib.numeric.{zero,numeric_size}` | `ops/numeric.rs`: integer/float literals & `sizeof(T)` | constant word |
-//! | `stdlib.numeric.{+,-,*}` on `u64` / `u32` | C wrapping `uint64_t` / `uint32_t` arithmetic | `Add`/`Sub`/`Mul` word nodes (with 32-bit masking & bias-safe sub for `u32`) |
-//! | `stdlib.numeric.{/,escaped.25,ceil_div*}` on `u64` / `u32` | `assert(y != 0)`, then C `/`, `%`, ceil-div | `Div`/`Rem` word nodes; evaluator traps on `y = 0` |
-//! | `stdlib.numeric.{less,less_equal,greater,greater_equal,equal,not_equal,min,max}` | C comparison / ternary | unsigned comparison & `Gamma` (or IEEE-754 order key for `f32`/`bf16`) |
-//! | `stdlib.numeric.{+,-,*,/,negate}` on `f32` / `bf16` | C `float` / `bf16` RNE arithmetic | exact word-level IEEE-754 soft-float (`softfloat.rs`); evaluator uses native Rust `f32` |
-//! | `stdlib.numeric.{coerce,u64_to_u32,u32_to_f32}`, `stdlib.math.{f32_bits,from_bits,round_to_u32,shift_right}`, `u32.bitcast-f32`, `bf16*` | scalar casts, bitcasts, RNE rounding, shifts, `bf16x2` pack/unpack | exact word/shift/soft-float nodes (constant shift -> `Node::Shift`, dynamic -> 5-stage barrel shifter) |
-//! | `bool.{t,f,and,or}` & `bool` kernel inputs | `1`, `0`, `&&`, `\|\|` | `0`/`1` normalized words; bitwise `And`/`Or` |
-//! | `stdlib.assert.assert_true` | `catena_assert(cond)` | `0 / cond` proof gate (`eval_honest` & evaluator trap on `0`) |
-//! | `stdlib.gpu.memory.{mem_cast_*,global_*,size,ix,slot_name}` & `stdlib.gpu.geometry.*` | pure handle/descriptor & index struct ops | flattened multi-word structs (`MemOwn`/`MemRef` = 2 words, `Global` = 3 words, geometry structs) with bounds/alignment checks |
-//! | `smolcat.*`, `:.{forget,ty,param}`, `meta.*`, `unsafe.{discard,assume}`, `core.truth`, proof evidence | value retyping / erased witnesses | forwarded / erased |
-//! | direct calls, `name.<def>`, `eval` | call / statically known function ref | inlined |
-//! | `core.if` / `core.if_guarded` (`*c`) | both callbacks inlined into C `if` | `Gamma` over both arms (constraints gated); evaluator runs only taken arm |
-//! | `core.fold.{bounded,trace}[_u64]` (`*c`) | counted `for` loop | static constant bound -> `Node::Theta` (dynamic bound evaluated in `EvalBackend`, refused for `Region`) |
+//! | `const.{u64,u32}.0x…`, `stdlib.numeric.{zero,numeric_size}` | literals, `sizeof(T)` | constant word |
+//! | `stdlib.numeric.{+,-,*}` on `u64` / `u32` | wrapping C arithmetic | `Add`/`Sub`/`Mul`, masked to 32 bits for `u32` |
+//! | `stdlib.numeric.{/,escaped.25,ceil_div*}` on `u64` / `u32` | `assert(y != 0)`, then C division | an assertion on `y`, then `Div`/`Rem` |
+//! | `stdlib.numeric.{less,…,not_equal,min,max}` | C comparison, ternary | unsigned comparison, `Gamma` (on an order key for floats) |
+//! | `stdlib.numeric.{+,-,*,/,negate}` on `f32` / `bf16` | C `float` / `bf16`, ties to even | IEEE-754 in word operations |
+//! | `stdlib.numeric.{coerce,…}`, `stdlib.math.{f32_bits,from_bits,round_to_u32,shift_right}`, `bf16*` | casts, bitcasts, shifts | words, shifts (a barrel shifter for a variable amount) |
+//! | `bool.{t,f,and,or}` | `1`, `0`, `&&`, `\|\|` | words `0`/`1`, `And`/`Or` |
+//! | `stdlib.assert.assert_true` | `catena_assert(cond)` | assertion |
+//! | `stdlib.gpu.memory.{mem_cast_*,global_*,size,ix}`, `stdlib.gpu.geometry.*` | handles and index structs | one word per field, with upstream's checks |
+//! | `smolcat.*`, `:.*`, `meta.*`, `unsafe.{discard,assume}`, proof evidence | retyping, erased witnesses | forwarded, erased |
+//! | direct calls, `name.<def>`, `eval` | call with type arguments inferred | inlined |
+//! | `core.if`, `core.if_guarded` | C `if` | `Gamma`; one arm when the condition is known |
+//! | `core.fold.{bounded,trace}[_u64]` | counted `for` | `Theta`; the bound must be known when lowering |
+//! | `unsafe.launch` | one thread per grid point | loops over blocks and threads |
+//! | `global_read`, `global_read_unsafe`, `global_write` | bounds assertion, load or store | the same assertion, RAM ports |
 //!
 //! Callbacks are bound as upstream `Callback::new` binds them: the environment's non-unit fields
 //! are the leading captures, the remaining flattened domain parameters take the runtime values
 //! of the context and contracts in order.
 //!
-//! Effectful operations (global/shared memory reads and writes, `allocate`/`free`, GPU kernel
-//! `launch`, barriers, WMMA/MMA hardware intrinsics, dynamic-bound folds, and transcendental
-//! hardware intrinsics) are refused with [`CatenaError::Unsupported`].
+//! The last two rows need RAM ports: [`catena_to_wregion`] lowers them when asked, and
+//! [`catena_to_region`], whose circuits have none, refuses them. A launch runs its threads one after
+//! another, which is one of the orders the GPU may take; a kernel whose threads race on memory may
+//! give other results there. Shared memory, barriers, `allocate`/`free` and the matrix intrinsics are
+//! refused with [`CatenaError::Unsupported`], as is a fold whose bound is not known when lowering
+//! ([`eval_memory`] runs it).
 //!
-//! Proof regime: the region proof exists only while every word stays below the static widths of
+//! A region is proved only while every word stays below the widths of
 //! [`dsig_hypergraph::pancake_catena_weld::ProofSpec`] (at most 59 bits) and no subtraction
-//! underflows; in that regime `u64` wrapping never happens, so a verified output equals the
-//! upstream `uint64_t` semantics. Division by zero and failed `assert_true` checks have no proof
-//! (the gap gadget needs `d >= 1`), matching upstream `catena_assert`.
+//! underflows. There `u64` arithmetic does not wrap, so a verified output is upstream's. A division
+//! by zero or a failed assertion has no proof, as upstream stops on it.
 
 pub mod bridge;
 pub mod lean;
@@ -70,8 +74,8 @@ use metacat::theory::ast::RawTheoryArrow;
 use metacat::theory::{RawTheorySet, TheoryId};
 
 pub use bridge::{
-    Obj, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_wregion, eval_u64,
-    eval_words, eval_wregion, program_digest, region_pin_key,
+    Memory, Obj, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_wregion,
+    eval_memory, eval_u64, eval_words, eval_wregion, program_digest, region_pin_key,
 };
 
 /// One compiled runtime definition: the graph upstream code generation consumes.

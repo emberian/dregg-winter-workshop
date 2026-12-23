@@ -17,7 +17,7 @@ use dsig_catena::{CatenaProgram, catena_to_region, region_pin_key, sources};
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_hypergraph::chained_training::{Example, Reveal};
-use dsig_hypergraph::dsigc::{CMD_LOWER_CATENA_REGION, export_pins, name_pin};
+use dsig_hypergraph::dsigc::{CMD_LOWER_CATENA_REGION, export_pins, ignore_shipped_pins, name_pin};
 use dsig_hypergraph::kernel_receipt::{
     RegionKernel, pinned, prove_chained_learning, prove_compute, verify_chained_learning, verify_compute,
 };
@@ -27,6 +27,7 @@ const DEF: &str = "stdlib.qwen35.quantized.group-project-delta";
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../dsig-hypergraph/descriptors/kernel_pins.dsig.cbor");
 
 fn main() {
+    ignore_shipped_pins();
     let prog = CatenaProgram::compile(
         sources::with_core_stdlib(&[sources::MEMORY_HEX, sources::NUMERIC_HEX, sources::QWEN35_QUANTIZED_GROUP_DELTA_HEX]),
         &[DEF],

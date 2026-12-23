@@ -261,7 +261,7 @@ pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError>
 /// so proving and verifying them starts no compiler process.
 pub const KERNEL_PINS_CBOR: &[u8] = include_bytes!("../descriptors/kernel_pins.dsig.cbor");
 /// `TurboSHAKE256(KERNEL_PINS_CBOR, 0x21, 32)`.
-pub const KERNEL_PINS_PIN: &str = "4373a1a72e43eb47357fb7b41f1a5240369f1051bcf15f864fe285c11615a997";
+pub const KERNEL_PINS_PIN: &str = "93a9961683bcfb877d53936a71a5a1b8b0f165787582d6aa1180bbec75c8f34e";
 
 /// Names of pinned exchanges: `name -> (cmd, payload)`.
 fn name_slot() -> &'static Mutex<BTreeMap<String, (u8, Vec<u8>)>> {
@@ -269,9 +269,21 @@ fn name_slot() -> &'static Mutex<BTreeMap<String, (u8, Vec<u8>)>> {
     NAMES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+static SKIP_BUILTIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave [`KERNEL_PINS_CBOR`] out of this process, so that every exchange runs the compiler. The
+/// bundle is keyed by the request, not by the compiler: whoever writes it, or checks that it is
+/// current, calls this before any other function of this module.
+pub fn ignore_shipped_pins() {
+    SKIP_BUILTIN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn builtin_pins() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
+        if SKIP_BUILTIN.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         install_pin_entries(KERNEL_PINS_CBOR, KERNEL_PINS_PIN).expect("the pinned kernel bundle loads");
     });
 }

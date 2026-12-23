@@ -1,25 +1,22 @@
-//! Thin canonical dCBOR bridge from upstream `catena-lang` CSR `OpenHypergraph`s
-//! (`report.unpacked_products`) to the verified Lean compiler `dsigc`
-//! (`Dsig.Compiler.CatenaLower` + `Dsig.Compiler.WRegion`).
+//! The bridge from upstream `catena-lang` graphs to the Lean compiler `dsigc`.
 //!
-//! This module performs **zero** region or circuit authoring in Rust (`OPEN_MOVES = 0` in Law #1):
-//! every operation classification, soft-float lowering, `Gamma`/`Theta` construction, `WRegion`
-//! emission, and `Weld.Region` emission runs inside the native Lean `dsigc` compiler.
+//! [`encode_program`] writes `report.unpacked_products` as canonical dCBOR; `dsigc`
+//! (`Dsig.Compiler.CatenaLower`) classifies the operations, lowers them to a `WRegion` or a
+//! [`Region`], or evaluates them. No operation is interpreted on this side.
 //!
 //! A lowering is keyed by the digest of the compiled program ([`program_digest`]) and the
 //! definition's name, so its result can be pinned (`dsig_hypergraph::dsigc::export_pins`): a
 //! process holding a bundle with that key lowers the kernel without a `dsigc` binary, and
 //! `examples/pin_kernels.rs` writes the bundle `dsig-hypergraph` ships. Evaluation through
-//! `dsigc` ([`eval_words`], [`eval_wregion`]) is not pinned; a lowered [`Region`] evaluates in
-//! Rust (`Region::eval`).
+//! `dsigc` ([`eval_words`], [`eval_memory`], [`eval_wregion`]) is not pinned; a lowered [`Region`]
+//! evaluates in Rust (`Region::eval`).
 
 use dsig_field::dcbor::{Cbor, decode as decode_cbor};
 use dsig_field::keccak::turboshake256;
 use dsig_hypergraph::dsigc::{
     CMD_EVAL_CATENA, CMD_EVAL_WREGION, CMD_LOAD_CATENA_PROG, CMD_LOWER_CATENA_REGION,
     CMD_LOWER_CATENA_WREGION, CborBuf, DsigcError, call_keyed, call_uncached,
-    call_uncached_with_gen,
-    current_generation,
+    call_uncached_with_gen, current_generation,
 };
 use dsig_hypergraph::pancake_catena_weld::{Region, region_of_lean_term};
 use hexpr::Operation;
@@ -30,7 +27,7 @@ use crate::{CatenaError, CatenaProgram, RuntimeTerm};
 /// Upstream object type of a graph node.
 pub type Obj = Tree<(), Operation>;
 
-/// Opaque Lean-compiled 64-bit `WRegion` artifact returned by `dsigc` (`Dsig.Compiler.WRegion`).
+/// A lowered `Dsig.Compiler.WRegion.WRegion`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WRegionArtifact {
     /// Canonical dCBOR of the Lean `Dsig.Compiler.WRegion.WRegion`.
@@ -42,13 +39,19 @@ pub struct WRegionArtifact {
     pub has_shout_ports: bool,
 }
 
-/// Result of evaluating a Lean `WRegionArtifact` via `dsigc eval-wregion`.
+/// Memory as `(address, cell)` pairs; an absent cell holds `0`. A cell is one element of the
+/// smallest size the kernel's memory operations touch.
+pub type Memory = Vec<(u64, u64)>;
+
+/// A run of a [`WRegionArtifact`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WRegionEvalOutput {
     pub outputs: Vec<u64>,
     pub extracted_angelic_witnesses: Vec<u64>,
     pub ram_trace_len: usize,
     pub shout_trace_len: usize,
+    /// The cells given and those written, in address order, after the run.
+    pub memory: Memory,
 }
 
 fn write_obj(buf: &mut CborBuf, obj: &Obj) {
@@ -57,9 +60,10 @@ fn write_obj(buf: &mut CborBuf, obj: &Obj) {
             buf.array_head(1);
             buf.uint(0);
         }
-        Tree::Leaf(_, ()) => {
-            buf.array_head(1);
+        Tree::Leaf(id, ()) => {
+            buf.array_head(2);
             buf.uint(1);
+            buf.uint(*id as u64);
         }
         Tree::Node(op, arity, args) => {
             buf.array_head(4);
@@ -114,8 +118,38 @@ fn write_term(buf: &mut CborBuf, name: &str, term: &RuntimeTerm) {
     buf.uint(u64::from(g.quotient.0.is_empty()));
 }
 
-/// Serialize `prog`'s `report.unpacked_products` runtime definitions and lowered entry names as
-/// canonical RFC 8949 §4.2 dCBOR for `dsigc`.
+fn write_memory(buf: &mut CborBuf, memory: &[(u64, u64)]) {
+    buf.array_head(memory.len());
+    for &(a, v) in memory {
+        buf.array_head(2);
+        buf.uint(a);
+        buf.uint(v);
+    }
+}
+
+fn read_words(xs: &[Cbor]) -> Result<Vec<u64>, CatenaError> {
+    xs.iter()
+        .map(|c| match c {
+            Cbor::Uint(v) => Ok(*v),
+            _ => Err(CatenaError::Graph("dsigc: expected a word".into())),
+        })
+        .collect()
+}
+
+fn read_memory(xs: &[Cbor]) -> Result<Memory, CatenaError> {
+    xs.iter()
+        .map(|c| match c {
+            Cbor::Array(p) => match p.as_slice() {
+                [Cbor::Uint(a), Cbor::Uint(v)] => Ok((*a, *v)),
+                _ => Err(CatenaError::Graph("dsigc: expected a memory cell".into())),
+            },
+            _ => Err(CatenaError::Graph("dsigc: expected a memory cell".into())),
+        })
+        .collect()
+}
+
+/// `prog`'s runtime definitions (`report.unpacked_products`) and lowered entry names as canonical
+/// dCBOR (RFC 8949 §4.2).
 pub(crate) fn encode_program(prog: &CatenaProgram) -> Result<Vec<u8>, CatenaError> {
     let names = prog.definition_names();
     let mut terms: Vec<(&str, &RuntimeTerm)> = Vec::with_capacity(names.len());
@@ -218,11 +252,10 @@ fn ensure_loaded_handle(prog: &CatenaProgram) -> Result<u64, CatenaError> {
     Ok(handle)
 }
 
-/// Lower the compiled definition `def` to an exact 64-bit `WRegion` via Lean `dsigc`
-/// (`Dsig.Compiler.CatenaLower.lowerCatenaProgToWRegion`).
+/// Lower the compiled definition `def` to a `WRegion` (`CatenaLower.lowerCatenaProgToWRegion`).
 ///
-/// When `allow_ram_deref` is true, `stdlib.gpu.memory.{load,store}` lower directly to `O(1)`
-/// `Twist` `RamLoad`/`RamStore` ports inside `WRegion`.
+/// With `allow_ram_deref`, `unsafe.launch`, `global_read` and `global_write` are lowered, the last
+/// two to RAM ports; without it they are refused.
 pub fn catena_to_wregion(
     prog: &CatenaProgram,
     def: &str,
@@ -262,16 +295,17 @@ pub fn catena_to_wregion(
     })
 }
 
-/// Evaluate a Lean-compiled `WRegionArtifact` via `dsigc eval-wregion`, returning exact wrapping
-/// 64-bit outputs, extracted angelic witnesses, and `Twist`/`Shout` trace lengths.
+/// Run `wr` (`WRegion.eval`) from `memory`, with the public tables of its `shoutRead`s and the words
+/// its `angelicWitness`es take.
 pub fn eval_wregion(
     wr: &WRegionArtifact,
     inputs: &[u64],
     tables: &[&[u64]],
     angelic: &[u64],
+    memory: &[(u64, u64)],
 ) -> Result<WRegionEvalOutput, CatenaError> {
-    let mut buf = CborBuf::with_capacity(wr.dcbor.len() + 64);
-    buf.array_head(4);
+    let mut buf = CborBuf::with_capacity(wr.dcbor.len() + 64 + 12 * memory.len());
+    buf.array_head(5);
     buf.raw(&wr.dcbor);
     buf.array_head(inputs.len());
     for &x in inputs {
@@ -288,36 +322,34 @@ pub fn eval_wregion(
     for &w in angelic {
         buf.uint(w);
     }
+    write_memory(&mut buf, memory);
     let resp = call_uncached(CMD_EVAL_WREGION, &buf.into_bytes()).map_err(map_dsigc_err)?;
     let Cbor::Array(items) = decode_cbor(&resp)
         .ok_or_else(|| CatenaError::Graph("dsigc eval-wregion returned invalid dCBOR".into()))?
     else {
         return Err(CatenaError::Graph("dsigc eval-wregion expected array".into()));
     };
-    let [Cbor::Array(outs_c), Cbor::Array(ang_c), Cbor::Uint(ram_len), Cbor::Uint(shout_len)] =
-        items.as_slice()
+    let [
+        Cbor::Array(outs),
+        Cbor::Array(taken),
+        Cbor::Uint(ram_len),
+        Cbor::Uint(shout_len),
+        Cbor::Array(cells),
+    ] = items.as_slice()
     else {
         return Err(CatenaError::Graph("dsigc eval-wregion malformed response".into()));
     };
-    let parse_u64s = |xs: &[Cbor]| -> Result<Vec<u64>, CatenaError> {
-        xs.iter()
-            .map(|c| match c {
-                Cbor::Uint(v) => Ok(*v),
-                _ => Err(CatenaError::Graph("expected uint in eval-wregion response".into())),
-            })
-            .collect()
-    };
     Ok(WRegionEvalOutput {
-        outputs: parse_u64s(outs_c)?,
-        extracted_angelic_witnesses: parse_u64s(ang_c)?,
+        outputs: read_words(outs)?,
+        extracted_angelic_witnesses: read_words(taken)?,
         ram_trace_len: *ram_len as usize,
         shout_trace_len: *shout_len as usize,
+        memory: read_memory(cells)?,
     })
 }
 
-/// Lower the compiled definition `def` to a `Weld.Region` via Lean `dsigc`
-/// (`Dsig.Compiler.CatenaLower.lowerCatenaProgToWeldRegion` = `lowerCatenaProgToWRegion` +
-/// `wregionToWeldRegion`).
+/// Lower the compiled definition `def`, which must not touch memory, to a [`Region`]
+/// (`CatenaLower.lowerCatenaProgToWeldRegion`).
 pub fn catena_to_region(prog: &CatenaProgram, def: &str) -> Result<Region, CatenaError> {
     let resp = call_keyed(CMD_LOWER_CATENA_REGION, &region_pin_key(prog, def)?, || {
         let handle = ensure_loaded_handle(prog).map_err(|e| DsigcError::Compiler(compiler_text(&e)))?;
@@ -340,35 +372,41 @@ pub fn catena_to_region(prog: &CatenaProgram, def: &str) -> Result<Region, Caten
     Ok(region)
 }
 
-/// Evaluate the compiled definition `def` on its flattened runtime input words with upstream
-/// C/IEEE-754 semantics via Lean `dsigc` (`Dsig.Compiler.CatenaLower.evalCatenaProgWords`).
-pub fn eval_words(prog: &CatenaProgram, def: &str, inputs: &[u64]) -> Result<Vec<u64>, CatenaError> {
+/// Evaluate the compiled definition `def` on its flattened input words from `memory`, with C and
+/// IEEE-754 arithmetic (`CatenaLower.evalCatenaProgMem`): the outputs and the memory afterwards.
+/// A launch runs its threads one after another.
+pub fn eval_memory(
+    prog: &CatenaProgram,
+    def: &str,
+    inputs: &[u64],
+    memory: &[(u64, u64)],
+) -> Result<(Vec<u64>, Memory), CatenaError> {
     let handle = ensure_loaded_handle(prog)?;
-    let mut buf = CborBuf::with_capacity(def.len() + 16 + inputs.len() * 9);
-    buf.array_head(3);
+    let mut buf = CborBuf::with_capacity(def.len() + 24 + inputs.len() * 9 + 12 * memory.len());
+    buf.array_head(4);
     buf.uint(handle);
     buf.text(def);
     buf.array_head(inputs.len());
     for &x in inputs {
         buf.uint(x);
     }
+    write_memory(&mut buf, memory);
     let resp = call_uncached(CMD_EVAL_CATENA, &buf.into_bytes()).map_err(map_dsigc_err)?;
-    let Cbor::Array(items) = decode_cbor(&resp)
-        .ok_or_else(|| CatenaError::Graph("dsigc eval-catena returned invalid dCBOR".into()))?
-    else {
-        return Err(CatenaError::Graph("dsigc eval-catena expected array".into()));
-    };
-    items
-        .iter()
-        .map(|c| match c {
-            Cbor::Uint(v) => Ok(*v),
-            _ => Err(CatenaError::Graph("dsigc eval-catena expected u64 outputs".into())),
-        })
-        .collect()
+    match decode_cbor(&resp) {
+        Some(Cbor::Array(items)) => match items.as_slice() {
+            [Cbor::Array(outs), Cbor::Array(cells)] => Ok((read_words(outs)?, read_memory(cells)?)),
+            _ => Err(CatenaError::Graph("dsigc eval-catena malformed response".into())),
+        },
+        _ => Err(CatenaError::Graph("dsigc eval-catena returned invalid dCBOR".into())),
+    }
 }
 
-/// Evaluate the compiled definition `def` on its runtime input words with upstream semantics
-/// (alias of [`eval_words`]).
+/// [`eval_memory`] from empty memory, returning only the outputs.
+pub fn eval_words(prog: &CatenaProgram, def: &str, inputs: &[u64]) -> Result<Vec<u64>, CatenaError> {
+    eval_memory(prog, def, inputs, &[]).map(|(outs, _)| outs)
+}
+
+/// The same as [`eval_words`].
 pub fn eval_u64(prog: &CatenaProgram, def: &str, inputs: &[u64]) -> Result<Vec<u64>, CatenaError> {
     eval_words(prog, def, inputs)
 }

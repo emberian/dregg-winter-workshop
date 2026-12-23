@@ -56,6 +56,13 @@ pub fn with_core_stdlib<'a>(extra: &[&'a str]) -> Vec<&'a str> {
     all
 }
 
+/// [`with_core_stdlib`] with the matrix multiplication helpers (`gpu/matmul.hex`) as well.
+pub fn with_full_stdlib<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut all: Vec<&'a str> = catena_lang::stdlib::sources().collect();
+    all.extend_from_slice(extra);
+    all
+}
+
 /// The sources catena-models compiles the Qwen3.5 HIP tile from (`catena.rs::program_sources`
 /// with `GpuDialect::Hip`): core stdlib, `memory.hex`, `numeric.hex`, the shared tile file and
 /// the HIP tile file.

@@ -1,25 +1,26 @@
 import Dsig.Hypergraph.WeldRegion
 import Dsig.Hypergraph.WeldCheck
 
-/-! # `Dsig.Compiler.WRegion`: exact 64-bit open-region hypergraph IR with effect & proof ports
+/-! # `Dsig.Compiler.WRegion`: regions of 64-bit word operations with effects
 
-`WRegion` replaces the 59-bit `Fp61`-clipped word semantics (`MAX_PROOF_BITS = 59`) with exact
-wrapping 64-bit `BitVec 64` (`Word64`), first-class signed/unsigned comparisons, structured RVSDG
-control (`gamma`, `theta`), and unified effect/proof ports:
+A `WRegion` is a list of nodes over 64-bit words (`BitVec 64`, wrapping): word operations and
+comparisons, conditionals (`gamma`), counted loops (`theta`), and nodes with effects:
 
-* `angelicWitness`: unconstrained prover witness word `w < 2^width` checked by an explicit guard,
-  with explicit witness extraction (`extractAngelicWitnesses`) and soundness (`wregion_effects_sound`);
-* `ramLoad` / `ramStore`: `O(1)` live-guarded `Twist` RAM ports, with memory consistency theorem
-  `wregion_effects_sound`;
-* `shoutRead`: multi-table `Binary Shout` read-only lookups over public tables concatenated with
-  constant prefix offsets and a table-ID tag column (`concatPublicTablesFp`, `concatPublicTables64`),
-  with `concatMultiTableFp_sound` and `concatMultiTable64_sound` (closing `M11`'s two-table
-  `box_lookup` restriction and rejecting cross-table spillover);
-* `coprocCall`: uniform zero-copy slice FFI (`sha256`, `blake3`, `chacha20Poly1305`, `intMul129`,
-  `intMul130`, `p256Ecdsa`, `mlDsa65StaticPk`, `dfa`).
+* `assertNz` stops the run on zero;
+* `angelicWitness` takes the next word of a tape chosen by the prover and checks it against a width and
+  a guard;
+* `ramLoad`, `ramStore` act on a memory of 64-bit cells; `shoutRead` reads a public table; each does
+  nothing when its `live` operand is zero;
+* `coprocCall` names a coprocessor and its slices. `WRegion.eval` only passes the output slice on: no
+  relation between the two slices is stated here.
 
-`wregionToWeldRegion` lowers the pure word/control fragment to `Dsig.Hypergraph.Weld.Region`
-with exact semantic agreement (`wregionToWeldRegion_sound`).
+`WRegion.eval` records the memory, table and witness events of a run, and `wregion_effects_sound` says
+what they satisfy. `concatMultiTableFp_sound` and `concatMultiTable64_sound` justify looking up several
+public tables through one concatenated table with an identity column.
+
+`wregionToWeldRegion` lowers regions without memory, tables or witnesses to
+`Dsig.Hypergraph.Weld.Region`, whose circuits carry words of at most 59 bits;
+`wregionToWeldRegion_sound` says the runs agree. `Dsig.Compiler.WRegionOpt` simplifies regions.
 -/
 
 namespace Dsig.Compiler.WRegion
@@ -30,9 +31,9 @@ open Dsig.Hypergraph.Weld
 
 set_option autoImplicit false
 
-/-! ## 1. Exact 64-bit sorts, values, and operations -/
+/-! ## 1. Words, values and operations -/
 
-/-- Exact 64-bit machine word (`BitVec 64`), killing the 59-bit `Fp61` cliff. -/
+/-- A 64-bit machine word. -/
 abbrev Word64 := BitVec 64
 
 /-- Wire sorts in `WRegion`. -/
@@ -43,7 +44,7 @@ inductive WRegSort where
   | fp61
   deriving DecidableEq, Repr
 
-/-- Zero-copy byte slice handle `(segId, byteOffset, byteLen)` into the shared bit table. -/
+/-- A byte range of a segment of the shared bit table. -/
 structure SliceHandle where
   segId : Nat
   byteOffset : Nat
@@ -78,17 +79,17 @@ inductive WPort where
   | out (nodeIdx portIdx : Nat)
   deriving DecidableEq, Repr
 
-/-- Binary word operations over exact wrapping `BitVec 64`. -/
+/-- Binary word operations, wrapping. -/
 inductive WBinOp where
   | add | sub | mul | udiv | urem | and | or | xor
   deriving DecidableEq, Repr
 
-/-- Comparisons over exact `BitVec 64`, including two's-complement signed comparisons. -/
+/-- Unsigned and two's-complement signed comparisons. -/
 inductive WCmpOp where
   | eq | ne | ult | ule | ugt | uge | slt | sle | sgt | sge
   deriving DecidableEq, Repr
 
-/-- Constant-amount shifts over exact `BitVec 64`. -/
+/-- Shifts by a constant. -/
 inductive WShiftOp where
   | lsl | lsr | asr
   deriving DecidableEq, Repr
@@ -109,7 +110,7 @@ inductive WGuard where
   | inBounds
   deriving DecidableEq, Repr
 
-/-- Coprocessor FFI kinds over zero-copy slices. -/
+/-- Coprocessors, by name. -/
 inductive WCoprocKind where
   | sha256 (inBytes : Nat)
   | blake3 (inBytes : Nat)
@@ -121,8 +122,7 @@ inductive WCoprocKind where
   | dfa (tableId : Nat) (len : Nat)
   deriving DecidableEq, Repr
 
-/-- Evaluate an exact wrapping `BitVec 64` binary op (restoring unsigned div/rem matches `WeldRegion`:
-dividing by `0` returns `2^64 - 1`, remainder returns `a`). -/
+/-- Division by `0` gives `2^64 - 1` and remainder `a`, as in `WeldRegion`; it does not stop the run. -/
 def WBinOp.eval : WBinOp → Word64 → Word64 → Word64
   | .add, a, b => a + b
   | .sub, a, b => a - b
@@ -133,7 +133,6 @@ def WBinOp.eval : WBinOp → Word64 → Word64 → Word64
   | .or, a, b => a ||| b
   | .xor, a, b => a ^^^ b
 
-/-- Evaluate an exact signed or unsigned `BitVec 64` comparison. -/
 def WCmpOp.eval : WCmpOp → Word64 → Word64 → Bool
   | .eq, a, b => a == b
   | .ne, a, b => a != b
@@ -146,7 +145,6 @@ def WCmpOp.eval : WCmpOp → Word64 → Word64 → Bool
   | .sgt, a, b => b.slt a
   | .sge, a, b => b.sle a
 
-/-- Evaluate a constant shift (`k < 64`) over `BitVec 64`. -/
 def WShiftOp.eval : WShiftOp → Word64 → Nat → Word64
   | .lsl, a, k => a <<< k
   | .lsr, a, k => a >>> k
@@ -163,7 +161,7 @@ def WGuard.check (g : WGuard) (w : Word64) (deps : List Word64) : Bool :=
   | .inBounds, [lo, hi] => lo.ule w && w.ult hi
   | _, _ => false
 
-/-! ## 2. Exact 64-bit wrapping & signed-comparison lemmas -/
+/-! ## 2. Wrapping and signed comparison -/
 
 theorem w64_wrapping_add_max_one :
     WBinOp.eval .add (BitVec.allOnes 64) 1#64 = 0#64 := by
@@ -186,7 +184,7 @@ theorem toI64_eq_toInt (a : Word64) :
   · simp [h]; omega
   · simp [h]; omega
 
-/-! ## 3. Multi-table `ShoutRead` concatenation with table-ID tag column (closes M11 `box_lookup`) -/
+/-! ## 3. Several public tables in one lookup -/
 
 def nextPow2Go (m : Nat) : Nat → Nat → Nat
   | p, 0 => p
@@ -283,12 +281,10 @@ def concatPublicTablesFp (tables : List (List Fp61)) : ConcatPublicTablesFp :=
     flatVals := rawVals ++ List.replicate padN Fp61.zero
     flatTags := rawTags ++ List.replicate padN tables.length }
 
-/-- **Multi-table Shout soundness over `Fp61` (closes M11 `box_lookup`).**
-If the single concatenated Shout argument verifies an in-range address `a < paddedLen` whose
-table-ID tag equals `tableId`, whose concatenated table value equals `val`, and whose address
-equation `idx + offset(tableId) = a` holds in `Fp61`, then (with `paddedLen < p61`):
-1. `idx.val` is strictly in bounds of `tables[tableId]` (zero cross-table spillover, zero mod-`p61` wrap!),
-2. `val` equals `(tables[tableId])[idx.val]`! -/
+/-- If row `a` of the concatenated table has tag `tableId` and value `val`, and
+`idx + offset(tableId) = a` in `Fp61`, then `idx` is an index of table `tableId` and `val` is the entry
+there. The tag keeps `idx` from reaching into a neighbouring table, and `paddedLen < p61` keeps the
+address equation from wrapping. -/
 theorem concatMultiTableFp_sound
     (tables : List (List Fp61))
     (hfit : (concatPublicTablesFp tables).paddedLen < p61)
@@ -374,10 +370,7 @@ def concatPublicTables64 (tables : List (List Word64)) : ConcatPublicTables64 :=
     flatVals := rawVals ++ List.replicate padN 0#64
     flatTags := rawTags ++ List.replicate padN tables.length }
 
-/-- **Multi-table `Binary Shout` soundness over `Word64`.**
-With `paddedLen < 2^64`, exact tag equality `flatTags[a] = tableId` and wrapping `BitVec 64`
-address equation `idx + offset(tableId) = a` uniquely force `idx.toNat < (tables[tableId]).length`
-and `val = (tables[tableId])[idx.toNat]`. -/
+/-- `concatMultiTableFp_sound` for 64-bit words, with the address equation modulo `2^64`. -/
 theorem concatMultiTable64_sound
     (tables : List (List Word64))
     (hfit : (concatPublicTables64 tables).paddedLen < 2 ^ 64)
@@ -445,9 +438,8 @@ theorem concatMultiTable64_sound
   refine ⟨by rw [hidx_eq]; exact hoff, ?_⟩
   simpa [hidx_eq] using hval_is
 
-/-- Falsifier for multi-table `Shout`: `box_lookup`'s two tables `[10, 20]` and `[0..255]` get
-concatenated into `512` entries; a cross-table spillover read (`idx = 2` on table `0`) hits tag `1 ≠ 0`
-and is rejected, while honest reads (`idx = 1` on table `0`, `idx = 42` on table `1`) match. -/
+/-- Two tables, of 2 and 256 entries. Together they take 512 rows; index 2 of table 0 lands on a row
+with tag 1. -/
 def boxLookupTablesFp : List (List Fp61) :=
   [[Fp61.ofNat 10, Fp61.ofNat 20], (List.range 256).map Fp61.ofNat]
 
@@ -460,7 +452,7 @@ theorem boxLookup_multiTable_honest_and_spillover_rejected :
     ct.flatTags[2 + 256]? ≠ some 1 := by
   decide +kernel
 
-/-! ## 4. `WRegion` AST, effect trace, and exact operational semantics -/
+/-! ## 4. Regions and their evaluation -/
 
 mutual
 inductive WNode where
@@ -476,11 +468,11 @@ inductive WNode where
   | theta (bound : Nat) (args : List WPort) (body : WRegion)
   /-- Angelic prover witness word `< 2^width` guarded immediately by `guard`. -/
   | angelicWitness (width : Nat) (guard : WGuard) (deps : List WPort)
-  /-- `O(1)` live-guarded `Twist` RAM load (`live != 0` reads `ram[addr]`). -/
+  /-- live-guarded `Twist` RAM load (`live != 0` reads `ram[addr]`). -/
   | ramLoad (live addr : WPort)
-  /-- `O(1)` live-guarded `Twist` RAM store (`live != 0` sets `ram[addr] := val`). -/
+  /-- live-guarded `Twist` RAM store (`live != 0` sets `ram[addr] := val`). -/
   | ramStore (live addr val : WPort)
-  /-- `O(1)` multi-table `Binary Shout` read (`live != 0` reads `tables[tableId][idx]`). -/
+  /-- multi-table `Binary Shout` read (`live != 0` reads `tables[tableId][idx]`). -/
   | shoutRead (tableId : Nat) (live idx : WPort)
   /-- Uniform zero-copy coprocessor call on slice handles. -/
   | coprocCall (kind : WCoprocKind) (inSlice outSlice : WPort)
@@ -590,7 +582,8 @@ def iterateW (f : List WVal → WExecState → Option (List WVal × WExecState))
     | some (xs', st') => iterateW f n xs' st'
 
 mutual
-/-- Exact operational semantics of `WRegion` over wrapping `BitVec 64` and effectful ports. -/
+/-- Run a region. `active = false` runs it without effects: nothing is loaded, stored, looked up or
+asserted. -/
 def WRegion.eval (r : WRegion) (ins : List WVal) (st : WExecState) (active : Bool := true) :
     Option (List WVal × WExecState) :=
   match r with
@@ -697,7 +690,7 @@ def evalWNode : WNode → List WVal → List (List WVal) → WExecState → Bool
     | none => none
 end
 
-/-! ## 5. Soundness of `AngelicWitness`, `RamLoad`/`RamStore`, and `ShoutRead` traces -/
+/-! ## 5. What the traces satisfy -/
 
 def StateInv (initRam : Word64 → Word64) (tables : List (List Word64)) (st : WExecState) : Prop :=
   st.tables = tables ∧
@@ -919,15 +912,9 @@ theorem evalWNode_preserves_inv (initRam : Word64 → Word64) (tables : List (Li
     rcases h with ⟨_, rfl⟩; exact hinv
 end
 
-/-- Main effect-port soundness theorem:
-Running any `WRegion` from an empty execution state with public tables `tables` and angelic tape
-`angelic` guarantees simultaneously:
-1. Every extracted angelic witness (`extractAngelicWitnesses st'`) lies in `[0, 2^width)` and
-   satisfies its guard (`AngelicTraceValid st'.angelicTrace`);
-2. Every live `RamLoad` in `st'.ramTrace` matches the latest live `RamStore` at that address
-   (`RamTraceConsistent (fun _ => 0#64) st'.ramTrace st'.ram`);
-3. Every live `ShoutRead` in `st'.shoutTrace` reads an in-bounds entry of its named public table
-   (`ShoutTraceConsistent tables st'.shoutTrace`). -/
+/-- After a run from the empty state, every witness taken is below its width and passes its guard, every
+live load returns the last live store at its address (`0` if none), and every live table read is an
+entry of its table. -/
 theorem wregion_effects_sound
     (r : WRegion) (ins : List WVal) (tables : List (List Word64)) (angelic : List Word64)
     (outs : List WVal) (st' : WExecState)
@@ -939,9 +926,8 @@ theorem wregion_effects_sound
     (WExecState.empty tables angelic) true outs st' heval (stateInv_empty tables angelic)
   exact ⟨h.2.1, h.2.2.1, h.2.2.2⟩
 
-/-- **Inhabited honest witness check** for `WRegion` with `angelicWitness`, `ramStore`, `ramLoad`,
-and multi-table `shoutRead`: computes an angelic offset, stores/loads via `Twist` RAM,
-reads two distinct public tables (`[10, 20]` and `[100, 200, 300]`), and verifies exact extraction. -/
+/-- Takes a witness `w` with `w + in0 = in1`, stores and loads it, and adds an entry of each of two
+tables. -/
 def demoEffectWRegion : WRegion :=
   .mk [.word64, .word64]
     [ .const64 1#64,                                    -- node 0: live = 1
@@ -966,7 +952,7 @@ theorem demoEffectWRegion_honest_witness_and_bad_witness_rejected :
     (demoEffectWRegion.eval [.w64 3#64, .w64 10#64] (WExecState.empty tables [8#64])).isNone = true := by
   decide +kernel
 
-/-! ## 6. Verified lowering from pure `WRegion` to `Dsig.Hypergraph.Weld.Region` -/
+/-! ## 6. To `Dsig.Hypergraph.Weld.Region` -/
 
 def wportToWeld : WPort → Port
   | .inp i => .inp i
@@ -1005,15 +991,38 @@ def sortToTy : WRegSort → Except String Ty
   | .fp61 => .ok Ty.field
   | .slice _ => .error "slice sort requires WRegion binary spine"
 
+/-- `x ↦ x`, dividing `0` by `x` on the way: its circuit has no witness for `x = 0`. -/
+def nonzeroRegion : Region :=
+  .mk [.word] [.const 0, .word .div (.out 0 0) (.inp 0)] [.inp 0]
+
+/-- `n` divides by `c`. -/
+def dividesBy (c : WPort) : WNode → Bool
+  | .binOp .udiv _ b | .binOp .urem _ b => b == c
+  | _ => false
+
+/-- A later node of the same region divides by the word `n` asserts to be nonzero. -/
+def coveredBy (rest : List WNode) : WNode → Bool
+  | .assertNz c => rest.any (dividesBy c)
+  | _ => false
+
 mutual
-/-- Lower a pure word/control `WRegion` into a `Dsig.Hypergraph.Weld.Region`. -/
+/-- The `Weld.Region` of a region of word and control nodes. `assertNz c` becomes a loop over
+`nonzeroRegion`, run once, or not at all when a later division by `c` in the same region already
+excludes `c = 0` (the division gadget needs a remainder below the divisor). -/
 def wregionToWeldRegion : WRegion → Except String Region
   | .mk ins nodes outs => do
     let tys ← ins.mapM sortToTy
-    let wns ← nodes.mapM wnodeToWeld
+    let wns ← wnodesToWeld nodes
     pure (.mk tys wns (outs.map wportToWeld))
 
-def wnodeToWeld : WNode → Except String Node
+def wnodesToWeld : List WNode → Except String (List Node)
+  | [] => .ok []
+  | n :: ns => do
+    let wn ← wnodeToWeld (coveredBy ns n) n
+    let wns ← wnodesToWeld ns
+    pure (wn :: wns)
+
+def wnodeToWeld (covered : Bool) : WNode → Except String Node
   | .const64 c => .ok (.const c.toNat)
   | .binOp op a b => .ok (.word (wbinToWeld op) (wportToWeld a) (wportToWeld b))
   | .cmpOp op a b => .ok (wcmpToWeld op (wportToWeld a) (wportToWeld b))
@@ -1025,7 +1034,7 @@ def wnodeToWeld : WNode → Except String Node
   | .theta bound args body => do
     let wb ← wregionToWeldRegion body
     pure (.theta bound (args.map wportToWeld) wb)
-  | .assertNz _ => .error "assertNz lowered via explicit div-by-zero gate in CatenaLower"
+  | .assertNz c => .ok (.theta (if covered then 0 else 1) [wportToWeld c] nonzeroRegion)
   | .angelicWitness .. => .error "angelicWitness requires WRegion binary spine"
   | .ramLoad .. => .error "ramLoad requires Twist RAM spine"
   | .ramStore .. => .error "ramStore requires Twist RAM spine"
@@ -1146,69 +1155,68 @@ theorem wshiftOp_matches_weld (op : WShiftOp) (a : Word64) (k : Nat) (hk : k < 6
 /-- Every `WVal.w64` maps to `Weld.Val.w`. -/
 def wvalToWeld (w : Word64) : Val := .w w.toNat
 
-private theorem getWVal_toWeld (ins : List Word64) (vals : List (List Word64)) (p : WPort) :
-    (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) p).map (fun v => Val.w v.asWord64.toNat) =
-    getV (ins.map wvalToWeld) (vals.map (·.map wvalToWeld)) (wportToWeld p) := by
+/-- Every word a `WRegion` run has computed is on the same port of the `Weld` run. The `Weld` run may
+have more outputs: an `assertNz` node has none, its image has one. -/
+def RowsTo (vals : List (List Word64)) (wv : List (List Val)) : Prop :=
+  vals.length = wv.length ∧
+  ∀ (n k : Nat) (w : Word64), (vals[n]? >>= (·[k]?)) = some w → (wv[n]? >>= (·[k]?)) = some (wvalToWeld w)
+
+private theorem RowsTo.append {vals : List (List Word64)} {wv : List (List Val)} (h : RowsTo vals wv)
+    (o : List Word64) (wo : List Val) (ho : ∀ (k : Nat) (w : Word64), o[k]? = some w → wo[k]? = some (wvalToWeld w)) :
+    RowsTo (vals ++ [o]) (wv ++ [wo]) := by
+  refine ⟨by simp [h.1], fun n k w hw => ?_⟩
+  rcases Nat.lt_trichotomy n vals.length with hn | hn | hn
+  · rw [List.getElem?_append_left hn] at hw
+    rw [List.getElem?_append_left (by rw [← h.1]; exact hn)]
+    exact h.2 n k w hw
+  · subst hn
+    simp only [List.getElem?_concat_length, Option.bind_eq_bind, Option.bind_some] at hw
+    rw [h.1]
+    simp only [List.getElem?_concat_length, Option.bind_eq_bind, Option.bind_some]
+    exact ho k w hw
+  · rw [List.getElem?_eq_none (by simp; omega)] at hw
+    simp at hw
+
+private theorem getWVal_toWeld {ins : List Word64} {vals : List (List Word64)} {wv : List (List Val)}
+    (h : RowsTo vals wv) {p : WPort} {v : WVal}
+    (hp : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) p = some v) :
+    ∃ w, v = .w64 w ∧ getV (ins.map wvalToWeld) wv (wportToWeld p) = some (wvalToWeld w) := by
   cases p with
   | inp i =>
-    simp only [getWVal, getV, wportToWeld, List.getElem?_map, Option.map_map]
-    rfl
+    simp only [getWVal, List.getElem?_map, Option.map_eq_some_iff] at hp
+    obtain ⟨w, hw, rfl⟩ := hp
+    exact ⟨w, rfl, by simp [getV, wportToWeld, hw]⟩
   | out n k =>
-    simp only [getWVal, getV, wportToWeld, List.getElem?_map]
-    cases h : vals[n]? with
-    | none => rfl
-    | some row =>
-      simp only [Option.map_some, bind, Option.bind, List.getElem?_map, Option.map_map]
-      rfl
+    simp only [getWVal, List.getElem?_map, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.map_eq_some_iff] at hp
+    obtain ⟨_, ⟨row, hr, rfl⟩, hk⟩ := hp
+    simp only [List.getElem?_map, Option.map_eq_some_iff] at hk
+    obtain ⟨w, hw, rfl⟩ := hk
+    exact ⟨w, rfl, h.2 n k w (by simp [hr, hw])⟩
 
-private theorem mapM_getWVal_word64 (ins : List Word64) (vals : List (List Word64)) (ps : List WPort) :
-    ∀ res, ps.mapM (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64))) = some res →
+private theorem mapM_getWVal_word64 {ins : List Word64} {vals : List (List Word64)} {wv : List (List Val)}
+    (h : RowsTo vals wv) :
+    ∀ (ps : List WPort) (res : List WVal),
+      ps.mapM (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64))) = some res →
       ∃ ws : List Word64, res = ws.map WVal.w64 ∧
-        (ps.map wportToWeld).mapM (getV (ins.map wvalToWeld) (vals.map (·.map wvalToWeld))) =
-          some (ws.map wvalToWeld) := by
-  induction ps with
-  | nil =>
-    intro res h
-    simp only [List.mapM_nil, Pure.pure, Option.some.injEq] at h
-    subst h
-    exact ⟨[], rfl, rfl⟩
-  | cons p ps ih =>
-    intro res h
-    simp only [List.mapM_cons, bind, Option.bind] at h
-    have hget := getWVal_toWeld ins vals p
-    cases hp : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) p with
-    | none => rw [hp] at h; cases h
-    | some v =>
-      have hv_w64 : ∃ w : Word64, v = WVal.w64 w := by
-        cases p with
-        | inp i =>
-          simp only [getWVal, List.getElem?_map] at hp
-          cases hi : ins[i]? with
-          | none => rw [hi] at hp; cases hp
-          | some w => rw [hi] at hp; cases hp; exact ⟨w, rfl⟩
-        | out n k =>
-          simp only [getWVal, List.getElem?_map, bind, Option.bind] at hp
-          cases hn : vals[n]? with
-          | none => rw [hn] at hp; cases hp
-          | some row =>
-            rw [hn] at hp
-            simp only [Option.map_some, List.getElem?_map] at hp
-            cases hk : row[k]? with
-            | none => rw [hk] at hp; cases hp
-            | some w => rw [hk] at hp; cases hp; exact ⟨w, rfl⟩
-      obtain ⟨w, rfl⟩ := hv_w64
-      rw [hp] at h hget
-      cases hps : ps.mapM (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64))) with
-      | none => rw [hps] at h; cases h
-      | some rest =>
-        rw [hps] at h
-        simp only [Pure.pure, Option.some.injEq] at h
-        subst h
-        obtain ⟨ws, rfl, hrest⟩ := ih rest hps
-        refine ⟨w :: ws, rfl, ?_⟩
-        simp only [List.map_cons, List.mapM_cons, bind, Option.bind]
-        rw [← hget, hrest]
-        rfl
+        (ps.map wportToWeld).mapM (getV (ins.map wvalToWeld) wv) = some (ws.map wvalToWeld)
+  | [], res, hr => by
+    simp only [List.mapM_nil, Option.pure_def, Option.some.injEq] at hr
+    subst hr; exact ⟨[], rfl, rfl⟩
+  | p :: ps, res, hr => by
+    simp only [List.mapM_cons, Option.bind_eq_bind, Option.pure_def, Option.bind_eq_some_iff,
+      Option.some.injEq] at hr
+    obtain ⟨v, hv, rest, hrest, rfl⟩ := hr
+    obtain ⟨w, rfl, hw⟩ := getWVal_toWeld h hv
+    obtain ⟨ws, rfl, hws⟩ := mapM_getWVal_word64 h ps rest hrest
+    exact ⟨w :: ws, rfl, by simp [hw, hws]⟩
+
+private theorem toWeld_row (ws : List Word64) (k : Nat) (w : Word64) (h : ws[k]? = some w) :
+    (ws.map wvalToWeld)[k]? = some (wvalToWeld w) := by simp [h]
+
+private theorem nonzeroRegion_eval (w : Word64) :
+    nonzeroRegion.eval [wvalToWeld w] = some [wvalToWeld w] := by
+  simp [nonzeroRegion, Region.eval, evalNodes, evalNode, getV, wvalToWeld]
 
 private theorem iterateW_toWeld
     (body : WRegion) (wb : Region)
@@ -1254,17 +1262,15 @@ private theorem mapM_sort_len (ins : List WRegSort) (tys : List Ty)
         simp [ih ts h2]
 
 mutual
-/-- Soundness of lowering pure `WRegion` to `Weld.Region`:
-Whenever `wregionToWeldRegion r = .ok wr`, evaluating `r` on exact 64-bit word inputs `ins`
-produces outputs `outs` (with unchanged execution state) whose `Val.w` projections equal
-`wr.eval (ins.map wvalToWeld)`. -/
+/-- If `wregionToWeldRegion r = .ok wr` and `r` runs on the words `ins`, then the run leaves the
+execution state alone, returns words, and `wr.eval` returns the same words. (`Weld.Region.eval` is
+total on division, so this says nothing about a run of `wr` that `r` would have trapped on; those the
+circuit of `nonzeroRegion` or of the division excludes.) -/
 theorem wregionToWeldRegion_sound :
-    ∀ (r : WRegion) (wr : Region),
-      wregionToWeldRegion r = .ok wr →
+    ∀ (r : WRegion) (wr : Region), wregionToWeldRegion r = .ok wr →
       ∀ (ins : List Word64) (st : WExecState) (outs : List WVal) (st' : WExecState),
         r.eval (ins.map WVal.w64) st true = some (outs, st') →
-        st' = st ∧ ∃ (outWs : List Word64),
-          outs = outWs.map WVal.w64 ∧
+        st' = st ∧ ∃ outWs : List Word64, outs = outWs.map WVal.w64 ∧
           wr.eval (ins.map wvalToWeld) = some (outWs.map wvalToWeld)
   | .mk sIns nodes rOuts, wr, hok, ins, st, outs, st', hev => by
     unfold wregionToWeldRegion at hok
@@ -1273,155 +1279,138 @@ theorem wregionToWeldRegion_sound :
     | error e => rw [htys] at hok; cases hok
     | ok tys =>
       rw [htys] at hok
-      cases hwns : nodes.mapM wnodeToWeld with
+      cases hwns : wnodesToWeld nodes with
       | error e => rw [hwns] at hok; cases hok
       | ok wns =>
         rw [hwns] at hok; cases hok
-        unfold WRegion.eval at hev
         have hlen := mapM_sort_len sIns tys htys
+        simp only [WRegion.eval] at hev
         split at hev
         · rename_i hlenIn
-          cases h1 : evalWNodes nodes (ins.map WVal.w64) [] st true with
-          | none => rw [h1] at hev; cases hev
-          | some p =>
-            rw [h1] at hev; dsimp only at hev
-            cases h2 : rOuts.mapM (getWVal (ins.map WVal.w64) p.1) with
-            | none => rw [h2] at hev; cases hev
-            | some rs =>
-              rw [h2] at hev; cases hev
-              have hnil : ([] : List (List WVal)) = ([] : List (List Word64)).map (·.map WVal.w64) := rfl
-              rw [hnil] at h1
-              obtain ⟨hst', valsW, hvalsW, hwnEval⟩ :=
-                evalWNodes_toWeld nodes wns hwns ins [] st p.1 p.2 h1
-              rw [hvalsW] at h2
-              obtain ⟨outWs, rfl, houtEval⟩ := mapM_getWVal_word64 ins valsW rOuts outs h2
-              refine ⟨hst', outWs, rfl, ?_⟩
-              unfold Region.eval
+          split at hev
+          · cases hev
+          · rename_i vals s1 h1
+            split at hev
+            · cases hev
+            · rename_i rs h2
+              cases hev
+              obtain ⟨hst, valsW, wv, rfl, hrel, hw⟩ :=
+                evalWNodes_toWeld nodes wns hwns ins [] [] ⟨rfl, by simp⟩ st vals st' h1
+              obtain ⟨outWs, rfl, hout⟩ := mapM_getWVal_word64 hrel rOuts outs h2
+              refine ⟨hst, outWs, rfl, ?_⟩
               have hlenW : (ins.map wvalToWeld).length = tys.length := by
                 simp only [List.length_map] at hlenIn ⊢; omega
-              simp only [hlenW, ↓reduceIte, bind, Option.bind]
-              simp only [List.map_nil] at hwnEval
-              rw [hwnEval]
-              exact houtEval
+              simp only [Region.eval, hlenW, ↓reduceIte, hw, Option.bind_eq_bind, Option.bind_some, hout]
         · cases hev
 
 theorem evalWNodes_toWeld :
-    ∀ (ns : List WNode) (wns : List Node),
-      ns.mapM wnodeToWeld = .ok wns →
-      ∀ (ins : List Word64) (vals : List (List Word64)) (st : WExecState)
-        (vals' : List (List WVal)) (st' : WExecState),
+    ∀ (ns : List WNode) (wns : List Node), wnodesToWeld ns = .ok wns →
+      ∀ (ins : List Word64) (vals : List (List Word64)) (wv : List (List Val)), RowsTo vals wv →
+      ∀ (st : WExecState) (vals' : List (List WVal)) (st' : WExecState),
         evalWNodes ns (ins.map WVal.w64) (vals.map (·.map WVal.w64)) st true = some (vals', st') →
-        st' = st ∧ ∃ (valsW : List (List Word64)),
-          vals' = valsW.map (·.map WVal.w64) ∧
-          evalNodes wns (ins.map wvalToWeld) (vals.map (·.map wvalToWeld)) =
-            some (valsW.map (·.map wvalToWeld))
-  | [], wns, hok, _, vals, st, vals', st', hev => by
-    simp only [List.mapM_nil, pure, Except.pure, Except.ok.injEq] at hok
+        st' = st ∧ ∃ (valsW : List (List Word64)) (wv' : List (List Val)),
+          vals' = valsW.map (·.map WVal.w64) ∧ RowsTo valsW wv' ∧
+          evalNodes wns (ins.map wvalToWeld) wv = some wv'
+  | [], wns, hok, ins, vals, wv, hrel, st, vals', st', hev => by
+    simp only [wnodesToWeld, Except.ok.injEq] at hok
     subst hok
     simp only [evalWNodes, Option.some.injEq, Prod.mk.injEq] at hev
     rcases hev with ⟨rfl, rfl⟩
-    exact ⟨rfl, vals, rfl, rfl⟩
-  | n :: ns, wns, hok, ins, vals, st, vals', st', hev => by
-    simp only [List.mapM_cons, bind, Except.bind, pure, Except.pure] at hok
-    cases hwn : wnodeToWeld n with
+    exact ⟨rfl, vals, wv, rfl, hrel, rfl⟩
+  | n :: ns, wns, hok, ins, vals, wv, hrel, st, vals', st', hev => by
+    simp only [wnodesToWeld, bind, Except.bind, pure, Except.pure] at hok
+    cases hwn : wnodeToWeld (coveredBy ns n) n with
     | error e => rw [hwn] at hok; cases hok
     | ok wn =>
       rw [hwn] at hok
-      cases hwns : ns.mapM wnodeToWeld with
+      cases hwns : wnodesToWeld ns with
       | error e => rw [hwns] at hok; cases hok
       | ok rest =>
         rw [hwns] at hok; cases hok
         simp only [evalWNodes] at hev
-        cases h1 : evalWNode n (ins.map WVal.w64) (vals.map (·.map WVal.w64)) st true with
-        | none => rw [h1] at hev; cases hev
-        | some p =>
-          rw [h1] at hev
-          dsimp only at hev
-          obtain ⟨hst1, oW, hoW, hwnEv⟩ := evalWNode_toWeld n wn hwn ins vals st p.1 p.2 h1
-          rw [hst1, hoW] at hev
+        split at hev
+        · cases hev
+        · rename_i o s1 h1
+          obtain ⟨rfl, oW, wo, rfl, ho, hw⟩ := evalWNode_toWeld n _ wn hwn ins vals wv hrel st o s1 h1
           have happ : vals.map (·.map WVal.w64) ++ [oW.map WVal.w64] =
               (vals ++ [oW]).map (·.map WVal.w64) := by simp
           rw [happ] at hev
-          obtain ⟨hst2, valsW, hvalsW, hrestEv⟩ :=
-            evalWNodes_toWeld ns rest hwns ins (vals ++ [oW]) st vals' st' hev
-          refine ⟨hst2, valsW, hvalsW, ?_⟩
-          simp only [evalNodes, bind, Option.bind, hwnEv]
-          simpa using hrestEv
+          obtain ⟨hst, valsW, wv', hv, hrel', hw'⟩ :=
+            evalWNodes_toWeld ns rest hwns ins (vals ++ [oW]) (wv ++ [wo]) (hrel.append oW wo ho) _ vals' st' hev
+          exact ⟨hst, valsW, wv', hv, hrel', by simp only [evalNodes, hw, Option.bind_eq_bind,
+            Option.bind_some, hw']⟩
 
 theorem evalWNode_toWeld :
-    ∀ (n : WNode) (wn : Node),
-      wnodeToWeld n = .ok wn →
-      ∀ (ins : List Word64) (vals : List (List Word64)) (st : WExecState)
-        (outs : List WVal) (st' : WExecState),
+    ∀ (n : WNode) (covered : Bool) (wn : Node), wnodeToWeld covered n = .ok wn →
+      ∀ (ins : List Word64) (vals : List (List Word64)) (wv : List (List Val)), RowsTo vals wv →
+      ∀ (st : WExecState) (outs : List WVal) (st' : WExecState),
         evalWNode n (ins.map WVal.w64) (vals.map (·.map WVal.w64)) st true = some (outs, st') →
-        st' = st ∧ ∃ (outWs : List Word64),
-          outs = outWs.map WVal.w64 ∧
-          evalNode wn (ins.map wvalToWeld) (vals.map (·.map wvalToWeld)) =
-            some (outWs.map wvalToWeld)
-  | .const64 c, wn, hok, _, _, st, outs, st', hev => by
+        st' = st ∧ ∃ (outWs : List Word64) (wo : List Val), outs = outWs.map WVal.w64 ∧
+          (∀ (k : Nat) (w : Word64), outWs[k]? = some w → wo[k]? = some (wvalToWeld w)) ∧
+          evalNode wn (ins.map wvalToWeld) wv = some wo
+  | .const64 c, _, wn, hok, _, _, _, _, st, outs, st', hev => by
     simp only [wnodeToWeld, Except.ok.injEq] at hok; subst hok
     simp only [evalWNode, Option.some.injEq, Prod.mk.injEq] at hev
     rcases hev with ⟨rfl, rfl⟩
-    exact ⟨rfl, [c], rfl, rfl⟩
-  | .binOp op a b, wn, hok, ins, vals, st, outs, st', hev => by
+    exact ⟨rfl, [c], _, rfl, toWeld_row [c], rfl⟩
+  | .binOp op a b, _, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
     simp only [wnodeToWeld, Except.ok.injEq] at hok; subst hok
     simp only [evalWNode] at hev
-    have hga := getWVal_toWeld ins vals a
-    have hgb := getWVal_toWeld ins vals b
-    cases ha : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) a with
-    | none => simp [ha] at hev
-    | some va =>
-      cases hb : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) b with
-      | none => simp [ha, hb] at hev
-      | some vb =>
-        simp only [ha, hb, Option.some.injEq, Prod.mk.injEq] at hev
-        rcases hev with ⟨rfl, rfl⟩
-        rw [ha] at hga; rw [hb] at hgb
-        refine ⟨rfl, [op.eval va.asWord64 vb.asWord64], rfl, ?_⟩
-        simp only [evalNode, bind, Option.bind, Pure.pure, ← hga, ← hgb,
-          Option.map_some, Val.asWord, wvalToWeld, List.map_cons, List.map_nil]
-        rw [wbinOp_matches_weld]
-  | .cmpOp op a b, wn, hok, ins, vals, st, outs, st', hev => by
+    split at hev
+    · rename_i x y ha hb
+      obtain ⟨u, rfl, hu⟩ := getWVal_toWeld hrel ha
+      obtain ⟨v, rfl, hv⟩ := getWVal_toWeld hrel hb
+      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+      rcases hev with ⟨rfl, rfl⟩
+      refine ⟨rfl, [op.eval u v], _, rfl, toWeld_row [op.eval u v], ?_⟩
+      simp [evalNode, hu, hv, Val.asWord, wvalToWeld, wbinOp_matches_weld]
+    · cases hev
+  | .cmpOp op a b, _, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
     simp only [wnodeToWeld, Except.ok.injEq] at hok; subst hok
     simp only [evalWNode] at hev
-    have hga := getWVal_toWeld ins vals a
-    have hgb := getWVal_toWeld ins vals b
-    cases ha : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) a with
-    | none => simp [ha] at hev
-    | some va =>
-      cases hb : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) b with
-      | none => simp [ha, hb] at hev
-      | some vb =>
-        simp only [ha, hb, Option.some.injEq, Prod.mk.injEq] at hev
-        rcases hev with ⟨rfl, rfl⟩
-        rw [ha] at hga; rw [hb] at hgb
-        refine ⟨rfl, [if op.eval va.asWord64 vb.asWord64 then 1#64 else 0#64], rfl, ?_⟩
-        have hcmp := wcmpOp_matches_weld op va.asWord64 vb.asWord64
-        have hbit : (if op.eval va.asWord64 vb.asWord64 then (1#64 : Word64) else 0#64).toNat =
-            if op.eval va.asWord64 vb.asWord64 then 1 else 0 := by
-          cases op.eval va.asWord64 vb.asWord64 <;> rfl
-        cases op <;>
-          simp only [wcmpToWeld, evalNode, bind, Option.bind, Pure.pure, ← hga, ← hgb,
-            Option.map_some, Val.asWord, wvalToWeld, List.map_cons, List.map_nil, WOp.eval] <;>
-          (rw [hbit, hcmp])
-  | .shiftConst op a k, wn, hok, ins, vals, st, outs, st', hev => by
+    split at hev
+    · rename_i x y ha hb
+      obtain ⟨u, rfl, hu⟩ := getWVal_toWeld hrel ha
+      obtain ⟨v, rfl, hv⟩ := getWVal_toWeld hrel hb
+      simp only [Option.some.injEq, Prod.mk.injEq] at hev
+      rcases hev with ⟨rfl, rfl⟩
+      refine ⟨rfl, [if op.eval u v then 1#64 else 0#64], _, rfl, toWeld_row [_], ?_⟩
+      have hcmp := wcmpOp_matches_weld op u v
+      have hbit : (if op.eval u v then (1#64 : Word64) else 0#64).toNat =
+          if op.eval u v then 1 else 0 := by cases op.eval u v <;> rfl
+      cases op <;>
+        simp only [wcmpToWeld, evalNode, bind, Option.bind, Pure.pure, hu, hv, Val.asWord, wvalToWeld,
+          List.map_cons, List.map_nil, WOp.eval] <;>
+        rw [hbit, hcmp]
+    · cases hev
+  | .shiftConst op a k, _, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
     simp only [wnodeToWeld, Except.ok.injEq] at hok; subst hok
     simp only [evalWNode] at hev
-    have hga := getWVal_toWeld ins vals a
-    cases ha : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) a with
-    | none => simp [ha] at hev
-    | some va =>
-      simp only [ha] at hev
-      by_cases hk : k < 64
-      · simp only [hk, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hev
+    split at hev
+    · rename_i x ha
+      obtain ⟨u, rfl, hu⟩ := getWVal_toWeld hrel ha
+      split at hev
+      · rename_i hk
+        simp only [Option.some.injEq, Prod.mk.injEq] at hev
         rcases hev with ⟨rfl, rfl⟩
-        rw [ha] at hga
-        refine ⟨rfl, [op.eval va.asWord64 k], rfl, ?_⟩
-        simp only [evalNode, bind, Option.bind, Pure.pure, ← hga, Option.map_some,
-          Val.asWord, hk, ↓reduceIte, wvalToWeld, List.map_cons, List.map_nil]
-        rw [wshiftOp_matches_weld op va.asWord64 k hk]
-      · simp [hk] at hev
-  | .gamma pred args t e, wn, hok, ins, vals, st, outs, st', hev => by
+        refine ⟨rfl, [op.eval u k], _, rfl, toWeld_row [op.eval u k], ?_⟩
+        simp [evalNode, hu, Val.asWord, wvalToWeld, hk, wshiftOp_matches_weld op u k hk]
+      · cases hev
+    · cases hev
+  | .assertNz c, covered, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
+    simp only [wnodeToWeld, Except.ok.injEq] at hok; subst hok
+    simp only [evalWNode] at hev
+    split at hev
+    · rename_i x hc
+      obtain ⟨u, rfl, hu⟩ := getWVal_toWeld hrel hc
+      split at hev
+      · cases hev
+      · simp only [Option.some.injEq, Prod.mk.injEq] at hev
+        rcases hev with ⟨rfl, rfl⟩
+        refine ⟨rfl, [], [wvalToWeld u], rfl, by simp, ?_⟩
+        cases covered <;> simp [evalNode, hu, iterateO, nonzeroRegion_eval]
+    · cases hev
+  | .gamma pred args t e, _, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
     simp only [wnodeToWeld, bind, Except.bind, pure, Except.pure] at hok
     cases ht : wregionToWeldRegion t with
     | error err => rw [ht] at hok; cases hok
@@ -1432,54 +1421,51 @@ theorem evalWNode_toWeld :
       | ok we =>
         rw [he] at hok; cases hok
         simp only [evalWNode] at hev
-        have hgp := getWVal_toWeld ins vals pred
-        cases hp : getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64)) pred with
-        | none => simp [hp] at hev
-        | some vp =>
-          cases ha : args.mapM (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64))) with
-          | none => simp [hp, ha] at hev
-          | some av =>
-            simp only [hp, ha] at hev
-            rw [hp] at hgp
-            obtain ⟨argWs, rfl, hargEval⟩ := mapM_getWVal_word64 ins vals args av ha
-            by_cases h0 : vp.asWord64 = 0#64
-            · have hnz : (vp.asWord64 != 0#64) = false := by simp [h0]
-              simp only [hnz, Bool.false_eq_true, ↓reduceIte] at hev
-              have hzNat : vp.asWord64.toNat = 0 := by rw [h0]; rfl
-              obtain ⟨hst', outWs, hout, hwe⟩ := wregionToWeldRegion_sound e we he argWs st outs st' hev
-              refine ⟨hst', outWs, hout, ?_⟩
-              simp only [evalNode, bind, Option.bind, ← hgp, Option.map_some, hargEval,
-                Val.asWord, hzNat, ne_eq, not_true_eq_false, ↓reduceIte, hwe]
-            · have hnz : (vp.asWord64 != 0#64) = true := by simp [bne_iff_ne, h0]
-              simp only [hnz, ↓reduceIte] at hev
-              have hnzNat : vp.asWord64.toNat ≠ 0 := fun h => h0 (BitVec.eq_of_toNat_eq h)
-              obtain ⟨hst', outWs, hout, hwt⟩ := wregionToWeldRegion_sound t wt ht argWs st outs st' hev
-              refine ⟨hst', outWs, hout, ?_⟩
-              simp only [evalNode, bind, Option.bind, ← hgp, Option.map_some, hargEval,
-                Val.asWord, hnzNat, ne_eq, not_false_eq_true, ↓reduceIte, hwt]
-  | .theta bound args body, wn, hok, ins, vals, st, outs, st', hev => by
+        split at hev
+        · rename_i p av hp ha
+          obtain ⟨u, rfl, hu⟩ := getWVal_toWeld hrel hp
+          obtain ⟨argWs, rfl, harg⟩ := mapM_getWVal_word64 hrel args av ha
+          split at hev
+          · rename_i hnz
+            have hn : u.toNat ≠ 0 := fun h => by
+              have : u = 0#64 := BitVec.eq_of_toNat_eq h
+              simp [WVal.asWord64, this] at hnz
+            obtain ⟨hst, outWs, hout, hw⟩ := wregionToWeldRegion_sound t wt ht argWs st outs st' hev
+            refine ⟨hst, outWs, _, hout, toWeld_row outWs, ?_⟩
+            simp only [evalNode, bind, Option.bind, hu, harg, Val.asWord, wvalToWeld, ne_eq, hn,
+              not_false_eq_true, ↓reduceIte]
+            exact hw
+          · rename_i hnz
+            have hz : u.toNat = 0 := by
+              have : u = 0#64 := by simpa [WVal.asWord64] using hnz
+              rw [this]; rfl
+            obtain ⟨hst, outWs, hout, hw⟩ := wregionToWeldRegion_sound e we he argWs st outs st' hev
+            refine ⟨hst, outWs, _, hout, toWeld_row outWs, ?_⟩
+            simp only [evalNode, bind, Option.bind, hu, harg, Val.asWord, wvalToWeld, hz, ne_eq,
+              not_true_eq_false, ↓reduceIte]
+            exact hw
+        · cases hev
+  | .theta bound args body, _, wn, hok, ins, vals, wv, hrel, st, outs, st', hev => by
     simp only [wnodeToWeld, bind, Except.bind, pure, Except.pure] at hok
     cases hb : wregionToWeldRegion body with
     | error err => rw [hb] at hok; cases hok
     | ok wb =>
       rw [hb] at hok; cases hok
       simp only [evalWNode] at hev
-      cases ha : args.mapM (getWVal (ins.map WVal.w64) (vals.map (·.map WVal.w64))) with
-      | none => simp [ha] at hev
-      | some av =>
-        simp only [ha] at hev
-        obtain ⟨argWs, rfl, hargEval⟩ := mapM_getWVal_word64 ins vals args av ha
-        obtain ⟨hst', outWs, hout, hiter⟩ := iterateW_toWeld body wb
+      split at hev
+      · rename_i av ha
+        obtain ⟨argWs, rfl, harg⟩ := mapM_getWVal_word64 hrel args av ha
+        obtain ⟨hst, outWs, hout, hiter⟩ := iterateW_toWeld body wb
           (fun xs s os s' h => wregionToWeldRegion_sound body wb hb xs s os s' h)
           bound argWs st outs st' hev
-        refine ⟨hst', outWs, hout, ?_⟩
-        simp only [evalNode, bind, Option.bind, hargEval, hiter]
-  | .assertNz _, _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
-  | .angelicWitness .., _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
-  | .ramLoad .., _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
-  | .ramStore .., _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
-  | .shoutRead .., _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
-  | .coprocCall .., _, hok, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
+        refine ⟨hst, outWs, _, hout, toWeld_row outWs, ?_⟩
+        simp only [evalNode, bind, Option.bind, harg, hiter]
+      · cases hev
+  | .angelicWitness .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
+  | .ramLoad .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
+  | .ramStore .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
+  | .shoutRead .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
+  | .coprocCall .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
 end
 
 end Dsig.Compiler.WRegion

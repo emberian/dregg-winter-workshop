@@ -1,4 +1,4 @@
-//! Exact wrapping 64-bit `WRegion` lowering and evaluation tests (clearing the 59-bit `Fp61` cliff).
+//! Kernels lowered to `WRegion` on operands above the 59 bits a `Weld.Region` proof can carry.
 
 use catena_lang::codegen::GpuDialect;
 use dsig_catena::{CatenaProgram, catena_to_wregion, eval_u64, eval_wregion, sources};
@@ -48,7 +48,7 @@ fn wregion_exact_64bit_wrapping_beyond_59bit_cliff() {
     ];
 
     for (a, b) in cases {
-        let out_arith = eval_wregion(&wr_arith, &[a, b], &[], &[]).unwrap();
+        let out_arith = eval_wregion(&wr_arith, &[a, b], &[], &[], &[]).unwrap();
         assert_eq!(
             out_arith.outputs,
             vec![a.wrapping_add(b), a.wrapping_sub(b)],
@@ -59,7 +59,7 @@ fn wregion_exact_64bit_wrapping_beyond_59bit_cliff() {
             eval_u64(&prog, WRAP_ADD_SUB, &[a, b]).unwrap()
         );
 
-        let out_cmp = eval_wregion(&wr_cmp, &[a, b], &[], &[]).unwrap();
+        let out_cmp = eval_wregion(&wr_cmp, &[a, b], &[], &[], &[]).unwrap();
         assert_eq!(
             out_cmp.outputs,
             vec![u64::from(a < b)],

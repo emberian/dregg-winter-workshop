@@ -20,3 +20,17 @@ fn vendored_sources_match_recorded_digests() {
         assert!(row.contains(digest), "{path}: PROVENANCE.md digest differs");
     }
 }
+
+#[test]
+fn vendored_catena_lang_kernels_match_recorded_digests() {
+    let provenance = include_str!("../fixtures/catena-lang/PROVENANCE.md");
+    let rev = provenance.split('`').find(|t| t.len() == 40).expect("a revision");
+    assert!(include_str!("../Cargo.toml").contains(rev), "Cargo.toml pins another catena-lang");
+    for (path, text) in [
+        ("matmul_naive_u64.hex", include_str!("../fixtures/catena-lang/matmul_naive_u64.hex")),
+        ("bf16.hex", include_str!("../fixtures/catena-lang/bf16.hex")),
+    ] {
+        let digest = hex(&Sha256::digest(text.as_bytes()));
+        assert!(provenance.lines().any(|l| l.contains(path) && l.contains(&digest)), "{path}");
+    }
+}

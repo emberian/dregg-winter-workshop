@@ -1,14 +1,15 @@
 //! The pinned kernels are built, proved and verified from the pin bundle alone, and a receipt
-//! counts only for its kernel, its context and the statement that was proved.
+//! counts only for its kernel, its context and the statement that was proved. The tests here check that
+//! nothing in their process started the compiler; one that may start it lives in `unpinned_region.rs`.
 
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_hypergraph::chained_training::{Example, Reveal};
 use dsig_hypergraph::dsigc::{self, KERNEL_PINS_CBOR, KERNEL_PINS_PIN};
 use dsig_hypergraph::kernel_receipt::{
-    ReceiptError, RegionKernel, pinned, prove_chained_learning, prove_compute, verify_chained_learning, verify_compute,
+    ReceiptError, pinned, prove_chained_learning, prove_compute, verify_chained_learning, verify_compute,
 };
-use dsig_hypergraph::pancake_catena_weld::{ProofSpec, Val};
+use dsig_hypergraph::pancake_catena_weld::Val;
 
 /// In-regime inputs of the pinned Catena kernel
 /// (`row n0 n1 tid x0 x1 w00 w01 w10 w11 s0 s1 k0 k1 q0 q1 decay rate`) and its outputs
@@ -72,19 +73,6 @@ fn the_pinned_catena_kernel_proves_with_no_compiler_and_only_for_its_statement()
 
     // Nothing above started the compiler.
     assert_eq!(dsigc::current_generation(), 0);
-}
-
-#[test]
-fn a_region_that_is_not_pinned_has_no_kernel_without_the_compiler() {
-    let kernel = pinned::catena_group_delta().unwrap();
-    let unpinned = ProofSpec { input_bits: vec![11; pinned::CATENA_GROUP_DELTA_INPUTS] };
-    let lowered = RegionKernel::new(kernel.region.clone(), unpinned);
-    // Where a compiler is in reach it was started and lowered the region; where none is, the
-    // region has no circuit.
-    if dsigc::current_generation() == 0 {
-        assert!(matches!(lowered, Err(ReceiptError::Region(_))));
-    }
-    assert_eq!(RegionKernel::pinned("no such kernel", kernel.spec.clone()), Err(ReceiptError::Name));
 }
 
 #[test]

@@ -33,12 +33,12 @@ fn eval_region_honest(r: &Region, ins: &[u64]) -> Result<Vec<u64>, String> {
 fn assert_agree(prog: &CatenaProgram, def: &str, r: &Region, ins: &[u64]) {
     let want = eval_words(prog, def, ins).unwrap_or_else(|e| panic!("{def}({ins:?}) eval: {e}"));
     let got = eval_region(r, ins);
-    assert_eq!(got, want, "{def}({ins:?}): Region::eval != EvalBackend");
+    assert_eq!(got, want, "{def}({ins:?}): Region::eval != eval_words");
     let got_h = eval_region_honest(r, ins)
         .unwrap_or_else(|e| panic!("{def}({ins:?}): eval_honest failed on valid input: {e}"));
     assert_eq!(
         got_h, want,
-        "{def}({ins:?}): Region::eval_honest != EvalBackend"
+        "{def}({ins:?}): Region::eval_honest != eval_words"
     );
 }
 
@@ -434,7 +434,7 @@ fn static_fold_lowers_to_theta_and_dynamic_fold_is_refused() {
         assert_eq!(eval_region(&r0, &[x]), vec![x]);
     }
 
-    // Dynamic-bound fold is refused for Region lowering, but EvalBackend evaluates it.
+    // Dynamic-bound fold is refused for Region lowering, but eval_words evaluates it.
     assert!(matches!(
         catena_to_region(&prog, "stdlib.models.memory.u64.shr"),
         Err(CatenaError::Unsupported { .. })
@@ -468,7 +468,7 @@ fn pure_mem_descriptors_lower_while_mem_derefs_are_refused() {
     assert_agree(&prog, "stdlib.models.memory.own-count-f32", &r_f32, &[0x1000, 64]);
     assert_eq!(eval_region(&r_f32, &[0x1000, 64]), vec![16]);
     assert_agree(&prog, "stdlib.models.memory.own-count-f32", &r_f32, &[0, 0]);
-    // Unaligned length or null non-empty pointer traps in EvalBackend and fails eval_honest.
+    // Unaligned length or null non-empty pointer traps in eval_words and fails eval_honest.
     assert!(matches!(
         eval_words(&prog, "stdlib.models.memory.own-count-f32", &[0x1000, 6]),
         Err(CatenaError::Trap(_))

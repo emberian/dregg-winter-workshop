@@ -1,20 +1,22 @@
-import Dsig.Compiler.WRegion
+import Dsig.Compiler.WRegionOpt
 
-/-! # `Dsig.Compiler.CatenaLower`: Lean-verified lowering of upstream `catena-lang` CSR graphs to `WRegion` & `Weld.Region`
+/-! # `Dsig.Compiler.CatenaLower`: Catena programs to `WRegion`
 
-Replaces the unverified Rust lowering (`crates/dsig-catena/src/{lower.rs, softfloat.rs}`), closing
-the last `OPEN_MOVES` entry (`M9`) in `law1_ast_gate.rs`.
+**Part I** is a small graph language, `CoreGraph`: word operations, conditionals, counted loops, RAM
+and table reads on a list of hyperedges, with an evaluator `evalCoreGraph`. `lowerCoreToWRegion` turns
+such a graph into a `WRegion`, and `lowerCatenaToWRegion_sound` says a run of the graph is a run of the
+region.
 
-* **Part I (Verified Core):** `CatenaCoreGraph` (exact 64-bit CSR DAG with wrapping arithmetic,
-  signed/unsigned comparisons, shifts, `core.if` -> `gamma`, `core.fold` -> `theta`, `ramLoad`,
-  `ramStore`, `shoutRead`), its direct operational semantics `evalCoreGraph`, the lowering pass
-  `lowerCoreToWRegion`, and the machine-checked theorem `lowerCatenaToWRegion_sound`.
-* **Part II (Full Upstream `catena-lang` Frontend):** Consumes `report.unpacked_products`
-  (`CatenaProg` serialized as canonical dCBOR into `dsigc serve`), classifies every upstream
-  `catena-lang` operation (`u64`, `u32`, `bool`, `f32`, `bf16`, `bf16x2`, `MemOwn`/`MemRef`/
-  `Global`/GPU geometry structs, `core.if`, `core.fold`, `stdlib.assert.assert_true`, and
-  `stdlib.gpu.memory.{load,store}` -> `WNode.ramLoad`/`ramStore`), and produces either a 64-bit
-  `WRegion`, a `Weld.Region`, or direct hardware-`Float32`/`UInt64` evaluation results.
+**Part II** is what `dsigc` runs. It takes the graphs the upstream `catena-lang` compiler hands to its
+own code generator (`report.unpacked_products`), classifies each operation by name and type, and
+follows upstream code generation: `lowerCatenaProgToWRegion` and `lowerCatenaProgToWeldRegion` build a
+region, `evalCatenaProgMem` computes with hardware integers and floats.
+
+Part II does not go through `CoreGraph`, and no theorem covers its reading of upstream operations or
+its float circuits: upstream has no formal semantics to state one against. The tests of
+`crates/dsig-catena` compare the lowered regions with `evalCatenaProgMem`, bit for bit. What is proved
+starts at the `WRegion` it builds: `Opt.optimize_eval`, `wregionToWeldRegion_sound`, and the circuit
+theorems of `Dsig.Hypergraph.WeldSound`.
 -/
 
 namespace Dsig.Compiler.CatenaLower
@@ -24,10 +26,10 @@ open Dsig.Hypergraph.Weld
 
 set_option autoImplicit false
 
-/-! ## Part I: Verified Core `CatenaCoreGraph` -> `WRegion` Lowering -/
+/-! ## Part I: `CoreGraph` and its lowering -/
 
 mutual
-/-- Operations in the verified Catena core CSR graph fragment. -/
+/-- Operations of a `CoreGraph`. -/
 inductive CoreOp where
   | const64 (c : Word64)
   | bin (op : WBinOp)
@@ -40,12 +42,11 @@ inductive CoreOp where
   | ifElse (thenG elseG : CoreGraph)
   | foldStatic (trip : Nat) (bodyG : CoreGraph)
 
-/-- One hyperedge in a Catena CSR open hypergraph: `srcs` are node indices, `tgts` are node indices. -/
+/-- One operation, from the nodes `srcs` to the nodes `tgts`. -/
 inductive CoreEdge where
   | mk (op : CoreOp) (srcs : List Nat) (tgts : List Nat)
 
-/-- A topological CSR open hypergraph (`report.unpacked_products` core fragment).
-Nodes `0 ..< numInputs` are graph inputs; each edge `i` drives fresh nodes in topological order. -/
+/-- A graph with its edges in evaluation order. Nodes `0 ..< numInputs` are the inputs. -/
 inductive CoreGraph where
   | mk (numInputs : Nat) (edges : List CoreEdge) (outputs : List Nat)
 end
@@ -91,7 +92,7 @@ def CoreOp.outArity : CoreOp → Nat
   | .foldStatic _ b => b.outputs.length
 
 mutual
-/-- Direct operational semantics of a Catena `CoreGraph` over exact `BitVec 64` and effect state. -/
+/-- Run a `CoreGraph` on 64-bit words and an execution state. -/
 def evalCoreGraph : CoreGraph → List WVal → WExecState → Option (List WVal × WExecState)
   | .mk numInputs edges outputs, ins, st =>
     if ins.length = numInputs then
@@ -166,7 +167,7 @@ def lookupPortM (env : PortEnv) (nid : Nat) : Except String WPort :=
   | none => .error s!"catena node {nid} undriven"
 
 mutual
-/-- Verified lowering pass from a Catena CSR `CoreGraph` to an exact 64-bit `WRegion`. -/
+/-- The `WRegion` of a `CoreGraph`, one node per edge. -/
 def lowerCoreToWRegion : CoreGraph → Except String WRegion
   | .mk numInputs edges outputs => do
     let (nodes, env') ← lowerCoreEdges edges (initPortEnv numInputs) 0
@@ -409,11 +410,8 @@ private theorem evalWNodes_append_step (ns : List WNode) (ins : List WVal)
   simp only [evalWNodes, h1, h2]
 
 mutual
-/-- Main Catena-to-`WRegion` lowering soundness theorem:
-Whenever `lowerCoreToWRegion g = .ok wreg`, for EVERY input vector `ins` and initial execution
-state `st` on which direct Catena graph semantics `evalCoreGraph g ins st` yields `(outs, st')`,
-evaluating the lowered 64-bit `WRegion` `wreg.eval ins st` yields the EXACT SAME `(outs, st')`
-(same outputs, same RAM state & trace, same multi-table Shout trace, same angelic trace)! -/
+/-- If `g` lowers to `wreg` and running `g` gives `outs` and the state `st'`, then so does running
+`wreg`. When `g` stops, this says nothing about `wreg`. -/
 theorem lowerCatenaToWRegion_sound :
     ∀ (g : CoreGraph) (wreg : WRegion),
       lowerCoreToWRegion g = .ok wreg →
@@ -690,15 +688,14 @@ theorem lowerCoreOp_sound :
   | .ifElse _ _, [], _, hok, _, _, _, _, _, _, _, _ => by simp [lowerCoreOp] at hok
 end
 
-/-- Concrete `CoreGraph` witness + falsifier: `u64.max` (with `core.if` -> `gamma`) AND a memory
-roundtrip (`ramStore` + `ramLoad` + `shoutRead`) lower cleanly and match direct semantics, while
-an undriven source node is refused. -/
+/-- The larger of two words, by a conditional. -/
 def coreMaxGraph : CoreGraph :=
   .mk 2
     [ .mk (.cmp .ult) [0, 1] [2],
       .mk (.ifElse (.mk 2 [] [1]) (.mk 2 [] [0])) [2, 0, 1] [3] ]
     [3]
 
+/-- Store a word and load it back. -/
 def coreRamRoundtripGraph : CoreGraph :=
   .mk 2
     [ .mk (.const64 1#64) [] [2],
@@ -706,10 +703,11 @@ def coreRamRoundtripGraph : CoreGraph :=
       .mk .ramLoad [2, 0] [3] ]
     [3]
 
+/-- Reads a node nothing drives. -/
 def coreMalformedGraph : CoreGraph :=
   .mk 1 [.mk (.bin .add) [0, 99] [1]] [1]
 
-theorem lowerCoreToWRegion_examples_and_falsifier :
+theorem lowerCoreToWRegion_examples :
     (match lowerCoreToWRegion coreMaxGraph with
      | .ok wr =>
        (match wr.eval [.w64 (BitVec.allOnes 64), .w64 5#64] (WExecState.empty) with
@@ -730,15 +728,12 @@ theorem lowerCoreToWRegion_examples_and_falsifier :
      | .error _ => true) = true := by
   decide +kernel
 
-/-! ## Part II: Full Upstream `catena-lang` CSR Graph Lowering & Direct Evaluator
+/-! ## Part II: upstream graphs -/
 
-Consumes the canonical dCBOR export of `CatenaProgram` (`report.unpacked_products`) from Rust
-`dsig-catena` and replaces 100% of the former Rust `lower.rs` + `softfloat.rs`. -/
-
-/-- Upstream `metacat::tree::Tree<(), Operation>` object type. -/
+/-- Upstream `metacat::tree::Tree<(), Operation>`: an object type. `leaf i` is type variable `i`. -/
 inductive CatenaObj where
   | empty
-  | leaf
+  | leaf (id : Nat)
   | node (op : String) (arity : Nat) (args : List CatenaObj)
   deriving BEq, Repr, Inhabited
 
@@ -767,7 +762,7 @@ structure CatenaProg where
   loweredEntries : List String
   deriving Repr
 
-/-- Runtime scalar/handle types (`lower.rs::Rt`). -/
+/-- Runtime types. -/
 inductive Rt where
   | bool | u32 | u64 | f32 | bf16 | bf16x2
   | memOwn | memRef
@@ -798,7 +793,7 @@ def Rt.elemLayout : Rt → Option (Nat × Nat)
   | .u64 => some (8, 8)
   | _ => none
 
-/-- Tagged errors matching `dsig_catena::CatenaError` variants. -/
+/-- Errors, one constructor per `dsig_catena::CatenaError` variant that comes from here. -/
 inductive CatenaErr where
   | definition (msg : String)
   | unsupported (op reason : String)
@@ -876,8 +871,8 @@ inductive NodeKind where
   deriving DecidableEq, Repr
 
 private def nodeKind (ty : CatenaObj) : CM NodeKind := do
-  if let some [inner] := matchObjNode ty "val" then
-    if (matchObjNode inner "->").isSome then return .func
+  let inner := match matchObjNode ty "val" with | some [i] => i | _ => ty
+  if (matchObjNode inner "->").isSome then return .func
   match ← runtimeTy ty with
   | some r => .ok (.rt r)
   | none => .ok .erased
@@ -904,7 +899,7 @@ inductive CatPrim where
   | bitAnd | bitOr | bitXor
   | lsl (k : Nat) | lsr (k : Nat) | asr (k : Nat)
   | less | lessEqual | greater | greaterEqual | equal | notEqual | min | max
-  | and | or | assertNz
+  | and | or
   | u32Add | u32Sub | u32Mul | u32Div | u32Rem | u32CeilDiv | u32ShiftRight
   | u64ToU32 | u32ToF32 | f32RoundToU32
   | f32Add | f32Sub | f32Mul | f32Div | f32Neg
@@ -955,6 +950,7 @@ private def CatPrim.resultFor (p : CatPrim) (op : Rt) : Rt :=
   | .bf16x2Pack => .bf16x2
   | _ => op
 
+/-- The value of an integer operation on known operands; `none` when it would trap. -/
 private def foldConst (p : CatPrim) (x y : UInt64) : Option UInt64 :=
   match p with
   | .add => some (x + y)
@@ -1002,23 +998,29 @@ inductive StructOp where
   | rowMajor
   deriving DecidableEq, Repr
 
+/-- What a graph node holds while the graph is walked: nothing, the words of a runtime value, or a
+statically known function. -/
 inductive Slot (V : Type) where
   | erased
-  | val (r : Rt) (ws : List V) (constVal : Option UInt64)
+  | val (r : Rt) (ws : List V)
   | func (name : String)
   deriving Repr
 
 def Slot.rt {V : Type} : Slot V → Option Rt
-  | .val r _ _ => some r
+  | .val r _ => some r
   | _ => none
 
 def Slot.kind {V : Type} : Slot V → NodeKind
   | .erased => .erased
-  | .val r _ _ => .rt r
+  | .val r _ => .rt r
   | .func _ => .func
 
-def Slot.single {V : Type} : Slot V → Option (Rt × V × Option UInt64)
-  | .val r [v] c => some (r, v, c)
+def Slot.single {V : Type} : Slot V → Option V
+  | .val _ [v] => some v
+  | _ => none
+
+def Slot.runtime {V : Type} : Slot V → Option (Rt × List V)
+  | .val r ws => some (r, ws)
   | _ => none
 
 inductive OpClass where
@@ -1036,8 +1038,9 @@ inductive OpClass where
   | unary (p : CatPrim) (x : Nat) (r : Rt)
   | prim (p : CatPrim) (x y : Nat) (r : Rt)
   | structOp (s : StructOp)
-  | ramLoadOp (elemSize : Nat)
-  | ramStoreOp (elemSize : Nat)
+  | globalRead
+  | globalWrite
+  | launch
 
 private def parseHexNat (s : String) : Option UInt64 := Id.run do
   let mut acc : UInt64 := 0
@@ -1184,6 +1187,9 @@ private def classifyOp {V : Type} (defsMap : Std.HashMap String CatenaTerm)
       allOutErased
       return .assertNz cond
     | _ => throw (.unsupported op "assert_true requires one condition")
+  | "unsafe.launch" =>
+    if allowRamDeref then return .launch
+    else throw (.unsupported op "a launch only acts through memory, which this lowering has none of")
   | "core.if" => return .ifElse false
   | "core.if_guarded" => return .ifElse true
   | "core.fold.bounded" => return .fold false false
@@ -1192,8 +1198,8 @@ private def classifyOp {V : Type} (defsMap : Std.HashMap String CatenaTerm)
   | "core.fold.trace_u64" => return .fold true true
   | _ => pure ()
   if let some defName := stripPrefix? op "name." then
-    if !ins.isEmpty || outTys != [.func] then
-      throw (.unsupported op "function reference must be () -> (val (-> D C))")
+    if ins.any (fun s => s.kind != .erased) || outTys != [.func] then
+      throw (.unsupported op s!"a function reference has one function result and no runtime operands, not {ins.length} -> {reprStr outTys}")
     return .fnRef defName
   if op == "bool.t" || op == "bool.f" then
     let c : UInt64 := if op == "bool.t" then 1 else 0
@@ -1224,11 +1230,11 @@ private def classifyOp {V : Type} (defsMap : Std.HashMap String CatenaTerm)
           throw (.unsupported op "ix/slot_name must be u64 -> u64")
         return .retype x .u64
       | _ => throw (.unsupported op "ix/slot_name requires one u64 operand")
-    | "load" | "load_u64" =>
-      if allowRamDeref then return .ramLoadOp 8
+    | "global_read" | "global_read_unsafe" =>
+      if allowRamDeref then return .globalRead
       else throw (.unsupported op "memory operation outside the pure descriptor fragment")
-    | "store" | "store_u64" =>
-      if allowRamDeref then return .ramStoreOp 8
+    | "global_write" =>
+      if allowRamDeref then return .globalWrite
       else throw (.unsupported op "memory operation outside the pure descriptor fragment")
     | _ => throw (.unsupported op "memory operation outside the pure descriptor fragment")
   if let some gname := stripPrefix? op "stdlib.gpu.geometry." then
@@ -1361,52 +1367,102 @@ private def classifyOp {V : Type} (defsMap : Std.HashMap String CatenaTerm)
     | _, _ => throw (.unsupported op "numeric operation outside the lowered fragment")
   throw (.unsupported op "operation outside the lowered fragment")
 
-/-! ### `WRegion` Builder & SoftFloat Lowering (exact IEEE-754 `f32`/`bf16`/`bf16x2` over `WRegion`) -/
+/-! ### Building a `WRegion`, and `f32`/`bf16` arithmetic in word operations
+
+Fields that do not overlap are joined with `add`, not `or`: in the circuit an addition has no witness
+and an `or` has one per bit of each operand. -/
 
 private structure WBuilder where
-  inputs : List WRegSort
-  nodes : Array WNode
+  nodes : Array WNode := #[]
+  /-- For each node, the value of its output 0 where it is known while lowering. -/
+  consts : Array (Option UInt64) := #[]
   deriving Inhabited
 
 private abbrev WBM (α : Type) := StateT WBuilder (Except CatenaErr) α
 
-private def wbPush (n : WNode) (outs : Nat := 1) : WBM (List WPort) := do
+private def wbPush (n : WNode) (outs : Nat := 1) (c : Option UInt64 := none) : WBM (List WPort) := do
   let b ← get
   let idx := b.nodes.size
-  set { b with nodes := b.nodes.push n }
+  set { b with nodes := b.nodes.push n, consts := b.consts.push c }
   pure ((List.range outs).map fun k => WPort.out idx k)
 
-private def wbPush1 (n : WNode) : WBM WPort := do
-  let ps ← wbPush n 1
+private def wbPush1 (n : WNode) (c : Option UInt64 := none) : WBM WPort := do
+  let ps ← wbPush n 1 c
   pure (ps.headD (.inp 0))
 
-private def wbConst (c : UInt64) : WBM WPort := wbPush1 (.const64 c.toBitVec)
+private def wbKnown (p : WPort) : WBM (Option UInt64) := do
+  match p with
+  | .out n 0 => pure (((← get).consts[n]?).join)
+  | _ => pure none
+
+/-- Record that port `p` holds `c`. -/
+private def wbLearn (p : WPort) (c : UInt64) : WBM Unit := do
+  if let .out n 0 := p then modify fun b => { b with consts := b.consts.setIfInBounds n (some c) }
+
+private def wbConst (c : UInt64) : WBM WPort := wbPush1 (.const64 c.toBitVec) (some c)
 private def wbBin (op : WBinOp) (a b : WPort) : WBM WPort := wbPush1 (.binOp op a b)
 private def wbCmp (op : WCmpOp) (a b : WPort) : WBM WPort := wbPush1 (.cmpOp op a b)
 private def wbShift (op : WShiftOp) (a : WPort) (k : Nat) : WBM WPort := wbPush1 (.shiftConst op a k)
 
+/-- How a nested region sees the ports `args` of the region around it: a constant is written again
+inside, a repeated port is passed once. `passed` are the ports to pass, and `view` rebuilds `args`
+inside from its first `passed.length` inputs. -/
+private structure Crossing where
+  passed : List WPort
+  view : WBM (List WPort)
+
+private def wbCross (args : List WPort) : WBM Crossing := do
+  let mut passed : Array WPort := #[]
+  let mut how : Array (UInt64 ⊕ Nat) := #[]
+  for a in args do
+    match ← wbKnown a with
+    | some c => how := how.push (.inl c)
+    | none =>
+      match passed.findIdx? (· == a) with
+      | some i => how := how.push (.inr i)
+      | none =>
+        how := how.push (.inr passed.size)
+        passed := passed.push a
+  pure ⟨passed.toList, how.toList.mapM fun
+    | .inl c => wbConst c
+    | .inr i => pure (.inp i)⟩
+
+private def wbRegion (nIn : Nat) (body : WBM (List WPort)) : WBM (WRegion × Nat) := do
+  let (outs, b) ← body.run {}
+  pure (.mk (List.replicate nIn .word64) b.nodes.toList outs, outs.length)
+
 private def wbGamma (pred : WPort) (args : List WPort)
     (buildYes : List WPort → WBM (List WPort))
     (buildNo : List WPort → WBM (List WPort)) : WBM (List WPort) := do
-  let inSorts := List.replicate args.length WRegSort.word64
-  let inPorts := (List.range args.length).map WPort.inp
-  let (yOuts, yB) ← (buildYes inPorts).run { inputs := inSorts, nodes := #[] }
-  let (nOuts, nB) ← (buildNo inPorts).run { inputs := inSorts, nodes := #[] }
-  if yOuts.length != nOuts.length then
-    throw (.graph "conditional arms differ in result count")
-  let tReg : WRegion := .mk yB.inputs yB.nodes.toList yOuts
-  let eReg : WRegion := .mk nB.inputs nB.nodes.toList nOuts
-  wbPush (.gamma pred args tReg eReg) yOuts.length
+  match ← wbKnown pred with
+  | some c => if c != 0 then buildYes args else buildNo args
+  | none =>
+    let x ← wbCross args
+    let (tReg, nY) ← wbRegion x.passed.length do buildYes (← x.view)
+    let (eReg, nN) ← wbRegion x.passed.length do buildNo (← x.view)
+    if nY != nN then throw (.graph "conditional arms differ in result count")
+    wbPush (.gamma pred x.passed tReg eReg) nY
 
-private def wbTheta (trip : Nat) (args : List WPort)
-    (buildBody : List WPort → WBM (List WPort)) : WBM (List WPort) := do
-  let inSorts := List.replicate args.length WRegSort.word64
-  let inPorts := (List.range args.length).map WPort.inp
-  let (bOuts, bB) ← (buildBody inPorts).run { inputs := inSorts, nodes := #[] }
-  if bOuts.length != args.length then
-    throw (.graph "theta body outputs differ from carry count")
-  let bodyReg : WRegion := .mk bB.inputs bB.nodes.toList bOuts
-  wbPush (.theta trip args bodyReg) args.length
+private def MAX_THETA_TRIP : Nat := 4096
+
+/-- `body fixed i state` for `i = 0, .., trip - 1`, where `fixed` does not change. -/
+private def wbLoop (trip : Nat) (fixed state : List WPort)
+    (body : List WPort → WPort → List WPort → WBM (List WPort)) : WBM (List WPort) := do
+  if trip == 0 then return state
+  let zero ← wbConst 0
+  if trip == 1 then return ← body fixed zero state
+  if trip > MAX_THETA_TRIP then
+    throw (.unsupported "core.fold" "static fold trip count exceeds Theta unroll limit")
+  let x ← wbCross fixed
+  let nF := x.passed.length
+  let nS := state.length
+  let (reg, nOut) ← wbRegion (nF + 1 + nS) do
+    let next ← body (← x.view) (.inp nF) ((List.range nS).map fun k => .inp (nF + 1 + k))
+    let i' ← wbBin .add (.inp nF) (← wbConst 1)
+    pure ((List.range nF).map WPort.inp ++ i' :: next)
+  if nOut != nF + 1 + nS then throw (.graph "loop body results differ from its state")
+  let outs ← wbPush (.theta trip (x.passed ++ zero :: state) reg) nOut
+  pure (outs.drop (nF + 1))
 
 private def wbSelect (cond yes no : WPort) : WBM WPort := do
   let ps ← wbGamma cond [yes, no] (fun a => pure [a.getD 0 (.inp 0)]) (fun a => pure [a.getD 1 (.inp 0)])
@@ -1431,13 +1487,13 @@ private def wbIte2 (cond : WPort) (args : List WPort)
     (fun a => do let (v0, v1) ← no a; pure [v0, v1])
   pure (ps.getD 0 (.inp 0), ps.getD 1 (.inp 0))
 
-private def wbAssertNz (cond : WPort) : WBM WPort := do
-  -- `0 / cond` matches `Region::eval_honest` and Weld prover trap on `cond == 0`.
-  let z ← wbConst 0
-  wbBin .udiv z cond
+/-- Stop when `cond` is zero. -/
+private def wbAssertNz (cond : WPort) : WBM Unit := do
+  match ← wbKnown cond with
+  | some c => if c == 0 then discard <| wbPush (.assertNz cond) 0
+  | none => discard <| wbPush (.assertNz cond) 0
 
 private def wbBandK (x : WPort) (m : UInt64) : WBM WPort := do wbBin .and x (← wbConst m)
-private def wbBorK (x : WPort) (m : UInt64) : WBM WPort := do wbBin .or x (← wbConst m)
 private def wbBxorK (x : WPort) (m : UInt64) : WBM WPort := do wbBin .xor x (← wbConst m)
 private def wbAddK (x : WPort) (c : UInt64) : WBM WPort := do wbBin .add x (← wbConst c)
 private def wbSubK (x : WPort) (c : UInt64) : WBM WPort := do wbBin .sub x (← wbConst c)
@@ -1474,21 +1530,17 @@ private def sfShlVar5 (x s : WPort) : WBM WPort := do
     cur ← wbSelect bit sh cur
   pure cur
 
+/-- `x >> s` with its low bit set when a nonzero bit was shifted out, for `s < 32`. The lost bits are
+collected in one bit beside the shift and joined at the end. -/
 private def sfShr64Sticky (x s : WPort) : WBM WPort := do
   let mut cur := x
-  for (shift, bitMask, mask) in [
-      (1, (1 : UInt64), (1 : UInt64)),
-      (2, 2, 3),
-      (4, 4, 15),
-      (8, 8, 255),
-      (16, 16, 65535)] do
-    let bit ← wbBandK s bitMask
-    let lo ← wbBandK cur mask
-    let dropped ← wbNeK lo 0
-    let hi ← wbLsr cur shift
-    let sh ← wbBin .or hi dropped
-    cur ← wbSelect bit sh cur
-  pure cur
+  let mut lost ← wbConst 0
+  for (shift, mask) in [(1, (1 : UInt64)), (2, 3), (4, 15), (8, 255), (16, 65535)] do
+    let bit ← wbBandK s shift.toUInt64
+    let dropped ← wbNeK (← wbBandK cur mask) 0
+    let (cur', lost') ← wbSelect2 bit (← wbLsr cur shift, ← wbBin .or lost dropped) (cur, lost)
+    cur := cur'; lost := lost'
+  wbBin .or cur lost
 
 private def sfClz32 (x0 : WPort) : WBM (WPort × WPort) := do
   let mut x := x0
@@ -1507,7 +1559,9 @@ private def sfClz32 (x0 : WPort) : WBM (WPort × WPort) := do
     x := nx; lz := nlz
   pure (lz, x)
 
-private def sfF32Neg (x : WPort) : WBM WPort := wbBxorK x 0x80000000
+/-- Flip bit 31 of a word below `2^32`, as `x + 2^31 - 2^32 * (x >> 31)`. -/
+private def sfF32Neg (x : WPort) : WBM WPort := do
+  wbBin .sub (← wbAddK x 0x80000000) (← wbLsl (← wbLsr x 31) 32)
 private def sfBf16Neg (x : WPort) : WBM WPort := wbBxorK x 0x8000
 private def sfBf16ToF32 (x : WPort) : WBM WPort := do wbLsl (← wbBandK x 0xFFFF) 16
 
@@ -1527,17 +1581,16 @@ private def sfBf16x2Pack (lo hi : WPort) : WBM WPort := do
   let lo' ← wbBandK lo 0xFFFF
   let hi' ← wbBandK hi 0xFFFF
   let hiSh ← wbLsl hi' 16
-  wbBin .or lo' hiSh
+  wbBin .add lo' hiSh
 
+/-- A key whose unsigned order is the order of floats that are not NaN: `2^31 + x` for `x ≥ 0`,
+`2^32 - 1 - x` (every bit flipped) for `x < 0`, and one key for both zeros. -/
 private def sfF32OrderKey (x : WPort) : WBM WPort := do
   let mag ← wbBandK x 0x7FFFFFFF
   let isZ ← wbEqK mag 0
-  let z ← wbConst 0
-  let norm ← wbSelect isZ z x
+  let norm ← wbSelect isZ (← wbConst 0) x
   let neg ← wbLsr norm 31
-  let negKey ← wbBxorK norm 0xFFFFFFFF
-  let posKey ← wbBxorK norm 0x80000000
-  wbSelect neg negKey posKey
+  wbSelect neg (← wbKSub 0xFFFFFFFF norm) (← wbAddK norm 0x80000000)
 
 private partial def sfF32Cmp (op : CatPrim) (a b : WPort) : WBM WPort := do
   let magA ← wbBandK a 0x7FFFFFFF
@@ -1582,7 +1635,7 @@ private def sfU32ToF32 (x0 : WPort) : WBM WPort := do
     let tie ← wbBin .and eqH lsb
     let rup ← wbBin .or gtH tie
     let expSh ← wbLsl exp 23
-    let base ← wbBin .or expSh sig
+    let base ← wbBin .add expSh sig
     wbBin .add base rup
 
 private def sfRoundToU32 (x0 : WPort) : WBM WPort := do
@@ -1597,14 +1650,14 @@ private def sfRoundToU32 (x0 : WPort) : WBM WPort := do
   let expOk ← wbLtK exp 159
   let inRange ← wbBin .and nonneg expOk
   let ok ← wbBin .or isZ inRange
-  let _ ← wbAssertNz ok
+  wbAssertNz ok
   let lt126 ← wbLtK exp 126
   wbIte1 lt126 [exp, frac] (fun _ => wbConst 0) fun a => do
     let exp := a.getD 0 (.inp 0); let frac := a.getD 1 (.inp 0)
     let is126 ← wbEqK exp 126
     wbIte1 is126 [exp, frac] (fun a => wbNeK (a.getD 1 (.inp 0)) 0) fun a => do
       let exp := a.getD 0 (.inp 0); let frac := a.getD 1 (.inp 0)
-      let sig ← wbBorK frac 0x800000
+      let sig ← wbAddK frac 0x800000
       let le150 ← wbLeK exp 150
       wbIte1 le150 [exp, sig]
         (fun a => do
@@ -1637,7 +1690,7 @@ private def sfPackF32 (outSign eOff256 sig27 : WPort) : WBM WPort := do
     (fun a => do
       let os := a.getD 0 (.inp 0); let eo := a.getD 1 (.inp 0); let s27 := a.getD 2 (.inp 0)
       let ovf ← wbGeK eo 511
-      wbIte1 ovf [os, eo, s27] (fun a => wbBorK (a.getD 0 (.inp 0)) 0x7F800000) fun a => do
+      wbIte1 ovf [os, eo, s27] (fun a => wbAddK (a.getD 0 (.inp 0)) 0x7F800000) fun a => do
         let os := a.getD 0 (.inp 0); let eo := a.getD 1 (.inp 0); let s27 := a.getD 2 (.inp 0)
         let rem3 ← wbBandK s27 7
         let sig24 ← wbLsr s27 3
@@ -1650,7 +1703,7 @@ private def sfPackF32 (outSign eOff256 sig27 : WPort) : WBM WPort := do
         let em1 ← wbSubK eo 257
         let eSh ← wbLsl em1 23
         let mag ← wbBin .add eSh rounded
-        wbBin .or os mag)
+        wbBin .add os mag)
     (fun a => do
       let os := a.getD 0 (.inp 0); let eo := a.getD 1 (.inp 0); let s27 := a.getD 2 (.inp 0)
       let shift ← wbKSub 257 eo
@@ -1666,7 +1719,7 @@ private def sfPackF32 (outSign eOff256 sig27 : WPort) : WBM WPort := do
         let tie ← wbBin .and eq4 odd
         let rup ← wbBin .or gt4 tie
         let mag ← wbBin .add sig24 rup
-        wbBin .or os mag)
+        wbBin .add os mag)
 
 private def sfNormalizeF32 (exp frac : WPort) : WBM (WPort × WPort) := do
   let isSub ← wbEqK exp 0
@@ -1678,7 +1731,7 @@ private def sfNormalizeF32 (exp frac : WPort) : WBM (WPort × WPort) := do
       pure (eOff, mant))
     (fun a => do
       let eOff ← wbAddK (a.getD 0 (.inp 0)) 256
-      let mant ← wbBorK (a.getD 1 (.inp 0)) 0x800000
+      let mant ← wbAddK (a.getD 1 (.inp 0)) 0x800000
       pure (eOff, mant))
 
 private def sfF32Mul (a b : WPort) : WBM WPort := do
@@ -1711,7 +1764,7 @@ private def sfF32Mul (a b : WPort) : WBM WPort := do
     (fun v => do
       let rn := v.getD 0 (.inp 0); let ri := v.getD 1 (.inp 0); let os := v.getD 2 (.inp 0)
       let qnan ← wbConst F32_QNAN
-      let inf ← wbBorK os 0x7F800000
+      let inf ← wbAddK os 0x7F800000
       let nonNan ← wbSelect ri inf os
       wbSelect rn qnan nonNan)
     (fun v => do
@@ -1754,7 +1807,7 @@ private def sfF32Div (a b : WPort) : WBM WPort := do
     (fun v => do
       let rn := v.getD 0 (.inp 0); let ri := v.getD 1 (.inp 0); let os := v.getD 2 (.inp 0)
       let qnan ← wbConst F32_QNAN
-      let inf ← wbBorK os 0x7F800000
+      let inf ← wbAddK os 0x7F800000
       let nonNan ← wbSelect ri inf os
       wbSelect rn qnan nonNan)
     (fun v => do
@@ -1765,7 +1818,7 @@ private def sfF32Div (a b : WPort) : WBM WPort := do
       let num ← wbSelect isLt (← wbLsl mA 26) (← wbLsl mA 25)
       let q ← wbBin .udiv num mB
       let r ← wbBin .urem num mB
-      let sig27 ← wbBin .or (← wbLsl q 1) (← wbNeK r 0)
+      let sig27 ← wbBin .add (← wbLsl q 1) (← wbNeK r 0)
       let eDiv ← wbBin .sub (← wbAddK eA 383) (← wbBin .add eB isLt)
       sfPackF32 os eDiv sig27)
 
@@ -1811,8 +1864,8 @@ private def sfF32Add (a b : WPort) : WBM WPort := do
       let one ← wbConst 1
       let effEx ← wbSelect exZ one ex
       let effEy ← wbSelect eyZ one ey
-      let mx ← wbSelect exZ fx (← wbBorK fx 0x800000)
-      let my ← wbSelect eyZ fy (← wbBorK fy 0x800000)
+      let mx ← wbSelect exZ fx (← wbAddK fx 0x800000)
+      let my ← wbSelect eyZ fy (← wbAddK fy 0x800000)
       let ax ← wbLsl mx 3; let ay ← wbLsl my 3
       let d ← wbBin .sub effEx effEy
       let bigD ← wbGeK d 27
@@ -1826,7 +1879,7 @@ private def sfF32Add (a b : WPort) : WBM WPort := do
           let effEx := w.getD 2 (.inp 0)
           let sum ← wbBin .add (w.getD 3 (.inp 0)) (w.getD 4 (.inp 0))
           wbIte1 exZ [os, effEx, sum]
-            (fun u => do wbBin .or (u.getD 0 (.inp 0)) (← wbLsr (u.getD 2 (.inp 0)) 3))
+            (fun u => do wbBin .add (u.getD 0 (.inp 0)) (← wbLsr (u.getD 2 (.inp 0)) 3))
             (fun u => do
               let os := u.getD 0 (.inp 0); let ee := u.getD 1 (.inp 0); let sum := u.getD 2 (.inp 0)
               let carry ← wbNeK (← wbBandK sum ((1 : UInt64) <<< 27)) 0
@@ -1862,7 +1915,7 @@ private def sfF32Add (a b : WPort) : WBM WPort := do
                 let tie ← wbBin .and eq4 odd
                 let rup ← wbBin .or gt4 tie
                 let mag ← wbBin .add sig24 rup
-                wbBin .or os mag)))
+                wbBin .add os mag)))
 
 private def sfF32Sub (a b : WPort) : WBM WPort := do sfF32Add a (← sfF32Neg b)
 
@@ -1889,7 +1942,7 @@ private def sfBf16Cmp (op : CatPrim) (a b : WPort) : WBM WPort := do
   | .bf16Equal => sfF32Cmp .f32Equal fa fb
   | _ => sfF32Cmp .f32NotEqual fa fb
 
-private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort :=
+private def wbPrimNode (p : CatPrim) (x y : WPort) : WBM WPort :=
   match p with
   | .add => wbBin .add x y
   | .sub => wbBin .sub x y
@@ -1897,8 +1950,8 @@ private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort :=
   | .and | .bitAnd => wbBin .and x y
   | .or | .bitOr => wbBin .or x y
   | .bitXor => wbBin .xor x y
-  | .div | .u32Div => wbBin .udiv x y
-  | .rem | .u32Rem => wbBin .urem x y
+  | .div | .u32Div => do wbAssertNz y; wbBin .udiv x y
+  | .rem | .u32Rem => do wbAssertNz y; wbBin .urem x y
   | .lsl k => wbShift .lsl x k
   | .lsr k => wbShift .lsr x k
   | .asr k => wbShift .asr x k
@@ -1910,8 +1963,8 @@ private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort :=
   | .notEqual => wbCmp .ne x y
   | .min => do wbSelect (← wbCmp .ult x y) x y
   | .max => do wbSelect (← wbCmp .ugt x y) x y
-  | .assertNz => wbAssertNz x
   | .ceilDivU64 | .u32CeilDiv => do
+    wbAssertNz y
     let q ← wbBin .udiv x y
     let r ← wbBin .urem x y
     let nz ← wbNeK r 0
@@ -1924,12 +1977,14 @@ private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort :=
   | .u32Mul => do wbBandK (← wbBin .mul x y) 0xFFFFFFFF
   | .u64ToU32 => do
     let ok ← wbLeK x 0xFFFFFFFF
-    let _ ← wbAssertNz ok
+    wbAssertNz ok
     wbBandK x 0xFFFFFFFF
   | .u32ShiftRight => do
     let ok ← wbLtK y 32
-    let _ ← wbAssertNz ok
-    sfShr32Var x y
+    wbAssertNz ok
+    match ← wbKnown y with
+    | some k => if k < 32 then wbLsr x k.toNat else sfShr32Var x y
+    | none => sfShr32Var x y
   | .u32ToF32 => sfU32ToF32 x
   | .f32RoundToU32 => sfRoundToU32 x
   | .f32Add => sfF32Add x y
@@ -1949,7 +2004,15 @@ private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort :=
   | .bf16x2Low => wbBandK x 0xFFFF
   | .bf16x2High => do wbBandK (← wbLsr x 16) 0xFFFF
 
-/-! ### Direct `UInt64` / IEEE-754 `Float32` Evaluator Backend (mirrors `EvalBackend`) -/
+/-- One operation, and its value when both operands are known. -/
+private def wbPrim (p : CatPrim) (x y : WPort) : WBM WPort := do
+  let r ← wbPrimNode p x y
+  if let some a ← wbKnown x then
+    if let some b ← wbKnown y then
+      if let some c := foldConst p a b then wbLearn r c
+  pure r
+
+/-! ### Evaluation with hardware `UInt64` and `Float32` -/
 
 private def canonF32 (f : Float32) : UInt64 :=
   if f.isNaN then F32_QNAN else f.toBits.toUInt64
@@ -1995,7 +2058,6 @@ private def evalPrimDirect (p : CatPrim) (x y : UInt64) : CM UInt64 := do
   | .max => pure (if y < x then x else y)
   | .and => pure (if x != 0 && y != 0 then 1 else 0)
   | .or => pure (if x != 0 || y != 0 then 1 else 0)
-  | .assertNz => if x == 0 then throw (.trap "assertion failed") else pure 0
   | .u32Add => pure (x.toUInt32 + y.toUInt32).toUInt64
   | .u32Sub => pure (x.toUInt32 - y.toUInt32).toUInt64
   | .u32Mul => pure (x.toUInt32 * y.toUInt32).toUInt64
@@ -2062,63 +2124,89 @@ private def evalPrimDirect (p : CatPrim) (x y : UInt64) : CM UInt64 := do
 
 private instance : Inhabited WPort := ⟨.inp 0⟩
 
-/-! ### Generic Walker over Both Backends (`WRegion` emission & Direct `UInt64` evaluation) -/
+private instance : Inhabited WPort := ⟨.inp 0⟩
+
+/-! ### Walking a program
+
+One traversal serves both backends: it either adds nodes to a `WRegion` or computes with words. It
+visits operations in the order upstream code generation emits them (rounds of ready operations, by
+edge number within a round), so memory operations that no data orders happen in the same order. -/
 
 private structure CatenaBackend (M : Type → Type) (V : Type) where
   konst : UInt64 → M V
   prim : CatPrim → V → V → M V
+  assertNz : V → M Unit
+  /-- `cond p args arm`: `arm 0` when `p` is not zero, else `arm 1`. -/
   cond : V → List V → (Nat → List V → M (List V)) → M (List V)
-  theta : Nat → List V → (List V → M (List V)) → M (List V)
-  dynLoop : V → List V → (List V → M (List V)) → M (List V)
+  /-- `loop n fixed state body`: `body fixed i state` for `i = 0, .., n - 1`. -/
+  loop : V → List V → List V → (List V → V → List V → M (List V)) → M (List V)
   ramLoad : V → M V
   ramStore : V → V → M Unit
+  /-- Called with the size in bytes of every element read or written. -/
+  access : Nat → M Unit
   allowRamDeref : Bool
+
+/-- A walk that only finds the smallest element read or written: loop bodies are walked once and
+both arms of a conditional. -/
+private def sizeBackend : CatenaBackend (StateT Nat (Except CatenaErr)) Unit where
+  konst := fun _ => pure ()
+  prim := fun _ _ _ => pure ()
+  assertNz := fun _ => pure ()
+  cond := fun _ args arm => do
+    let _ ← arm 0 args
+    arm 1 args
+  loop := fun _ fixed state body => body fixed () state
+  ramLoad := fun _ => pure ()
+  ramStore := fun _ _ => pure ()
+  access := fun size => modify (min size)
+  allowRamDeref := true
 
 private def wregionBackend (allowRamDeref : Bool) : CatenaBackend WBM WPort where
   konst := wbConst
   prim := wbPrim
+  assertNz := wbAssertNz
   cond := fun pred args arm => wbGamma pred args (arm 0) (arm 1)
-  theta := fun trip args body => wbTheta trip args body
-  dynLoop := fun _ _ _ => throw (.unsupported "core.fold" "fold bound is not statically known")
-  ramLoad := fun addr => do
-    let one ← wbConst 1
-    wbPush1 (.ramLoad one addr)
-  ramStore := fun addr val => do
-    let one ← wbConst 1
-    let _ ← wbPush (.ramStore one addr val) 0
-    pure ()
+  loop := fun n fixed state body => do
+    let some trip ← wbKnown n | throw (.unsupported "core.fold" "fold bound is not statically known")
+    wbLoop trip.toNat fixed state body
+  ramLoad := fun addr => do wbPush1 (.ramLoad (← wbConst 1) addr)
+  ramStore := fun addr val => do discard <| wbPush (.ramStore (← wbConst 1) addr val) 0
+  access := fun _ => pure ()
   allowRamDeref := allowRamDeref
 
-private def evalBackend : CatenaBackend CM UInt64 where
+/-- Memory as a map from cell addresses to cells; an absent cell holds `0`. -/
+abbrev CellMem := Std.HashMap UInt64 UInt64
+
+private abbrev EvalM (α : Type) := StateT CellMem (Except CatenaErr) α
+
+private def evalBackend (allowRamDeref : Bool) : CatenaBackend EvalM UInt64 where
   konst := fun c => pure c
-  prim := evalPrimDirect
+  prim := fun p x y => liftM (evalPrimDirect p x y)
+  assertNz := fun c => if c == 0 then throw (.trap "assertion failed") else pure ()
   cond := fun pred args arm => arm (if pred == 0 then 1 else 0) args
-  theta := fun trip args body => do
-    let mut s := args
-    for _ in [0:trip] do s ← body s
+  loop := fun n fixed state body => do
+    let mut s := state
+    for i in [0:n.toNat] do s ← body fixed i.toUInt64 s
     pure s
-  dynLoop := fun bound args body => do
-    let mut s := args
-    for _ in [0:bound.toNat] do s ← body s
-    pure s
-  ramLoad := fun _ => throw (.unsupported "stdlib.gpu.memory.load" "memory deref in direct eval")
-  ramStore := fun _ _ => throw (.unsupported "stdlib.gpu.memory.store" "memory deref in direct eval")
-  allowRamDeref := false
+  ramLoad := fun addr => return (← get).getD addr 0
+  ramStore := fun addr val => modify (·.insert addr val)
+  access := fun _ => pure ()
+  allowRamDeref := allowRamDeref
 
 private def MAX_INLINE_DEPTH : Nat := 256
-private def MAX_THETA_TRIP : Nat := 4096
 
+/-- Distribute runtime values over the runtime results of an operation; the others are erased. -/
 private def fillResults {V : Type} (op : String) (outTys : List NodeKind)
-    (values : List (Rt × List V × Option UInt64)) : CM (List (Slot V)) := do
+    (values : List (Rt × List V)) : CM (List (Slot V)) := do
   let mut rem := values
   let mut out : Array (Slot V) := #[]
   for k in outTys do
     match k with
     | .rt r =>
       match rem with
-      | (got, ws, c) :: rest =>
+      | (got, ws) :: rest =>
         if got == r then
-          out := out.push (.val r ws c)
+          out := out.push (.val r ws)
           rem := rest
         else throw (.unsupported op "result type mismatch")
       | [] => throw (.unsupported op "result type mismatch")
@@ -2138,7 +2226,7 @@ private def splitGroups {α : Type} (op : String) (items : List α) (sizes : Lis
   pure out.toList
 
 private def flattenWords {V : Type} (slots : List (Slot V)) : List V :=
-  slots.flatMap fun | .val _ ws _ => ws | _ => []
+  slots.flatMap fun | .val _ ws => ws | _ => []
 
 private def rebindSlots {V : Type} (template : List (Slot V)) (words : List V) : List (Slot V) :=
   Id.run do
@@ -2146,190 +2234,230 @@ private def rebindSlots {V : Type} (template : List (Slot V)) (words : List V) :
     let mut out : Array (Slot V) := #[]
     for s in template do
       match s with
-      | .val r ws _ =>
-        out := out.push (.val r (rem.take ws.length) none)
+      | .val r ws =>
+        out := out.push (.val r (rem.take ws.length))
         rem := rem.drop ws.length
       | other => out := out.push other
     pure out.toList
 
-private def unflattenResults {V : Type} (rts : List Rt) (words : List V) :
-    List (Rt × List V × Option UInt64) :=
+private def unflattenResults {V : Type} (rts : List Rt) (words : List V) : List (Rt × List V) :=
   Id.run do
     let mut rem := words
-    let mut out : Array (Rt × List V × Option UInt64) := #[]
+    let mut out : Array (Rt × List V) := #[]
     for r in rts do
       let k := r.wordCount
-      out := out.push (r, rem.take k, none)
+      out := out.push (r, rem.take k)
       rem := rem.drop k
     pure out.toList
 
+/-! #### Type variables
+
+A definition may be generic; a call binds its type variables from the types of its operands and
+results (upstream `Lowerer::call`). -/
+
+private partial def bindObj (pat act : CatenaObj) (b : Std.HashMap Nat CatenaObj) :
+    CM (Std.HashMap Nat CatenaObj) := do
+  match pat, act with
+  | .leaf i, _ =>
+    match b.get? i with
+    | some prev =>
+      if prev == act then pure b
+      else throw (.unsupported "call" "inconsistent call type arguments")
+    | none => pure (b.insert i act)
+  | .node f k xs, .node g l ys =>
+    if f != g || k != l || xs.length != ys.length then
+      throw (.unsupported "call" "call type mismatch")
+    (xs.zip ys).foldlM (fun b (x, y) => bindObj x y b) b
+  | .empty, .empty => pure b
+  | _, _ => throw (.unsupported "call" "call type mismatch")
+
+private partial def substObj (b : Std.HashMap Nat CatenaObj) : CatenaObj → CatenaObj
+  | .leaf i => b.getD i (.leaf i)
+  | .node f k xs => .node f k (xs.map (substObj b))
+  | .empty => .empty
+
+/-- One more than the largest type variable of `o`, or `n` if that is larger. -/
+private partial def leafBound (n : Nat) : CatenaObj → Nat
+  | .leaf i => max n (i + 1)
+  | .node _ _ xs => xs.foldl leafBound n
+  | .empty => n
+
+/-- The node types of `term` at a call with operand types `ins` and result types `outs`. Variables
+the call does not determine get names that occur in neither. -/
+private def callTypes (name : String) (term : CatenaTerm) (ins outs : List CatenaObj) :
+    CM (Array CatenaObj) := do
+  if ins.length != term.sources.length || outs.length != term.targets.length then
+    throw (.graph s!"`{name}`: call arity mismatch")
+  let nodes := term.nodes.toArray
+  let mut b : Std.HashMap Nat CatenaObj := {}
+  for (n, t) in term.sources.zip ins do b ← bindObj (nodes.getD n .empty) t b
+  for (n, t) in term.targets.zip outs do b ← bindObj (nodes.getD n .empty) t b
+  let fresh := (ins ++ outs).foldl leafBound 0
+  for i in [0:nodes.foldl leafBound 0] do
+    if !b.contains i then b := b.insert i (.leaf (fresh + i))
+  pure (nodes.map (substObj b))
+
+/-- A callback of a conditional, loop or launch: its definition, with the operands and types it is
+called at. -/
 private structure ArmPlan (V : Type) where
   name : String
   callee : CatenaTerm
   args : List (Slot V)
+  argObjs : List CatenaObj
+  outObjs : List CatenaObj
   results : List Rt
 
+/-- Bind a callback as upstream `Callback::new` does: the environment gives the leading operands, and
+`supply` gives the runtime values of the others from their types. -/
 private def planArm {V : Type} (defsMap : Std.HashMap String CatenaTerm)
     (op : String) (env : List (Slot V)) (envObjs : List CatenaObj)
     (funSlots : List (Slot V)) (funObjs : List CatenaObj)
-    (data : List (Rt × List V × Option UInt64)) : CM (ArmPlan V) := do
+    (supply : List Rt → CM (List (Rt × List V))) : CM (ArmPlan V) := do
   let ([.func name], [fty]) := (funSlots, funObjs)
     | throw (.unsupported op "expected a statically known function reference")
-  let some (domain, _) := functionParts fty
+  let some (domain, codomain) := functionParts fty
     | throw (.unsupported op "expected a converted function type")
   let params := flattenObject domain
-  let mut args : Array (Slot V) := #[]
-  for (s, t) in env.zip envObjs do
-    if !isUnitObj t then args := args.push s
-  if args.size > params.length then throw (.unsupported op "environment exceeds function domain")
-  let remParams := params.drop args.size
-  let mut remData := data
-  for p in remParams do
-    match ← nodeKind p with
-    | .rt r =>
-      match remData with
-      | (got, ws, c) :: rest =>
-        if got != r then throw (.unsupported op "callback runtime argument type mismatch")
-        args := args.push (.val r ws c)
-        remData := rest
-      | [] => throw (.unsupported op "not enough callback arguments")
-    | .erased => args := args.push .erased
-    | .func => throw (.unsupported op "function-valued callback parameter")
-  if !remData.isEmpty then throw (.unsupported op "too many runtime operands")
+  let captures := (env.zip envObjs).filter fun (_, t) => !isUnitObj t
+  if captures.length > params.length then throw (.unsupported op "environment exceeds function domain")
+  let rest := params.drop captures.length
+  let kinds ← rest.mapM nodeKind
+  if kinds.contains .func then throw (.unsupported op "function-valued callback parameter")
+  let data ← supply (kinds.filterMap fun | .rt r => some r | _ => none)
+  let args ← fillResults op kinds data
   let some callee := defsMap.get? name | throw (.unsupported op "callback to a non-definition")
-  let mut results : Array Rt := #[]
-  for t in callee.targets do
-    match ← nodeKind (callee.nodes.getD t .empty) with
-    | .rt r => results := results.push r
-    | .erased => pure ()
-    | .func => throw (.unsupported op "function-valued branch result")
-  pure ⟨name, callee, args.toList, results.toList⟩
+  let outObjs := flattenObject codomain
+  let results ← outObjs.filterMapM fun t => do
+    match ← nodeKind t with
+    | .rt r => pure (some r)
+    | .erased => pure none
+    | .func => throw (.unsupported op "function-valued callback result")
+  pure { name, callee, args := captures.map (·.1) ++ args,
+         argObjs := captures.map (·.2) ++ rest, outObjs, results }
 
 private def evalStructOp {M : Type → Type} [Monad M] [MonadExcept CatenaErr M] {V : Type}
     (be : CatenaBackend M V) (op : String) (sop : StructOp)
     (ins : List (Slot V)) (outTys : List NodeKind) : M (List (Slot V)) := do
-  let rts := ins.filter fun s => s.rt.isSome
-  let assertNz (c : V) : M Unit := do
-    let z ← be.konst 0
-    let _ ← be.prim .assertNz c z
   let checkGlobal (data len count : V) (size align : Nat) : M Unit := do
-    let sz ← be.konst size.toUInt64
-    let cap ← be.prim .div len sz
-    assertNz (← be.prim .lessEqual count cap)
+    let cap ← be.prim .div len (← be.konst size.toUInt64)
+    be.assertNz (← be.prim .lessEqual count cap)
     let z ← be.konst 0
-    let cz ← be.prim .equal count z
-    let dnz ← be.prim .notEqual data z
-    assertNz (← be.prim .or cz dnz)
-    let al ← be.konst align.toUInt64
-    let rem ← be.prim .rem data al
-    assertNz (← be.prim .equal rem z)
-  let produced : List (Rt × List V × Option UInt64) ← match sop with
-    | .memCast size align =>
-      match rts with
-      | [.val .memOwn [data, len] _] | [.val .memRef [data, len] _] =>
-        let sz ← be.konst size.toUInt64
-        let rem ← be.prim .rem len sz
-        let z ← be.konst 0
-        assertNz (← be.prim .equal rem z)
-        let count ← be.prim .div len sz
-        checkGlobal data len count size align
-        pure [(.u64, [count], none), (.global size align, [data, count, len], none)]
-      | _ => throw (.unsupported op "mem_cast requires one memory handle")
-    | .globalFromMem size align =>
-      match rts with
-      | [.val .memOwn [data, len] _, .val .u64 [count] _]
-      | [.val .memRef [data, len] _, .val .u64 [count] _] =>
-        checkGlobal data len count size align
-        pure [(.global size align, [data, count, len], none)]
-      | _ => throw (.unsupported op "global_from_mem requires (mem, u64)")
-    | .globalToMem =>
-      match rts with
-      | [.val (.global ..) [data, _, len] _] => pure [(.memOwn, [data, len], none)]
-      | _ => throw (.unsupported op "global_to_mem requires one Global")
-    | .globalCastEqual =>
-      match rts with
-      | [.val (.global sz al) [g0, c0, g2] _, .val .u64 [cw] _] =>
-        assertNz (← be.prim .equal c0 cw)
-        pure [(.global sz al, [g0, c0, g2], none)]
-      | _ => throw (.unsupported op "global_cast_equal requires (Global, u64)")
-    | .globalSize =>
-      match rts with
-      | [.val (.global ..) [_, c0, _] _] => pure [(.u64, [c0], none)]
-      | _ => throw (.unsupported op "size requires one Global")
-    | .makeGrid =>
-      match rts with
-      | [.val .u64 [bx] _, .val .u64 [by_] _, .val .u64 [tx] _, .val .u64 [ty] _] =>
-        let z ← be.konst 0
-        let max32 ← be.konst 0xFFFFFFFF
-        for d in [bx, by_, tx, ty] do
-          assertNz (← be.prim .notEqual d z)
-          assertNz (← be.prim .lessEqual d max32)
-        pure [(.grid, [bx, by_, tx, ty], none)]
-      | _ => throw (.unsupported op "make_grid requires four u64s")
-    | .blockIndex =>
-      match rts with
-      | [.val .block bw _] =>
-        if bw.length == 7 then pure [(.index, (bw.drop 4).take 3, none)]
-        else throw (.unsupported op "block_index requires one Block")
-      | _ => throw (.unsupported op "block_index requires one Block")
-    | .inBlockIndex =>
-      match rts with
-      | [.val .thread tw _] =>
-        if tw.length == 10 then pure [(.index, (tw.drop 7).take 3, none)]
-        else throw (.unsupported op "in_block_index requires one Thread")
-      | _ => throw (.unsupported op "in_block_index requires one Thread")
-    | .inGridIndex =>
-      match rts with
-      | [.val .thread [_, _, tx, ty, bix, biy, biz, tix, tiy, tiz] _] =>
-        let gx ← be.prim .add (← be.prim .mul bix tx) tix
-        let gy ← be.prim .add (← be.prim .mul biy ty) tiy
-        let gz ← be.prim .add biz tiz
-        pure [(.index, [gx, gy, gz], none)]
-      | _ => throw (.unsupported op "in_grid_index requires one Thread")
-    | .indexCoord k =>
-      match rts with
-      | [.val .index iw _] =>
-        match iw[k]? with
-        | some v => pure [(.u64, [v], none)]
-        | none => throw (.unsupported op "index coordinate out of range")
-      | _ => throw (.unsupported op "index coordinate requires one Index")
-    | .rowMajor =>
-      match rts with
-      | [.val .u64 [r] _, .val .u64 [c] _, .val .u64 [rows] _, .val .u64 [cols] _] =>
-        assertNz (← be.prim .less r rows)
-        assertNz (← be.prim .less c cols)
-        let max64 ← be.konst 0xFFFFFFFFFFFFFFFF
-        let lim ← be.prim .div max64 rows
-        assertNz (← be.prim .lessEqual cols lim)
-        let res ← be.prim .add (← be.prim .mul r cols) c
-        pure [(.u64, [res], none)]
-      | _ => throw (.unsupported op "row_major requires four u64s")
+    be.assertNz (← be.prim .or (← be.prim .equal count z) (← be.prim .notEqual data z))
+    let rem ← be.prim .rem data (← be.konst align.toUInt64)
+    be.assertNz (← be.prim .equal rem z)
+  let produced : List (Rt × List V) ← match sop, ins.filterMap Slot.runtime with
+    | .memCast size align, [(.memOwn, [data, len])] | .memCast size align, [(.memRef, [data, len])] =>
+      let sz ← be.konst size.toUInt64
+      be.assertNz (← be.prim .equal (← be.prim .rem len sz) (← be.konst 0))
+      let count ← be.prim .div len sz
+      checkGlobal data len count size align
+      pure [(.u64, [count]), (.global size align, [data, count, len])]
+    | .globalFromMem size align, [(.memOwn, [data, len]), (.u64, [count])]
+    | .globalFromMem size align, [(.memRef, [data, len]), (.u64, [count])] =>
+      checkGlobal data len count size align
+      pure [(.global size align, [data, count, len])]
+    | .globalToMem, [(.global .., [data, _, len])] => pure [(.memOwn, [data, len])]
+    | .globalCastEqual, [(.global sz al, [data, count, len]), (.u64, [want])] =>
+      be.assertNz (← be.prim .equal count want)
+      pure [(.global sz al, [data, count, len])]
+    | .globalSize, [(.global .., [_, count, _])] => pure [(.u64, [count])]
+    | .makeGrid, [(.u64, [bx]), (.u64, [bY]), (.u64, [tx]), (.u64, [ty])] =>
+      let z ← be.konst 0
+      let max32 ← be.konst 0xFFFFFFFF
+      for d in [bx, bY, tx, ty] do
+        be.assertNz (← be.prim .notEqual d z)
+        be.assertNz (← be.prim .lessEqual d max32)
+      pure [(.grid, [bx, bY, tx, ty])]
+    | .blockIndex, [(.block, [_, _, _, _, x, y, z])] => pure [(.index, [x, y, z])]
+    | .inBlockIndex, [(.thread, [_, _, _, _, _, _, _, x, y, z])] => pure [(.index, [x, y, z])]
+    | .inGridIndex, [(.thread, [_, _, tx, ty, bix, biy, biz, tix, tiy, tiz])] =>
+      let gx ← be.prim .add (← be.prim .mul bix tx) tix
+      let gy ← be.prim .add (← be.prim .mul biy ty) tiy
+      let gz ← be.prim .add biz tiz
+      pure [(.index, [gx, gy, gz])]
+    | .indexCoord k, [(.index, iw)] =>
+      match iw[k]? with
+      | some v => pure [(.u64, [v])]
+      | none => throw (.unsupported op "index coordinate out of range")
+    | .rowMajor, [(.u64, [r]), (.u64, [c]), (.u64, [rows]), (.u64, [cols])] =>
+      be.assertNz (← be.prim .less r rows)
+      be.assertNz (← be.prim .less c cols)
+      let lim ← be.prim .div (← be.konst 0xFFFFFFFFFFFFFFFF) rows
+      be.assertNz (← be.prim .lessEqual cols lim)
+      pure [(.u64, [← be.prim .add (← be.prim .mul r cols) c])]
+    | _, _ => throw (.unsupported op "unexpected operands")
   match fillResults op outTys produced with
   | .ok v => pure v
   | .error e => throw e
+
+/-! #### Memory
+
+An element of `size` bytes at index `i` of a buffer lies at address `data + size * i`, which the
+checks on the buffer make a multiple of `size`. A RAM cell holds `grain` bytes, where `grain` is the
+smallest element any memory operation of the kernel touches; a larger element takes several cells,
+little-endian. So two accesses overlap exactly when they share a cell. -/
+
+private def cellMask (grain : Nat) : UInt64 := (1 <<< (8 * grain.toUInt64)) - 1
+
+private def globalAddr {M : Type → Type} [Monad M] {V : Type} (be : CatenaBackend M V)
+    (size : Nat) (data count idx : V) : M V := do
+  be.access size
+  be.assertNz (← be.prim .less idx count)
+  be.prim .add data (← be.prim .mul idx (← be.konst size.toUInt64))
+
+private def globalRead {M : Type → Type} [Monad M] {V : Type} (be : CatenaBackend M V)
+    (grain size : Nat) (data count idx : V) : M V := do
+  let addr ← globalAddr be size data count idx
+  let mut acc : Option V := none
+  for k in [0:size / grain] do
+    let cell ← be.ramLoad (← if k == 0 then pure addr
+      else do be.prim .add addr (← be.konst (k * grain).toUInt64))
+    let cell ← if grain == 8 then pure cell
+      else do be.prim .bitAnd cell (← be.konst (cellMask grain))
+    acc ← match acc with
+      | none => pure (some cell)
+      | some a => do pure (some (← be.prim .add a (← be.prim (.lsl (8 * grain * k)) cell cell)))
+  match acc with
+  | some v => pure v
+  | none => be.konst 0
+
+private def globalWrite {M : Type → Type} [Monad M] {V : Type} (be : CatenaBackend M V)
+    (grain size : Nat) (data count idx v : V) : M Unit := do
+  let addr ← globalAddr be size data count idx
+  if size == grain then be.ramStore addr v
+  else
+    for k in [0:size / grain] do
+      let at_ ← if k == 0 then pure addr else do be.prim .add addr (← be.konst (k * grain).toUInt64)
+      let part ← if k == 0 then pure v else be.prim (.lsr (8 * grain * k)) v v
+      be.ramStore at_ (← be.prim .bitAnd part (← be.konst (cellMask grain)))
 
 private def liftCM {M : Type → Type} [Monad M] [MonadExcept CatenaErr M] {α : Type} : CM α → M α
   | .ok a => pure a
   | .error e => throw e
 
+/-- What a walk needs from the whole program. -/
+private structure Ctx where
+  defs : Std.HashMap String CatenaTerm
+  grain : Nat
+
+/-- Walk `term` on operands `args` of types `argObjs`, with results of types `outObjs`. -/
 private partial def walkTerm {M : Type → Type} [Monad M] [MonadExcept CatenaErr M] {V : Type}
-    [Inhabited V]
-    (defsMap : Std.HashMap String CatenaTerm) (be : CatenaBackend M V)
-    (name : String) (term : CatenaTerm) (args : List (Slot V)) (depth : Nat) :
-    M (List (Slot V)) := do
+    [Inhabited V] (ctx : Ctx) (be : CatenaBackend M V)
+    (name : String) (term : CatenaTerm) (args : List (Slot V)) (argObjs outObjs : List CatenaObj)
+    (depth : Nat) : M (List (Slot V)) := do
+  if depth ≥ MAX_INLINE_DEPTH then throw (.unsupported name "inline depth exceeded")
   if !term.quotientEmpty then throw (.graph s!"`{name}` is not quotiented")
   if args.length != term.sources.length then
     throw (.graph s!"`{name}` takes {term.sources.length} operands, given {args.length}")
-  let nNodes := term.nodes.length
-  let tys ← liftCM (term.nodes.mapM nodeKind)
-  let tysArr := tys.toArray
-  let nodesArr := term.nodes.toArray
+  let objs ← liftCM (callTypes name term argObjs outObjs)
+  let kinds ← liftCM (objs.mapM nodeKind)
+  let nNodes := objs.size
   let mut val : Array (Option (Slot V)) := Array.replicate nNodes none
   let mut driven : Array Bool := Array.replicate nNodes false
   for (s, a) in term.sources.zip args do
     if driven.getD s true then throw (.graph s!"`{name}`: node {s} is driven twice")
     driven := driven.set! s true
-    if a.kind != tysArr.getD s .erased then
+    if a.kind != kinds.getD s .erased then
       throw (.graph s!"`{name}`: operand type mismatch at node {s}")
     val := val.set! s (some a)
   for ed in term.edges do
@@ -2337,215 +2465,177 @@ private partial def walkTerm {M : Type → Type} [Monad M] [MonadExcept CatenaEr
       if driven.getD t true then throw (.graph s!"`{name}`: node {t} is driven twice")
       driven := driven.set! t true
   for n in [0:nNodes] do
-    if !driven.getD n false && tysArr.getD n .erased == .erased then
+    if !driven.getD n false && kinds.getD n .erased == .erased then
       val := val.set! n (some .erased)
-  let edgesArr := term.edges.toArray
-  let nEdges := edgesArr.size
+  let edges := term.edges.toArray
   let mut consumers : Array (Array Nat) := Array.replicate nNodes #[]
-  let mut missing : Array Nat := Array.replicate nEdges 0
-  for e in [0:nEdges] do
-    let ed := edgesArr[e]!
-    for s in ed.sources do
+  let mut missing : Array Nat := Array.replicate edges.size 0
+  for h : e in [0:edges.size] do
+    for s in edges[e].sources do
       if (val.getD s none).isNone then
-        consumers := consumers.set! s ((consumers.getD s #[]).push e)
-        missing := missing.set! e (missing.getD e 0 + 1)
-  let mut ready : Array Nat := #[]
-  for e in [0:nEdges] do
-    if missing.getD e 0 == 0 then ready := ready.push e
+        consumers := consumers.modify s (·.push e)
+        missing := missing.modify e (· + 1)
+  let mut round : Array Nat := (Array.range edges.size).filter fun e => missing.getD e 0 == 0
   let mut doneCount := 0
-  while !ready.isEmpty do
-    let e := ready.back!
-    ready := ready.pop
-    doneCount := doneCount + 1
-    let ed := edgesArr[e]!
-    let ins := ed.sources.map fun s => (val.getD s none).getD .erased
-    let inObjs := ed.sources.map fun s => nodesArr.getD s .empty
-    let outObjs := ed.targets.map fun t => nodesArr.getD t .empty
-    let outTys := ed.targets.map fun t => tysArr.getD t .erased
-    let outs ← evalEdgeOp defsMap be ed.op ed ins inObjs outTys outObjs depth
-    if outs.length != ed.targets.length then
-      throw (.graph s!"`{ed.op}` produced {outs.length} results for {ed.targets.length} targets")
-    for (t, o) in ed.targets.zip outs do
-      if o.kind != tysArr.getD t .erased then
-        throw (.graph s!"`{name}`: `{ed.op}` result type mismatch at node {t}")
-      val := val.set! t (some o)
-      for c in consumers.getD t #[] do
-        let m := missing.getD c 1 - 1
-        missing := missing.set! c m
-        if m == 0 then ready := ready.push c
-  if doneCount != nEdges then
-    throw (.graph s!"`{name}`: {nEdges - doneCount} operations never became ready (cycle or undriven operand)")
+  while !round.isEmpty do
+    let mut next : Array Nat := #[]
+    for e in round do
+      doneCount := doneCount + 1
+      let ed := edges[e]!
+      let ins := ed.sources.map fun s => (val.getD s none).getD .erased
+      let inObjs := ed.sources.map fun s => objs.getD s .empty
+      let edOuts := ed.targets.map fun t => objs.getD t .empty
+      let outTys := ed.targets.map fun t => kinds.getD t .erased
+      let outs ← evalEdgeOp ed.op ed.sourceSizes ins inObjs outTys edOuts
+      if outs.length != ed.targets.length then
+        throw (.graph s!"`{ed.op}` produced {outs.length} results for {ed.targets.length} targets")
+      for (t, o) in ed.targets.zip outs do
+        if o.kind != kinds.getD t .erased then
+          throw (.graph s!"`{name}`: `{ed.op}` result type mismatch at node {t}")
+        val := val.set! t (some o)
+        for c in consumers.getD t #[] do
+          missing := missing.modify c (· - 1)
+          if missing.getD c 1 == 0 then next := next.push c
+    round := next.qsort (· < ·)
+  if doneCount != edges.size then
+    throw (.graph s!"`{name}`: {edges.size - doneCount} operations never became ready (cycle or undriven operand)")
   term.targets.mapM fun t =>
     match val.getD t none with
     | some v => pure v
     | none => throw (.graph s!"`{name}`: output node {t} undriven")
 where
-  evalEdgeOp (defsMap : Std.HashMap String CatenaTerm) (be : CatenaBackend M V)
-      (op : String) (ed : CatenaEdge) (ins : List (Slot V))
-      (inObjs : List CatenaObj) (outTys : List NodeKind) (outObjs : List CatenaObj)
-      (depth : Nat) : M (List (Slot V)) := do
-    match ← liftCM (classifyOp defsMap be.allowRamDeref op ins inObjs outTys outObjs) with
+  runArm (plan : ArmPlan V) (words : List V) : M (List V) := do
+    let outs ← walkTerm ctx be plan.name plan.callee (rebindSlots plan.args words) plan.argObjs plan.outObjs
+      (depth + 1)
+    pure (flattenWords outs)
+  evalEdgeOp (op : String) (sizes : List Nat) (ins : List (Slot V)) (inObjs : List CatenaObj)
+      (outTys : List NodeKind) (outObjs : List CatenaObj) : M (List (Slot V)) := do
+    let fill (vs : List (Rt × List V)) : M (List (Slot V)) := liftCM (fillResults op outTys vs)
+    let scalar (i : Nat) : M V :=
+      match ins[i]?.bind Slot.single with
+      | some v => pure v
+      | none => throw (.unsupported op "expected a scalar operand")
+    let groups : M (Array (List (Slot V) × List CatenaObj)) := do
+      let g ← liftCM (splitGroups op ins sizes)
+      let o ← liftCM (splitGroups op inObjs sizes)
+      pure (g.zip o).toArray
+    match ← liftCM (classifyOp ctx.defs be.allowRamDeref op ins inObjs outTys outObjs) with
     | .call =>
-      if depth ≥ MAX_INLINE_DEPTH then throw (.unsupported op "inline depth exceeded")
-      let some callee := defsMap.get? op | throw (.definition s!"`{op}` missing")
-      walkTerm defsMap be op callee ins (depth + 1)
+      let some callee := ctx.defs.get? op | throw (.definition s!"`{op}` missing")
+      walkTerm ctx be op callee ins inObjs outObjs (depth + 1)
     | .eval =>
-      if depth ≥ MAX_INLINE_DEPTH then throw (.unsupported op "inline depth exceeded")
       match ins.reverse with
-      | .func target :: restRev =>
-        let restIns := restRev.reverse
-        let restObjs := inObjs.take (inObjs.length - 1)
-        let mut flatIns : Array (Slot V) := #[]
-        let mut flatObjs : Array CatenaObj := #[]
-        for (s, o) in restIns.zip restObjs do
-          if !isUnitObj o then
-            flatIns := flatIns.push s
-            flatObjs := flatObjs.push o
-        let fakeEdge : CatenaEdge := {
-          op := target
-          sourceSizes := List.replicate flatIns.size 1
-          targetSizes := List.replicate outTys.length 1
-          sources := []
-          targets := []
-        }
-        evalEdgeOp defsMap be target fakeEdge flatIns.toList flatObjs.toList outTys outObjs (depth + 1)
+      | .func target :: _ =>
+        let flat := ((ins.zip inObjs).dropLast).filter fun (_, o) => !isUnitObj o
+        evalEdgeOp target (List.replicate flat.length 1) (flat.map (·.1)) (flat.map (·.2)) outTys outObjs
       | _ => throw (.unsupported op "eval requires a statically known function reference")
     | .fnRef d => pure [.func d]
     | .ifElse guarded =>
-      if depth ≥ MAX_INLINE_DEPTH then throw (.unsupported op "inline depth exceeded")
-      let g ← liftCM (splitGroups op ins ed.sourceSizes)
-      let go ← liftCM (splitGroups op inObjs ed.sourceSizes)
-      let want := if guarded then 8 else 7
-      if g.length != want then throw (.unsupported op "invalid conditional operands")
-      if guarded && (g.getD 7 []).any (fun s => s.kind != .erased) then
+      let g ← groups
+      if g.size != (if guarded then 8 else 7) then throw (.unsupported op "invalid conditional operands")
+      if guarded && (g.getD 7 ([], [])).1.any (fun s => s.kind != .erased) then
         throw (.unsupported op "guarded conditional permission must be erased")
-      let [.val .bool [pred] _] := g.getD 0 [] | throw (.unsupported op "the condition must be one bool")
-      let data := ((g.getD 1 []) ++ (g.getD 6 [])).filterMap fun
-        | .val r ws c => some (r, ws, c)
-        | _ => none
-      let p0 ← liftCM (planArm defsMap op (g.getD 2 []) (go.getD 2 []) (g.getD 3 []) (go.getD 3 []) data)
-      let p1 ← liftCM (planArm defsMap op (g.getD 4 []) (go.getD 4 []) (g.getD 5 []) (go.getD 5 []) data)
+      let [.val .bool [pred]] := (g.getD 0 ([], [])).1
+        | throw (.unsupported op "the condition must be one bool")
+      let data := ((g.getD 1 ([], [])).1 ++ (g.getD 6 ([], [])).1).filterMap Slot.runtime
+      let arm (i : Nat) : CM (ArmPlan V) :=
+        let (env, envO) := g.getD i ([], [])
+        let (fn, fnO) := g.getD (i + 1) ([], [])
+        planArm ctx.defs op env envO fn fnO fun _ => pure data
+      let p0 ← liftCM (arm 2)
+      let p1 ← liftCM (arm 4)
       if p0.results != p1.results then throw (.unsupported op "branch result types differ")
       let w0 := flattenWords p0.args
-      let w1 := flattenWords p1.args
-      let all := w0 ++ w1
-      let merged ← be.cond pred all fun k given => do
-        let plan := if k == 0 then p0 else p1
-        let slice := if k == 0 then given else given.drop w0.length
-        let bArgs := rebindSlots plan.args slice
-        let outs ← walkTerm defsMap be plan.name plan.callee bArgs (depth + 1)
-        pure (flattenWords outs)
-      liftCM (fillResults op outTys (unflattenResults p0.results merged))
+      let merged ← be.cond pred (w0 ++ flattenWords p1.args) fun k given =>
+        if k == 0 then runArm p0 given else runArm p1 (given.drop w0.length)
+      fill (unflattenResults p0.results merged)
     | .fold isU64 hasTrace =>
-      if depth ≥ MAX_INLINE_DEPTH then throw (.unsupported op "inline depth exceeded")
-      let g ← liftCM (splitGroups op ins ed.sourceSizes)
-      let go ← liftCM (splitGroups op inObjs ed.sourceSizes)
-      let want := if hasTrace then 6 else 5
-      if g.length != want then throw (.unsupported op "invalid fold operands")
-      if hasTrace && (g.getD 5 []).any (fun s => s.kind != .erased) then
+      let g ← groups
+      if g.size != (if hasTrace then 6 else 5) then throw (.unsupported op "invalid fold operands")
+      if hasTrace && (g.getD 5 ([], [])).1.any (fun s => s.kind != .erased) then
         throw (.unsupported op "fold trace must be erased")
       let idxRt := if isU64 then Rt.u64 else Rt.u32
-      let [.val bRt [bW] bConst] := g.getD 0 [] | throw (.unsupported op "fold bound must be one scalar")
+      let [.val bRt [bound]] := (g.getD 0 ([], [])).1 | throw (.unsupported op "fold bound must be one scalar")
       if bRt != idxRt then throw (.unsupported op "fold bound type mismatch")
-      let initial := ((g.getD 1 []) ++ (g.getD 4 [])).filterMap fun
-        | .val r ws c => some (r, ws, c)
-        | _ => none
+      let initial := ((g.getD 1 ([], [])).1 ++ (g.getD 4 ([], [])).1).filterMap Slot.runtime
       let stateRts := initial.map (·.1)
-      let zeroIdx ← be.konst 0
-      let cbData := (idxRt, [zeroIdx], none) :: initial
-      let plan ← liftCM (planArm defsMap op (g.getD 2 []) (go.getD 2 []) (g.getD 3 []) (go.getD 3 []) cbData)
+      let env := g.getD 2 ([], [])
+      let fn := g.getD 3 ([], [])
+      -- The index is a placeholder here; `loop` supplies it.
+      let plan ← liftCM (planArm ctx.defs op env.1 env.2 fn.1 fn.2 fun _ => pure ((idxRt, [bound]) :: initial))
       if plan.results != stateRts then throw (.unsupported op "fold state types changed")
-      if bConst == some 0 then
-        return ← liftCM (fillResults op outTys initial)
-      let capCount := ((g.getD 2 []).zip (go.getD 2 [])).foldl (fun acc (s, t) =>
-        if isUnitObj t then acc
-        else match s with | .val _ ws _ => acc + ws.length | _ => acc) 0
-      let carries := flattenWords plan.args
-      let runBody (given : List V) : M (List V) := do
-        let caps := given.take capCount
-        let idxV := given[capCount]!
-        let bArgs := rebindSlots plan.args given
-        let outs ← walkTerm defsMap be plan.name plan.callee bArgs (depth + 1)
-        let nextState := flattenWords outs
-        let one ← be.konst 1
-        let nextIdx ← be.prim (if isU64 then .add else .u32Add) idxV one
-        pure (caps ++ [nextIdx] ++ nextState)
-      let finalCarries ← match bConst with
-        | some trip =>
-          if trip.toNat ≤ MAX_THETA_TRIP then be.theta trip.toNat carries runBody
-          else throw (.unsupported op "static fold trip count exceeds Theta unroll limit")
-        | none => be.dynLoop bW carries runBody
-      let finalStateWords := finalCarries.drop (capCount + 1)
-      liftCM (fillResults op outTys (unflattenResults stateRts finalStateWords))
-    | .constVal rt c =>
-      let v ← be.konst c
-      liftCM (fillResults op outTys [(rt, [v], some c)])
+      let state := initial.flatMap (·.2)
+      let words := flattenWords plan.args
+      let fixed := words.take (words.length - 1 - state.length)
+      let final ← be.loop bound fixed state fun fixed i state => runArm plan (fixed ++ i :: state)
+      fill (unflattenResults stateRts final)
+    | .launch =>
+      -- Threads run one after another, blocks and threads in row-major order. This is one of the
+      -- interleavings of a launch without barriers; for a kernel without data races they all agree.
+      let g ← groups
+      let [(grid, _), (env, envO), (fn, fnO)] := g.toList
+        | throw (.unsupported op "invalid launch operands")
+      let [.val .grid [bx, bY, tx, ty]] := grid | throw (.unsupported op "expected a grid")
+      let z ← be.konst 0
+      let position (dims : List V) (bix biy tix tiy : V) (r : Rt) : CM (Rt × List V) :=
+        match r with
+        | .block => pure (r, dims ++ [bix, biy, z])
+        | .thread => pure (r, dims ++ [bix, biy, z, tix, tiy, z])
+        | _ => throw (.unsupported op "kernel input must contain only block/thread data and proofs")
+      let dims := [bx, bY, tx, ty]
+      let plan ← liftCM (planArm ctx.defs op env envO fn fnO fun rts => rts.mapM (position dims z z z z))
+      let caps := flattenWords (env.zip envO |>.filterMap fun (s, o) => if isUnitObj o then none else some s)
+      let kinds := (plan.args.drop (env.zip envO |>.filter fun (_, o) => !isUnitObj o).length).filterMap Slot.rt
+      let _ ← be.loop bY (dims ++ caps) [] fun f1 biy _ =>
+        be.loop (f1[0]!) (biy :: f1) [] fun f2 bix _ =>
+          be.loop (f2[4]!) (bix :: f2) [] fun f3 tiy _ =>
+            be.loop (f3[4]!) (tiy :: f3) [] fun f4 tix _ => do
+              -- f4 = tiy :: bix :: biy :: bx :: bY :: tx :: ty :: caps
+              let zero ← be.konst 0
+              let d := (f4.drop 3).take 4
+              let [tiy, bix, biy] := f4.take 3 | throw (.graph "launch indices")
+              let place := kinds.flatMap fun
+                | .block => d ++ [bix, biy, zero]
+                | _ => d ++ [bix, biy, zero, tix, tiy, zero]
+              discard <| runArm plan (f4.drop 7 ++ place)
+              pure []
+      fill []
+    | .constVal rt c => fill [(rt, [← be.konst c])]
     | .erased => pure (List.replicate outTys.length .erased)
-    | .assertNz condIdx =>
-      match ins[condIdx]?.bind Slot.single with
-      | some (_, cv, _) =>
-        let z ← be.konst 0
-        let _ ← be.prim .assertNz cv z
-        pure (List.replicate outTys.length .erased)
-      | none => throw (.unsupported op "assert_true requires bool")
+    | .assertNz i =>
+      be.assertNz (← scalar i)
+      pure (List.replicate outTys.length .erased)
     | .forward k =>
-      let mut o := Array.replicate outTys.length Slot.erased
-      if let some idx := k then
-        if !o.isEmpty then o := o.set! 0 (ins.getD idx .erased)
-      pure o.toList
-    | .retype k newRt =>
-      match ins[k]?.bind Slot.single with
-      | some (_, v, c) => liftCM (fillResults op outTys [(newRt, [v], c)])
-      | none => throw (.unsupported op "retype requires scalar")
+      let erased := List.replicate outTys.length Slot.erased
+      match k, erased with
+      | some i, _ :: rest => pure (ins.getD i .erased :: rest)
+      | _, _ => pure erased
+    | .retype k rt => fill [(rt, [← scalar k])]
     | .prefix_ ks =>
       let mapped := ks.map fun i => ins.getD i .erased
       pure (mapped ++ List.replicate (outTys.length - mapped.length) .erased)
-    | .unary p x resRt =>
-      match ins[x]?.bind Slot.single with
-      | some (_, xv, xc) =>
-        let z ← be.konst 0
-        let val ← be.prim p xv z
-        let c := xc.bind fun cx => foldConst p cx 0
-        liftCM (fillResults op outTys [(resRt, [val], c)])
-      | none => throw (.unsupported op "unary requires scalar")
-    | .prim p x y resRt =>
-      match ins[x]?.bind Slot.single, ins[y]?.bind Slot.single with
-      | some (_, xv, xc), some (_, yv, yc) =>
-        if p == .u32ShiftRight then
-          if let some k := yc then
-            if k < 32 then
-              let z ← be.konst 0
-              let v ← be.prim (.lsr k.toNat) xv z
-              let c := xc.bind fun cx => foldConst p cx k
-              return ← liftCM (fillResults op outTys [(resRt, [v], c)])
-        let v ← be.prim p xv yv
-        let c := xc.bind fun cx => yc.bind fun cy => foldConst p cx cy
-        liftCM (fillResults op outTys [(resRt, [v], c)])
-      | _, _ => throw (.unsupported op "binary requires scalars")
+    | .unary p x rt =>
+      let v ← scalar x
+      fill [(rt, [← be.prim p v v])]
+    | .prim p x y rt => fill [(rt, [← be.prim p (← scalar x) (← scalar y)])]
     | .structOp sop => evalStructOp be op sop ins outTys
-    | .ramLoadOp elemSz =>
-      let rts := ins.filter fun s => s.rt.isSome
-      match rts with
-      | [.val (.global ..) [base, _, _] _, .val .u64 [idx] _] =>
-        let stride ← be.konst elemSz.toUInt64
-        let byteOff ← be.prim .mul idx stride
-        let addr ← be.prim .add base byteOff
-        let v ← be.ramLoad addr
-        let outRt ← liftCM (singleRtOut op outTys)
-        liftCM (fillResults op outTys [(outRt, [v], none)])
-      | _ => throw (.unsupported op "ramLoad requires (Global, u64)")
-    | .ramStoreOp elemSz =>
-      let rts := ins.filter fun s => s.rt.isSome
-      match rts with
-      | [.val (.global ..) [base, _, _] _, .val .u64 [idx] _, .val _ [valW] _] =>
-        let stride ← be.konst elemSz.toUInt64
-        let byteOff ← be.prim .mul idx stride
-        let addr ← be.prim .add base byteOff
-        be.ramStore addr valW
-        pure (List.replicate outTys.length .erased)
-      | _ => throw (.unsupported op "ramStore requires (Global, u64, scalar)")
+    | .globalRead =>
+      -- `global_read` also takes the thread, which carries only the permission to read.
+      match (ins.filterMap Slot.runtime).filter (·.1 != .thread) with
+      | [(.global size _, [data, count, _]), (.u64, [idx])] =>
+        let rt ← liftCM (singleRtOut op outTys)
+        if rt.elemLayout.map (·.1) != some size then throw (.unsupported op "element type mismatch")
+        fill [(rt, [← globalRead be ctx.grain size data count idx])]
+      | _ => throw (.unsupported op "invalid read operands")
+    | .globalWrite =>
+      match (ins.filterMap Slot.runtime).filter (·.1 != .thread) with
+      | [(.global size _, [data, count, _]), (.u64, [idx]), (rt, [v])] =>
+        if rt.elemLayout.map (·.1) != some size then throw (.unsupported op "element type mismatch")
+        globalWrite be ctx.grain size data count idx v
+        fill []
+      | _ => throw (.unsupported op "invalid write operands")
 
-private def normalizeInput {M : Type → Type} [Monad M] [MonadExcept CatenaErr M] {V : Type}
+private def normalizeInput {M : Type → Type} [Monad M] {V : Type}
     (be : CatenaBackend M V) (rt : Rt) (w : V) : M V :=
   match rt with
   | .bool => do be.prim .notEqual w (← be.konst 0)
@@ -2560,27 +2650,17 @@ private def bindKernelInputs {M : Type → Type} [Monad M] [MonadExcept CatenaEr
   for t in tys do
     match t with
     | some rt =>
-      let k := rt.wordCount
-      let mut ws : Array V := #[]
-      for _ in [0:k] do
-        match rem with
-        | w :: rest =>
-          rem := rest
-          let nw ← if k == 1 then normalizeInput be rt w else pure w
-          ws := ws.push nw
-        | [] => throw (.graph "missing kernel input word")
-      out := out.push (.val rt ws.toList none)
+      let ws := rem.take rt.wordCount
+      if ws.length != rt.wordCount then throw (.graph "missing kernel input word")
+      rem := rem.drop rt.wordCount
+      out := out.push (.val rt (← ws.mapM (normalizeInput be rt)))
     | none => out := out.push .erased
   pure out.toList
 
 private def runtimeOutputs {V : Type} (defName : String) (outs : List (Slot V)) : CM (List V) := do
-  let mut flat : Array V := #[]
-  for s in outs do
-    match s with
-    | .val _ ws _ => for w in ws do flat := flat.push w
-    | .erased => pure ()
-    | .func _ => throw (.unsupported defName "function-valued kernel result")
-  pure flat.toList
+  if outs.any fun | .func _ => true | _ => false then
+    throw (.unsupported defName "function-valued kernel result")
+  pure (flattenWords outs)
 
 private def CALL_SITE_ONLY : List String := ["stdlib.", "core.", "partial.", "catena.", "closure."]
 
@@ -2589,9 +2669,18 @@ private def entryName (defName : String) : String :=
     s!"dsig.entry.{defName}"
   else defName
 
-private def lookupKernel (prog : CatenaProg) (defsMap : Std.HashMap String CatenaTerm)
-    (defName : String) : CM (CatenaTerm × List (Option Rt)) := do
-  let some term := defsMap.get? defName
+/-- A kernel ready to walk: its context, term, and the runtime types of its inputs. -/
+private structure Kernel where
+  ctx : Ctx
+  name : String
+  term : CatenaTerm
+  tys : List (Option Rt)
+
+private def Kernel.words (k : Kernel) : Nat := (k.tys.map fun t => (t.map Rt.wordCount).getD 0).sum
+
+private def lookupKernel (prog : CatenaProg) (defName : String) : CM Kernel := do
+  let defs : Std.HashMap String CatenaTerm := prog.defs.foldl (fun m (k, v) => m.insert k v) {}
+  let some term := defs.get? defName
     | throw (.definition s!"`{defName}` was not compiled")
   if !prog.loweredEntries.contains (entryName defName) then
     throw (.definition s!"upstream code generation did not lower `{defName}` from an entry point")
@@ -2600,31 +2689,32 @@ private def lookupKernel (prog : CatenaProg) (defsMap : Std.HashMap String Caten
     | .rt r => pure (some r)
     | .erased => pure none
     | .func => throw (.unsupported defName "function-valued kernel input")
-  pure (term, tys)
+  pure { ctx := { defs, grain := 8 }, name := defName, term, tys }
 
-private def buildDefsMap (prog : CatenaProg) : Std.HashMap String CatenaTerm :=
-  prog.defs.foldl (fun m (k, v) => m.insert k v) {}
+private def Kernel.run {M : Type → Type} [Monad M] [MonadExcept CatenaErr M] {V : Type} [Inhabited V]
+    (k : Kernel) (be : CatenaBackend M V) (words : List V) : M (List V) := do
+  let args ← bindKernelInputs be k.tys words
+  let objs := k.term.nodes.toArray
+  let outs ← walkTerm k.ctx be k.name k.term args (k.term.sources.map (objs.getD · .empty))
+    (k.term.targets.map (objs.getD · .empty)) 0
+  liftCM (runtimeOutputs k.name outs)
 
-/-- Lower a compiled upstream `CatenaProg` definition `defName` to an exact 64-bit `WRegion`
-(with `RamLoad`/`RamStore` `Twist` ports enabled for `stdlib.gpu.memory.{load,store}` when
-`allowRamDeref = true`). -/
+/-- `k` with cells of the smallest element its memory operations touch, 8 bytes if it has none. -/
+private def Kernel.withGrain (k : Kernel) : CM Kernel := do
+  let (_, grain) ← (k.run sizeBackend (List.replicate k.words ())).run 8
+  pure { k with ctx := { k.ctx with grain } }
+
+/-- The `WRegion` of the compiled definition `defName`, simplified by `Opt.optimize`. With
+`allowRamDeref`, `unsafe.launch`, `global_read` and `global_write` are lowered, reads and writes to
+`ramLoad` and `ramStore`; without it they are refused. -/
 def lowerCatenaProgToWRegion (prog : CatenaProg) (defName : String)
     (allowRamDeref : Bool := true) : CM WRegion := do
-  let defsMap := buildDefsMap prog
-  let (term, tys) ← lookupKernel prog defsMap defName
-  let n := tys.foldl (fun acc t => match t with | some r => acc + r.wordCount | none => acc) 0
-  let inSorts := List.replicate n WRegSort.word64
-  let inPorts := (List.range n).map WPort.inp
-  let be := wregionBackend allowRamDeref
-  let run : WBM (List WPort) := do
-    let args ← bindKernelInputs be tys inPorts
-    let outs ← walkTerm defsMap be defName term args 0
-    liftCM (runtimeOutputs defName outs)
-  let (outPorts, st) ← run.run { inputs := inSorts, nodes := #[] }
-  pure (.mk st.inputs st.nodes.toList outPorts)
+  let k ← lookupKernel prog defName
+  let k ← if allowRamDeref then k.withGrain else pure k
+  let (reg, _) ← (wbRegion k.words (k.run (wregionBackend allowRamDeref) ((List.range k.words).map .inp))).run' {}
+  pure (Opt.optimize reg)
 
-/-- Lower a compiled upstream `CatenaProg` definition `defName` to `Dsig.Hypergraph.Weld.Region`
-via `lowerCatenaProgToWRegion` (pure fragment) + `wregionToWeldRegion` (`wregionToWeldRegion_sound`). -/
+/-- The `Weld.Region` of the compiled definition `defName`, which must not touch memory. -/
 def lowerCatenaProgToWeldRegion (prog : CatenaProg) (defName : String) : CM Region := do
   let wr ← lowerCatenaProgToWRegion prog defName (allowRamDeref := false)
   match wregionToWeldRegion wr with
@@ -2634,16 +2724,18 @@ def lowerCatenaProgToWeldRegion (prog : CatenaProg) (defName : String) : CM Regi
     | .error msg => throw (.graph msg)
   | .error msg => throw (.unsupported defName msg)
 
-/-- Direct upstream C / IEEE-754 semantics evaluation of a compiled `CatenaProg` definition on
-flattened `UInt64` inputs (replaces Rust `EvalBackend`). -/
-def evalCatenaProgWords (prog : CatenaProg) (defName : String) (inputs : List UInt64) : CM (List UInt64) := do
-  let defsMap := buildDefsMap prog
-  let (term, tys) ← lookupKernel prog defsMap defName
-  let n := tys.foldl (fun acc t => match t with | some r => acc + r.wordCount | none => acc) 0
-  if inputs.length != n then
-    throw (.graph s!"`{defName}` takes {n} runtime input words, given {inputs.length}")
-  let args ← bindKernelInputs evalBackend tys inputs
-  let outs ← walkTerm defsMap evalBackend defName term args 0
-  runtimeOutputs defName outs
+/-- Evaluate the compiled definition `defName` with C and IEEE-754 arithmetic, on memory `mem`. The
+tests compare the lowered regions with this. -/
+def evalCatenaProgMem (prog : CatenaProg) (defName : String) (inputs : List UInt64) (mem : CellMem)
+    (allowRamDeref : Bool := true) : CM (List UInt64 × CellMem) := do
+  let k ← lookupKernel prog defName
+  if inputs.length != k.words then
+    throw (.graph s!"`{defName}` takes {k.words} runtime input words, given {inputs.length}")
+  let k ← if allowRamDeref then k.withGrain else pure k
+  (k.run (evalBackend allowRamDeref) inputs).run mem
+
+/-- `evalCatenaProgMem` for a definition that does not touch memory. -/
+def evalCatenaProgWords (prog : CatenaProg) (defName : String) (inputs : List UInt64) : CM (List UInt64) :=
+  (evalCatenaProgMem prog defName inputs {} (allowRamDeref := false)).map (·.1)
 
 end Dsig.Compiler.CatenaLower

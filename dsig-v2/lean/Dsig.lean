@@ -320,6 +320,7 @@ import Dsig.DarkCoord.DirectPayout
 import Dsig.DarkCoord.OrderLock
 import Dsig.Tactics
 import Dsig.Compiler.WRegion
+import Dsig.Compiler.WRegionOpt
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser
 import Dsig.Compiler.FutamuraWordMembrane
