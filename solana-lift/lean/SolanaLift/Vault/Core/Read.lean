@@ -322,13 +322,58 @@ theorem entryAt_ok {u : UInt64} : (entryAt e).on p = .ok u ↔ ∃ x, e.on p = .
   · rintro ⟨_, ⟨_, ⟨x, hx, rfl⟩, rfl⟩, rfl⟩; exact ⟨x, hx, by rw [entry_addr]; congr 1; simp only [v, dat, V, queue]; omega⟩
   · rintro ⟨x, hx, rfl⟩; exact ⟨_, ⟨_, ⟨x, hx, rfl⟩, rfl⟩, by rw [entry_addr]; congr 1; simp only [v, dat, V, queue]; omega⟩
 
+theorem unless_on {x y : Ex} {s : Act} : (Act.unless op x y s).on c p = (x.on p).bind fun a => (y.on p).bind fun b => if evalJcc64 op a b then .ok p else s.on c p := rfl
+
+theorem on_unless {s : Act} : (Act.all (.unless op a b s :: as)).on c p = .ok q ↔ ∃ x, a.on p = .ok x ∧ ∃ y, b.on p = .ok y ∧
+    ((evalJcc64 op x y = true ∧ (Act.all as).on c p = .ok q) ∨ (evalJcc64 op x y = false ∧ (Act.all (s :: as)).on c p = .ok q)) := by
+  rw [all_cons_on, bind_ok_iff]
+  simp only [unless_on, bind_ok_iff]
+  constructor
+  · rintro ⟨r, ⟨x, hx, y, hy, e⟩, h⟩
+    refine ⟨x, hx, y, hy, ?_⟩
+    cases hc : evalJcc64 op x y with
+    | true => rw [hc] at e; cases e; exact .inl ⟨rfl, h⟩
+    | false => rw [hc] at e; exact .inr ⟨rfl, by rw [all_cons_on, show s.on c p = .ok r from e]; exact h⟩
+  · rintro ⟨x, hx, y, hy, ⟨hc, h⟩ | ⟨hc, h⟩⟩
+    · exact ⟨p, ⟨x, hx, y, hy, by rw [hc]; rfl⟩, h⟩
+    · rw [all_cons_on, bind_ok_iff] at h
+      obtain ⟨r, e, h⟩ := h
+      exact ⟨r, ⟨x, hx, y, hy, by rw [hc]; exact e⟩, h⟩
+
+theorem on_set8 : (Act.all (.set 8 e :: as)).on c p = .ok q ↔ ∃ v, e.on p = .ok v ∧ (Act.all as).on c { p with r8 := v } = .ok q := by
+  rw [all_cons_on, bind_ok_iff]
+  show (∃ a, (if 6 ≤ 8 ∧ 8 ≤ 9 then (e.on p).bind fun v => .ok (p.set 8 v) else .stuck) = .ok a ∧ _) ↔ _
+  simp only [show (6 ≤ 8 ∧ 8 ≤ 9) = True by simp, ite_true, bind_ok_iff, ok_inj]
+  exact ⟨fun ⟨_, ⟨v, hv, rfl⟩, h⟩ => ⟨v, hv, h⟩, fun ⟨v, hv, h⟩ => ⟨_, ⟨v, hv, rfl⟩, h⟩⟩
+
+theorem on_loop {s : Act} : (Act.all (.loop 8 s :: as)).on c p = .ok q ↔ ∃ r, timesOn (s.on c) 8 p.r8.toNat p = .ok r ∧ (Act.all as).on c r = .ok q := by
+  rw [all_cons_on, bind_ok_iff]
+  exact Iff.rfl
+
+theorem reg6_ok {v : UInt64} : (Ex.reg 6).on p = .ok v ↔ p.r6 = v := ok_inj
+
+/-- A word of the input at an address that is known. -/
+theorem on_putR {j m : Nat} (hr : p.heap 64 = some (ia m)) (h9 : p.r9 = ha 0) (hj : 8 * j < 32768) (h : m + j < 2 ^ 29) :
+    (Act.all (putR j e :: as)).on c p = .ok q ↔ ∃ v, e.on p = .ok v ∧ m + j < p.size ∧ (Act.all as).on c { p with inp := put1 p.inp (m + j) v } = .ok q := by
+  have a : (plus (Core.h 64) (n (8 * j))).on p = .ok (ia (m + j)) := by
+    rw [plus_ok]
+    refine ⟨ia m, (h_ok h9 (by decide)).2 hr, _, n_ok.2 rfl, ?_⟩
+    unfold ia; rw [← UInt64.ofNat_add]; congr 1; omega
+  rw [all_cons_on]
+  show (((plus (Core.h 64) (n (8 * j))).on p).bind fun a => (e.on p).bind fun v => p.put a v).bind _ = _ ↔ _
+  simp only [a, Res.bind_ok, Pic.put, place_ia h]
+  cases e.on p with
+  | ok v => simp only [Res.bind_ok, ok_inj, exists_eq_left']; by_cases k : m + j < p.size <;> simp [k, Res.bind]
+  | refuse => simp [Res.bind]
+  | stuck => simp [Res.bind]
+
 /-- Where the parts of an input are, as numbers. -/
 macro "places" l:(Lean.Parser.Tactic.location)? : tactic =>
   `(tactic| simp only [v, dat, key, owner, lamports, dataLen, V, A1, R, C, room, vaultWords, recordWords, exitsMost, nodeWords, queue, Nat.reduceAdd, Nat.reduceMul] $[$l]?)
 
 /-- Take a list of acts that is `ok` apart, from the front: the comparisons as facts, the words left as `put1`s. -/
 macro "parts" "[" ls:Lean.Parser.Tactic.simpLemma,* "]" "at" h:ident : tactic =>
-  `(tactic| simp (disch := first | assumption | rfl | omega) only [on_seq, on_four, on_nil, on_need, on_same, on_putW, on_bump, on_set7, on_putAt7, on_all, on_put7, on_putH, on_hash, h_ok, e7_ok, entryAt_ok, fresh, absorb,
+  `(tactic| simp (disch := first | assumption | rfl | omega) only [on_seq, on_four, on_nil, on_need, on_same, on_putW, on_bump, on_set7, on_putAt7, on_all, on_put7, on_putH, on_hash, on_set8, on_loop, on_putR, reg6_ok, h_ok, e7_ok, entryAt_ok, fresh, absorb,
     hashed_low, hashed_high, dgOf_dgWord, put1_ne, put1_eq, Option.some.injEq, Nat.reduceAdd, Nat.reduceMul,
     w_ok, n_ok, lit_ok, plus_ok, minus_ok, imm_ok, x_ok, at7_ok, reg7_ok, ex_and_eq, ex_and_eq2, ex_and_eq3, exists_eq_left',
     cmp_lt, cmp_le, cmp_gt, cmp_ge, cmp_ne, Nat.add_zero, List.cons_append, List.nil_append, $ls,*] at $h:ident)

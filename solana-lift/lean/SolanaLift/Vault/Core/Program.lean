@@ -180,50 +180,58 @@ def opener (k : Nat) : Ex := w (dat C + 13 + k)
 
 /-- One entry, at `r7`, into the digest; then `r7` is at the next. -/
 def takeOne : Act := .all
-  [absorb fun k => e7 k, absorb fun k => e7 (8 + k),
-    absorb fun k => if k = 0 then n 1 else if k = 1 then e7 12 else n 0,
+  [absorb fun k => e7 k, absorb fun k => e7 (8 + k), four fun k => putH (4 + k) (if k = 0 then n 1 else if k = 1 then e7 12 else n 0), .call fCompress,
     .set 7 (.imm .add (.reg 7) 128),
     .unless .ne (.reg 7) (n (inputBase + 8 * v (64 + 16 * queue))) (.set 7 (n (inputBase + 8 * v 64)))]
 
+/-- Word `j` of the exit's place in the record, whose address is heap word 64. -/
+def putR (j : Nat) (e : Ex) : Act := .put (plus (h 64) (n (8 * j))) e
+
+/-- An exit to who settles is to who opened the check. -/
+def toSettler : Act := .unless .ne (e7 0) (n (settler.getD 0 0)) <| .unless .ne (e7 1) (n (settler.getD 1 0)) <| .unless .ne (e7 2) (n (settler.getD 2 0)) <|
+  .unless .ne (e7 3) (n (settler.getD 3 0)) (four fun k => putR k (opener k))
+
 /-- One exit, at `r7`: into the digest, the record (its place at heap word 64) and the sum (word 65). -/
-def payOne : Act := .all <|
+def payDigest : List Act :=
   [.unless .eq (e7 5) (n 0) (same (e7 5) (n 3)), .need .lt (e7 4) (n (2 ^ 60)),
     absorb fun k => e7 k, absorb fun k => e7 (6 + k),
-    absorb fun k => if k = 0 then n 2 else if k = 1 then e7 4 else if k = 2 then e7 5 else n 0,
-    putH 65 (plus (h 65) (e7 4)), .need .lt (h 65) (n (2 ^ 61))] ++
-  (List.range 4).map (fun k => .put (plus (h 64) (n (8 * k))) (e7 k)) ++
-  [((List.range 4).foldr (fun k (b : Act) => .unless .ne (e7 k) (n (settler.getD k 0)) b)
-      (four fun k => .put (plus (h 64) (n (8 * k))) (opener k))),
-    .put (plus (h 64) (n 32)) (e7 4), .put (plus (h 64) (n 40)) (n 1),
-    putH 64 (plus (h 64) (n 64)), .set 7 (.imm .add (.reg 7) 80)]
+    four fun k => putH (4 + k) (if k = 0 then n 2 else if k = 1 then e7 4 else if k = 2 then e7 5 else n 0), .call fCompress,
+    putH 65 (plus (h 65) (e7 4)), .need .lt (h 65) (n (2 ^ 61))]
+def payRecord : List Act :=
+  [four fun k => putR k (e7 k), toSettler, putR 4 (e7 4), putR 5 (n 1), putH 64 (plus (h 64) (n 64)), .set 7 (.imm .add (.reg 7) 80)]
+def payOne : Act := .all (payDigest ++ payRecord)
 
-def settleF : Act := .all
+def settleChecks : List Act :=
   [ same (w 0) (n 4), .need .le (x 3) (n exitsMost), same (x 0) (plus (n 24) (.bin .add (.imm .lsh (x 3) 6) (.imm .lsh (x 3) 4))),
     -- the program's address, after the exits
     .set 7 (plus (plus (.reg 6) (n 8)) (x 0)),
-    .all ([V, R].map fun a => four fun k => same (w (owner a + k)) (e7 k)),
-    same (w (dataLen V)) (n (8 * vaultWords)), same (w (v 0)) (n tagVault), same (w (v 1)) (n 0), isClock A1,
+    four fun k => same (w (owner V + k)) (.at_ 7 (.ofNat (8 * k))), four fun k => same (w (owner R + k)) (.at_ 7 (.ofNat (8 * k))) ]
+def settleAccounts : List Act :=
+  [ same (w (dataLen V)) (n (8 * vaultWords)), same (w (v 0)) (n tagVault), same (w (v 1)) (n 0), isClock A1,
     same (w (dataLen R)) (n (8 * recordWords)), same (w (dat R)) (n 0),
     -- the check: by the program the vault names, whole, of its circuit
-    sameW (owner C) (v 12), .need .ge (w (dataLen C)) (n (8 * 56)), same (w (dat C)) (n 2), sameW (dat C + 1) (v 16),
-    -- the statement: a run from the start that ended well, from the vault's root, of its ledger, with nothing left to be claimed
-    .all ([(0, 0), (1, 0), (2, 0), (3, 2 ^ 32), (10, 0), (20, 0), (21, 0), (22, 0), (23, 0)].map fun (i, c) => same (st i) (n c)),
+    sameW (owner C) (v 12), .need .ge (w (dataLen C)) (n (8 * 56)), same (w (dat C)) (n 2), sameW (dat C + 1) (v 16) ]
+/-- The statement: a run from the start that ended well, from the vault's root, of its ledger, with nothing left to be claimed. -/
+def settleStatement : List Act :=
+  [ same (st 0) (n 0), same (st 1) (n 0), same (st 2) (n 0), same (st 3) (n (2 ^ 32)), same (st 10) (n 0), four fun k => same (st (20 + k)) (n 0),
     four fun k => same (st (4 + k)) (w (v (4 + k))), four fun k => same (st (15 + k)) (w (v (8 + k))),
     .need .ge (x 2) (w (v 25)), .need .le (x 2) (w (v 24)),
     -- nothing is left behind that has waited longer than the window
-    .unless .eq (x 2) (w (v 24)) (.seq (.set 7 (entryAt (x 2))) (.need .le (w (dat A1)) (plus (e7 13) (w (v 20))))),
-    -- the entries taken are the statement's
-    fresh, .set 7 (entryAt (w (v 25))), .set 8 (minus (x 2) (w (v 25))), .loop 8 takeOne,
-    four fun k => same (h k) (st (24 + k)),
-    -- and the exits
-    fresh, putH 64 (n (inputBase + 8 * (dat R + 16))), putH 65 (n 0), .set 7 (.imm .add (.reg 6) 32), .set 8 (x 3), .loop 8 payOne,
-    four fun k => same (h k) (st (28 + k)),
-    -- the lamports of the entries taken
+    .unless .eq (x 2) (w (v 24)) (.seq (.set 7 (entryAt (x 2))) (.need .le (w (dat A1)) (plus (e7 13) (w (v 20))))) ]
+/-- The entries taken are the statement's. -/
+def settleTakes : List Act := [ fresh, .set 7 (entryAt (w (v 25))), .set 8 (minus (x 2) (w (v 25))), .loop 8 takeOne, four fun k => same (h k) (st (24 + k)) ]
+/-- And the exits. -/
+def settlePays : List Act :=
+  [ fresh, putH 64 (n (inputBase + 8 * (dat R + 16))), putH 65 (n 0), .set 7 (.imm .add (.reg 6) 32), .set 8 (x 3), .loop 8 payOne, four fun k => same (h k) (st (28 + k)) ]
+def settleSums : List Act :=
+  [ -- the lamports of the entries taken
     .unless .eq (x 2) (w (v 25)) (.seq (.set 7 (entryAt (minus (x 2) (n 1)))) (putW (v 27) (e7 14))),
-    bump (v 29) (h 65), .need .le (plus (w (v 29)) (w (v 32))) (w (v 27)),
-    putW (dat R) (n tagRecord), four fun k => putW (dat R + 1 + k) (w (key V + k)), putW (dat R + 5) (w (v 28)), putW (dat R + 6) (x 3),
+    bump (v 29) (h 65), .need .le (plus (w (v 29)) (w (v 32))) (w (v 27)) ]
+def settleWrites : List Act :=
+  [ putW (dat R) (n tagRecord), four fun k => putW (dat R + 1 + k) (w (key V + k)), putW (dat R + 5) (w (v 28)), putW (dat R + 6) (x 3),
     putW (dat R + 7) (x 3), four fun k => putW (dat R + 8 + k) (opener k),
     four fun k => putW (v (4 + k)) (st (11 + k)), putW (v 25) (x 2), bump (v 28) (n 1), putW (v 23) (w (dat A1)) ]
+def settleF : Act := .all (settleChecks ++ (settleAccounts ++ (settleStatement ++ (settleTakes ++ (settlePays ++ (settleSums ++ settleWrites))))))
 
 /-! ### Paying
 
