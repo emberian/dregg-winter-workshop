@@ -140,4 +140,64 @@ theorem slotsIn_le_blocksIn {w : Nat → Bool} {l : List Nat} {a b : Nat}
       · rw [ite_eq_right (fun h => hw h.2)]; omega
     · rw [slotsIn_empty w (by omega)]; exact Nat.zero_le _
 
+/-! ## Chain growth -/
+
+/-- Messages between honest producers arrive within `delay` slots. `len t` is the length of the longest honest chain
+published by slot `t`, and `w` the slots honest producers win: the winner of slot `t` has seen everything honest up to
+`t - delay` and publishes a block on a chain at least that long. -/
+structure Delivery (delay : Nat) (w : Nat → Bool) (len : Nat → Nat) : Prop where
+  delay_pos : 0 < delay
+  keeps : ∀ t, len t ≤ len (t + 1)
+  extends_seen : ∀ t, delay ≤ t → w t = true → len (t - delay) + 1 ≤ len t
+
+/-- Slot `t` is won, and none of the `delay - 1` slots before it: its winner has seen every earlier honest block. -/
+def isolated (delay : Nat) (w : Nat → Bool) (t : Nat) : Bool :=
+  w t && (List.range delay).all fun i => decide (i = 0) || !w (t - i)
+
+theorem slotsIn_quiet {w : Nat → Bool} {a b c : Nat} (hbc : b ≤ c) (h : ∀ t, b ≤ t → t < c → w t = false) :
+    slotsIn w a c = slotsIn w a b := by
+  induction c with
+  | zero => rw [show b = 0 by omega]
+  | succ c ih =>
+    by_cases e : b = c + 1
+    · rw [e]
+    · rw [slotsIn_succ, ih (by omega) fun t h1 h2 => h t h1 (by omega), ite_eq_right (by simp [h c (by omega)])]
+      rfl
+
+theorem Delivery.mono {delay : Nat} {w : Nat → Bool} {len : Nat → Nat} (d : Delivery delay w len) {a b : Nat}
+    (h : a ≤ b) : len a ≤ len b := by
+  induction b with
+  | zero => rw [show a = 0 by omega]; exact Nat.le_refl _
+  | succ b ih =>
+    by_cases e : a = b + 1
+    · rw [e]; exact Nat.le_refl _
+    · exact Nat.le_trans (ih (by omega)) (d.keeps b)
+
+/-- **Chain growth.** From slot `t₀` to slot `T` the honest chain grows by a block for every isolated honest slot from
+`t₀ + delay` on. -/
+theorem chain_growth {delay : Nat} {w : Nat → Bool} {len : Nat → Nat} (d : Delivery delay w len) {t₀ T : Nat}
+    (h : t₀ ≤ T) : len t₀ + slotsIn (isolated delay w) (t₀ + delay) (T + 1) ≤ len T := by
+  have hd := d.delay_pos
+  induction T using Nat.strongRecOn with
+  | ind T ih =>
+    by_cases early : T < t₀ + delay
+    · rw [slotsIn_empty _ (by omega)]; exact d.mono h
+    · obtain ⟨S, rfl⟩ : ∃ S, T = S + 1 := ⟨T - 1, by omega⟩
+      rw [slotsIn_succ]
+      by_cases iso : isolated delay w (S + 1) = true
+      · rw [ite_eq_left ⟨by omega, iso⟩]
+        simp only [isolated, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.or_eq_true, decide_eq_true_eq,
+          Bool.not_eq_true'] at iso
+        have quiet : slotsIn (isolated delay w) (t₀ + delay) (S + 1) =
+            slotsIn (isolated delay w) (t₀ + delay) (S + 1 - delay + 1) := by
+          refine slotsIn_quiet (by omega) fun t h1 h2 => ?_
+          have := (iso.2 (S + 1 - t) (by omega)).resolve_left (by omega)
+          rw [show S + 1 - (S + 1 - t) = t by omega] at this
+          simp [isolated, this]
+        have h1 := ih (S + 1 - delay) (by omega) (by omega)
+        have h2 := d.extends_seen (S + 1) (by omega) iso.1
+        omega
+      · rw [ite_eq_right fun x => iso x.2]
+        exact Nat.le_trans (ih S (by omega) (by omega)) (d.keeps S)
+
 end PanZk.Zkvm.Samasika
