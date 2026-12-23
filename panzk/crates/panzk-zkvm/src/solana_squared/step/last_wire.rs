@@ -416,6 +416,8 @@ impl LastWireProof {
                 exports.resize(exports.len() + export_words(E::WORDS) - 1, 0);
             }
         }
+        // The last value's zero word is read by nothing, so it takes no row.
+        exports.pop();
         for row in Self::given(&t, &s)?.chunks(ROW_VALUES) {
             exports.resize(exports.len().next_multiple_of(STREAM_ROW), 0);
             exports.extend(row.as_flattened());

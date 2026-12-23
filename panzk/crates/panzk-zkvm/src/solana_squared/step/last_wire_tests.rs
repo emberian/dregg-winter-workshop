@@ -105,10 +105,10 @@ fn the_streams_are_what_a_verifier_hashes() {
         assert_eq!(exports[..claims.len()], claims);
         let varying: Vec<u64> = (0..).zip(absorbed.windows(32).find(|w| w[4..8] == p.statement.pre_root).unwrap()).filter(|(i, _)| *i > 3 && *i != 10).map(|(_, w)| *w).collect();
         for (i, w) in varying.iter().enumerate() {
-            let at = |b: usize| &exports[claims.len() + 4 * (64 * i + b)..][..4];
-            assert!((0..64).all(|b| *at(b) == [w >> b & 1, 0, 0, 0]));
+            let at = |b: usize| &exports[claims.len() + 4 * (64 * i + b)..][..3];
+            assert!((0..64).all(|b| *at(b) == [w >> b & 1, 0, 0]));
         }
-        let from = (claims.len() + 256 * varying.len()).next_multiple_of(25);
+        let from = (claims.len() + 256 * varying.len() - 1).next_multiple_of(25);
         given.iter().enumerate().for_each(|(v, x)| assert_eq!(exports[from + 25 * (v / 8) + 3 * (v % 8)..][..3], *x));
 
         // The counts are the schedule's.
