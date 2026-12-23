@@ -166,9 +166,84 @@ theorem on_loop7 {c : Nat → Pic → Res Pic} {p q : Pic} {s : Act} {as : List 
     (Act.all (.loop 7 s :: as)).on c p = .ok q ↔ ∃ r, timesOn (s.on c) 7 p.r7.toNat p = .ok r ∧ (Act.all as).on c r = .ok q := by
   rw [all_cons_on, bind_ok_iff]; exact Iff.rfl
 
+/-- No act changes how long the input is. -/
+theorem put_size {p q : Pic} {a u : UInt64} (h : p.put a u = .ok q) : q.size = p.size := by
+  unfold Pic.put at h
+  split at h
+  · split at h
+    · cases h; rfl
+    · cases h
+  · cases h; rfl
+  · cases h
+
+theorem times_size {f : Pic → Res Pic} (hf : ∀ p q, f p = .ok q → q.size = p.size) (r : Nat) : ∀ (n : Nat) (p q : Pic), timesOn f r n p = .ok q → q.size = p.size
+  | 0, _, _, h => by cases h; rfl
+  | n + 1, p, q, h => by
+    simp only [timesOn, bind_ok_iff] at h
+    obtain ⟨s, h1, v, -, h⟩ := h
+    have e1 := hf _ _ h1
+    have e2 := times_size hf r n _ _ h
+    exact e2.trans e1
+
+theorem on_size {c : Nat → Pic → Res Pic} (hc : ∀ f p q, c f p = .ok q → q.size = p.size) : ∀ (a : Act) (p q : Pic), a.on c p = .ok q → q.size = p.size
+  | .nop, _, _, h => by cases h; rfl
+  | .seq a b, p, q, h => by
+    obtain ⟨r, h1, h2⟩ := bind_ok_iff.1 h
+    exact (on_size hc b _ _ h2).trans (on_size hc a _ _ h1)
+  | .set r e, p, q, h => by
+    simp only [Act.on] at h
+    split at h
+    · obtain ⟨_, _, h⟩ := bind_ok_iff.1 h; cases h; rfl
+    · cases h
+  | .put a v, p, q, h => by
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    exact put_size h
+  | .putAt r o v, p, q, h => by
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    exact put_size h
+  | .need op x y, p, q, h => by obtain ⟨_, _, _, _, _, rfl⟩ := need_ok.1 h; rfl
+  | .unless op x y b, p, q, h => by
+    rw [unless_on] at h
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+    split at h
+    · cases h; rfl
+    · exact on_size hc b _ _ h
+  | .loop r b, p, q, h => by
+    simp only [Act.on] at h
+    split at h
+    · obtain ⟨_, _, h⟩ := bind_ok_iff.1 h
+      exact times_size (on_size hc b) r _ _ _ h
+    · cases h
+  | .call f, p, q, h => hc f p q h
+
+theorem handled_size (f : Nat) (p q : Pic) (h : handled f p = .ok q) : q.size = p.size := by
+  unfold handled at h
+  split at h
+  · split at h
+    · obtain ⟨t, ht, h⟩ := bind_ok_iff.1 h
+      cases h
+      show t.size = p.size
+      refine on_size (c := callsOn) (fun f p q h => ?_) _ _ _ ht
+      unfold callsOn at h
+      split at h
+      · unfold hashOn at h
+        split at h
+        · split at h
+          · cases h; rfl
+          · cases h
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
+theorem main_size {p q : Pic} (h : mainF.on handled p = .ok q) : q.size = p.size := on_size handled_size _ _ _ h
+
 /-- **What the program accepts, on words**: the instruction's first word names a handler, and it accepts, `r6` being at the instruction's data. -/
 theorem main_ok {p q : Pic} (sized : Sized p.inp) (h : mainF.on handled p = .ok q) :
-    ∃ (k : Nat) (a : Act) (r t : Pic), k = acct p.inp (p.inp 0).toNat ∧ k < 2 ^ 27 ∧ (p.inp (k + 1)).toNat < 8 ∧ handlers[(p.inp (k + 1)).toNat]? = some a ∧
+    ∃ (k : Nat) (a : Act) (r t : Pic), k = acct p.inp (p.inp 0).toNat ∧ k < 2 ^ 26 ∧ (p.inp (k + 1)).toNat < 8 ∧ handlers[(p.inp (k + 1)).toNat]? = some a ∧ k + 1 < p.size ∧
       r.inp = p.inp ∧ r.size = p.size ∧ r.r6 = ia k ∧ r.r9 = ha 0 ∧ a.on callsOn r = .ok t ∧ q.inp = t.inp ∧ q.size = t.size := by
   unfold mainF at h
   rw [List.cons_append, List.cons_append, List.cons_append, List.cons_append, List.nil_append] at h
@@ -207,7 +282,7 @@ theorem main_ok {p q : Pic} (sized : Sized p.inp) (h : mainF.on handled p = .ok 
   rw [on_set (by decide)] at h
   obtain ⟨op, h2, h⟩ := h
   rw [x_ok (p := r.set 9 (.ofNat heapBase)) (k := k) r4 (by decide) (by omega)] at h2
-  obtain ⟨-, h2⟩ := h2
+  obtain ⟨sz, h2⟩ := h2
   have h2 : r.inp (k + 1) = op := h2
   rw [on_need] at h
   obtain ⟨o', ho, _, hn, lt, h⟩ := h
@@ -229,7 +304,7 @@ theorem main_ok {p q : Pic} (sized : Sized p.inp) (h : mainF.on handled p = .ok 
     cases hq
     rw [show 1 + op.toNat - 1 = op.toNat by omega] at ha'
     rw [← r1] at hk ⊢
-    exact ⟨k, a, (r.set 9 (.ofNat heapBase)).set 8 op, t, hk, by omega, by rw [h2]; exact lt, by rw [h2]; exact ha', rfl, r2, r4, rfl, ht, rfl, rfl⟩
+    exact ⟨k, a, (r.set 9 (.ofNat heapBase)).set 8 op, t, hk, by omega, by rw [h2]; exact lt, by rw [h2]; exact ha', r2 ▸ sz, rfl, r2, r4, rfl, ht, rfl, rfl⟩
 
 /-! ## The machine -/
 
@@ -275,28 +350,28 @@ theorem Sim.start {vm : VmState} (B : Begins vm) : Sim vm (stOf vm) := ⟨B.regs
 theorem main_says {vm : VmState} (B : Begins vm) : Says Pic.Of (mainF.on handled (picOf vm)) (evalMain program (stOf vm)) :=
   Act.on_sound (fun f p s h => handled_sound f p s h) mainF (picOf_of B)
 
-/-- **A run of the emitted program that ends with success is a handler's acceptance.** `stuck`, which `on` gives where it does not know a word or an address, is not
-ruled out for every input here, so it is a case of its own. -/
-theorem run_ok {out : Assembled} (built : build = .ok out) {vm v : VmState} {fuel : Nat} (B : Begins vm) (sized : Sized (inputOf vm))
-    (h : runFuel out.prog defaultSyscallHandler fuel vm = .halt .ok v) : v.getReg 0 = 0 ∧ (mainF.on handled (picOf vm) = .stuck ∨
-    ∃ (k : Nat) (a : Act) (r t : Pic), k = acct (inputOf vm) (inputOf vm 0).toNat ∧ k < 2 ^ 27 ∧ (inputOf vm (k + 1)).toNat < 8 ∧ handlers[(inputOf vm (k + 1)).toNat]? = some a ∧
-      r.inp = inputOf vm ∧ r.r6 = ia k ∧ r.r9 = ha 0 ∧ a.on callsOn r = .ok t ∧ ∀ i, i < t.size → inputOf v i = t.inp i) := by
+/-- **A run of the emitted program that ends with success is a handler's acceptance**, where the words leave no question open (`Whole.open_question`: they never do). -/
+theorem run_ok {out : Assembled} (built : build = .ok out) {vm v : VmState} {fuel : Nat} (B : Begins vm) (sized : Sized (inputOf vm)) (free : mainF.on handled (picOf vm) ≠ .stuck)
+    (h : runFuel out.prog defaultSyscallHandler fuel vm = .halt .ok v) : v.getReg 0 = 0 ∧
+    ∃ (k : Nat) (a : Act) (r t : Pic), k = acct (inputOf vm) (inputOf vm 0).toNat ∧ k < 2 ^ 26 ∧ (inputOf vm (k + 1)).toNat < 8 ∧ handlers[(inputOf vm (k + 1)).toNat]? = some a ∧
+      r.inp = inputOf vm ∧ r.r6 = ia k ∧ r.r9 = ha 0 ∧ a.on callsOn r = .ok t ∧ ∀ i, i ≤ k + 1 → inputOf v i = t.inp i := by
   have P := build_is built
   obtain ⟨e, he, -, S, z⟩ := (accepts_iff P program_fine (by decide) (Sim.start B) B.pc B.frames).1 fuel v h
   refine ⟨z, ?_⟩
   have M := main_says B
   rw [he] at M
   cases hm : mainF.on handled (picOf vm) with
-  | stuck => exact .inl rfl
+  | stuck => exact absurd hm free
   | refuse => rw [hm] at M; cases M
   | ok q =>
     rw [hm] at M
     obtain ⟨e', h1, R⟩ := M
     cases h1
-    obtain ⟨k, a, r, t, h1, h2, h3, h4, h5, -, h7, h8, h9, h10, h11⟩ := main_ok (p := picOf vm) sized hm
-    refine .inr ⟨k, a, r, t, h1, h2, h3, h4, h5, h7, h8, h9, fun i hi => ?_⟩
+    have sq : q.size = (picOf vm).size := main_size hm
+    obtain ⟨k, a, r, t, h1, h2, h3, h4, sz, h5, -, h7, h8, h9, h10, h11⟩ := main_ok (p := picOf vm) sized hm
+    refine ⟨k, a, r, t, h1, h2, h3, h4, h5, h7, h8, h9, fun i hi => ?_⟩
     unfold inputOf
-    rw [S.mem, R.word i (by rw [h11]; exact hi), h10]
+    rw [S.mem, R.word i (by rw [sq]; omega), h10]
 
 /-- **Where the words are accepted and the units are there, the run ends with success.** -/
 theorem run_accepts {out : Assembled} (built : build = .ok out) {vm : VmState} {q : Pic} (B : Begins vm) (h : mainF.on handled (picOf vm) = .ok q)

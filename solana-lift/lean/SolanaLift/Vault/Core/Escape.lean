@@ -282,12 +282,10 @@ theorem keep_ok {p q : Pic} {y : Dg} {as : List Act} (h9 : p.r9 = ha 0) (hy : Di
   · intro j hj
     rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl
 
-/-- Up to the root: what the program checked before it writes. -/
-theorem escape_first {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 27)
-    (h : (Act.all (escapeRecord ++ (escapeClimb ++ escapeRoot))).on callsOn p = .ok q) :
-    q.inp = p.inp ∧ q.size = p.size ∧ q.r6 = p.r6 ∧ q.r9 = p.r9 ∧ dgF p.inp (v 4) = chain turbo (topOf p.inp k) := by
+/-- The record's digest. -/
+theorem record_ok {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 27) (h : (Act.all escapeRecord).on callsOn p = .ok q) :
+    Now p q (chain turbo (recOf p.inp k)) := by
   unfold escapeRecord at h
-  simp only [List.cons_append, List.nil_append] at h
   obtain ⟨a0, n0, h⟩ := fresh_ok h9 h
   obtain ⟨a1, n1, h⟩ := absorb_x (n0.r6.trans h6) (n0.r9.trans h9) n0.dig (by decide) (by omega) h
   have N1 := n0.trans n1; rw [n0.inp] at N1; clear n0 n1
@@ -300,8 +298,16 @@ theorem escape_first {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0)
   obtain ⟨a5, n5, h⟩ := absorb_x (N4.r6.trans h6) (N4.r9.trans h9) N4.dig (by decide) (by omega) h
   have N5 := N4.trans n5; rw [N4.inp] at N5; clear N4 n5
   obtain ⟨r, n6, h⟩ := absorb_x (N5.r6.trans h6) (N5.r9.trans h9) N5.dig (by decide) (by omega) h
-  have N : Now p r (chain turbo (recOf p.inp k)) := by have := N5.trans n6; rw [N5.inp] at this; exact this
-  clear N5 n6
+  cases on_nil.1 h
+  have := N5.trans n6; rw [N5.inp] at this; exact this
+
+/-- Up to the root: what the program checked before it writes. -/
+theorem escape_first {p q : Pic} {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 27)
+    (h : (Act.all (escapeRecord ++ (escapeClimb ++ escapeRoot))).on callsOn p = .ok q) :
+    q.inp = p.inp ∧ q.size = p.size ∧ q.r6 = p.r6 ∧ q.r9 = p.r9 ∧ dgF p.inp (v 4) = chain turbo (topOf p.inp k) := by
+  rw [on_append] at h
+  obtain ⟨r, h1, h⟩ := h
+  have N := record_ok h6 h9 hk h1
   -- the climb
   rw [on_append] at h
   obtain ⟨s, h2, h⟩ := h

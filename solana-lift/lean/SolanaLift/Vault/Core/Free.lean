@@ -381,7 +381,29 @@ theorem past_exits {k : Nat} {m l : UInt64} (hk : k < 2 ^ 27) (hm : m.toNat ≤ 
   rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_add, a, b, ia_nat (by omega), ia_nat (by omega), UInt64.toNat_ofNat', UInt64.toNat_ofNat']
   simp only [inputBase]; omega
 
-theorem settle_free {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 26) (after : 7814 ≤ k) : settleF.on callsOn p ≠ .stuck := fun h => by
+/-- What the lengths of the accounts are, where the first comparisons hold. -/
+theorem settle_lens {q : Pic} {k : Nat} (h6 : p.r6 = ia k) (hk : k < 2 ^ 26) (h : (Act.all (settleChecks ++ (settleAccounts ++ settleStatement))).on callsOn p = .ok q) :
+    p.inp 0 = .ofNat 4 ∧ p.inp 11 = .ofNat 16896 ∧ p.inp 3415 = .ofNat 40 ∧ p.inp 4712 = .ofNat 4224 := by
+  simp only [on_append] at h
+  obtain ⟨r, h1, s, h2, -⟩ := h
+  have r1 : r.inp = p.inp ∧ p.inp 0 = .ofNat 4 := by
+    unfold settleChecks settleShape settleOwners at h1
+    places at h1
+    parts [] at h1
+    try simp only [and_assoc] at h1
+    split_ands h1
+    subst h1
+    exact ⟨rfl, Eq.symm (by assumption)⟩
+  unfold settleAccounts isClock sameW at h2
+  places at h2
+  parts [] at h2
+  try simp only [and_assoc] at h2
+  split_ands h2
+  rw [r1.1] at *
+  exact ⟨r1.2, Eq.symm (by assumption), Eq.symm (by assumption), Eq.symm (by assumption)⟩
+
+theorem settle_free {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 ^ 26)
+    (far_ : p.inp 0 = .ofNat 4 → p.inp 11 = .ofNat 16896 → p.inp 3415 = .ofNat 40 → p.inp 4712 = .ofNat 4224 → 7814 ≤ k) : settleF.on callsOn p ≠ .stuck := fun h => by
   have first : ∀ {r}, (Act.all settleShape).on callsOn p = .ok r → r = { p with r7 := ia (k + 4 + 10 * (p.inp (k + 3)).toNat) } ∧ (p.inp (k + 3)).toNat ≤ 64 := fun {r} h1 => by
     unfold settleShape at h1
     places at h1
@@ -428,7 +450,9 @@ theorem settle_free {k : Nat} (h6 : p.r6 = ia k) (h9 : p.r9 = ha 0) (hk : k < 2 
     unfold settleStatement st at h
     places at h
     never [] at h
-  · obtain ⟨a1, -, a3, a4, most, -, -, -, lo, -⟩ := settle_first h6 (by omega) h1
+  · obtain ⟨l0, l1, l2, l3⟩ := settle_lens h6 hk h1
+    have after := far_ l0 l1 l2 l3
+    obtain ⟨a1, -, a3, a4, most, -, -, -, lo, -⟩ := settle_first h6 (by omega) h1
     clear h1
     replace a3 := a3.trans h6
     replace a4 := a4.trans h9

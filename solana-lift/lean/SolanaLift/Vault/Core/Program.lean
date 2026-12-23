@@ -17,6 +17,12 @@ It calls neither the runtime nor another program:
 * an account of the ledger leaves a frozen vault once: the places paid are a sorted list of nodes, one account each, and a place is paid by
   putting its node between two neighbours (`escape`).
 
+What a run of it does is in `Whole`: each successful run is a step of the model's port (`PanZk.Zkvm.SolanaSquared.Book.Boundary`).
+
+**What it lacks.** A batch settles on a last proof alone: no committee signs, and what that proof does not cover nobody checks. Today it covers the runs and the claim batch of a batch's
+check and neither the transcript's hashing nor the opening (`docs/notes/last-proof.md`), so a vault that people pay into has to wait for the rest. Deposits and exits are of lamports: there are no
+messages, calls or accounts with data. Of a frozen vault's ledger only Solana accounts leave; one under a verifier key stays (`Moves.leave` in the model).
+
 ## The input
 
 Word `i` is the 8 bytes at `0x400000000 + 8 i`. Word 0 is the number of accounts; an account whose data is `d` words (8 bytes each) takes `d + 1292`: flags, address
