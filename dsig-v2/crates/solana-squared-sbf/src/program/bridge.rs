@@ -179,8 +179,15 @@ pub(super) fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> Progr
         return Err(BAD);
     }
     let (data, back) = data.split_at(58);
-    let v = live(id, vault)?;
     let (amount, to): (u64, &Digest50) = (rd_u64(data, 0), data[8..].try_into().expect("50 bytes"));
+    let back = if back.is_empty() { &to[..32] } else { back };
+    enqueue(id, payer, vault, record, amount, to, back.try_into().expect("32 bytes"))?;
+    Transfer { from: payer, to: vault, lamports: amount }.invoke()
+}
+
+/// Record the vault's next deposit, whose lamports the caller moves in: its number.
+pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView, record: &mut AccountView, amount: u64, to: &Digest50, back: &[u8; 32]) -> Result<u64, ProgramError> {
+    let v = live(id, vault)?;
     if amount == 0 || (v[V_EXECUTION..] != [0; 32] && to[32..] != [0; 18]) {
         return Err(BAD);
     }
@@ -189,22 +196,22 @@ pub(super) fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> Progr
     let chain = deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to);
     let at = index.to_le_bytes();
     create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], DEPOSIT_LEN, DEPOSIT_LEN)?;
-    Transfer { from: payer, to: vault, lamports: amount }.invoke()?;
     {
         let mut r = record.try_borrow_mut()?;
         r[..8].copy_from_slice(DEPOSIT_SEED);
         r[D_INDEX..D_AMOUNT].copy_from_slice(&at);
-        r[D_AMOUNT..D_CHAIN].copy_from_slice(data);
+        wr_u64(&mut r, D_AMOUNT, amount);
+        r[D_TO..D_CHAIN].copy_from_slice(to);
         r[D_CHAIN..D_SUM].copy_from_slice(&chain);
         wr_u64(&mut r, D_SUM, sum);
-        r[D_BACK..D_PAYER].copy_from_slice(if back.is_empty() { &to[..32] } else { back });
+        r[D_BACK..D_PAYER].copy_from_slice(back);
         r[D_PAYER..].copy_from_slice(payer.address().as_ref());
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
     v[V_CHAIN..V_DEPOSITED].copy_from_slice(&chain);
     wr_u64(&mut v, V_DEPOSITED, sum);
-    Ok(())
+    Ok(index)
 }
 
 /// The record of a deposit of this vault: its bytes, if its address says that it is.
@@ -424,9 +431,25 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 #[inline(never)]
 fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [vault, batch, recipient, payer] = a else { return Err(BAD) };
-    if data.len() != 20 + 32 * EXIT_DEPTH || recipient.address() == vault.address() || recipient.address() == batch.address() {
+    if data.len() != CLAIM_DATA || recipient.address() == vault.address() || recipient.address() == batch.address() {
         return Err(BAD);
     }
+    let to = *recipient.address().as_array();
+    let (amount, left) = take_exit(id, vault, batch, payer, data, |b, is| [to, SETTLER].iter().any(|name| paid_to(b, name) == to && is(name)))?;
+    vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
+    credit(recipient, amount)?;
+    if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
+}
+
+/// Batch, exit index, amount, path.
+pub(super) const CLAIM_DATA: usize = 20 + 32 * EXIT_DEPTH;
+
+/// Mark one exit of a settled batch claimed: its lamports, which the caller moves out, and what the batch still has to pay. `may` is given
+/// the batch's record and a test of whether the exit is addressed to a name.
+pub(super) fn take_exit(
+    id: &Address, vault: &mut AccountView, batch: &mut AccountView, payer: &AccountView, data: &[u8],
+    may: impl FnOnce(&[u8; BATCH_LEN], &dyn Fn(&[u8; 32]) -> bool) -> bool,
+) -> Result<(u64, u64), ProgramError> {
     let v = vault_of(id, vault)?;
     let (seq, index, amount) = (rd_u64(data, 0), rd_u32(data, 8), rd_u64(data, 12));
     let own = Address::find_program_address(&[BATCH_SEED, vault.address().as_ref(), &data[..8]], id).0;
@@ -440,12 +463,11 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         let mut b = batch.try_borrow_mut()?;
         let b: &mut [u8; BATCH_LEN] = (&mut *b).try_into().map_err(|_| STATE)?;
         let (byte, bit) = (B_CLAIMED + index as usize / 8, 1 << (index % 8));
-        let to = recipient.address().as_array();
         let is = |name: &[u8; 32]| {
             let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, name, amount);
-            paid_to(b, name) == *to && exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_SETTLER]
+            exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_SETTLER]
         };
-        if !(is(to) || is(&SETTLER)) || b[byte] & bit != 0 || payer.address().as_ref() != &b[B_PAYER..B_LEFT] {
+        if !may(b, &is) || b[byte] & bit != 0 || payer.address().as_ref() != &b[B_PAYER..B_LEFT] {
             return Err(STATE);
         }
         b[byte] |= bit;
@@ -458,9 +480,7 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(ProgramError::InsufficientFunds);
     }
     wr_u64(&mut vault.try_borrow_mut()?, V_CLAIMED, claimed);
-    vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
-    credit(recipient, amount)?;
-    if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
+    Ok((amount, left))
 }
 
 /// Data: the next committee's body, the signatures' instruction, the present roster. Accounts:
