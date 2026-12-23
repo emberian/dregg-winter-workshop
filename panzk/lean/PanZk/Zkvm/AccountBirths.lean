@@ -38,7 +38,6 @@ variable {L K A : Type} [DecidableEq L] [DecidableEq K]
 def genesis (top : L) : World L K (Option A) where
   slot l _ := if l = top then some ⟨none, .here none⟩ else none
   air _ _ := none
-  next _ := 0
   dead _ := false
 
 /-- The rule: nothing comes to be at an address that is not there. What is there, empty or not, may become anything the run says. -/
@@ -126,7 +125,7 @@ theorem Reads.step (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {s : 
         exact (congrArg Prod.fst e).symm.trans (first x mx)
       · exact r.2 _ _ _ ((others _ _ m).2 a)
   | born l k c alive free fit => exact absurd rfl fit
-  | leave l d k m c a b e => exact moves (.leave w l d k m c a b e)
+  | leave l d i k m c a b e f => exact moves (.leave w l d i k m c a b e f)
   | arrive d i k c a b e => exact moves (.arrive w d i k c a b e)
   | bounce d i k c a b e => exact moves (.bounce w d i k c a b e)
   | lift d i k c a b => exact moves (.lift w d i k c a b)

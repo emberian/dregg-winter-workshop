@@ -9,7 +9,8 @@ Layers are Solana, an instance settled on it, an instance settled on that, and s
 account may leave the layer it was born on for one further down, be changed there, and come back.
 
 **Where it is.** Each layer has at an address nothing, an account, or a *shell*: what is left of an account that went down, in the hands of
-the bridge, so that no program can change it or make another account there. A departure has a number, of the instance it goes to. The
+the bridge, so that no program can change it or make another account there. A departure has a number that no other to that instance has while it is away
+(`Under.fresh`, `own_number_is_fresh`). The
 shell keeps the number and the account wears it below (`Slot.mark`); on its way, in either direction, it is in the air under that number.
 What comes home names the number, and only the shell with that number takes it.
 
@@ -50,8 +51,6 @@ structure World (L K C : Type) where
   slot : L → K → Option (Slot L C)
   /-- Departure `i` to the instance `d`, on its way: whether it is coming home, the address and the account. -/
   air : L → Nat → Option (Bool × K × C)
-  /-- Departures to an instance so far. -/
-  next : L → Nat
   /-- The instance is dead: it settles no more. -/
   dead : L → Bool
 
@@ -81,12 +80,10 @@ inductive Step (Runs : List (Change K C) → Prop) (depth : L → Nat) (may : L 
       Step Runs depth may w { w with slot := ran w.slot l rs }
   | born (w : World L K C) (l : L) (k : K) (c : C) (alive : w.dead l = false) (free : w.slot l k = none) (fit : may l none c) :
       Step Runs depth may w { w with slot := upd w.slot l k (some ⟨none, .here c⟩) }
-  /-- The bridge of `l` takes the account from its program. -/
-  | leave (w : World L K C) (l d : L) (k : K) (m : Option Nat) (c : C) (alive : w.dead l = false ∧ w.dead d = false) (deeper : depth l < depth d)
-      (at_ : w.slot l k = some ⟨m, .here c⟩) :
-      Step Runs depth may w
-        { w with slot := upd w.slot l k (some ⟨m, .away d (w.next d)⟩), air := upd w.air d (w.next d) (some (false, k, c))
-                 next := fun x => if x = d then w.next d + 1 else w.next x }
+  /-- The bridge of `l` takes the account from its program. It goes under a number that no other is away under. -/
+  | leave (w : World L K C) (l d : L) (i : Nat) (k : K) (m : Option Nat) (c : C) (alive : w.dead l = false ∧ w.dead d = false) (deeper : depth l < depth d)
+      (at_ : w.slot l k = some ⟨m, .here c⟩) (fresh : ∀ l' k' m', w.slot l' k' ≠ some ⟨m', .away d i⟩) :
+      Step Runs depth may w { w with slot := upd w.slot l k (some ⟨m, .away d i⟩), air := upd w.air d i (some (false, k, c)) }
   | arrive (w : World L K C) (d : L) (i : Nat) (k : K) (c : C) (alive : w.dead d = false) (from_ : w.air d i = some (false, k, c))
       (free : w.slot d k = none) :
       Step Runs depth may w { w with slot := upd w.slot d k (some ⟨some i, .here c⟩), air := upd w.air d i none }
@@ -113,7 +110,7 @@ inductive Step (Runs : List (Change K C) → Prop) (depth : L → Nat) (may : L 
 /-- **Shells and what they stand for are one to one.** -/
 structure Inv (depth : L → Nat) (w : World L K C) : Prop where
   /-- What a shell stands for is in the air or below, under its number. -/
-  stands : ∀ l k m d i, w.slot l k = some ⟨m, .away d i⟩ → depth l < depth d ∧ i < w.next d ∧
+  stands : ∀ l k m d i, w.slot l k = some ⟨m, .away d i⟩ → depth l < depth d ∧
     ((∃ b c, w.air d i = some (b, k, c)) ∨ ∃ st, w.slot d k = some ⟨some i, st⟩)
   /-- A number has one shell. -/
   one : ∀ l k m l' k' m' d i, w.slot l k = some ⟨m, .away d i⟩ → w.slot l' k' = some ⟨m', .away d i⟩ → l = l' ∧ k = k'
@@ -193,8 +190,8 @@ theorem Inv.contents (h : Inv depth w) {s : L → K → Option (Slot L C)}
     · rw [h] at e; cases e
   constructor <;> dsimp only
   · intro l k m d i e
-    obtain ⟨a, b, c⟩ := h.stands l k m d i (back e)
-    refine ⟨a, b, c.imp_right fun ⟨st, e⟩ => ?_⟩
+    obtain ⟨a, c⟩ := h.stands l k m d i (back e)
+    refine ⟨a, c.imp_right fun ⟨st, e⟩ => ?_⟩
     rcases q d k with h | ⟨_, _, c', h, h'⟩
     · exact ⟨st, h.trans e⟩
     · rw [h] at e; cases e; exact ⟨_, h'⟩
@@ -209,21 +206,19 @@ theorem Inv.contents (h : Inv depth w) {s : L → K → Option (Slot L C)}
     obtain ⟨a, l, m, e⟩ := h.below d k i st e
     exact ⟨a, l, m, forth e⟩
 
-theorem Inv.leaves (h : Inv depth w) {l d : L} {k : K} {m : Option Nat} {c : C} (deeper : depth l < depth d)
-    (at_ : w.slot l k = some ⟨m, .here c⟩) :
-    Inv depth { w with slot := upd w.slot l k (some ⟨m, .away d (w.next d)⟩), air := upd w.air d (w.next d) (some (false, k, c))
-                       next := fun x => if x = d then w.next d + 1 else w.next x } := by
+theorem Inv.leaves (h : Inv depth w) {l d : L} {i : Nat} {k : K} {m : Option Nat} {c : C} (deeper : depth l < depth d)
+    (at_ : w.slot l k = some ⟨m, .here c⟩) (new : ∀ l' k' m', w.slot l' k' ≠ some ⟨m', .away d i⟩) :
+    Inv depth { w with slot := upd w.slot l k (some ⟨m, .away d i⟩), air := upd w.air d i (some (false, k, c)) } := by
   obtain ⟨h1, h2, h3, h4⟩ := h
-  have new : ∀ l' k' m', w.slot l' k' ≠ some ⟨m', .away d (w.next d)⟩ := fun l' k' m' e => by have := (h1 _ _ _ _ _ e).2.1; omega
   constructor <;> dsimp only
   · intro l' k' m' d' i' e
     by_cases q : l' = l ∧ k' = k
     · obtain ⟨rfl, rfl⟩ := q
       rw [upd_same] at e; cases e
-      exact ⟨deeper, by simp, .inl ⟨_, _, upd_same ..⟩⟩
+      exact ⟨deeper, .inl ⟨_, _, upd_same ..⟩⟩
     · rw [upd_other q] at e
-      obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e
-      refine ⟨a, by split <;> (try subst_vars) <;> omega, ?_⟩
+      obtain ⟨a, r⟩ := h1 _ _ _ _ _ e
+      refine ⟨a, ?_⟩
       rcases r with ⟨x, y, r⟩ | ⟨st, r⟩
       · refine .inl ⟨x, y, ?_⟩
         rw [upd_other]
@@ -238,7 +233,7 @@ theorem Inv.leaves (h : Inv depth w) {l d : L} {k : K} {m : Option Nat} {c : C} 
     have := h2 l₁ k₁ m₁ l₂ k₂ m₂ d' i'
     grind
   · intro d' i' b k' c' e
-    by_cases q : d' = d ∧ i' = w.next d
+    by_cases q : d' = d ∧ i' = i
     · obtain ⟨rfl, rfl⟩ := q
       rw [upd_same] at e; cases e; exact ⟨l, m, upd_same ..⟩
     · rw [upd_other q] at e
@@ -264,8 +259,8 @@ theorem Inv.lands (h : Inv depth w) {l d : L} {i : Nat} {k : K} {m : Option Nat}
       by_cases q : l' = l ∧ k' = k
       · obtain ⟨rfl, rfl⟩ := q; rw [upd_same] at e; cases e
       · rw [upd_other q] at e; exact ⟨e, by rintro ⟨rfl, rfl⟩; exact q (only _ _ _ e)⟩
-    obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e'.1
-    refine ⟨a, b, r.imp (fun ⟨x, y, r⟩ => ⟨x, y, by rw [upd_other e'.2]; exact r⟩) fun ⟨st, r⟩ => ?_⟩
+    obtain ⟨a, r⟩ := h1 _ _ _ _ _ e'.1
+    refine ⟨a, r.imp (fun ⟨x, y, r⟩ => ⟨x, y, by rw [upd_other e'.2]; exact r⟩) fun ⟨st, r⟩ => ?_⟩
     by_cases q : d' = l ∧ k' = k
     · obtain ⟨rfl, rfl⟩ := q
       rw [shell] at r; cases r; exact ⟨_, upd_same ..⟩
@@ -319,13 +314,13 @@ theorem Inv.escapes (h : Inv depth w) {l d : L} {i : Nat} {k : K} {m : Option Na
   constructor <;> dsimp only
   · intro l' k' m' d' i' e
     obtain ⟨ne, e⟩ := was e
-    have key : depth l' < depth d' ∧ i' < w.next d' ∧
+    have key : depth l' < depth d' ∧
         ((∃ b c, w.air d' i' = some (b, k', c)) ∨ ∃ st, w.slot d' k' = some ⟨some i', st⟩) := by
       rcases e with ⟨rfl, rfl, _, rfl⟩ | ⟨_, _, e⟩
-      · obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ at_; exact ⟨by omega, b, r⟩
+      · obtain ⟨a, r⟩ := h1 _ _ _ _ _ at_; exact ⟨by omega, r⟩
       · exact h1 _ _ _ _ _ e
-    obtain ⟨a, b, r⟩ := key
-    refine ⟨a, b, r.imp_right fun ⟨st', r⟩ => ?_⟩
+    obtain ⟨a, r⟩ := key
+    refine ⟨a, r.imp_right fun ⟨st', r⟩ => ?_⟩
     by_cases q : d' = l ∧ k' = k
     · obtain ⟨rfl, rfl⟩ := q
       rw [shell] at r; cases r; exact ⟨_, upd_same ..⟩
@@ -359,8 +354,8 @@ theorem Inv.step (h : Inv depth w) (s : Step Runs depth may w w') : Inv depth w'
     constructor <;> dsimp only
     · intro l' k' m d i e
       have e : w.slot l' k' = some ⟨m, .away d i⟩ := by grind
-      obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e
-      refine ⟨a, b, r.imp_right fun ⟨st, r⟩ => ⟨st, ?_⟩⟩
+      obtain ⟨a, r⟩ := h1 _ _ _ _ _ e
+      refine ⟨a, r.imp_right fun ⟨st, r⟩ => ⟨st, ?_⟩⟩
       grind
     · grind
     · intro d i b k' c' e
@@ -369,14 +364,14 @@ theorem Inv.step (h : Inv depth w) (s : Step Runs depth may w w') : Inv depth w'
       have e : w.slot d k' = some ⟨some i, st⟩ := by grind
       obtain ⟨a, s⟩ := h4 _ _ _ _ e
       exact ⟨a, shell_stays s fun _ e => by rw [free] at e; cases e⟩
-  | leave l d k m c alive deeper at_ => exact h.leaves deeper at_
+  | leave l d i k m c alive deeper at_ fresh => exact h.leaves deeper at_ fresh
   | arrive d i k c alive from_ free =>
     obtain ⟨h1, h2, h3, h4⟩ := h
     constructor <;> dsimp only
     · intro l' k' m d' i' e
       have e' : w.slot l' k' = some ⟨m, .away d' i'⟩ := by grind
-      obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e'
-      refine ⟨a, b, ?_⟩
+      obtain ⟨a, r⟩ := h1 _ _ _ _ _ e'
+      refine ⟨a, ?_⟩
       by_cases q : d' = d ∧ i' = i
       · obtain ⟨rfl, rfl⟩ := q
         obtain ⟨l₂, m₂, s⟩ := h3 _ _ _ _ _ from_
@@ -400,8 +395,8 @@ theorem Inv.step (h : Inv depth w) (s : Step Runs depth may w w') : Inv depth w'
     obtain ⟨h1, h2, h3, h4⟩ := h
     constructor <;> dsimp only
     · intro l' k' m d' i' e
-      obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e
-      refine ⟨a, b, r.imp_left fun ⟨x, y, r⟩ => ?_⟩
+      obtain ⟨a, r⟩ := h1 _ _ _ _ _ e
+      refine ⟨a, r.imp_left fun ⟨x, y, r⟩ => ?_⟩
       by_cases q : d' = d ∧ i' = i
       · obtain ⟨rfl, rfl⟩ := q
         rw [from_] at r; cases r; exact ⟨_, _, upd_same ..⟩
@@ -421,8 +416,8 @@ theorem Inv.step (h : Inv depth w) (s : Step Runs depth may w w') : Inv depth w'
     constructor <;> dsimp only
     · intro l' k' m d' i' e
       have e' : w.slot l' k' = some ⟨m, .away d' i'⟩ := by grind
-      obtain ⟨a, b, r⟩ := h1 _ _ _ _ _ e'
-      refine ⟨a, b, ?_⟩
+      obtain ⟨a, r⟩ := h1 _ _ _ _ _ e'
+      refine ⟨a, ?_⟩
       by_cases q : d' = d ∧ i' = i
       · obtain ⟨rfl, rfl⟩ := q
         obtain ⟨_, rfl⟩ := h2 _ _ _ _ _ _ _ _ e' s₀
@@ -480,7 +475,7 @@ theorem one_place (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {l : L
       | inAir h => rw [there] at h; cases h
       | down h => rw [there] at h; cases h
     | away d i =>
-      obtain ⟨deeper, _, r⟩ := h.stands _ _ _ _ _ there
+      obtain ⟨deeper, r⟩ := h.stands _ _ _ _ _ there
       rcases r with ⟨b, c, r⟩ | ⟨st, r⟩
       · refine ⟨_, c, .inAir there r, fun p' c' a => ?_⟩
         cases a with
@@ -688,7 +683,7 @@ theorem Is.moves (h : Inv depth w) (s : Moves depth w w') {r : L × K} {x : C} (
     obtain ⟨born, p, a⟩ := a
     exact ⟨born, At.carry (w := w) (w' := { w with dead := fun x => x = d || w.dead x }) (G := fun _ _ => True) (fun _ _ _ _ e _ => ⟨_, .here e⟩) (fun _ _ _ _ _ _ _ e a _ => ⟨_, .inAir e a⟩)
       (fun _ _ _ _ _ _ _ _ e t _ ih _ => (ih trivial).imp fun _ ih => .down e t ih) a trivial⟩
-  | leave l d k m c alive deeper at_ =>
+  | leave l d i k m c alive deeper at_ fresh =>
     obtain ⟨⟨st, born⟩, p, a⟩ := a
     constructor
     · by_cases q : r.1 = l ∧ r.2 = k
@@ -710,7 +705,7 @@ theorem Is.moves (h : Inv depth w) (s : Moves depth w w') {r : L × K} {x : C} (
           · rintro ⟨rfl, rfl⟩; rw [at_] at e; cases e
         · dsimp only; rw [upd_other]
           · exact a
-          · rintro ⟨rfl, rfl⟩; have := (h.stands _ _ _ _ _ e).2.1; omega
+          · rintro ⟨rfl, rfl⟩; exact fresh _ _ _ e
       · intro l' k' m' d' i' st' p' c' e t a ih _
         obtain ⟨p, ih⟩ := ih trivial
         have ne : ¬ (l' = l ∧ k' = k) := by rintro ⟨rfl, rfl⟩; rw [at_] at e; cases e
@@ -1040,7 +1035,7 @@ theorem NoneBelow.step (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {
       obtain ⟨_, _, _, u⟩ := one_place inv' deep (old b)
       rw [(u _ _ a).2, ← (u _ _ a₁).2]
       exact nb r _ d ⟨⟨_, b⟩, _, a₀⟩
-  | leave l d k m c a b e => exact moves (.leave w l d k m c a b e)
+  | leave l d i k m c a b e f => exact moves (.leave w l d i k m c a b e f)
   | arrive d i k c a b e => exact moves (.arrive w d i k c a b e)
   | bounce d i k c a b e => exact moves (.bounce w d i k c a b e)
   | lift d i k c a b => exact moves (.lift w d i k c a b)
@@ -1059,6 +1054,27 @@ theorem one_account_an_address (h : Inv depth w) {N : Nat} (deep : ∀ l, depth 
   subst e; subst e'
   exact ⟨rfl, a.unique h deep a'⟩
 
+/-! ## Numbers -/
+
+/-- Every departure to `d` so far had a number less than `n d`. -/
+def Under (n : L → Nat) (w : World L K C) : Prop := ∀ l k m d i, w.slot l k = some ⟨m, .away d i⟩ → i < n d
+
+/-- An instance that counts its departures gives each a number of its own. -/
+theorem Under.fresh {n : L → Nat} (u : Under n w) (d : L) : ∀ l k m, w.slot l k ≠ some ⟨m, .away d (n d)⟩ :=
+  fun _ _ _ e => Nat.lt_irrefl _ (u _ _ _ _ _ e)
+
+/-- **The number an account has is number enough.** Where all that goes to `d` goes from one layer `l` (an instance is settled on one), and each
+goes under the number it came to `l` under, no other is away under it. So one number goes with an account all the way down, and the digest
+that has it is the same on every layer below the first. -/
+theorem own_number_is_fresh (h : Inv depth w) {l d : L} {k : K} {i : Nat} {c : C} (at_ : w.slot l k = some ⟨some i, .here c⟩)
+    (one_way : ∀ l' k' m' j, w.slot l' k' = some ⟨m', .away d j⟩ → l' = l ∧ m' = some j) : ∀ l' k' m', w.slot l' k' ≠ some ⟨m', .away d i⟩ := by
+  intro l' k' m' e
+  obtain ⟨rfl, rfl⟩ := one_way _ _ _ _ e
+  obtain ⟨_, x, m, s⟩ := h.below _ _ _ _ at_
+  obtain ⟨_, y, m₁, s'⟩ := h.below _ _ _ _ e
+  obtain ⟨_, rfl⟩ := h.one _ _ _ _ _ _ _ _ s s'
+  rw [at_] at e; cases e
+
 /-! ## Why the rules are what they are
 
 Two layers, one address, accounts that are numbers. -/
@@ -1066,7 +1082,7 @@ Two layers, one address, accounts that are numbers. -/
 namespace Example
 
 /-- Nothing anywhere. -/
-def nothing : World Nat Unit Nat := ⟨fun _ _ => none, fun _ _ => none, fun _ => 0, fun _ => false⟩
+def nothing : World Nat Unit Nat := ⟨fun _ _ => none, fun _ _ => none, fun _ => false⟩
 
 theorem nothing_inv : Inv id nothing := by
   constructor <;> intros <;> simp_all [nothing]
@@ -1090,7 +1106,6 @@ before it came, was never claimed. -/
 def waiting : World Nat Unit Nat where
   slot l _ := if l = 0 then some ⟨none, .away 1 0⟩ else if l = 1 then some ⟨some 0, .here 5⟩ else none
   air d i := if d = 1 ∧ i = 1 then some (true, (), 3) else none
-  next _ := 2
   dead _ := false
 
 /-- Without numbers the old exit takes the shell. The first layer then has what never left it, and the account still runs below. -/
@@ -1099,6 +1114,6 @@ def waiting : World Nat Unit Nat where
 
 end Example
 
-#assert_std_axioms Inv.step one_place one_root moving_changes_nothing a_run_is_a_run can_come_home NoneBelow.step one_account_an_address
+#assert_std_axioms Inv.step one_place one_root moving_changes_nothing a_run_is_a_run can_come_home NoneBelow.step one_account_an_address own_number_is_fresh
 
 end PanZk.Zkvm.AccountHomes
