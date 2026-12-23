@@ -402,8 +402,8 @@ impl Lanes {
     }
 
     /// `n` steps from `start`, lane `u` given the step's state and `inputs(u, attempt, state)`
-    /// (the declared inputs after the state); an attempt the step has no trace for is followed
-    /// by the next, up to 64.
+    /// (the declared inputs after the state), whose hash ports' outputs are written here; an attempt
+    /// the step has no trace for is followed by the next, up to 64.
     pub fn solve(tpl: &Template, start: Vec<u64>, n: usize, mut inputs: impl FnMut(usize, usize, &[u64]) -> Vec<u64>) -> Self {
         let (step, p) = (tpl.step(), tpl.step().program());
         let mut state = start.clone();
@@ -411,7 +411,8 @@ impl Lanes {
         for u in 0..n {
             let w = (0..64)
                 .find_map(|attempt| {
-                    let given: Vec<u64> = state.iter().copied().chain(inputs(u, attempt, &state)).collect();
+                    let mut given: Vec<u64> = state.iter().copied().chain(inputs(u, attempt, &state)).collect();
+                    step.fill_hashes(&mut given).ok()?;
                     let w = step.witness(&given).ok()?;
                     p.check(&state, &w).is_ok().then_some(w)
                 })

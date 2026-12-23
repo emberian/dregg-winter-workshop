@@ -17,9 +17,9 @@
 //! `SimdWordAndCo` over the lanes and, when the form has a constant-one lane word, one
 //! `AdjacentLinkCo` for the chain, the published words and the ends.
 //!
-//! The escrow: the step 6,074 words and 5,924 rows; `slab` 5,987 rows (the 63 fixed ports as
-//! rows) and 24,648 terms, a 2^13-word stride; `elim` and `lanes` 3,752 words, 3,665 rows and
-//! 18,413 terms, a 2^12-word stride, its 143 port positions all lane words. The elimination
+//! The escrow: `slab` 6,098 words, 6,007 rows (the 63 fixed ports as rows) and 24,717 terms, a
+//! 2^13-word stride; `elim` and `lanes` 3,766 words, 3,675 rows and 18,461 terms, a 2^12-word
+//! stride, its 147 port positions all lane words. The elimination
 //! removes the class's fixed one word, so `elim` and `lanes` have no link enable and prove the
 //! lanes' rows only; `slab` with `CLASS_LANES_LINKS=0` is the like-for-like before.
 //!
@@ -41,7 +41,6 @@
 mod lane_kit;
 
 use dsig_field::rng::XofRng;
-use dsig_slab::word_ops::WordCircuitBundle;
 use lane_kit::{Form, Lanes, Statement, Template, lanes_cost, prove, reps, sizes, table};
 use panzk_zkvm::word_ivc::cycle::{StepProgram, class_step};
 
@@ -50,13 +49,12 @@ fn artifact(file: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all panzk/class-steps panzk/class-lanes)"))
 }
 
-/// Class `name`'s step and how many declared inputs follow its state: the call's words, and the outputs of the class's
-/// hash ports (the escrow has one), which are inputs that are not published.
+/// Class `name`'s step and how many words a caller gives it after its state: the call's, among them the outputs of the
+/// class's hash ports (the escrow has one), which `Lanes::solve` writes.
 fn step(name: &str) -> (StepProgram, usize) {
     let (wprog, ports) = (artifact(&format!("{name}_step.wprog")), artifact(&format!("{name}_step.ports")));
-    let inputs = WordCircuitBundle::from_lean_wprg_bytes(&wprog).unwrap().input_words;
     let step = class_step(&wprog, &ports).unwrap();
-    let args = inputs - step.program().state_words();
+    let args = step.given_words() - step.program().state_words();
     (step, args)
 }
 
