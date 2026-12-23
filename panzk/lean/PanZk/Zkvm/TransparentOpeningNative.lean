@@ -73,20 +73,30 @@ def nodeOff (q s l : Nat) : Nat := leafOff F sh q s + leafSize F sh s + nodeSize
 /-- A message's blocks: of 17 words, and a last one of fewer. -/
 def blocksOf (n : Nat) : List Nat := List.replicate (n / 17) 17 ++ [n % 17]
 
+/-- A node's sponge: one block, under the domain byte `0x1B`. -/
+def nodeSponge : List Nat × Nat := ([nodeWords F], 0x1B)
+
+/-- A leaf's sponge in tree `s`: the fiber's symbols and the address word, under the domain byte `0x1A`. -/
+def leafSponge (s : Nat) : List Nat × Nat := (blocksOf (symWords F sh s + 1), 0x1A)
+
+/-- The sponges of a query in tree `s`: its leaf's, then those of the nodes on its way up. -/
+def stageSponges (s : Nat) : List (List Nat × Nat) := leafSponge F sh s :: List.replicate (pathLen sh s) (nodeSponge F)
+
 /-- **The trees' sponges**, in the order of stream 3: each with its blocks' words and its domain byte. -/
 def sponges : List (List Nat × Nat) :=
-  List.replicate (sh.folds.length * (2 ^ sh.canopy - 1)) ([nodeWords F], 0x1B) ++
-    (List.range sh.queries).flatMap fun _ => (List.range sh.folds.length).flatMap fun s =>
-      (blocksOf (symWords F sh s + 1), 0x1A) :: List.replicate (pathLen sh s) ([nodeWords F], 0x1B)
+  List.replicate (sh.folds.length * (2 ^ sh.canopy - 1)) (nodeSponge F) ++
+    (List.range sh.queries).flatMap fun _ => (List.range sh.folds.length).flatMap (stageSponges F sh)
 
 /-- The single words a query needs as values: the symbols of its first fiber, then each tree's leaf's address. -/
 def aliasCount : Nat := 2 ^ sh.folds.getD 0 0 + sh.folds.length
 
+/-- The words of stream 3 that query `q` needs alone. -/
+def queryAliases (q : Nat) : List Nat :=
+  ((List.range (2 ^ sh.folds.getD 0 0)).map fun u => leafOff F sh q 0 + u) ++
+    (List.range sh.folds.length).map fun s => leafOff F sh q s + symWords F sh s
+
 /-- **The words of stream 3 that the stream of single words holds**, in its order. -/
-def aliases : List Nat :=
-  (List.range sh.queries).flatMap fun q =>
-    ((List.range (2 ^ sh.folds.getD 0 0)).map fun u => leafOff F sh q 0 + u) ++
-      (List.range sh.folds.length).map fun s => leafOff F sh q s + symWords F sh s
+def aliases : List Nat := (List.range sh.queries).flatMap (queryAliases F sh)
 
 /-- The drawn words that are taken apart: the grinding word, the queries' words, and those that fill the last value. -/
 def drawnWords : Nat := F.words * ((sh.queries + F.words) / F.words)

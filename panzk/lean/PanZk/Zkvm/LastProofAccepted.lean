@@ -21,7 +21,7 @@ proof's (`Whole`):
 * a word of stream 5 is the word of stream 3 it is named for, alone in a value.
 
 `accepted_whole`: an accepted proof (`Dsig.LastProof.AcceptsH`, its opening taken as true of a table) is of such streams, but for the
-fifteen cases of the coins that `Dsig.LastProof.accepted_hashed` counts.
+fifteen cases of the coins that `Dsig.LastProof.accepted_hashed` counts (`Counted`).
 -/
 
 namespace PanZk.Zkvm.LastProofSteps
@@ -195,41 +195,45 @@ theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
     · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i + 2))).val = 0#64
       rw [e2, h0]; rfl
 
-/-- **An accepted last proof is of a binary proof that its verifier accepts**, or the coins fell in one of the fifteen cases of
-`Dsig.LastProof.accepted_hashed`, whose table names the theorem that counts each. The checks are those of a table of `2^k` rows whose
-wiring is `gateAt` and whose columns are `colsOf`; the opening is taken as true of `T`. -/
+/-- **The fifteen cases of the coins** that `Dsig.LastProof.accepted_hashed` counts, for the table of a circuit and its hashing: a combination
+by a coin that hides a difference, or a sum-check that passes on a claim that is not true. The table of `Dsig.LastProof.Hashed` names the
+theorem that counts each. -/
+def Counted (C : Circuit) (H : Hashing) (stmt : List Nat) (T : Nat → E) (c : CoinsH E) (pr : SentH E) : Prop :=
+  (valuesH C.nch (pubOf stmt) (colsOf C) c pr ≠ truthsH C.k C.nch T (colsOf C) c ∧
+    combine c.gamma (valuesH C.nch (pubOf stmt) (colsOf C) c pr) = combine c.gamma (truthsH C.k C.nch T (colsOf C) c)) ∨
+  (¬ Cells T (11 + C.k) ∧ mle (cellDefect T) c.tau = zero) ∨
+  (mle (cellDefect T) c.tau ≠ zero ∧ scRun pr.cells (fun _ => 6) [] zero c.z = some (evalMle (cellTerms T c.tau) c.z)) ∨
+  ((List.range 4).map pr.w ≠ wireTruths (gateAt C H) C.k c.toCoinsW ∧
+    combine c.nu ((List.range 4).map pr.w) = combine c.nu (wireTruths (gateAt C H) C.k c.toCoinsW)) ∨
+  (combine c.nu ((List.range 4).map pr.w) ≠ combine c.nu (wireTruths (gateAt C H) C.k c.toCoinsW) ∧
+    scRun pr.wires (fun _ => C.nch + 1) [] (combine c.nu ((List.range 4).map pr.w)) c.r2 =
+      some (evalMle (wireTerms C.nch T c.toCoinsW) c.r2)) ∨
+  ((List.range 12).map (fun j => pr.rd (j / 3) (j % 3)) ≠ readTruths T (gateAt C H) c.toCoinsW ∧
+    combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3)) = combine c.mu (readTruths T (gateAt C H) c.toCoinsW)) ∨
+  (combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3)) ≠ combine c.mu (readTruths T (gateAt C H) c.toCoinsW) ∧
+    scRun pr.reads (fun _ => 2) [] (combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3))) c.s =
+      some (evalMle (readTerms T (gateAt C H) C.k c.toCoinsW) c.s)) ∨
+  ((∃ r, r < 2 ^ C.k ∧ rowDefectR T (gateAt C H) c.beta r ≠ zero) ∧ mle (rowDefectR T (gateAt C H) c.beta) c.rho = zero) ∨
+  (mle (rowDefectR T (gateAt C H) c.beta) c.rho ≠ zero ∧
+    scRun pr.rows (fun _ => 4) [] zero c.r = some (evalMle (rowTermsR T (gateAt C H) c.beta c.rho) c.r)) ∨
+  ((∃ j, j < 16 ∧ pubDefect T c.beta (pubOf stmt) j ≠ zero) ∧ pubRowsE T c.beta c.xi = pubE c.beta c.xi (pubOf stmt)) ∨
+  (¬ WiredOn C.k (gateAt C H) (pubOf stmt) T ∧ Cells T (11 + C.k) ∧ (∀ r, r < 2 ^ C.k → rowDefectR T (gateAt C H) c.beta r = zero) ∧
+    ∀ j, j < 16 → pubDefect T c.beta (pubOf stmt) j = zero) ∨
+  ((∃ x, x < 2 ^ (11 + C.k) ∧ hashDefectL T c.lambda x ≠ zero) ∧
+    mle (fun y => hashDefectL T c.lambda (hCell C.k y)) c.tauh = zero) ∨
+  (mle (fun y => hashDefectL T c.lambda (hCell C.k y)) c.tauh ≠ zero ∧
+    scRun pr.hash (hashDeg C.k) [] zero c.zh = some (evalMle (hashTerms C.k T c.tauh c.lambda) c.zh)) ∨
+  ((∃ x, x < 2 ^ (11 + C.k) ∧ (hashDefect T x ≠ zero ∨ hashBit T x ≠ zero)) ∧
+    ∀ x, x < 2 ^ (11 + C.k) → hashDefectL T c.lambda x = zero) ∨
+  (∃ D R, (colsOf C) = some (D, R) ∧ ¬ Cols D R T ∧ mle (colsDefect D R T) c.kappa = zero)
+
+/-- **An accepted last proof is of a binary proof that its verifier accepts**, or the coins fell in one of the fifteen cases `Counted`. The
+checks are those of a table of `2^k` rows whose wiring is `gateAt` and whose columns are `colsOf`; the opening is taken as true of `T`. -/
 theorem accepted_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (hc : C.check progs = true)
     (hok : H.ok C.base C.k = true) (hpl : H.placed C = true) (stmt : List Nat) (T : Nat → E)
     (p : Nat) (hp : 81 < p) (hinj : ∀ a b : Nat, a < p → b < p → (natToRing a : E) = natToRing b → a = b)
     (hfix : Fixed C H T) (c : CoinsH E) (pr : SentH E) (h : AcceptsH C.k C.nch (pubOf stmt) (colsOf C) T c pr) :
-    Whole progs C H stmt (C.streams (memWord T)) ∨
-    (valuesH C.nch (pubOf stmt) (colsOf C) c pr ≠ truthsH C.k C.nch T (colsOf C) c ∧
-      combine c.gamma (valuesH C.nch (pubOf stmt) (colsOf C) c pr) = combine c.gamma (truthsH C.k C.nch T (colsOf C) c)) ∨
-    (¬ Cells T (11 + C.k) ∧ mle (cellDefect T) c.tau = zero) ∨
-    (mle (cellDefect T) c.tau ≠ zero ∧ scRun pr.cells (fun _ => 6) [] zero c.z = some (evalMle (cellTerms T c.tau) c.z)) ∨
-    ((List.range 4).map pr.w ≠ wireTruths (gateAt C H) C.k c.toCoinsW ∧
-      combine c.nu ((List.range 4).map pr.w) = combine c.nu (wireTruths (gateAt C H) C.k c.toCoinsW)) ∨
-    (combine c.nu ((List.range 4).map pr.w) ≠ combine c.nu (wireTruths (gateAt C H) C.k c.toCoinsW) ∧
-      scRun pr.wires (fun _ => C.nch + 1) [] (combine c.nu ((List.range 4).map pr.w)) c.r2 =
-        some (evalMle (wireTerms C.nch T c.toCoinsW) c.r2)) ∨
-    ((List.range 12).map (fun j => pr.rd (j / 3) (j % 3)) ≠ readTruths T (gateAt C H) c.toCoinsW ∧
-      combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3)) = combine c.mu (readTruths T (gateAt C H) c.toCoinsW)) ∨
-    (combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3)) ≠ combine c.mu (readTruths T (gateAt C H) c.toCoinsW) ∧
-      scRun pr.reads (fun _ => 2) [] (combine c.mu ((List.range 12).map fun j => pr.rd (j / 3) (j % 3))) c.s =
-        some (evalMle (readTerms T (gateAt C H) C.k c.toCoinsW) c.s)) ∨
-    ((∃ r, r < 2 ^ C.k ∧ rowDefectR T (gateAt C H) c.beta r ≠ zero) ∧ mle (rowDefectR T (gateAt C H) c.beta) c.rho = zero) ∨
-    (mle (rowDefectR T (gateAt C H) c.beta) c.rho ≠ zero ∧
-      scRun pr.rows (fun _ => 4) [] zero c.r = some (evalMle (rowTermsR T (gateAt C H) c.beta c.rho) c.r)) ∨
-    ((∃ j, j < 16 ∧ pubDefect T c.beta (pubOf stmt) j ≠ zero) ∧ pubRowsE T c.beta c.xi = pubE c.beta c.xi (pubOf stmt)) ∨
-    (¬ WiredOn C.k (gateAt C H) (pubOf stmt) T ∧ Cells T (11 + C.k) ∧ (∀ r, r < 2 ^ C.k → rowDefectR T (gateAt C H) c.beta r = zero) ∧
-      ∀ j, j < 16 → pubDefect T c.beta (pubOf stmt) j = zero) ∨
-    ((∃ x, x < 2 ^ (11 + C.k) ∧ hashDefectL T c.lambda x ≠ zero) ∧
-      mle (fun y => hashDefectL T c.lambda (hCell C.k y)) c.tauh = zero) ∨
-    (mle (fun y => hashDefectL T c.lambda (hCell C.k y)) c.tauh ≠ zero ∧
-      scRun pr.hash (hashDeg C.k) [] zero c.zh = some (evalMle (hashTerms C.k T c.tauh c.lambda) c.zh)) ∨
-    ((∃ x, x < 2 ^ (11 + C.k) ∧ (hashDefect T x ≠ zero ∨ hashBit T x ≠ zero)) ∧
-      ∀ x, x < 2 ^ (11 + C.k) → hashDefectL T c.lambda x = zero) ∨
-    (∃ D R, (colsOf C) = some (D, R) ∧ ¬ Cols D R T ∧ mle (colsDefect D R T) c.kappa = zero) :=
+    Whole progs C H stmt (C.streams (memWord T)) ∨ Counted C H stmt T c pr :=
   (accepted_hashed C.k C.nch (gateAt C H) (pubOf stmt) (colsOf C) T c pr h).imp_left fun ⟨hT, hw, hh, hcol⟩ =>
     whole_of_table progs C H hc hok hpl stmt T p hp hinj hfix hT hw hh hcol
 

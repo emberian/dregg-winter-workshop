@@ -416,6 +416,7 @@ def emit (dir : String) : IO Unit := do
   let H ← hashing dir sh
   let (C, count) := compile progs places.header words places.wiring H.layout H.rows (some start.cur.apos)
   unless C.check progs do throw (IO.userError "the rows do not say what the programs check")
+  unless C.lanes.map (·.1) == some start.cur.apos do throw (IO.userError "the lanes' rows are not of the opening's lanes")
   unless C.inOrder do throw (IO.userError "a row reads a later one")
   unless H.ok C.base C.k do throw (IO.userError "the rows' kinds are not the calls'")
   unless H.placed C do throw (IO.userError "a stream's word is not where its call has it")
