@@ -209,8 +209,10 @@ def emit (dir : String) : IO Unit := do
   let regs := book.regions
   unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
     throw (IO.userError "the widths of the fold's ports do not agree")
-  IO.FS.writeBinFile s!"{dir}/solana_squared_fold.semstate" (encodeStateBook book foldAbi)
-  IO.FS.writeFile s!"{dir}/digest.txt" (String.join ((SemVmBookDigest.bookDigest book).map SemVmBookDigest.hexByte) ++ "\n")
+  let bytes := encodeStateBook book foldAbi
+  IO.FS.writeBinFile s!"{dir}/solana_squared_fold.semstate" bytes
+  let digest := Dsig.Emit.turboShake256List bytes.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
+  IO.FS.writeFile s!"{dir}/digest.txt" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
   B.writePlans dir
   IO.println s!"fold: {book.srcs.length} regions, {at_.wiring.length} statement words of each child, bits from exports word {bitsAt}"
 
