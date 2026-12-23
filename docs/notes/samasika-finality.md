@@ -141,7 +141,7 @@ One key opens every order of a round, so a producer can leave an order out of it
 refuse a batch that omits an order it has seen? Not by what it alone has seen: an order sent to some members and not to others would then split
 the honest votes and fail the round, at the sender's will. A rule of this kind has to be on a public list that comes with the orders
 themselves, or members that list what they do not serve stall every round. The ledger has such a list: the vault's queue on Solana
-(`sealed_queue.rs`, Lean `SolanaSquaredBook/Mempool`), whose sealed entries every member reads in one order and a batch takes as they stand. An
-order that must not be skipped goes there. An order sent to a producer directly has no such promise, and for it a ticket's own key, which
+(`sealed_queue.rs`, Lean `SolanaSquaredBook/Mempool`). In a vault that takes its entries from it, Solana's order is the order, a sealed entry is
+opened once its place is final, and one that never landed stays shut. An order that must not be skipped goes there. An order sent to a producer directly has no such promise, and for it a ticket's own key, which
 reserved orders have, keeps a skipped order shut. So the certifiers' rule needs no new clause; what is missing is a ticket key for orders that
 are sent without a reservation.
