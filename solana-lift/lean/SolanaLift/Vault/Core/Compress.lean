@@ -164,7 +164,7 @@ theorem all_eval (callee : Nat → St → Option St) : ∀ (as bs : List Act) (s
     | none => rfl
     | some u => exact this u
 
-theorem four (g : Nat → BitVec 64) : dgAt ((List.range 4).map g) 0 = ⟨g 0, g 1, g 2, g 3⟩ := rfl
+theorem dgAt_four (g : Nat → BitVec 64) : dgAt ((List.range 4).map g) 0 = ⟨g 0, g 1, g 2, g 3⟩ := rfl
 
 /-- **A call of the compression**: the first four words become the digest of the eight. -/
 theorem compress_call {fs : List Act} {d f g : Nat} (hf : fs[f]? = some (compressF g)) (hg : fs[g]? = some roundF) {s : St} {b : UInt64}
@@ -215,7 +215,7 @@ theorem compress_call {fs : List Act} {d f g : Nat} (hf : fs[f]? = some (compres
     show dgIn t.mem.byte b 0 = _
     unfold dgIn
     rw [k 0 (by omega), k (0 + 1) (by omega), k (0 + 2) (by omega), k (0 + 3) (by omega)]
-    exact (four _).symm
+    exact (dgAt_four _).symm
 
 #assert_std_axioms round_is compress_call
 

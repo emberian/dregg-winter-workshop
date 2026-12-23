@@ -97,52 +97,6 @@ theorem prod_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f 
 
 /-! ## The program that is written -/
 
-theorem verify_cfg (ver : Version) (text : ByteArray) (entryPc : Nat) (cfg : AgaveConfig) (prog : VerifiedProgram)
-    (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) : prog.cfg = cfg ∧ prog.version = ver := by
-  dsimp only [verifyProgramWithConfig, bind, Except.bind, pure, Except.pure,
-    throw, throwThe, MonadExceptOf.throw] at h
-  split at h; · cases h
-  split at h; · cases h
-  split at h; · cases h
-  cases hdec : verifyDecodeLoopWithMode ver text (text.size / 8) 0
-      (Array.replicate (text.size / 8) none) ver.staticSyscalls with
-  | error e => rw [hdec] at h; cases h
-  | ok insns =>
-    rw [hdec] at h; dsimp only at h
-    cases hmk : verifyMarkLeadersLoopWithMode (text.size / 8) insns ver.staticSyscalls (text.size / 8) 0
-        (((Array.replicate (text.size / 8) false).set! 0 true).set! entryPc true) with
-    | error e => rw [hmk] at h; cases h
-    | ok leaders =>
-      rw [hmk] at h; injection h with hp; subst hp; exact ⟨rfl, rfl⟩
-
-/-- What `assemble` writes is the program it was given, with that read-only data. -/
-theorem assemble_is {fs : List Code} {ro : ByteArray} {out : Assembled} (h : assemble fs ro = .ok out)
-    (hok : fs.all Code.ok = true) : Is out.prog fs ∧ out.image.rodata.data = ro.data := by
-  unfold assemble at h
-  dsimp only at h
-  split at h
-  · cases h
-  · rename_i image hi
-    split at h
-    · cases h
-    · rename_i prog hp
-      split at h
-      · rename_i hc
-        injection h with h
-        subst h
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-        obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, -⟩, h5⟩ := hc
-        obtain ⟨hcfg, hver⟩ := verify_cfg _ _ _ _ _ hp
-        have iv : image.version = .v3 := hver.symm.trans h3
-        refine ⟨⟨h1, by rw [h2]; simp, h3, ?_, ?_, ?_, hok⟩, h5⟩
-        · show prog.cfg.enableStackFrameGaps = false
-          rw [hcfg]; simp [AgaveConfig.forElf, iv, Version.stackFrameGaps]
-        · show prog.cfg.stackFrameSize = 4096
-          rw [hcfg]; rfl
-        · show prog.cfg.maxCallDepth = 64
-          rw [hcfg]; rfl
-      · cases h
-
 namespace Tower
 
 theorem functions_ok : functions.all Code.ok = true := by decide +kernel
