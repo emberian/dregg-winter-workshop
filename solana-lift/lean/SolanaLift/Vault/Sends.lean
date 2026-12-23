@@ -789,7 +789,7 @@ section
 open OrderFill (tI tP tT term termsLen invoiceLen payeeLen oText oId expiry Filled)
 
 /-- The time, in seconds, that the runtime told. -/
-def Told (S : Runtime) (t : UInt64) : Prop := ∃ u u', S sysClock [.ofNat clockAt] u = some (0, u') ∧ u'.load .b8 (.ofNat (clockAt + 32)) = some t
+def TimeTold (S : Runtime) (t : UInt64) : Prop := ∃ u u', S sysClock [.ofNat clockAt] u = some (0, u') ∧ u'.load .b8 (.ofNat (clockAt + 32)) = some t
 
 theorem dg4_ne {x : Nat → UInt64} (h : ∃ j, j < 4 ∧ x j ≠ 0) : dg4 x ≠ Dg.zero := by
   obtain ⟨j, hj, ne⟩ := h
@@ -805,7 +805,7 @@ theorem dg4_ne {x : Nat → UInt64} (h : ∃ j, j < 4 ∧ x j ≠ 0) : dg4 x ≠
 theorem marked_ok {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (Hs : Hashes S K) {g0 g u g' : GuestMem} {D l : Nat} {A L : Nat → Nat} (B : Began g0 g 5 A L D l) (W : Whole g D l)
     (five : ∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) {ε : Env} (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L) (e0 : ε.g0 = g) {o : Trail} (R : Holds ε (regions 5 id) o.at_.sym u)
     (log : ∀ x ∈ o.at_.log, x.holds S ε (regions 5 id)) (evs : ∀ e ∈ o.evs, e.holds S ε (regions 5 id)) (r : Runs S statements o.at_.rest u g') (says : marks o = true) :
-    l = tP + payeeLen ∧ ∃ (k : Nat → UInt64) (t : UInt64), IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g g' (A 4) (A 0) D (D + l) k t ∧ Told S t ∧ (∀ e, expiry.val g = some e → t.toNat ≤ e.toNat) ∧
+    l = tP + payeeLen ∧ ∃ (k : Nat → UInt64) (t : UInt64), IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g g' (A 4) (A 0) D (D + l) k t ∧ TimeTold S t ∧ (∀ e, expiry.val g = some e → t.toNat ≤ e.toNat) ∧
       wd g (D + tI) = some (Kit.word "SSQINV01") ∧ dgIn g (D + term 192) ≠ Dg.zero ∧ dgIn g (D + term 256) ≠ Dg.zero ∧
       ∃ x, wd g (A 0 + aLamports) = some x ∧ ((V.new 15).val ε).toNat ≤ x.toNat := by
   have high := B.walked.high; have low := B.walked.low; have most := B.walked.most; simp only [maxLen] at most
@@ -1054,7 +1054,7 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
     (pos : ∀ e ∈ P.v.deposits, 0 < e.2) (slots : Slots S P) :
     c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
       Sent H Q N vault S g g' (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧
-      Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g g' (A 4) (A 0) D (D + l) k t ∧ Told S t ∧
+      Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g g' (A 4) (A 0) D (D + l) k t ∧ TimeTold S t ∧
       (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A fillWrites ∧ (∀ t, wd g tagAt = some t → wd g' tagAt = some t) ∧
       ∀ (d : Desk') (terms : Dg → Asks), d.v = P.v → terms (dg4 k) = asksOf g D → dg4 k ∉ d.records.map (·.1) →
         let i := invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)
@@ -1183,7 +1183,7 @@ theorem vault_fills_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T 
       ((at_ tagAt).val g = some (.ofNat OrderFill.opFill) → Whole g D l → (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
       (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P → c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
         Sent H Q N vault S g v.mem (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧
-        Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g v.mem (A 4) (A 0) D (D + l) k t ∧ Told S t ∧
+        Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g v.mem (A 4) (A 0) D (D + l) k t ∧ TimeTold S t ∧
         (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd v.mem (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g v.mem A fillWrites ∧
         ∀ (d : Desk') (terms : Dg → Asks), d.v = P.v → terms (dg4 k) = asksOf g D → dg4 k ∉ d.records.map (·.1) →
           let i := invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)
