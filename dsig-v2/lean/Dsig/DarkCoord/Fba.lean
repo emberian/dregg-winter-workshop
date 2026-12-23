@@ -10,7 +10,7 @@ Lean templates placed by `R1csPlace`:
 * `headCircuit`: the reference tick `d` (six bits) and one output wire holding it;
 * `orderCircuit`: one order. Its private opening (16-bit quantity, 6-bit tick, side, 16-bit
   fill, the owner key as two `u32` limbs, four salt words) is sealed to the public order digest
-  from the permuted header state of `(ORDER_TAG, epoch[0], epoch[1], slot)`; an empty quantity
+  under the header words `(ORDER_TAG, epoch[0], epoch[1], slot)`; an empty quantity
   forces the packed word to zero; the fill is at most the quantity; the key is the public note
   XOR `(packed << 16) | fill`; the fill is full when the order is strictly inside `d`, zero when it
   is strictly outside `d` or outside the public tick; and the running sums (filled per side,
@@ -29,8 +29,8 @@ the head's output and the previous order's outputs (constants `0` for the first)
 products of note bits with opening bits become constant multiples, so that the 39 note-bit
 products of an order cost no wires.
 
-Order parameters (`orderNumParams = 63`): `0..15` the permuted header state, `16..21` the digest
-limbs, `22 + b` bit `b < 39` of the note, `61` the note's bits from 39 up, `62` the public tick.
+Order parameters (`orderNumParams = 62`): `0..7` the header's `u32` limbs, `8..20` the digest limbs,
+`21 + b` bit `b < 39` of the note, `60` the note's bits from 39 up, `61` the public tick.
 Tail parameters: `0` the public volume, `1` the indicator `volume > 0`.
 -/
 
@@ -199,7 +199,7 @@ def tailCircuit : R1csCircuit :=
 
 /-! ## 3. The batch -/
 
-/-- One order's statement: the permuted header state of its seal, its digest limbs, its note. -/
+/-- One order's statement: the header limbs of its seal, its digest limbs, its note. -/
 structure OrderStmt where
   state : List Nat
   digest : List Nat

@@ -152,16 +152,42 @@ structure Placement where
   inputs : List R1csLin
   start : Nat
 
+/-- For each wire below `numWires`, the first step that writes it. -/
+def mulIndex (t : R1csTape) : Array (Option R1csMulStep) :=
+  t.muls.foldr (fun m ix => ix.setIfInBounds m.dst (some m)) (Array.replicate t.numWires none)
+
+/-- The index is the search it replaces. -/
+theorem mulIndex_getD (t : R1csTape) (j : Nat) (hj : j < t.numWires) :
+    (mulIndex t).getD j none = t.muls.find? (fun m => m.dst == j) := by
+  have key : ∀ ms : List R1csMulStep,
+      (ms.foldr (fun m ix => ix.setIfInBounds m.dst (some m))
+        (Array.replicate t.numWires none)).size = t.numWires ∧
+      (ms.foldr (fun m ix => ix.setIfInBounds m.dst (some m))
+        (Array.replicate t.numWires none)).getD j none = ms.find? (fun m => m.dst == j) := by
+    intro ms
+    induction ms with
+    | nil => simp [Array.getD_eq_getD_getElem?, hj]
+    | cons m ms ih =>
+      refine ⟨by rw [List.foldr_cons, Array.size_setIfInBounds, ih.1], ?_⟩
+      have h2 := ih.2
+      rw [Array.getD_eq_getD_getElem?] at h2
+      rw [List.foldr_cons, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds, ih.1,
+        List.find?_cons]
+      by_cases h : m.dst = j
+      · simp [h, hj]
+      · simp only [h, ite_false, beq_eq_false_iff_ne.mpr h, h2]
+  exact (key t.muls).2
+
 /-- The image of template wire `j`, given the images of the wires before it: a parameter's
     constant, an input's form, an inlined product, or the next fresh wire (`some` index). -/
-def imageOf (t : R1csTape) (p : Placement) (img : Array R1csLin) (next j : Nat) :
+def imageOf (ix : Array (Option R1csMulStep)) (p : Placement) (img : Array R1csLin) (next j : Nat) :
     R1csLin × Option Nat :=
   let f := fun i => img.getD i R1csLin.zero
   if j < p.params.length then (⟨p.params.getD j (Fp61.ofNat 0), []⟩, none)
   else if j < p.params.length + p.inputs.length then
     (p.inputs.getD (j - p.params.length) R1csLin.zero, none)
   else
-    match t.muls.find? (fun m => m.dst == j) with
+    match ix.getD j none with
     | some m =>
       let a := substLinL f m.a
       let b := substLinL f m.b
@@ -171,16 +197,16 @@ def imageOf (t : R1csTape) (p : Placement) (img : Array R1csLin) (next j : Nat) 
     | none => (R1csLin.wire next, some next)
 
 /-- One wire: push its image and fresh index. -/
-def imageStep (t : R1csTape) (p : Placement)
+def imageStep (ix : Array (Option R1csMulStep)) (p : Placement)
     (st : Array R1csLin × Array (Option Nat) × Nat) (j : Nat) :
     Array R1csLin × Array (Option Nat) × Nat :=
-  let r := imageOf t p st.1 st.2.2 j
+  let r := imageOf ix p st.1 st.2.2 j
   (st.1.push r.1, st.2.1.push r.2, match r.2 with | some _ => st.2.2 + 1 | none => st.2.2)
 
 /-- The images of every template wire (and of every parameter and input, whether or not the
     template has that many wires), the fresh index of each, and the next free target wire. -/
 def placeImages (t : R1csTape) (p : Placement) : Array R1csLin × Array (Option Nat) × Nat :=
-  (List.range (max t.numWires (p.params.length + p.inputs.length))).foldl (imageStep t p) (#[], #[], p.start)
+  (List.range (max t.numWires (p.params.length + p.inputs.length))).foldl (imageStep (mulIndex t) p) (#[], #[], p.start)
 
 /-- A placed template: its rows, seals and steps in target wires, and its fresh base wires. -/
 structure Placed where
@@ -217,37 +243,37 @@ theorem evalRows_place (t : R1csTape) (p : Placement) (w : Nat → Fp61) :
 
 /-! ### The images of parameters and inputs -/
 
-theorem imageStep_size (t : R1csTape) (p : Placement) :
+theorem imageStep_size (ix : Array (Option R1csMulStep)) (p : Placement) :
     ∀ (js : List Nat) (st : Array R1csLin × Array (Option Nat) × Nat),
-      (js.foldl (imageStep t p) st).1.size = st.1.size + js.length
+      (js.foldl (imageStep ix p) st).1.size = st.1.size + js.length
   | [], st => rfl
   | j :: js, st => by
-    rw [List.foldl_cons, imageStep_size t p js, List.length_cons]
+    rw [List.foldl_cons, imageStep_size ix p js, List.length_cons]
     simp only [imageStep, Array.size_push]
     omega
 
-theorem imageStep_keep (t : R1csTape) (p : Placement) (i : Nat) :
+theorem imageStep_keep (ix : Array (Option R1csMulStep)) (p : Placement) (i : Nat) :
     ∀ (js : List Nat) (st : Array R1csLin × Array (Option Nat) × Nat), i < st.1.size →
-      (js.foldl (imageStep t p) st).1.getD i R1csLin.zero = st.1.getD i R1csLin.zero
+      (js.foldl (imageStep ix p) st).1.getD i R1csLin.zero = st.1.getD i R1csLin.zero
   | [], _, _ => rfl
   | j :: js, st, hi => by
-    rw [List.foldl_cons, imageStep_keep t p i js _ (by simp only [imageStep, Array.size_push]; omega)]
+    rw [List.foldl_cons, imageStep_keep ix p i js _ (by simp only [imageStep, Array.size_push]; omega)]
     simp only [imageStep, Array.getD_eq_getD_getElem?, Array.getElem?_push]
     split
     · omega
     · rfl
 
-theorem imageFold_at (t : R1csTape) (p : Placement) (j : Nat) :
-    ∀ n, j < n → ((List.range n).foldl (imageStep t p) (#[], #[], p.start)).1.getD j R1csLin.zero =
-      (imageOf t p ((List.range j).foldl (imageStep t p) (#[], #[], p.start)).1
-        ((List.range j).foldl (imageStep t p) (#[], #[], p.start)).2.2 j).1
+theorem imageFold_at (ix : Array (Option R1csMulStep)) (p : Placement) (j : Nat) :
+    ∀ n, j < n → ((List.range n).foldl (imageStep ix p) (#[], #[], p.start)).1.getD j R1csLin.zero =
+      (imageOf ix p ((List.range j).foldl (imageStep ix p) (#[], #[], p.start)).1
+        ((List.range j).foldl (imageStep ix p) (#[], #[], p.start)).2.2 j).1
   | 0, h => absurd h (Nat.not_lt_zero _)
   | n + 1, h => by
-    have hsz : ((List.range n).foldl (imageStep t p) (#[], #[], p.start)).1.size = n := by
+    have hsz : ((List.range n).foldl (imageStep ix p) (#[], #[], p.start)).1.size = n := by
       rw [imageStep_size]; simp
     rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
     by_cases hjn : j < n
-    · rw [← imageFold_at t p j n hjn]
+    · rw [← imageFold_at ix p j n hjn]
       simp only [imageStep, Array.getD_eq_getD_getElem?, Array.getElem?_push]
       split
       · omega
@@ -259,8 +285,8 @@ theorem imageFold_at (t : R1csTape) (p : Placement) (j : Nat) :
 
 theorem placeImages_at (t : R1csTape) (p : Placement) (j : Nat)
     (hj : j < max t.numWires (p.params.length + p.inputs.length)) :
-    ∃ img next, (placeImages t p).1.getD j R1csLin.zero = (imageOf t p img next j).1 :=
-  ⟨_, _, imageFold_at t p j _ hj⟩
+    ∃ img next, (placeImages t p).1.getD j R1csLin.zero = (imageOf (mulIndex t) p img next j).1 :=
+  ⟨_, _, imageFold_at (mulIndex t) p j _ hj⟩
 
 /-- A parameter's image is its constant. -/
 theorem place_param (t : R1csTape) (p : Placement) (j : Nat)
