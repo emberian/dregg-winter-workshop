@@ -4,15 +4,19 @@
 //! mode on the uniform opening (`tab_escrow_sealed_receipt`).
 //!
 //! The receiver decides either from the bytes alone with the same
-//! registered keys. Two issuances of the same statement have the same
-//! length and differ in their bytes, and the carry is a function of the
+//! registered keys. Two issuances of the same statement differ in their
+//! bytes; their lengths differ only by the opening's query answers, whose
+//! number follows from the query positions the receiver draws itself
+//! ([`fixed_part`]). The carry is a function of the
 //! child's transcript only: a child issued from another seed gives the
 //! same statement another carry (`PanZk.Zkvm.CycleSeal.carry_eq_sim`).
 //!
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_terminal -- --nocapture
 //! ```
+use dsig_binfield::BinExt;
 use dsig_sheetpan::transition::prefix::Cycle;
+use dsig_slab::zk::ZkUniformOpening;
 use panzk_zkvm::bushel_host::TabState;
 use panzk_zkvm::word_ivc::cycle::tab_step;
 use std::time::Instant;
@@ -50,11 +54,11 @@ fn with_history(run: impl FnOnce(&Cycle, &History)) {
     let step = tab_step().unwrap();
     let initial = opened.cells().to_vec();
     let cycle = Cycle::register(step.program().clone(), initial.clone()).unwrap();
-    // Two settlements by the payee on the payer's behalf, then a third.
+    // Two settlements by the payee on the payer's behalf, then a third; each names the total settled so far.
     let calls: [[u64; 7]; 3] = [
         [0, 250, PAYEE, PAYER, 0, 1000, 3],
-        [0, 300, PAYEE, PAYER, 0, 1000, 3],
-        [0, 100, PAYEE, PAYER, 0, 1000, 3],
+        [0, 550, PAYEE, PAYER, 0, 1000, 3],
+        [0, 650, PAYEE, PAYER, 0, 1000, 3],
     ];
     let mut receipts = vec![cycle.leaf([50; 32]).unwrap()];
     let mut states = vec![opened.cells().to_vec()];
@@ -162,9 +166,24 @@ fn tab_escrow_terminal_receipt() {
     });
 }
 
+/// The bytes of a sealed receipt before its opening, and of the opening
+/// without its query answers. The openings of a tree share path nodes and
+/// repeated positions, so their number is a function of the query positions,
+/// which are the transcript's coins; everything else has a fixed length.
+fn fixed_part(sealed: &[u8]) -> (usize, usize) {
+    let at = sealed.windows(4).rposition(|w| w == b"ZKU1").expect("a uniform opening");
+    let mut opening = ZkUniformOpening::<BinExt>::from_bytes(&sealed[at..]).expect("the opening decodes");
+    for tree in &mut opening.pcs.openings {
+        tree.base_fibers.clear();
+        tree.ext_fibers.clear();
+        tree.siblings.clear();
+    }
+    (at, opening.to_bytes().len())
+}
+
 /// The third call sealed: a fresh receiver decides it from its bytes, the
 /// statement checks are ordinary assertions, and two sealings of different
-/// histories with the same statement have the same length and differ.
+/// histories with the same statement differ, with fixed parts of one length.
 #[test]
 fn tab_escrow_sealed_receipt() {
     with_history(|cycle, h| {
@@ -181,7 +200,7 @@ fn tab_escrow_sealed_receipt() {
         let other = cycle
             .advance_sealed(count(2), &second_again, &h.witnesses[2], [90; 32])
             .unwrap();
-        assert_eq!(sealed.len(), other.len());
+        assert_eq!(fixed_part(&sealed), fixed_part(&other));
         assert_ne!(sealed, other);
 
         let receiver =
