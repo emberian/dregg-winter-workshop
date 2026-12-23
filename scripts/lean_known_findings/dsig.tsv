@@ -1,0 +1,370 @@
+premise established only on a trivial instance	Dsig.Infer.SingleHop.Honest
+premise established only on a trivial instance	Dsig.Kripke.ParityProgress.Valid
+premise never established	Dsig.Automata.EncodingAwareNonExfil
+premise never established	Dsig.Automata.FinDetVpa.WF
+premise never established	Dsig.Automata.FinTransducer.WF
+premise never established	Dsig.Automata.Regex.Re.Respects
+premise never established	Dsig.Automata.StepRefSorts
+premise never established	Dsig.Bls12381.EndoG1
+premise never established	Dsig.Bls12381.InG1
+premise never established	Dsig.Bls12381.Pt.OnCurve
+premise never established	Dsig.CallTree.Authorization.Authorized
+premise never established	Dsig.CallTree.Authorization.viewColumns
+premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat
+premise never established	Dsig.Coalgebra.Progress
+premise never established	Dsig.Compiler.FutamuraSlabEmit.EnBounded
+premise never established	Dsig.Compiler.FutamuraWordMembrane.BindingBounded
+premise never established	Dsig.Compiler.HgTopoOrder
+premise never established	Dsig.Compiler.PanCatenaWeld.BOp.IsWord
+premise never established	Dsig.Compiler.PanCatenaWeld.BOp.WordOk
+premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk
+premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf
+premise never established	Dsig.Compiler.ProofCellSound
+premise never established	Dsig.Compiler.RegionDescriptor.BitsR
+premise never established	Dsig.Compiler.RegionDescriptor.WConstsR
+premise never established	Dsig.Compiler.SlabArx.SlabArxCircuit.Sat
+premise never established	Dsig.Compiler.SlabCall.BlockOk
+premise never established	Dsig.Compiler.SlabCall.CallBlock.Sat
+premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly
+premise never established	Dsig.Compiler.SlabCall.Circuit.WF
+premise never established	Dsig.Compiler.SlabCall.Codes.Ok
+premise never established	Dsig.Compiler.SlabCall.Coprocessor.Rel
+premise never established	Dsig.Compiler.SlabCall.FnOk
+premise never established	Dsig.Compiler.SlabCall.Linked
+premise never established	Dsig.Compiler.SlabCall.LinkedAll
+premise never established	Dsig.Compiler.SlabCall.MainAll
+premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.ShoutTableDecl.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.SlabAndRow.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.SlabLin.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32
+premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.Sat
+premise never established	Dsig.Compiler.SlabDsl.SlabSt.RowsSat
+premise never established	Dsig.Compiler.SlabKey.Agrees
+premise never established	Dsig.Compiler.SlabKey.Recomputed
+premise never established	Dsig.Compiler.SlabKey.Registry.Sound
+premise never established	Dsig.Compiler.SlabKey.direct
+premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF
+premise never established	Dsig.Compiler.SlabMerge.Functional
+premise never established	Dsig.Compiler.SlabPiopSound.SlotOf
+premise never established	Dsig.Compiler.SlabPiopSound.WiringHolds
+premise never established	Dsig.Compiler.SlabPlan.Iface.Desc
+premise never established	Dsig.Compiler.SlabSum.SumRow.Sat
+premise never established	Dsig.Compiler.SparseCcsSpec.Sat
+premise never established	Dsig.Compiler.WRegion.Opt.Knows
+premise never established	Dsig.Compiler.WRegion.RowsTo
+premise never established	Dsig.ConcreteSecurity.ChainVerifies
+premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch
+premise never established	Dsig.ConcreteSecurity.TweakableHashReduction
+premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid
+premise never established	Dsig.Crypto.BeltLatch.Covers
+premise never established	Dsig.Crypto.BinaryGkrDovetail.holds
+premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest
+premise never established	Dsig.Crypto.ConfTransferSound.Bit
+premise never established	Dsig.Crypto.ConfTransferSound.Opens
+premise never established	Dsig.Crypto.GaloisRingRlweFba.DvdMod
+premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible
+premise never established	Dsig.Crypto.GaloisRingRlweFba.poolCertOk
+premise never established	Dsig.Crypto.HiddenRun.NoMix
+premise never established	Dsig.Crypto.HiddenRun.Shaped
+premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts
+premise never established	Dsig.Crypto.LaBinius71Reduction.verifyOpening
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod
+premise never established	Dsig.Crypto.OpeningMask.Solves
+premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk
+premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod
+premise never established	Dsig.Crypto.PikkuFoldSound.Opens
+premise never established	Dsig.Crypto.PqSequentialBeacon.Broken
+premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid
+premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending
+premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon
+premise never established	Dsig.Crypto.SmallWood.ExtractFail
+premise never established	Dsig.Crypto.SmallWood.Wrong
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.UniformWholeSystem.validWitness
+premise never established	Dsig.Crypto.ZkBitPcs.Spans
+premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat
+premise never established	Dsig.Curves.Ed25519.Accepts
+premise never established	Dsig.Curves.HashCircuit.Accepts
+premise never established	Dsig.Curves.P256.GroupLaw
+premise never established	Dsig.Curves.Secp256k1.GroupLaw
+premise never established	Dsig.Curves.WordProg.WOp.WF
+premise never established	Dsig.DarkCoord.CceSound.ValidProfile
+premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat
+premise never established	Dsig.DarkCoord.Dispatch.BalanceStmt.WF
+premise never established	Dsig.DarkCoord.Dispatch.DpVals
+premise never established	Dsig.DarkCoord.Dispatch.LocalStmt.WF
+premise never established	Dsig.DarkCoord.Dispatch.PlantOk
+premise never established	Dsig.DarkCoord.Dispatch.PricesI16
+premise never established	Dsig.DarkCoord.Dispatch.StateOk
+premise never established	Dsig.DarkCoord.Dispatch.StatesOk
+premise never established	Dsig.DarkCoord.Dispatch.StepOk
+premise never established	Dsig.DarkCoord.Dispatch.UnpackOk
+premise never established	Dsig.DarkCoord.Fba.BatchSpec
+premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon
+premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon
+premise never established	Dsig.DarkCoord.Fba.OrdersOk
+premise never established	Dsig.Datalog.SccStratification.Reach
+premise never established	Dsig.Datalog.before
+premise never established	Dsig.Emit.Aes128Gcm.CtEncoded
+premise never established	Dsig.Emit.Aes128Gcm.CtrIvEncoded
+premise never established	Dsig.Emit.Aes128Gcm.DiscEncoded
+premise never established	Dsig.Emit.Aes128Gcm.IvEncoded
+premise never established	Dsig.Emit.Aes128Gcm.TagEncoded
+premise never established	Dsig.Emit.Aes128Gcm.XbEncoded
+premise never established	Dsig.Emit.DigestDestinationUnique
+premise never established	Dsig.Emit.Guardrail.Sound.ChainCommits
+premise never established	Dsig.Emit.Guardrail.Sound.SboxEnvOk
+premise never established	Dsig.Emit.Guardrail.Sound.ToolOneHot
+premise never established	Dsig.Emit.KripkeBoxDiaFrameWF
+premise never established	Dsig.Emit.MlDsa.PublicAHat
+premise never established	Dsig.Emit.MlDsa.PublicAResidue
+premise never established	Dsig.Emit.MlDsa.PublicMu
+premise never established	Dsig.Emit.MlDsa.PublicT1
+premise never established	Dsig.Emit.MlDsa.PublicT1Residue
+premise never established	Dsig.Emit.P256.PubNum
+premise never established	Dsig.Emit.SpongeDestinationUnique
+premise never established	Dsig.Emit.SubtreeListValidOn
+premise never established	Dsig.Emit.SubtreeValidOn
+premise never established	Dsig.Horn.Parity.ParityWin
+premise never established	Dsig.Hypergraph.EdgeSortOk
+premise never established	Dsig.Hypergraph.MapOk
+premise never established	Dsig.Hypergraph.MuxBool
+premise never established	Dsig.Hypergraph.ResOk
+premise never established	Dsig.Hypergraph.Weld.IsBit
+premise never established	Dsig.Hypergraph.Weld.On
+premise never established	Dsig.Hypergraph.Weld.PubOk
+premise never established	Dsig.Hypergraph.Weld.SeenOk
+premise never established	Dsig.Infer.SingleHop.Hop.Check
+premise never established	Dsig.Infer.SingleHop.Params.NoWrap
+premise never established	Dsig.Infer.SingleHop.Rounds
+premise never established	Dsig.Infer.SingleHop.Runs
+premise never established	Dsig.Infer.SingleHop.Within
+premise never established	Dsig.Infer.SparseMoeRouting.Beats
+premise never established	Dsig.Infer.StepClaim.holds
+premise never established	Dsig.Infer.linked
+premise never established	Dsig.Ir.evalCheckSat
+premise never established	Dsig.Kripke.KripkeFrame.WF
+premise never established	Dsig.Kripke.ParityProgress.Step
+premise never established	Dsig.Kripke.ParityProgress.lexEq
+premise never established	Dsig.Piop.Batch.Disjoint
+premise never established	Dsig.Piop.KeccakGkrRound.productOk
+premise never established	Dsig.Piop.MemRuns.MOp.Inj
+premise never established	Dsig.Piop.MemRuns.RunRec.KeyInj
+premise never established	Dsig.Piop.PointerLink.NonZero
+premise never established	Dsig.Piop.PointerLink.One.AllOneHot
+premise never established	Dsig.Piop.PointerLink.One.V.Accepts
+premise never established	Dsig.Piop.PointerLink.One.V.ChkH
+premise never established	Dsig.Piop.PointerLink.One.V.ChkI
+premise never established	Dsig.Piop.PointerLink.One.V.ChkP
+premise never established	Dsig.Piop.PointerLink.One.V.ChkR
+premise never established	Dsig.Piop.PointerLink.One.V.ChkS
+premise never established	Dsig.Piop.PointerLink.One.V.ChkT
+premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold
+premise never established	Dsig.Piop.Router.DigitsRegular
+premise never established	Dsig.Piop.Router.Router.Claims
+premise never established	Dsig.Piop.Twist.FrobOneHot.AtMostOne
+premise never established	Dsig.Piop.Twist.Shared.SInst.TGood
+premise never established	Dsig.Piop.Twist.Shared.SInst.TR
+premise never established	Dsig.Piop.Twist.Shared.SInst.TU
+premise never established	Dsig.Piop.Twist.TrueInc
+premise never established	Dsig.Piop.Twist.Wide.V.DigitsOk
+premise never established	Dsig.Piop.Twist.Wide.V.LinksOk
+premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk
+premise never established	Dsig.Piop.Twist.Wide.V.WordsOk
+premise never established	Dsig.Piop.Twist.Wide.WData.Good
+premise never established	Dsig.Piop.Verifier.ClaimsOk
+premise never established	Dsig.Piop.ZkSound.SliceInvOk
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.verify
+premise never established	Dsig.Prelude.CountingGame.ModEqQNat
+premise never established	Dsig.Rewrite.Agree
+premise never established	Dsig.Sheetpan.FftSound.Placed
+premise never established	Dsig.Sheetpan.FftSound.Recorded
+premise never established	Dsig.Sheetpan.Link.Holds
+premise never established	Dsig.Sheetpan.Piece.Called
+premise never established	Dsig.Sheetpan.Piece.Holds
+premise never established	Dsig.Sheetpan.Piece.Linked
+premise never established	Dsig.Sheetpan.Piece.Permuted
+premise never established	Dsig.Sheetpan.Piece.Published
+premise never established	Dsig.Sheetpan.Piece.WordsHold
+premise never established	Dsig.Sheetpan.Region.Holds
+premise never established	Dsig.Sheetpan.TraceRows.Good
+premise never established	Dsig.Sidecar.Bls.Received
+premise never established	Dsig.Sidecar.Bls.TableLinked
+premise never established	Dsig.Sidecar.Compile.AllChecks
+premise never established	Dsig.Sidecar.Compile.Ctx
+premise never established	Dsig.Sidecar.Compile.OneInv
+premise never established	Dsig.Sidecar.Ed25519.SameXYZ
+premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced
+premise never established	Dsig.Sidecar.Link.Linked
+premise never established	Dsig.Sidecar.Link.Pinned
+premise never established	Dsig.Sidecar.ParityLinkSound.Placed
+premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced
+premise never established	Dsig.Sidecar.PubPinned
+premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok
+premise never established	Dsig.Sidecar.TwoField.Agree
+premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong
+premise never established	Dsig.Spine.BinPcsPaths.Lvl
+premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds
+premise never established	Dsig.Spine.Claim.Holds
+premise never established	Dsig.Spine.FiatShamir.Accepts
+premise never established	Dsig.Spine.FiatShamir.Strategy.Within
+premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within
+premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ
+premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK
+premise never established	Dsig.Spine.LinearBatch.LinCoprocessor.relation
+premise never established	Dsig.Spine.LinearBatch.WClaim.Holds
+premise never established	Dsig.Spine.OpeningFs.FalseFor
+premise never established	Dsig.Spine.OpeningFs.ListDecodes
+premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir
+premise never established	Dsig.Spine.OpeningIop.BindsTo
+premise never established	Dsig.Spine.OpeningIop.StagesAre
+premise never established	Dsig.Spine.SharedLinkBatch.HeadOk
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.Ascent400Trace
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.BatchTrace
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.BlockTrace
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.SlotTrace
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.SlotTraceAt
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ThreeBlockTrace
+premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit
+premise never established	Dsig.Spine.StatelessGapAndClockWheel.WheelInv
+premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan
+premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding
+premise never established	Dsig.Spine.Wiring.Constraint.Holds
+premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel
+premise never established	Dsig.Verifier.ArxCEnd.Inv
+premise never established	Dsig.Verifier.ArxCEnd.OpsSound
+premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk
+premise never established	Dsig.Verifier.ClaimBatchCEnd.OpsSound
+premise never established	Dsig.Verifier.ClaimBatchCEnd.PH.g
+premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF
+premise never established	Dsig.Verifier.FlatCEnd.OpsSound
+premise never established	Dsig.Verifier.FlatCModel.Accepts
+premise never established	Dsig.Verifier.FlatCSound.BatchCounted
+premise never established	Dsig.Verifier.FlatCSound.RunCounted
+premise never established	Dsig.Verifier.FlatCStmt.BindingIs
+premise never established	Dsig.Verifier.FlatFS.FsHolds
+premise never established	Dsig.Verifier.IntMulCEnd.Inv
+premise never established	Dsig.Verifier.IntMulCEnd.OpsSound
+premise never established	Dsig.Verifier.LeafLay.TranscriptHolds
+premise never established	Dsig.Verifier.SealCModel.WordsOk
+premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits
+premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit
+premise never established	Dsig.Verifier.SlbcCheckCSound.InOk
+premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit
+premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits
+premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits
+premise never established	Dsig.Verifier.SlbcCheckCSound.RegsOk
+premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits
+premise never established	Dsig.Verifier.SlbcCheckCSound.SliceIn
+premise never established	Dsig.Verifier.UnifiedCDyn.At
+premise never established	Dsig.Verifier.WiringCEncode.EncOk
+premise never established	Dsig.Verifier.WiringCEnd.OpsSound
+premise never established	Dsig.Verifier.WiringCEnd.PH.g
+premise never established	Dsig.Verifier.WiringCFam.FamTabs
+premise never established	Dsig.Verifier.WiringCFam.RunTab
+premise never established	Dsig.Verifier.WiringCWords.LevelInv
+premise never established	Dsig.Verifier.WiringCWords.WordsOk
+premise never established	Dsig.Verifier.WiringCWordsOk.Hdr
+premise never established	Dsig.Verifier.WiringCover.Layout.ok
+premise never established	Dsig.Verifier.WiringSpec.Wiring.ok
+premise never established	Dsig.Verifier.WordRowsCEnd.OpsSound
+premise never established	Dsig.Verifier.WordRowsCEnd.PH.g
+proof[unused-hypothesis]	Dsig.Compiler.RegionDescriptor.bit_and_finish
+proof[unused-hypothesis]	Dsig.Compiler.SlabIntMulCop.intMul_holds_of_relation
+proof[unused-hypothesis]	Dsig.Curves.FieldProg.relocReg_getD
+proof[unused-hypothesis]	Dsig.Curves.WordProg.relocReg_getD
+proof[unused-hypothesis]	Dsig.DarkCoord.R1csBuilder.u32ToLeBytes_eq_bitsToLeBytes
+proof[unused-hypothesis]	Dsig.Emit.MlDsa.he_live
+proof[unused-hypothesis]	Dsig.Emit.MlDsa.laneBit_xorStep
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.E_pub
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.ec_flags
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_ne
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_rep
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.val_digits
+proof[unused-hypothesis]	Dsig.Hypergraph.Weld.armActs_sound
+proof[unused-hypothesis]	Dsig.Hypergraph.Weld.muxW_sound
+proof[unused-hypothesis]	Dsig.Piop.Twist.OneBit.run3Rs_eq
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.MemPort.keyOk_of
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.SInst.mirL_defect
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.V.tuples_split
+proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.run3Rs_eq
+proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.wclaimRs_eq
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCFold.foldGo_step
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCStages.foldsGo_model
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCWcLoops.wcTerms_model
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.bT25_ok
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.leafPt1_eq
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.len22
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.reads22
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.rmv_length
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.bitSc_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.pow_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segOut_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segSc_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.split_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.target_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_d
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_len
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT17_ok
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.rwv_length
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.thv_length
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.cT5_d
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.frobCheck_eq
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.step4_runs
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.cT6_ok
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.lpN_bd
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.r2v_length
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.sb0_eq
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.twistPos_eq
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.prodOf_kOff
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runBits_at
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runOff_at
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.J_g
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.K_g
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.prodOf_lt
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.treesOf_false
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxFams
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxOuts1
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.mod_split
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.ofNat_add_lit
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.portW_shift
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.posHdrO
+proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStage
+proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStageL
+shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns
+shape[constant-checker]	Dsig.Crypto.OpeningMask.noRows
+shape[constant-checker]	Dsig.Horn.Linear.noPre
+shape[constant-checker]	Dsig.Horn.Linear.stepPub
+shape[constant-checker]	Dsig.Piop.PointerLink.attackM
+shape[constant-checker]	Dsig.Spine.Circuit.falsifierPin
+shape[constant-checker]	Dsig.Verifier.ArxCConst.x0
+shape[constant-function]	Dsig.Compiler.RegionDescriptor.oneIns_lt
+shape[dead-quantifier]	Dsig.Compiler.RegionDescriptor.oneIns_lt
+shape[dead-quantifier]	Dsig.Verifier.WiringCRecord.itemWidthAt_hom
+shape[restates-premise]	Dsig.Spine.SlabOuterMask.GF4.all1
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p
+shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.accepts_means
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.call_linked
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.chain_inj
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.direct_binding
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.root_accepts
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.root_inj
+shape[unlocated-collision]	Dsig.Compiler.SlabKey.shown_mem

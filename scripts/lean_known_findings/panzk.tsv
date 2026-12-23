@@ -1,0 +1,623 @@
+premise established only on a trivial instance	PanZk.ZkLean.ClosureNbeAndPropErasure.LCtxClosed
+premise established only on a trivial instance	PanZk.Zkvm.PrivateRun.Shows
+premise established only on a trivial instance	PanZk.Zkvm.SolanaSquared.Floored
+premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.wordOps
+premise never established	PanZk.Authmesh.CapFold.GrantOk
+premise never established	PanZk.Authmesh.CapFold.HopMember
+premise never established	PanZk.Authmesh.LinksChecked
+premise never established	PanZk.Authmesh.UniformBlindVc.EscalatesCaveat
+premise never established	PanZk.Authmesh.UniformBlindVc.HopStepAt
+premise never established	PanZk.Authmesh.UniformBlindVc.RegMember4
+premise never established	PanZk.Bushel.AgentContinuation.CallTree.Notice.Decodes
+premise never established	PanZk.Bushel.AgentContinuation.CallTree.VerifierSound
+premise never established	PanZk.Bushel.AuthCtx.SameAuthority
+premise never established	PanZk.Bushel.AuthmeshPolicyGate.RequiresOps
+premise never established	PanZk.Bushel.AuthmeshPolicyGate.satisfiedBy
+premise never established	PanZk.Bushel.Cap.DerivedIn
+premise never established	PanZk.Bushel.CapSys.Closed
+premise never established	PanZk.Bushel.CapSys.Confined
+premise never established	PanZk.Bushel.CapSys.SlicesFit
+premise never established	PanZk.Bushel.CommonsMindModel.phaseSealedSubset
+premise never established	PanZk.Bushel.CompiledFloor.CompiledRegistry.liveAt
+premise never established	PanZk.Bushel.CompiledFloor.InputsCarry
+premise never established	PanZk.Bushel.CompiledFloor.ProgFloorLive
+premise never established	PanZk.Bushel.Cosigned.By
+premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.PartialFillForm64.Inv
+premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.PermanentlyBlocked
+premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.UnfoundedSet
+premise never established	PanZk.Bushel.DelegatedOracle.Ready
+premise never established	PanZk.Bushel.Escrow.Call.At
+premise never established	PanZk.Bushel.Escrow.Inv
+premise never established	PanZk.Bushel.Escrow.Step
+premise never established	PanZk.Bushel.Escrow.VoucherClaim
+premise never established	PanZk.Bushel.FloorTheory.reads
+premise never established	PanZk.Bushel.GuardedWallet.Commits
+premise never established	PanZk.Bushel.GuardedWallet.FormulaFits
+premise never established	PanZk.Bushel.GuardedWallet.FormulasFit
+premise never established	PanZk.Bushel.GuardedWallet.Policy.Fits
+premise never established	PanZk.Bushel.GuardedWallet.Tag.Fits
+premise never established	PanZk.Bushel.IConfluent.Lists
+premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin
+premise never established	PanZk.Bushel.MerkleCollision
+premise never established	PanZk.Bushel.MetaInv
+premise never established	PanZk.Bushel.MixedJoint.CommitsWithHooks
+premise never established	PanZk.Bushel.MixedJoint.ValidJoint
+premise never established	PanZk.Bushel.MultiCellMigInv
+premise never established	PanZk.Bushel.Pool5CellBridge.CellBalanceAccounting
+premise never established	PanZk.Bushel.Pool5CellBridge.EncodesPoolPortFlow
+premise never established	PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.Valid
+premise never established	PanZk.Bushel.PqSmartWallet.BatchRelDecoded
+premise never established	PanZk.Bushel.PqSmartWallet.KeysWF
+premise never established	PanZk.Bushel.PqSmartWallet.mldsa65Decoded
+premise never established	PanZk.Bushel.PqSmartWallet.quorumDecoded
+premise never established	PanZk.Bushel.PrivLeg.Opens
+premise never established	PanZk.Bushel.PrivLeg.OpensBonded
+premise never established	PanZk.Bushel.RefinementContract.NoiseGrade.fits
+premise never established	PanZk.Bushel.RefinementContract.RealSystem.dataAvailable
+premise never established	PanZk.Bushel.RefinementContract.RealSystem.honestWatcherWithin
+premise never established	PanZk.Bushel.SaltHiding
+premise never established	PanZk.Bushel.SignsOnce
+premise never established	PanZk.Bushel.TabFloor.DeadlineFits
+premise never established	PanZk.Bushel.TabRefinement.AdjAction.FinalizesBefore
+premise never established	PanZk.Bushel.TabRefinement.LaneAction.RespectsGrace
+premise never established	PanZk.Bushel.WalletAuthority.Signs
+premise never established	PanZk.Bushel.WalletAuthority.Standing
+premise never established	PanZk.Bushel.WalletAuthority.oneOk
+premise never established	PanZk.Bushel.chainValid
+premise never established	PanZk.Bushel.deltaNegatable
+premise never established	PanZk.Compile.FExp.WordOps
+premise never established	PanZk.Compile.FStmt.WordOps
+premise never established	PanZk.Compile.FitsLoop
+premise never established	PanZk.Compile.Proc.Stmt.NoShadow
+premise never established	PanZk.Compile.Proc.Stmt.WordOps
+premise never established	PanZk.Compile.Sim.MemRel
+premise never established	PanZk.Compile.Sim.opOk
+premise never established	PanZk.Compile.Subword.SExp.WF
+premise never established	PanZk.Compile.Subword.SStmt.BoundsWord
+premise never established	PanZk.Compile.Subword.SStmt.WF
+premise never established	PanZk.HolMeta.AccOk
+premise never established	PanZk.HolMeta.DefsAgree
+premise never established	PanZk.HolMeta.EnvL
+premise never established	PanZk.HolMeta.Frame.Comp
+premise never established	PanZk.HolMeta.GoInv
+premise never established	PanZk.HolMeta.InstSig
+premise never established	PanZk.HolMeta.OccTy
+premise never established	PanZk.HolMeta.TvInv
+premise never established	PanZk.HolMeta.WKey.Valid
+premise never established	PanZk.HolMeta.noExtCall
+premise never established	PanZk.HolMeta.noExtCallCode
+premise never established	PanZk.HolMeta.tyVarsIn
+premise never established	PanZk.Keccak.Keccak256Slab.PermOk
+premise never established	PanZk.Keccak.KeccakChunkBank.BankSlotOk
+premise never established	PanZk.Layerless.ChainBlock.prefers
+premise never established	PanZk.Layerless.Conservation.WellRun
+premise never established	PanZk.Layerless.DpwtForkChoice.HonestPaid
+premise never established	PanZk.Layerless.Farkas.Feasible
+premise never established	PanZk.Layerless.Farkas.UniformAt
+premise never established	PanZk.Layerless.Mmr.MmrWitness.Valid
+premise never established	PanZk.Layerless.Mmr.TctIsMmr
+premise never established	PanZk.Layerless.Necessity.LiveLocalRule
+premise never established	PanZk.Layerless.Spine.BatchTurnEcon.Conserves
+premise never established	PanZk.Layerless.Spine.NullifierClass.inU64
+premise never established	PanZk.Native.Projection.Closed
+premise never established	PanZk.Native.Projection.ordered
+premise never established	PanZk.Pancake.Compile.ctxt_max
+premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleProofOfWork_RbrTerms
+premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleQromEnvelope
+premise never established	PanZk.Pool.CohortPayment.Selects
+premise never established	PanZk.Pool.NoteLedger.Act.Even
+premise never established	PanZk.Pool.Pool5Consolidate.ActiveInPool
+premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.PortEquations
+premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.QuarterEquations
+premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.SixRoundPair
+premise never established	PanZk.Pool.PrefixParity.checks
+premise never established	PanZk.Solana.AccountMap.Consistent
+premise never established	PanZk.Solana.ArxFill.TreeOrder
+premise never established	PanZk.Solana.Blake3.Tree.OpensImage
+premise never established	PanZk.Solana.Blake3Slab.Inv
+premise never established	PanZk.Solana.Poh.Agree
+premise never established	PanZk.Solana.Poh.SameCounts
+premise never established	PanZk.Solana.PohSlab.Joined
+premise never established	PanZk.Solana.PohSlab.SlotReceipts
+premise never established	PanZk.Solana.TermComplete.TreeFill
+premise never established	PanZk.ToolCall.Established
+premise never established	PanZk.ToolCall.JournalCell.Journals
+premise never established	PanZk.ToolCall.MeterChained
+premise never established	PanZk.ToolCall.Opened
+premise never established	PanZk.ToolCall.Planned
+premise never established	PanZk.ToolCall.SealedEpisode
+premise never established	PanZk.ToolCall.SealedToolRun
+premise never established	PanZk.WitnessedCall.Call.CallCheck.Ok
+premise never established	PanZk.WitnessedCall.Call.JsonRevealOk
+premise never established	PanZk.WitnessedCall.ChunkOk
+premise never established	PanZk.WitnessedCall.EventOk
+premise never established	PanZk.WitnessedCall.HeaderOk
+premise never established	PanZk.WitnessedCall.HeaderSafe
+premise never established	PanZk.WitnessedCall.Holds
+premise never established	PanZk.WitnessedCall.JList.NumsOk
+premise never established	PanZk.WitnessedCall.JObj.NumsOk
+premise never established	PanZk.WitnessedCall.NumStop
+premise never established	PanZk.WitnessedCall.PreLine
+premise never established	PanZk.WitnessedCall.RecordBook.KeyIn
+premise never established	PanZk.WitnessedCall.RecordBook.RecSoFar
+premise never established	PanZk.WitnessedCall.Resp.ItemOk
+premise never established	PanZk.WitnessedCall.Resp.JsonIds.Agrees
+premise never established	PanZk.WitnessedCall.Resp.JsonIds.Small
+premise never established	PanZk.WitnessedCall.Resp.LTree
+premise never established	PanZk.WitnessedCall.Resp.OTree
+premise never established	PanZk.WitnessedCall.Resp.PathAt
+premise never established	PanZk.WitnessedCall.Resp.PathOk
+premise never established	PanZk.WitnessedCall.Resp.RevAgrees
+premise never established	PanZk.WitnessedCall.Resp.Tree
+premise never established	PanZk.WitnessedCall.Run.AnchorsHold
+premise never established	PanZk.WitnessedCall.Run.CallsAt
+premise never established	PanZk.WitnessedCall.Run.CarryOk
+premise never established	PanZk.WitnessedCall.Run.ChainedFrom
+premise never established	PanZk.WitnessedCall.Run.FoldHashed
+premise never established	PanZk.WitnessedCall.Run.Transcript.Sealed
+premise never established	PanZk.WitnessedCall.Run.Transcript.SealedBy
+premise never established	PanZk.WitnessedCall.TList.NumsOk
+premise never established	PanZk.WitnessedCall.TObj.NumsOk
+premise never established	PanZk.WitnessedCall.TVal.NumsOk
+premise never established	PanZk.WitnessedCall.Text.HashChain
+premise never established	PanZk.WitnessedCall.Text.LaneOk
+premise never established	PanZk.WitnessedCall.Text.RunOk
+premise never established	PanZk.WitnessedCall.Text.SpongeStep
+premise never established	PanZk.WitnessedCall.Text.TableOk
+premise never established	PanZk.WitnessedCall.Text.Win
+premise never established	PanZk.WitnessedCall.ViewOk
+premise never established	PanZk.WitnessedCall.Witnessed
+premise never established	PanZk.ZkHol.HolToLean.Inh
+premise never established	PanZk.ZkHol.HolToLean.VClass.mem
+premise never established	PanZk.ZkHol.HolToLeanBridge.HolStatement
+premise never established	PanZk.ZkLean.Flat.CtxSem
+premise never established	PanZk.ZkLean.KernelConsistencyBook.Tower
+premise never established	PanZk.ZkLean.KernelModel.CtxOk
+premise never established	PanZk.ZkLean.KernelModel.Holds
+premise never established	PanZk.ZkLean.KernelModel.Sat
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.CcNodeValid
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.HoldsCells
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.ReceiptFor
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.RupEntryValid
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem.WF
+premise never established	PanZk.ZkLean.ReflectiveTacticBooks.monLaneValid
+premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong
+premise never established	PanZk.ZkLean.SemVmBook.RankedTableOk
+premise never established	PanZk.ZkLean.SemVmBook.SpongeCollisionFree
+premise never established	PanZk.ZkLean.SemVmBook.SpongeInjOn
+premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128
+premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon
+premise never established	PanZk.ZkLean.SemVmBookSound.ENode
+premise never established	PanZk.ZkLean.SemVmBookSound.EnvBody.Ok
+premise never established	PanZk.ZkLean.SemVmBookSound.EnvEntry.Ok
+premise never established	PanZk.ZkLean.SemVmBookSound.EnvLeaf
+premise never established	PanZk.ZkLean.SemVmBookSound.EnvTableSorted
+premise never established	PanZk.ZkLean.SemVmBookSound.EnvTreeCommits
+premise never established	PanZk.ZkLean.SemVmBookSound.FactInv
+premise never established	PanZk.ZkLean.SemVmBookSound.HolTheoryTreeCommits
+premise never established	PanZk.ZkLean.SemVmBookSound.InstCodomain
+premise never established	PanZk.ZkLean.SemVmBookSound.InstPremise
+premise never established	PanZk.ZkLean.SemVmBookSound.IsOp
+premise never established	PanZk.ZkLean.SemVmBookSound.LvlsHashed
+premise never established	PanZk.ZkLean.SemVmBookSound.MemoEntryCert
+premise never established	PanZk.ZkLean.SemVmBookSound.MemoTablePinned
+premise never established	PanZk.ZkLean.SemVmBookSound.NatOk
+premise never established	PanZk.ZkLean.SemVmBookSound.NodeCanonicalFields
+premise never established	PanZk.ZkLean.SemVmBookSound.NodeSemHashStep
+premise never established	PanZk.ZkLean.SemVmBookSound.OpenAt
+premise never established	PanZk.ZkLean.SemVmBookSound.OpenLvlAt
+premise never established	PanZk.ZkLean.SemVmBookSound.PortLeaf
+premise never established	PanZk.ZkLean.SemVmBookSound.PremAt
+premise never established	PanZk.ZkLean.SemVmBookSound.Ran
+premise never established	PanZk.ZkLean.SemVmBookSound.RowBeta
+premise never established	PanZk.ZkLean.SemVmBookSound.RowCloseEmptyCtx
+premise never established	PanZk.ZkLean.SemVmBookSound.RowCongApp
+premise never established	PanZk.ZkLean.SemVmBookSound.RowCongBind
+premise never established	PanZk.ZkLean.SemVmBookSound.RowConvType
+premise never established	PanZk.ZkLean.SemVmBookSound.RowDelta
+premise never established	PanZk.ZkLean.SemVmBookSound.RowEtaLam
+premise never established	PanZk.ZkLean.SemVmBookSound.RowHashEquiv
+premise never established	PanZk.ZkLean.SemVmBookSound.RowIStart
+premise never established	PanZk.ZkLean.SemVmBookSound.RowIStep
+premise never established	PanZk.ZkLean.SemVmBookSound.RowIota
+premise never established	PanZk.ZkLean.SemVmBookSound.RowLevels
+premise never established	PanZk.ZkLean.SemVmBookSound.RowNatLit
+premise never established	PanZk.ZkLean.SemVmBookSound.RowOpCong
+premise never established	PanZk.ZkLean.SemVmBookSound.RowOpKeep
+premise never established	PanZk.ZkLean.SemVmBookSound.RowOpLeaf
+premise never established	PanZk.ZkLean.SemVmBookSound.RowProofIrrel
+premise never established	PanZk.ZkLean.SemVmBookSound.RowRefl
+premise never established	PanZk.ZkLean.SemVmBookSound.RowSymm
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTrans
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyApp
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyAxUse
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyConv
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyFVar
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyLam
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyLet
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyLit
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyOfConv
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTyPi
+premise never established	PanZk.ZkLean.SemVmBookSound.RowTySort
+premise never established	PanZk.ZkLean.SemVmBookSound.RowZetaFVar
+premise never established	PanZk.ZkLean.SemVmBookSound.RowZetaLet
+premise never established	PanZk.ZkLean.SemVmBookSound.RunFacts
+premise never established	PanZk.ZkLean.SemVmBookSound.StepEntryCert
+premise never established	PanZk.ZkLean.SemVmBookSound.StepTablePinned
+premise never established	PanZk.ZkLean.SemVmBookSound.TypesLeft
+premise never established	PanZk.ZkLean.SemVmBookSound.ZkHolRootContract
+premise never established	PanZk.ZkLean.Slab.ReadOk
+premise never established	PanZk.ZkLean.SubstRow.Denotes
+premise never established	PanZk.Zkvm.AccountHomes.Comes
+premise never established	PanZk.Zkvm.AccountHomes.Example.Init
+premise never established	PanZk.Zkvm.AccountHomes.Moves
+premise never established	PanZk.Zkvm.AccountHomes.NoneBelow
+premise never established	PanZk.Zkvm.AccountHomes.Under
+premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF
+premise never established	PanZk.Zkvm.AppGlue.varsBelow
+premise never established	PanZk.Zkvm.BlindSequencing.Recombines
+premise never established	PanZk.Zkvm.BlindSequencing.ReleaseRule
+premise never established	PanZk.Zkvm.CycleBase.BaseKey.Holds
+premise never established	PanZk.Zkvm.CycleDegree.Evaluated
+premise never established	PanZk.Zkvm.CycleJoin.fanShell
+premise never established	PanZk.Zkvm.CycleKeyList.KeyList.Has
+premise never established	PanZk.Zkvm.CycleLanes.Hashed.Relation
+premise never established	PanZk.Zkvm.CycleLanes.Lanes.Sat
+premise never established	PanZk.Zkvm.CycleLanes.Lanes.Step
+premise never established	PanZk.Zkvm.CyclePool.Closes
+premise never established	PanZk.Zkvm.CyclePool.PoolExtraction
+premise never established	PanZk.Zkvm.CycleSegment.StepRel
+premise never established	PanZk.Zkvm.CycleSound.Decision
+premise never established	PanZk.Zkvm.CycleSound.Experiment.pending
+premise never established	PanZk.Zkvm.CycleSound.History
+premise never established	PanZk.Zkvm.CycleStep.carries
+premise never established	PanZk.Zkvm.CycleUnified.Registered
+premise never established	PanZk.Zkvm.DagPcdAndMegacircuit.LogBusCollisionFree
+premise never established	PanZk.Zkvm.DagPcdAndMegacircuit.NodeStepVerified
+premise never established	PanZk.Zkvm.EqSatAndCfgBooks.EqStepLocallySound
+premise never established	PanZk.Zkvm.FractalSolanaSquared.HonestOnce
+premise never established	PanZk.Zkvm.FractalSolanaSquared.Kids.Backed
+premise never established	PanZk.Zkvm.FractalSolanaSquared.Opens
+premise never established	PanZk.Zkvm.FractalSolanaSquared.ZodaHeader.WellFormed
+premise never established	PanZk.Zkvm.GigacircuitSparseRam.CellInv
+premise never established	PanZk.Zkvm.GigacircuitSparseRam.RamPcdTree.TreeVerified
+premise never established	PanZk.Zkvm.GigacircuitSparseRam.RunInv
+premise never established	PanZk.Zkvm.GuestInduction.Log.accepted
+premise never established	PanZk.Zkvm.GuestRoutes.CallBounds
+premise never established	PanZk.Zkvm.HiddenBookSound.BookRuns
+premise never established	PanZk.Zkvm.HiddenBookSound.IsRun
+premise never established	PanZk.Zkvm.HiddenFinals.Ready
+premise never established	PanZk.Zkvm.HiddenHonestTable.HonestShape
+premise never established	PanZk.Zkvm.HiddenHonestTable.PtrsFit
+premise never established	PanZk.Zkvm.HiddenPlacement.PtrPlaced
+premise never established	PanZk.Zkvm.HiddenPointer.BadAcc
+premise never established	PanZk.Zkvm.HiddenPointer.PLink.Encodes
+premise never established	PanZk.Zkvm.HiddenRows.WordRuns
+premise never established	PanZk.Zkvm.InferenceGateVault.Opens
+premise never established	PanZk.Zkvm.InferenceGateVault.Shown
+premise never established	PanZk.Zkvm.InferenceGateVault.VaultMove
+premise never established	PanZk.Zkvm.JournalCheckpoint.Guards
+premise never established	PanZk.Zkvm.JournalCheckpoint.Located
+premise never established	PanZk.Zkvm.JournalCheckpoint.Native
+premise never established	PanZk.Zkvm.JournalCheckpoint.Realizes
+premise never established	PanZk.Zkvm.JournalInduction.Continuous
+premise never established	PanZk.Zkvm.JournalInduction.Registry.accepted
+premise never established	PanZk.Zkvm.JournalInduction.Registry.valid
+premise never established	PanZk.Zkvm.KeyWeight.Point.Ok
+premise never established	PanZk.Zkvm.LineFold.Leak
+premise never established	PanZk.Zkvm.LinkMatrix.Entry.Valid
+premise never established	PanZk.Zkvm.PancakeSemVmWeld.CapRingSafe
+premise never established	PanZk.Zkvm.PancakeSemVmWeld.LogOk
+premise never established	PanZk.Zkvm.PancakeSemVmWeld.RamEventW.Matches
+premise never established	PanZk.Zkvm.PancakeSemVmWeld.TStW.Matches
+premise never established	PanZk.Zkvm.ProgramBundle.ArrEq
+premise never established	PanZk.Zkvm.ProofFission.Cert
+premise never established	PanZk.Zkvm.ProofFission.Clmm.PoolIn
+premise never established	PanZk.Zkvm.ProofFission.Clmm.Reads
+premise never established	PanZk.Zkvm.ProofFission.Clmm.Rise
+premise never established	PanZk.Zkvm.ProofFission.Covers
+premise never established	PanZk.Zkvm.ProofFission.Linked
+premise never established	PanZk.Zkvm.ProofFission.Lob.Best
+premise never established	PanZk.Zkvm.ProofFission.Lob.Holds
+premise never established	PanZk.Zkvm.ProofFission.Lob.LobOp.InRange
+premise never established	PanZk.Zkvm.ProofFission.Lob.Named
+premise never established	PanZk.Zkvm.ProofFission.Venue.Ok
+premise never established	PanZk.Zkvm.ProofFission.Venue.Took
+premise never established	PanZk.Zkvm.RecorderCoupling.Rooted.consistent
+premise never established	PanZk.Zkvm.Rv64ImGptMmap.ArenaHostsObj8
+premise never established	PanZk.Zkvm.SbpfChipletSound.CallGood
+premise never established	PanZk.Zkvm.SbpfChipletSound.ChunkDone
+premise never established	PanZk.Zkvm.SbpfChipletSound.Ctx
+premise never established	PanZk.Zkvm.SbpfChipletSound.DictPart
+premise never established	PanZk.Zkvm.SbpfChipletSound.FramesAt
+premise never established	PanZk.Zkvm.SbpfChipletSound.HandsTo
+premise never established	PanZk.Zkvm.SbpfChipletSound.HasWord
+premise never established	PanZk.Zkvm.SbpfChipletSound.IsEnd
+premise never established	PanZk.Zkvm.SbpfChipletSound.PlaceOk
+premise never established	PanZk.Zkvm.SbpfChipletSound.TapeAt
+premise never established	PanZk.Zkvm.SbpfRam.Distinct
+premise never established	PanZk.Zkvm.SbpfRam.Linked
+premise never established	PanZk.Zkvm.SbpfSparseSound.EntryCell
+premise never established	PanZk.Zkvm.SbpfSysvarRecord.AnswersRent
+premise never established	PanZk.Zkvm.SbpfWordSem.CollisionIn
+premise never established	PanZk.Zkvm.SbpfZkExec.SbpfCollisionFree
+premise never established	PanZk.Zkvm.ScopedSheetpan.Accepts
+premise never established	PanZk.Zkvm.ScopedSheetpan.Contract
+premise never established	PanZk.Zkvm.ScopedSheetpan.ReceiptLowering
+premise never established	PanZk.Zkvm.SemDsl.Agree
+premise never established	PanZk.Zkvm.SemVmLinks.AlignedOk
+premise never established	PanZk.Zkvm.SemVmLinks.WfSt
+premise never established	PanZk.Zkvm.SemVmRefine.CallRow0Ok
+premise never established	PanZk.Zkvm.SemVmRefine.ChainAt
+premise never established	PanZk.Zkvm.SemVmRefine.LookOk
+premise never established	PanZk.Zkvm.SemVmRefine.Sat2
+premise never established	PanZk.Zkvm.SemVmRefine.StepSim
+premise never established	PanZk.Zkvm.SemVmRefine.isPerm
+premise never established	PanZk.Zkvm.SemVmRootBound.Broken
+premise never established	PanZk.Zkvm.SemVmRootBound.RootBoundLinksOk
+premise never established	PanZk.Zkvm.SemVmRootBound.RunsDag
+premise never established	PanZk.Zkvm.SemVmState.CellTurn
+premise never established	PanZk.Zkvm.SemVmTabBatch.KnownTag
+premise never established	PanZk.Zkvm.ShaOrder.ListBelow
+premise never established	PanZk.Zkvm.ShaOrder.Rows
+premise never established	PanZk.Zkvm.ShaOrder.VecBelow
+premise never established	PanZk.Zkvm.SheetpanStepSound.LogConsistentWithXof
+premise never established	PanZk.Zkvm.SheetpanStepSound.ReceiptClaimsSplit
+premise never established	PanZk.Zkvm.SheetpanStepSound.ReceiptCoprocessorsSound
+premise never established	PanZk.Zkvm.SheetpanStepSound.SheetpanPcsBundle.WellFormed
+premise never established	PanZk.Zkvm.SheetpanStepSound.StepLinkage
+premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed
+premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.IsSwap
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Backed
+premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Covers
+premise never established	PanZk.Zkvm.SolanaSquared.Book.DoneUnder
+premise never established	PanZk.Zkvm.SolanaSquared.Book.EntryIs
+premise never established	PanZk.Zkvm.SolanaSquared.Book.FlowAdd
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Hashing
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Kept
+premise never established	PanZk.Zkvm.SolanaSquared.Book.LedgerIn
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Mid
+premise never established	PanZk.Zkvm.SolanaSquared.Book.NextDeposits
+premise never established	PanZk.Zkvm.SolanaSquared.Book.OwedIn
+premise never established	PanZk.Zkvm.SolanaSquared.Book.PaidBy
+premise never established	PanZk.Zkvm.SolanaSquared.Book.PortAdd
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Reaches
+premise never established	PanZk.Zkvm.SolanaSquared.Book.RegisteredMints
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Rel
+premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn
+premise never established	PanZk.Zkvm.SolanaSquared.Book.StateIn
+premise never established	PanZk.Zkvm.SolanaSquared.Book.TreeIn
+premise never established	PanZk.Zkvm.SolanaSquared.Book.WriteOk
+premise never established	PanZk.Zkvm.SolanaSquared.Book.movesL1
+premise never established	PanZk.Zkvm.SolanaSquared.KernelStep
+premise never established	PanZk.Zkvm.SolanaSquared.Runs
+premise never established	PanZk.Zkvm.SolanaSquared.Vault.vaultFloor
+premise never established	PanZk.Zkvm.SolanaSquaredPayWord.ownedBy
+premise never established	PanZk.Zkvm.SortedGapNft.ValidRunOn
+premise never established	PanZk.Zkvm.SpTri.CellsInv
+premise never established	PanZk.Zkvm.SpTri.Known
+premise never established	PanZk.Zkvm.StraightlineIvcReduction.ChainOk
+premise never established	PanZk.Zkvm.StraightlineIvcReduction.CollisionFree
+premise never established	PanZk.Zkvm.ThreeStageFold.Link
+premise never established	PanZk.Zkvm.ThreeStageFold.Selector
+premise never established	PanZk.Zkvm.TransparentClosingSpec.Checks
+premise never established	PanZk.Zkvm.TransparentClosingSpec.ConstOk
+premise never established	PanZk.Zkvm.TransparentClosingTiling.AxisOk
+premise never established	PanZk.Zkvm.TransparentClosingTiling.Sels
+premise never established	PanZk.Zkvm.TransparentOpeningClimb.ClimbLane
+premise never established	PanZk.Zkvm.TransparentOpeningClimb.Ids
+premise never established	PanZk.Zkvm.TransparentOpeningFcLane.IdsX
+premise never established	PanZk.Zkvm.TransparentOpeningField.ColsAt
+premise never established	PanZk.Zkvm.TransparentOpeningLater.StageOk
+premise never established	PanZk.Zkvm.TransparentOpeningQuery.StageCall
+premise never established	PanZk.Zkvm.TransparentOpeningW.FrobAt
+premise never established	PanZk.Zkvm.TransparentReplay.OpsSat
+premise never established	PanZk.Zkvm.TransparentRun.Pre
+premise never established	PanZk.Zkvm.TreeSound.Edge
+premise never established	PanZk.Zkvm.TreeSound.Join
+premise never established	PanZk.Zkvm.TreeSound.Local
+premise never established	PanZk.Zkvm.WordCompile.IntMul64Row.Bounded
+premise never established	PanZk.Zkvm.WordCompile.WBuild.Bounded
+premise never established	Solana.Bank.Observed
+premise never established	Solana.BankComplete.Sorted
+premise never established	Solana.Consensus.Finalized
+premise never established	Solana.Consensus.HonestSigners
+premise never established	Solana.Consensus.Regime.Safe
+premise never established	Solana.Consensus.Succession
+premise never established	Solana.PohChain.OpensLast
+premise never established	Solana.PohChain.Receipt
+premise never established	Solana.QAx.CallsEqsHold
+premise never established	Solana.QAx.CallsHold
+premise never established	Solana.QAx.CertTableSound
+premise never established	Solana.QAx.HoldsFrom
+premise never established	Solana.QAx.KeccakRows
+premise never established	Solana.SlotChain.RootInv
+premise never established	Solana.SlotChain.SlotStart
+premise never established	Solana.SlotReceipt.BatchReceived
+premise never established	Solana.SpanSeamSound.Covers
+premise never established	Solana.Votor.Canonical
+premise never established	Solana.Votor.HonestVotes
+proof[definitional-claim]	PanZk.Bushel.Soonvar.SoonTable.evictExpiredAndCascade_preserves_settledIds
+proof[definitional-claim]	PanZk.HolMeta.splitHolAnd_preserves_ground_eq
+proof[definitional-claim]	PanZk.Layerless.Conservation.asset_id_upgrade_invariant
+proof[unused-hypothesis]	PanZk.Bushel.Kit.layJ_cells
+proof[unused-hypothesis]	PanZk.Layerless.ChainMath.asert_pos
+proof[unused-hypothesis]	PanZk.Passkey.GlueSound.cose_blind
+proof[unused-hypothesis]	PanZk.Passkey.GlueSound.flagBit_eq
+proof[unused-hypothesis]	PanZk.Passkey.GlueSound.getD_ad
+proof[unused-hypothesis]	PanZk.Passkey.GlueSound.getD_cdj
+proof[unused-hypothesis]	PanZk.Solana.BankOpen.changeRows_sound_read
+proof[unused-hypothesis]	PanZk.Solana.Blake3.chunkCv_part_binds
+proof[unused-hypothesis]	PanZk.ZkHol.HolToLean.lam_inh
+proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.encodeHolEnvKey64_parts
+proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.encodeHolEnvKey64_strict_sentinel_bounds
+proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.envTableSorted_lookFv_miss
+proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.envTableSorted_lookTy_miss
+proof[unused-hypothesis]	PanZk.ZkLean.SemVmBookSound.getLsbD_two_pow_ne
+proof[unused-hypothesis]	PanZk.Zkvm.HiddenPointer.gather_truth
+proof[unused-hypothesis]	PanZk.Zkvm.InferenceGateCell.view_inv
+proof[unused-hypothesis]	PanZk.Zkvm.SbpfChipletSound.copy_from
+proof[unused-hypothesis]	PanZk.Zkvm.SbpfChipletSound.key_byte
+proof[unused-hypothesis]	PanZk.Zkvm.SbpfChipletSound.trace_runs
+proof[unused-hypothesis]	PanZk.Zkvm.SbpfSparseSound.hostAligned_window
+proof[unused-hypothesis]	PanZk.Zkvm.SemVmTranscript.qLane_values
+proof[unused-hypothesis]	PanZk.Zkvm.SolanaSquared.Book.credited_rel
+proof[unused-hypothesis]	PanZk.Zkvm.TransparentOpeningW.tri_wProg
+proof[unused-hypothesis]	PanZk.Zkvm.Word256.byteVarW_sound
+proof[unused-hypothesis]	PanZk.Zkvm.Word256.sextLitW_sound
+proof[unused-hypothesis]	PanZk.Zkvm.Word256.testBit_sextNat
+proof[unused-hypothesis]	Solana.Step.ordered_of
+shape[closed-fixture]	PanZk.HolMeta.splitHolAnd_preserves_ground_eq
+shape[constant-checker]	PanZk.Zkvm.BinaryCircuit.toothPin
+shape[constant-checker]	Solana.SlotLeaf.noShell
+shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk_pack
+shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk_pack
+shape[dead-quantifier]	PanZk.HolMeta.opLift_congr
+shape[dead-quantifier]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk_pack
+shape[dead-quantifier]	PanZk.ZkLean.U64RoundtripFutamura.FourLaneMasks.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack
+shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq
+shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq
+shape[false-injectivity]	PanZk.Bushel.vk_derived_id_forks
+shape[false-injectivity]	PanZk.ZkLean.ReflectiveTacticBooks.reflective_zolean_bus_bridge_sound
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.busPortCommit256_inj
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.exprHash_inj
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.exprHash_tag_eq
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.hashPair_inj
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.lvlHash_inj
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.lvlListHash_inj
+shape[false-injectivity]	PanZk.ZkLean.SemVmBook.modusPonens_busLink_sound
+shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.mmapObjDigest48_words_inj
+shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.mmap_verified_proof_object_bus_sound
+shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.rv64BusCommit48_inj
+shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.rv64SettledRoot_inj
+shape[false-injectivity]	PanZk.Zkvm.Rv64ImGptMmap.tooth_mmap_forged_bus_digest_rejected
+shape[false-injectivity]	PanZk.Zkvm.SbpfZkExec.sbpfHashPair_inj
+shape[false-injectivity]	PanZk.Zkvm.SbpfZkExec.sbpfSettledRoot_inj
+shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent
+shape[restates-premise]	PanZk.Layerless.Spine.rank_collapse
+shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals
+shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andL
+shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andR
+shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk
+shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk
+shape[trivial-predicate]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk
+shape[trivial-predicate]	PanZk.ZkLean.U64RoundtripFutamura.FourLaneMasks.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk
+shape[unlocated-collision]	PanZk.Bushel.BushelSpec.refusal_binding
+shape[unlocated-collision]	PanZk.Bushel.CapSys.capLogHead_binding
+shape[unlocated-collision]	PanZk.Bushel.PrefixUmem.UmemTree.unblinded_root_binding_or_collision
+shape[unlocated-collision]	PanZk.Bushel.ProofRepository.inherited
+shape[unlocated-collision]	PanZk.Bushel.RefinementContract.commitView_injective_or_collision
+shape[unlocated-collision]	PanZk.Bushel.RefinementContract.realizes_root_binding
+shape[unlocated-collision]	PanZk.Bushel.SaltedLeafSlab.cellOpTurn_sound
+shape[unlocated-collision]	PanZk.Bushel.StateLayout.open_binding
+shape[unlocated-collision]	PanZk.Bushel.Voice.digest_said
+shape[unlocated-collision]	PanZk.Bushel.contestedPeerExit_binding
+shape[unlocated-collision]	PanZk.Bushel.mfold_binding
+shape[unlocated-collision]	PanZk.Bushel.peer_turn_after_sync_accepted
+shape[unlocated-collision]	PanZk.Bushel.privLeg_binding
+shape[unlocated-collision]	PanZk.Bushel.publicLeafDeltas_reconstruct_all_paths
+shape[unlocated-collision]	PanZk.Bushel.saltedCellTurn_sound
+shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_wprg_merkle_sound
+shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_wprg_reject_sound
+shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_zk_turn_sound
+shape[unlocated-collision]	PanZk.Bushel.updateFields_sound
+shape[unlocated-collision]	PanZk.Bushel.updateFields_sound_head
+shape[unlocated-collision]	PanZk.Bushel.verifyOpens_sound
+shape[unlocated-collision]	PanZk.Solana.AccountMap.open_write
+shape[unlocated-collision]	PanZk.Solana.AccountMap.path_sound
+shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.root_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.same_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.spine_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.chain_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.chain_eq
+shape[unlocated-collision]	PanZk.Solana.Blake3.chunkCv_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.chunkCv_part_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.chunkOutput_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.part_binds
+shape[unlocated-collision]	PanZk.Solana.Blake3.rootOutput_binds
+shape[unlocated-collision]	PanZk.Solana.Poh.agree_sigs
+shape[unlocated-collision]	PanZk.Solana.Poh.chain_binds
+shape[unlocated-collision]	PanZk.Solana.Poh.hashes_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.leaves_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.level_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.merkleRoot_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.nextHash_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.nodeHash_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.pointwise_sigs
+shape[unlocated-collision]	PanZk.Solana.Poh.root_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.sha256_inj
+shape[unlocated-collision]	PanZk.Solana.Poh.slot_binds
+shape[unlocated-collision]	PanZk.Solana.Poh.slot_binds_signatures
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.call_holds
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.holds_of_facts
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.jsonReveals_hold
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.pathDigest_pins
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.segWords_pins
+shape[unlocated-collision]	PanZk.WitnessedCall.Call.shown_pins
+shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_carried
+shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed
+shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed_chain
+shape[unlocated-collision]	PanZk.WitnessedCall.Run.sealed_carried
+shape[unlocated-collision]	PanZk.ZkLean.SemVmBookSound.spongeCollisionFree_or_collision
+shape[unlocated-collision]	PanZk.Zkvm.CycleSound.checked_tree
+shape[unlocated-collision]	PanZk.Zkvm.HiddenAdjacent.bad_cases
+shape[unlocated-collision]	Solana.AlpenglowBlock.above_binds
+shape[unlocated-collision]	Solana.AlpenglowBlock.alpenglow_safe
+shape[unlocated-collision]	Solana.AlpenglowBlock.binding
+shape[unlocated-collision]	Solana.AlpenglowBlock.foldPath_inv
+shape[unlocated-collision]	Solana.AlpenglowBlock.open_binds
+shape[unlocated-collision]	Solana.AlpenglowBlock.packet_binds
+shape[unlocated-collision]	Solana.AlpenglowBlock.pair_inv
+shape[unlocated-collision]	Solana.AlpenglowBlock.sha_tr
+shape[unlocated-collision]	Solana.AlpenglowBlock.upLevel_inj
+shape[unlocated-collision]	Solana.AlpenglowBlock.upRoot_inj
+shape[unlocated-collision]	Solana.BankKey.accepted_bank
+shape[unlocated-collision]	Solana.BankKey.bank_root
+shape[unlocated-collision]	Solana.BankKey.banks_chain
+shape[unlocated-collision]	Solana.BankKey.banks_fold
+shape[unlocated-collision]	Solana.BankKey.fold_root
+shape[unlocated-collision]	Solana.BankKey.open_banks_bind
+shape[unlocated-collision]	Solana.BankKey.planned_banks
+shape[unlocated-collision]	Solana.BankKey.readings_chain
+shape[unlocated-collision]	Solana.BankKey.root_chain
+shape[unlocated-collision]	Solana.Chain.chain_binds
+shape[unlocated-collision]	Solana.Chain.inner_binds
+shape[unlocated-collision]	Solana.Chain.open_binds
+shape[unlocated-collision]	Solana.Consensus.finalized_binds
+shape[unlocated-collision]	Solana.FoldChain.fold_sound
+shape[unlocated-collision]	Solana.FoldChain.jact_inv
+shape[unlocated-collision]	Solana.PohChain.entries_bind
+shape[unlocated-collision]	Solana.PohChain.opensLast_binds
+shape[unlocated-collision]	Solana.Root.bound_opens
+shape[unlocated-collision]	Solana.Root.chain_binds
+shape[unlocated-collision]	Solana.Root.chain_binds_images
+shape[unlocated-collision]	Solana.Root.chain_of_chain
+shape[unlocated-collision]	Solana.Root.distinct_outs
+shape[unlocated-collision]	Solana.Root.out_inj
+shape[unlocated-collision]	Solana.Root.step_of_step
+shape[unlocated-collision]	Solana.SlotChain.chain_of_slots
+shape[unlocated-collision]	Solana.SlotChain.chain_of_slots_join
+shape[unlocated-collision]	Solana.SlotChain.open_chain_of_slots
+shape[unlocated-collision]	Solana.SlotChain.open_slots_inv
+shape[unlocated-collision]	Solana.SlotChain.open_slots_reached
+shape[unlocated-collision]	Solana.SlotChain.receipt_of_run
+shape[unlocated-collision]	Solana.SlotChain.rootInv_chain
+shape[unlocated-collision]	Solana.SlotChain.slots_reached
+shape[unlocated-collision]	Solana.SpanReceipt.receive_span_sound
+shape[unlocated-collision]	Solana.SpanReceipt.root_chain_blocks

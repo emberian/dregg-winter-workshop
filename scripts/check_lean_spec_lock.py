@@ -7,6 +7,7 @@
     python3 scripts/check_lean_spec_lock.py --artifacts [<pkg>.] # MetaM kernel-type artifact->semantics gate (built trees)
     python3 scripts/check_lean_spec_lock.py --self-test          # negative-probe self-test of MetaM ArtifactGate
     python3 scripts/check_lean_spec_lock.py --kats [<exe>...]    # compiled known-answer checks
+    python3 scripts/check_lean_spec_lock.py --statements [<pkg>...]  # hollow-statement audit (built trees)
     python3 scripts/check_lean_spec_lock.py --tighten            # drop baseline slack that vanished
     python3 scripts/check_lean_spec_lock.py --trust-table        # print what compiled Lean trusts of Rust
     python3 scripts/check_lean_spec_lock.py --write-trust-table  # write it to docs/notes/compiled-lean-trust.md
@@ -42,6 +43,11 @@ State lives in scripts/lean_spec_locks.json:
   ``.olean`` files, so it is separate from ``--check``; it runs
   ``scripts/lean_axiom_gate/AxiomGate.lean`` and fails if any theorem under the root depends on an
   axiom outside ``propext``, ``Classical.choice``, ``Quot.sound``.
+* ``statement_roots``: Lean packages, the arguments ``olean-audit`` (dsig-v2/lean/OleanAudit.lean)
+  gets there, and the file of known findings. ``--statements`` runs the auditor's self-test, then
+  fails on a finding whose rule and declaration are not in that file: a theorem that restates its
+  premise, allows "or some collision exists", assumes a predicate nothing establishes, and so on.
+  ``--statements --write-known`` rewrites the files.
 * ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
   not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
   ``lake exe <exe>`` in each package and fails on a nonzero exit.
@@ -675,6 +681,26 @@ def run_kats(state: dict, only: list[str]) -> list[str]:
     return errors
 
 
+def run_statements(state: dict, only: list[str], write: bool) -> list[str]:
+    lake_bin = find_lake() or "lake"
+    entries = state["statement_roots"]
+    if only:
+        entries = [e for e in entries if e["package"] in only]
+        if not entries:
+            return [f"statements: no statement_roots entry matches {only}"]
+    probe = subprocess.run([lake_bin, "exe", "olean-audit", "--self-test"], cwd=REPO / "dsig-v2" / "lean")
+    if probe.returncode != 0:
+        return ["statements: olean-audit --self-test failed (lake build olean-audit AuditProbe first)"]
+    errors = []
+    for e in entries:
+        flag = "--write-baseline" if write else "--baseline"
+        cmd = [lake_bin, "exe", "olean-audit", flag, str(REPO / e["known"]), *e["args"]]
+        rc = subprocess.run(cmd, cwd=REPO / e["package"]).returncode
+        if rc != 0 and not write:
+            errors.append(f"statements: {e['package']}: findings not in {e['known']} (rc={rc})")
+    return errors
+
+
 def run_artifact_self_test() -> list[str]:
     if not ARTIFACT_GATE.is_file():
         return [f"artifact-gate: {rel(ARTIFACT_GATE)} is missing"]
@@ -796,6 +822,8 @@ def main() -> int:
     ap.add_argument("--artifacts", nargs="*", metavar="TARGET", help="run the MetaM artifact->semantics gate on built trees")
     ap.add_argument("--self-test", action="store_true", help="run MetaM ArtifactGate negative-probe self-test (catches Theatre of Teeth)")
     ap.add_argument("--kats", nargs="*", metavar="EXE", help="run the compiled known-answer checks (all kat_exes if none named)")
+    ap.add_argument("--statements", nargs="*", metavar="PKG", help="run olean-audit on built trees (all statement_roots if none named)")
+    ap.add_argument("--write-known", action="store_true", help="with --statements: rewrite the files of known findings")
     ap.add_argument("--tighten", action="store_true", help="lower anti-cheat baseline caps to what the tree now has")
     ap.add_argument("--trust-table", action="store_true", help="print the table of what compiled Lean trusts of Rust")
     ap.add_argument("--write-trust-table", action="store_true", help=f"write that table to {rel(TRUST_TABLE)}")
@@ -819,6 +847,7 @@ def main() -> int:
         and args.artifacts is None
         and not args.self_test
         and args.kats is None
+        and args.statements is None
     ):
         args.check = True
 
@@ -852,6 +881,8 @@ def main() -> int:
         errors += art_errors
     if args.kats is not None:
         errors += run_kats(state, args.kats)
+    if args.statements is not None:
+        errors += run_statements(state, args.statements, args.write_known)
 
     for e in errors:
         print("FAIL " + e, file=sys.stderr)

@@ -95,3 +95,19 @@ root = "CostMain"
 [[lean_exe]]
 name = "slab-plan-bench"
 root = "PlanBench"
+
+# Reads compiled theorems and reports the ones that say less than their names (`OleanAudit.lean`):
+# `lake exe olean-audit Dsig.+` here, `lake exe olean-audit --scope PanZk --scope Dsig PanZk.+` in panzk/lean.
+[[lean_lib]]
+name = "OleanAudit"
+globs = ["OleanAudit", "OleanAudit.+"]
+
+[[lean_exe]]
+name = "olean-audit"
+root = "OleanAudit"
+supportInterpreter = true
+
+# The auditor's own test: statements it must report and statements it must leave alone.
+[[lean_lib]]
+name = "AuditProbe"
+globs = ["AuditProbe.+"]

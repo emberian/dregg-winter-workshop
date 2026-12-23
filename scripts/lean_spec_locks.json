@@ -66,6 +66,12 @@
     ],
     "exceptions": [
       {
+        "file": "dsig-v2/lean/OleanAudit.lean",
+        "token": "unsafe",
+        "max": 4,
+        "reason": "Loading an environment's extensions runs their initializers (`enableInitializersExecution`); an audit tool, proves nothing."
+      },
+      {
         "file": "dsig-v2/lean/Dsig/ConcreteSecurity/Audit.lean",
         "token": "unsafe",
         "max": 1,
@@ -243,6 +249,33 @@
     {
       "name": "zero-custodian Dark-PoUW",
       "path": "hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs"
+    }
+  ],
+  "statement_roots": [
+    {
+      "package": "dsig-v2/lean",
+      "known": "scripts/lean_known_findings/dsig.tsv",
+      "args": [
+        "Dsig.+"
+      ]
+    },
+    {
+      "package": "panzk/lean",
+      "known": "scripts/lean_known_findings/panzk.tsv",
+      "args": [
+        "--scope",
+        "PanZk",
+        "--scope",
+        "Solana",
+        "--scope",
+        "Dsig",
+        "--report",
+        "PanZk",
+        "--report",
+        "Solana",
+        "PanZk.+",
+        "Solana.+"
+      ]
     }
   ],
   "axiom_roots": [

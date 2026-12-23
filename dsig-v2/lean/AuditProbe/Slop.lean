@@ -1,0 +1,86 @@
+namespace AuditProbe.Slop
+
+/-! Statements `olean-audit` must report, one per shape (`OleanAudit.slopExpect`). From Aurora's `slop_probe`. -/
+
+-- (1) tautological record projection under a grand name
+structure SettleCert where
+  amount : Nat
+  solvent : amount ≤ 100
+def Solvent (c : SettleCert) : Prop := c.amount ≤ 100
+theorem solvent_wit : Solvent ⟨0, Nat.zero_le _⟩ := Nat.zero_le _
+theorem settlement_solvent_forever (c : SettleCert) : Solvent c := c.solvent
+
+-- (2) P → P through one layer of indirection
+def Hidden (n : Nat) : Prop := n = n
+theorem hidden_wit : Hidden 0 := rfl
+theorem pool_hidden_preserved (n : Nat) (h : Hidden n) : Hidden n := by
+  have h' := h
+  exact id h'
+
+-- (3) 0 = 0 adapter: both sides discard their input
+def denoteQuoted (_e : List Nat) : Nat := 0
+def evalRef (_e : List Nat) : Nat := 0
+theorem evalHoM_rel (e : List Nat) : denoteQuoted e = evalRef e := rfl
+
+-- (4) constant-zero implementation of a named quantity, with a bound
+def onlineScaleLookups (_n _m : Nat) : Nat := 0
+theorem onlineScaleLookups_bounded (n m : Nat) : onlineScaleLookups n m ≤ n := Nat.zero_le _
+
+-- (5) one closed fixture under a universal-sounding name
+def compile (p : List Nat) : Option (List Nat) := if p = [1, 2, 3] then some [3, 2, 1] else none
+def run (p : List Nat) : Nat := p.foldl (· + ·) 0
+theorem compile_preserves_semantics : (compile [1, 2, 3]).map run = some (run [1, 2, 3]) := by decide
+
+-- (6) a premise only the empty instance satisfies, witnessed by the empty instance
+def SoundRules (rules : List Nat) : Prop := ∀ r, r ∈ rules → r = r + 1
+theorem soundRules_nil : SoundRules [] := by intro r h; cases h
+theorem checker_sound (rules : List Nat) (h : SoundRules rules) (r : Nat) (hr : r ∈ rules) :
+    run [r] = run [r + 1] := by rw [← h r hr]
+
+-- (7) two premises, each witnessed somewhere, never jointly satisfiable
+def IsZero (n : Nat) : Prop := n = 0
+def IsOne (n : Nat) : Prop := n = 1
+theorem isZero_wit : IsZero 0 := rfl
+theorem isOne_wit : IsOne 1 := rfl
+theorem bridge_sound (n : Nat) (h0 : IsZero n) (h1 : IsOne n) : run [n] = 42 := by
+  unfold IsZero at h0; unfold IsOne at h1; omega
+
+-- (8) impossible premise that is not literally `False` and not a project predicate
+theorem refinement_sound (n : Nat) (h : n + 1 = 0) : run [n] = 7 := by omega
+
+-- (9) a hypothesis the proof never uses
+theorem run_nil (n : Nat) (h : IsZero n) : run [n, 0] = run [0, n] := by unfold run; simp
+
+-- (10) an implementation equal to its specification by definition
+def spec (n : Nat) : Nat := n + n
+def impl (n : Nat) : Nat := spec n
+theorem impl_refines (n : Nat) : impl n = spec n := rfl
+
+-- (11) a function whose only theorem is about the length of what it returns
+def encode (p : List Nat) : List Nat := p.reverse
+theorem encode_length (p : List Nat) : (encode p).length = p.length := by unfold encode; simp
+
+-- (12) the alternative "or some collision exists", which a hash of longer inputs always meets
+def Collides (H : List Nat → Fin 7) : Prop := ∃ a b, a ≠ b ∧ H a = H b
+theorem opening_unique (H : List Nat → Fin 7) (a b : List Nat) (h : H a = H b) :
+    a = b ∨ Collides H :=
+  if e : a = b then .inl e else .inr ⟨a, b, e, h⟩
+theorem opening_unique_of_no_collision (H : List Nat → Fin 7) (hn : ¬ Collides H) (a b : List Nat)
+    (h : H a = H b) : a = b := (opening_unique H a b h).resolve_right hn
+structure Pair (H : List Nat → Fin 7) where
+  a : List Nat
+  b : List Nat
+  ne : a ≠ b
+  eq : H a = H b
+theorem opening_unique_of_no_pair (H : List Nat → Fin 7) (a b : List Nat) (h : H a = H b) :
+    a = b ∨ Nonempty (Pair H) := if e : a = b then .inl e else .inr ⟨⟨a, b, e, h⟩⟩
+
+-- (13) a hash of 128 bits to 64 assumed injective
+structure Block where
+  lo : BitVec 64
+  hi : BitVec 64
+def CollisionFree (H : Block → BitVec 64) : Prop := ∀ x y, H x = H y → x = y
+theorem digest_unique (H : Block → BitVec 64) (h : CollisionFree H) (x y : Block)
+    (e : H x = H y) : x.lo = y.lo := by rw [h x y e]
+
+end AuditProbe.Slop
