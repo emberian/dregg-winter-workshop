@@ -1,13 +1,15 @@
 //! Differential test for the Lean bank product component over the SemVM
 //! entry WordSystems, each proved alone by one `WordAndCo` run. The
 //! single-region fixture appends ClaimBatch immediately after that run, then
-//! draws the bank folding challenge. (A SemVM child proves its entry rows as
-//! region 0 of its regions batch; `fp_ragged` follows that run.)
+//! draws the bank folding challenge. The rows of the circuit without a product
+//! are not in the outer sum-check; the inner one has them at a point of their
+//! own. (A SemVM child proves its entry rows as region 0 of its regions batch;
+//! `fp_ragged` follows that run.)
 
 use crate::fixed_point_recursion::lean_ties::tie;
 use crate::sem_vm::{SemOutcome, SemVmProgram};
 use crate::simd_jit::CompiledWordWitness;
-use dsig_binfield::{BinExt, BinTranscript, GF2_64, pcs::WordClaim, zk_masks::SparseQuery};
+use dsig_binfield::{BinExt, BinTranscript, GF2_64, zk_masks::SparseQuery};
 use dsig_field::duplex::DuplexTap;
 use dsig_field::{duplex::with_duplex_tap, rng::XofRng};
 use dsig_slab::carried_public::{
@@ -19,7 +21,7 @@ use dsig_slab::claim_batch::{
 use dsig_slab::hidden::{Coprocessor, run_coprocessor_prover, run_coprocessor_verifier};
 use dsig_slab::word_ops::{WordAndCo, WordSystem};
 use dsig_slab::{Bits, Layout};
-use dsig_slab::{claim_batch::ClaimBatchProof, layout::ReservedLayout};
+use dsig_slab::claim_batch::ClaimBatchProof;
 
 #[test]
 fn entry_product_matches_native_sparse_bank() {
@@ -108,7 +110,6 @@ fn entry_product_matches_native_sparse_bank() {
             weight,
             shape.slots(),
             lambda,
-            None,
         );
     }
 }
@@ -125,25 +126,40 @@ fn check_view(
     weight: BinExt,
     mask_base: usize,
     lambda: BinExt,
-    native: Option<(&ReservedLayout, &WordClaim)>,
 ) {
     let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
         "../artifacts/sem_vm/fp_bank_entry_product.sembook"
     ))
     .unwrap();
     let n = rhos.len();
+    // `WordAndCo` takes the rows without a product out of the outer sum-check.
+    let (prod, lin) = sys.split_linear();
+    let outer_rounds = 6 + prod.transparent_row_vars();
+    let inner_rounds = sys.transparent_segment_vars();
+    let lin_vars = if lin.num_rows() == 0 { 0 } else { 6 + lin.transparent_row_vars() };
+    // The slots of the finals, of the segment's value and of the product's three pads.
+    let finals = 3 * outer_rounds;
+    let sends = finals + 3 + 2 * inner_rounds + 1;
+    let (value, slots_end) = (sends - 1, sends + 3);
+    assert_eq!(mask_base, slots_end);
     let ordinal = queries.len() - 1;
     let batch_query = &queries[ordinal];
     let mut arena = tape.absorbed[start..start + tie("entry_run_words")].to_vec();
-    arena.push(0);
-    let seal = tape.squeezed[25];
+    arena.resize(arena.len().next_multiple_of(2), 0);
+    let seal_at = arena.len();
+    // A draw starts a fresh squeeze block after a message; draws with no message between them share
+    // blocks: tau, then the linear rows' point with gamma.
+    let tau_blocks = (5 * outer_rounds).div_ceil(17);
+    let gamma_at = tau_blocks + outer_rounds;
+    let inner_at = gamma_at + (5 * (lin_vars + 1)).div_ceil(17);
+    let seal = tape.squeezed[inner_at + inner_rounds];
     arena.extend_from_slice(&seal[..5]);
     arena.extend(lambda.0.map(|x| x.0));
 
     // Use the native sparse terms directly, without reconstructing
     // the prover's multiplication formula in the test oracle.
     let mut residual = BinExt::ZERO;
-    let mut coeffs = [BinExt::ZERO; 59];
+    let mut coeffs = vec![BinExt::ZERO; slots_end];
     let mut power = lambda * lambda;
     for q in &queries[2..4] {
         residual ^= q.value * power;
@@ -152,7 +168,7 @@ fn check_view(
         }
         power *= lambda;
     }
-    let slots = [30, 31, 56, 57, 58];
+    let slots = [finals, finals + 1, sends, sends + 1, sends + 2];
     assert!(
         coeffs
             .iter()
@@ -163,7 +179,8 @@ fn check_view(
     for i in slots {
         arena.extend(coeffs[i].0.map(|x| x.0));
     }
-    // The native batch has the first segment pad at slot 55, then
+    let rows_at = arena.len();
+    // The native batch has the first segment pad at slot `value`, then
     // exactly two fresh pad slots per round. Zero coefficients may
     // disappear from the sparse representation.
     for _ in 4..ordinal {
@@ -171,7 +188,7 @@ fn check_view(
     }
     let mut batch_coeffs = vec![BinExt::ZERO; mask_base + 2 * n];
     for &(slot, coeff) in &batch_query.terms {
-        assert!(slot == 55 || slot >= 59);
+        assert!(slot == value || slot >= slots_end);
         batch_coeffs[slot] = power * coeff;
     }
     for (j, (&r, &msg)) in rhos.iter().zip(&batch.rounds).enumerate() {
@@ -186,39 +203,41 @@ fn check_view(
     for v in [
         batch.value,
         weight,
-        batch_coeffs[55],
+        batch_coeffs[value],
         power * batch_query.value,
     ] {
         arena.extend(v.0.map(|x| x.0));
     }
-    // Entry binds ten τ coordinates in the first three squeeze blocks.
-    // Each later challenge starts a fresh block after its message.
-    let tau_words: Vec<_> = tape.squeezed[..3].iter().flatten().copied().collect();
     let ext = |ws: &[u64]| BinExt(core::array::from_fn(|i| GF2_64(ws[i])));
-    let tau: Vec<_> = tau_words.chunks_exact(5).map(ext).collect();
-    let outer: Vec<_> = tape.squeezed[3..13].iter().map(|w| ext(w)).collect();
-    let gamma = ext(&tape.squeezed[13]);
-    let inner: Vec<_> = tape.squeezed[14..25].iter().map(|w| ext(w)).collect();
+    let packed = |from: usize, count: usize| -> Vec<BinExt> {
+        let words: Vec<_> = tape.squeezed[from..from + (5 * count).div_ceil(17)].iter().flatten().copied().collect();
+        words.chunks_exact(5).take(count).map(ext).collect()
+    };
+    let tau = packed(0, outer_rounds);
+    let outer: Vec<_> = tape.squeezed[tau_blocks..gamma_at].iter().map(|w| ext(w)).collect();
+    let mut tau_lin = packed(gamma_at, lin_vars + 1);
+    let gamma = tau_lin.pop().unwrap();
+    let inner: Vec<_> = tape.squeezed[inner_at..inner_at + inner_rounds].iter().map(|w| ext(w)).collect();
 
     // Derive public factors without reading any returned slot or residual.
-    let at = |x: &[BinExt], i: usize| {
-        x.iter().enumerate().fold(BinExt::ONE, |prod, (j, &xj)| {
-            prod * (xj ^ BinExt::from_bit((i >> j) & 1 == 0))
-        })
-    };
-    let gate =
-        (0..64 * sys.num_rows()).fold(BinExt::ZERO, |sum, i| sum ^ at(&tau, i) * at(&outer, i));
-    let wiring = WordSystemWiringOracle::new(sys);
-    let constants = WordSystemConstOracle::new(sys);
+    let gate = tau.iter().zip(&outer).fold(BinExt::ONE, |v, (&x, &y)| v * (BinExt::ONE ^ x ^ y));
     let mut wire = BinExt::ZERO;
     let mut constant = BinExt::ZERO;
     let mut factor = BinExt::ONE;
-    for side in 0..3 {
-        let mut point = outer.clone();
-        point.extend([BinExt::from_bit(side == 1), BinExt::from_bit(side == 2)]);
-        constant ^= factor * constants.eval(&point);
-        wire ^= factor * wiring.eval(&[inner.as_slice(), &point].concat());
-        factor *= gamma;
+    // The sides of the rows with a product at the outer point, then those of the linear rows at theirs.
+    for (rows, at) in [(&prod, &outer), (&lin, &tau_lin)] {
+        if rows.num_rows() == 0 {
+            continue;
+        }
+        let wiring = WordSystemWiringOracle::new(rows);
+        let constants = WordSystemConstOracle::new(rows);
+        for side in 0..3 {
+            let mut point = at.clone();
+            point.extend([BinExt::from_bit(side == 1), BinExt::from_bit(side == 2)]);
+            constant ^= factor * constants.eval(&point);
+            wire ^= factor * wiring.eval(&[inner.as_slice(), &point].concat());
+            factor *= gamma;
+        }
     }
     for x in [gate, wire, constant, gamma] {
         arena.extend(x.0.map(|x| x.0));
@@ -228,37 +247,22 @@ fn check_view(
     let mut full = vec![BinExt::ZERO; mask_base + 2 * n];
     let mut scalar = BinExt::ZERO;
     let mut pow = BinExt::ONE;
-    let mut others = BinExt::ZERO;
     for (i, q) in queries.iter().enumerate() {
         if i < 4 || i == ordinal {
             scalar ^= pow * q.value;
         } else {
-            others ^= pow * q.value;
-            assert!(q.terms.iter().all(|&(s, _)| s >= 59 && s < mask_base));
+            assert!(q.terms.iter().all(|&(s, _)| s >= slots_end && s < mask_base));
         }
         for &(slot, c) in &q.terms {
             full[slot] ^= pow * c;
         }
         pow *= lambda;
     }
-    if let Some((reserved, bank)) = native {
-        assert_eq!(bank.value ^ others, scalar);
-        let terms: std::collections::HashMap<_, _> = bank.terms.iter().copied().collect();
-        assert_eq!(terms.len(), bank.terms.len());
-        for i in (0..59).chain(mask_base..full.len()) {
-            let mut c = full[i];
-            for j in 0..5 {
-                let word = reserved.bank_word_index(5 * i + j);
-                assert_eq!(terms.get(&word).copied().unwrap_or(BinExt::ZERO), c);
-                c = c.mul_y();
-            }
-        }
-    }
-    for slot in [30, 31, 32, 55, 56, 57, 58] {
+    for slot in [finals, finals + 1, finals + 2, value, sends, sends + 1, sends + 2] {
         arena.extend(full[slot].0.map(|x| x.0));
     }
     arena.extend(scalar.0.map(|x| x.0));
-    for (draws, degree, base) in [(&outer, 3, 0), (&inner, 2, 33)] {
+    for (draws, degree, base) in [(&outer, 3, 0), (&inner, 2, finals + 3)] {
         for (j, rho) in draws.iter().enumerate() {
             arena.extend(rho.0.map(|x| x.0));
             arena.push(0);
@@ -280,49 +284,41 @@ fn check_view(
             .outcome
     };
     assert_eq!(execute(arena.clone()), SemOutcome::Ok);
-    if native.is_some() {
-        eprintln!(
-            "fp entry bank: {} of {} mask slots checked against PCS, {} prior queries",
-            59 + 2 * n,
-            full.len(),
-            ordinal
-        );
-        return;
-    }
     // Every native coefficient, including the seven overlaps and
     // the total residual, must affect the emitted relation.
     let mut probes = Vec::new();
     for i in 0..n {
-        probes.extend([338 + 26 * i + 16, 338 + 26 * i + 21]);
+        probes.extend([rows_at + 26 * i + 16, rows_at + 26 * i + 21]);
     }
     probes.extend((0..7).map(|i| tail + 40 + 5 * i));
-    for i in 0..10 {
+    for i in 0..outer_rounds {
         let start = tail + 80 + 36 * i + 21;
         probes.extend([start, start + 5, start + 10]);
     }
-    for i in 0..11 {
-        let start = tail + 440 + 26 * i + 16;
+    let inner_rows = tail + 80 + 36 * outer_rounds;
+    for i in 0..inner_rounds {
+        let start = inner_rows + 26 * i + 16;
         probes.extend([start, start + 5]);
     }
     assert_eq!(probes.len(), full.len());
     probes.extend([
-        152,
-        157,
-        277,
-        282,
-        287,
-        292,
-        298,
-        303,
-        308,
-        313,
-        318,
-        323,
-        328,
-        333,
-        338,
-        344,
-        349,
+        2 + 5 * finals,
+        2 + 5 * (finals + 1),
+        2 + 5 * value,
+        2 + 5 * sends,
+        2 + 5 * (sends + 1),
+        2 + 5 * (sends + 2),
+        seal_at,
+        seal_at + 5,
+        seal_at + 10,
+        seal_at + 15,
+        seal_at + 20,
+        seal_at + 25,
+        seal_at + 30,
+        seal_at + 35,
+        rows_at,
+        rows_at + 6,
+        rows_at + 11,
         tail,
         tail + 5,
         tail + 10,
@@ -333,7 +329,7 @@ fn check_view(
         tail + 35,
         tail + 75,
         tail + 80,
-        tail + 440,
+        inner_rows,
     ]);
     for word in probes {
         let mut changed = arena.clone();

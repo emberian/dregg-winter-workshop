@@ -11,15 +11,17 @@ used by the child opening statement.
 ## Which bank terms are independently derivable?
 
 The entry WordAnd verifier makes two final checks and seals one product.
-Slots 0 through 29 cover its ten cubic rounds. A, B and C occupy 30–32,
-eleven quadratic rounds occupy 33–54, and slot 55 pads the segment value.
-The product, auxiliary mask α and cross term occupy 56–58. For the seal
+Slots 0 through 26 cover its nine cubic rounds, over the rows with a product.
+A, B and C occupy 27–29, eleven quadratic rounds occupy 30–51, and slot 52
+pads the segment value. The product, auxiliary mask α and cross term occupy
+53–55. The rows that say C = 0 enter the inner sum-check at a point of their
+own, weighed by γ³, γ⁴, γ⁵; they add draws and no slot. For the seal
 challenge e and opened value z, the two product query constants contribute
 
     λ²(e A + z) + λ³(z B + e P + X)
 
 where A, B, P and X are the padded public sends. Their two linear queries
-add λ²e, λ³z, λ³e, λ², λ³ at slots 30, 31, 56, 57, 58 respectively.
+add λ²e, λ³z, λ³e, λ², λ³ at slots 27, 28, 53, 54, 55 respectively.
 The outer and inner final checks at weights 1 and λ also touch some of these
 slots. Compare only after combining all contributions.
 
@@ -27,7 +29,7 @@ The final batch query follows q preceding checks, so its output carries
 weight λ^q. In reverse order a quadratic round at challenge r carries
 scale s to its two fresh pads with coefficients s and sr(1+r). The next
 scale is sr. At the first claim, the resulting scale also multiplies the
-segment pad at slot 55. Division is unnecessary, including when r is zero.
+segment pad at slot 52. Division is unnecessary, including when r is zero.
 The same walk works on the entry inner rounds. The outer cubic walk
 uses Lagrange weights at 0, 1, 2 and 3 with the omitted second value
 reconstructed from the preceding claim.
@@ -42,17 +44,13 @@ DWW_FP_BANK=1 DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --l
 ```
 
 The standalone fixture uses each of the two plain entry circuits and one
-Identity batch. The emitted book checks all 81 coefficients and the total
+Identity batch. The emitted book checks all 78 coefficients and the total
 residual. The Rust test changes each coefficient and additional inputs
-and outputs independently, for 218 rejected cases across the two systems.
+and outputs independently, for 212 rejected cases across the two systems.
 
-With DWW_FP_BANK=1 the test harness replays the entry of real children
-and compares all five limb coefficients of each selected slot against
-the native PCS word query. It subtracts the contributions of the other
-coprocessors from the native residual before comparing the five checked
-equations. The fixture takes the entry gate factor, wiring and constant
-evaluations, terminal tiling weight, aggregate initial scalar, and batch
-ordinal from Rust. It accepts 4 to 65,535 prior queries.
+In a SemVM child the entry rows are region zero of the regions batch, and
+the differential below follows that run on real children. The fixture's
+batch ordinal is an argument, between 4 and 65,535 prior queries.
 
 The full bank still requires deriving all other families' contributions
 and the actual query order, authenticating the inputs and binding the

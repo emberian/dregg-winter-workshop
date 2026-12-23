@@ -25,9 +25,11 @@ structure EntryRun where
   sends : Nat
   products : Nat
 
-/-- The plain entry circuits' run: four row and five word variables, so `6 + 4` outer rounds and
-`6 + 5` inner rounds (the segment's variables). -/
-def entryRun : EntryRun := ⟨10, 11, 56, 1⟩
+/-- The plain entry circuits' run: the rows with a product have three row variables and the words
+five, so `6 + 3` outer rounds and `6 + 5` inner rounds (the segment's variables). The rows that say
+`C = 0` have no part in the outer sum-check: the inner one takes them in at a point of their own
+(`Dsig.Verifier.WordRowsC.receive`), which adds draws and no message. -/
+def entryRun : EntryRun := ⟨9, 11, 53, 1⟩
 
 namespace EntryRun
 
@@ -37,6 +39,8 @@ def segValOff (r : EntryRun) : Nat := 2 + 15 * r.outerRounds + 15 + 10 * r.inner
 def crossOff (r : EntryRun) : Nat := r.segValOff + 5 + 5 * r.products
 /-- The words the run absorbs. -/
 def words (r : EntryRun) : Nat := r.crossOff + 10 * r.products
+/-- The first word of a cell after the run, where the bank fixture has the seal's challenge. -/
+def sealOff (r : EntryRun) : Nat := r.words + r.words % 2
 /-- Mask-bank slots of the run (`sends + 3 products`). -/
 def slots (r : EntryRun) : Nat := r.sends + 3 * r.products
 

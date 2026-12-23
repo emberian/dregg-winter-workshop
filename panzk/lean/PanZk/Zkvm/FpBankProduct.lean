@@ -3,9 +3,11 @@ import PanZk.Zkvm.FpRaggedCore
 /-!
 Single-entry WordAnd and ClaimBatch mask bank differential fixture.
 
-Both plain entry circuits have ten cubic rounds, three final sends, eleven
-quadratic rounds and one segment send. Their first two zero checks are the
-outer and inner final equations. The product contributes the next two
+Both plain entry circuits have `entryRun.outerRounds` cubic rounds, three final
+sends, `entryRun.innerRounds` quadratic rounds and one segment send. Their first
+two zero checks are the outer and inner final equations. The rows without a
+product enter the inner one alone, by the public wiring and constant evaluations
+the fixture is given. The product contributes the next two
 queries with weights λ², λ³. A product only exposes these *contributions*:
 the first two zero checks and the batch can touch some of the same slots.
 -/
@@ -25,12 +27,13 @@ def entryProduct (runPtr sealPtr lambdaPtr : Nat) : SP (List Nat) := do
   let e ← readExt sealPtr
   let l ← readExt lambdaPtr
   let l2 ← SP.extMul l l
+  let (o, s) := (3 * entryRun.outerRounds, entryRun.sends)
   productContribution
-    (← readExt (← addC runPtr (2 + 5 * 30)))
-    (← readExt (← addC runPtr (2 + 5 * 31)))
-    (← readExt (← addC runPtr (2 + 5 * 56)))
-    (← readExt (← addC runPtr (2 + 5 * 57)))
-    (← readExt (← addC runPtr (2 + 5 * 58)))
+    (← readExt (← addC runPtr (2 + 5 * o)))
+    (← readExt (← addC runPtr (2 + 5 * (o + 1))))
+    (← readExt (← addC runPtr (2 + 5 * s)))
+    (← readExt (← addC runPtr (2 + 5 * (s + 1))))
+    (← readExt (← addC runPtr (2 + 5 * (s + 2))))
     e l2 (← SP.extMul l2 l)
 
 /-- Independent fixture rows expose each public message and the native
@@ -71,6 +74,12 @@ def reducePads (id ptr n scale init : Nat) : SP (Nat × Nat) := do
   let (coefPtr, sumPtr) ← SP.consRead one pair
   return (← SP.extFromWords (← unpackExt5 one coefPtr), ← SP.extFromWords (← unpackExt5 one sumPtr))
 
+/-- Cells after the batch rows: the four terminal values, then the sixty words
+`entryBank` reads, then a row a round of the outer and of the inner sum-check. -/
+def outerRows : Nat := 40
+def innerRows : Nat := outerRows + 18 * entryRun.outerRounds
+def initialCell : Nat := innerRows + 13 * entryRun.innerRounds
+
 /-- Combine direct gate, inner, product and batch terms at the seven
 overlapping or non-round slots. Public gate weight and two public
 matrix evaluations enter from the fixture's registered system. -/
@@ -78,15 +87,15 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let zeroExt ← SP.extConst 0
-  let l ← SP.extFromWords (← arenaWordsAt one (entryRun.words + 6) 5)
+  let l ← SP.extFromWords (← arenaWordsAt one (entryRun.sealOff + 5) 5)
   let extra ← readCells one (← addC tailPtr 10) 30
   let gate ← SP.extFromWords (extra.take 5)
   let wire ← SP.extFromWords ((extra.drop 5).take 5)
   let constTerm ← SP.extFromWords ((extra.drop 10).take 5)
   let gamma ← SP.extFromWords ((extra.drop 15).take 5)
-  let (_,outer) ← reducePads 2 (← addC tailPtr (40 + 9*18))
+  let (_,outer) ← reducePads 2 (← addC tailPtr (innerRows - 18))
     (← SP.const (BitVec.ofNat 64 entryRun.outerRounds)) (← SP.extConst 1) zeroExt
-  let (target,inner) ← reducePads 1 (← addC tailPtr (40 + 10*18 + 10*13))
+  let (target,inner) ← reducePads 1 (← addC tailPtr (initialCell - 13))
     (← SP.const (BitVec.ofNat 64 entryRun.innerRounds)) l zeroExt
   let b ← SP.extMul target gamma
   let c ← SP.extAdd gate (← SP.extMul b gamma)
@@ -105,9 +114,9 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
     total ← SP.extAdd total (← SP.extMul msg k)
   SP.trapIf (← neqWords (← (slots ++ [total]).flatMapM SP.extToWords) (extra.drop 20))
 
-/-- Differential test book. Arena words 0..296 are the native absorbed
-run, 298..307 are the seal and folding challenges, then six expected values
-from the native recorder, then batch rows, terminal values and the two
+/-- Differential test book. The arena's first `entryRun.words` words are the
+native absorbed run; from `entryRun.sealOff` on come the seal and folding
+challenges, then six expected values from the native recorder, then batch rows, terminal values and the two
 entry reductions. All five equations are combined into the final residual.
 The standalone fixture has one claim. A full child supplies its combined
 initial scalar and the ordinal of its final batch query. -/
@@ -118,24 +127,24 @@ def entryProductFixture : SemBook :=
     srcs := [SP.region 0 "fp_bank_entry_product" 1 do
       let z ← SP.const 0#64
       let one ← SP.const 1#64
-      let result ← entryProduct z (← SP.const (BitVec.ofNat 64 (entryRun.words + 1)))
-        (← SP.const (BitVec.ofNat 64 (entryRun.words + 6)))
+      let result ← entryProduct z (← SP.const (BitVec.ofNat 64 entryRun.sealOff))
+        (← SP.const (BitVec.ofNat 64 (entryRun.sealOff + 5)))
       let actual ← result.flatMapM SP.extToWords
-      let expected ← arenaWordsAt one (entryRun.words + 11) 30
+      let expected ← arenaWordsAt one (entryRun.sealOff + 10) 30
       SP.trapIf (← neqWords actual expected)
       let n ← SP.arg0
       SP.trapIf (← SP.or (← SP.ltu n (← SP.const 7#64)) (← SP.ltu (← SP.const 40#64) n))
       let size ← SP.add n (← SP.add (← SP.shl n 2) (← SP.shl n 3))
-      let tailPtr ← SP.addK size 169#64
+      let tailPtr ← SP.addK size (BitVec.ofNat 64 ((entryRun.sealOff + 40) / 2))
       let tail ← readCells one tailPtr 10
       let value ← SP.extFromWords (tail.take 5)
       let weight ← SP.extFromWords ((tail.drop 5).take 5)
       let ordinal ← SP.arg1
-      let scale ← batchPower (← SP.extFromWords (← arenaWordsAt one (entryRun.words + 6) 5)) ordinal
+      let scale ← batchPower (← SP.extFromWords (← arenaWordsAt one (entryRun.sealOff + 5) 5)) ordinal
       let init ← SP.extMul scale (← SP.extMul value weight)
       let (coef,sum) ← reducePads 1 (← SP.subK tailPtr 13#64) n scale init
       let coefW ← SP.extToWords coef
-      let initW := (← readCells one (← addC tailPtr (40 + 10*18 + 11*13)) 3).take 5
+      let initW := (← readCells one (← addC tailPtr initialCell) 3).take 5
       let single ← SP.eq ordinal (← SP.const 4#64)
       SP.trapIf (← SP.and single (← neqWords initW (← arenaWordsAt one entryRun.segValOff 5)))
       let initial ← SP.extFromWords initW

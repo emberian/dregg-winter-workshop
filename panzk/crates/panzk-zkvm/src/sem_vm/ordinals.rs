@@ -258,7 +258,7 @@ mod tests {
         let end = runs.last().unwrap();
         assert_eq!(
             (end.slots.end, end.claims.end, end.queries.end),
-            (301, 12, 30)
+            (296, 12, 30)
         );
         let mut zeros = vec![BinExt::ZERO; end.slots.end + 2 * 20];
         assert!(check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));

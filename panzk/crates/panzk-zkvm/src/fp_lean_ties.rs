@@ -194,7 +194,8 @@ fn lean_ties_match_rust() {
         let end = 14 + u32::from_le_bytes(artifact[10..14].try_into().unwrap()) as usize;
         let sys = WordSystem::from_lean_wprg_bytes(&artifact[14..end]).unwrap();
         assert_eq!(WordAndCo::segment_vars(&sys), segment_vars);
-        assert_eq!(6 + sys.transparent_row_vars(), outer);
+        // The outer sum-check is of the rows with a product.
+        assert_eq!(6 + sys.split_linear().0.transparent_row_vars(), outer);
         let layout = Layout::new(&[(segment, WordAndCo::segment_vars(&sys))]).unwrap();
         let co = WordAndCo::bound(&layout, segment, &sys).unwrap();
         let shape = co.hidden_shape(&layout);
