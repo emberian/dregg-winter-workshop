@@ -4,7 +4,6 @@
 #
 #   gpu-prover bundle <out.tar.gz>       build it, for x86-64 Linux with glibc 2.35 or later (cargo-zigbuild; zig on PATH)
 #   gpu-prover start [bench]             on the machine, in the unpacked bundle: find the GPU, time a batch, and with SEQUENCER (one or more) and VAULT set, prove
-#   gpu-prover colab-bench <bundle> [GPU]  time a batch on one Colab VM of the account that `colab` is logged in to, and stop the VM
 #
 # Provers: docs/notes/outside-provers.md. BUNDLE_PROFILE picks the cargo profile (release).
 set -euo pipefail
@@ -60,18 +59,8 @@ start() {
   fi
 }
 
-colab_bench() {
-  local bundle=$1 gpu=${2:-L4} s=ssq-bench-$$
-  # Whatever happens from here, the VM is stopped.
-  trap 'colab stop -s '"$s"' || echo "STOP IT BY HAND: colab stop -s '"$s"'" >&2' EXIT
-  colab new -s "$s" --gpu "$gpu"
-  colab upload -s "$s" "$bundle" /content/gpu-prover.tar.gz
-  colab ssh -s "$s" -- 'tar xzf gpu-prover.tar.gz && nproc && gpu-prover/gpu-prover start bench' </dev/null
-}
-
 case ${1:-} in
   bundle) bundle "${2:?where to write it}" ;;
   start) start "${2:-}" ;;
-  colab-bench) colab_bench "${2:?a bundle}" "${3:-}" ;;
-  *) sed -n '3,11p' "$0"; exit 2 ;;
+  *) sed -n '3,10p' "$0"; exit 2 ;;
 esac
