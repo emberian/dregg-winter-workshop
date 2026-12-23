@@ -25,8 +25,12 @@ use dsig_projection::{fp_from_i64, Fp, Transcript, WeightFormat};
 
 use crate::net::{forward, Products, Shape, Tables};
 
-/// Claimed products are below `2^LIMIT` in magnitude, and so are true ones.
-const LIMIT: u32 = 59;
+/// Claimed products are strictly below `P61 / 2` in magnitude, and so are true ones (`Dreggference.Moe.Mxfp4.maxAbs`).
+pub const MAX_ABS: u64 = dsig_projection::P61 / 2;
+/// Maximum elements in one zero-width (0-byte payload) packed product.
+const MAX_ZERO_PRODUCT_ELEMS: usize = 1 << 20;
+/// Maximum cumulative zero-width elements across all products in one decoded receipt.
+const MAX_ZERO_RECEIPT_ELEMS: usize = 1 << 22;
 /// Requests in one window.
 pub const MAX_WINDOW: usize = 1 << 12;
 const DOMAIN: &[u8] = b"dreggference/moe-receipt/v1";
@@ -180,7 +184,7 @@ impl Products for Claimed<'_> {
     fn product(&mut self, id: MatrixId, x: &[i16]) -> Result<Vec<i64>, String> {
         let (rows, cols) = self.shape.matrix(id).ok_or("no such matrix")?;
         let y = self.from.next().ok_or("the receipt has too few products")?;
-        if y.len() != x.len() / cols * rows || y.iter().any(|v| v.unsigned_abs() >> LIMIT != 0) {
+        if y.len() != x.len() / cols * rows || y.iter().any(|v| v.unsigned_abs() >= MAX_ABS) {
             return Err("a product's shape or size".into());
         }
         self.steps.push(Step { id, x: x.to_vec(), y: y.clone() });
@@ -188,10 +192,10 @@ impl Products for Claimed<'_> {
     }
 }
 
-/// The products of weights below `magnitude` with `x` are below `2^LIMIT`.
+/// The products of weights below `magnitude` with `x` are strictly below `MAX_ABS` (`P61 / 2`).
 fn exact(x: &[i16], cols: usize, magnitude: u64) -> bool {
     let x: u128 = x.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0).into();
-    x * cols as u128 * u128::from(magnitude) < 1 << LIMIT
+    x * cols as u128 * u128::from(magnitude) < u128::from(MAX_ABS)
 }
 
 /// A used group's opening.
@@ -355,8 +359,10 @@ pub fn verify<S: BlockSource<Format = Mxfp4>>(
             if root_from_opening(height(grouping.groups(shape)), &leaves, &o.siblings) != Some(*root) {
                 return Err("the weights are not the release's".into());
             }
+            let group_pos: std::collections::BTreeMap<usize, usize> =
+                used.keys().enumerate().map(|(pos, &k)| (k, pos)).collect();
             for i in 0..steps.len() {
-                let g = used.keys().position(|k| *k == grouping.of(shape, steps[i].id)).expect("a used group");
+                let g = group_pos[&grouping.of(shape, steps[i].id)];
                 bounded(i, o.groups[g].magnitude(steps[i].id, shape.matrix(steps[i].id).expect("a matrix of the network")))?;
             }
             for (ps, g) in used.values().zip(&o.groups) {
@@ -415,22 +421,30 @@ fn number(b: &mut &[u8]) -> Result<usize, String> {
 }
 
 /// Reads what [`pack`] writes and nothing else.
-fn unpack(b: &mut &[u8]) -> Result<Vec<i64>, String> {
+fn unpack(b: &mut &[u8], zero_budget: &mut usize) -> Result<Vec<i64>, String> {
     let all = *b;
     let (n, width) = (number(b)?, u32::from(take(b, 1)?[0]));
-    // An array of zeros has no bits to hold its count to.
-    if width > 64 || (width == 0 && n > MAX_WINDOW << 20) {
+    // An array of zeros has no payload bytes to hold its count to.
+    if width > 64 {
         return Err("a packed width".into());
     }
-    let mut raw = take(b, (n * width as usize).div_ceil(8))?.iter();
+    if width == 0 {
+        if n > MAX_ZERO_PRODUCT_ELEMS || n > *zero_budget {
+            return Err("a packed width".into());
+        }
+        *zero_budget -= n;
+    }
+    let bit_len = n.checked_mul(width as usize).ok_or("a packed width")?;
+    let mut raw = take(b, bit_len.div_ceil(8))?.iter();
     let (mut held, mut bits) = (0u128, 0);
+    let mask = if width == 64 { u128::from(u64::MAX) } else { (1u128 << width) - 1 };
     let v: Vec<i64> = (0..n)
         .map(|_| {
             while bits < width {
                 held |= u128::from(*raw.next().expect("counted")) << bits;
                 bits += 8;
             }
-            let z = (held & ((1 << width) - 1)) as u64;
+            let z = (held & mask) as u64;
             held >>= width;
             bits -= width;
             (z >> 1) as i64 ^ -((z & 1) as i64)
@@ -467,13 +481,26 @@ impl Receipt {
 
     pub fn from_bytes(mut b: &[u8]) -> Result<Self, String> {
         let b = &mut b;
-        let products = (0..number(b)?).map(|_| unpack(b)).collect::<Result<_, _>>()?;
-        let siblings = (0..number(b)?).map(|_| Ok(take(b, 50)?.try_into().expect("fifty bytes"))).collect::<Result<_, String>>()?;
+        let n_products = number(b)?;
+        if n_products > b.len() / 5 {
+            return Err("a short receipt".into());
+        }
+        let mut zero_budget = MAX_ZERO_RECEIPT_ELEMS;
+        let products = (0..n_products).map(|_| unpack(b, &mut zero_budget)).collect::<Result<_, _>>()?;
+        let n_siblings = number(b)?;
+        if n_siblings > b.len() / 50 {
+            return Err("a short receipt".into());
+        }
+        let siblings = (0..n_siblings).map(|_| Ok(take(b, 50)?.try_into().expect("fifty bytes"))).collect::<Result<_, String>>()?;
+        let n_groups = number(b)?;
+        if n_groups > b.len() / 4 {
+            return Err("a short receipt".into());
+        }
         let group = |b: &mut &[u8]| {
             let n = number(b)?;
             FoldedProof::from_bytes(take(b, n)?).map_err(|e| e.to_string())
         };
-        let groups = (0..number(b)?).map(|_| group(b)).collect::<Result<_, _>>()?;
+        let groups = (0..n_groups).map(|_| group(b)).collect::<Result<_, _>>()?;
         if !b.is_empty() {
             return Err("bytes after the receipt".into());
         }

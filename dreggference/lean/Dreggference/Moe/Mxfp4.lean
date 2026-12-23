@@ -10,8 +10,9 @@ byte `b` for `2^(b - 127)`. Twice an element is a small integer (`twice`), so a 
 (`weight_value`) and a row's product with integers is one integer, with nothing rounded in between.
 
 * `nibbles_repack`: the 32 codes are the 16 bytes, at their places.
-* `dot_bound`: `|∑ x w| ≤ n X W`, so the products of a network fit (`network_fits`).
-* `residue_is_integer`: a claimed product that is the true one modulo the proof's prime, both below `2^59`, is the true one.
+* `dot_bound`: `|∑ x w| ≤ n X W`, so the products of a network fit strictly below `p / 2` (`network_fits`).
+* `residue_is_integer`: a claimed product that is the true one modulo the proof's prime, both below `p / 2`, is the true one.
+* `dot_residue_is_integer`: composes `dot_bound`, `network_fits`, and `residue_is_integer` for rows up to 8,192 columns.
 * `divide_nearest`, `nearest_unique`: the rounding between products is to the nearest integer, ties to even, and no other integer
   meets that description. Its executable form is the Rust's `net::divide`.
 -/
@@ -83,17 +84,29 @@ theorem dot_bound (X W : Nat) : ∀ l : List (Int × Int), (∀ p ∈ l, p.1.nat
     rw [e, List.length_cons, Nat.succ_mul]
     omega
 
-/-- Rows of up to 8,192 columns, 16-bit activations, any weights of the format. -/
-theorem network_fits {n X W : Nat} (hn : n ≤ 8192) (hX : X ≤ 2 ^ 15) (hW : W ≤ 12 * 2 ^ maxShift) : n * (X * W) < 2 ^ 60 :=
-  Nat.lt_of_le_of_lt (Nat.mul_le_mul hn (Nat.mul_le_mul hX hW)) (by decide)
-
 /-- The proof's prime. -/
 def p : Int := 2 ^ 61 - 2 ^ 54 + 1
 
-theorem residue_is_integer {y t : Int} (hy : y.natAbs < 2 ^ 59) (ht : t.natAbs < 2 ^ 59) (same : (y - t) % p = 0) : y = t := by
+/-- Strict magnitude bound `⌊p / 2⌋` (`dsig_projection::P61 / 2` in Rust). -/
+def maxAbs : Nat := (p / 2).toNat
+
+/-- Rows of up to 8,192 columns, 16-bit activations, any weights of the format: strictly below `p / 2`. -/
+theorem network_fits {n X W : Nat} (hn : n ≤ 8192) (hX : X ≤ 2 ^ 15) (hW : W ≤ 12 * 2 ^ maxShift) : n * (X * W) < maxAbs :=
+  Nat.lt_of_le_of_lt (Nat.mul_le_mul hn (Nat.mul_le_mul hX hW)) (by decide)
+
+theorem residue_is_integer {y t : Int} (hy : y.natAbs < maxAbs) (ht : t.natAbs < maxAbs) (same : (y - t) % p = 0) : y = t := by
   obtain ⟨c, hc⟩ := Int.dvd_of_emod_eq_zero same
-  unfold p at hc
+  unfold maxAbs p at *
   omega
+
+/-- End-to-end composition: any bounded inner product of at most 8,192 MXFP4 weights with 16-bit activations
+    matches a claimed integer `< maxAbs` whenever their residues agree modulo `p`. -/
+theorem dot_residue_is_integer {l : List (Int × Int)} {y : Int}
+    (hlen : l.length ≤ 8192)
+    (hvals : ∀ q ∈ l, q.1.natAbs ≤ 2 ^ 15 ∧ q.2.natAbs ≤ 12 * 2 ^ maxShift)
+    (hy : y.natAbs < maxAbs)
+    (same : (y - dot l) % p = 0) : y = dot l :=
+  residue_is_integer hy (Nat.lt_of_le_of_lt (dot_bound _ _ l hvals) (network_fits hlen (Nat.le_refl _) (Nat.le_refl _))) same
 
 /-- Without the bound, the product plus the prime is a second integer with the same residue. -/
 #tooth tooth_unbounded_product : ((5 + p) - 5) % p = 0 ∧ 5 + p ≠ 5 := by decide
@@ -144,6 +157,6 @@ theorem nearest_unique {n d q q' : Int} (hd : 0 < d) (h : Nearest n d q) (h' : N
 example : [divide 1 2, divide 3 2, divide (-1) 2, divide (-3) 2] = [0, 2, 0, -2] := by decide
 
 #assert_std_axioms twice_is_e2m1 nibbles_repack weight_value weight_bound dot_bound network_fits residue_is_integer
-  tooth_unbounded_product divide_nearest nearest_unique
+  dot_residue_is_integer tooth_unbounded_product divide_nearest nearest_unique
 
 end Dreggference.Moe.Mxfp4

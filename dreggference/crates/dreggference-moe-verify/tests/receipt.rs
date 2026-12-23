@@ -232,3 +232,39 @@ fn the_demonstration_flags_a_tenth_to_the_new_and_half_to_the_old() {
     assert!(screen.rule(&window, &e).is_err());
     assert!(BIAS < 127);
 }
+
+#[test]
+fn zero_width_huge_count_is_refused_without_oom() {
+    // 9-byte malicious payload: 1 product, n = u32::MAX, width = 0 (previously bypassed `MAX_WINDOW << 20`).
+    let mut bad = Vec::new();
+    bad.extend(1u32.to_le_bytes());
+    bad.extend(u32::MAX.to_le_bytes());
+    bad.push(0u8);
+    assert_eq!(Receipt::from_bytes(&bad).unwrap_err(), "a packed width");
+
+    // 5 products of 1<<20 zeros each exceeds the cumulative zero-width receipt budget (1<<22).
+    let mut multi = Vec::new();
+    multi.extend(5u32.to_le_bytes());
+    for _ in 0..5 {
+        multi.extend((1u32 << 20).to_le_bytes());
+        multi.push(0u8);
+    }
+    multi.extend(0u32.to_le_bytes());
+    multi.extend(0u32.to_le_bytes());
+    assert_eq!(Receipt::from_bytes(&multi).unwrap_err(), "a packed width");
+}
+
+#[test]
+fn product_magnitude_matches_lean_p_half_boundary() {
+    let shape = Shape { d: 32, h: 32, layers: 1, experts: 1, k: 1, shared: false, outputs: 1 };
+    let t = Tables::default();
+    let x = vec![0i16; 32];
+    let make = |v: i64| vec![vec![0; 1], vec![0; 32], vec![0; 32], vec![0; 32], vec![v]];
+    // Values strictly between 2^59 and P61/2 (needed for 8192-wide Maverick layers) are accepted; ±MAX_ABS are refused.
+    let big = (MAX_ABS - 1) as i64;
+    assert!(big > (1i64 << 59));
+    assert_eq!(Run::of_products(&shape, &t, &x, &make(big)).unwrap().outputs, [big]);
+    assert_eq!(Run::of_products(&shape, &t, &x, &make(-big)).unwrap().outputs, [-big]);
+    assert_eq!(Run::of_products(&shape, &t, &x, &make(MAX_ABS as i64)).err().unwrap(), "a product's shape or size");
+    assert_eq!(Run::of_products(&shape, &t, &x, &make(-(MAX_ABS as i64))).err().unwrap(), "a product's shape or size");
+}
