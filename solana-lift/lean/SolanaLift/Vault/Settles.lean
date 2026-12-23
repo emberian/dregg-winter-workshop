@@ -563,7 +563,7 @@ theorem settle_runs :
     (through (regions 8 id) statements [4, 10] 400 20 ⟨words ws3, [], recordPart.list.take 2⟩ = some [makeOut] ∧ makeSays makeOut = true) ∧
     (through (regions 8 id) statements [4, 10] 400 20 ⟨words ws3, [], recordPart.list.drop 2⟩ = some [fillOut] ∧ fillSays fillOut = true) ∧
     (through (regions 8 id) statements [4, 10] 400 20 ⟨words ws3, [], (settle.list.drop 24).take 2⟩ = some [stateOut] ∧ stateSays stateOut = true) ∧
-    (through (regions 8 id) statements [4, 10] 400 20 ⟨words ws3, [], settle.list.drop 27⟩ = some [restOut] ∧ restSays restOut = true) ∧ createRuns 1 3 3 176 = true ∧ outers 8 ws3 = true := by
+    (through (regions 8 id) statements [4, 10] 400 20 ⟨words ws3, [], settle.list.drop 27⟩ = some [restOut] ∧ restSays restOut = true) ∧ createRuns 1 3 3 (.lit (.ofNat 176)) = true ∧ outers 8 ws3 = true := by
   refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ?_, ?_⟩ <;> decide +kernel
 end Settle
 
@@ -1175,7 +1175,7 @@ theorem settle_record (T : Tidy' S) (Y : SystemDoes S) (W : Walked g 8 A L D l) 
   have idv : Says v .b8 idAt (.ofNat (baseOf A D l rProg)) := (Sv.says (idAt, .ptr rProg 0) (by decide)).2.2
   obtain ⟨made, Kc, again⟩ := create_ok (p := 1) (t := 3) (k := 3) (len := 176) T Y Kv.flat (lay_of W q) (by decide) (by decide) m0 (by decide) (by decide) (by decide) (by decide) (by rw [B1]; omega) (by rw [B3]; omega)
     (by decide) idv (ptr (s2 (cPayer, .ptr 1 0) (by decide)).2.2) (ptr (s2 (cTarget, .ptr 3 0) (by decide)).2.2) (s2 (cSeeds, .lit 3) (by decide)).2.2
-    (s2 (cLen, .lit 176) (by decide)).2.2 (by rw [B1]; exact stage_len W F Kv 0 (by decide)) cr e'
+    (s2 (cLen, .lit 176) (by decide)).2.2 (by rw [B1]; exact stage_len W F Kv 0 (by decide)) (.inl rfl) cr e'
   rw [B1, B3] at made
   have outs : ∀ w ∈ (createOuts 1 3 176).map (·.range (baseOf A D l) (extOf L)), w = (heap + 24, 8) ∨ w = (heap + 304, 848) ∨ w = (heap + 1784, 48) ∨ w = (A 0 + 72, 8) ∨ w = (A 2 + 40, 224) := fun w hw => by
     simp only [createOuts, List.map_cons, List.map_nil, Span.range, Span.cell, Cell.range, B1, B3, List.mem_cons, List.not_mem_nil, or_false] at hw

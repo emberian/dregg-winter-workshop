@@ -80,6 +80,9 @@ structure SystemDoes (S : Runtime) : Prop where
     Named g metas infos 0 t 1 → Says g .b4 data 13 → Says g .b8 (data + 4) n → Says g .b8 (data + 12) sp →
     (∀ j, j < 4 → Says g .b8 (data + (20 + 8 * j)) (o j)) → S sysInvoke [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g') →
     (∃ y, wd g (t + aLamports) = some y ∧ wd g' (t + aLamports) = some y) ∧ Fresh g' t sp o ∧ Keeps [(infos, 112), (t + aOwner, 48 + sp.toNat)] g g'
+  /-- `Assign`: of the account that signs the header is written, and what the caller has of it; its length is what it was. -/
+  assign : ∀ {g g' : GuestMem} {ix infos metas data a : Nat} {signers k : UInt64}, Flat g → heap ≤ infos ∧ infos + 56 ≤ input → ToSystem g ix metas data 1 36 → Named g metas infos 0 a 1 →
+    Says g .b4 data 1 → S sysInvoke [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g') → wd g' (a + aLen) = wd g (a + aLen) ∧ Keeps [(infos, 56), (a + aOwner, 48)] g g'
 
 /-! ## States -/
 
@@ -180,23 +183,24 @@ structure Created (S : Runtime) (p t i k len : Nat) (g m : GuestMem) : Prop wher
   /-- Who paid has no data. -/
   bare : wd g (p + aLen) = some 0
 
-def cells0 (p t k len : Nat) : List (Nat × V) :=
-  [(idAt - heap, .ptr rProg 0), (cPayer - heap, .ptr p 0), (cTarget - heap, .ptr t 0), (cSeeds - heap, .lit (.ofNat k)), (cLen - heap, .lit (.ofNat len))]
+/-- `size` is the word at `cLen`: a constant, or whatever it is. -/
+def cells0 (p t k : Nat) (size : V) : List (Nat × V) :=
+  [(idAt - heap, .ptr rProg 0), (cPayer - heap, .ptr p 0), (cTarget - heap, .ptr t 0), (cSeeds - heap, .lit (.ofNat k)), (cLen - heap, size)]
 
 def invocation : Stm := .sys sysInvoke [lit ixAt, lit infosAt, at_ createF.cMetas, lit signersAt, 1]
 
 /-- The words of the invocation, by place, but for the lamports and the length of what is there already. -/
-def createWords (p t len n : Nat) : List (MemWidth × Nat × V) :=
+def createWords (p t : Nat) (size : V) (n : Nat) : List (MemWidth × Nat × V) :=
   let m (i a : Nat) : List (MemWidth × Nat × V) := [(.b8, metasAt + 16 * i, .ptr a aKey), (.b1, metasAt + 16 * i + 8, .low .b1 (.lit 1)), (.b1, metasAt + 16 * i + 9, .low .b1 (.lit 1)),
     (.b8, infosAt + 56 * i, .ptr a aKey), (.b8, infosAt + 56 * i + 8, .ptr a aLamports), (.b8, infosAt + 56 * i + 16, .old .b8 a aLen), (.b8, infosAt + 56 * i + 24, .ptr a aData),
     (.b8, infosAt + 56 * i + 32, .ptr a aOwner)]
   [(.b8, ixAt, .lit (.ofNat systemId)), (.b8, ixAt + 8, .lit (.ofNat metasAt)), (.b8, ixAt + 16, .lit (.ofNat n)), (.b8, ixAt + 24, .lit (.ofNat ixData)), (.b8, ixAt + 32, .lit 52),
-    (.b4, ixData, .low .b4 (.lit 13)), (.b8, ixData + 12, .lit (.ofNat len)), (.b8, createF.cMetas, .lit (.ofNat n)), (.b8, idAt, .ptr rProg 0)] ++
+    (.b4, ixData, .low .b4 (.lit 13)), (.b8, ixData + 12, size), (.b8, createF.cMetas, .lit (.ofNat n)), (.b8, idAt, .ptr rProg 0)] ++
   (List.range 4).map (fun j => (.b8, systemId + 8 * j, .lit 0)) ++ (List.range 4).map (fun j => (.b8, ixData + (20 + 8 * j), .old .b8 rProg (8 * j))) ++ m 0 t ++ m 1 p
 
 /-- A state in which the invocation is laid out, with `n` accounts, and nothing is written but what `createF` has for its own. -/
-def laidOut (p t len n : Nat) (o : After) : Bool :=
-  o.rest = [invocation] && (createWords p t len n).all (fun (w, a, v) => Sym.look w 0 (a - heap) o.sym.cells = some v && decide (heap ≤ a ∧ a + size w ≤ heap + 32768)) &&
+def laidOut (p t : Nat) (sz : V) (n : Nat) (o : After) : Bool :=
+  o.rest = [invocation] && (createWords p t sz n).all (fun (w, a, v) => Sym.look w 0 (a - heap) o.sym.cells = some v && decide (heap ≤ a ∧ a + size w ≤ heap + 32768)) &&
   (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells).isSome &&
   o.sym.cells.all fun c => match c with
     | .word w r o _ => r == 0 && ((o == idAt - heap && w = .b8) || (decide (304 ≤ o) && decide (o + size w ≤ 1152)) || (decide (1784 ≤ o) && decide (o + size w ≤ 1832)))
@@ -204,9 +208,9 @@ def laidOut (p t len n : Nat) (o : After) : Bool :=
     | .tail .. => false
 
 /-- `createF` was run on symbols for these accounts, this many seeds and this size. -/
-def createRuns (p t k len : Nat) : Bool :=
-  match through [0, rProg, p, t] statements [] 400 20 ⟨⟨(cells0 p t k len).map fun x => .word .b8 0 x.1 x.2, [], 0⟩, [], [createTail]⟩ with
-  | some l => l.all fun o => laidOut p t len 2 o || laidOut p t len 1 o
+def createRuns (p t k : Nat) (size : V) : Bool :=
+  match through [0, rProg, p, t] statements [] 400 20 ⟨⟨(cells0 p t k size).map fun x => .word .b8 0 x.1 x.2, [], 0⟩, [], [createTail]⟩ with
+  | some l => l.all fun o => laidOut p t size 2 o || laidOut p t size 1 o
   | none => false
 
 /-- Where `createF` writes. -/
@@ -231,7 +235,7 @@ theorem zeros_held {n d r : Nat} {a : E} {oa : Nat} {m m' : GuestMem} (h : (allZ
 theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat → Nat} (L : Lay base ext U) {p t k len n d : Nat} (hp : p ∈ U) (ht : t ∈ U) (h0 : 0 ∈ U) (hi : rProg ∈ U)
     (p1 : 1 ≤ p ∧ p ≤ 32) (t1 : 1 ≤ t ∧ t ≤ 32) (ne : p ≠ t) (lowp : input ≤ base p) (lowt : input ≤ base t) (small : len ≤ growth)
     (w1 : Says g .b8 idAt (.ofNat (base rProg))) (w2 : Says g .b8 cPayer (.ofNat (base p))) (w3 : Says g .b8 cTarget (.ofNat (base t))) (w4 : Says g .b8 cSeeds (.ofNat k))
-    (w5 : Says g .b8 cLen (.ofNat len)) (long : aData + ((wd g (base p + aLen)).getD 0).toNat ≤ ext p) (ran : createRuns p t k len = true)
+    (w5 : Says g .b8 cLen (.ofNat len)) (long : aData + ((wd g (base p + aLen)).getD 0).toNat ≤ ext p) {lv : V} (hlv : lv = .lit (.ofNat len) ∨ (lv = .old .b8 0 (cLen - heap) ∧ .ofNat len = (wd g cLen).getD 0)) (ran : createRuns p t k lv = true)
     (r : createF.eval S statements (n + 1) d g = .ok g') :
     Created S (base p) (base t) (base rProg) k len g g' ∧ Keeps ((createOuts p t len).map (·.range base ext)) g g' ∧ Says g' .b8 idAt (.ofNat (base rProg)) := by
   have cI : idAt = 12884901912 := rfl
@@ -312,6 +316,12 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
   have empty : wd m1 (base t + aLen) = some 0 ∧ wd g (base t + aLen) = some 0 := by
     obtain ⟨x, h1, h2⟩ := eq_held q4
     cases h2; exact target (by decide) h1 (by decide)
+  have lval : ∀ {ε : Env}, ε.base 0 = base 0 → ε.g0 = m1 → lv.val ε = .ofNat len := fun {ε} hb hg => by
+    rcases hlv with rfl | ⟨rfl, h⟩
+    · rfl
+    · show (ε.g0.load .b8 (.ofNat (ε.base 0 + (cLen - heap)))).getD 0 = _
+      rw [hg, hb, b0, show 12884901888 + (cLen - heap) = cLen by rw [cL, cH]]
+      rw [show m1.load .b8 (.ofNat cLen) = wd g cLen from same8 (by omega) (offs (by omega)), h]
   -- The rest, on symbols.
   have L' : Lay base ext [0, rProg, p, t] := by
     have sub : ∀ r ∈ [0, rProg, p, t], r ∈ U := by
@@ -319,7 +329,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
       rcases hr with rfl | rfl | rfl | rfl <;> assumption
     exact ⟨L.heap, fun r hr => L.wide r (sub r hr), fun r hr => L.small r (sub r hr), fun r hr q hq => L.apart r (sub r hr) q (sub q hq)⟩
-  have H := fresh (ε := ⟨base, ext, fun _ => 0, m1⟩) (ws := cells0 p t k len) K1.flat L' (by
+  have H := fresh (ε := ⟨base, ext, fun _ => 0, m1⟩) (ws := cells0 p t k lv) K1.flat L' (by
     intro x hx y hy
     simp only [cells0, List.mem_cons, List.not_mem_nil, or_false] at hx
     rcases hx with rfl | rfl | rfl | rfl | rfl
@@ -327,7 +337,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
     · exact v2 y hy
     · exact v3 y hy
     · exact v4 y hy
-    · exact v5 y hy)
+    · rw [lval rfl rfl]; exact v5 y hy)
   have Lg : Env.Long ⟨base, ext, fun _ => 0, m1⟩ [0, rProg, p, t] := by
     intro r hr h1 h2
     show aData + ((wd m1 (base r + aLen)).getD 0).toNat ≤ ext r
@@ -344,7 +354,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
     have eb : ε.base = base := eb
     have ex : ε.ext = ext := ex
     have eg : ε.g0 = m1 := eg
-    have fin : ∀ n, (n = 2 ∨ n = 1) → laidOut p t len n o = true → Created S (base p) (base t) (base rProg) k len g g' ∧ Keeps ((createOuts p t len).map (·.range base ext)) g g' ∧
+    have fin : ∀ n, (n = 2 ∨ n = 1) → laidOut p t lv n o = true → Created S (base p) (base t) (base rProg) k len g g' ∧ Keeps ((createOuts p t len).map (·.range base ext)) g g' ∧
         Says g' .b8 idAt (.ofNat (base rProg)) := by
       intro n hn lo
       simp only [laidOut, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at lo
@@ -353,11 +363,11 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
       obtain ⟨vs, m, hv, hs, ru⟩ := Runs.sys ru
       cases ru
       -- What the memory says where the invocation is.
-      have say : ∀ {w : MemWidth} {a : Nat} {v : V}, (w, a, v) ∈ createWords p t len n → Says u w a (v.val ε) := fun {w a v} hm => by
+      have say : ∀ {w : MemWidth} {a : Nat} {v : V}, (w, a, v) ∈ createWords p t lv n → Says u w a (v.val ε) := fun {w a v} hm => by
         obtain ⟨h1, h2, h3⟩ := words _ hm
         dsimp only at h1 h2 h3
         exact Hu.says (r := 0) (o := a - heap) List.mem_cons_self (by rw [r0]; omega) h1 (by rw [eb, b0]; omega)
-      have ptr : ∀ {a r o : Nat}, (.b8, a, V.ptr r o) ∈ createWords p t len n → Says u .b8 a (.ofNat (base r + o)) := fun h => by
+      have ptr : ∀ {a r o : Nat}, (.b8, a, V.ptr r o) ∈ createWords p t lv n → Says u .b8 a (.ofNat (base r + o)) := fun h => by
         have := say h; rw [show (V.ptr _ _).val ε = .ofNat (ε.base _ + _) from rfl, eb] at this; exact this
       have one1 : lowOf .b1 1 = 1 := by decide +kernel
       have th : lowOf .b4 13 = 13 := by decide +kernel
@@ -380,11 +390,11 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         have au : a ∈ [0, rProg, p, t] ∧ room a = 10328 := by rcases hia with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> simp [rp, rt]
         have go : ∀ {x : MemWidth × Nat × V}, x ∈ ([(.b8, metasAt + 16 * i, .ptr a aKey), (.b1, metasAt + 16 * i + 8, .low .b1 (.lit 1)), (.b1, metasAt + 16 * i + 9, .low .b1 (.lit 1)),
             (.b8, infosAt + 56 * i, .ptr a aKey), (.b8, infosAt + 56 * i + 8, .ptr a aLamports), (.b8, infosAt + 56 * i + 16, .old .b8 a aLen), (.b8, infosAt + 56 * i + 24, .ptr a aData),
-            (.b8, infosAt + 56 * i + 32, .ptr a aOwner)] : List (MemWidth × Nat × V)) → x ∈ createWords p t len n := fun hx => by
+            (.b8, infosAt + 56 * i + 32, .ptr a aOwner)] : List (MemWidth × Nat × V)) → x ∈ createWords p t lv n := fun hx => by
           rcases hia with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
           · exact List.mem_append_left _ (List.mem_append_right _ hx)
           · exact List.mem_append_right _ hx
-        have flag : ∀ {q : Nat}, (.b1, q, V.low .b1 (.lit 1)) ∈ createWords p t len n → Says u .b1 q 1 := fun h => by
+        have flag : ∀ {q : Nat}, (.b1, q, V.low .b1 (.lit 1)) ∈ createWords p t lv n → Says u .b1 q 1 := fun h => by
           have := say h; rwa [show (V.low .b1 (.lit 1)).val ε = lowOf .b1 1 from rfl, one1] at this
         refine ⟨ia, ptr (go (List.mem_of_getElem? (i := 0) rfl)), flag (go (List.mem_of_getElem? (i := 1) rfl)), flag (go (List.mem_of_getElem? (i := 2) rfl)), ⟨ptr (go (List.mem_of_getElem? (i := 3) rfl)), ptr (go (List.mem_of_getElem? (i := 4) rfl)), ptr (go (List.mem_of_getElem? (i := 6) rfl)), ptr (go (List.mem_of_getElem? (i := 7) rfl))⟩,
           ⟨_, say (go (List.mem_of_getElem? (i := 5) rfl)), ?_⟩⟩
@@ -408,7 +418,9 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         · have := cells c hc; subst e; cases this
       have s13 : Says u .b4 ixData 13 := by
         have := say (w := .b4) (a := ixData) (v := .low .b4 (.lit 13)) (List.mem_of_getElem? (i := 5) rfl); rwa [show (V.low .b4 (.lit 13)).val ε = lowOf .b4 13 from rfl, th] at this
-      have ssp : Says u .b8 (ixData + 12) (.ofNat len) := say (v := .lit _) (List.mem_of_getElem? (i := 6) rfl)
+      have ssp : Says u .b8 (ixData + 12) (.ofNat len) := by
+        have := say (v := lv) (List.mem_of_getElem? (i := 6) rfl)
+        rwa [lval (by rw [eb]) eg] at this
       have sow : ∀ j, j < 4 → Says u .b8 (ixData + (20 + 8 * j)) ((wd g (base rProg + 8 * j)).getD 0) := fun j hj => by
         have := say (w := .b8) (a := ixData + (20 + 8 * j)) (v := .old .b8 rProg (8 * j)) (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))))
         rw [show (V.old .b8 rProg (8 * j)).val ε = (wd ε.g0 (ε.base rProg + 8 * j)).getD 0 from rfl, eg, eb, same8 (by omega) (offs (by omega))] at this; exact this
@@ -552,6 +564,46 @@ theorem transfer_ok (Y : SystemDoes S) {o : After} (H : Holds ε U o.sym g) (r :
     have := say (u := .low .b4 (.lit 2)) (List.mem_of_getElem? (i := 5) rfl); rwa [show (V.low .b4 (.lit 2)).val ε = lowOf .b4 2 from rfl, two4] at this
   exact Y.transfer H.flat (by omega) ins (nam 0 p 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t 0 (.inr ⟨rfl, rfl, rfl⟩)) (by unfold Apart; omega) s2 (say (List.mem_of_getElem? (i := 6) rfl)) hs
 
+/-- The words of an assignment of the account in place `a`, which signs. -/
+def assignWords (a : Nat) : List (MemWidth × Nat × V) :=
+  [(.b8, ixAt, .lit (.ofNat systemId)), (.b8, ixAt + 8, .lit (.ofNat metasAt)), (.b8, ixAt + 16, .lit 1), (.b8, ixAt + 24, .lit (.ofNat ixData)), (.b8, ixAt + 32, .lit 36), (.b4, ixData, .low .b4 (.lit 1)),
+    (.b8, metasAt, .ptr a aKey), (.b1, metasAt + 8, .low .b1 (.lit 1)), (.b1, metasAt + 9, .low .b1 (.lit 1)), (.b8, infosAt, .ptr a aKey), (.b8, infosAt + 8, .ptr a aLamports),
+    (.b8, infosAt + 16, .old .b8 a aLen), (.b8, infosAt + 24, .ptr a aData), (.b8, infosAt + 32, .ptr a aOwner)] ++ (List.range 4).map fun j => (.b8, systemId + 8 * j, .lit 0)
+
+def assignCall : Stm := .sys sysInvoke [lit ixAt, lit infosAt, lit 1, lit signersAt, 0]
+
+def assigns (a : Nat) (cells : List Cell) : Bool :=
+  (assignWords a).all (fun (w, p, v) => Sym.look w 0 (p - heap) cells = some v && decide (heap ≤ p ∧ p + size w ≤ heap + 32768)) && Sym.look .b8 a aLen cells = some (.old .b8 a aLen)
+
+/-- **An assignment writes the header of the account, and nothing else of it.** -/
+theorem assign_ok (Y : SystemDoes S) (H : Holds ε U s g) {k : List Stm} (r : Runs S fs (assignCall :: k) g g') {a : Nat} (says : assigns a s.cells = true) (h0 : 0 ∈ U) (ha : a ∈ U) (a1 : 1 ≤ a ∧ a ≤ 32)
+    (low : input ≤ ε.base a) : ∃ m, wd m (ε.base a + aLen) = wd g (ε.base a + aLen) ∧ Keeps [(infosAt, 56), (ε.base a + aOwner, 48)] g m ∧ Runs S fs k m g' := by
+  have b0 : ε.base 0 = heap := H.lay.heap
+  have r0 : room 0 = 32768 := rfl
+  have ra : room a = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+  have sa := H.lay.small a ha
+  have cH : heap = 12884901888 := rfl
+  have ci : input = 17179869184 := rfl
+  have cinf : infosAt = 12884902504 := rfl
+  simp only [assigns, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at says
+  obtain ⟨words, ll⟩ := says
+  obtain ⟨vs, m, hv, hs, r⟩ := r.sys
+  have hv : some [UInt64.ofNat ixAt, .ofNat infosAt, 1, .ofNat signersAt, 0] = some vs := hv
+  cases hv
+  have say : ∀ {w : MemWidth} {p : Nat} {u : V}, (w, p, u) ∈ assignWords a → Says g w p (u.val ε) := fun {w p u} hm => by
+    obtain ⟨h1, h2, h3⟩ := words _ hm
+    dsimp only at h1 h2 h3
+    exact H.says (r := 0) (o := p - heap) h0 (by rw [r0]; omega) h1 (by rw [b0]; omega)
+  have at_ : ∀ {i : Nat} {w : MemWidth} {p : Nat} {u : V}, (assignWords a)[i]? = some (w, p, u) → Says g w p (u.val ε) := fun h => say (List.mem_of_getElem? h)
+  have one1 : lowOf .b1 1 = 1 := by decide +kernel
+  have one4 : lowOf .b4 1 = 1 := by decide +kernel
+  have f1 := at_ (i := 7) rfl; have f2 := at_ (i := 8) rfl; have f3 := at_ (i := 5) rfl
+  rw [show (V.low .b1 (.lit 1)).val ε = lowOf .b1 1 from rfl, one1] at f1 f2
+  rw [show (V.low .b4 (.lit 1)).val ε = lowOf .b4 1 from rfl, one4] at f3
+  have := Y.assign H.flat (by omega) ⟨⟨systemId, at_ (i := 0) rfl, fun j hj => say (u := .lit 0) (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))⟩, at_ (i := 1) rfl, at_ (i := 2) rfl, at_ (i := 3) rfl, at_ (i := 4) rfl⟩
+    ⟨⟨low, by omega⟩, at_ (i := 6) rfl, f1, f2, ⟨at_ (i := 9) rfl, at_ (i := 10) rfl, at_ (i := 12) rfl, at_ (i := 13) rfl⟩, ⟨_, at_ (i := 11) rfl, H.says (r := a) (o := aLen) ha (by rw [ra]; decide) ll rfl⟩⟩ f3 hs
+  exact ⟨m, this.1, this.2, r⟩
+
 /-! ## The slot that an entry is counted from -/
 
 /-- What `countF` leaves, for the vault at `a`: the slot of the entry is the one that the runtime told, or the vault's next where that is later, and the vault's next is a gap after it, or the largest word
@@ -671,6 +723,8 @@ inductive Act where
   | permute
   | count (v : Nat)
   | create (p t k len : Nat)
+  /-- One whose size is the word at `cLen`, of which `most` is no less. -/
+  | grow (p t k most : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- One of them: from which state, and which words were noted after it, the first of them number `given`. -/
@@ -689,6 +743,7 @@ def Act.does (S : Runtime) (base : Nat → Nat) : Act → GuestMem → GuestMem 
   | .permute, g, m => Permuted g m
   | .count v, g, m => Counted S (base v) g m
   | .create p t k len, g, m => Created S (base p) (base t) (base rProg) k len g m
+  | .grow p t k most, g, m => ∃ len, len ≤ most ∧ .ofNat len = (wd g cLen).getD 0 ∧ Created S (base p) (base t) (base rProg) k len g m
 
 def Ev.holds (S : Runtime) (ε : Env) (U : List Nat) (e : Ev) : Prop :=
   ∃ g m, Holds ε U ⟨e.cells, [], e.given⟩ g ∧ e.act.does S ε.base g m ∧ ∀ j r o, e.notes[j]? = some (r, o) → ε.gave (e.given + j) = (m.load .b8 (ε.at_ r o)).getD 0
@@ -721,7 +776,7 @@ def toCreate (U : List Nat) (cells : List Cell) : Option (Nat × Nat × Nat × N
   match l idAt, l cPayer, l cTarget, l cSeeds, l cLen with
   | some (.ptr i 0), some (.ptr p 0), some (.ptr t 0), some (.lit k), some (.lit n) =>
     if i = rProg ∧ p ≠ t ∧ 1 ≤ p ∧ p ≤ 32 ∧ 1 ≤ t ∧ t ≤ 32 ∧ n.toNat ≤ growth ∧ (0 ∈ U ∧ rProg ∈ U ∧ p ∈ U ∧ t ∈ U) ∧ Sym.look .b8 p aLen cells = some (.old .b8 p aLen) ∧
-      createRuns p t k.toNat n.toNat = true then some (p, t, k.toNat, n.toNat) else none
+      createRuns p t k.toNat (.lit (.ofNat n.toNat)) = true then some (p, t, k.toNat, n.toNat) else none
   | _, _, _, _, _ => none
 
 /-- The slot of the entry, and the vault's next. -/
@@ -830,7 +885,7 @@ theorem next_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Trail} (h : next U a = s
                   have := H.reads .b8 p aLen _ up (by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; decide) lp x z
                   subst this; assumption
               obtain ⟨did, K, again⟩ := create_ok T Y H.flat H.lay up ut u0 ui ⟨p1, p2⟩ ⟨t1, t2⟩ ne (low _ up p1 p2) (low _ ut t1 t2) small (sy w1 (by decide) (by decide)) (sy w2 (by decide) (by decide))
-                (sy w3 (by decide) (by decide)) (by rw [UInt64.ofNat_toNat]; exact sy w4 (by decide) (by decide)) (by rw [UInt64.ofNat_toNat]; exact sy w5 (by decide) (by decide)) long ran e
+                (sy w3 (by decide) (by decide)) (by rw [UInt64.ofNat_toNat]; exact sy w4 (by decide) (by decide)) (by rw [UInt64.ofNat_toNat]; exact sy w5 (by decide) (by decide)) long (.inl rfl) ran e
               have rp : room p = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
               have rt : room t = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
               have gr : growth = 10240 := rfl
@@ -946,5 +1001,5 @@ theorem goes_sound (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (m : Nat) {a
     · exact ⟨_, h1, ε, u, rfl, rfl, rfl, Hu, l, v, ru⟩
 end
 
-#assert_std_axioms create_ok transfer_ok count_ok next_ok goes_sound
+#assert_std_axioms create_ok transfer_ok assign_ok count_ok next_ok goes_sound
 end SolanaLift.Vault

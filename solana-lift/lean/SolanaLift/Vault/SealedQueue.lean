@@ -29,19 +29,20 @@ def maxMessage := 1280
 
 def qVault := own
 def qI := own + 8
-def qAt := own + 16
 def qKeys := own + 512
 
 /-- Data: lamports, who has them back, the commitment, the envelope. Accounts: payer (signer), vault, the record, System program, then the message's signers in its order. -/
-def post : Stm := .all [
-  must 100 (lt (lit 73) ixl), must 101 (le (lit 5) (at_ countAt)), must 102 (le (at_ countAt) (lit (4 + maxSigners))), isSystem 103 (acct 3),
+def post : Stm :=
+  let signers : E := at_ countAt - 4
+  .all [
+  must 101 (le 4 (at_ countAt)), must 100 (lt (lit 73) ixl), must 102 (le signers (lit maxSigners)), isSystem 103 (acct 3),
   put qVault (acct 1), isLive (at_ qVault), must 104 (ne (field (at_ qVault) vKeys) 0),
   -- The signers' keys, one after another.
-  put qI 4, put qAt (lit qKeys),
+  put qI 0, must 101 (lt (at_ qI) signers),
   .loop (
-    let a := w8 (lit table + .bin .lsh (at_ qI) 3)
-    .all [signer 105 a, copy 32 (at_ qAt) a 0 aKey, put qAt (at_ qAt + 32), put qI (at_ qI + 1)]) (lt (at_ qI) (at_ countAt)),
-  putName 0 "SSQSIGN1", hash (lit (own + 32)) [(lit (nameAt 0), 8), (lit qKeys, at_ qAt - lit qKeys)],
+    let a := w8 (lit table + .bin .lsh (at_ qI + 4) 3)
+    .all [signer 105 a, copy 32 (lit qKeys + .bin .lsh (at_ qI) 5) a 0 aKey, put qI (at_ qI + 1)]) (lt (at_ qI) signers),
+  putName 0 "SSQSIGN1", hash (lit (own + 32)) [(lit (nameAt 0), 8), (lit qKeys, .bin .lsh signers 5)],
   putName 0 "SSQENVL1", hash (lit (own + 64)) [(lit (nameAt 0), 8), (ixd + 73, ixl - 73)],
   put ePayer (acct 0), put eVault (at_ qVault), put eRecord (acct 2), put eAmount (w8 ixd 1),
   copy 32 (lit eTo) (lit qKeys), zero 18 (lit eTo) 32, copy 32 (lit eBack) ixd 0 9, put eKind (lit kSealed), copy 32 (lit eWhat) ixd 0 41,
@@ -171,7 +172,7 @@ def turn : Stm :=
     put rRecord (w8 (lit table + .bin .lsh (at_ rI) 3)),
     must 140 (ne (at_ rOut) (at_ rEnd)), put rTag (w1 (at_ rOut)), put rOut (at_ rOut + 1), must 141 (le (at_ rTag) (lit tExpired)),
     -- The vault's entry of this number: the program made it at this address.
-    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (v + lit aKey, 32), (lit rAt, 8)], isPda 142 r, owned 143 r,
+    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (v + lit aKey, 32), (lit rAt, 8)], isPda 142 r, owned 143 r, must 155 (eq (w8 r aData) (.lit (word "SSQDEPST"))),
     put rLate 0, put rSalt (w8 r (aData + dSlot)),
     -- A slot past the largest is never reached.
     .unless (lt (.lit 0xffffffffffffffff - at_ rSalt) (field v vKeys)) <| .unless (le slotNow (at_ rSalt + field v vKeys)) <| put rLate 1,

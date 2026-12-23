@@ -141,6 +141,151 @@ theorem leaves_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
   rw [f3] at hV ⊢
   exact untouched K eb e0 (i := who i) (by omega) (mem_regions.2 (.inl rfl)) (mem_regions.2 (.inr (.inr (.inr ⟨who i, by omega, f2, rfl⟩)))) says hV
 
+/-! ## Of some of the accounts
+
+A handler may take as many accounts as are given, or more than there are shapes of to run through. Of an account that it only reads nothing need be known, so it is run with those it writes, `K`, and the
+others have no region: a word read of them is one that the runtime gave. -/
+
+/-- The first of `K` that account `i` is, where `l` is the shape of `K`. -/
+def whoAt (K l : List Nat) (i : Nat) : Nat := K.getD (whoOf l (K.idxOf i)) i
+
+def regionsOf (K : List Nat) (who : Nat → Nat) : List Nat := 0 :: rData :: rProg :: K.filterMap fun i => if who i = i then some (i + 1) else none
+
+/-- What is known of the heap where a handler begins: where the instruction and those accounts are, not how many there are. -/
+def begins (K : List Nat) (who : Nat → Nat) : Sym :=
+  ⟨.word .b8 0 (dataAt - heap) (.ptr rData 0) :: .word .b8 0 (idAt - heap) (.ptr rProg 0) :: K.map fun i => .word .b8 0 (table + 8 * i - heap) (.ptr (who i + 1) 0), [], 0⟩
+
+/-- `who i` is the first of `K` that account `i` is. -/
+structure SameOf (K : List Nat) (A : Nat → Nat) (who : Nat → Nat) : Prop where
+  first : ∀ i ∈ K, who i ∈ K ∧ who (who i) = who i ∧ A i = A (who i)
+  apart : ∀ i ∈ K, ∀ j ∈ K, who i = i → who j = j → i ≠ j → A i ≠ A j
+
+theorem mem_regionsOf {K : List Nat} {r : Nat} : r ∈ regionsOf K who ↔ r = 0 ∨ r = rData ∨ r = rProg ∨ ∃ i ∈ K, who i = i ∧ r = i + 1 := by
+  simp only [regionsOf, List.mem_cons, List.mem_filterMap]
+  refine or_congr_right (or_congr_right (or_congr_right ⟨?_, ?_⟩))
+  · rintro ⟨i, hi, h⟩
+    split at h
+    · rename_i e; cases h; exact ⟨i, hi, e, rfl⟩
+    · cases h
+  · rintro ⟨i, hi, e, rfl⟩; exact ⟨i, hi, by simp [e]⟩
+
+theorem shapedOf (A : Nat → Nat) {K : List Nat} (nd : K.Nodup) : ∃ l ∈ shapes K.length, SameOf K A (whoAt K l) := by
+  obtain ⟨l, hl, len, S⟩ := shaped (fun n => A (K.getD n 0)) K.length
+  have at_ : ∀ {i}, i ∈ K → K.idxOf i < K.length ∧ K.getD (K.idxOf i) 0 = i := fun {i} h => by
+    have lt := List.idxOf_lt_length_iff.2 h
+    exact ⟨lt, by rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem lt, Option.getD_some, List.getElem_idxOf lt]⟩
+  have get : ∀ {n d : Nat}, n < K.length → K.getD n d = K.getD n 0 ∧ K.getD n 0 ∈ K ∧ K.idxOf (K.getD n 0) = n := fun {n d} h => by
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h, Option.getD_some, true_and]
+    exact ⟨List.getElem_mem h, nd.idxOf_getElem n h⟩
+  have who_ : ∀ {i}, i ∈ K → whoOf l (K.idxOf i) < K.length ∧ whoAt K l i = K.getD (whoOf l (K.idxOf i)) 0 := fun {i} h => by
+    have lt : whoOf l (K.idxOf i) < K.length := Nat.lt_of_le_of_lt (S.first _ (at_ h).1).1 (at_ h).1
+    exact ⟨lt, (get lt).1⟩
+  refine ⟨l, hl, ⟨fun i hi => ?_, fun i hi j hj ei ej ne => ?_⟩⟩
+  · obtain ⟨lt, e⟩ := who_ hi
+    obtain ⟨-, m, ix⟩ := get (d := 0) lt
+    obtain ⟨-, f2, f3⟩ := S.first _ (at_ hi).1
+    refine ⟨by rw [e]; exact m, ?_, ?_⟩
+    · rw [e, (who_ m).2, ix, f2]
+    · rw [e]; rw [(at_ hi).2] at f3; exact f3
+  · have own : ∀ {i}, i ∈ K → whoAt K l i = i → whoOf l (K.idxOf i) = K.idxOf i := fun {i} hi ei => by
+      obtain ⟨lt, e⟩ := who_ hi
+      have := (get (d := 0) lt).2.2
+      rw [← e, ei] at this; exact this.symm
+    have := S.apart _ _ (at_ hi).1 (at_ hj).1 (own hi ei) (own hj ej) fun e => ne (by rw [← (at_ hi).2, ← (at_ hj).2, e])
+    rwa [(at_ hi).2, (at_ hj).2] at this
+
+theorem own_region {K : List Nat} {i : Nat} (hi : i < 32) (h : i + 1 ∈ regionsOf K who) : i ∈ K ∧ who i = i := by
+  have rd : rData = 33 := rfl
+  have rp : rProg = 34 := rfl
+  rcases mem_regionsOf.1 h with h | h | h | ⟨k, hk, e, h⟩
+  · omega
+  · omega
+  · omega
+  · obtain rfl : i = k := by omega
+    exact ⟨hk, e⟩
+
+theorem begins_holds {K : List Nat} (F : Flat g) (w : Walked g c A L D l) (lt : ∀ i ∈ K, i < c) (q : SameOf K A who) : Holds ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (regionsOf K who) (begins K who) g := by
+  have few := w.few
+  have t0 : table = 12884901920 := rfl
+  have h0 : heap = 12884901888 := rfl
+  let ws : List (Nat × V) := (dataAt - heap, .ptr rData 0) :: (idAt - heap, .ptr rProg 0) :: K.map fun i => (table + 8 * i - heap, .ptr (who i + 1) 0)
+  have e : begins K who = ⟨ws.map fun x => .word .b8 0 x.1 x.2, [], 0⟩ := by simp only [begins, ws, List.map_cons, List.map_map]; rfl
+  rw [e]
+  refine fresh (ε := ⟨baseOf A D l, extOf L, fun _ => 0, g⟩) F (lay_on w (fun r hr => (mem_regionsOf.1 hr).imp_right (.imp_right (.imp_right fun ⟨i, h1, _, h2⟩ => ⟨i, lt i h1, h2⟩))) fun i j hi hj mi mj ne => ?_) fun x hx y hy => ?_
+  · obtain ⟨i1, i2⟩ := own_region (by omega) mi; obtain ⟨j1, j2⟩ := own_region (by omega) mj
+    exact q.apart i i1 j j1 i2 j2 ne
+  simp only [ws, List.mem_cons, List.mem_map] at hx
+  rcases hx with rfl | rfl | ⟨i, hi, rfl⟩
+  · have hy : wd g dataAt = some y := hy
+    rw [w.data] at hy; cases hy; rfl
+  · have hy : wd g idAt = some y := hy
+    rw [w.prog] at hy; cases hy; rfl
+  · have hy : wd g (heap + (table + 8 * i - heap)) = some y := hy
+    have := lt i hi
+    rw [show heap + (table + 8 * i - heap) = table + 8 * i by omega, w.walk.table i this, (q.first i hi).2.2] at hy
+    cases hy
+    have := lt _ (q.first i hi).1
+    show _ = UInt64.ofNat (baseOf A D l (who i + 1) + 0)
+    rw [base_acct (by omega)]; rfl
+
+/-- A run of some statements from where a handler begins, with the accounts `K`. -/
+theorem sweepOf_ran (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (lt : ∀ i ∈ K, i < c) (q : SameOf K A who) {J : List Join} {n : Nat} {ss : List Stm} {outs : List Trail}
+    (e : sweep (regionsOf K who) J n ⟨⟨begins K who, [], ss⟩, []⟩ = some outs) (r : Runs S statements ss g g') : ∃ o ∈ outs, ∃ ε, ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+      Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who) := by
+  have few := B.walked.few
+  have low : ∀ r ∈ regionsOf K who, 1 ≤ r → r ≤ 32 → input ≤ baseOf A D l r := fun r hr h1 h2 => by
+    rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
+    · omega
+    · simp [rData] at h2
+    · simp [rProg] at h2
+    · have := lt i hi; rw [base_acct (by omega)]; have := B.walked.walk.low i (by omega); omega
+  have long : Env.Long ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (regionsOf K who) := by
+    intro r hr h1 h2
+    rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
+    · omega
+    · simp [rData] at h2
+    · simp [rProg] at h2
+    · have := lt i hi
+      show aData + ((g.load .b8 (.ofNat (baseOf A D l (i + 1) + aLen))).getD 0).toNat ≤ extOf L (i + 1)
+      rw [base_acct (by omega), show g.load .b8 (.ofNat (A i + aLen)) = some (.ofNat (L i)) from B.walked.walk.len i (by omega)]
+      have := B.walked.walk.most i (by omega); simp only [maxLen] at this
+      rw [Option.getD_some, lit_toNat (by omega)]
+      unfold extOf rData rProg; rw [ite_eq_right (by omega)]
+      show aData + L i ≤ aData + L i + growth; omega
+  have tt : Trail.tight ⟨⟨begins K who, [], ss⟩, []⟩ = true := by
+    simp only [Trail.tight, Sym.scoped, begins, List.all_cons, List.all_nil, List.all_map, Bool.and_true, Bool.and_eq_true]
+    exact ⟨rfl, rfl, List.all_eq_true.mpr fun _ _ => rfl⟩
+  obtain ⟨o, hm, ε, G, H, l1, v1⟩ := sweep_sound T Y n e tt (begins_holds B.flat B.walked lt q) ⟨long, low⟩ (fun _ h => by cases h) (fun _ h => by cases h) r
+  exact ⟨o, hm, ε, G.base, G.ext, G.g0, H, l1, v1⟩
+
+/-- As `sweeps`, with the accounts `K`. -/
+def sweepsIn (ls : List (List Nat)) (K : List Nat) (J : (Nat → Nat) → List Join) (h : Stm) (n : Nat) (ok : (Nat → Nat) → Trail → Bool) : Bool :=
+  ls.all fun l => match sweep (regionsOf K (whoAt K l)) (J (whoAt K l)) n ⟨⟨begins K (whoAt K l), [], [h]⟩, []⟩ with
+    | some outs => outs.all fun o => absurd_ o.at_.sym || ok (whoAt K l) o
+    | none => false
+
+/-- In every shape of them. -/
+def sweepsOf (K : List Nat) (J : (Nat → Nat) → List Join) (h : Stm) (n : Nat) (ok : (Nat → Nat) → Trail → Bool) : Bool := sweepsIn (shapes K.length) K J h n ok
+
+/-- Some shapes and then the others: a run through all at once may be more than the kernel has room for. -/
+theorem sweepsIn_cut {ls : List (List Nat)} {K : List Nat} {J : (Nat → Nat) → List Join} {h : Stm} {n : Nat} {ok : (Nat → Nat) → Trail → Bool} (k : Nat) (a : sweepsIn (ls.take k) K J h n ok = true)
+    (b : sweepsIn (ls.drop k) K J h n ok = true) : sweepsIn ls K J h n ok = true := by
+  unfold sweepsIn at *
+  rw [← List.take_append_drop k ls, List.all_append, a, b]; rfl
+
+theorem sweepsOf_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (nd : K.Nodup) (lt : ∀ i ∈ K, i < c) {J : (Nat → Nat) → List Join} {h : Stm} {n k d : Nat} {ok : (Nat → Nat) → Trail → Bool}
+    (e : sweepsOf K J h n ok = true) (r : h.eval S statements (k + 1) d g = .ok g') : ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+      Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who) := by
+  obtain ⟨w, hw, q⟩ := shapedOf A nd
+  have := List.all_eq_true.mp e w hw
+  split at this
+  · rename_i outs ho
+    obtain ⟨o, hm, ε, r⟩ := sweepOf_ran T Y B lt q ho (Runs.one r)
+    have k := List.all_eq_true.mp this o hm
+    rw [not_absurd r.2.2.2.1, Bool.false_or] at k
+    exact ⟨_, o, ε, q, k, r⟩
+  · cases this
+
 end
-#assert_std_axioms shaped sweeps_ok leaves_port
+#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok
 end SolanaLift.Vault

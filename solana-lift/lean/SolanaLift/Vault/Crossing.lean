@@ -117,7 +117,8 @@ def copied : Stm := .all [
 
 /-- The account goes into the vault's queue: its program has given it up. -/
 def sealedIn : Stm := .all [
-  isShell, inPhase 220 pTaken, ofVault, owned 221 key, must 222 (eq (w8 key aLen) 0), put xAmount (w8 key aLamports), rent,
+  -- Three that are none of them another.
+  must 226 (ne (at_ xPayer) key), must 227 (ne (at_ xRecord) key), isShell, inPhase 220 pTaken, ofVault, owned 221 key, must 222 (eq (w8 key aLen) 0), put xAmount (w8 key aLamports), rent,
   -- What it needs here when it is home again.
   .unless (eq (.bin .or (.bin .or (w8 shell (sf sOwner)) (w8 shell (sf sOwner + 8))) (.bin .or (w8 shell (sf sOwner + 16)) (w8 shell (sf sOwner + 24)))) 0) <|
     must 223 (le (least (w8 shell aLen - lit sData)) (at_ xAmount)),
@@ -135,7 +136,7 @@ def sealedIn : Stm := .all [
 System program. Of an address where nothing is: no data, the address itself for the one that signs, and the record of the deposit in place of the program's. -/
 def take : Stm := .all [
   must 230 (eq (at_ countAt) 7), put xKey (acct 0), put xSigner (acct 1), put xPayer (acct 2), put xShell (acct 3), put xVault (acct 4), put xRecord (acct 5),
-  isSystem 231 (acct 6), must 232 (le ixl 2), put xEmpty 0,
+  isSystem 231 (acct 6), must 232 (le ixl 2), must 242 (ne shell key), put xEmpty 0,
   .unless (ne ixl 1) <| .all [
     signer 233 key, sameKey 234 (at_ xSigner) key, allZero 235 32 key aOwner, must 236 (eq (w8 key aLen) 0), put xEmpty 1],
   isLive vault,
@@ -322,7 +323,9 @@ def reclaimTests : Stm :=
     -- The record is of this departure, and no batch took it in.
     must 327 (eq (w8 r (aData + dKind)) (lit kAccount)), must 328 (eq (w8 r (aData + dIndex)) (w8 shell (sf sMark))),
     must 329 (.mk .ge (w8 shell (sf sMark)) (field vault vInbox)), same 330 32 (at_ xLander) r aKey (aData + dPayer),
-    must 331 (le (field vault vTaken) (field vault vDeposited))]
+    must 331 (le (field vault vTaken) (field vault vDeposited)),
+    -- The vault is none of those that lamports go to.
+    must 332 (ne key vault), must 333 (ne (at_ xLander) vault)]
 
 /-- Accounts: vault, the record of the deposit, who paid for it, the account, shell. As it left. -/
 def reclaim : Stm :=

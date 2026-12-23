@@ -6,7 +6,7 @@ import SolanaLift.Vault.Bounds
 
 `goes` of `System` stops at a loop, at a write whose address is no constant, and at a word that was read from such an address. `sweep` does not:
 
-* a loop, or a branch whose two ways come together again, is run once from a state that forgets what it may write (`Join`), and must write no more than that;
+* a loop, a branch whose two ways come together again, or a piece of the text whose words are not needed after it, is run once from a state that forgets what it may write (`Join`), and must write no more than that;
 * a write at an index is one somewhere in the bytes that the index can reach (`wide`);
 * a word that is not known gets a name when it is stored, and after that it is one word (`Sym.give`);
 * a transfer, and the hash of long data, are gone through as the other calls are.
@@ -19,7 +19,7 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit
 
 set_option autoImplicit false
 
-/-- A loop or a branch, the bytes it may write, the words that are named where a loop begins again, and whether its test was asked right before it: then it holds at the head of every round. -/
+/-- A loop, a branch or a sequence, the bytes it may write, the words that are named after a sequence and where a loop begins again, and whether its test was asked right before it: then it holds at the head of every round. -/
 structure Join where
   stm : Stm
   outs : List Span
@@ -48,6 +48,14 @@ def toMove (U : List Nat) (cells : List Cell) : Option (Nat × Nat × V) :=
   | _, _, _ => none
 
 def moveOuts (p t : Nat) : List Span := [⟨0, infosAt - heap, some 112⟩, ⟨p, aLamports, some 8⟩, ⟨t, aLamports, some 8⟩]
+
+/-- The account that is to be assigned in this state. -/
+def toAssign (U : List Nat) (cells : List Cell) : Option Nat :=
+  match Sym.look .b8 0 (metasAt - heap) cells with
+  | some (.ptr a _) => if assigns a cells = true ∧ 0 ∈ U ∧ a ∈ U ∧ 1 ≤ a ∧ a ≤ 32 then some a else none
+  | _ => none
+
+def assignOuts (a : Nat) : List Span := [⟨0, infosAt - heap, some 56⟩, ⟨a, aOwner, some 48⟩]
 
 /-- After a transfer of `v` from who had `x` to who had `y`. -/
 def moved (s : Sym) (p t : Nat) (x y v : V) : Sym :=
@@ -85,22 +93,45 @@ def Join.head (j : Join) (s : Sym) : Sym := j.names.foldl (fun s x => s.give x.1
 
 def Join.fits (U : List Nat) (j : Join) : Bool := j.outs.all (·.fits U) && j.names.all fun x => U.contains x.1 && decide (x.2 + 8 ≤ room x.1)
 
+/-- Who pays for what account, where one is made. -/
+def Act.made : Act → Option (Nat × Nat)
+  | .create p t _ _ | .grow p t _ _ => some (p, t)
+  | _ => none
+
 /-- An account that was made was empty, and who paid for it has no data. -/
 def Trail.learn (U : List Nat) (b : Trail) : Trail :=
   match b.evs with
-  | ⟨.create p t _ _, cells, _, _⟩ :: _ => match Sym.look .b8 t aLen cells, Sym.look .b8 p aLen cells with
-    | some v, some u => if t ∈ U ∧ aLen + 8 ≤ room t ∧ p ∈ U ∧ aLen + 8 ≤ room p then
-        { b with at_ := { b.at_ with sym := { b.at_.sym with facts := [⟨.eq, v, .lit 0, true⟩] :: [⟨.eq, u, .lit 0, true⟩] :: b.at_.sym.facts } } } else b
-    | _, _ => b
+  | e :: _ => match e.act.made with
+    | some (p, t) => match Sym.look .b8 t aLen e.cells, Sym.look .b8 p aLen e.cells with
+      | some v, some u => if t ∈ U ∧ aLen + 8 ≤ room t ∧ p ∈ U ∧ aLen + 8 ≤ room p then
+          { b with at_ := { b.at_ with sym := { b.at_.sym with facts := [⟨.eq, v, .lit 0, true⟩] :: [⟨.eq, u, .lit 0, true⟩] :: b.at_.sym.facts } } } else b
+      | _, _ => b
+    | none => b
   | _ => b
+
+/-- The account that `createF` is to make in this state, of a size that is no constant but has a bound. -/
+def toGrow (U : List Nat) (s : Sym) : Option (Nat × Nat × Nat × Nat) :=
+  let l (o : Nat) := Sym.look .b8 0 (o - heap) s.cells
+  match l idAt, l cPayer, l cTarget, l cSeeds, l cLen with
+  | some (.ptr i 0), some (.ptr p 0), some (.ptr t 0), some (.lit k), some v => (v.most s.facts 6).bind fun m =>
+    if i = rProg ∧ p ≠ t ∧ 1 ≤ p ∧ p ≤ 32 ∧ 1 ≤ t ∧ t ≤ 32 ∧ m ≤ growth ∧ (0 ∈ U ∧ rProg ∈ U ∧ p ∈ U ∧ t ∈ U) ∧ Sym.look .b8 p aLen s.cells = some (.old .b8 p aLen) ∧
+      createRuns p t k.toNat (.old .b8 0 (cLen - heap)) = true then some (p, t, k.toNat, m) else none
+  | _, _, _, _, _ => none
+
+/-- The state after such an account is made. -/
+def grown (b : Trail) (k : List Stm) : Nat × Nat × Nat × Nat → Trail := fun (p, t, n, m) =>
+  let s := b.at_.sym
+  let s' := s.over (createOuts p t m) (createNotes p t)
+  ⟨⟨{ s' with cells := .word .b8 0 (idAt - heap) (.ptr rProg 0) :: s'.cells }, b.at_.log, k⟩, ⟨.grow p t n m, s.cells, s.given, createNotes p t⟩ :: b.evs⟩
 
 /-- Who is to pay for an account is that account. -/
 def selfPaid (cells : List Cell) : Bool := match Sym.look .b8 0 (cPayer - heap) cells, Sym.look .b8 0 (cTarget - heap) cells with
   | some x, some y => decide (x = y)
   | _, _ => false
 
-/-- One of the facts `l` says of a word that it is another constant than one of `fs` does. -/
+/-- One of the facts `l` says of a word that it is another constant than one of `fs` does, or that it is not itself. -/
 def clash (l fs : List (List Fact)) : Bool := l.any fun c => match c with
+  | [⟨.ne, u, v, true⟩] => decide (u = v)
   | [⟨.eq, v, .lit x, true⟩] => fs.any fun m => match m with
     | [⟨.eq, u, .lit y, true⟩] => x != y && decide (u = v)
     | _ => false
@@ -115,7 +146,12 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
     | [] => some [a]
     | .skip :: k => go s k
     | .refuse _ :: _ => some []
-    | .seq x y :: k => go s (x :: y :: k)
+    | .seq x y :: k =>
+      match J.find? (fun j => j.stm = .seq x y) with
+      | some j => if j.fits U then
+          (sweep U J n ⟨⟨s, [], [x, y]⟩, []⟩).bind fun l => if l.all fun o => within j.outs s.cells o.at_.sym.cells then go (j.head s) k else none
+        else none
+      | none => go s (x :: y :: k)
     | .st w e o v :: k => (e.sym U s.cells).bind fun p =>
       match locOf U w p o with
       | some (r, q) => if r ≤ 32 then
@@ -160,7 +196,8 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
           | none => none
         | none => none
       else if f = fCreate ∧ selfPaid s.cells = true ∧ 0 ∈ U then some []
-      else if f = fPermute ∨ f = fCreate ∨ f = fCount then (next U a).bind fun b => sweep U J n (b.learn U)
+      else if f = fPermute ∨ f = fCreate ∨ f = fCount then ((next U a).or (if f = fCreate then (toGrow U s).map (grown a k) else none)).bind fun b =>
+          let b := b.learn U; if clash (b.at_.sym.facts.take 2) (b.at_.sym.facts.drop 2) then some [] else sweep U J n b
       else (statements[f]?).bind fun b => go s (b :: k)
     | .sys name args :: k =>
       if Stm.sys name args = transferCall then
@@ -169,6 +206,7 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
           match Sym.look .b8 p aLamports s.cells, Sym.look .b8 t aLamports s.cells with
           | some x, some y => go (moved s' p t x y v) k
           | _, _ => go ((s'.give p aLamports).give t aLamports) k
+      else if Stm.sys name args = assignCall then (toAssign U s.cells).bind fun x => go { (s.lose (assignOuts x)).give x aLamports with cells := .word .b8 x aLen (.old .b8 x aLen) :: ((s.lose (assignOuts x)).give x aLamports).cells } k
       else match next U a with
         | some b => sweep U J n b
         | none => (looseOuts U s name args).bind fun outs => go (s.lose outs) k
@@ -698,6 +736,10 @@ theorem clash_no {l : List (List Fact)} (h1 : ∀ c ∈ l, ∃ f ∈ c, f.holds 
   intro h
   obtain ⟨c, hc, h⟩ := List.any_eq_true.1 h
   split at h
+  · have := of_decide_eq_true h; subst this
+    obtain ⟨f, hf, a⟩ := h1 _ hc
+    cases List.mem_singleton.1 hf
+    simp [Fact.holds, evalJcc64] at a
   · rename_i v x
     obtain ⟨m, hm, h⟩ := List.any_eq_true.1 h
     split at h
@@ -751,46 +793,146 @@ theorem front_runs {fs : List Stm} : ∀ (n : Nat) {k : List Stm} {g : GuestMem}
     | seq x y => exact front_runs n r.seq
     | _ => exact r
 
+theorem made_ok {act : Act} {p t : Nat} (h : act.made = some (p, t)) {base : Nat → Nat} {m : GuestMem} (d : act.does S base g m) : wd g (base t + aLen) = some 0 ∧ wd g (base p + aLen) = some 0 := by
+  cases act with
+  | create => cases h; exact ⟨Created.empty d, Created.bare d⟩
+  | grow => cases h; obtain ⟨_, -, -, d⟩ := d; exact ⟨d.empty, d.bare⟩
+  | _ => cases h
+
 theorem learn_ok {b : Trail} (H : Holds ε U b.at_.sym g) (v : ∀ e ∈ b.evs, e.holds S ε U) : Holds ε U (b.learn U).at_.sym g ∧ (b.learn U).at_.log = b.at_.log ∧ (b.learn U).at_.rest = b.at_.rest ∧ (b.learn U).evs = b.evs ∧
     (b.learn U).at_.sym.given = b.at_.sym.given := by
+  have same : Holds ε U b.at_.sym g ∧ b.at_.log = b.at_.log ∧ b.at_.rest = b.at_.rest ∧ b.evs = b.evs ∧ b.at_.sym.given = b.at_.sym.given := ⟨H, rfl, rfl, rfl, rfl⟩
   unfold Trail.learn
   split
-  · rename_i p t k len cells gv notes tl q
+  · rename_i e tl q
     split
-    · rename_i u w hu hw
+    · rename_i p t hm
       split
-      · rename_i le
-        obtain ⟨g1, m1, H1, C, -⟩ := v _ (by rw [q]; exact List.mem_cons_self)
-        have C : Created S (ε.base p) (ε.base t) (ε.base rProg) k len g1 m1 := C
-        refine ⟨H.found (l := [[⟨.eq, u, .lit 0, true⟩], [⟨.eq, w, .lit 0, true⟩]]) fun x hx => ?_, rfl, rfl, rfl, rfl⟩
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl | rfl <;> refine ⟨_, List.mem_singleton_self _, ?_⟩
-        · show ((u.val ε) == 0) = true
-          rw [← H1.reads .b8 t aLen u le.1 le.2.1 hu 0 C.empty]; rfl
-        · show ((w.val ε) == 0) = true
-          rw [← H1.reads .b8 p aLen w le.2.2.1 le.2.2.2 hw 0 C.bare]; rfl
-      · exact ⟨H, rfl, rfl, rfl, rfl⟩
-    · exact ⟨H, rfl, rfl, rfl, rfl⟩
-  · exact ⟨H, rfl, rfl, rfl, rfl⟩
+      · rename_i u w hu hw
+        split
+        · rename_i le
+          obtain ⟨g1, m1, H1, C, -⟩ := v e (by rw [q]; exact List.mem_cons_self)
+          obtain ⟨z1, z2⟩ := made_ok hm C
+          refine ⟨H.found (l := [[⟨.eq, u, .lit 0, true⟩], [⟨.eq, w, .lit 0, true⟩]]) fun x hx => ?_, rfl, rfl, rfl, rfl⟩
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+          rcases hx with rfl | rfl <;> refine ⟨_, List.mem_singleton_self _, ?_⟩
+          · show ((u.val ε) == 0) = true
+            rw [← H1.reads .b8 t aLen u le.1 le.2.1 hu 0 z1]; rfl
+          · show ((w.val ε) == 0) = true
+            rw [← H1.reads .b8 p aLen w le.2.2.1 le.2.2.2 hw 0 z2]; rfl
+        · exact same
+      · exact same
+    · exact same
+  · exact same
+
+theorem grow_ok (T : Tidy' S) (Y : SystemDoes S) {a : Trail} {k : List Stm} {x : Nat × Nat × Nat × Nat} (h : toGrow U a.at_.sym = some x) (t : a.tight = true) (H : Holds ε U a.at_.sym g) (gd : Ground ε U)
+    (l : ∀ c ∈ a.at_.log, c.holds S ε U) (v : ∀ e ∈ a.evs, e.holds S ε U) (r : Runs S statements (.call fCreate :: k) g g') :
+    (grown a k x).tight = true ∧ a.at_.sym.given ≤ (grown a k x).at_.sym.given ∧ ∃ ε' m, ε.Grows ε' a.at_.sym.given ∧ Holds ε' U (grown a k x).at_.sym m ∧ (∀ c ∈ (grown a k x).at_.log, c.holds S ε' U) ∧
+      (∀ e ∈ (grown a k x).evs, e.holds S ε' U) ∧ Runs S statements (grown a k x).at_.rest m g' := by
+  obtain ⟨⟨s, lg, rest⟩, evs⟩ := a
+  have t2 := t; simp only [Trail.tight, Bool.and_eq_true] at t2
+  dsimp only at H l v h t2 ⊢
+  unfold toGrow at h
+  dsimp only at h
+  split at h
+  · rename_i i p' t' k' u w1 w2 w3 w4 w5
+    simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨mx, hm, h⟩ := h
+    split at h
+    · rename_i c
+      cases h
+      obtain ⟨rfl, ne, p1, p2, t1, t3, small, ⟨u0, ui, up, ut⟩, lp, ran⟩ := c
+      have b0 : ε.base 0 = heap := H.lay.heap
+      have r0 : room 0 = 32768 := rfl
+      obtain ⟨i, d, m, e, r⟩ := (r.called (b := createF) rfl).cons
+      have sy : ∀ {a : Nat} {v : V}, Sym.look .b8 0 (a - heap) s.cells = some v → heap ≤ a → a + 8 ≤ heap + 32768 → Says g .b8 a (v.val ε) := fun h h1 h2 =>
+        H.says u0 (by simp only [r0, size]; omega) h (by rw [b0]; omega)
+      have rp : room p' = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+      have rt : room t' = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+      have wp := H.lay.wide p' up
+      have a5 : aData = 88 := rfl
+      have long : aData + ((wd g (ε.base p' + aLen)).getD 0).toNat ≤ ε.ext p' := by
+        have := gd.long p' up p1 p2
+        cases z : wd g (ε.base p' + aLen) with
+        | none => show aData + 0 ≤ _; omega
+        | some x =>
+          have := H.reads .b8 p' aLen _ up (by rw [rp]; decide) lp x z
+          subst this; assumption
+      obtain ⟨len, hlen⟩ : ∃ len, len = ((wd g cLen).getD 0).toNat := ⟨_, rfl⟩
+      have el : UInt64.ofNat len = (wd g cLen).getD 0 := by rw [hlen, UInt64.ofNat_toNat]
+      have w5' : Says g .b8 cLen (.ofNat len) := fun x hx => by rw [el, show wd g cLen = some x from hx]; rfl
+      have le : len ≤ mx := by
+        rw [hlen]
+        cases z : wd g cLen with
+        | none => exact Nat.zero_le _
+        | some x => rw [Option.getD_some, sy w5 (by decide) (by decide) x z]; exact V.most_ok H.flat0 H.facts _ _ _ hm
+      obtain ⟨did, K, again⟩ := create_ok T Y H.flat H.lay up ut u0 ui ⟨p1, p2⟩ ⟨t1, t3⟩ ne (gd.low _ up p1 p2) (gd.low _ ut t1 t3) (Nat.le_trans le small) (sy w1 (by decide) (by decide)) (sy w2 (by decide) (by decide))
+        (sy w3 (by decide) (by decide)) (by rw [UInt64.ofNat_toNat]; exact sy w4 (by decide) (by decide)) w5' long (.inr ⟨rfl, el⟩) ran e
+      have gr : growth = 10240 := rfl
+      have a2 : aOwner = 40 := rfl
+      have a3 : aLamports = 72 := rfl
+      have a4 : aLen = 80 := rfl
+      have ci : idAt - heap = 24 := rfl
+      have K : Keeps ((createOuts p' t' mx).map (·.range ε.base ε.ext)) g m := K.widen fun w hw => by
+        simp only [createOuts, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false] at hw ⊢
+        rcases hw with rfl | rfl | rfl | rfl | rfl
+        · exact ⟨_, .inl rfl, Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨_, .inr (.inl rfl), Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨_, .inr (.inr (.inl rfl)), Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨_, .inr (.inr (.inr (.inl rfl))), Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨_, .inr (.inr (.inr (.inr rfl))), Nat.le_refl _, by simp only [Span.range, Span.cell, Cell.range]; omega⟩
+      obtain ⟨ε', G, H', n, gave⟩ := over_ok H t2.1.1 (outs := createOuts p' t' mx) (notes := createNotes p' t')
+        (by simp [createOuts, Span.fits, u0, up, ut, r0, rp, rt, p2, t3, a2, a3, ci]; omega) K
+        (fun x hx => by
+          simp only [createNotes, List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_map, List.mem_range] at hx
+          rcases hx with (rfl | rfl | rfl) | ⟨j, hj, rfl⟩
+          · exact ⟨ut, by simp only [rt, a3]; omega⟩
+          · exact ⟨up, by simp only [rp, a3]; omega⟩
+          · exact ⟨ut, by simp only [rt, a4]; omega⟩
+          · exact ⟨ut, by simp only [rt, a2]; omega⟩)
+      have sc1 := t2.1.1; simp only [Sym.scoped, Bool.and_eq_true] at sc1
+      obtain ⟨l', v'⟩ := noted_grow G t2.1.2 t2.2 l v
+      have le' : s.given ≤ (s.over (createOuts p' t' mx) (createNotes p' t')).given := by rw [n]; exact Nat.le_add_right _ _
+      obtain ⟨m1, m2⟩ := noted_mono le' t2.1.2 t2.2
+      refine ⟨?_, le', ε', m, G, H'.know fun x hx => ?_, l', fun e he => ?_, r⟩
+      · simp only [Trail.tight, grown, List.all_cons, Bool.and_eq_true]
+        exact ⟨⟨word_scoped (gives_scoped (createNotes p' t') (lose_scoped (l := createOuts p' t' mx) t2.1.1)).1 rfl, m1⟩, by
+          simp only [Ev.scoped, Bool.and_eq_true, decide_eq_true_eq]; exact ⟨sc1.1, by rw [← n]; exact Nat.le_refl _⟩, m2⟩
+      · show x = .ofNat (ε'.base rProg + 0)
+        rw [G.base]
+        refine again x (hx ▸ ?_)
+        show _ = m.load .b8 (.ofNat (ε'.base 0 + (idAt - heap))); rw [G.base, b0]; rfl
+      · rcases List.mem_cons.1 he with rfl | he
+        · refine ⟨g, m, G.holds (s := ⟨s.cells, [], s.given⟩) ⟨H.flat, H.flat0, H.lay, H.reads, H.frame, fun _ h => by cases h⟩ sc1.1 rfl, ?_, fun j r o hj => ?_⟩
+          · show ∃ len, _; rw [G.base]; exact ⟨len, le, el, did⟩
+          · rw [gave j r o hj]; unfold Env.at_; rw [G.base]
+        · exact v' e he
+    · cases h
+  · cases h
+
+theorem clash_split {n : Nat} (h : ∀ c ∈ s.facts, ∃ f ∈ c, f.holds ε) : clash (s.facts.take n) (s.facts.drop n) = false :=
+  clash_no (s := ⟨[], s.facts.drop n, 0⟩) (fun c hc => h c (List.mem_of_mem_take hc)) fun c hc => h c (List.mem_of_mem_drop hc)
 
 theorem learn_tight {b : Trail} (t : b.tight = true) : (b.learn U).tight = true := by
   have t' := t
   simp only [Trail.tight, Bool.and_eq_true] at t'
   unfold Trail.learn
   split
-  · rename_i p u k len cells gv notes tl q
+  · rename_i e tl q
     split
-    · rename_i x w hx hw
-      split
-      · have e := List.all_eq_true.mp t'.2 _ (by rw [q]; exact List.mem_cons_self)
-        simp only [Ev.scoped, Bool.and_eq_true, decide_eq_true_eq] at e
-        have mono : ∀ {v : V}, v.before gv = true → v.before b.at_.sym.given = true := fun h => before_mono (by omega) h
-        simp only [Trail.tight, Bool.and_eq_true]
-        refine ⟨⟨facts_scoped (l := [[⟨.eq, x, .lit 0, true⟩], [⟨.eq, w, .lit 0, true⟩]]) t'.1.1 fun c hc f hf => ?_, t'.1.2⟩, t'.2⟩
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-        rcases hc with rfl | rfl <;> cases List.mem_singleton.1 hf
-        · exact ⟨mono (look_before e.1 hx), rfl⟩
-        · exact ⟨mono (look_before e.1 hw), rfl⟩
+    · split
+      · rename_i x w hx hw
+        split
+        · have e' := List.all_eq_true.mp t'.2 e (by rw [q]; exact List.mem_cons_self)
+          simp only [Ev.scoped, Bool.and_eq_true, decide_eq_true_eq] at e'
+          have mono : ∀ {v : V}, v.before e.given = true → v.before b.at_.sym.given = true := fun h => before_mono (by omega) h
+          simp only [Trail.tight, Bool.and_eq_true]
+          refine ⟨⟨facts_scoped (l := [[⟨.eq, x, .lit 0, true⟩], [⟨.eq, w, .lit 0, true⟩]]) t'.1.1 fun c hc f hf => ?_, t'.1.2⟩, t'.2⟩
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+          rcases hc with rfl | rfl <;> cases List.mem_singleton.1 hf
+          · exact ⟨mono (look_before e'.1 hx), rfl⟩
+          · exact ⟨mono (look_before e'.1 hw), rfl⟩
+        · exact t
       · exact t
     · exact t
   · exact t
@@ -846,7 +988,26 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
       cases e; exact go h (Nat.le_refl _) sc H r
     · obtain ⟨i, d, m, e, r⟩ := r.cons
       cases e
-    · exact go h (Nat.le_refl _) sc H r.seq
+    · -- A sequence.
+      rename_i x y k
+      split at h
+      · rename_i j hj
+        split at h
+        · rename_i fit
+          simp only [Option.bind_eq_some_iff] at h
+          obtain ⟨outs', h1, h⟩ := h
+          split at h
+          · rename_i all
+            obtain ⟨i, d, m, e, r'⟩ := r.cons
+            obtain ⟨o, ho, ε', G, H1, -, -⟩ := IH h1 (alone sc) H gd (fun _ h => by cases h) (fun _ h => by cases h) (Runs.one e).seq
+            have fit' := fit; simp only [Join.fits, Bool.and_eq_true] at fit'
+            obtain ⟨ε2, G2, K2, le2⟩ := gives_named (absorbs H1 fit'.1 (List.all_eq_true.mp all o ho) (Holds.facts_scoped sc G H.facts)) (lose_scoped sc) j.names fun x hx => by
+              have := List.all_eq_true.mp fit'.2 x hx
+              simpa only [Bool.and_eq_true, List.contains_iff_mem, decide_eq_true_eq] using this
+            exact on h (G.trans G2 (Nat.le_refl _)) le2 (headed j) K2 r'
+          · cases h
+        · cases h
+      · exact go h (Nat.le_refl _) sc H r.seq
     · -- A store.
       rename_i w e o v' k
       obtain ⟨p, x, m, hp, hx, st, r2⟩ := st_ran r
@@ -1033,9 +1194,24 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
         split at h
         · simp only [Option.bind_eq_some_iff] at h
           obtain ⟨b, hb, h⟩ := h
-          obtain ⟨tb, le⟩ := next_tight hb tt
-          obtain ⟨ε', m, G, H', l', v', r'⟩ := next_ok T Y hb H gd.long gd.low l v r
+          obtain ⟨tb, le, ε', m, G, H', l', v', r'⟩ : b.tight = true ∧ s.given ≤ b.at_.sym.given ∧ ∃ ε' m, ε.Grows ε' s.given ∧ Holds ε' U b.at_.sym m ∧ (∀ c ∈ b.at_.log, c.holds S ε' U) ∧ (∀ e ∈ b.evs, e.holds S ε' U) ∧
+              Runs S statements b.at_.rest m g' := by
+            cases hn : next U ⟨⟨s, lg, .call f :: k⟩, evs⟩ with
+            | some b' =>
+              rw [hn] at hb; cases hb
+              obtain ⟨tb, le⟩ := next_tight hn tt
+              exact ⟨tb, le, next_ok T Y hn H gd.long gd.low l v r⟩
+            | none =>
+              rw [hn] at hb
+              have hb : (if f = fCreate then (toGrow U s).map (grown ⟨⟨s, lg, .call f :: k⟩, evs⟩ k) else none) = some b := hb
+              split at hb
+              · rename_i hf; subst hf
+                simp only [Option.map_eq_some_iff] at hb
+                obtain ⟨x, hx, rfl⟩ := hb
+                exact grow_ok T Y (a := ⟨⟨s, lg, .call fCreate :: k⟩, evs⟩) hx tt H gd l v r
+              · cases hb
           obtain ⟨k1, k2, k3, k4, k5⟩ := learn_ok H' v'
+          rw [clash_split k1.facts] at h
           have := IH h (learn_tight tb) k1 (gd.grows G) (by rw [k2]; exact l') (by rw [k4]; exact v') (by rw [k3]; exact r')
           rw [k5] at this
           exact this.from G le
@@ -1059,6 +1235,35 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
             simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
             rcases hx with rfl | rfl <;> assumption
           exact on h G le (give_scoped (give_scoped (lose_scoped sc))) K2 r
+      split at h
+      · rename_i et
+        rw [et] at r
+        simp only [Option.bind_eq_some_iff] at h
+        obtain ⟨x, hx, h⟩ := h
+        unfold toAssign at hx
+        split at hx
+        · split at hx
+          · rename_i c
+            cases hx
+            obtain ⟨as, u0, ux, x1, x2⟩ := c
+            obtain ⟨m, hl, K, r⟩ := assign_ok Y H r as u0 ux ⟨x1, x2⟩ (gd.low _ ux x1 x2)
+            have rx : room x = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+            have b0 : ε.base 0 = heap := H.lay.heap
+            have ci : infosAt = 12884902504 := rfl
+            have ch : heap = 12884901888 := rfl
+            have r0 : room 0 = 32768 := rfl
+            have H1 := H.lose (l := assignOuts x) (by simp [assignOuts, Span.fits, u0, ux, x2, rx, r0, ci, ch, show aOwner = 40 from rfl]) (by simpa [assignOuts, Span.range, Span.cell, Cell.range, b0, ci, ch] using K)
+            obtain ⟨ε', G, K2, le⟩ := gives_named H1 (lose_scoped sc) [(x, aLamports)] fun y hy => by
+              cases List.mem_singleton.1 hy; exact ⟨ux, by rw [rx]; show aLamports + 8 ≤ _; decide⟩
+            have ll : Sym.look .b8 x aLen s.cells = some (.old .b8 x aLen) := by
+              simp only [assigns, Bool.and_eq_true, decide_eq_true_eq] at as; exact as.2
+            refine on h G le (word_scoped (give_scoped (lose_scoped sc)) rfl) (K2.know (r := x) (o := aLen) (v := .old .b8 x aLen) fun y hy => ?_) r
+            have hy : wd m (ε'.base x + aLen) = some y := hy
+            rw [G.base, hl] at hy
+            have e := H.reads .b8 x aLen _ ux (by rw [rx]; decide) ll y hy
+            rw [e]; show _ = (ε'.g0.load .b8 (.ofNat (ε'.base x + aLen))).getD 0; rw [G.base, G.g0]; rfl
+          · cases hx
+        · cases hx
       · split at h
         · rename_i b hb
           obtain ⟨tb, le⟩ := next_tight hb tt

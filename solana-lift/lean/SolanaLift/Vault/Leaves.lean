@@ -622,7 +622,7 @@ theorem escape_runs {who : Nat → Nat} (hw : who = id ∨ who = selfToo) :
     (through (regions 5 who) statements [8] 400 20 ⟨start 5 who, [], escape.list.take 17⟩ = some [leaveOut who] ∧ leaveSays who (leaveOut who) = true) ∧
     (through (regions 5 who) statements [4] 400 20 ⟨words (openWs who), [], (escape.list.drop 17).take 6⟩ = some [checksOut who] ∧ (checksOut who).rest = [] ∧ (checksOut who).sym.cells.all Cell.inHeap = true) ∧
     (through (regions 5 who) statements [4] 400 20 ⟨words (openWs who), [], openText⟩ = some (openOuts who) ∧ bothSay who (openOuts who) = true) ∧
-    (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 26⟩ = some [drawnOut who] ∧ drawnSays who (drawnOut who) = true) ∧ createRuns 1 3 3 264 = true := by
+    (through (regions 5 who) statements [] 400 20 ⟨words (nextWs who), [], escape.list.drop 26⟩ = some [drawnOut who] ∧ drawnSays who (drawnOut who) = true) ∧ createRuns 1 3 3 (.lit (.ofNat 264)) = true := by
   rcases hw with rfl | rfl
   · exact ⟨⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel⟩
   · exact ⟨⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel⟩
@@ -918,7 +918,7 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
       have wv : ∀ {i o : Nat}, i < 5 → o + 8 ≤ 10328 → wd v (A i + o) = wd g (A i + o) := fun hi ho => by have := five W _ hi; exact Kv.wd F (by omega) (off_heap (by omega))
       obtain ⟨made, Kc, again⟩ := create_ok (p := 1) (t := 3) (k := 3) (len := 264) T Y Kv.flat (lay_of W q) m13.1 m13.2.1 m0 m13.2.2 (by decide) (by decide) (by decide) (by rw [B1]; omega) (by rw [B3]; omega)
         (by decide) (ptr (s1 (idAt, .ptr rProg 0) (by simp [seedWs])).2.2) (ptr (s2 (cPayer, .ptr 1 0) (by simp)).2.2) (ptr (s2 (cTarget, .ptr 3 0) (by simp)).2.2) (s2 (cSeeds, .lit 3) (by simp)).2.2
-        (s2 (cLen, .lit 264) (by simp)).2.2 (by rw [B1]; exact lens Kv 0 (by decide)) cr e
+        (s2 (cLen, .lit 264) (by simp)).2.2 (by rw [B1]; exact lens Kv 0 (by decide)) (.inl rfl) cr e
       rw [B1, B3] at made
       have cx : xRecord = 12884904232 := rfl
       have outs : ∀ w ∈ (createOuts 1 3 264).map (·.range (baseOf A D l) (extOf L)), w = (heap + 24, 8) ∨ w = (heap + 304, 848) ∨ w = (heap + 1784, 48) ∨ w = (A 0 + 72, 8) ∨ w = (A 2 + 40, 312) := fun w hw => by

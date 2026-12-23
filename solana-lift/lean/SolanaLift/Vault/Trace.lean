@@ -730,7 +730,9 @@ theorem mem_regions {c : Nat} {who : Nat → Nat} {r : Nat} : r ∈ regions c wh
     · cases h
   · rintro ⟨i, hi, e, rfl⟩; exact ⟨i, hi, by simp [e]⟩
 
-theorem lay_of {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat} {g : GuestMem} (w : Walked g c A L D l) (q : Same c A who) : Lay (baseOf A D l) (extOf L) (regions c who) := by
+/-- The regions of accounts that are not the same lie apart. -/
+theorem lay_on {c : Nat} {A L : Nat → Nat} {D l : Nat} {U : List Nat} {g : GuestMem} (w : Walked g c A L D l) (mem : ∀ r ∈ U, r = 0 ∨ r = rData ∨ r = rProg ∨ ∃ i, i < c ∧ r = i + 1)
+    (d : ∀ i j, i < c → j < c → i + 1 ∈ U → j + 1 ∈ U → i ≠ j → A i ≠ A j) : Lay (baseOf A D l) (extOf L) U := by
   have few := w.few; have high := w.high; have low := w.low
   have i0 : input = 17179869184 := rfl
   have h0 : heap = 12884901888 := rfl
@@ -749,22 +751,22 @@ theorem lay_of {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat} {g 
   have xi : ∀ i, i < 32 → extOf L (i + 1) = L i + 10328 := fun i hi => by
     unfold extOf rData rProg; rw [ite_eq_right (by omega)]; show aData + L i + growth = _; simp only [aData, growth]; omega
   have at_ : ∀ i, i < c → input + 8 ≤ A i ∧ A i + (L i + 10328) ≤ D - 8 := fun i hi => by
-    have := w.walk.low i hi; have t := w.walk.top i hi; simp only [span, aData, growth] at t; omega
+    have := w.walk.low i (by omega); have t := w.walk.top i (by omega); simp only [span, aData, growth] at t; omega
   refine ⟨b0, fun r hr => ?_, fun r hr => ?_, fun r hr q' hq ne le => ?_⟩
-  · rcases mem_regions.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
+  · rcases mem r hr with rfl | rfl | rfl | ⟨i, hi, rfl⟩
     · omega
     · omega
     · omega
     · rw [ri i (by omega), xi i (by omega)]; omega
-  · rcases mem_regions.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
+  · rcases mem r hr with rfl | rfl | rfl | ⟨i, hi, rfl⟩
     · omega
     · omega
     · omega
     · rw [bi i (by omega), xi i (by omega)]; have := at_ i hi; omega
   · have rd : rData = 33 := rfl
     have rp : rProg = 34 := rfl
-    rcases mem_regions.1 hr with rfl | rfl | rfl | ⟨i, hi, ei, rfl⟩
-    · rcases mem_regions.1 hq with rfl | rfl | rfl | ⟨j, hj, ej, rfl⟩
+    rcases mem r hr with rfl | rfl | rfl | ⟨i, hi, rfl⟩
+    · rcases mem q' hq with rfl | rfl | rfl | ⟨j, hj, rfl⟩
       · exact absurd rfl ne
       · omega
       · omega
@@ -773,15 +775,29 @@ theorem lay_of {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat} {g 
     · omega
     · rw [bi i (by omega), xi i (by omega)]
       have := at_ i hi
-      rcases mem_regions.1 hq with rfl | rfl | rfl | ⟨j, hj, ej, rfl⟩
+      rcases mem q' hq with rfl | rfl | rfl | ⟨j, hj, rfl⟩
       · omega
       · omega
       · omega
       · rw [bi j (by omega), xi j (by omega)]
-        have n := q.apart i j hi hj ei ej (fun e => ne (by rw [e]))
-        have := w.walk.apart i j hi hj
+        have n := d i j hi hj hr hq (fun e => ne (by rw [e]))
+        have := w.walk.apart i j (by omega) (by omega)
         simp only [span, aData, growth] at this
         omega
+
+theorem lay_of {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat} {g : GuestMem} (w : Walked g c A L D l) (q : Same c A who) : Lay (baseOf A D l) (extOf L) (regions c who) :=
+  lay_on w (fun r hr => (mem_regions.1 hr).imp_right (.imp_right (.imp_right fun ⟨i, h1, _, h2⟩ => ⟨i, h1, h2⟩))) fun i j hi hj mi mj ne => by
+    have own : ∀ {i}, i < c → i + 1 ∈ regions c who → who i = i := fun {i} hi h => by
+      have few := w.few
+      have rd : rData = 33 := rfl
+      have rp : rProg = 34 := rfl
+      rcases mem_regions.1 h with h | h | h | ⟨k, -, e, h⟩
+      · omega
+      · omega
+      · omega
+      · obtain rfl : i = k := by omega
+        exact e
+    exact q.apart i j hi hj (own hi mi) (own hj mj) ne
 
 theorem look_words {w : MemWidth} {o : Nat} {v : V} : ∀ {l : List (Nat × V)} {cs : List Cell}, Sym.look w 0 o (l.map (fun x => .word .b8 0 x.1 x.2) ++ cs) = some v → (∃ x ∈ l, x.1 = o ∧ w = .b8 ∧ x.2 = v) ∨ Sym.look w 0 o cs = some v
   | [], _, h => .inr h
