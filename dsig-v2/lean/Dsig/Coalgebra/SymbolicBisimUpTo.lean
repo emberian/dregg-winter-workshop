@@ -26,20 +26,20 @@ into `(hot, cold)` sub-balances).
    - `SymbolicSimCert.trans`: upgrades compose transitively (`v2 ≤ᶠ v1 ≤ᶠ floor ⟹ v2 ≤ᶠ floor`).
 3. **Non-regressive safety floor preservation (`symbolicSim_preserves_safety_floor`,
    `new_refines_old_nonregressive`)**:
-   - For ANY trace safety floor `Φ : ObsTrace Op Obs → Prop`, if `old` satisfies `Φ` across all
+   - For any trace safety floor `Φ : ObsTrace Op Obs → Prop`, if `old` satisfies `Φ` across all
      adversarial operation sequences `ops`, then `new` satisfies `Φ` across all `ops`.
-   - Also transports ANY state invariant / floor `F_old : S_old → Prop` along the coupling closure
+   - Also transports any state invariant / floor `F_old : S_old → Prop` along the coupling closure
      to every reachable `new` state (`symbolicSim_transports_state_floor`).
-4. **64-bit stateful vault upgrade + escalating falsifiers**:
+4. **The 64-bit vault upgrade, and escalations that are refused**:
    - `splitVault_refines_oldVault`: proves that refactoring a 1-word 64-bit vault `#[bal]` into a
      2-word split vault `#[hot, cold]` with overflow guard `hot.toNat + cold.toNat < 2^64`,
      `hot + cold = bal`, spend cap `spend ≤ limit`, and internal `cold → hot` rebalance refines
      `oldVaultMachine` and preserves the Polis safety floor across all adversarial action sequences.
    - `splitVault_refines_oldVault_with_cut`: constructs an up-to-cuts certificate whose cross-side
-     generators contain ONLY canonical `#[bal, 0] ~ #[bal]` pairs, discharging non-canonical
+     generators contain only canonical `#[bal, 0] ~ #[bal]` pairs, discharging non-canonical
      post-deposit states `#[bal, amt]` through the symbolic transitivity cut `vaultRebalanceCut`.
-   - `escalating_64bit_vault_upgrade_refused`: proves that BOTH raising `limit` by `+1` AND
-     dropping the 64-bit deposit overflow guard (allowing `u64` wraparound) admit NO valid
+   - `escalating_64bit_vault_upgrade_refused`: proves that both raising `limit` by `+1` and
+     dropping the 64-bit deposit overflow guard (allowing `u64` wraparound) admit no valid
      `SymbolicSimCert` (`SymbolicSimCert ... → False`).
 -/
 
@@ -381,7 +381,7 @@ theorem SymbolicSimCert.simulates_trace {S_new S_old Op Obs : Type}
     exact ⟨tFinal, .cons ht' htail, hfin⟩
 
 /-- **Trace Safety Floor Preservation (`symbolicSim_preserves_safety_floor`)**:
-    For ANY Polis observable-trace safety floor `Φ : ObsTrace Op Obs → Prop`, if `oldM`
+    For any Polis observable-trace safety floor `Φ : ObsTrace Op Obs → Prop`, if `oldM`
     satisfies `Φ` on every trace it admits (across all adversarial action sequences), then `newM`
     satisfies `Φ` on every trace it admits. -/
 theorem symbolicSim_preserves_safety_floor {S_new S_old Op Obs : Type}
@@ -395,12 +395,12 @@ theorem symbolicSim_preserves_safety_floor {S_new S_old Op Obs : Type}
   exact hOldFloor tr s_old hOld
 
 /-- **Deterministic Non-Regressive Refinement (`new_refines_old_nonregressive`)**:
-    For deterministic symbolic machines (including `WordMachine`) and ANY Polis safety floor
+    For deterministic symbolic machines (including `WordMachine`) and any Polis safety floor
     `Φ : ObsTrace Op Obs → Prop` + state floor `F_old : S_old → Prop`, if `oldM` satisfies `Φ`
-    and `F_old` for ALL adversarial action sequences `ops : List Op`, then for ALL adversarial
+    and `F_old` for all adversarial action sequences `ops : List Op`, then for all adversarial
     action sequences `ops : List Op`, any accepting run of `newM`:
     1. produces an observable trace `tr` admitted by `oldM` on the exact same `ops`,
-    2. satisfies `Φ tr`, AND
+    2. satisfies `Φ tr`, and
     3. reaches a final state `s_new` coupled via `SymClosure cert.gen` to an `oldM`-reachable state
        satisfying `F_old`. -/
 theorem new_refines_old_nonregressive {S_new S_old Op Obs : Type}
@@ -443,7 +443,7 @@ theorem symbolicSim_transports_state_floor {S_new S_old Op Obs : Type}
   exact ⟨s_old, hCoupled, hOldInv tr s_old hOld⟩
 
 /-- Transitivity of symbolic upgrade certificates (`v2 ≤ᶠ v1` and `v1 ≤ᶠ floor ⟹ v2 ≤ᶠ floor`):
-    shows `≤ᶠ` is a genuine preorder across multi-version `Bushel` self-upgrades. -/
+    shows `≤ᶠ` is a preorder across multi-version `Bushel` self-upgrades. -/
 def SymbolicSimCert.trans {S₂ S₁ S₀ Op Obs : Type}
     {m₂ : SymMachine S₂ Op Obs} {m₁ : SymMachine S₁ Op Obs} {m₀ : SymMachine S₀ Op Obs}
     (c₂₁ : SymbolicSimCert m₂ m₁) (c₁₀ : SymbolicSimCert m₁ m₀) :
@@ -500,8 +500,8 @@ structure LiveSymbolicSimCert {S_new S_old Op Obs : Type}
           SymClosure sim.gen (.inl s_new') (.inr t')
 
 /-- **Ready-Exit Liveness Preservation (`liveSymbolicSim_preserves_exit_liveness`)**:
-    After ANY adversarial action sequence `ops` admitted by `newM` reaching `s_new`, there exists
-    an `oldM`-reachable state `s_old` on the same trace such that EVERY exit op enabled in `oldM`
+    After any adversarial action sequence `ops` admitted by `newM` reaching `s_new`, there exists
+    an `oldM`-reachable state `s_old` on the same trace such that every exit op enabled in `oldM`
     at `s_old` is ALSO enabled in `newM` at `s_new` (never freezing funds). -/
 theorem liveSymbolicSim_preserves_exit_liveness {S_new S_old Op Obs : Type}
     {newM : SymMachine S_new Op Obs} {oldM : SymMachine S_old Op Obs}
@@ -518,7 +518,7 @@ theorem liveSymbolicSim_preserves_exit_liveness {S_new S_old Op Obs : Type}
   obtain ⟨s_new', hNewStep, _⟩ := cert.vc_exit_live s_new s_old hCoupled op t' obs hExit hOldStep
   exact ⟨s_new', hNewStep⟩
 
-/-- Transitivity of `LiveSymbolicSimCert`: both safety refinement AND ready-exit liveness compose
+/-- Transitivity of `LiveSymbolicSimCert`: both safety refinement and ready-exit liveness compose
     across multi-version `Bushel` self-upgrades (`v2 ≤ᶠ_live v1 ≤ᶠ_live floor`). -/
 def LiveSymbolicSimCert.trans {S₂ S₁ S₀ Op Obs : Type}
     {m₂ : SymMachine S₂ Op Obs} {m₁ : SymMachine S₁ Op Obs} {m₀ : SymMachine S₀ Op Obs}
@@ -566,14 +566,14 @@ def oldVaultMachine (initBal limit : Word64) : WordMachine where
   step := oldVaultStep limit
 
 /-- Upgraded 2-word 64-bit split vault (`state = #[hot, cold]`, refactoring `bal` into hot + cold
-    sub-balances!):
+    sub-balances):
     - `deposit amt`: adds `amt` to `cold`, guarding `hot.toNat + cold.toNat + amt.toNat < 2^64`
-      (strictly preventing 64-bit wraparound!).
+      (strictly preventing 64-bit wraparound).
     - `spend amt`: spends from `hot` only, guarding `amt.toNat ≤ limit.toNat`, `amt.toNat ≤ hot.toNat`,
       and `hot.toNat + cold.toNat < 2^64`.
     - `rebalance amt`: sweeps `delta = min amt cold` from `cold` into `hot` (changing internal
       representation while preserving `hot + cold`), guarding `hot.toNat + cold.toNat < 2^64`.
-    - `exit _`: unconditional full withdrawal draining BOTH `hot` and `cold` to `#[0, 0]`
+    - `exit _`: unconditional full withdrawal draining both `hot` and `cold` to `#[0, 0]`
       (emits `#[3, hot + cold, 0]`), discharging `VC_Exit_Live`. -/
 def splitVaultStep (limit : Word64) (s op : WordState) : Option (WordState × WordObs) :=
   match s.toList, op.toList with
@@ -633,7 +633,7 @@ private theorem bv64_eq_of_toNat {a b : Word64} (h : a.toNat = b.toNat) : a = b 
 /-- **Positive 64-bit stateful upgrade certificate (`splitVault_refines_oldVault`)**:
     Splitting `bal : BitVec 64` into `#[hot, cold]` with overflow guard `hot + cold < 2^64` and
     spend cap `newLimit ≤ oldLimit` refines `oldVaultMachine (initHot + initCold) oldLimit`
-    across ALL 64-bit states and operations. -/
+    across all 64-bit states and operations. -/
 def splitVault_refines_oldVault (initHot initCold oldLimit newLimit : Word64)
     (hInitNoOv : initHot.toNat + initCold.toNat < 2 ^ 64)
     (hLimitLe : newLimit.toNat ≤ oldLimit.toNat) :
@@ -764,7 +764,7 @@ def splitHotMonotone (s₁ s₂ : WordState) : Prop :=
     h₁.toNat + c₁.toNat < 2 ^ 64 ∧ h₂.toNat + c₂.toNat < 2 ^ 64 ∧
     h₁ + c₁ = h₂ + c₂ ∧ h₁.toNat ≤ h₂.toNat
 
-/-- Canonical-only cross-carrier generator: couples ONLY canonical all-hot states `#[bal, 0]` to
+/-- Canonical-only cross-carrier generator: couples only canonical all-hot states `#[bal, 0]` to
     `oldVault` state `#[bal]`. Non-canonical states `#[hot, cold]` (such as post-deposit
     `#[bal, amt]`) are absent from the cross-carrier generator and are discharged solely via the
     symbolic transitivity cut `vaultRebalanceCut`. -/
@@ -814,7 +814,7 @@ private theorem vaultCoupling_in_rebalanceCut {hot cold bal : Word64}
   · exact ⟨bal, rfl, rfl⟩
 
 /-- **Up-to-cuts symbolic certificate (`splitVault_refines_oldVault_with_cut`)**:
-    discharges the 2-word split-vault upgrade using ONLY canonical `#[bal, 0] ~ #[bal]` cross-side
+    discharges the 2-word split-vault upgrade using only canonical `#[bal, 0] ~ #[bal]` cross-side
     generators plus `splitHotMonotone` and the symbolic transitivity cut `vaultRebalanceCut`. -/
 def splitVault_refines_oldVault_with_cut (initHot initCold oldLimit newLimit : Word64)
     (hInitNoOv : initHot.toNat + initCold.toNat < 2 ^ 64)
@@ -981,7 +981,7 @@ def splitVault_refines_oldVault_with_cut (initHot initCold oldLimit newLimit : W
                       have hPostNoOv : bal.toNat + (BitVec.ofNat 64 0 + amt).toNat < 2 ^ 64 := by
                         rw [hZeroAdd]; exact hOldNoOv
                       have hSumEq : bal + (BitVec.ofNat 64 0 + amt) = bal + amt := by rw [hZeroAdd]
-                      -- Post-state `#[bal, amt]` is NOT in `splitCutGen`! Discharged by `vaultRebalanceCut`!
+                      -- Post-state `#[bal, amt]` is not in `splitCutGen`. Discharged by `vaultRebalanceCut`.
                       refine ⟨.inr #[bal + amt], ?_,
                         vaultCoupling_in_rebalanceCut hPostNoOv hSumEq⟩
                       simp only [hOp, hDep, hOldNoOv, hSumEq, ↓reduceIte]
@@ -1191,7 +1191,7 @@ def wrappingDepositVaultMachine (initHot initCold limit : Word64) : WordMachine 
 
 /-- **Falsifier 1 (Limit Escalation by `+1`)**:
     Raising the spend cap from `limit` to `limit + 1` (whenever `limit + 1` does not overflow and
-    is funded by `initHot`) admits NO valid `SymbolicSimCert` against `oldVaultMachine`. -/
+    is funded by `initHot`) admits no valid `SymbolicSimCert` against `oldVaultMachine`. -/
 theorem escalating_limit_upgrade_refused (initHot initCold limit : Word64)
     (hLimNoOv : limit.toNat + 1 < 2 ^ 64)
     (hHotEnough : limit.toNat + 1 ≤ initHot.toNat)
@@ -1221,7 +1221,7 @@ theorem escalating_limit_upgrade_refused (initHot initCold limit : Word64)
 
 /-- **Falsifier 2 (`u64` Wraparound Escalation)**:
     Dropping the 64-bit overflow guard on `deposit` allows a wrapping deposit when
-    `initHot + initCold + amt ≥ 2^64`, admitting NO valid `SymbolicSimCert` against `oldVaultMachine`. -/
+    `initHot + initCold + amt ≥ 2^64`, admitting no valid `SymbolicSimCert` against `oldVaultMachine`. -/
 theorem wrapping_64bit_vault_upgrade_refused (initHot initCold limit amt : Word64)
     (hInitNoOv : initHot.toNat + initCold.toNat < 2 ^ 64)
     (hWraps : 2 ^ 64 ≤ initHot.toNat + initCold.toNat + amt.toNat)
@@ -1247,10 +1247,10 @@ theorem wrapping_64bit_vault_upgrade_refused (initHot initCold limit amt : Word6
   contradiction
 
 /-- **Flagship Escalating 64-Bit Vault Upgrade Falsifier (`escalating_64bit_vault_upgrade_refused`)**:
-    On concrete 64-bit vault instances, BOTH:
-    1. Raising `limit = 1000` by `+1` to `1001`, AND
+    On concrete 64-bit vault instances, both:
+    1. Raising `limit = 1000` by `+1` to `1001`, and
     2. Allowing `u64` deposit wraparound at `cold = 2^64 - 10`, `amt = 20`
-    have NO valid `SymbolicSimCert` refining the original 64-bit floor vault. -/
+    have no valid `SymbolicSimCert` refining the original 64-bit floor vault. -/
 theorem escalating_64bit_vault_upgrade_refused :
     (SymbolicSimCert
         (splitVaultMachine (BitVec.ofNat 64 5000) (BitVec.ofNat 64 5000)
@@ -1274,7 +1274,7 @@ theorem escalating_64bit_vault_upgrade_refused :
       (by decide) (by decide) cert
 
 /-- **Positive Live 64-Bit Split-Vault Upgrade (`splitVault_live_refines_oldVault`)**:
-    Proves BOTH non-regressive safety refinement AND ready-exit liveness (`VC_Exit_Live`):
+    Proves both non-regressive safety refinement and ready-exit liveness (`VC_Exit_Live`):
     at every reachable split state `#[hot, cold]`, emergency exit `#[opTagExit, _]` remains
     unconditionally enabled and drains `hot + cold` without freezing funds. -/
 def splitVault_live_refines_oldVault (initHot initCold oldLimit newLimit : Word64)
@@ -1305,7 +1305,7 @@ def splitVault_live_refines_oldVault (initHot initCold oldLimit newLimit : Word6
     simp only [hNeDep, hNeSp, hNeReb, hNoOv, hSum, ↓reduceIte]
 
 /-- Dead fund-freezing upgrade (`step _ _ = none`): vacuously simulates every floor machine under
-    forward simulation alone, yet freezes 100% of user funds! -/
+    forward simulation alone, but it freezes all user funds. -/
 def deadVaultMachine (initHot initCold : Word64) : WordMachine where
   stateArity := 2
   opArity := 2
@@ -1330,7 +1330,7 @@ def deadVault_vacuously_forward_simulates (initHot initCold limit : Word64)
       contradiction)
 
 /-- **Falsifier 3 (Dead Fund-Freezing Upgrade Refused by `VC_Exit_Live`)**:
-    Even though `deadVaultMachine` admits a forward-only `SymbolicSimCert`, it admits NO
+    Even though `deadVaultMachine` admits a forward-only `SymbolicSimCert`, it admits no
     `LiveSymbolicSimCert` with `isVaultExitOp` because `oldVaultMachine` enables `opTagExit`
     at the initial state while `deadVaultMachine` freezes it (`step = none`). -/
 theorem dead_upgrade_refused_by_ready_exit_liveness (initHot initCold limit : Word64)

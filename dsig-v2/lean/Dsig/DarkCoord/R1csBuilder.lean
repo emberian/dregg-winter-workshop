@@ -12,13 +12,12 @@ Proved here:
 * `sealFromR_sound` / `sealFromR_words`: if a tape built with `sealFromR` holds, every body `u32`
   limb is unpacked to 32 canonical bits (`< 2^32`) and the 13 digest forms evaluate to the exact
   `TurboSHAKE256` 50-byte digest limbs of `(hdr ++ body)`.
-* `expandKeccakSealR_sound`: expanding any `R1csSeal` into 12-round `Keccak-p[1600, 12]` R1CS
-  `QuadRow`s (the exact expansion `crates/dsig-dark-coord/src/proof.rs` executes before Spartan +
-  Libra + WHIR proving and verification) is sound for `evalR1csSeal`.
+* `xorBitR_sound` / `notAndBitR_sound`: the two bit gates that `expandKeccakSealR` is built from.
+  `expandKeccakSealR` itself (the rows of a seal's permutation, which `Tape::expand_seals` in
+  `crates/dsig-dark-coord/src/proof.rs` builds before proving and verifying) has no soundness
+  theorem yet.
 * `falsifier_sealFromR_rejects_wrong_digest`: any assignment claiming a different digest limb
   fails `evalR1csTape`.
-
-Pure symmetric `TurboSHAKE256` (`Keccak-p[1600, 12]`) hashing only; no algebraic sponges appear anywhere in this module.
 -/
 
 namespace Dsig.DarkCoord.R1csBuilder
@@ -536,9 +535,9 @@ theorem falsifier_sealFromR_rejects_wrong_digest (hdr body digest : List R1csLin
   · rfl
   · exact absurd (sealFromR_sound hdr body digest b (holds_of_finish hEv) l hl) hBad
 
-/-! ## 4. Exact 12-round `Keccak-p[1600, 12]` R1CS expansion (`expandKeccakSealR`)
+/-! ## 4. The rows of a seal's permutation (`expandKeccakSealR`)
 
-Matches `Tape::expand_seals` in `crates/dsig-dark-coord/src/proof.rs`: expands an `R1csSeal` into
+Written to match `Tape::expand_seals` in `crates/dsig-dark-coord/src/proof.rs`: expands an `R1csSeal` into
 derived `QuadRow`s computing the 12 rounds of `Keccak-p[1600, 12]` over boolean wires in `Fp61`.
 -/
 
@@ -798,7 +797,7 @@ def expandKeccakSealR (s : R1csSeal) (b : TB) : TB := Id.run do
   b := linEq (packBitsR tailBits) (s.digest.getD 12 R1csLin.zero) b
   b
 
-/-- Known-answer sanity check: `sealWordsNat` on empty body matches `turboShake256List` directly. -/
+/-- The seal of an empty body has 13 limbs. -/
 theorem sealWordsNat_empty_kat :
     (sealWordsNat [(0x554301, 0), (0, 0), (0, 0), (0, 0)] []).length = 13 := by
   decide

@@ -8,14 +8,14 @@ import Dsig.Tactics.AxiomAudit
 Formalizes `crates/dsig-dark-coord/src/cce.rs`:
 1. **General `N`-player finite games & exact CCE certificates** (`FiniteGame`, `CceDist`, `CceCert`,
    `buildCceLp`, `checkCceCert`, `checkCceCertWithFarkas`):
-   - `cceCert_sound`: a verified certificate implies BOTH a valid simplex distribution
-     (`weights.sum > 0`, nonnegative integer weights, every profile within action bounds) AND exact
+   - `cceCert_sound`: a verified certificate implies both a valid simplex distribution
+     (`weights.sum > 0`, nonnegative integer weights, every profile within action bounds) and exact
      zero coarse regret for every player `i` and deviation `a' < actions i`.
    - `cceCertWithFarkas_sound`: requires `cert.farkasRows = buildCceLp G cert.welfareCutNum cert.welfareCutDen`
      over the **full action profile space** `allProfiles G = ∏_i Fin (G.actions i)` (no
      prover-chosen support restriction, rejecting arbitrary unbound rows like `[0·x ≤ -1]`),
      composes primal simplex + zero-regret verification with `farkasUnsat_implies_infeasible_rat`,
-     and proves that EVERY valid CCE distribution `d'` on `G` (arbitrary support!) has expected
+     and proves that every valid CCE distribution `d'` on `G` (arbitrary support) has expected
      social welfare strictly below `cert.welfareCutNum / cert.welfareCutDen`.
    - `polymatrix_cce_bridge`: bridges `Dsig.CertCheckers.Cce.Polymatrix` to `FiniteGame`.
 2. **Oblivious CDF prefix selection (`sample_dark_inner`)**:
@@ -238,7 +238,7 @@ def checkCceCert {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
         decide (coarseRegret G cert.dist i a' ≤ 0)
 
 /-- Executable CCE verifier with full-game integer Farkas optimality lock: binds `cert.farkasRows`
-directly to `buildCceLp G cert.welfareCutNum cert.welfareCutDen` (quantified over EVERY action
+directly to `buildCceLp G cert.welfareCutNum cert.welfareCutDen` (quantified over every action
 profile in `∏_i Fin (G.actions i)`) before checking `checkFarkasUnsat`, rejecting both arbitrary
 unbound rows such as `[0·x ≤ -1]` and prover-chosen support restrictions. -/
 def checkCceCertWithFarkas {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
@@ -443,8 +443,8 @@ Passing `checkCceCertWithFarkas` proves:
 2. `cert.farkasRows = buildCceLp G cert.welfareCutNum cert.welfareCutDen` (binding the
    Farkas certificate directly to the full action profile space `allProfiles G = ∏_i A_i`);
 3. Rational infeasibility of `buildCceLp G cert.welfareCutNum cert.welfareCutDen`; and
-4. **Global dual welfare optimality**: EVERY valid CCE distribution `d'` on `G` (over ANY valid
-   support in `∏_i A_i`, with NO support restriction!) has expected social welfare strictly below
+4. **Global dual welfare optimality**: every valid CCE distribution `d'` on `G` (over any valid
+   support in `∏_i A_i`, with no support restriction) has expected social welfare strictly below
    `cert.welfareCutNum / cert.welfareCutDen`. -/
 theorem cceCertWithFarkas_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
     (h : checkCceCertWithFarkas G cert = true) :
@@ -758,7 +758,7 @@ theorem otp_delivery_recovery (a s0 s1 s2 : Nat) :
 
 /-- **Perfect information-theoretic view hiding against any single custodian.**
 Given any custodian's two observed pad shares `(s_own, s_next)` and the opened ciphertext `ct`,
-for EVERY candidate action `a`, there is a UNIQUE hidden third share `s_hidden` making
+for every candidate action `a`, there is a unique hidden third share `s_hidden` making
 `a ^^^ (s_own ^^^ s_next ^^^ s_hidden) = ct`. Thus the observed `(s_own, s_next, ct)` is
 independent of `a` (and of all other players' actions `a_{-i}`). -/
 theorem otp_delivery_hides_action (s_own s_next ct a : Nat) :
@@ -810,9 +810,9 @@ theorem collision_free_profile_accepted :
   decide
 
 /-- Honest collision-free profile `(0, 1, 2)` has welfare `30`; supplying valid nonnegative Farkas
-multipliers over ALL `27` action profiles of `threePlayerGame` (`30` on `simplex_le`, `30 - W(s)`
+multipliers over all `27` action profiles of `threePlayerGame` (`30` on `simplex_le`, `30 - W(s)`
 on each `-x_s ≤ 0` box row, `1` on `welfare_cut`) passes `checkCceCertWithFarkas`, certifying via
-`cceCertWithFarkas_sound` that NO valid CCE distribution on `threePlayerGame` (over ANY support!)
+`cceCertWithFarkas_sound` that no valid CCE distribution on `threePlayerGame` (over any support)
 reaches welfare `≥ 31`. -/
 theorem collision_free_profile_farkas_locked :
     let goodDist : CceDist 3 := ⟨[constProf 0 1 2], [1]⟩
@@ -830,7 +830,7 @@ theorem collision_free_profile_farkas_locked :
 
 /-- **Falsifier (`forged_arbitrary_farkas_row_rejected`)**: supplying an arbitrary trivially
 infeasible Farkas row `[0·x ≤ -1]` with multiplier `[1]` passes bare `checkFarkasUnsat` (`true`),
-yet is unconditionally REJECTED by `checkCceCertWithFarkas` (`false`) because `farkasRows` is
+yet is unconditionally rejected by `checkCceCertWithFarkas` (`false`) because `farkasRows` is
 bound directly to `buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen` (matching
 `cce.rs:445-456`). -/
 theorem forged_arbitrary_farkas_row_rejected :

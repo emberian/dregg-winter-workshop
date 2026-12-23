@@ -12,9 +12,9 @@ Xing & Yuan, CRYPTO 2018) into both quintic extension fields of `dsig`:
 ### Why $(3, 5)$ Interpolation RMFE Never Wraps Modulo the Quintic Modulus
 Given distinct evaluation nodes $(0, 1, a) \in F^3$ with certified inverses of $a$ and $a - 1$:
 * $\varphi(u_0, u_1, u_2)$ embeds the unique degree-$\le 2$ Lagrange interpolant $P_u(X)$ (`c_3 = c_4 = 0`),
-* For any two packed triples $u, v \in F^3$, $\deg(P_u \cdot P_v) \le 4 < 5$, so multiplication in ANY
+* For any two packed triples $u, v \in F^3$, $\deg(P_u \cdot P_v) \le 4 < 5$, so multiplication in any
   monic quintic quotient $F[X]/(m(X))$ produces the **unreduced** 5-coefficient Cauchy product
-  $(q_0, q_1, q_2, q_3, q_4)$ with zero modular wrap-around!
+  $(q_0, q_1, q_2, q_3, q_4)$ with zero modular wrap-around.
 * Evaluating $\psi(q)_j = \sum_{i=0}^4 q_i t_j^i$ yields the exact Hadamard product:
   $$\psi(\varphi(u) \cdot_E \varphi(v)) = (u_0 v_0,\; u_1 v_1,\; u_2 v_2)$$
   together with $F$-linearity of $\varphi$ and $\psi$, normality $\varphi(1, 1, 1) = 1_E$, and
@@ -153,7 +153,7 @@ theorem interp3_add {F : Type} [LawfulCommRing F] (nd : LagrangeNodes3 F) (u v :
     exact mvIntExpr_eq_of_norm_eq c2s (.add c2u c2v) hNorm env
 
 /-- **Cauchy Degree-2 × Degree-2 Product Evaluation Identity**:
-Discharged universally over ANY `LawfulCommRing F` via `mvIntExpr_eq_of_norm_eq`! -/
+Discharged universally over any `LawfulCommRing F` via `mvIntExpr_eq_of_norm_eq`. -/
 theorem evalDeg4_cauchy_eq_mul {F : Type} [LawfulCommRing F]
     (a b : F × F × F) (t : F) :
     evalDeg4
@@ -233,7 +233,7 @@ private theorem ext5_quad_mul_no_wrap (a b : Fp61 × Fp61 × Fp61) :
       mul_zero, zero_mul, add_zero, zero_add]
 
 /-- **Main $(3, 5)$ RMFE Homomorphism Theorem for `Ext5` (`psiExt5_mul_phiExt5`)**:
-$\psi_{\text{Ext5}}(\varphi_{\text{Ext5}}(u) \cdot \varphi_{\text{Ext5}}(v)) = u \odot v$ for ALL $u, v \in \mathbb{F}_{p_{61}}^3$! -/
+$\psi_{\text{Ext5}}(\varphi_{\text{Ext5}}(u) \cdot \varphi_{\text{Ext5}}(v)) = u \odot v$ for all $u, v \in \mathbb{F}_{p_{61}}^3$. -/
 theorem psiExt5_mul_phiExt5 (u v : Triple Fp61) :
     psiExt5 (Ext5.mul (phiExt5 u) (phiExt5 v)) = Triple.hadamard u v := by
   unfold phiExt5
@@ -331,7 +331,7 @@ private theorem modg5_quad_mul {F : Type} [LawfulCommRing F] (g : List F) (hg : 
   simp [modg, mulXmod, addHead, List.replicate, padd, psmul, neg_zero, zero_mul, add_zero]
 
 /-- **Main $(3, 5)$ RMFE Homomorphism Theorem for `BinExt320` (`psiBinExt_mul_phiBinExt`)**:
-$\psi_{\text{BinExt}}(\varphi_{\text{BinExt}}(u) \cdot \varphi_{\text{BinExt}}(v)) = u \odot v$ for ALL $u, v \in \text{GF2\_64}^3$! -/
+$\psi_{\text{BinExt}}(\varphi_{\text{BinExt}}(u) \cdot \varphi_{\text{BinExt}}(v)) = u \odot v$ for all $u, v \in \text{GF2\_64}^3$. -/
 theorem psiBinExt_mul_phiBinExt (u v : Triple GF2_64) :
     psiBinExt (mul (phiBinExt u) (phiBinExt v)) = Triple.hadamard u v := by
   have hval : (mul (phiBinExt u) (phiBinExt v)).1 =
@@ -386,7 +386,7 @@ def zipTriples : List Bool → List Bool → List Bool → List (Triple Bool)
   | _, _, _ => []
 
 /-- Fold a sequence of 3-lane boolean transition triples `(e0_t, e1_t, e2_t)` inside `Ext5`
-    using a SINGLE `Ext5` multiplication per step! -/
+    using a single `Ext5` multiplication per step. -/
 def evalPackedBoolChainExt5 : List (Triple Bool) → Ext5
   | [] => Ext5.one
   | b :: bs =>
@@ -514,7 +514,7 @@ def checkPacked3NfaPaths {Sym : Type} {n : Nat}
   | _, _, _ => false
 
 /-- **Soundness of 3-Lane `Ext5`-Packed NFA Path Verification (`checkPacked3NfaPaths_sound`)**:
-One packed `Ext5` RMFE chain certifies `a0.Lang w0 ∧ a1.Lang w1 ∧ a2.Lang w2` simultaneously! -/
+One packed `Ext5` RMFE chain certifies `a0.Lang w0 ∧ a1.Lang w1 ∧ a2.Lang w2` simultaneously. -/
 theorem checkPacked3NfaPaths_sound {Sym : Type} {n : Nat}
     {a0 a1 a2 : PackedNfa Sym n} {w0 w1 w2 : List Sym} {p0 p1 p2 : List (Fin n)}
     (h : checkPacked3NfaPaths a0 a1 a2 w0 w1 w2 p0 p1 p2 = true) :
@@ -535,7 +535,7 @@ theorem checkPacked3NfaPaths_sound {Sym : Type} {n : Nat}
          nfaLaneBits_sound a1 w1 p1 b1 hb1 h1,
          nfaLaneBits_sound a2 w2 p2 b2 hb2 h2⟩
 
-/-- Same 3-lane RMFE chain in characteristic-2 `BinExt320`! -/
+/-- Same 3-lane RMFE chain in characteristic-2 `BinExt320`. -/
 def evalPackedBoolChainBinExt : List (Triple Bool) → BinExt320
   | [] => one
   | b :: bs =>
@@ -588,10 +588,10 @@ theorem checkPacked3NfaPathsBinExt_sound {Sym : Type} {n : Nat}
 
 /-! ## 5. Falsifiers: Overpacking Wrap-Around & Scalar-Trace Cancellation -/
 
-/-- `theorem` 1: Trying to pack **4 lanes** via cubic polynomials (`c3 ≠ 0`, so `deg(P_u * P_v) = 6 ≥ 5`)
-into `Ext5 = Fp61[X] / (X^5 - X - 5)` wraps $X^6 \equiv X^2 + 5X$, corrupting evaluation at `t = 0, 1`!
+/-- Trying to pack **4 lanes** via cubic polynomials (`c3 ≠ 0`, so `deg(P_u * P_v) = 6 ≥ 5`)
+into `Ext5 = Fp61[X] / (X^5 - X - 5)` wraps $X^6 \equiv X^2 + 5X$, corrupting evaluation at `t = 0, 1`.
 Specifically, for $P(X) = X^3$ (`⟨0, 0, 0, 1, 0⟩`), $P(1) = 1$, so $(P \cdot P)(1)$ should be $1$,
-but in `Ext5`, $X^3 \cdot X^3 = X^6 = 5 X + X^2$, which evaluates at $t = 1$ to $6 \ne 1$! -/
+but in `Ext5`, $X^3 \cdot X^3 = X^6 = 5 X + X^2$, which evaluates at $t = 1$ to $6 \ne 1$. -/
 theorem falsifier_overpacked_4lane_wraps_mod_quintic :
     let x3 : Ext5 := ⟨zero, zero, zero, one, zero⟩
     let sq := Ext5.mul x3 x3
@@ -600,10 +600,10 @@ theorem falsifier_overpacked_4lane_wraps_mod_quintic :
     evalDeg4 sq.c0 sq.c1 sq.c2 sq.c3 sq.c4 one ≠ one := by
   decide +kernel
 
-/-- `theorem` 2: Collapsing the 3-output projection $\psi : \text{Ext5} \to \mathbb{F}_{p_{61}}^3$ to a
+/-- Collapsing the 3-output projection $\psi : \text{Ext5} \to \mathbb{F}_{p_{61}}^3$ to a
 single unweighed sum $s(x) = \psi(x)_0 + \psi(x)_1 + \psi(x)_2$ allows nonzero lane errors
 `u = (1, p61 - 1, 0)` and `v = (1, 1, 1)` to cancel (`1 + (-1) + 0 = 0`), whereas full `psiExt5`
-catches `psiExt5 (phiExt5 u * phiExt5 v) ≠ zeroT`! -/
+catches `psiExt5 (phiExt5 u * phiExt5 v) ≠ zeroT`. -/
 theorem falsifier_scalar_trace_projection_cancels_lane_errors :
     let u : Triple Fp61 := ⟨one, neg one, zero⟩
     let v : Triple Fp61 := Triple.oneT
@@ -613,9 +613,9 @@ theorem falsifier_scalar_trace_projection_cancels_lane_errors :
     p ≠ Triple.zeroT := by
   decide +kernel
 
-/-- `theorem` 3: A single broken edge in lane 2 (`a2` rejects while `a0, a1` accept) causes both
+/-- A single broken edge in lane 2 (`a2` rejects while `a0, a1` accept) causes both
 `checkPacked3NfaPaths` (`Ext5`) and `checkPacked3NfaPathsBinExt` (`BinExt320`) to reject, while
-3 valid paths accept! -/
+3 valid paths accept. -/
 theorem falsifier_packed_nfa_single_broken_lane_rejected :
     let okAut : PackedNfa Bool 2 := ⟨fun q => q == 0, fun q => q == 1, fun q b r => b && q == 0 && r == 1⟩
     let badAut : PackedNfa Bool 2 := ⟨fun q => q == 0, fun q => q == 1, fun _ _ _ => false⟩

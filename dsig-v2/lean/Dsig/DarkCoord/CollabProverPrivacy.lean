@@ -11,7 +11,7 @@ over `Ext5 = Fp61[X] / (X^5 - X - 5)`:
 1. **304-Bit Active Soundness of Replicated `Ext5` Dot-Product Verification (`verified_dot_ext5`)**:
    - `replicated_dot_check_exact_residual`:
      `χ * (<a, b> + e_z) + (<u, b> + e_w) - <χ * a + u, b> = χ * e_z + e_w`
-     (so `check` depends ONLY on the deviating custodian's own injected errors `(e_z, e_w)` and
+     (so `check` depends only on the deviating custodian's own injected errors `(e_z, e_w)` and
      public `χ`, revealing zero bits about honest peers' private vectors `(a, b)`).
    - `replicated_dot_check_sound`: over the integral domain `Ext5` (`|Ext5| = p61^5 > 2^304`),
      any nonzero error `e_z ≠ 0` passes for at most `1` challenge `χ ∈ S` (`< 2^-304`).
@@ -27,7 +27,7 @@ over `Ext5 = Fp61[X] / (X^5 - X - 5)`:
 3. **Replicated View-Comparison Catch (`view_comparison_catches_single_deviator`)**:
    - With at most 1 deviating custodian `corrupt : Fin 3` and no hash collision on the finite
      observed transcript (`¬ HasHashCollision H (viewCompareTrace recv own)` — never assuming
-     provably-`False` global injectivity of a compressing hash!), any tampered forwarded share
+     provably-`False` global injectivity of a compressing hash), any tampered forwarded share
      either triggers a view-comparison mismatch at an honest custodian or witnesses an explicit
      hash collision on the observed transcript.
 4. **Descriptive Falsifiers**:
@@ -88,7 +88,7 @@ theorem rdot_vneg : ∀ (a b : List R), rdot (vneg a) b = neg (rdot a b)
 Given honest private vectors `a, b`, fresh uniform blinding vector `u`, and adversary-injected
 additive errors `e_z` (on `z = <a, b> + e_z`) and `e_w` (on `w = <u, b> + e_w`), the opened check
 `χ * z + w - <χ * a + u, b>` equals `χ * e_z + e_w` identically — completely independent of the
-honest private vectors `(a, b)`! -/
+honest private vectors `(a, b)`. -/
 theorem replicated_dot_check_exact_residual
     (χ e_z e_w : R) (a b u : List R) :
     let z := add (rdot a b) e_z
@@ -104,8 +104,8 @@ theorem replicated_dot_check_exact_residual
   rw [h1, add_right_neg, add_right_neg, zero_add, zero_add]
 
 /-- **Per-round view-hiding bijection (`u ↦ χ * a + u`)**.
-For ANY secret vector `a`, ANY public challenge `χ`, and ANY observed masked opening `d` of equal
-length, there exists a UNIQUE blinding vector `u` (`u = d - χ * a`) satisfying `χ * a + u = d`.
+For any secret vector `a`, any public challenge `χ`, and any observed masked opening `d` of equal
+length, there exists a unique blinding vector `u` (`u = d - χ * a`) satisfying `χ * a + u = d`.
 Hence for uniform one-time `u`, the distribution of `d` is uniform and independent of `a`. -/
 theorem replicated_dot_check_view_hiding
     (χ : R) (a d : List R) (hlen : a.length = d.length) :
@@ -121,8 +121,8 @@ theorem replicated_dot_check_view_hiding
 
 /-- **Zero-sum mask view hiding (`sum_exts` / `zero_sum_ext`)**.
 Corrupt custodian 0 knows its own pairwise tapes `(R0, R1)` and sees honest custodians' masked
-messages `m1 = v1 + R1 - R2` and `m2 = v2 + R2 - R0`. For ANY alternative honest share pair
-`(v1', v2')` having the same public sum `v1' + v2' = v1 + v2`, there is a UNIQUE hidden tape
+messages `m1 = v1 + R1 - R2` and `m2 = v2 + R2 - R0`. For any alternative honest share pair
+`(v1', v2')` having the same public sum `v1' + v2' = v1 + v2`, there is a unique hidden tape
 value `R2'` (`R2' = R2 + (v1' - v1)`) producing the exact same `(m1, m2)`. -/
 theorem zero_sum_mask_view_hiding
     (R0 R1 R2 v1 v2 v1' v2' : R)
@@ -165,8 +165,8 @@ end VectorOps
 theorem ext5_card_gt_2_304 : 2 ^ 304 < Dsig.Piop.p61 ^ 5 := by decide +kernel
 
 /-- **Active soundness of `verified_dot_ext5` over `Ext5`.**
-If an active custodian injects ANY nonzero additive error `e_z ≠ 0` into the dot product
-`z = <a, b> + e_z`, then for ANY error `e_w` injected into `w = <u, b> + e_w` and ANY `Nodup`
+If an active custodian injects any nonzero additive error `e_z ≠ 0` into the dot product
+`z = <a, b> + e_z`, then for any error `e_w` injected into `w = <u, b> + e_w` and any `Nodup`
 challenge set `S ⊆ Ext5`, at most `1` challenge `χ ∈ S` passes `check = χ * e_z + e_w = 0`
 (probability `<= 1 / |Ext5| < 2^-304`). -/
 theorem replicated_dot_check_sound
@@ -228,7 +228,7 @@ theorem view_comparison_catches_single_deviator
   let sender : Fin 3 := ⟨(p.val + 1) % 3, Nat.mod_lt _ (by omega)⟩
   let owner : Fin 3 := ⟨(p.val + 2) % 3, Nat.mod_lt _ (by omega)⟩
   by_cases hs : sender = corrupt
-  · -- Sender is corrupt, so owner ≠ corrupt (since `p`, `sender`, `owner` are pairwise distinct!).
+  · -- Sender is corrupt, so owner ≠ corrupt (since `p`, `sender`, `owner` are pairwise distinct).
     have ho : owner ≠ corrupt := by
       intro hEq
       have h1 : sender.val = owner.val := by rw [hs, hEq]
@@ -276,10 +276,10 @@ theorem view_comparison_tamper_yields_hash_collision
 
 /-! ## 4. Descriptive falsifiers -/
 
-/-- **Falsifier (`unchecked_d_opening_leaks_secret_inner_product`)**: if `compare_views` is NOT run
+/-- **Falsifier (`unchecked_d_opening_leaks_secret_inner_product`)**: if `compare_views` is not run
 between opening `d` and opening `check`, a deviating custodian shifting `d` to `d + δ` causes the
 opened `check` to equal `(χ * e_z + e_w) - <δ, b>`, directly leaking honest peers' private vector
-`b` via `<δ, b>`! -/
+`b` via `<δ, b>`. -/
 theorem unchecked_d_opening_leaks_secret_inner_product
     (χ e_z e_w : Ext5) (a b u delta : List Ext5) :
     let z := add (rdot a b) e_z
@@ -294,7 +294,7 @@ theorem unchecked_d_opening_leaks_secret_inner_product
     hres, ← sub_eq_add_neg]
 
 /-- **Falsifier (`reused_mask_u_reveals_secret_vector`)**: reusing the same unknown blinding
-vector `u` across two distinct challenges `χ_1 ≠ χ_2` determines BOTH the secret vector `a` and
+vector `u` across two distinct challenges `χ_1 ≠ χ_2` determines both the secret vector `a` and
 the unknown mask `u` uniquely over `Ext5`: subtracting `h1 - h2` eliminates the distinct unknown
 masks `(u, u')` to give `(χ_1 - χ_2) * (a - a') = 0`, forcing `a = a'` and hence `u = u'`. -/
 theorem reused_mask_u_reveals_secret_vector
@@ -360,7 +360,7 @@ theorem reused_mask_u_reveals_secret_vector
             exact ⟨congrArg (x :: ·) htx, congrArg (y :: ·) hty⟩
   exact haux a a' u u' hlen hlu hlu' h1 h2
 
-/-- **Falsifier (`compressing_hash_not_globally_injective`)**: ANY compressing function
+/-- **Falsifier (`compressing_hash_not_globally_injective`)**: any compressing function
 `H : Fin 3 → Fin 2` fails global injectivity `∀ x y, H x = H y → x = y` by pigeonhole —
 explaining why global injectivity makes a theorem over compressing hashes vacuously true. -/
 theorem compressing_hash_not_globally_injective (H : Fin 3 → Fin 2) :

@@ -2035,7 +2035,7 @@ theorem firstTopCoRank_spec {N : Nat} {F : WorldPred → WorldPred}
             have hm := list_find?_min_nat hFndU hle
             simp [hfu] at hm
 
-/-- Constructive honest prover building a `KripkeCert` by pure structural recursion on `φ`! -/
+/-- Constructive honest prover building a `KripkeCert` by pure structural recursion on `φ`. -/
 def proveKripkeCert (M : KripkeFrame) (env : VarEnv) : ModalFormula → Nat → KripkeCert
   | .top, _ | .bot, _ | .atom _, _ | .var _, _ => .leaf
   | .neg φ, w => .unary (proveKripkeCert M env φ w)
@@ -2962,10 +2962,10 @@ theorem compileKripke_complete (M : KripkeFrame) (hM : M.WF) (hRad : M.RadixSafe
     exact shapeB_staticLookup_complete _ _ hTblNd (by simpa using hQLt) hSubPacked γ
   simp [hRad, hφWF, hRawAll, hQLt, hDeg, hChAll]
 
-/-! ## 6. Planted-Mutant `theorem` Refutation Suite (Seams 1 & 2) -/
+/-! ## 6. Refutations of planted mutants -/
 
 /-- Test frame for $\Box_0 p$ omission & duplicate-pull exploits:
-    World `0` has TWO neighbors `[1, 2]` under agent `0`, with `p(1) = true` and `p(2) = false`! -/
+    World `0` has two neighbors `[1, 2]` under agent `0`, with `p(1) = true` and `p(2) = false`. -/
 def twoBranchFrame : KripkeFrame where
   numWorlds := 3
   numAgents := 1
@@ -2976,30 +2976,27 @@ def twoBranchFrame : KripkeFrame where
 def testChallenges10 : List Fp61 :=
   (List.range 10).map (fun i => Fp61.ofNat (i + 100))
 
-/-- `theorem` (`falsifier_omitted_world_rejected`):
-    Omitting falsifying neighbor `2` (supplying `pulls` of length `1 ≠ outDeg 0 0 = 2`) is REJECTED! -/
+/-- Omitting falsifying neighbor `2` (supplying `pulls` of length `1 ≠ outDeg 0 0 = 2`) is rejected. -/
 theorem falsifier_omitted_world_rejected :
     let omittedCert : KripkeCert := .edgeAll [(1, .leaf)]
     let badProof : KripkePiopProof := ⟨omittedCert, ⟨[1, 0]⟩⟩
     verifyKripkePiop twoBranchFrame (.box 0 (.atom 0)) 0 badProof testChallenges10 = false := by
   decide
 
-/-- Naive UNINDEXED Box checker (Seam 1 vulnerability): checks only `pulls.length == outDeg`,
-    `u ∈ neighbors a w`, and `val(u, φ) = true`—allowing duplicate pulls of a single valid neighbor! -/
+/-- Naive unindexed Box checker: checks only `pulls.length == outDeg`,
+    `u ∈ neighbors a w`, and `val(u, φ) = true`—allowing duplicate pulls of a single valid neighbor. -/
 def naiveUnindexedBoxCheck (M : KripkeFrame) (a w p : Nat) (pulls : List Nat) : Bool :=
   decide (pulls.length = M.outDeg a w) &&
   pulls.all (fun u => decide (u ∈ M.neighbors a w) && M.valProp p u)
 
-/-- `theorem` Seam 1 (`falsifier_box_duplicate_pull_forges`):
-    The naive unindexed degree-count check **ACCEPTS** `[1, 1]` even though `evalModal` is `false`! -/
+/-- The naive unindexed degree-count check **accepts** `[1, 1]` even though `evalModal` is `false`. -/
 theorem falsifier_box_duplicate_pull_forges :
     evalModal twoBranchFrame emptyVarEnv (.box 0 (.atom 0)) 0 = false ∧
     naiveUnindexedBoxCheck twoBranchFrame 0 0 0 [1, 1] = true := by
   decide
 
-/-- `theorem` Seam 1 Defense (`falsifier_duplicate_neighbor_pull_rejected`):
-    Our indexed `(a, w, idx, u)` `Shape B` `LogUp` verifier **REJECTS** pulling neighbor `1` twice
-    (`[1, 1]`) under EVERY multiplicity vector—because `(0, 0, 1, 1) ∉ indexedEdgeRows twoBranchFrame`! -/
+/-- Our indexed `(a, w, idx, u)` `Shape B` `LogUp` verifier **rejects** pulling neighbor `1` twice
+    (`[1, 1]`) under every multiplicity vector—because `(0, 0, 1, 1) ∉ indexedEdgeRows twoBranchFrame`. -/
 theorem falsifier_duplicate_neighbor_pull_rejected (m0 m1 : Nat) :
     let dupCert : KripkeCert := .edgeAll [(1, .leaf), (1, .leaf)]
     let badProof : KripkePiopProof := ⟨dupCert, ⟨[m0, m1]⟩⟩
@@ -3029,9 +3026,8 @@ def twoCycleFrame : KripkeFrame where
   neighbors := fun a w => if a == 0 then (if w == 0 then [1] else if w == 1 then [0] else []) else []
   valProp := fun _ _ => false
 
-/-- `theorem` (`falsifier_unfounded_cycle_rejected`):
-    On the unfounded 2-cycle `0 ↔ 1`, $\mu X.\, (p \vee \Diamond_0 X)$ evaluates to `false` and
-    `verifyKripkePiop` REJECTS EVERY witness (including forged self-supporting ranks)! -/
+/-- On the unfounded 2-cycle `0 ↔ 1`, $\mu X.\, (p \vee \Diamond_0 X)$ evaluates to `false` and
+    `verifyKripkePiop` rejects every witness (including forged self-supporting ranks). -/
 theorem falsifier_unfounded_cycle_rejected (badProof : KripkePiopProof) :
     evalModal twoCycleFrame emptyVarEnv (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 = false ∧
     verifyKripkePiop twoCycleFrame (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 badProof testChallenges10 = false := by
@@ -3051,10 +3047,9 @@ theorem falsifier_unfounded_cycle_rejected (badProof : KripkePiopProof) :
     have hSound := (compileKripke_sound twoCycleFrame hM _ 0 badProof testChallenges10 hChNd hV).2
     rw [hFalse] at hSound; cases hSound
 
-/-- `theorem` Seam 2 Polarity Contrast (`falsifier_mu_vs_nu_cycle_polarity`):
-    On the 2-cycle `{0 ↔ 1}`, the post-fixpoint `S = [true, true]` (`S ⊆ ◇_0 S`) is **ACCEPTED**
+/-- On the 2-cycle `{0 ↔ 1}`, the post-fixpoint `S = [true, true]` (`S ⊆ ◇_0 S`) is accepted
     for greatest fixpoint `ν X. ◇_0 X` with **0 rank checks**, while least fixpoint `μ X. ◇_0 X`
-    evaluates to `false` and **REJECTS** every proof! -/
+    evaluates to `false` and **rejects** every proof. -/
 theorem falsifier_mu_vs_nu_cycle_polarity (anyMuProof : KripkePiopProof) :
     let nuFormula : ModalFormula := .nu 0 (.dia 0 (.var 0))
     let muFormula : ModalFormula := .mu 0 (.dia 0 (.var 0))

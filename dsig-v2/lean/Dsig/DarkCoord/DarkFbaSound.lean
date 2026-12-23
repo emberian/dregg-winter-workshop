@@ -44,7 +44,7 @@ and about SPDZ MACs over `Ext5`:
      batched Beaver-triple sacrifice check reveals zero bits of honest triples and catches any
      nonzero triple error `e_j ≠ 0` for all but at most `M` challenges `χ ∈ S`.
    - `ext5_integrity_honest_passes`, `single_key_share_tamper_aborts`,
-     `single_wire_share_tamper_aborts`: exact unattributed detection/abort theorems for ANY single-share key (`alphaOwn` OR `alphaNext`) or wire
+     `single_wire_share_tamper_aborts`: exact unattributed detection/abort theorems for any single-share key (`alphaOwn` or `alphaNext`) or wire
      (`valOwn`, `valNext`, `macOwn`, `macNext`) tamper.
    - `replicated_pair_identifies_corrupt_custodian`, `replicated_overlap_tamper_accuses_corrupt`,
      & `single_key_tamper_unattributable_when_batch_sum_zero`: honest single-share analysis of
@@ -230,7 +230,7 @@ theorem fba_weak_duality_rat (d : Nat) (orders : List FbaOrder) (fills : List Ra
   grind
 
 /-- Complementary slackness of integer fills `fills` at Farkas dual price `d`:
-every fill obeys `0 ≤ f_i ≤ Q_i`, strictly in-the-money orders fill 100% (`f_i = Q_i`),
+every fill obeys `0 ≤ f_i ≤ Q_i`, strictly in-the-money orders fill completely (`f_i = Q_i`),
 and strictly out-of-the-money orders fill 0% (`f_i = 0`). -/
 def ComplementarySlackness (d : Nat) (orders : List FbaOrder) (fills : List Nat) : Prop :=
   fills.length = orders.length ∧
@@ -310,7 +310,7 @@ theorem cs_surplus_identity (d : Nat) :
 If an integer fill vector `fills` satisfies volume conservation (`buyFilled = sellFilled`) and
 complementary slackness at dual `d`, then:
 1. Its realized surplus equals `dualUpperBound d orders` with **zero duality gap**, and
-2. NO feasible fill vector `f'` (even fractional over `Rat`) can achieve strictly higher surplus! -/
+2. No feasible fill vector `f'` (even fractional over `Rat`) can achieve strictly higher surplus. -/
 theorem fba_complementary_slackness_strong_duality (d : Nat)
     (orders : List FbaOrder) (fills : List Nat)
     (hbal : buyFilled orders fills = sellFilled orders fills)
@@ -420,7 +420,7 @@ private theorem dualUpperBound_eq_range (d : Nat) (orders : List FbaOrder) :
 
 /-- **Explicit Integer Farkas Optimality Lock (`fba_farkas_combination_valid`)**:
 Whenever `dualUpperBound d orders < cutoff` (in particular `cutoff = S* + 1` where `S* = dualUpperBound d orders`),
-`fbaFarkasMult orders d` is a valid `FarkasCombination` refuting `fbaFarkasRows orders cutoff`! -/
+`fbaFarkasMult orders d` is a valid `FarkasCombination` refuting `fbaFarkasRows orders cutoff`. -/
 theorem fba_farkas_combination_valid (orders : List FbaOrder) (d : Nat) (cutoff : Int)
     (hcut : dualUpperBound d orders < cutoff) :
     FarkasCombination (fbaFarkasRows orders cutoff) (fbaFarkasMult orders d) := by
@@ -631,7 +631,7 @@ theorem fba_farkas_combination_valid (orders : List FbaOrder) (d : Nat) (cutoff 
 
 /-- **Farkas Refutation of Strictly Higher Surplus (`fba_farkas_refutes_strictly_better_surplus`)**:
 Composes `fba_farkas_combination_valid` with `Dsig.CertCheckers.FarkasCombination.infeasible_rat`,
-certifying that NO rational (or integer) solution to `fbaFarkasRows orders (S* + 1)` exists! -/
+certifying that no rational (or integer) solution to `fbaFarkasRows orders (S* + 1)` exists. -/
 theorem fba_farkas_refutes_strictly_better_surplus (orders : List FbaOrder) (d : Nat) :
     ¬ ∃ x : List Rat, ∀ r ∈ fbaFarkasRows orders (dualUpperBound d orders + 1),
       dotRat r.coeff x ≤ r.bound :=
@@ -786,7 +786,7 @@ private theorem checkOrdersLoop_sound (price dual : Nat) :
 Any certificate accepted by `checkDarkFbaCert` simultaneously guarantees:
 1. **Exact volume conservation**: `buyFilled = sellFilled = cert.volume`.
 2. **Individual rationality**: no filled buyer pays above limit and no filled seller receives below limit.
-3. **Complementary slackness**: every strictly in-the-money order fills 100% and every strictly out-of-the-money order fills 0%.
+3. **Complementary slackness**: every strictly in-the-money order fills completely and every strictly out-of-the-money order fills nothing.
 4. **Global Farkas / LP surplus optimality**: exact zero duality gap and no feasible fractional/integer allocation achieves higher surplus.
 5. **Clearing volume & ties-low price optimality**: `cert.volume` maximizes `min(supply(t), demand(t))` over all `t < 64`, and when `cert.volume > 0`, `cert.price` is the lowest tick achieving it. -/
 theorem checkDarkFbaCert_sound (cert : DarkFbaCert)
@@ -883,7 +883,7 @@ theorem spdz_mac_linear_hom (α x y c : R) :
 /-- **Exact Beaver multiplication & SPDZ MAC residual (`spdz_beaver_mul_exact`)**:
 Given authenticated Beaver triple `(a, b, c = a*b + e_c)` with MAC `(αa, αb, αc + e_mc)` and
 public differences `ε = x - a`, `δ = y - b`, the local Beaver output `z = c + ε b + δ a + ε δ`
-satisfies `z = x * y + e_c` and its MAC residual `m_z - α * z` equals `e_mc` identically! -/
+satisfies `z = x * y + e_c` and its MAC residual `m_z - α * z` equals `e_mc` identically. -/
 theorem spdz_beaver_mul_exact (α x y a b e_c e_mc : R) :
     let ε := sub x a
     let δ := sub y b
@@ -970,7 +970,7 @@ private theorem weightedSacrifice_eq_err (p χ : R) :
 
 /-- **Exact Residual Identity of Batched Beaver-Triple Sacrifice (`beaver_triple_sacrifice_exact_residual`)**:
 The opened sacrifice check `e_w + ∑_k χ^{k+1} (a_k b_k + e_k) + ∑_k u_k b_k - ∑_k (χ^{k+1} a_k + u_k) b_k`
-equals `e_w + χ * (∑_k χ^k e_k)` identically — completely independent of honest triples `(a, b)`! -/
+equals `e_w + χ * (∑_k χ^k e_k)` identically and does not depend on the honest triples `(a, b)`. -/
 theorem beaver_triple_sacrifice_exact_residual (χ e_w : R)
     (as bs es us : List R)
     (h1 : as.length = bs.length) (h2 : bs.length = es.length) (h3 : es.length = us.length) :
@@ -981,8 +981,8 @@ theorem beaver_triple_sacrifice_exact_residual (χ e_w : R)
 end SpdzAlgebra
 
 /-- **Apex Theorem 2 (`spdz_mac_forgery_bound`) — 304-Bit `Ext5` SPDZ MAC Forgery Bound**:
-Over `Ext5` (`|Ext5| = p61^5 > 2^304`), if an actively malicious custodian injects ANY nonzero
-value error `e_x ≠ 0` together with ANY guessed MAC error `e_m`, then at most `1` MAC key
+Over `Ext5` (`|Ext5| = p61^5 > 2^304`), if an actively malicious custodian injects any nonzero
+value error `e_x ≠ 0` together with any guessed MAC error `e_m`, then at most `1` MAC key
 `α ∈ S` (`S.Nodup`) satisfies `e_m = α * e_x` (escape probability `≤ 1 / |Ext5| < 2^-304`). -/
 theorem spdz_mac_forgery_bound
     (e_x e_m : Ext5) (hne : e_x ≠ zero)
@@ -1008,7 +1008,7 @@ theorem spdz_mac_forgery_bound
 
 /-- **Apex Theorem 3 (`spdz_batch_mac_check_sound`) — Tight Batched `Ext5` SPDZ MAC Soundness**:
 If a batch of `k` opened values carries errors `errs : List Ext5` with at least one nonzero
-MAC residual `e ∈ errs, e ≠ 0`, then `⟨errs⟩` has degree at most `errs.length - 1`, so over ANY
+MAC residual `e ∈ errs, e ≠ 0`, then `⟨errs⟩` has degree at most `errs.length - 1`, so over any
 `Nodup` challenge set `S ⊆ Ext5`, at most `errs.length - 1` challenges `χ ∈ S` satisfy the batched
 check `∑_{j<k} χ^j e_j = 0` (tight: `0` roots for a single nonzero error `k = 1`). -/
 theorem spdz_batch_mac_check_sound
@@ -1031,8 +1031,8 @@ theorem spdz_batch_mac_check_single_nonzero_zero_roots
   omega
 
 /-- **Apex Theorem 4 (`beaver_triple_sacrifice_sound`) — 304-Bit Batched Triple Sacrifice Soundness**:
-If ANY Beaver triple among `M` triples carries a nonzero error `e ∈ es, e ≠ 0`, then for ANY
-companion error `e_w` and ANY `Nodup` challenge set `S ⊆ Ext5`, at most `M` challenges `χ ∈ S`
+If any Beaver triple among `M` triples carries a nonzero error `e ∈ es, e ≠ 0`, then for any
+companion error `e_w` and any `Nodup` challenge set `S ⊆ Ext5`, at most `M` challenges `χ ∈ S`
 pass the batched `Ext5` sacrifice check (probability `≤ M / |Ext5| < M · 2^-304`). -/
 theorem beaver_triple_sacrifice_sound
     (e_w : Ext5) (as bs es us : List Ext5)
@@ -1069,7 +1069,7 @@ theorem flattenTripleErrs_length {R : Type} (ts : List (R × R × R)) :
 
 /-- **Batched Beaver-Triple MAC Soundness (`spdz_triple_batch_mac_check_sound`)**:
 With strictly disjoint consecutive powers `(1, χ^{3k+1}, χ^{3k+2}, χ^{3k+3})` on `(mask, a_k, b_k, c_k)`,
-any nonzero MAC residual on ANY component of ANY triple (including opposite-sign `(c_k, b_{k+1})`
+any nonzero MAC residual on any component of any triple (including opposite-sign `(c_k, b_{k+1})`
 injections `(+Δ, -Δ)`) passes for at most `3 * ts.length` challenges `χ ∈ S`. -/
 theorem spdz_triple_batch_mac_check_sound
     (e_mask : Ext5) (ts : List (Ext5 × Ext5 × Ext5))
@@ -1464,8 +1464,8 @@ theorem single_key_share_tamper_aborts
   exact ⟨hov, by simp [ext5IntegrityCheck, hov]⟩
 
 /-- **Single-Share Wire Tamper Unattributed Detection (`single_wire_share_tamper_aborts`)**:
-If corrupt custodian `corrupt` tampers ANY ONE of its four replicated shares
-(`valOwn`, `valNext`, `macOwn`, or `macNext`) on ANY wire `w ∈ mask :: wires`, then
+If corrupt custodian `corrupt` tampers any one of its four replicated shares
+(`valOwn`, `valNext`, `macOwn`, or `macNext`) on any wire `w ∈ mask :: wires`, then
 `replicatedOverlapCheck` (and hence `ext5IntegrityCheck`) unconditionally returns `false`
 (`AuthenticationFailed`, no attribution). -/
 theorem single_wire_share_tamper_aborts
@@ -1623,10 +1623,10 @@ private theorem pairMacCheckLoop_tampered_key_sum
       exact hih
 
 /-- **Necessity Falsifier (`single_key_tamper_unattributable_when_batch_sum_zero`)**:
-When `corrupt = 0` tampers ONLY `alphaOwn` (leaving `alphaNext`
-honest) and the wire batch is empty (`batchValEval [] χ = 0`), BOTH pair `{1, 2}` (`excluded = 0`)
-AND pair `{0, 1}` (`excluded = 2`) pass `pairCheckReplicated`, so `identifyCorrupt` returns `none`
-— whereas unattributed `replicatedOverlapCheck` STILL returns `false` unconditionally! This proves
+When `corrupt = 0` tampers only `alphaOwn` (leaving `alphaNext`
+honest) and the wire batch is empty (`batchValEval [] χ = 0`), both pair `{1, 2}` (`excluded = 0`)
+and pair `{0, 1}` (`excluded = 2`) pass `pairCheckReplicated`, so `identifyCorrupt` returns `none`
+— whereas unattributed `replicatedOverlapCheck` still returns `false` unconditionally. This proves
 why `batchValEval ≠ 0` is essential for single-share attribution. -/
 theorem single_key_tamper_unattributable_when_batch_sum_zero
     (α : Fin 3 → R) (badOwn : R) (hBad : badOwn ≠ α 0) (χ : R) :
@@ -1805,7 +1805,7 @@ private theorem bitsVal_61_split (b : Nat → Nat) :
 
 /-- **Canonical `< p61` Bit-Decomposition Check (`fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero`)**:
 For any 61-bit boolean vector `b` (`∀ j, b j ∈ {0, 1}`), its integer value satisfies
-`bitsVal b 61 < p61` (`p61 = 2^61 - 2^54 + 1`) IF AND ONLY IF `(top7Prod b * bitsSum b 54) % p61 = 0`.
+`bitsVal b 61 < p61` (`p61 = 2^61 - 2^54 + 1`) iff `(top7Prod b * bitsSum b 54) % p61 = 0`.
 Mechanizes the 7-multiplication zero-leakage canonicality check. -/
 theorem fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero (b : Nat → Nat)
     (hb : ∀ j, b j = 0 ∨ b j = 1) :

@@ -3,19 +3,18 @@ import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Dcbor
 import Dsig.Emit.DcborEmit
 
-/-! # `Dsig.DarkCoord.ClearingR1csEmit` — Proved Batch-Clearing `R1csTape` Generator & Canonical `.dsig.cbor` Emitter
+/-! # `Dsig.DarkCoord.ClearingR1csEmit` — the batch-clearing `R1csTape` and its `.dsig.cbor`
 
-Replaces unprovable Rust-authored clearing constraints with a parametric, kernel-proved Lean `4.36.0`
-`R1csTape` constraint generator over `Fp61`:
+The clearing constraints as a parametric `R1csTape` over `Fp61`, with its soundness and wire format:
 1. **`R1csLin`, `R1csQuadRow`, `R1csMulStep`, `R1csTape` & `evalR1csTape` over `Fp61`**:
    mirrors `crates/dsig-dark-coord/src/proof.rs` (`Lin`, `QuadRow`, `MulStep`, `Tape`) together with
    deterministic witness completion `completeR1csWitness`.
-2. **Parametric Batch-Clearing Compiler `compileClearingR1cs (numTicks numOrders : Nat) : R1csTape`**:
+2. **The tape `compileClearingR1cs (numTicks numOrders : Nat) : R1csTape`**:
    enforces tick bounds (`p* < K`, `tick_i < K`), boolean order sides, 16-bit bounded quantities & fills
    (`0 ≤ fill_i ≤ qty_i < 65536`), strict in-the-money full fill, out-of-the-money zero fill,
    exact supply = demand conservation (`∑_buy fill_i = vol ∧ ∑_sell fill_i = vol`), and zero
    unexecuted crossable marginal liquidity (`vol = min(Demand(p*), Supply(p*))`).
-3. **Kernel-Checked Soundness (`compileClearingR1cs_sound`)**:
+3. **Soundness (`compileClearingR1cs_sound`)**:
    proves `evalR1csTape (compileClearingR1cs K N) w = true → ClearingSpec K N w`, paired with
    `falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries`: one concrete honest batch is accepted
    (completeness is checked on that instance only, not proved parametrically), and overfill,
@@ -378,13 +377,13 @@ def orderQuadRows (numTicks numOrders i : Nat) : List R1csQuadRow :=
     { a := isBuy, b := fillL, c := buyFillW },
     { a := eqF, b := slackL, c := margSlackW },
     { a := isBuy, b := margSlackW, c := buyMargSlackW },
-    -- 10: Strictly in-the-money orders (`lt + dir`) must be 100% filled (`qty - fill = 0`)
+    -- 10: Strictly in-the-money orders (`lt + dir`) are filled completely (`qty - fill = 0`)
     mkR1csEqZero (R1csLin.add ltF dirW) (R1csLin.sub qtyL fillL),
     -- 11: Out-of-the-money orders (`gt - dir`) must have zero fill (`fill = 0`)
     mkR1csEqZero (R1csLin.sub gtF dirW) fillL
   ]
 
-/-- **Parametric Batch-Clearing `R1csTape` Compiler (`compileClearingR1cs`)**. -/
+/-- The clearing tape for `numTicks` ticks and `numOrders` orders. -/
 def compileClearingR1cs (numTicks numOrders : Nat) : R1csTape :=
   let baseCount := 34 + 100 * numOrders
   let totalWires := 34 + 104 * numOrders
@@ -416,7 +415,7 @@ def compileClearingR1cs (numTicks numOrders : Nat) : R1csTape :=
     muls := (List.range numOrders).flatMap (orderMulSteps numOrders)
     rows := headerRows ++ perOrderRows ++ aggRows }
 
-/-! ## 4. Semantic Specification `ClearingSpec` & Kernel-Checked Soundness Theorem -/
+/-! ## 4. `ClearingSpec` and soundness -/
 
 def clearTickVal (w : Nat → Fp61) : Nat := (w 0).val
 def clearVolVal (w : Nat → Fp61) : Nat := (w 1).val
@@ -443,11 +442,11 @@ def totalSupplyAt (numOrders : Nat) (w : Nat → Fp61) (p : Nat) : Nat :=
   sumNatOver (fun i => if !orderIsBuy w i && decide (orderTickVal w i ≤ p) then orderQtyVal w i else 0)
     (List.range numOrders)
 
-/-- **Full Batch-Clearing Semantic Specification (`ClearingSpec`)**:
+/-- The clearing specification:
     1. `clearTickVal w < numTicks` and `w 0, w 1` hold canonical natural numbers;
     2. Every order `i < numOrders` has boolean `isBuy`, `tick < numTicks`, `qty < 65536`, and
        bounded fill `0 ≤ fill ≤ qty`;
-    3. **Monotone price-crossing**: strictly in-the-money orders are 100% filled (`fill = qty`) and
+    3. **Monotone price-crossing**: strictly in-the-money orders are filled completely (`fill = qty`) and
        out-of-the-money orders have zero fill (`fill = 0`);
     4. **Exact volume conservation**: `totalBuyFill = clearVolVal` and `totalSellFill = clearVolVal`;
     5. **Market-clearing rationing completeness**: `clearVolVal = min(Demand(p*), Supply(p*))`
@@ -505,10 +504,10 @@ private theorem sumNatOver_add (f g : Nat → Nat) :
     simp only [sumNatOver, sumNatOver_add f g is]
     omega
 
-/-- **Kernel-Checked Soundness of `compileClearingR1cs` (`compileClearingR1cs_sound`)**:
+/-- **Soundness of `compileClearingR1cs` (`compileClearingR1cs_sound`)**:
     For every tick count `1 ≤ numTicks ≤ 65536` and order count `numOrders * 65536 < p61`,
     any wire assignment `w : Nat → Fp61` satisfying `evalR1csTape (compileClearingR1cs numTicks numOrders) w = true`
-    satisfies the full `ClearingSpec numTicks numOrders w`! -/
+    satisfies `ClearingSpec numTicks numOrders w`. -/
 theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
     (hTicksPos : 1 ≤ numTicks) (hTicksLe : numTicks ≤ 65536)
     (hOrdersSafe : numOrders * 65536 < p61)
@@ -702,7 +701,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
         (LawfulCommRing.eq_of_sub_eq_zero hz)).symm
     have hZeroOfFp : Fp61.ofNat (orderFillVal w i) = Fp61.ofNat 0 → orderFillVal w i = 0 := fun hz =>
       fp61_ofNat_inj_lt' (by unfold orderFillVal; omega) (by omega) hz
-    -- Case split cleanly on `hBuyBool` (2 cases) × `hTrich` (3 cases) = 6 concrete field cases!
+    -- Case split cleanly on `hBuyBool` (2 cases) × `hTrich` (3 cases) = 6 concrete field cases.
     have hB0 : orderBase i + 0 = orderBase i := Nat.add_zero _
     rw [hB0] at hR6 hR7 hR9
     refine ⟨hBuyBool, hOrdTickLt, hQtyLt65, hFillSlackSum, ?_⟩
@@ -719,7 +718,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
       have hSF : CommRingOps.sub (Fp61.ofNat (orderFillVal w i)) (w (orderMulBase numOrders i + 1)) = Fp61.ofNat (orderFillVal w i) := by
         rw [hBF0]; exact LawfulCommRing.sub_zero _
       rcases hTrich with ⟨hL1, hE0, hG0, hLtT⟩ | ⟨hL0, hE1, hG0, hEqT⟩ | ⟨hL0, hE0, hG1, hGtT⟩
-      · -- `tick < clearTick`: strictly in-the-money sell → `fill = qty`, `slack = 0`!
+      · -- `tick < clearTick`: strictly in-the-money sell → `fill = qty`, `slack = 0`.
         rw [hL1, hDir0] at hR10
         have hFEqQ := hFullOfSub (hR10.resolve_left (by decide))
         have hMS0 : w (orderMulBase numOrders i + 2) = Fp61.ofNat 0 := by rw [← hR8, hE0]; exact LawfulCommRing.zero_mul _
@@ -732,7 +731,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
         · simp [hIsBuyFalse]
         · simp [hIsBuyFalse, show orderTickVal w i ≤ clearTickVal w by omega,
             show orderTickVal w i ≠ clearTickVal w by omega, hFEqQ]
-      · -- `tick = clearTick`: marginal sell!
+      · -- `tick = clearTick`: marginal sell.
         have hMS : w (orderMulBase numOrders i + 2) = Fp61.ofNat (natPack16 w (orderBase i + 68)) := by
           rw [← hR8, hE1]; exact LawfulCommRing.one_mul _
         refine ⟨fun h => by simp [hIsBuyFalse] at h, fun h => by simp [hIsBuyFalse] at h,
@@ -743,7 +742,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
         · rw [hMS, hBMS0, show (Fp61.ofNat 0 : Fp61) = CommRingOps.zero from rfl, LawfulCommRing.sub_zero]; simp [hIsBuyFalse, hEqT]
         · simp [hIsBuyFalse]
         · simp [hIsBuyFalse, hEqT, hFillSlackSum]
-      · -- `tick > clearTick`: out-of-the-money sell → `fill = 0`!
+      · -- `tick > clearTick`: out-of-the-money sell → `fill = 0`.
         rw [hG1, hDir0] at hR11
         have hFZ := hZeroOfFp (hR11.resolve_left (by decide))
         have hMS0 : w (orderMulBase numOrders i + 2) = Fp61.ofNat 0 := by rw [← hR8, hE0]; exact LawfulCommRing.zero_mul _
@@ -768,7 +767,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
       have hSF0 : CommRingOps.sub (Fp61.ofNat (orderFillVal w i)) (w (orderMulBase numOrders i + 1)) = Fp61.ofNat 0 := by
         rw [hBF]; exact LawfulCommRing.sub_self _
       rcases hTrich with ⟨hL1, hE0, hG0, hLtT⟩ | ⟨hL0, hE1, hG0, hEqT⟩ | ⟨hL0, hE0, hG1, hGtT⟩
-      · -- `tick < clearTick`: out-of-the-money buy → `fill = 0`!
+      · -- `tick < clearTick`: out-of-the-money buy → `fill = 0`.
         have hSub1 : CommRingOps.sub (w (orderBase i + 3)) (w (orderMulBase numOrders i + 0)) = Fp61.ofNat 1 := by
           rw [hDir, hL1, hG0]; decide
         rw [hSub1] at hR11
@@ -783,7 +782,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
         · simp [hIsBuyTrue, show ¬ (clearTickVal w ≤ orderTickVal w i) by omega,
             show orderTickVal w i ≠ clearTickVal w by omega, hFZ]
         · simp [hIsBuyTrue]
-      · -- `tick = clearTick`: marginal buy!
+      · -- `tick = clearTick`: marginal buy.
         have hMS : w (orderMulBase numOrders i + 2) = Fp61.ofNat (natPack16 w (orderBase i + 68)) := by
           rw [← hR8, hE1]; exact LawfulCommRing.one_mul _
         refine ⟨fun _ hGt => by omega, fun _ hLt => by omega,
@@ -794,7 +793,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
         · rw [hBMS, LawfulCommRing.sub_self]; simp [hIsBuyTrue]; rfl
         · simp [hIsBuyTrue, hEqT, hFillSlackSum]
         · simp [hIsBuyTrue]
-      · -- `tick > clearTick`: strictly in-the-money buy → `fill = qty`!
+      · -- `tick > clearTick`: strictly in-the-money buy → `fill = qty`.
         have hAdd1 : CommRingOps.add (w (orderBase i + 1)) (w (orderMulBase numOrders i + 0)) = Fp61.ofNat 1 := by
           rw [hDir, hL0, hG1]; decide
         rw [hAdd1] at hR10
@@ -937,7 +936,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
   obtain ⟨hBB, hTL, hQL, hFS, hM1, hM2, hM3, hM4, _⟩ := hPerOrder i hi
   exact ⟨hBB, hTL, hQL, by omega, hM1, hM2, hM3, hM4⟩
 
-/-! ## 5. Honest Clearing Base-Witness Builder & `theorem` Universal Forgery Refutations -/
+/-! ## 5. The honest base witness, and refuted assignments -/
 
 structure ClearingOrderWit where
   isBuy : Bool
@@ -975,16 +974,15 @@ def buildClearingBaseWitness (numTicks : Nat) (clearTick clearVol : Nat)
   header ++ orderVecs
 
 set_option maxRecDepth 400000 in
-/-- `theorem` (`falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries`):
-    1. An honest crossed 2-order batch (`Buy 10 @ tick 5`, `Sell 6 @ tick 3`, cleared at `tick 3, vol 6`
-       with partial marginal/in-the-money fills `fill_0 = 6, fill_1 = 6` when `p* = 5, vol = 6`)
-       satisfies `evalR1csTape (compileClearingR1cs 8 2) = true`!
-    2. **Universal Overfill Rejection**: NO wire assignment `w` with `orderFillVal w 0 > orderQtyVal w 0`
-       can satisfy `compileClearingR1cs 8 2`!
-    3. **Universal Unexecuted-Cross Rejection**: NO wire assignment `w` with `Buy 10 @ 5` and `Sell 6 @ 3`
-       can claim `clearVolVal w = 0` (`0 < min(D, S)`)!
-    4. **Universal Supply≠Demand Rejection**: NO wire assignment `w` with `totalBuyFill ≠ totalSellFill`
-       can satisfy `compileClearingR1cs 8 2`! -/
+/-- 1. An honest crossed 2-order batch (`Buy 10 @ tick 5`, `Sell 6 @ tick 3`, cleared at `p* = 5, vol = 6`
+       with `fill_0 = fill_1 = 6`)
+       satisfies `evalR1csTape (compileClearingR1cs 8 2) = true`.
+    2. **Overfill**: no wire assignment `w` with `orderFillVal w 0 > orderQtyVal w 0`
+       can satisfy `compileClearingR1cs 8 2`.
+    3. **Unexecuted cross**: no wire assignment `w` with `Buy 10 @ 5` and `Sell 6 @ 3`
+       can claim `clearVolVal w = 0` (`0 < min(D, S)`).
+    4. **Supply ≠ demand**: no wire assignment `w` with `totalBuyFill ≠ totalSellFill`
+       can satisfy `compileClearingR1cs 8 2`. -/
 theorem falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries :
     let tape := compileClearingR1cs 8 2
     let honestBase := buildClearingBaseWitness 8 5 6
@@ -1014,7 +1012,7 @@ theorem falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries :
       obtain ⟨_, _, _, _, hB0Gt, _, _, _⟩ := hOrds 0 (by decide)
       obtain ⟨_, _, _, _, _, _, hS1Lt, _⟩ := hOrds 1 (by decide)
       by_cases hp5 : clearTickVal w < 5
-      · -- `p* < 5`: order 0 (`Buy @ 5`) is strictly in-the-money → `fill_0 = 10`, so `totalBuyFill ≥ 10 > 0`!
+      · -- `p* < 5`: order 0 (`Buy @ 5`) is strictly in-the-money → `fill_0 = 10`, so `totalBuyFill ≥ 10 > 0`.
         have hf0 : orderFillVal w 0 = 10 := (hB0Gt hb0 (by omega)).trans hq0
         have hGe : 10 ≤ totalBuyFill 2 w := by
           unfold totalBuyFill
@@ -1022,7 +1020,7 @@ theorem falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries :
           simp [sumNatOver, hb0, hf0]
         omega
       · by_cases hp3 : 3 < clearTickVal w
-        · -- `p* > 3`: order 1 (`Sell @ 3`) is strictly in-the-money → `fill_1 = 6`, so `totalSellFill ≥ 6 > 0`!
+        · -- `p* > 3`: order 1 (`Sell @ 3`) is strictly in-the-money → `fill_1 = 6`, so `totalSellFill ≥ 6 > 0`.
           have hf1 : orderFillVal w 1 = 6 := (hS1Lt hb1 (by omega)).trans hq1
           have hGe : 6 ≤ totalSellFill 2 w := by
             unfold totalSellFill

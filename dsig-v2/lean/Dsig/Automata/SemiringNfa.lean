@@ -709,10 +709,10 @@ private theorem encodeB64Triples_take_mul3 (tbl : Nat → UInt8) :
     simp only [encodeB64Triples]
     rw [encodeB64Triples_take_mul3 tbl rest]
 
-/-- **3-phase Base64 alignment theorem**: whenever secret `s` is embedded inside ANY surrounding
+/-- **3-phase Base64 alignment theorem**: whenever secret `s` is embedded inside any surrounding
     bytes `pre ++ s ++ suf` and Base64-encoded (with or without `=` padding, standard or URL-safe),
     the phase-`(pre.length % 3)` inner slice `b64PhaseInner tbl _ s` occurs verbatim inside the
-    encoded output! -/
+    encoded output. -/
 theorem b64PhaseInner_occurs_in_full_encode (tbl : Nat → UInt8) (pad : Bool)
     (pre s suf : List UInt8) (hs : 2 ≤ s.length) :
     OccursIn (b64PhaseInner tbl ⟨pre.length % 3, Nat.mod_lt _ (by decide)⟩ s)
@@ -789,7 +789,7 @@ def leakVariants (s : List UInt8) : List (List UInt8) :=
     encodeJsonUnicodeUpper s]).filter fun v => !v.isEmpty
 
 /-- **Encoding-aware non-exfiltration predicate**: no overlapping chunk of any canonical leak
-    variant of any guarded secret occurs in `out`, AND the bound NFA absence certificate rejects
+    variant of any guarded secret occurs in `out`, and the bound NFA absence certificate rejects
     credential patterns on `out`. -/
 def EncodingAwareNonExfil {σ n : Nat} (secrets : List (List UInt8)) (c st : Nat)
     (A : Nfa (Fin σ) n) (classify : UInt8 → Fin σ) (out : List UInt8) : Prop :=
@@ -821,8 +821,8 @@ private theorem flatMap_ne_nil {α β : Type} {f : α → List β} {xs : List α
     1. No raw copy of `s` occurs in `out`;
     2. No split-boundary raw fragment of `s` of length `≥ min s.length (c + st - 1)` occurs in `out`;
     3. Neither lowercase nor uppercase hex of `s` occurs in `out`;
-    4. When `s.length ≥ 5`, no standard or URL-safe Base64 encoding (padded or unpadded) of ANY
-       string `pre ++ s ++ suf` containing `s` at ANY alignment offset mod 3 occurs in `out`;
+    4. When `s.length ≥ 5`, no standard or URL-safe Base64 encoding (padded or unpadded) of any
+       string `pre ++ s ++ suf` containing `s` at any alignment offset mod 3 occurs in `out`;
     5. Neither uppercase nor lowercase URL percent-encoding of `s` occurs in `out`;
     6. Neither lowercase nor uppercase JSON `\u00XX`-escaping of `s` occurs in `out`;
     7. `out` matches no credential pattern of `A`. -/

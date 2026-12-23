@@ -7,15 +7,15 @@ import Dsig.Emit.Pass
 
 Closes the `treeAutPiop_sound_complete` gap on real Deterministic CBOR trees:
 1. **`CborTreeAut` over `Dcbor.Cbor`**: bottom-up ordered hedge tree automaton operating directly on
-   `Dcbor.Cbor` (`uint`, `nint`, `bytes`, `text`, `array`, and `map` whose keys AND values are full
-   `Dcbor.Cbor` subtrees!).
-2. **Constructive Soundness AND Completeness (`checkCborRun_sound` & `annotateCbor_complete`)**:
+   `Dcbor.Cbor` (`uint`, `nint`, `bytes`, `text`, `array`, and `map` whose keys and values are full
+   `Dcbor.Cbor` subtrees).
+2. **Constructive Soundness and Completeness (`checkCborRun_sound` & `annotateCbor_complete`)**:
    proves `acceptsCbor A v = true ↔ ∃ run, validCborRun A v run = true`, plus wire-level composition
    with `Dcbor.decode` (`acceptsCborWire_iff`).
 3. **Lowering via `Pass` to `CanonicalDescriptor` `Sat` (`cborTreeAutToSatPass`)**:
    compiles any bounded `Dcbor.Cbor` tree + `CborTreeAut` into a schema-validated `CanonicalDescriptor`
    with `Shape B` static `LogUp` transition tables and `LinMem` child/hedge conservation buses,
-   proving `(∃ w, Sat (compileCborTreeDescriptor A logRows) (cborTreePub A v logRows) w) ↔ acceptsCbor A v = true`!
+   proving `(∃ w, Sat (compileCborTreeDescriptor A logRows) (cborTreePub A v logRows) w) ↔ acceptsCbor A v = true`.
 -/
 namespace Dsig.Automata
 
@@ -32,7 +32,7 @@ set_option autoImplicit false
       by `leafClass`, then mapped to `Option Q` (`< numQ`) via `leafDelta`.
     - `.array xs` folds `hstepArr : H → Q → Option H` from `hstartArr`, closing via `hfinalArr`.
     - `.map kvs` folds `hstepMap : H → Q → Q → Option H` over `(keyState, valState)` pairs from
-      `hstartMap`, closing via `hfinalMap`! -/
+      `hstartMap`, closing via `hfinalMap`. -/
 structure CborTreeAut where
   numQ : Nat
   numH : Nat
@@ -297,7 +297,7 @@ private theorem annotateCborMap_len (A : CborTreeAut) :
 
 mutual
 /-- **`CborTreeAut` Completeness (`annotateCbor_complete`)**:
-    Every `Dcbor.Cbor` AST evaluating to `some q` under `A` produces a node-locally valid run! -/
+    Every `Dcbor.Cbor` AST evaluating to `some q` under `A` produces a node-locally valid run. -/
 theorem annotateCbor_complete (A : CborTreeAut) :
     ∀ (v : Dcbor.Cbor) (q : Nat), evalCbor A v = some q →
       checkCborRun A v (annotateCbor A v) = some q
@@ -367,7 +367,7 @@ theorem annotateCborMap_complete (A : CborTreeAut) :
 end
 
 /-- **Exact Acceptance Equivalence (`acceptsCbor_iff_validCborRun`)**:
-    `acceptsCbor A v = true ↔ ∃ run, validCborRun A v run = true` directly on `Dcbor.Cbor`! -/
+    `acceptsCbor A v = true ↔ ∃ run, validCborRun A v run = true` directly on `Dcbor.Cbor`. -/
 theorem acceptsCbor_iff_validCborRun (A : CborTreeAut) (v : Dcbor.Cbor) :
     acceptsCbor A v = true ↔ ∃ run : CborRun, validCborRun A v run = true := by
   constructor
@@ -390,7 +390,7 @@ theorem acceptsCbor_iff_validCborRun (A : CborTreeAut) (v : Dcbor.Cbor) :
       exact hVal
 
 /-- **Wire-Level Acceptance Equivalence (`acceptsCborWire_iff`)**:
-    Composes `Dcbor.decode` (`encode_decode` + `decode_encode`) with `CborTreeAut` run checking! -/
+    Composes `Dcbor.decode` (`encode_decode` + `decode_encode`) with `CborTreeAut` run checking. -/
 theorem acceptsCborWire_iff (A : CborTreeAut) (bs : List UInt8) :
     ((Dcbor.decode bs).map (acceptsCbor A) == some true) = true ↔
       ∃ (v : Dcbor.Cbor) (run : CborRun),
@@ -2205,7 +2205,7 @@ private theorem cbor_steps_sound_core (A : CborTreeAut) (hBnd : A.BoundedFp61)
 
 /-- **Soundness of `compileCborTreeAutDescriptor`**:
     Any witness `w` satisfying `Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w`
-    implies `acceptsCbor A v = true`! -/
+    implies `acceptsCbor A v = true`. -/
 theorem compileCborTreeAutDescriptor_sound (A : CborTreeAut) (hBnd : A.BoundedFp61)
     (logT logD : Nat) (hTraceLt : 1 <<< logT < p61)
     (v : Dcbor.Cbor) (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT)
@@ -2936,7 +2936,7 @@ private theorem cbor_src_tuple_honest (A : CborTreeAut) (logT logD : Nat) (v : D
     hw.out_val, hw.out_acc, cborStepSrcTuple_eq]
 
 /-- **Completeness of `compileCborTreeAutDescriptor`**:
-    Whenever `acceptsCbor A v = true`, `honestCborTreeWitness A logT v` satisfies `Sat`! -/
+    Whenever `acceptsCbor A v = true`, `honestCborTreeWitness A logT v` satisfies `Sat`. -/
 theorem compileCborTreeAutDescriptor_complete (A : CborTreeAut) (hBnd : A.BoundedFp61)
     (logT logD : Nat) (_hTraceLt : 1 <<< logT < p61)
     (hDeltaFit : (cborAutTransitionRows A).length ≤ 1 <<< logD)
@@ -3110,7 +3110,7 @@ theorem compileCborTreeAutDescriptor_complete (A : CborTreeAut) (hBnd : A.Bounde
 
 /-- **End-to-End `CborTreeAut` Descriptor Equivalence (`compileCborTreeAutDescriptor_sat_iff`)**:
     `compileCborTreeAutDescriptor A logT logD` is satisfiable (`∃ w, Sat ... w`) on `cborTreePub A logT v`
-    **if and only if** `acceptsCbor A v = true`! -/
+    **if and only if** `acceptsCbor A v = true`. -/
 theorem compileCborTreeAutDescriptor_sat_iff (A : CborTreeAut) (hBnd : A.BoundedFp61)
     (logT logD : Nat) (hTraceLt : 1 <<< logT < p61)
     (hDeltaFit : (cborAutTransitionRows A).length ≤ 1 <<< logD)
@@ -3130,7 +3130,7 @@ def cborTreeAutLang (A : CborTreeAut) (logTraceRows : Nat) : Lang where
 
 /-- **Verified Compiler `Pass` (`cborTreeAutToSatPass`)**:
     Lowers witnessed `CborTreeAut` runs over `Dcbor.Cbor` ASTs directly to `CanonicalDescriptor` `Sat`,
-    using `annotateCbor_complete` (`back`) and `honestCborTreeWitness` (`wit`)! -/
+    using `annotateCbor_complete` (`back`) and `honestCborTreeWitness` (`wit`). -/
 def cborTreeAutToSatPass (A : CborTreeAut) (hBnd : A.BoundedFp61)
     (logTraceRows logDeltaRows : Nat)
     (hTraceLt : 1 <<< logTraceRows < p61)
@@ -3158,7 +3158,7 @@ def cborTreeAutToSatPass (A : CborTreeAut) (hBnd : A.BoundedFp61)
 /-! ## 4. `theorem` Falsifier Against Forged `Dcbor.Cbor` Packet ASTs -/
 
 /-- Sample `CborTreeAut` validating `[uint (< 10), text]` DCBOR packets:
-    - leaf classes: `0` for `.uint n` (`n < 10`), `1` for `.text _`, `2` otherwise (rejected!),
+    - leaf classes: `0` for `.uint n` (`n < 10`), `1` for `.text _`, `2` otherwise (rejected),
     - array hedge: `0 --(q=0)--> 1 --(q=1)--> 2`, closing `2 ↦ q=2` (`acc 2 = true`). -/
 def sampleCborPacketAut : CborTreeAut where
   numQ := 3
@@ -3208,11 +3208,10 @@ theorem sampleCborPacketAut_bounded : sampleCborPacketAut.BoundedFp61 := by
   · intro _ _ _ _ _ _ _ hst; simp [sampleCborPacketAut] at hst
   · intro _ _ _ hf; simp [sampleCborPacketAut] at hf
 
-/-- `theorem` (`falsifier_forged_cbor_ast_rejected`):
-    1. `compileCborTreeAutDescriptor sampleCborPacketAut 3 4` passes `validateDescriptor`,
+/-- 1. `compileCborTreeAutDescriptor sampleCborPacketAut 3 4` passes `validateDescriptor`,
     2. Valid DCBOR packet `[7, "ok"]` roundtrips on the wire (`Dcbor.decode (Dcbor.enc ...)`),
        is accepted by `sampleCborPacketAut`, and satisfies `checkSatBool = true`,
-    3. Forged DCBOR packet `[99, "ok"]` (`99 ≥ 10`) is **rejected for EVERY witness `anyWit`**! -/
+    3. Forged DCBOR packet `[99, "ok"]` (`99 ≥ 10`) is **rejected for every witness `anyWit`**. -/
 theorem falsifier_forged_cbor_ast_rejected :
     let d := compileCborTreeAutDescriptor sampleCborPacketAut 3 4
     let validPkt : Dcbor.Cbor := .array [.uint 7, .text [111, 107]]

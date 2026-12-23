@@ -7,13 +7,13 @@ Mechanizes two expressive $\omega$-regular and alternating certificate families 
 1. **Büchi $\omega$-Automaton Live-Lasso & Co-Büchi Safety-Absence `VCert`s**:
    * **Existential Liveness (`BuchiLassoCert`, `checkBuchiLassoCert_sound`)**:
      Certifies that an ultimately periodic $\omega$-word `lassoWord stem loop` (`loop ≠ []`) has a
-     genuine infinite run $\rho : \mathbb{N} \to \text{Fin } n$ visiting `accept` **infinitely often**
+     infinite run $\rho : \mathbb{N} \to \text{Fin } n$ visiting `accept` **infinitely often**
      (`∀ T, ∃ t ≥ T, a.accept (ρ t) = true`).
    * **Universal Safety / $\omega$-Emptiness (`BuchiRankAbsenceCert`, `checkBuchiRankAbsenceCert_sound`)**:
      Certifies via an inductive reachable invariant `reach` and a `Nat`-valued progress rank `rank`
      (non-increasing on all reachable transitions, **strictly decreasing** `rank q' < rank q` out of
-     accepting states) that **NO** infinite word $\alpha : \mathbb{N} \to \text{Sym}$ has an accepting
-     Büchi run (`∀ α ρ, ¬ BuchiAcceptsRun a α ρ`), proved constructively by `Nat` induction!
+     accepting states) that **no** infinite word $\alpha : \mathbb{N} \to \text{Sym}$ has an accepting
+     Büchi run (`∀ α ρ, ¬ BuchiAcceptsRun a α ρ`), by induction on the rank.
    * `falsifier theorem falsifier_nonstrict_buchi_rank_admits_infinite_loop`: weakening `<` to `≤` on accepting edges
      certifies a 1-state accepting self-loop that actually accepts every infinite word.
 
@@ -21,11 +21,11 @@ Mechanizes two expressive $\omega$-regular and alternating certificate families 
    * Positive Boolean transition formulas `PosBool Q` (`.tt`, `.ff`, `.state q`, universal `.conj`,
      existential `.disj`) with monotonicity (`evalPosBool_mono`).
    * **Run-DAG Game Certificate (`checkAfaGameCert_sound` & `canonicalAfaGameCert_complete`)**:
-     Exact characterization `afaAccepts a w = true ↔ ∃ cert, checkAfaGameCert a w cert = true`!
+     Exact characterization `afaAccepts a w = true ↔ ∃ cert, checkAfaGameCert a w cert = true`.
    * **Alternating Kripke Arena (`AltKripkeGame`, `checkAltKripkeWinCert_sound`)**:
      Certifies Éloïse's ($\Diamond$) forced reachability against all Abelard ($\Box$) replies via a
      ranked winning region, inducing an explicit memoryless strategy guaranteed to reach `target`
-     within `rank v₀` steps!
+     within `rank v₀` steps.
    * `falsifier theorem falsifier_afa_dropping_universal_branch_unsound` & `falsifier theorem falsifier_alt_game_unranked_cycle_unsound`.
 -/
 
@@ -71,8 +71,8 @@ def walkEdges {Sym : Type} {n : Nat} (a : BuchiAut Sym n) (cur : Fin n) :
 /-- Existential Büchi lasso `VCert`:
 * `q0` is an initial state,
 * `stemTargets` steps from `q0` along `stem` to `pivot`,
-* `loopTargets` (non-empty!) steps from `pivot` along `loop` back to `pivot`,
-* `acceptIdx < loopTargets.length` witnesses an accepting state visited on every cycle! -/
+* `loopTargets` (non-empty) steps from `pivot` along `loop` back to `pivot`,
+* `acceptIdx < loopTargets.length` witnesses an accepting state visited on every cycle. -/
 structure BuchiLassoCert (n : Nat) where
   q0 : Fin n
   stemTargets : List (Fin n)
@@ -193,8 +193,8 @@ private theorem getElem_pred_eq_cons_getD {α : Type} (d : α) (xs : List α) (k
       List.getElem?_eq_getElem (show m < xs.length by omega)]
 
 /-- **Soundness of Büchi Lasso `VCert` (`checkBuchiLassoCert_sound`)**:
-Any valid finite `BuchiLassoCert` constructively witnesses a genuine infinite $\omega$-run visiting
-an accepting state infinitely often! -/
+Any valid finite `BuchiLassoCert` constructively witnesses an infinite $\omega$-run visiting
+an accepting state infinitely often. -/
 theorem checkBuchiLassoCert_sound {Sym : Type} {n : Nat} {a : BuchiAut Sym n}
     {stem loop : List Sym} {c : BuchiLassoCert n} (dflt : Sym)
     (h : checkBuchiLassoCert a stem loop c = true) :
@@ -287,7 +287,7 @@ theorem checkBuchiLassoCert_sound {Sym : Type} {n : Nat} {a : BuchiAut Sym n}
             rfl
           rw [hWordEq, hSrcEq, hDstEq]
           exact hLoopStep k hkLoop
-      · -- Infinitely often accepting: at `t = S + 1 + T * L + c.acceptIdx >= T`!
+      · -- Infinitely often accepting: at `t = S + 1 + T * L + c.acceptIdx >= T`.
         intro T
         let S := c.stemTargets.length
         let L := c.loopTargets.length
@@ -304,7 +304,7 @@ theorem checkBuchiLassoCert_sound {Sym : Type} {n : Nat} {a : BuchiAut Sym n}
           simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hAccLt] using hAcc
 
 /-- Universal Co-Büchi Ranked Safety-Absence `VCert`:
-certifies that NO infinite $\omega$-word has an accepting Büchi run in `a`! -/
+certifies that no infinite $\omega$-word has an accepting Büchi run in `a`. -/
 structure BuchiRankAbsenceCert (n : Nat) where
   reach : Fin n → Bool
   rank : Fin n → Nat
@@ -321,7 +321,7 @@ def checkBuchiRankAbsenceCert {Sym : Type} {n : Nat} (allSyms : List Sym)
          if a.accept q then decide (c.rank q' < c.rank q) else decide (c.rank q' ≤ c.rank q)))))
 
 /-- **Constructive Soundness of Büchi Ranked Safety-Absence `VCert` (`checkBuchiRankAbsenceCert_sound`)**:
-Proved by pure `Nat` induction on `c.rank (run 0)` with zero classical axioms! -/
+Proved by pure `Nat` induction on `c.rank (run 0)`. -/
 theorem checkBuchiRankAbsenceCert_sound {Sym : Type} {n : Nat} {allSyms : List Sym}
     (hCover : ∀ x : Sym, x ∈ allSyms)
     {a : BuchiAut Sym n} {c : BuchiRankAbsenceCert n}
@@ -379,9 +379,9 @@ theorem checkBuchiRankAbsenceCert_sound {Sym : Type} {n : Nat} {allSyms : List S
       exact ih (t + 1) (by omega)
   exact hStrictDrop (c.rank (run 0)) 0 (Nat.le_refl _)
 
-/-- `theorem` (Büchi rank strictness): Weakening `rank q' < rank q` on accepting states to `≤`
+/-- Weakening `rank q' < rank q` on accepting states to `≤`
 accepts `rank 0 = 0` on a 1-state accepting self-loop, whereas `checkBuchiRankAbsenceCert` rejects
-it and `checkBuchiLassoCert` certifies its infinite run! -/
+it and `checkBuchiLassoCert` certifies its infinite run. -/
 theorem falsifier_nonstrict_buchi_rank_admits_infinite_loop :
     let loopAut : BuchiAut Unit 1 := ⟨fun _ => true, fun _ => true, fun _ _ _ => true⟩
     checkBuchiLassoCert loopAut [] [()] ⟨0, [], [0], 0⟩ = true ∧
@@ -504,7 +504,7 @@ private theorem getLsbD_ofFnBool {n : Nat} (f : Fin n → Bool) (q : Fin n) :
   simp [q.isLt]
 
 /-- **Completeness of Alternating Automaton Run-DAG Certificates (`synthesizeAfaGameCert_complete`)**:
-Whenever `afaAccepts a w = true`, `synthesizeAfaGameCert a w` passes `checkAfaGameCert`! -/
+Whenever `afaAccepts a w = true`, `synthesizeAfaGameCert a w` passes `checkAfaGameCert`. -/
 theorem synthesizeAfaGameCert_complete {Sym : Type} {n : Nat} (a : Afa Sym n) (w : List Sym)
     (hAcc : afaAccepts a w = true) :
     checkAfaGameCert a w (synthesizeAfaGameCert a w) = true := by
@@ -560,7 +560,7 @@ structure AltKripkeWinCert (V : Nat) where
 /-- Check a flat ranked winning-region certificate for Éloïse from `v0`:
 note that at a `.universal` non-target node with no successors (deadlock), Abelard is stuck so
 Éloïse wins vacuously; if Abelard must have a move (`nonblocking`), every successor must be in
-`win` with strictly smaller `rank`! -/
+`win` with strictly smaller `rank`. -/
 def checkAltKripkeWinCert {V : Nat} (g : AltKripkeGame V) (v0 : Fin V) (c : AltKripkeWinCert V) : Bool :=
   c.win v0 &&
   (List.finRange V).all fun v =>
@@ -574,7 +574,7 @@ def checkAltKripkeWinCert {V : Nat} (g : AltKripkeGame V) (v0 : Fin V) (c : AltK
 /-- Constructive `fuel`-step forced reachability of `g.target`:
 * If `g.target v = true`, Éloïse has already won (`0` steps needed);
 * At an `.existential` vertex with `fuel + 1`, Éloïse chooses SOME `u ∈ g.succ v` forcing `target` in `fuel`;
-* At a `.universal` vertex with `fuel + 1`, `g.succ v ≠ []` and EVERY `u ∈ g.succ v` forces `target` in `fuel`! -/
+* At a `.universal` vertex with `fuel + 1`, `g.succ v ≠ []` and every `u ∈ g.succ v` forces `target` in `fuel`. -/
 def AltForcesIn {V : Nat} (g : AltKripkeGame V) : Nat → Fin V → Prop
   | 0, v => g.target v = true
   | fuel + 1, v =>
@@ -599,7 +599,7 @@ theorem altForcesIn_mono {V : Nat} (g : AltKripkeGame V) :
       · exact ⟨hStep.1, fun u hu => altForcesIn_mono g hle' (hStep.2 u hu)⟩
 
 /-- **Soundness of Alternating Kripke Ranked Winning Certificates (`checkAltKripkeWinCert_sound`)**:
-Any valid `AltKripkeWinCert` proves Éloïse forces `g.target` from `v0` within `c.rank v0` steps! -/
+Any valid `AltKripkeWinCert` proves Éloïse forces `g.target` from `v0` within `c.rank v0` steps. -/
 theorem checkAltKripkeWinCert_sound {V : Nat} {g : AltKripkeGame V} {v0 : Fin V}
     {c : AltKripkeWinCert V} (h : checkAltKripkeWinCert g v0 c = true) :
     AltForcesIn g (c.rank v0) v0 := by
@@ -643,9 +643,9 @@ theorem checkAltKripkeWinCert_sound {V : Nat} {g : AltKripkeGame V} {v0 : Fin V}
 
 /-! ## 3. Falsifiers for `Afa` Universal Branching & Alternating Game Rank Descent -/
 
-/-- `theorem`: Dropping one branch of a universal `.conj (.state 1) (.state 2)` transition (where
+/-- Dropping one branch of a universal `.conj (.state 1) (.state 2)` transition (where
 state `1` accepts and state `2` rejects) fails `checkAfaGameCert`, while an AFA where both
-universal branches accept passes! -/
+universal branches accept passes. -/
 theorem falsifier_afa_dropping_universal_branch_unsound :
     let conjAfa (s2Accepts : Bool) : Afa Unit 3 :=
       { init := .state 0
@@ -658,9 +658,9 @@ theorem falsifier_afa_dropping_universal_branch_unsound :
     checkAfaGameCert (conjAfa false) [()] [1#3, 6#3] = false := by
   decide +kernel
 
-/-- `theorem`: An existential self-loop `0 -> 0` with `target = false` cannot be certified by any
+/-- An existential self-loop `0 -> 0` with `target = false` cannot be certified by any
 rank `rank 0 = k` because `k < k` is false; omitting strict rank decrease (`≤` instead of `<`)
-would certify `win 0 = true` on a game with zero target states! -/
+would certify `win 0 = true` on a game with zero target states. -/
 theorem falsifier_alt_game_unranked_cycle_unsound :
     let cycleGame : AltKripkeGame 1 := ⟨fun _ => .existential, fun _ => [0], fun _ => false⟩
     checkAltKripkeWinCert cycleGame 0 ⟨fun _ => true, fun _ => 0⟩ = false := by

@@ -1,9 +1,9 @@
 /-
-# `Dsig.Automata.Compositional` — Brzozowski Regexes, Polarity-Exact Absence (`Law L3`), Call-Epoch `DetVpa`, Hedge `TreeAut` (`checkRun_sound` + `annotate_complete`), Synchronous Product ($A_1 \otimes A_2$), and Transducer Cascade ($T_1 \rhd A_2$)
+# `Dsig.Automata.Compositional` — Brzozowski Regexes, Absence, Call-Epoch `DetVpa`, Hedge `TreeAut` (`checkRun_sound` + `annotate_complete`), Synchronous Product ($A_1 \otimes A_2$), and Transducer Cascade ($T_1 \rhd A_2$)
 
 Constructive automata-to-PIOP
 compiler suite on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
-1. **Brzozowski Regexes & Polarity-Exact Substring Absence (`Law L3`) + `Shape B` DFAs**:
+1. **Brzozowski Regexes & Substring Absence + `Shape B` DFAs**:
    - `brzozowski_complement_exact`, full semantic equivalence `brzozowskiMatches_iff_sem`,
    - Padded substring-absence dual `absentSubstring P := ¬(Σ* · P · Σ*)` (`absentSubstring_iff_no_infix`
      + `theorem` `falsifier_raw_neg_not_substring_absence`),
@@ -18,13 +18,13 @@ compiler suite on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
    - `vpaPiop_sound_complete`, `falsifier_vpa_naive_depth_multiset_swaps_siblings`, and
      `falsifier_vpa_sibling_frame_swap_rejected`.
 3. **Ordered Bottom-Up Hedge `TreeAut` (`checkRun_sound` + `annotate_complete` + `compileTreeAutToPiop`)**:
-   - Mechanizes BOTH `checkRun_sound` AND `annotate_complete` (`eval A t = some q → checkRun A t (annotate A t) = some q`),
+   - Mechanizes both `checkRun_sound` and `annotate_complete` (`eval A t = some q → checkRun A t (annotate A t) = some q`),
      plus `Shape B` `LogUp` node-local lowering (`compileTreeAutToPiop`, `Dsig.Automata.compileCborTreeAutDescriptor_sat_iff`,
      `falsifier_treeAut_forged_label_rejected`).
 4. **Compositional Algebra**:
    - **Synchronous Product ($A_1 \otimes A_2$)**: `prodPiop_additive_width`
      (`witnessWidth(A₁ ⊗ A₂) = witnessWidth(A₁) + witnessWidth(A₂)`) and `prodPiop_iff_accepts_both`,
-   - **Transducer Cascade ($T_1 \rhd A_2$)**: zero-materialization step-indexed `LogUp`/`LinMem`
+   - **Transducer Cascade ($T_1 \rhd A_2$)**: step-indexed `LogUp`/`LinMem`
      stream bus (`cascadePiop_iff_composed_accept` + `falsifier_cascade_forged_stream_rejected`).
 -/
 import Dsig.Piop.Ir
@@ -36,7 +36,7 @@ open Dsig.Piop
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. Brzozowski Regexes, Polarity-Exact Substring Absence (`Law L3`), NFA Subset Dual & `FinDfa` -/
+/-! ## 1. Brzozowski Regexes, Substring Absence, NFA Subset Dual & `FinDfa` -/
 
 inductive BrzozowskiRegex (α : Type) where
   | empty
@@ -214,13 +214,13 @@ private theorem regexSem_star_anySym {α : Type} :
   | [] => .nil
   | a :: ws => StarSem.step (u := [a]) (v := ws) (by simp) ⟨a, rfl⟩ (regexSem_star_anySym ws)
 
-/-- **Law `L3` Polarity-Exact Substring Absence (`absentSubstring`)**:
-    `¬ (Σ* · P · Σ*)`, NOT `¬ P`! -/
+/-- **Law `L3` Substring Absence (`absentSubstring`)**:
+    `¬ (Σ* · P · Σ*)`, not `¬ P`. -/
 def absentSubstring {α : Type} (P : BrzozowskiRegex α) : BrzozowskiRegex α :=
   .complement (.seq (.star .anySym) (.seq P (.star .anySym)))
 
 /-- **Substring Absence Theorem (`absentSubstring_iff_no_infix`)**:
-    `absentSubstring P` accepts `w` iff NO substring `y` of `w` (`w = x ++ y ++ z`) matches `P`! -/
+    `absentSubstring P` accepts `w` iff no substring `y` of `w` (`w = x ++ y ++ z`) matches `P`. -/
 theorem absentSubstring_iff_no_infix {α : Type} [DecidableEq α]
     (P : BrzozowskiRegex α) (w : List α) :
     brzozowskiMatches (absentSubstring P) w = true ↔
@@ -236,8 +236,8 @@ theorem absentSubstring_iff_no_infix {α : Type} [DecidableEq α]
   · rintro hNo ⟨x, yz, hxyz, _, ⟨y, z, rfl, hySem, _⟩⟩
     exact hNo ⟨x, y, z, by simpa [List.append_assoc] using hxyz, (brzozowskiMatches_iff_sem P y).mpr hySem⟩
 
-/-- `theorem` (`Law L3`): Raw `complement P` is NOT substring absence—it accepts `[0, 7, 0]` even
-    though forbidden token `7` occurs inside `[0, 7, 0]`, whereas `absentSubstring (.sym 7)` rejects! -/
+/-- Raw `complement P` is not substring absence—it accepts `[0, 7, 0]` even
+    though forbidden token `7` occurs inside `[0, 7, 0]`, whereas `absentSubstring (.sym 7)` rejects. -/
 theorem falsifier_raw_neg_not_substring_absence :
     let P : BrzozowskiRegex Nat := .sym 7
     let payload : List Nat := [0, 7, 0]
@@ -245,7 +245,7 @@ theorem falsifier_raw_neg_not_substring_absence :
     brzozowskiMatches (absentSubstring P) payload = false := by
   decide
 
-/-! ### NFA Upper-Closed Subset Absence Witness (`Law L3`, Zero Subset-Construction Blowup) -/
+/-! ### NFA Upper-Closed Subset Absence Witness -/
 
 structure FinNfa where
   numStates : Nat
@@ -648,7 +648,7 @@ theorem dfaPiop_sound_complete (A : FinDfa) (hWF : A.WF) (hRad : A.RadixSafe = t
     unfold finDfaAccepts at hAcc
     simp [hAcc, hWLt, hDeg, hShB]
 
-/-- `theorem`: Forging a DFA state transition to reach an accepting state on a rejected word fails! -/
+/-- Forging a DFA state transition to reach an accepting state on a rejected word fails. -/
 theorem falsifier_dfa_forged_transition_rejected :
     let dfa : FinDfa := ⟨2, 2, 0, (· == 1), fun _ a => if a == 1 then 1 else 0⟩
     let forgedProof : DfaPiopProof := ⟨[0, 1], ⟨[1, 0, 0, 0]⟩⟩
@@ -659,7 +659,7 @@ theorem falsifier_dfa_forged_transition_rejected :
 
 /-! ## 2. Alur–Madhusudan `DetVpa` over Partitioned `VAlphabet` & Call-Epoch `LinMem` Stack -/
 
-/-- Partitioned visibly pushdown alphabet (`Call S | Ret S | Int L`): prevents `[}` conflation! -/
+/-- Partitioned visibly pushdown alphabet (`Call S | Ret S | Int L`): prevents `[}` conflation. -/
 inductive VAlphabet (S L : Type) where
   | call (s : S)
   | ret (s : S)
@@ -856,8 +856,8 @@ inductive JsonBracket where
   | square -- `[` / `]`
   deriving DecidableEq, Repr
 
-/-- `theorem` (`Law L3` Partitioned `VAlphabet`): `[}` (`[.call .square, .ret .curly]`) is rejected
-    both by `wellMatched` and by EVERY `DetVpa` over `JsonBracket`! -/
+/-- `[}` (`[.call .square, .ret .curly]`) is rejected
+    both by `wellMatched` and by every `DetVpa` over `JsonBracket`. -/
 theorem falsifier_vpa_mismatched_bracket_sort_rejected (M : DetVpa JsonBracket Nat Nat Nat) :
     let badWord : List (VAlphabet JsonBracket Nat) := [.call .square, .ret .curly]
     wellMatched badWord = false ∧ vpaAccepts M badWord = false := by
@@ -900,7 +900,7 @@ structure VpaStepRow where
   deriving DecidableEq, Repr
 
 /-- Collects `(pushes, pops)` 4-tuples `[callStepId, parentCallId, sort, gamma]` while checking
-    local transition & continuity equations!
+    local transition & continuity equations.
     - On `.call s` at step `t`: `nextOpenCallId = t + 1`, pushes `[t + 1, openCallId, s, gamma]`.
     - On `.ret s` at step `t`: requires `0 < openCallId`, pops `[openCallId, nextOpenCallId, s, gamma]`. -/
 def checkVpaRowsLocal (V : FinDetVpa) :
@@ -948,7 +948,7 @@ def checkVpaRowsLocal (V : FinDetVpa) :
         else none
   | _, _, _, _, _ => none
 
-/-- Full algebraic `Fp61` PIOP verifier for `FinDetVpa` using `LinMem` characteristic polynomials! -/
+/-- Full algebraic `Fp61` PIOP verifier for `FinDetVpa` using `LinMem` characteristic polynomials. -/
 def verifyVpaPiop (V : FinDetVpa) (w : List (VAlphabet Nat Nat))
     (rows : List VpaStepRow) (challenges : List Fp61) : Bool :=
   V.RadixSafe &&
@@ -1026,7 +1026,7 @@ def compileVpaToPiop (V : FinDetVpa) : PiopDescriptor :=
     ]
   }
 
-/-- Stack-chain invariant linking `openCallId` to the live `DetVpa` stack `List (Γ × S)`! -/
+/-- Stack-chain invariant linking `openCallId` to the live `DetVpa` stack `List (Γ × S)`. -/
 private inductive StackChainInv (pushesAll : List (List Nat)) :
     Nat → List (Nat × Nat) → Prop where
   | empty : StackChainInv pushesAll 0 []
@@ -1448,16 +1448,16 @@ theorem vpaPiop_sound_complete (V : FinDetVpa) (hWF : V.WF) (hRad : V.RadixSafe 
         omega
       simp [hRad, hAccEq.symm, hMax, hAllCh]
 
-/-! ### Seam 3 `theorem`: Sibling-Call Stack Frame Swap Exploit & Rejection -/
+/-! ### Swapped stack frames of sibling calls -/
 
 /-- Test VPA for `[a][b]` (`[.call 0, .ret 0, .call 0, .ret 0]` with state-dependent pushed `γ`):
     - Starts at `q = 0`.
     - Call in `q = 0` pushes `γ = 0` and enters `q = 1`.
-    - Return in `q = 1`: if popped `γ == 1` (WRONG—that belongs to the second sibling call!), enters `q = 2`;
-      if popped `γ == 0` (the true frame!), enters trap `q = 3`!
+    - Return in `q = 1`: if popped `γ == 1` (wrong: that belongs to the second sibling call), enters `q = 2`;
+      if popped `γ == 0` (the true frame), enters trap `q = 3`.
     - Call in `q = 2` pushes `γ = 1` and enters `q = 4`.
-    - Return in `q = 4`: if popped `γ == 0` (swapped from first call!), enters accepting `q = 5`; else `q = 3`!
-    True VPA run on `[call 0, ret 0, call 0, ret 0]` goes `0 ->(push 0) 1 ->(pop 0) 3` and REJECTS! -/
+    - Return in `q = 4`: if popped `γ == 0` (swapped from first call), enters accepting `q = 5`; else `q = 3`.
+    The VPA run on `[call 0, ret 0, call 0, ret 0]` goes `0 ->(push 0) 1 ->(pop 0) 3` and rejects. -/
 def siblingSwapTargetVpa : FinDetVpa where
   numStates := 6
   numSorts := 1
@@ -1480,8 +1480,8 @@ def siblingSwapTargetVpa : FinDetVpa where
 def siblingWord : List (VAlphabet Nat Nat) :=
   [.call 0, .ret 0, .call 0, .ret 0]
 
-/-- Naive depth-only `(depth, sort, gamma)` multiset stack checker (Seam 3 vulnerability!):
-    Pushes `[depth + 1, s, γ]` and pops `[depth, s, γ]` without a unique `callStepId`! -/
+/-- Naive depth-only `(depth, sort, gamma)` multiset stack checker:
+    Pushes `[depth + 1, s, γ]` and pops `[depth, s, γ]` without a unique `callStepId`. -/
 def naiveDepthOnlyVpaCheck (V : FinDetVpa) :
     Nat → Nat → List (VAlphabet Nat Nat) → List (Nat × Nat × Nat) →
     Option (Nat × Nat × List (List Nat) × List (List Nat))
@@ -1510,9 +1510,8 @@ def naiveDepthOnlyAccepts (V : FinDetVpa) (w : List (VAlphabet Nat Nat))
     decide ((charPoly (pushes.map (packTupleFp61 1024))).eval γChal =
             (charPoly (pops.map (packTupleFp61 1024))).eval γChal)
 
-/-- `theorem` Seam 3 Exploit (`falsifier_vpa_naive_depth_multiset_swaps_siblings`):
-    `siblingSwapTargetVpa` REJECTS `siblingWord`, yet the naive depth-only `(depth, sort, gamma)`
-    `LinMem` multiset balance **ACCEPTS** the sibling-swapped trace at EVERY challenge $\gamma$! -/
+/-- `siblingSwapTargetVpa` rejects `siblingWord`, yet the naive depth-only `(depth, sort, gamma)`
+    `LinMem` multiset balance **accepts** the sibling-swapped trace at every challenge $\gamma$. -/
 theorem falsifier_vpa_naive_depth_multiset_swaps_siblings :
     let swappedDepthTrace : List (Nat × Nat × Nat) :=
       [(1, 1, 0), (2, 0, 1), (4, 1, 1), (5, 0, 0)]
@@ -1520,9 +1519,8 @@ theorem falsifier_vpa_naive_depth_multiset_swaps_siblings :
     naiveDepthOnlyAccepts siblingSwapTargetVpa siblingWord swappedDepthTrace (Fp61.ofNat 37) = true := by
   decide
 
-/-- `theorem` Seam 3 Defense (`falsifier_vpa_sibling_frame_swap_rejected`):
-    Our call-epoch-tagged `verifyVpaPiop` **REJECTS** BOTH the planted sibling-swapped trace AND
-    every possible `VpaStepRow` trace on `siblingWord`! -/
+/-- Our call-epoch-tagged `verifyVpaPiop` **rejects** both the planted sibling-swapped trace and
+    every possible `VpaStepRow` trace on `siblingWord`. -/
 theorem falsifier_vpa_sibling_frame_swap_rejected (anyRows : List VpaStepRow) :
     let chs : List Fp61 := (List.range 10).map (fun i => Fp61.ofNat (i + 200))
     let plantedSwapRows : List VpaStepRow := [
@@ -1572,8 +1570,7 @@ theorem falsifier_vpa_sibling_frame_swap_rejected (anyRows : List VpaStepRow) :
     · exfalso; have hs := hSound r hv; rw [hRejTrue] at hs; cases hs
   exact ⟨hAllRej _, hAllRej anyRows⟩
 
-/-- Seam 3 `theorem` (`falsifier_vpa_sibling_swap`):
-    Naive depth-only `(depth, sort, gamma)` multiset stack checking allows swapping frames across
+/-- Naive depth-only `(depth, sort, gamma)` multiset stack checking allows swapping frames across
     sibling calls (`[a][b]`), whereas call-epoch-tagged `verifyVpaPiop` rejects every trace. -/
 theorem falsifier_vpa_sibling_swap (anyRows : List VpaStepRow) :
     let chs : List Fp61 := (List.range 10).map (fun i => Fp61.ofNat (i + 200))
@@ -1586,7 +1583,7 @@ theorem falsifier_vpa_sibling_swap (anyRows : List VpaStepRow) :
    falsifier_vpa_naive_depth_multiset_swaps_siblings.2,
    (falsifier_vpa_sibling_frame_swap_rejected anyRows).2⟩
 
-/-! ## 3. Ordered Bottom-Up Hedge `TreeAut` (`checkRun_sound` AND `annotate_complete` + `compileTreeAutToPiop`) -/
+/-! ## 3. Ordered Bottom-Up Hedge `TreeAut` (`checkRun_sound` and `annotate_complete` + `compileTreeAutToPiop`) -/
 
 /-- Canonical projected Det-CBOR / JSON tree value model (`JVal`) with choice-free `DecidableEq`. -/
 inductive JVal where
@@ -1709,7 +1706,7 @@ def hrunObj : List (List UInt8) → List (TreeRun Q) → H → Option H
   | _, _, _ => none
 
 mutual
-/-- Node-local run checker returning `some q` iff `r` is locally valid with root label `q`! -/
+/-- Node-local run checker returning `some q` iff `r` is locally valid with root label `q`. -/
 def checkRun [DecidableEq Q] : JVal → TreeRun Q → Option Q
   | .arr xs, .node q rs =>
     if decide (xs.length = rs.length) &&
@@ -1931,7 +1928,7 @@ end
 end EvalAndCheck
 end TreeAut
 
-/-- `theorem` (`TreeAut`): Forging the root label of a `TreeRun` is rejected by `checkRun`! -/
+/-- Forging the root label of a `TreeRun` is rejected by `checkRun`. -/
 theorem falsifier_treeAut_forged_label_rejected :
     let aut : TreeAut Nat Nat := {
       leaf := fun | .null => some 0 | _ => some 1
@@ -1982,8 +1979,8 @@ def compileTreeAutToPiop (T : FinTreeAut) : PiopDescriptor :=
 
 /-! ## 4. Compositional Algebra: Synchronous Product ($A_1 \otimes A_2$) & Transducer Cascade ($T_1 \rhd A_2$) -/
 
-/-- **Synchronous Product ($A_1 \otimes A_2$) over Shared Input Stream (`Law L4`, Additive Width)**:
-    Pays `witnessWidth(A₁) + witnessWidth(A₂)` state columns rather than `|Q₁| · |Q₂|` product table! -/
+/-- **Synchronous Product ($A_1 \otimes A_2$) over Shared Input Stream (Additive Width)**:
+    Pays `witnessWidth(A₁) + witnessWidth(A₂)` state columns rather than `|Q₁| · |Q₂|` product table. -/
 def compileProdDfaToPiop (A₁ A₂ : FinDfa) : CompiledAutomatonPiop :=
   let c₁ := compileDfaToPiop A₁
   let c₂ := compileDfaToPiop A₂
@@ -2052,7 +2049,7 @@ theorem prodPiop_iff_accepts_both (A₁ A₂ : FinDfa)
   · rintro ⟨hA₁, hA₂⟩
     exact ⟨proveProdDfaPiop A₁ A₂ w, by simp [verifyProdDfaPiop, proveProdDfaPiop, hC₁ hA₁, hC₂ hA₂]⟩
 
-/-- `theorem`: Synchronous product rejects when $A_1$ accepts `w` but $A_2$ rejects `w`! -/
+/-- Synchronous product rejects when $A_1$ accepts `w` but $A_2$ rejects `w`. -/
 theorem falsifier_prodPiop_half_rejected (anyProof : ProdDfaPiopProof) :
     let A₁ : FinDfa := ⟨2, 2, 0, (· == 1), fun _ a => if a == 1 then 1 else 0⟩
     let A₂ : FinDfa := ⟨2, 2, 0, (· == 0), fun _ a => if a == 1 then 1 else 0⟩
@@ -2080,7 +2077,7 @@ theorem falsifier_prodPiop_half_rejected (anyProof : ProdDfaPiopProof) :
     have hb := (hIff.mp ⟨anyProof, hv⟩).2
     revert hb; decide
 
-/-! ### Transducer Cascade ($T_1 \rhd A_2$) Coupled via Zero-Materialization Stream Bus -/
+/-! ### Transducer Cascade ($T_1 \rhd A_2$) Coupled via Stream Bus -/
 
 /-- Deterministic Mealy finite-state transducer transforming `inAlphabet` streams to `outAlphabet`. -/
 structure FinTransducer where
@@ -2112,7 +2109,7 @@ def transducerAccepts (T : FinTransducer) (w : List Nat) : Bool :=
 def cascadeBusRadix : Nat := 1048576 -- $2^{20}$, $(2^{20})^2 = 2^{40} < p_{61}$
 
 /-- Cascade witness: $T_1$'s state/output steps + $A_2$'s `Shape B` DFA proof over a claimed stream,
-    coupled strictly by a step-indexed `[stepIdx, sym]` zero-materialization stream bus! -/
+    coupled strictly by a step-indexed `[stepIdx, sym]` stream bus. -/
 structure CascadePiopProof where
   t1States : List Nat
   emittedStream : List Nat
@@ -2145,7 +2142,7 @@ def collectIndexedStream : Nat → List Nat → Option (List (List Nat))
 /-- Algebraic `Fp61` PIOP verifier for the cascade $T_1 \rhd A_2$:
     $T_1$ pushes `[stepIdx, out_i]` onto the stream bus, $A_2$ pulls `[stepIdx, in2_i]` from the
     stream bus (verified via `charPoly` permutation over `Fp61`), and $A_2$ runs its `Shape B`
-    `LogUp` transition check on `consumedStream`! -/
+    `LogUp` transition check on `consumedStream`. -/
 def verifyCascadePiop (T₁ : FinTransducer) (A₂ : FinDfa) (w : List Nat)
     (proof : CascadePiopProof) (challenges : List Fp61) : Bool :=
   match checkTransducerRun T₁ 0 T₁.init w proof.t1States proof.emittedStream,
@@ -2190,7 +2187,7 @@ def compileCascadeToPiop (T₁ : FinTransducer) (A₂ : FinDfa) : PiopDescriptor
     constraints := [
       .LookupPull "t1_step_lookup" 1 0 (.const 1) [.col 1 0 0, .col 0 0 0, .col 1 0 1, .col 1 2 0],
       .LookupPull "a2_step_lookup" 2 1 (.const 1) [.col 2 0 0, .col 2 2 0, .col 2 0 1],
-      -- Zero-materialization step-indexed stream bus coupling T₁ output `(idx, b)` to A₂ input `(idx, b)`
+      -- step-indexed stream bus coupling T₁ output `(idx, b)` to A₂ input `(idx, b)`
       .LinMemBus "cascade_zero_mat_stream_bus" 0
         [(1, .const 1, [.col 1 1 0, .col 1 2 0])]
         [(1, .const 1, [.col 2 1 0, .col 2 2 0])]
@@ -2381,7 +2378,7 @@ private theorem transduce_bounds (T : FinTransducer) (hWF : T.WF) :
 
 /-- **Transducer Cascade Equivalence (`cascadePiop_iff_composed_accept`)**:
     Coupling $T_1 \rhd A_2$ over the step-indexed `LinMem`/`LogUp` stream bus is sound and complete
-    with **zero intermediate stream materialization**! -/
+    without committing the intermediate stream. -/
 theorem cascadePiop_iff_composed_accept (T₁ : FinTransducer) (A₂ : FinDfa)
     (hWFT : T₁.WF) (hWFA : A₂.WF) (hRadA : A₂.RadixSafe = true)
     (hCompat : T₁.outAlphabet ≤ A₂.alphabetSize ∧ T₁.outAlphabet ≤ cascadeBusRadix)
@@ -2458,8 +2455,8 @@ theorem cascadePiop_iff_composed_accept (T₁ : FinTransducer) (A₂ : FinDfa)
     have hELt : emits.length < challenges.length := by omega
     simp [hT1Acc, hELt, hDfaOk]
 
-/-- `theorem`: Forging the intermediate stream symbol between $T_1$ and $A_2$ on the zero-materialization
-    stream bus is REJECTED! -/
+/-- Forging the intermediate stream symbol between $T_1$ and $A_2$ on the
+    stream bus is rejected. -/
 theorem falsifier_cascade_forged_stream_rejected :
     let T₁ : FinTransducer := ⟨1, 2, 2, 0, fun _ => true, fun q a => (q, a)⟩
     let A₂ : FinDfa := ⟨2, 2, 0, (· == 1), fun _ b => if b == 1 then 1 else 0⟩

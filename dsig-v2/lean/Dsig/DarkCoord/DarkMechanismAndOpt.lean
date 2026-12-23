@@ -880,8 +880,8 @@ theorem certified_joint (b : Book) (a other : Allocation) (p : RatPrice) (T : Li
 
 /-- **Succinct Rational Optimal-Face `lexMin` Theorem (`certified_lexMin`)**:
     An accepted $O(m \cdot (N + m))$ `LexMinFaceCert` guarantees `p.lexLe r` (`p / p.denom ≤ₗₑₓ r / r.denom`)
-    against **every** rational simplex price `r` (of ANY positive denominator `r.denom > 0`) on the
-    optimal dual face! -/
+    against **every** rational simplex price `r` (of any positive denominator `r.denom > 0`) on the
+    optimal dual face. -/
 theorem certified_lexMin {b : Book} {a : Allocation} {p : RatPrice} {T : List Nat} {locked : Nat}
     {lexCert : LexMinFaceCert}
     (hc : checkJointClearingKktLexMin b a p T locked lexCert = true)
@@ -915,7 +915,7 @@ private def jointMint : Book where
   capacity := fun _ => 1
   flow := fun i j => if i = j then 1 else 0
 
-/-- `theorem`: On `jointMint`'s flat optimal dual face, `[.zeroFloor, .dualFace 1 [1,1] 0]`
+/-- On `jointMint`'s flat optimal dual face, `[.zeroFloor, .dualFace 1 [1,1] 0]`
     certifies `⟨[0, 2], 1⟩`, while **no** `LexMinFaceCert` of any scale can certify `⟨[1, 1], 1⟩`. -/
 theorem falsifier_joint_mint_flat_dual_face :
     let a : Allocation := ⟨fun _ => 1, 1⟩
@@ -955,11 +955,10 @@ private def simplex3Grid5 : List (List Nat) :=
   (List.range 6).flatMap fun p0 =>
     (List.range (6 - p0)).map fun p1 => [p0, p1, 5 - p0 - p1]
 
-/-- `theorem` (`falsifier_half_tick_rational_dual_optimum`):
-    On `halfTickBundleBook` (`scale = 5`, `cap = [3, 1, 2, 1]`, `lim = [10, 2, 4, 3]`), optimal
+/-- On `halfTickBundleBook` (`scale = 5`, `cap = [3, 1, 2, 1]`, `lim = [10, 2, 4, 3]`), optimal
     primal surplus is `21` (`lots = [3, 1, 1, 0], sets = 3`), **every** integer price `p` (`denom = 1`)
-    has `dualObjective ≥ 22 > 21` (no integer dual witness exists!), while our rational-denominator
-    verifier certifies the exact half-tick dual `⟨[9, 0, 1], 2⟩` (`(9/2, 0, 1/2)`)! -/
+    has `dualObjective ≥ 22 > 21` (no integer dual witness exists), while our rational-denominator
+    verifier certifies the exact half-tick dual `⟨[9, 0, 1], 2⟩` (`(9/2, 0, 1/2)`). -/
 theorem falsifier_half_tick_rational_dual_optimum :
     let a : Allocation := ⟨fun i => atN [3, 1, 1, 0] i, 3⟩
     let certHalf : LexMinFaceCert := [.dualFace 1 [3, 1, 2, 0] 2, .zeroFloor, .dualFace 1 [3, 1, 0, 0] 3]
@@ -1359,7 +1358,7 @@ theorem convexPlantKkt_local_optimal {d : ConvexDispatch} {i : Nat}
 
 /-- **Convex $O(T)$ KKT Global Optimality & Zero Duality Gap (`convexDispatchKkt_exact_global_optimum`)**:
     When every provider supplies an $O(T)$ `ConvexPlantKktCert` and `plan` balances demand,
-    `convexPrimalCost d plan = convexDualObjective d plan` (zero duality gap) AND `plan` is globally
+    `convexPrimalCost d plan = convexDualObjective d plan` (zero duality gap) and `plan` is globally
     optimal over every feasible schedule `other`. -/
 theorem convexDispatchKkt_exact_global_optimum {d : ConvexDispatch}
     {plan other : Nat → List Nat} {certs : Nat → ConvexPlantKktCert}
@@ -1409,7 +1408,7 @@ theorem convexDispatchKkt_exact_global_optimum {d : ConvexDispatch}
 
 #guard
   -- 2-period convex quadratic dispatch (`c_t(q) = q^2`, demand `[2, 2]`, price `[4, 4]`):
-  -- subgradient `g_t = 2*2 = 4 = λ_t` certifies `q* = [2, 2]` in O(T) with zero duality gap!
+  -- subgradient `g_t = 2*2 = 4 = λ_t` certifies `q* = [2, 2]` in O(T) with zero duality gap.
   let g : ConvexPlant := ⟨0, 5, 2, 2, 2, fun _ => true, fun _ => 1, fun _ => 0, fun _ => 0⟩
   let d : ConvexDispatch := ⟨1, 2, 1, fun _ => g, fun _ _ => 2, fun _ _ => 4⟩
   let cert : ConvexPlantKktCert := ⟨[4, 4], [0, 0], [0, 0]⟩
@@ -1563,9 +1562,8 @@ def nonconvexMinOutputDispatch (lam : Int) : Dispatch where
   demand := fun _ _ => 2
   price := fun _ _ => lam
 
-/-- `theorem` (`falsifier_nonconvex_min_output_duality_gap`):
-    Nonconvex `min_output` (`q ∈ {0} ∪ [2, 3]`) creates a **strictly positive Lagrangian duality gap
-    for EVERY linear price `lam : Int`**: `plan = [2]` is feasible with `primalCost = 10`, yet every
+/-- Nonconvex `min_output` (`q ∈ {0} ∪ [2, 3]`) creates a **strictly positive Lagrangian duality gap
+    for every linear price `lam : Int`**: `plan = [2]` is feasible with `primalCost = 10`, yet every
     valid local lower bound `lower` satisfies `dualLowerBound ≤ 8` (`primal - dual ≥ 2 > 0`), so
     zero-gap price-directed certification (`ε = 0`) rejects **all** `(lam, lower)`. -/
 theorem falsifier_nonconvex_min_output_duality_gap :
