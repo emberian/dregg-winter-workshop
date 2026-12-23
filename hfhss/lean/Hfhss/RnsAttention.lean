@@ -1,7 +1,7 @@
 /-!
 # The softmax normalization of the two-plane attention mixer
 
-`crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/attn_rns.rs`, stages `attn_exp`, `attn_recip`, `attn_av`,
+`crates/bonsai-model/src/attn_rns.rs`, stages `attn_exp`, `attn_recip`, `attn_av`,
 `attn_gate`. Per attention row the protocol holds integers `ê_j ≥ 0` (the exp spline's outputs at `2^20`, after the
 squarings and truncations), forms `Ŝ = Σ ê_j` exactly (a local sum) and a reciprocal `r` (at `2^24`, so `r Ŝ ≈ U =
 2^44`); the output uses `ê_j r` as the weight of value `j`. The ideal row has `e_j = exp(s_j - m) ≥ 0`, `S = Σ e_j`

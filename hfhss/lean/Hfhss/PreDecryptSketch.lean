@@ -2,41 +2,31 @@ import Hfhss.StreamReinsPire
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `(t, N, e)` Grief-Repellent Shamir Quorum, `SCRAPE` Screen, Berlekamp–Welch In-Band Decode & `reply_mask` Pad Budget
+# Threshold decryption by `N` holders: privacy, the codeword check, decoding, pads
 
-Formalizes the shipped `hfhss/crates/share-fountain/src/packed_pss.rs` and
-`hfhss/crates/dark-pouw/src/threshold_decrypt.rs` `(t, N, e)` Shamir quorum over `𝔽_Q`
-alongside its sharp cryptanalytic attack floors:
+Rust: `hfhss/crates/share-fountain/src/packed_pss.rs` (`scrape_dual_weights`, `berlekamp_welch_decode_mod`) and
+`hfhss/crates/dark-pouw/src/threshold_decrypt.rs`, over a prime field `𝔽_Q`. The quorum service whose functions
+`retarget`, `ShardDomain` and `reply_mask` some definitions below are named after (`enclave_quorum.rs` of
+`dreggference-node`) left the tree on 2026-12-07; items 2, 5 and 6 are statements about sharing and pads that do
+not depend on it.
 
-1. **Negative Floor (`public_two_probe_sketch_admits_nonzero_forger`, `_forger_mod5`, `_forger_q_stream`):**
-   Any public 2-probe `DataSeal` sketch `(ρ₁, ρ₂) ∈ R^N × R^N` (`N ≥ 3`) admits a computable **nonzero**
-   perturbation `Δb* ∈ R^N \ {0}` with `⟨ρ₁, Δb*⟩ = 0 ∧ ⟨ρ₂, Δb*⟩ = 0` over every integral domain `R`
-   (explicitly instantiated over `ℤ`, `𝔽_5`, and canonical 58-bit prime field `𝔽_{Q_STREAM}`).
-2. **Shamir `(t, N)` Collusion Privacy (`shamir_t_collusion_perfect_privacy` & `_q_stream`):**
-   Models `enclave_quorum.rs::retarget`: for any `t` (or `m ≤ t`) distinct nonzero evaluation points
-   `α_{i_1}, ..., α_{i_t} ∈ 𝔽_Q^\times` and any two secrets `s₀, s₁ ∈ 𝔽_Q`, exhibits the explicit
-   degree-`≤ t` polynomial shift `Δ(X) = (s₁ - s₀) · Z(X)` with `Δ(0) = s₁ - s₀` and `Δ(α_{i_k}) = 0`,
-   proving an exact two-sided bijection (`LeftInverse` + `RightInverse` + unique randomness preimage)
-   on `(a₁, ..., a_t) ∈ 𝔽_Q^t` producing identical share views.
-3. **Cascudo–David `SCRAPE` Dual-Codeword Screen (`scrape_dual_screen_completeness_and_soundness`):**
-   Models `enclave_quorum.rs::decode_robust` (`scrape_dual_weights`): proves `100%` completeness on
-   every degree-`≤ t` codeword and post-reply soundness (`≤ r - t - 2` escaping challenges `ρ ∈ 𝔽_Q`
-   whenever a reply vector `y ∈ 𝔽_Q^r` is off-codeword, i.e. escape probability `≤ (r - t - 2) / Q`).
-4. **Berlekamp–Welch In-Band Unique Decode & Liar Blame (`berlekamp_welch_inband_unique_decode_and_blame`):**
-   When `m ≥ t + 1 + 2e` shards reply and `≤ e` deviate from degree-`≤ t` codeword `P(α_i)`, any two
-   degree-`≤ t` polynomials within Hamming distance `≤ e` of `y` agree on `≥ m - 2e ≥ t + 1` distinct
-   points and hence are identical (`P' = P`, `P'(0) = P(0)`), any Berlekamp–Welch key-equation solution
-   `(E, N)` satisfies `N(Z) = E(Z) · P(Z)`, and the exact liar set `{i | y_i ≠ P(α_i)}` is identified
-   in-band with `0` honest framing and `0` aborts!
-5. **Failure-Domain Diversity Cap (`vendor_operator_domain_cap_survives_full_break`):**
-   With `max_per_domain ≤ d` and `d ≤ t`, breaking an entire `(silicon, operator)` failure domain plus
-   up to `t - d` additional shards corrupts `≤ t` shares and induces an exact view-preserving bijection
-   on Shamir randomness between any two secrets `s₀, s₁`.
-6. **Sharp `reply_mask` Pad Budget (`reply_mask_pad_budget_sharp` & `reply_mask_reuse_leaks_linear_diff`):**
-   Proves BOTH positive privacy (`≤ B` opened leaf receipts masked by `B` independent pad slots are
-   jointly uniform and independent of `L_k(s)`) AND the sharp cryptanalytic floor (reusing a pad slot
-   or mask vector across `2` opened receipts cancels the mask and leaks `L₁(s) - L₂(s)` in the clear,
-   and opening `B + 1 = 3` receipts against `B = 2` XOF-combined pads leaks a nonzero linear combination).
+1. **A public sketch of two probes binds nothing** (`public_two_probe_sketch_admits_nonzero_forger`, `_forger_mod5`,
+   `_forger_q_stream`): for any `(ρ₁, ρ₂) ∈ R^N × R^N`, `N ≥ 3`, a nonzero `Δb*` with `⟨ρ₁, Δb*⟩ = ⟨ρ₂, Δb*⟩ = 0` is
+   computed, over every integral domain, with instances over `ℤ`, `𝔽_5` and the 58-bit `𝔽_{Q_STREAM}`.
+2. **`t` shares say nothing** (`shamir_t_collusion_perfect_privacy`, `_q_stream`): for at most `t` distinct nonzero
+   points and secrets `s₀, s₁`, the shift `Δ(X) = (s₁ - s₀) · Z(X)` with `Δ(0) = s₁ - s₀` and `Δ(α_{i_k}) = 0` is a
+   bijection on the dealer's randomness that keeps the view.
+3. **The dual-codeword check** (`scrape_dual_screen_completeness_and_soundness`): every word of degree `≤ t` passes,
+   and a word `y ∈ 𝔽_Q^r` off the code passes for at most `r - t - 2` challenges `ρ`.
+4. **Decoding is unique and blames the right holders** (`berlekamp_welch_inband_unique_decode_and_blame`): with
+   `m ≥ t + 1 + 2e` replies and at most `e` wrong ones, two polynomials of degree `≤ t` within distance `e` of the
+   replies are equal, every solution `(E, N)` of the key equation satisfies `N = E · P`, however it was found, and the
+   wrong replies are exactly `{i | y_i ≠ P(α_i)}`.
+5. **A cap per failure domain** (`vendor_operator_domain_cap_survives_full_break`): with at most `d ≤ t` shares per
+   domain, breaking one whole domain and `t - d` further shares still leaves the secret as in 2.
+6. **How often a pad may mask a reply** (`reply_mask_pad_budget_sharp`, `reply_mask_reuse_leaks_linear_diff`): `B`
+   independent pads hide `B` opened receipts, using one twice reveals `L₁(s) - L₂(s)`, and three receipts over two
+   combined pads reveal a nonzero linear combination.
 -/
 
 namespace Hfhss.PreDecryptSketch
@@ -1648,7 +1638,7 @@ end LagrangeEngine
 section ShamirQuorum
 variable {F : Type} [K_F : FieldOps F]
 
-/-- Degree-`≤ t` Shamir polynomial `s(X) = s + a_0 X + ... + a_{t-1} X^t` (`shamir_split` in `enclave_quorum.rs`). -/
+/-- Degree-`≤ t` Shamir polynomial `s(X) = s + a_0 X + ... + a_{t-1} X^t` (`shamir_split`). -/
 def shamirPoly {t : Nat} (s : F) (a : Fin t → F) : List F :=
   s :: vecToList a
 
@@ -1662,7 +1652,7 @@ theorem shamirEval_at_zero {t : Nat} (s : F) (a : Fin t → F) :
   simp [evalPoly, K_F.zero_mul, K_F.add_zero]
 
 /-- Normalized degree-`m` vanishing polynomial `Z(X) = (∏_{k < m} (0 - α_k))⁻¹ · ∏_{k < m} (X - α_k)`
-    matching `enclave_quorum.rs::retarget` (`Z(0) = 1`, `Z(α_k) = 0`). -/
+    as `retarget` computed it (`Z(0) = 1`, `Z(α_k) = 0`). -/
 def retargetUnitPoly {m : Nat} (α : Fin m → F) : List F :=
   let V := vanishPolyList (vecToList α)
   polyScaleList (K_F.inv (evalPoly V K_F.zero)) V
@@ -1671,7 +1661,7 @@ def retargetUnitPoly {m : Nat} (α : Fin m → F) : List F :=
 def shamirRetargetDeltaPoly {m : Nat} (α : Fin m → F) (s₀ s₁ : F) : List F :=
   polyScaleList (K_F.sub s₁ s₀) (retargetUnitPoly α)
 
-/-- Explicit randomness shift `a ↦ a + (Δ_1, ..., Δ_t) ∈ F^t` matching `enclave_quorum.rs::retarget`. -/
+/-- Explicit randomness shift `a ↦ a + (Δ_1, ..., Δ_t) ∈ F^t` as `retarget` computed it. -/
 def retargetRandomness {t m : Nat} (_hm : m ≤ t) (α : Fin m → F) (s₀ s₁ : F)
     (a : Fin t → F) : Fin t → F :=
   let Δ := shamirRetargetDeltaPoly α s₀ s₁
@@ -1876,7 +1866,7 @@ section ScrapeAndBerlekampWelch
 variable {F : Type} [K_F : FieldOps F]
 
 /-- `SCRAPE` dual-codeword weight `w_i(ρ) = v_i · ∑_{k=0}^{r - t - 2} ρ^k α_i^k`
-    matching `scrape_dual_weights` in `enclave_quorum.rs:606`. -/
+    of `share_fountain::scrape_dual_weights`. -/
 def scrapeDualWeight {r : Nat} (α : Fin r → F) (t : Nat) (ρ : F) : Fin r → F :=
   let degDual := r - (t + 1)
   fun i =>
@@ -2253,14 +2243,14 @@ end ScrapeAndBerlekampWelch
 
 /-! ## 5. Failure-Domain Diversity Cap (`vendor_operator_domain_cap_survives_full_break`) -/
 
-/-- Hardware enclave silicon families in `dreggference-node/src/enclave_quorum.rs`. -/
+/-- Hardware enclave silicon families. -/
 inductive SiliconVendor where
   | amdSevSnp
   | intelTdx
   | awsNitro
   deriving DecidableEq, Repr
 
-/-- `(silicon, operator)` failure domain (`ShardDomain` in `enclave_quorum.rs:334`). -/
+/-- `(silicon, operator)` failure domain (`ShardDomain`). -/
 structure ShardDomain where
   vendor : SiliconVendor
   operator : Nat
@@ -2461,7 +2451,7 @@ def padPreimageForTarget {m B : Nat} (slot : Fin m → Fin B) (lVals target : Fi
     | some k => D.sub (target k) (lVals k)
     | none => D.zero
 
-/-- General XOF linear pad mask `z = L(s) + ⟨h, pads⟩` matching `enclave_quorum.rs::reply_mask` (`914–946`). -/
+/-- General XOF linear pad mask `z = L(s) + ⟨h, pads⟩` (`reply_mask`). -/
 def xofMaskedReceipt {B : Nat} (lVal : F) (h pads : Fin B → F) : F :=
   D.add lVal (domDot h pads)
 

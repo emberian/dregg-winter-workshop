@@ -3,7 +3,7 @@ import Hfhss.GdnChunk
 /-!
 # Gated DeltaNet over a token forest: the ancestor-restricted unrolled form is the recurrence along parents
 
-`crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/layer.rs` (`Ancestry`, `run_block_tree`) verifies a draft tree in
+`crates/bonsai-model/src/layer.rs` (`Ancestry`, `run_block_tree`) verifies a draft tree in
 one pass. Its tokens form a forest: token `i` follows `par i < i`, or, with no parent, the pass's start state `S₀`.
 Every token-mixing sum of the chunked delta rule runs over `(i, r)` with `r` a strict ancestor of `i`, and the decay
 of a pair is the product of the gates on the path from `r` (exclusive) to `i` (inclusive): `exp(c_i - c_r)` with

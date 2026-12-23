@@ -47,7 +47,7 @@ Measured on a 32-core x86-64 Linux host (`RUSTFLAGS='-C target-cpu=native' cargo
 | **`Everyday80`** *(default)* | `>= 80`-bit QROM (`2^40`), `>= 104`-bit ROM (`2^64`) | **`230,303 B`** (`224.9 KiB`) | `0.43 ms` | **`876 ms`** | **`19.9 ms`** | `84.6 MB` |
 | **`Standard128`** *(reference)* | `>= 128`-bit QROM (`2^64`), `>= 200`-bit ROM (`2^64`) | **`331,631 B`** (`323.9 KiB`) | `0.20 ms` | **`843 ms`** | **`12.5 ms`** | `84.6 MB` |
 
-Tests in [`crates/aikwua-telemetry/tests/`](crates/aikwua-telemetry/tests/) cross-check the emitted DFA transition table against `Within` on `20,000` batches and exact boundary cases (`4` vs `5` high intervals, power `200` vs `201`), exercise 3-epoch hiding `EpochLedger` chains (`S_0 -> S_1 -> S_2 -> S_3`) under both tiers, and reject cross-tier substitutions, epoch replays, budget overruns, and tampered commitments. [`lean/Axioms.lean`](lean/Axioms.lean) audits theorem axioms, and [`scripts/dsig_pin_drift.py`](scripts/dsig_pin_drift.py) checks Lean/Rust pin alignment (`38` files, `0` drift).
+Tests in [`crates/aikwua-telemetry/tests/`](crates/aikwua-telemetry/tests/) cross-check the emitted DFA transition table against `Within` on `20,000` batches and exact boundary cases (`4` vs `5` high intervals, power `200` vs `201`), exercise 3-epoch hiding `EpochLedger` chains (`S_0 -> S_1 -> S_2 -> S_3`) under both tiers, and reject cross-tier substitutions, epoch replays, budget overruns, and tampered commitments. [`lean/Axioms.lean`](lean/Axioms.lean) audits theorem axioms. The Lean package and the Rust crate both take `dsig-v2` from this tree.
 
 ## Run Locally
 
@@ -62,8 +62,6 @@ RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --examp
 (cd lean && lake build Aikwua aikwua-emit && lake env lean Axioms.lean && lake exe aikwua-emit state-chain --check ../crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor)
 ```
 
-To verify zero drift between Lean and Rust `dsig-v2` pins: `python3 scripts/dsig_pin_drift.py <path-to-dsig-v2>`.
-
 ## Repository Map
 
 | Path | Role |
@@ -72,7 +70,6 @@ To verify zero drift between Lean and Rust `dsig-v2` pins: `python3 scripts/dsig
 | `lean/Aikwua/` | `Envelope`, `EnvelopeDescriptor`, `AntiKleptoPq`, `SecurityTiers`, `StateChain`, `StateChainDescriptor`, and `StateChainSound` |
 | `lean/Emit.lean`, `lean/Axioms.lean` | Canonical dCBOR emitter (`aikwua-emit`) and axiom check |
 | `notes/`, `probe/` | Landscape synthesis (`landscape-and-mapping.md`), cited topic surveys (`survey-*.md`), and witness-encryption / garbled-RAM probes |
-| `scripts/dsig_pin_drift.py` | Verifies Lean and Rust `dsig-v2` import-closure pin alignment |
 
 ## Assumptions & Scope
 

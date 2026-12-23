@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Secret weights by 2-of-3 replicated sharing (`RssWeights.lean`)
 
-Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rss.rs`. The owner deals
+Models `crates/dark-3pc-core/src/mpc/rss.rs`. The owner deals
 `W = W_0 + W_1 + W_2` with `W_0`, `W_1` uniform and `W_2 = W - W_0 - W_1`; custodian `p` holds
 `W_p` and `S_p = W_p + W_{p+1}`. Activations are 3-way additive (`X = X_0 + X_1 + X_2`), MAC key
 `Δ = Δ_0 + Δ_1 + Δ_2` with custodian `p` holding every `Δ_i` but `Δ_p` (`AuthenticatedShares.lean`).

@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 # Bit-dealt truncation of the 3-custodian Bonsai path (`BitTruncation.lean`)
 
 Models `Party::trunc_x` and the bit-dealt `Party::range_check` in
-`crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/vgates.rs`. The dealer deals the 61 bits of its mask `u`;
+`crates/dark-3pc-core/src/mpc/vgates.rs`. The dealer deals the 61 bits of its mask `u`;
 the evaluators open `z = (V + u) mod p` with `V = x + 2^vb`, `p = 2^61 - 2^54 + 1`, and output
 `⌊(z + h)/d⌋ - (⌊u/d⌋ - Q w)` with `d = 2^s`, `Q = (p - 1)/d`, `w = b₆₀ [z < 2^60]`.
 

@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Authenticated shares of the 3-custodian Bonsai path (`AuthenticatedShares.lean`)
 
-Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/mpc.rs`. The MAC key is
+Models `crates/dark-3pc-core/src/mpc.rs`. The MAC key is
 `Δ = Δ_0 + Δ_1 + Δ_2`; custodian `p` knows every `Δ_i` except `Δ_p`. An opening of `w` between the
 evaluators `a`, `b` of dealer `d` is checked with the pair split `k_a = Δ_d + Δ_b`, `k_b = Δ_a`.
 

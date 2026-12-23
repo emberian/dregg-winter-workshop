@@ -4,7 +4,7 @@ import Hfhss.ActiveFhe
 /-!
 # The post-commitment sacrifice of PCG products
 
-`pcg_corr` (`crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/pcgcorr.rs`) hands the two evaluators a main
+`pcg_corr` (`crates/dark-3pc-core/src/mpc/pcgcorr.rs`) hands the two evaluators a main
 product `Z = X Y` and a sacrifice product `Z₂ = X₂ Y`, both MAC'd. A corrupt custodian can make the shares sum to
 `Z + δ` and `Z₂ + δ'` with consistent MACs (through its MAC re-share). `pcg_sacrifice` draws a coin `t`, opens
 `ρ = t X - X₂` and zero-tests `t Z - Z₂ - ρ Y` per entry.

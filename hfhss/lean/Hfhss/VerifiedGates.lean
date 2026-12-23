@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Verified nonlinear gates of the 3-custodian Bonsai path (`VerifiedGates.lean`)
 
-Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/vgates.rs`.
+Models `crates/dark-3pc-core/src/mpc/vgates.rs`.
 
 1. **Field-linear truncation is exact up to a carry** (`trunc_lin_exact`). The opening `z = (V + u) mod p`
    with `V ∈ [0, H)`, `p = 2H + 1`, unwraps as `V = z - U`, `U = u - p [u > H] [z < H]`

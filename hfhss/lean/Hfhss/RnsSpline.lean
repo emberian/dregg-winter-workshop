@@ -4,7 +4,7 @@ import Hfhss.RnsTruncation
 # Pair-seeded two-plane spline (`RnsSpline.lean`)
 
 Models `Party::spline_v2` / `Party::spline_rns` in
-`crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rnsspline.rs`. The table has `K` buckets of `h = 2^F` ticks
+`crates/dark-3pc-core/src/mpc/rnsspline.rs`. The table has `K` buckets of `h = 2^F` ticks
 (ring `N = K h = 2^R`). The evaluators know `cpub = t + q_ab + q_da + q_db` from the opening (`trunc_output`: `t` is
 the truncation of the input), compute `hat = (cpub - x_min - q_ab) mod N` and read the dealer's key at rotation
 `hat / h` with offset `hat mod h - r_low`. The dealer knows `A = q_da mod N`, `B = q_db mod N` and keys at
