@@ -316,23 +316,23 @@ theorem admits_treasury_iff (cap : Nat) (vk : CircuitDesc) :
     let I : Interp := ⟨hashInj, alu64, fun _ _ _ _ => 1, fun _ _ => 0⟩
     obtain ⟨cage, fe⟩ := h I.H I.alu I.sg I.ex alu64_lawful trivial
     refine ⟨fun i w ha => ?_, fun i => ?_⟩
-    · obtain ⟨m, hm⟩ := (circuit_iff I vk (look I.H I.alu I.sg I.ex .nil zeros) (pair i (i + w)) zeros (fun _ => w)).2
+    · obtain ⟨m, hm⟩ := (circuit_iff I vk (look I.H I.alu I.sg I.ex .nil zeros) (head i (i + w) 0) zeros (fun _ => w)).2
         ⟨ha, add_eq i w⟩
-      rcases either_iff.1 (cage (fun _ => i) (i + w) zeros (fun _ => w) trivial m hm) with ⟨s', _, hf, _⟩ | c
+      rcases either_iff.1 (cage (fun _ => i) (i + w) 0 zeros (fun _ => w) trivial m hm) with ⟨s', _, hf, _⟩ | c
       · obtain ⟨_, room, hr⟩ := hf 0
         have hr : add w room = num (bitsOf cap) := hr
         rw [ecap, add_eq] at hr
         omega
       · exact absurd c (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _)
-    · obtain ⟨inn, out, post, lv, w⟩ := fe (fun _ => i) trivial
+    · obtain ⟨inn, out, post, lv, w⟩ := fe (fun _ => i) 0 trivial
       obtain ⟨x, hx⟩ := lv 0
-      obtain ⟨⟨wit, hw⟩, ho⟩ := (circuit_iff I vk _ (pair i post) inn out).1 (w (authd_all _ _ _ _ _ _ _ _))
+      obtain ⟨⟨wit, hw⟩, ho⟩ := (circuit_iff I vk _ (head i post 0) inn out).1 (w (authd_all _ _ _ _ _ _ _ _))
       have ho : add i (out 0) = post := ho
       have hw : CircuitSat vk i post wit := hw
       rw [← ho, hx] at hw
       exact ⟨x, wit, hw⟩
   · rintro ⟨safe, live⟩
-    refine ⟨fun _ h => (absurd_iff.1 h).elim, fun H alu sg ex _ _ => ⟨fun s post inn out _ m hm => ?_, fun s _ => ?_⟩⟩
+    refine ⟨fun _ _ h => (absurd_iff.1 h).elim, fun H alu sg ex _ _ => ⟨fun s post ctx inn out _ m hm => ?_, fun s ctx _ => ?_⟩⟩
     · obtain ⟨ha, ho⟩ := circuit_sound ⟨H, alu, sg, ex⟩ vk _ _ inn out m hm
       have ho : add (s 0) (out 0) = post := ho
       have ha : Accepts vk (s 0) post := ha
@@ -348,7 +348,7 @@ theorem admits_treasury_iff (cap : Nat) (vk : CircuitDesc) :
       · cases i with
         | zero => exact ⟨w, rfl⟩
         | succ i => exact trivial
-      · exact circuit_complete ⟨H, alu, sg, ex⟩ vk _ (pair (s 0) (add (s 0) (Nat.succ w))) zeros (fun _ => Nat.succ w) wit hw rfl
+      · exact circuit_complete ⟨H, alu, sg, ex⟩ vk _ (head (s 0) (add (s 0) (Nat.succ w)) ctx) zeros (fun _ => Nat.succ w) wit hw rfl
 
 /-- **A circuit admitted for a treasury's floor is a verifier admitted for the treasury's identity.** -/
 theorem vault_admits_agile (u c : Nat) (vk : CircuitDesc) (h : VaultFloor.VaultAdmits (.mk (.mk u c) vk)) :
@@ -426,10 +426,10 @@ theorem same_admits_agile (id : Identity) (old new : CircuitDesc) (hs : ParetoRa
   obtain ⟨hw, h⟩ := h
   refine ⟨hw, fun H alu sg ex hl hh => ?_⟩
   obtain ⟨cage, fe⟩ := h H alu sg ex hl hh
-  refine ⟨fun s post inn out hi m hm => ?_, fun s hi => ?_⟩
+  refine ⟨fun s post ctx inn out hi m hm => ?_, fun s ctx hi => ?_⟩
   · obtain ⟨m', hm'⟩ := (move ⟨H, alu, sg, ex⟩ _ _ inn out).2 ⟨m, hm⟩
-    exact cage s post inn out hi m' hm'
-  · obtain ⟨inn, out, post, lv, w⟩ := fe s hi
+    exact cage s post ctx inn out hi m' hm'
+  · obtain ⟨inn, out, post, lv, w⟩ := fe s ctx hi
     exact ⟨inn, out, post, lv, fun au => (move ⟨H, alu, sg, ex⟩ _ _ inn out).1 (w au)⟩
 
 /-- Between two circuits the state is carried as it is. -/
