@@ -75,12 +75,13 @@ namespace Hashing
 
 variable (H : Hashing)
 
-/-- The kinds of the rows after the programs': the leading rows, the transcript's calls, the sponges'. -/
+/-- The kinds of the rows after the programs': the leading rows, the transcript's calls, the sponges'. A sponge's domain byte is in the
+first state of its last block only. -/
 def kinds : Array HashRow := Id.run do
   let mut out := Array.replicate H.lead plainRow
   for ((len, _), i) in H.calls.zipIdx do out := out ++ callKinds (i == 0) len true Duplex.domain.toNat
   for (lens, dom) in H.sponges do
-    for (len, i) in lens.zipIdx do out := out ++ callKinds (i == 0) len (i + 1 == lens.length) dom
+    for (len, i) in lens.zipIdx do out := out ++ callKinds (i == 0) len (i + 1 == lens.length) (if i + 1 == lens.length then dom else 0)
   return out
 
 end Hashing
