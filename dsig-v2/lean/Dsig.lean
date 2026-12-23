@@ -324,6 +324,7 @@ import Dsig.DarkCoord.SideAwareClearing
 import Dsig.Tactics
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.WRegionOpt
+import Dsig.Compiler.WRegionSlab
 import Dsig.Compiler.WRegionWord
 import Dsig.Compiler.CatenaLower
 import Dsig.Compiler.ZeroCopyParser
