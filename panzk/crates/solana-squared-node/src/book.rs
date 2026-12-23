@@ -45,7 +45,7 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripp
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, StepError, StepLeg, Transaction, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
 use crate::slots::slot_fees;
-use crate::wire::{BinReader, BinWriter, MempoolAction, ShieldedRecordWire, decode_onetime_sig, read_claim_proof, read_vk_desc};
+use crate::wire::{BinReader, BinWriter, MempoolAction, ShieldedRecordWire, read_claim_proof, read_vk_desc};
 
 /// Lamports a batch's proposer takes of a clearing of shielded swaps.
 pub const CLEARING_FEE: u64 = 5_000;
@@ -668,7 +668,7 @@ fn authority(auth: &str, signer: Option<&str>) -> Result<(Auth, Option<Proof>), 
             let desc = VkDesc::Signer(decode_hex_exact("a signer's key", pk)?);
             Ok((Auth::Claimed, Some(Proof::Signed { desc, signature: decode_hex_exact("a signature", auth)? })))
         }
-        None => Ok((Auth::Signed(decode_onetime_sig(&unhex("a signature", auth)?).ok_or("not a one-time signature")?), None)),
+        None => Ok((Auth::Signed(Signature::from_bytes(&unhex("a signature", auth)?).ok_or("not a one-time signature")?), None)),
     }
 }
 
@@ -897,7 +897,7 @@ impl Work {
 
     fn transfer(&mut self, action: &MempoolAction) -> Result<(), String> {
         let MempoolAction::TransferOrExit {
-            salt, from, from_new_commitment, to, to_new_commitment, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex,
+            salt, from, from_new_commitment, to, to_new_commitment, to_new_vk, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex,
         } = action
         else {
             return Err("not a transfer".into());
@@ -920,6 +920,10 @@ impl Work {
         match (to, exits.is_empty()) {
             (Some(to), true) => {
                 let com = to_new_commitment.ok_or("the receiver's commitment")?;
+                if let Some(vk) = to_new_vk {
+                    self.register(*vk);
+                    self.batch.create(*to, *vk, None, com).map_err(why)?;
+                }
                 let (auth, proof) = next()?;
                 legs.push(leg(*to, com, signed(*lamports)?, (*asset, tokens), auth));
                 proofs.extend(proof);
@@ -1547,6 +1551,8 @@ mod tests {
     use dsig_realcrypto::mlkem_diversified::Wallet;
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
+    use panzk_zkvm::solana_squared::step::Keys;
+
     const SOL: u64 = 1_000_000_000;
 
     /// The sequencer, which proves, and a member, which has neither the faucet's key nor the proofs, make the same header of a batch; its
@@ -1603,6 +1609,46 @@ mod tests {
 
     /// The counter goes down, is counted on by messages of a signer here and of L1's queue, and leaves. What the program or the ledger refuses changes
     /// nothing, and an entry that cannot be here goes back.
+    /// Whoever is paid by a link has no account: it is made with the payment, and so is that of whoever takes it. A payment to an account that is there asks for none.
+    #[test]
+    fn an_account_is_made_with_the_payment_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut t = Two { sequencer, member, state };
+        let of = |n: u8| (key_of(&[n; 32]), Keys::new([n; 32]));
+        let (a, link, b) = (of(1), of(2), of(3));
+        let (inst, plain) = (t.member.inst, [1, 0, 0, 0]);
+        let pays = |from: &(Root, Keys), to: &(Root, Keys), nonces: [u64; 2], slot: u64, n: u64, made: bool| {
+            let (salt, keys) = ([n, slot, 7, 7], [from.0, to.0]);
+            let tx = tx_of(&salt, &[], keys.into_iter());
+            let sign = |k: &(Root, Keys), nonce: u64, n: i64| {
+                let leg = Claim::Leg { tx, key: k.0, commitment: plain, moves: Moves::lamports(n), before: plain, vk: k.1.vk(), nonce, slot };
+                hex::encode(k.1.sign(nonce, &leg.digest(&inst).unwrap()).unwrap().to_bytes())
+            };
+            MempoolAction::TransferOrExit {
+                salt, from: from.0, from_new_commitment: plain, to: Some(to.0), to_new_commitment: Some(plain), to_new_vk: made.then(|| to.1.vk()), exit_recipient_hex: None,
+                lamports: n, asset: NATIVE, token_amount: 0, fee: 0, auth_hex: [sign(from, nonces[0], -(n as i64)), sign(to, nonces[1], n as i64)].join(","), signer_pubkey_hex: None,
+            }
+        };
+        let create = MempoolAction::CreateAccount { key: a.0, vk: a.1.vk(), commitment: plain, signer_pubkey_hex: None };
+        t.batch(&[], vec![create], &[]);
+        let slot = t.state.ledger.slot + 1;
+        t.batch(&[([1; 32], 9_000)], vec![pays(&a, &link, [0, 0], slot, 5_000, true), pays(&link, &b, [1, 0], slot, 5_000, true)], &[]);
+        let holds = |t: &Two, k: &Root| panzk_zkvm::solana_squared::net(&t.state.ledger.get(k).unwrap().holds(), NATIVE);
+        assert_eq!([&a, &link, &b].map(|k| holds(&t, &k.0)), [4_000, 0, 5_000]);
+        // An account that is there is not made again, so nobody's key is put in the place of another's.
+        let slot = t.state.ledger.slot + 1;
+        t.batch(&[], vec![pays(&a, &b, [1, 1], slot, 1_000, false)], &[]);
+        assert_eq!([&a, &b].map(|k| holds(&t, &k.0)), [3_000, 6_000]);
+        let slot = t.state.ledger.slot + 1;
+        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![PublicItem { seed_hex: None, action: pays(&a, &b, [2, 2], slot, 1_000, true) }], prices: [1, 1, 1_000] };
+        let refused = assemble(&mut t.sequencer, &t.state, &public, &[], true).map(|a| a.results.iter().all(Result::is_err));
+        assert!(refused.unwrap_or(true));
+    }
+
     #[test]
     fn an_account_comes_down_is_changed_by_messages_and_leaves() {
         use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Instruction, message, release_data};

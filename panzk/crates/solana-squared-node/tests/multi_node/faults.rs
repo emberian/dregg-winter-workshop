@@ -458,7 +458,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
 
     // The operator promises another batch at a number it promised before.
     let promise = |digest: [u8; 32]| {
-        let p = Preconf { instance: n.vault(), slot: 1 << 40, seq: now.seq + 5, digest };
+        let p = Preconf { instance: n.vault(), slot: now.tip().unwrap().slot + 5, seq: now.seq + 5, digest };
         let m = json!({ "instance_hex": hex::encode(p.instance), "slot": p.slot, "seq": p.seq, "digest_hex": hex::encode(digest), "signature_hex": hex::encode(operator.sign(&p.to_bytes()).to_bytes()) });
         ask("POST", &format!("{}/watchtower/preconf", n.tower), Some(&m)).unwrap()
     };

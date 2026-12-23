@@ -743,6 +743,31 @@ impl<R: L1Rpc> VaultClient<R> {
         }
     }
 
+    /// Give lamports to whoever is at `to`: `here` for the account of the ledger at that address, and `above` to the address itself. The transaction's signature.
+    pub fn give(&self, to: &Address, here: u64, above: u64) -> Result<String, Unlanded> {
+        let payer = self.payer().map_err(Unlanded::Refused)?;
+        let who = Pubkey::new_from_array(*to);
+        // It comes back to that address, and not to the payer, if no batch can take it in.
+        let data = [&[vault::DEPOSIT][..], &here.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(to), to].concat();
+        let next = || -> Result<u64, Unlanded> { self.vault_data().and_then(|v| u64_at(&v, vault::V_DEPOSITS)).map_err(Unlanded::Refused) };
+        let mut index = next()?;
+        loop {
+            let deposit = self.ix(vec![signer(payer), rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)], data.clone());
+            let gift = solana_system_interface::instruction::transfer(&payer.pubkey(), &who, above);
+            let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Refused)?;
+            let tx = signed_tx(&[gift, deposit], &[payer], CALL_UNITS, blockhash).map_err(Unlanded::Refused)?;
+            match self.rpc.submit(&tx) {
+                Ok(_) => return Ok(tx.signatures[0].to_string()),
+                // Another entry took the number.
+                Err(Unlanded::Refused(e)) => match next()? {
+                    now if now == index => return Err(Unlanded::Refused(e)),
+                    now => index = now,
+                },
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Take `amount` of the client's stake out of the table.
     pub fn unstake(&self, amount: u64) -> Result<u64, String> {
         let key = self.operator()?;

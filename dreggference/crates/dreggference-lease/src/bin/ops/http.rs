@@ -23,8 +23,6 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub cache: Option<&'static str>,
-    pub location: Option<&'static str>,
-    pub extra_headers: &'static [(&'static str, &'static str)],
     pub length: Option<u64>,
     pub body: Box<dyn Read>,
 }
@@ -32,7 +30,6 @@ pub struct Response {
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
-        301 => "Moved Permanently",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -54,8 +51,6 @@ impl Response {
             status,
             content_type: JSON.into(),
             cache: Some("no-store"),
-            location: None,
-            extra_headers: &[],
             length: Some(body.len() as u64),
             body: Box::new(Cursor::new(body)),
         }
@@ -63,8 +58,6 @@ impl Response {
 
     pub fn error(code: u16) -> Self {
         let message = match code {
-            410 => "Use the native paid client",
-            503 => "Sepolia history is unavailable",
             _ => reason(code),
         };
         Self::bytes(code, format!(r#"{{"error":"{message}"}}"#).into_bytes())
@@ -86,12 +79,6 @@ impl Response {
         }
         if let Some(cache) = self.cache {
             write!(out, "Cache-Control: {cache}\r\n")?;
-        }
-        if let Some(location) = self.location {
-            write!(out, "Location: {location}\r\n")?;
-        }
-        for (name, value) in self.extra_headers {
-            write!(out, "{name}: {value}\r\n")?;
         }
         if !keep {
             out.write_all(b"Connection: close\r\n")?;

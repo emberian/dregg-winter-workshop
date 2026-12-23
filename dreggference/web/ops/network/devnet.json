@@ -43,15 +43,5 @@
       "deposit": "3iSSQaqiQpKa7koT8isj5XwvgZApNZNCr3dA7P3zogS1jpRxX6Su8dyWg9pAD7kvSApc7zzKKtk3faCntdNvXAmt",
       "exit_paid": "Mty9zV8yJ75FdcW6mvPMHWq9HTXvFGqmzjCqcbzy3rfhu27GwLqk7RkHGwBtDnkBGVjA8YdWn9TUVVSzKzvfZS5"
     }
-  },
-  "gateway": {
-    "bind": "10.10.1.10:47921",
-    "root": "/opt/dreggfi-demo",
-    "wallet": "http://100.64.0.2:47920",
-    "lab": "http://127.0.0.1:47923",
-    "status": "http://10.10.1.10:47922/status",
-    "offer": "http://10.10.1.10:47924/v1/inference/offer",
-    "eth_offer": "http://10.10.1.10:47925/v1/eth/inference/offer",
-    "eth_feed": "/var/lib/dreggfi-eth-activity/feed.json"
   }
 }

@@ -46,6 +46,8 @@ use panzk_zkvm::solana_squared::Account;
 
 /// Batches sequenced and not settled, at most.
 const MOST_UNSETTLED: usize = KEPT;
+/// The longest that batches waiting for L1 keep the next one open.
+const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
 const MOST_WAITING: usize = 4_096;
 /// L1's deposits a batch takes, at most.
@@ -720,7 +722,9 @@ impl Sequencer {
         }
         let age = c.now_ms - *self.since.get_or_insert(c.now_ms);
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
-        age >= if holders > self.blind.len() { c.round_ms } else { 2 * c.poll_ms }
+        // While L1 is behind, a batch more only waits there: the more that do, the longer this one takes in what comes.
+        let gather = c.gather_ms.saturating_mul(1 + self.behind.len() as u64).min(MOST_GATHERED_MS.max(c.gather_ms));
+        age >= if holders > self.blind.len() { c.round_ms.max(gather) } else { gather }
     }
 
     /// The ledger's slot, by L1's clock.

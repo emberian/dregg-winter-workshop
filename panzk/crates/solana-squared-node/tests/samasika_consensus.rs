@@ -391,6 +391,7 @@ impl Sim {
             from_new_commitment: PLAIN,
             to: None,
             to_new_commitment: None,
+            to_new_vk: None,
             exit_recipient_hex: Some(hex::encode(to)),
             lamports,
             asset: 0,

@@ -468,23 +468,26 @@ where
     }
 }
 
-/// Serve until the process ends.
-pub async fn run(c: FrontConfig) -> Result<(), String> {
+/// Serve until the process ends. It reads the web app, takes its address, gives up everything else ([`crate::confine`]), and only then listens to anybody.
+pub fn run(c: FrontConfig) -> Result<(), String> {
     let plain = |u: &str| {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
     let node = plain(&c.node)?;
-    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
+    let faucet = c.faucet.as_deref().map(plain).transpose()?;
+    let ports = std::iter::once(&node).chain(&faucet).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     let (events, _) = broadcast::channel(256);
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     let files = site(&c.web_root)?;
-    let listener = TcpListener::bind(&c.bind_addr).await.map_err(|e| format!("{}: {e}", c.bind_addr))?;
+    let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
+    crate::confine::confine(&ports)?;
     eprintln!("serving {} files and {node} at http://{}", files.len(), c.bind_addr);
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
     let front = Arc::new(Front {
         files,
-        faucet: c.faucet.as_deref().map(plain).transpose()?,
+        faucet,
         behind: c.behind,
         limits: c.limits,
         http,
@@ -494,9 +497,17 @@ pub async fn run(c: FrontConfig) -> Result<(), String> {
         stop,
         node: node.clone(),
     });
-    tokio::spawn(relay(node, events));
-    listen(listener, ROOM + front.limits.all_sockets, move |from, req| front.clone().serve(from, req)).await;
-    Ok(())
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
+        let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        tokio::spawn(relay(node, events));
+        listen(listener, ROOM + front.limits.all_sockets, move |from, req| front.clone().serve(from, req)).await;
+        Ok(())
+    })
+}
+
+/// The address in a URL of the configuration: numbers, since a confined process can look up no name.
+fn at(url: &str) -> Result<SocketAddr, String> {
+    url.trim_start_matches("http://").parse().map_err(|_| format!("{url}: http://<IP address>:<port>"))
 }
 
 #[cfg(test)]

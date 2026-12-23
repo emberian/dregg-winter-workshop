@@ -12,7 +12,7 @@
 //!
 //! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by a key that the sequencer's `prover_keys` has ([`crate::prove`]).
 //!
-//! **Wallets.** `/network`, `/state`, `/quote`, `/faucet`, `/swap` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
+//! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 //!
@@ -612,6 +612,21 @@ impl Server {
         }
     }
 
+    /// The number and the slot of the batch that an action sent now goes into. An account's signature is for one slot, and the last certified state may be behind.
+    async fn next(&self) -> Reply {
+        let status = if self.gateway() {
+            let (_, b) = self.forward(Method::GET, "/status", Vec::new()).await;
+            serde_json::from_slice::<Value>(&b).ok().and_then(|mut v| Some(v.get_mut("ok")?.take()))
+        } else {
+            self.status().await.ok()
+        };
+        let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
+        match (number("next_seq"), number("next_slot")) {
+            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot }))),
+            _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
+        }
+    }
+
     async fn ready(&self) -> Reply {
         match self.status().await {
             Ok(v) => match unready(self.role, &self.l1, &v) {
@@ -820,6 +835,7 @@ impl Server {
                 "/status" => self.status().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v))),
                 "/metrics" => self.metrics().await,
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
+                "/next" => self.next().await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
                 // As the members' tickets' keys, these are checked by whoever seals to them.
                 "/slot-keys" if self.gateway() => {
@@ -882,48 +898,13 @@ impl Server {
         self.route(&method, path, q, &HeaderMap::new(), r.body).await
     }
 
-    /// Open a WebSocket that gets every [`WsEvent`] from now on, one JSON text a frame.
-    fn upgrade(&self, req: &mut Request<Incoming>) -> Reply {
-        let has = |name: header::HeaderName, token: &str| {
-            let v = req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
-            v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
-        };
-        let key = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned();
-        let (true, true, Some(key)) = (has(header::CONNECTION, "upgrade"), has(header::UPGRADE, "websocket"), key) else {
-            return refuse(StatusCode::BAD_REQUEST, "not a WebSocket handshake");
-        };
-        if !has(header::SEC_WEBSOCKET_VERSION, "13") {
-            let mut r = refuse(StatusCode::UPGRADE_REQUIRED, "WebSocket version 13");
-            r.headers_mut().insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
-            return r;
-        }
-        let Ok(accept) = HeaderValue::from_str(&derive_accept_key(key.as_bytes())) else {
-            return refuse(StatusCode::BAD_REQUEST, "the handshake's key");
-        };
-        // From before the answer, so that nothing after it is missed.
-        let (events, stop, upgraded) = (self.ws.subscribe(), self.stop.clone(), hyper::upgrade::on(req));
-        tokio::spawn(async move {
-            if let Ok(io) = upgraded.await {
-                let config = WebSocketConfig::default().max_message_size(Some(64 << 10)).max_frame_size(Some(64 << 10));
-                stream_events(WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await, events, stop).await;
-            }
-        });
-        let mut r = Response::new(Full::new(Bytes::new()));
-        *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-        let h = r.headers_mut();
-        h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        h.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
-        r
-    }
-
     async fn serve(&self, mut req: Request<Incoming>) -> Reply {
         let path = req.uri().path().to_string();
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
         }
         if path == "/ws" && req.method() == Method::GET {
-            return self.upgrade(&mut req);
+            return websocket(&mut req, self.ws.subscribe(), self.stop.clone(), ());
         }
         // Before its body is read.
         if path == "/peer" && req.method() == Method::POST && !self.authorized(req.headers()) {
@@ -959,6 +940,41 @@ impl Server {
             None => self.route(&parts.method, &path, parts.uri.query(), &parts.headers, body).await,
         }
     }
+}
+
+/// Open a WebSocket that gets every one of `events`, one JSON text a frame. `seat` is held for as long as it is open.
+pub(crate) fn websocket<S: Send + 'static>(req: &mut Request<Incoming>, events: broadcast::Receiver<WsEvent>, stop: watch::Receiver<bool>, seat: S) -> Reply {
+    let has = |name: header::HeaderName, token: &str| {
+        let v = req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+    };
+    let key = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned();
+    let (true, true, Some(key)) = (has(header::CONNECTION, "upgrade"), has(header::UPGRADE, "websocket"), key) else {
+        return refuse(StatusCode::BAD_REQUEST, "not a WebSocket handshake");
+    };
+    if !has(header::SEC_WEBSOCKET_VERSION, "13") {
+        let mut r = refuse(StatusCode::UPGRADE_REQUIRED, "WebSocket version 13");
+        r.headers_mut().insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+        return r;
+    }
+    let Ok(accept) = HeaderValue::from_str(&derive_accept_key(key.as_bytes())) else {
+        return refuse(StatusCode::BAD_REQUEST, "the handshake's key");
+    };
+    let upgraded = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let _seat = seat;
+        if let Ok(io) = upgraded.await {
+            let config = WebSocketConfig::default().max_message_size(Some(64 << 10)).max_frame_size(Some(64 << 10));
+            stream_events(WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await, events, stop).await;
+        }
+    });
+    let mut r = Response::new(Full::new(Bytes::new()));
+    *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let h = r.headers_mut();
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    h.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    r
 }
 
 async fn stream_events(mut ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, mut events: broadcast::Receiver<WsEvent>, mut stop: watch::Receiver<bool>) {

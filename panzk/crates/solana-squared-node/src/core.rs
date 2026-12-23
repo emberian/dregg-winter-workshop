@@ -286,6 +286,7 @@ struct Common {
     now_ms: u64,
     poll_ms: u64,
     round_ms: u64,
+    gather_ms: u64,
     /// The certified batches this node has checked and knows the states after, by number: the newest, and from the last that L1 settled on.
     views: BTreeMap<u64, View>,
     /// Where a member and a light client keep the batches.
@@ -448,7 +449,7 @@ impl Common {
         });
         let left = |at: u64| at.saturating_sub(self.l1_slot);
         json!({
-            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded,
+            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
             "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
             "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
         })
@@ -624,6 +625,7 @@ impl NodeCore {
             now_ms: 0,
             poll_ms: cfg.poll_interval_ms,
             round_ms: cfg.round_timeout_ms,
+            gather_ms: cfg.gather_ms,
             views: BTreeMap::new(),
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
         };

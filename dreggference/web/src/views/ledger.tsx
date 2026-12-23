@@ -14,6 +14,9 @@ export function Ledger(p: { chain: Chain; at: string }) {
   </Switch>;
 }
 
+/** Solana's slots as time, at 0.4 s each. */
+const days = (slots: number) => { const h = slots * 0.4 / 3600; return h >= 48 ? some(Math.floor(h / 24), "day") : some(Math.floor(h), "hour"); };
+
 /** What a batch did, in a line. */
 function summary(all: readonly Step[]): string {
   const n = (f: (i: Item) => boolean) => all.flatMap(s => s.items).filter(f).length;
@@ -36,8 +39,8 @@ function Overview(p: { chain: Chain }) {
       <Plate name="Settled on Solana" value={vault() ? count(vault()!.seq) : undefined} note={vault() ? some(vault()!.deposits_waiting, "deposit") + " waiting" : "Solana not seen yet"} />
       <Plate name="In the vault" value={vault() ? decimal(BigInt(vault()!.held_lamports), 9) : undefined} tone={vault()?.solvent === false ? "bad" : undefined}
         note={vault()?.owed_lamports ? `SOL; it owes ${decimal(BigInt(vault()!.owed_lamports!), 9)}` : "SOL"} />
-      <Plate name="Operator" value={vault() ? vault()!.frozen ? "Frozen" : vault()!.seated ? "Seated" : "None" : undefined} tone={vault()?.frozen ? "bad" : undefined}
-        note={vault()?.lease_slots_left != null ? `${count(vault()!.lease_slots_left!)} Solana slots left to settle` : undefined} />
+      <Plate name="Without its committee" value={vault() ? vault()!.frozen ? "Frozen" : vault()!.wind_slots_left == null ? "Stays" : days(vault()!.wind_slots_left!) : undefined} tone={vault()?.frozen ? "bad" : undefined}
+        note={vault()?.frozen ? "accounts leave by the last settled state" : vault()?.wind_slots_left == null ? "nobody can freeze this vault" : "with no batch settled, and anybody may freeze it"} />
     </dl>
     <form class="search" onSubmit={go}><Field name="Batch or account" value={query()} set={setQuery} placeholder="A number, or a Solana address" /><button type="submit">Open</button><p class="outcome" data-is="failed" role="status">{wrong()}</p></form>
     <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>

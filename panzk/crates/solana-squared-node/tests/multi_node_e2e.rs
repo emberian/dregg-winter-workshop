@@ -53,7 +53,7 @@ use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry
 use solana_squared_node::l1::{L1Action, L1Adapter as _, L1Rpc as _, L1VaultSnapshot, SolanaRpcL1Client};
 use solana_squared_node::wire::{
     BinReader, BinWriter, MempoolAction, PeerId, Sequencing, WireMsg, WsEvent, decode_availability, decode_ticket_key, decode_vote, encode_availability,
-    encode_blind_batch, encode_blind_cert, encode_onetime_sig, encode_settled_step_batch, read_op_cert, write_claim_proof, write_sealed_order,
+    encode_blind_batch, encode_blind_cert, encode_settled_step_batch, read_op_cert, write_claim_proof, write_sealed_order,
     write_vk_desc,
 };
 
@@ -404,6 +404,7 @@ impl Net {
             from_new_commitment: COMMITMENT,
             to: second.map(|b| key_of(&addr(b))),
             to_new_commitment: second.map(|_| COMMITMENT),
+            to_new_vk: None,
             exit_recipient_hex: if let To::Above(r) = to { Some(hex::encode(r)) } else { None },
             lamports,
             asset: NATIVE,
@@ -553,13 +554,13 @@ fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKe
     println!("a transfer: batch {seq}, settled for {units} units");
     let salt = n.salt();
     let e = n.refused("a transfer that Bob signs for Alice", |slot| {
-        let MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex } =
+        let MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, to_new_vk, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex } =
             n.transfer(salt, alice, To::Account(bob), 1_000, None, slot)
         else {
             unreachable!()
         };
         let auth_hex = auth_hex.split(',').rev().collect::<Vec<_>>().join(",");
-        MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex }
+        MempoolAction::TransferOrExit { salt, from, from_new_commitment, to, to_new_commitment, to_new_vk, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex }
     });
     assert!(!e.is_empty());
 
@@ -1412,14 +1413,14 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
         let sign = |i: usize, amount: i64| {
             let s = n.shown(&at[i]);
             let m = n.leg(&tx, &at[i], &s, &keys[i].vk(), &COMMITMENT, Moves::lamports(amount), s.nonce, slot);
-            hex::encode(encode_onetime_sig(&keys[i].sign(s.nonce, &m).unwrap()))
+            hex::encode(keys[i].sign(s.nonce, &m).unwrap().to_bytes())
         };
         let mut auth_hex = sign(0, -(lamports as i64));
         if to.is_some() {
             auth_hex = format!("{auth_hex},{}", sign(1, lamports as i64));
         }
         MempoolAction::TransferOrExit {
-            salt, from: at[0], from_new_commitment: COMMITMENT, to, to_new_commitment: to.map(|_| COMMITMENT),
+            salt, from: at[0], from_new_commitment: COMMITMENT, to, to_new_commitment: to.map(|_| COMMITMENT), to_new_vk: None,
             exit_recipient_hex: to.is_none().then(|| hex::encode(home)), lamports, asset: NATIVE, token_amount: 0, fee: 0, auth_hex, signer_pubkey_hex: None,
         }
     };

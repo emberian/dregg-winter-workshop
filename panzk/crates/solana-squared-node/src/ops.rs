@@ -202,7 +202,8 @@ pub fn run(ops: Ops) -> Result<(), String> {
             print_json(&json!({
                 "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
                 "last_batch_hex": hex::encode(s.last_batch), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
-                "operator": Pubkey::new_from_array(s.staker).to_string(), "bonded": s.bonded, "unbonding": s.unbonding, "staked_in_all": s.staked,
+                "staked": s.staked, "operator": Pubkey::new_from_array(m.operator_pubkey()?).to_string(), "bonded": s.bonded, "unbonding": s.unbonding, "released_at": (s.unbonding != 0).then_some(s.release_slot),
+                "convicted": s.convicted,
                 "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": (s.wind_slots != 0).then(|| s.last_settled_slot.saturating_add(s.lease_slots).saturating_add(s.wind_slots)),
                 "entries": s.deposits_total_count, "entries_taken_in": s.inbox, "entries_waiting": s.pending_deposits.len(), "lamports_waiting": waiting,
                 "escaped": s.escaped, "reclaimed": s.reclaimed,

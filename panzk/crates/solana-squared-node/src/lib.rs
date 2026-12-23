@@ -5,14 +5,18 @@
 //! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network;
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
+//! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
 pub mod book;
 pub mod bootstrap;
 pub mod cli;
+mod confine;
 pub mod config;
 pub mod core;
 pub mod deploy;
+pub mod faucet;
+pub mod front;
 pub mod health;
 pub mod journey;
 pub mod l1;

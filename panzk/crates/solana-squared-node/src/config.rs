@@ -140,6 +140,9 @@ pub struct NetworkManifest {
     pub l1_rpc_url: String,
     pub sequencer_url: String,
     pub light_client_url: String,
+    /// Where wallets reach the light client from outside, if that is another address: `<url>/state` and the rest.
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Where watchtowers take gossiped promises. They need no address here to watch L1.
     #[serde(default)]
     pub watchtower_urls: Vec<String>,
@@ -335,7 +338,7 @@ impl NetworkManifest {
         Ok(serde_json::json!({
             "name": self.name,
             "rpc": self.l1_rpc_url,
-            "sequencer": self.light_client_url,
+            "sequencer": self.public_url.as_ref().unwrap_or(&self.light_client_url),
             "bridge": hex::encode(bridge),
             "vault": hex::encode(vault),
             "chain": hex::encode(step_chain.digest()),
@@ -344,6 +347,8 @@ impl NetworkManifest {
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
+            // A proof that L1 checks has room for the signatures of one-time keys, and for none of a claim beside it.
+            "oneTime": matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
         }))
     }
 }
@@ -437,6 +442,10 @@ pub struct RoleConfig {
     pub poll_interval_ms: u64,
     #[serde(default = "default_round_timeout_ms")]
     pub round_timeout_ms: u64,
+    /// The sequencer's: how long a batch stays open after the first request in it, and as long again for each batch that waits for L1. Each costs a proof and its
+    /// fees there, and requests that come together share one.
+    #[serde(default = "default_gather_ms")]
+    pub gather_ms: u64,
     #[serde(default)]
     pub auth_token: Option<String>,
     /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).
@@ -467,6 +476,10 @@ fn default_poll_ms() -> u64 {
 
 fn default_round_timeout_ms() -> u64 {
     1_500
+}
+
+fn default_gather_ms() -> u64 {
+    200
 }
 
 impl RoleConfig {

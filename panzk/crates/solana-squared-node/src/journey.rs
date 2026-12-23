@@ -20,7 +20,7 @@ use crate::book::flows_of;
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, RoleConfig, load_secret_32, write_secret_0600};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::wire::{BinReader, MempoolAction, PeerId, WireMsg, decode_availability, encode_onetime_sig, read_op_cert};
+use crate::wire::{BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert};
 
 const COMMITMENT: Root = [1, 0, 0, 0];
 /// Lamports paid in, paid on, and taken out.
@@ -168,7 +168,7 @@ impl Journey {
             let before = narrow(&a.commitment).ok_or("a commitment")?;
             let leg = Claim::Leg { tx, key: k.account(), commitment: COMMITMENT, moves: Moves::lamports(n), before, vk: k.keys.vk(), nonce: a.nonce, slot };
             let signature = k.keys.sign(a.nonce, &leg.digest(&inst).ok_or("a leg")?).ok_or("no one-time key is left")?;
-            Ok(hex::encode(encode_onetime_sig(&signature)))
+            Ok(hex::encode(signature.to_bytes()))
         };
         let mut auth = vec![sign(from, -n)?];
         if let Some(t) = to {
@@ -180,6 +180,7 @@ impl Journey {
             from_new_commitment: COMMITMENT,
             to: to.map(User::account),
             to_new_commitment: to.map(|_| COMMITMENT),
+            to_new_vk: None,
             exit_recipient_hex: to.is_none().then(|| hex::encode(above)),
             lamports,
             asset: NATIVE,

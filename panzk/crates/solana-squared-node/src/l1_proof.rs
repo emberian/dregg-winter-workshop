@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What L1 will say of a batch's proof, said on this machine.
 //!
-//! A prover is not trusted, and L1 charges for a proof before it refuses it: tens of transactions of upload, and then the seat's lease runs
-//! while the operator sends the same words again. So the sequencer runs the vault program's own check ([`machine`], [`settle`]) on a proof
+//! A prover is not trusted, and L1 charges for a proof before it refuses it: tens of transactions of upload, and then the
+//! batch waits while the same words are sent again. So the sequencer runs the vault program's own check ([`machine`], [`settle`]) on a proof
 //! before it keeps it, against the header the proof is to settle.
 
 use dsig_solana_wire::bridge_vault::Header;

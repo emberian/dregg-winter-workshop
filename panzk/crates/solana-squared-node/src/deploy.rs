@@ -75,6 +75,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         span_batch_target: 1,
         poll_interval_ms: 100,
         round_timeout_ms: 1_500,
+        gather_ms: 200,
         auth_token: None,
         prover_keys: vec![],
         risk: Default::default(),

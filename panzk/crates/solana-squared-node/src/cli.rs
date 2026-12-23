@@ -95,6 +95,9 @@ pub enum Commands {
         /// The stakes of many producers in least bonds, as `50,20,15,10,5`: each makes batches in the slots it wins. Without it the operator makes them all.
         #[arg(long, value_delimiter = ',')]
         producers: Vec<u64>,
+        /// Where wallets outside reach the network, as they write it: `https://<host>/node`.
+        #[arg(long)]
+        public_url: Option<String>,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -146,6 +149,32 @@ pub enum Commands {
         route: PathBuf,
         #[arg(long, default_value = "127.0.0.1:18990")]
         bind_addr: String,
+    },
+    /// Serve strangers: a built web app at `/`, and under `/node` what a browser needs of a network's light client and its faucet, with limits. It holds no key.
+    Front {
+        /// [`crate::front::FrontConfig`] in TOML.
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Give test lamports to accounts of a network that ask, once each: from a key of its own, on L1. The front passes requests on to it.
+    Faucet {
+        #[arg(long)]
+        network: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Where it writes whom it paid.
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:18991")]
+        bind_addr: String,
+        /// Lamports for the account in the ledger, and for its address on L1.
+        #[arg(long, default_value_t = 20_000_000)]
+        here: u64,
+        #[arg(long, default_value_t = 3_000_000)]
+        above: u64,
+        /// Payments in a day.
+        #[arg(long, default_value_t = 50)]
+        daily: usize,
     },
     /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server loaded with real `solana_squared_sbf.so`.
     L1Server {
@@ -288,7 +317,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -304,6 +333,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 pool: !no_pool,
                 slot_orders,
                 producers,
+                public_url,
                 lease_slots,
                 unbond_slots,
                 slot_len,
@@ -349,6 +379,13 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 eprintln!("serving http://{bind_addr} through the relays");
                 crate::onion::run_gateway(listener, client).await
             })
+        }
+        Commands::Front { config } => {
+            let text = fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
+            crate::front::run(toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?)
+        }
+        Commands::Faucet { network, key_file, ledger, bind_addr, here, above, daily } => {
+            runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily }))
         }
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
@@ -485,6 +522,8 @@ pub struct KeygenOptions {
     pub slot_orders: bool,
     /// The stakes of many producers, in least bonds, who then make the batches in the slots they win. Empty: the operator makes them all.
     pub producers: Vec<u64>,
+    /// Where wallets outside reach the network.
+    pub public_url: Option<String>,
 }
 
 impl KeygenOptions {
@@ -512,6 +551,7 @@ impl KeygenOptions {
             pool: true,
             slot_orders: false,
             producers: vec![],
+            public_url: None,
         }
     }
 }
@@ -745,6 +785,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         l1_rpc_url: o.l1_rpc_url.clone().unwrap_or_else(|| url(ports.l1())),
         sequencer_url: url(ports.of(RoleKind::Sequencer, 0)),
         light_client_url: url(ports.of(RoleKind::LightClient, 0)),
+        public_url: o.public_url.clone(),
         watchtower_urls: vec![url(ports.of(RoleKind::Watchtower, 0))],
         members: (0..n)
             .map(|i| MemberManifestEntry {

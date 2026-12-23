@@ -31,7 +31,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::{
-    BatchZk, HiddenBatch, Moves, ProvingTape, Root, Signature as OneTimeSig,
+    BatchZk, HiddenBatch, Moves, ProvingTape, Root,
 };
 use panzk_zkvm::solana_squared::vault::VaultProof;
 use panzk_zkvm::solana_squared::{Account, Deposit};
@@ -1431,35 +1431,6 @@ pub fn decode_settled_step_batch(b: &[u8]) -> Option<panzk_zkvm::solana_squared:
     })
 }
 
-pub fn encode_onetime_sig(s: &OneTimeSig) -> Vec<u8> {
-    let mut w = BinWriter::with_capacity(17_000);
-    w.u32(s.pairs.len() as u32);
-    for (x, y) in &s.pairs {
-        w.root(x);
-        w.root(y);
-    }
-    w.u32(s.path.len() as u32);
-    for p in &s.path {
-        w.root(p);
-    }
-    w.finish()
-}
-
-pub fn decode_onetime_sig(b: &[u8]) -> Option<OneTimeSig> {
-    let mut r = BinReader::new(b);
-    let np = r.u32()? as usize;
-    if np > 512 {
-        return None;
-    }
-    let pairs = (0..np).map(|_| Some((r.root()?, r.root()?))).collect::<Option<Vec<_>>>()?;
-    let nl = r.u32()? as usize;
-    if nl > 64 {
-        return None;
-    }
-    let path = (0..nl).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
-    r.is_empty().then_some(OneTimeSig { pairs, path })
-}
-
 // ============================================================================
 // High-Level Node Protocol, Mempool, Prover Queue & Wallet Gateway Messages
 // ============================================================================
@@ -1493,12 +1464,15 @@ pub enum MempoolAction {
         from_new_commitment: Root,
         to: Option<Root>,
         to_new_commitment: Option<Root>,
+        /// The receiver has no account: it is made first, under this key and in the state `to_new_commitment`.
+        #[serde(default)]
+        to_new_vk: Option<Root>,
         exit_recipient_hex: Option<String>,
         lamports: u64,
         asset: u64,
         token_amount: u64,
         fee: u64,
-        /// Either `encode_onetime_sig` hex or 64-byte Ed25519 signature hex (+ `signer_pubkey_hex`).
+        /// Either `step::Signature::to_bytes` in hex or 64-byte Ed25519 signature hex (+ `signer_pubkey_hex`).
         auth_hex: String,
         signer_pubkey_hex: Option<String>,
     },

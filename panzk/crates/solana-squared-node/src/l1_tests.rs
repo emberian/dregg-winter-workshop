@@ -445,8 +445,11 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     {
         use crate::l1_proof::{Claimed, Words, check};
         let s = l.observe_vault().unwrap();
-        let (place, deposits) = (s.place(l.vault_address, h.tip).unwrap(), [Crossing::value(root_of(&A), 20_000_000)]);
-        let (others, paid) = ([Crossing::value(root_of(&A), 20_000_001)], [exits[0].crossing()]);
+        let place = s.place(l.vault_address, h.tip).unwrap();
+        // As the batch has it: with who gets it back.
+        let taken = |n| [panzk_zkvm::solana_squared::Deposit::value(n, solana_key(&A)).crossing().unwrap()];
+        let deposits = taken(20_000_000);
+        let (others, paid) = (taken(20_000_001), [exits[0].crossing()]);
         let good = Words { key: &vk_words, book: &programs.book, proof: &proof_words };
         let of = Claimed { header: &h, place: &place, inbox: s.inbox, deposits: &deposits, exits: &paid, leaves_claims: false };
         let began = std::time::Instant::now();
