@@ -30,7 +30,8 @@ Over a hash drawn at random each is as unlikely as a collision: for a schedule o
 * `not_derivable_of_gone`: the secret of an erased place the producer did not lead cannot be built so, nor the value of a
   chain below the digit the producer signed on.
 * `erased_slot_closed`: so a reader's check of an opening of an erased place the producer did not lead, to the key's root,
-  is in no such run.
+  is in no such run. `erased_secret_unseen`: nor is any call handed that place's secret, so nobody computes the producer's
+  output for a slot it did not lead.
 * `signed_slot_closed`: nor is a check of a signature of another message under the one-time key of an erased place the producer
   did lead.
 
@@ -477,6 +478,19 @@ theorem erased_slot_closed {n : Nat} {led : Nat → Prop} {shown : Nat → Nat �
   have der := seen_is_derivable (fun _ => view_sched) nc nl ng leafCall (.inl rfl) (.rho hr) eρ
   exact not_derivable_of_gone der (.rho hr hn hled)
 
+/-- **Nobody computes with the secret of a slot the producer did not lead.** In a run with none of the three findings no call is
+handed the secret of an erased place the producer did not lead. The producer's output for that slot under a seed is the hash of
+that secret with the seed's block, so no call of the run returns it as such: the outputs of the slots a producer did not lead
+stay as unknown as they were. -/
+theorem erased_secret_unseen {n : Nat} {led : Nat → Prop} {shown : Nat → Nat → Nat} {p : Nat}
+    (nc : ¬ Coincide A k d) (nl : ¬ Lands A k d calls) (ng : ¬ Guess A k d (View d n led shown) calls)
+    (hn : p < n) (hled : ¬ led p) (hp : p < 2 ^ d) {c : D × D} (hc : c ∈ calls) :
+    c.1 ≠ eval A k (rho T (leafSeed T d .key 0 p) p) ∧ c.2 ≠ eval A k (rho T (leafSeed T d .key 0 p) p) := by
+  have hr : Reach T ⟨d, 0, .key⟩ ⟨0, p, leafSeed T d .key 0 p⟩ := leaf_reach (A := T) d Term.key 0 p Reach.root (Nat.zero_le _) (by omega)
+  have no : ∀ u, (u = c.1 ∨ u = c.2) → u ≠ eval A k (rho T (leafSeed T d .key 0 p) p) := fun u hu e =>
+    not_derivable_of_gone (seen_is_derivable (fun _ => view_sched) nc nl ng hc hu (.rho hr) e.symm) (.rho hr hn hled)
+  exact ⟨no _ (.inl rfl), no _ (.inr rfl)⟩
+
 /-! ## A reader's check of a signature -/
 
 variable (A) in
@@ -653,6 +667,6 @@ theorem free_erased_slot_needs_guess {d n : Nat} {led : Nat → Prop} {shown : N
   ((erased_slot_closed hn hled hp hl leafCall pathCalls opens).resolve_left (free_no_coincide d)).resolve_left (free_no_lands d calls)
 
 #assert_std_axioms Sched.children view_sched not_derivable_of_gone seen_is_derivable climb_opens opening_shows erased_slot_closed
-  walk_back fold_gathered lower_digit signed_slot_closed free_no_coincide free_no_lands free_erased_slot_needs_guess
+  erased_secret_unseen walk_back fold_gathered lower_digit signed_slot_closed free_no_coincide free_no_lands free_erased_slot_needs_guess
 
 end PanZk.Zkvm.Samasika.Keys

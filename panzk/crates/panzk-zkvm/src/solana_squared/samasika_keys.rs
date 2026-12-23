@@ -13,6 +13,11 @@
 //! learns everything a producer keeps cannot, from then on, open an erased place the producer did not lead, nor sign another
 //! block at one it did, except by a coincidence of the hash that can be written down.
 //!
+//! **When.** A producer takes a place's seed when its slot comes, sees whether the slot is won, makes the block's seal if it is, and
+//! drops the seed before the block leaves the process. So whoever learns a producer's memory the moment its block is out finds
+//! no seed of that slot: the corruption the protocol's model allows (ePrint 2020/352 section 7, after Praos) is of a producer
+//! that has published and erased. A slot that is not won is erased the same way, at the same time.
+//!
 //! **What is not secret.** The digests of the key's tree are public ([`KeyTree`]). A producer keeps the digests at one height,
 //! and every digest of the chunk the clock is in, made while that chunk's seeds were whole: the leaves of erased places cannot
 //! be made again, and the places after them still need them as siblings.
