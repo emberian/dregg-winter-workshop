@@ -218,7 +218,8 @@ def levelB (n d a : Nat) : Nat := (a + ceilSqrt (d * n) + 1) / 2 - 1
 (`level_bound`): `none` unless every hypothesis holds (`a <= n <= 2^64`, `d + 1 < B < a`,
 `B^2 > n (d + 1)`, `M >= 1` and (4.5)); otherwise the `N` with `eps <= N / q^2`:
 `N = l_B q + D^2 + ceil(4 d^2 M^2 D^3 n^2 / (a - B)^2)`,
-`l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))` (`max(q, C(n, 2)) = q` as `n <= 2^64`). -/
+`l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))`, at `q = 2^logField`, where
+`max(q, C(n, 2)) = q` as `n <= 2^64`. `levelBoundAt` is the bound at another width. -/
 def levelBound (n d a m bigD : Nat) : Option Nat :=
   if n < a ∨ 2 ^ 64 < n then none
   else if ¬ IsCeilSqrt (d * n) (ceilSqrt (d * n)) then none
@@ -265,12 +266,14 @@ def proximity (w r f c m bigD : Nat) : Option (Nat × Nat) :=
     | some l, some mca => some (l, mca)
     | _, _ => none
 
-/-- Theorem 4.10's numerator `N` (`eps <= N / q^2`) at `q = 2^logF`: `levelBound`'s, whose `l_B q`
-term is taken at `2^logField`, with that term at `2^logF`. -/
+/-- Theorem 4.10's numerator `N` (`eps <= N / q^2`) at `q = 2^logF`: `levelBound`'s, whose
+`l_B max(q, C(n, 2))` term is `l_B 2^logField`, with that term at `2^logF`. The maximum is kept:
+it is `2^logF` from `logF = 128` on (`levelBoundAt_wide`, as `n <= 2^64`), and `C(n, 2)` where a
+narrower field has fewer elements than the domain has pairs. -/
 def levelBoundAt (logF n d a m bigD : Nat) : Option Nat := do
   let big ← levelBound n d a m bigD
   let lB ← johnsonList n (levelB n d a) (d + 1)
-  return big - lB * 2 ^ logField + lB * 2 ^ logF
+  return big - lB * 2 ^ logField + lB * max (2 ^ logF) (n * (n - 1) / 2)
 
 /-- `sum_(j = 1)^k N_j` at `q = 2^logF`, when every level's bound exists: the folds' MCA numerator
 over a challenge field of `logF` bits. -/
@@ -305,15 +308,47 @@ theorem johnsonList_of_levelBound {n d a m bigD big : Nat} (h : levelBound n d a
         exact Nat.le_add_right_of_le (Nat.le_add_right _ _)
   · cases h
 
-theorem levelBoundAt_320 (n d a m bigD : Nat) : levelBoundAt 320 n d a m bigD = levelBound n d a m bigD := by
+/-- A level bound that exists is at a domain of at most `2^64` points. -/
+theorem le_of_levelBound {n d a m bigD big : Nat} (h : levelBound n d a m bigD = some big) : n ≤ 2 ^ 64 := by
+  unfold levelBound at h
+  dsimp only at h
+  split at h
+  · cases h
+  · omega
+
+/-- `max(q, C(n, 2)) = q` at `q = 2^logF`, `128 <= logF`, for a domain of at most `2^64` points. -/
+theorem max_pow_pairs {logF n : Nat} (hF : 128 ≤ logF) (hn : n ≤ 2 ^ 64) :
+    max (2 ^ logF) (n * (n - 1) / 2) = 2 ^ logF := by
+  have h1 : n * (n - 1) ≤ 2 ^ 64 * 2 ^ 64 := Nat.mul_le_mul hn (Nat.le_trans (Nat.sub_le n 1) hn)
+  have h2 : (2 : Nat) ^ 64 * 2 ^ 64 = 2 ^ 128 := by rw [← Nat.pow_add]
+  have h3 : (2 : Nat) ^ 128 ≤ 2 ^ logF := Nat.pow_le_pow_right (by decide) hF
+  exact Nat.max_eq_left (Nat.le_trans (Nat.div_le_self _ _) (Nat.le_trans (h2 ▸ h1) h3))
+
+/-- **From 128 bits on the numerator is `C + l_B 2^logF`**: where the level bound exists,
+`max(q, C(n, 2)) = q` and `levelBoundAt` is `levelBound` with its `l_B 2^logField` at `2^logF`. -/
+theorem levelBoundAt_wide {logF n d a m bigD big lB : Nat} (hF : 128 ≤ logF)
+    (h : levelBound n d a m bigD = some big) (hj : johnsonList n (levelB n d a) (d + 1) = some lB) :
+    levelBoundAt logF n d a m bigD = some (big - lB * 2 ^ logField + lB * 2 ^ logF) := by
   unfold levelBoundAt
+  simp only [h, hj, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+    max_pow_pairs hF (le_of_levelBound h)]
+
+/-- **A narrow field pays for the domain's pairs**: below `2^logF = C(n, 2)` the numerator's list
+term is `l_B C(n, 2)`, above the `l_B 2^logF` a bound without the maximum would give. -/
+theorem levelBoundAt_narrow {logF n d a m bigD big lB : Nat} (hF : 2 ^ logF ≤ n * (n - 1) / 2)
+    (h : levelBound n d a m bigD = some big) (hj : johnsonList n (levelB n d a) (d + 1) = some lB) :
+    levelBoundAt logF n d a m bigD = some (big - lB * 2 ^ logField + lB * (n * (n - 1) / 2)) := by
+  unfold levelBoundAt
+  simp only [h, hj, Option.bind_eq_bind, Option.bind_some, Option.pure_def, Nat.max_eq_right hF]
+
+theorem levelBoundAt_320 (n d a m bigD : Nat) : levelBoundAt 320 n d a m bigD = levelBound n d a m bigD := by
   cases h : levelBound n d a m bigD with
-  | none => rfl
+  | none => unfold levelBoundAt; rw [h]; rfl
   | some big =>
     obtain ⟨lB, hj, hle⟩ := johnsonList_of_levelBound h
-    simp only [Option.bind_eq_bind, Option.bind_some, hj, Option.pure_def, Option.some.injEq]
-    show big - lB * 2 ^ 320 + lB * 2 ^ 320 = big
-    exact Nat.sub_add_cancel hle
+    have e : levelBoundAt 320 n d a m bigD = some (big - lB * 2 ^ logField + lB * 2 ^ logField) :=
+      levelBoundAt_wide (logF := logField) (by decide) h hj
+    rw [e, Nat.sub_add_cancel hle]
 
 /-- The bound at `q = 2^logF` exists exactly when Theorem 4.10's hypotheses hold, whatever `logF`. -/
 theorem levelBoundAt_isSome (logF n d a m bigD : Nat) :
@@ -374,6 +409,7 @@ theorem ceilSqrt_samples :
   decide +kernel
 
 #assert_std_axioms remark_5_3_instance ceilSqrt_samples interpolationHolds_isSome_eq_sums levelBoundAt_320
-  mcaSumAt_320 johnsonList_of_levelBound levelBoundAt_isSome mcaSumAt_isSome
+  mcaSumAt_320 johnsonList_of_levelBound levelBoundAt_isSome mcaSumAt_isSome le_of_levelBound max_pow_pairs
+  levelBoundAt_wide levelBoundAt_narrow
 
 end Dsig.ConcreteSecurity.BinPcsAffine

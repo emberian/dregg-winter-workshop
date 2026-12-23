@@ -232,6 +232,7 @@ import Dsig.Spine.ClaimBatch
 import Dsig.Spine.CarriedMatrixClaim
 import Dsig.Spine.Tiling
 import Dsig.ConcreteSecurity.Audit
+import Dsig.ConcreteSecurity.BinPcsAudit
 import Dsig.Sheetpan.Regions
 import Dsig.Sheetpan.RegionSem
 import Dsig.Sheetpan.PinGate

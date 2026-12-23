@@ -8,7 +8,8 @@ import Dsig.ConcreteSecurity.WhirShipped
 
 `#concrete_security_audit` takes labelled theorem names and prints, for each: the universally
 quantified variables, the premises, the conclusion, the *named hypotheses* among the premises
-(a premise whose head constant has a docstring starting `**Named hypothesis`), and `axioms: std`
+(a premise whose head constant, under any binders of its own as in `∀ η α, H …`, has a docstring
+starting `**Named hypothesis`), and `axioms: std`
 once `Dsig.Tactics.StdAxioms.ensureStdAxioms` has checked the proof's axioms. With `with_sets e`, `e` a
 `List String`, it also prints the parameter sets the theorem ranges over.
 
@@ -23,9 +24,12 @@ namespace Dsig.ConcreteSecurity.Audit
 open Lean Elab Command Meta
 
 
+/-- The head constant of a premise, under its own leading binders. -/
+def premiseHead (ty : Expr) : Expr := ty.getForallBody.getAppFn
+
 /-- Whether a premise is one of the named literature hypotheses. -/
 def isNamedHypothesis (ty : Expr) : MetaM Bool := do
-  let .const n _ := ty.getAppFn | return false
+  let .const n _ := premiseHead ty | return false
   let some doc ← findDocString? (← getEnv) n | return false
   return (doc.splitOn "**Named hypothesis").length > 1
 
@@ -52,7 +56,7 @@ def report (label : String) (name : Name) (sets : Option (List String)) : MetaM 
       let ty ← inferType x
       if ← isProp ty then
         if ← isNamedHypothesis ty then
-          named := named.push (toString ty.getAppFn.constName!)
+          named := named.push (toString (premiseHead ty).constName!)
         premises := premises.push (← oneLine ty)
       else
         vars := vars.push s!"({← oneLine x} : {← oneLine ty})"
