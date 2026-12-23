@@ -228,9 +228,8 @@ elements is built with five variables bound. The proof is the same bytes. One ru
 The peak is again what it was without the check, so it is elsewhere in the prover. The message of `e3836b577` says 19.3 GB: that run was swapping, and the figure
 leaves out what was swapped. Parts the change does not touch differ by seconds between the runs, so the check's own time says more than the whole's.
 
-**These measurements are of tables that are not yet a real batch's whole check.** The emitter now writes the whole (the runs, the claim batch, the
-opening, the transcript's calls and the trees': 226,037 rows on a shape of `large` at the opening below, `2^18`), and the program checks the hashing
-rows; a real batch has not been proved and settled through it: see the end of this note.
+**The measurements of this section before the real batch's are of made-up circuits of the same size.** The real one is above; it has not been
+settled by a vault through the node yet: see the end of this note.
 
 **The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
 machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
@@ -361,21 +360,14 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 
 ## What is left for the real one
 
-1. **A real batch through the whole.** The pieces are landed and have not met on one proof. The binary proof for the last proof is made on the
-   native wire (the word duplex and `TurboSHAKE256` at 12 rounds; `Common128`, rate `2^-8`, folds 6, 5, 5, paths to a canopy: 29 queries, 3,549
-   permutations for `large`, 16 s and 3 GB of binary prover; `step/last_wire.rs`), with shape files of its own opening, so the header the rows pin is that
-   proof's. Every call is rows of the table: the state after theta of each round, of bits, 26 rows a permutation and 27 a call
-   (`Dsig.LastProof.KeccakTable`, `KeccakSponge`), under one sum-check over cells of 116 terms and degree six with 42 reads of the table
-   (`Hashed.AcceptsH.hash`), which the prover and the program have. The opening is among the emitted programs
-   (`PanZk.Zkvm.TransparentOpeningWhole`, `openingWhole_accepts`: it takes nothing as given but the claim): about 39,000 rows, of which the folds,
-   agreement and last polynomial are 16,600, the weight at the end and the rounds 9,500, routing digests up the trees 6,300 and choosing a path's end
-   among a canopy's 3,700. To do: fill the table from one real proof's streams (the first time the gates meet a native proof), prove at `2^18` rows
-   with the hashing's check, settle in LiteSVM. One thing stands in the way that is not the last proof's: the runs' transcript in Rust is ahead of the
-   Lean steps (one inner sum-check for all regions), so a shape made from today's Rust is refused by the emitter at the first run.
-2. **What the opening's equations mean.** `Opened` is tied to the binary verifier's own checks of an opening but for the queries
-   (`02c371008`); that a stage's folds are the verifier's `foldFiber`, and the stages' first points and the last polynomial's value the verifier's, is
-   tested against a model of the verifier and not proved.
-3. **Settlement by it** is built, for vaults that ask for it, behind a feature (below). It stays there until 1 is done.
+1. **A real batch settled by it at real size.** A real batch's whole check is proved and accepted on Solana (above): the binary proof made on the
+   native wire with shape files of its own opening, every call of its transcript and trees as rows under the hashing's sum-check, the opening among
+   the emitted programs. What has not run is the vault's settlement by that proof through the node (it runs today with a circuit of 400 rows), and a
+   room's shape directory for the last proof is not in the tree: the runs' transcript and the step book still move, and one test run re-records it.
+2. **What is taken, not proved.** `accepted_verifier`: an accepted last proof is of a binary proof that `binPcsVerifyAt` over `GF(2^192)` accepts,
+   query phase included, or the coins fell in a counted case. It takes the last proof's own opening as true of the table (WHIR over a prime field),
+   that the program computes the checks, and that the commitment a program holds is that of the rows Lean wrote.
+3. **The feature.** Settlement by it is built, for vaults that ask for it, behind the feature `last-proof` (above). It stays there until 1 is done.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
    rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*).
    The runs' transcript is the largest part of the hashing (1,646 of `large`'s 1,774 calls), so a shorter transcript is rows twice.
