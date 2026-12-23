@@ -158,6 +158,7 @@ session C1_Release in c1 = Consensus_Release_Base +
     C1_Challenge_Hop
     C1_NTRU_Hop
     C1_Secrecy
+    C1_Usable
 
 session Lattice_Assumptions in lattice = Consensus_Release_Libs +
   options [timeout = 900]
@@ -217,6 +218,7 @@ session MPC_Active in mpc_active = MPC_Adaptive +
     Proximity_Ext
     GF3329_Ext
     Late_Check
+    Assembled_Blind
     Complete_Unpacked
     Packed_Code_Session
 
@@ -240,6 +242,7 @@ session Function_Release in function_release = Consensus_Release_A +
     Function_Release_Malicious
     Function_Release_Malicious_Instance
     Function_Release_Check
+    Function_Release_Clamp
 
 session Release_E2E in e2e = MPC_Active +
   options [timeout = 1200]
@@ -329,3 +332,14 @@ session Game_Tools in tools = Consensus_Release_Libs +
   theories
     Game_Tools
     Game_Tools_Examples
+
+session Threshold_Signing in signing = Consensus_Coupling +
+  options [timeout = 900]
+  theories
+    Threshold_Signing
+
+session Shuffle_Security in shuffle = Consensus_Release_Libs +
+  options [timeout = 900]
+  theories
+    Shuffle_Mixing
+    Shuffle_Protocol
