@@ -24,8 +24,9 @@ batch's tickets.
    `tooth_round_free_tag_harvests_undecided_batch` (`FractalSolanaSquared`) is the case of shares that ride on votes.
 3. **The opening** (`opening_is_everyones`). Whoever opens a ciphertext makes it again from the key it finds and
    compares. Any two qualified sets of shares then give one plaintext, or none.
-4. **The settlement** (`blind_batch_is_a_kernel_batch`, `garbage_changes_nothing`, `blind_batch_conserves`). Fees are
-   charged first, by transactions everyone reads before the vote. An order that opens to nothing, or to an action the
+4. **The settlement** (`blind_batch_is_a_kernel_batch`, `garbage_changes_nothing`, `blind_batch_conserves`,
+   `opened_batch_is_a_kernel_batch`). Fees are charged first, by transactions everyone reads before the vote. A fee that does not run
+   all the same leaves its order out and stops nothing. An order that opens to nothing, or to an action the
    kernel refuses, leaves the state as it is. What is settled is a batch of the kernel like any other.
 -/
 
@@ -349,6 +350,65 @@ theorem garbage_changes_nothing (s : L2State) (fees : List (Action P)) (os os' :
     blindBatch cfg be s fees (os ++ none :: os') = blindBatch cfg be s fees (os ++ os') := by
   simp only [blindBatch, settleOrders, List.foldl_append, List.foldl_cons, settleOrder]
 
+/-- Charge the fee of each order, in their order. An order whose fee the kernel refuses is left out. -/
+def charge (s : L2State) : List (Action P × Option (Action P)) → L2State × List (Option (Action P))
+  | [] => (s, [])
+  | (f, o) :: l =>
+    match apply cfg be s f with
+    | some t => ((charge t l).1, o :: (charge t l).2)
+    | none => charge s l
+
+/-- What a node makes of a locked batch (`assemble`): the fees, then the orders that paid. A member need not have run the fees before it voted. -/
+def openedBatch (s : L2State) (l : List (Action P × Option (Action P))) : L2State := settleOrders cfg be (charge cfg be s l).1 (charge cfg be s l).2
+
+theorem charge_actions : ∀ (l : List (Action P × Option (Action P))) (s : L2State),
+    ∃ acts : List (Action P), acts.Sublist (l.map (·.1)) ∧ applyAll cfg be s acts = some (charge cfg be s l).1 ∧
+      (charge cfg be s l).2.Sublist (l.map (·.2))
+  | [], s => ⟨[], List.Sublist.refl _, rfl, List.Sublist.refl _⟩
+  | (f, o) :: l, s => by
+    cases h : apply cfg be s f with
+    | none =>
+      obtain ⟨acts, sub, e, os⟩ := charge_actions l s
+      refine ⟨acts, sub.cons _, ?_, ?_⟩
+      · simpa only [charge, h] using e
+      · simpa only [charge, h, List.map_cons] using List.Sublist.cons o os
+    | some t =>
+      obtain ⟨acts, sub, e, os⟩ := charge_actions l t
+      refine ⟨f :: acts, sub.cons_cons _, ?_, ?_⟩
+      · simpa only [applyAll, h, charge] using e
+      · simpa only [charge, h, List.map_cons] using List.Sublist.cons_cons o os
+
+/-- **A locked batch always settles**, whatever fees and orders it has: it is a batch of the kernel, of some of the fees and then some of
+the orders. So no fee that turns out not to run leaves its number without a batch. -/
+theorem opened_batch_is_a_kernel_batch (s : L2State) (l : List (Action P × Option (Action P))) :
+    ∃ paid acts : List (Action P), paid.Sublist (l.map (·.1)) ∧ acts.Sublist ((l.map (·.2)).filterMap id) ∧
+      applyAll cfg be s (paid ++ acts) = some (openedBatch cfg be s l) := by
+  obtain ⟨paid, sub, e, os⟩ := charge_actions cfg be l s
+  obtain ⟨acts, sub', e'⟩ := settled_orders_are_actions cfg be (charge cfg be s l).2 (charge cfg be s l).1
+  exact ⟨paid, acts, sub, sub'.trans (os.filterMap id), by rw [applyAll_append, e]; exact e'⟩
+
+/-- **An order that does not pay does nothing**: the batch is the one without it. -/
+theorem unpaid_order_changes_nothing (s : L2State) {f : Action P} (h : apply cfg be s f = none) (o : Option (Action P))
+    (l : List (Action P × Option (Action P))) : openedBatch cfg be s ((f, o) :: l) = openedBatch cfg be s l := by
+  simp only [openedBatch, charge, h]
+
+/-- Where every fee runs it is `blindBatch`. -/
+theorem opened_batch_of_paid : ∀ (l : List (Action P × Option (Action P))) {s s₁ : L2State}, applyAll cfg be s (l.map (·.1)) = some s₁ →
+    blindBatch cfg be s (l.map (·.1)) (l.map (·.2)) = some (openedBatch cfg be s l) := by
+  have all : ∀ (l : List (Action P × Option (Action P))) {s s₁ : L2State}, applyAll cfg be s (l.map (·.1)) = some s₁ → charge cfg be s l = (s₁, l.map (·.2)) := by
+    intro l
+    induction l with
+    | nil => intro s s₁ h; cases h; rfl
+    | cons x l ih =>
+      intro s s₁ h
+      obtain ⟨f, o⟩ := x
+      simp only [List.map_cons, applyAll] at h
+      cases e : apply cfg be s f with
+      | none => rw [e] at h; cases h
+      | some t => rw [e] at h; simp only [charge, e, ih h, List.map_cons]
+  intro l s s₁ h
+  simp only [blindBatch, h, Option.map_some, openedBatch, all l h]
+
 /-- Of every asset, a blind batch changes what the ledger holds by what the vault took in and paid out. -/
 theorem blind_batch_conserves {s s' : L2State} {fees : List (Action P)} {os : List (Option (Action P))}
     (h : blindBatch cfg be s fees os = some s') (a : Asset) :
@@ -378,7 +438,7 @@ theorem lane_injective {s s' r r' : Nat} (hr : r < 256) (hr' : r' < 256) (h : la
 #assert_std_axioms polka_unique lock_has_polka polka_after_lock one_lock_per_seq opened_was_locked unheld_shares
   no_cross_round_share_leak excluded_order_stays_sealed locked_batch_opens opening_is_everyones
   settled_orders_are_actions blind_batch_is_a_kernel_batch garbage_changes_nothing blind_batch_conserves
-  lane_injective tooth_key_without_round_opens_a_failed_proposal tooth_key_without_ticket_opens_an_excluded_order
+  charge_actions opened_batch_is_a_kernel_batch unpaid_order_changes_nothing opened_batch_of_paid lane_injective tooth_key_without_round_opens_a_failed_proposal tooth_key_without_ticket_opens_an_excluded_order
   tooth_without_the_lock_rule_two_batches_open tooth_unchecked_opening_splits_the_members
   tooth_a_wide_round_is_another_seqs_lane
 
