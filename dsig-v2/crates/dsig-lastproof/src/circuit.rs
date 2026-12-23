@@ -485,12 +485,15 @@ pub fn sample(k: usize, used: usize) -> (Circuit, Streams) {
 }
 
 /// The same gates over words that are hashed, by the rows after them: three calls of a transcript, the last two drawn from, and two messages of
-/// trees, of two blocks and of one. One more row has the words of the third stream.
+/// trees, of two blocks and of one, as often as the rows have room for. One more row has the words of the third stream.
 pub fn sample_hashed(k: usize, used: usize) -> (Circuit, Streams) {
     let mut next = random(k + 64);
-    let sponges = vec![Sponge { domain: 0x1a, blocks: vec![17, 9] }, Sponge { domain: 0x1b, blocks: vec![16] }];
-    let calls = vec![(16, false), (16, true), (13, true)];
-    let mut hashing = Hashing { base: used.next_multiple_of(64) as u32, rows: 0, lead: 0, calls, sponges };
+    let base = used.next_multiple_of(64);
+    // Six calls are 160 rows.
+    let times = ((1 << k) - base) / 170;
+    let sponges = (0..times).flat_map(|_| [Sponge { domain: 0x1a, blocks: vec![17, 9] }, Sponge { domain: 0x1b, blocks: vec![16] }]).collect();
+    let calls = [(16, false), (16, true), (13, true)].repeat(times);
+    let mut hashing = Hashing { base: base as u32, rows: 0, lead: 0, calls, sponges };
     hashing.rows = hashing.count() as u32;
     let [taken, drawn, trees] = hashing.places();
     let third = 32 * (hashing.base + hashing.rows);
