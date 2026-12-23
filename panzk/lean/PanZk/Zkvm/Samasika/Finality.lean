@@ -23,6 +23,12 @@ before it. That is all the safety of certificates rests on:
   lie on one chain. `conflicting_blocks_convict`: and while at most two thirds are, two certified blocks that do not
   convict more than a third of one table.
 
+**After a conviction** the convicted stake signs nothing more. It may also leave the total that a quorum is two thirds
+of: `Table.quorums_share_without`, two quorums of what was left of one table at two times, the later with no less
+convicted, still show that the stake convicted by then and the stake that signed both are more than a third of the
+whole table. So a table that lost a third to convictions certifies again by the rest, and conflicting statements cost
+what they did.
+
 **When a staker may sign.** A number that honest stakers split their one signature over never gets a quorum. So they
 first agree by two votes with a lock, the committee's of `BlindSequencing` weighted by stake (`Votes`, `Follows`,
 `one_lock`). A staker signs a statement whose blocks were each locked in their turn (`SignsLockedChain`); which
@@ -259,6 +265,47 @@ theorem quorum_of_seats_is_of_stakers (stake : ι → Nat) (l : List ι) (to : �
   omega
 
 end Behind
+
+/-! ## Stake that was convicted -/
+
+/-- More than two thirds of the stake that `c` does not mark: of what is left when the stake convicted so far is taken
+out of the total, its signatures counting for nothing. -/
+def Table.QuorumWithout (T : Table ι) (c s : ι → Bool) : Prop := 2 * (T.total - T.signed c) < 3 * T.signed s
+
+instance (T : Table ι) (c s : ι → Bool) : Decidable (T.QuorumWithout c s) := inferInstanceAs (Decidable (_ < _))
+
+/-- **Convicted stake may leave the total.** Let two sets of signers each be a quorum of what was left of one table when
+it was counted, the second no earlier than the first, so with no less convicted, and no convicted staker among either.
+Then the stake convicted by the second count, together with the stake that signed with both, is more than a third of the
+whole table. So two statements after one statement still cost more than a third of its table, and a table that lost a
+third to convictions certifies again by the rest. -/
+theorem Table.quorums_share_without {T : Table ι} {c₁ c₂ a b : ι → Bool}
+    (grow : ∀ i ∈ T.voters, c₁ i = true → c₂ i = true) (ca : ∀ i ∈ T.voters, a i = true → c₁ i = false)
+    (cb : ∀ i ∈ T.voters, b i = true → c₂ i = false) (qa : T.QuorumWithout c₁ a) (qb : T.QuorumWithout c₂ b) :
+    T.total < 3 * T.signed (fun i => c₂ i || (a i && b i)) := by
+  have h₁ := weight_and_or T.stake T.voters a b
+  have notc : ∀ i ∈ T.voters, (a i || b i) = true → c₁ i = false := fun i hi h => by
+    rcases Bool.or_eq_true_iff.mp h with h | h
+    · exact ca i hi h
+    · cases e : c₁ i with
+      | false => rfl
+      | true => exact absurd ((grow i hi e).symm.trans (cb i hi h)) (by decide)
+  have h₂ := weight_disjoint T.stake T.voters notc
+  have h₃ := weight_disjoint T.stake T.voters (a := c₂) (b := fun i => a i && b i) fun i hi h => by
+    cases hb : b i with
+    | false => simp
+    | true => exact absurd (h.symm.trans (cb i hi hb)) (by decide)
+  have h₄ := Nat.le_trans (weight_le_all T.stake T.voters fun i => (a i || b i) || c₁ i) T.total_ge
+  have h₅ := Nat.le_trans (weight_le_all T.stake T.voters c₂) T.total_ge
+  have h₆ := weight_mono T.stake grow
+  unfold Table.QuorumWithout Table.signed at *
+  omega
+
+/-- With nothing convicted it is `quorums_share`. -/
+theorem Table.quorumWithout_none {T : Table ι} (s : ι → Bool) : T.QuorumWithout (fun _ => false) s ↔ T.Quorum s := by
+  unfold Table.QuorumWithout Table.Quorum Table.signed
+  rw [weight_none]
+  exact Iff.rfl
 
 /-! ## Equal seats -/
 
@@ -961,7 +1008,7 @@ theorem after_certificate_quality (R : CertRun slot W delay upto) {s₁ s₂ now
 
 end Growth
 
-#assert_std_axioms weight_behind quorum_of_seats_is_of_stakers seat_quorum_is_stake_quorum stake_reaches_seats
+#assert_std_axioms weight_behind quorum_of_seats_is_of_stakers Table.quorums_share_without seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree locked_takes_the_number tooth_signing_a_vote_convicts ruled_never_convicted
   final_checked stakers_sign_one_statement after_certificate_quality
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
