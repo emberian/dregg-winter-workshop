@@ -304,15 +304,15 @@ theorem calls_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg
       t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
   obtain ⟨hc, hb⟩ := hc.split
   have hc := hc.chain
-  rw [← claims_of (P := List (Dg × Dg) × List Dg)] at root hc
+  rw [← claims_of (P := Sig × List Dg)] at root hc
   rw [root] at outs
-  have all : (calls.map (discharge (P := List (Dg × Dg) × List Dg) (layout args more))).all
+  have all : (calls.map (discharge (P := Sig × List Dg) (layout args more))).all
       (Discharge.ok (H := turbo) (withApps args more inst (sigBackend turbo D inst))) = true := by
     refine List.all_eq_true.2 fun d hd => ?_
     obtain ⟨c, mc, rfl⟩ := List.mem_map.1 hd
     classical
     exact decide_eq_true ⟨(ok c mc).2, (ok c mc).1, rfl, rfl⟩
-  have hashed : ∀ d ∈ calls.map (discharge (P := List (Dg × Dg) × List Dg) (layout args more)), d.Hashed turbo D inst := by
+  have hashed : ∀ d ∈ calls.map (discharge (P := Sig × List Dg) (layout args more)), d.Hashed turbo D inst := by
     intro d hd
     obtain ⟨c, mc, rfl⟩ := List.mem_map.1 hd
     exact ⟨Covers.chain fun a b h => hb a b (List.mem_flatMap.2 ⟨c, mc, h⟩), (fun _ _ _ _ _ h => nomatch h), (fun _ _ _ _ _ h => nomatch h)⟩
