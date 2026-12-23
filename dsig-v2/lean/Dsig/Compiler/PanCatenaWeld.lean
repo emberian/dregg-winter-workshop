@@ -1,39 +1,24 @@
 import Dsig.Piop.Core
 import Dsig.Category.HypergraphOptic
+import Dsig.Tactics.StdAxioms
 
-/-! # `Dsig.Compiler.PanCatenaWeld` — Pancake <-> Catena open-region-hypergraph weld
+/-! # A Pancake fragment and open regions, each lowered to the other
 
-Both arrows of the weld between a fragment of CakeML's Pancake (`panLang`) and the open region
-hypergraph IR that Catena/catgrad `.hex` models and Pancake functions are lowered into
-(`crates/dsig-hypergraph/src/pancake_catena_weld.rs` is the Rust side).
+Words are `Nat`s below `W64 = 2^64` with panLang's wrapping operations. The fragment of CakeML's
+Pancake (`PExp`, `PStmt`, evaluated with fuel by `evalPan`) and the regions `Region a b`, typed by
+their port counts, are those of `crates/dsig-hypergraph/src/pancake_catena_weld.rs`.
 
-1. **Words and helpers.** words are `Nat`s below `W64` with panLang's wrapping 64-bit `BOp`s. The prime field
-   `P = 2^61 - 2^54 + 1` is realised in Pancake by three helpers using only panLang operations
-   (low-word `*`, `+`, `-`, shifts, `<+`): `red64` (`red64_eq : red64 x = x % P`), `fpAdd`
-   (`fpAdd_eq`) and the 21-step radix-8 Horner multiplier `fpMul` (`fpMul_eq : fpMul a b = a * b % P`).
-   Their `PStmt` encodings are proved to compute the same values (`red64Stmt_spec`,
-   `fpAddStmt_spec`, `fpMulStmt_spec`).
-2. **Mini-Pancake.** `PExp`, `PStmt`, fuel-indexed `evalPan` (`while` consumes fuel, so
-   divergence is `none`), `Runs` (some fuel suffices; `evalPan_mono` makes every larger fuel
-   agree), and counted loops `forN` with the Hoare rule `forN_inv` and its functional corollary
-   `forN_iterate`.
-3. **Open region hypergraphs.** `Region a b` (intrinsically typed by port counts): `prim`,
-   `const`, `wire` (finite-function spiders: identity, swap, copy, discard), `seq`, `par`,
-   `gamma`, `theta`, the tensor boxes `matVec`/`hadamard`/`lut`, and `optic` boxes. Laws:
-   `seq_assoc`, `id_seq`/`seq_id`, `par_interchange`, `swap_swap`, `theta_add`,
-   `gamma_seq_natural`; on the field fragment `TReg` (over `Fp61`) the optic functor
-   `TReg.optic` satisfies the chain rule `optic_seq_rev` and the vector-Jacobian law
-   `TReg.vjp_adjoint` (`⟨dy, J dx⟩ = ⟨rev dy, dx⟩` for every term); `matVec_adjoint_modP` is
-   `⟨M x, q⟩ ≡ ⟨x, Mᵀ q⟩ (mod P)` on the word-level boxes.
-4. **Arrow (a)** `lowerPanToRegion_sound`: assignments, sequencing, conditionals and counted
-   loops over a `k`-variable environment run exactly as the region `lowerPanToRegion s : Region k k`.
-   **Arrow (b)** `emitRegionToPan_sound`: every region, emitted as Pancake over memory cells
-   (straight-line wiring, `if` for `gamma`, counted loops for `theta`, a `rows × cols` loop nest of
-   `fpMul`/`fpAdd` for `matVec`, an `fpMul` loop for `hadamard`, a guarded `load (tbase + idx)` for
-   `lut`), writes `Region.eval` into its output cells.
-5. **Falsifiers.** `checkShape` on the untyped mirror `URegion` is sound (`checkShape_sound`: an
-   accepted term never fails at runtime and has the inferred arity), and the `theorem`s exhibit a
-   misaligned boundary, a dropped/swapped `theta` carry and a `matVec` payload/shape mismatch.
+* Arithmetic modulo `P = 2^61 - 2^54 + 1` in panLang operations: `red64_eq`, `fpAdd_eq` and the
+  21-step radix-8 multiplier `fpMul_eq`, with the same for their programs (`red64Stmt_spec`,
+  `fpAddStmt_spec`, `fpMulStmt_spec`). `forN_inv` is the rule for counted loops.
+* `lowerPanToRegion_sound`: a program of assignments, conditionals and counted loops over `k`
+  variables leaves the values its region computes.
+* `emitRegionToPan_sound`: the program emitted for a region over memory cells writes the region's
+  outputs.
+* On the fragment `TReg` over `Fp61`, reverse-mode differentiation is the transpose of the derivative
+  (`TReg.vjp_adjoint`), and `TReg.toRegion_eval` ties it to word regions.
+* `URegion` is the untyped form the Rust builds. `checkShape_sound`: an accepted term runs without a
+  port error. `Region.toU_run`: the untyped form of a region runs to the region's value.
 -/
 namespace Dsig.Compiler.PanCatenaWeld
 
@@ -48,15 +33,14 @@ set_option autoImplicit false
 
 /-- `2^64`. -/
 def W64 : Nat := 18446744073709551616
-/-- `p61 = 2^61 - 2^54 + 1`. -/
+/-- The prime `p61 = 2^61 - 2^54 + 1`. -/
 def P : Nat := 2287828610704211969
 
 theorem W64_eq : W64 = 2 ^ 64 := by decide
 theorem P_eq : P = 2 ^ 61 - 2 ^ 54 + 1 := by decide
 theorem P_eq_p61 : P = p61 := rfl
 
-/-- The panLang word operations used by the weld (`asm$binop`, `ast$shift`, `cmp`, plus
-restoring unsigned `div`/`rem`). -/
+/-- Word operations: `asm$binop`, `ast$shift` and `cmp` of panLang, with unsigned division and remainder. -/
 inductive BOp where
   | add | sub | mul | div | rem | and | or | xor
   | shl (k : Nat) | lsr (k : Nat) | asr (k : Nat)
@@ -66,9 +50,9 @@ inductive BOp where
 /-- Alias for `BOp.shl` matching `PShift.lsl`. -/
 abbrev BOp.lsl : Nat → BOp := BOp.shl
 
-/-- Wrapping 64-bit semantics; comparisons return `1`/`0`; shifts ignore their second operand.
-`div`/`rem` match restoring unsigned 64-bit division (`WeldRegion.udiv`/`urem` and Rust `udivrem`):
-dividing by `0` gives quotient `W64 - 1` and remainder `a % W64`. `asr k` sign-extends from bit 63. -/
+/-- Wrapping 64-bit semantics. A comparison returns 1 or 0; a shift ignores its second operand; `asr`
+extends bit 63. Division by 0 gives `W64 - 1` and the remainder `a % W64`, as `WeldRegion.udiv` and
+`urem` and the Rust `udivrem` do. -/
 def evalBOp : BOp → Nat → Nat → Nat
   | .add, a, b => (a + b) % W64
   | .sub, a, b => (a % W64 + (W64 - b % W64)) % W64
@@ -129,6 +113,7 @@ theorem evalBOp_lt (op : BOp) (a b : Nat) : evalBOp op a b < W64 := by
 /-! ## 2. The Pancake fragment -/
 
 
+/-- Variables and memory, both total. -/
 structure State where
   vars : Nat → Nat
   mem : Nat → Nat
@@ -150,6 +135,7 @@ theorem setVar_ne (s : State) (x y : Nat) (v : Nat) (h : y ≠ x) : (s.setVar x 
 theorem store_ne (s : State) (a b : Nat) (v : Nat) (h : b ≠ a) : (s.store a v).mem b = s.mem b := by
   simp [State.store, h]
 
+/-- Expressions; `load` reads the cell at an address. -/
 inductive PExp where
   | const (n : Nat)
   | var (x : Nat)
@@ -166,6 +152,7 @@ def PExp.eval (s : State) : PExp → Nat
 /-- `base + var i`, an address computed in Pancake. -/
 def PExp.addr (base : Nat) (i : Nat) : PExp := .bin .add (.const base) (.var i)
 
+/-- Statements. -/
 inductive PStmt where
   | skip
   | assign (x : Nat) (e : PExp)
@@ -175,8 +162,8 @@ inductive PStmt where
   | while (c : PExp) (body : PStmt)
   deriving Repr
 
-/-- Fuel-indexed big-step semantics: every constructor consumes one unit of fuel; `none` is
-fuel exhaustion. `If`/`While` test `≠ 0` as in `panSem`. -/
+/-- Evaluation with fuel, one unit per constructor; `none` when it runs out. `ite` and `while` test for a
+nonzero condition, as `panSem` does. -/
 def evalPan : Nat → PStmt → State → Option State
   | 0, _, _ => none
   | _ + 1, .skip, s => some s
@@ -285,14 +272,13 @@ def seqList : List PStmt → PStmt
   | [] => .skip
   | st :: rest => .seq st (seqList rest)
 
-/-- Counted loop `i = 0; while i <+ n { body; i = i + 1; }`. -/
+/-- `i = 0; while i <+ n { body; i = i + 1 }`. -/
 def forN (i : Nat) (n : Nat) (body : PStmt) : PStmt :=
   .seq (.assign i (.const 0))
     (.while (.bin .ltu (.var i) (.const n)) (.seq body (.assign i (.bin .add (.var i) (.const 1)))))
 
-/-- Hoare rule for `forN`: an invariant `Inv k` holding at the head of iteration `k` (with the
-counter equal to `k`), preserved by `body` without touching the counter, holds after the loop
-with the counter equal to `n`. -/
+/-- If `Inv k` holds at the head of iteration `k`, with the counter at `k`, and the body preserves it and
+the counter, then after the loop `Inv n` holds and the counter is `n`. -/
 theorem forN_inv (i : Nat) (n : Nat) (body : PStmt) (hn : n < W64) (Inv : Nat → State → Prop)
     (step : ∀ k t, k < n → t.vars i = k → Inv k t →
       ∃ t', Runs body t t' ∧ t'.vars i = k ∧ Inv (k + 1) (t'.setVar i (k + 1)))
@@ -325,8 +311,7 @@ theorem forN_inv (i : Nat) (n : Nat) (body : PStmt) (hn : n < W64) (Inv : Nat �
   obtain ⟨s', hr, hs⟩ := loop n 0 (s.setVar i 0) (by omega) (by simp) h0
   exact ⟨s', runs_seq (runs_assign i (.const 0) s) (by simpa [PExp.eval] using hr), hs⟩
 
-/-- Functional corollary of `forN_inv`: a body that computes `F` on everything but the counter
-makes `forN i n body` compute the `n`-fold iterate. -/
+/-- `F` applied `n` times. -/
 def iterate {α : Type} (F : α → α) : Nat → α → α
   | 0, a => a
   | n + 1, a => iterate F n (F a)
@@ -343,6 +328,8 @@ theorem iterate_add {α : Type} (F : α → α) : ∀ (n m : Nat) (a : α),
   | n, m + 1, a => by
     rw [← Nat.add_assoc, iterate_succ', iterate_succ', iterate_add F n m a]
 
+/-- If the body applies `F` to a view of the state that does not see the counter, the loop applies it `n`
+times. -/
 theorem forN_iterate {α : Type} (i : Nat) (n : Nat) (body : PStmt) (hn : n < W64)
     (view : State → α) (F : α → α)
     (hview : ∀ t x v, x = i → view (t.setVar x v) = view t)
@@ -437,6 +424,7 @@ theorem fpMul_eq (a b : Nat) (ha : a < P) (hb : b < P) : fpMul a b = (a * b) % P
 macro "vsimp" : tactic =>
   `(tactic| simp (disch := omega) only [PExp.eval, PExp.addr, evalBOp, setVar_eq, setVar_ne, setVar_mem, store_vars, Nat.reducePow])
 
+/-- `dst = src % P`, with three scratch variables from `base`. -/
 def red64Stmt (base dst src : Nat) : PStmt :=
   .seq (.assign base (.bin (.lsr 61) (.var src) (.const 0)))
   (.seq (.assign (base + 1) (.bin .sub (.var src) (.bin (.shl 61) (.var base) (.const 0))))
@@ -467,7 +455,7 @@ theorem red64Stmt_spec (base dst src : Nat) (s : State) (hs : s.vars src < W64)
     · vsimp; womega
     · vsimp
 
-/-! ### Goal-directed (continuation) rules for straight-line code -/
+/-! ### Rules that execute one statement and continue -/
 
 theorem cps_skip {Q : State → Prop} {s : State} (h : Q s) : ∃ s', Runs .skip s s' ∧ Q s' :=
   ⟨s, runs_skip s, h⟩
@@ -533,6 +521,7 @@ def fpMulBody (base : Nat) : PStmt :=
   (.seq (.assign (base + 5) (.bin .add (.var (base + 2)) (.bin .mul (.var base) (.var (base + 3)))))
   (.seq (red64Stmt (base + 6) (base + 2) (base + 5)) .skip)))))
 
+/-- `dst = a * b % P`, with nine scratch variables from `base`. -/
 def fpMulStmt (base dst a b : Nat) : PStmt :=
   .seq (.assign base (.var a))
   (.seq (.assign (base + 1) (.bin (.shl 1) (.var b) (.const 0)))
@@ -617,19 +606,17 @@ theorem fpMulStmt_spec (base dst a b : Nat) (s : State) (ha : s.vars a < P) (hb 
     · simp only [setVar_mem, im]
     · vsimp; exact iv v h2
 
-/-! ## 4. Open region hypergraphs -/
+/-! ## 4. Regions -/
 
-/-- Natural-number sum over `Fin n` (same recursion as `finSum`). -/
+/-- The sum of `f` over `Fin n`. -/
 def nsum : (n : Nat) → (Fin n → Nat) → Nat
   | 0, _ => 0
   | n + 1, f => f ⟨0, Nat.zero_lt_succ n⟩ + nsum n (fun i => f ⟨i.1 + 1, Nat.succ_lt_succ i.2⟩)
 
-/-- Open region hypergraphs `a → b`, intrinsically typed by their boundary port counts.
-`wire f` is the spider/cospan wiring of an open hypergraph (output `j` reads input `f j`:
-identities, symmetries, copies and discards); `gamma t e` reads its predicate on the last
-port; `theta n body` runs `body` exactly `n` times on its loop carries; `matVec`/`hadamard`
-are `F_P` tensor boxes; `lut` is a Shout table read (`0` outside the table); `optic fwd rev`
-is a box whose forward leg is `fwd` and whose backward (VJP) leg is the region `rev`. -/
+/-- A region with `a` input and `b` output ports. `wire f` sends input `f j` to output `j`. `gamma t e` reads
+its condition on the last port. `theta n body` runs `body` `n` times. `matVec` and `hadamard` are modulo
+`P`. `lut` reads 0 outside its table. `optic fwd rev` evaluates as `fwd`; `rev` is carried for the reverse
+pass, and nothing here relates the two. -/
 inductive Region : Nat → Nat → Type where
   | prim (op : BOp) : Region 2 1
   | const (c : Nat) : Region 0 1
@@ -643,6 +630,7 @@ inductive Region : Nat → Nat → Type where
   | lut (table : List Nat) : Region 1 1
   | optic {a b : Nat} (fwd : Region a b) (rev : Region (a + b) a) : Region a b
 
+/-- The outputs of a region. -/
 def Region.eval : {a b : Nat} → Region a b → (Fin a → Nat) → (Fin b → Nat)
   | _, _, .prim op, v => fun _ => evalBOp op (v ⟨0, by decide⟩) (v ⟨1, by decide⟩)
   | _, _, .const c, _ => fun _ => c
@@ -663,7 +651,7 @@ def Region.idR (n : Nat) : Region n n := .wire id
 def Region.swapR (m n : Nat) : Region (m + n) (n + m) :=
   .wire fun j => if h : j.1 < n then ⟨m + j.1, by omega⟩ else ⟨j.1 - n, by omega⟩
 
-/-- Monoidal laws, as equalities of denotations. -/
+/-- Laws of composition, as equalities of evaluations. -/
 theorem seq_assoc {a b c d : Nat} (f : Region a b) (g : Region b c) (h : Region c d) :
     (Region.seq (.seq f g) h).eval = (Region.seq f (.seq g h)).eval := rfl
 
@@ -699,9 +687,9 @@ theorem gamma_seq_natural {n m c : Nat} (t e : Region n m) (g : Region m c) :
   simp only [Region.eval]
   split <;> rfl
 
-/-! ### The field fragment and its optic (reverse-mode AD over `Fp61`) -/
+/-! ### Reverse-mode differentiation over `Fp61` -/
 
-/-- Tensor/scalar fragment over `F_P`: what `to_optic` differentiates. -/
+/-- Wiring, matrix products and pointwise products over `Fp61`. -/
 inductive TReg : Nat → Nat → Type where
   | wire {a b : Nat} (f : Fin b → Fin a) : TReg a b
   | matVec (rows cols : Nat) (M : Fin rows → Fin cols → Fp61) : TReg cols rows
@@ -716,7 +704,7 @@ def TReg.eval : {a b : Nat} → TReg a b → Vec Fp61 a → Vec Fp61 b
   | _, _, .seq f g, x => g.eval (f.eval x)
   | _, _, .par f g, x => appendVec (f.eval (fstVec x)) (g.eval (sndVec x))
 
-/-- Forward-mode derivative `J_f(x) dx`. -/
+/-- The derivative at `x` applied to `dx`. -/
 def TReg.jvp : {a b : Nat} → TReg a b → Vec Fp61 a → Vec Fp61 a → Vec Fp61 b
   | _, _, .wire f, _, dx => fun j => dx (f j)
   | _, _, .matVec _ cols M, _, dx => fun i => finSum cols (fun j => mul (M i j) (dx j))
@@ -725,8 +713,8 @@ def TReg.jvp : {a b : Nat} → TReg a b → Vec Fp61 a → Vec Fp61 a → Vec Fp
   | _, _, .seq f g, x, dx => g.jvp (f.eval x) (f.jvp x dx)
   | _, _, .par f g, x, dx => appendVec (f.jvp (fstVec x) (fstVec dx)) (g.jvp (sndVec x) (sndVec dx))
 
-/-- Reverse leg `J_f(x)ᵀ dy`: scatter-add for wiring, `Mᵀ` for `matVec`, the residual-weighted
-cotangents for `hadamard`, contravariant order for `seq`. -/
+/-- The transpose of the derivative at `x` applied to `dy`: sum over the readers of a wire, the transposed
+matrix, the products weighted by the other factor, and composition in the opposite order. -/
 def TReg.rev : {a b : Nat} → TReg a b → Vec Fp61 a → Vec Fp61 b → Vec Fp61 a
   | _, _, .wire f, _, dy => scatterSum f dy
   | _, _, .matVec rows _ M, _, dy => fun j => finSum rows (fun i => mul (M i j) (dy i))
@@ -735,17 +723,17 @@ def TReg.rev : {a b : Nat} → TReg a b → Vec Fp61 a → Vec Fp61 b → Vec Fp
   | _, _, .seq f g, x, dy => f.rev x (g.rev (f.eval x) dy)
   | _, _, .par f g, x, dy => appendVec (f.rev (fstVec x) (fstVec dy)) (g.rev (sndVec x) (sndVec dy))
 
-/-- The optic functor: forward leg records the input as its residual tape. -/
+/-- The forward pass, which keeps its input, and the reverse pass. -/
 def TReg.optic {a b : Nat} (f : TReg a b) : AdjointOptic Fp61 a b where
   Tape := Vec Fp61 a
   fwd := fun x => (x, f.eval x)
   rev := fun (x, dy) => f.rev x dy
 
-/-- Chain rule: the reverse leg of `f ; g` runs `g`'s reverse leg on `f`'s output, then `f`'s. -/
+/-- The reverse pass of `f ; g` is that of `g` at `f`'s output, then that of `f`. Holds by definition. -/
 theorem optic_seq_rev {a b c : Nat} (f : TReg a b) (g : TReg b c) (x : Vec Fp61 a) (dy : Vec Fp61 c) :
     (TReg.seq f g).optic.rev (x, dy) = f.optic.rev (x, g.optic.rev ((f.optic.fwd x).2, dy)) := rfl
 
-/-- `optic` is a strict monoidal functor into `AdjointOptic` on the reverse legs. -/
+/-- The composition of the two optics has the reverse pass of the optic of `f ; g`. Holds by definition. -/
 theorem optic_seq_eq_composeOptic {a b c : Nat} (f : TReg a b) (g : TReg b c)
     (x : Vec Fp61 a) (dy : Vec Fp61 c) :
     (composeOptic f.optic g.optic).rev ((x, f.eval x), dy) = (TReg.seq f g).optic.rev (x, dy) := rfl
@@ -772,8 +760,7 @@ theorem bilinear_swap {R : Type} [LawfulCommRing R] (rows cols : Nat) (M : Fin r
     funext j; rw [← finSum_mul_right]
   rw [h1, h2, finSum_comm]
 
-/-- **Reverse-mode AD is the adjoint of forward mode**: for every term of the fragment,
-`⟨dy, J_f(x) dx⟩ = ⟨J_f(x)ᵀ dy, dx⟩`. -/
+/-- The reverse pass is the transpose of the derivative: `⟨dy, J dx⟩ = ⟨Jᵀ dy, dx⟩` at every `x`. -/
 theorem TReg.vjp_adjoint : ∀ {a b : Nat} (f : TReg a b) (x dx : Vec Fp61 a) (dy : Vec Fp61 b),
     dot dy (f.jvp x dx) = dot (f.rev x dy) dx
   | _, _, .wire f, _, dx, dy => by
@@ -798,7 +785,7 @@ theorem TReg.vjp_adjoint : ∀ {a b : Nat} (f : TReg a b) (x dx : Vec Fp61 a) (d
     conv => rhs; rw [vec_split dx]
     rw [dot_appendVec, dot_appendVec, TReg.vjp_adjoint f, TReg.vjp_adjoint g]
 
-/-! ### Word-level `matVec` boxes and the `F_P` fragment agree -/
+/-! ### Word regions and the field fragment agree -/
 
 theorem ofNat_mul' (x y : Nat) : Fp61.ofNat (x * y) = mul (Fp61.ofNat x) (Fp61.ofNat y) := by
   apply Fp61.ext
@@ -822,8 +809,7 @@ theorem ofNat_nsum : ∀ (n : Nat) (f : Fin n → Nat),
     simp only [nsum, finSum]
     rw [Fp61.ofNat_add, ofNat_nsum n]; rfl
 
-/-- **VJP adjoint identity for transpose `matVec` mod `P`** on word-level boxes:
-`⟨M x, q⟩ ≡ ⟨x, Mᵀ q⟩ (mod P)`. -/
+/-- `⟨M x, q⟩ ≡ ⟨x, Mᵀ q⟩ (mod P)` for the word-level matrix products. -/
 theorem matVec_adjoint_modP (rows cols : Nat) (M : Fin rows → Fin cols → Nat)
     (x : Fin cols → Nat) (q : Fin rows → Nat) :
     nsum rows (fun i => (Region.matVec rows cols M).eval x i * q i) % P =
@@ -840,7 +826,7 @@ theorem matVec_adjoint_modP (rows cols : Nat) (M : Fin rows → Fin cols → Nat
   have := congrArg Fp61.val key
   simpa [Fp61.ofNat, P_eq_p61] using this
 
-/-- Embedding of the field fragment into word-level regions. -/
+/-- The word region of a term. -/
 def TReg.toRegion : {a b : Nat} → TReg a b → Region a b
   | _, _, .wire f => .wire f
   | _, _, .matVec rows cols M => .matVec rows cols (fun i j => (M i j).val)
@@ -848,8 +834,7 @@ def TReg.toRegion : {a b : Nat} → TReg a b → Region a b
   | _, _, .seq f g => .seq f.toRegion g.toRegion
   | _, _, .par f g => .par f.toRegion g.toRegion
 
-/-- On canonical inputs (`< P`) the emitted word-level region computes exactly the `F_P`
-forward leg of the optic. -/
+/-- On inputs below `P` the word region computes the term. -/
 theorem TReg.toRegion_eval : ∀ {a b : Nat} (f : TReg a b) (v : Fin a → Nat), (∀ i, v i < P) →
     ∀ j, f.toRegion.eval v j = (f.eval (fun i => Fp61.ofNat (v i)) j).val
   | _, _, .wire f, v, hv, j => by
@@ -879,15 +864,15 @@ theorem TReg.toRegion_eval : ∀ {a b : Nat} (f : TReg a b) (v : Fin a → Nat),
     · rw [hf]; rfl
     · rw [hg]; rfl
 
-/-! ## 5. Arrow (a): Pancake → region (`pan_to_rvsdg`) -/
+/-! ## 5. From Pancake to regions (`pan_to_rvsdg` in Rust) -/
 
-/-- Expressions of the pure fragment over a `k`-variable environment. -/
+/-- Expressions over `k` variables, without loads. -/
 inductive PureExp (k : Nat) where
   | const (c : Nat)
   | var (x : Fin k)
   | bin (op : BOp) (a b : PureExp k)
 
-/-- Statements of the pure fragment: assignment, sequencing, conditionals, counted loops. -/
+/-- Assignments, sequences, conditionals and counted loops over `k` variables. -/
 inductive PureStmt (k : Nat) where
   | assign (x : Fin k) (e : PureExp k)
   | seq (a b : PureStmt k)
@@ -899,8 +884,7 @@ def PureExp.toP {k : Nat} : PureExp k → PExp
   | .var x => .var x.val
   | .bin op a b => .bin op a.toP b.toP
 
-/-- The Pancake program of a pure statement; the loop counter of a `rep` at nesting depth `d`
-is variable `k + d`, outside the environment. -/
+/-- The program of a statement. A loop at nesting depth `d` counts in variable `k + d`. -/
 def PureStmt.toP {k : Nat} : PureStmt k → Nat → PStmt
   | .assign x e, _ => .assign x.val e.toP
   | .seq a b, d => .seq (a.toP d) (b.toP d)
@@ -926,12 +910,13 @@ theorem snd_dup {k : Nat} (v : Fin k → Nat) : sndVec ((dupR k).eval v) = v := 
   have h : ¬ (k + i.1 < k) := by omega
   simp [dupR, Region.eval, sndVec, h]
 
+/-- The region of an expression. -/
 def lowerExp {k : Nat} : PureExp k → Region k 1
   | .const c => .seq (.wire (fun j : Fin 0 => j.elim0)) (.const c)
   | .var x => .wire (fun _ => x)
   | .bin op a b => .seq (dupR k) (.seq (.par (lowerExp a) (lowerExp b)) (.prim op))
 
-/-- `pan_to_rvsdg` on the pure fragment. -/
+/-- The region of a statement: the values of the `k` variables before and after. -/
 def lowerPanToRegion {k : Nat} : PureStmt k → Region k k
   | .assign x e => .seq (dupR k) (.seq (.par (.idR k) (lowerExp e))
       (.wire fun j => if j = x then Fin.last k else j.castSucc))
@@ -942,6 +927,7 @@ def lowerPanToRegion {k : Nat} : PureStmt k → Region k k
 /-- The environment of a state. -/
 def restrict (k : Nat) (s : State) : Fin k → Nat := fun x => s.vars x.val
 
+/-- The region of an expression computes it. -/
 theorem lowerExp_sound {k : Nat} : ∀ (e : PureExp k) (s : State),
     e.toP.eval s = (lowerExp e).eval (restrict k s) ⟨0, by decide⟩
   | .const c, _ => rfl
@@ -959,9 +945,8 @@ theorem appendVec_castSucc {k : Nat} (v : Fin k → Nat) (c : Fin 1 → Nat) (i 
     appendVec v c i.castSucc = v i := by
   simp [appendVec, Fin.castSucc, i.2]
 
-/-- **Arrow (a) soundness.** Running the Pancake program of a pure statement (on enough fuel)
-leaves the environment equal to the region's denotation, and touches no loop counter of an
-enclosing loop. -/
+/-- The program of a statement runs to a state whose variables are the region's outputs on those it started
+with, and changes no counter of an enclosing loop. Loop bounds must be words. -/
 theorem lowerPanToRegion_sound {k : Nat} : ∀ (st : PureStmt k) (d : Nat) (s : State), st.repsOk →
     ∃ s', Runs (st.toP d) s s' ∧ restrict k s' = (lowerPanToRegion st).eval (restrict k s) ∧
       ∀ v, k ≤ v → v < k + d → s'.vars v = s.vars v
@@ -1009,7 +994,7 @@ theorem lowerPanToRegion_sound {k : Nat} : ∀ (st : PureStmt k) (d : Nat) (s : 
         fun v _ h2 => setVar_ne _ _ _ _ (by omega)⟩
     exact ⟨s', r, inv, fr⟩
 
-/-! ## 6. Arrow (b): region → Pancake (`rvsdg_to_pancake`) -/
+/-! ## 6. From regions to Pancake (`rvsdg_to_pancake` in Rust) -/
 
 /-- Write `dst + t := src t` for `t = 0, …, m - 1`. -/
 def cellWrites (dst : Nat) (src : Nat → PExp) : Nat → PStmt
@@ -1035,7 +1020,7 @@ theorem cellWrites_spec (dst : Nat) (src : Nat → PExp) (val : Nat → Nat) (s 
     · simp only [PExp.eval]
       rw [store_ne _ _ _ _ (by omega), f1 x (by omega)]
 
-/-- Scratch memory (cells at and above `hp`) a region's code uses. -/
+/-- The number of scratch cells the region's program uses, from `hp`. -/
 def Region.foot : {a b : Nat} → Region a b → Nat
   | _, _, .seq (b := m) f g => m + max f.foot g.foot
   | _, _, .par f g => max f.foot g.foot
@@ -1101,7 +1086,7 @@ theorem Region.eval_lt : ∀ {a b : Nat} (r : Region a b), r.wf → ∀ (v : Fin
   | _, _, .optic fwd _, h, v, hv, j => fwd.eval_lt h v hv j
 
 
-/-- `matVec` inner-loop body (`j` = `vd + 1`, `i` = `vd`, `acc` = `vd + 2`). -/
+/-- One term of a row: `acc += M[i][j] * x[j]`, with `i`, `j`, `acc` in `vd`, `vd + 1`, `vd + 2`. -/
 def matVecInner (cols ib hp vd : Nat) : PStmt :=
   .seq (.assign (vd + 3) (.load (PExp.addr ib (vd + 1))))
   (.seq (red64Stmt (vd + 10) (vd + 4) (vd + 3))
@@ -1110,15 +1095,17 @@ def matVecInner (cols ib hp vd : Nat) : PStmt :=
   (.seq (fpMulStmt (vd + 13) (vd + 6) (vd + 5) (vd + 4))
   (.seq (fpAddStmt (vd + 22) (vd + 2) (vd + 2) (vd + 6)) .skip))))
 
+/-- One row. -/
 def matVecOuter (cols ib ob hp vd : Nat) : PStmt :=
   .seq (.assign (vd + 2) (.const 0))
   (.seq (forN (vd + 1) cols (matVecInner cols ib hp vd))
   (.store (PExp.addr ob vd) (.var (vd + 2))))
 
-/-- Flattened, `P`-reduced matrix payload `hp + i * cols + j ↦ M i j % P`. -/
+/-- The matrix row by row, reduced modulo `P`. -/
 def flatM (rows cols : Nat) (M : Fin rows → Fin cols → Nat) (t : Nat) : Nat :=
   if h : t / cols < rows ∧ t % cols < cols then M ⟨t / cols, h.1⟩ ⟨t % cols, h.2⟩ % P else 0
 
+/-- One product. -/
 def hadamardBody (n ib ob vd : Nat) : PStmt :=
   .seq (.assign (vd + 3) (.load (PExp.addr ib vd)))
   (.seq (red64Stmt (vd + 10) (vd + 4) (vd + 3))
@@ -1127,8 +1114,8 @@ def hadamardBody (n ib ob vd : Nat) : PStmt :=
   (.seq (fpMulStmt (vd + 13) (vd + 6) (vd + 4) (vd + 5))
   (.store (PExp.addr ob vd) (.var (vd + 6)))))))
 
-/-- `rvsdg_to_pancake`: inputs in cells `[ib, ib + a)`, outputs to `[ob, ob + b)`, scratch cells
-from `hp`, scratch variables from `vd`. -/
+/-- The program of a region: inputs in the `a` cells from `ib`, outputs in the `b` cells from `ob`, scratch
+cells from `hp` and scratch variables from `vd`. -/
 def emitRegionToPan : {a b : Nat} → Region a b → (ib ob hp vd : Nat) → PStmt
   | _, _, .prim op, ib, ob, _, _ =>
     .store (.const ob) (.bin op (.load (.const ib)) (.load (.const (ib + 1))))
@@ -1159,8 +1146,7 @@ def emitRegionToPan : {a b : Nat} → Region a b → (ib ob hp vd : Nat) → PSt
 
 def readMem (s : State) (base n : Nat) : Fin n → Nat := fun j => s.mem (base + j.1)
 
-/-- What the code of a region guarantees: outputs written, every other cell below `hp` kept,
-every variable below `vd` kept. -/
+/-- The outputs are written; every other cell below `hp` and every variable below `vd` is kept. -/
 def EmitPost (b ob hp vd : Nat) (out : Fin b → Nat) (s s' : State) : Prop :=
   readMem s' ob b = out ∧ (∀ x, x < hp → (x < ob ∨ ob + b ≤ x) → s'.mem x = s.mem x) ∧
     (∀ v, v < vd → s'.vars v = s.vars v)
@@ -1439,10 +1425,8 @@ theorem lut_emit_spec (table : List Nat) (ib ob hp vd : Nat) (s : State) (h1 : i
     · simp only [PExp.eval]; rw [store_ne _ _ _ _ (by omega), fr1 x (by omega)]
     · simp only [store_vars]; rw [vv1]
 
-/-- **Arrow (b) soundness (`emitRegionToPan_sound`).** For every well-formed region and every
-memory layout whose input, output and scratch blocks are disjoint and addressable, the emitted
-Pancake program terminates and writes exactly `Region.eval` of the input cells into the output
-cells, leaving every other cell below the scratch base and every variable below `vd` unchanged. -/
+/-- For a well-formed region whose input, output and scratch cells are disjoint and addressable, and whose
+inputs are words, the program terminates and satisfies `EmitPost` with the region's value. -/
 theorem emitRegionToPan_sound : ∀ {a b : Nat} (r : Region a b) (ib ob hp vd : Nat) (s : State),
     r.wf → ib + a ≤ hp → ob + b ≤ hp → (ib + a ≤ ob ∨ ob + b ≤ ib) → hp + r.foot < W64 →
     (∀ j : Fin a, s.mem (ib + j.1) < W64) →
@@ -1575,11 +1559,10 @@ theorem emitRegionToPan_sound : ∀ {a b : Nat} (r : Region a b) (ib ob hp vd : 
   | _, _, .optic fwd _, ib, ob, hp, vd, s, hw, h1, h2, h3, hfoot, hin =>
     emitRegionToPan_sound fwd ib ob hp vd s hw h1 h2 h3 hfoot hin
 
-/-! ## 7. Shape checking on the untyped mirror, and falsifiers -/
+/-! ## 7. The untyped form -/
 
-/-- The untyped form the Rust side builds (`pancake_catena_weld.rs`): ports are counted at
-run time. `wire a f`: `f.length` outputs, output `j` reading input `f[j] < a`; `matVec`
-carries its row-major payload as a list. -/
+/-- The form the Rust builds, with ports counted at run time. `wire a f` has `f.length` outputs, output `j`
+reading input `f[j] < a`; `matVec` carries its matrix row by row. -/
 inductive URegion where
   | prim (op : BOp)
   | const (c : Nat)
@@ -1593,8 +1576,7 @@ inductive URegion where
   | lut (table : List Nat)
   deriving Repr
 
-/-- Infer the boundary `(inputs, outputs)`, rejecting boundary-port, loop-carry and payload
-shape mismatches. -/
+/-- The numbers of inputs and outputs, or `none` if two parts do not fit. -/
 def checkShape : URegion → Option (Nat × Nat)
   | .prim _ => some (2, 1)
   | .const _ => some (0, 1)
@@ -1625,7 +1607,7 @@ def runIter (F : List Nat → Option (List Nat)) : Nat → List Nat → Option (
     | some ys => runIter F n ys
     | none => none
 
-/-- Dynamically checked semantics: `none` whenever a port count is wrong at run time. -/
+/-- Evaluation, `none` when a port count is wrong. -/
 def URegion.run : URegion → List Nat → Option (List Nat)
   | .prim op, xs => match xs with
     | [x, y] => some [evalBOp op x y]
@@ -1664,8 +1646,7 @@ theorem runIter_len (F : List Nat → Option (List Nat)) (k : Nat)
     simp only [runIter, hy]
     exact runIter_len F k hF n ys hl
 
-/-- **`checkShape` soundness**: an accepted term, run on inputs of the inferred arity, never
-fails and produces outputs of the inferred arity. -/
+/-- An accepted term, run on as many inputs as inferred, gives as many outputs as inferred. -/
 theorem checkShape_sound : ∀ (u : URegion) (a b : Nat), checkShape u = some (a, b) →
     ∀ xs : List Nat, xs.length = a → ∃ ys, u.run xs = some ys ∧ ys.length = b
   | .prim op, a, b, h, xs, hx => by
@@ -1769,55 +1750,192 @@ theorem checkShape_sound : ∀ (u : URegion) (a b : Nat), checkShape u = some (a
     match xs, hx with
     | [x], _ => exact ⟨_, rfl, rfl⟩
 
-/-- Fibonacci carry update `(a, b) ↦ (b, a + b)`. -/
+/-- Entry `t` of the matrix row by row. -/
+def flatRaw (rows cols : Nat) (M : Fin rows → Fin cols → Nat) (t : Nat) : Nat :=
+  if h : t / cols < rows ∧ t % cols < cols then M ⟨t / cols, h.1⟩ ⟨t % cols, h.2⟩ else 0
+
+/-- The untyped form of a region. An `optic` keeps its forward part. -/
+def Region.toU : {a b : Nat} → Region a b → URegion
+  | _, _, .prim op => .prim op
+  | _, _, .const c => .const c
+  | a, _, .wire f => .wire a (List.ofFn fun j => (f j).1)
+  | _, _, .seq f g => .seq f.toU g.toU
+  | _, _, .par f g => .par f.toU g.toU
+  | _, _, .gamma t e => .gamma t.toU e.toU
+  | _, _, .theta n body => .theta n body.toU
+  | _, _, .matVec rows cols M => .matVec rows cols ((List.range (rows * cols)).map (flatRaw rows cols M))
+  | _, _, .hadamard n => .hadamard n
+  | _, _, .lut table => .lut table
+  | _, _, .optic fwd _ => fwd.toU
+
+/-- The untyped form of a region has its port counts. -/
+theorem Region.toU_shape : ∀ {a b : Nat} (r : Region a b), checkShape r.toU = some (a, b)
+  | _, _, .prim _ | _, _, .const _ | _, _, .hadamard _ | _, _, .lut _ => rfl
+  | _, _, .wire f => by simp [Region.toU, checkShape]
+  | _, _, .seq f g => by simp [Region.toU, checkShape, f.toU_shape, g.toU_shape]
+  | _, _, .par f g => by simp [Region.toU, checkShape, f.toU_shape, g.toU_shape]
+  | _, _, .gamma t e => by simp [Region.toU, checkShape, t.toU_shape, e.toU_shape]
+  | _, _, .theta _ body => by simp [Region.toU, checkShape, body.toU_shape]
+  | _, _, .matVec _ _ _ => by simp [Region.toU, checkShape]
+  | _, _, .optic fwd _ => fwd.toU_shape
+
+private theorem getD_ofFn {n : Nat} (v : Fin n → Nat) (i : Nat) (h : i < n) :
+    (List.ofFn v).getD i 0 = v ⟨i, h⟩ := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+private theorem take_ofFn_fst {a c : Nat} (v : Fin (a + c) → Nat) :
+    (List.ofFn v).take a = List.ofFn (fstVec v) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp [fstVec]
+
+private theorem drop_ofFn_snd {a c : Nat} (v : Fin (a + c) → Nat) :
+    (List.ofFn v).drop a = List.ofFn (sndVec v) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp [sndVec]
+
+private theorem ofFn_appendVec {b d : Nat} (x : Fin b → Nat) (y : Fin d → Nat) :
+    List.ofFn x ++ List.ofFn y = List.ofFn (appendVec x y) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    by_cases h : i < b
+    · rw [List.getElem_append_left (by simpa using h)]
+      simp [appendVec, h]
+    · rw [List.getElem_append_right (by simpa using h)]
+      simp [appendVec, h]
+
+private theorem flatRaw_eq (rows cols : Nat) (M : Fin rows → Fin cols → Nat) (i j : Nat)
+    (hi : i < rows) (hj : j < cols) : flatRaw rows cols M (i * cols + j) = M ⟨i, hi⟩ ⟨j, hj⟩ := by
+  have hd : (i * cols + j) / cols = i := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hj, Nat.zero_add]
+  have hm : (i * cols + j) % cols = j := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hj]
+  unfold flatRaw
+  split
+  · congr 1 <;> simp only [hd, hm]
+  · rename_i h
+    exact absurd ⟨by rw [hd]; exact hi, by rw [hm]; exact hj⟩ h
+
+/-- The untyped form of a region, run on its inputs as a list, gives the region's outputs. -/
+theorem Region.toU_run : ∀ {a b : Nat} (r : Region a b) (v : Fin a → Nat),
+    r.toU.run (List.ofFn v) = some (List.ofFn (r.eval v))
+  | _, _, .prim op, v => by
+    simp [Region.toU, URegion.run, Region.eval, List.ofFn_succ]
+  | _, _, .const c, v => by simp [Region.toU, URegion.run, Region.eval, List.ofFn_succ]
+  | _, _, .wire f, v => by
+    simp only [Region.toU, URegion.run]
+    rw [ite_t (by simp)]
+    congr 1
+    apply List.ext_getElem
+    · simp
+    · intro i h1 h2
+      simp only [List.getElem_map, List.getElem_ofFn, Region.eval]
+      exact getD_ofFn v _ _
+  | _, _, .seq f g, v => by
+    simp only [Region.toU, URegion.run, f.toU_run v]
+    exact g.toU_run _
+  | _, _, .par f g, v => by
+    simp only [Region.toU, URegion.run, f.toU_shape, take_ofFn_fst, drop_ofFn_snd, f.toU_run,
+      g.toU_run, ofFn_appendVec, Region.eval]
+  | _, _, .gamma (n := n) t e, v => by
+    have hr : (List.ofFn v).reverse = v (Fin.last n) :: (List.ofFn fun i : Fin n => v i.castSucc).reverse := by
+      rw [List.ofFn_succ_last, List.reverse_append]
+      rfl
+    simp only [Region.toU, URegion.run, hr, List.reverse_reverse, Region.eval]
+    by_cases h : v (Fin.last n) = 0
+    · simp only [h, ne_eq, not_true_eq_false, ↓reduceIte]
+      exact e.toU_run _
+    · simp only [h, ne_eq, not_false_eq_true, ↓reduceIte]
+      exact t.toU_run _
+  | _, _, .theta n body, v => by
+    simp only [Region.toU, URegion.run, Region.eval]
+    have hb := body.toU_run
+    induction n generalizing v with
+    | zero => rfl
+    | succ n ih =>
+      simp only [runIter, hb v, iterate]
+      exact ih _
+  | _, _, .matVec rows cols M, v => by
+    simp only [Region.toU, URegion.run]
+    rw [ite_t (by simp)]
+    congr 2
+    funext i
+    have hH : nsum cols (fun j => M i j * v j) =
+        psum (fun t => if h : t < cols then M i ⟨t, h⟩ * v ⟨t, h⟩ else 0) cols := by
+      rw [← nsum_psum]
+      exact nsum_congr (fun j => by simp [j.2])
+    simp only [Region.eval, hH]
+    apply psum_mod_congr
+    intro j hj
+    have hrow : i.1 * cols + cols ≤ rows * cols := by
+      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ i.2
+    have hget : ((List.range (rows * cols)).map (flatRaw rows cols M)).getD (i.1 * cols + j) 0 =
+        flatRaw rows cols M (i.1 * cols + j) := by
+      have hlt : i.1 * cols + j < rows * cols := by omega
+      simp [List.getD_eq_getElem?_getD, hlt]
+    rw [hget, flatRaw_eq rows cols M i.1 j i.2 hj, getD_ofFn v j hj]
+    simp [hj]
+  | _, _, .hadamard n, v => by
+    simp only [Region.toU, URegion.run]
+    rw [ite_t (by simp)]
+    congr 2
+    funext i
+    rw [getD_ofFn v i.1 (by omega), getD_ofFn v (n + i.1) (by omega)]
+    rfl
+  | _, _, .lut table, v => by simp [Region.toU, URegion.run, Region.eval, List.ofFn_succ]
+  | _, _, .optic fwd _, v => by simpa only [Region.toU, Region.eval] using fwd.toU_run v
+
+/-! ### Examples -/
+
+/-- `(a, b) ↦ (b, a + b)`. -/
 def fibBody : Region 2 2 :=
   .seq (.wire (fun j : Fin 3 => if j.1 = 0 then ⟨1, by decide⟩ else if j.1 = 1 then ⟨0, by decide⟩ else ⟨1, by decide⟩))
     (.par (.idR 1) (.prim .add))
 
 def v01 : Fin 2 → Nat := fun i => if i.1 = 0 then 0 else 1
 
-/-- `theorem` (boundary ports): composing a 1-output box into a 2-input box is rejected by
-`checkShape`, and running it fails. -/
-theorem falsifier_boundary_port_mismatch_rejected :
+/-- One output fed to two inputs is refused by `checkShape`, and running it fails. -/
+example :
     checkShape (.seq (.prim .sub) (.prim .add)) = none ∧
       (URegion.seq (.prim .sub) (.prim .add)).run [5, 3] = none := by decide
 
-/-- `theorem` (boundary ports): misaligning the two input ports of `sub` (a swap the shape
-checker cannot see, since both ports are words) changes the denotation: `5 - 3 = 2` against
-the wrapped `3 - 5 = 2^64 - 2`. -/
-theorem falsifier_swapped_ports_change_semantics :
+/-- Swapping the operands of `sub` passes the shape check and changes the result. -/
+example :
     (Region.seq (.swapR 1 1) (.prim .sub)).eval (fun i => if i.1 = 0 then 5 else 3) ⟨0, by decide⟩ =
         W64 - 2 ∧
       (Region.prim .sub).eval (fun i => if i.1 = 0 then 5 else 3) ⟨0, by decide⟩ = 2 := by decide
 
-/-- `theorem` (loop carry): `theta 3 fibBody` on `(0, 1)` reaches `(2, 3)`; swapping the two
-carries after each trip yields `3` in the first port instead of `2`. -/
-theorem falsifier_theta_swapped_carry_changes_result :
+/-- Swapping the two loop variables after each step changes the result. -/
+example :
     (Region.theta 3 fibBody).eval v01 ⟨0, by decide⟩ = 2 ∧
       (Region.theta 3 (.seq fibBody (.swapR 1 1))).eval v01 ⟨0, by decide⟩ = 3 := by decide
 
-/-- `theorem` (loop carry): a `theta` body that drops a carry (`2 → 1`) is rejected, and its
-second trip fails at run time. -/
-theorem falsifier_theta_dropped_carry_rejected :
+/-- A loop body that drops a variable is refused, and running it fails. -/
+example :
     checkShape (.theta 3 (.prim .add)) = none ∧ (URegion.theta 3 (.prim .add)).run [0, 1] = none := by
   decide
 
-/-- `theorem` (shape): a `2 × 2` `matVec` with a 3-entry payload, and one fed 3 ports, are
-rejected and fail at run time; the well-shaped one is accepted. -/
-theorem falsifier_matVec_shape_mismatch_rejected :
+/-- A 2 × 2 matrix with three entries, or fed three ports, is refused, and running it fails. -/
+example :
     checkShape (.matVec 2 2 [1, 2, 3]) = none ∧ (URegion.matVec 2 2 [1, 2, 3]).run [1, 1] = none ∧
       checkShape (.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = none ∧
       (URegion.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])).run [7] = none ∧
       checkShape (.seq (.wire 1 [0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = some (1, 2) := by decide
 
-/-- `theorem` (extended `BOp`s): `div`/`rem` match restoring unsigned division (including `d = 0`),
-`notLower` is unsigned `>=`, and `lsl`/`lsr`/`asr` match 64-bit word shifts with sign extension. -/
-theorem falsifier_extended_bops :
+/-- Division, remainder, unsigned `>=` and the shifts at their edge cases. -/
+example :
     evalBOp .div 17 5 = 3 ∧ evalBOp .rem 17 5 = 2 ∧
       evalBOp .div 42 0 = W64 - 1 ∧ evalBOp .rem 42 0 = 42 ∧
       evalBOp .notLower 5 5 = 1 ∧ evalBOp .notLower 6 5 = 1 ∧ evalBOp .notLower 4 5 = 0 ∧
       evalBOp (.lsl 3) 5 0 = 40 ∧ evalBOp (.lsr 1) (W64 - 2) 0 = 9223372036854775807 ∧
       evalBOp (.asr 1) (W64 - 2) 0 = W64 - 1 ∧ evalBOp (.asr 1) 14 0 = 7 ∧
       evalBOp (.asr 64) (W64 - 1) 0 = W64 - 1 ∧ evalBOp (.asr 64) 14 0 = 0 := by decide
+
+#assert_std_axioms lowerPanToRegion_sound emitRegionToPan_sound TReg.vjp_adjoint checkShape_sound
+  Region.toU_run
 
 end Dsig.Compiler.PanCatenaWeld

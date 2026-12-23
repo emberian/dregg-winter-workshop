@@ -1,36 +1,21 @@
 import Dsig.Hypergraph.WeldRegion
+import Dsig.Tactics.StdAxioms
 
-/-! # `Dsig.Compiler.Coeffects`: semiring-graded coeffects for hypergraph & RVSDG wires
+/-! # Usage and width grades for hypergraphs and regions
 
-A formal, decidable coeffect system for open hypergraphs (`Dsig.Hypergraph.Hg`) and structured
-regions (`Dsig.Hypergraph.Weld.Region`):
+Each wire has a usage (0, 1 or many reads) and a width, an upper bound on its bits or `inf`.
+`checkHgCoeffects` checks a hypergraph `Hg` and `checkRegionCoeffects` a `Weld.Region`;
+`crates/dsig-hypergraph/src/coeffects.rs` is the Rust side and `dsigc check-coeffects` runs these.
 
-1. **Affine usage semiring** `Usage := zero | one | many` (`{0, 1, ω}`):
-   - Addition `add` tracks parallel fanout / contraction (`1 + 1 = ω`).
-   - Multiplication `mul` tracks sequential composition / loop replication (`trip * u`).
-   - Every semiring law (`add_assoc`, `add_comm`, `mul_assoc`, `left_distrib`, `right_distrib`,
-     `one_mul`, `mul_one`, `zero_mul`, `mul_zero`) is machine-checked.
-   - Mask, correlation, and salt wires declare `usage := .one` (affine, `≤ 1`): duplicating or
-     reusing them (`1 + 1 = ω > 1`) is rejected statically as `CoeffectError.affineReuse`.
-   - Mutually exclusive `Gamma` arms combine usages via `joinBranch` (`max`), so consuming an
-     affine wire once in the then-arm and once in the else-arm remains `1 ≤ 1`.
+* `checkHgCoeffects_sound`: in an accepted graph an input declared affine is read at most once, and
+  every inferred width is within the budget (59 bits by default).
+* `checkRegionCoeffects_sound`: the inferred widths of an accepted region's outputs are within the budget.
+* What a width says about values is proved operation by operation: `edgeWidth_*_sound` over `Fp61` and
+  `wordOutWidth_sound`, `shiftOutWidth_sound` over words. There is no such theorem yet for the matrix
+  edges, or for a whole graph or region.
 
-2. **Tropical noise/width semiring** `WidthGrade := finite Nat | inf`:
-   - Join `join` is `max` (parallel / branch merge), with bottom `finite 0` and top `inf`.
-   - Sequence `seq` is `+` (product / noise budget growth), with identity `finite 0` and
-     absorbing `inf`.
-   - Satisfies associativity, commutativity, idempotence of `join`, identity laws, and exact
-     distributivity `a + max(b, c) = max(a + b, a + c)`.
-   - Rejects any wire whose static width / noise grade exceeds `budget` (default `59` bits,
-     `MAX_PROOF_BITS`).
-
-3. **Product coeffect algebra** `Coeffect := Usage × WidthGrade`:
-   - `checkHgCoeffects` and `checkRegionCoeffects` check both usage and width grades in a single
-     decidable pass, mirrored in `crates/dsig-hypergraph/src/coeffects.rs`.
-   - `checkHgCoeffects_sound`: if `checkHgCoeffects g inputGrades budget = .ok grades`, then every
-     affine input wire has fanout `≤ 1` (`fanout g w ≤ 1`), every wire's width is bounded by
-     `budget`, and `edgeWidth_sound` ties each arithmetic edge's grade to the actual `Fp61` value
-     bound `< 2^b`.
+Usage counts the reads of a wire. A copy made by `embed`, by `scale 1`, or by an arm that returns its
+argument is a new wire with its own count, so an affine input can still reach two places through one.
 -/
 namespace Dsig.Compiler.Coeffects
 
@@ -40,8 +25,9 @@ open Dsig.Hypergraph.Weld
 
 set_option autoImplicit false
 
-/-! ## 1. Affine Usage Semiring (`{0, 1, ω}`) -/
+/-! ## 1. Usage: 0, 1, many -/
 
+/-- How often a wire is read. `add` is for reads side by side, `mul` for reads repeated. -/
 inductive Usage where
   | zero
   | one
@@ -64,7 +50,7 @@ def mul : Usage → Usage → Usage
   | u, .one => u
   | .many, .many => .many
 
-/-- Least upper bound across mutually exclusive branches (`Gamma` arms). -/
+/-- The larger of two: the usage of a value read by one of two arms. -/
 def joinBranch : Usage → Usage → Usage
   | .zero, u => u
   | u, .zero => u
@@ -79,6 +65,7 @@ def le : Usage → Usage → Bool
   | .many, .many => true
   | _, _ => false
 
+/-- At most one read. -/
 def isAffine (u : Usage) : Bool := le u .one
 
 def fromCount : Nat → Usage
@@ -174,8 +161,9 @@ theorem le_one_iff_nat (n : Nat) : le (fromCount n) .one = true ↔ n ≤ 1 := b
 
 end Usage
 
-/-! ## 2. Tropical Noise / Width Semiring (`max`, `+`, `0`, `∞`) -/
+/-! ## 2. Width: `max` and `+`, with `inf` -/
 
+/-- At most `bits` bits, or no bound. -/
 inductive WidthGrade where
   | finite (bits : Nat)
   | inf
@@ -185,12 +173,12 @@ namespace WidthGrade
 
 def zero : WidthGrade := .finite 0
 
-/-- Parallel / branch join (`max`, with `inf` as top). -/
+/-- The larger of two. -/
 def join : WidthGrade → WidthGrade → WidthGrade
   | .finite a, .finite b => .finite (max a b)
   | _, _ => .inf
 
-/-- Sequential / product budget accumulation (`+`, with `inf` absorbing). -/
+/-- The sum, as for a product of two values. -/
 def seq : WidthGrade → WidthGrade → WidthGrade
   | .finite a, .finite b => .finite (a + b)
   | _, _ => .inf
@@ -200,6 +188,7 @@ def le : WidthGrade → WidthGrade → Bool
   | _, .inf => true
   | .inf, .finite _ => false
 
+/-- The width is at most `budget`. -/
 def within (budget : Nat) (w : WidthGrade) : Bool := le w (.finite budget)
 
 theorem join_assoc (a b c : WidthGrade) : join (join a b) c = join a (join b c) := by
@@ -282,8 +271,9 @@ theorem le_finite_iff {w : WidthGrade} {b : Nat} :
 
 end WidthGrade
 
-/-! ## 3. Product Coeffect Algebra (`Usage × WidthGrade`) -/
+/-! ## 3. Both together -/
 
+/-- A usage and a width. -/
 structure Coeffect where
   usage : Usage
   width : WidthGrade
@@ -344,8 +334,9 @@ theorem le_antisymm {a b : Coeffect} (h1 : le a b = true) (h2 : le b a = true) :
 
 end Coeffect
 
-/-! ## 4. Coeffect Checker for Hypergraphs (`Hg`) -/
+/-! ## 4. Checking a hypergraph -/
 
+/-- Why a graph or region is refused. -/
 inductive CoeffectError where
   | malformedGraph (msg : String)
   | arityMismatch (expected found : Nat)
@@ -354,19 +345,19 @@ inductive CoeffectError where
   | portOutOfRange (msg : String)
   deriving DecidableEq, Repr
 
-/-- Number of times wire `w` is consumed (edge sources plus graph outputs). -/
+/-- The number of reads of wire `w`, by edges and as an output. -/
 def fanout (g : Hg) (w : Nat) : Nat :=
   g.sWires.count w + g.outputs.count w
 
-/-- Maximum bit-width across a list of field constants. -/
+/-- The largest bit length of the constants. -/
 def maxBitlen (xs : List Fp61) : Nat :=
   xs.foldl (fun acc c => max acc (bitlen c.val)) 0
 
-/-- Maximum `WidthGrade` across a list of source wires. -/
+/-- The largest width of the wires. -/
 def maxWireWidth (ws : List Nat) (grades : Array WidthGrade) : WidthGrade :=
   ws.foldl (fun acc w => WidthGrade.join acc (grades.getD w .inf)) .zero
 
-/-- Static output width grade of one hyperedge from its source wire grades. -/
+/-- The width of an edge's targets, from those of its sources. -/
 def edgeOutWidth (op : Op) (pl : List Fp61) (srcs : List Nat) (grades : Array WidthGrade) : WidthGrade :=
   let g0 := grades.getD (srcs.getD 0 0) .inf
   let g1 := grades.getD (srcs.getD 1 0) .inf
@@ -398,21 +389,21 @@ def edgeOutWidth (op : Op) (pl : List Fp61) (srcs : List Nat) (grades : Array Wi
     WidthGrade.seq (WidthGrade.join scaled (WidthGrade.seq uW kW)) (.finite 1)
   | .lookup _ _ => .finite (maxBitlen pl)
 
-/-- Check affine usage on every input wire against its declared `Usage` bound. -/
+/-- Every input is read no more often than declared. -/
 def checkInputUsages (g : Hg) : List (Nat × Coeffect) → Except CoeffectError Unit
   | [] => .ok ()
   | (w, c) :: rest =>
     if Usage.le (Usage.fromCount (fanout g w)) c.usage then checkInputUsages g rest
     else .error (.affineReuse w (fanout g w))
 
-/-- Check that every wire's width grade stays within `budget`. -/
+/-- Every width is within the budget; `w` numbers the wires for the error. -/
 def checkAllBudgets (budget : Nat) : Nat → List WidthGrade → Except CoeffectError Unit
   | _, [] => .ok ()
   | w, g :: gs =>
     if WidthGrade.within budget g then checkAllBudgets budget (w + 1) gs
     else .error (.budgetExceeded w g budget)
 
-/-- Propagate width grades along edges in topological order. -/
+/-- Widths after the edges, in order. -/
 def propagateWidths (grades : Array WidthGrade) : List Edge → Array WidthGrade
   | [] => grades
   | ed :: es =>
@@ -420,19 +411,14 @@ def propagateWidths (grades : Array WidthGrade) : List Edge → Array WidthGrade
     let grades' := ed.tgts.foldl (fun arr t => if h : t < arr.size then arr.set t w h else arr) grades
     propagateWidths grades' es
 
-/-- Initial wire width array seeded from `g.inputs.zip inputGrades`. -/
+/-- The declared widths of the inputs, 0 elsewhere. -/
 def initWidthArr (g : Hg) (inputGrades : List Coeffect) : Array WidthGrade :=
   (g.inputs.zip inputGrades).foldl
     (fun arr (w, c) => if h : w < arr.size then arr.set w c.width h else arr)
     (Array.replicate g.wires.length WidthGrade.zero)
 
-/-- Decidable coeffect checker for an open hypergraph `g`.
-Checks:
-1. `g.wf` and `g.ordered`,
-2. `inputGrades.length == g.inputs.length`,
-3. every input wire obeys its declared `Usage` (`fanout g w ≤ 1` for affine wires),
-4. every wire's propagated `WidthGrade` is `≤ finite budget`.
-Returns the inferred `Coeffect` (`⟨actualUsage, inferredWidth⟩`) of every wire `0 .. g.wires.length - 1`. -/
+/-- Check a hypergraph that is well formed and ordered, with one declared grade per input: reads within the
+declaration, widths within the budget. Returns the reads and width of every wire. -/
 def checkHgCoeffects (g : Hg) (inputGrades : List Coeffect) (budget : Nat := maxBits) :
     Except CoeffectError (List Coeffect) := do
   if !g.wf then .error (.malformedGraph "hypergraph fails wf")
@@ -446,7 +432,66 @@ def checkHgCoeffects (g : Hg) (inputGrades : List Coeffect) (budget : Nat := max
     ⟨Usage.fromCount (fanout g w), wg⟩
   pure wireCoeffects
 
-/-! ## 5. Soundness of `checkHgCoeffects` -/
+/-! ### The compiled checker counts reads once
+
+`fanout` walks all sources for one wire, and the checker asks for every wire. The compiled code looks
+the counts up in a table built in one pass. -/
+
+/-- How often each of the wires `0 .. n - 1` occurs in `ws`. -/
+def useTable (n : Nat) (ws : List Nat) : Array Nat :=
+  ws.foldl (fun a w => a.modify w (· + 1)) (Array.replicate n 0)
+
+private theorem foldl_modify_getElem? (i : Nat) : ∀ (ws : List Nat) (a : Array Nat),
+    (ws.foldl (fun a w => a.modify w (· + 1)) a)[i]? = a[i]?.map (· + ws.count i)
+  | [], a => by simp
+  | w :: ws, a => by
+    rw [List.foldl_cons, foldl_modify_getElem? i ws, Array.getElem?_modify, List.count_cons]
+    by_cases h : w = i
+    · subst h
+      cases a[w]? <;> simp <;> omega
+    · simp [h]
+
+/-- `fanout` through a table, falling back on the count for a wire outside it. -/
+def fanoutOf (tbl : Array Nat) (g : Hg) (w : Nat) : Nat := tbl[w]?.getD (fanout g w)
+
+private theorem fanoutOf_table (g : Hg) (n : Nat) :
+    fanoutOf (useTable n (g.sWires ++ g.outputs)) g = fanout g := by
+  funext w
+  unfold fanoutOf useTable
+  rw [foldl_modify_getElem?, Array.getElem?_replicate]
+  split <;> simp [fanout]
+
+private def checkInputUsagesBy (cnt : Nat → Nat) : List (Nat × Coeffect) → Except CoeffectError Unit
+  | [] => .ok ()
+  | (w, c) :: rest =>
+    if Usage.le (Usage.fromCount (cnt w)) c.usage then checkInputUsagesBy cnt rest
+    else .error (.affineReuse w (cnt w))
+
+private theorem checkInputUsages_eq_by (g : Hg) :
+    ∀ ps, checkInputUsages g ps = checkInputUsagesBy (fanout g) ps
+  | [] => rfl
+  | (w, c) :: rest => by
+    simp only [checkInputUsages, checkInputUsagesBy, checkInputUsages_eq_by g rest]
+
+private def checkHgCoeffectsTable (g : Hg) (inputGrades : List Coeffect) (budget : Nat := maxBits) :
+    Except CoeffectError (List Coeffect) := do
+  if !g.wf then .error (.malformedGraph "hypergraph fails wf")
+  if !g.ordered then .error (.malformedGraph "hypergraph is not topologically ordered")
+  if inputGrades.length ≠ g.inputs.length then
+    .error (.arityMismatch g.inputs.length inputGrades.length)
+  let tbl := useTable g.wires.length (g.sWires ++ g.outputs)
+  checkInputUsagesBy (fanoutOf tbl g) (g.inputs.zip inputGrades)
+  let widthList := (propagateWidths (initWidthArr g inputGrades) g.edgeList).toList
+  checkAllBudgets budget 0 widthList
+  let wireCoeffects := widthList.zipIdx.map fun (wg, w) =>
+    ⟨Usage.fromCount (fanoutOf tbl g w), wg⟩
+  pure wireCoeffects
+
+@[csimp] private theorem checkHgCoeffects_eq_table : @checkHgCoeffects = @checkHgCoeffectsTable := by
+  funext g inputGrades budget
+  simp only [checkHgCoeffects, checkHgCoeffectsTable, fanoutOf_table, checkInputUsages_eq_by]
+
+/-! ## 5. What an accepted graph guarantees -/
 
 theorem checkInputUsages_ok (g : Hg) : ∀ (ps : List (Nat × Coeffect)),
     checkInputUsages g ps = .ok () →
@@ -517,12 +562,8 @@ theorem mem_fst_of_mem_zipIdx {α : Type} : ∀ (l : List α) (k : Nat) (x : α)
     · exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (mem_fst_of_mem_zipIdx as (k + 1) x i hrest)
 
-/-- **Soundness of `checkHgCoeffects`.**
-Whenever `checkHgCoeffects g inputGrades budget = .ok wireGrades`:
-1. `wireGrades` has one entry per wire of `g`,
-2. every input wire whose declared usage is affine (`≤ .one`, e.g., mask/salt wires) has actual
-   fanout `≤ 1` across all hyperedge sources and graph outputs,
-3. every wire's inferred width grade is bounded by `finite budget`. -/
+/-- If the checker accepts with `wireGrades`, there is one grade per wire, every input declared affine is read
+at most once, and every inferred width is within `budget`. -/
 theorem checkHgCoeffects_sound (g : Hg) (inputGrades : List Coeffect) (budget : Nat)
     (wireGrades : List Coeffect)
     (h : checkHgCoeffects g inputGrades budget = .ok wireGrades) :
@@ -566,10 +607,12 @@ theorem checkHgCoeffects_sound (g : Hg) (inputGrades : List Coeffect) (budget : 
           mem_fst_of_mem_zipIdx _ 0 wg w hmem
         exact checkAllBudgets_ok budget 0 _ hb wg hwg
 
-/-- Semantic width-bound soundness for primitive arithmetic edges (`const`, `add`, `scale`, `mul`,
-`gateIndex`) under the proof-regime bound `b ≤ 59` (where `2^59 < p61`): if inputs stay below
-their finite width grades and the output grade stays `≤ 59`, the `Fp61` output value stays
-strictly below `2^outBits` with zero modular wraparound. -/
+/-! ### Widths bound values
+
+Each theorem takes sources below `2 ^` their widths and a target width of at most 59 bits, so that
+nothing wraps modulo `p61 > 2 ^ 59`. -/
+
+/-- An `add` edge. -/
 theorem edgeWidth_add_sound (a b : Fp61) (ba bb : Nat)
     (ha : a.val < 2 ^ ba) (hb : b.val < 2 ^ bb) (h59 : max ba bb + 1 ≤ 59) :
     (Fp61.add a b).val < 2 ^ (max ba bb + 1) := by
@@ -581,6 +624,7 @@ theorem edgeWidth_add_sound (a b : Fp61) (ba bb : Nat)
   rw [Fp61.add_val, Nat.mod_eq_of_lt (by omega)]
   exact hsum
 
+/-- A `mul` or `gateIndex` edge. -/
 theorem edgeWidth_mul_sound (a b : Fp61) (ba bb : Nat)
     (ha : a.val < 2 ^ ba) (hb : b.val < 2 ^ bb) (h59 : ba + bb ≤ 59) :
     (Fp61.mul a b).val < 2 ^ (ba + bb) := by
@@ -590,9 +634,26 @@ theorem edgeWidth_mul_sound (a b : Fp61) (ba bb : Nat)
   rw [Fp61.mul_val, Nat.mod_eq_of_lt (by omega)]
   exact hprod
 
-/-! ## 6. Coeffect Checker for Structured Regions (`Weld.Region`) -/
+theorem lt_two_pow_bitlen (c : Nat) : c < 2 ^ bitlen c := by
+  unfold bitlen
+  split
+  · rename_i h
+    subst h
+    decide
+  · exact Nat.lt_log2_self
 
-/-- Usage map over `(input usages, node output usages)` within one region. -/
+/-- A `const` edge. -/
+theorem edgeWidth_const_sound (c : Fp61) : c.val < 2 ^ bitlen c.val := lt_two_pow_bitlen c.val
+
+/-- A `scale` edge. -/
+theorem edgeWidth_scale_sound (c a : Fp61) (ba : Nat) (ha : a.val < 2 ^ ba)
+    (h59 : ba + bitlen c.val ≤ 59) : (Fp61.mul c a).val < 2 ^ (ba + bitlen c.val) := by
+  rw [Nat.add_comm] at h59 ⊢
+  exact edgeWidth_mul_sound c a _ ba (lt_two_pow_bitlen c.val) ha h59
+
+/-! ## 6. Checking a region -/
+
+/-- The reads so far of each input and of each node output of a region. -/
 structure PortUses where
   inp : Array Usage
   out : Array (Array Usage)
@@ -600,17 +661,11 @@ structure PortUses where
 def PortUses.empty (nIn : Nat) (nodeOutLens : List Nat) : PortUses :=
   ⟨Array.replicate nIn .zero, (nodeOutLens.map fun k => Array.replicate k .zero).toArray⟩
 
+/-- Add `delta` reads of a port; a port out of range is ignored. -/
 def PortUses.addPort (u : PortUses) (p : Port) (delta : Usage) : PortUses :=
   match p with
-  | .inp i =>
-    if h : i < u.inp.size then { u with inp := u.inp.set i (Usage.add u.inp[i] delta) h } else u
-  | .out n k =>
-    if hn : n < u.out.size then
-      let row := u.out[n]
-      if hk : k < row.size then
-        { u with out := u.out.set n (row.set k (Usage.add row[k] delta) hk) hn }
-      else u
-    else u
+  | .inp i => { u with inp := u.inp.modify i (Usage.add · delta) }
+  | .out n k => { u with out := u.out.modify n (·.modify k (Usage.add · delta)) }
 
 def PortUses.addPorts (u : PortUses) (ps : List Port) (deltas : List Usage) : PortUses :=
   (ps.zip deltas).foldl (fun acc (p, d) => acc.addPort p d) u
@@ -619,7 +674,8 @@ def PortUses.get (u : PortUses) : Port → Usage
   | .inp i => u.inp.getD i .zero
   | .out n k => (u.out.getD n #[]).getD k .zero
 
-def getPortWidth (inW : List WidthGrade) (nodeW : List (List WidthGrade)) : Port → Except CoeffectError WidthGrade
+/-- The width of a port, given those of the inputs and of the earlier nodes' outputs. -/
+def getPortWidth (inW : Array WidthGrade) (nodeW : Array (Array WidthGrade)) : Port → Except CoeffectError WidthGrade
   | .inp i => match inW[i]? with
     | some w => .ok w
     | none => .error (.portOutOfRange s!"input {i} out of range")
@@ -627,6 +683,9 @@ def getPortWidth (inW : List WidthGrade) (nodeW : List (List WidthGrade)) : Port
     | some w => .ok w
     | none => .error (.portOutOfRange s!"node output ({n}, {k}) out of range")
 
+/-- The width of a word operation's result. For `sub` it is that of the first operand, which is right only
+without a borrow, and for `div` and `rem` only for a nonzero divisor; the lowering of `WeldRegion`
+constrains both. -/
 def wordOutWidth (op : WOp) (wa wb : WidthGrade) : WidthGrade :=
   match op with
   | .bin .add => WidthGrade.seq (WidthGrade.join wa wb) (.finite 1)
@@ -643,6 +702,7 @@ def wordOutWidth (op : WOp) (wa wb : WidthGrade) : WidthGrade :=
   | .div => wa
   | .rem => wb
 
+/-- The width of a shift by `k`. -/
 def shiftOutWidth (op : PShift) (wa : WidthGrade) (k : Nat) : WidthGrade :=
   match op, wa with
   | .lsl, .finite b => .finite (b + k)
@@ -651,13 +711,79 @@ def shiftOutWidth (op : PShift) (wa : WidthGrade) (k : Nat) : WidthGrade :=
   | .asr, .finite b => .finite (b - k)
   | _, .inf => .inf
 
+private theorem w64_eq : w64 = 2 ^ 64 := rfl
+
+/-- Operands below `2 ^` their widths give a result below `2 ^` the width of `wordOutWidth`, if `sub` does
+not borrow and a divisor is not zero. -/
+theorem wordOutWidth_sound (op : WOp) (x y ba bb bo : Nat) (hx : x < 2 ^ ba) (hy : y < 2 ^ bb)
+    (hx64 : x < w64) (hSub : op = .bin .sub → y ≤ x) (hDiv : op = .div ∨ op = .rem → y ≠ 0)
+    (h : wordOutWidth op (.finite ba) (.finite bb) = .finite bo) : op.eval x y < 2 ^ bo := by
+  have hmax1 : 2 ^ ba ≤ 2 ^ max ba bb := Nat.pow_le_pow_right (by decide) (Nat.le_max_left _ _)
+  have hmax2 : 2 ^ bb ≤ 2 ^ max ba bb := Nat.pow_le_pow_right (by decide) (Nat.le_max_right _ _)
+  cases op with
+  | bin b =>
+    cases b <;> simp only [wordOutWidth, WidthGrade.seq, WidthGrade.join, WidthGrade.finite.injEq] at h <;>
+      subst h <;> simp only [WOp.eval, PBin.eval]
+    · refine Nat.lt_of_le_of_lt (Nat.mod_le _ _) ?_
+      rw [Nat.pow_succ]
+      omega
+    · have hle := hSub rfl
+      rw [Nat.mod_eq_of_lt (show y < w64 by omega),
+        show x + (w64 - y) = (x - y) + w64 by omega, Nat.add_mod_right,
+        Nat.mod_eq_of_lt (by omega)]
+      omega
+    · refine Nat.lt_of_le_of_lt (Nat.mod_le _ _) ?_
+      rw [Nat.pow_add]
+      exact Nat.mul_lt_mul_of_lt_of_lt hx hy
+    · rcases Nat.le_total ba bb with hab | hab
+      · rw [Nat.min_eq_left hab]
+        exact Nat.lt_of_le_of_lt Nat.and_le_left hx
+      · rw [Nat.min_eq_right hab]
+        exact Nat.lt_of_le_of_lt Nat.and_le_right hy
+    · exact Nat.or_lt_two_pow (by omega) (by omega)
+    · exact Nat.xor_lt_two_pow (by omega) (by omega)
+  | cmp c =>
+    simp only [wordOutWidth, WidthGrade.finite.injEq] at h
+    subst h
+    simp only [WOp.eval, PCmp.eval]
+    exact Nat.lt_of_le_of_lt (Bool.toNat_le _) (by decide)
+  | div =>
+    simp only [wordOutWidth, WidthGrade.finite.injEq] at h
+    subst h
+    simp only [WOp.eval, udiv, hDiv (.inl rfl), ↓reduceIte]
+    exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hx
+  | rem =>
+    simp only [wordOutWidth, WidthGrade.finite.injEq] at h
+    subst h
+    have hy0 := hDiv (.inr rfl)
+    simp only [WOp.eval, urem, hy0, ↓reduceIte]
+    exact Nat.lt_trans (Nat.mod_lt _ (by omega)) hy
+
+/-- The same for a shift by `k` of a word of at most 63 bits. -/
+theorem shiftOutWidth_sound (op : PShift) (x k b bo : Nat) (hx : x < 2 ^ b) (hb : b ≤ 63)
+    (h : shiftOutWidth op (.finite b) k = .finite bo) : op.eval x k < 2 ^ bo := by
+  have hdiv : x / 2 ^ k < 2 ^ (b - k) := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos k), ← Nat.pow_add]
+    exact Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega))
+  cases op <;> simp only [shiftOutWidth, WidthGrade.finite.injEq] at h <;> subst h <;>
+    simp only [PShift.eval]
+  · refine Nat.lt_of_le_of_lt (Nat.mod_le _ _) ?_
+    rw [Nat.pow_add]
+    exact Nat.mul_lt_mul_of_pos_right hx (Nat.two_pow_pos k)
+  · exact hdiv
+  · have h63 : x < 2 ^ 63 := Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) hb)
+    simp only [h63, ↓reduceIte]
+    exact hdiv
+
+/-- Every declared input width is within the budget. -/
 def checkInputsBudget (budget : Nat) : Nat → List Coeffect → Except CoeffectError Unit
   | _, [] => .ok ()
   | i, g :: gs =>
     if WidthGrade.within budget g.width then checkInputsBudget budget (i + 1) gs
     else .error (.budgetExceeded i g.width budget)
 
-def checkOutsGo (budget : Nat) (inW : List WidthGrade) (nodeW : List (List WidthGrade)) :
+/-- The widths of the outputs, each within the budget, and the reads they add. -/
+def checkOutsGo (budget : Nat) (inW : Array WidthGrade) (nodeW : Array (Array WidthGrade)) :
     List Port → PortUses → Except CoeffectError (List WidthGrade × PortUses)
   | [], uses => .ok ([], uses)
   | p :: ps, uses => do
@@ -666,18 +792,21 @@ def checkOutsGo (budget : Nat) (inW : List WidthGrade) (nodeW : List (List Width
     let (ws, uses') ← checkOutsGo budget inW nodeW ps (uses.addPort p .one)
     .ok (w :: ws, uses')
 
+/-- Every input is read no more often than declared. -/
 def checkInUsesGo : Nat → List (Coeffect × Usage) → Except CoeffectError Unit
   | _, [] => .ok ()
   | i, (decl, used) :: rest =>
     if Usage.le used decl.usage then checkInUsesGo (i + 1) rest
     else .error (.affineReuse i (match used with | .zero => 0 | .one => 1 | .many => 2))
 
+/-- The widths of a node's outputs are within the budget. -/
 def checkNodeOutBudget (budget base : Nat) : Nat → List WidthGrade → Except CoeffectError Unit
   | _, [] => .ok ()
   | k, w :: ws =>
     if WidthGrade.within budget w then checkNodeOutBudget budget base (k + 1) ws
     else .error (.budgetExceeded (base * 64 + k) w budget)
 
+/-- Check a loop body once per step, adding up the reads of its inputs. -/
 def iterateCoeffects (f : List WidthGrade → Except CoeffectError (List Coeffect × List Usage)) :
     Nat → List WidthGrade → List Usage → Except CoeffectError (List WidthGrade × List Usage)
   | 0, curW, bodyUses => .ok (curW, bodyUses)
@@ -686,29 +815,30 @@ def iterateCoeffects (f : List WidthGrade → Except CoeffectError (List Coeffec
     iterateCoeffects f k (o.map (·.width)) (List.zipWith Usage.add bodyUses u)
 
 mutual
-/-- Internal region checker returning `(output grades, actual input usages)`. -/
+/-- The output grades of a region and the reads of its inputs. The two arms of a `gamma` count as the larger
+of their reads, the steps of a `theta` as the sum. -/
 def checkRegionGo (budget : Nat) : Region → List Coeffect → Except CoeffectError (List Coeffect × List Usage)
   | .mk tys nodes outs, inGrades => do
     if inGrades.length ≠ tys.length then
       .error (.arityMismatch tys.length inGrades.length)
     checkInputsBudget budget 0 inGrades
-    let inW := inGrades.map (·.width)
+    let inW := (inGrades.map (·.width)).toArray
     let outLens := nodes.map fun n => (nodeTy n).length
-    let (nodeW, uses0) ← checkNodesGo budget inW nodes [] (PortUses.empty tys.length outLens)
+    let (nodeW, uses0) ← checkNodesGo budget inW nodes #[] (PortUses.empty tys.length outLens)
     let (outW, uses) ← checkOutsGo budget inW nodeW outs uses0
     let inUses := uses.inp.toList
     checkInUsesGo 0 (inGrades.zip inUses)
     pure (outW.map (fun w => ⟨.many, w⟩), inUses)
 
-def checkNodesGo (budget : Nat) (inW : List WidthGrade) :
-    List Node → List (List WidthGrade) → PortUses → Except CoeffectError (List (List WidthGrade) × PortUses)
+def checkNodesGo (budget : Nat) (inW : Array WidthGrade) :
+    List Node → Array (Array WidthGrade) → PortUses → Except CoeffectError (Array (Array WidthGrade) × PortUses)
   | [], nodeW, uses => .ok (nodeW, uses)
   | n :: ns, nodeW, uses => do
     let (ow, uses') ← checkNodeGo budget inW nodeW n uses
-    checkNodeOutBudget budget nodeW.length 0 ow
-    checkNodesGo budget inW ns (nodeW ++ [ow]) uses'
+    checkNodeOutBudget budget nodeW.size 0 ow
+    checkNodesGo budget inW ns (nodeW.push ow.toArray) uses'
 
-def checkNodeGo (budget : Nat) (inW : List WidthGrade) (nodeW : List (List WidthGrade)) :
+def checkNodeGo (budget : Nat) (inW : Array WidthGrade) (nodeW : Array (Array WidthGrade)) :
     Node → PortUses → Except CoeffectError (List WidthGrade × PortUses)
   | .const c, uses => .ok ([.finite (bitlen c)], uses)
   | .word op a b, uses => do
@@ -734,7 +864,6 @@ def checkNodeGo (budget : Nat) (inW : List WidthGrade) (nodeW : List (List Width
     let (eOut, eUses) ← checkRegionGo budget e armGrades
     if tOut.length ≠ eOut.length then
       .error (.arityMismatch tOut.length eOut.length)
-    -- Mutually exclusive arms combine argument usages via `joinBranch` (max).
     let mergedUses := List.zipWith Usage.joinBranch tUses eUses
     let uses' := (uses.addPort pred .one).addPorts args mergedUses
     let mergedW := List.zipWith (fun a b => WidthGrade.join a.width b.width) tOut eOut
@@ -756,13 +885,13 @@ def checkNodeGo (budget : Nat) (inW : List WidthGrade) (nodeW : List (List Width
     .ok (outW, uses.addPorts args argUses)
 end
 
-/-- Top-level decidable coeffect checker for a structured `Weld.Region`. -/
+/-- Check a region against the declared grades of its inputs; returns the grades of its outputs. -/
 def checkRegionCoeffects (r : Region) (inputGrades : List Coeffect) (budget : Nat := maxBits) :
     Except CoeffectError (List Coeffect) := do
   let (outs, _) ← checkRegionGo budget r inputGrades
   pure outs
 
-theorem checkOutsGo_within (budget : Nat) (inW : List WidthGrade) (nodeW : List (List WidthGrade)) :
+theorem checkOutsGo_within (budget : Nat) (inW : Array WidthGrade) (nodeW : Array (Array WidthGrade)) :
     ∀ (ps : List Port) (uses uses' : PortUses) (ws : List WidthGrade),
     checkOutsGo budget inW nodeW ps uses = .ok (ws, uses') →
     ∀ w ∈ ws, WidthGrade.within budget w = true
@@ -793,8 +922,7 @@ theorem checkOutsGo_within (budget : Nat) (inW : List WidthGrade) (nodeW : List 
         simp only [hwt, Bool.not_false, ↓reduceIte] at h
         cases h
 
-/-- **Soundness of `checkRegionCoeffects`.** Every output grade of a checked region stays within
-`budget`. -/
+/-- The output widths of an accepted region are within `budget`. -/
 theorem checkRegionCoeffects_sound (r : Region) (inputGrades : List Coeffect) (budget : Nat)
     (outGrades : List Coeffect)
     (h : checkRegionCoeffects r inputGrades budget = .ok outGrades) :
@@ -819,13 +947,13 @@ theorem checkRegionCoeffects_sound (r : Region) (inputGrades : List Coeffect) (b
         | error e => rw [hi] at hgo; cases hgo
         | ok _ =>
           rw [hi] at hgo; dsimp only at hgo
-          cases hn : checkNodesGo budget (inputGrades.map (·.width)) nodes []
+          cases hn : checkNodesGo budget (inputGrades.map (·.width)).toArray nodes #[]
               (PortUses.empty tys.length (nodes.map fun n => (nodeTy n).length)) with
           | error e => rw [hn] at hgo; cases hgo
           | ok nres =>
             rw [hn] at hgo; dsimp only at hgo
             obtain ⟨nodeW, uses0⟩ := nres
-            cases ho : checkOutsGo budget (inputGrades.map (·.width)) nodeW outs uses0 with
+            cases ho : checkOutsGo budget (inputGrades.map (·.width)).toArray nodeW outs uses0 with
             | error e => rw [ho] at hgo; cases hgo
             | ok ores =>
               rw [ho] at hgo; dsimp only at hgo
@@ -845,9 +973,9 @@ private def coeffErrOf {α : Type} : Except CoeffectError α → Option Coeffect
   | .ok _ => none
   | .error e => some e
 
-/-! ## 7. `theorem` Negative Proofs -/
+/-! ## 7. Examples -/
 
-/-- A 2-input graph using wire 1 (affine mask) ONCE: `out = x + mask`. -/
+/-- `x + mask`. -/
 private def hgAffineOk : Hg :=
   { wires := [.field, .field, .field],
     ops := [.add],
@@ -855,7 +983,7 @@ private def hgAffineOk : Hg :=
     tOffsets := [0, 1], tWires := [2],
     inputs := [0, 1], outputs := [2], params := [] }
 
-/-- A 2-input graph reusing wire 1 (affine mask) TWICE: `y0 = x + mask`, `y1 = y0 + mask`. -/
+/-- `(x + mask) + mask`. -/
 private def hgAffineReuse : Hg :=
   { wires := [.field, .field, .field, .field],
     ops := [.add, .add],
@@ -863,7 +991,7 @@ private def hgAffineReuse : Hg :=
     tOffsets := [0, 1, 2], tWires := [2, 3],
     inputs := [0, 1], outputs := [3], params := [] }
 
-/-- Self-multiplication `mask * mask` consumes wire 0 twice (`fanout = 2 = ω > 1`). -/
+/-- `mask * mask`. -/
 private def hgSelfMul : Hg :=
   { wires := [.field, .field],
     ops := [.mul],
@@ -871,7 +999,7 @@ private def hgSelfMul : Hg :=
     tOffsets := [0, 1], tWires := [1],
     inputs := [0], outputs := [1], params := [] }
 
-/-- Product of two inputs `a * b`. -/
+/-- `a * b`. -/
 private def hgMul : Hg :=
   { wires := [.field, .field, .field],
     ops := [.mul],
@@ -879,9 +1007,8 @@ private def hgMul : Hg :=
     tOffsets := [0, 1], tWires := [2],
     inputs := [0, 1], outputs := [2], params := [] }
 
-/-- `theorem`: reusing an affine mask wire (`Usage.one`) twice fails with `CoeffectError.affineReuse`,
-whereas single use succeeds. -/
-theorem falsifier_affine_mask_reuse_rejected :
+/-- An affine input is accepted when read once and refused when read twice, also by one edge. -/
+example :
     coeffErrOf (checkHgCoeffects hgAffineOk [Coeffect.unrestricted 16, Coeffect.affine 16] 59) = none ∧
     coeffErrOf (checkHgCoeffects hgAffineReuse [Coeffect.unrestricted 16, Coeffect.affine 16] 59) =
       some (.affineReuse 1 2) ∧
@@ -889,15 +1016,14 @@ theorem falsifier_affine_mask_reuse_rejected :
       some (.affineReuse 0 2) := by
   decide +kernel
 
-/-- `theorem`: multiplying two 32-bit wires produces width `32 + 32 = 64 > 59` and is rejected with
-`CoeffectError.budgetExceeded`, whereas `28 + 28 = 56 ≤ 59` succeeds. -/
-theorem falsifier_width_budget_overflow_rejected :
+/-- A product of two 32-bit wires exceeds 59 bits; one of two 28-bit wires does not. -/
+example :
     coeffErrOf (checkHgCoeffects hgMul [Coeffect.unrestricted 32, Coeffect.unrestricted 32] 59) =
       some (.budgetExceeded 2 (.finite 64) 59) ∧
     coeffErrOf (checkHgCoeffects hgMul [Coeffect.unrestricted 28, Coeffect.unrestricted 28] 59) = none := by
   decide +kernel
 
-/-- A `Gamma` using an affine salt wire once in each mutually exclusive arm (`max(1, 1) = 1`). -/
+/-- A conditional whose arms each read input 2 once. -/
 private def rGammaAffineOk : Region :=
   .mk [.word, .word, .word]
     [.gamma (.inp 0) [.inp 1, .inp 2]
@@ -905,7 +1031,7 @@ private def rGammaAffineOk : Region :=
       (.mk [.word, .word] [.word (.bin .xor) (.inp 0) (.inp 1)] [.out 0 0])]
     [.out 0 0]
 
-/-- A `Gamma` reusing an affine salt wire twice inside one arm (`1 + 1 = ω > 1`). -/
+/-- The same with one arm reading it twice. -/
 private def rGammaAffineReuse : Region :=
   .mk [.word, .word, .word]
     [.gamma (.inp 0) [.inp 1, .inp 2]
@@ -915,14 +1041,15 @@ private def rGammaAffineReuse : Region :=
       (.mk [.word, .word] [.word (.bin .xor) (.inp 0) (.inp 1)] [.out 0 0])]
     [.out 0 0]
 
-/-- A `Theta` loop consuming an affine wire once per iteration: `trip = 1` ok, `trip = 2` rejected. -/
+/-- A loop of `trip` steps, each reading its second variable once. -/
 private def rThetaAffine (trip : Nat) : Region :=
   .mk [.word, .word]
     [.theta trip [.inp 0, .inp 1]
       (.mk [.word, .word] [.word (.bin .add) (.inp 0) (.inp 1), .const 0] [.out 0 0, .out 1 0])]
     [.out 0 0]
 
-theorem falsifier_region_gamma_and_theta_affine :
+/-- Reads in different arms count once, reads in one arm or in two steps of a loop add up. -/
+example :
     coeffErrOf (checkRegionCoeffects rGammaAffineOk
         [Coeffect.unrestricted 1, Coeffect.unrestricted 16, Coeffect.affine 16] 59) = none ∧
     coeffErrOf (checkRegionCoeffects rGammaAffineReuse
@@ -934,5 +1061,8 @@ theorem falsifier_region_gamma_and_theta_affine :
         [Coeffect.unrestricted 16, Coeffect.affine 16] 59) =
       some (.affineReuse 1 2) := by
   decide +kernel
+
+#assert_std_axioms checkHgCoeffects_sound checkRegionCoeffects_sound wordOutWidth_sound
+  shiftOutWidth_sound edgeWidth_scale_sound
 
 end Dsig.Compiler.Coeffects

@@ -287,6 +287,24 @@ def wfArr (g : Hg) : Bool :=
     List.getD_eq_getElem?_getD, Array.toList_extract, List.size_toArray,
     List.getElem?_toArray, List.toList_toArray]
 
+/-- `edgeList` with the CSR arrays indexed directly: the compiled `edgeList` (`edgeList_eq_arr`). The
+list form walks to each edge's offset from the start. -/
+def edgeListArr (g : Hg) : List Edge :=
+  let so := g.sOffsets.toArray
+  let sw := g.sWires.toArray
+  let to := g.tOffsets.toArray
+  let tw := g.tWires.toArray
+  let pa := g.params.toArray
+  (List.range g.ops.length).zipWith (fun e op =>
+    ⟨op, (pa.extract op.payloadAt (op.payloadAt + op.payloadLen)).toList,
+      (sw.extract (so.getD e 0) (so.getD (e + 1) 0)).toList,
+      (tw.extract (to.getD e 0) (to.getD (e + 1) 0)).toList⟩) g.ops
+
+@[csimp] theorem edgeList_eq_arr : @edgeList = @edgeListArr := by
+  funext g
+  simp only [edgeList, edgeListArr, payload, srcs, tgts, slice, Array.getD_eq_getD_getElem?,
+    List.getD_eq_getElem?_getD, Array.toList_extract, List.getElem?_toArray, List.toList_toArray]
+
 end Hg
 
 /-! ## Order and the evaluator -/
@@ -427,9 +445,21 @@ theorem evalEdges_eq_total : ∀ (es : List Edge) (v u : Assign),
 
 namespace Hg
 
+/-- The inputs are distinct, the edges are in order, and every wire is an input or a target. -/
 def ordered (g : Hg) : Bool :=
   decide g.inputs.Nodup && orderedFrom g.edgeList g.inputs &&
   (List.range g.wires.length).all (· ∈ definedAfter g.edgeList g.inputs)
+
+/-- `ordered` with the edge list and the set of defined wires computed once: the compiled `ordered`
+(`ordered_eq_hash`). -/
+def orderedHash (g : Hg) : Bool :=
+  let es := g.edgeList
+  let ds := Std.HashSet.ofList (definedAfter es g.inputs)
+  nodupHash g.inputs && orderedFrom es g.inputs && (List.range g.wires.length).all (fun w => ds.contains w)
+
+@[csimp] theorem ordered_eq_hash : @ordered = @orderedHash := by
+  funext g
+  simp [ordered, orderedHash, nodupHash_eq, Std.HashSet.contains_ofList]
 
 def defined (g : Hg) : List Nat := definedAfter g.edgeList g.inputs
 
