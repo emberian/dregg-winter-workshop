@@ -78,4 +78,58 @@ theorem headerProg_accepts_iff (words : List Nat) (free : Nat → Bool) :
 
 #assert_std_axioms headerProg_spec headerProg_accepts_iff
 
+/-! ## A check that takes the header from its key
+
+A receiver that holds the header's words need not be sent them. It lays its own
+words over the absorbed stream, at every position of the header that `free` does
+not name, and runs the transcript on that. -/
+
+/-- The streams with the receiver's header laid over them: absorbed word `i` of
+the header is `words[i]` unless `free` names it; every other word is the
+stream's own. -/
+def laid (words : List Nat) (free : Nat → Bool) (S : Streams) : Streams := fun k i =>
+  if k = 0 ∧ i < words.length ∧ free i = false then BitVec.ofNat 64 (words.getD i 0) else S k i
+
+/-- Laying the header changes no word that `free` names and no word after the header. -/
+theorem laid_free (words : List Nat) (free : Nat → Bool) (S : Streams) {i : Nat}
+    (h : words.length ≤ i ∨ free i = true) : laid words free S 0 i = S 0 i := by
+  unfold laid
+  rcases h with h | h
+  · rw [ite_eq_right (fun hc => absurd hc.2.1 (Nat.not_lt.mpr h))]
+  · rw [ite_eq_right (fun hc => by rw [h] at hc; exact Bool.noConfusion hc.2.2)]
+
+/-- Laying the header changes no stream but the absorbed one. -/
+theorem laid_other (words : List Nat) (free : Nat → Bool) (S : Streams) {k : Nat} (h : k ≠ 0) (i : Nat) :
+    laid words free S k i = S k i := by
+  unfold laid
+  rw [ite_eq_right (fun hc => h hc.1)]
+
+/-- **The header step accepts what is laid.** Whatever the streams hold, the
+header's program accepts them with the receiver's words laid over them. -/
+theorem headerProg_accepts_laid (words : List Nat) (free : Nat → Bool) (S : Streams) :
+    accepts (build (F := F) {} (TransparentEmit.headerProg words free)).2.prog (laid words free S) := by
+  rw [headerProg_accepts_iff]
+  intro i hi hf
+  have hw : words.getD i 0 = words[i] := by simp [hi]
+  unfold laid
+  rw [ite_eq_left ⟨rfl, hi, hf⟩, hw]
+
+/-- **Laying is the identity on accepted streams.** Streams the header step
+accepts already hold the receiver's words, so a check that lays them accepts
+exactly the proofs a check that compares them accepts, and reads the same words. -/
+theorem laid_of_accepts (words : List Nat) (free : Nat → Bool) (S : Streams)
+    (h : accepts (build (F := F) {} (TransparentEmit.headerProg words free)).2.prog S) :
+    laid words free S = S := by
+  rw [headerProg_accepts_iff] at h
+  funext k i
+  unfold laid
+  split
+  · rename_i hc
+    obtain ⟨rfl, hi, hf⟩ := hc
+    have hw : words.getD i 0 = words[i] := by simp [hi]
+    rw [hw, h i hi hf]
+  · rfl
+
+#assert_std_axioms laid_free laid_other headerProg_accepts_laid laid_of_accepts
+
 end PanZk.Zkvm.TransparentHeaderSpec

@@ -639,8 +639,10 @@ impl<R: L1Rpc> VaultClient<R> {
         &self, check: Pubkey, [vk, book]: [Pubkey; 2], vk_words: &[u64], proof_words: &[u64], deposits: &[(Root, u64)], exits: &[(Root, u64)],
     ) -> Result<u64, String> {
         let payer = self.payer()?;
-        let bytes = machine::bytes(proof_words);
-        let mut rest = bytes.chunks(CHUNK).enumerate();
+        // The words before are the key's, and the check takes them from it.
+        let from = 8 * machine::written_from(vk_words);
+        let bytes = machine::bytes(proof_words).get(from..).ok_or("a proof shorter than its header")?;
+        let mut rest = bytes.chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
         let (mut units, mut cranks) = (0, 0);
         loop {
             let head = self.rpc.data_prefix(&check, 8 * machine::c::LEN)?.ok_or("the check's account is gone")?;
@@ -654,9 +656,9 @@ impl<R: L1Rpc> VaultClient<R> {
                     return Err(format!("the check of the proof is not done after {MAX_CRANKS} calls"));
                 }
             }
-            let there = more.map_or(proof_words.len(), |(i, c)| (i * CHUNK + c.len()) / 8);
-            let write = more.map(|(i, c)| {
-                let data = [&[vault::CHECK_WRITE][..], &((i * CHUNK) as u32).to_le_bytes(), c].concat();
+            let there = more.map_or(proof_words.len(), |(at, c)| (at + c.len()) / 8);
+            let write = more.map(|(at, c)| {
+                let data = [&[vault::CHECK_WRITE][..], &(at as u32).to_le_bytes(), c].concat();
                 self.ix(vec![signer(payer), rw(check)], data)
             });
             let data = [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &(there as u32).to_le_bytes()].concat();

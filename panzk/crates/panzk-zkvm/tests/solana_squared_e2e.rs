@@ -2153,11 +2153,13 @@ impl L1 {
         u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().unwrap())
     }
 
-    /// Check `proof`, or say how it is refused: each call writes the next of its words and goes on over those written. With what
-    /// was spent, the units of the calls that began in the program, in the ring switch's weight, and in the openings.
+    /// Check `proof`, or say how it is refused: each call writes the next of its words and goes on over those written, from the
+    /// first that is not the key's ([`machine::written_from`]). With what was spent, the units of the calls that began in the
+    /// program, in the ring switch's weight, and in the openings.
     fn check(&mut self, key: &L1Key, check: Pubkey, proof: &[u64]) -> Result<(Spent, [u64; 3]), String> {
         let (mut spent, mut parts) = (Spent::default(), [0; 3]);
-        let mut rest = machine::bytes(proof).chunks(CHUNK).enumerate().map(|(i, c)| (i * CHUNK, c));
+        let from = 8 * machine::written_from(&key.words);
+        let mut rest = machine::bytes(proof)[from.min(8 * proof.len())..].chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
         while self.phase(check) != machine::DONE {
             let d = self.svm.get_account(&check).unwrap().data;
             let head: Vec<u64> = d[..8 * machine::c::LEN].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
@@ -2297,7 +2299,7 @@ fn settle_paid(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1
     settled.add(l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check])).unwrap();
     l.claim(&h, &above, exits.len() - 1, 1_000_000).unwrap();
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
-    let cost = Cost { units: opened.units + checked.units + told.units + settled.units, transactions: opened.calls + checked.calls + told.calls + 1, bytes: 8 * words.len() };
+    let cost = Cost { units: opened.units + checked.units + told.units + settled.units, transactions: opened.calls + checked.calls + told.calls + 1, bytes: 8 * (words.len() - machine::written_from(&key.words)) };
     println!(
         "{name} room, {actions} actions, {:?} at 2^-{}: proved in {proved:?}; {} queries, {} bytes of proof; written and checked in {} calls, {} units ({program} in the program, {weight} in the ring switch's weight, {openings} in the openings), at most {}; told in {}, settled in {}: {} units, {} transactions. Key: {} bytes, {} transactions once",
         opening.target,
@@ -2564,7 +2566,7 @@ fn l1_checks_the_proof_at_each_rate() {
 /// L1 refuses a proof with a word changed, wherever the word is, though the prover grinds for its change; and with a good proof, a
 /// header that says anything else, whoever signs it.
 #[test]
-fn l1_refuses_a_changed_proof_and_a_false_header() {
+fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     let (vault, bob, thief) = (L1::vault_address(), addr(&users().bob), [0x7E; 32]);
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = c.ledger.clone();
@@ -2606,19 +2608,20 @@ fn l1_refuses_a_changed_proof_and_a_false_header() {
         let (check, _) = l.upload(&key, &bad, 60 + i as u8);
         assert!(refused_by(l.check(&key, check, &bad), want), "{what}");
     }
-    // A header word that is the key's; a proof cut short.
-    let mut w = words.clone();
-    w[header - 100] ^= 1;
-    let (check, _) = l.upload(&key, &w, 80);
-    assert!(refused_by(l.check(&key, check, &w), Unchecked::Header));
+    // A proof cut short.
     let short = &words[..words.len() - 1];
     let (check, _) = l.upload(&key, short, 81);
     assert!(refused_by(l.check(&key, check, short), Unchecked::Length));
 
     // The good proof: once it is being checked nobody writes what the transcript has taken, and nobody but its payer goes on with
-    // it. What the transcript has not taken yet may still be written, the same bytes or others.
+    // it. What the transcript has not taken yet may still be written, the same bytes or others. Where the header's words are the
+    // key's the check takes the key's, whatever is written there.
     let (check, _) = l.upload(&key, &words, 82);
-    l.put(check, &words);
+    let mut w = words.clone();
+    for i in [0, 5, header - 100, statement + 10] {
+        w[i] ^= 1;
+    }
+    l.put(check, &w);
     l.crank(&key, check, None, words.len()).unwrap();
     let write = l.write(check, 0, &[1]);
     assert!(l.send(&[write], false).is_err());

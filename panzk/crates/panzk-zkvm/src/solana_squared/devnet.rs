@@ -382,17 +382,19 @@ impl Devnet {
         let tx = signed_tx(&self.svm, &[make, open], &[&self.payer, &new], 100_000)?;
         spent.add(units(self.svm.send_transaction(tx))?);
         let check = new.pubkey();
-        let bytes = machine::bytes(proof);
-        let mut rest = bytes.chunks(CHUNK).enumerate();
+        // The words before are the key's, and the check takes them from it.
+        let from = 8 * machine::written_from(words);
+        let bytes = machine::bytes(proof).get(from..).ok_or("a proof shorter than its header")?;
+        let mut rest = bytes.chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
         loop {
             let d = self.svm.get_account(&check).ok_or("the check's account")?.data;
             if u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().expect("8 bytes")) == machine::DONE {
                 return Ok((check.to_bytes(), spent));
             }
             let more = rest.next();
-            let there = more.map_or(proof.len(), |(i, c)| (i * CHUNK + c.len()) / 8);
-            let write = more.map(|(i, c)| {
-                let data = [&[l1::CHECK_WRITE][..], &((i * CHUNK) as u32).to_le_bytes(), c].concat();
+            let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
+            let write = more.map(|(at, c)| {
+                let data = [&[l1::CHECK_WRITE][..], &(at as u32).to_le_bytes(), c].concat();
                 ix(vec![payer.clone(), rw(check)], data)
             });
             let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();

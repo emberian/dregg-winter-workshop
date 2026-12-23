@@ -167,10 +167,18 @@ fn a_changed_word_is_refused_where_it_is_read() {
         *seen.entry(format!("{phase} {why:?}")).or_insert(0) += 1;
         (phase, why)
     };
-    // The header but for the statement and the root, which others check.
+    // The header but for the statement and the root, which others check: the check takes the key's words, whatever is written
+    // there, so the proof is the same one; and under a key of another header the transcript is another, which this proof's
+    // rounds are not of.
     for i in [0, 5, 100, header - 100] {
-        assert_eq!(refused(i, 3), (machine::PROGRAM, Refused::Header));
+        let mut w = words.clone();
+        w[i] ^= 1 << 3;
+        check(&key, book, &w, u64::MAX).unwrap();
+        let mut other = key.clone();
+        other[key[machine::k::HEADER_AT] as usize + i] ^= 1 << 3;
+        assert_eq!(check(&other, book, &words, u64::MAX).expect_err("a key of another header"), (machine::PROGRAM, Refused::Program));
     }
+    assert!(machine::written_from(&key) > 400 && machine::written_from(&key) < header);
     // Everything the prover sends before the queries: rounds, values and links of each coprocessor, the claim batch, the opening's
     // sum-check and its final polynomial's low half. A root of an inner tree is absorbed there too and is the trees' to check.
     let roots: Vec<usize> = (1..key[machine::k::STAGES] as usize).map(|s| key[machine::k::STAGE_ROOTS + s] as usize).collect();

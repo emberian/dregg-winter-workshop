@@ -6,8 +6,8 @@
 //! of work costs until the next one does not fit; nothing reads the transaction's meter.
 //!
 //! 1. The key's program runs on the absorbed and the drawn words, and every value it checks is zero. The transcript is run over the
-//!    words as the program comes to need them: the header's words are the key's, but for the statement and the root, and the drawn
-//!    words are kept.
+//!    words as the program comes to need them, and the drawn words are kept. The header's words are the key's, but for the
+//!    statement's that vary and the root: the check takes them from its key, and nobody writes them ([`written_from`]).
 //! 2. The openings: each queried fiber is folded and hashed, each tree climbed to its root, and the last folds are the final
 //!    polynomial's values.
 //!
@@ -90,9 +90,16 @@ pub const MAX_FROB: usize = 32;
 /// the instance; the actions and three digests. A finished check has this many from the statement's first on: of a book whose statement
 /// is shorter ([`k::STATEMENT_LEN`]) the rest are the key's.
 pub const STATEMENT_WORDS: usize = 32;
+/// The first words of a statement are the key's: the entry, the arguments and the limit.
+const STATEMENT_FIXED: usize = 4;
 /// Whether word `i` of a statement of `n` is one a key leaves to the proof.
 pub fn varies(i: usize, n: usize) -> bool {
-    i >= 4 && i != 10 && i < n
+    i >= STATEMENT_FIXED && i != 10 && i < n
+}
+/// The first word of a proof of `key` that is its payer's to write. Those before it are header words the key has, and the check
+/// absorbs the key's whatever the account holds there; so it does those after it that are not the statement's own or the root.
+pub fn written_from(key: &[u64]) -> usize {
+    key[k::STATEMENT] as usize + STATEMENT_FIXED
 }
 
 // The program's units are 16 bits. An operand is a register, or from `CONST` on a constant.
@@ -241,6 +248,7 @@ pub mod price {
     /// A drawn block of the transcript, and each word absorbed into it.
     pub const BLOCK: u64 = 900;
     pub const BLOCK_WORD: u64 = 5;
+    /// A word of the header, taken from the key.
     pub const HEADER_WORD: u64 = 12;
     pub const OP: u64 = 160;
     /// An operation that reads values, beside those.
@@ -281,8 +289,6 @@ pub enum Refused {
     State = 200,
     /// The proof is shorter or longer than the key's proofs.
     Length,
-    /// A header word is not the key's.
-    Header,
     /// A value of the program is not zero, or a word not the one it must be.
     Program,
     Grinding,
@@ -556,18 +562,23 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
             return Ok(false);
         }
         let from = self.proof + taken;
-        let words = self.c.get(from..from + pending).ok_or(Refused::Length)?;
+        if from + pending > self.c.len() {
+            return Err(Refused::Length);
+        }
         if header != 0 {
+            // The header's words are the key's: the transcript absorbs those, and the proof's own only where the statement varies
+            // and at the root.
             let (st, root) = (key[k::STATEMENT] as usize, key[k::ROOT] as usize);
-            let is = &key[key[k::HEADER_AT] as usize + taken..][..header];
-            for (i, (w, is)) in words.iter().zip(is).enumerate() {
-                let i = taken + i;
-                let free = i >= st && varies(i - st, key[k::STATEMENT_LEN] as usize) || (root..root + 4).contains(&i);
-                if w != is && !free {
-                    return Err(Refused::Header);
+            let is = key.get(key[k::HEADER_AT] as usize + taken..).and_then(|w| w.get(..header)).ok_or(Refused::Key)?;
+            for (i, is) in is.iter().enumerate() {
+                let at = taken + i;
+                let free = at >= st && varies(at - st, key[k::STATEMENT_LEN] as usize) || (root..root + 4).contains(&at);
+                if !free {
+                    self.c[from + i] = *is;
                 }
             }
         }
+        let words = &self.c[from..from + pending];
         let mut head = [4, u8::from(draw == 0), self.c[c::CONSUMED] as u8, b'D', b'R', b'G', b'F', b'1'];
         let (chain, words) = (bytes(&self.c[c::CHAIN..c::CHAIN + 8]), bytes(words));
         let lo = self.h.keccak256_slices(&[&head, chain, words]);
