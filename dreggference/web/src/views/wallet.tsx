@@ -3,12 +3,13 @@
 // Solana. What was done is followed until Solana has settled it.
 import { For, Match, Show, Switch, createResource, createSignal } from "solid-js";
 import type { Entry } from "../../wallet-ext/src/ledger";
+import { Solana } from "../../wallet-ext/src/node";
 import { type Chain, asked } from "../chain";
 import { about, ago, base58, decimal, plainly, said, short, sol, some, units } from "../format";
 import type { Session } from "../session";
 import { Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Seen, askFor, linkTo } from "./links";
-import { Connected, FEE, PickWallet, payable, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Connected, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 type Way = "send" | "add" | "withdraw" | "request";
 const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"]];
@@ -42,7 +43,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     <Activity chain={chain} session={session} />
     </div><div class="under">
     <Show when={session.me() && !session.elsewhere()}><Settings session={session} /></Show>
-    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. One operator runs it. <a href="#/about">What Solana checks, and what you trust the operator for</a></p>
+    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. One operator runs it. <a href="#/about">How it works, and what you trust the operator for</a></p>
     </div></div>;
 }
 
@@ -70,7 +71,7 @@ function Begin(p: { chain: Chain; session: Session }) {
         <Panel title="Without a wallet" note="The account's keys are kept in this browser. A recovery code opens it elsewhere.">
           <Go of={fresh} name="Open an account here" busy={step()} />
           <Show when={restoring()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button></p>}>
-            <form class="form" onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy={step()} quiet /></form></Show>
+            <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy={step()} quiet /></form></Show>
         </Panel>
       </div>
     </Show>
@@ -102,7 +103,7 @@ function Send(p: { session: Session }) {
     setAmount("");
   });
   return <Panel title="Send by link" note="You get a link to send. Whoever opens it first gets the SOL, and needs no account beforehand. You can take it back until then.">
-    <Show when={made()} fallback={<form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></form>}>
+    <Show when={made()} fallback={<form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></form>}>
       {seed => <div class="form"><Share seed={seed()} /><p class="fine">The link is the money. Send it privately, to one person. It stays in the list below.</p><p class="fine"><button type="button" class="text" onClick={() => setMade(undefined)}>Make another</button></p></div>}</Show>
   </Panel>;
 }
@@ -115,18 +116,18 @@ function Share(p: { seed: string }) {
 interface Offer { lamports: string; above: string; left_today: number }
 function Add(p: { chain: Chain; session: Session }) {
   const { session, chain } = p, { solana } = session, [amount, setAmount] = createSignal(""), [here, setHere] = createSignal("");
-  const { balance, refetch } = solanaBalance(chain, session), own = () => BigInt(good(session.view()?.solana)?.balance ?? 0);
+  const { balance, now, refetch } = solanaBalance(chain, session), own = () => BigInt(good(session.view()?.solana)?.balance ?? 0);
   const [offer, { refetch: askAgain }] = createResource(() => chain.url(), () => asked<Offer>(chain.node(), "/faucet").catch(e => ({ error: said(e) })));
   const had = () => session.view()?.activity.some(e => e.title.startsWith("Test SOL") && e.status === "done");
   const rent = solanaRent(chain), most = (n: bigint | undefined) => { const r = rent(); return n === undefined || !r ? undefined : payable(n, r); };
-  const need = (text: string, has: bigint | undefined) => toPayIn(units(text, 9), has, rent());
-  const from = doing(async () => { await session.act(x => x.deposit(need(amount(), balance()), solana.outside())); setAmount(""); void refetch(); return "Added."; });
-  const move = doing(async () => { await session.act(x => x.deposit(need(here(), own()))); setHere(""); return "Added."; });
+  const rpc = () => chain.network()!.rpc, need = async (text: string, has: Promise<bigint>) => toPayIn(units(text, 9), await has, await rentAt(rpc()));
+  const from = doing(async () => { const n = await need(amount(), now()); await session.act(x => x.deposit(n, solana.outside())); setAmount(""); void refetch(); return "Added."; });
+  const move = doing(async () => { const n = await need(here(), new Solana(rpc()).balance(session.me()!.address)); await session.act(x => x.deposit(n)); setHere(""); return "Added."; });
   const free = doing(async () => { await session.act(x => x.faucet()); return "Added."; });
   return <Panel title="Add SOL">
     <h3>From a Solana wallet</h3>
     <Show when={solana.outside()} fallback={<PickWallet session={session} quiet name={w => "Connect " + w} />}>
-      <form class="form" onSubmit={e => { e.preventDefault(); void from.start(); }}><Connected session={session} />
+      <form class="form" onInput={from.clear} onSubmit={e => { e.preventDefault(); void from.start(); }}><Connected session={session} />
         <Show when={balance() === 0n}><p class="fine">It has no SOL on Devnet. <a href="https://faucet.solana.com" target="_blank" rel="noopener">Solana's faucet</a> gives some.</p></Show>
         <Amount value={amount()} set={setAmount} most={most(balance())} /><Go of={from} name="Add it" busy="Waiting for your wallet and Solana…" /></form></Show>
     <p class="fine">Your wallet shows you a transaction on Devnet, with a fee of {sol(FEE)}. <Show when={rent()}>{r => <>Solana also keeps {sol(r().record)} until the deposit has settled, and then returns it. </>}</Show>If the wallet warns that it cannot simulate it, switch the wallet to Devnet.</p>
@@ -138,7 +139,7 @@ function Add(p: { chain: Chain; session: Session }) {
       </Switch></Show>
     <h3>From anywhere else</h3>
     <p class="fine">Send Devnet SOL to <Copy text={session.me()!.address} what="this wallet's Devnet address" head={8} tail={8} />, then move it in here. The address holds {sol(own())} now.</p>
-    <Show when={(most(own()) ?? 0n) > 0n}><form class="form" onSubmit={e => { e.preventDefault(); void move.start(); }}><Amount value={here()} set={setHere} most={most(own())} /><Go of={move} name="Move it in" busy="Waiting for Solana…" quiet /></form></Show>
+    <Show when={(most(own()) ?? 0n) > 0n}><form class="form" onInput={move.clear} onSubmit={e => { e.preventDefault(); void move.start(); }}><Amount value={here()} set={setHere} most={most(own())} /><Go of={move} name="Move it in" busy="Waiting for Solana…" quiet /></form></Show>
   </Panel>;
 }
 
@@ -152,10 +153,10 @@ function Withdraw(p: { chain: Chain; session: Session }) {
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
     await session.act(x => x.withdraw(n, to()));
     setAmount("");
-    return "On its way. You can follow it below.";
+    return "On its way. In progress shows how far it is.";
   });
   return <Panel title="Withdraw to Solana" note={<>Solana pays it once it has checked the proof of its batch, {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)} from now.</>}>
-    <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}>
+    <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
       <Amount value={amount()} set={setAmount} most={spendable(session)} />
       <Field name="Solana address" value={to()} set={setTyped} placeholder="Any address on Devnet" />
       <Show when={!session.solana.outside() && session.solana.found().length}><PickWallet session={session} quiet name={w => `Use my ${w} address`} /></Show>

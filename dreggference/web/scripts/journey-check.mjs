@@ -82,6 +82,8 @@ async function person(who, at, key, phone = false) {
 
 const did = [], hers = solanaKey(), cleos = solanaKey();
 const status = () => ask("/status");
+/** A public RPC takes so many calls of one address, and the pages here make theirs from the same one. */
+const LOOKS = /devnet/.test(network.rpc) ? 5_000 : 1_000;
 /** Withdraw, and wait until Solana has paid it, with the page open. */
 async function withdraws(u, amount, address) {
   await u.press("Withdraw"); await u.page.getByLabel("Amount").fill(amount);
@@ -91,7 +93,7 @@ async function withdraws(u, amount, address) {
   const left = await u.did("Sent to Solana");
   await u.shot("on-the-way");
   step(`${u.who}'s withdrawal is in batch ${left.seq}; Solana has settled ${(await status()).vault.seq}`);
-  await until("Solana to pay " + u.who, async () => { await u.page.mouse.click(5, 5); return (await balance(to)) > before; }, PATIENCE, 1_000);
+  await until("Solana to pay " + u.who, async () => { await u.page.mouse.click(5, 5); return (await balance(to)) > before; }, PATIENCE, LOOKS);
   did.push([u.who + "'s withdrawal", (await u.did("Paid out on Solana")).signature]);
   step(u.who + " was paid out on Solana, unasked");
   return to;
@@ -122,7 +124,7 @@ async function withAWallet() {
   await ana.page.getByLabel("Amount").first().fill("0.0099"); await ana.press("Add it");
   await ana.page.getByText(/can pay in up to/).waitFor();
   assert.deepEqual(ana.signed, ["text"], "what cannot be paid is not asked for");
-  await ana.page.getByLabel("Amount").first().fill("0.004"); await ana.shot("3-adds");
+  await ana.page.getByLabel("Amount").first().fill("0.004"); assert.equal(await ana.page.getByText(/can pay in up to/).count(), 0, "what was said of another amount is gone"); await ana.shot("3-adds");
   await ana.press("Add it");
   did.push(["ana's deposit", (await ana.did("Added from Solana")).signature]);
   await ana.holding("0.013995");
@@ -202,4 +204,8 @@ try {
   }
   assert.deepEqual(errors, [], "no error in any console");
   step("done");
+} catch (e) {
+  // What they saw.
+  for (const p of browser.contexts().flatMap(c => c.pages())) console.error("--- " + p.url().slice(0, 80) + "\n" + await p.locator("main").innerText({ timeout: 1000 }).catch(() => ""));
+  throw e;
 } finally { await browser.close(); }

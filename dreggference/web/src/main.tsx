@@ -17,7 +17,7 @@ import { NodePage, Offline } from "./views/node";
 import { Ask, Take } from "./views/take";
 import { Wallet } from "./views/wallet";
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "About", gate: "Withdrawals that a model approves", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", gate: "Withdrawals that a model approves", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** A ledger that Solana checks by a proof has accounts under one-time keys, and no pool and no notes. */
 const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "build", "about"] : ["wallet", "ledger", "build", "about"];
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };

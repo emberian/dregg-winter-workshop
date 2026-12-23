@@ -7,7 +7,7 @@ import { about, said, short, sol, units } from "../format";
 import type { Session } from "../session";
 import { Field, Go, doing } from "../ui";
 import { Seen, askedFor } from "./links";
-import { Connected, PickWallet, payable, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Connected, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 /** Somebody was sent a link. */
 export function Take(p: { chain: Chain; session: Session; seed: string }) {
@@ -34,21 +34,21 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
       <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/">Open your account</a></p></Match>
     </Switch>
-    <p class="notice">This is SOL on a test network and has no value. <a href="#/about">What this network is</a></p>
+    <p class="notice">This is SOL on a test network and has no value. <a href="#/about">How it works</a></p>
   </div>;
 }
 
 /** Somebody is asked to pay from their Solana wallet into an account here. */
 export function Ask(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p, asked = () => askedFor(p.at), [typed, setTyped] = createSignal(""), [paid, setPaid] = createSignal<{ n: bigint; signature: string }>();
-  const { balance, refetch } = solanaBalance(chain, session), lamports = () => asked()?.lamports;
+  const { balance, now, refetch } = solanaBalance(chain, session), lamports = () => asked()?.lamports;
   const rent = solanaRent(chain), most = () => { const b = balance(), r = rent(); return b !== undefined && r ? payable(b, r) : undefined; };
   // The page checks for itself that somebody has the account, before anybody pays into it.
   const [there] = createResource(() => asked() && chain.state() ? asked()!.address : undefined, async address => {
     try { address32(address); await checker(); return { ok: (await chain.node().account(address32(address))) !== null }; } catch (e) { return { error: said(e) }; }
   });
   const go = doing(async () => {
-    const n = toPayIn(lamports() ?? units(typed(), 9), balance(), rent());
+    const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!.rpc));
     setPaid({ n, signature: await session.payIn(asked()!.address, n) }); void refetch();
   });
   return <div class="narrow">
@@ -61,11 +61,11 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
         <h1>Pay {lamports() ? sol(lamports()!) : "SOL"} to {short(asked()!.address, 4, 4)}</h1>
         <p class="lead">You pay with an ordinary transaction from your Solana wallet, on Devnet. It arrives in their Solana² account.</p>
         <Show when={session.solana.outside()} fallback={<PickWallet session={session} name={w => "Connect " + w} />}>
-          <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}><Connected session={session} />
+          <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Connected session={session} />
             <Show when={!lamports()}><Field name="Amount" unit="SOL" value={typed()} set={setTyped} numeric help={most() !== undefined ? `Up to ${sol(most()!)}` : undefined} /></Show>
             <Go of={go} name={lamports() ? `Pay ${sol(lamports()!)}` : "Pay"} busy="Waiting for your wallet and Solana…" /></form></Show>
       </Match>
     </Switch>
-    <p class="notice">This is SOL on a test network and has no value. Solana settles what is done here in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}. <a href="#/about">What this network is</a></p>
+    <p class="notice">This is SOL on a test network and has no value. Solana settles what is done here in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}. <a href="#/about">How it works</a></p>
   </div>;
 }

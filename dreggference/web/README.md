@@ -49,7 +49,7 @@ it has a stand-in. It takes under a minute where a batch settles in seconds.
 | `src/chain.ts`, `batch.ts` | The node, what is checked of its answers, and a batch's tape read into what it did |
 | `src/solana.ts`, `reading.ts` | The visitor's own Solana wallet; what Solana's program says of an account here |
 | `src/session.ts` | The user's wallet through its Wallet Standard features. The flows are the wallet's own (`wallet-ext/src/ledger.ts`) |
-| `src/views/` | Wallet and the two pages people send each other (Take, Ask), Explorer, Build, About; Private balance and Move SOL; the model gate; Node |
+| `src/views/` | Wallet and the two pages people send each other (Take, Ask), Explorer, Build, How it works (About); Private balance and Move SOL; the model gate; Node |
 | `action-gate-wasm` | Receipts of the withdrawal gate: a window under `MXFP4` experts, proved and checked here, and the 24-layer model's |
 | `wallet-ext`, `webgpu-prover` | The wallet with its prover, and the prover's kernels on a GPU |
 | `ops/network` | Network descriptions that the market's Rust programs read. The page does not |

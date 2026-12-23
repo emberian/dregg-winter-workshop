@@ -49,7 +49,14 @@ export class Node {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "node's address"); }
   async #ask<T>(path: string, body?: string, wait = body === undefined ? LOOK : ACT): Promise<T> {
-    const v = await asked(this.url + path, "The node", body, wait);
+    // A look can be made again. What is handed in cannot: who hands it in says what to do when nobody answers.
+    const again = async (left: readonly number[]): Promise<Record<string, unknown>> => {
+      try { return await asked(this.url + path, "The node", body, wait); } catch (e) {
+        if (body !== undefined || !(e instanceof Unanswered) || left[0] === undefined) throw e;
+        await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
+      }
+    };
+    const v = await again([300, 1_000, 2_000]);
     if (typeof v.error === "string") throw new Error("The node: " + v.error);
     return v.ok as T;
   }
@@ -73,15 +80,22 @@ type Info = { lamports: number; owner: string; data: [string, "base64"] } | null
 const un64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const in64 = (b: Uint8Array) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
 
+/** A public RPC takes so many calls of one address and refuses the next: then the call is made again, later each time. */
+const PAUSES = [500, 1_000, 2_000, 4_000, 8_000];
+
 /** Solana's JSON-RPC. */
 export class Solana {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "Solana RPC"); }
   async #ask<T>(method: string, ...params: unknown[]): Promise<T> {
-    const v = await asked(this.url, "Solana", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), LOOK);
-    const e = v.error as { message?: unknown } | undefined;
-    if (e) throw new Error("Solana: " + String(e.message));
-    return v.result as T;
+    for (let tries = 0; ; tries++) {
+      const v = await asked(this.url, "Solana", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), LOOK), e = v.error as { code?: unknown; message?: unknown } | undefined;
+      if (!e) return v.result as T;
+      if (e.code !== 429 && !/rate limit|too many requests/i.test(String(e.message))) throw new Error("Solana: " + String(e.message));
+      if (tries === PAUSES.length) throw new Unanswered("Solana's public server is taking no more requests from you for now. Try again in a minute.");
+      // Not all at the same moment, where several waited.
+      await new Promise(r => setTimeout(r, PAUSES[tries]! * (1 + Math.random() / 2)));
+    }
   }
   async balance(address: string): Promise<bigint> { return BigInt((await this.#ask<{ value: number }>("getBalance", address, { commitment: "confirmed" })).value); }
   async account(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | undefined> {
@@ -94,8 +108,9 @@ export class Solana {
   /** Send a signed transaction, and wait until it has landed. */
   async send(transaction: Uint8Array): Promise<string> {
     const signature = await this.#ask<string>("sendTransaction", in64(transaction), { encoding: "base64", preflightCommitment: "confirmed" });
-    for (const end = Date.now() + 90_000; Date.now() < end; await new Promise(r => setTimeout(r, 400))) {
-      const [s] = (await this.#ask<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [signature])).value;
+    for (const end = Date.now() + 90_000; Date.now() < end; await new Promise(r => setTimeout(r, 1_000))) {
+      // It is on its way: that nobody says how it goes for a moment is no failure of it.
+      const [s] = await this.#ask<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [signature]).then(r => r.value, e => { if (e instanceof Unanswered) return []; throw e; });
       if (s?.err) throw new Error("Solana refused the transaction: " + JSON.stringify(s.err));
       if (s && s.confirmationStatus !== "processed") return signature;
     }

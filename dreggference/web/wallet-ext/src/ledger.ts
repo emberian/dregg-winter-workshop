@@ -52,6 +52,8 @@ export type Payer = { publicKey: string; sign(transaction: string): Promise<stri
 
 const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 const failing = <T>(p: Promise<T>): Promise<Or<T>> => p.catch(e => ({ error: said(e) }));
+/** A node's refusal of an action for want of room in the batch it is making. The next has room. */
+const full = (e: unknown) => /no room left/.test(said(e));
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** Who works the network: the wallet itself, or a page of ours that asks it through its Wallet Standard features. */
@@ -197,6 +199,20 @@ export class Ledger {
     }
   }
 
+  /** Until `node` makes another batch than the one of slot `slot`: the slot of that. */
+  async #after(node: Node, slot: string): Promise<string> {
+    for (const end = Date.now() + 60_000; ; await wait(500)) {
+      const next = await failing(node.next());
+      if ("slot" in next && next.slot !== slot) return next.slot;
+      if (Date.now() > end) throw new Error("The network is busy: its next batch is full. Try again in a minute.");
+    }
+  }
+
+  /** What `look` finds once it is there. An answer that a node gave a moment ago is good for others for a second. */
+  async #appears<T>(look: () => Promise<T | null | undefined>): Promise<T | null | undefined> {
+    for (const end = Date.now() + 6_000; ; await wait(500)) { const x = await look(); if ((x !== null && x !== undefined) || Date.now() > end) return x; }
+  }
+
   async #shielded(node: Node, n: Network): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
     const s = await node.state();
     this.#checked(n, s);
@@ -279,8 +295,14 @@ export class Ledger {
   open(): Promise<Entry> {
     return this.#do("Account opened", async () => {
       const { node, n, me } = await this.#pinned(), vk = n.oneTime ? await this.wallet.oneTimeKey() : this.wallet.core.call<string>({ signerKey: { me } });
-      const { seq } = await node.submit({ kind: "create_account", key: words(me), vk: words(vk), commitment: words(PLAIN), signer_pubkey_hex: n.oneTime ? null : me });
+      const make = { kind: "create_account", key: words(me), vk: words(vk), commitment: words(PLAIN), signer_pubkey_hex: n.oneTime ? null : me };
+      let seq = 0;
+      for (let tries = 1; ; tries++) {
+        const { slot } = await node.next();
+        try { ({ seq } = await node.submit(make)); break; } catch (e) { if (!full(e) || tries === 5) throw e; await this.#after(node, slot); }
+      }
       await this.#until(node, n, BigInt(seq));
+      await this.#appears(() => this.#account(me));
       await this.#mine();
       return { seq: String(seq), detail: "" };
     });
@@ -309,7 +331,8 @@ export class Ledger {
         return BigInt(seq);
       } catch (e) {
         const late = async () => { const next = await failing(node.next()); return "slot" in next && next.slot !== signed.slot; };
-        if (!(e instanceof Unanswered) && tries === 1 && !(again && await late())) throw e;
+        if (again && full(e)) await this.#after(node, signed.slot);
+        else if (!(e instanceof Unanswered) && tries === 1 && !(again && await late())) throw e;
         if (e instanceof Unanswered) await wait(4_000);
         // It may be in a batch, though nobody said so: then the account that pays has gone on.
         const now = await failing(this.#account(signed.from));
@@ -337,7 +360,7 @@ export class Ledger {
       const to = this.wallet.core.call<{ address: string; key: string }>({ link: { seed } });
       await this.#note(id, { link: { seed, lamports: String(lamports), taken: false } });
       const seq = await this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);
-      if (await this.payment(seed) !== String(lamports)) throw new Error("The batch has the payment, and the link's account does not hold it.");
+      if (await this.#appears(() => this.payment(seed)) !== String(lamports)) throw new Error("The batch has the payment, and the link's account does not hold it.");
       return { seq: String(seq), moved: String(-(lamports + FEE)), detail: "" };
     });
   }
@@ -377,8 +400,15 @@ export class Ledger {
   }
 
   async #depositL1(n: Network, solana: Solana, to: string, lamports: bigint, by: Payer): Promise<string> {
-    const pins = await this.wallet.pins(), { data } = await this.#settled(n, solana), blockhash = address32(await solana.blockhash());
-    return this.#sendL1(solana, this.wallet.core.call<string>({ deposit: { pins, me: by.publicKey, deposit: { to, lamports: String(lamports), blockhash } } }, data), by);
+    const pins = await this.wallet.pins(), entries = (data: Uint8Array) => this.wallet.core.call<{ deposits: string }>("vault", data).deposits;
+    for (let tries = 1; ; tries++) {
+      const { data } = await this.#settled(n, solana), blockhash = address32(await solana.blockhash());
+      const transaction = this.wallet.core.call<string>({ deposit: { pins, me: by.publicKey, deposit: { to, lamports: String(lamports), blockhash } } }, data);
+      try { return await this.#sendL1(solana, transaction, by); } catch (e) {
+        // A deposit names its number in the vault's queue. Solana refuses it, and moves nothing, when somebody else's took that number first: then it is made, and signed, for the next.
+        if (e instanceof Unanswered || tries === 4 || !/^Solana(:| refused)/.test(said(e)) || entries((await this.#settled(n, solana)).data) === entries(data)) throw e;
+      }
+    }
   }
 
   #self(me: string): Payer {

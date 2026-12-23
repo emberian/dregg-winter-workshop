@@ -14,6 +14,7 @@ import { encode, hex, unhex } from "../wallet-ext/src/wire";
 import { type Chain, checker } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
+import { bad } from "./ui";
 import walletModule from "./wasm/wallet.wasm?url";
 
 export type Me = { address: string; publicKey: string };
@@ -120,7 +121,11 @@ export function createSession(chain: Chain) {
       // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
       if (showing() && !keeper && !(await wallet.features["standard:connect"].connect({ silent: true })).accounts.length) return;
       if (!ledger) return;
-      try { setView(await ledger.overview()); setTrouble(undefined); } catch (e) { setTrouble(said(e)); }
+      // One look that fails takes nothing from the page: it shows what it had, and says that it is not of now.
+      try {
+        const now = await ledger.overview(), had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
+        setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && (bad(now.account) ?? bad(now.solana)));
+      } catch (e) { setTrouble(said(e)); }
       void collect();
     })().finally(() => { reading = undefined; });
   }

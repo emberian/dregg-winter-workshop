@@ -31,24 +31,31 @@ export function PickWallet(p: { session: Session; name?: (w: string) => string; 
 export function solanaBalance(chain: Chain, session: Session) {
   const [balance, { refetch }] = createResource(() => { const o = session.solana.outside(), n = chain.network(); return o && n ? { at: o.address, rpc: n.rpc, seen: chain.status()?.vault?.inbox } : undefined; },
     ({ at, rpc }) => new Solana(rpc).balance(at).catch(() => undefined));
-  return { balance: () => balance.latest, refetch };
+  /** As it is now: what is decided by it is not decided by what the page happens to have read. */
+  const now = () => new Solana(chain.network()!.rpc).balance(session.solana.outside()!.address);
+  return { balance: () => balance.latest, now, refetch };
 }
 
 /** Lamports of a transaction on Solana, and the bytes of the record that the vault keeps of a deposit until it has settled (`bridge_vault::DEPOSIT_LEN`). */
 export const FEE = 5_000n;
 const RECORD = 226;
-/** What Solana asks for: the least that an address holds, and what a deposit's payer lends its record. */
+let rents: { rpc: string; are: Promise<{ least: bigint; record: bigint }> } | undefined;
+/** What Solana asks for, which it is asked once: the least that an address holds, and what a deposit's payer lends its record. */
+export function rentAt(rpc: string): Promise<{ least: bigint; record: bigint }> {
+  if (rents?.rpc !== rpc) { const s = new Solana(rpc), are = Promise.all([s.rent(0), s.rent(RECORD)]).then(([least, record]) => ({ least, record })); rents = { rpc, are }; are.catch(() => { rents = undefined; }); }
+  return rents!.are;
+}
 export function solanaRent(chain: Chain) {
-  const [rent] = createResource(() => chain.network()?.rpc, async rpc => { const s = new Solana(rpc), [least, record] = await Promise.all([s.rent(0), s.rent(RECORD)]); return { least, record }; });
+  const [rent] = createResource(() => chain.network()?.rpc, rentAt);
   return () => rent.error ? undefined : rent.latest;
 }
-export type Rent = NonNullable<ReturnType<ReturnType<typeof solanaRent>>>;
+export type Rent = Awaited<ReturnType<typeof rentAt>>;
 /** The most that an address with `has` can pay in, and still be there afterwards. */
 export const payable = (has: bigint, r: Rent) => { const n = has - FEE - r.record - r.least; return n > 0n ? n : 0n; };
 /** An amount to pay in that the address has. */
-export function toPayIn(n: bigint | undefined, has: bigint | undefined, r: Rent | undefined): bigint {
+export function toPayIn(n: bigint | undefined, has: bigint, r: Rent): bigint {
   if (!n) throw new Error("Enter an amount of SOL above zero.");
-  if (has !== undefined && r && n > payable(has, r)) throw new Error(`The address has ${sol(has)} on Devnet and can pay in up to ${sol(payable(has, r))}. The rest covers Solana's fee and deposit record.`);
+  if (n > payable(has, r)) throw new Error(`The address has ${sol(has)} on Devnet and can pay in up to ${sol(payable(has, r))}. The rest covers Solana's fee and deposit record.`);
   return n;
 }
 

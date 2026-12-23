@@ -59,7 +59,13 @@ button.text { min-height: 0; padding: 0; border: 0; background: none; color: var
 .lead { max-width: 68ch; margin: 0 0 16px; text-wrap: pretty; }
 .text :is(p, li) { max-width: 68ch; text-wrap: pretty; }
 .text > h2 { margin: 24px 0 8px; }
-.text ul { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+.text :is(ul, ol) { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+.text > h3 { margin: 20px 0 4px; font-size: 15px; }
+.text > h3 + p { margin-top: 0; }
+.standing { margin: 8px 0 0; padding-left: 12px; border-left: 2px solid var(--line); color: var(--soft); font-size: 14px; }
+.nest { margin: 16px 0; font-size: 14px; }
+.nest div { margin-top: 8px; padding: 12px; border: 1px solid var(--soft); border-radius: 8px; background: var(--sheet); }
+.nest > div { margin: 0; } .nest > div > div { background: var(--well); } .nest > div > div > div { background: var(--sheet); }
 .options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .options .panel { margin-top: 0; }
 .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; align-items: start; }
