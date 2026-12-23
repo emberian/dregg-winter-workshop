@@ -9,7 +9,7 @@ primality or Lagrange engines):
 
 1. `broadcast_all_droplets_breaks_ramp_privacy` (Negative Floor):
    Sending `M ≥ K + T` evaluations of a degree-`(K + T - 1)` multi-secret ramp polynomial
-   `List.ofFn x ++ List.ofFn r` at distinct points `pts` uniquely determines **all `K` secret
+   `List.ofFn x ++ List.ofFn r` at distinct points `pts` uniquely determines all `K` secret
    inputs `x` and all `T` random masks `r`.
 2. `precommit_gamma_forgery_floor` (Negative Floor):
    If challenge `γ` is known before workers commit their responses:
