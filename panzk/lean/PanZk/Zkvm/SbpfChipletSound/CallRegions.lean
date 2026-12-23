@@ -63,16 +63,16 @@ def TapeAt (mem : Heap) (e c : Word) (tape : List CallRecord) : Prop :=
 /-- **A recorded call.** -/
 theorem rec_exec (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 : IsRegion b recChunkSrc)
     (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St}
-    {dec save ret x0 x1 x2 x3 x4 : Word} {hash : BitVec 32} {tape : List CallRecord} {base : Sys}
-    {recorded : BitVec 32 → Bool} (he : SysEnv mem cfg sc ro x.cfg) (hfin : IsEnd cfg fin) (hs : StAt mem cfg dec x s)
+    {loc : Loc} {save ret x0 x1 x2 x3 x4 : Word} {hash : BitVec 32} {tape : List CallRecord} {base : Sys}
+    {recorded : BitVec 32 → Bool} (he : SysEnv mem cfg sc ro x.cfg) (hfin : IsEnd cfg fin) (hs : StAt mem cfg loc x s)
     (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg m₀ recBase x.opPtr s.mem) (hsave : Saved mem x save)
-    (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots) (hash0 : hash ≠ 0#32)
+    (hd : loc.At (x.d >>> 32) (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots) (hash0 : hash ≠ 0#32)
     (hrec : recorded hash = true) (ht : TapeAt mem e x.cfg tape) (small : ∀ r ∈ tape, r.Small)
     (h : RunsTo b mem sponge K (BitVec.ofNat 64 rRec) save (x.units + tick)
       [x0, x1, x2, x3, x4, x.opPtr, x.cfg, hash.setWidth 64, recBase, fin] ret) :
     ∃ (r : CallRecord) (rest : List CallRecord) (s' : SbpfWordSem.St) (x' : In), tape = r :: rest ∧ r.hash = hash ∧
       SbpfWordSem.exec cfg ro (tapeSys cfg ro recorded base tape.head?) (.callSyscall hash) s = some (.cont s') ∧
-      StAt mem cfg dec x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧ mem (x'.cfg + 2#64) = mem (x.cfg + 2#64) ∧
+      StAt mem cfg loc x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧ mem (x'.cfg + 2#64) = mem (x.cfg + 2#64) ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
       RamAt mem cfg m₀ recBase x'.opPtr s'.mem ∧ TapeAt mem e x'.cfg rest ∧ RunsAt b mem sponge K x' ret := by
   obtain ⟨hhead, hch, hbud, ha1, ha23, ha45, hrun⟩ := rec_lane hb19 h
@@ -155,7 +155,7 @@ theorem rec_exec (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 
     obtain ⟨hcons, hunits⟩ := consume_eq hu he.small hcost hbud'
     -- Back to the program.
     obtain ⟨c', hcopy, hret⟩ := end_lane hb22 hrun'
-    have hs' : StAt mem cfg dec { x with cfg := c' } s :=
+    have hs' : StAt mem cfg loc { x with cfg := c' } s :=
       { regs := hs.regs, units := hs.units, cell := hs.cell, pc := hs.pc, frames := hs.frames, bound := hs.bound
         slots := hcopy.c0.trans hs.slots, text := hcopy.c1.trans hs.text }
     obtain ⟨x', g1, g2, g3, g4, g5⟩ := sys_back (x := { x with cfg := c' }) hb18 hs' hsave hd hpc hunits hr' hret

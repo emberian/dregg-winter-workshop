@@ -340,6 +340,7 @@ import PanZk.Zkvm.GigacircuitSparseRamAlgebra
 import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.Zkvm.SbpfZkExec
 import PanZk.Zkvm.SbpfChipletSound.WholeTrace
+import PanZk.Zkvm.SbpfSparseSound.WholeBook
 import PanZk.Zkvm.Rv64ImGptMmap
 import PanZk.Zkvm.Rv64ImGptTeeth
 import PanZk.Bushel.CapTpVatMesh

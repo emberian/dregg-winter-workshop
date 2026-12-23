@@ -38,17 +38,17 @@ variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {
 /-- **A syscall of the book is the word machine's**, with a tape for its invocations. -/
 theorem syscall_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
     (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 : IsRegion b recChunkSrc)
-    (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St} {dec ret : Word}
-    {hash : BitVec 32} {tape : List CallRecord} (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg dec x s)
+    (hb21 : IsRegion b recBytesSrc) (hb22 : IsRegion b recEndSrc) {x : In} {s : SbpfWordSem.St} {loc : Loc} {ret : Word}
+    {hash : BitVec 32} {tape : List CallRecord} (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg loc x s)
     (hcu : s.cu.toNat + 1 < 2 ^ 32) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
-    (himm : x.imm = hash.setWidth 64) (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
+    (himm : x.imm = hash.setWidth 64) (hd : loc.At (x.d >>> 32) (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
     (ht : TapeAt mem tapeEnd x.cfg tape) (small : ∀ r ∈ tape, r.Small)
     (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In) (rest : List CallRecord),
       SbpfWordSem.exec cfg ro (tapeSys cfg ro isInvocation (servedSys cfg sc ro) tape.head?) (.callSyscall hash) s =
         some (.cont s') ∧
       tape = (if isInvocation hash then tape.take 1 else []) ++ rest ∧ (isInvocation hash = true → tape ≠ []) ∧
-      StAt mem cfg dec x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧
+      StAt mem cfg loc x' s' ∧ SysEnv mem cfg sc ro x'.cfg ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
       (mem (x'.cfg + 2#64)).2 = (mem (x.cfg + 2#64)).2 ∧
       RamAt mem cfg m₀ (mem (x'.cfg + 2#64)).2 x'.opPtr s'.mem ∧ TapeAt mem tapeEnd x'.cfg rest ∧ RunsAt b mem sponge K x' ret := by

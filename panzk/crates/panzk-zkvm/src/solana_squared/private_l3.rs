@@ -86,7 +86,7 @@ pub struct Call {
 
 impl App {
     pub fn new(code: Vec<u64>) -> Self {
-        App { program: Program { version: SbpfVersion::V3, code, entry: 0, rodata: Vec::new() } }
+        App { program: Program::new(SbpfVersion::V3, code, 0, Vec::new()) }
     }
 
     fn digest(&self) -> Root {

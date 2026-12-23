@@ -132,7 +132,7 @@ fn load_elf(path: &std::path::Path) -> Program {
     let rodata = exe.get_ro_section().to_vec();
     assert!(rodata[(text_vaddr & 0xFFFF_FFFF) as usize..].starts_with(text));
     println!("{}: {} instructions, text at {text_vaddr:#x}, {} read-only bytes", path.display(), text.len() / 8, rodata.len());
-    Program { version, code, entry: exe.get_entrypoint_instruction_offset(), rodata }
+    Program::new(version, code, exe.get_entrypoint_instruction_offset(), rodata)
 }
 
 // --- Circuits admitted by proof ---

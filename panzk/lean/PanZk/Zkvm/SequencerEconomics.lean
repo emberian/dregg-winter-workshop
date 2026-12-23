@@ -91,10 +91,10 @@ theorem quote_covers (p : Prices) (u : Usage) (tip : Nat) :
     u.bytes * p.byte ≤ (quote p u tip).data ∧ u.bits * p.bit ≤ (quote p u tip).proving * 1000000 :=
   ⟨Nat.le_refl _, up_covers _ (by decide)⟩
 
-/-- A transfer by two conservation steps commits 32,768 trace bits and a run of the token program's bytecode `2^30`. At a
-millionth of a lamport a bit the proving parts are 1 and 1,074 lamports. -/
+/-- A transfer by two conservation steps commits 32,768 trace bits and a run of the token program's bytecode `2^23`. At a
+millionth of a lamport a bit the proving parts are 1 and 9 lamports. -/
 #tooth tooth_a_flat_fee_overcharges_a_transfer :
-    (quote ⟨0, 1, 0⟩ ⟨0, 32768⟩ 0).total = 1 ∧ (quote ⟨0, 1, 0⟩ ⟨0, 2 ^ 30⟩ 0).total = 1074 := by
+    (quote ⟨0, 1, 0⟩ ⟨0, 32768⟩ 0).total = 1 ∧ (quote ⟨0, 1, 0⟩ ⟨0, 2 ^ 23⟩ 0).total = 9 := by
   decide
 
 /-! ## Capacity -/

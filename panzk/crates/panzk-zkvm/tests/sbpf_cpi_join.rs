@@ -7,10 +7,10 @@
 use dsig_binfield::BinZkProfile;
 use panzk_zkvm::sbpf_zk_exec::cpi::{
     Account, Callee, Caller, CalleeProof, CpiError, INVOKE_SIGNED_C, INVOKE_SIGNED_RUST, Instr, InstrAccount, Key,
-    Outcome, Program, Programs, Reserved, RunProof, SYSTEM_PROGRAM, SbpfCallRecord, Txn, calls_digest, derive_address, execute,
+    Outcome, Program, Programs, Reserved, RunProof, SYSTEM_PROGRAM, SbpfCallRecord, Txn, derive_address, execute,
     join, prove_run, run_program, serialize, verify_run,
 };
-use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SbpfVersion, SbpfZkError, insn};
+use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SbpfVersion, SbpfZkError, insn, tape_digest};
 
 const V: SbpfVersion = SbpfVersion::V0;
 /// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` (Lean `SolanaLift.Transfer.programId`).
@@ -169,7 +169,7 @@ fn invoking(txn: &Txn, instr: &Instr, asks: &[Ask<'_>]) -> Program {
         code.push(insn::syscall(if c { INVOKE_SIGNED_C } else { INVOKE_SIGNED_RUST }));
     }
     code.extend([insn::mov64_imm(0, 0), insn::exit()]);
-    Program { version: V, code, entry: 0, rodata: vec![] }
+    Program::new(V, code, 0, vec![])
 }
 
 /// `*(u64 *)account[0].data += 1`.
@@ -181,7 +181,7 @@ fn counter() -> Program {
         insn::mov64_imm(0, 0),
         insn::exit(),
     ];
-    Program { version: V, code, entry: 0, rodata: vec![] }
+    Program::new(V, code, 0, vec![])
 }
 
 fn programs(caller: Program) -> Programs {
@@ -529,7 +529,7 @@ fn proves_and_verifies() {
     refused(&bad, transcript.clone());
     // The records' digest put into the statement to match: then the proof is of another statement.
     let tape: Vec<SbpfCallRecord> = bad.calls.iter().map(|c| c.0.clone()).collect();
-    bad.proof.public_io.calls_digest = calls_digest(&tape);
+    bad.proof.public_io.calls_digest = tape_digest(&tape);
     refused(&bad, CpiError::Statement("proof of the run"));
     // The answer for one callee offered for another.
     let mut bad = run.clone();

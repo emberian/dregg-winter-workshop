@@ -4,6 +4,8 @@
 //! Single-source Lean 4 specification and circuit emitters:
 //! - `panzk/lean/PanZk/Zkvm/SbpfCallRegions.lean` (`callBook` -> `sbpf_zk_exec.sembook`: the instruction
 //!   families of `SbpfChiplets.lean`, the syscalls of `SbpfSyscalls.lean` and recorded invocations)
+//! - `panzk/lean/PanZk/Zkvm/SbpfSparse.lean` (`sparseCallBook` -> `sbpf_zk_exec_sparse.sembook`: the same families over the
+//!   part of a program a run touches, which is what [`cpi`] proves runs on; `sbpf_zk_exec/sparse.rs`)
 //! - `panzk/lean/PanZk/Zkvm/SbpfZkExec.lean` (`sbpfLiftedSettlementCircuit` ->
 //!   `sbpf_lifted_token_settlement.wprog`, `sbpfSettledRoot_inj`)
 //! - `panzk/lean/PanZk/Zkvm/GigacircuitShardOps.lean` & `GigacircuitSparseRam.lean`
@@ -63,9 +65,14 @@ use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{fresh_zk_seed, ts12};
 
 pub mod cpi;
+mod sparse;
 mod syscalls;
 mod token_leaf;
 
+pub use sparse::{
+    SBPF_ZK_EXEC_SPARSE_SEMBOOK, SparsePublicIo, SparseProgramImage, SparseRunProof, execute_sparse_run, pinned_sbpf_zk_exec_sparse_program,
+    prove_sparse_run, tape_digest, touched_digest, verify_sparse_run,
+};
 use syscalls::{GuestRam, Machine};
 pub use syscalls::{
     SYSVAR_CLOCK_ID, SYSVAR_RENT_ID, SbpfSliceAccess, SbpfSysCfg, SbpfSyscall, number as syscall_number,
@@ -504,6 +511,10 @@ pub struct SbpfExecutionTrace {
     pub cu_used: u64,
     /// Advice tape: one `(quotient, remainder)` entry per executed instruction, zero where unused.
     pub div_hints: Vec<[u64; 2]>,
+    /// The slot of each executed instruction.
+    pub pcs: Vec<u32>,
+    /// The least interval of offsets that holds every read-only byte an instruction loads.
+    pub ro_loads: Option<(usize, usize)>,
     /// Word accesses of loads and stores. A syscall's are in `syscalls`.
     pub ram_ops: Vec<SparseRamOp>,
     pub syscalls: Vec<SbpfSyscall>,
@@ -683,6 +694,14 @@ fn eval_jcc32(hi4: u8, a: u64, b: u64) -> Result<bool, SbpfZkError> {
 /// division/modulo magnitude hints and local mutable-RAM RMW operations (`0` global
 /// `(addr, timestamp)` sort).
 pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, SbpfZkError> {
+    let mut trace = trace_run(input)?;
+    trace.prog_digest =
+        compute_sbpf_prog_digest(input.version, &input.code_slots, input.entry_pc, &input.rodata, &input.layout);
+    Ok(trace)
+}
+
+/// [`trace_sbpf_shard`] without the program's digest, which is left zero.
+pub(crate) fn trace_run(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, SbpfZkError> {
     if input.code_slots.is_empty() || input.entry_pc >= input.code_slots.len() {
         return Err(SbpfZkError::InvalidBytecode("empty sBPF bytecode or entry_pc out of bounds"));
     }
@@ -703,6 +722,8 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
     let mut calls = input.sys.calls.iter();
     let mut ram_ops: Vec<SparseRamOp> = Vec::new();
     let mut div_hints: Vec<[u64; 2]> = Vec::new();
+    let mut pcs: Vec<u32> = Vec::new();
+    let mut ro_loads: Option<(usize, usize)> = None;
     // Compute units consumed; the advice tape is indexed by instructions executed (`div_hints.len()`).
     let mut cu = 0u64;
 
@@ -733,6 +754,7 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
         let rhs = if is_reg { src_val } else { imm64s };
         cu += 1;
         div_hints.push([0, 0]);
+        pcs.push(pc as u32);
         let step_hint = div_hints.last_mut().expect("just pushed");
 
         // 1. EXIT (0x95):
@@ -932,6 +954,8 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 let mut buf = [0u8; 8];
                 buf[..width_bytes].copy_from_slice(&input.rodata[ro_off..ro_off + width_bytes]);
                 regs[dst] = u64::from_le_bytes(buf);
+                let end = ro_off + width_bytes;
+                ro_loads = Some(ro_loads.map_or((ro_off, end), |(a, b)| (a.min(ro_off), b.max(end))));
             }
             pc += 1;
             continue;
@@ -1145,18 +1169,14 @@ pub fn trace_sbpf_shard(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
     Ok(SbpfExecutionTrace {
         shard_index: input.shard_index,
         version: input.version,
-        prog_digest: compute_sbpf_prog_digest(
-            input.version,
-            &input.code_slots,
-            input.entry_pc,
-            &input.rodata,
-            layout,
-        ),
+        prog_digest: [0; 4],
         init_regs_digest: compute_sbpf_init_regs_digest(&input.initial_regs, layout, input.sys.stack_height),
         final_regs: regs,
         exit_code: regs[0],
         cu_used: cu,
         div_hints,
+        pcs,
+        ro_loads,
         ram_ops,
         syscalls,
         return_data,
@@ -1291,55 +1311,54 @@ fn opcode_controls(version: SbpfVersion) -> Result<Vec<u64>, SbpfZkError> {
         .ok_or(SbpfZkError::InvalidBytecode("the book has no opcode table"))
 }
 
+/// The decoded cell `(d, imm)` of slot `i` of `n` (Lean `slotD`) under the opcode control words `ctl`: `raw` and `raw2` are
+/// its word and the next slot's, `dec` the cell of slot `0`. The flag says that the high half of `d` is an offset and no
+/// successor.
+fn decode_slot(ctl: &[u64], raw: u64, raw2: u64, i: u64, n: u64, dec: u64) -> (bool, [u64; 2]) {
+    // A call opcode with another source field is a syscall (Lean `routeW`): region 15, zero-extended
+    // immediate, fall-through successor.
+    let c = match (ctl[(raw & 0xFF) as usize], raw >> 12 & 15) {
+        (c, src) if c >> 42 & 1 == 1 && src != 1 && (src == 0 || c >> 45 & 1 == 1) => 15 << 1 | 1 << 32 | 1 << 38,
+        (c, _) => c,
+    };
+    let f = |k: u32| c >> k & 1 == 1;
+    let (dst, src, zx) = (raw >> 8 & 15, raw >> 12 & 15, raw >> 32);
+    let sx = sext32(zx as u32);
+    let hi = raw & 0xFFFF_FFFF_0000_0000;
+    let i1 = i + 1;
+    let a_reg = if f(6) { src } else if f(43) { zx & 15 } else { dst };
+    let a = if f(7) { 11 } else { a_reg };
+    let b = if f(9) { 11 } else if f(8) { src } else { dst };
+    let imm = match () {
+        _ if f(35) => 0,
+        _ if f(34) => zx | raw2 & 0xFFFF_FFFF_0000_0000,
+        _ if f(33) => hi,
+        _ if f(32) => zx,
+        _ => sx,
+    };
+    let fall = i1 + u64::from(f(34));
+    let off = (raw >> 16) as u16 as i16 as i64 as u64;
+    let to = i1.wrapping_add(if f(40) { sx } else { off });
+    let jumps = f(39) || f(40);
+    let high = if f(41) { off } else { dec.wrapping_add(if jumps { to } else { fall }) };
+    let bad = dst > 10
+        || src > 10
+        || f(36) && dst == 10 && !(f(37) && zx & 63 == 0)
+        || f(38) && fall >= n
+        || jumps && to >= n
+        || f(34) && raw2 & 0xFF != 0
+        || f(42) && src != 1
+        || f(44) && a_reg >= 10
+        || f(43) && zx >= 16;
+    (f(41), [if bad { 62 } else { c & 0xFFFF_C03F | a << 6 | b << 10 | high << 32 }, imm])
+}
+
 /// The decoded table (Lean `decodeProg`, which checks every cell of it): `(d, imm)` per slot, `dec`
 /// the cell the table starts at and `after` the word that follows the code.
 fn decode_slots(version: SbpfVersion, slots: &[u64], after: u64, dec: u64) -> Result<Vec<[u64; 2]>, SbpfZkError> {
-    const NONE: u64 = 62;
     let ctl = opcode_controls(version)?;
-    let n = slots.len() as u64;
-    Ok(slots
-        .iter()
-        .enumerate()
-        .map(|(i, &raw)| {
-            // A call opcode with another source field is a syscall (Lean `routeW`): region 15, zero-extended
-            // immediate, fall-through successor.
-            let c = match (ctl[(raw & 0xFF) as usize], raw >> 12 & 15) {
-                (c, src) if c >> 42 & 1 == 1 && src != 1 && (src == 0 || c >> 45 & 1 == 1) => 15 << 1 | 1 << 32 | 1 << 38,
-                (c, _) => c,
-            };
-            let f = |k: u32| c >> k & 1 == 1;
-            let raw2 = slots.get(i + 1).copied().unwrap_or(after);
-            let (dst, src, zx) = (raw >> 8 & 15, raw >> 12 & 15, raw >> 32);
-            let sx = sext32(zx as u32);
-            let hi = raw & 0xFFFF_FFFF_0000_0000;
-            let i1 = i as u64 + 1;
-            let a_reg = if f(6) { src } else if f(43) { zx & 15 } else { dst };
-            let a = if f(7) { 11 } else { a_reg };
-            let b = if f(9) { 11 } else if f(8) { src } else { dst };
-            let imm = match () {
-                _ if f(35) => 0,
-                _ if f(34) => zx | raw2 & 0xFFFF_FFFF_0000_0000,
-                _ if f(33) => hi,
-                _ if f(32) => zx,
-                _ => sx,
-            };
-            let fall = i1 + u64::from(f(34));
-            let off = (raw >> 16) as u16 as i16 as i64 as u64;
-            let to = i1.wrapping_add(if f(40) { sx } else { off });
-            let jumps = f(39) || f(40);
-            let high = if f(41) { off } else { dec.wrapping_add(if jumps { to } else { fall }) };
-            let bad = dst > 10
-                || src > 10
-                || f(36) && dst == 10 && !(f(37) && zx & 63 == 0)
-                || f(38) && fall >= n
-                || jumps && to >= n
-                || f(34) && raw2 & 0xFF != 0
-                || f(42) && src != 1
-                || f(44) && a_reg >= 10
-                || f(43) && zx >= 16;
-            [if bad { NONE } else { c & 0xFFFF_C03F | a << 6 | b << 10 | high << 32 }, imm]
-        })
-        .collect())
+    let next = slots.iter().skip(1).copied().chain([after]);
+    Ok(slots.iter().zip(next).enumerate().map(|(i, (&raw, raw2))| decode_slot(&ctl, raw, raw2, i as u64, slots.len() as u64, dec).1).collect())
 }
 
 /// Public input/output statement of an `sBPF v0..v3` execution shard. `prog_digest` covers the
@@ -2866,6 +2885,13 @@ pub mod adversarial {
         trace.init_regs_digest = compute_sbpf_init_regs_digest(&input.initial_regs, &input.layout, input.sys.stack_height);
         let records = build_shard_rmw_records(&trace.slots, &trace.ram_ops, &input.layout)?;
         Ok(build_sbpf_shard_arena(input, &trace, &records, [0xAA; 4])?.arena)
+    }
+
+    /// The arena of a run over the opened part of its program, with the fuel it takes.
+    pub fn sparse_arena(input: &SbpfShardInput, image: &SparseProgramImage) -> Result<(Vec<u64>, u64), SbpfZkError> {
+        let trace = trace_run(input)?;
+        let records = build_shard_rmw_records(&trace.slots, &all_ram_ops(input, &trace)?, &input.layout)?;
+        sparse::arena(input, &trace, &records, image)
     }
 
     /// The outcome of the execution book on `arena`.

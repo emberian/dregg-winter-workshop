@@ -7,6 +7,7 @@ import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.U64RoundtripFutamura
 import PanZk.Zkvm.Rv64ImGptMmap
 import PanZk.Zkvm.SbpfCallRegions
+import PanZk.Zkvm.SbpfSparse
 import PanZk.Zkvm.PancakeSemVmWeld
 import PanZk.ZkTls.HkdfSha256Emit
 import PanZk.ZkTls.JsonStringByteEmit
@@ -28,8 +29,9 @@ executable of their own. Each subcommand writes the bytes its consumer embeds.
   (`panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook`).
 * `rv64im OUT.sembook`: `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`
   (`panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook`).
-* `sbpf-zk-exec OUT_DIR`: `sbpf_zk_exec.sembook` and `sbpf_lifted_token_settlement.wprog`
-  (`PanZk.Zkvm.SbpfCallRegions`, `panzk-zkvm/artifacts/sbpf`).
+* `sbpf-zk-exec OUT_DIR`: `sbpf_zk_exec.sembook`, `sbpf_zk_exec_sparse.sembook` and
+  `sbpf_lifted_token_settlement.wprog` (`PanZk.Zkvm.SbpfCallRegions`, `PanZk.Zkvm.SbpfSparse`,
+  `panzk-zkvm/artifacts/sbpf`).
 * `pancake-cap-ring OUT.sembook`: `PanZk.Zkvm.PancakeSemVmWeld.pancakeCapRingBook`
   (`panzk-zkvm/artifacts/sem_vm/pancake_cap_ring.sembook`).
 * `defeasible-policy OUT.sembook`: `DefeasibleReasonsAndIntention.defeasiblePolicyBook`
@@ -68,7 +70,10 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"futamura_upgrade_policy.sembook bytes={bytes.size}"
     return 0
   | ["rv64im", out] => PanZk.Zkvm.Rv64ImGptMmap.emitRv64ImGptSemBook out; return 0
-  | ["sbpf-zk-exec", dir] => PanZk.Zkvm.SbpfCallRegions.emitSbpfArtifacts dir; return 0
+  | ["sbpf-zk-exec", dir] =>
+    PanZk.Zkvm.SbpfCallRegions.emitSbpfArtifacts dir
+    PanZk.Zkvm.SbpfSparse.emitSparse dir
+    return 0
   | ["pancake-cap-ring", out] => PanZk.Zkvm.PancakeSemVmWeld.emitPancakeCapRingSemBook out; return 0
   | ["defeasible-policy", out] =>
     PanZk.Bushel.DefeasibleReasonsAndIntention.emitDefeasiblePolicySemBook out

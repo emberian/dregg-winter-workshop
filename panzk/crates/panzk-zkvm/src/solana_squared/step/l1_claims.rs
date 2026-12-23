@@ -404,7 +404,7 @@ mod tests {
                 c[i] = op(0x85, 0, 1, 0, (f - i - 1) as i32);
             }
         }
-        Program { version, code: c, entry: 0, rodata: (0..100u8).map(|i| i.wrapping_mul(37)).collect() }
+        Program::new(version, c, 0, (0..100u8).map(|i| i.wrapping_mul(37)).collect())
     }
 
     /// The claim of the message that runs `p` once on `data`, by the executor of the execution book, and what L1 makes of it. Either
@@ -477,7 +477,7 @@ mod tests {
     fn l1_keeps_the_runtimes_rules() {
         let with = |body: &[u64]| {
             let code = [body, &[op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0)]].concat();
-            both(Program { version: SbpfVersion::V0, code, entry: 0, rodata: vec![] }, vec![5; 72])
+            both(Program::new(SbpfVersion::V0, code, 0, vec![]), vec![5; 72])
         };
         let (book, here) = with(&[op(0x7a, 1, 0, DATA, 77)]);
         assert!(book.is_some() && book == here);

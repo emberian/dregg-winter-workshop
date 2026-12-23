@@ -327,6 +327,17 @@ theorem wp_goW {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt}
       List.cons_append, List.nil_append]
     rfl
 
+/-! ## Where the slots' cells are -/
+
+/-- Which cells of a decoded table stand for which slots: `At c p` says that cell `c` is slot `p`'s, or names no region.
+`dec` is the word the run's configuration holds for the table. -/
+structure Loc where
+  dec : BitVec 64
+  At : BitVec 64 → BitVec 64 → Prop
+
+/-- A table with every slot's cell in order. -/
+def Loc.whole (dec : BitVec 64) : Loc := ⟨dec, fun c p => c = dec + p⟩
+
 /-! ## The contract of a family -/
 
 /-- What a lane's inputs are, as values: `cell` and `units` its two arguments, the rest its

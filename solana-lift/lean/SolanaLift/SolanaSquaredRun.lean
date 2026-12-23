@@ -6,14 +6,14 @@ import SolanaLift.SbpfZkExec.CallBookJoin
 # Runs of deployed bytecode in SolanaSquared's ledger
 
 An execution of the sBPF book with the settled root of an instruction's statement is `Svm.bpfExecute` of the instruction
-(`SbpfZkExec.callBook_invoking_refines`). Here its accounts enter the ledger.
+(`SbpfZkExec.sparseCallBook_invoking_refines`). Here its accounts enter the ledger.
 
 * `Answered`: what answers for an invoked instruction, chosen for each: a satisfied conservation step, with nothing run;
   anything `Discharged`; or its own execution of the book, whose invocations are answered in turn. `Answered.discharged`
   closes the tree.
 * `Enters`: the transaction's table beside the ledger. The accounts written, before and after; the accounts of keys, which
   take part by legs of the action; the payer's fee; and that what the run and the legs move balances.
-* `callBook_applies`, `proved_bytecode_applies`: then the runtime's outcome is the one the statement gives, the kernel
+* `bookRun_applies`, `proved_bytecode_applies`: then the runtime's outcome is the one the statement gives, the kernel
   accepts the action whose writes are the accounts it left, and the ledger after it is the runtime's table (`Entered`); or
   a block some execution hashed collides with one of its verifier's.
 * `step_call_applies`: a program that invokes one conservation step and writes nothing itself. That the action balances is
@@ -274,7 +274,7 @@ theorem enters_applies {cfg : Config} {be : Backend P} {r : Reading} {s : L2Stat
 
 /-! ## The weld -/
 
-/-- One execution of the sBPF book: the entry region ran without a trap on less than `2 ^ 31` fuel and returned the settled
+/-- One execution of the book that runs are proved on, `SbpfSparse.sparseCallBook`: the entry region ran without a trap on less than `2 ^ 31` fuel and returned the settled
 root of the statement. This is what a verifier of the book establishes. -/
 structure BookRun (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) where
   st : Stmt
@@ -288,19 +288,19 @@ structure BookRun (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) 
   hash : IsHash H sponge
   sized : st.Sized
   fuel : fuelIn.toNat < 2 ^ 31
-  ran : SemVmRefine.BookSem SbpfCallRegions.callBook mem sponge ⟨0#64, a0, a1, fuelIn, ret, fuelOut, 0#64, []⟩
-  root : rec4 mem ret = st.root H
+  ran : SemVmRefine.BookSem SbpfSparse.sparseCallBook mem sponge ⟨0#64, a0, a1, fuelIn, ret, fuelOut, 0#64, []⟩
+  root : rec4 mem ret = SbpfSparseSound.sparseRoot st H
 
 variable {H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig}
 
-/-- A block one of the executions hashed collides with one of its verifier's, or has the zero digest. -/
-def SomeBroken (runs : List (BookRun H)) : Prop := ∃ b ∈ runs, Broken H b.sponge (b.st.blocks H)
+/-- A block one of the executions hashed collides with one of its verifier's. -/
+def SomeBroken (runs : List (BookRun H)) : Prop := ∃ b ∈ runs, Clash H b.sponge (SbpfSparseSound.sparseBlocks b.st H)
 
 /-- Every execution's statement is proved, or one is broken. -/
 theorem all_proved : ∀ runs : List (BookRun H), (∀ st ∈ runs.map (·.st), st.Proves) ∨ SomeBroken runs
   | [] => .inl fun _ h => by cases h
   | b :: runs => by
-    rcases callBook_run_sound b.hash b.st b.sized b.fuel b.ran b.root with h | h
+    rcases SbpfSparseSound.sparseCallBook_run_sound b.hash b.st b.sized b.fuel b.ran b.root with h | h
     · rcases all_proved runs with hs | ⟨x, hx, br⟩
       · exact .inl fun st m => by
           rcases List.mem_cons.1 m with rfl | m
@@ -343,7 +343,7 @@ theorem proved_bytecode_applies {sts : List Stmt} (pf : ∀ x ∈ sts, x.Proves)
 /-- **Executions of the sBPF book enter the ledger.** `runs` are the executions of the book for a transaction's instruction
 (`b`) and for what it invokes, at any depth; the callees that are conservation steps have none. Then the conclusion of
 `proved_bytecode_applies` holds, or some execution's blocks are broken. -/
-theorem callBook_applies {runs : List (BookRun H)} {b : BookRun H} (mem : b ∈ runs)
+theorem bookRun_applies {runs : List (BookRun H)} {b : BookRun H} (mem : b ∈ runs)
     (callees : ∀ x ∈ tape, Answered env (runs.map (·.st)) free x.2)
     (states : (∀ x ∈ tape, Discharged env free x.2) → StatesRun env free rc t instr cu sr b.st budget tape last)
     {cfg : Config} {be : Backend P} {r : Reading} {s : L2State} {name : Nat → PanZk.Zkvm.SolanaSquared.Key} {t₀ : TxnCtx}
@@ -422,7 +422,7 @@ theorem step_call_applies {runs : List (BookRun H)} {b : BookRun H} (mem : b ∈
   have moves : w kindW ≠ 3#64 := by rcases kinds with k | ⟨k, _⟩ | k <;> rw [k] <;> decide
   have st := step_is_execution sat sent free push noSysvar
   have d := step_discharged sat moves sent free push noSysvar
-  refine (callBook_applies (P := P) (be := be) (r := r) (name := name) mem (fun x hx => ?_) (fun _ => states d) charged fresh named).imp_left ?_
+  refine (bookRun_applies (P := P) (be := be) (r := r) (name := name) mem (fun x hx => ?_) (fun _ => states d) charged fresh named).imp_left ?_
   · obtain rfl := List.mem_singleton.1 hx
     exact .discharged d
   rintro ⟨s', ends, run, enter⟩
@@ -527,5 +527,5 @@ end SolanaLift.SolanaSquared
 
 #assert_std_axioms SolanaLift.SolanaSquared.step_discharged SolanaLift.SolanaSquared.close_needs_mapped
   SolanaLift.SolanaSquared.Answered.discharged' SolanaLift.SolanaSquared.enters_applies
-  SolanaLift.SolanaSquared.proved_bytecode_applies SolanaLift.SolanaSquared.callBook_applies
+  SolanaLift.SolanaSquared.proved_bytecode_applies SolanaLift.SolanaSquared.bookRun_applies
   SolanaLift.SolanaSquared.step_call_applies SolanaLift.SolanaSquared.applied_bytecode_is_run

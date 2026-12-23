@@ -469,8 +469,9 @@ def divProg : SemM (W .u64) := do
   retireW st (← succW st) ai (← (rd ^w a))
 
 /-- `R_3`: CALL_IMM, CALLX, EXIT. A frame is the record `(r10, return cell | depth << 32, previous
-frame, saved r6..r9)`; frame `0` is none, and an EXIT there ends the run. -/
-def callProg : SemM (W .u64) := do
+frame, saved r6..r9)`; frame `0` is none, and an EXIT there ends the run. `cellOf st isReg dec pc` is the
+cell of slot `pc`, the target of a CALLX. -/
+def callProgOf (cellOf : St → W .mask → W .u64 → W .u64 → SemM (W .u64)) : SemM (W .u64) := do
   let st ← stateW
   let v ← pickW st (← idxBits st.d 6)
   let isExit ← flagW st.d 14
@@ -499,13 +500,16 @@ def callProg : SemM (W .u64) := do
       let p ← hashAllocW (r 10) (← ((← shlW depth1 32) ^w ret)) st.frame ⟨saved.id⟩
       return ⟨p.id⟩
     else return fPrev
-  let target ← muxW isReg (← (dec +w pc)) (← succW st)
+  let target ← muxW isReg (← cellOf st isReg dec pc) (← succW st)
   let next ← muxW isExit (← zext32W fRet) target
   let r10 ← muxW isExit f10 (← (r 10 +w bump))
   sem_if halt then do
       let h ← hashAllocW (r 0) (← zext32W step1) st.opPtr st.cfg
       return ⟨h.id⟩
     else goW next step1 (st.regs.take 6 ++ [s6, s7, s8, s9, r10]) newFrame st.opPtr st.cfg
+
+/-- `R_3` over a table with a cell for every slot, in order. -/
+def callProg : SemM (W .u64) := callProgOf fun _ _ dec pc => (dec +w pc)
 
 /-! ### Memory
 

@@ -3,7 +3,8 @@
 //!
 //! A run states an invocation as an [`SbpfCallRecord`]: the slices of the caller's memory the syscall
 //! read and wrote, the units it charged and `r0` (Lean `PanZk.Zkvm.SbpfWordSem.CallRecord`). The run's
-//! statement holds the digest of its records ([`calls_digest`], Lean `transcript`).
+//! statement holds the digest of its records ([`super::tape_digest`], Lean `tapeDigest`; for the book over a whole program
+//! [`calls_digest`], Lean `transcript`).
 //!
 //! [`join`] decides from a record alone, with the caller's accounts and what came of the callee, whether
 //! the runtime makes that invocation: it runs the syscall on the slices the record read and compares the
@@ -14,6 +15,7 @@
 //! The input is one copied buffer (no `virtual_address_space_adjustments`), as the execution book has it.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use sha2::{Digest, Sha256};
@@ -820,13 +822,24 @@ fn guest_slice(l: &SbpfLayout, ro: &[u8], ram: &BTreeMap<u64, u64>, va: u64, n: 
 /// A deployed program of the execution book.
 #[derive(Clone, Debug)]
 pub struct Program {
-    pub version: super::SbpfVersion,
-    pub code: Vec<u64>,
-    pub entry: usize,
-    pub rodata: Vec<u8>,
+    pub(crate) version: super::SbpfVersion,
+    pub(crate) code: Vec<u64>,
+    pub(crate) entry: usize,
+    pub(crate) rodata: Vec<u8>,
+    image: OnceLock<Arc<super::SparseProgramImage>>,
 }
 
 impl Program {
+    pub fn new(version: super::SbpfVersion, code: Vec<u64>, entry: usize, rodata: Vec<u8>) -> Self {
+        Self { version, code, entry, rodata, image: OnceLock::new() }
+    }
+
+    /// The program's tree, made at the first run proved or checked and kept: nothing changes a program after
+    /// [`Self::new`].
+    pub fn sparse_image(&self) -> &Arc<super::SparseProgramImage> {
+        self.image.get_or_init(|| Arc::new(super::SparseProgramImage::new(self.version, &self.code, self.entry, &self.rodata)))
+    }
+
     /// The run of `instr`, which is on top of `txn`'s stack, with `units` and no call records yet.
     pub fn start(&self, txn: &Txn, instr: &Instr, units: u64) -> Res<(SbpfShardInput, Serialized)> {
         let sr = serialize(txn, instr)?;
@@ -877,7 +890,7 @@ pub fn run_program(
     let (mut input, sr) = program.start(txn, instr, units).map_err(refused)?;
     let mut now = txn.clone();
     loop {
-        match super::trace_sbpf_shard(&input) {
+        match super::trace_run(&input) {
             Err(SbpfZkError::NeedsRecord(site)) => {
                 let caller = Caller { txn: &now, instr, input: &sr, reserved, units: units - site.spent };
                 let (r, after) = record(&caller, &site, &input.layout, &input.rodata, callee).map_err(refused)?;
@@ -916,7 +929,7 @@ fn input_after(sr: &Serialized, post: &BTreeMap<u64, u64>) -> Vec<u8> {
 /// A proof of an executed instruction and what its statement's digests cover.
 #[derive(Clone, Debug)]
 pub struct RunProof {
-    pub proof: super::SbpfShardProof,
+    pub proof: super::SparseRunProof,
     /// The words of memory the run touched: address, before, after.
     pub slots: Vec<(u64, u64, u64)>,
     /// The records of the run's invocations and what answers for each callee.
@@ -1017,7 +1030,7 @@ pub fn prove_run(
         Ok(out)
     };
     let (input, after, used) = run_program(program, txn, instr, units, &programs.reserved, &mut callee)?;
-    let (proof, trace, _) = super::prove_sbpf_shard_zk(&input, profile, entropy)?;
+    let (proof, trace) = super::prove_sparse_run(&input, program.sparse_image(), profile, entropy)?;
     let slots = trace.slots.iter().map(|s| (s.addr, s.pre_val, s.post_val)).collect();
     Ok((RunProof { proof, slots, calls: input.sys.calls.into_iter().zip(proofs).collect() }, (after, used)))
 }
@@ -1031,19 +1044,18 @@ pub fn verify_run(
     let io = &run.proof.public_io;
     // The statement: this program, from the runtime's entry state, with these records.
     let tape: Vec<SbpfCallRecord> = run.calls.iter().map(|c| c.0.clone()).collect();
-    if calls_digest(&tape) != io.calls_digest {
+    if super::tape_digest(&tape) != io.calls_digest {
         return Err(CpiError::Statement("call records"));
     }
-    let digest = |s: &[super::SparseBoundarySlot]| if s.is_empty() { ([0; 4], [0; 4]) } else { super::sparse_dict_digests(s) };
     let slots: Vec<super::SparseBoundarySlot> =
         run.slots.iter().map(|&(addr, pre_val, post_val)| super::SparseBoundarySlot { addr, pre_val, post_val }).collect();
-    if digest(&slots) != (io.pre_state_commitment, io.post_state_commitment) {
+    if (super::touched_digest(&slots), slots.len() as u64) != (io.words_digest, io.words) {
         return Err(CpiError::Statement("memory"));
     }
     if slots.iter().any(|s| s.pre_val != input.initial_ram.get(&s.addr).copied().unwrap_or(0)) {
         return Err(CpiError::Statement("memory at the start"));
     }
-    let code = super::compute_sbpf_prog_digest(input.version, &input.code_slots, input.entry_pc, &input.rodata, &input.layout);
+    let code = program.sparse_image().digest(&input.layout);
     let regs = super::compute_sbpf_init_regs_digest(&input.initial_regs, &input.layout, input.sys.stack_height);
     if (io.version, io.prog_digest, io.init_regs_digest, io.exit_code) != (input.version, code, regs, 0) {
         return Err(CpiError::Statement("program or entry state"));
@@ -1051,7 +1063,7 @@ pub fn verify_run(
     if io.cu_used > units {
         return Err(CpiError::OutOfUnits);
     }
-    super::verify_sbpf_shard_zk(io, &run.proof, profile).map_err(|_| CpiError::Statement("proof of the run"))?;
+    super::verify_sparse_run(io, &run.proof, profile).map_err(|_| CpiError::Statement("proof of the run"))?;
     // The invocations, in order.
     let mut now = txn.clone();
     for (r, by) in &run.calls {

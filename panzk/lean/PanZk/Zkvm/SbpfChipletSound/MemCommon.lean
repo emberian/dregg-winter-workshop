@@ -119,21 +119,6 @@ theorem bwp_touchW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {V
   · intro hg
     exact ⟨(f6 hg).2, (f1 hg).2⟩
 
-/-- What a lane of a family does, from its verification condition over a heap that answers it. -/
-theorem lane_of_bwp {mem : Heap} {sponge : SpongeRel} {r : Nat} {name : String} {p : SemM (W .u64)} {x : In}
-    {fuel : BitVec 64} {rs : List Reply} (Post : BitVec 64 → List (Query × Reply) → Prop)
-    (hp : ∀ (V : Nat → BitVec 64) (es : ESt), Holds V x →
-      SemBWP mem sponge (fun _ => True) V ⟨18⟩ true 19 es p (fun w _ es' => Post (V w.id) es'.log))
-    (hok : (evalSrc (src r name p) x.cell x.units fuel x.carry rs).status = 0#64)
-    (hlog : ∀ q ∈ (evalSrc (src r name p) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
-    Post (evalSrc (src r name p) x.cell x.units fuel x.carry rs).ret
-      (evalSrc (src r name p) x.cell x.units fuel x.carry rs).log :=
-  (SemM.evalSrcC_wp r name 1 ncarry p x.cell x.units fuel x.carry rfl rs
-    (fun ret log => (∀ q ∈ log, ReplyOk mem sponge q) → Post ret log)
-    (fun V es h0 h1 hc _ => ⟨fun hlen hg hgv hAg hSt hL =>
-      (hp V es (holds_of_carry h0 h1 hc)).hold hlen hg hgv hAg hSt fun q hq => ⟨hL q hq, fun _ _ => trivial⟩⟩)
-    hok).2 hlog
-
 /-! ## Address bits, rotations, masks -/
 
 /-- `ms` are the masks of bits 0, 1 and 2 of `a`. -/

@@ -8,6 +8,8 @@
 //! * `votes`: a quorum's ML-DSA-65 signatures against one proof of them, and where the proof becomes the shorter;
 //! * `published`: the 144-byte header, its sample and the light client's check, by the size of a batch;
 //! * `runs`: a transfer by conservation steps and a swap by two runs of the token program, proved and checked;
+//! * `proofs [times]`: the proof of one run alone: a transfer by the token program, and a router's quotes, without and with
+//!   the token transfer it invokes;
 //! * `batch [large|huge] [gpu]`: a batch of the step ledger as one hiding proof, and as the proof that L1 checks, over `GF(2^192)` and
 //!   `GF(2^320)`; with `gpu`, made on the Vulkan device (a build with `--features vulkan`), each twice: the first compiles pipelines;
 //! * `cost <L1 units> <L1 transactions> <actions> <USD a SOL>`: the mix, priced;
@@ -25,8 +27,8 @@ use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
-use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
-use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, pinned_sbpf_zk_exec_program, sbpf_raw};
+use panzk_zkvm::sbpf_zk_exec::cpi::{self, Program, Programs, Reserved};
+use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SBPF_MM_RODATA_START as RODATA, SbpfVersion, SbpfShardInput, SbpfSysCfg, execute_sparse_run, insn, pinned_sbpf_zk_exec_sparse_program, sbpf_raw, syscall_number};
 use panzk_zkvm::sem_vm::{SemField, SemTileCounts};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, STEP_BITS, SYSTEM_PROGRAM_ID as SYSTEM};
@@ -83,7 +85,7 @@ fn token_program() -> Program {
         }
     };
     let code = exe.get_text_bytes().1.chunks_exact(8).enumerate().map(call).collect();
-    Program { version: SbpfVersion::V0, code, entry: exe.get_entrypoint_instruction_offset(), rodata: exe.get_ro_section().to_vec() }
+    Program::new(SbpfVersion::V0, code, exe.get_entrypoint_instruction_offset(), exe.get_ro_section().to_vec())
 }
 
 struct Device(ExpandedSigningKey<MlDsa65>, Vec<u8>);
@@ -287,7 +289,7 @@ fn runs() {
     let one = [("a transfer of lamports, by conservation steps", vec![pay(a, m, 5)], false), ("a transfer of tokens, by conservation steps", vec![send(a, m, 5)], false)];
     let more = [("a transfer of tokens, by the program's bytecode", vec![send(a, m, 5)], true), ("a swap of tokens for lamports with a maker, by bytecode", vec![send(a, m, 5), pay(m, a, 9)], true)];
     let spl = token_program();
-    let book = pinned_sbpf_zk_exec_program().unwrap();
+    let book = pinned_sbpf_zk_exec_sparse_program().unwrap();
     for (name, ix, bytecode) in one.into_iter().chain(more) {
         let mut world = World::default();
         let deployed = if bytecode { vec![(TOKEN, spl.clone())] } else { Vec::new() };
@@ -322,6 +324,154 @@ fn runs() {
             steps * STEP_BITS + run_bits,
             trace_bits(steps, units),
         );
+    }
+}
+
+/// A router of `hops` constant-product pools whose reserves are in its first account: it compares its pool's program with
+/// the one in its read-only data, quotes each hop by an internal call with a fee of 30 basis points, holds the result to a
+/// least amount and writes the reserves back. With `invoke` it then has the token program move what comes in, from its
+/// account 1 to its account 2, by account 3, a signer.
+fn router(txn: &cpi::Txn, instr: &cpi::Instr, hops: i16, invoke: bool) -> Program {
+    const V: SbpfVersion = SbpfVersion::V0;
+    let places = cpi::serialize(txn, instr).unwrap().places;
+    let key = |k: &[u8; 32]| k.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    let mut rodata = vec![0u8; 256];
+    rodata.extend_from_slice(&txn.keys[instr.program]);
+    // The invocation's structures: the program's id, three metas, three infos and the instruction, from `HEAP` on.
+    let mut heap = key(&TOKEN);
+    let metas: &[(usize, u64)] = if invoke { &[(1, 1), (2, 1), (3, 1 << 8)] } else { &[] };
+    let at = |heap: &Vec<u64>| HEAP + 8 * heap.len() as u64;
+    let metas_at = at(&heap);
+    metas.iter().for_each(|&(i, f)| heap.extend([places[i].key, f]));
+    let infos_at = at(&heap);
+    metas.iter().for_each(|&(i, _)| heap.extend([places[i].key, places[i].lamports, places[i].len as u64, places[i].data, places[i].owner, u64::MAX, 0]));
+    let data_at = at(&heap);
+    // A Transfer: the tag and the first bytes of the amount, which the program fills in.
+    heap.extend([3, 0]);
+    let instruction_at = at(&heap);
+    heap.extend([HEAP, metas_at, 3, data_at, 9]);
+    let reg = |r: u8, v: u64| insn::lddw(r, v).to_vec();
+    let sys = |n: u32| vec![insn::syscall(n)];
+    let pool = places[0].data;
+    let mut code = [
+        reg(1, places[0].owner), reg(2, RODATA + 256), vec![insn::mov64_imm(3, 32)], reg(4, HEAP + 4096), sys(syscall_number::MEMCMP),
+        reg(4, HEAP + 4096), vec![insn::ldxw(V, 0, 4, 0), insn::jeq_imm(0, 0, 2), insn::mov64_imm(0, 1), insn::exit()],
+        reg(6, pool), vec![insn::ldxdw(V, 7, 6, 0), insn::add64_imm(6, 8), insn::mov64_imm(8, hops as i32)],
+    ]
+    .concat();
+    let head = code.len();
+    code.extend([insn::mov64_reg(1, 6), insn::mov64_reg(2, 7), 0, insn::mov64_reg(7, 0), insn::add64_imm(6, 16), insn::sub64_imm(8, 1)]);
+    code.push(insn::jne_imm(8, 0, head as i16 - code.len() as i16 - 1));
+    code.extend([insn::jgt_imm(7, 0, 2), insn::mov64_imm(0, 2), insn::exit()]);
+    if !invoke {
+        code.extend([insn::mov64_imm(0, 0), insn::exit()]);
+    }
+    code.extend(reg(1, HEAP));
+    for (i, &w) in heap.iter().enumerate().filter(|w| *w.1 != 0) {
+        code.extend([reg(2, w), vec![insn::stxdw(V, 1, 2, 8 * i as i16)]].concat());
+    }
+    let amount = (data_at - HEAP) as i16;
+    code.extend([
+        insn::mov64_reg(2, 7), insn::lsh64_imm(2, 8), insn::or64_imm(2, 3), insn::stxdw(V, 1, 2, amount),
+        insn::rsh64_imm(7, 56), insn::stxdw(V, 1, 7, amount + 8),
+    ]);
+    code.extend([reg(1, instruction_at), reg(2, infos_at), vec![insn::mov64_imm(3, 3), insn::mov64_imm(4, 0), insn::mov64_imm(5, 0)]].concat());
+    code.extend([insn::syscall(cpi::INVOKE_SIGNED_C), insn::mov64_imm(0, 0), insn::exit()]);
+    // The quote: r1 the hop's two reserves, r2 what goes in; r0 what comes out.
+    code[head + 2] = insn::call_rel((code.len() - head - 3) as i32);
+    code.extend([
+        insn::ldxdw(V, 3, 1, 0), insn::ldxdw(V, 4, 1, 8), insn::mov64_reg(5, 2), insn::mul64_imm(V, 5, 9_970), insn::div64_imm(V, 5, 10_000),
+        insn::mov64_reg(0, 4), insn::mul64_reg(V, 0, 5), insn::add64_reg(5, 3), insn::div64_reg(V, 0, 5),
+        insn::add64_reg(3, 2), insn::sub64_reg(4, 0), insn::stxdw(V, 1, 3, 0), insn::stxdw(V, 1, 4, 8), insn::exit(),
+    ]);
+    // Code that no run touches, to the size of a small program.
+    code.resize(code.len().next_multiple_of(256), insn::exit());
+    Program::new(V, code, 0, rodata)
+}
+
+/// Proofs of single runs, their callees' apart.
+fn proofs(times: usize) {
+    use cpi::{Account, Instr, InstrAccount, Txn};
+    const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+    const UNITS: u64 = 200_000;
+    let (router_id, mint, who) = ([0xCD; 32], [0x33; 32], [9; 32]);
+    let plain = |owner| Account { lamports: 1 << 20, data: vec![], owner, executable: false };
+    let token = |amount: u64| {
+        let mut data = vec![0u8; 165];
+        data[..32].copy_from_slice(&mint);
+        data[32..64].copy_from_slice(&who);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1;
+        Account { lamports: 2_039_280, data, owner: TOKEN, executable: false }
+    };
+    let mint_account = {
+        let mut data = vec![0u8; 82];
+        data[36..44].copy_from_slice(&2_000_000u64.to_le_bytes());
+        (data[44], data[45]) = (6, 1);
+        Account { lamports: 1 << 20, data, owner: TOKEN, executable: false }
+    };
+    let code_account = || Account { lamports: 1, data: vec![0; 36], owner: [3; 32], executable: true };
+    // `accounts` with their flags `(writable, signer)`; the program comes after them.
+    let world = |accounts: Vec<([u8; 32], Account, bool, bool)>, program: [u8; 32], data: Vec<u8>| {
+        let metas = accounts.iter().enumerate().map(|(index, a)| InstrAccount { index, writable: a.2, signer: a.3 }).collect();
+        let at = accounts.len();
+        let (keys, accounts) = accounts.into_iter().map(|a| (a.0, a.1)).chain([(program, code_account())]).unzip();
+        let instr = Instr { program: at, accounts: metas, data };
+        let mut txn = Txn { keys, accounts, stack: vec![], trace: 0, resize: 0 };
+        txn.push(&instr).unwrap();
+        (txn, instr)
+    };
+    let transfer = world(
+        vec![([1; 32], token(1_000_000), true, false), (mint, mint_account, false, false), ([2; 32], token(5), true, false), (who, plain(SYSTEM), false, true)],
+        TOKEN,
+        [&[12][..], &5u64.to_le_bytes(), &[6]].concat(),
+    );
+    let mut cases = vec![("mainnet's token program, a transfer".to_string(), transfer, None)];
+    for (hops, invoke) in [(1i16, false), (4, false), (4, true), (32, true)] {
+        let reserves: Vec<u8> = [1_000u64].into_iter().chain((0..hops).flat_map(|i| [1_000_000 + i as u64, 1_100_000])).flat_map(u64::to_le_bytes).collect();
+        let pool = Account { lamports: 1 << 20, data: reserves, owner: router_id, executable: false };
+        let (txn, instr) = world(
+            vec![([4; 32], pool, true, false), ([1; 32], token(1_000_000), true, false), ([2; 32], token(5), true, false), (who, plain(SYSTEM), false, true), (TOKEN, code_account(), false, false)],
+            router_id,
+            vec![],
+        );
+        let program = router(&txn, &instr, hops, invoke);
+        let what = if invoke { "a token transfer invoked" } else { "no invocation" };
+        cases.push((format!("a router over {hops} pools, {what}"), (txn, instr), Some(program)));
+    }
+    let book = pinned_sbpf_zk_exec_sparse_program().unwrap();
+    let spl = token_program();
+    for (name, (txn, instr), program) in cases {
+        // The router's callee is answered by the transfer circuit; the transfer itself runs as bytecode.
+        let (deployed, by_circuit) = match program {
+            Some(p) => (vec![(router_id, p)], TOKEN),
+            None => (vec![(TOKEN, spl.clone())], [0; 32]),
+        };
+        let programs = Programs { deployed, token: by_circuit, reserved: Reserved::runtime() };
+        let prove = || cpi::prove_run(&programs, &txn, &instr, UNITS, PROFILE, [7; 32]).unwrap().0;
+        let (first, run) = once(prove);
+        let (made, _) = least(times, prove);
+        let (checked, _) = least(times, || cpi::verify_run(&programs, &txn, &instr, UNITS, PROFILE, &run).unwrap());
+        let shape = &run.proof.zk_proof.trace_shape;
+        let bits = book.zk_trace_bits(shape).unwrap();
+        println!(
+            "{name}\t{} units\t{bits} bits = 2^{:.2}\t{} B\tmade in {made:?} (the first {first:?}, {} callees)\tchecked in {checked:?}",
+            run.proof.public_io.cu_used,
+            (bits as f64).log2(),
+            run.proof.proof_byte_len(),
+            run.calls.len(),
+        );
+        println!("\t{shape:?}");
+        // The run's lanes, by region.
+        let entry = programs.deployed[0].1.start(&txn, &instr, UNITS).unwrap().0;
+        let input = SbpfShardInput { sys: SbpfSysCfg { calls: run.calls.iter().map(|c| c.0.clone()).collect(), ..entry.sys.clone() }, ..entry };
+        let (_, io, exec) = execute_sparse_run(&input, programs.deployed[0].1.sparse_image()).unwrap();
+        assert_eq!(io, run.proof.public_io);
+        let cells = |i: usize| exec.arena_words[i];
+        println!("\t{} touched words, {} entries, {} opened nodes, {} words of arena, {} of fuel", cells(18), cells(47), cells(51), exec.arena_words.len(), exec.statement.fuel_limit - exec.statement.fuel_out);
+        println!("\tlanes {:?}, {} compressions, {} arena words", exec.activation_counts, exec.hash_ops.len(), exec.arena_words.len());
+        let layout = book.zk_layout(&exec).unwrap();
+        println!("\tcommitted 2^{}, {} of it data: {:?}", layout.committed_vars(), layout.committed_data_bits(), layout.segments().iter().map(|s| format!("{} 2^{}", s.name, s.vars)).collect::<Vec<_>>());
     }
 }
 
@@ -485,9 +635,10 @@ fn main() {
         Some("votes") => votes(),
         Some("published") => published(),
         Some("runs") => runs(),
+        Some("proofs") => proofs(n(1, 5.0) as usize),
         Some("batch") => batch(args.get(1).map_or("large", |s| s), args.get(2).is_some_and(|s| s == "gpu")),
         Some("cost") if args.len() == 5 => cost(n(1, 0.0), n(2, 0.0), n(3, 0.0), n(4, 0.0)),
         Some("spans") => spans(n(1, 150.0)),
-        _ => eprintln!("simulate | blind | votes | published | runs | batch | cost | spans: see the head of this file"),
+        _ => eprintln!("simulate | blind | votes | published | runs | proofs | batch | cost | spans: see the head of this file"),
     }
 }

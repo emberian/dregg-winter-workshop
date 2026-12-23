@@ -186,13 +186,13 @@ def served (s : SbpfWordSem.St) (cost : Word) (m : Bytes) (r0 : Word) : SbpfWord
   { { called s with cu := s.cu + 1#64 + cost } with mem := m }.setReg 0 r0
 
 /-- **The way back.** -/
-theorem sys_back (hbr : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {dec save cost r0 ret op' : Word} {m : Bytes}
-    {x0 x1 x2 x3 x4 x8 x9 : Word} (hs : StAt mem cfg dec x s) (hsave : Saved mem x save)
-    (hd : x.d >>> 32 = dec + (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
+theorem sys_back (hbr : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {loc : Loc} {save cost r0 ret op' : Word} {m : Bytes}
+    {x0 x1 x2 x3 x4 x8 x9 : Word} (hs : StAt mem cfg loc x s) (hsave : Saved mem x save)
+    (hd : loc.At (x.d >>> 32) (s.pc + 1#64)) (hpc : s.pc + 1#64 < cfg.numSlots)
     (hu : zext32 (x.units + tick + cost) = s.cu + 1#64 + cost)
     (hr : RamAt mem cfg m₀ recBase op' m)
     (h : RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret) :
-    ∃ x' : In, StAt mem cfg dec x' (served s cost m r0) ∧ x'.cfg = x.cfg ∧ x'.units = x.units + tick + cost ∧
+    ∃ x' : In, StAt mem cfg loc x' (served s cost m r0) ∧ x'.cfg = x.cfg ∧ x'.units = x.units + tick + cost ∧
       RamAt mem cfg m₀ recBase x'.opPtr (served s cost m r0).mem ∧ RunsAt b mem sponge K x' ret := by
   have hl := ret_lane hbr h
   obtain ⟨h1, h2, h3⟩ := hsave
@@ -261,7 +261,7 @@ theorem len1_nat {n : Word} (h : n ≠ 0#64) : (n - 1#64).toNat + 1 = n.toNat :=
   rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; omega
 
 section
-variable {x : In} {s : SbpfWordSem.St} {dec save cost ret : Word}
+variable {x : In} {s : SbpfWordSem.St} {save cost ret : Word}
 
 /-- What the dispatcher leaves to a served syscall: the state after the charge. -/
 def charged (s : SbpfWordSem.St) (cost : Word) : SbpfWordSem.St := { called s with cu := s.cu + 1#64 + cost }
@@ -514,14 +514,14 @@ theorem set_nil {s : SbpfWordSem.St} {cost : Word} (hn : s.regs 3 = 0#64)
 
 /-- **The syscall regions run the word machine's syscalls.** -/
 theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17 : IsRegion b sysCmpSrc)
-    (hb18 : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {dec ret : Word} {hash : BitVec 32}
-    (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg dec x s) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
-    (himm : x.imm = hash.setWidth 64) (hinv : isInvokeN (hash.setWidth 64) = false) (hd : x.d >>> 32 = dec + (s.pc + 1#64))
+    (hb18 : IsRegion b sysRetSrc) {x : In} {s : SbpfWordSem.St} {loc : Loc} {ret : Word} {hash : BitVec 32}
+    (he : SysEnv mem cfg sc ro x.cfg) (hs : StAt mem cfg loc x s) (hr : RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x.opPtr s.mem)
+    (himm : x.imm = hash.setWidth 64) (hinv : isInvokeN (hash.setWidth 64) = false) (hd : loc.At (x.d >>> 32) (s.pc + 1#64))
     (hpc : s.pc + 1#64 < cfg.numSlots)
     (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rSys) x.cell x.units x.carry ret) :
     ∃ (s' : SbpfWordSem.St) (x' : In),
       SbpfWordSem.exec cfg ro (servedSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
-      StAt mem cfg dec x' s' ∧ x'.cfg = x.cfg ∧
+      StAt mem cfg loc x' s' ∧ x'.cfg = x.cfg ∧
       ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
       RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge K x' ret := by
   have hl := sys_lane hb15 h
@@ -549,7 +549,7 @@ theorem sys_exec (hb15 : IsRegion b sysSrc) (hb16 : IsRegion b sysCopySrc) (hb17
       RunsTo b mem sponge K (BitVec.ofNat 64 rSysRet) save (x.units + tick + cost) [x0, x1, x2, x3, x4, op', x.cfg, r0, x8, x9] ret →
       ∃ (s' : SbpfWordSem.St) (x' : In),
         SbpfWordSem.exec cfg ro (servedSys cfg sc ro) (.callSyscall hash) s = some (.cont s') ∧
-        StAt mem cfg dec x' s' ∧ x'.cfg = x.cfg ∧
+        StAt mem cfg loc x' s' ∧ x'.cfg = x.cfg ∧
         ((x.units >>> 32).toNat + 1 < 2 ^ 32 → x'.units >>> 32 = x.units >>> 32 + 1#64) ∧
         RamAt mem cfg m₀ (mem (x.cfg + 2#64)).2 x'.opPtr s'.mem ∧ RunsAt b mem sponge K x' ret := by
     intro cost m r0 x0 x1 x2 x3 x4 op' x8 x9 hc57 hb hsys hr' hrun'

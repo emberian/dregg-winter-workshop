@@ -613,7 +613,7 @@ theorem immD_eq (c raw raw2 : Word) : immD c raw raw2 =
 
 /-- What a decoded cell `d` of slot `i` says when it does not name the empty region: `c` is the control
 word, `raw` and `raw2` the words of the slot and the next. -/
-structure SlotFacts (c raw raw2 i n dec d : Word) : Prop where
+structure SlotFacts (c raw raw2 i n : Word) (loc : Loc) (d : Word) : Prop where
   flag : ∀ k, 14 ≤ k → k < 32 → d.getLsbD k = c.getLsbD k
   bit0 : d.getLsbD 0 = c.getLsbD 0
   region : d >>> 1 &&& 31#64 = c >>> 1 &&& 31#64
@@ -632,9 +632,9 @@ structure SlotFacts (c raw raw2 i n dec d : Word) : Prop where
   immReg : (asks c).aImmReg = true → (fields raw).imm < 16#32
   lddw : (asks c).iLddw = true → (fields raw2).opc = 0
   succ : (asks c).hOff = false → ((asks c).jOff || (asks c).jImm) = true →
-    d >>> 32 = dec + (i + 1#64 + (if (asks c).jImm then sext32 (fields raw).imm else sext16 (fields raw).off))
+    loc.At (d >>> 32) (i + 1#64 + (if (asks c).jImm then sext32 (fields raw).imm else sext16 (fields raw).off))
   fall : (asks c).hOff = false → ((asks c).jOff || (asks c).jImm) = false → (asks c).needNext = true →
-    d >>> 32 = dec + (if (asks c).iLddw then i + 2#64 else i + 1#64)
+    loc.At (d >>> 32) (if (asks c).iLddw then i + 2#64 else i + 1#64)
   off : (asks c).hOff = true → d.sshiftRight 32 = sext16 (fields raw).off
 
 theorem opc_low (raw : Word) : (raw &&& 0xFF#64).toNat = (fields raw).opc := by
@@ -643,7 +643,7 @@ theorem opc_low (raw : Word) : (raw &&& 0xFF#64).toNat = (fields raw).opc := by
   exact Nat.and_two_pow_sub_one_eq_mod raw.toNat 8
 
 theorem slot_facts {c raw raw2 i n dec d : Word} (hb : dec.toNat + n.toNat < 2 ^ 32) (hi : i < n)
-    (h : d = (slotD c raw raw2 i n dec).1) (hr : d >>> 1 &&& 31#64 ≠ 31#64) : SlotFacts c raw raw2 i n dec d := by
+    (h : d = (slotD c raw raw2 i n dec).1) (hr : d >>> 1 &&& 31#64 ≠ 31#64) : SlotFacts c raw raw2 i n (.whole dec) d := by
   have hi' : i.toNat < n.toNat := hi
   unfold slotD at h
   dsimp only at h
@@ -758,10 +758,12 @@ theorem slot_facts {c raw raw2 i n dec d : Word} (hb : dec.toNat + n.toNat < 2 ^
     simp only [ne_eq, decide_eq_false_iff_not, Decidable.not_not] at this
     rw [this]; rfl
   · have := b5.resolve_left (by rw [ejump, hj]; decide)
+    show d >>> 32 = dec + _
     rw [h, flagD_high c _ fa fy]
     · rw [ehi, ho, ejump, hj, eto]; rfl
     · rw [ehi, ho, ejump, hj]; exact lt this
   · have := hnext hn
+    show d >>> 32 = dec + _
     rw [h, flagD_high c _ fa fy]
     · rw [ehi, ho, ejump, hj, efall]; rfl
     · rw [ehi, ho, ejump, hj]; exact lt this
@@ -778,18 +780,18 @@ theorem src_bits (raw : Word) {k : Nat} (hk : k < 16) : raw >>> 12 &&& 15#64 = B
 
 /-- What a slot whose cell names a region holds: a syscall, or an instruction of a kind `k` with `SlotFacts` at
 `k`'s control word. -/
-inductive SlotIs (ver : Version) (raw raw2 i n dec d imm : Word) : Prop
+inductive SlotIs (ver : Version) (raw raw2 i n : Word) (loc : Loc) (d imm : Word) : Prop
   | sys (kind : kindOf ver (fields raw).opc = some .call) (src : (fields raw).src ≠ 1)
       (route : (fields raw).src = 0 ∨ !ver.staticSyscalls) (region : d >>> 1 &&& 31#64 = BitVec.ofNat 64 rSys)
-      (hash : imm = (fields raw).imm.setWidth 64) (next : i + 1#64 < n) (succ : d >>> 32 = dec + (i + 1#64))
+      (hash : imm = (fields raw).imm.setWidth 64) (next : i + 1#64 < n) (succ : loc.At (d >>> 32) (i + 1#64))
   | insn (k : Kind) (kind : kindOf ver (fields raw).opc = some k) (check : k.check ver = true)
-      (facts : SlotFacts (k.ctl ver) raw raw2 i n dec d) (region : d >>> 1 &&& 31#64 = BitVec.ofNat 64 k.region)
+      (facts : SlotFacts (k.ctl ver) raw raw2 i n loc d) (region : d >>> 1 &&& 31#64 = BitVec.ofNat 64 k.region)
       (imm_eq : imm = immD (k.ctl ver) raw raw2) (one : k = .call → (fields raw).src = 1)
 
 /-- **A decoded slot is an instruction.** -/
 theorem slot_is {ver : Version} {raw raw2 i n dec d imm : Word} (hb : dec.toNat + n.toNat < 2 ^ 32) (hi : i < n)
     (h : (d, imm) = slotD (routeD (BitVec.ofNat 64 (ctlOf ver.toWord.toNat (raw &&& 0xFF#64).toNat)) raw) raw raw2 i n dec)
-    (hr : d >>> 1 &&& 31#64 ≠ 31#64) : SlotIs ver raw raw2 i n dec d imm := by
+    (hr : d >>> 1 &&& 31#64 ≠ 31#64) : SlotIs ver raw raw2 i n (.whole dec) d imm := by
   obtain ⟨hd, him⟩ := Prod.mk.inj h
   rw [opc_low] at hd him
   have hf := slot_facts hb hi hd hr

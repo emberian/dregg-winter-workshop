@@ -118,16 +118,33 @@ signatures.
 **Published data.** 64 KiB go under the 144-byte header in 13 ms, 1 MiB in 173 ms. A sample takes 7.6 ms to check at 64 KiB (513 KB) and
 26 ms at 1 MiB (2.5 MB). The 2 ms figure is of a 4.5 KB batch (65 KB of samples, the certificate and an account's path with it).
 
-**Transactions**, each proved by itself:
+**Transactions**, each proved by itself, on Zen 5 cores held at 4 GHz:
 
-| | trace bits | made and checked | checked |
-|---|---|---|---|
-| a transfer of lamports or tokens by conservation steps | 32,768 | 0.04 to 0.06 s | 3 ms |
-| the same by the token program's bytecode, 105 units | 2^30 | 7.0 s | 50 ms |
-| a swap with a maker by bytecode | 2^30 + 32,768 | 4.6 s | 49 ms |
+| | trace bits | made and checked, one core | three | checked |
+|---|---|---|---|---|
+| a transfer of lamports or tokens by conservation steps | 32,768 | 0.04 s | 0.02 to 0.03 s | 3 ms |
+| the same by the token program's bytecode, 105 units | 2^23 + 16,384 | 0.31 s | 0.21 s | 21 ms |
+| a swap with a maker by bytecode | 2^23 + 32,768 | 0.26 s | 0.16 s | 21 ms |
 
-The bits of a run are of its whole table, most of it padding for so short a run. A run costs some hundred times a transfer in time and
-thirty thousand times in bits, so a price by the bit alone overcharges short runs; a price by the lane would be better.
+The first run by bytecode also hashes the program into its tree, once for the life of a node.
+
+**Runs of bytecode**, the proof alone (`proofs`), at Everyday80. A run commits to its program by a Merkle tree and opens the leaves it
+executes (`PanZk/Zkvm/SbpfSparse.lean`), so the 106 KB of the token program cost a transfer 61 opened nodes. The routers are test
+programs of 256 slots with their reserves in one account; the token transfer they invoke is a conservation step's proof, made with the run's.
+
+| | units | table | one core | three | proof | checked |
+|---|---|---|---|---|---|---|
+| the token program, `TransferChecked` | 105 | 2^23 | 212 ms | 122 ms | 242 KB | 17 ms |
+| a router over one pool | 46 | 2^22 | 204 ms | 123 ms | 291 KB | 22 ms |
+| a router over 4 pools | 109 | 2^23 | 212 ms | 128 ms | 301 KB | 35 ms |
+| the same, and a token transfer invoked | 1,210 | 2^24 | 259 ms | 164 ms | 452 KB | 45 ms |
+| 32 pools, and a token transfer invoked | 1,798 | 2^25 | 343 ms | 213 ms | 651 KB | 51 ms |
+
+The table is what the proof commits, a power of two. The first row's was 2^30 bits by the measure of that time, and 7.0 s made and checked,
+while a run hashed and decoded its whole program. An invocation is a thousand units and the records of what it read and wrote. A run still costs five to
+ten times a transfer by conservation steps in time and 256 times in bits. Below 2^23 the time hardly follows the table. The price's rule charges a
+run by its units, doubling from the first row's, so it asks 2^27 bits for the 1,210 units that commit 2^24: it is an upper estimate, and a loose one for runs that invoke.
+The numbers of slots, leaves and touched words show in a proof's shape.
 
 **A batch of the step ledger**, one core:
 
@@ -178,7 +195,7 @@ millionth of one a bit, and 150 USD a SOL, all three assumed:
 
 | | lamports an action | USD |
 |---|---|---|
-| mean fee | 4,778 | 0.00072 |
+| mean fee | 4,485 | 0.00067 |
 | L1's fee on the committee's word, 21 actions | 238 | 0.00004 |
 | L1's fee by the proof over GF(2^192), 21 actions | 17,619 | 0.0026 |
 | the same, 100 actions | 4,400 | 0.00066 |
@@ -186,8 +203,9 @@ millionth of one a bit, and 150 USD a SOL, all three assumed:
 | L1's fee by the proof over GF(2^320), a span of 1,000 | 790 | 0.00012 |
 
 **When the fees cover a settlement by proof** (`qualify_solana_squared spans`), all of the fee counted and L1 paid nothing for priority: over
-GF(2^192) from 93 actions on in the huge room, and from 120 in the span's; over GF(2^320) the huge room, at 130, never pays for itself, and the span's
-does from 166. At 1,000 micro-lamports a unit the span's become 136 and 197. A full span pays L1 an eighth of its fees over GF(2^192).
+GF(2^192) from 99 actions on in the huge room, and from 128 in the span's; over GF(2^320) the huge room, at 139, never pays for itself, and the span's
+does from 177. At 1,000 micro-lamports a unit the span's become 144 and 210. Swaps by bytecode pay a hundredth of what they did for proving, which is
+why the mean fee fell and these rose. A full span pays L1 an eighth of its fees over GF(2^192).
 
 A treasury's upgrade is dearer. L1 checks its `.zolean` certificate, 98.1M units in 110 transactions, once for a circuit; a span's proof
 shares nothing with it.

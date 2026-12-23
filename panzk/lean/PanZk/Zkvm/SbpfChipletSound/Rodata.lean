@@ -468,16 +468,17 @@ structure LdxAt (cfg : Cfg) (x : In) (s : SbpfWordSem.St) (w : MemWidth) (dst sr
 
 /-- **`ldx` from the read-only data.** From inputs that stand for `s`, a lane of `R_14` that does
 not trap performs `SbpfWordSem.exec`. `hcu` says the unit count has room for this instruction's. -/
-theorem rodata_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64} {s : SbpfWordSem.St} {ro : Bytes}
+theorem rodata_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s : SbpfWordSem.St} {ro : Bytes}
     (sys : Sys) {w : MemWidth} {dst src : Nat} {off : BitVec 16} (x : In) (fuel : BitVec 64) (rs : List Reply)
-    (hs : StAt mem cfg dec x s) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hro : RoAt mem cfg ro x.cfg)
+    (hs : StAt mem cfg loc x s)
+    (hnext : s.pc + 1#64 < cfg.numSlots → loc.At (x.cell + 1#64) (s.pc + 1#64)) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hro : RoAt mem cfg ro x.cfg)
     (hi : LdxAt cfg x s w dst src off)
     (hok : (evalSrc (SbpfChiplets.src rRodata "sbpf_rodata" rodataProg) x.cell x.units fuel x.carry rs).status = 0#64)
     (hlog : ∀ q ∈ (evalSrc (SbpfChiplets.src rRodata "sbpf_rodata" rodataProg) x.cell x.units fuel x.carry rs).log,
       ReplyOk mem sponge q) :
     let out := evalSrc (SbpfChiplets.src rRodata "sbpf_rodata" rodataProg) x.cell x.units fuel x.carry rs
     ∃ (s' : SbpfWordSem.St) (x' : In), SbpfWordSem.exec cfg ro sys (.ldx w dst src off) s = some (.cont s') ∧
-      StAt mem cfg dec x' s' ∧ s'.mem = s.mem ∧ x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr ∧ x'.units = x.units + tick ∧
+      StAt mem cfg loc x' s' ∧ s'.mem = s.mem ∧ x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr ∧ x'.units = x.units + tick ∧
       StepsTo x x'.cell x'.units x'.regs x'.opPtr x'.frame out.ret out.log := by
   have h6 := hi.src_le
   have h10 := hi.dst_le
@@ -503,8 +504,7 @@ theorem rodata_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 
       rw [hs.regs j hj]
     · show zext32 (x.units + tick) = s.cu + 1#64
       rw [units_tick (by rw [hs.units]; exact hcu), hs.units]
-    · show x.cell + 1#64 = dec + (s.pc + 1#64)
-      rw [hs.cell, BitVec.add_assoc]
+    · exact hnext hi.next
 
 end PanZk.Zkvm.SbpfChipletSound
 

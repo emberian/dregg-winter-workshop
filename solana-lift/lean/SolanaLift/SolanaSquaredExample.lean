@@ -70,7 +70,7 @@ theorem fee : FeeCharged loaded charged 0 5 where
     · exact absurd rfl h
     all_goals rfl
 
-/-- The hypotheses of `callBook_applies` about the table hold of it, a key's leg and the fee included. -/
+/-- The hypotheses of `bookRun_applies` about the table hold of it, a key's leg and the fee included. -/
 theorem enters : Enters cfg reading ledger name loaded charged after 0 written [4] [] legs [] where
   pays := by decide
   once := by decide

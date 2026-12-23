@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.SbpfZkExec.CpiJoin
 import PanZk.Zkvm.SbpfChipletSound.WholeBook
+import PanZk.Zkvm.SbpfSparseSound.WholeBook
 
 /-!
 # A proved statement of the execution book is the runtime's execution
@@ -11,6 +12,7 @@ says the statement is that of an instruction of the runtime: the program's code 
 input, the entry registers, the joined records of its invocations. `proved_invoking_refines`: then
 `Svm.bpfExecute` of the instruction has the outcome the statement's result and touched words give.
 `callBook_invoking_refines`: the same from an execution of the book with the statement's settled root.
+`sparseCallBook_invoking_refines`: and from one of the book over the opened part of the program.
 -/
 
 namespace SolanaLift.SbpfZkExec
@@ -186,6 +188,18 @@ theorem callBook_invoking_refines {mem : SemBookWP.Heap} {sponge : SemBookWP.Spo
       Ends st (entryBytes env rc sr st budget) s') ∨ Broken H sponge (st.blocks H) :=
   (callBook_run_sound hH st sized hfuel h hroot).imp (proved_invoking_refines r) id
 
+/-- **An execution of the sparse sBPF book is `Svm.bpfExecute`**, by the same statement: the book opens the part of the
+program the run touches, and its root is over the program's Merkle tree (`sparseRoot`). -/
+theorem sparseCallBook_invoking_refines {mem : SemBookWP.Heap} {sponge : SemBookWP.SpongeRel}
+    {H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig} (hH : IsHash H sponge) (sized : st.Sized)
+    {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
+    (h : SemVmRefine.BookSem SbpfSparse.sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩)
+    (hroot : rec4 mem ret = SbpfSparseSound.sparseRoot st H) (r : StatesRun env free rc t instr cu sr st budget tape last) :
+    (∃ s', bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
+        returned env.features sr.preLens instr (st.cfg budget) last.txn s' ∧
+      Ends st (entryBytes env rc sr st budget) s') ∨ Clash H sponge (SbpfSparseSound.sparseBlocks st H) :=
+  (SbpfSparseSound.sparseCallBook_run_sound hH st sized hfuel h hroot).imp (proved_invoking_refines r) id
+
 end
 
 /-- **The recursion closes**: an instruction with a proved statement is a discharged callee of whoever
@@ -210,4 +224,5 @@ theorem proved_invoking_discharged {env : ExecEnv} {free : Nat} {elf : ByteArray
 end SolanaLift.SbpfZkExec
 
 #assert_std_axioms SolanaLift.SbpfZkExec.proved_invoking_refines SolanaLift.SbpfZkExec.callBook_invoking_refines
+  SolanaLift.SbpfZkExec.sparseCallBook_invoking_refines
   SolanaLift.SbpfZkExec.proved_invoking_discharged

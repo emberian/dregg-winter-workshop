@@ -462,16 +462,17 @@ value `old` of the aligned word to `after`. When the RAM table's records are the
 the word is mapped and `old` is its value), the lane takes `SbpfWordSem.exec`'s step: it steps to
 inputs that stand for the next state, whose memory is `s.mem` with `after` in that word. Any other
 lane calls `R_14`, below `2^33`, or `R_13` on its own state. -/
-theorem mem_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64} {s : SbpfWordSem.St} {i : Insn}
+theorem mem_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s : SbpfWordSem.St} {i : Insn}
     {w : MemWidth} {st : Bool} (ro : Bytes) (sys : Sys) (x : In) (fuel : BitVec 64) (rs : List Reply)
-    (hs : StAt mem cfg dec x s) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hk : memKind i = some (w, st)) (hi : MemAt cfg x s i)
+    (hs : StAt mem cfg loc x s)
+    (hnext : s.pc + 1#64 < cfg.numSlots → loc.At (x.cell + 1#64) (s.pc + 1#64)) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hk : memKind i = some (w, st)) (hi : MemAt cfg x s i)
     (hmem : ∀ old after, Access mem (memRecBase mem x) x.opPtr (alignW (memVa x)) old after →
       SbpfWordSem.ramOk cfg (alignW (memVa x)) 8 = true ∧ old = readLE s.mem (alignW (memVa x)) 8)
     (hok : (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).status = 0#64)
     (hlog : ∀ q ∈ (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
     let out := evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs
     (∃ (s' : SbpfWordSem.St) (x' : In) (old after : BitVec 64),
-      SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg dec x' s' ∧
+      SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg loc x' s' ∧
       Access mem (memRecBase mem x) x.opPtr (alignW (memVa x)) old after ∧
       s'.mem = writeLE s.mem (alignW (memVa x)) 8 after ∧
       x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr + 2#64 ∧ x'.units = x.units + tick ∧
@@ -507,12 +508,12 @@ theorem mem_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64}
     have h7 := and7_toNat (memVa x); have hA := alignW_toNat (memVa x)
     exact ramOk_sub hwb.2 (by omega) (by omega) hram
   have hu : zext32 (x.units + tick) = s.cu + 1#64 := by rw [units_tick (by rw [hs.units]; exact hcu), hs.units]
-  have hcell : x.cell + 1#64 = dec + (s.pc + 1#64) := by rw [hs.cell, BitVec.add_assoc]
+  have hcell := hnext hpc
   have hreg : ∀ at_ r, x.idx at_ = r → r ≤ 10 → x.opd at_ = s.regs r := fun at_ r h hr => by
     unfold In.opd; rw [h, ite_eq_right (by omega), hs.regs r (by omega)]
   -- The next state's inputs, for any registers and memory the lane's step leaves.
   have next : ∀ (regs' : Nat → BitVec 64) (m' : Bytes), (∀ j < 11, memRegs x w old j = regs' j) →
-      StAt mem cfg dec { x with cell := x.cell + 1#64, units := x.units + tick, regs := memRegs x w old,
+      StAt mem cfg loc { x with cell := x.cell + 1#64, units := x.units + tick, regs := memRegs x w old,
                                 opPtr := x.opPtr + 2#64 }
         { s with regs := regs', cu := s.cu + 1#64, mem := m', pc := s.pc + 1#64 } := fun regs' m' hr =>
     { regs := hr, units := hu, cell := hcell, pc := hpc, frames := hs.frames, slots := hs.slots, text := hs.text,

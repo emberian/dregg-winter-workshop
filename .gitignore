@@ -926,6 +926,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook
 /panzk/crates/panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook
 /panzk/crates/panzk-zkvm/artifacts/sbpf/sbpf_zk_exec.sembook
+/panzk/crates/panzk-zkvm/artifacts/sbpf/sbpf_zk_exec_sparse.sembook
 /panzk/crates/panzk-zkvm/artifacts/sbpf/sbpf_lifted_token_settlement.wprog
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/pancake_cap_ring.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/defeasible_policy.sembook

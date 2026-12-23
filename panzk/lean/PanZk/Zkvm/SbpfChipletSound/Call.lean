@@ -156,10 +156,27 @@ def setHigh (regs : Nat → BitVec 64) (s : BitVec 64 × BitVec 64 × BitVec 64 
   if i = 6 then s.1 else if i = 7 then s.2.1 else if i = 8 then s.2.2.1 else if i = 9 then s.2.2.2
   else if i = 10 then r10 else regs i
 
+/-- What a region of `callProgOf cellOf` knows of the cell `cellOf` finds for slot `pc`, when its lane is on `x` and a
+CALLX: `Target t pc`. -/
+def CellRule (mem : Heap) (sponge : SpongeRel) (x : In)
+    (cellOf : SbpfChiplets.St → W .mask → W .u64 → W .u64 → SemM (W .u64)) (Target : BitVec 64 → BitVec 64 → Prop) : Prop :=
+  ∀ (V : Nat → BitVec 64) (g : W .mask) (n : Nat) (es : ESt) (isReg : W .mask) (dec pc : W .u64) (b : Bool),
+    Holds V x → 18 ≤ n → isReg.id < n → dec.id < n → pc.id < n → V isReg.id = maskOf b → V dec.id = (mem x.cfg).1 →
+    SemBWP mem sponge (fun _ => True) V g true n es (cellOf st₀ isReg dec pc) (fun w n' _ =>
+      n < n' ∧ w.id < n' ∧ (b = true → Target (V w.id) (V pc.id)))
+
+/-- Over a whole table the cell is found by adding. -/
+theorem wholeCell_rule (mem : Heap) (sponge : SpongeRel) (x : In) :
+    CellRule mem sponge x (fun _ _ dec pc => (dec +w pc)) fun t pc => t = (mem x.cfg).1 + pc := by
+  intro V g n es isReg dec pc b _ _ _ h1 h2 _ hd
+  refine (SemBWP.of_semWP (wp_addW h1 h2)).weaken ?_
+  intro w n' _ _ ⟨a, c, _, v⟩
+  exact ⟨a, c, fun _ => by rw [v, hd]⟩
+
 /-- What a lane of `R_3` does. An EXIT without a frame returns the final record. An EXIT with one
 steps to the return cell with the saved registers. A call allocates a frame and steps to its
 target. -/
-def CallSpec (mem : Heap) (x : In) (ret : BitVec 64) (log : List (Query × Reply)) : Prop :=
+def CallSpec (Target : BitVec 64 → BitVec 64 → Prop) (mem : Heap) (x : In) (ret : BitVec 64) (log : List (Query × Reply)) : Prop :=
   let fr := frame4 mem x
   let v := x.opd 6
   let text := (mem (x.cfg + 1#64)).1
@@ -171,17 +188,20 @@ def CallSpec (mem : Heap) (x : In) (ret : BitVec 64) (log : List (Query × Reply
   else
     (x.d.getLsbD 15 = true → text.toNat ≤ v.toNat ∧ ((v - text) >>> 3).toNat < (mem x.cfg).2.toNat) ∧
     depth.toNat < 64 ∧
-    ∃ saved new : BitVec 64,
+    ∃ saved new target : BitVec 64,
       rec4 mem saved = (x.regs 6, x.regs 7, x.regs 8, x.regs 9) ∧
       rec4 mem new = (x.regs 10, depth <<< 32 ^^^ (x.cell + 1#64), x.frame, saved) ∧
-      StepsTo x (if x.d.getLsbD 15 then (mem x.cfg).1 + (v - text) >>> 3 else x.d >>> 32) (x.units + tick)
+      (if x.d.getLsbD 15 then Target target ((v - text) >>> 3) else target = x.d >>> 32) ∧
+      StepsTo x target (x.units + tick)
         (setHigh x.regs (x.regs 6, x.regs 7, x.regs 8, x.regs 9) (x.regs 10 + (mem (x.cfg + 1#64)).2))
         x.opPtr new ret log
 
 theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : ESt} {x : In}
-    (h : Holds V x) (h6 : x.idx 6 ≤ 11) :
-    SemBWP mem sponge (fun _ => True) V ⟨18⟩ true 19 es callProg (fun w _ es' => CallSpec mem x (V w.id) es'.log) := by
-  unfold callProg
+    {cellOf : SbpfChiplets.St → W .mask → W .u64 → W .u64 → SemM (W .u64)} {Target : BitVec 64 → BitVec 64 → Prop}
+    (hcell : CellRule mem sponge x cellOf Target) (h : Holds V x) (h6 : x.idx 6 ≤ 11) :
+    SemBWP mem sponge (fun _ => True) V ⟨18⟩ true 19 es (callProgOf cellOf) (fun w _ es' =>
+      CallSpec Target mem x (V w.id) es'.log) := by
+  unfold callProgOf
   rw [stateW_eq, sem_pure_bind]
   have hdid : V st₀.d.id = x.d := h.d
   have hcfg : V st₀.cfg.id = x.cfg := h.cfg
@@ -343,8 +363,8 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
     · rw [w4, hE]; rfl
     · rw [w4, hE]; exact hN hE
   intro nfr n32 e32 _ ⟨a32, c32, v32, _, w32⟩
-  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).step ?_
-  intro tg n33 e33 _ ⟨a33, c33, _, v33⟩
+  refine (hcell V _ _ _ rg dec pc (x.d.getLsbD 15) h (by omega) (by omega) (by omega) (by omega) v4 v15).step ?_
+  intro tg n33 e33 _ ⟨a33, c33, v33⟩
   unfold succW
   refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
   intro sc n34 e34 _ ⟨a34, c34, _, v34⟩
@@ -364,7 +384,7 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
   intro r10 n40 e40 _ ⟨a40, c40, _, v40⟩
   rw [hreg 10 (by decide)] at v39
   rw [v3, maskOf_getLsbD_zero] at v38 v40
-  rw [v4, maskOf_getLsbD_zero, v33, v34, hdid] at v35
+  rw [v4, maskOf_getLsbD_zero, v34, hdid] at v35
   -- The words of the register file of the next slot.
   have hrb : ∀ w ∈ st₀.regs.take 6 ++ [s6, s7, s8, s9, r10], w.id < n40 := by
     intro w hw
@@ -427,15 +447,18 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
     rw [show V fSaved.toHashPtr.id = V fSaved.id from rfl] at v12
     rw [v14, v13] at hreq w32
     rw [v19, v18, v17, v15', v2, v25] at hreq
-    rw [v19, v18, v17, v15, v2] at v35
+    rw [v19, v18, v17, v2] at v33
     rw [v17'] at v39
-    have v35 : V target.id = if x.d.getLsbD 15 = true then (mem x.cfg).1 + (x.opd 6 - (mem (x.cfg + 1#64)).1) >>> 3
-      else x.d >>> 32 := v35
+    have v35 : if x.d.getLsbD 15 = true then Target (V target.id) ((x.opd 6 - (mem (x.cfg + 1#64)).1) >>> 3)
+        else V target.id = x.d >>> 32 := by
+      cases hR : x.d.getLsbD 15 <;> rw [hR] at v35 v33
+      · exact v35
+      · rw [show V target.id = V tg.id from v35]; exact v33 rfl
     cases hE : x.d.getLsbD 14
     · rw [hE] at hreq w3 v11 v12 v38 v40 hS
       obtain ⟨saved, hs1, hs2⟩ := w32 hE
       simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_and, false_and, not_false_eq_true, forall_const] at w3 v12 v38 v40 hS ⊢
-      refine ⟨?_, ?_, saved, V nfr.id, hs1, hs2, ?_⟩
+      refine ⟨?_, ?_, saved, V nfr.id, V target.id, hs1, hs2, v35, ?_⟩
       · intro hR
         rw [hR] at hreq
         simp only [Bool.and_true, Bool.not_or, Bool.not_not, Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
@@ -443,7 +466,7 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
         exact ⟨by omega, hreq.1.2⟩
       · simp only [Bool.not_false, Bool.and_true, Bool.not_or, Bool.not_not, Bool.and_eq_true, decide_eq_true_eq] at hreq
         exact hreq.2
-      · rw [w3, ← v35, ← v39, ← v38, ← v40, ← v12]
+      · rw [w3, ← v39, ← v38, ← v40, ← v12]
         exact hS
     · by_cases hF : x.frame = 0#64
       · rw [w3, hE]
@@ -457,18 +480,31 @@ theorem call_wp {mem : Heap} {sponge : SpongeRel} {V : Nat → BitVec 64} {es : 
         rw [w3, hz, ← v12, ← hfr, ← v40]
         exact hS
 
+/-- What a lane of a family does, from its verification condition over a heap that answers it. -/
+theorem lane_of_bwp {mem : Heap} {sponge : SpongeRel} {r : Nat} {name : String} {p : SemM (W .u64)} {x : In}
+    {fuel : BitVec 64} {rs : List Reply} (Post : BitVec 64 → List (Query × Reply) → Prop)
+    (hp : ∀ (V : Nat → BitVec 64) (es : ESt), Holds V x →
+      SemBWP mem sponge (fun _ => True) V ⟨18⟩ true 19 es p (fun w _ es' => Post (V w.id) es'.log))
+    (hok : (evalSrc (src r name p) x.cell x.units fuel x.carry rs).status = 0#64)
+    (hlog : ∀ q ∈ (evalSrc (src r name p) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
+    Post (evalSrc (src r name p) x.cell x.units fuel x.carry rs).ret
+      (evalSrc (src r name p) x.cell x.units fuel x.carry rs).log :=
+  (SemM.evalSrcC_wp r name 1 ncarry p x.cell x.units fuel x.carry rfl rs
+    (fun ret log => (∀ q ∈ log, ReplyOk mem sponge q) → Post ret log)
+    (fun V es h0 h1 hc _ => ⟨fun hlen hg hgv hAg hSt hL =>
+      (hp V es (holds_of_carry h0 h1 hc)).hold hlen hg hgv hAg hSt fun q hq => ⟨hL q hq, fun _ _ => trivial⟩⟩)
+    hok).2 hlog
+
 /-- **`R_3`.** A lane that does not trap, whose reads and allocations the heap answers, does what
 `CallSpec` says. -/
-theorem call_lane {mem : Heap} {sponge : SpongeRel} (x : In) (fuel : BitVec 64) (rs : List Reply) (h6 : x.idx 6 ≤ 11)
-    (hok : (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).status = 0#64)
-    (hlog : ∀ q ∈ (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
-    CallSpec mem x (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).ret
-      (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).log :=
-  (SemM.evalSrcC_wp rCall "sbpf_call" 1 ncarry callProg x.cell x.units fuel x.carry rfl rs
-    (fun ret log => (∀ q ∈ log, ReplyOk mem sponge q) → CallSpec mem x ret log)
-    (fun _ _ h0 h1 hc _ => ⟨fun hlen hg hgv hAg hSt hL =>
-      (call_wp (holds_of_carry h0 h1 hc) h6).hold hlen hg hgv hAg hSt fun q hq => ⟨hL q hq, fun _ _ => trivial⟩⟩)
-    hok).2 hlog
+theorem call_lane {mem : Heap} {sponge : SpongeRel} {name : String}
+    {cellOf : SbpfChiplets.St → W .mask → W .u64 → W .u64 → SemM (W .u64)} {Target : BitVec 64 → BitVec 64 → Prop} (x : In)
+    (hcell : CellRule mem sponge x cellOf Target) (fuel : BitVec 64) (rs : List Reply) (h6 : x.idx 6 ≤ 11)
+    (hok : (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).status = 0#64)
+    (hlog : ∀ q ∈ (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
+    CallSpec Target mem x (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).ret
+      (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).log :=
+  lane_of_bwp (CallSpec Target mem x) (fun _ _ h => call_wp hcell h h6) hok hlog
 
 /-! ## The word machine's calls and returns -/
 
@@ -477,35 +513,35 @@ open PanZk.Zkvm.SbpfChipletDecode (ctlOfInsn)
 
 /-- The frame word `w` stands for the call frames `frames`, innermost first: `0` for none, else a
 record of the caller's `r10`, the return cell with the depth above it, the caller's own frame word
-and the record of the saved registers. `dec` is the cell of slot `0`. -/
-def FramesAt (mem : Heap) (dec numSlots : BitVec 64) : BitVec 64 → List Frame → Prop
+and the record of the saved registers. -/
+def FramesAt (mem : Heap) (loc : Loc) (numSlots : BitVec 64) : BitVec 64 → List Frame → Prop
   | w, [] => w = 0#64
   | w, f :: rest => w ≠ 0#64 ∧ ∃ link prev saved : BitVec 64,
       rec4 mem w = (f.r10, link, prev, saved) ∧
-      (link >>> 32).toNat = rest.length + 1 ∧ zext32 link = dec + f.retPc ∧ f.retPc < numSlots ∧
-      rec4 mem saved = (f.r6, f.r7, f.r8, f.r9) ∧ FramesAt mem dec numSlots prev rest
+      (link >>> 32).toNat = rest.length + 1 ∧ loc.At (zext32 link) f.retPc ∧ f.retPc < numSlots ∧
+      rec4 mem saved = (f.r6, f.r7, f.r8, f.r9) ∧ FramesAt mem loc numSlots prev rest
 
 /-- The inputs `x` of a lane stand for the state `s` of the word machine configured by `cfg`, but
 for the decoded slot, the RAM and the return data. The low half of `x.units` counts compute units;
 its high half counts instructions, which the word machine does not. The decoded table is below
 `2^32`. -/
-structure StAt (mem : Heap) (cfg : Cfg) (dec : BitVec 64) (x : In) (s : SbpfWordSem.St) : Prop where
+structure StAt (mem : Heap) (cfg : Cfg) (loc : Loc) (x : In) (s : SbpfWordSem.St) : Prop where
   regs : ∀ i < 11, x.regs i = s.regs i
   units : zext32 x.units = s.cu
-  cell : x.cell = dec + s.pc
+  cell : loc.At x.cell s.pc
   pc : s.pc < cfg.numSlots
-  frames : FramesAt mem dec cfg.numSlots x.frame s.frames
-  slots : mem x.cfg = (dec, cfg.numSlots)
+  frames : FramesAt mem loc cfg.numSlots x.frame s.frames
+  slots : mem x.cfg = (loc.dec, cfg.numSlots)
   text : mem (x.cfg + 1#64) = (cfg.textVaddr, callBump cfg)
-  bound : dec.toNat + cfg.numSlots.toNat < 2 ^ 32
+  bound : ∀ c p, loc.At c p → p < cfg.numSlots → c.toNat < 2 ^ 32
 
 /-- What the decoded slot of a call or an exit holds: the instruction's flags, a call's target
 cell or the register of its target, and that the slot a call returns to exists. -/
-def CallAt (cfg : Cfg) (dec : BitVec 64) (x : In) (s : SbpfWordSem.St) (i : Insn) : Prop :=
+def CallAt (cfg : Cfg) (loc : Loc) (x : In) (s : SbpfWordSem.St) (i : Insn) : Prop :=
   x.d.getLsbD 14 = (BitVec.ofNat 64 (ctlOfInsn cfg.ver i)).getLsbD 14 ∧
   x.d.getLsbD 15 = (BitVec.ofNat 64 (ctlOfInsn cfg.ver i)).getLsbD 15 ∧
   match i with
-  | .callImm t => x.d >>> 32 = dec + t ∧ t < cfg.numSlots ∧ s.pc + 1#64 < cfg.numSlots
+  | .callImm t => loc.At (x.d >>> 32) t ∧ t < cfg.numSlots ∧ s.pc + 1#64 < cfg.numSlots
   | .callReg r => x.idx 6 = r ∧ r ≤ 10 ∧ s.pc + 1#64 < cfg.numSlots
   | .exit => True
   | _ => False
@@ -567,8 +603,8 @@ theorem link_halves {d r : BitVec 64} (hd : d.toNat < 2 ^ 32) (hr : r.toNat < 2 
     · simp [h, hi r hr i (by omega)]
 
 /-- The depth above the return cell is the number of frames. -/
-theorem framesAt_depth {mem : Heap} {dec numSlots : BitVec 64} {x : In} {frames : List Frame}
-    (h : FramesAt mem dec numSlots x.frame frames) : ((frame4 mem x).2.1 >>> 32).toNat = frames.length := by
+theorem framesAt_depth {mem : Heap} {loc : Loc} {numSlots : BitVec 64} {x : In} {frames : List Frame}
+    (h : FramesAt mem loc numSlots x.frame frames) : ((frame4 mem x).2.1 >>> 32).toNat = frames.length := by
   unfold frame4
   cases frames with
   | nil =>
@@ -581,11 +617,11 @@ theorem framesAt_depth {mem : Heap} {dec numSlots : BitVec 64} {x : In} {frames 
 
 /-- Pushing a frame. The record is not at cell `0`: a frame's second word is at least `2 ^ 32`, and
 cell `0`'s is a version. -/
-theorem framesAt_push {mem : Heap} {dec numSlots w prev saved depth ret : BitVec 64} {f : Frame} {rest : List Frame}
+theorem framesAt_push {mem : Heap} {loc : Loc} {numSlots w prev saved depth ret : BitVec 64} {f : Frame} {rest : List Frame}
     (h0 : (mem 0#64).2.toNat < 2 ^ 32) (hw : rec4 mem w = (f.r10, depth <<< 32 ^^^ ret, prev, saved))
     (hs : rec4 mem saved = (f.r6, f.r7, f.r8, f.r9)) (hd : depth.toNat = rest.length + 1) (hd64 : depth.toNat < 64)
-    (hr : ret = dec + f.retPc) (hr32 : ret.toNat < 2 ^ 32) (hp : f.retPc < numSlots)
-    (hrest : FramesAt mem dec numSlots prev rest) : FramesAt mem dec numSlots w (f :: rest) := by
+    (hr : loc.At ret f.retPc) (hr32 : ret.toNat < 2 ^ 32) (hp : f.retPc < numSlots)
+    (hrest : FramesAt mem loc numSlots prev rest) : FramesAt mem loc numSlots w (f :: rest) := by
   obtain ⟨h1, h2⟩ := link_halves (d := depth) (r := ret) (by omega) hr32
   refine ⟨fun hz => ?_, _, prev, saved, hw, by rw [h1]; exact hd, by rw [h2]; exact hr, hp, hs, hrest⟩
   subst hz
@@ -600,32 +636,36 @@ that holds a call or an exit, a lane that does not trap takes `SbpfWordSem.exec`
 steps to inputs that stand for the next state, with the RAM cursor and the configuration cell
 unchanged, or `exec` ends the run and the lane returns the record of the final `r0`, the units
 consumed and the RAM cursor. `h0` is what `R_0` checks of the version in cell `0`; `hcu` says the
-unit count has room for this instruction's. -/
-theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64} {s : SbpfWordSem.St} {i : Insn}
-    (ro : Bytes) (sys : Sys) (x : In) (fuel : BitVec 64) (rs : List Reply)
-    (h0 : (mem 0#64).2.toNat < 2 ^ 32) (hs : StAt mem cfg dec x s) (hcu : s.cu.toNat + 1 < 2 ^ 32)
-    (hi : CallAt cfg dec x s i) (h6 : x.idx 6 ≤ 11)
-    (hok : (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).status = 0#64)
-    (hlog : ∀ q ∈ (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
-    let out := evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs
-    (∃ (s' : SbpfWordSem.St) (x' : In), SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg dec x' s' ∧
+unit count has room for this instruction's. `hnext` is of the cell after the slot's own, `htarget` of the
+cell a CALLX finds. -/
+theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s : SbpfWordSem.St} {i : Insn}
+    {name : String} {cellOf : SbpfChiplets.St → W .mask → W .u64 → W .u64 → SemM (W .u64)}
+    {Target : BitVec 64 → BitVec 64 → Prop} (ro : Bytes) (sys : Sys) (x : In) (hcell : CellRule mem sponge x cellOf Target)
+    (htarget : ∀ t p, Target t p → p < cfg.numSlots → loc.At t p)
+    (hnext : s.pc + 1#64 < cfg.numSlots → loc.At (x.cell + 1#64) (s.pc + 1#64)) (fuel : BitVec 64) (rs : List Reply)
+    (h0 : (mem 0#64).2.toNat < 2 ^ 32) (hs : StAt mem cfg loc x s) (hcu : s.cu.toNat + 1 < 2 ^ 32)
+    (hi : CallAt cfg loc x s i) (h6 : x.idx 6 ≤ 11)
+    (hok : (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).status = 0#64)
+    (hlog : ∀ q ∈ (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q) :
+    let out := evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs
+    (∃ (s' : SbpfWordSem.St) (x' : In), SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg loc x' s' ∧
       x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr ∧ x'.units = x.units + tick ∧
       StepsTo x x'.cell x'.units x'.regs x'.opPtr x'.frame out.ret out.log) ∨
     (∃ s' : SbpfWordSem.St, SbpfWordSem.exec cfg ro sys i s = some (.exit s') ∧
       rec4 mem out.ret = (s'.regs 0, s'.cu, x.opPtr, x.cfg)) := by
-  have hc := call_lane x fuel rs h6 hok hlog
+  have hc := call_lane x hcell fuel rs h6 hok hlog
   dsimp only
-  generalize (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).ret = ret at hc ⊢
-  generalize (evalSrc (src rCall "sbpf_call" callProg) x.cell x.units fuel x.carry rs).log = log at hc ⊢
+  generalize (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).ret = ret at hc ⊢
+  generalize (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).log = log at hc ⊢
   have hdep := framesAt_depth hs.frames
   have hb := hs.bound
   have hu : zext32 (x.units + tick) = s.cu + 1#64 := by rw [units_tick (by rw [hs.units]; exact hcu), hs.units]
   have hpc : s.pc.toNat < cfg.numSlots.toNat := hs.pc
-  -- A call: the lane's target is `dec + t`.
+  -- A call: the lane's target stands for `t`.
   have push : ∀ t : BitVec 64, x.d.getLsbD 14 = false → s.pc + 1#64 < cfg.numSlots → t < cfg.numSlots →
-      (if x.d.getLsbD 15 then (mem x.cfg).1 + (x.opd 6 - (mem (x.cfg + 1#64)).1) >>> 3 else x.d >>> 32) = dec + t →
+      (∀ c, (if x.d.getLsbD 15 then Target c ((x.opd 6 - (mem (x.cfg + 1#64)).1) >>> 3) else c = x.d >>> 32) → loc.At c t) →
       s.frames.length + 1 < SbpfWordSem.maxCallDepth ∧ ∃ x' : In,
-        StAt mem cfg dec x' (SbpfWordSem.pushFrame cfg { s with cu := s.cu + 1#64 } (s.pc + 1#64) t) ∧
+        StAt mem cfg loc x' (SbpfWordSem.pushFrame cfg { s with cu := s.cu + 1#64 } (s.pc + 1#64) t) ∧
         x'.cfg = x.cfg ∧ x'.opPtr = x.opPtr ∧ x'.units = x.units + tick ∧
         StepsTo x x'.cell x'.units x'.regs x'.opPtr x'.frame ret log := by
     intro t hE hp1 ht htg
@@ -633,8 +673,8 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
     dsimp only at hc
     rw [hE] at hc
     simp only [Bool.false_eq_true, ↓reduceIte] at hc
-    obtain ⟨_, hd64, saved, new, hsv, hnw, hst⟩ := hc
-    rw [htg] at hst
+    obtain ⟨_, hd64, saved, new, target, hsv, hnw, htc, hst⟩ := hc
+    replace htc := htg _ htc
     have hlt : ((frame4 mem x).2.1 >>> 32).toNat < 2 ^ 32 := by
       rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
       have := (frame4 mem x).2.1.isLt
@@ -644,12 +684,12 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
       simp only [BitVec.toNat_ofNat]
       omega
     have hp1' : (s.pc + 1#64).toNat < cfg.numSlots.toNat := hp1
-    have hret : x.cell + 1#64 = dec + (s.pc + 1#64) := by rw [hs.cell, BitVec.add_assoc]
+    have hret := hnext hp1
     refine ⟨by unfold SbpfWordSem.maxCallDepth; omega,
-      { x with cell := dec + t, units := x.units + tick, frame := new,
+      { x with cell := target, units := x.units + tick, frame := new,
                regs := setHigh x.regs (x.regs 6, x.regs 7, x.regs 8, x.regs 9) (x.regs 10 + (mem (x.cfg + 1#64)).2) },
       ?_, rfl, rfl, rfl, hst⟩
-    refine { regs := ?_, units := ?_, cell := rfl, pc := ht, frames := ?_, slots := hs.slots, text := hs.text, bound := hb }
+    refine { regs := ?_, units := ?_, cell := htc, pc := ht, frames := ?_, slots := hs.slots, text := hs.text, bound := hb }
     · intro j hj
       show setHigh _ _ _ j = if j = 10 then s.regs 10 + callBump cfg else s.regs j
       rw [hs.text, ← hs.regs 10 (by decide), ← hs.regs j hj]
@@ -661,15 +701,14 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
         (saved := saved) h0 ?_ ?_ hd hd64 hret ?_ hp1 hs.frames
       · rw [hnw, hs.regs 10 (by decide)]
       · rw [hsv, hs.regs 6 (by decide), hs.regs 7 (by decide), hs.regs 8 (by decide), hs.regs 9 (by decide)]
-      · rw [hret, BitVec.toNat_add]
-        exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
+      · exact hb _ _ hret hp1
   obtain ⟨hf14, hf15, hi⟩ := hi
   cases i with
   | callImm t =>
     obtain ⟨htc, ht, hp1⟩ := hi
     have hE : x.d.getLsbD 14 = false := hf14.trans ((call_flags cfg.ver).1 t).1
     have hR : x.d.getLsbD 15 = false := hf15.trans ((call_flags cfg.ver).1 t).2
-    obtain ⟨hl, x', hx⟩ := push t hE hp1 ht (by rw [hR]; exact htc)
+    obtain ⟨hl, x', hx⟩ := push t hE hp1 ht (fun c hc => by rw [hR] at hc; rw [show c = _ from hc]; exact htc)
     refine Or.inl ⟨_, x', ?_, hx⟩
     show (if t < cfg.numSlots ∧ s.frames.length + 1 < SbpfWordSem.maxCallDepth then _ else _) = _
     rw [ite_eq_left ⟨ht, hl⟩]
@@ -688,7 +727,8 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
     obtain ⟨hle, hlt⟩ := hreg.1 hR
     rw [hs.text, hv] at hle hlt
     rw [hs.slots] at hlt
-    obtain ⟨hl, x', hx⟩ := push ((s.regs r - cfg.textVaddr) >>> 3) hE hp1 hlt (by rw [hR, hs.slots, hs.text, hv]; rfl)
+    obtain ⟨hl, x', hx⟩ := push ((s.regs r - cfg.textVaddr) >>> 3) hE hp1 hlt (fun c hc => by
+      rw [hR, hs.text, hv] at hc; exact htarget _ _ hc hlt)
     refine Or.inl ⟨_, x', ?_, hx⟩
     show (if s.frames.length + 1 < SbpfWordSem.maxCallDepth ∧ cfg.textVaddr ≤ s.regs r ∧
       (s.regs r - cfg.textVaddr) >>> 3 < cfg.numSlots then _ else _) = _
@@ -715,10 +755,10 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64
         unfold frame4; rw [ite_eq_left hne, hrec]
       rw [h4] at hc
       dsimp only at hc
-      rw [hlk, hsv] at hc
-      refine Or.inl ⟨_, { x with cell := dec + f.retPc, units := x.units + tick, frame := prev,
+      rw [hsv] at hc
+      refine Or.inl ⟨_, { x with cell := zext32 link, units := x.units + tick, frame := prev,
                                     regs := setHigh x.regs (f.r6, f.r7, f.r8, f.r9) f.r10 }, rfl, ?_, rfl, rfl, rfl, hc⟩
-      refine { regs := ?_, units := ?_, cell := rfl, pc := hrp, frames := hrest, slots := hs.slots, text := hs.text, bound := hb }
+      refine { regs := ?_, units := ?_, cell := hlk, pc := hrp, frames := hrest, slots := hs.slots, text := hs.text, bound := hb }
       · intro j hj
         have hj' := hs.regs j hj
         dsimp only at hj'
@@ -732,6 +772,7 @@ end PanZk.Zkvm.SbpfChipletSound
 
 #assert_std_axioms
   PanZk.Zkvm.SbpfChipletSound.bwp_ifW
+  PanZk.Zkvm.SbpfChipletSound.wholeCell_rule
   PanZk.Zkvm.SbpfChipletSound.call_wp
   PanZk.Zkvm.SbpfChipletSound.call_lane
   PanZk.Zkvm.SbpfChipletSound.units_tick

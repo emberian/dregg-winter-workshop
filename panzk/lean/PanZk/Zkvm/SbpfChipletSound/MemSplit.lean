@@ -1006,9 +1006,10 @@ or two where the access crosses into the next word. When those records are the m
 `SbpfWordSem.exec`'s step: it steps to inputs that stand for the next state, whose memory is `s.mem`
 with each record's `after` in its word. `hsl`, `hgl` and `hhl` are what `R_0` checks of the region
 lengths. -/
-theorem split_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 64} {s : SbpfWordSem.St} {i : Insn}
+theorem split_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s : SbpfWordSem.St} {i : Insn}
     {w : MemWidth} {st : Bool} (ro : Bytes) (sys : Sys) (x : In) (fuel : BitVec 64) (rs : List Reply)
-    (hs : StAt mem cfg dec x s) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hk : memKind i = some (w, st)) (hi : MemAt cfg x s i)
+    (hs : StAt mem cfg loc x s)
+    (hnext : s.pc + 1#64 < cfg.numSlots → loc.At (x.cell + 1#64) (s.pc + 1#64)) (hcu : s.cu.toNat + 1 < 2 ^ 32) (hk : memKind i = some (w, st)) (hi : MemAt cfg x s i)
     (hsl : cfg.stackLen.toNat < 2 ^ 32) (hgl : cfg.gaps = true → cfg.stackLen.toNat < 2 ^ 31)
     (hhl : cfg.heapLen.toNat < 2 ^ 32) (hil : (mem (sbpfCfgCell + 2#64)).2 = cfg.inputLen)
     (hmem0 : ∀ old after, Access mem (memRecBase mem x) x.opPtr (alignW (memVa x) ^^^ recTag mem x.opPtr) old after →
@@ -1022,7 +1023,7 @@ theorem split_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 6
       ReplyOk mem sponge q) :
     let out := evalSrc (src rMemSplit "sbpf_mem_split" memSplitProg) x.cell x.units fuel x.carry rs
     ∃ (s' : SbpfWordSem.St) (x' : In),
-      SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg dec x' s' ∧
+      SbpfWordSem.exec cfg ro sys i s = some (.cont s') ∧ StAt mem cfg loc x' s' ∧
       (∃ old after, Access mem (memRecBase mem x) x.opPtr (alignW (memVa x) ^^^ recTag mem x.opPtr) old after) ∧
       (Crosses (memVa x) w → ∃ old after, Access mem (memRecBase mem x) (x.opPtr + 2#64)
         ((alignW (memVa x) + 8#64) ^^^ recTag mem (x.opPtr + 2#64)) old after) ∧
@@ -1050,12 +1051,12 @@ theorem split_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {dec : BitVec 6
   dsimp only at hsem
   rw [f17] at hsem
   have hu : zext32 (x.units + tick) = s.cu + 1#64 := by rw [units_tick (by rw [hs.units]; exact hcu), hs.units]
-  have hcell : x.cell + 1#64 = dec + (s.pc + 1#64) := by rw [hs.cell, BitVec.add_assoc]
+  have hcell := hnext hpc
   have hreg : ∀ at_ r, x.idx at_ = r → r ≤ 10 → x.opd at_ = s.regs r := fun at_ r h hr => by
     unfold In.opd; rw [h, ite_eq_right (by omega), hs.regs r (by omega)]
   -- The next state's inputs, for any registers and memory the lane's step leaves.
   have next : ∀ (r r' : Nat → BitVec 64) (m' : Bytes), (∀ j < 11, r j = r' j) →
-      StAt mem cfg dec { x with cell := x.cell + 1#64, units := x.units + tick, regs := r,
+      StAt mem cfg loc { x with cell := x.cell + 1#64, units := x.units + tick, regs := r,
                                 opPtr := x.opPtr + (if Crosses (memVa x) w then 4#64 else 2#64) }
         { s with regs := r', cu := s.cu + 1#64, mem := m', pc := s.pc + 1#64 } := fun r r' m' hr =>
     { regs := hr, units := hu, cell := hcell, pc := hpc, frames := hs.frames, slots := hs.slots, text := hs.text,

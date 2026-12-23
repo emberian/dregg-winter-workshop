@@ -42,8 +42,8 @@ pub struct Usage {
 }
 
 /// The table that the run of a `TransferChecked` by mainnet's token program commits, and its compute units
-/// (`examples/qualify_solana_squared.rs`, `runs`).
-const RUN_BITS: u64 = 1 << 30;
+/// (`examples/qualify_solana_squared.rs`, `runs` and `proofs`).
+const RUN_BITS: u64 = 1 << 23;
 const RUN_UNITS: u64 = 105;
 
 /// The trace bits of a transaction of `steps` conservation steps and runs of `units` compute units. For longer runs than the one
@@ -273,8 +273,8 @@ mod tests {
         assert_eq!(Risk { haircut_bps: 2000, ..PAR }.capacity(&bond), 720);
         let p = Prices { byte: 0, bit: 1, margin: 0 };
         let total = |bits| quote(&p, &Usage { bytes: 0, bits }, 0).unwrap().total().unwrap();
-        assert_eq!((total(trace_bits(2, 0)), total(trace_bits(0, 105))), (1, 1074));
-        assert_eq!((trace_bits(2, 0), trace_bits(0, 105), trace_bits(0, 106)), (32_768, 1 << 30, 1 << 31));
+        assert_eq!((total(trace_bits(2, 0)), total(trace_bits(0, 105))), (1, 9));
+        assert_eq!((trace_bits(2, 0), trace_bits(0, 105), trace_bits(0, 106)), (32_768, 1 << 23, 1 << 24));
     }
 
     #[test]
