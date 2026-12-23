@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 use super::{
+    adaptive,
     field::interpolate,
     ring::inner,
     wire::{compress, decompress},
@@ -35,13 +36,21 @@ fn words(bytes: &[u8]) -> Vec<u16> {
 
 pub(crate) fn tape_len_for(t: usize, mode: Mode) -> usize {
     match mode {
-        Mode::Rom48 => 32,
+        Mode::Rom48 | Mode::RomCompact => 32,
         Mode::Ramp | Mode::Exact128 => 2 * t * mode.width(),
     }
 }
 
 pub(crate) fn header_len_for(setup: &Setup, mode: Mode) -> usize {
-    setup.k * D * setup.du / 8 + setup.n * mode.wrap_bytes()
+    setup.k * D * adaptive::c1_bits(setup, mode) / 8 + setup.n * mode.wrap_bytes()
+}
+
+/// The AEAD key of a tape: its first 32 bytes, or in [`Mode::RomCompact`] a hash of it, since `t - 8` shares leave 128 bits of such a tape unknown and not 256.
+fn aead_key_for(mode: Mode, domain: &Hash, id: &Hash, tape: &[u8]) -> [u8; 32] {
+    match mode {
+        Mode::RomCompact => adaptive::rom_compact_aead_key(domain, id, tape),
+        Mode::Ramp | Mode::Exact128 | Mode::Rom48 => tape[..32].try_into().expect("a tape has 32 bytes or more"),
+    }
 }
 
 pub(crate) fn inputs_for(n: usize, t: usize) -> Vec<u16> {
@@ -115,8 +124,10 @@ impl<'a> BlockCtx<'a> {
     pub fn build_header(&self, tape: &[u8]) -> Vec<u8> {
         let s = self.s;
         let width = self.mode.width();
+        let c1_du = adaptive::c1_bits(s, self.mode);
         let input_words = match self.mode {
             Mode::Ramp | Mode::Exact128 => words(tape),
+            Mode::RomCompact => adaptive::rom_compact_poly_words(&self.domain, &self.id, tape, self.t),
             Mode::Rom48 => {
                 let mut full = words(tape);
                 let extra = self.t * width - full.len();
@@ -135,7 +146,10 @@ impl<'a> BlockCtx<'a> {
         );
         let mut rng = xof(&[b"srpw/1/coins", &self.domain, &self.id, tape]);
         let std = 15.9 / libm::sqrt(std::f64::consts::TAU);
-        let flood = std * libm::sqrt((s.n * 2 * s.k) as f64) * (4 * D) as f64;
+        let flood = match self.mode {
+            Mode::RomCompact => adaptive::compact_flood_std(s.n, s.k),
+            Mode::Ramp | Mode::Exact128 | Mode::Rom48 => std * libm::sqrt((s.n * 2 * s.k) as f64) * (4 * D) as f64,
+        };
         let mut sample = || {
             let mut v = vec![[0; D]; s.k];
             normals(&mut rng, std, v.as_flattened_mut());
@@ -148,17 +162,17 @@ impl<'a> BlockCtx<'a> {
         let mut raw = pack(
             c1.into_iter()
                 .flatten()
-                .map(|x| compress(x as i64, q, s.du)),
-            s.du,
+                .map(|x| compress(x as i64, q, c1_du)),
+            c1_du,
         );
         raw.reserve(s.n * self.mode.wrap_bytes());
         let bits = width * 16;
         let mut noise = [0; 128];
         for (i, share) in shares.chunks_exact(width).enumerate() {
-            let dot = inner(&self.u_keys[i], &r, bits);
-            normals(&mut rng, flood, &mut noise[..bits]);
             match self.mode {
                 Mode::Ramp | Mode::Exact128 => {
+                    let dot = inner(&self.u_keys[i], &r, bits);
+                    normals(&mut rng, flood, &mut noise[..bits]);
                     for j in (0..bits).step_by(4) {
                         let mut byte = 0;
                         for h in j..j + 4 {
@@ -169,7 +183,19 @@ impl<'a> BlockCtx<'a> {
                         raw.push(byte);
                     }
                 }
+                Mode::RomCompact => {
+                    let dot = adaptive::inner_stride4(&self.u_keys[i], &r);
+                    let mut noise64 = [0i32; adaptive::COMPACT_COORDS];
+                    normals(&mut rng, flood, &mut noise64);
+                    let dither: [u8; adaptive::COMPACT_DITHER_BYTES] = read(&mut rng);
+                    let (hint_bytes, r_seed) = adaptive::reconcile_seal_64(&dot, &noise64, &dither, q);
+                    let mask = adaptive::rom_compact_wrap_mask(&self.domain, &self.id, i, &r_seed);
+                    raw.extend_from_slice(&hint_bytes);
+                    raw.extend_from_slice(&(mask ^ share[0]).to_le_bytes());
+                }
                 Mode::Rom48 => {
+                    let dot = inner(&self.u_keys[i], &r, bits);
+                    normals(&mut rng, flood, &mut noise[..bits]);
                     let r_seed: [u8; 16] = read(&mut rng);
                     for j in (0..128).step_by(4) {
                         let mut byte = 0;
@@ -197,8 +223,11 @@ impl<'a> BlockCtx<'a> {
     }
 
     pub fn seal(&self, plaintext: &[u8], tape: &[u8]) -> Result<Vec<u8>, Error> {
+        if tape.len() != tape_len_for(self.t, self.mode) {
+            return Err(Error::Parameters);
+        }
         let mut ct = self.build_header(tape);
-        let aead = ChaCha20Poly1305::new((&tape[..32]).into());
+        let aead = ChaCha20Poly1305::new((&aead_key_for(self.mode, &self.domain, &self.id, tape)).into());
         let body = aead
             .encrypt(
                 &Nonce::default(),
@@ -216,23 +245,32 @@ impl<'a> BlockCtx<'a> {
         let s = self.s;
         let q = s.ring.q;
         let width = self.mode.width();
-        let (raw, wraps) = header.split_at(s.k * D * s.du / 8);
-        let c1 = vectors(unpack(raw, s.du).map(|x| decompress(x, q, s.du)), s.k);
+        let c1_du = adaptive::c1_bits(s, self.mode);
+        let (raw, wraps) = header.split_at(s.k * D * c1_du / 8);
+        let c1 = vectors(unpack(raw, c1_du).map(|x| decompress(x, q, c1_du)), s.k);
         let mut xs = Vec::with_capacity(self.t);
         let mut shares = vec![0u16; width * self.t];
         let step = self.mode.wrap_bytes();
         for ((i, z), share) in keys.iter().zip(shares.chunks_exact_mut(width)) {
             xs.push((i + 1) as u16);
-            let dot = inner(&c1, z, width * 16);
             let start = i * step;
             match self.mode {
                 Mode::Ramp | Mode::Exact128 => {
+                    let dot = inner(&c1, z, width * 16);
                     for (h, v) in unpack(&wraps[start..start + step], 2).enumerate() {
                         let w = decompress(v, q, 2) as i64 - dot[h];
                         share[h / 16] |= (compress(w, q, 1) as u16) << (h % 16);
                     }
                 }
+                Mode::RomCompact => {
+                    let dot = adaptive::inner_stride4(&c1, z);
+                    let (hint_bytes, masked) = wraps[start..start + step].split_first_chunk::<{ adaptive::COMPACT_HINT_BYTES }>().expect("a wrap");
+                    let r_seed = adaptive::reconcile_open_64(&dot, hint_bytes, q);
+                    let mask = adaptive::rom_compact_wrap_mask(&self.domain, &self.id, *i, &r_seed);
+                    share[0] = u16::from_le_bytes([masked[0], masked[1]]) ^ mask;
+                }
                 Mode::Rom48 => {
+                    let dot = inner(&c1, z, width * 16);
                     let mut r_seed = [0u8; 16];
                     for (h, v) in unpack(&wraps[start..start + 32], 2).enumerate() {
                         let w = decompress(v, q, 2) as i64 - dot[h];
@@ -253,7 +291,7 @@ impl<'a> BlockCtx<'a> {
             .flat_map(u16::to_le_bytes)
             .collect();
         match self.mode {
-            Mode::Rom48 => recovered[..32].to_vec(),
+            Mode::Rom48 | Mode::RomCompact => recovered[..32].to_vec(),
             Mode::Ramp | Mode::Exact128 => recovered,
         }
     }
@@ -267,7 +305,7 @@ impl<'a> BlockCtx<'a> {
         if self.build_header(tape) != header {
             return Err(Error::Ciphertext);
         }
-        let aead = ChaCha20Poly1305::new((&tape[..32]).into());
+        let aead = ChaCha20Poly1305::new((&aead_key_for(self.mode, &self.domain, &self.id, tape)).into());
         aead.decrypt(
             &Nonce::default(),
             Payload {
@@ -307,6 +345,12 @@ impl Committee<'_> {
     pub(super) fn header(&self, id: &Hash, tape: &[u8]) -> Vec<u8> {
         let u_keys = self.all_public_keys(id);
         BlockCtx::new(self.setup, self.slot, self.t, self.mode, *id, &u_keys).build_header(tape)
+    }
+
+    #[cfg(test)]
+    pub(super) fn aead_key(&self, id: &Hash, tape: &[u8]) -> [u8; 32] {
+        let u_keys = self.all_public_keys(id);
+        aead_key_for(self.mode, &block_domain(self.setup, self.slot, self.t, self.mode, id, &u_keys), id, tape)
     }
 
     #[cfg(test)]
@@ -356,7 +400,7 @@ impl Combined<'_, '_> {
 }
 
 impl Committee<'_> {
-    /// Bytes of a tape: 32 bytes in `Mode::Rom48`, or 2 bytes per input of
+    /// Bytes of a tape: 32 bytes in `Mode::Rom48` and `Mode::RomCompact`, or 2 bytes per input of
     /// the statistical sharing in `Mode::Ramp` / `Mode::Exact128`.
     pub fn tape_len(&self) -> usize {
         tape_len_for(self.t, self.mode)

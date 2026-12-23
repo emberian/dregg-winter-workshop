@@ -85,11 +85,17 @@ fn round_trip(n: usize) {
         let s = quick([9; 32], n, k);
         let (bytes, secrets) = roster(&s);
         let releases: Vec<_> = secrets.into_iter().map(|sk| sk.release(&id)).collect();
-        for mode in [Mode::Ramp, Mode::Exact128, Mode::Rom48] {
+        for mode in [Mode::Ramp, Mode::RomCompact, Mode::Exact128, Mode::Rom48] {
             let t = (2 * n).div_ceil(3).max(16 / mode.width());
             let c = s.committee(42, &bytes, t, mode).unwrap();
             let ct = c.encrypt(&id, b"transaction").unwrap();
-            assert_eq!(ct.len(), k * 32 * s.du + mode.wrap_bytes() * n + 16 + 11);
+            // One more bit a coefficient of `c1` in the compact mode, which reads two bits of a seed from a coefficient.
+            let du = s.du + usize::from(mode == Mode::RomCompact);
+            assert_eq!(ct.len(), k * 32 * du + mode.wrap_bytes() * n + 16 + 11);
+            assert_eq!(ct.len(), s.ciphertext_overhead(mode) + 11);
+            if n == 128 && mode == Mode::RomCompact {
+                assert_eq!((ct.len() - 11, c.tape_len()), (3_536, 32));
+            }
             let sibling = c.encrypt(&[41; 32], b"transaction").unwrap();
             for (offset, stride) in [(0, 1), (n - 1, n - 1), (7, 13)] {
                 let rs: Vec<_> = (0..t)
@@ -912,7 +918,8 @@ fn registered(s: &Setup) -> (Vec<Registration>, Vec<Secret>) {
 
 /// Two identities whose challenges agree at 28 members, the most there can be, all of them honest. The 42 corrupt
 /// members release for the one that did not lock, and the 86 others for the one that did. With t = 2f + 1 = 85 the
-/// 70 keys there are for the other identity open nothing; with t = 70 they do.
+/// 70 keys there are for the other identity open nothing; with t = 70 they do. In the compact mode at t = 86 they open
+/// nothing either, and leave 128 bits of the tape unknown.
 #[test]
 fn twin_block_equivocation_stays_sealed() {
     let (n, f) = (128, 42);
@@ -936,8 +943,8 @@ fn twin_block_equivocation_stays_sealed() {
         .enumerate()
         .map(|(i, sk)| sk.release(if i < f { &twin } else { &locked }))
         .collect();
-    for (t, opens) in [(2 * f + 1, false), (f + 28, true)] {
-        let c = s.committee(42, &admitted, t, Mode::Rom48).unwrap();
+    for (t, mode, opens) in [(2 * f + 1, Mode::Rom48, false), (f + 28, Mode::Rom48, true), (86, Mode::RomCompact, false)] {
+        let c = s.committee(42, &admitted, t, mode).unwrap();
         let ct = c.encrypt(&twin, b"sealed to the twin").unwrap();
         let held: Vec<Release> = releases
             .iter()
@@ -945,7 +952,7 @@ fn twin_block_equivocation_stays_sealed() {
             .cloned()
             .collect();
         assert_eq!(held.len(), f + code.max_agreement());
-        assert_eq!(f + code.max_agreement() <= Mode::Rom48.sealed_shares(t), !opens);
+        assert_eq!(f + code.max_agreement() <= mode.sealed_shares(t), !opens);
         match c.combine(&twin, &held) {
             Ok(key) => {
                 assert!(opens, "t = {t}");
@@ -1190,11 +1197,11 @@ fn malformed_non_ternary_registration_and_tampered_absent_wrap_rejected() {
     let (admitted, secrets) = roster(&s);
     let id = [7; 32];
     let releases: Vec<Release> = secrets.into_iter().take(17).map(|sk| sk.release(&id)).collect();
-    for (mode, tape) in [(Mode::Ramp, vec![11; 34]), (Mode::Rom48, vec![11; 32])] {
+    for (mode, tape) in [(Mode::Ramp, vec![11; 34]), (Mode::Rom48, vec![11; 32]), (Mode::RomCompact, vec![0x3c; 32])] {
         let c = s.committee(42, &admitted, 17, mode).unwrap();
         let key = c.combine(&id, &releases).unwrap();
         let tagged = |header: &[u8]| {
-            let aead = ChaCha20Poly1305::new((&tape[..32]).into());
+            let aead = ChaCha20Poly1305::new((&c.aead_key(&id, &tape)).into());
             let payload = Payload { msg: b"", aad: &c.aad(&id, header) };
             [header, &aead.encrypt(&Nonce::default(), payload).unwrap()[..]].concat()
         };

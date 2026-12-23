@@ -28,7 +28,8 @@ use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, ge
 use solana_squared_node::config::{NetworkManifest, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
 use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job, made_by, vrf_secret};
 use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, table_of};
-use solana_squared_node::slots::{Asks, Payer, SlotSender, slot_fees};
+use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
+use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinReader, BinWriter, encode_availability, encode_blind_batch, read_lane, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
 
 const TICK: u64 = 50;
@@ -93,6 +94,12 @@ struct Sim {
     held: Vec<(PeerId, u64, NodeIn)>,
     /// The slots of those that came at once.
     together: BTreeSet<u64>,
+    /// The ticket of an order under slot encryption that the first member is told is void, once, in place of what its batch's part says.
+    frames: Option<u32>,
+    /// What a node refused of a batch's part.
+    refused: Vec<(PeerId, String)>,
+    /// The locked batches that have orders under slot encryption.
+    slotted: BTreeMap<u64, BlindBatch>,
 }
 
 impl Sim {
@@ -104,12 +111,17 @@ impl Sim {
         Self::with(max_seqs, None)
     }
 
-    /// `behind`: somebody who runs no node has staked so many least bonds behind that producer from the start.
     fn with(max_seqs: u64, behind: Option<(u64, usize)>) -> Self {
+        Self::seated(max_seqs, behind, 5)
+    }
+
+    /// `behind`: somebody who runs no node has staked so many least bonds behind that producer from the start. `seats`: among how many the keys of
+    /// slot encryption are shared out.
+    fn seated(max_seqs: u64, behind: Option<(u64, usize)>, seats: u32) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions {
-            max_seqs, provers: 1, producers: STAKES.to_vec(), seats: 5, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
+            max_seqs, provers: 1, producers: STAKES.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
         };
         let t = Instant::now();
         let made = generate_cluster_configs(&o).unwrap();
@@ -136,6 +148,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
+            frames: None, refused: vec![], slotted: BTreeMap::new(),
         };
         let t = Instant::now();
         let all = (0..5).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
@@ -179,6 +192,9 @@ impl Sim {
                 let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
                 let by = (c.ballot.lane.round, c.votes.iter().map(|v| v.0.member).collect::<Vec<_>>());
                 let was = self.locked.insert(b.lane.seq, (b.root(), b.orders.iter().map(|o| o.ticket).collect()));
+                if b.slotted().next().is_some() {
+                    self.slotted.insert(b.lane.seq, b.clone());
+                }
                 assert!(was.as_ref().is_none_or(|w| w.0 == b.root()), "two locks at {}: the second of round {}, in {by:?}; the first {:?}; votes {:?}", b.lane.seq, b.lane.round, self.locks.get(&b.lane.seq), self.votes(b.lane.seq));
                 self.locks.insert(b.lane.seq, by);
             }
@@ -199,10 +215,28 @@ impl Sim {
         self.cast.get(&seq).map_or(&[], |v| v)
     }
 
+    /// The batch's part with the order of `ticket` called void, where the part has keys for another order that is.
+    fn framed(ticket: u32, msg: &WireMsg) -> Option<WireMsg> {
+        let WireMsg::CertifySettledBatch { sequencing, .. } = msg else { return None };
+        let b = decode_blind_batch(&hex::decode(&sequencing.batch_wire_hex).ok()?)?;
+        let at = b.slotted().position(|o| o.ticket == ticket)?;
+        let mut part = decode_part(&hex::decode(sequencing.slot_part_hex.as_ref()?).ok()?)?;
+        if !matches!(part.proof, VoidProof::KeySet(_)) || part.tapes[at].take().is_none() {
+            return None;
+        }
+        let mut framed = msg.clone();
+        let WireMsg::CertifySettledBatch { sequencing, .. } = &mut framed else { unreachable!() };
+        sequencing.slot_part_hex = Some(hex::encode(encode_part(&part)));
+        Some(framed)
+    }
+
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
         if self.apart.contains(&from) || self.apart.contains(&to) {
             return;
         }
+        let framed = self.frames.filter(|_| to == PeerId::Committee(0)).and_then(|t| Self::framed(t, &msg));
+        self.frames = self.frames.filter(|_| framed.is_none());
+        let msg = framed.unwrap_or(msg);
         if self.below(100) < self.lost {
             return;
         }
@@ -222,6 +256,9 @@ impl Sim {
         let effects = node.handle(input).unwrap_or_else(|e| {
             if std::env::var_os("CHAOS_LOG").is_some() {
                 println!("{:>7} {p:?} refused: {e}", self.now);
+            }
+            if e.contains("key part") {
+                self.refused.push((p, e));
             }
             vec![]
         });
@@ -485,7 +522,9 @@ fn check_chain(s: &Sim) {
 #[test]
 fn five_producers_make_one_chain() {
     let start = Instant::now();
-    let mut s = Sim::new();
+    // Twenty-four seats for these stakes, of which seventeen open an order: enough for the compact mode.
+    let mut s = Sim::seated(96, None, 25);
+    assert_eq!(s.manifest.slot_keys.as_ref().map(|k| (k.seating.seats.clone(), k.seating.threshold)), Some((vec![10, 6, 5, 2, 1], 17)));
     let step = |what: &str, s: &Sim| {
         println!("{:>6.1?} {:>7} ms: {what}; batch {}, {} on L1, slot {}", start.elapsed(), s.now, s.blocks().len(), s.settled(), s.blocks().last().map_or(0, Block::slot))
     };
@@ -607,6 +646,9 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
             let (lane, ticket, mut ct) = sender.seal(&columns, &address(&u[n]), &blind_payload(&hidden)).unwrap();
             if spoil {
                 ct[1_000] ^= 4;
+            } else {
+                // The first member is told once that this order is void, with the keys that show the other one is.
+                s.frames = Some(ticket);
             }
             let bytes = ct.len();
             let o = sender.order(&inst, &by, &asks, (lane, ticket, ct)).unwrap();
@@ -618,7 +660,8 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
         };
         let (good, bad) = (order(s, 0, false), order(s, 1, true));
         println!("{:>7}  orders of {} bytes for batch {}, with a plaintext of {}", s.now, good.3, good.1, blind_payload(&s.pay(&u[0], home, sent, 1)).len());
-        assert!(good.3 < 2_600 + blind_payload(&s.pay(&u[0], home, sent, 1)).len());
+        // The compact mode at 24 seats: 14 bits a coefficient of the one ciphertext, ten bytes a seat, the tag and the binding.
+        assert_eq!(good.3, 5 * 256 * 14 / 8 + 24 * 10 + 16 + 32 + blind_payload(&s.pay(&u[0], home, sent, 1)).len());
         s.until("an answer to both", 60_000, |s| s.replies.contains_key(&good.0) && s.replies.contains_key(&bad.0));
         if s.replies[&good.0].is_ok() && s.replies[&bad.0].is_ok() && s.locked[&good.1].1.len() == 2 {
             let set = status["slot_orders"]["key_set_bytes"].as_u64().unwrap();
@@ -629,7 +672,26 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
     let mut want = tickets.to_vec();
     want.sort_unstable();
     assert_eq!(s.locked[&lane_seq].1, want);
+    // A member signs, for the locked batch, a key that is not its seat's. Whoever has the batch says so, and its own keys were said nothing of.
+    assert!(s.alerts.iter().all(|a| a.1 != "committee_bad_release"));
+    let (b, seat) = (s.slotted[&lane_seq].clone(), s.manifest.slot_keys.as_ref().unwrap().seating.of(1).start);
+    let member = load_ed25519_signing_key(s.made.keys_dir.join("committee-1.ed25519.key")).unwrap();
+    let bad = Given::sign(&member, &b, 1, None, Some(encode_slot_keys(&vec![(b.pair, Release { member: seat as usize, bytes: vec![0x44; 640] })])));
+    let answer = |g: &Given| WireMsg::TicketReleaseReply {
+        member: g.member, seq: lane_seq, round: b.lane.round, release_wire_hex: None, slot_key_hex: g.slot_keys.as_ref().map(hex::encode), signature_hex: Some(hex::encode(g.signature)),
+    };
+    // Nobody's word but its own: the same keys under another's signature are refused and say nothing of the member.
+    let forged = Given { signature: Given::sign(&user(0), &b, 1, None, bad.slot_keys.clone()).signature, ..bad.clone() };
+    for (g, convicted) in [(&forged, false), (&bad, true)] {
+        for p in 0..5 {
+            s.feed(PeerId::Producer(p), NodeIn::Net { from: PeerId::Committee(1), msg: answer(g) });
+        }
+        assert_eq!(s.alerts.iter().any(|a| a.1 == "committee_bad_release"), convicted);
+    }
     s.until("the batch on L1", 60_000, |s| s.settled() > lane_seq && s.agree());
+    // The part that called the good order void was refused by the member it was shown to, which then signed for the batch's own part.
+    assert!(s.frames.is_none(), "no part was framed");
+    assert!(s.refused.iter().any(|r| r.0 == PeerId::Committee(0) && r.1.contains("FalseVoid")), "{:?}", s.refused);
     let [fee, void] = fees;
     assert_eq!(was[0] - s.lamports(&u[0]), fee + sent, "the honest payer pays the fee and what its order sends");
     assert_eq!(was[1] - s.lamports(&u[1]), void, "the spoiler pays the fee and one key set, and its order does nothing");

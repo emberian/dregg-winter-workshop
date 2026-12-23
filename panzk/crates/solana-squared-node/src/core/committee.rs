@@ -290,8 +290,11 @@ impl Seat {
         let seq = batch.lane.seq;
         // Of a batch that was final before this member was back it has given nothing, and nobody needs it.
         let Some(r) = self.said.committee_releases.get(&seq) else { return Ok(vec![]) };
-        let (release_wire_hex, slot_key_hex) = (r.release.as_ref().map(hex::encode), r.slot_key.as_ref().map(hex::encode));
-        Ok(vec![send(from, WireMsg::TicketReleaseReply { member: self.member.index(), seq, round: r.round, release_wire_hex, slot_key_hex })])
+        // Signed, so that what it gives is its own to answer for. The log has it for this batch and no other.
+        let given = slots::Given::sign(&self.key, &batch, self.member.index(), r.release.clone(), r.slot_key.clone());
+        let (release_wire_hex, slot_key_hex) = (given.release.as_ref().map(hex::encode), given.slot_keys.as_ref().map(hex::encode));
+        let signature_hex = Some(hex::encode(given.signature));
+        Ok(vec![send(from, WireMsg::TicketReleaseReply { member: given.member, seq, round: r.round, release_wire_hex, slot_key_hex, signature_hex })])
     }
 
     /// See to it that this member's release of `batch`, which `lock` locks, is in the log.
@@ -405,7 +408,7 @@ impl Seat {
         let releases = releases.collect::<Result<Vec<_>, _>>()?;
         let opened = c.com.open(&batch, &|t| Ok(keys.get(&t).cloned().unwrap_or_default()), &releases).map_err(why)?;
         let slotted = match (&how.slot_part_hex, &c.slots) {
-            (Some(p), Some(s)) => s.read(&batch, &slots::decode_key_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
+            (Some(p), Some(s)) => s.read(&batch, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
             _ if batch.slotted().next().is_some() => return Err("nothing opens the orders under slot encryption".into()),
             _ => vec![],
         };

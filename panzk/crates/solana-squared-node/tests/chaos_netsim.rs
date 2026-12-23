@@ -527,7 +527,7 @@ impl Sim {
             self.send(PeerId::Committee(i), SEQ, WireMsg::CastVote { vote_wire_hex: hex::encode(encode_vote(&v)) });
         }
         let release_wire_hex = Some(hex::encode(solana_squared_node::wire::encode_ticket_release(&leak).unwrap()));
-        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None });
+        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None, signature_hex: None });
     }
 
     /// Let `ms` pass.

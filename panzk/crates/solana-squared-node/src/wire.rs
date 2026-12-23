@@ -1609,7 +1609,7 @@ pub struct Sequencing {
     /// For each ticket, every member's key.
     pub ticket_keys: Vec<(u32, Vec<String>)>,
     pub releases: Vec<String>,
-    /// Of the orders under slot encryption, when there are any: `slots::encode_key_part`.
+    /// Of the orders under slot encryption, when there are any: `slots::encode_part`.
     #[serde(default)]
     pub slot_part_hex: Option<String>,
     /// The block it was proposed in, where there are many producers.
@@ -1723,6 +1723,9 @@ pub enum WireMsg {
         /// The keys of its seats of slot encryption, for a batch with such orders: `slots::encode_slot_keys`.
         #[serde(default)]
         slot_key_hex: Option<String>,
+        /// The member's signature of the batch and all it gives for it (`slots::Given::message`). An answer without one counts for nothing.
+        #[serde(default)]
+        signature_hex: Option<String>,
     },
     /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
     CertifySettledBatch {

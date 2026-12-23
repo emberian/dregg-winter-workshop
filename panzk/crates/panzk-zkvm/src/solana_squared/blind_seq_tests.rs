@@ -350,7 +350,7 @@ fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {
 fn slot_orders_open_or_are_void_in_a_locked_batch() {
     use super::super::economics::Prices;
     use super::super::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, seal_by_columns};
-    use super::super::slot_encrypt::{Mode, tests::{quick, roster}};
+    use super::super::slot_encrypt::{Mode, ProofPolicy, VoidProof, tests::{quick, roster}};
     let mut f = fix(0);
     let (setup, prices) = (Arc::new(quick([0x74; 32], 4, 5)), Prices { byte: 40, bit: 0, margin: 0 });
     let (taken, secrets) = roster(&setup);
@@ -399,12 +399,88 @@ fn slot_orders_open_or_are_void_in_a_locked_batch() {
         .map(|o| (o.ticket, if o.payer == spoiled.payer { SlotOpening::Void } else if o.payer == good.payer { SlotOpening::Order(b"sealed".to_vec()) } else { SlotOpening::Order(b"by columns".to_vec()) }))
         .collect();
     for some in [&keys[..3], &keys[1..]] {
-        let part = slots.key_part(&lane, &prev, 0, &orders, some).unwrap();
-        assert_eq!(part.keys.as_ref().map(Vec::len), Some(3));
+        let part = slots.key_part(&lane, &prev, 0, &orders, some, ProofPolicy::Smallest).unwrap();
+        assert!(matches!(&part.proof, VoidProof::KeySet(k) if k.len() == 3));
         assert_eq!(slots.read(&lane, &prev, 0, &orders, &part).unwrap(), want.values().cloned().collect::<Vec<_>>());
     }
-    assert!(slots.key_part(&lane, &prev, 0, &orders, &keys[..2]).is_err());
+    assert!(slots.key_part(&lane, &prev, 0, &orders, &keys[..2], ProofPolicy::Smallest).is_err());
     // A ciphertext sealed for another payer opens, and holds no order of this one. No key set is needed for that.
-    let part = slots.key_part(&lane, &prev, 0, &[&another], &keys).unwrap();
-    assert_eq!((slots.read(&lane, &prev, 0, &[&another], &part).unwrap(), part.keys), (vec![SlotOpening::Another], None));
+    let part = slots.key_part(&lane, &prev, 0, &[&another], &keys, ProofPolicy::Smallest).unwrap();
+    assert_eq!((slots.read(&lane, &prev, 0, &[&another], &part).unwrap(), part.proof), (vec![SlotOpening::Another], VoidProof::None));
+}
+
+/// The compact mode in a locked batch, at seventeen of twenty seats: an order that opens and one that does not. The part has one key set for the
+/// void order. No part makes the order that opens void, with the keys, without them, or with other keys, so the fee of a void is taken from
+/// nobody whose order opens. And what the members release for the batch they lock opens nothing that was sealed to another round of its number
+/// or over another history (Lean `twin_block_stays_sealed`).
+#[test]
+fn a_compact_slot_order_is_void_for_nobody_who_sealed_it_well() {
+    use super::super::economics::Prices;
+    use super::super::slot_encrypt::blind::{SlotBlindCommittee, SlotBlindError, SlotOpening, SlotPart, batch_id};
+    use super::super::slot_encrypt::{Error as KeyError, Mode, ProofPolicy, SuccinctError, VoidProof, tests::{quick, roster}};
+    let f = fix(0);
+    let (setup, prices) = (Arc::new(quick([0x75; 32], 20, 5)), Prices { byte: 40, bit: 0, margin: 0 });
+    let (taken, secrets) = roster(&setup);
+    let slots = SlotBlindCommittee::from_admitted(setup.clone(), 17, Mode::RomCompact, taken).unwrap();
+    let (lane, prev, users) = (f.com.lane(7, 0), [3; 50], [key(10), key(11)]);
+    let order = |lane: Lane, prev: Digest, ciphertext: Vec<u8>, u: &Ed| {
+        let mut o = f.signed(lane, slot_ticket(&lane, &prev, &addr(u)), u, ciphertext);
+        o.void = Some((vec![7; 40], u.sign(&[7; 40]).to_bytes()));
+        o.signature = u.sign(&o.digest(&lane)).to_bytes();
+        o
+    };
+    let sealed = |lane: Lane, prev: Digest, u: &Ed| slots.seal(&lane, &prev, 0, slot_ticket(&lane, &prev, &addr(u)), &addr(u), &prices, b"sealed").unwrap().ciphertext;
+    let good = order(lane, prev, sealed(lane, prev, &users[0]), &users[0]);
+    // 14 bits a coefficient of `c1`, ten bytes a seat, the tag, and the 32 bytes that bind the plaintext to its ticket and payer.
+    assert_eq!(good.ciphertext.len(), setup.ciphertext_overhead(Mode::RomCompact) + 32 + 6);
+    assert_eq!(setup.ciphertext_overhead(Mode::RomCompact), 5 * 256 * 14 / 8 + 20 * 10 + 16);
+    let mut spoiled = sealed(lane, prev, &users[1]);
+    spoiled[2_300] ^= 1;
+    let spoiled = order(lane, prev, spoiled, &users[1]);
+    let mut orders = vec![&good, &spoiled];
+    orders.sort_by_key(|o| o.ticket);
+    let at = |o: &SealedOrder| orders.iter().position(|x| x.ticket == o.ticket).unwrap();
+
+    let id = batch_id(&lane, &prev);
+    let keys: Vec<_> = secrets.into_iter().map(|s| s.release(&id)).collect();
+    let part = slots.key_part(&lane, &prev, 0, &orders, &keys[2..], ProofPolicy::Smallest).unwrap();
+    assert!(matches!(&part.proof, VoidProof::KeySet(k) if k.len() == 17), "at twenty seats the keys are shorter than a proof of them");
+    assert_eq!((part.tapes[at(&good)].as_ref().map(Vec::len), &part.tapes[at(&spoiled)]), (Some(32), &None));
+    let read = slots.read(&lane, &prev, 0, &orders, &part).unwrap();
+    assert_eq!((&read[at(&good)], &read[at(&spoiled)]), (&SlotOpening::Order(b"sealed".to_vec()), &SlotOpening::Void));
+
+    // The order that opens, called void: with the batch's keys, with none, with too few, and with a key that is not its seat's.
+    let refused = |p: &SlotPart| slots.read(&lane, &prev, 0, &orders, p).unwrap_err();
+    let mut framed = part.clone();
+    framed.tapes[at(&good)] = None;
+    assert_eq!(refused(&framed), SlotBlindError::Part(SuccinctError::FalseVoid(at(&good))));
+    assert_eq!(refused(&SlotPart { proof: VoidProof::None, ..framed.clone() }), SlotBlindError::Part(SuccinctError::MissingVoidProof(0)));
+    let VoidProof::KeySet(set) = &part.proof else { unreachable!() };
+    assert_eq!(refused(&SlotPart { proof: VoidProof::KeySet(set[..16].to_vec()), ..framed.clone() }), SlotBlindError::Part(SuccinctError::InvalidKeySet(KeyError::TooFew)));
+    let mut other = set.clone();
+    other[0].bytes[5] ^= 0x10;
+    assert!(matches!(refused(&SlotPart { proof: VoidProof::KeySet(other), ..framed.clone() }), SlotBlindError::Part(SuccinctError::InvalidKeySet(KeyError::InvalidRelease(_)))));
+    // A tape that is not the order's, and keys where no order is void.
+    let mut bent = part.clone();
+    bent.tapes[at(&good)].as_mut().unwrap()[0] ^= 1;
+    assert_eq!(refused(&bent), SlotBlindError::Part(SuccinctError::OpenedReencryptFailed(at(&good))));
+    let alone = slots.key_part(&lane, &prev, 0, &[&good], &keys, ProofPolicy::Smallest).unwrap();
+    assert_eq!(alone.proof, VoidProof::None);
+    let paid_by_nobody = SlotPart { proof: part.proof.clone(), ..alone.clone() };
+    assert_eq!(slots.read(&lane, &prev, 0, &[&good], &paid_by_nobody).unwrap_err(), SlotBlindError::Part(SuccinctError::VoidProofWithoutVoid));
+    // A proof of the keys is longer than they are at this size, and a void order has paid for the keys' bytes and no more.
+    let proved = slots.key_part(&lane, &prev, 0, &orders, &keys, ProofPolicy::Succinct).unwrap();
+    assert!(matches!(proved.proof, VoidProof::Succinct(_)) && proved.tapes == part.tapes);
+    assert_eq!(refused(&proved), SlotBlindError::Long);
+
+    // The same payer's order for round 1 of the number, and for round 0 over another batch before: the keys of the batch that locked are no
+    // keys of those, the three seats that a third may hold add too little, and nobody makes a part for them. Twenty seats are too few for the
+    // worst pair of identities, whose challenges agree at 28 seats (85 seats are enough): these are not that pair.
+    assert!(!slots.seals_twins(3));
+    for (twin_lane, twin_prev) in [(f.com.lane(7, 1), prev), (lane, [4; 50])] {
+        let twin = order(twin_lane, twin_prev, sealed(twin_lane, twin_prev, &users[0]), &users[0]);
+        let fit = keys.iter().filter(|k| slots.release_ok(&twin_lane, &twin_prev, 0, k)).count();
+        assert!(fit + 3 < 17 - 8, "{fit} of the keys fit the twin");
+        assert_eq!(slots.key_part(&twin_lane, &twin_prev, 0, &[&twin], &keys, ProofPolicy::Smallest).unwrap_err(), SlotBlindError::Part(SuccinctError::TooFewValidReleases));
+    }
 }

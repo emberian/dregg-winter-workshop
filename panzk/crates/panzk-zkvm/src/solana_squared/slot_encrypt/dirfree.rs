@@ -91,6 +91,41 @@ fn verify_merkle(mut hash: Hash, mut index: usize, path: &[Hash]) -> Hash {
     hash
 }
 
+/// Hashes on the path of a key to its member's root, for an epoch of `epoch_slots` batches.
+pub fn epoch_tree_depth(epoch_slots: usize) -> Option<usize> {
+    if epoch_slots == 0 {
+        return None;
+    }
+    let batch_cap = epoch_slots.next_power_of_two();
+    Some((CHALLENGES.trailing_zeros() + batch_cap.trailing_zeros()) as usize)
+}
+
+/// Check an opened column of `(batch, id)` against its member's `root`: the member's public key `u_j` for the batch. Every verifier of a
+/// column goes through here ([`BatchTracker::verify_slot`], [`public_keys`], [`succinct`](super::succinct)).
+pub(crate) fn verify_silent_column(setup: &Setup, batch: usize, epoch_slots: usize, id: &Hash, root: &Hash, col: &SilentColumn) -> Result<Vector, DirFreeError> {
+    let depth = epoch_tree_depth(epoch_slots).ok_or(DirFreeError::Parameters)?;
+    let j = col.member;
+    if j >= setup.n || col.u_bytes.len() != setup.k * D * setup.bits / 8 {
+        return Err(DirFreeError::InvalidSilentColumn(j));
+    }
+    if batch >= epoch_slots {
+        return Err(DirFreeError::BatchExhausted);
+    }
+    if col.path.len() != depth {
+        return Err(DirFreeError::BadMerkleProof(j));
+    }
+    let u = vectors(unpack(&col.u_bytes, setup.bits), setup.k);
+    if u.iter().flatten().any(|&v| v >= setup.ring.q) {
+        return Err(DirFreeError::InvalidSilentColumn(j));
+    }
+    let c_idx = challenge_index(setup, id, j);
+    let leaf = u_leaf(batch, c_idx, &col.u_bytes);
+    if verify_merkle(leaf, batch * CHALLENGES + c_idx, &col.path) != *root {
+        return Err(DirFreeError::BadMerkleProof(j));
+    }
+    Ok(u)
+}
+
 /// A releasing member's `(z_i, z'_i)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FullRelease {
@@ -208,6 +243,15 @@ impl EpochTree {
         self.batch_tree[1]
     }
 
+    /// Whether this is the tree of `admitted` as far as batch `batch` goes: the same member, as many batches, and the same pair there. Who
+    /// takes trees made before beside registrations asks this, so that a root never vouches for another registration's pair.
+    pub(crate) fn built_from(&self, admitted: &Admitted, batch: usize) -> bool {
+        self.member == admitted.member && self.slots == admitted.pairs.len() && batch < self.slots && {
+            let (a, b) = &self.pairs[batch];
+            pack(a.iter().chain(b).flatten().copied(), self.bits) == admitted.pairs[batch]
+        }
+    }
+
     fn path_for(&self, batch: usize, c_idx: usize) -> Vec<Hash> {
         let mut path = Vec::new();
         let u_nodes = &self.u_trees[batch];
@@ -317,7 +361,6 @@ pub enum DirFreeError {
 pub struct BatchTracker {
     roots: Vec<Hash>,
     slots: usize,
-    depth: usize,
     next_batch: usize,
 }
 
@@ -326,12 +369,9 @@ impl BatchTracker {
         if roots.is_empty() || epoch_slots == 0 {
             return Err(DirFreeError::Parameters);
         }
-        let batch_cap = epoch_slots.next_power_of_two();
-        let depth = (CHALLENGES.trailing_zeros() + batch_cap.trailing_zeros()) as usize;
         Ok(Self {
             roots,
             slots: epoch_slots,
-            depth,
             next_batch: 0,
         })
     }
@@ -349,25 +389,13 @@ impl BatchTracker {
     /// Check an opened column of `(batch, id)` against its member's root, and take its key.
     fn column(&self, setup: &Setup, id: &Hash, batch: usize, col: &SilentColumn, keys: &mut [Option<Vector>]) -> Result<(), DirFreeError> {
         let j = col.member;
-        if j >= keys.len() || col.u_bytes.len() != setup.k * D * setup.bits / 8 {
+        if j >= keys.len() {
             return Err(DirFreeError::InvalidSilentColumn(j));
         }
         if keys[j].is_some() {
             return Err(DirFreeError::DuplicateMember(j));
         }
-        if col.path.len() != self.depth {
-            return Err(DirFreeError::BadMerkleProof(j));
-        }
-        let u = vectors(unpack(&col.u_bytes, setup.bits), setup.k);
-        if u.iter().flatten().any(|&v| v >= setup.ring.q) {
-            return Err(DirFreeError::InvalidSilentColumn(j));
-        }
-        let c_idx = challenge_index(setup, id, j);
-        let leaf = u_leaf(batch, c_idx, &col.u_bytes);
-        if verify_merkle(leaf, batch * CHALLENGES + c_idx, &col.path) != self.roots[j] {
-            return Err(DirFreeError::BadMerkleProof(j));
-        }
-        keys[j] = Some(u);
+        keys[j] = Some(verify_silent_column(setup, batch, self.slots, id, &self.roots[j], col)?);
         Ok(())
     }
 
@@ -427,7 +455,7 @@ impl BatchTracker {
             if u_keys[i].is_some() {
                 return Err(DirFreeError::DuplicateMember(i));
             }
-            if auth.path.len() != self.depth {
+            if Some(auth.path.len()) != epoch_tree_depth(self.slots) {
                 return Err(DirFreeError::BadMerkleProof(i));
             }
             let z = vectors(unpack(&auth.release.z_bytes, 4).map(|v| v - 4), setup.k);
@@ -479,7 +507,7 @@ pub(crate) fn public_keys(setup: &Setup, roots: &[Hash], epoch_slots: usize, id:
     all_of(keys)
 }
 
-fn check_release_against_u(setup: &Setup, u: &[Poly], r: &Release) -> Result<Vector, Error> {
+pub(crate) fn check_release_against_u(setup: &Setup, u: &[Poly], r: &Release) -> Result<Vector, Error> {
     let i = r.member;
     if i >= setup.n || r.bytes.len() != setup.k * D * 4 / 8 {
         return Err(Error::InvalidRelease(i));

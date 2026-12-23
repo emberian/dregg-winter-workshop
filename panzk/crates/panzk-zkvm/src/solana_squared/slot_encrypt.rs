@@ -5,7 +5,7 @@
 //! [`blind_seq`](super::blind_seq) seals an order to `t` of `n` ML-KEM-768 keys, one KEM ciphertext a member: 145 kB an
 //! order at `n = 128`. Here a member's key for a batch is a module-LWE sample over `R_q = Z_q[X]/(X^256 + 1)` of rank 5,
 //! and one LWE ciphertext `c1` with a short wrap a member carries a Shamir sharing of the order's tape: 2.6 kB
-//! ([`Mode::Ramp`]) or 8.2 kB ([`Mode::Rom48`]) at `n = 128`.
+//! ([`Mode::Ramp`]), 3.5 kB ([`Mode::RomCompact`]) or 8.2 kB ([`Mode::Rom48`]) at `n = 128`.
 //!
 //! **Keys.** A member registers a pair `(a, b) = (Aᵀx + x', Aᵀy + y')` for each of the 256 batches of an epoch, `x` and
 //! `x'` sums of three ternary vectors and `y`, `y'` ternary, with one proof that they are ([`Setup::register`],
@@ -27,6 +27,13 @@
 //! mark, and once for the batch the `t` keys that show it. Every order reserves the fee of that one key set; the
 //! orders that did not open pay for it between them and the others get theirs back.
 //!
+//! **Or a proof in place of the keys** ([`succinct`], [`open_block`], [`VoidProof`]). A batch whose orders all open,
+//! or are too short to be ciphertexts, carries no key. One with an order of full length that does not open carries
+//! the `t` keys or a proof that `t` of the members' keys read the order so, whichever is shorter: the proof from
+//! about a thousand members up. Either way a void is a function of the ciphertext, and nobody can call an order void
+//! that a tape makes again (Lean `PanZk.Bushel.SuccinctOpening`: `succinct_void_never_convicts_valid`,
+//! `rom_compact_void_never_convicts_valid`).
+//!
 //! **What a verifier holds** ([`dirfree`]). One 32-byte root a member an epoch. A batch without orders uses no pair
 //! and carries nothing; another brings the releasing members' `(z_i, z'_i)`, from which `u_i` is computed, and an
 //! opened column for each of the others.
@@ -38,6 +45,7 @@
 //! release: the caller keeps that ([`Secret::release`] consumes the secret).
 #![forbid(unsafe_code)]
 
+pub mod adaptive;
 pub mod blind;
 mod block;
 mod cipher;
@@ -46,9 +54,11 @@ mod field;
 mod index;
 mod proof;
 mod ring;
+pub mod succinct;
 mod wire;
 mod zq;
 
+pub use adaptive::{COMPACT_WRAP_BYTES, CompactMargin, compact_margin};
 pub use block::{Entry, Invalid, KeyPart, Opened, Settled, release_len, settle};
 pub use dirfree::{
     AuthenticatedRelease, BatchTracker, DirFreeError, DirectoryFreeWitness, EpochTree, FullRelease,
@@ -59,6 +69,10 @@ use ring::{D, Poly, Ring};
 use sha3::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
+};
+pub use succinct::{
+    BlockSpec, BlockStatement, OpenedTickets, ProofPolicy, SuccinctBlockProof, SuccinctError, SuccinctShape, TicketVerdict, VoidEvidence, VoidProof, ct_digest, open_block,
+    verify_opening_with_admitted, verify_opening_with_columns,
 };
 use wire::{pack, unpack};
 
@@ -85,11 +99,16 @@ pub enum Mode {
     /// Adaptive-opening ROM wrap mode: 32 B wrap of a 128-bit random r_i plus
     /// 16 B ROM-masked Exact128 share w_i = H(r_i) XOR s_i (48 B/member wrap, 32 B seed tape).
     Rom48,
+    /// Compact adaptive-opening ROM wrap mode: 8 B stride-4 (B=2, C=1) unbiased Z_{8q}
+    /// Peikert reconciliation hint extracting a 128-bit r_i plus 2 B ROM-masked GF(2^16)
+    /// ramp share w_i = H_16(r_i) XOR s_i, with 14-bit c_1 at rank 5 and hashed AEAD key
+    /// (10 B/member wrap, 3,536 B ct overhead at N = 128, 32 B seed tape).
+    RomCompact,
 }
 impl Mode {
     fn width(self) -> usize {
         match self {
-            Self::Ramp => 1,
+            Self::Ramp | Self::RomCompact => 1,
             Self::Exact128 | Self::Rom48 => 8,
         }
     }
@@ -97,22 +116,24 @@ impl Mode {
         match self {
             Self::Ramp => 1,
             Self::Exact128 => 8,
+            Self::RomCompact => 10,
             Self::Rom48 => 48,
         }
     }
     pub(crate) fn wrap_bytes(self) -> usize {
         match self {
             Self::Ramp => 4,
+            Self::RomCompact => adaptive::COMPACT_WRAP_BYTES,
             Self::Exact128 => 32,
             Self::Rom48 => 48,
         }
     }
     /// The most shares of a tape that leave 128 bits of its key unknown, at threshold `t`. In [`Mode::Ramp`]
-    /// `t - 16` shares say nothing and each one more gives 16 bits of the 256; in the other modes `t - 2` say
-    /// nothing and one more gives 128.
+    /// `t - 16` shares say nothing and each one more gives 16 bits of the 256, and so in [`Mode::RomCompact`], whose
+    /// key is a hash of the tape; in the other modes `t - 2` say nothing and one more gives 128.
     pub fn sealed_shares(self, t: usize) -> usize {
         match self {
-            Self::Ramp => t.saturating_sub(8),
+            Self::Ramp | Self::RomCompact => t.saturating_sub(8),
             Self::Exact128 | Self::Rom48 => t.saturating_sub(1),
         }
     }
@@ -252,6 +273,12 @@ impl Setup {
 
     pub fn release_entry_len(&self) -> usize {
         2 + self.k * D * 4 / 8
+    }
+
+    /// Bytes a ciphertext of `mode` adds to its plaintext: `c1`, every member's wrap and
+    /// the AEAD tag (`3,536` in `Mode::RomCompact` at `N = 128`).
+    pub fn ciphertext_overhead(&self, mode: Mode) -> usize {
+        cipher::header_len_for(self, mode) + 16
     }
 
     /// Bytes of a key set of `t` releases, with their count.

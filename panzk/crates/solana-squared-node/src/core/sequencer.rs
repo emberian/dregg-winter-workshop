@@ -37,7 +37,7 @@ use crate::slots::{self, slot_fees};
 use crate::l1_proof::{self, Claimed, Words};
 use crate::wal::RecordedPreconf;
 use crate::wire::{
-    self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, decode_vote,
+    self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
 use panzk_zkvm::solana_squared::step::narrow;
@@ -1307,24 +1307,34 @@ impl Sequencer {
         }
     }
 
-    fn on_release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, r: Option<&str>, k: Option<&str>) -> Result<Effects, String> {
-        let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == seq) else { return Ok(vec![]) };
-        if let Some(r) = r {
-            let r = decode_ticket_release(&unhex("a release", r)?).ok_or("not a release")?;
-            if from != PeerId::Committee(r.member) || !c.com.release_ok(&f.p.blind, &r) {
-                return Err("not the release the lock asks for".into());
-            }
-            f.releases.insert(r.member, r);
+    /// A member's answer to a lock. Every one is judged, whatever its member's place in the roster: of the batch that is with the committee,
+    /// however many answers it still needs, and of a batch that is open already. What a member signed and the lock did not ask of it is shown
+    /// to whoever watches (`slots::convicts_release`).
+    fn on_release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, given: slots::Given) -> Result<Effects, String> {
+        if from != PeerId::Committee(given.member) {
+            return Err("the answer of another member".into());
         }
-        if let (Some(k), Some(s)) = (k, &c.slots) {
-            for k in slots::decode_slot_keys(&unhex("keys", k)?).ok_or("not keys of slot encryption")? {
-                let seat = k.1.member as u32;
-                if s.seating.holder(seat).map(PeerId::Committee) != Some(from) || !s.release_ok(&f.p.blind, &k) {
-                    return Err("not the keys the lock asks for".into());
-                }
-                f.slot_keys.insert(seat, k.1);
-            }
+        let flying = self.flight.as_ref().filter(|f| f.p.blind.lane.seq == seq && f.p.lock.is_some()).map(|f| &f.p.blind);
+        let opened = self.last.as_ref().filter(|l| l.0.lane.seq == seq).map(|l| &l.0);
+        let (mut older, needed) = (None, flying.is_some());
+        let b = match (flying, opened, self.behind.get(&seq)) {
+            (Some(b), ..) | (None, Some(b), _) => b,
+            (None, None, Some(q)) => older.insert(wire::decode_blind_batch(&unhex("a batch", &q.how.batch_wire_hex)?).ok_or("not a batch")?),
+            (None, None, None) => return Ok(vec![]),
+        };
+        if !given.signed(&c.roster, b) {
+            return Err("not the member's signature of what it gives".into());
         }
+        let (release, keys) = match given.judge(&c.com, c.slots.as_deref(), b) {
+            Ok(of) => of,
+            Err(why) => {
+                let detail = format!("member {} signed for batch {seq} what its lock does not ask of it ({why}): {}", given.member, hex::encode(given.to_bytes()));
+                return Ok(vec![alert("committee_bad_release", detail)]);
+            }
+        };
+        let Some(f) = self.flight.as_mut().filter(|_| needed) else { return Ok(vec![]) };
+        f.releases.extend(release.map(|r| (r.member, r)));
+        f.slot_keys.extend(keys.into_iter().map(|k| (k.1.member as u32, k.1)));
         self.try_open(c, wal)
     }
 
@@ -1347,7 +1357,7 @@ impl Sequencer {
             let keys: Vec<Release> = f.slot_keys.values().cloned().collect();
             let Some(p) = s.part(&f.p.blind, &keys)? else { return Ok(vec![]) };
             slotted = s.read(&f.p.blind, &p)?;
-            part = Some(hex::encode(slots::encode_key_part(&p)));
+            part = Some(hex::encode(slots::encode_part(&p)));
         }
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         let public = PublicPart::from_bytes(&f.p.public)?;
@@ -1817,7 +1827,11 @@ impl Sequencer {
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match msg {
             WireMsg::CastVote { vote_wire_hex } => self.on_vote(c, wal, from, &vote_wire_hex),
-            WireMsg::TicketReleaseReply { seq, release_wire_hex, slot_key_hex, .. } => self.on_release(c, wal, from, seq, release_wire_hex.as_deref(), slot_key_hex.as_deref()),
+            WireMsg::TicketReleaseReply { member, seq, release_wire_hex, slot_key_hex, signature_hex, .. } => {
+                let bytes = |what, x: Option<String>| x.map(|x| unhex(what, &x)).transpose();
+                let signature = decode_hex_exact("a signature", &signature_hex.ok_or("an answer to a lock without its member's signature")?)?;
+                self.on_release(c, wal, from, seq, slots::Given { member, release: bytes("a release", release_wire_hex)?, slot_keys: bytes("keys", slot_key_hex)?, signature })
+            }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, .. } => self.on_signature(c, from, member, seq, &signature_hex),
             WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => Ok(self.assign(c, from, prover_id)),

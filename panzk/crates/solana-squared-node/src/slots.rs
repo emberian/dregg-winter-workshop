@@ -3,9 +3,14 @@
 //!
 //! Such an order asks nobody for anything first. Its sender needs what `Status` says of the next batch (`slot_orders`: the round, the root of
 //! the batch before, the pair) and the members' keys for that batch, which `GetSlotColumns` gives with the paths that tie each to its member's
-//! root in the manifest ([`SlotSender`]). The order is 2.6 kB. A payer has one a round.
+//! root in the manifest ([`SlotSender`]). The order is 2.5 kB at 24 seats and 3.5 kB at 128. A payer has one a round.
 //!
 //! Where the members vote for stake they have the keys in equal seats, more of them for more stake ([`Seating`]).
+//!
+//! A locked batch's part ([`SlotPart`]) has a tape for each order that opens. For those that do not it has the seats' keys or a proof of them,
+//! whichever is shorter, and whoever checks it refuses a part that calls an order void which a tape makes again: the fee of a void order is
+//! taken from nobody else. A member signs the keys it gives ([`Given`]), so one that is not its seat's key for the batch its lock names convicts it
+//! before anybody who has the committee's keys ([`Given::signed`], [`Given::judge`]), whenever it comes and whichever seats' keys opened the batch.
 //!
 //! The seats' registrations are 5.4 MB each and in files beside the manifest, `slot-keys/member-<i>.reg`. The manifest has the hash of each, and
 //! a node checks the hash and the proof in it before it uses one.
@@ -20,15 +25,17 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Lane, Payload, SealedOrder, slot_ticket};
 use panzk_zkvm::solana_squared::economics::Prices;
-use panzk_zkvm::solana_squared::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, batch_id, seal_by_columns};
-use panzk_zkvm::solana_squared::slot_encrypt::{EPOCH_SLOTS, Entry, Epoch, Hash, KeyPart, Mode, Registration, Release, Secret, Setup, SilentColumn};
+use panzk_zkvm::solana_squared::blind_seq::Committee;
+use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, SlotPart, batch_id, seal_by_columns};
+use panzk_zkvm::solana_squared::slot_encrypt::{EPOCH_SLOTS, Epoch, Hash, Mode, ProofPolicy, Registration, Release, Secret, Setup, SilentColumn, SuccinctBlockProof, VoidProof};
 use panzk_zkvm::solana_squared::step::Root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::book::{Unsealed, blind_fee, blind_fee_message};
 use crate::config::{NetworkManifest, decode_hex_exact};
-use crate::wire::{BinReader, BinWriter};
+use crate::wire::{BinReader, BinWriter, decode_ticket_release};
 
 /// Seats whose keys are made or checked at once.
 const AT_ONCE: usize = 8;
@@ -119,9 +126,10 @@ impl Seating {
         (self.seats.iter().sum::<u32>() - self.threshold) as usize
     }
 
-    /// The mode with the shortest ciphertext that the threshold allows: the packed one takes 16.
+    /// The mode with the shortest ciphertext that stays shut for somebody who chooses the seats to corrupt after it is sealed: the compact one
+    /// takes 16 seats to open an order.
     fn how(&self) -> (usize, Mode) {
-        (self.threshold as usize, if self.threshold >= 16 { Mode::Ramp } else { Mode::Rom48 })
+        (self.threshold as usize, if self.threshold >= 16 { Mode::RomCompact } else { Mode::Rom48 })
     }
 }
 
@@ -181,13 +189,14 @@ pub fn keygen(roster: &Handoff, seating: &Seating, secrets: &[[u8; 32]], seed: H
         std::fs::write(file(dir, i), &b).map_err(|e| format!("{}: {e}", file(dir, i).display()))?;
         hashes.push(blake3::hash(&b).to_hex().to_string());
     }
-    let com = admit(&setup, roster, seating, &made)?;
+    let com = admit(&setup, roster, seating, &made, None)?;
     let members = hashes.into_iter().zip(com.roots()).map(|(blake3_hex, r)| SlotMember { blake3_hex, root_hex: hex::encode(r) }).collect();
     Ok(SlotKeysConfig { seed_hex: hex::encode(seed), seating: seating.clone(), members })
 }
 
-/// Check the seats' registrations, each on a thread of its own.
-fn admit(setup: &Arc<Setup>, roster: &Handoff, seating: &Seating, all: &[Registration]) -> Result<SlotBlindCommittee, String> {
+/// Check the seats' registrations, each on a thread of its own. `roots`: the seats' roots as the manifest has them beside the hashes of these
+/// registrations, for a node that makes no column.
+fn admit(setup: &Arc<Setup>, roster: &Handoff, seating: &Seating, all: &[Registration], roots: Option<Vec<Hash>>) -> Result<SlotBlindCommittee, String> {
     let epoch = epoch(roster);
     let admitted = std::thread::scope(|s| {
         let mut done = vec![];
@@ -197,7 +206,9 @@ fn admit(setup: &Arc<Setup>, roster: &Handoff, seating: &Seating, all: &[Registr
         }
         Ok::<_, String>(done)
     })?;
-    SlotBlindCommittee::from_admitted(setup.clone(), seating.how().0, seating.how().1, admitted).map_err(|e| format!("slot encryption: {e:?}"))
+    let com = SlotBlindCommittee::from_admitted(setup.clone(), seating.how().0, seating.how().1, admitted);
+    let named = |c: SlotBlindCommittee| if let Some(r) = roots { c.with_roots(r) } else { Ok(c) };
+    com.and_then(named).map_err(|e| format!("slot encryption: {e:?}"))
 }
 
 /// The committee's keys as the manifest has them, from the files in `dir`. The nodes of one process share them.
@@ -214,8 +225,9 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
     if c.seating.seats.len() != roster.committee_size as usize || c.members.len() != seats as usize || !(1..=seats).contains(&c.seating.threshold) {
         return Err("slot_keys: a registration of each seat".into());
     }
-    let mut all = vec![];
+    let (mut all, mut roots) = (vec![], vec![]);
     for (i, s) in c.members.iter().enumerate() {
+        roots.push(decode_hex_exact::<32>("slot_keys.root_hex", &s.root_hex)?);
         let (path, want) = (file(dir, i), decode_hex_exact::<32>("slot_keys.blake3_hex", &s.blake3_hex)?);
         let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if *blake3::hash(&b).as_bytes() != want {
@@ -224,7 +236,7 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
         all.push(from_file(&b).ok_or_else(|| format!("{} does not read", path.display()))?);
     }
     let setup = Arc::new(Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, all.len()).map_err(|e| format!("slot encryption: {e:?}"))?);
-    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all)?, setup, roster, seating: c.seating.clone() });
+    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all, Some(roots))?, setup, roster, seating: c.seating.clone() });
     loaded.insert(id, of.clone());
     Ok(Some(of))
 }
@@ -266,17 +278,18 @@ impl SlotKeys {
         k.0 == b.pair && self.com.release_ok(&b.lane, &b.prev, b.pair, &k.1)
     }
 
-    /// The key part of a locked batch, once enough members' keys are there.
-    pub fn part(&self, b: &BlindBatch, keys: &[Release]) -> Result<Option<KeyPart>, String> {
+    /// The part of a locked batch, once enough seats' keys are there: the tapes of its orders that open, and for the others the keys or a proof of
+    /// them, whichever is shorter.
+    pub fn part(&self, b: &BlindBatch, keys: &[Release]) -> Result<Option<SlotPart>, String> {
         let orders: Vec<&SealedOrder> = b.slotted().collect();
         if orders.is_empty() || keys.len() < self.com.threshold() {
             return Ok(None);
         }
-        self.com.key_part(&b.lane, &b.prev, b.pair, &orders, keys).map(Some).map_err(|e| format!("{e:?}"))
+        self.com.key_part(&b.lane, &b.prev, b.pair, &orders, keys, ProofPolicy::Smallest).map(Some).map_err(|e| format!("{e:?}"))
     }
 
-    /// What the orders under slot encryption of a locked batch hold, by its key part.
-    pub fn read(&self, b: &BlindBatch, part: &KeyPart) -> Result<Vec<Unsealed>, String> {
+    /// What the orders under slot encryption of a locked batch hold, by its part. An order is void here only where no tape makes its ciphertext.
+    pub fn read(&self, b: &BlindBatch, part: &SlotPart) -> Result<Vec<Unsealed>, String> {
         let orders: Vec<&SealedOrder> = b.slotted().collect();
         let read = self.com.read(&b.lane, &b.prev, b.pair, &orders, part).map_err(|e| format!("not the orders' key part: {e:?}"))?;
         let one = |(o, r): (&&SealedOrder, SlotOpening)| Unsealed {
@@ -327,39 +340,117 @@ pub fn release(secrets: &mut [Vec<Secret>], b: &BlindBatch) -> Option<Vec<SlotKe
     Some(all).filter(|a| !a.is_empty())
 }
 
-pub fn encode_key_part(p: &KeyPart) -> Vec<u8> {
+/// A batch's part by the wire: a tape or nothing for each order, then 0, or 1 and the seats' keys, or 2 and the proof of them.
+pub fn encode_part(p: &SlotPart) -> Vec<u8> {
     let mut w = BinWriter::new();
-    w.u32(p.entries.len() as u32);
-    for e in &p.entries {
-        w.u32(e.ticket());
-        w.opt(if let Entry::Opened { tape, .. } = e { Some(tape) } else { None }, |w, t| w.bytes(t));
+    w.u32(p.tapes.len() as u32);
+    for t in &p.tapes {
+        w.opt(t.as_ref(), |w, t| w.bytes(t));
     }
-    w.opt(p.keys.as_ref(), |w, k| {
-        w.u32(k.len() as u32);
-        for r in k {
-            w.u32(r.member as u32);
-            w.bytes(&r.bytes);
+    match &p.proof {
+        VoidProof::None => w.u8(0),
+        VoidProof::KeySet(k) => {
+            w.u8(1);
+            w.u32(k.len() as u32);
+            for r in k {
+                w.u32(r.member as u32);
+                w.bytes(&r.bytes);
+            }
         }
-    });
+        VoidProof::Succinct(p) => {
+            w.u8(2);
+            w.bytes(&p.encode());
+        }
+    }
     w.finish()
 }
 
-pub fn decode_key_part(b: &[u8]) -> Option<KeyPart> {
+pub fn decode_part(b: &[u8]) -> Option<SlotPart> {
     const MOST: u32 = 4_096;
     let mut r = BinReader::new(b);
     let n = r.u32().filter(|n| *n <= MOST)?;
-    let entries = (0..n)
-        .map(|_| {
-            let ticket = r.u32()?;
-            Some(r.opt(|r| r.vec(1 << 16))?.map_or(Entry::Void { ticket }, |tape| Entry::Opened { ticket, tape }))
-        })
-        .collect::<Option<_>>()?;
-    let keys = r.opt(|r| {
-        let n = r.u32().filter(|n| *n <= MOST)?;
-        (0..n).map(|_| Some(Release { member: r.u32()? as usize, bytes: r.vec(1 << 16)? })).collect::<Option<Vec<_>>>()
-    })?;
-    r.is_empty().then_some(KeyPart { entries, keys })
+    let tapes = (0..n).map(|_| r.opt(|r| r.vec(1 << 16))).collect::<Option<_>>()?;
+    let proof = match r.u8()? {
+        0 => VoidProof::None,
+        1 => {
+            let n = r.u32().filter(|n| *n <= MOST)?;
+            VoidProof::KeySet((0..n).map(|_| Some(Release { member: r.u32()? as usize, bytes: r.vec(1 << 16)? })).collect::<Option<_>>()?)
+        }
+        // No longer than the keys it stands for, which are under a megabyte at the most seats there are.
+        2 => VoidProof::Succinct(Box::new(SuccinctBlockProof::decode(r.slice(1 << 20)?)?)),
+        _ => return None,
+    };
+    r.is_empty().then_some(SlotPart { tapes, proof })
 }
+
+// --- What a member gives ---
+
+/// A member's answer to a lock: the seeds of the batch's tickets and the keys of its seats, as they go by the wire, and its signature of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given {
+    pub member: u32,
+    /// `wire::encode_ticket_release`.
+    pub release: Option<Vec<u8>>,
+    /// [`encode_slot_keys`].
+    pub slot_keys: Option<Vec<u8>>,
+    pub signature: [u8; 64],
+}
+
+impl Given {
+    /// What the member signs with its key in the roster: the batch, and all that it gives for it.
+    pub fn message(b: &BlindBatch, member: u32, release: Option<&[u8]>, slot_keys: Option<&[u8]>) -> Digest {
+        let part = |x: Option<&[u8]>| x.map_or(vec![0], |x| [&[1][..], &(x.len() as u64).to_le_bytes(), x].concat());
+        let (lane, root) = (b.lane.bytes(), b.root());
+        dsig_field::keccak::digest50_framed(b"solana-squared.release/v1", &[&lane, &root, &member.to_le_bytes(), &part(release), &part(slot_keys)])
+    }
+
+    /// The member's answer for the locked batch `b`, signed.
+    pub fn sign(key: &SigningKey, b: &BlindBatch, member: u32, release: Option<Vec<u8>>, slot_keys: Option<Vec<u8>>) -> Self {
+        let signature = key.sign(&Self::message(b, member, release.as_deref(), slot_keys.as_deref())).to_bytes();
+        Given { member, release, slot_keys, signature }
+    }
+
+    /// Whether the member of `roster` signed this for `b`.
+    pub fn signed(&self, roster: &[[u8; 32]], b: &BlindBatch) -> bool {
+        let m = Self::message(b, self.member, self.release.as_deref(), self.slot_keys.as_deref());
+        roster.get(self.member as usize).is_some_and(|k| signed_by(k, &m, &self.signature))
+    }
+
+    /// What it gives for the locked batch `b`, where all of it is what the lock asks of the member: its seeds of the batch's tickets, and of
+    /// each of its seats that it names the key. Every seed and key is judged, however many the batch still needs.
+    pub fn judge(&self, com: &Committee, slots: Option<&SlotKeys>, b: &BlindBatch) -> Result<(Option<pqtr_sched::TicketRelease>, Vec<SlotKey>), String> {
+        let release = self.release.as_ref().map(|r| decode_ticket_release(r).filter(|r| r.member == self.member && com.release_ok(b, r)).ok_or("not the release the lock asks for"));
+        let keys = match (&self.slot_keys, slots) {
+            (None, _) => vec![],
+            (Some(_), None) => return Err("this network takes no orders under slot encryption".into()),
+            (Some(k), Some(s)) => {
+                let all = decode_slot_keys(k).ok_or("not keys of slot encryption")?;
+                let own = |k: &SlotKey| s.seating.holder(k.1.member as u32) == Some(self.member) && s.release_ok(b, k);
+                if !all.iter().all(own) {
+                    return Err("not the keys the lock asks for".into());
+                }
+                all
+            }
+        };
+        Ok((release.transpose()?, keys))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        w.u32(self.member);
+        w.opt(self.release.as_ref(), |w, r| w.bytes(r));
+        w.opt(self.slot_keys.as_ref(), |w, k| w.bytes(k));
+        w.fixed(&self.signature);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(b);
+        let of = Given { member: r.u32()?, release: r.opt(|r| r.vec(1 << 20))?, slot_keys: r.opt(|r| r.vec(1 << 22))?, signature: r.fixed()? };
+        r.is_empty().then_some(of)
+    }
+}
+
 
 // --- Senders ---
 
@@ -443,7 +534,25 @@ pub fn slot_fees(prices: &Prices, key_set: u64, ciphertext: usize, bits: u64, ti
 
 #[cfg(test)]
 mod tests {
-    use super::Seating;
+    use super::{Given, Seating};
+    use ed25519_dalek::SigningKey;
+    use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Lane};
+
+    /// What a member gives is its own by its signature, for the batch it names and with every byte of it.
+    #[test]
+    fn a_member_signs_what_it_gives_for_one_batch() {
+        let keys: Vec<SigningKey> = (1..4u8).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let roster: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let batch = |round| BlindBatch::new(Lane { instance: [9; 32], epoch: 0, seq: 4, round }, [3; 50], 0, vec![], vec![], [4; 50]).unwrap().0;
+        let (b, other) = (batch(0), batch(1));
+        let g = Given::sign(&keys[1], &b, 1, Some(vec![7; 90]), Some(vec![8; 700]));
+        assert!(g.signed(&roster, &b) && !g.signed(&roster, &other));
+        assert_eq!(Given::from_bytes(&g.to_bytes()), Some(g.clone()));
+        for bent in [Given { member: 2, ..g.clone() }, Given { release: None, ..g.clone() }, Given { slot_keys: Some(vec![8; 701]), ..g.clone() }, Given { release: g.slot_keys.clone(), slot_keys: g.release.clone(), ..g.clone() }] {
+            assert!(!bent.signed(&roster, &b));
+        }
+        assert!(!Given { member: 9, ..g }.signed(&roster, &b));
+    }
 
     /// Every quorum opens and no third does, for stakes drawn at random, by trying all sets of members.
     #[test]
