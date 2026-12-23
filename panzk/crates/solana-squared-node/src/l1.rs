@@ -1443,16 +1443,18 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
                 let chunk = place >> vault::ESCAPE_BITS;
-                let paid = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &chunk.to_le_bytes()]);
+                // Of a Solana account its place is marked; of one of a key it is written what left it.
+                let paid = if escape_data.first() == Some(&wind_out::SELF) {
+                    self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &chunk.to_le_bytes()])
+                } else {
+                    self.pda(&[vault::WENT_SEED, &self.vault_address, &place.to_le_bytes()])
+                };
                 let mut accounts = vec![signer(payer), rw(self.vault()), rw(paid), rw(Pubkey::new_from_array(*recipient)), ro(SYSTEM)];
                 accounts.extend(onetime_consent_run.map(|r| ro(Pubkey::new_from_array(r))));
                 let mut data = [&[vault::ESCAPE][..], escape_data].concat();
                 let mut all = Vec::new();
                 if let Some((signed, desc)) = ed25519_consent {
                     accounts.push(ro(SYSVAR_INSTRUCTIONS));
-                    if escape_data.first() == Some(&wind_out::TREASURY) {
-                        accounts.push(rw(self.pda(&[vault::TREASURY_SEED, &self.vault_address, &place.to_le_bytes()])));
-                    }
                     data.push(0);
                     data.extend(desc);
                     all.push(ed25519_ix(std::slice::from_ref(signed))?);

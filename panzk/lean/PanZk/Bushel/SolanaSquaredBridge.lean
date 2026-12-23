@@ -261,9 +261,11 @@ theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N 
   · exact .inr ⟨_, b⟩
 
 /-- **No move of a frozen vault puts an object anywhere else.** Whoever makes it: a claim, a reclaim, another account's escape or leg leaves the object where it
-is, and a leg of its own key takes it to a state its class allows. `own` holds of a key that L1 knows by finished proofs alone (`unread_key_never_moves`). -/
+is, and a leg of its own key takes it to a state its class allows. `own` holds of a key that L1 knows by finished proofs alone (`unread_key_never_moves`). `apart`: the object's commitment is no
+ledger's root, for out of an account whose state is a ledger the accounts of that ledger go home (`Moves.home`). -/
 theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u : Under H Q v s) (here : (k, .vk w) ∈ s.accounts)
     (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) (own : ∀ paid p to n, ¬ Takes H Q N vault (enc k (.vk w)) paid p to n)
+    (apart : ∀ i R, ¬ Opens H Q (stand v.went (slot k) (nar w.commitment)) i R)
     {now : Nat} {ps : List (Dg × Nat)} (mv : Moves H Q N vault now v ps v') {m : Nat} {y : B.State} (in_ : Inside K v k w m y) :
     v'.frozen = true ∧ ((∃ m' y', Inside K v' k w m' y') ∨ ∃ z, SolanaSquaredInterop.Broken K.H [(m, y), z]) := by
   have good : GoodVk w := by have g := u.good.ledger.accounts _ here; cases g; assumption
@@ -307,6 +309,37 @@ theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u
       · have b := in_.backed
         simp only [out, ite_eq_right at_]
         omega
+  | home k' n ds _ lies =>
+    refine ⟨f, .inl ⟨m, y, in_.commitment, in_.inv, ?_⟩⟩
+    rw [out_elsewhere]
+    · exact in_.backed
+    obtain ⟨m0, fl0, pt0, e0, kd, _⟩ := keyed_vk k w
+    -- The account of a program is not the object's.
+    have solana : ∀ {x m a b c : Dg}, m.a = 1#64 → Opens H Q v.root (slotOf k') [k', x, m, a, b, c] → slotOf k' ≠ slot k := fun sol opens same => by
+      rw [same] at opens
+      have r := (record opens).trans e0
+      simp only [List.cons.injEq] at r
+      rw [r.2.2.1] at sol
+      rcases kd with t | t <;> rw [t] at sol <;> exact absurd sol (by decide)
+    cases lies with
+    | here _ _ x m a b c sol opens =>
+      intro d hd
+      cases List.mem_singleton.1 hd
+      exact solana sol opens
+    | further _ _ x m a b c i x' m' fl cm pt n' ds' sol opens inst keyed there =>
+      intro d hd
+      rcases List.mem_cons.1 hd with rfl | hd
+      · exact solana sol opens
+      · cases List.mem_singleton.1 hd
+        intro same
+        dsimp only at same
+        rw [same] at inst there
+        have r := (record inst).trans e0
+        simp only [List.cons.injEq, and_true] at r
+        obtain ⟨_, _, _, _, rfl, _⟩ := r
+        cases there with
+        | here _ _ _ _ _ _ _ _ op => exact apart _ _ op
+        | further _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ op => exact apart _ _ op
 
 end Frozen
 

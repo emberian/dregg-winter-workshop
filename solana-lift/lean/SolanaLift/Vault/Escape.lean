@@ -33,7 +33,7 @@ def zPlaceOut := own + 552
 def zTo := own + 560
 def zMark := own + 568
 def zGone := own + 576
-/-- For each instance on the way its name, what is held for it, and what comes out of it. -/
+/-- For each instance on the way its place in the vault's ledger, if it is the first, and else its name; what is held for it, and what comes out of it. -/
 def zBelow := own + 600
 /-- For a moment: `accountF` and `ifOwned` use it. -/
 def zOne := own + 712
@@ -81,15 +81,31 @@ def sees : Stm := .all [
 def belowAt := own + 736
 def bridgeAt := own + 768
 
-/-- Into instance `i` further down. Data: its address, whose the account was, and the digest it left with; the instance's record in the same state; how many entries it had taken in. -/
+/-- `a` where this program owns the account, and else `b`. -/
+def ifOwned (p : E) (a b : Stm) : Stm :=
+  let d (i : Nat) : E := .bin .xor (w8 p (aOwner + 8 * i)) (w8 pid (8 * i))
+  .all [put zOne 0, .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) (put zOne 1),
+    .unless (ne (at_ zOne) 1) a, .unless (ne (at_ zOne) 0) b]
+
+/-- What left the account of a key since the freeze is in a record of its place (`Went`): how much, by whatever way; how many legs proofs have moved it; and the commitment after the last of those. -/
+def wPaid := aData + 8
+def wLegs := aData + 16
+def wStands := aData + 24
+def wentLen := 56
+/-- The record of the first instance on the way. -/
+def went : E := acct 7
+
+/-- Into instance `i` further down. The state of the first is the one it stands at, where proofs moved it since the freeze; whether the record is its own is asked in `port`. Data: its address, whose the account was, and the digest it left with; the instance's record in the same state; how many entries it had taken in. -/
 def down (i : Nat) : Stm :=
   let b := zBelow + 48 * i
   .all [
     next 346 zGone 96, marked (at_ zMark) (lit belowAt) (at_ zGone) 96, same 347 32 (lit lanes) (lit zX),
     .call fAccount, same 348 32 rec_ (at_ zGone), need 349 [eq (w8 rec_ 64) 5, eq (w8 rec_ 64) 6],
-    copy 32 (lit zState) rec_ 0 128, put zPort 0, .unless (eq (w8 rec_ 160) 0) <| put zPort (w8 rec_ 168),
+    copy 32 (lit zState) rec_ 0 128,
+    if i = 0 then ifOwned went (.unless (eq (w8 went wLegs) 0) (copy 32 (lit zState) went 0 wStands)) .skip else .skip,
+    put zPort 0, .unless (eq (w8 rec_ 160) 0) <| put zPort (w8 rec_ 168),
     zero 32 (lit xDigest), compress fPermute (lit zName) (lit xDigest) (lit zName), compress fPermute (lit zName) (lit zName) (at_ zGone),
-    copy 32 (lit b) (lit zName), put (b + 32) (at_ zPort),
+    if i = 0 then put b (w4 rec_) else copy 32 (lit b) (lit zName), put (b + 32) (at_ zPort),
     next 350 zInbox 8, put zInbox (w8 (at_ zInbox)),
     put zBefore (at_ zLamports), sees,
     .all <| (List.range (i + 1)).map fun j => put (zBelow + 48 * j + 40) (at_ (zBelow + 48 * j + 40) + (at_ zLamports - at_ zBefore))]
@@ -105,21 +121,17 @@ def leavePlace : Stm :=
       (.all [create (at_ xLander) p [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)] (lit (8 + 256)), .st .b8 p aData (.lit (word "SSQESCAP"))]),
     must 352 (eq (.bin .and (.bin .rsh (w1 byte (aData + 8)) (.bin .and i 7)) 1) 0),
     .st .b1 byte (aData + 8) (.bin .or (w1 byte (aData + 8)) (.bin .lsh 1 (.bin .and i 7)))]
-where
-  /-- `a` where this program owns the account, and else `b`. -/
-  ifOwned (p : E) (a b : Stm) : Stm :=
-    let d (i : Nat) : E := .bin .xor (w8 p (aOwner + 8 * i)) (w8 pid (8 * i))
-    .all [put zOne 0, .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) (put zOne 1),
-      .unless (ne (at_ zOne) 1) a, .unless (ne (at_ zOne) 0) b]
 
-/-- What came out of instance `i` below since the freeze, in its record: never more than is held for it. -/
+/-- What came out of instance `i` below since the freeze, in its record: never more than is held for it. The first is an account of the vault's ledger, whose key has other ways to what is held
+for it, and there is one count of them all. -/
 def port (i : Nat) : Stm :=
   let p := acct (7 + i)
   let b := zBelow + 48 * i
-  let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit b, 32)]
+  let name := if i = 0 then "SSQWENT1" else "SSQPORTS"
+  let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit b, if i = 0 then 4 else 32)]
   .all [
-    putName 0 "SSQPORTS",
-    leavePlace.ifOwned p (.all [findPda seeds, isPda 353 p]) (.all [create (at_ xLander) p seeds 16, .st .b8 p aData (.lit (word "SSQPORTS"))]),
+    putName 0 name,
+    ifOwned p (.all [findPda seeds, isPda 353 p]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
     must 354 (le (w8 p (aData + 8)) (.lit 0xffffffffffffffff - at_ (b + 40))), must 355 (le (w8 p (aData + 8) + at_ (b + 40)) (at_ (b + 32))),
     .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40))]
 

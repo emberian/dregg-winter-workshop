@@ -271,6 +271,8 @@ theorem nobody_holds_it (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) {cloc
       (∀ i to l, m.p.v.exits[i]? = some (to, l) → i ∉ m.p.v.claimed → ∃ v', PanZk.Zkvm.SolanaSquared.Book.Moves H Q N vault now m.p.v [(to, l)] v') ∧
       (∀ e ∈ s.accounts, ∀ p to l, Takes H Q N vault (enc e.1 e.2) (out m.p.v.escaped (slot e.1)) p to l → 0 < l → out m.p.v.escaped (slot e.1) + l ≤ lam e.2 →
         ∃ v', PanZk.Zkvm.SolanaSquared.Book.Moves H Q N vault now m.p.v [(to, l)] v') ∧
+      (∀ k l ds, PanZk.Zkvm.SolanaSquared.Book.Lies H Q k m.p.v.went m.p.v.root l ds → PanZk.Zkvm.SolanaSquared.Book.slotOf k ∉ m.p.v.escaped.map (·.1) → (∀ d ∈ ds, out m.p.v.escaped d.1 + d.2.1 ≤ d.2.2) →
+        ∃ v', PanZk.Zkvm.SolanaSquared.Book.Moves H Q N vault now m.p.v [(k, l)] v') ∧
       ∀ (k : PanZk.Zkvm.SolanaSquared.Key) (w : VkAccount), (k, .vk w) ∈ s.accounts → ∀ (t₀ l : Nat) (to com : Dg) (d0 slot' : Word),
         m.p.v.settledAt ≤ t₀ ∧ t₀ ≤ now ∧ now ≤ t₀ + proofAge → slot'.toNat = s.slot + (t₀ - m.p.v.settledAt) → d0.toInt = -(l : Int) →
         N.proves (nar w.vk) (exitLeg H vault (nar k) (nar w.vk) to (stand m.p.v.went (slot k) (nar w.commitment)) com d0 (w64 w.nonce + w64 (legs m.p.v.went (slot k))) slot') = true →
@@ -286,7 +288,7 @@ theorem nobody_holds_it (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) {cloc
     obtain ⟨go, stays⟩ := all later [] root' from_ to_ (by rw [List.append_nil]; exact cov)
     exact ⟨_, go, rfl, rfl, stays⟩
   · obtain ⟨a, b, c⟩ := locked.2 f u
-    exact ⟨a, b, c, fun k w here t₀ l to com d0 slot' when at_ moves shown fits =>
+    exact ⟨a, b, c.1, c.2, fun k w here t₀ l to com d0 slot' when at_ moves shown fits =>
       PanZk.Zkvm.SolanaSquared.Book.every_vk_account_can_escape_frozen_vault nb reached f u here when at_ moves shown fits⟩
 
 end Liveness
@@ -378,7 +380,7 @@ hashed collide, there is a ledger `s` under its root, and
 * the vault's lamports are at least what it owes, all together: the deposits no batch took, the settled exits, and what every account of `s` still has;
 * the next batch it settles is what `Svm.bpfExecute` does to `s` (`settled_batch_is_the_runtimes`, of `Checks`);
 * once no batch has settled for the lease and the slots past it, anybody freezes it; and a frozen vault pays each deposit that no batch took, each exit, each account whose holder has what L1 reads of
-  its key, and each account of a key whose holder has a proof under it, whatever kind of key that is. -/
+  its key, each account of a program that came down, wherever below the ledger it lies, and each account of a key whose holder has a proof under it, whatever kind of key that is. -/
 theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : BookCfg H Q cfg) {v : Vault} (h : Settled K env r H Q N vault inst cfg v) (now : Nat) :
     ∃ s, Under H Q v s ∧ s.inbox = v.inbox ∧
       still v.untaken v.inbox v.reclaimed + still v.exits 0 v.claimed + PanZk.Zkvm.SolanaSquared.Book.stays s.accounts v.escaped ≤ v.lamports ∧
@@ -392,6 +394,8 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
         (∀ i to n, v.exits[i]? = some (to, n) → i ∉ v.claimed → ∃ v', Moves H Q N vault now v [(to, n)] v') ∧
         (∀ e ∈ s.accounts, ∀ p to n, Takes H Q N vault (enc e.1 e.2) (out v.escaped (slot e.1)) p to n → 0 < n → out v.escaped (slot e.1) + n ≤ lam e.2 →
           ∃ v', Moves H Q N vault now v [(to, n)] v') ∧
+        (∀ k n ds, PanZk.Zkvm.SolanaSquared.Book.Lies H Q k v.went v.root n ds → PanZk.Zkvm.SolanaSquared.Book.slotOf k ∉ v.escaped.map (·.1) → (∀ d ∈ ds, out v.escaped d.1 + d.2.1 ≤ d.2.2) →
+          ∃ v', Moves H Q N vault now v [(k, n)] v') ∧
         ∀ (k : PanZk.Zkvm.SolanaSquared.Key) (w : VkAccount), (k, .vk w) ∈ s.accounts → ∀ (t n : Nat) (to com : Dg) (d0 slot' : Word),
           v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge → slot'.toNat = s.slot + (t - v.settledAt) → d0.toInt = -(n : Int) →
           N.proves (nar w.vk) (exitLeg H vault (nar k) (nar w.vk) to (stand v.went (slot k) (nar w.commitment)) com d0 (w64 w.nonce + w64 (legs v.went (slot k))) slot') = true →
@@ -404,7 +408,7 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
       (settled_batch_is_the_runtimes bc checks u.good u.within u.asked u.root.symm (by rw [i]; exact nd)).resolve_left nb
     exact ⟨acts, s', run, e', fun b e a q w => let ⟨m, runs, x, _, y⟩ := ran b e a q w; ⟨m, runs, x, y⟩⟩
   · obtain ⟨a, b, c⟩ := locked.2 f u
-    exact ⟨a, b, c, fun k w here t n to com d0 slot' when at_ moves shown fits =>
+    exact ⟨a, b, c.1, c.2, fun k w here t n to com d0 slot' when at_ moves shown fits =>
       let ⟨v', m, _, u', _⟩ := every_vk_account_can_escape_frozen_vault nb reached f u here when at_ moves shown fits; ⟨v', m, u'⟩⟩
 
 /-- **A ledger settled in this one makes nothing here.** The parent's kernel took a transaction with one leg of the child's account, and that leg moves what the child's vault gained by a run of the child's kernel, under any

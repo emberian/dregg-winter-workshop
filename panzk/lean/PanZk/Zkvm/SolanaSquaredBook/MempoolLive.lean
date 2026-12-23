@@ -330,7 +330,7 @@ theorem solana_alone_opens_the_vault [Nonempty P] (nb : ¬ Broken H Q) (bc : Boo
   obtain ⟨_, g', w', ri', e, st⟩ := chained_is_replay nb bc honest faithful keeps sigs z g w ri settled
   have back_ : Backed s := settled_backed b₀ st
   have u : Under H Q v s := ⟨g', w', ri', e.symm, back_, sums⟩
-  exact ⟨u, fun e m => account_opens u m, clock_opens u, fun f now => ((no_permanent_lock_under_dead_committee nb h now).2 f u).2.2⟩
+  exact ⟨u, fun e m => account_opens u m, clock_opens u, fun f now => ((no_permanent_lock_under_dead_committee nb h now).2 f u).2.2.1⟩
 
 end Entries
 

@@ -124,14 +124,12 @@ pub type Digest50 = [u8; 50];
 pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
-/// The places of the ledger whose accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
+/// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
 pub const ESCAPE_BITS: u32 = 11;
 pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;
-/// The lamports paid out of a treasury since the freeze, at `[TREASURY_SEED, vault, place]`.
-pub const TREASURY_SEED: &[u8; 8] = b"SSQTRSRY";
-pub const TREASURY_LEN: usize = 16;
-/// How far proofs moved an account since the freeze ([`crate::wind_out::Went`]), at `[WENT_SEED, vault, place]`.
+/// What an account of a key was paid since the freeze and where it stands ([`crate::wind_out::Went`]), at `[WENT_SEED, vault, place]`. Every way out of the account reads it and
+/// writes it, that of the accounts below it too, where it is an instance's.
 pub const WENT_SEED: &[u8; 8] = b"SSQWENT1";
 pub const WENT_LEN: usize = 8 + crate::wind_out::WENT;
 

@@ -3314,16 +3314,14 @@ impl L1 {
     /// holder's consent.
     fn escape(&mut self, place: u32, to: Address, data: &[u8], signed: Option<(l1_claims::Signed, Vec<u8>)>, run: Option<Pubkey>) -> TransactionResult {
         let chunk = place >> l1::ESCAPE_BITS;
-        let paid = Pubkey::find_program_address(&[l1::ESCAPE_SEED, self.vault.as_ref(), &chunk.to_le_bytes()], &PROGRAM).0;
+        let (seed, at) = if data[0] == wind_out::SELF { (l1::ESCAPE_SEED, chunk) } else { (l1::WENT_SEED, place) };
+        let paid = Pubkey::find_program_address(&[seed, self.vault.as_ref(), &at.to_le_bytes()], &PROGRAM).0;
         let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(paid), rw(Pubkey::new_from_array(to)), ro(Pubkey::default())];
         let mut data = [&[l1::ESCAPE][..], data].concat();
         accounts.extend(run.map(ro));
         let mut all = Vec::new();
         if let Some((s, of)) = signed {
             accounts.push(ro(SYSVAR_INSTRUCTIONS));
-            if data[1] == wind_out::TREASURY {
-                accounts.push(rw(Pubkey::find_program_address(&[l1::TREASURY_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0));
-            }
             data.push(0);
             data.extend(of);
             all.push(ed25519_ix(&[s]));
@@ -3558,7 +3556,7 @@ fn a_frozen_vault_keeps_the_floors() {
     l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), second)), None).unwrap();
     assert_eq!(paid_to(&l), 800_000);
     let (third, m) = update(800_000);
-    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), third)), None), Unshown::Amount);
+    assert!(bad_state(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), third)), None)));
 
     // A program's account, when the program runs on its state.
     let runs = |k: &Address, state| (last.escape(&root_of(k), wind_out::RUNS).unwrap(), l1_claims::escape_by_run(&of_prog, state, &prog));

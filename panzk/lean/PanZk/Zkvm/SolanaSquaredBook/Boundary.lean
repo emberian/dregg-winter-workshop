@@ -293,7 +293,7 @@ def SettlesAnyway (now : Nat) (p p' : Port) : Prop :=
   cases m with
   | deposit _ _ live | settle _ _ _ live => exact live
   | windOut live late => simp only [p] at late; exact absurd late (Nat.lt_irrefl _)
-  | claim | reclaim | escape | leave => cases e
+  | claim | reclaim | escape | leave | home => cases e
 
 /-! ## Reading below -/
 

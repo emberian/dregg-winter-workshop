@@ -469,7 +469,7 @@ ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_longer_c
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: lifecycle:: settle:: orders:: sealed:: crossing:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
-ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: a_program_that_looks down_and_home a_dead_instance an_address	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: a_program_that_looks down_and_home a_dead_instance an_instance_is an_address	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-

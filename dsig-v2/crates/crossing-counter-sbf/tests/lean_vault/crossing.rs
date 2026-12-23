@@ -5,6 +5,7 @@ use super::*;
 use dsig_solana_wire::bridge_vault::{EXIT_DEPTH, exit_leaf, exit_root_of_path};
 use dsig_solana_wire::claim_run::{BRIDGE, TOKEN, bytes, dg};
 use dsig_solana_wire::crossing::*;
+use dsig_solana_wire::wind_out::Went;
 use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, ZERO, chain_from, compress, wide};
 
 pub const COUNTERS: Address = Address::new_from_array([0xC0; 32]);
@@ -377,8 +378,10 @@ fn out_of_two_instances_further_down() {
         let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
         let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
         let first = name_below(&dg(b.vault.as_ref()), &one);
-        let names = [first, name_below(&dg(&first), &two)];
-        let records = names.map(|n| at(&[PORT_SEED, b.vault.as_ref(), &n]));
+        let records = [
+            at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&one)[0] as u32).to_le_bytes()]),
+            at(&[PORT_SEED, b.vault.as_ref(), &name_below(&dg(&first), &two)]),
+        ];
         let data = escaping(&found, None, &twelve);
         if !ok {
             assert_eq!(escape(&mut b, data, &records), Err(Some(355)));
@@ -392,6 +395,44 @@ fn out_of_two_instances_further_down() {
         fetch(&mut b).unwrap();
         assert_eq!((b.get(&COUNTER).lamports, b.get(&COUNTER).data.clone()), (held + 7, twelve));
         assert_eq!(records.map(|r| word(&b.get(&r).data, 8)), [held; 2]);
+    }
+}
+
+/// Proofs under its key moved the instance on since the freeze, and it was paid something. What is below it is what its state is now, not what the vault's last batch left; and what comes
+/// home is out of what is left of its one port.
+#[test]
+fn out_of_an_instance_that_went_on() {
+    let (k, own) = (dg(COUNTER.as_ref()), COUNTERS.as_array());
+    let child: [u8; 32] = core::array::from_fn(|i| if i == 0 { COUNTER.as_ref()[0] ^ 1 } else if i < 4 { COUNTER.as_ref()[i] } else { 1 });
+    let sol = |x, n| [k, x, [1, n, 0, 0], ZERO, ZERO, ZERO];
+    for (legs, paid, now, why) in [(1, 9, 12, None), (1, 10, 12, Some(355)), (0, 9, 5, None), (0, 9, 12, Some(341)), (1, 9, 5, Some(341))] {
+        let mut b = gone();
+        let left = marked(0, own, &at_count(3));
+        // As it was when the last batch settled, and as a leg of its own left it.
+        let [(old, o5), (new, o12)] = [5, 12].map(|n| state_of(6, &[sol(marked(0, own, &at_count(n)), LAMPORTS)]));
+        let away = marked(0, &BELOW, &[&child[..], own, &bytes(&left)[..]].concat());
+        let (s0, o0) = state_of(1, &[sol(away, 0), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, dg(&old[..32]), [1, LAMPORTS + 9, 0, 0]]]);
+        settled_at(&mut b, &s0, 3 * LAMPORTS);
+        b.vault_put(v::V_FROZEN, &[1]);
+        let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
+        let went = Went { paid, legs, commitment: dg(&new[..32]) };
+        b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
+        let there = if now == 5 { &o5[0] } else { &o12[0] };
+        let found = [&[1][..], &o0[0], &child[..], own, bytes(&left), &o0[1], &6u64.to_le_bytes(), there].concat();
+        let data = escaping(&found, None, &at_count(now));
+        // Another record than the instance's own is none of it.
+        let other = Address::new_from_array([0xBC; 32]);
+        b.put(other, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
+        assert!(escape(&mut b, data.clone(), &[other]).is_err());
+        let sent = escape(&mut b, data, &[record]);
+        if let Some(r) = why {
+            assert_eq!(sent, Err(Some(r)), "{legs} legs, {paid} paid, at {now}");
+            continue;
+        }
+        sent.unwrap();
+        assert_eq!(b.get(&record).data[8..], Went { paid: paid + LAMPORTS, ..went }.bytes());
+        fetch(&mut b).unwrap();
+        assert_eq!((b.get(&COUNTER).lamports, b.get(&COUNTER).data), (LAMPORTS, at_count(now)));
     }
 }
 

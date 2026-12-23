@@ -41,7 +41,7 @@
 
 use crate::claim_run::{BRIDGE, Key, Reader, Refused, TOKEN, TOKEN_2022, bytes, dg};
 use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, wide};
-use crate::wind_out;
+use crate::wind_out::{self, Went};
 use dsig_field::keccak::Sponge;
 
 pub const TAKE: u8 = 70;
@@ -244,8 +244,9 @@ impl<'a> System<'a> {
     }
 }
 
-/// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings; and what was paid out of one of them since the freeze, at
-/// `[PORT_SEED, vault, its name]` ([`Found`]).
+/// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings. The first is an account of the vault's ledger, and what
+/// leaves by it is counted where all that leaves that account is ([`crate::bridge_vault::WENT_SEED`]); what was paid out of one further down since the freeze, at `[PORT_SEED, vault,
+/// its name]` ([`Below`]).
 pub const MAX_BELOW: usize = 2;
 pub const PORT_SEED: &[u8; 8] = b"SSQPORTS";
 pub const PORT_LEN: usize = 16;
@@ -257,16 +258,28 @@ pub struct Found {
     /// The digest of it where it is, and all its lamports, with what somebody paid its places above.
     pub x: Dg,
     pub lamports: u64,
-    /// Each instance on the way: its name, which is of all those above it too, what the ledger it is settled on holds for it, and the lamports that
-    /// come out of it.
-    pub below: [(Dg, u64, u64); MAX_BELOW],
+    /// Each instance on the way.
+    pub below: [Below; MAX_BELOW],
     pub depth: usize,
+}
+
+/// An instance that an account went on into.
+#[derive(Clone, Copy, Default)]
+pub struct Below {
+    /// Of all those above it too.
+    pub name: Dg,
+    /// Its place in the ledger it is settled on.
+    pub place: u32,
+    /// What that ledger holds for it, and the lamports that come out of it.
+    pub port: u64,
+    pub amount: u64,
 }
 
 /// Find the account `key` that came down under `mark`, in the state `state` of the vault `vault`. Data: how many instances
 /// further down it is; [`wind_out::account`]'s of its record; then for each of those instances its address, whose the account was when it left and the digest it left with,
-/// `account`'s of the instance's record in the same state, how many entries it had taken in, and `account`'s of the record in its own state.
-pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, r: &mut Reader<'_>) -> Result<Found, Refused> {
+/// `account`'s of the instance's record in the same state, how many entries it had taken in, and `account`'s of the record in its own state. `went` is what left the first of
+/// them since the freeze: its own state is where that says it stands, for one that it went on from is not its any more.
+pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, went: Went, r: &mut Reader<'_>) -> Result<Found, Refused> {
     let depth = r.u8()? as usize;
     if depth > MAX_BELOW {
         return Err(Refused::Account);
@@ -277,7 +290,7 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, r: &mut
         if at != k || m[0] != 1 || m[1] >= LIMIT { Err(Refused::Account) } else { Ok((x, m[1])) }
     };
     let (mut x, lamports) = read(state, inbox, r)?;
-    let mut f = Found { place: k[0] as u32, x, lamports, below: [(ZERO, 0, 0); MAX_BELOW], depth };
+    let mut f = Found { place: k[0] as u32, x, lamports, below: [Below::default(); MAX_BELOW], depth };
     let (mut at, mut inbox, mut name) = ([0; 50], inbox, dg(vault));
     at.copy_from_slice(state);
     for i in 0..depth {
@@ -290,13 +303,13 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, r: &mut
         if c != dg(child) || !matches!(m[0], 5 | 6) {
             return Err(Refused::Account);
         }
-        (at, inbox) = (wide(&commitment), r.u64()?);
+        (at, inbox) = (wide(&if i == 0 { went.stands(&commitment) } else { commitment }), r.u64()?);
         let n;
         (x, n) = read(&at, inbox, r)?;
         name = chain_from(ZERO, &[name, c]);
-        f.below[i] = (name, if port[0] == 0 { 0 } else { port[1] }, 0);
+        f.below[i] = Below { name, place: c[0] as u32, port: if port[0] == 0 { 0 } else { port[1] }, amount: 0 };
         f.lamports = f.lamports.checked_add(n).ok_or(Refused::Amount)?;
-        f.below[..=i].iter_mut().for_each(|b| b.2 += n);
+        f.below[..=i].iter_mut().for_each(|b| b.amount += n);
     }
     f.x = x;
     Ok(f)

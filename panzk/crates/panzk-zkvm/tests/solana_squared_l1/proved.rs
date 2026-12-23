@@ -25,11 +25,9 @@ impl L1 {
     }
 
     fn leave(&mut self, place: u32, to: Address, data: &[u8], check: Pubkey) -> TransactionResult {
-        let chunk = place >> l1::ESCAPE_BITS;
-        let paid = Pubkey::find_program_address(&[l1::ESCAPE_SEED, self.vault.as_ref(), &chunk.to_le_bytes()], &PROGRAM).0;
         let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0;
         let accounts = vec![
-            AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(paid), rw(Pubkey::new_from_array(to)), ro(Pubkey::default()), ro(check), rw(went),
+            AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(went), rw(Pubkey::new_from_array(to)), ro(Pubkey::default()), ro(check),
         ];
         self.send_in(&[self.ix(accounts, [&[l1::ESCAPE][..], data].concat())], false, 1_000_000)
     }

@@ -9,6 +9,7 @@ use dsig_solana_wire::claim_run::{BRIDGE, bytes, dg};
 use dsig_solana_wire::crossing::*;
 use dsig_solana_wire::keccak::HostKeccak256 as H;
 use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, ZERO, carried, chain_from, compress, wide};
+use dsig_solana_wire::wind_out;
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -361,6 +362,28 @@ impl Net {
         self.vault_put(v::V_TAKEN, &taken.to_le_bytes());
     }
 
+    /// Where it is kept what left the account of a key at `key`.
+    fn went(&self, key: &[u8; 32]) -> Address {
+        at(&[v::WENT_SEED, self.vault.as_ref(), &(dg(key)[0] as u32).to_le_bytes()], &PROGRAM)
+    }
+
+    /// Alice has what is left of the lamports of the account at `key`, which is under her key and which `opening` opens, at `to`.
+    fn by_key(&mut self, key: &[u8; 32], opening: &[u8], to: Address) -> Result<u64, String> {
+        let m = wide(&wind_out::consent(self.vault.as_array(), &dg(key), to.as_array()));
+        let head: Vec<u8> = [16u16, 0xffff, 80, 0xffff, 112, m.len() as u16, 0xffff].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let signed = Instruction {
+            program_id: ED25519,
+            accounts: vec![],
+            data: [&[1, 0][..], &head, self.alice.sign_message(&m).as_ref(), self.alice.pubkey().as_ref(), &m].concat(),
+        };
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(self.went(key)), rw(to), ro(SYSTEM), ro(INSTRUCTIONS)];
+        let ix = Instruction { program_id: PROGRAM, accounts, data: [&[v::ESCAPE, wind_out::SIGNER][..], opening, &[0]].concat() };
+        self.svm.expire_blockhash();
+        let limit = Instruction { program_id: COMPUTE_BUDGET, accounts: vec![], data: [&[2][..], &1_400_000u32.to_le_bytes()].concat() };
+        let tx = Transaction::new_signed_with_payer(&[signed, limit, ix], Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
+        self.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| format!("{:?}", e.err))
+    }
+
     /// The same out of an account, after 5 bytes of something else, when a transaction has no room for it.
     fn escape(&mut self, mut data: Vec<u8>, ports: &[Address]) -> Result<u64, String> {
         let mut from = SYSTEM;
@@ -375,6 +398,47 @@ impl Net {
         let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(self.counter), rw(self.shell()), ro(SYSTEM), ro(from)];
         accounts.extend(ports.iter().map(|p| rw(*p)));
         self.send(PROGRAM, accounts, data)
+    }
+}
+
+/// `Ed25519SigVerify111111111111111111111111111` and `Sysvar1nstructions1111111111111111111111111`.
+const ED25519: Address = Address::new_from_array([
+    3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39, 244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0,
+]);
+const INSTRUCTIONS: Address = Address::new_from_array([
+    6, 167, 213, 23, 24, 123, 209, 102, 53, 218, 212, 4, 85, 253, 194, 192, 193, 36, 198, 143, 33, 86, 117, 165, 219, 186, 203, 95, 8, 0, 0, 0,
+]);
+
+/// An instance is one account of the ledger above it, with one port. What its key takes and what comes home from below it are out of that one port, in either order: two
+/// counts of it would pay it twice, the second time with what others have in the vault.
+#[test]
+fn an_instance_is_paid_out_of_once() {
+    const TO: Address = Address::new_from_array([0x77; 32]);
+    let (k, own) = (dg(COUNTER.as_ref()), COUNTERS.as_array());
+    let child: [u8; 32] = core::array::from_fn(|i| if i == 0 { COUNTER.as_ref()[0] ^ 1 } else if i < 4 { COUNTER.as_ref()[i] } else { 1 });
+    for (key_first, more) in [(true, 0), (false, 0), (false, 2_000_000)] {
+        let mut net = gone();
+        net.put(TO, SYSTEM, LAMPORTS, vec![]);
+        let (three, twelve) = (net.at_count(3), net.at_count(12));
+        let sol = |x, n| [k, x, [1, n, 0, 0], ZERO, ZERO, ZERO];
+        let away = marked(0, &BELOW, &[&child[..], own, &bytes(&marked(0, own, &three))[..]].concat());
+        // Whoever made the instance has its key, and says what its state is.
+        let vk = dg(&dsig_field::keccak::digest50_framed(b"solana-squared.vk.signer/v1", &[net.alice.pubkey().as_ref()])[..32]);
+        let (s1, o1) = state_of(6, &[sol(marked(0, own, &twelve), LAMPORTS)]);
+        let (s0, o0) = state_of(1, &[sol(away, 0), [dg(&child), vk, [5, 3, 0, 0], ZERO, dg(&s1[..32]), [1, LAMPORTS + more, 0, 0]]]);
+        // The vault has more: that is somebody else's.
+        net.settled_at(&s0, 3 * LAMPORTS);
+        net.vault_put(v::V_FROZEN, &[1]);
+        let found = [&[1][..], &o0[0], &child[..], own, bytes(&marked(0, own, &three)), &o0[1], &6u64.to_le_bytes(), &o1[0]].concat();
+        let port = net.went(&child);
+        let below = |net: &mut Net| net.escape(escaping(&found, None, &twelve), &[port]);
+        let by_key = |net: &mut Net| net.by_key(&child, &o0[1], TO);
+        let (first, second) = if key_first { (by_key(&mut net), below(&mut net)) } else { (below(&mut net), by_key(&mut net)) };
+        first.unwrap();
+        // The key has what is left, if anything is.
+        assert_eq!(second.is_ok(), more != 0, "{second:?}");
+        assert_eq!(word(&net.get(&net.vault).data, v::V_ESCAPED), LAMPORTS + more);
+        assert_eq!(net.get(&TO).lamports, LAMPORTS + if key_first { LAMPORTS } else { more });
     }
 }
 
@@ -400,8 +464,7 @@ fn a_dead_instance_gives_back_what_went_on_below_it() {
         let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
         let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
         let first = name_below(&dg(net.vault.as_ref()), &one);
-        let names = [first, name_below(&dg(&first), &two)];
-        let records = names.map(|n| at(&[PORT_SEED, net.vault.as_ref(), &n], &PROGRAM));
+        let records = [net.went(&one), at(&[PORT_SEED, net.vault.as_ref(), &name_below(&dg(&first), &two)], &PROGRAM)];
         let data = escaping(&found, None, &twelve);
         if !ok {
             refused(net.escape(data, &records), "InsufficientFunds");

@@ -132,7 +132,7 @@ theorem deposits_stay {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} (m : Mo
     (h : v.deposits[j]? = some x) : v'.deposits[j]? = some x := by
   cases m with
   | deposit back n live => exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h
-  | settle | claim | windOut | reclaim | escape | leave => exact h
+  | settle | claim | windOut | reclaim | escape | leave | home => exact h
 
 /-- **A record is for good.** -/
 theorem record_stays {a b : Desk'} (h : Then H Q N vault here terms R a b) {x : Dg × Outcome} (m : x ∈ a.records) : x ∈ b.records := by
@@ -283,7 +283,7 @@ theorem solver_takes_nothing_back {a d : Desk'} (o : Opened a) (h : Then H Q N v
     {ps : List (Dg × Nat)} {v' : Vault} (r : Moves H Q N vault now d.v ps v') (new : j ∈ v'.reclaimed) (old : j ∉ d.v.reclaimed) :
     Broken H Q ∨ ps = [(i.back, i.amount.toNat)] := by
   cases r with
-  | deposit | settle | claim | windOut | escape | leave => exact absurd new old
+  | deposit | settle | claim | windOut | escape | leave | home => exact absurd new old
   | reclaim i' to n' frozen untaken is =>
     rcases List.mem_cons.1 new with rfl | new
     · refine (filled_as_invoiced o h m n q).imp_right fun e => ?_

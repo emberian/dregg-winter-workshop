@@ -219,6 +219,34 @@ fn escaping() -> Case {
     Case { before: vec![], accounts, data: crossing::escaping(&[&[0][..], &opening[0]].concat(), None, &twelve), signers: vec![], from: Some(6), b }
 }
 
+/// Out of an instance further down, which was paid something and went on since the freeze.
+fn escaping_from_below() -> Case {
+    use dsig_solana_wire::claim_run::{bytes, dg};
+    use dsig_solana_wire::wind_out::Went;
+    let mut b = crossing::gone();
+    let own = crossing::COUNTERS.as_array();
+    let (key, twelve) = (dg(crossing::COUNTER.as_ref()), crossing::at_count(12));
+    let child: [u8; 32] = core::array::from_fn(|i| if i == 0 { crossing::COUNTER.as_ref()[0] ^ 1 } else if i < 4 { crossing::COUNTER.as_ref()[i] } else { 1 });
+    let (left, sol) = (marked(0, own, &crossing::at_count(3)), |x, n| [key, x, [1, n, 0, 0], ZERO, ZERO, ZERO]);
+    let (below, there) = crossing::state_of(6, &[sol(marked(0, own, &twelve), crossing::LAMPORTS)]);
+    let away = marked(0, &BELOW, &[&child[..], own, &bytes(&left)[..]].concat());
+    let (state, opening) = crossing::state_of(1, &[sol(away, 7), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, [8; 4], [1, 2 * crossing::LAMPORTS, 0, 0]]]);
+    crossing::settled_at(&mut b, &state, 3 * crossing::LAMPORTS);
+    b.vault_put(v::V_FROZEN, &[1]);
+    let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
+    let went = Went { paid: 9, legs: 1, commitment: dg(&below[..32]) };
+    b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
+    let found = [&[1][..], &opening[0], &child[..], own, bytes(&left), &opening[1], &6u64.to_le_bytes(), &there[0]].concat();
+    let whole = crossing::escaping(&found, None, &twelve);
+    // A transaction has no room for it: it is in an account.
+    let from = Address::new_from_array([0xBB; 32]);
+    b.put(from, SYSTEM, 100_000_000, whole[2..].to_vec());
+    let data = [&[ESCAPE, 1][..], &0u32.to_le_bytes(), &(whole.len() as u32 - 2).to_le_bytes()].concat();
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(from), rw(record)];
+    Case { before: vec![], accounts, data, signers: vec![], from: Some(6), b }
+}
+
 fn reclaiming() -> Case {
     let mut b = crossing::gone();
     b.vault_put(v::V_FROZEN, &[1]);
@@ -378,7 +406,7 @@ macro_rules! each {
 }
 mod each {
     use super::mutants;
-    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; reclaiming 700;
+    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; reclaiming 700;
         opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
         taking_a_check 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700; }
 }

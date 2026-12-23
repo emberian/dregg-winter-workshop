@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Accounts that go down to a vault's instance and come home ([`crate::crossing`], Lean `PanZk.Zkvm.AccountHomes`).
 
-use super::bridge::{CLAIM_DATA, Entry, deposit_of, draw, enqueue, frozen, leave_place, live, take_exit, vault_of};
+use super::bridge::{CLAIM_DATA, Entry, deposit_of, draw, enqueue, frozen, has_gone, leave_place, live, take_exit, vault_of, went};
 use super::*;
 use dsig_solana_accounts::credit;
 use crate::bridge_vault::{
     D_AMOUNT, D_INDEX, D_KIND, D_PAYER, V_AUTHORITY, V_DEPOSITED, V_DEPOSITS, V_ENTRIES, V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_RECLAIMED, V_STATE,
-    V_TAKEN, V_WINDOW, VAULT_LEN,
+    V_TAKEN, V_WINDOW, VAULT_LEN, WENT_LEN,
 };
 use crate::claim_run::{self, Reader, bytes, dg};
 use crate::crossing::*;
 use crate::ledger_run::{ACCOUNT, BACK as GIVEN_BACK};
 use crate::semvm::settle;
+use crate::wind_out::Went;
 use pinocchio::{
     Resize,
     sysvars::{Sysvar, get_sysvar, rent::Rent},
@@ -332,7 +333,7 @@ fn closed(shell: &mut AccountView, payer: &mut AccountView, lander: &mut Account
 /// itself in the instruction or in an account ([`brought`]), since a transaction has no room for three openings: [`find`]'s; whether its program there
 /// had given it to the bridge (1, and to go where) or not (0); then whose it is ([`owner_of`]) and its bytes ([`brought`]).
 /// Accounts: lander (signer), vault, the record of the places paid, the account, shell, system program, the account that has what is not in the instruction, and for each
-/// instance below the record of what was paid out of it; then the record that the accounts of a new owner cross, if it has one.
+/// instance below the record of what was paid out of it, which for the first is that of its account in the vault's ledger ([`went`]); then the record that the accounts of a new owner cross, if it has one.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [lander, vault, paid, key, shell, system, from, ports @ ..] = a else { return Err(BAD) };
@@ -347,7 +348,12 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let refused = |e: claim_run::Refused| ProgramError::Custom(e as u32);
     let from = from.try_borrow()?;
     let mut r = Reader(brought(&mut Reader(data), &from)?);
-    let f = find(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), key.address().as_array(), s.mark, &mut r).map_err(refused)?;
+    // Whether it is that record is asked below, when the instance is known.
+    let before = match ports.first() {
+        Some(p) if p.owned_by(id) && p.data_len() == WENT_LEN => Went::read(p.try_borrow()?[8..].try_into().expect("a record")),
+        _ => Went::default(),
+    };
+    let f = find(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), key.address().as_array(), s.mark, before, &mut r).map_err(refused)?;
     let to: Option<&[u8; 32]> = match r.u8().map_err(refused)? {
         0 => None,
         1 => Some(r.take(32).map_err(refused)?.try_into().expect("32 bytes")),
@@ -362,19 +368,25 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !f.is(s.mark, owner.as_array(), to, content) {
         return Err(DENIED);
     }
-    leave_place(id, lander, vault, paid, f.place, false)?;
+    leave_place(id, lander, vault, paid, f.place)?;
     // No more comes out of an instance below than the ledger it is settled on holds for it.
-    for (record, (name, port, amount)) in ports.iter_mut().zip(&f.below) {
-        let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(name)];
+    for (i, (record, b)) in ports.iter_mut().zip(&f.below).enumerate() {
+        if i == 0 {
+            // Its key may take what is held for it as well: there is one count.
+            let after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
+            has_gone(id, lander, vault, record, b.place, &after)?;
+            continue;
+        }
+        let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(&b.name)];
         if !record.owned_by(id) {
             create_pda_funded(id, lander, record, &seeds, PORT_LEN, PORT_LEN)?;
             record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
         } else if !is_at(record, &seeds, id) {
             return Err(STATE);
         }
-        let mut b = record.try_borrow_mut()?;
-        let sum = rd_u64(&b, 8).checked_add(*amount).filter(|n| n <= port).ok_or(SHORT)?;
-        put_u64(&mut b, 8, sum);
+        let mut r = record.try_borrow_mut()?;
+        let sum = rd_u64(&r, 8).checked_add(b.amount).filter(|n| *n <= b.port).ok_or(SHORT)?;
+        put_u64(&mut r, 8, sum);
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
     draw(vault, &v, V_ESCAPED, f.lamports, most)?;

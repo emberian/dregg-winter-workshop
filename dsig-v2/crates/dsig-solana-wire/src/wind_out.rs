@@ -65,7 +65,7 @@ pub const PROVED: u8 = 6;
 /// Slots from the one a proof is for until it is shown, at most (Lean `proofAge`): about an hour.
 pub const PROOF_AGE: u64 = 9_000;
 
-/// How far proofs have moved an account since the freeze: what it was paid, how many legs, and its commitment (Lean `out`, `legs`, `stand`).
+/// What left an account of a key since the freeze, by whatever way, how many legs proofs have moved it, and its commitment after the last of those (Lean `out`, `legs`, `stand`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Went {
     pub paid: u64,
@@ -76,6 +76,16 @@ pub struct Went {
 pub const WENT: usize = 48;
 
 impl Went {
+    /// The commitment that the account of the settled one `settled` stands at.
+    pub fn stands(&self, settled: &Dg) -> Dg {
+        if self.legs == 0 { *settled } else { self.commitment }
+    }
+
+    /// After `lamports` more left, of the `most` that there were.
+    pub fn less(self, lamports: u64, most: u64) -> Result<Self, Refused> {
+        Ok(Went { paid: self.paid.checked_add(lamports).filter(|n| *n <= most).ok_or(Refused::Amount)?, ..self })
+    }
+
     pub fn read(b: &[u8; WENT]) -> Self {
         let [paid, legs, a, b, c, d] = core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")));
         Went { paid, legs, commitment: [a, b, c, d] }
@@ -220,17 +230,18 @@ impl Escape {
         if !r.0.is_empty() {
             return Err(Refused::Shape);
         }
-        // Those leave whole.
-        if paid != 0 {
-            return Err(Refused::Amount);
-        }
-        Ok(Asked { holder, message: wide(&consent(vault, &self.key, to)), lamports: self.lamports })
+        Ok(Asked { holder, message: wide(&consent(vault, &self.key, to)), lamports: self.rest(paid)? })
+    }
+
+    /// All that is left of the account's lamports, of which `paid` left before.
+    pub fn rest(&self, paid: u64) -> Result<u64, Refused> {
+        self.lamports.checked_sub(paid).filter(|n| *n != 0).ok_or(Refused::Amount)
     }
 
     /// One leg of the account by a proof, in slot `now` of a vault that settled last in slot `settled`: the lamports `to` is paid, and where the account is then (Lean
-    /// `Moves.leave`). `went` is where it was, if it moved since the freeze. Data: its commitment after, the lamports it releases, the slot the proof is for. `check` are the
+    /// `Moves.leave`). `went` is what left it since the freeze. Data: its commitment after, the lamports it releases, the slot the proof is for. `check` are the
     /// words of a finished check. A leg may release nothing and only change the state.
-    pub fn leaves(&self, vault: &Key, to: &Key, went: Option<Went>, settled: u64, now: u64, data: &[u8], check: &[u64]) -> Result<(u64, Went), Refused> {
+    pub fn leaves(&self, vault: &Key, to: &Key, went: Went, settled: u64, now: u64, data: &[u8], check: &[u64]) -> Result<(u64, Went), Refused> {
         let mut r = Reader(data);
         let (after, lamports, at) = (r.dg()?, r.u64()?, r.u64()?);
         if self.by != PROVED || !r.0.is_empty() {
@@ -239,11 +250,10 @@ impl Escape {
         if at < settled || at > now || now - at > PROOF_AGE {
             return Err(Refused::State);
         }
-        let went = went.unwrap_or(Went { paid: 0, legs: 0, commitment: self.commitment });
-        let paid = went.paid.checked_add(lamports).filter(|n| *n <= self.lamports).ok_or(Refused::Amount)?;
+        let paid = went.less(lamports, self.lamports)?.paid;
         let slot = self.slot.checked_add(at - settled).ok_or(Refused::Amount)?;
         let nonce = self.nonce.wrapping_add(went.legs);
-        if !proves(check, &self.vk, &exit_leg(vault, &self.key, &self.vk, to, &went.commitment, &after, lamports, nonce, slot)) {
+        if !proves(check, &self.vk, &exit_leg(vault, &self.key, &self.vk, to, &went.stands(&self.commitment), &after, lamports, nonce, slot)) {
             return Err(Refused::Signature);
         }
         Ok((lamports, Went { paid, legs: went.legs + 1, commitment: after }))
@@ -375,6 +385,8 @@ mod tests {
         assert!(a.of(&vk, &PK) && !a.of(&vk, &TO));
         assert_eq!(e.asks(&VAULT, &TO, 0, &data(8)).err(), Some(Refused::Program));
         assert_eq!(stuck.asks(&VAULT, &TO, 0, &data(4)).err(), Some(Refused::Program));
+        // What is left when something left before, and nothing is not left.
+        assert_eq!(e.asks(&VAULT, &TO, 20, &d).map(|a| a.lamports), Ok(40));
         assert_eq!(e.asks(&VAULT, &TO, 60, &d).err(), Some(Refused::Amount));
     }
 
@@ -399,39 +411,42 @@ mod tests {
         let (settled, now) = (1_000, 5_000);
         let data = |after: &Dg, n: u64, at: u64| [&crate::ledger_run::bytes(after)[..], &n.to_le_bytes(), &at.to_le_bytes()].concat();
         let leg = |before: &Dg, after: &Dg, n: u64, nonce: u64, slot: u64| exit_leg(&VAULT, &e.key, &e.vk, &TO, before, after, n, nonce, slot);
+        // Accounts below it were paid 5 before its first leg, which is from the settled commitment all the same.
+        let paid_below = Went::default().less(5, 60).unwrap();
+        assert_eq!((paid_below.stands(&e.commitment), paid_below.less(56, 60)), (e.commitment, Err(Refused::Amount)));
         let (a, b, d) = ([1, 2, 3, 4], [5, 6, 7, 8], [9; 4]);
 
         // The proof is for slot 4,000 of Solana, 3,000 past the last settlement: the ledger's is then 3,100.
         let first = check(&book, DONE, &leg(&e.commitment, &a, 0, 7, 3_100));
-        let one = e.leaves(&VAULT, &TO, None, settled, now, &data(&a, 0, 4_000), &first).unwrap();
+        let one = e.leaves(&VAULT, &TO, Went::default(), settled, now, &data(&a, 0, 4_000), &first).unwrap();
         assert_eq!(one, (0, Went { paid: 0, legs: 1, commitment: a }));
         let second = check(&book, DONE, &leg(&a, &b, 45, 8, 3_100));
-        let two = e.leaves(&VAULT, &TO, Some(one.1), settled, now, &data(&b, 45, 4_000), &second).unwrap();
+        let two = e.leaves(&VAULT, &TO, one.1, settled, now, &data(&b, 45, 4_000), &second).unwrap();
         assert_eq!(two, (45, Went { paid: 45, legs: 2, commitment: b }));
         assert_eq!(Went::read(&two.1.bytes()), two.1);
         let third = |n| check(&book, DONE, &leg(&b, &d, n, 9, 3_100));
-        assert_eq!(e.leaves(&VAULT, &TO, Some(two.1), settled, now, &data(&d, 15, 4_000), &third(15)).unwrap().1.paid, 60);
-        assert_eq!(e.leaves(&VAULT, &TO, Some(two.1), settled, now, &data(&d, 16, 4_000), &third(16)), Err(Refused::Amount));
+        assert_eq!(e.leaves(&VAULT, &TO, two.1, settled, now, &data(&d, 15, 4_000), &third(15)).unwrap().1.paid, 60);
+        assert_eq!(e.leaves(&VAULT, &TO, two.1, settled, now, &data(&d, 16, 4_000), &third(16)), Err(Refused::Amount));
 
         let no = |vault: &Key, to: &Key, went, data: &[u8], check: &[u64]| e.leaves(vault, to, went, settled, now, data, check).unwrap_err();
         let paid = data(&b, 45, 4_000);
         // Shown again, to another, out of another vault, for another amount, state or slot.
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&a, 0, 4_000), &first), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(two.1), &paid, &second), Refused::Amount);
-        assert_eq!(no(&VAULT, &PK, Some(one.1), &paid, &second), Refused::Signature);
-        assert_eq!(no(&TO, &TO, Some(one.1), &paid, &second), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 46, 4_000), &second), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&d, 45, 4_000), &second), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 45, 4_001), &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &data(&a, 0, 4_000), &first), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, two.1, &paid, &second), Refused::Amount);
+        assert_eq!(no(&VAULT, &PK, one.1, &paid, &second), Refused::Signature);
+        assert_eq!(no(&TO, &TO, one.1, &paid, &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &data(&b, 46, 4_000), &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &data(&d, 45, 4_000), &second), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &data(&b, 45, 4_001), &second), Refused::Signature);
         // A check that is not finished, and one of another book.
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &check(&book, PROGRAM, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &check(&[5; 32], DONE, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
-        assert_eq!(no(&VAULT, &TO, Some(one.1), &paid, &second[..20]), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &paid, &check(&book, PROGRAM, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &paid, &check(&[5; 32], DONE, &leg(&a, &b, 45, 8, 3_100))), Refused::Signature);
+        assert_eq!(no(&VAULT, &TO, one.1, &paid, &second[..20]), Refused::Signature);
         // A slot before the last settlement, one to come, and one long past.
         for at in [settled - 1, now + 1] {
-            assert_eq!(no(&VAULT, &TO, Some(one.1), &data(&b, 45, at), &second), Refused::State);
+            assert_eq!(no(&VAULT, &TO, one.1, &data(&b, 45, at), &second), Refused::State);
         }
-        assert_eq!(e.leaves(&VAULT, &TO, Some(one.1), settled, 4_001 + PROOF_AGE, &paid, &second), Err(Refused::State));
-        assert!(e.leaves(&VAULT, &TO, Some(one.1), settled, 4_000 + PROOF_AGE, &paid, &second).is_ok());
+        assert_eq!(e.leaves(&VAULT, &TO, one.1, settled, 4_001 + PROOF_AGE, &paid, &second), Err(Refused::State));
+        assert!(e.leaves(&VAULT, &TO, one.1, settled, 4_000 + PROOF_AGE, &paid, &second).is_ok());
     }
 }
