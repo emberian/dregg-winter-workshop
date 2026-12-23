@@ -97,7 +97,7 @@ theorem All₂.getD_default {α β : Type} {R : α → β → Prop} {as : List �
   | nil => exact h0
   | cons h1 _ ih =>
     cases i with
-    | zr => exact h1
+    | zero => exact h1
     | succ i => exact ih i
 
 theorem addrSteps_spec {idxs : List V} {iv : List F.E} {zr : V} : ∀ (as : List (AddrAt F)) (s : St F), Inv S s → HoldsL S s idxs iv →
