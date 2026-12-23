@@ -184,23 +184,15 @@ theorem rec_exec (hb18 : IsRegion b sysRetSrc) (hb19 : IsRegion b recSrc) (hb20 
 
 /-! ## The transcript in the statement -/
 
-/-- **Cells with a tape's transcript are the tape's cells**, or the compression function has a collision. What
-the entry region hashes is `(first cell, number of cells)` of the header; the records are the verifier's. -/
+/-- **Cells with a tape's transcript are the tape's cells**, or two of the inputs compressed for them and for
+the tape collide. What the entry region hashes is `(first cell, number of cells)` of the header; the records are
+the verifier's. -/
 theorem tape_of_transcript {H : Dig → Dig → Dig} {init : Dig} {cs : List Cell} {tape : List CallRecord} {at_ : Word}
     (hc : CellsAt mem at_ cs) (l1 : cs.length < 2 ^ 64) (l2 : (tapeCells tape).length < 2 ^ 64)
     (h : H (chain H 0 init cs) (BitVec.ofNat 64 cs.length, domCalls, 0#64, 0#64) = transcript H init tape) :
-    (cs = tapeCells tape ∧ CellsAt mem at_ (tapeCells tape)) ∨ Collision H := by
-  unfold transcript at h
-  dsimp only at h
-  by_cases e : (chain H 0 init cs, ((BitVec.ofNat 64 cs.length, domCalls, 0#64, 0#64) : Dig)) =
-      (chain H 0 init (tapeCells tape), (BitVec.ofNat 64 (tapeCells tape).length, domCalls, 0#64, 0#64))
-  · obtain ⟨e1, e2⟩ := Prod.mk.inj e
-    have hl := ofNat_inj l1 l2 (Prod.mk.inj e2).1
-    refine (chain_binds 0 _ _ hl e1).imp (fun h => ?_) id
-    have := h.2
-    subst this
-    exact ⟨rfl, hc⟩
-  · exact .inr ⟨_, _, _, _, e, h⟩
+    (cs = tapeCells tape ∧ CellsAt mem at_ (tapeCells tape)) ∨
+      CollisionIn H (closedInputs H init cs ++ closedInputs H init (tapeCells tape)) :=
+  (closed_binds l1 l2 h).imp (fun e => ⟨e, e ▸ hc⟩) id
 
 /-- When the run ends with its next record at the last cell of the tape, no record is left. -/
 theorem tape_used {tape : List CallRecord} (hl : (tapeCells tape).length < 2 ^ 64) {at_ : Word}

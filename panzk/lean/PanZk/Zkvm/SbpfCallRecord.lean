@@ -17,7 +17,7 @@ statement about the record alone, proved outside the machine; for invocations it
 
 The tape is laid out in cells of two words (`CallRecord.cells`), and `transcript` is a hash chain over
 them, the chain `sbpf_code_hash` computes over the code. Two tapes with one transcript are equal, or give a
-collision of the compression function (`transcript_binds`), so a digest in the statement of a run
+collision among the inputs compressed for them (`transcript_binds`), so a digest in the statement of a run
 names the records the outside proof is about.
 -/
 
@@ -327,11 +327,28 @@ theorem tape_inj : ∀ {t u : List CallRecord}, (∀ r ∈ t, r.Small) → (∀ 
     obtain ⟨rfl, h'⟩ := CallRecord.cells_inj (ht r (List.mem_cons_self ..)) (hu q (List.mem_cons_self ..)) h
     rw [tape_inj (fun a ha => ht a (List.mem_cons_of_mem _ ha)) (fun a ha => hu a (List.mem_cons_of_mem _ ha)) h']
 
-/-- Two inputs of the compression function with one output. -/
-def Collision (H : Dig → Dig → Dig) : Prop := ∃ a b c d, (a, b) ≠ (c, d) ∧ H a b = H c d
+/-- What the chain from `d` at index `i` over `cs` compresses. -/
+def chainInputs (H : Dig → Dig → Dig) : Nat → Dig → List Cell → List (Dig × Dig)
+  | _, _, [] => []
+  | i, d, c :: cs =>
+    (d, (c.1, c.2, BitVec.ofNat 64 i, 1#64)) :: chainInputs H (i + 1) (H d (c.1, c.2, BitVec.ofNat 64 i, 1#64)) cs
+
+/-- What the digest of the cells `cs` compresses: the chain and the closing block with their number. -/
+def closedInputs (H : Dig → Dig → Dig) (init : Dig) (cs : List Cell) : List (Dig × Dig) :=
+  (chain H 0 init cs, (BitVec.ofNat 64 cs.length, domCalls, 0#64, 0#64)) :: chainInputs H 0 init cs
+
+/-- Two different inputs among `qs` that `H` compresses to one digest. -/
+def CollisionIn (H : Dig → Dig → Dig) (qs : List (Dig × Dig)) : Prop :=
+  ∃ p ∈ qs, ∃ q ∈ qs, p ≠ q ∧ H p.1 p.2 = H q.1 q.2
+
+theorem CollisionIn.mono {H : Dig → Dig → Dig} {qs qs' : List (Dig × Dig)} (h : CollisionIn H qs)
+    (hs : ∀ q ∈ qs, q ∈ qs') : CollisionIn H qs' := by
+  obtain ⟨p, hp, q, hq, hpq⟩ := h
+  exact ⟨p, hs p hp, q, hs q hq, hpq⟩
 
 theorem chain_binds {H : Dig → Dig → Dig} : ∀ {a b : List Cell} (i : Nat) (d e : Dig), a.length = b.length →
-    chain H i d a = chain H i e b → (d = e ∧ a = b) ∨ Collision H
+    chain H i d a = chain H i e b →
+    (d = e ∧ a = b) ∨ CollisionIn H (chainInputs H i d a ++ chainInputs H i e b)
   | [], [], _, _, _, _, h => .inl ⟨h, rfl⟩
   | [], _ :: _, _, _, _, h, _ => by cases h
   | _ :: _, [], _, _, _, h, _ => by cases h
@@ -341,24 +358,37 @@ theorem chain_binds {H : Dig → Dig → Dig} : ∀ {a b : List Cell} (i : Nat) 
     · by_cases same : (d, ((x.1, x.2, BitVec.ofNat 64 i, 1#64) : Dig)) = (e, (y.1, y.2, BitVec.ofNat 64 i, 1#64))
       · simp only [Prod.mk.injEq, and_true] at same
         exact .inl ⟨same.1, by rw [h2, Prod.ext same.2.1 same.2.2]⟩
-      · exact .inr ⟨_, _, _, _, same, h1⟩
-    · exact .inr c
+      · exact .inr ⟨_, List.mem_append_left _ List.mem_cons_self, _,
+          List.mem_append_right _ List.mem_cons_self, same, h1⟩
+    · refine .inr (c.mono fun q hq => ?_)
+      rcases List.mem_append.mp hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+      · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
 
-/-- **A transcript names its records**: two tapes with one transcript are the same tape, or give a
-collision of the compression function. -/
+/-- **A digest of cells names the cells**: two lists of cells with one closed digest are the same
+list, or two of the inputs compressed for them collide. -/
+theorem closed_binds {H : Dig → Dig → Dig} {init : Dig} {a b : List Cell} (la : a.length < 2 ^ 64)
+    (lb : b.length < 2 ^ 64)
+    (h : H (chain H 0 init a) (BitVec.ofNat 64 a.length, domCalls, 0#64, 0#64) =
+      H (chain H 0 init b) (BitVec.ofNat 64 b.length, domCalls, 0#64, 0#64)) :
+    a = b ∨ CollisionIn H (closedInputs H init a ++ closedInputs H init b) := by
+  by_cases e : (chain H 0 init a, ((BitVec.ofNat 64 a.length, domCalls, 0#64, 0#64) : Dig)) =
+      (chain H 0 init b, (BitVec.ofNat 64 b.length, domCalls, 0#64, 0#64))
+  · obtain ⟨e1, e2⟩ := Prod.mk.inj e
+    refine (chain_binds 0 _ _ (ofNat_inj la lb (Prod.mk.inj e2).1) e1).imp (·.2) fun c => c.mono fun q hq => ?_
+    rcases List.mem_append.mp hq with hq | hq
+    · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+    · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+  · exact .inr ⟨_, List.mem_append_left _ List.mem_cons_self, _,
+      List.mem_append_right _ List.mem_cons_self, e, h⟩
+
+/-- **A transcript names its records**: two tapes with one transcript are the same tape, or two of
+the inputs compressed for the two transcripts collide. -/
 theorem transcript_binds {H : Dig → Dig → Dig} {init : Dig} {t u : List CallRecord}
     (ht : ∀ r ∈ t, r.Small) (hu : ∀ r ∈ u, r.Small) (lt : (tapeCells t).length < 2 ^ 64)
     (lu : (tapeCells u).length < 2 ^ 64) (h : transcript H init t = transcript H init u) :
-    t = u ∨ Collision H := by
-  unfold transcript at h
-  dsimp only at h
-  by_cases e : (chain H 0 init (tapeCells t), ((BitVec.ofNat 64 (tapeCells t).length, domCalls, 0#64, 0#64) : Dig)) =
-      (chain H 0 init (tapeCells u), (BitVec.ofNat 64 (tapeCells u).length, domCalls, 0#64, 0#64))
-  · obtain ⟨e1, e2⟩ := Prod.mk.inj e
-    have hl := ofNat_inj lt lu (Prod.mk.inj e2).1
-    refine (chain_binds 0 _ _ hl e1).imp (fun h => ?_) id
-    exact tape_inj ht hu (List.append_cancel_right h.2)
-  · exact .inr ⟨_, _, _, _, e, h⟩
+    t = u ∨ CollisionIn H (closedInputs H init (tapeCells t) ++ closedInputs H init (tapeCells u)) :=
+  (closed_binds lt lu h).imp (fun h => tape_inj ht hu (List.append_cancel_right h)) id
 
 end PanZk.Zkvm.SbpfWordSem
 
