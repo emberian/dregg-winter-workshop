@@ -125,9 +125,6 @@ premise never established	Dsig.Emit.Aes128Gcm.IvEncoded
 premise never established	Dsig.Emit.Aes128Gcm.TagEncoded
 premise never established	Dsig.Emit.Aes128Gcm.XbEncoded
 premise never established	Dsig.Emit.DigestDestinationUnique
-premise never established	Dsig.Emit.Guardrail.Sound.ChainCommits
-premise never established	Dsig.Emit.Guardrail.Sound.SboxEnvOk
-premise never established	Dsig.Emit.Guardrail.Sound.ToolOneHot
 premise never established	Dsig.Emit.KripkeBoxDiaFrameWF
 premise never established	Dsig.Emit.MlDsa.PublicAHat
 premise never established	Dsig.Emit.MlDsa.PublicAResidue

@@ -137,8 +137,6 @@ import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
-import Dsig.Emit.GuardrailDescriptor
-import Dsig.Emit.GuardrailTurnSound
 import Dsig.Policy.GuardrailTree
 import Dsig.Emit.GuardrailSlab
 import Dsig.Emit.CertDescriptors

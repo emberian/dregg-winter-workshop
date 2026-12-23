@@ -168,7 +168,6 @@ reasons in prose and is kept in sync with them.
 | file:line | what | note |
 |---|---|---|
 | dsig-dark-coord/src/tape_loader.rs | pinned loader and composer of the Lean tapes and templates | it constructs the tape only from pinned bytes; with `proof.rs` it is the gate's `TAPE_HOME` (M1) |
-| dsig-dark-coord/src/poseidon2.rs:14-137 | native and MPC Poseidon2 | permutation evaluation, not rows. Same width, rate, S-box, rounds and matrices as `GuardrailDescriptor.lean`; constants come from a TurboSHAKE256 XOF stream (line 28) while Lean has 150 literals; item P1 binds the two |
 | dsig-hypergraph/src/shout_lookup.rs, row_sis.rs, optic_shout.rs | Shout read-checking, Ajtai commitment, the Optic + Shout prover | generic protocol / checker; the tables they check come from M7-M16 |
 | dsig-certs/src/{farkas_circuit, tropical_circuit, nfa_absence}.rs | witness fill | descriptors from `CertLpDescriptors.lean`/`CertDescriptors.lean`, loaded in `dsig-certs/src/pinned.rs` |
 | dsig-certs/src/atl_tropical.rs:27-85 | `StrictBelow`, `check_before_bound` | a native mirror of `Dsig.Piop.checkBeforeBound`, not a proved relation. Its doc says it was "renamed for the workspace Law #1 lexical gate"; the shape gate does not look at names, and the type is not constraint-shaped |
@@ -176,18 +175,10 @@ reasons in prose and is kept in sync with them.
 | dsig-calltree/src/descriptors.rs:8-13 | pinned loads of `calltree_{json,policy}.dsig.cbor` | emitted by `Dsig/CallTree/CallTree.lean` |
 | dsig-calltree/src/calltree.rs (`authorize`) | the public clauses of `Dsig.CallTree.Authorization.Authorized` | three comparisons named after the Lean fields; not a constraint system |
 | dsig-realcrypto/src/{sha256,aes128_gcm,p256_ecdsa}_circuit.rs | witness fill | descriptors loaded in `dsig-realcrypto/src/pinned.rs` |
-| dsig-agg/src/guardrail_envelope.rs | witness fill for `guardrail_{turn,genesis}.dsig.cbor` | emitted by `GuardrailDescriptor.lean` |
+| dsig-agg/src/guardrail_envelope.rs | trace of `guardrail_{turn,genesis}.slbc` | emitted by `GuardrailSlab.lean` |
 | dsig-spine, dsig-twist, dsig-compress, dsig-whir, dsig-lattice-pcs, dsig-binfield/src/pcs.rs | generic protocol / PCS machinery | — |
 
 ## Open items that are not moves
-
-* **P1 (Poseidon2 single source), closed.** `Dsig.Emit.Kat.poseidon2KatLines` writes the Lean
-  `roundConstants` (all 150) and `permuteNat` on four inputs (the shared KAT input, zero,
-  all-`(p - 1)`, a spread of large residues) into `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
-  `poseidon2::tests::round_constants_and_permutation_match_lean` checks the XOF-derived Rust
-  constants equal that list in application order and that every output limb matches. The Rust
-  constants are still derived by the XOF rather than read from Lean: two derivations bound by a
-  test, not one.
 
 * **Theorem-chain item 3 (PIOP verifier soundness against `Sat`), open for the hiding mode.**
   Done for `verify` (the non-hiding `verify_deferring`, no deferred columns): `piop_sound`

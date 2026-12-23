@@ -42,7 +42,6 @@ pub mod par;
 pub mod tile;
 #[cfg(feature = "alloc")]
 pub mod poly;
-pub mod poseidon2;
 pub mod rng;
 #[cfg(feature = "alloc")]
 pub mod sumcheck;
