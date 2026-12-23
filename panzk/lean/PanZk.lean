@@ -424,6 +424,7 @@ import PanZk.Zkvm.Samasika.Lock
 import PanZk.Zkvm.Samasika.ConsensusSound
 import PanZk.Zkvm.Samasika.Execution
 import PanZk.Zkvm.Samasika.Finality
+import PanZk.Zkvm.CrossInstanceAtomicCommit
 import PanZk.Zkvm.Samasika.DrawCount
 import PanZk.Zkvm.Samasika.SlotOdds
 import PanZk.Zkvm.Samasika.MarginOdds
