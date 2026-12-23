@@ -830,6 +830,17 @@ impl HolographicEnv {
         let cert_lvls = tmp.certify_levels()?;
         let cert_exprs = tmp.certify_exprs(&cert_lvls)?;
 
+        // Class 7 facts equate a constant with its value.
+        let unfoldings = f_words.chunks_exact(17).filter(|r| r[0] == 7).map(|r| {
+            let expr = |i: u64| tmp.exprs.get(i as usize).ok_or_else(|| ZoleanError::InvalidWitness("ZLFACE fact handle out of bounds".into()));
+            let ZoleanExprKind::Const { const_id, .. } = *expr(r[9])? else {
+                return Err(ZoleanError::InvalidWitness("ZLFACE unfolding of no constant".into()));
+            };
+            expr(r[10]).map(|_| (const_id, r[10] as u32))
+        });
+        if !unfoldings_end(&tmp.exprs, &unfoldings.collect::<Result<Vec<_>, _>>()?) {
+            return Err(ZoleanError::InvalidWitness("a ZLFACE definition unfolds to itself".into()));
+        }
         let mut env_entries: Vec<ZoleanEnvEntry> = Vec::with_capacity(f_words.len() / 17);
         let mut seen_ctors: BTreeSet<u64> = BTreeSet::new();
         for r in f_words.chunks_exact(17) {
@@ -919,6 +930,45 @@ impl HolographicEnv {
         }
         Ok(Self::build(env_entries))
     }
+}
+
+/// Whether every chain of definitions ends, for the definitions `(constant, value)` over `exprs`: what Lean
+/// `PanZk.ZkLean.EnvGrounded.Grounded` says of an environment. With `c` defined as `c + 1` the kernel's own rule would equate a number
+/// with its successor (`loop_joins`).
+fn unfoldings_end(exprs: &[ZoleanExprKind], defs: &[(u64, u32)]) -> bool {
+    let defined: BTreeSet<u64> = defs.iter().map(|d| d.0).collect();
+    // The definitions each definition mentions.
+    let mut open: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for &(c, value) in defs {
+        let (mut todo, mut seen) = (vec![value], BTreeSet::new());
+        let mentions = open.entry(c).or_default();
+        while let Some(e) = todo.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match exprs.get(e as usize) {
+                Some(ZoleanExprKind::Const { const_id, .. }) if defined.contains(const_id) => _ = mentions.insert(*const_id),
+                Some(ZoleanExprKind::App(a, b) | ZoleanExprKind::Lam(a, b) | ZoleanExprKind::ForallE(a, b)) => todo.extend([*a, *b]),
+                Some(ZoleanExprKind::LetE(a, b, c)) => todo.extend([*a, *b, *c]),
+                Some(ZoleanExprKind::Proj { expr, .. }) => todo.push(*expr),
+                _ => {}
+            }
+        }
+    }
+    // Settle those that mention only settled ones, until none is left or none can be.
+    while !open.is_empty() {
+        let settled: Vec<u64> = open.iter().filter(|(_, m)| m.is_empty()).map(|(c, _)| *c).collect();
+        if settled.is_empty() {
+            return false;
+        }
+        for c in &settled {
+            open.remove(c);
+        }
+        for m in open.values_mut() {
+            m.retain(|d| !settled.contains(d));
+        }
+    }
+    true
 }
 
 // ------------------------------------------------------------------------------------------------

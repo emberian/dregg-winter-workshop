@@ -3300,3 +3300,21 @@ fn zolean_seal_unified_canonical_ast_level_encoder_kat_parity() {
         assert_eq!(ae.is_ctor_nf, ((ce.mword >> 10) & 1) != 0, "expr {i} is_ctor_nf parity");
     }
 }
+
+/// An interface whose definitions go round is refused: Lean `PanZk.ZkLean.EnvGrounded.loop_joins`.
+#[test]
+fn an_interface_that_defines_a_constant_by_itself_is_refused() {
+    let expr = |tag: u64, d1: u64, a: u64, b: u64| [tag, d1, a, b, 0, 0, 0, 0, 0, 0];
+    let unfold = |c: u64, value: u64| {
+        let mut r = [0u64; 17];
+        (r[0], r[9], r[10]) = (7, c, value);
+        r
+    };
+    // The constants 2, 3 and 4, and `2 3`, `2 4`.
+    let exprs = [expr(3, 2, 0, 0), expr(3, 3, 0, 0), expr(3, 4, 0, 0), expr(4, 0, 0, 1), expr(4, 0, 0, 2)].concat();
+    let env = |facts: &[[u64; 17]]| HolographicEnv::from_zlface_tables(&[], &exprs, &facts.concat(), &BTreeSet::new());
+    // 3 := 2 4 and 4 := 2; then 3 := 2 3; then 3 := 2 4 and 4 := 2 3.
+    assert!(env(&[unfold(1, 4), unfold(2, 0)]).is_ok());
+    assert!(matches!(env(&[unfold(1, 3)]), Err(ZoleanError::InvalidWitness(m)) if m.contains("unfolds to itself")));
+    assert!(matches!(env(&[unfold(1, 4), unfold(2, 3)]), Err(ZoleanError::InvalidWitness(m)) if m.contains("unfolds to itself")));
+}
