@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use super::super::l1::ROOMS;
 use super::super::l1::tests::batch;
+use super::super::l1::{ROOMS, shape_is};
 use super::*;
 
 fn room(name: &str) -> Room {
@@ -43,9 +43,8 @@ fn sponge(words: &[u64], domain: u8) -> [u64; 25] {
 /// changed word that is absorbed changes every block drawn after it.
 #[test]
 fn the_streams_are_what_a_verifier_hashes() {
-    let shape = TableOpening { log_inv_rate: 4, final_vars: 6, grinding: 16, first_fold: 5, fold: 4 };
     for (name, n) in [("small", 1), ("large", 10)] {
-        let (p, _) = batch(n).prove_last_wire(LastOpening::paths(shape), &room(name).counts().unwrap(), [7; 32]).unwrap();
+        let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
         p.verify().unwrap();
         let (t, s) = (p.transcript().unwrap(), p.schedule().unwrap());
         let trees = p.opened(&t, &s).unwrap();
@@ -72,10 +71,10 @@ fn the_streams_are_what_a_verifier_hashes() {
         let place = |q: usize| t.squeezed.as_flattened()[s.places.0 + q] & ((1 << s.places.1) - 1);
         let (mut at, mut digests, dw) = (0, Vec::<Vec<u64>>::new(), s.digest);
         for c in &s.calls {
-            let (words, digest) = trees[at..][..c.words(dw) + dw].split_at(c.words(dw));
-            at += words.len() + dw;
+            let (words, state) = trees[at..][..c.words(dw) + DUPLEX_RATE].split_at(c.words(dw));
+            at += words.len() + DUPLEX_RATE;
             let domain = if matches!(c, TreeCall::Leaf { .. }) { 0x1A } else { 0x1B };
-            assert_eq!(sponge(words, domain)[..dw], *digest);
+            assert_eq!(sponge(words, domain)[..DUPLEX_RATE], *state);
             assert_eq!(c.permutations(dw), words.len() / DUPLEX_RATE + 1);
             match *c {
                 TreeCall::Canopy { tree, level, index, below } => {
@@ -88,8 +87,30 @@ fn the_streams_are_what_a_verifier_hashes() {
                     assert_eq!(words[dw * (place(query) >> bit & 1) as usize..][..dw], digests[below]);
                 }
             }
-            digests.push(digest.to_vec());
+            digests.push(state[..dw].to_vec());
         }
+        // The values the opening's program is given are the drawn words' bits.
+        let given = LastWireProof::given(&t, &s).unwrap();
+        let (bits, words) = (s.places.1, 3 * ((s.queries + 3) / 3));
+        assert_eq!(given.len(), words * bits + words / 3 * (64 - bits));
+        for w in 0..words {
+            let bit = |i: usize| if i < bits { given[bits * w + i][0] } else { given[bits * words + (64 - bits) * (w / 3) + i - bits][w % 3] };
+            assert_eq!((0..64).fold(0, |x, i| x | bit(i) << i), t.squeezed.as_flattened()[s.places.0 - 1 + w]);
+        }
+
+        // The third stream: the runs' claims, the statement's bits, and from a row of their own the values given.
+        let [absorbed, exposed, exports, words] = p.streams().unwrap();
+        assert_eq!((&absorbed, &exposed[..], &words), (&t.absorbed, t.squeezed.as_flattened(), &trees));
+        let claims = t.exports().0;
+        assert_eq!(exports[..claims.len()], claims);
+        let varying: Vec<u64> = (0..).zip(absorbed.windows(32).find(|w| w[4..8] == p.statement.pre_root).unwrap()).filter(|(i, _)| *i > 3 && *i != 10).map(|(_, w)| *w).collect();
+        for (i, w) in varying.iter().enumerate() {
+            let at = |b: usize| &exports[claims.len() + 4 * (64 * i + b)..][..4];
+            assert!((0..64).all(|b| *at(b) == [w >> b & 1, 0, 0, 0]));
+        }
+        let from = (claims.len() + 256 * varying.len()).next_multiple_of(25);
+        given.iter().enumerate().for_each(|(v, x)| assert_eq!(exports[from + 25 * (v / 8) + 3 * (v % 8)..][..3], *x));
+
         // The counts are the schedule's.
         let n = p.permutations().unwrap();
         assert_eq!((n.transcript(), n.trees()), (s.duplex.len(), s.calls.iter().map(|c| c.permutations(dw)).sum()));
@@ -102,8 +123,30 @@ fn the_streams_are_what_a_verifier_hashes() {
         other = p.clone();
         other.opening.shape.grinding += 1;
         assert!(other.verify().is_err());
-        println!("{name}: {n:?}, {} permutations; streams of {}, {}, {} words", n.total(), t.absorbed.len(), 17 * t.squeezed.len(), trees.len());
+        println!("{name}: {n:?}, {} permutations; streams of {}, {}, {}, {} words, the given values from {from}", n.total(), absorbed.len(), exposed.len(), exports.len(), words.len());
     }
+}
+
+/// The files the emitter reads are the rooms' (`<room>-last` beside the room's own). With `SSQ_L1_WRITE` set, write them.
+#[test]
+#[ignore = "the directories are not recorded yet"]
+fn the_shapes_are_the_rooms() {
+    for name in ["small", "large"] {
+        shape_is(&format!("{name}-last"), room(name).last_wire_files(LastOpening::ROOM).unwrap());
+    }
+}
+
+/// A proof in the room `large` as the files a last proof's prover reads, written to `SSQ_LAST_STREAMS`: each stream its length and its
+/// words, little-endian.
+#[test]
+#[ignore = "writes a file"]
+fn the_streams_of_a_proof_as_a_file() {
+    let (p, _) = batch(10).prove_last_wire(LastOpening::ROOM, &room("large").counts().unwrap(), [8; 32]).unwrap();
+    p.verify().unwrap();
+    let of = |s: Vec<u64>| (s.len() as u32).to_le_bytes().into_iter().chain(s.iter().flat_map(|w| w.to_le_bytes())).collect::<Vec<u8>>();
+    let streams = p.streams().unwrap();
+    println!("streams of {:?} words", streams.each_ref().map(Vec::len));
+    std::fs::write(std::env::var_os("SSQ_LAST_STREAMS").expect("a file to write"), streams.map(of).concat()).unwrap();
 }
 
 fn listed<const N: usize>(var: &str, default: &str) -> Vec<[usize; N]> {
@@ -116,7 +159,8 @@ fn shaped([log_inv_rate, grinding, final_vars, first_fold, fold]: [usize; 5]) ->
 }
 
 /// The trees' permutations and the values a verifier folds, for a table of `2^LAST_WIRE_VARS` bits, under every shape of opening: no
-/// proof is made. For each rate and grinding, the least by permutations and what else is near it.
+/// proof is made. For each rate and grinding, the three least by rows, a permutation counted as 27 of them, a fold of a pair as one and a
+/// term of the last polynomial as one.
 #[test]
 #[ignore = "a survey; prints"]
 fn what_the_openings_of_a_table_hash() {
@@ -133,14 +177,15 @@ fn what_the_openings_of_a_table_hash() {
                         let last = 3 * ((1 << final_vars) + 1);
                         let opening = 12 + p.total_folds() + (last + 6usize).div_ceil(16) + final_vars - 1 + (2 + p.queries).div_ceil(17);
                         let folded: usize = p.queries * p.fold_schedule.iter().map(|k| (1 << k) - 1).sum::<usize>();
-                        all.push((n.trees() + opening, p.queries, p.fold_schedule.clone(), final_vars, n, folded, p.queries << final_vars));
+                        let rows = 27 * (n.trees() + opening) + folded + (p.queries << final_vars);
+                        all.push((rows, n.trees() + opening, p.queries, p.fold_schedule.clone(), final_vars, n, folded, p.queries << final_vars));
                     }
                 }
             }
-            all.sort_by_key(|a| (a.0, a.5));
-            all.dedup_by(|a, b| a.2 == b.2 && a.3 == b.3);
-            for (total, q, folds, final_vars, n, folded, last) in all.into_iter().take(3) {
-                println!("2^-{log_inv_rate} grinding {grinding}: {q} queries, folds {folds:?} final {final_vars}: {total} = {} leaves + {} nodes + {} canopies + {} transcript; {folded} folds, {last} terms of the last polynomial", n.leaves, n.nodes, n.canopies, total - n.trees());
+            all.sort_by_key(|a| (a.0, a.3.clone(), a.4));
+            all.dedup_by(|a, b| a.3 == b.3 && a.4 == b.4);
+            for (rows, total, q, folds, final_vars, n, folded, last) in all.into_iter().take(3) {
+                println!("2^-{log_inv_rate} grinding {grinding}: {q} queries, folds {folds:?} final {final_vars}: {rows} rows; {total} = {} leaves + {} nodes + {} canopies + {} transcript; {folded} folds, {last} terms of the last polynomial", n.leaves, n.nodes, n.canopies, total - n.trees());
             }
         }
     }

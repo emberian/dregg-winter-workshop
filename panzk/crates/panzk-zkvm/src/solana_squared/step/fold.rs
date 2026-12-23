@@ -19,7 +19,7 @@ use crate::sem_vm::{SemBinPcsPolicy, SemField, SemHidingPolicy, SemOutcome, SemP
 use crate::transparent_child::{EXPORT_WORDS, TransparentChild, TransparentChildTrace};
 
 /// The statement's first word past its length and the program's name in a child's header (Lean `emit`).
-const STATEMENT_AT: usize = 9;
+pub(super) const STATEMENT_AT: usize = 9;
 /// The words of a statement that differ between batches (Lean `varying`): every one but the entry, the
 /// arguments, the fuel limit and the outcome.
 const VARYING: [std::ops::Range<usize>; 2] = [4..10, 11..32];
