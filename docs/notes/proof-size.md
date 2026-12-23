@@ -65,6 +65,27 @@ same proved accounting (the affine combiner inside the Johnson radius: `Dsig.Con
 level that was priced on 2026-12-17 and set aside when time counted as much as bytes. Paths are merged already, the digests are as short as the
 target allows, and the fold schedule is the cost model's choice.
 
+Proved at other rates (`SSQ_L1_RATE`), same machine, eight threads:
+
+| Room | Rate, queries | Proof | Pieces | Proved in | Peak memory |
+|---|---|---|---|---|---|
+| `small` | `2^-6`, 38, today | 195,120 B | 55 | 0.8 to 1.1 s | |
+| | `2^-7`, 33 | 189,568 B | 53 | 1.4 s | 1.4 GB |
+| | `2^-8`, 29 | 184,512 B | 52 | 3.6 s | 1.7 GB |
+| `large` | `2^-6`, 38, today | 242,424 B | 68 | 7.7 s | |
+| | `2^-7`, 33 | 234,240 B | 66 | 15.7 s | 6.8 GB |
+| | `2^-8`, 29 | 228,000 B | 64 | 26.6 s | 4.9 GB |
+| `open` | `2^-6`, 38, today | 277,752 B | 78 | 8.1 s | |
+| | `2^-8`, 29 | 263,712 B | 74 | 16.0 s | 4.9 GB |
+| `claims` | `2^-4`, 58, today | 307,296 B | 86 | 1.5 s | |
+| | `2^-6`, 38 | 282,816 B | 79 | 2.8 s | 1.8 GB |
+| `huge` | `2^-4`, 58, today | 306,584 B | 86 | 8.1 to 9.5 s | |
+| | `2^-5`, 46 | 287,744 B | 80 | 11.1 s | 7.3 GB |
+| | `2^-6`, 38 | 275,104 B | 77 | 22.8 s | 5.4 GB |
+
+`claims` at `2^-6` is seven transactions for 1.3 s; it is a smaller table than `large`, which is already there. `huge` at `2^-5` is six for
+two or three seconds. Below `2^-6` each transaction costs seconds of proving.
+
 ## What is far from its floor
 
 **1. One value a column, where the check reads one combination: 26,952 bytes.** A lookup ends its index side by receiving the value of every
@@ -99,9 +120,9 @@ the transcript took a few messages earlier.
 A quarter to a third of every proof. With the opening's 14 KB as well, a `large` settlement would upload 45 pieces where it uploads 68.
 
 Looked for and not found: an opening sent twice (there is one table and one opening), paths that share nodes sent whole (they are merged), a
-query set a tree (one set walks every tree, and it is a count a tree that would be cheaper, above), digests wider than the target needs. `huge`,
-`claims` and `span` are still proved at rate `2^-4`, 58 queries; `2^-6` would take about a quarter off their trees, 28 to 49 KB (*estimate*), for a
-codeword of 8 GB and more. The Keccak GKR's 13.7 KB of lane values buy the verifier a linear layer it evaluates lane by lane; one value a round
+query set a tree (one set walks every tree, and it is a count a tree that would be cheaper, above), digests wider than the target needs. A rate
+chosen for the prover where bytes are paid for: `claims`, `huge` and `span` are proved at `2^-4`, and the table above has what `2^-6` and `2^-5`
+give the first two. The Keccak GKR's 13.7 KB of lane values buy the verifier a linear layer it evaluates lane by lane; one value a round
 would cost it products of public polynomials, which is the other thing L1 is short of.
 
 ## A batch's table, cell by cell
@@ -118,6 +139,10 @@ one; a batch smaller than its room pays for the room.
 | The arena: 74,976 words, of which the signatures are 63,488 | 4.8M | 2.5% |
 | Pointers and companions of the lookups | 8.0M | 4.2% |
 | Everything a batch is about: tick, deposit, begin, leg, exit, end, entry, halt | 1.6M | 0.8% |
+
+A lane of a region is about 1.15 words for each of its rows `A & B = C`: 393 words for the 338 rows of a leg, 138 for the 123 of a bit of a
+signature, 88 for the 77 of a step up the tree. A word operation is a word, 64 bits; a permutation is 3,200; a step up the ledger's tree with
+its hash and pointers 9,400; an action, some eighty such steps and its legs' signatures.
 
 **A transaction's signature is 96% of the table.** A leg is signed with a one-time key of 512 secrets, two a bit of the message (`step::Keys`). Its
 check takes one lane of `ssq_sig` a bit, and in it three permutations: the hash of the secret shown, and two to fold the pair's two hashes into the

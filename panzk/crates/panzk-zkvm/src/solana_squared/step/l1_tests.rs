@@ -281,17 +281,21 @@ fn a_proof_is_of_its_batch_and_its_target() {
 }
 
 /// What a proof for L1 is made of, a room at a time: the words of its transcript by part and by message, of its trees, and the bits of
-/// its table by segment, with the regions' lanes.
+/// its table by segment, with the regions' lanes. `SSQ_L1_ROOM` names one room (without it, every room but the largest) and `SSQ_L1_RATE`
+/// a rate other than the room's.
 #[test]
 #[ignore = "a survey; prints"]
 fn what_a_proof_is_made_of() {
-    // `SSQ_L1_ROOM` names one room; without it, every room but the largest.
     let only = std::env::var("SSQ_L1_ROOM").ok();
     for (name, room) in ROOMS.into_iter().filter(|(n, _)| only.as_deref().map_or(*n != "span", |o| o == *n)) {
         let counts = room.counts().unwrap();
         let b = room.full().unwrap();
         let acts = b.acts;
-        let opening = Opening1::of_room(name);
+        // `SSQ_L1_RATE` proves at another rate than the room's.
+        let mut opening = Opening1::of_room(name);
+        if let Some(r) = std::env::var("SSQ_L1_RATE").ok().and_then(|r| r.parse().ok()) {
+            opening.shape.log_inv_rate = r;
+        }
         let t = std::time::Instant::now();
         let (p, _) = b.prove_l1(opening, &counts, [1; 32]).unwrap();
         let proved = t.elapsed();
