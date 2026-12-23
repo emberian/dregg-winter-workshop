@@ -19,8 +19,8 @@ Two machines, one script:
   executable once for all the gates that name its tests, when it or its data changed. A target that does
   not compile costs its own gates only; for a library, the files its errors name (then its crate's
   directory) come from the last commit in which it compiled, and the verdict names each substitution.
-* hbox, thread batch: the same for the gates of class heavy, those that need the GPU and those that need
-  more memory than forge has.
+* hbox, thread batch: the same for the gates of class heavy, those that need the GPU, those of a feature
+  set and those that need more memory than forge has.
 * both, slow workers: gates of over 90 seconds and the heavy ones, one at a time, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
@@ -57,6 +57,7 @@ HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 13 if FORGE else 48                        # GB: the caps of the light runs together; forge has other tenants
+SLICE = "dwwinteg.slice"
 BUILD_MEM, BUILD_JOBS = ("17G", 12) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 90 * 60
@@ -219,12 +220,17 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
         time.sleep(60)
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
-             + (f'systemctl --user set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
+             + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
              'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; exit $rc')
     argv = ["swarm-build", "bash", "-c", inner, "_", cmd, str(logf)]
+    if FORGE:
+        # swarm-build needs root's user manager, which ends with the last login there. The same scope from the
+        # system manager, in a slice of the loop's own whose limit covers all of it (run() sets it).
+        argv = ["systemd-run", "--scope", "--quiet", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
+                "--", "nice", "-n", "15"] + argv[1:]
     if slot:
         argv = [f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", slot, "--jobs", str(jobs)] + argv
-    e = dict(os.environ, SWARM_MEM_MAX=mem, **(env or {}))
+    e = dict(os.environ, SWARM_MEM_MAX=mem, **({"SWARM_BUILD_INNER": "1"} if FORGE else {}), **(env or {}))
     t0 = time.time()
     with open(logf, "w") as out:
         p = subprocess.Popen(argv, cwd=cwd, env=e, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -681,7 +687,7 @@ def resolve(src, commit, g):
 # little optimisation; the field, hash and proof crates below them, where tests spend their time, keep
 # the test profile's.
 QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire",
-         "keygate", "keygate-broker", "keygate-core", "panzk-spined")
+         "panzk-spined")
 FAILED = re.compile(r"could not compile `([\w-]+)`(?: \((lib test|lib|bin|test|example|build script|bench)(?: \"([^\"]+)\")?(?: test)?\))?")
 
 
@@ -719,6 +725,8 @@ def build(src, commit, gates, d, crates, ws, last):
                                 BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
                                 "integ-build" if man == "Cargo.toml" else "integ-build2", BUILD_JOBS if man == "Cargo.toml" else 4, weight=400)
             secs, peak = secs + s, max(peak, pk)
+            if not Path(f"{lg}.json").exists():
+                raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
             for l in open(f"{lg}.json", errors="replace"):
                 if not l.startswith("{"):
                     continue
@@ -970,7 +978,7 @@ def batch_loop():
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
-            if pick and pick == last and not reqs:
+            if pick and pick == last and not reqs and not FORGE:
                 # Nothing new: one feature set, the one longest without a build.
                 sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
                 if sets and time.time() - S["wide"].get(sets[0], 0) > WIDE_S:
@@ -1025,9 +1033,9 @@ def batch(c, wide=None):
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
     # most once in WIDE_S, while no new commit is ready (one that is asked for goes with the ordinary ones).
-    # hbox takes what needs its memory or its GPU, forge the rest.
+    # hbox takes what needs its memory, its GPU or, for the builds of feature sets, its disk; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
-    big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or g["id"] in away) and not g.get("request")]
+    big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or g["features"] or g["id"] in away) and not g.get("request")]
     good = [g for g in good if g not in big] if FORGE else big
     with LOCK:
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
@@ -1301,7 +1309,11 @@ def run():
         if g.get("queued") and not (HEAVY_BINS / g["queued"].get("own", "-") / "sbf").is_dir():
             g.update(queued=False, exe=None)
     if FORGE:                                              # tools of its own, nothing of root's
-        os.environ |= {"HOME": str(ROOT / "home"), "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+        os.environ["HOME"] = str(ROOT / "home")
+        shutil.rmtree(ROOT / "tmp", ignore_errors=True)
+        (ROOT / "tmp").mkdir()
+        os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=20G", "MemorySwapMax=0"], check=True)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
