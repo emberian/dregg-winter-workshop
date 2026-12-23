@@ -20,7 +20,9 @@ public tables through one concatenated table with an identity column.
 
 `wregionToWeldRegion` lowers regions without memory, tables or witnesses to
 `Dsig.Hypergraph.Weld.Region`, whose circuits carry words of at most 59 bits;
-`wregionToWeldRegion_sound` says the runs agree. `Dsig.Compiler.WRegionOpt` simplifies regions.
+`wregionToWeldRegion_sound` says the runs agree. `Dsig.Compiler.WRegionOpt` simplifies regions,
+and `Dsig.Compiler.WRegionWord` takes them to the typed regions of `PanCatenaWeld`, whose word circuits
+(`PanZk.Zkvm.CatenaWord`) carry all 64 bits.
 -/
 
 namespace Dsig.Compiler.WRegion

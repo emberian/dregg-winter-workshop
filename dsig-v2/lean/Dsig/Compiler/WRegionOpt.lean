@@ -9,6 +9,7 @@ import Std.Data.HashMap
 * a word operation on constants becomes a constant, and operations with an identity or absorbing
   operand (`x + 0`, `x * 1`, `x & 0`, `x ^ x`, `(a < b) != 0`, ...) become their operand or a constant;
 * operands of commutative operations are put in one order, and `>`, `>=` are written as `<`, `<=`;
+* division, remainder and multiplication by a power of two become a shift or a mask;
 * a word operation equal to an earlier one in the same region is replaced by it;
 * a word operation nobody reads is dropped.
 
@@ -91,10 +92,12 @@ theorem evalWNode_toNode (k : Key) (ins : List WVal) (vals : List (List WVal)) (
 
 /-! ## Rewriting one key -/
 
-/-- The result of rewriting a key: another key, or a port that already holds the value. -/
+/-- The result of rewriting a key: another key, a port that already holds the value, or the bits of a
+port under a mask that still needs a node. -/
 inductive Out where
   | key (k : Key)
   | port (p : WPort)
+  | mask (p : WPort) (m : Word64)
 
 def zero : Out := .key (.const 0#64)
 
@@ -109,14 +112,31 @@ def before : WPort → WPort → Bool
   | .out _ _, .inp _ => false
   | .out n k, .out m l => n < m || (n == m && k < l)
 
+/-- `k` when `y = 2^k`. -/
+def log2? (y : Word64) : Option Nat :=
+  let k := y.toNat.log2
+  if k < 64 ∧ y = 1#64 <<< k then some k else none
+
 /-- `op a b` where `b` holds the constant `y`. -/
 def binConst (op : WBinOp) (a b : WPort) (y : Word64) : Out :=
   match op with
   | .add | .sub | .or | .xor => if y = 0#64 then .port a else .key (.bin op a b)
-  | .mul => if y = 1#64 then .port a else if y = 0#64 then zero else .key (.bin op a b)
+  | .mul =>
+    if y = 1#64 then .port a else if y = 0#64 then zero
+    else match log2? y with
+      | some k => .key (.shift .lsl a k)
+      | none => .key (.bin op a b)
   | .and => if y = BitVec.allOnes 64 then .port a else if y = 0#64 then zero else .key (.bin op a b)
-  | .udiv => if y = 1#64 then .port a else .key (.bin op a b)
-  | .urem => if y = 1#64 then zero else .key (.bin op a b)
+  | .udiv =>
+    if y = 1#64 then .port a
+    else match log2? y with
+      | some k => .key (.shift .lsr a k)
+      | none => .key (.bin op a b)
+  | .urem =>
+    if y = 1#64 then zero
+    else match log2? y with
+      | some _ => .mask a (y - 1#64)
+      | none => .key (.bin op a b)
 
 /-- `op a a`. -/
 def binSame (op : WBinOp) (a : WPort) : Out :=
@@ -174,6 +194,7 @@ def Out.Holds (g : WPort → Option WVal) (o : Out) (w : Word64) : Prop :=
   match o with
   | .key k => k.eval g = some w
   | .port p => g p = some (.w64 w)
+  | .mask p m => ∃ x, g p = some (.w64 x) ∧ x &&& m = w
 
 /-- `kn` names, for a port, a key that evaluates to the word on that port. -/
 def Knows (g : WPort → Option WVal) (kn : WPort → Option Key) : Prop :=
@@ -197,6 +218,42 @@ theorem eval_comm (op : WBinOp) (h : comm op = true) (x y : Word64) : op.eval x 
   · exact BitVec.or_comm x y
   · exact BitVec.xor_comm x y
 
+theorem log2?_spec {y : Word64} {k : Nat} (h : log2? y = some k) : k < 64 ∧ y = 1#64 <<< k := by
+  simp only [log2?, Option.ite_none_right_eq_some, Option.some.injEq] at h
+  obtain ⟨h1, rfl⟩ := h
+  exact h1
+
+theorem toNat_pow {k : Nat} (hk : k < 64) : (1#64 <<< k).toNat = 2 ^ k := by
+  rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  simp only [BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod, Nat.one_mul]
+  exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hk)
+
+theorem mul_pow (x : Word64) {k : Nat} (hk : k < 64) : x * 1#64 <<< k = x <<< k := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_mul, toNat_pow hk, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+
+theorem div_pow (x : Word64) {k : Nat} (hk : k < 64) : x / 1#64 <<< k = x >>> k := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_udiv, toNat_pow hk, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+
+theorem mod_pow (x : Word64) {k : Nat} (hk : k < 64) : x % 1#64 <<< k = x &&& (1#64 <<< k - 1#64) := by
+  apply BitVec.eq_of_toNat_eq
+  have hp : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) hk
+  have h1 : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+  have hs : (1#64 <<< k - 1#64).toNat = 2 ^ k - 1 := by
+    rw [BitVec.toNat_sub, toNat_pow hk]
+    simp only [BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod]
+    omega
+  rw [BitVec.toNat_umod, toNat_pow hk, BitVec.toNat_and, hs, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem pow_ne_zero {k : Nat} (hk : k < 64) : (1#64 <<< k == 0#64) = false := by
+  apply beq_false_of_ne
+  intro h
+  have := congrArg BitVec.toNat h
+  rw [toNat_pow hk] at this
+  have h1 : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+  simp at this
+
 theorem binConst_holds {g : WPort → Option WVal} (op : WBinOp) {a b : WPort} {x y : Word64}
     (ha : g a = some (.w64 x)) (hb : g b = some (.w64 y)) :
     (binConst op a b y).Holds g (op.eval x y) := by
@@ -207,9 +264,20 @@ theorem binConst_holds {g : WPort → Option WVal} (op : WBinOp) {a b : WPort} {
   have hm : (x % 1#64 : Word64) = 0#64 := by
     apply BitVec.eq_of_toNat_eq; simp
   have hn : x &&& BitVec.allOnes 64 = x := BitVec.and_allOnes
-  cases op <;> simp only [binConst] <;> (repeat' split) <;> (try exact hkey _) <;>
-    (rename_i h; subst h; simp only [Out.Holds, zero, Key.eval, ha, WBinOp.eval, hn]) <;>
-    simp [hd, hm]
+  have hl : ∀ k, log2? y = some k → k < 64 ∧ y = 1#64 <<< k := fun k h => log2?_spec h
+  cases op <;> simp only [binConst] <;> (repeat' split) <;> (try exact hkey _)
+  case h_1 k h =>
+    obtain ⟨hk, rfl⟩ := hl k h
+    simp [Out.Holds, Key.eval, ha, hk, WVal.asWord64, WShiftOp.eval, WBinOp.eval, mul_pow x hk]
+  case h_1 k h =>
+    obtain ⟨hk, rfl⟩ := hl k h
+    simp [Out.Holds, Key.eval, ha, hk, WVal.asWord64, WShiftOp.eval, WBinOp.eval, pow_ne_zero hk, div_pow x hk]
+  case h_1 k h =>
+    obtain ⟨hk, rfl⟩ := hl k h
+    exact ⟨x, ha, by simp only [WBinOp.eval, pow_ne_zero hk, Bool.false_eq_true, ↓reduceIte, mod_pow x hk]⟩
+  all_goals
+    rename_i h; subst h
+    simp only [Out.Holds, zero, Key.eval, ha, WBinOp.eval, hn] <;> simp [hd, hm]
 
 theorem binSame_holds {g : WPort → Option WVal} (op : WBinOp) {a : WPort} {x : Word64}
     (ha : g a = some (.w64 x)) : (binSame op a).Holds g (op.eval x x) := by
@@ -390,6 +458,17 @@ def State.intern (s : State) (k : Key) : State :=
   | some j => if s.keyAt (.out j 0) = some k then s.redirect (.port (.out j 0)) else s.push k.toNode 1
   | none => s.push k.toNode 1
 
+/-- Add a node that no old node stands for. -/
+def State.extra (s : State) (n : WNode) (arity : Nat) : State := { s.push n arity with moved := s.moved }
+
+/-- A port that holds `c`. -/
+def State.constPort (s : State) (c : Word64) : State × WPort :=
+  match s.seen[Key.const c]? with
+  | some j =>
+    if s.keyAt (.out j 0) = some (.const c) then (s, .out j 0)
+    else (s.extra (.const64 c) 1, .out s.nodes.size 0)
+  | none => (s.extra (.const64 c) 1, .out s.nodes.size 0)
+
 def Key.rename (s : State) (nIn : Nat) : Key → Option Key
   | .const c => some (.const c)
   | .bin op a b => (s.rename nIn a).bind fun a => (s.rename nIn b).map fun b => .bin op a b
@@ -408,6 +487,9 @@ def stepKey (nIn : Nat) (live : Bool) (k : Key) (s : State) : Option State :=
       match rewrite s.keyAt k with
       | .key k => s.intern k
       | .port p => s.redirect (.port p)
+      | .mask p m =>
+        let (s, c) := s.constPort m
+        s.intern (.bin .and p c)
   else if k.carries s nIn then some (s.redirect .dropped) else none
 
 /-- The number of outputs of a loop. -/
@@ -885,6 +967,23 @@ theorem Tracks.push (h : Tracks ins s ov nv) (n : WNode) (a : Nat) (us : List Wo
         obtain ⟨w, h1⟩ := hok
         exact ⟨w, getWVal_append _ h1⟩
 
+/-- Adding a node that no old node stands for. -/
+theorem Tracks.extra (h : Tracks ins s ov nv) (n : WNode) (a : Nat) (us : List Word64) (ha : a ≤ us.length)
+    (hk : ∀ k, n.key? = some k → ∃ w, us = [w] ∧ k.eval (getWVal ins nv) = some w) :
+    Tracks ins (s.extra n a) ov (nv ++ [us.map .w64]) := by
+  have hp := h.push n a us ha hk
+  refine ⟨h.ow, hp.nw, h.olen, hp.nlen, hp.alen, hp.arity, hp.knows, fun i m hm => ?_⟩
+  have hok := h.moved i m hm
+  cases m with
+  | node j =>
+    refine ⟨by have := hok.1; simp only [State.extra, State.push, Array.size_push]; omega, fun k => ?_⟩
+    rw [getWVal_other _ _ _ _ (by rw [h.nlen]; exact Nat.ne_of_lt hok.1)]
+    exact hok.2 k
+  | port p =>
+    obtain ⟨w, h1, h2⟩ := hok
+    exact ⟨w, h1, getWVal_append _ h2⟩
+  | dropped => exact hok
+
 /-- Recording an old word node without adding a new one. -/
 theorem Tracks.redirect (h : Tracks ins s ov nv) (m : Moved) (w : Word64)
     (hm : match m with
@@ -996,6 +1095,61 @@ theorem carries_key (h : Tracks ins s ov nv) {nIn : Nat} (hn : ins.length = nIn)
     obtain ⟨x, h1⟩ := h.carries hn hk.2
     exact ⟨op.eval x k, by simp [Key.eval, h1, hk.1, WVal.asWord64]⟩
 
+/-- `constPort` adds nodes that run and leave a port holding `c`. -/
+theorem constPort_step (act : Bool) (c : Word64) :
+    ∃ new, (s.constPort c).1.nodes.toList = s.nodes.toList ++ new ∧
+      ∀ ov nv, Tracks ins s ov nv → ∃ nv', (∀ st, evalWNodes new ins nv st act = some (nv', st)) ∧
+        Tracks ins (s.constPort c).1 ov nv' ∧ getWVal ins nv' (s.constPort c).2 = some (.w64 c) ∧
+        ∀ p v, getWVal ins nv p = some v → getWVal ins nv' p = some v := by
+  have hadd : ∃ new, (s.extra (.const64 c) 1).nodes.toList = s.nodes.toList ++ new ∧
+      ∀ ov nv, Tracks ins s ov nv → ∃ nv', (∀ st, evalWNodes new ins nv st act = some (nv', st)) ∧
+        Tracks ins (s.extra (.const64 c) 1) ov nv' ∧
+        getWVal ins nv' (.out s.nodes.size 0) = some (.w64 c) ∧
+        ∀ p v, getWVal ins nv p = some v → getWVal ins nv' p = some v := by
+    refine ⟨[.const64 c], by simp [State.extra, State.push], fun ov nv h => ⟨nv ++ [[.w64 c]], fun st => rfl, ?_, ?_, ?_⟩⟩
+    · refine h.extra (.const64 c) 1 [c] (Nat.le_refl _) (fun k hk => ⟨c, rfl, ?_⟩)
+      simp only [WNode.key?, Option.some.injEq] at hk
+      subst hk; rfl
+    · rw [← h.nlen, getWVal_new]; rfl
+    · exact fun p v hv => getWVal_append _ hv
+  simp only [State.constPort]
+  split
+  · split
+    · rename_i j _ hj
+      refine ⟨[], by simp, fun ov nv h => ⟨nv, fun st => rfl, h, ?_, fun p v hv => hv⟩⟩
+      obtain ⟨w, h1, h2⟩ := h.knows _ _ hj
+      simp only [Key.eval, Option.some.injEq] at h2
+      rw [h1, h2]
+    · exact hadd
+  · exact hadd
+
+/-- `intern k` records the old node as holding what `k` evaluates to. -/
+theorem intern_step (act : Bool) (k : Key) :
+    ∃ new, (s.intern k).nodes.toList = s.nodes.toList ++ new ∧
+      ∀ ov nv, Tracks ins s ov nv → ∀ w, k.eval (getWVal ins nv) = some w →
+        ∃ nv', (∀ st, evalWNodes new ins nv st act = some (nv', st)) ∧
+          Tracks ins (s.intern k) (ov ++ [[.w64 w]]) nv' := by
+  have hpush : ∃ new, (s.push k.toNode 1).nodes.toList = s.nodes.toList ++ new ∧
+      ∀ ov nv, Tracks ins s ov nv → ∀ w, k.eval (getWVal ins nv) = some w →
+        ∃ nv', (∀ st, evalWNodes new ins nv st act = some (nv', st)) ∧
+          Tracks ins (s.push k.toNode 1) (ov ++ [[.w64 w]]) nv' := by
+    refine ⟨[k.toNode], by simp [State.push], fun ov nv hi w hw => ⟨nv ++ [[.w64 w]], fun st => ?_, ?_⟩⟩
+    · simp only [evalWNodes, evalWNode_toNode, hw, Option.map_some]
+    · refine hi.push k.toNode 1 [w] (Nat.le_refl _) (fun k' hk' => ?_)
+      rw [key?_toNode, Option.some.injEq] at hk'
+      subst hk'
+      exact ⟨w, rfl, hw⟩
+  simp only [State.intern]
+  split
+  · split
+    · rename_i j _ hj
+      refine ⟨[], by simp [State.redirect], fun ov nv hi w hw => ⟨nv, fun st => rfl, hi.redirect _ w ?_⟩⟩
+      obtain ⟨u, h3, h4⟩ := hi.knows _ _ hj
+      rw [hw, Option.some.injEq] at h4
+      simp only [h3, h4]
+    · exact hpush
+  · exact hpush
+
 theorem Step.key {act : Bool} {nIn : Nat} (hn : ins.length = nIn) {live : Bool} {k : Key} {s' : State}
     (h : stepKey nIn live k s = some s') : Step ins act s s' [k.toNode] := by
   -- a state that records the old node without adding one
@@ -1020,34 +1174,30 @@ theorem Step.key {act : Bool} {nIn : Nat} (hn : ins.length = nIn) {live : Bool} 
       exact ⟨w, h1, rewrite_holds hi.knows k1 h2 hi.nw⟩
     split
     · rename_i k2 he
-      have hpush : Step ins act s (s.push k2.toNode 1) [k.toNode] := by
-        refine ⟨[k2.toNode], by simp [State.push], fun ov nv hi st => ?_⟩
-        obtain ⟨w, h1, h2⟩ := hrw ov nv hi
-        rw [he] at h2
-        simp only [Out.Holds] at h2
-        simp only [evalWNodes, evalWNode_toNode, h1, h2, Option.map_some]
-        refine ⟨_, rfl, hi.push k2.toNode 1 [w] (Nat.le_refl _) (fun k' hk' => ?_)⟩
-        rw [key?_toNode, Option.some.injEq] at hk'
-        subst hk'
-        exact ⟨w, rfl, h2⟩
-      simp only [State.intern]
-      split
-      · rename_i j _
-        split
-        · rename_i hj
-          refine hred _ (fun ov nv hi => ?_)
-          obtain ⟨w, h1, h2⟩ := hrw ov nv hi
-          rw [he] at h2
-          obtain ⟨u, h3, h4⟩ := hi.knows _ _ hj
-          simp only [Out.Holds, h4, Option.some.injEq] at h2
-          exact ⟨w, h1, by simp only [h3, h2]⟩
-        · exact hpush
-      · exact hpush
+      obtain ⟨new, h1, h2⟩ := intern_step (ins := ins) (s := s) act k2
+      refine ⟨new, h1, fun ov nv hi st => ?_⟩
+      obtain ⟨w, h3, h4⟩ := hrw ov nv hi
+      rw [he] at h4
+      obtain ⟨nv', h5, h6⟩ := h2 ov nv hi w h4
+      simp only [evalWNodes, evalWNode_toNode, h3, Option.map_some]
+      exact ⟨nv', h5 st, h6⟩
     · rename_i p he
       refine hred _ (fun ov nv hi => ?_)
       obtain ⟨w, h1, h2⟩ := hrw ov nv hi
       rw [he] at h2
       exact ⟨w, h1, h2⟩
+    · rename_i p m he
+      obtain ⟨n1, a1, a2⟩ := constPort_step (ins := ins) (s := s) act m
+      obtain ⟨n2, b1, b2⟩ := intern_step (ins := ins) (s := (s.constPort m).1) act (.bin .and p (s.constPort m).2)
+      refine ⟨n1 ++ n2, by rw [b1, a1, List.append_assoc], fun ov nv hi st => ?_⟩
+      obtain ⟨w, h3, h4⟩ := hrw ov nv hi
+      rw [he] at h4
+      obtain ⟨x, hx, hxw⟩ := h4
+      obtain ⟨nv1, c1, c2, c3, c4⟩ := a2 ov nv hi
+      obtain ⟨nv2, d1, d2⟩ := b2 ov nv1 c2 w
+        (by simp [Key.eval, c4 p _ hx, c3, WVal.asWord64, WBinOp.eval, hxw])
+      simp only [evalWNodes, evalWNode_toNode, h3, Option.map_some]
+      exact ⟨nv2, by rw [evalWNodes_append, c1 st]; exact d1 st, d2⟩
   · split at h
     · rename_i hc
       cases h

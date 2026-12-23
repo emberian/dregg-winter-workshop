@@ -261,7 +261,7 @@ pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError>
 /// so proving and verifying them starts no compiler process.
 pub const KERNEL_PINS_CBOR: &[u8] = include_bytes!("../descriptors/kernel_pins.dsig.cbor");
 /// `TurboSHAKE256(KERNEL_PINS_CBOR, 0x21, 32)`.
-pub const KERNEL_PINS_PIN: &str = "93a9961683bcfb877d53936a71a5a1b8b0f165787582d6aa1180bbec75c8f34e";
+pub const KERNEL_PINS_PIN: &str = "58121419d646dd52f2abdf6e57fc9dc5ac0c96808899de30cd4271ffe64b05e5";
 
 /// Names of pinned exchanges: `name -> (cmd, payload)`.
 fn name_slot() -> &'static Mutex<BTreeMap<String, (u8, Vec<u8>)>> {

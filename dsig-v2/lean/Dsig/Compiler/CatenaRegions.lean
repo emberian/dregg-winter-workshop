@@ -122,7 +122,7 @@ example : u64_max_swapped.run [18446744073709551615, 2] ≠ some [18446744073709
 
 /-- `stdlib.qwen35.tile.row` -/
 def tile_row : URegion :=
-  .seq (.seq (.seq (.seq (.seq (.seq (.wire 2 [0, 1]) (.seq (.wire 2 [0, 1]) (.par (.wire 2 [0, 1]) (.const 16)))) (.seq (.wire 3 [0, 1, 2]) (.par (.wire 3 [0, 1, 2]) (.const 2)))) (.seq (.wire 4 [0, 1, 2, 3, 0, 2]) (.par (.wire 4 [0, 1, 2, 3]) (.prim .div)))) (.seq (.wire 5 [0, 1, 2, 3, 4, 1, 3]) (.par (.wire 5 [0, 1, 2, 3, 4]) (.prim .mul)))) (.seq (.wire 6 [0, 1, 2, 3, 4, 5, 4, 5]) (.par (.wire 6 [0, 1, 2, 3, 4, 5]) (.prim .add)))) (.wire 7 [6])
+  .seq (.seq (.seq (.seq (.wire 2 [0, 1]) (.seq (.wire 2 [0, 1, 0, 0]) (.par (.wire 2 [0, 1]) (.prim (.lsr 4))))) (.seq (.wire 3 [0, 1, 2, 1, 1]) (.par (.wire 3 [0, 1, 2]) (.prim (.shl 1))))) (.seq (.wire 4 [0, 1, 2, 3, 2, 3]) (.par (.wire 4 [0, 1, 2, 3]) (.prim .add)))) (.wire 5 [4])
 
 example : checkShape tile_row = some (2, 1) := by decide
 example : tile_row.run [3, 5] = some [10] := by decide
@@ -134,7 +134,7 @@ example : tile_row.run [9223372036854775808, 9223372036854775808] = some [576460
 
 /-- `stdlib.qwen35.tile.col` -/
 def tile_col : URegion :=
-  .seq (.seq (.seq (.wire 2 [0, 1]) (.seq (.wire 2 [0, 1]) (.par (.wire 2 [0, 1]) (.const 16)))) (.seq (.wire 3 [0, 1, 2, 0, 2]) (.par (.wire 3 [0, 1, 2]) (.prim .rem)))) (.wire 4 [3])
+  .seq (.seq (.seq (.wire 2 [0, 1]) (.seq (.wire 2 [0, 1]) (.par (.wire 2 [0, 1]) (.const 15)))) (.seq (.wire 3 [0, 1, 2, 0, 2]) (.par (.wire 3 [0, 1, 2]) (.prim .and)))) (.wire 4 [3])
 
 example : checkShape tile_col = some (2, 1) := by decide
 example : tile_col.run [3, 5] = some [3] := by decide

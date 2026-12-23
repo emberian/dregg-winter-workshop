@@ -25,7 +25,7 @@ use dsig_catena::{CatenaProgram, catena_to_region, eval_u64, sources};
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::pancake_catena_weld::{
-    LORA_PARAMS, Node, Port, ProofSpec, Region, Val, WeldError, agentic_pipeline, fill_witness,
+    LORA_PARAMS, Node, PShift, Port, ProofSpec, Region, Val, WeldError, agentic_pipeline, fill_witness,
     layout, lower_region_to_circuit, packet_tag, pinned_region, pinned_region_circuit,
     prove_region, region_lean_term, region_witness, verify_region,
 };
@@ -562,9 +562,10 @@ fn edited_region_is_refused() {
     let k = edited
         .nodes
         .iter()
-        .position(|n| matches!(n, Node::Const(16)))
-        .expect("the tile row divides by the constant 16");
-    edited.nodes[k] = Node::Const(15);
+        .position(|n| matches!(n, Node::Shift(PShift::Lsr, _, 4)))
+        .expect("the tile row divides by 16, as a shift by 4");
+    let Node::Shift(_, x, _) = edited.nodes[k] else { unreachable!() };
+    edited.nodes[k] = Node::Shift(PShift::Lsr, x, 3);
     edited.check().unwrap();
 
     // Unseen valid region lowers, witnesses, proves, and verifies dynamically via `dsigc`.
@@ -579,7 +580,7 @@ fn edited_region_is_refused() {
         &mut XofRng::from_seed([0; 32]),
     )
     .unwrap();
-    assert_eq!(outs, vec![Val::W(30 / 15 + 10)]);
+    assert_eq!(outs, vec![Val::W(30 / 8 + 10)]);
     verify_region(&vc_edited, &ins, &outs, &proof, &mut Transcript::new(b"t")).unwrap();
     // Circuit binding: genuine verifier (divisor 16, output 11) rejects the edited proof.
     assert!(verify_region(&vc_genuine, &ins, &outs, &proof, &mut Transcript::new(b"t")).is_err());

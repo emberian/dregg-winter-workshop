@@ -106,6 +106,7 @@ import PanZk.Passkey.Sha256ArxChain
 import PanZk.Passkey.WebAuthnSlab
 import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.WordCompile
+import PanZk.Zkvm.CatenaWord
 import PanZk.Zkvm.AccountBirths
 import PanZk.Zkvm.ActivationChannel
 import PanZk.Zkvm.AskedData
@@ -166,10 +167,10 @@ import PanZk.Zkvm.SemVmHiddenTiled
 import PanZk.Zkvm.SemVmHiddenSponge
 import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
-import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
+import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
 import PanZk.Zkvm.SemVmHiddenTwist
@@ -178,6 +179,7 @@ import PanZk.Zkvm.HiddenWiring
 import PanZk.Zkvm.HiddenWordBits
 import PanZk.Zkvm.HiddenRowAlgebra
 import PanZk.Zkvm.HiddenRagged
+import PanZk.Zkvm.RaggedInner
 import PanZk.Zkvm.HiddenFinals
 import PanZk.Zkvm.HiddenWordRows
 import PanZk.Zkvm.HiddenSpongeProg
@@ -303,8 +305,7 @@ import PanZk.Pool.Pool5SpendSlabEmit
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.ZkTls.HkdfSha256Emit
-import PanZk.ZkTls.JsonStringByteEmit
-import PanZk.ZkTls.HttpHeaderValueEmit
+import PanZk.ZkTls.ByteClassEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Pool.NoteLedger
