@@ -1,4 +1,5 @@
 import Dsig.Digest50
+import Dsig.Prelude.CollisionIn
 import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.Authmesh
@@ -886,21 +887,13 @@ def PrivLeg.Opens (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l 
     (c : AuthCtx) (s : B.State) (o : B.Op) : Prop :=
   H s = l.before ∧ ∃ s', B.step c p s o = .accepted (s', l.deltas) ∧ H s' = l.after
 
-/-- The collision two different openings of one consumed commitment exhibit. -/
-def PrivLeg.collision {B : BushelSpec} {H : B.State → Digest50} {l : PrivLeg}
-    {s₁ s₂ : B.State} (h₁ : H s₁ = l.before) (h₂ : H s₂ = l.before) (hne : s₁ ≠ s₂) :
-    Dsig.Digest50.Collision H :=
-  ⟨s₁, s₂, hne, h₁.trans h₂.symm⟩
-
-/-- **Binding.** Two openings of the same private leg start from the same state, or they exhibit
-a collision of the commitment. -/
+/-- **Binding.** Two openings of the same private leg start from the same state, or those two
+states collide under the commitment. -/
 theorem privLeg_binding (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
     (c₁ c₂ : AuthCtx) (s₁ s₂ : B.State) (o₁ o₂ : B.Op)
     (h₁ : PrivLeg.Opens B H p l c₁ s₁ o₁) (h₂ : PrivLeg.Opens B H p l c₂ s₂ o₂) :
-    s₁ = s₂ ∨ Nonempty (Dsig.Digest50.Collision H) := by
-  by_cases he : s₁ = s₂
-  · exact .inl he
-  · exact .inr ⟨PrivLeg.collision h₁.1 h₂.1 he⟩
+    s₁ = s₂ ∨ Dsig.CollisionIn H [s₁, s₂] :=
+  Dsig.eq_or_collisionIn_pair (h₁.1.trans h₂.1.symm)
 
 /-- An opened private leg preserves its bushel's invariant. -/
 theorem privLeg_inv (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
@@ -1447,18 +1440,16 @@ theorem contestedPeerExit_stale_superseded {Opening : Type} (M : PeerExitModel O
   exact ite_eq_left ⟨hSigned', .inl hSeq, hFresh, hLog'⟩
 
 /-- **The payout is the committed value.** Two openings the anchor would pay the same cell on
-are the same opening, or they exhibit a collision of the salted leaf hash. -/
+are the same opening, or those two openings collide under the salted leaf hash. -/
 theorem contestedPeerExit_binding {Opening : Type} (M : PeerExitModel Opening)
     (clk₁ clk₂ : ContestedExitClock) (n₁ n₂ : Nat) (a : PeerAnchor) (g₁ g₂ : AuthCtx)
     (cell : Nat) (o₁ o₂ : Opening) (r₁ r₂ : PeerAnchor × AssetDelta)
     (h₁ : M.exitCell clk₁ n₁ a g₁ cell o₁ = some r₁)
     (h₂ : M.exitCell clk₂ n₂ a g₂ cell o₂ = some r₂) :
-    o₁ = o₂ ∨ Nonempty (Dsig.Digest50.Collision M.leafOf) := by
+    o₁ = o₂ ∨ Dsig.CollisionIn M.leafOf [o₁, o₂] := by
   have e₁ : M.leafOf o₁ = a.leaves cell := (PeerExitModel.exitCell_some h₁).1.2.2.2.2.1
   have e₂ : M.leafOf o₂ = a.leaves cell := (PeerExitModel.exitCell_some h₂).1.2.2.2.2.1
-  by_cases he : o₁ = o₂
-  · exact .inl he
-  · exact .inr ⟨⟨o₁, o₂, he, e₁.trans e₂.symm⟩⟩
+  exact Dsig.eq_or_collisionIn_pair (e₁.trans e₂.symm)
 
 /-- **A cell is paid once.** After a cell is paid, no call and no opening gets it paid again. -/
 theorem contestedPeerExit_once {Opening : Type} (M : PeerExitModel Opening)

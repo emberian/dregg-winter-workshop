@@ -153,9 +153,12 @@ theorem commitLeaf_duplicable (C : LeafCommit) (s : ValLeaf) :
     isDuplicableLeaf (commitLeaf C s) = s.isDuplicable := by
   cases s <;> rfl
 
-/-- Two different value leaves with the same commitment. -/
-def LeafCommit.Collision (C : LeafCommit) : Prop :=
-  ∃ s1 s2 : ValLeaf, s1 ≠ s2 ∧ commitLeaf C s1 = commitLeaf C s2
+/-- All value leaves hashed while computing `commitView C v`. -/
+def valLeaves : UmemValueTree → List ValLeaf
+  | .empty => []
+  | .hole => []
+  | .leaf s => [s]
+  | .branch l r => valLeaves l ++ valLeaves r
 
 /-- The hash-erased view (`UmemPcm.UmemView`) of a value tree: a `hole` stays a `hole`. -/
 def commitView (C : LeafCommit) : UmemValueTree → UmemView
@@ -390,7 +393,8 @@ theorem realizes_sensory (H : UmemHash) (C : LeafCommit) {v : UmemValueTree} {t 
 /-! ### Root binding -/
 
 theorem commitView_injective_or_collision (C : LeafCommit) :
-    ∀ (v1 v2 : UmemValueTree), commitView C v1 = commitView C v2 → v1 = v2 ∨ C.Collision
+    ∀ (v1 v2 : UmemValueTree), commitView C v1 = commitView C v2 →
+      v1 = v2 ∨ Dsig.CollisionIn (commitLeaf C) (valLeaves v1 ++ valLeaves v2)
   | .empty, v2, h => by cases v2 <;> simp [commitView] at h; exact .inl rfl
   | .hole, v2, h => by cases v2 <;> simp [commitView] at h; exact .inl rfl
   | .leaf s1, v2, h => by
@@ -400,7 +404,8 @@ theorem commitView_injective_or_collision (C : LeafCommit) :
       simp only [commitView, UmemView.leaf.injEq] at h
       by_cases hs : s1 = s2
       · exact .inl (by rw [hs])
-      · exact .inr ⟨s1, s2, hs, h⟩
+      · exact .inr ⟨s1, List.mem_append_left _ List.mem_cons_self,
+          s2, List.mem_append_right _ List.mem_cons_self, hs, h⟩
   | .branch l1 r1, v2, h => by
     cases v2 with
     | empty | hole | leaf _ => simp [commitView] at h
@@ -409,16 +414,26 @@ theorem commitView_injective_or_collision (C : LeafCommit) :
       rcases commitView_injective_or_collision C l1 l2 h.1 with hl | hc
       · rcases commitView_injective_or_collision C r1 r2 h.2 with hr | hc
         · exact .inl (by rw [hl, hr])
-        · exact .inr hc
-      · exact .inr hc
+        · exact .inr (hc.mono fun s hs => by
+            simp only [valLeaves, List.mem_append] at hs ⊢
+            rcases hs with hs | hs
+            · exact .inl (.inr hs)
+            · exact .inr (.inr hs))
+      · exact .inr (hc.mono fun s hs => by
+          simp only [valLeaves, List.mem_append] at hs ⊢
+          rcases hs with hs | hs
+          · exact .inl (.inl hs)
+          · exact .inr (.inl hs))
 
 /-- **Root binding.** A `Digest50` root on the spine determines the ideal memory it stands for:
-two fully opened trees with the same root realise the same value tree, or one of the two
-collision witnesses is in hand. -/
+two fully opened trees with the same root realise the same value tree, or two of the inputs
+hashed by `H.eval` on `(t1, t2)` or by `commitLeaf C` on `(v1, v2)` collide. -/
 theorem realizes_root_binding (H : UmemHash) (C : LeafCommit) {v1 v2 : UmemValueTree}
     {t1 t2 : UmemTree} (h1 : RealizesMem C v1 t1) (h2 : RealizesMem C v2 t2)
     (hu1 : t1.isUnblinded = true) (hu2 : t2.isUnblinded = true)
-    (hroot : t1.root H = t2.root H) : v1 = v2 ∨ H.Collision ∨ C.Collision := by
+    (hroot : t1.root H = t2.root H) :
+    v1 = v2 ∨ Dsig.CollisionIn H.eval (t1.hashInputs H ++ t2.hashInputs H) ∨
+      Dsig.CollisionIn (commitLeaf C) (valLeaves v1 ++ valLeaves v2) := by
   rcases UmemTree.unblinded_root_binding_or_collision H t1 t2 hu1 hu2 hroot with heq | hc
   · subst heq
     rcases commitView_injective_or_collision C v1 v2 (h1.symm.trans h2) with h | h
@@ -427,15 +442,19 @@ theorem realizes_root_binding (H : UmemHash) (C : LeafCommit) {v1 v2 : UmemValue
   · exact .inr (.inl hc)
 
 /-- Without binding the root says nothing: under a constant hash two different memories share
-a root. -/
+a root and their hash inputs collide. -/
 #tooth tooth_colliding_hash_breaks_root_binding :
     ∀ (C : LeafCommit) (d : Digest50),
       let H : UmemHash := ⟨d, fun _ => d, fun _ _ => d⟩
-      (UmemTree.leaf (commitLeaf C (.rw [1]))).root H =
-        (UmemTree.branch .empty .empty).root H ∧
-      (UmemValueTree.leaf (.rw [1])) ≠ .branch .empty .empty ∧ H.Collision := by
-  intro C d H
-  exact ⟨rfl, by simp, .inr (.inr (.inl ⟨.rwTwistPage 0 d, rfl⟩))⟩
+      let t1 : UmemTree := .leaf (commitLeaf C (.rw [1]))
+      let t2 : UmemTree := .branch .empty .empty
+      t1.root H = t2.root H ∧
+      (UmemValueTree.leaf (.rw [1])) ≠ .branch .empty .empty ∧
+      Dsig.CollisionIn H.eval (t1.hashInputs H ++ t2.hashInputs H) := by
+  intro C d H t1 t2
+  exact ⟨rfl, by simp,
+    .leaf (commitLeaf C (.rw [1])), List.mem_append_left _ List.mem_cons_self,
+    .branch d d, List.mem_append_right _ List.mem_cons_self, by simp, rfl⟩
 
 /-! ### Slices are `AuthGrant` budget slices -/
 

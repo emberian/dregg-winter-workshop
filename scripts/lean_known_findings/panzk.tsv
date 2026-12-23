@@ -38,7 +38,6 @@ premise never established	PanZk.Bushel.GuardedWallet.Policy.Fits
 premise never established	PanZk.Bushel.GuardedWallet.Tag.Fits
 premise never established	PanZk.Bushel.IConfluent.Lists
 premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin
-premise never established	PanZk.Bushel.MerkleCollision
 premise never established	PanZk.Bushel.MetaInv
 premise never established	PanZk.Bushel.MixedJoint.CommitsWithHooks
 premise never established	PanZk.Bushel.MixedJoint.ValidJoint
@@ -502,27 +501,6 @@ shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk
-shape[unlocated-collision]	PanZk.Bushel.BushelSpec.refusal_binding
-shape[unlocated-collision]	PanZk.Bushel.CapSys.capLogHead_binding
-shape[unlocated-collision]	PanZk.Bushel.PrefixUmem.UmemTree.unblinded_root_binding_or_collision
-shape[unlocated-collision]	PanZk.Bushel.ProofRepository.inherited
-shape[unlocated-collision]	PanZk.Bushel.RefinementContract.commitView_injective_or_collision
-shape[unlocated-collision]	PanZk.Bushel.RefinementContract.realizes_root_binding
-shape[unlocated-collision]	PanZk.Bushel.SaltedLeafSlab.cellOpTurn_sound
-shape[unlocated-collision]	PanZk.Bushel.StateLayout.open_binding
-shape[unlocated-collision]	PanZk.Bushel.Voice.digest_said
-shape[unlocated-collision]	PanZk.Bushel.contestedPeerExit_binding
-shape[unlocated-collision]	PanZk.Bushel.mfold_binding
-shape[unlocated-collision]	PanZk.Bushel.peer_turn_after_sync_accepted
-shape[unlocated-collision]	PanZk.Bushel.privLeg_binding
-shape[unlocated-collision]	PanZk.Bushel.publicLeafDeltas_reconstruct_all_paths
-shape[unlocated-collision]	PanZk.Bushel.saltedCellTurn_sound
-shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_wprg_merkle_sound
-shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_wprg_reject_sound
-shape[unlocated-collision]	PanZk.Bushel.sparseBushelOp_zk_turn_sound
-shape[unlocated-collision]	PanZk.Bushel.updateFields_sound
-shape[unlocated-collision]	PanZk.Bushel.updateFields_sound_head
-shape[unlocated-collision]	PanZk.Bushel.verifyOpens_sound
 shape[unlocated-collision]	PanZk.Solana.AccountMap.open_write
 shape[unlocated-collision]	PanZk.Solana.AccountMap.path_sound
 shape[unlocated-collision]	PanZk.Solana.Blake3.Tree.root_binds
@@ -559,8 +537,6 @@ shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed
 shape[unlocated-collision]	PanZk.WitnessedCall.Run.run_sealed_chain
 shape[unlocated-collision]	PanZk.WitnessedCall.Run.sealed_carried
 shape[unlocated-collision]	PanZk.ZkLean.SemVmBookSound.spongeCollisionFree_or_collision
-shape[unlocated-collision]	PanZk.Zkvm.CycleSound.checked_tree
-shape[unlocated-collision]	PanZk.Zkvm.HiddenAdjacent.bad_cases
 shape[unlocated-collision]	Solana.AlpenglowBlock.above_binds
 shape[unlocated-collision]	Solana.AlpenglowBlock.alpenglow_safe
 shape[unlocated-collision]	Solana.AlpenglowBlock.binding

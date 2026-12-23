@@ -1,3 +1,4 @@
+import Dsig.Prelude.CollisionIn
 import PanZk.Bushel.Authmesh
 import Dsig.Tactics.StdAxioms
 
@@ -769,17 +770,21 @@ def capLogHead {D : Type} (chain : D → CapLogEntry D → D) (init : D) :
   | [] => init
   | e :: rest => capLogHead chain (chain init e) rest
 
-/-- A collision in the hash-chain compression function `chain`. -/
-def ChainCollision {D : Type} (chain : D → CapLogEntry D → D) : Prop :=
-  ∃ h₁ e₁ h₂ e₂, (h₁ ≠ h₂ ∨ e₁ ≠ e₂) ∧ chain h₁ e₁ = chain h₂ e₂
+/-- The `(accumulator, entry)` pairs compressed while computing `capLogHead chain init l`. -/
+def capLogInputs {D : Type} (chain : D → CapLogEntry D → D) (init : D) :
+    List (CapLogEntry D) → List (D × CapLogEntry D)
+  | [] => []
+  | e :: rest => (init, e) :: capLogInputs chain (chain init e) rest
 
 /-- Hash-chained capability log binding: two distinct same-length logs with the same
-hash-chain head exhibit a concrete `ChainCollision` (zero injectivity assumptions). -/
+hash-chain head exhibit a collision among the `(accumulator, entry)` pairs compressed for them. -/
 theorem capLogHead_binding {D : Type} (chain : D → CapLogEntry D → D) :
     ∀ (l₁ l₂ : List (CapLogEntry D)) (h₁ h₂ : D),
       l₁.length = l₂.length →
       capLogHead chain h₁ l₁ = capLogHead chain h₂ l₂ →
-      (h₁ = h₂ ∧ l₁ = l₂) ∨ ChainCollision chain
+      (h₁ = h₂ ∧ l₁ = l₂) ∨
+        Dsig.CollisionIn (fun p => chain p.1 p.2)
+          (capLogInputs chain h₁ l₁ ++ capLogInputs chain h₂ l₂)
   | [], [], h₁, h₂, _, heq => .inl ⟨heq, rfl⟩
   | [], _ :: _, _, _, hlen, _ => by simp at hlen
   | _ :: _, [], _, _, hlen, _ => by simp at hlen
@@ -787,14 +792,15 @@ theorem capLogHead_binding {D : Type} (chain : D → CapLogEntry D → D) :
     have hlen' : r₁.length = r₂.length := by simpa using hlen
     rcases capLogHead_binding chain r₁ r₂ (chain h₁ e₁) (chain h₂ e₂) hlen' heq with
       ⟨hch, htail⟩ | hcol
-    · by_cases hp : h₁ = h₂ ∧ e₁ = e₂
-      · exact .inl ⟨hp.1, by rw [hp.2, htail]⟩
-      · have hne : h₁ ≠ h₂ ∨ e₁ ≠ e₂ := by
-          by_cases hh : h₁ = h₂
-          · exact .inr fun he => hp ⟨hh, he⟩
-          · exact .inl hh
-        exact .inr ⟨h₁, e₁, h₂, e₂, hne, hch⟩
-    · exact .inr hcol
+    · by_cases hp : (h₁, e₁) = (h₂, e₂)
+      · obtain ⟨hh, he⟩ := Prod.mk.inj hp
+        exact .inl ⟨hh, by rw [he, htail]⟩
+      · exact .inr ⟨(h₁, e₁), List.mem_append_left _ List.mem_cons_self,
+          (h₂, e₂), List.mem_append_right _ List.mem_cons_self, hp, hch⟩
+    · exact .inr (hcol.mono fun p hp => by
+        rcases List.mem_append.mp hp with hp | hp
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hp)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hp))
 
 end CapSys
 

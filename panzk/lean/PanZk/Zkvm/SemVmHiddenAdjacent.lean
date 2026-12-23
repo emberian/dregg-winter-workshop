@@ -1261,7 +1261,7 @@ theorem bad_cases (V : Nat → R) (nv : Nat) (G : Geo) (pv : Nat) (τb γ ρf : 
       (∀ h ∈ hs, h.WF G) → (∀ gh ∈ ghs, gh.P ≤ 2 ^ pv) →
       svVals sv hs o ≠ ghs.map (fun gh => gh.trueVals pv G.m τb γ ρf) →
       (∃ c ∈ laneClaims τb γ (ρf.take pv) (ρf.drop pv) hs o, sv c.i ≠ laneTruth V nv G c) ∨
-      (∃ q, ∃ hq : q < hs.length, ∃ ent, hs[q].src = .pub ent ∧
+      (∃ q, q < hs.length ∧ ∃ hq : q < hs.length, ∃ ent, hs[q].src = .pub ent ∧
         sv (o + sumVals (hs.take q) + 2) ≠ pubN τb γ (ρf.drop pv) hs[q].tgt ent) ∨
       (∃ q, ∃ hq : q < hs.length, ∃ g', hs[q].src = .seg g' ∧ (∀ r, hs[q].tgt = .row r → r < 2 ^ g'.m) ∧
         sv (o + sumVals (hs.take q) + 2) ≠ segTrue V nv τb γ (ρf.drop pv) hs[q] g')
@@ -1275,9 +1275,9 @@ theorem bad_cases (V : Nat → R) (nv : Nat) (G : Geo) (pv : Nat) (τb γ ρf : 
         intro heq; apply hne; simp only [svVals, List.map_cons]; rw [hhead, heq]
       rcases bad_cases V nv G pv τb γ ρf hτb hpt sv hs ghs (o + h.vals) hrest
           (fun h' hh' => hwf h' (List.mem_cons_of_mem _ hh')) (fun g' hg' => hP g' (List.mem_cons_of_mem _ hg'))
-          htail with ⟨c, hc, hcne⟩ | ⟨q, hq, ent, hsrc, hq'⟩ | ⟨q, hq, g', hsrc, hrow, hq'⟩
+          htail with ⟨c, hc, hcne⟩ | ⟨q, _, hq, ent, hsrc, hq'⟩ | ⟨q, hq, g', hsrc, hrow, hq'⟩
       · exact Or.inl ⟨c, List.mem_append_right _ hc, hcne⟩
-      · refine Or.inr (Or.inl ⟨q + 1, by simpa using hq, ent, by simpa using hsrc, ?_⟩)
+      · refine Or.inr (Or.inl ⟨q + 1, by simpa using hq, by simpa using hq, ent, by simpa using hsrc, ?_⟩)
         simpa [List.take_succ_cons, sumVals, Nat.add_assoc] using hq'
       · refine Or.inr (Or.inr ⟨q + 1, by simpa using hq, g', by simpa using hsrc, by simpa using hrow, ?_⟩)
         simpa [List.take_succ_cons, sumVals, Nat.add_assoc] using hq'
@@ -1334,7 +1334,7 @@ theorem bad_cases (V : Nat → R) (nv : Nat) (G : Geo) (pv : Nat) (τb γ ρf : 
               hwfs.1 hwfs.2 τb γ hτb ρf hpt]
             exact e
           | pub ent =>
-            refine Or.inr (Or.inl ⟨0, by simp, ent, hsrc, ?_⟩)
+            refine Or.inr (Or.inl ⟨0, by simp, by simp, ent, hsrc, ?_⟩)
             intro e
             apply e3
             simp only [List.take_zero, sumVals, Nat.add_zero] at e
@@ -1450,7 +1450,7 @@ theorem groupProg_bad (h2 : Char2 R) (hS : S.Nodup) (node : Nat → R) (h0 : nod
   have hci := laneClaims_lt τb γ (ρf.take G.pv) (ρf.drop G.pv) G.hosts (env ++ ext).length
   have hlen : (env ++ ext).length + sumVals G.hosts + wts G.hosts = env2.length := by omega
   rcases bad_cases V nv G.g G.pv τb γ ρf hτb hρl _ G.hosts ghs _ hhold hwf hP hsv with
-    ⟨c, hc, hcne⟩ | ⟨q, hq, ent, hsrc, hne⟩ | ⟨q, hq, g', hsrc, hrow, hne⟩
+    ⟨c, hc, hcne⟩ | ⟨q, _, hq, ent, hsrc, hne⟩ | ⟨q, hq, g', hsrc, hrow, hne⟩
   · refine pubProg_any _ _ _ ?_ _ _
     rw [hlen]
     refine Bound.mono (laneProg_bad h2 hS node h0 h1 hnd3 nv G.g V hQ _ _ _ env2

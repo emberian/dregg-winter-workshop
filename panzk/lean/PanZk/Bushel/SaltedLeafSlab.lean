@@ -211,8 +211,11 @@ theorem cellOpTurn_sound (node : List (BitVec 64) → List (BitVec 64) → List 
     (hsat : cellOpLeg.Sat pubIo wit) (hpub : pubIo.take 2 = [debit, credit])
     (hver : saltedSparseVerify node d (mroot id node d (leafDigests cellLeafHash w salt))
       [(k, (pubIo.take 9).drop 2, pubIo.drop 9, path)] = some postRoot) :
-    MerkleCollision (id : List (BitVec 64) → List (BitVec 64)) node ∨
-      LeafCollision cellLeafHash ∨
+    Dsig.CollisionIn (fun p => node p.1 p.2)
+        (updateNodeInputs id node d (leafDigests cellLeafHash w salt)
+          [(k, (pubIo.take 9).drop 2, pubIo.drop 9, path)]) ∨
+      Dsig.CollisionIn (fun p => cellLeafHash p.1 p.2)
+        [(wit 0, [wit 5, wit 6, wit 7, wit 8]), (w k, salt k)] ∨
       ((wit 1).toNat + debit.toNat = (w k).toNat + credit.toNat ∧
         postRoot = mroot id node d (leafDigests cellLeafHash (upd w k (wit 1))
           (upd salt k [wit 335, wit 336, wit 337, wit 338]))) := by

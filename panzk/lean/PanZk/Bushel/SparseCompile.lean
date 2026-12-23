@@ -236,11 +236,27 @@ theorem openCells_values (d : Nat) (store : Nat → V) (ks : List Nat) :
     (openCells leaf node d store ks).map Prod.fst = project store ks := by
   simp [openCells, project, List.map_map, Function.comp_def]
 
-/-- **Accepted openings are the words of the store**, or the hashes collide. -/
+/-- The leaf values compared by `verifyOpens` for `ks` and `os` against `store`. -/
+def verifyOpensLeafInputs (store : Nat → V) : List Nat → List (V × List D) → List V
+  | k :: ks, o :: os => o.1 :: store k :: verifyOpensLeafInputs store ks os
+  | _, _ => []
+
+/-- The node pairs hashed by `verifyOpens` for `ks` and `os` against `store`. -/
+def verifyOpensNodeInputs (d : Nat) (store : Nat → V) :
+    List Nat → List (V × List D) → List (D × D)
+  | k :: ks, o :: os =>
+    mfoldNodeInputs leaf node d k o.1 o.2 ++ mpathNodeInputs leaf node d store k ++
+      verifyOpensNodeInputs d store ks os
+  | _, _ => []
+
+/-- **Accepted openings are the words of the store**, or the hashes collide among the leaves and
+node pairs hashed for those openings. -/
 theorem verifyOpens_sound (d : Nat) (store : Nat → V) : ∀ (ks : List Nat)
     (os : List (V × List D)), (∀ k ∈ ks, k < 2 ^ d) →
     verifyOpens leaf node d (mroot leaf node d store) ks os = true →
-    os.map Prod.fst = project store ks ∨ MerkleCollision leaf node
+    os.map Prod.fst = project store ks ∨
+      MerkleCollisionIn leaf node (verifyOpensLeafInputs store ks os)
+        (verifyOpensNodeInputs leaf node d store ks os)
   | [], [], _, _ => .inl rfl
   | [], _ :: _, _, h => by simp [verifyOpens] at h
   | _ :: _, [], _, h => by simp [verifyOpens] at h
@@ -253,8 +269,16 @@ theorem verifyOpens_sound (d : Nat) (store : Nat → V) : ∀ (ks : List Nat)
       · refine .inl ?_
         show o.1 :: os.map Prod.fst = store k :: project store ks
         rw [hv, ht]
-      · exact .inr hc
-    · exact .inr hc
+      · exact .inr (hc.mono
+          (fun _ hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))
+          (fun _ hp => List.mem_append_right _ hp))
+    · exact .inr (hc.mono
+        (fun _ hx => by
+          simp only [verifyOpensLeafInputs, List.mem_cons, List.not_mem_nil, or_false] at hx ⊢
+          rcases hx with rfl | rfl
+          · exact .inl rfl
+          · exact .inr (.inl rfl))
+        (fun _ hp => List.mem_append_left _ hp))
 
 end Merkle
 
@@ -379,7 +403,10 @@ theorem sparseBushelOp_wprg_merkle_sound (op : SparseBushelOp) (store : Nat → 
         ((progLayout op.sg op.prog).nvars + k)))
     (hver : sparseVerify leaf node op (mroot leaf node op.depth store) opens post entries =
       some postRoot) :
-    MerkleCollision leaf node ∨
+    MerkleCollisionIn leaf node
+      (verifyOpensLeafInputs store op.cellMap opens ++ updateLeafInputs store entries)
+      (verifyOpensNodeInputs leaf node op.depth store op.cellMap opens ++
+        updateNodeInputs leaf node op.depth store entries) ∨
       ((op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = some post ∧
         postRoot = mroot leaf node op.depth (scatter store op.cellMap post) ∧
         (∀ i, i ∉ op.cellMap → scatter store op.cellMap post i = store i) ∧
@@ -423,13 +450,13 @@ theorem sparseBushelOp_wprg_merkle_sound (op : SparseBushelOp) (store : Nat → 
               sparse_run_frame op store args post hargs hr i
           · exact scatter_getD store op.cellMap post j op.hNodup (by rw [op.hLen, hpostLen])
               (by rw [op.hLen]; exact hj)
-        · exact .inl hc
-    · exact .inl hc
+        · exact .inl (hc.mono (fun _ hx => List.mem_append_right _ hx) (fun _ hp => List.mem_append_right _ hp))
+    · exact .inl (hc.mono (fun _ hx => List.mem_append_left _ hx) (fun _ hp => List.mem_append_left _ hp))
   · cases hver
 
 /-- **A refused run moves nothing.** A satisfying trace whose input cells open against the root
 of `store` and whose accept port carries `0` shows that `BushelProg.run` on the projected cells
-refuses, or the hashes collide. The verifier keeps the root it had. -/
+refuses, or the hashes collide among the opened paths. The verifier keeps the root it had. -/
 theorem sparseBushelOp_wprg_reject_sound (op : SparseBushelOp) (store : Nat → BitVec 64)
     (args tmp : List Word) (clock : Word) (opens : List (BitVec 64 × List D))
     (hargs : args.length = op.sg.nargs) (htmp : tmp.length = progTmp op.sg op.prog)
@@ -442,7 +469,8 @@ theorem sparseBushelOp_wprg_reject_sound (op : SparseBushelOp) (store : Nat → 
       (nPorts (progLayout op.sg op.prog) + 1)) = 0#64)
     (hop : verifyOpens leaf node op.depth (mroot leaf node op.depth store) op.cellMap opens =
       true) :
-    MerkleCollision leaf node ∨
+    MerkleCollisionIn leaf node (verifyOpensLeafInputs store op.cellMap opens)
+      (verifyOpensNodeInputs leaf node op.depth store op.cellMap opens) ∨
       (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = none := by
   rcases verifyOpens_sound leaf node op.depth store op.cellMap opens op.hLt hop with hcells | hc
   · have hcl' : (opens.map Prod.fst).length = op.sg.ncells := by
@@ -547,7 +575,10 @@ theorem sparseBushelOp_zk_turn_sound (op : SparseBushelOp) (store : Nat → BitV
     (wit : SparseZkWitness op revealedMask pubArg opens entries)
     (hver : sparseVerifyZk leaf node op (mroot leaf node op.depth store) opens entries =
       some postRoot) :
-    MerkleCollision leaf node ∨
+    MerkleCollisionIn leaf node
+      (verifyOpensLeafInputs store op.cellMap opens ++ updateLeafInputs store entries)
+      (verifyOpensNodeInputs leaf node op.depth store op.cellMap opens ++
+        updateNodeInputs leaf node op.depth store entries) ∨
       ∃ (args : List Word) (post : List (BitVec 64)),
         args.length = op.sg.nargs ∧
         (∀ i, i < op.sg.nargs → revealedMask i = true → args.getD i 0 = pubArg i) ∧
@@ -603,7 +634,7 @@ theorem sparseBushelOp_zk_turn_sound (op : SparseBushelOp) (store : Nat → BitV
             hpostLen hpostPorts hsp with hc | ⟨hrun, hroot, hframe, hget⟩
         · exact .inl hc
         · exact .inr ⟨wit.args, post, wit.hargs, wit.hpub, hrun, hent, hroot, hframe, hget⟩
-    · exact .inl hc
+    · exact .inl (hc.mono (fun _ hx => List.mem_append_left _ hx) (fun _ hp => List.mem_append_left _ hp))
   · cases hver
 
 /-- **Negative tooth: a tampered write-cell list is rejected by `sparseVerifyZk`.** -/
@@ -647,13 +678,6 @@ section Salted
 
 variable {D S : Type} (node : D → D → D)
 
-/-- A Merkle collision of a tree whose leaves are digests is a collision of the node hash. -/
-theorem merkleCollision_id_node (h : MerkleCollision (id : D → D) node) :
-    ∃ a b a' b', ¬ (a = a' ∧ b = b') ∧ node a b = node a' b' := by
-  rcases h with ⟨a, b, hne, he⟩ | hn
-  · exact absurd he hne
-  · exact hn
-
 /-- The leaf digests of a store under per-cell salts. -/
 def leafDigests (HL : BitVec 64 → S → D) (w : Nat → BitVec 64) (salt : Nat → S) : Nat → D :=
   fun i => HL (w i) (salt i)
@@ -665,10 +689,6 @@ def publicLeafDeltas (entries : List (Nat × D × D × List D)) : List (Nat × D
 /-- What a peer computes from the leaf digests it holds and a public delta. No secret enters. -/
 def syncLeafDigests (L : Nat → D) (ds : List (Nat × D)) : Nat → D :=
   updAll L ds
-
-/-- Two inputs of the salted leaf hash with different values and the same digest. -/
-def LeafCollision (HL : BitVec 64 → S → D) : Prop :=
-  ∃ v s v' s', v ≠ v' ∧ HL v s = HL v' s'
 
 /-- `f` is a bijection. -/
 def SaltBij {T : Type} (f : T → T) : Prop :=
@@ -746,7 +766,7 @@ The writer's values and salts do not enter: the peer needs no witness from the w
 theorem publicLeafDeltas_reconstruct_all_paths (d : Nat) (L : Nat → D)
     (entries : List (Nat × D × D × List D)) (postRoot : D)
     (hver : saltedSparseVerify node d (mroot id node d L) entries = some postRoot) :
-    MerkleCollision (id : D → D) node ∨
+    Dsig.CollisionIn (fun p => node p.1 p.2) (updateNodeInputs id node d L entries) ∨
       (mroot id node d (syncLeafDigests L (publicLeafDeltas entries)) = postRoot ∧
         (∀ j, j < 2 ^ d →
           mfold id node d j (syncLeafDigests L (publicLeafDeltas entries) j)
@@ -763,17 +783,17 @@ theorem publicLeafDeltas_reconstruct_all_paths (d : Nat) (L : Nat → D)
     · exact updAll_skip _ L j fun e he hk' => by
         obtain ⟨e', he', rfl⟩ := List.mem_map.mp he
         exact hj e' he' hk'
-  · exact .inl hc
+  · exact .inl hc.of_id
 
 /-- **After syncing, a peer's own turn is accepted against the new root.** Any writes the peer
 makes to cells of the tree, entered with the paths of the synced digests, pass
 `saltedSparseVerify` from `postRoot` and end at the root of the synced digests with those writes
-applied, or the node hash collides. -/
+applied, or the node hash collides among the turn's entries. -/
 theorem peer_turn_after_sync_accepted (d : Nat) (L : Nat → D)
     (entries : List (Nat × D × D × List D)) (postRoot : D)
     (hver : saltedSparseVerify node d (mroot id node d L) entries = some postRoot)
     (kvs : List (Nat × D)) (hkvs : ∀ e ∈ kvs, e.1 < 2 ^ d) :
-    MerkleCollision (id : D → D) node ∨
+    Dsig.CollisionIn (fun p => node p.1 p.2) (updateNodeInputs id node d L entries) ∨
       saltedSparseVerify node d postRoot
           (proveUpdates id node d (syncLeafDigests L (publicLeafDeltas entries)) kvs) =
         some (mroot id node d (updAll (syncLeafDigests L (publicLeafDeltas entries)) kvs)) := by
@@ -795,10 +815,10 @@ theorem peer_turn_after_sync_accepted (d : Nat) (L : Nat → D)
 /-- **A salted turn on one cell moves the hidden store by the operation.** Let Alice's private
 store `w` under salts `salt` commit the root a turn starts from, and let the verifier accept one
 entry `(k, old, new, path)` with root `postRoot`. If the turn's proof shows values `vIn`, `vOut`
-and salts with `HL vIn sIn = old`, `HL vOut sOut = new` and `R vIn vOut`, then a hash collides,
-or `R` holds from Alice's actual value at `k` to `vOut` and `postRoot` is the root of the store
-with `vOut` written at `k` under salt `sOut`. Nothing but `old`, `new`, `path` and the roots is
-public. -/
+and salts with `HL vIn sIn = old`, `HL vOut sOut = new` and `R vIn vOut`, then `node` collides
+along the entry's path, or `HL` collides on `[(vIn, sIn), (w k, salt k)]`, or `R` holds from
+Alice's actual value at `k` to `vOut` and `postRoot` is the root of the store with `vOut` written
+at `k` under salt `sOut`. Nothing but `old`, `new`, `path` and the roots is public. -/
 theorem saltedCellTurn_sound (HL : BitVec 64 → S → D) (R : BitVec 64 → BitVec 64 → Prop)
     (d : Nat) (w : Nat → BitVec 64) (salt : Nat → S) (k : Nat) (old new : D) (path : List D)
     (postRoot : D)
@@ -806,7 +826,9 @@ theorem saltedCellTurn_sound (HL : BitVec 64 → S → D) (R : BitVec 64 → Bit
       [(k, old, new, path)] = some postRoot)
     (vIn vOut : BitVec 64) (sIn sOut : S) (hIn : HL vIn sIn = old) (hOut : HL vOut sOut = new)
     (hR : R vIn vOut) :
-    MerkleCollision (id : D → D) node ∨ LeafCollision HL ∨
+    Dsig.CollisionIn (fun p => node p.1 p.2)
+        (updateNodeInputs id node d (leafDigests HL w salt) [(k, old, new, path)]) ∨
+      Dsig.CollisionIn (fun p => HL p.1 p.2) [(vIn, sIn), (w k, salt k)] ∨
       (R (w k) vOut ∧
         postRoot = mroot id node d (leafDigests HL (upd w k vOut) (upd salt k sOut))) := by
   obtain ⟨hk, hup⟩ := saltedSparseVerify_keys node hver
@@ -826,8 +848,10 @@ theorem saltedCellTurn_sound (HL : BitVec 64 → S → D) (R : BitVec 64 → Bit
       by_cases hi : i = k
       · rw [ite_pos' hi, ite_pos' hi, ite_pos' hi, hOut]
       · rw [ite_neg' hi, ite_neg' hi, ite_neg' hi]
-    · exact .inr (.inl ⟨vIn, sIn, w k, salt k, hv, hIn.trans hold⟩)
-  · exact .inl hc
+    · exact .inr (.inl ⟨(vIn, sIn), List.mem_cons_self,
+        (w k, salt k), List.mem_cons_of_mem _ List.mem_cons_self,
+        fun e => hv (Prod.mk.inj e).1, hIn.trans hold⟩)
+  · exact .inl hc.of_id
 
 end Salted
 

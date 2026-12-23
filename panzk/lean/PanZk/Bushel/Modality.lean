@@ -368,11 +368,21 @@ theorem trace_cons_inv {H : Nat × B.State → Digest50} {dom : OrderingDomain} 
       simp only [ht, Option.some.injEq, Prod.mk.injEq] at h
       exact ⟨s1, d, rs', rfl, by rw [ht, h.2], h.1.symm⟩
 
-/-- The `i`-th receipt of a run from `n` consumes a commitment to sequence number `n + i`. -/
+/-- The `(seq, state)` pairs committed to by an accepted `trace`. -/
+def traceStates (p : B.Params) : Nat → B.State → List B.Call → List (Nat × B.State)
+  | _, _, [] => []
+  | n, s, x :: os =>
+    match B.step? x.1 p s x.2 with
+    | some (s1, _) => (n, s) :: traceStates p (n + 1) s1 os
+    | none => []
+
+/-- The `i`-th receipt of a run from `n` consumes a commitment to sequence number `n + i` from
+`traceStates`. -/
 theorem trace_nullifier (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
     (os : List B.Call) :
     ∀ (n : Nat) (s s' : B.State) (rs : List Receipt), B.trace H dom p n s os = some (rs, s') →
-      ∀ (i : Nat) (r : Receipt), rs[i]? = some r → ∃ si, r.nullifier = H (n + i, si) := by
+      ∀ (i : Nat) (r : Receipt), rs[i]? = some r →
+        ∃ si, (n + i, si) ∈ B.traceStates p n s os ∧ r.nullifier = H (n + i, si) := by
   induction os with
   | nil =>
     intro n s s' rs h i r hr
@@ -382,15 +392,17 @@ theorem trace_nullifier (H : Nat × B.State → Digest50) (dom : OrderingDomain)
   | cons x os ih =>
     intro n s s' rs h i r hr
     obtain ⟨c, o⟩ := x
-    obtain ⟨s1, d, rs', _, ht, rfl⟩ := trace_cons_inv h
+    obtain ⟨s1, d, rs', hs, ht, rfl⟩ := trace_cons_inv h
     cases i with
     | zero =>
       simp only [List.getElem?_cons_zero, Option.some.injEq] at hr
-      exact ⟨s, by rw [← hr]; rfl⟩
+      exact ⟨s, by simp [traceStates, hs], by rw [← hr]; rfl⟩
     | succ k =>
       simp only [List.getElem?_cons_succ] at hr
-      obtain ⟨si, hsi⟩ := ih (n + 1) s1 s' rs' ht k r hr
-      exact ⟨si, by rw [hsi, show n + 1 + k = n + (k + 1) by omega]⟩
+      obtain ⟨si, hmem, hsi⟩ := ih (n + 1) s1 s' rs' ht k r hr
+      refine ⟨si, ?_, by rw [hsi, show n + 1 + k = n + (k + 1) by omega]⟩
+      simp only [traceStates, hs, List.mem_cons]
+      exact .inr (by simpa [show n + 1 + k = n + (k + 1) by omega] using hmem)
 
 /-- **Linearity.** Each receipt consumes exactly the commitment its predecessor created. -/
 theorem trace_linear (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
@@ -427,15 +439,15 @@ theorem trace_linear (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p
       exact ih (n + 1) s1 s' rs' ht k r r' hr hr'
 
 /-- **No double spend.** Two different receipts of one ordered run that consume the same
-commitment exhibit a collision of the commitment. -/
+commitment exhibit a collision among the `(seq, state)` inputs committed along that run. -/
 theorem trace_no_double_spend (H : Nat × B.State → Digest50) (dom : OrderingDomain)
     (p : B.Params) (os : List B.Call)
     (n : Nat) (s s' : B.State) (rs : List Receipt) (h : B.trace H dom p n s os = some (rs, s'))
     (i j : Nat) (hij : i ≠ j) (ri rj : Receipt) (hi : rs[i]? = some ri) (hj : rs[j]? = some rj)
-    (heq : ri.nullifier = rj.nullifier) : Nonempty (Dsig.Digest50.Collision H) := by
-  obtain ⟨si, hsi⟩ := trace_nullifier H dom p os n s s' rs h i ri hi
-  obtain ⟨sj, hsj⟩ := trace_nullifier H dom p os n s s' rs h j rj hj
-  refine ⟨⟨(n + i, si), (n + j, sj), fun e => ?_, by rw [← hsi, ← hsj, heq]⟩⟩
+    (heq : ri.nullifier = rj.nullifier) : Dsig.CollisionIn H (B.traceStates p n s os) := by
+  obtain ⟨si, hmi, hsi⟩ := trace_nullifier H dom p os n s s' rs h i ri hi
+  obtain ⟨sj, hmj, hsj⟩ := trace_nullifier H dom p os n s s' rs h j rj hj
+  refine ⟨(n + i, si), hmi, (n + j, sj), hmj, fun e => ?_, by rw [← hsi, ← hsj, heq]⟩
   have := congrArg Prod.fst e
   simp only at this
   omega
@@ -537,14 +549,12 @@ theorem exec_refused_checks (H : Nat × B.State → Digest50) (p : B.Params) (n 
   ⟨rfl, rfl, rfl, h⟩
 
 /-- **A refusal receipt binds the state it was refused at.** Two checks of one receipt are at
-the same sequence number and state, or they exhibit a collision of the commitment. -/
+the same sequence number and state, or those two `(seq, state)` pairs collide under `H`. -/
 theorem refusal_binding (H : Nat × B.State → Digest50) (p : B.Params)
     (rr : RefusalReceipt B.Refusal) (n₁ n₂ : Nat) (s₁ s₂ : B.State) (x₁ x₂ : B.Call)
     (h₁ : RefusalReceipt.Checks H p rr n₁ s₁ x₁) (h₂ : RefusalReceipt.Checks H p rr n₂ s₂ x₂) :
-    (n₁, s₁) = (n₂, s₂) ∨ Nonempty (Dsig.Digest50.Collision H) := by
-  by_cases he : (n₁, s₁) = (n₂, s₂)
-  · exact .inl he
-  · exact .inr ⟨⟨(n₁, s₁), (n₂, s₂), he, h₁.1.trans h₂.1.symm⟩⟩
+    (n₁, s₁) = (n₂, s₂) ∨ Dsig.CollisionIn H [(n₁, s₁), (n₂, s₂)] :=
+  Dsig.eq_or_collisionIn_pair (h₁.1.trans h₂.1.symm)
 
 /-- A receipt checked for one reason is not a receipt for another: the step is a function. -/
 theorem refusal_reason_unique (p : B.Params) (s : B.State) (x : B.Call) (r₁ r₂ : B.Refusal)

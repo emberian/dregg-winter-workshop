@@ -1,3 +1,4 @@
+import Dsig.Prelude.CollisionIn
 import PanZk.Zkvm.CycleKeyList
 import PanZk.Zkvm.WordCompile
 
@@ -597,16 +598,19 @@ theorem Log.digest_node (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
     u.digest L H G = (u.node L H G).eval L H G := by
   cases u <;> rfl
 
-/-- Two distinct digest inputs with one output, where a leaf's start is
-    the input of the leaf digest `L`. -/
-def Collision (L : Leaf) (H : Compress) (G : Combine) : Prop :=
-  ∃ m n : Node, m ≠ n ∧ m.eval L H G = n.eval L H G
+/-- Every digest evaluation made while computing `u.digest L H G`. -/
+def Log.nodes (L : Leaf) (H : Compress) (G : Combine) : Log → List Node
+  | .leaf s => [.leaf s]
+  | .step p x t => .step (p.digest L H G) x t :: p.nodes L H G
+  | .join l r x t => .join (l.digest L H G) (r.digest L H G) x t :: (l.nodes L H G ++ r.nodes L H G)
 
-/-- Two logs with one digest are equal or exhibit a collision. No size is
-    compared: a leaf against an inner node is already a collision, and so
-    are two leaves at distinct starts with one digest. -/
+/-- Two logs with one digest are equal or two of the digest inputs they
+    evaluate collide. No size is compared: a leaf against an inner node is
+    already a collision, and so are two leaves at distinct starts with one
+    digest. -/
 theorem Log.inj (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
-    ∀ v : Log, u.digest L H G = v.digest L H G → u = v ∨ Collision L H G := by
+    ∀ v : Log, u.digest L H G = v.digest L H G →
+      u = v ∨ Dsig.CollisionIn (Node.eval L H G) (u.nodes L H G ++ v.nodes L H G) := by
   induction u with
   | leaf s =>
     intro v eq
@@ -614,32 +618,48 @@ theorem Log.inj (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
     | leaf s' =>
       by_cases same : s = s'
       · exact .inl (same ▸ rfl)
-      · exact .inr ⟨.leaf s, .leaf s', by simpa using same, eq⟩
-    | step p x t => exact .inr ⟨.leaf s, .step (p.digest L H G) x t, by simp, eq⟩
+      · exact .inr ⟨.leaf s, List.mem_append_left _ List.mem_cons_self,
+          .leaf s', List.mem_append_right _ List.mem_cons_self, by simpa using same, eq⟩
+    | step p x t =>
+      exact .inr ⟨.leaf s, List.mem_append_left _ List.mem_cons_self,
+        .step (p.digest L H G) x t, List.mem_append_right _ List.mem_cons_self, by simp, eq⟩
     | join l r x t =>
-      exact .inr ⟨.leaf s, .join (l.digest L H G) (r.digest L H G) x t, by simp, eq⟩
+      exact .inr ⟨.leaf s, List.mem_append_left _ List.mem_cons_self,
+        .join (l.digest L H G) (r.digest L H G) x t, List.mem_append_right _ List.mem_cons_self,
+        by simp, eq⟩
   | step p x t ih =>
     intro v eq
     cases v with
-    | leaf s => exact .inr ⟨.step (p.digest L H G) x t, .leaf s, by simp, eq⟩
+    | leaf s =>
+      exact .inr ⟨.step (p.digest L H G) x t, List.mem_append_left _ List.mem_cons_self,
+        .leaf s, List.mem_append_right _ List.mem_cons_self, by simp, eq⟩
     | join l r y u =>
-      exact .inr ⟨.step (p.digest L H G) x t, .join (l.digest L H G) (r.digest L H G) y u,
+      exact .inr ⟨.step (p.digest L H G) x t, List.mem_append_left _ List.mem_cons_self,
+        .join (l.digest L H G) (r.digest L H G) y u, List.mem_append_right _ List.mem_cons_self,
         by simp, eq⟩
     | step q y u =>
       by_cases same : p.digest L H G = q.digest L H G ∧ x = y ∧ t = u
       · obtain ⟨d, rfl, rfl⟩ := same
         rcases ih q d with rfl | c
         · exact .inl rfl
-        · exact .inr c
-      · exact .inr ⟨.step (p.digest L H G) x t, .step (q.digest L H G) y u,
+        · exact .inr (c.mono fun z hz => by
+            rcases List.mem_append.mp hz with h | h
+            · exact List.mem_append_left _ (List.mem_cons_of_mem _ h)
+            · exact List.mem_append_right _ (List.mem_cons_of_mem _ h))
+      · exact .inr ⟨.step (p.digest L H G) x t, List.mem_append_left _ List.mem_cons_self,
+          .step (q.digest L H G) y u, List.mem_append_right _ List.mem_cons_self,
           by simpa using same, eq⟩
   | join l r x t ihl ihr =>
     intro v eq
     cases v with
-    | leaf s => exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t, .leaf s, by simp, eq⟩
+    | leaf s =>
+      exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t,
+        List.mem_append_left _ List.mem_cons_self,
+        .leaf s, List.mem_append_right _ List.mem_cons_self, by simp, eq⟩
     | step q y u =>
-      exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t, .step (q.digest L H G) y u,
-        by simp, eq⟩
+      exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t,
+        List.mem_append_left _ List.mem_cons_self,
+        .step (q.digest L H G) y u, List.mem_append_right _ List.mem_cons_self, by simp, eq⟩
     | join l' r' y u =>
       by_cases same : l.digest L H G = l'.digest L H G ∧ r.digest L H G = r'.digest L H G ∧
           x = y ∧ t = u
@@ -647,10 +667,18 @@ theorem Log.inj (L : Leaf) (H : Compress) (G : Combine) (u : Log) :
         rcases ihl l' dl with rfl | c
         · rcases ihr r' dr with rfl | c
           · exact .inl rfl
-          · exact .inr c
-        · exact .inr c
+          · exact .inr (c.mono fun z hz => by
+              rcases List.mem_append.mp hz with h | h
+              · exact List.mem_append_left _ (List.mem_cons_of_mem _ (List.mem_append_right _ h))
+              · exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_append_right _ h)))
+        · exact .inr (c.mono fun z hz => by
+            rcases List.mem_append.mp hz with h | h
+            · exact List.mem_append_left _ (List.mem_cons_of_mem _ (List.mem_append_left _ h))
+            · exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_append_left _ h)))
       · exact .inr ⟨.join (l.digest L H G) (r.digest L H G) x t,
-          .join (l'.digest L H G) (r'.digest L H G) y u, by simpa using same, eq⟩
+          List.mem_append_left _ List.mem_cons_self,
+          .join (l'.digest L H G) (r'.digest L H G) y u,
+          List.mem_append_right _ List.mem_cons_self, by simpa using same, eq⟩
 
 #assert_std_axioms Run.mono Run.weaken Run.start Run.chain Log.inj
 
@@ -1356,18 +1384,20 @@ theorem reaches_chain (res : Residual R (fun _ _ _ _ => False) L H G k p e)
 
 /-- A separately retained tree of requests, with the start of each of its
     leaves, fixes the digest. A different executed tree gives a collision
-    of the digest functions.
+    among the digest inputs evaluated for the two trees.
     Undischarged premise: `Residual`. -/
 theorem checked_tree (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
     (want : Log) (pinned : want.digest L H G = f.digest) :
-    Run R J (e.start a) want f.state ∨ Collision L H G ∨
+    Run R J (e.start a) want f.state ∨
+    (∃ log : Log, log.size = value count ∧ Run R J (e.start a) log f.state ∧
+      Dsig.CollisionIn (Node.eval L H G) (log.nodes L H G ++ want.nodes L H G)) ∨
     Failure A R J L H G k p κ count coins := by
   by_cases fail : Failure A R J L H G k p κ count coins
   · exact .inr (.inr fail)
-  obtain ⟨log,_,run,eq⟩ := reaches res ok fail
+  obtain ⟨log, n, run, eq⟩ := reaches res ok fail
   rcases Log.inj L H G log want (eq.trans pinned.symm) with rfl | c
   · exact .inl run
-  · exact .inr (.inl c)
+  · exact .inr (.inl ⟨log, n, run, c⟩)
 
 /-- The chain form: a retained start `s0` and request list fix the start,
     the length and the ordered digest. A different executed sequence gives

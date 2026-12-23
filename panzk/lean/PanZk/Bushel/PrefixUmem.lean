@@ -1,4 +1,5 @@
 import Dsig.Digest50
+import Dsig.Prelude.CollisionIn
 import Dsig.Tooth
 import PanZk.Bushel.Meta
 
@@ -292,14 +293,19 @@ structure UmemHash where
   leafHash : UmemLeaf → Digest50
   branchHash : Digest50 → Digest50 → Digest50
 
-/-- Explicit collision witness for `UmemHash` (leaf collision, branch collision, or cross-domain
-tag collision). -/
-def UmemHash.Collision (H : UmemHash) : Prop :=
-  (∃ l1 l2 : UmemLeaf, l1 ≠ l2 ∧ H.leafHash l1 = H.leafHash l2) ∨
-  (∃ a1 b1 a2 b2 : Digest50, ¬ (a1 = a2 ∧ b1 = b2) ∧ H.branchHash a1 b1 = H.branchHash a2 b2) ∨
-  (∃ l : UmemLeaf, H.leafHash l = H.emptyHash) ∨
-  (∃ a b : Digest50, H.branchHash a b = H.emptyHash) ∨
-  (∃ l : UmemLeaf, ∃ a b : Digest50, H.leafHash l = H.branchHash a b)
+/-- The input of one `UmemHash` evaluation: the empty slot, a leaf slot, or a pair of child
+digests. -/
+inductive UmemHashInput where
+  | empty
+  | leaf (slot : UmemLeaf)
+  | branch (left right : Digest50)
+  deriving DecidableEq, Repr
+
+/-- Evaluate `H` on one `UmemHashInput`. -/
+def UmemHash.eval (H : UmemHash) : UmemHashInput → Digest50
+  | .empty => H.emptyHash
+  | .leaf s => H.leafHash s
+  | .branch l r => H.branchHash l r
 
 namespace UmemTree
 
@@ -309,6 +315,13 @@ def root (H : UmemHash) : UmemTree → Digest50
   | .leaf s => H.leafHash s
   | .blindSibling h => h
   | .branch l r => H.branchHash (l.root H) (r.root H)
+
+/-- Every `UmemHashInput` evaluated while computing `t.root H`. -/
+def hashInputs (H : UmemHash) : UmemTree → List UmemHashInput
+  | .empty => [.empty]
+  | .leaf s => [.leaf s]
+  | .blindSibling _ => []
+  | .branch l r => .branch (l.root H) (r.root H) :: (l.hashInputs H ++ r.hashInputs H)
 
 @[simp] theorem root_blindSibling (H : UmemHash) (h : Digest50) :
     (UmemTree.blindSibling h).root H = h := rfl
@@ -542,7 +555,7 @@ theorem setAt_disjoint_comm {t t1 t12 sub1 sub2 : UmemTree} {p1 p2 : BitPrefix}
 
 /-- Two trees that agree everywhere except at a prefix `p` where both have equal roots have
 equal roots; conversely, two trees without `blindSibling` nodes that share the same `Digest50`
-root are structurally equal OR constructively exhibit a `UmemHash.Collision`. -/
+root are structurally equal OR two of the `UmemHashInput`s hashed for them collide under `H.eval`. -/
 def isUnblinded : UmemTree → Bool
   | .empty => true
   | .leaf _ => true
@@ -552,29 +565,42 @@ def isUnblinded : UmemTree → Bool
 theorem unblinded_root_binding_or_collision (H : UmemHash) (t1 t2 : UmemTree)
     (hu1 : t1.isUnblinded = true) (hu2 : t2.isUnblinded = true)
     (hroot : t1.root H = t2.root H) :
-    t1 = t2 ∨ H.Collision := by
+    t1 = t2 ∨ Dsig.CollisionIn H.eval (t1.hashInputs H ++ t2.hashInputs H) := by
   induction t1 generalizing t2 with
   | empty =>
     cases t2 with
     | empty => exact .inl rfl
-    | leaf s => exact .inr (.inr (.inr (.inl ⟨s, hroot.symm⟩)))
+    | leaf s =>
+      exact .inr ⟨.empty, List.mem_append_left _ List.mem_cons_self,
+        .leaf s, List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
     | blindSibling _ => simp [isUnblinded] at hu2
-    | branch l r => exact .inr (.inr (.inr (.inr (.inl ⟨l.root H, r.root H, hroot.symm⟩))))
+    | branch l r =>
+      exact .inr ⟨.empty, List.mem_append_left _ List.mem_cons_self,
+        .branch (l.root H) (r.root H), List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
   | leaf s1 =>
     cases t2 with
-    | empty => exact .inr (.inr (.inr (.inl ⟨s1, hroot⟩)))
+    | empty =>
+      exact .inr ⟨.leaf s1, List.mem_append_left _ List.mem_cons_self,
+        .empty, List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
     | leaf s2 =>
       by_cases h : s1 = s2
       · exact .inl (congrArg UmemTree.leaf h)
-      · exact .inr (.inl ⟨s1, s2, h, hroot⟩)
+      · exact .inr ⟨.leaf s1, List.mem_append_left _ List.mem_cons_self,
+          .leaf s2, List.mem_append_right _ List.mem_cons_self, by simpa using h, hroot⟩
     | blindSibling _ => simp [isUnblinded] at hu2
-    | branch l r => exact .inr (.inr (.inr (.inr (.inr ⟨s1, l.root H, r.root H, hroot⟩))))
+    | branch l r =>
+      exact .inr ⟨.leaf s1, List.mem_append_left _ List.mem_cons_self,
+        .branch (l.root H) (r.root H), List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
   | blindSibling _ => simp [isUnblinded] at hu1
   | branch l1 r1 ihl ihr =>
     simp only [isUnblinded, Bool.and_eq_true] at hu1
     cases t2 with
-    | empty => exact .inr (.inr (.inr (.inr (.inl ⟨l1.root H, r1.root H, hroot⟩))))
-    | leaf s2 => exact .inr (.inr (.inr (.inr (.inr ⟨s2, l1.root H, r1.root H, hroot.symm⟩))))
+    | empty =>
+      exact .inr ⟨.branch (l1.root H) (r1.root H), List.mem_append_left _ List.mem_cons_self,
+        .empty, List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
+    | leaf s2 =>
+      exact .inr ⟨.branch (l1.root H) (r1.root H), List.mem_append_left _ List.mem_cons_self,
+        .leaf s2, List.mem_append_right _ List.mem_cons_self, by simp, hroot⟩
     | blindSibling _ => simp [isUnblinded] at hu2
     | branch l2 r2 =>
       simp only [isUnblinded, Bool.and_eq_true] at hu2
@@ -582,9 +608,17 @@ theorem unblinded_root_binding_or_collision (H : UmemHash) (t1 t2 : UmemTree)
       · rcases ihl l2 hu1.1 hu2.1 hlr.1 with rfl | hc
         · rcases ihr r2 hu1.2 hu2.2 hlr.2 with rfl | hc2
           · exact .inl rfl
-          · exact .inr hc2
-        · exact .inr hc
-      · exact .inr (.inr (.inl ⟨l1.root H, r1.root H, l2.root H, r2.root H, hlr, hroot⟩))
+          · exact .inr (hc2.mono fun z hz => by
+              rcases List.mem_append.mp hz with hz | hz
+              · exact List.mem_append_left _ (List.mem_cons_of_mem _ (List.mem_append_right _ hz))
+              · exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_append_right _ hz)))
+        · exact .inr (hc.mono fun z hz => by
+            rcases List.mem_append.mp hz with hz | hz
+            · exact List.mem_append_left _ (List.mem_cons_of_mem _ (List.mem_append_left _ hz))
+            · exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_append_left _ hz)))
+      · exact .inr ⟨.branch (l1.root H) (r1.root H), List.mem_append_left _ List.mem_cons_self,
+          .branch (l2.root H) (r2.root H), List.mem_append_right _ List.mem_cons_self,
+          by simpa using hlr, hroot⟩
 
 end UmemTree
 

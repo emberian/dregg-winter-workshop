@@ -196,9 +196,9 @@ theorem receipt_latch
   exact ⟨log, st, n, d, eq, latch⟩
 
 /-- **A digest names its statements.** Two histories with one digest made
-    the same statements, or the digest has a collision. -/
+    the same statements, or two of the digest inputs evaluated for them collide. -/
 theorem digest_said {u v : Log} (eq : u.digest L H G = v.digest L H G) :
-    said u = said v ∨ Collision L H G := by
+    said u = said v ∨ Dsig.CollisionIn (Node.eval L H G) (u.nodes L H G ++ v.nodes L H G) := by
   rcases Log.inj L H G u v eq with rfl | c
   · exact .inl rfl
   · exact .inr c

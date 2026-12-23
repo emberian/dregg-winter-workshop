@@ -160,7 +160,7 @@ theorem spineStep_carries_trace {B : BushelSpec} {H : Nat × B.State → Dsig.Di
       ∀ (i : Nat) (r : Receipt), rs[i]? = some r →
         ∃ si, r.nullifier = H (n + i, si) ∧ (H (n + i, si)).toNat ∈ blockNfs blk := by
   refine ⟨BushelSpec.trace_run H dom p os n s₀ s₁ rs htr, fun i r hr => ?_⟩
-  obtain ⟨si, hsi⟩ := BushelSpec.trace_nullifier H dom p os n s₀ s₁ rs htr i r hr
+  obtain ⟨si, _, hsi⟩ := BushelSpec.trace_nullifier H dom p os n s₀ s₁ rs htr i r hr
   refine ⟨si, hsi, ?_⟩
   rw [← hsi]
   exact (spineStep_carries_receipts hstep hnoCut ht he).2.2.1 r (List.mem_of_getElem? hr)

@@ -37,8 +37,8 @@
     "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
     "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "7622d3e7a84458b32cd938580a6cafe33c8fd97d4b5c53abb4b07e1266881e1c",
     "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "16641b7d6bbfb63dac8fe4f38e31abd3fe96e1e91b4fb2f4da3ccecff5ce3244",
-    "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
-    "panzk/lean/PanZk/Bushel/RefinementContract.lean": "0a2adfdfe7003583a3f915c0de1f14eaf66eeec2b986485e185a1edb285a76b9",
+    "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "5082e96404d87779af154e673eafc1c81040034dc667cfd7fc1db3ae9a4c3a11",
+    "panzk/lean/PanZk/Bushel/RefinementContract.lean": "9fb2aebd50918784ce9796551f68f647261f2645d1f2373e0a3c9ea2aa9a81c0",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "7658c070a7d2ac0eb088d4f93a884b21fc9179d68762a8b6eade3380009f12c1",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "685c96b3d34b5556e7e46d9df9cf6a00aca6c2f6a19d69ca53a26501e6529a32",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
@@ -116,7 +116,7 @@
       {
         "file": "panzk/lean/PanZk/Bushel/ProofRepository.lean",
         "token": "admit",
-        "max": 7,
+        "max": 5,
         "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry \u2192 Prop)`), not the tactic."
       },
       {
@@ -245,6 +245,53 @@
         "Solana",
         "PanZk.+",
         "Solana.+"
+      ]
+    },
+    {
+      "package": "solana-lift/lean",
+      "known": "scripts/lean_known_findings/solana-lift.tsv",
+      "args": [
+        "--scope",
+        "SolanaLift",
+        "--scope",
+        "PanZk",
+        "--scope",
+        "Solana",
+        "--scope",
+        "Dsig",
+        "--report",
+        "SolanaLift",
+        "SolanaLift.+"
+      ]
+    },
+    {
+      "package": "dreggference/lean",
+      "known": "scripts/lean_known_findings/dreggference.tsv",
+      "args": [
+        "--scope",
+        "Dreggference",
+        "--scope",
+        "PanZk",
+        "--scope",
+        "Solana",
+        "--scope",
+        "Dsig",
+        "--report",
+        "Dreggference",
+        "Dreggference.+"
+      ]
+    },
+    {
+      "package": "rvlift/lean",
+      "known": "scripts/lean_known_findings/rvlift.tsv",
+      "args": [
+        "--scope",
+        "RvLift",
+        "--scope",
+        "Dsig",
+        "--report",
+        "RvLift",
+        "RvLift.+"
       ]
     }
   ],

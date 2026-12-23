@@ -1,3 +1,4 @@
+import Dsig.Prelude.CollisionIn
 import PanZk.Bushel.Examples
 import Dsig.Tactics.StdAxioms
 
@@ -80,10 +81,46 @@ def mfold : (d : Nat) → Nat → V → List D → Option D
       if k < 2 ^ d then (mfold d k v rest).map fun h => node h sib
       else (mfold d (k - 2 ^ d) v rest).map fun h => node sib h
 
-/-- Two different inputs of the leaf hash or of the node hash with the same output. -/
-def MerkleCollision : Prop :=
-  (∃ a b, a ≠ b ∧ leaf a = leaf b) ∨
-    (∃ a b a' b', ¬ (a = a' ∧ b = b') ∧ node a b = node a' b')
+/-- The `(left, right)` pairs `mfold leaf node d k v path` passes to `node`. -/
+def mfoldNodeInputs : Nat → Nat → V → List D → List (D × D)
+  | 0, _, _, _ => []
+  | _ + 1, _, _, [] => []
+  | d + 1, k, v, sib :: rest =>
+    if k < 2 ^ d then
+      match mfold leaf node d k v rest with
+      | some hh => (hh, sib) :: mfoldNodeInputs d k v rest
+      | none => mfoldNodeInputs d k v rest
+    else
+      match mfold leaf node d (k - 2 ^ d) v rest with
+      | some hh => (sib, hh) :: mfoldNodeInputs d (k - 2 ^ d) v rest
+      | none => mfoldNodeInputs d (k - 2 ^ d) v rest
+
+/-- The `(left, right)` pairs along the path of `k` in `mroot leaf node d w`. -/
+def mpathNodeInputs : Nat → (Nat → V) → Nat → List (D × D)
+  | 0, _, _ => []
+  | d + 1, w, k =>
+    (mroot leaf node d w, mroot leaf node d (fun i => w (2 ^ d + i))) ::
+      if k < 2 ^ d then mpathNodeInputs d w k
+      else mpathNodeInputs d (fun i => w (2 ^ d + i)) (k - 2 ^ d)
+
+/-- Located Merkle collision: either `leaf` collides among `lqs`, or `node` collides among `nqs`. -/
+def MerkleCollisionIn (lqs : List V) (nqs : List (D × D)) : Prop :=
+  Dsig.CollisionIn leaf lqs ∨ Dsig.CollisionIn (fun p => node p.1 p.2) nqs
+
+theorem MerkleCollisionIn.mono {leaf : V → D} {node : D → D → D}
+    {lqs lqs' : List V} {nqs nqs' : List (D × D)}
+    (h : MerkleCollisionIn leaf node lqs nqs)
+    (hl : ∀ x ∈ lqs, x ∈ lqs') (hn : ∀ p ∈ nqs, p ∈ nqs') :
+    MerkleCollisionIn leaf node lqs' nqs' :=
+  h.imp (fun c => c.mono hl) (fun c => c.mono hn)
+
+theorem MerkleCollisionIn.of_id {D : Type} {node : D → D → D}
+    {lqs : List D} {nqs : List (D × D)}
+    (h : MerkleCollisionIn (id : D → D) node lqs nqs) :
+    Dsig.CollisionIn (fun p => node p.1 p.2) nqs := by
+  rcases h with ⟨x, _, y, _, hne, heq⟩ | hn
+  · exact absurd heq hne
+  · exact hn
 
 /-- Write `v` to cell `k`. -/
 def upd (w : Nat → V) (k : Nat) (v : V) : Nat → V :=
@@ -121,10 +158,13 @@ theorem mfold_mpath (d : Nat) : ∀ (w : Nat → V) (k : Nat), k < 2 ^ d →
       simp only [mpath, mfold, hlt, ↓reduceIte, h2, Option.map_some, mroot]
 
 /-- **An opening binds the cell.** A value and a path that verify against the root of `w` are
-`w`'s value and `w`'s path at that cell, or the hashes collide. -/
+`w`'s value and `w`'s path at that cell, or `leaf` collides on `[v, w k]` or `node` collides among
+the node pairs folded for them. -/
 theorem mfold_binding (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V)
     (path : List D), k < 2 ^ d → mfold leaf node d k v path = some (mroot leaf node d w) →
-    (v = w k ∧ path = mpath leaf node d w k) ∨ MerkleCollision leaf node := by
+    (v = w k ∧ path = mpath leaf node d w k) ∨
+      MerkleCollisionIn leaf node [v, w k]
+        (mfoldNodeInputs leaf node d k v path ++ mpathNodeInputs leaf node d w k) := by
   induction d with
   | zero =>
     intro w k v path hk h
@@ -136,7 +176,7 @@ theorem mfold_binding (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V)
       simp only [mfold, mroot, Option.some.injEq] at h
       by_cases hv : v = w 0
       · exact .inl ⟨hv, rfl⟩
-      · exact .inr (.inl ⟨v, w 0, hv, h⟩)
+      · exact .inr (.inl ⟨v, List.mem_cons_self, w 0, List.mem_cons_of_mem _ List.mem_cons_self, hv, h⟩)
   | succ d ih =>
     intro w k v path hk h
     cases path with
@@ -153,8 +193,16 @@ theorem mfold_binding (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V)
           · rcases ih w k v rest hlt (by rw [hm, he.1]) with ⟨hv, hp⟩ | hc
             · refine .inl ⟨hv, ?_⟩
               simp only [mpath, hlt, ↓reduceIte, he.2, hp]
-            · exact .inr hc
-          · exact .inr (.inr ⟨_, _, _, _, he, h⟩)
+            · exact .inr (hc.mono (fun _ hx => hx) fun p hp => by
+                simp only [mfoldNodeInputs, mpathNodeInputs, hlt, ↓reduceIte, hm, List.mem_append, List.mem_cons] at hp ⊢
+                rcases hp with hp | hp
+                · exact .inl (.inr hp)
+                · exact .inr (.inr hp))
+          · exact .inr (.inr ⟨(hh, sib),
+              List.mem_append_left _ (by simp [mfoldNodeInputs, hlt, hm]),
+              (mroot leaf node d w, mroot leaf node d (fun i => w (2 ^ d + i))),
+              List.mem_append_right _ (by simp [mpathNodeInputs]),
+              by simpa [Prod.mk.injEq] using he, h⟩)
       · simp only [mfold, hlt, ↓reduceIte, mroot] at h
         have e : 2 ^ d + (k - 2 ^ d) = k := by omega
         cases hm : mfold leaf node d (k - 2 ^ d) v rest with
@@ -169,8 +217,16 @@ theorem mfold_binding (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V)
               rw [e] at hv'
               refine .inl ⟨hv', ?_⟩
               simp only [mpath, hlt, ↓reduceIte, he.1, hp]
-            · exact .inr hc
-          · exact .inr (.inr ⟨_, _, _, _, he, h⟩)
+            · exact .inr (hc.mono (fun _ hx => by simpa [e] using hx) fun p hp => by
+                simp only [mfoldNodeInputs, mpathNodeInputs, hlt, ↓reduceIte, hm, List.mem_append, List.mem_cons] at hp ⊢
+                rcases hp with hp | hp
+                · exact .inl (.inr hp)
+                · exact .inr (.inr hp))
+          · exact .inr (.inr ⟨(sib, hh),
+              List.mem_append_left _ (by simp [mfoldNodeInputs, hlt, hm]),
+              (mroot leaf node d w, mroot leaf node d (fun i => w (2 ^ d + i))),
+              List.mem_append_right _ (by simp [mpathNodeInputs]),
+              by simpa [Prod.mk.injEq] using he, h⟩)
 
 /-- **A partial update needs one path.** The root after writing `v` to cell `k` is what `v` and
 the old path of `k` determine; no other cell is read. -/
@@ -240,18 +296,32 @@ theorem updateFields_proveUpdates (d : Nat) : ∀ (kvs : List (Nat × V))
       mfold_update leaf node d w k v hk, ↓reduceIte]
     exact updateFields_proveUpdates d r _ fun e he => h e (List.mem_cons_of_mem _ he)
 
-/-- **An accepted batch is the batch of the committed store**, or the hashes collide. If the
-verifier accepts a list of entries of any length against the root of `w`, then the entries are
-exactly what the honest prover sends for the writes they name (each old value is the value in
-the store as the earlier writes left it, each path is that store's path) and the final root is
-the root of `w` with those writes applied in order. -/
+/-- The leaf values compared while checking `entries` against `w`. -/
+def updateLeafInputs (w : Nat → V) : List (Nat × V × V × List D) → List V
+  | [] => []
+  | (k, old, new, _) :: rest => old :: w k :: updateLeafInputs (upd w k new) rest
+
+/-- The node pairs hashed while checking `entries` against `w`. -/
+def updateNodeInputs (d : Nat) (w : Nat → V) : List (Nat × V × V × List D) → List (D × D)
+  | [] => []
+  | (k, old, new, path) :: rest =>
+    mfoldNodeInputs leaf node d k old path ++ mpathNodeInputs leaf node d w k ++
+      updateNodeInputs d (upd w k new) rest
+
+/-- **An accepted batch is the batch of the committed store**, or the hashes collide among the
+leaves and node pairs hashed for `w` and `entries`. If the verifier accepts a list of entries of
+any length against the root of `w`, then the entries are exactly what the honest prover sends for
+the writes they name (each old value is the value in the store as the earlier writes left it, each
+path is that store's path) and the final root is the root of `w` with those writes applied in
+order. -/
 theorem updateFields_sound (d : Nat) :
     ∀ (entries : List (Nat × V × V × List D)) (w : Nat → V) (root' : D),
     (∀ e ∈ entries, e.1 < 2 ^ d) →
     updateFields leaf node d (mroot leaf node d w) entries = some root' →
     (entries = proveUpdates leaf node d w (entries.map fun e => (e.1, e.2.2.1)) ∧
         root' = mroot leaf node d (updAll w (entries.map fun e => (e.1, e.2.2.1)))) ∨
-      MerkleCollision leaf node
+      MerkleCollisionIn leaf node (updateLeafInputs w entries)
+        (updateNodeInputs leaf node d w entries)
   | [], w, root', _, h => by
     simp only [updateFields, Option.some.injEq] at h
     exact .inl ⟨rfl, h.symm⟩
@@ -270,21 +340,32 @@ theorem updateFields_sound (d : Nat) :
             (k, w k, new, mpath leaf node d w k) ::
               proveUpdates leaf node d (upd w k new) (rest.map fun e => (e.1, e.2.2.1))
           rw [hv, hp, ← he]
-        · exact .inr hc
-      · exact .inr hc
+        · exact .inr (hc.mono
+            (fun _ hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))
+            (fun _ hp => List.mem_append_right _ hp))
+      · exact .inr (hc.mono
+          (fun _ hx => by
+            simp only [updateLeafInputs, List.mem_cons, List.not_mem_nil, or_false] at hx ⊢
+            rcases hx with rfl | rfl
+            · exact .inl rfl
+            · exact .inr (.inl rfl))
+          (fun _ hp => List.mem_append_left _ hp))
     · cases h
 
 /-- The old values of an accepted batch are the values of the committed store: the first entry
-reads `w`, or the hashes collide. -/
+reads `w`, or `leaf` collides on `[old, w k]` or `node` collides along that path. -/
 theorem updateFields_sound_head (d : Nat) (w : Nat → V) (k : Nat) (old new : V)
     (path : List D) (rest : List (Nat × V × V × List D)) (root' : D)
     (hk : ∀ e ∈ (k, old, new, path) :: rest, e.1 < 2 ^ d)
     (h : updateFields leaf node d (mroot leaf node d w) ((k, old, new, path) :: rest) =
       some root') :
-    old = w k ∨ MerkleCollision leaf node := by
-  rcases updateFields_sound leaf node d _ w root' hk h with ⟨he, _⟩ | hc
-  · exact .inl (congrArg (fun e => e.2.1) (List.cons.inj he).1)
-  · exact .inr hc
+    old = w k ∨ MerkleCollisionIn leaf node [old, w k]
+      (mfoldNodeInputs leaf node d k old path ++ mpathNodeInputs leaf node d w k) := by
+  simp only [updateFields] at h
+  split at h
+  · rename_i ho
+    exact (mfold_binding leaf node d w k old path (hk _ List.mem_cons_self) ho).imp (·.1) id
+  · cases h
 
 end Merkle
 
@@ -326,11 +407,12 @@ theorem openFields_verify (L : StateLayout B) (s : B.State) (ks : List Nat)
   obtain ⟨k, hk, rfl⟩ := List.mem_map.mp he
   exact mfold_mpath leaf node L.depth (L.get s) k (hks k hk)
 
-/-- **An opened field is the state's field**, or the hashes collide. -/
+/-- **An opened field is the state's field**, or the hashes collide along its path. -/
 theorem open_binding (L : StateLayout B) (s : B.State) (k : Nat) (v : BitVec 64) (path : List D)
     (hk : k < 2 ^ L.depth)
     (h : mfold leaf node L.depth k v path = some (L.commit leaf node s)) :
-    v = L.get s k ∨ MerkleCollision leaf node :=
+    v = L.get s k ∨ MerkleCollisionIn leaf node [v, L.get s k]
+      (mfoldNodeInputs leaf node L.depth k v path ++ mpathNodeInputs leaf node L.depth (L.get s) k) :=
   (mfold_binding leaf node L.depth (L.get s) k v path hk h).imp (fun h => h.1) id
 
 end StateLayout
@@ -552,7 +634,8 @@ theorem tab_open_settled {D : Type} (leaf : BitVec 64 → D) (node : D → D →
     (∀ e ∈ tabLayout.openFields leaf node s [4],
       mfold leaf node 3 e.1 e.2.1 e.2.2 = some (tabLayout.commit leaf node s)) ∧
     ∀ v path, mfold leaf node 3 4 v path = some (tabLayout.commit leaf node s) →
-      v = s.settled ∨ MerkleCollision leaf node :=
+      v = s.settled ∨ MerkleCollisionIn leaf node [v, tabLayout.get s 4]
+        (mfoldNodeInputs leaf node 3 4 v path ++ mpathNodeInputs leaf node 3 (tabLayout.get s) 4) :=
   ⟨tabLayout.openFields_verify leaf node s [4] (by decide),
     fun v path h => tabLayout.open_binding leaf node s 4 v path (by decide) h⟩
 
