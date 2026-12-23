@@ -193,8 +193,14 @@ impl Finals {
         Ok(f)
     }
 
-    /// This node signs with a staker's key.
+    /// This node signs with a staker's key. What it signed before a restart counts as what it hears from the others.
     pub fn sign_with(&mut self, key: SigningKey) {
+        let staker = key.verifying_key().to_bytes();
+        for (n, e) in self.line.range(self.done + 1..) {
+            if let Some(signature) = e.own {
+                self.votes.entry(*n).or_default().insert(staker, Signed { named: e.named, staker, signature });
+            }
+        }
         self.key = Some(key);
     }
 
@@ -287,6 +293,9 @@ impl Finals {
             if e.own.is_none() && n > self.last {
                 news.signed.extend(self.sign(named));
                 self.line.get_mut(&n).expect("it is there").own = news.signed.first().map(|s| s.signature);
+                if let Some(s) = news.signed.first() {
+                    self.add(s);
+                }
                 self.save(n)?;
                 self.last = n;
             }
@@ -296,6 +305,14 @@ impl Finals {
             self.opened.insert(n, (slot, block, header));
         }
         self.go_on(by)
+    }
+
+    /// One signature more on a certificate: when one of its signers is convicted, the others may still be a quorum of the stake that is left. Whether it was new.
+    fn add(&mut self, s: &Signed) -> bool {
+        let e = self.line.get_mut(&s.named.statement.number).filter(|e| !e.signatures.is_empty() && e.named == s.named && e.signatures.len() < MOST_SIGNERS);
+        let Some((e, at)) = e.and_then(|e| Some((e.signatures.binary_search_by_key(&s.staker, |x| x.0).err()?, e))).map(|(at, e)| (e, at)) else { return false };
+        e.signatures.insert(at, (s.staker, s.signature));
+        true
     }
 
     fn sign(&self, named: Named) -> Option<Signed> {
@@ -404,13 +421,12 @@ impl Finals {
         if let Some(w) = was {
             return Ok(News { twice: Some([w, s]), ..News::default() });
         }
-        self.votes.entry(n).or_default().insert(s.staker, s);
-        if let Some(e) = self.line.get_mut(&n).filter(|e| !e.signatures.is_empty() && e.named == s.named) {
-            // One more on a certificate: when one of its signers is convicted, the others may still be a quorum of the stake that is left.
-            if let Err(at) = e.signatures.binary_search_by_key(&s.staker, |x| x.0) {
-                e.signatures.insert(at, (s.staker, s.signature));
-                self.save(n)?;
-            }
+        // Of a number that is long certified nothing more is kept: whoever signed twice there is found by the certificate.
+        if n + KEPT as u64 > self.done {
+            self.votes.entry(n).or_default().insert(s.staker, s);
+        }
+        if self.add(&s) {
+            self.save(n)?;
         }
         self.go_on(by)
     }
@@ -510,6 +526,35 @@ mod tests {
         assert!(again.hold(0, 4, [2; 32], [9; 32], &by).is_err());
         assert!(again.hold(0, 3, [1; 32], [9; 32], &by).unwrap().signed.is_empty());
         assert_eq!(again.waiting(), was);
+    }
+
+    /// A staker with a quorum of its own went down between its signature and the certificate: when it is back it certifies with nobody's help. What is sent for numbers that are
+    /// long certified takes no room.
+    #[test]
+    fn its_own_signature_counts_after_a_restart() {
+        let n = Net::new(&[70, 30]);
+        let by = n.by.clone();
+        let some = |_: &Final| Some(by.clone());
+        let dir = n._dir.path().join("alone");
+        let open = || {
+            let mut f = Finals::open([7; 32], &[3; 50], dir.clone()).unwrap();
+            f.sign_with(key(1));
+            f
+        };
+        // It does not know yet whose stakes certify, so nothing is gathered.
+        assert_eq!(open().hold(0, 3, [1; 32], [9; 32], &|_| None).unwrap().signed.len(), 1);
+        let mut f = open();
+        assert_eq!(f.done(), 0);
+        assert_eq!(f.go_on(&some).unwrap().certified.len(), 1);
+        for seq in 1..3 * KEPT as u64 {
+            f.hold(seq, 10 * seq, [seq as u8; 32], [9; 32], &some).unwrap();
+        }
+        assert_eq!(f.done(), 3 * KEPT as u64);
+        for number in 1..=f.done() {
+            let named = Named::after(&f.statement(number - 1).unwrap(), 10 * number, [5; 32], [5; 32]).unwrap();
+            f.vote(Signed { named, staker: who(&key(2)), signature: key(2).sign(&named.statement.to_bytes()).to_bytes() }, &some).unwrap();
+        }
+        assert!(f.votes.len() <= KEPT);
     }
 
     /// The two signatures of a staker that signs two statements of a number are found, also when the first is in a certificate already.

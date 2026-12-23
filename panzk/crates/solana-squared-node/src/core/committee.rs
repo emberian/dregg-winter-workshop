@@ -169,7 +169,11 @@ impl Seat {
         let lane = lane_of_hex(lane)?;
         let batch = decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let root = batch.root();
-        if let Some((was, vote)) = self.said.committee_votes.get(&(lane.seq, lane.round, Phase::Prevote)) {
+        // It precommits what it can show the others. So after a restart it takes in the batch again, and then gives the vote it gave.
+        let said = self.said.committee_votes.get(&(lane.seq, lane.round, Phase::Prevote));
+        let lacks = c.chain.is_some() && self.bodies.iter().all(|p| p.blind.root() != root);
+        let again = said.filter(|v| lacks && v.0 == root).map(|v| send(from, Self::vote_msg(&v.1)));
+        if let Some((was, vote)) = said.filter(|_| again.is_none()) {
             return match (*was == root, &c.chain) {
                 (true, _) => Ok(vec![send(from, Self::vote_msg(vote))]),
                 // Another producer has the round. This one makes its next batch for a later one.
@@ -225,12 +229,18 @@ impl Seat {
                 return Err("a round that nothing came before".into());
             }
             self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block), lock: None });
+            if let Some(vote) = again {
+                return Ok(vec![vote]);
+            }
             return self.vote(c, wal, from, lane, &batch, polka.as_ref());
         }
         if usize::from(lane.round) >= wins.rounds() {
             return Err("a round that nothing came before, or that begins too early".into());
         }
         self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block.clone()), lock: None });
+        if let Some(vote) = again {
+            return Ok(vec![vote]);
+        }
         self.heard.push(Heard { from, lane, batch, block, at_ms: c.now_ms });
         Ok(vec![])
     }
