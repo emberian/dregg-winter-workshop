@@ -1,4 +1,4 @@
-//! The composed zero-knowledge BitZ bridge (`crate::bitz_zk`): [`commit_and_open_zk`] commits a
+//! The composed zero-knowledge BitZ bridge: [`commit_and_open_zk`] commits a
 //! bit vector and proves `bits~(r_p) = v_p` over `Ext5`, and [`verify_opening_zk`] checks it.
 //!
 //! # The protocol
@@ -24,7 +24,7 @@
 //!    into one query. The oracle is then opened **once** with three linear queries.
 //!
 //! One opening of the shared oracle replaces three. That is what makes the proof smaller than
-//! the WHIR route's at log_n 16 and above in `crate::bitz_zk` §6. Combining the bank queries
+//! the WHIR route's at log_n 16 and above (the table under *Measured*). Combining the bank queries
 //! first keeps the opening to three queries, so prover memory and verifier time do not grow with
 //! the number of mask values. The verifier keeps them structured
 //! (`zk_pcs::verify_structured`): the bank query as its nonzero entries and the two ring-switch
@@ -43,12 +43,23 @@
 //!   \[Dia25, Lemma 4.4\] as a hypothesis.
 //!
 //! `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` composes the last three after the integer
-//! round (interactive model, ideal commitments, fixed coins, named hypotheses; `crate::bitz_zk`
-//! states them). `Dsig.Crypto.BitzZkHvzk.bridge_hvzk` composes the integer round with it: the
-//! whole view is within the round's statistical distance of a simulated one, in the interactive
-//! model with ideal commitments and no Fiat-Shamir, at fixed good coins, with \[Dia25, Lemma 4.4\],
-//! the honest-prover couplings and the simulator's post-round state as named hypotheses
-//! (`crate::bitz_zk` lists them). Only in that sense is the bridge called HVZK.
+//! round: at fixed coins satisfying its good-coin, spanning and \[Dia25, Lemma 4.4\] hypotheses,
+//! and given its honest-prover couplings, the views after `(hat, R)` of two witnesses with the
+//! same GKR claims are related by an explicit bijection of the prover's randomness
+//! (`mapRand_involutive`). `Dsig.Crypto.BitzZkHvzk.bridge_hvzk` composes the integer round with
+//! it: for every test of the whole view, the real and simulated acceptance counts differ by at
+//! most `(n + m) 2^-s` of the coin space, the round's statistical distance. Only in that sense is
+//! the bridge called HVZK, and the statement's hypotheses are these:
+//! - the interactive model, with ideal commitments (no salted Merkle roots or paths) and no
+//!   Fiat-Shamir;
+//! - fixed verifier coins satisfying the good-coin and spanning conditions (over random coins
+//!   their failure probability adds to the bound and is not stated);
+//! - \[Dia25, Lemma 4.4\];
+//! - the honest-prover couplings and the abstract model (the Rust code's instantiation is tested
+//!   on runs, not proved);
+//! - the simulator's post-round state is an argument fixed before the witness with witness-free
+//!   conditions, not constructed, and its running time is not modelled.
+//!
 //! The test `the_view_is_simulated_under_the_mask_maps` runs the maps of those theorems together
 //! at one run's coins: a second witness with the same statement, under the random
 //! choices the maps assign, has the same view except the root and the opening's internals, and
@@ -66,10 +77,74 @@
 //! of the `2^320` values of `alpha` pass (per region; `zk_pcs` checks the three queries as one
 //! `beta`-combination, which adds its own `2 / 2^320`). If they agree, every row of the symbols is in `GF(2^64)`,
 //! and the lanes are those of the table `E(u, y)` = bit `u` of limb 0 of `P(y)`
-//! (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`). That table is fixed at
+//! (Lean `Dsig.Crypto.RingSwitchSubfield.ring_switch_sound`). That table is fixed at
 //! commitment and binary by construction, and it is the table every claim of the bridge is about.
 //! Falsifiers: `regression_table_symbols_outside_the_subfield_are_rejected` and
 //! `ring_switch_certifies_the_limb_zero_table`.
+//!
+//! # What it proves, and on which commitment
+//!
+//! The bridge owns its commitment: it proves an `Ext5` claim on bits that it commits itself, in
+//! the oracle of step 2. It does not return a claim on a table committed elsewhere, as the plain
+//! bridge does ([`super::prove`] returns one `GF(2^320)` claim for the caller's `BinPcs` opening).
+//! The data region is opened at one point, the leaf reduction's: a second claim on it would be a
+//! second exposure of its blinding half (`dsig_binfield::zk_bitpcs`, one claim per commitment).
+//! A hiding claim on bits that a binary-field protocol also reads therefore needs either that
+//! protocol's claims reduced in the same leaf sumcheck, or [`crate::prove_ring_switch`], which
+//! opens one `Fp61` commitment at an `Ext5` and a `GF(2^320)` point together.
+//!
+//! # Measured
+//!
+//! `examples/bench_bitz_zk_components` and `examples/bench_bitz_vs_whir_seam` at commit 81612d4,
+//! on a 16-thread build box with `-C target-cpu=native`; prove is one run, verify the median of
+//! five. Committed codewords of this bridge are two `zk_pcs` codewords of `2^(vars + 1 + 2)`
+//! symbols. "HVZK design" for the WHIR route means zero knowledge by construction, with no
+//! theorem for the whole protocol.
+//!
+//! | log_n | route | committed codewords | prove | verify | proof |
+//! |---|---|---|---|---|---|
+//! | 13 | zero-knowledge BitZ bridge | 5120 KiB | 407 ms | 14.6 ms | 543 KiB |
+//! | 13 | `Fp61` WHIR ring switch (HVZK design) | 2560 KiB | 629 ms | 17.6 ms | 502 KiB |
+//! | 13 | plain BitZ bridge (not hiding) | 12 KiB | 121 ms | 6.9 ms | 61 KiB |
+//! | 16 | zero-knowledge BitZ bridge | 5120 KiB | 772 ms | 13.9 ms | 562 KiB |
+//! | 16 | `Fp61` WHIR ring switch (HVZK design) | 4096 KiB | 3327 ms | 18.9 ms | 849 KiB |
+//! | 18 | zero-knowledge BitZ bridge | 10240 KiB | 1750 ms | 17.0 ms | 644 KiB |
+//! | 18 | `Fp61` WHIR ring switch (HVZK design) | 12288 KiB | 3992 ms | 20.8 ms | 993 KiB |
+//! | 20 | zero-knowledge BitZ bridge | 40960 KiB | 3659 ms | 49.5 ms | 834 KiB |
+//! | 20 | `Fp61` WHIR ring switch (HVZK design) | 40960 KiB | 10795 ms | 24.0 ms | 1132 KiB |
+//! | 22 | zero-knowledge BitZ bridge | 163840 KiB | 9302 ms | 79.4 ms | 1065 KiB |
+//! | 22 | `Fp61` WHIR ring switch (HVZK design) | 147456 KiB | 15583 ms | 30.9 ms | 1296 KiB |
+//! | 22 | plain BitZ bridge (not hiding) | 2304 KiB | 5136 ms | 30.7 ms | 716 KiB |
+//!
+//! Against the WHIR route: the proof is 8% larger at 13 and 34%, 35%, 26% and 18% smaller at 16
+//! to 22 (the one opening is 86 to 90% of it); the prover is 1.5x to 4.3x faster at every size;
+//! the committed codewords are about the same size; the verifier is slightly faster up to 18 and
+//! about 2x and 2.6x slower at 20 and 22. The verifier of that commit folded three dense weight
+//! tables over the whole oracle. `zk_pcs::verify_structured` replaced it afterwards, and its times
+//! are not in this table.
+//!
+//! # Components
+//!
+//! | component | implementation | simulator theorem |
+//! |---|---|---|
+//! | masked integer round | [`super::masked_round`] | `BitzMaskedRound.bitz_masked_round_abort_distance` |
+//! | characteristic-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection`; closed forms `maskPoly_cube_sum`, `maskPoly_round` |
+//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition`, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection; the union bound over the layers' excluded coins is prose |
+//! | leaf reduction with blinding cells | [`super::zk_leaf`] | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice`, `BitzZkLeaf.leaf_zk_simulator` |
+//! | hiding opening of a `GF(2^320)`-valued oracle | `dsig_binfield::zk_pcs` | `ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
+//! | lane blinding of a bit table | `dsig_binfield::zk_bitpcs` | `ZkBitPcs.zk_bitpcs_simulator` |
+//! | the composed bridge | [`commit_and_open_zk`] / [`verify_opening_zk`] | `BitzZkBridge.bridge_zk_composition`, `BitzZkHvzk.bridge_hvzk` |
+//!
+//! # References
+//!
+//! * \[BitZ\] ePrint 2026/2141.
+//! * \[XZZPS19\] Xie, Zhang, Zhang, Papamanthou, Song. Libra: Succinct zero-knowledge proofs with
+//!   optimal prover computation. CRYPTO 2019.
+//! * \[DP24\] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint
+//!   2024/504.
+//! * \[Dia25\] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+//! * \[ZCF24\] Zeilberger, Chen, Fisch. BaseFold. CRYPTO 2024.
+//! * \[Binius64\] Irreducible. Binius64 blueprint, §6.3 and §7.2.
 
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::zk_bitpcs::{LANE_VARS, blinding_spans, check_lanes, lanes, ring_query_weight};
@@ -269,8 +344,8 @@ fn opening_queries(
 }
 
 /// Commit `words` (`2^log_n` packed bits) and prove `bits~(r_p) = v_p` over `Ext5` with the
-/// zero-knowledge construction of the module doc (its whole-view simulator: Lean `bridge_hvzk`, in the sense of
-/// `crate::bitz_zk`). `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
+/// zero-knowledge construction of the module doc (its whole-view simulator: Lean `bridge_hvzk`, in the sense
+/// stated there). `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
 /// every mask, blinding bit and pad. Returns `(v_p, proof)`.
 pub fn commit_and_open_zk(
     params: &BitzParams,
@@ -617,7 +692,7 @@ mod tests {
     /// A table symbol outside `GF(2^64)`. The prover commits the lifted word plus `Y` (limb 1) in
     /// one data-table symbol, and separately in one mask-table symbol, and runs the honest
     /// protocol on the limb-0 bits. The ring switch certifies the limb-0 table
-    /// (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`); the extra limb puts a
+    /// (`Dsig.Crypto.RingSwitchSubfield.ring_switch_sound`); the extra limb puts a
     /// coefficient outside `GF(2^64)` into the region's query, and the one opening rejects.
     #[test]
     fn regression_table_symbols_outside_the_subfield_are_rejected() {
@@ -684,7 +759,7 @@ mod tests {
     }
 
     /// The ring switch certifies the limb-0 table of whatever `GF(2^320)` symbols are committed
-    /// (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`), and that table is binary
+    /// (Lean `Dsig.Crypto.RingSwitchSubfield.ring_switch_sound`), and that table is binary
     /// by construction. A prover that knows the claim point before committing adds `Y a` to every
     /// symbol `y` with `c_y = 1`, where `c` is a nonzero `GF(2)` combination of the `eq(z_hi, y)`
     /// summing to zero: the symbols leave `GF(2^64)`, every row of the query stays in it, and the

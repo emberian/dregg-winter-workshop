@@ -1,4 +1,4 @@
-//! The leaf reduction of a zero-knowledge BitZ bridge (`crate::bitz_zk`, §3): one masked
+//! The leaf reduction of the zero-knowledge BitZ bridge ([`super::zk`]): one masked
 //! sumcheck that takes the leaf claims of both zero-knowledge GKRs to one claim on the blinded
 //! data table, one on the blinded mask table, and one value of each GKR's last layer mask.
 //!
@@ -41,6 +41,10 @@
 //! `R` values fixed. Joining it with the GKR triples' theorem is part of the end-to-end statement,
 //! not of this one.
 //!
+//! Both GKR leaf claims go through this one sumcheck because a blinded table hides one claim: a
+//! second claim on the same table would expose its blinding half a second time
+//! (`dsig_binfield::zk_bitpcs`, one claim per commitment).
+//!
 //! The caller must discharge three things: the two table claims (hiding openings, one per table),
 //! the two `R` values and the mask queries (the mask bank). Without them the leaf is not sound.
 
@@ -65,7 +69,7 @@ use dsig_field::fp::P;
 
 /// Smallest committed table: 6 lane variables, 10 span variables, and the blinding variable.
 /// `zk_bitpcs` accepts 9 span variables (`MIN_SPAN_VARS`); with 10, the honest prover's refusal
-/// probability is below `2^-127` (Lemma S, `crate::bitz_zk` §7). Hiding does not depend on it:
+/// probability is below `2^-127` (Lemma S of `dsig_binfield::zk_bitpcs`). Hiding does not depend on it:
 /// the opening checks the span at the actual point. A table opened by `zk_bitpcs` on its own
 /// oracle needs 18 variables (room for that oracle's pads). In a shared oracle 17 suffice.
 pub const MIN_TABLE_VARS: usize = LANE_VARS + MIN_SPAN_VARS + 2;

@@ -16,7 +16,7 @@
 //!    subject to the one relation `Σ_u eq(z_lo, u) s_u = v`, whatever the data `D`.
 //!    [`blinding_spans`] decides that condition; the prover refuses and the verifier rejects a
 //!    point where it fails, so it costs completeness (probability about `2^-127` for
-//!    `n - 7 >= 10` [bitz_zk §7, Lemma S, not mechanised]) and never hiding.
+//!    `n - 7 >= 10`, Lemma S below, not mechanised) and never hiding.
 //! 2. **Zero-knowledge BaseFold.** The ring-switch relation is the linear query
 //!    `Σ_y P(y) W(y) = σ` on the packed polynomial `P` (`2^(n-6)` words, each 64 bits of the
 //!    table), with `W(y) = φ_α(eq(z_hi, y))` and `σ` a function of the lanes and `α`
@@ -37,8 +37,56 @@
 //! not built. The smallest table is `2^18` bits, where `zk_pcs`'s pads (one per symbol the query
 //! phase can open) first fit; an opening there is about 440 kB.
 //!
+//! # The span condition
+//!
+//! **Lemma S.** Let `r_1, ..., r_v` be independent and uniform in `K = GF(2^320)` and
+//! `V_v = span_GF(2) { eq(r, y) : y in {0,1}^v } = span_GF(2) { prod_{j in S} r_j : S ⊆ [v] }`.
+//! Then `Pr[V_v != K]` is below `2^-127` for `v = 10`.
+//!
+//! Proof sketch, with `V = V_(k-1)` of size `2^d` and `V_k = V + r_k V`:
+//! * For `r != 0`, `|V + rV| = |V|^2 / |V ∩ rV|` (additive subgroups), and
+//!   `sum_(r != 0) (|V ∩ rV| - 1) = (|V| - 1)^2`, because every pair of nonzero `v, v'` names one
+//!   `r = v' / v`; `r_k = 0` has probability `2^-320`. So the dimension doubles except with
+//!   probability `<= 2^(2d - 320)`, and after 7 steps `d = 128` except with probability about
+//!   `2^-192`. At step 8, `dim V_8 < 192` needs `dim(V ∩ rV) >= 65`, which by Markov on the
+//!   same sum has probability `<= (2^128)^2 / (2^320 (2^65 - 1))`, about `2^-129`.
+//! * `V + rV != K` iff some nonzero `a` lies in `V^⊥ ∩ r^-1 V^⊥` under the trace form, so
+//!   `r = a' / a` with `a, a'` in `V^⊥` (size `2^(320 - d)`): probability `<= 2^(320 - 2d)`, which
+//!   is `2^-64` for `d >= 192`. Step 9 fails with probability `<= 2^-64`, and step 10, given any
+//!   history in which step 9 failed (still `d >= 192`), fails with probability `<= 2^-64`, so
+//!   both fail with probability `<= 2^-128`. `V_10 = K` once `V_9 = K`.
+//! * Total: about `2^-129 + 2^-128 + 2^-192 < 2^-127`.
+//!
+//! It is not mechanised (it needs finite additive subgroups of `GF(2^320)`, the product formula
+//! and a nondegenerate trace form). Hiding does not rest on it, because [`blinding_spans`] is
+//! checked at the actual point: Lemma S bounds only the probability of that refusal.
+//!
+//! **One claim per commitment.** Lemma S is about one evaluation map, so it covers one exposure
+//! of a blinding half. The 64 lanes of one claim are covered, since their blinding rows are
+//! disjoint, and so is the claim value, which is a function of the lanes. Two claims on one
+//! blinding half are not: two lane vectors `(1 + b_i) D + b_i phi(B)` with the same `phi(B)`
+//! reveal `D`. A protocol with several claims on one table first reduces them to one by a
+//! zero-knowledge sumcheck (`dsig_ring_switch::bitz_bridge::zk_leaf`, the batch of
+//! `dsig_keccak_gkr::zk`).
+//!
+//! Other ways to hide the lanes, and why this one is built:
+//! * **A fixed public blinding point** `zeta` (rank checked once): the caller's sumcheck runs on
+//!   `F(x, b) = (1 + b) D~(x) + b B~(x_lo, zeta)`, which is fixed by the commitment and has the
+//!   same weighted cube sum, and its final claim is one ring-switch claim with lane weight
+//!   `eq(r_lo, .)` and a two-part high weight. It is sound and hides exactly; the check at the
+//!   random point already removes the dependence on Lemma S.
+//! * **One-time pads from a mask oracle** [Binius64, §7.1]: send `s_u + k_u` with `k_u` in a
+//!   `K`-valued mask oracle. The column check `sum_u eq(z_lo, u) s_u = v` is then a `K`-linear
+//!   query on the keys, but the row-form target `sum_k alpha^k row_k(s)` extracts the bits of
+//!   each lane, which is only `GF(2)`-linear and is not a `K`-linear query on `K`-valued key
+//!   slots. Binius64 proves that step with an outer zero-knowledge R1CS proof.
+//! * **Bits as `K` elements** in [`crate::zk_pcs`], with a booleanity zerocheck and `K`-valued
+//!   blinding cells: hiding is deterministic and there is no ring switching, but the oracle costs
+//!   40 bytes per bit before the rate.
+//!
 //! [DP24] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint 2024/504.
 //! [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+//! \[Binius64\] Irreducible. Binius64 blueprint, §7.1.
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;

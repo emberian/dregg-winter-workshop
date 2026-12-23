@@ -12,7 +12,7 @@
 //! from `p(0) + p(1) = claim` (characteristic 2: `c1 = claim + c2 + c3`).
 //!
 //! [`prove_zk`] / [`verify_zk`] are a zero-knowledge mode (randomized layer extensions and
-//! characteristic-2 masked sumchecks, `crate::bitz_zk` section 2). They take the prover's masks
+//! characteristic-2 masked sumchecks; see *Zero-knowledge mode* below). They take the prover's masks
 //! explicitly and return the mask openings the caller must discharge on a hiding commitment;
 //! [`prove`] / [`verify`] are unchanged.
 
@@ -454,11 +454,25 @@ pub fn verify(
 //
 // Layer `m` (variables `(x_0, y)`, `y = (y_0, ..., y_{n-1})`) is replaced by the randomized
 // extension `V'_m(x_0, y) = V_m~(x_0, y) + y_{n-1} (1 + y_{n-1}) R_m(x_0, y_0)` with
-// `R_m(x_0, w) = a_m + b_m x_0 + c_m w` (design: `crate::bitz_zk`, section 2). Layer `m`'s
+// `R_m(x_0, w) = a_m + b_m x_0 + c_m w`, after Libra's randomized low-degree extension
+// [XZZPS19, §4.1] with the vanishing factor `x (1 + x)` of `{0, 1}` in characteristic 2. `V'_m`
+// equals `V_m` on the cube, so every layer relation is unchanged, and it is still linear in `x_0`,
+// so the child pair still determines the merged claim. Layer `m`'s
 // sumcheck proves `V'_{m-1}(z) = sum_y eq(z, y) [V'_m(0, y) V'_m(1, y) + kappa_{m-1} R_{m-1}(y_0, y_1)]`
 // with `kappa_{m-1} = z_last (1 + z_last)`, masked by `dsig_binfield::zk_sumcheck`. Before the
 // last round `y_{n-1}` is summed over `{0, 1}`, where the vanishing factor is zero, so those
 // rounds see the multilinear `V_m~`; the last round has degree 5.
+//
+// What a layer reveals of the witness is the triple `(A, B, C)`. Write `w` for the coordinate
+// `R_m` reads beside `x_0` (the first of `y`). The children are
+// `A = V_m~(0, y*) + kappa (a + c y*_w)` and `B = V_m~(1, y*) + kappa (a + b + c y*_w)`, and the
+// next sumcheck opens `C = R_m(x*_0, x*_w) = a + b x*_0 + c x*_w` at its own point `x*`. The matrix
+// of `(a, b, c)` has determinant `kappa^2 (x*_w + y*_w)`, so the triple is uniform for every
+// witness when `kappa != 0` and `x*_w != y*_w` (Lean `Dsig.Crypto.BitzZkGkr.layer_triple_bijective`;
+// all layers together in `Dsig.Crypto.BitzZkGkrCompose.gkr_zk_composition`). Each sumcheck is then
+// simulated from its claim and final value, both functions of the uniform triples and public
+// values. The last layer's mask is opened by the caller's leaf reduction, which must do so at a
+// point whose `w` coordinate differs from the leaf point's.
 
 use dsig_binfield::zk_masks::{self, MaskBank, MaskLayout, SparseQuery};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};

@@ -19,19 +19,24 @@
 //! bit per bit in `BinPcs`, the `Ext5` claim becomes `5 * 2^l2` masked integer column sums proven
 //! in the exponent of a generator of `GF(2^320)^*` by a batched grand-product GKR
 //! ([`bitz_gkr`]), and the residual `GF(2^320)` claim joins the table's single `BinPcs` opening
-//! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). Its integer round is masked and has a Lean
-//! simulator bound; its GKR, leaf sumchecks and `BinPcs` openings are not, so it is not HVZK as a
-//! whole (see the module's zero-knowledge section for the list). [`bitz_zk`] designs the
-//! zero-knowledge version and tracks which components exist ([`bitz_gkr::prove_zk`] is one);
-//! none of them is wired into [`bitz_bridge`]. Until a composed zero-knowledge bridge exists,
-//! the route designed to be zero knowledge for an `Ext5` claim on bits is [`prove_ring_switch`]
-//! (zero knowledge by construction, composition not mechanised).
+//! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). That form masks its integer round and
+//! nothing else, and serves tables that are opened in the clear: [`prove_keccak_bitz`] and the
+//! `Ext5` and `dsig-piop` coprocessors of `dsig-slab`'s transparent prover. The hiding prover of
+//! `dsig-slab` does not accept it (its proof is not an approved hiding payload).
+//!
+//! [`bitz_bridge::zk`] is the hiding form: [`commit_and_open_zk`] commits the bits, their
+//! blinding and every mask in one hiding oracle, runs both grand-product GKRs masked
+//! ([`bitz_gkr::prove_zk`]), reduces their leaf claims over blinding cells, and opens the oracle
+//! once; [`verify_opening_zk`] checks it. Lean composes its whole view
+//! (`Dsig.Crypto.BitzZkHvzk.bridge_hvzk`: interactive model, ideal commitments, the hypotheses
+//! listed in that module). It proves an `Ext5` claim on bits it commits itself. A hiding `Ext5`
+//! claim on bits that a binary-field protocol also reads (a Keccak-GKR boundary, say) is
+//! [`prove_ring_switch`]'s: one `Fp61` commitment opened at both points.
 
 #![deny(warnings)]
 
 pub mod bitz_bridge;
 pub mod bitz_gkr;
-pub mod bitz_zk;
 mod libra;
 pub mod params;
 pub mod prover;
@@ -39,6 +44,7 @@ pub mod seam;
 pub mod tables;
 pub mod verifier;
 
+pub use bitz_bridge::zk::{ZkBitzError, ZkBitzProof, commit_and_open_zk, verify_opening_zk};
 pub use params::{
     CoupledSumcheckProof, RingSwitchClaim, RingSwitchError, RingSwitchParams, RingSwitchProof,
     WitnessCommitment, WitnessState, commit_bits, commit_bits_os,

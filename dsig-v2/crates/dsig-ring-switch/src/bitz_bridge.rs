@@ -63,7 +63,7 @@
 //! * `correction_gkr`, `split[1]`, `mask_rounds`, `mask_eval`, `mask_opening`: functions of the
 //!   mask bits, which are tied to the witness through `hat = mu + b`.
 //!
-//! Closing this is implemented in [`crate::bitz_bridge::zk`] (designed in [`crate::bitz_zk`]):
+//! Closing this is implemented in [`crate::bitz_bridge::zk`]:
 //! [`crate::bitz_bridge::zk::commit_and_open_zk`] and [`crate::bitz_bridge::zk::verify_opening_zk`]
 //! compose the masked integer round, both zero-knowledge grand-product GKRs
 //! ([`crate::bitz_gkr::prove_zk`]), the blinded leaf reduction ([`zk_leaf`]), and one shared hiding
