@@ -75,6 +75,11 @@ root = "SsqFoldEmit"
 name = "ssq-l1-emit"
 root = "SsqL1Emit"
 
+# The same verifier as the rows of the last proof's table: `lake exe ssq-lastproof-emit <the same directory>`.
+[[lean_exe]]
+name = "ssq-lastproof-emit"
+root = "SsqLastProofEmit"
+
 [[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
