@@ -442,6 +442,8 @@ ssq-wallet-ext	panzk-zkvm	test:solana_squared_wallet_ext	-	the_browser_wallet	li
 ssq28-self-upgrade	panzk-zkvm	test:solana_squared_zolean_self_upgrade	-	a_ an_instance	heavy	-	--nocapture
 authmesh	dsig-mldsa	lib	-	-	light	-	-
 mesh-market	dregg-belt	lib	std	-	light	-	-
+jorts-keccak	dregg-belt	lib	std	jorts_keccak::	light	-	-
+jorts-keccak	dregg-belt	lib	std	cut_the_hash::	light	-	-
 solana-squared	panzk-zkvm	lib	-	solana_squared::blind_seq solana_squared::economics solana_squared::simulator	light	-	-
 ssq-promote	panzk-zkvm	lib	-	solana_squared::payword	light	-	-
 ssq-promote	panzk-zkvm	lib	-	solana_squared::clock	light	-	-
