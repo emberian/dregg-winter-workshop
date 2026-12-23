@@ -89,9 +89,10 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 # Builds: quick check here, everything else in the integrator's batches
 
 A commit does not wait for a test run. Commit and push a piece when its Lean file checks and its crate
-type-checks; the batch integrator (`scripts/integrator.py`, xbus peer `integrator`) takes `origin/main`,
-builds it once on hbox, runs every registered test whose executable or data changed, emits the artifacts
-whose emitters changed and builds the Lean projects that changed, then starts again on the newest commit.
+type-checks; the batch integrator (`scripts/integrator.py`, xbus peer `integrator`) takes the newest
+`origin/main`, emits the artifacts whose emitters changed, builds every registered test once (the light
+ones on dregg-forge, the heavy and GPU ones on hbox), runs those whose executable or data changed, builds
+the Lean projects that changed and checks the whole workspace once an hour, then starts again.
 A red on `main` is fixed forward by whoever can.
 
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
@@ -99,11 +100,12 @@ A red on `main` is fixed forward by whoever can.
   slower loop beside the batches; a light test that passes those limits is moved there by itself.
 * For one run, a bus message to `integrator`: `test <crate> [lib|all|test:<name>|bin:<name>] <filters...>`.
   It runs in the next batch, on `origin/main`, and the answer names the commit and the log.
-* The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch and where its time went, what is
-  not green, since which commit, and each log's path on hbox; `verdict-detail.txt` has every gate with
-  its seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch
-  takes the files its errors name (then the crate's directory) from the last commit in which it did, and
-  the verdict names each substitution.
+* The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch of each machine and where its time
+  went, then what is not green by cause (an error value or a failing line shared by many tests is one
+  cause), since which commit, with a log's machine and path; `verdict-detail.txt` has every gate with its
+  seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch takes
+  the files its errors name (then the crate's directory) from the last commit in which it did, and the
+  verdict names each substitution.
 * On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
   a time. Nothing heavier.
 * A measurement, or a question you need answered before you can go on: `scripts/hbox_gate.sh <you> --run
