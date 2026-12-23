@@ -108,10 +108,13 @@ so it is not the prover's: it is committed once, in a tree whose commitment the 
 first round. Two sum-checks beside the cells' and the rows': the values the rows' check ended on are the words at the addresses (one sum over addresses),
 and the weights of that sum are what the one-hot cells say (one of degree 12 over rows). No lookup argument and no second commitment by the prover.
 
-**The streams.** The steps read three streams of words: what the binary proof's transcript absorbed, what it drew, and what one run hands another. The
+**The streams.** The steps read streams of words: what the binary proof's transcript absorbed, what it drew, what one run hands another, and the words
+of the trees its opening reads (each block and the digest after it). The
 words lie in rows after the gates', whose own equation over `K192` a fixed cell switches off (word 31, cell 7: the rows' check sums the equation times one
-less that cell). An absorbed or drawn word is a word of the rows of the Keccak call that takes or gives it, and the prover fills those rows
-(`dsig_lastproof::hashing`); **no check speaks of their equations yet**. A value whose three words are side by side there is read where it is; any other
+less that cell). An absorbed or drawn word, a block's or a digest's is a word of the rows of the Keccak call that takes or gives it. The prover fills those rows
+(`dsig_lastproof::hashing`), and one sum-check over cells says each satisfies the equation of its row's kind (`Dsig.LastProof.Hashed`), in the prover and
+in the program. Two more streams are words of the others read alone: the 64 lanes of the opening by columns, which one linear check of the table ties to
+the lanes, and single words of leaves. A value whose three words are side by side is read where it is; any other
 is a row that copies three. Sixteen rows are public: `1`,
 `Z`, `Z^2` and the statement's 39 words.
 
@@ -174,8 +177,9 @@ switched-off rows: three calls of **814,355, 875,975 and 586,930 units**, 18,888
 4.0 GHz with the machine's others at load 45, 719 G instructions with the circuit's own tree (14.5 s) in them, 22.8 GB. The first call ends after the first round's rows
 and the last begins before the weights of the claim, so a check more has 585,000 units for its rounds and 813,000 for the weights of its values.
 
-**This is the runs and the claim batch of the binary check, not the whole of it.** The programs that are emitted do not have the proof's opening yet,
-and the prover and the program do not check the hashing rows' equations yet: see the end of this note. Until both do, it cannot stand in for today's check.
+**These measurements are of tables that are not yet a real batch's whole check.** The emitter now writes the whole (the runs, the claim batch, the
+opening, the transcript's calls and the trees': 226,037 rows on a shape of `large` at the opening below, `2^18`), and the program checks the hashing
+rows; a real batch has not been proved and settled through it: see the end of this note.
 
 **The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
 machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
@@ -280,9 +284,10 @@ statement a proof may not choose. Then the batch's flows are told and the vault 
 whoever opened it named that key; nothing about the state account has to be trusted, for another program's makes a check under a key nobody
 named. Only the opener of the state may take it, since who carries a check is paid for it.
 
-**It is behind the feature `last-proof`, in the program and in the node, and the program that is deployed does not have it.** An accepted last proof does not
-yet say that its streams are a proof's, so whoever makes one can choose the statement. The test of the whole path shows it: it settles a batch by a circuit of 400
-rows that knows nothing of batches. A vault that names such a key today has its committee's word and no more.
+**It is behind the feature `last-proof`, in the program and in the node, and the program that is deployed does not have it.** What an accepted last proof
+says depends on its circuit, and no room's whole circuit has been proved and settled yet: the test of the whole path settles a batch by a circuit of 400
+rows that knows nothing of batches. A vault that names such a key today has its committee's word and no more; one that names the key of a room's whole
+circuit will have the theorem above.
 
 The node (`solana-squared-node`, `l1::last_proof`) makes the proof, writes it to L1, has it checked in the two calls and settles, by the program made
 from `activities/Settlement.lean`: a settlement stopped after any of its transactions goes on from there, and one that finds another proof's work closes it
@@ -305,24 +310,23 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 
 ## What is left for the real one
 
-1. **The hashing's check in the prover and the program.** The binary proof's transcript and trees use the permutation at 12 rounds (the native wire:
-   the word duplex and `TurboSHAKE256`), and every call is rows of the table: the state after theta of each round, of bits, two rows a round, 26 rows a
-   permutation and 27 a call, its words in the row before its first state (`Dsig.LastProof.KeccakTable`, `KeccakSponge`). A row's kind is in fixed cells
-   of word 31; a cell has its kind's equation and some a second that says it is a bit, combined by a coin. The check is one sum-check over cells
-   (`Hashed.AcceptsH.hash`): 116 terms, degree six, 42 reads of the table at the rows above and at places moved by a lane's rotation, its index with the
-   row's bits first so that a prover keeps one table. Lean has it whole, with its counts. **The prover and the program do not have it yet** (they fill the
-   rows and switch their `K192` equation off), so on chain nothing speaks of those rows. `large` has 1,994 calls of the transcript, 53,837 rows.
-2. **The binary proof's opening among the emitted programs.** It is steps in Lean, whole (`PanZk.Zkvm.TransparentOpeningWhole`,
-   `openingWhole_accepts`: the program accepts exactly the streams of which `Opened` holds, and takes nothing as given but the claim): the lanes' value,
-   the claim the rounds start from (a Horner sum of the lanes' bits by columns, which the table gives by one linear check, `Cols`, where products would be
-   12,000), the rounds, the weight at the end (8,780 products), the places' bits, the folds, the agreement of the stages, the last polynomial, and the
-   routing of digests up each tree to a canopy. For `large` at 38 queries that is about 30,000 rows of arithmetic and 2,342 permutations of trees
-   (*count, from the source*). The emitter does not append these programs yet, and the binary proof has to be made for it: on the native wire, with
-   paths to a canopy (the one encoding whose calls do not depend on the places drawn), and with shape files of its own opening, so that the header the
-   rows pin is that proof's and not the one recursion uses (`step/last_wire.rs`).
-3. **Settlement by it** is built, for vaults that ask for it, behind a feature (below). It stays there until 1 and 2 are done.
+1. **A real batch through the whole.** The pieces are landed and have not met on one proof. The binary proof for the last proof is made on the
+   native wire (the word duplex and `TurboSHAKE256` at 12 rounds; `Common128`, rate `2^-8`, folds 6, 5, 5, paths to a canopy: 29 queries, 3,549
+   permutations for `large`, 16 s and 3 GB of binary prover; `step/last_wire.rs`), with shape files of its own opening, so the header the rows pin is that
+   proof's. Every call is rows of the table: the state after theta of each round, of bits, 26 rows a permutation and 27 a call
+   (`Dsig.LastProof.KeccakTable`, `KeccakSponge`), under one sum-check over cells of 116 terms and degree six with 42 reads of the table
+   (`Hashed.AcceptsH.hash`), which the prover and the program have. The opening is among the emitted programs
+   (`PanZk.Zkvm.TransparentOpeningWhole`, `openingWhole_accepts`: it takes nothing as given but the claim): about 39,000 rows, of which the folds,
+   agreement and last polynomial are 16,600, the weight at the end and the rounds 9,500, routing digests up the trees 6,300 and choosing a path's end
+   among a canopy's 3,700. To do: fill the table from one real proof's streams (the first time the gates meet a native proof), prove at `2^18` rows
+   with the hashing's check, settle in LiteSVM. One thing stands in the way that is not the last proof's: the runs' transcript in Rust is ahead of the
+   Lean steps (one inner sum-check for all regions), so a shape made from today's Rust is refused by the emitter at the first run.
+2. **What the opening's equations mean.** `Opened` is tied to the binary verifier's own checks of an opening but for the queries
+   (`02c371008`); that a stage's folds are the verifier's `foldFiber`, and the stages' first points and the last polynomial's value the verifier's, is
+   tested against a model of the verifier and not proved.
+3. **Settlement by it** is built, for vaults that ask for it, behind a feature (below). It stays there until 1 is done.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
-   rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*). A
-   fixed cell that switches a row's own equation off would let a stream's row hold 27 words and save the copies.
+   rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*).
+   The runs' transcript is the largest part of the hashing (1,646 of `large`'s 1,774 calls), so a shorter transcript is rows twice.
 5. **The prover.** At `2^28` cells the plan in the tree is 26 s of one core, half of it the first code, and near what the processor can do (`prover-ceiling.md`). The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
    of the plan's at 41% more units on the run.
