@@ -106,6 +106,7 @@ mod kind {
     pub const COLUMNS: u8 = 11;
     pub const SCALE: u8 = 12;
     pub const HALVE: u8 = 13;
+    pub const RUNS: u8 = 14;
 }
 
 /// A run: its first absorbed word, one past its last, its operations, and those that are structured, an outer one before those inside.
@@ -484,7 +485,11 @@ impl Checks {
                     }
                 };
                 let g = &mut self.g;
-                if let Some(x) = scaled_sum(g, span, &v) {
+                let value = match scaled_sum(g, span, &v) {
+                    None => batched(g, span, &v, parts)?,
+                    x => x,
+                };
+                if let Some(x) = value {
                     let before = v.len();
                     v.resize(before + made(steps), Id::MAX);
                     if let Some(out) = span.outs.first().filter(|o| **o as usize >= before) {
@@ -671,6 +676,295 @@ fn scaled_sum(g: &mut Graph, span: &Span, v: &[Id]) -> Option<Id> {
     let inner = g.put(Node::Loop(Box::new(Loop { kind: Kind::Horner, args: s.args[1..].iter().chain(beta).copied().collect(), at: (0, 0) })));
     let sum = g.put(Node::Out(inner, 0));
     Some(g.mul(s.args[0], sum))
+}
+
+/// A value of the plan by which the machine adds up `eq(x, w)` by powers of `beta` over the words of ports (`op::RUNS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// `beta^n`.
+    Power(u32),
+    /// `prod_(t < free) (1 + x_t + x_t beta^(2^t))`: the sum over a block of `2^free` words is this times `eq` of its place.
+    Free(u32),
+    /// `eq` of a place at the coordinates from `free` to `top`: `(top, the place from the top on, 32 - free, free)`, so that these are in
+    /// the order the machine makes them in.
+    Place(u32, u32, u32, u32),
+    /// `u + v c`.
+    Step(Option<u32>, u32, u32),
+    /// `u + r_t (u + v)`.
+    Choose(u32, Option<u32>, u32),
+}
+
+/// How [`Plan::sums`] cuts the words: the words that are alike from coordinate `low` on are one product of `eq` of that place, and a sum
+/// over the coordinates below, which runs that start alike share; `whole` a run of few such pieces is their sum, each piece's power of
+/// `beta` being in the sum over the low coordinates; and `apart` a run ends where another port's does.
+#[derive(Clone, Copy)]
+struct Cut {
+    low: u32,
+    whole: bool,
+    apart: bool,
+}
+
+/// The values of a plan, each once.
+#[derive(Default)]
+struct Plan {
+    parts: Vec<Part>,
+    at: BTreeMap<Part, u32>,
+}
+
+impl Plan {
+    fn put(&mut self, p: Part) -> u32 {
+        *self.at.entry(p).or_insert_with(|| {
+            self.parts.push(p);
+            self.parts.len() as u32 - 1
+        })
+    }
+
+    fn place(&mut self, free: u32, top: u32, w: u32) -> u32 {
+        self.put(Part::Place(top, w << free, 32 - free, free))
+    }
+
+    /// `a`, of `n` words, and `b` after it.
+    fn join(&mut self, a: u32, n: u32, b: u32) -> u32 {
+        let power = self.put(Part::Power(n));
+        self.put(Part::Step(Some(a), power, b))
+    }
+
+    /// The sum over the `n` consecutive words from `w` on.
+    fn run(&mut self, w: u32, n: u32, vars: u32, cut: Cut) -> u32 {
+        let side = 1 << cut.low;
+        // Whole blocks, each as long as may be, and parts of the shortest: `eq` of the place, the sum over the free coordinates.
+        let (mut pieces, mut at) = (Vec::new(), w);
+        while at < w + n {
+            let left = w + n - at;
+            let (free, len, sum) = if at % side == 0 && left >= side {
+                let free = (cut.low..=vars).rev().find(|k| at % (1 << k) == 0 && left >= 1 << k).unwrap_or(cut.low);
+                (free, 1 << free, (free != 0).then(|| self.put(Part::Free(free))))
+            } else {
+                let (from, len) = (at % side, left.min(side - at % side));
+                let mut sum = self.place(0, cut.low, from + len - 1);
+                for j in (from..from + len - 1).rev() {
+                    let e = self.place(0, cut.low, j);
+                    sum = self.join(e, 1, sum);
+                }
+                (cut.low, len, Some(sum))
+            };
+            let place = (free != vars).then(|| self.place(free, vars, at >> free));
+            pieces.push((at - w, len, place, sum));
+            at += len;
+        }
+        if cut.whole && pieces.len() < 4 {
+            let mut all = None;
+            for (before, _, place, sum) in pieces {
+                let sum = match (sum, before) {
+                    (s, 0) => s,
+                    (None, n) => Some(self.put(Part::Power(n))),
+                    (Some(s), n) => {
+                        let power = self.put(Part::Power(n));
+                        Some(self.put(Part::Step(None, power, s)))
+                    }
+                };
+                all = match (all, place, sum) {
+                    (None, Some(p), None) => Some(p),
+                    (None, None, s) => s,
+                    (u, Some(p), Some(s)) => Some(self.put(Part::Step(u, p, s))),
+                    _ => unreachable!("a run of a word at least, each word once"),
+                };
+            }
+            return all.expect("a piece");
+        }
+        let mut all = None;
+        for (_, len, place, sum) in pieces.into_iter().rev() {
+            let piece = match (place, sum) {
+                (Some(p), Some(s)) => self.put(Part::Step(None, p, s)),
+                (p, s) => p.or(s).expect("a block of all words has free coordinates"),
+            };
+            all = Some(all.map_or(piece, |rest| self.join(piece, len, rest)));
+        }
+        all.expect("a piece")
+    }
+
+    /// The sum over each of `ports`, lists of words. Runs that occur more than once are made once, and so are two neighbours that do: of
+    /// these those that occur most are joined first.
+    fn sums(&mut self, ports: &[&[u64]], vars: u32, cut: Cut) -> Vec<u32> {
+        let runs: Vec<Vec<&[u64]>> = ports.iter().map(|p| p.chunk_by(|a, b| a + 1 == *b).collect()).collect();
+        let ends: BTreeSet<u64> = runs.iter().flatten().filter(|_| cut.apart).flat_map(|r| [r[0], r[r.len() - 1] + 1]).collect();
+        let mut len: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut lists: Vec<Vec<u32>> = Vec::new();
+        for port in runs {
+            let pieces = port.into_iter().flat_map(|r| r.chunk_by(|_, b| !ends.contains(b)));
+            lists.push(pieces.map(|r| {
+                let x = self.run(r[0] as u32, r.len() as u32, vars, cut);
+                len.insert(x, r.len() as u32);
+                x
+            }).collect());
+        }
+        loop {
+            let mut n: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+            for l in &lists {
+                // Of three alike in a row, one pair.
+                let mut i = 0;
+                while i + 1 < l.len() {
+                    *n.entry((l[i], l[i + 1])).or_default() += 1;
+                    i += 1 + usize::from(l[i] == l[i + 1] && l.get(i + 2) == Some(&l[i]));
+                }
+            }
+            let best = n.into_iter().filter(|x| x.1 > 1).max_by_key(|(p, n)| (*n, len[&p.0].is_power_of_two(), core::cmp::Reverse(*p)));
+            let Some(((a, b), _)) = best else { break };
+            let both = self.join(a, len[&a], b);
+            len.insert(both, len[&a] + len[&b]);
+            for l in &mut lists {
+                let mut out = Vec::with_capacity(l.len());
+                let mut i = 0;
+                while i < l.len() {
+                    let two = l[i..].starts_with(&[a, b]);
+                    out.push(if two { both } else { l[i] });
+                    i += 1 + usize::from(two);
+                }
+                *l = out;
+            }
+        }
+        lists.iter().map(|l| l[..l.len() - 1].iter().rev().fold(l[l.len() - 1], |sum, a| self.join(*a, len[a], sum))).collect()
+    }
+
+    /// `sum_p eq(r, p) x_p` for the values `x`, of `coordinates` coordinates `r`.
+    fn chosen(&mut self, mut x: Vec<u32>, coordinates: u32) -> u32 {
+        for t in 0..coordinates {
+            x = x.chunks(2).map(|p| if p.get(1) == Some(&p[0]) { p[0] } else { self.put(Part::Choose(p[0], p.get(1).copied(), t)) }).collect();
+        }
+        x[0]
+    }
+
+    /// The list of the operation that leaves the values `outs`, how many values it keeps beside them, and its products.
+    fn list(&self, vars: u32, outs: &[u32]) -> (Vec<u16>, u32, usize) {
+        // What the sums need, each after what it needs.
+        let (mut seen, mut steps, mut powers, mut free) = (BTreeSet::new(), Vec::new(), BTreeSet::new(), 0);
+        let mut places = BTreeSet::new();
+        let mut stack: Vec<(u32, bool)> = outs.iter().map(|x| (*x, false)).collect();
+        while let Some((x, done)) = stack.pop() {
+            if done {
+                steps.push(x);
+            } else if seen.insert(x) {
+                match self.parts[x as usize] {
+                    Part::Power(n) => _ = powers.insert(n),
+                    Part::Free(k) => free = free.max(k),
+                    p @ Part::Place(..) => _ = places.insert(p),
+                    Part::Step(u, v, c) => stack.extend([(x, true), (v, false), (c, false)].into_iter().chain(u.map(|u| (u, false)))),
+                    Part::Choose(u, v, _) => stack.extend([(x, true), (u, false)].into_iter().chain(v.map(|v| (v, false)))),
+                }
+            }
+        }
+        let squares = powers.iter().map(|n| n.ilog2() + 1).max().unwrap_or(1).max(free);
+        // A power that is no square: that of its bits below the highest, times that.
+        let mut power: BTreeMap<u32, u16> = (0..squares).map(|t| (1 << t, t as u16)).collect();
+        let mut more = Vec::new();
+        for n in powers {
+            let mut sum = 0;
+            for t in (0..squares).filter(|t| n >> t & 1 == 1) {
+                let next = sum + (1 << t);
+                if !power.contains_key(&next) {
+                    more.extend([power[&sum], t as u16]);
+                    power.insert(next, power.len() as u16);
+                }
+                sum = next;
+            }
+        }
+        let before = power.len() + free as usize;
+        let place: BTreeMap<Part, usize> = places.iter().enumerate().map(|(i, p)| (*p, before + i)).collect();
+        let step: BTreeMap<u32, usize> = steps.iter().enumerate().map(|(i, x)| (*x, before + places.len() + i)).collect();
+        let name = |x: u32| match self.parts[x as usize] {
+            Part::Power(n) => power[&n],
+            Part::Free(k) => (power.len() + k as usize - 1) as u16,
+            p @ Part::Place(..) => place[&p] as u16,
+            _ => step[&x] as u16,
+        };
+        let counts = [vars, free, squares, more.len() as u32 / 2, places.len() as u32, steps.len() as u32, outs.len() as u32];
+        let mut out: Vec<u16> = counts.iter().map(|x| *x as u16).collect();
+        let mut products = more.len() / 2 + (2 * free as usize).saturating_sub(1) + steps.len();
+        out.extend(more);
+        let mut last = None;
+        for p in &places {
+            let Part::Place(top, w, _, free) = *p else { unreachable!("a place") };
+            out.extend([(free | top << 8) as u16, (w >> free) as u16]);
+            let here = (free as usize, top as usize, w >> free);
+            let (same, other) = machine::alike(last, here);
+            products += here.1 - here.0 - same - usize::from(same == 0 || other);
+            last = Some(here);
+        }
+        let or = |x: Option<u32>| x.map_or(NONE, name);
+        out.extend(steps.iter().flat_map(|x| match self.parts[*x as usize] {
+            Part::Step(u, v, c) => [or(u), name(v), name(c)],
+            Part::Choose(u, v, t) => [name(u), or(v), 0x8000 | t as u16],
+            _ => unreachable!("a step"),
+        }));
+        out.extend(outs.iter().map(|x| name(*x)));
+        (out, vars + (before + places.len() + steps.len()) as u32, products)
+    }
+}
+
+/// The plans of `sum_p eq(r, p) sum_i beta^i eq(x, w_(p, i))` for the words `w` of the ports after each one's first `before`, and with one
+/// before them of `sum_p eq(r, p) eq(x, w_(p, 0))`: by way of cutting the words, the list, how many values it keeps, and its products.
+pub(super) fn plans(ports: &[&[u64]], before: usize, vars: u32, coordinates: u32) -> Vec<(Vec<u16>, u32, usize)> {
+    let after: Vec<&[u64]> = ports.iter().map(|w| &w[before..]).collect();
+    let of = |cut: Cut| {
+        let mut plan = Plan::default();
+        let sums = plan.sums(&after, vars, cut);
+        let mut outs = vec![plan.chosen(sums, coordinates)];
+        if before == 1 {
+            let firsts = ports.iter().map(|w| plan.run(w[0] as u32, 1, vars, cut)).collect();
+            outs.push(plan.chosen(firsts, coordinates));
+        }
+        plan.list(vars, &outs)
+    };
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    (0..=vars.min(4)).flat_map(|low| ways.map(|(whole, apart)| of(Cut { low, whole, apart }))).collect()
+}
+
+/// The value of a `RUNS`, the sum by powers of the weights of the claims on a segment, from the sums over its ports' words.
+fn batched(g: &mut Graph, span: &Span, v: &[Id], parts: &Parts<'_>) -> Made<Option<Id>> {
+    let ([before, ports, n, words @ ..], kind::RUNS) = (&span.params[..], span.kind) else { return Ok(None) };
+    let args: Vec<Id> = span.args.iter().map(|x| v[*x as usize]).collect();
+    let (before, ports, n) = (*before as usize, *ports as usize, *n as usize);
+    if args.len() < 14 + ports || words.len() != n * ports.max(1) || before > 1 || n <= before || args.iter().any(|x| matches!(g.get(*x), Node::Bit(..))) {
+        return Ok(None);
+    }
+    let (tau, rest) = args.split_at(6);
+    let (pi, rest) = rest.split_at(ports);
+    let (low, rest) = rest.split_at(6);
+    let (x, beta) = rest.split_at(rest.len() - 1);
+    let vars = x.len() as u32;
+    if vars > 16 || words.iter().any(|w| w >> vars != 0) {
+        return Ok(None);
+    }
+    // The ports' weights are `eq` at a point: of no coordinate, of one, or a table's.
+    let point = match pi {
+        [] => Vec::new(),
+        [one] if *g.get(*one) == Node::Const(ONE) => Vec::new(),
+        [not, r] if *g.get(*not) == Node::Sum(ONE, vec![(*r, ONE)]) => vec![*r],
+        _ => match g.get(pi[0]) {
+            Node::Out(t, 0) if pi.iter().enumerate().all(|(i, x)| *g.get(*x) == Node::Out(*t, i as u32)) => match g.get(*t) {
+                Node::Loop(l) if l.kind == Kind::Table => l.args.clone(),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+    };
+    // The way of cutting the words that leaves the fewest products.
+    let plans = plans(&words.chunks(n).collect::<Vec<_>>(), before, vars, point.len() as u32);
+    let (list, work, _) = plans.into_iter().min_by_key(|(list, _, products)| (*products, list.len())).ok_or("no way to cut")?;
+    let outs = 1 + before as u32;
+    let kind = Kind::Runs { list: parts.list(list)?, vars, outs, work };
+    let sums = g.put(Node::Loop(Box::new(Loop { kind, args: [x, &point, beta].concat(), at: (0, 0) })));
+    // `eq` of the low six coordinates: at `tau`, by one more power for the words after the first, and at zero for that.
+    let at: Vec<Id> = low.iter().zip(tau).map(|(x, t)| g.sum(ONE, [(*x, ONE), (*t, ONE)])).collect();
+    let mut value = g.put(Node::Out(sums, 0));
+    value = g.prod(at.into_iter().chain([value]).chain(beta.iter().copied().take(before)));
+    if before == 1 {
+        let zero: Vec<Id> = low.iter().map(|x| g.sum(ONE, [(*x, ONE)])).collect();
+        let first = g.put(Node::Out(sums, 1));
+        let first = g.prod(zero.into_iter().chain([first]));
+        value = g.add(value, first);
+    }
+    Ok(Some(value))
 }
 
 /// The structured operation of `span`, a value of the graph, if the machine runs its kind.
@@ -1139,6 +1433,12 @@ impl<'a> Writer<'a> {
             Kind::Scale => (op::SCALE, 0, n - 1, vec![Unit::Is(n - 1), self.row(&l.args[1..])?, Unit::At(self.value(l.args[0])?)]),
             Kind::Halve => (op::HALVE, 0, n / 2, vec![Unit::Is(n / 2), self.row(&l.args)?]),
             Kind::Dot => return self.dot(x, &l.args),
+            Kind::Runs { list, vars, outs, work } => {
+                let (x, rest) = l.args.split_at(vars as usize);
+                let (beta, r) = rest.split_last().ok_or("runs without their value")?;
+                let r = if r.is_empty() { Unit::Is(NONE as u32) } else { self.row(r)? };
+                (op::RUNS, 0, outs + work, vec![Unit::Is(list as u32), self.row(x)?, Unit::At(self.value(*beta)?), r])
+            }
             Kind::Index { list, n, low, lows } => {
                 let (a, b) = l.args.split_at(lows as usize);
                 (op::INDEX, low, n, vec![Unit::Is(n), Unit::Is(list as u32), self.row(a)?, self.row(b)?])
@@ -2080,7 +2380,7 @@ pub fn profile(key: &[u64]) -> Made<Profile> {
                 p.loops += 1;
                 5
             }
-            op::INDEX | op::SELECTORS | op::TILING => {
+            op::INDEX | op::SELECTORS | op::TILING | op::RUNS => {
                 p.loops += 1;
                 if o == op::SELECTORS { 5 } else { 6 }
             }

@@ -184,6 +184,13 @@ pub mod op {
     pub const SCALE: u8 = 32;
     /// `dst n x y`: the products of the `n` values from `x` on, each with one from `y` on, added up.
     pub const INNER: u8 = 33;
+    /// `dst list x beta r`: sums of `eq(x, w)` by powers of `beta` over runs of words, `r` the coordinates of the ports or `NONE`. The list:
+    /// `n k s e b m o`, the coordinates of `x`, those free in the longest block, and how many squares, products of powers, places, steps and
+    /// sums there are. It makes values, and numbers them in this order: `beta^(2^t)` for `t < s`; of each `i j` that comes next in the
+    /// list the product of two powers; `prod_(t < f) (1 + x_t + x_t beta^(2^t))` for `f` from 1 to `k`; of each `(free, top) place`, in
+    /// their order, `eq` of the place at the coordinates from `free` to `top`; of each `u v c` the value `u + v c`, or when `c` has its
+    /// highest bit `u + r_c (u + v)`, where `NONE` is zero. Last are the numbers of the sums (Lean `TransparentRuns`).
+    pub const RUNS: u8 = 34;
 }
 
 // The words of a check.
@@ -815,10 +822,11 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                     self.lay(&o[2..], n, look(o, 1), count)?;
                     2 + 2 * n
                 }
-                op::INDEX | op::SELECTORS | op::TILING => {
+                op::INDEX | op::SELECTORS | op::TILING | op::RUNS => {
                     let done = match head as u8 {
                         op::INDEX => self.index(ops, o, n)?,
                         op::SELECTORS => self.selectors(ops, o, n)?,
+                        op::RUNS => self.runs(ops, o)?,
                         _ => self.tiling(ops, o, n)?,
                     };
                     if !done {
@@ -1431,6 +1439,98 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         Ok(true)
     }
 
+    /// [`op::RUNS`]. `PIECE`: one more than the places and steps done. After the sums it keeps `eq` of the last place's highest coordinates,
+    /// and the values it makes.
+    #[inline(never)]
+    fn runs(&mut self, ops: &[u16], o: &[u16]) -> Step<bool> {
+        let l = LIMBS;
+        let list = look(o, 2) as usize;
+        let [vars, most, squares, more, places, steps, outs] = core::array::from_fn(|i| look(ops, list + i) as usize);
+        if vars > 16 || most > vars || most > squares || squares == 0 {
+            return Err(Refused::Key);
+        }
+        let before = squares + more + most;
+        let dst = self.row(look(o, 1), outs + vars + before + places + steps)?;
+        let x = self.row(look(o, 3), vars)?;
+        let path = dst + l * outs;
+        let made = path + l * vars;
+        let first = list + 7 + 2 * more;
+        let mut i = self.at(PIECE);
+        if i == 0 {
+            if !self.take(price::OP + (price::SQUARE + price::ADD) * squares as u64 + (price::MUL + price::ADD) * (2 * most + more) as u64) {
+                return Ok(false);
+            }
+            let mut b = self.operand(look(o, 4));
+            for t in 0..squares {
+                if t != 0 {
+                    b = b.square();
+                }
+                self.store(made + l * t, &b);
+            }
+            for t in 0..more {
+                let [u, v] = core::array::from_fn(|i| self.load(made + l * look(ops, list + 7 + 2 * t + i) as usize));
+                self.store(made + l * (squares + t), &times(&u, &v));
+            }
+            let mut p = Ext3::ONE;
+            for t in 0..most {
+                let f = times(&self.load(x + l * t), &(self.load(made + l * t) ^ Ext3::ONE)) ^ Ext3::ONE;
+                p = if t == 0 { f } else { times(&p, &f) };
+                self.store(made + l * (squares + more + t), &p);
+            }
+            i = 1;
+        }
+        let place = |i: usize| {
+            let (a, b) = (look(ops, first + 2 * i), look(ops, first + 2 * i + 1));
+            ((a & 0xff) as usize, (a >> 8) as usize, b as u32)
+        };
+        let made = made + l * before;
+        while i <= places {
+            let (free, top, w) = place(i - 1);
+            if top > vars || free >= top {
+                return Err(Refused::Key);
+            }
+            let (same, other) = alike(if i == 1 { None } else { Some(place(i - 2)) }, (free, top, w));
+            let depth = top - free;
+            // The first coordinate is a value as it is, and so is what the other way leaves.
+            let products = depth - same - usize::from(same == 0 || other);
+            if !self.take(price::OP + price::MUL * products as u64) {
+                break;
+            }
+            let mut v = if same == 0 { Ext3::ONE } else { self.load(path + l * (same - 1)) };
+            for j in same..depth {
+                v = if j == same && other {
+                    v ^ self.load(path + l * j)
+                } else {
+                    let f = self.eq_bit(x + l * (top - 1 - j), w >> (depth - 1 - j) & 1 == 1);
+                    if j == 0 { f } else { times(&v, &f) }
+                };
+                self.store(path + l * j, &v);
+            }
+            self.store(made + l * (i - 1), &v);
+            i += 1;
+        }
+        let step = first + 2 * places;
+        let all = made - l * before;
+        while i > places && i <= places + steps && self.take(price::MUL + 2 * price::ADD) {
+            let [u, v, c] = core::array::from_fn(|k| look(ops, step + 3 * (i - 1 - places) + k));
+            let of = |v: u16| if v == NONE { Ext3::ZERO } else { self.load(all + l * v as usize) };
+            let u = of(u);
+            let p = if c >> 15 == 1 { times(&self.operand(look(o, 5) + (c & 0x7fff)), &(u ^ of(v))) } else { times(&of(v), &of(c)) };
+            self.store(made + l * (i - 1), &(u ^ p));
+            i += 1;
+        }
+        if i <= places + steps || !self.take(price::OP + price::ADD * outs as u64) {
+            self.set(PIECE, i);
+            return Ok(false);
+        }
+        for t in 0..outs {
+            let v = self.load(all + l * look(ops, step + 3 * steps + t) as usize);
+            self.store(dst + l * t, &v);
+        }
+        self.set(PIECE, 0);
+        Ok(true)
+    }
+
     /// [`op::HORNER`]. `PIECE`: values taken in, from the last on.
     #[inline(never)]
     fn horner(&mut self, o: &[u16]) -> Step<bool> {
@@ -2023,6 +2123,18 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         }
         Ok(())
     }
+}
+
+/// Of two places `(free, top) place` one after the other in a list of [`op::RUNS`], how many of the highest coordinates they choose alike,
+/// and whether the first went the other way at the next: the two ways add up to what is before them.
+#[inline(always)]
+pub(super) fn alike(before: Option<(usize, usize, u32)>, (free, top, w): (usize, usize, u32)) -> (usize, bool) {
+    let Some((f, t, b)) = before.filter(|p| p.1 == top) else { return (0, false) };
+    let (d, depth) = (t - f, top - free);
+    let m = d.min(depth);
+    let differ = (b >> (d - m)) ^ (w >> (depth - m));
+    let same = m - (32 - differ.leading_zeros() as usize).min(m);
+    (same, same < m)
 }
 
 /// The product. One copy of it serves the program: written out at each place it is needed, the products are most of the program's bytes.

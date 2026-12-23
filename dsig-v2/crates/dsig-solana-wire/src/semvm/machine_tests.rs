@@ -2,7 +2,7 @@
 use super::*;
 use crate::keccak::HostKeccak256;
 use crate::semvm::graph::{E, ONE, ZERO, add, mul};
-use crate::semvm::key::{Check, conjugates, dual_y};
+use crate::semvm::key::{Check, conjugates, dual_y, plans};
 
 fn rng() -> dsig_field::rng::XofRng {
     dsig_field::rng::XofRng::from_seed([7; 32])
@@ -89,4 +89,51 @@ fn the_ring_switch_is_its_definition() {
     let (key, mut check) = machine(&ops, &alpha, &absorbed);
     let want = lanes.iter().enumerate().fold(ZERO, |s, (u, x)| add(&s, &mul(&[1 << u, 0, 0], &phi(&alpha, x))));
     assert_eq!(made(&key, &mut check), want);
+}
+
+/// The sums over ports' words by powers of a value, however the words are cut and however many calls it takes, are their definition.
+#[test]
+fn sums_over_runs_of_words_are_their_definition() {
+    let mut rng = rng();
+    let ports: [&[u64]; 3] = [&[6, 4, 4, 4, 4, 9, 10, 11, 12, 21, 22, 23, 24], &[6, 21, 22, 23, 24, 0, 1, 2, 3, 13, 14, 15, 16], &[7, 13, 14, 15, 16, 30, 2, 31, 4, 9, 10, 11, 12]];
+    let whole: alloc::vec::Vec<u64> = (0..32).chain([5]).collect();
+    for (ports, before, vars, coordinates) in [(&ports[..], 1, 5usize, 2usize), (&ports[1..2], 1, 5, 0), (&ports[..2], 0, 6, 1), (&[&whole[..]][..], 0, 5, 0)] {
+        // Drawn: beta, x, r.
+        let draws: alloc::vec::Vec<E> = (0..1 + vars + coordinates).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
+        let words: alloc::vec::Vec<u64> = draws.iter().flat_map(|x| x.to_vec()).collect();
+        let (beta, x, r) = (&draws[0], &draws[1..1 + vars], &draws[1 + vars..]);
+        let eq = |p: &[E], w: usize| p.iter().enumerate().fold(ONE, |e, (t, x)| mul(&e, &if w >> t & 1 == 1 { *x } else { add(x, &ONE) }));
+        let sum = |of: &dyn Fn(&[u64]) -> E| ports.iter().enumerate().fold(ZERO, |s, (p, w)| add(&s, &mul(&eq(r, p), &of(w))));
+        let mut want = alloc::vec![sum(&|w| w[before..].iter().rev().fold(ZERO, |s, w| add(&mul(&s, beta), &eq(x, *w as usize))))];
+        if before == 1 {
+            want.push(sum(&|w| eq(x, w[0] as usize)));
+        }
+        for (list, work, _) in plans(ports, before, vars as u32, coordinates as u32) {
+            let dst = 12u16;
+            assert!(dst as usize + want.len() + work as usize <= 200, "{work} values");
+            // The list is after the program, which starts at the key's first unit.
+            let ends = 3 * draws.len() + 7;
+            let mut ops: alloc::vec::Vec<u16> = (0..draws.len()).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i as u16, (LIMBS * i) as u16]).collect();
+            ops.extend([op::RUNS as u16, dst, ends as u16, 1, 0, if coordinates == 0 { NONE } else { 1 + vars as u16 }, op::END as u16]);
+            assert_eq!(ops.len(), ends);
+            ops.extend(&list);
+            for budget in [50_000, 100_000, 1_000_000] {
+                let (key, mut check) = machine(&ops, &words, &[]);
+                check[c::AT + DRAWN] = words.len() as u64;
+                for _ in 0..100 {
+                    if check[c::PHASE] != PROGRAM {
+                        break;
+                    }
+                    let r = crank(&HostKeccak256, &key, &[], &mut check, budget, 0);
+                    assert!(r == Ok(false) || check[c::PHASE] == FACTORS, "{r:?}");
+                }
+                assert_eq!(check[c::PHASE], FACTORS, "calls of {budget} do not get there");
+                for (i, want) in want.iter().enumerate() {
+                    let at = c::LEN + words.len() + LIMBS * (dst as usize + i);
+                    let got: E = core::array::from_fn(|i| from_tower(check[at + i]));
+                    assert_eq!(got, *want, "sum {i}, calls of {budget}");
+                }
+            }
+        }
+    }
 }

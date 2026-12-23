@@ -2752,6 +2752,12 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         Some(is)
     }).flatten().chain([1 << 8, 7967]));
     lists.extend((0..33u16).map(|i| i * 5));
+    // Sums over runs of words of 9 coordinates: 200 places and 300 steps, of all kinds, after 16 values the operation makes first.
+    let runs = lists.len() as u16;
+    lists.extend([9, 6, 6, 4, 200, 300, 2, 0, 1, 1, 2, 6, 2, 0, 5]);
+    lists.extend((0..200u16).flat_map(|i| [9 << 8, 2 * i + i % 2]));
+    lists.extend((0..300u16).flat_map(|i| [if i % 7 == 0 { machine::NONE } else { 16 + i % 200 }, 16 + i * 7 % 200, if i % 3 == 0 { 0x8000 | i % 9 } else { i % 16 }]));
+    lists.extend([515, 514]);
     let d = machine::LIMBS as u16;
     // Registers 0..12 are drawn values; a value read is the next of the absorbed.
     let drawn: Vec<u16> = (0..12).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i, d * i]).collect();
@@ -2759,7 +2765,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     let (n, most) = (22u16, 28u16);
     // The table of ten of them.
     let table = [op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0];
-    let work: [(&str, Vec<u16>, usize); 19] = [
+    let work: [(&str, Vec<u16>, usize); 20] = [
         ("two tables of ten variables", [table, table].concat(), 0),
         ("a table and its halves' sums, 8 times", [&table[..], &[op::HALVE as u16, 1_200, 512, 100].repeat(8)].concat(), 0),
         ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * machine::LIMBS),
@@ -2781,6 +2787,7 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
                 .collect(),
             0,
         ),
+        ("sums over runs of words, 4 times", [op::RUNS as u16, 1_200, runs, 0, 10, 0].repeat(4), 0),
         ("300 indices from two tables", [&table[..], &[op::INDEX as u16 | 4 << 8, 1_200, 300, 1, 100, 200].repeat(4)].concat(), 0),
         (
             "a layout's selectors and the weights of eight claims",

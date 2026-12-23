@@ -349,10 +349,16 @@ theorem weightEval_spec {s : St bin320} (g : SegClaims bin320) {beta : V} {β : 
     {x : List V} {lv : List BinExt320}
     (hw : Spec S s (g.weights x) True (fun ls s' => HoldsL S s' ls lv ∧ Same s s')) :
     Spec S s (g.weightEval beta x) True (Val S s (Dsig.Spine.rlc β lv)) := by
-  refine Spec.bindT hw ?_
-  rintro ls s1 hE ⟨hls, hc, he⟩
-  rw [← hornerV_eq]
-  exact (horner_spec hE.inv hls (hb.mono hE)).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1.trans hc, hq.2.2.trans he⟩
+  have steps : Spec S s (do horner (← g.weights x) beta) True (Val S s (Dsig.Spine.rlc β lv)) := by
+    refine Spec.bindT hw ?_
+    rintro ls s1 hE ⟨hls, hc, he⟩
+    rw [← hornerV_eq]
+    exact (horner_spec hE.inv hls (hb.mono hE)).conseq Iff.rfl fun _ _ _ hq => ⟨hq.1, hq.2.1.trans hc, hq.2.2.trans he⟩
+  unfold SegClaims.weightEval
+  dsimp only
+  split
+  · exact steps
+  · exact marked_spec _ _ _ _ steps fun _ _ _ h => h
 
 #assert_std_axioms eqFactors_spec eqIdx_spec target_spec hornerV_eq weightEval_spec
 
@@ -651,7 +657,8 @@ def tWeights (c : Coins) (p : Part) (x : List V) : VM bin320 (List V) := do
 theorem targetClaims_one (L : Link) (p : Part) (hp : L.parts = [p]) (c : Coins) (r tVals : List V) :
     targetClaims L c r tVals =
       [{ seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop 0).take L.ncols,
-         weights := tWeights c p }] := by
+         weights := tWeights c p,
+         runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }] := by
   unfold targetClaims; rw [hp]
   simp only [List.zipIdx_cons, List.zipIdx_nil, List.map_cons, List.map_nil, Nat.zero_mul]
   rfl
@@ -1288,7 +1295,9 @@ theorem rowClaims_eq (L : Link) (c : Coins) (h : Host) (r point vals : List V) :
       let eqPi ← eqTable (point.take h.portVars)
       pure
         ({ seg := h.seg, lo := h.strideVars, shared := point.drop h.portVars, values := vals.take (1 + L.coords),
-           weights := hWeights L.coords c (h.ports.map fun p => p.enWord :: p.coordWords) eqPi },
+           weights := hWeights L.coords c (h.ports.map fun p => p.enWord :: p.coordWords) eqPi,
+           runs := wordRuns 1 h.ports.length (1 + L.coords) (h.ports.map fun p => p.enWord :: p.coordWords).flatten
+             (c.tauB ++ eqPi.take h.ports.length) },
          { seg := h.ptrSeg, lo := 6, shared := point,
            values := (((vals.drop (1 + L.coords)).take L.widths.length).zip
              (vals.drop (1 + L.coords + L.widths.length))).flatMap fun (a, b) => [a, b],
@@ -1384,7 +1393,7 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   have hrl : r.length = L.entryVars := by rw [All₂.length hrR]; simp [R, run]
   have hB := verifyBatch_spec hE9.inv L.bitVars
     { seg := p.seg, lo := p.slotVars, shared := List.take p.entryVars r, values := List.take L.ncols tVals,
-      weights := tWeights c p }
+      weights := tWeights c p, runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }
     (vs := R.tv) (sh := R.r.take p.entryVars)
     (by
       have := All₂.takeN L.ncols (HoldsL.mono hE59 (HoldsL.mono hE5 htvR))
@@ -1487,7 +1496,9 @@ theorem verify_spec (L : Link) (p : Part) (h : Host) (hp : L.parts = [p]) (hh : 
   -- the host batch
   have hB2 := verifyBatch_spec hE27.inv L.bitVars
     { seg := h.seg, lo := h.strideVars, shared := List.drop h.portVars pt, values := List.take (1 + L.coords) vals,
-      weights := hWeights L.coords c (List.map (fun p => p.enWord :: p.coordWords) h.ports) eqPi }
+      weights := hWeights L.coords c (List.map (fun p => p.enWord :: p.coordWords) h.ports) eqPi,
+      runs := wordRuns 1 h.ports.length (1 + L.coords) (List.map (fun p => p.enWord :: p.coordWords) h.ports).flatten
+        (c.tauB ++ eqPi.take h.ports.length) }
     (vs := R.vals.take (1 + L.coords)) (sh := R.pt.drop h.portVars)
     (All₂.takeN _ (HoldsL.mono hE27 (HoldsL.mono hE2126 hvR)))
     (All₂.dropN _ (HoldsL.mono hE27 hpt26))

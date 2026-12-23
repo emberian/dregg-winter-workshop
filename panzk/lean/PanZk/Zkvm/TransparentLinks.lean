@@ -296,6 +296,11 @@ structure SegClaims (F : ChallengeField) where
   shared : List V
   values : List V
   weights : List V → VM F (List V)
+  /-- When the claims weigh words of a record, what `TransparentVm.Kind.runs` says of them: its parameters, and its values before `x`. -/
+  runs : Option (List Nat × List V) := none
+
+/-- What `SegClaims.runs` says of claims that weigh `n` words of each of `q` ports, those before the `e`-th at bit 0. -/
+def wordRuns (e q n : Nat) (words : List Nat) (args : List V) : Option (List Nat × List V) := some (e :: q :: n :: words, args)
 
 /-- `SegClaims::free_vars`. -/
 def SegClaims.freeVars (g : SegClaims F) : Nat := g.seg.vars - g.shared.length
@@ -307,7 +312,11 @@ def SegClaims.point (g : SegClaims F) (free : List V) : List V := free.take g.lo
 def SegClaims.target (g : SegClaims F) (beta : V) : VM F V := horner g.values beta
 
 /-- `SegClaims::weight_eval`: `Σ_i β^i L_i~(x)`. -/
-def SegClaims.weightEval (g : SegClaims F) (beta : V) (x : List V) : VM F V := do horner (← g.weights x) beta
+def SegClaims.weightEval (g : SegClaims F) (beta : V) (x : List V) : VM F V :=
+  let steps := do horner (← g.weights x) beta
+  match g.runs with
+  | none => steps
+  | some (params, args) => marked .runs params (args ++ x ++ [beta]) (fun v => [v]) steps
 
 /-- `PointerLinkCo::verify_batch_in`: the batching challenge, the degree-2
 sum-check over the free variables, the segment's value at its end and the
@@ -373,7 +382,8 @@ def targetClaims (L : Link) (c : Coins) (r tVals : List V) : List (SegClaims F) 
     { seg := p.seg, lo := p.slotVars, shared := r.take p.entryVars, values := (tVals.drop (k * nc)).take nc,
       weights := fun x => do
         let low ← eqFactors c.tauB (x.take 6)
-        columnWeights low (x.drop 6) (p.columns.map p.word) }
+        columnWeights low (x.drop 6) (p.columns.map p.word)
+      runs := wordRuns 0 0 p.columns.length (p.columns.map p.word) c.tauB }
 
 /-- `pointer_link::mirror_pi` of each chunk's part of `r`:
 `π_w(x) = Π_h x_h (1 + x_h)`. -/
@@ -432,7 +442,8 @@ def rowClaims (L : Link) (c : Coins) (h : Host) (r point vals : List V) : VM F (
         let lowCoord ← eqFactors c.tauB (x.take 6)
         (List.range (1 + nc)).mapM fun col => do
           let gathered ← dot eqPi (words.map fun ws => (wordEq.lookup (ws.getD col 0)).getD 0)
-          prod (gathered :: (if col == 0 then lowEn else lowCoord)) }
+          prod (gathered :: (if col == 0 then lowEn else lowCoord))
+      runs := wordRuns 1 h.ports.length (1 + nc) words.flatten (c.tauB ++ eqPi.take h.ports.length) }
   let chunk := (vals.drop (1 + nc)).take d
   let mirror := vals.drop (1 + nc + d)
   let ptr : SegClaims F :=

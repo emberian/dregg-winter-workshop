@@ -59,7 +59,7 @@ multiplication by a known one or zero is not emitted. -/
 namespace PanZk.Zkvm.TransparentHash
 
 open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
-open PanZk.Zkvm.TransparentLinks (Seg SegClaims Parse nat many seg prod dot eqFactors eqIndexFactors eqTable
+open PanZk.Zkvm.TransparentLinks (Seg SegClaims wordRuns Parse nat many seg prod dot eqFactors eqIndexFactors eqTable
   ceilLog2 lift verifyBatch)
 open Dsig.BinField
 
@@ -624,7 +624,8 @@ def verifyAligned (A : Aligned) : VM F Unit := do
     let host : SegClaims F :=
       { seg := h.seg, lo := h.strideVars, shared := rho, values := hv,
         weights := fun x => do
-          wordWeights (← prod (← eqFactors tauB (x.take 6))) (x.drop 6) (h.ports.flatMap (·.valWords)) }
+          wordWeights (← prod (← eqFactors tauB (x.take 6))) (x.drop 6) (h.ports.flatMap (·.valWords))
+        runs := wordRuns 0 0 hv.length (h.ports.flatMap (·.valWords)) tauB }
     claims := claims ++ [← verifyBatch A.bitVars host]
     let mut i := 0
     for p in h.ports do
@@ -632,7 +633,8 @@ def verifyAligned (A : Aligned) : VM F Unit := do
         { seg := p.target, lo := p.slotVars, shared := rho, values := (hv.drop i).take p.valWords.length,
           weights := fun x => do
             wordWeights (← prod (← eqFactors tauB (x.take 6))) (x.drop 6)
-              (p.columns.map (columnWord p.slotVars h.laneVars)) }
+              (p.columns.map (columnWord p.slotVars h.laneVars))
+          runs := wordRuns 0 0 p.columns.length (p.columns.map (columnWord p.slotVars h.laneVars)) tauB }
       claims := claims ++ [← verifyBatch A.bitVars target]
       i := i + p.valWords.length
   for (pt, value) in claims do

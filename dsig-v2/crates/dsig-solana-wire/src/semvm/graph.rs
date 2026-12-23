@@ -119,6 +119,10 @@ pub enum Kind {
     Scale,
     /// The first half of the values, each added to one of the second.
     Halve,
+    /// Sums of `eq(x, w)` by powers of one value over runs of consecutive words, by the plan that the lists have from `list` on
+    /// ([`super::key`]): `vars` coordinates `x`, those of the ports, and the value. It leaves `outs` sums, and after them come `work`
+    /// values that nothing reads.
+    Runs { list: u16, vars: u32, outs: u32, work: u32 },
 }
 
 #[derive(Default)]
