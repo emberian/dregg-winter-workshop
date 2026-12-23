@@ -52,12 +52,11 @@ ARTS = ROOT / "artifacts"                            # the last emitted artifact
 SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 30                                        # no step starts with less free on /
-LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 4, "8G", 300
+LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 6, "8G", 300
 MERGED_S = 1500                                      # the run of one executable for all its gates
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
-HEAVY_MEM, HEAVY_S = "48G", 3 * 3600
+HEAVY_MEM, HEAVY_S = "48G", 90 * 60
 WIDE_S = 3600                                        # gates of a feature set are built this often
-ARTIFACT_WAIT_S = 60 * 60                            # a batch waits this long for the newest artifacts
 GATES = "scripts/integrator-gates.tsv"
 
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
@@ -93,8 +92,8 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 STORE = threading.Lock()     # held while the stored artifacts are written or read
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
-     "emitted": None, "batches": [], "cargo_checked": None, "head": None,
-     "seen": [], "locks": {}, "wide": 0}
+     "emitted": None, "batches": [], "cargo_at": {}, "head": None,
+     "seen": [], "locks": {}, "wide": 0, "stepped": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -479,7 +478,7 @@ def emit(commit, long=False):
             continue
         doing("lean", f"building the emitters of {proj} at {commit[:9]}")
         rc, s, _, _ = step("lean", "exes", "lake build -q --log-level=error " + " ".join(names),
-                           d / f"build-{proj.replace('/', '_')}.log", "48G", 2 * 3600, src / proj, env, "integ-lean")
+                           d / f"build-{proj.replace('/', '_')}.log", "48G", 2 * 3600, src / proj, env, "integ-lean", weight=400)
         secs += s
         if rc:
             for n in names:
@@ -502,7 +501,7 @@ def emit(commit, long=False):
     if stale:
         doing("lean", f"emitting {len(stale)} of {len(jobs)} artifact jobs at {commit[:9]}")
         rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all -j 6 " + " ".join(map(shlex.quote, stale)),
-                           d / "emit.log", "48G", 3 * 3600, src, env, "integ-lean")
+                           d / "emit.log", "48G", 3 * 3600, src, env, "integ-lean", weight=400)
         secs += s
         out = (d / "emit.log").read_text(errors="replace")
         for m in re.finditer(r"^emit-all: (?:FAIL|SKIP) (\S+)", out, re.M):
@@ -551,9 +550,13 @@ def lean_loop():
                 doing("lean", f"checking out {c[:9]}")
                 checkout(src, c)
                 later = emit(c)
-                lean_verdict(c)
-                if later:
-                    emit(c, long=True)
+                # Then one Lean project or cargo step after another, until main moves: emission goes first.
+                while lean_verdict(c):
+                    if fetch() != c:
+                        break
+                else:
+                    if later:
+                        emit(c, long=True)
             time.sleep(20)           # another lane's hbox_verdict.sh can take the claim here
         except Exception:
             log("lean: " + traceback.format_exc()[-1500:])
@@ -573,17 +576,22 @@ def lean_verdict(c):
             old["commit"] = c
     for k in [k for k in S["lean"] if k.startswith("lean:") and k[5:] not in projs]:
         del S["lean"][k]
-    cc = S["cargo_checked"]
-    diff = changed(cc and cc["commit"], c)
-    if (not cc or time.time() - cc["at"] > 3600) and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
-        sel += ["cargo:workspace", "cargo:standalone", "cargo:wasm", "cargo:vulkan"]
+    for n in ("cargo:workspace", "cargo:standalone", "cargo:wasm", "cargo:vulkan"):
+        old = S["cargo_at"].get(n, [None, 0])
+        diff = changed(old[0], c)
+        if time.time() - old[1] > 3600 and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
+            sel.append(n)
     if not sel:
-        return save()
+        save()
+        return False
+    # The step longest without a result goes first, so that a moving main does not starve the later ones.
+    sel = sorted(sel, key=lambda n: S["stepped"].get(n, 0))[:1]
+    S["stepped"][sel[0]] = time.time()
     run = f"{time.strftime('%Y%m%d-%H%M%S')}-{c[:9]}"
     d = LEAN / "logs" / run
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
-    doing("lean", f"building {len(sel)} steps at {c[:9]}: {' '.join(sel)[:200]}")
+    doing("lean", f"building {sel[0]} at {c[:9]}")
     # Each step inside takes its own memory cap; the emitted artifacts are already current.
     env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="4", HBV_LEAN_THREADS="4")
     shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
@@ -604,11 +612,11 @@ def lean_verdict(c):
             doing("lean", f"{n} at {c[:9]}")
             got[n] = check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", "lean", {"CARGO_TARGET_DIR": str(ROOT / "target-head")})
     note(got, c)
-    if "cargo:workspace" in sel:
-        with LOCK:
-            S["cargo_checked"] = {"commit": c, "at": time.time()}
+    if sel[0].startswith("cargo:"):
+        S["cargo_at"][sel[0]] = [c, time.time()]
     log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
     save()
+    return True
 
 
 def steps_of(d, c):
@@ -686,6 +694,11 @@ def resolve(src, commit, g):
     return g
 
 
+# The crates at the top of the workspace, large and changed by almost every commit, are compiled with
+# little optimisation; the field, hash and proof crates below them, where tests spend their time, keep
+# the test profile's.
+QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire",
+         "keygate", "keygate-broker", "keygate-core", "panzk-spined")
 FAILED = re.compile(r"could not compile `([\w-]+)`(?: \((lib test|lib|bin|test|example|build script|bench)(?: \"([^\"]+)\")?(?: test)?\))?")
 
 
@@ -705,7 +718,8 @@ def build(src, commit, gates, d, crates, ws, last):
     for g in gates:
         own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates      # a request for another crate
         groups.setdefault((g["manifest"], g["features"], g["crate"] if own else ""), []).append(g)
-    for n, ((man, feat, one), gs) in enumerate(sorted(groups.items())):
+
+    def group(n, man, feat, one, gs):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
@@ -716,9 +730,11 @@ def build(src, commit, gates, d, crates, ws, last):
             sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
             lg = d / f"build-{n}.{k}.log"
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
-            cmd = "cargo test --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
+            quick = "" if man != "Cargo.toml" else "".join(f" --config profile.test.package.{c}.opt-level=1" for c in QUICK if c in ws.member)
+            cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, _ = step("batch", "build", cmd, lg, "48G", 2 * 3600, src,
-                                BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / "target")}, "integ-build", 14, weight=400)
+                                BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", 14 if man == "Cargo.toml" else 4, weight=400)
             secs, peak = secs + s, max(peak, pk)
             for l in open(f"{lg}.json", errors="replace"):
                 if not l.startswith("{"):
@@ -765,6 +781,13 @@ def build(src, commit, gates, d, crates, ws, last):
                 if key not in exe:
                     err[key] = (said.get((g["name"], t[0], t[1])) or said.get((g["name"], "lib test", "")) or said.get((g["name"], "lib", ""))
                                 or next(iter(said.values()), {"log": str(lg), "note": f"not built; cargo exit {rc}"}))
+
+    # The workspace and the standalone workspaces beside each other: two targets, so two locks.
+    todo = [(n, *k, gs) for n, (k, gs) in enumerate(sorted(groups.items()))]
+    with cf.ThreadPoolExecutor(2) as ex:
+        halves = [[t for t in todo if (t[1] == "Cargo.toml") == w] for w in (True, False)]
+        for f in [ex.submit(lambda h: [group(*t) for t in h], h) for h in halves]:
+            f.result()
     return exe, err, libs, compiled
 
 
@@ -806,8 +829,8 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
     return did
 
 
-def sbf_env():
-    return {v: str(SBF / "current" / (as_ or so)) for v, _, so, as_, _ in SBF_IMAGES}
+def sbf_env(at):
+    return {v: str(at / (as_ or so)) for v, _, so, as_, _ in SBF_IMAGES}
 
 
 def sbf_build(src, commit, d):
@@ -848,11 +871,32 @@ def sbf_build(src, commit, d):
             log(f"sbf {md}: {e}")
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads):
+PANIC = re.compile(r"thread '([^']*)'[^\n]*panicked at ([^\n]+)\n([^\n]*)(?:\n +left: ([^\n]*)\n +right: ([^\n]*))?")
+
+
+def whys(text, src):
+    """[test, place, message] for each panic a test run printed, the first of each test."""
+    out = {}
+    for m in PANIC.finditer(text):
+        msg = m[3].strip() + (f" ({m[4].strip()[:60]} / {m[5].strip()[:60]})" if m[4] else "")
+        out.setdefault(m[1], [m[1], m[2].strip().rstrip(":").replace(str(src) + "/", ""), msg[:300]])
+    return list(out.values())
+
+
+def cause(why):
+    """What two failures share when one thing is behind both: the error value a test unwrapped, without
+    numbers, or else the line that failed."""
+    _, place, msg = why
+    m = re.search(r"on an `Err` value: (.*)", msg)
+    return re.sub(r"0x[0-9a-f]+|[0-9a-f]{12,}|\d+", "#", re.sub(r"/\S*/", "", m[1]))[:110] if m else re.sub(r":\d+$", "", place)
+
+
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current"):
     env = {"RUST_TEST_THREADS": str(threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
-           "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env()
+           "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
     row = re.sub(r"/home/ember/mdpool/dww-integ/", f"{ROOT}/", g["env"])
+    row = row.replace(f"{SBF / 'current'}/", f"{sbf}/")
     env |= dict(x.split("=", 1) for x in shlex.split(row) if "=" in x)
     cmd = "rc=0; " + "".join(f"echo '==== {Path(e).name}'; {shlex.quote(e)} {' '.join(map(shlex.quote, g['filters'].split() + g['args'].split()))} || rc=$?; "
                              for e in exes) + "exit $rc"
@@ -866,7 +910,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads):
     p = re.search(r"panicked at ([^\n]+)\n([^\n]*)", text)
     if st != "green" and p:
         note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
-    return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip()}
+    return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
 
 
 def mergeable(g):
@@ -897,12 +941,13 @@ def run_merged(src, gs, lg, who):
             continue
         bad = sorted(n for n in mine if end[n] == "FAILED")
         note = " ".join(bad[:4]) + (f" and {len(bad) - 4} more" if len(bad) > 4 else "")
+        why = [w for n in bad for w in (whys(said.get(n, ""), src) or [[n, "", "no panic message"]])[:1]]
         p = next((m for n in bad if (m := re.search(r"panicked at ([^\n]+)\n([^\n]*)", said.get(n, "")))), None)
         if p:
             note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
         ran = [n for n in mine if end[n] != "ignored"]
         out[g["id"]] = {"status": "red" if bad else "green" if ran else "no-test-matched", "secs": res["secs"], "peak": res["peak"],
-                        "log": str(lg), "note": note, "long": bool(mine & long)}
+                        "log": str(lg), "note": note, "why": why, "long": bool(mine & long)}
     return out
 
 
@@ -929,33 +974,18 @@ def record(g, res, commit, batch, exesha, seq):
 
 
 def batch_loop():
-    last, start = None, time.time()
+    last = S["batches"][-1]["commit"] if S["batches"] else None
     while True:
         try:
-            head = fetch()
-            e = S["emitted"]
-            if not e and time.time() - start < ARTIFACT_WAIT_S and not (LOOP / "pin").exists():
-                doing("batch", "waiting for the first artifacts")
-                time.sleep(15)
-                continue
-            reqs = list((LOOP / "requests").glob("*.json"))
-            pick = head
-            if e and e["commit"] != head:
-                d = changed(e["commit"], head)
-                lean = d is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in d)
-                fresh = time.time() - max(e["at"], start) < ARTIFACT_WAIT_S
-                if lean and fresh:
-                    pick = e["commit"]       # the newest commit whose artifacts are its own
-                    if last is None and any(b["commit"] == pick for b in S["batches"]):
-                        last = pick          # an earlier loop had it
-            if last in S["seen"] and pick in S["seen"] and S["seen"].index(pick) < S["seen"].index(last):
-                pick = last                  # never back to an older commit
+            # The lean thread emits at the newest commit first; a batch is of the commit it last emitted, once.
+            e, reqs = S["emitted"], list((LOOP / "requests").glob("*.json"))
+            pick = e["commit"] if e else last
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
-            if pick == last and not reqs:
-                doing("batch", "idle")
-                time.sleep(20)
+            if not pick or pick == last and not reqs:
+                doing("batch", "waiting for the next emission")
+                time.sleep(5)
                 continue
             batch(pick)
             last = pick
@@ -1113,8 +1143,9 @@ RUNNING = set()              # directories of HEAVY_BINS in use
 
 
 def queue(g, c, bid, seq):
-    """What the slow loop needs to run a gate later: its description and hard links to its executables,
-    which stay as they are when the next build replaces the names in the target. LOCK is held."""
+    """What the slow loop needs to run a gate later: its description and hard links to its executables and
+    to the Solana programs of the same commit, which stay as they are when the next batch replaces the
+    names in the target and in sbf/current. LOCK is held."""
     old = S["gates"].get(g["id"], {}).get("queued")
     own = f"{g['id']}-{g['sha']}"
     if old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
@@ -1124,6 +1155,10 @@ def queue(g, c, bid, seq):
         to = HEAVY_BINS / own / Path(x).name
         if not to.exists():
             os.link(x, to)
+    shutil.rmtree(HEAVY_BINS / own / "sbf", ignore_errors=True)
+    (HEAVY_BINS / own / "sbf").mkdir()
+    for x in (SBF / "current").glob("*.so"):
+        os.link(x, HEAVY_BINS / own / "sbf" / x.name)
     return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own}
 
 
@@ -1156,7 +1191,7 @@ def slow_loop(who, heavy):
                 continue
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
-            res = run_gate(GATE / "src", j, exes, HEAVY_MEM if heavy else "24G", HEAVY_S, lg, who, 8 if heavy else 4)
+            res = run_gate(GATE / "src", j, exes, HEAVY_MEM if heavy else "24G", HEAVY_S if heavy else HEAVY_S // 2, lg, who, 8 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
             shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
             with LOCK:
                 RUNNING.discard(j["own"])
@@ -1196,7 +1231,7 @@ def write_verdict():
         ngr = len(red) + len(reds) + len(S["emit"]) + sum(1 for x in S["sbf"].values() if x["status"] == "red")
         for m, at in sorted(S["locks"].items()):
             o.append(f"Cargo.lock behind its manifests, resolved in my tree only ({at}): {m}")
-        o.append(f"Not green: {ngr}" + (" (status, since which batch and commit, gate, failing test, log)" if ngr else ""))
+        o.append(f"Not green: {ngr}")
         for n, x in sorted(reds):
             o.append(f"  {x['status']} since {x['since'][:9]}: {n} {x['secs']}s, at {x['commit'][:9]}  {x['log']}")
         for n, x in sorted(S["emit"].items()):
@@ -1204,8 +1239,19 @@ def write_verdict():
         for n, x in sorted(S["sbf"].items()):
             if x["status"] == "red":
                 o.append(f"  program red since {x['since'][:9]}: {n}  {x['log']}")
-        for _, x in sorted(red, key=lambda r: (r[1]["status"], r[1]["line"])):
-            o.append(f"  {x['status']} since {x['sincebatch']} ({x['since'][:9]}): " + " ".join(x["line"].split("\t")[:5])[:170] + f"  {x['note'][:260]}  {x['log']}")
+        # The gates by what is behind them: one line a cause, the most tests first.
+        by = {}
+        for _, x in red:
+            for w in x.get("why") or [["", "", x["note"] or x["status"]]]:
+                k = cause(w) if w[1] else re.sub(r"\s+", " ", w[2])[:150]
+                c = by.setdefault(k, {"tests": set(), "gates": set(), "x": x, "w": w})
+                c["tests"].add(w[0])
+                c["gates"].add(" ".join(x["line"].split("\t")[:3]))
+        o.append(f"Tests: {len(red)} gates, {len(by)} causes (tests, gates, since, what failed where; the first test and its log)")
+        for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
+            x, w = c["x"], c["w"]
+            o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}): {w[2][:200]} [{w[1]}]")
+            o.append(f"      {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['log']}")
         t = LOOP / "verdict.txt.new"
         t.write_text("\n".join(o) + "\n")
         t.replace(LOOP / "verdict.txt")
@@ -1241,7 +1287,7 @@ def run():
         if f.name not in kept:
             shutil.rmtree(f, ignore_errors=True)
     for g in S["gates"].values():
-        if g.get("queued") and not g["queued"].get("own"):
+        if g.get("queued") and not (HEAVY_BINS / g["queued"].get("own", "-") / "sbf").is_dir():
             g.update(queued=False, exe=None)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
