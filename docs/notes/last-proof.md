@@ -108,8 +108,11 @@ so it is not the prover's: it is committed once, in a tree whose commitment the 
 first round. Two sum-checks beside the cells' and the rows': the values the rows' check ended on are the words at the addresses (one sum over addresses),
 and the weights of that sum are what the one-hot cells say (one of degree 12 over rows). No lookup argument and no second commitment by the prover.
 
-**The streams.** The steps read three streams of words: what the binary proof's transcript absorbed, what it drew, and what one run hands another. A word
-of a stream is block 26 of a row, which no row's equation uses; a value read from a stream is a row that copies three. Sixteen rows are public: `1`,
+**The streams.** The steps read three streams of words: what the binary proof's transcript absorbed, what it drew, and what one run hands another. The
+words lie in rows after the gates', whose own equation over `K192` a fixed cell switches off (word 31, cell 7: the rows' check sums the equation times one
+less that cell). An absorbed or drawn word is a word of the rows of the Keccak call that takes or gives it, and the prover fills those rows
+(`dsig_lastproof::hashing`); **no check speaks of their equations yet**. A value whose three words are side by side there is read where it is; any other
+is a row that copies three. Sixteen rows are public: `1`,
 `Z`, `Z^2` and the statement's 39 words.
 
 * **Lean, proved.** `Dsig.LastProof.Wired.accepted_wired`: where the four checks pass and the opening is true of the committed table, every row holds in
@@ -119,10 +122,11 @@ of a stream is block 26 of a row, which no row's equation uses; a value read fro
   `LastProofAccepted.accepted_steps` is the two together. `Multiproof.opened_paths`: the rows of a round, opened together, each have the path they would
   have alone.
 * **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment.
-* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (744,934 to 849,263 units), each with a changed bit in
+* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
   carry, a public word that is not the statement's, and rows that differ from the committed ones in one address are each stopped by the check meant for
-  them; so are rows in another order, under another draw's number or sent twice.
+  them; so are rows in another order, under another draw's number or sent twice. The equations of the rows that hash hold on every table the prover
+  fills, those of `large` among them (53,837 rows of 1,994 calls), and a changed cell breaks one (`tests/hashing_rows.rs`).
 
 ### A real batch
 
@@ -146,16 +150,21 @@ program Lean writes for this circuit's commitment accepts it in LiteSVM.
 The four provers make the same bytes. Of the 39.2 s: the first code and its tree 22.3 s (transforms 12.7, rows' digests 5.6, tree 2.8), the second
 code and its tree 7.8 s, the cells' check 2.5 s, the three other sum-checks 1.9 s, the rows read and the later rounds 2.8 s. Of
 the units: the rows read in the five rounds 1,027,340, the weights of the rounds and the last comparison 343,927, the weights of the claim 113,949, the
-four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in two calls (`Verifier.twoCalls`; a plan says after which round's rows it is
-cut). The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address, who
+four sum-checks 192,678, the folds 79,984, the public rows and the table that is sent 47,178. The check is more than one transaction's, so the program runs it in several calls (`Verifier.inCalls`; a plan says where it is
+cut), here in two. The first call ends after the second round's rows and saves, in an account of the program's own, the heap, the first account's address, who
 opened the check, and a SHA-256 of the statement and the whole proof; the second finds that digest unchanged, puts the heap back, finishes, and
 writes the statement's 39 words beside a word that says "checked". **982,878 and 1,017,530 units**, each under a transaction's 1,400,000, about
 97,700 of each for the digest of 195 KB; 16,368 bytes of state. Whoever reads that account in a later transaction, a settlement, has from it the
 circuit's name and the statement of which one run of the whole check succeeded; it must check the account's owner and the name. Who opened the
 check closes it and has the rent back (162 units). That the two calls are one run is argued in the program's comment and tested (a changed byte
 anywhere in the proof or statement between the calls, a second call without the first or twice, another proof's state, a state closed between the
-calls: each refused), not proved. No time was taken on a quiet
+calls: each refused), not proved. So are three calls. No time was taken on a quiet
 machine with many threads.
+
+**`2^18` rows** (`2^29` cells), measured on a made-up circuit of 87,459 gates and 164,319 rows that hash, by the prover and program that have the
+switched-off rows: three calls of **814,355, 875,975 and 586,930 units**, 18,888 bytes of state; 205,313 bytes of proof, 58 uploads; 80.8 s of one isolated core at
+4.0 GHz with the machine's others at load 45, 719 G instructions with the circuit's own tree (14.5 s) in them, 22.8 GB. The first call ends after the first round's rows
+and the last begins before the weights of the claim, so a check more has 585,000 units for its rounds and 813,000 for the weights of its values.
 
 **This is the runs and the claim batch of the binary check, not the whole of it.** The table does not yet say that the streams are the binary proof's
 transcript (its hashing), nor that the proof's opening checks: see the end of this note. Until it does, it cannot stand in for today's check.

@@ -57,7 +57,8 @@ def comb3New (b128 b256 x0 x1 x2 : Nat) : Gen Nat := do
   mulAddTo d b256 x2
   return d
 
-/-- The whole check: `Dsig.LastProof.AcceptsW`. The commitment to the fixed words is at `capAt`. The functions of the queries come out beside
+/-- The whole check: `Dsig.LastProof.AcceptsW`, the rows' summand times one less the cell that switches a row off (`rowDefectR`), whose value at
+the rows' point is the twentieth sent and the last opened. The commitment to the fixed words is at `capAt`. The functions of the queries come out beside
 it, and where the products of three end. -/
 def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat) := do
   let n := p.n
