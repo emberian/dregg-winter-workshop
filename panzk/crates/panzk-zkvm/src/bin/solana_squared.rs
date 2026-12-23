@@ -26,7 +26,7 @@ const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [-
 
   --gpu         prove on the Vulkan device (a build with --features vulkan); a device that fails ends the run
   --root DIR    the workshop's checkout (default: WORKSHOP_ROOT, or where this was built)
-  --program SO  the L1 program (default: DSIG_SOLANA_SBF_SO, or dsig-solana-sbf's target/deploy)
+  --program SO  the L1 program (default: SOLANA_SQUARED_SBF_SO, or solana-squared-sbf's target/deploy)
   --certs DIR   where .zolean certificates are kept once made (default: ROOT/target/solana-squared-certs)";
 
 struct Options {
@@ -55,7 +55,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let root = root.or_else(|| env("WORKSHOP_ROOT")).unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into());
     let program =
-        program.or_else(|| env("DSIG_SOLANA_SBF_SO")).unwrap_or_else(|| root.join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"));
+        program.or_else(|| env("SOLANA_SQUARED_SBF_SO")).unwrap_or_else(|| root.join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"));
     let certs = certs.unwrap_or_else(|| root.join("target/solana-squared-certs"));
     Ok(Options { root, program, certs, gpu })
 }
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
         }
         let o = options(&args[1..])?;
         let so = std::fs::read(&o.program)
-            .map_err(|e| format!("{}: {e} (cargo build-sbf --arch v3 in dsig-v2/crates/dsig-solana-sbf)", o.program.display()))?;
+            .map_err(|e| format!("{}: {e} (cargo build-sbf --arch v3 in dsig-v2/crates/solana-squared-sbf)", o.program.display()))?;
         let run = || match command {
             "demo" => demo(&so, &o.root),
             "self-upgrade" => upgrade(&so, &o),

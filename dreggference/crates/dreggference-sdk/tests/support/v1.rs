@@ -40,6 +40,10 @@ impl Cost {
         let meta = svm
             .send_transaction(tx)
             .unwrap_or_else(|e| panic!("packet {} failed: {e:?}", self.packets));
+        // With a verifier built with `--features meter-log`, each sub-step's price beside its cost (`meter::METER`).
+        if std::env::var_os("SVM_LOGS").is_some() {
+            meta.logs.iter().for_each(|l| println!("{l}"));
+        }
         let cu = meta.compute_units_consumed;
         self.fees += meta.fee;
         self.packets += 1;

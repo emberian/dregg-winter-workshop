@@ -1,6 +1,5 @@
-//! Zero-alloc `#![no_std]` Wiedemann / Binius binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)`
-//! backed by static `.rodata` pre-shifted zero-sentinel `LOG16` / `EXP16` tables tuned for
-//! branchless, modulo-free `SBPFv3` execution.
+//! The Wiedemann binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192), GF(2^320)`, `#![no_std]`, over tables of `GF(2^16)`'s logarithms
+//! that a deployed program carries (`build.rs`).
 //!
 //! * Tower hierarchy:
 //!   * `T_0 = F_2`
@@ -11,61 +10,67 @@
 //!   * `T_5 = T_4[X_4] / (X_4^2 + X_3 X_4 + 1)` (`u32`, 3-mul Karatsuba over `T_4`)
 //!   * `T_6 = T_5[X_5] / (X_5^2 + X_4 X_5 + 1)` (`u64`, 3-mul Karatsuba over `T_5` = 9 `T_4` muls)
 //!   * `Ext3 = T_6[Y] / (Y^3 + Y + 1)` (`[u64; 3]`, `24 B`, `|Ext3| = 2^192`; irreducible since `gcd(3, 64) = 1`).
-//! * Every `T_4` multiply compiles to ~9 `SBPFv3` instructions (0 branches, 0 `mod 65535`, 0 `nz`
-//!   masks), and `* X_3` / `* X_3^2` compile to single immediate-offset `ldxh [r + 510]` /
-//!   `ldxh [r + 1020]` loads!
+//! * A `T_4` product is two loads of logarithms, a sum and a load; a factor of zero is tested for. `X_3`
+//!   and `X_3^2` times a product are loads at constant offsets.
 
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign};
 
 include!(concat!(env!("OUT_DIR"), "/gf16_meta.rs"));
 
-const LOG16_BYTE_LEN: usize = 65536 * 4;
+#[repr(C, align(8))]
+struct Table<const BYTES: usize>([u8; BYTES]);
 
-#[repr(C, align(4))]
-struct AlignedTables {
-    log: [u8; LOG16_BYTE_LEN],
-    exp: [u8; EXP16_LEN * 2],
+/// `LOG16[a]` is the discrete logarithm of `a != 0`, below [`ORDER`]; `LOG16[0]` is no logarithm and never used as one.
+/// `EXP16[i] = g^i` for `i < EXP16_LEN`, two periods and [`LOG_X3_SQ`]. Both are `u16` in little-endian order.
+static LOG16: Table<{ 65536 * 2 }> = Table(*include_bytes!(concat!(env!("OUT_DIR"), "/log16.bin")));
+static EXP16: Table<{ EXP16_LEN * 2 }> = Table(*include_bytes!(concat!(env!("OUT_DIR"), "/exp16.bin")));
+
+/// The order of the multiplicative group of `T_4`.
+const ORDER: usize = 65535;
+
+/// The offset in `LOG16` of the low 16 bits of `a`, which is zero exactly when they are.
+#[inline(always)]
+fn log_offset(a: u64) -> usize {
+    ((a << 1) & 0x1_fffe) as usize
 }
 
-static TABLES: AlignedTables = AlignedTables {
-    log: *include_bytes!(concat!(env!("OUT_DIR"), "/log16.bin")),
-    exp: *include_bytes!(concat!(env!("OUT_DIR"), "/exp16.bin")),
-};
-
+/// The logarithm at an offset of [`log_offset`].
 #[inline(always)]
-pub fn log16_table() -> &'static [u32; 65536] {
-    // SAFETY: `TABLES.log` is `align(4)` and exact size `65536 * 4` bytes in little-endian layout.
-    unsafe { &*(TABLES.log.as_ptr() as *const [u32; 65536]) }
+fn log_at(offset: usize) -> usize {
+    debug_assert!(offset & 1 == 0 && offset < 65536 * 2);
+    // SAFETY: the offset is even and inside the table, which is aligned.
+    unsafe { *((LOG16.0.as_ptr() as usize + offset) as *const u16) as usize }
 }
 
-/// Static `.rodata` anti-log table for `T_4 = GF(2^16)` (`0..ZERO_LOG_IDX` cyclic `g^i`,
-/// `ZERO_LOG_IDX..EXP16_LEN` zero sentinel zone).
+/// The offset in `EXP16` of `g^sum`, for the sum of two logarithms.
 #[inline(always)]
-pub fn exp16_table() -> &'static [u16; EXP16_LEN] {
-    // SAFETY: `TABLES.exp` is `align(2)` and exact size `EXP16_LEN * 2` bytes in little-endian layout.
-    unsafe { &*(TABLES.exp.as_ptr() as *const [u16; EXP16_LEN]) }
+fn exp_offset(sum: usize) -> usize {
+    2 * sum
 }
 
-// The packed inputs already include log-table scaling. Masking the
-// scaled index discards the other lanes and the two low bits. Integer
-// address arithmetic lets SBF reuse the table base across all six loads.
+/// `g^MORE` times the value at an offset of [`exp_offset`], for a constant `MORE` that the table's tail covers.
 #[inline(always)]
-fn log_at(a: u64) -> usize {
-    let offset = (a & 0x3_fffc) as usize;
-    // SAFETY: offset is a multiple of four below LOG16_BYTE_LEN, the
-    // base is four-aligned, and the entire static allocation is live.
-    unsafe { *((TABLES.log.as_ptr() as usize + offset) as *const u32) as usize }
+fn exp_at<const MORE: usize>(offset: usize) -> u64 {
+    const { assert!(MORE <= LOG_X3_SQ) };
+    debug_assert!(offset & 1 == 0 && offset <= 4 * ORDER);
+    // SAFETY: the offset is even, `offset / 2` at most the sum of two logarithms, and `2 ORDER + LOG_X3_SQ < EXP16_LEN`.
+    unsafe { *((EXP16.0.as_ptr() as usize + offset + 2 * MORE) as *const u16) as u64 }
 }
 
+/// The product of the values at two offsets.
 #[inline(always)]
-fn log_byte_off(a: u16) -> usize {
-    log_at((a as u64) << 2)
+fn product_at(a: usize, b: usize) -> u64 {
+    if a == 0 || b == 0 { 0 } else { exp_at::<0>(exp_offset(log_at(a) + log_at(b))) }
 }
 
+/// The product of the values at two offsets, and `X_3` times it.
 #[inline(always)]
-fn exp_at_byte(byte_off: usize) -> u16 {
-    // SAFETY: callers only pass even byte offsets up to the last u16.
-    unsafe { *((TABLES.exp.as_ptr() as usize + byte_off) as *const u16) }
+fn product_and_x3_at(a: usize, b: usize) -> (u64, u64) {
+    if a == 0 || b == 0 {
+        return (0, 0);
+    }
+    let at = exp_offset(log_at(a) + log_at(b));
+    (exp_at::<0>(at), exp_at::<LOG_X3>(at))
 }
 
 /// Encoded byte width of an [`Ext3`] element (`3 * 8 = 24` bytes).
@@ -80,64 +85,105 @@ pub const EXT5_BYTES: usize = 40;
 /// Bit width of [`Ext5`] (`320` bits).
 pub const EXT5_BITS: usize = 320;
 
-/// Exact branchless `T_4 = GF(2^16)` multiplication (0 branches, 0 modulo, 0 `nz` mask).
+/// `T_4 = GF(2^16)` multiplication.
 #[inline(always)]
 pub fn gf16_mul(a: u16, b: u16) -> u16 {
-    exp_at_byte(log_byte_off(a) + log_byte_off(b))
+    product_at(log_offset(a as u64), log_offset(b as u64)) as u16
 }
 
-/// Exact branchless `a * X_3` in `T_4` (`X_3 = 0x0100`, `LOG_X3_BYTES = 510`).
+/// `a * X_3` in `T_4` (`X_3 = 0x0100 = g^LOG_X3`).
 #[inline(always)]
 pub fn gf16_mul_x3(a: u16) -> u16 {
-    exp_at_byte(log_byte_off(a) + LOG_X3_BYTES)
+    if a == 0 { 0 } else { exp_at::<LOG_X3>(exp_offset(log_at(log_offset(a as u64)))) as u16 }
 }
 
-/// Exact branchless `a^2` in `T_4`.
+/// `a^2` in `T_4`.
 #[inline(always)]
 pub fn gf16_square(a: u16) -> u16 {
-    exp_at_byte(log_byte_off(a) << 1)
+    if a == 0 { 0 } else { exp_at::<0>(exp_offset(2 * log_at(log_offset(a as u64)))) as u16 }
 }
 
-/// Exact inverse in `T_4` (`0^-1 = 0`).
+/// The inverse in `T_4` (`0^-1 = 0`).
 #[inline(always)]
 pub fn gf16_inv(a: u16) -> u16 {
-    if a == 0 {
-        return 0;
-    }
-    exp_at_byte(65535 * 2 - log_byte_off(a))
+    if a == 0 { 0 } else { exp_at::<0>(exp_offset(ORDER - log_at(log_offset(a as u64)))) as u16 }
 }
 
-/// Karatsuba factors [low, high, low XOR high] of a packed T_5.
-/// Scale both 16-bit lanes together, before indexing. Input bits
-/// 32..64 are ignored, so callers can leave the upper half intact.
+/// The offsets of the Karatsuba factors `[low, high, low ^ high]` of a packed `T_5`. Bits 32 to 64 are ignored, so callers can
+/// leave the upper half as it is.
 #[inline(always)]
-fn logs32(a: u64) -> [usize; 3] {
-    let a = a << 2;
-    [log_at(a), log_at(a >> 16), log_at(a ^ (a >> 16))]
+fn offsets32(a: u64) -> [usize; 3] {
+    let (lo, hi) = (log_offset(a), log_offset(a >> 16));
+    [lo, hi, lo ^ hi]
 }
 
+/// The packed `T_5` product from the products of the three factors, the high ones' also times `X_3`.
 #[inline(always)]
-fn join32(s0: usize, s1: usize, sm: usize) -> u64 {
-    let lo = exp_at_byte(s0) as u64 ^ exp_at_byte(s1) as u64;
-    let cross = exp_at_byte(sm) as u64 ^ exp_at_byte(s1 + LOG_X3_BYTES) as u64;
-    // Broadcast lo into both disjoint halves. The high half is
-    // pm XOR lo XOR X_3 * p1 since X_4^2 = 1 + X_3 * X_4.
-    lo * 0x1_0001 ^ (cross << 16)
+fn join32(p0: u64, (p1, p1_x3): (u64, u64), pm: u64) -> u64 {
+    // The high half is `pm + lo + X_3 p1`, since `X_4^2 = 1 + X_3 X_4`; `lo` goes into both halves at once.
+    (p0 ^ p1) * 0x1_0001 ^ ((pm ^ p1_x3) << 16)
 }
 
+/// The product of two packed `T_5` values. None of the six Karatsuba factors is zero but for one pair in ten thousand of uniform
+/// ones, and [`gf32_mul_sparse`] costs a program no more than what follows the test here.
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 fn gf32_mul(a: u64, b: u64) -> u64 {
-    let [a0, a1, am] = logs32(a);
-    let [b0, b1, bm] = logs32(b);
-    join32(a0 + b0, a1 + b1, am + bm)
+    let [a0, a1, am] = offsets32(a);
+    let [b0, b1, bm] = offsets32(b);
+    if a0 == 0 || a1 == 0 || am == 0 || b0 == 0 || b1 == 0 || bm == 0 {
+        return gf32_mul_sparse(a, b);
+    }
+    let p1 = exp_offset(log_at(a1) + log_at(b1));
+    join32(
+        exp_at::<0>(exp_offset(log_at(a0) + log_at(b0))),
+        (exp_at::<0>(p1), exp_at::<LOG_X3>(p1)),
+        exp_at::<0>(exp_offset(log_at(am) + log_at(bm))),
+    )
 }
 
+#[cold]
+#[inline(never)]
+fn gf32_mul_sparse(a: u64, b: u64) -> u64 {
+    let [a0, a1, am] = offsets32(a);
+    let [b0, b1, bm] = offsets32(b);
+    join32(product_at(a0, b0), product_and_x3_at(a1, b1), product_at(am, bm))
+}
+
+/// No logarithm: that of zero, where logarithms are kept.
+const NO_LOG: u16 = u16::MAX;
+
+#[inline(always)]
+fn log_or_none(offset: usize) -> u16 {
+    if offset == 0 { NO_LOG } else { log_at(offset) as u16 }
+}
+
+/// [`gf32_mul`] by a factor of which the logarithms of the three Karatsuba factors are known.
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
-fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u64) -> u64 {
-    let [b0, b1, bm] = logs32(b);
-    join32(l0 + b0, l1 + b1, lm + bm)
+fn pre_gf32_mul(logs: &[u16; 3], b: u64) -> u64 {
+    let [b0, b1, bm] = offsets32(b);
+    let [l0, l1, lm] = *logs;
+    if b0 == 0 || b1 == 0 || bm == 0 || l0 == NO_LOG || l1 == NO_LOG || lm == NO_LOG {
+        return pre_gf32_mul_sparse(logs, b);
+    }
+    let p1 = exp_offset(l1 as usize + log_at(b1));
+    join32(
+        exp_at::<0>(exp_offset(l0 as usize + log_at(b0))),
+        (exp_at::<0>(p1), exp_at::<LOG_X3>(p1)),
+        exp_at::<0>(exp_offset(lm as usize + log_at(bm))),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn pre_gf32_mul_sparse(logs: &[u16; 3], b: u64) -> u64 {
+    let [b0, b1, bm] = offsets32(b);
+    let at = |l: u16, b: usize| (l != NO_LOG && b != 0).then(|| exp_offset(l as usize + log_at(b)));
+    let p0 = at(logs[0], b0).map_or(0, exp_at::<0>);
+    let p1 = at(logs[1], b1).map_or((0, 0), |s| (exp_at::<0>(s), exp_at::<LOG_X3>(s)));
+    let pm = at(logs[2], bm).map_or(0, exp_at::<0>);
+    join32(p0, p1, pm)
 }
 
 /// All BaseFold domain twiddles are in T5. A T4 scalar acts
@@ -145,12 +191,12 @@ fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u64) -> u64 {
 #[inline(always)]
 fn mul_twiddle_limb(a: u64, tw: u32) -> u64 {
     if tw <= u16::MAX as u32 {
-        let log = log_byte_off(tw as u16);
-        let scale = |x: u64| exp_at_byte(log_byte_off(x as u16) + log) as u64;
+        let tw = log_offset(tw as u64);
+        let scale = |x: u64| product_at(log_offset(x), tw);
         scale(a) | (scale(a >> 16) << 16) | (scale(a >> 32) << 32) | (scale(a >> 48) << 48)
     } else {
-        let [lo, hi, mid] = logs32(tw as u64);
-        pre_gf32_mul(lo, hi, mid, a) | (pre_gf32_mul(lo, hi, mid, a >> 32) << 32)
+        let logs = offsets32(tw as u64).map(log_or_none);
+        pre_gf32_mul(&logs, a) | (pre_gf32_mul(&logs, a >> 32) << 32)
     }
 }
 
@@ -165,13 +211,10 @@ fn gf32_mul_x4(p: u32) -> u32 {
 /// `T_5 = GF(2^32)` squaring (used by `gf64_inv`).
 #[inline(always)]
 fn gf32_square(a: u32) -> u32 {
-    let a0 = a as u16;
-    let a1 = (a >> 16) as u16;
-    let s0 = exp_at_byte(log_byte_off(a0) << 1);
-    let idx1 = log_byte_off(a1) << 1;
-    let s1 = exp_at_byte(idx1);
-    let s1_x3 = exp_at_byte(idx1 + LOG_X3_BYTES);
-    ((s0 ^ s1) as u32) | ((s1_x3 as u32) << 16)
+    let [a0, a1, _] = offsets32(a as u64);
+    let s0 = product_at(a0, a0);
+    let (s1, s1_x3) = product_and_x3_at(a1, a1);
+    (s0 ^ s1 | s1_x3 << 16) as u32
 }
 
 /// `T_5 = GF(2^32)` inverse via conjugate norm over `T_4`.
@@ -249,66 +292,48 @@ pub fn gf64_mul(a: u64, b: u64) -> u64 {
     lo | (hi << 32)
 }
 
-/// `T_6 = GF(2^64)` squaring: 4 `LOG16` loads + 7 immediate-offset `EXP16` loads (57 insns, 0 spills!).
+/// `T_6 = GF(2^64)` squaring.
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_square(a: u64) -> u64 {
     #[cfg(feature = "opcount")]
     opcount::bump(&opcount::GF64_SQUARE);
-    let w0 = a as u16;
-    let w1 = (a >> 16) as u16;
-    let w2 = (a >> 32) as u16;
-    let w3 = (a >> 48) as u16;
-
-    let s0 = exp_at_byte(log_byte_off(w0) << 1);
-
-    let i1 = log_byte_off(w1) << 1;
-    let s1 = exp_at_byte(i1);
-    let s1_x3 = exp_at_byte(i1 + LOG_X3_BYTES);
-
-    let s2 = exp_at_byte(log_byte_off(w2) << 1);
-
-    let i3 = log_byte_off(w3) << 1;
-    let s3 = exp_at_byte(i3);
-    let s3_x3 = exp_at_byte(i3 + LOG_X3_BYTES);
-    let s3_x3sq = exp_at_byte(i3 + LOG_X3_SQ_BYTES);
-
+    let square = |w: usize| exp_offset(2 * log_at(w));
+    let (w0, w1, w2, w3) = (log_offset(a), log_offset(a >> 16), log_offset(a >> 32), log_offset(a >> 48));
+    let s0 = if w0 == 0 { 0 } else { exp_at::<0>(square(w0)) };
+    let (s1, s1_x3) = if w1 == 0 {
+        (0, 0)
+    } else {
+        let at = square(w1);
+        (exp_at::<0>(at), exp_at::<LOG_X3>(at))
+    };
+    let s2 = if w2 == 0 { 0 } else { exp_at::<0>(square(w2)) };
+    let (s3, s3_x3, s3_x3sq) = if w3 == 0 {
+        (0, 0, 0)
+    } else {
+        let at = square(w3);
+        (exp_at::<0>(at), exp_at::<LOG_X3>(at), exp_at::<LOG_X3_SQ>(at))
+    };
     let s23 = s2 ^ s3;
-    let lo0 = (s0 ^ s1 ^ s23) as u64;
-    let lo1 = (s1_x3 ^ s3_x3) as u64;
-    let hi0 = s3_x3 as u64;
-    let hi1 = (s23 ^ s3_x3sq) as u64;
-    lo0 | (lo1 << 16) | (hi0 << 32) | (hi1 << 48)
+    (s0 ^ s1 ^ s23) | ((s1_x3 ^ s3_x3) << 16) | (s3_x3 << 32) | ((s23 ^ s3_x3sq) << 48)
 }
 
-/// Exact `T_6` Frobenius `a^(2^16)` exploiting `w^(2^16) == w` for all `w in T_4 = GF(2^16)`!
+/// `T_6` Frobenius `a^(2^16)`, which fixes `T_4`: the limbs of `X_5` and `X_4 X_5` go to constant multiples of themselves.
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_frob16(a: u64) -> u64 {
-    let w0 = a as u16;
-    let w1 = (a >> 16) as u16;
-    let w2 = (a >> 32) as u16;
-    let w3 = (a >> 48) as u16;
-
-    let w1_x3 = exp_at_byte(log_byte_off(w1) + LOG_X3_BYTES);
-
-    let l2 = log_byte_off(w2);
-    let w2_0 = exp_at_byte(l2 + FROB16_C5_OFFS[0]);
-    let w2_1 = exp_at_byte(l2 + FROB16_C5_OFFS[1]);
-    let w2_2 = exp_at_byte(l2 + FROB16_C5_OFFS[2]);
-    let w2_3 = exp_at_byte(l2 + FROB16_C5_OFFS[3]);
-
-    let l3 = log_byte_off(w3);
-    let w3_0 = exp_at_byte(l3 + FROB16_C45_OFFS[0]);
-    let w3_1 = exp_at_byte(l3 + FROB16_C45_OFFS[1]);
-    let w3_2 = exp_at_byte(l3 + FROB16_C45_OFFS[2]);
-    let w3_3 = exp_at_byte(l3 + FROB16_C45_OFFS[3]);
-
-    let r0 = (w0 ^ w1_x3 ^ w2_0 ^ w3_0) as u64;
-    let r1 = (w1 ^ w2_1 ^ w3_1) as u64;
-    let r2 = (w2_2 ^ w3_2) as u64;
-    let r3 = (w2_3 ^ w3_3) as u64;
-    r0 | (r1 << 16) | (r2 << 32) | (r3 << 48)
+    let limbs = |w: usize, logs: &[usize; 4]| {
+        if w == 0 {
+            return 0;
+        }
+        let l = log_at(w);
+        let by = |c: usize| exp_at::<0>(exp_offset(l + c));
+        by(logs[0]) | (by(logs[1]) << 16) | (by(logs[2]) << 32) | (by(logs[3]) << 48)
+    };
+    (a & 0xffff_ffff)
+        ^ gf16_mul_x3((a >> 16) as u16) as u64
+        ^ limbs(log_offset(a >> 32), &FROB16_C5_LOGS)
+        ^ limbs(log_offset(a >> 48), &FROB16_C45_LOGS)
 }
 
 /// Exact `T_6` Frobenius `a^(2^32)`: `(a0 + a1 X_5)^(2^32) = (a0 ^ a1 X_4) + a1 X_5` (~10 CU!).
@@ -384,44 +409,34 @@ pub const fn mul_x5_u64(x: u64) -> u64 {
     hi | ((lo ^ mul_x4_u64(hi)) << 32)
 }
 
-/// Pre-logged fixed `GF2_64` multiplier storing the 9 Karatsuba `T_4` pre-shifted byte offsets
-/// (`36 B`, zero `nz` masks because `LOG16[0] = 2 * ZERO_LOG_IDX` handles zero automatically!).
+/// A fixed `GF2_64` factor by the logarithms of its nine Karatsuba factors in `T_4`.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct PreMulGf64 {
-    pub(crate) logs: [u32; 9],
+    logs: [[u16; 3]; 3],
 }
 
 impl PreMulGf64 {
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: GF2_64) -> Self {
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::GF64_LOG);
         let a1 = a.0 >> 32;
-        let [x0, x1, xm] = logs32(a.0);
-        let [y0, y1, ym] = logs32(a1);
-        let [z0, z1, zm] = logs32(a.0 ^ a1);
-        Self { logs: [x0, x1, xm, y0, y1, ym, z0, z1, zm].map(|x| x as u32) }
+        Self { logs: [a.0, a1, a.0 ^ a1].map(|x| offsets32(x).map(log_or_none)) }
     }
 
-    /// Multiply this pre-logged `GF2_64` by `b` (`3` register-passed `pre_gf32_mul` calls!).
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_u64(&self, b: u64) -> u64 {
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::GF64_PRE);
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::GF64_MUL);
-        let (b0, b1) = (b, b >> 32);
-        let p0 = pre_gf32_mul(self.logs[0] as usize, self.logs[1] as usize, self.logs[2] as usize, b0);
-        let p1 = pre_gf32_mul(self.logs[3] as usize, self.logs[4] as usize, self.logs[5] as usize, b1);
-        let pm = pre_gf32_mul(
-            self.logs[6] as usize,
-            self.logs[7] as usize,
-            self.logs[8] as usize,
-            b0 ^ b1,
-        );
+        let b1 = b >> 32;
+        let p0 = pre_gf32_mul(&self.logs[0], b);
+        let p1 = pre_gf32_mul(&self.logs[1], b1);
+        let pm = pre_gf32_mul(&self.logs[2], b ^ b1);
         let lo = p0 ^ p1;
         let hi = pm ^ lo ^ gf32_mul_x4(p1 as u32) as u64;
         lo | (hi << 32)
@@ -1893,26 +1908,35 @@ mod tests {
 
     #[test]
     fn gf16_log_exp_exact_edge_cases_and_tower_axioms() {
-        let exp = exp16_table();
-        let log = log16_table();
-        assert_eq!(exp[0], 1);
-        assert_eq!(exp[65535], 1);
-        assert_eq!(exp[ZERO_LOG_IDX], 0);
-        assert_eq!(log[0], (ZERO_LOG_IDX * 2) as u32);
-        assert_eq!(log[0x0100], LOG_X3_BYTES as u32);
-
-        let edge_logs: [usize; 8] = [0, 1, 2, 32767, 32768, 65532, 65533, 65534];
-        for &la in &edge_logs {
-            for &lb in &edge_logs {
-                let a = exp[la];
-                let b = exp[lb];
-                assert_eq!(gf16_mul(a, b), ref_mul_t4(a, b), "edge la={la} lb={lb}");
+        let word = |t: &[u8], i: usize| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]);
+        // The tables are the powers of one generator and their logarithms, which with `ref_mul_t4` below is all a product uses.
+        let g = word(&EXP16.0, 1);
+        let mut power = 1u16;
+        for i in 0..EXP16_LEN {
+            assert_eq!(word(&EXP16.0, i), power, "g^{i}");
+            if i < ORDER {
+                assert_eq!(word(&LOG16.0, power as usize) as usize, i, "log g^{i}");
+                assert!(i == 0 || power != 1, "g has a smaller order");
+                assert_eq!(gf16_mul_x3(power), ref_mul_t4(power, 0x0100));
+                assert_eq!(gf16_square(power), ref_mul_t4(power, power));
+                assert_eq!(gf16_mul(power, gf16_inv(power)), 1);
+                assert_eq!((gf16_mul(0, power), gf16_mul(power, 0)), (0, 0));
             }
-            assert_eq!(gf16_mul(0, exp[la]), 0);
-            assert_eq!(gf16_mul(exp[la], 0), 0);
-            assert_eq!(gf16_mul_x3(exp[la]), ref_mul_t4(exp[la], 0x0100));
-            assert_eq!(gf16_square(exp[la]), ref_mul_t4(exp[la], exp[la]));
-            assert_eq!(gf16_mul(exp[la], gf16_inv(exp[la])), 1);
+            power = ref_mul_t4(power, g);
+        }
+        // Sums of logarithms on both sides of the order.
+        let edge_logs: [usize; 8] = [0, 1, 2, 32767, 32768, 65532, 65533, 65534];
+        for (la, lb) in edge_logs.iter().flat_map(|a| edge_logs.map(|b| (*a, b))) {
+            let (a, b) = (word(&EXP16.0, la), word(&EXP16.0, lb));
+            assert_eq!(gf16_mul(a, b), ref_mul_t4(a, b), "logarithms {la} and {lb}");
+        }
+        // Factors with zero limbs, and with halves that are equal, whose third Karatsuba factor is zero.
+        let sparse = [0, 1, 0x1_0001, 0xffff_0000, 0x1234_1234_0000_0000, 0x1234_5678_1234_5678, 0x9abc_0000_0000_9abc, u64::MAX];
+        for (a, b) in sparse.iter().flat_map(|a| sparse.map(|b| (*a, b))) {
+            let bits = (0..64).filter(|i| b >> i & 1 == 1).fold(0, |s, i| s ^ gf64_mul(a, 1 << i));
+            assert_eq!(gf64_mul(a, b), bits, "{a:x} {b:x}");
+            assert_eq!(PreMulGf64::new(GF2_64(a)).mul_u64(b), bits, "{a:x} {b:x}");
+            assert_eq!(gf64_square(a), gf64_mul(a, a));
         }
         assert_eq!(gf16_mul(0, 0), 0);
         assert_eq!(gf16_mul_x3(0), 0);

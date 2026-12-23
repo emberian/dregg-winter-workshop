@@ -360,7 +360,6 @@ fn coreceipt_cancel_and_reclaim_everyday80() {
 }
 
 #[test]
-#[ignore = "a counted crank of the depth-2 spend key exceeds 1.4M CU at Standard128"]
 fn coreceipt_cancel_and_reclaim_standard128() {
     run(SolanaSecurityTier::Standard128);
 }

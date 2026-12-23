@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The instructions, by [`crate::bridge_vault`]'s opcodes, and those on keys.
+mod bridge;
+mod claims;
+mod semvm;
+
+use crate::bridge_vault as op;
+use crate::keccak::SolKeccak256;
+use crate::wire::*;
+use dsig_solana_accounts::{BAD, STATE, create_pda_funded, key as key_account, rd_u32, rd_u64, wipe_close_and_refund};
+use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
+
+pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
+    let (&op, data) = ix.split_first().ok_or(BAD)?;
+    match op {
+        op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT => bridge::process(id, accounts, op, data),
+        op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
+        op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL => claims::process(id, accounts, op, data),
+        _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),
+    }
+}
+
+/// The key of a `SemVm` proof is whatever its digest says: whoever trusts a check has pinned that, and a check under any key writes
+/// nothing outside itself ([`crate::semvm::machine`]). So is a program that a step ledger's transactions run ([`crate::claim_run`]):
+/// its digest is in the ledger's name. The words of either start at a multiple of eight in the account.
+fn admitted(payload: &[u8]) -> Result<bool, ProgramError> {
+    let magic = payload.get(4..12).map(|m| rd_u64(m, 0));
+    if matches!(magic, Some(crate::semvm::machine::KEY_MAGIC | crate::claim_run::PROGRAM_MAGIC)) && payload[..4] == [0xFF; 4] && payload.len() % 8 == 4 {
+        Ok(true)
+    } else {
+        Err(ProgramError::Custom(ERR_INVALID_VK))
+    }
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What it costs to verify one proof under each of the five keys a Solana pool registers
 //! (`dreggference-node` `pool_deployment::Registration::key`: Fill, JoinSplit, Spend and PayWord
-//! at pool depth 12, Association at POI depth 6), at tier Everyday80.
+//! at pool depth 12, Association at POI depth 6), at each tier a pool may ask for.
 //!
 //! Each test deploys only the verifier program (`dsig_solana_sbf.so`, `DSIG_SOLANA_SBF_SO`),
 //! uploads and freezes the key, stages the proof in signed v1 packets ([`zk_stage_packets_v1`], or
@@ -11,7 +11,7 @@
 //! inner-final steps, one elsewhere). It prints the staged costs (`KEYSTAGE`), one line per crank
 //! (`crank step=.. cu=..`) and one summary line per key:
 //!
-//! `KEYCOST name=.. form=.. crank=.. key_bytes=.. key_lamports=.. key_txs=.. key_cu=.. proof=..
+//! `KEYCOST name=.. form=.. tier=.. crank=.. key_bytes=.. key_lamports=.. key_txs=.. key_cu=.. proof=..
 //! stage_txs=.. stage_cu=.. cranks=.. crank_cu=.. verify_txs=.. verify_cu=.. peak_crank_cu=..`
 //!
 //! `verify_*` counts the stage packets and the cranks (key upload excluded: it is `key_*`).
@@ -50,7 +50,7 @@ const SOL: u64 = 1_000_000_000;
 /// `Registration::key` depths: the pool tree and the association tree.
 const POOL_DEPTH: usize = POOL5_QUAD_DEPTH;
 const POI_DEPTH: usize = 6;
-const TIER: SolanaSecurityTier = SolanaSecurityTier::Everyday80;
+const TIERS: [SolanaSecurityTier; 2] = [SolanaSecurityTier::Everyday80, SolanaSecurityTier::Standard128];
 /// More cranks than any key needs; a stage that has not verified by then is a failure.
 const CRANK_CAP: usize = 400;
 
@@ -87,7 +87,7 @@ fn dump_stage(label: &str, vk_payload: &[u8], statements_root: &[u8; 32], tier: 
 /// `batch` holds each statement's public words when the proof is a batch of several (staged with
 /// [`zk_batch_packets_v1`]); it is empty for a single statement.
 fn measure(name: &str, payload: &[u8], pin: [u8; 32], proved: &ProvedSlab, batch: &[Vec<(u16, u64)>]) -> Cost {
-    let tier = TIER.tag();
+    let tier = proved.security_tier;
     let view = VkView::parse(payload).unwrap();
     let tail = view.wprg.scratch_tail_bytes_for_tier(tier);
     let form = if view.slbc.is_some() { "banked" } else { "flat" };
@@ -120,7 +120,6 @@ fn measure(name: &str, payload: &[u8], pin: [u8; 32], proved: &ProvedSlab, batch
     );
 
     // Stage and crank.
-    assert_eq!(proved.security_tier, tier);
     let salt = [0xE1; 32];
     let stage = zk_stage_pda(&verifier, &writer.pubkey(), &salt);
     let packets = if batch.is_empty() {
@@ -141,7 +140,7 @@ fn measure(name: &str, payload: &[u8], pin: [u8; 32], proved: &ProvedSlab, batch
     let fixed = std::env::var("POOL_KEY_CRANK").is_ok_and(|v| v == "fixed");
     let crank = if fixed { "fixed" } else { "counted" };
     println!(
-        "KEYSTAGE name={name} form={form} key_bytes={} key_lamports={} key_txs={} key_cu={} proof={} stage_txs={} stage_cu={}",
+        "KEYSTAGE name={name} form={form} tier={tier} key_bytes={} key_lamports={} key_txs={} key_cu={} proof={} stage_txs={} stage_cu={}",
         payload.len(), account.lamports, key.packets, key.cu, proved.proof_bytes.len(), staged.packets, staged.cu,
     );
     let mut cranks = Cost::default();
@@ -160,7 +159,7 @@ fn measure(name: &str, payload: &[u8], pin: [u8; 32], proved: &ProvedSlab, batch
     let mut verify = staged;
     verify += cranks;
     println!(
-        "KEYCOST name={name} form={form} crank={crank} key_bytes={} key_lamports={} key_txs={} key_cu={} proof={} \
+        "KEYCOST name={name} form={form} tier={tier} crank={crank} key_bytes={} key_lamports={} key_txs={} key_cu={} proof={} \
          stage_txs={} stage_cu={} cranks={} crank_cu={} verify_txs={} verify_cu={} peak_crank_cu={}",
         payload.len(), account.lamports, key.packets, key.cu, proved.proof_bytes.len(),
         staged.packets, staged.cu, cranks.packets, cranks.cu, verify.packets, verify.cu, cranks.peak,
@@ -224,19 +223,19 @@ fn fill_witness() -> dreggference_wire::coreceipt_flash::CoReceiptFillWitness {
 /// proved by `prove_coreceipt_fill`, which moves the flat trace with the bank map; the flat key
 /// (above the single-hash limit, so its frozen digest is the SBF one) by the SBF batch prover on
 /// the flat trace.
-fn fill_key() -> (&'static [u8], [u8; 32], ProvedSlab) {
+fn fill_key(tier: SolanaSecurityTier) -> (&'static [u8], [u8; 32], ProvedSlab) {
     use dreggference_wire::coreceipt_flash::*;
     let (payload, pin) = coreceipt_fill_d12_vk();
     let wit = fill_witness();
     if VkView::parse(payload).unwrap().slbc.is_some() {
-        let (_, proved) = prove_coreceipt_fill(&wit, TIER, &entropy()).unwrap();
+        let (_, proved) = prove_coreceipt_fill(&wit, tier, &entropy()).unwrap();
         return (payload, *pin, proved);
     }
     let (stmt, trace) = synthesize_coreceipt_fill_witness(&wit).unwrap();
     let words: Vec<(u16, u64)> =
         stmt.public_words().into_iter().enumerate().map(|(i, w)| (i as u16, w)).collect();
     let proved = dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(
-        payload, &[&trace], &[&words], TIER, &entropy(),
+        payload, &[&trace], &[&words], tier, &entropy(),
     );
     assert_eq!(proved.statements_root, stmt.statements_root());
     (payload, *pin, proved)
@@ -244,15 +243,17 @@ fn fill_key() -> (&'static [u8], [u8; 32], ProvedSlab) {
 
 #[test]
 fn fill_d12_cost() {
-    let (payload, pin, proved) = fill_key();
-    measure("fill", payload, pin, &proved, &[]);
+    for tier in TIERS {
+        let (payload, pin, proved) = fill_key(tier);
+        measure("fill", payload, pin, &proved, &[]);
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
 // JoinSplit (`pool5_joinsplit_sbf_vk(depth, form)`)
 // -------------------------------------------------------------------------------------------------
 
-fn joinsplit(form: dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm) -> (&'static [u8], [u8; 32], ProvedSlab) {
+fn joinsplit(form: dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm, tier: SolanaSecurityTier) -> (&'static [u8], [u8; 32], ProvedSlab) {
     use dreggference_wire::pool5_joinsplit::*;
     let (payload, pin) = pool5_joinsplit_sbf_vk(POOL_DEPTH, form).unwrap();
     let (sk, guard, asset) = ([0x41u8; 32], [0x52u8; 32], [0x07; 32]);
@@ -291,7 +292,7 @@ fn joinsplit(form: dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm) -> (&
             memo_hash: [0x40; 32],
         },
     };
-    let (_, _, proved) = prove_pool5_joinsplit_sbf(&wit, form, TIER, &entropy()).unwrap();
+    let (_, _, proved) = prove_pool5_joinsplit_sbf(&wit, form, tier, &entropy()).unwrap();
     (payload, pin, proved)
 }
 
@@ -299,16 +300,20 @@ fn joinsplit(form: dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm) -> (&
 #[test]
 fn joinsplit_d12_cost() {
     use dreggference_wire::pool5_joinsplit::POOL5_JOINSPLIT_SOLANA_FORM as FORM;
-    let (payload, pin, proved) = joinsplit(FORM);
-    measure("joinsplit", payload, pin, &proved, &[]);
+    for tier in TIERS {
+        let (payload, pin, proved) = joinsplit(FORM, tier);
+        measure("joinsplit", payload, pin, &proved, &[]);
+    }
 }
 
 /// The flat JoinSplit, for comparison with the registered banked form.
 #[test]
 fn joinsplit_d12_flat_cost() {
     use dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm::Flat;
-    let (payload, pin, proved) = joinsplit(Flat);
-    measure("joinsplit", payload, pin, &proved, &[]);
+    for tier in TIERS {
+        let (payload, pin, proved) = joinsplit(Flat, tier);
+        measure("joinsplit", payload, pin, &proved, &[]);
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -352,18 +357,20 @@ fn spend_witness() -> dreggference_wire::pool5::Pool5SpendWitness {
 }
 
 /// The registered Spend key (`pool5_spend_vk(ProductionD12)`) and one proof under it.
-fn spend_key() -> (&'static [u8], [u8; 32], ProvedSlab) {
+fn spend_key(tier: SolanaSecurityTier) -> (&'static [u8], [u8; 32], ProvedSlab) {
     use panzk_passkey_wasm::pool5::{pool5_spend_vk, Pool5DepthMode};
     let (payload, pin) = pool5_spend_vk(Pool5DepthMode::ProductionD12);
     assert_eq!(payload, &dreggference_wire::pool5::pool5_spend_d12_vk().0, "registered key = prover key");
-    let (_, proved) = dreggference_sdk::pool5_ledger::prove_spend_sbf(&spend_witness(), TIER).unwrap();
+    let (_, proved) = dreggference_sdk::pool5_ledger::prove_spend_sbf(&spend_witness(), tier).unwrap();
     (payload, *pin, proved)
 }
 
 #[test]
 fn spend_d12_cost() {
-    let (payload, pin, proved) = spend_key();
-    measure("spend", payload, pin, &proved, &[]);
+    for tier in TIERS {
+        let (payload, pin, proved) = spend_key(tier);
+        measure("spend", payload, pin, &proved, &[]);
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -410,17 +417,19 @@ fn payword_witness() -> dreggference_wire::pool5_payword::Pool5PayWordSettleWitn
 }
 
 /// The registered PayWord key (`pool5_payword_d12_vk`, pinned by `sbf_key_digest`) and one proof under it.
-fn payword_key() -> (&'static [u8], [u8; 32], ProvedSlab) {
+fn payword_key(tier: SolanaSecurityTier) -> (&'static [u8], [u8; 32], ProvedSlab) {
     use dreggference_sdk::pool_tab::payword::{prove_sbf, sbf_key_digest};
     let payload = &dreggference_wire::pool5_payword::pool5_payword_d12_vk().0;
-    let (_, proved) = prove_sbf(&payword_witness(), TIER).unwrap();
+    let (_, proved) = prove_sbf(&payword_witness(), tier).unwrap();
     (payload, sbf_key_digest(), proved)
 }
 
 #[test]
 fn payword_d12_cost() {
-    let (payload, pin, proved) = payword_key();
-    measure("payword", payload, pin, &proved, &[]);
+    for tier in TIERS {
+        let (payload, pin, proved) = payword_key(tier);
+        measure("payword", payload, pin, &proved, &[]);
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -452,11 +461,11 @@ fn association_witnesses() -> [panzk_zkvm::pool5_joinsplit_poi::Pool5PoiWitness;
 }
 
 /// The registered Association key, one proof of a pair under it and the pair's public words.
-fn association_key() -> (&'static [u8], [u8; 32], ProvedSlab, Vec<Vec<(u16, u64)>>) {
+fn association_key(tier: SolanaSecurityTier) -> (&'static [u8], [u8; 32], ProvedSlab, Vec<Vec<(u16, u64)>>) {
     use panzk_zkvm::pool5_joinsplit_poi::{pool5_association_sbf_vk, prove_pool5_association_sbf};
     let (payload, pin) = pool5_association_sbf_vk(POI_DEPTH).unwrap();
     let [w0, w1] = association_witnesses();
-    let proved = prove_pool5_association_sbf([&w0, &w1], TIER, &entropy()).unwrap();
+    let proved = prove_pool5_association_sbf([&w0, &w1], tier, &entropy()).unwrap();
     let words = [&w0, &w1].map(|w| {
         let (stmt, _) = w.build_statement_and_trace().unwrap();
         stmt.public_words().iter().enumerate().map(|(i, &v)| (i as u16, v)).collect()
@@ -466,6 +475,8 @@ fn association_key() -> (&'static [u8], [u8; 32], ProvedSlab, Vec<Vec<(u16, u64)
 
 #[test]
 fn association_d6_cost() {
-    let (payload, pin, proved, words) = association_key();
-    measure("association", payload, pin, &proved, &words);
+    for tier in TIERS {
+        let (payload, pin, proved, words) = association_key(tier);
+        measure("association", payload, pin, &proved, &words);
+    }
 }

@@ -542,7 +542,7 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   [ "$filters" = - ] && filters=""; [ "$env" = - ] && env=""; [ "$args" = - ] && args=""
   # LiteSVM tests load the batch's own SBF images unless the row names others; a row naming the
   # integrator's directory on one box reads the same directory on the box that runs it.
-  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so WETH_RS_SO=$(hroot "$h")/sbf/current/weth_transfer_rs.so VOICE_RS_SO=$(hroot "$h")/sbf/current/voice_cell_rs.so"
+  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so SOLANA_SQUARED_SBF_SO=$(hroot "$h")/sbf/current/solana_squared_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so WETH_RS_SO=$(hroot "$h")/sbf/current/weth_transfer_rs.so VOICE_RS_SO=$(hroot "$h")/sbf/current/voice_cell_rs.so"
   env=${env//\/home\/ember\/mdpool\/dww-integ\//$(hroot "$h")/}; env=${env//\/home\/hbox\/lanes\/dww-integ\//$(hroot "$h")/}
   script="cd $(hroot "$h")/${WT:-wt}/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
@@ -736,18 +736,18 @@ big() { # heavy gates and device gates, one at a time, on hbox (32 GB)
   done
 }
 
-# The SBF images the LiteSVM gates load (DREGG_PROGRAM_SO, DSIG_SOLANA_SBF_SO, DREGG_COL_DISPUTE_SO),
+# The SBF images the LiteSVM gates load (DREGG_PROGRAM_SO, DSIG_SOLANA_SBF_SO, SOLANA_SQUARED_SBF_SO, DREGG_COL_DISPUTE_SO),
 # built on hbox from the batch's tree into sbf/current whenever a Rust source or manifest they could
 # depend on changed; a failed build keeps the last good images.
 sbf_build() { # cycle
   local P; P=$(hroot hbox)
   if ! grep -qE '^(dreggference/crates|dsig-v2/crates|identity)/|^Cargo\.lock$' "$ST/changed.used.$1" \
-    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/weth_transfer_rs.so && test -f $P/sbf/current/voice_cell_rs.so" < /dev/null; then return 0; fi
+    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/solana_squared_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/weth_transfer_rs.so && test -f $P/sbf/current/voice_cell_rs.so" < /dev/null; then return 0; fi
   # Each image builds on its own and replaces only its own file in sbf/current, so one program that
   # does not build keeps its last good image and does not hold back the others. weth-transfer-rs (a
   # standalone workspace, the Rust twin the Lean sBPF WETH program is compared with) and voice-cell-rs
-  # (the same for the voice cell) are SBPFv3.
-  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$(hroot hbox)/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  # (the same for the voice cell) are SBPFv3, as are the two verifier programs.
+  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$(hroot hbox)/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dsig-v2/crates/solana-squared-sbf dreggference/crates/dreggference-col-dispute dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in */weth-transfer-rs|*/voice-cell-rs|*/dsig-solana-sbf|*/solana-squared-sbf) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 

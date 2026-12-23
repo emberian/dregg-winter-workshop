@@ -127,7 +127,7 @@ to every crank; each metered sub-step pays its start (`*Setup`) and then its uni
 equality-table parent (and a tiled table's tile factors), a chunk of 400 constant work units, a
 weight row and each of its wiring terms (more per term on a factored word table: a banked key
 with fewer flat terms than words, in every layout), a five-row Keccak chi cycle and the start of a run of
-them, a folded shift bucket, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
+them, a field product of the folded shift buckets, an `SLIR` work unit of a template-row run (`slirUnit`) or of a static
 block (`slirStatic`) and each later static block with the same constants it covers
 (`slirMember`), a closing `SLIR` sub-step (`slirTail`); a rotation class (blocks with one
 template the rotation kernel contracts together, `Dsig.Verifier.WordRowsShared`) pays its
@@ -138,66 +138,102 @@ computes, `rotScan` per later block its scan reads, `rotFill` when the template 
 tree pays its start and, per entry it opens, a fiber's fold and a hash per level of the tree's
 height. The rest price whole sub-steps.
 
-Calibrated on 2026-12-17 against each sub-step's consumed compute (the verifier's `meter-log`
-feature logs both) on a local Agave 4.5.0 validator with Devnet's feature set, cranking the banked
-D12 JoinSplit key (640,801 B) and the flat D12 JoinSplit key (2,820,996 B, whose rows include
-Keccak chi cycles) with the opening of `4632b1d3b` (98 queries); each price is at or above every
-measured sub-step it covers. `slirUnit` and `slirTail` (template-row runs and closing
-steps, which those keys do not take) keep the `slbc.rs` estimate of about 350 CU a unit; `shout`
-is not measured and equals the budget, so a `ShoutRead` step runs only as a crank's first unit.
-
-`bfWfinal` is not that calibration's `800000` any more: since proof format 3 the step also weighs
-the outer mask's coefficients (`slab.rs` `zk_mask_weights_f`: one 64-entry equality table and one
-product a coefficient, where the inner mask alone was folded). On the six-row benchmark key in
-LiteSVM the step went from 503,170 to 667,946 CU (131 more field products, about 1,260 CU each);
-at the largest shapes (21 inner and 24 outer variables) it is at most 223 more products than
-before, about 281,000 CU, so the price is the calibrated one plus that, rounded up. It has not been
-measured again on the D12 keys. -/
+Set on 2026-12-22 from what LiteSVM (Agave 4.3) counted for each sub-step beside what it was charged (`meter-log`), with the
+verifier's field tables at 385 KiB: at `Everyday80` over the depth-2 and depth-12 Pool5 keys (spend, order, association), at
+`Standard128` over the depth-2 ones. Each price is at or above every sub-step of its kind there. Not measured, and scaled from the
+earlier prices by the cost of a product: `slirUnit` and `slirTail`, which those keys do not take, `chiCycle` and `chiRun`, which only
+the flat keys take, and `finalCheck` at `Standard128`. `shout` equals the budget, so a `ShoutRead` step runs only as a crank's first
+unit. `bfWfinal` allows for the largest shapes (21 inner and 24 outer variables). -/
 structure MeterPrices where
   budget : Nat := 1250000
   crank : Nat := 6000
   eqSetup : Nat := 8000
-  eqParent : Nat := 890
-  eqTile : Nat := 110000
-  constSetup : Nat := 15000
-  constChunk : Nat := 29000
+  eqParent : Nat := 1030
+  eqTile : Nat := 120000
+  constSetup : Nat := 16000
+  constChunk : Nat := 30000
   weightSetup : Nat := 20000
-  weightRow : Nat := 2600
-  weightTerm : Nat := 220
-  weightSparseTerm : Nat := 800
-  chiCycle : Nat := 22000
-  chiRun : Nat := 40000
+  weightRow : Nat := 2700
+  weightTerm : Nat := 230
+  weightSparseTerm : Nat := 830
+  chiCycle : Nat := 24700
+  chiRun : Nat := 45000
   foldSetup : Nat := 85000
-  foldOp : Nat := 24000
+  foldProduct : Nat := 1400
   slirSetup : Nat := 20000
   slirUnit : Nat := 350
   slirStatic : Nat := 125
   slirMember : Nat := 12000
-  slirTail : Nat := 300000
-  rotSetup : Nat := 80000
-  rotTerm : Nat := 160
-  rotRef : Nat := 2000
-  rotStrip : Nat := 1000
-  rotMember : Nat := 30000
+  slirTail : Nat := 336000
+  rotSetup : Nat := 86000
+  rotTerm : Nat := 172
+  rotRef : Nat := 2150
+  rotStrip : Nat := 1080
+  rotMember : Nat := 32500
   rotScan : Nat := 1500
-  rotFill : Nat := 80000
-  rotKernel : Nat := 280000
-  outer : Nat := 200000
+  rotFill : Nat := 86000
+  rotKernel : Nat := 300000
+  outer : Nat := 235000
   shout : Nat := 1250000
-  pubInner : Nat := 255000
-  innerFinal : Nat := 90000
-  ringSwitch : Nat := 480000
-  bfSumcheck : Nat := 690000
-  bfWfinal : Nat := 1100000
-  tree0Leaves : Nat := 800000
-  tree0Merkle : Nat := 590000
-  finalCheck : Nat := 300000
-  treeSetup : Nat := 15000
-  treeFiber : Nat := 2450
-  treeLevel : Nat := 300
+  pubInner : Nat := 290000
+  innerFinal : Nat := 165000
+  ringSwitch : Nat := 530000
+  bfSumcheck : Nat := 775000
+  bfWfinal : Nat := 1215000
+  tree0Leaves : Nat := 890000
+  tree0Merkle : Nat := 600000
+  finalCheck : Nat := 330000
+  treeSetup : Nat := 16500
+  treeFiber : Nat := 2700
+  treeLevel : Nat := 330
   deriving Repr
 
 def meter : MeterPrices := {}
+
+/-- The prices at `Standard128`: challenges in `GF(2^320)`, whose product costs 2,527 compute units where one in `GF(2^192)` costs
+1,241, and digests of two Keccaks. -/
+def meterS128 : MeterPrices where
+  budget := 1250000
+  crank := 6000
+  eqSetup := 18000
+  eqParent := 2100
+  eqTile := 260000
+  constSetup := 31000
+  constChunk := 56000
+  weightSetup := 40000
+  weightRow := 5150
+  weightTerm := 435
+  weightSparseTerm := 1580
+  chiCycle := 50000
+  chiRun := 92000
+  foldSetup := 133000
+  foldProduct := 2800
+  slirSetup := 30000
+  slirUnit := 750
+  slirStatic := 170
+  slirMember := 16000
+  slirTail := 690000
+  rotSetup := 110000
+  rotTerm := 330
+  rotRef := 4150
+  rotStrip := 2080
+  rotMember := 62500
+  rotScan := 3000
+  rotFill := 100000
+  rotKernel := 260000
+  outer := 470000
+  shout := 1250000
+  pubInner := 570000
+  innerFinal := 340000
+  ringSwitch := 980000
+  bfSumcheck := 900000
+  bfWfinal := 990000
+  tree0Leaves := 1235000
+  tree0Merkle := 1010000
+  finalCheck := 700000
+  treeSetup := 33000
+  treeFiber := 3250
+  treeLevel := 400
 
 /-- The transaction compute limit a crank is signed with. -/
 def txLimit : Nat := 1400000
@@ -213,12 +249,16 @@ example : [meter.outer, meter.pubInner, meter.innerFinal, meter.ringSwitch, mete
     meter.treeSetup + 98 * (meter.treeFiber + meter.treeLevel * 17)].all
     (fun p => meter.crank + p ≤ meter.budget) := by decide
 
+example : [meterS128.outer, meterS128.pubInner, meterS128.innerFinal, meterS128.ringSwitch, meterS128.bfSumcheck,
+    meterS128.bfWfinal, meterS128.tree0Leaves, meterS128.tree0Merkle, meterS128.finalCheck].all
+    (fun p => meterS128.crank + p ≤ meterS128.budget) := by decide
+
 def MeterPrices.line (m : MeterPrices) : String :=
   s!"solmeter budget={m.budget} crank={m.crank} eqSetup={m.eqSetup} eqParent={m.eqParent} " ++
   s!"eqTile={m.eqTile} constSetup={m.constSetup} constChunk={m.constChunk} " ++
   s!"weightSetup={m.weightSetup} weightRow={m.weightRow} weightTerm={m.weightTerm} " ++
   s!"weightSparseTerm={m.weightSparseTerm} " ++
-  s!"chiCycle={m.chiCycle} chiRun={m.chiRun} foldSetup={m.foldSetup} foldOp={m.foldOp} " ++
+  s!"chiCycle={m.chiCycle} chiRun={m.chiRun} foldSetup={m.foldSetup} foldProduct={m.foldProduct} " ++
   s!"slirSetup={m.slirSetup} slirUnit={m.slirUnit} slirStatic={m.slirStatic} slirMember={m.slirMember} slirTail={m.slirTail} " ++
   s!"rotSetup={m.rotSetup} rotTerm={m.rotTerm} rotRef={m.rotRef} rotStrip={m.rotStrip} " ++
   s!"rotMember={m.rotMember} rotScan={m.rotScan} " ++
@@ -229,9 +269,15 @@ def MeterPrices.line (m : MeterPrices) : String :=
   s!"treeSetup={m.treeSetup} treeFiber={m.treeFiber} treeLevel={m.treeLevel}"
 
 /--
-info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=890 eqTile=110000 constSetup=15000 constChunk=29000 weightSetup=20000 weightRow=2600 weightTerm=220 weightSparseTerm=800 chiCycle=22000 chiRun=40000 foldSetup=85000 foldOp=24000 slirSetup=20000 slirUnit=350 slirStatic=125 slirMember=12000 slirTail=300000 rotSetup=80000 rotTerm=160 rotRef=2000 rotStrip=1000 rotMember=30000 rotScan=1500 rotFill=80000 rotKernel=280000 outer=200000 shout=1250000 pubInner=255000 innerFinal=90000 ringSwitch=480000 bfSumcheck=690000 bfWfinal=1100000 tree0Leaves=800000 tree0Merkle=590000 finalCheck=300000 treeSetup=15000 treeFiber=2450 treeLevel=300
+info: solmeter budget=1250000 crank=6000 eqSetup=8000 eqParent=1030 eqTile=120000 constSetup=16000 constChunk=30000 weightSetup=20000 weightRow=2700 weightTerm=230 weightSparseTerm=830 chiCycle=24700 chiRun=45000 foldSetup=85000 foldProduct=1400 slirSetup=20000 slirUnit=350 slirStatic=125 slirMember=12000 slirTail=336000 rotSetup=86000 rotTerm=172 rotRef=2150 rotStrip=1080 rotMember=32500 rotScan=1500 rotFill=86000 rotKernel=300000 outer=235000 shout=1250000 pubInner=290000 innerFinal=165000 ringSwitch=530000 bfSumcheck=775000 bfWfinal=1215000 tree0Leaves=890000 tree0Merkle=600000 finalCheck=330000 treeSetup=16500 treeFiber=2700 treeLevel=330
 -/
 #guard_msgs in
 #eval IO.println meter.line
+
+/--
+info: solmeter budget=1250000 crank=6000 eqSetup=18000 eqParent=2100 eqTile=260000 constSetup=31000 constChunk=56000 weightSetup=40000 weightRow=5150 weightTerm=435 weightSparseTerm=1580 chiCycle=50000 chiRun=92000 foldSetup=133000 foldProduct=2800 slirSetup=30000 slirUnit=750 slirStatic=170 slirMember=16000 slirTail=690000 rotSetup=110000 rotTerm=330 rotRef=4150 rotStrip=2080 rotMember=62500 rotScan=3000 rotFill=100000 rotKernel=260000 outer=470000 shout=1250000 pubInner=570000 innerFinal=340000 ringSwitch=980000 bfSumcheck=900000 bfWfinal=990000 tree0Leaves=1235000 tree0Merkle=1010000 finalCheck=700000 treeSetup=33000 treeFiber=3250 treeLevel=400
+-/
+#guard_msgs in
+#eval IO.println meterS128.line
 
 end Dsig.Cost.Solana

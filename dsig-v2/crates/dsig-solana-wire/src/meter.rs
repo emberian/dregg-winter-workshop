@@ -8,11 +8,10 @@
 //! reads the transaction's compute meter: the count is a function of the key, the proof and the
 //! stage, so a crank does the same work on every validator.
 //!
-//! The prices are Lean's (`Dsig.Cost.Solana.meter` in `dsig-v2/lean/Dsig/Cost/Solana.lean`, which
-//! prints them in one `solmeter` line); `tests/lean_sol_meter.rs` holds this table equal to it. They
-//! were calibrated against the compute each sub-step consumed on a local Agave 4.5.0 validator
-//! with Devnet's feature set (the banked depth-12 JoinSplit key), through the `meter-log` feature,
-//! which logs every sub-step's counted total beside the validator's own meter.
+//! The prices are Lean's (`Dsig.Cost.Solana.meter` and `meterS128` in `dsig-v2/lean/Dsig/Cost/Solana.lean`, which prints each in a
+//! `solmeter` line); `tests/lean_sol_meter.rs` holds these tables equal to them. A program built with the `meter-log` feature logs
+//! what each sub-step was charged beside the validator's own meter, and the LiteSVM tests print it under `SVM_LOGS`; that comparison
+//! is what a price is set from.
 
 /// Compute-unit prices of the counted meter. Field order is the Lean structure's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,9 +38,9 @@ pub struct MeterPrices {
     pub weight_sparse_term: u64,
     pub chi_cycle: u64,
     pub chi_run: u64,
-    /// Start of the weight fold; each non-empty shift bucket it folds.
+    /// Start of the weight fold; each field product of the shift buckets it folds.
     pub fold_setup: u64,
-    pub fold_op: u64,
+    pub fold_product: u64,
     /// Start of an `SLIR` sub-step; each `SLIR` work unit ([`crate::slbc::BlockView::row_work`])
     /// of a template-row run; each constant work unit of a static block (`SLIR_ROW_WORK` a row).
     pub slir_setup: u64,
@@ -64,7 +63,7 @@ pub struct MeterPrices {
     pub rot_scan: u64,
     pub rot_fill: u64,
     pub rot_kernel: u64,
-    /// Whole fixed sub-steps (`Everyday80`). The `ShoutRead` steps are not measured: priced at the
+    /// Whole fixed sub-steps. The `ShoutRead` steps are not measured: priced at the
     /// budget, they run only as a crank's first unit.
     pub outer: u64,
     pub shout: u64,
@@ -88,49 +87,94 @@ pub const CONST_UNIT: usize = 400;
 /// Equality-table parents per metered unit.
 pub const EQ_UNIT: usize = 32;
 
-/// The meter's prices (Lean `Dsig.Cost.Solana.meter`).
+/// The prices on the `Ext3` layout (Lean `Dsig.Cost.Solana.meter`).
 pub const METER: MeterPrices = MeterPrices {
     budget: 1_250_000,
     crank: 6_000,
     eq_setup: 8_000,
-    eq_parent: 890,
-    eq_tile: 110_000,
-    const_setup: 15_000,
-    const_chunk: 29_000,
+    eq_parent: 1_030,
+    eq_tile: 120_000,
+    const_setup: 16_000,
+    const_chunk: 30_000,
     weight_setup: 20_000,
-    weight_row: 2_600,
-    weight_term: 220,
-    weight_sparse_term: 800,
-    chi_cycle: 22_000,
-    chi_run: 40_000,
+    weight_row: 2_700,
+    weight_term: 230,
+    weight_sparse_term: 830,
+    chi_cycle: 24_700,
+    chi_run: 45_000,
     fold_setup: 85_000,
-    fold_op: 24_000,
+    fold_product: 1_400,
     slir_setup: 20_000,
     slir_unit: 350,
     slir_static: 125,
     slir_member: 12_000,
-    slir_tail: 300_000,
-    rot_setup: 80_000,
-    rot_term: 160,
-    rot_ref: 2_000,
-    rot_strip: 1_000,
-    rot_member: 30_000,
+    slir_tail: 336_000,
+    rot_setup: 86_000,
+    rot_term: 172,
+    rot_ref: 2_150,
+    rot_strip: 1_080,
+    rot_member: 32_500,
     rot_scan: 1_500,
-    rot_fill: 80_000,
-    rot_kernel: 280_000,
-    outer: 200_000,
+    rot_fill: 86_000,
+    rot_kernel: 300_000,
+    outer: 235_000,
     shout: 1_250_000,
-    pub_inner: 255_000,
-    inner_final: 90_000,
-    ring_switch: 480_000,
-    bf_sumcheck: 690_000,
-    bf_wfinal: 1_100_000,
-    tree0_leaves: 800_000,
-    tree0_merkle: 590_000,
-    final_check: 300_000,
-    tree_setup: 15_000,
-    tree_fiber: 2_450,
-    tree_level: 300,
+    pub_inner: 290_000,
+    inner_final: 165_000,
+    ring_switch: 530_000,
+    bf_sumcheck: 775_000,
+    bf_wfinal: 1_215_000,
+    tree0_leaves: 890_000,
+    tree0_merkle: 600_000,
+    final_check: 330_000,
+    tree_setup: 16_500,
+    tree_fiber: 2_700,
+    tree_level: 330,
+};
+
+/// The prices of [`crate::pcs::TIER_STANDARD128`], whose field is `GF(2^320)` and whose digests are two Keccaks (Lean `meterS128`).
+pub const METER_S128: MeterPrices = MeterPrices {
+    budget: 1_250_000,
+    crank: 6_000,
+    eq_setup: 18_000,
+    eq_parent: 2_100,
+    eq_tile: 260_000,
+    const_setup: 31_000,
+    const_chunk: 56_000,
+    weight_setup: 40_000,
+    weight_row: 5_150,
+    weight_term: 435,
+    weight_sparse_term: 1_580,
+    chi_cycle: 50_000,
+    chi_run: 92_000,
+    fold_setup: 133_000,
+    fold_product: 2_800,
+    slir_setup: 30_000,
+    slir_unit: 750,
+    slir_static: 170,
+    slir_member: 16_000,
+    slir_tail: 690_000,
+    rot_setup: 110_000,
+    rot_term: 330,
+    rot_ref: 4_150,
+    rot_strip: 2_080,
+    rot_member: 62_500,
+    rot_scan: 3_000,
+    rot_fill: 100_000,
+    rot_kernel: 260_000,
+    outer: 470_000,
+    shout: 1_250_000,
+    pub_inner: 570_000,
+    inner_final: 340_000,
+    ring_switch: 980_000,
+    bf_sumcheck: 900_000,
+    bf_wfinal: 990_000,
+    tree0_leaves: 1_235_000,
+    tree0_merkle: 1_010_000,
+    final_check: 700_000,
+    tree_setup: 33_000,
+    tree_fiber: 3_250,
+    tree_level: 400,
 };
 
 /// The meter of one crank. A fixed crank (`budget = None`) answers yes to every unit and stops

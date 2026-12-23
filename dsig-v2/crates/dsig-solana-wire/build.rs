@@ -1,22 +1,22 @@
-//! Compile-time generator for static `.rodata` `GF(2^16)` Wiedemann-tower `LOG16` / `EXP16`
-//! lookup tables (`T_0 -> T_1 -> T_2 -> T_3 -> T_4`), tuned for zero-branch, zero-modulo,
-//! zero-mask `SBPFv3` field multiplication and squaring.
+//! Generates the tables of `GF(2^16)` (the Wiedemann tower's `T_4`) that every product above it reads, and the maps between
+//! the two bases of `GF(2^64)`.
 //!
-//! * Primitive generator `g = 0x0555` satisfies `g^255 == X_3` (`LOG_X3 = 255`), so multiplying
-//!   any product/square by `X_3` or `X_3^2` is a single immediate-offset `ldxh [r + 510]` /
-//!   `ldxh [r + 1020]` load on `SBPFv3`.
-//! * `LOG16: [u32; 65536]` (`256 KiB`) stores pre-shifted even byte offsets `2 * log_g(a)` for
-//!   `a != 0` and sentinel `2 * 131_600 = 263_200` for `a == 0`.
-//! * `EXP16: [u16; 263_712]` (`515 KiB`) maps `0..131_600` to `g^(i mod 65535)` and
-//!   `131_600..263_712` to `0`, handling `a == 0`, `b == 0`, and `a == b == 0` with zero branches.
+//! * `LOG16: [u16; 65536]`: `log_g a` for `a != 0`, with `g = 0x0555`, for which `g^255 = X_3`. The entry of zero is not a logarithm:
+//!   readers test for zero.
+//! * `EXP16: [u16; 131581]`: `g^i`, two periods for a sum of two logarithms, and the tail that lets `X_3` and `X_3^2` times a value
+//!   be a load at a constant offset.
+//!
+//! The deployed programs pay rent for these bytes, 385 KiB. Measured on `GF(2^192)` products of the `SemVm` check: 32-bit logarithms
+//! and a half of `EXP16` that is zero, which test for nothing (771 KiB), take 1,109 compute units a product; these tables 1,241; one
+//! period, with a reduction of the sum (257 KiB), 1,398.
 
 use std::env;
 use std::fs;
 use std::path::Path;
 
 const LOG_X3_TARGET: usize = 255;
-const ZERO_LOG_IDX: usize = 131_600;
-const EXP_LEN: usize = 2 * ZERO_LOG_IDX + 2 * LOG_X3_TARGET + 2; // 263_712 u16s
+const ORDER: usize = 65535;
+const EXP_LEN: usize = 2 * ORDER + 2 * LOG_X3_TARGET + 1;
 
 const fn mul_t1(a: u16, b: u16) -> u16 {
     let (a0, a1) = (a & 1, (a >> 1) & 1);
@@ -128,49 +128,30 @@ fn main() {
         format!("static COSET_WINDOWS: [[u32; 80]; 20] = {:?};", coset_windows()),
     ).expect("write coset_windows.rs");
     let generator = find_primitive_t4_for_x3();
-    let mut base_exp = [0u16; 65535];
-    let mut log16 = vec![0u32; 65536];
-
+    let mut base_exp = [0u16; ORDER];
+    let mut log16 = vec![0u16; 65536];
     let mut cur = 1u16;
-    for e in 0..65535usize {
-        base_exp[e] = cur;
-        // Pre-shifted even byte offset into `EXP16`!
-        log16[cur as usize] = (e * 2) as u32;
+    for (e, x) in base_exp.iter_mut().enumerate() {
+        *x = cur;
+        log16[cur as usize] = e as u16;
         cur = mul_t4(cur, generator);
     }
     assert_eq!(cur, 1);
-    assert_eq!(log16[0x0100], (LOG_X3_TARGET * 2) as u32);
-    // Zero sentinel: byte offset `2 * 131_600 = 263_200`.
-    log16[0] = (ZERO_LOG_IDX * 2) as u32;
-
-    let mut exp16 = vec![0u16; EXP_LEN];
-    for i in 0..ZERO_LOG_IDX {
-        exp16[i] = base_exp[i % 65535];
-    }
-    // `exp16[ZERO_LOG_IDX..EXP_LEN]` remain 0.
-
-    let mut log_bytes = Vec::with_capacity(65536 * 4);
-    for &v in &log16 {
-        log_bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let mut exp_bytes = Vec::with_capacity(EXP_LEN * 2);
-    for &v in &exp16 {
-        exp_bytes.extend_from_slice(&v.to_le_bytes());
-    }
+    assert_eq!(log16[0x0100] as usize, LOG_X3_TARGET);
+    let exp16: Vec<u16> = (0..EXP_LEN).map(|i| base_exp[i % ORDER]).collect();
+    let bytes = |t: &[u16]| t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let (log_bytes, exp_bytes) = (bytes(&log16), bytes(&exp16));
     fs::write(out_path.join("log16.bin"), &log_bytes).expect("write log16.bin");
     fs::write(out_path.join("exp16.bin"), &exp_bytes).expect("write exp16.bin");
 
-    // Compute exact T_4 log byte-offsets of `c5 = X_5^(2^16)` and `c45 = (X_4 * X_5)^(2^16)` limbs
-    // for 4x-faster Frobenius-2^16 Ring-Switching!
-    let c5_limbs: [u16; 4] = [0x6f04, 0x146f, 0x1000, 0x0100];
-    let c45_limbs: [u16; 4] = [0xf600, 0x6f04, 0x4010, 0x1000];
-    let c5_offs: [usize; 4] = c5_limbs.map(|v| log16[v as usize] as usize);
-    let c45_offs: [usize; 4] = c45_limbs.map(|v| log16[v as usize] as usize);
+    // The logarithms of the limbs of `X_5^(2^16)` and `(X_4 X_5)^(2^16)`.
+    let c5_logs = [0x6f04, 0x146f, 0x1000, 0x0100].map(|v: usize| log16[v]);
+    let c45_logs = [0xf600, 0x6f04, 0x4010, 0x1000].map(|v: usize| log16[v]);
 
     // The isomorphism from `F_2[X]/(X^64 + X^4 + X^3 + X + 1)` (`dsig-binfield`'s `GF(2^64)`) to the tower, `X` to the
     // root `0x9b3d015ea4f228d4` (Lean `Dreggference.Evm.KeccakSlabField.alpha`), and its inverse: eight tables of the
     // images of a byte each.
-    let mul = |a: u64, b: u64| tower_mul(6, a, b, &|x, y| base_exp_mul(&log16, &exp16, x, y));
+    let mul = |a: u64, b: u64| tower_mul(6, a, b, &mul_t4);
     let mut image = [0u64; 64];
     image[0] = 1;
     for i in 1..64 {
@@ -202,23 +183,14 @@ fn main() {
     }
 
     let meta = format!(
-        "pub const GEN16: u16 = {generator};\n\
-         pub const LOG_X3_BYTES: usize = {};\n\
-         pub const LOG_X3_SQ_BYTES: usize = {};\n\
-         pub const ZERO_LOG_IDX: usize = {ZERO_LOG_IDX};\n\
+        "pub const LOG_X3: usize = {LOG_X3_TARGET};\n\
+         pub const LOG_X3_SQ: usize = {};\n\
          pub const EXP16_LEN: usize = {EXP_LEN};\n\
-         pub const FROB16_C5_OFFS: [usize; 4] = {:?};\n\
-         pub const FROB16_C45_OFFS: [usize; 4] = {:?};\n",
-        LOG_X3_TARGET * 2,
-        LOG_X3_TARGET * 4,
-        c5_offs,
-        c45_offs,
+         const FROB16_C5_LOGS: [usize; 4] = {c5_logs:?};\n\
+         const FROB16_C45_LOGS: [usize; 4] = {c45_logs:?};\n",
+        2 * LOG_X3_TARGET,
     );
     fs::write(out_path.join("gf16_meta.rs"), meta).expect("write gf16_meta.rs");
-}
-
-fn base_exp_mul(log16: &[u32], exp16: &[u16], a: u16, b: u16) -> u16 {
-    exp16[(log16[a as usize] + log16[b as usize]) as usize / 2]
 }
 
 /// The product in `T_level` (`2^level` bits), by `X_(k)^2 = X_(k-1) X_k + 1` down to `GF(2^16)`.

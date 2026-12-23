@@ -18,14 +18,13 @@ default = []
 std = ["dsig-solana-wire/std"]
 
 [dependencies]
-dsig-lattice-pcs = { path = "../dsig-lattice-pcs", default-features = false }
+dsig-solana-accounts = { path = "../dsig-solana-accounts" }
 dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false }
 pinocchio = { version = "0.12", default-features = false, features = ["account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 
 [dev-dependencies]
 dsig-field = { path = "../dsig-field", default-features = false, features = ["std"] }
-dsig-lattice-pcs = { path = "../dsig-lattice-pcs", default-features = false, features = ["std"] }
 dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false, features = ["std"] }
 litesvm = "0.18.3"
 sha2 = "0.10"
@@ -48,6 +47,8 @@ lto = "fat"
 # loop-index overflow traps off avoids ~25% SBF CU inflation inside GF(2^192) sumcheck cranks.
 overflow-checks = false
 opt-level = 3
+# A deployed program pays rent for its symbols.
+strip = "symbols"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

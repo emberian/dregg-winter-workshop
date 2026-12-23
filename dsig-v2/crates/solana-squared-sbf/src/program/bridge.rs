@@ -2,7 +2,7 @@
 //! The L1 bridge vault of a SolanaSquared instance: deposits, batches settled on the committee's
 //! certificate, and on this program's own run of them or its check of their proof where the vault names a
 //! step ledger, exits, the operator's `$DREGG` bond, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
-use super::{BAD, STATE, create_pda_funded, credit, rd_u64, wipe_close_and_refund};
+use dsig_solana_accounts::{BAD, STATE, create_pda_funded, credit, rd_u32, rd_u64, wipe_close_and_refund};
 use crate::{
     bridge_vault::*,
     claim_run::{Reader, Refused},
@@ -401,7 +401,7 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let v = vault_of(id, vault)?;
-    let (seq, index, amount) = (rd_u64(data, 0), super::rd_u32(data, 8), rd_u64(data, 12));
+    let (seq, index, amount) = (rd_u64(data, 0), rd_u32(data, 8), rd_u64(data, 12));
     let own = Address::find_program_address(&[BATCH_SEED, vault.address().as_ref(), &data[..8]], id).0;
     if batch.address() != &own || !batch.owned_by(id) || index as usize >= MAX_EXITS {
         return Err(STATE);

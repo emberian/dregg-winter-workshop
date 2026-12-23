@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! SolanaSquared end to end: lamports deposited in the L1 vault, a batch of every kind of action with
 //! a child instance's batch inside it, the batch settled on L1 by its committee, its exits claimed,
-//! and an account shown to a light client. L1 is `dsig_solana_sbf.so` in LiteSVM.
+//! and an account shown to a light client. L1 is `solana_squared_sbf.so` in LiteSVM.
 //!
 //! The refusals are Lean's (`SolanaSquaredL2.Example`, the teeth of `FractalSolanaSquared`), each
 //! matched on its reason and beside a control that is accepted.
 //!
-//! Needs `dsig_solana_sbf.so` (`DSIG_SOLANA_SBF_SO`, or the crate's `target/deploy`), the artifacts of
+//! Needs `solana_squared_sbf.so` (`SOLANA_SQUARED_SBF_SO`, or the crate's `target/deploy`), the artifacts of
 //! `scripts/emit-all panzk/zklean-vkrefine`, and mainnet's `spl_token.so` (`solana-lift/programs`).
 
 use std::cell::RefCell;
@@ -463,8 +463,8 @@ impl L1 {
     /// The same; a vault of the step ledger with the name `execution`, if any, whose batches L1 runs.
     fn open_with(genesis: &Digest, execution: [u8; 32]) -> Self {
         let mut svm = LiteSVM::new();
-        let so = std::env::var_os("DSIG_SOLANA_SBF_SO")
-            .map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
+        let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
+            .map_or_else(|| root().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), Into::into);
         svm.add_program(PROGRAM, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
         svm.add_builtin(ED25519, Ed25519Precompile::register);
         let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));
@@ -2581,7 +2581,7 @@ fn priced_key(limbs: usize, ops: &[u16], absorbed: usize, draws: usize, scalars:
     let ops: Vec<u16> = ops.iter().copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(key_word::TURNS, vec![absorbed as u64, draws as u64, 1, 0]);
-    table(key_word::SCALARS, scalars.iter().flat_map(|x| key::scalar(*x)).collect());
+    table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
     let (x, y) = key::ring_tables(limbs);
     table(key_word::FROB_X, x);
     table(key_word::FROB_Y, y);

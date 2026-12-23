@@ -12,7 +12,6 @@ use alloc::{collections::BTreeMap, format, string::{String, ToString}, vec, vec:
 
 use super::graph::{E, Graph, Id, Node, ONE, ZERO, add, gf64_inv, gf64_mul, mul, shrink};
 use super::machine::{self, CONST, KEY_MAGIC, MAX_STAGES, NONE, STATEMENT_WORDS, STEP_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
-use crate::field::{GF2_64, PreMulGf64};
 use crate::keccak::{HostKeccak256, Keccak256Oracle};
 
 /// What a verifier does to its transcript, a word at a time.
@@ -774,10 +773,9 @@ pub(super) fn conjugates() -> Vec<u64> {
     [conj, inv].concat()
 }
 
-/// The five words of a key's constant of the base field: `x`, in the proof's basis, as the machine multiplies by it.
-pub fn scalar(x: u64) -> [u64; 5] {
-    let l = PreMulGf64::new(GF2_64(to_tower(x))).logs;
-    core::array::from_fn(|j| l[2 * j] as u64 | l.get(2 * j + 1).map_or(0, |h| (*h as u64) << 32))
+/// A key's constant of the base field: `x`, in the proof's basis, as the machine multiplies by it.
+pub fn scalar(x: u64) -> u64 {
+    to_tower(x)
 }
 
 /// The tables of the ring switch, which are the same in every key of a field: `(FROB_X, FROB_Y)`.
@@ -941,10 +939,10 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     w.consts.iter().for_each(|(e, i)| consts[*i as usize] = tower(e));
     key[k::CONSTS + 1] = consts.len() as u64;
     table(&mut key, k::CONSTS, consts.iter().flat_map(|c| c[..d].to_vec()).collect());
-    let mut scalars = vec![[0; 5]; w.scalars.len()];
+    let mut scalars = vec![0; w.scalars.len()];
     w.scalars.iter().for_each(|(x, i)| scalars[*i as usize] = scalar(*x));
     key[k::SCALARS + 1] = scalars.len() as u64;
-    table(&mut key, k::SCALARS, scalars.concat());
+    table(&mut key, k::SCALARS, scalars);
     key[k::OPS + 1] = code.len() as u64;
     table(&mut key, k::OPS, code.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(&mut key, k::FROB_X, conjugates());

@@ -1,0 +1,30 @@
+[package]
+name = "solana-squared-sbf"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "SolanaSquared's program on Solana: the bridge vault, the check of a batch's SemVm proof, and the claims a proof leaves."
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+dsig-solana-accounts = { path = "../dsig-solana-accounts" }
+dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false }
+pinocchio = { version = "0.12", default-features = false, features = ["account-resize"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+# Offsets from the wire use `checked_add` and `checked_mul`; overflow traps on loop indices cost the field loops about a quarter more.
+overflow-checks = false
+opt-level = 3
+# A deployed program pays rent for its symbols.
+strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

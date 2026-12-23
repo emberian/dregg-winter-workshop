@@ -2,7 +2,7 @@
 
 SolanaSquared is a ledger of Solana accounts and of accounts that belong to a verifier key, settled in a vault on Solana.
 An instance can be an account of another instance. The engine is `panzk_zkvm::solana_squared`, the L1 vault is an
-instruction family of `dsig-solana-sbf`, and what the two agree on is `dsig_solana_wire::bridge_vault`.
+instruction family of `solana-squared-sbf`, and what the two agree on is `dsig_solana_wire::bridge_vault`.
 
 `solana_squared` runs all of it on one machine, with the L1 program in LiteSVM. **There is no network node in this
 repository**: no RPC, no mempool, no transport between operator, committee and watchtowers. The program plays every role in
@@ -17,8 +17,8 @@ Run these from the checkout's root.
 scripts/emit-all
 scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1
 
-# 2. The L1 program. Build it again after any change to dsig-solana-wire or dsig-solana-sbf.
-(cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
+# 2. The L1 program. Build it again after any change to dsig-solana-wire or solana-squared-sbf.
+(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 
 # 3. The program. The feature brings LiteSVM in, which nothing else that uses the crate needs.
 cargo run --release -p panzk-zkvm --features devnet --bin solana_squared -- demo
@@ -32,7 +32,7 @@ On hbox or persvati, put `swarm-slot` before the build (`~/swarm/RULES.md`). `--
 |---|---|---|
 | `--root DIR`: the checkout, for artifacts and the Qwen receipt | `WORKSHOP_ROOT` | where the program was built |
 | `--gpu`: prove on the Vulkan device | | off; needs a build with `--features devnet,vulkan` |
-| `--program SO`: the L1 program | `DSIG_SOLANA_SBF_SO` | `dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so` |
+| `--program SO`: the L1 program | `SOLANA_SQUARED_SBF_SO` | `dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so` |
 | `--certs DIR`: `.zolean` certificates, kept once made | | `ROOT/target/solana-squared-certs` |
 
 A step that does not go as it should ends the run with status 1. The same runs, with what they leave checked, are

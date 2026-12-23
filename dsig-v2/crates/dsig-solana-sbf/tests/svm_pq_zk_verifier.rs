@@ -1,14 +1,12 @@
-//! End-to-end `LiteSVM` (Agave 4.3.2) `SBPFv3` execution, CU measurement, zero-rent CPI & MMR
-//! verification, multi-statement algebraic batching (`B = 4`), and adversarial tamper suite for
-//! `dsig-solana-sbf` (`SolanaKeccakSlab` v2 over `256 KiB` `.rodata` `GF(2^16)` Wiedemann tower).
+//! The slab verifier program (`dsig_solana_sbf.so`) in LiteSVM: keys, stages, cranks and receipts at both tiers, what they cost, and
+//! what the program turns away.
 
 use std::path::PathBuf;
 
 use dsig_solana_sbf::keccak::{Digest, HostKeccak256};
-use dsig_solana_sbf::mmr::{hash_stmt_leaf, host::HostMmr};
 use dsig_solana_sbf::pcs::{SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128};
 use dsig_solana_sbf::prover::{
-    LeanWprgBuilder, SlbcBlock, SlbcBuilder, SlbcLin, SlbcRead, SlbcTable, encode_batched_statements,
+    LeanWprgBuilder, ProvedSlab, SlbcBlock, SlbcBuilder, SlbcLin, SlbcRead, SlbcTable, encode_batched_statements,
     encode_vk_payload, prove_slbc_for_sbf, prove_solana_slab, prove_solana_slab_batch,
     prove_solana_slab_with_tier, solve_lean_wprg_trace,
 };
@@ -318,11 +316,13 @@ fn assert_receipt(
     assert_eq!(u32::from_le_bytes(rd[RECEIPT_PROOF_LEN..RECEIPT_BYTES].try_into().unwrap()), proof_len as u32);
 }
 
+/// What a crank may cost, with room for what shares its transaction.
+const LIMIT: u64 = 1_370_000;
+
 /// Pack a fixed proof's consecutive measured steps, reserving 30k CU for
 /// transaction fusion. This is a replay benchmark, not a budget guarantee
 /// for arbitrary inputs. The packed verifier still runs under 1.4M CU.
 fn profiled_schedule(costs: &[u64]) -> Vec<u8> {
-    const LIMIT: u64 = 1_370_000;
     let mut steps = Vec::new();
     let mut used = 0;
     for &cu in costs {
@@ -436,20 +436,6 @@ impl SvmHarness {
                 SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64)
             },
         ).expect("v1 packet plan")
-    }
-
-    fn stage_lattice(
-        &mut self, stage: Address, init: Instruction, payload: &[u8], off: usize, total: usize,
-    ) -> PacketCost {
-        self.price = PacketCost::default();
-        let packets = self.stage_packets(stage, init, payload, off, total, vec![]);
-        for packet in &packets {
-            self.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
-        }
-        let account = self.svm.get_account(&stage).unwrap();
-        assert_eq!(account.data.len(), total);
-        assert_eq!(&account.data[off..off + payload.len()], payload);
-        std::mem::take(&mut self.price)
     }
 
     fn send_with_cu(
@@ -652,62 +638,21 @@ impl SvmHarness {
         self.send_with_cu(vec![self.signer(), rw(stage_pda)], vec![OP_FINALIZE_EPHEMERAL_CLOSE], None).0
     }
 
-    fn init_mmr(
-        &mut self,
-        namespace: [u8; 32],
-        pinned_vk_digest: Digest,
-    ) -> (Address, TransactionResult) {
-        let authority = self.writer.pubkey().to_bytes();
-        let mmr_pda =
-            Address::find_program_address(&mmr_seeds(&authority, &namespace, &pinned_vk_digest), &PROGRAM).0;
-        let ix = init_mmr_ix_data(&namespace, &pinned_vk_digest).to_vec();
-        let res = self.send_with_cu(vec![self.signer(), rw(mmr_pda), ro(SYSTEM)], ix, None).0;
-        (mmr_pda, res)
-    }
-
     fn close_vk(&mut self, vk_pda: Address) -> TransactionResult {
         self.send_with_cu(vec![self.signer(), rw(vk_pda)], close_vk_ix_data().to_vec(), None).0
     }
 
-    fn close_mmr(&mut self, mmr_pda: Address, recipient: Address) -> TransactionResult {
-        self.send_with_cu(
-            vec![AccountMeta::new_readonly(self.writer.pubkey(), true), rw(mmr_pda), rw(recipient)],
-            close_mmr_ix_data().to_vec(),
-            None,
-        )
-        .0
-    }
-
-    fn finalize_append_mmr(&mut self, stage_pda: Address, mmr_pda: Address) -> TransactionResult {
-        self.send_with_cu(
-            vec![self.signer(), rw(stage_pda), rw(mmr_pda)],
-            vec![OP_FINALIZE_APPEND_MMR],
-            None,
-        )
-        .0
-    }
-
-    fn verify_mmr_inclusion(
-        &mut self,
-        mmr_pda: Address,
-        leaf_index: u64,
-        vk_digest: Digest,
-        statements_root: Digest,
-        batch_count: u16,
-        tier: u8,
-        siblings: &[u8],
-    ) -> TransactionResult {
-        assert_eq!(siblings.len() % 32, 0);
-        let mut ix = Vec::with_capacity(1 + 76 + siblings.len());
-        ix.push(OP_VERIFY_MMR_INCLUSION);
-        ix.extend_from_slice(&leaf_index.to_le_bytes());
-        ix.extend_from_slice(&vk_digest);
-        ix.extend_from_slice(&statements_root);
-        ix.extend_from_slice(&batch_count.to_le_bytes());
-        ix.push(tier);
-        ix.push((siblings.len() / 32) as u8);
-        ix.extend_from_slice(siblings);
-        self.send_with_cu(vec![ro(mmr_pda)], ix, None).0
+    /// What each sub-step of `proved` costs at the row chunk, one a transaction.
+    fn step_costs(&mut self, vk: Address, salt: [u8; 32], proved: &ProvedSlab, row_chunk: u16) -> Vec<u64> {
+        let (stage, _, _) =
+            self.upload_stage_raw(vk, salt, proved.statements_root, proved.batch_count, proved.security_tier, &proved.proof_bytes);
+        self.freeze_stage(vk, stage).unwrap();
+        let mut costs = Vec::new();
+        while self.svm.get_account(&stage).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
+            costs.push(self.crank(vk, stage, 1, row_chunk).unwrap().compute_units_consumed);
+        }
+        self.finalize_ephemeral_close(stage).unwrap();
+        costs
     }
 
     fn close_stage(&mut self, stage_pda: Address) -> TransactionResult {
@@ -862,137 +807,41 @@ fn host_conservation_k4_split_run_verdict_cannot_be_forged() {
     assert_eq!(err, ERR_OUTER_SUMCHECK);
 }
 
-/// `OP_CLOSE_VK` answers only to the VK's writer and `OP_CLOSE_MMR` only to the MMR's authority;
-/// each returns the account's whole balance and leaves no data behind. Another key cannot create
-/// an accumulator at the authority's address.
+/// `OP_CLOSE_VK` answers only to the key's writer, returns the account's whole balance and leaves no data behind.
 #[test]
-fn litesvm_close_vk_and_mmr_refuse_strangers_and_reclaim_rent_for_the_owner() {
-    let (vk_payload, vk_digest, _, _) = build_zklean_word_shout_circuit();
+fn litesvm_close_vk_refuses_strangers_and_refunds_the_writer() {
+    let (vk_payload, _, _, _) = build_zklean_word_shout_circuit();
     let mut h = SvmHarness::new();
     let (vk_pda, _, _) = h.upload_vk([0xC1; 32], &vk_payload);
-    let namespace = [0xC2; 32];
-    let (mmr_pda, init) = h.init_mmr(namespace, vk_digest);
-    init.unwrap();
-    let authority_error = |e: FailedTransactionMetadata| {
-        assert!(
-            matches!(e.err, TransactionError::InstructionError(_, InstructionError::IncorrectAuthority)),
-            "expected IncorrectAuthority, got {e:?}"
-        );
-    };
 
     let owner = std::mem::replace(&mut h.writer, Keypair::new());
     h.svm.airdrop(&h.writer.pubkey(), 1_000_000_000).unwrap();
-    let stranger = h.writer.pubkey();
-    authority_error(h.close_vk(vk_pda).unwrap_err());
-    authority_error(h.close_mmr(mmr_pda, stranger).unwrap_err());
-    let (stranger_mmr, _) = h.init_mmr(namespace, vk_digest);
-    assert_ne!(stranger_mmr, mmr_pda, "the authority is part of the accumulator's address");
+    let e = h.close_vk(vk_pda).unwrap_err();
+    assert!(matches!(e.err, TransactionError::InstructionError(_, InstructionError::IncorrectAuthority)), "{e:?}");
     assert_eq!(h.svm.get_account(&vk_pda).unwrap().data[0..8], VK_MAGIC[..]);
-    assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data[0..8], MMR_MAGIC[..]);
 
     h.writer = owner;
-    let recipient = Address::new_unique();
-    let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
-    h.close_mmr(mmr_pda, recipient).unwrap();
-    assert_eq!(h.svm.get_balance(&recipient), Some(mmr_rent));
-    assert!(h.svm.get_account(&mmr_pda).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
-
     let vk_rent = h.svm.get_balance(&vk_pda).unwrap();
     let before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
     h.close_vk(vk_pda).unwrap();
     let after = h.svm.get_balance(&h.writer.pubkey()).unwrap();
     assert!(after > before && after <= before + vk_rent && after + 10_000 >= before + vk_rent);
     assert!(h.svm.get_account(&vk_pda).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
-
-    // The authority can start a fresh accumulator at the same address.
-    let (again, init) = h.init_mmr(namespace, vk_digest);
-    init.unwrap();
-    assert_eq!(again, mmr_pda);
-    let fresh = h.svm.get_account(&mmr_pda).unwrap();
-    assert_eq!(u64::from_le_bytes(fresh.data[MMR_LEAF_COUNT..MMR_ROOT].try_into().unwrap()), 0);
 }
 
-/// `APPEND_PUBLIC` evaluates a small predicate on a public trace and appends its input words to an
-/// accumulator pinned to that predicate and tier. An accumulator pinned to the key of a proof of the
-/// same predicate refuses it, so a public evaluation never stands for a verified proof.
+/// The program answers none of SolanaSquared's opcodes, nor seals its keys: that is another program.
 #[test]
-fn litesvm_public_policy_appends_only_what_its_pinned_predicate_accepts() {
-    use dsig_solana_sbf::public_policy;
-    // Words 0..4 equal `context`; words 4..8 equal one of two lots, which the sign of word 8 selects.
-    let (context, lots) = ([0x91u8; 32], [[0x71u8; 32], [0x72u8; 32]]);
-    let word = |x: &[u8; 32], i: usize| u64::from_le_bytes(x[8 * i..8 * i + 8].try_into().unwrap());
-    let mut b = LeanWprgBuilder::new(8);
-    let choice = b.alloc_word();
-    for i in 0..4 {
-        b.push_row(word(&context, i), vec![(i, LeanShiftOp::Id)], u64::MAX, vec![], 0, vec![]);
-        b.push_row(
-            word(&lots[0], i) ^ word(&lots[1], i), vec![],
-            0, vec![(choice, LeanShiftOp::Sar(63))],
-            word(&lots[0], i), vec![(4 + i, LeanShiftOp::Id)],
-        );
-    }
-    let (payload, proof_key) = encode_vk_payload(&b.encode(), &[], &[]);
-    let trace = |second: bool| {
-        let mut w = [0u64; 9];
-        for i in 0..4 {
-            w[i] = word(&context, i);
-            w[4 + i] = word(&lots[usize::from(second)], i);
-        }
-        w[8] = u64::from(second) << 63;
-        w
-    };
-    for tier in [TIER_EVERYDAY80, TIER_STANDARD128] {
-        let pin = public_policy::pin(&HostKeccak256, tier, &payload);
-        assert_ne!(pin, proof_key);
-        let append = |second: bool| {
-            let w = trace(second);
-            let words: Vec<(u16, u64)> = (0..8).map(|i| (i as u16, w[i])).collect();
-            let root = encode_batched_statements(&[&words]).1;
-            (public_policy::append_data(tier, &payload, &w, &pin, &root).unwrap(), root)
-        };
-        let mut h = SvmHarness::new();
-        let (mmr, init) = h.init_mmr([0x4D; 32], pin);
-        init.unwrap();
-        let accounts = |h: &SvmHarness, mmr| vec![h.signer(), rw(mmr)];
-        let fresh = h.svm.get_account(&mmr).unwrap();
-        let (good, _) = append(false);
-        let words_at = 4 + payload.len();
-        for (at, flip) in [(words_at, 1u8), (words_at + 32, 1), (good.len() - 1, 0x80)] {
-            let mut bad = good.clone();
-            bad[at] ^= flip;
-            let e = h.send_with_cu(accounts(&h, mmr), bad, Some(1_400_000)).0.unwrap_err();
-            assert!(
-                matches!(e.err, TransactionError::InstructionError(_, InstructionError::InvalidInstructionData)),
-                "byte {at}: {e:?}"
-            );
-        }
-        let mut other_tier = good.clone();
-        other_tier[1] = if tier == TIER_EVERYDAY80 { TIER_STANDARD128 } else { TIER_EVERYDAY80 };
-        custom(h.send_with_cu(accounts(&h, mmr), other_tier, Some(1_400_000)).0.unwrap_err(), ERR_VK_MISMATCH);
-        assert_eq!(h.svm.get_account(&mmr).unwrap(), fresh);
-
-        let (of_proofs, init) = h.init_mmr([0x4D; 32], proof_key);
-        init.unwrap();
-        custom(h.send_with_cu(accounts(&h, of_proofs), good, Some(1_400_000)).0.unwrap_err(), ERR_VK_MISMATCH);
-
-        let mut host = HostMmr::new();
-        let mut roots = Vec::new();
-        for second in [false, true] {
-            let (data, root) = append(second);
-            h.send_with_cu(accounts(&h, mmr), data, Some(1_400_000)).0.unwrap();
-            host.push(hash_stmt_leaf(&HostKeccak256, &pin, &root, 1, tier));
-            roots.push(root);
-        }
-        for (leaf, root) in roots.iter().enumerate() {
-            let siblings = host.inclusion_siblings_bytes(leaf as u64);
-            h.verify_mmr_inclusion(mmr, leaf as u64, pin, *root, 1, tier, &siblings).unwrap();
-            assert!(h.verify_mmr_inclusion(mmr, leaf as u64, pin, roots[1 - leaf], 1, tier, &siblings).is_err());
-        }
+fn litesvm_solana_squared_is_another_program() {
+    use dsig_solana_sbf::bridge_vault as op;
+    let mut h = SvmHarness::new();
+    for op in [op::OPEN, op::RUN_CLOSE, op::WIND_OUT, op::CHECK_OPEN, op::CLAIMS_OPEN, op::CLAIMS_ADMITTED] {
+        let e = h.send_with_cu(vec![h.signer()], vec![op], None).0.unwrap_err();
+        assert!(matches!(e.err, TransactionError::InstructionError(_, InstructionError::InvalidInstructionData)), "{op}: {e:?}");
     }
 }
 
 #[test]
-fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
+fn litesvm_prefunded_vk_and_stage_initialize_and_finalize() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x1A; 32]);
     let mut h = SvmHarness::new();
@@ -1009,27 +858,6 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     let (created_vk, _, _) = h.upload_vk(vk_salt, &vk_payload);
     assert_eq!(created_vk, vk_pda);
     assert_eq!(h.svm.get_account(&vk_pda).unwrap().data[VK_PHASE], PHASE_FROZEN);
-
-    let namespace = [0xA2; 32];
-    let authority = h.writer.pubkey().to_bytes();
-    let mmr_pda =
-        Address::find_program_address(&mmr_seeds(&authority, &namespace, &vk_digest), &PROGRAM).0;
-    let legacy_address = Address::find_program_address(&[MMR_SEED, &namespace], &PROGRAM).0;
-    let unowned_address =
-        Address::find_program_address(&[MMR_SEED, &namespace, &vk_digest], &PROGRAM).0;
-    let other_vk_address =
-        Address::find_program_address(&mmr_seeds(&authority, &namespace, &[0xEE; 32]), &PROGRAM).0;
-    assert_ne!(mmr_pda, legacy_address);
-    assert_ne!(mmr_pda, unowned_address);
-    assert_ne!(mmr_pda, other_vk_address);
-    prefund_one_lamport(&mut h.svm, mmr_pda);
-    assert_eq!(h.svm.get_balance(&mmr_pda), Some(1));
-    let (created_mmr, init_mmr) = h.init_mmr(namespace, vk_digest);
-    assert_eq!(created_mmr, mmr_pda);
-    init_mmr.unwrap();
-
-    let (_, zero_pin) = h.init_mmr([0xA3; 32], [0u8; 32]);
-    custom(zero_pin.unwrap_err(), ERR_INVALID_MMR);
 
     let stage_salt = [0xA4; 32];
     let stage_pda = Address::find_program_address(
@@ -1070,7 +898,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
         assert_eq!(h.svm.get_balance(&writer), Some(balance + refund - meta.fee));
     }
     let balance = h.svm.get_balance(&writer).unwrap();
-    let finalized = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    let finalized = h.finalize_ephemeral_close(stage_pda).unwrap();
     assert_eq!(h.svm.get_balance(&writer), Some(balance + keep - finalized.fee));
     assert_receipt(
         &finalized,
@@ -1081,14 +909,6 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
         proved.proof_bytes.len(),
     );
     assert!(h.svm.get_account(&stage_pda).is_none(), "stage rent must be refunded");
-    let mmr = h.svm.get_account(&mmr_pda).unwrap();
-    assert_eq!(&mmr.data[MMR_AUTHORITY..MMR_NAMESPACE], &authority);
-    assert_eq!(&mmr.data[MMR_NAMESPACE..MMR_PINNED_VK_DIGEST], &namespace);
-    assert_eq!(&mmr.data[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT], &vk_digest);
-    assert_eq!(
-        u64::from_le_bytes(mmr.data[MMR_LEAF_COUNT..MMR_ROOT].try_into().unwrap()),
-        1
-    );
 }
 
 #[test]
@@ -1206,7 +1026,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
 }
 
 #[test]
-fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
+fn litesvm_sbfv3_benchmark2_conservation_k4_b1() {
     let (vk_payload, vk_digest, witness, pub_words) = conservation_k4_honest();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x33; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
@@ -1227,17 +1047,6 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let mut h = SvmHarness::new();
     let (vk_pda, vk_upload_cus, vk_freeze_cu) = h.upload_vk([11u8; 32], &vk_payload);
     println!("WprgVk upload: {} txs (freeze={} CU)", vk_upload_cus.len() + 1, vk_freeze_cu);
-
-    // Initialize fixed-size 1,680 B MMR accumulator ONCE.
-    let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32], vk_digest);
-    let mmr_init_cu = mmr_init_res.unwrap().compute_units_consumed;
-    let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
-    assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
-    println!("OP_INIT_MMR (1,680 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
-    let foreign_vk = [0xEE; 32];
-    assert_ne!(foreign_vk, vk_digest);
-    let (foreign_pinned_mmr, foreign_init) = h.init_mmr([0xAD; 32], foreign_vk);
-    foreign_init.unwrap();
 
     // Profile substeps first on stage A.
     let (st_prof, _, _) = h.upload_stage_raw(
@@ -1269,15 +1078,9 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
         "one WprgWeights substep per row chunk"
     );
     println!("  [Substep sum]: {} CU over {} substeps", costs.iter().sum::<u64>(), costs.len());
-    // A stage verified under `vk_digest` is foreign to an MMR pinned to `foreign_vk`.
-    custom(h.finalize_append_mmr(st_prof, foreign_pinned_mmr).unwrap_err(), ERR_VK_MISMATCH);
-    let rejected_mmr = h.svm.get_account(&foreign_pinned_mmr).unwrap();
-    assert_eq!(&rejected_mmr.data[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT], &foreign_vk);
-    assert_eq!(&rejected_mmr.data[MMR_LEAF_COUNT..MMR_ROOT], &[0u8; 8]);
-    assert_eq!(h.svm.get_account(&st_prof).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
     h.finalize_ephemeral_close(st_prof).unwrap();
 
-    // Run packed cranks + OP_FINALIZE_APPEND_MMR + OP_VERIFY_MMR_INCLUSION.
+    // Run packed cranks and take the receipt.
     let bal_before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
     let (st_pack, stage_init_cu, stage_write_cus) = h.upload_stage_raw(
         vk_pda,
@@ -1305,30 +1108,22 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let schedule: Vec<(u8, &str)> = schedule.iter().map(|(n, l)| (*n, l.as_str())).collect();
     let crank_cus = h.run_packed_cranks(vk_pda, st_pack, &schedule, CONSERVATION_K4_ROW_CHUNK, true);
 
-    let fin_meta = h.finalize_append_mmr(st_pack, mmr_pda).unwrap();
+    let fin_meta = h.finalize_ephemeral_close(st_pack).unwrap();
     assert_receipt(&fin_meta, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
     let fin_cu = fin_meta.compute_units_consumed;
     let total_verify_cu: u64 = crank_cus.iter().sum::<u64>() + fin_cu;
 
-    // Verify 0 new lamports locked in MMR and 100% stage rent refunded!
+    // The stage's rent comes back: the whole costs its fees.
     assert!(h.svm.get_account(&st_pack).is_none());
-    assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
-    assert_eq!(h.svm.get_balance(&mmr_pda).unwrap(), mmr_rent);
     let total_txs = (1 + stage_write_cus.len() + 1 + crank_cus.len() + 1) as u64;
     let bal_after = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    assert_eq!(bal_before - bal_after, total_txs * 5_000, "0 new permanent lamports locked on MMR append!");
+    assert_eq!(bal_before - bal_after, total_txs * 5_000);
 
-    // Check MMR inclusion via recent_ring fast path (0 siblings).
-    let inc_cu = h
-        .verify_mmr_inclusion(mmr_pda, 0, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, &[])
-        .unwrap()
-        .compute_units_consumed;
     println!(
-        "Benchmark 2 TOTAL: {} CU across {} packed cranks (+OP_FINALIZE_APPEND_MMR={} CU) | OP_VERIFY_MMR_INCLUSION(recent)={} CU | Stage upload: {} txs (init={}, freeze={}, temp_rent={}) | Permanent rent delta: 0 lamports",
+        "Benchmark 2 TOTAL: {} CU across {} packed cranks (+receipt={} CU) | Stage upload: {} txs (init={}, freeze={}, temp_rent={}) | Permanent rent delta: 0 lamports",
         total_verify_cu,
         crank_cus.len(),
         fin_cu,
-        inc_cu,
         1 + stage_write_cus.len() + 1,
         stage_init_cu,
         freeze_cu,
@@ -1337,7 +1132,7 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
 }
 
 #[test]
-fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
+fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi() {
     let mut witnesses = Vec::new();
     let mut pub_words_owned = Vec::new();
     let mut vk_payload = Vec::new();
@@ -1403,130 +1198,8 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
     // Sink A: Zero-rent OP_FINALIZE_EPHEMERAL_CLOSE on B=4 proof.
     // Price the same aggregate with the common upload plan, including
     // its last-write verification and ephemeral receipt packet.
-    h.fused_stage(vk_pda, [23; 32], &proved, &[4, 3, 2, 2, 1, 1, 3], DEFAULT_ROW_CHUNK as u16);
-    // Independent explicit schedule for persistent MMR appends below.
-    let schedule = [
-        (2u8, "Crank1:Outer(B=4)+ShoutT"),
-        (2u8, "Crank2:ShoutGKR+PubInner"),
-        (3u8, "Crank3:WprgWeights+InnerFinal+RingSwitch(d4)"),
-        (1u8, "Crank4:BfSumcheck(m=12)+Wf0"),
-        (1u8, "Crank4b:BfWf1+Mask+PoW+Dom"),
-        (2u8, "Crank5:Tree0Leaves+Tree0Merkle"),
-        (1u8, "Crank6:InnerTree1"),
-        (1u8, "Crank7:InnerTree2"),
-        (3u8, "Crank8:InnerTree3+InnerTree4+FinalPoly"),
-    ];
-    // Sink B: Fixed-size 1,680 B MMR accumulator tested across 17 real verified proofs (testing BOTH
-    // recent_ring `< 1,000 CU` fast path AND evicted historical peak `< 5,000 CU` proof!).
-    // Use a distinct `B = 1` verified proof at `leaf_index = 0` and `B = 4` verified proofs at
-    // `leaf_index = 1..17` so `leaf 0 != leaf 1` and wrong-index tamper testing is cryptographically strict!
-    let (_, _, w0_single, p0_single) = build_zklean_word_shout_circuit();
-    let proved_leaf0 = prove_solana_slab(&vk_payload, &w0_single, &p0_single, &[0x10; 32]);
-    let schedule_b1 = [
-        (2u8, "B1-1"),
-        (3u8, "B1-2"),
-        (3u8, "B1-3"),
-        (1u8, "B1-4"),
-        (2u8, "B1-5"),
-        (1u8, "B1-6"),
-        (2u8, "B1-7"),
-        (2u8, "B1-8"),
-    ];
-
-    let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32], vk_digest);
-    mmr_init.unwrap();
-    let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
-    let mut host_mmr = HostMmr::new();
-
-    let leaf0 = hash_stmt_leaf(&HostKeccak256, &vk_digest, &proved_leaf0.statements_root, 1, TIER_EVERYDAY80);
-    let leaf_b4 = hash_stmt_leaf(&HostKeccak256, &vk_digest, &proved.statements_root, 4, TIER_EVERYDAY80);
-    assert_ne!(leaf0, leaf_b4);
-    let mut max_append_cu = 0u64;
-    for round in 0..17u8 {
-        let bal0 = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-        let salt = [100 + round; 32];
-        let (p_cur, sched_cur, leaf_cur) = if round == 0 {
-            (&proved_leaf0, &schedule_b1[..], leaf0)
-        } else {
-            (&proved, &schedule[..], leaf_b4)
-        };
-        let (st, _, w_cus) = h.upload_stage_raw(
-            vk_pda,
-            salt,
-            p_cur.statements_root,
-            p_cur.batch_count,
-            p_cur.security_tier,
-            &p_cur.proof_bytes,
-        );
-        h.freeze_stage(vk_pda, st).unwrap();
-        let _ = h.run_packed_cranks(vk_pda, st, sched_cur, DEFAULT_ROW_CHUNK as u16, false);
-        let fin_m = h.finalize_append_mmr(st, mmr_pda).unwrap();
-        assert_receipt(
-            &fin_m,
-            vk_digest,
-            p_cur.statements_root,
-            p_cur.batch_count,
-            TIER_EVERYDAY80,
-            p_cur.proof_bytes.len(),
-        );
-        max_append_cu = max_append_cu.max(fin_m.compute_units_consumed);
-        host_mmr.push(leaf_cur);
-        assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
-        assert_eq!(h.svm.get_balance(&mmr_pda).unwrap(), mmr_rent, "0 new lamports per MMR append!");
-        let bal1 = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-        let txs = (1 + w_cus.len() + 1 + sched_cur.len() + 1) as u64;
-        assert_eq!(bal0 - bal1, txs * 5_000, "100% stage rent refunded on MMR append #{round}!");
-    }
-
-    // Check recent_ring fast path on leaf_index = 16 (0 siblings).
-    let recent_cu = h
-        .verify_mmr_inclusion(mmr_pda, 16, vk_digest, proved.statements_root, 4, TIER_EVERYDAY80, &[])
-        .unwrap()
-        .compute_units_consumed;
-    // Check historical mountain-peak inclusion on evicted leaf_index = 0 (height-4 peak -> 4 siblings).
-    let sibs_0 = host_mmr.inclusion_siblings_bytes(0);
-    assert_eq!(sibs_0.len(), 4 * 32);
-    let hist_cu = h
-        .verify_mmr_inclusion(mmr_pda, 0, vk_digest, proved_leaf0.statements_root, 1, TIER_EVERYDAY80, &sibs_0)
-        .unwrap()
-        .compute_units_consumed;
-    println!(
-        "MMR 17-proof test (65 total statements in 1,680 B PDA, 0 lamports/proof): max OP_FINALIZE_APPEND_MMR={} CU | OP_VERIFY_MMR_INCLUSION(recent_ring, 0 sibs)={} CU | OP_VERIFY_MMR_INCLUSION(evicted leaf 0, 4 sibs)={} CU",
-        max_append_cu, recent_cu, hist_cu
-    );
-    assert!(recent_cu < 1_000, "recent_ring inclusion should be < 1,000 CU, got {recent_cu}");
-    assert!(hist_cu < 5_000, "historical peak inclusion should be < 5,000 CU, got {hist_cu}");
-
-    // Adversarial MMR inclusion tamper checks on the 17-leaf MMR!
-    // 1. Evicted leaf 0 attempting recent_ring (0 siblings) -> ERR_MMR_INCLUSION.
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, proved_leaf0.statements_root, 1, TIER_EVERYDAY80, &[]).unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    // 2. Forged sibling byte on leaf 0 -> ERR_MMR_INCLUSION.
-    let mut bad_sibs = sibs_0.clone();
-    bad_sibs[32] ^= 1;
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, proved_leaf0.statements_root, 1, TIER_EVERYDAY80, &bad_sibs).unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    // 3. Wrong leaf_index (1 with leaf 0's preimage & siblings) -> ERR_MMR_INCLUSION.
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 1, vk_digest, proved_leaf0.statements_root, 1, TIER_EVERYDAY80, &sibs_0).unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    // 4. Forged batch_count (2 instead of 4) on recent_ring leaf 16 -> ERR_MMR_INCLUSION.
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 16, vk_digest, proved.statements_root, 2, TIER_EVERYDAY80, &[]).unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    // 5. Out-of-bounds leaf_index = 17 -> ERR_MMR_INCLUSION.
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 17, vk_digest, proved.statements_root, 4, TIER_EVERYDAY80, &[]).unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    let _ = vk_view;
-    println!("  [tamper PASS] All 5 adversarial MMR inclusion attacks deterministically rejected with ERR_MMR_INCLUSION");
+    let steps = profiled_schedule(&h.step_costs(vk_pda, [24; 32], &proved, DEFAULT_ROW_CHUNK as u16));
+    h.fused_stage(vk_pda, [23; 32], &proved, &steps, DEFAULT_ROW_CHUNK as u16);
 }
 
 #[test]
@@ -1565,8 +1238,9 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout() {
 
     let mut h = SvmHarness::new();
     let (vk_pda, _) = h.fused_small_vk([61; 32], &vk_payload, vk_digest);
-    // Count the proof bytes and finalization as well as the eight cranks.
-    let txs = h.fused_stage(vk_pda, [62; 32], &proved, &[2, 2, 3, 2, 2, 1, 1, 4], DEFAULT_ROW_CHUNK as u16);
+    // Count the proof bytes and finalization as well as the cranks.
+    let steps = profiled_schedule(&h.step_costs(vk_pda, [63; 32], &proved, DEFAULT_ROW_CHUNK as u16));
+    let txs = h.fused_stage(vk_pda, [62; 32], &proved, &steps, DEFAULT_ROW_CHUNK as u16);
     println!("B=8 warm signed packets per statement: {:.2}", txs as f64 / 8.0);
 }
 
@@ -1580,8 +1254,6 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
 
     let mut h = SvmHarness::new();
     let (vk_pda, _, _) = h.upload_vk([31u8; 32], &vk_payload);
-    let (mmr_pda, init_mmr) = h.init_mmr([0xCC; 32], vk_digest);
-    init_mmr.unwrap();
 
     // 1. Wrong statements_root rejected at OP_FREEZE_STAGE, premature cranks/finalizes rejected,
     //    and OP_CLOSE_STAGE refunds 100% of temporary rent!
@@ -1592,11 +1264,10 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     custom(h.crank(vk_pda, st1, 1, DEFAULT_ROW_CHUNK as u16).unwrap_err(), ERR_NOT_FROZEN);
     custom(h.freeze_stage(vk_pda, st1).unwrap_err(), ERR_PUBLIC_IO_MISMATCH);
     custom(h.finalize_ephemeral_close(st1).unwrap_err(), ERR_NOT_VERIFIED);
-    custom(h.finalize_append_mmr(st1, mmr_pda).unwrap_err(), ERR_NOT_VERIFIED);
     h.close_stage(st1).unwrap();
     assert!(h.svm.get_account(&st1).is_none());
     let bal1 = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    let expected_fees = (1 + w1.len() + 4 + 1) as u64 * 5_000;
+    let expected_fees = (1 + w1.len() + 3 + 1) as u64 * 5_000;
     assert_eq!(bal0 - bal1, expected_fees, "100% of aborted stage rent must be refunded");
     println!("  [tamper PASS] Premature crank/finalize + wrong statements_root rejected; 100% rent refunded");
 
@@ -1797,9 +1468,6 @@ fn host_scratch_tail_circuit_roundtrip_and_tamper() {
     );
 }
 
-/// Per-crank compute ceiling asserted for circuits with a scratch tail.
-const TAIL_CRANK_CU_CEILING: u64 = 1_250_000;
-
 #[test]
 fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     // The shape of an 11-permutation `TurboSHAKE256` membership circuit: 3,793 rows, 3,813 words,
@@ -1856,7 +1524,7 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
         freeze_cus.iter().max().unwrap(),
         vk_acc.lamports
     );
-    assert!(*freeze_cus.iter().max().unwrap() <= TAIL_CRANK_CU_CEILING);
+    assert!(*freeze_cus.iter().max().unwrap() <= LIMIT);
     // A frozen VK refuses another freeze.
     custom(
         h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_FREEZE_VK], Some(1_400_000)).0.unwrap_err(),
@@ -1927,7 +1595,7 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
         println!("    - {lbl}: {n} crank(s), {sum} CU total, max {mx} CU");
     }
     println!("Verify: {cranks} cranks, {total} CU total, max {max_cu} CU per crank");
-    assert!(max_cu <= TAIL_CRANK_CU_CEILING, "a crank used {max_cu} CU");
+    assert!(max_cu <= LIMIT, "a crank used {max_cu} CU");
 
     let meta = h.finalize_ephemeral_close(stage_pda).unwrap();
     assert_receipt(&meta, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
@@ -2106,7 +1774,7 @@ fn host_slbc_v2_roundtrip_and_tamper() {
 }
 
 /// Upload, freeze (as many `OP_FREEZE_VK` calls as it takes), stage, crank one sub-step per
-/// transaction and append to a VK-pinned MMR, asserting every transaction stays under 1.4M CU.
+/// transaction and take the receipt, asserting every transaction stays under 1.4M CU.
 fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
     let (slbc, w) = build_slbc_v2_instance(with_mul, 0xC0FFEE ^ salt as u64);
     let t0 = std::time::Instant::now();
@@ -2194,9 +1862,7 @@ fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
     assert!(by_step.iter().any(|(l, _, _)| l == "SlirConst") && by_step.iter().any(|(l, _, _)| l == "SlirWeights"));
     assert!(by_step.iter().all(|&(_, _, mx)| mx <= 1_400_000));
 
-    let (mmr_pda, res) = h.init_mmr([salt.wrapping_add(2); 32], proved.vk_digest);
-    res.unwrap();
-    let meta = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    let meta = h.finalize_ephemeral_close(stage_pda).unwrap();
     assert_receipt(&meta, proved.vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
 
     // A tampered proof on the same SLBC VK fails closed.
@@ -2220,7 +1886,7 @@ fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
         assert_ne!(h.svm.get_account(&bad_stage).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
     }
     assert!(rejected, "tampered SLBC proof must be rejected");
-    custom(h.finalize_append_mmr(bad_stage, mmr_pda).unwrap_err(), ERR_NOT_VERIFIED);
+    custom(h.finalize_ephemeral_close(bad_stage).unwrap_err(), ERR_NOT_VERIFIED);
     h.close_stage(bad_stage).unwrap();
 
     // An uploaded `SLIR` that is not the canonical lowering of its `SLBC` bytes never freezes.
@@ -2253,7 +1919,7 @@ fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
 }
 
 #[test]
-fn litesvm_sbfv3_slbc_v2_blocks_shout_intmul_crank_and_mmr() {
+fn litesvm_sbfv3_slbc_v2_blocks_shout_intmul_crank_and_receipt() {
     let mut h = SvmHarness::new();
     h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
     run_slbc_on_chain(&mut h, false, 71);
@@ -2261,7 +1927,7 @@ fn litesvm_sbfv3_slbc_v2_blocks_shout_intmul_crank_and_mmr() {
 }
 
 #[test]
-fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
+fn litesvm_sbfv3_standard128_roundtrip_and_downgrade_rejection() {
     let mut h = SvmHarness::new();
     h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
 
@@ -2344,10 +2010,8 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
     assert!(fused < unfused);
     println!("Standard128 cold txs including VK: {} -> {}", unfused + vk_payload.len().div_ceil(MAX_CHUNK) + 2, key_txs + fused);
 
-    // 2. Finalize into MMR & verify 80 B PQVERF02 receipt carries TIER_STANDARD128 and passes S128 gate.
-    let (mmr_pda, res) = h.init_mmr([0x53; 32], vk_digest);
-    res.unwrap();
-    let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    // 2. The receipt carries TIER_STANDARD128 and passes a consumer that wants it.
+    let fin = h.finalize_ephemeral_close(stage_pda).unwrap();
     assert_receipt(&fin, vk_digest, s128.statements_root, 1, TIER_STANDARD128, s128.proof_bytes.len());
     assert_eq!(
         check_receipt_min_tier(
@@ -2359,14 +2023,6 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
         ),
         Ok(SolanaSecurityTier::Standard128)
     );
-    // MMR inclusion passes for TIER_STANDARD128 and rejects TIER_EVERYDAY80 mismatch.
-    h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, s128.statements_root, 1, TIER_STANDARD128, &[]).unwrap();
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, s128.statements_root, 1, TIER_EVERYDAY80, &[])
-            .unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-
     // 3. Downgrade rejection on-chain: submitting an Everyday80 proof into a Standard128 Stage PDA
     //    MUST fail closed at OP_FREEZE_STAGE with ERR_TIER_DOWNGRADE!
     let e80 = prove_solana_slab_with_tier(
@@ -2387,8 +2043,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
     custom(h.freeze_stage(vk_pda, down_stage).unwrap_err(), ERR_TIER_DOWNGRADE);
     h.close_stage(down_stage).unwrap();
 
-    // 4. An Everyday80 verified receipt MUST be rejected by a Standard128 consumer gate AND
-    //    an Everyday80 leaf in MMR MUST NOT verify as Standard128!
+    // 4. A consumer that wants Standard128 turns an Everyday80 receipt away.
     let (e80_stage, _, _) = h.upload_stage_raw(
         vk_pda,
         [0x55; 32],
@@ -2403,7 +2058,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
             .0
             .unwrap();
     }
-    let e80_fin = h.finalize_append_mmr(e80_stage, mmr_pda).unwrap();
+    let e80_fin = h.finalize_ephemeral_close(e80_stage).unwrap();
     assert_receipt(&e80_fin, vk_digest, e80.statements_root, 1, TIER_EVERYDAY80, e80.proof_bytes.len());
     assert_eq!(
         check_receipt_min_tier(
@@ -2415,24 +2070,17 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
         ),
         Err(ERR_TIER_DOWNGRADE)
     );
-    // Leaf 1 was verified at Everyday80 -> claiming it is Standard128 in OP_VERIFY_MMR_INCLUSION fails!
-    custom(
-        h.verify_mmr_inclusion(mmr_pda, 1, vk_digest, e80.statements_root, 1, TIER_STANDARD128, &[])
-            .unwrap_err(),
-        ERR_MMR_INCLUSION,
-    );
-    h.verify_mmr_inclusion(mmr_pda, 1, vk_digest, e80.statements_root, 1, TIER_EVERYDAY80, &[]).unwrap();
 }
 
 /// Single-source Lean 4 **universally quantified (`∀ x : UInt64`)** symbolic 64-bit wire-partition
-/// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 78 words,
-/// 75 `WordAnd` rows, 0 `IntMul` rows; ZERO concrete `x_0` inputs — proves `∀ x : UInt64` across
+/// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 87 words,
+/// 84 `WordAnd` rows, 0 `IntMul` rows; ZERO concrete `x_0` inputs — proves `∀ x : UInt64` across
 /// all `2^64` inputs via Lean 4 `u64ForallSymbolic_implies_u64_roundtrip`).
 const U64_ROUNDTRIP_FORALL_WPROG: &[u8] =
     include_bytes!("../../../../panzk/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog");
 
 const U64_ROUNDTRIP_FORALL_WPROG_SHA256: &str =
-    "b4d9472605bfc26570bb1f6dd92a42c32f67447362bc7ae8c9687b0f789441f2";
+    "54e0cd1b8955c6fae040d49c10cb5d4a61511256210b8059ff33840c74c9f0f7";
 
 fn solve_semreg_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
     if inputs.len() != wprg.input_words {
@@ -2521,7 +2169,7 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
     let wprg = WprgView::parse(U64_ROUNDTRIP_FORALL_WPROG).expect("Lean WPRG v1 parses");
     assert_eq!(
         (wprg.num_words, wprg.input_words, wprg.output_offset, wprg.output_words, wprg.num_and_rows),
-        (78, 4, 77, 1, 75)
+        (87, 4, 86, 1, 84)
     );
 
     // Solve causal witness for the universally quantified `∀ x : UInt64` symbolic 8-lane partition
@@ -2530,10 +2178,10 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
     const CANON_MASK_WORD: u64 = 0x00FF_00FF_00FF_00FF;
     let honest_inputs = [u64::MAX, CANON_MASK_WORD, CANON_MASK_WORD, 10u64];
     let witness = solve_semreg_wprg_trace(&wprg, &honest_inputs).expect("causal witness solves");
-    assert!(wprg.eval_check(&witness), "honest witness must satisfy all 75 WordAnd rows");
-    let ret_word = wprg.output_offset; // word 77: `ret0 = raw & st.ok` (1 iff honest & status==0)
-    let fuel_out_word = wprg.output_offset - 1; // word 76: `fuel_out = fuel_in - cost = 8`
-    let status_word = wprg.output_offset - 2; // word 75: `status` (0 iff no trap)
+    assert!(wprg.eval_check(&witness), "honest witness must satisfy every row");
+    let ret_word = wprg.output_offset; // `ret0 = raw & st.ok` (1 iff honest & status==0)
+    let fuel_out_word = wprg.output_offset - 1; // `fuel_out = fuel_in - cost = 8`
+    let status_word = wprg.output_offset - 2; // `status` (0 iff no trap)
     assert_eq!(witness[ret_word], 1, "honest symbolic forall-u64 partition must return ret0 == 1");
     assert_eq!(witness[fuel_out_word], 8, "honest fuel_out == 10 - 2");
     assert_eq!(witness[status_word], 0, "honest symbolic forall-u64 partition must halt with status == 0");
@@ -2567,9 +2215,9 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
     h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
     let (vk_pda, _, _) = h.upload_vk([0x71; 32], &vk_payload);
 
-    for (label, tier_enum, tier_u8, stage_seed, mmr_seed, proof_seed) in [
-        ("Everyday80", SolanaSecurityTier::Everyday80, TIER_EVERYDAY80, [0x72; 32], [0x73; 32], [0xB1; 32]),
-        ("Standard128", SolanaSecurityTier::Standard128, TIER_STANDARD128, [0x74; 32], [0x75; 32], [0xB2; 32]),
+    for (label, tier_enum, tier_u8, stage_seed, proof_seed) in [
+        ("Everyday80", SolanaSecurityTier::Everyday80, TIER_EVERYDAY80, [0x72; 32], [0xB1; 32]),
+        ("Standard128", SolanaSecurityTier::Standard128, TIER_STANDARD128, [0x74; 32], [0xB2; 32]),
     ] {
         let tp0 = Instant::now();
         let pf = prove_solana_slab_with_tier(
@@ -2623,9 +2271,7 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
             assert!(cranks <= 250);
         }
 
-        let (mmr_pda, res) = h.init_mmr(mmr_seed, vk_digest);
-        res.unwrap();
-        let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+        let fin = h.finalize_ephemeral_close(stage_pda).unwrap();
         assert_receipt(&fin, vk_digest, pf.statements_root, 1, tier_u8, pf.proof_bytes.len());
         assert_eq!(
             check_receipt_min_tier(
@@ -2637,11 +2283,9 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
             ),
             Ok(tier_enum)
         );
-        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, pf.statements_root, 1, tier_u8, &[])
-            .unwrap();
 
         println!(
-            "\n=== Solana SBPFv3 ({label}) u64_roundtrip_forall_symbolic.wprog (∀x:UInt64, 75 WordAnd rows, 0 IntMul) ==="
+            "\n=== Solana SBPFv3 ({label}) u64_roundtrip_forall_symbolic.wprog (∀x:UInt64, 84 WordAnd rows, 0 IntMul) ==="
         );
         println!(
             "  prove={prove_ms:.2} ms | proof={} B ({:.2} KiB) | freeze={} CU | cranks={cranks} txs | total_crank_cu={total_crank_cu} CU (max/tx={max_crank_cu} CU) | finalize={} CU",
@@ -2757,537 +2401,4 @@ fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
         legacy_chunks as f64 / v1_chunks as f64,
         write_cus_v1.len()
     );
-}
-
-#[test]
-fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
-    use dsig_lattice_pcs::pikkufold::{
-        PKA_OFF_B_ACC, PKA_OFF_DECIDER_WINDOWS, PKA_OFF_EPOCH_COUNT, PikkuFoldParams,
-        PikkuFoldProverState, ProjectionMode, SoftwareSha256, pka_cm_acc_digest, pka_u_acc_digest,
-    };
-    use dsig_lattice_pcs::radix8_ajtai::{DEG256, Radix8AjtaiCrs, Radix8Modulus, pack_ring256_q49};
-    use dsig_lattice_pcs::ring71::SecurityTier;
-    use dsig_solana_sbf::lattice::{
-        STAGE_PKF_PAYLOAD_OFF, encode_pkf_stage_payload, lattice_tier_to_solana,
-        pkf_statements_root, pkf_vk_digest,
-    };
-
-    let mut h = SvmHarness::new();
-    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
-    let authority = h.writer.pubkey().to_bytes();
-
-    // Two dense epochs of 262,144 ternary coefficients per profile.
-    // The LRP tag currently uses the same TTRP checks and parameter sizing.
-    let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
-
-    for (idx, (label, params)) in [
-        ("Everyday80-TTRP (k=4)", PikkuFoldParams::build(SecurityTier::Everyday80, ProjectionMode::Ttrp, 10, 64)),
-        ("Standard128-LRP (k=4)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Lrp3Layer, 10, 64)),
-        ("Standard128-TTRP (k=4)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Ttrp, 10, 64)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let sol_tier = lattice_tier_to_solana(params.tier);
-        let pka_salt = [0xD0 + idx as u8; 32];
-        let mut crs_seed = [0u8; 32];
-        os_rng.fill(&mut crs_seed);
-        let pka_pda = Address::find_program_address(&[PKA_SEED, &authority, &pka_salt], &PROGRAM).0;
-
-        // 1. Create + grow `PKA1` accumulator PDA in ONE single transaction!
-        let mut init_pka = vec![OP_INIT_PKA];
-        init_pka.extend_from_slice(&pka_salt);
-        init_pka.extend_from_slice(&crs_seed);
-        init_pka.push(sol_tier);
-        init_pka.push(params.proj_mode as u8);
-        init_pka.push(params.v_rings);
-        init_pka.push(0);
-        init_pka.extend_from_slice(&params.t_max.to_le_bytes());
-        let ix_create = Instruction {
-            program_id: PROGRAM,
-            accounts: vec![h.signer(), rw(pka_pda), ro(SYSTEM)],
-            data: init_pka,
-        };
-        let ix_grow = Instruction {
-            program_id: PROGRAM,
-            accounts: vec![h.signer(), rw(pka_pda)],
-            data: vec![OP_INIT_PKA],
-        };
-        let init_meta = h.send_ixs_v1(&[ix_create, ix_grow], Some(400_000)).0.unwrap();
-
-        let vk_d = pkf_vk_digest(&HostKeccak256, pka_pda.as_array(), &crs_seed, &params);
-        let (mmr_pda, mmr_res) = h.init_mmr([0xE0 + idx as u8; 32], vk_d);
-        mmr_res.unwrap();
-
-        let mut prover = PikkuFoldProverState::new(authority, crs_seed, params);
-        let n_weights = (1usize << params.v_rings) * DEG256;
-        // Sample only the ring matrix. Materializing its rotated byte planes
-        // would use 1.75 GiB for the same 8 MiB of independent coefficients.
-        let rows = Radix8AjtaiCrs::sample_ring_rows(
-            Radix8Modulus::Q49, params.kappa as usize, 1 << params.v_rings, crs_seed,
-        );
-        let mut epoch0_payload = Vec::new();
-
-        for epoch in 0u32..2 {
-            // Fresh ternary witness `w_fresh in {-1, 0, +1}^N` from OS CSPRNG.
-            let mut raw_b = vec![0u8; n_weights];
-            os_rng.fill(&mut raw_b);
-            let w_fresh: Vec<i8> = raw_b.into_iter().map(|b| (b % 3) as i8 - 1).collect();
-            let mut cm_fresh = Vec::with_capacity(params.cm_packed_bytes());
-            let mut packed_row = [0u8; dsig_lattice_pcs::radix8_ajtai::RING256_Q49_BYTES];
-            for row in &rows {
-                let ring = dsig_lattice_pcs::pikkufold::commit_ternary_row(row, &w_fresh).unwrap();
-                pack_ring256_q49(&ring, &mut packed_row);
-                cm_fresh.extend_from_slice(&packed_row);
-            }
-            let mut bps2_bind = [0u8; 32];
-            os_rng.fill(&mut bps2_bind);
-
-            let (proof, _) = prover
-                .prove_fold_step::<SoftwareSha256>(&w_fresh, params.b_fresh, &cm_fresh, &bps2_bind)
-                .expect("honest PikkuFold prover");
-            let payload = encode_pkf_stage_payload(&cm_fresh, &bps2_bind, &proof);
-            if epoch == 0 {
-                epoch0_payload = payload.clone();
-            }
-
-            let stage_salt = [0x10 + (idx as u8) * 4 + epoch as u8; 32];
-            let stage_pda = Address::find_program_address(&[STAGE_SEED, &authority, &stage_salt], &PROGRAM).0;
-            let mut init_st = vec![OP_INIT_PKF_STAGE];
-            init_st.extend_from_slice(&stage_salt);
-            init_st.push(sol_tier);
-            init_st.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            let ix_init_st = Instruction {
-                program_id: PROGRAM,
-                accounts: vec![h.signer(), ro(pka_pda), rw(stage_pda), ro(SYSTEM)],
-                data: init_st,
-            };
-            let crank = Instruction {
-                program_id: PROGRAM, accounts: vec![rw(pka_pda), rw(stage_pda)], data: vec![OP_VERIFY_PKF_CRANK, 1],
-            };
-            let append = Instruction {
-                program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda), rw(mmr_pda)],
-                data: vec![OP_FINALIZE_APPEND_MMR],
-            };
-            // The v=10 schedule takes two or three cranks. The first shares
-            // the last write, and the last commits the epoch and receipt together.
-            let initial = h.svm.get_account(&pka_pda).unwrap().data;
-            let packets = h.stage_packets(
-                stage_pda, ix_init_st, &payload, STAGE_PKF_PAYLOAD_OFF,
-                STAGE_PKF_PAYLOAD_OFF + payload.len(), vec![crank.clone()],
-            );
-            h.price = PacketCost::default();
-            let mut crank_cus = Vec::new();
-            for (i, packet) in packets.iter().enumerate() {
-                let meta = h.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
-                if i + 1 == packets.len() {
-                    crank_cus.push(meta.compute_units_consumed);
-                }
-            }
-            let upload = std::mem::take(&mut h.price);
-            assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
-            if sol_tier == TIER_STANDARD128 {
-                let m = h.send_ixs_v1(&[crank.clone()], Some(1_400_000)).0.unwrap();
-                crank_cus.push(m.compute_units_consumed);
-                assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
-            }
-            // The authority can abandon a verifying stage without a
-            // cleanup crank or a partial accumulator. Exercise a fork.
-            let saved = h.svm.clone();
-            let cost = std::mem::take(&mut h.price);
-            h.close_stage(stage_pda).unwrap();
-            assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
-            h.svm = saved;
-            h.price = cost;
-            let fin = h.send_ixs_v1(&[crank, append], Some(1_400_000)).0.unwrap();
-            crank_cus.push(fin.compute_units_consumed);
-            assert!(h.svm.get_account(&stage_pda).is_none());
-
-            // Verify on-chain `PKA1` state matches host `prover.acc_state` BIT-FOR-BIT!
-            let onchain_pka = h.svm.get_account(&pka_pda).unwrap().data;
-            assert_eq!(onchain_pka, prover.acc_state);
-            let ep_after = u32::from_le_bytes(onchain_pka[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap());
-            let b_acc_after = u64::from_le_bytes(onchain_pka[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].try_into().unwrap());
-            assert_eq!(ep_after, epoch + 1);
-            let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&onchain_pka, params.kappa as usize);
-            let u_dig = pka_u_acc_digest::<SoftwareSha256>(&onchain_pka);
-            let exp_st_root = pkf_statements_root(&HostKeccak256, ep_after, b_acc_after, &cm_dig, &u_dig, &bps2_bind);
-
-            // Check the receipt emitted by the final crank + MMR packet.
-            assert_receipt(&fin, vk_d, exp_st_root, 1, sol_tier, payload.len());
-            let min_t = SolanaSecurityTier::from_tag(sol_tier).unwrap();
-            assert_eq!(check_receipt_min_tier(&fin.return_data.data, &vk_d, &exp_st_root, 1, min_t), Ok(min_t));
-            if sol_tier == TIER_EVERYDAY80 {
-                assert_eq!(
-                    check_receipt_min_tier(&fin.return_data.data, &vk_d, &exp_st_root, 1, SolanaSecurityTier::Standard128),
-                    Err(ERR_TIER_DOWNGRADE)
-                );
-            }
-            h.verify_mmr_inclusion(mmr_pda, epoch as u64, vk_d, exp_st_root, 1, sol_tier, &[]).unwrap();
-
-            let checks = std::mem::take(&mut h.price);
-            assert_eq!(checks.packets, crank_cus.len()); // first crank in upload, then inclusion read
-            println!(
-                "PikkuFold {label} epoch={epoch} proof={} B, payload={} B, init_pka={} CU, upload incl first={upload:?}, crank packets={crank_cus:?}, remaining incl append and inclusion={checks:?}, total_packets={}, total_cu={}",
-                proof.len(), payload.len(), init_meta.compute_units_consumed,
-                upload.packets + checks.packets, upload.cu + checks.cu,
-            );
-        }
-
-        // Negative tooth 1: Tier downgrade on OP_INIT_PKF_STAGE (`Everyday80` PKA offered to `Standard128` stage) -> ERR_TIER_DOWNGRADE!
-        if sol_tier == TIER_EVERYDAY80 {
-            let ds = [0xF1; 32];
-            let d_pda = Address::find_program_address(&[STAGE_SEED, &authority, &ds], &PROGRAM).0;
-            let mut bad_init = vec![OP_INIT_PKF_STAGE];
-            bad_init.extend_from_slice(&ds);
-            bad_init.push(TIER_STANDARD128);
-            bad_init.extend_from_slice(&(epoch0_payload.len() as u32).to_le_bytes());
-            custom(
-                h.send_with_cu(vec![h.signer(), ro(pka_pda), rw(d_pda), ro(SYSTEM)], bad_init, None).0.unwrap_err(),
-                ERR_TIER_DOWNGRADE,
-            );
-        }
-
-        // Negative tooth 2: Replaying epoch 0 proof at epoch 2 -> rejected (ERR_PUBLIC_IO_MISMATCH)!
-        let rep_salt = [0xF2 + idx as u8; 32];
-        let rep_pda = Address::find_program_address(&[STAGE_SEED, &authority, &rep_salt], &PROGRAM).0;
-        let mut init_r = vec![OP_INIT_PKF_STAGE];
-        init_r.extend_from_slice(&rep_salt);
-        init_r.push(sol_tier);
-        init_r.extend_from_slice(&(epoch0_payload.len() as u32).to_le_bytes());
-        let mut r_batch = vec![Instruction {
-            program_id: PROGRAM,
-            accounts: vec![h.signer(), ro(pka_pda), rw(rep_pda), ro(SYSTEM)],
-            data: init_r,
-        }];
-        for g in 0..3u32 {
-            let mut gd = vec![OP_WRITE_STAGE];
-            gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
-            r_batch.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(rep_pda)], data: gd });
-        }
-        h.send_ixs_v1(&r_batch, Some(400_000)).0.unwrap();
-        for (ci, chunk) in epoch0_payload.chunks(MAX_CHUNK_V1).enumerate() {
-            let mut wd = vec![OP_WRITE_STAGE];
-            wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
-            wd.extend_from_slice(chunk);
-            h.send_with_cu(vec![h.signer(), rw(rep_pda)], wd, None).0.unwrap();
-        }
-        custom(
-            h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
-            ERR_PUBLIC_IO_MISMATCH,
-        );
-        // Authority checkpoint hook. The digest here represents an external
-        // decision, not an on-chain proof of a commitment opening.
-        let cur_pka = h.svm.get_account(&pka_pda).unwrap().data;
-        let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&cur_pka, params.kappa as usize);
-        let mut dec_ix = vec![OP_APPLY_PKA_DECIDER];
-        dec_ix.extend_from_slice(&cm_dig);
-        let report = dsig_lattice_pcs::pikkufold::verify_checkpoint_opening::<SoftwareSha256>(
-            &cur_pka, &prover.w_acc,
-        ).expect("checkpoint authority must verify the private opening before signing");
-        dec_ix.extend_from_slice(&report);
-        let mut bad_dec = dec_ix.clone();
-        bad_dec[1] ^= 1;
-        custom(h.send_with_cu(vec![h.signer(), rw(pka_pda)], bad_dec, None).0.unwrap_err(),
-            ERR_PUBLIC_IO_MISMATCH);
-        assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, cur_pka);
-        let (res, bytes) = h.send_with_cu(vec![h.signer(), rw(pka_pda)], dec_ix, None);
-        println!("{label} authority checkpoint: {} CU, {bytes} B", res.unwrap().compute_units_consumed);
-        let after_dec = h.svm.get_account(&pka_pda).unwrap().data;
-        assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4].try_into().unwrap()), 1);
-
-        // The epoch counter is zero again, but the Fiat-Shamir domain
-        // includes the new checkpoint. A prior-window fold is invalid.
-        custom(
-            h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
-            ERR_OUTER_SUMCHECK,
-        );
-        assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, after_dec);
-        h.close_stage(rep_pda).unwrap();
-        h.send_with_cu(vec![h.signer(), rw(pka_pda)], vec![OP_CLOSE_PKA], None).0.unwrap();
-        assert!(h.svm.get_account(&pka_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
-    }
-}
-
-/// Capacity control. The public zero commitment genuinely opens the
-/// periodic all-zero witness. This exercises all 20 rounds and kappa=6
-/// without materializing a 268-million-coefficient witness or CRS.
-/// Dense two-epoch and checkpoint coverage lives in the test above.
-#[test]
-fn litesvm_sbfv3_pikkufold_depth20_capacity() {
-    use dsig_lattice_pcs::pikkufold::{PikkuFoldParams, PikkuFoldProverState, SoftwareSha256};
-    use dsig_solana_sbf::lattice::{
-        STAGE_PKF_PAYLOAD_OFF, encode_pkf_stage_payload, lattice_tier_to_solana, pkf_vk_digest,
-    };
-    for params in [PikkuFoldParams::everyday80(20), PikkuFoldParams::standard128(20)] {
-        let mut h = SvmHarness::new();
-        h.svm.airdrop(&h.writer.pubkey(), 5_000_000_000).unwrap();
-        let authority = h.writer.pubkey().to_bytes();
-        let tier = lattice_tier_to_solana(params.tier);
-        let seed = [36; 32];
-        let salt = [64; 32];
-        let pka = Address::find_program_address(&[PKA_SEED, &authority, &salt], &PROGRAM).0;
-        let ix = |accounts, data| Instruction {program_id: PROGRAM, accounts, data};
-        let mut create = vec![OP_INIT_PKA];
-        create.extend_from_slice(&salt);
-        create.extend_from_slice(&seed);
-        create.extend_from_slice(&[tier, params.proj_mode as u8, 20, 0]);
-        create.extend_from_slice(&params.t_max.to_le_bytes());
-        h.send_ixs_v1(&[
-            ix(vec![h.signer(), rw(pka), ro(SYSTEM)], create),
-            ix(vec![h.signer(), rw(pka)], vec![OP_INIT_PKA]),
-        ], Some(400_000)).0.unwrap();
-        let mut prover = PikkuFoldProverState::new(authority, seed, params);
-        let cm = vec![0; params.cm_packed_bytes()];
-        let bind = [47; 32];
-        let (proof, _) = prover.prove_fold_step_periodic_n28::<SoftwareSha256>(
-            &[0; 16 * 256], params.b_fresh, &cm, &bind,
-        ).unwrap();
-        let payload = encode_pkf_stage_payload(&cm, &bind, &proof);
-        let vk = pkf_vk_digest(&HostKeccak256, pka.as_array(), &seed, &params);
-        let (mmr, created) = h.init_mmr([56; 32], vk);
-        created.unwrap();
-        let stage = Address::find_program_address(&[STAGE_SEED, &authority, &salt], &PROGRAM).0;
-        let mut init = vec![OP_INIT_PKF_STAGE];
-        init.extend_from_slice(&salt);
-        init.push(tier);
-        init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let crank = ix(vec![rw(pka), rw(stage)], vec![OP_VERIFY_PKF_CRANK, 1]);
-        let packets = h.stage_packets(stage,
-            ix(vec![h.signer(), ro(pka), rw(stage), ro(SYSTEM)], init),
-            &payload, STAGE_PKF_PAYLOAD_OFF, STAGE_PKF_PAYLOAD_OFF + payload.len(),
-            vec![crank.clone()]);
-        h.price = PacketCost::default();
-        for packet in &packets {
-            h.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
-        }
-        let mut steps = 1;
-        while h.svm.get_account(&stage).unwrap().data[STAGE_CRANK_STEP] != 3 {
-            h.send_ixs_v1(&[crank.clone()], Some(1_400_000)).0.unwrap();
-            steps += 1;
-            assert!(steps <= 8);
-        }
-        h.send_ixs_v1(&[crank, ix(vec![h.signer(), rw(stage), rw(mmr)], vec![OP_FINALIZE_APPEND_MMR])],
-            Some(1_400_000)).0.unwrap();
-        assert!(h.svm.get_account(&stage).is_none());
-        assert_eq!(h.svm.get_account(&pka).unwrap().data, prover.acc_state);
-        println!("PikkuFold depth20 zero {:?} k={} proof={} B payload={} B cranks={} through append {:?}",
-            params.tier, params.kappa, proof.len(), payload.len(), steps+1, h.price);
-    }
-}
-
-#[test]
-fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
-    run_outer_lab_cases(false);
-}
-
-#[test]
-#[ignore = "extended Ring71 workloads: hundreds of signed LiteSVM transactions"]
-fn litesvm_sbfv3_ring71_outerlab_wide() {
-    run_outer_lab_cases(true);
-}
-
-fn run_outer_lab_cases(wide: bool) {
-    use dsig_lattice_pcs::outer_lab::{OuterLabPlan, prove_outer_lab_seeded};
-    use dsig_lattice_pcs::ring71::{Ring71Coeff, SecurityTier};
-    use dsig_solana_sbf::lattice::{
-        STAGE_OLAB_PAYLOAD_OFF, olab_stage_meta_from_payload, olab_stage_tail_len,
-    };
-
-    let mut h = SvmHarness::new();
-    h.svm.airdrop(&h.writer.pubkey(), 200_000_000_000).unwrap();
-    let authority = h.writer.pubkey().to_bytes();
-    let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
-
-    let mut saved_e80_olb1 = Vec::new();
-    let mut saved_e80_vk = [0u8; 32];
-    let mut saved_e80_st = [0u8; 32];
-    let mut saved_e80_lanes = 0usize;
-
-    // Wider folds exercise bounded t/h absorption, multiple alpha
-    // and folded-RHS cranks, and streaming final witness decode.
-    type Spec = &'static [(usize, bool, bool, u32)];
-    const TWO: Spec = &[(2, true, true, 16), (2, false, false, 0)];
-    const FOUR: Spec = &[(4, true, true, 16), (4, false, false, 0)];
-    let cases: &[(&str, SecurityTier, usize, Option<Spec>)] = if wide {
-        &[
-            ("Everyday80-A4", SecurityTier::Everyday80, 32, Some(&[(4, false, false, 0)])),
-            ("Everyday80-A4-outer", SecurityTier::Everyday80, 64, Some(FOUR)),
-            ("Standard128-A4-outer", SecurityTier::Standard128, 64, Some(FOUR)),
-            ("Everyday80-A4-uncommitted", SecurityTier::Everyday80, 64,
-                Some(&[(4, false, false, 0), (4, false, false, 0)])),
-            ("Standard128-A16", SecurityTier::Standard128, 128, Some(&[(16, false, false, 0)])),
-        ]
-    } else {
-        &[
-            ("Everyday80-1rd (n0=16)", SecurityTier::Everyday80, 16, None),
-            ("Standard128-1rd (n0=16)", SecurityTier::Standard128, 16, None),
-            ("Everyday80-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Everyday80, 32, Some(TWO)),
-            ("Standard128-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Standard128, 32, Some(TWO)),
-        ]
-    };
-    for (case_idx, &(label, tier, n0, explicit_spec)) in cases.iter().enumerate() {
-        let witness: Vec<Ring71Coeff> = (0..n0)
-            .map(|_| {
-                Ring71Coeff::from_signed(&core::array::from_fn(|_| {
-                    (os_rng.next_u64() % 65) as i64 - 32
-                }))
-            })
-            .collect();
-        let true_sq: u128 = witness
-            .iter()
-            .flat_map(|e| e.centered())
-            .map(|v| (v as i128 * v as i128) as u128)
-            .sum();
-        let plan = match explicit_spec {
-            Some(spec) => OuterLabPlan::from_schedule_for_tier(n0, true_sq.max(1), spec, tier).unwrap(),
-            None => OuterLabPlan::build_for_tier(n0, true_sq.max(1), tier).unwrap(),
-        };
-        if explicit_spec.is_some_and(|spec| spec[0].1 && spec[0].2) {
-            assert!(
-                plan.rounds.len() == 2 && plan.rounds[0].commit_t && plan.rounds[0].commit_h,
-                "explicit 2-round case must exercise both u_1 and u_2 outer commitments"
-            );
-        }
-        let mut crs_seed = [0u8; 32];
-        let mut lane_seed = [0u8; 32];
-        let mut stmt_digest = [0u8; 32];
-        os_rng.fill(&mut crs_seed);
-        os_rng.fill(&mut lane_seed);
-        os_rng.fill(&mut stmt_digest);
-
-        let (_rhs, _proof, olb1) =
-            prove_outer_lab_seeded(&plan, crs_seed, lane_seed, stmt_digest, witness).unwrap();
-        let (vk_d, st_r, sol_tier, max_lanes) = olab_stage_meta_from_payload(&olb1).unwrap();
-        if case_idx == 0 {
-            saved_e80_olb1 = olb1.clone();
-            saved_e80_vk = vk_d;
-            saved_e80_st = st_r;
-            saved_e80_lanes = max_lanes;
-        }
-
-        let stage_salt = [0x60 + case_idx as u8; 32];
-        let stage_pda = Address::find_program_address(&[STAGE_SEED, &authority, &stage_salt], &PROGRAM).0;
-        let mut init_d = vec![OP_INIT_OLAB_STAGE];
-        init_d.extend_from_slice(&stage_salt);
-        init_d.extend_from_slice(&vk_d);
-        init_d.extend_from_slice(&st_r);
-        init_d.push(sol_tier);
-        init_d.extend_from_slice(&(olb1.len() as u32).to_le_bytes());
-        init_d.extend_from_slice(&(max_lanes as u32).to_le_bytes());
-
-        let full_len = STAGE_OLAB_PAYLOAD_OFF + olb1.len() + olab_stage_tail_len(olb1.len(), max_lanes);
-        let init_ix = Instruction {
-            program_id: PROGRAM,
-            accounts: vec![h.signer(), rw(stage_pda), ro(SYSTEM)],
-            data: init_d,
-        };
-        let upload = h.stage_lattice(stage_pda, init_ix, &olb1, STAGE_OLAB_PAYLOAD_OFF, full_len);
-
-        // Crank Ring71 OuterLab verification on-chain!
-        let mut cranks = 0usize;
-        let mut total_cu = 0u64;
-        let mut max_cu = 0u64;
-        let mut by_step: Vec<(u8, usize, u64, u64)> = Vec::new();
-        loop {
-            let acc = h.svm.get_account(&stage_pda).unwrap();
-            if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
-                break;
-            }
-            let st_before = acc.data[STAGE_CRANK_STEP];
-            let meta = h
-                .send_with_cu(vec![rw(stage_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000))
-                .0
-                .unwrap_or_else(|e| panic!("{label} OLAB crank step={st_before} failed: {e:?}"));
-            let cu = meta.compute_units_consumed;
-            assert!(cu <= 1_400_000, "{label} step={st_before} exceeded 1.4M CU: {cu}");
-            total_cu += cu;
-            max_cu = max_cu.max(cu);
-            cranks += 1;
-            match by_step.iter_mut().find(|(s, _, _, _)| *s == st_before) {
-                Some((_, n, sum, mx)) => {
-                    *n += 1;
-                    *sum += cu;
-                    *mx = (*mx).max(cu);
-                }
-                None => by_step.push((st_before, 1, cu, cu)),
-            }
-            assert!(cranks <= 2_500, "{label} exceeded 2,500 cranks");
-        }
-
-        // Finalize via OP_FINALIZE_APPEND_MMR + verify canonical 80 B PQVERF02 receipt!
-        let (mmr_pda, res) = h.init_mmr([0x80 + case_idx as u8; 32], vk_d);
-        res.unwrap();
-        let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
-        assert_receipt(&fin, vk_d, st_r, 1, sol_tier, olb1.len());
-        let min_t = SolanaSecurityTier::from_tag(sol_tier).unwrap();
-        assert_eq!(check_receipt_min_tier(&fin.return_data.data, &vk_d, &st_r, 1, min_t), Ok(min_t));
-        h.verify_mmr_inclusion(mmr_pda, 0, vk_d, st_r, 1, sol_tier, &[]).unwrap();
-        assert!(h.svm.get_account(&stage_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
-
-        let checks = std::mem::take(&mut h.price);
-        assert_eq!(checks.packets, cranks + 3); // init, append, inclusion
-        println!(
-            "Ring71 OuterLab {label} rounds={} proof={} B, upload={upload:?}, cranks={cranks}, sum={total_cu} CU, max={max_cu} CU, through MMR setup + append + inclusion={checks:?}, total_packets={}, total_cu={}",
-            plan.rounds.len(), olb1.len(), upload.packets + checks.packets, upload.cu + checks.cu,
-        );
-        for (st_id, n, sum, mx) in &by_step {
-            println!("    - olab step={st_id:2}: {n:3} tx(s), sum={sum:9} CU, max={mx:7} CU");
-        }
-    }
-
-    // Negative tooth 1: Everyday80 OLB1 proof offered to a Standard128 stage -> ERR_TIER_DOWNGRADE!
-    let d_salt = [0x9A; 32];
-    let d_pda = Address::find_program_address(&[STAGE_SEED, &authority, &d_salt], &PROGRAM).0;
-    let mut d_init = vec![OP_INIT_OLAB_STAGE];
-    d_init.extend_from_slice(&d_salt);
-    d_init.extend_from_slice(&saved_e80_vk);
-    d_init.extend_from_slice(&saved_e80_st);
-    d_init.push(TIER_STANDARD128);
-    d_init.extend_from_slice(&(saved_e80_olb1.len() as u32).to_le_bytes());
-    d_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
-    let d_full = STAGE_OLAB_PAYLOAD_OFF + saved_e80_olb1.len() + olab_stage_tail_len(saved_e80_olb1.len(), saved_e80_lanes);
-    let init = Instruction {
-        program_id: PROGRAM,
-        accounts: vec![h.signer(), rw(d_pda), ro(SYSTEM)],
-        data: d_init,
-    };
-    h.stage_lattice(d_pda, init, &saved_e80_olb1, STAGE_OLAB_PAYLOAD_OFF, d_full);
-    custom(
-        h.send_with_cu(vec![rw(d_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
-        ERR_TIER_DOWNGRADE,
-    );
-    h.close_stage(d_pda).unwrap();
-
-    // Negative tooth 2: Forged final witness byte in Everyday80 OLB1 proof -> rejected on-chain!
-    let mut forged = saved_e80_olb1.clone();
-    let fl = forged.len() - 1;
-    forged[fl] ^= 0x01;
-    let f_salt = [0x9B; 32];
-    let f_pda = Address::find_program_address(&[STAGE_SEED, &authority, &f_salt], &PROGRAM).0;
-    let mut f_init = vec![OP_INIT_OLAB_STAGE];
-    f_init.extend_from_slice(&f_salt);
-    f_init.extend_from_slice(&saved_e80_vk);
-    f_init.extend_from_slice(&saved_e80_st);
-    f_init.push(TIER_EVERYDAY80);
-    f_init.extend_from_slice(&(forged.len() as u32).to_le_bytes());
-    f_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
-    let init = Instruction {
-        program_id: PROGRAM,
-        accounts: vec![h.signer(), rw(f_pda), ro(SYSTEM)],
-        data: f_init,
-    };
-    h.stage_lattice(f_pda, init, &forged, STAGE_OLAB_PAYLOAD_OFF, d_full);
-    let mut failed = false;
-    for _ in 0..50 {
-        let res = h.send_with_cu(vec![rw(f_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0;
-        if res.is_err() {
-            failed = true;
-            break;
-        }
-        assert_ne!(h.svm.get_account(&f_pda).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
-    }
-    assert!(failed, "forged OLB1 final witness MUST be rejected on-chain");
-    h.close_stage(f_pda).unwrap();
 }

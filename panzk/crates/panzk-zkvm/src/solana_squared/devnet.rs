@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! L1 in this process, for the `solana_squared` program: the vault program `dsig_solana_sbf.so` in LiteSVM, with a funded
+//! L1 in this process, for the `solana_squared` program: the vault program `solana_squared_sbf.so` in LiteSVM, with a funded
 //! payer, a bonded operator and a committee of four of which one may be corrupt (quorum three).
 //!
 //! The program, its accounts and its compute limits are the ones a cluster has. Two things are not: the keys are fixed, and the

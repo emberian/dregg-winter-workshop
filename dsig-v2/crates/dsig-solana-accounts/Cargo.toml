@@ -1,0 +1,16 @@
+[package]
+name = "dsig-solana-accounts"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "What the Solana programs over dsig-solana-wire share about accounts: program addresses made and closed, and keys uploaded, sealed and closed."
+
+[workspace]
+
+[dependencies]
+dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false }
+pinocchio = { version = "0.12", default-features = false, features = ["account-resize"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

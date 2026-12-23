@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `solana_squared` against L1 (`dsig_solana_sbf.so` in LiteSVM): a treasury replaces its own verifier key by a `.zolean` proof,
+//! `solana_squared` against L1 (`solana_squared_sbf.so` in LiteSVM): a treasury replaces its own verifier key by a `.zolean` proof,
 //! and an instance's life. The runs are the program's own (`solana_squared::self_upgrade`, `solana_squared::lifecycle`); what
 //! they left on L1 and in the ledger is checked here.
 //!
-//! Needs `scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1`, the L1 program (`DSIG_SOLANA_SBF_SO`), and for the
+//! Needs `scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1`, the L1 program (`SOLANA_SQUARED_SBF_SO`), and for the
 //! four certificates 14 GB and a few minutes once; `SSQ_ADMISSIONS` names a directory that keeps them.
 
 use std::path::PathBuf;
@@ -23,8 +23,8 @@ fn artifacts() -> PathBuf {
 }
 
 fn program() -> Vec<u8> {
-    let so = std::env::var_os("DSIG_SOLANA_SBF_SO")
-        .map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), PathBuf::from);
+    let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
+        .map_or_else(|| root().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), PathBuf::from);
     std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
 }
 

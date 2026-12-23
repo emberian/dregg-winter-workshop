@@ -928,11 +928,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-solana-accounts"
+version = "0.1.0"
+dependencies = [
+ "dsig-solana-wire",
+ "pinocchio",
+ "pinocchio-system",
+]
+
+[[package]]
 name = "dsig-solana-sbf"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
- "dsig-lattice-pcs",
+ "dsig-solana-accounts",
  "dsig-solana-wire",
  "litesvm",
  "pinocchio",

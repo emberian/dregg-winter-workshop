@@ -21,7 +21,7 @@
 use crate::field::{Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, ext5_combine, ext5_forms, gf64_mul};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK03");
+pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK04");
 pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK02");
 
 /// The words of a key before its tables, by name.
@@ -34,7 +34,7 @@ pub mod k {
     pub const STATEMENT: usize = 3;
     pub const ROOT: usize = 4;
     /// The header's words; two words a turn of the transcript; a constant, of as many words as the field has limbs, and a constant
-    /// of the base field, of five; the program, four units a word: each where it is in the key and how many.
+    /// of the base field; the program, four units a word: each where it is in the key and how many.
     pub const HEADER_AT: usize = 5;
     pub const TURNS: usize = 6;
     pub const CONSTS: usize = 8;
@@ -192,12 +192,12 @@ pub trait Fe: SlabExt {
 impl Fe for Ext5 {
     const FORMS: usize = 9;
     const LOAD: u64 = 480;
-    const MUL: u64 = 2_300;
+    const MUL: u64 = 2_600;
     const ADD: u64 = 150;
     const TERM: u64 = 50;
-    const PRODUCT: u64 = 2_330;
-    const SQUARE: u64 = 700;
-    const SCALED: u64 = 1_000;
+    const PRODUCT: u64 = 2_640;
+    const SQUARE: u64 = 800;
+    const SCALED: u64 = 1_250;
 
     #[inline(always)]
     fn of(l: impl Fn(usize) -> u64) -> Self {
@@ -229,12 +229,12 @@ impl Fe for Ext5 {
 impl Fe for Ext3 {
     const FORMS: usize = 5;
     const LOAD: u64 = 300;
-    const MUL: u64 = 1_170;
+    const MUL: u64 = 1_300;
     const ADD: u64 = 110;
     const TERM: u64 = 35;
-    const PRODUCT: u64 = 1_190;
-    const SQUARE: u64 = 260;
-    const SCALED: u64 = 560;
+    const PRODUCT: u64 = 1_330;
+    const SQUARE: u64 = 330;
+    const SCALED: u64 = 800;
 
     #[inline(always)]
     fn of(l: impl Fn(usize) -> u64) -> Self {
@@ -828,7 +828,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         }
         for _ in 0..scaled {
             let x = self.total(&o[at + 1..at + 2]);
-            v ^= x.mul_pre_gf64(self.scalar(o[at] as usize));
+            v ^= x.mul_gf64(self.scalar(o[at] as usize));
             at += 2;
         }
         self.put(o[2], &v)?;
@@ -836,8 +836,8 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     }
 
     #[inline(always)]
-    fn scalar(&self, i: usize) -> &PreMulGf64 {
-        scalar_at(self.key, self.key[k::SCALARS] as usize + 5 * i)
+    fn scalar(&self, i: usize) -> GF2_64 {
+        GF2_64(look(self.key, self.key[k::SCALARS] as usize + i))
     }
 
     /// `ring_sigma`: `sum_(k < 64 LIMBS) c_k alpha^k`, the bits of `c_k` those at `k` of the 64 values.
@@ -1377,15 +1377,6 @@ fn units(w: &[u64], n: usize) -> &[u16] {
     let w = &w[..n.div_ceil(4)];
     // SAFETY: as in `bytes`, and `n` units are in these words.
     unsafe { core::slice::from_raw_parts(w.as_ptr().cast(), n) }
-}
-
-/// The scalar whose five words start at `at`: nine offsets of 32 bits.
-#[inline(always)]
-fn scalar_at(key: &[u64], at: usize) -> &PreMulGf64 {
-    let w = &key[at..at + 5];
-    // SAFETY: the type is nine `u32` alone, of a smaller alignment, in 36 of these 40 bytes. A wrong key's offsets could read outside
-    // the tables, which on the chain ends the program.
-    unsafe { &*w.as_ptr().cast() }
 }
 
 #[cfg(all(test, feature = "std"))]

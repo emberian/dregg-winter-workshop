@@ -21,7 +21,7 @@ use crate::field::{
     eq_at_index_f, eq_eval_f, fill_eq_table_f, prefix_eq_dot_f, quad_next_claim_f, xor_transform_f,
 };
 use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256Oracle};
-use crate::meter::{CONST_UNIT, EQ_UNIT, METER, Units};
+use crate::meter::{CONST_UNIT, EQ_UNIT, METER, METER_S128, MeterPrices, Units};
 use crate::pcs::{
     BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_QUERIES_S128, MAX_TREES, STAGE0_SALT_BYTES,
     STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128, affine_coeff,
@@ -320,6 +320,9 @@ trait TierLayout: Sized {
     const LEAF0_CHUNK: usize;
     const INNER_FIBER_CHUNK: usize;
     const ALWAYS_CHUNK_MERKLE: bool;
+    const SLIR_WORK: usize;
+    /// What a counted crank charges for the tier's work.
+    const METER: &'static MeterPrices;
 
     // Persistent state offsets inside `state_buf[..Self::STATE_BYTES]`.
     const ST_TRANSCRIPT: usize = 0;
@@ -446,6 +449,8 @@ impl TierLayout for TierE80 {
     const LEAF0_CHUNK: usize = usize::MAX;
     const INNER_FIBER_CHUNK: usize = usize::MAX;
     const ALWAYS_CHUNK_MERKLE: bool = false;
+    const SLIR_WORK: usize = SLIR_STEP_WORK;
+    const METER: &'static MeterPrices = &METER;
 
     /// Serves every tier on the `Ext3` / `32 B` / `16 B` layout (`Everyday80`, `EvmUnique80`,
     /// `EvmJohnson128`); they differ only in rate, queries and grinding, read from `tier`.
@@ -512,11 +517,13 @@ impl TierLayout for TierS128 {
     const CONST_BUDGET: usize = 8_000;
     const FOLD_OPS: usize = 16;
     const MERKLE_BUDGET: usize = MERKLE_HASH_BUDGET_S128;
-    // A standard draw has at most 255 unique leaves (`NUM_QUERIES_S128_ODD`): two slices,
-    // which fit thanks to the precomputed affine domain.
-    const LEAF0_CHUNK: usize = 154;
-    const INNER_FIBER_CHUNK: usize = 144;
+    // A standard draw has at most 255 unique leaves (`NUM_QUERIES_S128_ODD`): two slices of what a
+    // transaction holds.
+    const LEAF0_CHUNK: usize = 128;
+    const INNER_FIBER_CHUNK: usize = 128;
     const ALWAYS_CHUNK_MERKLE: bool = true;
+    const SLIR_WORK: usize = 1_152;
+    const METER: &'static MeterPrices = &METER_S128;
 
     #[inline]
     fn params(tier: u8, wv_total: usize) -> Option<BaseFoldParams> {
@@ -898,8 +905,12 @@ fn step_after_consts(vk: &VkView<'_>) -> u8 {
     if vk.shout.enabled() { STEP_SHOUT_T } else { STEP_PUB_AND_INNER }
 }
 
-fn step_after_flat_weights(vk: &VkView<'_>) -> u8 {
-    if vk.n_blocks() > 0 { STEP_SLIR_WEIGHTS } else { STEP_INNER_FINAL }
+/// Enter the step after the flat rows' weights. At `STEP_SLIR_WEIGHTS` no block is contracted yet and no rotation table written.
+fn after_flat_weights<L: TierLayout>(vk: &VkView<'_>, header: &mut [u8], state_buf: &mut [u8]) {
+    wr_u32(header, STAGE_ROW_CURSOR, 0);
+    header[STAGE_CRANK_STEP] = if vk.n_blocks() > 0 { STEP_SLIR_WEIGHTS } else { STEP_INNER_FINAL };
+    state_buf[L::ST_SLIR_DONE..L::ST_SLIR_DONE + 8].fill(0);
+    wr_u32(state_buf, L::ST_SLIR_ROT_VALID, 0);
 }
 
 fn slir_advance<L: TierLayout>(
@@ -1011,10 +1022,10 @@ fn fill_eq_resumable<F: SlabExt>(
 /// counted one [`EQ_UNIT`] parents at a time while its budget allows (the caller has paid for
 /// the first unit). Both resume from the same cursor and leave the same table.
 #[allow(clippy::too_many_arguments)]
-fn fill_eq_metered<F: SlabExt>(
+fn fill_eq_metered<L: TierLayout>(
     buf: &mut [u8],
     base_off: usize,
-    r: &[F],
+    r: &[L::F],
     count: usize,
     (tile_bits, high): (usize, &mut [u8]),
     mut cursor: usize,
@@ -1026,7 +1037,7 @@ fn fill_eq_metered<F: SlabExt>(
     }
     loop {
         cursor = fill_eq_resumable(buf, base_off, r, count, (tile_bits, &mut *high), cursor, EQ_UNIT)?;
-        if !units.more(EQ_UNIT as u64 * METER.eq_parent) {
+        if !units.more(EQ_UNIT as u64 * L::METER.eq_parent) {
             return Some(cursor);
         }
     }
@@ -1043,36 +1054,23 @@ fn mle_u64_from_scratch<F: SlabExt>(mut word: u64, scratch: &[u8], base_off: usi
     acc
 }
 
+/// `Σ_d eq(a, d + s) eq(b, d)` over the `d` with `d + s < 2^n`, and the same at `d + s - 2^n` over the others: `s < 2^n`, `n` the
+/// points' coordinates.
 #[inline(never)]
-fn dp_shift_add_6<F: SlabExt>(a: &[F; 6], b: &[F; 6], s: u8) -> (F, F) {
+fn shift_add<F: SlabExt>(a: &[F], b: &[F], s: u8) -> (F, F) {
     let mut nc = F::ONE;
     let mut c = F::ZERO;
-    for k in 0..6 {
-        let ak = a[k];
-        let bk = b[k];
+    for (k, (&ak, &bk)) in a.iter().zip(b).enumerate() {
         let p11 = ak * bk;
         let p10 = ak ^ p11;
         let p01 = bk ^ p11;
         let p_eq = F::ONE ^ ak ^ bk;
-        if ((s >> k) & 1) == 0 {
-            if k == 0 {
-                nc = p_eq;
-                c = F::ZERO;
-            } else {
-                let n_nc = (nc * p_eq) ^ (c * p10);
-                let n_c = c * p01;
-                nc = n_nc;
-                c = n_c;
-            }
-        } else if k == 0 {
-            nc = p10;
-            c = p01;
-        } else {
-            let n_nc = nc * p10;
-            let n_c = (nc * p01) ^ (c * p_eq);
-            nc = n_nc;
-            c = n_c;
-        }
+        (nc, c) = match (k, (s >> k) & 1) {
+            (0, 0) => (p_eq, F::ZERO),
+            (0, _) => (p10, p01),
+            (_, 0) => ((nc * p_eq) ^ (c * p10), c * p01),
+            _ => (nc * p10, (nc * p01) ^ (c * p_eq)),
+        };
     }
     (nc, c)
 }
@@ -1083,38 +1081,45 @@ fn shift_bilinear_scratch<L: TierLayout>(
     rho_j: &[L::F; 6],
     scratch: &[u8],
 ) -> L::F {
+    let last = || L::F::read_le(scratch, L::SCR_EQ_RHO_J + 63 * L::F::BYTES);
+    // A shift of both 32-bit halves keeps bit 5.
+    let halves = |low: L::F| (L::F::ONE ^ r_j[5] ^ rho_j[5]) * low;
     match op {
-        LeanShiftOp::Id => eq_eval_f(r_j, rho_j),
-        LeanShiftOp::Sll(0) | LeanShiftOp::Srl(0) | LeanShiftOp::Sar(0) => eq_eval_f(r_j, rho_j),
-        LeanShiftOp::Sll(s) if s >= 64 => L::F::ZERO,
-        LeanShiftOp::Srl(s) if s >= 64 => L::F::ZERO,
-        LeanShiftOp::Srl(63) => {
-            L::F::read_le(scratch, L::SCR_EQ_R_J)
-                * L::F::read_le(scratch, L::SCR_EQ_RHO_J + 63 * L::F::BYTES)
+        LeanShiftOp::Id
+        | LeanShiftOp::Sll(0) | LeanShiftOp::Srl(0) | LeanShiftOp::Sar(0) | LeanShiftOp::Rotr64(0)
+        | LeanShiftOp::Rotr32(0) | LeanShiftOp::Sll32(0) | LeanShiftOp::Srl32(0) => eq_eval_f(r_j, rho_j),
+        LeanShiftOp::Sll(64..) | LeanShiftOp::Srl(64..) | LeanShiftOp::Sll32(32..) | LeanShiftOp::Srl32(32..) => L::F::ZERO,
+        LeanShiftOp::Srl(63) => L::F::read_le(scratch, L::SCR_EQ_R_J) * last(),
+        LeanShiftOp::Sar(63..) => last(),
+        LeanShiftOp::Sll(s) => shift_add(r_j, rho_j, s).0,
+        LeanShiftOp::Srl(s) => shift_add(rho_j, r_j, s).0,
+        LeanShiftOp::Sar(s) => {
+            let mut top = L::F::ZERO;
+            for dst in 64 - s as usize..64 {
+                top ^= L::F::read_le(scratch, L::SCR_EQ_R_J + dst * L::F::BYTES);
+            }
+            shift_add(rho_j, r_j, s).0 ^ top * last()
         }
-        LeanShiftOp::Sar(63) => L::F::read_le(scratch, L::SCR_EQ_RHO_J + 63 * L::F::BYTES),
-        LeanShiftOp::Sll(s) => dp_shift_add_6(r_j, rho_j, s).0,
-        LeanShiftOp::Srl(s) => dp_shift_add_6(rho_j, r_j, s).0,
         LeanShiftOp::Rotr64(s) => {
-            let s = s & 63;
-            if s == 0 {
-                eq_eval_f(r_j, rho_j)
-            } else {
-                let (nc, c) = dp_shift_add_6(rho_j, r_j, s);
-                nc ^ c
-            }
+            let (nc, c) = shift_add(rho_j, r_j, s & 63);
+            nc ^ c
         }
-        _ => {
-            let mut acc = L::F::ZERO;
-            for dst in 0..64 {
-                if let Some(src) = op.src_bit(dst) {
-                    let er = L::F::read_le(scratch, L::SCR_EQ_R_J + dst * L::F::BYTES);
-                    let erho = L::F::read_le(scratch, L::SCR_EQ_RHO_J + src * L::F::BYTES);
-                    acc ^= er * erho;
-                }
-            }
-            acc
+        LeanShiftOp::Rotr32(s) => {
+            let (nc, c) = shift_add(&rho_j[..5], &r_j[..5], s & 31);
+            halves(nc ^ c)
         }
+        LeanShiftOp::Sll32(s) => halves(shift_add(&r_j[..5], &rho_j[..5], s).0),
+        LeanShiftOp::Srl32(s) => halves(shift_add(&rho_j[..5], &r_j[..5], s).0),
+    }
+}
+
+/// The field products of [`shift_bilinear_scratch`] at most.
+fn shift_products(op: LeanShiftOp) -> u64 {
+    match op {
+        LeanShiftOp::Id
+        | LeanShiftOp::Sll(0 | 64..) | LeanShiftOp::Srl(0 | 63..) | LeanShiftOp::Sar(0 | 63..) | LeanShiftOp::Rotr64(0)
+        | LeanShiftOp::Rotr32(0) | LeanShiftOp::Sll32(0 | 32..) | LeanShiftOp::Srl32(0 | 32..) => 5,
+        _ => 22,
     }
 }
 
@@ -1375,8 +1380,7 @@ pub fn verify_crank_step<H: Keccak256Oracle>(
 /// first unit's, fits the budget, and never starts the fusible tail (the last tree and the final
 /// check) as a continuation: that tail is left for its own crank or for the transaction that
 /// consumes the receipt, which the SDK schedules from the stage header (`zk_stage_can_finish`).
-/// The meter prices `Ext3` work, so a counted crank on a [`TIER_STANDARD128`] stage takes one
-/// sub-step at the verifier's default chunks.
+/// The prices are the tier's own ([`crate::meter::METER`], [`crate::meter::METER_S128`]).
 pub fn verify_crank<H: Keccak256Oracle>(
     h: &H,
     vk: &VkView<'_>,
@@ -1388,10 +1392,9 @@ pub fn verify_crank<H: Keccak256Oracle>(
         return Err(ERR_PROOF_FORMAT);
     }
     let tier = stage[STAGE_TIER];
-    let (budget, row_chunk, max_steps) = match crank {
-        Crank::Chunks { row_chunk } => (None, row_chunk, max_steps),
-        Crank::Counted { .. } if tier == TIER_STANDARD128 => (None, 0, 1),
-        Crank::Counted { budget } => (Some(budget), 0, max_steps),
+    let (budget, row_chunk) = match crank {
+        Crank::Chunks { row_chunk } => (None, row_chunk),
+        Crank::Counted { budget } => (Some(budget), 0),
     };
     let mut units = Units::new(budget);
     for k in 0..max_steps.max(1) {
@@ -1483,15 +1486,15 @@ fn starts_in_crank(vk: &VkView<'_>, stage: &[u8]) -> Result<bool, u32> {
 }
 
 /// The meter's price of a sub-step that runs whole; `None` for the phases that charge their own
-/// units (equality tables, constants, weights, the weight fold, `SLIR`). The prices are measured
-/// on [`TIER_EVERYDAY80`]; another tier's whole sub-step runs only as a crank's first unit.
+/// units (equality tables, constants, weights, the weight fold, `SLIR`). The prices are measured on
+/// [`TIER_EVERYDAY80`] and [`TIER_STANDARD128`]; another tier's whole sub-step runs only as a crank's first unit.
 fn whole_step_price<L: TierLayout>(vk: &VkView<'_>, stage: &[u8], step: u8) -> Option<u64> {
-    let m = &METER;
+    let m = L::METER;
     let tier = stage[STAGE_TIER];
     Some(match step {
         STEP_OUTER_EQ | STEP_INNER_EQ | STEP_OUTER_CONST | STEP_WPRG_WEIGHTS | STEP_WEIGHT_FOLD
         | STEP_SLIR_CONST | STEP_SLIR_WEIGHTS => return None,
-        _ if tier != TIER_EVERYDAY80 => u64::MAX,
+        _ if tier != L::TIER => u64::MAX,
         STEP_OUTER => m.outer,
         STEP_SHOUT_T | STEP_SHOUT_GKR => m.shout,
         STEP_PUB_AND_INNER => m.pub_inner,
@@ -1515,28 +1518,28 @@ fn inner_tree_price<L: TierLayout>(vk: &VkView<'_>, stage: &[u8]) -> Option<u64>
     let folded: usize = params.fold_schedule.get(..=tree)?.iter().sum();
     let height = params.d0().checked_sub(folded)? as u64;
     let entries = rd_u16(stage, STAGE_ACTIVE_COUNT).max(rd_u16(stage, STAGE_MERKLE_COUNT)) as u64;
-    Some(METER.tree_setup + entries * (METER.tree_fiber + METER.tree_level * height))
+    Some(L::METER.tree_setup + entries * (L::METER.tree_fiber + L::METER.tree_level * height))
 }
 
 /// The meter's price of weight row `i`: the row and each of its wiring terms, each term also
 /// rebuilding its word's weight from factors when the word table is factored
 /// ([`factored_word_table`]).
-fn row_price(vk: &VkView<'_>, i: usize, sparse: bool) -> u64 {
+fn row_price<L: TierLayout>(vk: &VkView<'_>, i: usize, sparse: bool) -> u64 {
     let terms: usize = (0..3)
         .map(|side| {
             let (lo, hi) = vk.wprg.row_term_range(i, side);
             hi - lo
         })
         .sum();
-    let term = METER.weight_term + if sparse { METER.weight_sparse_term } else { 0 };
-    METER.weight_row + term * terms as u64
+    let term = L::METER.weight_term + if sparse { L::METER.weight_sparse_term } else { 0 };
+    L::METER.weight_row + term * terms as u64
 }
 
 /// The meter's price of an equality sub-step's start and first unit: a tiled table's first
 /// sub-step also builds the tile factors.
 fn eq_start_price<L: TierLayout>(vk: &VkView<'_>, cursor: usize) -> u64 {
-    let tile = if cursor == 0 && tiled::<L>(vk) { METER.eq_tile } else { 0 };
-    METER.eq_setup + tile + EQ_UNIT as u64 * METER.eq_parent
+    let tile = if cursor == 0 && tiled::<L>(vk) { L::METER.eq_tile } else { 0 };
+    L::METER.eq_setup + tile + EQ_UNIT as u64 * L::METER.eq_parent
 }
 
 fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
@@ -1948,7 +1951,7 @@ fn crank_outer_eq<L: TierLayout>(
     } else {
         &mut []
     };
-    if let Some(next) = fill_eq_metered(
+    if let Some(next) = fill_eq_metered::<L>(
         tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, (TILE_BITS, high), cursor, budget, units,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
@@ -1966,7 +1969,7 @@ fn crank_outer_const<L: TierLayout>(
     proof_len: usize,
     units: &mut Units,
 ) -> Result<(), u32> {
-    if !units.more(METER.const_setup + METER.const_chunk) {
+    if !units.more(L::METER.const_setup + L::METER.const_chunk) {
         return Ok(());
     }
     let lo = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
@@ -1982,7 +1985,7 @@ fn crank_outer_const<L: TierLayout>(
             let (p, next) = const_sum_rows::<L>(vk, small, tbl, hi, rows, gamma_word, CONST_UNIT);
             part ^= p;
             hi = next;
-            if hi >= rows || !units.more(METER.const_chunk) {
+            if hi >= rows || !units.more(L::METER.const_chunk) {
                 break (part, hi);
             }
         }
@@ -2337,7 +2340,7 @@ fn crank_inner_eq<L: TierLayout>(
     let factored = factored_word_table::<L>(vk);
     let price = if cursor == 0 && factored {
         let entries = (1usize << (wv_s - RUN_TILE_BITS)) + (1 << RUN_TILE_BITS);
-        METER.eq_setup + entries as u64 * METER.eq_parent
+        L::METER.eq_setup + entries as u64 * L::METER.eq_parent
     } else {
         eq_start_price::<L>(vk, cursor)
     };
@@ -2356,8 +2359,8 @@ fn crank_inner_eq<L: TierLayout>(
             tile_correlations(small, &load_r_i::<L>(state_buf, TILE_BITS), &rho_w);
         }
         (TILE_BITS, &mut small[WORD_HIGH * L::F::BYTES..])
-    } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() && L::TIER == TIER_EVERYDAY80 {
-        if cursor == 0 && (header[STAGE_LAYOUT] != 0 || factored) {
+    } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() {
+        if cursor == 0 && L::TIER == TIER_EVERYDAY80 && (header[STAGE_LAYOUT] != 0 || factored) {
             fill_eq_in_scratch(small, RUN_LOW_CACHE * L::F::BYTES, &rho_w[..RUN_TILE_BITS]);
             if factored {
                 // At most 2^10 high entries. Clear every cache tag and all
@@ -2373,7 +2376,7 @@ fn crank_inner_eq<L: TierLayout>(
     } else {
         (TILE_BITS, &mut small[..0])
     };
-    if let Some(next) = fill_eq_metered(
+    if let Some(next) = fill_eq_metered::<L>(
         tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, high, cursor, budget, units,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
@@ -2675,12 +2678,12 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
         let run = chi && !tiles.is_empty() && contiguous(i);
         if counted {
             let mut price = if chi {
-                METER.chi_run + METER.chi_cycle
+                L::METER.chi_run + L::METER.chi_cycle
             } else {
-                row_price(vk, i, sparse)
+                row_price::<L>(vk, i, sparse)
             };
             if i == row_cursor {
-                price += METER.weight_setup;
+                price += L::METER.weight_setup;
             }
             if !units.more(price) {
                 row_end = i;
@@ -2700,7 +2703,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
                 if i + 5 > row_end
                     || !chi_cycle(vk, i)
                     || !contiguous(i)
-                    || counted && !units.more(METER.chi_cycle)
+                    || counted && !units.more(L::METER.chi_cycle)
                 {
                     break;
                 }
@@ -2776,7 +2779,7 @@ fn crank_weight_fold<L: TierLayout>(
     proof_len: usize,
     units: &mut Units,
 ) -> Result<(), u32> {
-    if !units.more(METER.fold_setup + METER.fold_op) {
+    if !units.more(L::METER.fold_setup) {
         return Ok(());
     }
     let mut slot = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
@@ -2808,11 +2811,15 @@ fn crank_weight_fold<L: TierLayout>(
         let vb = L::F::read_le(tbl, bk_off + (512 + slot) * L::F::BYTES);
         let vc = L::F::read_le(tbl, bk_off + (1024 + slot) * L::F::BYTES);
         if !(va.is_zero() && vb.is_zero() && vc.is_zero()) {
-            if folded > 0 && !units.more(METER.fold_op) {
-                break;
-            }
             let op = LeanShiftOp::decode((slot >> 6) as u8, (slot & 63) as u8)
                 .ok_or(ERR_PROOF_FORMAT)?;
+            // The three sides and the shift's own.
+            let price = L::METER.fold_product * (3 + shift_products(op));
+            if folded == 0 {
+                units.charge(price);
+            } else if !units.more(price) {
+                break;
+            }
             let sides = va ^ L::F::pre_mul_apply(&pre_gamma, vb) ^ L::F::pre_mul_apply(&pre_g2, vc);
             acc ^= sides * shift_bilinear_scratch::<L>(op, &r_j, &rho_j, small);
             folded += 1;
@@ -2825,8 +2832,7 @@ fn crank_weight_fold<L: TierLayout>(
         let r_i = load_r_i::<L>(state_buf, vk.row_vars());
         let scale = L::F::read_le(state_buf, L::ST_SCALE_DATA) * flat_scale(vk, &r_i[..vk.row_vars()]);
         w_data_acc = scale * w_data_acc;
-        wr_u32(header, STAGE_ROW_CURSOR, 0);
-        header[STAGE_CRANK_STEP] = step_after_flat_weights(vk);
+        after_flat_weights::<L>(vk, header, state_buf);
     } else {
         wr_u32(header, STAGE_ROW_CURSOR, slot as u32);
     }
@@ -2892,8 +2898,8 @@ fn crank_wprg_weights<L: TierLayout>(
 
     let counted = units.counted();
     for i in row_cursor..row_end {
-        let setup = if i == row_cursor { METER.weight_setup } else { 0 };
-        if counted && !units.more(setup + row_price(vk, i, false)) {
+        let setup = if i == row_cursor { L::METER.weight_setup } else { 0 };
+        if counted && !units.more(setup + row_price::<L>(vk, i, false)) {
             row_end = i;
             break;
         }
@@ -2970,8 +2976,7 @@ fn crank_wprg_weights<L: TierLayout>(
     w_data_acc.write_le(state_buf, L::ST_W_DATA_ACC);
     wr_u32(header, STAGE_ROW_CURSOR, row_end as u32);
     if row_end >= vk.wprg.num_and_rows {
-        wr_u32(header, STAGE_ROW_CURSOR, 0);
-        header[STAGE_CRANK_STEP] = step_after_flat_weights(vk);
+        after_flat_weights::<L>(vk, header, state_buf);
     }
     Ok(())
 }
@@ -3033,25 +3038,25 @@ fn static_ok(block: &crate::slbc::BlockView<'_>) -> bool {
 }
 
 /// The template-row run a `SLIR` sub-step of `phase` takes from `t_cur`, paid for: a fixed crank
-/// takes up to [`SLIR_STEP_WORK`] units, a counted one what its budget affords at
-/// `METER.slir_unit` a unit, at least the first row when that fits. `None` when it does not.
-fn slir_run(
+/// takes up to `L::SLIR_WORK` units, a counted one what its budget affords at
+/// `slir_unit` a unit, at least the first row when that fits. `None` when it does not.
+fn slir_run<L: TierLayout>(
     blk: &crate::slbc::BlockView<'_>,
     t_cur: usize,
     phase: usize,
     units: &mut Units,
 ) -> Option<(usize, usize)> {
     if !units.counted() {
-        return Some(blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, phase, SLIR_STEP_WORK));
+        return Some(blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, phase, L::SLIR_WORK));
     }
     let (c, w) = blk.row_work(t_cur);
     let first = if phase == 0 { c } else { w };
-    if !units.more(METER.slir_setup + METER.slir_unit * first as u64) {
+    if !units.more(L::METER.slir_setup + L::METER.slir_unit * first as u64) {
         return None;
     }
-    let max_work = first.saturating_add((units.room() / METER.slir_unit) as usize);
+    let max_work = first.saturating_add((units.room() / L::METER.slir_unit) as usize);
     let (end, work) = blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, phase, max_work);
-    units.charge(METER.slir_unit * (work - first) as u64);
+    units.charge(L::METER.slir_unit * (work - first) as u64);
     Some((end, work))
 }
 
@@ -3111,12 +3116,12 @@ fn crank_slir_const<L: TierLayout>(
                     bits |= 1 << idx;
                 }
             }
-            let setup = if next == b { METER.slir_setup } else { 0 };
+            let setup = if next == b { L::METER.slir_setup } else { 0 };
             let members = (bits.count_ones() - 1) as u64;
             let price = setup
-                + METER.slir_static * (SLIR_ROW_WORK * block.n_rows) as u64
-                + METER.rot_scan * scanned as u64
-                + METER.slir_member * members;
+                + L::METER.slir_static * (SLIR_ROW_WORK * block.n_rows) as u64
+                + L::METER.rot_scan * scanned as u64
+                + L::METER.slir_member * members;
             if !units.more(price) {
                 if next == b {
                     return Ok(());
@@ -3149,7 +3154,7 @@ fn crank_slir_const<L: TierLayout>(
     }
 
     let block_const = if rd_u32(state_buf, L::ST_SLIR_PHASE) == 0 {
-        let Some((end, _)) = slir_run(&blk, t_cur, 0, units) else {
+        let Some((end, _)) = slir_run::<L>(&blk, t_cur, 0, units) else {
             return Ok(());
         };
         let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
@@ -3205,7 +3210,7 @@ fn crank_slir_const<L: TierLayout>(
         }
         static_part
     } else {
-        if !units.more(METER.slir_tail) {
+        if !units.more(L::METER.slir_tail) {
             return Ok(());
         }
         L::F::read_le(state_buf, L::ST_SLIR_ACC)
@@ -3247,6 +3252,7 @@ const _: () = {
     assert!(RUN_STRIP + ROT_STRIPS <= RUN_T);
     assert!(MAX_BLOCK_REFS <= RUN_A);
     assert!((RUN_LOW_CACHE + (1 << RUN_TILE_BITS)) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+    assert!(RUN_LOW_CACHE * EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
     assert!(WEIGHT_BUCKETS >= 512);
 };
 
@@ -3396,10 +3402,10 @@ fn joins_class<'a>(lead: &RotMember<'_>, c: &crate::slbc::BlockView<'a>) -> Opti
     ((off ^ lead.off) & 15 == 0).then_some(RotMember { blk: *c, off, stride })
 }
 
-/// 16-word strips the class of `lead` reads at instance zero.
+/// 16-word strips a member of a class reads at instance zero, as many as each other.
 #[inline(always)]
-fn class_strips(lead: &RotMember<'_>) -> usize {
-    ((lead.off & 15) + lead.blk.n_refs + 15) >> 4
+fn class_strips(m: &RotMember<'_>) -> usize {
+    ((m.off & 15) + m.blk.n_refs + 15) >> 4
 }
 
 /// Byte offset of slot `pos`: tag `[tv, iv, stride, h_lo, n]` (`u32`), instance table, window.
@@ -3408,45 +3414,33 @@ fn slot_at<F: SlabExt>(pos: usize) -> usize {
     (RUN_SLOT + pos * SLOT_ENTRIES) * F::BYTES
 }
 
-/// The window slot `pos` holds for member `m` of a template with `tv` variables: whether its
-/// instance table is `m`'s (`valid` tables only), and where its strip sums start and how many
-/// it holds (none unless the stride is `m`'s too).
-fn slot_window<F: SlabExt>(tbl: &[u8], pos: usize, m: &RotMember<'_>, tv: usize, valid: bool) -> (bool, usize, usize) {
+/// The window slot `pos` holds for member `m`: whether its instance table is `m`'s, and where its
+/// strip sums start and how many it holds (none unless the stride is `m`'s too).
+fn slot_window<F: SlabExt>(tbl: &[u8], pos: usize, m: &RotMember<'_>) -> (bool, usize, usize) {
     let at = slot_at::<F>(pos);
-    let inst = valid && rd_u32(tbl, at) as usize == tv && rd_u32(tbl, at + 4) as usize == m.blk.inst_vars;
+    let inst = rd_u32(tbl, at) as usize == m.blk.tpl_vars && rd_u32(tbl, at + 4) as usize == m.blk.inst_vars;
     if !inst || rd_u32(tbl, at + 8) as usize != m.stride {
         return (inst, 0, 0);
     }
     (true, rd_u32(tbl, at + 12) as usize, rd_u32(tbl, at + 16) as usize)
 }
 
-/// The meter's price of contracting `class` with the tables as they stand: `first` when it starts
-/// the sub-step, `valid` when the rotation tables carry over, `scanned` blocks read to find it.
-fn class_price<F: SlabExt>(class: &[RotMember<'_>], tbl: &[u8], valid: bool, first: bool, scanned: usize) -> u64 {
-    let m = &METER;
-    let lead = &class[0];
-    let tv = lead.blk.tpl_vars;
-    let n_strips = class_strips(lead);
-    let mut price = m.rot_term * lead.blk.total_terms as u64
-        + m.rot_ref * lead.blk.n_refs as u64
-        + m.rot_scan * scanned as u64;
-    if first {
-        price += m.rot_setup;
-    }
-    if !valid {
-        price += m.rot_kernel;
-    }
-    if !valid || rd_u32(tbl, RUN_META * F::BYTES) as usize != tv {
-        price += m.rot_fill;
-    }
-    for (pos, mm) in class.iter().enumerate() {
-        let (inst, h_lo, n_old) = slot_window::<F>(tbl, pos, mm, tv, valid);
-        let mut work = if inst { 0 } else { 1usize << mm.blk.inst_vars };
-        let h0 = mm.off >> 4;
-        work += (h0..h0 + n_strips).filter(|h| !(h_lo..h_lo + n_old).contains(h)).count() * mm.blk.count;
-        price += m.rot_member + m.rot_strip * work as u64;
-    }
-    price
+/// The products [`fill_slot`] takes for the member `m` at position `pos` of a class: none when the slot holds its strip sums.
+fn slot_work<F: SlabExt>(tbl: &[u8], pos: usize, m: &RotMember<'_>) -> usize {
+    let (inst, h_lo, n_old) = slot_window::<F>(tbl, pos, m);
+    let h0 = m.off >> 4;
+    let sums = (h0..h0 + class_strips(m)).filter(|h| !(h_lo..h_lo + n_old).contains(h)).count() * m.blk.count;
+    sums + if inst { 0 } else { 1usize << m.blk.inst_vars }
+}
+
+/// The meter's price of contracting `class`, its members' strip sums in their slots and the rotation tables built.
+fn class_price<L: TierLayout>(class: &[RotMember<'_>], tbl: &[u8]) -> u64 {
+    let (m, blk) = (L::METER, &class[0].blk);
+    let fill = rd_u32(tbl, RUN_META * L::F::BYTES) as usize != blk.tpl_vars;
+    m.rot_term * blk.total_terms as u64
+        + m.rot_ref * blk.n_refs as u64
+        + m.rot_member * class.len() as u64
+        + if fill { m.rot_fill } else { 0 }
 }
 
 /// `Σ_{k < count} I[k] · high((h + k · s16))`: one strip's instance sum, `I` the instance table at
@@ -3461,17 +3455,46 @@ fn strip_sum<F: SlabExt>(tbl: &[u8], small: &[u8], inst: usize, count: usize, h:
     acc
 }
 
+/// The strip sums of the member `m` at position `pos` of a class: the instance sum of each 16-word strip its references span, but
+/// for those the slot's window already holds from the class before.
+#[inline(never)]
+fn fill_slot<F: SlabExt>(tbl: &mut [u8], small: &[u8], pos: usize, m: &RotMember<'_>, r_i: &[F]) {
+    let b = F::BYTES;
+    let (tv, cv, n_strips) = (m.blk.tpl_vars, m.blk.tpl_vars + m.blk.inst_vars, class_strips(m));
+    let at = slot_at::<F>(pos);
+    let (inst_ok, h_lo, n_old) = slot_window::<F>(tbl, pos, m);
+    let (inst, win) = (at + b, at + (1 + 32) * b);
+    if !inst_ok {
+        fill_eq_in_scratch(tbl, inst, &r_i[tv..cv]);
+        wr_u32(tbl, at, tv as u32);
+        wr_u32(tbl, at + 4, m.blk.inst_vars as u32);
+    }
+    let h0 = m.off >> 4;
+    let mut sums = [F::ZERO; ROT_STRIPS];
+    for (j, sum) in sums.iter_mut().enumerate().take(n_strips) {
+        let h = h0 + j;
+        *sum = if (h_lo..h_lo + n_old).contains(&h) {
+            F::read_le(tbl, win + (h - h_lo) * b)
+        } else {
+            strip_sum::<F>(tbl, small, inst, m.blk.count, h, m.stride >> 4)
+        };
+    }
+    for (j, sum) in sums.iter().enumerate().take(n_strips) {
+        sum.write_le(tbl, win + j * b);
+    }
+    wr_u32(tbl, at + 8, m.stride as u32);
+    wr_u32(tbl, at + 12, h0 as u32);
+    wr_u32(tbl, at + 16, n_strips as u32);
+}
+
 /// One rotation class in closed form (`Dsig.Verifier.WordRowsShared.classAt_eq`): each member's
-/// strip sums (the instance sum of each 16-word strip its references span, carried over from the
-/// slot's window where the previous class at this position already computed it) scaled by the
-/// member's sub-cube selector and added up across the class; each reference's coefficient the
-/// summed strip times its low factor; then one pass over the shared template. Returns the sum of
-/// the members' weights, sub-cube selectors included.
+/// strip sums ([`fill_slot`]) scaled by the member's sub-cube selector and added up across the
+/// class; each reference's coefficient the summed strip times its low factor; then one pass over
+/// the shared template. Returns the sum of the members' weights, sub-cube selectors included.
 #[inline(never)]
 fn contract_class<L: TierLayout>(
     class: &[RotMember<'_>],
     tbl: &mut [u8],
-    small: &[u8],
     state_buf: &[u8],
     r_i: &[L::F],
     gamma: L::F,
@@ -3487,34 +3510,11 @@ fn contract_class<L: TierLayout>(
     let scale_data = L::F::read_le(state_buf, L::ST_SCALE_DATA);
     let mut hat = [L::F::ZERO; ROT_STRIPS];
     for (pos, m) in class.iter().enumerate() {
-        let at = slot_at::<L::F>(pos);
-        let (inst_ok, h_lo, n_old) = slot_window::<L::F>(tbl, pos, m, tv, true);
-        let (inst, win) = (at + b, at + (1 + 32) * b);
+        let win = slot_at::<L::F>(pos) + (1 + 32) * b;
         let cv = tv + m.blk.inst_vars;
-        if !inst_ok {
-            fill_eq_in_scratch(tbl, inst, &r_i[tv..cv]);
-            wr_u32(tbl, at, tv as u32);
-            wr_u32(tbl, at + 4, m.blk.inst_vars as u32);
-        }
-        let h0 = m.off >> 4;
-        let mut sums = [L::F::ZERO; ROT_STRIPS];
-        for (j, sum) in sums.iter_mut().enumerate().take(n_strips) {
-            let h = h0 + j;
-            *sum = if (h_lo..h_lo + n_old).contains(&h) {
-                L::F::read_le(tbl, win + (h - h_lo) * b)
-            } else {
-                strip_sum::<L::F>(tbl, small, inst, m.blk.count, h, m.stride >> 4)
-            };
-        }
-        for (j, sum) in sums.iter().enumerate().take(n_strips) {
-            sum.write_le(tbl, win + j * b);
-        }
-        wr_u32(tbl, at + 8, m.stride as u32);
-        wr_u32(tbl, at + 12, h0 as u32);
-        wr_u32(tbl, at + 16, n_strips as u32);
         let hi = (scale_data * eq_at_index_f(&r_i[cv..], m.blk.row_base >> cv)).pre_mul();
-        for (acc, sum) in hat.iter_mut().zip(sums).take(n_strips) {
-            *acc ^= L::F::pre_mul_apply(&hi, sum);
+        for (j, acc) in hat.iter_mut().enumerate().take(n_strips) {
+            *acc ^= L::F::pre_mul_apply(&hi, L::F::read_le(tbl, win + j * b));
         }
     }
     let mut code = 0usize;
@@ -3534,14 +3534,14 @@ fn contract_class<L: TierLayout>(
 
 /// The class `lead` (block `b`) leads: it, then the later blocks that join it and are not in
 /// `done`, at most [`ROT_CLASS`] in all and only while `fits` accepts the class with the next one
-/// (a class is one unit of work: a crank runs it whole); how many, their bits, and how many later
+/// (its contraction is one unit of work: a crank runs it whole); how many, their bits, and how many later
 /// blocks it read.
 fn gather_class<'a>(
     s: &crate::slbc::SlbcVk<'a>,
     b: usize,
     lead: RotMember<'a>,
     done: u64,
-    fits: impl Fn(&[RotMember<'_>], usize) -> bool,
+    fits: impl Fn(&[RotMember<'_>]) -> bool,
 ) -> ([RotMember<'a>; ROT_CLASS], usize, u64, usize) {
     let mut class = [lead; ROT_CLASS];
     let (mut n, mut bits, mut scanned) = (1usize, 1u64 << b, 0usize);
@@ -3556,7 +3556,7 @@ fn gather_class<'a>(
         }
         if let Some(m) = joins_class(&lead, &c) {
             class[n] = m;
-            if !fits(&class[..n + 1], scanned) {
+            if !fits(&class[..n + 1]) {
                 break;
             }
             n += 1;
@@ -3572,15 +3572,17 @@ fn gather_class<'a>(
 pub(crate) fn rotation_class_bits(s: &crate::slbc::SlbcVk<'_>, b: usize) -> Option<u64> {
     let blk = s.block(b)?;
     let (off, stride) = rotation_run(&blk)?;
-    Some(gather_class(s, b, RotMember { blk, off, stride }, 0, |_, _| true).2)
+    Some(gather_class(s, b, RotMember { blk, off, stride }, 0, |_| true).2)
 }
 
 /// `STEP_SLIR_WEIGHTS` at a rotation block `b`: every block from `b` on not yet contracted leads
 /// a rotation class (it and up to [`ROT_CLASS`]` - 1` later blocks that join it), contracted
 /// whole into `ST_W_DATA_ACC`; its members are marked in `ST_SLIR_DONE` and skipped when the
-/// cursor reaches them. A fixed crank contracts one class a sub-step, a counted one while its
-/// budget allows. The kernel and the low factors are built when the sub-step finds the
-/// rotation tables stale. Returns `false`, having written nothing, when block `b` is neither
+/// cursor reaches them. The kernel and the low factors are built when the sub-step finds the
+/// rotation tables stale. They are a unit of work, as are the strip sums of each member and the
+/// contraction of a class; the tables carry a class over from one crank to the next. A counted
+/// crank goes on while its budget allows, a fixed one does the tables, a class's strip sums, or its
+/// contraction. Returns `false`, having written nothing, when block `b` is neither
 /// contracted already nor a rotation block (the generic path takes it).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -3600,7 +3602,7 @@ fn crank_rotation_classes<L: TierLayout>(
     let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
     let mut next = b;
     let mut first = true;
-    loop {
+    'classes: loop {
         while next < s.n_blocks && (done >> next) & 1 != 0 {
             next += 1;
         }
@@ -3614,16 +3616,11 @@ fn crank_rotation_classes<L: TierLayout>(
             }
             break;
         };
-        let room = METER.budget - METER.crank;
-        let fits = |c: &[RotMember<'_>], scanned| class_price::<L::F>(c, tbl, valid, first, scanned) <= room;
-        let (class, n, bits, scanned) = gather_class(s, next, RotMember { blk, off, stride }, done, fits);
-        if !units.more(class_price::<L::F>(&class[..n], tbl, valid, first, scanned)) {
-            if first {
-                return Ok(true);
-            }
-            break;
-        }
         if !valid {
+            let setup = if first { L::METER.rot_setup } else { 0 };
+            if !units.more(setup + L::METER.rot_kernel) {
+                break;
+            }
             let mut r_j = [L::F::ZERO; 6];
             let mut rho_j = [L::F::ZERO; 6];
             for k in 0..6 {
@@ -3637,9 +3634,34 @@ fn crank_rotation_classes<L: TierLayout>(
                 wr_u32(tbl, slot_at::<L::F>(pos), u32::MAX);
             }
             wr_u32(state_buf, L::ST_SLIR_ROT_VALID, 1);
-            valid = true;
+            (valid, first) = (true, false);
+            if !units.counted() {
+                return Ok(true);
+            }
         }
-        let w = contract_class::<L>(&class[..n], tbl, small, state_buf, r_i, gamma);
+        let fits = |c: &[RotMember<'_>]| class_price::<L>(c, tbl) <= L::METER.budget - L::METER.crank;
+        let (class, n, bits, scanned) = gather_class(s, next, RotMember { blk, off, stride }, done, fits);
+        let class = &class[..n];
+        // What this sub-step has not yet paid for: its start, and finding the class.
+        let mut start = L::METER.rot_scan * scanned as u64 + if first { L::METER.rot_setup } else { 0 };
+        let mut filled = false;
+        for (pos, m) in class.iter().enumerate() {
+            let work = slot_work::<L::F>(tbl, pos, m);
+            if work != 0 {
+                if !units.more(start + L::METER.rot_strip * work as u64) {
+                    break 'classes;
+                }
+                fill_slot(tbl, small, pos, m, r_i);
+                (start, filled) = (0, true);
+            }
+        }
+        if filled && !units.counted() {
+            return Ok(true);
+        }
+        if !units.more(start + class_price::<L>(class, tbl)) {
+            break;
+        }
+        let w = contract_class::<L>(class, tbl, state_buf, r_i, gamma);
         (L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ w).write_le(state_buf, L::ST_W_DATA_ACC);
         done |= bits;
         state_buf[L::ST_SLIR_DONE..L::ST_SLIR_DONE + 8].copy_from_slice(&done.to_le_bytes());
@@ -3740,29 +3762,21 @@ fn crank_slir_weights<L: TierLayout>(
         *slot = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
     }
     let rho_w = &rho_w[..wv_s];
-    let (tv, cv) = (blk.tpl_vars, blk.tpl_vars + blk.inst_vars);
-    let r_r = &r_i[tv..cv];
+    let tv = blk.tpl_vars;
     let coeff_at = |code: usize| TBL_EQ_R_I + code * L::F::BYTES;
-    let ws_dp = ws_dp_off::<L::F>();
 
     let phase = rd_u32(state_buf, L::ST_SLIR_PHASE);
-    if b == 0 && t_cur == 0 && phase == 0 {
-        // The step's first sub-step: no block contracted yet, no rotation table written.
-        state_buf[L::ST_SLIR_DONE..L::ST_SLIR_DONE + 8].fill(0);
-        wr_u32(state_buf, L::ST_SLIR_ROT_VALID, 0);
-    }
     if phase == 0 {
         // Reading a block for rotations costs a pass over its terms: skip it when even the
         // cheaper of its two forms does not fit.
         if t_cur == 0 && units.counted() {
-            let row = METER.slir_setup + METER.slir_unit * blk.row_work(0).1 as u64;
-            let class = METER.rot_setup + METER.rot_term * blk.total_terms as u64;
+            let row = L::METER.slir_setup + L::METER.slir_unit * blk.row_work(0).1 as u64;
+            let class = L::METER.rot_setup + L::METER.rot_term * blk.total_terms as u64;
             if !units.affords(row.min(class)) {
                 return Ok(());
             }
         }
         if t_cur == 0
-            && L::TIER == TIER_EVERYDAY80
             && vk.wprg.needs_scratch_tail()
             && crank_rotation_classes::<L>(s, b, header, state_buf, small, tbl, &r_i[..rv_s], rho_w, units)?
         {
@@ -3776,7 +3790,7 @@ fn crank_slir_weights<L: TierLayout>(
             r_j[k] = L::F::read_le(state_buf, L::ST_R_J + k * L::F::BYTES);
             rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
         }
-        let Some((end, _)) = slir_run(&blk, t_cur, 1, units) else {
+        let Some((end, _)) = slir_run::<L>(&blk, t_cur, 1, units) else {
             return Ok(());
         };
         if t_cur == 0 {
@@ -3811,9 +3825,36 @@ fn crank_slir_weights<L: TierLayout>(
         return Ok(());
     }
 
-    if !units.more(METER.slir_tail) {
+    slir_weights_tail::<L>(
+        vk, s, &blk, b, header, state_buf, small, tbl, &r_i[..rv_s], rho_w, compact, units,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn slir_weights_tail<L: TierLayout>(
+    vk: &VkView<'_>,
+    s: &crate::slbc::SlbcVk<'_>,
+    blk: &crate::slbc::BlockView<'_>,
+    b: usize,
+    header: &mut [u8],
+    state_buf: &mut [u8],
+    small: &[u8],
+    tbl: &mut [u8],
+    r_i: &[L::F],
+    rho_w: &[L::F],
+    compact: bool,
+    units: &mut Units,
+) -> Result<(), u32> {
+    if !units.more(L::METER.slir_tail) {
         return Ok(());
     }
+    let rv_s = r_i.len();
+    let wv_s = rho_w.len();
+    let (tv, cv) = (blk.tpl_vars, blk.tpl_vars + blk.inst_vars);
+    let r_r = &r_i[tv..cv];
+    let coeff_at = |code: usize| TBL_EQ_R_I + code * L::F::BYTES;
+    let ws_dp = ws_dp_off::<L::F>();
     let count = blk.count;
     let unstrided = |stride: u32| stride == 0 || count == 1;
     let mut lead = None;
@@ -3868,6 +3909,10 @@ fn crank_slir_weights<L: TierLayout>(
             }
         }
         tbl[ws_dp..ws_dp + (CLUSTER_SPAN + 1) * L::F::BYTES].fill(0);
+        let mut lo_eq = [L::F::ZERO; 16];
+        if (1..=4).contains(&tz) {
+            fill_eq_table_f(&rho_w[..tz], &mut lo_eq[..1 << tz]);
+        }
         let mut d_len = 1usize;
         for code in 0..blk.n_refs {
             let BlockRef::Affine { off, stride } = blk.reference(code) else {
@@ -3881,6 +3926,8 @@ fn crank_slir_weights<L: TierLayout>(
             let lo_mask = (1usize << tz) - 1;
             let w = if tz == 0 {
                 c
+            } else if tz <= 4 {
+                c * lo_eq[off as usize & lo_mask]
             } else {
                 c * eq_at_index_f(&rho_w[..tz], off as usize & lo_mask)
             };
@@ -4632,9 +4679,9 @@ fn full_climb_fits<L: TierLayout>(leaves: usize, height: usize, just_opened: usi
         parents += leaves.min(1 << h);
     }
     let (leaf_cost, hash_cost) = if L::TIER == TIER_STANDARD128 {
-        (if first { 6300 } else { 8200 }, 600)
+        (if first { 7000 } else { 9100 }, 600)
     } else {
-        (if first { 3150 } else { 4000 }, 325)
+        (if first { 3500 } else { 4450 }, 325)
     };
     parents <= L::MERKLE_BUDGET && parents * hash_cost + just_opened * leaf_cost <= 1_260_000
 }
@@ -5184,6 +5231,34 @@ fn slir_strip_sums_and_rotations_match_dense() {
         let strip = strip_sum::<Ext3>(&t, &small, inst, 7, (128 + i) >> 4, 8);
         assert_eq!(strip * Ext3::read_le(&t, (RUN_LO + (i & 15)) * EXT3_BYTES), want);
     }
+}
+
+/// Every shift's bilinear form is the sum over its bits, in both fields.
+#[test]
+fn shift_forms_are_the_sums_over_the_bits() {
+    fn check<L: TierLayout>(at: impl Fn(u64) -> L::F) {
+        let point = |from: u64| core::array::from_fn::<L::F, 6, _>(|i| at(from + i as u64));
+        let (r, rho) = (point(1), point(7));
+        let mut scratch = [0u8; 128 * EXT5_BYTES];
+        fill_eq_in_scratch(&mut scratch, L::SCR_EQ_R_J, &r);
+        fill_eq_in_scratch(&mut scratch, L::SCR_EQ_RHO_J, &rho);
+        let mut shifts = 0;
+        for (tag, arg) in (0..=7u8).flat_map(|t| (0..=255u8).map(move |a| (t, a))) {
+            let Some(op) = LeanShiftOp::decode(tag, arg) else { continue };
+            let mut want = L::F::ZERO;
+            for dst in 0..64 {
+                if let Some(src) = op.src_bit(dst) {
+                    want ^= eq_at_index_f(&r, dst) * eq_at_index_f(&rho, src);
+                }
+            }
+            assert_eq!(shift_bilinear_scratch::<L>(op, &r, &rho, &scratch), want, "{op:?}");
+            shifts += 1;
+        }
+        assert_eq!(shifts, 1 + 7 * 256);
+    }
+    let word = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678;
+    check::<TierE80>(|i| Ext3(core::array::from_fn(|l| word(8 * i + l as u64))));
+    check::<TierS128>(|i| Ext5(core::array::from_fn(|l| word(8 * i + l as u64))));
 }
 
 /// Generate with the dreggference-wire evm_fixtures example, args <dir> b12.

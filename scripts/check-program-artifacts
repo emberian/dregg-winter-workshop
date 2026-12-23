@@ -36,7 +36,7 @@ run_control() {
     local binary=$1 name=$2
     printf 'Checking %s\n' "$name"
     # libtest exits successfully if a renamed or missing test matched nothing.
-    "$binary" --exact "$name" --ignored --test-threads=1 --color never |
+    "$binary" --exact "$name" --include-ignored --test-threads=1 --color never |
         awk '{print} /^test result: ok\. 1 passed; 0 failed;/ {passed++} END {exit passed != 1}'
 }
 run_control "$ROW_STAGE_TEST" browser_rows
