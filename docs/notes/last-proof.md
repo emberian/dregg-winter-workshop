@@ -1,0 +1,119 @@
+# The last proof before Solana
+
+What Solana charges for, which proof that favours, and a thin thread of the one chosen: a prime-field, hash-based proof whose check is
+written in Lean. Measured on 2026-12-22 in LiteSVM 0.18.3 unless a line says *estimate*.
+
+## What Solana charges
+
+A program pays one unit an instruction. A call of the runtime's own code pays a price that is often far under what the same work costs in
+instructions. Feature states were read from mainnet at slot 484,861,773.
+
+| Call | Units, call and loop | What of ours can ride on it |
+|---|---|---|
+| SHA-256, Keccak-256, SHA-512 of `n` bytes | `94 + n/2`; a Merkle node 126 | Trees and transcripts of every hash-based proof. The one subsidy that carries a post-quantum check |
+| `memcpy`, `memcmp` | 16 up to 1 KB, 38 for 8 KB | Moving and comparing proof bytes, not arithmetic |
+| `%` (one instruction) | 1 | A product modulo a 31-bit prime is two instructions |
+| Poseidon over BN254, 2, 4, 12 inputs | 797, 1,529, 9,337 | Nothing: six to twelve times a Keccak node, over a field we have no proof in |
+| BN254: add, multiply, pairing of 1, 4 pairs | 345, 3,851, 36,684, 73,623 | A classical wrapper with a trusted setup |
+| BLS12-381: add, pairing of 1, 2, 8 pairs | 140, 25,457, 38,480, 116,618 | The same; aggregate signatures |
+| Ristretto: add, multiply, sum of 32, 128 products | 533, 2,220, 26,742, 102,390 | Classical commitments without a setup |
+| Ed25519, secp256k1, secp256r1 precompiles | paid per signature in the block's cost, not by the program | Committee signatures |
+| `sol_big_mod_exp`, a square of 64, 256, 512 bytes; **not active** | 2,056, 15,465, 44,723 | Nothing. A product of `GF(2^192)` spread over integers fills some 432 bytes: at least 34,000 units (*estimate*) against 1,241 in software |
+| BLAKE3; **not active** | as Keccak-256 | |
+| Keccak permutation at 12 or 24 rounds; SIMD-0579, merged, no feature key yet | 70, 130 in the proposal | The step ledger's own hash, 6,600 units in software. See *Running a batch* |
+
+Only sBPF v3 can be deployed, and it has no instruction for the high half of a product, so a 61- or 64-bit prime is dear. Rent was 2,575 lamports a
+byte, with 1,322 and 696 pending.
+
+| One product | Units |
+|---|---|
+| `GF(2^192)`, in the check of a batch, Rust | 1,241 |
+| `GF(2^192)`, written in Lean as sBPF | 773; 607 with a prepared factor |
+| `F_p[X]/(X^6 - 31)`, `p = 15 * 2^27 + 1`, 185 bits, Rust | 195 |
+| the same, written in Lean as sBPF, counted | 138 with its call |
+
+## The candidates
+
+Units and transactions are of one settlement. A transaction carries 3,600 bytes of proof. "ROM" is the random oracle model, with the proved
+proximity bounds.
+
+| Last proof | Units | Transactions | Proof | Prover | Assumes |
+|---|---|---|---|---|---|
+| Today's: binary, `GF(2^192)` | 55 to 77M | 61 to 84 | 194 to 300 KB | 0.4 to 2 s | ROM |
+| Today's, with products and their number cut (*estimate*) | 20 to 30M | the same: bytes set it | the same | the same | ROM |
+| **Prime field, one layer, saying "the binary check accepts"** (*estimate*) | 3 to 5M | 42 to 52 | 150 to 180 KB | 10 s and more | ROM |
+| The same, two layers, the inner one hashed with Poseidon2 (*estimate*) | 1 to 1.5M | 22 to 25 | 75 to 85 KB | more | ROM, and Poseidon2 as a hash |
+| Lattice opening (OuterLab71; Akita's figures) | over 100M | 20 and more to carry it, 80 and more to compute | 59 to 76 KB | seconds | Module-SIS |
+| Lattice fold a batch (PikkuFold) with a decider now and then | 2 to 3.4M a fold, and the batch's sum-checks | 3 to 5 for the fold | 11 to 17 KB for the fold | small | Module-SIS; the decider is not built |
+| Check only what is challenged | under 0.1M unchallenged; 1.4M for a disputed crank | 1; 3 to 5 disputed | published, not sent | as today | ROM, one honest watcher, the data, a window |
+| Pairing wrapper (Groth16) with the post-quantum proof beside it | 0.1 to 0.3M | 1 | 128 to 260 B | minutes of wrapping | Pairings, a setup; ROM only for who checks the other proof |
+
+### Lattices
+
+A lattice proof is short and its check is long. Two rounds of OuterLab71 over 32 ring elements, 25,391 bytes, took 109.1M units in 120 cranks at Everyday80 and
+199.6M in 206 at Standard128; half of it is one product of a public matrix. The published Akita's check of two chains of SHA-256, compiled to
+RISC-V, takes about 10^9 cycles (ePrint 2026/3289), and a unit is an instruction. Solana subsidises hashing and not this. At the sizes a last
+proof has (`2^20` to `2^27` cells) the bytes do not favour lattices either: 59 to 76 KB for Akita against 67 to 148 KB here.
+
+A fold is affordable: 11,384 to 17,070 bytes, 3 to 5 cranks, 1.98 to 3.44M units. It folds a claim about a commitment. The batch's sum-checks
+still have to be checked beside it, and nothing is settled until a decider has run, which on Solana is an opening like the one above. Merging
+batches in one proof before Solana, as spans do, gives the same amortisation and is settled at once.
+
+Where lattices do fit is before the last proof: its witness is bits, and committing bits by adding columns of a matrix needs no encoding.
+
+### Check only what is challenged
+
+The check is already a machine whose state between cranks lies in an account. A claimant would post the root of the states after each of its 80 or so cranks and
+of the proof's bytes; a challenger names one crank; the claimant opens the two states and the bytes between, and L1 runs that crank: 1.3M units at most, one
+round. The bond has to exceed the challenger's cost and what a false settlement delays, not what it steals, if the vault holds exits for the window. A
+watcher needs the published proof and 30 ms. The window is what is paid: exits wait for it, and it must outlast censorship of one
+transaction and withholding of the data, which a day does and an hour does not clearly do.
+
+### Running a batch
+
+Three actions run on L1, with no proof, take 16.2M units and 57 KB, nearly all of the units 2,400 or so permutations of 12 rounds in software. With
+SIMD-0579 the same run is about 1M units (*estimate*) and the bytes stay: 16 transactions. For a handful of actions no proof is cheaper than that.
+
+## Why a prime field
+
+Most of today's check is products, and three quarters of those evaluate public polynomials. A field whose product costs a sixth to a ninth
+shrinks every one of them, and the openings too. Other hash-based checks on Solana agree: 1.29M and 2.63M units for two circuits at 100 proven bits
+over BabyBear (`blueshift-gg/starkraft`), 1.15M units and 55,815 bytes at 100 bits over a 31-bit field, stated in Lean (`DJBarker87/aspisZK`). Those are
+their authors' figures.
+
+What the last proof has to say is "the binary check accepts": some 35,000 products of `GF(2^192)`, and the hashing of the binary proof. The products were the open
+question, because a carry-less product is foreign to a prime field. `Dsig.LastProof.Arith` is the answer: over the integers,
+
+    a(X) b(X) + q(X) φ(X) + c(X) = v(X) + 2 h(X)
+
+for bits `q` and small carries `h` exactly when `v = a b + c`; the coefficients are far below the prime, so it is one equation in the extension at a
+random point, linear in committed bits on each side of one product.
+
+## The thin thread
+
+A run `V[i+2] = V[i+1] V[i] + c` of `2^k` values of `GF(2^192)` with public ends. It is proved over `F_p[X]/(X^6 - 31)` and opened by WHIR on interleaved words, each round at `2^-128` in the
+proved Johnson regime with 20 bits of grinding (`Plan.plans_sound`), the convention of today's Common128. One transaction checks it.
+
+| Values | Units | Proof | Upload | The products alone on L1, at 1,241 |
+|---|---|---|---|---|
+| 64 | 666,318 | 66,960 B | 19 tx | 0.08M |
+| 256 | 790,433 | 78,480 B | 22 tx | 0.32M |
+| 1,024 | 977,364 | 99,888 B | 28 tx | 1.27M |
+
+* **Lean, proved** (`Dsig/LastProof`): the product identity; the table of bits; both sum-checks against any prover; `accepted_run`: when the checks pass and
+  the opening is true of the committed table, the bits are a run between the public ends, or the coins fell in one of six cases whose shares are bounded and
+  sum to under `2^-170`.
+* **Lean, the program** (`SolanaLift/LastProof`): the field, the transcript, the paths and the whole check as sBPF, assembled and read back by trjitt's loader and verifier.
+* **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover, and the runs above, each with a changed bit in 9 places of the statement and 151 of the proof, all refused.
+
+Not proved: WHIR's soundness over a prime field, which `accepted_run` takes as its opening; that `X^6 - 31` is irreducible; that the public factors the program
+evaluates in closed form are the extensions the theorem names; that the program computes `Accepts` (the assembler's semantics has no system calls yet). The prover is not tuned.
+
+## What is left for the real one
+
+1. The hashing of the binary proof in the same table: 2,500 to 3,600 permutations, about as many cells again as the products. The binary proof should then hash
+   with 12 rounds, which halves it.
+2. Wiring: which value goes where. The binary verifier is already a list of operations that Lean emits; it becomes a fixed committed column, read by a memory
+   argument.
+3. Carries by a lookup instead of seven bits each: a row falls from 3,065 cells to about 800.
+4. `2^27` to `2^28` cells of bits is what makes the prover slow. Point 3, or committing bits by a lattice, is the lever.

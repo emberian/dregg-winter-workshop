@@ -108,6 +108,12 @@ root = "SolanaLiftCell"
 name = "solana-cpi-join"
 root = "SolanaCpiJoin"
 
+# The programs that check a last proof (SolanaLift.LastProof), one for each plan, and what the
+# prover, dsig-v2/crates/dsig-lastproof, reads of it: `solana-lift-last-proof OUT_DIR [K ...]`.
+[[lean_exe]]
+name = "solana-lift-last-proof"
+root = "SolanaLiftLastProof"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"

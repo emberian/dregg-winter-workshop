@@ -1,0 +1,26 @@
+[package]
+name = "dsig-lastproof"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "The prover of the last proof before Solana: runs of products of GF(2^192), proved over a 31-bit prime field for the program Lean writes."
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+rayon = "1"
+sha3 = "0.10"
+
+[dev-dependencies]
+litesvm = "0.18.3"
+solana-account = "4.7"
+solana-compute-budget = "4.3"
+solana-address = { version = ">=2.7.0, <2.9" }
+solana-instruction = "~3.5.0"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-transaction = "4.3"
+
+[profile.dev]
+opt-level = 3
