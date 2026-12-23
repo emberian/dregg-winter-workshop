@@ -250,7 +250,8 @@ private theorem absorbWith_lt_rate (F : KeccakState → KeccakState) :
         exact ih _
     exact hCon (List.range xs.length) (xorByteKs st pos x)
 
-private theorem absorbWith_full_block (F : KeccakState → KeccakState) (xs : List UInt8) (st : KeccakState)
+/-- A full block is xored into the rate and permuted. -/
+theorem absorbWith_full_block (F : KeccakState → KeccakState) (xs : List UInt8) (st : KeccakState)
     (hLen : 136 ≤ xs.length) :
     absorbWith F xs st 0 = absorbWith F (xs.drop 136) (F (xorRate st (fun pos => xs.getD pos 0))) 0 := by
   have hStep : ∀ (k : Nat) (rem : List UInt8) (acc : KeccakState),
@@ -414,7 +415,8 @@ private theorem absorb_eq_blocks (F : KeccakState → KeccakState) (dom : UInt8)
     rw [hX0]
     exact foldl_congr' _ _ _ _ (fun acc b => by rw [padBlockByte_drop msg dom b hge])
 
-private theorem squeezeWith_bytes (F : KeccakState → KeccakState) (st : KeccakState) :
+/-- Bytes squeezed within the rate are the state's bytes. -/
+theorem squeezeWith_bytes (F : KeccakState → KeccakState) (st : KeccakState) :
     ∀ (m pos : Nat), pos + m ≤ 136 →
       squeezeWith F m pos st = (List.range m).map (fun j => stateByte st (pos + j))
   | 0, _, _ => rfl
