@@ -3480,3 +3480,68 @@ fn a_frozen_vault_keeps_the_floors() {
     custom(l.escape(place(&STUCK), home, &data, Some((consent(&owner, &STUCK), run)), None), Unshown::Program);
     assert_eq!(l.svm.get_balance(&l.vault), Some(rent + 700_000));
 }
+
+/// Mainnet's token program is called with the house of its caller named and the digest of what the house does at the end of its data:
+/// alice pays bob in tokens and opens an escrow for him in her house, both or neither.
+#[test]
+fn a_program_and_a_house_in_one_transaction() {
+    use panzk_zkvm::solana_squared::home::{self, Call, ESCROW_OPEN, House, HouseKey, HouseLeg, OWNER, Opening, Turn};
+    const HOUSE: Address = [0xD0; 32];
+    let (u, mallory) = (users(), user(77));
+    let (alice, bob) = (addr(&u.alice), addr(&u.bob));
+    let programs = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
+    // Its bytecode is run: `token` would name the program whose transfers a receiver does by a rule.
+    let programs = Programs { deployed: programs, token: [6; 32], reserved: Reserved::runtime(), rent: panzk_zkvm::sbpf_zk_exec::cpi::RENT };
+    let chain = Chain { id: solana_key(&CHILD), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
+    let mut w = World::default();
+    let of = StepChain { id: solana_key(&CHILD), profile: E80, solana: Some(w.add(chain.clone())), floors: None };
+
+    let images = [
+        of_token(USD_MINT, mint_bytes(1_000)),
+        of_token(ata(&u.alice), token_bytes(&USD_MINT, &alice, 900)),
+        of_token(ata(&mallory), token_bytes(&USD_MINT, &addr(&mallory), 100)),
+        of_token(ata(&u.bob), token_bytes(&USD_MINT, &bob, 0)),
+    ];
+    let key = HouseKey { owner: solana_key(&alice), authors: vec![] };
+    let before = House::new(solana_key(&alice));
+    let named = |h: &House| step::short(&h.commitment());
+    let account = VkAccount { vk: step::wide(&claims::vk_of(&VkDesc::House(key.clone()))), floor: None, commitment: step::wide(&named(&before)), port: vec![(NATIVE, 0)], nonce: 0 };
+    let mut accounts: Vec<_> = images.iter().map(|a| (root_of(&a.pubkey), step_account(a).unwrap())).collect();
+    accounts.push((root_of(&HOUSE), Account::Vk(account)));
+    let ledger = StepLedger::genesis(accounts, &[step::mint_entry(&root_of(&USD_MINT))]).unwrap();
+    let images = images.into_iter().map(|a| (a.pubkey, a)).collect();
+    let mut c = Claiming { b: Batch::new(of.instance(), &ledger), chain, images, proofs: Vec::new() };
+    c.deposit(alice, 100_000);
+    c.deposit(addr(&mallory), 100_000);
+
+    // An escrow of forty thousand lamports from the owner to the second member.
+    let name = [7, 0, 0, 0, 0, 0, 0];
+    let operands = [&[NATIVE, 40_000, 5, 60, OWNER, 2, 0][..], &[0; 7], &[3], &name].concat();
+    let open = Turn { cell: name, caller: OWNER, tag: ESCROW_OPEN, seq: 0, co: 0, operands, under: None, posted: false };
+    let calls = vec![Call::Join(solana_key(&bob)), Call::Turn(open)];
+    let after = before.run(0, &calls, &[]).unwrap().after;
+    let asks = |by: &SigningKey, tokens: u64, calls: &[Call]| {
+        let mut t = token_transfer(by, &u.bob, tokens);
+        t.accounts.push((HOUSE, false, true));
+        t.data.extend(home::digest_of(&solana_key(&HOUSE), calls));
+        [transfer(addr(by), true, HOUSE, 40_000), t]
+    };
+    // The transaction of a message of `by`, in a batch of its own, and what its claims' proofs are held to.
+    let settle = |by: &SigningKey, asked: &[Call], tokens: u64| -> Result<(), String> {
+        let m = message(&c.chain, 1, &addr(by), &asks(by, tokens, asked));
+        let legs = vec![StepLeg { key: root_of(&HOUSE), commitment: named(&after), moves: Moves::lamports(40_000), auth: Auth::Claimed }];
+        let images = message_accounts(&m)?.iter().filter_map(|k| c.images.get(k).cloned()).collect();
+        let (t, evidence, _) = claims::solana_run(&c.chain, m.clone(), vec![by.sign(&m).to_bytes()], images, &Default::default(), legs)?;
+        let mut b = c.b.clone();
+        b.transaction(&t).map_err(|e| format!("{e:?}"))?;
+        let by = Opening::Message { message: m, called: vec![root_of(&HOUSE)] };
+        let leg = HouseLeg { key: key.clone(), before: before.clone(), action: home::Action::Calls { calls: calls.clone(), paid: vec![], by } };
+        claims::discharge(&w, &of, b.claims(), &ClaimBundle { proofs: vec![Proof::House(Box::new(leg)), evidence], pq: None })
+    };
+    settle(&u.alice, &calls, 250).unwrap();
+    // Alice does not have the tokens: the program fails, and there is no transaction for the house to be in.
+    assert!(settle(&u.alice, &calls, 901).is_err());
+    // The message asks for something else, or somebody else asks.
+    assert!(settle(&u.alice, &calls[..1], 250).unwrap_err().contains("does not ask for the calls"));
+    assert!(settle(&mallory, &calls, 50).unwrap_err().contains("does not sign the transaction"));
+}

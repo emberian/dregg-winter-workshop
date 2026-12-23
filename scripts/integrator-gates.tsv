@@ -478,3 +478,6 @@ samasika-book	panzk-zkvm	lib	-	solana_squared::samasika::	light	-	--nocapture
 semvm	panzk-zkvm	lib	-	zolean::hol_to_lean::tests word_ivc::arena::tests	light	-	--nocapture
 prover-ceiling	path:dsig-v2/crates/dsig-lastproof	lib	-	code:: hash:: lanes::	light	-	-
 prover-ceiling	dsig-binfield	lib	-	vector_reductions keccak_batches made_by_parts	light	-	-
+ssq-home	panzk-zkvm	test:solana_squared_home	-	a_wallet_lets	light	-	-
+ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-	-
+ssq-home	panzk-zkvm	lib	-	solana_squared::home::	light	-	-
