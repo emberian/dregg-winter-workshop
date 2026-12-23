@@ -199,6 +199,82 @@ that today shows the 17 constant words are the constants.
 or of a leg: 31.9M bits in a table of `2^25`, which is what `small` has for four actions. Steps up the ledger's tree are 11.5M of them and the hashing 16.7M, so there the tree is
 what is left to make cheaper. Its proof is 243,840 bytes at rate `2^-4`, and is made in 0.4 to 0.5 s. The verifier's work on L1 hardly moves: 60M units.
 
+### A signature is chains: 32 lanes and 279 permutations
+
+Later again that day. The signature of a leg was one of pairs: a lane and three permutations a bit of the digest. It is now one of hash chains
+(`Program`, "One-time signatures"). A one-time key is the digest of the ends of 128 chains, each three steps long. The digest to sign is hashed
+with a salt, which the signer looks for until the 128 base-four digits of the result add up to 234. The signature is the salt and one value of each
+chain, as many steps from the chain's start as the chain's digit; to check it is to walk each value to its chain's end and to hash the ends
+together. A lane of `ssq_sig` does that for four chains, a byte of the message, and the lane of the last byte checks the sum and returns the key.
+
+Both columns here and below are of one tree and one machine: the tree with the pairs is the tree with the chains less that change, so both have
+the trap of one word and the pointer link's combined values, which landed the same afternoon (the lane of a bit is 77 words there, and a step up
+the tree 72).
+
+| Of one signature, in `large` | Pairs | Chains |
+|---|---|---|
+| Lanes of `ssq_sig`, words each | 257 of 77 | 32 of 190 |
+| Their bits | 1.27M | 0.39M |
+| Permutations, and their bits | 771, 2.47M | 279, 0.89M: the salted digest, 150 steps, 128 ends |
+| Pointers and companions of those lanes | 0.12M | 0.05M |
+| The signature in the arena | 2,052 words, 0.13M | 516 words, 0.03M |
+| **Bits of the table** | **3.98M** | **1.37M** |
+| Its bytes, with the path of its one-time key | 16,712 | 4,432 |
+
+Two things fixed the shape, and neither is the digit of sixteen values the estimate above had.
+
+* **A room's counts are fixed** (`SemTileCounts::fits`), so every signature has to cost one number of lanes and of permutations. A checksum's
+  chains, which are what keeps a classical signature of this kind from being walked on, make the steps follow the message. Digits that add up
+  to one number do the same work, and the steps are `3 * 128 - 234 = 150` for every message. The signer pays for it: one salt in about 8,100
+  has that sum.
+* **The book's hash takes two digests and gives one, a permutation a call.** So a signature of `n` digits of base `w` costs `n` permutations to
+  hash its ends and about `n (w - 1) / 2` to walk them, less what the sum can be pushed to: 279 at base four, 435 at base sixteen and 358 at base
+  two for the same search of a salt. In lanes the order is the same: four chains of base four are 190 words, one chain of base sixteen is 241,
+  so 6,080 words a signature against 15,665 (counted with the region compiler before either was proved).
+
+What a second signature under a one-time key shows is in Lean (`Signature`, `sig_once`): two signatures of different messages under one key
+have, on some chain, the second's value before the first's, and its steps reach the first's, so the last of them is an input of the hash,
+written down, for a digest the first signature gave. The test `a_key_that_signs_twice_shows_what_it_kept` finds those chains on real
+signatures, and `the_program_refuses` has the owner's own values at a salt whose digits do not add up: the book and L1's run both refuse them.
+
+Eight threads, one run of each. The instructions are of the whole test, which makes the keys and signs the batch before it proves and verifies
+it; `queue` has no signature in it, and its row is what the making of an account's 1,024 one-time keys alone went down by.
+
+| Room | Actions | All segments | Table | Proof | Instructions | Peak memory |
+|---|---|---|---|---|---|---|
+| `small` | 4 | 15.1M to 7.4M bits | `2^24` to `2^23` | 150,768 B to 137,472 B | 10.5G to 5.8G | 0.39 GB to 0.20 GB |
+| `large` | 28 | 152.8M to 72.1M | `2^28` to `2^27` | 206,224 B to 189,792 B | 56.6G to 29.9G | 3.67 GB to 1.86 GB |
+| `open` | 48 | 160.8M to 80.2M | `2^28` to `2^27` | 233,408 B to 216,872 B | 56.2G to 30.5G | 3.67 GB to 1.85 GB |
+| `claims` | 50 | 100.9M to 61.9M | `2^27` to `2^26` | 235,008 B to 223,440 B | 33.7G to 18.0G | 1.87 GB to 1.41 GB |
+| `huge` | 108 | 627.4M to 297.0M | `2^30` to `2^29` | 275,400 B to 253,792 B | 81.7G to 46.7G | 4.11 GB to 2.36 GB |
+| `queue` | 38 | 29.6M | `2^25` | 200,264 B to 199,720 B | 10.3G to 8.0G | 0.23 GB |
+
+Every room with signatures lost a power of two. `large` is 5.0M bits over `2^26`.
+
+**What a table holds.** The test `what_a_table_holds` lays out rooms of one tick, one deposit, one exit and `t` transactions with three signed
+legs to two of them, the proportions of `small`, and finds the largest whose table is no more than each power of two. No proof is made.
+
+| Table | Pairs: transactions, signed legs, actions | Chains |
+|---|---|---|
+| `2^24` | 2, 3, 4 | 5, 7, 7 |
+| `2^25` | 4, 6, 6 | 9, 13, 11 |
+| `2^26` | 9, 13, 11 | 19, 28, 21 |
+| `2^27` | 18, 27, 20 | 39, 58, 41 |
+| `2^28` | 37, 55, 39 | 79, 118, 81 |
+
+A table holds what one of twice its size held. A signed leg with its share of a transaction is 2.25M bits now, of which the signature is 1.37M;
+the `queue` room's 38 actions without a signature are still in the `2^25` that holds 11 with them.
+
+The signatures are 59% of `large`'s segments where they were 81%, and what is far from its floor has moved with them:
+
+* **Whole states of a permutation** are 61% of `large`'s segments, 43.9M bits. A call's eight words in and four out are 768 bits of the 3,200
+  committed: with those alone a signature's hashing is 0.21M bits where it is 0.89M, and `large` is under `2^26` (*estimate*).
+* **A permutation an end.** 128 of a signature's 279 permutations fold the ends of its chains into the key, one end a call. A call that
+  absorbed four digests, which a block of 136 bytes has room for, would make them 43 (*estimate*).
+* **The ledger's tree.** In `large` the climbs are 2,156 lanes of `ssq_climb`, and 5,067 permutations are not a signature's: for each leg 70
+  lanes and 163 permutations, 0.84M bits. The climb from a one-time key to the account's key hashes one value twice a level (`climbM` of the key
+  and the key), because the region that climbs writes a new root beside the old one; a climb that only reads would save ten permutations a leg.
+
 ## The last proof
 
 The thin thread at 32,768 products (`dsig-lastproof`, plan `k = 15`): **143,304 bytes**, every one of them placed by the plan.
