@@ -449,6 +449,11 @@ fn prove_call(called: &Called, claim: &Claim, inst: &Root, chain: &Digest, acc: 
     Ok(HiddenCall { run, claims, link })
 }
 
+/// The seed of the proofs of call `i`, and of the salt in its run's digest. No two calls have one, or two equal calls would show as such.
+fn call_seed(seed: &[u8; 32], i: usize) -> [u8; 32] {
+    bytes(&short(&digest50(b"solana-squared.private-call/v1", &[seed, &(i as u64).to_le_bytes()])))
+}
+
 /// Close a batch of the private child `of`: the parts of its leg, and the ledger after it. `called` are the calls its claims are of, in
 /// order. The leg's `pays` are the batch's exits, whose recipients the child's users signed.
 #[allow(clippy::too_many_arguments)]
@@ -463,9 +468,7 @@ pub fn prove(
     let mut calls = Vec::new();
     let mut acc = ZERO;
     for (i, (c, claim)) in called.iter().zip(&claims).enumerate() {
-        let mut s = seed;
-        s[0] ^= i as u8 + 1;
-        let c = prove_call(c, claim, &inst, &chain, acc, of.profile, s)?;
+        let c = prove_call(c, claim, &inst, &chain, acc, of.profile, call_seed(&seed, i))?;
         acc = c.claims;
         calls.push(c);
     }
@@ -481,4 +484,15 @@ pub fn account(app: &App, data: &Data) -> super::Account {
         port.push((data[2], data[1] as i128));
     }
     super::Account::Vk(super::VkAccount { vk: wide(&app.vk()), floor: None, commitment: wide(&step::chain(data.as_chunks::<4>().0)), port, nonce: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_two_calls_have_a_seed() {
+        let seeds: std::collections::BTreeSet<_> = (0..600).map(|i| call_seed(&[7; 32], i)).chain([[7; 32]]).collect();
+        assert_eq!(seeds.len(), 601);
+    }
 }

@@ -746,7 +746,7 @@ fn read_guarded(g: &GuardedLeg, pins: &Pins, me: &Account) -> Result<Read, Strin
 fn read_order(o: &Order, pins: &Pins, me: &Account) -> Result<Read, String> {
     let words = [o.asset.0, o.sell as u64, o.amount.0, o.least.0, o.fee.0, o.until.0, o.nonce.0].map(u64::to_le_bytes).concat();
     let inst = pinned(pins.instance, "instance name")?;
-    let digest = digest50(b"solana-squared.order/v1", &[&solana_key(&inst.0), &o.pool.0, &solana_key(&o.owner.0), &words]);
+    let digest = digest50(b"solana-squared.pool-order/v1", &[&solana_key(&inst.0), &o.pool.0, &solana_key(&o.owner.0), &words]);
     let (give, want) = if o.sell { (o.asset.0, 0) } else { (0, o.asset.0) };
     let mut effects = vec![
         info("Account", account(&solana_key(&o.owner.0), &me.public_key.0)),

@@ -300,7 +300,7 @@ impl Order {
     fn digest(&self, ledger: &Digest, owner: &Key, nonce: u64) -> Digest {
         let words = [self.asset, self.ask.sell as u64, self.ask.amount, self.ask.least, self.fee, self.until, nonce];
         let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        digest50(b"solana-squared.order/v1", &[ledger, &self.pool, owner, &words])
+        digest50(b"solana-squared.pool-order/v1", &[ledger, &self.pool, owner, &words])
     }
 
     /// What the owner of `owner` signs for the step ledger `inst`.
