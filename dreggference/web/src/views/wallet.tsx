@@ -9,7 +9,7 @@ import { about, ago, base58, decimal, plainly, said, short, sol, some, units } f
 import type { Session } from "../session";
 import { Code2D, Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Seen, askFor, linkTo } from "./links";
-import { Connected, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 type Way = "send" | "add" | "withdraw" | "request";
 const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"]];
@@ -129,8 +129,8 @@ function Add(p: { chain: Chain; session: Session }) {
     <Show when={solana.outside()} fallback={<PickWallet session={session} quiet name={w => "Connect " + w} />}>
       <form class="form" onInput={from.clear} onSubmit={e => { e.preventDefault(); void from.start(); }}><Connected session={session} />
         <Show when={balance() === 0n}><p class="fine">It has no SOL on Devnet. <a href="https://faucet.solana.com" target="_blank" rel="noopener">Solana's faucet</a> gives some.</p></Show>
-        <Amount value={amount()} set={setAmount} most={most(balance())} /><Go of={from} name="Add it" busy="Waiting for your wallet and Solana…" /></form></Show>
-    <p class="fine">Your wallet shows you a transaction on Devnet, with a fee of {sol(FEE)}. <Show when={rent()}>{r => <>Solana also keeps {sol(r().record)} until the deposit has settled, and then returns it. </>}</Show>If the wallet warns that it cannot simulate it, switch the wallet to Devnet.</p>
+        <Amount value={amount()} set={setAmount} most={most(balance())} /><DevnetFirst session={session} chain={chain} /><Go of={from} name="Add it" busy="Waiting for your wallet and Solana…" /></form></Show>
+    <p class="fine">Your wallet shows you a transaction on Devnet, with a fee of {sol(FEE)}. <Show when={rent()}>{r => <>Solana also keeps {sol(r().record)} until the deposit has settled, and then returns it. </>}</Show></p>
     <Show when={!had()}><h3>Free test SOL</h3>
       <Switch fallback={<p class="empty">Asking the faucet…</p>}>
         <Match when={bad(offer())}>{e => <p class="empty">The faucet does not answer: {e()} <button type="button" class="text" onClick={() => void askAgain()}>Try again</button></p>}</Match>

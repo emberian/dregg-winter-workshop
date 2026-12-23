@@ -62,6 +62,7 @@ button.text { min-height: 0; padding: 0; border: 0; background: none; color: var
 .text :is(ul, ol) { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
 .text > h3 { margin: 20px 0 4px; font-size: 15px; }
 .text > h3 + p { margin-top: 0; }
+.before { margin: 0; padding: 12px; border: 1px solid var(--wait); border-radius: 7px; font-size: 14px; }
 .standing { margin: 8px 0 0; padding-left: 12px; border-left: 2px solid var(--line); color: var(--soft); font-size: 14px; }
 .nest { margin: 16px 0; font-size: 14px; }
 .nest div { margin-top: 8px; padding: 12px; border: 1px solid var(--soft); border-radius: 8px; background: var(--sheet); }

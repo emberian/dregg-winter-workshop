@@ -7,7 +7,7 @@ import { about, said, short, sol, units } from "../format";
 import type { Session } from "../session";
 import { Field, Go, doing } from "../ui";
 import { Seen, askedFor } from "./links";
-import { Connected, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Connected, DevnetFirst, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 /** Somebody was sent a link. */
 export function Take(p: { chain: Chain; session: Session; seed: string }) {
@@ -63,6 +63,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
         <Show when={session.solana.outside()} fallback={<PickWallet session={session} name={w => "Connect " + w} />}>
           <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Connected session={session} />
             <Show when={!lamports()}><Field name="Amount" unit="SOL" value={typed()} set={setTyped} numeric help={most() !== undefined ? `Up to ${sol(most()!)}` : undefined} /></Show>
+            <DevnetFirst session={session} chain={chain} />
             <Go of={go} name={lamports() ? `Pay ${sol(lamports()!)}` : "Pay"} busy="Waiting for your wallet and Solana…" /></form></Show>
       </Match>
     </Switch>

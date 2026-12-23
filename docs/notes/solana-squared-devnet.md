@@ -82,6 +82,11 @@ share a batch, and the more batches wait for L1, the longer the next one takes i
 faucet pay an account once. One address has 200 looks in ten seconds, 20 actions in ten minutes, 3 requests to the faucet a day and 4 sockets; all addresses
 together have 60 actions a minute. The faucet pays 50 accounts a day.
 
+**What the faucet's process also does.** It has L1 pay out every lamport that a batch pays, as soon as that has settled, so whoever withdraws may close the page. An exit costs it 5,000 lamports,
+which is what the exit cost its owner. When it starts it looks back over 64 batches. Accounts and calls it leaves alone: landing an account costs its rent.
+And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's provider, for `api.devnet.solana.com` refuses everybody at times. Nine methods and no others, 40 calls in ten seconds for one address and
+100,000 a day for all. Wallets ask the public server first. So a stranger can use up the day's calls, and then has the public server like everybody else.
+
 **What a stranger cannot.** Reach `/peer`, `/rpc`, the provers' paths, the members, or a file of the machine: the front answers 404 to what it does not
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
@@ -155,6 +160,7 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 | The program, 1,028,856 bytes | 2.65 SOL of rent |
 | The sealed key (124,600 bytes) and its circuits (64,320), once for a payer | 0.49 SOL of rent |
 | A batch, whatever is in it | 182 transactions, 73.1 million units, 920,000 to 945,000 lamports of fees, 4.6 seconds |
+| The same on the public vault, seven batches at `105842650` | 154 transactions, 65.3 million units, 793,000 lamports; 15 batches settled in 4.0 to 6.2 seconds |
 | A deposit; an exit claimed | 10,919 units; 3,998 |
 
 **Where the 4.6 seconds go.** The median of 36 batches one after another, on a vault of the measurement's own (program `7f5ETd2ix4zGu9ARFe7KQTedrTKA7KM9MPoWSth3fkem`);

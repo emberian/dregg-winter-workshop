@@ -61,3 +61,8 @@ export function toPayIn(n: bigint | undefined, has: bigint, r: Rent): bigint {
 
 export const Connected = (p: { session: Session }) => <Show when={p.session.solana.outside()}>{o => <span class="with"><img src={o().icon} width="18" height="18" alt="" />{o().name} <span class="mono">{short(o().address, 4, 4)}</span>
   <button type="button" class="text" onClick={() => p.session.solana.leave()}>Disconnect</button></span>}</Show>;
+
+/** What somebody has to do in their wallet before it takes a transaction for Devnet. Wallets look at mainnet, where it makes no sense, and then warn or refuse. */
+export const DevnetFirst = (p: { session: Session; chain: Chain }) => <Show when={p.chain.network()?.rpc.includes("devnet") && p.session.solana.outside()}>{o => <p class="before">
+  <Show when={o().name === "Phantom"} fallback={<><strong>Set {o().name} to Devnet first.</strong> On mainnet it warns that the transaction is unsafe, or refuses it.</>}>
+    <strong>Turn on Testnet Mode in Phantom first:</strong> Settings, Developer Settings, Testnet Mode. Then connect again here. Without it Phantom checks the transaction on mainnet and calls it unsafe.</Show></p>}</Show>;
