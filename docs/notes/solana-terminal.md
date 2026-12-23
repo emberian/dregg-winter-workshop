@@ -277,15 +277,6 @@ custody effects. In particular it must close deferred opening claims.
   bytes. For this relation prioritize a different opening schedule and
   measure the security implications alongside bytes. The native SOL
   row proof cannot be substituted for a Token-2022 receipt.
-* The [PikkuFold rehearsal](solana-workloads.md) achieved five packets
-  through append and inclusion for one dense Everyday80 example. Its
-  checkpoint signer remains trusted. Replacing the expensive decision
-  with that signature would change who may move the money.
-
-One additional control is a public predicate. Where the user explicitly
-permits revealing the relation and inputs, a separately pinned Lair
-policy can evaluate them directly. A private payment does not gain that
-permission merely because public execution is cheap.
 
 ## Cross-chain boundary
 

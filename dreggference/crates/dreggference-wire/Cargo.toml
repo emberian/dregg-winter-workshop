@@ -47,6 +47,10 @@ pq-sign = ["alloc", "dep:dsig-mldsa"]
 opcount = ["std", "dsig-solana-wire/opcount"]
 
 [[example]]
+name = "evm_vault_fixture"
+required-features = ["std"]
+
+[[example]]
 name = "evm_fixtures"
 required-features = ["std"]
 

@@ -162,7 +162,7 @@ The Manual has no Dark-PoUW chapter; ch14 mentions only a local helper binary.
 
 | Item | Class | Number | Evidence |
 |---|---|---|---|
-| Solana JoinSplit, Banked key | measured (LiteSVM) + test `joinsplit_d12_banked` | 39,229,704 CU, proof 268,890 B | `docs/notes/solana-workloads.md:185` |
+| Solana JoinSplit, Banked key | measured (LiteSVM) + test `joinsplit_d12_banked` | 39,229,704 CU, proof 268,890 B | `docs/notes/solana-workloads.md:146` |
 | EVM S03 salted transfer | measured | 11,909,423 gas | `docs/notes/p3-salted-delivery.md:40-43` |
 | `saltedDelivery_refines`, `paymentVault_refines` | theorem about the emitted bytecode | | `dreggference/lean/Dreggference/Evm/NativePayment.lean:353-405` |
 | Voice, escrow, capability cells | theorem about the compiled circuits | escrow 22,322 rows | `panzk/lean/PanZk/Bushel/{VoiceCell,EscrowCell,CapCell}.lean` |

@@ -323,7 +323,7 @@ pub enum DreggError {
     CoReceiptAtomicPairMissing = 100,
     /// Retired with opcodes `99` and `100`. Kept so that the number is not used again.
     CoReceiptMmrLinkFailed = 101,
-    /// `PQVERF02` receipt or `PQMMRA02` link security tier is strictly below the pool's minimum required tier (`Standard128`).
+    /// `PQVERF02` receipt security tier is strictly below the pool's minimum required tier (`Standard128`).
     ZkTierDowngrade = 102,
     /// `INIT_POOL5` verifying-key digests are zero or not pairwise distinct (one circuit's
     /// receipts would be accepted as another statement's).

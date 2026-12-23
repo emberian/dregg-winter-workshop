@@ -67,7 +67,6 @@ Sizes fixed by constants in the source.
 | `CLAIM_PQ_TAB_TICKS` body | `36 B` | `ClaimPqTabArgs::LEN` |
 | `OPEN_ANON_POOL_TAB` body | `325 B` | `OpenAnonPoolTabArgs::BODY_LEN` (`201 + 92 + 32`) |
 | `DRGPOOL4` anonymous-pool state | `9,942 B` | `ANON_POOL_STATE_LEN` |
-| `PQMMRA02` statement-MMR accumulator | `1,680 B` | `MMR_BYTES`; includes `authority[32]`, `pinned_vk_digest[32]`, 32 peaks and a 16-entry recent ring |
 | `dsig-solana-sbf` proof payload ceiling | `640 KiB` (`655,360 B`) | `MAX_PROOF_BYTES` |
 | `StreamReceipt` | `232 B` | `StreamReceipt::LEN` |
 | Query authorization message | `135 B` | `QAUTH_MESSAGE_LEN` |

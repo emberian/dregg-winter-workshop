@@ -213,7 +213,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
             max_timestamp: notarized_at + 300,
         },
     };
-    // The order links no `PQMMRA02` proof (no verifying key proves a pqtlsn fact on chain): the
+    // The order links no proof (no verifying key proves a pqtlsn fact on chain): the
     // fiat condition is the CoReceipt's `PqTlsnFact` pin below, which names the order by its id.
     let (maker_fill_secret, maker_nonce) = maker.derive_unlinkable_order_secrets(1).unwrap();
     let maker_terms = ShieldedCoReceiptTerms {

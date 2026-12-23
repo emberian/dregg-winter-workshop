@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Client & Solver SDK for `DRGPOOL5` multi-asset shielded notes, cancel and
 //! reclaim of `CoReceipt` orders (`CANCEL_OR_RECLAIM_CORECEIPT`),
-//! `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` bus-port linking, and gasless `Pool5JoinSplit`
-//! relayer execution (`EXECUTE_POOL5_JOINSPLIT`).
+//! and gasless `Pool5JoinSplit` relayer execution (`EXECUTE_POOL5_JOINSPLIT`).
 
 use dreggference_wire::anon_pool::SEED_POOL_NULLIFIER;
 use dreggference_wire::coreceipt_flash::{
-    CancelOrReclaimCoReceiptArgs, DepositPool5NoteArgs, InitPool5Args, LinkedMmrLinkArgs,
-    SettleOrRefundPool5PayWordArgs, SpendPool5PrivateArgs, MAX_MMR_SIBLINGS,
+    CancelOrReclaimCoReceiptArgs, DepositPool5NoteArgs, InitPool5Args,
+    SettleOrRefundPool5PayWordArgs, SpendPool5PrivateArgs,
 };
 use dreggference_wire::pool5::{SEED_POOL5, SEED_POOL5_TOKEN_VAULT, SEED_POOL5_VAULT};
 use dreggference_wire::pool5_joinsplit::ExecutePool5JoinSplitArgs;
@@ -17,9 +16,6 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
 use crate::config_pda;
-
-/// Canonical `dsig-solana-sbf` `StatementMmrAccumulator` PDA seed (`"pq-zk-mmr"`).
-pub const ZK_MMR_SEED: &[u8] = b"pq-zk-mmr";
 
 /// PDA of a `DRGPOOL5` multi-asset 4-ary pool account: `[SEED_POOL5, pool_id]`.
 pub fn pool5_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
@@ -59,20 +55,6 @@ pub fn pool5_nullifier_pda(
     nullifier: &[u8; 32],
 ) -> (Address, u8) {
     Address::find_program_address(&[SEED_POOL_NULLIFIER, pool_id, nullifier], program_id)
-}
-
-/// Canonical `PQMMRA02` `StatementMmrAccumulator` PDA in `zk_verifier_program`:
-/// `[b"pq-zk-mmr", authority, namespace, pinned_vk_digest]`.
-pub fn zk_mmr_pda(
-    zk_verifier_program: &Address,
-    authority: &Address,
-    namespace: &[u8; 32],
-    pinned_vk_digest: &[u8; 32],
-) -> (Address, u8) {
-    Address::find_program_address(
-        &[ZK_MMR_SEED, authority.as_ref(), namespace, pinned_vk_digest],
-        zk_verifier_program,
-    )
 }
 
 /// Build `INIT_POOL5` (opcode `96`).
@@ -419,23 +401,6 @@ pub fn ix_execute_pool5_rfq(
     accounts.push(AccountMeta::new_readonly(system_program::ID, false));
     accounts.push(pool5_ledger_meta(program_id, pool_id));
     Some(Instruction { program_id: *program_id, accounts, data })
-}
-
-/// Build standalone `dsig-solana-sbf` `OP_VERIFY_MMR_INCLUSION` instruction bound to
-/// `bus_port_commit` (`C_bus`).
-pub fn ix_verify_mmr_bus_link(
-    zk_verifier_program: &Address,
-    mmr_pda: &Address,
-    link: &LinkedMmrLinkArgs,
-    bus_port_commit: &[u8; 32],
-) -> Option<Instruction> {
-    let mut buf = [0u8; 1 + 76 + MAX_MMR_SIBLINGS * 32];
-    let len = link.encode_mmr_verify_ix(bus_port_commit, &mut buf)?;
-    Some(Instruction {
-        program_id: *zk_verifier_program,
-        accounts: vec![AccountMeta::new_readonly(*mmr_pda, false)],
-        data: buf[..len].to_vec(),
-    })
 }
 
 #[cfg(test)]

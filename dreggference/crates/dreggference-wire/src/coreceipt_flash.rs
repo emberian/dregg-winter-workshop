@@ -199,21 +199,10 @@ pub const CORECEIPT_CANCEL_BIND_DOMAIN: &[u8; 18] = b"DRGCOREC/CANCEL/v1";
 
 /// Schema ID for linking a `CoReceipt` fill witness `(sell_mint, buy_mint, sold, min_buy, expiry)`.
 pub const SCHEMA_CORECEIPT_FILL_V1: u64 = 1;
-/// Schema ID for linking a proof-carrying `.zolean` (`ZLTHM01`) theorem ZKP via `PQMMRA02`.
+/// Schema ID for linking a proof-carrying `.zolean` (`ZLTHM01`) theorem ZKP.
 pub const SCHEMA_ZOLEAN_THEOREM_V1: u64 = 2;
-/// Schema ID for linking a `pqtlsn` HTTPS-attested oracle fact via `PQMMRA02`.
+/// Schema ID for linking a `pqtlsn` HTTPS-attested oracle fact.
 pub const SCHEMA_PQTLSN_ORACLE_V1: u64 = 3;
-
-/// `dsig-solana-sbf` opcode `OP_VERIFY_MMR_INCLUSION` (`11`).
-pub const ZK_OP_VERIFY_MMR_INCLUSION: u8 = 11;
-/// `dsig-solana-sbf` `StatementMmrAccumulator` account magic (`"PQMMRA02"`).
-pub const ZK_MMR_MAGIC: [u8; 8] = *b"PQMMRA02";
-/// `dsig-solana-sbf` `StatementMmrAccumulator` fixed byte length (`1,680 B`).
-pub const ZK_MMR_BYTES: usize = 1_680;
-/// `dsig-solana-sbf` `StatementMmrAccumulator` `pinned_vk_digest` offset (`72`).
-pub const ZK_MMR_PINNED_VK_OFF: usize = 72;
-/// Maximum MMR mountain-peak siblings (`32`, covering up to `2^32` statements).
-pub const MAX_MMR_SIBLINGS: usize = 32;
 
 /// Owner cancel mode (`now_slot <= expiry_slot`, instant private override via `owner_root`).
 pub const CANCEL_MODE_OWNER_CANCEL: u8 = 0;
@@ -262,7 +251,7 @@ impl From<Pool5Error> for CoReceiptFlashError {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Salted `32 B` `DRGLINK/BUS/v1` Multi-ZKP Bus-Port Commitments & `PQMMRA02` Linking
+// Salted `32 B` `DRGLINK/BUS/v1` Multi-ZKP Bus-Port Commitments
 // -------------------------------------------------------------------------------------------------
 
 /// Compute the salted `32 B` `DRGLINK/BUS/v1` multi-ZKP port commitment (`0 B` heap for payloads
@@ -293,197 +282,14 @@ pub fn bus_port_commitment(schema_id: u64, payload: &[u8], r_bus: &[u8; 32]) -> 
     Some(out)
 }
 
-/// Canonical `8`-word (`82 B`) public I/O block of a linked `.zolean` or `pqtlsn` proof in
-/// `PQMMRA02`: words `0..4` hold `linked_context_digest` (e.g., `zlface_digest` / goal commitment
-/// or notarized server SPKI digest), and words `4..8` hold the shared salted `32 B`
-/// `bus_port_commit` (`C_bus`).
-pub fn linked_bus_public_io(
-    linked_context_digest: &[u8; 32],
-    bus_port_commit: &[u8; 32],
-) -> [u8; 2 + 10 * 8] {
-    let mut out = [0u8; 82];
-    out[0..2].copy_from_slice(&8u16.to_le_bytes());
-    for (k, src) in [linked_context_digest, bus_port_commit].into_iter().enumerate() {
-        for i in 0..4 {
-            let w_idx = (4 * k + i) as u16;
-            let at = 2 + 10 * usize::from(w_idx);
-            out[at..at + 2].copy_from_slice(&w_idx.to_le_bytes());
-            out[at + 2..at + 10].copy_from_slice(&src[8 * i..8 * i + 8]);
-        }
-    }
-    out
-}
-
-/// Canonical `PQMMRA02` `statements_root` reconstructed from `(linked_context_digest,
-/// bus_port_commit)`: `keccak256(1_le16 || keccak256(linked_bus_public_io(...)))`.
-///
-/// Reconstructing this root before `OP_VERIFY_MMR_INCLUSION` forces the linked `.zolean` / `pqtlsn` proof in
-/// `PQMMRA02` to commit to the **exact same `32 B` `C_bus`** as the `CoReceipt` fill proof.
-pub fn linked_bus_statements_root(
-    linked_context_digest: &[u8; 32],
-    bus_port_commit: &[u8; 32],
-) -> [u8; 32] {
-    let pio = linked_bus_public_io(linked_context_digest, bus_port_commit);
-    let mut buf = [0u8; 2 + 32];
-    buf[0..2].copy_from_slice(&1u16.to_le_bytes());
-    buf[2..34].copy_from_slice(&keccak256_hash(&pio));
-    keccak256_hash(&buf)
-}
-
-/// Zero-alloc witness linking one `PQMMRA02` (`StatementMmrAccumulator`) verified statement
-/// (`.zolean` theorem or `pqtlsn` oracle fact) to a `CoReceipt` fill via `bus_port_commit` (`C_bus`).
-///
-/// Setting `num_siblings == 0` uses the `< 1,000 CU` `PQMMRA02` `recent_ring` fast path!
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinkedMmrLinkArgs {
-    pub leaf_index: u64,
-    pub vk_digest: [u8; 32],
-    pub linked_context_digest: [u8; 32],
-    pub batch_count: u16,
-    pub security_tier: u8,
-    pub num_siblings: u8,
-    pub siblings: [[u8; 32]; MAX_MMR_SIBLINGS],
-}
-
-impl LinkedMmrLinkArgs {
-    pub const FIXED_LEN: usize = 8 + 32 + 32 + 2 + 1 + 1; // 76 B before siblings
-
-    pub fn encoded_len(&self) -> usize {
-        Self::FIXED_LEN + usize::from(self.num_siblings) * 32
-    }
-
-    pub fn encode_into(&self, dst: &mut [u8]) -> Option<usize> {
-        let ns = usize::from(self.num_siblings);
-        if ns > MAX_MMR_SIBLINGS {
-            return None;
-        }
-        let len = Self::FIXED_LEN + ns * 32;
-        if dst.len() < len {
-            return None;
-        }
-        dst[0..8].copy_from_slice(&self.leaf_index.to_le_bytes());
-        dst[8..40].copy_from_slice(&self.vk_digest);
-        dst[40..72].copy_from_slice(&self.linked_context_digest);
-        dst[72..74].copy_from_slice(&self.batch_count.to_le_bytes());
-        dst[74] = self.security_tier;
-        dst[75] = self.num_siblings;
-        for i in 0..ns {
-            let off = Self::FIXED_LEN + i * 32;
-            dst[off..off + 32].copy_from_slice(&self.siblings[i]);
-        }
-        Some(len)
-    }
-
-    pub fn decode(src: &[u8]) -> Option<(Self, usize)> {
-        if src.len() < Self::FIXED_LEN {
-            return None;
-        }
-        let num_siblings = src[75];
-        let ns = usize::from(num_siblings);
-        if ns > MAX_MMR_SIBLINGS {
-            return None;
-        }
-        let len = Self::FIXED_LEN + ns * 32;
-        if src.len() < len {
-            return None;
-        }
-        let mut siblings = [[0u8; 32]; MAX_MMR_SIBLINGS];
-        for i in 0..ns {
-            let off = Self::FIXED_LEN + i * 32;
-            siblings[i] = *arr32(src, off);
-        }
-        Some((
-            Self {
-                leaf_index: u64::from_le_bytes(src[0..8].try_into().ok()?),
-                vk_digest: *arr32(src, 8),
-                linked_context_digest: *arr32(src, 40),
-                batch_count: u16::from_le_bytes(src[72..74].try_into().ok()?),
-                security_tier: src[74],
-                num_siblings,
-                siblings,
-            },
-            len,
-        ))
-    }
-
-    /// Encode the exact `dsig-solana-sbf` `OP_VERIFY_MMR_INCLUSION` CPI instruction data
-    /// (`77 + 32 * num_siblings` bytes) binding `statements_root` to `bus_port_commit`.
-    pub fn encode_mmr_verify_ix(&self, bus_port_commit: &[u8; 32], dst: &mut [u8]) -> Option<usize> {
-        let ns = usize::from(self.num_siblings);
-        let valid_tier =
-            self.security_tier == ZK_RECEIPT_TIER || self.security_tier == ZK_RECEIPT_TIER_STANDARD128;
-        if ns > MAX_MMR_SIBLINGS || self.batch_count == 0 || !valid_tier {
-            return None;
-        }
-        let len = 1 + 76 + ns * 32;
-        if dst.len() < len {
-            return None;
-        }
-        let stmts_root = linked_bus_statements_root(&self.linked_context_digest, bus_port_commit);
-        dst[0] = ZK_OP_VERIFY_MMR_INCLUSION;
-        dst[1..9].copy_from_slice(&self.leaf_index.to_le_bytes());
-        dst[9..41].copy_from_slice(&self.vk_digest);
-        dst[41..73].copy_from_slice(&stmts_root);
-        dst[73..75].copy_from_slice(&self.batch_count.to_le_bytes());
-        dst[75] = self.security_tier;
-        dst[76] = self.num_siblings;
-        for i in 0..ns {
-            let off = 77 + i * 32;
-            dst[off..off + 32].copy_from_slice(&self.siblings[i]);
-        }
-        Some(len)
-    }
-
-    /// Zero-copy encoder from a raw encoded [`LinkedMmrLinkArgs`] slice directly into an
-    /// `OP_VERIFY_MMR_INCLUSION` CPI buffer (avoiding a `1 KiB` `siblings` stack copy on SBF).
-    /// Returns `(vk_digest, linked_context_digest, security_tier, written_len)`.
-    pub fn encode_mmr_verify_ix_from_raw(
-        raw: &[u8],
-        bus_port_commit: &[u8; 32],
-        dst: &mut [u8],
-    ) -> Option<([u8; 32], [u8; 32], u8, usize)> {
-        if raw.len() < Self::FIXED_LEN {
-            return None;
-        }
-        let num_siblings = raw[75];
-        let ns = usize::from(num_siblings);
-        if ns > MAX_MMR_SIBLINGS || raw.len() != Self::FIXED_LEN + ns * 32 {
-            return None;
-        }
-        let batch_count = u16::from_le_bytes(raw[72..74].try_into().ok()?);
-        let security_tier = raw[74];
-        let valid_tier =
-            security_tier == ZK_RECEIPT_TIER || security_tier == ZK_RECEIPT_TIER_STANDARD128;
-        if batch_count == 0 || !valid_tier {
-            return None;
-        }
-        let len = 1 + 76 + ns * 32;
-        if dst.len() < len {
-            return None;
-        }
-        let vk_digest = *arr32(raw, 8);
-        let linked_context_digest = *arr32(raw, 40);
-        let stmts_root = linked_bus_statements_root(&linked_context_digest, bus_port_commit);
-        dst[0] = ZK_OP_VERIFY_MMR_INCLUSION;
-        dst[1..9].copy_from_slice(&raw[0..8]); // leaf_index
-        dst[9..41].copy_from_slice(&vk_digest);
-        dst[41..73].copy_from_slice(&stmts_root);
-        dst[73..75].copy_from_slice(&raw[72..74]); // batch_count
-        dst[75] = security_tier;
-        dst[76] = num_siblings;
-        dst[77..len].copy_from_slice(&raw[Self::FIXED_LEN..]);
-        Some((vk_digest, linked_context_digest, security_tier, len))
-    }
-}
-
 // -------------------------------------------------------------------------------------------------
 // Rolling Partial-Fill `ShieldedCoReceiptTerms` & `PartialFillCoReceipt`
 // -------------------------------------------------------------------------------------------------
 
 /// Immutable order & predicate terms committed inside a `ShieldedCoReceipt` note's `app_tag`
 /// (`DRGCOREC/v1`). Supports fixed limits, linear Dutch auctions, anti-dust `min_lot`, rolling
-/// partial fills (`0 < sold <= rem_sell`), instant private owner cancel, post-expiry owner reclaim,
-/// and optional `PQMMRA02` `.zolean` / `pqtlsn` theorem linking!
+/// partial fills (`0 < sold <= rem_sell`), instant private owner cancel and post-expiry owner
+/// reclaim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShieldedCoReceiptTerms {
     pub sell_mint: [u8; 32],
@@ -499,9 +305,10 @@ pub struct ShieldedCoReceiptTerms {
     pub receive_precommit: [u8; 32],
     /// Maker's two-branch `DRGOWN/v1` `owner_root` (overrides for private cancel / post-expiry reclaim).
     pub owner_root: [u8; 32],
-    /// Optional pinned `.zolean` theorem / `pqtlsn` oracle VK required via `PQMMRA02` (`[0; 32]` = none).
+    /// Verifying key of a proof the maker links to the order (`[0; 32]` = none). `app_tag` commits to
+    /// it; no instruction checks such a proof.
     pub predicate_vk_digest: [u8; 32],
-    /// Pinned context digest for the required `PQMMRA02` theorem/oracle (`[0; 32]` when no link).
+    /// Context digest of the linked proof (`[0; 32]` exactly when `predicate_vk_digest` is).
     pub linked_context_digest: [u8; 32],
     pub nonce: [u8; 32],
 }
@@ -534,11 +341,6 @@ impl ShieldedCoReceiptTerms {
             return Err(CoReceiptFlashError::InvalidTerms);
         }
         Ok(())
-    }
-
-    #[inline]
-    pub fn requires_mmr_link(&self) -> bool {
-        !is_zero_32(&self.predicate_vk_digest)
     }
 
     pub fn encode(&self) -> [u8; Self::LEN] {
@@ -2117,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn bus_port_link_and_mmr_verify_ix_bind_shared_witness_salted() {
+    fn bus_port_commitment_binds_witness_and_salt() {
         let r_bus = [0x9Au8; 32];
         let r_bus_2 = [0x9Bu8; 32];
         let p1 = coreceipt_fill_bus_words_80b(&[1; 32], &[2; 32], 500, 900);
@@ -2130,28 +1932,6 @@ mod tests {
         assert_ne!(c1, c_diff_salt);
         assert_ne!(c1, c_diff_amt);
         assert!(bus_port_commitment(SCHEMA_ZOLEAN_THEOREM_V1, b"x", &[0u8; 32]).is_none());
-
-        let link = LinkedMmrLinkArgs {
-            leaf_index: 7,
-            vk_digest: [0x42; 32],
-            linked_context_digest: [0x55; 32],
-            batch_count: 1,
-            security_tier: ZK_RECEIPT_TIER,
-            num_siblings: 0,
-            siblings: [[0u8; 32]; MAX_MMR_SIBLINGS],
-        };
-        let mut ix_buf = [0u8; 1 + 76 + 32 * MAX_MMR_SIBLINGS];
-        let n = link.encode_mmr_verify_ix(&c1, &mut ix_buf).unwrap();
-        assert_eq!(n, 77);
-        assert_eq!(ix_buf[0], ZK_OP_VERIFY_MMR_INCLUSION);
-        assert_eq!(
-            &ix_buf[41..73],
-            &linked_bus_statements_root(&link.linked_context_digest, &c1)
-        );
-        assert_ne!(
-            linked_bus_statements_root(&link.linked_context_digest, &c1),
-            linked_bus_statements_root(&link.linked_context_digest, &c_diff_amt)
-        );
     }
 
     #[test]

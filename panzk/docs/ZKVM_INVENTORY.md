@@ -655,8 +655,7 @@ condition holds.
    (`ToRegion.loadCells`, O(ncells)); Twist RAM events (`TwistRam`, mutable, time-ordered,
    FStmt-only); subword lowering; `WRegion.ramLoad/ramStore`; V2's lookup arena; and at the spine
    level `PrefixRadixUmem`, `SparseMerkleObject`, `SaltedSparseMerkleObject`, `CapNode`, Catena veil
-   trees, two MMRs (TurboSHAKE `Digest50` in `mmr.rs`, Keccak-256 32 peaks in
-   `dsig-solana-wire/src/mmr.rs`), `SortedGapTree` + `MortalNullifierRing`. At least four
+   trees, an MMR (TurboSHAKE `Digest50` in `mmr.rs`), `SortedGapTree` + `MortalNullifierRing`. At least four
    incompatible "Merkle node over `Digest50`" hash conventions, plus V2's 256-bit sponge records.
 7. **Calls (three).** `CallInline` (acyclic, static); Rust `pan_to_region` inlining by its own rule;
    V2 dynamic calls with fuel descent and recursion.
@@ -666,9 +665,9 @@ condition holds.
    (`ExecOutcome`, `settleRoot`, `word_compile_total_sound`); V2 status + `entryCircuit`. `TotalFuel`
    and the V2 entry circuit implement the same atomic root revert, neither referencing the other.
    Bushel's `ClockPad` buckets are a fourth form of the same idea (public fuel that leaks no branch).
-10. **State / receipt chains (eight).** `LayerlessSpineHost`, `SheetpanCursor`, the dsig-sheetpan
+10. **State / receipt chains (seven).** `LayerlessSpineHost`, `SheetpanCursor`, the dsig-sheetpan
     receipt chain, the DPWT chain, the `spined` journal, `UmemTimeline`, the on-chain outbox
-    `SpineTip`, the Solana `StatementMmrAccumulator`; and inside Bushel three more hash chains
+    `SpineTip`; and inside Bushel three more hash chains
     (`bushel.log.chain`, `bushel.offspine.chain`, `VaultLedger::head`). Co-receipts, agent
     continuations and spine envelopes share one shape: consume a commitment, produce a
     commitment, cut intermediate links (`BoundaryLink` vs `EphemeralLink`).

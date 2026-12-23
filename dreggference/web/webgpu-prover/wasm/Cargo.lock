@@ -291,7 +291,6 @@ name = "dsig-solana-wire"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
- "dsig-lattice-pcs",
  "pinocchio",
 ]
 

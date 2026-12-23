@@ -345,7 +345,7 @@ pub fn ix_deposit_domain_inflow(
 }
 
 /// `SETTLE_SPINE_TIP_VERIFIED` (`91`): settle a `SpineTip` upfront by consuming a verified
-/// `PQVERF02` (`PikkuFold` / `DagPcd`) receipt in the same transaction (`0` challenge window,
+/// whole-tip `PQVERF02` receipt in the same transaction (`0` challenge window,
 /// `0` asserter bond, pessimistic per-domain balance cap enforced when `payouts_total > 0`).
 pub fn ix_settle_spine_tip_verified(
     program: &Address,
@@ -365,31 +365,6 @@ pub fn ix_settle_spine_tip_verified(
         let cap = spine_domain_cap_pda(program, vault, args.source_domain_id, &[0u8; 32]).0;
         metas.push(AccountMeta::new(cap, false));
     }
-    instruction(program, args.encode().to_vec(), metas)
-}
-
-/// `SETTLE_SPINE_TIP_VERIFIED` (`91`) in paired `PikkuFoldAccum + VerifiedTipCircuit` mode (`C3`):
-/// appends the verified whole-tip transition stage account `tip_validity_stage`.
-pub fn ix_settle_spine_tip_verified_paired(
-    program: &Address,
-    settler: &Address,
-    pkf_stage: &Address,
-    tip_validity_stage: &Address,
-    vault: &Address,
-    verifier: &Address,
-    args: &SettleSpineTipVerifiedArgs,
-) -> Instruction {
-    let mut metas = vec![
-        AccountMeta::new(*settler, true),
-        AccountMeta::new(*pkf_stage, false),
-        AccountMeta::new(*vault, false),
-        AccountMeta::new_readonly(*verifier, false),
-    ];
-    if args.fields.payouts_total > 0 {
-        let cap = spine_domain_cap_pda(program, vault, args.source_domain_id, &[0u8; 32]).0;
-        metas.push(AccountMeta::new(cap, false));
-    }
-    metas.push(AccountMeta::new(*tip_validity_stage, false));
     instruction(program, args.encode().to_vec(), metas)
 }
 

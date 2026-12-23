@@ -15,7 +15,6 @@
 
 use dreggference_wire::anon_pool::{
     check_zk_receipt_min_tier, ZK_OP_FINALIZE_EPHEMERAL_CLOSE, ZK_RECEIPT_TIER,
-    ZK_RECEIPT_TIER_STANDARD128,
 };
 use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
@@ -27,7 +26,7 @@ use dreggference_wire::spine_vault::{
     FulfillPowercallArgs, InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim,
     PowercallAsyncEscrow, PowercallConsumePortArgs, PowercallPortRecord, PowercallSendAsyncArgs,
     SettleSpineTipVerifiedArgs, SpineChallenge, SpineError, SpinePayoutRecord, SpineTipAssertion,
-    SpineTipFields, ValidityReceiptMode, ZkSpineVault, SEED_POWERCALL_ASYNC, SEED_POWERCALL_PORT,
+    SpineTipFields, ZkSpineVault, SEED_POWERCALL_ASYNC, SEED_POWERCALL_PORT,
     SEED_SPINE_CHALLENGE, SEED_SPINE_DOMAIN_CAP, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
     SEED_ZK_SPINE_VAULT, SPINE_FAULT_CODES,
 };
@@ -910,9 +909,7 @@ pub(crate) fn deposit_domain_inflow(
 // -------------------------------------------------------------------------------------------------
 
 /// Separate `#[inline(never)]` frame for decoding [`SettleSpineTipVerifiedArgs`] and verifying
-/// the upfront `PQVERF02` receipt (`DirectValidity` standalone OR paired `PikkuFoldAccum` +
-/// `VerifiedTipCircuit` stage — never raw standalone `PikkuFoldAccum`, `C3` guard!) so every
-/// SBF stack frame stays `< 2 KiB`.
+/// the whole-tip `PQVERF02` receipt, so every SBF stack frame stays `< 2 KiB`.
 #[inline(never)]
 fn verify_upfront_tip_receipt(
     accounts: &[AccountView],
@@ -927,90 +924,34 @@ fn verify_upfront_tip_receipt(
     {
         return Err(serr(SpineError::InvalidResponse));
     }
-    let paying = args.fields.payouts_total > 0;
-    match args.receipt_mode {
-        ValidityReceiptMode::DirectValidity => {
-            let expected_len = if paying {
-                acc::SETTLE_VERIFIED_CAP_LEN
-            } else {
-                acc::SETTLE_VERIFIED_BASE_LEN
-            };
-            if accounts.len() != expected_len {
-                return Err(ProgramError::NotEnoughAccountKeys);
-            }
-            let statements_root = args
-                .expected_statements_root(vault_key, &vault.rules.spine_id)
-                .map_err(serr)?;
-            let min_tier = args.min_tier.max(ZK_RECEIPT_TIER);
-            consume_verified_stage_min_tier(
-                accounts,
-                acc::SETTLE_SETTLER,
-                acc::SETTLE_ZK_STAGE,
-                acc::SETTLE_ZK_VERIFIER,
-                &vault.rules.verifier_program,
-                &args.validity_vk_digest,
-                &statements_root,
-                min_tier,
-                SpineError::InvalidResponse,
-            )?;
-        }
-        ValidityReceiptMode::PikkuFoldAccum => {
-            // C3 hard gate: raw unconstrained `PikkuFoldAccum` CANNOT settle `SpineTipFields`
-            // alone! It MUST be paired with a distinct verified whole-tip `VerifiedTipCircuit`
-            // stage whose VK is admitted and distinct from the PKA VK.
-            let (expected_len, tip_stage_idx) = if paying {
-                (acc::SETTLE_VERIFIED_PAIRED_CAP_LEN, acc::SETTLE_PAIRED_TIP_STAGE_PAY)
-            } else {
-                (acc::SETTLE_VERIFIED_PAIRED_BASE_LEN, acc::SETTLE_PAIRED_TIP_STAGE_NOPAY)
-            };
-            if accounts.len() != expected_len {
-                return Err(serr(SpineError::InvalidResponse));
-            }
-            distinct(
-                accounts,
-                &[acc::SETTLE_SETTLER, acc::SETTLE_ZK_STAGE, acc::SETTLE_VAULT, tip_stage_idx],
-            )?;
-            if !vault.rules.admits_lane_vk(
-                &args.tip_validity_vk_digest,
-                args.tip_vk_index,
-                &args.tip_vk_path,
-            ) {
-                return Err(serr(SpineError::InvalidResponse));
-            }
-            let (pkf_stmt, tip_stmt) = args
-                .expected_paired_statements_roots(vault_key, &vault.rules.spine_id)
-                .map_err(serr)?;
-            consume_verified_stage_min_tier(
-                accounts,
-                acc::SETTLE_SETTLER,
-                acc::SETTLE_ZK_STAGE,
-                acc::SETTLE_ZK_VERIFIER,
-                &vault.rules.verifier_program,
-                &args.validity_vk_digest,
-                &pkf_stmt,
-                ZK_RECEIPT_TIER_STANDARD128,
-                SpineError::InvalidResponse,
-            )?;
-            consume_verified_stage_min_tier(
-                accounts,
-                acc::SETTLE_SETTLER,
-                tip_stage_idx,
-                acc::SETTLE_ZK_VERIFIER,
-                &vault.rules.verifier_program,
-                &args.tip_validity_vk_digest,
-                &tip_stmt,
-                args.min_tier.max(ZK_RECEIPT_TIER),
-                SpineError::InvalidResponse,
-            )?;
-        }
+    let expected_len = if args.fields.payouts_total > 0 {
+        acc::SETTLE_VERIFIED_CAP_LEN
+    } else {
+        acc::SETTLE_VERIFIED_BASE_LEN
+    };
+    if accounts.len() != expected_len {
+        return Err(ProgramError::NotEnoughAccountKeys);
     }
+    let statements_root = args
+        .expected_statements_root(vault_key, &vault.rules.spine_id)
+        .map_err(serr)?;
+    consume_verified_stage_min_tier(
+        accounts,
+        acc::SETTLE_SETTLER,
+        acc::SETTLE_ZK_STAGE,
+        acc::SETTLE_ZK_VERIFIER,
+        &vault.rules.verifier_program,
+        &args.validity_vk_digest,
+        &statements_root,
+        args.min_tier.max(ZK_RECEIPT_TIER),
+        SpineError::InvalidResponse,
+    )?;
     Ok((args.fields, args.source_domain_id))
 }
 
 /// `SETTLE_SPINE_TIP_VERIFIED` (`91`), body [`SettleSpineTipVerifiedArgs`]:
-/// - `DirectValidity` zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`
-/// - `DirectValidity` paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`
-/// - Paired `PikkuFoldAccum + VerifiedTipCircuit` (`5` zero-payout / `6` paying): appends `tip_validity_stage (w)`
+/// - zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`
+/// - paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`
 ///
 /// Verifies a whole-tip validity receipt upfront via the pinned verifier and promotes the tip
 /// **immediately in the same transaction** (`0` challenge window, `0` asserter bond, `0`
@@ -1022,7 +963,7 @@ pub(crate) fn settle_tip_verified(
     body: &[u8],
 ) -> ProgramResult {
     if accounts.len() < acc::SETTLE_VERIFIED_BASE_LEN
-        || accounts.len() > acc::SETTLE_VERIFIED_PAIRED_CAP_LEN
+        || accounts.len() > acc::SETTLE_VERIFIED_CAP_LEN
     {
         return Err(ProgramError::NotEnoughAccountKeys);
     }

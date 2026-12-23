@@ -51,7 +51,7 @@ use crate::field::{
 };
 use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256Oracle};
 
-/// Security tier ID stored in receipts, `StageBuffer` headers, and MMR leaves.
+/// Security tier ID stored in receipts and `StageBuffer` headers.
 pub const TIER_EVERYDAY80: u8 = 1;
 /// `Standard128` security tier ID (`Ext5 = GF(2^320)`, `48 B` double-Keccak digests, rate `1/8`).
 pub const TIER_STANDARD128: u8 = 2;
@@ -67,7 +67,7 @@ pub const TIER_SETTLE_COMMON128: u8 = 6;
 /// `SettleEveryday80` security tier ID (`Everyday80`'s target at the settlement rates).
 pub const TIER_SETTLE_EVERYDAY80: u8 = 7;
 
-/// Explicit security tier for on-chain `SolanaKeccakSlab` proofs, receipts, and MMR leaves.
+/// Explicit security tier for on-chain `SolanaKeccakSlab` proofs and receipts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum SolanaSecurityTier {

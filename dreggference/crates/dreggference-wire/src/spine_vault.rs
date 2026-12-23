@@ -147,7 +147,7 @@ pub mod ix {
     pub const FINALIZE_SPINE_TIP: u8 = 87;
     pub const CLAIM_ZK_SPINE_OUTBOX: u8 = 88;
     pub const CLOSE_SPINE_CHALLENGE: u8 = 89;
-    /// Upfront post-quantum validity settlement (`PikkuFold` / `DagPcd` `PQVERF02` receipt verified
+    /// Upfront post-quantum validity settlement (a whole-tip `PQVERF02` receipt verified
     /// in the same instruction: `0` challenge window, `0` asserter bond, `0` watcher-censorship risk,
     /// enforcing non-zero sentinels and pessimistic per-domain balance caps).
     pub const SETTLE_SPINE_TIP_VERIFIED: u8 = 91;
@@ -234,22 +234,15 @@ pub mod accounts {
     pub const CLAIM_ZK_VERIFIER: usize = 5;
     pub const CLAIM_SYSTEM: usize = 6;
     /// `SETTLE_SPINE_TIP_VERIFIED`:
-    /// - `DirectValidity` zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`.
-    /// - `DirectValidity` paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`.
-    /// - `PikkuFoldAccum` paired with a verified whole-tip `VerifiedTipCircuit` stage (`C3` guard):
-    ///   - Zero-payout (`5`): `[settler (signer, w), pkf_stage (w), vault (w), zk_verifier, tip_validity_stage (w)]`.
-    ///   - Paying (`6`): `[settler (signer, w), pkf_stage (w), vault (w), zk_verifier, domain_cap (w), tip_validity_stage (w)]`.
+    /// - zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`.
+    /// - paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`.
     pub const SETTLE_VERIFIED_BASE_LEN: usize = 4;
     pub const SETTLE_VERIFIED_CAP_LEN: usize = 5;
-    pub const SETTLE_VERIFIED_PAIRED_BASE_LEN: usize = 5;
-    pub const SETTLE_VERIFIED_PAIRED_CAP_LEN: usize = 6;
     pub const SETTLE_SETTLER: usize = 0;
     pub const SETTLE_ZK_STAGE: usize = 1;
     pub const SETTLE_VAULT: usize = 2;
     pub const SETTLE_ZK_VERIFIER: usize = 3;
     pub const SETTLE_DOMAIN_CAP: usize = 4;
-    pub const SETTLE_PAIRED_TIP_STAGE_NOPAY: usize = 4;
-    pub const SETTLE_PAIRED_TIP_STAGE_PAY: usize = 5;
     /// `DEPOSIT_DOMAIN_INFLOW`: `[depositor (signer, w), vault (w), domain_cap (w), system]`.
     pub const DEPOSIT_DOMAIN_LEN: usize = 4;
     pub const DEPOSIT_DOMAIN_DEPOSITOR: usize = 0;
@@ -341,7 +334,6 @@ const NFT_STATE_DOMAIN: &[u8] = b"DRGSPNFT/STATE/v1";
 const PAYOUT_SEED_DOMAIN: &[u8] = b"DRGSPV01/PAYOUT/v1";
 const PAYOUT_BINDING_DOMAIN: &[u8] = b"DRGSPV01/PAYBIND/v1";
 const VALIDITY_STMT_DOMAIN: &[u8] = b"DRGSPT05/VALIDITY/STMT/v1";
-const PKF_STMT_DOMAIN: &[u8] = b"PQPKF1/STMT/v1";
 const PC_PORT_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/PORT/v1";
 const PC_REQ_LO_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/LO/v1";
 const PC_REQ_HI_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/HI/v1";
@@ -2645,28 +2637,6 @@ impl DepositDomainInflowArgs {
     }
 }
 
-/// How the upfront `PQVERF02` receipt commits to the settled [`SpineTipFields`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ValidityReceiptMode {
-    /// Direct `DagPcd` / `SLBZ` validity receipt whose `statements_root` is
-    /// [`spine_tip_validity_statements_root`].
-    DirectValidity = 0,
-    /// `PikkuFold` `PKA1` accumulator receipt from `dsig-solana-sbf` (`PQPKF1/STMT/v1`) binding
-    /// `bps2_bind_digest = spine_tip_validity_statements_root(...)`.
-    PikkuFoldAccum = 1,
-}
-
-impl ValidityReceiptMode {
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::DirectValidity),
-            1 => Some(Self::PikkuFoldAccum),
-            _ => None,
-        }
-    }
-}
-
 /// Canonical domain-separated validity binding digest for a `SpineTipFields` transition:
 /// `keccak256("DRGSPT05/VALIDITY/STMT/v1" || vault || spine_id || fields || source_domain_id_le8)`.
 pub fn spine_tip_validity_statements_root(
@@ -2685,29 +2655,6 @@ pub fn spine_tip_validity_statements_root(
     ])
 }
 
-/// Canonical `PQVERF02` `statements_root` emitted by `dsig-solana-sbf` after a verified
-/// `PikkuFold` crank whose `bps2_bind_digest` is [`spine_tip_validity_statements_root`].
-pub fn spine_tip_pikkufold_statements_root(
-    vault: &[u8; 32],
-    spine_id: &[u8; 32],
-    fields: &SpineTipFields,
-    source_domain_id: u64,
-    epoch_after: u32,
-    b_acc_after: u64,
-    cm_acc_digest: &[u8; 32],
-    u_acc_digest: &[u8; 32],
-) -> [u8; 32] {
-    let bps2_bind = spine_tip_validity_statements_root(vault, spine_id, fields, source_domain_id);
-    keccak_cat(&[
-        PKF_STMT_DOMAIN,
-        &epoch_after.to_le_bytes(),
-        &b_acc_after.to_le_bytes(),
-        cm_acc_digest,
-        u_acc_digest,
-        &bps2_bind,
-    ])
-}
-
 /// `SETTLE_SPINE_TIP_VERIFIED` (`91`) instruction payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettleSpineTipVerifiedArgs {
@@ -2716,38 +2663,12 @@ pub struct SettleSpineTipVerifiedArgs {
     pub vk_index: u8,
     pub vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
     pub source_domain_id: u64,
-    pub receipt_mode: ValidityReceiptMode,
     /// Minimum accepted `PQVERF02` security tier (`1` = `Everyday80`, `2` = `Standard128`).
     pub min_tier: u8,
-    /// Only used when `receipt_mode == PikkuFoldAccum` (must be zero in `DirectValidity`).
-    pub pkf_epoch_after: u32,
-    pub pkf_b_acc_after: u64,
-    pub pkf_cm_acc_digest: [u8; 32],
-    pub pkf_u_acc_digest: [u8; 32],
-    /// Paired whole-tip validity circuit VK (`VerifiedTipCircuit`), required whenever
-    /// `receipt_mode == PikkuFoldAccum` (must be zero in `DirectValidity`, `C3` guard).
-    /// Prevents an unconstrained generic `PikkuFold` accumulator from settling arbitrary tips!
-    pub tip_validity_vk_digest: [u8; 32],
-    pub tip_vk_index: u8,
-    pub tip_vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
 }
 
 impl SettleSpineTipVerifiedArgs {
-    pub const BODY_LEN: usize =
-        SpineTipFields::LEN
-            + 32
-            + 1
-            + 32 * ADMITTED_VK_DEPTH
-            + 8
-            + 1
-            + 1
-            + 4
-            + 8
-            + 32
-            + 32
-            + 32
-            + 1
-            + 32 * ADMITTED_VK_DEPTH;
+    pub const BODY_LEN: usize = SpineTipFields::LEN + 32 + 1 + 32 * ADMITTED_VK_DEPTH + 8 + 1;
 
     pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut o = [0u8; 1 + Self::BODY_LEN];
@@ -2765,25 +2686,7 @@ impl SettleSpineTipVerifiedArgs {
         }
         o[at..at + 8].copy_from_slice(&self.source_domain_id.to_le_bytes());
         at += 8;
-        o[at] = self.receipt_mode as u8;
-        o[at + 1] = self.min_tier;
-        at += 2;
-        o[at..at + 4].copy_from_slice(&self.pkf_epoch_after.to_le_bytes());
-        at += 4;
-        o[at..at + 8].copy_from_slice(&self.pkf_b_acc_after.to_le_bytes());
-        at += 8;
-        o[at..at + 32].copy_from_slice(&self.pkf_cm_acc_digest);
-        at += 32;
-        o[at..at + 32].copy_from_slice(&self.pkf_u_acc_digest);
-        at += 32;
-        o[at..at + 32].copy_from_slice(&self.tip_validity_vk_digest);
-        at += 32;
-        o[at] = self.tip_vk_index;
-        at += 1;
-        for sib in &self.tip_vk_path {
-            o[at..at + 32].copy_from_slice(sib);
-            at += 32;
-        }
+        o[at] = self.min_tier;
         o
     }
 
@@ -2805,48 +2708,19 @@ impl SettleSpineTipVerifiedArgs {
         }
         let source_domain_id = rd64(body, at);
         at += 8;
-        let receipt_mode = ValidityReceiptMode::from_u8(body[at])?;
-        let min_tier = body[at + 1];
-        at += 2;
-        let pkf_epoch_after = rd32u(body, at);
-        at += 4;
-        let pkf_b_acc_after = rd64(body, at);
-        at += 8;
-        let pkf_cm_acc_digest = rd32(body, at);
-        at += 32;
-        let pkf_u_acc_digest = rd32(body, at);
-        at += 32;
-        let tip_validity_vk_digest = rd32(body, at);
-        at += 32;
-        let tip_vk_index = body[at];
-        at += 1;
-        let mut tip_vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
-        for sib in tip_vk_path.iter_mut() {
-            *sib = rd32(body, at);
-            at += 32;
-        }
+        let min_tier = body[at];
         Some(Self {
             fields,
             validity_vk_digest,
             vk_index,
             vk_path,
             source_domain_id,
-            receipt_mode,
             min_tier,
-            pkf_epoch_after,
-            pkf_b_acc_after,
-            pkf_cm_acc_digest,
-            pkf_u_acc_digest,
-            tip_validity_vk_digest,
-            tip_vk_index,
-            tip_vk_path,
         })
     }
 
-    /// Derive the deterministic expected `PQVERF02` `statements_root` for standalone
-    /// `DirectValidity` whole-tip settlement. Unconditionally rejects raw standalone
-    /// `PikkuFoldAccum` (`C3` guard — use [`Self::expected_paired_statements_roots`] when pairing
-    /// a `PikkuFold` accumulator with a verified whole-tip `VerifiedTipCircuit` stage!).
+    /// The `statements_root` the tip's validity receipt must carry
+    /// ([`spine_tip_validity_statements_root`]), once the fields hold no zero sentinel.
     pub fn expected_statements_root(
         &self,
         vault: &[u8; 32],
@@ -2863,85 +2737,12 @@ impl SettleSpineTipVerifiedArgs {
         {
             return Err(SpineError::ZeroSentinel);
         }
-        match self.receipt_mode {
-            ValidityReceiptMode::DirectValidity => {
-                if self.pkf_epoch_after != 0
-                    || self.pkf_b_acc_after != 0
-                    || !is_zero(&self.pkf_cm_acc_digest)
-                    || !is_zero(&self.pkf_u_acc_digest)
-                    || !is_zero(&self.tip_validity_vk_digest)
-                {
-                    return Err(SpineError::InvalidResponse);
-                }
-                let stmts = spine_tip_validity_statements_root(
-                    vault,
-                    spine_id,
-                    &self.fields,
-                    self.source_domain_id,
-                );
-                if is_zero(&stmts) {
-                    return Err(SpineError::ZeroSentinel);
-                }
-                Ok(stmts)
-            }
-            ValidityReceiptMode::PikkuFoldAccum => {
-                // Standalone unconstrained `PikkuFoldAccum` CANNOT settle `SpineTipFields` (`C3`).
-                Err(SpineError::InvalidResponse)
-            }
-        }
-    }
-
-    /// Derive BOTH expected `PQVERF02` `statements_root`s `(pkf_stmt, direct_tip_stmt)` for
-    /// paired `PikkuFoldAccum + VerifiedTipCircuit` settlement (`C3`):
-    /// requires a distinct non-zero admitted `tip_validity_vk_digest != validity_vk_digest` so a
-    /// generic PKA fold can never stand in for the whole-tip transition proof!
-    pub fn expected_paired_statements_roots(
-        &self,
-        vault: &[u8; 32],
-        spine_id: &[u8; 32],
-    ) -> Result<([u8; 32], [u8; 32]), SpineError> {
-        if self.receipt_mode != ValidityReceiptMode::PikkuFoldAccum {
-            return Err(SpineError::InvalidResponse);
-        }
-        if self.source_domain_id != self.fields.source_domain_id {
-            return Err(SpineError::InvalidTip);
-        }
-        if is_zero(&self.validity_vk_digest)
-            || is_zero(&self.tip_validity_vk_digest)
-            || is_zero(&self.fields.tip_root)
-            || is_zero(&self.fields.outbox_root)
-            || is_zero(&self.fields.nft_root)
-            || is_zero(&self.fields.agent_state_root)
-            || self.pkf_epoch_after == 0
-            || self.pkf_b_acc_after == 0
-            || is_zero(&self.pkf_cm_acc_digest)
-            || is_zero(&self.pkf_u_acc_digest)
-        {
+        let stmts =
+            spine_tip_validity_statements_root(vault, spine_id, &self.fields, self.source_domain_id);
+        if is_zero(&stmts) {
             return Err(SpineError::ZeroSentinel);
         }
-        if ct_eq(&self.validity_vk_digest, &self.tip_validity_vk_digest) {
-            return Err(SpineError::InvalidResponse);
-        }
-        let tip_stmt = spine_tip_validity_statements_root(
-            vault,
-            spine_id,
-            &self.fields,
-            self.source_domain_id,
-        );
-        let pkf_stmt = spine_tip_pikkufold_statements_root(
-            vault,
-            spine_id,
-            &self.fields,
-            self.source_domain_id,
-            self.pkf_epoch_after,
-            self.pkf_b_acc_after,
-            &self.pkf_cm_acc_digest,
-            &self.pkf_u_acc_digest,
-        );
-        if is_zero(&tip_stmt) || is_zero(&pkf_stmt) {
-            return Err(SpineError::ZeroSentinel);
-        }
-        Ok((pkf_stmt, tip_stmt))
+        Ok(stmts)
     }
 }
 
@@ -4323,69 +4124,28 @@ mod tests {
         assert_eq!(vault.pending_tip_seq, 0);
         assert!(vault.knows_outbox_root(&fields.outbox_root));
 
-        // C3: Standalone raw PikkuFoldAccum MUST be rejected by `expected_statements_root`!
-        let paired_args = SettleSpineTipVerifiedArgs {
-            fields,
-            validity_vk_digest: [0x99; 32],
-            vk_index: 0,
-            vk_path: [[0x11; 32]; ADMITTED_VK_DEPTH],
-            source_domain_id: 1,
-            receipt_mode: ValidityReceiptMode::PikkuFoldAccum,
-            min_tier: 2,
-            pkf_epoch_after: 1,
-            pkf_b_acc_after: 18 * 64,
-            pkf_cm_acc_digest: [0x22; 32],
-            pkf_u_acc_digest: [0x33; 32],
-            tip_validity_vk_digest: [0x88; 32],
-            tip_vk_index: 1,
-            tip_vk_path: [[0x44; 32]; ADMITTED_VK_DEPTH],
-        };
-        let enc_args = paired_args.encode();
-        assert_eq!(enc_args[0], OP_SETTLE_SPINE_TIP_VERIFIED);
-        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..]), Some(paired_args));
-        assert_eq!(
-            paired_args.expected_statements_root(&VAULT, &rules.spine_id),
-            Err(SpineError::InvalidResponse),
-            "standalone unconstrained PikkuFoldAccum must never settle SpineTipFields"
-        );
-        // Paired PikkuFoldAccum + distinct whole-tip VerifiedTipCircuit VK derives BOTH statements!
-        let (pkf_stmt, tip_stmt) = paired_args
-            .expected_paired_statements_roots(&VAULT, &rules.spine_id)
-            .unwrap();
-        assert_ne!(pkf_stmt, [0u8; 32]);
-        assert_ne!(tip_stmt, [0u8; 32]);
-        assert_ne!(pkf_stmt, tip_stmt);
-        // Substituting the PKA VK as the tip-validity VK MUST be rejected!
-        let same_vk = SettleSpineTipVerifiedArgs {
-            tip_validity_vk_digest: paired_args.validity_vk_digest,
-            ..paired_args
-        };
-        assert_eq!(
-            same_vk.expected_paired_statements_roots(&VAULT, &rules.spine_id),
-            Err(SpineError::InvalidResponse)
-        );
-        // DirectValidity standalone settlement derives tip statement cleanly & rejects zero VK!
-        let direct_args = SettleSpineTipVerifiedArgs {
+        let args = SettleSpineTipVerifiedArgs {
             fields,
             validity_vk_digest: [0x88; 32],
             vk_index: 1,
             vk_path: [[0x44; 32]; ADMITTED_VK_DEPTH],
             source_domain_id: 1,
-            receipt_mode: ValidityReceiptMode::DirectValidity,
             min_tier: 2,
-            pkf_epoch_after: 0,
-            pkf_b_acc_after: 0,
-            pkf_cm_acc_digest: [0u8; 32],
-            pkf_u_acc_digest: [0u8; 32],
-            tip_validity_vk_digest: [0u8; 32],
-            tip_vk_index: 0,
-            tip_vk_path: [[0u8; 32]; ADMITTED_VK_DEPTH],
         };
+        let enc_args = args.encode();
+        assert_eq!(enc_args[0], OP_SETTLE_SPINE_TIP_VERIFIED);
+        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..]), Some(args));
+        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..enc_args.len() - 1]), None);
         assert_eq!(
-            direct_args.expected_statements_root(&VAULT, &rules.spine_id).unwrap(),
-            tip_stmt
+            args.expected_statements_root(&VAULT, &rules.spine_id),
+            Ok(spine_tip_validity_statements_root(&VAULT, &rules.spine_id, &fields, 1))
         );
-        let mut zero_vk = direct_args;
+        let other_domain = SettleSpineTipVerifiedArgs { source_domain_id: 2, ..args };
+        assert_eq!(
+            other_domain.expected_statements_root(&VAULT, &rules.spine_id),
+            Err(SpineError::InvalidTip)
+        );
+        let mut zero_vk = args;
         zero_vk.validity_vk_digest = [0u8; 32];
         assert_eq!(zero_vk.expected_statements_root(&VAULT, &rules.spine_id), Err(SpineError::ZeroSentinel));
     }

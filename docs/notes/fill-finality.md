@@ -49,8 +49,7 @@ The [EVM hashes](../../dreggference/evm/src/DreggFiTypes.sol) connect these valu
   8453 digest would test serialization and proof verification. It would
   still leave the target receipt and lane transition unchecked.
 * The [Solana settlement program](../../dreggference/crates/dreggference-program/src/spine_vault.rs)
-  requires a distinct whole-tip verification stage alongside a PikkuFold
-  accumulator. Its [wire format](../../dreggference/crates/dreggference-wire/src/spine_vault.rs)
+  requires a verified stage for the whole tip under an admitted key. Its [wire format](../../dreggference/crates/dreggference-wire/src/spine_vault.rs)
   uses `DRGSPT05/VALIDITY/STMT/v1`, vault, spine ID, serialized fields and a
   little-endian domain. The payout carries a 32-byte recipient and lamports.
   The EVM bridge expects a different statement and a fill-specific leaf.

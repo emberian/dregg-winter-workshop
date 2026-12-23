@@ -7,13 +7,6 @@ name = "dsig-field"
 version = "0.1.0"
 
 [[package]]
-name = "dsig-lattice-pcs"
-version = "0.1.0"
-dependencies = [
- "dsig-field",
-]
-
-[[package]]
 name = "dsig-solana-accounts"
 version = "0.1.0"
 dependencies = [
@@ -27,7 +20,6 @@ name = "dsig-solana-wire"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
- "dsig-lattice-pcs",
  "pinocchio",
 ]
 

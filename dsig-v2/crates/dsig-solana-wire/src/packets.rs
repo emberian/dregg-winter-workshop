@@ -1,4 +1,4 @@
-//! Host-side v1 staging for VKs, slab proofs, rows and lattice stages.
+//! Host-side v1 staging for VKs, slab proofs and rows.
 //! The caller prices real message shapes including its accounts and signer.
 use crate::wire::{MAX_ACCOUNT_BYTES, MAX_CHUNK_V1, MAX_RESIZE_STEP};
 use alloc::vec::Vec;

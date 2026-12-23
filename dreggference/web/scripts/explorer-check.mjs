@@ -49,7 +49,7 @@ try {
   console.log("Matched ordered costs and rejected altered history, rows, fees and compute units.");
 
   // Synthetic unlinked route using the SDK swap1 layout. Keep the captured
-  // statement and vault deltas. The SDK's linked MMR statement remains unsupported.
+  // statement and vault deltas.
   function transferData(amount, decimals) {
     const bytes = Buffer.alloc(10);
     bytes[0] = 12;

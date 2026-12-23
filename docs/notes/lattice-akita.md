@@ -110,7 +110,7 @@ native verifier's own work:
 * **Solana.** At 10-20 CU a 61-bit multiply-add and about 1 CU a hashed byte, the matrix term alone
   is roughly 60-100M CU, i.e. 45-75 cranks of 1.4M CU, plus about 20 upload transactions for
   74 KB. The hash route's 2^20 opening is 0.15M CU and 11 transactions; today's whole banked
-  JoinSplit verifier is 39.2M CU and 145 stage packets (`solana-workloads.md:182-185`).
+  JoinSplit verifier is 39.2M CU and 145 stage packets (`solana-workloads.md:143-146`).
 * **EVM.** 4.4M `MULMOD`s at 8 gas is 35M gas before hashing (about 3M gas for 17 MB through
   `KECCAK256`) and memory expansion: more than a block. Calldata for 74 KB is 1.18M gas.
 
@@ -198,7 +198,7 @@ the EVM (estimate above). And it adds Module-SIS, with knowledge soundness held 
 in Lean. The published Akita is smaller and its verifier much cheaper (setup offloaded), but at
 61-85 KB it is still above 41 KB, and it is a whole PCS whose PIOP is over a prime field.
 For a JoinSplit the proof is 265-269 KB, of which 181 KB is authentication siblings
-(`solana-workloads.md:182-191`); 32-byte digests and the common128 rows attack exactly that term.
+(`solana-workloads.md:143-152`); 32-byte digests and the common128 rows attack exactly that term.
 Against today's Qrom128 rows the Everyday80 wrap is already smaller at 2^18 (51.8 against 61.7 KB);
 against common128 it is larger at every size measured (2^18: 51.8 against 25.2 KB; 2^20: 62.7
 against 41.0 KB; 2^21: 67.3 against 47.6 KB). Bytes alone would turn around for large tables:

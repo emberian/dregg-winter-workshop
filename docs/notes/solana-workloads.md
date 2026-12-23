@@ -79,45 +79,6 @@ public blocks against the caller's expectations before funding a stage.
   separately funded native SOL pool. Its smaller opening cannot be
   substituted for the existing Token-2022 spend receipt.
 
-### Lattice checks
-
-These [LiteSVM tests](../../dsig-v2/crates/dsig-solana-sbf/tests/svm_pq_zk_verifier.rs)
-use the same signed v1 geometry. PikkuFold cranks update the accumulator
-only at the last step after rechecking the snapshot. The fresh commitment
-in the dense test is computed from the actual ternary input. The test
-checks the entire resulting accumulator against the host, including
-after checkpoint and restart. The authority can check an opening by
-reading the clear accumulated witness. **SBF still trusts the checkpoint
-signer.** This is not a succinct on-chain decider.
-
-| Dense PikkuFold epoch 1, 262,144 weights | Payload B | Cranks | Packets through append and inclusion | CU |
-| --- | ---: | ---: | ---: | ---: |
-| Everyday80 TTRP | 11,384 | 2 | 5 | 2,132,050 |
-| Standard128 LRP | 12,954 | 3 | 7 | 3,244,277 |
-| Standard128 TTRP | 12,954 | 3 | 7 | 3,242,109 |
-
-These exclude one-time accumulator and MMR setup. The first crank shares
-the last write. The final crank shares the append. A separate 2^28-weight
-capacity case used a **zero** periodic witness and took three or five
-cranks through verification. It does not measure dense host proving.
-
-Ring71 OuterLab now keeps bounded progress through folds and Golomb
-decoding, delays CRT normalization across rows and computes the high
-product limb directly on SBF. Here the totals include MMR setup, append
-and an inclusion read. These are proof exercises with generated inputs.
-
-| OuterLab | Proof B | Cranks | Total packets | Total CU |
-| --- | ---: | ---: | ---: | ---: |
-| Everyday80 n=16, one round | 7,598 | 18 | 24 | 14,704,068 |
-| Standard128 n=16, one round | 9,075 | 27 | 33 | 23,272,261 |
-| Everyday80 n=32, two rounds with outer commitments | 25,350 | 120 | 130 | 109,126,426 |
-| Standard128 n=32, same shape | 33,313 | 206 | 218 | 199,692,176 |
-| Standard128 n=128, arity 16 | 127,361 | 180 | 217 | 162,669,906 |
-
-For the two-round n=32 Everyday80 case, verification alone fell from
-about 167.34M CU over 193 cranks to 109.11M over 120. A small proof can
-still be an expensive computation.
-
 ## Applying two payments or exiting alone
 
 The [funded pair test](../../dreggference/crates/dreggference-sdk/tests/support/funded_pair.rs)
@@ -190,38 +151,6 @@ field values and **180,960 B in authentication siblings**. The extra
 proof bytes relative to flat are within sampling variation. The principal
 saving is verification work. The banked key uses fewer packets, although
 checking its lowering took 7.56M CU versus 5.67M for the flat key.
-
-## When a proof is unnecessary
-
-In the CoReceipt example the two allowed commitments and the context are
-public in the maker's policy. Sending a general proof for a one-bit
-choice consumed 100,286 proof bytes and 39 signed packets plus an MMR
-append. The alternative [public evaluator](../../dsig-v2/crates/dsig-solana-wire/src/public_policy.rs)
-checks the full WPRG and any public lookups, computes the exact ordered
-input commitment, and appends to the signer's pinned MMR. It emits no
-private proof receipt. The pin binds the public mode, tier and program.
-A private-policy MMR refused a correct public evaluation.
-
-The first direct lot took 99 private verification packets and a
-1,992-byte, 119,728 CU packet containing the public evaluation, append,
-flash borrow, swap and repayment. The proof-backed first lot used 101
-private verification packets, 39 predicate packets, one append and one
-application packet. Sampling accounts for the two-packet difference
-between the private proofs. The direct version has **no predicate proof**
-or separate predicate key registration. Failed repayment rolled back
-the append. Never use this policy for a secret trace. Its entire witness
-is published, and the public mode is a separate choice at order creation.
-
-| First Token-2022 fill, warm keys | Signed v1 packets | Total CU | Peak CU |
-|---|---:|---:|---:|
-| Everyday80 public choice | 100 | 36,379,159 | 1,161,451 |
-| Everyday80 proved choice | 142 | 41,217,858 | 1,161,451 |
-| Standard128 proved choice | 323 | 100,791,262 | 1,057,717 |
-
-These costs include the predicate, MMR append, private fill verification
-and atomic swap. They exclude order creation, registration, failed probes
-and subsequent fills. The [field update](solana-row-compiler.md) applies
-to all three. The historical deployed swap used another program build.
 
 ## Reproduce locally
 
