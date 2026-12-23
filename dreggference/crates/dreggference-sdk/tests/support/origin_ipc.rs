@@ -70,6 +70,7 @@ fn signed_named_forward() {
         RefundRule::ProvenEmpty,
         now,
         Some(&call),
+        finality::emitted_vault(),
         |signed| {
             // Start on a fresh line even when libtest has printed a prefix.
             println!(

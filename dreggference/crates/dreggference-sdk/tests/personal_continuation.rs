@@ -655,7 +655,7 @@ fn exercise(root: &Path, refund_only: bool) {
         .unwrap();
     vm.add_program_from_file(adapter, std::env::var_os("DREGG_FILL_ADAPTER_SO").unwrap())
         .unwrap();
-    finality::enroll(&mut vm, adapter, &p.lane);
+    finality::enroll(&mut vm, adapter, &p.lane, p.code_hash);
     for who in [&maker, &payer] {
         vm.airdrop(&who.pubkey(), 100_000_000).unwrap();
     }

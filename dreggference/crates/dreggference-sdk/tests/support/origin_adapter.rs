@@ -93,6 +93,11 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         rule,
         fill.claim.fill_timestamp - 1,
         None,
+        if builtin {
+            finality::recorded_vault()
+        } else {
+            finality::emitted_vault()
+        },
         |_| {
             let read = |file: &str| std::fs::read(fixtures.join(file)).unwrap();
             let fill = |prefix: &str, index| {
@@ -146,6 +151,7 @@ pub(super) fn exercise(
     rule: RefundRule,
     now: u64,
     call: Option<&origin_lair::Request>,
+    vault_code: [u8; 32],
     after_funding: impl FnOnce(&[u8]) -> Vec<(Expected, Vec<u8>, Vec<u8>)>,
 ) -> Option<Vec<u8>> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -174,7 +180,7 @@ pub(super) fn exercise(
         .add_program_from_file(program, program_path())
         .unwrap();
     funded.add_program_from_file(adapter, so).unwrap();
-    finality::enroll(&mut funded, adapter, &lane);
+    finality::enroll(&mut funded, adapter, &lane, vault_code);
     funded
         .airdrop(&maker.pubkey(), amount + 100_000_000)
         .unwrap();

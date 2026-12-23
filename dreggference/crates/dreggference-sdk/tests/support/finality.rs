@@ -465,13 +465,31 @@ fn bootstrap(slot: u64, block: Word) -> Value {
         "current_sync_committee":c.committee,"current_sync_committee_branch":vec![enc(ZERO);6]}})
 }
 
-/// Anchor the adapter's head for a lane under the private test committee.
-pub fn enroll(vm: &mut LiteSVM, adapter: Address, lane: &SolanaFillLane) -> Address {
-    // Read only the pinned runtime digest. The fixture block hash is
-    // deliberately discarded. The reservation supplies chain and vault.
+/// Runtime digest of the vault that the recorded evidence ran against.
+#[allow(dead_code)] // this file is a module of two test targets; one does not call it
+pub fn recorded_vault() -> Word {
     let approved =
         include_bytes!("../../../dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin");
-    let code_hash = Checkpoint::decode(approved).unwrap().code_hash;
+    Checkpoint::decode(approved).unwrap().code_hash
+}
+
+/// Runtime digest of the vault bytecode on disk, which freshly generated evidence runs.
+#[allow(dead_code)] // this file is a module of two test targets; one does not call it
+pub fn emitted_vault() -> Word {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../evm/artifacts/DreggFiVault.bin");
+    dsig_field::keccak::keccak256(&std::fs::read(path).unwrap())
+}
+
+/// Anchor the adapter's head for a lane under the private test committee. `code_hash` is the
+/// digest of the vault runtime that the evidence to come was made with. The reservation supplies
+/// chain and vault.
+pub fn enroll(
+    vm: &mut LiteSVM,
+    adapter: Address,
+    lane: &SolanaFillLane,
+    code_hash: Word,
+) -> Address {
     let pin = Anchor {
         beacon: header(FIRST, ZERO, local_committee().state).1,
         slot: FIRST,
