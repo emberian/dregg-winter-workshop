@@ -41,6 +41,19 @@ set_option autoImplicit false
 /-- A block of epoch `e` at or past the cutoff. -/
 def PastCutoff (p : Params) (e : Nat) (b : Block) : Prop := p.epochOf b.slot = e ∧ p.inSeedRange b.slot = false
 
+/-- The slots of epoch `e` from its cutoff on. -/
+theorem pastCutoff_of_slot {p : Params} {e : Nat} {b : Block} (h : e * p.slotsPerEpoch + p.seedCutoff ≤ b.slot)
+    (h' : b.slot < (e + 1) * p.slotsPerEpoch) : PastCutoff p e b := by
+  rw [Nat.add_mul, Nat.one_mul] at h'
+  obtain ⟨r, hr⟩ : ∃ r, b.slot = r + p.slotsPerEpoch * e := ⟨b.slot - p.slotsPerEpoch * e, by
+    rw [Nat.mul_comm p.slotsPerEpoch e]; omega⟩
+  have hc : p.slotsPerEpoch * e = e * p.slotsPerEpoch := Nat.mul_comm _ _
+  have hlt : r < p.slotsPerEpoch := by omega
+  constructor
+  · rw [Params.epochOf, hr, Nat.add_mul_div_left _ _ p.slotsPerEpoch_pos, Nat.div_eq_of_lt hlt, Nat.zero_add]
+  · rw [Params.inSeedRange, hr, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
+    exact decide_eq_false (by omega)
+
 /-- Blocks past the cutoff leave the epoch and everything the next epoch starts from as they were. -/
 theorem replay_past_cutoff {p : Params} {mix : Dg → Dg → Dg} {bs : List Block} {s : SamasikaSummary}
     (h : ∀ b, b ∈ bs → PastCutoff p s.epoch b) :
