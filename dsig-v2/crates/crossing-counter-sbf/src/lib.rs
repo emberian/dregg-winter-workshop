@@ -55,7 +55,8 @@ mod program {
     }
 
     /// Instructions: the crossing's; one byte, the number to add, or 0 for a new counter in an account that has the room; two, how to [`make`] one and its bump; none,
-    /// to close it; 2 and a number, to add it only if there is no account at the third address; and 3 and a number, to [`tip`] as much. Accounts: counter, holder (signer), and to make one the
+    /// to close it; 2 and a number, to add it only if there is no account at the third address; 3 and a number, to [`tip`] as much; and 4 and a number, to add it to the holder's counter
+    /// at its address, which the program looks for, and make the counter first if none is there. Accounts: counter, holder (signer), and to make one the
     /// System program, or that third one and the System program.
     fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
         if let Some(address) = solana_crossing::empty(accounts, data, &BRIDGE) {
@@ -75,6 +76,16 @@ mod program {
         if let &[how @ 0..=1, bump] = data {
             return make(id, counter, holder, how == 1, bump);
         }
+        if let [4, _] = data {
+            // As Anchor's `seeds, bump` and `init_if_needed` do.
+            let (at, bump) = Address::try_find_program_address(&[SEED, holder.address().as_ref()], id).ok_or(ProgramError::InvalidSeeds)?;
+            if &at != counter.address() {
+                return Err(ProgramError::InvalidSeeds);
+            }
+            if counter.owned_by(&pinocchio_system::ID) {
+                make(id, counter, holder, true, bump)?;
+            }
+        }
         if !counter.owned_by(id) {
             return Err(ProgramError::IllegalOwner);
         }
@@ -93,7 +104,7 @@ mod program {
                 add
             }
             (&[3, lamports], [to, ..]) => return if is_holder(counter, holder) { tip(holder, to, lamports) } else { Err(ProgramError::MissingRequiredSignature) },
-            (&[add], _) => add,
+            (&[add] | &[4, add], _) => add,
             _ => return Err(ProgramError::InvalidInstructionData),
         };
         if add == 0 {

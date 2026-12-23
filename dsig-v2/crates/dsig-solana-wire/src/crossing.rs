@@ -27,6 +27,12 @@
 //! An account comes home as what it became, with the owner it has then. One that its program closed is an empty address, and one [`BACK`], which is anybody's, gives
 //! that to the System program. An account that left as nothing, or as another program's, is given only to a program whose accounts cross.
 //!
+//! **A token account** cannot send itself: the token program has it, and knows nothing of this. Whoever owns it sends it, by [`SEND_TOKEN`] (Lean `TokenHomes`). Its tokens
+//! go into the vault's reserve of that mint, an account of the token program at [`RESERVE_SEED`], and it stays where it is, empty and the vault's: that is the least the token
+//! program's `SetAuthority` allows, and with it nobody can spend from it, close it or make another there. Below it is at the same address, with its tokens and its
+//! owner. It leaves there by the same instruction, and lands as any account does. [`FETCH_TOKEN`], anybody's, then pays its tokens out of the reserve and makes it its
+//! owner's, who may be another by then. Tokens that somebody paid into it here meanwhile are in it still. What the token program would not give back is refused at the start ([`Unfit`]).
+//!
 //! **The end.** When the vault is frozen, [`ESCAPE`] lands an account out of the last settled state, by its path there, and [`RECLAIM`] one whose
 //! departure no batch took in. Both are anybody's.
 //!
@@ -45,12 +51,15 @@ pub const BACK: u8 = 73;
 pub const ESCAPE: u8 = 74;
 pub const RECLAIM: u8 = 75;
 pub const MOVER: u8 = 76;
-
+pub const SEND_TOKEN: u8 = 77;
+pub const FETCH_TOKEN: u8 = 78;
 
 /// The shell of an account, at `[SHELL_SEED, account]`.
 pub const SHELL_SEED: &[u8; 8] = b"SSQSHELL";
 /// That a program's accounts cross to a vault, at `[MOVER_SEED, vault, program]`. The record has no data but its name.
 pub const MOVER_SEED: &[u8; 8] = b"SSQMOVER";
+/// The tokens of a mint whose accounts are away in a vault, at `[RESERVE_SEED, vault, mint]`: a token account that is the vault's.
+pub const RESERVE_SEED: &[u8; 8] = b"SSQRESRV";
 /// A program signs for its accounts with its address of this one seed.
 pub const SIGNER_SEED: &[u8; 8] = b"crossing";
 
@@ -60,7 +69,8 @@ pub const S_KEY: usize = S_VAULT + 32;
 pub const S_OWNER: usize = S_KEY + 32;
 /// Who paid for the shell, and gets that back.
 pub const S_PAYER: usize = S_OWNER + 32;
-/// Who paid for its growth when the account came home larger, and how much.
+/// Who paid for its growth when the account came home larger, and how much. A token account does not grow: here are the lamports that came home with it, and those that its
+/// payer lent it to go with ([`SEND_TOKEN`]).
 pub const S_LANDER: usize = S_PAYER + 32;
 pub const S_GROWTH: usize = S_LANDER + 32;
 /// The number of the departure: the deposit's.
@@ -101,10 +111,70 @@ pub const TAKE_UNITS: u64 = 1_500;
 pub const BELOW: Key = *b"SolanaSquared account gone below";
 pub const AWAY_LEN: usize = 96;
 
+/// Whether the accounts of `owner` are a token program's.
+pub fn is_token(owner: &Key) -> bool {
+    [TOKEN, TOKEN_2022].contains(owner)
+}
+
+/// Bytes of a token account and of a mint without extensions.
+pub const TOKEN_LEN: usize = 165;
+pub const MINT_LEN: usize = 82;
+
+/// Why a token account does not cross. The bridge fails with this number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Unfit {
+    /// It or its mint has an extension of Token-2022. An owner that cannot change, a hook, a fee or a delegate for good would each keep it, or its tokens, from coming home.
+    Extended = 330,
+    /// It is not open, or frozen.
+    Frozen,
+    /// It is wrapped lamports, which cross as lamports.
+    Native,
+    /// Somebody may spend from it. The token program forgets that when an account changes hands, so it is for its owner to revoke first.
+    Delegated,
+    /// Somebody but its owner may close it, and could while it is away. It is for them to give that up first.
+    Closable,
+}
+
+/// A token account of [`TOKEN_LEN`] bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenAccount {
+    pub mint: Key,
+    pub owner: Key,
+    pub amount: u64,
+    /// Who may close it, if not its owner.
+    pub closer: Option<Key>,
+}
+
+impl TokenAccount {
+    pub fn read(data: &[u8]) -> Option<Self> {
+        let key = |at: usize| -> Key { data[at..at + 32].try_into().expect("32 bytes") };
+        let amount = |data: &[u8]| u64::from_le_bytes(data[64..72].try_into().expect("8 bytes"));
+        (data.len() == TOKEN_LEN).then(|| TokenAccount { mint: key(0), owner: key(32), amount: amount(data), closer: (data[129..133] != [0; 4]).then(|| key(133)) })
+    }
+
+    /// The account, if it may leave a layer: all that it is can be given back to it. Who may close it is left to say where that matters ([`Unfit::Closable`]).
+    pub fn leaves(data: &[u8]) -> Result<Self, Unfit> {
+        let t = Self::read(data).ok_or(Unfit::Extended)?;
+        match (data[108], data[109..113] == [0; 4], data[72..76] == [0; 4]) {
+            (1, true, true) => Ok(t),
+            (1, false, _) => Err(Unfit::Native),
+            (1, _, false) => Err(Unfit::Delegated),
+            _ => Err(Unfit::Frozen),
+        }
+    }
+}
+
+/// Whether an account that came down as a token program's, `was`, may be `now`'s on the instance. It stays a token account, or the bridge's: on Solana it is one
+/// all the while, and only its key could make it another program's.
+pub fn stays_token(was: &Key, now: &Key) -> bool {
+    !is_token(was) || now == was || *now == BRIDGE
+}
+
 /// Whether an account of an instance may be given to `owner`. What [`BELOW`] has is a shell, and a token account's tokens would not be in the ledger's
 /// record of an account that came down.
 pub fn may_own(owner: &Key) -> bool {
-    ![BELOW, TOKEN, TOKEN_2022].contains(owner)
+    *owner != BELOW && !is_token(owner)
 }
 
 /// Whether an account of `owner` with `lamports` is gone when a transaction ends, as on Solana: with none, the address is empty then, whatever data was there. What is

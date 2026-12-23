@@ -64,6 +64,7 @@ use crate::simd_jit::{CompiledWordWitness, SimdJitError};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{fresh_zk_seed, ts12};
 
+mod address;
 pub mod cpi;
 mod sparse;
 mod syscalls;
@@ -834,6 +835,7 @@ pub(crate) fn trace_run(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 ram: &mut ram,
                 return_data: &mut return_data,
                 accesses: Vec::new(),
+                curve: &mut |h| Some(syscalls::on_curve(h)),
             };
             let r0 = if matches!(number, cpi::INVOKE_SIGNED_C | cpi::INVOKE_SIGNED_RUST) {
                 match calls.next() {
@@ -1251,12 +1253,12 @@ pub fn build_shard_rmw_records(
     Ok(recs)
 }
 
-/// The run's invocations, and its questions about sysvars, as call records: the tape its statement names.
+/// The run's invocations, and its questions about sysvars and for addresses, as call records: the tape its statement names.
 fn recorded_calls(trace: &SbpfExecutionTrace) -> Vec<cpi::SbpfCallRecord> {
     let mut charged = 0;
     let mut tape = Vec::new();
     for s in &trace.syscalls {
-        if matches!(s.number, cpi::INVOKE_SIGNED_C | cpi::INVOKE_SIGNED_RUST) || cpi::asks_sysvar(s.number) {
+        if cpi::is_recorded(s.number) {
             let side = |w: bool| s.accesses.iter().filter(|a| a.write == w).map(|a| (a.vaddr, a.bytes.clone())).collect();
             tape.push(cpi::SbpfCallRecord {
                 number: s.number,

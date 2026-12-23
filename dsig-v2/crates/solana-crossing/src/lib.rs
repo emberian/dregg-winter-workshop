@@ -17,7 +17,8 @@
 //! * Deployed for good, with no upgrade authority, and built for SBPF version 3. The bridge refuses the accounts of another: a program that
 //!   could change above or below would find in its accounts what it never wrote.
 //! * One that asks the runtime for nothing that differs between the two. Rent is the same, and a program asks for it as it does on Solana, by
-//!   `sol_get_sysvar` or `sol_get_rent_sysvar`. An instance has no clock and no other sysvar, and no syscall that looks for an address: the bump comes with the instruction.
+//!   `sol_get_sysvar` or `sol_get_rent_sysvar`. An instance has no clock and no other sysvar. It looks for a program's address as
+//!   Solana does (`Address::try_find_program_address`, Anchor's `bump`), at the same cost.
 //!   A program there can invoke the bridge, the System program (to create an account, transfer, allocate and assign, not with a seed) and programs that the instance has.
 //!   Where Solana itself runs a batch's transactions again, as it does for a vault that takes nobody's word, a run can invoke the first two, each time with at
 //!   most 16 accounts and signing by at most 4 addresses.
@@ -25,7 +26,8 @@
 //! **What an account can be**
 //! * At most 10,048 bytes, when it leaves and when it comes home: Solana lets an account grow by 10,240 bytes in one instruction, and what is kept of it
 //!   meanwhile has 192 of its own.
-//! * An account of this program, or one that it makes on the instance ([`empty`]). SPL Token accounts do not cross, and none is made below.
+//! * An account of this program, or one that it makes on the instance ([`empty`]). A token account is sent by whoever owns it and not by this crate:
+//!   the bridge's instruction `SEND_TOKEN`, which a program signs for one of its own. None is made below.
 //!
 //! **Accounts made below.** That nothing is at an address is true on one layer at a time, as an account is on one (Lean `one_ledger`). So an address goes down empty first,
 //! which who has its signature decides: the program for one that it derives, by [`empty`], and a holder for the address of a key, by the bridge's own
@@ -45,7 +47,7 @@
 //! While it is away its payer lends the rent of what is kept on Solana, and has it back when the account is home.
 //!
 //! An instruction for [`cross`] is [`TAG`], one of these bytes, and the bump of the program's [signing address](SIGNER_SEED), which the runtime checks when the program
-//! signs (an instance has no syscall to look for it):
+//! signs:
 //! * [`LEAVE`]. Accounts: the account, the signing address, payer (signer, writable), and what the bridge asks for besides:
 //!   shell, vault, mover record, deposit record, system program, bridge program; then what the program's rule reads.
 //! * [`FETCH`], for an account that is home. Accounts: the account, the signing address, shell, who paid for the shell, who paid for its growth, bridge

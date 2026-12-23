@@ -353,6 +353,9 @@ import PanZk.Zkvm.SbpfZkExec
 import PanZk.Zkvm.SbpfChipletSound.WholeTrace
 import PanZk.Zkvm.SbpfSparseSound.WholeBook
 import PanZk.Zkvm.SbpfSysvarRecord
+import PanZk.Zkvm.Ed25519Square
+import PanZk.Zkvm.SbpfAddressRecord
+import PanZk.Zkvm.TokenHomes
 import PanZk.Zkvm.Rv64ImGptMmap
 import PanZk.Zkvm.Rv64ImGptTeeth
 import PanZk.Bushel.CapTpVatMesh

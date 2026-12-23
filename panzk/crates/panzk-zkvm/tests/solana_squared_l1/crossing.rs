@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An account of a Solana program leaves Solana, is changed on the instance by the same program in a proved batch, and is back at its address with what
 //! it became (Lean `PanZk.Zkvm.AccountHomes`); and an address leaves with nothing at it, and is home with the account the program made there (`one_ledger`). Nobody's word is taken: L1 checks the batch's proof and runs the program again on the account.
-//! The program is `crossing-counter-sbf`.
+//! The program is `crossing-counter-sbf`. And two token accounts leave, one pays the other there by the token program's own code, and is home with what is left (`TokenHomes`).
 use super::*;
 use dsig_solana_wire::crossing::{self as cross, MOVER_SEED, SHELL_SEED, SIGNER_SEED, marked, strict_elf};
 use dsig_solana_wire::ledger_run::ACCOUNT;
@@ -207,4 +207,120 @@ fn there_and_back(born: bool, over: i64) {
     println!("{}", if born { "an address with nothing at it, and an account made there" } else { "an account" });
     println!("on Solana, for the account: may cross {may} units (once a program), leave {left}, land {landed}, fetch {fetched}");
     println!("for the batch: its proof {} units in {} calls, the program run again {} in {}", checked.units, checked.calls, ran.units, ran.calls);
+}
+
+/// Alice's token account, with 100, and bob's, with 5, leave Solana. In a proved batch she pays him 30 and sends hers home. L1 runs the token program again, settles, and pays her
+/// 70 out of the reserve, which then has what bob's account has below.
+#[test]
+fn token_accounts_leave_pay_below_and_one_is_home() {
+    let (alice, bob) = (user(1), user(2));
+    let (hers, his) = (addr(&alice), addr(&bob));
+    let signers = [1, 2].map(|n| Keypair::new_from_array([n; 32]));
+    let ([a, b], mint): ([Address; 2], Address) = ([[0x32; 32], [0x33; 32]], [0x31; 32]);
+    let vault = L1::vault_address();
+    let at = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &PROGRAM).0;
+    let shells = [a, b].map(|k| at(&[SHELL_SEED, &k]));
+    let key = Pubkey::new_from_array;
+    let rent = rent_here();
+    let lent = 293 * u64::from_le_bytes(rent[..8].try_into().unwrap());
+    let account = |k: Address, owner: Address, amount: u64| {
+        let mut data = vec![0; cross::TOKEN_LEN];
+        (data[..32].copy_from_slice(&mint), data[32..64].copy_from_slice(&owner), data[64..72].copy_from_slice(&amount.to_le_bytes()));
+        data[108] = 1;
+        AccountInfoSnapshot { pubkey: k, lamports: lent, owner: TOKEN, executable: false, data }
+    };
+
+    // The instance has mainnet's token program.
+    let id = solana_key(&vault.to_bytes());
+    let programs = Programs { deployed: vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))], token: TOKEN, reserved: Reserved::runtime(), rent };
+    let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: E80 };
+    let mut world = World::default();
+    let of = StepChain { id, profile: E80, solana: Some(world.add(chain.clone())), floors: None };
+    let genesis = StepLedger::genesis(vec![], &[]).unwrap();
+    let (was, now) = ([account(a, hers, 100), account(b, his, 5)], account(a, hers, 70));
+    let x: [_; 2] = std::array::from_fn(|i| marked(i as u64 + 1, &TOKEN, &was[i].data));
+    let home = marked(1, &TOKEN, &now.data);
+    let none = (SYSTEM, false, false);
+    let work = [
+        Instruction { program: TOKEN, accounts: vec![(a, false, true), (b, false, true), (hers, true, false)], data: [&[3][..], &30u64.to_le_bytes()].concat() },
+        Instruction { program: BRIDGE_PROGRAM, accounts: vec![(a, false, true), (hers, true, false), none, none, (BRIDGE_PROGRAM, false, false)], data: vec![cross::SEND_TOKEN] },
+        Instruction { program: BRIDGE_PROGRAM, accounts: vec![(a, false, true)], data: release_data(lent, &home) },
+    ];
+    let m = message(&chain, 0, &hers, &work);
+    let marks = Marks::from([(a, 1), (b, 2)]);
+    let before = [vec![wallet(hers, PURSE)], was.to_vec()].concat();
+    let (t, evidence, _) = claims::solana_transaction(&chain, m.clone(), vec![alice.sign(&m).to_bytes()], before, &marks.into(), vec![], [4; 32]).unwrap();
+    let mut batch = Batch::new(of.instance(), &genesis);
+    batch.deposit(root_of(&hers), PURSE).unwrap();
+    (0..2).for_each(|i| batch.arrive(root_of(&was[i].pubkey), lent, root_of(&shells[i].to_bytes()), x[i]).unwrap());
+    batch.transaction(&t).unwrap();
+    let made = batch.claims().to_vec();
+    claims::discharge(&world, &of, &made, &ClaimBundle { proofs: vec![evidence.clone()], pq: None }).unwrap();
+    let exits = t.exits.clone();
+    assert_eq!(exits, [Crossing { to: root_of(&a), n: lent, kind: ACCOUNT, data: home }]);
+    let (counts, rooms) = room("claims");
+    let (proof, after) = batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let words = proof.words().unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&rooms).unwrap())].concat());
+
+    // Solana: the mint, the two accounts, and they leave.
+    let mut l = L1::open_with(&genesis.commitment(), settle::name(&H, &of.instance(), &digest));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    let mut minted = vec![0; cross::MINT_LEN];
+    (minted[36..44].copy_from_slice(&105u64.to_le_bytes()), minted[45] = 1);
+    let token = key(TOKEN);
+    for (k, data) in [(mint, minted), (a, was[0].data.clone()), (b, was[1].data.clone())] {
+        l.svm.set_account(key(k), SvmAccount { lamports: lent, data, owner: token, executable: false, rent_epoch: u64::MAX }).unwrap();
+    }
+    l.deposit(PURSE, hers);
+    let (payer, reserve) = (AccountMeta::new(l.payer.pubkey(), true), at(&[cross::RESERVE_SEED, l.vault.as_ref(), &mint]));
+    for i in 0..2 {
+        let accounts = vec![
+            rw(key(was[i].pubkey)), AccountMeta::new_readonly(signers[i].pubkey(), true), payer.clone(), rw(shells[i]), rw(l.vault), rw(l.record(l1::DEPOSIT_SEED, i as u64 + 1)),
+            ro(Pubkey::default()), ro(key(mint)), rw(reserve), ro(token),
+        ];
+        l.svm.expire_blockhash();
+        let ix = l.ix(accounts, vec![cross::SEND_TOKEN]);
+        let tx = solana_transaction::Transaction::new_signed_with_payer(&[ix], Some(&l.payer.pubkey()), &[&l.payer, &signers[i]], l.svm.latest_blockhash());
+        println!("a token account leaves for {} units", l.svm.send_transaction(tx).unwrap().compute_units_consumed);
+    }
+    let tokens = |l: &L1, k: Pubkey| cross::TokenAccount::read(&l.svm.get_account(&k).unwrap().data).unwrap().amount;
+    assert_eq!([tokens(&l, reserve), tokens(&l, key(a)), tokens(&l, key(b))], [105, 0, 0]);
+    let queue: Vec<Crossing> = l.queue().iter().map(|d| d.crossing().unwrap()).collect();
+    for i in 0..2 {
+        let data = dsig_solana_wire::ledger_run::carried(&root_of(&shells[i].to_bytes()), &x[i]);
+        assert_eq!(queue[i + 1], Crossing { to: root_of(&was[i].pubkey), n: lent, kind: ACCOUNT, data });
+    }
+
+    // L1 checks the proof and runs the token program again.
+    let (sealed, records, _) = l.seal_programs(&chain);
+    let script = l1_claims::script(&world, &of, &made, &[evidence], &Default::default()).unwrap();
+    let opening = l1_claims::opening(&world, &of, &script).unwrap();
+    let (shown, r) = l.open_claims(&opening, &script, &records, 70);
+    r.unwrap();
+    let sealed_key = l.seal(&proof, &rooms);
+    assert_eq!(sealed_key.digest, digest);
+    let (check, _) = l.upload(&sealed_key, &words, 50);
+    l.check(&sealed_key, check, &words).unwrap();
+    l.tell(check, &queue, &exits, &[digest]).unwrap_err();
+    let ran = l.show(shown, &script, &script.shows[0], &sealed).unwrap();
+    l.settle_check(check, &[digest], Some(shown)).unwrap();
+    let above = [Exit::of(&exits[0])];
+    let h = Header { inbox: 3, ..header_of(&l, &genesis.commitment(), after.commitment(), &above) };
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2, 3]), true, &[check]).unwrap();
+
+    // Hers is home with 70, and the reserve has bob's 35.
+    let record = l.record(l1::BATCH_SEED, h.seq);
+    let paid = l.paid_for(record, l1::B_PAYER);
+    let accounts = vec![payer, rw(l.vault), rw(record), rw(paid), rw(key(a)), rw(shells[0]), ro(Pubkey::default()), ro(Pubkey::default())];
+    let as_it_left = l.ix(accounts.clone(), [&[cross::LAND][..], &claim_data(&h, &above, 0), &TOKEN, &[0], &was[0].data].concat());
+    assert_eq!(error_of(l.send(&[as_it_left], false)), "InstructionError(0, MissingRequiredSignature)");
+    let ix = l.ix(accounts, [&[cross::LAND][..], &claim_data(&h, &above, 0), &TOKEN, &[0], &now.data].concat());
+    let landed = units(l.send(&[ix], false));
+    let ix = l.ix(vec![rw(key(a)), rw(shells[0]), rw(l.payer.pubkey()), rw(l.vault), rw(reserve), ro(token)], vec![cross::FETCH_TOKEN]);
+    let fetched = units(l.send(&[ix], false));
+    let there = l.svm.get_account(&key(a)).unwrap();
+    assert_eq!((there.owner, there.lamports, there.data), (token, lent, now.data));
+    assert_eq!([tokens(&l, reserve), tokens(&l, key(b))], [35, 0]);
+    println!("on Solana, for a token account: land {landed} units, fetch {fetched}; the token program run again {} in {} calls", ran.units, ran.calls);
 }

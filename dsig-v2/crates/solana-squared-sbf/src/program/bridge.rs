@@ -63,7 +63,7 @@ fn committee(vault: &AccountView, v: &[u8; VAULT_LEN]) -> Handoff {
     Handoff::from_body(*vault.address().as_array(), body)
 }
 
-fn signs_with_vault(v: &[u8; VAULT_LEN], call: impl FnOnce(&[Signer]) -> ProgramResult) -> ProgramResult {
+pub(super) fn signs_with_vault(v: &[u8; VAULT_LEN], call: impl FnOnce(&[Signer]) -> ProgramResult) -> ProgramResult {
     let seeds = [
         Seed::from(VAULT_SEED.as_slice()),
         Seed::from(&v[V_AUTHORITY..V_NAMESPACE]),
@@ -834,14 +834,20 @@ pub(super) fn frozen(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN
 }
 
 /// Pay `amount` more of the `most` lamports the vault has for what the counter at `at` counts.
-pub(super) fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
+fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
+    draw(vault, v, at, amount, most)?;
+    credit(to, amount)
+}
+
+/// Take them out of the vault, for the caller to give.
+pub(super) fn draw(vault: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
     let paid = rd_u64(v, at).checked_add(amount).ok_or(OVERFLOW)?;
     if paid > most {
         return Err(ProgramError::InsufficientFunds);
     }
     wr_u64(&mut vault.try_borrow_mut()?, at, paid);
     vault.set_lamports(vault.lamports().checked_sub(amount).ok_or(ProgramError::InsufficientFunds)?);
-    credit(to, amount)
+    Ok(())
 }
 
 /// Give a deposit no batch took back; the record goes, and a frozen vault makes no other. Accounts: vault, the record, whom the record

@@ -23,7 +23,7 @@
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
 //!   (de)serialization, which the off-chain prover has.
 //!
-//! A program may invoke the System program and the ledger's bridge, which are rules here as they are off chain, and ask what rent is.
+//! A program may invoke the System program and the ledger's bridge, which are rules here as they are off chain, ask what rent is, and look for its addresses.
 //!
 //! What is not known here is refused: another key's leg, a program that invokes another, a syscall the
 //! execution book does not have. Then the batch does not settle; it is never settled on somebody's word.
@@ -149,6 +149,8 @@ pub mod price {
     /// One instruction of the bytecode, and a syscall.
     pub const STEP: u64 = 190;
     pub const SYSCALL: u64 = 900;
+    /// One trial for an address of a program.
+    pub const TRIAL: u64 = 2_500;
     pub const INSTRUCTION: u64 = 20_000;
     /// One more in a numeral: two compressions.
     pub const NUMERAL: u64 = 13_000;
@@ -897,7 +899,7 @@ fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
         }
         // An account that its program gave to the bridge: its lamports and digest.
         [4, n @ ..] if *program == BRIDGE && n.len() == 40 => Some((u64_at(n, 0), Some(dg(&n[8..])))),
-        [crossing::TAKE] if *program == BRIDGE => None,
+        [crossing::TAKE | crossing::SEND_TOKEN] if *program == BRIDGE => None,
         _ if *program == BRIDGE => return Err(Refused::Message),
         _ => None,
     })
@@ -1053,7 +1055,7 @@ fn leaf(m: &[u8], key: &Dg, i: &Image) -> Res<Dg> {
         }
         return Ok(chain(&[*key, crossing::marked(i.mark - 1, owner, data), [1, i.lamports, 0, 0], ZERO, ZERO, ZERO]));
     }
-    let token = *owner == TOKEN || *owner == TOKEN_2022;
+    let token = crossing::is_token(owner);
     let asset = |mint: Dg| chain(&[mint, [2, 0, 0, 0]])[0];
     // The amount a mint or a token account has beside its data, and the block that says what the account is.
     let (hole, block) = match data.len() {
@@ -1587,6 +1589,14 @@ impl<'a> Tx<'a> {
                         left -= price;
                         r[0] = match imm {
                             sys::INVOKE_SIGNED_C | sys::INVOKE_SIGNED_RUST => invoke(h, base, &mem, imm, &r, &mut spent, self.derive)?,
+                            sys::CREATE_ADDRESS | sys::FIND_ADDRESS => match address(&mem, imm, &r, &mut spent, &mut left, self.derive)? {
+                                Some(r0) => r0,
+                                // Nothing is written yet: the next call begins it again, with all of its units.
+                                None => {
+                                    spent -= 1;
+                                    break;
+                                }
+                            },
                             _ => syscall(&mem, imm, &r, &mut spent, &h.rent)?,
                         };
                         pc += 1;
@@ -1869,7 +1879,7 @@ fn put(i: &mut Image, held: &mut [u8], program: &Dg, may: bool, lamports: u64, n
     }
     if owner != i.owner {
         let to = bytes(&owner);
-        if !may || !owned || new.iter().any(|b| *b != 0) || !(*to == SYSTEM || *to == BRIDGE || (i.mark != 0 && crossing::may_own(to))) {
+        if (i.mark != 0 && !crossing::stays_token(bytes(&i.owner), to)) || !may || !owned || new.iter().any(|b| *b != 0) || !(*to == SYSTEM || *to == BRIDGE || (i.mark != 0 && crossing::may_own(to))) {
             return Err(Refused::Rule);
         }
         i.owner = owner;
@@ -1897,6 +1907,8 @@ fn rule(h: &mut Head, base: *mut u8, keys: &[Key], program: &Key, roles: &[Role]
         // Whoever has the address of an empty one signs with it, and a program for its account with its own.
         let own = match data {
             [crossing::TAKE] => i.owner == ZERO && len == 0 && by.index == r.index,
+            // A token account is for its owner to send.
+            [crossing::SEND_TOKEN] => crossing::is_token(bytes(&i.owner)) && crossing::TokenAccount::leaves(&held(i)[..len]).is_ok_and(|t| t.owner == keys[by.index]),
             &[crossing::TAKE, bump] => derive(&[crossing::SIGNER_SEED, &[bump]], bytes(&i.owner)) == Some(keys[by.index]),
             _ => return Err(Refused::Syscall),
         };
@@ -2103,6 +2115,71 @@ fn invoke(h: &mut Head, base: *mut u8, m: &Memory<'_>, number: u32, r: &[u64; 11
     Ok(0)
 }
 
+/// The running program asks for an address by some seeds, or looks for one: the first of the seeds with 255, 254, … after them that is no point of the curve (Lean
+/// `SbpfWordSys.sysFindPda`). `None` when what is `left` does not reach to the end of it, and `spent` is as it was.
+#[inline(never)]
+fn address(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64, left: &mut u64, derive: Derive) -> Res<Option<u64>> {
+    const UNITS_A_TRIAL: u64 = 1_500;
+    let find = number == sys::FIND_ADDRESS;
+    let [_, descs, count, program, out, bump_out, ..] = *r;
+    if count > if find { 15 } else { 16 } || (count != 0 && descs % 8 != 0) {
+        return Err(Refused::Fault);
+    }
+    // One place more, for the number.
+    let mut seeds = [&[][..]; 16];
+    for (i, seed) in (0..count).zip(&mut seeds) {
+        let d = m.slice(descs + 16 * i, 16)?;
+        let len = u64_at(d, 8);
+        if len > 32 {
+            return Err(Refused::Fault);
+        }
+        *seed = m.slice(u64_at(d, 0), len)?;
+    }
+    let program: &Key = m.slice(program, 32)?.try_into().expect("32 bytes");
+    let count = count as usize;
+    let mut used = *spent;
+    for bump in (1..=255u8).rev() {
+        if *left < price::TRIAL {
+            return Ok(None);
+        }
+        *left -= price::TRIAL;
+        used = used.checked_add(UNITS_A_TRIAL).filter(|s| *s <= UNITS).ok_or(Refused::Fault)?;
+        let last = [bump];
+        let mut all = seeds;
+        let n = if find {
+            all[count] = &last;
+            count + 1
+        } else {
+            count
+        };
+        let Some(k) = derive(&all[..n], program) else {
+            if find {
+                continue;
+            }
+            *spent = used;
+            return Ok(Some(1));
+        };
+        if find {
+            // The runtime compares the places in their regions, whatever the regions.
+            let (a, b) = (out & 0xFFFF_FFFF, bump_out & 0xFFFF_FFFF);
+            m.ram(bump_out, 1)?;
+            if b >= a && b < a + 32 {
+                return Err(Refused::Fault);
+            }
+        }
+        // SAFETY: mapped for as many bytes; the seeds are not used any more.
+        unsafe {
+            core::ptr::copy_nonoverlapping(k.as_ptr(), m.ram(out, 32)?, 32);
+            if find {
+                m.ram(bump_out, 1)?.write(bump);
+            }
+        }
+        *spent = used;
+        return Ok(Some(0));
+    }
+    Err(Refused::Fault)
+}
+
 /// Where the account at place `index` of the message begins in the input of the running instruction, as the program has it.
 fn input_of(h: &Head, ix: &Ix<'_>, index: usize) -> Res<u64> {
     let mut at = (4u64 << 32) + 8;
@@ -2133,6 +2210,8 @@ mod sys {
     pub const INVOKE_SIGNED_RUST: u32 = 0xd744_9092;
     pub const GET_RENT: u32 = 0xbf71_88f6;
     pub const GET_SYSVAR: u32 = 0x13c1_b505;
+    pub const CREATE_ADDRESS: u32 = 0x9377_323c;
+    pub const FIND_ADDRESS: u32 = 0x4850_4a38;
 }
 
 /// What a syscall costs here.

@@ -173,9 +173,10 @@ def SysLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (
         if isHeightN h then (mem sysCfgCell).1 else if isCmpN h && some_ then r 4 else 0#64,
         recBase, fin] ret
 
-/-- An invocation or a question about a sysvar, by number: a recorded call. -/
+/-- An invocation, a question about a sysvar or one for an address, by number: a recorded call. -/
 def isRecordedN (h : BitVec 64) : Bool :=
-  (decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)) || (decide (h = 0xbf7188f6#64) || decide (h = 0x13c1b505#64))
+  (decide (h = 0xa22b9c85#64) || decide (h = 0xd7449092#64)) ||
+    ((decide (h = 0xbf7188f6#64) || decide (h = 0x13c1b505#64)) || (decide (h = 0x9377323c#64) || decide (h = 0x48504a38#64)))
 
 /-- What a lane of the dispatcher that starts a recorded call has saved, and what it calls. -/
 def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In) (ret : BitVec 64) : Prop :=
@@ -187,7 +188,7 @@ def InvokeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (x : In
 
 theorem recorded_not_served {h : BitVec 64} (hi : isRecordedN h = true) : (isMemN h || isLogN h || isHeightN h) = false := by
   simp only [isRecordedN, Bool.or_eq_true, decide_eq_true_eq] at hi
-  rcases hi with (e | e) | (e | e) <;> subst e <;> decide
+  rcases hi with (e | e) | ((e | e) | (e | e)) <;> subst e <;> decide
 
 section
 variable {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
@@ -735,9 +736,18 @@ theorem wp_recordedW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Na
   intro e n5 e5 _ ⟨a5, b5, v5⟩
   refine (wp_orW (by omega) b5).step ?_
   intro de n6 e6 _ ⟨a6, b6, _, v6⟩
-  refine (wp_orW (by omega) b6).weaken ?_
-  intro m n7 e7 _ ⟨a7, b7, _, v7⟩
-  exact ⟨by omega, b7, by rw [v7, v3, v6, v1, v2, v4, v5, SysM.orM, SysM.orM, SysM.orM]; rfl⟩
+  refine (wp_is (h := h) (by omega)).step ?_
+  intro f n7 e7 _ ⟨a7, b7, v7⟩
+  refine (wp_is (h := h) (by omega)).step ?_
+  intro i n8 e8 _ ⟨a8, b8, v8⟩
+  refine (wp_orW (by omega) b8).step ?_
+  intro fi n9 e9 _ ⟨a9, b9, _, v9⟩
+  refine (wp_orW (by omega) b9).step ?_
+  intro q n10 e10 _ ⟨a10, b10, _, v10⟩
+  refine (wp_orW (by omega) b10).weaken ?_
+  intro m n11 e11 _ ⟨a11, b11, _, v11⟩
+  exact ⟨by omega, b11, by
+    rw [v11, v3, v10, v6, v9, v1, v2, v4, v5, v7, v8, SysM.orM, SysM.orM, SysM.orM, SysM.orM, SysM.orM]; rfl⟩
 
 theorem wp_routeRecW {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt} {inv : W .mask}
     {step number callee units r0 : W .u64} {i : Bool} (h1 : inv.id < n) (h2 : step.id < n) (h3 : number.id < n)

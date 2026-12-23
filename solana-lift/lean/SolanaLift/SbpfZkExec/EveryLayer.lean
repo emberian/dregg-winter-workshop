@@ -12,7 +12,7 @@ the programs a transaction loaded. `elsewhere env …` is `env` with all of thos
 `same_on_every_layer`: if one run is a proved statement of the book, and the program invoked nothing, then the runtime's outcome on the
 other layer is equal: the accounts, the units, the result. The program cannot have asked for the clock, because the book serves no syscall
 that gives it (`servedSys`) and no record answers for one (`PanZk.Zkvm.SbpfSysvarRecord.AnswersRent`), so a program that needs it has no proved run, and cannot be run on an
-instance at all. The rent it may ask for: then its run is the same where the rent is the same, by `runRec_answers`, which is about the word machine. Where a program
+instance at all. The rent it may ask for, and an address of a program: then its run is the same where the rent is the same, by `PanZk.Zkvm.SbpfAddressRecord.runRec_answers`, which is about the word machine. Where a program
 invokes another, the outcome is that of the callees, each of which is again such a run.
 -/
 

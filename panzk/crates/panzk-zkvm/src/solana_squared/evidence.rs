@@ -78,7 +78,7 @@ use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, 
 use crate::bushel_host::digest50;
 use dsig_solana_wire::bridge_vault::{Call, call_digest, message_salt, message_signers};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::crossing::{SIGNER_SEED, System, TAKE, content, ends, kept, may_own, per_byte, signing};
+use dsig_solana_wire::crossing::{SEND_TOKEN, SIGNER_SEED, System, TAKE, content, ends, kept, may_own, per_byte, signing, stays_token};
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, bytes};
 use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
@@ -573,8 +573,8 @@ fn move_of(msg: &ParsedSolanaMessage<'_>, ix: usize) -> Result<Option<Move>, Str
             };
             Some(Move::Up { child, exit })
         }
-        // An empty address leaves, which moves nothing yet ([`cpi::rule`]).
-        (BRIDGE_PROGRAM, [TAKE]) => None,
+        // An empty address leaves, or a token account, which moves nothing yet ([`cpi::rule`]).
+        (BRIDGE_PROGRAM, [TAKE | SEND_TOKEN]) => None,
         (BRIDGE_PROGRAM, _) => return Err("not an instruction of the bridge".into()),
         _ => None,
     })
@@ -688,6 +688,8 @@ pub struct Walked {
     pub marks: Marks,
     /// What went home, as its program left it, with its number.
     pub gone: Vec<(u64, AccountInfoSnapshot)>,
+    /// The most bytes that each account had between two instructions, in the order of the statement.
+    pub most: Vec<usize>,
 }
 
 type RunStep<'a> = dyn FnMut(usize, &Txn, &Instr) -> Result<Txn, String> + 'a;
@@ -790,7 +792,10 @@ pub fn walk(
     let rent = per_byte([le_u64(&chain.programs.rent[..8]), le_u64(&chain.programs.rent[8..16])]).ok_or("a rent of a threshold that Solana never had")?;
     let mut was: Vec<_> = images.iter().map(|a| (content(&a.owner, &a.data), a.lamports)).collect();
     let stays = |a: &AccountInfoSnapshot, was: (Option<u64>, u64)| if kept(rent, &a.owner, &a.data, a.lamports, was) { Ok(()) } else { Err("an account left with less than its rent") };
+    let mut most: Vec<usize> = images.iter().map(|a| a.data.len()).collect();
+    let see = |most: &mut Vec<usize>, images: &[AccountInfoSnapshot]| most.iter_mut().zip(images).for_each(|(m, a)| *m = a.data.len().max(*m));
     for (i, ix) in msg.instructions.iter().enumerate() {
+        see(&mut most, &images);
         let program = *msg.static_keys.get(ix.program_idx as usize).ok_or("the instruction's program is not among the message's keys")?;
         if let Some(m) = move_of(&msg, i)? {
             let (src, dst, amount) = match m {
@@ -863,7 +868,7 @@ pub fn walk(
                     let (owner, data) = brought.remove(&k).ok_or("an account that comes back without its data")?;
                     // As the exit has it; or, given back, as it left.
                     let is = if exit.kind == ACCOUNT { exit.data } else { dg(&a.data[64..]) };
-                    if marked(mark, &owner, &data) != is || !may_own(&owner) {
+                    if marked(mark, &owner, &data) != is || !(may_own(&owner) || a.data[32..64] == owner) {
                         return Err("not the account that comes back".into());
                     }
                     if !calls.contains_key(&child) || ix.accounts.len() != 2 || !ix.accounts.iter().all(|i| writable(*i as usize)) {
@@ -938,6 +943,7 @@ pub fn walk(
                     }
                     // An account is given to a program only at an address that came down, empty or not: one made at another would be a second account of
                     // an address that lives above (Lean `AccountHomes.Homed`, `tooth_empty_in_two_places`).
+                    Some(_) if marks.contains_key(k) && !stays_token(&was.owner, &a.owner) => return Err("a token account that came down made another's".into()),
                     Some(_) if was.owner != a.owner && ![SYSTEM_PROGRAM_ID, BRIDGE_PROGRAM].contains(&a.owner) && !(marks.contains_key(k) && may_own(&a.owner)) => {
                         return Err("an account given to a program".into());
                     }
@@ -962,7 +968,11 @@ pub fn walk(
             }
         }
         step(&mut images, act, 0)?;
+        if known_images.iter().zip(&images).any(|(was, a)| marks.contains_key(&a.pubkey) && !stays_token(&was.owner, &a.owner)) {
+            return Err("a token account that came down made another's".into());
+        }
     }
+    see(&mut most, &images);
     if !brought.is_empty() {
         return Err("data of an account that does not come back".into());
     }
@@ -975,7 +985,7 @@ pub fn walk(
     for a in images.iter_mut().filter(|a| ends(a.lamports, &a.owner)) {
         *a = absent(&a.pubkey);
     }
-    Ok(Walked { after: images, ports, fee, exits, marks, gone })
+    Ok(Walked { after: images, ports, fee, exits, marks, gone, most })
 }
 
 /// The most bytes that each account a message names has in it while it is carried out, `before` being those that were there. Whoever runs it again in a place with fixed
@@ -1006,7 +1016,8 @@ pub fn sizes(
     };
     let images: Vec<_> = written.iter().map(|k| before.iter().find(|a| a.pubkey == *k).cloned().unwrap_or(absent(k))).collect();
     let w = walk(chain, message, &images, aside, calls, &mut run)?;
-    images.iter().chain(&w.after).for_each(|a| see(&a.pubkey, a.data.len()));
+    // What a message's own instructions of the bridge and the System program make of an account no run has seen.
+    images.iter().zip(&w.most).for_each(|(a, n)| see(&a.pubkey, *n));
     Ok(most.into_inner())
 }
 

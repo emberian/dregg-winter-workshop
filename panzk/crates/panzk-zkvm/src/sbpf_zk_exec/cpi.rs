@@ -20,7 +20,8 @@ use std::sync::{Arc, OnceLock};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use sha2::{Digest, Sha256};
 
-use super::syscall_number::{GET_RENT_SYSVAR, GET_SYSVAR};
+use super::address::{self, Roots};
+use super::syscall_number::{CREATE_PROGRAM_ADDRESS, GET_RENT_SYSVAR, GET_SYSVAR, TRY_FIND_PROGRAM_ADDRESS};
 use super::{
     SYSVAR_RENT_ID, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START, SBPF_MM_STACK_START, SbpfLayout, SbpfShardInput, SbpfZkError,
 };
@@ -817,6 +818,16 @@ pub fn asks_sysvar(number: u32) -> bool {
     matches!(number, GET_RENT_SYSVAR | GET_SYSVAR)
 }
 
+/// `sol_create_program_address` and `sol_try_find_program_address`, which a record answers (Lean `SbpfSysvarRecord.asksAddress`).
+pub fn asks_address(number: u32) -> bool {
+    matches!(number, CREATE_PROGRAM_ADDRESS | TRY_FIND_PROGRAM_ADDRESS)
+}
+
+/// Whether a run has a record of a call of this number (Lean `isRecorded`).
+pub fn is_recorded(number: u32) -> bool {
+    matches!(number, INVOKE_SIGNED_C | INVOKE_SIGNED_RUST) || asks_sysvar(number) || asks_address(number)
+}
+
 /// Whether the record is what the runtime does when it is asked for the rent, which is `rent` (Lean `SbpfSysvarRecord.AnswersRent`). There is no such record of a
 /// question about another sysvar, or for more than the rent has.
 fn answers_rent(r: &SbpfCallRecord, rent: &Rent) -> bool {
@@ -1002,6 +1013,8 @@ pub enum CalleeProof {
     Run(Box<RunProof>),
     /// No callee: a question about the rent, whose answer is in [`Programs`].
     Rent,
+    /// No callee: an address of the program, with what shows of each digest on the way whether it is a point of the curve.
+    Address(Roots),
 }
 
 /// The programs a verifier knows, by address.
@@ -1080,12 +1093,13 @@ fn system(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
 /// The bridge of an instance takes an account from the program that owns it, to leave for where `to` says
 /// ([`dsig_solana_wire::crossing`]): `[TAKE, bump]` on the account, the program's signing address, payer, shell and `to`. The bridge is the
 /// instance's own, so nothing is asked of the program afterwards: the account is the bridge's, and its data is `to`, the program and what it had.
-/// An address where nothing is leaves by `[TAKE]`, and signs in the place of the program. Only what came down leaves.
+/// An address where nothing is leaves by `[TAKE]`, and signs in the place of the program; a token account by `[SEND_TOKEN]`, and its owner signs. Only what came down leaves.
 fn bridge_take(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
-    use dsig_solana_wire::crossing::{MAX_DATA, SIGNER_SEED, TAKE, TAKE_UNITS, sealed_data};
+    use dsig_solana_wire::crossing::{MAX_DATA, SEND_TOKEN, SIGNER_SEED, TAKE, TAKE_UNITS, TokenAccount, is_token, sealed_data};
     let ((key, a), (signer, _), (to, _)) = (txn.at(instr, 0)?, txn.at(instr, 1)?, txn.at(instr, 4)?);
     let own = match instr.data[..] {
         [TAKE] => a.owner == SYSTEM_PROGRAM && a.data.is_empty() && signer.index == key.index,
+        [SEND_TOKEN] => is_token(&a.owner) && TokenAccount::leaves(&a.data).is_ok_and(|t| t.owner == txn.keys[signer.index]),
         // The one that signs for the account's owner is that program: its address of this seed.
         [TAKE, bump] => derive_address(&[SIGNER_SEED.to_vec(), vec![bump]], &a.owner) == Some(txn.keys[signer.index]),
         _ => return Err(CpiError::Callee("not a call of the bridge")),
@@ -1162,7 +1176,14 @@ pub fn prove_run(
     // The callees' proofs go with the invocations, in order.
     let mut proofs = proofs.into_iter();
     let calls = super::recorded_calls(&trace).into_iter();
-    let calls = calls.map(|r| Ok((r.clone(), if asks_sysvar(r.number) { CalleeProof::Rent } else { proofs.next().ok_or(SbpfZkError::InvalidBytecode("an invocation without its callee"))? })));
+    let calls = calls.map(|r| {
+        let by = match r.number {
+            n if asks_sysvar(n) => CalleeProof::Rent,
+            n if asks_address(n) => CalleeProof::Address(address::roots(&input, &r).ok_or(SbpfZkError::InvalidBytecode("a search that finds no address"))?),
+            _ => proofs.next().ok_or(SbpfZkError::InvalidBytecode("an invocation without its callee"))?,
+        };
+        Ok((r, by))
+    });
     let calls = calls.collect::<Result<_, SbpfZkError>>()?;
     Ok((RunProof { proof, slots, calls }, (after, used)))
 }
@@ -1205,6 +1226,12 @@ pub fn verify_run(
             }
             continue;
         }
+        if asks_address(r.number) {
+            if !matches!(by, CalleeProof::Address(roots) if address::is_shown(&input, r, roots)) {
+                return Err(CpiError::Record("not the address that the runtime finds"));
+            }
+            continue;
+        }
         let left = units.checked_sub(r.spent).ok_or(CpiError::OutOfUnits)?;
         let caller = Caller { txn: &now, instr, input: &sr, reserved: &programs.reserved, units: left };
         now = join(&caller, r, &mut |t, i, u| verify_callee(programs, t, i, u, profile, by))?;
@@ -1219,7 +1246,7 @@ fn verify_callee(
 ) -> Res<Outcome> {
     match by {
         CalleeProof::System => system(txn, instr, units),
-        CalleeProof::Rent => Err(CpiError::Callee("an invocation answered as a question")),
+        CalleeProof::Rent | CalleeProof::Address(_) => Err(CpiError::Callee("an invocation answered as a question")),
         CalleeProof::Bridge if txn.keys[instr.program] == BRIDGE_PROGRAM => bridge_take(txn, instr, units),
         CalleeProof::Bridge => Err(CpiError::Callee("not the bridge")),
         CalleeProof::Token(p) => {

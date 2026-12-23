@@ -17,6 +17,9 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 
+#[path = "on_solana/tokens.rs"]
+mod tokens;
+
 const PROGRAM: Address = Address::new_from_array([97; 32]);
 const COUNTERS: Address = Address::new_from_array([0xC0; 32]);
 const COUNTER: Address = Address::new_from_array([0xC1; 32]);
@@ -62,11 +65,12 @@ impl Net {
         for k in [&alice, &payer] {
             svm.airdrop(&k.pubkey(), 10_000_000_000).unwrap();
         }
-        let vault = at(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
+        let (vault, bump) = Address::find_program_address(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
         let mut net = Net { svm, alice, payer, vault, counter: COUNTER, fees: 0 };
         let mut b = vec![0; v::VAULT_LEN];
         b[..8].copy_from_slice(v::VAULT_SEED);
         b[v::V_AUTHORITY..v::V_NAMESPACE].copy_from_slice(net.payer.pubkey().as_ref());
+        b[v::V_BUMP] = bump;
         net.put(vault, PROGRAM, 50_000_000, b);
         net.put(COUNTER, COUNTERS, LAMPORTS, vec![0; 40]);
         net.count(0).unwrap();
@@ -448,6 +452,11 @@ impl Net {
         self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new(self.alice.pubkey(), true), ro(SYSTEM)], vec![how, bump])
     }
 
+    /// The program looks for the address, makes the counter if none is there, and counts.
+    fn make_found(&mut self, n: u8) -> Result<u64, String> {
+        self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new(self.alice.pubkey(), true), ro(SYSTEM)], vec![4, n])
+    }
+
     fn close(&mut self) -> Result<u64, String> {
         self.send(COUNTERS, vec![rw(self.counter), AccountMeta::new(self.alice.pubkey(), true)], vec![])
     }
@@ -510,6 +519,8 @@ fn an_address_goes_down_empty_and_comes_home_with_what_was_made_there() {
         assert!(net.make(how, bump).is_err());
     }
     assert!(net.send_empty(net.signs(), bump).is_err());
+    // Nor does its program by looking for the address itself, which it does for any other holder of nothing.
+    assert!(net.make_found(1).is_err());
 
     // Below the counter was made there, with 1,000,000 lamports, and counted to 7.
     let (seven, record) = (net.at_count(7), net.record());
@@ -526,6 +537,15 @@ fn an_address_goes_down_empty_and_comes_home_with_what_was_made_there() {
     assert_eq!(net.get(&net.counter).data, net.at_count(8));
     assert_eq!(net.get(&net.shell()).lamports, 0);
     println!("units: an empty address leaves {sent}, lands as a counter {landed}, is fetched {fetched}");
+}
+
+#[test]
+fn a_program_that_looks_for_its_address_makes_its_counter_there() {
+    let (mut net, _) = Net::born();
+    let first = net.make_found(3).unwrap();
+    let again = net.make_found(4).unwrap();
+    assert_eq!((net.get(&net.counter).owner, net.get(&net.counter).data), (COUNTERS, net.at_count(7)));
+    println!("units: looked for and made {first}, looked for and counted {again}");
 }
 
 #[test]

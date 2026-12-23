@@ -187,6 +187,11 @@ pub enum L1Action {
         owner: Address,
         data: Vec<u8>,
     },
+    /// Pay a token account that was landed its tokens, out of the vault's reserve, and make it its owner's again (`crossing::FETCH_TOKEN`). Anybody's call; it fails while
+    /// the mint's authority has the account frozen.
+    FetchToken {
+        account: Address,
+    },
     /// Slash an equivocating operator on two conflicting signed `Preconf` promises (`SLASH_EQUIVOCATION`).
     SlashEquivocation {
         evidence: [(Preconf, [u8; 64]); 2],
@@ -723,6 +728,36 @@ impl<R: L1Rpc> VaultClient<R> {
         self.with_written(&[&head[..], data].concat(), |held| send(held, brought_from(0, head.len())))
     }
 
+    /// Send the token account `account` of `owner` into the vault's ledger, where it has its tokens at the same address (`crossing::SEND_TOKEN`). The payer lends it its rent there.
+    pub fn send_token(&self, account: &Address, owner: &Keypair) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let key = Pubkey::new_from_array(*account);
+        let held = self.account(&key)?.ok_or_else(|| format!("no account at {key}"))?;
+        let mint = crossing::TokenAccount::read(&held.data).filter(|_| crossing::is_token(&held.owner)).ok_or("not a token account without extensions")?.mint;
+        let record = self.record(vault::DEPOSIT_SEED, u64_at(&self.vault_data()?, vault::V_DEPOSITS)?);
+        let accounts = vec![
+            rw(key), AccountMeta::new_readonly(owner.pubkey(), true), signer(payer), rw(self.pda(&[crossing::SHELL_SEED, account])), rw(self.vault()), rw(record),
+            ro(SYSTEM), ro(Pubkey::new_from_array(mint)), rw(self.reserve(&mint)), ro(Pubkey::new_from_array(held.owner)),
+        ];
+        let mut by = vec![payer];
+        by.extend((owner.pubkey() != payer.pubkey()).then_some(owner));
+        self.send(&[self.ix(accounts, vec![crossing::SEND_TOKEN])], &by, CALL_UNITS)
+    }
+
+    fn fetch_token(&self, account: &Address) -> Result<u64, String> {
+        let shell = self.pda(&[crossing::SHELL_SEED, account]);
+        let s = self.rpc.data_prefix(&shell, crossing::S_DATA + crossing::TOKEN_LEN)?.filter(|s| s.len() == crossing::S_DATA + crossing::TOKEN_LEN).ok_or("no token account that is home")?;
+        let at = |i: usize| bytes_at::<32>(&s, i).map(Pubkey::new_from_array);
+        let mint = crossing::TokenAccount::read(&s[crossing::S_DATA..]).expect("its length").mint;
+        let accounts = vec![rw(Pubkey::new_from_array(*account)), rw(shell), rw(at(crossing::S_PAYER)?), rw(self.vault()), rw(self.reserve(&mint)), ro(at(crossing::S_OWNER)?)];
+        self.send(&[self.ix(accounts, vec![crossing::FETCH_TOKEN])], &[self.payer()?], CALL_UNITS)
+    }
+
+    /// Where the vault keeps the tokens of the accounts of `mint` that are away.
+    fn reserve(&self, mint: &Address) -> Pubkey {
+        self.pda(&[crossing::RESERVE_SEED, &self.vault_address, mint])
+    }
+
     /// Call `f` with an account that has `data` after a header, for a call that has no room for it ([`brought_from`]). The payer has its rent back.
     fn with_written(&self, data: &[u8], f: impl FnOnce(Pubkey) -> Result<u64, String>) -> Result<u64, String> {
         let digest = HostKeccak256.keccak256(data);
@@ -950,6 +985,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             }
             L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
+            L1Action::FetchToken { account } => self.fetch_token(account),
             L1Action::SlashEquivocation { evidence } => {
                 let payer = self.payer()?;
                 let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;

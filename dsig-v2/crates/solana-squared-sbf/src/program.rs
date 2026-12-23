@@ -5,6 +5,7 @@ mod claims;
 mod crossing;
 mod order;
 mod semvm;
+mod token;
 
 use crate::bridge_vault as op;
 use crate::keccak::SolKeccak256;
@@ -20,6 +21,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL => claims::process(id, accounts, op, data),
         crate::vault_order::FILL | crate::vault_order::EXPIRE => order::process(id, accounts, op, data),
         crate::crossing::TAKE..=crate::crossing::MOVER => crossing::process(id, accounts, op, data),
+        crate::crossing::SEND_TOKEN | crate::crossing::FETCH_TOKEN => token::process(id, accounts, op, data),
         _ => key_account(id, accounts, op, data, |_, payload| admitted(payload)),
     }
 }

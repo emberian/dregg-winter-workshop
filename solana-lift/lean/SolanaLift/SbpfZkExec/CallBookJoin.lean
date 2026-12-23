@@ -19,7 +19,7 @@ input, the entry registers, the joined records of its invocations, and that it a
 
 namespace SolanaLift.SbpfZkExec
 open PanZk.Zkvm PanZk.Zkvm.SbpfChipletSound Trjitt Svm SolanaLift.Cpi
-open PanZk.Zkvm.SbpfSysvarRecord (isInvocation asksSysvar withSysvars runRec_asks)
+open PanZk.Zkvm.SbpfSysvarRecord (isInvocation asksRuntime withRuntime runRec_asks)
 open SolanaLift.Refine (RuntimeCertificate wholeInput wholeRegion)
 
 set_option autoImplicit false
@@ -95,7 +95,7 @@ theorem runRec_invokes {cfg : SbpfWordSem.Cfg} {code : Word → Word} {sc : Sbpf
   have h := runRec_asks (ask := fun _ _ => none) fuel s s' tape (fun r m => .inl (only r m)) h
   rw [List.filter_eq_self.2 only, isInvocation_eq] at h
   refine runRec_mono (fun k t t' e => ?_) _ _ _ _ h
-  unfold withSysvars at e
+  unfold withRuntime at e
   split at e
   · cases e
   · exact served_caller e

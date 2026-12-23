@@ -10,8 +10,8 @@ what is checked, and that it is enough. An instance has one sysvar, the rent, wh
 
 * `AnswersRent`: the record is what the runtime does for that question, with `rent` the rent sysvar's data. A question about another sysvar
   has no such record, so a program that asks for the clock has no run.
-* `runRec_answers`: a run whose records are invocations and such answers is a run of the machine that computes the two questions itself
-  (`builtinSys`), from a table of sysvars with this rent, and is given records of its invocations alone.
+* `runRec_asks`: a run whose records are invocations and what the runtime does is a run of the machine that does it itself, and is given records of its
+  invocations alone. `PanZk.Zkvm.SbpfAddressRecord.runRec_answers` has it for the rent and for addresses of programs.
 -/
 
 namespace PanZk.Zkvm.SbpfSysvarRecord
@@ -27,11 +27,13 @@ def isInvocation (h : BitVec 32) : Bool := decide (h = 0xa22b9c85#32) || decide 
 /-- The questions about a sysvar. -/
 def asksSysvar (h : BitVec 32) : Bool := decide (h = sysGetRent) || decide (h = sysGetSysvar)
 
-theorem isRecorded_eq (h : BitVec 32) : isRecorded h = (isInvocation h || asksSysvar h) := rfl
+/-- The questions for an address of a program (`PanZk.Zkvm.SbpfAddressRecord`). -/
+def asksAddress (h : BitVec 32) : Bool := decide (h = sysCreateProgramAddress) || decide (h = sysTryFindProgramAddress)
 
-theorem asks_not_invocation {h : BitVec 32} (a : asksSysvar h = true) : isInvocation h = false := by
-  simp only [asksSysvar, Bool.or_eq_true, decide_eq_true_eq] at a
-  rcases a with rfl | rfl <;> decide
+/-- The recorded calls that are no invocations: the runtime answers them, and no program. -/
+def asksRuntime (h : BitVec 32) : Bool := asksSysvar h || asksAddress h
+
+theorem isRecorded_eq (h : BitVec 32) : isRecorded h = (isInvocation h || asksRuntime h) := rfl
 
 /-- What `sol_get_rent_sysvar` does: 124 units, and the 17 bytes with seven zeros where `r1` says. -/
 structure Whole (cfg : Cfg) (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop where
@@ -57,8 +59,8 @@ structure Part (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop where
 
 def AnswersRent (cfg : Cfg) (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop := Whole cfg sc rent r ∨ Part sc rent r
 
-/-- `base`, and the two questions as `ask` computes them. -/
-def withSysvars (ask base : Sys) : Sys := fun h s => if asksSysvar h then ask h s else base h s
+/-- `base`, and the questions to the runtime as `ask` computes them. -/
+def withRuntime (ask base : Sys) : Sys := fun h s => if asksRuntime h then ask h s else base h s
 
 variable {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {rent : ByteList}
 
@@ -137,7 +139,7 @@ theorem runRec_asks {code : Word → Word} {ask base : Sys} :
     ∀ (fuel : Nat) (s s' : St) (tape : List CallRecord),
       (∀ r ∈ tape, isInvocation r.hash = true ∨ ∀ t t', recordSys cfg ro r t = some t' → ask r.hash t = some t') →
       runRec cfg code ro isRecorded base fuel s tape = some s' →
-      runRec cfg code ro isInvocation (withSysvars ask base) fuel s (tape.filter fun r => isInvocation r.hash) = some s'
+      runRec cfg code ro isInvocation (withRuntime ask base) fuel s (tape.filter fun r => isInvocation r.hash) = some s'
   | 0, _, _, _, _, h => by cases h
   | n + 1, s, s', tape, good, h => by
     unfold runRec at h ⊢
@@ -146,7 +148,7 @@ theorem runRec_asks {code : Word → Word} {ask base : Sys} :
     | some out =>
       rw [hst] at h
       -- The instruction, and what is left of the tape.
-      have key : step cfg code ro (tapeSys cfg ro isInvocation (withSysvars ask base) (tape.filter fun r => isInvocation r.hash).head?) s = some out ∧
+      have key : step cfg code ro (tapeSys cfg ro isInvocation (withRuntime ask base) (tape.filter fun r => isInvocation r.hash).head?) s = some out ∧
           (if atRecorded cfg code isInvocation s then (tape.filter fun r => isInvocation r.hash).tail else tape.filter fun r => isInvocation r.hash) =
             (if atRecorded cfg code isRecorded s then tape.tail else tape).filter fun r => isInvocation r.hash := by
         unfold step at hst ⊢
@@ -163,7 +165,7 @@ theorem runRec_asks {code : Word → Word} {ask base : Sys} :
         cases i with
         | callSyscall k =>
           obtain ⟨t, h1, h2⟩ := Option.map_eq_some_iff.1 (show (tapeSys cfg ro isRecorded base tape.head? k _).map _ = _ from hx)
-          suffices q : tapeSys cfg ro isInvocation (withSysvars ask base) (tape.filter fun r => isInvocation r.hash).head? k
+          suffices q : tapeSys cfg ro isInvocation (withRuntime ask base) (tape.filter fun r => isInvocation r.hash).head? k
                 { s with cu := s.cu + 1#64, pc := s.pc + 1#64 } = some t ∧
               (if isInvocation k then (tape.filter fun r => isInvocation r.hash).tail else tape.filter fun r => isInvocation r.hash) =
                 (if isRecorded k then tape.tail else tape).filter fun r => isInvocation r.hash from
@@ -184,19 +186,19 @@ theorem runRec_asks {code : Word → Word} {ask base : Sys} :
                 simp only [List.filter_cons, inv, ↓reduceIte, List.head?_cons, List.tail_cons]
                 exact ⟨h1, trivial⟩
               | false =>
-                have asks : asksSysvar r.hash = true := by
+                have asks : asksRuntime r.hash = true := by
                   rw [isRecorded_eq, inv, Bool.false_or] at rec; exact rec
                 have ans := (good r List.mem_cons_self).resolve_left (by rw [inv]; decide)
                 simp only [List.filter_cons, inv, Bool.false_eq_true, ↓reduceIte, List.tail_cons, and_true]
-                unfold withSysvars
+                unfold withRuntime
                 rw [ite_eq_left asks]
                 exact ans _ _ h1
-          · have no : isInvocation k = false ∧ asksSysvar k = false := by
+          · have no : isInvocation k = false ∧ asksRuntime k = false := by
               rw [isRecorded_eq, Bool.or_eq_true, not_or, Bool.not_eq_true, Bool.not_eq_true] at rec; exact rec
             rw [ite_eq_right rec] at h1 ⊢
             rw [no.1]
             simp only [Bool.false_eq_true, ↓reduceIte, and_true]
-            unfold withSysvars
+            unfold withRuntime
             rw [no.2]
             exact h1
         | _ => exact ⟨hx, rfl⟩
@@ -215,15 +217,8 @@ theorem runRec_asks {code : Word → Word} {ask base : Sys} :
         | nil => exact h
         | cons _ _ => cases h
 
-/-- **A run with answers is a run of the machine that has the rent.** -/
-theorem runRec_answers {code : Word → Word} {base : Sys} (table : sysvarFind sc.sysvars sysvarRentId = some rent) (size : rent.length = 17)
-    {fuel : Nat} {s s' : St} {tape : List CallRecord} (good : ∀ r ∈ tape, isInvocation r.hash = true ∨ AnswersRent cfg sc rent r)
-    (h : runRec cfg code ro isRecorded base fuel s tape = some s') :
-    runRec cfg code ro isInvocation (withSysvars (builtinSys cfg sc ro) base) fuel s (tape.filter fun r => isInvocation r.hash) = some s' :=
-  runRec_asks fuel s s' tape (fun r m => (good r m).imp_right fun a _ _ => answer_is_builtin a table size) h
-
 end PanZk.Zkvm.SbpfSysvarRecord
 
 #assert_std_axioms
   PanZk.Zkvm.SbpfSysvarRecord.answer_is_builtin
-  PanZk.Zkvm.SbpfSysvarRecord.runRec_answers
+  PanZk.Zkvm.SbpfSysvarRecord.runRec_asks

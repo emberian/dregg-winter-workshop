@@ -153,7 +153,7 @@ pub fn syscall_ram_ops(
             ops.copy(w.vaddr, None, &w.bytes);
         }
         // A recorded call: `sbpf_rec_bytes`, one word a lane, the chunks read and then those written.
-        super::cpi::INVOKE_SIGNED_C | super::cpi::INVOKE_SIGNED_RUST | number::GET_RENT_SYSVAR | number::GET_SYSVAR => {
+        n if super::cpi::is_recorded(n) => {
             for x in call.accesses.iter().filter(|x| !x.write && is_ram(x.vaddr)) {
                 ops.read(x.vaddr, x.bytes.len() as u64);
             }
@@ -262,6 +262,33 @@ impl GuestRam {
     }
 }
 
+/// Whether the record is what `sol_create_program_address` or `sol_try_find_program_address` does in a run of `input`, where `curve` tells of each digest, in the order
+/// of the trials, whether it is a point (Lean `SbpfAddressRecord.AnswersAddress`). That memory has what the record read, the run's proof says.
+pub(super) fn is_derivation(input: &super::SbpfShardInput, r: &super::cpi::SbpfCallRecord, curve: &mut dyn FnMut(&[u8; 32]) -> Option<bool>) -> bool {
+    if !super::cpi::asks_address(r.number) {
+        return false;
+    }
+    let (mut cu, mut return_data) = (0, Vec::new());
+    let mut ram = GuestRam::new(BTreeMap::new());
+    r.reads.iter().filter(|c| c.0 >> 33 != 0).for_each(|(va, bytes)| ram.write_bytes(*va, bytes));
+    let mut m = Machine {
+        layout: &input.layout,
+        cfg: &input.sys,
+        rodata: &input.rodata,
+        budget: u64::MAX,
+        args: r.args,
+        cu: &mut cu,
+        ram: &mut ram,
+        return_data: &mut return_data,
+        accesses: Vec::new(),
+        curve,
+    };
+    let Ok(r0) = m.run(r.number) else { return false };
+    let side = |w: bool| m.accesses.iter().filter(|a| a.write == w).map(|a| (a.vaddr, a.bytes.clone())).collect::<Vec<_>>();
+    // Of a search that finds nothing there is no record.
+    (r.number == number::CREATE_PROGRAM_ADDRESS || r0 == 0) && (side(false), side(true), r0) == (r.reads.clone(), r.writes.clone(), r.r0) && cu == r.units
+}
+
 fn fault<T>(why: &'static str) -> Result<T, SbpfZkError> {
     Err(SbpfZkError::ExecutionFault(why))
 }
@@ -280,7 +307,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// Whether 32 bytes decompress to a point of edwards25519 (`curve25519-dalek`, as Agave decides it).
-fn on_curve(bytes: &[u8; 32]) -> bool {
+pub(super) fn on_curve(bytes: &[u8; 32]) -> bool {
     CompressedEdwardsY(*bytes).decompress().is_some()
 }
 
@@ -296,6 +323,8 @@ pub(super) struct Machine<'a> {
     pub ram: &'a mut GuestRam,
     pub return_data: &'a mut Vec<u8>,
     pub accesses: Vec<SbpfSliceAccess>,
+    /// Whether a digest is a point of the curve; `None` stops the run.
+    pub curve: &'a mut dyn FnMut(&[u8; 32]) -> Option<bool>,
 }
 
 impl Machine<'_> {
@@ -626,12 +655,16 @@ impl Machine<'_> {
         Ok((seeds, program))
     }
 
+    fn is_point(&mut self, h: &[u8; 32]) -> Result<bool, SbpfZkError> {
+        (self.curve)(h).ok_or(SbpfZkError::ExecutionFault("a digest not shown to be a point or none"))
+    }
+
     /// `sol_create_program_address` (`descs, count, program, out`).
     fn create_program_address(&mut self) -> Result<u64, SbpfZkError> {
         let (seeds, program) = self.pda_inputs(16)?;
         self.consume(PDA_UNITS)?;
         let h = sha256(&[&seeds, &program, PDA_MARKER]);
-        if on_curve(&h) {
+        if self.is_point(&h)? {
             return Ok(1);
         }
         self.write_slice(self.args[3], &h)?;
@@ -642,10 +675,14 @@ impl Machine<'_> {
     fn find_program_address(&mut self) -> Result<u64, SbpfZkError> {
         let [.., out, bump_out] = self.args;
         let (seeds, program) = self.pda_inputs(15)?;
-        let found = (1..=255u8).rev().find_map(|bump| {
+        let mut found = None;
+        for bump in (1..=255u8).rev() {
             let h = sha256(&[&seeds, &[bump], &program, PDA_MARKER]);
-            (!on_curve(&h)).then_some((bump, h))
-        });
+            if !self.is_point(&h)? {
+                found = Some((bump, h));
+                break;
+            }
+        }
         let Some((bump, h)) = found else {
             self.consume(PDA_UNITS * 256)?;
             return Ok(1);

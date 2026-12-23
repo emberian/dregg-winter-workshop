@@ -7,7 +7,7 @@ import PanZk.Zkvm.SbpfChipletSound.Sys
 
 `callBook` has the families, the syscall regions and the regions of a recorded call. `syscall_exec`: a run of it
 that does not trap and enters `sbpf_sys` at a `callSyscall`, with the cells of a tape of records at the
-configuration's next cell, goes on at the next slot in the state the word machine gives, where an invocation or a question about a sysvar
+configuration's next cell, goes on at the next slot in the state the word machine gives, where an invocation, a question about a sysvar or one for an address
 is answered by the tape's next record (`tapeSys`) and every other number by the machine itself (`servedSys`).
 -/
 
@@ -27,9 +27,11 @@ set_option autoImplicit false
 theorem isRegion_of_mem {b : SemBook} {src : SemSrc} (h : checkUniqueRegionIds b = true) (hm : src ∈ b.srcs) : IsRegion b src :=
   fun s hs he => uniqueRegionIds_eq_of_bv h s hs src hm he
 
-/-- The numbers a record answers: the two invocations, and the two questions about a sysvar (`PanZk.Zkvm.SbpfSysvarRecord`). -/
+/-- The numbers a record answers: the two invocations, the two questions about a sysvar (`PanZk.Zkvm.SbpfSysvarRecord`), and the two for an address of a program
+(`PanZk.Zkvm.SbpfAddressRecord`). -/
 def isRecorded (h : BitVec 32) : Bool :=
-  (decide (h = 0xa22b9c85#32) || decide (h = 0xd7449092#32)) || (decide (h = 0xbf7188f6#32) || decide (h = 0x13c1b505#32))
+  (decide (h = 0xa22b9c85#32) || decide (h = 0xd7449092#32)) ||
+    ((decide (h = 0xbf7188f6#32) || decide (h = 0x13c1b505#32)) || (decide (h = 0x9377323c#32) || decide (h = 0x48504a38#32)))
 
 theorem isRecordedN_iff (h : BitVec 32) : isRecordedN (h.setWidth 64) = isRecorded h := by
   have key : ∀ lit : BitVec 32, (h.setWidth 64 = lit.setWidth 64) ↔ h = lit := fun lit =>
@@ -37,8 +39,9 @@ theorem isRecordedN_iff (h : BitVec 32) : isRecordedN (h.setWidth 64) = isRecord
   unfold isRecordedN isRecorded
   rw [show (0xa22b9c85#64 : Word) = (0xa22b9c85#32).setWidth 64 from rfl,
     show (0xd7449092#64 : Word) = (0xd7449092#32).setWidth 64 from rfl, show (0xbf7188f6#64 : Word) = (0xbf7188f6#32).setWidth 64 from rfl,
-    show (0x13c1b505#64 : Word) = (0x13c1b505#32).setWidth 64 from rfl, decide_eq_decide.2 (key _), decide_eq_decide.2 (key _),
-    decide_eq_decide.2 (key _), decide_eq_decide.2 (key _)]
+    show (0x13c1b505#64 : Word) = (0x13c1b505#32).setWidth 64 from rfl, show (0x9377323c#64 : Word) = (0x9377323c#32).setWidth 64 from rfl,
+    show (0x48504a38#64 : Word) = (0x48504a38#32).setWidth 64 from rfl, decide_eq_decide.2 (key _), decide_eq_decide.2 (key _),
+    decide_eq_decide.2 (key _), decide_eq_decide.2 (key _), decide_eq_decide.2 (key _), decide_eq_decide.2 (key _)]
 
 variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {cfg : Cfg} {m₀ : Bytes} {tapeEnd : Word} {sc : SysCfg} {ro : Bytes}
 

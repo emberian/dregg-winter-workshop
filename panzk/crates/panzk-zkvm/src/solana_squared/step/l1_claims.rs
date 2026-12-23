@@ -437,7 +437,9 @@ mod tests {
     fn after_both(p: Program, cells: Vec<AccountInfoSnapshot>, marks: &Marks, ixs: &[Instruction]) -> (Option<Root>, Option<Root>, Vec<AccountInfoSnapshot>) {
         let payer = SigningKey::from_bytes(&[7; 32]);
         let id = solana_key(&[9; 32]);
-        let programs = Programs { deployed: vec![(RUNNER, p)], token: [1; 32], reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
+        // The program is the token program where an instruction is for that.
+        let runs = if ixs.iter().any(|i| i.program == l1::TOKEN) { l1::TOKEN } else { RUNNER };
+        let programs = Programs { deployed: vec![(runs, p)], token: [1; 32], reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
         let chain = Chain { id, assets: BTreeMap::new(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 };
         let mut world = World::default();
         let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())), floors: None };
@@ -604,6 +606,93 @@ mod tests {
         ];
         for (what, down, ixs, may) in cases {
             let (book, here) = both_on(counters(), vec![], if down { &me } else { &none }, &ixs);
+            assert_eq!(book.is_some(), may, "{what}");
+            assert_eq!(book, here, "{what}");
+        }
+    }
+
+    /// A program asks for the address of some seeds, or looks for one: L1 finds what the book does, after as many trials, and neither goes on where the runtime does not.
+    #[test]
+    fn l1_looks_for_addresses_as_the_book_does() {
+        // One seed of `len` bytes at the account's data, `count` descriptors of it, the program's id over the same bytes; the answer goes to the account as well.
+        let ask = |number: u32, count: i32, len: i32, out: i32, bump: i32, desc: i32| {
+            let mut c = vec![op(0xbf, 6, 1, 0, 0), op(0xbf, 7, 1, 0, 0), op(0x07, 7, 0, 0, DATA as i32), op(0xb7, 8, 0, 0, len)];
+            (0..16i16).for_each(|i| c.extend([op(0x7b, 10, 7, -264 + 16 * i, 0), op(0x7b, 10, 8, -256 + 16 * i, 0)]));
+            c.extend([op(0xbf, 1, 10, 0, 0), op(0x07, 1, 0, 0, -264 + desc), op(0xb7, 2, 0, 0, count), op(0xbf, 3, 7, 0, 0)]);
+            c.extend([op(0xbf, 4, 7, 0, 0), op(0x07, 4, 0, 0, out), op(0xbf, 5, 7, 0, 0), op(0x07, 5, 0, 0, bump), op(0x85, 0, 0, 0, number as i32)]);
+            // What it returned is in the account too, and the run ends well.
+            c.extend([op(0x73, 7, 0, 71, 0), op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0)]);
+            Program::new(SbpfVersion::V0, c, 0, vec![])
+        };
+        let (find, create) = (number::TRY_FIND_PROGRAM_ADDRESS, number::CREATE_PROGRAM_ADDRESS);
+        let mut points = 0;
+        for i in 0..40u8 {
+            let data = [i.wrapping_mul(37); 72];
+            for (n, count, len) in [(find, 1, 32), (find, 15, i as i32 % 33), (find, 0, 0), (create, 16, 5), (create, 1, 32)] {
+                let (book, here) = both(ask(n, count, len, 32, 64, 0), data.to_vec());
+                assert!(book.is_some() && book == here, "{i}: {n:x} of {count} seeds of {len}");
+            }
+            let seeds = vec![vec![data[0]; 32]];
+            points += derive_address(&seeds, &[data[0]; 32]).is_none() as usize;
+        }
+        assert!(points > 5 && points < 35, "{points}");
+        for (what, p) in [
+            ("16 seeds and a number", ask(find, 16, 1, 32, 64, 0)),
+            ("17 seeds", ask(create, 17, 1, 32, 64, 0)),
+            ("a seed of 33 bytes", ask(find, 1, 33, 32, 64, 0)),
+            ("the number in the address", ask(find, 1, 32, 32, 40, 0)),
+            ("descriptors at an odd place", ask(find, 1, 0, 32, 64, 4)),
+            ("an answer beyond what there is", ask(find, 1, 32, 200_000, 64, 0)),
+        ] {
+            assert_eq!(both(p, vec![5; 72]), (None, None), "{what}");
+        }
+    }
+
+    mod elf {
+        use crate as panzk_zkvm;
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/solana_squared_l1/elf.rs"));
+    }
+
+    /// Token accounts that came down: L1 refuses what the walk refuses, and finds the same claim where it does not.
+    #[test]
+    fn l1_sends_token_accounts_as_the_walk_does() {
+        use dsig_solana_wire::crossing::{SEND_TOKEN, TAKE};
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let spl = elf::load_elf(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../solana-lift/programs/spl_token.so")));
+        let (a, b) = ([0x32; 32], [0x33; 32]);
+        let account = |k: Address, owner: Address, amount: u64, change: &[(usize, u8)]| {
+            let mut data = vec![0; 165];
+            (data[..32].fill(9), data[32..64].copy_from_slice(&owner), data[64..72].copy_from_slice(&amount.to_le_bytes()));
+            data[108] = 1;
+            change.iter().for_each(|(at, v)| data[*at] = *v);
+            AccountInfoSnapshot { pubkey: k, lamports: 2_000_000, owner: l1::TOKEN, executable: false, data }
+        };
+        let system = (SYSTEM_PROGRAM, false, false);
+        let of_token = |accounts: Vec<(Address, bool, bool)>, data: Vec<u8>| Instruction { program: l1::TOKEN, accounts, data };
+        let pay = |n: u64| of_token(vec![(a, false, true), (b, false, true), (pk, true, false)], [&[3][..], &n.to_le_bytes()].concat());
+        let close = of_token(vec![(a, false, true), (pk, true, true), (pk, true, false)], vec![9]);
+        let send = |data: Vec<u8>| Instruction { program: BRIDGE_PROGRAM, accounts: vec![(a, false, true), (pk, true, false), system, system, (BRIDGE_PROGRAM, false, false)], data };
+        let plain = |n| vec![account(a, pk, n, &[]), account(b, [3; 32], 5, &[])];
+        let one = |owner, change: &[(usize, u8)]| vec![account(a, owner, 100, change)];
+        let (both_down, first, none) = (Marks::from([(a, 3), (b, 4)]), Marks::from([(a, 3)]), Marks::new());
+        // The token program is named so that each has it: a payment of nothing to itself.
+        let still = of_token(vec![(a, false, true), (a, false, true), (pk, true, false)], [&[3][..], &0u64.to_le_bytes()].concat());
+        let cases = [
+            ("paid", plain(100), &both_down, vec![pay(30)], true),
+            ("paid and sent", plain(100), &both_down, vec![pay(30), send(vec![SEND_TOKEN])], true),
+            ("more than there is", plain(100), &both_down, vec![pay(101)], false),
+            ("sent", one(pk, &[]), &first, vec![still.clone(), send(vec![SEND_TOKEN])], true),
+            ("sent and paid from", plain(100), &both_down, vec![send(vec![SEND_TOKEN]), pay(1)], false),
+            ("sent, not come down", one(pk, &[]), &none, vec![still.clone(), send(vec![SEND_TOKEN])], false),
+            ("sent by another", one([3; 32], &[]), &first, vec![send(vec![SEND_TOKEN]), of_token(vec![(a, false, true)], vec![17])], false),
+            ("sent with a delegate", one(pk, &[(72, 1), (76, 7)]), &first, vec![still.clone(), send(vec![SEND_TOKEN])], false),
+            ("sent, for somebody to close", one(pk, &[(129, 1), (133, 7)]), &first, vec![still.clone(), send(vec![SEND_TOKEN])], true),
+            ("sent as an address with nothing", one(pk, &[]), &first, vec![still, send(vec![TAKE])], false),
+            ("closed", plain(0)[..1].to_vec(), &first, vec![close.clone()], false),
+            ("closed, one of the ledger's own", plain(0)[..1].to_vec(), &none, vec![close], true),
+        ];
+        for (what, cells, marks, ixs, may) in cases {
+            let (book, here) = both_on(spl.clone(), cells, marks, &ixs);
             assert_eq!(book.is_some(), may, "{what}");
             assert_eq!(book, here, "{what}");
         }

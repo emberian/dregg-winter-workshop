@@ -142,7 +142,7 @@ One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, fo
 |---|---|---|
 | Lamports (kind 0) | `DEPOSIT` | `CLAIM` pays the address it names |
 | A call (kind 1) | `POST`: a Solana message. Whoever signs the instruction signs the message, as the same address below; a program signs by invoking `POST` | `INVOKE`: the instruction the exit names, signed for the account that asked by the address `[SSQCALLR, vault, account]` |
-| An account (kind 2) | A program sends its own account away, with its data (`crossing::TAKE`, `SEAL`) | `LAND`: the account is at its address again, as it now is |
+| An account (kind 2) | A program sends its own account away, with its data (`crossing::TAKE`, `SEAL`), and whoever owns a token account sends that (`SEND_TOKEN`) | `LAND`: the account is at its address again, as it now is |
 | Given back (kind 3) | | `CLAIM` pays whom the entry named, by the entry's number |
 
 * **A message runs as it is taken in.** The batch that takes a call either runs its message as the next transaction, with evidence that says it was ordered
@@ -179,6 +179,27 @@ documentation says what the program and the account have to be.
 * **As what it became.** An account comes home with the owner it has then. Where that is another program than the one it left with, that program's accounts have to cross to this
   vault too: the record that says so goes with `LAND`.
 
+### Token accounts
+
+The token program has a token account and knows nothing of layers, so its owner sends it (`crossing::SEND_TOKEN`, Lean `TokenHomes.lean`), a program that owns one by signing for it.
+
+* **While it is away** its tokens are in the vault's reserve for the mint, and it stays at its address, empty and the vault's (the token program's `SetAuthority`). Nobody can spend from it, close it or make another
+  there. The payer lends it the lamports that it has below, since its own cannot leave it.
+* **Below** it is at the same address, with its tokens and its owner, and the token program's own code runs on it where the instance has that program. It leaves by the same instruction. It is not closed below:
+  it comes home and is closed there.
+* **Home.** `LAND`, `ESCAPE` and `RECLAIM` are as for any account. `FETCH_TOKEN`, anybody's, then pays it what it has now and makes it its owner's, who may be another by then. Tokens that somebody
+  paid into it on Solana meanwhile are in it as well.
+* **The reserve** of a mint is the sum of what its accounts that are away have (`token_away_balances_sum_eq_reserve`), so whichever comes home first is paid (`reserve_pays`). No more comes out of it than went in,
+  whatever an instance says, and each vault has its own.
+* **What the ledger's own counts see** is not these tokens: they are in the digest of the account. So a payment from such an account to a token account that was born on the ledger, or the other way, does not balance, and
+  no batch that has it has a proof. Both have to have come down.
+* **Refused at the start** (`crossing::Unfit`), since it could not be given back as it was: an account or a mint with an extension of Token-2022, which every associated account of that program has (an owner that
+  cannot change), as well as hooks, fees and permanent delegates; a frozen account; wrapped lamports, which cross as lamports; one with a delegate, which its owner revokes first, on either layer; and on Solana one that
+  somebody else may close. Out of a dead instance an account comes home all the same, and a delegate that it had there is forgotten.
+* **The mint's authority** can freeze the account or the reserve meanwhile, as it can any account. Fetching then waits.
+
+On Solana, with the token program of today, leaving is 36,442 units, landing 21,426, being fetched 5,828; with Token-2022, 40,055, 21,428 and 8,947.
+
 ### A program makes accounts on either side
 
 That an address is empty is something a program reads, and it can be true on one layer only (`AccountBirths.lean`: `one_ledger`, `one_home`; `tooth_empty_in_two_places` is what
@@ -188,13 +209,17 @@ happens otherwise). So an empty address is sent down as an account is, and a pro
   its own rule of who may ask, and a holder for a key, by one `crossing::TAKE`. The address needs one lamport, which the payer gives if it has none.
 * **Below**, the System program creates, allocates and assigns, invoked or in a message, on Solana's conditions, and with one more: the address came down. At another address it
   refuses, as it refuses on Solana at one that is away. `CreateAccount` refuses an address that has lamports, so programs do there what they do on Solana then: transfer, allocate and assign, or
-  `CreateAccountAllowPrefund`. An account may also be given by one program to another where it came down, but not to a token program, whose tokens the ledger's record of it would not show.
+  `CreateAccountAllowPrefund`. An account may also be given by one program to another where it came down, but not to a token program: on Solana the bridge could not make a token account of it.
 * **Rent** is a constant of the instance (`cpi::Programs::rent`, in the digest that names it). A program asks for it as on Solana. The execution book computes no
   sysvar: the answer is a call record, checked beside the proof (`SbpfSysvarRecord.lean`: `runRec_answers`).
 * **Exempt when it is home.** No transaction leaves an account that came down with less than the instance's rent asks for, unless it has as many bytes as before and no fewer lamports
   (`crossing::kept`). It left Solana exempt (`SEAL`), and `crossing::MOVER` records a program only while Solana's rent is no higher than the instance's. So a returning account is exempt as long as Solana does not
   raise its rent, which it has only lowered. An instance below this one has to be opened with no less rent than this one, which nothing checks.
 * **Closed below**, an account is an empty address again when the transaction ends. The program may make another there, or send the address home, where one `BACK`, which is anybody's, frees it.
+* **An address looked for.** A program below finds its address by `sol_try_find_program_address`, which is what Anchor's `seeds, bump` does, or asks for one by `sol_create_program_address`. The execution book computes
+  no hash; the answer is a call record (`SbpfAddressRecord.lean`: `runRec_answers`). Solana passes every bump whose digest is a point of Ed25519 and takes the first whose digest is none. Whoever checks the record hashes as
+  often, and is shown each decision by one square modulo 2^255 - 19 and not by a power (`Ed25519Square.shows_sound`): a root of `(y² - 1)(d y² + 1)` for a point, a root of twice that for the one that is none. On
+  Solana the program's run is with the runtime's own derivations.
 * **Absence.** A program below is given no derived address where nothing is unless it was sent down, because an account may be above; the instruction is refused.
 * **Signing.** A program that signs with a derived address of its own sends that address down once, too. The one exception is its signing address for the crossing, which in the hook's own
   instruction reads as an account of the bridge, so that nothing is said of what is at it.
@@ -211,7 +236,8 @@ the batch that takes them. The bridge's instruction there takes lamports (0) or 
 **Not there yet.** The network of section 7 runs programs for a vault of the first kind only; for one that names a step ledger it gives every message and
 account back. No room of L1's proof check (section 6) has a place
 for a call or for an entry given back. So a vault that names a step ledger settles one given back by its own run of the batch, and none that ran; a vault of the first kind settles either. An instance cannot call a program of its parent; it pays
-accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run.
+accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run. Where Solana runs a batch's transactions again, a program
+may not invoke the token program, so tokens move there by a message's own instructions; and a network's manifest takes programs of SBPF version 3 only, which the token program is not.
 
 ## 5. The roles
 

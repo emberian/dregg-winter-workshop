@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Accounts that go down to a vault's instance and come home ([`crate::crossing`], Lean `PanZk.Zkvm.AccountHomes`).
 
-use super::bridge::{CLAIM_DATA, Entry, deposit_of, enqueue, frozen, leave_place, live, pay, take_exit, vault_of};
+use super::bridge::{CLAIM_DATA, Entry, deposit_of, draw, enqueue, frozen, leave_place, live, take_exit, vault_of};
 use super::*;
 use dsig_solana_accounts::credit;
 use crate::bridge_vault::{
@@ -18,7 +18,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Assign, Transfer};
 
-const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
+pub(super) const DENIED: ProgramError = ProgramError::MissingRequiredSignature;
 const SHORT: ProgramError = ProgramError::InsufficientFunds;
 
 /// `BPFLoaderUpgradeab1e11111111111111111111111`, whose programs are fixed once nobody has their upgrade authority.
@@ -33,7 +33,7 @@ fn signs(signer: &AccountView, owner: &Address, bump: u8) -> ProgramResult {
     if signer.is_signer() && Address::create_program_address(&[SIGNER_SEED, &[bump]], owner).as_ref() == Ok(signer.address()) { Ok(()) } else { Err(DENIED) }
 }
 
-fn is_at(record: &AccountView, seeds: &[&[u8]], id: &Address) -> bool {
+pub(super) fn is_at(record: &AccountView, seeds: &[&[u8]], id: &Address) -> bool {
     record.address() == &Address::find_program_address(seeds, id).0
 }
 
@@ -43,18 +43,25 @@ fn crosses(id: &Address, mover: &AccountView, vault: &AccountView, owner: &Addre
 }
 
 /// What a shell says, but for the data.
-struct Shell {
-    vault: [u8; 32],
-    owner: Address,
-    payer: [u8; 32],
-    lander: [u8; 32],
-    growth: u64,
-    mark: u64,
-    phase: u8,
+pub(super) struct Shell {
+    pub vault: [u8; 32],
+    pub owner: Address,
+    pub payer: [u8; 32],
+    pub lander: [u8; 32],
+    pub growth: u64,
+    pub mark: u64,
+    pub phase: u8,
+}
+
+impl Shell {
+    /// Whether it is of a token account, whose lamports the shell takes home ([`super::token`]).
+    fn of_token(&self) -> bool {
+        is_token(self.owner.as_array())
+    }
 }
 
 /// The shell of the account `key`: only [`take`] makes an account at its address, and only for `key`.
-fn shell_of(id: &Address, shell: &AccountView, key: &AccountView) -> Result<Shell, ProgramError> {
+pub(super) fn shell_of(id: &Address, shell: &AccountView, key: &AccountView) -> Result<Shell, ProgramError> {
     if !shell.owned_by(id) {
         return Err(STATE);
     }
@@ -74,11 +81,11 @@ fn shell_of(id: &Address, shell: &AccountView, key: &AccountView) -> Result<Shel
     })
 }
 
-fn put_u64(b: &mut [u8], at: usize, v: u64) {
+pub(super) fn put_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn debit(from: &mut AccountView, amount: u64) -> ProgramResult {
+pub(super) fn debit(from: &mut AccountView, amount: u64) -> ProgramResult {
     from.set_lamports(from.lamports().checked_sub(amount).ok_or(SHORT)?);
     Ok(())
 }
@@ -105,22 +112,26 @@ fn take(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !empty && !crosses(id, record, vault, &owner) {
         return Err(STATE);
     }
+    copied(id, key, payer, shell, vault)?;
+    if empty {
+        Assign { account: key, owner: id }.invoke()?;
+        return sealed_in(id, key, payer, shell, vault, record);
+    }
+    Ok(())
+}
+
+/// The bridge has a copy of the account, in a new shell. There is one shell an account: this fails where one is.
+pub(super) fn copied(id: &Address, key: &AccountView, payer: &AccountView, shell: &mut AccountView, vault: &AccountView) -> ProgramResult {
     let len = S_DATA + key.data_len();
-    // One shell an account: this fails where there is one.
     create_pda_funded(id, payer, shell, &[SHELL_SEED, key.address().as_ref()], len, len)?;
     let mut s = shell.try_borrow_mut()?;
     s[..8].copy_from_slice(SHELL_SEED);
     s[S_VAULT..S_KEY].copy_from_slice(vault.address().as_ref());
     s[S_KEY..S_OWNER].copy_from_slice(key.address().as_ref());
-    s[S_OWNER..S_PAYER].copy_from_slice(owner.as_ref());
+    s[S_OWNER..S_PAYER].copy_from_slice(key.owner().as_ref());
     s[S_PAYER..S_LANDER].copy_from_slice(payer.address().as_ref());
     s[S_PHASE] = TAKEN;
     s[S_DATA..].copy_from_slice(&key.try_borrow()?);
-    drop(s);
-    if empty {
-        Assign { account: key, owner: id }.invoke()?;
-        return sealed_in(id, key, payer, shell, vault, record);
-    }
     Ok(())
 }
 
@@ -148,17 +159,25 @@ fn sealed_in(id: &Address, key: &mut AccountView, payer: &AccountView, shell: &m
     if s.owner != pinocchio_system::ID && amount < Rent::get()?.try_minimum_balance(len)? {
         return Err(SHORT);
     }
-    let mark = rd_u64(&live(id, vault)?, V_DEPOSITS);
-    let x = marked(mark, s.owner.as_array(), &shell.try_borrow()?[S_DATA..]);
-    let mut to = [0; 50];
-    to[..32].copy_from_slice(key.address().as_ref());
-    // The digest is in the record as well, where whoever runs the ledger reads it.
-    let back = *shell.address().as_array();
-    enqueue(id, payer, vault, record, &Entry { amount, to: &to, back: &back, kind: ACCOUNT, what: x, message: bytes(&x) })?;
+    departs(id, key.address(), &s.owner, payer, shell, vault, record, amount)?;
     // The address stays taken for what an empty account costs, which its payer gets back.
     Transfer { from: payer, to: key, lamports: Rent::get()?.try_minimum_balance(0)? }.invoke()?;
     debit(key, amount)?;
-    credit(vault, amount)?;
+    credit(vault, amount)
+}
+
+/// What the shell has of the account `key` of `owner` is the vault's next entry, with `amount` lamports, which the caller moves in. It is away.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn departs(
+    id: &Address, key: &Address, owner: &Address, payer: &AccountView, shell: &mut AccountView, vault: &mut AccountView, record: &mut AccountView, amount: u64,
+) -> ProgramResult {
+    let mark = rd_u64(&live(id, vault)?, V_DEPOSITS);
+    let x = marked(mark, owner.as_array(), &shell.try_borrow()?[S_DATA..]);
+    let mut to = [0; 50];
+    to[..32].copy_from_slice(key.as_ref());
+    // The digest is in the record as well, where whoever runs the ledger reads it.
+    let back = *shell.address().as_array();
+    enqueue(id, payer, vault, record, &Entry { amount, to: &to, back: &back, kind: ACCOUNT, what: x, message: bytes(&x) })?;
     let mut b = shell.try_borrow_mut()?;
     put_u64(&mut b, S_MARK, mark);
     b[S_PHASE] = AWAY;
@@ -166,8 +185,22 @@ fn sealed_in(id: &Address, key: &mut AccountView, payer: &AccountView, shell: &m
 }
 
 /// The account at `key` is home with `amount` lamports, which the caller took out of the vault, and with the owner and the data of `now` if it is not what it left as.
-/// `lander` pays for a shell that grows.
-fn landed(key: &mut AccountView, lander: &AccountView, shell: &mut AccountView, amount: u64, now: Option<(&Address, &[u8])>) -> ProgramResult {
+/// `lander` pays for a shell that grows. Of a token account the shell has all of it, the lamports too, until it is fetched ([`FETCH_TOKEN`]).
+fn landed(s: &Shell, key: &mut AccountView, lander: &AccountView, shell: &mut AccountView, amount: u64, now: Option<(&Address, &[u8])>) -> ProgramResult {
+    if s.of_token() {
+        let mut b = shell.try_borrow_mut()?;
+        if let Some((owner, data)) = now {
+            // It is of the mint whose tokens it left here.
+            if owner != &s.owner || data.len() != TOKEN_LEN || data[..32] != b[S_DATA..S_DATA + 32] {
+                return Err(STATE);
+            }
+            b[S_DATA..].copy_from_slice(data);
+        }
+        put_u64(&mut b, S_LANDER, amount);
+        b[S_PHASE] = HOME;
+        drop(b);
+        return credit(shell, amount);
+    }
     if let Some((owner, data)) = now {
         let len = S_DATA + data.len();
         let growth = Rent::get()?.try_minimum_balance(len)?.saturating_sub(shell.lamports());
@@ -238,7 +271,7 @@ fn land(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     };
     let (amount, left) = take_exit(id, vault, batch, payer, exit, |_, is| is(&to))?;
     debit(vault, amount)?;
-    landed(key, lander, shell, amount, content.as_ref().map(|(owner, data)| (owner, *data)))?;
+    landed(&s, key, lander, shell, amount, content.as_ref().map(|(owner, data)| (owner, *data)))?;
     if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
 }
 
@@ -338,8 +371,8 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         put_u64(&mut b, 8, sum);
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
-    pay(vault, key, &v, V_ESCAPED, f.lamports, most)?;
-    landed(key, lander, shell, 0, Some((&owner, content)))
+    draw(vault, &v, V_ESCAPED, f.lamports, most)?;
+    landed(&s, key, lander, shell, f.lamports, Some((&owner, content)))
 }
 
 /// Land an account whose departure no batch of a frozen vault took in, as it left. Accounts: vault, the record of the deposit, who paid for it, the
@@ -357,8 +390,9 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
         return Err(STATE);
     }
     let most = rd_u64(&v, V_DEPOSITED).checked_sub(rd_u64(&v, V_TAKEN)).ok_or(SHORT)?;
-    pay(vault, key, &v, V_RECLAIMED, rd_u64(&r, D_AMOUNT), most)?;
-    landed(key, payer, shell, 0, None)?;
+    let amount = rd_u64(&r, D_AMOUNT);
+    draw(vault, &v, V_RECLAIMED, amount, most)?;
+    landed(&s, key, payer, shell, amount, None)?;
     wipe_close_and_refund(record, payer)
 }
 

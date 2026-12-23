@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use dsig_binfield::BinZkProfile;
-use dsig_solana_wire::crossing::{AWAY_LEN, BELOW, SIGNER_SEED, marked, sealed, strict_elf};
+use dsig_solana_wire::claim_run::TOKEN;
+use dsig_solana_wire::crossing::{AWAY_LEN, BELOW, SEND_TOKEN, SIGNER_SEED, TOKEN_LEN, marked, sealed, strict_elf};
 use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, EMPTY_DATA, carried};
 use ed25519_dalek::{Signer as _, SigningKey};
 
@@ -19,6 +20,9 @@ use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
 use panzk_zkvm::sbpf_zk_exec::cpi::{self, Program, Programs, RENT, Reserved, derive_address};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 
+#[path = "solana_squared_l1/elf.rs"]
+mod elf;
+
 const COUNTER_PROGRAM: Address = [0xC0; 32];
 const COUNTER: Address = [0xC1; 32];
 const SYSTEM: Address = [0; 32];
@@ -31,6 +35,13 @@ fn program() -> Program {
     Program::new(SbpfVersion::V3, code, entry as usize, ro.to_vec())
 }
 
+/// The token program of mainnet.
+fn token_program() -> Program {
+    static LOADED: std::sync::OnceLock<Program> = std::sync::OnceLock::new();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../solana-lift/programs/spl_token.so");
+    LOADED.get_or_init(|| elf::load_elf(std::path::Path::new(path))).clone()
+}
+
 fn signing_address() -> (Address, u8) {
     (0..=255).rev().find_map(|b| Some((derive_address(&[SIGNER_SEED.to_vec(), vec![b]], &COUNTER_PROGRAM)?, b))).unwrap()
 }
@@ -41,7 +52,7 @@ fn counter(holder: &Address, n: u64) -> AccountInfoSnapshot {
 }
 
 fn chain() -> Chain {
-    let programs = Programs { deployed: vec![(COUNTER_PROGRAM, program())], token: [6; 32], reserved: Reserved::runtime(), rent: RENT };
+    let programs = Programs { deployed: vec![(COUNTER_PROGRAM, program()), (TOKEN, token_program())], token: [6; 32], reserved: Reserved::runtime(), rent: RENT };
     Chain { id: solana_key(&[0x11; 32]), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 }
 }
 
@@ -76,13 +87,20 @@ fn run(by: &SigningKey, at: &AccountInfoSnapshot, instructions: &[Instruction]) 
 }
 
 fn run_at(by: &SigningKey, at: &AccountInfoSnapshot, marks: Marks, instructions: &[Instruction]) -> Result<Did, String> {
+    let (transaction, after) = run_on(by, std::slice::from_ref(at), marks, instructions)?;
+    let record = transaction.writes.iter().find(|w| w.0 == step::short(&solana_key(&at.pubkey))).unwrap().1.clone();
+    Ok(Did { transaction, counter: after.into_iter().find(|a| a.pubkey == at.pubkey).unwrap(), record })
+}
+
+/// The same with several accounts: the transaction, and the accounts after.
+fn run_on(by: &SigningKey, accounts: &[AccountInfoSnapshot], marks: Marks, instructions: &[Instruction]) -> Result<(Transaction, Vec<AccountInfoSnapshot>), String> {
     let (chain, holder) = (chain(), by.verifying_key().to_bytes());
     let mut world = World::default();
     let of = StepChain { id: chain.id, profile: chain.profile, solana: Some(world.add(chain.clone())), floors: None };
     let m = message(&chain, 0, &holder, instructions);
     let wallet = AccountInfoSnapshot { pubkey: holder, lamports: 1_000_000, owner: SYSTEM, executable: false, data: Vec::new() };
     let named = message_accounts(&m)?;
-    let before: Vec<_> = [wallet, at.clone()].into_iter().filter(|a| named.contains(&a.pubkey) && (a.lamports != 0 || marks.contains_key(&a.pubkey))).collect();
+    let before: Vec<_> = std::iter::once(&wallet).chain(accounts).cloned().filter(|a| named.contains(&a.pubkey) && (a.lamports != 0 || marks.contains_key(&a.pubkey))).collect();
     let (transaction, proof, after) = solana_transaction(&chain, m.clone(), vec![by.sign(&m).to_bytes()], before.clone(), &marks.clone().into(), Vec::new(), [3; 32])?;
     let old = |k: &Root| before.iter().find(|a| step::short(&solana_key(&a.pubkey)) == *k).map(|a| step_account_of(a, &marks).unwrap());
     let writes = transaction.writes.iter().map(|(key, new)| EvItem::Write { key: *key, old: old(key), new: new.clone() });
@@ -98,15 +116,15 @@ fn run_at(by: &SigningKey, at: &AccountInfoSnapshot, marks: Marks, instructions:
     let Proof::Solana(p) = ran else { panic!("a transaction's evidence") };
     let changes: [fn(&mut SolanaProof); 4] =
         [|p| p.signatures[0][3] ^= 1, |p| p.before[1].lamports += 1, |p| p.before[0].lamports += 1, |p| p.aside.marks.clear()];
-    for change in changes {
+    // Without numbers there are none to leave out.
+    for change in &changes[..if marks.is_empty() { 3 } else { 4 }] {
         let mut other = p.clone();
         change(&mut other);
         assert!(shown(Proof::Solana(other)).is_err());
     }
     let script = l1_claims::script(&world, &of, &claims, &proofs, &Default::default())?;
     assert_eq!(l1_claims::rehearse(&world, &of, &script, &Default::default()), Ok(l1_claims::digest(&of, &claims).unwrap()), "L1 finds another claim");
-    let record = transaction.writes.iter().find(|w| w.0 == step::short(&solana_key(&at.pubkey))).unwrap().1.clone();
-    Ok(Did { transaction, counter: after.into_iter().find(|a| a.pubkey == at.pubkey).unwrap(), record })
+    Ok((transaction, after))
 }
 
 fn holder(n: u8) -> (SigningKey, Address) {
@@ -428,6 +446,186 @@ fn a_holder_makes_an_account_by_the_system_program() {
     let t = did(&[take.clone()], marks()).unwrap();
     assert_eq!(t.writes[0].1, Account::Svm { lamports: 995_000, token: None, data: wide(&sealed(MARK, &BRIDGE_PROGRAM, &SYSTEM, &[])) });
     assert!(did(&[take], Marks::new()).is_err());
+}
+
+/// The program looks for its address as Anchor's do, and makes its counter there or finds the one that is there; but at an address that did not come down it is told
+/// nothing: there may be a counter above, and it would make a second.
+#[test]
+fn a_program_that_looks_for_its_address_makes_one_counter() {
+    // Holders whose addresses are found at the first trial, and after some.
+    let bumps: Vec<(u8, u8)> = (1..60).map(|n| (n, place(&holder(n).1).1)).collect();
+    let far = bumps.iter().min_by_key(|b| b.1).unwrap();
+    assert!(far.1 <= 251, "{bumps:?}");
+    for n in [bumps.iter().find(|b| b.1 == 255).unwrap().0, far.0] {
+        let (alice, hers) = holder(n);
+        let (k, bump) = place(&hers);
+        let find = |n: u8| Instruction { program: COUNTER_PROGRAM, accounts: vec![(k, false, true), (hers, true, true), (SYSTEM, false, false)], data: vec![4, n] };
+        let did = run(&alice, &nothing(k, 1), &[find(7), find(2)]).unwrap();
+        assert_eq!((did.counter.owner, &did.counter.data), (COUNTER_PROGRAM, &counter(&hers, 9).data), "bump {bump}");
+        for held in [0, 1] {
+            assert!(run_at(&alice, &nothing(k, held), Marks::new(), &[find(7)]).is_err(), "its address was not sent");
+        }
+        // Not at another address than the one it finds.
+        let other = AccountInfoSnapshot { pubkey: COUNTER, ..nothing(k, 1) };
+        assert!(run(&alice, &other, &[Instruction { accounts: vec![(COUNTER, false, true), (hers, true, true), (SYSTEM, false, false)], ..find(7) }]).is_err());
+    }
+}
+
+/// Whoever is shown the run checks the search by the squares: another number, another address or another root is refused.
+#[test]
+fn a_search_is_shown_and_not_believed() {
+    let hers = (1..60).map(|n| holder(n).1).min_by_key(|k| place(k).1).unwrap();
+    let (k, bump) = place(&hers);
+    let programs = chain().programs;
+    let of = |a: AccountInfoSnapshot| cpi::Account { lamports: a.lamports, data: a.data, owner: a.owner, executable: a.executable };
+    let five = AccountInfoSnapshot { pubkey: k, ..counter(&hers, 5) };
+    let mut txn = cpi::Txn { keys: vec![k, hers, COUNTER_PROGRAM], accounts: vec![of(five), of(nothing(hers, 1_000_000)), cpi::Account { lamports: 1, data: vec![], owner: [2; 32], executable: true }], stack: vec![], trace: 0, resize: 0, came: Some(vec![true, false, false]) };
+    let role = |index, writable| cpi::InstrAccount { index, writable, signer: index == 1 };
+    let instr = cpi::Instr { program: 2, accounts: vec![role(0, true), role(1, true)], data: vec![4, 1] };
+    txn.push(&instr).unwrap();
+    let e80 = BinZkProfile::Everyday80;
+    let (good, (after, _)) = cpi::prove_run(&programs, &txn, &instr, 200_000, e80, [1; 32]).unwrap();
+    assert_eq!(after.accounts[0].data, counter(&hers, 6).data);
+    let check = |run: &cpi::RunProof| cpi::verify_run(&programs, &txn, &instr, 200_000, e80, run);
+    assert_eq!(check(&good).unwrap().0, after);
+    let cpi::CalleeProof::Address(roots) = &good.calls[0].1 else { panic!("a search") };
+    assert_eq!((good.calls.len(), roots.len()), (1, 256 - bump as usize));
+    let no = Err(cpi::CpiError::Record("not the address that the runtime finds"));
+    let with = |change: &dyn Fn(&mut Vec<[u8; 32]>)| {
+        let mut run = good.clone();
+        let cpi::CalleeProof::Address(roots) = &mut run.calls[0].1 else { panic!("a search") };
+        change(roots);
+        check(&run)
+    };
+    assert_eq!(with(&|r| r[0][3] ^= 1), no);
+    assert_eq!(with(&|r| r.swap(0, 1)), no);
+    assert_eq!(with(&|r| drop(r.pop())), no);
+    assert_eq!(with(&|r| r.push([0; 32])), no);
+    // The records are in the proof's statement, so one that was changed is not even that of the run.
+    let mut other = good.clone();
+    other.calls[0].0.writes[1].1[0] -= 1;
+    assert_eq!(check(&other), Err(cpi::CpiError::Statement("call records")));
+}
+
+// --- Token accounts ---
+
+const MINT: Address = [0x31; 32];
+const HERS: Address = [0x32; 32];
+const HIS: Address = [0x33; 32];
+
+fn token_account(k: Address, owner: &Address, amount: u64) -> AccountInfoSnapshot {
+    let mut data = vec![0; TOKEN_LEN];
+    data[..32].copy_from_slice(&MINT);
+    data[32..64].copy_from_slice(owner);
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1;
+    AccountInfoSnapshot { pubkey: k, lamports: (128 + 165) * u64::from_le_bytes(RENT[..8].try_into().unwrap()), owner: TOKEN, executable: false, data }
+}
+
+fn pays(from: Address, to: Address, by: Address, n: u64) -> Instruction {
+    Instruction { program: TOKEN, accounts: vec![(from, false, true), (to, false, true), (by, true, false)], data: [&[3][..], &n.to_le_bytes()].concat() }
+}
+
+/// The owner sends the account to `to`, by the instruction that sends it on Solana.
+fn sends(k: Address, owner: Address, to: Address) -> Instruction {
+    let none = (SYSTEM, false, false);
+    Instruction { program: BRIDGE_PROGRAM, accounts: vec![(k, false, true), (owner, true, false), (owner, true, false), none, (to, false, false)], data: vec![SEND_TOKEN] }
+}
+
+#[test]
+fn token_accounts_pay_each_other_below_and_leave_with_what_they_have() {
+    let ((alice, hers), (_, his)) = (holder(1), holder(2));
+    let (a, b) = (token_account(HERS, &hers, 100), token_account(HIS, &his, 5));
+    let marks = Marks::from([(HERS, MARK), (HIS, MARK + 1)]);
+    let both = [a.clone(), b.clone()];
+    let now = token_account(HERS, &hers, 70);
+    let out = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(HERS, false, true)], data: release_data(now.lamports, &marked(MARK, &TOKEN, &now.data)) };
+    let (t, after) = run_on(&alice, &both, marks.clone(), &[pays(HERS, HIS, hers, 30), sends(HERS, hers, BRIDGE_PROGRAM), out.clone()]).unwrap();
+    assert_eq!(t.exits, [Crossing { to: at(&HERS), n: now.lamports, kind: ACCOUNT, data: marked(MARK, &TOKEN, &now.data) }]);
+    assert_eq!(after.iter().find(|x| x.pubkey == HIS).unwrap(), &token_account(HIS, &his, 35));
+    // As it left, or with more, it does not go home.
+    assert!(run_on(&alice, &both, marks.clone(), &[sends(HERS, hers, BRIDGE_PROGRAM), out]).is_err());
+    // It is for its owner to send, and not while somebody else may spend from it. One that did not come down does not leave.
+    let alone = || Marks::from([(HERS, MARK)]);
+    run_on(&alice, &both[..1], alone(), &[sends(HERS, hers, BRIDGE_PROGRAM)]).unwrap();
+    assert!(run_on(&alice, &[token_account(HERS, &his, 100)], alone(), &[sends(HERS, hers, BRIDGE_PROGRAM)]).is_err());
+    assert!(run_on(&alice, &both[..1], Marks::new(), &[sends(HERS, hers, BRIDGE_PROGRAM)]).is_err());
+    let approve = Instruction { program: TOKEN, accounts: vec![(HERS, false, true), (his, false, false), (hers, true, false)], data: [&[4][..], &9u64.to_le_bytes()].concat() };
+    let bobs = nothing(his, 1_000_000);
+    let revoke = Instruction { program: TOKEN, accounts: vec![(HERS, false, true), (hers, true, false)], data: vec![5] };
+    run_on(&alice, &[a.clone(), bobs.clone()], alone(), &[approve.clone(), revoke, sends(HERS, hers, BRIDGE_PROGRAM)]).unwrap();
+    assert!(run_on(&alice, &[a.clone(), bobs], alone(), &[approve, sends(HERS, hers, BRIDGE_PROGRAM)]).is_err());
+    // It is not closed here: on Solana it is a token account all the while.
+    let empty = token_account(HERS, &hers, 0);
+    let close = Instruction { program: TOKEN, accounts: vec![(HERS, false, true), (hers, true, true), (hers, true, false)], data: vec![9] };
+    assert!(run_on(&alice, std::slice::from_ref(&empty), alone(), &[close.clone()]).is_err());
+    // One of the ledger's own is.
+    run_on(&alice, &[empty], Marks::new(), &[close]).unwrap();
+}
+
+/// Tokens that came down stay among the accounts that did: the ledger counts those of its own accounts, and no batch with a payment from one kind to the other has a proof.
+#[test]
+fn tokens_that_came_down_do_not_mix_with_the_ledgers_own() {
+    let ((alice, hers), (_, his)) = (holder(1), holder(2));
+    for (marks, balanced) in [(Marks::from([(HERS, MARK), (HIS, MARK + 1)]), true), (Marks::from([(HERS, MARK)]), false), (Marks::from([(HIS, MARK)]), false), (Marks::new(), true)] {
+        // The ledger's own begin with it, and hold no lamports.
+        let mut pair = [token_account(HERS, &hers, 100), token_account(HIS, &his, 5)];
+        pair.iter_mut().filter(|a| !marks.contains_key(&a.pubkey)).for_each(|a| a.lamports = 0);
+        let (own, came): (Vec<_>, Vec<_>) = pair.iter().partition(|a| !marks.contains_key(&a.pubkey));
+        let supply: u64 = own.iter().map(|a| u64::from_le_bytes(a.data[64..72].try_into().unwrap())).sum();
+        let mut mint = AccountInfoSnapshot { pubkey: MINT, lamports: 0, owner: TOKEN, executable: false, data: vec![0; 82] };
+        mint.data[36..44].copy_from_slice(&supply.to_le_bytes());
+        mint.data[45] = 1;
+        let first = own.into_iter().chain([&mint]).map(|a| (at(&a.pubkey), step_account_of(a, &marks).unwrap())).collect();
+        let mut batch = Batch::new(nested().above.instance(), &Ledger::genesis(first, &[step::mint_entry(&at(&MINT))]).unwrap());
+        batch.deposit(at(&hers), 1_000_000).unwrap();
+        for a in came {
+            batch.arrive(at(&a.pubkey), a.lamports, [9; 4], marked(marks[&a.pubkey], &TOKEN, &a.data)).unwrap();
+        }
+        let m = message(&chain(), 0, &hers, &[pays(HERS, HIS, hers, 30)]);
+        let before = [vec![nothing(hers, 1_000_000)], pair.to_vec()].concat();
+        let (t, ..) = solana_transaction(&chain(), m.clone(), vec![alice.sign(&m).to_bytes()], before, &marks.clone().into(), vec![], [3; 32]).unwrap();
+        // The batch writes down whatever it is told; the ledger's program adds up, and has no run where an asset does not come to nothing.
+        batch.transaction(&t).unwrap();
+        let r = batch.prove(BinZkProfile::Everyday80, [6; 32]).map(|_| ()).map_err(|e| format!("{e:?}"));
+        println!("{marks:?}: {r:?}");
+        assert_eq!(r.is_ok(), balanced, "{marks:?}");
+    }
+}
+
+/// A token account goes on into an instance of the instance, where its owner lets somebody close it, and comes up as that.
+#[test]
+fn a_token_account_goes_two_levels_down() {
+    let ((alice, hers), (_, his)) = (holder(1), holder(2));
+    let n = nested();
+    let mut inner = Ledger::genesis(vec![], &[]).unwrap();
+    let vk = vk_of(&VkDesc::Step(n.below.digest()));
+    let genesis = Ledger::genesis(vec![(at(&INNER), step::account(&vk, &inner.root()))], &[vk]).unwrap();
+    let mut b = Batch::new(n.above.instance(), &genesis);
+    let was = token_account(HERS, &hers, 100);
+    let mut now = was.clone();
+    now.data[129] = 1;
+    now.data[133..165].copy_from_slice(&his);
+    let (held, x, y) = (was.lamports, marked(MARK, &TOKEN, &was.data), marked(MARK, &TOKEN, &now.data));
+    b.deposit(at(&hers), 3_000_000).unwrap();
+    b.arrive(at(&HERS), held, [9; 4], x).unwrap();
+    let images = [nothing(hers, 3_000_000), was.clone()].map(|a| (a.pubkey, a)).into();
+    let mut p = Parent { n: &n, b, proofs: vec![], images, marks: Marks::from([(HERS, MARK)]) };
+
+    let lets = Instruction { program: TOKEN, accounts: vec![(HERS, false, true), (hers, true, false)], data: [&[6, 3, 1][..], &his].concat() };
+    let (z, shown, there) = inner_batch(&n, &mut inner, &alice, Some((&was, 1_000_000)), was.clone(), &[lets]);
+    assert_eq!(there, now);
+    p.try_send(&alice, &[sends(HERS, hers, INNER), into_inner(hers, 1_000_000, hers), between_of(HERS, down_data(held, &x))], &[], Some((z, shown, 1_000_000 + held as i64))).unwrap();
+    assert!(p.try_send(&alice, &[sends(HERS, hers, INNER)], &[], None).is_err(), "it is below");
+
+    let out = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(HERS, false, true)], data: release_data(held, &y) };
+    let (z, shown, _) = inner_batch(&n, &mut inner, &alice, None, there, &[sends(HERS, hers, BRIDGE_PROGRAM), out]);
+    let (settles, up) = (Some((z, shown, -(held as i64))), between_of(HERS, up_data(held, &y)));
+    // Not as another program's, nor as it left.
+    assert!(p.try_send(&alice, &[up.clone()], &[(HERS, (COUNTER_PROGRAM, now.data.clone()))], settles.clone()).is_err());
+    assert!(p.try_send(&alice, &[up.clone()], &[(HERS, (TOKEN, was.data))], settles.clone()).is_err());
+    p.try_send(&alice, &[up], &[(HERS, (TOKEN, now.data.clone()))], settles).unwrap();
+    assert_eq!(p.images[&HERS], now);
 }
 
 /// A program is told the rent that the instance's configuration has, and a run that was told another is none of the instance's.

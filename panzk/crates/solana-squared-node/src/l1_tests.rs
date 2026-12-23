@@ -698,6 +698,35 @@ fn accounts_leave_and_land() {
     }
 }
 
+/// The operator's token account goes into the ledger with its tokens, and is back with fewer. Its record in the queue is what a node takes in.
+#[test]
+fn a_token_account_leaves_and_is_fetched() {
+    use dsig_solana_wire::ledger_run::ACCOUNT;
+    let c = Counting::new();
+    let (n, l) = (&c.n, &c.l);
+    let k = n.manifest.operator_tokens().unwrap();
+    let tokens = |k: &Pubkey| crossing::TokenAccount::read(&l.account(k).unwrap().unwrap().data).unwrap();
+    let (key, was) = (Pubkey::new_from_array(k), l.account(&Pubkey::new_from_array(k)).unwrap().unwrap());
+    let has = tokens(&key);
+    refused(l.send_token(&k, &c.holder), DENIED);
+    let sent = l.send_token(&k, &load_solana_keypair(n.keys.join("operator.key")).unwrap()).unwrap();
+    assert_eq!((tokens(&key).amount, tokens(&key).owner, tokens(&l.reserve(&has.mint)).amount), (0, l.vault_address, has.amount));
+    let e = l.observe_vault().unwrap().pending_deposits[0].to_entry().unwrap();
+    assert_eq!((e.of.kind, e.of.to, &e.brings), (ACCOUNT, solana_key(&k), &[&was.owner[..], &was.data].concat()));
+
+    let mut now = was.data.clone();
+    now[64..72].copy_from_slice(&(has.amount - 7).to_le_bytes());
+    let exits = vec![Exit { recipient: k, amount: e.of.amount, kind: ACCOUNT, data: crossing::marked(0, &was.owner, &now) }];
+    let h = next(l, l.vault_address, [5; 50], &exits);
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    let fetch = L1Action::FetchToken { account: k };
+    refused(l.execute_action(&fetch), STATE);
+    let landed = l.execute_action(&L1Action::LandAccount { header: h, exits, index: 0, owner: was.owner, data: now.clone() }).unwrap();
+    let fetched = l.execute_action(&fetch).unwrap();
+    assert_eq!((l.account(&key).unwrap().unwrap().data, tokens(&l.reserve(&has.mint)).amount), (now, 7));
+    println!("a token account leaves for {sent} units, lands for {landed}, is fetched for {fetched}");
+}
+
 /// A committee's vault that names a time ends like one that names its ledger. Nobody freezes it early. Then each account comes home out of the last
 /// settled state as it was there, once, by what the light client has of it, and one that no batch took in as it left; and the vault has its rent.
 #[test]
