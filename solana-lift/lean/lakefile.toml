@@ -114,6 +114,13 @@ root = "SolanaCpiJoin"
 name = "solana-lift-last-proof"
 root = "SolanaLiftLastProof"
 
+# The program of SolanaLift.Asm.Tower (products of GF(2^192) as sBPF written in Lean, proved in
+# SolanaLift.Asm.Machine), with its tables, written once the tables pass SolanaLift.Asm.Tower.tablesCheck
+# and the bytes read back as the program: `solana-lift-tower OUT.so`.
+[[lean_exe]]
+name = "solana-lift-tower"
+root = "SolanaLiftTower"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
