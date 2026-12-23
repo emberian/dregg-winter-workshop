@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.StructuredKernels
 
 /-! # `structured-emit`: the circuits of `Dsig.Compiler.StructuredKernels`

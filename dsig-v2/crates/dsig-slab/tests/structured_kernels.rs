@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Programs written as Lean control-flow code and structured regions (`Dsig.Compiler.StructuredKernels`), compiled
 //! to slab circuits, run from their inputs and proved in hiding form.
 

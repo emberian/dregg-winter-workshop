@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.WRegionOpt
 import Dsig.Compiler.SlabLinElim
 import Dsig.Compiler.SlabMask

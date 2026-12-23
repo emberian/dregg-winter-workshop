@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Compiler.RvsdgWRegion

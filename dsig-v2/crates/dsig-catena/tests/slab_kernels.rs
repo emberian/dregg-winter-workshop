@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Catena kernels as slab circuits: the witness computed from the inputs gives the outputs of upstream's
 //! arithmetic, the circuit proves in hiding form, and a wrong output or a failed assertion does not.
 
