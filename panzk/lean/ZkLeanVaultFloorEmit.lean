@@ -1,5 +1,6 @@
 import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.VaultFloorEnv
+import PanZk.ZkLean.ParetoRatchetFloor
 
 /-! `zklean-vaultfloor-emit [--check] OUTDIR`: export the treasury floor's statements
 (`PanZk.ZkLean.VaultFloor`) through ZkLean. For each statement its witness tables (`ZLWIT` v1) and public
@@ -12,13 +13,17 @@ words (`ZLPUB` v1), for each interface its public prefix (`ZLFACE` v1) and the i
 * `zklean_vaultfloor_over.*`: the circuit that goes one lamport over that floor, for the floor of 21 units;
 * `zklean_vaultfloor_dead_weak.*`: `WeakVaultAdmits` of the circuit nobody satisfies, for the floor of 20 units,
   over the interface without liveness;
-* `zklean_vaultfloor{,_weak}.{zlface,zlnames}`.
+* `zklean_vaultfloor{,_weak}.{zlface,zlnames}`;
+* `zklean_ratchet_steps.*`: `Ratchets` (`PanZk.ZkLean.ParetoRatchetFloor`) of the circuit that pays 5 units in each of four rows and the one
+  that pays 20 units in one;
+* `zklean_ratchet_regress_weak.*`: `WeakRatchets`, the statement without the costs, of the way back;
+* `zklean_ratchet{,_weak}.{zlface,zlnames}`.
 
 The interface of `VaultAdmits` is the environment `VaultFloorEnv.env`, about which `PanZk.ZkLean.VaultFloorConsistency` proves that a
 derivation of the statement makes it true, and each goal over it is `VaultFloorEnv.goalE` of the claim: both are compared before anything
 is written.
 
-A unit is 1,000 lamports, where nothing else is said. Every constant of the two namespaces `Proofs` is private. Before anything is written
+A unit is 1,000 lamports, where nothing else is said. Every constant of the namespaces `Proofs` is private. Before anything is written
 each statement is checked with `statementOk`, all statements over one interface must share its prefix and its
 ids, and ZkLean must refuse the proofs of the fixed circuit and of the other floor offered for the circuit that
 goes over, and the proof without liveness offered for the statement with it. With `--check` nothing is written:
@@ -34,6 +39,7 @@ namespace VaultFloorEmit
 
 def ns : Name := `PanZk.ZkLean.VaultFloor
 def refine : Name := `PanZk.ZkLean.VkRefinement
+def ratchet : Name := `PanZk.ZkLean.ParetoRatchetFloor
 
 /-- Lamports in a unit, the floor's units, and the units of the fixed amount and of one payment. -/
 def unit : Nat := 1000
@@ -47,10 +53,10 @@ def fuel : Nat := 6000
 def iface (former : Name) : List Name :=
   [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, ``PanZk.ZkLean.VaultFloor.num] ++ [former]
 
-/-- Every definition and theorem of the two namespaces `Proofs`. -/
-def privNames (lenv : Environment) : List Name :=
+/-- Every definition and theorem of the namespaces `Proofs` in `of`. -/
+def privNames (lenv : Environment) (of : List Name) : List Name :=
   let all := lenv.constants.fold (init := #[]) fun acc n ci =>
-    if ((ns ++ `Proofs).isPrefixOf n || (refine ++ `Proofs).isPrefixOf n) &&
+    if of.any (fun m => (m ++ `Proofs).isPrefixOf n) &&
         (ci matches .defnInfo _ | .thmInfo _) then acc.push n else acc
   (all.qsort (fun a b => a.toString < b.toString)).toList
 
@@ -132,8 +138,8 @@ def zlnames (x : Exported) : String :=
 def instantiate (t : Lean.Expr) (args : Array Lean.Expr) : Lean.Expr :=
   (args.foldl (fun t _ => t.bindingBody!) t).instantiateRev args
 
-/-- The statement and proof of a private theorem at `args`. -/
-def instanceOf (lenv : Environment) (thm : String) (args : Array Lean.Expr) : IO (Lean.Expr × Lean.Expr) := do
+/-- The statement and proof of a private theorem of `ns` at `args`. -/
+def instanceOf (lenv : Environment) (thm : String) (args : Array Lean.Expr) (ns : Name := ns) : IO (Lean.Expr × Lean.Expr) := do
   let n := ns ++ `Proofs ++ thm.toName
   let some (.thmInfo t) := lenv.find? n | throw (IO.userError s!"no theorem {n}")
   return (instantiate t.type args, Lean.mkAppN (.const n []) args)
@@ -164,8 +170,9 @@ def run (args : List String) : IO UInt32 := do
   let only := (args.dropWhile (· != "--only")).drop 1 |>.head?
   let out := (args.filter (fun a => !a.startsWith "--" && some a != only)).headD "."
   initSearchPath (← findSysroot)
-  let lenv ← importModules #[{ module := ns }] {} (trustLevel := 1024)
-  let priv := privNames lenv
+  let lenv ← importModules #[{ module := ns }, { module := ratchet }] {} (trustLevel := 1024)
+  let priv := privNames lenv [ns, refine]
+  let privRatchet := privNames lenv [ns, refine, ratchet]
   let strong := ns ++ `VaultAdmits
   let weak := ns ++ `WeakVaultAdmits
   -- The four statements for floors of `cap` units of `unit` lamports.
@@ -188,26 +195,41 @@ def run (args : List String) : IO UInt32 := do
       (of (claim dead.1)[0]! (claim dead.1)[1]!) dead.2
   let (fixed, split, over, dead) ← four unit cap amount share payments
   let (_, wide, _, _) ← four 1000000 5000000000 3000000000 1250000000 payments
+  -- The amount `share * payments` in as many rows and in one, and back.
+  let more := payments - 2
+  let once := share * payments
+  let steps ← instanceOf lenv "steps_ratchets" (ns := ratchet)
+    #[natE unit, natE share, natE more, natE payments, natE once, rflAt payments, mulE share payments]
+  let regress ← instanceOf lenv "regress_weak" (ns := ratchet) #[natE unit, natE share, natE payments, natE once, mulE share payments]
+  let ratchets := ratchet ++ `Ratchets
+  let ratchetsWeak := ratchet ++ `WeakRatchets
+  if only.isNone || only == some "refusals" then
+    let back ← instanceOf lenv "regress_weak" (ns := ratchet) #[natE 1, natE 1, natE 2, natE 2, rflAt 2]
+    refuse lenv ratchets (ratchetsWeak :: privRatchet) "the proof without costs offered for the way back"
+      (.app (.const ratchets []) back.1.appArg!) back.2
   let mut faces : List (Name × String × String) := []
   for (stem, former, goal, pf) in
-      [("fixed", strong, fixed), ("split", strong, split), ("wide", strong, wide), ("over", strong, over), ("dead_weak", weak, dead)] do
+      [("vaultfloor_fixed", strong, fixed), ("vaultfloor_split", strong, split), ("vaultfloor_wide", strong, wide), ("vaultfloor_over", strong, over),
+       ("vaultfloor_dead_weak", weak, dead), ("ratchet_steps", ratchets, steps), ("ratchet_regress_weak", ratchetsWeak, regress)] do
     unless only.all (· == stem) do continue
-    let x ← ok s!"export {stem}" (exportTerm lenv (iface former) priv goal pf fuel)
+    let private_ := if former == strong || former == weak then priv else privRatchet
+    let x ← ok s!"export {stem}" (exportTerm lenv (iface former) private_ goal pf fuel)
     if former == strong then
       unless x.env == PanZk.ZkLean.VaultFloorEnv.env do throw (IO.userError s!"{stem}: the interface is not VaultFloorEnv.env")
       unless (claimOf goal.appArg!).map PanZk.ZkLean.VaultFloorEnv.goalE == some x.goal do throw (IO.userError s!"{stem}: the goal is not VaultFloorEnv.goalE of its claim")
     let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
     IO.println s!"{stem}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words"
-    put check s!"{out}/zklean_vaultfloor_{stem}.zlwit" (zlwit f).toUTF8
-    put check s!"{out}/zklean_vaultfloor_{stem}.zlpub"
+    put check s!"{out}/zklean_{stem}.zlwit" (zlwit f).toUTF8
+    put check s!"{out}/zklean_{stem}.zlpub"
       (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n").toUTF8
     let face := (zlface f (← idOf x former), zlnames x)
     match faces.find? (·.1 == former) with
     | some (_, seen) => unless seen == face do throw (IO.userError s!"{stem} does not share the interface prefix")
     | none =>
       faces := (former, face) :: faces
-      let name := if former == strong then "zklean_vaultfloor" else "zklean_vaultfloor_weak"
+      let name := if former == strong then "zklean_vaultfloor" else if former == weak then "zklean_vaultfloor_weak"
+        else if former == ratchets then "zklean_ratchet" else "zklean_ratchet_weak"
       put check s!"{out}/{name}.zlface" face.1.toUTF8
       put check s!"{out}/{name}.zlnames" face.2.toUTF8
   return 0
