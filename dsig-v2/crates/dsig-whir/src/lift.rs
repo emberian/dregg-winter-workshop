@@ -787,6 +787,28 @@ mod tests {
         }
     }
 
+    /// The plans `Dsig.ConcreteSecurity.Whir.liftedPlans` checks in exact arithmetic
+    /// (`lean/Dsig/ConcreteSecurity/WhirLift.lean`): per round the fold, the domain, the queries,
+    /// the out-of-domain samples of the next oracle and `j` of `eta = sqrt(rho) j / 1024`.
+    #[test]
+    fn default_plans_are_the_ones_lean_checks() {
+        let pinned: [(usize, &[(usize, usize, usize, usize, usize)]); 3] = [
+            (16, &[(2, 17, 126, 1, 15), (3, 16, 100, 0, 8)]),
+            (18, &[(2, 19, 127, 1, 25), (3, 18, 101, 1, 13), (2, 17, 72, 0, 16)]),
+            (20, &[(2, 21, 128, 1, 40), (3, 20, 101, 1, 21), (4, 19, 72, 0, 26)]),
+        ];
+        for (n, rounds) in pinned {
+            let s = LiftParams::new(n).unwrap().schedule;
+            assert_eq!((s.config.regime, s.ood0, s.rounds[0].grind_bits), (Regime::JohnsonLinear, 1, 16), "n = {n}");
+            let got: Vec<_> = s
+                .rounds
+                .iter()
+                .map(|r| (r.fold_vars, r.log_domain, r.queries, r.ood_next, (r.eta * 1024.0 / r.rate.sqrt()).round() as usize))
+                .collect();
+            assert_eq!(got, rounds, "n = {n}");
+        }
+    }
+
     #[test]
     fn shapes_outside_the_range_are_refused() {
         assert_eq!(LiftParams::optimized(9, 3, 2, DEFAULT_TARGET_BITS, 16).err(), Some(ScheduleError::Size));

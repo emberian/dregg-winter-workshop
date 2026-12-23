@@ -224,6 +224,7 @@ import Dsig.ConcreteSecurity.TargetSum
 import Dsig.ConcreteSecurity.HashSig
 import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
+import Dsig.ConcreteSecurity.WhirLift
 import Dsig.ConcreteSecurity.BinPcsAffine
 import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.ConcreteSecurity.EvmJoinSplitPlan
