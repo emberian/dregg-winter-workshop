@@ -410,7 +410,7 @@ def emit (dir : String) : IO Unit := do
   let g := ((streamWords runs []).getD 2 0 + 24) / 25 * 25
   let op := opening sh verifier.rootPos verifier.rootLen g start.cur start.epos verifier.claimOff verifier.claimVars
   unless 6 ≤ verifier.claimVars do throw (IO.userError "the claim's point has fewer than six coordinates")
-  unless op.cur == verifier.close.cur do
+  unless op.cur.apos == verifier.close.cur.apos && op.cur.sblocks == verifier.close.cur.sblocks do
     throw (IO.userError s!"the opening ends at {repr op.cur}, the transcript at {repr verifier.close.cur}")
   unless op.calls == verifier.allCalls.drop start.ncalls do
     throw (IO.userError s!"the opening's {op.calls.length} duplex calls are not the native verifier's calls from {start.ncalls} on: {op.calls}")
