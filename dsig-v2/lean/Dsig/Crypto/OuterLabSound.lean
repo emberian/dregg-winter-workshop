@@ -37,7 +37,9 @@ Mechanizes `crates/dsig-lattice-pcs/src/outer_lab.rs` over `Ring71 = Fp61[X] / P
    - Proves multi-ring `OuterLab` extraction bounds (`multi_ring_outer_lab_sis_bound`, matching
      `outer_lab_sis_bound_sq`, and `outer_commit_diff_bound`, matching `bo_sq = 4 * z_proven_sq`),
      proving the `Phi_71` power-basis operator-norm ceiling `113 >= 46 + 8*sqrt(70)` directly from
-     `C_{28, 9}`'s proved `||c||_1 = 46` and `||c||_2^2 = 64` (`mulPhi71_sq_le_113`).
+     `C_{28, 9}`'s proved `||c||_1 = 46` and `||c||_2^2 = 64` (`mulPhi71_sq_le_113`), and the
+     `Standard128` ceiling `124` from `||c||_1 <= 52`, `||c||_2^2 <= 74` (`mulPhi71_sq_le_124`). The
+     extraction bounds and the schedule check below are stated at `113` only.
 5. **Real Deployed `OuterLabPlan` Schedules (`nv = 16, 20, 24`) Checked as Concrete Inputs**:
    Feeds all six deployed `OuterLabPlan` schedules (`norm1_mask1280` and `generalfp` at
    `nv = 16, 20, 24`) into `planSoundnessCheck`, proving round chaining, exact `beta_a_sq` and
@@ -1998,6 +2000,58 @@ theorem mulPhi71_sq_le_113 (c u : Nat → Int) (hc1 : l1 71 c ≤ 46) (hc2 : sq 
     funext i; unfold mulPhi71; omega
   rw [hadd, sq_add]
   have hip := two_mul_ip_le 70 46 67 (conv 71 1 c u) (fun _ => -(conv 71 1 c u 70))
+  omega
+
+/-- **The `Standard128` ceiling (`CHAL71_STD128_OP2_CEIL = 124`).** The same bound for the larger
+challenges: for any `c` with `||c||_1 <= 52` and `||c||_2^2 <= 74` (every `c in C_{30, 11}`) and any
+power-basis element `u` with `u 70 = 0`, `||h_{0..69} - h_70 * 1||_2^2 <= 124^2 * ||u||_2^2`
+(`52 + 72 = 124`, since `70 * 74 = 5180 <= 5184 = 72^2`). -/
+theorem mulPhi71_sq_le_124 (c u : Nat → Int) (hc1 : l1 71 c ≤ 52) (hc2 : sq 71 c ≤ 74)
+    (hu70 : u 70 = 0) :
+    sq 70 (mulPhi71 c u) ≤ 124 * 124 * sq 70 u := by
+  have hsu71 : sq 71 u = sq 70 u := by
+    unfold sq; rw [sumR_succ, hu70]; simp
+  have hSnn : 0 ≤ sq 70 u := sq_nonneg 70 u
+  have hx : sq 70 (conv 71 1 c u) ≤ 52 * 52 * sq 70 u := by
+    have h70le71 : sq 70 (conv 71 1 c u) ≤ sq 71 (conv 71 1 c u) := by
+      have h71 : sq 71 (conv 71 1 c u) = sq 70 (conv 71 1 c u) + conv 71 1 c u 70 * conv 71 1 c u 70 := rfl
+      have := mul_self_nonneg (conv 71 1 c u 70)
+      omega
+    have hy := young_sq_exact_71 c u
+    rw [hsu71] at hy
+    have hnn := l1_nonneg 71 c
+    have hl1sq : l1 71 c * l1 71 c ≤ 52 * 52 := Int.mul_le_mul hc1 hc1 hnn (by omega)
+    exact Int.le_trans h70le71 (Int.le_trans hy (Int.mul_le_mul_of_nonneg_right hl1sq hSnn))
+  have hh70_sq : conv 71 1 c u 70 * conv 71 1 c u 70 ≤ 74 * sq 70 u := by
+    have hip_eq : conv 71 1 c u 70 = ip 71 c (fun p => shift 71 1 p u 70) := rfl
+    rw [hip_eq]
+    have hcs := cauchy_schwarz_sq 71 c (fun p => shift 71 1 p u 70)
+    have hrev : sq 71 (fun p => shift 71 1 p u 70) = sq 71 u := by
+      unfold sq
+      have hcongr : sumR 71 (fun p => shift 71 1 p u 70 * shift 71 1 p u 70)
+          = sumR 71 (fun p => u (70 - p) * u (70 - p)) := by
+        apply sumR_congr; intro p hp
+        have hle : p ≤ 70 := by omega
+        simp [shift, hle]
+      rw [hcongr]
+      exact sumR_rev 71 (fun i => u i * u i)
+    rw [hrev, hsu71] at hcs
+    exact Int.le_trans hcs (Int.mul_le_mul_of_nonneg_right hc2 hSnn)
+  have hy_vec : sq 70 (fun _ => -(conv 71 1 c u 70)) ≤ 72 * 72 * sq 70 u := by
+    have hconst : sq 70 (fun _ => -(conv 71 1 c u 70))
+        = 70 * (conv 71 1 c u 70 * conv 71 1 c u 70) := by
+      unfold sq
+      rw [sumR_congr 70 _ (fun _ => conv 71 1 c u 70 * conv 71 1 c u 70) (fun _ _ => Int.neg_mul_neg _ _),
+        sumR_const_int]
+      rfl
+    rw [hconst]
+    have h70 : 70 * (conv 71 1 c u 70 * conv 71 1 c u 70) ≤ 70 * (74 * sq 70 u) :=
+      Int.mul_le_mul_of_nonneg_left hh70_sq (by omega)
+    omega
+  have hadd : mulPhi71 c u = fun i => conv 71 1 c u i + -(conv 71 1 c u 70) := by
+    funext i; unfold mulPhi71; omega
+  rw [hadd, sq_add]
+  have hip := two_mul_ip_le 70 52 72 (conv 71 1 c u) (fun _ => -(conv 71 1 c u 70))
   omega
 
 /-- **Multi-ring `OuterLab` norm-extraction inequality (`outer_lab_sis_bound_sq`) in `Z[X] / Phi_71(X)`.**

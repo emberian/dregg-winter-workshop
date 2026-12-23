@@ -938,7 +938,8 @@ pub const CHAL71_STD128_L2_SQ: u64 = (CHAL71_STD128_T1 + 4 * CHAL71_STD128_T2) a
 /// Proven worst-case `l_2 -> l_2` operator-norm ceiling for power-basis multiplication by any
 /// `c in C_{30, 11}` in `Z[X] / Phi_71(X)`:
 /// `||c||_1 + sqrt(70) * ||c||_2 = 52 + sqrt(70 * 74) = 52 + sqrt(5180) <= 52 + 72 = 124`
-/// (in exact integers: `70 * 74 = 5180 <= 5184 = 72^2`, giving `52 + 72 = 124`).
+/// (in exact integers: `70 * 74 = 5180 <= 5184 = 72^2`, giving `52 + 72 = 124`; mechanized in
+/// `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_124`).
 pub const CHAL71_STD128_OP2_CEIL: u64 = 124;
 
 /// Maximum `[HKKTW26]` (`ePrint 2026/016`) aborting-RO rejection-sampling trials per fold step

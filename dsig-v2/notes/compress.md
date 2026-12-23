@@ -211,7 +211,8 @@ masked `Bit` and `GeneralFp` columns, against `1.0045` at `Everyday80` and `1.00
 | Split challenge set `C_{28, 9}`: size and distinctness | `C(70,28) C(42,9) 2^37 = 2^130.33` | `Dsig.Crypto.Phi71Chal.chalSplitSet_length`, `chalSplitSet_nodup` |
 | `Ring71` fold, one draw | `<= 2^-130` (degree 1), `<= 2^-129` (degree 2) | `Dsig.Crypto.Phi71Field.tier_fold_28_9_error`, `outer_lab_fold_28_9_error`: a nonzero polynomial of that degree over the field vanishes on at most that fraction of `C_{28,9}` |
 | `OuterLab` fold with the verifier's 64 nonces | `< 2^-123`, and not below `2^-124` | `Dsig.Crypto.LaBinius71Reduction.outerLab_fold_grind64_sound`, `outerLab_grind64_not_below_2_124`. This is `Everyday80`'s figure; the header that gave `2^-129.33` as the fold's error was quoting one draw |
-| `C_{30, 11}` with 32 nonces | `2 * 32 / |C| < 2^-131` | `Dsig.Crypto.TailExtraction.standard128_chal30_11_soundness_and_op2`: an inequality between two numbers and the arithmetic of the `124` ceiling. No theorem states the fold's soundness over `C_{30,11}` as `outerLab_fold_grind64_sound` does over `C_{28,9}` |
+| `C_{30, 11}` with 32 nonces | `2 * 32 / |C| < 2^-131` | `Dsig.Crypto.TailExtraction.standard128_chal30_11_soundness_and_op2`: an inequality between two numbers. No theorem states the fold's soundness over `C_{30,11}` as `outerLab_fold_grind64_sound` does over `C_{28,9}` |
+| Multiplication by a challenge modulo `Phi_71` | `||c u||_2 <= 113 ||u||_2`, `<= 124 ||u||_2` | `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_113` (any `c` with `||c||_1 <= 46`, `||c||_2^2 <= 64`) and `mulPhi71_sq_le_124` (`<= 52`, `<= 74`): theorems about the reduction by `Phi_71`, for every such `c` and every `u` |
 | Block-fold residual (Cauchy-Schwarz) | `||w||_2 <= B_out + L_tot * U_tot` | `Dsig.Crypto.TailExtraction.outer_lab_fold_residual_bound`, over `Z[X] / (X^m ± 1)` with `l_1` bounds on the challenges. The deployed bound modulo `Phi_71` (operator-norm ceiling `113` or `124`) is `OuterLabSound.multi_ring_outer_lab_sis_bound` with `mulPhi71_sq_le_113` |
 | Pre-tail relaxed two-transcript binding | `||d' f - d f'||_2 <= 8 L B_ext` | `Dsig.Crypto.TailExtraction.relaxed_two_transcript_binding_bound` |
 | The rank criterion | `(log2 beta)^2 <= 4 (70 kappa) log2 q log2 delta_0`, in integers | `Dsig.Crypto.TailExtraction.sisRankOk71At`: a definition. It is the inequality `sis_rank_ring71_for_tier` solves; nothing in Lean relates it to the cost of lattice reduction |
@@ -258,11 +259,10 @@ planes), the int8/int16 path avoids NTT transforms completely.
   masks `c' = c + 2 m` and commitment blinders use OS randomness, but the lattice opening itself
   (row evaluations `row_evals` and final folded witness `z`) is binding rather than
   zero-knowledge.
-- **Lean for `Standard128`**: the fold's soundness over `C_{30,11}` with 32 nonces, the
-  operator-norm ceiling `124` as a theorem about multiplication modulo `Phi_71` (as
-  `mulPhi71_sq_le_113` is for `113`), and `planSoundnessCheck` at `Standard128` on the schedules
-  `OuterLabPlan::build_for_tier` builds there. Today those are a count, an arithmetic identity and
-  a Rust test.
+- **Lean for `Standard128`**: the fold's soundness over `C_{30,11}` with 32 nonces,
+  `multi_ring_outer_lab_sis_bound` at the ceiling `124` (the ceiling itself is
+  `mulPhi71_sq_le_124`), and `planSoundnessCheck` at `Standard128` on the schedules
+  `OuterLabPlan::build_for_tier` builds there. Today those are a count and a Rust test.
 - **A union bound for the `OuterLab71` opening**: `slb_soundness_terms` sums the `LaBinius71`
   opening's terms; the two-tier `OuterLab71` opening this wrap uses has no written sum.
 - **End-to-end extraction**: `OuterWrap.lean` proves composition and blinded bridge soundness;
