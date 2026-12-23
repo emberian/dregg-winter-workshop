@@ -1185,32 +1185,6 @@ theorem EvmWorldPure.toProjPure {α : Type} (proj : Jaune.World → α)
     | error _ => trivial
     | ok e => exact congrArg proj hs
 
-/-- `pushWord w` leaves the world alone for every `w`. The proof does not evaluate `w`, so a
-`keccak256Word` constant is not reduced. -/
-theorem projPure_pushWord {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (w : Word) :
-    EvmProjPure proj fns ctx rank hidden (pushWord w) := by
-  apply EvmWorldPure.toProjPure proj
-  unfold pushWord
-  split
-  · exact prim_worldPure (p := .coreOp 0x5f) (by decide)
-  · exact prim_worldPure (p := .pushBytes _) rfl
-
-/-- `pushNat n` leaves the world alone. -/
-theorem projPure_pushNat {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (n : Nat) :
-    EvmProjPure proj fns ctx rank hidden (pushNat n) :=
-  projPure_pushWord _
-
-/-- `pushU32 v` leaves the world alone. -/
-theorem projPure_pushU32 {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (v : UInt32) :
-    EvmProjPure proj fns ctx rank hidden (pushU32 v) :=
-  projPure_pushWord _
-
-/-- Any world-pure primitive opcode is pure under every world projection `proj`. -/
-theorem projPure_prim_world {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden p}
-    (hPure : (match p with | .pushBytes _ => true | .coreOp op => isWorldPureCoreOp op) = true) :
-    EvmProjPure proj fns ctx rank hidden (.prim p) :=
-  (prim_worldPure hPure).toProjPure proj
-
 theorem projPure_seq {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden s1 s2}
     (h1 : EvmProjPure proj fns ctx rank hidden s1)
     (h2 : EvmProjPure proj fns ctx rank hidden s2) :
@@ -1231,6 +1205,34 @@ theorem projPure_seq {α : Type} {proj : Jaune.World → α} {fns ctx rank hidde
       cases res with
       | error _ => trivial
       | ok e => exact hp2.trans hp1
+
+/-- `pushWord w` leaves the world alone for every `w`. The proof does not evaluate `w`, so a
+`keccak256Word` constant is not reduced. -/
+theorem projPure_pushWord {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (w : Word) :
+    EvmProjPure proj fns ctx rank hidden (pushWord w) := by
+  apply EvmWorldPure.toProjPure proj
+  have hMin : ∀ n, EvmWorldPure fns ctx rank hidden (pushMin n) := fun _ =>
+    prim_worldPure (p := .pushBytes _) rfl
+  rcases pushWord_cases w with ⟨_, h⟩ | ⟨_, h⟩ | ⟨m, s, _, _, h⟩ <;> rw [h]
+  · exact prim_worldPure (p := .coreOp 0x5f) (by decide)
+  · exact hMin _
+  · exact projPure_seq (hMin _) (projPure_seq (hMin _) (prim_worldPure (p := .coreOp 0x1b) (by decide)))
+
+/-- `pushNat n` leaves the world alone. -/
+theorem projPure_pushNat {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (n : Nat) :
+    EvmProjPure proj fns ctx rank hidden (pushNat n) :=
+  projPure_pushWord _
+
+/-- `pushU32 v` leaves the world alone. -/
+theorem projPure_pushU32 {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (v : UInt32) :
+    EvmProjPure proj fns ctx rank hidden (pushU32 v) :=
+  projPure_pushWord _
+
+/-- Any world-pure primitive opcode is pure under every world projection `proj`. -/
+theorem projPure_prim_world {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden p}
+    (hPure : (match p with | .pushBytes _ => true | .coreOp op => isWorldPureCoreOp op) = true) :
+    EvmProjPure proj fns ctx rank hidden (.prim p) :=
+  (prim_worldPure hPure).toProjPure proj
 
 theorem projPure_ifNz {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden t e}
     (ht : EvmProjPure proj fns ctx rank hidden t)
@@ -1704,19 +1706,19 @@ theorem revertErr_halts (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidd
   apply hAux
   intro t
   have hP1 : ∀ (w : Word), ∀ x, match evalStmt fns ctx rank (pushWord w) hidden x with | .cont _ => True | .halt out => IsRevertOrHalt out := by
-    intro w x; unfold pushWord
-    by_cases hw : (w == 0#256) = true
-    · simp only [hw, ↓reduceIte]
-      exact hNonSpawn (.coreOp 0x5f) (by
+    intro w x
+    have hMin : ∀ n t, match evalStmt fns ctx rank (pushMin n) hidden t with
+        | .cont _ => True | .halt out => IsRevertOrHalt out := fun n => hNonSpawn _ (by
+      dsimp only [primOpToNextOp]
+      simp [pushMin_length n])
+    rcases pushWord_cases w with ⟨_, h⟩ | ⟨_, h⟩ | ⟨m, s, _, _, h⟩ <;> rw [h]
+    · exact hNonSpawn (.coreOp 0x5f) (by
         have : primOpToNextOp (.coreOp 0x5f) = some (.push [] (by decide)) := rfl
         rw [this]; trivial) x
-    · simp only [hw, Bool.false_eq_true, ↓reduceIte]
-      exact hNonSpawn _ (by
-        dsimp only [primOpToNextOp]
-        by_cases hLen : 1 ≤ (natToBytesBE (Nat.min 32 (pushWord.byteWidth 32 w.toNat)) w.toNat).length ∧
-            (natToBytesBE (Nat.min 32 (pushWord.byteWidth 32 w.toNat)) w.toNat).length ≤ 32
-        · simp [hLen]
-        · simp [hLen]) x
+    · exact hMin _ x
+    · exact hSeqNoFault _ _ (hMin _) (hSeqNoFault _ _ (hMin _) (hNonSpawn (.coreOp 0x1b) (by
+        have : primOpToNextOp (.coreOp 0x1b) = some (.plain .shl) := by decide
+        rw [this]; trivial))) x
   have hMst : ∀ x, match evalStmt fns ctx rank (mstore (pushNat 0x0e00) (pushWord (abiSelectorLeftWord errSig))) hidden x with
       | .cont _ => True | .halt out => IsRevertOrHalt out :=
     hSeqNoFault _ _ (hP1 _) (hSeqNoFault _ _ (hP1 _) (hNonSpawn (.coreOp 0x52) (by
@@ -1883,19 +1885,25 @@ theorem requireTMutexZero_halts_when_locked (fns : Array EvmFn) (ctx : Jaune.Cal
       IsRevertOrHalt
       (require (eIsZero (eTload (pushNat tslot))) errSig) := by
   intro s hLocked
-  unfold require unlessDo eIsZero eTload unOp pushNat pushWord evalStmt
+  unfold require unlessDo eIsZero eTload unOp pushNat pushWord pushMin evalStmt
   have hSlotNe0 : BitVec.ofNat 256 tslot ≠ 0#256 := by
     intro hEq
     have hVal := congrArg BitVec.toNat hEq
     simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : tslot < 2 ^ 256), BitVec.toNat_ofNat] at hVal
     omega
   have hBeqFalse : (BitVec.ofNat 256 tslot == 0#256) = false := beq_false_of_ne hSlotNe0
-  simp only [hBeqFalse, Bool.false_eq_true, ↓reduceIte]
-  have hPushByte : (Nat.min 32 (pushWord.byteWidth 32 (BitVec.ofNat 256 tslot).toNat)) = 1 := by
+  have hSplit : shiftSplit (BitVec.ofNat 256 tslot).toNat = none := by
     have hMod : (BitVec.ofNat 256 tslot).toNat = tslot := by
       simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : tslot < 2 ^ 256)]
     rw [hMod]
-    unfold pushWord.byteWidth
+    unfold shiftSplit byteWidth
+    simp [hSmall]
+  simp only [hBeqFalse, hSplit, Bool.false_eq_true, ↓reduceIte]
+  have hPushByte : (Nat.min 32 (byteWidth 32 (BitVec.ofNat 256 tslot).toNat)) = 1 := by
+    have hMod : (BitVec.ofNat 256 tslot).toNat = tslot := by
+      simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : tslot < 2 ^ 256)]
+    rw [hMod]
+    unfold byteWidth
     simp [hSmall]
   have hNatBytes : natToBytesBE 1 (BitVec.ofNat 256 tslot).toNat = [UInt8.ofNat tslot] := by
     have hMod : (BitVec.ofNat 256 tslot).toNat = tslot := by

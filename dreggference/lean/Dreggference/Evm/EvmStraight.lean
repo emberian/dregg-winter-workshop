@@ -860,10 +860,10 @@ theorem toNat_natToBytesBE_go : ∀ (k v : Nat) (acc : List UInt8),
       Nat.mul_comm (256 ^ acc.length) 256, ← Nat.mul_assoc, Nat.mul_comm (v / 256 % 256 ^ k) 256]
     omega
 
-theorem byteWidth_lt : ∀ (fuel n : Nat), n < 256 ^ (fuel + 1) → n < 256 ^ EvmDsl.pushWord.byteWidth fuel n
-  | 0, n, h => by simpa [EvmDsl.pushWord.byteWidth] using h
+theorem byteWidth_lt : ∀ (fuel n : Nat), n < 256 ^ (fuel + 1) → n < 256 ^ EvmDsl.byteWidth fuel n
+  | 0, n, h => by simpa [EvmDsl.byteWidth] using h
   | fuel + 1, n, h => by
-    unfold EvmDsl.pushWord.byteWidth
+    unfold EvmDsl.byteWidth
     split
     · simpa using ‹n < 256›
     · have : n / 256 < 256 ^ (fuel + 1) := by
@@ -872,36 +872,33 @@ theorem byteWidth_lt : ∀ (fuel n : Nat), n < 256 ^ (fuel + 1) → n < 256 ^ Ev
       rw [Nat.add_comm, Nat.pow_succ]
       omega
 
+theorem prun_pushMin (cd : Bytes) {n : Nat} (hn : n < 2 ^ 256) (F : Nat → UInt8) (st : List Nat) :
+    prun cd (EvmDsl.pushMin n) (F, st) = some (F, n :: st) := by
+  have hlt : n < 256 ^ Nat.min 32 (EvmDsl.byteWidth 32 n) := by
+    show n < 256 ^ min 32 (EvmDsl.byteWidth 32 n)
+    rcases Nat.le_total (EvmDsl.byteWidth 32 n) 32 with hle | hle
+    · rw [Nat.min_eq_right hle]
+      exact byteWidth_lt 32 _ (Nat.lt_of_lt_of_le hn (by decide))
+    · rw [Nat.min_eq_left hle]; exact Nat.lt_of_lt_of_le hn (by decide)
+  simp only [EvmDsl.pushMin, prun, pstep]
+  rw [ite_eq_left (EvmDsl.pushMin_length n), natToBytesBE, toNat_natToBytesBE_go, Nat.mod_eq_of_lt hlt]
+  simp [Bytes.toNat, Bytes.toNat.go]
+
 /-- `pushNat k` pushes `k mod 2^256`. -/
 theorem prun_pushNat (cd : Bytes) (k : Nat) (F : Nat → UInt8) (st : List Nat) :
     prun cd (EvmDsl.pushNat k) (F, st) = some (F, k % 2 ^ 256 :: st) := by
-  unfold EvmDsl.pushNat EvmDsl.pushWord
+  unfold EvmDsl.pushNat
   have hv : (BitVec.ofNat 256 k).toNat = k % 2 ^ 256 := BitVec.toNat_ofNat _ _
-  split
-  · rename_i h
-    have : k % 2 ^ 256 = 0 := by
-      rw [← hv]; have := beq_iff_eq.mp h; rw [this]; rfl
-    rw [this]; rfl
-  · rename_i h
-    rw [hv]
-    have hne : k % 2 ^ 256 ≠ 0 := by
-      intro e; apply h; rw [beq_iff_eq]; apply BitVec.eq_of_toNat_eq; rw [hv, e]; rfl
-    have hb := ChainGuard.byteWidth_pos 32 (k % 2 ^ 256)
-    have hlt : k % 2 ^ 256 < 256 ^ Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) := by
-      rw [show Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) =
-        min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) from rfl]
-      rcases Nat.le_total (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) 32 with hle | hle
-      · rw [Nat.min_eq_right hle]
-        exact byteWidth_lt 32 _ (Nat.lt_of_lt_of_le (Nat.mod_lt _ (by decide)) (by decide))
-      · rw [Nat.min_eq_left hle]; exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (by decide)) (by decide)
-    simp only [prun, pstep, natToBytesBE, ChainGuard.natToBytesBE_go_length, List.length_nil,
-      Nat.add_zero]
-    have hm1 : 1 ≤ Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) := by
-      rw [show Nat.min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) =
-        min 32 (EvmDsl.pushWord.byteWidth 32 (k % 2 ^ 256)) from rfl]
-      exact Nat.le_min.mpr ⟨by decide, hb⟩
-    rw [ite_eq_left ⟨hm1, Nat.min_le_left _ _⟩, toNat_natToBytesBE_go, Nat.mod_eq_of_lt hlt]
-    simp [Bytes.toNat, Bytes.toNat.go]
+  have hlt : k % 2 ^ 256 < 2 ^ 256 := Nat.mod_lt _ (by decide)
+  rcases EvmDsl.pushWord_cases (BitVec.ofNat 256 k) with ⟨h0, h⟩ | ⟨_, h⟩ | ⟨m, s, hm, hs, h⟩ <;> rw [h]
+  · rw [← hv, h0]; rfl
+  · rw [hv]; exact prun_pushMin cd hlt F st
+  · rw [hv] at hm
+    have hm' : m < 2 ^ 256 := Nat.lt_of_le_of_lt (Nat.le_mul_of_pos_right m (Nat.two_pow_pos s)) (hm ▸ hlt)
+    simp only [prun, prun_pushMin cd hm', prun_pushMin cd (Nat.lt_trans hs (by decide : 256 < 2 ^ 256)),
+      Option.bind_some]
+    show some (F, (m <<< s) % 2 ^ 256 :: st) = _
+    rw [Nat.shiftLeft_eq, hm, Nat.mod_mod]
 
 /-- **Branch rule**: a word on top of the stack selects `t` (nonzero) or `e` (zero). -/
 theorem hoare_if (hR : HaltOk R) {Pt Pe Q : Frame.State → Prop} (sQ : Stable Q) {t e : EvmStmt}

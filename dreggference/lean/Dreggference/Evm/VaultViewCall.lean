@@ -73,8 +73,8 @@ theorem word_post {ctx : CallContext} {s s' : Frame.State} {op : PlainOp} {row :
 def Keep (s t : Frame.State) : Prop := t.world = s.world ∧ mb t.machine.memory = mb s.machine.memory
 
 theorem binary_post {ctx : CallContext} {s s' : Frame.State} {op : PlainOp}
-    {f : U256 → U256 → U256} {cost : Nat}
-    (hf : PlainOp.family op = .word (WordRow.binary f cost))
+    {av : OpcodeRules → Bool} {f : U256 → U256 → U256} {cost : Nat}
+    (hf : PlainOp.family op = .word { WordRow.binary f cost with available := av })
     (h : PlainOp.stepCore 0 ctx s op = .ok s') {a b : U256} {rest : List U256}
     (hs : s.machine.stack = a :: b :: rest) :
     s'.machine.stack = f a b :: rest ∧ Keep s s' := by
@@ -532,38 +532,21 @@ theorem St.keep {w0 : World} {F : Nat → UInt8} {stk stk' : List U256} {s t : F
 variable {fns : Array EvmFn} {ctx : CallContext} {rank : Nat} {R : Except Fault Frame.Exit → Prop}
   {w0 : World} {F : Nat → UInt8}
 
-/-- The value `pushWord w` places on the stack. -/
-def pushVal : EvmStmt → U256
-  | .prim (.pushBytes bs) => Bytes.toU256 bs
-  | _ => 0
-
-private theorem natToBytesBE_go_length (k v : Nat) (acc : List UInt8) :
-    (natToBytesBE.go k v acc).length = k + acc.length := by
-  induction k generalizing v acc with
-  | zero => simp [natToBytesBE.go]
-  | succ k ih => rw [natToBytesBE.go, ih]; simp; omega
-
-private theorem byteWidth_pos (f n : Nat) : 1 ≤ EvmDsl.pushWord.byteWidth f n := by
-  cases f with
-  | zero => simp [EvmDsl.pushWord.byteWidth]
-  | succ f => simp only [EvmDsl.pushWord.byteWidth]; split <;> omega
-
 theorem st_pushWord (hR : HaltOk R) (w : Word) (stk : List U256) :
-    EvmHoare fns ctx rank 0 (St w0 F stk) (St w0 F (pushVal (EvmDsl.pushWord w) :: stk)) R
+    EvmHoare fns ctx rank 0 (St w0 F stk) (St w0 F (EvmDsl.pushVal (EvmDsl.pushWord w) :: stk)) R
       (EvmDsl.pushWord w) := by
-  unfold EvmDsl.pushWord
-  split
+  have hMin : ∀ n stk, EvmHoare fns ctx rank 0 (St w0 F stk)
+      (St w0 F (EvmDsl.pushVal (EvmDsl.pushMin n) :: stk)) R (EvmDsl.pushMin n) := fun n stk =>
+    hoare_push hR (EvmDsl.pushMin_length n).1 (EvmDsl.pushMin_length n).2 fun s hs s' e k =>
+      hs.keep k (by rw [e, hs.2.2]; rfl)
+  rcases EvmDsl.pushWord_cases w with ⟨_, h⟩ | ⟨_, h⟩ | ⟨m, s, _, _, h⟩ <;> rw [h]
   · exact hoare_push0 hR (fun s hs s' e k => hs.keep k (by rw [e, hs.2.2]; rfl))
-  · have hl : (natToBytesBE (Nat.min 32 (EvmDsl.pushWord.byteWidth 32 w.toNat)) w.toNat).length =
-        Nat.min 32 (EvmDsl.pushWord.byteWidth 32 w.toNat) := by
-      simp [natToBytesBE, natToBytesBE_go_length]
-    have hb := byteWidth_pos 32 w.toNat
-    refine hoare_push hR (by rw [hl]; simp [Nat.min_def]; split <;> omega)
-      (by rw [hl]; exact Nat.min_le_left _ _) (fun s hs s' e k => hs.keep k ?_)
-    rw [e, hs.2.2]; rfl
+  · exact hMin _ stk
+  · exact Tactics.hoare_seq (hMin m stk) (Tactics.hoare_seq (hMin s _) (hoare_plain hR (op := .shl) (by decide)
+      fun _ hs _ h => let ⟨e, k⟩ := binary_post rfl h hs.2.2; hs.keep k e))
 
 theorem st_pushNat (hR : HaltOk R) (c : Nat) (stk : List U256) :
-    EvmHoare fns ctx rank 0 (St w0 F stk) (St w0 F (pushVal (EvmDsl.pushNat c) :: stk)) R
+    EvmHoare fns ctx rank 0 (St w0 F stk) (St w0 F (EvmDsl.pushVal (EvmDsl.pushNat c) :: stk)) R
       (EvmDsl.pushNat c) := st_pushWord hR _ stk
 
 theorem st_binary (hR : HaltOk R) {b : UInt8} {op : PlainOp} {f : U256 → U256 → U256} {cost : Nat}

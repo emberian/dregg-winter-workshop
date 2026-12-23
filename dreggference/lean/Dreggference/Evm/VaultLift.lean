@@ -8,7 +8,7 @@ import Dsig.Tactics.StdAxioms
 # The DreggFi vault's view calls, lifted from its emitted bytes
 
 The vault's five storage views (`knownRoots`, `rootTimestamp`, `targetChainFilled`,
-`nullifiers`, `vaultLiability`) lifted by `exec` from the 24,193 emitted bytes in `VaultCode`,
+`nullifiers`, `vaultLiability`) lifted by `exec` from the 18,306 emitted bytes in `VaultCode`,
 with no use of the contract's source. `view_run` states, for each, that `Jaune.Frame.run` from the
 first byte is the lifted tree, on any fork with `SHL`/`SHR`/`SAR` and `PUSH0`; `view_rel` that it is
 the simplified two-path relation (no value sent: return the stored word or its flag; else revert
@@ -27,7 +27,7 @@ def code : ByteArray := ⟨⟨VaultCode.bytes⟩⟩
 def table : Code := Code.ofBytes 15 VaultCode.bytes
 
 set_option maxRecDepth 100000 in
-theorem bytes_length : VaultCode.bytes.length = 24193 := by rfl
+theorem bytes_length : VaultCode.bytes.length = 18306 := by rfl
 
 theorem reads : Reads code table.getOp table.jumpOk :=
   ⟨Code.getOp_eq 15 VaultCode.bytes (by rw [bytes_length]; decide),

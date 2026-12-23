@@ -8,7 +8,7 @@ does the consumer actually need to check?
 
 ## Recover the relation
 
-The frontend takes the 24,193 runtime bytes and a selector. It fixes
+The frontend takes the 18,306 runtime bytes and a selector. It fixes
 zero call value and a 36-byte calldata shape, then follows execution
 from PC 0 with one arbitrary ABI word and symbolic persistent storage.
 It folds dispatch and constant branches, tracks aligned memory writes,
@@ -39,7 +39,7 @@ connects the recognized suffix starting at the mapping hash to Jaune's
 actual return bytes, unchanged world and gas under its entry conditions.
 `fuse_checked` still needs both prefix witnesses and the stack, memory,
 gas and storage premises. [VaultLift](../../dreggference/lean/Dreggference/Evm/VaultLift.lean)
-lifts all five views from the 24,193 emitted bytes with the verified
+lifts all five views from the 18,306 emitted bytes with the verified
 symbolic executor of `Sym.lean` and proves, from `pc = 0` on every fork
 with shifts and `PUSH0`, that Jaune's run is the lifted two-path relation.
 [VaultViewCall](../../dreggference/lean/Dreggference/Evm/VaultViewCall.lean)

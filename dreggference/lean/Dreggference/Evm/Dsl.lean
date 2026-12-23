@@ -686,16 +686,118 @@ def wrapCreationBytecode (runtime : ByteArray) : Except String ByteArray :=
 
 namespace EvmDsl
 
-/-- Smart minimal-width constant push (`PUSH0` for `0`, `PUSH1..PUSH32` otherwise). -/
+/-- Bytes in the minimal big-endian encoding of `n`, at least one. -/
+def byteWidth : Nat → Nat → Nat
+  | 0, _ => 1
+  | fuel + 1, n => if n < 256 then 1 else 1 + byteWidth fuel (n / 256)
+
+/-- `PUSH1..PUSH32` of `n` at its minimal width. -/
+def pushMin (n : Nat) : EvmStmt :=
+  .prim (.pushBytes (natToBytesBE (Nat.min 32 (byteWidth 32 n)) n))
+
+/-- Divide `n` by `2^k` for each listed `k` in turn that divides what is left: the quotient and
+    the total exponent. -/
+def dropZeros : List Nat → Nat → Nat × Nat
+  | [], n => (n, 0)
+  | k :: ks, n =>
+      if n % 2 ^ k = 0 then ((dropZeros ks (n / 2 ^ k)).1, (dropZeros ks (n / 2 ^ k)).2 + k)
+      else dropZeros ks n
+
+/-- `(m, s)` with `n = m * 2^s` when `PUSH m; PUSH1 s; SHL` is shorter than the plain push of `n`
+    (a selector or an ASCII tag aligned left in its word, a high mask). It costs 6 more gas a use. -/
+def shiftSplit (n : Nat) : Option (Nat × Nat) :=
+  if byteWidth 32 n ≤ 4 then none
+  else
+    let r := dropZeros [128, 64, 32, 16, 8, 4, 2, 1] n
+    if byteWidth 32 r.1 + 3 < byteWidth 32 n then some r else none
+
+/-- Shortest constant push: `PUSH0` for `0`, `PUSH m; PUSH1 s; SHL` where `shiftSplit` finds one,
+    `PUSH1..PUSH32` otherwise. -/
 def pushWord (w : Word) : EvmStmt :=
   if w == 0#256 then
     .prim (.coreOp 0x5f)
   else
-    let rec byteWidth : Nat → Nat → Nat
-      | 0, _ => 1
-      | fuel + 1, n => if n < 256 then 1 else 1 + byteWidth fuel (n / 256)
-    let k := Nat.min 32 (byteWidth 32 w.toNat)
-    .prim (.pushBytes (natToBytesBE k w.toNat))
+    match shiftSplit w.toNat with
+    | none => pushMin w.toNat
+    | some (m, s) => .seq (pushMin m) (.seq (pushMin s) (.prim (.coreOp 0x1b)))
+
+theorem dropZeros_mul : ∀ (ks : List Nat) (n : Nat),
+    (dropZeros ks n).1 * 2 ^ (dropZeros ks n).2 = n
+  | [], n => by simp [dropZeros]
+  | k :: ks, n => by
+    unfold dropZeros
+    split
+    · rename_i h
+      show (dropZeros ks (n / 2 ^ k)).1 * 2 ^ ((dropZeros ks (n / 2 ^ k)).2 + k) = n
+      rw [Nat.pow_add, ← Nat.mul_assoc, dropZeros_mul ks (n / 2 ^ k),
+        Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero h)]
+    · exact dropZeros_mul ks n
+
+theorem dropZeros_le : ∀ (ks : List Nat) (n : Nat), (dropZeros ks n).2 ≤ ks.sum
+  | [], _ => Nat.le_refl _
+  | k :: ks, n => by
+    unfold dropZeros
+    rw [List.sum_cons]
+    split
+    · have := dropZeros_le ks (n / 2 ^ k)
+      show (dropZeros ks (n / 2 ^ k)).2 + k ≤ _
+      omega
+    · have := dropZeros_le ks n
+      omega
+
+theorem shiftSplit_some {n m s : Nat} (h : shiftSplit n = some (m, s)) :
+    m * 2 ^ s = n ∧ s < 256 := by
+  unfold shiftSplit at h
+  split at h
+  · cases h
+  · dsimp only at h
+    split at h
+    · have e := Option.some.inj h
+      have hm := dropZeros_mul [128, 64, 32, 16, 8, 4, 2, 1] n
+      have hs := dropZeros_le [128, 64, 32, 16, 8, 4, 2, 1] n
+      rw [e] at hm hs
+      exact ⟨hm, Nat.lt_succ_of_le hs⟩
+    · cases h
+
+/-- The three forms of `pushWord w`. -/
+theorem pushWord_cases (w : Word) :
+    (w = 0#256 ∧ pushWord w = .prim (.coreOp 0x5f)) ∨
+    (w ≠ 0#256 ∧ pushWord w = pushMin w.toNat) ∨
+    (∃ m s, m * 2 ^ s = w.toNat ∧ s < 256 ∧
+      pushWord w = .seq (pushMin m) (.seq (pushMin s) (.prim (.coreOp 0x1b)))) := by
+  by_cases h : w = 0#256
+  · exact .inl ⟨h, by simp [pushWord, h]⟩
+  · have hb : (w == 0#256) = false := beq_false_of_ne h
+    cases hs : shiftSplit w.toNat with
+    | none => exact .inr (.inl ⟨h, by simp [pushWord, hb, hs]⟩)
+    | some r =>
+      obtain ⟨m, s⟩ := r
+      exact .inr (.inr ⟨m, s, (shiftSplit_some hs).1, (shiftSplit_some hs).2, by
+        simp [pushWord, hb, hs]⟩)
+
+theorem natToBytesBE_go_length : ∀ (k v : Nat) (acc : List UInt8),
+    (natToBytesBE.go k v acc).length = k + acc.length
+  | 0, _, acc => by simp [natToBytesBE.go]
+  | k + 1, v, acc => by
+    simp only [natToBytesBE.go, natToBytesBE_go_length k, List.length_cons]; omega
+
+theorem byteWidth_pos : ∀ (fuel n : Nat), 1 ≤ byteWidth fuel n
+  | 0, _ => by simp [byteWidth]
+  | fuel + 1, n => by unfold byteWidth; split <;> omega
+
+/-- The bytes `pushMin n` carries are a legal `PUSH1..PUSH32` immediate. -/
+theorem pushMin_length (n : Nat) :
+    1 ≤ (natToBytesBE (Nat.min 32 (byteWidth 32 n)) n).length ∧
+      (natToBytesBE (Nat.min 32 (byteWidth 32 n)) n).length ≤ 32 := by
+  simp only [natToBytesBE, natToBytesBE_go_length, List.length_nil, Nat.add_zero]
+  exact ⟨Nat.le_min.mpr ⟨by omega, byteWidth_pos 32 n⟩, Nat.min_le_left _ _⟩
+
+/-- The word a constant push leaves on the stack. -/
+def pushVal : EvmStmt → Jaune.U256
+  | .prim (.pushBytes bs) => Jaune.Bytes.toU256 bs
+  | .seq (.prim (.pushBytes m)) (.seq (.prim (.pushBytes s)) _) =>
+      Jaune.Bytes.toU256 m <<< (Jaune.Bytes.toU256 s).toNat
+  | _ => 0
 
 def pushNat (n : Nat) : EvmStmt :=
   pushWord (BitVec.ofNat 256 n)

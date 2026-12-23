@@ -136,7 +136,7 @@ theorem val_upd_apart (F : Nat → UInt8) {a b : Nat} (bs : List UInt8) (hb : bs
 /-! ## Call data -/
 
 theorem natToBytesBE_length (k v : Nat) : (natToBytesBE k v).length = k := by
-  simp [natToBytesBE, ChainGuard.natToBytesBE_go_length]
+  simp [natToBytesBE, EvmDsl.natToBytesBE_go_length]
 
 theorem toNat_natToBytesBE (k v : Nat) : Bytes.toNat (natToBytesBE k v) = v % 256 ^ k := by
   simp [natToBytesBE, toNat_natToBytesBE_go]; rfl
@@ -168,24 +168,24 @@ theorem selector_of (sig : String) (rest : Bytes) (h : 28 ≤ rest.length) :
     Zku1.sel, toNat_natToBytesBE, Nat.mod_eq_of_lt]
   exact Nat.lt_of_lt_of_le (abiSelector32 sig).toNat_lt (by decide)
 
-theorem pushVal_pushNat (k : Nat) : (pushVal (EvmDsl.pushNat k)).toNat = k % 2 ^ 256 := by
-  have h := prun_pushNat [] k (fun _ => 0) []
-  unfold EvmDsl.pushNat EvmDsl.pushWord at h ⊢
-  by_cases hw : (BitVec.ofNat 256 k == 0#256) = true
-  · rw [ite_eq_left hw] at h ⊢
-    have h2 : prun [] (.prim (.coreOp 0x5f)) ((fun _ => (0 : UInt8)), []) =
-        some ((fun _ => (0 : UInt8)), [0]) := rfl
-    rw [h2] at h
+theorem pushVal_pushNat (k : Nat) : (EvmDsl.pushVal (EvmDsl.pushNat k)).toNat = k % 2 ^ 256 := by
+  have hv : (BitVec.ofNat 256 k).toNat = k % 2 ^ 256 := BitVec.toNat_ofNat _ _
+  have hlt : k % 2 ^ 256 < 2 ^ 256 := Nat.mod_lt _ (by decide)
+  have hMin : ∀ n, n < 2 ^ 256 → (EvmDsl.pushVal (EvmDsl.pushMin n)).toNat = n := fun n hn => by
+    have h := prun_pushMin [] hn (fun _ => 0) []
+    simp only [EvmDsl.pushMin, prun, pstep] at h
+    rw [ite_eq_left (EvmDsl.pushMin_length n)] at h
     simp only [Option.some.injEq, Prod.mk.injEq, List.cons.injEq, and_true, true_and] at h
-    rw [← h]; rfl
-  · rw [ite_eq_right hw] at h ⊢
-    simp only [prun, pstep] at h
-    split at h
-    · rename_i hb
-      simp only [Option.some.injEq, Prod.mk.injEq, List.cons.injEq, and_true, true_and] at h
-      show (Bytes.toU256 _).toNat = _
-      rw [Sym.Bytes.toU256_toNat _ hb.2, h]
-    · cases h
+    exact (Sym.Bytes.toU256_toNat _ (EvmDsl.pushMin_length n).2).trans h
+  unfold EvmDsl.pushNat
+  rcases EvmDsl.pushWord_cases (BitVec.ofNat 256 k) with ⟨h0, h⟩ | ⟨_, h⟩ | ⟨m, s, hm, hs, h⟩ <;> rw [h]
+  · rw [← hv, h0]; rfl
+  · rw [hv]; exact hMin _ hlt
+  · rw [hv] at hm
+    have hm' : m < 2 ^ 256 := Nat.lt_of_le_of_lt (Nat.le_mul_of_pos_right m (Nat.two_pow_pos s)) (hm ▸ hlt)
+    show (EvmDsl.pushVal (EvmDsl.pushMin m) <<< (EvmDsl.pushVal (EvmDsl.pushMin s)).toNat).toNat = _
+    rw [hMin s (Nat.lt_trans hs (by decide)), U256.toNat_shiftLeft, hMin m hm', Nat.shiftLeft_eq, hm]
+    exact Nat.mod_eq_of_lt hlt
 
 theorem selVal_eq (sig : String) : selVal sig = Nat.toU256 (abiSelector32 sig).toNat := by
   apply U256.toNat_inj
@@ -211,7 +211,8 @@ def krun (cv cds : Nat) (cd : Bytes) : EvmStmt → PS → Option PS
 
 theorem krun_pushNat (cv cds : Nat) (cd : Bytes) (k : Nat) (F : Nat → UInt8) (st : List Nat) :
     krun cv cds cd (EvmDsl.pushNat k) (F, st) = some (F, k % 2 ^ 256 :: st) := by
-  rw [← prun_pushNat cd k F st]; unfold EvmDsl.pushNat EvmDsl.pushWord; split <;> rfl
+  rw [← prun_pushNat cd k F st]; unfold EvmDsl.pushNat
+  rcases EvmDsl.pushWord_cases (BitVec.ofNat 256 k) with ⟨_, h⟩ | ⟨_, h⟩ | ⟨m, s, _, _, h⟩ <;> rw [h] <;> rfl
 
 section Sound
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}

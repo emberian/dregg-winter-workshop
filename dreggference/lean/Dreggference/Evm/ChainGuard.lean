@@ -3,10 +3,10 @@ import Dreggference.Evm.Tactics
 
 /-!
 The chain guard `require (eEq eChainId (pushNat c)) err` over `Jaune`. From any state, when the
-frame's `CHAINID` differs from the word `PUSH c` pushes, the guard halts with a revert or an
+frame's `CHAINID` differs from the word the compiled push of `c` leaves, the guard halts with a revert or an
 exceptional halt and never falls through. `NativePayment` lifts this to the compiled routers.
 
-`chainWord c` is the word the compiled `PUSH` of `c` pushes; `chainWord_31337` and
+`chainWord c` is that word; `chainWord_31337` and
 `chainWord_11155111` identify it with the `CHAINID` word of those two chains.
 -/
 namespace Dreggference.Evm.ChainGuard
@@ -157,30 +157,45 @@ theorem unless_zero_halts (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hi
               | halt out => rw [hEvR] at hRev; exact hRev
     · simp [hl, IsRevertOrHalt]
 
-theorem natToBytesBE_go_length : ∀ (k v : Nat) (acc : List UInt8),
-    (natToBytesBE.go k v acc).length = k + acc.length
-  | 0, _, acc => by simp [natToBytesBE.go]
-  | k + 1, v, acc => by
-    simp only [natToBytesBE.go, natToBytesBE_go_length k, List.length_cons]; omega
+theorem shl_step (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat)
+    (a b : Jaune.U256) (stk : List Jaune.U256) :
+    EvmHoare fns ctx rank hidden (fun s => s.machine.stack = a :: b :: stk)
+      (fun s => s.machine.stack = b <<< a.toNat :: stk) IsRevertOrHalt (.prim (.coreOp 0x1b)) := by
+  intro s hs
+  have hDec : primOpToNextOp (.coreOp 0x1b) = some (.plain .shl) := by decide
+  simp only [evalStmt, evalPrimOp, hDec, runNextOpJaune, Jaune.NextOp.step,
+    Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.PlainOp.family, Jaune.Family.step,
+    Jaune.Frame.State.liftMachine, Jaune.WordRow.step, Jaune.WordRow.binary]
+  by_cases hA : ctx.block.rules.opcodes.shifts = true
+  · simp only [hA, ite_true, Jaune.Machine.popWords, bind, Except.bind, Jaune.Machine.pop, pad_stack, hs,
+      List.cons_append, pure, Except.pure]
+    cases hc : Jaune.Machine.chargeGas Jaune.Gas.veryLow
+        { (padHiddenStack hidden s).machine with stack := stk ++ List.replicate hidden 0 } with
+    | error e => rcases e with ⟨_, _⟩; simp [Jaune.Step.ofHalt, IsRevertOrHalt]
+    | ok m =>
+      have hm := chargeGas_stack hc
+      simp only [Jaune.Machine.push]
+      by_cases hl : m.stack.length < 1024
+      · simp only [hl, ite_true, Jaune.Step.ofHalt]
+        exact strip_withMachine hidden _ _ [_] stk (by simp [hm])
+      · simp [hl, Jaune.Step.ofHalt, IsRevertOrHalt]
+  · simp [hA, Jaune.Step.ofHalt, IsRevertOrHalt, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
 
-theorem byteWidth_pos : ∀ (fuel n : Nat), 1 ≤ pushWord.byteWidth fuel n
-  | 0, _ => by simp [pushWord.byteWidth]
-  | fuel + 1, n => by unfold pushWord.byteWidth; split <;> omega
+/-- The word the compiled push of `c` leaves on the stack. -/
+def chainWord (c : Nat) : Jaune.U256 := pushVal (pushNat c)
 
-def chainBytes (c : Nat) : List UInt8 :=
-  natToBytesBE (Nat.min 32 (pushWord.byteWidth 32 (BitVec.ofNat 256 c).toNat)) (BitVec.ofNat 256 c).toNat
-
-def chainWord (c : Nat) : Jaune.U256 := Jaune.Bytes.toU256 (chainBytes c)
-
-theorem pushNat_chain (c : Nat) (h : (BitVec.ofNat 256 c == 0#256) = false) :
-    pushNat c = .prim (.pushBytes (chainBytes c)) ∧
-      1 ≤ (chainBytes c).length ∧ (chainBytes c).length ≤ 32 := by
-  refine ⟨by simp [pushNat, pushWord, h, chainBytes], ?_⟩
-  simp only [chainBytes, natToBytesBE, natToBytesBE_go_length, List.length_nil, Nat.add_zero]
-  have := byteWidth_pos 32 (BitVec.ofNat 256 c).toNat
-  constructor
-  · exact Nat.le_min.mpr ⟨by omega, this⟩
-  · exact Nat.min_le_left _ _
+theorem pushNat_step (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat) (c : Nat)
+    (h : (BitVec.ofNat 256 c == 0#256) = false) (stk : List Jaune.U256) :
+    EvmHoare fns ctx rank hidden (fun s => s.machine.stack = stk)
+      (fun s => s.machine.stack = chainWord c :: stk) IsRevertOrHalt (pushNat c) := by
+  unfold chainWord pushNat
+  rcases pushWord_cases (BitVec.ofNat 256 c) with ⟨e, _⟩ | ⟨_, e⟩ | ⟨m, s, _, _, e⟩
+  · rw [e] at h; cases h
+  · rw [e]; exact push_step fns ctx rank hidden _ (pushMin_length _) stk
+  · rw [e]
+    exact hoare_seq (push_step fns ctx rank hidden _ (pushMin_length m) stk)
+      (hoare_seq (push_step fns ctx rank hidden _ (pushMin_length s) _)
+        (shl_step fns ctx rank hidden _ _ stk))
 
 theorem chainWord_31337 : chainWord 31337 = Jaune.UInt64.toU256 31337 := by decide
 theorem chainWord_11155111 : chainWord 11155111 = Jaune.UInt64.toU256 11155111 := by decide
@@ -196,17 +211,15 @@ theorem requireChain_halts (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank h
     EvmHaltsWhen fns ctx rank hidden (fun _ => True) IsRevertOrHalt
       (require (eEq eChainId (pushNat chain)) errSig) := by
   intro s _
-  obtain ⟨hp, hl⟩ := pushNat_chain chain hNz
   have hZero : Jaune.U256.eqCheck (Jaune.UInt64.toU256 ctx.block.chainId) (chainWord chain) = 0 := by
     simp [Jaune.U256.eqCheck, hNe]
   have hCond : EvmHoare fns ctx rank hidden (fun t => t.machine.stack = s.machine.stack)
       (fun t => t.machine.stack = 0 :: s.machine.stack) IsRevertOrHalt
       (eEq eChainId (pushNat chain)) := by
     unfold eEq binOp
-    rw [hp]
-    exact hoare_seq (push_step fns ctx rank hidden _ hl s.machine.stack)
+    exact hoare_seq (pushNat_step fns ctx rank hidden chain hNz s.machine.stack)
       (hoare_seq (chainid_step fns ctx rank hidden _)
-        (hoare_weaken (fun _ h => h) (fun t h => by rw [h, ← hZero]; rfl) (fun _ h => h)
+        (hoare_weaken (fun _ h => h) (fun t h => by rw [h, ← hZero]) (fun _ h => h)
           (eq_step fns ctx rank hidden _ _ s.machine.stack)))
   exact hoare_seq hCond (unless_zero_halts fns ctx rank hidden errSig s.machine.stack) s rfl
 
