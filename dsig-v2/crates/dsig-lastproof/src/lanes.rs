@@ -6,6 +6,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use crate::field::wide;
+use crate::code::Line;
 use crate::field::{E, P, inverse, mul};
 
 const P64: u64 = P as u64;
@@ -439,6 +440,23 @@ pub fn fold(t: &[E], r: E, out: &mut [E]) {
     best!(go::<_>(t, r, out))
 }
 
+/// `out[i n + c] = t[2 i n + c] + (t[(2 i + 1) n + c] - t[2 i n + c]) r` for `c < n`.
+pub fn fold_rows(t: &[E], n: usize, r: E, out: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(t: &[E], n: usize, r: E, out: &mut [E]) {
+        let r = by(all::<V>(factor(r)));
+        assert!(t.len() == 2 * out.len() && out.len() % n == 0);
+        for (o, t) in out.chunks_exact_mut(n).zip(t.chunks_exact(2 * n)) {
+            let (x, y) = t.split_at(n);
+            map([x, y], [1, 1], o, #[inline(always)] |[x, y]| unsafe {
+                let (x, y) = (V::load(x, 1), V::load(y, 1));
+                add(x, times(sub(y, x), &r))
+            });
+        }
+    }
+    best!(go::<_>(t, n, r, out))
+}
+
 /// `out[i] = t[i] + (to - t[i]) r`.
 pub fn between(t: &[E], to: E, r: E, out: &mut [E]) {
     #[inline(always)]
@@ -530,6 +548,35 @@ pub fn weighted(w: &mut [E], e: &[E], g: E, by: &[E], low: &[u32]) {
     best!(go::<_>(w, e, g, by, low))
 }
 
+/// `Σ_i by[t][i] lines[i]` for each `t`, word by word.
+pub fn combined(lines: &[Line], by: [&[u32]; 4]) -> [[u32; 16]; 4] {
+    #[inline(always)]
+    fn go<V: Eight>(lines: &[Line], by: [&[u32]; 4]) -> [[u32; 16]; 4] {
+        let mut out = [[0; 16]; 4];
+        let nothing = Line([0; 16]);
+        for h in 0..2 {
+            let mut sums = [V::none(); 4];
+            for i in (0..lines.len()).step_by(2) {
+                let at = |l: &Line| unsafe { V::residues(l.0.as_ptr().add(8 * h)) }.split();
+                let (x, y) = (at(&lines[i]), at(lines.get(i + 1).unwrap_or(&nothing)));
+                for t in 0..4 {
+                    sums[t] = V::more(sums[t], [(x, V::all(by[t][i]).split()), (y, V::all(*by[t].get(i + 1).unwrap_or(&0)).split())]);
+                }
+            }
+            for t in 0..4 {
+                let mut e = [E::ZERO; 8];
+                let zero = V::all(0);
+                unsafe { V::store([V::done(sums[t]), zero, zero, zero, zero, zero], e.as_mut_ptr()) };
+                // The sums lack a `2^32`.
+                (0..8).for_each(|i| out[t][8 * h + i] = mul(e[i].0[0], R));
+            }
+        }
+        out
+    }
+    assert!(by.iter().all(|b| b.len() == lines.len()));
+    best!(go::<_>(lines, by))
+}
+
 /// `Σ_i f[2 i] w[2 i]` and `Σ_i (f[2 i + 1] - f[2 i]) (w[2 i + 1] - w[2 i])`.
 pub fn round2(f: &[E], w: &[E]) -> [E; 2] {
     #[inline(always)]
@@ -548,6 +595,98 @@ pub fn round2(f: &[E], w: &[E]) -> [E; 2] {
         [factor(total(sums[0])), factor(total(sums[1]))]
     }
     best!(go::<_>(f, w))
+}
+
+/// `out[x] += Σ_i e[i] Π_c (lo_c[i] + x (hi_c[i] - lo_c[i]))` for each `x`, where factor `c` of the pair `i` is `f[(2 i) n + c]` and `f[(2 i + 1) n + c]`,
+/// `n` factors a place.
+pub fn products(f: &[E], n: usize, e: &[E], out: &mut [E]) {
+    #[inline(always)]
+    fn go<V: Eight>(f: &[E], n: usize, e: &[E], out: &mut [E]) {
+        const MOST: usize = 16;
+        assert!(f.len() == 2 * n * e.len() && (1..=MOST).contains(&n) && out.len() <= MOST);
+        let mut sums = [all::<V>(E::ZERO); MOST];
+        let mut last = vec![E::ZERO; if e.len() % 8 == 0 { 0 } else { 16 * n }];
+        for (f, e) in f.chunks(16 * n).zip(e.chunks(8)) {
+            let mut e8 = [E::ZERO; 8];
+            e8[..e.len()].copy_from_slice(e);
+            let f = if e.len() == 8 {
+                f.as_ptr()
+            } else {
+                last[..f.len()].copy_from_slice(f);
+                last.as_ptr()
+            };
+            let e = unsafe { V::load(e8.as_ptr(), 1) };
+            let (mut x, mut d) = ([e; MOST], [e; MOST]);
+            // Factors times `2^32`, so that a product of them all and `e` is as it is.
+            for c in 0..n {
+                unsafe {
+                    x[c] = V::load(f.add(c), 2 * n);
+                    d[c] = sub(V::load(f.add(n + c), 2 * n), x[c]);
+                }
+            }
+            for sum in &mut sums[..out.len()] {
+                let mut p = e;
+                for c in 0..n {
+                    p = times(p, &by(x[c]));
+                    x[c] = add(x[c], d[c]);
+                }
+                *sum = add(*sum, p);
+            }
+        }
+        for (o, s) in out.iter_mut().zip(sums) {
+            *o = *o + total(s);
+        }
+    }
+    best!(go::<_>(f, n, e, out))
+}
+
+/// `out[i] = Σ_c by[c] digits[64 i + c]`, of any bytes.
+pub fn of_digits(digits: &[u8], by: &[E; 64], out: &mut [E]) {
+    assert!(digits.len() == 64 * out.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::field::has_512() && is_x86_feature_detected!("avx512vnni") {
+        return unsafe { dots(digits, by, out) };
+    }
+    for (o, digits) in out.iter_mut().zip(digits.as_chunks::<64>().0) {
+        let mut s = crate::field::Sum6::default();
+        digits.iter().zip(by).for_each(|(d, e)| s.add(e, *d as u64));
+        *o = s.value();
+    }
+}
+
+/// `of_digits` by products of bytes: a residue is four digits in base 256, from -128 to 127, and what they sum to stays far below `2^51`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx512vnni,avx2")]
+unsafe fn dots(digits: &[u8], by: &[E; 64], out: &mut [E]) {
+    use std::arch::x86_64::*;
+    let mut bytes = [[[0i8; 64]; 4]; 6];
+    for (c, e) in by.iter().enumerate() {
+        for l in 0..6 {
+            let mut x = e.0[l] as i64;
+            for b in 0..4 {
+                let low = x as i8;
+                bytes[l][b][c] = low;
+                x = (x - low as i64) >> 8;
+            }
+            debug_assert!(x == 0, "a residue is below 127.5 * 2^24");
+        }
+    }
+    let by: [[__m512i; 4]; 6] = bytes.map(|l| l.map(|b| unsafe { _mm512_loadu_si512(b.as_ptr().cast()) }));
+    for (o, digits) in out.iter_mut().zip(digits.as_chunks::<64>().0) {
+        let digits = unsafe { _mm512_loadu_si512(digits.as_ptr().cast()) };
+        for (o, by) in o.0.iter_mut().zip(&by) {
+            let s: [__m512i; 4] = std::array::from_fn(|b| _mm512_dpbusd_epi32(_mm512_setzero_si512(), digits, by[b]));
+            // The four sums side by side.
+            let x = _mm512_add_epi32(_mm512_unpacklo_epi32(s[0], s[1]), _mm512_unpackhi_epi32(s[0], s[1]));
+            let y = _mm512_add_epi32(_mm512_unpacklo_epi32(s[2], s[3]), _mm512_unpackhi_epi32(s[2], s[3]));
+            let z = _mm512_add_epi32(_mm512_unpacklo_epi64(x, y), _mm512_unpackhi_epi64(x, y));
+            let z = _mm256_add_epi32(_mm512_castsi512_si256(z), _mm512_extracti64x4_epi64::<1>(z));
+            let mut h = [0i32; 4];
+            unsafe { _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_add_epi32(_mm256_castsi256_si128(z), _mm256_extracti128_si256::<1>(z))) };
+            let sum = h.iter().rev().fold(0i64, |s, h| (s << 8) + *h as i64);
+            *o = ((sum + (P64 << 20) as i64) as u64 % P64) as u32;
+        }
+    }
 }
 
 /// What the cells' check sums, for `Z(t) = t (t - 1) (t - 2) (t - 3) (t - 4)`: the coefficients of `X, …, X^5` of
@@ -660,6 +799,8 @@ mod tests {
             let mut out = vec![E::ZERO; n];
             fold(&t, r[0], &mut out);
             assert!((0..n).all(|i| out[i] == t[2 * i] + (t[2 * i + 1] - t[2 * i]) * r[0]));
+            fold_rows(&t, n, r[0], &mut out);
+            assert!((0..n).all(|i| out[i] == t[i] + (t[n + i] - t[i]) * r[0]));
             between(&e, r[1], r[0], &mut out);
             assert!((0..n).all(|i| out[i] == e[i] + (r[1] - e[i]) * r[0]));
             scaled(&e, r[0], &mut out);
@@ -679,6 +820,20 @@ mod tests {
                 (0..n).map(|i| (t[2 * i + 1] - t[2 * i]) * (w[2 * i + 1] - w[2 * i])).sum(),
             ];
             assert_eq!(round2(&t, &w), two);
+
+            let digits: Vec<u8> = (0..64 * n).map(|i| (i * i % 7) as u8).collect();
+            let by: [E; 64] = sample(64, 10).try_into().unwrap();
+            of_digits(&digits, &by, &mut out);
+            assert!((0..n).all(|i| out[i] == (0..64).map(|c| by[c].scale(digits[64 * i + c] as u32)).sum()));
+            for m in [1, 3, 12] {
+                let f = sample(2 * n * m, 9);
+                let mut sums = vec![E::ONE; m + 1];
+                products(&f.iter().map(|x| factor(*x)).collect::<Vec<_>>(), m, &e, &mut sums);
+                for (x, s) in sums.iter().enumerate() {
+                    let at = |i: usize, c: usize| f[2 * i * m + c] + (f[(2 * i + 1) * m + c] - f[2 * i * m + c]).scale(x as u32);
+                    assert_eq!(*s, E::ONE + (0..n).map(|i| (0..m).fold(e[i], |p, c| p * at(i, c))).sum());
+                }
+            }
 
             // The five sums, as the polynomial they are the coefficients of has its values.
             let z = |x: E| (0..5).fold(E::ONE, |p, c| p * (x - E::base(c)));

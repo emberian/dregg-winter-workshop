@@ -6,6 +6,7 @@
 //! function of a row's 2,048 cells times a function of the row, so the table is summed against it a row at a time, each row by one element.
 
 use crate::circuit::{BASE, BLOCKS, Circuit, FIXED, PUBLIC, ROW, WORDS};
+use crate::lanes;
 use crate::field::{E, P, Sum6, inverse, mul, sub, wide};
 use crate::prover::{Clock, Committed, Order, Plan, Wire, cells, eq_table, fold, opening, powers, round2};
 use rayon::prelude::*;
@@ -30,9 +31,12 @@ impl Key {
         if plan.k != circuit.k {
             return Err(format!("a plan of 2^{} rows for a circuit of 2^{}", plan.k, circuit.k));
         }
-        let entry = |w: usize, j: usize| circuit.gate(j >> 5).fixed(circuit.nch, w % 32 - FIXED, w / 32 + 2 * (j % 32)) as u32;
-        let which = (0..CODE_WORDS).filter(|w| w % 32 >= FIXED).collect();
-        let fixed = Committed::of(which, entry, ROW + plan.k - plan.rounds[0].k, plan.rounds[0].d, cap);
+        let which: Vec<usize> = (0..CODE_WORDS).filter(|w| w % 32 >= FIXED).collect();
+        let row = |j: usize, out: &mut [u32]| {
+            let gate = circuit.gate(j >> 5);
+            out.iter_mut().zip(&which).for_each(|(o, w)| *o = gate.fixed(circuit.nch, w % 32 - FIXED, w / 32 + 2 * (j % 32)) as u32);
+        };
+        let fixed = Committed::of(which.clone(), row, ROW + plan.k - plan.rounds[0].k, plan.rounds[0].d, cap);
         let name = Sha256::new().chain_update(&plan.description).chain_update(fixed.root()).finalize().into();
         Ok(Key { plan, circuit, fixed, name })
     }
@@ -196,8 +200,12 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     assert_eq!(1 << k0, CODE_WORDS);
 
     wire.take(&statement_bytes(statement));
-    let which = (0..CODE_WORDS).filter(|w| w % 32 < FIXED).collect();
-    let tree = Committed::of(which, |w, j| table[w + (j << k0)] as u32, n - k0, plan.rounds[0].d, plan.rounds[0].cap);
+    let which: Vec<usize> = (0..CODE_WORDS).filter(|w| w % 32 < FIXED).collect();
+    let row = |j: usize, out: &mut [u32]| {
+        let cells = &table[j << k0..][..CODE_WORDS];
+        out.iter_mut().zip(&which).for_each(|(o, w)| *o = cells[*w] as u32);
+    };
+    let tree = Committed::of(which.clone(), row, n - k0, plan.rounds[0].d, plan.rounds[0].cap);
     wire.send(&tree.root());
     clock.within(&tree);
     clock.part("the table's code and tree");
@@ -322,48 +330,37 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     let nus = [E::ONE, nu, nu * nu, nu * nu * nu];
     let pairs: Vec<[E; 4]> = (0..nch).map(|c| eq_table(&[s[2 * c], s.get(2 * c + 1).copied().unwrap_or(E::ZERO)]).try_into().unwrap()).collect();
     let digit = |a: u32, c: usize| (a >> (2 * c) & 3) as usize;
-    // Slot by slot, a row's factors together.
+    // Slot by slot, a row's factors together, as `lanes` has a factor of a product.
+    let as_factors: Vec<[E; 4]> = pairs.iter().map(|p| p.map(lanes::factor)).collect();
     let mut factors: Vec<Vec<E>> = (0..4)
-        .map(|t| gates.par_iter().with_min_len(1 << 8).flat_map_iter(|g| (0..nch).map(|c| pairs[c][digit(g.addr[t], c)])).collect())
+        .map(|t| gates.par_iter().with_min_len(1 << 8).flat_map_iter(|g| (0..nch).map(|c| as_factors[c][digit(g.addr[t], c)]).collect::<Vec<_>>()).collect())
         .collect();
     let mut rounds = EqRounds::new(&r);
     let mut e = halved(&er);
     for _ in 0..k {
-        let q = e
-            .par_iter()
-            .enumerate()
-            .with_min_len(1 << 4)
-            .fold(
-                || vec![E::ZERO; nch + 1],
-                |mut acc, (i, e)| {
-                    let mut sums = [E::ZERO; 13];
-                    for (factors, nu) in factors.iter().zip(&nus) {
-                        let (lo, hi) = factors[2 * nch * i..2 * nch * (i + 1)].split_at(nch);
-                        // The product at `0 .. nch`, the factors stepping by their differences.
-                        let mut x: [E; 12] = std::array::from_fn(|c| lo.get(c).copied().unwrap_or_default());
-                        let d: [E; 12] = std::array::from_fn(|c| if c < nch { hi[c] - lo[c] } else { E::ZERO });
-                        for sum in &mut sums[..nch + 1] {
-                            *sum = *sum + x[1..nch].iter().fold(x[0], |p, x| p * *x) * *nu;
-                            (0..nch).for_each(|c| x[c] = x[c] + d[c]);
-                        }
-                    }
-                    acc.iter_mut().zip(&sums).for_each(|(a, s)| *a = *a + *s * *e);
-                    acc
-                },
-            )
-            .reduce(|| vec![E::ZERO; nch + 1], |a, b| a.iter().zip(&b).map(|(a, b)| *a + *b).collect());
+        const SOME: usize = 1 << 7;
+        let mut q = vec![E::ZERO; nch + 1];
+        for (factors, nu) in factors.iter().zip(&nus) {
+            let sums = factors
+                .par_chunks(2 * nch * SOME)
+                .zip(e.par_chunks(SOME))
+                .fold(|| vec![E::ZERO; nch + 1], |mut sums, (f, e)| {
+                    lanes::products(f, nch, e, &mut sums);
+                    sums
+                })
+                .reduce(|| vec![E::ZERO; nch + 1], |a, b| a.iter().zip(&b).map(|(a, b)| *a + *b).collect());
+            q.iter_mut().zip(sums).for_each(|(q, s)| *q = *q + s * *nu);
+        }
         let x = rounds.round(&interpolate(&q), &mut wire);
         for f in &mut factors {
-            *f = f
-                .par_chunks_exact(2 * nch)
-                .with_min_len(1 << 4)
-                .flat_map_iter(|p| (0..nch).map(move |c| p[c] + (p[nch + c] - p[c]) * x))
-                .collect();
+            let mut next = vec![E::ZERO; f.len() / 2];
+            next.par_chunks_mut(nch * SOME).zip(f.par_chunks(2 * nch * SOME)).for_each(|(o, f)| lanes::fold_rows(f, nch, x, o));
+            *f = next;
         }
         e = halved(&e);
     }
     let r2 = rounds.at;
-    wire.send_elements(&factors.concat());
+    wire.send_elements(&factors.concat().into_iter().map(lanes::plain).collect::<Vec<_>>());
     let gamma = wire.challenge();
     clock.part("the wires' check");
 

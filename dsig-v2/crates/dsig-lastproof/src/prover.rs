@@ -8,8 +8,10 @@
 //! and eights of digits into classes that share one polynomial.
 
 use crate::circuit::{BASE, ROW};
-use crate::field::{Coset, E, P, Sum6, Transform, mul, pow, reversed, root, rows_of, sub, wide};
+use crate::code::{Shared, Words};
+use crate::field::{E, P, Sum6, mul, pow, reversed, root, sub, wide};
 use crate::{hash, lanes};
+use dsig_field::arena::{self, Buf};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -196,85 +198,77 @@ fn bytes_of(row: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(row.as_ptr().cast(), 4 * row.len()) }
 }
 
-/// Words in half a page.
-const HALF_PAGE: usize = 512;
-
-/// Words of a table's code, committed row by row.
+/// Words of a table's code, committed row by row. The rows are not kept: those read are the words at their points.
 pub struct Committed {
-    /// The code's point `j + cosets t` is the `t`-th of coset `j`. Symbol `w` of its row lies at `(j words + w) dim + t'`, for `t'` the
-    /// `log` bits of `t` reversed: word by word, as the transforms give them.
-    rows: Vec<u32>,
+    words: Words,
     /// Which words of the code they are, in the order a leaf has their symbols.
     which: Vec<usize>,
     log: usize,
     cosets: usize,
     /// The nodes of each depth, the leaves' digests first, each depth in the order `place` gives.
-    tree: Vec<Vec<[u8; 32]>>,
-    /// Seconds spent on the words' coefficients, the transforms, the rows with their digests, and the tree above them.
+    tree: Vec<Buf<[u8; 32]>>,
+    /// Seconds spent on the words' coefficients, the first half of the transforms, the second with the rows' digests, and the tree above them.
     spent: [f64; 4],
 }
 
-impl Committed {
-    /// `table` has `coords` words an entry. Word `c + coords b` is the code word of coordinate `c` of the entries whose first `r.k`
-    /// variables are `b`; a row has one symbol of each.
-    pub(crate) fn new(table: impl Fn(usize, usize) -> u32 + Sync, vars: usize, coords: usize, r: &Round) -> Committed {
-        Committed::of((0..coords << r.k).collect(), |w, j| table(w / coords + (j << r.k), w % coords), vars - r.k, r.d, r.cap)
+/// `levels` more levels of a tree, or as many as are left to depth `most`, on the last there. The nodes lie in runs of `run`, and a node is
+/// over one of run `2 k` and one of run `2 k + 1`; or, where `top` is not 0, of run `k` and run `k + top`, `top` half the runs. All levels are
+/// made a part of the runs at a time, in the second cache.
+fn climb(tree: &mut Vec<Buf<[u8; 32]>>, levels: usize, most: usize, run: usize, top: usize) {
+    const PART: usize = 1 << 9;
+    let from = tree.len() - 1;
+    let levels = levels.min(most - from);
+    let runs = tree[from].len() / run;
+    for l in 1..=levels {
+        // SAFETY: every node of these levels is written below before it is read.
+        tree.push(unsafe { arena::uninit((runs >> l) * run) });
     }
-    /// The words `which` of a code of dimension `2^log` on `2^d` points, entry `j` of word `w` being `entry(w, j)`; the commitment is the
-    /// tree's nodes at depth `cap`.
-    pub(crate) fn of(which: Vec<usize>, entry: impl Fn(usize, usize) -> u32 + Sync, log: usize, d: usize, cap: usize) -> Committed {
-        let (dim, words, cosets) = (1usize << log, which.len(), 1usize << (d - log));
-        let mut spent = [0f64; 4];
-        let mut clock = std::time::Instant::now();
-        let mut lap = |part: usize| {
-            spent[part] += clock.elapsed().as_secs_f64();
-            clock = std::time::Instant::now();
-        };
-        // Eight words at a time, whose entries lie together.
-        // Half a page on, so that they do not want the same lines of the first cache as the values they become.
-        let mut coef = vec![0u32; HALF_PAGE + dim * words];
-        coef[HALF_PAGE..].par_chunks_mut(8 * dim).zip(which.par_chunks(8)).for_each(|(group, which)| {
-            for j in 0..dim {
-                for (a, w) in group.chunks_exact_mut(dim).zip(which) {
-                    a[j] = entry(*w, j);
-                }
+    let nodes: Vec<Shared<[u8; 32]>> = tree[from..].iter_mut().map(|t| Shared(t.as_mut_ptr())).collect();
+    (0..run.div_ceil(PART)).into_par_iter().for_each(|part| {
+        let (at, n) = (part * PART, PART.min(run - part * PART));
+        for l in 0..levels {
+            for k in 0..runs >> (l + 1) {
+                let (x, y) = if top == 0 { (2 * k, 2 * k + 1) } else { (k, k + (top >> l)) };
+                // SAFETY: this part alone has these places of each run, and the level read was written by it or lay there before.
+                let of = |k: usize| unsafe { std::slice::from_raw_parts(nodes[l].at(k * run + at), n) };
+                let up = unsafe { std::slice::from_raw_parts_mut(nodes[l + 1].at(k * run + at), n) };
+                hash::pairs(of(x), of(y), up);
             }
-            group.chunks_exact_mut(dim).for_each(coefficients);
-        });
-        let transform = Transform::new(log);
-        let mut rows = vec![0u32; words << d];
-        let mut leaves = vec![[0u8; 32]; 1 << d];
-        lap(0);
-        // The code's points are the cosets of the roots of order `dim`: the values on each are one transform of that size.
-        const SPAN: usize = 64;
-        for (j, (rows, leaves)) in rows.chunks_exact_mut(dim * words).zip(leaves.chunks_exact_mut(dim)).enumerate() {
-            let coset = Coset::new(pow(root(d), j as u64), log);
-            rows.par_chunks_exact_mut(dim).zip(coef[HALF_PAGE..].par_chunks_exact(dim)).for_each(|(v, c)| transform.run(c, &coset, v));
-            lap(1);
-            let rows = &*rows;
-            leaves.par_chunks_mut(SPAN).enumerate().for_each_init(
-                || vec![0u32; SPAN * words],
-                |block, (s, leaves)| {
-                    rows_of(rows, dim, s * SPAN, leaves.len(), block);
-                    hash::digests(bytes_of(&block[..leaves.len() * words]), 4 * words, leaves);
-                },
-            );
-            lap(2);
         }
+    });
+}
+
+impl Committed {
+    /// `table` has the six coordinates of an entry. Word `c + 6 b` is the code word of coordinate `c` of the entries whose first `r.k`
+    /// variables are `b`; a row has one symbol of each.
+    pub(crate) fn new(table: &[E], vars: usize, r: &Round) -> Committed {
+        let row = |j: usize, out: &mut [u32]| {
+            for (out, e) in out.chunks_exact_mut(6).zip(&table[j << r.k..]) {
+                out.copy_from_slice(&e.0);
+            }
+        };
+        Committed::of((0..6 << r.k).collect(), row, vars - r.k, r.d, r.cap)
+    }
+    /// The words `which` of a code of dimension `2^log` on `2^d` points, whose entries `j` are what `row(j, ·)` writes; the commitment is
+    /// the tree's nodes at depth `cap`.
+    pub(crate) fn of(which: Vec<usize>, row: impl Fn(usize, &mut [u32]) + Sync, log: usize, d: usize, cap: usize) -> Committed {
+        let (dim, cosets) = (1usize << log, 1usize << (d - log));
+        let clock = std::time::Instant::now();
+        let words = Words::new(which.len(), log, row);
+        let first = clock.elapsed().as_secs_f64();
+        let mut made = [0f64; 2];
+        let leaves = words.leaves(d, &mut made);
+        let clock = std::time::Instant::now();
         // Two nodes under one differ in the coset's lowest bit while cosets are left, and then in the highest bit of their place.
         let mut tree = vec![leaves];
-        while tree.last().unwrap().len() > 1 << cap {
-            let below = tree.last().unwrap();
-            let group = if below.len() > dim { 2 * dim } else { below.len() };
-            let mut up = vec![[0u8; 32]; below.len() / 2];
-            up.par_chunks_exact_mut(group / 2).zip(below.par_chunks_exact(group)).for_each(|(up, g)| {
-                let (x, y) = g.split_at(group / 2);
-                up.par_chunks_mut(LANE).zip(x.par_chunks(LANE)).zip(y.par_chunks(LANE)).for_each(|((up, x), y)| hash::pairs(x, y, up));
-            });
-            tree.push(up);
+        climb(&mut tree, cosets.trailing_zeros() as usize, d - cap, dim, 0);
+        while tree.len() <= d - cap {
+            let levels = (d - cap + 1 - tree.len()).min(4);
+            let (below, top) = (tree.last().unwrap().len(), 1 << (levels - 1));
+            climb(&mut tree, levels, d - cap, below >> levels, top);
         }
-        lap(3);
-        Committed { rows, which, log, cosets, tree, spent }
+        let spent = [first, made[0], made[1], clock.elapsed().as_secs_f64()];
+        Committed { words, which, log, cosets, tree, spent }
     }
     /// Where node `i` of depth `l` from the leaves lies in `tree[l]`.
     fn place(&self, l: usize, i: usize) -> usize {
@@ -290,11 +284,13 @@ impl Committed {
         let top = self.tree.len() - 1;
         (0..self.tree[top].len()).flat_map(|i| self.tree[top][self.place(top, i)]).collect()
     }
-    /// The symbols of row `i`, each to its word's place in `row`.
-    fn row(&self, i: usize, row: &mut [u32]) {
-        let (dim, at) = (1usize << self.log, self.place(0, i));
-        for (s, w) in self.which.iter().enumerate() {
-            row[*w] = self.rows[((at >> self.log) * self.which.len() + s) * dim + at % dim];
+    /// The symbols of the rows `read`, each to its word's place in the row's of `rows`.
+    fn rows(&self, read: &[usize], rows: &mut [Vec<u32>]) {
+        // The code has `2^(log cosets)` points.
+        let x = root(self.log + self.cosets.trailing_zeros() as usize);
+        let made = self.words.at(&read.iter().map(|i| pow(x, *i as u64)).collect::<Vec<_>>());
+        for (row, made) in rows.iter_mut().zip(made) {
+            self.which.iter().zip(made).for_each(|(w, x)| row[*w] = x);
         }
     }
     /// The siblings of the first `own` levels of the path of row `i`.
@@ -448,7 +444,7 @@ impl Clock<'_> {
         self.last = std::time::Instant::now();
     }
     pub(crate) fn within(&mut self, c: &Committed) {
-        for (part, s) in [" words to coefficients", " transforms", " rows and their digests", " tree"].iter().zip(c.spent) {
+        for (part, s) in [" words to coefficients", " transforms, first half", " second half, and rows' digests", " tree"].iter().zip(c.spent) {
             (self.told)(part, s);
         }
     }
@@ -507,18 +503,13 @@ pub(crate) fn opening(
         if i == 0 {
             // The table and the weight under the first challenges.
             let eq = eq_table(&alpha);
-            f = table
-                .par_chunks_exact(1 << k0)
-                .map(|cells| {
-                    let mut s = Sum6::default();
-                    cells.iter().zip(&eq).for_each(|(d, e)| s.add(e, *d as u64));
-                    s.value()
-                })
-                .collect();
+            let eq: &[E; 64] = eq[..].try_into().expect("six variables in the first round");
+            f = vec![E::ZERO; table.len() >> k0];
+            f.par_chunks_mut(LANE).zip(table.par_chunks(LANE << k0)).for_each(|(f, cells)| lanes::of_digits(cells, eq, f));
             weight = weights(&terms.drain(..).map(|[_, low]| low).collect::<Vec<_>>());
             clock.part("the first folds");
         }
-        let next = plan.rounds.get(i + 1).map(|s| Committed::new(|x, c| f[x].0[c], vars, 6, s));
+        let next = plan.rounds.get(i + 1).map(|s| Committed::new(&f, vars, s));
         let mut zeta = E::ZERO;
         match &next {
             Some(c) => {
@@ -570,11 +561,11 @@ pub(crate) fn opening(
         assert_eq!(tree.tree.len() - 1, rd.d - rd.cap);
         let (own, own_fixed) = plan.own(i);
         let fixed = (i == 0).then_some(fixed);
-        let mut row = vec![0u32; tree.which.len() + fixed.map_or(0, |f| f.which.len())];
-        for index in &read {
-            tree.row(*index, &mut row);
-            fixed.iter().for_each(|f| f.row(*index, &mut row));
-            wire.out.extend(bytes_of(&row));
+        let mut rows = vec![vec![0u32; tree.which.len() + fixed.map_or(0, |f| f.which.len())]; read.len()];
+        tree.rows(&read, &mut rows);
+        fixed.iter().for_each(|f| f.rows(&read, &mut rows));
+        for (index, row) in read.iter().zip(&rows) {
+            wire.out.extend(bytes_of(row));
             tree.path(*index, own, &mut wire.out);
             fixed.iter().for_each(|f| f.path(*index, own_fixed, &mut wire.out));
         }

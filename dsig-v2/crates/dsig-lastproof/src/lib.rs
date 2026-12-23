@@ -6,8 +6,11 @@
 //! a circuit's program for Solana. This crate reads a plan's file and has no check of its own.
 
 pub mod circuit;
+pub mod code;
 pub mod field;
 pub mod hash;
 pub mod lanes;
 pub mod prover;
+#[cfg(target_arch = "x86_64")]
+mod sha;
 pub mod wired;

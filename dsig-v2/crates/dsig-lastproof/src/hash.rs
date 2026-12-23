@@ -2,7 +2,7 @@
 //! SHA-256 of many messages of one length, several at a time: what the leaves and nodes of the trees are.
 //!
 //! A processor's SHA instruction starts before the one before it ends, but one message's are a chain, each waiting for the last: four
-//! messages side by side fill the wait.
+//! messages side by side fill the wait. Where the processor has vectors of 512 bits too, [`crate::sha`] takes thirty-two.
 
 use sha2::{Digest, Sha256};
 
@@ -139,32 +139,35 @@ mod side {
 /// `out[n]`, the digest of the `n`-th `len` bytes of `messages`.
 pub fn digests(messages: &[u8], len: usize, out: &mut [[u8; 32]]) {
     assert!(messages.len() == len * out.len());
+    scattered(|n, h| messages[n * len + 32 * h..].as_ptr(), len, out);
+}
+
+/// `out[n]`, the digest of the message of `len` bytes that lies in pieces of 32, the last maybe shorter: piece `h` at `piece(n, h)`.
+pub fn scattered(piece: impl Fn(usize, usize) -> *const u8, len: usize, out: &mut [[u8; 32]]) {
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
-        let p = messages.as_ptr();
-        done = out.len() & !3;
-        unsafe { side::digests::<4>(|n, h| p.add(n * len + 32 * h), len, out) };
+        if crate::field::has_512() {
+            done = out.len() & !(crate::sha::MANY - 1);
+            unsafe { crate::sha::digests(&piece, len, &mut out[..done]) };
+        }
+        unsafe { side::digests::<4>(|n, h| piece(done + n, h), len, &mut out[done..]) };
+        done += (out.len() - done) & !3;
     }
     for (n, out) in out.iter_mut().enumerate().skip(done) {
-        *out = Sha256::digest(&messages[n * len..(n + 1) * len]).into();
+        let mut h = Sha256::new();
+        for i in 0..len.div_ceil(32) {
+            h.update(unsafe { std::slice::from_raw_parts(piece(n, i), (len - 32 * i).min(32)) });
+        }
+        *out = h.finalize().into();
     }
 }
 
 /// `out[n]`, the digest of `x[n]` and then `y[n]`.
 pub fn pairs(x: &[[u8; 32]], y: &[[u8; 32]], out: &mut [[u8; 32]]) {
     assert!(x.len() == out.len() && y.len() == out.len());
-    #[allow(unused_mut)]
-    let mut done = 0;
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
-        done = out.len() & !3;
-        unsafe { side::digests::<4>(|n, h| if h == 0 { x[n].as_ptr() } else { y[n].as_ptr() }, 64, out) };
-    }
-    for (n, out) in out.iter_mut().enumerate().skip(done) {
-        *out = Sha256::new().chain_update(x[n]).chain_update(y[n]).finalize().into();
-    }
+    scattered(|n, h| if h == 0 { x[n].as_ptr() } else { y[n].as_ptr() }, 64, out);
 }
 
 #[cfg(test)]
@@ -174,7 +177,7 @@ mod tests {
     #[test]
     fn as_one_at_a_time() {
         for len in [4usize, 32, 48, 55, 56, 63, 64, 100, 128, 208, 256, 384] {
-            for n in 0..10 {
+            for n in (0..10).chain([31, 32, 37, 71]) {
                 let bytes: Vec<u8> = (0..n * len).map(|i| (i * i >> 3) as u8 ^ i as u8).collect();
                 let mut out = vec![[0u8; 32]; n];
                 digests(&bytes, len, &mut out);
