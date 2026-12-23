@@ -1,19 +1,15 @@
 import PanZk.Zkvm.KeyWeightCShape
 
-/-! # The compiled weight and correction of a key are `KeyWeight`'s
+/-! # The compiled offsets of a key are the positions `KeyWeight` draws from
 
-`weight_eq` and `correction_eq`: at the model instance whose coordinates
-are the query coordinates followed by the alpha, transcript and squeeze
-ladders, the compiled `Dsig.Sheetpan.KeyWeightC.weight` and `correction`
-of the word function `w` equal `KeyWeight.Key.weight` and
-`Key.correction` of the decoded key `decKey w` at `Key.point` of the same
-coordinates and ladders, for every key meeting `KeySmall` whose
-`Key.draws` is the number of query coordinates (what `sp_draws` checks
-before `key_weight::Code::new` records either export).
+* `envOf`: the model environment of one evaluation, whose coordinates are the query coordinates followed
+  by the alpha, transcript and squeeze ladders.
+* `oBatch_toNat` … `oBt_draws`, `pos_r0` … `pos_tb`: under `KeySmall`, each offset the compiled
+  `Dsig.Sheetpan.KeyWeightC` computes is the sum of the field sizes before it in the decoded key.
+* `chain`: each offset is the one before it plus a field's size, and the last ends five before the draws.
+* `point_eq`: `Key.point` of the decoded key is the point read at those offsets.
 
-The model instance's operations are the field operations of `E`, the
-constants of a `KeyWeight.Consts` and table reads of `eqIdx` and `mono`;
-that `key_weight.rs` computes these is outside the proof.
+`weight_eq` and `correction_eq`, which use them, are in `PanZk.Zkvm.KeyWeightCMain`.
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound

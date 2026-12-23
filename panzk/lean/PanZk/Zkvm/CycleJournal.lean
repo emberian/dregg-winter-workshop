@@ -11,8 +11,8 @@ The hash is a port, not rows: `journalPort` names eight input words and
 four output words, and the Step key constrains them through one Keccak row
 of the proof system. `journalStep` holds the arithmetic rows.
 `journal_sound` is about the emitted circuit with that port, for any
-function in place of the hash. `CycleJournalEmit` writes both the circuit
-and the port, and Rust loads both.
+function in place of the hash. `lake exe cycle-journal-emit` writes both the
+circuit and the port, and Rust loads both.
 -/
 namespace PanZk.Zkvm.CycleJournal
 open PanZk.Zkvm.WordCompile PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter

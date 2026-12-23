@@ -4,25 +4,25 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 /-!
 # `DRGPAYW/v1` Shielded PayWord Streaming Channel Sub-Protocol in `DRGPOOL5` (`SlabM` / `WPRG` v1)
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, negative
-falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) collapsing
-streaming `PayWord` micropayment tabs (`DTIK0001` / `DVCH0001` ticks for inference tokens &
-onion relays) directly onto `DRGPOOL5`'s `135 B` `DrgPool5Note`:
+The specification, the `SlabM` circuit and its soundness for `PayWord` micropayment tabs
+(`DTIK0001` / `DVCH0001` ticks for inference tokens and onion relays) held in a `135 B`
+`DrgPool5Note` of `DRGPOOL5`:
 
-1. **Exact `130-Byte` One-Block Channel `app_tag` (`payWordAppTag`):**
-   `"DRGPAYW/v1" (10 B) || pay_root (32 B) || max_ticks (8 B) || unit_price (8 B)
-    || expiry_slot (8 B) || payee_owner_root (32 B) || payer_refund_owner_root (32 B) = 130 B ≤ 135 B`
-   absorbed in ONE `Keccak-p[1600,12]` block, with `app_tag ≠ [0; 4]` enforced in-circuit so
-   channel notes are strictly domain-disjoint from standard `pool5SpendCircuit` notes.
+1. **Channel `app_tag` as two one-block hashes (`payWordChanDomain`, `payWordAppTag`):**
+   `chanDomain = H("DRGPWDOM/1" || max_ticks || unit_price || expiry_slot || payee_owner_root
+    || payer_refund_owner_root)` (`98 B`) and `app_tag = H("DRGPAYW/v1" || pay_root || chanDomain)`
+   (`74 B`). The tick chain is hashed under `chanDomain`, which does not depend on `pay_root`, so the
+   payer can compute the chain before `app_tag`. The circuit enforces `app_tag ≠ [0; 4]`, which
+   standard `pool5SpendCircuit` notes have.
 2. **1-Note-1-Nullifier Law (`payWordChanKey`, `payWordNoteOwnerRoot`):**
    Binds `chanKey = TurboSHAKE256("DRGPAYW/CKEY/1" || appTag || chanSecret)[0..32]` (`78 B`) and
    `noteOwnerRoot = TurboSHAKE256("DRGPWOWN/1" || chanKey || payerRefundOwner)[0..32]` (`74 B`)
    directly into `cmIn = note5Commit(asset, depositAmt, noteOwnerRoot, appTag, saltIn)` (`135 B`),
    deriving one unique canonical `111 B` nullifier `nf = note5Nullifier(chanKey, cmIn, leafIdx, poolScope)`.
 3. **Private Variable-Length `k`-Tick Hash Chain & Overflow-Free Split (`k ≤ max_ticks ≤ maxSteps`):**
-   Verifies `payWordChain appTag tick_k k == pay_root` (`TurboSHAKE256` / `Keccak-p[1600,12]`
-   domain-bound to `appTag`) via masked `maxSteps`-step iteration while simultaneously accumulating
-   exact overflow-free `paid = k * unit_price` (0 `mulRows`, pure `SlabAndRow`s!) and enforcing
+   Verifies `payWordChain chanDomain tick_k k == pay_root` (`TurboSHAKE256` / `Keccak-p[1600,12]`
+   domain-bound to `chanDomain`) via masked `maxSteps`-step iteration while simultaneously accumulating
+   exact overflow-free `paid = k * unit_price` (no `mulRows`) and enforcing
    `paid + refund = deposit_amt` over `Nat`.
 4. **Authenticated Settler & Public Settle Mode (`settleMode ∈ {0, 1}`):**
    The prover opens `ownerRoot5 (pkPrf5 authSk) authGuard`. A tick settlement (`k > 0`,
@@ -33,11 +33,11 @@ onion relays) directly onto `DRGPOOL5`'s `135 B` `DrgPool5Note`:
    word: the verifier of a `settleMode = 1` statement must additionally check
    `currentSlot ≥ expirySlot`, so the payer can always recover an abandoned channel after expiry
    and never before.
-5. **Zero-Graph-Leak Shielded Dual-Note Settlement (`26` Public `u64` Words):**
-   Public statement exposes ONLY
-   `(poolRoot, poolScope, nf, payeeProceedsCm, payerRefundCm, expirySlot, settleMode, binding)` —
-   keeping `asset`, `deposit_amt`, `paid`, `refund`, `k`, `unit_price`, `pay_root`, `payee_owner_root`,
-   and `payer_refund_owner_root` completely shielded inside the ZK proof!
+5. **Settlement into two notes (`26` public `u64` words):**
+   The public statement is
+   `(poolRoot, poolScope, nf, payeeProceedsCm, payerRefundCm, expirySlot, settleMode, binding)`.
+   `asset`, `deposit_amt`, `paid`, `refund`, `k`, `unit_price`, `pay_root`, `payee_owner_root` and
+   `payer_refund_owner_root` are private words.
 -/
 
 namespace PanZk.Pool.Pool5PayWord
@@ -1021,7 +1021,7 @@ theorem pool5PayWordSettleCircuit_sound (d maxSteps : Nat)
 Any trace whose tick preimage (words `54 ..< 58`) fails `payWordChain chanDomain tickPreimage k =
 payRoot` over its own opening words (`maxTicks` `43`, `unitPrice` `44`, the owners at `45` and
 `49`, `k` at `53`, `payRoot` at `39`) is **provably unsatisfiable** for
-`pool5PayWordSettleCircuit d maxSteps`! -/
+`pool5PayWordSettleCircuit d maxSteps`. -/
 theorem tooth_payword_forged_tick_unsat (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -1053,7 +1053,7 @@ theorem tooth_payword_forged_tick_unsat (d maxSteps : Nat)
 
 /-- **Negative Tooth 2 (`tooth_payword_over_max_ticks_unsat`):**
 Any trace whose `k` (word `53`) exceeds its `maxTicks` (word `43`) or `maxSteps` is **provably
-unsatisfiable**! -/
+unsatisfiable**. -/
 theorem tooth_payword_over_max_ticks_unsat (d maxSteps : Nat)
     (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
     (poolRoot poolScope nf payeeProceedsCm payerRefundCm binding : List (BitVec 64))
@@ -1285,4 +1285,3 @@ end PanZk.Pool.Pool5PayWord
   PanZk.Pool.Pool5PayWord.tooth_payword_refund_mode
   PanZk.Pool.Pool5PayWord.tooth_payword_same_leaf_same_nullifier
   PanZk.Pool.Pool5PayWord.tooth_payword_overpay_deposit_unsat
-  PanZk.Pool.Pool5PayWord.tooth_payword_same_leaf_same_nullifier

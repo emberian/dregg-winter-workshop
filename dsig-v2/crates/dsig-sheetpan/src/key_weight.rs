@@ -607,10 +607,10 @@ pub(crate) struct Code {
 
 impl Code {
     /// The encoding of `(layout, spec)`, if `sp_small` admits it, its draws (`Key.draws`)
-    /// are `nq` and the transcript ladder `zw` is below 256: `PanZk.Zkvm.KeyWeightCMain.compiled_eq`
-    /// makes the two exports `KeyWeight`'s for such keys (`KeyWeightCSmall.small_sound`). And
+    /// are `nq` and the transcript ladder `zw` is below 256: `PanZk.Zkvm.KeyWeightCSound.compiled_eq`
+    /// makes the two exports `KeyWeight`'s for such keys (`KeyWeightCSound.small_sound`). And
     /// `sp_refusal` must be zero: the key is inside the envelope the cycle's line degree is
-    /// proved in (`PanZk.Zkvm.KeyWeightCFits.fits_sound`: `Key.Fits compact`).
+    /// proved in (`PanZk.Zkvm.KeyWeightCSound.fits_sound`: `Key.Fits compact`).
     /// Records the steps of `sp_correction` and `sp_weight`, and refuses the key unless
     /// replaying them at a point drawn from the key gives what the compiled code computes there
     /// directly. `priors` is how many prior claims the key's unified argument takes

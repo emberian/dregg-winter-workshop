@@ -33,7 +33,7 @@ authenticated `exprCertArr` / `lvlCertArr` DAG pointers), `zkLeanSemBook` extens
      types (`params`, `motive`, `minors`, `indices`, `major`) and proves that each synthesized
      `RecRule` computes its redex (`RawConv`) and equates it at every type the redex has (`DefEq`).
 3. **Adversarial Negative Exploit Teeth (`#assert_std_axioms`):**
-   * `tooth_nonpositive_inductive_bad_rejected`: rejects `(Bad -> False) -> Bad` AND `Hide Bad`,
+   * `tooth_nonpositive_inductive_bad_rejected`: rejects `(Bad -> False) -> Bad` and `Hide Bad`,
      plus constructive proof that admitting unchecked `Bad` inhabits `False`.
    * `tooth_prop_two_ctor_large_elim_rejected`: rejects large elimination on 2-ctor `PropBool : Prop`,
      plus constructive proof that admitting large-eliminating `PropBool.rec` equates `0` and `1` at `Nat`.
@@ -99,7 +99,7 @@ def swarParam2 : Swar128 := swar128Param 2
 
 /-- 5-even-lane SWAR unsigned `≤` on masked words (`aE, bE` live inside `evenMask60`).
 Each lane computes `(64 + b_i) - a_i ∈ [1, 127]`, never borrowing across lanes; bit `6` of each
-lane remains `1` iff `a_i ≤ b_i`! -/
+lane remains `1` iff `a_i ≤ b_i`. -/
 def swarEvenLeq (aE bE : BitVec 64) : Bool :=
   ((((bE ||| borrowGuard60) - aE) &&& borrowGuard60) == borrowGuard60)
 
@@ -120,7 +120,7 @@ def swar128IsZero (a : Swar128) : Bool :=
   (a.1 ||| a.2) == 0#64
 
 /-- Exact 1-op SWAR `Level.isNeverZero`: `eval (fun _ => 0) l ≥ 1` iff `(zTuple 7 l).cHat ≠ 0`,
-which occupies the lowest 6 bits (`lane 0`) of `nfLo`! -/
+which occupies the lowest 6 bits (`lane 0`) of `nfLo`. -/
 def swar128IsNeverZero (a : Swar128) : Bool :=
   (a.1 &&& 0x3F#64) != 0#64
 
@@ -610,7 +610,7 @@ theorem zTuple_eval_le_iff {m : Nat} {a b : ZTuple} (hwa : a.WF m) (hwb : b.WF m
 
 /-- **2-Word 128-Bit SWAR Polymorphic Universe Inequality (`level_leq_iff_swar128Leq`):**
 For all universe levels `l₁, l₂` over `k ≤ 3` parameters (`paramsIn [0, 1, 2]`) with offset `< 64`,
-`Level.leq l₁ l₂ = true` holds **if and only if** `swar128Leq (swar128OfLevel l₁) (swar128OfLevel l₂) = true`! -/
+`Level.leq l₁ l₂ = true` holds **if and only if** `swar128Leq (swar128OfLevel l₁) (swar128OfLevel l₂) = true`. -/
 theorem level_leq_iff_swar128Leq {l₁ l₂ : Level}
     (hp₁ : l₁.paramsIn [0, 1, 2] = true)
     (hp₂ : l₂.paramsIn [0, 1, 2] = true)
@@ -991,7 +991,7 @@ private theorem swar60Succ_pack10x6
 
 /-- **Bit-exactness of `swar128SuccBitwise` (`R_17` `Succ`):**
 For every bounded level `l` (`paramsIn [0,1,2]`, `eval 1 < 63`), `swar128SuccBitwise (swar128OfLevel l)`
-equals `swar128OfLevel (.succ l)` bit-for-bit across all 20 6-bit lanes! -/
+equals `swar128OfLevel (.succ l)` bit-for-bit across all 20 6-bit lanes. -/
 theorem swar128SuccBitwise_eq_swar128Succ {l : Level}
     (hp : l.paramsIn [0, 1, 2] = true) (hb : l.eval (fun _ => 1) < 63) :
     swar128SuccBitwise (swar128OfLevel l) = swar128OfLevel (.succ l) := by
@@ -1085,7 +1085,7 @@ private theorem extract_cHat_lane_nz (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Nat)
 /-- **Bit-exactness of `swar128ImaxBitwise` (`R_17` `Imax`):**
 For all bounded levels `l₁, l₂` (`paramsIn [0,1,2]`, `eval 1 < 64`),
 `swar128ImaxBitwise (swar128OfLevel l₁) (swar128OfLevel l₂) = swar128OfLevel (.imax l₁ l₂)`
-bit-for-bit across all 8 `imax` zero-sets (`20 × 6`-bit lanes)! -/
+bit-for-bit across all 8 `imax` zero-sets (`20 × 6`-bit lanes). -/
 theorem swar128ImaxBitwise_eq_swar128Imax {l₁ l₂ : Level}
     (hp₁ : l₁.paramsIn [0, 1, 2] = true)
     (hp₂ : l₂.paramsIn [0, 1, 2] = true)
@@ -1327,7 +1327,7 @@ private theorem checkStrictPosFuel_mentions (indId ni : Nat) (lvls : List Level)
 /-- **Strict Positivity Refinement Lemma (`checkStrictPosFuel_sound_posField`):**
 Every field accepted by the single-pass linear `checkStrictPosFuel` passes `PanZk.ZkLean.posField`
 with zero head-unfolding steps `List.replicate depth 0`, and never contains `indId` in any negative
-arrow domain or under any unapproved type-family head! -/
+arrow domain or under any unapproved type-family head. -/
 theorem checkStrictPosFuel_sound_posField (env : Env) (indId ni : Nat) (lvls : List Level)
     (ps : List Expr) :
     ∀ (fuel fresh : Nat) (ysRev : List (Nat × Expr)) (τ : Expr) (fk : FieldKind) (fr' depth : Nat),
@@ -1623,7 +1623,7 @@ def checkCustomInductive (blk : IndBlock) (cert : IndCert) :
       swarFieldsFit level cl.2))
     let a : BlockAn := ⟨ps, level, [⟨t, idx, level, cas⟩], fresh⟩
     let steps : List (List (List (List Nat))) := [stss]
-    -- Re-use `emitBlock` with `cert' := ⟨steps, [fls]⟩` (identical `fieldLvls` -> identical `smallOnlyOf`!):
+    -- Re-use `emitBlock` with `cert' := ⟨steps, [fls]⟩` (identical `fieldLvls` -> identical `smallOnlyOf`):
     pure (emitBlock blk ⟨steps, [fls]⟩ a, steps)
   | _, _ => none
 
@@ -1648,9 +1648,9 @@ private theorem openPis_length : ∀ (n fresh : Nat) (e : Expr) (xs : List (Nat 
 
 /-- **Soundness Theorem #1 (`inductiveCheck_strict_positivity_sound`):**
 Whenever `checkCustomInductive blk cert = some (entries, steps)`, the inductive block satisfies
-`PanZk.ZkLean.synthBlock env blk ⟨steps, cert.fieldLvls⟩ = some entries` for EVERY ambient
+`PanZk.ZkLean.synthBlock env blk ⟨steps, cert.fieldLvls⟩ = some entries` for every ambient
 environment `env` — in particular every constructor field satisfies `PanZk.ZkLean.posField`
-(strict positivity with zero occurrences of `I` in negative domains or unapproved type families)! -/
+(strict positivity with zero occurrences of `I` in negative domains or unapproved type families). -/
 theorem inductiveCheck_strict_positivity_sound (env : Env) (blk : IndBlock) (cert : IndCert)
     (entries : List ConstInfo) (steps : List (List (List (List Nat))))
     (h : checkCustomInductive blk cert = some (entries, steps)) :
@@ -1733,8 +1733,8 @@ Whenever `checkCustomInductive blk cert = some (entries, steps)`:
 2. Every recursor `ci ∈ entries` with `ci.kind = .recursor ri` satisfies
    `ri.largeElim = !smallOnlyOf blk cert ∧ (smallOnlyOf blk cert = true → ci.lparams = blk.lparams)`;
 3. If the inductive's result sort is `Prop` (`Level.isZero level = true`), then large elimination
-   (`ri.largeElim = true`) is permitted **if and only if** the inductive has `0` constructors OR
-   `1` constructor whose every field is in `Prop` or occurs as a result index! -/
+   (`ri.largeElim = true`) is permitted **if and only if** the inductive has `0` constructors or
+   `1` constructor whose every field is in `Prop` or occurs as a result index. -/
 theorem inductiveCheck_prop_large_elim_guard_sound (env : Env) (blk : IndBlock) (cert : IndCert)
     (entries : List ConstInfo) (steps : List (List (List (List Nat))))
     (h : checkCustomInductive blk cert = some (entries, steps)) :
@@ -1993,8 +1993,8 @@ private theorem list_find?_append_tail {α : Type} (p : α → Bool) :
     exact list_find?_append_tail p xs ys (fun y hy => hall y (List.mem_cons_of_mem _ hy))
 
 /-- **Soundness Theorem #3 (`recursorSynth_iota_sound` — Full Emitted-Environment Synthesis):**
-From `checkCustomInductive blk cert = some (entries, steps)` ALONE (with zero assumed `hRecFind`,
-`hRecKind`, or `hRule` hypotheses!), proves:
+From `checkCustomInductive blk cert = some (entries, steps)` alone (with zero assumed `hRecFind`,
+`hRecKind`, or `hRule` hypotheses), proves:
 1. `entries = emitBlock blk ⟨steps, cert.fieldLvls⟩ a` contains the actual synthesized recursor
    `recEntry` (`recEntry.name = t.recName`, `recEntry.kind = .recursor ri`) and
    `env' = { env with consts := entries ++ env.consts }` resolves `env'.find? t.recName = some recEntry`;
@@ -2249,7 +2249,7 @@ theorem recursorSynth_iota_sound (env : Env) (blk : IndBlock) (cert : IndCert)
     simp only [List.singleton_append]
     rw [hSkip]
     simp [List.find?, recEntry]
-  -- Prove `ri.rules.map (·.ctor) = t.ctors.map (·.1)` (hence `Nodup`!):
+  -- Prove `ri.rules.map (·.ctor) = t.ctors.map (·.1)` (hence `Nodup`):
   have hRuleCtors : rules.map (·.ctor) = cas.map (·.name) := by
     have hZipFst : (minorIds.zip ihIdsPer).map Prod.fst = minorIds :=
       List.map_fst_zip (by omega)
@@ -2462,11 +2462,11 @@ def badAliasBlk : IndBlock :=
 
 /-- **Adversarial Negative Tooth #1 (`tooth_nonpositive_inductive_bad_rejected`):**
 1. Direct `inductive Bad : Type 0 | mk : (Bad → False) → Bad` is unconditionally rejected by
-   `checkCustomInductive` AND by `synthBlock` for EVERY `IndCert`!
+   `checkCustomInductive` and by `synthBlock` for every `IndCert`.
 2. Definition-aliased `inductive BadAlias : Type 0 | mk : Hide BadAlias → BadAlias` is
-   unconditionally rejected by `checkCustomInductive` for EVERY `IndCert`!
+   unconditionally rejected by `checkCustomInductive` for every `IndCert`.
 3. **Why this check is load-bearing:** Admitting unchecked `Bad` with naive `Bad.mk` and `Bad.rec`
-   into `PanZk.ZkLean.Teeth.E` constructs a closed term inhabiting `False` (`const 20`) in 3 lines! -/
+   into `PanZk.ZkLean.Teeth.E` constructs a closed term inhabiting `False` (`const 20`) in 3 lines. -/
 theorem tooth_nonpositive_inductive_bad_rejected (env : Env) (cert : IndCert) :
     checkCustomInductive badDirectBlk cert = none ∧
     synthBlock env badDirectBlk cert = none ∧
@@ -2474,7 +2474,7 @@ theorem tooth_nonpositive_inductive_bad_rejected (env : Env) (cert : IndCert) :
     (let badTy : Expr := .const customBadId []
      let falseTy : Expr := .const 20 []
      let negBad : Expr := .forallE badTy falseTy
-     -- Naive unchecked `Bad`, `Bad.mk : (Bad → False) → Bad`, `Bad.rec` (even with `Prop`-only motive `Bad → Prop`!):
+     -- Naive unchecked `Bad`, `Bad.mk : (Bad → False) → Bad`, `Bad.rec` (even with `Prop`-only motive `Bad → Prop`):
      let badOutRule : RecRule :=
        ⟨customBadMkId, 1,
          .lam (.forallE badTy (.sort .zero))
@@ -2578,8 +2578,8 @@ def propBoolBlk : IndBlock :=
 
 /-- **Adversarial Negative Tooth #2 (`tooth_prop_two_ctor_large_elim_rejected`):**
 1. For `inductive PropBool : Prop | tt | ff`, `swarSmallOnlyOf propBoolBlk cert = true` holds for
-   EVERY `IndCert`, and `checkCustomInductive` NEVER permits large elimination
-   (`ri.largeElim = false ∧ ci.lparams = []`)!
+   every `IndCert`, and `checkCustomInductive` never permits large elimination
+   (`ri.largeElim = false ∧ ci.lparams = []`).
 2. **Why this check is load-bearing:** If a large-eliminating `PropBool.rec` (eliminating into
    `Type 0` with `tt ↦ Nat.zero`, `ff ↦ Nat.succ Nat.zero`) IS admitted unchecked into `Teeth.E`,
    then `DefEq.proofIrrel` (`tt ≡ ff : PropBool`), congruence under the well-typed motive
@@ -2611,7 +2611,7 @@ theorem tooth_prop_two_ctor_large_elim_rejected (cert : IndCert) :
            ⟨customPropBoolFf, [], pbTy, .ctor customPropBoolId 1 0 0⟩ ::
            ⟨customPropBoolRec, [], badRecTy, .recursor ⟨customPropBoolId, 0, 1, 2, 0, [ruleTt, ruleFf], true⟩⟩ ::
            PanZk.ZkLean.Teeth.E.consts }
-     -- `PropBool.rec (fun _ => Nat) 0 1 tt ≡ 0` and `≡ PropBool.rec (fun _ => Nat) 0 1 ff ≡ 1`!
+     -- `PropBool.rec (fun _ => Nat) 0 1 tt ≡ 0` and `≡ PropBool.rec (fun _ => Nat) 0 1 ff ≡ 1`.
      DefEq ⟨pbEnv, []⟩ [] (.const 2 []) (.app (.const 3 []) (.const 2 [])) natT) := by
   have hSmall : swarSmallOnlyOf propBoolBlk cert = true := by
     cases cert with
@@ -2685,7 +2685,7 @@ def customBadUnivMk  : Nat := customIndConstIdBase + 32
 
 /-- Universe-smuggling inductive `inductive BadUniv : Type 0 | mk : Type 1 → BadUniv`.
 `Type 1 = Sort 2` has sort `Sort 3` (`u_field = 2` for `Type 0` field, `u_field = 3` for `Type 1` field);
-either `u_field = 2` or `3` strictly exceeds `u_res = 1` (`Type 0`)! -/
+either `u_field = 2` or `3` strictly exceeds `u_res = 1` (`Type 0`). -/
 def badUnivBlk : IndBlock :=
   ⟨[], 0, [⟨customBadUnivId, .sort (.succ .zero),
     [(customBadUnivMk, .forallE (.sort (.succ (.succ .zero))) (.const customBadUnivId []))],
@@ -2697,7 +2697,7 @@ inside a `Type 0` (`Sort 1`) inductive is unconditionally rejected by:
 1. 2-word 128-bit SWAR `swar128Leq` (`swar128Leq (Sort 2) (Sort 1) = false` & `swar128Leq (Sort 3) (Sort 1) = false`),
 2. `swarFieldsFit`,
 3. `checkCustomInductive` (for any field sort `u_field` with `2 ≤ u_field.eval (fun _ => 0)`), and
-4. `PanZk.ZkLean.checkDecl` (for EVERY `IndDeclCert`)! -/
+4. `PanZk.ZkLean.checkDecl` (for every `IndDeclCert`). -/
 theorem tooth_universe_bump_smuggling_rejected (steps : List (List (List (List Nat)))) :
     swar128Leq (swar128OfLevel (.succ (.succ .zero))) (swar128OfLevel (.succ .zero)) = false ∧
     swar128Leq (swar128OfLevel (.succ (.succ (.succ .zero)))) (swar128OfLevel (.succ .zero)) = false ∧
@@ -2820,7 +2820,7 @@ def zlSwar128LeqSrc : SemSrc :=
 
 /-- **In-Circuit 2-Word SWAR Universe Bound Soundness (`zlSwar128Leq_eval_sound`):**
 Any non-trapping execution of `zlSwar128LeqSrc` on `(swar128OfLevel l₁, swar128OfLevel l₂)`
-establishes `Level.leq l₁ l₂ = true` across ALL universe assignments! -/
+establishes `Level.leq l₁ l₂ = true` across all universe assignments. -/
 theorem zlSwar128Leq_eval_sound {l₁ l₂ : Level}
     (hp₁ : l₁.paramsIn [0, 1, 2] = true)
     (hp₂ : l₂.paramsIn [0, 1, 2] = true)
@@ -2856,7 +2856,7 @@ theorem zlSwar128Leq_eval_sound {l₁ l₂ : Level}
   exact (level_leq_iff_swar128Leq hp₁ hp₂ hb₁ hb₂).2 hsw
 
 /-- **In-Circuit Negative Tooth (`tooth_swar128Leq_univ_bump_traps`):**
-Attempting to prove `Type 1 ≤ Type 0` (`Sort 2 ≤ Sort 1`) in `zlSwar128LeqSrc` provably traps! -/
+Attempting to prove `Type 1 ≤ Type 0` (`Sort 2 ≤ Sort 1`) in `zlSwar128LeqSrc` provably traps. -/
 theorem tooth_swar128Leq_univ_bump_traps (fuelIn : BitVec 64) (rs : List Reply) :
     (evalSrc zlSwar128LeqSrc
       (swar128OfLevel (.succ (.succ .zero))).1 (swar128OfLevel (.succ (.succ .zero))).2 fuelIn
@@ -2878,8 +2878,8 @@ sem_packed PropGuardCmd where
   reserved     : 32
 
 /-- `SemDsl` in-circuit `Prop` large-elimination guard (`arg0 = resLo`, `arg1 = packedCmd`):
-enforces `wantLarge = 1` ONLY when `resNeverZero` (`(resLo & 0x3F) != 0`), OR `numCtors == 0`,
-OR (`numCtors == 1 ∧ allPropOrIdx == 1`)! -/
+enforces `wantLarge = 1` only when `resNeverZero` (`(resLo & 0x3F) != 0`), or `numCtors == 0`,
+or (`numCtors == 1 ∧ allPropOrIdx == 1`). -/
 def zlPropLargeElimGuardProg : SemM (W .u64) := do
   let resLo ← arg0W
   let packed ← arg1W
@@ -2931,7 +2931,7 @@ theorem zlPropLargeElimGuard_eval_sound (resLo packed fuelIn : BitVec 64) (rs : 
   exact hwp
 
 /-- **In-Circuit Negative Tooth (`tooth_propLargeElimGuard_two_ctor_traps`):**
-A 2-constructor `Prop` inductive (`resLo = 0`, `numCtors = 2`, `wantLarge = 1`) provably traps! -/
+A 2-constructor `Prop` inductive (`resLo = 0`, `numCtors = 2`, `wantLarge = 1`) provably traps. -/
 theorem tooth_propLargeElimGuard_two_ctor_traps (fuelIn : BitVec 64) (rs : List Reply) :
     let cmd := PropGuardCmd.pack { numCtors := 2#64, allPropOrIdx := 1#64, wantLarge := 1#64 }
     (evalSrc zlPropLargeElimGuardSrc 0#64 cmd fuelIn [] rs).status ≠ 0#64 := by
@@ -3070,7 +3070,7 @@ def zlIndSwarLvlSrc : SemSrc := SP.region 17 "ind_swar_lvl" 1 do
     (← SP.mux pIs1 (← SP.const swarParam1.1) (← SP.const swarParam2.1))
   let parHi ← SP.mux pIs0 (← SP.const swarParam0.2)
     (← SP.mux pIs1 (← SP.const swarParam1.2) (← SP.const swarParam2.2))
-  -- `Succ`: enforce every lane `< 63` (`swar128Leq a all62`) before incrementing!
+  -- `Succ`: enforce every lane `< 63` (`swar128Leq a all62`) before incrementing.
   let all62 ← SP.const all62Mask60
   let succFit ← swar128LeqSP aLo aHi all62 all62
   reqWhen t1 succFit
@@ -3079,7 +3079,7 @@ def zlIndSwarLvlSrc : SemSrc := SP.region 17 "ind_swar_lvl" 1 do
   -- `Max`:
   let mLo ← swar60MaxSP aLo bLo
   let mHi ← swar60MaxSP aHi bHi
-  -- `Imax`: zero out each zero-set slice whose `b.cHat` lane is `0`!
+  -- `Imax`: zero out each zero-set slice whose `b.cHat` lane is `0`.
   let keepM (bWord : Nat) (sh : UInt8) (maskC : BitVec 64) : SP Nat := do
     let v ← SP.and (← SP.shr bWord sh) m6
     let nz ← SP.neZero v
@@ -3096,7 +3096,7 @@ def zlIndSwarLvlSrc : SemSrc := SP.region 17 "ind_swar_lvl" 1 do
 
 /-- **`R_18: ind_expr_pos`** (`cost = 1`, **0 sponges, 0 muls**):
 Linear-pass strict-positivity and forbidden-constant walker directly over `R_4`-authenticated
-`exprCertArr` (`0` AST re-hashing!):
+`exprCertArr` (`0` AST re-hashing):
 * `mode = 0` (`IND_FREE`): rejects `OpaqueSubterm (tag=10)` and any constant/struct `>= customIndConstIdBase`.
 * `mode = 1` (`VALID_IND_APP`): verifies `Expr.mkApps (.const indId indUlst) (paramBVars ++ idxArgs)`
   with `IND_FREE` indices and exact parameter de Bruijn indices at `depth`.
@@ -3134,7 +3134,7 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
     let w2 ← SP.or w1 (← SP.shl ht 36)
     let w3 ← SP.or w2 (← SP.shl dp 40)
     SP.or w3 (← SP.shl rm 52)
-  -- Open `E[exprIdx]` once (`0` sponges!):
+  -- Open `E[exprIdx]` once (`0` sponges):
   let ePtr ← SP.call one openEntId exprIdx bundlePtr
   let (ew, d1, kids, aux) ← SP.hashRead one ePtr
   let tag ← SP.and ew m8
@@ -3142,7 +3142,7 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
   let (ch3, d2) ← sp32 aux
   -- `mode = 0` (`IND_FREE`): ban `OpaqueSubterm (10)` and any const/proj `>= indId`
   -- (permits references to previously verified custom blocks `< indId` while forbidding
-  -- this block's own `indId`, `recId`, constructors, and any unapproved IDs `>= indId`!).
+  -- this block's own `indId`, `recId`, constructors, and any unapproved IDs `>= indId`).
   reqLtWhen m0 tag (← SP.const 10#64)
   let t3 ← SP.eq tag (← SP.const 3#64)
   let t4 ← SP.eq tag (← SP.const 4#64)
@@ -3181,7 +3181,7 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
   let _ ← SP.call m2Plain selfId (← mkArg exprIdx z z z z) ctxPtr
   let m2Pi ← SP.and m2Rec t6
   let m2App ← SP.and m2Rec (← SP.not t6)
-  -- Arrow domain MUST be `IND_FREE` (rejects `(Bad -> False) -> Bad`!)
+  -- Arrow domain MUST be `IND_FREE` (rejects `(Bad -> False) -> Bad`)
   let _ ← SP.call m2Pi selfId (← mkArg ch1 z z z z) ctxPtr
   reqLtWhen m2Pi depth (← SP.const 4095#64)
   let piSub ← SP.call m2Pi selfId (← mkArg ch2 (← SP.const 2#64) one (← SP.addK depth 1#64) z) ctxPtr
@@ -3374,7 +3374,7 @@ def zlIndCheckCtorSrc : SemSrc := SP.region 19 "ind_check_ctor" 1 do
   let resPosArg0 ← SP.or (← SP.or (← SP.or curExpr (← SP.shl one 32)) (← SP.shl mR 40))
     (← SP.shl (← SP.add np ni) 52)
   let _ ← SP.call p1Done posId resPosArg0 ctxPtr
-  -- `phase = 2` (`ABS_CHAIN`): `ctorRecPtr` holds `targetDom`, `recOrLink` holds `openLinkPtr`!
+  -- `phase = 2` (`ABS_CHAIN`): `ctorRecPtr` holds `targetDom`, `recOrLink` holds `openLinkPtr`.
   let p2Done ← SP.and p2 (← SP.eq curCtxCutId emptyC)
   let p2Step ← SP.and p2 (← SP.not (← SP.eq curCtxCutId emptyC))
   reqEqWhen p2Done curExpr ctorRecPtr
@@ -3404,7 +3404,7 @@ def zlIndCheckCtorSrc : SemSrc := SP.region 19 "ind_check_ctor" 1 do
   SP.mux p0 (← SP.mux p0Step p0Rec p0ToP1) (← SP.mux p1 (← SP.mux p1Step p1Rec flags) one)
 
 /-- **`R_20: ind_check_minor_rhs`** (`cost = 1`, **0 sponges, 0 muls**):
-Verifies ONE constructor `r`'s canonical minor premise type (`sub = 0, 1`) AND canonical
+Verifies ONE constructor `r`'s canonical minor premise type (`sub = 0, 1`) and canonical
 `RecRuleSchema` `ι`-reduction RHS (`sub = 2`), plus reusable consecutive-`bvar` application spine
 peeler (`sub = 3`). -/
 def zlIndCheckMinorRhsSrc : SemSrc := SP.region 20 "ind_check_minor_rhs" 1 do
@@ -3447,7 +3447,7 @@ def zlIndCheckMinorRhsSrc : SemSrc := SP.region 20 "ind_check_minor_rhs" 1 do
     let w1 ← SP.or (← SP.and e m32) (← SP.shl iv 32)
     let w2 ← SP.or w1 (← SP.shl sb 48)
     SP.or w2 (← SP.shl ax 56)
-  -- `sub = 3` (`PEEL_BVAR_SPINE`): peel `idx` args `[bvar (start + idx - 1) .. bvar start]` (`start = rAndAux`), return head `exprIdx`!
+  -- `sub = 3` (`PEEL_BVAR_SPINE`): peel `idx` args `[bvar (start + idx - 1) .. bvar start]` (`start = rAndAux`), return head `exprIdx`.
   let s3Step ← SP.and s3 (← SP.neZero idx)
   let eS3 ← SP.call s3Step openEntId curExpr bundlePtr
   let (mS3, _, kS3, _) ← SP.hashRead s3Step eS3
@@ -3533,7 +3533,7 @@ def zlIndCheckMinorRhsSrc : SemSrc := SP.region 20 "ind_check_minor_rhs" 1 do
   let chUlst ← SP.shr auxCH 32
   let chUDiff ← SP.and s1Done (← SP.not (← SP.eq chUlst indUlst))
   let _ ← SP.call chUDiff lvlEqId (← pk32 chUlst indUlst) bundlePtr
-  -- `sub = 2` (`CHECK_RHS_LAM_AND_BODY`): `aux8 = 0` peels `idx` `Lam`s; `aux8 = 1` peels `idx` `ihVal`s + `mR` fields + checks `minor_r` head!
+  -- `sub = 2` (`CHECK_RHS_LAM_AND_BODY`): `aux8 = 0` peels `idx` `Lam`s; `aux8 = 1` peels `idx` `ihVal`s + `mR` fields + checks `minor_r` head.
   let s2Lam ← SP.and s2 (← SP.isZero aux8)
   let s2LamStep ← SP.and s2Lam (← SP.neZero idx)
   let s2LamDone ← SP.and s2Lam (← SP.isZero idx)
@@ -3586,7 +3586,7 @@ def zlIndCheckMinorRhsSrc : SemSrc := SP.region 20 "ind_check_minor_rhs" 1 do
 /-- **`R_21: ind_check_rec_inst`** (`cost = 1`):
 Checks one closed recursor instantiation (`smallOnly` guard via `R_17`, canonical `recType`,
 calls `R_20` for every constructor's minor premise & `RecRuleSchema` `ι`-rule, and verifies all
-`1 + K` synthesized `DOM_ENV_LEAF` entries in `deltaLeavesArr`!). -/
+`1 + K` synthesized `DOM_ENV_LEAF` entries in `deltaLeavesArr`). -/
 def zlIndCheckRecInstSrc : SemSrc := SP.region 21 "ind_check_rec_inst" 1 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
@@ -3624,7 +3624,7 @@ def zlIndCheckRecInstSrc : SemSrc := SP.region 21 "ind_check_rec_inst" 1 do
   reqMask (← SP.or (← SP.or ph0 ph1) ph2)
   let mkA0 (e iv ph : Nat) : SP Nat := do
     SP.or (← SP.or (← SP.and e m32) (← SP.shl iv 32)) (← SP.shl ph 48)
-  -- `phase = 0` (`ENTRY`): enforce `smallOnly` guard, verify `recType` closed & leaf hash, transition to `phase = 1`!
+  -- `phase = 0` (`ENTRY`): enforce `smallOnly` guard, verify `recType` closed & leaf hash, transition to `phase = 1`.
   let swMot ← SP.call ph0 swarId motiveLvlIdx bundlePtr
   let (motLo, motHi, _, _) ← SP.hashRead ph0 swMot
   let motIsZero ← SP.isZero (← SP.or motLo motHi)
@@ -3813,8 +3813,8 @@ def zlIndMerkleFoldSrc : SemSrc := SP.region 22 "ind_merkle_fold" 1 do
 
 /-- **`R_23: custom_ind_root`** (`cost = 2`, **0 muls**):
 End-to-end entry region for `ZoleanEntryMode::CustomInductive` (`mode_flag = 2`):
-1. Authenticates verifier's 48B `baseEnvRoot` (`0` pre-trusted custom inductive entries!);
-2. Builds `tmpMerkleRoot = baseEnv ∪ {indId : indType}` (`0` ctors, `0` recursor!) and certifies
+1. Authenticates verifier's 48B `baseEnvRoot` (`0` pre-trusted custom inductive entries);
+2. Builds `tmpMerkleRoot = baseEnv ∪ {indId : indType}` (`0` ctors, `0` recursor) and certifies
    `tmpBundle` via `R_4`;
 3. Checks `indId >= customIndConstIdBase`, strict ID monotonicity `indId < recId < ctor_0 < ...`,
    `indType` closed & `IND_FREE` & well-sorted, SWAR `(resLo, resHi)` via `R_17`;
@@ -3825,7 +3825,7 @@ End-to-end entry region for `ZoleanEntryMode::CustomInductive` (`mode_flag = 2`)
 6. Folds `deltaMerkleRoot` + lifts `(baseMerkleRoot, deltaMerkleRoot)` via `R_22` to synthesize
    `extMerkleRoot`, verifies `extBundle` matches `extMerkleRoot` bit-for-bit;
 7. Calls `R_0: zklean_root` on `(extHdrPtr, 2#64)` to verify the theorem proof in `extEnv`,
-   folds bus ports via `R_3`, and settles against `baseEnvRoot` (`mode_flag = 2`)! -/
+   folds bus ports via `R_3`, and settles against `baseEnvRoot` (`mode_flag = 2`). -/
 def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
@@ -3882,7 +3882,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let _ ← SP.call wStep selfId (← pk32 bodyW (← SP.addK wIdx 1#64)) modeArg
   reqEqWhen wDone (← SP.and mW m8) two
   reqEqWhen wDone (← SP.shr auxW 32) wURes
-  -- Helper `isCtorLoop` (`loopKind = 1`): iterates `r = 0..K-1`, checking strict ID monotonicity, `R_19`, and ctor `DOM_ENV_LEAF`!
+  -- Helper `isCtorLoop` (`loopKind = 1`): iterates `r = 0..K-1`, checking strict ID monotonicity, `R_19`, and ctor `DOM_ENV_LEAF`.
   -- `arg0 = r | (allPropSoFar << 32)`, `arg1 = 1 | (cLoopSt << 8)` where `cLoopSt = (ctxPtr, deltaLeavesArr, prevId, indNumUs)`
   let cLoopSt ← SP.shr modeArg 8
   let (clCtx, clDeltaArr, clPrevId, clNumUs) ← SP.hashRead isCtorLoop cLoopSt
@@ -3923,7 +3923,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let clRec ← SP.call clStep selfId (← pk32 (← SP.addK clR 1#64) nextAP)
     (← SP.or one (← SP.shl nextCLSt 8))
   let clOut ← SP.mux clStep clRec clAllProp
-  -- Helper `isRecLoop` (`loopKind = 2`): iterates `u = 0..nRecInsts-1`, calling `R_21`!
+  -- Helper `isRecLoop` (`loopKind = 2`): iterates `u = 0..nRecInsts-1`, calling `R_21`.
   -- `arg0 = u | (leafOff << 32)`, `arg1 = 2 | (rLoopSt << 8)` where `rLoopSt = (ctxPtr, recInstsArr, deltaLeavesArr, nRecInsts_K)`
   let rLoopSt ← SP.shr modeArg 8
   let (rlCtx, rlInstsArr, rlDeltaArr, rlMeta) ← SP.hashRead isRecLoop rLoopSt
@@ -3969,9 +3969,9 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   reqLtWhen isEntry indId recId
   reqWhen isEntry (← leM indNumLParams (← SP.const 3#64))
   -- 3. Certify `tmpBundle` (`lvlCertArr`, `exprCertArr`, `cutCertArr`) via `R_4`, FIRST verifying
-  --    `tmpBundle` Merkle root = `hashPair(baseMerkleRoot, lift(tmpIndLeaf, 0 -> baseDepth))`!
+  --    `tmpBundle` Merkle root = `hashPair(baseMerkleRoot, lift(tmpIndLeaf, 0 -> baseDepth))`.
   --    Note: we certify `lvlCertArr` and `exprCertArr` first so `E[indTypeIdx]` is certified,
-  --    while `tmpBundle` has ZERO ctors/rec/RecRuleSchema — only `baseEnv` + `indId : indType`!
+  --    while `tmpBundle` has zero ctors/rec/RecRuleSchema — only `baseEnv` + `indId : indType`.
   let (tmpDepths, tmpCounts) ← SP.consRead isEntry (← SP.addK tmpBundlePtr 10#64)
   let tmpEnvDepth ← SP.and tmpDepths m8
   let tmpLvlD ← SP.and (← SP.shr tmpDepths 8) m8
@@ -3989,7 +3989,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   reqWhen isEntry (← SP.neZero tmpNE)
   let _ ← SP.call (← SP.and isEntry (← SP.neZero tmpNL)) buildId (← SP.shl tmpLvlD 8) tmpBundlePtr
   let _ ← SP.call isEntry buildId (← SP.or one (← SP.shl tmpExprD 8)) tmpBundlePtr
-  -- Open certified `E[indTypeIdx]` to compute exact `tmpIndLeaf`, pin `tmpBundle[0..3]`, THEN certify `cutCertArr`!
+  -- Open certified `E[indTypeIdx]` to compute exact `tmpIndLeaf`, pin `tmpBundle[0..3]`, then certify `cutCertArr`.
   let eInd ← SP.call isEntry openEntId indTypeIdx tmpBundlePtr
   let (mInd, _) ← SP.consRead isEntry eInd
   reqEqWhen isEntry (← SP.shr mInd 16) z
@@ -4026,7 +4026,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let tNlPtr ← SP.hashAlloc tmpHasNat tNl.1 tNl.2.1 tNl.2.2.1 tNl.2.2.2
   let tNatReq ← SP.hashAlloc tmpHasNat (← SP.or tmpEnvDepth (← SP.shl tNatIdx 16)) tNatPath tmpBundlePtr z
   let _ ← SP.call tmpHasNat two tNlPtr tNatReq
-  -- NOW certify `tmpBundle`'s `cutCertArr` against the pinned `tmpMerkleRoot` (`baseEnv ∪ {indId}`)!
+  -- Now certify `tmpBundle`'s `cutCertArr` against the pinned `tmpMerkleRoot` (`baseEnv ∪ {indId}`).
   let _ ← SP.call (← SP.and isEntry (← SP.neZero tmpNCut)) buildId (← SP.or two (← SP.shl tmpCutD 8)) tmpBundlePtr
   -- Check `deltaLeavesArr[0]` equals `tmpIndLeaf`:
   let (_, expDelta0Ptr) ← SP.consRead isEntry deltaLeavesArr
@@ -4062,11 +4062,11 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let rlInitSt ← SP.hashAlloc isEntry ctxPtr recInstsArr deltaLeavesArr (← pk32 nRecInsts numCtors)
   let _ ← SP.call isEntry selfId (← pk32 z (← SP.addK numCtors 1#64)) (← SP.or two (← SP.shl rlInitSt 8))
   -- 7. Verify `deltaCount`, fold `deltaMerkleRoot`, lift `base` & `delta` to `dHalf = max(baseDepth, deltaDepth)`,
-  --    compute `extMerkleRoot = hashPair(liftedBase, liftedDelta)`, and pin `extBundle`!
+  --    compute `extMerkleRoot = hashPair(liftedBase, liftedDelta)`, and pin `extBundle`.
   let deltaDepth ← SP.and deltaDepthCnt m16
   let deltaCount ← SP.shr deltaDepthCnt 16
   -- `deltaCount == 1 + K + nRecInsts * (1 + K)` checked without `SP.mul` (since `nRecInsts <= 4` in practice,
-  -- or verify `nRecInsts ∈ 0..4` via repeated add!):
+  -- or verify `nRecInsts ∈ 0..4` via repeated add):
   reqWhen isEntry (← leM nRecInsts (← SP.const 4#64))
   let stride ← SP.addK numCtors 1#64
   let r0 ← SP.isZero nRecInsts
@@ -4092,7 +4092,7 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   let lb ← SP.hashRead isEntry liftedBasePtr
   let ld ← SP.hashRead isEntry liftedDeltaPtr
   let extMerkle ← h8 isEntry lb.1 lb.2.1 lb.2.2.1 lb.2.2.2 ld.1 ld.2.1 ld.2.2.1 ld.2.2.2
-  -- Verify `extHdrPtr`'s `extBundle` matches `extMerkle`, `extDepth = dHalf + 1`, and `goalHash48`!
+  -- Verify `extHdrPtr`'s `extBundle` matches `extMerkle`, `extDepth = dHalf + 1`, and `goalHash48`.
   let (_, _, _, extBundlePtr) ← SP.hashRead isEntry (← SP.addK extHdrPtr 2#64)
   let extGhLo ← SP.hashRead isEntry (← SP.addK extHdrPtr 4#64)
   let (eGh4, eGh5, _, _) ← SP.hashRead isEntry (← SP.addK extHdrPtr 6#64)
@@ -4102,9 +4102,9 @@ def zlCustomIndRootSrc : SemSrc := SP.region 23 "custom_ind_root" 2 do
   reqHashEqWhen isEntry extMerkle (← SP.hashRead isEntry extBundlePtr)
   let (extDepths, extCounts) ← SP.consRead isEntry (← SP.addK extBundlePtr 10#64)
   reqEqWhen isEntry (← SP.and extDepths m8) (← SP.addK dHalf 1#64)
-  -- 8. Run `R_0: zklean_root` on `(extHdrPtr, 2#64)` in the SAME `sem_vm` transaction!
+  -- 8. Run `R_0: zklean_root` on `(extHdrPtr, 2#64)` in the same `sem_vm` transaction.
   let _ ← SP.call isEntry rootId extHdrPtr two
-  -- 9. Fold `bus_ports` (matching `extBundle`!) and settle against verifier's `baseEnvRoot` (`mode_flag = 2`)!
+  -- 9. Fold `bus_ports` (matching `extBundle`) and settle against verifier's `baseEnvRoot` (`mode_flag = 2`).
   let (nBusPorts, busPortArr) ← sp32 busInfoWord
   let extNPorts ← SP.shr extCounts 48
   reqEqWhen isEntry nBusPorts extNPorts
@@ -4148,8 +4148,8 @@ private def isHashOp : SOp → Bool
 
 /-- **Zero-Multiplier & Zero-AST-Rehashing Guarantee (`indCheckRegions_costs_and_zero_muls`):**
 Every region in `R_17 .. R_23` satisfies `1 ≤ cost < 2^64` and contains zero `mul`/`block` ops,
-AND all four AST/level/positivity/recursor walking regions (`R_17 .. R_20`) execute **0 sponge
-hashes** (zero AST re-hashing over `exprCertArr` / `lvlCertArr`)! -/
+and all four AST/level/positivity/recursor walking regions (`R_17 .. R_20`) execute **0 sponge
+hashes** (zero AST re-hashing over `exprCertArr` / `lvlCertArr`). -/
 theorem indCheckRegions_costs_and_zero_muls :
     (∀ s ∈ indCheckSemBookRegions, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 ∧ s.ops.any isMulOrBlockOp = false) ∧
     zlIndSwarLvlSrc.ops.any isHashOp = false ∧

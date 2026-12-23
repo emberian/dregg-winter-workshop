@@ -5,12 +5,12 @@ import PanZk.Bushel.ClassKit
 
 A program of the class kit binds words before its guards (`Kit.PArm.lets`): bound word `j` is the
 value of its expression in the environment with the words before it. This file writes those
-bound words xs a small program (`M`: from the slot of its first word, the expressions it binds and
+bound words as a small program (`M`: from the slot of its first word, the expressions it binds and
 its result), and proves what each piece computes once, for every environment, by its effect on
 the final environment `E` (`Sat`: every bound slot of `E` holds its expression's value in `E`).
 
 `bound_sat`: binding well-scoped words in an environment gives such an `E`, which keeps the
-environment xs its prefix. `Holds E m Q`: whenever `E` satisfies the words `m` binds, its result
+environment as its prefix. `Holds E m Q`: whenever `E` satisfies the words `m` binds, its result
 meets `Q`; it composes along `do` (`Holds.bind'`, `Holds.emit_bind`).
 
 The pieces, each with its exact statement over the numbers the words stand for:
@@ -120,7 +120,7 @@ private theorem getD_append_left (e t : List W) (i : Nat) (h : i < e.length) :
     (e ++ t).getD i 0 = e.getD i 0 := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
 
-/-- Binding keeps the environment xs a prefix. -/
+/-- Binding keeps the environment as a prefix. -/
 theorem bound_prefix : ∀ (ls : List BExp) (e : List W), ∃ t, Kit.bound ls e = e ++ t
   | [], e => ⟨[], by simp [Kit.bound]⟩
   | x :: r, e => by
@@ -559,17 +559,17 @@ theorem addL_spec (E : List W) :
       _ = nv E a + 2 ^ 64 * valL E xs + (nv E b + 2 ^ 64 * valL E ys) + nv E c := by
         rw [Nat.mul_add, Nat.mul_add]; omega
 
-/-- Equal numbers, xs a bit. -/
+/-- Equal numbers, as a bit. -/
 def eqL : List BExp → List BExp → BExp
   | a :: xs, b :: ys => .and (.cmp .Equal a b) (eqL xs ys)
   | _, _ => .lit 1
 
-/-- `xs < ys` xs numbers, xs a bit. -/
+/-- `xs < ys` as numbers, as a bit. -/
 def ltL : List BExp → List BExp → BExp
   | a :: xs, b :: ys => .or (ltL xs ys) (.and (eqL xs ys) (.cmp .Lower a b))
   | _, _ => .lit 0
 
-/-- `xs ≤ ys` xs numbers, xs a bit. -/
+/-- `xs ≤ ys` as numbers, as a bit. -/
 def leL (xs ys : List BExp) : BExp := .xor (ltL ys xs) (.lit 1)
 
 theorem eqL_eval (E : List W) : ∀ (xs ys : List BExp), xs.length = ys.length →

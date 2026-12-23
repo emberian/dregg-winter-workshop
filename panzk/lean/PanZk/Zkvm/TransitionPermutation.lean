@@ -6,7 +6,7 @@ reads [i, i+4) and writes i+4. Its three surviving registers become the
 next input by sharing word indices. Each nonlinear round costs one AND row.
 
 From panzk/lean, regenerate the descriptor with
-`lake env lean -j2 --run PanZk/Zkvm/TransitionPermutation.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+`lake exe transition-permutation-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
 -/
 
 namespace PanZk.Zkvm.TransitionPermutation

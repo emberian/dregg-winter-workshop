@@ -18,8 +18,8 @@ the `logit`; the verdict is `suspicious` when it is positive. All weights are in
 
 `screenCircuit m` has the weights of `m` as constants, so its verifying key commits to them. Its public words are the
 claim's digest (which no row reads: the proof is bound to it), the withdrawal and the verdict. The circuit hashes
-nothing: the contract that asks for the proof opens the digest itself, for a Keccak permutation costs it 100 gas and
-the circuit 600 rows. Every private word and the verdict is defined by one row from earlier words, so a prover
+nothing: the contract that asks for the proof opens the digest itself, for one Keccak permutation costs the contract
+100 gas and would cost the circuit 600 rows (24 rounds of 25). Every private word and the verdict is defined by one row from earlier words, so a prover
 computes the trace by running the rows in order. `screen_sound`: a satisfied circuit's verdict is the model's.
 -/
 
@@ -62,7 +62,7 @@ structure Withdrawal where
   /-- Units of `2^40` wei. -/
   amount : BitVec 64
   balance : BitVec 64
-  /-- All ones for a recipient not seen before, else zero. -/
+  /-- All ones for a recipient not seen before, else zero. The model reads bit 63 of it. -/
   isNew : BitVec 64
   deriving DecidableEq, Repr
 
@@ -96,15 +96,6 @@ def outDot : List Digits → List Int → Int
   | _, _ => 0
 
 def logit (m : Model) (x : Withdrawal) : Int := outDot m.out (units m x) + m.bias
-
-def numbered {α : Type} (f : α → List Int) (l : List α) : List Int := (l.length : Int) :: l.flatMap f
-
-/-- Every number of the model, each list behind its length: what a commitment to the weights hashes. -/
-def Model.numbers (m : Model) : List Int :=
-  numbered (numbered fun s : Fin 4 => [(s.val : Int)]) m.drain ++ numbered (fun t : Nat => [(t : Int)]) m.sizes ++
-    numbered (fun s : Fin 63 => [(s.val : Int)]) m.hashMul ++ numbered (fun b : Fin 64 => [(b.val : Int)]) m.hashBits ++
-    numbered (fun u : List Int × Int => numbered (fun z : Int => [z]) u.1 ++ [u.2]) m.hidden ++
-    numbered (numbered fun d : Bool × Fin 32 => [(d.1.toNat : Int), (d.2.val : Int)]) m.out ++ [m.bias]
 
 /-- `1` clean (" safe"), `2` suspicious (" fraud"). -/
 def verdict (m : Model) (x : Withdrawal) : Nat := if 0 < logit m x then 2 else 1
@@ -735,11 +726,6 @@ theorem logitW_pub (m : Model) (p : Pub) (s : SlabSt) : ((logitW m p).run s).2.p
     · intro t s; rfl
   · intro b s; unfold bitW; simp only [SlabM.run_bind, SlabM.run_pure]; exact asWord_pub _ _
   · intro u s; unfold unitW; simp only [SlabM.run_bind]; show ((Opd.asWord _).run _).2.pubIoRev = _; rw [asWord_pub, dotW_pub]
-
-/-- What a satisfied circuit says: its public words are a digest, a withdrawal and the model's verdict on it. -/
-structure Screened (m : Model) (pub : List (BitVec 64)) : Prop where
-  ex : ∃ (d : List (BitVec 64)) (x : Withdrawal), d.length = 4 ∧
-    pub = d ++ x.words ++ [BitVec.ofNat 64 (verdict m x)]
 
 theorem screen_pub (m : Model) (w : Nat → BitVec 64) (s : SlabSt) : let q := (screen m).run s
     (q.2.pubIoRev.reverse).map w = (s.pubIoRev.reverse).map w ++ (q.1.1.digest.vals w ++ (q.1.1.read w).words ++ [q.1.2.val w]) := by

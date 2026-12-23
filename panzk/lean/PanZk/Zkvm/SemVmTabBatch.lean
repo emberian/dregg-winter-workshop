@@ -20,7 +20,7 @@ cells cross from call to call as carried words of adjacent lanes, and the last l
   `(root_ptr, [accepted, asset, delta])`. A batch of one runs region `0` alone.
 * **The operations are the prover's.** They are read from the arena and appear in no public word:
   the statement names the context they were made under, the two roots, their number and the
-  totals. `tabBatch_root` says some list of `n` operations with known tags takes the opened cells
+  totals. `tab_batch_sound` (`SemVmTabBatchSound`) says some list of `n` operations with known tags takes the opened cells
   to the committed ones.
 * **`runW`, `aggW`**: the fold of `SemVmTabTurn.tabStepW` over operations and the totals of its
   outputs (`accepted` counts calls with reason `0`; `asset` is the OR of the calls' `dAsset`;

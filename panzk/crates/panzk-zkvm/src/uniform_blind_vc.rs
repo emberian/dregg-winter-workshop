@@ -1,8 +1,8 @@
-//! Pure-Keccak `UniformPlan` `BlindVC` + Zero-Hop-Leak `CapFold` (`SlabDsl`).
+//! A blinded credential and a folded capability chain in one circuit (`SlabDsl`).
 //!
 //! Single-source Lean 4 circuit (`PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`),
-//! emitted as `SLBC` v2 bytes ([`UNIFORM_BLIND_VC_SLBC`]) and proved/verified solely through
-//! `dsig_slab::slab_circuit` (`run_hidden` + `ZKU1`, zero Poseidon2):
+//! emitted as `SLBC` v2 bytes ([`UNIFORM_BLIND_VC_SLBC`]) and proved/verified through
+//! `dsig_slab::slab_circuit` (`run_hidden` + `ZKU1`):
 //!
 //! - **1-Block `TurboSHAKE256` Blinded Attribute Leaf** (`133 B <= 135 B`): binds
 //!   `(schema_id, issuer_epoch, issuer_pk_digest, attrs[0..6], holder_blind[0..3])` and authenticates
@@ -10,7 +10,7 @@
 //! - **Selective Disclosure + Range Predicate + Optional Scope Pseudonym**: reveals only attributes
 //!   enabled in `disclose_mask`, proves `range_lo <= attrs[0] <= range_hi` in zero knowledge, and
 //!   optionally derives a deterministic scope-bound pseudonym (`[0; 32]` in unlinkable fresh mode).
-//! - **Zero-Hop-Leak `CapFold` Delegation Attenuation**: folds `0..=UNIFORM_CAP_HOPS` masked
+//! - **Hidden-length `CapFold` Delegation Attenuation**: folds `0..=UNIFORM_CAP_HOPS` masked
 //!   attenuation hops against a 4-ary grant registry (`flag = 0` active, `flag = 1` revoked), hiding
 //!   intermediate holders, caveats, slots, paths, and exact hop count.
 //! - **Direct `DRGLINK/BUS/v1` Multi-ZKP Bus Port** (`134 B <= 135 B`): shares the exact
@@ -52,7 +52,7 @@ pub const UNIFORM_VC_PUB_WORDS: usize = 47;
 pub const UNIFORM_VC_KECCAK_SLOTS: usize = 4 + UNIFORM_CRED_DEPTH + UNIFORM_CAP_HOPS * (2 + UNIFORM_REG_DEPTH);
 /// Exact witness trace length of `uniformBlindVcCircuit 5 5 2`.
 pub const UNIFORM_VC_NUM_WORDS: usize = 7_943;
-/// Exact total AND-row count (`812` flat + `24 * 300` in 1 `UniformRowBlock`) of `uniformBlindVcCircuit 5 5 2`.
+/// Exact total AND-row count (`1,112` flat + `23 * 300` in 1 `UniformRowBlock`) of `uniformBlindVcCircuit 5 5 2`.
 pub const UNIFORM_VC_AND_ROWS: usize = 8_012;
 
 const HASH_DOMAIN: u8 = 0x1F;
@@ -238,7 +238,7 @@ pub fn quad_node_hash(c0: &[u8; 32], c1: &[u8; 32], c2: &[u8; 32], c3: &[u8; 32]
 }
 
 /// Salted 1-block (`134 B`) `DRGLINK/BUS/v1` multi-ZKP bus-port commitment matching Lean
-/// `vcBusCommit` and byte-identical to `dreggference_wire::coreceipt_flash::bus_port_commitment`!
+/// `vcBusCommit` and byte-identical to `dreggference_wire::coreceipt_flash::bus_port_commitment`.
 pub fn vc_bus_port_commit(
     bus_schema: u64,
     attr_leaf: &[u8; 32],
@@ -1726,7 +1726,7 @@ mod tests {
     #[test]
     fn lean_slbc_witness_satisfies_every_hop_count_zero_hop_leak_and_bus_port_parity() {
         let mut fx = setup_fixture();
-        // 0, 1, and 2 active hops all satisfy Lean's exact SLBC constraints!
+        // 0, 1, and 2 active hops all satisfy Lean's exact SLBC constraints.
         for hops in [
             vec![],
             vec![fx.mid_cap],
@@ -1738,7 +1738,7 @@ mod tests {
             assert_eq!(st.disclosed_attrs, [25, 0, 100, 0, 1337, 0]);
         }
 
-        // Unlinkable fresh mode (scope = None, bus_link = None): zero scope_tag & zero bus_port_commit!
+        // Unlinkable fresh mode (scope = None, bus_link = None): zero scope_tag & zero bus_port_commit.
         let wit_fresh = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], false, false);
         let (tr_f, st_f) = fx.circuit.witness(&wit_fresh, &fx.registry).unwrap();
         fx.circuit.check(&st_f, &tr_f).unwrap();
@@ -1746,7 +1746,7 @@ mod tests {
         assert_eq!(st_f.bus_port_commit, [0u8; 32]);
 
         // Zero-hop-leak check: a 1-hop direct grant from root -> leaf with identical caveats produces
-        // the EXACT same 47-word public statement as the 2-hop chain root -> mid -> leaf!
+        // the same 47-word public statement as the 2-hop chain root -> mid -> leaf.
         let direct_leaf = UniformCapRecord::child_of(
             &fx.root_cap,
             fx.leaf_signer.party_id(),
@@ -1763,7 +1763,7 @@ mod tests {
         fx.circuit.check(&st_1hop, &tr_1hop).unwrap();
         assert_eq!(st_1hop.pub_io(), st_2hop.pub_io(), "hop count must not leak into public statement");
 
-        // Direct DRGLINK/BUS/v1 byte-for-byte parity with `dreggference_wire::coreceipt_flash::bus_port_commitment`!
+        // Direct DRGLINK/BUS/v1 byte-for-byte parity with `dreggference_wire::coreceipt_flash::bus_port_commitment`.
         let attr_leaf = vc_attr_leaf(
             fx.schema_id,
             fx.issuer_epoch,
@@ -1783,14 +1783,14 @@ mod tests {
     #[test]
     fn negative_teeth_caveat_escalation_revocation_and_range_violation_refused() {
         let mut fx = setup_fixture();
-        // 1. Caveat escalation in budget / ops / expiry refused both at registry admission and in-circuit!
+        // 1. Caveat escalation in budget / ops / expiry refused both at registry admission and in-circuit.
         let bad_budget = UniformCapRecord::child_of(&fx.mid_cap, fx.leaf_signer.party_id(), 200, 5_001, 800, OPS_READ, [9, 9]);
         let sig_b = UniformCapRegistry::sign_grant(&mut fx.mid_signer, &bad_budget).unwrap();
         assert_eq!(
             fx.registry.admit(&fx.mid_cap, &bad_budget, &fx.mid_signer.verifier_key(), &sig_b),
             Err(UniformBlindVcError::NotAttenuation(0))
         );
-        // Also tamper a valid witness's public eff_budget (+1) and verify Lean SLBC rejects it!
+        // Also tamper a valid witness's public eff_budget (+1) and verify Lean SLBC rejects it.
         let wit = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], true, true);
         let (trace, mut st_bad) = fx.circuit.witness(&wit, &fx.registry).unwrap();
         st_bad.eff_budget += 1;
@@ -1799,7 +1799,7 @@ mod tests {
         st_bad_ops.eff_ops |= 0b1000;
         assert!(fx.circuit.check(&st_bad_ops, &trace).is_err(), "escalated ops mask must fail SLBC constraints");
 
-        // 2. Range predicate violation refused!
+        // 2. Range predicate violation refused.
         let mut wit_range = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], false, false);
         wit_range.range_lo = 30; // attrs[0] = 25 < 30!
         assert_eq!(fx.circuit.witness(&wit_range, &fx.registry).unwrap_err(), UniformBlindVcError::RangeViolated);
@@ -1807,11 +1807,11 @@ mod tests {
         st_bad_range.range_lo = 30;
         assert!(fx.circuit.check(&st_bad_range, &trace).is_err(), "range violation must fail SLBC constraints");
 
-        // 3. Revocation invalidates presentation AND binds (registry_pre_root, slot, cap_id, grantor)!
+        // 3. Revocation invalidates presentation AND binds (registry_pre_root, slot, cap_id, grantor).
         let (slot, _) = fx.registry.slot_of(&fx.leaf_cap).unwrap();
         let rev_sig = fx.registry.sign_revoke(&mut fx.mid_signer, slot).unwrap();
 
-        // H4 tooth A: replaying a revocation signature after an unrelated registry update fails!
+        // H4 tooth A: replaying a revocation signature after an unrelated registry update fails.
         let mut moved_registry = fx.registry.clone();
         let sibling_cap = UniformCapRecord::child_of(&fx.mid_cap, fx.leaf_signer.party_id(), 200, 100, 800, OPS_READ, [99, 1]);
         let sig_sib = UniformCapRegistry::sign_grant(&mut fx.mid_signer, &sibling_cap).unwrap();
@@ -1823,7 +1823,7 @@ mod tests {
         );
 
         // H4 tooth B: replaying a slot's revocation signature in a rebuilt registry holding a different
-        // grant C' at the same slot index by the same grantor fails!
+        // grant C' at the same slot index by the same grantor fails.
         let mut rebuilt_registry = UniformCapRegistry::new();
         rebuilt_registry.add_root(fx.root_cap);
         let sig_mid2 = UniformCapRegistry::sign_grant(&mut fx.root_signer, &fx.mid_cap).unwrap();
@@ -1838,14 +1838,14 @@ mod tests {
             "revocation signature must not replay across slot reuse with a different cap_id"
         );
 
-        // M7 tooth: duplicate cap_id admission is rejected!
+        // M7 tooth: duplicate cap_id admission is rejected.
         let dup_sig = UniformCapRegistry::sign_grant(&mut fx.mid_signer, &fx.leaf_cap).unwrap();
         assert_eq!(
             fx.registry.admit(&fx.mid_cap, &fx.leaf_cap, &fx.mid_signer.verifier_key(), &dup_sig),
             Err(UniformBlindVcError::DuplicateCapId)
         );
 
-        // M6 tooth: `offset + budget >= 2^64` rejected everywhere without panic or wrapping!
+        // M6 tooth: `offset + budget >= 2^64` rejected everywhere without panic or wrapping.
         let ov_root = UniformCapRecord::root(fx.root_signer.party_id(), u64::MAX, 1, 1_000, OPS_ALL, [7, 7]);
         assert!(!ov_root.is_valid_interval());
         assert!(!ov_root.attenuates(&ov_root));
@@ -1857,7 +1857,7 @@ mod tests {
         wit_ov.root_cap = ov_root;
         assert_eq!(fx.circuit.witness(&wit_ov, &fx.registry).unwrap_err(), UniformBlindVcError::IntervalOverflow);
 
-        // M8 + L2 check: redacted Debug + bounded QuadMerkleTree depth!
+        // M8 + L2 check: redacted Debug + bounded QuadMerkleTree depth.
         let dbg_str = format!("{wit:?}");
         assert!(!dbg_str.contains("9001") && dbg_str.contains("<redacted>"));
         assert_eq!(QuadMerkleTree::try_new(64).unwrap_err(), UniformBlindVcError::TreeDepthOutOfRange);
@@ -2010,7 +2010,7 @@ mod tests {
             assert_eq!(verified.eff_ops, OPS_READ);
             assert_eq!(verified.disclosed_attrs, [25, 0, 100, 0, 1337, 0]);
 
-            // Boundary slot (`current_slot == eff_expiry == 800`) succeeds; expired (`801`) refused (H2)!
+            // Boundary slot (`current_slot == eff_expiry == 800`) succeeds; expired (`801`) refused (H2).
             assert!(
                 fx.circuit
                     .verify(&pres, &issuer_vk, &cred_root, fx.issuer_epoch, &cap_root, &reg_root, 800, ctx, profile)
@@ -2025,7 +2025,7 @@ mod tests {
                 })
             );
 
-            // Stale historical issuer root/epoch refused (H1)!
+            // Stale historical issuer root/epoch refused (H1).
             let mut next_tree = fx.cred_tree.clone();
             next_tree.set_leaf(fx.cred_slot, [0u8; 32]).unwrap(); // credential revoked in epoch 8!
             let new_cred_root = next_tree.root();
@@ -2043,7 +2043,7 @@ mod tests {
                 Err(UniformBlindVcError::CredRootMismatch)
             );
 
-            // Wrong context / wrong profile / wrong registry root all refused!
+            // Wrong context / wrong profile / wrong registry root all refused.
             assert!(
                 fx.circuit
                     .verify(&pres, &issuer_vk, &cred_root, fx.issuer_epoch, &cap_root, &reg_root, current_slot, b"wrong-ctx", profile)
@@ -2093,7 +2093,7 @@ mod tests {
         let ctx = b"dregg-blindvc-positive-lease-p2p";
         let era = fx.issuer_epoch; // era = 7
 
-        // Issue a 32-byte positive issuer era heartbeat valid for the single active era `[7, 7]`!
+        // Issue a 32-byte positive issuer era heartbeat valid for the single active era `[7, 7]`.
         let hb_era7 = IssuerEraHeartbeat::issue(
             &mut fx.issuer,
             era,
@@ -2104,7 +2104,7 @@ mod tests {
         .unwrap();
         assert_eq!(hb_era7.heartbeat_digest.len(), 32);
 
-        // Capability slot expiry (`800` slots) and heartbeat era expiry (`7` eras) stay in typed units!
+        // Capability slot expiry (`800` slots) and heartbeat era expiry (`7` eras) stay in typed units.
         let bounds = hb_era7.effective_lease_bounds(fx.leaf_cap.expiry);
         assert_eq!(bounds.slot_expiry, fx.leaf_cap.expiry);
         assert_eq!(bounds.era_expiry, era);
@@ -2123,7 +2123,7 @@ mod tests {
             .unwrap();
 
         // 1. 100% offline P2P verification succeeds during active era 7 with ONLY the 32-byte
-        //    pinned positive heartbeat and ZERO revocation list!
+        //    pinned positive heartbeat and no revocation list.
         let verified = fx
             .circuit
             .verify_with_era_lease(
@@ -2167,7 +2167,7 @@ mod tests {
             })
         );
 
-        // 3. Tampered 32-byte heartbeat pin is rejected!
+        // 3. Tampered 32-byte heartbeat pin is rejected.
         let mut wrong_pin = hb_era7.heartbeat_digest;
         wrong_pin[0] ^= 0xFF;
         assert_eq!(
@@ -2189,7 +2189,7 @@ mod tests {
         );
 
         // 4. Mid-era emergency revocation sits in Wheel-0 `MortalGapBucket` (`deadline = era + 1`):
-        //    immediately blocks presentation during era 7, then auto-evicts to `0` bytes at era 8!
+        //    immediately blocks presentation during era 7, then auto-evicts to `0` bytes at era 8.
         let mut wheel =
             EmergencyRevocationWheel::new(&issuer_vk, era, DEFAULT_EMERGENCY_REVOCATION_DEPTH).unwrap();
         assert_eq!(wheel.live_payload_bytes(), 0);
@@ -2217,10 +2217,10 @@ mod tests {
         wheel.admit_emergency_revoke(&ticket, &issuer_vk).unwrap();
         assert!(wheel.live_payload_bytes() > 0);
         assert!(wheel.is_revoked_in_current_era(&fx.leaf_signer.party_id()));
-        // Unrelated subject still gets a valid stateless non-membership GapWitness!
+        // Unrelated subject still gets a valid stateless non-membership GapWitness.
         assert!(wheel.witness_not_revoked(&[0xEE; 32]).unwrap().is_some());
 
-        // Presentation is now IMMEDIATELY blocked mid-era!
+        // Presentation is now IMMEDIATELY blocked mid-era.
         assert_eq!(
             fx.circuit.verify_with_era_lease(
                 &pres,
@@ -2239,14 +2239,14 @@ mod tests {
             Err(UniformBlindVcError::EmergencyRevoked { era })
         );
 
-        // Era ticks over `7 -> 8`: Wheel-0 emergency revocation bucket auto-evicts to `0` bytes!
+        // Era ticks over `7 -> 8`: Wheel-0 emergency revocation bucket auto-evicts to `0` bytes.
         let evicted = wheel.advance_era(era + 1).unwrap();
         assert_eq!(evicted, 1);
         assert_eq!(wheel.live_payload_bytes(), 0);
         assert_eq!(wheel.expired_retained_bytes(), 0);
 
         // Issuer publishes era-8 positive heartbeat with the revoked credential omitted from `cred_tree`:
-        // ZERO bytes retained in the revocation wheel, yet the old credential CANNOT resurrect!
+        // ZERO bytes retained in the revocation wheel, yet the old credential CANNOT resurrect.
         let mut era8_tree = fx.cred_tree.clone();
         era8_tree.set_leaf(fx.cred_slot, [0u8; 32]).unwrap();
         let hb_era8 = IssuerEraHeartbeat::issue(
@@ -2281,7 +2281,7 @@ mod tests {
         // 5. Negative multi-era resurrection test (`[7, 8]` era-7 revoke -> era-8 replay):
         //    Issuing a multi-era `[7, 8]` heartbeat is rejected outright, AND even a directly
         //    signed `[7, 8]` heartbeat crafted around `issue` is rejected at verification so the
-        //    wheel-evicted era-7 revocation can NEVER resurrect at era 8!
+        //    wheel-evicted era-7 revocation can NEVER resurrect at era 8.
         assert_eq!(
             IssuerEraHeartbeat::issue(
                 &mut fx.issuer,

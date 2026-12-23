@@ -39,7 +39,7 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
-/-! ## 1. Little-endian fixed-width integer codec (`leBytes` / `leNat`) & kernel-reducible ASCII -/
+/-! ## 1. Little-endian fixed-width integer codec (`leBytes` / `leValue`) & kernel-reducible ASCII -/
 
 /-- Kernel-reducible ASCII byte encoding of `s` (avoids opaque `String.toUTF8` extern in proofs). -/
 def asciiBytes (s : String) : List UInt8 :=
@@ -50,25 +50,12 @@ def leBytes : Nat → Nat → List UInt8
   | 0, _ => []
   | k + 1, n => UInt8.ofNat (n % 256) :: leBytes k (n / 256)
 
-/-- The natural number denoted by a little-endian byte list. -/
-def leNat : List UInt8 → Nat
-  | [] => 0
-  | b :: bs => b.toNat + 256 * leNat bs
-
 @[simp] theorem length_leBytes (k n : Nat) : (leBytes k n).length = k := by
   induction k generalizing n with
   | zero => rfl
   | succ k ih => simp [leBytes, ih]
 
-theorem leNat_lt (bs : List UInt8) : leNat bs < 256 ^ bs.length := by
-  induction bs with
-  | nil => decide
-  | cons b bs ih =>
-    have hb : b.toNat < 256 := UInt8.toNat_lt b
-    simp only [leNat, List.length_cons, Nat.pow_succ]
-    omega
-
-theorem leNat_leBytes (k n : Nat) (hn : n < 256 ^ k) : leNat (leBytes k n) = n := by
+theorem leValue_leBytes (k n : Nat) (hn : n < 256 ^ k) : leValue (leBytes k n) = n := by
   induction k generalizing n with
   | zero =>
     simp only [Nat.pow_zero] at hn
@@ -80,22 +67,22 @@ theorem leNat_leBytes (k n : Nat) (hn : n < 256 ^ k) : leNat (leBytes k n) = n :
     have hmod : (UInt8.ofNat (n % 256)).toNat = n % 256 := by
       rw [UInt8.toNat_ofNat']
       exact Nat.mod_eq_of_lt (by omega)
-    simp only [leBytes, leNat, hmod, ih (n / 256) hdiv]
+    simp only [leBytes, leValue, hmod, ih (n / 256) hdiv]
     omega
 
-theorem leBytes_leNat : ∀ (bs : List UInt8), leBytes bs.length (leNat bs) = bs
+theorem leBytes_leValue : ∀ (bs : List UInt8), leBytes bs.length (leValue bs) = bs
   | [] => rfl
   | b :: bs => by
     have hb : b.toNat < 256 := UInt8.toNat_lt b
-    have hmod : (b.toNat + 256 * leNat bs) % 256 = b.toNat := by omega
-    have hdiv : (b.toNat + 256 * leNat bs) / 256 = leNat bs := by omega
+    have hmod : (b.toNat + 256 * leValue bs) % 256 = b.toNat := by omega
+    have hdiv : (b.toNat + 256 * leValue bs) / 256 = leValue bs := by omega
     have hcast : UInt8.ofNat b.toNat = b := UInt8.ofNat_toNat
-    simp only [List.length_cons, leBytes, leNat, hmod, hdiv, hcast, leBytes_leNat bs]
+    simp only [List.length_cons, leBytes, leValue, hmod, hdiv, hcast, leBytes_leValue bs]
 
 theorem leBytes_inj (k a b : Nat) (ha : a < 256 ^ k) (hb : b < 256 ^ k)
     (h : leBytes k a = leBytes k b) : a = b := by
-  have := congrArg leNat h
-  rw [leNat_leBytes k a ha, leNat_leBytes k b hb] at this
+  have := congrArg leValue h
+  rw [leValue_leBytes k a ha, leValue_leBytes k b hb] at this
   exact this
 
 theorem u32_lt_pow4 (x : UInt32) : x.toNat < 256 ^ 4 := by
@@ -554,12 +541,12 @@ def decodeTabVoucherBinding (bs : List UInt8) : Option TabVoucherBinding :=
       some {
         tabId := ⟨tid.toArray, by simp [tid, hlen]⟩
         allowanceId := ⟨aid.toArray, by simp [aid, hlen]⟩
-        tick := UInt32.ofNat (leNat tk)
+        tick := UInt32.ofNat (leValue tk)
         preimage := ⟨pre.toArray, by simp [pre, hlen]⟩
         chainId := ⟨cid.toArray, by simp [cid, hlen]⟩
         payRoot := ⟨pr.toArray, by simp [pr, hlen]⟩
-        maxTicks := UInt32.ofNat (leNat mt)
-        unitPrice := UInt64.ofNat (leNat up)
+        maxTicks := UInt32.ofNat (leValue mt)
+        unitPrice := UInt64.ofNat (leValue up)
       }
     else none
   else none
@@ -644,12 +631,12 @@ theorem decodeTabVoucherBinding_encodeTabVoucherBinding (v : TabVoucherBinding) 
       simp [pfx, encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
     exact drop_take_mid pfx _ [] 176 8 (by simp [pfx, Vector.length_toList]) (length_leBytes 8 _)
-  have htkVal : UInt32.ofNat (leNat (leBytes 4 v.tick.toNat)) = v.tick := by
-    rw [leNat_leBytes 4 v.tick.toNat (u32_lt_pow4 v.tick), UInt32.ofNat_toNat]
-  have hmtVal : UInt32.ofNat (leNat (leBytes 4 v.maxTicks.toNat)) = v.maxTicks := by
-    rw [leNat_leBytes 4 v.maxTicks.toNat (u32_lt_pow4 v.maxTicks), UInt32.ofNat_toNat]
-  have hupVal : UInt64.ofNat (leNat (leBytes 8 v.unitPrice.toNat)) = v.unitPrice := by
-    rw [leNat_leBytes 8 v.unitPrice.toNat (u64_lt_pow8 v.unitPrice), UInt64.ofNat_toNat]
+  have htkVal : UInt32.ofNat (leValue (leBytes 4 v.tick.toNat)) = v.tick := by
+    rw [leValue_leBytes 4 v.tick.toNat (u32_lt_pow4 v.tick), UInt32.ofNat_toNat]
+  have hmtVal : UInt32.ofNat (leValue (leBytes 4 v.maxTicks.toNat)) = v.maxTicks := by
+    rw [leValue_leBytes 4 v.maxTicks.toNat (u32_lt_pow4 v.maxTicks), UInt32.ofNat_toNat]
+  have hupVal : UInt64.ofNat (leValue (leBytes 8 v.unitPrice.toNat)) = v.unitPrice := by
+    rw [leValue_leBytes 8 v.unitPrice.toNat (u64_lt_pow8 v.unitPrice), UInt64.ofNat_toNat]
   have hdomB : ((encodeTabVoucherBinding v).take 8 == tabVoucherMagic) = true := beq_iff_eq.mpr hdom
   simp only [decodeTabVoucherBinding, hlen, dite_true, hdomB, ite_true, Option.some.injEq]
   cases v with
@@ -724,27 +711,27 @@ theorem decodeTabVoucherBinding_iff (bs : List UInt8) (v : TabVoucherBinding) :
         have htkLen : tk.length = 4 := by simp [tk, hlen]
         have hmtLen : mt.length = 4 := by simp [mt, hlen]
         have hupLen : up.length = 8 := by simp [up, hlen]
-        have htkNat : (UInt32.ofNat (leNat tk)).toNat = leNat tk := by
-          have hlt : leNat tk < UInt32.size := by
-            have := leNat_lt tk
+        have htkNat : (UInt32.ofNat (leValue tk)).toNat = leValue tk := by
+          have hlt : leValue tk < UInt32.size := by
+            have := leValue_lt tk
             rw [htkLen] at this; exact this
           rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have hmtNat : (UInt32.ofNat (leNat mt)).toNat = leNat mt := by
-          have hlt : leNat mt < UInt32.size := by
-            have := leNat_lt mt
+        have hmtNat : (UInt32.ofNat (leValue mt)).toNat = leValue mt := by
+          have hlt : leValue mt < UInt32.size := by
+            have := leValue_lt mt
             rw [hmtLen] at this; exact this
           rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have hupNat : (UInt64.ofNat (leNat up)).toNat = leNat up := by
-          have hlt : leNat up < UInt64.size := by
-            have := leNat_lt up
+        have hupNat : (UInt64.ofNat (leValue up)).toNat = leValue up := by
+          have hlt : leValue up < UInt64.size := by
+            have := leValue_lt up
             rw [hupLen] at this; exact this
           rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have htkEq : leBytes 4 (UInt32.ofNat (leNat tk)).toNat = tk := by
-          rw [htkNat, ← htkLen]; exact leBytes_leNat tk
-        have hmtEq : leBytes 4 (UInt32.ofNat (leNat mt)).toNat = mt := by
-          rw [hmtNat, ← hmtLen]; exact leBytes_leNat mt
-        have hupEq : leBytes 8 (UInt64.ofNat (leNat up)).toNat = up := by
-          rw [hupNat, ← hupLen]; exact leBytes_leNat up
+        have htkEq : leBytes 4 (UInt32.ofNat (leValue tk)).toNat = tk := by
+          rw [htkNat, ← htkLen]; exact leBytes_leValue tk
+        have hmtEq : leBytes 4 (UInt32.ofNat (leValue mt)).toNat = mt := by
+          rw [hmtNat, ← hmtLen]; exact leBytes_leValue mt
+        have hupEq : leBytes 8 (UInt64.ofNat (leValue up)).toNat = up := by
+          rw [hupNat, ← hupLen]; exact leBytes_leValue up
         unfold encodeTabVoucherBinding
         simp only [Vector.toList_mk, show (bs.drop 72).take 4 = tk from rfl,
           show (bs.drop 172).take 4 = mt from rfl, show (bs.drop 176).take 8 = up from rfl,
@@ -1390,13 +1377,12 @@ theorem channel_salted_cross_channel_unlinkable
     · exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hqQ)
 
-/-- **NEGATIVE FLOOR CHECK 1: Unblinded commitment PROVABLY FAILS known-key hiding!**
-Under the EXACT SAME public adversary query `Qpub := [es256Template qx1 qy1]` (which `saltedCommit`
-hides with exact uniform count `|univ|` in `salted_commitment_exact_count_wi` above):
-1. EVERY oracle `H'` agreeing with `H` on `Qpub` fixes `unblindedCommit H' qx1 qy1 = H (es256Template qx1 qy1)`;
-2. Therefore, for ANY target digest `t ≠ unblindedCommit H qx1 qy1` (in particular `unblindedCommit H qx2 qy2`
-   for any non-colliding second key!), ZERO query-preserving oracles can witness-switch `(qx1, qy1)`
-   to `t` (`¬ ∃ H', (∀ q ∈ Qpub, H' q = H q) ∧ unblindedCommit H' qx1 qy1 = t`)! -/
+/-- **An unblinded commitment does not hide which key it commits to.** Under the public query `Qpub := [es256Template qx1 qy1]` (under which
+`saltedCommit` hides with the count `|univ|` in `salted_commitment_exact_count_wi` above):
+1. every oracle `H'` agreeing with `H` on `Qpub` fixes `unblindedCommit H' qx1 qy1 = H (es256Template qx1 qy1)`;
+2. so, for any target digest `t ≠ unblindedCommit H qx1 qy1` (in particular `unblindedCommit H qx2 qy2`
+   for any non-colliding second key), no oracle that agrees on `Qpub` takes `(qx1, qy1)` to `t`
+   (`¬ ∃ H', (∀ q ∈ Qpub, H' q = H q) ∧ unblindedCommit H' qx1 qy1 = t`). -/
 theorem unblinded_fails_known_key_hiding_floor
     {D : Type} (H : List UInt8 → D) (qx1 qy1 : Vector UInt8 32) (t : D)
     (hne : unblindedCommit H qx1 qy1 ≠ t) :
@@ -1426,14 +1412,14 @@ private def testScope1 : ChannelDelegationScope :=
 private def testScope2 : ChannelDelegationScope :=
   { channelId := ⟨Array.replicate 32 0xC2, by simp⟩, spendCap := 100000, expiryEpoch := 10 }
 
-/-- **NEGATIVE FLOOR CHECK 2: Unblinded & static-blind `DRGDEL01` commitments FAIL cross-channel
-unlinkability (advantage = 1) and known-key hiding!**
-1. Under `unblindedCommit H`, `linkDistinguisher` returns `true` for EVERY `(H, qx, qy)` across
+/-- **Unblinded commitments, and `DRGDEL01`'s with one blind for all channels, link a key's channels
+(advantage 1), and the unblinded ones do not hide the key.**
+1. Under `unblindedCommit H`, `linkDistinguisher` returns `true` for every `(H, qx, qy)` across
    any two channels, while returning `false` on any two non-colliding credentials (`unblindedCommit H
    qx1 qy1 ≠ unblindedCommit H qx2 qy2`, e.g., any collision-free hash or real `sha256`), giving
    linkability advantage `1`;
 2. Under static-blind `DRGDEL01` (`saltedCommit H qx qy rootBlind` reused across channels),
-   `linkDistinguisher` returns `true` unconditionally for EVERY `(H, qx, qy, rootBlind)`;
+   `linkDistinguisher` returns `true` for every `(H, qx, qy, rootBlind)`;
 3. Under `unblindedCommit H`, any single public query `es256Template qx1 qy1` makes witness
    switching to any non-colliding second key `(qx2, qy2)` impossible (and under `H = id` on
    concrete `(testQx1, testQy1)` vs `(testQx2, testQy2)` this holds unconditionally without any
@@ -1472,7 +1458,7 @@ Across any two distinct channel delegations `(pkChan1, epoch1, scope1) ≠ (pkCh
 2. The `137`-byte `channelBlindPreimage`s are strictly distinct even under the same `salt`;
 3. On the 768-bit `(qx, qy, e)` `MacLink` interface between the binary spine and `Circle-P256`,
    `reprogMasks` is an explicit involutive bijection with exact preimage count `1` for every
-   revealed 3-MAC tuple `ms ∈ Fmac^3`! -/
+   revealed 3-MAC tuple `ms ∈ Fmac^3`. -/
 theorem delegation_cross_channel_mac_hvzk
     {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hallMac : ∀ x : Fmac, x ∈ univMac)

@@ -1,7 +1,7 @@
 import PanZk.Zkvm.CycleJournal
 
 /-! Write the bytes of `CycleJournal.journalStep` and of its hash port. Run from panzk/lean:
-`lake env lean -M 8000 --run PanZk/Zkvm/CycleJournalEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`. -/
+`lake exe cycle-journal-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`. -/
 
 open PanZk.Zkvm.CycleJournal PanZk.Zkvm.WordCompile
 

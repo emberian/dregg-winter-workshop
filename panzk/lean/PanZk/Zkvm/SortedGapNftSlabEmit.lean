@@ -5,7 +5,7 @@ import PanZk.Zkvm.SortedGapNft
 /-!
 # `PanZk.Zkvm.SortedGapNftSlabEmit` — the sorted-gap nullifier tree as Lean-authored `SLBC`
 
-The word circuits that `panzk-zkvm/src/sorted_gap_nft.rs` proves a run-grouped batch insertion
+The word circuits that `dsig-v2/crates/dsig-sheetpan/src/sorted_gap_nft.rs` proves a run-grouped batch insertion
 with, authored as `SlabCircuit`s and pinned as `SLBC` bytes. Rust only composes them: it runs
 each circuit as a word coprocessor and links them by `Wiring` and by the hash channel.
 

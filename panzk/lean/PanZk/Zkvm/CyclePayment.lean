@@ -24,7 +24,7 @@ rows (every legal block has a satisfying trace) is not proved here. The
 Rust tests exhibit satisfying traces for the blocks they run.
 
 Regenerate from panzk/lean with
-`lake env lean -M 12000 --run PanZk/Zkvm/CyclePaymentEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+`lake exe cycle-payment-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
 -/
 
 namespace PanZk.Zkvm.CyclePayment

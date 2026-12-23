@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SortedGapNft
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Horizon-routed nullifiers on a power-of-two epoch ladder
@@ -123,8 +124,6 @@ theorem Chain.unique {a h : Nat} {bs : List Block} (hc : Chain a h bs) {e : Nat}
   | nil => intro b₁ hb; cases hb
   | cons b bs hs htail ih =>
     intro b₁ hb₁ b₂ hb₂ hc₁ hc₂
-    have later : ∀ b' ∈ bs, ¬ b'.Contains e → True := fun _ _ _ => trivial
-    clear later
     have hfar : ∀ b' ∈ bs, b'.Contains e → ¬ b.Contains e := by
       intro b' hb' hce hcb
       have := (htail.start_ge b' hb').1
@@ -914,5 +913,8 @@ theorem late_born_double_spend {Digest : Type} [DecidableEq Digest]
       have : a = 1 := by simp at h1 h2; omega
       subst this; simp [View.active]
     · intro i hi; simp [hc] at hi
+
+#assert_std_axioms cover_chain cover_length_le meeting_block_unique routed_unique_spend
+  history_unique_spends routed_complete genesis_spend_accepted late_born_double_spend
 
 end PanZk.Pool.RoutedNullifiers

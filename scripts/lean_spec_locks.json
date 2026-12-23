@@ -35,7 +35,7 @@
     "hfhss/lean/Hfhss/StreamReinsPire.lean": "955a9fdb23b9b77087ef56b7931322daf422d76c122a4a0498e5638e5c14f9bf",
     "hfhss/lean/Hfhss/StreamReinsPireGame.lean": "668d415971c2e87e94be0168bbd1ebf10194be97b98203a67fb3d9f181fa374d",
     "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
-    "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "73efa20a6f2b5439dc728c060f3336bc35b7cc08781a88f6e52f1ca0b4f9c0d4",
+    "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "7622d3e7a84458b32cd938580a6cafe33c8fd97d4b5c53abb4b07e1266881e1c",
     "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "485f3f0744e0d7e8c33c554860e1db598e1838f46fc46f7032552257cb339792",
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
     "panzk/lean/PanZk/Bushel/RefinementContract.lean": "0a2adfdfe7003583a3f915c0de1f14eaf66eeec2b986485e185a1edb285a76b9",

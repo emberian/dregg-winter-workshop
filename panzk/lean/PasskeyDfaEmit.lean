@@ -12,6 +12,8 @@ open PanZk.Passkey.ClientDataDfa
   rows: one per byte of the clientDataJSON and of its zero padding. With `--check` nothing is
   written and the file must already hold exactly those bytes. Prints the automaton's state and
   transition counts, the delta table's rows, the byte count and the pin.
+* `panzk-passkey-dfa-emit cdj-xorand [--check] LEN [FILE]`: print the automaton on `LEN` bytes
+  (at most `cdjMaxLen`) as XOR-AND rows, or with `--check` compare them with `FILE`.
 
 `cdjDescriptor_sound` says what a satisfying assignment of the descriptor proves. -/
 
@@ -43,7 +45,7 @@ def cdjXorAnd (len : Nat) : String :=
 def main (args : List String) : IO UInt32 := do
   if let ["cdj-xorand", len] := args then
     match len.toNat? with
-    | some n => if n ≤ cdjMaxLen then IO.print (cdjXorAnd n); return 0 else IO.eprintln "LEN must be at most 512"; return 2
+    | some n => if n ≤ cdjMaxLen then IO.print (cdjXorAnd n); return 0 else IO.eprintln s!"LEN must be at most {cdjMaxLen}"; return 2
     | none => IO.eprintln "LEN must be a natural number"; return 2
   if let ["cdj-xorand", "--check", len, path] := args then
     match len.toNat? with

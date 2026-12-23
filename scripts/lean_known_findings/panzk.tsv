@@ -476,7 +476,6 @@ shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk
 shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk_pack
 shape[dead-quantifier]	PanZk.HolMeta.opLift_congr
 shape[dead-quantifier]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk_pack
-shape[dead-quantifier]	PanZk.ZkLean.U64RoundtripFutamura.FourLaneMasks.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk_pack
@@ -510,7 +509,6 @@ shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andR
 shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk
 shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk
 shape[trivial-predicate]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk
-shape[trivial-predicate]	PanZk.ZkLean.U64RoundtripFutamura.FourLaneMasks.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk
 shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk

@@ -37,7 +37,7 @@ running digest. Hence some child equals the running digest.
 ## Emission
 
 `encodeSlabCircuitWprg` writes the AND rows in the `WPRG` v1 layout (36-byte header, row
-constants, cumulative term offsets, terms). `emitMain` writes `poolSpendWprg`.
+constants, cumulative term offsets, terms). `lake exe pool5-emit` writes `poolSpendWprg`.
 -/
 
 namespace PanZk.Pool.PoolSpend
@@ -826,16 +826,8 @@ def encodeSlabCircuitWprg (c : SlabCircuit) (inputWords outputOffset outputWords
 `salt`), outputs are the 12 public words at offset `0`. -/
 def poolSpendWprg : ByteArray := encodeSlabCircuitWprg poolSpendCircuit 20 0 12
 
-/-- Write the pool spend circuit's `WPRG` bytes to `out`. -/
-def emitMain (args : List String) : IO UInt32 := do
-  match args with
-  | [out] =>
-    let c := poolSpendCircuit
-    IO.FS.writeBinFile out poolSpendWprg
-    IO.println s!"pool-spend wprg: words {c.numWords} and-rows {c.andRows.length} total terms {wprgTotalTerms c}"
-    return 0
-  | _ =>
-    IO.eprintln "usage: OUT.wprg"
-    return 2
+#assert_std_axioms hashRows_sound poolSpendCircuit_sat_implies_member member_extract
+  paths_collide_of_ne poolSpendCircuit_sound poolSpend_distinct_nullifiers_collision
+  poolSpend_leaf_nullifier_unique
 
 end PanZk.Pool.PoolSpend

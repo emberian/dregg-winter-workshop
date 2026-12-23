@@ -26,6 +26,11 @@ do different things are admitted for it, and an upgrade from one to another may 
 * `deadVk` accepts nothing. It is safe for every floor (`dead_weak_admitted`, a genuine proof of
   `WeakVaultAdmits`, the statement without liveness) and not live (`dead_not_live`).
 
+Counts, rows and gates are kernel `Nat`s built from `zero` and `succ`, with no bound: nothing here
+overflows a word, and a `CircuitDesc` is a small language of constraint systems written so that a
+theorem about one can be exported by `PanZk.ZkLean.LeanExport`. It is not the format of the circuits
+the provers of this repository load.
+
 The proofs stay private when exported: every lemma of the namespaces `Proofs` is bound by a `let` inside
 the proof term. As in `VkRefinement`, everything exported applies recursors directly.
 `PanZk.Zkvm.SolanaSquaredVault` is what an admitted circuit means for an account of SolanaSquared.

@@ -2,9 +2,12 @@
 /-!
 # The scalar decisions of Authmesh
 
-Every yes-or-no a verifier of an Authmesh grant makes on words is made here and nowhere else.
+The 17 word-level checks a verifier of an Authmesh grant makes on scalars: names, scopes, operation
+masks, expiry eras, budget slices and capability slots.
 `identity/crates/dregg-authmesh/build.rs` compiles this file by itself and links the exports; the
-Rust has no copy of any of them. `PanZk.Authmesh.DecisionSound` proves that each export is the
+Rust has no copy of any of them. Decisions about lists, such as whether a discharge is fresh or
+replayed, are not here: `PanZk.Bushel.Authmesh` states them and
+`identity/crates/dregg-authmesh/src/ctx.rs` makes them. `PanZk.Authmesh.DecisionSound` proves that each export is the
 decision `PanZk.Bushel.Authmesh` states, for every input.
 
 An object is a bushel word and a 50-byte name. A name travels as 7 words, little-endian: bytes

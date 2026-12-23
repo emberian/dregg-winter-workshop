@@ -1,6 +1,13 @@
 import PanZk.Bushel.RefinementContract
 
-/-! Concrete carrier instances for the locked vat refinement contract. -/
+/-! # Instances of the hypotheses of the vat refinement contract
+
+* `prefixSpineSlabCircuit_wf`: the prefix-spine circuit is well formed at every depth.
+* `spineWordModel`: its word model for a `UmemHash`.
+* `demo_unwinding`: `Unwinding` for the behaviours of `Demo.B` and every adversary, with the projection
+  lemmas it is built from.
+
+There is no instance of `IntegrityCarriers` here: it is an assumption about the real system. -/
 
 namespace PanZk.Bushel.VatProofs
 
@@ -181,95 +188,6 @@ def spineWordModel (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) :
     simpa only [spineUmemHash, PrefixSpine.nodeHash, wordHash] using
       (turboShake256Block50Digest_toWords
         (nodeTag ++ (a.toWords ++ b.toWords).flatMap le8) capDomain)
-
-/-! ## An executable checked-message integrity carrier -/
-
-/-- One ideal action together with its certification and watcher metadata. -/
-structure CheckedMsg where
-  action : Action
-  grade : CertGrade
-  risk : Nat
-  watched : Bool
-  available : Bool
-  deriving DecidableEq, Repr
-
-/-- The author forfeits the whole optimistic bond. The court divides that loss into the finder
-share and the unspendable treasury remainder. -/
-def checkedForfeit (m : CheckedMsg) : Nat :=
-  match m.grade with
-  | .immediateZk => 0
-  | .optimisticWindow bond _ => bond
-
-/-- A checked real system whose accepted messages are enabled ideal actions. Certificate
-admissibility is an acceptance guard, not a later assumption. -/
-def checkedSystem (B : Behaviors) : RealSystem where
-  State := IdealVatWorld
-  Msg := CheckedMsg
-  accepts s m s' := applyAction B s m.action = some s' ∧ m.grade.admits m.risk
-  cert m := m.grade
-  valueAtRisk m := m.risk
-  forfeit _ m := checkedForfeit m
-  honestWatcherWithin _ m := m.watched = true
-  dataAvailable _ m := m.available = true
-
-/-- The state-to-world abstraction for the executable carrier is literal equality. -/
-def checkedAbs (s : IdealVatWorld) (w : IdealVatWorld) : Prop := s = w
-
-/-- Full integrity carriers for checked ideal-action messages. -/
-theorem checkedIntegrityCarriers (B : Behaviors) :
-    IntegrityCarriers B (checkedSystem B) checkedAbs where
-  zk_extracts := by
-    intro s s' m w hacc hcert rfl
-    exact ⟨s', .tail (.refl s) ((idealStep_iff B s s').2 ⟨m.action, hacc.1⟩), rfl⟩
-  optimistic_extracts := by
-    intro s s' m w bond win hacc hcert rfl _ _
-    exact .inl ⟨s', .tail (.refl s) ((idealStep_iff B s s').2 ⟨m.action, hacc.1⟩), rfl⟩
-  cert_admits := by
-    intro s s' m hacc
-    exact hacc.2
-
-/-- Treasury portion of a forfeited bond. -/
-def treasuryShare (bond : Nat) : Nat := bond - finderShare bond
-
-/-- The court split is the same floor-plus-remainder split as `compute_slash_split`: ten percent
-to the finder and the remaining ninety percent to treasury, with the whole bond forfeited. -/
-theorem checked_slash_split_10_90 (bond : Nat) :
-    finderShare bond = bond * 1000 / 10000 ∧
-    treasuryShare bond = bond - bond * 1000 / 10000 ∧
-    finderShare bond + treasuryShare bond = checkedForfeit
-      ⟨.tick, .optimisticWindow bond 0, 0, true, true⟩ := by
-  refine ⟨rfl, rfl, ?_⟩
-  simp only [finderShare, treasuryShare, checkedForfeit]
-  have h := finderShare_le bond
-  omega
-
-/-- Exact integer example of the deployed ten/ninety division. -/
-theorem checked_slash_split_100 :
-    finderShare 100 = 10 ∧ treasuryShare 100 = 90 := by decide
-
-/-- A concrete accepted immediate-ZK message, showing the carrier is inhabited. -/
-def checkedZkMsg : CheckedMsg := ⟨.tick, .immediateZk, 0, true, true⟩
-
-example (B : Behaviors) (w : IdealVatWorld) :
-    (checkedSystem B).accepts w checkedZkMsg (tick w) := by
-  exact ⟨rfl, trivial⟩
-
-/-- A bonded optimistic action is admitted exactly at its value-at-risk bound and forfeits the
-whole bond on refutation. -/
-def checkedOptimisticMsg : CheckedMsg :=
-  ⟨.tick, .optimisticWindow 100 1, 100, true, true⟩
-
-example (B : Behaviors) (w : IdealVatWorld) :
-    (checkedSystem B).accepts w checkedOptimisticMsg (tick w) ∧
-      checkedForfeit checkedOptimisticMsg = 100 := by
-  exact ⟨⟨rfl, Nat.le_refl 100⟩, rfl⟩
-
-example (B : Behaviors) (w : IdealVatWorld) :
-    ¬ (checkedSystem B).accepts w
-      ⟨.tick, .optimisticWindow 100 1, 101, true, true⟩ (tick w) := by
-  intro h
-  have ha := h.2
-  simp [CertGrade.admits] at ha
 
 /-! ## Adversary-projection transport -/
 

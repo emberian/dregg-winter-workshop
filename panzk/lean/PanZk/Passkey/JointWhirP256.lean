@@ -5,15 +5,14 @@ import Dsig.ConcreteSecurity.Whir
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Joint 3-Commitment Staggered P-256 WHIR Opening, `EvalCollapse` & 1-Bit Blinding HVZK
+# Joint WHIR openings of three commitments, sparse subcube weights and one-bit blinding
 
-Mechanizes the joint 3-commitment staggered WHIR opening for the linked P-256 + `GF(2^128)` MAC
-circuit together with the compressed `EvalCollapse` sparse subcube reduction and 1-bit column
-blinding HVZK upgrade. The schedule pins of section 3 concern the retired `F_p` linked P-256
-opening (its descriptor was deleted in b606afdc2); the passkey's P-256 half is now
-`dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). The rest is general.
+General lemmas on opening three commitments, bound at three phases, with one staggered WHIR proof.
+They were written for a linked P-256 opening over `F_p` that no longer exists: the passkey's P-256
+half is `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). No concrete schedule is
+checked in this file.
 
-1. **Staggered 3-Commitment WHIR Stacking Algebra & Schwartz–Zippel Soundness:**
+1. **Stacking three commitments:**
    * `stackPoly`, `mle_stackPoly_zero`, `mle_stackPoly_one`, `mle_stackPoly`, and
      `mle_stackPoly_two_stage` over `Dsig.Piop.Twist.mle` and any `LawfulCommRing`.
    * `three_commit_staggered_stack_adaptive_sound` and `three_commit_staggered_stack_sound`:
@@ -22,32 +21,30 @@ opening (its descriptor was deleted in b606afdc2); the passkey's P-256 half is n
      `phase2_late` from Phase 2) disagrees with its claimed evaluation, at most `2 * S.length` of
      the `S.length * S.length` merge challenge pairs `(ξ_1, ξ_2) ∈ S × S` satisfy the two-stage
      stacked claim `(valA + ξ_1 * valB) + ξ_2 * valRem = (sigA + ξ_1 * sigB) + ξ_2 * sigRem`.
-   * `unweighted_late_merge_allows_forgery`: concrete falsifier proving that omitting `ξ_2` or
-     omitting the `b = 1` slice check lets a forged Phase-2 claim cancel Phase-1/Phase-3 errors.
+   * `unweighted_late_merge_allows_forgery`: a concrete case in which omitting `ξ_2` or
+     omitting the `b = 1` slice check lets a wrong Phase-2 claim cancel Phase-1/Phase-3 errors.
 
-2. **Adaptive 3-Phase Batch Claim Extraction (`JointPhaseLayouts`, `joint_three_phase_claims_sound`):**
+2. **Claims of a batch bound in three phases (`JointPhaseLayouts`, `joint_three_phase_claims_sound`):**
    * Formalizes three-phase block layouts `(L_batch, L_late, L_psi)` over `Dsig.Piop.Batch.Layout`
      for commitments bound at three distinct adaptive phases (`B_batch` before MAC challenge `ch`,
      `B_late ch` after `ch` and before `(α, β)`, `B_psi ch α β` after `(α, β)` and before
-     sumchecks), proving exact multilinear extraction onto
-     `phaseMerge d (cutPhase1 J B_batch) (cutPhase2 J (B_late ch))` with zero adaptive cross-phase
-     contamination (`ZkClaimsOk`).
+     sumchecks), and proves that the claims are those of
+     `phaseMerge d (cutPhase1 J B_batch) (cutPhase2 J (B_late ch))` (`ZkClaimsOk`).
 
-3. **Kernel-Checked Concrete QROM-128 Staggered Schedule Verification (`StaggeredTripleSchedule`,
-   `staggeredTripleCheck`):**
+3. **Checking a schedule (`StaggeredTripleSchedule`, `staggeredTripleCheck`,
+   `WhirR0Ring71TailSchedule`, `whirR0Ring71TailCheck`):**
    * Verifies variable alignment across both merges (`varsA - r0A.fold = varsB - r0B.fold` and
      `gVarsAfterPre = varsRem - r0Rem.fold`), dimension propagation, `roundCert` on every round,
      per-round RBR `≤ 2^-264`, and `[CDHZ25]` QROM security `≥ 128` bits at `2^64` quantum queries.
-   * Kernel `decide` proofs for `p256LinkedJointSchedule_3752663_ok` (`(21, 19, 14, grind=16)`),
-     `p256LinkedCompressedSchedule_ok` (`(20, 18, 13, grind=16)` 3-round `G`), and tightness
-     refutation `dropped_query_schedule_rejected`.
+   * `staggeredTripleCheck_sound` and `whirR0Ring71TailCheck_sound` say what a schedule that passes
+     has; `staggeredTriple_qrom_le_128` bounds its errors under the hypotheses it names.
 
-4. **`EvalCollapse` Sparse-Weight Subcube Soundness & 1-Bit Blinding HVZK:**
-   * `sparse_subcube_weight_ignores_neighbors`: proves that a sparse subcube weight table `W`
+4. **Sparse subcube weights and one-bit blinding:**
+   * `sparse_subcube_weight_ignores_neighbors`: a sparse subcube weight table `W`
      supported strictly on active block indices `I ⊆ {0, …, 2^ℓ - 1}` collapses the `2^ℓ`-block
-     sum to `I` and is invariant to arbitrary mutations on neighboring blocks `j ∉ I` or out-of-slice
+     sum to `I` and does not depend on the neighboring blocks `j ∉ I` or out-of-slice
      padding cells.
-   * `one_bit_blinding_hvzk_bijection`: proves `mle_oneBitBlindTab` and proves that for every
+   * `one_bit_blinding_hvzk_bijection`: `mle_oneBitBlindTab`, and for every
      nonzero blinding coordinate `ζ ≠ 0` in `[LawfulField F]`, `r ↦ (1 - ζ) w + ζ r` is a
      bijection on `F` with explicit witness-switching inverse `reprogOneBitBlind`.
 -/
@@ -62,7 +59,7 @@ open CommRingOps LawfulCommRing
 set_option autoImplicit false
 set_option exponentiation.threshold 512
 
-/-! ## 1. Staggered 3-Commitment WHIR Stacking Algebra & Schwartz–Zippel Soundness -/
+/-! ## 1. Stacking three commitments -/
 
 section StackingAlgebra
 
@@ -370,7 +367,7 @@ theorem unweighted_late_merge_allows_forgery {F : Type} [LawfulField F]
 
 end StackingSoundness
 
-/-! ## 2. Adaptive 3-Phase Batch Claim Extraction (`JointPhaseLayouts`, `joint_three_phase_claims_sound`) -/
+/-! ## 2. Claims of a batch bound in three phases (`JointPhaseLayouts`, `joint_three_phase_claims_sound`) -/
 
 section AdaptiveThreePhaseExtraction
 
@@ -531,7 +528,7 @@ theorem joint_three_phase_claims_sound {F Ch : Type} [LawfulField F] [DecidableE
 
 end AdaptiveThreePhaseExtraction
 
-/-! ## 3. Kernel-Checked Concrete QROM-128 Staggered Schedule Verification -/
+/-! ## 3. Checking a staggered schedule -/
 
 section StaggeredSchedule
 
@@ -756,58 +753,6 @@ def buildStaggeredTriple (regime : Regime) (na nb nrem : Nat) (zk : Bool)
     g := buildTripleGRounds mr remMergeDim 0 gDim0 gPlan
     grind }
 
-/-- **`3752663` Joint Linked P-256 Schedule (`(21, 19, 14, grind=16)`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
-
-`da = 25, ka = 5, db = 25, kb = 3, rem = (14, 21, 3, merge = 2), gd = [24, 23, 22, 19], gf = [3, 3, 3, 2]`. -/
-def p256LinkedJointSchedule_3752663 : StaggeredTripleSchedule :=
-  buildStaggeredTriple .johnsonLinear 21 19 14 true 2 2 2
-    (5, 25, 132, 74) (3, 25, 89, 128) (3, 21, 74, 52) 2 1
-    [(3, 24, 74, 1, 86), (3, 23, 59, 1, 171), (3, 22, 52, 1, 128), (2, 19, 51, 0, 48)] 16
-
-/-- **Compressed `EvalCollapse` + 1-Bit Blinding Joint Linked P-256 Schedule (`(20, 18, 13, grind=16)`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
-
-3-round `G` schedule (`da = 24, ka = 5, db = 24, kb = 3, rem = (13, 20, 3, merge = 2),
-gd = [23, 22, 19], gf = [3, 3, 4]`) achieving `≥ 128` QROM bits! -/
-def p256LinkedCompressedSchedule : StaggeredTripleSchedule :=
-  buildStaggeredTriple .johnsonLinear 20 18 13 true 2 2 2
-    (5, 24, 130, 52) (3, 24, 87, 86) (3, 20, 74, 40) 2 1
-    [(3, 23, 74, 1, 74), (3, 22, 58, 1, 128), (4, 19, 64, 0, 30)] 16
-
-/-- Drop one query from round `0` (`r0A`), `1` (`r0B`), `2` (`r0Rem`), or `3 + i` (`G_i`). -/
-def StaggeredTripleSchedule.fewerQueries (p : StaggeredTripleSchedule) : Nat → StaggeredTripleSchedule
-  | 0 => { p with r0A := { p.r0A with queries := p.r0A.queries - 1 } }
-  | 1 => { p with r0B := { p.r0B with queries := p.r0B.queries - 1 } }
-  | 2 => { p with r0Rem := { p.r0Rem with queries := p.r0Rem.queries - 1 } }
-  | i + 3 => { p with g := mapNth (fun r => { r with queries := r.queries - 1 }) i p.g }
-
-/-- **Kernel-checked certificate for `p256LinkedJointSchedule_3752663`.** Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem p256LinkedJointSchedule_3752663_ok :
-    staggeredTripleCheck p256LinkedJointSchedule_3752663 = true := by decide +kernel
-
-/-- **Kernel-checked certificate for `p256LinkedCompressedSchedule` (`(20, 18, 13, grind=16)`).**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem p256LinkedCompressedSchedule_ok :
-    staggeredTripleCheck p256LinkedCompressedSchedule = true := by decide +kernel
-
-/-- **Negative tightness check:** dropping a query from any shared round of `G` causes
-`staggeredTripleCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem dropped_query_schedule_rejected :
-    staggeredTripleCheck (p256LinkedJointSchedule_3752663.fewerQueries 3) = false := by decide +kernel
-
-/-- Tightness across all rounds of `G` on the compressed 3-round schedule. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem compressed_schedule_all_G_queries_tight :
-    ([3, 4, 5] : List Nat).all
-      (fun i => !staggeredTripleCheck (p256LinkedCompressedSchedule.fewerQueries i)) = true := by
-  decide +kernel
-
 /-- Soundness extraction from `staggeredTripleCheck p = true`: variable alignment holds across
 both merges, every RBR term is bounded by `budget (staggeredTripleKBound p) ≤ 2^-264`, and the
 `[CDHZ25]` QROM envelope at `2^64` quantum queries is at most `2^-128`. -/
@@ -870,7 +815,7 @@ theorem staggeredTriple_qrom_le_128 (U : Unmodelled)
   exact ⟨Frac.le_trans hrbr hb264,
          Frac.le_trans (hQ p _ logQueryBudget (by decide) hrbr hside) hqrom⟩
 
-/-! ### 3b. Hybrid WHIR Round-0 (400-bit Merkle) + `Ring71`/OuterLab Tail Schedule -/
+/-! ### 3b. A WHIR round 0 with a `Ring71` tail -/
 
 /-- Hybrid 3-commitment hiding WHIR Round-0 + `Ring71` tail schedule (`dsig-piop/src/zk/ring71_tail.rs`):
 three 400-bit-Merkle hiding Round-0 WHIR commitments (`A = batch`, `B = psi`, `Rem = late`)
@@ -957,32 +902,6 @@ def buildWhirR0Ring71Tail (regime : Regime) (na nb nrem : Nat)
     r0Rem := ⟨kr, dr, dimR, tr, 0, jr⟩
     grind, tailVars, challengeRounds }
 
-/-- **Sub-500 KB linked P-256 schedule (`dsig-piop/src/zk/ring71_tail.rs`):**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`).
-
-`A: (20, d=26, k=5, q=85, eta=128)`, `B: (17, d=25, k=3, q=64, eta=181)`,
-`Rem: (13, d=23, k=3, q=51, eta=183)`, single `grind=26`, `Ring71` tail `2^18` (`252,030 ≤ 262,144`
-`Fp61` cells), 400-bit (`50 B`) Merkle digests, `[CDHZ25]` QROM `≥ 128` bits. -/
-def p256LinkedRing71TailSchedule : WhirR0Ring71TailSchedule :=
-  buildWhirR0Ring71Tail .johnsonLinear 20 17 13
-    (5, 26, 85, 128) (3, 25, 64, 181) (3, 23, 51, 183) 26 18 64
-
-/-- **Kernel-checked 400-bit Merkle QROM-128 certificate for `p256LinkedRing71TailSchedule`.**
-Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem p256LinkedRing71TailSchedule_ok :
-    whirR0Ring71TailCheck p256LinkedRing71TailSchedule = true := by decide +kernel
-
-/-- Negative tightness check: shrinking the `Ring71` tail capacity from `2^18` to `2^17` or
-dropping 2 queries from `A0` causes `whirR0Ring71TailCheck` to reject. Concerns the retired `F_p` linked P-256 opening (its descriptor was deleted in b606afdc2); the
-passkey's P-256 half is now `dsig-sidecar`'s linked proof (`PanZk.Passkey.SidecarPasskeySound`). -/
-theorem p256LinkedRing71Tail_tight_rejected :
-    whirR0Ring71TailCheck { p256LinkedRing71TailSchedule with tailVars := 17 } = false ∧
-    whirR0Ring71TailCheck { p256LinkedRing71TailSchedule with
-      r0A := { p256LinkedRing71TailSchedule.r0A with queries := 83 } } = false := by
-  decide +kernel
-
 /-- Soundness extraction from `whirR0Ring71TailCheck p = true`: `tailFpCells ≤ 2^tailVars`,
 every Round-0 and 3-way union-bounded Shift RBR term is `≤ budget p.challengeRounds ≤ 2^-264`,
 and the 400-bit-Merkle `[CDHZ25]` QROM envelope at `2^64` quantum queries is `≤ 2^-128`. -/
@@ -999,7 +918,7 @@ theorem whirR0Ring71TailCheck_sound {p : WhirR0Ring71TailSchedule}
 
 end StaggeredSchedule
 
-/-! ## 4. `EvalCollapse` Sparse-Weight Subcube Soundness & 1-Bit Blinding HVZK -/
+/-! ## 4. Sparse subcube weights and one-bit blinding -/
 
 section EvalCollapseAndOneBitBlinding
 
@@ -1092,9 +1011,9 @@ on table `t`'s block indices `I ⊆ {0, …, 2^ℓ - 1}` (`W j = 0` for `j ∉ I
 1. The full `2^ℓ`-subcube weighted sum `Σ_{j < 2^ℓ} W(j) · B~(r_q, bits_ℓ(j), top)` collapses
    identically to the active block sum `Σ_{j ∈ I} W(j) · B~(r_q, bits_ℓ(j), top)`;
 2. Each active term `j ∈ I` equals `W(j) · (subcubeBlock B |r_q| ℓ (bitIndex top) j)~(r_q)`;
-3. Replacing `B` by ANY polynomial `B'` that agrees with `B` on the active blocks `j ∈ I` inside
+3. Replacing `B` by any polynomial `B'` that agrees with `B` on the active blocks `j ∈ I` inside
    `top` (while differing arbitrarily on neighboring blocks `j ∉ I` or other `top'` regions)
-   leaves the `2^ℓ`-subcube evaluation identically unchanged! -/
+   leaves the `2^ℓ`-subcube evaluation unchanged. -/
 theorem sparse_subcube_weight_ignores_neighbors {R : Type} [LawfulCommRing R]
     (B B' : Nat → R) (W : Nat → R) (rq : List R) (ell : Nat) (top : List Bool)
     (I : List Nat) (hnd : I.Nodup) (hsub : ∀ j ∈ I, j < 2 ^ ell)
@@ -1231,15 +1150,11 @@ end EvalCollapseAndOneBitBlinding
 
 #assert_std_axioms joint_three_phase_claims_sound
 
-#assert_std_axioms p256LinkedJointSchedule_3752663_ok
+#assert_std_axioms staggeredTripleCheck_sound
 
-#assert_std_axioms p256LinkedCompressedSchedule_ok
+#assert_std_axioms staggeredTriple_qrom_le_128
 
-#assert_std_axioms p256LinkedRing71TailSchedule_ok
-
-#assert_std_axioms p256LinkedRing71Tail_tight_rejected
-
-#assert_std_axioms dropped_query_schedule_rejected
+#assert_std_axioms whirR0Ring71TailCheck_sound
 
 #assert_std_axioms sparse_subcube_weight_ignores_neighbors
 

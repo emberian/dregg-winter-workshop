@@ -824,7 +824,7 @@ decreasing_by exact sub_succ_lt h
   recLt H 34 35 8 (fun k => k != 1 && k != 6) && recLt H 39 40 5 (fun _ => true) && rd H 39 < 256 &&
   recLt H 41 42 7 (fun k => k != 2)
 
-/-- `KeyWeightCSound.KeySmall`: the bounds under which `KeyWeightCMain.compiled_eq`
+/-- `KeyWeightCSound.KeySmall`: the bounds under which `KeyWeightCSound.compiled_eq`
     makes `weight` and `correction` `KeyWeight`'s. -/
 @[never_extract] def small (H : Type) [Ops H] : Bool :=
   11 ≤ rd H 0 && rd H 0 < 32 && rd H 3 < 256 && rd H 5 < 256 &&
@@ -861,7 +861,7 @@ decreasing_by exact sub_succ_lt h
     more than 31 variables, 4 link dimensions above 43 in all, 5 a ladder outside 16 to 18 or
     a transcript wider than it, 6 a squeeze wider than 16, 7 an FFT other than 10 final and 13
     folded variables, 8 a word region's segments, 9 an extension region's segment, 10 the
-    FFT's segments, 11 more than 8 prior claims. `PanZk.Zkvm.KeyWeightCFits.fits_sound` makes zero `Key.Fits`. -/
+    FFT's segments, 11 more than 8 prior claims. `PanZk.Zkvm.KeyWeightCSound.fits_sound` makes zero `Key.Fits`. -/
 @[never_extract] def refusal (H : Type) [Ops H] (zw : UInt64) : UInt64 :=
   if !(rd H 0 == 27 || rd H 0 == 28) then 1
   else if rd H 3 + rd H 5 > 128 then 2

@@ -2,22 +2,23 @@ import Lean
 import PanZk.Pancake.Pan
 
 /-!
-# `PanZk.Tactics.PanStep` — Lean 4 Metaprogramming & Tactics for Pancake Operational Semantics
+# `PanZk.Tactics.PanStep` — tactics for proofs about Pancake's `Pan.evaluate`
 
-Automates the repetitive small-step / big-step operational semantics proof patterns in
-`PanZk.HolMeta.PanSemPort` and `PanZk.Compile.*`:
+Used in `PanZk.HolMeta.PanSemPort` and `PanZk.Compile.*`:
 
 1. **`pan_step_err`**: `MetaM` goal-directed error-branch closer recognizing the three recurring
    shapes in Pancake totality/port/monotonicity proofs (`Pan.evaluate` totality existential,
    `Pan.evaluate` port `Except.ok` injection, and clock monotonicity `≤`).
-2. **`pan_split_opt h : e`**: splits `e : Option _` into `none`/`some` and immediately closes the
+2. **`pan_split_opt h : e as v`**: splits `e : Option _` into `none`/`some v` and immediately closes the
    `none` error branch via `pan_step_err`.
 3. **`pan_split_word h : e as w`**: splits `e : Option Pan.Value` across `none`, `some (.Struct _)`,
    and `some (.Val (.Word w))`, immediately closing both error branches and exposing only `w : Word`.
-4. **`pan_dec_lex`**: unified lexicographic termination tactic for `(s.clock, sizeOf p)` across
+4. **`pan_simp_heval_goal h`**: rewrites with `h` in the goal and in the hypothesis named `heval`.
+5. **`pan_dec_lex`**: unified lexicographic termination tactic for `(s.clock, sizeOf p)` across
    `Pan.evaluate` and its port/totality theorems.
-5. **`pan_shape_refl`**: helper reflection lemmas converting `Pan.shapeEq (Pan.shapeOf v) sh`
-   boolean conjunctions to Prop equalities cleanly without repeated 4-way case splits.
+
+The lemmas `shapeEq_iff_eq`, `shapesEq_iff_eq`, `shapeEq_false_of_ne`, `shapeAndBool_true`/`_false` and
+`shapeAndLe_true`/`_false` turn the boolean shape guards into propositions.
 -/
 
 namespace PanZk.Tactics.PanStep

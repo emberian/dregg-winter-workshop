@@ -7,7 +7,7 @@ independent message or selection mask at each step. The equations below
 describe the public endpoints conditional on that advice.
 
 Regenerate from panzk/lean with
-`lake env lean -j2 --run PanZk/Zkvm/TransitionExamples.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+`lake exe transition-examples-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
 -/
 
 namespace PanZk.Zkvm.TransitionExamples

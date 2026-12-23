@@ -2,9 +2,9 @@ import Lean
 import PanZk.HolMeta.BaseModel
 
 /-!
-# `PanZk.Tactics.HolMetaTac` — Lean 4 Metaprogramming & Tactics for HOL4 Term-Model Proofs
+# `PanZk.Tactics.HolMetaTac` — tactics for proofs about HOL4 term models
 
-Provides fast, kernel-verified Lean 4 `MetaM` / `TacticM` automation for `PanZk.HolMeta`:
+Two tactics and a lemma for `PanZk.HolMeta`:
 
 1. **`derive_hol_wt [defs...]`**: direct `MetaM` typing-derivation synthesizer for OpenTheory
    `Wt Γ t ty` goals. Walks the reduced `Term` AST in `O(|t|)` without backtracking search,
@@ -14,9 +14,8 @@ Provides fast, kernel-verified Lean 4 `MetaM` / `TacticM` automation for `PanZk.
    `h.lit`, scanning for `HOL4.min.@` (`selName`) occurrences to extract `h.sSel` at the exact
    occurring `HolType` arguments, normalizing `denote`/`envWith`/`envGet`, and rewriting every
    HOL4 base constant (`T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?`, `=`, `@`) to Lean's logic.
-3. **`hol_std_base_witness val`**: closes `StdBase M` goals from a uniform `val` lemma relating
-   `holAt?` to `HEq (M.const n .undef T) v`.
-4. **`hol_forget_simp`**: targeted normalizer for `forgetTy`/`forgetAll`/`eraseTy`/`eraseTm`.
+3. **`stdBase_of_holAt`** (a lemma): `StdBase M` for a model whose `.undef` base constants agree with
+   `holAt?`.
 -/
 
 namespace PanZk.Tactics.HolMetaTac
@@ -190,11 +189,10 @@ elab_rules : tactic
           clear hSelTmp eSelTmp
         ))
 
-/-! ## 3. `StdBase` construction helper (`hol_std_base_of_holAt`) -/
+/-! ## 3. `StdBase` from `holAt?` (`stdBase_of_holAt`) -/
 
 /-- Build `StdBase M` for any model `M` whose `.undef` base constants agree with `holAt?`
-(for `T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?`, `@`)!
-Eliminates the repeated 9-field manual construction across `BoolDefsTrue`, `SemLink`, and `PanSemPort`. -/
+(for `T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?`, `@`). -/
 theorem stdBase_of_holAt (M : Model)
     (hne : ∀ t, Nonempty (semTy M.var M.op t))
     (hval : ∀ {n : OTName} {T : HolType} {v : semTy M.var M.op T},

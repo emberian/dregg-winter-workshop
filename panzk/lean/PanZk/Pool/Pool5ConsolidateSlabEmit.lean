@@ -790,7 +790,9 @@ theorem pool5ConsolidateCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   rw [eRoot, eScope, eNf0, eNf1, eNf2, eNf3, eNf4, eNf5, eNf6, eNf7, eCmOut]
   exact hValid
 
-/-- Predicate stating that an active consolidation input occupies its claimed slot in `leaves`. -/
+/-- An active consolidation input occupies its claimed slot in `leaves`. The pool-level teeth below
+assume it; the circuit gives the weaker `ActiveResolved`, whose other cases are the empty leaf and a
+collision. -/
 def ActiveInPool (leaves : Pool) (txAsset ownerRoot : List (BitVec 64))
     {d : Nat} {poolRoot poolScope skSpend nf : List (BitVec 64)} {effAmt : BitVec 64}
     (vin : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt) : Prop :=
@@ -1001,8 +1003,11 @@ theorem tooth_consolidate_duplicate_active_nullifier_unsat {d : Nat}
 def pool5ConsolidateWprg (d : Nat) : ByteArray :=
   encodeSlabCircuitWprg (pool5ConsolidateCircuit d) 48 0 48
 
-/-- Emit `pool5ConsolidateWprg d` to `outPath`. -/
+/-- Emit `pool5ConsolidateWprg d` to `outPath`. A depth outside the bound `2 * d < 64` of
+`pool5ConsolidateCircuit_sound` is refused before the file is opened. -/
 def emitPool5ConsolidateWprg (d : Nat) (outPath : String) : IO Unit := do
+  unless 2 * d < 64 do
+    throw (IO.userError s!"Pool5 depth {d} exceeds the supported maximum of 31")
   let c := pool5ConsolidateCircuit d
   let bytes := pool5ConsolidateWprg d
   IO.FS.writeBinFile outPath bytes

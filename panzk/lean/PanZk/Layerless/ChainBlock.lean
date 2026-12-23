@@ -52,14 +52,10 @@ Hash functions are parameters (`Hashes`); each theorem holds for every choice of
 Integers are `Nat`/`Int`: the Rust works in `u64`/`u128` with checked arithmetic, and every
 value here stays inside those ranges for times below `2^63` and targets below `2^64`.
 
-What it replaces, once the class's program is emitted and the host evaluates it: in
-`hfhss/crates/dark-pouw/src/chain.rs`, `asert_scale_target`, `asert_next_target`,
-`ChainState::required_target`, the parent-relative half of `timestamp_valid_at`, `target_work`,
-`checkpoint_block_work`, the `BurnGovernor` arithmetic and `apply_verified_tip_with_work`, and the
-parent, height, target, era, registry, one-pass and transaction-root checks of
-`verify_dpwt_checkpoint_block_impl`; in `panzk/crates/panzk-zkvm/src/layerless_spine.rs`, steps 0
-and 6a of `apply_block` and the post-state and tip assembly. The ledger checks stay where they
-are: `spineStep` already decides them, and the Rust host follows it check for check.
+The host runs this decision and has no copy of it. `PanZk.Layerless.ChainProg` is the class's
+program; `panzk_zkvm::chain_cell` evaluates the emitted `chain_step.wprog`, and
+`panzk_zkvm::layerless_spine` takes a block's difficulty, time window, work, next state and tip from
+it. The ledger checks are `spineStep`'s, and `layerless_spine.rs` follows it check for check.
 -/
 
 namespace PanZk.Layerless.ChainBlock

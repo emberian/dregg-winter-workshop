@@ -48,7 +48,7 @@ open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
-/-! ## 1. Domain Tags & Pure Cryptographic Specifications (Zero Poseidon2) -/
+/-! ## 1. Domain Tags & Pure Cryptographic Specifications -/
 
 /-- `"DRGVC/ATTR/v1"` (`13` bytes): `13 + 15 * 8 = 133 B ≤ 135 B` (1 block). -/
 def vcAttrTag : List UInt8 :=
@@ -392,7 +392,11 @@ def UniformBlindVcPubWires.toPubIo (p : UniformBlindVcPubWires) (w : Nat → Bit
     [p.effOffset.val w, p.effBudget.val w, p.effExpiry.val w, p.effOps.val w] ++
     p.busPortCommit.vals w
 
-/-- Decoded semantic witness of a satisfying `uniformBlindVcCircuit` execution. -/
+/-- Decoded semantic witness of a satisfying `uniformBlindVcCircuit` execution.
+
+`busSchema` is a private word of the trace: it occurs only inside `busPortCommit`, and nothing here
+fixes its value. A verifier that links this proof to another through the bus port must itself check
+that `busPortCommit` commits to the schema it expects. -/
 structure ValidUniformBlindVc (dCred dReg hops : Nat)
     (credRoot issuerPkDigest : List (BitVec 64))
     (schemaId issuerEpoch discloseMask : BitVec 64)
@@ -1617,7 +1621,7 @@ theorem uniformBlindVcCircuit_sat_implies_valid
       rangeLo rangeHi scope scopeTag capRootDigest regRoot leafHolder
       effOffset effBudget effExpiry effOps busPortCommit,
       VcOpeningAt w (47 + 325 * keccakSlotCount dCred dReg hops) v := by
-  -- Extract `UniformRowBlock` satisfaction (all `K` Keccak permutations) and flat `SlabM` rows!
+  -- Extract `UniformRowBlock` satisfaction (all `K` Keccak permutations) and flat `SlabM` rows.
   rw [sat_iff_blocks] at hsat
   obtain ⟨hio_raw, hblks, hand_raw, hmul_raw, _⟩ := hsat
   let rM := (uniformBlindVcM dCred dReg hops).run SlabSt.empty
@@ -1885,8 +1889,8 @@ theorem tooth_range_impossible_unsat
 /-! ## 7. Production Compact `SLBC` v2 Emission (`(dCred = 5, dReg = 5, hops = 2)`) -/
 
 /-- Default production `UniformBlindVC` + `CapFold` circuit (`1,024` creds × `1,024` grants × `0..2` hops,
-`7,943` words, `812` flat AND rows + `1` `UniformRowBlock` of `24` × `300`-row `Keccak-p[1600,12]`
-slots, proving under `UniformPlan` `Standard128` (`Qrom128`) in `< 140 KB` and `< 10 ms` verify). -/
+`7,943` words, `8,012` AND rows: `1,112` flat and one `UniformRowBlock` of
+`keccakSlotCount 5 5 2 = 23` `Keccak-p[1600,12]` slots of `300` rows). -/
 def uniformBlindVcProdCircuit : SlabCircuit :=
   uniformBlindVcCircuit defaultCredDepth defaultRegDepth defaultCapHops
 

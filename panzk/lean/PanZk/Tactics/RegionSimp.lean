@@ -2,18 +2,18 @@ import Lean
 import PanZk.Compile.Correct
 
 /-!
-# `PanZk.Tactics.RegionSimp` — Lean 4 Metaprogramming & Tactics for Twist-RAM & Region Proofs
+# `PanZk.Tactics.RegionSimp` — tactics and lemmas for region and Twist-RAM proofs
 
-Eliminates repetitive operational-semantics, event-port frame-preservation, and index-slicing
-boilerplate across `PanZk.Compile.TwistRam`, `PanZk.Compile.ToRegion`, and `PanZk.Compile.AngelicCert`:
+Used in `PanZk.Compile.TwistRam`, `PanZk.Compile.ToRegion` and `PanZk.Compile.AngelicCert`:
 
 1. **`port_omega [defs...]`**: unfolds port-layout definitions (e.g. `evBase`, `nPortsT`) in
    hypotheses and goal and closes arithmetic bounds via `omega`.
-2. **`twist_frame_evs hfr hprev [defs...]`**: real `MetaM` elaborator closing 4-tuple
-   `(live, isWrite, addr, val)` event-port frame preservation goals in one step!
-3. **`slice_getD_append`**: closes `getD` indexing across appended response/event lists.
-4. **`bv64_add_carry`** & **`word_toNat_tac`**: fast 64-bit word arithmetic and BitVec equality
-   automation for verified multi-word (`u256`) and Farkas certificate proofs.
+2. **`twist_frame_evs hfr, hprev with [defs...]`**: closes the goal that a 4-tuple
+   `(live, isWrite, addr, val)` of event ports is unchanged by a framed step.
+3. Lemmas on indexing appended and updated lists: `getD_append_left_lt`, `getD_append_right_le`,
+   `getD_set_self_of_lt`, `getElem_append3_mid`, `getElem_append3_right`.
+4. Lemmas on 64-bit words: `word_or_eq_zero_iff`, `word_xor_eq_zero_iff`, `word64_add_carry_iff`,
+   `word64_adc_spec`, `word64_sbb_spec`.
 -/
 
 namespace PanZk.Tactics.RegionSimp
@@ -64,7 +64,7 @@ elab_rules : tactic
         sep.getElems.mapM fun id => `(Lean.Parser.Tactic.simpLemma| $id:term)
       evalTactic (← `(tactic| (simp only [$ds,*] at *; omega)))
 
-/-- Real `MetaM` elaborator for 4-tuple event-port frame preservation goals of the form
+/-- Closes 4-tuple event-port frame preservation goals of the form
 `σ'.vars (base + 0) = _ ∧ σ'.vars (base + 1) = _ ∧ σ'.vars (base + 2) = _ ∧ σ'.vars (base + 3) = _`
 given a frame equality `hfr : ∀ x, ... → σ'.vars x = σ.vars x` and a previous 4-tuple
 `hprev` holding at `σ`. Handles 1-arg (`hfr _ hbound`) and 2-arg (`hfr _ h1 h2`) frame lemmas. -/

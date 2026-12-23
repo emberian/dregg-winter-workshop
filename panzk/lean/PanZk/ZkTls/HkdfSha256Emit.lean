@@ -121,7 +121,7 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"WPRG {path} (words={prog.wordCount}, rows={prog.rows.length}, bytes={bytes.size})"
     return 0
   | _ =>
-    IO.eprintln "usage: lean --run HkdfSha256Emit.lean OUT_DIR"
+    IO.eprintln "usage: panzk-artifact-emit zktls-hkdf OUT_DIR"
     return 2
 
 end PanZk.ZkTls.HkdfSha256Emit

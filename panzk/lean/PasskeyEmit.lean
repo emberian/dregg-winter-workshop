@@ -24,8 +24,9 @@ open Dsig.Compiler.RegionDescriptor
       write F Q CELL WORD      -- one per cell a call writes, with the index of the output word
 
   in program order.
-* `panzk-passkey-emit check (gates | schedule) CDJLEN PREFIXLEN FILE`: re-emit and compare with
-  `FILE` byte for byte (exit 1 on a difference), for the committed artifacts. -/
+* `panzk-passkey-emit check (gates | xorand | schedule) CDJLEN PREFIXLEN FILE`: re-emit and compare
+  with `FILE` byte for byte (exit 1 on a difference). `scripts/emit-all` writes the files
+  `panzk-passkey` reads. -/
 
 def bitStr (b : Bool) : String := if b then "1" else "0"
 

@@ -6,36 +6,23 @@ import PanZk.ZkLean.SemVmBook
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `PanZk.Zkvm.Rv64ImGptMmap` — Post-Quantum 64-Bit `RV64IM` on `sem_vm` with `seL4` Guarded Page Tables & `mmap`ed Semantic Proof Objects
+# `PanZk.Zkvm.Rv64ImGptSpec` — guarded page tables and the `RV64IM` step they guard
 
-Formalizes and compiles a 100% Post-Quantum (`TurboShake12` / `UniformPlan` `Standard128`),
-Lean-verified 64-bit `RV64IM` cryptoputer on `sem_vm` unifying:
+The reference semantics that `PanZk.Zkvm.Rv64ImGptMmap` compiles to `sem_vm` regions. Nothing is
+compiled here. The declarations are in the namespace `PanZk.Zkvm.Rv64ImGptMmap`.
 
-1. **Native 64-Bit `GF2_64` `RV64IM` Architecture & Ragged Per-Family `SemDsl` Regions:**
-   * Every `RV64` architectural register (`x0..x31`, `pc`) is a native 64-bit `BitVec 64` (`GF2_64`)
-     word with `x0 = 0#64` hardwired and zero 8-bit prime-field limb splitting.
-   * Each instruction family (`AluBitImm`, `AddSubBranch`, `MulDiv` using native `64×64 → 128`
-     `SOp.mul` where `DIVU`/`REMU` checks `a = b * q + r ∧ r < b`, `GptLoadStore`, `PortalCall`,
-     and `PortalAccel`) is compiled into its own ragged `SemDsl` region (`0` committed bits on
-     unused instruction classes).
-2. **`seL4`-Style Guarded Page Tables (`GptCNode`) Unifying MMU Translation & Object Capabilities:**
-   * Path-compressed `GptCNode` entries `(guard, guardBits, radixBits, rights, backing)` skip
-     arbitrary sparse 64-bit address prefixes in **1 native 64-bit shift-mask-XOR check**
-     (`((vaddr >>> shift) &&& bitMask64 guardBits) == guard`), attenuating `CapRights` monotonically
-     along the resolution path (`effRights = root.rights &&& leaf.rights`) with zero ambient authority.
-3. **Zero-Copy `mmap` of Semantic Proof Objects & Portals Over 48-Byte `DRGLINK/BUS/v1` `commit48`:**
-   * `FrameBacking.mutableTwistRam`: read/write private stack and heap pages backed by `TwistCo`
-     (`TwistRealizes` / `UmemTwistCo`) `RamEvent` consistency;
-   * `FrameBacking.mmapVerifiedProofData`: zero-copy read-only semantic proof objects mapped
-     directly in the `PointerLinkCo` arena (`0` global RAM sort, `0` guest deserialization cycles)
-     and authenticated in-circuit against their 48-byte `DRGLINK/BUS/v1` `busPortCommit48`;
-   * `FrameBacking.mmapSemanticPortal`: `PROT_EXEC | CAP_INVOKE` capability portals exiting scalar
-     `RV64IM` cycle emulation to invoke native `SemDsl` / `.zolean` accelerators across
-     `DRGLINK/BUS/v1` returning authenticated `(a0, a1)` results.
-4. **Static Basic-Block Lifter (`liftRv64BasicBlockToSemDsl`):**
-   * Fuses straight-line `RV64IM` basic blocks directly into a single compiled `SemDsl` region
-     (`0` per-instruction fetch/decode overhead) with mechanized step-by-step refinement
-     `liftRv64BasicBlock_refines_steps`.
+* **Page tables.** A `GptRootCNode` holds a guard, rights and a list of leaves (`GptCNode`), each with a
+  guard, rights and a backing (`FrameBacking`): private read-write memory, a read-only object named by
+  its 48-byte digest, or a portal. `gptTranslate` resolves a virtual address under requested rights or
+  gives a `GptFault`.
+  * `gptTranslate_guard_skip_sound`: what a successful translation says of the address and the guards.
+  * `gptTranslate_capability_no_ambient_authority`: the requested rights are among those of the root and
+    of the leaf.
+* **Steps.** `rv64Step` fetches through the page table and executes one `RV64IM` instruction over 64-bit
+  registers, with `x0 = 0`; `rv64ExecSteps` iterates it and collects the `RamEvent`s.
+  * `divu_witness_unique`: the quotient and remainder that pass the checks are `a / b` and `a % b`.
+  * `rv64Step_preserves_x0_and_gpt`: a step keeps `x0 = 0` and the page table, and changes memory only
+    through a writable `mutableTwistRam` frame.
 -/
 
 namespace PanZk.Zkvm.Rv64ImGptMmap
@@ -637,7 +624,7 @@ def sampleGptSpace (mmapCommit48 portalCommit48 : Hash384) : GptRootCNode :=
 /-- **Negative Tooth (`tooth_gpt_guard_mismatch_rejected`):**
 Flipping even 1 sparse bit in either the 29-bit root guard window (`bit 40`) or the 20-bit leaf
 sub-guard window (`0x43` instead of `0x42`) causes `gptTranslate` to fault immediately, whereas
-the exact guarded address `0x0000_7F03_0004_2008` resolves cleanly! -/
+the exact guarded address `0x0000_7F03_0004_2008` resolves. -/
 theorem tooth_gpt_guard_mismatch_rejected :
     let sp := sampleGptSpace zeroHash384 zeroHash384
     (gptTranslate sp 0x0000_7F03_0004_2008#64 protRead).isOk = true ∧
@@ -648,7 +635,7 @@ theorem tooth_gpt_guard_mismatch_rejected :
 /-- **Negative Tooth (`tooth_gpt_missing_write_right_rejected`):**
 Attempting a write (`protRead ||| protWrite`) to the `PROT_READ | MAP_VERIFIED_DATA`
 `MmapVerifiedProofData` frame (`0x0000_7F03_0004_2000`) or `.text` frame (`0x0000_7F01_0000_0000`)
-is unconditionally rejected with `.error .insufficientRights`! -/
+is rejected with `.error .insufficientRights`. -/
 theorem tooth_gpt_missing_write_right_rejected :
     let sp := sampleGptSpace zeroHash384 zeroHash384
     gptTranslate sp 0x0000_7F03_0004_2000#64 (protRead ||| protWrite) = .error .insufficientRights ∧
@@ -657,8 +644,8 @@ theorem tooth_gpt_missing_write_right_rejected :
 
 /-- **Negative Tooth (`tooth_gpt_missing_invoke_right_rejected`):**
 Attempting a semantic portal invocation (`protExec ||| capInvoke`) on `.text`, `MutableTwistRam`,
-or `MmapVerifiedProofData` (all lacking `capInvoke`) is unconditionally rejected with
-`.error .insufficientRights`, while `0x0000_7F04_0000_0000` succeeds! -/
+or `MmapVerifiedProofData` (all lacking `capInvoke`) is rejected with
+`.error .insufficientRights`, while `0x0000_7F04_0000_0000` succeeds. -/
 theorem tooth_gpt_missing_invoke_right_rejected :
     let sp := sampleGptSpace zeroHash384 zeroHash384
     (gptTranslate sp 0x0000_7F04_0000_0000#64 (protExec ||| capInvoke)).isOk = true ∧
@@ -669,7 +656,7 @@ theorem tooth_gpt_missing_invoke_right_rejected :
 
 /-- **Negative Tooth (`tooth_gpt_parent_attenuation_blocks_escalation`):**
 When a parent `GptRootCNode` attenuates away `protWrite` (`rights := protRead`), a child leaf
-`GptCNode` claiming `protRead ||| protWrite` STILL cannot grant write access! -/
+`GptCNode` claiming `protRead ||| protWrite` still cannot grant write access. -/
 theorem tooth_gpt_parent_attenuation_blocks_escalation :
     let sp := { (sampleGptSpace zeroHash384 zeroHash384) with rights := protRead }
     (gptTranslate sp 0x0000_7F02_0000_0000#64 protRead).isOk = true ∧
@@ -771,7 +758,7 @@ When `b ≠ 0#64`, if a 128-bit product `(prodLo, prodHi)` of `(b, q)` satisfies
 3. `prodLo.toNat ≤ a.toNat` (no 64-bit addition carry wraparound), and
 4. `prodLo + r = a`,
 then `q` is **uniquely** `BitVec.ofNat 64 (a.toNat / b.toNat)` (`a / b`) and `r` is **uniquely**
-`BitVec.ofNat 64 (a.toNat % b.toNat)` (`a % b`)! -/
+`BitVec.ofNat 64 (a.toNat % b.toNat)` (`a % b`). -/
 theorem divu_witness_unique {a b q r : BitVec 64}
     (hb : b ≠ 0#64)
     (hHi : BitVec.ofNat 64 ((b.toNat * q.toNat) / 2 ^ 64) = 0#64)
@@ -937,9 +924,8 @@ def spliceStoreSubword (funct3 byteInWord oldWord64 rs2Val : BitVec 64) : Option
     some ((oldWord64 &&& (~~~mask)) ||| ((rs2Val &&& 0xFF#64) <<< shBits))
   else none
 
-/-- Native `SemDsl` semantic portal accelerator function (`PORTAL_TURBOSHAKE_POLY_MAC_V1`):
-evaluates `1` 64×64→128 polynomial step + `TurboShake12` sponge authentication in 1 native semantic
-call (`~2,500×` fewer cycles than scalar `RV64IM` Keccak-p[1600,12] software emulation!). -/
+/-- What the portal `PORTAL_TURBOSHAKE_POLY_MAC_V1` returns: the 128-bit product of `a0` and `a1`, each half
+xored with a word of the sponge over the portal, the arguments and the product. -/
 def evalNativePortal (H : Sponge64) (portalId a0 a1 : BitVec 64) : BitVec 64 × BitVec 64 :=
   let prodLo := a0 * a1
   let prodHi := BitVec.ofNat 64 ((a0.toNat * a1.toNat) / 2 ^ 64)
@@ -1002,7 +988,7 @@ def rv64Step (env : Rv64Env) (st : Rv64State) : Except Rv64Trap Rv64StepOut :=
         let f3 := rv64Funct3 inst
         let rs1Val := readReg st.regs (rv64Rs1 inst).toNat
         let rs2Val := readReg st.regs (rv64Rs2 inst).toNat
-        -- 1. SYSTEM (`ECALL`): halt when `a7 ∈ {0, 93}`, else portal call to `vaddr = a7`!
+        -- 1. SYSTEM (`ECALL`): halt when `a7 ∈ {0, 93}`, else portal call to `vaddr = a7`.
         if inst == 0x0000_0073#64 then
           let a7 := readReg st.regs 17
           if a7 == 0#64 || a7 == 93#64 then
@@ -1051,7 +1037,7 @@ def rv64Step (env : Rv64Env) (st : Rv64State) : Except Rv64Trap Rv64StepOut :=
               match extractLoadSubword f3 dRes.byteInWord w64 with
               | none => .error .misalignedDataAccess
               | some v =>
-                -- Zero-copy arena proof-object load: 0 Twist RAM events!
+                -- Zero-copy arena proof-object load: 0 Twist RAM events.
                 .ok (.running { st with pc := st.pc + 4#64, regs := writeReg st.regs rd v } none)
             | .mmapSemanticPortal .. => .error .illegalInstruction
         -- 4. `STORE` (`0x23`): strictly confined to `MutableTwistRam` with `PROT_READ | PROT_WRITE`:
@@ -1106,7 +1092,7 @@ def rv64ExecSteps (env : Rv64Env) : Nat → Rv64State → Except Rv64Trap (Rv64S
 Every non-trapping `rv64Step` transition preserves `readReg next.regs 0 = 0#64` AND preserves the
 `GptRootCNode` capability space (`next.gpt = st.gpt`, unprivileged code cannot forge `GptCNode`s),
 and any mutation of `st.ram` (`next.ram ≠ st.ram`) implies a valid `GptCNode` resolution with
-`protRead ||| protWrite` to `FrameBacking.mutableTwistRam`! -/
+`protRead ||| protWrite` to `FrameBacking.mutableTwistRam`. -/
 theorem rv64Step_preserves_x0_and_gpt (env : Rv64Env) (st next : Rv64State) (ev? : Option RamEvent)
     (hstep : rv64Step env st = .ok (.running next ev?)) :
     readReg next.regs 0 = 0#64 ∧

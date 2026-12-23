@@ -289,7 +289,8 @@ back end `H : JsHash`, which computes the body's `jsKeccakSlots d = 14 + 2 d` on
 `TurboSHAKE256` calls:
 
 * `jsFlatHash` emits every call inline (325 words, 325 rows): `pool5JoinSplitCircuit d`, the
-  `WPRG` v1 circuit. Its bytes are those of the committed `pool5_joinsplit_d*.wprg.gz` artifacts.
+  `WPRG` v1 circuit. `lake exe pool5-emit` writes its bytes, which
+  `dreggference-wire` ships as `pool5_joinsplit_d*.wprg.gz`.
 * `jsBankHash base stride` absorbs call `slot` into bank slot `base + slot * stride`, whose chi
   rows live in `KeccakChunkBank` blocks: `pool5JoinSplitBankedCircuit d stride counts`, the
   `SLBC` v2 circuit the Solana `SLIR` verifier lowers.
@@ -1916,9 +1917,23 @@ theorem tooth_poi_bad_deposit_cannot_prove_exclusion {d : Nat} {badGapLeaves : P
   have lb2 := assocGapLeaf_msg_bytes lo hi
   exact TraceCollision.pair (by omega) (by omega) hne heq
 
+private theorem hash32Lo_out {s t : List UInt8} {a b : List (BitVec 64)}
+    (h : hash32Lo s a = hash32Lo t b) :
+    ∀ m < 4, turboShakeOut (s ++ a.flatMap le8) poolDomain m =
+      turboShakeOut (t ++ b.flatMap le8) poolDomain m := by
+  intro m hm
+  simp only [hash32Lo, PoolSpend.hashOut, List.cons.injEq, and_true] at h
+  obtain ⟨h0, h1, h2, h3⟩ := h
+  match m, hm with
+  | 0, _ => exact h0
+  | 1, _ => exact h1
+  | 2, _ => exact h2
+  | 3, _ => exact h3
+
 /-- **Scoped Read-Only Viewing Key Non-Spendability (`tooth_viewing_key_cannot_derive_nullifier`):**
-1. The domain-separated `"DRGPOOL5/VIEW-AUDIT/v1"` preimage bytes for any FaceID PRF root `sPrf`
-   are strictly distinct from `"DRGPOOL5/SPEND-KEY/v1"` and `"DRGPOOL5/SPEND/v1"` preimage bytes.
+1. For any PRF root `sPrf`, if `vkAuditFromPrf sPrf` equals `skSpendFromPrf sPrf` or
+   `skSpendV1FromPrf sPrf`, then the two tagged messages, which differ, have the same first 32
+   output bytes.
 2. Whenever `vkAudit ≠ skSpend`:
    * Trying to derive the real note nullifier by substituting `vkAudit` for `skSpend` yields a
      concrete two-query finite `TraceCollision` on `nf5Tag`.
@@ -1931,8 +1946,14 @@ theorem tooth_viewing_key_cannot_derive_nullifier
     (hcm : cm.length = 4) (hsc : poolScope.length = 4)
     (hg : guardRoot.length = 4) (hfg : fakeGuard.length = 4)
     (hDistinct : vkAudit ≠ skSpend) :
-    (viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyTag ++ sPrf.flatMap le8) ∧
-    (viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyV1Tag ++ sPrf.flatMap le8) ∧
+    (vkAuditFromPrf sPrf = skSpendFromPrf sPrf →
+      viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyTag ++ sPrf.flatMap le8 ∧
+      ∀ m < 4, turboShakeOut (viewAuditTag ++ sPrf.flatMap le8) poolDomain m =
+        turboShakeOut (spendKeyTag ++ sPrf.flatMap le8) poolDomain m) ∧
+    (vkAuditFromPrf sPrf = skSpendV1FromPrf sPrf →
+      viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyV1Tag ++ sPrf.flatMap le8 ∧
+      ∀ m < 4, turboShakeOut (viewAuditTag ++ sPrf.flatMap le8) poolDomain m =
+        turboShakeOut (spendKeyV1Tag ++ sPrf.flatMap le8) poolDomain m) ∧
     (note5Nullifier vkAudit cm leafIdx poolScope = note5Nullifier skSpend cm leafIdx poolScope →
       TraceCollision
         [(nf5Tag, vkAudit ++ cm ++ [leafIdx] ++ poolScope),
@@ -1942,7 +1963,7 @@ theorem tooth_viewing_key_cannot_derive_nullifier
       TraceCollision
         [(own5Tag, pkPrf5 vkAudit ++ fakeGuard),
          (own5Tag, pkPrf5 skSpend ++ guardRoot)]) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨fun h => ⟨?_, hash32Lo_out h⟩, fun h => ⟨?_, hash32Lo_out h⟩, ?_, ?_⟩
   · intro heq
     have hlen := congrArg List.length heq
     simp only [List.length_append] at hlen

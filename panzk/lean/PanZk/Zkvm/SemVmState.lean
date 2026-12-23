@@ -34,7 +34,7 @@ module adds the entry a state machine needs, and the theory of what its proofs m
    post-state root is the sponge of the stepped cells, and the outputs are the step's. That gives
    `Turn` for the sponge commitment, a clash being two different blocks with one digest.
 
-`PanZk.Bushel.TabTurn` instantiates all of it with the Bushel tab escrow step. -/
+`PanZk.Zkvm.SemVmTabTurn` instantiates all of it with the Bushel tab escrow step. -/
 
 namespace PanZk.Zkvm.SemVmState
 
@@ -479,7 +479,7 @@ def encodeStateEntry (abi : StateAbi) (obl : Bool) : ByteArray :=
   let ba := pushU32List ba (stateEntryOuts abi obl)
   pushPorts (pushPorts ba (stateEntryExecPorts abi obl)) (stateEntryArenaPorts abi obl)
 
-/-- A state book (`SVS1`): the book's `SVB6` bytes, then its plain and oblivious state entries,
+/-- A state book (`SVS1`): the book's `SVB7` bytes, then its plain and oblivious state entries,
 each length-prefixed. -/
 def encodeStateBook (book : SemBook) (abi : StateAbi) : ByteArray :=
   let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x53, 0x31] -- "SVS1"

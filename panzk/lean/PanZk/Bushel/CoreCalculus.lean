@@ -6,12 +6,10 @@ import PanZk.Bushel.CoReceipt
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.SemVmBookDigest
 
-/-! # `PanZk.Bushel.CoreCalculus` — grades, authority and state in one resource algebra
+/-! # `PanZk.Bushel.CoreCalculus` — authority and state in one resource algebra
 
 The resources of a bushel program: a state tree from `UmemPcm`, and what its holder may do.
 
-* **Grades (`UsageGrade`).** `zero`, `one`, `join`, `many`, a preordered semiring with `join + join = join` and
-  `one + one = many`, in which `r * s + r * t ≤ r * (s + t)`.
 * **State.** `BushelRes.op` and `BushelRes.core` are `UmemPcm.pcmOp` and `UmemPcm.pcmCore` on the tree. Only
   `roShoutPage` can be duplicated. A `sealedRegion` cannot, `.opaqueFrame` included, since it may hide state that
   another party can change (`tooth_opaqueFrame_not_duplicable`).
@@ -21,7 +19,8 @@ The resources of a bushel program: a state tree from `UmemPcm`, and what its hol
   `keykos_semantic_sensory_law`, `says_sep_requires_compatible_era_and_disjoint_slices`.
 * **Lowering (`CoreToSemVmWitness`).** A `SemBook` with its region, its refinement
   (`SemVmRefine.compile_refines`) and a frame-preserving update of the state;
-  `concreteCoreSemVmWitness` is one. -/
+  `concreteCoreSemVmWitness` is one, for `coreStepBook`, whose region the market node's reserve book runs
+  (`MarketReserve.book`). -/
 
 namespace PanZk.Bushel.CoreCalculus
 
@@ -37,89 +36,7 @@ open PanZk.Zkvm.SemVmBookDigest
 
 set_option autoImplicit false
 
-/-! ## 1. Coeffect Usage Semiring (`{0, 1, ⊔, ω}`) -/
-
-/-- Four-element usage grade algebra combining linearity (`0, 1, ω`) with idempotent confluent
-semilattice usage (`⊔`). -/
-inductive UsageGrade where
-  | zero
-  | one
-  | join
-  | many
-  deriving DecidableEq, Repr
-
-namespace UsageGrade
-
-def le : UsageGrade → UsageGrade → Bool
-  | .zero, _ => true
-  | .one, .one => true
-  | .one, .many => true
-  | .join, .join => true
-  | .join, .many => true
-  | .many, .many => true
-  | _, _ => false
-
-def add : UsageGrade → UsageGrade → UsageGrade
-  | .zero, u => u
-  | u, .zero => u
-  | .join, .join => .join
-  | .one, .one => .many
-  | .one, .join => .many
-  | .join, .one => .many
-  | .many, _ => .many
-  | _, .many => .many
-
-def joinBranch : UsageGrade → UsageGrade → UsageGrade
-  | .zero, u => u
-  | u, .zero => u
-  | .one, .one => .one
-  | .join, .join => .join
-  | .one, .join => .many
-  | .join, .one => .many
-  | .many, _ => .many
-  | _, .many => .many
-
-def mul : UsageGrade → UsageGrade → UsageGrade
-  | .zero, _ => .zero
-  | _, .zero => .zero
-  | .one, u => u
-  | u, .one => u
-  | .join, .join => .join
-  | .join, .many => .many
-  | .many, .join => .many
-  | .many, .many => .many
-
-theorem add_assoc (a b c : UsageGrade) : add (add a b) c = add a (add b c) := by
-  cases a <;> cases b <;> cases c <;> rfl
-theorem add_comm (a b : UsageGrade) : add a b = add b a := by cases a <;> cases b <;> rfl
-theorem mul_assoc (a b c : UsageGrade) : mul (mul a b) c = mul a (mul b c) := by
-  cases a <;> cases b <;> cases c <;> rfl
-theorem mul_comm (a b : UsageGrade) : mul a b = mul b a := by cases a <;> cases b <;> rfl
-theorem left_subdistrib (a b c : UsageGrade) :
-    le (add (mul a b) (mul a c)) (mul a (add b c)) = true := by
-  cases a <;> cases b <;> cases c <;> rfl
-theorem right_subdistrib (a b c : UsageGrade) :
-    le (add (mul a c) (mul b c)) (mul (add a b) c) = true := by
-  cases a <;> cases b <;> cases c <;> rfl
-theorem joinBranch_le_iff (a b c : UsageGrade) :
-    le (joinBranch a b) c = true ↔ le a c = true ∧ le b c = true := by
-  cases a <;> cases b <;> cases c <;> decide
-
-/-- Algebraic Tooth:
-Strict distributivity `join * (one + one) = join * one + join * one` fails (`many ≠ join`) because
-`join + join = join`, `one + one = many`, and `many * join = many` (protecting `!` from capturing
-mutable confluent handles); preordered sub-distributivity holds universally. -/
-#tooth tooth_join_strict_distrib_fails :
-    UsageGrade.mul .join (UsageGrade.add .one .one) ≠
-      UsageGrade.add (UsageGrade.mul .join .one) (UsageGrade.mul .join .one) ∧
-    UsageGrade.le
-      (UsageGrade.add (UsageGrade.mul .join .one) (UsageGrade.mul .join .one))
-      (UsageGrade.mul .join (UsageGrade.add .one .one)) = true := by
-  decide
-
-end UsageGrade
-
-/-! ## 2. Region-Scoped Grants (`RegionScope`, `GrantSlice`) & Certification Labels -/
+/-! ## 1. Region-scoped grants (`RegionScope`, `GrantSlice`) and certification labels -/
 
 /-- Refinement of `PanZk.Bushel.GrantScope` adding prefix-radix spatial region attenuation
 `region b i pfx`. -/
@@ -268,11 +185,9 @@ structure SealLabel where
   grade : CertGrade
   deriving DecidableEq, Repr
 
-/-! ## 3. Canonical Spatial PCM Delegation (`UmemPcm.pcmOp`, `UmemPcm.pcmCore`, `UmemPcm.reanchorFrame`) -/
+/-! ## 2. The state algebra (`UmemPcm.pcmOp`, `UmemPcm.pcmCore`, `UmemPcm.reanchorFrame`) -/
 
-/-- Resolved `opaqueFrame` non-duplicability tooth:
-Under the single canonical PCM (`UmemPcm.pcmOp`), `.sealedRegion .opaqueFrame c` is strictly
-linear/non-duplicable (matching `RefinementContract.commitLeaf_duplicable` and
+/-- A leaf `.sealedRegion .opaqueFrame c` does not compose with itself under `UmemPcm.pcmOp` (matching `RefinementContract.commitLeaf_duplicable` and
 `IdealVat.ValLeaf.isDuplicable`), and `UmemPcm.pcmCore` strips it to a `50 B` `blindSibling`. -/
 #tooth tooth_opaqueFrame_not_duplicable :
     ∀ (H : UmemHash) (c : Digest50),
@@ -282,8 +197,8 @@ linear/non-duplicable (matching `RefinementContract.commitLeaf_duplicable` and
   intro H c
   exact ⟨by simp [pcmOp, isDuplicableLeaf], rfl⟩
 
-/-- Frame-preserving update for an owned `rwTwistPage` at `pActive`, delegated directly to
-`UmemPcm.exclusive_leaf_update_reanchored` (zero duplicate PCM proof). -/
+/-- Frame-preserving update of an owned `rwTwistPage` at `pActive`: the instance of
+`UmemPcm.exclusive_leaf_update_reanchored` for such a leaf. -/
 theorem rwTwist_update_frame_preserving (H : UmemHash)
     (pActive : BitPrefix) (a f full : UmemTree) (lw : Nat) (cOld cNew : Digest50)
     (hGet : a.getAt pActive = some (.leaf (.rwTwistPage lw cOld)))
@@ -299,7 +214,7 @@ theorem rwTwist_update_frame_preserving (H : UmemHash)
       (.rwTwistPage lw cOld) (.rwTwistPage lw cNew) rfl hGet hop
   exact ⟨a', f', full', h1, h3, h4, h5, fun pFrame hdis => (h7 pFrame hdis).2⟩
 
-/-! ## 4. Authority & Epoch Product PCM (`AuthRes`, `BushelRes`) -/
+/-! ## 3. Authority & Epoch Product PCM (`AuthRes`, `BushelRes`) -/
 
 /-- Agreement camera on verified era + disjoint-slice PCM on owned linear `AuthGrant` slices. -/
 structure AuthRes where
@@ -384,7 +299,7 @@ theorem core_idem (H : UmemHash) (r : BushelRes) :
 
 end BushelRes
 
-/-! ## 5. Semantic BI & Modal Logic (`BushelProp H`) and Exposed Side-Conditions -/
+/-! ## 4. Predicates over resources (`BushelProp H`) -/
 
 /-- Semantic Iris-style proposition over `BushelRes`. -/
 abbrev BushelProp (_H : UmemHash) := BushelRes → Prop
@@ -509,25 +424,9 @@ theorem saysPending_discharge_sound (H : UmemHash) (p holder : PrincipalId) (t :
   refine ⟨?_, hPend.2.2.1, hTok⟩
   simp [GrantSlice.dischargeCaveat, hOnly]
 
-/-! ## 6. Coalgebraic Methods `(S' ⊗ DeltaVec) ⊕ Refusal` and `#tooth` Counterexamples -/
+/-! ## 5. What cannot be derived -/
 
-/-- Coalgebraic bushel method outcome over `BushelRes`: either `.accepted (r', deltas)` or
-`.refused reason` returning the exact input resource `r` unmutated. -/
-def CoalgebraicMethod := BushelRes → StepOutcome Nat (BushelRes × DeltaVec)
-
-/-- Post-resource of a coalgebraic method: refusals leave `BushelRes` bit-for-bit invariant. -/
-def coalgebraicNext (m : CoalgebraicMethod) (r : BushelRes) : BushelRes :=
-  match m r with
-  | .accepted (r', _) => r'
-  | .refused _ => r
-
-theorem coalgebraic_refusal_preserves_resource (m : CoalgebraicMethod) (r : BushelRes) (tag : Nat)
-    (h : m r = .refused tag) :
-    coalgebraicNext m r = r ∧ (coalgebraicNext m r).1 = r.1 ∧ (coalgebraicNext m r).2 = r.2 := by
-  simp [coalgebraicNext, h]
-
-/-- Negative Tooth 1:
-No `!P` sensory proposition can ever assert ownership of an `rwTwistPage` leaf at `[]` OR
+/-- No `!P` sensory proposition asserts ownership of an `rwTwistPage` leaf at `[]` OR
 membership of any linear `AuthGrant` in `r.2.grants`. -/
 #tooth tooth_bang_cannot_own_rwTwist_or_grant :
     ∀ (H : UmemHash) (lw : Nat) (c : Digest50) (p : PrincipalId) (sl : GrantSlice) (r : BushelRes),
@@ -543,8 +442,7 @@ membership of any linear `AuthGrant` in `r.2.grants`. -/
   · intro h
     simp [bang, BushelRes.core, AuthRes.core] at h
 
-/-- Negative Tooth 2:
-Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can never compose under `*`. -/
+/-- Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can never compose under `*`. -/
 #tooth tooth_says_sep_incompatible_era_uninhabited :
     ∀ (H : UmemHash) (p : PrincipalId) (s1 s2 : GrantSlice) (A B : BushelProp H) (r : BushelRes),
       ¬ sep H (says H p s1 10#64 A) (says H p s2 11#64 B) r := by
@@ -552,8 +450,7 @@ Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can never compose 
   have heq := (says_sep_requires_compatible_era_and_disjoint_slices H p s1 s2 10#64 11#64 A B r h).1
   cases heq
 
-/-- Negative Tooth 3:
-Two `Says` assertions by the same principal `p` over overlapping budget slices `[0, 100)` and
+/-- Two `Says` assertions by the same principal `p` over overlapping budget slices `[0, 100)` and
 `[50, 150)` can never compose under `*` (preventing double-spending an attenuated cap). -/
 #tooth tooth_says_sep_overlapping_slice_uninhabited :
     ∀ (H : UmemHash) (p : PrincipalId) (e : BitVec 64) (A B : BushelProp H) (r : BushelRes),
@@ -564,8 +461,7 @@ Two `Says` assertions by the same principal `p` over overlapping budget slices `
   have hdis := (says_sep_requires_compatible_era_and_disjoint_slices H p s1 s2 e e A B r h).2.1
   exact absurd hdis (by decide)
 
-/-- Negative Tooth 4:
-A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
+/-- A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
 #tooth tooth_says_wrong_verifier_cannot_discharge :
     ∀ (cav : ThirdPartyCaveat) (tok : DischargeToken) (holder : PrincipalId)
       (t : Target) (evalEra : BitVec 64),
@@ -574,16 +470,16 @@ A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
   intro cav tok holder t evalEra hne
   simp [GrantSlice.dischargeSatisfies, DischargeToken.discharges, hne]
 
-/-! ## 7. Real `SemVm` (`SVB6`) Lowering Witness (`CoreToSemVmWitness`) -/
+/-! ## 6. Lowering to a `sem_vm` region (`CoreToSemVmWitness`) -/
 
-/-- Real `SemVm` (`SVB6`) lowering witness replacing the old 4 bare-`Prop` stub:
-Pairs a compiled `SemDsl` `SVB6` `SemBook` + entry `SemSrc` region with:
-1. A kernel-checked functional specification `StepSpec` on `(arg0, arg1, ret, log)`
+/-- A `SemBook` and one of its regions `entrySrc`, with:
+1. a functional specification `StepSpec` on `(arg0, arg1, ret, log)`
    proved for every non-trapping `evalSrc` execution (`evalSound`),
-2. Derived compiled `WordCircuit` soundness (`circuit_sound` via `SemVmRefine.compile_refines`),
-3. Re-anchored spatial framing (`frame_preserving` via `UmemPcm.exclusive_leaf_update_reanchored`),
-4. Sensory non-interference (`sensory_zero_delta`: when `isSensory = true`, the lowered region
-   emits no state-mutating write queries and preserves the input state word verbatim). -/
+2. compiled `WordCircuit` soundness (`circuit_sound` via `SemVmRefine.compile_refines`),
+3. framing of the state tree (`frameBlind`): replacing the subtree at `pActive` commutes with blinding
+   a frameable prefix, with the same roots,
+4. reads that change nothing (`sensoryZeroMutation`): on an operation word with `isSensoryOp`, the region
+   returns the input state word and its log is empty. -/
 structure CoreToSemVmWitness (H : UmemHash) where
   book : SemBook
   entrySrc : SemSrc
@@ -608,8 +504,7 @@ structure CoreToSemVmWitness (H : UmemHash) where
       tBlind.setAt pActive tActive' = some tBlind' ∧
       tBlind'.root H = t'.root H
 
-/-- Compiled `WordCircuit` soundness derived generically for every `CoreToSemVmWitness`:
-Any satisfying assignment `w` of `(SemReg.compile W.entrySrc).circuit` on an enabled lane
+/-- Any satisfying assignment `w` of `(SemReg.compile W.entrySrc).circuit` on an enabled lane
 (`w wEn = allOnes`) with `FieldSat w` and `statusWord = 0#64` satisfies `W.StepSpec`. -/
 theorem CoreToSemVmWitness.circuit_sound {H : UmemHash} (W : CoreToSemVmWitness H)
     (w : Nat → BitVec 64)
@@ -647,9 +542,9 @@ theorem CoreToSemVmWitness.circuit_sensory_noninterference {H : UmemHash}
     (SemReg.compile W.entrySrc).effects.filterMap (portQR w) = [] :=
   W.sensoryZeroMutation _ _ _ _ (W.circuit_sound w hsat hfield hen hok) hsens
 
-/-! ### Concrete Inhabited `SVB6` `SemVm` Lowering Witness (`concreteCoreSemVmWitness`) -/
+/-! ### The debit region (`coreStepBook`, `concreteCoreSemVmWitness`) -/
 
-/-- Packed command word for the canonical BushelCore `SemDsl` lowering witness:
+/-- Packed command word of the debit region:
 - `mode` (`8` bits): `0` = sensory read (`!`, preserves state), `1` = linear slice debit (`rwTwist`)
 - `cap` (`24` bits): authorized budget slice cap
 - `delta` (`24` bits): requested debit amount
@@ -688,7 +583,7 @@ def coreStepProg : SemM (W .u64) := do
 def coreStepSrc : SemSrc :=
   SemM.region 0 "bushel_core_step" 2 coreStepProg
 
-/-- Complete `SVB6` `SemBook` hosting `coreStepSrc`. -/
+/-- The book whose only region is `coreStepSrc`. -/
 def coreStepBook : SemBook where
   name := "bushel_core_step"
   hashKind := .turboShake12
@@ -714,9 +609,7 @@ theorem coreStep_eval_sound (st packedCmd fuelIn : BitVec 64) (rs : List Reply)
   · have : extractField64 0 8 packedCmd ≠ 0#64 := by rw [hM1]; decide
     exact Or.inr (by simp_all [CoreCmd.unpack])
 
-/-- Concrete Inhabited `CoreToSemVmWitness`:
-Proves that `CoreToSemVmWitness H` is constructively inhabited for every `UmemHash` by a real
-Lean-emitted `SVB6` `SemBook` (`coreStepBook`) with zero bare `Prop` stubs. -/
+/-- `coreStepBook` is a `CoreToSemVmWitness` for every `UmemHash`. -/
 def concreteCoreSemVmWitness (H : UmemHash) : CoreToSemVmWitness H where
   book := coreStepBook
   entrySrc := coreStepSrc
@@ -746,9 +639,7 @@ def concreteCoreSemVmWitness (H : UmemHash) : CoreToSemVmWitness H where
       blindFrame_root_invariant H t t' tActive' pActive pFrame hFrame hStep
     exact ⟨tb, tb', h1, h2, h4, h6⟩
 
-/-- Negative Tooth 5:
-Attempting to pass a non-zero debit (`delta = 5`) on a sensory (`mode = 0`) call traps the
-compiled `SVB6` `coreStepSrc` region (`status ≠ 0#64`). -/
+/-- A non-zero debit (`delta = 5`) on a read (`mode = 0`) traps `coreStepSrc` (`status ≠ 0#64`). -/
 #tooth tooth_coreSemVm_sensory_nonzero_delta_traps :
     ∀ (st fuelIn : BitVec 64) (rs : List Reply),
       let badSensory := CoreCmd.pack { mode := 0#64, cap := 100#64, delta := 5#64 }
@@ -760,8 +651,7 @@ compiled `SVB6` `coreStepSrc` region (`status ≠ 0#64`). -/
   · rw [hu] at hdz; exact absurd hdz (by decide)
   · rw [hu] at hm1; exact absurd hm1 (by decide)
 
-/-- Negative Tooth 6:
-Attempting to debit `delta = 51` beyond slice cap `cap = 50` traps `coreStepSrc`. -/
+/-- A debit of `51` above the slice cap `50` traps `coreStepSrc`. -/
 #tooth tooth_coreSemVm_overcap_debit_traps :
     ∀ (fuelIn : BitVec 64) (rs : List Reply),
       let overCap := CoreCmd.pack { mode := 1#64, cap := 50#64, delta := 51#64 }
@@ -776,13 +666,6 @@ Attempting to debit `delta = 51` beyond slice cap `cap = 50` traps `coreStepSrc`
 end PanZk.Bushel.CoreCalculus
 
 #assert_std_axioms
-  PanZk.Bushel.CoreCalculus.UsageGrade.add_assoc
-  PanZk.Bushel.CoreCalculus.UsageGrade.add_comm
-  PanZk.Bushel.CoreCalculus.UsageGrade.mul_assoc
-  PanZk.Bushel.CoreCalculus.UsageGrade.mul_comm
-  PanZk.Bushel.CoreCalculus.UsageGrade.left_subdistrib
-  PanZk.Bushel.CoreCalculus.UsageGrade.right_subdistrib
-  PanZk.Bushel.CoreCalculus.UsageGrade.tooth_join_strict_distrib_fails
   PanZk.Bushel.CoreCalculus.RegionScope.narrows_refl
   PanZk.Bushel.CoreCalculus.RegionScope.narrows_trans
   PanZk.Bushel.CoreCalculus.RegionScope.coversRegion_of_narrows
@@ -794,7 +677,6 @@ end PanZk.Bushel.CoreCalculus
   PanZk.Bushel.CoreCalculus.keykos_semantic_sensory_law
   PanZk.Bushel.CoreCalculus.says_sep_requires_compatible_era_and_disjoint_slices
   PanZk.Bushel.CoreCalculus.saysPending_discharge_sound
-  PanZk.Bushel.CoreCalculus.coalgebraic_refusal_preserves_resource
   PanZk.Bushel.CoreCalculus.tooth_bang_cannot_own_rwTwist_or_grant
   PanZk.Bushel.CoreCalculus.tooth_says_sep_incompatible_era_uninhabited
   PanZk.Bushel.CoreCalculus.tooth_says_sep_overlapping_slice_uninhabited

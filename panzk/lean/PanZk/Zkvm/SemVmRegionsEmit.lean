@@ -4029,7 +4029,7 @@ def carryIn (i : Nat) : SP Nat := pure (2 + i)
 
 end SP
 
-/-! ## 5. All 7 `SemVmProgram` Books Authored in Lean 4 (`21` Regions) -/
+/-! ## 5. The books -/
 
 inductive SemHashKind where
   | keccak256
@@ -4785,7 +4785,7 @@ private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
 private def pushPorts (ba : ByteArray) (ps : List Port) : ByteArray :=
   ps.foldl pushPort (pushU32 ba ps.length)
 
-/-- A region: id, name, cost, its `WPRG` circuit, its carried-input count and record words
+/-- A region: id, name, cost, its circuit (`encodeRegionCircuit`), its carried-input count and record words
 `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status, carry..)`, its effects in program
 order, its ports by kind (lookup exec, adjacent exec, static exec, arena, lookup hash, aligned hash), and its
 field block: the slot base word and the field system (`encodeFieldSystem`, empty without field
@@ -5510,7 +5510,8 @@ theorem tooth_encodeSemBook_ragged_vs_rectangular :
 
 end TableCodecInjectivity
 
-/-- Write the 2 sponge `.wprog` files, the 4 `.sementry` files and the 7 `.sembook` files into `outDir`. -/
+/-- Write the 2 sponge `.wprog` files, the 4 `.sementry` files and the `.sembook` files of
+`allSemBookArtifacts` into `outDir`. -/
 def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
   for (fname, wc) in allInfraWprgArtifacts do

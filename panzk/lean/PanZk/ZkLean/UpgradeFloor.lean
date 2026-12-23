@@ -33,6 +33,10 @@ public words. The proof of the statement (`batch_agrees`, `newLive_allowed`, `ne
   (`badStep_refines_weak`), so a genuine proof of the weakened statement exists and must be
   refused for the real one.
 
+Budgets and batch sizes are unary `Nat`s without a bound, so nothing here overflows a word, and `Act` is
+a five-instruction language, not the code of a deployed escrow: the file is an example of such a
+statement for `LeanExport`.
+
 Everything is written with recursors applied directly (no `match`, no `casesOn`) and without
 numerals, so the kernel terms use only inductive types, their recursors and definitions: the
 fragment the ZkLean circuit certifies.

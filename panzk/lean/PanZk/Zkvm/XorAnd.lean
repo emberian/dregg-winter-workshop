@@ -1,3 +1,5 @@
+import Dsig.Tactics.StdAxioms
+
 /-! # `PanZk.Zkvm.XorAnd` — circuits of AND constraints with XOR operands over `GF(2)`
 
 A *row* names a committed wire `out` and three XOR forms `A, B, C` over committed wires, each
@@ -22,7 +24,7 @@ This file is the generic part:
   `xorW`, `rotrW`, `shrW`, `constW` (forms only), `andW` (32 rows), `addW` (32 rows, a carry
   chain in which the carries are not committed: `cin_i = x_i + y_i + z_i`).
 
-The circuits built here are what `panzk-zkvm-emit xorand-sha256` prints. -/
+The circuits built here are what `panzk-xorand-emit sha256` prints. -/
 
 namespace PanZk.Zkvm.XorAnd
 
@@ -332,5 +334,8 @@ def renderRow (r : Row) : String :=
 def renderCircuit (C : Circuit) : String :=
   let header := s!"xorand inputs {C.inputs} rows {C.rows.length} outputs {C.outputs.length}"
   String.intercalate "\n" (header :: C.rows.map renderRow ++ C.outputs.map renderLin) ++ "\n"
+
+#assert_std_axioms Sound.bind Sound.emit Sound.circuit Denotes.xor Denotes.const Denotes.and Denotes.rotr
+  Denotes.shr Denotes.input Denotes.add
 
 end PanZk.Zkvm.XorAnd

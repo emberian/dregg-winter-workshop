@@ -4,8 +4,8 @@ import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.SemVmTabBatchSound` — what an accepted batch of tab calls means
 
-`SemVmTabBatch.tabBatch_root` says the compiled book opened eight cells against `pre_root` and
-that some `n` operations with known tags, folded by `tabStepW` under the public context words, end
+By `SemVmTabBatch.tabBatchBook_regions` and the state entry, the compiled book opened eight cells
+against `pre_root` and some `n` operations with known tags, folded by `tabStepW` under the public context words, end
 in the committed cells with the public totals. Here:
 
 * **`tabCtxWords c`**: the public context words of a verified call context, `caller`, the
@@ -21,7 +21,8 @@ in the committed cells with the public totals. Here:
   operations ends in a state that opens `settled_root`, with the public totals `tabAgg` of the
   calls' outputs; or two different eight-word blocks have one sponge digest. The operations are
   not public: the statement fixes who made them and under which allowance, not what they were.
-* **`tabBatchStateBook`, `emitTabBatch`**: the `SVS1` bytes Rust loads, and their digest. -/
+* **`tabBatchStateBook`, `tabBatchDigest`**: the `SVS1` bytes Rust loads (`panzk-semstate-emit` writes them)
+  and the book's digest. -/
 
 namespace PanZk.Zkvm.SemVmTabBatch
 

@@ -3,8 +3,9 @@ import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
 import PanZk.Pool.Pool5AssociationWprg
 import PanZk.Pool.PoolBanked
 
-/-! `pool5-emit OUTDIR`: write every Pool5 program that `dreggference-wire` ships
-gzip-compressed in `crates/dreggference-wire/artifacts`, each from its Lean circuit:
+/-! `pool5-emit OUTDIR`: write the Pool5 programs that `dreggference-wire` includes from
+`crates/dreggference-wire/artifacts`, each from its Lean circuit (`scripts/emit-all` runs this
+and compresses them):
 
 * `pool5_consolidate_d2.wprg` (`Pool5Consolidate.pool5ConsolidateWprg`),
 * `pool5_joinsplit_d{2,12,16}.wprg` and `pool5_joinsplit_banked_d{2,12,16}.slbc`
@@ -21,12 +22,8 @@ and, uncompressed as `dreggference-wire` ships it, `pool_spend_q10.wprg`
 The EVM JoinSplit port descriptors `pool5_joinsplit_evm_d16{,_q}.jsp` come from
 `pool5-evm-ports-emit`.
 
-A shipped program is current when, from this directory,
-
-    gzip -dc ../../dreggference/crates/dreggference-wire/artifacts/pool5_spend_banked_d12.slbc.gz \
-      | cmp - OUTDIR/pool5_spend_banked_d12.slbc
-
-and likewise for every file above. -/
+None of them is in Git. `scripts/emit-all --check` reports a file on disk that differs from what
+these sources emit. -/
 
 open PanZk.Pool
 

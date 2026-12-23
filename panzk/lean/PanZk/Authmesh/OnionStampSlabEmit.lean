@@ -116,7 +116,7 @@ def rootRow (k : Nat) : SlabAndRow :=
 /-- Public words in order: `root (7) ++ [epoch, relayTier, authTicks] ++ nullifier (7)`. -/
 def pubWords : List Nat := List.range 10 ++ commitPubWords nfC
 
-/-- The `DRGSTMP2` Merkle-anonymous stamp circuit (`6,234` words, `5,647` AND rows, `0` reads, `17` pub). -/
+/-- The `DRGSTMP2` Merkle-anonymous stamp circuit (`6,234` words, `6,115` AND rows, `0` reads, `17` pub). -/
 def onionStampSlabCircuit : SlabCircuit where
   numWords := levelsBase + lvlW * stampDepth
   pubIoWords := pubWords
@@ -633,5 +633,9 @@ def emitMain (args : List String) : IO UInt32 := do
   | _ =>
     IO.eprintln "usage: OUT.slbc"
     return 2
+
+#assert_std_axioms onionStampSlabCircuit_sat_implies_path onionStampSlabCircuit_sat_implies_member
+  pathRoot_extract StampSpend.admitted onionStamp_spends_use_distinct_slots
+  onionStamp_distinct_nullifiers_collision onionStamp_cross_context_collision
 
 end PanZk.Authmesh.OnionStamp

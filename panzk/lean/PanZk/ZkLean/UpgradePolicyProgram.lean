@@ -100,13 +100,6 @@ sem_packed UpgradePolicyPub where
   maxBatch  : 16
   reserved  : 16
 
-/-- Private word (`arg1`): the sampled batch and budgets; `reserved` is zero. -/
-sem_packed UpgradePolicyWit where
-  sampleBudget : 16
-  sampleBatch  : 16
-  postBudget   : 16
-  reserved     : 16
-
 /-- Decode an `Act` tag (`0..4`) into `PanZk.ZkLean.UpgradeFloor.Act`. -/
 def decodeUpgradeAct (tag : BitVec 64) : UpgradeFloor.Act :=
   if tag = 1#64 then .close

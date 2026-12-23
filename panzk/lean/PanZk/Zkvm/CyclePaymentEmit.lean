@@ -1,7 +1,7 @@
 import PanZk.Zkvm.CycleMerge
 
 /-! Write the bytes of `CyclePayment.paymentStep` and `CycleMerge.mergeJoin`. Run from panzk/lean:
-`lake env lean -M 12000 --run PanZk/Zkvm/CyclePaymentEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors`. -/
+`lake exe cycle-payment-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`. -/
 
 open PanZk.Zkvm.CyclePayment PanZk.Zkvm.CycleMerge PanZk.Zkvm.WordCompile
 

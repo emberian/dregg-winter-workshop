@@ -17,8 +17,9 @@ fold certifies is exactly the journal's witnessed calls, and each carries its au
   run's chain hashes two different byte strings to one Keccak-256 (`Run.Collision`). A witnessed
   call appears once in the journal.
 * `SealedToolRun` adds what the receiver checks of each record (its admission and authority,
-  `Established`; a refusal's clause is the admission's) and the meter; `sealedToolRun_established`
-  and `sealedToolRun_spent` say what follows. -/
+  `Established`; a refusal's clause is the admission's); `sealedToolRun_established` and
+  `sealedToolRun_refusal` say what follows. It says nothing of a meter carried from call to call:
+  that is `PanZk.ToolCall.Episode` (`sealedEpisode_spent`). -/
 
 namespace PanZk.ToolCall
 
@@ -144,8 +145,7 @@ theorem sealed_witnessed (P : Primitives) (id : Bytes) (j : List CallRecord) (ca
 /-- **A sealed run of an agent's tool calls**, as a receiver holds it: the journal, the
 capabilities its records name, and the transcript the fold certifies. Every witnessed record was
 admitted under a grant delegated from its root, and its instance is its capability's; every
-refusal names the clause the admission gives (or a capability the receiver does not know); the
-meter of each grant is chained through the journal. -/
+refusal names the clause the admission gives (or a capability the receiver does not know). -/
 structure SealedToolRun (P : Primitives) (caps : List Capability) (id : Bytes) (j : List CallRecord)
     (carries : List Run.Carry) : Prop where
   opened : Opened id 0 Run.zero32 j

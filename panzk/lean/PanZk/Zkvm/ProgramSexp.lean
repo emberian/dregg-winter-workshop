@@ -11,7 +11,7 @@ Provides:
    `crates/panzk-zkvm::bundle::CompiledZkvmProgram` with zero hand-maintained register IDs in Rust.
 3. Canonical CakeML Pancake source emitter (`toPancake`) for dual-target `Target A` (`cake --pancake`)
    ↔ `Target B` (`panzk-zkvm` hiding ZK spine) bit-exact verification.
-4. Three canonical programs with kernel-checked `wfB = true` and `.sexp` roundtrip theorems:
+4. Three canonical programs, each with a kernel-checked `wfB = true`:
    - `slice4Program`: the original `"panzkv01"` 32-byte SHA-256 slice;
    - `kvCommitBlake3Program`: dynamic Twist-RAM KV lookup + `ite` conditional update + dynamic store
      + dual `@blake3` state-root commitments (`old_root` → `new_root`);

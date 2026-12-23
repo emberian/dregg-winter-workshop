@@ -9,7 +9,7 @@ used to absorb every region's circuit and field system, which a verifier hashed 
 proof, and each link a description of its ports; now the description is hashed once, when a book
 is loaded, a verifier holds the digest, and no coprocessor absorbs a description of its own.
 
-`bookDigest` is TurboSHAKE256 of the book's `SVB6` bytes (`encodeSemBook`: the file Lean emits and
+`bookDigest` is TurboSHAKE256 of the book's `SVB7` bytes (`encodeSemBook`: the file Lean emits and
 Rust decodes), under its own domain byte and at the width of the commitment's digest
 (`dsig_field::keccak::Digest`, `digestBytes`), so the name, the root mode and every region's cost,
 circuit, record, effects, ports, public tables and field system are under it. Two books with the

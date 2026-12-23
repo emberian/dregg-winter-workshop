@@ -212,13 +212,13 @@ def ppThmDeep (th : Thm) : String :=
 /-- Replay OpenTheory articles and print the theorems they export (the
 first eight, or all of them in full with `--exports`). With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
-and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkFast` also runs and
-prints its own count of open axioms (`VLINK`); `linkFast_sound` makes that
-count the one `linked_validated` is about, and `BASE` says whether
-`linkFast_bool` (so `linked_bool`) applies.
+and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkFastSem` also runs and
+prints its own count of open axioms (`VLINK`); `linkFastSem_residual_sound` is
+about the axioms left after the standard base's are discharged (`RESIDUAL`), and
+`BASE` says whether `linkFastSem_bool` applies.
 Exit status: 0 when everything checks (and, with `--link`, the verified
 check succeeds and every open axiom is one of `bool_defs`' axioms, so
-`linked_bool` applies), 1 on a checker failure, a name-linker failure or
+`linkFastSem_bool` applies), 1 on a checker failure, a name-linker failure or
 a refusal by the verified check, 2 on bad usage, 3 when the verified check
 succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
@@ -254,7 +254,7 @@ def main (args : List String) : IO UInt32 := do
         if !matching.isEmpty then
           portMatched := true
           let idxs := ", ".intercalate (matching.map fun (_, i) => toString i)
-          IO.println s!"PORT_CHECK OK {path}: export [{idxs}] matches exact AST+types of all 18 noShMem + 2 ShMem HOL4.panSem.evaluate defining equations (PanSemArticleBridge.checkPanSemEvaluateExact)"
+          IO.println s!"PORT_CHECK OK {path}: export [{idxs}] matches 18 exact noShMem clauses + 2 head-checked ShMem clauses of HOL4.panSem.evaluate (PanSemArticleBridge.checkPanSemEvaluateExact)"
         else if !link then
           let headMatch := (r.exports.zipIdx).filter fun (th, _) =>
             PanZk.HolMeta.checkPanSemEvaluateExport th
