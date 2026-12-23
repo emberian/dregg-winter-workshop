@@ -1066,7 +1066,8 @@ def batch(c, wide=False):
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
     save()
     # The light gates run from the target itself: nothing rebuilds it before this batch ends.
-    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {})}, c)
+    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}),
+          "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {})}, c)
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])

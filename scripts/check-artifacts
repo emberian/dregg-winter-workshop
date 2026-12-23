@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Does a commit name every generated file it reads?  scripts/check-artifacts [<rev>]   (default HEAD; seconds, no build)
+
+Reads the tree of <rev> alone, so other people's edits in the checkout do not matter. Reports, one a line:
+  * a file that Rust includes (include_bytes!, include_str!) or a job of scripts/artifacts.tsv reads, which is neither
+    tracked nor an output of a job: a clean build stops at it;
+  * an output of a job that is tracked: a copy that goes stale when its emitter changes;
+  * an output .gitignore does not name;
+  * a job that comes after, or reads an output of, a job that is not there or that it does not name in `after`;
+  * a Lean job whose emitter no lakefile of its project declares.
+An include in a macro_rules! is followed when its one parameter is the literal its uses give.
+"""
+import fnmatch, os, re, subprocess, sys
+
+top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+if top:                                  # a bare repository has none, and needs none
+    os.chdir(top)
+rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (sys.argv[1] if len(sys.argv) > 1 else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
+if not rev:
+    sys.exit(f"check-artifacts: no commit {sys.argv[1:]}")
+git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, errors="replace").stdout
+show = lambda p: git("show", f"{rev}:{p}")
+tracked = set(git("ls-tree", "-r", "--name-only", rev).splitlines())
+bad = []
+
+jobs = {}
+for l in show("scripts/artifacts.tsv").splitlines():
+    if l and not l.startswith(("#", "name\t")):
+        name, kind, d, target, args, outs, _cap, after = l.split("\t")
+        jobs[name] = dict(kind=kind, dir=d, target=target, cmd=f"{target} {args}", outs=outs.split(), after=[a for a in after.split(",") if a != "-"])
+maker = {o: n for n, j in jobs.items() for o in j["outs"]}
+dirs = [o for o in maker if o.endswith("/")]
+made = lambda p: maker.get(p) or next((maker[d] for d in dirs if p.startswith(d)), None)
+there = lambda p: p in tracked or made(p) or any(t.startswith(p.rstrip("/") + "/") for t in tracked) or any(o.startswith(p.rstrip("/") + "/") for o in maker)
+
+ignored = set(show(".gitignore").splitlines())
+inside = "\n".join(ignored)
+up = lambda o: (o.endswith("/") and (f"/{o}" in inside or o + ".gitignore" in tracked)) or any("/" + o[:i + 1] in ignored for i, c in enumerate(o) if c == "/")      # a directory above it is ignored
+loose = [o for o in maker if o not in tracked and "/" + o not in ignored and not up(o)]
+# Patterns, those of .gitignore files further down included.
+globs = [("", l) for l in ignored if l and not l.startswith("#") and ("*" in l or l[0] != "/")]
+globs += [(os.path.dirname(g) + "/", l) for g in tracked if g.endswith("/.gitignore") for l in show(g).splitlines() if l and not l.startswith("#")]
+def fits(o, d, l):
+    if not o.startswith(d): return False
+    o, l = o[len(d):], l.rstrip("/")
+    ups = [o[:i] for i, c in enumerate(o + "/") if c == "/"]                     # the file and every directory above it
+    return any(fnmatch.fnmatch(u if "/" in l else os.path.basename(u), l.lstrip("/")) for u in ups)
+named = {o for o in loose if any(fits(o, d, l) for d, l in globs)}
+bad += [f"{o}: tracked, and written by {maker[o]}" for o in maker if o in tracked]
+bad += [f"{o}: written by {maker[o]}, and .gitignore does not name it" for o in loose if o not in named]
+
+def before(n, seen):
+    for a in jobs[n]["after"]:
+        if a in jobs and a not in seen:
+            seen.add(a); before(a, seen)
+    return seen
+for n, j in jobs.items():
+    bad += [f"{n}: comes after {a}, which is no job" for a in j["after"] if a not in jobs]
+    for root, p in re.findall(r"@(SRC|OUT)@/([\w./+-]+)", j["cmd"]):
+        if root == "SRC" and not there(p) and p.split("/")[0] != "target":
+            bad.append(f"{n}: reads {p}, which is neither tracked nor written by a job")
+        m = maker.get(p)
+        if m and m != n and m not in before(n, set()):
+            bad.append(f"{n}: reads {p} and does not come after {m}")
+    if j["kind"] == "lean":
+        lake = "".join(show(f"{j['dir']}/{f}") for f in ("lakefile.toml", "lakefile.lean") if f"{j['dir']}/{f}" in tracked)
+        if not re.search(r'(name = "|lean_exe [«"]?)' + re.escape(j["target"]) + r'\b', lake):
+            bad.append(f"{n}: {j['dir']} declares no executable {j['target']}")
+
+crate = {}
+def crate_of(p):
+    d = os.path.dirname(p)
+    if d not in crate:
+        crate[d] = d if f"{d}/Cargo.toml" in tracked or not d else crate_of(d)
+    return crate[d]
+# An include names its file by literals, or in a macro_rules! by literals and one parameter, given at each use.
+inc = re.compile(r'include_(?:bytes|str)!\(\s*(?:concat!\(([^()]*(?:env!\("CARGO_MANIFEST_DIR"\))?[^()]*)\)|("[^"]*"))\s*,?\s*\)')
+part = re.compile(r'env!\("CARGO_MANIFEST_DIR"\)|"([^"]*)"|\$(\w+)|([^\s,]+)')
+def paths(src, m, f):
+    out, var = "", None
+    for q in part.finditer(m[1] or m[2]):
+        if q[0].startswith("env!"): out = "/" + crate_of(f)
+        elif q[1] is not None: out += q[1]
+        elif q[2] and var is None: var = q[2]; out += "\0"
+        else: return []
+    if not out.startswith("/"): out = "/" + os.path.dirname(f) + "/" + out
+    if var is None: return [os.path.normpath(out).lstrip("/")]
+    macro = re.findall(r"macro_rules!\s*(\w+)", src[:m.start()])
+    uses = re.findall(re.escape(macro[-1]) + r'!\s*[({\[]\s*"([^"]+)"\s*[)}\]]', src) if macro else []
+    return [os.path.normpath(out.replace("\0", u)).lstrip("/") for u in uses]
+text = git("grep", "-I", "-l", "-E", r"include_(bytes|str)!", rev, "--", "*.rs")
+files = [x.split(":", 1)[1] for x in text.splitlines()]
+blobs = subprocess.run(["git", "cat-file", "--batch"], input="".join(f"{rev}:{f}\n" for f in files).encode(), capture_output=True).stdout
+at = 0
+for f in files:
+    end = blobs.index(b"\n", at)
+    size = int(blobs[at:end].split()[-1])
+    src, at = blobs[end + 1:end + 1 + size].decode(errors="replace"), end + size + 2
+    src = re.sub(r'r(#+)".*?"\1|^\s*//.*?$', "", src, flags=re.M | re.S)       # raw strings quote code; comments too
+    for m in inc.finditer(src):
+        bad += [f"{f}: includes {p}, which is neither tracked nor written by a job" for p in paths(src, m, f) if not there(p)]
+
+for b in sorted(set(bad)):
+    print(b)
+print(f"check-artifacts {git('rev-parse', '--short', rev).strip()}: {len(jobs)} jobs, {len(maker)} outputs, {len(set(bad))} to fix")
+sys.exit(bool(bad))
