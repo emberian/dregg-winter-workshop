@@ -405,6 +405,7 @@ pub struct Place {
 
 /// The root of a batch's exits, and the path of each.
 pub fn exit_tree(at: &Place, exits: &[Exit]) -> ([u8; 32], Vec<[[u8; 32]; EXIT_DEPTH]>) {
+    assert!(exits.len() <= MAX_EXITS, "a settlement records at most {MAX_EXITS} exits");
     let h = HostKeccak256;
     let mut level = vec![[0; 32]; MAX_EXITS];
     for (i, (slot, e)) in level.iter_mut().zip(exits).enumerate() {
@@ -426,6 +427,9 @@ pub fn header_of(at: &Place, b: &BatchProof, got: &Received, zoda: [u8; 144]) ->
             return Err(BatchError::Deposits);
         }
         chain = l1::deposit_link(&HostKeccak256, &chain, b.pre.inbox + i as u64, d.amount, &d.to);
+    }
+    if got.exits.len() > MAX_EXITS {
+        return Err(BatchError::Exits);
     }
     let total = got.exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?;
     Ok(Header {

@@ -293,3 +293,37 @@ fn a_roster_needs_its_members_signatures() {
     let weak = Handoff { fault_bound: 2, quorum: 4, ..roster };
     assert_eq!(new(weak, &regs(&weak), BITS), no("no threshold above the corrupt members and within a quorum's honest ones"));
 }
+
+/// Foreign-epoch, foreign-instance, or out-of-range-round lanes and certificates cannot elicit a vote or poison the member's stand.
+#[test]
+fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {
+    let mut f0 = fix(0);
+    let mut f1 = fix(1);
+    let l0 = f0.com.lane(7, 0);
+    let l1 = f1.com.lane(7, 0);
+    let (b0, _) = f0.batch(l0, vec![]);
+    let (b1, _) = f1.batch(l1, vec![]);
+
+    // Wrong committee (epoch 1 vs member's epoch 0).
+    assert!(f0.members[0].prevote(&f1.com, l1, &b1, None).is_none());
+    // Spoofed lane instance or epoch passed against the member's own committee.
+    assert!(f0.members[0].prevote(&f0.com, Lane { instance: [0x99; 32], ..l0 }, &b0, None).is_none());
+    assert!(f0.members[0].prevote(&f0.com, Lane { epoch: 1, ..l0 }, &b0, None).is_none());
+    // Batch of another instance/epoch passed under `l0`.
+    assert!(f0.members[0].prevote(&f0.com, l0, &b1, None).is_none());
+    // Round >= member's committed `rounds` (3).
+    let out_round = f0.com.lane(7, 3);
+    let (b_out, _) = f0.batch(out_round, vec![]);
+    assert!(f0.members[0].prevote(&f0.com, out_round, &b_out, None).is_none());
+
+    // Valid certificate from epoch 1 must not lock or elicit a precommit from an epoch-0 member.
+    let polka1 = f1.prevote(&[0, 1, 2], 0, &b1, None).unwrap();
+    assert!(f0.members[0].precommit(&f1.com, &polka1).is_none());
+    let lock1 = f1.precommit(&[0, 1, 2], &polka1).unwrap();
+    assert!(f0.members[0].release(&f1.com, &lock1, &b1).is_err());
+
+    // Member 0's stand for seq 7 in epoch 0 remains completely clean.
+    let polka0 = f0.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
+    let lock0 = f0.precommit(&[0, 1, 2], &polka0).unwrap();
+    assert!(f0.members[0].release(&f0.com, &lock0, &b0).is_ok());
+}

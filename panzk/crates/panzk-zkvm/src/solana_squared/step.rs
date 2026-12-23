@@ -548,6 +548,9 @@ impl Batch {
         let taken = |a: &Self| a.ledger.acc.node(0, place(&to)) != ZERO;
         match self.ledger.get(&to).cloned() {
             None if taken(self) => {
+                if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
+                    return Err(StepError::Shape("more exits than a settlement records"));
+                }
                 let (k, a) = self.ledger.accounts.iter().find(|e| place(e.0) == place(&to)).expect("the account at a taken place");
                 let rec = record(k, a).ok_or(StepError::Shape("an account"))?;
                 let sibs = self.ledger.acc.siblings(place(&to));
@@ -658,6 +661,9 @@ impl Batch {
     /// Run a transaction. What the program would refuse is refused when the batch is proved; here the
     /// ledger has only to be able to hold what the transaction leaves.
     pub fn transaction(&mut self, t: &Transaction) -> Result<(), StepError> {
+        if self.exits.len().saturating_add(t.exits.len()) > dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
         let tx = t.digest();
         self.tag(6);
         self.tape.extend(tx);

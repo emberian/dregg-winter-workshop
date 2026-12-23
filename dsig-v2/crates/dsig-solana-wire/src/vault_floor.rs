@@ -166,6 +166,7 @@ impl Terms {
 
     /// Begin with the constants of `c`.
     pub fn begin(&mut self, c: &Checker) {
+        *self = Self::EMPTY;
         let nil = compress(&[LEVEL, 5, 0, 0], &ZERO);
         for (d, i) in self.constants.iter_mut().zip(&c.ids) {
             *d = compress(&[EXPR, CONST, *i, 0], &nil);
@@ -305,4 +306,52 @@ pub fn satisfied(c: &Circuit, before: u64, after: u64, r: &mut Reader<'_>) -> Re
         pin = out;
     }
     if pin == after { Ok(()) } else { Err(Refused::Program) }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    fn checker(seed: u64) -> Checker {
+        Checker {
+            key: [seed; 4],
+            env: [seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, 12],
+            ids: core::array::from_fn(|i| seed * 100 + i as u64 + 1),
+        }
+    }
+
+    #[test]
+    fn begin_resets_kept_long_numerals_and_progress() {
+        let (c1, c2) = (checker(1), checker(2));
+        // 1 row, 1 add gate: Inp + Lit(10) = Out.
+        let mut code = [0u8; 8 + GATE];
+        code[..8].copy_from_slice(&1u64.to_le_bytes());
+        code[8] = 0; // add
+        code[9] = 0; // Inp
+        code[18] = 3; // Lit
+        code[19..27].copy_from_slice(&10u64.to_le_bytes());
+        code[27] = 1; // Out
+        let circuit = Circuit::read(&code).unwrap();
+
+        let mut reused = Terms::EMPTY;
+        reused.begin(&c1);
+        assert_eq!(reused.make(900, 1_000), Ok(true));
+        assert!(reused.has(900));
+
+        // Re-beginning under another checker must wipe kept numerals, `count`, and `at`.
+        reused.begin(&c2);
+        assert!(!reused.has(900));
+        assert_eq!(reused.make(500, 1_000), Ok(true));
+        assert_eq!(reused.make(1_000, 1_000), Ok(true));
+
+        let mut fresh = Terms::EMPTY;
+        fresh.begin(&c2);
+        assert_eq!(fresh.make(500, 1_000), Ok(true));
+        assert_eq!(fresh.make(1_000, 1_000), Ok(true));
+
+        assert_eq!(
+            c2.roots(&mut reused, 500, 1_000, &circuit).unwrap(),
+            c2.roots(&mut fresh, 500, 1_000, &circuit).unwrap(),
+        );
+    }
 }

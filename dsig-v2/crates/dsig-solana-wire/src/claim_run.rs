@@ -292,8 +292,14 @@ impl<'a> Reader<'a> {
         let mut v = 0;
         for shift in [0, 7, 14] {
             let b = self.u8()? as usize;
+            if shift == 14 && b > 3 {
+                return Err(Refused::Message);
+            }
             v |= (b & 0x7F) << shift;
             if b < 0x80 {
+                if shift != 0 && b == 0 {
+                    return Err(Refused::Message);
+                }
                 return Ok(v);
             }
         }
@@ -366,7 +372,7 @@ pub fn record(b: &[u8]) -> Option<&Record> {
 
 impl Record {
     pub fn begin(&mut self, sealed: Dg, p: &Prog) {
-        (self.magic, self.sealed, self.key) = (RECORD_MAGIC, sealed, p.key);
+        *self = Record { magic: RECORD_MAGIC, sealed, key: p.key, state: [0; 25], at: 0, done: 0, digest: [0; 7] };
     }
 
     /// A hashed program: its key, the digest it is sealed under, and the one a configuration has.
@@ -447,6 +453,9 @@ pub fn open(h: &mut Head, m: &[u8], payer: &Key, vault: &Key, data: &[u8], recor
     if h.magic != 0 {
         return Err(Refused::State);
     }
+    // Whatever the account held, nothing of it is taken for a claim or for work done.
+    // SAFETY: `Head` is words, and all zero they are a head with nothing under way. In place: it is larger than a stack frame.
+    unsafe { core::ptr::write_bytes(h, 0, 1) };
     let mut r = Reader(data);
     let (stack, heap) = (r.u32()? as usize, r.u32()? as usize);
     if stack % 8 != 0 || heap % 8 != 0 || stack > STACK || heap > HEAP || MESSAGE + stack + heap > m.len() {
@@ -805,7 +814,11 @@ impl<'a> Message<'a> {
             body: b.len() - r.0.len(),
             instructions,
         };
-        if n > 64 || m.signers == 0 || m.signers > n { Err(Refused::Message) } else { Ok(m) }
+        if n > 64 || m.signers == 0 || m.ro_signed >= m.signers || m.signers + m.ro_unsigned > n {
+            Err(Refused::Message)
+        } else {
+            Ok(m)
+        }
     }
 
     fn writable(&self, i: usize) -> bool {
@@ -1766,4 +1779,85 @@ pub fn program_words(key: &Key, version: u64, entry: usize, code: &[u64], ro: &[
         u64::from_le_bytes(b)
     }));
     w
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn open_wipes_dirty_head_and_record_begin_wipes_done() {
+        let words = space(64, 64, 0, 0).div_ceil(8);
+        let mut backing = vec![0xAA55_AA55_AA55_AA55u64; words];
+        // SAFETY: aligned `u64` slice viewed as mutable bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 8) };
+        let (h, m) = split(buf).unwrap();
+        h.magic = 0; // Unopened magic word, with dirty `claims`, `count`, `phase`, `solana`, `floors`.
+        let forged_claims = h.claims;
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&64u32.to_le_bytes());
+        data.extend_from_slice(&64u32.to_le_bytes());
+        data.extend_from_slice(&[0x11; BOOK]);
+        data.push(0); // solana = 0
+        data.push(0); // floors = 0
+
+        let (payer, vault) = ([1u8; 32], [2u8; 32]);
+        open(h, m, &payer, &vault, &data, 0, |_| None).unwrap();
+        assert_eq!(h.claims, ZERO);
+        assert_eq!(h.count, 0);
+        assert_eq!(h.phase, IDLE);
+        assert_eq!(h.solana, 0);
+        assert_eq!(h.programs, 0);
+        assert_eq!(h.floors, 0);
+        assert!(!shows(h, &dg(&vault), &h.inst, &forged_claims));
+        assert!(!shows(h, &dg(&vault), &h.inst, &ZERO));
+
+        let prog_buf = program_words(&[7u8; 32], 3, 0, &[0x95], b"ro");
+        let prog = Prog::read(&prog_buf).unwrap();
+        let mut rec_words = [0xFFFF_FFFF_FFFF_FFFFu64; RECORD / 8];
+        // SAFETY: aligned `u64` array of `RECORD` bytes.
+        let rec_bytes = unsafe { core::slice::from_raw_parts_mut(rec_words.as_mut_ptr().cast::<u8>(), RECORD) };
+        let r = record_mut(rec_bytes).unwrap();
+        r.done = 1;
+        r.digest = [9; 7];
+        r.begin([3; 4], &prog);
+        assert!(r.hashed().is_none());
+        assert_eq!(r.hash(&prog, 1_000_000), Ok(true));
+        assert!(r.hashed().is_some());
+    }
+
+    #[test]
+    fn canonical_short_vec_and_message_header_bounds() {
+        for (enc, want) in [
+            (&[0x00][..], Some(0)),
+            (&[0x7F][..], Some(127)),
+            (&[0x80, 0x01][..], Some(128)),
+            (&[0xFF, 0x7F][..], Some(16_383)),
+            (&[0x80, 0x80, 0x01][..], Some(16_384)),
+            (&[0xFF, 0xFF, 0x03][..], Some(65_535)),
+            (&[0x80, 0x00][..], None),
+            (&[0x81, 0x00][..], None),
+            (&[0x80, 0x80, 0x00][..], None),
+            (&[0x80, 0x80, 0x04][..], None),
+            (&[0x80, 0x80, 0x80][..], None),
+        ] {
+            assert_eq!(Reader(enc).short().ok(), want, "{enc:?}");
+        }
+
+        let make_msg = |signers: u8, ro_signed: u8, ro_unsigned: u8, keys: u8| {
+            let mut b = vec![signers, ro_signed, ro_unsigned, keys];
+            b.extend((0..keys).flat_map(|i| [i + 1; 32]));
+            b.extend([0x55; 32]); // lifetime
+            b.push(0); // 0 instructions
+            b
+        };
+        assert!(Message::read(&make_msg(1, 0, 1, 2)).is_ok());
+        // Fee payer (`keys[0]`) cannot be read-only (`ro_signed >= signers`).
+        assert_eq!(Message::read(&make_msg(1, 1, 0, 2)).err(), Some(Refused::Message));
+        // Signed + read-only unsigned accounts cannot exceed total accounts `n`.
+        assert_eq!(Message::read(&make_msg(1, 0, 2, 2)).err(), Some(Refused::Message));
+    }
 }

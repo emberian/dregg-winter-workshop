@@ -154,3 +154,28 @@ fn lanes_that_were_changed_have_no_proof() {
     assert!(!proves(&changed(7, pool().holds()[0], pool().holds()[0] + 1)), "what the pool held at first");
     assert_eq!(o.after, pools[8]);
 }
+
+/// Out-of-range fee rates (`parts > PARTS`) or over-limit pool reserves return `None`/`Err` cleanly without arithmetic panic.
+#[test]
+fn invalid_terms_or_overlimit_pool_are_refused_without_panic() {
+    let asks = orders(2, 0);
+    let mut bad_fee = key();
+    bad_fee.terms.fee.parts = PARTS + 1;
+    assert!(replay(&bad_fee, &pool(), &asks).is_none());
+    assert!(run(&bad_fee, &pool(), &asks).is_err());
+
+    let mut bad_transfer = key();
+    bad_transfer.terms.transfer.parts = u64::MAX;
+    assert!(replay(&bad_transfer, &pool(), &asks).is_none());
+    assert!(run(&bad_transfer, &pool(), &asks).is_err());
+
+    for bad_pool in [
+        Pool { lamports: LIMIT, ..pool() },
+        Pool { lamports: LIMIT - 5, fees: 5, ..pool() },
+        Pool { tokens: u64::MAX, withheld: 1, ..pool() },
+    ] {
+        assert!(replay(&key(), &bad_pool, &asks).is_none());
+        assert!(replay(&key(), &bad_pool, &[]).is_none());
+        assert!(run(&key(), &bad_pool, &asks).is_err());
+    }
+}

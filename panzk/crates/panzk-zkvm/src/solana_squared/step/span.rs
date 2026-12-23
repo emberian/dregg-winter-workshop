@@ -100,6 +100,9 @@ impl Span {
 
     /// Its one proof for L1, over the challenge field `E`, and the ledger after it ([`Batch::prove_l1_in`]).
     pub fn prove_l1_in<E: SemField>(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof<E>, Ledger), StepError> {
+        if self.whole.exits.len() > MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
         self.whole.prove_l1_in(opening, room, entropy)
     }
 
@@ -214,5 +217,66 @@ mod tests {
         s.push(two).unwrap();
         s.push(three).unwrap();
         s.whole().run().unwrap();
+    }
+
+    /// Neither a single batch nor a span can accumulate more exits than an L1 settlement records (`MAX_EXITS = 256`),
+    /// whether by transactions or by deposit-collision refunds, and `batch::header_of` rejects `> MAX_EXITS` exits
+    /// instead of panicking inside `exit_tree`.
+    #[test]
+    fn exits_past_settlement_cap_are_refused() {
+        use crate::solana_squared::batch::{BatchError, BatchProof, Place, Received, header_of};
+        use crate::solana_squared::State;
+        use crate::solana_squared::evidence::Exit;
+
+        let (keys, from) = setup();
+        let mut b = Batch::new(INST, &from);
+        b.deposit(A, 1_000).unwrap();
+
+        // 256 collision-refund deposits fill the batch's L1 exit capacity (`place([1 | (k << 32), ..]) == place(A) == 1`).
+        for i in 1..=(MAX_EXITS as u64) {
+            let colliding = [A[0] | (i << 32), i, 0, 0];
+            b.deposit(colliding, 1).unwrap();
+        }
+        assert_eq!(b.exits.len(), MAX_EXITS);
+
+        // Exit #257 via another collision refund is rejected without mutating `exits` or `inbox`.
+        let inbox_before = b.ledger().inbox;
+        assert_eq!(
+            b.deposit([A[0] | (999 << 32), 999, 0, 0], 1),
+            Err(StepError::Shape("more exits than a settlement records")),
+        );
+        assert_eq!(b.exits.len(), MAX_EXITS);
+        assert_eq!(b.ledger().inbox, inbox_before);
+
+        // Exit #257 via a transaction is also rejected before mutating the tape or ledger.
+        let exits = vec![(L1, 1)];
+        let salt = [77, 0, 0, 0];
+        let tx = tx_of(&salt, &exits, [A].into_iter());
+        let moves = Moves::lamports(-1);
+        let nonce = b.ledger().get(&A).unwrap().as_vk().unwrap().nonce;
+        let m = b.leg_digest(&tx, &A, &ZERO, &moves).unwrap();
+        let leg = StepLeg { key: A, commitment: ZERO, moves, auth: Auth::Signed(keys[0].sign(nonce, &m).unwrap()) };
+        assert_eq!(
+            b.transaction(&Transaction { salt, legs: vec![leg], exits, fee: 0, ..Transaction::default() }),
+            Err(StepError::Shape("more exits than a settlement records")),
+        );
+        assert_eq!(b.exits.len(), MAX_EXITS);
+
+        // Off-chain `batch::header_of` returns `Err(BatchError::Exits)` rather than panicking in `exit_tree`.
+        let at = Place { instance: [0x42; 32], epoch: 0, seq: 0, inbox_chain: [0; 32] };
+        let dummy = BatchProof {
+            pre: Default::default(),
+            actions: Vec::new(),
+            messages: Vec::new(),
+            deposits: Vec::new(),
+            after: Default::default(),
+            images: Vec::new(),
+            pq: None,
+        };
+        let got = Received {
+            post: State::default(),
+            exits: vec![Exit { recipient: [7; 32], amount: 1 }; MAX_EXITS + 1],
+        };
+        assert_eq!(header_of(&at, &dummy, &got, [0; 144]).err(), Some(BatchError::Exits));
     }
 }

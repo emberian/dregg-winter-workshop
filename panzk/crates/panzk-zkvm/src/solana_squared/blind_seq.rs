@@ -569,6 +569,8 @@ struct Stand {
 
 /// A member of a committee for an epoch.
 pub struct Member {
+    instance: [u8; 32],
+    roster_epoch: u64,
     index: u32,
     bits: u8,
     rounds: u8,
@@ -594,7 +596,24 @@ impl Member {
         let tags = seqs.flat_map(|s| (0..rounds).map(move |r| (s, r))).map(|(s, r)| Ok((lane(s, r).tag()?, bits))).collect::<Result<Vec<_>, BlindError>>()?;
         let epoch = master.commit_ticketed(index, &[], &tags)?;
         let (votes, key) = sig::keygen(&derive(b"votes"));
-        Ok(Member { index, bits, rounds, master, epoch, key, votes: votes.bytes().to_vec(), stands: BTreeMap::new() })
+        Ok(Member {
+            instance: roster.instance,
+            roster_epoch: roster.epoch,
+            index,
+            bits,
+            rounds,
+            master,
+            epoch,
+            key,
+            votes: votes.bytes().to_vec(),
+            stands: BTreeMap::new(),
+        })
+    }
+
+    /// Whether `com` is the member's own committee and `lane` one of the rounds it has keys for. Its stands are by sequence number
+    /// alone, so it votes and releases on no other.
+    fn owns(&self, com: &Committee, lane: &Lane) -> bool {
+        (com.roster.instance, com.roster.epoch) == (self.instance, self.roster_epoch) && *lane == com.lane(lane.seq, lane.round) && lane.round < self.rounds
     }
 
     /// The member's keys as its roster's key signs them.
@@ -612,6 +631,9 @@ impl Member {
     /// Whether the member prevotes `batch` in the round of `lane`: once a round, and where it is locked on another batch only
     /// with a quorum's later prevotes for this one. The caller has checked the batch ([`BlindBatch::check`]).
     pub fn prevote(&mut self, com: &Committee, lane: Lane, batch: &BlindBatch, valid: Option<&Certificate>) -> Option<Ballot> {
+        if !self.owns(com, &lane) || !self.owns(com, &batch.lane) {
+            return None;
+        }
         let root = batch.root();
         let later = |from: u8| {
             valid.is_some_and(|c| {
@@ -637,7 +659,7 @@ impl Member {
     /// The member precommits what `polka` shows a quorum prevoted, once a round, and is locked on it.
     pub fn precommit(&mut self, com: &Committee, polka: &Certificate) -> Option<Ballot> {
         let b = polka.ballot;
-        if b.phase != Phase::Prevote || com.certified(polka).is_err() {
+        if !self.owns(com, &b.lane) || b.phase != Phase::Prevote || com.certified(polka).is_err() {
             return None;
         }
         let s = self.stands.entry(b.lane.seq).or_default();
@@ -661,6 +683,9 @@ impl Member {
     /// Hand out the keys of `batch`'s tickets, which `lock` locks, and erase every key of its sequence number. `None` for a
     /// batch without orders.
     pub fn release(&mut self, com: &Committee, lock: &Certificate, batch: &BlindBatch) -> Result<Option<TicketRelease>, BlindError> {
+        if !self.owns(com, &lock.ballot.lane) || !self.owns(com, &batch.lane) {
+            return Err(BlindError::Batch("of another instance, epoch or round"));
+        }
         com.locks(lock, batch)?;
         let s = self.stands.entry(batch.lane.seq).or_default();
         if s.released {

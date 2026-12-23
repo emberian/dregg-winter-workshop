@@ -60,6 +60,11 @@ impl Terms {
     fn words(&self) -> Root {
         [self.fee.parts, self.fee.cap, self.transfer.parts, self.transfer.cap]
     }
+
+    /// Lean `Terms.Ok`.
+    fn ok(&self) -> bool {
+        self.fee.parts <= PARTS && self.transfer.parts <= PARTS
+    }
 }
 
 /// What a pool's account is under.
@@ -113,12 +118,20 @@ impl Pool {
 
     /// The lamports and the tokens its account must have.
     pub fn holds(&self) -> [u64; 2] {
-        [self.lamports + self.fees, self.tokens + self.withheld]
+        [self.lamports.saturating_add(self.fees), self.tokens.saturating_add(self.withheld)]
+    }
+
+    /// Lean `Pool.Ok`.
+    fn ok(&self) -> bool {
+        self.holds().iter().all(|h| *h < LIMIT)
     }
 
     /// Take `ask` (Lean `fill`): what it is paid, which is `0` when the pool stays as it was. Returned too are the two blocks the
     /// lane reads. `None` for an order no lane takes: one over the limit, or to a pool without reserves.
     fn take(&mut self, t: &Terms, ask: &Ask) -> Option<(u64, [Root; 2])> {
+        if !t.ok() || !self.ok() {
+            return None;
+        }
         let (mut a, mut b) = ((self.lamports, self.fees), (self.tokens, self.withheld));
         let (mut into, mut out_of) = (t.fee, t.transfer);
         if ask.sell {
@@ -208,6 +221,9 @@ pub fn run(key: &PoolKey, pool: &Pool, asks: &[Ask]) -> Result<(Outcome, SemExec
 
 /// The pool after `asks`, and what each was paid, with nothing proved: what a receiver that has the orders can do itself.
 pub fn replay(key: &PoolKey, pool: &Pool, asks: &[Ask]) -> Option<(Pool, Vec<u64>)> {
+    if !key.terms.ok() || !pool.ok() {
+        return None;
+    }
     let mut after = *pool;
     let paid = asks.iter().map(|o| after.take(&key.terms, o).map(|t| t.0)).collect::<Option<_>>()?;
     Some((after, paid))
