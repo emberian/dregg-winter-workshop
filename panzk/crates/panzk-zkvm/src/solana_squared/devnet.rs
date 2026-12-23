@@ -9,7 +9,7 @@ use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::samasika::{self, Block, Preconf, Tip};
 use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
-use dsig_solana_wire::semvm::{machine, settle};
+use dsig_solana_wire::semvm::{machine, pieces, settle};
 use dsig_solana_wire::wire;
 use ed25519_dalek::{Signer as _, SigningKey};
 use litesvm::{LiteSVM, types::TransactionResult};
@@ -397,31 +397,31 @@ impl Devnet {
         let data = [&0u32.to_le_bytes()[..], &lamports.to_le_bytes(), &(space as u64).to_le_bytes(), PROGRAM.as_ref()].concat();
         let payer = AccountMeta::new(self.payer.pubkey(), true);
         let make = Instruction { program_id: Pubkey::default(), accounts: vec![payer.clone(), AccountMeta::new(new.pubkey(), true)], data };
-        let open = ix(vec![payer.clone(), ro(key), rw(new.pubkey())], vec![l1::CHECK_OPEN]);
+        // The words before are the key's, and the check takes them from it.
+        let bytes = machine::bytes(proof).get(8 * machine::written_from(words)..).ok_or("a proof shorter than its header")?;
+        let id = pieces::id(bytes);
+        let open = ix(vec![payer.clone(), ro(key), rw(new.pubkey())], [&[l1::CHECK_OPEN][..], &id].concat());
         let mut spent = Spent::default();
         self.svm.expire_blockhash();
         let tx = signed_tx(&self.svm, &[make, open], &[&self.payer, &new], 100_000)?;
         spent.add(units(self.svm.send_transaction(tx))?);
         let check = new.pubkey();
-        // The words before are the key's, and the check takes them from it.
-        let from = 8 * machine::written_from(words);
-        let bytes = machine::bytes(proof).get(from..).ok_or("a proof shorter than its header")?;
-        let mut rest = bytes.chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
-        loop {
+        let mut rest = bytes.chunks(pieces::PIECE).enumerate();
+        for nth in 0u32.. {
             let d = self.svm.get_account(&check).ok_or("the check's account")?.data;
             if u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().expect("8 bytes")) == machine::DONE {
                 return Ok((check.to_bytes(), spent));
             }
             let more = rest.next();
-            let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
-            let write = more.map(|(at, c)| {
-                let data = [&[l1::CHECK_WRITE][..], &(at as u32).to_le_bytes(), c].concat();
+            let write = more.map(|(i, c)| {
+                let data = [&[l1::CHECK_WRITE][..], &id, &(i as u32).to_le_bytes(), c].concat();
                 ix(vec![payer.clone(), rw(check)], data)
             });
-            let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
+            let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &nth.to_le_bytes()].concat();
             let crank = ix(vec![payer.clone(), ro(key), ro(book), rw(check)], data);
             spent.add(self.send(&write.into_iter().chain([crank]).collect::<Vec<_>>(), false, CRANK)?);
         }
+        Err("a check that does not end".into())
     }
 
     /// Tell a finished check what its batch took in and paid, and that it is the vault's next.

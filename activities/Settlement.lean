@@ -4,8 +4,8 @@ import Native
 /-!
 Settling one batch of a SolanaSquared vault on L1, by a payer who may stop anywhere.
 
-A vault that asks for a proof, or for the batch's items to be run, takes some fifty transactions: an account is
-made and paid rent for, the work is done in it call by call, the vault settles by it, and it is closed. The payer has one
+A vault that asks for a proof, or for the batch's items to be run, takes some two hundred transactions: an account is
+made and paid rent for, the work is done in it by calls, and one transaction settles by it and closes it. The payer has one
 address for such an account per vault. So a restart finds what was left there: this batch's work, which goes on, or another's,
 which is closed for its rent.
 
@@ -37,6 +37,7 @@ inductive Op where
   | make
   /-- Go on with the work until it is whole. -/
   | work
+  /-- Settle, by the work if there is any, whose account the same transaction closes. -/
   | settle
   /-- The vault's last batch is this one. -/
   | ours
@@ -131,7 +132,7 @@ def answers (k : Kind) (w : World) : Op → List (Bool × World)
     | .whole => [(false, w), (true, w)]
     | _ => [(false, w)]
   | .settle => (false, w) ::
-      if w.vault = .next ∧ (k = .vouched ∨ w.slot = .whole) then [(true, ⟨w.slot, .ours⟩)] else []
+      if w.vault = .next ∧ (k = .vouched ∨ w.slot = .whole) then [(true, ⟨if k = .worked then .empty else w.slot, .ours⟩)] else []
   | .ours => [(w.vault == .ours, w)]
 
 /-- What this attempt was told so far. A restart begins with nothing. -/
@@ -270,7 +271,8 @@ inductive History (k : Kind) : World → Nat → List Event → World → Prop w
       History k w (n + 1) log z
 
 def made (e : Event) : Bool := e.op == .make && e.ok
-def cleared (e : Event) : Bool := e.op == .clear && e.ok
+/-- The account was closed, by itself or with the settlement by it. -/
+def cleared (k : Kind) (e : Event) : Bool := (e.op == .clear || (e.op == .settle && k == .worked)) && e.ok
 def landed (e : Event) : Bool := e.op == .settle && e.ok
 
 def World.rent (w : World) : Nat := if w.slot = .empty then 0 else 1
@@ -280,21 +282,21 @@ private theorem others_keep : ∀ w, ∀ u ∈ others w, u.rent = w.rent ∧ u.w
   rintro ⟨s, v⟩; cases s <;> cases v <;> decide
 
 private theorem answers_count (k : Kind) : ∀ (w : World) (op : Op), ∀ a ∈ answers k w op,
-    (made ⟨{}, w, op, a.1⟩).toNat + w.rent = (cleared ⟨{}, w, op, a.1⟩).toNat + a.2.rent ∧
+    (made ⟨{}, w, op, a.1⟩).toNat + w.rent = (cleared k ⟨{}, w, op, a.1⟩).toNat + a.2.rent ∧
     (landed ⟨{}, w, op, a.1⟩).toNat + a.2.waits ≤ w.waits := by
   rintro ⟨s, v⟩ op
   cases k <;> cases s <;> cases v <;> cases op <;> decide
 
-private def Counts (w : World) (log : List Event) (u : World) (n : Nat) : Prop :=
-  log.countP made + w.rent = log.countP cleared + u.rent ∧ log.countP landed + u.waits ≤ n + w.waits
+private def Counts (k : Kind) (w : World) (log : List Event) (u : World) (n : Nat) : Prop :=
+  log.countP made + w.rent = log.countP (cleared k) + u.rent ∧ log.countP landed + u.waits ≤ n + w.waits
 
 private theorem attempts_count {k} {p : Process} {s u : State} {trace stop}
     (run : Attempts (host k) p s trace stop u) :
-    ∃ new, u.log = s.log ++ new ∧ Counts s.world new u.world 0 := by
+    ∃ new, u.log = s.log ++ new ∧ Counts k s.world new u.world 0 := by
   have one {s : State} {v op b w} (near : v ∈ others s.world) (reply : (b, w) ∈ answers k v op) :
-      Counts s.world [⟨s.told, v, op, b⟩] w 0 := by
+      Counts k s.world [⟨s.told, v, op, b⟩] w 0 := by
     have a := answers_count k v op _ reply
-    change (made ⟨s.told, v, op, b⟩).toNat + _ = (cleared ⟨s.told, v, op, b⟩).toNat + _ ∧
+    change (made ⟨s.told, v, op, b⟩).toNat + _ = (cleared k ⟨s.told, v, op, b⟩).toNat + _ ∧
       (landed ⟨s.told, v, op, b⟩).toNat + _ ≤ _ at a
     have o := others_keep _ _ near
     simp only [Counts, List.countP_cons, List.countP_nil, Nat.zero_add]
@@ -315,7 +317,7 @@ private theorem attempts_count {k} {p : Process} {s u : State} {trace stop}
     simp only [Counts, State.after, List.countP_cons, List.countP_nil] at head tail ⊢
     omega
 
-private theorem history_counts {k w n log z} (h : History k w n log z) : Counts w log z n := by
+private theorem history_counts {k w n log z} (h : History k w n log z) : Counts k w log z n := by
   induction h with
   | rest => simp [Counts]
   | attempt now _ ih =>
@@ -334,7 +336,7 @@ private theorem history_counts {k w n log z} (h : History k w n log z) : Counts 
 /-- However often a payer stops and over however many batches, it is out the rent of one account at most: every other one it made is
 closed. -/
 theorem one_account {k w n log z} (h : History k w n log z) :
-    log.countP made + w.rent = log.countP cleared + z.rent ∧ z.rent ≤ 1 :=
+    log.countP made + w.rent = log.countP (cleared k) + z.rent ∧ z.rent ≤ 1 :=
   ⟨(history_counts h).1, by unfold World.rent; split <;> omega⟩
 
 /-- It settles no batch twice. -/

@@ -834,8 +834,8 @@ fn a_run_goes_on_where_it_stopped() {
         items,
     };
     let items = b.l1_items(RUN_PAIRS).unwrap();
-    // It is made, given its items, settled by, and closed.
-    let sends = pack_items(&items).len() as u64 + 3;
+    // It is made, given its items, and settled by, which closes it.
+    let sends = pack_items(&items).len() as u64 + 2;
     for loses in [Loses::Answers, Loses::Both] {
         let (l, h) = open();
         let payer = l.payer().unwrap().pubkey().to_bytes();

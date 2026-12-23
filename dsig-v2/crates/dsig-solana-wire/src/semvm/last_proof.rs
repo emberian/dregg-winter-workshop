@@ -23,11 +23,16 @@ use crate::keccak::{Digest, Keccak256Oracle};
 pub const PROOF_OPEN: u8 = 96;
 pub const PROOF_WRITE: u8 = 97;
 pub const PROOF_CLOSE: u8 = 98;
-pub const TAKE: u8 = 99;
+pub const TAKE: u8 = 100;
+/// Whether all of it is written.
+pub const PROOF_WHOLE: u8 = 99;
 
 // The account of a statement and proof. The other program reads it from `P_STATEMENT` on and lets the bytes before be its owner's.
 pub const PROOF_MAGIC: &[u8; 8] = b"SSQLASTP";
 pub const P_PAYER: usize = 8;
+/// What the payer calls it, and a bit for each piece that is there ([`super::pieces`]).
+pub const P_ID: usize = 40;
+pub const P_MARKS: usize = 48;
 pub const P_STATEMENT: usize = 64;
 
 /// Words of a statement of that program. A batch's are the first [`STATEMENT_WORDS`], and the rest are zero.

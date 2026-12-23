@@ -11,7 +11,7 @@
 use dsig_lastproof::circuit::Circuit;
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired;
-use dsig_solana_wire::semvm::last_proof::{self, CHECKED, P_STATEMENT, PROOF_CLOSE, PROOF_OPEN, PROOF_WRITE, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_WORK, TAKE};
+use dsig_solana_wire::semvm::last_proof::{self, CHECKED, P_ID, P_MARKS, P_STATEMENT, PROOF_CLOSE, PROOF_OPEN, PROOF_WHOLE, PROOF_WRITE, S_DIGEST, S_NAME, S_OPENER, S_PROOF, TAKE};
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
@@ -77,9 +77,6 @@ impl LastProof {
         Pubkey::new_from_array(self.program)
     }
 
-    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
-        self.bytes.chunks(CHUNK).enumerate().map(|(i, c)| (i * CHUNK, c))
-    }
 }
 
 /// The accounts of the work.
@@ -116,7 +113,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(Held { proof: of(ours), state: of(p.program), check: of(ours) })
     }
 
-    /// Whether what is there is the work of this proof for this batch, as far as it went. An account that is still written takes any bytes.
+    /// Whether what is there is the work of this proof for this batch, as far as it went.
     pub(super) fn last_fits(&self, p: &LastProof) -> Result<bool, String> {
         let (at, held, h) = (self.last_at(p)?, self.last_held(p)?, self.h);
         if let Some(check) = &held.check {
@@ -129,7 +126,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             return Ok(of_this && (b.told().is_none() || (settle::digest(&b.vault), b.seq) == (h.instance, h.seq)));
         }
         let Some(proof) = &held.proof else { return Ok(false) };
-        if proof.len() != P_STATEMENT + p.bytes.len() {
+        if proof.len() != P_STATEMENT + p.bytes.len() || proof[P_ID..P_MARKS] != pieces::id(&p.bytes) {
             return Ok(false);
         }
         let Some(state) = &held.state else { return Ok(true) };
@@ -148,15 +145,6 @@ impl<R: L1Rpc> Settling<'_, R> {
         let me = self.l1.payer()?.pubkey();
         let missing = self.l1.rpc.rent_exempt_minimum(space)?.saturating_sub(self.l1.balance(&at.to_bytes())?);
         Ok(vec![transfer(&me, at, missing), allocate_with_seed(at, &me, seed, space as u64, program), assign_with_seed(at, &me, seed, program)])
-    }
-
-    /// [`Settling::step`] of a transaction that makes `account`.
-    fn begin(&mut self, account: Pubkey, instructions: &[Instruction], units: u32) -> Result<bool, String> {
-        let took = self.sent(instructions, &[self.l1.payer()?], units)?;
-        if !took && self.l1.account(&account)?.is_some_and(|a| !a.data.is_empty()) {
-            return Err(format!("the work of batch {} moved on under this attempt", self.h.seq));
-        }
-        Ok(took)
     }
 
     fn closed(&self, p: &LastProof, at: &At, held: &Held) -> Result<Vec<Instruction>, String> {
@@ -186,63 +174,49 @@ impl<R: L1Rpc> Settling<'_, R> {
     pub(super) fn last_make(&mut self, p: &LastProof) -> Result<bool, String> {
         let (at, l1, payer) = (self.last_at(p)?, self.l1, self.l1.payer()?);
         let mut all = self.made(&at.proof, P_STATEMENT + p.bytes.len(), &l1.program())?;
-        all.push(l1.ix(vec![signer(payer), rw(at.proof.0)], vec![PROOF_OPEN]));
-        self.sent(&all, &[payer], CALL_UNITS)
+        all.push(l1.ix(vec![signer(payer), rw(at.proof.0)], [&[PROOF_OPEN][..], &pieces::id(&p.bytes)].concat()));
+        self.sent_all(&[all], CALL_UNITS, false)
     }
 
-    /// Write what is not there, have it checked, make a check of it, and tell what the batch took in and paid.
-    pub(super) fn last(&mut self, p: &LastProof, flows: [&[Crossing]; 2]) -> Result<bool, String> {
+    /// Write what is not there, have it checked, and make a check of it. Each waits for a block to have the one before: a call that ran without it is refused,
+    /// and the next attempt goes on from what is there.
+    pub(super) fn last(&mut self, p: &LastProof) -> Result<bool, String> {
         let (at, l1, payer) = (self.last_at(p)?, self.l1, self.l1.payer()?);
-        let mut held = self.last_held(p)?;
-        if held.check.is_none() {
-            let mut there = held.proof.clone().ok_or("the proof's account is gone")?;
-            for (from, c) in p.chunks() {
-                let here = P_STATEMENT + from..P_STATEMENT + from + c.len();
-                if there[here.clone()] == *c {
-                    continue;
-                }
-                let data = [&[PROOF_WRITE][..], &(from as u32).to_le_bytes(), c].concat();
-                if !self.step(at.proof.0, &there, &[l1.ix(vec![signer(payer), rw(at.proof.0)], data)], CALL_UNITS)? {
-                    return Ok(false);
-                }
-                there[here].copy_from_slice(c);
-            }
-            let call = |part: u8, more: Vec<AccountMeta>| Instruction {
-                program_id: p.program(),
-                accounts: [vec![ro(at.proof.0), rw(at.state.0)], more].concat(),
-                data: vec![part],
-            };
-            if held.state.as_ref().map_or(Ok(0), |s| u64_at(s, 0))? == FIRST as u64 {
-                let mut first = self.made(&at.state, p.state, &p.program())?;
-                first.push(call(FIRST, vec![AccountMeta::new_readonly(payer.pubkey(), true)]));
-                if !self.begin(at.state.0, &first, HEAVY_UNITS)? {
-                    return Ok(false);
-                }
-            }
-            loop {
-                let seen = l1.rpc.data_prefix(&at.state.0, S_WORK)?.ok_or("the state of the last proof's check is gone")?;
-                let next = u64_at(&seen, 0)?;
-                if next == CHECKED {
-                    break;
-                }
-                let part = u8::try_from(next).map_err(|_| "the state of the last proof's check names no call")?;
-                if !self.step(at.state.0, &seen, &[call(part, vec![])], HEAVY_UNITS)? {
-                    return Ok(false);
-                }
-            }
-            held = self.last_held(p)?;
-            let mut taken = self.made(&at.check, 8 * last_proof::CHECK_WORDS, &l1.program())?;
-            taken.push(l1.ix(vec![signer(payer), ro(at.state.0), rw(at.check.0)], vec![TAKE]));
-            taken.extend(self.closed(p, &at, &held)?);
-            if !self.begin(at.check.0, &taken, CALL_UNITS)? {
-                return Ok(false);
-            }
-            held = self.last_held(p)?;
-        }
-        let check = held.check.ok_or("the check's account is gone")?;
-        if u64_at(&check, 8 * machine::c::PHASE)? == machine::SETTLED {
+        if self.now(&at.check.0, 8)?.is_some() {
             return Ok(true);
         }
-        self.tell(at.check.0, check, flows, &p.key()?)
+        let head = self.now(&at.proof.0, P_STATEMENT)?.ok_or("the proof's account is gone")?;
+        if !self.upload(at.proof.0, PROOF_WRITE, pieces::id(&p.bytes), &words(&head[P_MARKS..]), &p.bytes)? {
+            return Ok(false);
+        }
+        let call = |part: u8, more: Vec<AccountMeta>| Instruction {
+            program_id: p.program(),
+            accounts: [vec![ro(at.proof.0), rw(at.state.0)], more].concat(),
+            data: vec![part],
+        };
+        let mut next = self.now(&at.state.0, 8)?.map_or(Ok(FIRST as u64), |s| u64_at(&s, 0))?;
+        if next == FIRST as u64 {
+            let mut first = self.made(&at.state, p.state, &p.program())?;
+            // The other program does not see which pieces are there.
+            first.push(l1.ix(vec![ro(at.proof.0)], vec![PROOF_WHOLE]));
+            first.push(call(FIRST, vec![AccountMeta::new_readonly(payer.pubkey(), true)]));
+            if !self.sent_all(&[first], HEAVY_UNITS, false)? {
+                return Ok(false);
+            }
+        }
+        loop {
+            next = u64_at(&self.now(&at.state.0, 8)?.ok_or("the state of the last proof's check is gone")?, 0)?;
+            if next == CHECKED {
+                break;
+            }
+            let part = u8::try_from(next).map_err(|_| "the state of the last proof's check names no call")?;
+            if !self.sent_all(&[vec![call(part, vec![])]], HEAVY_UNITS, false)? {
+                return Ok(false);
+            }
+        }
+        let mut taken = self.made(&at.check, 8 * last_proof::CHECK_WORDS, &l1.program())?;
+        taken.push(l1.ix(vec![signer(payer), ro(at.state.0), rw(at.check.0)], vec![TAKE]));
+        taken.extend(self.closed(p, &at, &Held { proof: Some(vec![]), state: Some(vec![]), check: None })?);
+        self.sent_all(&[taken], CALL_UNITS, false)
     }
 }

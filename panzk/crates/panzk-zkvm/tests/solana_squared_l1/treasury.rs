@@ -273,7 +273,8 @@ fn l1_admits_a_treasurys_key_itself() {
         // A check begun and not finished, of the best certificate there is.
         let words = split.words().unwrap();
         let (begun, _) = b.l.upload(&b.floors, &words, 54);
-        b.l.crank(&b.floors, begun, Some((0, &machine::bytes(&words)[..CHUNK])), CHUNK / 8).unwrap();
+        let bytes = written(&b.floors.words, &words);
+        b.l.crank(&b.floors, begun, &pieces::id(bytes), Some((0, &bytes[..PIECE]))).unwrap();
         b.l.checks = [(of(&c.v1), one)].into();
         let (a, r) = b.l.open_claims(&opening, &shows, &[], 70);
         r.unwrap();

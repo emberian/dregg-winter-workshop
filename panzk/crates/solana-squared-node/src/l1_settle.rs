@@ -5,6 +5,10 @@
 //! often it is interrupted. Here is what each operation asks of L1 or does there. An operation answers yes or no only when L1 did: a
 //! transaction or a read without an answer ends the attempt ([`Unlanded::Unanswered`]) and leaves the account of the work as it is, for the next one.
 //!
+//! A proof goes to L1 all at once: its pieces may land in any order, and so may the calls that check them, each of which goes on from whichever ran before it
+//! (`dsig_solana_wire::semvm::pieces`). So these wait for a block to have them and no longer. What is waited for until it is confirmed is the settlement, which
+//! is one transaction with the end of the work: a batch's deposits and exits are told, the vault settles, and the account is closed.
+//!
 //! The work of a batch, the check of its proof or the run of its items, is in one account at an address that the payer and the vault
 //! determine. Whoever restarts with the payer's key finds it there without having kept anything.
 
@@ -21,8 +25,14 @@ use program::{SettlementOp, vouched, worked};
 
 /// Deposits or exits told in one `CHECK_FLOWS`.
 const FLOWS: usize = 20;
-/// Calls a check may take after its proof is written. The largest rooms take some fifty.
+/// Calls a check may take. The largest rooms take some eighty.
 const MAX_CRANKS: usize = 512;
+/// Compute units of a transaction that writes one piece of a proof. A block has so many for one account, and counts what is asked for.
+const WRITE_UNITS: u32 = 30_000;
+/// How often an attempt looks at what a check lacks and sends it. More than twice is of blocks that were lost with what they had.
+const ROUNDS: usize = 16;
+/// The first bytes of a check: how far it is, and the batch.
+const HEAD: usize = 8 * machine::c::LEN + size_of::<settle::Batch>();
 /// Records of deposits closed by one transaction.
 const CLOSED_AT_ONCE: usize = 16;
 /// The number of the run that settles a batch, among those of its payer ([`VaultClient::run_address`]).
@@ -69,27 +79,35 @@ impl Check<'_> {
         Ok(8 * (machine::state_words(self.vk_words).ok_or("the words are not a proof's key")? + self.proof_words.len()))
     }
 
-    /// What is to be written of the proof, by offset. The words before are the key's, and the check takes them from it.
-    fn chunks(&self) -> Result<impl Iterator<Item = (usize, &[u8])>, String> {
-        let from = 8 * machine::written_from(self.vk_words);
-        let bytes = machine::bytes(self.proof_words).get(from..).ok_or("a proof shorter than its header")?;
-        Ok(bytes.chunks(CHUNK).enumerate().map(move |(i, c)| (from + i * CHUNK, c)))
+    /// What is to be written of the proof. The words before are the key's, and the check takes them from it.
+    fn own(&self) -> Result<&[u8], String> {
+        Ok(machine::bytes(self.proof_words).get(8 * machine::written_from(self.vk_words)..).ok_or("a proof shorter than its header")?)
     }
 
-    /// Whether the check in `held` is of this proof for batch `h`, as far as it went: every word it has read is the proof's.
-    fn fits(&self, held: &[u8], h: &Header) -> Result<bool, String> {
-        if held.len() != self.space()? {
-            return Ok(false);
-        }
-        let mut w = words(held);
-        if w[machine::c::MAGIC] != machine::CHECK_MAGIC || machine::bytes(&w[machine::c::KEY..machine::c::PHASE]) != sealed_key_digest(self.vk_words) {
-            return Ok(false);
-        }
-        let from = machine::written_from(self.vk_words);
-        let there = &w[w.len() - self.proof_words.len()..];
-        let differs = (from..there.len()).find(|&i| there[i] != self.proof_words[i]);
-        // One that is read stays as it is, and those before it too.
-        if differs.is_some_and(|i| !machine::writable(&w, i as u64)) {
+    /// The account when all of the proof is there and none of it is read.
+    fn begun(&self) -> Result<Vec<u64>, String> {
+        let mut w = vec![0; self.space()? / 8];
+        let from = w.len() - self.proof_words.len();
+        w[from..].copy_from_slice(self.proof_words);
+        (w[machine::c::MAGIC], w[machine::c::PHASE], w[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, self.proof_words.len() as u64);
+        w[machine::c::ABSORBED] = self.vk_words[machine::k::ABSORBED];
+        Ok(w)
+    }
+
+    /// How many calls the check in `w` takes to its end, or until L1 refuses the proof.
+    fn calls(&self, mut w: Vec<u64>) -> Option<usize> {
+        let there = self.proof_words.len() as u64;
+        (1..=MAX_CRANKS).find(|_| machine::crank(&HostKeccak256, self.vk_words, self.book_words, &mut w, CRANK_UNITS as u64, there).unwrap_or(true))
+    }
+
+    /// Whether the check whose account begins with `head` is of this proof for batch `h`, as far as it went.
+    fn fits(&self, head: &[u8], h: &Header) -> Result<bool, String> {
+        let mut w = words(head);
+        if head.len() != HEAD
+            || w[machine::c::MAGIC] != machine::CHECK_MAGIC
+            || machine::bytes(&w[machine::c::KEY..machine::c::PHASE]) != sealed_key_digest(self.vk_words)
+            || machine::bytes(&w[machine::c::ID..machine::c::FROM]) != pieces::id(self.own()?)
+        {
             return Ok(false);
         }
         if w[machine::c::PHASE] < machine::DONE {
@@ -141,6 +159,10 @@ pub(super) struct Settling<'a, R> {
     by: &'a Keypair,
     work: Work<'a>,
     units: u64,
+    /// The last slot with something of this attempt.
+    slot: u64,
+    /// The vault and the clock as [`SettlementOp::Next`] saw them.
+    seen: Option<(Vec<u8>, L1Account)>,
     /// Why the answers that were no were.
     refused: Vec<String>,
 }
@@ -150,10 +172,19 @@ impl<R: L1Rpc> VaultClient<R> {
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
     pub(super) fn settle(&self, h: &Header, cert: &Certificate, work: Work<'_>) -> Result<u64, String> {
         let by = self.payer()?;
-        let mut s = Settling { l1: self, h, cert, by, work, units: 0, refused: vec![] };
+        let mut s = Settling { l1: self, h, cert, by, work, units: 0, slot: 0, seen: None, refused: vec![] };
+        let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
-        let ask = |op: SettlementOp| s.ask(op).map_err(|e| format!("the settlement of batch {} stopped at {:?}: {e}", h.seq, op.name()));
+        let ask = |op: SettlementOp| {
+            let asked = Instant::now();
+            let r = s.ask(op).map_err(|e| format!("the settlement of batch {} stopped at {:?}: {e}", h.seq, op.name()));
+            times += &format!(" {} {}", op.name(), asked.elapsed().as_millis());
+            r
+        };
         let settled = if by_word { vouched(ask) } else { worked(ask) }?;
+        if settled {
+            eprintln!("batch {} settled on L1 in {} ms:{times}", h.seq, begun.elapsed().as_millis());
+        }
         if settled { Ok(s.units) } else { Err(s.refused.join("; ")) }
     }
 
@@ -219,6 +250,44 @@ impl<R: L1Rpc> Settling<'_, R> {
         }
     }
 
+    /// Send transactions that may land in any order: whether all did, in a block or, if it is to be `sure`, in confirmed ones.
+    pub(super) fn sent_all(&mut self, all: &[Vec<Instruction>], units: u32, sure: bool) -> Result<bool, String> {
+        if all.is_empty() {
+            return Ok(true);
+        }
+        let (l1, by) = (self.l1, self.by);
+        let blockhash = l1.rpc.latest_blockhash()?;
+        let txs = all.iter().map(|i| signed_tx(i, &[by], units, blockhash)).collect::<Result<Vec<_>, _>>()?;
+        match l1.rpc.submit_all(&txs, sure) {
+            Ok(l) => {
+                self.units += l.units;
+                self.slot = self.slot.max(l.slot);
+                Ok(true)
+            }
+            Err(Unlanded::Refused(why)) => self.no(why),
+            Err(Unlanded::Unanswered(why)) => Err(why),
+        }
+    }
+
+    /// The first `len` bytes of an account now, after all that this attempt did.
+    pub(super) fn now(&self, account: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.l1.rpc.latest_prefix(account, len, self.slot)?.filter(|d| !d.is_empty()))
+    }
+
+    /// Write the pieces of `bytes`, the proof called `id`, that `account` has no mark of, by instructions `op`.
+    pub(super) fn upload(&mut self, account: Pubkey, op: u8, id: [u8; 8], marks: &[u64], bytes: &[u8]) -> Result<bool, String> {
+        let l1 = self.l1;
+        let accounts = vec![signer(l1.payer()?), rw(account)];
+        let missing = bytes.chunks(pieces::PIECE).enumerate().filter(|(i, _)| !pieces::marked(marks, *i));
+        let write = |(i, piece): (usize, &[u8])| vec![l1.ix(accounts.clone(), [&[op][..], &id, &(i as u32).to_le_bytes(), piece].concat())];
+        self.sent_all(&missing.map(write).collect::<Vec<_>>(), WRITE_UNITS, false)
+    }
+
+    /// The vault, and the clock, as this attempt found them.
+    fn seen(&self) -> Result<&(Vec<u8>, L1Account), String> {
+        self.seen.as_ref().ok_or_else(|| "a settlement that did not look at the vault".into())
+    }
+
     /// Where the work's account is.
     fn address(&self) -> Result<Pubkey, String> {
         match self.work {
@@ -238,19 +307,21 @@ impl<R: L1Rpc> Settling<'_, R> {
     fn ask(&mut self, op: SettlementOp) -> Result<bool, String> {
         let (l1, h) = (self.l1, self.h);
         #[cfg(feature = "last-proof")]
-        if let Work::Last(LastCheck { proof, flows }) = self.work {
+        if let Work::Last(LastCheck { proof, .. }) = self.work {
             match op {
                 SettlementOp::Held => return Ok(self.last_held(proof)?.any()),
                 SettlementOp::Fits => return self.last_fits(proof),
                 SettlementOp::Clear => return self.last_clear(proof),
                 SettlementOp::Make => return self.last_make(proof),
-                SettlementOp::Work => return self.last(proof, flows),
+                SettlementOp::Work => return self.last(proof),
                 _ => {}
             }
         }
         match op {
             SettlementOp::Next => {
-                let v = l1.vault_data()?;
+                let mut read = l1.rpc.accounts(&[l1.vault(), SYSVAR_CLOCK])?.into_iter();
+                let v = l1.of_vault(read.next().flatten())?;
+                self.seen = Some((v.clone(), read.next().flatten().ok_or("no clock on this L1")?));
                 let seq = u64_at(&v, vault::V_SEQ)?;
                 if v[vault::V_FROZEN] == 1 {
                     return self.no("the vault is frozen");
@@ -262,7 +333,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(true)
             }
             SettlementOp::Certified => {
-                let c = self.committee(&l1.vault_data()?)?;
+                let c = self.committee(&self.seen()?.0)?;
                 if members_root(&HostKeccak256, self.cert.members.as_flattened()) != c.members_root {
                     return self.no("a certificate of another committee");
                 }
@@ -272,19 +343,24 @@ impl<R: L1Rpc> Settling<'_, R> {
                 }
             }
             SettlementOp::Due => {
-                let mut read = l1.rpc.accounts(&[l1.vault(), SYSVAR_CLOCK])?.into_iter();
-                let (v, clock) = (l1.of_vault(read.next().flatten())?, read.next().flatten().ok_or("no clock on this L1")?);
-                let now = slot_at(u64_at(&v, vault::V_GENESIS)?, u64_at(&v, vault::V_SLOT_LEN)?, u64_at(&clock.data, 0)?);
+                let (v, clock) = self.seen()?;
+                let now = slot_at(u64_at(v, vault::V_GENESIS)?, u64_at(v, vault::V_SLOT_LEN)?, u64_at(&clock.data, 0)?);
                 if now.is_some_and(|n| h.tip.slot <= n) {
                     return Ok(true);
                 }
                 self.no(format!("batch {} is of slot {}, which has not begun: L1 is in {now:?}", h.seq, h.tip.slot))
             }
-            SettlementOp::Held => Ok(self.account()?.is_some()),
+            SettlementOp::Held => match self.work {
+                // The rest of a check is long, and says nothing more.
+                Work::Check(_) => Ok(self.now(&self.address()?, HEAD)?.is_some()),
+                _ => Ok(self.account()?.is_some()),
+            },
             SettlementOp::Fits => {
+                if let Work::Check(c) = &self.work {
+                    return self.now(&self.address()?, HEAD)?.map_or(Ok(false), |head| c.fits(&head, h));
+                }
                 let Some(held) = self.account()? else { return Ok(false) };
                 match &self.work {
-                    Work::Check(c) => c.fits(&held, h),
                     Work::Run(r) => Ok(r.taken(&held, l1.payer()?.pubkey().to_bytes(), h, &l1.vault_data()?)?.is_some()),
                     _ => Ok(false),
                 }
@@ -300,17 +376,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Work::Run(_) => self.run(),
                 _ => Ok(false),
             },
-            SettlementOp::Settle => {
-                let c = self.committee(&l1.vault_data()?)?;
-                let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], self.cert.members.as_flattened()].concat();
-                let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
-                let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq), l1.record(vault::DEPOSIT_SEED, h.inbox));
-                let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
-                if !matches!(self.work, Work::Vouched) {
-                    accounts.push(ro(self.address()?));
-                }
-                self.sent(&[self.signatures(&c)?, l1.ix(accounts, data)], &[self.by], CALL_UNITS)
-            }
+            SettlementOp::Settle => self.finish(),
             SettlementOp::Ours => {
                 let v = l1.vault_data()?;
                 let after = h.seq.checked_add(1) == Some(u64_at(&v, vault::V_SEQ)?);
@@ -351,12 +417,13 @@ impl<R: L1Rpc> Settling<'_, R> {
                     transfer(&me, &at, missing),
                     allocate_with_seed(&at, &me, &seed, space as u64, &program),
                     assign_with_seed(&at, &me, &seed, &program),
-                    l1.ix(vec![signer(payer), ro(vk), rw(at)], vec![vault::CHECK_OPEN]),
+                    l1.ix(vec![signer(payer), ro(vk), rw(at)], [&[vault::CHECK_OPEN][..], &pieces::id(c.own()?)].concat()),
                 ]
             }
             _ => return Ok(false),
         };
-        self.sent(&all, &[payer], CALL_UNITS)
+        // Whatever is made after this goes on from it, so a block that has it is enough. But one that is refused is refused for good.
+        self.sent_all(&[all], CALL_UNITS, false)
     }
 
     /// Send a call of the work. A refusal counts only if the account is as it was before: otherwise a transaction of an earlier attempt landed after all,
@@ -386,51 +453,100 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(true)
     }
 
-    /// Write what the check does not have of the proof and check it, call by call, then tell what the batch took in and paid.
+    /// Write what the check does not have of the proof, and check it. The pieces go out together, and then the calls, as many as it takes: which of them lands first makes
+    /// no difference, and one too many does nothing.
     fn check(&mut self) -> Result<bool, String> {
         let Work::Check(Check { vk_words, book_words, proof_words, flows }) = self.work else { return Ok(false) };
         let c = Check { vk_words, book_words, proof_words, flows };
-        let (l1, payer, check) = (self.l1, self.l1.payer()?, self.address()?);
-        let (vk, book) = (l1.seal_key(vk_words)?, l1.seal_key(book_words)?);
-        let held = self.account()?.ok_or("the check's account is gone")?;
-        let proof = held.len().checked_sub(8 * proof_words.len()).ok_or("the check's account is too small")?;
-        // An account is zero where nothing is written.
-        let mut rest = c.chunks()?.filter(|(at, c)| held[proof + at..][..c.len()] != **c);
-        let mut cranks = 0;
-        let head = loop {
-            let head = l1.rpc.data_prefix(&check, 8 * machine::c::LEN)?.ok_or("the check's account is gone")?;
-            if u64_at(&head, 8 * machine::c::PHASE)? >= machine::DONE {
-                break l1.rpc.data_prefix(&check, 8 * (machine::c::LEN + size_of::<settle::Batch>() / 8))?.ok_or("the check's account is gone")?;
+        let (l1, check) = (self.l1, self.address()?);
+        let accounts = vec![signer(l1.payer()?), ro(l1.seal_key(vk_words)?), ro(l1.seal_key(book_words)?), rw(check)];
+        let (own, mut nth) = (c.own()?, 0u32);
+        for _ in 0..ROUNDS {
+            let head = words(&self.now(&check, HEAD)?.ok_or("the check's account is gone")?);
+            if head[machine::c::PHASE] >= machine::DONE {
+                return Ok(true);
             }
-            let more = rest.next();
-            if more.is_none() {
-                cranks += 1;
-                if cranks > MAX_CRANKS {
-                    return self.no(format!("the check of the proof is not done after {MAX_CRANKS} calls"));
-                }
-            }
-            let there = more.map_or(proof_words.len(), |(at, c)| (at + c.len()) / 8);
-            let write = more.map(|(at, c)| {
-                let data = [&[vault::CHECK_WRITE][..], &(at as u32).to_le_bytes(), c].concat();
-                l1.ix(vec![signer(payer), rw(check)], data)
-            });
-            let data = [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
-            let crank = l1.ix(vec![signer(payer), ro(vk), ro(book), rw(check)], data);
-            if !self.step(check, &head, &write.into_iter().chain([crank]).collect::<Vec<_>>(), CRANK_UNITS)? {
+            let took = if machine::there(&head) < proof_words.len() as u64 {
+                self.upload(check, vault::CHECK_WRITE, pieces::id(own), &head[machine::c::MARKS..machine::c::LEN], own)?
+            } else {
+                let account = if head[machine::c::PHASE] == machine::UPLOAD {
+                    c.begun()?
+                } else {
+                    words(&self.now(&check, c.space()?)?.ok_or("the check's account is gone")?)
+                };
+                let Some(n) = c.calls(account) else { return self.no(format!("the check of the proof is not done after {MAX_CRANKS} calls")) };
+                let calls: Vec<_> = (nth..nth + n as u32)
+                    .map(|i| vec![l1.ix(accounts.clone(), [&[vault::CHECK_CRANK][..], &CRANK_UNITS.to_le_bytes(), &i.to_le_bytes()].concat())])
+                    .collect();
+                nth += n as u32;
+                self.sent_all(&calls, CRANK_UNITS, false)?
+            };
+            if !took {
                 return Ok(false);
             }
-        };
-        if u64_at(&head, 8 * machine::c::PHASE)? == machine::SETTLED {
-            return Ok(true);
         }
-        self.tell(check, head, flows, &sealed_key_digest(vk_words))
+        Err(format!("the check is not done after its proof was sent {ROUNDS} times"))
     }
 
-    /// Tell the finished check, whose account begins with `head`, what the batch took in and paid and that the vault settles by its key `key`.
-    pub(super) fn tell(&mut self, check: Pubkey, mut head: Vec<u8>, flows: [&[Crossing]; 2], key: &[u8; 32]) -> Result<bool, String> {
-        let (l1, payer) = (self.l1, self.l1.payer()?);
-        let told = settle::batch(&mut words(&head)).ok_or("a check shorter than its layout")?.told();
-        let first = u64_at(&l1.vault_data()?, vault::V_INBOX)?;
+    /// Settle by the work that is done and close its account, in one transaction. What the check is to be told of the batch goes in it as well, as much
+    /// of it as there is room for, and the rest before.
+    fn finish(&mut self) -> Result<bool, String> {
+        let (l1, h) = (self.l1, self.h);
+        let c = self.committee(&self.seen()?.0)?;
+        let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], self.cert.members.as_flattened()].concat();
+        let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
+        let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq), l1.record(vault::DEPOSIT_SEED, h.inbox));
+        let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
+        let (mut tells, mut close) = (Vec::new(), None);
+        if !matches!(self.work, Work::Vouched) {
+            let at = self.address()?;
+            accounts.push(ro(at));
+            let op = if matches!(self.work, Work::Run(_)) { vault::RUN_CLOSE } else { vault::CHECK_CLOSE };
+            close = Some(l1.ix(vec![signer(self.by), rw(at)], vec![op]));
+            tells = match &self.work {
+                Work::Check(c) => self.tells(at, c.flows, &sealed_key_digest(c.vk_words))?,
+                #[cfg(feature = "last-proof")]
+                Work::Last(c) => self.tells(at, c.flows, &c.proof.key()?)?,
+                _ => vec![],
+            };
+        }
+        let signatures = self.signatures(&c)?;
+        let whole = |tells: &[Instruction]| -> Vec<Instruction> {
+            let settle = l1.ix(accounts.clone(), data.clone());
+            [signatures.clone()].into_iter().chain(tells.iter().cloned()).chain([settle]).chain(close.clone()).collect()
+        };
+        let room = |all: &[Instruction]| signed_tx(all, &[self.by], HEAVY_UNITS, Hash::default()).is_ok_and(|tx| encode_transaction(&tx).is_ok());
+        let mut before = 0;
+        while before < tells.len() && !room(&whole(&tells[before..])) {
+            before += 1;
+        }
+        for tell in &tells[..before] {
+            if !self.sent_all(&[vec![tell.clone()]], HEAVY_UNITS, true)? {
+                return Ok(false);
+            }
+        }
+        if self.sent_all(&[whole(&tells[before..])], HEAVY_UNITS, true)? {
+            return Ok(true);
+        }
+        // It was sent as soon as a block had the end of the check. If that block is gone it was refused for that, and the work is still to be gone on with.
+        if !matches!(self.work, Work::Vouched | Work::Run(_)) {
+            let there = l1.rpc.data_prefix(&self.address()?, HEAD)?.map(|d| words(&d));
+            if !there.is_some_and(|w| w.len() * 8 == HEAD && w[machine::c::PHASE] >= machine::DONE) {
+                return Err(format!("the block with the end of batch {}'s check was lost: {}", h.seq, self.refused.join("; ")));
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the finished check at `check` is not told yet: what the batch took in and paid, and that the vault settles by its key `key`.
+    fn tells(&self, check: Pubkey, flows: [&[Crossing]; 2], key: &[u8; 32]) -> Result<Vec<Instruction>, String> {
+        let l1 = self.l1;
+        let mut head = words(&self.now(&check, HEAD)?.ok_or("the check's account is gone")?);
+        if head[machine::c::PHASE] == machine::SETTLED {
+            return Ok(vec![]);
+        }
+        let told = settle::batch(&mut head).ok_or("a check shorter than its layout")?.told();
+        let first = u64_at(&self.seen()?.0, vault::V_INBOX)?;
         let (deposits, exits) = told.map_or((0, 0), |(inbox, exits)| (inbox.saturating_sub(first) as usize, exits as usize));
         let left = [(settle::DEPOSIT, flows[0], deposits), (settle::EXIT, flows[1], exits)];
         let mut parts: Vec<(u8, &[Crossing])> =
@@ -439,15 +555,8 @@ impl<R: L1Rpc> Settling<'_, R> {
         if told.is_none() && parts.is_empty() {
             parts.push((settle::DEPOSIT, &[]));
         }
-        let accounts = vec![signer(payer), ro(l1.vault()), rw(check)];
-        for (kind, part) in parts {
-            let data = [vault::CHECK_FLOWS, kind].into_iter().chain(part.iter().flat_map(Crossing::to_bytes)).collect();
-            if !self.step(check, &head, &[l1.ix(accounts.clone(), data)], HEAVY_UNITS)? {
-                return Ok(false);
-            }
-            head = l1.rpc.data_prefix(&check, head.len())?.ok_or("the check's account is gone")?;
-        }
-        let data = [&[vault::CHECK_SETTLE][..], key].concat();
-        self.step(check, &head, &[l1.ix(accounts, data)], CALL_UNITS)
+        let accounts = vec![signer(l1.payer()?), ro(l1.vault()), rw(check)];
+        let flows = parts.into_iter().map(|(kind, part)| [vault::CHECK_FLOWS, kind].into_iter().chain(part.iter().flat_map(Crossing::to_bytes)).collect());
+        Ok(flows.chain([[&[vault::CHECK_SETTLE][..], key].concat()]).map(|data| l1.ix(accounts.clone(), data)).collect())
     }
 }

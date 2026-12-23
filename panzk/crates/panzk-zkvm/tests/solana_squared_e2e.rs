@@ -1971,6 +1971,7 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
 
 use dsig_solana_wire::keccak::Keccak256Oracle as _;
 use dsig_solana_wire::semvm::machine::{self, Refused as Unchecked, k as key_word};
+use dsig_solana_wire::semvm::pieces::{self, PIECE};
 use dsig_solana_wire::semvm::settle;
 use dsig_solana_wire::wire;
 use dsig_binfield::BinTarget;
@@ -1992,6 +1993,11 @@ struct L1Key {
     book: Pubkey,
     digest: [u8; 32],
     uploads: usize,
+}
+
+/// The bytes of a proof that its payer writes: those from the first word on that is not the key's.
+fn written<'a>(key: &[u64], proof: &'a [u64]) -> &'a [u8] {
+    machine::bytes(&proof[machine::written_from(key)..])
 }
 
 /// Transactions and compute units.
@@ -2115,7 +2121,7 @@ impl L1 {
         let data = [&0u32.to_le_bytes()[..], &lamports.to_le_bytes(), &(space as u64).to_le_bytes(), PROGRAM.as_ref()].concat();
         let payer = AccountMeta::new(self.payer.pubkey(), true);
         let make = L1Instruction { program_id: Pubkey::default(), accounts: vec![payer.clone(), AccountMeta::new(new.pubkey(), true)], data };
-        let open = self.ix(vec![payer.clone(), ro(key.account), rw(new.pubkey())], vec![l1::CHECK_OPEN]);
+        let open = self.ix(vec![payer.clone(), ro(key.account), rw(new.pubkey())], [&[l1::CHECK_OPEN][..], &pieces::id(written(&key.words, proof))].concat());
         self.svm.expire_blockhash();
         let config = v1::TransactionConfig::empty().with_compute_unit_limit(100_000).with_loaded_accounts_data_size_limit(64 << 20);
         let m = v1::Message::try_compile_with_config(&self.payer.pubkey(), &[make, open], self.svm.latest_blockhash(), config).unwrap();
@@ -2125,26 +2131,26 @@ impl L1 {
         (new.pubkey(), spent)
     }
 
-    /// Write the whole of `proof` into its check, and nothing else.
-    fn put(&mut self, check: Pubkey, proof: &[u64]) {
-        for (i, chunk) in machine::bytes(proof).chunks(CHUNK).enumerate() {
-            let write = self.write(check, i * CHUNK, chunk);
-            self.send(&[write], false).unwrap();
-        }
-    }
-
-    fn write(&self, check: Pubkey, at: usize, bytes: &[u8]) -> L1Instruction {
-        let data = [&[l1::CHECK_WRITE][..], &(at as u32).to_le_bytes(), bytes].concat();
+    /// Write piece `i` of the proof that the check's payer calls `id`.
+    fn write(&self, check: Pubkey, id: &[u8; 8], i: usize, piece: &[u8]) -> L1Instruction {
+        let data = [&[l1::CHECK_WRITE][..], id, &(i as u32).to_le_bytes(), piece].concat();
         self.ix(vec![AccountMeta::new(self.payer.pubkey(), true), rw(check)], data)
     }
 
-    /// Write the next `more` of a check's proof and go on with it, `there` of the proof's words being written.
-    fn crank(&mut self, key: &L1Key, check: Pubkey, more: Option<(usize, &[u8])>, there: usize) -> TransactionResult {
+    /// Write `more` of a check's proof, a piece and its number, and go on with it over what is there.
+    fn crank(&mut self, key: &L1Key, check: Pubkey, id: &[u8; 8], more: Option<(usize, &[u8])>) -> TransactionResult {
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(key.account), ro(key.book), rw(check)];
-        let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(there as u32).to_le_bytes()].concat();
-        let write = more.map(|(at, bytes)| self.write(check, at, bytes));
+        let data = [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &[0; 4]].concat();
+        let write = more.map(|(i, piece)| self.write(check, id, i, piece));
         let all: Vec<_> = write.into_iter().chain([self.ix(accounts, data)]).collect();
         self.send_in(&all, false, CRANK_LIMIT)
+    }
+
+    /// Words of a check's proof that are there, in order from the first.
+    fn words_there(&self, check: Pubkey) -> u64 {
+        let d = self.svm.get_account(&check).unwrap().data;
+        let head: Vec<u64> = d[..8 * machine::c::LEN].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
+        machine::there(&head)
     }
 
     fn phase(&self, check: Pubkey) -> u64 {
@@ -2152,22 +2158,21 @@ impl L1 {
         u64::from_le_bytes(d[8 * machine::c::PHASE..][..8].try_into().unwrap())
     }
 
-    /// Check `proof`, or say how it is refused: each call writes the next of its words and goes on over those written, from the
-    /// first that is not the key's ([`machine::written_from`]). With what was spent, the units of the calls that began in the
+    /// Check `proof`, or say how it is refused: each call writes the next of its pieces and goes on over those there, from the
+    /// first word that is not the key's ([`machine::written_from`]). With what was spent, the units of the calls that began in the
     /// program, in the ring switch's weight, and in the openings.
     fn check(&mut self, key: &L1Key, check: Pubkey, proof: &[u64]) -> Result<(Spent, [u64; 3]), String> {
         let (mut spent, mut parts) = (Spent::default(), [0; 3]);
-        let from = 8 * machine::written_from(&key.words);
-        let mut rest = machine::bytes(proof)[from.min(8 * proof.len())..].chunks(CHUNK).enumerate().map(|(i, c)| (from + i * CHUNK, c));
+        let bytes = written(&key.words, proof);
+        let (id, mut rest) = (pieces::id(bytes), bytes.chunks(PIECE).enumerate());
         while self.phase(check) != machine::DONE {
             let d = self.svm.get_account(&check).unwrap().data;
             let head: Vec<u64> = d[..8 * machine::c::LEN].chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
             let part = if machine::weighing(&key.words, &head) { 1 } else if head[machine::c::PHASE] <= machine::PROGRAM { 0 } else { 2 };
             let more = rest.next();
-            let there = more.map_or(proof.len(), |(at, c)| (at + c.len()) / 8);
             let before = spent.units;
-            spent.add(self.crank(key, check, more, there)).map_err(|e| {
-                println!("call {} of the check, phase {}, {there} words there: {e}", spent.calls, head[machine::c::PHASE]);
+            spent.add(self.crank(key, check, &id, more)).map_err(|e| {
+                println!("call {} of the check, phase {}: {e}", spent.calls, head[machine::c::PHASE]);
                 e
             })?;
             parts[part] += spent.units - before;
@@ -2612,22 +2617,33 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     let (check, _) = l.upload(&key, short, 81);
     assert!(refused_by(l.check(&key, check, short), Unchecked::Length));
 
-    // The good proof: once it is being checked nobody writes what the transcript has taken, and nobody but its payer goes on with
-    // it. What the transcript has not taken yet may still be written, the same bytes or others. Where the header's words are the
-    // key's the check takes the key's, whatever is written there.
-    let (check, _) = l.upload(&key, &words, 82);
+    // The good proof, in pieces from the last to the first, each written twice. Calls between them find nothing to go on with until the first is there.
+    // Where the header's words are the key's the check takes the key's, whatever is written there.
     let mut w = words.clone();
-    for i in [0, 5, header - 100, statement + 10] {
+    for i in [header - 100, statement + 10] {
         w[i] ^= 1;
     }
-    l.put(check, &w);
-    l.crank(&key, check, None, words.len()).unwrap();
-    let write = l.write(check, 0, &[1]);
-    assert!(l.send(&[write], false).is_err());
-    let last = machine::bytes(&words)[8 * absorbed - 1];
-    let write = l.write(check, 8 * absorbed - 1, &[last]);
-    l.send(&[write], false).unwrap();
-    let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), ro(key.book), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(words.len() as u32).to_le_bytes()].concat());
+    let bytes = written(&key.words, &w);
+    let (id, n) = (pieces::id(bytes), pieces::count(bytes.len()));
+    let (check, _) = l.upload(&key, &w, 82);
+    for i in (0..n).rev() {
+        assert_eq!(l.words_there(check), machine::written_from(&key.words) as u64);
+        l.crank(&key, check, &id, Some((i, &bytes[pieces::range(i, bytes.len()).unwrap()]))).unwrap();
+        let again = l.write(check, &id, i, &bytes[pieces::range(i, bytes.len()).unwrap()]);
+        l.send(&[again], false).unwrap();
+    }
+    assert_eq!(l.words_there(check), w.len() as u64);
+    // A piece that is there stays, one of another proof is refused, and nobody but the payer goes on with the check.
+    let before = l.svm.get_account(&check).unwrap().data;
+    for i in [0, n - 1] {
+        let other = vec![1; pieces::range(i, bytes.len()).unwrap().len()];
+        let same_name = l.write(check, &id, i, &other);
+        l.send(&[same_name], false).unwrap();
+        assert!(l.svm.get_account(&check).unwrap().data == before);
+        let another = l.write(check, &pieces::id(&other), i, &other);
+        assert!(l.send(&[another], false).is_err());
+    }
+    let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), ro(key.book), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &[0; 4]].concat());
     assert!(l.send_in(&[other], true, CRANK_LIMIT).is_err());
     let all = [0, 1, 2, 3];
     let above = |to: Address, amount| Exit::pay(to, amount);
@@ -2637,13 +2653,10 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
     assert!(l.tell(check, &deposits, &exits, &keys).is_err());
     while l.phase(check) != machine::DONE {
-        l.crank(&key, check, None, words.len()).unwrap();
+        l.crank(&key, check, &id, None).unwrap();
     }
-    // Nor the last byte the transcript took, nor the openings, once they are read.
-    for at in [8 * absorbed - 1, 8 * absorbed] {
-        let write = l.write(check, at, &[1]);
-        assert!(l.send(&[write], false).is_err());
-    }
+    // One more finds it done.
+    l.crank(&key, check, &id, None).unwrap();
     assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
 
     // Told of other flows than the proof's, or of keys the vault does not name, it is no batch of the vault's.
@@ -2693,10 +2706,13 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
 
 /// A key whose program is `ops`, after the lists `lists`, on one turn of the transcript that takes `absorbed` words and draws
 /// `draws`, and a second that waits for eight words more: the program ends waiting for it.
+/// Words that a priced key's transcript takes last, two pieces of them. The last piece is never written, so the program stops before them.
+const UNWRITTEN: usize = 2 * PIECE / 8;
+
 fn priced_key(lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
     use dsig_solana_wire::semvm::key;
     let mut k = vec![0u64; key_word::LEN];
-    (k[key_word::MAGIC], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, absorbed as u64 + 8, draws as u64, 3_000);
+    (k[key_word::MAGIC], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, (absorbed + UNWRITTEN) as u64, draws as u64, 3_000);
     // A header of eight words, and the least opening there is, of one query and one fold: the program never comes to it.
     (k[key_word::HEADER], k[key_word::STATEMENT_LEN], k[key_word::ROOT]) = (8, 4, 4);
     (k[key_word::DOMAIN], k[key_word::STAGES], k[key_word::QUERIES], k[key_word::STAGE_VARS]) = (2, 1, 1, 1);
@@ -2706,7 +2722,7 @@ fn priced_key(lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars
     };
     let ops: Vec<u16> = lists.iter().chain(ops).copied().chain([machine::op::WORD as u16, absorbed as u16, 0, 0, 0, 0, machine::op::END as u16]).collect();
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
-    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [8, 0]]));
+    table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [UNWRITTEN as u64, 0]]));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
     let (x, y) = key::ring_tables();
     table(key_word::FROB_X, x);
@@ -2824,16 +2840,18 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     for (what, ops, absorbed) in work {
         let mut key = priced_key(&lists, &[drawn.clone(), ops].concat(), absorbed, 12 * machine::LIMBS, &scalars);
         key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
-        let proof: Vec<u64> = (0..absorbed as u64 + 8).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
+        let proof: Vec<u64> = (0..(absorbed + UNWRITTEN) as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
         // By the machine's prices.
         let states = machine::state_words(&key).unwrap();
         let mut account = vec![0; states + proof.len()];
         (account[machine::c::MAGIC], account[machine::c::PHASE], account[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, proof.len() as u64);
         account[states..].copy_from_slice(&proof);
         account[machine::c::ABSORBED] = key[key_word::ABSORBED];
+        let from = machine::written_from(&key);
+        let n = pieces::count(8 * (proof.len() - from)) - 1;
         let mut priced = Vec::new();
         loop {
-            let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, absorbed as u64).unwrap();
+            let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, (from + n * PIECE / 8) as u64).unwrap();
             assert!(!done);
             if left == CRANK as u64 - machine::price::CALL {
                 break;
@@ -2844,8 +2862,13 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         let sealed = l.seal_key(key, &book);
         salt += 1;
         let (check, _) = l.upload(&sealed, &proof, salt);
-        l.put(check, &proof[..absorbed.max(1)]);
-        let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, None, absorbed).unwrap().compute_units_consumed).collect();
+        let bytes = written(&sealed.words, &proof);
+        let id = pieces::id(bytes);
+        for (i, piece) in bytes.chunks(PIECE).enumerate().take(n) {
+            let write = l.write(check, &id, i, piece);
+            l.send(&[write], false).unwrap();
+        }
+        let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, &id, None).unwrap().compute_units_consumed).collect();
         assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
         // The program leaves what the machine leaves here: every register, and where it is.
         let there = l.svm.get_account(&check).unwrap().data;

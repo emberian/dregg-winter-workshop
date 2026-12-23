@@ -5,7 +5,8 @@
 //! writes it.
 
 use super::*;
-use crate::semvm::last_proof::{P_PAYER, P_STATEMENT, PROOF_CLOSE, PROOF_MAGIC, PROOF_OPEN, PROOF_WRITE, TAKE, WORDS, take};
+use crate::semvm::last_proof::{P_ID, P_MARKS, P_PAYER, P_STATEMENT, PROOF_CLOSE, PROOF_MAGIC, PROOF_OPEN, PROOF_WHOLE, PROOF_WRITE, TAKE, WORDS, take};
+use crate::semvm::pieces;
 
 /// `proof` is an account of this program that `payer`, who signed, opened.
 fn opened(id: &Address, payer: &AccountView, proof: &AccountView) -> ProgramResult {
@@ -16,26 +17,38 @@ fn opened(id: &Address, payer: &AccountView, proof: &AccountView) -> ProgramResu
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match (op, a) {
-        // Accounts: payer (signer), the proof's account, new and zero.
-        (PROOF_OPEN, [payer, proof]) if data.is_empty() => {
+        // Data: what the payer calls the proof, 8 bytes. Accounts: payer (signer), the proof's account, new and zero.
+        (PROOF_OPEN, [payer, proof]) if data.len() == 8 => {
             if !payer.is_signer() || !proof.owned_by(id) {
                 return Err(STATE);
             }
             let mut d = proof.try_borrow_mut()?;
-            if d.len() <= P_STATEMENT + 8 * WORDS || d[..P_STATEMENT].iter().any(|b| *b != 0) {
+            if d.len() <= P_STATEMENT + 8 * WORDS || pieces::count(d.len() - P_STATEMENT) > 8 * (P_STATEMENT - P_MARKS) || d[..P_STATEMENT].iter().any(|b| *b != 0) {
                 return Err(STATE);
             }
             d[..P_PAYER].copy_from_slice(PROOF_MAGIC);
-            d[P_PAYER..P_PAYER + 32].copy_from_slice(payer.address().as_ref());
+            d[P_PAYER..P_ID].copy_from_slice(payer.address().as_ref());
+            d[P_ID..P_MARKS].copy_from_slice(data);
             Ok(())
         }
-        // Data: the offset from the statement's first byte, then bytes. Accounts: payer (signer), the proof's account.
-        (PROOF_WRITE, [payer, proof]) if data.len() > 4 => {
+        // Data: which proof, 8 bytes, which piece of the statement and proof, 4 bytes, then the piece. Accounts: payer (signer), the proof's account.
+        (PROOF_WRITE, [payer, proof]) if data.len() > 12 => {
             opened(id, payer, proof)?;
             let mut d = proof.try_borrow_mut()?;
-            let to = d[P_STATEMENT..].get_mut(rd_u32(data, 0) as usize..).ok_or(BAD)?;
-            to.get_mut(..data.len() - 4).ok_or(BAD)?.copy_from_slice(&data[4..]);
-            Ok(())
+            if d[P_ID..P_MARKS] != data[..8] {
+                return Err(ProgramError::Custom(ERR_FROZEN));
+            }
+            let (head, to) = d.split_at_mut(P_STATEMENT);
+            pieces::put(super::semvm::words_mut(&mut head[P_MARKS..])?, to, rd_u32(data, 8) as usize, &data[12..]).ok_or(BAD)
+        }
+        // Accounts: the proof's account. Fails while a piece is missing, and with it the transaction, in which the other program begins its check next.
+        (PROOF_WHOLE, [proof]) if data.is_empty() => {
+            let d = proof.try_borrow()?;
+            if !proof.owned_by(id) || d.len() <= P_STATEMENT || &d[..P_PAYER] != PROOF_MAGIC {
+                return Err(STATE);
+            }
+            let len = d.len() - P_STATEMENT;
+            if pieces::written(super::semvm::words(&d[P_MARKS..P_STATEMENT])?, len) == len { Ok(()) } else { Err(STATE) }
         }
         // Accounts: payer (signer), the proof's account.
         (PROOF_CLOSE, [payer, proof]) if data.is_empty() => {

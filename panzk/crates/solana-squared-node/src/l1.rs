@@ -15,7 +15,7 @@ use dsig_solana_wire::samasika::{self, Block, Preconf, Staker, Tip};
 use dsig_solana_wire::bridge_vault::{self as vault, Handoff, Header, cert_message};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use dsig_solana_wire::ledger_run::{self, RUN_SEED};
-use dsig_solana_wire::semvm::{machine, settle};
+use dsig_solana_wire::semvm::{machine, pieces, settle};
 use dsig_solana_wire::claim_run::BRIDGE;
 use dsig_solana_wire::crossing;
 use dsig_solana_wire::{wind_out, wire};
@@ -603,6 +603,27 @@ pub trait L1Rpc: Send + Sync {
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded>;
+    /// Send transactions that may land in any order, all at once, and wait until a block has each, or until each is confirmed (`sure`). They are not tried out
+    /// before they are sent, so each may count on what is in no confirmed block yet; and what only a block has may be gone with it. A refusal is a
+    /// confirmed one, of any of them.
+    fn submit_all(&self, txs: &[VersionedTransaction], sure: bool) -> Result<Landed, Unlanded> {
+        let _ = sure;
+        txs.iter().try_fold(Landed::default(), |l, tx| Ok(Landed { units: l.units + self.submit(tx)?, slot: 0 }))
+    }
+    /// [`Self::data_prefix`] in the last block there is, which is of slot `since` or later.
+    fn latest_prefix(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<Vec<u8>>, String> {
+        let _ = since;
+        self.data_prefix(key, len)
+    }
+}
+
+/// What came of several transactions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Landed {
+    /// Compute units, zero where the cluster does not say.
+    pub units: u64,
+    /// The last slot with one of them.
+    pub slot: u64,
 }
 
 // --- The driver ---
@@ -1346,8 +1367,14 @@ use last_proof::LastProof;
 
 /// How long a transaction may take to be confirmed: past that its blockhash is too old for it to land.
 const CONFIRM_WITHIN: Duration = Duration::from_secs(120);
-/// How often one that no block has yet is sent again: a leader that had no room for it dropped it, and told nobody.
-const RESEND_EVERY: Duration = Duration::from_secs(2);
+/// How often one that no block has yet is sent again: a leader that had no room for it dropped it, and told nobody. The next leader's turn comes after four slots.
+const RESEND_EVERY: Duration = Duration::from_secs(1);
+/// Requests under way at once.
+const AT_ONCE: usize = 32;
+/// Signatures that one call asks after.
+const STATUSES: usize = 256;
+/// How long a node may be behind the one that said a transaction landed.
+const BEHIND: Duration = Duration::from_secs(5);
 /// When to begin to ask whether its blockhash is still good.
 const ASK_AFTER: Duration = Duration::from_secs(20);
 /// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.
@@ -1402,6 +1429,10 @@ fn provider_key(url: &str) -> Result<Option<String>, String> {
 /// node that is behind or has not seen the blockhash says nothing of it.
 fn ran_and_failed(e: &str) -> bool {
     ["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) && !not_seen(e)
+}
+
+fn landed_before(e: &str) -> bool {
+    e.contains("AlreadyProcessed") || e.contains("already been processed")
 }
 
 fn not_seen(e: &str) -> bool {
@@ -1470,26 +1501,62 @@ impl HttpRpc {
         }
     }
 
-    /// Wait until the transaction `signature` is confirmed, or say how it failed. `sent` is it, with its blockhash, to be sent again until a block has it.
-    fn confirm(&self, signature: &str, sent: Option<(&str, &Hash)>) -> Result<(), Unlanded> {
+    /// Send the transactions of these encodings, as they are, to whoever leads: why the cluster would not take one of them at all.
+    fn broadcast(&self, bodies: &[&str]) -> Option<String> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let one = || {
+            while let Some(body) = bodies.get(next.fetch_add(1, Ordering::Relaxed)) {
+                match self.call("sendTransaction", json!([body, { "encoding": "base64", "skipPreflight": true, "maxRetries": 0 }])) {
+                    Err(e) if ran_and_failed(&e) && !landed_before(&e) => return Some(e),
+                    // Anything else it says is no news of the transaction: its status is.
+                    _ => {}
+                }
+            }
+            None
+        };
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..bodies.len().min(AT_ONCE)).map(|_| s.spawn(one)).collect();
+            all.into_iter().filter_map(|t| t.join().ok().flatten()).next()
+        })
+    }
+
+    /// Wait until each of the transactions `signatures` is in a block, or confirmed (`sure`), or say how one failed: the last slot with one. `sent` is their
+    /// encodings and their blockhash, to be sent again until a block has them.
+    fn confirm(&self, signatures: &[String], sent: Option<(&[String], &Hash)>, sure: bool) -> Result<u64, Unlanded> {
         let (begun, mut wait) = (Instant::now(), Duration::from_millis(5));
         let (mut again, mut expired) = (begun + RESEND_EVERY, false);
+        let (mut left, mut slot) = ((0..signatures.len()).collect::<Vec<_>>(), 0);
         loop {
-            let r = self.call("getSignatureStatuses", json!([[signature]])).map_err(Unlanded::Unanswered)?;
-            let s = &r["value"][0];
-            if !s["err"].is_null() {
-                return Err(Unlanded::Refused(format!("transaction {signature}: {}", s["err"])));
+            let (mut waiting, mut unseen) = (Vec::new(), Vec::new());
+            for some in left.chunks(STATUSES) {
+                let names: Vec<&String> = some.iter().map(|i| &signatures[*i]).collect();
+                let r = self.call("getSignatureStatuses", json!([names])).map_err(Unlanded::Unanswered)?;
+                for (n, i) in some.iter().enumerate() {
+                    let s = &r["value"][n];
+                    let confirmed = matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized"));
+                    if confirmed && !s["err"].is_null() {
+                        return Err(Unlanded::Refused(format!("transaction {}: {}", signatures[*i], s["err"])));
+                    }
+                    if s.is_null() {
+                        unseen.push(*i);
+                    }
+                    if confirmed || (!sure && !s.is_null() && s["err"].is_null()) {
+                        slot = slot.max(s["slot"].as_u64().unwrap_or(0));
+                    } else {
+                        waiting.push(*i);
+                    }
+                }
             }
-            if matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized")) {
-                return Ok(());
+            left = waiting;
+            if left.is_empty() {
+                return Ok(slot);
             }
-            // Its blockhash was too old before this last look, and no block has it.
-            if expired && s.is_null() {
-                return Err(Unlanded::Unanswered(format!("transaction {signature} did not land before its blockhash was too old")));
+            // Their blockhash was too old before this last look, and no block has them.
+            if let Some(i) = unseen.first().filter(|_| expired) {
+                return Err(Unlanded::Unanswered(format!("transaction {} did not land before its blockhash was too old", signatures[*i])));
             }
-            if let Some((body, hash)) = sent.filter(|_| s.is_null() && Instant::now() >= again) {
-                // What it says is no news of the transaction: its status is.
-                let _ = self.call("sendTransaction", json!([body, { "encoding": "base64", "skipPreflight": true, "maxRetries": 0 }]));
+            if let Some((bodies, hash)) = sent.filter(|_| !unseen.is_empty() && Instant::now() >= again) {
+                self.broadcast(&unseen.iter().map(|i| bodies[*i].as_str()).collect::<Vec<_>>());
                 if begun.elapsed() > ASK_AFTER {
                     let valid = self.call("isBlockhashValid", json!([hash.to_string(), { "commitment": "confirmed" }]));
                     expired = valid.is_ok_and(|v| v["value"] == json!(false));
@@ -1497,10 +1564,10 @@ impl HttpRpc {
                 again = Instant::now() + RESEND_EVERY;
             }
             if begun.elapsed() > CONFIRM_WITHIN {
-                return Err(Unlanded::Unanswered(format!("transaction {signature} was not confirmed within {CONFIRM_WITHIN:?}")));
+                return Err(Unlanded::Unanswered(format!("transaction {} was not confirmed within {CONFIRM_WITHIN:?}", signatures[left[0]])));
             }
             std::thread::sleep(wait);
-            wait = (wait * 2).min(Duration::from_millis(500));
+            wait = (wait * 2).min(Duration::from_millis(200));
         }
     }
 
@@ -1566,13 +1633,40 @@ impl L1Rpc for HttpRpc {
         match self.call("sendTransaction", json!([body, { "encoding": "base64", "preflightCommitment": "confirmed" }])) {
             Ok(_) => {}
             // It landed when it was sent before, and its reply was lost.
-            Err(e) if e.contains("AlreadyProcessed") || e.contains("already been processed") => {}
+            Err(e) if landed_before(&e) => {}
             Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(e) } else { Unlanded::Unanswered(e) }),
         }
-        self.confirm(&signature, Some((&body, tx.message.recent_blockhash())))?;
+        let signature = [signature];
+        self.confirm(&signature, Some((&[body], tx.message.recent_blockhash())), true)?;
+        let [signature] = signature;
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
         let units = self.call("getTransaction", json!([signature, config])).ok().and_then(|r| r["meta"]["computeUnitsConsumed"].as_u64());
         Ok(units.unwrap_or(0))
+    }
+
+    fn submit_all(&self, txs: &[VersionedTransaction], sure: bool) -> Result<Landed, Unlanded> {
+        let Some(hash) = txs.first().map(|tx| tx.message.recent_blockhash()) else { return Ok(Landed::default()) };
+        let signatures: Option<Vec<String>> = txs.iter().map(|tx| Some(tx.signatures.first()?.to_string())).collect();
+        let signatures = signatures.ok_or_else(|| Unlanded::Refused("a transaction nobody signed".into()))?;
+        let bodies: Result<Vec<String>, String> = txs.iter().map(|tx| Ok(BASE64.encode(encode_transaction(tx)?))).collect();
+        let bodies = bodies.map_err(Unlanded::Refused)?;
+        if let Some(why) = self.broadcast(&bodies.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return Err(Unlanded::Refused(why));
+        }
+        Ok(Landed { units: 0, slot: self.confirm(&signatures, Some((&bodies, hash)), sure)? })
+    }
+
+    fn latest_prefix(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<Vec<u8>>, String> {
+        let config = json!({ "encoding": "base64", "commitment": "processed", "minContextSlot": since, "dataSlice": { "offset": 0, "length": len } });
+        let begun = Instant::now();
+        loop {
+            match self.call("getAccountInfo", json!([key.to_string(), config])) {
+                Ok(r) => return Ok(Self::account_of(&r["value"])?.map(|a| a.data)),
+                // The node that was asked is behind the one that said the transaction landed.
+                Err(e) if e.ends_with("(-32016)") && begun.elapsed() < BEHIND => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -1591,7 +1685,8 @@ impl VaultClient<HttpRpc> {
     /// Ask the cluster's faucet for lamports, and wait for them.
     pub fn airdrop_rpc(&self, pubkey: &Address, lamports: u64) -> Result<(), String> {
         let r = self.rpc.call("requestAirdrop", json!([Pubkey::new_from_array(*pubkey).to_string(), lamports]))?;
-        Ok(self.rpc.confirm(r.as_str().ok_or("requestAirdrop: not a signature")?, None)?)
+        self.rpc.confirm(&[r.as_str().ok_or("requestAirdrop: not a signature")?.into()], None, true)?;
+        Ok(())
     }
 }
 

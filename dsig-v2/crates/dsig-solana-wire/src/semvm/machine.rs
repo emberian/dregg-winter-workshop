@@ -11,8 +11,9 @@
 //! 2. The openings: each queried fiber is folded and hashed, each tree climbed to its root, and the last folds are the final
 //!    polynomial's values.
 //!
-//! A word the check has read is not written again, so the proof may arrive while it is checked: a call says how many of its words
-//! are there, in order from the first, and the check goes on over those.
+//! The proof arrives in pieces, in any order, while it is checked ([`super::pieces`]): a call goes on over the words that are there in order from
+//! the first, and a word that is there is not written again. So calls are alike: any number may be sent at once, each goes on from whichever ran
+//! before it, and one that finds nothing to go on with, or the check done, does nothing.
 //!
 //! The program is `PanZk.Zkvm.TransparentRun`'s for each coprocessor and the claim batch, made smaller ([`super::key`]), and
 //! the arithmetic of the opening. The challenge field is `GF(2^192)`, three words a value over `GF(2^64)`. Field values are in the tower
@@ -24,7 +25,7 @@ use crate::keccak::{Digest, Keccak256Oracle};
 pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK06");
 /// The rows of the circuits that keys run over ([`super::key::book`]).
 pub const BOOK_MAGIC: u64 = u64::from_le_bytes(*b"SSQROWS1");
-pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK03");
+pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK04");
 /// Words of a value of the challenge field, `GF(2^192)`.
 pub const LIMBS: usize = 3;
 
@@ -214,7 +215,13 @@ pub mod c {
     pub const CONSUMED: usize = 28;
     /// Words of the proof the transcript absorbs. Those after are the openings, each read once.
     pub const ABSORBED: usize = 29;
-    pub const LEN: usize = 32;
+    /// What the payer calls the proof ([`super::super::pieces::id`]).
+    pub const ID: usize = 30;
+    /// The first word of the proof that is its payer's to write ([`super::written_from`]). The pieces are of the words from there on.
+    pub const FROM: usize = 31;
+    /// A bit for each piece that is there.
+    pub const MARKS: usize = 32;
+    pub const LEN: usize = 40;
 }
 pub const UPLOAD: u64 = 0;
 pub const PROGRAM: u64 = 1;
@@ -362,16 +369,20 @@ pub struct Machine<'a, H> {
     seen: Option<alloc::vec::Vec<super::key::Check>>,
 }
 
-/// Whether the payer of the check whose first words are `c` may write into its proof from word `at` on: a word the transcript has
-/// taken stays, and so does a word of the openings that is read. The openings' trees have their roots in the transcript.
-pub fn writable(c: &[u64], at: u64) -> bool {
-    match c[c::PHASE] {
-        UPLOAD => true,
-        PROGRAM => at >= c[c::AT + TAKEN],
-        FACTORS => at >= c[c::ABSORBED],
-        LEAVES | TREE => at >= c[c::AT + 2],
-        _ => false,
-    }
+/// The bytes of the proof in the check `w` that are its payer's to write, and the marks of their pieces.
+pub fn arriving(w: &mut [u64]) -> Option<(&mut [u64], &mut [u8])> {
+    let from = w.len().checked_sub(w[c::PROOF] as usize)?.checked_add(w[c::FROM] as usize)?;
+    let (head, rest) = w.split_at_mut_checked(c::LEN)?;
+    let to = rest.get_mut(from.checked_sub(c::LEN)?..)?;
+    // SAFETY: the bytes of `to`, borrowed for as long.
+    let to = unsafe { core::slice::from_raw_parts_mut(to.as_mut_ptr().cast::<u8>(), 8 * to.len()) };
+    Some((&mut head[c::MARKS..], to))
+}
+
+/// Words of the proof that are there, in order from the first, in the check whose first words are `w`.
+pub fn there(w: &[u64]) -> u64 {
+    let (from, all) = (w[c::FROM], w[c::PROOF]);
+    from + (super::pieces::written(&w[c::MARKS..c::LEN], 8 * all.saturating_sub(from) as usize) / 8) as u64
 }
 
 // Words of a check's scratch. The ring switch's: `s`, `t`, the two points and the sum; per query its place in two stages and in the

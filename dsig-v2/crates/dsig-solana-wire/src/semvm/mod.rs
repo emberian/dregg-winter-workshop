@@ -9,4 +9,5 @@ pub mod graph;
 pub mod key;
 pub mod last_proof;
 pub mod machine;
+pub mod pieces;
 pub mod settle;
