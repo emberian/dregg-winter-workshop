@@ -9,7 +9,8 @@ which form is taken.
 
 ## The rule
 
-[Finality.lean](../../panzk/lean/PanZk/Zkvm/Samasika/Finality.lean), wire format [finality.rs](../../dsig-v2/crates/dsig-solana-wire/src/finality.rs).
+[Finality.lean](../../panzk/lean/PanZk/Zkvm/Samasika/Finality.lean) and, for what happens between two certificates,
+[CertifiedGrowth.lean](../../panzk/lean/PanZk/Zkvm/Samasika/CertifiedGrowth.lean); wire format [finality.rs](../../dsig-v2/crates/dsig-solana-wire/src/finality.rs).
 
 * **A statement** says that a block is the `number`-th certified, after the statement it names. It is 120 bytes and names its whole history.
 * **Its signers** are the stakers of the table that the lottery uses at the block certified before it. It is certified when
@@ -17,17 +18,29 @@ which form is taken.
 * **A staker signs one statement a number**, for a block that has the last certified one, and only once it holds the lock of that block: the two
   votes with a lock that the committee has today, weighted by stake (`one_lock`). Signing what one merely voted for convicts a staker that
   followed every rule of the votes (`tooth_signing_a_vote_convicts`): the lock may go to another block in a later round. This is the decision
-  rule of *When May a Committee Sign?*. The statement's history is the blocks locked before, each in its turn, and not what the staker has seen
+  rule of *When May a Committee Sign?*. The statement's history is the blocks locked before, and not what the staker has seen
   certified, so stakers on the rules sign the same statement (`stakers_sign_one_statement`). A block that is locked is kept as a certified one is:
   no other block can take its number (`locked_takes_the_number`).
+* **The votes are for a block at any height above the last lock**, and a lock there locks every block up to it. Statements stay one a block, in
+  order: statement `k` is of a chain of `k` blocks (`lockedAhead_height`), so L1 takes them as before, one after another. The votes follow a
+  lock and never a certificate alone: a statement inside a locked span is certified before the span's last, and votes after it could lock
+  another block with nobody off the rules (`tooth_votes_follow_a_lock_not_a_certificate`).
 * **Two chains of certificates that part** have two statements after one statement, so one table certified both, and stakers with more than a
   third of its total signed two statements of one number (`conflict_convicts`). Nothing is assumed about how many are on the rules, and a staker on
   the rules is never among them. L1 takes their bonds as it does for two blocks in one slot.
 * **A reader** keeps the longest chain of certificates it has checked, never a shorter one, and takes its chain among those that have the last
   block of it. A block certified once is then on every chain it takes (`certified_stays`), while at most a third of each table is off the rules.
-* **Without a quorum** no statement is certified and nothing else changes: after the last certificate the chain is a tree of chains as from the
-  genesis block, and common prefix, growth and quality hold in it (`CertRun.tree`). The producers who were on another fork when the certificate came
-  are counted as if their slots had been won off the rules.
+* **Without a quorum** no statement is certified and the chain goes on. A producer builds in every slot it wins, on what the lottery's rule
+  prefers among the chains that have the last block it knows certified or locked (`tipHaving`); it never leaves that block (`CertifiedRun.has`).
+  The blocks above it are then a run of the lottery as from the genesis block, under the same rule, and common prefix, growth and quality hold
+  in it for every rule that Theorem 2's conditions hold of (`CertifiedRun.after`, `CertifiedRun.sound`). The producers who were on another fork
+  when the certificate came are counted as if their slots had been won off the rules.
+* **When the quorum is back** a staker prevotes only a block of the chain it holds. So what locks is on a chain that a staker on the rules held,
+  and it has, or is within, every block that the lottery had settled by then (`lock_keeps_what_settled`); such a block is on every staker's
+  chain, so stakers with more than two thirds of the stake lock it in one round (`a_returning_quorum_locks`). They then sign the statements of
+  the blocks in between, in order.
+* **A block whose parent is not locked carries no orders and no actions.** The lock is what opens a batch's orders, so the state after an
+  unlocked batch is not known to whoever builds on it. Blocks made ahead of a lock keep the chain's length and density and promise nothing.
 
 Safety rests on the one signature a number, not on the votes. The votes are what lets honest stakers put that one signature on the same block.
 They cannot be traded for a signature a round: a staker that signs block X of a number in one round and block Y of it in the next, as a rule
