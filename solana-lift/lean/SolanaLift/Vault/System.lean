@@ -10,7 +10,9 @@ import SolanaLift.Vault.Trace
 
 `create_ok`: `createF` makes the account that the seeds' address names: it was no one's, and is this program's, of the size asked and all zero.
 
-`goes`: a run on symbols (`Trace`) that goes through the calls of the permutation and of `createF` too. What each did is in a list of its own (`Ev`), as the calls of the runtime are in the log. `transfer_ok` is what a transfer does that such a run ends at.
+`count_ok`: the slot that `countF` counts an entry from, and the vault's next.
+
+`goes`: a run on symbols (`Trace`) that goes through the calls of the permutation, of `createF` and of `countF` too. What each did is in a list of its own (`Ev`), as the calls of the runtime are in the log. `transfer_ok` is what a transfer does that such a run ends at.
 -/
 
 namespace SolanaLift.Vault
@@ -195,8 +197,8 @@ def laidOut (p t len n : Nat) (o : After) : Bool :=
   o.rest = [invocation] && (createWords p t len n).all (fun (w, a, v) => Sym.look w 0 (a - heap) o.sym.cells = some v && decide (heap ≤ a ∧ a + size w ≤ heap + 32768)) &&
   (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells).isSome &&
   o.sym.cells.all fun c => match c with
-    | .word w r o _ => r == 0 && ((o == idAt - heap && w = .b8) || (decide (304 ≤ o) && decide (o + size w ≤ 1200)) || (decide (1784 ≤ o) && decide (o + size w ≤ 1832)))
-    | .gone r o n => r == 0 && decide (304 ≤ o) && decide (o + n ≤ 1200)
+    | .word w r o _ => r == 0 && ((o == idAt - heap && w = .b8) || (decide (304 ≤ o) && decide (o + size w ≤ 1152)) || (decide (1784 ≤ o) && decide (o + size w ≤ 1832)))
+    | .gone r o n => r == 0 && decide (304 ≤ o) && decide (o + n ≤ 1152)
     | .tail .. => false
 
 /-- `createF` was run on symbols for these accounts, this many seeds and this size. -/
@@ -206,7 +208,7 @@ def createRuns (p t k len : Nat) : Bool :=
   | none => false
 
 /-- Where `createF` writes. -/
-def createOuts (p t len : Nat) : List Span := [⟨0, idAt - heap, some 8⟩, ⟨0, 304, some 896⟩, ⟨0, 1784, some 48⟩, ⟨p, aLamports, some 8⟩, ⟨t, aOwner, some (48 + len)⟩]
+def createOuts (p t len : Nat) : List Span := [⟨0, idAt - heap, some 8⟩, ⟨0, 304, some 848⟩, ⟨0, 1784, some 48⟩, ⟨p, aLamports, some 8⟩, ⟨t, aOwner, some (48 + len)⟩]
 
 theorem zeros_held {n d r : Nat} {a : E} {oa : Nat} {m m' : GuestMem} (h : (allZero r 32 a oa).eval S fs (n + 1) d m = .ok m') :
     m' = m ∧ ∀ i, i < 4 → (w8 a (oa + 8 * i)).val m = some 0 := by
@@ -397,7 +399,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         have := say (w := .b8) (a := ixData + (20 + 8 * j)) (v := .old .b8 rProg (8 * j)) (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))))
         rw [show (V.old .b8 rProg (8 * j)).val ε = (wd ε.g0 (ε.base rProg + 8 * j)).getD 0 from rfl, eg, eb, same8 (by omega) (offs (by omega))] at this; exact this
       -- What the run wrote before.
-      have K2 : Keeps [(idAt, 8), (heap + 304, 896), (heap + 1784, 48)] m1 u := by
+      have K2 : Keeps [(idAt, 8), (heap + 304, 848), (heap + 1784, 48)] m1 u := by
         have := Hu.frame; rw [eg, eb, ex] at this
         refine this.widen fun w hw => ?_
         obtain ⟨c, hc, rfl⟩ := List.mem_map.1 hw
@@ -407,12 +409,12 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
           simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at q
           obtain ⟨rfl, (⟨rfl, rfl⟩ | q) | q⟩ := q
           · exact ⟨(idAt, 8), by simp, by simp only [Cell.range, size, b0]; omega⟩
-          · exact ⟨(heap + 304, 896), by simp, by simp only [Cell.range, b0]; omega⟩
+          · exact ⟨(heap + 304, 848), by simp, by simp only [Cell.range, b0]; omega⟩
           · exact ⟨(heap + 1784, 48), by simp, by simp only [Cell.range, b0]; omega⟩
         | gone r o n =>
           simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at q
           obtain ⟨⟨rfl, q⟩, q'⟩ := q
-          exact ⟨(heap + 304, 896), by simp, by simp only [Cell.range, b0]; omega⟩
+          exact ⟨(heap + 304, 848), by simp, by simp only [Cell.range, b0]; omega⟩
         | tail => cases q
       have ln : (UInt64.ofNat len).toNat = len := lit_toNat (by omega)
       have cinf : infosAt = 12884902504 := rfl
@@ -424,16 +426,16 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
       have wide : ∀ {W : List (Nat × Nat)}, Keeps W u g' → (∀ w ∈ W, w = (infosAt, 112) ∨ w = (base t + aOwner, 48 + (UInt64.ofNat len).toNat) ∨ w = (base p + aLamports, 8)) →
           Keeps ((createOuts p t len).map (·.range base ext)) g g' ∧ Says g' .b8 idAt (.ofNat (base rProg)) := fun {W} K hW => by
         refine ⟨(K1.widen fun w hw => ?_).trans ((K2.widen fun w hw => ?_).trans (K.widen fun w hw => ?_)), fun x hx => ?_⟩
-        · refine ⟨(base 0 + 304, 896), by simp [createOuts, Span.range, Span.cell, Cell.range], ?_⟩
+        · refine ⟨(base 0 + 304, 848), by simp [createOuts, Span.range, Span.cell, Cell.range], ?_⟩
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
           rcases hw with rfl | rfl <;> simp only <;> omega
         · simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
           rcases hw with rfl | rfl | rfl
           · exact ⟨(base 0 + (idAt - heap), 8), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
-          · exact ⟨(base 0 + 304, 896), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
+          · exact ⟨(base 0 + 304, 848), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
           · exact ⟨(base 0 + 1784, 48), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
         · rcases hW w hw with rfl | rfl | rfl
-          · exact ⟨(base 0 + 304, 896), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
+          · exact ⟨(base 0 + 304, 848), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
           · exact ⟨(base t + aOwner, 48 + len), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
           · exact ⟨(base p + aLamports, 8), by simp [createOuts, Span.range, Span.cell, Cell.range], by simp only; omega⟩
         · have back : wd g' idAt = wd u idAt := K.wd Hu.flat (by omega) fun w hw => by
@@ -536,11 +538,124 @@ theorem transfer_ok (Y : SystemDoes S) {o : After} (H : Holds ε U o.sym g) (r :
     have := say (u := .low .b4 (.lit 2)) (List.mem_of_getElem? (i := 5) rfl); rwa [show (V.low .b4 (.lit 2)).val ε = lowOf .b4 2 from rfl, two4] at this
   exact Y.transfer H.flat (by omega) ins (nam 0 p 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t 0 (.inr ⟨rfl, rfl, rfl⟩)) (by unfold Apart; omega) s2 (say (List.mem_of_getElem? (i := 6) rfl)) hs
 
-/-! ## A run through the permutation and `createF` -/
+/-! ## The slot that an entry is counted from -/
 
-/-- What a run goes through besides the runtime's own calls: the permutation of the lanes, and an account made at the address of the first `k` seeds, of `len` bytes, in place `t` and paid for by `p`. -/
+/-- What `countF` leaves, for the vault at `a`: the slot of the entry is the one that the runtime told, or the vault's next where that is later, and the vault's next is a gap after it, or the largest word
+where there is no such. -/
+def Counted (S : Runtime) (a : Nat) (g m : GuestMem) : Prop :=
+  ∃ now nx gp f y, (∃ u, S sysClock [.ofNat clockAt] g = some (0, u) ∧ wd u clockAt = some now) ∧ wd g (a + (aData + vNext)) = some nx ∧ wd g (a + (aData + vGap)) = some gp ∧
+    (wd m eFrom = some f ∧ f.toNat = max now.toNat nx.toNat) ∧ wd m (a + (aData + vNext)) = some y ∧ y.toNat = min (f.toNat + gp.toNat) (2 ^ 64 - 1)
+
+/-- The other side of `le_held`. -/
+theorem le_false {a b : E} {m : GuestMem} (h : (Kit.le a b).val m = some false) : ∃ x y, a.val m = some x ∧ b.val m = some y ∧ y.toNat < x.toNat := by
+  simp only [Test.val, Kit.le, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+  obtain ⟨x, hx, y, hy, h⟩ := h
+  exact ⟨x, y, hx, hy, by simpa [evalJcc64, UInt64.lt_iff_toNat_lt] using h⟩
+
+/-- Where `countF` writes. -/
+def countOuts (v : Nat) : List Span := [⟨0, clockAt - heap, some 40⟩, ⟨0, eFrom - heap, some 16⟩, ⟨v, aData + vNext, some 8⟩]
+
+theorem count_ok (T : Tidy' S) (F : Flat g) {a n d : Nat} (low : input ≤ a) (high : a < 2 ^ 42) (w : Says g .b8 eVault (.ofNat a)) (r : countF.eval S fs (n + 1) d g = .ok g') :
+    Counted S a g g' ∧ Keeps [(clockAt, 40), (eFrom, 16), (a + (aData + vNext), 8)] g g' := by
+  have ci : input = 17179869184 := rfl
+  have cV : eVault = 12884903728 := rfl
+  have cF : eFrom = 12884903984 := rfl
+  have cN : eNext = 12884903992 := rfl
+  have cC : clockAt = 12884902936 := rfl
+  have cG : aData + vGap < 32000 := by decide
+  have cX : aData + vNext = aData + vGap + 8 := rfl
+  let W : List (Nat × Nat) := [(clockAt, 40), (eFrom, 16)]
+  -- The vault's fields are as they were while only the heap was written.
+  have fld : ∀ {m : GuestMem} {o : Nat} {x : UInt64}, Keeps W g m → aData + o < 32768 → (field (at_ eVault) o).val m = some x → wd g (a + (aData + o)) = some x := by
+    intro m o x K ho h
+    simp only [field, w8, E.val, at_val, Option.bind_eq_some_iff] at h
+    obtain ⟨y, hy, h⟩ := h
+    rw [K.wd F (by omega) (by intro w hw; simp only [W, List.mem_cons, List.not_mem_nil, or_false] at hw; rcases hw with rfl | rfl <;> simp only <;> omega)] at hy
+    rw [w y hy, ofNat_off _ ho] at h
+    rw [← K.wd F (by omega) (by intro w hw; simp only [W, List.mem_cons, List.not_mem_nil, or_false] at hw; rcases hw with rfl | rfl <;> simp only <;> omega)]; exact h
+  have inW : ∀ {p : Nat} {m m' : GuestMem}, eFrom ≤ p → p + 8 ≤ eFrom + 16 → Keeps [(p, 8)] m m' → Keeps W m m' := fun h1 h2 K => K.widen fun w hw => by
+    cases List.mem_singleton.1 hw; exact ⟨(eFrom, 16), by simp [W], by simp only; omega⟩
+  obtain ⟨m1, h1, r⟩ := all_ok r
+  obtain ⟨m2, h2, r⟩ := all_ok r
+  obtain ⟨m3, h3, r⟩ := all_ok r
+  obtain ⟨m4, h4, r⟩ := all_ok r
+  obtain ⟨m5, h5, h6⟩ := all_ok r
+  obtain ⟨vs, m1', hv, hs, r1⟩ := Runs.sys (Runs.one (n := n + 1) (d := d) h1)
+  cases r1; cases hv
+  have K1 : Keeps W g m1 := (show Keeps [(clockAt, 40)] g m1 from T.tidy _ _ _ _ _ _ F (show outArgs sysClock = some [(0, 40)] from rfl) hs).mono fun x hx => by
+    cases List.mem_singleton.1 hx; exact List.mem_cons_self
+  obtain ⟨t, ht, w2, k2⟩ := put_word (by omega) K1.flat h2
+  have K2 := K1.trans (inW (by omega) (by omega) k2)
+  have ht : wd m1 clockAt = some t := by rw [← at_val]; exact ht
+  have slot2 : slotNow.val m2 = some t := by
+    show (at_ clockAt).val m2 = _
+    rw [at_val, k2.wd K1.flat (by omega) (by intro w hw; cases List.mem_singleton.1 hw; simp only; omega)]; exact ht
+  -- The later of the two.
+  obtain ⟨nx, f, n1, w3, f1, k3⟩ : ∃ nx f, wd g (a + (aData + vNext)) = some nx ∧ wd m3 eFrom = some f ∧ f.toNat = max t.toNat nx.toNat ∧ Keeps [(eFrom, 8)] m2 m3 := by
+    rcases unless_ok h3 with ⟨q, rfl⟩ | ⟨q, e⟩
+    · obtain ⟨x, y, h1, h2, h3⟩ := le_held q
+      rw [slot2] at h2; cases h2
+      exact ⟨x, t, fld K2 (by omega) h1, w2, by omega, .refl K2.flat⟩
+    · obtain ⟨x, y, h1, h2, h3⟩ := le_false q
+      rw [slot2] at h2; cases h2
+      obtain ⟨x', h4, h5, k⟩ := put_word (by omega) K2.flat e
+      rw [h1] at h4; cases h4
+      exact ⟨x, x, fld K2 (by omega) h1, h5, by omega, k⟩
+  have K3 := K2.trans (inW (by omega) (by omega) k3)
+  obtain ⟨f', hf, w4, k4⟩ := put_word (by omega) K3.flat h4
+  rw [at_val, w3] at hf; cases hf
+  have K4 := K3.trans (inW (by omega) (by omega) k4)
+  have w3' : wd m4 eFrom = some f := by rw [k4.wd K3.flat (by omega) (by intro w hw; cases List.mem_singleton.1 hw; simp only; omega)]; exact w3
+  have big : (0xffffffffffffffff : UInt64).toNat = 2 ^ 64 - 1 := rfl
+  have fl := f.toNat_lt
+  obtain ⟨gp, q, g1, w5, q1, k5⟩ : ∃ gp q, wd g (a + (aData + vGap)) = some gp ∧ wd m5 eNext = some q ∧ q.toNat = min f.toNat (2 ^ 64 - 1 - gp.toNat) ∧ Keeps [(eNext, 8)] m4 m5 := by
+    have sb : ∀ {y : UInt64}, (E.bin .sub (.lit 0xffffffffffffffff) (at_ eFrom)).val m4 = some y → y.toNat = 2 ^ 64 - 1 - f.toNat := fun {y} h => by
+      simp only [E.val, at_val, w3', Option.bind_some, Option.map_some, Option.some.injEq] at h
+      subst h; show ((0xffffffffffffffff : UInt64) - f).toNat = _
+      rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, big]; omega), big]
+    rcases unless_ok h5 with ⟨q, rfl⟩ | ⟨q, e⟩
+    · obtain ⟨x, y, h1, h2, h3⟩ := le_held q
+      have := sb h2
+      have := x.toNat_lt
+      exact ⟨x, f, fld K4 (by omega) h1, w4, by omega, .refl K4.flat⟩
+    · obtain ⟨x, y, h1, h2, h3⟩ := le_false q
+      have := sb h2
+      obtain ⟨z, h4, h5, k⟩ := put_word (by omega) K4.flat e
+      have sb' : ∀ (u : UInt64) (e : E), (E.bin .sub (.lit u) e).val m4 = (e.val m4).map (u - ·) := fun _ _ => rfl
+      have h4 : (E.bin .sub (.lit 0xffffffffffffffff) (field (at_ eVault) vGap)).val m4 = some z := h4
+      rw [sb', h1, Option.map_some, Option.some.injEq] at h4; subst h4
+      have := x.toNat_lt
+      refine ⟨x, _, fld K4 (by omega) h1, h5, ?_, k⟩
+      rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, big]; omega), big]; omega
+  have K5 := K4.trans (inW (by omega) (by omega) k5)
+  -- The vault's next.
+  have h6 := Res.of_ok h6
+  simp only [Option.bind_eq_some_iff] at h6
+  obtain ⟨V', hV, y, hy, st⟩ := h6
+  rw [at_val, K5.wd F (by omega) (by intro w hw; simp only [W, List.mem_cons, List.not_mem_nil, or_false] at hw; rcases hw with rfl | rfl <;> simp only <;> omega)] at hV
+  rw [w V' hV, ofNat_off _ (by omega)] at st
+  have k6 := store_keeps K5.flat st
+  rw [lit_toNat (by omega)] at k6
+  have hy : (E.bin .add (at_ eNext) (field (at_ eVault) vGap)).val m5 = some y := hy
+  simp only [E.val, at_val, w5, Option.bind_some, Option.map_eq_some_iff] at hy
+  obtain ⟨gp', h1, rfl⟩ := hy
+  have : gp' = gp := by have := fld K5 (o := vGap) (by omega) h1; rw [g1] at this; exact (Option.some.inj this).symm
+  subst this
+  refine ⟨⟨t, nx, gp', f, _, ⟨m1, hs, ht⟩, n1, g1, ⟨?_, f1⟩, store_load K5.flat st, ?_⟩, (K5.mono fun x hx => ?_).trans (k6.mono fun x hx => ?_)⟩
+  · rw [k6.wd K5.flat (by omega) (by intro w hw; cases List.mem_singleton.1 hw; simp only [size]; omega), k5.wd K4.flat (by omega) (by intro w hw; cases List.mem_singleton.1 hw; simp only; omega)]; exact w3'
+  · show (q + gp').toNat = _
+    have := gp'.toNat_lt
+    rw [UInt64.toNat_add]; omega
+  · simp only [W, List.mem_cons, List.not_mem_nil, or_false] at hx ⊢; rcases hx with rfl | rfl <;> simp
+  · cases List.mem_singleton.1 hx; simp [size]
+
+/-! ## A run through the permutation, `createF` and `countF` -/
+
+/-- What a run goes through besides the runtime's own calls: the permutation of the lanes, the slot of an entry of the vault in place `v`, and an account made at the address of the first `k` seeds, of `len`
+bytes, in place `t` and paid for by `p`. -/
 inductive Act where
   | permute
+  | count (v : Nat)
   | create (p t k len : Nat)
   deriving DecidableEq, Repr, Inhabited
 
@@ -558,6 +673,7 @@ def Permuted (g m : GuestMem) : Prop := ∀ i, i < 25 → lane m i = PanZk.Zkvm.
 /-- What it did. -/
 def Act.does (S : Runtime) (base : Nat → Nat) : Act → GuestMem → GuestMem → Prop
   | .permute, g, m => Permuted g m
+  | .count v, g, m => Counted S (base v) g m
   | .create p t k len, g, m => Created S (base p) (base t) (base rProg) k len g m
 
 def Ev.holds (S : Runtime) (ε : Env) (U : List Nat) (e : Ev) : Prop :=
@@ -594,7 +710,16 @@ def toCreate (U : List Nat) (cells : List Cell) : Option (Nat × Nat × Nat × N
       createRuns p t k.toNat n.toNat = true then some (p, t, k.toNat, n.toNat) else none
   | _, _, _, _, _ => none
 
-/-- The state after one of the two, or after a call that writes where its arguments say. -/
+/-- The slot of the entry, and the vault's next. -/
+def countNotes (v : Nat) : List (Nat × Nat) := [(0, eFrom - heap), (v, aData + vNext)]
+
+/-- The vault whose entry `countF` is to count in this state. -/
+def toCount (U : List Nat) (cells : List Cell) : Option Nat :=
+  match Sym.look .b8 0 (eVault - heap) cells with
+  | some (.ptr v 0) => if 1 ≤ v ∧ v ≤ 32 ∧ 0 ∈ U ∧ v ∈ U then some v else none
+  | _ => none
+
+/-- The state after one of the three, or after a call that writes where its arguments say. -/
 def next (U : List Nat) (b : Trail) : Option Trail :=
   let s := b.at_.sym
   let ok (e : Ev) (s' : Sym) (k : List Stm) : Option Trail :=
@@ -605,6 +730,7 @@ def next (U : List Nat) (b : Trail) : Option Trail :=
     else if f = fCreate then (toCreate U s.cells).bind fun (p, t, n, len) =>
       let s' := s.over (createOuts p t len) (createNotes p t)
       ok ⟨.create p t n len, s.cells, s.given, createNotes p t⟩ { s' with cells := .word .b8 0 (idAt - heap) (.ptr rProg 0) :: s'.cells } k
+    else if f = fCount then (toCount U s.cells).bind fun v => ok ⟨.count v, s.cells, s.given, countNotes v⟩ (s.over (countOuts v) (countNotes v)) k
     else none
   | _ => if b.evs.all (·.scoped s.given) then (call U b.at_).map (⟨·, b.evs⟩) else none
 
@@ -612,7 +738,7 @@ def next (U : List Nat) (b : Trail) : Option Trail :=
 def goes (U : List Nat) (n : Nat) : Nat → Trail → Option (List Trail)
   | 0, _ => none
   | m + 1, a => do
-    let outs ← run U statements [fPermute, fCreate] n a.at_.rest a.at_.sym
+    let outs ← run U statements [fPermute, fCreate, fCount] n a.at_.rest a.at_.sym
     outs.foldr (fun o acc => acc.bind fun acc => match next U ⟨⟨o.1, a.at_.log, o.2⟩, a.evs⟩ with
       | some b => (goes U n m b).map (· ++ acc)
       | none => some (⟨⟨o.1, a.at_.log, o.2⟩, a.evs⟩ :: acc)) (some [])
@@ -716,7 +842,44 @@ theorem next_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Trail} (h : next U a = s
             · cases hc
           · cases hc
         · cases h
-      · cases h
+      · split at h
+        · rename_i hf
+          subst hf
+          simp only [Option.bind_eq_some_iff] at h
+          obtain ⟨p, hc, h⟩ := h
+          split at h
+          · rename_i sc
+            cases h
+            have sc1 := sc; simp only [Bool.and_eq_true] at sc1
+            unfold toCount at hc
+            split at hc
+            · rename_i p' w1
+              split at hc
+              · rename_i c
+                cases hc
+                obtain ⟨p1, p2, u0, up⟩ := c
+                obtain ⟨i, d, m, e, r⟩ := (r.called (b := countF) rfl).cons
+                have cV : eVault = 12884903728 := rfl
+                have cF : eFrom = 12884903984 := rfl
+                have cC : clockAt = 12884902936 := rfl
+                have rp : room p = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+                have cX : aData + vNext + 8 ≤ 10328 := by decide
+                have sm := H.lay.small p up
+                obtain ⟨did, K⟩ := count_ok T H.flat (low _ up p1 p2) (by omega) (H.says u0 (by simp only [r0, size]; omega) w1 (by rw [b0]; omega)) e
+                obtain ⟨ε', G, H', -, gave⟩ := over_ok H sc1.1.1 (outs := countOuts p) (notes := countNotes p)
+                  (by simp only [countOuts, List.all_cons, List.all_nil, Span.fits, Bool.and_eq_true, List.contains_iff_mem, decide_eq_true_eq, Option.getD_some, r0, rp]; refine ⟨⟨⟨u0, ?_⟩, ?_⟩, ⟨⟨u0, ?_⟩, ?_⟩, ⟨⟨up, ?_⟩, ?_⟩, trivial⟩ <;> omega)
+                  (by simp only [countOuts, List.map_cons, List.map_nil, Span.range, Span.cell, Cell.range, b0]; rw [show heap + (clockAt - heap) = clockAt by omega, show heap + (eFrom - heap) = eFrom by omega]; exact K)
+                  (fun x hx => by
+                    simp only [countNotes, List.mem_cons, List.not_mem_nil, or_false] at hx
+                    rcases hx with rfl | rfl
+                    · exact ⟨u0, by simp only [r0]; omega⟩
+                    · exact ⟨up, by simp only [rp]; omega⟩)
+                obtain ⟨k1, k2⟩ := keep (act := .count p) (notes := countNotes p) sc G did gave
+                exact ⟨ε', m, G, H', k1, k2, r⟩
+              · cases hc
+            · cases hc
+          · cases h
+        · cases h
   · split at h
     · rename_i sc
       simp only [Option.map_eq_some_iff] at h
@@ -725,7 +888,7 @@ theorem next_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Trail} (h : next U a = s
       exact ⟨ε', m, G, H', l', fun e he => G.ev (List.all_eq_true.mp sc e he) (v e he), r'⟩
     · cases h
 
-/-- **The machine's memory is one of the states that such a run comes to**, the runtime was called as the log says, and the permutation and `createF` did what the list of them says. -/
+/-- **The machine's memory is one of the states that such a run comes to**, the runtime was called as the log says, and the permutation, `createF` and `countF` did what the list of them says. -/
 theorem goes_sound (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (m : Nat) {a : Trail} {outs : List Trail} {ε : Env} {g : GuestMem},
     goes U n m a = some outs → Holds ε U a.at_.sym g → ε.Long U → (∀ r ∈ U, 1 ≤ r → r ≤ 32 → input ≤ ε.base r) → (∀ c ∈ a.at_.log, c.holds S ε U) → (∀ e ∈ a.evs, e.holds S ε U) →
     Runs S statements a.at_.rest g g' → ∃ o ∈ outs, ∃ ε' u, ε'.base = ε.base ∧ ε'.ext = ε.ext ∧ ε'.g0 = ε.g0 ∧ Holds ε' U o.at_.sym u ∧ (∀ c ∈ o.at_.log, c.holds S ε' U) ∧
@@ -769,5 +932,5 @@ theorem goes_sound (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (m : Nat) {a
     · exact ⟨_, h1, ε, u, rfl, rfl, rfl, Hu, l, v, ru⟩
 end
 
-#assert_std_axioms create_ok transfer_ok next_ok goes_sound
+#assert_std_axioms create_ok transfer_ok count_ok next_ok goes_sound
 end SolanaLift.Vault

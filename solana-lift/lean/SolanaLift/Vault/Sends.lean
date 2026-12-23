@@ -12,6 +12,8 @@ import PanZk.Zkvm.SolanaSquaredBook.OrderFill
 * `fill_orders`: an order that is filled makes the deposit of its invoice in the same way, and leaves the record that it was filled (`Marked`). It is the model's fill (`Orders.fill` of
   `PanZk.Zkvm.SolanaSquaredBook.OrderFill`) by the rule of the bytes that the program checks (`byteRule`).
 
+`vault_deposits` and `vault_fills_orders` say it of the deployed file.
+
 Both are read of one run on symbols (`goes`), whose last state has the transfer left (`sends`, `marks`).
 -/
 
@@ -92,11 +94,11 @@ theorem Keeps.there {W : List (Nat × Nat)} {g g' : GuestMem} (K : Keeps W g g')
 
 /-- What the port is after a deposit of `n` lamports for `back` in slot `now`. -/
 def _root_.PanZk.Zkvm.SolanaSquared.Book.Port.sends (P : Port) (back : Dg) (n now : Nat) : Port :=
-  ⟨{ P.v with deposits := P.v.deposits ++ [(back, n)], lamports := P.v.lamports + n }, P.sent ++ [now], P.window⟩
+  ⟨{ P.v with deposits := P.v.deposits ++ [(back, n)], lamports := P.v.lamports + n }, P.sent ++ [P.counts now], P.window, P.gap⟩
 
-/-- The account at `r` is the record of a deposit, the vault's entry `i`: of `n` lamports made in slot `now`, which bring what was deposited to `sum`. In the instruction's data at `D` the lamports are at `a`,
+/-- The account at `r` is the record of a deposit, the vault's entry `i`: of `n` lamports counted from the slot `from_`, which bring what was deposited to `sum`. In the instruction's data at `D` the lamports are at `a`,
 who has them back at `b` and the ledger's account at `to`; the payer's account is at `p` and the program's address at `I`. -/
-structure Recorded (g g' : GuestMem) (r p D I a b to i n sum now : Nat) : Prop where
+structure Recorded (g g' : GuestMem) (r p D I a b to i n sum from_ : Nat) : Prop where
   owner : ∀ j, j < 4 → ∃ x, wd g' (r + (aOwner + 8 * j)) = some x ∧ wd g (I + 8 * j) = some x
   len : wd g' (r + aLen) = some (.ofNat depositLen)
   tag : dw g' r 0 = some (Kit.word "SSQDEPST")
@@ -109,7 +111,7 @@ structure Recorded (g g' : GuestMem) (r p D I a b to i n sum now : Nat) : Prop w
   kind : dw g' r dKind = some (.ofNat kValue)
   /-- What the entry says of its content: the ledger's hash of who has it back, and nothing beside. -/
   data : ∃ x y : Nat → UInt64, (∀ j, j < 4 → dw g' r (dData + 8 * j) = some (x j) ∧ dw g' r (dBack + 8 * j) = some (y j)) ∧ dg4 x = turbo (dg4 y) Dg.zero
-  slot : ∃ x, dw g' r dSlot = some x ∧ x.toNat = now
+  slot : ∃ x, dw g' r dSlot = some x ∧ x.toNat = from_
 
 /-- The account at `r` was nobody's and empty, and its address is the one that the runtime found under this program for three seeds: `SSQDEPST`, the address of the vault at `v`, and the number `i`. -/
 structure Placed (S : Runtime) (g : GuestMem) (r v I i : Nat) : Prop where
@@ -123,9 +125,9 @@ structure Placed (S : Runtime) (g : GuestMem) (r v I i : Nat) : Prop where
 
 /-! ## What is read of a run that ends with a deposit -/
 
-def kept_ : List Nat := fields.filter fun o => o != vDeposits && o != vDeposited
+def kept_ : List Nat := fields.filter fun o => o != vDeposits && o != vDeposited && o != vNext
 
-/-- The words of the record, by width and place in its account. `cg`, `ck` and `pg` are the numbers of the first words noted of the account made, of the clock and of the permutation. -/
+/-- The words of the record, by width and place in its account. `cg`, `ck` and `pg` are the numbers of the first words noted of the account made, of the slot and of the permutation. -/
 def recordSays (a b to cg ck pg : Nat) : List (MemWidth × Nat × V) :=
   [(.b8, aLen, .new (cg + 2)), (.b8, aData + 0, .lit (Kit.word "SSQDEPST")), (.b8, aData + dIndex, was 2 vDeposits), (.b8, aData + dAmount, .old .b8 rData a),
     (.b8, aData + dSum, .bin .add (was 2 vDeposited) (.old .b8 rData a)), (.b8, aData + dKind, .lit (.ofNat kValue)), (.b8, aData + dSlot, .new ck)] ++
@@ -146,8 +148,8 @@ def Cell.within (W : List (Nat × Nat × Nat)) : Cell → Bool
   | .gone r o n => r == 0 && decide (o + n ≤ 32768) || W.any fun x => x.1 == r && decide (x.2.1 ≤ o ∧ o + n ≤ x.2.1 + x.2.2)
   | .tail .. => false
 
-/-- Where a deposit writes, by account: lamports of the payer and the vault, the vault's number and sum of entries with the chain between them, how many are resolved, and the record. -/
-def depositWrites : List (Nat × Nat × Nat) := [(1, aLamports, 8), (2, aLamports, 8), (2, aData + vDeposits, 48), (2, aData + vResolved, 8), (3, aOwner, 48 + depositLen)]
+/-- Where a deposit writes, by account: lamports of the payer and the vault, the vault's number and sum of entries with the chain between them, how many are resolved, the slot that the next is counted from, and the record. -/
+def depositWrites : List (Nat × Nat × Nat) := [(1, aLamports, 8), (2, aLamports, 8), (2, aData + vDeposits, 48), (2, aData + vResolved, 8), (2, aData + vNext, 8), (3, aOwner, 48 + depositLen)]
 
 /-- What is read of the state before the transfer of a deposit. `pv` is what the payer had when the record was made. -/
 def sends (a b to cg ck pg : Nat) (pv : V) (W : List (Nat × Nat × Nat)) (o : Trail) : Bool :=
@@ -157,7 +159,8 @@ def sends (a b to cg ck pg : Nat) (pv : V) (W : List (Nat × Nat × Nat)) (o : T
   l .b8 2 (aData + vDeposited) (.bin .add (was 2 vDeposited) (.old .b8 rData a)) && l .b8 2 aLamports (lam 2) && l .b8 1 aLamports (.new (cg + 1)) &&
   (recordSays a b to cg ck pg).all (fun (w, p, v) => l w 3 p v && decide (p + size w ≤ 10328) && (decide (p + size w ≤ 72) || decide (80 ≤ p))) &&
   [⟨.ne, .old .b8 rData a, .lit 0, true⟩, ⟨.le, .old .b8 rData a, .bin .sub most (was 2 vDeposited), true⟩, ⟨.eq, .old .b1 2 (aData + vFrozen), .lit 0, true⟩].all (fun f : Fact => [f] ∈ o.at_.sym.facts) &&
-  o.at_.log.any (fun k => k.name = sysClock && k.args = [.lit (.ofNat clockAt)] && k.given = ck && k.notes = [(0, clockAt - heap), (0, clockAt + 32 - heap)]) &&
+  l .b8 2 (aData + vNext) (.new (ck + 1)) && l .b8 0 (tagAt - heap) (.old .b8 0 (tagAt - heap)) &&
+  o.evs.any (fun e => e.act = .count 2 && e.given = ck && e.notes = countNotes 2 && Sym.look .b8 2 (aData + vNext) e.cells = some (was 2 vNext) && Sym.look .b8 2 (aData + vGap) e.cells = some (was 2 vGap)) &&
   o.evs.any (fun e => e.act = .create 1 3 3 depositLen && e.given = cg && e.notes = createNotes 1 3 && seedSays.all (fun (p, v) => Sym.look .b8 0 (p - heap) e.cells = some v) &&
     Sym.look .b8 1 aLamports e.cells = some pv && Sym.look .b8 3 aLen e.cells = some (.old .b8 3 aLen) && (List.range 4).all fun j =>
       Sym.look .b8 2 (aKey + 8 * j) e.cells = some (.old .b8 2 (aKey + 8 * j)) && Sym.look .b8 3 (aKey + 8 * j) e.cells = some (.old .b8 3 (aKey + 8 * j)) &&
@@ -210,9 +213,13 @@ structure Sent (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (S : Runtime) 
   acts : Acts H Q N vault now P [] (P.sends back n now)
   held : Held (P.sends back n now) rent g' v
   entry : IsEntry (P.sends back n now) g' r P.v.deposits.length
-  recorded : Recorded g g' r p D I a b to P.v.deposits.length n (amt P.v.deposits + n) now
+  recorded : Recorded g g' r p D I a b to P.v.deposits.length n (amt P.v.deposits + n) (P.counts now)
   placed : Placed S g r v I P.v.deposits.length
   lamports : ∃ x y, wd g (v + aLamports) = some x ∧ wd g' (v + aLamports) = some y ∧ y.toNat = x.toNat + n
+
+/-- **The slots that the runtime tells are far from the largest word**: an entry made then has a next that the vault's word can say. A slot of Solana takes 0.4 seconds and began at 0, the gap is at most
+2^26 slots (`openChecks`), and each entry moves the slot on by one gap at most. -/
+def Slots (S : Runtime) (P : Port) : Prop := ∀ now, Clock S now → P.counts now + P.gap < 2 ^ 64
 
 /-! ## Its proof -/
 
@@ -243,13 +250,13 @@ theorem got {g0 g m : GuestMem} {c D l : Nat} {A L : Nat → Nat} (B : Began g0 
       exact load_below B.flat hh (by omega) (by omega) (.inr ⟨by omega, by omega⟩)
   exact K.field hr ho hl (by rw [e0]; exact hy)
 
-theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (W : Whole g D l) (c4 : 4 ≤ c)
-    {ε : Env} (eb : ε.base = baseOf A D l) (e0 : ε.g0 = g) {o : Trail} (K : Holds ε (regions c id) o.at_.sym u) (log : ∀ x ∈ o.at_.log, x.holds S ε (regions c id)) (evs : ∀ e ∈ o.evs, e.holds S ε (regions c id))
+theorem sent_ok {S : Runtime} (Y : SystemDoes S) {g0 g u g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (W : Whole g D l) (c4 : 4 ≤ c)
+    {ε : Env} (eb : ε.base = baseOf A D l) (e0 : ε.g0 = g) {o : Trail} (K : Holds ε (regions c id) o.at_.sym u) (evs : ∀ e ∈ o.evs, e.holds S ε (regions c id))
     (r : Runs S statements o.at_.rest u g') {a b to cg ck pg : Nat} {pv : V} {X : List (Nat × Nat × Nat)} (says : sends a b to cg ck pg pv X o = true) (la : a + 8 ≤ l) (lb : b + 32 ≤ l) (lt : to + 50 ≤ l)
-    (sm : l ≤ 60000) {P : Port} {rent : Nat} (hV : Held P rent g (A 1)) (k : Kept' P.v) (pos : ∀ e ∈ P.v.deposits, 0 < e.2) :
+    (sm : l ≤ 60000) {P : Port} {rent : Nat} (hV : Held P rent g (A 1)) (k : Kept' P.v) (pos : ∀ e ∈ P.v.deposits, 0 < e.2) (time : Slots S P) :
     ∃ back n now, Sent H Q N vault S g g' (A 0) (A 1) (A 2) D (D + l) a b to P rent back n now ∧ (∃ x, wd g (D + a) = some x ∧ x.toNat = n) ∧
       (∃ y, wd g' (A 0 + aLamports) = some y ∧ y.toNat + n ≤ (pv.val ε).toNat) ∧
-      ∀ x : UInt64, input ≤ x.toNat → (∀ w ∈ X, ¬ (ε.base w.1 + w.2.1 ≤ x.toNat ∧ x.toNat < ε.base w.1 + w.2.1 + w.2.2)) → (memOf g').byte x = (memOf g).byte x := by
+      (∀ x : UInt64, input ≤ x.toNat → (∀ w ∈ X, ¬ (ε.base w.1 + w.2.1 ≤ x.toNat ∧ x.toNat < ε.base w.1 + w.2.1 + w.2.2)) → (memOf g').byte x = (memOf g).byte x) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have few := B.walked.few; have high := B.walked.high; have low := B.walked.low
   have ci : input = 17179869184 := rfl
   have cH : heap = 12884901888 := rfl
@@ -285,7 +292,7 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
   have get : ∀ {s : Sym} {m : GuestMem}, Holds ε (regions c id) s m → ∀ {w : MemWidth} {r o a : Nat} {v : V}, r ∈ regions c id → ε.base r = a → o + size w ≤ room r →
       (input ≤ a ∧ a + o + size w ≤ D + l + 32 ∨ a = heap) → Sym.look w r o s.cells = some v → m.load w (.ofNat (a + o)) = some (v.val ε) := fun K _ _ _ _ _ hr hb ho pl hl => got B W eb e0 K hr hb ho pl hl
   simp only [sends, Bool.and_eq_true, decide_eq_true_eq, List.all_cons, List.all_nil, Bool.and_true, List.all_eq_true, List.any_eq_true, List.mem_range, Bool.or_eq_true] at says
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨tr, kf⟩, lf⟩, ld⟩, ls⟩, lv⟩, lp⟩, rec⟩, f1, f2, f3⟩, ⟨clk, hclk, ⟨⟨ck1, ck2⟩, ck3⟩, ck4⟩⟩, ⟨ec, hec, ⟨⟨⟨⟨⟨⟨ec1, ec2⟩, ec3⟩, seeds⟩, epv⟩, elen⟩, ej⟩⟩⟩, ⟨ep, hep, ⟨⟨ep1, ep2⟩, ep3⟩, lan⟩⟩, wi⟩, wo⟩ := says
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨tr, kf⟩, lf⟩, ld⟩, ls⟩, lv⟩, lp⟩, rec⟩, f1, f2, f3⟩, ln⟩, ltag⟩, ⟨clk, hclk, ⟨⟨⟨ck1, ck2⟩, ck3⟩, ck4⟩, ck5⟩⟩, ⟨ec, hec, ⟨⟨⟨⟨⟨⟨ec1, ec2⟩, ec3⟩, seeds⟩, epv⟩, elen⟩, ej⟩⟩⟩, ⟨ep, hep, ⟨⟨ep1, ep2⟩, ep3⟩, lan⟩⟩, wi⟩, wo⟩ := says
   -- The transfer.
   obtain ⟨⟨xp, xv, mv1, mv2, mv3, mv4, mv5, mv6⟩, KT⟩ := transfer_ok Y K r tr m0 (mi 0 (by decide)) (mi 1 (by decide)) (by decide) (by decide) (by decide) (by rw [b1]; exact (acc 0 (by decide)).1) (by rw [b2]; exact (acc 1 (by decide)).1)
   rw [b1, b2] at KT; rw [b1] at mv1 mv5; rw [b2] at mv2 mv6
@@ -343,17 +350,34 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
   have ll := len_le_amt pos
   have sum' : (sv + am).toNat = amt P.v.deposits + am.toNat := by rw [UInt64.toNat_add]; omega
   have made' : (dv + 1).toNat = P.v.deposits.length + 1 := by rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl]; omega
-  -- The clock.
-  obtain ⟨now, hnow⟩ : ∃ t, ε.gave ck = t := ⟨_, rfl⟩
-  have clock : Clock S now.toNat := by
-    obtain ⟨w, w', hw, hs, kn⟩ := log clk hclk
-    rw [ck1, ck2] at hs
-    have k0 := kn 0 0 (clockAt - heap) (by rw [ck4]; rfl)
-    rw [ck3, show ε.at_ 0 (clockAt - heap) = .ofNat clockAt by show UInt64.ofNat (ε.base 0 + _) = _; rw [b0]; rfl, Nat.add_zero, hnow] at k0
-    have KC := T.tidy _ _ _ _ _ _ hw.flat (show outArgs sysClock = some [(0, 40)] from rfl) hs
-    obtain ⟨z, hz⟩ := KC.there hw.flat (hw.frame.there K.flat0 (by rw [e0]; exact thereH (w := .b8) (p := clockAt) (by decide) (by decide)))
-    refine ⟨w, w', z, hs, hz, ?_⟩
-    rw [hz] at k0; exact congrArg UInt64.toNat k0.symm
+  -- The slot.
+  have cF : eFrom = 12884903984 := rfl
+  obtain ⟨now, fr, yn, clock, hfrom, fr1, vn, yn1⟩ : ∃ (now : Nat) (fr yn : UInt64), Clock S now ∧ ε.gave ck = fr ∧ fr.toNat = P.counts now ∧ ε.gave (ck + 1) = yn ∧ yn.toNat = P.counts now + P.gap := by
+    obtain ⟨gc, mc, Hc, Cn, nn⟩ := evs clk hclk
+    rw [ck1] at Cn
+    change Counted S (ε.base 2) gc mc at Cn
+    rw [b2] at Cn
+    rw [ck3, ck2] at nn
+    obtain ⟨t, nx, gp, f, y, ⟨u', hs, ht⟩, h1, h2, ⟨h3, h4⟩, h5, h6⟩ := Cn
+    have rd : ∀ {q : Nat}, aData + q + 8 ≤ 10328 → Sym.look .b8 2 (aData + q) clk.cells = some (was 2 q) → ∃ x, wd gc (A 1 + (aData + q)) = some x ∧ dw g (A 1) q = some x := fun {q} hq hl => by
+      obtain ⟨x, hx⟩ := thereI (w := .b8) (p := A 1 + (aData + q)) (by omega) (by simp only [size]; omega)
+      have := get Hc (w := .b8) (mi 1 (by decide)) b2 (by rw [show room (1 + 1) = 10328 from r2]; exact hq) (.inl ⟨q1.1, by simp only [size]; omega⟩) hl
+      rw [show (was 2 q).val ε = x from old b2 hx] at this; exact ⟨x, this, hx⟩
+    obtain ⟨x, e1, e2⟩ := rd (q := vNext) (by decide) ck4
+    rw [h1] at e1; cases e1
+    obtain ⟨x, e1, e3⟩ := rd (q := vGap) (by decide) ck5
+    rw [h2] at e1; cases e1
+    obtain ⟨x, n1, n2⟩ := hV.next
+    rw [e2] at n1; cases n1
+    obtain ⟨x, n3, n4⟩ := hV.gap
+    rw [e3] at n3; cases n3
+    have cl : Clock S t.toNat := ⟨gc, u', t, hs, ht, rfl⟩
+    have := time _ cl
+    refine ⟨t.toNat, f, y, cl, ?_, by rw [n2, h4], ?_, by rw [n2] at this ⊢; omega⟩
+    · refine (nn 0 0 (eFrom - heap) rfl).trans ?_
+      rw [show ε.at_ 0 (eFrom - heap) = .ofNat eFrom by show UInt64.ofNat (ε.base 0 + _) = _; rw [b0]; exact congrArg _ (by omega), show mc.load .b8 (.ofNat eFrom) = some f from h3]; rfl
+    · refine (nn 1 2 (aData + vNext) rfl).trans ?_
+      rw [show ε.at_ 2 (aData + vNext) = .ofNat (A 1 + (aData + vNext)) by show UInt64.ofNat (ε.base 2 + _) = _; rw [b2], show mc.load .b8 _ = some y from h5]; rfl
   -- The account made.
   obtain ⟨ge, me, He, Cr, ne⟩ := evs ec hec
   rw [ec1] at Cr
@@ -434,9 +458,9 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
       rw [show ε.at_ 0 (lanes - heap + 8 * j) = .ofNat (lanes + 8 * j) by show UInt64.ofNat (ε.base 0 + _) = _; rw [b0]; exact congrArg _ (by omega)]
     unfold dg4; rw [w4 0 (by decide), w4 1 (by decide), w4 2 (by decide), w4 3 (by decide)]
   have wIndex : dw g' (A 2) dIndex = some dv := (head (i := 2) rfl).trans (congrArg some vd)
-  have wSlot : dw g' (A 2) dSlot = some now := (head (i := 6) rfl).trans (congrArg some hnow)
+  have wSlot : dw g' (A 2) dSlot = some fr := (head (i := 6) rfl).trans (congrArg some hfrom)
   have entry : P.v.deposits.length ∉ P.v.reclaimed := by rw [rn]; exact List.not_mem_nil
-  refine ⟨dg4 xb, am.toNat, now.toNat, ⟨clock, npos, ⟨xb, hb, rfl⟩, .send P _ _ live, ?_, ⟨⟨xb, am.toNat, List.getElem?_concat_length, wBack, am, wAmount, rfl⟩, entry⟩, ?_, ?_, ?_⟩, ⟨am, ham, rfl⟩, payer, ?_⟩
+  refine ⟨dg4 xb, am.toNat, now, ⟨clock, npos, ⟨xb, hb, rfl⟩, .send P _ _ live, ?_, ⟨⟨xb, am.toNat, List.getElem?_concat_length, wBack, am, wAmount, rfl⟩, entry⟩, ?_, ?_, ?_⟩, ⟨am, ham, rfl⟩, payer, ?_, fun t ht => ?_⟩
   · -- The vault.
     have wv : ∀ {p : Nat} {v : V}, p + 8 ≤ 10328 → p + 8 ≤ 72 ∨ 80 ≤ p → Sym.look .b8 2 p o.at_.sym.cells = some v → wd g' (A 1 + p) = some (v.val ε) := fun h1 h2 hl => after (w := .b8) (i := 1) (.inl rfl) h1 h2 hl
     have kw : ∀ o' ∈ kept_, ∀ x, dw g (A 1) o' = some x → dw g' (A 1) o' = some x := fun o' ho x e => by
@@ -448,7 +472,7 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
     refine ⟨?_, ⟨dv + 1, (wv (by decide) (by decide) ld).trans (congrArg some (by show V.val ε _ + 1 = _; rw [vd])), by rw [made']; simp [Port.sends]⟩,
       ⟨sv + am, (wv (by decide) (by decide) ls).trans (congrArg some (by show V.val ε _ + V.val ε _ = _; rw [vs, va])), by rw [sum']; simp [Port.sends, amt]⟩,
       go (by decide) hV.inbox, go (by decide) ?_, go (by decide) hV.exited, go (by decide) ?_, go (by decide) hV.escaped, go (by decide) hV.settled, go (by decide) hV.lease, go (by decide) hV.wind,
-      go (by decide) hV.window, ?_, ?_⟩
+      go (by decide) hV.window, go (by decide) hV.gap, ⟨yn, (wv (by decide) (by decide) ln).trans (congrArg some vn), fun t => ?_⟩, ?_, ?_⟩
     · have z := hV.frozen
       exact (after (w := .b1) (i := 1) (.inl rfl) (by decide) (by decide) lf).trans (congrArg some (old b2 z))
     · obtain ⟨x, h1, h2⟩ := hV.taken
@@ -459,6 +483,7 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
       refine ⟨x, h1, h2.trans ?_⟩
       show gone _ _ P.v.reclaimed = gone _ _ P.v.reclaimed
       rw [rn, gone_nil, gone_nil]
+    · rw [yn1]; simp [Port.counts, Port.sends]
     · obtain ⟨x, hx, e⟩ := hV.root
       have : ∀ i, i < 4 → vState + 8 * i ∈ kept_ := by decide
       exact ⟨x, fun i hi => kw _ (this i hi) _ (hx i hi), e⟩
@@ -468,7 +493,7 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
       exact ⟨_, mv6, by rw [UInt64.toNat_add]; show _ = rent + (P.v.lamports + am.toNat); omega⟩
   · -- The record.
     refine ⟨fun j hj => ?_, ?_, head (i := 1) rfl, ⟨dv, wIndex, d2⟩, ⟨am, wAmount, ham, rfl⟩, fun w o' hw => ?_, ⟨sv + am, (head (i := 4) rfl).trans (congrArg some (by show V.val ε _ + V.val ε _ = _; rw [vs, va])), by rw [sum', ]⟩,
-      fun j hj => ⟨xb j, wBack j hj, hb j hj⟩, fun j hj => ?_, head (i := 5) rfl, ⟨_, xb, fun j hj => ⟨wData j hj, wBack j hj⟩, digest⟩, ⟨now, wSlot, rfl⟩⟩
+      fun j hj => ⟨xb j, wBack j hj, hb j hj⟩, fun j hj => ?_, head (i := 5) rfl, ⟨_, xb, fun j hj => ⟨wData j hj, wBack j hj⟩, digest⟩, ⟨fr, wSlot, fr1⟩⟩
     · obtain ⟨x, h1, h2⟩ := prog j hj
       have h := rw_ (w := .b8) (p := aOwner + 8 * j) (v := .new (cg + (3 + j))) (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (grp hj rfl))))))
       rw [note (j := 3 + j) (r := 3) (o := aOwner + 8 * j) (by rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl) b3 (Cr.now.owner j hj)] at h
@@ -537,6 +562,11 @@ theorem sent_ok {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g u g' : Gues
       | tail => cases q
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
       rcases hw with rfl | rfl | rfl <;> simp only at h1 h2 <;> omega
+  · have ct : tagAt = 12884903064 := rfl
+    rw [KT.wd K.flat (by omega) fun w hw => ?_]
+    · exact tag_kept K m0 ltag (by rw [e0]; exact ht)
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+      rcases hw with rfl | rfl | rfl <;> simp only <;> omega
 
 /-! ## The two handlers -/
 
@@ -574,20 +604,21 @@ def depositSays (o : Trail) : Bool :=
 
 theorem deposit_runs : allSay 4 Life.deposit depositSays = true := by decide +kernel
 
-/-- **A deposit that goes through is the model's** (`Acts.send`), in the slot that the runtime told. The lamports are those the instruction says, from its second byte on; they go from the payer, the first
+/-- **A deposit that goes through is the model's** (`Acts.send`), in the slot that the runtime told; its waiting is counted from the slot that the model says (`Port.counts`), which is in the record. The lamports are those the instruction says, from its second byte on; they go from the payer, the first
 account, to the vault, the second, which is the port's before and after. The third account was nobody's and is the record of the entry, at the address of its number. Who has the lamports back from a
 frozen vault is the last 32 bytes of the instruction where it has 91, and else the address the entry is for. No other byte of the input is written.
 
-The four accounts are different, the port is one that the model leads to (`Kept'`), and its entries are each of some lamports, as this one is. -/
+The four accounts are different, the port is one that the model leads to (`Kept'`), its entries are each of some lamports, as this one is, and the slots are as `Slots` says. -/
 theorem deposit_acts {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (W : Whole g D l)
     (h : Life.deposit.eval S statements (n + 1) d g = .ok g') (four : ∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) {P : Port} {rent : Nat} (hV : Held P rent g (A 1)) (k : Kept' P.v)
-    (pos : ∀ e ∈ P.v.deposits, 0 < e.2) :
+    (pos : ∀ e ∈ P.v.deposits, 0 < e.2) (time : Slots S P) :
     c = 4 ∧ (l = 59 ∨ l = 91) ∧ ∃ back m now, Sent H Q N vault S g g' (A 0) (A 1) (A 2) D (D + l) 1 (if l = 91 then 59 else 9) 9 P rent back m now ∧
-      (∃ x, wd g (D + 1) = some x ∧ x.toNat = m) ∧ (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A depositWrites := by
+      (∃ x, wd g (D + 1) = some x ∧ x.toNat = m) ∧ (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A depositWrites ∧
+      ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have c4 : c = 4 := count_first (N := 4) B (by decide) h
   subst c4
   refine ⟨rfl, ?_⟩
-  obtain ⟨o, ε, u, says, eb, -, e0, K, log, evs, r⟩ := ran_through T Y B four deposit_runs (Runs.one h)
+  obtain ⟨o, ε, u, says, eb, -, e0, K, -, evs, r⟩ := ran_through T Y B four deposit_runs (Runs.one h)
   have b0 : ε.base 0 = heap := by rw [eb]; rfl
   have most := B.walked.most; simp only [maxLen] at most
   have vl : (V.old .b8 0 (lenAt - heap)).val ε = .ofNat l := by
@@ -616,10 +647,11 @@ theorem deposit_acts {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {g0 g g' : G
     show (ε.g0.load .b8 (.ofNat (ε.base 1 + _))).getD 0 = _
     rw [eb, base_acct (i := 0) (by decide), e0, show g.load .b8 _ = some x0 from hx0]; rfl
   have un : ∀ {b : Nat}, sends 1 b 9 cg ck 0 (lam 1) depositWrites o = true → b + 32 ≤ l → ∃ back m now, Sent H Q N vault S g g' (A 0) (A 1) (A 2) D (D + l) 1 b 9 P rent back m now ∧
-      (∃ x, wd g (D + 1) = some x ∧ x.toNat = m) ∧ (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A depositWrites := by
+      (∃ x, wd g (D + 1) = some x ∧ x.toNat = m) ∧ (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A depositWrites ∧
+      ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
     intro b sy hb
-    obtain ⟨back, m, now, s, am, ⟨y, h1, h2⟩, un⟩ := sent_ok (H := H) (Q := Q) (N := N) (vault := vault) T Y B W (by decide) eb e0 K log evs r sy (by omega) hb (by omega) (by omega) hV k pos
-    refine ⟨back, m, now, s, am, ⟨x0, y, hx0, h1, by rw [v0] at h2; exact h2⟩, fun x hx away => un x hx fun w hw => ?_⟩
+    obtain ⟨back, m, now, s, am, ⟨y, h1, h2⟩, un, tag⟩ := sent_ok (H := H) (Q := Q) (N := N) (vault := vault) Y B W (by decide) eb e0 K evs r sy (by omega) hb (by omega) (by omega) hV k pos time
+    refine ⟨back, m, now, s, am, ⟨x0, y, hx0, h1, by rw [v0] at h2; exact h2⟩, fun x hx away => un x hx fun w hw => ?_, tag⟩
     have := away w hw
     rw [eb]
     have hr : w.1 = (w.1 - 1) + 1 ∧ w.1 - 1 < 32 := by
@@ -1019,11 +1051,11 @@ are among them is a premise.
 The five accounts are different, and the port is as in `deposit_acts`. -/
 theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (Hs : Hashes S K) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l)
     (W : Whole g D l) (h : OrderFill.fill.eval S statements (n + 1) d g = .ok g') (five : ∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) {P : Port} {rent : Nat} (hV : Held P rent g (A 1)) (kp : Kept' P.v)
-    (pos : ∀ e ∈ P.v.deposits, 0 < e.2) :
+    (pos : ∀ e ∈ P.v.deposits, 0 < e.2) (slots : Slots S P) :
     c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
       Sent H Q N vault S g g' (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧
       Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g g' (A 4) (A 0) D (D + l) k t ∧ Told S t ∧
-      (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A fillWrites ∧
+      (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd g' (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g g' A fillWrites ∧ (∀ t, wd g tagAt = some t → wd g' tagAt = some t) ∧
       ∀ (d : Desk') (terms : Dg → Asks), d.v = P.v → terms (dg4 k) = asksOf g D → dg4 k ∉ d.records.map (·.1) →
         let i := invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)
         ChainIn H Q Dg.zero i.blocks → Orders H Q N vault here terms (byteRule K) t.toNat d
@@ -1045,7 +1077,7 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
   have k5 : term 256 = 289 := rfl
   have k6 : payeeLen = 20 := rfl
   have k7 : invoiceLen = 130 := rfl
-  obtain ⟨back, m, now, s, ⟨am, ham, hm⟩, ⟨y, h1, h2⟩, ut⟩ := sent_ok (H := H) (Q := Q) (N := N) (vault := vault) T Y B W (by decide) eb e0 R log evs r sy (by omega) (by omega) (by omega) (by omega) hV kp pos
+  obtain ⟨back, m, now, s, ⟨am, ham, hm⟩, ⟨y, h1, h2⟩, ut, tagk⟩ := sent_ok (H := H) (Q := Q) (N := N) (vault := vault) Y B W (by decide) eb e0 R evs r sy (by omega) (by omega) (by omega) (by omega) hV kp pos slots
   obtain ⟨tg, tg1, scope⟩ := F.scope
   have at_ : ∀ {q : Nat}, q < 32768 → OrderFill.at8 g (.ofNat D) q = wd g (D + q) := fun hq => by unfold OrderFill.at8 wd; rw [ofNat_off _ hq]
   -- Words of the terms and of the invoice.
@@ -1067,7 +1099,7 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
   have big : (.ofNat D + .ofNat tI : UInt64) = .ofNat (D + tI) := ofNat_add _ _
   have pin := F.pin; have com := F.commitment
   rw [big] at pin com
-  refine ⟨back, m, now, k, t, _, s, ⟨am, ham, hm⟩, F, ⟨tg, tg1, rfl⟩, isId, un, md, told, ⟨x0, y, hx0, h1, by omega⟩, fun x hx away => ut x hx fun w hw => ?_, fun d terms dv tm fresh asked => ?_⟩
+  refine ⟨back, m, now, k, t, _, s, ⟨am, ham, hm⟩, F, ⟨tg, tg1, rfl⟩, isId, un, md, told, ⟨x0, y, hx0, h1, by omega⟩, fun x hx away => ut x hx fun w hw => ?_, tagk, fun d terms dv tm fresh asked => ?_⟩
   · have := away w hw
     rw [eb]
     have hr : w.1 = (w.1 - 1) + 1 ∧ w.1 - 1 < 32 := by
@@ -1127,7 +1159,44 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
     have ha : (invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)).amount.toNat = m := by rw [iam]; exact hm
     rw [hh, ha] at st
     exact st
+
+/-! ## Of the deployed file -/
+
+/-- **A `DEPOSIT` that the deployed program takes is the model's**: `m` is the memory that the walk of the accounts leaves, in which they are as the runtime gave them (`Began`), and what is said of the
+memory afterwards is of the one that the machine ends with. The premises on the accounts and the port are those of `deposit_acts`. -/
+theorem vault_deposits {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
+    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat Life.opDeposit) → Whole m D l →
+      (∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 1) → Kept' P.v → (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P →
+      c = 4 ∧ (l = 59 ∨ l = 91) ∧ ∃ back n now, Sent H Q N vault S m v.mem (A 0) (A 1) (A 2) D (D + l) 1 (if l = 91 then 59 else 9) 9 P rent back n now ∧
+        (∃ x, wd m (D + 1) = some x ∧ x.toNat = n) ∧ (∃ x y, wd m (A 0 + aLamports) = some x ∧ wd v.mem (A 0 + aLamports) = some y ∧ y.toNat + n ≤ x.toNat) ∧ Untouched m v.mem A depositWrites) := by
+  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, fun t W four P rent hV kp pos slots => ?_⟩
+  obtain ⟨n, m', r, fin⟩ := r _ Life.deposit (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨h1, h2, back, a, now, s, am, pay, un, kept⟩ := deposit_acts (H := H) (Q := Q) (N := N) (vault := vault) T Y B W r four hV kp pos slots
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact kept _ t)]
+  exact ⟨h1, h2, back, a, now, s, am, pay, un⟩
+
+/-- **A `FILL` that the deployed program takes is the model's fill of that order**, with the deposit, the order's record and all else as `fill_orders` says of the memory that the machine ends with. -/
+theorem vault_fills_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (Hs : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S)
+    {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {n : Nat} (e : runFuel out.prog h n vm = .halt .ok v) : ∃ g c A L D l, Began vm.mem g c A L D l ∧
+      ((at_ tagAt).val g = some (.ofNat OrderFill.opFill) → Whole g D l → (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
+      (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P → c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
+        Sent H Q N vault S g v.mem (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧
+        Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g v.mem (A 4) (A 0) D (D + l) k t ∧ Told S t ∧
+        (∃ x y, wd g (A 0 + aLamports) = some x ∧ wd v.mem (A 0 + aLamports) = some y ∧ y.toNat + m ≤ x.toNat) ∧ Untouched g v.mem A fillWrites ∧
+        ∀ (d : Desk') (terms : Dg → Asks), d.v = P.v → terms (dg4 k) = asksOf g D → dg4 k ∉ d.records.map (·.1) →
+          let i := invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)
+          ChainIn H Q Dg.zero i.blocks → Orders H Q N vault here terms (byteRule K) t.toNat d
+            ⟨(P.sends back m now).v, (dg4 k, .filled (payeeOf g D) t.toNat P.v.deposits.length) :: d.records, (P.v.deposits.length, i) :: d.made⟩) := by
+  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, fun tg W five P rent hV kp pos slots => ?_⟩
+  obtain ⟨n, m', r, fin⟩ := r _ OrderFill.fill (by simp only [handlers, List.mem_cons, true_or, or_true]) tg
+  obtain ⟨h1, back, m, now, k, t, here, s, am, fl, sc, ident, un, mk, told, pay, ut, kept, step⟩ := fill_orders (H := H) (Q := Q) (N := N) (vault := vault) T Y Hs B W r five hV kp pos slots
+  rw [at_val] at tg
+  rw [fin (by rw [at_val]; exact kept _ tg)]
+  exact ⟨h1, back, m, now, k, t, here, s, am, fl, sc, ident, un, mk, told, pay, ut, step⟩
 end
 
-#assert_std_axioms sent_ok deposit_acts marked_ok fill_orders
+#assert_std_axioms sent_ok deposit_acts marked_ok fill_orders vault_deposits vault_fills_orders
 end SolanaLift.Vault
