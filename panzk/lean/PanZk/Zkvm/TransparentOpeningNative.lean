@@ -16,6 +16,10 @@ of each tree. Stream 3 has of each sponge its message's words and then the 17 wo
 address, is read from a stream of such words, each followed by zero words (`aliases` lists the words of stream 3 they are). `ties` and `consts`
 are what the canopies' blocks hold: the digests below, the root the transcript absorbed, their addresses.
 
+A digest's first value is its first `F.words` words, and one word is left. The top of a query's way up a tree is compared with the canopy's
+digests in the first value, tree by tree, and the words left of all trees are compared together: the same stream has values of those words,
+a word a tree, for each digest of the canopies and for each query's tops, and `picks` is the choice among them by the place's top bits.
+
 The canopy's depth is one number, `Shape.canopy`: the wire's `min(height, ceil(log2 queries))` when every tree is at least that high.
 -/
 
@@ -87,16 +91,45 @@ def sponges : List (List Nat × Nat) :=
   List.replicate (sh.folds.length * (2 ^ sh.canopy - 1)) (nodeSponge F) ++
     (List.range sh.queries).flatMap fun _ => (List.range sh.folds.length).flatMap (stageSponges F sh)
 
-/-- The single words a query needs as values: the symbols of its first fiber, then each tree's leaf's address. -/
-def aliasCount : Nat := 2 ^ sh.folds.getD 0 0 + sh.folds.length
+/-- The word of stream 3 at which digest `n` of tree `s`'s canopy begins: a half of a block of the canopy's first level. -/
+def canopyDig (s n : Nat) : Nat := canopyOff F sh s 1 (n / 2) + (F.words + 1) * (n % 2)
 
-/-- The words of stream 3 that query `q` needs alone. -/
-def queryAliases (q : Nat) : List Nat :=
-  ((List.range (2 ^ sh.folds.getD 0 0)).map fun u => leafOff F sh q 0 + u) ++
-    (List.range sh.folds.length).map fun s => leafOff F sh q s + symWords F sh s
+/-- The word of stream 3 at which the digest at the top of query `q`'s way up tree `s` begins: the last node's, or the leaf's in a tree no
+higher than its canopy. -/
+def topOff (q s : Nat) : Nat :=
+  if pathLen sh s = 0 then leafOff F sh q s + symWords F sh s + 1 else nodeOff F sh q s (pathLen sh s - 1) + nodeWords F
 
-/-- **The words of stream 3 that the stream of single words holds**, in its order. -/
-def aliases : List Nat := (List.range sh.queries).flatMap (queryAliases F sh)
+/-- The values that hold the last words of the trees' digests, a word a tree: one for every `F.words` trees, and none without a canopy. -/
+def packCount : Nat := if sh.canopy = 0 then 0 else (sh.folds.length + F.words - 1) / F.words
+
+/-- A word of stream 3 alone in a value. -/
+def alone (w : Nat) : List (Option Nat) := some w :: List.replicate (F.words - 1) none
+
+/-- The last words of the digests that begin at `at_ s`, of the trees `F.words j` on, a word a tree, as one value. -/
+def packWords (at_ : Nat → Nat) (j : Nat) : List (Option Nat) :=
+  (List.range F.words).map fun e => if F.words * j + e < sh.folds.length then some (at_ (F.words * j + e) + F.words) else none
+
+/-- The values of single words a query needs: the symbols of its first fiber, each tree's leaf's address, and the last words of the digests
+at the tops of its ways up. -/
+def aliasCount : Nat := 2 ^ sh.folds.getD 0 0 + sh.folds.length + packCount F sh
+
+/-- The values the canopies' digests need: the last words of digest `n` of every tree, for each `n`. -/
+def aliasBase : Nat := packCount F sh * 2 ^ sh.canopy
+
+/-- The values of words of stream 3 that query `q` needs. -/
+def queryAliases (q : Nat) : List (List (Option Nat)) :=
+  ((List.range (2 ^ sh.folds.getD 0 0)).map fun u => alone F (leafOff F sh q 0 + u)) ++
+    ((List.range sh.folds.length).map fun s => alone F (leafOff F sh q s + symWords F sh s)) ++
+    (List.range (packCount F sh)).map (packWords F sh (topOff F sh q))
+
+/-- **The values of the stream of single words**, each `F.words` words of stream 3 or zero words: the canopies' digests' last words, then
+each query's. -/
+def aliasVals : List (List (Option Nat)) :=
+  ((List.range (packCount F sh)).flatMap fun j => (List.range (2 ^ sh.canopy)).map fun n => packWords F sh (fun s => canopyDig F sh s n) j) ++
+    (List.range sh.queries).flatMap (queryAliases F sh)
+
+/-- **The words of the stream of single words**, in its order: a word of stream 3, or the zero word. -/
+def aliases : List (Option Nat) := (aliasVals F sh).flatten
 
 /-- The drawn words that are taken apart: the grinding word, the queries' words, and those that fill the last value. -/
 def drawnWords : Nat := F.words * ((sh.queries + F.words) / F.words)
@@ -119,14 +152,25 @@ def layout (P : Places) : Layout F where
   coin := P.coin
   bit i p := (2, P.given (bitAt sh i p))
   high j p := (2, P.given (highAt F sh j p))
-  sym q s u := if s = 0 then (P.alias, F.words * (q * aliasCount sh + u)) else (3, leafOff F sh q s + F.words * u)
+  sym q s u := if s = 0 then (P.alias, F.words * (aliasBase F sh + q * aliasCount F sh + u)) else (3, leafOff F sh q s + F.words * u)
   leaf q s v := (3, leafOff F sh q s + symWords F sh s + 1 + v)
-  leafAddr q s := [((P.alias, F.words * (q * aliasCount sh + 2 ^ sh.folds.getD 0 0 + s)), F.base (s * 2 ^ 56), F.base 1)]
+  leafAddr q s :=
+    [((P.alias, F.words * (aliasBase F sh + q * aliasCount F sh + (2 ^ sh.folds.getD 0 0 + s))), F.base (s * 2 ^ 56), F.base 1)]
   left q s l v := (3, nodeOff F sh q s l + v)
   right q s l v := (3, nodeOff F sh q s l + (F.words + 1) + v)
   dig q s l v := (3, nodeOff F sh q s l + nodeWords F + v)
   nodeAddr q s l := [((3, nodeOff F sh q s l + 2 * (F.words + 1)), F.ofLimbs [s, l + 1, 0], F.limb 2 1)]
-  top s n v := if sh.canopy = 0 then (0, P.root s + v) else (3, canopyOff F sh s 1 (n / 2) + (F.words + 1) * (n % 2) + v)
+  top s n v := if sh.canopy = 0 then (0, P.root s + v) else (3, canopyDig F sh s n + v)
+  topVals := if sh.canopy = 0 then sh.dig else 1
+
+/-- **The choices the trees share**: in each query, the value of the last words of the digests at the tops of its ways up is the one the
+place's top bits choose among the values of the last words of the canopies' digests. With a stage's own choice of its digest's first value
+(`TransparentOpeningQueries.CanopyOk`), each top is a digest of its tree's canopy, the same number in every tree. -/
+def picks (P : Places) : List (List At × List At × At) :=
+  (List.range sh.queries).flatMap fun q => (List.range (packCount F sh)).map fun j =>
+    ((List.range sh.canopy).map fun i => (2, P.given (bitAt sh (q + 1) (sh.placeBits - sh.canopy + i))),
+      (List.range (2 ^ sh.canopy)).map fun n => (P.alias, F.words * (j * 2 ^ sh.canopy + n)),
+      (P.alias, F.words * (aliasBase F sh + q * aliasCount F sh + (2 ^ sh.folds.getD 0 0 + sh.folds.length + j))))
 
 /-- **What the canopies' blocks hold**: each half of a block above the first depth is the digest of the node below it, and each root is the root
 the transcript absorbed. -/
@@ -145,7 +189,8 @@ def consts : List (At × F.E) :=
 
 /-- **The data of a native opening**: `TransparentOpeningPlan.rest` at the native layout, with the canopies' equalities and addresses. -/
 def rest (P : Places) (tc : List (List F.E)) (colS colAt : Nat) : Rest F :=
-  { TransparentOpeningPlan.rest sh (layout sh P) tc colS colAt with ties := ties (F := F) sh P, consts := consts sh }
+  { TransparentOpeningPlan.rest sh (layout sh P) tc colS colAt with
+    ties := ties (F := F) sh P, consts := consts sh, picks := picks (F := F) sh P }
 
 end
 

@@ -1260,8 +1260,9 @@ structure Hashing where
   calls : List (Nat × Bool) := []
   /-- The trees' sponges, in order: the words of each block, all of 17 but the last, and the domain byte. -/
   sponges : List (List Nat × Nat) := []
-  /-- The words of stream 3 that a program reads alone, each as a value whose other words are zero: stream 5 has them in this order. -/
-  aliases : List Nat := []
+  /-- The words of stream 5, each a word of stream 3 or the zero word: values made of words that are not next to one another in stream 3,
+  a word alone or the last words of several digests. -/
+  aliases : List (Option Nat) := []
   deriving Repr, Inhabited
 
 namespace Hashing
@@ -1278,8 +1279,8 @@ def rows : Nat := H.spongeRows.2
 /-- Where the streams' words are. Stream 0 is what the transcript absorbs and stream 1 what it draws, 17 words a call that is drawn from.
 Stream 2 has no word in these rows (`compile` gives it rows after them). Stream 3 is the trees': of each sponge the words of its blocks, then the 17 words of its last state.
 Stream 4 is the 192 words of the leading rows, word `j` in block `j / 64` of row `j % 64`, each followed by two zero words, so that a value
-read at `3 j` is that word alone. Stream 5 is the words of stream 3 that `aliases` names, the same way: its word `3 i` is word `aliases[i]` of
-stream 3, at that word's address, and the two after it are zero words. -/
+read at `3 j` is that word alone. Stream 5 is the words `aliases` names: its word `i` is word `a` of stream 3, at that word's address, where
+`aliases[i]` is `some a`, and else the zero word. -/
 def layout : Layout := Id.run do
   let mut absorbed : Array Place := #[]
   let mut drawn : Array Place := #[]
@@ -1296,7 +1297,10 @@ def layout : Layout := Id.run do
   if H.lead ≥ 64 then
     for j in [0:192] do cols := cols ++ #[.after (32 * (j % 64) + j / 64), .fixed 0, .fixed 0]
   let mut alone : Array Place := #[]
-  for a in H.aliases do alone := alone ++ #[trees.getD a (.fixed 0), .fixed 0, .fixed 0]
+  for a in H.aliases do
+    alone := alone.push (match a with
+      | some a => trees.getD a (.fixed 0)
+      | none => .fixed 0)
   return #[absorbed, drawn, #[], trees, cols, alone]
 
 end Hashing

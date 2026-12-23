@@ -20,7 +20,8 @@ Here that is said of the opening, whose program `LastProofSteps.opening` the emi
   the 17 words after its message in stream 3 are `TurboSHAKE256` of the message's bytes under its domain byte (`SpongeIs`), at the places
   `TransparentOpeningNative.layout` reads (`canopyOff`, `leafOff`, `nodeOff`).
 * A symbol of a query's first fiber and a leaf's address word, which a step reads alone from stream 5, is the word of the leaf's message in
-  stream 3.
+  stream 3; and the values of stream 5 among which a query's tops are chosen are the fourth words of the canopies' digests and of the
+  digests at the tops of its ways up, a word a tree.
 
 So of the exports stream the opening takes nothing as given but the claim, its point and its value, which the claim batch's program states,
 and the given bits, of which `Opened` says what they are bits of. `accepted_opened` is `accepted_whole` with this beside its first case.
@@ -160,8 +161,30 @@ theorem getD_flatMap_range {α : Type} (f : Nat → List α) (m : Nat) (hf : ∀
       subst e
       rw [List.getElem?_append_right (by rw [hlen]; omega), hlen, Nat.add_sub_cancel_left, ← List.getD_eq_getElem?_getD]
 
-theorem getD_map_range (f : Nat → Nat) (n u d : Nat) (h : u < n) : ((List.range n).map f).getD u d = f u := by
+theorem getD_map_range {α : Type} (f : Nat → α) (n u : Nat) (d : α) (h : u < n) : ((List.range n).map f).getD u d = f u := by
   simp [List.getD_eq_getElem?_getD, h]
+
+theorem length_flatten {α : Type} (m : Nat) : ∀ (L : List (List α)), (∀ v, v ∈ L → v.length = m) → L.flatten.length = m * L.length
+  | [], _ => rfl
+  | v :: L, h => by
+    rw [List.flatten_cons, List.length_append, h v List.mem_cons_self, length_flatten m L fun w hw => h w (List.mem_cons_of_mem _ hw),
+      List.length_cons, Nat.mul_succ, Nat.add_comm]
+
+/-- Word `e` of value `i` of a list of values of `m` words laid end to end. -/
+theorem getD_flatten {α : Type} (m : Nat) (d : α) : ∀ (L : List (List α)), (∀ v, v ∈ L → v.length = m) → ∀ i e, i < L.length → e < m →
+    L.flatten.getD (m * i + e) d = (L.getD i []).getD e d
+  | [], _, i, _, hi, _ => absurd hi (Nat.not_lt_zero i)
+  | v :: L, h, i, e, hi, he => by
+    have hv := h v List.mem_cons_self
+    rw [List.flatten_cons, List.getD_eq_getElem?_getD]
+    cases i with
+    | zero =>
+      rw [List.getElem?_append_left (by rw [hv]; omega), Nat.mul_zero, Nat.zero_add, ← List.getD_eq_getElem?_getD]
+      rfl
+    | succ i =>
+      rw [List.getElem?_append_right (by rw [hv, Nat.mul_succ]; omega), hv, Nat.mul_succ,
+        show m * i + m + e - m = m * i + e by omega, ← List.getD_eq_getElem?_getD]
+      exact getD_flatten m d L (fun w hw => h w (List.mem_cons_of_mem _ hw)) i e (Nat.lt_of_succ_lt_succ hi) he
 
 /-! ## The places of a native opening's sponges -/
 
@@ -238,36 +261,75 @@ theorem canopy_sponge {S : Streams} (h : SpongesFrom S (sponges bin192 sh) 0) (s
   rw [Nat.zero_add, nodeSponge_size, ← Nat.add_assoc] at h3
   exact h3
 
-theorem queryAliases_length (q : Nat) : (queryAliases bin192 sh q).length = aliasCount sh := by
+theorem queryAliases_length (q : Nat) : (queryAliases bin192 sh q).length = aliasCount bin192 sh := by
   simp [queryAliases, aliasCount]
-
-theorem aliases_length : (aliases bin192 sh).length = sh.queries * aliasCount sh :=
-  length_flatMap_range _ _ (queryAliases_length sh) _
-
-/-- The single word numbered `q * aliasCount + r` is query `q`'s `r`-th. -/
-theorem aliases_getD (q r : Nat) (hq : q < sh.queries) (hr : r < aliasCount sh) :
-    (aliases bin192 sh).getD (q * aliasCount sh + r) 0 = (queryAliases bin192 sh q).getD r 0 :=
-  getD_flatMap_range _ _ (queryAliases_length sh) 0 _ q r hq hr
-
-theorem aliases_lt (q r : Nat) (hq : q < sh.queries) (hr : r < aliasCount sh) :
-    q * aliasCount sh + r < (aliases bin192 sh).length := by
-  rw [aliases_length]
-  have h1 : (q + 1) * aliasCount sh ≤ sh.queries * aliasCount sh := Nat.mul_le_mul_right _ hq
-  rw [Nat.succ_mul] at h1
   omega
 
+theorem aliasVals_length : (aliasVals bin192 sh).length = aliasBase bin192 sh + sh.queries * aliasCount bin192 sh := by
+  unfold aliasVals aliasBase
+  rw [List.length_append, length_flatMap_range _ (2 ^ sh.canopy) (fun j => by simp),
+    length_flatMap_range _ _ (queryAliases_length sh)]
+
+/-- Every value of the stream of single words is three words. -/
+theorem aliasVals_words (v : List (Option Nat)) (hv : v ∈ aliasVals bin192 sh) : v.length = 3 := by
+  simp only [aliasVals, queryAliases, List.mem_append, List.mem_flatMap, List.mem_map, List.mem_range] at hv
+  rcases hv with ⟨j, _, n, _, rfl⟩ | ⟨q, _, (⟨u, _, rfl⟩ | ⟨s, _, rfl⟩) | ⟨j, _, rfl⟩⟩ <;> simp [packWords, alone] <;> rfl
+
+theorem aliases_length : (aliases bin192 sh).length = 3 * (aliasVals bin192 sh).length :=
+  length_flatten 3 _ (aliasVals_words sh)
+
+/-- Value `r` of query `q`'s. -/
+theorem aliasVals_query (q r : Nat) (hq : q < sh.queries) (hr : r < aliasCount bin192 sh) :
+    (aliasVals bin192 sh).getD (aliasBase bin192 sh + q * aliasCount bin192 sh + r) [] = (queryAliases bin192 sh q).getD r [] ∧
+      aliasBase bin192 sh + q * aliasCount bin192 sh + r < (aliasVals bin192 sh).length := by
+  have hlen : ((List.range (packCount bin192 sh)).flatMap fun j =>
+      (List.range (2 ^ sh.canopy)).map fun n => packWords bin192 sh (fun s => canopyDig bin192 sh s n) j).length = aliasBase bin192 sh :=
+    length_flatMap_range _ (2 ^ sh.canopy) (fun j => by simp) _
+  have h1 : (q + 1) * aliasCount bin192 sh ≤ sh.queries * aliasCount bin192 sh := Nat.mul_le_mul_right _ hq
+  rw [Nat.succ_mul] at h1
+  refine ⟨?_, by rw [aliasVals_length]; omega⟩
+  unfold aliasVals
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [hlen]; omega), hlen, Nat.add_assoc, Nat.add_sub_cancel_left,
+    ← List.getD_eq_getElem?_getD]
+  exact getD_flatMap_range _ _ (queryAliases_length sh) [] _ q r hq hr
+
+/-- The value of the last words of digest `n` of the canopies of trees `3 j` on. -/
+theorem aliasVals_canopy (j n : Nat) (hj : j < packCount bin192 sh) (hn : n < 2 ^ sh.canopy) :
+    (aliasVals bin192 sh).getD (j * 2 ^ sh.canopy + n) [] = packWords bin192 sh (fun s => canopyDig bin192 sh s n) j ∧
+      j * 2 ^ sh.canopy + n < (aliasVals bin192 sh).length := by
+  have hlen : ((List.range (packCount bin192 sh)).flatMap fun j =>
+      (List.range (2 ^ sh.canopy)).map fun n => packWords bin192 sh (fun s => canopyDig bin192 sh s n) j).length = aliasBase bin192 sh :=
+    length_flatMap_range _ (2 ^ sh.canopy) (fun j => by simp) _
+  have h1 : (j + 1) * 2 ^ sh.canopy ≤ packCount bin192 sh * 2 ^ sh.canopy := Nat.mul_le_mul_right _ hj
+  rw [Nat.succ_mul] at h1
+  have hb : aliasBase bin192 sh = packCount bin192 sh * 2 ^ sh.canopy := rfl
+  refine ⟨?_, by rw [aliasVals_length]; omega⟩
+  unfold aliasVals
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [hlen]; omega), ← List.getD_eq_getElem?_getD,
+    getD_flatMap_range _ (2 ^ sh.canopy) (fun j => by simp) [] _ j n hj hn, getD_map_range _ _ _ _ hn]
+
 theorem queryAliases_sym (q u : Nat) (hu : u < 2 ^ sh.folds.getD 0 0) :
-    (queryAliases bin192 sh q).getD u 0 = leafOff bin192 sh q 0 + u := by
+    (queryAliases bin192 sh q).getD u [] = alone bin192 (leafOff bin192 sh q 0 + u) := by
   unfold queryAliases
-  rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by simpa using hu), ← List.getD_eq_getElem?_getD,
+  rw [List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_left (by simpa using hu), ← List.getD_eq_getElem?_getD,
     getD_map_range _ _ _ _ hu]
 
 theorem queryAliases_addr (q s : Nat) (hs : s < sh.folds.length) :
-    (queryAliases bin192 sh q).getD (2 ^ sh.folds.getD 0 0 + s) 0 = leafOff bin192 sh q s + symWords bin192 sh s := by
+    (queryAliases bin192 sh q).getD (2 ^ sh.folds.getD 0 0 + s) [] = alone bin192 (leafOff bin192 sh q s + symWords bin192 sh s) := by
   unfold queryAliases
-  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp), ← List.getD_eq_getElem?_getD]
-  simp only [List.length_map, List.length_range, Nat.add_sub_cancel_left]
-  exact getD_map_range _ _ _ _ hs
+  rw [List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp), List.length_map, List.length_range,
+    Nat.add_sub_cancel_left, List.getElem?_append_left (by simpa using hs), ← List.getD_eq_getElem?_getD, getD_map_range _ _ _ _ hs]
+
+theorem queryAliases_top (q j : Nat) (hj : j < packCount bin192 sh) :
+    (queryAliases bin192 sh q).getD (2 ^ sh.folds.getD 0 0 + sh.folds.length + j) [] = packWords bin192 sh (topOff bin192 sh q) j := by
+  unfold queryAliases
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp), List.length_append, List.length_map, List.length_map,
+    List.length_range, List.length_range, Nat.add_sub_cancel_left, ← List.getD_eq_getElem?_getD, getD_map_range _ _ _ _ hj]
+
+/-- Word `e` of a value of last words is the word after the first value of tree `3 j + e`'s digest. -/
+theorem packWords_getD (at_ : Nat → Nat) (j e : Nat) (he : e < 3) (hs : 3 * j + e < sh.folds.length) :
+    (packWords bin192 sh at_ j).getD e none = some (at_ (3 * j + e) + 3) := by
+  exact Eq.trans (getD_map_range _ 3 e none he) (ite_eq_left hs)
 
 end Places
 
@@ -299,11 +361,20 @@ structure OpenedWhole (S : Streams) (sh : Shape) (rootPos rootLen g : Nat) (cur 
   node : ∀ q s l, q < sh.queries → s < sh.folds.length → l < pathLen sh s → SpongeIs S (nodeSponge bin192) (nodeOff bin192 sh q s l)
   /-- A symbol of a query's first fiber, read alone, is the word of the leaf's message. -/
   sym : ∀ q u, q < sh.queries → u < 2 ^ sh.folds.getD 0 0 →
-    S 5 (3 * (q * aliasCount sh + u)) = S 3 (leafOff bin192 sh q 0 + u) ∧ Pads bin192 S 5 (3 * (q * aliasCount sh + u))
+    S 5 (3 * (aliasBase bin192 sh + q * aliasCount bin192 sh + u)) = S 3 (leafOff bin192 sh q 0 + u) ∧
+      Pads bin192 S 5 (3 * (aliasBase bin192 sh + q * aliasCount bin192 sh + u))
   /-- A leaf's address word, read alone, is the last word of the leaf's message. -/
   addr : ∀ q s, q < sh.queries → s < sh.folds.length →
-    S 5 (3 * (q * aliasCount sh + (2 ^ sh.folds.getD 0 0 + s))) = S 3 (leafOff bin192 sh q s + symWords bin192 sh s) ∧
-      Pads bin192 S 5 (3 * (q * aliasCount sh + (2 ^ sh.folds.getD 0 0 + s)))
+    S 5 (3 * (aliasBase bin192 sh + q * aliasCount bin192 sh + (2 ^ sh.folds.getD 0 0 + s))) =
+        S 3 (leafOff bin192 sh q s + symWords bin192 sh s) ∧
+      Pads bin192 S 5 (3 * (aliasBase bin192 sh + q * aliasCount bin192 sh + (2 ^ sh.folds.getD 0 0 + s)))
+  /-- Word `e` of the value of last words of the canopies' digests `n` is the fourth word of that digest of tree `3 j + e`. -/
+  cand : ∀ j n e, j < packCount bin192 sh → n < 2 ^ sh.canopy → e < 3 → 3 * j + e < sh.folds.length →
+    S 5 (3 * (j * 2 ^ sh.canopy + n) + e) = S 3 (canopyDig bin192 sh (3 * j + e) n + 3)
+  /-- Word `e` of the value of last words of a query's tops is the fourth word of the digest at the top of its way up tree `3 j + e`. -/
+  top : ∀ q j e, q < sh.queries → j < packCount bin192 sh → e < 3 → 3 * j + e < sh.folds.length →
+    S 5 (3 * (aliasBase bin192 sh + q * aliasCount bin192 sh + (2 ^ sh.folds.getD 0 0 + sh.folds.length + j)) + e) =
+      S 3 (topOff bin192 sh q (3 * j + e) + 3)
 
 /-- **Streams that are a binary proof's whole hold its opening**: where the opening's program is among the programs, the circuit's lanes are
 those the opening absorbs first, and the hashing has the opening's sponges and single words. -/
@@ -316,21 +387,36 @@ theorem opened_of_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Ha
     (openingRest sh rootPos rootLen cur.apos cur.sblocks g) rfl n claimOff hn cur epos S).mp (hw.accepts _ hprog)
   obtain ⟨htr, hpad⟩ := hw.columns _ _ hlanes
   have hfrom : SpongesFrom S (sponges bin192 sh) 0 := spongesFrom_of_trees (hsp ▸ hw.trees)
-  have alone : ∀ q r, q < sh.queries → r < aliasCount sh →
-      S 5 (3 * (q * aliasCount sh + r)) = S 3 ((queryAliases bin192 sh q).getD r 0) ∧ Pads bin192 S 5 (3 * (q * aliasCount sh + r)) :=
-    fun q r hq hr => by
-      have h1 := hw.alone (q * aliasCount sh + r) (by rw [hal]; exact aliases_lt sh q r hq hr)
-      rw [hal, aliases_getD sh q r hq hr] at h1
-      exact ⟨h1.1, pads_of h1.2.1 h1.2.2⟩
-  refine ⟨hopen, ?_, canopy_sponge sh hfrom, leaf_sponge sh hfrom, node_sponge sh hfrom, fun q u hq hu => ?_, fun q s hq hs => ?_⟩
+  have word : ∀ i e, i < (aliasVals bin192 sh).length → e < 3 →
+      S 5 (3 * i + e) = match ((aliasVals bin192 sh).getD i []).getD e none with
+        | some a => S 3 a
+        | none => 0#64 := fun i e hi he => by
+    have h1 := hw.alone (3 * i + e) (by rw [hal, aliases_length]; omega)
+    rw [hal, show aliases bin192 sh = (aliasVals bin192 sh).flatten from rfl, getD_flatten 3 none _ (aliasVals_words sh) i e hi he] at h1
+    exact h1
+  have one : ∀ i w, i < (aliasVals bin192 sh).length → (aliasVals bin192 sh).getD i [] = alone bin192 w →
+      S 5 (3 * i) = S 3 w ∧ Pads bin192 S 5 (3 * i) := fun i w hi hv => by
+    have h0 := word i 0 hi (by decide)
+    have h1 := word i 1 hi (by decide)
+    have h2 := word i 2 hi (by decide)
+    rw [hv] at h0 h1 h2
+    exact ⟨h0, pads_of h1 h2⟩
+  refine ⟨hopen, ?_, canopy_sponge sh hfrom, leaf_sponge sh hfrom, node_sponge sh hfrom, fun q u hq hu => ?_, fun q s hq hs => ?_,
+    fun j n e hj hn he hs => ?_, fun q j e hq hj he hs => ?_⟩
   · exact start_ringClaim (F := bin192) (S := S) (a := cur.apos) (st := 4) (at_ := 0)
       (fun j hj => by rw [Nat.zero_add]; exact hpad j hj) htr _
-  · have h1 := alone q u hq (by unfold aliasCount; omega)
-    rw [queryAliases_sym sh q u hu] at h1
-    exact h1
-  · have h1 := alone q (2 ^ sh.folds.getD 0 0 + s) hq (by unfold aliasCount; omega)
-    rw [queryAliases_addr sh q s hs] at h1
-    exact h1
+  · obtain ⟨h1, h2⟩ := aliasVals_query sh q u hq (by unfold aliasCount; omega)
+    exact one _ _ h2 (h1.trans (queryAliases_sym sh q u hu))
+  · obtain ⟨h1, h2⟩ := aliasVals_query sh q (2 ^ sh.folds.getD 0 0 + s) hq (by unfold aliasCount; omega)
+    exact one _ _ h2 (h1.trans (queryAliases_addr sh q s hs))
+  · obtain ⟨h1, h2⟩ := aliasVals_canopy sh j n hj hn
+    have h3 := word _ e h2 he
+    rw [h1, packWords_getD sh _ j e he hs] at h3
+    exact h3
+  · obtain ⟨h1, h2⟩ := aliasVals_query sh q (2 ^ sh.folds.getD 0 0 + sh.folds.length + j) hq (by unfold aliasCount; omega)
+    have h3 := word _ e h2 he
+    rw [h1, queryAliases_top sh q j hj, packWords_getD sh _ j e he hs] at h3
+    exact h3
 
 section Accepted
 

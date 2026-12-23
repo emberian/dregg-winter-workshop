@@ -17,7 +17,7 @@ equations of their kinds (`Hashed`). Here the two meet:
   that is drawn from, the first lanes of the word duplex's state after that call, from the zero state on the blocks of stream 0.
 * `trees_of_hashed`: and its trees' (`Trees`): of each sponge, the 17 words of stream 3 after its message are the first 136 bytes of
   `TurboSHAKE256` of the message's bytes with the sponge's domain byte.
-* `Hashing.placed_alone`: a word of stream 5 is the word of stream 3 it is named for, at one address, and the two after it are at address 0.
+* `Hashing.placed_alone`: a word of stream 5 is the word of stream 3 it is named for, at one address, or is at address 0.
 
 `emit` writes the rows of a binary proof's whole verifier: the programs of its runs and its claim batch (`SolanaSquared.Fold.shape`) and the
 program of its opening (`opening`, `TransparentOpeningWhole.openingWholeProg` at the native wire's places), with the transcript's calls and the
@@ -139,7 +139,7 @@ def ok (base k : Nat) : Bool :=
 
 /-- The rows that hash come after the programs', and the streams' words are the calls' words: stream 0 the transcript's blocks, stream 1
 the first 17 words of the last state of each call that is drawn from, stream 3 each sponge's blocks and then the first 17 words of its last
-state; stream 5 the words of stream 3 that are read alone, each before two zero words. -/
+state; stream 5 the words of stream 3 that its list names, and zero words. -/
 def placed (C : Circuit) : Bool :=
   let s0 := C.base + H.lead
   let lens := H.calls.map (·.1)
@@ -158,7 +158,9 @@ def placed (C : Circuit) : Bool :=
       (List.range (p.1.getD i 0)).all fun j => C.wordAddr 3 (b + j) == 32 * (if i = 0 then s else s + 27 * i - 1) + j) &&
     (List.range 17).all fun j => C.wordAddr 3 (a + p.1.sum + j) == 32 * (s + 27 * (p.1.length - 1) + 25) + j) &&
   (List.range H.aliases.length).all fun i =>
-    C.wordAddr 5 (3 * i) == C.wordAddr 3 (H.aliases.getD i 0) && C.wordAddr 5 (3 * i + 1) == 0 && C.wordAddr 5 (3 * i + 2) == 0
+    C.wordAddr 5 i == match H.aliases.getD i none with
+      | some a => C.wordAddr 3 a
+      | none => 0
 
 end Hashing
 
@@ -242,12 +244,13 @@ theorem Hashing.placed_base (H : Hashing) (C : Circuit) (hp : H.placed C = true)
   simp only [Hashing.placed, Bool.and_eq_true, decide_eq_true_eq] at hp
   exact hp.1.1.1
 
-/-- A word of stream 5 is at the address of the word of stream 3 it is named for, and the two words after it are at address 0. -/
+/-- A word of stream 5 is at the address of the word of stream 3 it is named for, or at address 0. -/
 theorem Hashing.placed_alone (H : Hashing) (C : Circuit) (hp : H.placed C = true) (i : Nat) (hi : i < H.aliases.length) :
-    C.wordAddr 5 (3 * i) = C.wordAddr 3 (H.aliases.getD i 0) ∧ C.wordAddr 5 (3 * i + 1) = 0 ∧ C.wordAddr 5 (3 * i + 2) = 0 := by
+    C.wordAddr 5 i = match H.aliases.getD i none with
+      | some a => C.wordAddr 3 a
+      | none => 0 := by
   simp only [Hashing.placed, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq] at hp
-  obtain ⟨⟨h1, h2⟩, h3⟩ := hp.2 i hi
-  exact ⟨h1, h2, h3⟩
+  exact hp.2 i hi
 
 /-- Every row's kind takes at most 17 words, and at most 16 in a last block; and its constant is a word. -/
 theorem Hashing.rows_ok (H : Hashing) (base : Nat) (h : H.ok base k = true) :
@@ -394,7 +397,8 @@ open PanZk.Zkvm.SolanaSquared (Fold.shape) in
 open PanZk.Zkvm.SolanaSquared.L1 (u8 u32 u64) in
 /-- `ssq-lastproof-emit <dir>`: the rows of the verifier of a proof over `bin192` of the shape in `dir`, to `<dir>/lastproof.rows`: the
 programs' rows; of each stream how many words are read and the address of each word; what the rows after the programs' hash, from
-which row on; the statement's places; the lanes' rows; and the words of stream 3 that stream 5 has. -/
+which row on; the statement's places; the lanes' rows; and of each word of stream 5 the word of stream 3 it is, or `2^32 - 1` for the zero
+word. -/
 def emit (dir : String) : IO Unit := do
   let { verifier, places, words, .. } ← Fold.shape bin192 dir
   unless words ≤ 39 do throw (IO.userError s!"a statement of {words} words is more than the public rows hold")
@@ -436,7 +440,7 @@ def emit (dir : String) : IO Unit := do
   b := match C.lanes with
     | some (off, R) => u32 (u32 (u32 b 1) off) R
     | none => u32 b 0
-  b := H.aliases.foldl u32 (u32 b H.aliases.length)
+  b := H.aliases.foldl (fun b a => u32 b (a.getD (2 ^ 32 - 1))) (u32 b H.aliases.length)
   IO.FS.writeBinFile s!"{dir}/lastproof.rows" b
   let kind := fun (p : Gate → Bool) => (C.rows.toList.filter p).length
   let product := fun (g : Gate) => g.a0 != 0 && g.a1 != 0

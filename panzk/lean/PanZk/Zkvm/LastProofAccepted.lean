@@ -18,7 +18,7 @@ proof's (`Whole`):
 * every sponge's 17 words in stream 3 are `TurboSHAKE256` of its message (`Trees`);
 * where the opening has lanes, stream 4 is their bits by columns, each word alone in a value (`Transposed`, `Pads`), which is what
   `TransparentOpeningClaim.start_accepts_ringClaim` asks of the words its program is given.
-* a word of stream 5 is the word of stream 3 it is named for, alone in a value.
+* a word of stream 5 is the word of stream 3 it is named for, or zero.
 
 `accepted_whole`: an accepted proof (`Dsig.LastProof.AcceptsH`, its opening taken as true of a table) is of such streams, but for the
 fifteen cases of the coins that `Dsig.LastProof.accepted_hashed` counts (`Counted`).
@@ -120,8 +120,10 @@ structure Whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (
   trees : Trees S H.sponges
   /-- The words the opening's first claim is given are the lanes' bits by columns, each alone in a value. -/
   columns : ∀ off R, C.lanes = some (off, R) → Transposed bin192 S off 4 0 ∧ ∀ j, j < 192 → Pads bin192 S 4 (3 * j)
-  /-- A word of stream 5 is the word of stream 3 it is named for, and the two words after it are zero. -/
-  alone : ∀ i, i < H.aliases.length → S 5 (3 * i) = S 3 (H.aliases.getD i 0) ∧ S 5 (3 * i + 1) = 0#64 ∧ S 5 (3 * i + 2) = 0#64
+  /-- A word of stream 5 is the word of stream 3 it is named for, or zero. -/
+  alone : ∀ i, i < H.aliases.length → S 5 i = match H.aliases.getD i none with
+    | some a => S 3 a
+    | none => 0#64
 
 /-- **A table whose rows hold and whose cells are hashed holds a binary proof that its verifier accepts.** `p` is any number above 81
 below which the numbers are distinct in the field. -/
@@ -185,15 +187,13 @@ theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
       match l, hl' with
       | 0, _ => exact hz _ (given j hj).2.1
       | 1, _ => exact hz _ (given j hj).2.2
-  · obtain ⟨e0, e1, e2⟩ := H.placed_alone C hpl i hi
+  · have e := H.placed_alone C hpl i hi
     have h0 := Circuit.check_zero progs C hc (memWord T) hrows h1
-    refine ⟨?_, ?_, ?_⟩
-    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i))).val = BitVec.ofNat 64 (memWord T (C.wordAddr 3 (H.aliases.getD i 0))).val
-      rw [e0]
-    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i + 1))).val = 0#64
-      rw [e1, h0]; rfl
-    · show BitVec.ofNat 64 (memWord T (C.wordAddr 5 (3 * i + 2))).val = 0#64
-      rw [e2, h0]; rfl
+    show BitVec.ofNat 64 (memWord T (C.wordAddr 5 i)).val = _
+    rw [e]
+    cases H.aliases.getD i none with
+    | some a => rfl
+    | none => show BitVec.ofNat 64 (memWord T 0).val = 0#64; rw [h0]; rfl
 
 /-- **The fifteen cases of the coins** that `Dsig.LastProof.accepted_hashed` counts, for the table of a circuit and its hashing: a combination
 by a coin that hides a difference, or a sum-check that passes on a claim that is not true. The table of `Dsig.LastProof.Hashed` names the

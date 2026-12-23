@@ -7,7 +7,7 @@ import PanZk.Zkvm.TransparentOpeningBits
 `openingWholeSteps` is the verifier of an opening of one claim as `TransparentRun.VOp` steps, with nothing taken as given from the exports stream
 but the claim: the lanes' value at the point (`TransparentOpeningRounds`), the claim the sum-check starts from (`TransparentOpeningClaim`), the
 folding rounds and the last ones, the weight at the end (`TransparentOpeningWeight`), the grinding word's and the queries' words' bits
-(`TransparentOpeningBits`) and the queries (`TransparentOpeningQueries`). `Opened` is the conjunction of what the parts say, and
+(`TransparentOpeningBits`), the queries (`TransparentOpeningQueries`), and what the trees' blocks hold besides (`TiesOk`, `ConstsOk`, `PicksOk`). `Opened` is the conjunction of what the parts say, and
 `openingWhole_accepts`: the program accepts exactly the streams of which `Opened` holds.
 
 `Opened` speaks of the streams' words. What makes them an opening the verifier accepts besides: that each tree digest is the hash of its block, and
@@ -29,7 +29,8 @@ variable {F : ChallengeField} {S : Streams}
 /-- What an opening has besides its rounds' form: the constants of the weight; the stream and the word the column words start at; the number of
 queries; the drawn values to take apart; the queries; and what the trees have that no query chooses: values of the streams that are equal
 (a canopy's digests in the blocks above them, its root and the root the transcript absorbed) and values that are constants (the addresses of a
-canopy's blocks). -/
+canopy's blocks); and choices by bits that several trees share: the bits, the values to choose among, and the value that is the chosen one (the
+words that the canopies' digests and the tops of a query's ways up have besides their first value, a word a tree in one value). -/
 structure Rest (F : ChallengeField) where
   tc : List (List F.E)
   colS : Nat
@@ -39,6 +40,7 @@ structure Rest (F : ChallengeField) where
   qs : List (QueryAt F)
   ties : List (At × At) := []
   consts : List (At × F.E) := []
+  picks : List (List At × List At × At) := []
 
 /-- The values at the two places of each pair are equal. -/
 def TiesOk (S : Streams) : List (At × At) → Prop
@@ -88,6 +90,41 @@ theorem constsSteps_spec : ∀ (ts : List (At × F.E)) (s : St F), Inv S s → S
     rintro _ s3 hE3 ⟨c3, e3⟩
     exact (constsSteps_spec ts s3 hE3.inv).conseq Iff.rfl fun _ _ _ hq => ⟨by rw [hq.1, c3, c2, c1], by rw [hq.2, e3, e2, e1]⟩
 
+/-- The value at the last place of each triple is the one of the values at the second places that the bits at the first choose. -/
+def PicksOk (S : Streams) : List (List At × List At × At) → Prop
+  | [] => True
+  | t :: ts => sumE (muxVals (valsAt F S t.1) (valsAt F S t.2.1)) = (extAt S t.2.2.1 t.2.2.2 : F.E) ∧ PicksOk S ts
+
+def picksSteps : List (List At × List At × At) → VM F Unit
+  | [] => pure ()
+  | t :: ts => do
+    let bs ← readL t.1
+    let xs ← readL t.2.1
+    let m ← muxSteps bs xs
+    let m0 ← TransparentVm.sum m
+    let y ← value (.input t.2.2.1 t.2.2.2)
+    assertEq m0 y
+    picksSteps ts
+
+theorem picksSteps_spec : ∀ (ts : List (List At × List At × At)) (s : St F), Inv S s →
+    Spec S s (picksSteps ts) (PicksOk (F := F) S ts) (fun _ s' => Same s s')
+  | [], s, h => Spec.pure h _ ⟨rfl, rfl⟩
+  | t :: ts, s, h => by
+    refine Spec.bindT (readL_spec h t.1) ?_
+    rintro bs s1 hE1 ⟨hbs, c1, e1⟩
+    refine Spec.bindT (readL_spec hE1.inv t.2.1) ?_
+    rintro xs s2 hE2 ⟨hxs, c2, e2⟩
+    refine Spec.bindT (muxSteps_spec bs xs _ _ s2 hE2.inv (HoldsL.mono hE2 hbs) hxs) ?_
+    rintro m s3 hE3 ⟨hm, c3, e3⟩
+    refine Spec.bindT (sum_spec hE3.inv hm) ?_
+    rintro m0 s4 hE4 ⟨hm0, c4, e4⟩
+    refine Spec.bindT (value_spec hE4.inv (op := .input t.2.2.1 t.2.2.2) rfl) ?_
+    rintro y s5 hE5 ⟨hy, c5, e5⟩
+    refine Spec.bind (assertEq_spec hE5.inv (hm0.mono hE5) hy) ?_
+    rintro _ s6 hE6 ⟨c6, e6⟩
+    exact (picksSteps_spec ts s6 hE6.inv).conseq Iff.rfl fun _ _ _ hq =>
+      ⟨by rw [hq.1, c6, c5, c4, c3, c2, c1], by rw [hq.2, e6, e5, e4, e3, e2, e1]⟩
+
 /-- The claim the sum-check starts from: the column words' sum by powers of the coin `α`, the second value of drawn block `b`. -/
 def startOf (S : Streams) (R : Rest F) (b : Nat) : F.E :=
   UniPoly.evalCoeffs (givenWords F S R.colS R.colAt) (extAt S 1 (17 * b + F.words))
@@ -106,7 +143,7 @@ drawn values' bits; and the queries, on the last polynomial the rounds absorb. -
 def Opened (S : Streams) (o : Form) (R : Rest F) (a b : Nat) (z : List F.E) (v : F.E) : Prop :=
   Rounds S o a b z v (startOf S R b) (weightOf S R b z) ∧ AllBitsOk S R.bits ∧
     QueriesOk S ((List.range (2 ^ o.final)).map fun k => extAt S 0 (lowOf F o a + F.words * k)) (extAt S 0 (lowOf F o a + F.words * 2 ^ o.final))
-      R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts
+      R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts ∧ PicksOk (F := F) S R.picks
 
 /-- The second equation of `Rounds`: the sum-check from `start` ends in the last polynomial's value times `weight`. -/
 def RoundsEnd (S : Streams) (o : Form) (a b : Nat) (start weight : F.E) : Prop :=
@@ -139,6 +176,7 @@ def openingWholeSteps (o : Form) (R : Rest F) (b : Nat) (z : List V) (v : V) : V
   queriesSteps cs high R.qs
   tiesSteps R.ties
   constsSteps R.consts
+  picksSteps R.picks
 
 theorem HoldsL.drop {s : St F} {vs : List V} {xs : List F.E} (h : HoldsL S s vs xs) (n : Nat) : HoldsL S s (vs.drop n) (xs.drop n) := by
   induction h generalizing n with
@@ -166,7 +204,8 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   have hE03 : Ext S s s3 True := ((hE1.trans hE2).trans hE3).congr (by simp)
   refine (Spec.bind (c₂ := RoundsEnd S o s.cur.apos s.cur.sblocks (startOf S R s.cur.sblocks) (weightOf S R s.cur.sblocks zv) ∧
       AllBitsOk S R.bits ∧ QueriesOk S ((List.range (2 ^ o.final)).map fun k => (extAt S 0 (lowOf F o s.cur.apos + F.words * k) : F.E))
-        (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts)
+        (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs ∧ TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts ∧
+        PicksOk (F := F) S R.picks)
     (assertEq_spec hE3.inv hl1 (hx.mono hE03)) ?_).conseq (c' := Opened S o R s.cur.apos s.cur.sblocks zv x)
     ⟨fun ⟨h1, h2, h3⟩ => ⟨⟨h1, h2⟩, h3⟩, fun ⟨⟨h1, h2⟩, h3⟩ => ⟨h1, h2, h3⟩⟩ fun _ _ _ hq => hq
   rintro _ s4 hE4 ⟨c4, e4⟩
@@ -206,7 +245,7 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   have A8 : s8.cur.apos = s.cur.apos + 64 * F.words + stagesWords F.words o.root o.folds + F.words * 2 ^ o.final := by rw [a8, A7]
   refine Spec.bind (c₂ := AllBitsOk S R.bits ∧ QueriesOk S ((List.range (2 ^ o.final)).map fun k =>
       (extAt S 0 (lowOf F o s.cur.apos + F.words * k) : F.E)) (extAt S 0 (lowOf F o s.cur.apos + F.words * 2 ^ o.final)) R.qs ∧
-      TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts)
+      TiesOk (F := F) S R.ties ∧ ConstsOk S R.consts ∧ PicksOk (F := F) S R.picks)
     ((assertEq_spec hE14.inv ((((hc'.mono hE11).mono hE12).mono hE13).mono hE14) hp).conseq
       (c' := RoundsEnd S o s.cur.apos s.cur.sblocks (startOf S R s.cur.sblocks) (weightOf S R s.cur.sblocks zv))
       (by rw [hc5, A2, B2, A9, B9, A7, hzl]; exact Iff.rfl) fun _ _ _ hq => hq) ?_
@@ -230,7 +269,9 @@ theorem openingWholeSteps_spec [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest 
   rintro _ s19 hE19 -
   refine Spec.bind (tiesSteps_spec R.ties s19 hE19.inv) ?_
   rintro _ s20 hE20 -
-  exact (constsSteps_spec R.consts s20 hE20.inv).conseq Iff.rfl fun _ _ _ _ => trivial
+  refine Spec.bind (constsSteps_spec R.consts s20 hE20.inv) ?_
+  rintro _ s21 hE21 -
+  exact (picksSteps_spec R.picks s21 hE21.inv).conseq Iff.rfl fun _ _ _ _ => trivial
 
 /-- The steps for a claim of `n` coordinates that the exports stream has from word `at_` on, the point and then the value, from a position whose
 drawn blocks so far are `b`. -/
@@ -255,6 +296,6 @@ theorem openingWhole_accepts [OneBlock F] [TwoInBlock F] (o : Form) (R : Rest F)
   rw [hc] at this
   exact this
 
-#assert_std_axioms tiesSteps_spec constsSteps_spec openingWholeSteps_spec openingWhole_accepts
+#assert_std_axioms tiesSteps_spec constsSteps_spec picksSteps_spec openingWholeSteps_spec openingWhole_accepts
 
 end PanZk.Zkvm.TransparentOpeningWhole

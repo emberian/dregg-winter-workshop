@@ -94,6 +94,8 @@ structure Layout (F : ChallengeField) where
   nodeAddr : Nat → Nat → Nat → List (At × F.E × F.E)
   /-- Value `v` of digest `n` of those stage `s`'s tree ends at. -/
   top : Nat → Nat → Nat → At
+  /-- The values of a digest in which a stage compares the top of its way up with those digests. -/
+  topVals : Nat
 
 variable {F : ChallengeField}
 
@@ -143,7 +145,7 @@ def stageAt (sh : Shape) (L : Layout F) (c : StageConst F) (q s : Nat) : StageAt
         right := (List.range sh.dig).map (L.right q s l)
         dig := (List.range sh.dig).map (L.dig q s l)
         addr := (L.nodeAddr q s l).map (addrOf (sh.shift s + l + 1)) }
-    canopy := (List.range sh.dig).map fun v => (List.range (2 ^ sh.canopy)).map fun n => L.top s n v
+    canopy := (List.range L.topVals).map fun v => (List.range (2 ^ sh.canopy)).map fun n => L.top s n v
     canopyBits := (List.range sh.canopy).map fun i => L.bit (q + 1) (sh.shift s + sh.height s - sh.canopy + i) }
 
 /-- What the queries of a shape share: each stage's constants, and the constants of the last polynomial's points. -/
