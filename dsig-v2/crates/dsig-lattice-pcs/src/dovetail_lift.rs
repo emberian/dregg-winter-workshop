@@ -114,6 +114,30 @@ pub const fn lift_wire_bytes<F: HashField>() -> usize {
     (lift_coeffs::<F>() * 61).div_ceil(8)
 }
 
+/// `C'` as its wire bytes.
+pub fn pack_lift(c_prime: &[u64]) -> Vec<u8> {
+    let mut out = vec![0u8; (c_prime.len() * 61).div_ceil(8)];
+    for (i, &c) in c_prime.iter().enumerate() {
+        assert!(c < 1 << 61);
+        for b in 0..61 {
+            let bit = i * 61 + b;
+            out[bit / 8] |= (((c >> b) & 1) as u8) << (bit % 8);
+        }
+    }
+    out
+}
+
+/// The `C'` of [`pack_lift`]: `None` unless `bytes` has the length of a lift over `F` and the
+/// padding bits after the last coefficient are zero. [`check_lift`] refuses coefficients `>= P`.
+pub fn unpack_lift<F: HashField>(bytes: &[u8]) -> Option<Vec<u64>> {
+    let bits = lift_coeffs::<F>() * 61;
+    if bytes.len() != bits.div_ceil(8) || (!bits.is_multiple_of(8) && bytes[bits / 8] >> (bits % 8) != 0) {
+        return None;
+    }
+    let bit = |x: usize| ((bytes[x / 8] >> (x % 8)) & 1) as u64;
+    Some((0..lift_coeffs::<F>()).map(|i| (0..61).fold(0u64, |acc, b| acc | bit(i * 61 + b) << b)).collect())
+}
+
 // ---------------------------------------------------------------------------------------------
 // GF(2^128), polynomial basis
 
@@ -735,35 +759,15 @@ impl DovetailProof {
 
     /// `C'` packed 61 bits per coefficient, then [`OuterLab71Proof::to_bytes`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; (self.c_prime.len() * 61).div_ceil(8)];
-        for (i, &c) in self.c_prime.iter().enumerate() {
-            assert!(c < 1 << 61);
-            for b in 0..61 {
-                let bit = i * 61 + b;
-                out[bit / 8] |= (((c >> b) & 1) as u8) << (bit % 8);
-            }
-        }
+        let mut out = pack_lift(&self.c_prime);
         out.extend_from_slice(&self.opening.to_bytes());
         out
     }
 
     /// The proof of a claim over `F` (`C'` has [`lift_coeffs::<F>`] coefficients).
     pub fn from_bytes<F: HashField>(params: &OuterLab71Params, bytes: &[u8]) -> Option<Self> {
-        let (coeffs, lift_bytes) = (lift_coeffs::<F>(), lift_wire_bytes::<F>());
-        if bytes.len() < lift_bytes {
-            return None;
-        }
-        let (lift, rest) = bytes.split_at(lift_bytes);
-        // The padding bits after the last coefficient are zero.
-        if (coeffs * 61) % 8 != 0 && lift[lift_bytes - 1] >> ((coeffs * 61) % 8) != 0 {
-            return None;
-        }
-        let c_prime = (0..coeffs)
-            .map(|i| (0..61).fold(0u64, |acc, b| {
-                let bit = i * 61 + b;
-                acc | ((((lift[bit / 8] >> (bit % 8)) & 1) as u64) << b)
-            }))
-            .collect();
+        let (lift, rest) = bytes.split_at_checked(lift_wire_bytes::<F>())?;
+        let c_prime = unpack_lift::<F>(lift)?;
         let opening = OuterLab71Proof::from_bytes(params, ColumnKind::Bit, rest)?;
         Some(Self { c_prime, opening })
     }

@@ -8,9 +8,8 @@
 //! `verify_with_registration`), `decrypt_local` as `alice`, and `bob`'s attempts on her ciphertext.
 //!
 //! `DRGBLE1` transports exactly 32 bytes. The request message (up to 256 B) is sealed under
-//! AES-128-GCM (`dsig_realcrypto::aes128_gcm`) with key `k_note[0..16]`, IV `k_note[16..28]` and
-//! the 96-byte on-chain anchor as associated data; `k_note` is fresh per request, so the IV never
-//! repeats under one key. The crate defines no message DEM of its own; this is the lab's wrapper.
+//! AES-256-GCM-SIV with key `k_note`, a zero nonce and the 96-byte on-chain anchor as associated
+//! data; `k_note` is fresh per request and seals one message. The crate defines no message DEM of its own; this is the lab's wrapper.
 //!
 //! `bob` is a real roommate: his identity is `bob#<n>` for the least `n` whose first Cuckoo
 //! candidate slot is one of `alice`'s two alternate candidate slots, so he occupies a slot `alice`'s
@@ -25,7 +24,10 @@ use dsig_dark_coord::cuckoo_module_ble::{
     CuckooBleContext, CuckooBleCurator, DaIntermediatedBleEscrow, CUCKOO_CHOICES, MAX_TREE_DEPTH,
     ON_CHAIN_BLE_ANCHOR_BYTES,
 };
-use dsig_realcrypto::aes128_gcm::Aes128Gcm;
+use aes_gcm_siv::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256GcmSiv, Nonce,
+};
 use rand_core::{OsRng, RngCore};
 use rayon::prelude::*;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -134,16 +136,14 @@ fn random32() -> [u8; 32] {
     b
 }
 
-fn dem(k_note: &[u8; 32]) -> (Aes128Gcm, [u8; 12]) {
-    let key: [u8; 16] = k_note[0..16].try_into().expect("16 bytes");
-    let iv: [u8; 12] = k_note[16..28].try_into().expect("12 bytes");
-    (Aes128Gcm::new(&key), iv)
+/// Seals the message under `k_note`.
+fn dem_seal(k_note: &[u8; 32], aad: &[u8], msg: &[u8]) -> Vec<u8> {
+    Aes256GcmSiv::new(k_note.into()).encrypt(&Nonce::default(), Payload { msg, aad }).expect("a lab message fits")
 }
 
 /// Opens the DEM under a (possibly wrong) recovered `k_note`.
-fn dem_open(k_note: &[u8; 32], aad: &[u8], ct: &[u8], tag: &[u8; 16]) -> Option<Vec<u8>> {
-    let (aead, iv) = dem(k_note);
-    aead.open(&iv, aad, ct, tag)
+fn dem_open(k_note: &[u8; 32], aad: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
+    Aes256GcmSiv::new(k_note.into()).decrypt(&Nonce::default(), Payload { msg, aad }).ok()
 }
 
 /// Handler for `POST /v1/lab/ble/demo`.
@@ -240,8 +240,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
     };
 
     // Message DEM under `k_note`, bound to the anchor.
-    let (aead, iv) = dem(&k_note);
-    let (dem_ct, dem_tag) = aead.seal(&iv, &anchor_bytes, message.as_bytes());
+    let dem_ct = dem_seal(&k_note, &anchor_bytes, message.as_bytes());
 
     // Alice decrypts the escrow-verified ciphertext.
     let ct_for_alice = verified.as_ref().unwrap_or(&ct);
@@ -249,7 +248,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
     let alice_res = decrypt_local(&ctx, &sk_alice, &wit_alice, ct_for_alice);
     let decrypt_ms = ms_since(t);
     let (alice_k_ok, alice_plain) = match &alice_res {
-        Ok(k) => (*k == k_note, dem_open(k, &anchor_bytes, &dem_ct, &dem_tag)),
+        Ok(k) => (*k == k_note, dem_open(k, &anchor_bytes, &dem_ct)),
         Err(_) => (false, None),
     };
     let decrypted_ok = alice_k_ok && alice_plain.as_deref() == Some(message.as_bytes());
@@ -269,13 +268,13 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
         let raw = decrypt_path_unchecked(&ctx, &sk_bob, &wit_bob, &ct.paths[bob_alice_choice]);
         let (raw_desc, raw_leak) = match &raw {
             Ok(k) => {
-                let opens = dem_open(k, &anchor_bytes, &dem_ct, &dem_tag).is_some();
+                let opens = dem_open(k, &anchor_bytes, &dem_ct).is_some();
                 let leak = *k == k_note || opens;
                 (
                     json!({
                         "recovered_k_note_hex": hex(k),
                         "equals_alice_k_note": *k == k_note,
-                        "aes_gcm_opens": opens,
+                        "dem_opens": opens,
                     }),
                     leak,
                 )
@@ -300,7 +299,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
         bob_leak |= matches!(&forged_std, Ok(k) if *k == k_note);
         let forged_raw = decrypt_path_unchecked(&ctx, &sk_bob, &forged, &ct.paths[bob_alice_choice]);
         let forged_raw_leak = matches!(&forged_raw, Ok(k) if *k == k_note
-            || dem_open(k, &anchor_bytes, &dem_ct, &dem_tag).is_some());
+            || dem_open(k, &anchor_bytes, &dem_ct).is_some());
         attempts.push(json!({
             "attempt": format!("decrypt_path_unchecked(bob_sk, forged_witness, alice_ct.paths[{bob_alice_choice}])"),
             "outcome": match &forged_raw {
@@ -378,12 +377,12 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
         "escrow_ciphertext_matches_encrypt": escrow_ct_matches,
         "directory_root_digest_hex": hex(&root.digest32()),
         "dem": {
-            "aead": "AES-128-GCM (dsig_realcrypto)",
-            "key": "k_note[0..16]",
-            "iv": "k_note[16..28]",
+            "aead": "AES-256-GCM-SIV",
+            "key": "k_note",
+            "nonce": "zero (k_note seals one message)",
             "aad": "on-chain anchor (96 B)",
             "message_bytes": message.len(),
-            "dem_bytes": dem_ct.len() + dem_tag.len(),
+            "dem_bytes": dem_ct.len(),
         },
         "cuckoo": {
             "choices": CUCKOO_CHOICES,
@@ -420,7 +419,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result
             "alice_decrypts_after": alice_again_ok,
             "detail": detail,
         },
-        "notes": "DRGBLE1 carries a 32-byte k_note; the message is sealed under AES-128-GCM keyed from \
+        "notes": "DRGBLE1 carries a 32-byte k_note; the message is sealed under AES-256-GCM-SIV keyed by \
                   k_note (lab wrapper, not part of the module). encrypt_ms times encrypt_airgapped alone; \
                   prove_ms includes the escrow prover's own deterministic re-encryption.",
     });

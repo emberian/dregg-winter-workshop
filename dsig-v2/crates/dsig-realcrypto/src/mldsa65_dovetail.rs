@@ -69,7 +69,8 @@ use dsig_field::transcript::WordChannel;
 use dsig_lattice_pcs::commit::commit_bits_packed;
 pub use dsig_lattice_pcs::commit::OuterLab71Commitment;
 use dsig_lattice_pcs::dovetail_lift::{
-    DovetailVerifyError, HashLift, LIFT_CHUNKS, check_lift, lift_eval, lift_poly_chunks, lift_wire_bytes,
+    DovetailVerifyError, HashLift, LIFT_CHUNKS, check_lift, lift_eval, lift_poly_chunks, lift_wire_bytes, pack_lift,
+    unpack_lift,
 };
 use dsig_lattice_pcs::jl::ProveError;
 use dsig_lattice_pcs::keccak_dovetail::{
@@ -902,20 +903,17 @@ impl MlDsaBatchProof {
         for &q in &self.quotients {
             out.extend_from_slice(&(q as u64).to_le_bytes()[..5]);
         }
-        let mut lift = vec![0u8; lift_wire_bytes::<TowerHash>()];
-        for (i, &c) in self.c_prime.iter().enumerate() {
-            for b in 0..61 {
-                let bit = i * 61 + b;
-                lift[bit / 8] |= (((c >> b) & 1) as u8) << (bit % 8);
-            }
-        }
-        out.extend_from_slice(&lift);
+        out.extend_from_slice(&pack_lift(&self.c_prime));
         out.extend_from_slice(&self.opening.to_bytes());
         out
     }
 
-    /// The proof of a batch of `records` signatures.
+    /// The proof of a batch of `records` signatures; `None` for bytes [`Self::to_bytes`] does not
+    /// write for that many records.
     pub fn from_bytes(params: &OuterLab71Params, records: usize, bytes: &[u8]) -> Option<Self> {
+        if !records.is_power_of_two() {
+            return None;
+        }
         let b = records.trailing_zeros() as usize;
         let n = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
         let mut rest = bytes.get(4..)?;
@@ -924,23 +922,18 @@ impl MlDsaBatchProof {
         let red_len = 40 * (2 * b + 2 + 2 * RECORD_VARS + 1);
         let reduction = ReductionProof::from_bytes(rest.get(..red_len)?, 2, b, RECORD_VARS)?;
         rest = &rest[red_len..];
-        let quotients = (0..records * REPS)
-            .map(|i| {
+        let (packed, rest) = rest.split_at_checked(records.checked_mul(5 * REPS)?)?;
+        let quotients = packed
+            .chunks_exact(5)
+            .map(|c| {
                 let mut w = [0u8; 8];
-                w[..5].copy_from_slice(&rest[5 * i..5 * i + 5]);
+                w[..5].copy_from_slice(c);
                 ((u64::from_le_bytes(w) << 24) as i64) >> 24
             })
-            .collect::<Vec<_>>();
-        rest = rest.get(5 * records * REPS..)?;
-        let lb = lift_wire_bytes::<TowerHash>();
-        let lift = rest.get(..lb)?;
-        let c_prime = (0..dsig_lattice_pcs::dovetail_lift::lift_coeffs::<TowerHash>())
-            .map(|i| (0..61).fold(0u64, |acc, bit| {
-                let x = i * 61 + bit;
-                acc | ((((lift[x / 8] >> (x % 8)) & 1) as u64) << bit)
-            }))
             .collect();
-        let opening = OuterLab71Proof::from_bytes(params, ColumnKind::Bit, &rest[lb..])?;
+        let (lift, rest) = rest.split_at_checked(lift_wire_bytes::<TowerHash>())?;
+        let c_prime = unpack_lift::<TowerHash>(lift)?;
+        let opening = OuterLab71Proof::from_bytes(params, ColumnKind::Bit, rest)?;
         Some(Self { gkr, reduction, quotients, c_prime, opening })
     }
 
@@ -1308,12 +1301,15 @@ mod tests {
 
         // A wrong `c̃` in the statement (one bit) and a wrong message (`μ`).
         let (pk, m_prime, _) = &raw[0];
-        let mut ct = st.records[0].c_tilde;
-        ct[5] ^= 1 << 3;
-        if let Some(r0) = PublicRecord::new(pk, m_prime, ct) {
-            let st_bad = Statement::new(vec![r0, st.records[1].clone()]);
-            assert!(run(&st_bad, &bits, &params).is_err());
-        }
+        let r0 = (0..8)
+            .find_map(|b| {
+                let mut ct = st.records[0].c_tilde;
+                ct[5] ^= 1 << b;
+                PublicRecord::new(pk, m_prime, ct)
+            })
+            .expect("one of eight challenges is sampled from two blocks");
+        let st_bad = Statement::new(vec![r0, st.records[1].clone()]);
+        assert!(run(&st_bad, &bits, &params).is_err());
         let mut m2 = m_prime.clone();
         m2.push(0);
         let st_bad = Statement::new(vec![PublicRecord::new(pk, &m2, st.records[0].c_tilde).unwrap(), st.records[1].clone()]);
@@ -1324,6 +1320,19 @@ mod tests {
         let wire = proof.to_bytes();
         assert_eq!(wire.len(), proof.bytes().total() + 4);
         assert_eq!(MlDsaBatchProof::from_bytes(&params, 2, &wire).as_ref(), Some(&proof));
+        // Cut anywhere, extended, or read for another number of records, the bytes do not decode.
+        let opening_at = wire.len() - proof.bytes().opening;
+        for n in (0..opening_at).step_by(97).chain(opening_at - 200..wire.len()) {
+            assert_eq!(MlDsaBatchProof::from_bytes(&params, 2, &wire[..n]), None, "{n} bytes");
+        }
+        assert_eq!(MlDsaBatchProof::from_bytes(&params, 2, &[&wire[..], &[0]].concat()), None);
+        for records in [0, 1, 3, 4, 1 << 60, 1 << 63] {
+            assert_eq!(MlDsaBatchProof::from_bytes(&params, records, &wire), None, "{records} records");
+        }
+        // The padding after the last lift coefficient is zero.
+        let mut padded = wire.clone();
+        padded[opening_at - 1] |= 0x80;
+        assert_eq!(MlDsaBatchProof::from_bytes(&params, 2, &padded), None);
         proof.quotients[3] += 1;
         assert!(verify(&params, &root, &st, &proof, &mut BinTranscript::new(b"mldsa-dt")).is_err());
 

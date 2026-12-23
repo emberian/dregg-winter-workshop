@@ -5,6 +5,11 @@
 //! and every GHASH multiplication can be recorded: [`SboxEval`] rows are the witness of an
 //! 8-bit lookup argument against the 256-row table [`sbox_table`], and [`GhashMul`] rows are
 //! the witness of `GF(2^128)` products.
+//!
+//! This is the witness generator of [`crate::aes128_gcm_circuit`]. S-box lookups are indexed by
+//! key-dependent bytes, so it does not belong where an attacker can time it.
+
+use subtle::ConstantTimeEq;
 
 /// `GF(2^8)` product modulo `x^8 + x^4 + x^3 + x + 1`.
 pub fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
@@ -285,7 +290,7 @@ impl Aes128Gcm {
         (ct, tag)
     }
 
-    /// GCM-AD: `Some(P)` iff the tag verifies (compared in constant time).
+    /// GCM-AD: `Some(P)` iff the tag verifies.
     pub fn open(&self, iv: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16]) -> Option<Vec<u8>> {
         self.open_traced(iv, aad, ct, tag, &mut None)
     }
@@ -301,8 +306,7 @@ impl Aes128Gcm {
         tr: &mut Option<&mut Trace>,
     ) -> Option<Vec<u8>> {
         let expect = self.tag(iv, aad, ct, tr);
-        let diff = expect.iter().zip(tag.iter()).fold(0u8, |d, (a, b)| d | (a ^ b));
-        if diff != 0 {
+        if !bool::from(expect.ct_eq(tag)) {
             return None;
         }
         Some(gctr(&self.aes, Self::inc32(Self::j0(iv)), ct, tr))

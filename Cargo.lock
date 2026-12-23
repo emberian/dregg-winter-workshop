@@ -2483,7 +2483,6 @@ dependencies = [
  "dsig-field",
  "dsig-lattice-pcs",
  "dsig-piop",
- "dsig-whir",
  "ml-dsa",
  "rand 0.8.8",
  "subtle",

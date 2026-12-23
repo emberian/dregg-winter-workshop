@@ -380,8 +380,6 @@ bankstep-seam	dsig-slab	lib	-	window::tests	light	-	-
 bankstep-seam	panzk-zkvm	lib	-	solana_slot::seam::tests	light	-	--nocapture
 vk-refine	panzk-zkvm	lib	-	vk_refine::	light	-	-
 vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	everyday80	heavy	-	--nocapture
-ssq8-pq-wallet	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	encoding_is_the_lean_sample wallet_lifecycle_with_mldsa65_devices_and_guardians	light	-	-
-ssq8-pq-wallet	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	stripped_batch_bytes_and_a_residue_proof_of_one_signature	heavy	-	--nocapture
 vinf3-segmented	bonsai-model	lib	-	segmented::	light	-	-
 vinf5	dreggference-wire	lib	-	hop_slash	light	-	-
 astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
@@ -436,7 +434,6 @@ ssq-promote	panzk-zkvm	lib	-	solana_squared::clock	light	-	-
 ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace bytes_are_leans	light	-	-
 ssq-promote	panzk-zkvm	test:solana_squared_payword	-	one_action_settles	light	-	-
 ssq-promote	dsig-dark-coord	lib	-	pq_vdf	light	-	-
-ssq-promote	dsig-realcrypto	test:solanasquared_pq_wallet_batch	-	wallet_lifecycle	light	-	-
 ssq28-self-upgrade	panzk-zkvm	test:solana_squared_zolean_self_upgrade	-	a_ an_instance	heavy	-	--nocapture
 ssq34-span	panzk-zkvm	lib	-	a_span_is_one_run a_span_has_no_gap	light	-	-
 ssq34-span	panzk-zkvm	lib	-	solana_squared::step::span::tests::the_shape	heavy	-	-

@@ -11,8 +11,9 @@
 //! * [`mldsa65_dovetail`]: a batch of ML-DSA-65 verifications in one `OuterLab71` bit commitment
 //!   and one opening (Keccak GKR + Dovetail lift + integer linear identities).
 //! * [`p256_ecdsa`]: FIPS 186-5 ECDSA verification over P-256 (`secp256r1`).
-//! * [`cut_the_hash`]: General-`(t, N)` pure-Keccak `Cut-the-Hash` threshold hash signing
-//!   (`JortsKeccak` + NIST FIPS 205 `SLH-DSA-SHAKE-128s/128f`) and crash-safe `CutTheHashBeltLatch`.
+//! * [`mlkem_diversified`]: many unlinkable ML-KEM-1024 addresses of one wallet.
+//! * [`sha256_circuit`], [`aes128_gcm_circuit`], [`mldsa65_circuit`], [`mldsa65_residue_circuit`]
+//!   and [`p256_ecdsa_circuit`]: witnesses for the Lean-emitted descriptors of [`pinned`].
 //!
 //! The circuit witness modules require the default `std` feature. The KEM remains available under
 //! `default-features = false, features = ["alloc"]`, with OS randomness gated on `std`.
@@ -27,8 +28,6 @@ extern crate alloc;
 pub mod aes128_gcm;
 #[cfg(feature = "std")]
 pub mod aes128_gcm_circuit;
-#[cfg(feature = "std")]
-pub mod cut_the_hash;
 #[cfg(feature = "std")]
 pub mod mldsa65;
 #[cfg(feature = "std")]
@@ -51,8 +50,6 @@ pub mod p256_ecdsa;
 pub mod p256_ecdsa_circuit;
 #[cfg(feature = "std")]
 pub mod pinned;
-#[cfg(feature = "std")]
-pub mod proof_size;
 #[cfg(feature = "std")]
 pub mod sha256;
 #[cfg(feature = "std")]

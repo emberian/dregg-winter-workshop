@@ -581,7 +581,6 @@ dependencies = [
  "dsig-binfield",
  "dsig-field",
  "dsig-piop",
- "dsig-whir",
 ]
 
 [[package]]

@@ -414,7 +414,6 @@ dependencies = [
  "dsig-field",
  "dsig-lattice-pcs",
  "dsig-piop",
- "dsig-whir",
  "rand",
  "subtle",
  "zeroize",

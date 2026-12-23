@@ -15,7 +15,6 @@ std = [
     "dep:dsig-binfield",
     "dep:dsig-lattice-pcs",
     "dep:dsig-piop",
-    "dep:dsig-whir",
     "dep:rand",
     "dsig-field/std",
     "zeroize/std",
@@ -27,13 +26,12 @@ dsig-field = { path = "../dsig-field", default-features = false }
 dsig-binfield = { path = "../dsig-binfield", optional = true }
 dsig-lattice-pcs = { path = "../dsig-lattice-pcs", optional = true, features = ["keccak"] }
 dsig-piop = { path = "../dsig-piop", optional = true }
-dsig-whir = { path = "../dsig-whir", optional = true }
 rand = { version = "0.8", optional = true }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false }
 
 [dev-dependencies]
-# Device keys and signatures for tests/solanasquared_pq_wallet_batch.rs, checked by `mldsa65`.
+# Signs the batches of `mldsa65_dovetail`'s tests and its benchmark.
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 
 # The workspace lint set, plus `target_os = "solana"` as an expected cfg (the KEM is not built for

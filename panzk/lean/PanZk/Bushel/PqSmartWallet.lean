@@ -138,8 +138,7 @@ theorem encodeAuth_inj {m m' : AuthMsg} (hm : m.Fits) (hm' : m'.Fits)
   exact ⟨le_inj _ _ _ a1 b1 h1, le_inj _ _ _ a2 b2 h2, le_inj _ _ _ a3 b3 h3,
     le_inj _ _ _ a4 b4 h4, le_inj _ _ _ a5 b5 h5, le_inj _ _ _ a6 b6 h6, le_inj _ _ _ a7 b7 h7⟩
 
-/-- A fixed message and its 121 bytes; `tests/solanasquared_pq_wallet_batch.rs` checks the
-Rust encoder against the same bytes. -/
+/-- A fixed message; `sampleMsg_encoding` spells out its 121 bytes. -/
 def sampleMsg : AuthMsg :=
   { op := 0, walletId := 0x5157, nonce := 7, freezeEpoch := 2, keysetEpoch := 1,
     policyDigest := 0xa1, callDigest := 0xc0ffee }

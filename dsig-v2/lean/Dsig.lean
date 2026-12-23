@@ -372,7 +372,6 @@ import Dsig.Crypto.FastBoolSumcheck
 import Dsig.Crypto.DovetailBitLift
 import Dsig.Crypto.BinaryGkrDovetail
 import Dsig.Infer.SingleHopRoundingAndHiddenScale
-import Dsig.Crypto.CutTheHash
 import Dsig.Crypto.TensorZoda
 import Dsig.Crypto.QromSigAgg
 import Dsig.Crypto.QromSigAggSlabEmit
