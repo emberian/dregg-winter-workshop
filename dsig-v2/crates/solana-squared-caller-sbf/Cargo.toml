@@ -1,0 +1,24 @@
+[package]
+name = "solana-squared-caller-sbf"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "A Solana program that uses a SolanaSquared ledger by cross-program calls alone: it sends a message down, is called back, and reads."
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = true
+strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

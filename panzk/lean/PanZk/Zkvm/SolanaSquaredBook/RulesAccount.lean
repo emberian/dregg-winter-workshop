@@ -102,12 +102,13 @@ theorem mintedM_bwp {mint : W .mask} {rsib a : W .u64} {e r : DW} {b : Bool} (hm
   rw [vm, maskOf_getLsbD_zero] at e1 e2
   exact ⟨by omega, fun t => ⟨e1 (by simpa using t), e2 (by simpa using t)⟩⟩
 
-/-- What `queueM` checks and makes of a deposit of `n` to `k`. -/
-theorem queueM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {a zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (ha : a.id < n)
-    (h0 : zero.id < n) (h1 : one.id < n) (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
-    SemBWP mem sponge CallOk V g true n es (queueM c k a zero one) (fun o n' _ => n ≤ n' ∧ (o.1.id < n' ∧ o.2.1.Lt n' ∧ o.2.2.id < n') ∧
+/-- What `queueM` checks and makes of an entry of `n` lamports for `k`. -/
+theorem queueM_bwp (hs : IsComp H Q sponge) {c : CW} {k data : DW} {a kind zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (hd : data.Lt n)
+    (ha : a.id < n) (hi : kind.id < n) (h0 : zero.id < n) (h1 : one.id < n) (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
+    SemBWP mem sponge CallOk V g true n es (queueM c k data a kind zero one) (fun o n' _ => n ≤ n' ∧ (o.1.id < n' ∧ o.2.1.Lt n' ∧ o.2.2.id < n') ∧
       ((V a.id).toNat < lim ∧ V c.inbox.id + 1#64 ≠ 0#64 ∧ V o.1.id = V c.inbox.id + 1#64 ∧ V o.2.2.id = V c.acts.id + 1#64) ∧
-      o.2.1.v V = chainFrom H (c.deposits.v V) (inBlocks [(k.v V, V a.id)]) ∧ ChainIn H Q (c.deposits.v V) (inBlocks [(k.v V, V a.id)])) := by
+      o.2.1.v V = chainFrom H (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, data.v V⟩]) ∧
+      ChainIn H Q (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, data.v V⟩])) := by
   have := hc.inbox
   have := hc.acts
   have := hc.deposits
@@ -117,16 +118,111 @@ theorem queueM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {a zero one : W .u
   bstep inbox e1
   bstep ok e2
   bstep u e3
-  bfrag hashD_bwp hs (by dlt) (by dlt) with d1 e4
-  bfrag hashD_bwp hs (by dlt) (by dlt) with d2 e5
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with d e4
   bstep acts e6
   refine .pure fun _ _ _ => ⟨by omega, ⟨by wlt, by dlt, by wlt⟩, ⟨e0 rfl, ?_, by rw [e1, v1], by rw [e6, v1]⟩, ?_⟩
   · have ne := ne_of_mask e2 e3
     rwa [e1, v1] at ne
-  · simp only [dwv, v0, v1] at e5
-    rw [e4.1] at e5
-    exact ⟨e5.1, e4.2, e5.2, trivial⟩
+  · simp only [List.map_cons, List.map_nil, dwv, v0, v1] at e4
+    exact e4
 
-#assert_std_axioms solM_bwp leaveM_bwp tokenM_bwp mintedM_bwp queueM_bwp
+/-- What `creditM` checks and makes: an account of a Solana program, or a new one, with `n` lamports more (`Step.credit`). -/
+def Credited (H : Comp) (Q : Asked) (c : Cx) (k : DW) (n : Word) (acc' : Dg) (vault : Word) (V : Nat → Word) : Prop :=
+  ∃ (x m : Dg) (there : Bool), c.op = 0#64 ∧ (m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) ∧
+    (there = false → x = emptyData ∧ m = ⟨1#64, 0#64, 0#64, 0#64⟩) ∧ (m.b + n).toNat < lim ∧ vault = c.vault + n ∧ (c.vault + n).toNat < lim ∧
+    ChainIn H Q Dg.zero (solRec (k.v V) x m) ∧ ChainIn H Q Dg.zero (solRec (k.v V) x ⟨m.a, m.b + n, m.c, m.d⟩) ∧
+    Put H Q (slotOf (k.v V)) (if there then chain H (solRec (k.v V) x m) else Dg.zero) (chain H (solRec (k.v V) x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc'
+
+set_option maxHeartbeats 1000000 in
+theorem creditM_bwp (hs : IsComp H Q sponge) {c : CW} {p zero one : W .u64} (hc : c.Lt n) (hp : p.id < n) (h0 : zero.id < n) (h1 : one.id < n)
+    (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
+    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g true n es (creditM c p zero one) (fun o n' _ => n ≤ n' ∧
+      (o.1.Lt n' ∧ o.2.1.id < n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.id < n') ∧
+      Credited H Q (c.cx V) o.1 (V o.2.1.id) (o.2.2.1.v V) (V o.2.2.2.id) V) := by
+  have := hc.op
+  have := hc.vault
+  have := hc.acc
+  unfold creditM
+  (try dsimp only)
+  bstep two h2
+  bstep three h3
+  bstep u h4
+  bfrag readD_bwp (by wlt) with k h5
+  bstep p1 h6
+  bfrag readD_bwp (by wlt) with x₀ h7
+  bstep p2 h8
+  bfrag readD_bwp (by wlt) with m₀ h9
+  bstep p3 h10
+  bstep n h11
+  bstep p4 h12
+  bstep s h13
+  bstep there h14
+  bstep ea h15
+  bstep eb h16
+  bstep ec h17
+  bstep ed h18
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with x h19
+  refine SemBWP.step (muxD_bwp (by wlt) (by dlt) (by dlt)) ?_
+  intro m _ _ _ ⟨_, hm, h20⟩
+  have ⟨_, _, _, _⟩ := hm
+  bstep no h21
+  refine SemBWP.step (solM_bwp (b := false) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) v1 h2 h3 (by rw [h21, v0]; rfl)) ?_
+  intro _ _ _ _ ⟨_, h22⟩
+  bstep b h23
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h24⟩
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with head h25
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with r₀ h26
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with old h27
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with new h28
+  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h29
+  bstep vault h30
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, h31⟩
+  rw [v0] at h4
+  have h24 := h24 rfl
+  have h31 := h31 rfl
+  rw [h23] at h24
+  rw [h30] at h31
+  simp only [List.map_cons, List.map_nil, dw0 v0, dwv, v0, v1, h15, h16, h17, h18, h23] at h19 h20 h25 h26 h27 h28
+  rw [h14, maskOf_getLsbD_zero] at h19 h20 h27
+  rw [h25.1] at h26 h28
+  have old_ : ChainIn H Q Dg.zero (solRec (k.v V) (x.v V) (m.v V)) := ChainIn.append (l := [_, _]).2 ⟨h25.2, h26.2⟩
+  have new_ : ChainIn H Q Dg.zero (solRec (k.v V) (x.v V) ⟨(m.v V).a, (m.v V).b + V n.1.id, (m.v V).c, (m.v V).d⟩) :=
+    ChainIn.append (l := [_, _]).2 ⟨h25.2, h28.2⟩
+  rw [h26.1] at h27
+  rw [h27, h28.1] at h29
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt, by dlt, by wlt⟩, x.v V, m.v V, (V s.1.id).getLsbD 0, h4, h22.resolve_left (by decide),
+    fun t => by rw [h19, h20, t]; exact ⟨rfl, rfl⟩, h24, h30, h31, old_, new_, h29⟩
+
+/-- What `backM` checks and makes: the entry, and the exit that gives it back. -/
+theorem backM_bwp (hs : IsComp H Q sponge) {c : CW} {k : DW} {p a kind zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (hp : p.id < n)
+    (ha : a.id < n) (hi : kind.id < n) (h0 : zero.id < n) (h1 : one.id < n) (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
+    SemBWP mem sponge CallOk V g true n es (backM c p k a kind zero one) (fun o n' _ => n ≤ n' ∧
+      (o.1.id < n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.id < n') ∧
+      ((V a.id).toNat < lim ∧ V c.inbox.id + 1#64 ≠ 0#64 ∧ V o.1.id = V c.inbox.id + 1#64 ∧ V o.2.2.2.id = V c.acts.id + 1#64) ∧
+      ∃ back what : Dg, Q back what ∧
+        (o.2.1.v V = chainFrom H (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, carried H back what⟩]) ∧
+          ChainIn H Q (c.deposits.v V) (inBlocks [⟨k.v V, V a.id, V kind.id, carried H back what⟩])) ∧
+        o.2.2.1.v V = chainFrom H (c.exits.v V) (outBlocks [givenBack back (V a.id) (V c.inbox.id)]) ∧
+          ChainIn H Q (c.exits.v V) (outBlocks [givenBack back (V a.id) (V c.inbox.id)])) := by
+  have := hc.inbox
+  have := hc.exits
+  unfold backM
+  bstep two h2
+  bstep three h3
+  bfrag readD_bwp (by wlt) with back h4
+  bstep p1 h5
+  bfrag readD_bwp (by wlt) with what h6
+  bfrag hashD_bwp hs (by dlt) (by dlt) with data h7
+  refine SemBWP.step (queueM_bwp hs (hc.mono (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) v0 v1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, facts, h8, h9⟩
+  dsimp only at *
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h10
+  simp only [List.map_cons, List.map_nil, dwv, v0, h2, h3] at h10
+  rw [h7.1] at h8 h9
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by wlt, by dlt, by dlt, by wlt⟩, facts, back.v V, what.v V, h7.2, ⟨h8, h9⟩, h10⟩
+
+#assert_std_axioms solM_bwp leaveM_bwp tokenM_bwp mintedM_bwp queueM_bwp creditM_bwp backM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

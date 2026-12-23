@@ -9,6 +9,7 @@ use std::time::Instant;
 use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::Wallet;
+use dsig_solana_wire::ledger_run::{Crossing, ZERO, carried};
 use ed25519_dalek::{Signer, SigningKey};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
@@ -100,7 +101,7 @@ fn settle() -> Settled {
     let mut deposits = Vec::new();
     for (to, n) in (0..9).map(|i| (address(i), 4_000_000)).chain([(POOL, START.lamports)]) {
         b.deposit(key_of(&to), n).unwrap();
-        deposits.push(Deposit { asset: NATIVE, amount: n, to: solana_key(&to) });
+        deposits.push(Deposit::value(n, solana_key(&to)));
     }
     let mut proofs = Vec::new();
 
@@ -202,7 +203,7 @@ fn settle() -> Settled {
     let paid = Owned { note: offers[i].payout(USD, clearing.payouts[i]), key: sks[i], guard: wallets[i].guardian_root(&payee(i)) };
     let (to, n, salt) = (key_of(&ABOVE), 100_000, [3, 0, 0, 0]);
     let m = notes.exit(&paid, to, n, FEE, salt, [99; 24], b.ledger().slot, E80, [11; 32]).unwrap();
-    let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![(to, n)], fee: FEE, writes: vec![] };
+    let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![Crossing::value(to, n)], fee: FEE, writes: vec![] };
     b.transaction(&t).unwrap();
     proofs.push(Proof::Shielded(Box::new(m.leg)));
     notes = m.after;
@@ -224,7 +225,7 @@ fn settle() -> Settled {
         m.leg.routed[0].tx.openings.len(),
         m.leg.routed.iter().map(amm::Routed::witness_bytes).sum::<usize>()
     );
-    let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![(later, n2)], fee: FEE, writes: vec![] };
+    let t = Transaction { salt, legs: vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)], exits: vec![Crossing::value(later, n2)], fee: FEE, writes: vec![] };
     b.transaction(&t).unwrap();
     let late = proofs.len();
     proofs.push(Proof::Shielded(Box::new(m.leg)));
@@ -242,8 +243,8 @@ fn settle() -> Settled {
     let (batch, after) = b.prove(E80, [6; 32]).unwrap();
     println!("the batch of {} actions proved in {:?}, {} bytes", batch.acts, t.elapsed(), batch.proof.byte_len());
     let exits = vec![
-        panzk_zkvm::solana_squared::evidence::Exit { recipient: ABOVE, amount: n },
-        panzk_zkvm::solana_squared::evidence::Exit { recipient: LATER, amount: n2 },
+        panzk_zkvm::solana_squared::evidence::Exit::pay(ABOVE, n),
+        panzk_zkvm::solana_squared::evidence::Exit::pay(LATER, n2),
     ];
     Settled { w, of, before, after, batch, bundle: ClaimBundle { proofs, pq: None }, deposits, exits, swap, late, clearing, offers, notes }
 }
@@ -446,12 +447,12 @@ fn nested() -> Nested {
     let mut deposits = Vec::new();
     for (to, n) in [(address(0), 5_000_000), (POOL, START.lamports)] {
         b.deposit(key_of(&to), n).unwrap();
-        deposits.push(Deposit { asset: NATIVE, amount: n, to: solana_key(&to) });
+        deposits.push(Deposit::value(n, solana_key(&to)));
     }
     let mut proofs = Vec::new();
 
     // 1. A payment into the child, for the user.
-    let paid_in = vec![(user, 2_000_000)];
+    let paid_in = vec![Crossing { data: carried(&user, &ZERO), ..Crossing::value(user, 2_000_000) }];
     let mut c = Batch::new(inner, &l3);
     c.deposit(user, 2_000_000).unwrap();
     c.tick();
@@ -477,7 +478,7 @@ fn nested() -> Nested {
         let call = app.call(vault, user, args, &data).unwrap();
         let salt: Root = std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4 * n as u64 + i as u64 + 1));
         let tx = tx_of(&salt, &exits, [user, vault].into_iter());
-        let out: i64 = exits.iter().map(|e| e.1 as i64).sum();
+        let out: i64 = exits.iter().map(|e| e.n as i64).sum();
         let moves = Moves::lamports(-call.moves().lamports - out);
         let com = [n as u64, 0x5ec, 1, 1];
         let m = c.leg_digest(&tx, &user, &com, &moves).unwrap();

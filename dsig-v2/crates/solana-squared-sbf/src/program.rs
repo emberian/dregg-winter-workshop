@@ -14,7 +14,7 @@ use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     match op {
-        op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE => bridge::process(id, accounts, op, data),
+        op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::READ => bridge::process(id, accounts, op, data),
         op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
         op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMERAL => claims::process(id, accounts, op, data),
         crate::vault_order::FILL | crate::vault_order::EXPIRE => order::process(id, accounts, op, data),

@@ -21,7 +21,9 @@ variable {H : Comp} {Q : Asked} {P : Type}
 inductive EvItem where
   | write (k : Dg) (old : Option Account) (new : Account)
   | call (key com : Dg) (d0 a d1 : Word)
-  | exit (to : Dg) (n : Word)
+  | exit (x : Crossing)
+  /-- The message was ordered above, by the entry of the queue taken in last. Its transaction's first item, if any. -/
+  | posted
 
 /-- The leaf of an account that may not be there. -/
 def leafOf (H : Comp) (k : Dg) : Option Account → Dg
@@ -31,14 +33,15 @@ def leafOf (H : Comp) (k : Dg) : Option Account → Dg
 def EvItem.blocks (H : Comp) (tx : Dg) : EvItem → List Dg
   | .write k old new => [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [leafOf H k old, leafOf H k (some new)]]
   | .call key com d0 a d1 => [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf tx key com d0 a d1)]
-  | .exit to n => [⟨8#64, n, 0#64, 0#64⟩, to]
+  | .exit x => [⟨8#64, x.n, x.kind, 0#64⟩, x.to, x.data]
+  | .posted => [SolanaSquared.Book.posted]
 
 /-- The accounts of an item are ones the book keeps, and the blocks of its digests were asked. -/
 def EvItem.In (H : Comp) (Q : Asked) (tx : Dg) : EvItem → Prop
   | .write k old new => ChainIn H Q Dg.zero [leafOf H k old, leafOf H k (some new)] ∧ GoodAcc new ∧ ChainIn H Q Dg.zero (enc (wide k) new) ∧
       ∀ a, old = some a → GoodAcc a ∧ ChainIn H Q Dg.zero (enc (wide k) a)
   | .call key com d0 a d1 => ChainIn H Q Dg.zero (callOf tx key com d0 a d1)
-  | .exit _ _ => True
+  | .exit _ | .posted => True
 
 def EvItem.write? : EvItem → Option (Dg × Option Account × Account)
   | .write k o n => some (k, o, n)
@@ -49,7 +52,7 @@ def EvItem.call? : EvItem → Option (Key × Digest × PanZk.Bushel.DeltaVec)
   | _ => none
 
 def EvItem.exit? : EvItem → Option (Asset × Nat)
-  | .exit _ n => some (native, n.toNat)
+  | .exit x => some (native, x.n.toNat)
   | _ => none
 
 /-- The statement of the evidence for a transaction that did `l`. -/
@@ -111,26 +114,33 @@ theorem item_inj (nb : ¬ Broken H Q) {tx : Dg} {x y : EvItem} (hx : x.In H Q tx
     have e := chain_eq nb hx hy h
     simp only [callOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
     obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := e; rfl
-  case exit.exit => rw [h.1, h.2]
-  all_goals (first | exact absurd h.1 (by decide) | exact absurd h.1.1 (by decide))
+  case exit.exit x y => obtain ⟨⟨h₁, h₂⟩, h₃, h₄⟩ := h; cases x; cases y; simp_all
+  all_goals (first | rfl | exact absurd h (by simp [SolanaSquared.Book.posted]) | exact absurd h.1 (by decide) | exact absurd h.1.1 (by decide))
 
 theorem items_inj (nb : ¬ Broken H Q) {tx : Dg} : ∀ {l m : List EvItem}, (∀ x ∈ l, x.In H Q tx) → (∀ x ∈ m, x.In H Q tx) →
     l.flatMap (EvItem.blocks H tx) = m.flatMap (EvItem.blocks H tx) → l = m := by
-  have two : ∀ x : EvItem, (x.blocks H tx).length = 2 := fun x => by cases x <;> rfl
+  -- The first block says how many there are.
+  have ne : ∀ x : EvItem, x.blocks H tx ≠ [] := fun x => by cases x <;> simp [EvItem.blocks]
+  have same : ∀ (x y : EvItem) (r t : List Dg), x.blocks H tx ++ r = y.blocks H tx ++ t → (x.blocks H tx).length = (y.blocks H tx).length := by
+    intro x y r t h
+    cases x <;> cases y <;> first
+      | rfl
+      | (simp only [EvItem.blocks, SolanaSquared.Book.posted, List.cons_append, List.cons.injEq, Dg.mk.injEq] at h
+         exact absurd h.1.1 (by decide))
   intro l
   induction l with
   | nil =>
     intro m _ _ h
     cases m with
     | nil => rfl
-    | cons y m => have := congrArg List.length h; simp [two] at this <;> omega
+    | cons y m => exact absurd (List.append_eq_nil_iff.1 h.symm).1 (ne y)
   | cons x l ih =>
     intro m hl hm h
     cases m with
-    | nil => have := congrArg List.length h; simp [two] at this <;> omega
+    | nil => exact absurd (List.append_eq_nil_iff.1 h).1 (ne x)
     | cons y m =>
       simp only [List.flatMap_cons] at h
-      obtain ⟨h₁, h₂⟩ := List.append_inj h (by rw [two, two])
+      obtain ⟨h₁, h₂⟩ := List.append_inj h (same x y _ _ h)
       rw [item_inj nb (hl _ List.mem_cons_self) (hm _ List.mem_cons_self) h₁,
         ih (fun z hz => hl z (List.mem_cons_of_mem _ hz)) (fun z hz => hm z (List.mem_cons_of_mem _ hz)) h₂]
 
@@ -139,6 +149,9 @@ theorem items_inj (nb : ¬ Broken H Q) {tx : Dg} : ∀ {l m : List EvItem}, (∀
 /-- What the proof of a leg states, in the kernel's terms. -/
 def legSt (tx key com : Dg) (d0 a d1 : Word) (before : Dg) (nonce slot : Word) : LegStatement :=
   ⟨wide tx, wide key, nonce.toNat, slot.toNat, wide before, wide com, deltasOf d0 a d1⟩
+
+/-- Evidence that the message was ordered, and not signed, is what a transaction that an entry of the queue opened has, and no other. -/
+def OrderedAs (l : List EvItem) (e : Evidence P) : Prop := (∃ p, e = .ordered p) ↔ EvItem.posted ∈ l
 
 /-- The statement with the blocks `l` holds. -/
 inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg → Prop where
@@ -150,7 +163,7 @@ inductive Meaning (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : List Dg 
       Meaning H Q be inst (consentOf vk (chain H (handoverOf key vk' n)))
   | floor (f vk : Dg) (p : P) (h : be.floor (wide f) (wide vk) p = true) : Meaning H Q be inst (floorOf f vk)
   | evidence (tx : Dg) (slot fee : Word) (l : List EvItem) (e : Evidence P) (once : ((l.filterMap EvItem.write?).map (·.1)).Nodup)
-      (hl : ∀ x ∈ l, x.In H Q tx) (h : evidenceOk be (stOf tx slot fee l) e = true) :
+      (hl : ∀ x ∈ l, x.In H Q tx) (ord : OrderedAs l e) (h : evidenceOk be (stOf tx slot fee l) e = true) :
       Meaning H Q be inst (evBlocks H tx slot fee l)
 
 /-- The claim `x` was checked. -/
@@ -217,11 +230,11 @@ theorem floor_held {f vk : Dg} (h : Meaning H Q be inst (floorOf f vk)) : ∃ p,
 
 theorem evidence_held (nb : ¬ Broken H Q) {tx : Dg} {slot fee : Word} {l : List EvItem} (hl : ∀ x ∈ l, x.In H Q tx)
     (h : Meaning H Q be inst (evBlocks H tx slot fee l)) :
-    ((l.filterMap EvItem.write?).map (·.1)).Nodup ∧ ∃ e, evidenceOk be (stOf tx slot fee l) e = true := by
+    ((l.filterMap EvItem.write?).map (·.1)).Nodup ∧ ∃ e, OrderedAs l e ∧ evidenceOk be (stOf tx slot fee l) e = true := by
   have last := last_ev (H := H) tx slot fee l
   generalize e : evBlocks H tx slot fee l = m at h
   cases h with
-  | evidence tx' slot' fee' l' ev once hl' h =>
+  | evidence tx' slot' fee' l' ev once hl' ord h =>
     have e' := e
     simp only [evBlocks, List.cons.injEq] at e'
     obtain ⟨rfl, e'⟩ := e'
@@ -229,7 +242,7 @@ theorem evidence_held (nb : ¬ Broken H Q) {tx : Dg} {slot fee : Word} {l : List
     simp only [evEnd, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e₂
     obtain ⟨rfl, rfl⟩ := e₂
     obtain rfl := items_inj nb hl hl' e₁
-    exact ⟨once, ev, h⟩
+    exact ⟨once, ev, ord, h⟩
   | leg => rw [e] at last; simp [legOf, callOf, evEnd] at last
   | consent => rw [e] at last; simp [consentOf, evEnd] at last
   | floor => rw [e] at last; simp [floorOf, evEnd] at last

@@ -29,8 +29,8 @@ structure Batch where
   inst : Dg
   post : Dg
   n : Word
-  ds : List (Dg × Word)
-  es : List (Dg × Word)
+  ds : List Crossing
+  es : List Crossing
   claims : Dg
 
 def Batch.out (p : Batch) : List Word :=

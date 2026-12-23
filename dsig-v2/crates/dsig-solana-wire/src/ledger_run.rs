@@ -8,7 +8,8 @@
 //! the book and a run here from one root over one tape end in one root.
 //!
 //! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
-//! ([`CREDIT`]), or, where another address has its place, back to its own address as an exit ([`REFUND`]).
+//! ([`CREDIT`]), or, where another address has its place, back to whom it names as an exit ([`REFUND`]). An entry that is a call may go back too
+//! ([`BOUNCE`]); running its message is a claim.
 //!
 //! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, an account
 //! with a floor, and a leg without a signature. A finished run therefore needs nobody's word, a quorum's included.
@@ -44,6 +45,7 @@ pub const CREDIT: u8 = 12;
 pub const REFUND: u8 = 13;
 pub const CREATE: u8 = 14;
 pub const REGISTER: u8 = 15;
+pub const BOUNCE: u8 = 17;
 /// Pairs of the signature under way: how many, then `(preimage, other hash)` each.
 pub const PAIRS: u8 = 32;
 /// The siblings of its one-time key.
@@ -52,14 +54,73 @@ pub const KEY_PATH: u8 = 33;
 /// The digest of an account of the System program without data (Lean `emptyData`).
 pub const EMPTY_DATA: Dg = [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f];
 
-/// The exits a transaction owes, first to last (Lean `owed`).
-pub fn owed(exits: &[(Dg, u64)]) -> Dg {
-    exits.iter().rfold(ZERO, |rest, (to, n)| owe(to, *n, &rest))
+/// What crosses the boundary of a ledger, either way (Lean `Crossing`): `n` lamports for `to`, and the digest `data` of what comes along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Crossing {
+    pub to: Dg,
+    pub n: u64,
+    pub kind: u64,
+    pub data: Dg,
 }
 
-/// What is owed when `n` goes to `to` and `rest` is owed after it.
-pub fn owe(to: &Dg, n: u64, rest: &Dg) -> Dg {
-    compress(to, &compress(&[8, n, 0, 0], rest))
+/// Lamports alone (Lean `kValue`).
+pub const VALUE: u64 = 0;
+/// A call. Down: a message its signers signed above, which runs as its entry is taken or goes back. Up: an instruction for a program
+/// above ([`crate::bridge_vault::Call`]).
+pub const CALL: u64 = 1;
+/// An account of a Solana program, on its way to the other side with its data.
+pub const ACCOUNT: u64 = 2;
+/// Up only: the entry numbered in `data` goes back to whom it named (Lean `kBack`).
+pub const BACK: u64 = 3;
+
+/// The data of an entry (Lean `carried`): who has it back, and the digest of what it carries, zero for lamports alone.
+pub fn carried(back: &Dg, what: &Dg) -> Dg {
+    compress(back, what)
+}
+
+impl Crossing {
+    /// `n` lamports for `to`.
+    pub fn value(to: Dg, n: u64) -> Self {
+        Crossing { to, n, kind: VALUE, data: ZERO }
+    }
+
+    /// The entry number `index`, of `n` lamports, given back.
+    pub fn given_back(back: Dg, n: u64, index: u64) -> Self {
+        Crossing { to: back, n, kind: BACK, data: [index, 0, 0, 0] }
+    }
+
+    /// As `bridge_vault::CHECK_FLOWS` takes it: to whom, lamports, the kind, the data.
+    pub fn to_bytes(&self) -> [u8; 80] {
+        let mut b = [0; 80];
+        b[..32].copy_from_slice(&bytes(&self.to));
+        b[32..40].copy_from_slice(&self.n.to_le_bytes());
+        b[40..48].copy_from_slice(&self.kind.to_le_bytes());
+        b[48..].copy_from_slice(&bytes(&self.data));
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; 80]) -> Self {
+        let mut r = Reader(b);
+        let mut next = || r.word().expect("80 bytes");
+        let mut four = |_| -> [u64; 2] { [next(), next()] };
+        let [a, b, c, d, e] = [0; 5].map(&mut four);
+        Crossing { to: [a[0], a[1], b[0], b[1]], n: c[0], kind: c[1], data: [d[0], d[1], e[0], e[1]] }
+    }
+
+    /// Its blocks in the digest of a batch's entries (`tag` 1) or exits (2).
+    pub fn blocks(&self, tag: u64) -> [Dg; 3] {
+        [self.to, self.data, [tag, self.n, self.kind, 0]]
+    }
+}
+
+/// The exits a transaction owes, first to last (Lean `owed`).
+pub fn owed(exits: &[Crossing]) -> Dg {
+    exits.iter().rfold(ZERO, |rest, x| owe(x, &rest))
+}
+
+/// What is owed when `x` is and then `rest`.
+pub fn owe(x: &Crossing, rest: &Dg) -> Dg {
+    compress(&x.to, &compress(&x.data, &compress(&[8, x.n, x.kind, 0], rest)))
 }
 
 /// The compression function (Lean `Comp` of the book): one block of TurboSHAKE256 with domain `0x1F`.
@@ -84,7 +145,7 @@ pub fn wide(x: &Dg) -> Digest50 {
     d
 }
 
-fn bytes(x: &Dg) -> [u8; 32] {
+pub fn bytes(x: &Dg) -> [u8; 32] {
     let mut d = [0; 32];
     x.iter().zip(d.chunks_exact_mut(8)).for_each(|(w, c)| c.copy_from_slice(&w.to_le_bytes()));
     d
@@ -327,6 +388,7 @@ impl Run {
             REFUND => self.refund(h, b),
             CREATE => self.create(b),
             REGISTER => self.register(b),
+            BOUNCE => self.bounce(h, b),
             BEGIN => self.begin(b),
             LEG => self.leg(b),
             PAIRS => self.pairs(b),
@@ -353,7 +415,7 @@ impl Run {
         Ok(())
     }
 
-    /// The record's six blocks, the amount, the siblings.
+    /// The record's six blocks, the amount, the siblings, the entry's data.
     #[inline(never)]
     fn deposit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
@@ -366,13 +428,13 @@ impl Run {
         let head = chain_from(ZERO, &[k, vk, m, fl, cm]);
         put(b, DEPTH, place(&k), compress(&head, &pt), compress(&head, &new), &mut self.c.acc)?;
         self.hold(n)?;
-        self.queue(h, &k, n)
+        self.queue(h, &Crossing { to: k, n, kind: VALUE, data: b.dg()? })
     }
 
-    /// What every deposit does beside its account (Lean `queueM`).
-    fn queue(&mut self, h: &impl Keccak256Oracle, k: &Dg, n: u64) -> Result<(), Refused> {
+    /// What every entry does beside its account (Lean `queueM`).
+    fn queue(&mut self, h: &impl Keccak256Oracle, x: &Crossing) -> Result<(), Refused> {
         let c = &mut self.c;
-        self.inbox_chain = deposit_link(h, &self.inbox_chain, c.inbox, n, &wide(k));
+        self.inbox_chain = deposit_link(h, &self.inbox_chain, c.inbox, x.n, &wide(&x.to), x.kind, &bytes(&x.data));
         c.inbox = c.inbox.checked_add(1).ok_or(Refused::Amount)?;
         c.acts += 1;
         Ok(())
@@ -383,7 +445,25 @@ impl Run {
         Ok(())
     }
 
-    /// The key, data and block of a Solana account; the amount; whether it is there; the siblings. Where nothing is, an
+    /// The entry goes back: who has it, and what it carried (Lean `backM`).
+    fn give_back(&mut self, h: &impl Keccak256Oracle, to: Dg, n: u64, kind: u64, b: &mut Reader<'_>) -> Result<(), Refused> {
+        let (back, what, index) = (b.dg()?, b.dg()?, self.c.inbox);
+        self.queue(h, &Crossing { to, n, kind, data: carried(&back, &what) })?;
+        self.pay_out(h, &Crossing::given_back(back, n, index))
+    }
+
+    /// Whom a call was for, the amount, who has it back, the salt of its message.
+    #[inline(never)]
+    fn bounce(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let (k, n) = (b.dg()?, b.word()?);
+        if n >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        self.give_back(h, k, n, CALL, b)
+    }
+
+    /// The key, data and block of a Solana account; the amount; whether it is there; the siblings; the entry's data. Where nothing is, an
     /// account of the System program without data is made.
     #[inline(never)]
     fn credit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
@@ -404,10 +484,10 @@ impl Run {
         let new = chain_from(head, &[[m[0], total, m[2], m[3]], ZERO, ZERO, ZERO]);
         put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
         self.hold(n)?;
-        self.queue(h, &k, n)
+        self.queue(h, &Crossing { to: k, n, kind: VALUE, data: b.dg()? })
     }
 
-    /// The key a deposit was for; the record at its place, another key's; the amount; the siblings.
+    /// The key an entry was for; the record at its place, another key's; the amount; the siblings; who has it back, what it carried.
     #[inline(never)]
     fn refund(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
@@ -421,8 +501,7 @@ impl Run {
         }
         let leaf = chain_from(ZERO, &r);
         put(b, DEPTH, place(&k), leaf, leaf, &mut self.c.acc)?;
-        self.queue(h, &k, n)?;
-        self.pay_out(h, &k, n)
+        self.give_back(h, k, n, VALUE, b)
     }
 
     /// The address, its key, its commitment; the siblings of the address's place, and of the key in the registry.
@@ -546,7 +625,8 @@ impl Run {
         Ok(())
     }
 
-    /// The recipient on L1, what the transaction owes after this exit, and the lamports.
+    /// The recipient on L1, what the transaction owes after this exit, and the lamports. More than a payment is of a message
+    /// (Lean `Step.exit`, `told`), so none is here.
     #[inline(never)]
     fn exit(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.inside()?;
@@ -556,20 +636,21 @@ impl Run {
         }
         self.flow(n, 0, 0)?;
         let c = &mut self.c;
-        if c.pay != owe(&to, n, &rest) {
+        let x = Crossing::value(to, n);
+        if c.pay != owe(&x, &rest) {
             return Err(Refused::Names);
         }
         c.pay = rest;
         c.vault = c.vault.checked_sub(n).ok_or(Refused::Amount)?;
-        self.pay_out(h, &to, n)
+        self.pay_out(h, &x)
     }
 
     /// One more exit of the batch.
-    fn pay_out(&mut self, h: &impl Keccak256Oracle, to: &Dg, n: u64) -> Result<(), Refused> {
+    fn pay_out(&mut self, h: &impl Keccak256Oracle, x: &Crossing) -> Result<(), Refused> {
         let c = &mut self.c;
-        let leaf = |i| exit_leaf(h, &self.vault, c.seq, i, &bytes(to), n);
+        let leaf = |i| exit_leaf(h, &self.vault, c.seq, i, x);
         push_exit(h, &mut self.frontier, &mut c.exits, leaf)?;
-        c.exits_total = c.exits_total.checked_add(n).ok_or(Refused::Amount)?;
+        c.exits_total = c.exits_total.checked_add(x.n).ok_or(Refused::Amount)?;
         Ok(())
     }
 

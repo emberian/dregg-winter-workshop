@@ -16,6 +16,8 @@
 //! the header and the published bytes' digest, which must be the evaluation of the bytes it received
 //! ([`Availability::binds`]): the committed matrix is that one, without encoding it again.
 
+use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::ledger_run::{Crossing, bytes};
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_binfield::zoda::{ZodaProverState, commit_zoda, open_zoda_mle, verify_zoda_mle};
@@ -178,14 +180,17 @@ pub fn receive(world: &World, chain: &Chain, b: &BatchProof, pre: &Digest) -> Re
     }
     // Lean's exits are amounts; who gets them is the messages', which every leg and signature names.
     let mut messages = b.messages.iter();
-    let mut exits = Vec::new();
+    let (mut exits, mut taken) = (Vec::new(), b.pre.inbox);
     let mut written = BTreeSet::new();
     for a in &b.actions {
         if let Action::Refund(d) = a {
-            // A deposit nobody could take leaves for the address it was for. Lamports alone leave this way.
-            let to = d.to.first_chunk::<32>().filter(|k| solana_key(k) == d.to && d.asset == super::NATIVE).ok_or(BatchError::Exits)?;
-            exits.push(Exit { recipient: *to, amount: d.amount });
+            // An entry nobody could take, or a call that is not run, goes back to whom it names. Lamports alone leave this way.
+            if d.asset != super::NATIVE {
+                return Err(BatchError::Exits);
+            }
+            exits.push(Exit::of(&Crossing::given_back(dg(&d.back), d.amount, taken)));
         }
+        taken += matches!(a, Action::Refund(_) | Action::Deposit) as u64;
         let Action::Exec(e) = a else { continue };
         let m = messages.next().filter(|m| tx_digest(m) == e.tx).ok_or(BatchError::Message("missing".into()))?;
         if !chain.names(m) {
@@ -403,13 +408,20 @@ pub struct Place {
     pub inbox_chain: [u8; 32],
 }
 
+/// The data of L1's `CLAIM` of exit `i` of the batch `h`, whose exits are `exits`, which `INVOKE`'s begins with too.
+pub fn claim_data(h: &Header, exits: &[Exit], i: usize) -> Vec<u8> {
+    let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
+    let (path, x) = (exit_tree(&at, exits).1[i], &exits[i]);
+    [&h.seq.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.amount.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data), path.as_flattened()].concat()
+}
+
 /// The root of a batch's exits, and the path of each.
 pub fn exit_tree(at: &Place, exits: &[Exit]) -> ([u8; 32], Vec<[[u8; 32]; EXIT_DEPTH]>) {
     assert!(exits.len() <= MAX_EXITS, "a settlement records at most {MAX_EXITS} exits");
     let h = HostKeccak256;
     let mut level = vec![[0; 32]; MAX_EXITS];
     for (i, (slot, e)) in level.iter_mut().zip(exits).enumerate() {
-        *slot = l1::exit_leaf(&h, &at.instance, at.seq, i as u32, &e.recipient, e.amount);
+        *slot = l1::exit_leaf(&h, &at.instance, at.seq, i as u32, &e.crossing());
     }
     let mut paths = vec![[[0; 32]; EXIT_DEPTH]; exits.len()];
     for d in 0..EXIT_DEPTH {
@@ -426,7 +438,7 @@ pub fn header_of(at: &Place, b: &BatchProof, got: &Received, zoda: [u8; 144]) ->
         if d.asset != super::NATIVE {
             return Err(BatchError::Deposits);
         }
-        chain = l1::deposit_link(&HostKeccak256, &chain, b.pre.inbox + i as u64, d.amount, &d.to);
+        chain = l1::deposit_link(&HostKeccak256, &chain, b.pre.inbox + i as u64, d.amount, &d.to, d.kind, &bytes(&d.data()));
     }
     if got.exits.len() > MAX_EXITS {
         return Err(BatchError::Exits);

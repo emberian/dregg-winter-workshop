@@ -15,15 +15,18 @@ asset comes to nothing; that no balance goes below zero; that the transaction wa
 the accounts it touches and pays the exits it names (`owed`); that a mint is registered and of its own asset, and none of
 lamports; that a new account takes no other's place; that the vault holds what leaves.
 
-**A deposit is never in the way** (`Liveness.lean`): `deposit` adds it to a key's account, `credit` to a Solana account or to
-a new one where the place is free, and `refund` pays it back to its own address where another account has the place.
+**What comes from above is never in the way** (`Liveness.lean`): `deposit` adds lamports to a key's account, `credit` to a Solana account or to
+a new one where the place is free, and `refund` gives them back where another account has the place. An entry may be a **call**: a Solana
+message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
+to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead. A batch
+that takes a call in has done one or the other.
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
 is not one the book reads. A leg may instead carry a one-time signature under the account's key, which `sig` checks here
 (`SigOk`). **A run without claims asks nothing further of its verifier.**
 
-The public outputs are the number of actions and the digests of the claims, of the deposits taken in and of the exits.
+The public outputs are the number of actions and the digests of the claims, of the entries taken in and of the exits.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -77,11 +80,41 @@ def evEnd (fee slot : Word) : Dg := ⟨9#64, fee, slot, 0#64⟩
 `digest50("solana-squared.account/v1", 0³², [0], [])`. -/
 def emptyData : Dg := ⟨0x8d0d4daa0a22a69f#64, 0xd2225da9f93fa9ce#64, 0x2963a44310df515a#64, 0x6125b3c4f7c0e17f#64⟩
 
+/-! ### What crosses
+
+One shape goes both ways between a ledger and the one above it: an entry of the queue above, and an exit. -/
+
+/-- `n` lamports for `to`, and what `data` is of, by `kind`. -/
+structure Crossing where
+  to : Dg
+  n : Word
+  kind : Word
+  data : Dg
+  deriving DecidableEq
+
+/-- Lamports alone. -/
+def kValue : Word := 0#64
+/-- A call. Down: a message its signers above sent, which runs as the entry is taken, or goes back. Up: an instruction for a program above. -/
+def kCall : Word := 1#64
+/-- Up only: the entry of the queue numbered in `data`, back to whom it named. -/
+def kBack : Word := 3#64
+
+/-- The data of an entry: who has it back, and the digest of what it carries, zero for lamports alone. -/
+def carried (H : Comp) (back what : Dg) : Dg := H back what
+
+/-- What a batch pays when it gives the entry number `i` of `n` lamports back. -/
+def givenBack (back : Dg) (n i : Word) : Crossing := ⟨back, n, kBack, ⟨i, 0#64, 0#64, 0#64⟩⟩
+
+def Crossing.blocks (tag : Word) (x : Crossing) : List Dg := [x.to, x.data, ⟨tag, x.n, x.kind, 0#64⟩]
+
+/-- The first block of the evidence of a transaction that an entry of the queue ordered: nobody signed it here. -/
+def posted : Dg := ⟨10#64, 0#64, 0#64, 0#64⟩
+
 /-- **The exits a transaction still owes**, as one digest. A transaction's own digest is of its salt, this, and the accounts it
-touches, so whoever signs a leg of it signs who is paid and how much. -/
-def owed (H : Comp) : List (Dg × Word) → Dg
+touches, so whoever signs a leg of it signs who is paid, how much and what for. -/
+def owed (H : Comp) : List Crossing → Dg
   | [] => Dg.zero
-  | (to, n) :: l => H to (H ⟨8#64, n, 0#64, 0#64⟩ (owed H l))
+  | x :: l => H x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ (owed H l)))
 
 /-! ## Movements -/
 
@@ -120,14 +153,14 @@ structure Cx where
   fa : Word
   fv : Word
   op : Word
-  /-- `1` once the execution has a write. -/
+  /-- `1` once the execution has a write; `2` in a call that has none yet, and does not end without. -/
   wr : Word
 
 /-- What one item leaves: claims, deposits taken in, exits. -/
 structure Left where
   claims : List Dg := []
-  deposits : List (Dg × Word) := []
-  exits : List (Dg × Word) := []
+  deposits : List Crossing := []
+  exits : List Crossing := []
   /-- How many actions ended. -/
   acts : Nat := 0
 
@@ -153,12 +186,12 @@ def Put (i : Nat) (v w r r' : Dg) : Prop :=
 inductive Step : Nat → Cx → Left → Cx → Prop where
   | tick (c : Cx) (idle : c.op = 0#64) (room : c.slot + 1#64 ≠ 0#64) :
       Step 4 c { acts := 1 } { c with slot := c.slot + 1#64 }
-  | deposit (c : Cx) (k vk m fl cm pt pt' acc' : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
+  | deposit (c : Cx) (k vk m fl cm pt pt' acc' data : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
       (tag : m.a = tagPlain ∨ m.a = tagFloor) (amount : n.toNat < lim) (paid : PortAdd pt n 0#64 0#64 pt')
       (held : (c.vault + n).toNat < lim)
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt]) (new : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt'])
       (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, m, fl, cm, pt']) c.acc acc') :
-      Step 5 c { deposits := [(k, n)], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
+      Step 5 c { deposits := [⟨k, n, kValue, data⟩], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
   | begin (c : Cx) (tx s pay : Dg) (idle : c.op = 0#64) (hs : Q s pay) (hn : ChainIn H Q Dg.zero [H s pay]) (he : ChainIn H Q Dg.zero [tx]) :
       Step 6 c {} { c with tx, nm := chain H [H s pay], ev := chain H [tx], pay, fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 0#64 }
   | write (c : Cx) (k x m x' m' acc' : Dg) (there : Bool) (fn' fa₁ fv₁ fa' fv' : Word) (first : c.op = 1#64)
@@ -188,12 +221,17 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)] }
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
-  | exit (c : Cx) (to rest : Dg) (n : Word) (opened : c.op ≠ 0#64) (amount : n.toNat < lim) (small : Small (c.fn + n))
-      (held : (c.vault - n).toNat < lim) (hp : Q ⟨8#64, n, 0#64, 0#64⟩ rest ∧ Q to (H ⟨8#64, n, 0#64, 0#64⟩ rest))
-      (owes : c.pay = H to (H ⟨8#64, n, 0#64, 0#64⟩ rest)) (he : ChainIn H Q c.ev [⟨8#64, n, 0#64, 0#64⟩, to]) :
-      Step 9 c { exits := [(to, n)] }
-        { c with vault := c.vault - n, fn := c.fn + n, pay := rest, ev := chainFrom H c.ev [⟨8#64, n, 0#64, 0#64⟩, to] }
-  | finish (c : Cx) (fee : Word) (done' : Dg) (opened : c.op ≠ 0#64) (some_ : c.op = 2#64 ∨ c.wr = 1#64) (amount : fee.toNat < lim)
+  /-- More than a payment only beside evidence, which says what the message asks for; and nothing else gives an entry back. -/
+  | exit (c : Cx) (x : Crossing) (rest : Dg) (opened : c.op ≠ 0#64) (amount : x.n.toNat < lim) (small : Small (c.fn + x.n))
+      (held : (c.vault - x.n).toNat < lim) (told : x.kind = kValue ∨ c.wr = 1#64) (own : x.kind ≠ kBack)
+      (hp : Q ⟨8#64, x.n, x.kind, 0#64⟩ rest ∧ Q x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest) ∧
+        Q x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
+      (owes : c.pay = H x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
+      (he : ChainIn H Q c.ev [⟨8#64, x.n, x.kind, 0#64⟩, x.to, x.data]) :
+      Step 9 c { exits := [x] }
+        { c with vault := c.vault - x.n, fn := c.fn + x.n, pay := rest
+                 ev := chainFrom H c.ev [⟨8#64, x.n, x.kind, 0#64⟩, x.to, x.data] }
+  | finish (c : Cx) (fee : Word) (done' : Dg) (opened : c.op ≠ 0#64) (some_ : c.op = 2#64 ∨ c.wr = 1#64) (ran : c.wr ≠ 2#64) (amount : fee.toNat < lim)
       (native : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
       (paid : c.pay = Dg.zero) (put : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot)) :
       Step 10 c { claims := if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else [], acts := 1 }
@@ -210,16 +248,33 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 11 c { claims := chain H (consentOf vk (chain H (handoverOf k vk' m.b))) ::
           (if m.a = tagFloor then [chain H (floorOf fl vk')] else []), acts := 1 }
         { c with acc := acc', done := done' }
-  | credit (c : Cx) (k x m acc' : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
+  | credit (c : Cx) (k x m acc' data : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
       (amount : n.toNat < lim) (kind : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (fresh : there = false → x = emptyData ∧ m = ⟨1#64, 0#64, 0#64, 0#64⟩)
       (total : (m.b + n).toNat < lim) (held : (c.vault + n).toNat < lim)
       (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩))
       (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc') :
-      Step 12 c { deposits := [(k, n)], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
-  | refund (c : Cx) (k j x m fl cm pt r : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
+      Step 12 c { deposits := [⟨k, n, kValue, data⟩], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
+  | refund (c : Cx) (k j x m fl cm pt r back what : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
       (other : j ≠ k) (leaf : ChainIn H Q Dg.zero [j, x, m, fl, cm, pt])
-      (taken : Put H Q (slotOf k) (chain H [j, x, m, fl, cm, pt]) (chain H [j, x, m, fl, cm, pt]) c.acc r) :
-      Step 13 c { deposits := [(k, n)], exits := [(k, n)], acts := 1 } { c with inbox := c.inbox + 1#64 }
+      (taken : Put H Q (slotOf k) (chain H [j, x, m, fl, cm, pt]) (chain H [j, x, m, fl, cm, pt]) c.acc r)
+      (hd : Q back what) :
+      Step 13 c { deposits := [⟨k, n, kValue, carried H back what⟩], exits := [givenBack back n c.inbox], acts := 1 }
+        { c with inbox := c.inbox + 1#64 }
+  /-- A call is taken: its lamports go to the account that pays for the message, and the message's transaction is open. No other item can
+  come before that transaction's end, and it does not end without evidence of what the message did. -/
+  | call (c : Cx) (k x m acc' back s tx pay : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
+      (amount : n.toNat < lim) (kind : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) (fresh : there = false → x = emptyData ∧ m = ⟨1#64, 0#64, 0#64, 0#64⟩)
+      (total : (m.b + n).toNat < lim) (held : (c.vault + n).toNat < lim)
+      (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩))
+      (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc')
+      (hd : Q back s) (hs : Q s pay) (hn : ChainIn H Q Dg.zero [H s pay]) (he : ChainIn H Q Dg.zero [tx, posted]) :
+      Step 16 c { deposits := [⟨k, n, kCall, carried H back s⟩], acts := 1 }
+        { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n, tx, nm := chain H [H s pay], ev := chain H [tx, posted], pay
+                 fn := 0#64, fa := 0#64, fv := 0#64, op := 1#64, wr := 2#64 }
+  /-- A call that is not run goes back, and nothing else happens. -/
+  | bounce (c : Cx) (k back s : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim) (hd : Q back s) :
+      Step 17 c { deposits := [⟨k, n, kCall, carried H back s⟩], exits := [givenBack back n c.inbox], acts := 1 }
+        { c with inbox := c.inbox + 1#64 }
   | create (c : Cx) (k vk fl cm acc' r : Dg) (floored : Bool) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
       (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
       (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, Dg.zero])
@@ -247,8 +302,8 @@ structure Ac where
   exits : Dg
   acts : Word
 
-def inBlocks (l : List (Dg × Word)) : List Dg := l.flatMap fun x => [x.1, ⟨1#64, x.2, 0#64, 0#64⟩]
-def outBlocks (l : List (Dg × Word)) : List Dg := l.flatMap fun x => [x.1, ⟨2#64, x.2, 0#64, 0#64⟩]
+def inBlocks (l : List Crossing) : List Dg := l.flatMap (Crossing.blocks 1#64)
+def outBlocks (l : List Crossing) : List Dg := l.flatMap (Crossing.blocks 2#64)
 
 /-- The digests after `x`. -/
 def Ac.after (a : Ac) (x : Left) : Ac :=
@@ -605,7 +660,17 @@ def tagM (t : W .u64) : SemM (W .mask) := do
   requireW ok
   pure y
 
-/-- `5`: the record, then `(amount, siblings)`. -/
+/-- What every entry does beside its account: the queue's count, the digest of the entries taken in, the number of actions. -/
+def queueM (c : CW) (k data : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
+  amountM n
+  let inbox ← c.inbox +w one
+  let ok ← neZeroW inbox
+  requireW ok
+  let deposits ← chainM c.deposits [k, data, ⟨one, n, kind, zero⟩]
+  let acts ← c.acts +w one
+  pure (inbox, deposits, acts)
+
+/-- `5`: the record, then `(amount, siblings)`, `_`, the entry's data. -/
 def depositProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -623,15 +688,12 @@ def depositProg : SemM (W .u64) := do
   let old ← hashD head pt
   let new ← hashD head pt'
   let acc ← putM sib k old new c.acc
-  let inbox ← c.inbox +w one
-  let ok ← neZeroW inbox
-  requireW ok
   let vault ← c.vault +w n
   amountM vault
-  let d₁ ← hashD c.deposits k
-  let deposits ← hashD d₁ ⟨one, n, zero, zero⟩
-  let acts ← c.acts +w one
-  let q ← addKW p 14#64
+  let p₇ ← addKW p 14#64
+  let data ← readD p₇
+  let (inbox, deposits, acts) ← queueM c k data n zero zero one
+  let q ← addKW p 16#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
 /-- `6`: the transaction's digest, its salt, what it owes. -/
@@ -793,32 +855,43 @@ def legProg : SemM (W .u64) := do
   let q ← addKW p 18#64
   jumpM q { c with acc, nm, ev, claims, fn, fa := f.1, fv := f.2, op := two }
 
-/-- `9`: the recipient, what the transaction owes after this exit, then `(amount, _)`. -/
+/-- `9`: the recipient, what the transaction owes after this exit, the exit's data, then `(amount, kind)`. -/
 def exitProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
   let zero ← constW 0#64
+  let one ← constW 1#64
   let two ← constW 2#64
+  let three ← constW 3#64
   let ok ← neZeroW c.op
   requireW ok
   let to ← readD p
   let p₁ ← addKW p 2#64
   let pay ← readD p₁
   let p₂ ← addKW p 4#64
-  let (n, _) ← consReadW p₂.toConsPtr
+  let data ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (n, kind) ← consReadW p₃.toConsPtr
   amountM n
+  let value ← kind === zero
+  let wrote ← c.wr === one
+  let told ← value ||w wrote
+  requireW told
+  let back ← kind === three
+  let own ← ~w back
+  requireW own
   let fn ← c.fn +w n
   smallM fn
   let vault ← c.vault -w n
   amountM vault
   let eight ← constW 8#64
-  let o₁ ← hashD ⟨eight, n, zero, zero⟩ pay
-  let o₂ ← hashD to o₁
-  sameD c.pay o₂
-  let ev ← chainM c.ev [⟨eight, n, zero, zero⟩, to]
-  let e₁ ← hashD c.exits to
-  let exits ← hashD e₁ ⟨two, n, zero, zero⟩
-  let q ← addKW p 6#64
+  let o₁ ← hashD ⟨eight, n, kind, zero⟩ pay
+  let o₂ ← hashD data o₁
+  let o₃ ← hashD to o₂
+  sameD c.pay o₃
+  let ev ← chainM c.ev [⟨eight, n, kind, zero⟩, to, data]
+  let exits ← chainM c.exits [to, data, ⟨two, n, kind, zero⟩]
+  let q ← addKW p 8#64
   jumpM q { c with vault, fn, ev, exits, pay }
 
 /-- `10`: `(fee, siblings of the transaction)`. -/
@@ -835,6 +908,9 @@ def finishProg : SemM (W .u64) := do
   let wrote ← c.wr === one
   let ok ← legs ||w wrote
   requireW ok
+  let owes ← c.wr === two
+  let ran ← ~w owes
+  requireW ran
   let (fee, sib) ← consReadW p.toConsPtr
   amountM fee
   let s ← c.fn +w fee
@@ -892,24 +968,9 @@ def upgradeProg : SemM (W .u64) := do
   let q ← addKW p 16#64
   jumpM q { c with acc, done, claims, acts }
 
-/-- What every deposit does beside its account: the queue's count, the digest of the deposits taken in, the number of actions. -/
-def queueM (c : CW) (k : DW) (n zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
-  amountM n
-  let inbox ← c.inbox +w one
-  let ok ← neZeroW inbox
-  requireW ok
-  let d₁ ← hashD c.deposits k
-  let deposits ← hashD d₁ ⟨one, n, zero, zero⟩
-  let acts ← c.acts +w one
-  pure (inbox, deposits, acts)
-
-/-- `12`: the key, data and block of a Solana account; `(amount, siblings)`, `(whether it is there, _)`. Where nothing is, the
-account made is the System program's, without data. -/
-def creditProg : SemM (W .u64) := do
-  let p ← arg0W
-  let c := cw
-  let zero ← constW 0#64
-  let one ← constW 1#64
+/-- Lamports for a Solana account: at `p` its key, data and block, `(amount, siblings)`, `(whether it is there, _)`. Where nothing is, the
+account made is the System program's, without data. What comes back is the key, the amount, the new tree and the new vault. -/
+def creditM (c : CW) (p zero one : W .u64) : SemM (DW × W .u64 × DW × W .u64) := do
   let two ← constW 2#64
   let three ← constW 3#64
   let z : DW := ⟨zero, zero, zero, zero⟩
@@ -941,17 +1002,66 @@ def creditProg : SemM (W .u64) := do
   let acc ← putM sib k old new c.acc
   let vault ← c.vault +w n
   amountM vault
-  let (inbox, deposits, acts) ← queueM c k n zero one
-  let q ← addKW p 8#64
+  pure (k, n, acc, vault)
+
+/-- `12`: the account and the amount as `creditM` reads them; the entry's data. -/
+def creditProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let (k, n, acc, vault) ← creditM c p zero one
+  let p₅ ← addKW p 8#64
+  let data ← readD p₅
+  let (inbox, deposits, acts) ← queueM c k data n zero zero one
+  let q ← addKW p 10#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
-/-- `13`: the key a deposit is for; the record at its place, another key's; `(amount, siblings)`. -/
+/-- `16`: the account and the amount; who has the entry back; the message's salt; its transaction's digest; what that owes. -/
+def callProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let (k, n, acc, vault) ← creditM c p zero one
+  let p₅ ← addKW p 8#64
+  let back ← readD p₅
+  let p₆ ← addKW p 10#64
+  let s ← readD p₆
+  let data ← hashD back s
+  let (inbox, deposits, acts) ← queueM c k data n one zero one
+  let p₇ ← addKW p 12#64
+  let tx ← readD p₇
+  let p₈ ← addKW p 14#64
+  let pay ← readD p₈
+  let salt ← hashD s pay
+  let nm ← hashD z salt
+  let ten ← constW 10#64
+  let ev ← chainM z [tx, ⟨ten, zero, zero, zero⟩]
+  let two ← constW 2#64
+  let q ← addKW p 16#64
+  jumpM q { c with acc, inbox, vault, deposits, acts, tx, nm, ev, pay, fn := zero, fa := zero, fv := zero, op := one, wr := two }
+
+/-- An entry goes back: at `p` who has it, and what it carried. `k` is whom it was for. What comes back is the queue's count, the digests of
+the entries and of the exits, and the number of actions. -/
+def backM (c : CW) (p : W .u64) (k : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × DW × W .u64) := do
+  let two ← constW 2#64
+  let three ← constW 3#64
+  let back ← readD p
+  let p₁ ← addKW p 2#64
+  let what ← readD p₁
+  let data ← hashD back what
+  let (inbox, deposits, acts) ← queueM c k data n kind zero one
+  let exits ← chainM c.exits [back, ⟨c.inbox, zero, zero, zero⟩, ⟨two, n, three, zero⟩]
+  pure (inbox, deposits, exits, acts)
+
+/-- `13`: the key an entry is for; the record at its place, another key's; `(amount, siblings)`, `_`; who has it back; what it carried. -/
 def refundProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
   let zero ← constW 0#64
   let one ← constW 1#64
-  let two ← constW 2#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   requireEqW c.op zero
   let k ← readD p
@@ -970,10 +1080,24 @@ def refundProg : SemM (W .u64) := do
   requireW ne
   let leaf ← chainM z [j, x, m, fl, cm, pt]
   let _ ← putM sib k leaf leaf c.acc
-  let (inbox, deposits, acts) ← queueM c k n zero one
-  let x₁ ← hashD c.exits k
-  let exits ← hashD x₁ ⟨two, n, zero, zero⟩
-  let q ← addKW p 16#64
+  let p₃ ← addKW p 16#64
+  let (inbox, deposits, exits, acts) ← backM c p₃ k n zero zero one
+  let q ← addKW p 20#64
+  jumpM q { c with inbox, deposits, exits, acts }
+
+/-- `17`: whom a call was for; who has it back; the message's salt; `(amount, _)`. -/
+def bounceProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 6#64
+  let (n, _) ← consReadW p₁.toConsPtr
+  let p₂ ← addKW p 2#64
+  let (inbox, deposits, exits, acts) ← backM c p₂ k n one zero one
+  let q ← addKW p 8#64
   jumpM q { c with inbox, deposits, exits, acts }
 
 /-- `14`: the address; its key; its floor; its commitment; `(siblings of the place, of the key in the registry)`,
@@ -1076,14 +1200,16 @@ def creditSrc : SemSrc := SemM.regionC 12 "ssq_credit" 1 ncarry creditProg
 def refundSrc : SemSrc := SemM.regionC 13 "ssq_refund" 1 ncarry refundProg
 def createSrc : SemSrc := SemM.regionC 14 "ssq_create" 1 ncarry createProg
 def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
+def callSrc : SemSrc := SemM.regionC 16 "ssq_call" 1 ncarry callProg
+def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v2"
+  name := "solana_squared_step_v3"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc]
+    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

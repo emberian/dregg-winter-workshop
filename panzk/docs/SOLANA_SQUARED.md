@@ -5,7 +5,7 @@ An instance can be an account of another instance. The engine is `panzk_zkvm::so
 instruction family of `solana-squared-sbf`, and what the two agree on is `dsig_solana_wire::bridge_vault`.
 
 `solana_squared` runs all of it in one process, with fixed keys and the L1 program in LiteSVM: a demonstration. The network is
-`panzk/crates/solana-squared-node`, where each role is a process with its own key and log (section 6).
+`panzk/crates/solana-squared-node`, where each role is a process with its own key and log (section 7).
 
 ## 1. Build and run
 
@@ -90,7 +90,7 @@ What is refused, each with a batch whose own proof is good, because a batch's pr
 | A payment under v1 after the upgrade | the account has another key |
 
 All of these are the committee's refusals. L1 then gets one signature of four and does not settle. L1 does not check these claims
-itself: this vault trusts its quorum to have done it (section 5).
+itself: this vault trusts its quorum to have done it (section 6).
 
 **The same without trust in the committee** is a vault whose instance names a *checker of floors* (`StepChain::floors`, `vault::Checker`): the key
 under which L1 checks proofs of the `.zolean` book, the environment's root and the ids the statement is written with. There L1 establishes each
@@ -134,13 +134,46 @@ signs, so the header cannot commit to something else. Who holds the data has eve
 **A span** (`step::span`) is consecutive batches settled on L1 by one proof. Their tapes one after another are one tape, and its run is from the
 first batch's root to the last's, with one digest each for all their claims, deposits and exits. L1 sees one batch, under one header.
 
-## 4. The roles
+## 4. What crosses between Solana and the ledger
+
+One shape goes both ways (`ledger_run::Crossing`, Lean `Crossing`): lamports, for whom, a kind, and the digest of what comes along.
+
+| | Down: an entry of the vault's queue | Up: an exit of a settled batch |
+|---|---|---|
+| Lamports (kind 0) | `DEPOSIT` | `CLAIM` pays the address it names |
+| A call (kind 1) | `POST`: a Solana message. Whoever signs the instruction signs the message, as the same address below; a program signs by invoking `POST` | `INVOKE`: the instruction the exit names, signed for the account that asked by the address `[SSQCALLR, vault, account]` |
+| Given back (kind 3) | | `CLAIM` pays whom the entry named, by the entry's number |
+
+* **A message runs as it is taken in.** The batch that takes a call either runs its message as the next transaction, with evidence that says it was ordered
+  above and not signed here, or gives the lamports back (Lean `calls_answered`). That one was given back which could have run is
+  for the committee to refuse; L1 sees that it went back, and no lamports are lost either way.
+* **In time.** A vault has a window (`V_WINDOW`). No batch settles that leaves behind an entry older than that. So an entry made in slot `t` is taken in, or can
+  be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`taken_or_returned`).
+* **Once.** An exit has one bit in its batch's record. A call that its program refuses has not happened, and waits. Whoever sends `INVOKE` pays for its compute.
+* **Who is calling.** The vault signs no call itself, because it owns the operator's bond. A program that has never heard of the ledger sees an ordinary signature
+  of an address that only that account below can have used. One that wants more asks to be told: the batch, the exit's number, the lamports and the
+  account follow the instruction's data (`bridge_vault::ORIGIN`).
+* **Reading.** `READ` takes a path under the settled root and returns, as return data, the record of an account or the salt of a message that ran (`read_true`,
+  `ran_true`). Any program can invoke it.
+* **Between a promise and a settlement** a program on Solana may assume nothing: the vault has no root for it to read against yet. What the operator's promise is worth is
+  its bond.
+
+An instance below this ledger has the same boundary with nothing left waiting (`below_is_a_port`): the parent's transaction that makes the entries settles
+the batch that takes them. The bridge's instruction there takes lamports (0) or a message (3), and a message may itself carry one for an instance further down.
+
+`solana-squared-caller-sbf` is a small program that does all three, and `solana_squared_e2e` `calls::` runs it.
+
+**Not there yet.** The network of section 7 runs no Solana programs, so it gives every message back. No room of L1's proof check (section 6) has a place
+for a call or for an entry given back. So a vault that names a step ledger settles one given back by its own run of the batch, and none that ran; a vault of the first kind settles either. An instance cannot call a program of its parent; it pays
+accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run.
+
+## 5. The roles
 
 | Role | Holds | Does | Can do wrong, and what then |
 |---|---|---|---|
 | **User** | A Solana key, or any verifier key: hashes (`step::Keys`), Ed25519, a circuit, a quorum of ML-DSA-65 devices, a treasury's, a gate's | Deposits on L1 (`DEPOSIT`), signs or proves legs, claims exits (`CLAIM`) | Nothing about its own state mints anything: the kernel balances every action |
 | **Sequencer** (operator) | The lease on the next batch, and a `$DREGG` bond (`BOND`, `UNBOND`, `RELEASE`) | Orders actions, proves the batch, publishes its data, settles | Two promises of one number, or a lapsed lease: the whole bond goes, 90% burnt and 10% to the finder. It can leave a user out of a batch |
-| **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`) | A dishonest quorum can settle a false batch in a vault of the first kind (section 5) and can withhold data in any |
+| **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`) | A dishonest quorum can settle a false batch in a vault of the first kind (section 6) and can withhold data in any |
 | **Watchtower** (anybody) | Signed promises it has seen | `SLASH_EQUIVOCATION`, `SLASH_LEASE`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
 | **Light client** | One roster it trusts | Follows hand-offs, checks a certificate, samples 144 bytes' worth of data, opens one account | It takes the batch's execution from the committee |
 | **Child instance** | An account of its parent, whose commitment is the child's state | Settles its batch in a leg: one proof, or its actions run again | It takes no more than its port, whatever it proves |
@@ -159,7 +192,7 @@ the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CL
 the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1, also after the operator's
 lease has lapsed. No node makes this exit yet, and the fees the kernel collects cannot be drawn to fund it.
 
-## 5. The two kinds of vault
+## 6. The two kinds of vault
 
 | | Names no step ledger | Names a step ledger (`V_EXECUTION`) |
 |---|---|---|
@@ -174,7 +207,7 @@ lease has lapsed. No node makes this exit yet, and the fees the kernel collects 
 L1's own check of claims, a treasury's among them, spans, and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`, `ssq34-*`), not by
 this program.
 
-## 6. The network
+## 7. The network
 
 `panzk/crates/solana-squared-node` has two programs: `solana-squared`, which makes a network's keys and runs its processes, and
 `solana-squared-node`, which is one node.
@@ -204,7 +237,7 @@ killed starts again from it and answers as it did. A record that was half writte
 
 **L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
 the same calls and one more that moves its clock. `--execution` says what the vault asks of a batch: `committee-fast-path` or `step-ledger-run`,
-the two kinds of section 5.
+the two kinds of section 6.
 
 **Between nodes** (`net.rs`). A message is a `POST /peer`, and what the receiver has to say to it at once comes back in the answer. So a prover
 needs no address: it asks for work. `auth_token` in a node's configuration, one for the whole network, keeps others from that endpoint;
@@ -241,7 +274,7 @@ nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L
 or a proof of each batch does not settle one with claims from this network. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
 of a public pool and of shielded notes have no holder it knows. So `keygen` gives a vault that can be wound out neither.
 
-## 7. Lean and Rust
+## 8. Lean and Rust
 
 | Theorem | Says | Rust |
 |---|---|---|
@@ -257,6 +290,7 @@ of a public pool and of shielded notes have no holder it knows. So `keygen` give
 | `FractalSolanaSquared.honest_sequencer_never_slashed`, `lease_lapse_opens_proving`, `capacity_law_on_burn` | The judge convicts an honest operator only by a forgery; after the deadline anybody proves; value at risk against the bond | `operator.rs`, `bridge.rs` |
 | `SolanaSquaredBook/L1Claims.corrupt_committee_cannot_settle_unverified_claim`, `WindOut.windout_solvent`, `no_permanent_lock_under_dead_committee` | In a vault that names a step ledger: no quorum settles a claim L1 has not established; a frozen vault has the lamports of everybody, and each move that pays them out needs neither the committee nor the operator | `claim_run.rs`, `wind_out.rs`, `bridge.rs` |
 | `WindOut.who_could_move_it_can_leave`, `unread_key_never_moves`, `frozen_treasury_keeps_its_floor`, `treasury_has_a_next_update` | Whoever could take lamports out of an account by a leg on L1 can take as many out of the frozen vault; an account whose key L1 does not read moved in neither; a treasury is paid by updates no larger than its floor lets one be, and has a next one from every count | `wind_out.rs`, `bridge.rs` |
+| `SolanaSquaredBook/Pays.calls_answered`, `Boundary.taken_or_returned`, `port_once`, `read_true`, `ran_true`, `below_is_a_port` | Section 4 | `bridge.rs` `post`, `invoke`, `read`, `settle`; `Batch::call`, `Batch::bounce` |
 | `SolanaSquaredBook/BatchSpan.span_is_one_run`, `span_settles_on_l1` | Batches one after another are one run of the book; one proof settles them, and the kernel goes through each one's root. A batch's claims or exits left out do not settle | `step/span.rs` |
 | `SolanaSquaredBook/OrderFill.records_agree`, `filled_is_delivered`, `expired_is_not_delivered`, `solver_takes_nothing_back` | An order from another chain has one record: filled, and its deposit is in the queue as its terms say, or expired, and it never is; a frozen vault gives the deposit to whom the terms name | `vault_order.rs`, `order.rs` |
 | `Dreggference/Evm/OrderEscrow.escrow_outcome`, `vouch_said` | Of the EVM escrow's bytes: a call that finishes funds a new order with its amount, or closes a funded one and pays once, by a record its gate knows; the members' gate knows what `t` of them sent | `evm-order-escrow` |

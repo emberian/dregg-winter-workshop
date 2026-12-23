@@ -8,7 +8,7 @@ pinocchio::nostd_panic_handler!();
 #[cfg(target_os = "solana")]
 pinocchio::no_allocator!();
 #[cfg(target_os = "solana")]
-pinocchio::program_entrypoint!(program::process, 12);
+pinocchio::program_entrypoint!(program::process, 24);
 
 pub use dsig_solana_wire::*;
 

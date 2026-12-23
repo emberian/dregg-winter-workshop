@@ -60,7 +60,7 @@ theorem concrete_tiled_hiding_settles
     (W : Nat → Nat) (hW : ∀ x, W x < 2^64)
     (Q : List R → R → Bool) (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
-    (cs : List (Co R (List R))) (a : Params) (inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (cs : List (Co R (List R))) (a : Params) (inst post : Dg) (n : Word) (ds es : List Crossing)
     (bank : Nat → R) (A : List R → Adv R) (s : L2State) (good : Good s)
     (reg : RegisteredMints turbo s) (deposits : List Deposit) :
     let G := HiddenTiled.tiledGeom solanaSquaredStepBook sh logK
@@ -69,10 +69,10 @@ theorem concrete_tiled_hiding_settles
     let D := settlementAsked T s ds es
     let cfg := bookCfg turbo D deposits
     ShapeOk G T → StatementOk sh lv → ConcreteBatchRuns cs node sh logK lv W a p →
-    NextDeposits cfg s.inbox ds →
+    NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D (rootOf turbo s) inst post x ∧ x.claims = [] ∧ x.deposits = ds ∧ x.exits = es ∧
       applyAll cfg (sigBackend turbo D inst) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native,e.2.toNat)) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T (rowBound G sh lv a p)) bank A := by
   intro G T p D cfg hsh ok runs
   exact tiled_hiding_settles S hS h2 sh logK W hW Q hQ node h0 h1 hnd cs _ inst post n ds es bank A s good reg
@@ -85,7 +85,7 @@ theorem concrete_hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Confi
     (W : Nat → Nat) (hW : ∀ x, W x < 2^64)
     (Q : List R → R → Bool) (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
-    (cs : List (Co R (List R))) (a : Params) (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (cs : List (Co R (List R))) (a : Params) (pre inst post : Dg) (n : Word) (ds es : List Crossing)
     (bundle : List (Discharge P)) (bank : Nat → R) (A : List R → Adv R) :
     let G := HiddenTiled.tiledGeom solanaSquaredStepBook sh logK
     let T := readTrace G solanaSquaredStepBook sh W
@@ -96,10 +96,10 @@ theorem concrete_hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Confi
     bundle.all (Discharge.ok (H := turbo) be) = true → (∀ d ∈ bundle, d.Hashed turbo D inst) →
     ChainIn turbo D Dg.zero (bundle.map (Discharge.claim turbo inst)) →
     ChainIn turbo D Dg.zero (inBlocks ds) → ChainIn turbo D Dg.zero (outBlocks es) →
-    ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits cfg s.inbox ds →
+    ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D pre inst post x ∧ x.claims = bundle.map (Discharge.claim turbo inst) ∧
       x.deposits = ds ∧ x.exits = es ∧ applyAll cfg be s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native,e.2.toNat)) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T (rowBound G sh lv a p)) bank A := by
   intro G T p D hsh ok runs
   exact hiding_settles_with_claims S hS h2 G sh W hW hsh (HiddenTiled.step_apart sh logK W).1 Q hQ

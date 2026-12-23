@@ -31,6 +31,7 @@
 //! note's (Lean `bornOk`), so a spend cannot skip the block where its note was spent before (Lean `late_born_double_spend`), and
 //! all spends at one epoch open the same blocks, which says nothing of a note's age.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -424,7 +425,7 @@ impl Buy {
 /// What a transaction's digest is of, but for its salt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
-    pub exits: Vec<(Root, u64)>,
+    pub exits: Vec<Crossing>,
     pub keys: Vec<Root>,
 }
 
@@ -555,7 +556,7 @@ impl Op {
                 [0, got]
             }
             Op::Exit { spend, to, lamports, fee, salt } => {
-                let only = Opening { exits: vec![(*to, *lamports)], keys: vec![short(&st.key)] };
+                let only = Opening { exits: vec![Crossing::value(*to, *lamports)], keys: vec![short(&st.key)] };
                 if !only.opens(&st.tx, salt) {
                     return Err("the transaction pays somebody else".into());
                 }

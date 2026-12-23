@@ -77,14 +77,14 @@ theorem Covers.state {s : L2State} (reg : RegisteredMints H s) (h : Covers Q (st
   simpa only [mintInputs, eq] using hab
 
 /-- An explicit collision domain for this proof, state and pair of public lists. -/
-def settlementInputs (T : Trace) (s : L2State) (ds es : List (Dg × Word)) : Queries :=
+def settlementInputs (T : Trace) (s : L2State) (ds es : List Crossing) : Queries :=
   blocks T ++ (stateInputs turbo s ++
     (chainInputs turbo Dg.zero (inBlocks ds) ++ chainInputs turbo Dg.zero (outBlocks es)))
 
-def settlementAsked (T : Trace) (s : L2State) (ds es : List (Dg × Word)) : Asked :=
+def settlementAsked (T : Trace) (s : L2State) (ds es : List Crossing) : Asked :=
   fun a b => (a,b) ∈ settlementInputs T s ds es
 
-theorem settlement_coverage (T : Trace) (s : L2State) (reg : RegisteredMints turbo s) (ds es : List (Dg × Word)) :
+theorem settlement_coverage (T : Trace) (s : L2State) (reg : RegisteredMints turbo s) (ds es : List Crossing) :
     let D := settlementAsked T s ds es
     (∀ a b, asked T a b → D a b) ∧ StateIn turbo D s ∧ RootIn turbo D s ∧
       ChainIn turbo D Dg.zero (inBlocks ds) ∧ ChainIn turbo D Dg.zero (outBlocks es) := by
@@ -105,7 +105,7 @@ theorem tiled_hiding_settles {R : Type} [LawfulField R] [DecidableEq R]
     (W : Nat → Nat) (hW : ∀ x, W x < 2 ^ 64)
     (Qopen : List R → R → Bool) (hQ : ∀ x e, Qopen x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
-    (cs : List (Co R (List R))) (rows : Nat) (inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (cs : List (Co R (List R))) (rows : Nat) (inst post : Dg) (n : Word) (ds es : List Crossing)
     (bank : Nat → R) (A : List R → Adv R) (s : L2State) (good : Good s)
     (reg : RegisteredMints turbo s) (deposits : List Deposit) :
     let G := HiddenTiled.tiledGeom solanaSquaredStepBook sh logK
@@ -113,10 +113,10 @@ theorem tiled_hiding_settles {R : Type} [LawfulField R] [DecidableEq R]
     let D := settlementAsked T s ds es
     let cfg := bookCfg turbo D deposits
     ShapeOk G T → BookRuns cs node G solanaSquaredStepBook T →
-    BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es Dg.zero → NextDeposits cfg s.inbox ds →
+    BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es Dg.zero → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D (rootOf turbo s) inst post x ∧ x.claims = [] ∧ x.deposits = ds ∧ x.exits = es ∧
       applyAll cfg (sigBackend turbo D inst) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
     Broken turbo D ∨ Few S Qopen cs (totalBound R G T rows) bank A := by
   intro G T D cfg hsh runs checks nd
   by_cases few : Few S Qopen cs (totalBound R G T rows) bank A

@@ -76,7 +76,8 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
     let s = l.observe_vault().unwrap();
     let at = s.place(vault).unwrap();
     let inbox_chain = s.pending_deposits.iter().fold(s.inbox_chain, |c, d| {
-        vault::deposit_link(&HostKeccak256, &c, d.index, d.amount, &d.to_deposit().unwrap().to)
+        let e = d.to_deposit().unwrap();
+        vault::deposit_link(&HostKeccak256, &c, d.index, d.amount, &e.to, e.kind, &dsig_solana_wire::ledger_run::bytes(&e.data()))
     });
     Header {
         instance: vault,
@@ -87,7 +88,7 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
         zoda: publish(b"the batch's items").unwrap().0,
         inbox: s.deposits_total_count,
         inbox_chain,
-        exits_root: exit_tree(&at, exits).0,
+        exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
     }
 }
@@ -128,7 +129,7 @@ fn a_committee_vault_over_http() {
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
     // Two exits: one to an account that is not there, of less than an account's rent.
-    let exits = [Exit { recipient: [0xE0; 32], amount: 100 }, Exit { recipient: [0xE1; 32], amount: 2_000_000 }];
+    let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000)];
     let h = next(&l, vault, [9; 50], &exits);
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]), true)), "a quorum of 3");
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), false)), DENIED);
@@ -275,7 +276,7 @@ fn step_net(execution: impl FnOnce(&NetworkManifest) -> L1ExecutionKind) -> (Net
 fn batch(m: &NetworkManifest, ledger: &Ledger, keys: &[Keys; 2], to: &Address) -> Batch {
     let mut b = Batch::new(m.step_chain().unwrap().instance(), ledger);
     b.deposit(root_of(&A), 20_000_000).unwrap();
-    for (salt, moves, exits) in [(1, vec![(0, -1_000), (1, 1_000)], vec![]), (2, vec![(0, -1_000_000)], vec![(root_of(to), 1_000_000)])] {
+    for (salt, moves, exits) in [(1, vec![(0, -1_000), (1, 1_000)], vec![]), (2, vec![(0, -1_000_000)], vec![Crossing::value(root_of(to), 1_000_000)])] {
         let salt = [salt, 7, 0, 0];
         let key = |i: usize| root_of(&[A, B][i]);
         let tx = tx_of(&salt, &exits, moves.iter().map(|m| key(m.0)));
@@ -360,7 +361,7 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
     l.deposit(20_000_000, &solana_key(&A), None).unwrap();
-    let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
+    let exits = [Exit::pay([0xE1; 32], 1_000_000)];
     let b = batch(&n.manifest, &ledger, &keys, &exits[0].recipient);
     let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
     let run = |h: &Header| L1Action::SettleLedgerRun {
@@ -383,7 +384,7 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
 fn a_vault_that_checks_proofs_settles_by_one() {
     let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), "small").unwrap();
     let counts = ROOMS[0].1.counts().unwrap();
-    let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
+    let exits = [Exit::pay([0xE1; 32], 1_000_000)];
     // The key names the vault, so the proof is made before there is one.
     let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
@@ -405,8 +406,8 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         vk_words: vk_words.clone(),
         book_words: programs.book.clone(),
         proof_words: proof_words.to_vec(),
-        deposits: vec![(root_of(&A), 20_000_000)],
-        exits: vec![(root_of(&exits[0].recipient), 1_000_000)],
+        deposits: vec![panzk_zkvm::solana_squared::Deposit::value(20_000_000, panzk_zkvm::solana_squared::solana_key(&A)).crossing().unwrap()],
+        exits: vec![exits[0].crossing()],
     };
     refused(l.execute_action(&by_proof(&Header { post_state: [9; 50], ..h }, &proof_words)), DENIED);
     let mut bad = proof_words.clone();

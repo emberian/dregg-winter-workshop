@@ -143,7 +143,7 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
     let genesis = node.state.commitment();
 
     // --- Signatures in the legs ---
-    let mut p = node.propose(&w, vec![Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&addr(&alice)) }]);
+    let mut p = node.propose(&w, vec![Deposit::value(1_000_000, solana_key(&addr(&alice)))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
     p.act(Action::Create { key: solana_key(&WALLET), vk, floor: None, commitment: [1; 50], admission: None }).unwrap();

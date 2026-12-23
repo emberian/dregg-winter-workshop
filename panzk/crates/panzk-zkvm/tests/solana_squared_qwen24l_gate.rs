@@ -14,6 +14,7 @@ use std::time::Instant;
 use dreggference_qwen_verify::WeightModelRoot24L;
 use dreggference_qwen_verify::claim::{Ruling, Screen, evm_address, uint};
 use dsig_binfield::BinZkProfile;
+use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 use panzk_zkvm::sbpf_zk_exec::cpi::{Programs, Reserved};
@@ -151,8 +152,8 @@ impl Run {
     fn leg(&mut self, m: &Move, after: &Gate, exits: &[(Address, u64)]) -> (Transaction, Proof) {
         self.salt += 1;
         let (salt, key) = ([self.salt, 0, 0, 0], key_of(&gate_at()));
-        let exits: Vec<(Root, u64)> = exits.iter().map(|(to, n)| (key_of(to), *n)).collect();
-        let moves = Moves::lamports(-(exits.iter().map(|e| e.1).sum::<u64>() as i64));
+        let exits: Vec<Crossing> = exits.iter().map(|(to, n)| Crossing::value(key_of(to), *n)).collect();
+        let moves = Moves::lamports(-(exits.iter().map(|e| e.n).sum::<u64>() as i64));
         let commitment = short(&after.commitment());
         let usage = self.b.leg_digest(&tx_of(&salt, &exits, [key].into_iter()), &key, &commitment, &moves).unwrap();
         let approval = approve(&self.k.key, m, &panzk_zkvm::solana_squared::step::wide(&usage));
@@ -275,9 +276,9 @@ fn settles_at(profile: BinZkProfile) {
     let (z, after) = b.prove(profile, [5; 32]).unwrap();
     println!("{profile:?}: proved in {:?}: {} bytes, {} actions", t.elapsed(), z.proof.byte_len(), z.acts);
     let bundle = ClaimBundle { proofs, pq: None };
-    let deposit = [Deposit { asset: NATIVE, amount: DEPOSIT, to: solana_key(&FUNDER) }];
+    let deposit = [Deposit::value(DEPOSIT, solana_key(&FUNDER))];
     let settles = |to: Address, amount: u64, bundle: &ClaimBundle| {
-        of.verify(&k.world, &from.commitment(), &after.commitment(), &deposit, &[Exit { recipient: to, amount }], &z, bundle)
+        of.verify(&k.world, &from.commitment(), &after.commitment(), &deposit, &[Exit::pay(to, amount)], &z, bundle)
     };
     let t = Instant::now();
     settles(regular(), 2 * COIN, &bundle).expect("the batch settles");
@@ -352,7 +353,7 @@ fn a_gate_pays_alone() {
     r.ordinary();
     let settle = Move::Settle { id: 1, evidence: SAFE.to_vec() };
     let (after, flow) = r.step(&settle).unwrap();
-    let (key, exits) = (key_of(&gate_at()), [(key_of(&regular()), 2 * COIN)]);
+    let (key, exits) = (key_of(&gate_at()), [Crossing::value(key_of(&regular()), 2 * COIN)]);
     let tx = |keys: &[Root]| tx_of(&[99, 0, 0, 0], &exits, keys.iter().copied());
     let v = r.b.ledger().get(&key).unwrap().as_vk().unwrap().clone();
     let claim = |tx| Claim::Leg {
@@ -564,7 +565,7 @@ fn a_kernel_ledger_pays_by_its_message() {
     let empty = AccountInfoSnapshot { pubkey: carrier, lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };
     let mut n = Node::new(&world, chain, vec![empty]).unwrap();
     let pre = n.state.commitment();
-    let mut p = n.propose(&world, vec![Deposit { asset: NATIVE, amount: 2_000 * COIN, to: solana_key(&carrier) }]);
+    let mut p = n.propose(&world, vec![Deposit::value(2_000 * COIN, solana_key(&carrier))]);
     let at = Place { ledger: ledger_name(), gate: gate_at() };
     let (vk, gate) = (VkDesc::QwenGate(key.clone()).digest(), Gate::new(config, vec![regular()]));
     p.act(Action::Deposit).unwrap();
@@ -597,7 +598,7 @@ fn a_kernel_ledger_pays_by_its_message() {
     run(&gate, settle, exit(regular(), 2 * COIN)).unwrap();
     let batch = p.finish();
     let got = receive(&world, &world.chains[&chain], &batch, &pre).unwrap();
-    assert_eq!(got.exits, [Exit { recipient: regular(), amount: 2 * COIN }]);
+    assert_eq!(got.exits, [Exit::pay(regular(), 2 * COIN)]);
     let held = |s: &panzk_zkvm::solana_squared::State| s.accounts.get(&solana_key(&gate_at())).unwrap().map(Account::holds);
     assert_eq!(net(&held(&got.post).unwrap(), NATIVE), 998 * COIN as i128);
 }

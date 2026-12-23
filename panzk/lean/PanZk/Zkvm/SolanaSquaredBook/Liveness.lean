@@ -104,8 +104,8 @@ theorem backed_stays {P : Type} {cfg : Config} {be : Backend P} {acts : List (Ac
 
 /-- **The next deposit is an item**, wherever it goes. -/
 theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.op = 0#64) (backed : Backed s) (room : c.inbox + 1#64 ≠ 0#64)
-    (k : Dg) {n : Word} (amount : n.toNat < lim) (held : c.vault.toNat + n.toNat < lim) :
-    ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [(k, n)] ∧ c'.op = 0#64 ∧
+    (k back what : Dg) {n : Word} (amount : n.toNat < lim) (held : c.vault.toNat + n.toNat < lim) :
+    ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [⟨k, n, kValue, carried H back what⟩] ∧ c'.op = 0#64 ∧
       c'.inbox = c.inbox + 1#64 := by
   have a₁ := lt_lim h.vault.2
   have a₂ := lt_lim amount
@@ -128,7 +128,7 @@ theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
     have leaf : accLeaf H s.accounts (slotOf k) = Dg.zero := by unfold accLeaf; rw [f]
     obtain ⟨r', p⟩ := put_of (accLeaf H s.accounts) k (chain H (solRec k emptyData ⟨1#64, 0#64 + n, 0#64, 0#64⟩))
     rw [leaf, ← hacc] at p
-    exact ⟨12, _, _, .inr (.inl rfl), .credit c k emptyData ⟨1#64, 0#64, 0#64, 0#64⟩ r' false n idle room amount (.inl rfl)
+    exact ⟨12, _, _, .inr (.inl rfl), .credit c k emptyData ⟨1#64, 0#64, 0#64, 0#64⟩ r' (carried H back what) false n idle room amount (.inl rfl)
       (fun _ => ⟨rfl, rfl⟩) (by rw [BitVec.zero_add]; exact amount) hv (chainIn_all _ _) (chainIn_all _ _) p, rfl, idle, rfl⟩
   | some e =>
     obtain ⟨j, a⟩ := e
@@ -138,25 +138,25 @@ theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
     have le := all _ m
     simp only at g le
     -- A record of another address: paid back.
-    have back : ∀ {x m' fl cm pt : Dg}, enc j a = [nar j, x, m', fl, cm, pt] → nar j ≠ k →
-        ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [(k, n)] ∧ c'.op = 0#64 ∧
+    have away : ∀ {x m' fl cm pt : Dg}, enc j a = [nar j, x, m', fl, cm, pt] → nar j ≠ k →
+        ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [⟨k, n, kValue, carried H back what⟩] ∧ c'.op = 0#64 ∧
           c'.inbox = c.inbox + 1#64 := by
       intro x m' fl cm pt e ne
       obtain ⟨r', p⟩ := put_of (accLeaf H s.accounts) k (accLeaf H s.accounts (slotOf k))
       rw [leaf, e, ← hacc] at p
-      exact ⟨13, _, _, .inr (.inr rfl), .refund c k (nar j) x m' fl cm pt r' n idle room amount ne (chainIn_all _ _) p, rfl, idle, rfl⟩
+      exact ⟨13, _, _, .inr (.inr rfl), .refund c k (nar j) x m' fl cm pt r' back what n idle room amount ne (chainIn_all _ _) p trivial, rfl, idle, rfl⟩
     -- A Solana account or a mint.
     have sol : ∀ {x m' : Dg}, enc j a = solRec (nar j) x m' → (m'.a = 1#64 ∨ m'.a = 2#64 ∨ m'.a = 3#64) → m'.b.toNat ≤ c.vault.toNat →
-        ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [(k, n)] ∧ c'.op = 0#64 ∧
+        ∃ (q : Nat) (x : Left) (c' : Cx), (q = 5 ∨ q = 12 ∨ q = 13) ∧ Step H All q c x c' ∧ x.deposits = [⟨k, n, kValue, carried H back what⟩] ∧ c'.op = 0#64 ∧
           c'.inbox = c.inbox + 1#64 := by
       intro x m' e kind le
       by_cases ek : nar j = k
       · rw [ek] at e
         obtain ⟨r', p⟩ := put_of (accLeaf H s.accounts) k (chain H (solRec k x ⟨m'.a, m'.b + n, m'.c, m'.d⟩))
         rw [leaf, e, ← hacc] at p
-        exact ⟨12, _, _, .inr (.inl rfl), .credit c k x m' r' true n idle room amount kind (fun t => by cases t) (sum _ le) hv
+        exact ⟨12, _, _, .inr (.inl rfl), .credit c k x m' r' (carried H back what) true n idle room amount kind (fun t => by cases t) (sum _ le) hv
           (chainIn_all _ _) (chainIn_all _ _) p, rfl, idle, rfl⟩
-      · exact back e ek
+      · exact away e ek
     cases g with
     | svm l x hl =>
       refine sol (x := nar x) (m' := ⟨1#64, w64 l, 0#64, 0#64⟩) rfl (.inl rfl) ?_
@@ -197,25 +197,30 @@ theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.
         obtain ⟨r', p⟩ := put_of (accLeaf H s.accounts) k (chain H [k, nar v.vk, m', (v.floor.map nar).getD Dg.zero, nar v.commitment, pt'])
         rw [leaf, ← hacc] at p
         simp only [enc, ek] at p
-        exact ⟨5, _, _, .inl rfl, .deposit c k (nar v.vk) m' ((v.floor.map nar).getD Dg.zero) (nar v.commitment) (portW v.port) pt' r' n idle room tag
+        exact ⟨5, _, _, .inl rfl, .deposit c k (nar v.vk) m' ((v.floor.map nar).getD Dg.zero) (nar v.commitment) (portW v.port) pt' r' (carried H back what) n idle room tag
           amount paid hv (chainIn_all _ _) (chainIn_all _ _) p, rfl, idle, rfl⟩
-      · exact back rfl ek
+      · exact away rfl ek
+
+/-- **Nor is a call**, whoever sent it and whatever its message is: it can go back. -/
+theorem call_never_blocks {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (k back s : Dg) {n : Word} (amount : n.toNat < lim) :
+    ∃ x, Step H All 17 c x { c with inbox := c.inbox + 1#64 } ∧ x.deposits = [⟨k, n, kCall, carried H back s⟩] ∧
+      x.exits = [givenBack back n c.inbox] ∧ x.claims = [] := ⟨_, .bounce c k back s n idle room amount trivial, rfl, rfl, rfl⟩
 
 /-- **A deposit made to be in the way is paid back**: with an account of another address at the place of `k`, the book takes the
-deposit to `k` and pays it to `k` above. That address's account, and every other, is as it was. -/
+deposit to `k` and pays it back above, to whom it names. That address's account, and every other, is as it was. -/
 #tooth tooth_a_griefing_deposit_is_paid_back : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 13 c x c' →
-    ∃ k n, x.deposits = [(k, n)] ∧ x.exits = [(k, n)] ∧ x.claims = [] ∧ c'.acc = c.acc ∧ c'.vault = c.vault ∧ c'.inbox = c.inbox + 1#64 ∧
+    ∃ k n back what, x.deposits = [⟨k, n, kValue, carried H back what⟩] ∧ x.exits = [givenBack back n c.inbox] ∧ x.claims = [] ∧ c'.acc = c.acc ∧ c'.vault = c.vault ∧ c'.inbox = c.inbox + 1#64 ∧
       get (wide k) s.accounts = none ∧ ∃ e ∈ s.accounts, e.1 ≠ wide k ∧ slot e.1 = slotOf k := by
   intro nb c c' x s h step
   cases step with
-  | refund _ k j y m fl cm pt r n idle room amount other leaf taken =>
+  | refund _ k j y m fl cm pt r back what n idle room amount other leaf taken _ =>
     obtain ⟨sibs, hl, p, p'⟩ := taken
     have ht := h.within.ledger.tree
     have hr := h.acc
     rw [← hl] at ht hr
     obtain ⟨⟨e, me, ej, pl⟩, none_⟩ := taken_by nb h.good.ledger h.within.ledger.records leaf rfl (path_opens nb ht p p' hr).2.1.symm
-    exact ⟨k, n, rfl, rfl, rfl, rfl, rfl, rfl, none_ other, e, me, fun q => other (wide_inj (ej.symm.trans q)), pl⟩
+    exact ⟨k, n, back, what, rfl, rfl, rfl, rfl, rfl, rfl, none_ other, e, me, fun q => other (wide_inj (ej.symm.trans q)), pl⟩
 
-#assert_std_axioms path_of put_of lamports_le backed_stays deposit_never_blocks tooth_a_griefing_deposit_is_paid_back
+#assert_std_axioms path_of put_of lamports_le backed_stays deposit_never_blocks call_never_blocks tooth_a_griefing_deposit_is_paid_back
 
 end PanZk.Zkvm.SolanaSquared.Book

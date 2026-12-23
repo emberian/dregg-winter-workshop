@@ -114,7 +114,7 @@ fn settle() -> Settled {
     let mut deposits = Vec::new();
     for (to, n) in (0..9).map(|i| (address(i), 20_000_000)).chain([(CLMM, pool().reserves.lamports)]) {
         b.deposit(key_of(&to), n).unwrap();
-        deposits.push(Deposit { asset: NATIVE, amount: n, to: solana_key(&to) });
+        deposits.push(Deposit::value(n, solana_key(&to)));
     }
     let mut proofs = Vec::new();
 
@@ -334,7 +334,7 @@ fn a_quote_is_of_the_maker_its_number_names() {
         b.transaction(&Transaction { salt: [1; 4], legs, fee: FEE, ..Transaction::default() }).unwrap();
         let (batch, after) = b.prove(E80, [6; 32]).unwrap();
         let proofs = vec![Proof::LobMaker(Box::new(MakerFilled { signer: address(7), order, signature, gained })), Proof::FissionedOrderbook(Box::new(leg))];
-        let deposits = [Deposit { asset: NATIVE, amount: 2_000_000, to: solana_key(&address(7)) }];
+        let deposits = [Deposit::value(2_000_000, solana_key(&address(7)))];
         let r = of.verify(&w, &before.commitment(), &after.commitment(), &deposits, &[], &batch, &ClaimBundle { proofs, pq: None });
         assert_eq!(r.is_ok(), good, "{r:?}");
         assert!(good || r.unwrap_err().contains("another maker's number"));

@@ -11,6 +11,7 @@
 //! one shape. [`FoldBook::load`] takes the bytes the emitter wrote for a form and the digest the receiver
 //! pinned. [`shape_files`] is what the emitter reads.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::{BinTarget, BinZkProfile, Destination};
 
 use super::{Batch, FUEL, LIMIT, Ledger, Root, StepError, flows, step_book};
@@ -85,8 +86,8 @@ pub struct FoldBook {
 /// A batch as the receiver of a fold knows it: deposits taken in and exits paid, in order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flows {
-    pub deposits: Vec<(Root, u64)>,
-    pub exits: Vec<(Root, u64)>,
+    pub deposits: Vec<Crossing>,
+    pub exits: Vec<Crossing>,
 }
 
 /// Two batches, proved.
@@ -155,7 +156,7 @@ impl FoldBook {
     /// Check that two batches of `inst` take the ledger under `pre` to one under `f.post`, the first with the
     /// flows `flows[0]` and the second with `flows[1]`. Nothing is left to be checked.
     pub fn verify(&self, inst: &Root, pre: &Root, by: [&Flows; 2], profile: BinZkProfile, f: &FoldZk) -> Result<(), SemVmError> {
-        if by.iter().flat_map(|b| b.deposits.iter().chain(&b.exits)).any(|x| x.1 >= LIMIT) {
+        if by.iter().flat_map(|b| b.deposits.iter().chain(&b.exits)).any(|x| x.n >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let mut outs = vec![f.acts];
@@ -198,7 +199,7 @@ mod tests {
     fn batch(from: &Ledger, keys: &[Keys; 2], inst: Root, n: u64) -> (Batch, Flows) {
         let mut b = Batch::new(inst, from);
         b.deposit(A, 1_000 + n).unwrap();
-        let mut transact = |salt: u64, legs: &[(usize, i64)], exits: Vec<(Root, u64)>, fee| {
+        let mut transact = |salt: u64, legs: &[(usize, i64)], exits: Vec<Crossing>, fee| {
             let salt = [salt, n, 0, 0];
             let of = |i: usize| [A, B][i];
             let tx = tx_of(&salt, &exits, legs.iter().map(|g| of(g.0)));
@@ -214,8 +215,8 @@ mod tests {
             b.transaction(&Transaction { salt, legs, exits, fee, ..Transaction::default() }).unwrap();
         };
         transact(70, &[(0, -(n as i64) - 5), (1, n as i64)], vec![], 5);
-        transact(71, &[(1, 50 - n as i64)], vec![(L1, n - 50)], 0);
-        (b, Flows { deposits: vec![(A, 1_000 + n)], exits: vec![(L1, n - 50)] })
+        transact(71, &[(1, 50 - n as i64)], vec![Crossing::value(L1, n - 50)], 0);
+        (b, Flows { deposits: vec![Crossing { data: dsig_solana_wire::ledger_run::carried(&A, &[0; 4]), ..Crossing::value(A, 1_000 + n) }], exits: vec![Crossing::value(L1, n - 50)] })
     }
 
     fn setup() -> ([Keys; 2], Ledger) {
@@ -295,7 +296,7 @@ mod tests {
         assert!(!ok(&INST, &from.root(), [&g, &f], &z));
         assert!(!ok(&INST, &from.root(), [&f, &g], &with(&|z| z.post[0] ^= 1)));
         assert!(!ok(&INST, &from.root(), [&f, &g], &with(&|z| z.acts += 1)));
-        let more = Flows { exits: vec![(L1, g.exits[0].1 + 1)], ..g.clone() };
+        let more = Flows { exits: vec![Crossing::value(L1, g.exits[0].n + 1)], ..g.clone() };
         assert!(!ok(&INST, &from.root(), [&f, &more], &z));
         let less = Flows { deposits: vec![], ..f.clone() };
         assert!(!ok(&INST, &from.root(), [&less, &g], &z));

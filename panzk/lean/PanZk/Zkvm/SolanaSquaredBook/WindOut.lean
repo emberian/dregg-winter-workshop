@@ -712,7 +712,7 @@ theorem treasury_has_a_next_update {unit count : Nat} {c : CircuitDesc} (adm : V
 example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
     let N : Native Unit := ⟨fun _ _ => true, fun _ => Dg.zero, fun _ => true, fun _ _ => none,
       fun _ i o ws => evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) i o ws,
-      fun _ _ => true, fun n => ⟨w64 n, 0#64, 0#64, 0#64⟩, fun _ => 0, fun _ => none⟩
+      fun _ _ => true, fun n => ⟨w64 n, 0#64, 0#64, 0#64⟩, fun _ => 0, fun _ => none, fun _ => none⟩
     ∃ p, Takes H Q N vault [k, N.vk (.vault f c o), ⟨tagFloor, 0#64, 0#64, 0#64⟩, fl, N.cell 10, ⟨1#64, 50#64, 0#64, 0#64⟩] 0 p to 3 :=
   ⟨_, .treasury _ _ _ _ _ 0 f c o 10 3 [([3], 13)] (.inr rfl) rfl
     (show evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) 10 13 [([3], 13)] = true by decide) rfl⟩

@@ -12,6 +12,7 @@
 //! and a floor to be shown, not that they hold, so a batch with a bad upgrade can be proved and is refused by whoever checks its
 //! claims ([`settle::Settled::verify`]). [`run`] is all of it against L1.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -191,7 +192,7 @@ impl Draft {
         let (after, moves) = (t.released + total, Moves::lamports(-(total as i64)));
         // The account's nonce tells apart two equal payments.
         let salt = [self.account(t).ok_or("no treasury")?.nonce, 0, 0, 0];
-        let exits: Vec<(Root, u64)> = to.iter().map(|(k, n)| (key_of(k), *n)).collect();
+        let exits: Vec<Crossing> = to.iter().map(|(k, n)| Crossing::value(key_of(k), *n)).collect();
         let commitment = short(&vault::commitment(after));
         // The transaction's digest names the exits, so the owner's signature is on who is paid what.
         let usage = self.batch.leg_digest(&tx_of(&salt, &exits, std::iter::once(key)), &key, &commitment, &moves).ok_or("no treasury")?;
@@ -201,7 +202,7 @@ impl Draft {
         self.batch.transaction(&Transaction { salt, legs, exits, ..Transaction::default() }).map_err(|e| format!("{e:?}"))?;
         self.wires.insert(self.proofs.len(), w);
         self.proofs.push(proof);
-        self.exits.extend(to.iter().map(|(k, n)| Exit { recipient: *k, amount: *n }));
+        self.exits.extend(to.iter().map(|(k, n)| Exit::pay(*k, *n)));
         t.released = after;
         Ok(())
     }

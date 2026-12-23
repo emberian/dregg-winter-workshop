@@ -35,7 +35,7 @@ theorem run_inbox_delta {H : Comp} {Q : Asked} {k : Nat} {c : Cx} {x : Left} {r 
     simp [Left.add, Nat.add_assoc]
 
 /-- Pins and the root copy checked by the wiring. This is the wide state record. -/
-structure BatchPins (H : Comp) (T : Trace) (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word)) (claimsRoot : Dg) : Prop where
+structure BatchPins (H : Comp) (T : Trace) (pre inst post : Dg) (n : Word) (ds es : List Crossing) (claimsRoot : Dg) : Prop where
   abi : T.stateAbi = some stepAbi
   copy : T.RootCopy (stateEntryRecord stepAbi T.obl)
   enabled : T.entry entryWEn = BitVec.allOnes 64
@@ -50,7 +50,7 @@ structure BatchPins (H : Comp) (T : Trace) (pre inst post : Dg) (n : Word) (ds e
 /-- Read the public statement using the same lane semantics and arena link.
 The ordinary entry record would omit both the pre-root and the instance. -/
 theorem step_from_lanes {H : Comp} {Q : Asked} {T : Trace} {pre inst post : Dg} {n : Word}
-    {ds es : List (Dg × Word)} {claimsRoot : Dg} (pins : BatchPins H T pre inst post n ds es claimsRoot)
+    {ds es : List Crossing} {claimsRoot : Dg} (pins : BatchPins H T pre inst post n ds es claimsRoot)
     (hs : IsComp H Q T.spongeRel) (he : (stateEntryCircuit stepAbi T.obl).Sat T.entry)
     (ha : (arenaLink T).Ok)
     (lanes : ∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
@@ -76,13 +76,13 @@ theorem step_from_lanes {H : Comp} {Q : Asked} {T : Trace} {pre inst post : Dg} 
 the ordered recipient digests. The post-state cursor bounds exactly the
 consumed interval of the queue specified by `NextDeposits`. -/
 def BatchExecution {P : Type} (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P)
-    (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word)) : Prop :=
+    (pre inst post : Dg) (n : Word) (ds es : List Crossing) : Prop :=
   ∃ x, BookStep H Q pre inst post x ∧ x.claims = [] ∧ x.deposits = ds ∧ x.exits = es ∧
-    ∀ s, Good s → StateIn H Q s → RootIn H Q s → rootOf H s = pre → NextDeposits cfg s.inbox ds →
+    ∀ s, Good s → StateIn H Q s → RootIn H Q s → rootOf H s = pre → NextDeposits H Q cfg s.inbox ds →
     ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧
       Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = post ∧
       s'.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧
-      acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)
+      acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)
 
 theorem BookStep.cursor {H : Comp} {Q : Asked} {pre inst post : Dg} {x : Left}
     (h : BookStep H Q pre inst post x) (nb : ¬ Broken H Q) {s t : L2State}
@@ -93,7 +93,7 @@ theorem BookStep.cursor {H : Comp} {Q : Asked} {pre inst post : Dg} {x : Left}
   rw [run_inbox_delta run nb gt wt rt et, (rel_of_root nb g w ri ha ht (eq.trans e.symm)).inbox]
 
 theorem batch_execution {H : Comp} {Q : Asked} {P : Type} [Nonempty P] {cfg : Config} {be : Backend P}
-    {pre inst post : Dg} {n : Word} {ds es : List (Dg × Word)} (bc : BookCfg H Q cfg)
+    {pre inst post : Dg} {n : Word} {ds es : List Crossing} (bc : BookCfg H Q cfg)
     (sigs : TakesSigs H Q be inst) (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     {x : Left} (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x)
     (outs : (zeroAc.after H x).words = n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
@@ -133,7 +133,7 @@ def totalBound (R : Type) [LawfulField R] (G : Geom) (T : Trace) (rows : Nat) : 
 /-- Clear soundness obligations for the non-link runs. Their programs may
 batch lanes and sponge slots together. The wiring includes the public pins. -/
 structure BatchRuns (S : List R) (Q : List R → R → Bool) (cs : List (Co R (List R))) (rows : Nat)
-    (G : Geom) (sh : Shape) (W : Nat → Nat) (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word)) (claimsRoot : Dg) : Prop where
+    (G : Geom) (sh : Shape) (W : Nat → Nat) (pre inst post : Dg) (n : Word) (ds es : List Crossing) (claimsRoot : Dg) : Prop where
   regions : ∀ l ∈ tableLanes (readTrace G solanaSquaredStepBook sh W).tabs,
     WordRuns S Q cs rows (compile l.1).circuit l.2
   sponge : ∀ j, j < 2 ^ sh.spongeLg → WordRuns S Q cs rows turboShake12Sponge64Circuit (HiddenSponge.slot G sh W j)
@@ -151,7 +151,7 @@ theorem hiding_step
     (Q : List R → R → Bool) (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
     (cs : List (Co R (List R))) (hruns : BookRuns cs node G solanaSquaredStepBook (readTrace G solanaSquaredStepBook sh W))
-    (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (pre inst post : Dg) (n : Word) (ds es : List Crossing)
     (rows : Nat) {claimsRoot : Dg} (checks : BatchRuns S Q cs rows G sh W pre inst post n ds es claimsRoot)
     (bank : Nat → R) (A : List R → Adv R)
     (few : ¬ Few S Q cs (totalBound R G (readTrace G solanaSquaredStepBook sh W) rows) bank A)
@@ -189,7 +189,7 @@ theorem solanaSquared_hiding_proof_settles {P : Type} [Nonempty P] {cfg : Config
     (Q : List R → R → Bool) (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
     (cs : List (Co R (List R))) (hruns : BookRuns cs node G solanaSquaredStepBook (readTrace G solanaSquaredStepBook sh W))
-    (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (pre inst post : Dg) (n : Word) (ds es : List Crossing)
     (rows : Nat) (checks : BatchRuns S Q cs rows G sh W pre inst post n ds es Dg.zero)
     (bc : BookCfg turbo (asked (readTrace G solanaSquaredStepBook sh W)) cfg)
     (sigs : TakesSigs turbo (asked (readTrace G solanaSquaredStepBook sh W)) be inst)
@@ -220,7 +220,7 @@ theorem hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Config} {be : 
     (Q : List R → R → Bool) (hQ : ∀ x e, Q x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
     (cs : List (Co R (List R))) (hruns : BookRuns cs node G solanaSquaredStepBook (readTrace G solanaSquaredStepBook sh W))
-    (pre inst post : Dg) (n : Word) (ds es : List (Dg × Word))
+    (pre inst post : Dg) (n : Word) (ds es : List Crossing)
     (bundle : List (Discharge P)) (rows : Nat)
     (checks : BatchRuns S Q cs rows G sh W pre inst post n ds es
       (chain turbo (bundle.map (Discharge.claim turbo inst))))
@@ -231,10 +231,10 @@ theorem hiding_settles_with_claims {P : Type} [Nonempty P] {cfg : Config} {be : 
     bundle.all (Discharge.ok (H := turbo) be) = true → (∀ d ∈ bundle, d.Hashed turbo D inst) →
     ChainIn turbo D Dg.zero (bundle.map (Discharge.claim turbo inst)) →
     ChainIn turbo D Dg.zero (inBlocks ds) → ChainIn turbo D Dg.zero (outBlocks es) →
-    ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits cfg s.inbox ds →
+    ∀ s, Good s → StateIn turbo D s → RootIn turbo D s → rootOf turbo s = pre → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D pre inst post x ∧ x.claims = bundle.map (Discharge.claim turbo inst) ∧
       x.deposits = ds ∧ x.exits = es ∧ applyAll cfg be s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
     Broken turbo D ∨ Few S Q cs (totalBound R G T rows) bank A := by
   intro T D bc sigs ok hb hc hd he s g w ri e nd
   by_cases few : Few S Q cs (totalBound R G T rows) bank A

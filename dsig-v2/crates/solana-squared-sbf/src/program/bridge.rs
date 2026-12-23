@@ -3,11 +3,12 @@
 //! certificate, and on this program's own run of them or its check of their proof where the vault names a
 //! step ledger, exits, the operator's `$DREGG` bond, and the end of a vault whose committee is gone. Layouts and signed bytes are [`crate::bridge_vault`]'s.
 use dsig_solana_accounts::{BAD, STATE, create_pda_funded, credit, rd_u32, rd_u64, wipe_close_and_refund};
+pub(super) use crate::bridge_vault::CLAIM_DATA;
 use crate::{
     bridge_vault::*,
     claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
-    ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run},
+    ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     wind_out::{self, Escape},
 };
 use pinocchio::{
@@ -125,13 +126,17 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (state, rest) = rest.split_at(50);
     let (body, rest) = rest.split_at(HANDOFF_BODY);
     let c = Handoff::from_body(*vault.address().as_array(), body.try_into().expect("a committee"));
-    let (lease, window, least, wind) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16), rd_u64(rest, 24));
+    let (lease, unbond, least, wind) = (rd_u64(rest, 0), rd_u64(rest, 8), rd_u64(rest, 16), rd_u64(rest, 24));
     if !c.numbers_sound() || c.committee_size as usize > MAX_MEMBERS || c.epoch != 0 || lease == 0 || least == 0 {
+        return Err(BAD);
+    }
+    let window = rd_u64(rest, 64);
+    if window == 0 || window > MAX_WIND_SLOTS {
         return Err(BAD);
     }
     // A vault of a step ledger ends some day without its committee; another's state is not one this program opens.
     let ends = wind != 0 && lease.checked_add(wind).is_some_and(|n| n <= MAX_WIND_SLOTS);
-    if (rest[32..] == [0; 32]) != (wind == 0) || (wind != 0 && !ends) {
+    if (rest[32..64] == [0; 32]) != (wind == 0) || (wind != 0 && !ends) {
         return Err(BAD);
     }
     // The bond's account: of the mint, the vault's alone.
@@ -161,11 +166,12 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     v[V_COMMITTEE..V_STATE].copy_from_slice(body);
     v[V_STATE..V_LAST_BATCH].copy_from_slice(state);
     wr_u64(&mut v, V_LEASE_SLOTS, lease);
-    wr_u64(&mut v, V_UNBOND_WINDOW, window);
+    wr_u64(&mut v, V_UNBOND_WINDOW, unbond);
+    wr_u64(&mut v, V_WINDOW, window);
     wr_u64(&mut v, V_MIN_BOND, least);
     wr_u64(&mut v, V_WIND_SLOTS, wind);
     wr_u64(&mut v, V_SETTLED, Clock::get()?.slot);
-    v[V_EXECUTION..].copy_from_slice(&rest[32..]);
+    v[V_EXECUTION..V_WINDOW].copy_from_slice(&rest[32..64]);
     Ok(())
 }
 
@@ -181,21 +187,62 @@ pub(super) fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> Progr
     let (data, back) = data.split_at(58);
     let (amount, to): (u64, &Digest50) = (rd_u64(data, 0), data[8..].try_into().expect("50 bytes"));
     let back = if back.is_empty() { &to[..32] } else { back };
-    enqueue(id, payer, vault, record, amount, to, back.try_into().expect("32 bytes"))?;
+    let back = back.try_into().expect("32 bytes");
+    enqueue(id, payer, vault, record, &Entry { amount, to, back, kind: VALUE, what: ZERO, message: &[] })?;
     Transfer { from: payer, to: vault, lamports: amount }.invoke()
 }
 
-/// Record the vault's next deposit, whose lamports the caller moves in: its number.
-pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView, record: &mut AccountView, amount: u64, to: &Digest50, back: &[u8; 32]) -> Result<u64, ProgramError> {
+/// What an entry of the queue is made of.
+pub(super) struct Entry<'a> {
+    pub amount: u64,
+    pub to: &'a Digest50,
+    pub back: &'a [u8; 32],
+    pub kind: u64,
+    /// The digest of what comes along ([`carried`]).
+    pub what: Dg,
+    /// The bytes of a call, kept in the record for whoever runs the ledger.
+    pub message: &'a [u8],
+}
+
+/// Send a message into the ledger. Whoever signs this instruction signs the message, as the same address there: a program's address too, which
+/// signs by invoking this. Data: lamports for the account that pays for the message, the address that has them back if the message is not
+/// run, and the message. Accounts: payer (signer), vault, record, system program, then the message's signers in its order (signers).
+///
+/// The batch that takes the entry in runs the message or gives the lamports back (Lean `calls_answered`), and no batch settles after the vault's
+/// window without taking it (`taken_or_returned`).
+#[inline(never)]
+fn post(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, record, system, signers @ ..] = a else { return Err(BAD) };
+    if data.len() <= 40 || data.len() > 40 + MAX_MESSAGE || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let (amount, back, message) = (rd_u64(data, 0), data[8..40].try_into().expect("32 bytes"), &data[40..]);
+    let by = message_signers(message).ok_or(BAD)?;
+    if signers.len() != by.len() || signers.iter().zip(by).any(|(s, k)| !s.is_signer() || s.address().as_array() != k) {
+        return Err(DENIED);
+    }
+    let mut to = [0; 50];
+    to[..32].copy_from_slice(&by[0]);
+    enqueue(id, payer, vault, record, &Entry { amount, to: &to, back, kind: CALL, what: message_salt(message), message })?;
+    Transfer { from: payer, to: vault, lamports: amount }.invoke()
+}
+
+/// Record the vault's next entry, whose lamports the caller moves in: its number.
+pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView, record: &mut AccountView, e: &Entry<'_>) -> Result<u64, ProgramError> {
+    let Entry { amount, to, back, kind, what, message } = *e;
     let v = live(id, vault)?;
-    if amount == 0 || (v[V_EXECUTION..] != [0; 32] && to[32..] != [0; 18]) {
+    if amount == 0 || (v[V_EXECUTION..V_WINDOW] != [0; 32] && to[32..] != [0; 18]) {
         return Err(BAD);
     }
     let index = rd_u64(&v, V_DEPOSITS);
     let sum = rd_u64(&v, V_DEPOSITED).checked_add(amount).ok_or(OVERFLOW)?;
-    let chain = deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to);
-    let at = index.to_le_bytes();
-    create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], DEPOSIT_LEN, DEPOSIT_LEN)?;
+    let chain = {
+        let data = ledger_run::bytes(&carried(&crate::claim_run::dg(back), &what));
+        (deposit_link(&H, &digest_at(&v, V_CHAIN), index, amount, to, kind, &data), data)
+    };
+    let (chain, data) = chain;
+    let (at, len) = (index.to_le_bytes(), DEPOSIT_LEN + message.len());
+    create_pda_funded(id, payer, record, &[DEPOSIT_SEED, vault.address().as_ref(), &at], len, len)?;
     {
         let mut r = record.try_borrow_mut()?;
         r[..8].copy_from_slice(DEPOSIT_SEED);
@@ -205,7 +252,11 @@ pub(super) fn enqueue(id: &Address, payer: &AccountView, vault: &mut AccountView
         r[D_CHAIN..D_SUM].copy_from_slice(&chain);
         wr_u64(&mut r, D_SUM, sum);
         r[D_BACK..D_PAYER].copy_from_slice(back);
-        r[D_PAYER..].copy_from_slice(payer.address().as_ref());
+        r[D_PAYER..D_KIND].copy_from_slice(payer.address().as_ref());
+        wr_u64(&mut r, D_KIND, kind);
+        r[D_DATA..D_SLOT].copy_from_slice(&data);
+        wr_u64(&mut r, D_SLOT, Clock::get()?.slot);
+        r[DEPOSIT_LEN..].copy_from_slice(message);
     }
     let mut v = vault.try_borrow_mut()?;
     wr_u64(&mut v, V_DEPOSITS, index + 1);
@@ -219,7 +270,7 @@ fn deposit_of(id: &Address, vault: &AccountView, record: &AccountView) -> Result
     if !record.owned_by(id) {
         return Err(STATE);
     }
-    let r: [u8; DEPOSIT_LEN] = record.try_borrow()?[..].try_into().map_err(|_| STATE)?;
+    let r: [u8; DEPOSIT_LEN] = *record.try_borrow()?.first_chunk().ok_or(STATE)?;
     let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &r[D_INDEX..D_AMOUNT]], id).0;
     if &r[..8] != DEPOSIT_SEED || record.address() != &own { Err(STATE) } else { Ok(r) }
 }
@@ -232,7 +283,7 @@ fn deposit_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let [vault, record, payer] = a else { return Err(BAD) };
     let v = vault_of(id, vault)?;
     let r = deposit_of(id, vault, record)?;
-    if rd_u64(&r, D_INDEX) >= rd_u64(&v, V_INBOX) || payer.address().as_ref() != &r[D_PAYER..] {
+    if rd_u64(&r, D_INDEX) >= rd_u64(&v, V_INBOX) || payer.address().as_ref() != &r[D_PAYER..D_KIND] {
         return Err(STATE);
     }
     wipe_close_and_refund(record, payer)
@@ -269,7 +320,7 @@ fn run_open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let mut c = Counters::default();
     (c.acc, c.done, c.reg) = (words(&data[8..]), words(&data[40..]), words(&data[72..]));
     (c.vault, c.fees, c.slot, c.bond) = (rd_u64(data, 104), rd_u64(data, 112), rd_u64(data, 120), rd_u64(data, 128));
-    c.inst = words(&v[V_EXECUTION..]);
+    c.inst = words(&v[V_EXECUTION..V_WINDOW]);
     (c.inbox, c.seq) = (rd_u64(&v, V_INBOX), rd_u64(&v, V_SEQ));
     let r = Run::new(*payer.address().as_array(), *vault.address().as_array(), digest_at(&v, V_INBOX_CHAIN), c);
     if r.c.inst == [0; 4] || ledger_run::wide(&r.c.pre)[..] != v[V_STATE..V_LAST_BATCH] {
@@ -342,11 +393,11 @@ fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView) -> Result<[u8; 3
 }
 
 /// Data: header, the signatures' instruction, the roster. Accounts: prover (signer), vault, batch
-/// record, the record of the last deposit taken (any account when the batch takes none),
+/// record, the record of the last entry taken (any account when the batch takes none), that of the first entry left behind (any account when none is),
 /// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [prover, vault, batch, last, sysvar, system, run @ ..] = a else { return Err(BAD) };
+    let [prover, vault, batch, last, next, sysvar, system, run @ ..] = a else { return Err(BAD) };
     if data.len() <= HEADER_BYTES || !prover.is_signer() || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
@@ -365,7 +416,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let digest = h.digest(&H);
     certified(&c, &rest[1..], sysvar, rest[0], &cert_message(&digest))?;
-    let settler = match (v[V_EXECUTION..] == [0; 32], run) {
+    let settler = match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
         (true, []) => *prover.address().as_array(),
         (false, [run]) => executed(id, &v, &h, run)?,
         _ => return Err(BAD),
@@ -377,6 +428,13 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let operator = digest_at(&v, V_OPERATOR);
     if !may_prove(seated.then_some(&operator), prover.address().as_array(), late) {
         return Err(DENIED);
+    }
+    // Nothing is left behind that has waited longer than the window. The slots of the queue only grow, so its first speaks for the rest.
+    if h.inbox < rd_u64(&v, V_DEPOSITS) {
+        let r = deposit_of(id, vault, next)?;
+        if rd_u64(&r, D_INDEX) != h.inbox || now > rd_u64(&r, D_SLOT).saturating_add(rd_u64(&v, V_WINDOW)) {
+            return Err(STATE);
+        }
     }
     // The deposits it took, and what that leaves it to pay.
     let sum = if h.inbox == taken {
@@ -390,7 +448,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         // the vault's: its address says so.
         let at = (h.inbox - 1).to_le_bytes();
         let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &at], id).0;
-        if last.address() != &own || r.len() != DEPOSIT_LEN || r[D_CHAIN..D_SUM] != h.inbox_chain {
+        if last.address() != &own || r.len() < DEPOSIT_LEN || r[D_CHAIN..D_SUM] != h.inbox_chain {
             return Err(STATE);
         }
         rd_u64(&r, D_SUM)
@@ -426,13 +484,22 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Data: batch, exit index, amount, path. Accounts: vault, batch record, whom the exit is paid to: the one it is addressed to, or
+/// Pay an exit of lamports, or an entry given back. Data: [`CLAIM_DATA`]. Accounts: vault, batch record, whom the exit is paid to: the one it is addressed to, or
 /// the batch's settler for an exit to [`SETTLER`]; and who paid for the record, which goes back to them with the last lamport claimed.
+/// A call's lamports are paid as part of making it, so [`invoke`] alone has that done: its own signature is the fifth account.
 #[inline(never)]
 fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [vault, batch, recipient, payer] = a else { return Err(BAD) };
+    let [vault, batch, recipient, payer, by @ ..] = a else { return Err(BAD) };
     if data.len() != CLAIM_DATA || recipient.address() == vault.address() || recipient.address() == batch.address() {
         return Err(BAD);
+    }
+    let may = match (rd_u64(data, 20), &*by) {
+        (VALUE | ledger_run::BACK, []) => true,
+        (CALL, [by]) => by.is_signer() && by.address() == &Address::find_program_address(&[INVOKER_SEED, vault.address().as_ref()], id).0,
+        _ => false,
+    };
+    if !may {
+        return Err(DENIED);
     }
     let to = *recipient.address().as_array();
     let (amount, left) = take_exit(id, vault, batch, payer, data, |b, is| [to, SETTLER].iter().any(|name| paid_to(b, name) == to && is(name)))?;
@@ -440,9 +507,6 @@ fn claim(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     credit(recipient, amount)?;
     if left == 0 { wipe_close_and_refund(batch, payer) } else { Ok(()) }
 }
-
-/// Batch, exit index, amount, path.
-pub(super) const CLAIM_DATA: usize = 20 + 32 * EXIT_DEPTH;
 
 /// Mark one exit of a settled batch claimed: its lamports, which the caller moves out, and what the batch still has to pay. `may` is given
 /// the batch's record and a test of whether the exit is addressed to a name.
@@ -457,14 +521,14 @@ pub(super) fn take_exit(
         return Err(STATE);
     }
     let mut path = [[0; 32]; EXIT_DEPTH];
-    path.as_flattened_mut().copy_from_slice(&data[20..]);
+    path.as_flattened_mut().copy_from_slice(&data[CLAIM_PATH..]);
     let claimed = rd_u64(&v, V_CLAIMED).checked_add(amount).ok_or(OVERFLOW)?;
     let left = {
         let mut b = batch.try_borrow_mut()?;
         let b: &mut [u8; BATCH_LEN] = (&mut *b).try_into().map_err(|_| STATE)?;
         let (byte, bit) = (B_CLAIMED + index as usize / 8, 1 << (index % 8));
         let is = |name: &[u8; 32]| {
-            let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, name, amount);
+            let leaf = exit_leaf(&H, vault.address().as_array(), seq, index, &Crossing { to: crate::claim_run::dg(name), n: amount, kind: rd_u64(data, 20), data: crate::claim_run::dg(&data[28..]) });
             exit_root_of_path(&H, leaf, index, &path)[..] == b[B_EXITS..B_SETTLER]
         };
         if !may(b, &is) || b[byte] & bit != 0 || payer.address().as_ref() != &b[B_PAYER..B_LEFT] {
@@ -481,6 +545,97 @@ pub(super) fn take_exit(
     }
     wr_u64(&mut vault.try_borrow_mut()?, V_CLAIMED, claimed);
     Ok((amount, left))
+}
+
+/// The address that signs a [`CLAIM`] of a call, which is [`INVOKE`]'s alone to send.
+const INVOKER_SEED: &[u8; 8] = b"SSQINVOK";
+
+/// Make the call that an exit is, once. Its lamports are paid to whom it names, and then the program is invoked, signed for the account of the
+/// ledger that asked by the address `[CALLER_SEED, vault, from]`. Whoever sends this pays for its compute; when the program refuses, nothing
+/// has happened and the exit waits. Data: a claim's, the account that asked, the call ([`Call::read`]). Accounts: a claim's four, the address of
+/// [`INVOKER_SEED`], this program, the program called, then the call's accounts in its order.
+#[inline(never)]
+fn invoke(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let (claimed, rest) = data.split_at_checked(CLAIM_DATA).ok_or(BAD)?;
+    let (from, bytes) = rest.split_first_chunk::<32>().ok_or(BAD)?;
+    let call = Call::read(bytes).ok_or(BAD)?;
+    let [vault, batch, to, payer, invoker, this, program, accounts @ ..] = &*a else { return Err(BAD) };
+    let what = ledger_run::bytes(&call_digest(from, bytes));
+    let n = call.accounts().len();
+    if rd_u64(claimed, 20) != CALL || claimed[28..60] != what || this.address() != id || program.address().as_array() != call.program || accounts.len() != n {
+        return Err(BAD);
+    }
+    // The lamports move in an instruction of their own, so that the program called finds them moved.
+    let of_vault: [&[u8]; 2] = [INVOKER_SEED, vault.address().as_ref()];
+    let bump = [Address::find_program_address(&of_vault, id).1];
+    let seeds = [Seed::from(of_vault[0]), Seed::from(of_vault[1]), Seed::from(&bump)];
+    let mut paid = [0; 1 + CLAIM_DATA];
+    paid[0] = CLAIM;
+    paid[1..].copy_from_slice(claimed);
+    let ix = InstructionView {
+        program_id: id,
+        accounts: &[
+            InstructionAccount::writable(vault.address()),
+            InstructionAccount::writable(batch.address()),
+            InstructionAccount::writable(to.address()),
+            InstructionAccount::writable(payer.address()),
+            InstructionAccount::readonly_signer(invoker.address()),
+        ],
+        data: &paid,
+    };
+    invoke_signed(&ix, &[vault, batch, to, payer, invoker], &[Signer::from(&seeds[..])])?;
+
+    let of_from: [&[u8]; 3] = [CALLER_SEED, vault.address().as_ref(), from];
+    let (caller, bump) = Address::find_program_address(&of_from, id);
+    let bump = [bump];
+    let seeds = [Seed::from(of_from[0]), Seed::from(of_from[1]), Seed::from(of_from[2]), Seed::from(&bump)];
+    let mut metas = [const { core::mem::MaybeUninit::<InstructionAccount>::uninit() }; MAX_CALL_ACCOUNTS];
+    for ((m, (key, written)), given) in metas.iter_mut().zip(call.accounts()).zip(accounts) {
+        if given.address().as_array() != key {
+            return Err(BAD);
+        }
+        m.write(InstructionAccount::new(given.address(), written, given.address() == &caller));
+    }
+    // SAFETY: the first `n` were written, and `Call::read` bounds `n` by their number.
+    let metas = unsafe { core::slice::from_raw_parts(metas.as_ptr().cast::<InstructionAccount>(), n) };
+    let mut say = [0; MAX_CALL_DATA + ORIGIN];
+    let mut len = call.data.len();
+    say[..len].copy_from_slice(call.data);
+    if call.told {
+        say[len..len + ORIGIN].copy_from_slice(&origin(rd_u64(claimed, 0), rd_u32(claimed, 8), rd_u64(claimed, 12), from));
+        len += ORIGIN;
+    }
+    let ix = InstructionView { program_id: program.address(), accounts: metas, data: &say[..len] };
+    pinocchio::cpi::invoke_signed_with_bounds::<MAX_CALL_ACCOUNTS, _>(&ix, accounts, &[Signer::from(&seeds[..])])
+}
+
+/// Say what the settled ledger has, by a path under its root, as return data: how many batches are settled, then for data that begins with 0 the
+/// six blocks of an account's record ([`wind_out::account`]; Lean `read_true`), or with 1 the salt of a message that ran ([`wind_out::ran`];
+/// `ran_true`). Accounts: vault.
+#[inline(never)]
+fn read(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [vault] = a else { return Err(BAD) };
+    let v = vault_of(id, vault)?;
+    let (&what, rest) = data.split_first().ok_or(BAD)?;
+    let (state, inbox, mut r) = (&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), Reader(rest));
+    let refused = |e: Refused| ProgramError::Custom(e as u32);
+    let mut say = [0; 8 + 6 * 32];
+    say[..8].copy_from_slice(&v[V_SEQ..V_DEPOSITS]);
+    let mut n = 8;
+    let mut tell = |b: &Dg| {
+        say[n..n + 32].copy_from_slice(&ledger_run::bytes(b));
+        n += 32;
+    };
+    match what {
+        0 => wind_out::account(state, inbox, &mut r).map_err(refused)?.iter().for_each(&mut tell),
+        1 => tell(&wind_out::ran(state, inbox, &mut r).map_err(refused)?),
+        _ => return Err(BAD),
+    }
+    if !r.0.is_empty() {
+        return Err(BAD);
+    }
+    pinocchio::cpi::set_return_data(&say[..n]);
+    Ok(())
 }
 
 /// Data: the next committee's body, the signatures' instruction, the present roster. Accounts:
@@ -692,7 +847,7 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let [vault, record, to, payer] = a else { return Err(BAD) };
     let v = frozen(id, vault)?;
     let r = deposit_of(id, vault, record)?;
-    if rd_u64(&r, D_INDEX) < rd_u64(&v, V_INBOX) || to.address().as_ref() != &r[D_BACK..D_PAYER] || payer.address().as_ref() != &r[D_PAYER..] {
+    if rd_u64(&r, D_INDEX) < rd_u64(&v, V_INBOX) || to.address().as_ref() != &r[D_BACK..D_PAYER] || payer.address().as_ref() != &r[D_PAYER..D_KIND] {
         return Err(STATE);
     }
     let amount = rd_u64(&r, D_AMOUNT);
@@ -809,6 +964,9 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         DEPOSIT => deposit(id, a, data),
         SETTLE => settle(id, a, data),
         CLAIM => claim(id, a, data),
+        POST => post(id, a, data),
+        INVOKE => invoke(id, a, data),
+        READ => read(id, a, data),
         HANDOFF => hand_off(id, a, data),
         BOND => bond(id, a, data),
         UNBOND if data.is_empty() => unbond(id, a),

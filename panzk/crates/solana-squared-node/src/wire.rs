@@ -7,6 +7,7 @@
 //! - Horizontal Prover Worker queue (`ProverJob` single-batch & `GF(2^192)` `BatchSpan`, `ProverOutput`),
 //! - Watchtower gossip (`Preconf`) and `Solana² Cipherclerk` / Web Desk light-client RPC payloads.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 
 use dreggference_wire::pool5::DrgPool5Note;
@@ -598,11 +599,11 @@ pub fn write_claim(w: &mut BinWriter, c: &Claim) {
                         w.root(commitment);
                         write_moves(w, moves);
                     }
-                    EvItem::Exit { to, lamports } => {
+                    EvItem::Exit(x) => {
                         w.u8(2);
-                        w.root(to);
-                        w.u64(*lamports);
+                        w.fixed(&x.to_bytes());
                     }
+                    EvItem::Posted => w.u8(3),
                 }
             }
         }
@@ -661,10 +662,8 @@ pub fn read_claim(r: &mut BinReader<'_>) -> Option<Claim> {
                         commitment: r.root()?,
                         moves: read_moves(r)?,
                     },
-                    2 => EvItem::Exit {
-                        to: r.root()?,
-                        lamports: r.u64()?,
-                    },
+                    2 => EvItem::Exit(Crossing::from_bytes(&r.fixed()?)),
+                    3 => EvItem::Posted,
                     _ => return None,
                 });
             }
@@ -692,15 +691,9 @@ pub fn write_proving_tape(w: &mut BinWriter, t: &ProvingTape) {
         write_claim(w, c);
     }
     w.u32(t.deposits.len() as u32);
-    for (to, amt) in &t.deposits {
-        w.root(to);
-        w.u64(*amt);
-    }
+    t.deposits.iter().for_each(|x| w.fixed(&x.to_bytes()));
     w.u32(t.exits.len() as u32);
-    for (to, amt) in &t.exits {
-        w.root(to);
-        w.u64(*amt);
-    }
+    t.exits.iter().for_each(|x| w.fixed(&x.to_bytes()));
     w.u64(t.acts);
 }
 
@@ -728,12 +721,12 @@ pub fn read_proving_tape(r: &mut BinReader<'_>) -> Option<ProvingTape> {
     if n_dep > 65_536 {
         return None;
     }
-    let deposits = (0..n_dep).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let deposits = (0..n_dep).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
     let n_ex = r.u32()? as usize;
     if n_ex > 65_536 {
         return None;
     }
-    let exits = (0..n_ex).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let exits = (0..n_ex).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
     let acts = r.u64()?;
     Some(ProvingTape { inst, pre, post, tape, far, refs, claims, deposits, exits, acts })
 }
@@ -876,10 +869,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
 
 pub fn write_tx_opening(w: &mut BinWriter, o: &TxOpening) {
     w.u32(o.exits.len() as u32);
-    for (to, amt) in &o.exits {
-        w.root(to);
-        w.u64(*amt);
-    }
+    o.exits.iter().for_each(|x| w.fixed(&x.to_bytes()));
     w.u32(o.keys.len() as u32);
     for k in &o.keys {
         w.root(k);
@@ -891,7 +881,7 @@ pub fn read_tx_opening(r: &mut BinReader<'_>) -> Option<TxOpening> {
     if ne > 1024 {
         return None;
     }
-    let exits = (0..ne).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let exits = (0..ne).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
     let nk = r.u32()? as usize;
     if nk > 1024 {
         return None;
@@ -1061,10 +1051,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 w.bytes(&c.link.to_bytes());
             }
             w.u32(pl.deposits.len() as u32);
-            for (to, amt) in &pl.deposits {
-                w.root(to);
-                w.u64(*amt);
-            }
+            pl.deposits.iter().for_each(|x| w.fixed(&x.to_bytes()));
             w.u32(pl.pays.len() as u32);
             for p in &pl.pays {
                 match p {
@@ -1256,7 +1243,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             if nd > 1024 {
                 return None;
             }
-            let deposits = (0..nd).map(|_| Some((r.root()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+            let deposits = (0..nd).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
             let np = r.u32()? as usize;
             if np > 1024 {
                 return None;
@@ -1305,14 +1292,11 @@ pub fn encode_settled_step_batch(
     }
     w.u32(settled.deposits.len() as u32);
     for d in &settled.deposits {
-        w.u64(d.asset);
-        w.u64(d.amount);
-        w.fixed(&d.to);
+        w.fixed(d.to_bytes().first_chunk::<138>().expect("138 bytes"));
     }
     w.u32(settled.exits.len() as u32);
     for e in &settled.exits {
-        w.fixed(&e.recipient);
-        w.u64(e.amount);
+        w.fixed(&e.crossing().to_bytes());
     }
     w.bytes(&settled.data);
     write_availability(&mut w, &settled.availability);
@@ -1334,11 +1318,7 @@ pub fn decode_settled_step_batch(b: &[u8]) -> Option<panzk_zkvm::solana_squared:
     }
     let deposits = (0..n_dep)
         .map(|_| {
-            Some(Deposit {
-                asset: r.u64()?,
-                amount: r.u64()?,
-                to: r.fixed::<50>()?,
-            })
+            Some(Deposit::from_bytes(&r.fixed()?))
         })
         .collect::<Option<Vec<_>>>()?;
     let n_ex = r.u32()? as usize;
@@ -1347,10 +1327,7 @@ pub fn decode_settled_step_batch(b: &[u8]) -> Option<panzk_zkvm::solana_squared:
     }
     let exits = (0..n_ex)
         .map(|_| {
-            Some(Exit {
-                recipient: r.fixed::<32>()?,
-                amount: r.u64()?,
-            })
+            Some(Exit::of(&Crossing::from_bytes(&r.fixed()?)))
         })
         .collect::<Option<Vec<_>>>()?;
     let data = r.vec(32 << 20)?;
@@ -1692,8 +1669,10 @@ pub enum ProverJob {
         header_bytes_hex: String,
         cert_wire_hex: String,
         published_da_hex: String,
-        deposits: Vec<(Root, u64)>,
-        exits: Vec<(Root, u64)>,
+        #[serde(with = "crossings")]
+        deposits: Vec<Crossing>,
+        #[serde(with = "crossings")]
+        exits: Vec<Crossing>,
     },
 }
 
@@ -1717,8 +1696,10 @@ pub enum ProverOutput {
         book_words: Vec<u64>,
         proof_words: Vec<u64>,
         post_root: Root,
-        deposits: Vec<(Root, u64)>,
-        exits: Vec<(Root, u64)>,
+        #[serde(with = "crossings")]
+        deposits: Vec<Crossing>,
+        #[serde(with = "crossings")]
+        exits: Vec<Crossing>,
     },
     PermissionlessSettledOnL1 {
         job_id: u64,
@@ -1786,4 +1767,19 @@ pub fn decode_ticket_release(b: &[u8]) -> Option<TicketRelease> {
 
 pub fn encode_ticket_release(r: &TicketRelease) -> Result<Vec<u8>, String> {
     r.encode().map_err(|e| format!("{e:?}"))
+}
+
+/// Entries and exits as hex, each its bytes.
+mod crossings {
+    use super::Crossing;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(l: &[Crossing], s: S) -> Result<S::Ok, S::Error> {
+        l.iter().map(|x| hex::encode(x.to_bytes())).collect::<Vec<_>>().serialize(s)
+    }
+
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Vec<Crossing>, D::Error> {
+        let l = Vec::<String>::deserialize(d)?;
+        l.iter().map(|x| crate::config::decode_hex_exact("a crossing", x).map(|b| Crossing::from_bytes(&b)).map_err(D::Error::custom)).collect()
+    }
 }

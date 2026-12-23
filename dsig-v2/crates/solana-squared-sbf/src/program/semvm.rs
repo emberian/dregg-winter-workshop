@@ -159,7 +159,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
                 Some(c) => Some(crate::claim_run::head(c).ok_or(STATE)?),
                 None => None,
             };
-            b.is_whole(&SolKeccak256, &v[V_EXECUTION..], &key, data, shown).map_err(|e| ProgramError::Custom(e as u32))?;
+            b.is_whole(&SolKeccak256, &v[V_EXECUTION..V_WINDOW], &key, data, shown).map_err(|e| ProgramError::Custom(e as u32))?;
             w[c::PHASE] = SETTLED;
             Ok(())
         }

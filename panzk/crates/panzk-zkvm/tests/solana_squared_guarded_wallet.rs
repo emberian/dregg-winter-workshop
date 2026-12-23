@@ -120,7 +120,7 @@ fn guardians_replace_lost_devices_in_a_batch() {
     let mut node = Node::new(&w, chain, vec![empty]).unwrap();
     let genesis = node.state.commitment();
 
-    let mut p = node.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000_000, to: solana_key(&alice.verifying_key().to_bytes()) }]);
+    let mut p = node.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice.verifying_key().to_bytes()))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
     p.act(Action::Create { key: solana_key(&WALLET), vk, floor: None, commitment: state.commitment(), admission: None }).unwrap();

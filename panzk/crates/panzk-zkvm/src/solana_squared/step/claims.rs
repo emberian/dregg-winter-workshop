@@ -16,6 +16,7 @@
 //! order its maker picks. For a message the salt is the message's digest ([`message_salt`]) and all the rest is read off the
 //! message: which accounts, in its own order. With any choice left, one message would have two digests and could be done twice.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use super::super::evidence::{
     Chain, Exit, Form, Proof, SolanaProof, StepChain, Stripped, Verifier, World, exits_of, ledger_accounts, message_accounts, step_account,
     step_consent, tx_digest,
@@ -30,7 +31,9 @@ use crate::solana_slot::account_proof::AccountInfoSnapshot;
 pub enum EvItem {
     Write { key: Root, old: Option<Account>, new: Account },
     Call { key: Root, commitment: Root, moves: Moves },
-    Exit { to: Root, lamports: u64 },
+    Exit(Crossing),
+    /// An entry of the queue ordered the message, and nobody signed it here (Lean `EvItem.posted`): first, if it is there.
+    Posted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +69,14 @@ impl Claim {
                             [[6, 0, 0, 0], chain(&[old, leaf(key, new)?])]
                         }
                         EvItem::Call { key, commitment, moves } => [[7, 0, 0, 0], chain(&[*tx, *key, *commitment, moves.words()])],
-                        EvItem::Exit { to, lamports } => [[8, *lamports, 0, 0], *to],
+                        EvItem::Exit(x) => {
+                            l.extend([[8, x.n, x.kind, 0], x.to, x.data]);
+                            continue;
+                        }
+                        EvItem::Posted => {
+                            l.push([10, 0, 0, 0]);
+                            continue;
+                        }
                     });
                 }
                 l.push([9, *fee, *slot, 0]);
@@ -124,8 +134,8 @@ pub fn message_salt(message: &[u8]) -> Root {
     short(&tx_digest(message))
 }
 
-fn exit_roots(exits: &[Exit]) -> Vec<(Root, u64)> {
-    exits.iter().map(|e| (short(&solana_key(&e.recipient)), e.amount)).collect()
+fn exit_roots(exits: &[Exit]) -> Vec<Crossing> {
+    exits.iter().map(Exit::crossing).collect()
 }
 
 /// The transaction of `message` where `called` are the accounts with a leg: its digest, and the accounts it writes in order.
@@ -168,7 +178,8 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
                 after.push((wide(key), new.clone()));
             }
             EvItem::Call { key, commitment, moves } => calls.push((wide(key), wide(commitment), deltas_of(moves))),
-            EvItem::Exit { to, lamports } => exits.push((*to, *lamports)),
+            EvItem::Exit(x) => exits.push(*x),
+            EvItem::Posted => {}
         }
     }
     let (of, writes) = read_message(chain, &p.message, &calls.iter().map(|c| c.0).collect::<Vec<_>>())?;
@@ -181,8 +192,8 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
     if exits != exit_roots(&exits_of(&p.message)?) {
         return Err("the exits are not the message's".into());
     }
-    let exits = exits.iter().map(|e| (NATIVE, e.1)).collect();
-    p.verify_as(chain, &SvmStatement { tx: tx_digest(&p.message), slot, before, after, calls, exits, fee }, &step_account)
+    let exits = exits.iter().map(|e| (NATIVE, e.n)).collect();
+    p.verify_as(chain, &SvmStatement { tx: tx_digest(&p.message), slot, before, after, calls, exits, fee }, &step_account, items.first() == Some(&EvItem::Posted))
 }
 
 fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> Result<(), String> {

@@ -183,6 +183,7 @@ theorem enters_applies {cfg : Config} {be : Backend P} {r : Reading} {s : L2Stat
     {t₀ t t' : TxnCtx} {payer fee : Nat} {ws cs away : List Nat} {legs : List (Leg P)} {exits : List (Asset × Nat)}
     (charged : FeeCharged t₀ t payer fee) (en : Enters cfg r s name t₀ t t' payer ws cs away legs exits) {tx : Digest} {ev : Evidence P}
     (accepted : evidenceOk be (statementOf s ⟨tx, writesOf r (changes name t₀ t' ws), ev, legs, exits, fee⟩) ev = true)
+    (turn : PanZk.Zkvm.SolanaSquared.inTurn cfg s tx ev = true)
     (fresh : s.done.contains tx = false) {ks : List PanZk.Zkvm.SolanaSquared.Key} (named : cfg.names tx = some ks)
     (mine : ∀ k ∈ ks, k ∈ ws.map name ∨ k ∈ cs.map name ∧ k ∈ legs.map (·.key))
     {l : PanZk.Zkvm.SolanaSquared.Ledger}
@@ -233,7 +234,7 @@ theorem enters_applies {cfg : Config} {be : Backend P} {r : Reading} {s : L2Stat
       rcases mine k m with h | h
       · exact .inl (wkeys ▸ h)
       · exact .inr h.2)
-    fresh accepted proved
+    fresh accepted turn proved
     (fun m => by
       have g := gain_charged (r := r) (t' := t') charged name m en.once
       have h := en.even m
@@ -338,7 +339,7 @@ theorem proved_bytecode_applies {sts : List Stmt} (pf : ∀ x ∈ sts, x.Proves)
   obtain ⟨s', run, ends⟩ := proved_invoking_refines (states dis) (pf st mem)
   refine ⟨s', ends, run, ?_⟩
   intro ws cs away legs exits proof l _ en mine e accepted proved backed
-  exact enters_applies charged en accepted fresh named mine proved backed
+  exact enters_applies charged en accepted rfl fresh named mine proved backed
 
 /-- **Executions of the sBPF book enter the ledger.** `runs` are the executions of the book for a transaction's instruction
 (`b`) and for what it invokes, at any depth; the callees that are conservation steps have none. Then the conclusion of
@@ -495,20 +496,20 @@ inductive Received (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig)
         (bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false)
 
 /-- **The writes of an applied action are the runtime's.** `runsOf` are the executions a proof consists of, and `receives`
-what its receiver checks. Then for any action the kernel took on evidence of runs, there is a table `t₀` whose accounts at
+what its receiver checks. Then for any action the kernel took on evidence of runs, of a message signed here or of one that an entry of the
+queue ordered, there is a table `t₀` whose accounts at
 the written positions the ledger held, and an outcome of `Svm.bpfExecute` started from it once the fee was charged, a
 success, whose accounts there are the ones written; or a block of the proof's executions is broken. -/
 theorem applied_bytecode_is_run {cfg : Config} {be : Backend P} {env : ExecEnv} {r : Reading} (runsOf : P → List (BookRun H))
-    (receives : ∀ sv p, be.bytecode sv p = true → ∃ name ws t₀ o, Received H env r sv (runsOf p) name ws t₀ o)
-    {s s' : L2State} {e : Exec P} {proof : P} (ev : e.evidence = .bytecode proof) (some_ : e.writes ≠ [])
+    (receives : ∀ sv p, be.bytecode sv p = true ∨ be.ordered sv p = true → ∃ name ws t₀ o, Received H env r sv (runsOf p) name ws t₀ o)
+    {s s' : L2State} {e : Exec P} {proof : P} (ev : e.evidence = .bytecode proof ∨ e.evidence = .ordered proof) (some_ : e.writes ≠ [])
     (h : PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some s') :
     (∃ name ws t₀ o, Received H env r (statementOf s e) (runsOf proof) name ws t₀ o ∧ o.result = .ok () ∧
       e.writes = writesOf r (changes name t₀ o.txn ws) ∧ ∀ i ∈ ws, get (name i) s.accounts = some (r.account (acct t₀ i))) ∨
       SomeBroken (runsOf proof) := by
   obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2
   have acc := evid.resolve_left some_
-  rw [ev] at acc
-  obtain ⟨name, ws, t₀, o, rec⟩ := receives _ _ acc
+  obtain ⟨name, ws, t₀, o, rec⟩ := receives _ _ (ev.imp (fun q => by rw [q] at acc; exact acc) fun q => by rw [q] at acc; exact acc)
   refine (all_proved (runsOf proof)).imp_left fun pf => ⟨name, ws, t₀, o, rec, ?_⟩
   cases rec with
   | mk mem callees states charged before after =>

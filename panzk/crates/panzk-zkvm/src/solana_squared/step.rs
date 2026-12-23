@@ -46,7 +46,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
-use dsig_solana_wire::ledger_run::{EMPTY_DATA, owed};
+use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, owed};
 
 use claims::{Claim, EvItem};
 
@@ -57,7 +57,7 @@ use crate::sem_vm::{HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, S
 /// Lean `Dg`: four words.
 pub type Root = [u64; 4];
 
-const ZERO: Root = [0; 4];
+pub(crate) const ZERO: Root = [0; 4];
 /// Lean `depth`.
 pub const DEPTH: usize = 32;
 /// Lean `keyDepth`: a key signs `2^KEY_DEPTH` updates.
@@ -511,8 +511,8 @@ pub struct Transaction {
     /// Solana accounts it leaves. What established them is claimed.
     pub writes: Vec<(Root, Account)>,
     pub legs: Vec<StepLeg>,
-    /// Recipient above, and lamports.
-    pub exits: Vec<(Root, u64)>,
+    /// What leaves above.
+    pub exits: Vec<Crossing>,
     pub fee: u64,
 }
 
@@ -524,7 +524,7 @@ impl Transaction {
 }
 
 /// The digest of the transaction that pays `exits` and touches `keys`, both in order.
-pub fn tx_of(salt: &Root, exits: &[(Root, u64)], keys: impl Iterator<Item = Root>) -> Root {
+pub fn tx_of(salt: &Root, exits: &[Crossing], keys: impl Iterator<Item = Root>) -> Root {
     chain(&std::iter::once(h(*salt, owed(exits))).chain(keys).collect::<Vec<_>>())
 }
 
@@ -551,8 +551,8 @@ pub struct Batch {
     /// Words of the tape that hold an index into `far`.
     refs: Vec<usize>,
     claims: Vec<Claim>,
-    deposits: Vec<(Root, u64)>,
-    exits: Vec<(Root, u64)>,
+    deposits: Vec<Crossing>,
+    exits: Vec<Crossing>,
     acts: u64,
 }
 
@@ -581,6 +581,10 @@ impl Batch {
     }
 
     /// The claims so far, in order: what [`claims::discharge`] will ask a proof of each of.
+    pub fn exits(&self) -> &[Crossing] {
+        &self.exits
+    }
+
     pub fn claims(&self) -> &[Claim] {
         &self.claims
     }
@@ -610,10 +614,11 @@ impl Batch {
         self.acts += 1;
     }
 
-    /// Take in the next deposit made above, wherever it goes: to the account of a key, to a Solana account or a mint, to a new
-    /// account where the address has none, or, where another address has its place, back to it as an exit.
-    pub fn deposit(&mut self, to: Root, lamports: u64) -> Result<(), StepError> {
+    /// Take in the next entry made above: `lamports` for `to`, wherever they go: to the account of a key, to a Solana account or a mint, to a new
+    /// account where the address has none, or, where another address has its place, back to `back` as an exit.
+    pub fn deposit_back(&mut self, to: Root, lamports: u64, back: Root) -> Result<(), StepError> {
         let amount = StepError::Shape("an amount");
+        let data = carried(&back, &ZERO);
         if lamports >= LIMIT {
             return Err(amount);
         }
@@ -632,7 +637,8 @@ impl Batch {
                 self.tape.push(lamports);
                 self.far(sibs);
                 self.tape.extend([0, 0]);
-                self.exits.push((to, lamports));
+                self.tape.extend([back, ZERO].concat());
+                self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
             }
             old => {
                 let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
@@ -649,6 +655,7 @@ impl Batch {
                     self.tape.push(lamports);
                     self.far(sibs);
                     self.tape.extend([0, 0]);
+                    self.tape.extend(data);
                 } else {
                     self.tag(12);
                     let r = was.unwrap_or([ZERO; 6]);
@@ -656,13 +663,77 @@ impl Batch {
                     self.tape.push(lamports);
                     self.far(sibs);
                     self.tape.extend([was.is_some() as u64, 0]);
+                    self.tape.extend(data);
                 }
                 self.ledger.vault = vault;
             }
         }
         self.ledger.inbox += 1;
-        self.deposits.push((to, lamports));
+        self.deposits.push(Crossing { to, n: lamports, kind: wire::VALUE, data });
         self.acts += 1;
+        Ok(())
+    }
+
+    /// The same for an entry that names nobody else to have it back.
+    pub fn deposit(&mut self, to: Root, lamports: u64) -> Result<(), StepError> {
+        self.deposit_back(to, lamports, to)
+    }
+
+    /// Take in the next entry made above, a call, and give it back: its message is not run. Any call may be, so none holds up the queue; that one was
+    /// which could run is for the committee to refuse.
+    pub fn bounce(&mut self, to: Root, lamports: u64, back: Root, salt: Root) -> Result<(), StepError> {
+        if lamports >= LIMIT || self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("an amount, or more exits than a settlement records"));
+        }
+        self.tag(17);
+        self.tape.extend([to, back, salt].concat());
+        self.tape.extend([lamports, 0, 0, 0]);
+        self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
+        self.ledger.inbox += 1;
+        self.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data: carried(&back, &salt) });
+        self.acts += 1;
+        Ok(())
+    }
+
+    /// Take in the next entry made above, a call: its lamports go to `to`, which pays for the message, and the message's transaction `t` runs.
+    /// On an error the batch is as it was.
+    pub fn call(&mut self, to: Root, lamports: u64, back: Root, t: &Transaction) -> Result<(), StepError> {
+        if t.writes.is_empty() {
+            return Err(StepError::Shape("a call that writes nothing"));
+        }
+        let mut next = self.clone();
+        next.credited(to, lamports)?;
+        let data = carried(&back, &t.salt);
+        next.tape.extend([back, t.salt].concat());
+        next.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data });
+        next.acts += 1;
+        next.perform(t, true)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// The part of a call that is a deposit to a Solana account.
+    fn credited(&mut self, to: Root, lamports: u64) -> Result<(), StepError> {
+        let amount = StepError::Shape("an amount");
+        let old = self.ledger.get(&to).cloned();
+        let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
+        let mut new = old.unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
+        match &mut new {
+            Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l = l.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?,
+            Account::Vk(_) => return Err(StepError::Shape("a call paid for by an account of a key")),
+        }
+        if lamports >= LIMIT || (was.is_none() && self.ledger.acc.node(0, place(&to)) != ZERO) {
+            return Err(StepError::Place);
+        }
+        self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(StepError::Shape("an amount"))?;
+        let (sibs, _) = self.ledger.put(to, new)?;
+        self.tag(16);
+        let r = was.unwrap_or([ZERO; 6]);
+        self.tape.extend([to, r[1], r[2]].concat());
+        self.tape.push(lamports);
+        self.far(sibs);
+        self.tape.extend([was.is_some() as u64, 0]);
+        self.ledger.inbox += 1;
         Ok(())
     }
 
@@ -733,15 +804,29 @@ impl Batch {
     /// Run a transaction. What the program would refuse is refused when the batch is proved; here the
     /// ledger has only to be able to hold what the transaction leaves.
     pub fn transaction(&mut self, t: &Transaction) -> Result<(), StepError> {
+        self.perform(t, false)
+    }
+
+    /// `ordered`: the item of the call that ordered it is written, but for the transaction's digest and what it owes.
+    fn perform(&mut self, t: &Transaction, ordered: bool) -> Result<(), StepError> {
         if self.exits.len().saturating_add(t.exits.len()) > dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
+        // More than a payment is beside evidence (Lean `Step.exit`, `told`).
+        if t.exits.iter().any(|x| x.kind == wire::BACK || (x.kind != wire::VALUE && t.writes.is_empty())) {
+            return Err(StepError::Shape("an exit that is not a transaction's to make"));
+        }
         let tx = t.digest();
-        self.tag(6);
-        self.tape.extend(tx);
-        self.tape.extend(t.salt);
-        self.tape.extend(owed(&t.exits));
         let mut items = Vec::new();
+        if ordered {
+            self.tape.extend(tx);
+            items.push(EvItem::Posted);
+        } else {
+            self.tag(6);
+            self.tape.extend(tx);
+            self.tape.extend(t.salt);
+        }
+        self.tape.extend(owed(&t.exits));
         for (k, a) in &t.writes {
             let was = self.ledger.get(k).map(|a| record(k, a).ok_or(StepError::Shape("an account"))).transpose()?;
             let new = record(k, a).ok_or(StepError::Shape("an account"))?;
@@ -796,14 +881,13 @@ impl Batch {
             }
             items.push(EvItem::Call { key: g.key, commitment: g.commitment, moves: g.moves });
         }
-        for (i, (to, n)) in t.exits.iter().enumerate() {
+        for (i, x) in t.exits.iter().enumerate() {
             self.tag(9);
-            self.tape.extend(to);
-            self.tape.extend(owed(&t.exits[i + 1..]));
-            self.tape.extend([*n, 0, 0, 0]);
-            self.ledger.vault = self.ledger.vault.checked_sub(*n).ok_or(StepError::Refused)?;
-            self.exits.push((*to, *n));
-            items.push(EvItem::Exit { to: *to, lamports: *n });
+            self.tape.extend([x.to, owed(&t.exits[i + 1..]), x.data].concat());
+            self.tape.extend([x.n, x.kind, 0, 0]);
+            self.ledger.vault = self.ledger.vault.checked_sub(x.n).ok_or(StepError::Refused)?;
+            self.exits.push(*x);
+            items.push(EvItem::Exit(*x));
         }
         let done = Ledger::mark(&mut self.ledger.done, tx)?;
         self.tag(10);
@@ -835,8 +919,8 @@ impl Batch {
                     0
                 }
                 l1::DEPOSIT => {
-                    out.push(item(l1::DEPOSIT, &[&words[..25], far(words[25], DEPTH)]));
-                    28
+                    out.push(item(l1::DEPOSIT, &[&words[..25], far(words[25], DEPTH), &words[28..32]]));
+                    32
                 }
                 l1::BEGIN => {
                     out.push(item(l1::BEGIN, &[&words[..12]]));
@@ -850,17 +934,21 @@ impl Batch {
                     out.push(item(l1::KEY_PATH, &[far(words[34], KEY_DEPTH)]));
                     36
                 }
-                l1::EXIT => {
-                    out.push(item(l1::EXIT, &[&words[..9]]));
-                    12
-                }
-                l1::CREDIT => {
-                    out.push(item(l1::CREDIT, &[&words[..13], &words[14..15], far(words[13], DEPTH)]));
+                l1::EXIT if words[13] == l1::VALUE => {
+                    out.push(item(l1::EXIT, &[&words[..8], &words[12..13]]));
                     16
                 }
+                l1::CREDIT => {
+                    out.push(item(l1::CREDIT, &[&words[..13], &words[14..15], far(words[13], DEPTH), &words[16..20]]));
+                    20
+                }
                 l1::REFUND => {
-                    out.push(item(l1::REFUND, &[&words[..29], far(words[29], DEPTH)]));
-                    32
+                    out.push(item(l1::REFUND, &[&words[..29], far(words[29], DEPTH), &words[32..40]]));
+                    40
+                }
+                l1::BOUNCE => {
+                    out.push(item(l1::BOUNCE, &[&words[..4], &words[12..13], &words[4..12]]));
+                    16
                 }
                 l1::CREATE if words[18] == 0 => {
                     out.push(item(l1::CREATE, &[&words[..8], &words[12..16], far(words[16], DEPTH), far(words[17], DEPTH)]));
@@ -943,8 +1031,8 @@ pub struct ProvingTape {
     pub far: Vec<Root>,
     pub refs: Vec<usize>,
     pub claims: Vec<Claim>,
-    pub deposits: Vec<(Root, u64)>,
-    pub exits: Vec<(Root, u64)>,
+    pub deposits: Vec<Crossing>,
+    pub exits: Vec<Crossing>,
     pub acts: u64,
 }
 
@@ -1061,8 +1149,8 @@ pub fn prove_published_da_l1(
 }
 
 /// Lean `inBlocks` and `outBlocks`, chained.
-fn flows(kind: u64, l: &[(Root, u64)]) -> Root {
-    chain(&l.iter().flat_map(|(k, n)| [*k, [kind, *n, 0, 0]]).collect::<Vec<_>>())
+fn flows(kind: u64, l: &[Crossing]) -> Root {
+    chain(&l.iter().flat_map(|x| x.blocks(kind)).collect::<Vec<_>>())
 }
 
 /// A proved batch.
@@ -1081,7 +1169,7 @@ pub struct BatchZk {
 
 impl BatchZk {
     /// What its proof is of; `None` when a claim is of an account the program does not keep.
-    fn statement(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)]) -> Option<SemVmStatement> {
+    fn statement(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing]) -> Option<SemVmStatement> {
         let claims = self.claims_digest(inst)?;
         Some(batch_statement(inst, pre, &self.post, self.acts, &claims, [deposits, exits], [self.ret0, self.fuel_out]))
     }
@@ -1099,7 +1187,7 @@ impl BatchZk {
 
 /// What a batch's proof states: the digest of its claims, its flows in and out, and the run's result and fuel.
 fn batch_statement(
-    inst: &Root, pre: &Root, post: &Root, acts: u64, claims: &Root, [deposits, exits]: [&[(Root, u64)]; 2], [ret0, fuel_out]: [u64; 2],
+    inst: &Root, pre: &Root, post: &Root, acts: u64, claims: &Root, [deposits, exits]: [&[Crossing]; 2], [ret0, fuel_out]: [u64; 2],
 ) -> SemVmStatement {
     SemVmStatement {
         entry_region: 0,
@@ -1130,8 +1218,8 @@ pub struct HiddenBatch {
 
 impl HiddenBatch {
     /// [`verify_batch_zk`]. The caller has still to be shown what the claims are answered by.
-    pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)], profile: BinZkProfile) -> Result<(), SemVmError> {
-        if deposits.iter().chain(exits).any(|x| x.1 >= LIMIT) {
+    pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
+        if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let st = batch_statement(inst, pre, &self.post, self.acts, &self.claims, [deposits, exits], [self.ret0, self.fuel_out]);
@@ -1143,9 +1231,9 @@ impl HiddenBatch {
 /// `deposits` and paying `exits`, in order. The caller has still to check [`BatchZk::claims`] ([`claims::discharge`]); with
 /// none, nothing is left.
 pub fn verify_batch_zk(
-    inst: &Root, pre: &Root, deposits: &[(Root, u64)], exits: &[(Root, u64)], profile: BinZkProfile, b: &BatchZk,
+    inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile, b: &BatchZk,
 ) -> Result<(), SemVmError> {
-    if deposits.iter().chain(exits).any(|x| x.1 >= LIMIT) {
+    if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
         return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
     }
     let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;

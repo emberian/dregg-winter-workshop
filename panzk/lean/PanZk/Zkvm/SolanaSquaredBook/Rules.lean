@@ -227,6 +227,12 @@ structure CW.Lt (c : CW) (n : Nat) : Prop where
   wr : c.wr.id < n
   acts : c.acts.id < n
 
+theorem CW.Lt.mono {c : CW} {n m : Nat} (h : c.Lt n) (l : n ≤ m) : c.Lt m :=
+  ⟨h.acc.mono l, h.done.mono l, h.reg.mono l, h.inst.mono l, h.tx.mono l, h.nm.mono l, h.ev.mono l, h.claims.mono l, h.deposits.mono l,
+    h.exits.mono l, h.pay.mono l, Nat.lt_of_lt_of_le h.vault l, Nat.lt_of_lt_of_le h.fees l, Nat.lt_of_lt_of_le h.inbox l,
+    Nat.lt_of_lt_of_le h.slot l, Nat.lt_of_lt_of_le h.bond l, Nat.lt_of_lt_of_le h.fn l, Nat.lt_of_lt_of_le h.fa l, Nat.lt_of_lt_of_le h.fv l,
+    Nat.lt_of_lt_of_le h.op l, Nat.lt_of_lt_of_le h.wr l, Nat.lt_of_lt_of_le h.acts l⟩
+
 theorem CW.Lt.wires {c : CW} {n : Nat} (h : c.Lt n) : ∀ w ∈ c.wires, w.id < n := by
   intro w hw
   have d : ∀ {x : DW}, x.Lt n → w ∈ x.wires → w.id < n := by

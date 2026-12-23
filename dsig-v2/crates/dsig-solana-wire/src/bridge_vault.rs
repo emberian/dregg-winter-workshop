@@ -9,6 +9,10 @@
 //!   chain's value there.
 //! * A batch ([`Header`]) settles on a quorum of the committee over its digest, in order, from the
 //!   settled state. The vault itself checks that its lamports cover what the batch pays out.
+//! * A deposit may carry a message ([`POST`]), which runs below as its signers' own or goes back. No batch settles that leaves behind an entry older than
+//!   the vault's window ([`V_WINDOW`]; Lean `Boundary.taken_or_returned`).
+//! * An exit may be a call ([`INVOKE`], [`Call`]), made once, signed for the account that asked and never by the vault. [`READ`] says what the
+//!   settled ledger has.
 //! * An exit is claimed with a path under the batch's exit root ([`exit_leaf`]). One addressed to [`SETTLER`] is for the work of
 //!   settling: it is paid to whoever carried the run or the check beside which the batch settled, every call of which that key signed,
 //!   and not to who signed the settlement (Lean `settler_is_who_carried`, `paying_the_signer_robs`).
@@ -35,6 +39,8 @@
 //!   it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
 
 use crate::keccak::{Digest, Keccak256Oracle};
+use crate::ledger_run::{Crossing, Dg, bytes};
+use dsig_field::keccak::digest50_framed;
 
 pub const OPEN: u8 = 32;
 pub const DEPOSIT: u8 = 33;
@@ -87,7 +93,14 @@ pub const ESCAPE_CONSENT: u8 = 63;
 
 /// Close the record of a deposit that a batch took in, for whoever paid for it.
 pub const DEPOSIT_CLOSE: u8 = 66;
-// 67 and 68 are `crate::vault_order`'s.
+// 67 and 68 are `crate::vault_order`'s, 70 to 76 `crate::crossing`'s.
+
+/// Send a message into the ledger: an entry whose signers sign it by signing this ([`Post`]).
+pub const POST: u8 = 80;
+/// Make the call that an exit is ([`Call`]).
+pub const INVOKE: u8 = 81;
+/// What the settled ledger has: an account ([`crate::wind_out::Escape`]'s record and path), or that a message ran.
+pub const READ: u8 = 82;
 
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
@@ -155,7 +168,9 @@ pub const V_ESCAPED: usize = V_RECLAIMED + 8;
 /// The step ledger's name as its signatures have it (Lean `Cx.inst`), whose batches this program runs before
 /// they settle; or the name of that and the keys of its proofs. Zero: neither.
 pub const V_EXECUTION: usize = V_ESCAPED + 8;
-pub const VAULT_LEN: usize = V_EXECUTION + 32;
+/// Slots an entry of the queue may wait while batches settle: none settles that leaves an older one behind (Lean `Acts.settle`).
+pub const V_WINDOW: usize = V_EXECUTION + 32;
+pub const VAULT_LEN: usize = V_WINDOW + 8;
 
 // A deposit's record, at `[DEPOSIT_SEED, vault, index]`.
 pub const D_INDEX: usize = 8;
@@ -168,7 +183,15 @@ pub const D_SUM: usize = D_CHAIN + 32;
 pub const D_BACK: usize = D_SUM + 8;
 /// Who paid for the record, and gets that back: nothing reads a record once a batch took the deposit in.
 pub const D_PAYER: usize = D_BACK + 32;
-pub const DEPOSIT_LEN: usize = D_PAYER + 32;
+/// The kind of the entry ([`crate::ledger_run::Crossing::kind`]) and its data ([`crate::ledger_run::carried`]).
+pub const D_KIND: usize = D_PAYER + 32;
+pub const D_DATA: usize = D_KIND + 8;
+/// The slot it was made in.
+pub const D_SLOT: usize = D_DATA + 32;
+/// The message of a call follows.
+pub const DEPOSIT_LEN: usize = D_SLOT + 8;
+/// The most bytes of one.
+pub const MAX_MESSAGE: usize = crate::claim_run::MESSAGE;
 
 // A settled batch that pays exits, at `[BATCH_SEED, vault, seq]`. The claim that leaves nothing to claim closes it.
 pub const B_DIGEST: usize = 8;
@@ -189,8 +212,8 @@ pub const MAX_EXITS: usize = 1 << EXIT_DEPTH;
 pub const MAX_MEMBERS: usize = 64;
 
 /// `OPEN` data after the opcode: namespace, mint, genesis state, committee body, lease slots,
-/// unbonding window, least bond, slots to the wind-out, the step ledger's name.
-pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32;
+/// unbonding window, least bond, slots to the wind-out, the step ledger's name, slots an entry may wait.
+pub const OPEN_DATA: usize = 32 + 32 + 50 + HANDOFF_BODY + 32 + 32 + 8;
 /// The most slots a vault of a step ledger may take, lease and all, before it can be frozen: some 300 days. Nobody deposits into one
 /// that never ends.
 pub const MAX_WIND_SLOTS: u64 = 1 << 26;
@@ -361,13 +384,91 @@ pub fn cert_message(batch: &Digest) -> [u8; CERT_BYTES] {
     m
 }
 
-/// The deposit chain with one more deposit.
-pub fn deposit_link(h: &impl Keccak256Oracle, chain: &Digest, index: u64, amount: u64, to: &Digest50) -> Digest {
-    h.keccak256_slices(&[b"SSQDLNK1", chain, &index.to_le_bytes(), &amount.to_le_bytes(), to])
+/// [`CLAIM`]'s data after the opcode: batch, exit index, amount, kind and data of the exit ([`Crossing`]), path.
+pub const CLAIM_DATA: usize = CLAIM_PATH + 32 * EXIT_DEPTH;
+/// Where the kind is in it, the data, and the path.
+pub const CLAIM_KIND: usize = 20;
+pub const CLAIM_WHAT: usize = CLAIM_KIND + 8;
+pub const CLAIM_PATH: usize = CLAIM_WHAT + 32;
+
+/// The chain of the queue with one more entry.
+pub fn deposit_link(h: &impl Keccak256Oracle, chain: &Digest, index: u64, amount: u64, to: &Digest50, kind: u64, data: &Digest) -> Digest {
+    h.keccak256_slices(&[b"SSQDLNK2", chain, &index.to_le_bytes(), &amount.to_le_bytes(), to, &kind.to_le_bytes(), data])
 }
 
-pub fn exit_leaf(h: &impl Keccak256Oracle, instance: &[u8; 32], seq: u64, index: u32, recipient: &[u8; 32], amount: u64) -> Digest {
-    h.keccak256_slices(&[b"SSQEXIT1", instance, &seq.to_le_bytes(), &index.to_le_bytes(), recipient, &amount.to_le_bytes()])
+pub fn exit_leaf(h: &impl Keccak256Oracle, instance: &[u8; 32], seq: u64, index: u32, x: &Crossing) -> Digest {
+    let (n, kind) = (x.n.to_le_bytes(), x.kind.to_le_bytes());
+    h.keccak256_slices(&[b"SSQEXIT2", instance, &seq.to_le_bytes(), &index.to_le_bytes(), &bytes(&x.to), &n, &kind, &bytes(&x.data)])
+}
+
+// --- Calls ---
+
+/// The salt of the transaction of a Solana message, which is what an entry that is a call carries.
+pub fn message_salt(message: &[u8]) -> Dg {
+    crate::claim_run::dg(&digest50_framed(b"solana-squared.tx/v1", &[message])[..32])
+}
+
+/// The accounts whose word a legacy message is, first who pays for it, each 32 bytes; `None` for no such message.
+pub fn message_signers(message: &[u8]) -> Option<&[[u8; 32]]> {
+    // One byte says how many keys there are: a message this short has fewer than 128.
+    let [signers, _, _, keys, rest @ ..] = message else { return None };
+    let (keys, _) = rest.get(..32 * *keys as usize).filter(|_| *keys < 0x80)?.as_chunks::<32>();
+    (*signers != 0 && *signers < 0x80).then_some(())?;
+    keys.get(..*signers as usize)
+}
+
+/// Who signs, on this side, for the account `from` of the ledger of `vault`: the program address of `[CALLER_SEED, vault, from]`. The vault signs no
+/// call itself, for it owns the operator's bond.
+pub const CALLER_SEED: &[u8; 8] = b"SSQCALLR";
+
+/// An instruction that an account of the ledger asks for here, as the bytes that the ledger's exit names: the program, whether
+/// the call says whose it is ([`ORIGIN`]), how many accounts, each an address and whether it is written, and the instruction's data.
+///
+/// An account that is the address `[CALLER_SEED, vault, from]` signs. So a program that has never heard of the ledger knows its accounts by
+/// their signatures, and tokens held by that address are the account's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Call<'a> {
+    pub program: &'a [u8; 32],
+    pub told: bool,
+    accounts: &'a [[u8; 33]],
+    pub data: &'a [u8],
+}
+
+/// What follows the data of a call that says whose it is: a tag, the batch, the exit's number in it, lamports, and the account that asked.
+pub const ORIGIN: usize = 8 + 8 + 8 + 8 + 32;
+pub const ORIGIN_TAG: &[u8; 8] = b"SSQCALL1";
+pub const MAX_CALL_ACCOUNTS: usize = 16;
+pub const MAX_CALL_DATA: usize = 512;
+
+pub fn origin(seq: u64, index: u32, amount: u64, from: &[u8; 32]) -> [u8; ORIGIN] {
+    let (mut o, mut at) = ([0; ORIGIN], 0);
+    put(&mut o, &mut at, *ORIGIN_TAG);
+    put(&mut o, &mut at, seq.to_le_bytes());
+    put(&mut o, &mut at, (index as u64).to_le_bytes());
+    put(&mut o, &mut at, amount.to_le_bytes());
+    put(&mut o, &mut at, *from);
+    o
+}
+
+impl<'a> Call<'a> {
+    pub fn read(b: &'a [u8]) -> Option<Self> {
+        let (program, rest) = b.split_first_chunk::<32>()?;
+        let [told @ 0..=1, n, rest @ ..] = rest else { return None };
+        let (accounts, data) = rest.split_at_checked(33 * *n as usize)?;
+        let accounts = accounts.as_chunks::<33>().0;
+        (*n as usize <= MAX_CALL_ACCOUNTS && data.len() <= MAX_CALL_DATA && accounts.iter().all(|a| a[32] <= 1))
+            .then_some(Call { program, told: *told == 1, accounts, data })
+    }
+
+    /// Its accounts: each address, and whether it is written.
+    pub fn accounts(&self) -> impl ExactSizeIterator<Item = (&'a [u8; 32], bool)> + use<'a> {
+        self.accounts.iter().map(|a| (a.first_chunk().expect("32 bytes"), a[32] == 1))
+    }
+}
+
+/// The data of an exit that is the call with the bytes `call`, asked for by the account `from`.
+pub fn call_digest(from: &[u8; 32], call: &[u8]) -> Dg {
+    crate::claim_run::dg(&digest50_framed(b"solana-squared.call/v1", &[from, call])[..32])
 }
 
 /// The name an exit for the work of settling its batch is addressed to (Lean `settlerName`). It is nobody's address.
@@ -508,7 +609,7 @@ mod tests {
         }
         assert!(lapsed(Some(5), None, 6) && !lapsed(Some(5), None, 5) && !lapsed(Some(5), Some(5), 9) && lapsed(Some(5), Some(6), 9));
         assert!(!lapsed(None, None, 9));
-        let mut leaf = exit_leaf(&H, &[1; 32], 0, 5, &[2; 32], 7);
+        let mut leaf = exit_leaf(&H, &[1; 32], 0, 5, &Crossing::value([2; 4], 7));
         let path = [[0; 32]; EXIT_DEPTH];
         let root = exit_root_of_path(&H, leaf, 5, &path);
         leaf[0] ^= 1;

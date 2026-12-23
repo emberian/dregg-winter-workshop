@@ -5,6 +5,7 @@
 //! The program, its accounts and its compute limits are the ones a cluster has. Two things are not: the keys are fixed, and the
 //! Ed25519 precompile is a builtin here that costs one unit, since LiteSVM's own needs OpenSSL.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
 use dsig_solana_wire::semvm::{machine, settle};
@@ -20,11 +21,10 @@ use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
 use solana_signer::Signer as _;
 use solana_transaction::versioned::VersionedTransaction;
 
-use super::batch::{Place, exit_tree};
+use super::batch::{Place, claim_data};
 use super::evidence::{Address, Exit};
 use super::operator::{Certificate, signed_by};
-use super::step::Root;
-use super::{Deposit, Digest, NATIVE, solana_key};
+use super::{Deposit, Digest, solana_key};
 use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID as TOKEN;
 
 const PROGRAM: Pubkey = Pubkey::new_from_array([97; 32]);
@@ -42,6 +42,8 @@ pub const BOND: u64 = 1_000;
 pub const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
 const WIND_SLOTS: u64 = 1_000;
+/// Slots a deposit may wait while batches settle.
+pub const WINDOW: u64 = 100_000;
 /// Bytes of a proof or a key in one transaction, and the units a call that checks may use.
 const CHUNK: usize = 3_600;
 const CRANK: u32 = 1_350_000;
@@ -198,7 +200,7 @@ impl Devnet {
         // L1 can wind out a vault only when it can open its state, a step ledger's.
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_SLOTS, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(BOND_ACCOUNT), ro(Pubkey::default())];
         l.send(&[ix(accounts, data)], false, 400_000)?;
         let data = [&[l1::BOND][..], &BOND.to_le_bytes()].concat();
@@ -286,9 +288,7 @@ impl Devnet {
     pub fn queue(&self) -> Vec<Deposit> {
         (self.inbox()..self.vault_u64(l1::V_DEPOSITS))
             .map(|i| {
-                let r = self.svm.get_account(&self.record(l1::DEPOSIT_SEED, i)).expect("a deposit's record").data;
-                let amount = u64::from_le_bytes(r[l1::D_AMOUNT..l1::D_TO].try_into().expect("8 bytes"));
-                Deposit { asset: NATIVE, amount, to: r[l1::D_TO..l1::D_CHAIN].try_into().expect("50 bytes") }
+                Deposit::of_record(&self.svm.get_account(&self.record(l1::DEPOSIT_SEED, i)).expect("a deposit's record").data)
             })
             .collect()
     }
@@ -314,7 +314,7 @@ impl Devnet {
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
         let batch = self.record(l1::BATCH_SEED, h.seq);
         let mut accounts =
-            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
+            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(self.record(l1::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
         accounts.extend(check.map(|k| ro(Pubkey::new_from_array(k))));
         let m = cert_message(&h.digest(&H));
         let sigs = cert.signatures.iter().map(|(i, s)| (cert.members[*i as usize], *s, m.to_vec())).collect::<Vec<_>>();
@@ -323,10 +323,7 @@ impl Devnet {
 
     /// Pay exit `i` of a settled batch to its recipient, or to the batch's settler.
     pub fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<u64, String> {
-        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
-        let path = exit_tree(&at, exits).1[i];
-        let data =
-            [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &exits[i].amount.to_le_bytes(), path.as_flattened()].concat();
+        let data = [&[l1::CLAIM][..], &claim_data(h, exits, i)].concat();
         let record = self.record(l1::BATCH_SEED, h.seq);
         let batch = self.svm.get_account(&record).ok_or("the batch is not settled")?;
         let to = l1::paid_to(batch.data.as_slice().try_into().map_err(|_| "a batch's record")?, &exits[i].recipient);
@@ -404,12 +401,11 @@ impl Devnet {
     }
 
     /// Tell a finished check what its batch took in and paid, and that it is the vault's next.
-    pub fn tell(&mut self, check: &Address, deposits: &[(Root, u64)], exits: &[(Root, u64)], keys: &[[u8; 32]]) -> Result<u64, String> {
+    pub fn tell(&mut self, check: &Address, deposits: &[Crossing], exits: &[Crossing], keys: &[[u8; 32]]) -> Result<u64, String> {
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(Pubkey::new_from_array(*check))];
         let mut spent = 0;
         for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
-            let flow = |(to, n): &(Root, u64)| to.iter().chain([n]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-            let data = [vec![l1::CHECK_FLOWS, kind], list.iter().flat_map(flow).collect()].concat();
+            let data = [vec![l1::CHECK_FLOWS, kind], list.iter().flat_map(Crossing::to_bytes).collect()].concat();
             spent += self.send(&[ix(accounts.clone(), data)], false, 400_000)?;
         }
         let data = [&[l1::CHECK_SETTLE][..], keys.as_flattened()].concat();

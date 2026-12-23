@@ -389,10 +389,10 @@ private def start : L2State where
   bondPool := 0
   slot := 5
 
-private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun k _ _ => k⟩
+private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
-private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩
+private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩
 
 /-- **A leg names no payee.** The gate's leg releases 60 for its action's recipient, and is true: the gate's balance and state
 move as its machine says. The kernel balances the action with any other leg that takes the 60. If the gate's circuit does

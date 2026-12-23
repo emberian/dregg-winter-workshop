@@ -251,6 +251,7 @@ open Classical in
 noncomputable def withApps (args more : Nat) (inst : Dg) (be : Backend P) : Backend (P ⊕ Call) where
   builtin st p := p.elim (be.builtin st) fun _ => false
   bytecode st p := p.elim (be.bytecode st) fun _ => false
+  ordered st p := p.elim (be.ordered st) fun _ => false
   leg vk st p := p.elim (be.leg vk st) fun c => decide ((∃ r, Opens (layout args more) inst r c) ∧ Carries args more c ∧
     vk = wide (ofL (appKey (layout args more) c.prog)) ∧
     st = legSt (ofL c.tx) (ofL c.key) (ofL (commit c.after)) c.lam (c.before.getD 2 0#64) c.tok (ofL (commit c.before)) c.nonce c.slot)
@@ -270,7 +271,7 @@ def claimInputs (L : Layout) (inst : Dg) (cs : List Call) : Queries :=
   chainInputs turbo Dg.zero (cs.map fun c => chain turbo (claimBlocks L c inst)) ++ cs.flatMap fun c => chainInputs turbo Dg.zero (claimBlocks L c inst)
 
 /-- The blocks a collision may be of: the batch's trace's, the state's, the two public lists' and the claims'. -/
-def allInputs (T : Trace) (s : L2State) (ds es : List (Dg × Word)) (L : Layout) (inst : Dg) (cs : List Call) : Queries :=
+def allInputs (T : Trace) (s : L2State) (ds es : List Crossing) (L : Layout) (inst : Dg) (cs : List Call) : Queries :=
   settlementInputs T s ds es ++ claimInputs L inst cs
 
 theorem each_carries {args more : Nat} {inst : Dg} {Bad : Dg → Prop} : ∀ {rs : List Dg} {l : List Call},
@@ -291,16 +292,16 @@ theorem claims_of (L : Layout) (inst : Dg) (calls : List Call) : (calls.map (dis
   simp only [List.map_map, Function.comp_def, Discharge.claim, discharge, Discharge.blocks, claimBlocks]
 
 /-- The kernel's half: a batch of the step book whose claims are of opened calls, each carried out. -/
-theorem calls_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg} {n : Word} {ds es : List (Dg × Word)} {s : L2State} (good : Good s)
+theorem calls_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg} {n : Word} {ds es : List Crossing} {s : L2State} (good : Good s)
     (deposits : List Deposit) {args more : Nat} {calls : List Call} (within : StateIn turbo D s) (rootin : RootIn turbo D s)
     (ok : ∀ c ∈ calls, Carries args more c ∧ ∃ r, Opens (layout args more) inst r c)
     (root : claims = chain turbo (calls.map fun c => chain turbo (claimBlocks (layout args more) c inst)))
     (hc : Covers D (claimInputs (layout args more) inst calls)) (hd : ChainIn turbo D Dg.zero (inBlocks ds)) (he : ChainIn turbo D Dg.zero (outBlocks es))
     {x : Left} (hx : BookStep turbo D (rootOf turbo s) inst post x) (hin : zeroAc.In turbo D x)
     (outs : (zeroAc.after turbo x).words = n :: (claims.words ++ ((chain turbo (inBlocks ds)).words ++ (chain turbo (outBlocks es)).words)))
-    (nd : NextDeposits (bookCfg turbo D deposits) s.inbox ds) :
+    (nd : NextDeposits turbo D (bookCfg turbo D deposits) s.inbox ds) :
     ∃ acts t, applyAll (bookCfg turbo D deposits) (withApps args more inst (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat) := by
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
   obtain ⟨hc, hb⟩ := hc.split
   have hc := hc.chain
   rw [← claims_of (P := List (Dg × Dg) × List Dg)] at root hc
@@ -328,25 +329,25 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
     (W : Nat → Nat) (hW : ∀ x, W x < 2 ^ 64)
     (Qopen : List R → R → Bool) (hQ : ∀ x e, Qopen x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
-    (cs : List (Co R (List R))) (rows : Nat) (inst post claims : Dg) (n : Word) (ds es : List (Dg × Word))
+    (cs : List (Co R (List R))) (rows : Nat) (inst post claims : Dg) (n : Word) (ds es : List Crossing)
     (bank : Nat → R) (A : List R → Adv R) (s : L2State) (good : Good s) (reg : RegisteredMints turbo s) (deposits : List Deposit)
     (args more : Nat) {Bad : Dg → Prop} {rs : List Dg} (links : Links (layout args more) inst Dg.zero rs claims) (runs : ∀ r ∈ rs, Runs Bad r) :
     let G := HiddenTiled.tiledGeom solanaSquaredStepBook sh logK
     let T := readTrace G solanaSquaredStepBook sh W
     ShapeOk G T → BookRuns cs node G solanaSquaredStepBook T →
     BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es claims →
-    (∀ i (h : i < ds.length), deposits[s.inbox + i]? = some ⟨native, (ds[i]).2.toNat, wide (ds[i]).1⟩) →
     ∃ calls : List Call, PanZk.Pool.SwapClear.Each (Opens (layout args more) inst) rs calls ∧
       let D : Asked := fun a b => (a, b) ∈ allInputs T s ds es (layout args more) inst calls
       let cfg := bookCfg turbo D deposits
+      NextDeposits turbo D cfg s.inbox ds →
       ((∀ c ∈ calls, Carries args more c) ∧
         ∃ acts t, applyAll cfg (withApps args more inst (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-          t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)) ∨
+          t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
       Broken turbo D ∨ (∃ r ∈ rs, Bad r) ∨ Few S Qopen cs (totalBound R G T rows) bank A := by
-  intro G T hsh hruns checks nd
+  intro G T hsh hruns checks
   obtain ⟨calls, opens, root⟩ := links_open (layout_shaped args more) links
   refine ⟨calls, opens, ?_⟩
-  intro D cfg
+  intro D cfg nd
   by_cases few : Few S Qopen cs (totalBound R G T rows) bank A
   · exact .inr (.inr (.inr few))
   by_cases nb : Broken turbo D
@@ -510,8 +511,8 @@ theorem three_levels (l1 port₂ l2 port₃ l3 : FractalSolanaSquared.Amounts) (
 structure Seen where
   pre : Dg
   post : Dg
-  deposits : List (Dg × Word)
-  exits : List (Dg × Word)
+  deposits : List Crossing
+  exits : List Crossing
   /-- How many actions the batch has, and the digest of its claims. -/
   acts : Word
   claims : Dg

@@ -6,13 +6,14 @@
 //! ([`Settled::verify`]) knows the batch is not withheld. A light client ([`light_verify`]) follows the committees from its
 //! anchor, takes a certified header, samples the data under its 144 bytes and opens one account under the header's state.
 
+use dsig_solana_wire::ledger_run::{Crossing, bytes};
 use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header};
 use dsig_solana_wire::keccak::HostKeccak256;
 
 use super::super::batch::{Availability, BatchError, Place, exit_tree, light_header, publish};
 use super::super::evidence::{Exit, StepChain, World};
 use super::super::operator::{Certificate, Step};
-use super::super::{Account, Deposit, Digest, NATIVE, solana_key};
+use super::super::{Account, Deposit, Digest, NATIVE};
 use super::claims::ClaimBundle;
 use super::{Batch, BatchZk, DEPTH, FUEL, Ledger, Root, ZERO, chain, h, narrow, place, record, step_book, wide};
 
@@ -36,16 +37,18 @@ pub struct Settled {
     pub availability: Availability,
 }
 
+/// The entries of lamports as a step ledger's digests have them.
+pub fn crossings(deposits: &[Deposit]) -> Result<Vec<Crossing>, BatchError> {
+    deposits.iter().map(|d| d.crossing().filter(|_| d.asset == NATIVE).ok_or(BatchError::Deposits)).collect()
+}
+
 /// The header of a batch that takes the ledger `pre`, whose first untaken deposit is number `inbox`, to `post`.
 pub fn header_of(
-    at: &Place, inbox: u64, pre: &Digest, post: &Digest, deposits: &[Deposit], exits: &[Exit], zoda: [u8; 144],
+    at: &Place, inbox: u64, pre: &Digest, post: &Digest, deposits: &[Crossing], exits: &[Exit], zoda: [u8; 144],
 ) -> Result<Header, BatchError> {
     let mut link = at.inbox_chain;
     for (i, d) in deposits.iter().enumerate() {
-        if d.asset != NATIVE {
-            return Err(BatchError::Deposits);
-        }
-        link = l1::deposit_link(&HostKeccak256, &link, inbox + i as u64, d.amount, &d.to);
+        link = l1::deposit_link(&HostKeccak256, &link, inbox + i as u64, d.n, &wide(&d.to), d.kind, &bytes(&d.data));
     }
     if exits.len() > l1::MAX_EXITS {
         return Err(BatchError::Exits);
@@ -70,7 +73,7 @@ impl Settled {
         at: &Place, pre: &Ledger, batch: BatchZk, claims: ClaimBundle, deposits: Vec<Deposit>, exits: Vec<Exit>, data: Vec<u8>,
     ) -> Result<Self, BatchError> {
         let (zoda, state) = publish(&data)?;
-        let header = header_of(at, pre.inbox, &pre.commitment(), &wide(&batch.post), &deposits, &exits, zoda)?;
+        let header = header_of(at, pre.inbox, &pre.commitment(), &wide(&batch.post), &crossings(&deposits)?, &exits, zoda)?;
         let availability = Availability::open(&header, &data, &state)?;
         Ok(Settled { header, batch, claims, deposits, exits, data, availability })
     }
@@ -79,13 +82,13 @@ impl Settled {
     /// header is this batch's from the state the vault at `at` is in, and that the data under the header is the batch's.
     pub fn verify(&self, world: &World, of: &StepChain, at: &Place, inbox: u64, pre: &Digest) -> Result<(), String> {
         of.verify(world, pre, &wide(&self.batch.post), &self.deposits, &self.exits, &self.batch, &self.claims)?;
-        let made = header_of(at, inbox, pre, &wide(&self.batch.post), &self.deposits, &self.exits, self.header.zoda);
+        let made = header_of(at, inbox, pre, &wide(&self.batch.post), &crossings(&self.deposits).map_err(|e| format!("{e:?}"))?, &self.exits, self.header.zoda);
         if made.map_err(|e| format!("{e:?}"))? != self.header {
             return Err("the header is not of this batch".into());
         }
         let root = |d: &Digest| narrow(d).ok_or("a digest of more than 32 bytes");
-        let deposits = self.deposits.iter().map(|d| Ok((root(&d.to)?, d.amount))).collect::<Result<Vec<_>, &str>>()?;
-        let exits = self.exits.iter().map(|e| Ok((root(&solana_key(&e.recipient))?, e.amount))).collect::<Result<Vec<_>, &str>>()?;
+        let deposits = self.deposits.iter().map(|d| d.crossing().ok_or("a digest of more than 32 bytes")).collect::<Result<Vec<_>, &str>>()?;
+        let exits: Vec<_> = self.exits.iter().map(|e| e.crossing()).collect();
         let (pre, inst) = (root(pre)?, of.instance());
         let words = self.data.chunks(8).map(|c| c.try_into().map(u64::from_le_bytes)).collect::<Result<Vec<_>, _>>();
         let run = step_book().execute_with_args(0, 0, 0, &inst, FUEL, pre, words.map_err(|_| "the data is not words")?);

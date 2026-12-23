@@ -191,7 +191,7 @@ impl Desk {
         let mut deposits = Vec::new();
         for (to, n) in [(payer, FAUCET[0]), (POOL, START.lamports)] {
             b.deposit(key_of(&to), n).map_err(why)?;
-            deposits.push(Deposit { asset: NATIVE, amount: n, to: solana_key(&to) });
+            deposits.push(Deposit::value(n, solana_key(&to)));
         }
         let next = d.now.clone();
         d.settle(b, next, Vec::new(), deposits, Vec::new())?;
@@ -366,11 +366,11 @@ impl Desk {
         let (mut b, salt, made, nfs) = (self.batch(), self.salt(), spend.made, spend.nullifiers);
         let m = self.now.notes.exited(spend, to, lamports, fee, salt, b.ledger().slot)?;
         let legs = vec![claimed(key_of(&NOTES), m.after.commitment(), m.moved)];
-        b.transaction(&Transaction { salt, legs, exits: vec![(to, lamports)], fee, writes: vec![] }).map_err(why)?;
+        b.transaction(&Transaction { salt, legs, exits: vec![dsig_solana_wire::ledger_run::Crossing::value(to, lamports)], fee, writes: vec![] }).map_err(why)?;
         let mut next = State { notes: m.after, ..self.now.clone() };
         next.spent.extend(nfs);
         Self::publish(&mut next, made, r.change.into_iter().collect());
-        self.settle(b, next, vec![Proof::Shielded(Box::new(m.leg))], Vec::new(), vec![Leaves { recipient: r.to.0, amount: lamports }])?;
+        self.settle(b, next, vec![Proof::Shielded(Box::new(m.leg))], Vec::new(), vec![Leaves::pay(r.to.0, lamports)])?;
         Ok(object([("lamports", Num(lamports).write())]))
     }
 

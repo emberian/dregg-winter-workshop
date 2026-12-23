@@ -172,10 +172,10 @@ theorem l1_floor_sound (S : Sight H Q N circuitAt floorAt read) {allows : Floors
 or of a span) and the claims it established. Then the kernel's run it moved by leaves the treasury at `k` with the same floor, under a
 key that keeps it; and each action leaves the lamports the treasury holds plus those it has released as they were, or is a deposit to it. -/
 theorem l1_treasury_conserves {cfg : Config} (bc : BookCfg H Q cfg) (S : Sight H Q N circuitAt floorAt read) {allows : Floors} (A : Means H Q N inst floorAt read allows)
-    {state pre post claims : Dg} {x : Left} (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x) {n : Word} {ds es : List (Dg × Word)}
+    {state pre post claims : Dg} {x : Left} (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x) {n : Word} {ds es : List Crossing}
     (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es)) {cs : List (Call M)} (hq : Hashing H Q N inst cs)
     {quorum : Nat} {signers : List Nat} (moved : movesL1 H state pre (zeroAc.after H x).words n claims ds es quorum signers (established H N inst Dg.zero cs))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits cfg s.inbox ds)
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds)
     (fl : Floored (l1Backend H Q N inst) allows s) {k : Key} {f : Digest} {unit count : Nat} (floor : allows f = vaultFloor unit count read)
     {v : VkAccount} (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f) :
     Broken H Q ∨ ∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ rootOf H s' = post ∧

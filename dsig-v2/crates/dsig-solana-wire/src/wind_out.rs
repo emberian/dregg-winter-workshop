@@ -80,26 +80,55 @@ impl Asked<'_> {
     }
 }
 
+/// The root over the siblings read next of the leaf `v` at `place`.
+fn climb(place: u64, mut v: Dg, r: &mut Reader<'_>) -> Result<Dg, Refused> {
+    for l in 0..DEPTH {
+        let s = r.dg()?;
+        v = if place >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
+    }
+    Ok(v)
+}
+
+/// The six blocks of an account of the state `state` of a vault that took in `inbox` entries (Lean `Opens`, `read_true`). Data: the roots of the
+/// done transactions and of the registry, the ledger's vault, fees, slot and bond pool, the record, the siblings of its place from the leaf up.
+pub fn account(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<[Dg; 6], Refused> {
+    let (done, reg) = (r.dg()?, r.dg()?);
+    let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let blocks = r.take(6 * 32)?;
+    let rec: [Dg; 6] = core::array::from_fn(|i| dg(&blocks[32 * i..]));
+    let v = climb(rec[0][0] as u32 as u64, chain_from(ZERO, &rec), r)?;
+    let a = chain_from(ZERO, &[v, done, [fees, inbox, 0, 0]]);
+    if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
+        return Err(Refused::Account);
+    }
+    Ok(rec)
+}
+
+/// The salt of the message of a transaction the ledger has done (Lean `DoneUnder`, `ran_true`). Data: the roots of the accounts and of the registry, the
+/// ledger's vault, fees, slot and bond pool; the salt, the digest of what the transaction owed, how many accounts it touched (one byte), each; the siblings of
+/// its place among those done.
+pub fn ran(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Dg, Refused> {
+    let (acc, reg) = (r.dg()?, r.dg()?);
+    let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let (salt, pay) = (r.dg()?, r.dg()?);
+    let mut tx = compress(&ZERO, &compress(&salt, &pay));
+    for _ in 0..r.u8()? {
+        tx = compress(&tx, &r.dg()?);
+    }
+    let done = climb(tx[0] as u32 as u64, tx, r)?;
+    let a = chain_from(ZERO, &[acc, done, [fees, inbox, 0, 0]]);
+    if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
+        return Err(Refused::Account);
+    }
+    Ok(salt)
+}
+
 impl Escape {
-    /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, the roots of the done transactions and of the
-    /// registry, the ledger's vault, fees, slot and bond pool, the record, the siblings of its place from the leaf up.
+    /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, then [`account`]'s.
     pub fn read(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
         let by = r.u8()?;
-        let (done, reg) = (r.dg()?, r.dg()?);
-        let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        let blocks = r.take(6 * 32)?;
-        let rec: [Dg; 6] = core::array::from_fn(|i| dg(&blocks[32 * i..]));
-        let [key, x, m, _, commitment, pt] = rec;
+        let [key, x, m, _, commitment, pt] = account(state, inbox, r)?;
         let place = key[0] as u32;
-        let mut v = chain_from(ZERO, &rec);
-        for l in 0..DEPTH {
-            let s = r.dg()?;
-            v = if place >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
-        }
-        let a = chain_from(ZERO, &[v, done, [fees, inbox, 0, 0]]);
-        if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
-            return Err(Refused::Account);
-        }
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
             (5 | 6, ONE_TIME | SIGNER | TREASURY) | (5, OWNER) | (6, RUNS) => (if pt[0] == 0 { 0 } else { pt[1] }, x),

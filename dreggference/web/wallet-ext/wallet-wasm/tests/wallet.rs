@@ -136,8 +136,12 @@ fn transactions_are_read_whole_or_refused() {
     assert!(text_of(&r).contains("Deposit into SolanaSquared: 2 SOL"), "{r}");
     assert!(review(&tx(message(&me, [96; 32], &deposit, &[0, 2, 1, 1]).0))["refused"].as_str().unwrap().contains("does not read"));
     assert!(review(&tx(message(&me, [97; 32], &deposit, &[0, 1, 1, 1]).0))["refused"].as_str().unwrap().contains("another vault"));
-    let claim = [&[35][..], &6u64.to_le_bytes(), &1u32.to_le_bytes(), &7u64.to_le_bytes(), &[0; 256]].concat();
-    assert!(text_of(&review(&tx(message(&me, [97; 32], &claim, &[2, 1, 0]).0))).contains("exit 1 of batch 6"));
+    // An exit paid and a deposit given back; a call is not made this way.
+    let claim = |kind: u64| [&[35][..], &6u64.to_le_bytes(), &1u32.to_le_bytes(), &7u64.to_le_bytes(), &kind.to_le_bytes(), &[0; 32], &[0; 256]].concat();
+    let claimed = |kind| review(&tx(message(&me, [97; 32], &claim(kind), &[2, 1, 0]).0));
+    assert!(text_of(&claimed(0)).contains("Claim an exit") && text_of(&claimed(0)).contains("exit 1 of batch 6"));
+    assert!(text_of(&claimed(3)).contains("Take back a deposit"));
+    assert!(claimed(1)["refused"].as_str().unwrap().contains("does not read"));
 }
 
 #[test]

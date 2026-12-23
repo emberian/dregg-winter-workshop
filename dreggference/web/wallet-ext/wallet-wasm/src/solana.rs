@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Solana messages, legacy and version 0, read into effects. An instruction that is not read whole refuses its transaction.
 
-use dsig_solana_wire::bridge_vault::{CLAIM, DEPOSIT, EXIT_DEPTH};
+use dsig_solana_wire::bridge_vault::{CLAIM, CLAIM_DATA, CLAIM_KIND, DEPOSIT};
 use dsig_solana_wire::claim_run::BRIDGE;
+use dsig_solana_wire::ledger_run::{BACK, VALUE};
 
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Pins, danger, info, pays, warn};
@@ -225,10 +226,11 @@ impl Message {
                                 "{} from {} through the pinned vault, for account {}", sol(le(d)), named(at(0)?), account(&d[8..58], me))));
                             out.push(info("If the vault is wound out first", format!("the deposit goes back to {}", named(back.try_into().expect("32 bytes")))));
                         }
-                        [CLAIM, d @ ..] if d.len() == 20 + 32 * EXIT_DEPTH => {
+                        [CLAIM, d @ ..] if d.len() == CLAIM_DATA && matches!(le(&d[CLAIM_KIND..]), VALUE | BACK) => {
                             vault(0)?;
                             let place = u32::from_le_bytes(d[8..12].try_into().expect("4 bytes"));
-                            out.push(info("Claim an exit", format!("{} to {}: exit {place} of batch {}", sol(le(&d[12..])), named(at(2)?), le(d))));
+                            let what = if le(&d[CLAIM_KIND..]) == BACK { "Take back a deposit" } else { "Claim an exit" };
+                            out.push(info(what, format!("{} to {}: exit {place} of batch {}", sol(le(&d[12..])), named(at(2)?), le(d))));
                         }
                         _ => return Err(unread()),
                     }

@@ -44,7 +44,7 @@ fn setup(cell: &Cell) -> (World, Node) {
     let carrier = AccountInfoSnapshot { pubkey: addr(&user(1)), lamports: 0, owner: SYSTEM, executable: false, data: Vec::new() };
     let mut n = Node::new(&w, chain, vec![carrier]).unwrap();
     let vk = VkDesc::Gate.digest();
-    let deposit = |to: &Address, amount| Deposit { asset: NATIVE, amount, to: solana_key(to) };
+    let deposit = |to: &Address, amount| Deposit::value(amount, solana_key(to));
     let mut p = n.propose(&w, vec![deposit(&addr(&user(1)), SOL), deposit(&GATE, cell.amount)]);
     p.act(Action::Register(vk)).unwrap();
     p.act(Action::Create { key: solana_key(&GATE), vk, floor: None, commitment: cell.commitment(), admission: None }).unwrap();

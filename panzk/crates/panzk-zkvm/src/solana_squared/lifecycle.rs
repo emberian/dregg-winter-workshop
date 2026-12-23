@@ -11,6 +11,7 @@
 //! * **By its proof.** L1 checks the proof of a step ledger's batch itself, call by call, and the committee's signatures alone
 //!   would not settle it.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use super::qwen_gate::{Config, Gate, GateKey, GateLeg, Move, OPTIMISTIC, Opening
 use super::step::claims::{ClaimBundle, key_of, vk_of};
 use super::step::l1::{self as l1_proof, Opening1, ROOMS};
 use super::step::settle::header_of;
-use super::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, short, tx_of, wide};
+use super::step::{Auth, Batch, Keys, Ledger, Moves, StepLeg, Transaction, account, short, tx_of, wide};
 use super::{Account, Action, Delta, Deposit, Digest, Leg, NATIVE, solana_key};
 use crate::sbpf_zk_exec::cpi::{Programs, Reserved};
 use crate::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
@@ -143,8 +144,8 @@ impl GateRun<'_> {
         let (after, flow) = self.gate.step(&self.key, &at, self.b.ledger().slot, &self.world.screens, &m)?;
         self.salt += 1;
         let (salt, key) = ([self.salt, 0, 0, 0], key_of(&gate_address()));
-        let exits: Vec<(Root, u64)> = flow.paid.iter().map(|(to, n)| (key_of(to), *n)).collect();
-        let moved = flow.taken as i64 - exits.iter().map(|e| e.1 as i64).sum::<i64>();
+        let exits: Vec<Crossing> = flow.paid.iter().map(|(to, n)| Crossing::value(key_of(to), *n)).collect();
+        let moved = flow.taken as i64 - exits.iter().map(|e| e.n as i64).sum::<i64>();
         let gate = (key, short(&after.commitment()), Moves::lamports(moved));
         let from = (flow.taken > 0).then(|| (key_of(&FUNDER), [1, 0, 0, 0], Moves::lamports(-moved)));
         let tx = tx_of(&salt, &exits, from.iter().map(|f| f.0).chain([key]));
@@ -377,7 +378,7 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     let (brought, leaves) = (20_000_000, 1_000_000);
     let mut batch = Batch::new(of.instance(), &genesis);
     batch.deposit(key_of(&a), brought).map_err(why)?;
-    let mut run = |salt: u64, moves: &[(usize, i64)], exits: Vec<(Root, u64)>| -> Result<(), String> {
+    let mut run = |salt: u64, moves: &[(usize, i64)], exits: Vec<Crossing>| -> Result<(), String> {
         let (salt, at) = ([salt, 7, 0, 0], |i: usize| key_of(&[a, b][i]));
         let tx = tx_of(&salt, &exits, moves.iter().map(|m| at(m.0)));
         let mut legs = Vec::new();
@@ -390,7 +391,7 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
         batch.transaction(&Transaction { salt, legs, exits, ..Transaction::default() }).map_err(why)
     };
     run(1, &[(0, -1_000), (1, 1_000)], Vec::new())?;
-    run(2, &[(0, -(leaves as i64))], vec![(key_of(&to), leaves)])?;
+    run(2, &[(0, -(leaves as i64))], vec![Crossing::value(key_of(&to), leaves)])?;
     let data = batch.published();
     let (proof, after) = out.time("batch of 3 actions proved for L1 (transparent, Common128)", || batch.prove_l1(Opening1::COMMON, &room, seed()?).map_err(why))?;
     let (words, key) = (proof.words().map_err(why)?, proof.key(&programs).map_err(why)?);
@@ -408,10 +409,10 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     let (check, spent) = l.check(&key, &sealed, &book, &words)?;
     let what = format!("L1: the {} B proof checked in {} calls, at most {} units each", 8 * words.len(), spent.calls, spent.most);
     out.line(what, t.elapsed(), Some(spent.units));
-    let (deposits, exits) = ([Deposit { asset: NATIVE, amount: brought, to: solana_key(&a) }], [Exit { recipient: to, amount: leaves }]);
-    let units = l.tell(&check, &[(key_of(&a), brought)], &[(key_of(&to), leaves)], &[digest])?;
+    let (deposits, exits) = ([Deposit::value(brought, solana_key(&a))], [Exit::pay(to, leaves)]);
+    let units = l.tell(&check, &[deposits[0].crossing().expect("32 bytes")], &[Crossing::value(key_of(&to), leaves)], &[digest])?;
     let (at, zoda) = (l.place(), publish(&data).map_err(why)?.0);
-    let h = header_of(&at, l.inbox(), &genesis.commitment(), &after.commitment(), &deposits, &exits, zoda).map_err(why)?;
+    let h = header_of(&at, l.inbox(), &genesis.commitment(), &after.commitment(), &[deposits[0].crossing().expect("32 bytes")], &exits, zoda).map_err(why)?;
     // The same header with a state the proof does not leave, signed by all four.
     let mut false_header = h;
     false_header.post_state[0] ^= 1;

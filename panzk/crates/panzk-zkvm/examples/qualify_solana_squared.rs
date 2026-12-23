@@ -27,6 +27,7 @@ use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::sbpf_zk_exec::cpi::{self, Program, Programs, Reserved};
 use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SBPF_MM_RODATA_START as RODATA, SbpfVersion, SbpfShardInput, SbpfSysCfg, execute_sparse_run, insn, pinned_sbpf_zk_exec_sparse_program, sbpf_raw, syscall_number};
 use panzk_zkvm::sem_vm::SemTileCounts;
@@ -39,7 +40,7 @@ use panzk_zkvm::solana_squared::evidence::{Address, Chain, Instruction, Proof, W
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, SigClaim, WALLET_CTX, strip};
 use panzk_zkvm::solana_squared::simulator::{self, Devices, PRICES};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, ROOMS};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, step_book, tx_of, verify_batch_zk};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, step_book, tx_of, verify_batch_zk, wide};
 use panzk_zkvm::solana_squared::{Action, Deposit, Digest, Evidence, NATIVE, solana_key};
 use solana_program_runtime::solana_sbpf::{elf::Executable, program::BuiltinProgram, vm::Config};
 
@@ -301,7 +302,7 @@ fn runs() {
             profile: BinZkProfile::Everyday80,
         });
         let mut node = Node::new(&world, id, vec![plain(a, 0), plain(m, 0), mint.clone(), token(&a), token(&m)]).unwrap();
-        let deposits = [a, m].map(|k| Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&k) }).to_vec();
+        let deposits = [a, m].map(|k| Deposit::value(1_000_000, solana_key(&k))).to_vec();
         let mut p = node.propose(&world, deposits);
         (0..2).for_each(|_| p.act(Action::Deposit).unwrap());
         let msg = message(p.chain(), 0, &a, &ix);
@@ -478,7 +479,7 @@ fn proofs(times: usize) {
 // --- Batches of the step ledger ---
 
 /// A batch that fills `transactions` transactions of `legs` signed legs in all, one deposit, and an exit in every tenth.
-fn filled(transactions: usize, legs: usize) -> (Batch, Vec<(Root, u64)>, Vec<(Root, u64)>) {
+fn filled(transactions: usize, legs: usize) -> (Batch, Vec<Crossing>, Vec<Crossing>) {
     let keys = [1u8, 2].map(|n| Keys::new([n; 32]));
     let who: [Root; 2] = [[1, 0, 0, 0], [2, 0, 0, 0]];
     let ledger = Ledger::genesis(who.iter().zip(&keys).map(|(k, v)| (*k, account(&v.vk(), &[0; 4]))).collect(), &[]).unwrap();
@@ -487,7 +488,7 @@ fn filled(transactions: usize, legs: usize) -> (Batch, Vec<(Root, u64)>, Vec<(Ro
     let mut exits = Vec::new();
     for i in 0..transactions {
         let two = i < legs.saturating_sub(transactions);
-        let out = if !two && i % 10 == 9 { vec![([900, 0, 0, 0], 50)] } else { vec![] };
+        let out = if !two && i % 10 == 9 { vec![Crossing::value([900, 0, 0, 0], 50)] } else { vec![] };
         let moves: &[(usize, i64)] = if two { &[(0, -100), (1, 100)] } else if out.is_empty() { &[(0, 0)] } else { &[(0, -50)] };
         exits.extend(out.iter().copied());
         let salt = [i as u64, 7, 0, 0];
@@ -501,7 +502,8 @@ fn filled(transactions: usize, legs: usize) -> (Batch, Vec<(Root, u64)>, Vec<(Ro
         let t = Transaction { salt, legs: moves.iter().map(leg).collect(), exits: out, ..Transaction::default() };
         b.transaction(&t).unwrap();
     }
-    (b, vec![(who[0], 1_000_000)], exits)
+    let entry = Deposit::value(1_000_000, wide(&who[0])).crossing().expect("a key of 32 bytes");
+    (b, vec![entry], exits)
 }
 
 /// `f` with a Vulkan device attached, run twice, or once on the CPU.

@@ -18,7 +18,7 @@ hashed collide.
 namespace SolanaLift.SolanaSquared
 open Svm SolanaLift.SbpfZkExec PanZk.Zkvm
 open PanZk.Zkvm.SolanaSquared (Backend Config L2State Exec Action SvmStatement Evidence applyAll statementOf get native)
-open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep BookCfg TakesSigs Discharge Good StateIn RootIn NextDeposits rootOf chain
+open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep BookCfg TakesSigs Discharge Good StateIn RootIn NextDeposits Crossing rootOf chain
   ChainIn inBlocks outBlocks zeroAc exitsOf w64)
 
 set_option autoImplicit false
@@ -31,6 +31,7 @@ noncomputable def withRuns (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWord
     Backend (P ⊕ List (BookRun K)) where
   builtin st p := p.elim (be.builtin st) fun _ => false
   bytecode st p := p.elim (fun _ => false) fun runs => decide (∃ name ws t₀ o, Received K env r st runs name ws t₀ o)
+  ordered st p := p.elim (fun _ => false) fun runs => decide (∃ name ws t₀ o, Received K env r st runs name ws t₀ o)
   leg vk st p := p.elim (be.leg vk st) fun _ => false
   handover vk tx k n next p := p.elim (be.handover vk tx k n next) fun _ => false
   floor f vk p := p.elim (be.floor f vk) fun _ => false
@@ -50,7 +51,7 @@ def Ran (env : ExecEnv) (r : Reading) (m : L2State) (e : Exec (P ⊕ List (BookR
 /-- Every transaction of an accepted batch that has evidence of runs ran, where the batch had come to. -/
 theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend P} : ∀ {acts : List (Action (P ⊕ List (BookRun K)))}
     {s s' : L2State}, applyAll cfg (withRuns K env r be) s acts = some s' →
-    ∀ pre e post p, acts = pre ++ .exec e :: post → e.evidence = .bytecode p → e.writes ≠ [] →
+    ∀ pre e post p, acts = pre ++ .exec e :: post → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
       ∃ m runs, applyAll cfg (withRuns K env r be) s pre = some m ∧ p = .inr runs ∧ (Ran env r m e runs ∨ SomeBroken runs)
   | [], _, _, _, pre, _, _, _, q, _, _ => by simp at q
   | a :: acts, s, s', h, pre, e, post, p, q, ev, some_ => by
@@ -67,14 +68,14 @@ theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend 
         -- Evidence of runs that is not executions of the book is not accepted.
         obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears e₁).2
         have acc := evid.resolve_left some_
-        rw [ev] at acc; cases acc
+        rcases ev with ev | ev <;> (rw [ev] at acc; cases acc)
       | inr runs =>
         refine ⟨s, runs, rfl, rfl, ?_⟩
         exact applied_bytecode_is_run (fun p => p.elim (fun _ => []) id)
           (fun sv p hp => by
             cases p with
-            | inl p => cases hp
-            | inr l => classical exact of_decide_eq_true hp) ev some_ e₁
+            | inl p => rcases hp with hp | hp <;> cases hp
+            | inr l => classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
     | cons b pre =>
       simp only [List.cons_append, List.cons.injEq] at q
       obtain ⟨rfl, q⟩ := q
@@ -86,17 +87,17 @@ of the batch it gives: in every transaction with evidence of runs, the accounts 
 the ledger held when the transaction came; or blocks its executions hashed are broken. -/
 theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend P}
     (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
-    (hin : zeroAc.In H Q x) {n : Word} {bundle : List (Discharge (P ⊕ List (BookRun K)))} {ds es : List (Dg × Word)}
+    (hin : zeroAc.In H Q x) {n : Word} {bundle : List (Discharge (P ⊕ List (BookRun K)))} {ds es : List Crossing}
     (ok : bundle.all (Discharge.ok (H := H) (withRuns K env r be)) = true) (hb : ∀ d ∈ bundle, d.Hashed H Q inst)
     (hc : ChainIn H Q Dg.zero (bundle.map (Discharge.claim H inst)))
     (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     (outs : (zeroAc.after H x).words = n :: ((chain H (bundle.map (Discharge.claim H inst))).words ++
       ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits cfg s.inbox ds) :
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨
       ∃ (acts : List (Action (P ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (withRuns K env r be) s acts = some s' ∧
-        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.2.toNat)) ∧
-        ∀ before e after p, acts = before ++ .exec e :: after → e.evidence = .bytecode p → e.writes ≠ [] →
+        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+        ∀ before e after p, acts = before ++ .exec e :: after → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
           ∃ m runs, applyAll cfg (withRuns K env r be) s before = some m ∧ p = .inr runs ∧ (Ran env r m e runs ∨ SomeBroken runs) := by
   haveI : Nonempty (P ⊕ List (BookRun K)) := ⟨.inr []⟩
   refine (PanZk.Zkvm.SolanaSquared.Book.settles_with_claims bc (withRuns_sigs sigs) h hin ok hb hc hd he outs g w ri e nd).imp id ?_
@@ -104,17 +105,19 @@ theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config}
   exact ⟨acts, s', run, e', len, ex, fun before e after p q ev some_ => applyAll_ran run before e after p q ev some_⟩
 
 /-- **A claim of writes with no execution behind it is not discharged**: with evidence of runs that names none of a transaction's
-instruction, the receiver refuses whatever accounts are claimed. -/
+instruction, the receiver refuses whatever accounts are claimed, whether the message was signed or ordered by an entry of the queue. -/
 #tooth tooth_writes_without_a_run : ∀ {H : Comp} {env : ExecEnv} {r : Reading} {be : Backend P} (tx : Dg) (slot fee : Word)
     (items : List PanZk.Zkvm.SolanaSquared.Book.EvItem),
-    Discharge.ok (H := H) (withRuns K env r be) (.evidence tx slot fee items (.bytecode (.inr []))) = false := by
+    Discharge.ok (H := H) (withRuns K env r be) (.evidence tx slot fee items (.bytecode (.inr []))) = false ∧
+      Discharge.ok (H := H) (withRuns K env r be) (.evidence tx slot fee items (.ordered (.inr []))) = false := by
   intro H env r be tx slot fee items
-  refine Bool.eq_false_iff.2 fun h => ?_
-  simp only [Discharge.ok, Bool.and_eq_true] at h
-  obtain ⟨_, _, _, _, rec⟩ : ∃ name ws t₀ o, Received K env r (PanZk.Zkvm.SolanaSquared.Book.stOf tx slot fee items) [] name ws t₀ o := by
-    classical exact of_decide_eq_true h.2
-  cases rec with
-  | mk mem => cases mem
+  constructor <;> refine Bool.eq_false_iff.2 fun h => ?_
+  all_goals
+    simp only [Discharge.ok, Bool.and_eq_true] at h
+    obtain ⟨_, _, _, _, rec⟩ : ∃ name ws t₀ o, Received K env r (PanZk.Zkvm.SolanaSquared.Book.stOf tx slot fee items) [] name ws t₀ o := by
+      classical exact of_decide_eq_true h.2
+    cases rec with
+    | mk mem => cases mem
 
 end SolanaLift.SolanaSquared
 

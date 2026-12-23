@@ -7,6 +7,7 @@
 //! `.zolean` certificates kept from before; without them the certificates are made, which takes minutes.
 #![cfg(feature = "litesvm-backend")]
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::cell::Cell;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -372,7 +373,7 @@ impl Net {
         let (a, n) = (key_of(&addr(from)), lamports as i64);
         let (tx, second) = match to {
             To::Account(b) => (tx_of(&salt, &[], [a, key_of(&addr(b))].into_iter()), Some(b)),
-            To::Above(r) => (tx_of(&salt, &[(key_of(&r), lamports)], std::iter::once(a)), None),
+            To::Above(r) => (tx_of(&salt, &[Crossing::value(key_of(&r), lamports)], std::iter::once(a)), None),
         };
         let join = |x: String, y: Option<String>| y.map_or(x.clone(), |y| format!("{x},{y}"));
         MempoolAction::TransferOrExit {
@@ -796,7 +797,7 @@ fn a_private_child_settles(n: &Net, alice: &SigningKey) {
         hex::encode(w.finish())
     };
     // Alice pays into the child, for its user.
-    let paid_in = vec![(who, 2_000_000)];
+    let paid_in = vec![panzk_zkvm::solana_squared::Deposit::value(2_000_000, wide(&who)).crossing().unwrap()];
     let mut c = Batch::new(inner, &l3);
     c.deposit(who, 2_000_000).unwrap();
     c.tick();
@@ -831,7 +832,7 @@ fn a_private_child_settles(n: &Net, alice: &SigningKey) {
         let call = app.call(vault, who, args, &data).unwrap();
         let salt: Root = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4 * i as u64 + k as u64 + 1));
         let tx = tx_of(&salt, &exits, [who, vault].into_iter());
-        let gone: i64 = exits.iter().map(|e| e.1 as i64).sum();
+        let gone: i64 = exits.iter().map(|e| e.n as i64).sum();
         let (moves, com) = (Moves::lamports(-call.moves().lamports - gone), [i as u64, 0x5ec, 1, 1]);
         let m = c.leg_digest(&tx, &who, &com, &moves).unwrap();
         let nonce = c.ledger().get(&who).unwrap().as_vk().unwrap().nonce;
@@ -893,7 +894,7 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
     let pay = |t: &Treasury, to: &[([u8; 32], u64)], slot: u64| {
         let (s, total) = (n.shown(&key), to.iter().map(|p| p.1).sum::<u64>());
         let w = t.witness(&to.iter().map(|p| p.1).collect::<Vec<_>>()).expect("the circuit has such an update");
-        let exits: Vec<(Root, u64)> = to.iter().map(|(k, n)| (key_of(k), *n)).collect();
+        let exits: Vec<Crossing> = to.iter().map(|(k, n)| Crossing::value(key_of(k), *n)).collect();
         let tx = tx_of(&[s.nonce, 0, 0, 0], &exits, std::iter::once(key));
         let after = t.released + total;
         let m = n.leg(&tx, &key, &s, &vk_of(&t.desc()), &step::short(&vault::commitment(after)), Moves::lamports(-(total as i64)), s.nonce, slot);
@@ -1158,7 +1159,7 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     let home = addr(&user(72));
     n.l1.airdrop_rpc(&home, RENT).unwrap();
     let pay = |to: Option<Root>, lamports: u64, slot: u64, salt: Root| {
-        let exits: Vec<(Root, u64)> = if to.is_none() { vec![(key_of(&home), lamports)] } else { vec![] };
+        let exits: Vec<Crossing> = if to.is_none() { vec![Crossing::value(key_of(&home), lamports)] } else { vec![] };
         let tx = tx_of(&salt, &exits, std::iter::once(at[0]).chain(to));
         let sign = |i: usize, amount: i64| {
             let s = n.shown(&at[i]);

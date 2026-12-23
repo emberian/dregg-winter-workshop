@@ -58,7 +58,7 @@ fn world() -> World1 {
     let mut deposits = Vec::new();
     for (to, n) in (0..K).map(|i| (address(i), 1_000_000)).chain([(POOL, START.lamports)]) {
         b.deposit(key_of(&to), n).unwrap();
-        deposits.push(Deposit { asset: NATIVE, amount: n, to: solana_key(&to) });
+        deposits.push(Deposit::value(n, solana_key(&to)));
     }
 
     let orders: Vec<Order> = (0..K)

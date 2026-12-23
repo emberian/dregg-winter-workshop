@@ -257,7 +257,7 @@ theorem fissioned_subchain_telescopes (F : FissionedChainSpec S I) {cfg : Config
     have one : apply cfg be s (.exec (rowExec F hot (r, x))) = some { s with
         accounts := put hot (hotAccount F vk floor r.post (n + 1)) l₁, fees := s.fees + x.fee, done := x.tx :: s.done } := by
       refine exec_accepts (l := put hot (hotAccount F vk floor r.post (n + 1)) l₁) (c.does _ List.mem_cons_self) ?_ (.inl rfl) List.nodup_nil
-        (fun w m => absurd m List.not_mem_nil) legs (c.even _ List.mem_cons_self) backed
+        (fun w m => absurd m List.not_mem_nil) legs (c.even _ List.mem_cons_self) backed (.inl rfl)
       have : x.tx ∉ s.done := c.fresh _ List.mem_cons_self
       show s.done.contains x.tx = false
       simpa using this

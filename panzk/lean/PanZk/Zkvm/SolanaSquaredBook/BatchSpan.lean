@@ -57,23 +57,27 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
     subst idle' e₁ e₂ e₃ e₄ e₅ e₆ e₇ e₈ e₉
     cases step with
     | tick _ _ room => exact .more (.tick _ rfl room) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | deposit _ k vk m fl cm pt pt' acc' n _ room tag amount paid held old new put =>
-      exact .more (.deposit _ k vk m fl cm pt pt' acc' n rfl room tag amount paid held old new put)
+    | deposit _ k vk m fl cm pt pt' acc' data n _ room tag amount paid held old new put =>
+      exact .more (.deposit _ k vk m fl cm pt pt' acc' data n rfl room tag amount paid held old new put)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | begin _ tx s pay _ hs hn he => exact .more (.begin _ tx s pay rfl hs hn he) rest
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact absurd (idle.symm.trans first) (by decide)
     | leg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened => exact absurd idle opened
-    | exit _ _ _ _ opened => exact absurd idle opened
+    | exit _ _ _ opened => exact absurd idle opened
     | finish _ _ _ opened => exact absurd idle opened
     | upgrade _ k vk m fl cm pt vk' acc' done' r _ tag room some_ known old new put hu hc hf putDone =>
       exact .more (.upgrade _ k vk m fl cm pt vk' acc' done' r rfl tag room some_ known old new put hu hc hf putDone)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | credit _ k x m acc' there n _ room amount kind fresh total held old new put =>
-      exact .more (.credit _ k x m acc' there n rfl room amount kind fresh total held old new put)
+    | credit _ k x m acc' data there n _ room amount kind fresh total held old new put =>
+      exact .more (.credit _ k x m acc' data there n rfl room amount kind fresh total held old new put)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | refund _ k j x m fl cm pt r n _ room amount other leaf taken =>
-      exact .more (.refund _ k j x m fl cm pt r n rfl room amount other leaf taken)
+    | refund _ k j x m fl cm pt r back what n _ room amount other leaf taken hd =>
+      exact .more (.refund _ k j x m fl cm pt r back what n rfl room amount other leaf taken hd)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+    | call _ k x m acc' back s tx pay there n _ room amount kind fresh total held old new put hd hs hn he =>
+      exact .more (.call _ k x m acc' back s tx pay there n rfl room amount kind fresh total held old new put hd hs hn he) rest
+    | bounce _ k back s n _ room amount hd =>
+      exact .more (.bounce _ k back s n rfl room amount hd) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | create _ k vk fl cm acc' r floored _ some_ plain known new put hf =>
       exact .more (.create _ k vk fl cm acc' r floored rfl some_ plain known new put hf)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
@@ -161,11 +165,11 @@ each batch paying its own exits. -/
 def Passes (H : Comp) {P : Type} (cfg : Config) (be : Backend P) : L2State → List Part → List (List (Action P)) → L2State → Prop
   | s, [], [], s' => s = s'
   | s, p :: ps, a :: as, s' => ∃ m, applyAll cfg be s a = some m ∧ Good m ∧ rootOf H m = p.post ∧ a.length = p.left.acts ∧
-      a.flatMap exitsOf = (p.left.exits.map fun e => (native, e.2.toNat)) ∧ Passes H cfg be m ps as s'
+      a.flatMap exitsOf = (p.left.exits.map fun e => (native, e.n.toNat)) ∧ Passes H cfg be m ps as s'
   | _, _, _, _ => False
 
-theorem NextDeposits.append {cfg : Config} : ∀ {a b : List (Dg × Word)} {n : Nat}, NextDeposits cfg n (a ++ b) →
-    NextDeposits cfg n a ∧ NextDeposits cfg (n + a.length) b
+theorem NextDeposits.append {cfg : Config} : ∀ {a b : List Crossing} {n : Nat}, NextDeposits H Q cfg n (a ++ b) →
+    NextDeposits H Q cfg n a ∧ NextDeposits H Q cfg (n + a.length) b
   | a, b, n, h => by
     refine ⟨fun i hi => ?_, fun i hi => ?_⟩
     · have := h i (by simp; omega)
@@ -176,7 +180,7 @@ theorem NextDeposits.append {cfg : Config} : ∀ {a b : List (Dg × Word)} {n : 
 
 /-- What L1 compares before it moves by one proof from the root `pre` to `post` with the outputs `outs`: that it is at `pre`; that the
 outputs are of the deposits `ds` and the exits `es` it is told, `n` actions and the claims `claims`; a quorum; and the claims' account. -/
-def movesL1 (H : Comp) (state pre : Dg) (outs : List Word) (n : Word) (claims : Dg) (ds es : List (Dg × Word)) (quorum : Nat)
+def movesL1 (H : Comp) (state pre : Dg) (outs : List Word) (n : Word) (claims : Dg) (ds es : List Crossing) (quorum : Nat)
     (signers : List Nat) (account : Option Dg) : Prop :=
   state = pre ∧ outs = n :: (claims.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)) ∧
     settlesOnL1 quorum signers claims account
@@ -212,7 +216,7 @@ theorem BookStep.inbox (nb : ¬ Broken H Q) {pre inst post : Dg} {x : Left} (h :
 /-- **The kernel goes through every root of a span** whose claims hold. -/
 theorem span_passes [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) :
     ∀ {ps : List Part} {r : Dg} {s : L2State}, Linked H Q inst r ps → (∀ y ∈ (total ps).claims, Held H Q be inst y) → Good s → StateIn H Q s →
-      RootIn H Q s → rootOf H s = r → NextDeposits cfg s.inbox (total ps).deposits →
+      RootIn H Q s → rootOf H s = r → NextDeposits H Q cfg s.inbox (total ps).deposits →
       ∃ (as : List (List (Action P))) (s' : L2State), Passes H cfg be s ps as s' ∧ applyAll cfg be s as.flatten = some s' ∧ Good s' ∧
         rootOf H s' = lastRoot r ps
   | [], _, s, _, _, g, _, _, e, _ => ⟨[], s, rfl, rfl, g, e⟩
@@ -232,13 +236,13 @@ Then
 * and if `ps` are the span's batches, each checked by whoever took it before (linked from `pre` to `post`, with the claims and the
   deposits of the span), then L1's settlement goes through the root each of them left, by that batch's actions and with that batch's exits. -/
 theorem span_settles_on_l1 (bc : BookCfg H Q cfg) (N : Native M) {state pre inst post claims : Dg} {x : Left} (h : BookStep H Q pre inst post x)
-    (hin : zeroAc.In H Q x) {n : Word} {ds es : List (Dg × Word)} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (hin : zeroAc.In H Q x) {n : Word} {ds es : List Crossing} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat}
     (moved : movesL1 H state pre (zeroAc.after H x).words n claims ds es quorum signers (established H N inst Dg.zero cs))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits cfg s.inbox ds) :
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨
       (∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ rootOf H s' = post ∧
-        w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat)) ∧
+        w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∧
       ∀ ps : List Part, Linked H Q inst pre ps → lastRoot pre ps = post → ChainIn H Q Dg.zero (total ps).claims →
         chain H (total ps).claims = claims → (total ps).deposits = ds →
         ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (l1Backend H Q N inst) s ps as s' ∧
@@ -284,7 +288,7 @@ alone. With every member's signature it refuses the span. -/
     omega
 
 /-- **A batch's exits left out.** The proof is of `a`, `p` and `b`, and `p` pays somebody; L1 is told the exits of `a` and `b`. -/
-#tooth tooth_span_leaves_out_a_batchs_exits : ∀ {state pre claims : Dg} {a b : List Part} {p : Part} {n : Word} {ds : List (Dg × Word)}
+#tooth tooth_span_leaves_out_a_batchs_exits : ∀ {state pre claims : Dg} {a b : List Part} {p : Part} {n : Word} {ds : List Crossing}
     {account : Option Dg}, p.left.exits ≠ [] → ChainIn H Q Dg.zero (outBlocks (total (a ++ p :: b)).exits) →
     ChainIn H Q Dg.zero (outBlocks (total (a ++ b)).exits) → ∀ k : Nat,
     Broken H Q ∨ ¬ movesL1 H state pre (zeroAc.after H (total (a ++ p :: b))).words n claims ds (total (a ++ b)).exits k (List.range k) account := by
@@ -300,7 +304,7 @@ alone. With every member's signature it refuses the span. -/
 
 /-- **A gap.** L1 is where one span ended, and the next proof starts at another root: the batches between are missing, or are not this
 ledger's. Whoever signs, L1 does not move. -/
-#tooth tooth_span_after_a_gap : ∀ {pre r claims : Dg} {ps : List Part} {outs : List Word} {n : Word} {ds es : List (Dg × Word)}
+#tooth tooth_span_after_a_gap : ∀ {pre r claims : Dg} {ps : List Part} {outs : List Word} {n : Word} {ds es : List Crossing}
     {account : Option Dg}, r ≠ lastRoot pre ps → ∀ k : Nat, ¬ movesL1 H (lastRoot pre ps) r outs n claims ds es k (List.range k) account :=
   fun ne _ m => ne m.1.symm
 

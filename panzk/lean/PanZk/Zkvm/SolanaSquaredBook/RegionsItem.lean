@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredBook.Rules
+import PanZk.Zkvm.SolanaSquaredBook.RulesAccount
 
 /-! # The smaller items' regions meet their contracts -/
 
@@ -68,16 +68,27 @@ theorem exit_region (hs : IsComp H Q sponge) :
   dsimp only
   bstep p hp
   bstep zero h0
+  bstep one h1
   bstep two h2
+  bstep three h23
   bstep ok h3
   bstep u h4
   bfrag readD_bwp (by wlt) with to h5
   bstep p1 h6
   bfrag readD_bwp (by wlt) with rest h18
   bstep p2 h19
+  bfrag readD_bwp (by wlt) with data h24
+  bstep p3 h25
   bstep n h7
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h8⟩
+  bstep value h26
+  bstep wrote h27
+  bstep told h28
+  bstep u h29
+  bstep back h30
+  bstep own h31
+  bstep u h32
   bstep fn h9
   refine SemBWP.step (smallM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h10⟩
@@ -87,11 +98,11 @@ theorem exit_region (hs : IsComp H Q sponge) :
   bstep eight h13
   bfrag hashD_bwp hs (by dlt) (by dlt) with o1 h20
   bfrag hashD_bwp hs (by dlt) (by dlt) with o2 h21
+  bfrag hashD_bwp hs (by dlt) (by dlt) with o3 h33
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h22⟩
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ev h14
-  bfrag hashD_bwp hs (by dlt) (by dlt) with e1 h15
-  bfrag hashD_bwp hs (by dlt) (by dlt) with exits h16
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h16
   bstep q h17
   bjump k next
   have ne := ne_of_mask h3 h4
@@ -100,14 +111,16 @@ theorem exit_region (hs : IsComp H Q sponge) :
   rw [h9] at h10
   rw [h11] at h12
   simp only [List.map_cons, List.map_nil, dwv, h0, h13] at h14
-  simp only [dwv, h0, h2] at h16
+  simp only [List.map_cons, List.map_nil, dwv, h0, h2] at h16
   simp only [dwv, h0, h13] at h20
   rw [h20.1] at h21
-  refine next.next' (.exit (cw.cx V) (to.v V) (rest.v V) (V n.1.id) ne (h8 rfl) h10 h12 ⟨h20.2, h21.2⟩ ((h22 rfl).trans h21.1) h14.2) ?_ ?_ ⟨trivial, trivial, ?_⟩
+  rw [h21.1] at h33
+  rw [h28, h27, h26, h0, h1, maskOf_or_maskOf, maskOf_getLsbD_zero, Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h29
+  rw [h31, h30, h23, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true', decide_eq_false_iff_not] at h32
+  refine next.next' (.exit (cw.cx V) ⟨to.v V, V n.1.id, V n.2.id, data.v V⟩ (rest.v V) ne (h8 rfl) h10 h12 h29 h32 ⟨h20.2, h21.2, h33.2⟩
+    ((h22 rfl).trans h33.1) h14.2) ?_ ?_ ⟨trivial, trivial, h16.2⟩
   · simp only [CW.cx, h9, h11, h14.1]
-  · simp only [CW.ac, Ac.after, w64_zero, h16.1, h15.1]; rfl
-  · refine ⟨h15.2, ?_, trivial⟩
-    have := h16.2; rw [h15.1] at this; exact this
+  · simp only [CW.ac, Ac.after, w64_zero, h16.1]; rfl
 
 theorem finish_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) finishSrc := by
@@ -124,6 +137,9 @@ theorem finish_region (hs : IsComp H Q sponge) :
   bstep wrote h6
   bstep ok2 h7
   bstep u h8
+  bstep owes h25
+  bstep ran h26
+  bstep u h27
   bstep f h9
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h10⟩
@@ -161,7 +177,8 @@ theorem finish_region (hs : IsComp H Q sponge) :
   rw [h2] at h5
   rw [h7, h6, h5, maskOf_or_maskOf, maskOf_getLsbD_zero, Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h8
   rw [h6, maskOf_getLsbD_zero] at h20 h21
-  refine next.next' (.finish (cw.cx V) (V f.1.id) (done.v V) ne h8 (h10 rfl) h12 h13 h15 h16 h24 h17 h19.2) ?_ ?_ ⟨?_, trivial, trivial⟩
+  rw [h26, h25, h2, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true', decide_eq_false_iff_not] at h27
+  refine next.next' (.finish (cw.cx V) (V f.1.id) (done.v V) ne h8 h27 (h10 rfl) h12 h13 h15 h16 h24 h17 h19.2) ?_ ?_ ⟨?_, trivial, trivial⟩
   · simp only [CW.cx, h0, h14]
   · simp only [CW.ac, Ac.after, h21, h22, h1, w64_one]
     by_cases w : V cw.wr.id = 1#64
@@ -201,37 +218,33 @@ theorem deposit_region (hs : IsComp H Q sponge) :
   bfrag hashD_bwp hs (by dlt) (by dlt) with old h9
   bfrag hashD_bwp hs (by dlt) (by dlt) with new h10
   bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h11
-  bstep inbox h12
-  bstep ok h13
-  bstep u h14
   bstep vault h15
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h16⟩
-  bfrag hashD_bwp hs (by dlt) (by dlt) with d1 h17
-  bfrag hashD_bwp hs (by dlt) (by dlt) with deposits h18
-  bstep acts h19
+  bstep p7 h12
+  bfrag readD_bwp (by wlt) with data h13
+  refine SemBWP.step (queueM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨_, ne, h14, h19⟩, h17, h18⟩
+  dsimp only at *
   bstep q h20
   bjump next_ next
   rw [h0] at h2 h7
-  have ne := ne_of_mask h13 h14
-  rw [h12, h1] at ne
   have h16 := h16 rfl
   rw [h15] at h16
   simp only [List.map_cons, List.map_nil, dw0 h0] at h8
   rw [h8.1] at h9 h10
-  simp only [dwv, h0, h1] at h18
-  rw [h17.1] at h18
+  rw [h0] at h17 h18
   have e₁ : chain H [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt.v V] = old.v V := h9.1.symm
   have e₂ : chain H [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt'.v V] = new.v V := h10.1.symm
   have old_ : ChainIn H Q Dg.zero [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt.v V] :=
     ChainIn.append (l := [_, _, _, _, _]).2 ⟨h8.2, h9.2, trivial⟩
   have new_ : ChainIn H Q Dg.zero [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt'.v V] :=
     ChainIn.append (l := [_, _, _, _, _]).2 ⟨h8.2, h10.2, trivial⟩
-  refine next.next' (.deposit (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (pt'.v V) (acc.v V) (V n.1.id)
+  refine next.next' (.deposit (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (pt'.v V) (acc.v V) (data.v V) (V n.1.id)
     h2 ne h5 (h6 rfl) h7 h16 old_ new_
-    (by rw [e₁, e₂]; exact h11)) ?_ ?_ ⟨trivial, ⟨h17.2, h18.2, trivial⟩, trivial⟩
-  · simp only [CW.cx, h12, h15, h1]
-  · simp only [CW.ac, h18.1, h19, h1]; rfl
+    (by rw [e₁, e₂]; exact h11)) ?_ ?_ ⟨trivial, h18, trivial⟩
+  · simp only [CW.cx, h14, h15]
+  · simp only [CW.ac, h17, h19]; rfl
 
 #assert_std_axioms tick_region begin_region exit_region finish_region deposit_region
 

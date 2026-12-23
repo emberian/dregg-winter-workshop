@@ -229,18 +229,18 @@ theorem net_wrote {r : Reading} {l : Ledger} (m : Asset) : ∀ (cs : List Change
     omega
 
 /-- **Changes that balance are accepted**: writes of any accounts all distinct, each as the ledger has it before, with
-legs, exits and a fee such that of every asset nothing is made or lost. -/
+legs, exits and a fee such that of every asset nothing is made or lost. `turn` is `rfl` for all evidence but that of a message the queue ordered. -/
 theorem writes_apply {cfg : Config} {be : Backend P} {s : L2State} {r : Reading} {cs : List Change} {e : Exec P} {l : Ledger}
     (writes : e.writes = writesOf r cs) (distinct : (cs.map (·.1)).Nodup) (before : ∀ c ∈ cs, InLedger r s.accounts c.1 c.2.1)
     (ok : ∀ c ∈ cs, writable cfg c.1 (r.account c.2.2) = true) (does : e.does cfg = true) (fresh : s.done.contains e.tx = false)
-    (accepted : evidenceOk be (statementOf s e) e.evidence = true)
+    (accepted : evidenceOk be (statementOf s e) e.evidence = true) (turn : PanZk.Zkvm.SolanaSquared.inTurn cfg s e.tx e.evidence = true)
     (legs : legAll be e.tx s.slot (putAll s.accounts (writesOf r cs)) e.legs = some l)
     (even : ∀ m, gain r cs m + net (e.legs.flatMap fun g => ofDeltas g.deltas) m + net (amounts e.exits) m +
       (if native = m then (e.fee : Int) else 0) = 0)
     (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) :
     PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some { s with
       accounts := l, vault := adjust s.vault (neg (amounts e.exits)), fees := s.fees + e.fee, done := e.tx :: s.done } := by
-  refine PanZk.Zkvm.SolanaSquared.exec_accepts does fresh (.inr accepted) ?_ ?_ (by rw [writes]; exact legs) (fun m => ?_) backed
+  refine PanZk.Zkvm.SolanaSquared.exec_accepts does fresh (.inr accepted) ?_ ?_ (by rw [writes]; exact legs) (fun m => ?_) backed (.inr turn)
   · rw [writes, writesOf, List.map_map]; exact distinct
   · intro w hw
     rw [writes] at hw
@@ -326,7 +326,7 @@ theorem step_applies {env : ExecEnv} {w : Nat → BitVec 64} (sat : partialConse
     (does_of_names (List.cons_ne_nil _ _) names fun k m => .inl (by
       show k ∈ (writesOf r _).map (·.1)
       rw [writesOf, List.map_map]; exact keys ▸ mine k m))
-    fresh accepted rfl
+    fresh accepted rfl rfl
     (fun m => by
       have k := gain_kept r m kept
       have h := sum m

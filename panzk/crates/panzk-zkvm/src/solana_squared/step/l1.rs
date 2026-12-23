@@ -9,6 +9,7 @@
 //!
 //! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
 use dsig_binfield::{BinExt192, BinTarget, ChallengeField};
 use dsig_solana_wire::semvm::key::{self, Event, Form, Opening, make};
@@ -139,7 +140,7 @@ impl Room {
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];
-            let paid = vec![(who(0), 1); exits];
+            let paid = vec![Crossing::value(who(0), 1); exits];
             // Accounts of nothing, made in the first.
             let writes: Vec<(Root, Account)> = (0..if t == 0 { self.writes } else { 0 })
                 .map(|i| match i.checked_sub(self.mints) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use dsig_solana_wire::ledger_run::Crossing;
 use super::*;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, Refused, c, state_words};
@@ -26,7 +27,7 @@ fn batch_of(n: u64, every: bool) -> Batch {
         b.create([78, 0, 0, 0], [5; 4], None, ZERO).unwrap();
     }
     for i in 0..n {
-        for (salt, legs, exits, fee) in [(2 * i, &[(0, -305), (1, 300)][..], vec![], 5), (2 * i + 1, &[(1, -250)][..], vec![([900, 0, 0, 0], 250)], 0)] {
+        for (salt, legs, exits, fee) in [(2 * i, &[(0, -305), (1, 300)][..], vec![], 5), (2 * i + 1, &[(1, -250)][..], vec![Crossing::value([900, 0, 0, 0], 250)], 0)] {
             let salt = [salt, 7, 0, 0];
             let of = |i: usize| [A, B][i];
             let tx = tx_of(&salt, &exits, legs.iter().map(|g| of(g.0)));

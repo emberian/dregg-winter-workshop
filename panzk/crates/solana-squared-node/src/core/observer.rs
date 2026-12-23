@@ -89,8 +89,6 @@ impl Worker {
                     return Err("the published batch does not take L1's deposits".into());
                 }
                 let root = |d: &[u8; 50]| narrow(d).ok_or("a digest of more than 32 bytes");
-                let flows = |l: &[([u8; 50], u64)]| l.iter().map(|(k, n)| Ok((root(k)?, *n))).collect::<Result<Vec<_>, String>>();
-                let above = |e: &panzk_zkvm::solana_squared::evidence::Exit| (panzk_zkvm::solana_squared::solana_key(&e.recipient), e.amount);
                 let job = ProverJob::PermissionlessDaFallback {
                     job_id: OWN_JOB | seq,
                     seq,
@@ -100,8 +98,8 @@ impl Worker {
                     header_bytes_hex: hex::encode(header.to_bytes()),
                     cert_wire_hex: super::cert_to_hex(&cert),
                     published_da_hex: hex::encode(&s.data),
-                    deposits: flows(&deposits.iter().map(|d| (d.to, d.amount)).collect::<Vec<_>>())?,
-                    exits: flows(&exits.iter().map(above).collect::<Vec<_>>())?,
+                    deposits,
+                    exits: exits.iter().map(|e| e.crossing()).collect(),
                 };
                 if self.busy.is_some_and(|b| b.0 == OWN_JOB | seq) {
                     return Ok(vec![]);

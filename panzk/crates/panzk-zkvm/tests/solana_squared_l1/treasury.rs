@@ -136,9 +136,9 @@ impl Bench {
         assert_eq!(key.digest, self.batches);
         let (check, _) = self.l.upload(&key, &words, salt);
         let (spent, _) = self.l.check(&key, check, &words).unwrap();
-        let exits: Vec<(Root, u64)> = s.exits.iter().map(|e| (root_of(&e.recipient), e.amount)).collect();
+        let exits: Vec<Crossing> = s.exits.iter().map(|e| e.crossing()).collect();
         // The telling ends with a settlement without claims, which is refused.
-        assert_eq!(self.l.tell(check, &[(root_of(&TREASURY), FUNDS)], &exits, &[self.batches]).unwrap_err(), no(Unchecked::Claims));
+        assert_eq!(self.l.tell(check, &[entry(root_of(&TREASURY), FUNDS)], &exits, &[self.batches]).unwrap_err(), no(Unchecked::Claims));
         (check, header_of(&self.l, &self.genesis, after.commitment(), &s.exits), spent)
     }
 
@@ -176,7 +176,7 @@ fn l1_admits_a_treasurys_key_itself() {
         assert!(p.key(&programs).unwrap() == key, "a room has one key");
     }
     println!("four certificates proved for L1 in {:?}: {} to {} bytes; the key {} bytes", t0.elapsed(), 8 * fixed.words().unwrap().len(), 8 * split.words().unwrap().len(), 8 * key.len());
-    let queue = vec![Deposit { asset: NATIVE, amount: FUNDS, to: solana_key(&TREASURY) }];
+    let queue = vec![Deposit::value(FUNDS, solana_key(&TREASURY))];
     let batches = {
         let mut op = Operator::new(&L1::vault_address().to_bytes(), E80);
         let mut t = treasury();

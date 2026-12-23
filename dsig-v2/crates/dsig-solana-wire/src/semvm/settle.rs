@@ -14,13 +14,13 @@ use super::machine::{Refused, SETTLED, STATEMENT_WORDS, c, bytes};
 use crate::bridge_vault::{EXIT_DEPTH, deposit_link, exit_leaf};
 use crate::claim_run::{Head, shows};
 use crate::keccak::{Digest, Keccak256Oracle};
-use crate::ledger_run::{Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
+use crate::ledger_run::{Crossing, Dg, Frontier, LIMIT, ZERO, chain_from, push_exit, root_of_exits, wide};
 
 /// Lean `inBlocks` and `outBlocks`.
 pub const DEPOSIT: u8 = 1;
 pub const EXIT: u8 = 2;
-/// Bytes of one of either: to whom, and lamports.
-pub const FLOW: usize = 40;
+/// Bytes of one of either ([`Crossing`]): to whom, lamports, the kind, the data.
+pub const FLOW: usize = 80;
 /// Words after the statement's.
 pub const WORDS: usize = 20 + 4 * (EXIT_DEPTH + 1) + 2;
 const TAG: &[u8; 8] = b"SSQKEYS1";
@@ -99,18 +99,19 @@ impl Batch {
         let vault = digest(&self.vault);
         let mut frontier = self.frontier();
         for f in list.chunks_exact(FLOW) {
-            let (to, n) = (words(f), u64::from_le_bytes(f[32..].try_into().expect("8 bytes")));
-            if n >= LIMIT {
+            let word = |at: usize| u64::from_le_bytes(f[at..at + 8].try_into().expect("8 bytes"));
+            let x = Crossing { to: words(f), n: word(32), kind: word(40), data: words(&f[48..]) };
+            if x.n >= LIMIT {
                 return Err(Refused::Flows);
             }
             let told = &mut self.told[usize::from(kind == EXIT)];
-            *told = chain_from(*told, &[to, [kind as u64, n, 0, 0]]);
+            *told = chain_from(*told, &x.blocks(kind as u64));
             if kind == DEPOSIT {
-                self.inbox_chain = words(&deposit_link(h, &digest(&self.inbox_chain), self.inbox, n, &wide(&to)));
+                self.inbox_chain = words(&deposit_link(h, &digest(&self.inbox_chain), self.inbox, x.n, &wide(&x.to), x.kind, &digest(&x.data)));
                 self.inbox += 1;
             } else {
-                push_exit(h, &mut frontier, &mut self.n, |i| exit_leaf(h, &vault, self.seq, i, &digest(&to), n)).map_err(|_| Refused::Flows)?;
-                self.exits_total = self.exits_total.checked_add(n).ok_or(Refused::Flows)?;
+                push_exit(h, &mut frontier, &mut self.n, |i| exit_leaf(h, &vault, self.seq, i, &x)).map_err(|_| Refused::Flows)?;
+                self.exits_total = self.exits_total.checked_add(x.n).ok_or(Refused::Flows)?;
             }
         }
         self.frontier = frontier.map(|d| words(&d));

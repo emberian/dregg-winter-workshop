@@ -28,7 +28,8 @@
 
 use dsig_field::keccak::{Sponge, digest50_framed};
 
-use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
+use crate::bridge_vault::{Call as Asked, call_digest};
+use crate::ledger_run::{CALL, Crossing, Dg, LIMIT, ZERO, chain_from, compress, owe, wide};
 use crate::semvm::machine;
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
@@ -197,6 +198,8 @@ pub struct Head {
     message: u64,
     slot: u64,
     fee: u64,
+    /// Whether an entry of the queue ordered it.
+    ordered: u64,
     /// Where the next instruction is in the message, and how many are left.
     next: u64,
     left: u64,
@@ -842,11 +845,15 @@ fn instruction(b: &[u8], at: usize) -> Res<(Ix<'_>, usize)> {
 }
 
 /// Lamports an instruction of the System program or the bridge moves: from its first account, to its second or, as an exit, above.
+/// The exit is as [`Crossing`] has it, but for the data of a call, which [`exit_at`] finds.
 fn moved(program: &Key, ix: &Ix<'_>) -> Res<Option<(u64, Option<Dg>)>> {
     Ok(match ix.data {
         [2, 0, 0, 0, n @ ..] if *program == SYSTEM && n.len() == 8 => Some((u64_at(n, 0), None)),
         [0, n @ ..] if *program == BRIDGE && n.len() == 58 => Some((u64_at(n, 0), None)),
         [1, n @ ..] if *program == BRIDGE && n.len() == 40 => Some((u64_at(n, 0), Some(dg(&n[8..])))),
+        [2, n @ ..] if *program == BRIDGE && n.len() > 40 && u64_at(n, 0) != 0 && Asked::read(&n[40..]).is_some() => {
+            Some((u64_at(n, 0), Some(dg(&n[8..]))))
+        }
         _ if *program == BRIDGE => return Err(Refused::Message),
         _ => None,
     })
@@ -876,8 +883,9 @@ pub const IMAGE_HEAD: usize = 64;
 
 /// Begin the evidence of a transaction (Lean `evBlocks`). Data: the message's bytes (`u16`), those the accounts take (`u32`), the
 /// slot, and for each account of a key with a leg in it, in the message's order, the key, its commitment after and the lamports
-/// it takes in.
-pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: impl Fn(&Key, &[u8]) -> bool) -> Res {
+/// it takes in. Without `signed` the message is one that an entry of the queue ordered: the claim says so (Lean `EvItem.posted`), and only a
+/// transaction that the entry opened has a claim that does, so nobody's word is taken here for its signers.
+pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: Option<impl Fn(&Key, &[u8]) -> bool>) -> Res {
     h.idle()?;
     if h.solana != 1 {
         return Err(Refused::Chain);
@@ -899,7 +907,8 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8], signed: impl Fn(&Key, &[u8
     if msg.lifetime[..24] != bytes50(&h.chain)[..24] {
         return Err(Refused::Chain);
     }
-    if !msg.keys[..msg.signers].iter().all(|k| signed(k, b)) {
+    h.ordered = signed.is_none() as u64;
+    if signed.is_some_and(|signed| !msg.keys[..msg.signers].iter().all(|k| signed(k, b))) {
         return Err(Refused::Signature);
     }
     for (i, k) in msg.keys.iter().enumerate() {
@@ -1171,7 +1180,7 @@ impl<'a> Tx<'a> {
 
     /// Every write's digests, every leg and every exit, in order: the transaction's digest and its claim.
     fn finish(&mut self) -> Res<bool> {
-        if !self.take(price::BLOCK * (8 + 3 * self.h.images + 7 * self.h.calls + 5 * self.exits()?)) {
+        if !self.take(price::BLOCK * (8 + 3 * self.h.images + 7 * self.h.calls + 24 * self.exits()?)) {
             return Ok(false);
         }
         let b = &self.m[..self.h.message as usize];
@@ -1181,8 +1190,7 @@ impl<'a> Tx<'a> {
         // What is owed is chained from the last exit back.
         let mut owed = ZERO;
         for n in (0..self.exits()?).rev() {
-            let (to, amount) = exit_at(b, &msg, n)?;
-            owed = owe(&to, amount, &owed);
+            owed = owe(&exit_at(b, &msg, n)?, &owed);
         }
         let mut tx = compress(&ZERO, &compress(&salt, &owed));
         for i in images {
@@ -1192,6 +1200,9 @@ impl<'a> Tx<'a> {
             tx = compress(&tx, &c.key);
         }
         let mut x = compress(&ZERO, &tx);
+        if self.h.ordered == 1 {
+            x = compress(&x, &[10, 0, 0, 0]);
+        }
         for i in images {
             x = chain_from(x, &[[6, 0, 0, 0], chain(&[i.old, i.new])]);
         }
@@ -1199,8 +1210,8 @@ impl<'a> Tx<'a> {
             x = chain_from(x, &[[7, 0, 0, 0], chain(&[tx, c.key, c.commitment, [c.lamports, 0, 0, 0]])]);
         }
         for n in 0..self.exits()? {
-            let (to, amount) = exit_at(b, &msg, n)?;
-            x = chain_from(x, &[[8, amount, 0, 0], to]);
+            let e = exit_at(b, &msg, n)?;
+            x = chain_from(x, &[[8, e.n, e.kind, 0], e.to, e.data]);
         }
         x = compress(&x, &[9, self.h.fee, self.h.slot, 0]);
         self.h.claims = compress(&self.h.claims, &x);
@@ -1511,14 +1522,21 @@ impl Writer<'_> {
     }
 }
 
-/// The `n`-th exit the message asks for: to whom above, and lamports.
-fn exit_at(b: &[u8], msg: &Message<'_>, n: u64) -> Res<(Dg, u64)> {
+/// The `n`-th exit the message asks for. A call is asked for by the account that pays its lamports.
+fn exit_at(b: &[u8], msg: &Message<'_>, n: u64) -> Res<Crossing> {
     let (mut at, mut n) = (msg.body, n);
     for _ in 0..msg.instructions {
         let (ix, next) = instruction(b, at)?;
         if let Some((amount, Some(to))) = moved(msg.key(ix.program)?, &ix)? {
             if n == 0 {
-                return Ok((to, amount));
+                let x = Crossing::value(to, amount);
+                return match ix.data {
+                    [2, rest @ ..] => {
+                        let from = msg.key(*ix.accounts.first().ok_or(Refused::Message)? as usize)?;
+                        Ok(Crossing { kind: CALL, data: call_digest(from, &rest[40..]), ..x })
+                    }
+                    _ => Ok(x),
+                };
             }
             n -= 1;
         }

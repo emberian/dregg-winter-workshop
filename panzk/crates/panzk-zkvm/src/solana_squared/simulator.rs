@@ -12,6 +12,7 @@
 //! vault, L1's lamports against what it owes, every order's fate against what its sender did, and the desk's cover; and, at
 //! every fault, that the judge convicts whoever made it and nobody else.
 
+use dsig_solana_wire::ledger_run::bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
@@ -183,7 +184,7 @@ fn run_of<'a>(chain: &'a Chain, units: &'a mut u64) -> impl FnMut(usize, &Txn, &
 impl Rerunning<'_> {
     fn solana(&self, st: &SvmStatement, p: &Rerun) -> bool {
         let Rerun::Solana { message, signatures, before } = p else { return false };
-        rerun(self.chain, st, message, signatures, before, &|a| self.chain.account_of(a), &mut run_of(self.chain, &mut 0))
+        rerun(self.chain, st, message, Some(signatures), before, &|a| self.chain.account_of(a), &mut run_of(self.chain, &mut 0))
             .and_then(|w| check_conservation_steps(&w.ports))
             .is_ok()
     }
@@ -251,7 +252,7 @@ fn exits_made(b: &Actions) -> Result<Vec<Exit>, String> {
     for a in &b.actions {
         match a {
             Action::Exec(e) => out.extend(exits_of(b.messages.get(&e.tx).ok_or("no message")?)?),
-            Action::Refund(d) => out.push(Exit { recipient: *d.to.first_chunk().expect("32 bytes"), amount: d.amount }),
+            Action::Refund(d) => out.push(Exit::pay(*d.to.first_chunk().expect("32 bytes"), d.amount)),
             _ => {}
         }
     }
@@ -431,7 +432,7 @@ const LEASE: u64 = 20;
 impl L1 {
     fn deposit(&mut self, to: Key, amount: u64) {
         self.lamports += amount;
-        self.queue.push(Deposit { asset: NATIVE, amount, to });
+        self.queue.push(Deposit::value(amount, to));
     }
 
     fn lease(&self, seq: u64) -> Lease {
@@ -449,7 +450,7 @@ impl L1 {
             return Err("not the next batch");
         }
         let took = &self.queue.get(self.inbox as usize..h.inbox as usize).ok_or("deposits that were not made")?;
-        let chain = took.iter().zip(self.inbox..).fold(self.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to));
+        let chain = took.iter().zip(self.inbox..).fold(self.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to, d.kind, &bytes(&d.data())));
         if chain != h.inbox_chain {
             return Err("other deposits");
         }
@@ -467,7 +468,7 @@ impl L1 {
     fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<(), &'static str> {
         let (root, paths) = exit_tree(&Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: h.inbox_chain }, exits);
         let e = exits[i];
-        let leaf = l1::exit_leaf(&H, &h.instance, h.seq, i as u32, &e.recipient, e.amount);
+        let leaf = l1::exit_leaf(&H, &h.instance, h.seq, i as u32, &e.crossing());
         if root != h.exits_root || l1::exit_root_of_path(&H, leaf, i as u32, &paths[i]) != root {
             return Err("no such exit");
         }
@@ -858,7 +859,7 @@ impl<'a> Sim<'a> {
         let into = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(addr(k), true, true), (CHILD, false, true)], data: deposit_data(put, &solana_key(&addr(&carol))) };
         let nonce = self.fresh();
         let mut c = self.child.clone();
-        let mut inner = c.begin(vec![Deposit { asset: NATIVE, amount: put, to: solana_key(&addr(&carol)) }]);
+        let mut inner = c.begin(vec![Deposit::value_back(put, solana_key(&addr(&carol)), addr(k))]);
         c.take_deposits(&self.world, &mut inner).map_err(text("the child's deposit"))?;
         for i in 0..3 {
             let to = addr(&person(4, 1 + self.rng.below(4)));
@@ -1151,7 +1152,7 @@ impl<'a> Sim<'a> {
     fn header(&self, seq: u64, acts: &Actions) -> Result<(Header, Vec<Exit>, Strip), String> {
         let exits = exits_made(acts)?;
         let took = acts.deposits.iter().zip(self.l1.inbox..);
-        let inbox_chain = took.fold(self.l1.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to));
+        let inbox_chain = took.fold(self.l1.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to, d.kind, &bytes(&d.data())));
         let at = Place { instance: self.l1.roster.instance, epoch: self.l1.roster.epoch, seq, inbox_chain };
         let bytes: Vec<u8> = acts.messages.values().flatten().copied().collect();
         let (zoda, state) = publish(&bytes).map_err(text("the published data"))?;

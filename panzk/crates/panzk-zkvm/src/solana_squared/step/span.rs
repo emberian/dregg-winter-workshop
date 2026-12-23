@@ -11,6 +11,7 @@
 //! The batches keep their roots ([`Span::batches`]). Members and light clients take each batch when it is made; the settlement goes
 //! through the same roots (`span_settles_on_l1`).
 
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::bridge_vault::MAX_EXITS;
 
 use super::l1::{L1Proof, Opening1};
@@ -93,7 +94,7 @@ impl Span {
     }
 
     /// The deposits all its batches took in and the exits they paid, in order: what L1 is told.
-    pub fn flows(&self) -> (&[(Root, u64)], &[(Root, u64)]) {
+    pub fn flows(&self) -> (&[Crossing], &[Crossing]) {
         (&self.whole.deposits, &self.whole.exits)
     }
 
@@ -129,7 +130,7 @@ mod tests {
         b.deposit(A, 1_000 + n).unwrap();
         b.register([50 + n, 1, 0, 0]).unwrap();
         b.create([60 + n, 0, 0, 0], [50 + n, 1, 0, 0], Some([9; 4]), ZERO).unwrap();
-        for (salt, legs, exits, fee) in [(70, &[(0, -(n as i64) - 5), (1, n as i64)][..], vec![], 5), (71, &[(1, -(n as i64))][..], vec![(L1, n)], 0)] {
+        for (salt, legs, exits, fee) in [(70, &[(0, -(n as i64) - 5), (1, n as i64)][..], vec![], 5), (71, &[(1, -(n as i64))][..], vec![Crossing::value(L1, n)], 0)] {
             let salt = [salt, n, 0, 0];
             let of = |i: usize| [A, B][i];
             let tx = tx_of(&salt, &exits, legs.iter().map(|g| of(g.0)));
@@ -242,7 +243,7 @@ mod tests {
         assert_eq!(b.ledger().inbox, inbox_before);
 
         // Exit #257 via a transaction is also rejected before mutating the tape or ledger.
-        let exits = vec![(L1, 1)];
+        let exits = vec![Crossing::value(L1, 1)];
         let salt = [77, 0, 0, 0];
         let tx = tx_of(&salt, &exits, [A].into_iter());
         let moves = Moves::lamports(-1);
@@ -268,7 +269,7 @@ mod tests {
         };
         let got = Received {
             post: State::default(),
-            exits: vec![Exit { recipient: [7; 32], amount: 1 }; MAX_EXITS + 1],
+            exits: vec![Exit::pay([7; 32], 1); MAX_EXITS + 1],
         };
         assert_eq!(header_of(&at, &dummy, &got, [0; 144]).err(), Some(BatchError::Exits));
     }

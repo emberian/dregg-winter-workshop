@@ -14,6 +14,7 @@
 //! result is (`ret0`), and the proofs' lengths. No account of the child, no program, instruction or amount inside. Ticks make batches of one
 //! number of actions; nothing here makes runs of one size.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -189,10 +190,10 @@ pub enum Pays {
 
 impl Pays {
     /// The child's exit: its recipient and amount.
-    pub fn exit(&self) -> Option<(Root, u64)> {
+    pub fn exit(&self) -> Option<Crossing> {
         Some(match self {
-            Pays::Order(b) => (b.digest(), b.spends()?),
-            Pays::Above { to, lamports } => (*to, *lamports),
+            Pays::Order(b) => Crossing::value(b.digest(), b.spends()?),
+            Pays::Above { to, lamports } => Crossing::value(*to, *lamports),
         })
     }
 }
@@ -204,7 +205,7 @@ pub struct PrivateLeg {
     pub chain: Digest,
     pub batch: HiddenBatch,
     pub calls: Vec<HiddenCall>,
-    pub deposits: Vec<(Root, u64)>,
+    pub deposits: Vec<Crossing>,
     pub pays: Vec<Pays>,
     /// The parent's transaction, opened with the salt [`settle_salt`].
     pub nonce: u64,
@@ -216,9 +217,9 @@ pub fn vk_digest(chain: &Digest) -> Digest {
     digest50(b"solana-squared.vk.private-step/v1", &[chain, link_circuit().digest50()])
 }
 
-/// The salt of the parent's transaction: whoever signs it signs which accounts of the child are paid.
-pub fn settle_salt(deposits: &[(Root, u64)], nonce: u64) -> Root {
-    let d: Vec<u8> = deposits.iter().flat_map(|(to, n)| [&bytes(to)[..], &n.to_le_bytes()].concat()).collect();
+/// The salt of the parent's transaction: whoever signs it signs the entries the child takes in, each whole.
+pub fn settle_salt(deposits: &[Crossing], nonce: u64) -> Root {
+    let d: Vec<u8> = deposits.iter().flat_map(Crossing::to_bytes).collect();
     short(&digest50(b"solana-squared.private-settle/v1", &[&d, &nonce.to_le_bytes()]))
 }
 
@@ -233,11 +234,11 @@ impl PrivateLeg {
             return Err("deposits the transaction does not name".into());
         }
         let exits = self.pays.iter().map(Pays::exit).collect::<Option<Vec<_>>>().ok_or("an amount")?;
-        let above = self.pays.iter().filter_map(|p| if let Pays::Above { to, lamports } = p { Some((*to, *lamports)) } else { None });
+        let above = self.pays.iter().filter_map(|p| if let Pays::Above { to, lamports } = p { Some(Crossing::value(*to, *lamports)) } else { None });
         if !above.eq(self.opening.exits.iter().copied()) {
             return Err("the transaction does not pay the child's exits".into());
         }
-        let sum = |l: &[(Root, u64)]| l.iter().map(|x| x.1 as i128).sum::<i128>();
+        let sum = |l: &[Crossing]| l.iter().map(|x| x.n as i128).sum::<i128>();
         if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0)
             || st.deltas.iter().filter(|d| d.asset == NATIVE).map(|d| d.delta as i128).sum::<i128>() != sum(&self.deposits) - sum(&exits)
         {
@@ -261,7 +262,7 @@ impl PrivateLeg {
         if acc != self.batch.claims {
             return Err("a claim of the child's batch that nothing answers".into());
         }
-        for (p, (to, n)) in self.pays.iter().zip(&exits) {
+        for (p, Crossing { to, n, .. }) in self.pays.iter().zip(&exits) {
             if let Pays::Order(_) = p {
                 book.owes(st.tx, *to, *n);
             }
@@ -286,9 +287,10 @@ impl PrivateLeg {
             w.extend([c.run.root, c.claims].concat());
             w.extend([c.run.fuel_limit, c.run.ret0, c.run.fuel_out]);
         }
-        for (k, n) in self.deposits.iter().copied().chain(self.pays.iter().filter_map(Pays::exit)) {
-            w.extend(k);
-            w.push(n);
+        for x in self.deposits.iter().copied().chain(self.pays.iter().filter_map(Pays::exit)) {
+            w.extend(x.to);
+            w.extend([x.n, x.kind]);
+            w.extend(x.data);
         }
         w
     }
@@ -427,7 +429,7 @@ impl Link<'_> {
 pub struct Called {
     pub call: Call,
     pub salt: Root,
-    pub exits: Vec<(Root, u64)>,
+    pub exits: Vec<Crossing>,
 }
 
 fn prove_call(called: &Called, claim: &Claim, inst: &Root, chain: &Digest, acc: Root, profile: BinZkProfile, seed: [u8; 32]) -> Result<HiddenCall, String> {
@@ -458,7 +460,7 @@ fn call_seed(seed: &[u8; 32], i: usize) -> [u8; 32] {
 /// order. The leg's `pays` are the batch's exits, whose recipients the child's users signed.
 #[allow(clippy::too_many_arguments)]
 pub fn prove(
-    of: &StepChain, batch: Batch, called: &[Called], deposits: Vec<(Root, u64)>, pays: Vec<Pays>, nonce: u64, opening: Opening, seed: [u8; 32],
+    of: &StepChain, batch: Batch, called: &[Called], deposits: Vec<Crossing>, pays: Vec<Pays>, nonce: u64, opening: Opening, seed: [u8; 32],
 ) -> Result<(PrivateLeg, Ledger), String> {
     let (inst, chain) = (of.instance(), of.digest());
     let claims = batch.claims().to_vec();

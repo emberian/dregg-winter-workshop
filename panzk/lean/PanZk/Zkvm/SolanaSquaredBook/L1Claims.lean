@@ -58,6 +58,9 @@ structure Native (M : Type) where
   consentTo : Dg → Digest
   /-- A message carried out: its transaction's digest, its fee and what it did. -/
   carries : M → Option (Dg × Word × List EvItem)
+  /-- The same of a message without its signatures: its first item is `posted`, and the claim is one of a transaction that an entry of the queue
+  opened, or of none. -/
+  ordered : M → Option (Dg × Word × List EvItem)
 
 /-- What L1 saw. -/
 inductive Seen (M : Type) where
@@ -85,6 +88,9 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
   builtin _ _ := false
   bytecode st p := match p with
     | .tx m => decide (∃ tx fee items slot, N.carries m = some (tx, fee, items) ∧ st = stOf tx slot fee items)
+    | _ => false
+  ordered st p := match p with
+    | .tx m => decide (∃ tx fee items slot, N.ordered m = some (tx, fee, items) ∧ st = stOf tx slot fee items)
     | _ => false
   leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
     st = legSt tx key com d0 a d1 before nonce slot ∧
@@ -118,6 +124,8 @@ inductive Call (M : Type) where
   | floor (prog : Dg) (circuit owner : Digest)
   | vaultFloor (floor : Dg) (circuit owner : Digest)
   | transaction (m : M) (slot : Word)
+  /-- A message that nobody signed here, for a transaction that an entry of the queue opened. -/
+  | order (m : M) (slot : Word)
 
 /-- What the program finds a call to show, or `none`: it refuses. -/
 def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discharge (Seen M))
@@ -145,7 +153,14 @@ def Call.finds (H : Comp) (N : Native M) (inst : Dg) : Call M → Option (Discha
   | .transaction m slot =>
     match N.carries m with
     | some (tx, fee, items) =>
-      if ((items.filterMap EvItem.write?).map (·.1)).Nodup ∧ items.all EvItem.good = true then some (.evidence tx slot fee items (.bytecode (.tx m))) else none
+      if ((items.filterMap EvItem.write?).map (·.1)).Nodup ∧ items.all EvItem.good = true ∧ orderedAs items (Evidence.bytecode (Seen.tx m)) = true then
+        some (.evidence tx slot fee items (.bytecode (.tx m))) else none
+    | none => none
+  | .order m slot =>
+    match N.ordered m with
+    | some (tx, fee, items) =>
+      if ((items.filterMap EvItem.write?).map (·.1)).Nodup ∧ items.all EvItem.good = true ∧ orderedAs items (Evidence.ordered (Seen.tx m)) = true then
+        some (.evidence tx slot fee items (.ordered (.tx m))) else none
     | none => none
 
 /-- **What a call shows holds**, for the verifiers that are L1's own sight. -/
@@ -199,7 +214,17 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
       split at h
       · rename_i g; cases h
         simp only [Discharge.ok, evidenceOk, l1Backend, Bool.and_eq_true, decide_eq_true_eq]
-        exact ⟨g, tx, fee, items, slot, e, rfl⟩
+        exact ⟨⟨⟨g.1, g.2.1⟩, g.2.2⟩, tx, fee, items, slot, e, rfl⟩
+      · cases h
+    · cases h
+  | order m slot =>
+    simp only [Call.finds] at h
+    split at h
+    · rename_i tx fee items e
+      split at h
+      · rename_i g; cases h
+        simp only [Discharge.ok, evidenceOk, l1Backend, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨⟨⟨g.1, g.2.1⟩, g.2.2⟩, tx, fee, items, slot, e, rfl⟩
       · cases h
     · cases h
 
@@ -245,12 +270,12 @@ def settlesOnL1 (quorum : Nat) (signers : List Nat) (claims : Dg) (account : Opt
 and the exits `es`; it carried out the calls `cs`; and it settled. Then some `n` actions of the kernel take the vault's state to the one
 under `post`, and what each action rests on is what L1 saw. Nothing is assumed of the signers. -/
 theorem l1_claims_chain_settles {cfg : Config} (bc : BookCfg H Q cfg) (N : Native M) {pre inst post claims : Dg} {x : Left} (h : BookStep H Q pre inst post x)
-    (hin : zeroAc.In H Q x) {n : Word} {ds es : List (Dg × Word)} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (hin : zeroAc.In H Q x) {n : Word} {ds es : List Crossing} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     (outs : (zeroAc.after H x).words = n :: (claims.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
     {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat} (settled : settlesOnL1 quorum signers claims (established H N inst Dg.zero cs))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits cfg s.inbox ds) :
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧
-      RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.2.toNat) := by
+      RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
   haveI : Nonempty (Seen M) := ⟨.oneTime [] []⟩
   rcases settled.2 with rfl | a
   · exact settles bc (l1Backend_sigs N inst) h hin hd he outs g w ri e nd

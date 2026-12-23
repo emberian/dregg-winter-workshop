@@ -411,17 +411,17 @@ open PanZk.Zkvm.SolanaSquared.Book
 variable {H : Comp} {Q : Asked}
 
 /-- **What the receiver of a leg opens**: the transaction's digest is of a salt, these exits, and the gate alone. -/
-def Opens (H : Comp) (Q : Asked) (k tx : Dg) (paid : List (Dg × Word)) : Prop :=
+def Opens (H : Comp) (Q : Asked) (k tx : Dg) (paid : List Crossing) : Prop :=
   ∃ salt : Dg, tx = chain H [H salt (owed H paid), k] ∧ ChainIn H Q Dg.zero [H salt (owed H paid), k] ∧ Q salt (owed H paid) ∧ OwedIn H Q paid
 
 /-- **The exits of the gate's transaction are what the gate paid**, all of them, in its order: whatever the book paid under the
 digest the leg names (`step_pays`), or two different blocks among those hashed have one digest. -/
-theorem exit_is_the_recipients (nb : ¬ Broken H Q) {k tx : Dg} {paid xs : List (Dg × Word)} (o : Opens H Q k tx paid) (p : Pays H Q tx xs) : xs = paid := by
+theorem exit_is_the_recipients (nb : ¬ Broken H Q) {k tx : Dg} {paid xs : List Crossing} (o : Opens H Q k tx paid) (p : Pays H Q tx xs) : xs = paid := by
   obtain ⟨salt, e, c, q, w⟩ := o
   exact names_one nb p ⟨salt, [k], e, c, q, w⟩
 
 /-- **The gate is alone in it**: a transaction with that digest touches no other account, so none shares the exits. -/
-theorem gate_is_alone (nb : ¬ Broken H Q) {k tx s : Dg} {paid xs : List (Dg × Word)} {ks : List Dg} (o : Opens H Q k tx paid)
+theorem gate_is_alone (nb : ¬ Broken H Q) {k tx s : Dg} {paid xs : List Crossing} {ks : List Dg} (o : Opens H Q k tx paid)
     (e : tx = chain H (H s (owed H xs) :: ks)) (c : ChainIn H Q Dg.zero (H s (owed H xs) :: ks)) : ks = [k] := by
   obtain ⟨salt, e', c', -, -⟩ := o
   exact (List.cons.inj (chain_eq nb c c' (e.symm.trans e'))).2

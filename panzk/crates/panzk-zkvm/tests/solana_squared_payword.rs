@@ -73,7 +73,7 @@ fn one_action_settles_a_hundred_thousand_payments() {
     let (channel, words) = Words::new(terms, &account, [7; 32]).unwrap();
     let open = channel.open();
     let vk = VkDesc::PayWord(channel).digest();
-    let dep = |amount, to| Deposit { asset: NATIVE, amount, to };
+    let dep = |amount, to| Deposit::value(amount, to);
     let mut p = node.propose(&w, vec![
         dep(1_000_000, solana_key(&addr(&payer))),
         dep(1_000_000, solana_key(&addr(&payee))),

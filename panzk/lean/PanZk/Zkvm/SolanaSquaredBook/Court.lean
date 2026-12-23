@@ -186,8 +186,9 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
       simp only [statementOf, h.slot]
       congr 1
       exact List.map_congr_left fun w _ => by rw [h.accounts.get]
+    have tn : inTurn cfg s e.tx e.evidence = inTurn cfg t e.tx e.evidence := by unfold inTurn; rw [h.inbox]
     unfold exec clear
-    rw [st, h.done.has, h.vault, h.slot]
+    rw [st, tn, h.done.has, h.vault, h.slot]
     split
     · split
       · trivial

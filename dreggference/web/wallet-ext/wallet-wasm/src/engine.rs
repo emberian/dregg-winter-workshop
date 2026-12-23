@@ -87,16 +87,17 @@ pub mod pq_wallet {
 pub mod step {
     use super::{Digest, digest50};
     pub use dsig_solana_wire::claim_run::dg as short;
-    use dsig_solana_wire::ledger_run::{ZERO, chain_from, compress, owed};
+    use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, compress, owed};
     pub use dsig_solana_wire::ledger_run::{Dg as Root, wide};
 
     pub fn chain(l: &[Root]) -> Root {
         chain_from(ZERO, l)
     }
 
-    /// The digest of the transaction that pays `exits` and touches `keys`, both in order.
+    /// The digest of the transaction that pays `exits`, lamports alone, and touches `keys`, both in order.
     pub fn tx_of(salt: &Root, exits: &[(Root, u64)], keys: &[Root]) -> Root {
-        chain(&[&[compress(salt, &owed(exits))], keys].concat())
+        let exits: Vec<_> = exits.iter().map(|(to, n)| Crossing::value(*to, *n)).collect();
+        chain(&[&[compress(salt, &owed(&exits))], keys].concat())
     }
 
     /// What the holder of an account's key signs to give it the key `next`.

@@ -76,6 +76,8 @@ use super::step::{self, BatchZk, Root};
 use super::vault::{self, Checker, FloorRegistry, VaultProof};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
+use dsig_solana_wire::bridge_vault::{Call, call_digest, message_salt, message_signers};
+use dsig_solana_wire::ledger_run::{CALL, Crossing, VALUE, bytes};
 use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Txn};
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::solana_slot::partial_zk::{
@@ -401,9 +403,9 @@ impl StepChain {
         let root = |d: &Digest| step::narrow(d).ok_or("a digest of more than 32 bytes");
         let deposits = deposits
             .iter()
-            .map(|d| if d.asset == NATIVE { Ok((root(&d.to)?, d.amount)) } else { Err("a deposit of tokens") })
+            .map(|d| d.crossing().filter(|_| d.asset == NATIVE).ok_or("a deposit of tokens, or to a digest of more than 32 bytes"))
             .collect::<Result<Vec<_>, _>>()?;
-        let exits = exits.iter().map(|e| Ok((root(&solana_key(&e.recipient))?, e.amount))).collect::<Result<Vec<_>, &str>>()?;
+        let exits: Vec<Crossing> = exits.iter().map(Exit::crossing).collect();
         if step::wide(&b.post) != *after {
             return Err("the child's state after".into());
         }
@@ -425,25 +427,45 @@ pub struct StepProof {
 
 // --- Messages ---
 
-/// What leaves an instance: lamports to a Solana address above.
+/// What leaves an instance: lamports to a Solana address above, and what comes along ([`Crossing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
     pub recipient: Address,
     pub amount: u64,
+    pub kind: u64,
+    pub data: Root,
+}
+
+impl Exit {
+    /// Lamports alone.
+    pub fn pay(recipient: Address, amount: u64) -> Self {
+        Exit { recipient, amount, kind: VALUE, data: step::ZERO }
+    }
+
+    /// As the ledger's digests have it.
+    pub fn crossing(&self) -> Crossing {
+        Crossing { to: step::short(&solana_key(&self.recipient)), n: self.amount, kind: self.kind, data: self.data }
+    }
+
+    pub fn of(x: &Crossing) -> Self {
+        Exit { recipient: bytes(&x.to), amount: x.n, kind: x.kind, data: x.data }
+    }
 }
 
 /// The lamports a message moves by the System program's and the bridge's instructions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Move {
     Transfer { src: Address, dst: Address, amount: u64 },
-    Deposit { src: Address, child: Address, amount: u64, to: Key },
+    Deposit { src: Address, child: Address, entry: Deposit },
     Exit { src: Address, exit: Exit },
+    /// An instance below gives an entry of its back, to whoever paid it in.
+    Back { src: Address, exit: Exit },
 }
 
 impl Move {
     fn source(&self) -> &Address {
         match self {
-            Move::Transfer { src, .. } | Move::Deposit { src, .. } | Move::Exit { src, .. } => src,
+            Move::Transfer { src, .. } | Move::Deposit { src, .. } | Move::Exit { src, .. } | Move::Back { src, .. } => src,
         }
     }
 }
@@ -464,11 +486,29 @@ fn move_of(msg: &ParsedSolanaMessage<'_>, ix: usize) -> Result<Option<Move>, Str
         (BRIDGE_PROGRAM, [0, rest @ ..]) if rest.len() == 58 => Some(Move::Deposit {
             src: at(0)?,
             child: at(1)?,
-            amount: le_u64(&rest[..8]),
-            to: rest[8..].try_into().expect("50 bytes"),
+            entry: Deposit::value_back(le_u64(&rest[..8]), rest[8..].try_into().expect("50 bytes"), at(0)?),
         }),
         (BRIDGE_PROGRAM, [1, rest @ ..]) if rest.len() == 40 => {
-            Some(Move::Exit { src: at(0)?, exit: Exit { recipient: rest[8..].try_into().expect("32 bytes"), amount: le_u64(&rest[..8]) } })
+            Some(Move::Exit { src: at(0)?, exit: Exit::pay(rest[8..].try_into().expect("32 bytes"), le_u64(&rest[..8])) })
+        }
+        // A call above, by the account that pays its lamports.
+        (BRIDGE_PROGRAM, [2, rest @ ..]) if rest.len() > 40 && le_u64(&rest[..8]) != 0 && Call::read(&rest[40..]).is_some() => {
+            let (src, recipient) = (at(0)?, rest[8..40].try_into().expect("32 bytes"));
+            Some(Move::Exit { src, exit: Exit { recipient, amount: le_u64(&rest[..8]), kind: CALL, data: call_digest(&src, &rest[40..]) } })
+        }
+        (BRIDGE_PROGRAM, [7, rest @ ..]) if rest.len() == 16 => {
+            let back = step::short(&solana_key(&at(1)?));
+            Some(Move::Back { src: at(0)?, exit: Exit::of(&Crossing::given_back(back, le_u64(&rest[..8]), le_u64(&rest[8..]))) })
+        }
+        // A message into an instance below: whoever signs this one signs that.
+        (BRIDGE_PROGRAM, [3, rest @ ..]) if rest.len() > 8 => {
+            let signers = message_signers(&rest[8..]).ok_or("a message below of no known form")?;
+            if !signers.iter().all(|k| msg.static_keys[..msg.num_required_signatures].contains(k)) {
+                return Err("a message below by who does not sign this one".into());
+            }
+            let (src, child, amount) = (at(0)?, at(1)?, le_u64(&rest[..8]));
+            let what = message_salt(&rest[8..]);
+            Some(Move::Deposit { src, child, entry: Deposit { asset: NATIVE, amount, to: solana_key(&signers[0]), kind: CALL, back: src, what } })
         }
         (BRIDGE_PROGRAM, _) => return Err("not an instruction of the bridge".into()),
         _ => None,
@@ -502,6 +542,27 @@ pub fn deposit_data(amount: u64, to: &Key) -> Vec<u8> {
     [&[0][..], &amount.to_le_bytes(), to].concat()
 }
 
+/// Data of the bridge's call above: `amount` lamports for `recipient`, then the instruction `call` ([`Call::read`]) made for the account that asks.
+pub fn call_data(amount: u64, recipient: &Address, call: &[u8]) -> Vec<u8> {
+    [&[2][..], &amount.to_le_bytes(), recipient, call].concat()
+}
+
+/// The bytes of a call: the program, whether it is told whose the call is, its accounts and which it writes, its data.
+pub fn call_bytes(program: &Address, told: bool, accounts: &[(Address, bool)], data: &[u8]) -> Vec<u8> {
+    let accounts: Vec<u8> = accounts.iter().flat_map(|(k, w)| [&k[..], &[*w as u8]].concat()).collect();
+    [&program[..], &[told as u8, (accounts.len() / 33) as u8], &accounts, data].concat()
+}
+
+/// Data of the bridge's return of the entry number `index` of a child instance, `amount` lamports from its account to who paid them in.
+pub fn give_back_data(amount: u64, index: u64) -> Vec<u8> {
+    [&[7][..], &amount.to_le_bytes(), &index.to_le_bytes()].concat()
+}
+
+/// Data of the bridge's message into a child instance, with `amount` lamports for the account that pays for it there.
+pub fn post_data(amount: u64, message: &[u8]) -> Vec<u8> {
+    [&[3][..], &amount.to_le_bytes(), message].concat()
+}
+
 /// Data of the bridge's exit to `recipient` above.
 pub fn exit_data(amount: u64, recipient: &Address) -> Vec<u8> {
     [&[1][..], &amount.to_le_bytes(), recipient].concat()
@@ -512,8 +573,10 @@ pub(super) fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Depos
     let (mut deposits, mut paid) = (Vec::new(), Vec::new());
     for m in moves(&parse(message)?)? {
         match m {
-            Move::Deposit { child: k, amount, to, .. } if k == *child => deposits.push(Deposit { asset: NATIVE, amount, to }),
-            Move::Transfer { src, dst, amount } if src == *child => paid.push(Exit { recipient: dst, amount }),
+            Move::Deposit { child: k, entry, .. } if k == *child => deposits.push(entry),
+            Move::Transfer { src, dst, amount } if src == *child => paid.push(Exit::pay(dst, amount)),
+            Move::Back { src, exit } if src == *child => paid.push(exit),
+            Move::Back { exit, .. } if exit.recipient == *child => return Err("lamports into an instance with no account to take them".into()),
             Move::Transfer { dst, .. } if dst == *child => return Err("lamports into an instance with no account to take them".into()),
             Move::Deposit { src, .. } | Move::Exit { src, .. } if src == *child => return Err("an instance pays accounts alone".into()),
             _ => {}
@@ -629,11 +692,17 @@ pub fn walk(
         if let Some(m) = move_of(&msg, i)? {
             let (src, dst, amount) = match m {
                 Move::Transfer { src, dst, amount } => (src, dst, amount),
-                Move::Deposit { src, child, amount, .. } => {
+                Move::Back { src, exit } => {
+                    if !calls.contains_key(&src) {
+                        return Err("an entry given back by who is no instance that settles here".into());
+                    }
+                    (src, exit.recipient, exit.amount)
+                }
+                Move::Deposit { src, child, entry } => {
                     if !calls.contains_key(&child) {
                         return Err("a deposit into an instance that settles nothing here".into());
                     }
-                    (src, child, amount)
+                    (src, child, entry.amount)
                 }
                 Move::Exit { src, exit } => {
                     exits.push(exit);
@@ -757,12 +826,13 @@ impl SolanaProof {
 
     /// Check the proof of `st`, and return why not.
     pub fn verify(&self, chain: &Chain, st: &SvmStatement) -> Result<(), String> {
-        self.verify_as(chain, st, &|a| chain.account_of(a))
+        self.verify_as(chain, st, &|a| chain.account_of(a), false)
     }
 
-    /// [`Self::verify`] for a ledger that reads a Solana account by `read`.
+    /// [`Self::verify`] for a ledger that reads a Solana account by `read`. `ordered`: the message comes from the ledger's queue, where its signers signed
+    /// it above, and has no signatures here.
     pub fn verify_as(
-        &self, chain: &Chain, st: &SvmStatement, read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>,
+        &self, chain: &Chain, st: &SvmStatement, read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>, ordered: bool,
     ) -> Result<(), String> {
         let mut used = 0;
         let mut run = |i: usize, txn: &Txn, instr: &Instr| {
@@ -770,7 +840,10 @@ impl SolanaProof {
             let p = self.runs.get(&i).ok_or("an instruction with no run")?;
             cpi::verify_run(&chain.programs, txn, instr, INSTRUCTION_UNITS, chain.profile, p).map(|o| o.0).map_err(|e| format!("{e:?}"))
         };
-        let w = rerun(chain, st, &self.message, &self.signatures, &self.before, read, &mut run)?;
+        if ordered && !self.signatures.is_empty() {
+            return Err("signatures of a message that the queue ordered".into());
+        }
+        let w = rerun(chain, st, &self.message, (!ordered).then_some(&self.signatures[..]), &self.before, read, &mut run)?;
         if used != self.runs.len() {
             return Err("a run of no instruction".into());
         }
@@ -781,7 +854,7 @@ impl SolanaProof {
 /// Check that `message`, signed, takes the accounts `st` has before to the ones it has after, `run` answering for the
 /// instructions of deployed programs. `images` are of the accounts that were there.
 pub(super) fn rerun(
-    chain: &Chain, st: &SvmStatement, message: &[u8], signatures: &[[u8; 64]], images: &[AccountInfoSnapshot],
+    chain: &Chain, st: &SvmStatement, message: &[u8], signatures: Option<&[[u8; 64]]>, images: &[AccountInfoSnapshot],
     read: &dyn Fn(&AccountInfoSnapshot) -> Result<Account, String>, run: &mut RunStep<'_>,
 ) -> Result<Walked, String> {
     if tx_digest(message) != st.tx {
@@ -791,10 +864,10 @@ pub(super) fn rerun(
         return Err("a transaction of another instance".into());
     }
     let msg = parse(message)?;
-    if signatures.len() != msg.num_required_signatures {
+    if signatures.is_some_and(|s| s.len() != msg.num_required_signatures) {
         return Err("the number of signatures".into());
     }
-    if !msg.static_keys.iter().zip(signatures).all(|(k, s)| signed_by(k, message, s)) {
+    if signatures.is_some_and(|s| !msg.static_keys.iter().zip(s).all(|(k, s)| signed_by(k, message, s))) {
         return Err("a signature of the message".into());
     }
     // The accounts before are the ledger's.
@@ -1113,7 +1186,7 @@ impl<'a> Verifier<'a> {
         match (self.form, opening) {
             // The gate is the only account the transaction touches, so none shares its exits.
             (Form::Step(_), Opening::Salt(salt)) => {
-                let exits: Vec<_> = paid.iter().map(|(to, n)| (step::short(&solana_key(to)), *n)).collect();
+                let exits: Vec<_> = paid.iter().map(|(to, n)| Exit::pay(*to, *n).crossing()).collect();
                 Ok(step::wide(&step::tx_of(salt, &exits, std::iter::once(step::short(&st.key)))) == st.tx)
             }
             (Form::Kernel(_), Opening::Message(m)) if tx_digest(m) == st.tx => {

@@ -152,11 +152,11 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let owned = claims.owned_by(id);
             let mut d = claims.try_borrow_mut()?;
             let (h, m) = opened(payer, owned, &mut d)?;
-            let by = signed(sysvar, data[0]);
             match op {
-                CLAIMS_LEG => claim_run::leg(h, &data[1..], by),
-                CLAIMS_CONSENT => claim_run::consent(h, &data[1..], by),
-                _ => claim_run::begin(h, m, &data[1..], by),
+                CLAIMS_LEG => claim_run::leg(h, &data[1..], signed(sysvar, data[0])),
+                CLAIMS_CONSENT => claim_run::consent(h, &data[1..], signed(sysvar, data[0])),
+                // 255: nobody signed it here, for an entry of the queue ordered it.
+                _ => claim_run::begin(h, m, &data[1..], (data[0] != 255).then(|| signed(sysvar, data[0]))),
             }
             .map_err(refused)
         }

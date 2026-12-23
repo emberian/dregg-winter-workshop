@@ -228,6 +228,8 @@ structure Deposit where
   asset : Asset
   amount : Nat
   to : Key
+  /-- The message that whoever made it ordered, by its salt: it runs when the deposit is taken in, or the deposit goes back. -/
+  call : Option Digest := none
   deriving DecidableEq, Repr
 
 structure Config where
@@ -245,6 +247,8 @@ structure Config where
   /-- The accounts of the ledger that the transaction with a digest names, programs aside, as the receiver reads them off
   its message. None when it was given no such message. -/
   names : Digest → Option (List Key)
+  /-- The salt of the transaction with a digest, which is its message's. -/
+  salt : Digest → Option Digest := fun _ => none
   /-- The digest a change of key is done under: of the account, its nonce and the next key. -/
   handoverTx : Key → Nat → Digest → Digest
 
@@ -273,6 +277,8 @@ inductive Evidence (P : Type) where
   | builtin (proof : P)
   /-- Runs of deployed bytecode, their invocations joined. -/
   | bytecode (proof : P)
+  /-- The same, of a message its signers signed on L1: the deposit last taken in ordered it, and nobody signed it here. -/
+  | ordered (proof : P)
 
 structure Exec (P : Type) where
   tx : Digest
@@ -305,7 +311,7 @@ inductive Action (P : Type) where
   | upgrade (key : Key) (vk : Digest) (auth : P) (admission : P)
   /-- The next deposit of L1's queue. -/
   | deposit
-  /-- The next deposit of L1's queue, `d`, which no account can take: it leaves again, to the address it was for. -/
+  /-- The next deposit of L1's queue, `d`, which no account can take, or whose message is not run: it leaves again. -/
   | refund (d : Deposit)
   | tick
 
@@ -313,6 +319,7 @@ inductive Action (P : Type) where
 structure Backend (P : Type) where
   builtin : SvmStatement → P → Bool
   bytecode : SvmStatement → P → Bool
+  ordered : SvmStatement → P → Bool := fun _ _ => false
   /-- A proof under a user's key. -/
   leg : Digest → LegStatement → P → Bool
   /-- The present key agrees to the next one: transaction, account, nonce, next key. -/
@@ -386,6 +393,12 @@ def statementOf (s : L2State) (e : Exec P) : SvmStatement where
 def evidenceOk (be : Backend P) (st : SvmStatement) : Evidence P → Bool
   | .builtin p => be.builtin st p
   | .bytecode p => be.bytecode st p
+  | .ordered p => be.ordered st p
+
+/-- Whose turn it is: evidence without signatures is of the message that the deposit last taken in ordered. -/
+def inTurn (cfg : Config) (s : L2State) (tx : Digest) : Evidence P → Bool
+  | .ordered _ => s.inbox != 0 && (cfg.salt tx).isSome && ((cfg.deposits[s.inbox - 1]?).bind (·.call)) == cfg.salt tx
+  | _ => true
 
 /-- What an action moves, in all: it must come to nothing. -/
 def flow (e : Exec P) (written : Balances) : Balances :=
@@ -406,7 +419,7 @@ def Exec.does (cfg : Config) (e : Exec P) : Bool :=
 /-- An action cleared, whoever's transaction it is. -/
 def clear (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2State :=
   if s.done.contains e.tx then none
-  else if !(e.writes.isEmpty || evidenceOk be (statementOf s e) e.evidence) then none
+  else if !(e.writes.isEmpty || (evidenceOk be (statementOf s e) e.evidence && inTurn cfg s e.tx e.evidence)) then none
   else match writeAll cfg s.accounts e.writes with
     | none => none
     | some (l, written) =>
@@ -471,7 +484,7 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
       match credited cfg s.accounts d with
       | none => none
       | some v => some { s with accounts := put d.to v s.accounts, vault := bump d.asset d.amount s.vault, inbox := s.inbox + 1 }
-  | .refund d => if cfg.deposits[s.inbox]? = some d ∧ credited cfg s.accounts d = none then some { s with inbox := s.inbox + 1 } else none
+  | .refund d => if cfg.deposits[s.inbox]? = some d ∧ (credited cfg s.accounts d = none ∨ d.call.isSome = true) then some { s with inbox := s.inbox + 1 } else none
   | .tick => some { s with slot := s.slot + 1 }
 
 def applyAll (cfg : Config) (be : Backend P) (s : L2State) : List (Action P) → Option L2State
@@ -569,9 +582,29 @@ theorem clear_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P}
   · rename_i c
     simp only [Bool.and_eq_true] at c
     refine ⟨by simpa using fresh, ?_, l, written, l', ew, el, c.1, c.2, (Option.some.inj h).symm⟩
-    simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.or_eq_true, List.isEmpty_iff] at ev
-    exact ev
+    simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.or_eq_true, Bool.and_eq_true, List.isEmpty_iff] at ev
+    exact ev.imp_right (·.1)
   · cases h
+
+/-- **Nobody uses an order that is not theirs**: writes on the word of an order are of the message that the deposit last taken in named. -/
+theorem ordered_in_turn {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} {p : P} (h : clear cfg be s e = some s')
+    (some_ : e.writes ≠ []) (o : e.evidence = .ordered p) :
+    ∃ d m, 0 < s.inbox ∧ cfg.deposits[s.inbox - 1]? = some d ∧ d.call = some m ∧ cfg.salt e.tx = some m := by
+  unfold clear at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i ev
+  simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.or_eq_true, Bool.and_eq_true, List.isEmpty_iff] at ev
+  have t := (ev.resolve_left some_).2
+  rw [o] at t
+  simp only [inTurn, Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at t
+  obtain ⟨⟨n, is⟩, eq⟩ := t
+  obtain ⟨m, hm⟩ := Option.isSome_iff_exists.1 is
+  rw [hm] at eq
+  obtain ⟨d, hd, hc⟩ := Option.bind_eq_some_iff.1 eq
+  exact ⟨d, m, by omega, hd, hc, hm⟩
 
 theorem exec_clears {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s') :
     e.does cfg = true ∧ clear cfg be s e = some s' := by
@@ -663,17 +696,23 @@ theorem native_uncredited {cfg : Config} {l : Ledger} {d : Deposit} (lam : d.ass
   | none => cases free cfg d.to l <;> simp
 
 /-- **No deposit holds up the ones behind it.** Whatever is next in L1's queue, of any asset and for any address, exactly one
-of the two actions on it is accepted: it is credited, or it leaves again. No proposer chooses between them. -/
-theorem deposit_never_waits {cfg : Config} {be : Backend P} {s : L2State} {d : Deposit} (next : cfg.deposits[s.inbox]? = some d) :
+of the two actions on it is accepted: it is credited, or it leaves again. No proposer chooses between them. Of one that ordered a message the
+proposer may choose, and `call_never_waits` says that it can always go on. -/
+theorem deposit_never_waits {cfg : Config} {be : Backend P} {s : L2State} {d : Deposit} (next : cfg.deposits[s.inbox]? = some d)
+    (plain : d.call = none) :
     ((apply cfg be s .deposit).isSome = true ∧ apply cfg be s (.refund d) = none) ∨
       (apply cfg be s .deposit = none ∧ apply cfg be s (.refund d) = some { s with inbox := s.inbox + 1 }) := by
-  simp only [apply, next, true_and]
+  simp only [apply, next, true_and, plain]
   cases credited cfg s.accounts d with
   | none => exact .inr ⟨rfl, by simp⟩
   | some v => exact .inl ⟨rfl, by simp⟩
 
+theorem call_never_waits {cfg : Config} {be : Backend P} {s : L2State} {d : Deposit} (next : cfg.deposits[s.inbox]? = some d)
+    (call : d.call.isSome = true) : apply cfg be s (.refund d) = some { s with inbox := s.inbox + 1 } := by
+  simp only [apply, next, true_and, call, or_true, ite_true]
+
 theorem refund_some {cfg : Config} {be : Backend P} {s s' : L2State} {d : Deposit} (h : apply cfg be s (.refund d) = some s') :
-    cfg.deposits[s.inbox]? = some d ∧ credited cfg s.accounts d = none ∧ s' = { s with inbox := s.inbox + 1 } := by
+    cfg.deposits[s.inbox]? = some d ∧ (credited cfg s.accounts d = none ∨ d.call.isSome = true) ∧ s' = { s with inbox := s.inbox + 1 } := by
   simp only [apply] at h
   split at h
   · rename_i c; exact ⟨c.1, c.2, (Option.some.inj h).symm⟩
@@ -1215,13 +1254,15 @@ theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} 
     (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
     (legs : legAll be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
     (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
-    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) :
+    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
     apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
                                              fees := s.fees + e.fee, done := e.tx :: s.done } := by
-  have ev : (!(e.writes.isEmpty || evidenceOk be (statementOf s e) e.evidence)) = false := by
+  have ev : (!(e.writes.isEmpty || (evidenceOk be (statementOf s e) e.evidence && inTurn cfg s e.tx e.evidence))) = false := by
     rcases evidence with h | h
     · rw [h]; rfl
-    · rw [h, Bool.or_true]; rfl
+    rcases turn with t | t
+    · rw [t]; rfl
+    · rw [h, t, Bool.and_self, Bool.or_true]; rfl
   have b : balanced (flow e (wrote s.accounts e.writes)) = true :=
     List.all_eq_true.2 fun x _ => beq_iff_eq.2 (even x.1)
   show exec cfg be s e = _
@@ -1797,7 +1838,7 @@ theorem floorSound : FloorSound be allows := by
 def cfg : Config where
   bridged a := a == usd
   assetOf _ := 0#64
-  deposits := [⟨usd, 500, cell⟩]
+  deposits := [⟨usd, 500, cell, none⟩]
   empty := 0#400
   names tx := some (if tx = 1#400 then [payer, wallet] else if tx = 2#400 then [wallet, cell] else if tx = 3#400 then [cell, pool]
     else if tx = 5#400 then [pool] else [])
@@ -1924,18 +1965,32 @@ own digest for it leaves the transfer to be done. -/
 
 /-- Lamports to an address with no account make one. -/
 theorem deposit_makes_an_account :
-    ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400⟩] } be start .deposit).bind
+    ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400, none⟩] } be start .deposit).bind
       fun s => get 9#400 s.accounts) = some (.svm 5 none 0#400) := by kernel_decide
 
 /-- **A deposit that no account can take, with one behind it.** The first is for an address whose place the pool's account has,
 of a ledger with sixteen places. It is not credited, whoever proposes; it leaves again, the pool's account is as it was, and
 the deposit behind it is taken in. Where it can be credited it may not be sent back. -/
 #tooth tooth_a_colliding_deposit_does_not_wait :
-    let c : Config := { cfg with bridged := fun _ => true, place := fun k => k.toNat % 16, deposits := [⟨native, 5, 20#400⟩, ⟨native, 7, pool⟩] }
-    apply c be start .deposit = none ∧ apply c be start (.refund ⟨native, 6, 20#400⟩) = none ∧
-      ((applyAll c be start [.refund ⟨native, 5, 20#400⟩, .deposit]).map fun s => (s.inbox, get 20#400 s.accounts, get pool s.accounts)) =
+    let c : Config := { cfg with bridged := fun _ => true, place := fun k => k.toNat % 16, deposits := [⟨native, 5, 20#400, none⟩, ⟨native, 7, pool, none⟩] }
+    apply c be start .deposit = none ∧ apply c be start (.refund ⟨native, 6, 20#400, none⟩) = none ∧
+      ((applyAll c be start [.refund ⟨native, 5, 20#400, none⟩, .deposit]).map fun s => (s.inbox, get 20#400 s.accounts, get pool s.accounts)) =
         some (2, none, some (.vk ⟨keyAny, none, 0#400, [(native, 307)], 0⟩)) ∧
-      applyAll c be start [.refund ⟨native, 5, 20#400⟩, .refund ⟨native, 7, pool⟩] = none := by kernel_decide
+      applyAll c be start [.refund ⟨native, 5, 20#400, none⟩, .refund ⟨native, 7, pool, none⟩] = none := by kernel_decide
+
+/-- **A message ordered on L1.** The deposit gives the wallet 30 lamports and orders the transfer with the salt 77, under a backend that takes orders.
+It runs once the deposit is taken in, and not before, nor when the deposit was another's, nor under another salt; or the deposit goes back and
+it does not run. -/
+#tooth tooth_an_order_runs_in_its_turn :
+    let at_ := fun call => { cfg with bridged := fun _ => true, deposits := [⟨native, 30, wallet, call⟩], salt := fun tx => if tx = 1#400 then some 77#400 else none }
+    let c := at_ (some 77#400)
+    let b := { be with ordered := fun _ _ => true, bytecode := fun _ _ => false }
+    let t : Exec Unit := ⟨1#400, [(payer, .svm 975 none 0#400), (wallet, .svm 100 (some (usd, 0)) 0#400)], .ordered (), [], [], 5⟩
+    (applyAll c b start [.deposit, .exec t]).isSome = true ∧ applyAll c b start [.exec t] = none ∧
+      applyAll (at_ none) b start [.deposit, .exec t] = none ∧ applyAll (at_ (some 78#400)) b start [.deposit, .exec t] = none ∧
+      (applyAll c b start [.refund ⟨native, 30, wallet, some 77#400⟩]).isSome = true ∧
+      applyAll c b start [.refund ⟨native, 30, wallet, some 77#400⟩, .exec t] = none ∧
+      applyAll c b start [.deposit, .exec t, .exec t] = none := by kernel_decide
 
 /-- A commitment for running the court. It has collisions, and none on the states used here (`tooth_broken_is_decided`). -/
 def H : Commit where
@@ -1966,7 +2021,7 @@ end Example
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false
   proven_claim_unrefuted honest_bond_never_falls settle_conserves Example.floorSound Example.batch_runs Example.batch_backed
   Example.inflation_refused Example.debt_refused Example.written_inflation_refused Example.write_refused
-  Example.upgrade_refused Example.double_spend_refused Example.court_runs deposit_never_waits native_uncredited
+  Example.upgrade_refused Example.double_spend_refused Example.court_runs deposit_never_waits call_never_waits ordered_in_turn Example.tooth_an_order_runs_in_its_turn native_uncredited
   Example.tooth_a_colliding_deposit_does_not_wait
   Example.deposit_makes_an_account Example.tooth_idle_action_uses_up_a_transfer
   Example.tooth_chosen_upgrade_digest_uses_up_a_transfer refuted_at Example.tooth_broken_is_decided

@@ -29,6 +29,7 @@ mod committee;
 mod observer;
 mod sequencer;
 
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
@@ -685,9 +686,9 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 proofs.push(read_claim_proof(&mut r).filter(|_| r.is_empty()).ok_or("not a claim's proof")?);
                 before.insert(i, notes_before(&raw).ok_or("not a claim's proof")?);
             }
-            let deposits = deposits_wire.iter().map(|(to, n)| Ok(Deposit { asset: NATIVE, amount: *n, to: decode_hex_exact("a deposit", to)? }));
+            let deposits = deposits_wire.iter().map(|(d, _)| Ok(Deposit::from_bytes(&decode_hex_exact("a deposit", d)?)));
             let deposits = deposits.collect::<Result<Vec<_>, String>>()?;
-            let exits = exits_wire.iter().map(|(to, n)| Ok(panzk_zkvm::solana_squared::evidence::Exit { recipient: decode_hex_exact("an exit", to)?, amount: *n }));
+            let exits = exits_wire.iter().map(|(x, _)| Ok(panzk_zkvm::solana_squared::evidence::Exit::of(&Crossing::from_bytes(&decode_hex_exact("an exit", x)?))));
             let exits = exits.collect::<Result<Vec<_>, String>>()?;
             let at = Place {
                 instance: decode_hex_exact("at_instance_hex", at_instance_hex)?,

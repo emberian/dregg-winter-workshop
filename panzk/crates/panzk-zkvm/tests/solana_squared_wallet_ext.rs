@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
+use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::{VkDesc, exits_of, handover_tx, tx_digest};
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
@@ -54,7 +55,7 @@ fn the_browser_wallets_signatures_are_the_receivers() {
         let moves = Moves { lamports, asset: 0, amount: 0 };
         wide(&Claim::Leg { tx, key: root(2), commitment: short(commitment), moves, before: short(before), vk: short(vk), nonce, slot }.digest(&inst).unwrap())
     };
-    let tx = tx_of(&root(1), &[(root(5), 5000)], [root(2)].into_iter());
+    let tx = tx_of(&root(1), &[Crossing::value(root(5), 5000)], [root(2)].into_iter());
     of_devices("step_leg", &step(tx, &zero, -5000, &zero, &VkDesc::PqWallet(wallet.clone()).digest(), 3, 4));
 
     // The floor of a treasury, whose interface's digest is `[1; 50]`.

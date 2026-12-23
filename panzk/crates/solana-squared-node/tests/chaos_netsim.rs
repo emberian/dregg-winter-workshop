@@ -9,6 +9,7 @@
 
 #![cfg(feature = "litesvm-backend")]
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -610,7 +611,7 @@ impl Sim {
     /// `u` sends `lamports` to `to` on L1, signed for the open batch and its account `later` updates from now.
     fn pay(&self, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
         let (key, salt) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9]);
-        let exits = vec![(key_of(&to), lamports)];
+        let exits = vec![Crossing::value(key_of(&to), lamports)];
         let claim = Claim::Leg {
             tx: tx_of(&salt, &exits, std::iter::once(key)),
             key,
@@ -1056,7 +1057,7 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
     s.up(away);
     s.down(other, true);
     let (total, slot) = (3_000, s.slot());
-    let exits = vec![(key_of(&recipient(0x7a)), total)];
+    let exits = vec![Crossing::value(key_of(&recipient(0x7a)), total)];
     let commit = |n: u64| panzk_zkvm::solana_squared::step::short(&vault::commitment(n));
     let claim = Claim::Leg {
         tx: tx_of(&[0; 4], &exits, std::iter::once(key)),

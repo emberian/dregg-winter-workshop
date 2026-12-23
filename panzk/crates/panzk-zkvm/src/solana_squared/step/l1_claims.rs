@@ -32,7 +32,7 @@ pub enum Show {
     /// One call: its opcode and data, before which the index of the signatures' instruction goes unless there is none.
     Call { op: u8, data: Vec<u8>, signed: Vec<Signed> },
     /// A transaction: its message and its accounts as they were, and the data of `CLAIMS_BEGIN`.
-    Transaction { message: Vec<u8>, accounts: Vec<u8>, begin: Vec<u8>, signed: Vec<Signed> },
+    Transaction { message: Vec<u8>, accounts: Vec<u8>, begin: Vec<u8>, signed: Vec<Signed>, ordered: bool },
     /// That the circuit `circuit` is admitted for the floor `floor`: the long numerals to make first, ascending, and the data of
     /// `CLAIMS_ADMITTED`, which is called beside a finished check of a certificate of the statement about the two.
     Admitted { floor: Digest, circuit: Digest, numerals: Vec<u64>, data: Vec<u8> },
@@ -120,7 +120,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
                 }
                 calls.extend([words(&[*key, *commitment]), moves.lamports.to_le_bytes().to_vec()].concat());
             }
-            EvItem::Exit { .. } => {}
+            EvItem::Exit(_) | EvItem::Posted => {}
         }
     }
     // The longest input of an instruction, its accounts at their present size.
@@ -132,7 +132,7 @@ fn transaction(chain: &Chain, claim: (&Root, u64, &[EvItem]), p: &SolanaProof) -
     let signed = keys.iter().zip(&p.signatures).map(|(k, s)| (*k, *s, p.message.clone())).collect();
     let data = accounts.len();
     debug_assert!(data >= IMAGE_HEAD * items.iter().filter(|i| matches!(i, EvItem::Write { .. })).count().min(MAX_IMAGES));
-    Ok((Show::Transaction { message: p.message.clone(), accounts, begin, signed }, data, input))
+    Ok((Show::Transaction { message: p.message.clone(), accounts, begin, signed, ordered: items.first() == Some(&EvItem::Posted) }, data, input))
 }
 
 /// What shows L1 the claims `claims` of a batch of `of`, given their proofs, and the wires of the treasuries' updates that their counts
@@ -258,9 +258,9 @@ pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Di
                     Ok(())
                 })
                 .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
-            Show::Transaction { message, accounts, begin, .. } => l1::write(h, m, 0, message)
+            Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
                 .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
-                .and_then(|()| l1::begin(h, m, begin, by))
+                .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
                 .and_then(|()| {
                     loop {
                         let mut tx = Tx::of(h, m);
@@ -442,7 +442,7 @@ mod tests {
         let begin = [&(m.len() as u16).to_le_bytes()[..], &(accounts.len() as u32).to_le_bytes(), &4u64.to_le_bytes()].concat();
         let space = (HEAD + MESSAGE + l1::STACK + l1::HEAP + accounts.len() + 24_000).next_multiple_of(8);
         let signed = vec![(pk, payer.sign(&m).to_bytes(), m.clone())];
-        let s = Script { shows: vec![Show::Transaction { message: m, accounts, begin, signed }], stack: l1::STACK, heap: l1::HEAP, space };
+        let s = Script { shows: vec![Show::Transaction { message: m, accounts, begin, signed, ordered: false }], stack: l1::STACK, heap: l1::HEAP, space };
         (expected, rehearse(&world, &of, &s, &BTreeMap::new()).ok())
     }
 

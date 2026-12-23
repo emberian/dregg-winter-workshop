@@ -72,6 +72,8 @@ pub mod vault;
 use std::collections::BTreeMap;
 
 use crate::bushel_host::{Digest50, digest50};
+use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::ledger_run::{CALL, Crossing, VALUE, carried};
 use tree::Trie;
 
 pub type Digest = Digest50;
@@ -356,6 +358,55 @@ pub struct Deposit {
     pub asset: Asset,
     pub amount: u64,
     pub to: Key,
+    /// What comes along ([`Crossing`]): [`VALUE`], or a call.
+    pub kind: u64,
+    /// Whose address above has the lamports back if it does not stay.
+    pub back: [u8; 32],
+    /// The salt of a call's message; zero with lamports alone.
+    pub what: step::Root,
+}
+
+impl Deposit {
+    /// Lamports alone for `to`, whose address on this side has them back.
+    pub fn value(amount: u64, to: Key) -> Self {
+        Self::value_back(amount, to, to[..32].try_into().expect("32 bytes"))
+    }
+
+    /// The entry of an L1 vault whose record is `r`.
+    pub fn of_record(r: &[u8]) -> Self {
+        use dsig_solana_wire::bridge_vault as l1;
+        let u = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().expect("8 bytes"));
+        let (kind, back) = (u(l1::D_KIND), r[l1::D_BACK..l1::D_PAYER].try_into().expect("32 bytes"));
+        let what = if kind == CALL { l1::message_salt(&r[l1::DEPOSIT_LEN..]) } else { step::ZERO };
+        Deposit { asset: NATIVE, amount: u(l1::D_AMOUNT), to: r[l1::D_TO..l1::D_CHAIN].try_into().expect("50 bytes"), kind, back, what }
+    }
+
+    /// The data of the entry, which its digests have.
+    pub fn data(&self) -> step::Root {
+        carried(&dg(&self.back), &self.what)
+    }
+
+    /// All of it.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let what: Vec<u8> = self.what.iter().flat_map(|w| w.to_le_bytes()).collect();
+        [&self.asset.to_le_bytes()[..], &self.amount.to_le_bytes(), &self.to, &self.kind.to_le_bytes(), &self.back, &what].concat()
+    }
+
+    pub fn from_bytes(b: &[u8; 138]) -> Self {
+        let u = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+        let (to, back) = (b[16..66].try_into().expect("50 bytes"), b[74..106].try_into().expect("32 bytes"));
+        Deposit { asset: u(0), amount: u(8), to, kind: u(66), back, what: dg(&b[106..]) }
+    }
+
+    /// As a step ledger's digests have it. `None` for a key of more than 32 bytes.
+    pub fn crossing(&self) -> Option<Crossing> {
+        (self.to[32..] == [0; 18]).then(|| Crossing { to: dg(&self.to), n: self.amount, kind: self.kind, data: self.data() })
+    }
+
+    /// The same, for `back` to have back.
+    pub fn value_back(amount: u64, to: Key, back: [u8; 32]) -> Self {
+        Deposit { asset: NATIVE, amount, to, kind: VALUE, back, what: step::ZERO }
+    }
 }
 
 /// Lean `Config`. The deposits are the ones at hand, the first of them number `first`.
@@ -703,13 +754,14 @@ impl State {
                 insert(&mut s.done, &tx)?;
             }
             Action::Refund(d) => {
-                if self.next_deposit(cfg) != Some(d) || credited(cfg, &self.accounts, d)?.is_some() {
+                if self.next_deposit(cfg) != Some(d) || (d.kind != CALL && credited(cfg, &self.accounts, d)?.is_some()) {
                     return Err(Refused::Deposit);
                 }
                 s.inbox += 1;
             }
             Action::Deposit => {
-                let d = self.next_deposit(cfg).ok_or(Refused::Deposit)?;
+                // Only a step ledger's batches run a message as they take it in.
+                let d = self.next_deposit(cfg).filter(|d| d.kind == VALUE).ok_or(Refused::Deposit)?;
                 let v = credited(cfg, &self.accounts, d)?.ok_or(Refused::Deposit)?;
                 s.accounts.put(d.to, v)?;
                 bump(&mut s.vault, d.asset, d.amount as i128);
@@ -814,7 +866,7 @@ mod tests {
     }
 
     fn with<R>(asset_of: Asset, f: impl FnOnce(&Rules<'_>) -> R) -> R {
-        let deposits = [Deposit { asset: USD, amount: 500, to: d(CELL) }];
+        let deposits = [Deposit { asset: USD, ..Deposit::value(500, d(CELL)) }];
         f(&Rules { bridged: &|a| a == USD, asset_of: &|_| Some(asset_of), first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx })
     }
 
@@ -957,7 +1009,7 @@ mod tests {
     /// Lean `deposit_makes_an_account`; a mint takes lamports too.
     #[test]
     fn lamports_are_always_taken_in() {
-        let deposits = [9, 8].map(|k| Deposit { asset: NATIVE, amount: 5, to: d(k) });
+        let deposits = [9, 8].map(|k| Deposit::value(5, d(k)));
         let cfg = Rules { bridged: &|_| true, asset_of: &|_| None, first: 0, deposits: &deposits, empty: d(0), place: None, names: &names, handover_tx: &handover_tx };
         let mut s = start();
         s.accounts.put(d(8), Account::Mint { lamports: 1, asset: USD, supply: 0, data: d(0) }).unwrap();

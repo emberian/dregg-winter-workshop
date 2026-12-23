@@ -3,6 +3,7 @@
 //! over standard Solana HTTP JSON-RPC (`solana-test-validator`, Solana Devnet, `emberdancer`, or an embedded
 //! multi-client `LiteSvmRpcServer`), plus `InMemoryLiteSvmL1` for deterministic `chaos_netsim` testing.
 
+use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use dsig_solana_wire::ledger_run::{self, RUN_SEED};
 use dsig_solana_wire::semvm::{machine, settle};
 use dsig_solana_wire::{wind_out, wire};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
-use panzk_zkvm::solana_squared::batch::{Place, exit_tree};
+use panzk_zkvm::solana_squared::batch::{Place, claim_data};
 use panzk_zkvm::solana_squared::evidence::{Address, Exit};
 use panzk_zkvm::solana_squared::operator::{Certificate, signed_by};
 use panzk_zkvm::solana_squared::step::{Keys, Root, wide};
@@ -94,6 +95,9 @@ pub struct L1DepositWire {
     pub amount: u64,
     pub to_hex: String,
     pub back_pubkey: [u8; 32],
+    /// What comes along (`ledger_run::Crossing`), and the message of a call.
+    pub kind: u64,
+    pub message_hex: String,
 }
 
 impl L1DepositWire {
@@ -102,6 +106,9 @@ impl L1DepositWire {
             asset: self.asset,
             amount: self.amount,
             to: crate::config::decode_hex_exact::<50>("deposit.to_hex", &self.to_hex)?,
+            kind: self.kind,
+            back: self.back_pubkey,
+            what: if self.message_hex.is_empty() { [0; 4] } else { vault::message_salt(&hex::decode(&self.message_hex).map_err(|e| format!("a message: {e}"))?) },
         })
     }
 }
@@ -141,8 +148,8 @@ pub enum L1Action {
         /// The rows of the circuits the key runs over.
         book_words: Vec<u64>,
         proof_words: Vec<u64>,
-        deposits: Vec<(Root, u64)>,
-        exits: Vec<(Root, u64)>,
+        deposits: Vec<Crossing>,
+        exits: Vec<Crossing>,
     },
     /// Settle a batch of a vault that names a step ledger by running its items on L1 (`RUN_OPEN`, `RUN_ITEMS`, `SETTLE`, `RUN_CLOSE`).
     SettleLedgerRun {
@@ -233,7 +240,7 @@ const CALL_UNITS: u32 = 400_000;
 const HEAVY_UNITS: u32 = 1_400_000;
 const CRANK_UNITS: u32 = 1_350_000;
 /// Deposits or exits told in one `CHECK_FLOWS`.
-const FLOWS: usize = 40;
+const FLOWS: usize = 20;
 /// Calls a check may take after its proof is written. The largest rooms take some fifty.
 const MAX_CRANKS: usize = 512;
 /// Pairs of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]).
@@ -546,8 +553,9 @@ impl<R: L1Rpc> VaultClient<R> {
         let (execution, genesis) = (execution_name(manifest)?, manifest.genesis_ledger()?.commitment());
         // L1 can end a vault only when it can open its state, a step ledger's.
         let wind = if execution == [0; 32] { 0 } else { manifest.wind_slots };
+        // An entry of the queue may wait as long as the operator may take over a batch: then no batch settles without it.
         let numbers = [manifest.lease_slots, manifest.unbond_slots, manifest.min_bond, wind].map(u64::to_le_bytes).concat();
-        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution].concat();
+        let data = [&[vault::OPEN][..], &namespace, self.mint.as_ref(), &genesis, &manifest.handoff()?.body(), &numbers, &execution, &manifest.lease_slots.to_le_bytes()].concat();
         let accounts = vec![signer(authority), rw(self.vault()), ro(self.bond_account), ro(SYSTEM)];
         let opened = self.send(&[self.ix(accounts, data)], &[authority], CALL_UNITS).map_err(|e| format!("opening the vault: {e}"))?;
         let data = [&[vault::BOND][..], &manifest.min_bond.to_le_bytes()].concat();
@@ -565,7 +573,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
         let last = if h.inbox == 0 { SYSTEM } else { self.record(vault::DEPOSIT_SEED, h.inbox - 1) };
         let batch = self.record(vault::BATCH_SEED, h.seq);
-        let mut accounts = vec![signer(by), rw(self.vault()), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
+        let mut accounts = vec![signer(by), rw(self.vault()), rw(batch), ro(last), ro(self.record(vault::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
         accounts.extend(shown.map(ro));
         let units = self.send(&[signatures, self.ix(accounts, data)], &[by], CALL_UNITS)?;
         // The batch is settled whether the records of its deposits go or not.
@@ -579,7 +587,7 @@ impl<R: L1Rpc> VaultClient<R> {
             let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
             let mut closing = Vec::new();
             for (record, held) in records.iter().zip(self.rpc.accounts(&records)?) {
-                let Some(held) = held.filter(|r| r.owner == self.program_id && r.data.len() == vault::DEPOSIT_LEN) else { continue };
+                let Some(held) = held.filter(|r| r.owner == self.program_id && r.data.len() >= vault::DEPOSIT_LEN) else { continue };
                 let payer = Pubkey::new_from_array(bytes_at(&held.data, vault::D_PAYER)?);
                 closing.push(self.ix(vec![ro(self.vault()), rw(*record), rw(payer)], vec![vault::DEPOSIT_CLOSE]));
             }
@@ -636,7 +644,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Write the proof and check it, call by call, then tell what its batch took in and paid.
     fn run_check(
-        &self, check: Pubkey, [vk, book]: [Pubkey; 2], vk_words: &[u64], proof_words: &[u64], deposits: &[(Root, u64)], exits: &[(Root, u64)],
+        &self, check: Pubkey, [vk, book]: [Pubkey; 2], vk_words: &[u64], proof_words: &[u64], deposits: &[Crossing], exits: &[Crossing],
     ) -> Result<u64, String> {
         let payer = self.payer()?;
         // The words before are the key's, and the check takes them from it.
@@ -668,9 +676,9 @@ impl<R: L1Rpc> VaultClient<R> {
         let accounts = vec![signer(payer), ro(self.vault()), rw(check)];
         for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
             // The first call names the vault's batch, so a batch of no flows has one too.
-            let parts: Vec<&[(Root, u64)]> = if list.is_empty() { vec![list] } else { list.chunks(FLOWS).collect() };
+            let parts: Vec<&[Crossing]> = if list.is_empty() { vec![list] } else { list.chunks(FLOWS).collect() };
             for part in parts {
-                let flows = part.iter().flat_map(|(to, n)| le(&[to[0], to[1], to[2], to[3], *n]));
+                let flows = part.iter().flat_map(Crossing::to_bytes);
                 let data = [vault::CHECK_FLOWS, kind].into_iter().chain(flows).collect();
                 units += self.send(&[self.ix(accounts.clone(), data)], &[payer], HEAVY_UNITS)?;
             }
@@ -762,7 +770,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
             for (index, r) in some.iter().zip(self.rpc.accounts(&records)?) {
                 let r = match r {
-                    Some(r) if r.owner == self.program_id && r.data.len() == vault::DEPOSIT_LEN => r.data,
+                    Some(r) if r.owner == self.program_id && r.data.len() >= vault::DEPOSIT_LEN => r.data,
                     // Given back already.
                     _ if frozen => continue,
                     _ => return Err(format!("deposit {index} has no record")),
@@ -773,6 +781,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                     amount: u64_at(&r, vault::D_AMOUNT)?,
                     to_hex: hex::encode(bytes_at::<50>(&r, vault::D_TO)?),
                     back_pubkey: bytes_at(&r, vault::D_BACK)?,
+                    kind: u64_at(&r, vault::D_KIND)?,
+                    message_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
                 });
             }
         }
@@ -853,10 +863,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 if exits.len() > vault::MAX_EXITS {
                     return Err("more exits than a batch has".into());
                 }
-                let at = Place { instance: header.instance, epoch: header.epoch, seq: header.seq, inbox_chain: [0; 32] };
-                let path = exit_tree(&at, exits).1[*index];
-                let place = u32::try_from(*index).map_err(|_| "an exit's number")?;
-                let data = [&[vault::CLAIM][..], &header.seq.to_le_bytes(), &place.to_le_bytes(), &exit.amount.to_le_bytes(), path.as_flattened()].concat();
+                let data = [&[vault::CLAIM][..], &claim_data(header, exits, *index)].concat();
                 // One addressed to the batch's settler is paid to the key that the batch's record has.
                 let record = self.record(vault::BATCH_SEED, header.seq);
                 let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;

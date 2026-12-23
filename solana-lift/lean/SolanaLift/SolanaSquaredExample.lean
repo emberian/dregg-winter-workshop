@@ -55,9 +55,9 @@ def ledger : L2State where
   slot := 0
 
 def cfg : Config := ⟨fun _ => false, fun k => if k = name 3 then usd else 0#64, [], 0#400,
-  BitVec.toNat, fun _ => some ([0, 1, 2, 3, 4].map name), fun k _ _ => k⟩
+  BitVec.toNat, fun _ => some ([0, 1, 2, 3, 4].map name), fun _ => none, fun k _ _ => k⟩
 
-def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩
+def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true⟩
 
 def legs : List (Leg Unit) := [⟨name 4, 2#400, [⟨native, -30#64⟩], ()⟩]
 def written : List Nat := [0, 1, 2, 3]
@@ -123,7 +123,7 @@ theorem enters_ledger : ∃ s', Entered cfg be reading ledger name loaded after 
     get (name 2) s'.accounts = some (reading.account (tokens 150)) ∧
     ∃ v, get (name 4) s'.accounts = some (.vk v) ∧ net v.port native = 270 := by
   obtain ⟨l, hl⟩ := Option.isSome_iff_exists.1 legs_proved
-  obtain ⟨s', en⟩ := enters_applies (be := be) (ev := .bytecode ()) fee enters (tx := 9#400) rfl (by kernel_decide)
+  obtain ⟨s', en⟩ := enters_applies (be := be) (ev := .bytecode ()) fee enters (tx := 9#400) rfl rfl (by kernel_decide)
     (ks := [0, 1, 2, 3, 4].map name) rfl mine hl (by kernel_decide)
   exact ⟨s', en, en.written 0 (by decide) _ rfl, en.written 1 (by decide) _ rfl, en.written 2 (by decide) _ rfl,
     en.called 4 (by decide) (wallet 270) rfl⟩

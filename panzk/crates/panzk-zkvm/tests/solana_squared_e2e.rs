@@ -18,6 +18,7 @@ use dsig_binfield::{BinExt, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_solana_wire::bridge_vault::{self as l1, Handoff, Header, Preconf, cert_message, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256 as H;
+use dsig_solana_wire::ledger_run::{Crossing, carried};
 use ed25519_dalek::{Signer as _, SigningKey};
 use litesvm::{LiteSVM, types::TransactionResult};
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
@@ -25,7 +26,7 @@ use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, sbpf_raw};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{
-    Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix, witness,
+    claim_data, Availability, BatchError, LightProof, Node, Place, Proposer, Settled, exit_tree, light_verify, publish, receive, published, unmatrix, witness,
 };
 use panzk_zkvm::solana_squared::evidence::{
     BRIDGE_PROGRAM, Address, Chain, Exit, Instruction, InstanceProof, ProgramProof, Proof, StepChain, StepProof, Verifier, VkDesc, World,
@@ -276,6 +277,12 @@ fn transfer(src: Address, signs: bool, dst: Address, amount: u64) -> Instruction
     Instruction { program: SYSTEM, accounts: vec![(src, signs, true), (dst, false, true)], data }
 }
 
+/// The child gives its entry number `index` back to who paid it in.
+fn give_back(to: Address, amount: u64, index: u64) -> Instruction {
+    let data = panzk_zkvm::solana_squared::evidence::give_back_data(amount, index);
+    Instruction { program: BRIDGE_PROGRAM, accounts: vec![(CHILD, false, true), (to, true, true)], data }
+}
+
 fn into_child(src: Address, amount: u64, to: Address) -> Instruction {
     let data = deposit_data(amount, &solana_key(&to));
     Instruction { program: BRIDGE_PROGRAM, accounts: vec![(src, true, true), (CHILD, false, true)], data }
@@ -338,7 +345,7 @@ fn refused(r: Result<(), BatchError>) -> Refused {
 fn with_foreign(escrow: u64) -> (World, Node, SigningKey) {
     let (w, chain, _) = world(&[0x11; 32], Vec::new());
     let (mut n, u, holder) = (parent_node(&w, chain), users(), user(66));
-    let deposit = Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&addr(&u.alice)) };
+    let deposit = Deposit::value(1_000_000, solana_key(&addr(&u.alice)));
     let mut p = n.propose(&w, vec![deposit]);
     let vk = VkDesc::Signer(addr(&holder)).digest();
     p.act(Action::Deposit).unwrap();
@@ -364,6 +371,8 @@ const LEASE_SLOTS: u64 = 100;
 const BOND: u64 = 1_000;
 /// Slots past the lease after which a vault of a step ledger may be frozen.
 const WIND_SLOTS: u64 = 500;
+/// Slots a deposit may wait while batches settle.
+const WINDOW: u64 = 100_000;
 
 /// The Ed25519 precompile's decision, for instructions that carry all their data. LiteSVM has the
 /// real one behind a feature that needs OpenSSL. A builtin has to cost a unit; the precompile is free.
@@ -484,7 +493,7 @@ impl L1 {
         let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
         let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, 50, BOND, wind].map(u64::to_le_bytes).concat();
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution].concat();
+        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &roster.body(), &numbers, &execution, &WINDOW.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         l.bond().unwrap();
@@ -567,8 +576,7 @@ impl L1 {
         (self.vault_u64(l1::V_INBOX)..self.vault_u64(l1::V_DEPOSITS))
             .map(|i| {
                 let r = self.svm.get_account(&self.record(l1::DEPOSIT_SEED, i)).unwrap().data;
-                let amount = u64::from_le_bytes(r[l1::D_AMOUNT..l1::D_TO].try_into().unwrap());
-                Deposit { asset: NATIVE, amount, to: r[l1::D_TO..l1::D_CHAIN].try_into().unwrap() }
+                Deposit::of_record(&r)
             })
             .collect()
     }
@@ -600,7 +608,7 @@ impl L1 {
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
         let batch = self.record(l1::BATCH_SEED, h.seq);
         let mut accounts =
-            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
+            vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(self.record(l1::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
         accounts.extend(run.iter().map(|k| ro(*k)));
         let sigs = Self::signed(cert, &cert_message(&h.digest(&H)));
         self.send(&[sigs, self.ix(accounts, data)], operator)
@@ -611,9 +619,8 @@ impl L1 {
     }
 
     fn claim_to(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64, to: Address) -> TransactionResult {
-        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32] };
-        let path = exit_tree(&at, exits).1[i];
-        let data = [&[l1::CLAIM][..], &h.seq.to_le_bytes(), &(i as u32).to_le_bytes(), &amount.to_le_bytes(), path.as_flattened()].concat();
+        let mut data = [&[l1::CLAIM][..], &claim_data(h, exits, i)].concat();
+        data[13..21].copy_from_slice(&amount.to_le_bytes());
         let record = self.record(l1::BATCH_SEED, h.seq);
         let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to)), rw(self.paid_for(record, l1::B_PAYER))];
         self.send(&[self.ix(accounts, data)], false)
@@ -705,7 +712,7 @@ fn a_deployed_program_runs() {
     let spl = load_elf(&root().join("solana-lift/programs/spl_token.so"));
     let (w, chain, _) = world(&[0x11; 32], vec![(TOKEN, spl)]);
     let (mut n, u) = (parent_node(&w, chain), users());
-    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 100_000, to: solana_key(&addr(&u.alice)) }]);
+    let mut p = n.propose(&w, vec![Deposit::value(100_000, solana_key(&addr(&u.alice)))]);
     p.act(Action::Deposit).unwrap();
     // More than alice has: the program returns an error, and there is no transaction.
     assert!(matches!(send(&mut p, &u.alice, &[token_transfer(&u.alice, &u.bob, 1_001)]), Err(BatchError::Message(_))));
@@ -800,7 +807,7 @@ fn deposit_batch_settle_withdraw() {
     send_with(&mut p, &u.alice, &[transfer(CELL, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
     // (d) A child's batch: it takes a deposit in, and one of its accounts pays bob in the parent.
     let asked = [into_child(alice, 500_000, carol), transfer(CHILD, false, bob, 120_000)];
-    let mut q = c.propose(&w, vec![Deposit { asset: NATIVE, amount: 500_000, to: solana_key(&carol) }]);
+    let mut q = c.propose(&w, vec![Deposit::value_back(500_000, solana_key(&carol), addr(&u.alice))]);
     q.act(Action::Deposit).unwrap();
     send(&mut q, &u.carol, &[exit_to(carol, 120_000, bob)]).unwrap();
     let batch = q.finish();
@@ -867,7 +874,7 @@ fn deposit_batch_settle_withdraw() {
     assert_eq!((l.vault_u64(l1::V_TAKEN), l.vault_u64(l1::V_EXITED)), (10_000_000, 700_000));
     // Settled once.
     assert!(bad_state(l.settle(&h, &cert, true)));
-    assert_eq!(got.exits, [Exit { recipient, amount: 700_000 }]);
+    assert_eq!(got.exits, [Exit::pay(recipient, 700_000)]);
     let held = l.svm.get_balance(&l.vault).unwrap();
     // The recipient holds the rent of an empty account already.
     let at = Pubkey::new_from_array(recipient);
@@ -1010,7 +1017,7 @@ fn a_child_takes_no_more_than_it_put_in() {
     // A child that runs the kernel cannot even make the batch: its own vault does not hold it.
     let (_, _, child) = world(&[0x11; 32], Vec::new());
     let mut c = child_node(&w, child);
-    let mut q = c.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000, to: solana_key(&addr(&u.carol)) }]);
+    let mut q = c.propose(&w, vec![Deposit::value_back(10_000, solana_key(&addr(&u.carol)), addr(&u.alice))]);
     q.act(Action::Deposit).unwrap();
     let r = send(&mut q, &u.carol, &[exit_to(addr(&u.carol), 6_000, [1; 32])]);
     assert!(matches!(&r, Err(BatchError::Message(m)) if m.starts_with("conservation steps")), "{r:?}");
@@ -1064,7 +1071,7 @@ fn published_data_is_bound_and_sampled() {
     let (w, mut n, l) = plain();
     let u = users();
     let chain = &w.chains[&n.chain];
-    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 1_000_000, to: solana_key(&addr(&u.alice)) }]);
+    let mut p = n.propose(&w, vec![Deposit::value(1_000_000, solana_key(&addr(&u.alice)))]);
     p.act(Action::Deposit).unwrap();
     send(&mut p, &u.alice, &[transfer(addr(&u.alice), true, addr(&u.bob), 5)]).unwrap();
     let (s, _) = Settled::new(&w, chain, &l.place(), p.finish()).unwrap();
@@ -1357,6 +1364,11 @@ fn step_child() -> Child {
     step_ledger(solana_key(&CHILD))
 }
 
+/// The entry of `n` lamports for `to`, which go back there.
+fn entry(to: Root, n: u64) -> Crossing {
+    Crossing { data: carried(&to, &[0; 4]), ..Crossing::value(to, n) }
+}
+
 /// A ledger with the accounts `A` and `B`, empty, of the instance `id`.
 fn step_ledger(id: Digest) -> Child {
     let keys = [21, 22].map(|n| Keys::new([n; 32]));
@@ -1370,7 +1382,7 @@ impl Child {
     }
 
     /// A transaction in which each named account (`0` is `a`) takes its lamports, all signed.
-    fn transaction(&mut self, b: &Batch, moves: &[(usize, i64)], exits: Vec<(Root, u64)>) -> Transaction {
+    fn transaction(&mut self, b: &Batch, moves: &[(usize, i64)], exits: Vec<Crossing>) -> Transaction {
         self.salt += 1;
         let salt = [self.salt, 7, 0, 0];
         let key = |i: usize| root_of(&[A, B][i]);
@@ -1385,15 +1397,15 @@ impl Child {
         Transaction { salt, legs: moves.iter().map(leg).collect(), exits, ..Transaction::default() }
     }
 
-    /// Take in 500,000 for `a`, make `n` transfers of 1,000 to `b`, and pay 120,000 to `to` above.
+    /// Take in 500,000 of alice's for `a`, make `n` transfers of 1,000 to `b`, and pay 120,000 to `to` above.
     fn busy(&mut self, n: usize, to: Address) -> (BatchZk, std::time::Duration) {
         let mut b = self.batch();
-        b.deposit(root_of(&A), 500_000).unwrap();
+        b.deposit_back(root_of(&A), 500_000, root_of(&addr(&users().alice))).unwrap();
         for _ in 0..n {
             let t = self.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]);
             b.transaction(&t).unwrap();
         }
-        let t = self.transaction(&b, &[(0, -120_000)], vec![(root_of(&to), 120_000)]);
+        let t = self.transaction(&b, &[(0, -120_000)], vec![Crossing::value(root_of(&to), 120_000)]);
         b.transaction(&t).unwrap();
         let t = Instant::now();
         let (z, after) = b.prove(E80, [6; 32]).unwrap();
@@ -1407,7 +1419,7 @@ fn with_step_child(c: &Child) -> (World, Node) {
     let (mut w, chain, _) = world(&[0x11; 32], Vec::new());
     let vk = VkDesc::Step(w.add_step(c.chain)).digest();
     let (mut n, u) = (parent_node(&w, chain), users());
-    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000_000, to: solana_key(&addr(&u.alice)) }]);
+    let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&addr(&u.alice)))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
     p.act(Action::Create { key: solana_key(&CHILD), vk, floor: None, commitment: c.ledger.commitment(), admission: None }).unwrap();
@@ -1459,8 +1471,8 @@ fn a_child_settles_as_one_proof() {
         assert_eq!(parent.state.accounts.get(&solana_key(&CHILD)).unwrap().unwrap().as_vk().unwrap().commitment, after);
         // A receiver of the parent's batch.
         receive(&w, &w.chains[&parent.chain], &batch, &batch.pre.commitment()).unwrap();
-        let exits = [Exit { recipient: bob, amount: 120_000 }];
-        let deposits = [Deposit { asset: NATIVE, amount: 500_000, to: solana_key(&A) }];
+        let exits = [Exit::pay(bob, 120_000)];
+        let deposits = [Deposit::value_back(500_000, solana_key(&A), addr(&u.alice))];
         let took = (0..3)
             .map(|_| {
                 let t = Instant::now();
@@ -1488,7 +1500,7 @@ fn a_proved_child_takes_no_more_than_its_port() {
     let (w, mut parent) = with_step_child(&c);
     let pay = |c: &mut Child, n: u64| {
         let mut b = c.batch();
-        let t = c.transaction(&b, &[(0, -(n as i64))], vec![(root_of(&bob), n)]);
+        let t = c.transaction(&b, &[(0, -(n as i64))], vec![Crossing::value(root_of(&bob), n)]);
         b.transaction(&t).unwrap();
         b.prove(E80, [8; 32]).unwrap()
     };
@@ -1503,7 +1515,7 @@ fn a_proved_child_takes_no_more_than_its_port() {
     // From a ledger as its parent knows it, the program does not run a payment its vault does not hold.
     let mut c = step_child();
     let mut b = c.batch();
-    let t = c.transaction(&b, &[(0, -1_000)], vec![(root_of(&bob), 1_000)]);
+    let t = c.transaction(&b, &[(0, -1_000)], vec![Crossing::value(root_of(&bob), 1_000)]);
     assert!(matches!(b.transaction(&t), Err(StepError::Shape(_) | StepError::Refused)));
 }
 
@@ -1558,7 +1570,11 @@ impl Claiming {
     }
 
     fn deposit(&mut self, to: Address, lamports: u64) {
-        self.b.deposit(root_of(&to), lamports).unwrap();
+        self.deposit_back(to, lamports, to);
+    }
+
+    fn deposit_back(&mut self, to: Address, lamports: u64, back: Address) {
+        self.b.deposit_back(root_of(&to), lamports, root_of(&back)).unwrap();
         if self.b.ledger().get(&root_of(&to)).unwrap().as_vk().is_none() {
             self.images.entry(to).or_insert(wallet(to, 0)).lamports += lamports;
         }
@@ -1609,9 +1625,9 @@ fn a_child_settles_with_what_it_claims() {
     let mut squat = WALLET;
     squat[31] ^= 1;
     for (to, n) in [(alice, 100_000), (WALLET, 50_000), (HOLDER, 20_000)] {
-        c.deposit(to, n);
+        c.deposit_back(to, n, alice);
     }
-    c.b.deposit(root_of(&squat), 70_000).unwrap();
+    c.b.deposit_back(root_of(&squat), 70_000, root_of(&alice)).unwrap();
 
     // The token program's run, a transfer, and an exit for carol.
     c.send(&u.alice, &[token_transfer(&u.alice, &u.bob, 250), transfer(alice, true, bob, 7), exit_to(alice, 30_000, carol)], None);
@@ -1680,14 +1696,14 @@ fn a_child_settles_with_what_it_claims() {
         *bobs.unwrap() += 1;
     })), "claim 1: an account after");
     assert_eq!(no(&|m, _| evidence(m, &|_, i| {
-        let Some(EvItem::Exit { to, .. }) = i.last_mut() else { panic!("an exit") };
+        let Some(EvItem::Exit(Crossing { to, .. })) = i.last_mut() else { panic!("an exit") };
         *to = root_of(&bob);
     })), "claim 1: the exits are not the message's");
     assert_eq!(no(&|m, b| evidence(m, &|tx, i| {
         i.swap(0, 1);
         let Proof::Solana(p) = &b.proofs[1] else { panic!("a run") };
         let keys = i.iter().filter_map(|i| if let EvItem::Write { key, .. } = i { Some(*key) } else { None });
-        *tx = tx_of(&claims::message_salt(&p.message), &[(root_of(&carol), 30_000)], keys);
+        *tx = tx_of(&claims::message_salt(&p.message), &[Crossing::value(root_of(&carol), 30_000)], keys);
     })), "claim 1: another transaction");
 
     // One proof of it all, and the parent.
@@ -1697,13 +1713,13 @@ fn a_child_settles_with_what_it_claims() {
     println!("proved in {:?}: {} bytes, {} actions", t.elapsed(), z.proof.byte_len(), z.acts);
     let vk = VkDesc::Step(w.add_step(of)).digest();
     let mut n = parent_node(&w, parent);
-    let mut p = n.propose(&w, vec![Deposit { asset: NATIVE, amount: 10_000_000, to: solana_key(&alice) }]);
+    let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice))]);
     p.act(Action::Deposit).unwrap();
     p.act(Action::Register(vk)).unwrap();
     p.act(Action::Create { key: solana_key(&CHILD), vk, floor: None, commitment: ledger.commitment(), admission: None }).unwrap();
     // The parent's message makes the child's deposits and pays its exits, the one it sends back among them.
     let mut asked: Vec<_> = [(alice, 100_000), (WALLET, 50_000), (HOLDER, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
-    asked.extend([transfer(CHILD, false, squat, 70_000), transfer(CHILD, false, carol, 30_000)]);
+    asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
         let proof = StepProof { chain: of.digest(), message: m.to_vec(), batch: z.clone(), claims: b.clone() };
         vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
@@ -1716,7 +1732,8 @@ fn a_child_settles_with_what_it_claims() {
     assert_eq!(refused(run(&z, &ClaimBundle::default())), Refused::Leg);
     run(&z, &bundle).unwrap();
     let batch = p.finish();
-    assert_eq!((port(&n, &CHILD), balance(&n, &carol), balance(&n, &squat)), (140_000, 30_000, 70_000));
+    // Alice paid 240,000 in and a fee, and has the 70,000 that nobody could take.
+    assert_eq!((port(&n, &CHILD), balance(&n, &carol), balance(&n, &alice)), (140_000, 30_000, 10_000_000 - 240_000 - 5_000 + 70_000));
     let t = Instant::now();
     receive(&w, &w.chains[&n.chain], &batch, &batch.pre.commitment()).unwrap();
     println!("the parent's batch received in {:?}", t.elapsed());
@@ -1807,7 +1824,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     b.deposit(root_of(&A), 5_000_000).unwrap();
     let t = c.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]);
     b.transaction(&t).unwrap();
-    let t = c.transaction(&b, &[(0, -1_200_000)], vec![(root_of(&bob), 1_200_000)]);
+    let t = c.transaction(&b, &[(0, -1_200_000)], vec![Crossing::value(root_of(&bob), 1_200_000)]);
     b.transaction(&t).unwrap();
     let items = b.l1_items(PAIRS).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
@@ -1829,7 +1846,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
         exits_root: exit_tree(&at, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
     };
-    let exits = [Exit { recipient: bob, amount: 1_200_000 }];
+    let exits = [Exit::pay(bob, 1_200_000)];
     let after = b.ledger().commitment();
     let h = header(&l, after, &exits);
     // The state in which `b` has 1,000,000 lamports more, and the batch's own state with a payment to the thief
@@ -1840,7 +1857,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
         b.deposit(root_of(&B), 1_000_000).unwrap();
         richer = b.ledger().clone();
     }
-    let paid = |to, amount| Exit { recipient: to, amount };
+    let paid = |to, amount| Exit::pay(to, amount);
     let lies = [
         header(&l, richer.commitment(), &exits),
         header(&l, genesis.commitment(), &[]),
@@ -1934,13 +1951,15 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
     let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(l.vault), rw(record), ro(Pubkey::default())];
     assert!(error_of(l.send(&[l.ix(accounts, data)], false)).contains("InvalidInstructionData"));
 
-    let queue: Vec<(Root, u64)> = l.queue().iter().map(|d| (step::narrow(&d.to).unwrap(), d.amount)).collect();
+    let queue: Vec<Crossing> = l.queue().iter().map(|d| d.crossing().unwrap()).collect();
     let mut b = c.batch();
-    queue.iter().for_each(|(to, n)| b.deposit(*to, *n).unwrap());
+    queue.iter().for_each(|x| b.deposit(x.to, x.n).unwrap());
     let r = l.open_run(1, &genesis).unwrap();
     let units = l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
     println!("two deposits run on L1: {units:?} units");
-    let exits = [Exit { recipient: squat, amount: 2_000_000 }];
+    // It goes back, as the entry it was.
+    let paid = [Crossing::given_back(root_of(&squat), 2_000_000, 0)];
+    let exits = paid.map(|x| Exit::of(&x));
     let h = Header { inbox: 2, ..header_of(&l, &genesis.commitment(), b.ledger().commitment(), &exits) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
     l.claim(&h, &exits, 0, 2_000_000).unwrap();
@@ -1949,7 +1968,6 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
 
     // The same queue taken in by a proof, in the room that has every kind of item.
     let (counts, programs) = room("open");
-    let paid = [(root_of(&squat), 2_000_000)];
     let (proof, after) = b.prove_l1(Opening1::EVERYDAY, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
@@ -1984,7 +2002,7 @@ const CRANK_LIMIT: u32 = 1_350_000;
 /// Bytes of a proof or a key in one transaction.
 const CHUNK: usize = 3_600;
 /// Deposits or exits told in one call.
-const FLOWS: usize = 40;
+const FLOWS: usize = 12;
 
 /// A key on L1, with the rows of circuits it names, and what it cost to put the key there.
 struct L1Key {
@@ -2177,13 +2195,12 @@ impl L1 {
     }
 
     /// Tell what the batch took in and paid, and that it is the vault's next.
-    fn tell(&mut self, check: Pubkey, deposits: &[(Root, u64)], exits: &[(Root, u64)], keys: &[[u8; 32]]) -> Result<Spent, String> {
+    fn tell(&mut self, check: Pubkey, deposits: &[Crossing], exits: &[Crossing], keys: &[[u8; 32]]) -> Result<Spent, String> {
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(check)];
         let mut spent = Spent::default();
         for (kind, list) in [(settle::DEPOSIT, deposits), (settle::EXIT, exits)] {
-            let flow = |(to, n): &(Root, u64)| to.iter().chain([n]).flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
             for some in list.chunks(FLOWS) {
-                let data = [vec![l1::CHECK_FLOWS, kind], some.iter().flat_map(flow).collect()].concat();
+                let data = [vec![l1::CHECK_FLOWS, kind], some.iter().flat_map(Crossing::to_bytes).collect()].concat();
                 spent.add(self.send_in(&[self.ix(accounts.clone(), data)], false, CRANK_LIMIT))?;
             }
         }
@@ -2196,8 +2213,8 @@ impl L1 {
 /// A batch of a vault: take in 20,000,000 for `a`, then `n` times move 1,000 from `a` to `b` and pay 1,000,000 to `to`.
 struct Paid {
     batch: Batch,
-    deposits: Vec<(Root, u64)>,
-    exits: Vec<(Root, u64)>,
+    deposits: Vec<Crossing>,
+    exits: Vec<Crossing>,
 }
 
 fn paid(c: &mut Child, n: usize, to: Address) -> Paid {
@@ -2206,10 +2223,10 @@ fn paid(c: &mut Child, n: usize, to: Address) -> Paid {
     for _ in 0..n {
         let t = c.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]);
         b.transaction(&t).unwrap();
-        let t = c.transaction(&b, &[(0, -1_000_000)], vec![(root_of(&to), 1_000_000)]);
+        let t = c.transaction(&b, &[(0, -1_000_000)], vec![Crossing::value(root_of(&to), 1_000_000)]);
         b.transaction(&t).unwrap();
     }
-    Paid { batch: b, deposits: vec![(root_of(&A), 20_000_000)], exits: vec![(root_of(&to), 1_000_000); n] }
+    Paid { batch: b, deposits: vec![entry(root_of(&A), 20_000_000)], exits: vec![Crossing::value(root_of(&to), 1_000_000); n] }
 }
 
 /// A hundred actions of 126 signed legs: the deposit, 27 transfers of two legs, 9 payments to `to` and 63 transactions of one leg
@@ -2220,12 +2237,12 @@ fn hundred(c: &mut Child, to: Address) -> Paid {
     for i in 0..99 {
         let t = match i % 11 {
             0..3 if i < 99 => c.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]),
-            3 if i / 11 < 12 => c.transaction(&b, &[(0, -1_000_000)], vec![(root_of(&to), 1_000_000)]),
+            3 if i / 11 < 12 => c.transaction(&b, &[(0, -1_000_000)], vec![Crossing::value(root_of(&to), 1_000_000)]),
             _ => c.transaction(&b, &[(i % 2, 0)], vec![]),
         };
         b.transaction(&t).unwrap();
     }
-    Paid { batch: b, deposits: vec![(root_of(&A), 20_000_000)], exits: vec![(root_of(&to), 1_000_000); 9] }
+    Paid { batch: b, deposits: vec![entry(root_of(&A), 20_000_000)], exits: vec![Crossing::value(root_of(&to), 1_000_000); 9] }
 }
 
 fn header_of(l: &L1, genesis: &Digest, after: Digest, exits: &[Exit]) -> Header {
@@ -2286,14 +2303,14 @@ fn settle_paid(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1
     };
     let mut l = L1::open_with(&genesis.commitment(), step_name(c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    deposits.iter().for_each(|d| l.deposit(d.1, A));
+    deposits.iter().for_each(|d| l.deposit(d.n, A));
     let key = l.seal(&proof, &programs);
     assert_eq!(key.digest, digest);
     let (check, opened) = l.upload(&key, &words, 50);
     let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
     assert!(checked.most <= CRANK_LIMIT as u64);
     let told = l.tell(check, &deposits, &exits, &[key.digest]).unwrap();
-    let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: bob, amount: e.1 }).collect();
+    let above: Vec<Exit> = exits.iter().map(|e| Exit::pay(bob, e.n)).collect();
     let h = header_of(&l, &genesis.commitment(), after.commitment(), &above);
     let mut settled = Spent::default();
     settled.add(l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check])).unwrap();
@@ -2374,7 +2391,7 @@ fn a_run_pays_who_carried_it() {
     let Paid { batch, exits, .. } = paid(&mut c, 2, l1::SETTLER);
     let r = l.open_run(1, &genesis).unwrap();
     l.run_batch(r, &batch.l1_items(PAIRS).unwrap()).unwrap();
-    let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: l1::SETTLER, amount: e.1 }).collect();
+    let above: Vec<Exit> = exits.iter().map(|e| Exit::pay(l1::SETTLER, e.n)).collect();
     let h = header_of(&l, &genesis.commitment(), batch.ledger().commitment(), &above);
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
     let (worker, signer) = (l.payer.pubkey(), l.operator.pubkey());
@@ -2399,7 +2416,7 @@ fn a_check_pays_who_carried_it() {
     let (check, _) = l.upload(&key, &words, 50);
     l.check(&key, check, &words).unwrap();
     l.tell(check, &deposits, &exits, &[key.digest]).unwrap();
-    let above: Vec<Exit> = exits.iter().map(|e| Exit { recipient: l1::SETTLER, amount: e.1 }).collect();
+    let above: Vec<Exit> = exits.iter().map(|e| Exit::pay(l1::SETTLER, e.n)).collect();
     let h = header_of(&l, &genesis.commitment(), after.commitment(), &above);
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
     let (worker, signer) = (l.payer.pubkey(), l.operator.pubkey());
@@ -2631,7 +2648,7 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     let other = l.ix(vec![AccountMeta::new(l.operator.pubkey(), true), ro(key.account), ro(key.book), rw(check)], [&[l1::CHECK_CRANK][..], &CRANK.to_le_bytes(), &(words.len() as u32).to_le_bytes()].concat());
     assert!(l.send_in(&[other], true, CRANK_LIMIT).is_err());
     let all = [0, 1, 2, 3];
-    let above = |to: Address, amount| Exit { recipient: to, amount };
+    let above = |to: Address, amount| Exit::pay(to, amount);
     let good = [above(bob, 1_000_000)];
     let h = header_of(&l, &genesis.commitment(), after.commitment(), &good);
     // Not before it is checked, nor before its flows are told.
@@ -2649,12 +2666,12 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
 
     // Told of other flows than the proof's, or of keys the vault does not name, it is no batch of the vault's.
     let snapshot = l.svm.get_account(&check).unwrap();
-    let to_thief = vec![(root_of(&thief), 1_000_000)];
+    let to_thief = vec![Crossing::value(root_of(&thief), 1_000_000)];
     for (d, e, by, why) in [
         (&deposits, &to_thief, &keys[..], Unchecked::Flows),
         (&deposits, &vec![], &keys[..], Unchecked::Flows),
         (&deposits, &vec![exits[0], to_thief[0]], &keys[..], Unchecked::Flows),
-        (&vec![(root_of(&A), 20_000_001)], &exits, &keys[..], Unchecked::Flows),
+        (&vec![entry(root_of(&A), 20_000_001)], &exits, &keys[..], Unchecked::Flows),
         (&deposits, &exits, &[digest][..], Unchecked::Key),
         (&deposits, &exits, &[digest, keys[0]][..], Unchecked::Key),
     ] {
@@ -2852,6 +2869,8 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
     }
 }
 
+#[path = "solana_squared_l1/calls.rs"]
+mod calls;
 #[path = "solana_squared_l1/span.rs"]
 mod span;
 #[path = "solana_squared_l1/treasury.rs"]
@@ -2933,7 +2952,7 @@ impl L1 {
                 let accounts = vec![payer.clone(), rw(claims), ro(check)];
                 spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
             }
-            Show::Transaction { message, accounts, begin, signed: by } => {
+            Show::Transaction { message, accounts, begin, signed: by, .. } => {
                 for (at, bytes) in [(0, message), (claimed::data_at(s.stack, s.heap), accounts)] {
                     for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
                         let data = [&[l1::CLAIMS_WRITE][..], &((at + i * CHUNK) as u32).to_le_bytes(), chunk].concat();
@@ -2976,8 +2995,8 @@ struct Claimed {
     of: StepChain,
     chain: Chain,
     genesis: StepLedger,
-    deposits: Vec<(Root, u64)>,
-    exits: Vec<(Root, u64)>,
+    deposits: Vec<Crossing>,
+    exits: Vec<Crossing>,
     batch: Batch,
     proofs: Vec<Proof>,
 }
@@ -3027,8 +3046,8 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
         c.b.transaction(&t).unwrap();
         c.proofs.push(p);
         let (batch, proofs) = (c.b, c.proofs);
-        let deposits = deposits.map(|(to, n)| (root_of(&to), n)).to_vec();
-        return Claimed { world: w, of, chain, genesis, deposits, exits: vec![(root_of(&carol), 30_000)], batch, proofs };
+        let deposits = deposits.map(|(to, n)| entry(root_of(&to), n)).to_vec();
+        return Claimed { world: w, of, chain, genesis, deposits, exits: vec![Crossing::value(root_of(&carol), 30_000)], batch, proofs };
     }
     c.send(&u.alice, &run, None);
     let signed = |d: Digest| Proof::Signed { desc: signer.clone(), signature: holder.sign(&d).to_bytes() };
@@ -3044,8 +3063,8 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     let agreed = claims::consent_digest(&of.instance(), &root_of(&CELL), &next, 1);
     c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
     c.proofs.push(one_row.proof(&u.carol));
-    let deposits = deposits.map(|(to, n)| (root_of(&to), n)).to_vec();
-    Claimed { world: w, of, chain, genesis, deposits, exits: vec![(root_of(&carol), 30_000)], batch: c.b, proofs: c.proofs }
+    let deposits = deposits.map(|(to, n)| entry(root_of(&to), n)).to_vec();
+    Claimed { world: w, of, chain, genesis, deposits, exits: vec![Crossing::value(root_of(&carol), 30_000)], batch: c.b, proofs: c.proofs }
 }
 
 /// The L1 code, run here, finds out the claims the batch's proof names, from what the bundle's proofs are of: the run of the token
@@ -3088,7 +3107,7 @@ fn l1_settles_claims_whoever_signs() {
     let name = settle::name(&H, &c.of.instance(), &digest);
     let mut l = L1::open_with(&c.genesis.commitment(), name);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    for (to, n) in &c.deposits {
+    for Crossing { to, n, .. } in &c.deposits {
         l.deposit(*n, *claimed::bytes(to));
     }
     let key = l.seal(&proof, &programs);
@@ -3097,7 +3116,7 @@ fn l1_settles_claims_whoever_signs() {
     let (checked, _) = l.check(&key, check, &words).unwrap();
     // The flows, which `tell` follows by a settlement without claims: refused.
     assert_eq!(l.tell(check, &c.deposits, &c.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
-    let above = [Exit { recipient: carol, amount: 30_000 }];
+    let above = [Exit::pay(carol, 30_000)];
     let h = Header { inbox: 2, ..header_of(&l, &c.genesis.commitment(), after.commitment(), &above) };
     let all = [0, 1, 2, 3];
     assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &all), true, &[check])), DENIED);
@@ -3179,7 +3198,7 @@ fn l1_settles_claims_whoever_signs() {
     let words = proof.words().unwrap();
     let mut l = L1::open_with(&c.genesis.commitment(), name);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    for (to, n) in &c.deposits {
+    for Crossing { to, n, .. } in &c.deposits {
         l.deposit(*n, *claimed::bytes(to));
     }
     let key = l.seal(&proof, &programs);
@@ -3276,11 +3295,11 @@ fn a_dead_committee_locks_nothing() {
     taken.iter().for_each(|(to, n)| b.deposit(of(to), *n).unwrap());
     let t = c.transaction(&b, &[(0, -1_000_000), (1, 1_000_000)], vec![]);
     b.transaction(&t).unwrap();
-    let t = c.transaction(&b, &[(0, -1_200_000)], vec![(of(&bob), 1_200_000)]);
+    let t = c.transaction(&b, &[(0, -1_200_000)], vec![Crossing::value(of(&bob), 1_200_000)]);
     b.transaction(&t).unwrap();
     let r = l.open_run(1, &genesis).unwrap();
     l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
-    let exits = [Exit { recipient: bob, amount: 1_200_000 }];
+    let exits = [Exit::pay(bob, 1_200_000)];
     let last = b.ledger().clone();
     let h = Header { inbox: 4, ..header_of(&l, &genesis.commitment(), last.commitment(), &exits) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();

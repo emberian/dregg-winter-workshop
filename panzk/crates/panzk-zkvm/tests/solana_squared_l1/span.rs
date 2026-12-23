@@ -16,7 +16,7 @@ fn hundreds(c: &mut Child, k: usize, to: Address) -> Span {
         for i in 0..99 {
             let t = match i {
                 0..3 => c.transaction(&b, &[(0, -1_000), (1, 1_000)], vec![]),
-                3..11 => c.transaction(&b, &[(0, -1_000_000)], vec![(root_of(&to), 1_000_000)]),
+                3..11 => c.transaction(&b, &[(0, -1_000_000)], vec![Crossing::value(root_of(&to), 1_000_000)]),
                 _ => c.transaction(&b, &[(i % 2, 0)], vec![]),
             };
             b.transaction(&t).unwrap();
@@ -85,10 +85,10 @@ fn l1_refuses_a_span_with_a_batch_missing() {
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    deposits.iter().for_each(|d| l.deposit(d.1, A));
+    deposits.iter().for_each(|d| l.deposit(d.n, A));
     let key = l.seal(&proof, &programs);
     let words = proof.words().unwrap();
-    let above = |e: &[(Root, u64)]| e.iter().map(|e| Exit { recipient: bob, amount: e.1 }).collect::<Vec<_>>();
+    let above = |e: &[Crossing]| e.iter().map(|e| Exit::pay(bob, e.n)).collect::<Vec<_>>();
     // What a check is told stays told, so each telling has a check of its own.
     for (salt, d, e) in [(60, &deposits[..], [&exits[..1], &exits[2..]].concat()), (61, &deposits[1..], exits.clone())] {
         let (check, _) = l.upload(&key, &words, salt);

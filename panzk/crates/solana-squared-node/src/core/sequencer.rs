@@ -542,7 +542,7 @@ impl Sequencer {
         let n = d.deposits();
         let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(n);
         let public = PublicPart {
-            deposits: deposits.map(|x| (x.amount, x.to_hex.clone())).collect(),
+            deposits: deposits.map(|x| Ok(hex::encode(x.to_deposit()?.to_bytes()))).collect::<Result<_, String>>()?,
             items: d.items().to_vec(),
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
         }
@@ -798,8 +798,8 @@ impl Sequencer {
             pre_ledger_snapshot_hex: hex::encode(self.head.ledger.to_snapshot_bytes()),
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
             claim_proofs_wire_hex: proofs,
-            deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to), d.amount)).collect(),
-            exits_wire: a.exits.iter().map(|e| (hex::encode(e.recipient), e.amount)).collect(),
+            deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
+            exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),
             lease_deadline_slot: c.l1.as_ref().map_or(0, |l| l.deadline),
         };
         let release = Self::release_msg(&f.p.blind, &lock)?;
