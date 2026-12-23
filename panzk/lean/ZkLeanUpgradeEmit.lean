@@ -1,4 +1,4 @@
-import PanZk.ZkLean.LeanExport
+import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.UpgradeFloor
 
 /-! `ZkLeanUpgradeEmit [--check] OUTDIR`: export the bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`
@@ -35,6 +35,7 @@ open PanZk.ZkLean
 open PanZk.ZkLean.SlabEmit
 open PanZk.ZkLean.SlabEmit.Prover
 open PanZk.ZkLean.LeanExport
+open PanZk.ZkLean.ExportFiles
 
 def pfx (s : String) : Name := `PanZk.ZkLean.UpgradeFloor ++ s.toName
 
@@ -64,31 +65,6 @@ def statementE (head : String) (acts : List String) : Lean.Expr := .app (.const 
 
 def fuel : Nat := 300
 
-/-- A certificate of the exported statement. `flatten` checks it, step by step and row by row. -/
-def certify (x : Exported) : Except String PanZk.ZkLean.Prover.CertGraph := do
-  let some c := PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
-    | throw "no certificate that the proof has the goal's type"
-  return c
-
-def ok {α : Type} (what : String) : Except String α → IO α
-  | .ok a => pure a
-  | .error e => throw (IO.userError s!"{what}: {e}")
-
-/-- The ZkLean id of a declared constant. -/
-def idOf (x : Exported) (n : Name) : IO Nat :=
-  match x.order.find? (·.1 == n) with
-  | some (_, i) => pure i
-  | none => throw (IO.userError s!"{n} is not declared")
-
-/-- Write `bytes` to `path`, or in check mode require the file to hold exactly `bytes`. -/
-def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
-  if check then
-    unless (← System.FilePath.pathExists path) do throw (IO.userError s!"{path} is missing")
-    unless (← IO.FS.readBinFile path).data == bytes.data do
-      throw (IO.userError s!"{path} differs from the Lean export")
-  else
-    IO.FS.writeBinFile path bytes
-
 def emit (check : Bool) (out stem : String) (x : Exported) :
     IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
   let f ← ok stem (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
@@ -108,16 +84,8 @@ def emit (check : Bool) (out stem : String) (x : Exported) :
     IO.FS.writeBinFile s!"{out}/{stem}.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc circ)
     IO.FS.writeFile s!"{out}/{stem}.zlprog" (zlprog sh)
   put check s!"{out}/{stem}.zlwit" (zlwit f).toUTF8
-  put check s!"{out}/{stem}.zlpub"
-    (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n").toUTF8
+  put check s!"{out}/{stem}.zlpub" (zlpub f).toUTF8
   return f
-
-/-- A forged proof of `goal` must be refused. -/
-def refuse (lenv : Environment) (iface : List Name) (what : String) (goal pf : Lean.Expr) : IO Unit := do
-  let forged ← ok s!"export forged ({what})" (exportTerm lenv iface forgedPriv goal pf fuel)
-  match certify forged with
-  | .ok _ => throw (IO.userError s!"ZkLean accepted {what}")
-  | .error e => IO.println s!"{what}: refused ({e})"
 
 def thmValue (lenv : Environment) (n : String) : IO Lean.Expr := do
   let some (.thmInfo t) := lenv.find? (pfx n) | throw (IO.userError s!"{n}")
@@ -135,13 +103,13 @@ def main (args : List String) : IO UInt32 := do
   let bad := ["spendOne", "close", "spendBatch", "spendOne"]
   let upgraded ← thmValue lenv "floor_upgraded"
   let badWeak ← thmValue lenv "bad_weak_refined"
-  refuse lenv floorIface "the new code's proof offered for the dead code"
+  refuse (fuel := fuel) lenv floorIface forgedPriv "the new code's proof offered for the dead code"
     (statementE "FloorStatement" dead) upgraded
-  refuse lenv floorIface "the new code's proof offered for the regression"
+  refuse (fuel := fuel) lenv floorIface forgedPriv "the new code's proof offered for the regression"
     (statementE "FloorStatement" bad) upgraded
-  refuse lenv floorIface "the regression's weak-floor proof offered for the floor"
+  refuse (fuel := fuel) lenv floorIface forgedPriv "the regression's weak-floor proof offered for the floor"
     (statementE "FloorStatement" bad) badWeak
-  refuse lenv floorIface "the dead code's refinement with the new code's liveness"
+  refuse (fuel := fuel) lenv floorIface forgedPriv "the dead code's refinement with the new code's liveness"
     (statementE "FloorStatement" dead)
     (Lean.mkAppN (.const ``And.intro [])
       #[.app (.const (pfx "Refines") []) (.app (.const (pfx "evalStep") []) (codeE dead)),

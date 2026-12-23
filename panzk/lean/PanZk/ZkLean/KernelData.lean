@@ -81,7 +81,7 @@ theorem untup_tup : ∀ as : List Nat, untup as.length (tup as) = as
 theorem length_untup : ∀ k n, (untup k n).length = k
   | 0, _ => rfl
   | 1, _ => rfl
-  | k + 2, n => congrArg Nat.succ (length_untup (k + 1) _)
+  | k + 2, _ => congrArg Nat.succ (length_untup (k + 1) _)
 
 theorem tup_untup : ∀ k n, tup (untup (k + 1) n) = n
   | 0, _ => rfl
@@ -227,6 +227,43 @@ theorem ind {P : Nat → Prop} (step : ∀ j as, j < S.n → as.length = (S.fs j
   | ind n ih =>
     have := step _ _ (split_lt h n).1 (split_lt h n).2 fun r hr => ih r (lt_of_split h hr)
     rwa [con_split h] at this
+
+/-! Induction, a constructor at a time. -/
+
+variable {P : Nat → Prop}
+
+omit h in
+def StepF (S : Data) (P : Nat → Prop) (j : Nat) : List Nat → List Fld → Prop
+  | ns, [] => P (S.con j ns)
+  | ns, .self :: fs => ∀ a, P a → StepF S P j (ns ++ [a]) fs
+  | ns, .of _ :: fs => ∀ a, StepF S P j (ns ++ [a]) fs
+
+omit h in
+def Steps (S : Data) (P : Nat → Prop) : Nat → List (Nat × List Fld) → Prop
+  | _, [] => True
+  | j, p :: cs => S.StepF P j [] p.2 ∧ Steps S P (j + 1) cs
+
+omit h in
+theorem StepF.to {j : Nat} : ∀ {fs : List Fld} {ns as : List Nat}, S.StepF P j ns fs → as.length = fs.length → (∀ r ∈ selfs fs as, P r) → P (S.con j (ns ++ as))
+  | [], ns, [], h, _, _ => by rw [List.append_nil]; exact h
+  | .self :: fs, ns, a :: as, h, hl, hr => by
+    have := StepF.to (h a (hr a (by simp [selfs]))) (Nat.succ.inj hl) fun r hr' => hr r (by simp [selfs, hr'])
+    rwa [List.append_assoc] at this
+  | .of _ :: fs, ns, a :: as, h, hl, hr => by
+    have := StepF.to (h a) (Nat.succ.inj hl) hr
+    rwa [List.append_assoc] at this
+
+omit h in
+theorem Steps.get : ∀ {cs : List (Nat × List Fld)} {j₀ j : Nat}, S.Steps P j₀ cs → j < cs.length → S.StepF P (j₀ + j) [] (cs.getD j (0, [])).2
+  | _ :: _, _, 0, h, _ => h.1
+  | p :: cs, j₀, j + 1, h, hj => by
+    have := Steps.get (cs := cs) (j₀ := j₀ + 1) (j := j) h.2 (Nat.lt_of_succ_lt_succ hj)
+    rwa [show j₀ + 1 + j = j₀ + (j + 1) by omega] at this
+
+theorem ind_ctors (hs : S.Steps P 0 S.ctors) : ∀ n, P n := ind h fun j as hj hl hr => by
+  have := hs.get hj
+  rw [Nat.zero_add] at this
+  exact this.to hl hr
 
 end Data
 
@@ -374,6 +411,9 @@ structure IsData (C : Vals M) (S : Data) : Prop where
   recr : ∀ ns, C S.iRec ns = S.recV ok (ns.getD 0 0)
 
 /-! ## Elements -/
+
+/-- An element of a represented set is one of the type. -/
+theorem of_el {T : Type} [Rep M T] {x : M.V} (h : M.El x (D T)) : ∃ t : T, x = c t := ⟨r x, (cr x h).symm⟩
 
 theorem apps_append : ∀ (as bs : List M.V) (f : M.V), apps f (as ++ bs) = apps (apps f as) bs
   | [], _, _ => rfl
@@ -793,10 +833,6 @@ class IsCode (M : SetModel.{w} N) (T : Type) [Rep M T] (enc : outParam (T → Na
 
 instance : IsCode M Nat fun n => n := ⟨rfl, fun _ => rfl, fun n => ⟨n, rfl⟩⟩
 
-theorem isCode_coded {T : Type} (enc : T → Nat) (dec : Nat → T) (de : ∀ t, dec (enc t) = t) (ed : ∀ n, enc (dec n) = n) :
-    letI : Rep M T := .coded enc dec de ed
-    IsCode M T enc := letI : Rep M T := .coded enc dec de ed; ⟨rfl, fun _ => rfl, fun n => ⟨dec n, ed n⟩⟩
-
 namespace Data
 variable {S : Data} {T X : Type} [Rep M T] [Rep M X]
 
@@ -870,6 +906,35 @@ theorem v_rec {enc : T → Nat} [i : IsCode M T enc] (I : IsData C S) {R : Expr}
 
 end Data
 
+/-- A number that is a term's is the number of the term it is read as. -/
+theorem enc_dec {T : Type} {enc : T → Nat} {dec : Nat → T} (de : ∀ t, dec (enc t) = t) (surj : ∀ n, ∃ t, enc t = n) (n : Nat) : enc (dec n) = n := by
+  obtain ⟨t, rfl⟩ := surj n
+  rw [de]
+
+namespace Data
+
+def CtorsOk (C : Vals M) (S : Data) : Nat → List (Nat × List Fld) → Prop
+  | _, [] => True
+  | j, p :: cs => (∀ us, S.Con j [] p.2.length (C p.1 us)) ∧ CtorsOk C S (j + 1) cs
+
+theorem CtorsOk.get {S : Data} {C : Vals M} : ∀ {cs : List (Nat × List Fld)} {j₀ j : Nat} {p : Nat × List Fld}, CtorsOk C S j₀ cs → cs[j]? = some p →
+    ∀ us, S.Con (j₀ + j) [] p.2.length (C p.1 us)
+  | _ :: _, _, 0, _, h, e => by obtain rfl := Option.some.inj e; exact h.1
+  | _ :: cs, j₀, j + 1, p, h, e => by
+    have := CtorsOk.get (cs := cs) (j₀ := j₀ + 1) (j := j) h.2 e
+    rwa [show j₀ + 1 + j = j₀ + (j + 1) by omega] at this
+
+/-- The names of the other types among the fields. -/
+def others (S : Data) : List Nat := S.ctors.flatMap fun p => p.2.filterMap fun | .self => none | .of c => some c
+
+end Data
+
+/-- `IsData`, a constructor at a time. -/
+theorem isData {C : Vals M} {S : Data} (ok : S.ok = true) (type : ∀ us, C S.iT us = (M.nat, M.U 1)) (fld : ∀ c ∈ S.others, C c [] = (M.nat, M.U 1))
+    (ctor : S.CtorsOk C 0 S.ctors) (recr : ∀ ns, C S.iRec ns = S.recV ok (ns.getD 0 0)) : IsData C S :=
+  ⟨ok, type, fun p hp f hf c e => fld c (List.mem_flatMap.2 ⟨p, hp, List.mem_filterMap.2 ⟨f, hf, by rw [e]⟩⟩),
+    fun j p hp us => by have := ctor.get hp us; rwa [Nat.zero_add] at this, recr⟩
+
 /-- An application of what stands for a function. -/
 theorem app_of {A B : Type} [Rep M A] [Rep M B] {x y : M.V} {f : A → B} {a : A} (hx : x = c f) (hy : y = c a) : M.app x y = c (f a) := by
   rw [hx, hy, app_c]
@@ -877,9 +942,15 @@ theorem app_of {A B : Type} [Rep M A] [Rep M B] {x y : M.V} {f : A → B} {a : A
 /-- The recursor at a constructor, by its rule and what it is at the recursive fields. -/
 macro "rec_case" : tactic => `(tactic| (
   refine (Data.R_con (by decide) rfl).trans ?_
-  dsimp only
+  try dsimp only
   repeat first | assumption | refine app_of ?_ ?_ | rfl))
 
-#assert_std_axioms Data.el_recV Data.ty_rec Data.rec_rule Data.v_rec
+/-- Reading back the number of a constructor. -/
+macro "code_case" : tactic => `(tactic| (
+  refine (Data.fold_con _ _ (by decide) rfl).trans ?_
+  conv => lhs; whnf
+  try simp only [*]))
+
+#assert_std_axioms Data.el_recV Data.ty_rec Data.rec_rule Data.v_rec Data.ind_ctors isData
 
 end PanZk.ZkLean.KernelData

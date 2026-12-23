@@ -1,4 +1,4 @@
-import PanZk.ZkLean.LeanExport
+import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.VkRefinement
 
 /-! `ZkLeanVkRefineEmit [--check] OUTDIR`: export the verifier-key refinement statements of
@@ -32,6 +32,7 @@ open PanZk.ZkLean
 open PanZk.ZkLean.SlabEmit
 open PanZk.ZkLean.SlabEmit.Prover
 open PanZk.ZkLean.LeanExport
+open PanZk.ZkLean.ExportFiles
 
 def ns : Name := `PanZk.ZkLean.VkRefinement
 def pfx (s : String) : Name := ns ++ s.toName
@@ -49,44 +50,11 @@ def kernelIface : List Name :=
 def strongIface : List Name := kernelIface ++ [pfx "VkAdmits"]
 def weakIface : List Name := kernelIface ++ [pfx "WeakVkAdmits"]
 
-/-- Every definition and theorem of the namespace `Proofs`. -/
-def privNames (lenv : Environment) : List Name :=
-  let all := lenv.constants.fold (init := #[]) fun acc n ci =>
-    if (ns ++ `Proofs).isPrefixOf n && (ci matches .defnInfo _ | .thmInfo _) then acc.push n else acc
-  (all.qsort (fun a b => a.toString < b.toString)).toList
-
 def natE : Nat → Lean.Expr
   | 0 => .const ``Nat.zero []
   | n + 1 => .app (.const ``Nat.succ []) (natE n)
 
 def fuelFor (k : Nat) : Nat := 400 + 4 * k
-
-/-- A certificate of the exported statement. -/
-def certify (fuel : Nat) (x : Exported) : Except String PanZk.ZkLean.Prover.CertGraph := do
-  let some c := PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
-    | throw "no certificate that the proof has the goal's type"
-  return c
-
-def ok {α : Type} (what : String) : Except String α → IO α
-  | .ok a => pure a
-  | .error e => throw (IO.userError s!"{what}: {e}")
-
-def idOf (x : Exported) (n : Name) : IO Nat :=
-  match x.order.find? (·.1 == n) with
-  | some (_, i) => pure i
-  | none => throw (IO.userError s!"{n} is not declared")
-
-def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
-  if check then
-    unless (← System.FilePath.pathExists path) do throw (IO.userError s!"{path} is missing")
-    unless (← IO.FS.readBinFile path).data == bytes.data do
-      throw (IO.userError s!"{path} differs from the Lean export")
-  else
-    IO.FS.writeBinFile path bytes
-
-/-- `ZLNAMES` v1: the ZkLean id of every declared constant of an interface. -/
-def zlnames (x : Exported) : String :=
-  s!"ZLNAMES 1\n{x.order.size}\n" ++ String.join (x.order.toList.map (fun (n, i) => s!"{n} {i}\n"))
 
 def emit (check : Bool) (out stem : String) (fuel : Nat) (x : Exported) :
     IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
@@ -95,8 +63,7 @@ def emit (check : Bool) (out stem : String) (fuel : Nat) (x : Exported) :
   unless statementOk sh x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
   IO.println s!"{stem}: {x.order.size} declared constants, {x.slots.length} private, {x.pubSpecs.size} public facts; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}, public {sh.pubF}); public expressions {sh.pubE}; pubIo {f.pubIo.size} words"
   put check s!"{out}/{stem}.zlwit" (zlwit f).toUTF8
-  put check s!"{out}/{stem}.zlpub"
-    (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n").toUTF8
+  put check s!"{out}/{stem}.zlpub" (zlpub f).toUTF8
   return f
 
 /-! ## Diagnosis: where the certificate search stops -/
@@ -198,14 +165,6 @@ def claimOf (e : Lean.Expr) : IO Lean.Expr :=
   | some c => pure c
   | none => throw (IO.userError "no claim in the statement")
 
-/-- A forged proof of `goal` must be refused. -/
-def refuse (lenv : Environment) (iface priv : List Name) (what : String) (goal pf : Lean.Expr) :
-    IO Unit := do
-  let forged ← ok s!"export forged ({what})" (exportTerm lenv iface priv goal pf 400)
-  match certify 400 forged with
-  | .ok _ => throw (IO.userError s!"ZkLean accepted {what}")
-  | .error e => IO.println s!"{what}: refused ({e})"
-
 /-- Forged proofs: each must be refused by ZkLean. -/
 def refusals (lenv : Environment) (priv : List Name) : IO Unit := do
   let admits := fun (c : Lean.Expr) => Lean.Expr.app (.const (pfx "VkAdmits") []) c
@@ -216,18 +175,18 @@ def refusals (lenv : Environment) (priv : List Name) : IO Unit := do
   let debitClaim ← claimOf debitGoal
   let isqrtPf : Lean.Expr := .const (prf "isqrt_admitted") []
   refuse lenv strongIface priv "the square-root proof offered for the circuit without its upper bound"
-    (admits underClaim) isqrtPf
+    (admits underClaim) isqrtPf (fuel := 400)
   refuse lenv strongIface priv "the square-root proof offered for the dead circuit"
-    (admits deadClaim) isqrtPf
+    (admits deadClaim) isqrtPf (fuel := 400)
   refuse lenv strongIface (pfx "WeakVkAdmits" :: priv)
     "the weak proof offered for the statement about the circuit without its upper bound"
-    (admits underClaim) (.const (prf "under_weak_admitted") [])
+    (admits underClaim) (.const (prf "under_weak_admitted") []) (fuel := 400)
   refuse lenv strongIface priv "the debit proof offered for the square-root program"
     (admits (Lean.mkAppN (.const (pfx "Claim.mk") []) #[isqrtClaim.getAppArgs[0]!, debitClaim.getAppArgs[1]!]))
-    debitPf
+    debitPf (fuel := 400)
   refuse lenv strongIface priv "the square-root proof offered for the debit program"
     (admits (Lean.mkAppN (.const (pfx "Claim.mk") []) #[debitClaim.getAppArgs[0]!, isqrtClaim.getAppArgs[1]!]))
-    isqrtPf
+    isqrtPf (fuel := 400)
 
 def main (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
@@ -237,7 +196,7 @@ def main (args : List String) : IO UInt32 := do
   let want := fun (stem : String) => only.all (· == stem)
   initSearchPath (← findSysroot)
   let lenv ← importModules #[{ module := `PanZk.ZkLean.VkRefinement }] {} (trustLevel := 1024)
-  let priv := privNames lenv
+  let priv := privNames lenv [ns]
   IO.println s!"{priv.length} private constants"
   if args.contains "--refusals" then
     refusals lenv priv

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ZkLean.VaultFloorModel
-import PanZk.ZkLean.KernelConsistency
+import PanZk.ZkLean.KernelPreludeConsistency
 
 /-!
 # PanZk.ZkLean.VaultFloorConsistency — what a kernel proof of `VaultAdmits` tells whoever checks it
@@ -17,8 +17,8 @@ Neither has a hypothesis: the sets are `KernelSets.threeUniverses`.
 
 namespace PanZk.ZkLean.VaultFloorConsistency
 
-open PanZk.ZkLean PanZk.ZkLean.VaultFloorEnv PanZk.ZkLean.VaultFloorModel
-open PanZk.ZkLean.KernelModel hiding entries val
+open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.VaultFloorEnv PanZk.ZkLean.VaultFloorModel PanZk.ZkLean.KernelPreludeModel
+open PanZk.ZkLean.KernelModel hiding entries val constVal
 open PanZk.ZkLean.KernelConsistency (Below)
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc)
 open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits num bitsOf num_bitsOf VaultAdmits)
@@ -30,32 +30,23 @@ variable {N : Nat} {M : SetModel.{w} N} {ℓ : Nat → Nat} {ρ : Nat → Pt M} 
 
 /-! ## The terms of a claim denote it -/
 
-theorem v_index : ∀ n, V (val M) ℓ ρ (indexE n) σ n
-  | 0 => v_zero
-  | n + 1 => v_app (A := Nat) (x := n) v_succ (v_index n)
-
-theorem v_bitsE : ∀ b, V (val M) ℓ ρ (bitsE b) σ b
-  | .nil => v_bnil
-  | .b0 b => v_app v_b0 (v_bitsE b)
-  | .b1 b => v_app v_b1 (v_bitsE b)
-
 /-- A number written by its bits denotes it. -/
 theorem v_num (n : Nat) : V (val M) ℓ ρ (numE n) σ n :=
   h_eq (v_app v_numC (v_bitsE (bitsOf n))) (congrArg Rep.c (num_bitsOf n)) rfl
 
 theorem v_wireE : ∀ x, V (val M) ℓ ρ (wireE x) σ x
-  | .inp => v_inp
-  | .out => v_out
-  | .wit i => v_app v_wit (v_index i)
-  | .lit n => v_app v_lit (v_num n)
+  | .inp => v_const rfl
+  | .out => v_const rfl
+  | .wit i => v_app (v_const (t := Wire.wit) rfl) (v_index i)
+  | .lit n => v_app (v_const (t := Wire.lit) rfl) (v_num n)
 
 theorem v_gateE : ∀ g, V (val M) ℓ ρ (gateE g) σ g
-  | .mul a b d => v_app (v_app (v_app v_mulG (v_wireE a)) (v_wireE b)) (v_wireE d)
-  | .add a b d => v_app (v_app (v_app v_addG (v_wireE a)) (v_wireE b)) (v_wireE d)
+  | .mul a b d => v_app (v_app (v_app (v_const (t := Gate.mul) rfl) (v_wireE a)) (v_wireE b)) (v_wireE d)
+  | .add a b d => v_app (v_app (v_app (v_const (t := Gate.add) rfl) (v_wireE a)) (v_wireE b)) (v_wireE d)
 
 theorem v_gatesE : ∀ gs, V (val M) ℓ ρ (gatesE gs) σ gs
-  | .nil => v_nil
-  | .cons g gs => v_app (v_app v_cons (v_gateE g)) (v_gatesE gs)
+  | .nil => v_const rfl
+  | .cons g gs => v_app (v_app (v_const (t := Gates.cons) rfl) (v_gateE g)) (v_gatesE gs)
 
 theorem v_claimE : ∀ cl, V (val M) ℓ ρ (claimE cl) σ cl
   | .mk (.mk u n) (.mk rows gs) =>
@@ -66,26 +57,14 @@ theorem v_goalE (cl : Claim) : V (val M) ℓ ρ (goalE cl) σ (VaultAdmits cl) :
 
 /-! ## Derivations -/
 
-/-- `∀ P : Prop, P`. -/
-def falseE : Expr := .forallE propS (.bvar 0)
-
-theorem consistent_of_model (M : SetModel.{w} N) (hN : 0 < N) (lps : List Nat) : ¬ ∃ pf, EqIn (Below N) ⟨env, lps⟩ [] pf pf falseE :=
-  no_proof_of_empty (vaultModel M hN) (ℓ := fun _ => 0) (fun _ h => h) fun ρ => by
-    have h : Ty M (val M) (fun _ => 0) ρ falseE [] (M.pi (M.U 0) fun x => x) := ty_pi (t_sort .zero) fun _ hx => h_ty (n := 0) (h_var rfl hx)
-    have u : M.El (M.pi (M.U 0) fun x => x) (M.U 0) := M.pi_U (M.U 0) (fun x => x) 1 0 (M.U_mem 0 hN) fun _ hx => hx
-    have e := M.prop_fa _ u fun f hf => M.el_fa _ (M.app_mem f (M.U 0) (fun x => x) M.fa hf M.fa_U)
-    exact e ▸ h
-
 /-- **No derivation over the floor's environment that types only `Prop`, `Type` and `Type 1` proves every proposition.** -/
 theorem vault_consistent_below_three (lps : List Nat) : ¬ ∃ pf, EqIn (Below 3) ⟨env, lps⟩ [] pf pf falseE :=
-  consistent_of_model KernelSets.threeUniverses (by decide) lps
+  falseE_no_proof (vaultModel KernelSets.threeUniverses (by decide)) (by decide) lps
 
 /-- In a model that covers the sorts of a proof of the statement about `cl`, the claim is admitted. -/
 theorem vault_admits_of_model (M : SetModel.{w} N) (hN : 0 < N) {lps : List Nat} {cl : Claim} {pf : Expr}
-    (h : EqIn (Below N) ⟨env, lps⟩ [] pf pf (goalE cl)) : VaultAdmits cl := by
-  obtain ⟨P, y, hP, _, _, hy⟩ := (eqIn_sound (vaultModel M hN) (ℓ := fun _ => 0) (fun _ h => h) h trivial).2 (fun _ => (M.pt, M.tr)) (by simp [Sat])
-  obtain rfl := ty_unique hP (h_ty (n := 0) (v_goalE cl))
-  exact (of_prop hy).1
+    (h : EqIn (Below N) ⟨env, lps⟩ [] pf pf (goalE cl)) : VaultAdmits cl :=
+  prop_of_proof (vaultModel M hN) (fun _ => v_goalE cl) h
 
 /-- **A kernel proof of the statement about a floor and a circuit makes Lean's statement about them true**, if it types only `Prop`, `Type` and
 `Type 1`. -/

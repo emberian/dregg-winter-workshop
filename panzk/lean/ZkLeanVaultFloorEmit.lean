@@ -1,4 +1,4 @@
-import PanZk.ZkLean.LeanExport
+import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.VaultFloorEnv
 import PanZk.ZkLean.ParetoRatchetFloor
 import PanZk.ZkLean.EnvGrounded
@@ -39,6 +39,7 @@ open PanZk.ZkLean
 open PanZk.ZkLean.SlabEmit
 open PanZk.ZkLean.SlabEmit.Prover
 open PanZk.ZkLean.LeanExport
+open PanZk.ZkLean.ExportFiles
 
 namespace VaultFloorEmit
 
@@ -58,13 +59,6 @@ def fuel : Nat := 6000
 def iface (former : Name) : List Name :=
   [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, ``PanZk.ZkLean.VaultFloor.num] ++ [former]
 
-/-- Every definition and theorem of the namespaces `Proofs` in `of`. -/
-def privNames (lenv : Environment) (of : List Name) : List Name :=
-  let all := lenv.constants.fold (init := #[]) fun acc n ci =>
-    if of.any (fun m => (m ++ `Proofs).isPrefixOf n) &&
-        (ci matches .defnInfo _ | .thmInfo _) then acc.push n else acc
-  (all.qsort (fun a b => a.toString < b.toString)).toList
-
 open PanZk.ZkLean.VaultFloor (Bits bitsOf) in
 def bitsE : Bits → Lean.Expr
   | .nil => .const ``Bits.nil []
@@ -81,15 +75,6 @@ partial def posE : PanZk.ZkLean.VaultFloor.Bits → Lean.Expr
   | .b0 b => Lean.mkAppN (.const ``PanZk.ZkLean.VaultFloor.Proofs.pos_b0 []) #[bitsE b, posE b]
   | .nil => .const ``True.intro []
 def posN (n : Nat) : Lean.Expr := posE (PanZk.ZkLean.VaultFloor.bitsOf n)
-
-def ok {α : Type} (what : String) : Except String α → IO α
-  | .ok a => pure a
-  | .error e => throw (IO.userError s!"{what}: {e}")
-
-def idOf (x : Exported) (n : Name) : IO Nat :=
-  match x.order.find? (·.1 == n) with
-  | some (_, i) => pure i
-  | none => throw (IO.userError s!"{n} is not declared")
 
 /-- An index of the claim, and a number by its bits. -/
 partial def indexOf : Lean.Expr → Option Nat
@@ -128,27 +113,6 @@ partial def claimOf (e : Lean.Expr) : Option PanZk.ZkLean.VaultFloor.Claim :=
     | _, _ => none
   | _ => none
 
-def put (check : Bool) (path : String) (bytes : ByteArray) : IO Unit := do
-  if check then
-    unless (← System.FilePath.pathExists path) do throw (IO.userError s!"{path} is missing")
-    unless (← IO.FS.readBinFile path).data == bytes.data do
-      throw (IO.userError s!"{path} differs from the Lean export")
-  else
-    IO.FS.writeBinFile path bytes
-
-def zlnames (x : Exported) : String :=
-  s!"ZLNAMES 1\n{x.order.size}\n" ++ String.join (x.order.toList.map (fun (n, i) => s!"{n} {i}\n"))
-
-/-- `t` under its first binders, with `args` for them. -/
-def instantiate (t : Lean.Expr) (args : Array Lean.Expr) : Lean.Expr :=
-  (args.foldl (fun t _ => t.bindingBody!) t).instantiateRev args
-
-/-- The statement and proof of a private theorem of `ns` at `args`. -/
-def instanceOf (lenv : Environment) (thm : String) (args : Array Lean.Expr) (ns : Name := ns) : IO (Lean.Expr × Lean.Expr) := do
-  let n := ns ++ `Proofs ++ thm.toName
-  let some (.thmInfo t) := lenv.find? n | throw (IO.userError s!"no theorem {n}")
-  return (instantiate t.type args, Lean.mkAppN (.const n []) args)
-
 /-- `rfl` at a numeral. -/
 def rflAt (n : Nat) : Lean.Expr := Lean.mkAppN (.const ``rfl [.succ .zero]) #[.const ``Nat [], natE n]
 
@@ -164,12 +128,6 @@ partial def mulE (a b : Nat) : Lean.Expr :=
   else if b % 2 = 0 then lemma' `mul_b0 #[bitsN a, bitsN half, bitsN (a * half), mulE a half]
   else lemma' `mul_b1 #[bitsN a, bitsN half, bitsN (a * half), bitsN (a * b), mulE a half, relE `adds [2 * (a * half), a] (a * b)]
 
-def refuse (lenv : Environment) (former : Name) (priv : List Name) (what : String) (goal pf : Lean.Expr) : IO Unit := do
-  let x ← ok s!"export forged ({what})" (exportTerm lenv (iface former) priv goal pf 60)
-  match PanZk.ZkLean.Prover.proveM x.env [] 60 [] x.proof x.goal with
-  | some _ => throw (IO.userError s!"ZkLean accepted {what}")
-  | none => IO.println s!"{what}: refused"
-
 def run (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let only := (args.dropWhile (· != "--only")).drop 1 |>.head?
@@ -183,10 +141,10 @@ def run (args : List String) : IO UInt32 := do
   -- The four statements for floors of `cap` units of `unit` lamports.
   let four := fun (unit cap amount share payments : Nat) => do
     let u := natE unit
-    return (← instanceOf lenv "fixed_admitted" #[u, natE amount, natE (cap - amount), natE cap, posN unit, posN amount, relE `adds [amount, cap - amount] cap],
-      ← instanceOf lenv "split_admitted" #[u, natE share, natE payments, natE cap, posN unit, posN share, posN payments, mulE share payments],
-      ← instanceOf lenv "over_admitted" #[u, natE cap, natE (cap + 1), posN unit, relE `succs [cap] (cap + 1)],
-      ← instanceOf lenv "dead_weak_admitted" #[u, natE cap])
+    return (← instanceOf lenv ns "fixed_admitted" #[u, natE amount, natE (cap - amount), natE cap, posN unit, posN amount, relE `adds [amount, cap - amount] cap],
+      ← instanceOf lenv ns "split_admitted" #[u, natE share, natE payments, natE cap, posN unit, posN share, posN payments, mulE share payments],
+      ← instanceOf lenv ns "over_admitted" #[u, natE cap, natE (cap + 1), posN unit, relE `succs [cap] (cap + 1)],
+      ← instanceOf lenv ns "dead_weak_admitted" #[u, natE cap])
   if only.isNone || only == some "refusals" then
     -- At small numbers: a search that finds no certificate tries every way there is.
     let (fixed, _, over, dead) ← four 1 1 1 1 1
@@ -194,33 +152,33 @@ def run (args : List String) : IO UInt32 := do
     let claim := fun (g : Lean.Expr) => g.appArg!.getAppArgs
     let of := fun (f vk : Lean.Expr) => Lean.Expr.app (.const strong []) (Lean.mkAppN (.const (ns ++ `Claim.mk) []) #[f, vk])
     let bad := of (claim fixed.1)[0]! (claim over.1)[1]!
-    refuse lenv strong priv "the other floor's proof offered for the circuit one lamport over" bad over.2
-    refuse lenv strong priv "the fixed circuit's proof offered for the circuit one lamport over" bad fixed.2
-    refuse lenv strong (weak :: priv) "the proof without liveness offered for the dead circuit"
+    refuse lenv (iface strong) priv "the other floor's proof offered for the circuit one lamport over" bad over.2
+    refuse lenv (iface strong) priv "the fixed circuit's proof offered for the circuit one lamport over" bad fixed.2
+    refuse lenv (iface strong) (weak :: priv) "the proof without liveness offered for the dead circuit"
       (of (claim dead.1)[0]! (claim dead.1)[1]!) dead.2
   let (fixed, split, over, dead) ← four unit cap amount share payments
   let (_, wide, _, _) ← four 1000000 5000000000 3000000000 1250000000 payments
   -- The amount `share * payments` in as many rows and in one, and back.
   let more := payments - 2
   let once := share * payments
-  let steps ← instanceOf lenv "steps_ratchets" (ns := ratchet)
+  let steps ← instanceOf lenv ratchet "steps_ratchets"
     #[natE unit, natE share, natE more, natE payments, natE once, rflAt payments, mulE share payments]
-  let regress ← instanceOf lenv "regress_weak" (ns := ratchet) #[natE unit, natE share, natE payments, natE once, mulE share payments]
+  let regress ← instanceOf lenv ratchet "regress_weak" #[natE unit, natE share, natE payments, natE once, mulE share payments]
   let ratchets := ratchet ++ `Ratchets
   let ratchetsWeak := ratchet ++ `WeakRatchets
   if only.isNone || only == some "refusals" then
-    let back ← instanceOf lenv "regress_weak" (ns := ratchet) #[natE 1, natE 1, natE 2, natE 2, rflAt 2]
-    refuse lenv ratchets (ratchetsWeak :: privRatchet) "the proof without costs offered for the way back"
+    let back ← instanceOf lenv ratchet "regress_weak" #[natE 1, natE 1, natE 2, natE 2, rflAt 2]
+    refuse lenv (iface ratchets) (ratchetsWeak :: privRatchet) "the proof without costs offered for the way back"
       (.app (.const ratchets []) back.1.appArg!) back.2
   -- A contract's circuit in four rows, two and one.
   let u := natE 1000000
-  let genesis ← instanceOf lenv "pay_admitted" (ns := ratchet)
+  let genesis ← instanceOf lenv ratchet "pay_admitted"
     #[u, natE share, natE payments, natE once, posN 1000000, posN share, posN payments, mulE share payments]
-  let fold := fun (s k t l : Nat) => instanceOf lenv "fold_ratchets" (ns := ratchet)
+  let fold := fun (s k t l : Nat) => instanceOf lenv ratchet "fold_ratchets"
     #[u, natE s, natE k, natE t, natE l, natE (k - l - 1), natE (s * k), rflAt k, mulE s k, mulE t l]
   let first ← fold share payments (2 * share) 2
   let second ← fold (2 * share) 2 once 1
-  let back ← instanceOf lenv "regress_weak" (ns := ratchet) #[u, natE share, natE payments, natE once, mulE share payments]
+  let back ← instanceOf lenv ratchet "regress_weak" #[u, natE share, natE payments, natE once, mulE share payments]
   let (_, _, bountyOver, _) ← four 1000000 once amount share payments
   let mut faces : List (Name × String × String) := []
   for (stem, former, goal, pf) in
@@ -239,8 +197,7 @@ def run (args : List String) : IO UInt32 := do
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
     IO.println s!"{stem}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words"
     put check s!"{out}/zklean_{stem}.zlwit" (zlwit f).toUTF8
-    put check s!"{out}/zklean_{stem}.zlpub"
-      (s!"ZLPUB 1\npubio {f.pubIo.size}" ++ String.join (f.pubIo.toList.map (fun v => s!" {v}")) ++ "\n").toUTF8
+    put check s!"{out}/zklean_{stem}.zlpub" (zlpub f).toUTF8
     let face := (zlface f (← idOf x former), zlnames x)
     match faces.find? (·.1 == former) with
     | some (_, seen) => unless seen == face do throw (IO.userError s!"{stem} does not share the interface prefix")

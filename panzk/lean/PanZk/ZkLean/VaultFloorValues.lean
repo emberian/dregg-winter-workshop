@@ -1,21 +1,23 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.ZkLean.KernelReps
 import PanZk.ZkLean.VaultFloorEnv
+import PanZk.ZkLean.KernelDen
 
 /-!
 # PanZk.ZkLean.VaultFloorValues — what the constants of `VaultAdmits`' environment stand for in a set model
 
-The inductive types of the statement (`FloorSpec`, `Wire`, `Gate`,
-`Gates`, `CircuitDesc`, `Claim`, `Bits` and `Nat`) are countable, so each is the set of numbers, by a code that every number is of one term
-(`Rep`). A constructor denotes Lean's, a definition denotes the Lean definition it was exported from, and a recursor computes as Lean's does.
-`FloorSpec`, `CircuitDesc` and `Claim` have projections (`Vals.fld`), and those of `And` are proofs. `PanZk.ZkLean.VaultFloorModel` proves that all this is what the declarations say.
+The inductive types of the statement (`Wire`, `Gate`, `Gates`, `FloorSpec`, `CircuitDesc`, `Claim`) are plain: each is described (`wireData` …)
+and is the set of numbers, by a code that every number is of one term (`wireCode`, `wireAt`). A constructor denotes Lean's, a definition
+denotes the Lean definition it was exported from, and a recursor is its description's. `FloorSpec`, `CircuitDesc` and `Claim` have projections
+(`Vals.fld`), and those of `And` are proofs. `PanZk.ZkLean.VaultFloorModel` proves that all this is what the declarations say.
 -/
 
 namespace PanZk.ZkLean.VaultFloorModel
 
-open PanZk.ZkLean PanZk.ZkLean.KernelModel PanZk.ZkLean.VaultFloorEnv
-open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc add mul wireVal gateSat gatesSat rowsSat CircuitSat)
-open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits num capOf Allows VaultSafe VaultLive VaultAdmits)
+open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.VaultFloorEnv PanZk.ZkLean.KernelData PanZk.ZkLean.KernelPreludeModel
+open PanZk.ZkLean.KernelModel hiding val entries constVal
+open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc mul wireVal gateSat gatesSat rowsSat CircuitSat)
+open PanZk.ZkLean.VaultFloor (FloorSpec Claim capOf Allows VaultSafe VaultLive VaultAdmits)
+open Rep
 
 set_option autoImplicit false
 
@@ -24,151 +26,146 @@ variable {N : Nat} {M : SetModel.{w} N}
 
 /-! ## Codes -/
 
-/-- `2 ^ a * (2 * b + 1) - 1`: every number is of one pair. -/
-def pr : Nat → Nat → Nat
-  | 0, b => 2 * b
-  | a + 1, b => 2 * pr a b + 1
-
-def unpr (n : Nat) : Nat × Nat :=
-  if h : n % 2 = 0 then (0, n / 2) else
-    have : n / 2 < n := by omega
-    ((unpr (n / 2)).1 + 1, (unpr (n / 2)).2)
-
-theorem unpr_pr : ∀ a b, unpr (pr a b) = (a, b)
-  | 0, b => by rw [pr, unpr]; simp
-  | a + 1, b => by
-    have h : (2 * pr a b + 1) / 2 = pr a b := by omega
-    rw [pr, unpr, dite_eq_right (by omega), h, unpr_pr a b]
-
-theorem pr_unpr (n : Nat) : pr (unpr n).1 (unpr n).2 = n := by
-  rw [unpr]
-  split
-  · show 2 * (n / 2) = n; omega
-  · have : n / 2 < n := by omega
-    show 2 * pr (unpr (n / 2)).1 (unpr (n / 2)).2 + 1 = n
-    rw [pr_unpr (n / 2)]; omega
-termination_by n
-
-theorem unpr_le (n : Nat) : (unpr n).2 ≤ n := by
-  rw [unpr]
-  split
-  · show n / 2 ≤ n; omega
-  · have : n / 2 < n := by omega
-    have := unpr_le (n / 2)
-    show (unpr (n / 2)).2 ≤ n
-    omega
-termination_by n
+def wireData : Data :=
+  ⟨iWire, iWireRec, 2, [(iWireInp, []), (iWireOut, []), (iWireWit, [.of iNat]), (iWireLit, [.of iNat])]⟩
 
 def wireCode : Wire → Nat
-  | .inp => 0
-  | .out => 1
-  | .wit i => 2 * i + 2
-  | .lit n => 2 * n + 3
+  | .inp => wireData.con 0 []
+  | .out => wireData.con 1 []
+  | .wit a => wireData.con 2 [a]
+  | .lit a => wireData.con 3 [a]
 
-def wireOf : Nat → Wire
-  | 0 => .inp
-  | 1 => .out
-  | n + 2 => if n % 2 = 0 then .wit (n / 2) else .lit (n / 2)
+def wireAlg : Nat → List Nat → List Wire → Wire
+  | 0, _, _ => .inp
+  | 1, _, _ => .out
+  | 2, [a], _ => .wit a
+  | 3, [a], _ => .lit a
+  | _, _, _ => .inp
 
-theorem wireOf_code (x : Wire) : wireOf (wireCode x) = x := by
-  cases x with
-  | inp => rfl
-  | out => rfl
-  | wit i => show (if 2 * i % 2 = 0 then Wire.wit (2 * i / 2) else _) = _; rw [ite_eq_left (by omega)]; congr 1; omega
-  | lit n => show (if (2 * n + 1) % 2 = 0 then _ else Wire.lit ((2 * n + 1) / 2)) = _; rw [ite_eq_right (by omega)]; congr 1; omega
+abbrev wireAt : Nat → Wire := wireData.fold rfl wireAlg
 
-theorem wireCode_of : ∀ n, wireCode (wireOf n) = n
-  | 0 => rfl
-  | 1 => rfl
-  | n + 2 => by
-    rw [wireOf]; split
-    · show 2 * (n / 2) + 2 = _; omega
-    · show 2 * (n / 2) + 3 = _; omega
+theorem wireAt_code (t : Wire) : wireAt (wireCode t) = t := by cases t <;> code_case
+
+theorem wire_surj : ∀ n, ∃ t, wireCode t = n :=
+  Data.ind_ctors (S := wireData) rfl
+    ⟨⟨.inp, rfl⟩,
+     ⟨.out, rfl⟩,
+     fun a => ⟨.wit a, rfl⟩,
+     fun a => ⟨.lit a, rfl⟩, trivial⟩
+
+noncomputable instance : Rep M Wire := .coded wireCode wireAt wireAt_code (enc_dec wireAt_code wire_surj)
+instance : IsCode M Wire wireCode := ⟨rfl, fun _ => rfl, wire_surj⟩
+
+def gateData : Data :=
+  ⟨iGate, iGateRec, 0, [(iGateMul, [.of iWire, .of iWire, .of iWire]), (iGateAdd, [.of iWire, .of iWire, .of iWire])]⟩
 
 def gateCode : Gate → Nat
-  | .mul a b c => 2 * pr (wireCode a) (pr (wireCode b) (wireCode c))
-  | .add a b c => 2 * pr (wireCode a) (pr (wireCode b) (wireCode c)) + 1
+  | .mul a b c => gateData.con 0 [wireCode a, wireCode b, wireCode c]
+  | .add a b c => gateData.con 1 [wireCode a, wireCode b, wireCode c]
 
-/-- The gate of kind `k` on the coded wires. -/
-def gateAt (k : Nat) (q : Nat × Nat) : Gate :=
-  match k with
-  | 0 => .mul (wireOf q.1) (wireOf (unpr q.2).1) (wireOf (unpr q.2).2)
-  | _ => .add (wireOf q.1) (wireOf (unpr q.2).1) (wireOf (unpr q.2).2)
+def gateAlg : Nat → List Nat → List Gate → Gate
+  | 0, [a, b, c], _ => .mul (wireAt a) (wireAt b) (wireAt c)
+  | 1, [a, b, c], _ => .add (wireAt a) (wireAt b) (wireAt c)
+  | _, _, _ => .mul (wireAt 0) (wireAt 0) (wireAt 0)
 
-def gateOf (n : Nat) : Gate := gateAt (n % 2) (unpr (n / 2))
+abbrev gateAt : Nat → Gate := gateData.fold rfl gateAlg
 
-theorem gateOf_even (x : Nat) : gateOf (2 * x) = gateAt 0 (unpr x) := by
-  rw [gateOf, show 2 * x % 2 = 0 by omega, show 2 * x / 2 = x by omega]
+theorem gateAt_code (t : Gate) : gateAt (gateCode t) = t := by have := @wireAt_code; cases t <;> code_case
 
-theorem gateOf_odd (x : Nat) : gateOf (2 * x + 1) = gateAt 1 (unpr x) := by
-  rw [gateOf, show (2 * x + 1) % 2 = 1 by omega, show (2 * x + 1) / 2 = x by omega]
+theorem gate_surj : ∀ n, ∃ t, gateCode t = n :=
+  Data.ind_ctors (S := gateData) rfl
+    ⟨fun a b c => let ⟨a, ha⟩ := wire_surj a; let ⟨b, hb⟩ := wire_surj b; let ⟨c, hc⟩ := wire_surj c; ⟨.mul a b c, ha ▸ hb ▸ hc ▸ rfl⟩,
+     fun a b c => let ⟨a, ha⟩ := wire_surj a; let ⟨b, hb⟩ := wire_surj b; let ⟨c, hc⟩ := wire_surj c; ⟨.add a b c, ha ▸ hb ▸ hc ▸ rfl⟩, trivial⟩
 
-theorem gateOf_code (g : Gate) : gateOf (gateCode g) = g := by
-  cases g with
-  | mul a b c => rw [gateCode, gateOf_even]; simp only [gateAt, unpr_pr, wireOf_code]
-  | add a b c => rw [gateCode, gateOf_odd]; simp only [gateAt, unpr_pr, wireOf_code]
+noncomputable instance : Rep M Gate := .coded gateCode gateAt gateAt_code (enc_dec gateAt_code gate_surj)
+instance : IsCode M Gate gateCode := ⟨rfl, fun _ => rfl, gate_surj⟩
 
-theorem gateCode_of (n : Nat) : gateCode (gateOf n) = n := by
-  rcases Nat.mod_two_eq_zero_or_one n with h | h
-  · obtain ⟨x, rfl⟩ : ∃ x, n = 2 * x := ⟨n / 2, by omega⟩
-    rw [gateOf_even]; simp only [gateAt, gateCode, wireCode_of, pr_unpr]
-  · obtain ⟨x, rfl⟩ : ∃ x, n = 2 * x + 1 := ⟨n / 2, by omega⟩
-    rw [gateOf_odd]; simp only [gateAt, gateCode, wireCode_of, pr_unpr]
-
-def bitsCode : Bits → Nat
-  | .nil => 0
-  | .b0 b => 2 * bitsCode b + 1
-  | .b1 b => 2 * bitsCode b + 2
-
-def bitsAt : Nat → Bits
-  | 0 => .nil
-  | n + 1 => if n % 2 = 0 then .b0 (bitsAt (n / 2)) else .b1 (bitsAt (n / 2))
-
-theorem bitsAt_code : ∀ b, bitsAt (bitsCode b) = b
-  | .nil => by rw [bitsCode, bitsAt]
-  | .b0 b => by
-    rw [bitsCode, bitsAt, ite_eq_left (by omega), show 2 * bitsCode b / 2 = bitsCode b by omega, bitsAt_code b]
-  | .b1 b => by
-    rw [bitsCode, show 2 * bitsCode b + 2 = (2 * bitsCode b + 1) + 1 from rfl, bitsAt, ite_eq_right (by omega),
-      show (2 * bitsCode b + 1) / 2 = bitsCode b by omega, bitsAt_code b]
-
-theorem bitsCode_at (n : Nat) : bitsCode (bitsAt n) = n := by
-  match n with
-  | 0 => rw [bitsAt, bitsCode]
-  | n + 1 =>
-    have ih := bitsCode_at (n / 2)
-    rw [bitsAt]
-    split
-    · rw [bitsCode, ih]; omega
-    · rw [bitsCode, ih]; omega
-termination_by n
+def gatesData : Data :=
+  ⟨iGates, iGatesRec, 1, [(iGatesNil, []), (iGatesCons, [.of iGate, .self])]⟩
 
 def gatesCode : Gates → Nat
-  | .nil => 0
-  | .cons g gs => pr (gateCode g) (gatesCode gs) + 1
+  | .nil => gatesData.con 0 []
+  | .cons a b => gatesData.con 1 [gateCode a, gatesCode b]
 
-def gatesOf : Nat → Gates
-  | 0 => .nil
-  | n + 1 =>
-    have : (unpr n).2 < n + 1 := Nat.lt_succ_of_le (unpr_le n)
-    .cons (gateOf (unpr n).1) (gatesOf (unpr n).2)
+def gatesAlg : Nat → List Nat → List Gates → Gates
+  | 0, _, _ => .nil
+  | 1, [a, _], [b] => .cons (gateAt a) b
+  | _, _, _ => .nil
 
-theorem gatesOf_code : ∀ gs, gatesOf (gatesCode gs) = gs
-  | .nil => by rw [gatesCode, gatesOf]
-  | .cons g gs => by rw [gatesCode, gatesOf, unpr_pr, gateOf_code, gatesOf_code gs]
+abbrev gatesAt : Nat → Gates := gatesData.fold rfl gatesAlg
 
-theorem gatesCode_of (n : Nat) : gatesCode (gatesOf n) = n := by
-  match n with
-  | 0 => rw [gatesOf, gatesCode]
-  | n + 1 =>
-    have : (unpr n).2 < n + 1 := Nat.lt_succ_of_le (unpr_le n)
-    rw [gatesOf, gatesCode, gateCode_of, gatesCode_of (unpr n).2, pr_unpr]
-termination_by n
+theorem gatesAt_code (t : Gates) : gatesAt (gatesCode t) = t := by have := @gateAt_code; induction t <;> code_case
 
-noncomputable instance : Rep M Wire := .coded wireCode wireOf wireOf_code wireCode_of
-noncomputable instance : Rep M Gate := .coded gateCode gateOf gateOf_code gateCode_of
-noncomputable instance : Rep M Gates := .coded gatesCode gatesOf gatesOf_code gatesCode_of
-noncomputable instance : Rep M Bits := .coded bitsCode bitsAt bitsAt_code bitsCode_at
+theorem gates_surj : ∀ n, ∃ t, gatesCode t = n :=
+  Data.ind_ctors (S := gatesData) rfl
+    ⟨⟨.nil, rfl⟩,
+     fun a _ ⟨b, hb⟩ => let ⟨a, ha⟩ := gate_surj a; ⟨.cons a b, ha ▸ hb ▸ rfl⟩, trivial⟩
+
+noncomputable instance : Rep M Gates := .coded gatesCode gatesAt gatesAt_code (enc_dec gatesAt_code gates_surj)
+instance : IsCode M Gates gatesCode := ⟨rfl, fun _ => rfl, gates_surj⟩
+
+def floorSpecData : Data :=
+  ⟨iFloorSpec, iFloorSpecRec, 0, [(iFloorSpecMk, [.of iNat, .of iNat])]⟩
+
+def floorSpecCode : FloorSpec → Nat
+  | .mk a b => floorSpecData.con 0 [a, b]
+
+def floorSpecAlg : Nat → List Nat → List FloorSpec → FloorSpec
+  | 0, [a, b], _ => .mk a b
+  | _, _, _ => .mk 0 0
+
+abbrev floorSpecAt : Nat → FloorSpec := floorSpecData.fold rfl floorSpecAlg
+
+theorem floorSpecAt_code (t : FloorSpec) : floorSpecAt (floorSpecCode t) = t := by cases t <;> code_case
+
+theorem floorSpec_surj : ∀ n, ∃ t, floorSpecCode t = n :=
+  Data.ind_ctors (S := floorSpecData) rfl
+    ⟨fun a b => ⟨.mk a b, rfl⟩, trivial⟩
+
+noncomputable instance : Rep M FloorSpec := .coded floorSpecCode floorSpecAt floorSpecAt_code (enc_dec floorSpecAt_code floorSpec_surj)
+instance : IsCode M FloorSpec floorSpecCode := ⟨rfl, fun _ => rfl, floorSpec_surj⟩
+
+def circuitDescData : Data :=
+  ⟨iCircuitDesc, iCircuitDescRec, 0, [(iCircuitDescMk, [.of iNat, .of iGates])]⟩
+
+def circuitDescCode : CircuitDesc → Nat
+  | .mk a b => circuitDescData.con 0 [a, gatesCode b]
+
+def circuitDescAlg : Nat → List Nat → List CircuitDesc → CircuitDesc
+  | 0, [a, b], _ => .mk a (gatesAt b)
+  | _, _, _ => .mk 0 (gatesAt 0)
+
+abbrev circuitDescAt : Nat → CircuitDesc := circuitDescData.fold rfl circuitDescAlg
+
+theorem circuitDescAt_code (t : CircuitDesc) : circuitDescAt (circuitDescCode t) = t := by have := @gatesAt_code; cases t <;> code_case
+
+theorem circuitDesc_surj : ∀ n, ∃ t, circuitDescCode t = n :=
+  Data.ind_ctors (S := circuitDescData) rfl
+    ⟨fun a b => let ⟨b, hb⟩ := gates_surj b; ⟨.mk a b, hb ▸ rfl⟩, trivial⟩
+
+noncomputable instance : Rep M CircuitDesc := .coded circuitDescCode circuitDescAt circuitDescAt_code (enc_dec circuitDescAt_code circuitDesc_surj)
+instance : IsCode M CircuitDesc circuitDescCode := ⟨rfl, fun _ => rfl, circuitDesc_surj⟩
+
+def claimData : Data :=
+  ⟨iClaim, iClaimRec, 0, [(iClaimMk, [.of iFloorSpec, .of iCircuitDesc])]⟩
+
+def claimCode : Claim → Nat
+  | .mk a b => claimData.con 0 [floorSpecCode a, circuitDescCode b]
+
+def claimAlg : Nat → List Nat → List Claim → Claim
+  | 0, [a, b], _ => .mk (floorSpecAt a) (circuitDescAt b)
+  | _, _, _ => .mk (floorSpecAt 0) (circuitDescAt 0)
+
+abbrev claimAt : Nat → Claim := claimData.fold rfl claimAlg
+
+theorem claimAt_code (t : Claim) : claimAt (claimCode t) = t := by have := @floorSpecAt_code; have := @circuitDescAt_code; cases t <;> code_case
+
+theorem claim_surj : ∀ n, ∃ t, claimCode t = n :=
+  Data.ind_ctors (S := claimData) rfl
+    ⟨fun a b => let ⟨a, ha⟩ := floorSpec_surj a; let ⟨b, hb⟩ := circuitDesc_surj b; ⟨.mk a b, ha ▸ hb ▸ rfl⟩, trivial⟩
+
+noncomputable instance : Rep M Claim := .coded claimCode claimAt claimAt_code (enc_dec claimAt_code claim_surj)
+instance : IsCode M Claim claimCode := ⟨rfl, fun _ => rfl, claim_surj⟩
 
 /-- `T` is the pairs of an `A` and a `B`. -/
 class Pair (A B : outParam Type) (T : Type) where
@@ -183,135 +180,29 @@ instance : Pair Nat Nat FloorSpec := ⟨.mk, fun | .mk a _ => a, fun | .mk _ b =
 instance : Pair Nat Gates CircuitDesc := ⟨.mk, fun | .mk a _ => a, fun | .mk _ b => b, fun _ _ => rfl, fun _ _ => rfl, fun | .mk _ _ => rfl⟩
 instance : Pair FloorSpec CircuitDesc Claim := ⟨.mk, fun | .mk a _ => a, fun | .mk _ b => b, fun _ _ => rfl, fun _ _ => rfl, fun | .mk _ _ => rfl⟩
 
-/-- A pair of coded types is coded. -/
-@[reducible] noncomputable def pairRep {A B T : Type} [Pair A B T] (ea : A → Nat) (da : Nat → A) (eb : B → Nat) (db : Nat → B)
-    (h1 : ∀ a, da (ea a) = a) (h2 : ∀ n, ea (da n) = n) (h3 : ∀ b, db (eb b) = b) (h4 : ∀ n, eb (db n) = n) : Rep M T :=
-  .coded (fun t => pr (ea (Pair.fst t)) (eb (Pair.snd t))) (fun n => Pair.pair (da (unpr n).1) (db (unpr n).2))
-    (fun t => by simp only [unpr_pr, h1, h3, Pair.eta]) (fun n => by simp only [Pair.fst_pair, Pair.snd_pair, h2, h4, pr_unpr])
-
-def floorCode : FloorSpec → Nat := fun t => pr (id (Pair.fst t)) (id (Pair.snd t))
-def floorOf (n : Nat) : FloorSpec := Pair.pair (id (unpr n).1) (id (unpr n).2)
-def circuitCode : CircuitDesc → Nat := fun t => pr (id (Pair.fst t)) (gatesCode (Pair.snd t))
-def circuitOf (n : Nat) : CircuitDesc := Pair.pair (id (unpr n).1) (gatesOf (unpr n).2)
-
-noncomputable instance : Rep M FloorSpec := pairRep id id id id (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) fun _ => rfl
-noncomputable instance : Rep M CircuitDesc := pairRep id id gatesCode gatesOf (fun _ => rfl) (fun _ => rfl) gatesOf_code gatesCode_of
-noncomputable instance : Rep M Claim := pairRep floorCode floorOf circuitCode circuitOf
-  (fun t => by simp only [floorOf, floorCode, unpr_pr, id, Pair.eta]) (fun n => by simp only [floorOf, floorCode, id, Pair.fst_pair, Pair.snd_pair, pr_unpr])
-  (fun t => by simp only [circuitOf, circuitCode, unpr_pr, id, gatesOf_code, Pair.eta])
-  (fun n => by simp only [circuitOf, circuitCode, id, Pair.fst_pair, Pair.snd_pair, gatesCode_of, pr_unpr])
-
-open Rep
-
-/-! ## Recursors -/
-
-section Rec
-variable (M) (T : Type) [Rep M T]
-/-- Motives into `Sort u`. -/
-noncomputable abbrev Mot (u : Nat) : M.V := fam fun _ : T => M.U u
-end Rec
-
-/-- The motive `m` at `t`. -/
-noncomputable abbrev at' {T : Type} [Rep M T] (m : M.V) (t : T) : M.V := M.app m (c t)
-
-section Values
-variable {A B T : Type} [Rep M A] [Rep M B] [Rep M T] [Pair A B T]
-
-noncomputable abbrev pairMinor (T : Type) [Rep M T] [Pair A B T] (m : M.V) : M.V := fam fun a : A => fam fun b : B => at' m (Pair.pair a b : T)
-noncomputable def pairRec (T : Type) [Rep M T] [Pair A B T] (u : Nat) : Pt M :=
-  (M.lam (Mot M T u) fun m => M.lam (pairMinor T m) fun h => fn fun t : T => M.app (M.app h (c (Pair.fst t))) (c (Pair.snd t)),
-   M.pi (Mot M T u) fun m => M.pi (pairMinor T m) fun _ => fam fun t : T => at' m t)
-
-noncomputable abbrev succMinor (m : M.V) : M.V := fam fun n : Nat => M.pi (at' m n) fun _ => at' m (n + 1)
-noncomputable def natR (z s : M.V) (t : Nat) : M.V := Nat.rec z (fun n ih => M.app (M.app s (c n)) ih) t
-noncomputable def natRec (u : Nat) : Pt M :=
-  (M.lam (Mot M Nat u) fun m => M.lam (at' m 0) fun z => M.lam (succMinor m) fun s => fn (natR z s),
-   M.pi (Mot M Nat u) fun m => M.pi (at' m 0) fun _ => M.pi (succMinor m) fun _ => fam fun t : Nat => at' m t)
-
-noncomputable abbrev bitMinor (mk : Bits → Bits) (m : M.V) : M.V := fam fun b : Bits => M.pi (at' m b) fun _ => at' m (mk b)
-noncomputable def bitsR (z f g : M.V) (t : Bits) : M.V :=
-  Bits.rec z (fun b ih => M.app (M.app f (c b)) ih) (fun b ih => M.app (M.app g (c b)) ih) t
-noncomputable def bitsRec (u : Nat) : Pt M :=
-  (M.lam (Mot M Bits u) fun m => M.lam (at' m Bits.nil) fun z => M.lam (bitMinor .b0 m) fun f => M.lam (bitMinor .b1 m) fun g => fn (bitsR z f g),
-   M.pi (Mot M Bits u) fun m => M.pi (at' m Bits.nil) fun _ => M.pi (bitMinor .b0 m) fun _ => M.pi (bitMinor .b1 m) fun _ => fam fun t : Bits => at' m t)
-
-noncomputable abbrev consMinor (m : M.V) : M.V := fam fun g : Gate => fam fun gs : Gates => M.pi (at' m gs) fun _ => at' m (Gates.cons g gs)
-noncomputable def gatesR (z s : M.V) (t : Gates) : M.V := Gates.rec z (fun g gs ih => M.app (M.app (M.app s (c g)) (c gs)) ih) t
-noncomputable def gatesRec (u : Nat) : Pt M :=
-  (M.lam (Mot M Gates u) fun m => M.lam (at' m Gates.nil) fun z => M.lam (consMinor m) fun s => fn (gatesR z s),
-   M.pi (Mot M Gates u) fun m => M.pi (at' m Gates.nil) fun _ => M.pi (consMinor m) fun _ => fam fun t : Gates => at' m t)
-
-noncomputable abbrev gateMinor (mk : Wire → Wire → Wire → Gate) (m : M.V) : M.V :=
-  fam fun a : Wire => fam fun b : Wire => fam fun d : Wire => at' m (mk a b d)
-noncomputable def gateR (f g : M.V) (t : Gate) : M.V :=
-  Gate.rec (fun a b d => M.app (M.app (M.app f (c a)) (c b)) (c d)) (fun a b d => M.app (M.app (M.app g (c a)) (c b)) (c d)) t
-noncomputable def gateRec (u : Nat) : Pt M :=
-  (M.lam (Mot M Gate u) fun m => M.lam (gateMinor .mul m) fun f => M.lam (gateMinor .add m) fun g => fn (gateR f g),
-   M.pi (Mot M Gate u) fun m => M.pi (gateMinor .mul m) fun _ => M.pi (gateMinor .add m) fun _ => fam fun t : Gate => at' m t)
-
-noncomputable abbrev wireMinor (mk : Nat → Wire) (m : M.V) : M.V := fam fun n : Nat => at' m (mk n)
-noncomputable def wireR (i o f g : M.V) (t : Wire) : M.V := Wire.rec i o (fun n => M.app f (c n)) (fun n => M.app g (c n)) t
-noncomputable def wireRec (u : Nat) : Pt M :=
-  (M.lam (Mot M Wire u) fun m => M.lam (at' m Wire.inp) fun i => M.lam (at' m Wire.out) fun o => M.lam (wireMinor .wit m) fun f =>
-      M.lam (wireMinor .lit m) fun g => fn (wireR i o f g),
-   M.pi (Mot M Wire u) fun m => M.pi (at' m Wire.inp) fun _ => M.pi (at' m Wire.out) fun _ => M.pi (wireMinor .wit m) fun _ =>
-      M.pi (wireMinor .lit m) fun _ => fam fun t : Wire => at' m t)
-
-/-- `And` of any two elements of `U 0`. -/
-noncomputable def andv (p q : M.V) : M.V := c (p = M.tr ∧ q = M.tr)
-noncomputable def andRec (u : Nat) : Pt M :=
-  (M.lam (M.U 0) fun p => M.lam (M.U 0) fun q => M.lam (M.pi (andv p q) fun _ => M.U u) fun m =>
-      M.lam (M.pi p fun _ => M.pi q fun _ => M.app m M.pt) fun h => M.lam (andv p q) fun _ => M.app (M.app h M.pt) M.pt,
-   M.pi (M.U 0) fun p => M.pi (M.U 0) fun q => M.pi (M.pi (andv p q) fun _ => M.U u) fun m =>
-      M.pi (M.pi p fun _ => M.pi q fun _ => M.app m M.pt) fun _ => M.pi (andv p q) fun t => M.app m t)
-noncomputable def trueRec (u : Nat) : Pt M :=
-  (M.lam (M.pi M.tr fun _ => M.U u) fun m => M.lam (M.app m M.pt) fun h => M.lam M.tr fun _ => h,
-   M.pi (M.pi M.tr fun _ => M.U u) fun m => M.pi (M.app m M.pt) fun _ => M.pi M.tr fun t => M.app m t)
-end Values
-
 /-! ## The constants -/
-
-variable (M) in
-/-- An element of a type, as the value of a constant. -/
-noncomputable abbrev lean {T : Type} [Rep M T] (t : T) : Pt M := (c t, D T)
 
 variable (M) in
 noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   match i with
-  | iEq => KernelModel.constVal M 10 ns
-  | iEqRec => KernelModel.constVal M 12 ns
-  | iExists => KernelModel.constVal M 30 ns
-  | iAnd => (M.lam (M.U 0) fun p => M.lam (M.U 0) fun q => andv p q, M.pi (M.U 0) fun _ => M.pi (M.U 0) fun _ => M.U 0)
-  | iAndRec => andRec (ns.getD 0 0)
-  | iTrue => lean M True
-  | iTrueRec => trueRec (ns.getD 0 0)
-  | iNat | iBits | iClaim | iFloorSpec | iCircuitDesc | iGates | iGate | iWire => (M.nat, M.U 1)
-  | iNatZero => lean M 0
-  | iNatSucc => lean M Nat.succ
-  | iNatRec => natRec (ns.getD 0 0)
-  | iBitsNil => lean M Bits.nil
-  | iBitsB0 => lean M Bits.b0
-  | iBitsB1 => lean M Bits.b1
-  | iBitsRec => bitsRec (ns.getD 0 0)
-  | iNum => lean M num
+  | iClaim | iFloorSpec | iCircuitDesc | iGates | iGate | iWire => (M.nat, M.U 1)
   | iClaimMk => lean M Claim.mk
-  | iClaimRec => pairRec Claim (ns.getD 0 0)
+  | iClaimRec => claimData.recV rfl (ns.getD 0 0)
   | iFloorSpecMk => lean M FloorSpec.mk
-  | iFloorSpecRec => pairRec FloorSpec (ns.getD 0 0)
+  | iFloorSpecRec => floorSpecData.recV rfl (ns.getD 0 0)
   | iCircuitDescMk => lean M CircuitDesc.mk
-  | iCircuitDescRec => pairRec CircuitDesc (ns.getD 0 0)
+  | iCircuitDescRec => circuitDescData.recV rfl (ns.getD 0 0)
   | iGatesNil => lean M Gates.nil
   | iGatesCons => lean M Gates.cons
-  | iGatesRec => gatesRec (ns.getD 0 0)
+  | iGatesRec => gatesData.recV rfl (ns.getD 0 0)
   | iGateMul => lean M Gate.mul
   | iGateAdd => lean M Gate.add
-  | iGateRec => gateRec (ns.getD 0 0)
+  | iGateRec => gateData.recV rfl (ns.getD 0 0)
   | iWireInp => lean M Wire.inp
   | iWireOut => lean M Wire.out
   | iWireWit => lean M Wire.wit
   | iWireLit => lean M Wire.lit
-  | iWireRec => wireRec (ns.getD 0 0)
-  | iAdd => lean M add
+  | iWireRec => wireData.recV rfl (ns.getD 0 0)
   | iMul => lean M mul
   | iWireVal => lean M wireVal
   | iGateSat => lean M gateSat
@@ -323,7 +214,7 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iVaultSafe => lean M VaultSafe
   | iVaultLive => lean M VaultLive
   | iVaultAdmits => lean M VaultAdmits
-  | _ => (M.pt, M.tr)
+  | _ => preludeVal M i ns
 
 /-- A field of a structure of the statement. -/
 noncomputable def field (s i : Nat) (x : M.V) : M.V :=
@@ -342,5 +233,11 @@ noncomputable def val : Vals M where
   dom := fun s => if s = iFloorSpec ∨ s = iCircuitDesc ∨ s = iClaim then M.nat else M.fa
   fld := field
   fty := fun _ _ => M.nat
+
+instance : HasPrelude (val M) where
+  val i ns h := match i, h with
+    | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ | 12, _
+    | 13, _ | 14, _ | 15, _ | 16, _ | 17, _ | 18, _ | 19, _ | 20, _ | 21, _ | 22, _ | 23, _ | 24, _ | 25, _ => rfl
+    | i + 26, h => absurd h (by omega)
 
 end PanZk.ZkLean.VaultFloorModel
