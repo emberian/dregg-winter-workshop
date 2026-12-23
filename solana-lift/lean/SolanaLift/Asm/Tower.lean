@@ -174,7 +174,11 @@ def prod (cookFn mulFn : Nat) : Code :=
 
 /-- `eqTable`: at `r1` the `2^n` values of `prod (1 + x_i + b_i)`, by the bits of the index, for the `n > 0` elements
 at `r2`, `n` in `r3`. Each coordinate is prepared once and doubles the table: the value `v` at `i` becomes `v + x v`,
-and `x v` is that at `i + 2^k`. -/
+and `x v` is that at `i + 2^k`.
+
+Its theorem is owed: that the value at `i` is the product, over the coordinates, of `x_k` where bit `k` of `i` is set
+and of `1 + x_k` where it is not. `cook_exec` and `mul_exec` say which bytes they change, which is what its two loops
+need of them. -/
 def eqTable (cookFn mulFn : Nat) : Code :=
   -- `r6` the table, `r7` the coordinate, `r8` the bytes made, `r9` the coordinates left
   .seq [mov r6 r1, mov r7 r2, mov r9 r3,
@@ -189,7 +193,9 @@ def eqTable (cookFn mulFn : Nat) : Code :=
          [.alu64Reg .sub r6 r8, add r8 r8, ld64 r7 fp (-168), ld64 r9 fp (-176), addi r7 24, addi r9 (-1)])
     ⟨.ne, r9, .imm 0⟩
 
-/-! ## A program that runs them, to be measured -/
+/-! ## A program that runs them, to be measured
+
+`bench` is how the functions above are timed beside a compiled program; nothing is proved of it. -/
 
 /-- The account's data in the serialized input of an instruction with one account. -/
 def dataAt : Int32 := 0x60
