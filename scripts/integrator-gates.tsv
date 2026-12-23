@@ -420,6 +420,7 @@ gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_t
 bott3-chain-gpu	dsig-vulkan	test:binpcs_differential	-	chain_openings bin_merkle_addressed	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 bott3-chain-gpu	dsig-vulkan	test:pow_elim_pointerlink_differential	-	turboshake_pow_grind	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 bott3-chain-gpu	dsig-vulkan	test:differential	-	keccak_gkr	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+bott3-chain-gpu	panzk-zkvm	test:vulkan_solana_squared	vulkan	a_small_batch a_hiding_batch a_batch_of_a_hundred	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1 --nocapture
 ssq-192	dsig-keccak-gkr	lib	-	tests:: power:: tail::	light	-	-
 ssq-192	dsig-slab	lib	-	adjacent_link::tests::the_link_runs_over_192_bits_as_over_320 keccak::sponge_tests::	light	-	-
 ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_batch_is_proved_over_192_bits sem_vm::tests::perm_chain_proves_and_refuses_lies_at_the_new_checks	light	-	-

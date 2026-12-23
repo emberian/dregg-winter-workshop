@@ -1312,6 +1312,11 @@ impl ServiceZerocheckWords {
         Ok((Self { client: client.clone(), id, rows: lanes << row_vars }, ms))
     }
 
+    /// Rows of a side.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// [`ZerocheckWords::download`] from the service's device.
     pub fn download(&self) -> Result<Vec<u64>, Error> {
         let id = self.id;

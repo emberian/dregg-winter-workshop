@@ -68,6 +68,9 @@ pub struct GpuScopeStats {
     /// Outer-zerocheck regions whose dense rounds ran on the GPU, and their kernel time.
     pub zerocheck_regions: usize,
     pub zerocheck_gpu_kernel_ms: f64,
+    /// Sum-checks and zerocheck regions with a table longer than any buffer of the device ([`device_holds`]): the
+    /// host ran them.
+    pub tables_too_long: usize,
     /// Regions whose rows the device evaluated from the resident table, and segments whose lanes it folded.
     pub lane_row_regions: usize,
     pub lane_folds: usize,
@@ -171,7 +174,23 @@ struct Backend {
     auto: bool,
 }
 
+/// Whether one buffer of the device holds `elems` elements of the wider field. It is asked before any work on them
+/// starts; what does not fit is the host's from beginning to end, and nothing returns there after an error.
+fn device_holds(client: &GpuClient, elems: usize) -> bool {
+    elems as u64 * dsig_binfield::BIN_EXT_BYTES as u64 <= client.info().max_storage_buffer_range as u64
+}
+
+/// The device a sum-check over `rows` rows runs on here: a scope's, or automatic dispatch's.
 fn backend_for(rows: usize) -> Option<Backend> {
+    let backend = attached(rows)?;
+    let holds = device_holds(&backend.client, rows);
+    if !holds {
+        record(|s| s.tables_too_long += 1);
+    }
+    holds.then_some(backend)
+}
+
+fn attached(rows: usize) -> Option<Backend> {
     let scoped = ACTIVE_GPU.with(|slot| {
         slot.borrow().as_ref().map(|s| Backend { client: s.client.clone(), tail_threshold: s.tail_threshold, auto: false })
     });
@@ -186,7 +205,7 @@ fn backend_for(rows: usize) -> Option<Backend> {
 
 /// Whether a sum-check over `rows` rows starts on a device here ([`backend_for`]).
 pub(crate) fn takes_table(rows: usize) -> bool {
-    backend_for(rows).is_some()
+    attached(rows).is_some_and(|b| device_holds(&b.client, rows))
 }
 
 pub(crate) fn record_cpu_fallback() {
@@ -555,6 +574,9 @@ pub(crate) fn maybe_lane_rows(
     rows: impl FnOnce() -> Option<dsig_vulkan::zerocheck::LaneRows>,
 ) -> Option<ServiceZerocheckWords> {
     let client = scoped_client()?;
+    if !device_holds(&client, 3 * (lanes << row_vars)) {
+        return None;
+    }
     let range = resident_range(seg)?;
     let (words, ms) = ServiceZerocheckWords::from_lanes(&client, range.words(), rows()?, lane_stride, lanes, row_vars)
         .unwrap_or_else(|e| panic!("Vulkan lane rows failed inside try_with_gpu scope: {e}"));
@@ -603,6 +625,12 @@ pub(crate) fn maybe_start_zerocheck_words<E: ChallengeField>(
         return None;
     }
     let client = scoped_client()?;
+    // The three sides are one buffer.
+    if !device_holds(&client, 3 * words.as_ref().map_or(a.len(), ServiceZerocheckWords::rows)) {
+        assert!(!a.is_empty(), "rows evaluated on the device have tables that fit it");
+        record(|s| s.tables_too_long += 1);
+        return None;
+    }
     let session = match words {
         Some(words) => words.start(eq6),
         None => ServiceZerocheck::start_words(&client, a, b, c, eq6),

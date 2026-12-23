@@ -41,6 +41,9 @@ use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, S
 use panzk_zkvm::solana_squared::{Action, Deposit, Digest, Evidence, NATIVE, solana_key};
 use solana_program_runtime::solana_sbpf::{elf::Executable, program::BuiltinProgram, vm::Config};
 
+// The provers' tables from one pool, as the `solana_squared` program has them (`dsig_field::huge_alloc`).
+dsig_field::huge_pages_allocator!();
+
 fn row(name: impl std::fmt::Display, value: impl std::fmt::Debug) {
     println!("{name}\t{value:?}");
 }

@@ -17,13 +17,14 @@ use panzk_zkvm::solana_squared::lifecycle;
 // The provers' tables on huge pages, all from one pool (`dsig_field::huge_alloc`).
 dsig_field::huge_pages_allocator!();
 
-const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [--root DIR] [--program SO] [--certs DIR]
+const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [--gpu] [--root DIR] [--program SO] [--certs DIR]
 
   demo          an instance's life: deposit, transfers, a post-quantum wallet, a child under a language
                 model's gate, settlement by committee and by proof on L1, exits, a light client
   self-upgrade  a treasury replaces its own verifier key by a .zolean proof; the upgrades that must fail do
   slash-demo    the court on L1 takes an operator's bond for equivocation and for a lapsed lease
 
+  --gpu         prove on the Vulkan device (a build with --features vulkan); a device that fails ends the run
   --root DIR    the workshop's checkout (default: WORKSHOP_ROOT, or where this was built)
   --program SO  the L1 program (default: DSIG_SOLANA_SBF_SO, or dsig-solana-sbf's target/deploy)
   --certs DIR   where .zolean certificates are kept once made (default: ROOT/target/solana-squared-certs)";
@@ -32,16 +33,21 @@ struct Options {
     root: PathBuf,
     program: PathBuf,
     certs: PathBuf,
+    gpu: bool,
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
-    let (mut root, mut program, mut certs) = (None, None, None);
+    let (mut root, mut program, mut certs, mut gpu) = (None, None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--root" => &mut root,
             "--program" => &mut program,
             "--certs" => &mut certs,
+            "--gpu" => {
+                gpu = true;
+                continue;
+            }
             _ => return Err(format!("{a}: not an option\n{USAGE}")),
         };
         *slot = Some(PathBuf::from(it.next().ok_or_else(|| format!("{a} needs a value"))?));
@@ -51,7 +57,23 @@ fn options(args: &[String]) -> Result<Options, String> {
     let program =
         program.or_else(|| env("DSIG_SOLANA_SBF_SO")).unwrap_or_else(|| root.join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"));
     let certs = certs.unwrap_or_else(|| root.join("target/solana-squared-certs"));
-    Ok(Options { root, program, certs })
+    Ok(Options { root, program, certs, gpu })
+}
+
+/// `f` with every proof of this thread made on the Vulkan device.
+#[cfg(feature = "vulkan")]
+fn on_the_device(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use dsig_slab::gpu::{GpuService, try_with_gpu};
+    let device = GpuService::start().map_err(|e| format!("--gpu: {e}"))?;
+    println!("proving on {}", device.info().name);
+    let (r, stats) = try_with_gpu(&device.client(), f).map_err(|e| format!("--gpu: {e:?}"))?;
+    println!("{} tables committed and {} opened on the device", stats.binpcs_commits, stats.binpcs_opens);
+    r
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn on_the_device(_: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    Err("--gpu needs a build with --features vulkan".into())
 }
 
 fn say(s: &str) {
@@ -144,11 +166,12 @@ fn main() -> ExitCode {
         let o = options(&args[1..])?;
         let so = std::fs::read(&o.program)
             .map_err(|e| format!("{}: {e} (cargo build-sbf --arch v3 in dsig-v2/crates/dsig-solana-sbf)", o.program.display()))?;
-        match command {
+        let run = || match command {
             "demo" => demo(&so, &o.root),
             "self-upgrade" => upgrade(&so, &o),
             _ => slash(&so),
-        }
+        };
+        if o.gpu { on_the_device(run) } else { run() }
     };
     match run() {
         Ok(()) => {
