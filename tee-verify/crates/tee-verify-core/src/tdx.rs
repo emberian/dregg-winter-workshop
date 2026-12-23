@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Intel TDX DCAP v4 attestation quote verifier.
-//!
-//! Supports two honest modes sharing the same fail-closed invariants:
+//! Intel TDX DCAP attestation quote verifier, in two modes:
 //!
 //! 1. **Full DCAP collateral verification ([`TdxVerifier`], backed by `dcap-qvl`):**
-//!    - Verifies quote version 4, attestation key type ECDSA-P256, `TEE_TYPE_TDX` (`0x81`), and
+//!    - Verifies quote version 4 or 5, attestation key type ECDSA-P256, `TEE_TYPE_TDX` (`0x81`), and
 //!      refuses debug TDs (`TD_ATTRIBUTES.DEBUG == 1`) unless explicitly permitted.
 //!    - Defense-in-depth root pin asserting the quote's PCK certificate chain roots at the
 //!      embedded `Intel SGX Root CA` (`44A0196B...`).
@@ -17,7 +15,7 @@
 //! 2. **Chain-only cryptographic verification ([`verify_tdx_chain_only`]):**
 //!    - Used when verifying against custom/test anchors or offline real quotes without PCCS
 //!      collateral (refused if [`crate::VerifyPolicy::require_tdx_collateral`] is set).
-//!    - Verifies quote header, TD debug bit, PCK X.509 chain to pinned anchors, any configured
+//!    - Verifies quote version 4, its header, TD debug bit, PCK X.509 chain to pinned anchors, any configured
 //!      Intel DER CRLs, PCK leaf ECDSA-P256 signature over the 384-byte QE report, the QE's
 //!      identity (Intel `TD_QE` `MRSIGNER`, `ISVPRODID = 2`, `ATTRIBUTES.DEBUG` clear), SHA-256
 //!      binding of `AK || qe_auth` in `QE_REPORT.REPORTDATA`, and AK ECDSA-P256 signature over
@@ -26,7 +24,7 @@
 //!      `PROVISIONKEY`, so without it a host-chosen (or debug-mode) enclave could certify its own
 //!      attestation key and forge TD quotes. Full collateral mode gets the same check from
 //!      Intel's signed QE identity.
-//!    - Extracts FMSPC from the PCK leaf SGX extension when present and honestly reports
+//!    - Extracts FMSPC from the PCK leaf SGX extension when present and reports
 //!      `TcbStatus::CollateralNotProvided`.
 
 use std::collections::BTreeSet;
@@ -257,7 +255,7 @@ pub struct TdxVerifiedReport {
     pub status: String,
     /// Intel advisory IDs attached to the DCAP TCB status.
     pub advisory_ids: Vec<String>,
-    /// Honest platform TCB evaluation outcome.
+    /// Outcome of the platform TCB evaluation.
     pub tcb: TcbStatus,
     /// TD 1.5 `MR_SERVICETD` (`None` for TD 1.0).
     pub mr_servicetd: Option<[u8; MR_LEN]>,
@@ -357,6 +355,19 @@ pub(crate) fn verify_intel_crls_for_quote(
         .raw_cert_chain()
         .map_err(|e| TdxError::CertChain(format!("PCK cert chain (cert_type 5): {e}")))?;
     let chain_der = pem_certs(cert_chain_pem).map_err(TdxError::CertChain)?;
+    verify_pck_chain_crls(&chain_der, crls, at_unix, require_crl)
+}
+
+/// Verify Intel DER CRLs against the certificates of a PCK chain (leaf first, root last).
+fn verify_pck_chain_crls(
+    chain_der: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    at_unix: i64,
+    require_crl: bool,
+) -> Result<(), TdxError> {
+    if crls.is_empty() && !require_crl {
+        return Ok(());
+    }
     let at = ASN1Time::from_timestamp(at_unix)
         .map_err(|e| TdxError::Parse(format!("verification time: {e}")))?;
     let parsed: Vec<_> = chain_der
@@ -565,11 +576,24 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 /// `at_unix`, any configured
 /// DER CRLs in `crls`, QE report ECDSA-P256 signature under the PCK leaf, SHA-256 attestation key
 /// binding in `QE_REPORT.REPORTDATA`, and quote ECDSA-P256 signature under the attestation key.
-/// Honestly returns `TcbStatus::CollateralNotProvided`.
+/// The report's status is `TcbStatus::CollateralNotProvided`.
 pub fn verify_tdx_chain_only(
     quote: &[u8],
     anchors: &[Vec<u8>],
     crls: &[Vec<u8>],
+    allow_debug: bool,
+    at_unix: i64,
+) -> Result<TdxVerifiedReport, TdxError> {
+    verify_tdx_chain(quote, anchors, crls, false, allow_debug, at_unix)
+}
+
+/// [`verify_tdx_chain_only`], refusing unless `crls` cover the PCK CA and the PCK leaf when
+/// `require_crl` is set.
+pub(crate) fn verify_tdx_chain(
+    quote: &[u8],
+    anchors: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    require_crl: bool,
     allow_debug: bool,
     at_unix: i64,
 ) -> Result<TdxVerifiedReport, TdxError> {
@@ -655,32 +679,7 @@ pub fn verify_tdx_chain_only(
         }
     })?;
 
-    // Check any configured Intel DER CRLs against the verified PCK chain.
-    if !crls.is_empty() {
-        let at = ASN1Time::from_timestamp(at_unix)
-            .map_err(|e| TdxError::Parse(format!("verification time: {e}")))?;
-        let parsed: Vec<_> = chain_der
-            .iter()
-            .map(|d| parse_cert(d))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(TdxError::CertChain)?;
-        let named: Vec<(&'static str, _)> = parsed
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let name = if i == 0 {
-                    "PCK leaf"
-                } else if i + 1 == parsed.len() {
-                    "Intel Root CA"
-                } else {
-                    "Intel PCK CA"
-                };
-                (name, c)
-            })
-            .collect();
-        x509_chain::verify_crls_against_chain(crls, &named, at, false)
-            .map_err(map_crl_error)?;
-    }
+    verify_pck_chain_crls(&chain_der, crls, at_unix, require_crl)?;
 
     let pck = parse_cert(&chain_der[0]).map_err(TdxError::CertChain)?;
     x509_chain::check_end_entity_signing_leaf(&pck).map_err(TdxError::CertChain)?;

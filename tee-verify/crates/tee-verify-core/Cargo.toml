@@ -1,6 +1,6 @@
 [package]
 name = "tee-verify-core"
-description = "Canonical multi-vendor hardware TEE attestation verifier (AMD SEV-SNP, Intel TDX DCAP v4, AWS Nitro Enclaves)"
+description = "TEE attestation verifier: AMD SEV-SNP, Intel TDX DCAP, AWS Nitro Enclaves"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ publish = false
 [features]
 default = []
 # Enables synthetic X.509 PKI and mock hardware evidence generation via `rcgen`.
-# NEVER enable in production: synthetic evidence proves nothing about real hardware.
+# Not for production: synthetic evidence proves nothing about real hardware.
 insecure-synthetic-pki = ["dep:rcgen"]
 
 [dependencies]
@@ -34,7 +34,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 x509-parser = "0.16"
 
-# Strictly non-default optional dependencies
+# Optional dependencies
 rcgen = { version = "0.14", optional = true }
 
 [dev-dependencies]

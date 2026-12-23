@@ -6,7 +6,8 @@
 //! - Captured real Intel TDX DCAP v4 quote (`chutes_tdx_quote.bin`)
 //! - Real Intel TDX DCAP v4 UpToDate and OutOfDate quotes + Intel PCS collateral (MIT-licensed
 //!   vectors from Phala-Network/dcap-qvl)
-//! - Real AMD KDS Milan, Genoa, and Turin ARK/ASK cert chains and RSA-PSS-SHA384 CRLs
+//! - Real AMD KDS Milan, Genoa, and Turin ARK/ASK cert chains (their CRLs are tested in
+//!   `snp_chain`)
 
 use tee_verify_core::{
     check_pck_chain_roots_at_pinned, verify_evidence, verify_evidence_with_policy,
@@ -133,7 +134,7 @@ fn real_tdx_v4_full_dcap_collateral_uptodate_and_outdated_enforcement() {
     assert_eq!(rep.tcb, TcbStatus::MetPolicy);
     assert!(rep.fmspc.is_some(), "FMSPC extracted from real PCK leaf");
 
-    // Also passes unified `verify_evidence_with_policy` under strict collateral policy!
+    // Also passes unified `verify_evidence_with_policy` under strict collateral policy.
     let anchors_ok = TrustAnchors::production()
         .with_tdx_collateral_json(REAL_TDX_UPTODATE_COLLATERAL)
         .expect("load signed UpToDate collateral JSON");
@@ -159,7 +160,7 @@ fn real_tdx_v4_full_dcap_collateral_uptodate_and_outdated_enforcement() {
     .unwrap_err();
     assert!(matches!(err, VerifyError::TcbBelowPolicy(_)), "got {err:?}");
 
-    // Tampering TCB info signature in collateral must fail closed!
+    // Tampering TCB info signature in collateral must fail closed.
     let mut bad_col = col_ok;
     bad_col.tcb_info_signature[0] ^= 0xFF;
     assert!(TdxVerifier::new(bad_col)

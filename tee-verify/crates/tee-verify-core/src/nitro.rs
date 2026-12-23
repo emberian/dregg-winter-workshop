@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! AWS Nitro Enclaves attestation document verifier (`COSE_Sign1` / ES384 + X.509 chain).
 //!
-//! Verifies genuine AWS Nitro Security Module (NSM) CBOR `COSE_Sign1` attestation documents
+//! Verifies AWS Nitro Security Module (NSM) CBOR `COSE_Sign1` attestation documents
 //! against the pinned **AWS Nitro Enclaves Root G1** certificate (or explicit caller-supplied
 //! anchors):
 //!
@@ -19,7 +19,7 @@
 //!    certificate's P-384 public key.
 //! 5. Enforces fail-closed wall-clock freshness when a freshness window is configured.
 //! 6. Extracts `PCR0`, `PCR1`, `PCR2`, `folded_measurement = SHA-256(PCR0 || PCR1 || PCR2)`,
-//!    `user_data`, `nonce`, and `public_key`, honestly reporting `TcbStatus::NoPolicyOnPlatform`.
+//!    `user_data`, `nonce`, and `public_key`, reporting `TcbStatus::NoPolicyOnPlatform`.
 
 use std::collections::BTreeMap;
 

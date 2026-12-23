@@ -2,9 +2,8 @@
 //! Pure-Rust X.509 certificate-chain and CRL verification primitives.
 //!
 //! Dispatches signature verification explicitly by OID (fail-closed on any unsupported
-//! algorithm), covering every algorithm used by AMD SEV-SNP (RSASSA-PSS-SHA384), AWS Nitro
-//! Enclaves (ECDSA-P384-SHA384), Intel TDX DCAP (ECDSA-P256-SHA256), and standard RSA
-//! PKCS#1 v1.5 roots, without requiring native C/assembly crypto backends.
+//! algorithm): AMD SEV-SNP (RSASSA-PSS-SHA384), AWS Nitro Enclaves (ECDSA-P384-SHA384), Intel TDX
+//! DCAP (ECDSA-P256-SHA256), RSA PKCS#1 v1.5 and Ed25519.
 
 use sha2::{Sha256, Sha384, Sha512};
 use thiserror::Error;
@@ -900,15 +899,16 @@ pub fn crl_tbs_der(crl_der: &[u8]) -> Result<&[u8], String> {
 
 /// Verify a DER X.509 CRL against an already-verified certificate chain (leaf first, root last).
 ///
-/// Finds the CA certificate in `chain[1..]` whose subject equals `crl.issuer()`, verifies the
-/// CRL's signature under that CA's public key, enforces `thisUpdate <= at <= nextUpdate` (refusing
+/// Returns the positions in `chain` of the CAs that issued it: those whose subject is
+/// `crl.issuer()`, whose `KeyUsage` permits `cRLSign` and under whose key the CRL's signature
+/// verifies. At least one must. Enforces `thisUpdate <= at <= nextUpdate` (refusing
 /// missing or expired `nextUpdate`), and refuses if the immediate child certificate's serial
 /// appears on the CRL.
 pub fn verify_crl_against_chain(
     crl_der: &[u8],
     chain: &[(&'static str, &X509Certificate<'_>)],
     at: ASN1Time,
-) -> Result<(), CrlError> {
+) -> Result<Vec<usize>, CrlError> {
     let (rest, crl) =
         CertificateRevocationList::from_der(crl_der).map_err(|e| CrlError::Parse(e.to_string()))?;
     if !rest.is_empty() {
@@ -948,8 +948,8 @@ pub fn verify_crl_against_chain(
 
     let tbs = crl_tbs_der(crl_der).map_err(CrlError::Signature)?;
 
-    // Check every CA in chain[1..] whose subject equals crl.issuer() (not just the first DN hit).
-    let mut matched_any = false;
+    // Two CAs of a chain may share a name, so a name match alone does not make a CA the issuer.
+    let mut issuers = Vec::new();
     let mut last_sig_err: Option<String> = None;
     for i in 1..chain.len() {
         if crl.issuer() != chain[i].1.subject() {
@@ -960,14 +960,12 @@ pub fn verify_crl_against_chain(
         let subject_name = chain[i - 1].0;
         match issuer.key_usage() {
             Ok(Some(ku)) if !ku.value.crl_sign() => {
-                return Err(CrlError::Signature(
-                    "CRL issuer KeyUsage does not permit cRLSign".into(),
-                ));
+                last_sig_err = Some("CRL issuer KeyUsage does not permit cRLSign".into());
+                continue;
             }
             Err(e) => {
-                return Err(CrlError::Signature(format!(
-                    "malformed CRL issuer KeyUsage extension: {e}"
-                )));
+                last_sig_err = Some(format!("malformed CRL issuer KeyUsage extension: {e}"));
+                continue;
             }
             _ => {}
         }
@@ -978,7 +976,7 @@ pub fn verify_crl_against_chain(
             crl.signature_value.data.as_ref(),
         ) {
             Ok(()) => {
-                matched_any = true;
+                issuers.push(i);
                 if crl
                     .iter_revoked_certificates()
                     .any(|r| r.user_certificate == subject.serial)
@@ -991,19 +989,19 @@ pub fn verify_crl_against_chain(
             }
         }
     }
-    if !matched_any {
+    if issuers.is_empty() {
         return match last_sig_err {
             Some(e) => Err(CrlError::Signature(e)),
             None => Err(CrlError::IssuerUnknown),
         };
     }
-    Ok(())
+    Ok(issuers)
 }
 
 /// Verify a set of DER CRLs against an already-verified chain, optionally requiring complete
 /// revocation coverage for every non-root certificate. With `require_complete`, each issuer in
-/// `chain[1..]` must have issued at least one supplied CRL; consequently an ARK/root CRL alone
-/// cannot silently leave the VCEK/PCK leaf unchecked. Every supplied CRL is still fully checked
+/// `chain[1..]` must have signed at least one supplied CRL (a CRL that only carries its name does
+/// not count), so an ARK/root CRL alone cannot leave the VCEK/PCK leaf unchecked. Every supplied CRL is still fully checked
 /// for issuer signature, currency, supported scope, and immediate-child serial membership.
 pub fn verify_crls_against_chain(
     crls: &[Vec<u8>],
@@ -1014,31 +1012,16 @@ pub fn verify_crls_against_chain(
     if chain.is_empty() {
         return Err(CrlError::Parse("empty certificate chain".into()));
     }
+    let mut covered = vec![false; chain.len()];
     for crl in crls {
-        verify_crl_against_chain(crl, chain, at)?;
-    }
-    if !require_complete {
-        return Ok(());
-    }
-
-    let mut issuer_names = Vec::with_capacity(crls.len());
-    for der in crls {
-        let (rest, crl) = CertificateRevocationList::from_der(der)
-            .map_err(|e| CrlError::Parse(e.to_string()))?;
-        if !rest.is_empty() {
-            return Err(CrlError::Parse("trailing bytes after CRL".into()));
-        }
-        issuer_names.push(crl.issuer().as_raw().to_vec());
-    }
-    for i in 1..chain.len() {
-        let issuer = chain[i].1.subject().as_raw();
-        if !issuer_names.iter().any(|name| name.as_slice() == issuer) {
-            return Err(CrlError::Missing {
-                cert: chain[i - 1].0,
-            });
+        for i in verify_crl_against_chain(crl, chain, at)? {
+            covered[i] = true;
         }
     }
-    Ok(())
+    match (1..chain.len()).find(|&i| require_complete && !covered[i]) {
+        Some(i) => Err(CrlError::Missing { cert: chain[i - 1].0 }),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1309,5 +1292,61 @@ mod tests {
             |l| l.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![0x05, 0x00])),
         );
         server_auth(&non_crit, &root).expect("non-critical unknown extension");
+    }
+
+    /// A leaf under two CAs that share the name `twin`; `inner_signs_crls` is the inner CA's `cRLSign`.
+    /// Returns the chain (leaf first) and a CRL under each CA's key, inner then outer.
+    fn twin_named_chain(inner_signs_crls: bool, outer_revokes: &[u64]) -> ([Vec<u8>; 3], Vec<u8>, Vec<u8>) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber};
+        let ca = |serial: u64, usages: Vec<KeyUsagePurpose>| {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, "twin");
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p.key_usages = usages;
+            p.serial_number = Some(SerialNumber::from(serial));
+            p
+        };
+        let both = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let key = || KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let (outer_key, inner_key, leaf_key) = (key(), key(), key());
+        let outer = ca(1, both.clone());
+        let inner = ca(2, if inner_signs_crls { both } else { vec![KeyUsagePurpose::KeyCertSign] });
+        let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf.distinguished_name.push(DnType::CommonName, "leaf");
+        leaf.serial_number = Some(SerialNumber::from(3u64));
+        let chain = [
+            leaf.signed_by(&leaf_key, &Issuer::from_params(&inner, &inner_key)).unwrap().der().to_vec(),
+            inner.signed_by(&inner_key, &Issuer::from_params(&outer, &outer_key)).unwrap().der().to_vec(),
+            outer.self_signed(&outer_key).unwrap().der().to_vec(),
+        ];
+        // Both CRLs carry the same issuer name; `sign_crl` needs a `cRLSign` issuer to sign at all.
+        let signer = ca(9, vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign]);
+        let inner_crl = crate::synthetic::sign_crl(&signer, &inner_key, &[], 2090);
+        let outer_crl = crate::synthetic::sign_crl(&signer, &outer_key, outer_revokes, 2090);
+        (chain, inner_crl, outer_crl)
+    }
+
+    fn check_crls(chain: &[Vec<u8>; 3], crls: &[Vec<u8>]) -> Result<(), CrlError> {
+        let certs: Vec<_> = chain.iter().map(|d| parse_cert(d).unwrap()).collect();
+        let named = [("leaf", &certs[0]), ("inner", &certs[1]), ("outer", &certs[2])];
+        verify_crls_against_chain(crls, &named, ASN1Time::from_timestamp(1_800_000_000).unwrap(), true)
+    }
+
+    #[test]
+    fn a_crl_covers_the_ca_that_signed_it_and_no_other_of_its_name() {
+        let (chain, inner_crl, outer_crl) = twin_named_chain(true, &[]);
+        check_crls(&chain, &[inner_crl.clone(), outer_crl.clone()]).expect("a CRL from each CA");
+        // The outer CA's CRL names the inner CA too, and says nothing of the leaf.
+        assert!(matches!(check_crls(&chain, std::slice::from_ref(&outer_crl)), Err(CrlError::Missing { cert: "leaf" })));
+        assert!(matches!(check_crls(&chain, &[inner_crl]), Err(CrlError::Missing { cert: "inner" })));
+    }
+
+    #[test]
+    fn a_namesake_without_crl_sign_does_not_hide_the_issuer() {
+        // The inner CA may not sign CRLs. The outer one's is still read, and it revokes the inner CA.
+        let (chain, _, outer_crl) = twin_named_chain(false, &[2]);
+        assert!(matches!(check_crls(&chain, &[outer_crl]), Err(CrlError::Revoked { cert: "inner" })));
+        let (chain, inner_crl, _) = twin_named_chain(false, &[]);
+        assert!(matches!(check_crls(&chain, &[inner_crl]), Err(CrlError::Signature(_))));
     }
 }

@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Canonical standalone multi-vendor hardware TEE attestation verifier.
-//!
-//! Unifies verification for all three enclave vendors under one fail-closed, offline-capable
-//! core with real embedded vendor trust anchors:
+//! Verifies the attestation evidence of three TEE vendors offline, against embedded vendor roots:
 //!
 //! - **AMD SEV-SNP** ([`snp`], [`snp_chain`]): v2/v3/v4/v5 `1184 B` hardware reports, embedded
 //!   Milan/Genoa/Turin AMD KDS `ARK <- ASK <- VCEK` X.509 verification (RSASSA-PSS-SHA384),
 //!   VCEK AMD extension corroboration (`REPORTED_TCB`, `CHIP_ID`), launch policy enforcement
 //!   (no DEBUG, no MIGRATE_MA, VMPL, GUEST_SVN), and X.509 CRL revocation checks.
-//! - **Intel TDX DCAP v4** ([`tdx`]): ECDSA-P256 QE report signature, PCK X.509 chain to the
+//! - **Intel TDX DCAP** ([`tdx`]; v4 and v5 with collateral, v4 without): ECDSA-P256 QE report signature, PCK X.509 chain to the
 //!   pinned `Intel SGX Root CA`, full Intel DCAP collateral checks (`QuoteCollateralV3`: FMSPC,
-//!   TCB info, QE identity, PCK & Root CRLs via `dcap-qvl`), TD debug refusal, and TD 1.5
-//!   `MR_SERVICETD` pinning.
+//!   TCB info, QE identity, PCK & Root CRLs via `dcap-qvl`), TD debug refusal, and, with
+//!   collateral, `MR_SERVICETD` pinning for TD 1.5.
 //! - **AWS Nitro Enclaves** ([`nitro`]): CBOR `COSE_Sign1` ES384 (P-384) attestation documents,
 //!   X.509 chain to the pinned `AWS Nitro Enclaves Root G1`, PCR0/PCR1/PCR2 extraction,
 //!   `user_data`/`nonce`/`public_key` binding, and fail-closed wall-clock freshness.
 //!
-//! Synthetic X.509 PKI and mock evidence builders live strictly behind the non-default
-//! `insecure-synthetic-pki` feature (or `#[cfg(test)]`) and are never compiled into default
-//! production builds.
+//! Synthetic PKI and evidence for tests are behind the non-default `insecure-synthetic-pki` feature.
 
 pub mod nitro;
 pub mod snp;
@@ -169,22 +164,15 @@ pub fn verify_evidence_with_policy(
             } else if policy.require_tdx_collateral {
                 return Err(VerifyError::MissingCollateral);
             } else {
-                let rep = verify_tdx_chain_only(
+                tdx::verify_tdx_chain(
                     quote,
                     roots,
                     &anchors.intel_crls,
+                    policy.require_crl,
                     policy.tdx_allow_debug,
                     time.now_unix,
                 )
-                .map_err(map_tdx_err)?;
-                tdx::verify_intel_crls_for_quote(
-                    quote,
-                    &anchors.intel_crls,
-                    time.now_unix,
-                    policy.require_crl,
-                )
-                .map_err(map_tdx_err)?;
-                rep
+                .map_err(map_tdx_err)?
             };
 
             if policy.require_tcb_met && rep.tcb.is_refusal() {
@@ -675,7 +663,7 @@ mod tests {
             ));
         }
 
-        // 4. SNP explicit product override (Genoa) MUST reject a Milan production ARK!
+        // 4. SNP explicit product override (Genoa) rejects a Milan production ARK.
         let milan = SnpTrust::for_product(SnpProduct::Milan).unwrap();
         let prod_anchors = TrustAnchors::production();
         let err = verify_snp_evidence(

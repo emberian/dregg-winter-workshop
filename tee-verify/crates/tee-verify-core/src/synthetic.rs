@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Synthetic X.509 PKI and hardware-format evidence generators for testing and local dev rigs.
 //!
-//! Strictly gated behind `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`: NEVER compiled
-//! into default production builds. Synthetic evidence proves nothing about real silicon — trust
-//! rests solely with whoever holds the generated `leaf_key` and explicitly pins the synthetic root.
+//! Compiled only under `#[cfg(any(test, feature = "insecure-synthetic-pki"))]`. Synthetic evidence
+//! proves nothing about hardware: its root of trust is whoever holds the generated `leaf_key`.
 //!
-//! Unlike ad-hoc mocks, every synthetic quote generated here passes the EXACT SAME cryptographic,
-//! X.509 chain, AMD VCEK extension corroboration, and TDX QE-report binding verifiers as real
-//! hardware evidence when its root is explicitly pinned in [`TrustAnchors`].
+//! A verifier that pins a synthetic root in [`crate::TrustAnchors`] runs the same checks on this
+//! evidence as on a real quote.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -510,7 +508,7 @@ pub fn nitro_doc(
     )
 }
 
-/// Construct and sign a synthetic Intel TDX DCAP v4 quote using a **fresh random** ephemeral
+/// Construct and sign a synthetic Intel TDX DCAP v4 quote using a fresh ephemeral
 /// ECDSA P-256 attestation key (from OS entropy), bound in a QE report signed by `pck`'s leaf key.
 pub fn tdx_quote(pck: &Pki, mrtd: [u8; 48], report_data: [u8; 64]) -> Vec<u8> {
     tdx_quote_with(pck, mrtd, report_data, |_| {})
@@ -540,7 +538,7 @@ pub fn tdx_quote_with(
     q[b + TDX_BODY_OFF_REPORTDATA..b + TDX_BODY_OFF_REPORTDATA + 64].copy_from_slice(&report_data);
     edit(&mut q[b..b + TDX_BODY_LEN]);
 
-    // Ephemeral per-quote P-256 attestation key from OS RNG (never a hardcoded constant).
+    // Ephemeral per-quote P-256 attestation key from OS RNG.
     let ak = p256::ecdsa::SigningKey::random(&mut OsRng);
     let ak_pub = ak.verifying_key().to_encoded_point(false);
     let ak_xy = &ak_pub.as_bytes()[1..];

@@ -7,9 +7,9 @@
 //!    optional ARK/ASK DER CRL revocation & currency verification.
 //! 3. Report-body ECDSA-P384 / SHA-384 signature over bytes `0..0x2A0` under the verified VCEK.
 //! 4. `KEY_INFO.SIGNING_KEY == 0` (VCEK-signed).
-//! 5. F1 corroboration: report `REPORTED_TCB == VCEK.tcb`, `CHIP_ID == VCEK.hw_id`, non-zero
+//! 5. Corroboration by the VCEK: report `REPORTED_TCB == VCEK.tcb`, `CHIP_ID == VCEK.hw_id`, non-zero
 //!    `CHIP_ID`.
-//! 6. F2 launch policy: `RESERVED_MBO` bit 17 set, unknown policy bits clear, `DEBUG` refused by
+//! 6. Launch policy: `RESERVED_MBO` bit 17 set, unknown policy bits clear, `DEBUG` refused by
 //!    default, `MIGRATE_MA` refused by default, VMPL allowlist (VMPL 0 default), `GUEST_SVN` floor.
 //! 7. Platform TCB floor evaluated against the VCEK-certified TCB (`TcbStatus::MetPolicy` vs
 //!    `TcbStatus::BelowPolicy`).
@@ -365,7 +365,7 @@ fn evaluate_snp_core(
         });
     }
 
-    // F1: VCEK certificate corroborates REPORTED_TCB and CHIP_ID.
+    // The VCEK certificate corroborates REPORTED_TCB and CHIP_ID.
     if report.reported_tcb != vcek.tcb {
         return Err(SnpError::ReportedTcbNotCorroborated {
             report: report.reported_tcb,
@@ -375,8 +375,8 @@ fn evaluate_snp_core(
     if report.chip_id != vcek.hw_id || report.chip_id.iter().all(|&b| b == 0) {
         return Err(SnpError::ChipIdNotCorroborated);
     }
-    // The firmware never reports a TCB above the one it is running. A report that says
-    // otherwise comes from a platform below the TCB its VCEK certifies.
+    // The report is signed by the VCEK of its REPORTED_TCB. A platform running below that TCB
+    // does not have what the VCEK certifies.
     if !report.current_tcb.meets(&report.reported_tcb) {
         return Err(SnpError::CurrentTcbBelowReported {
             current: report.current_tcb,
@@ -384,7 +384,7 @@ fn evaluate_snp_core(
         });
     }
 
-    // F2: launch policy, VMPL, guest SVN.
+    // Launch policy, VMPL, guest SVN.
     let p = report.policy;
     if p & policy_bits::RESERVED_MBO == 0 {
         return Err(SnpError::PolicyReservedBitClear { policy: p });
@@ -745,7 +745,7 @@ mod tests {
         vlek.key_info = 1 << 2;
         assert_eq!(v.verify_at(&proof_for(&b, &vlek), NOW).unwrap_err(), SnpError::SigningKeyNotVcek { signing_key: 1 });
 
-        // F1 corroboration: spoofed REPORTED_TCB & CHIP_ID.
+        // Spoofed REPORTED_TCB & CHIP_ID.
         let mut spoof_tcb = f.clone();
         spoof_tcb.reported_tcb.microcode = 99;
         assert!(matches!(v.verify_at(&proof_for(&b, &spoof_tcb), NOW), Err(SnpError::ReportedTcbNotCorroborated { .. })));
@@ -798,7 +798,7 @@ mod tests {
             SnpError::Chain(SnpChainError::VcekExtensionMissing { name: "ucodeSPL" })
         );
 
-        // F3 CRL revocation: non-revoking CRL passes, revoked VCEK / ASK / stale CRL fail.
+        // Revocation: a non-revoking CRL passes, revoked VCEK / ASK / stale CRL fail.
         let ok_crl = b.ask_crl(&[0x9999], 2100);
         verifier_for(&b, policy.clone())
             .with_crl(ok_crl)

@@ -2,7 +2,7 @@
 //! AMD SEV-SNP certificate-chain trust, AMD KDS pinned roots (Milan / Genoa / Turin), VCEK
 //! X.509 extension corroboration, and CRL revocation checks.
 //!
-//! ## Pinned roots (provenance)
+//! ## Pinned roots
 //!
 //! Embedded KDS `cert_chain` responses (two PEM `CERTIFICATE` blocks: ASK then self-signed ARK,
 //! RSA-4096 signed with RSASSA-PSS / MGF1-SHA-384):

@@ -21,7 +21,7 @@ pub enum TeeVendor {
     AwsNitro = 3,
 }
 
-/// Honest outcome of platform TCB / firmware evaluation.
+/// Outcome of the platform TCB / firmware evaluation.
 ///
 /// Unlike a boolean `tcb_ok`, this separates "TCB met the configured policy floor" from "platform
 /// exposes no TCB rung" (AWS Nitro) and "collateral was not supplied" (offline TDX chain-only
@@ -166,7 +166,8 @@ pub struct VerifyTime {
     /// Seconds since the Unix epoch used for X.509 validity, CRL currency, and Nitro freshness.
     pub now_unix: i64,
     /// Maximum age (seconds) of a Nitro document relative to `now_unix`. `None` disables the
-    /// wall-clock age gate (certificate validity is still checked against the doc's timestamp).
+    /// wall-clock age gate (certificate validity is still checked, at the document's timestamp and at
+    /// `now_unix`).
     pub nitro_max_age_secs: Option<u64>,
 }
 
@@ -220,8 +221,9 @@ pub struct VerifyPolicy {
     pub tdx_accepted_service_tds: BTreeSet<[u8; MR_LEN]>,
     pub tdx_allow_debug: bool,
     /// When `true` (default), TDX verification refuses unless `TrustAnchors::tdx_collateral` is
-    /// provided. `false` is the chain-only mode: the quote's signatures and PCK chain are
-    /// checked, its platform TCB, QE identity and PCK revocation status are not.
+    /// provided. `false` is the chain-only mode: the quote's signatures, its PCK chain and the
+    /// quoting enclave's identity are checked, and revocation as `require_crl` says; its platform
+    /// TCB is not.
     pub require_tdx_collateral: bool,
     /// When `true` (default), SNP requires current ARK- and ASK-issued CRLs covering ASK and VCEK,
     /// and TDX requires current root- and PCK-CA-issued CRLs covering the PCK CA and PCK leaf.
@@ -346,7 +348,7 @@ pub struct VerifiedAttestation {
     pub folded_measurement: [u8; 32],
     /// Caller-bound `report_data` (64 bytes for SNP/TDX; `user_data` bytes for Nitro).
     pub report_data: Vec<u8>,
-    /// Honest platform TCB evaluation outcome.
+    /// Outcome of the platform TCB evaluation.
     pub tcb: TcbStatus,
     /// Full vendor-specific verified report.
     pub details: VerifiedDetails,
