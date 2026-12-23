@@ -48,6 +48,10 @@ structure Params where
   seedCutoff : Nat
   /-- Windows that start before this sub-window are not measured. -/
   graceSubWindows : Nat
+  /-- Sub-windows passed over after the one two chains fork in, before the window they are compared on. -/
+  settleSubWindows : Nat
+  /-- Sub-windows of the window two chains are compared on after a fork that is shown. -/
+  forkSubWindows : Nat
   subWindowSlots_pos : 0 < subWindowSlots := by decide
   slotsPerEpoch_pos : 0 < slotsPerEpoch := by decide
   seedCutoff_le : seedCutoff ≤ slotsPerEpoch := by decide
@@ -59,6 +63,8 @@ def ssqParams : Params where
   slotsPerEpoch := 1032192
   seedCutoff := 688128
   graceSubWindows := 21
+  settleSubWindows := 5
+  forkSubWindows := 15
 
 /-- Sub-windows in a window. -/
 abbrev windowLen : Nat := 10
@@ -94,6 +100,8 @@ def Params.inSeedRange (p : Params) (slot : Nat) : Bool := decide (slot % p.slot
   subWindows : List Nat
   minWindowDensity : Nat
   lastVrfOut : Dg
+  /-- The chain of boundary records: one for every sub-window boundary a later block has passed. -/
+  boundaries : Dg
   deriving DecidableEq, Repr
 
 /-- What a block adds to its parent's summary. -/
@@ -134,7 +142,15 @@ def stepDensity (p : Params) (s : SamasikaSummary) (slot : Nat) : SamasikaSummar
     subWindows := bump (advance (p.subWindow slot - p.subWindow s.globalSlot) s.subWindows)
     minWindowDensity := densityAt p s slot }
 
-/-- One block. `mix` folds a VRF output into the gathered seed. -/
+/-- What a chain records of a sub-window boundary: the hash of its last block before it, with its length and slot there. -/
+def boundaryLeaf (mix : Dg → Dg → Dg) (hash : Dg) (length slot : Nat) : Dg :=
+  mix hash ⟨BitVec.ofNat 64 length, BitVec.ofNat 64 slot, 0#64, 0#64⟩
+
+/-- The block at `slot` is in a later sub-window than the state's own. -/
+def Params.passes (p : Params) (s : SamasikaSummary) (slot : Nat) : Bool :=
+  decide (p.subWindow s.globalSlot < p.subWindow slot)
+
+/-- One block. `mix` folds a VRF output into the gathered seed, and a boundary record into the chain of them. -/
 def step (p : Params) (mix : Dg → Dg → Dg) (s : SamasikaSummary) (b : Block) : SamasikaSummary :=
   let crossing := p.epochOf b.slot ≠ s.epoch
   { stepDensity p s b.slot with
@@ -144,7 +160,10 @@ def step (p : Params) (mix : Dg → Dg → Dg) (s : SamasikaSummary) (b : Block)
     nextStakingRoot := if crossing then b.parentStakes else s.nextStakingRoot
     stakingLock := if crossing then s.nextLock else s.stakingLock
     nextLock := if p.inSeedRange b.slot then b.parentHash else s.nextLock
-    lastVrfOut := b.vrfOut }
+    lastVrfOut := b.vrfOut
+    boundaries := if p.passes s b.slot then
+        mix s.boundaries (boundaryLeaf mix b.parentHash s.chainLength s.globalSlot)
+      else s.boundaries }
 
 /-- The genesis block: slot 0, both epochs on the initial seed and stake, both locks at the genesis hash. -/
 def genesis (p : Params) (seed stakes hash : Dg) : SamasikaSummary where
@@ -161,6 +180,7 @@ def genesis (p : Params) (seed stakes hash : Dg) : SamasikaSummary where
   subWindows := 1 :: List.replicate windowLen 0
   minWindowDensity := p.fullDensity
   lastVrfOut := Dg.zero
+  boundaries := Dg.zero
 
 def replay (p : Params) (mix : Dg → Dg → Dg) (s : SamasikaSummary) (bs : List Block) : SamasikaSummary :=
   bs.foldl (step p mix) s

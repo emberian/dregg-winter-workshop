@@ -26,7 +26,7 @@ or checks the stakes against L1, lists the same blocks.
 Cells of a block's record, from `arg0`: the header before (`0`), the ledger's root after (`20`), the stakes taken (`22`), the
 slot with its epoch and place in it (`24`), stake, total, parts and place in the table (`26`), the table's root (`28`), the
 slot's secret (`30`), the root of the key's tree (`32`), the one-time key (`34`), the signature's nonce (`36`), the table's
-siblings (`38`), the key's (`78`), the signature (`130`). The next block's record is at `386`.
+siblings (`38`), the key's (`78`), the signature (`130`), the header's chain of boundary records (`386`). The next block's record is at `388`.
 -/
 
 namespace PanZk.Zkvm.Samasika.Book
@@ -83,6 +83,7 @@ structure Link (pre post : Dg) (h h' : Head) (taken : Dg) : Prop where
   after : Opens H Q h' post
   later : h.clock.b.toNat < h'.clock.b.toNat
   summary : h'.summary = step ssqParams H h.summary ⟨h'.clock.b.toNat, h'.vrf, pre, taken⟩
+  filed : Filed H Q pre h h'.clock.b.toNat
   led : ∃ nonce, Q pre post ∧ Q nonce (H pre post) ∧
     Led H Q h'.seed h'.stakes h'.clock.b h'.clock.c h'.clock.d h'.vrf (H nonce (H pre post))
 
@@ -127,7 +128,8 @@ def headAtM (p : W .u64) : SemM HW := do
   let nextLock ← cellAtM p 14
   let vrf ← cellAtM p 16
   let ledger ← cellAtM p 18
-  pure ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩
+  let boundaries ← cellAtM p 386
+  pure ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
 
 /-- The output of the slot's secret under `seed` and the slot's one-time key, for a key of the table `stakes` that wins. -/
 def leadM (p : W .u64) (seed stakes : DW) (slot e r zero one : W .u64) : SemM (DW × DW) := do
@@ -194,7 +196,8 @@ def stepProg : SemM (W .u64) := do
   let mixed ← hashD h.nextSeed vrf
   let nextSeed ← muxD early mixed h.nextSeed
   let nextLock ← muxD early pre h.nextLock
-  let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩
+  let boundaries ← boundaryM pre h.clock h.boundaries t.a zero
+  let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
   let r₁ ← chainM z h'.blocks
   -- The producer signed the two roots with the slot's one-time key.
   let nonce ← cellAtM p 36
@@ -207,7 +210,7 @@ def stepProg : SemM (W .u64) := do
   let o ← muxD same z taken
   let o₀ ← muxW same zero t.b
   let tape' ← chainM tape [h.ledger, ledger, o, ⟨o₀, zero, zero, zero⟩]
-  let p' ← addKW p 386#64
+  let p' ← addKW p 388#64
   let n' ← n -w one
   let more ← neZeroW n'
   let next ← withGuard more (callNextW three p' n' (r₁.wires ++ tape'.wires))

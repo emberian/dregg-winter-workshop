@@ -16,8 +16,11 @@ place of the table, a seed and a slot.
 **The stake table** is L1's: a tree of `stakeDepth` levels whose leaf is `H vrfPk [stake, 0, 0, 0]`. A header holds
 `stakesOf table total`, so the total a stake is measured against is committed with it.
 
-Cells of the heap: the header before (`0`), the key (`20`), stake, total, parts and place (`22`), the table's root (`24`), the ledger's
-root after (`26`), the stakes taken at an epoch's first block (`28`), the slot with its epoch and place in it (`30`), the siblings (`32`).
+Cells of the heap: the header before (`0`), the key (`22`), stake, total, parts and place (`24`), the table's root (`26`), the ledger's
+root after (`28`), the stakes taken at an epoch's first block (`30`), the slot with its epoch and place in it (`32`), the siblings (`34`).
+
+**The boundary records.** A block in a later sub-window than its parent adds the parent's record to the header's chain of them
+(`boundaryM`): the parent's root, with the chain's length and slot there. Two hashes on such a block, none on any other.
 -/
 
 namespace PanZk.Zkvm.Samasika.Book
@@ -68,12 +71,18 @@ def Opens (h : Head) (root : Dg) : Prop := ChainIn H Q Dg.zero h.blocks ∧ chai
 def takenOf (h h' : Head) (stakes : Dg) : List Word :=
   if h'.clock.c = h.clock.c then [0#64, 0#64, 0#64, 0#64, 0#64] else h'.clock.c :: stakes.words
 
+/-- The two blocks hashed for the boundary record of a block at `slot` on the header `h` under `pre` were asked. -/
+def Filed (pre : Dg) (h : Head) (slot : Nat) : Prop :=
+  ssqParams.subWindow h.clock.b.toNat < ssqParams.subWindow slot →
+    Q pre ⟨h.clock.a, h.clock.b, 0#64, 0#64⟩ ∧ Q h.boundaries (H pre ⟨h.clock.a, h.clock.b, 0#64, 0#64⟩)
+
 /-- **One block**: the header under `pre`, one later under `post`, and the outputs: what the block took in as the stakes of the epoch
 after its own, and the ledger's root before and after. -/
 def OneBlock (pre post : Dg) (outs : List Word) : Prop :=
   ∃ (h h' : Head) (slot : Word) (stakes : Dg), Opens H Q h pre ∧ Opens H Q h' post ∧ h.clock.b.toNat < slot.toNat ∧
     h'.summary = step ssqParams H h.summary ⟨slot.toNat, h'.vrf, pre, stakes⟩ ∧
-    Won H Q h'.seed h'.stakes slot h'.vrf ∧ outs = takenOf h h' stakes ++ (h.ledger.words ++ h'.ledger.words)
+    Won H Q h'.seed h'.stakes slot h'.vrf ∧ Filed H Q pre h slot.toNat ∧
+    outs = takenOf h h' stakes ++ (h.ledger.words ++ h'.ledger.words)
 
 end
 
@@ -90,12 +99,14 @@ structure HW where
   nextLock : DW
   vrf : DW
   ledger : DW
+  boundaries : DW
 
 def HW.blocks (h : HW) : List DW :=
-  [h.clock, h.window, h.seed, h.nextSeed, h.stakes, h.nextStakes, h.lock, h.nextLock, h.vrf, h.ledger]
+  [h.clock, h.window, h.seed, h.nextSeed, h.stakes, h.nextStakes, h.lock, h.nextLock, h.vrf, h.ledger, h.boundaries]
 
 def HW.v (V : Nat → Word) (h : HW) : Head :=
-  ⟨h.clock.v V, h.window.v V, h.seed.v V, h.nextSeed.v V, h.stakes.v V, h.nextStakes.v V, h.lock.v V, h.nextLock.v V, h.vrf.v V, h.ledger.v V⟩
+  ⟨h.clock.v V, h.window.v V, h.seed.v V, h.nextSeed.v V, h.stakes.v V, h.nextStakes.v V, h.lock.v V, h.nextLock.v V, h.vrf.v V, h.ledger.v V,
+    h.boundaries.v V⟩
 
 /-- The record at the fixed cell `c`. -/
 def cellM (c : Nat) : SemM DW := do
@@ -113,19 +124,31 @@ def headM : SemM HW := do
   let nextLock ← cellM 14
   let vrf ← cellM 16
   let ledger ← cellM 18
-  pure ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩
+  let boundaries ← cellM 20
+  pure ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
+
+/-- The chain of boundary records after a block at `slot`, on the header under `pre` whose clock is `c` and whose chain of records is
+`bd`: one record more when the slot is in a later sub-window than the header's own, and the same chain otherwise. -/
+def boundaryM (pre c bd : DW) (slot zero : W .u64) : SemM DW := do
+  let s₀ ← shrW c.b 14
+  let s₁ ← shrW slot 14
+  let pass ← s₀ <w s₁
+  let next ← withGuard pass (do
+    let leaf ← hashD pre ⟨c.a, c.b, zero, zero⟩
+    hashD bd leaf)
+  muxD pass next bd
 
 /-- The VRF's output at `slot` under `seed`, for a key of the table `stakes` that wins with it. -/
 def drawM (seed stakes : DW) (slot zero one : W .u64) : SemM DW := do
-  let sk ← cellM 20
-  let a ← cellM 22
-  let table ← cellM 24
+  let sk ← cellM 22
+  let a ← cellM 24
+  let table ← cellM 26
   let ssq ← constW pkTag.a
   let pkw ← constW pkTag.b
   let ev ← constW (evalTag 0#64).b
   let pk ← hashD sk ⟨ssq, pkw, zero, zero⟩
   let leaf ← hashD pk ⟨a.a, zero, zero, zero⟩
-  let sibs ← constW 32#64
+  let sibs ← constW 34#64
   let levels ← constW (BitVec.ofNat 64 stakeDepth)
   let _ ← callW one sibs levels (a.d :: (leaf.wires ++ table.wires))
   let held ← hashD table ⟨a.b, zero, zero, zero⟩
@@ -142,9 +165,9 @@ def blockProg : SemM (W .u64) := do
   let one ← constW 1#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let h ← headM
-  let ledger ← cellM 26
-  let taken ← cellM 28
-  let t ← cellM 30
+  let ledger ← cellM 28
+  let taken ← cellM 30
+  let t ← cellM 32
   let r₀ ← chainM z h.blocks
   sameD r₀ pre
   let (clock, window) ← clockM h.clock h.window t.a t.b t.c zero one
@@ -161,7 +184,8 @@ def blockProg : SemM (W .u64) := do
   let mixed ← hashD h.nextSeed vrf
   let nextSeed ← muxD early mixed h.nextSeed
   let nextLock ← muxD early pre h.nextLock
-  let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger⟩
+  let boundaries ← boundaryM pre h.clock h.boundaries t.a zero
+  let h' : HW := ⟨clock, window, seed, nextSeed, stakes, nextStakes, lock, nextLock, vrf, ledger, boundaries⟩
   let r₁ ← chainM z h'.blocks
   let root ← allocD r₁
   let o₀ ← muxW same zero t.b

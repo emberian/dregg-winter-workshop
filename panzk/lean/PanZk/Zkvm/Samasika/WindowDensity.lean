@@ -422,6 +422,8 @@ def toyParams : Params where
   slotsPerEpoch := 60
   seedCutoff := 40
   graceSubWindows := 0
+  settleSubWindows := 1
+  forkSubWindows := 10
 
 /-- **A register that forgets the gap.** Ten sub-windows with two blocks each, then ten empty ones, then a block. A step
 that shifts by one whatever the gap keeps the minimum at 20; the window of the ten empty sub-windows holds nothing. -/

@@ -38,15 +38,17 @@ set_option autoImplicit false
   vrf : Dg
   /-- The root of the ledger the block leaves. -/
   ledger : Dg
+  /-- The chain of boundary records (`Samasika.Boundaries`). -/
+  boundaries : Dg
   deriving DecidableEq
 
 def Head.blocks (h : Head) : List Dg :=
-  [h.clock, h.window, h.seed, h.nextSeed, h.stakes, h.nextStakes, h.lock, h.nextLock, h.vrf, h.ledger]
+  [h.clock, h.window, h.seed, h.nextSeed, h.stakes, h.nextStakes, h.lock, h.nextLock, h.vrf, h.ledger, h.boundaries]
 
 theorem Head.blocks_inj {h h' : Head} (e : h.blocks = h'.blocks) : h = h' := by
   simp only [Head.blocks, List.cons.injEq, and_true] at e
-  obtain ⟨a, b, c, d, f, g, i, j, k, l⟩ := e
-  exact Head.ext a b c d f g i j k l
+  obtain ⟨a, b, c, d, f, g, i, j, k, l, m⟩ := e
+  exact Head.ext a b c d f g i j k l m
 
 /-- What a header says of its chain. -/
 def Head.summary (h : Head) : SamasikaSummary where
@@ -63,6 +65,7 @@ def Head.summary (h : Head) : SamasikaSummary where
   subWindows := countsOf h.window.a h.window.b h.window.c
   minWindowDensity := h.window.d.toNat
   lastVrfOut := h.vrf
+  boundaries := h.boundaries
 
 /-! ## The clock -/
 

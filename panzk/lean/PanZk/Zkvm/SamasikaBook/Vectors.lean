@@ -18,6 +18,8 @@ def smallParams : Params where
   slotsPerEpoch := 48
   seedCutoff := 32
   graceSubWindows := 3
+  settleSubWindows := 1
+  forkSubWindows := 10
 
 def vectors (_ : Unit) : String := Id.run do
   let mut out := ""

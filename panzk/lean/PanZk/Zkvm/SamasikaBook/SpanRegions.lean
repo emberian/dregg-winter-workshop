@@ -47,7 +47,8 @@ theorem headAtM_bwp {p : W .u64} (hp : p.id < n) :
   bfrag cellAtM_bwp (by wlt) with j h
   bfrag cellAtM_bwp (by wlt) with k h
   bfrag cellAtM_bwp (by wlt) with l h
-  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩, trivial⟩
+  bfrag cellAtM_bwp (by wlt) with m h
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩, trivial⟩
 
 /-- **The lead**: what comes back is the winning output of a slot's leaf in a key of the table, and that leaf's one-time key. -/
 theorem leadM_bwp (hs : IsComp H Q sponge) {p : W .u64} {seed stakes : DW} {slot e r zero one : W .u64} (hp : p.id < n) (h₁ : seed.Lt n)
@@ -159,7 +160,7 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
   bstep three k3
   refine SemBWP.step (headAtM_bwp (by wlt)) ?_
   intro h _ _ _ ⟨_, hh, _⟩
-  have ⟨_, _, _, _, _, _, _, _, _, _⟩ := hh
+  have ⟨_, _, _, _, _, _, _, _, _, _, _⟩ := hh
   have hc := hh.clock
   have ⟨_, _, _, _⟩ := hc
   have hled := hh.ledger
@@ -193,8 +194,10 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
   bfrag hashD_bwp hs (by dlt) (by dlt) with mixed e10
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextSeed e11
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with nextLock e12
+  refine SemBWP.step (boundaryM_bwp hs (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) k0) ?_
+  intro bdy _ _ _ ⟨_, hbd, eb, qb⟩
   refine SemBWP.step (chainM_bwp hs _ (by dlt)
-    (HW.Lt.blocks ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩)) ?_
+    (HW.Lt.blocks ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩)) ?_
   intro r₁ _ _ _ ⟨_, hr₁, e13⟩
   have ⟨_, _, _, _⟩ := hr₁
   have e13 := e13 rfl
@@ -246,10 +249,10 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
   rw [HW.blocks_v, dw0 k0] at e1' e13
   rw [e3, maskOf_getLsbD_zero] at e4 e5 e6 e7 e15 e16
   rw [e9, maskOf_getLsbD_zero, e8] at e11 e12
-  have sl : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger⟩).clock.b = V t.a.id := tick.slot_
-  have sm : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger⟩).summary =
+  have sl : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩).clock.b = V t.a.id := tick.slot_
+  have sm : (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩).summary =
       step ssqParams H (h.v V).summary ⟨(V t.a.id).toNat, vw.1.v V, DW.v V (dwAt 2), taken.v V⟩ := by
-    have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger⟩)
+    have ts := tick.stepDensity (h := h.v V) (h' := HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩)
     have ep : (V t.b.id).toNat = ssqParams.epochOf (V t.a.id).toNat := by rw [← e17]; exact tick.epoch
     have pl : (V t.c.id).toNat = (V t.a.id).toNat % ssqParams.slotsPerEpoch := by rw [← e18]; exact tick.place
     have cross : (ssqParams.epochOf (V t.a.id).toNat ≠ (h.v V).summary.epoch) ↔ ¬ V t.b.id = V h.clock.c.id := by
@@ -260,14 +263,19 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
     simp only [ts, range, cross]
     unfold Head.summary HW.v
     dsimp only
-    rw [e4, e5, e6, e7, e11, e12, e10.1]
-    by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 688128 <;> simp [c, k]
+    rw [e4, e5, e6, e7, e11, e12, e10.1, eb]
+    have bl : ∀ x : Dg, boundaryLeaf H x (V h.clock.a.id).toNat (V h.clock.b.id).toNat = H x ⟨V h.clock.a.id, V h.clock.b.id, 0#64, 0#64⟩ :=
+      fun x => by simp [boundaryLeaf]
+    by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 688128 <;>
+      by_cases w : ssqParams.subWindow (V h.clock.b.id).toNat < ssqParams.subWindow (V t.a.id).toNat <;>
+      simp [c, k, w, Params.passes, bl, DW.v]
   have link : Link H Q (DW.v V (dwAt 2)) (r₁.v V) (h.v V)
-      (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger⟩) (taken.v V) := by
+      (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩) (taken.v V) := by
     obtain ⟨i, drew⟩ := drew
-    refine ⟨⟨e1'.2, e1'.1.symm.trans e2⟩, ⟨e13.2, e13.1.symm⟩, ?_, ?_, nonce.v V, e19.2, ?_, vw.2.v V, i, ?_, ?_⟩
+    refine ⟨⟨e1'.2, e1'.1.symm.trans e2⟩, ⟨e13.2, e13.1.symm⟩, ?_, ?_, ?_, nonce.v V, e19.2, ?_, vw.2.v V, i, ?_, ?_⟩
     · rw [sl]; exact tick.later
     · rw [sl]; exact sm
+    · rw [sl]; exact qb
     · rw [← e19.1]; exact e20.2
     · show Draw H Q (seed.v V) (stakes.v V) (cw'.1.v V).b (cw'.1.v V).c (cw'.1.v V).d (vw.1.v V) (vw.2.v V) i
       rw [tick.slot_, e17, e18]
@@ -278,7 +286,7 @@ theorem step_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasikaS
       rw [c7, dw0 k0, k0, e20.1, e19.1] at e21
       exact e21
   have tp : [h.ledger, ledger, o, (⟨o₀, zero, zero, zero⟩ : DW)].map (DW.v V) =
-      tapeOf (h.v V) (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger⟩) (taken.v V) := by
+      tapeOf (h.v V) (HW.v V ⟨cw'.1, cw'.2, seed, nextSeed, stakes, nextStakes, lock, nextLock, vw.1, ledger, bdy⟩) (taken.v V) := by
     show [h.ledger.v V, ledger.v V, o.v V, (⟨V o₀.id, V zero.id, V zero.id, V zero.id⟩ : Dg)] =
       [h.ledger.v V, ledger.v V] ++ (if (cw'.1.v V).c = V h.clock.c.id then [Dg.zero, Dg.zero]
         else [taken.v V, ⟨(cw'.1.v V).c, 0#64, 0#64, 0#64⟩])
