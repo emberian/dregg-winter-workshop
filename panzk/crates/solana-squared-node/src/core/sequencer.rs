@@ -24,7 +24,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::Release;
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
-use super::producers::{Draws, Making, Wins, made_by};
+use super::producers::{Draws, Making, Wins, made_by, patience};
 use super::{
     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
@@ -161,6 +161,9 @@ struct Turn {
     /// The proposals for that number that this node knows, and when each came: the others', and one of its own from before a restart. One that a quorum
     /// prevoted is proposed again by whoever wins a slot.
     heard: Vec<(Proposal, u64)>,
+    /// The last round that a proposal for that number was heard or made for, and when something new was heard of it.
+    top: Option<u8>,
+    stirred_ms: u64,
     /// A slot was won, and its block is being proved.
     making: Option<(Making, Proposal, Vec<Waiting>)>,
     /// The last batches locked, and all that are not final, for a producer that was away: whoever has a third of the stake has to take them one after another
@@ -348,7 +351,8 @@ impl Sequencer {
                 let mut draws = Draws::new(&key);
                 let dir = cfg.wal_dir.join("locked");
                 k.signed()?.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, round: 0, wins: Wins::default(), heard: vec![], making: None, locked: kept_locked(&dir)?, dir, asked_ms: 0, ahead: None });
+                let wins = Wins::open(k, cfg.wal_dir.join("wins"))?;
+                turn = Some(Turn { draws, round: wins.rounds().min(usize::from(u8::MAX)) as u8, wins, heard: vec![], top: None, stirred_ms: 0, making: None, locked: kept_locked(&dir)?, dir, asked_ms: 0, ahead: None });
             }
         }
         // The faucet's key is beside the operator's.
@@ -716,7 +720,7 @@ impl Sequencer {
             } else {
                 out.extend(self.take(c)?);
                 if self.turn.is_some() {
-                    out.extend(self.in_turn(c, wal)?);
+                    out.extend(self.in_turn(c)?);
                 } else if self.due(c) {
                     let p = self.close(c, None)?;
                     let waiting = std::mem::take(&mut self.waiting);
@@ -726,7 +730,10 @@ impl Sequencer {
             }
         } else {
             out.extend(self.press(c, wal)?);
-            out.extend(self.in_turn(c, wal)?);
+            out.extend(self.in_turn(c)?);
+        }
+        if !self.resume.contains_key(&self.head.seq) {
+            out.extend(self.rally(c)?);
         }
         out.extend(self.push(c)?);
         Ok(out)
@@ -792,6 +799,9 @@ impl Sequencer {
     fn launch(&mut self, c: &Common, p: Proposal, waiting: Vec<Waiting>) -> Result<Effects, String> {
         let lane = c.com.lane(p.blind.lane.seq, p.round);
         let first = if p.lock.is_some() { p.locked()?.0 } else { p.msg(&lane, self.turn.as_ref().map(|t| &t.wins))? };
+        if let Some(t) = self.turn.as_mut().filter(|_| p.lock.is_none()) {
+            t.top = t.top.max(Some(p.round));
+        }
         // A member that was away needs the lock before, or it cannot check this batch.
         let before = self.last.as_ref().filter(|_| p.lock.is_none()).map(|(b, l)| Self::release_msg(b, l, c.chain.as_ref().and_then(|k| k.block(b.lane.seq)))).transpose()?;
         let others = (p.block.is_some() && p.lock.is_none()).then(|| to_all(BroadcastTarget::AllProducers, first.clone()));
@@ -819,15 +829,19 @@ impl Sequencer {
         if c.now_ms.saturating_sub(f.sent_ms) < c.retry_ms() {
             return Ok(out);
         }
-        let round = f.p.round + 1;
-        let over = f.p.lock.is_none() && c.now_ms >= f.round_ms + c.round_ms && round < c.manifest.max_rounds;
-        // Where there are many producers a round is used up by a block, or by a quorum's prevotes in it. In one that has neither, this batch is still to be voted on.
-        let of = f.polkas.last_key_value().filter(|p| self.turn.is_none() || *p.0 == f.p.round);
+        // Where there are many producers, after all rounds that others have made proposals for: a member that has voted in one of those precommits none before it any more.
+        let (round, wait) = self.turn.as_ref().map_or((f.p.round + 1, 1), |t| (Self::next_round(t).max(f.p.round.saturating_add(1)), patience(f.p.round)));
+        let over = f.p.lock.is_none() && c.now_ms >= f.round_ms + c.round_ms * wait && round < c.manifest.max_rounds;
+        // A batch that no quorum prevoted is still to be voted on in the round it has.
+        let of = f.polkas.last_key_value();
         if let (true, Some(polka)) = (over, of) {
             let p = Proposal { round, polka: Some(polka.1.clone()), ..f.p.clone() };
             self.log(c, wal, &p)?;
             let f = self.flight.as_mut().expect("a flight");
             (f.p, f.round_ms) = (p, c.now_ms);
+            if let Some(t) = &mut self.turn {
+                t.top = t.top.max(Some(round));
+            }
         }
         let f = self.flight.as_mut().expect("a flight");
         f.sent_ms = c.now_ms;
@@ -856,9 +870,8 @@ impl Sequencer {
 
     /// Draw in the slot that has begun, and make a block if it is won.
     ///
-    /// A batch that a quorum prevoted is proposed again as it is, whoever made it: it may be locked for somebody. Otherwise this node's own batch is for the
-    /// round after the last that was heard of, and takes the actions of one of its own that came to nothing.
-    fn in_turn(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
+    /// It is for the round after the last that was heard of, and takes the actions of one of its own that came to nothing.
+    fn in_turn(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = self.catch_up(c);
         let seq = self.head.seq;
         let (Some(t), Some(k)) = (&mut self.turn, &c.chain) else { return Ok(out) };
@@ -868,18 +881,12 @@ impl Sequencer {
             return Ok(out);
         }
         let Some(win) = k.draw(&mut t.draws, c.l1_slot) else { return Ok(out) };
-        let polka = |p: &Proposal| p.polka.as_ref().map(|c| c.ballot.lane.round);
-        let again = t.heard.iter().filter(|h| h.0.polka.is_some()).max_by_key(|h| polka(&h.0));
-        let next = again.and_then(|h| polka(&h.0)).map_or(t.round, |r| t.round.max(r.saturating_add(1)));
-        if next >= c.manifest.max_rounds {
+        // A batch that a quorum prevoted may be locked for somebody: that one goes on, and no other ([`Self::rally`]).
+        if t.round >= c.manifest.max_rounds || t.heard.iter().any(|h| h.0.polka.is_some()) {
             return Ok(out);
         }
-        if let Some((p, _)) = again {
-            let p = Proposal { round: next, ..p.clone() };
-            self.log(c, wal, &p)?;
-            let waiting = self.unmade(&mut out);
-            self.queue.extend(waiting);
-            out.extend(self.launch(c, p, vec![])?);
+        // While no quorum is there a new round is not begun for every slot that is won, or none would be left when it is back.
+        if win.slot < t.wins.next_slot() {
             return Ok(out);
         }
         let waiting = self.unmade(&mut out);
@@ -892,6 +899,47 @@ impl Sequencer {
         let effect = NodeEffect::ProveSlot(Box::new(making.clone()));
         self.turn.as_mut().expect("a turn").making = Some((making, p, waiting));
         out.push(effect);
+        Ok(out)
+    }
+
+    /// The round after all that this node knows of.
+    fn next_round(t: &Turn) -> u8 {
+        t.round.max(t.top.map_or(0, |r| r.saturating_add(1)))
+    }
+
+    /// Go on with what is known, whoever made it, when nothing has come of it for a while: its maker may be gone. That is the batch with a quorum's latest prevotes, in a new
+    /// round: some member may be locked on it, and the others vote for no other then. Where there are no such prevotes it is the last proposal, in its own round: the members that vote for
+    /// it now may be a quorum with those that did before.
+    fn rally(&mut self, c: &Common) -> Result<Effects, String> {
+        let Some(t) = self.turn.as_ref().filter(|t| t.making.is_none()) else { return Ok(vec![]) };
+        let (at, own) = match &self.flight {
+            Some(f) if f.p.lock.is_some() => return Ok(vec![]),
+            f => (f.as_ref().map(|f| f.p.round), f.as_ref().and_then(|f| f.polkas.last_key_value()).map(|p| *p.0)),
+        };
+        if c.now_ms < t.stirred_ms + 4 * c.round_ms * patience(t.top.unwrap_or(0)) {
+            return Ok(vec![]);
+        }
+        let of = |p: &Proposal| p.polka.as_ref().map(|q| q.ballot.lane.round);
+        let all = || t.heard.iter().map(|h| &h.0).filter(|p| p.blind.lane.seq == self.head.seq);
+        let p = match all().filter(|p| of(p).is_some() && of(p) > own).max_by_key(|p| of(p)) {
+            Some(p) => Proposal { round: Self::next_round(t), ..p.clone() },
+            None if own.is_some() => return Ok(vec![]),
+            None => match all().max_by_key(|p| p.round).filter(|p| at.is_none_or(|r| p.round > r)) {
+                Some(p) => p.clone(),
+                None => return Ok(vec![]),
+            },
+        };
+        if p.round >= c.manifest.max_rounds {
+            return Ok(vec![]);
+        }
+        let (mut out, mine) = (vec![], self.flight.as_ref().map(|f| Proposal { polka: f.polkas.last_key_value().map(|q| q.1.clone()), ..f.p.clone() }));
+        let waiting = self.unmade(&mut out);
+        self.queue.extend(waiting);
+        if let Some(t) = &mut self.turn {
+            t.stirred_ms = c.now_ms;
+            t.heard.extend(mine.map(|p| (p, c.now_ms)));
+        }
+        out.extend(self.launch(c, p, vec![])?);
         Ok(out)
     }
 
@@ -924,7 +972,7 @@ impl Sequencer {
     fn won(&mut self, c: &Common, b: &Block) -> Result<(), String> {
         if let (Some(t), Some(k)) = (&mut self.turn, &c.chain) {
             t.wins.add(k, b, c.l1_slot)?;
-            t.round = t.wins.len().min(usize::from(u8::MAX)) as u8;
+            t.round = t.wins.rounds().min(usize::from(u8::MAX)) as u8;
         }
         Ok(())
     }
@@ -969,7 +1017,7 @@ impl Sequencer {
 
     /// Another producer's proposal, for the number this node is at: noted, and checked by the members.
     fn hear(&mut self, c: &Common, msg: WireMsg) -> Result<Effects, String> {
-        let WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex, block_hex: Some(block), public_hex: Some(public), .. } = msg else {
+        let WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex, block_hex: Some(block), public_hex: Some(public), earlier_hex } = msg else {
             return Err("a proposal without its block".into());
         };
         const MOST: usize = 8;
@@ -984,12 +1032,22 @@ impl Sequencer {
         if polka.as_ref().is_some_and(|p| !prevoted(c, p, &blind)) {
             return Err("not the batch's prevotes".into());
         }
+        for b in earlier_hex.iter().take(usize::from(u8::MAX)) {
+            self.won(c, &Block::from_bytes(&unhex("a block", b)?).ok_or("not a block")?)?;
+        }
         self.won(c, &block)?;
         let Some(t) = &mut self.turn else { return Ok(vec![]) };
+        if t.top < Some(lane.round) {
+            (t.top, t.stirred_ms) = (Some(lane.round), c.now_ms);
+        }
+        let of = |p: &Proposal| p.polka.as_ref().map(|q| q.ballot.lane.round);
         let p = Proposal { round: lane.round, blind, availability, public: unhex("a public part", &public)?, polka, block: Some(block), lock: None };
         // The same batch in a later round is one proposal.
         match t.heard.iter_mut().find(|h| h.0.blind.root() == p.blind.root()) {
-            Some(h) if h.0.round < p.round || (h.0.polka.is_none() && p.polka.is_some()) => *h = (p, c.now_ms),
+            Some(h) if h.0.round < p.round || of(&h.0) < of(&p) => {
+                let polka = if of(&h.0) > of(&p) { h.0.polka.take() } else { p.polka.clone() };
+                *h = (Proposal { round: p.round.max(h.0.round), polka, ..p }, c.now_ms);
+            }
             Some(_) => {}
             None => {
                 if t.heard.len() >= MOST {
@@ -1005,9 +1063,11 @@ impl Sequencer {
 
     fn hear_polka(&mut self, c: &Common, cert: &str) -> Result<Effects, String> {
         let p = wire::decode_blind_cert(&unhex("a certificate", cert)?).ok_or("not a certificate")?;
-        for (h, _) in self.turn.iter_mut().flat_map(|t| &mut t.heard) {
+        let Some(t) = &mut self.turn else { return Ok(vec![]) };
+        for (h, _) in &mut t.heard {
             if prevoted(c, &p, &h.blind) && h.polka.as_ref().is_none_or(|was| was.ballot.lane.round < p.ballot.lane.round) {
                 h.polka = Some(p.clone());
+                t.stirred_ms = c.now_ms;
             }
         }
         Ok(vec![])
@@ -1361,6 +1421,7 @@ impl Sequencer {
             t.round = 0;
             t.wins.clear();
             t.heard.clear();
+            (t.top, t.stirred_ms) = (None, c.now_ms);
             locked = Some(m);
             // The blocks, for those that follow the chain without the batches.
             let blocks_hex = how.block_hex.iter().cloned().collect::<Vec<_>>();

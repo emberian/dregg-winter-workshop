@@ -429,6 +429,9 @@ tenth of a second to make), and a signature.
 * **Two winners after one block.** The members wait a quarter of a round for the second block, and vote for the one that `samasika::canonical_tip` takes (Lean `canonicalTip_congr`: all that
   have seen the same blocks take the same one). The other producer's actions go into the next batch. If the votes split all the same, the next winner has the next round,
   and proposes again what a quorum prevoted. A round is used up by a block that was won and by nothing else: a proposal for a later one brings the blocks before it.
+* **Less than a quorum.** Then nothing is locked and the chain stands still: a block is built on a locked one, whose orders are open. After eight rounds of a number the next begins 40 slots after the last at the
+  earliest, then 80, and so on (`producers::rest`), so the number has rounds left whenever the quorum is back. Until then the producers ask for votes for the last proposal, whoever made it. The members' votes
+  and the blocks that rounds were used up by are on the disk, so all of it goes on when every node was down.
 * **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
   table by which the block is certified (`Committee::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
   weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. No key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same

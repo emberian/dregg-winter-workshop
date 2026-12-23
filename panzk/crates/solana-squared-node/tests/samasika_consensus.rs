@@ -492,7 +492,7 @@ fn five_producers_make_one_chain() {
     let makers = |b: &[Block]| b.iter().map(|b| b.producer).collect::<BTreeSet<_>>().len();
 
     // Several producers make the first batches, and L1 settles them.
-    s.until("batches of three producers", 60_000, |s| makers(s.blocks()) >= 3 && s.settled() >= 4);
+    s.until("batches of three producers", 200_000, |s| makers(s.blocks()) >= 3 && s.settled() >= 4);
     let u: Vec<SigningKey> = (0..USERS).map(user).collect();
     assert_eq!(s.lamports(&u[0]), 100 * SOL);
     let (won, blocks) = (s.proposed.len(), s.blocks().len());
@@ -505,17 +505,23 @@ fn five_producers_make_one_chain() {
     step("an order was opened and a spoiled one paid for the key set", &s);
 
     // Two winners after one parent, whose blocks are out at the same time: the members, who heard both, follow one.
-    s.hold = true;
-    s.until("two winners for one number", 200_000, |s| !s.hold);
-    let n = s.blocks().len() as u64;
-    s.until("their batch", 60_000, |s| s.blocks().len() as u64 > n && s.agree());
+    // Where a third was out before them its batch may be locked, or one of them is for the next round: then once more.
+    let n = (0..5).find_map(|_| {
+        s.hold = true;
+        s.together.clear();
+        s.until("two winners for one number", 200_000, |s| !s.hold);
+        let n = s.blocks().len() as u64;
+        s.until("their batch", 60_000, |s| s.blocks().len() as u64 > n && s.agree());
+        let one_round = s.together.iter().all(|t| s.proposed[t].values().all(|b| b.1 == 0));
+        (one_round && s.together.contains(&s.blocks()[n as usize].slot())).then_some(n)
+    });
+    let n = n.expect("a batch of one of the two");
     let rivals: Vec<&(Block, u8)> = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.0.seq == n).collect();
     let first: Vec<&Block> = rivals.iter().filter(|b| b.1 == 0).map(|b| &b.0).collect();
     assert!(first.len() > 1);
     // All that have heard both take the same one (Lean `canonicalTip_congr`).
-    // Of the two that came at once, and of the one that has the batch: a third winner may have come in time, or too late.
     let b = &s.blocks()[n as usize];
-    let best = s.producer(0).chain().unwrap().choose(first.iter().copied().filter(|x| s.together.contains(&x.slot()) || x.batch == b.batch)).unwrap();
+    let best = s.producer(0).chain().unwrap().choose(first.iter().copied().filter(|x| s.together.contains(&x.slot()))).unwrap();
     assert_eq!(best.batch, b.batch, "another of two winners than everybody's");
     println!("  batch {n}: slots {:?} were won, and producer {} has the batch", first.iter().map(|b| (b.slot(), who(&s, &b.producer))).collect::<Vec<_>>(), who(&s, &b.producer));
     check_chain(&s);
@@ -937,6 +943,40 @@ fn the_stake_certifies_blocks() {
     assert!(l1.number >= to && s.producer(3).certificate(l1.number).unwrap().named.statement == l1);
     println!("final up to block {to}; {n} before the largest staker went away and {} after it was back", done(&s));
     assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
+}
+
+/// A quorum is away for as long as it takes to win more slots than a number has rounds. The number has rounds left when it is back, and goes on at once. Meanwhile whoever has the
+/// last proposal keeps it, also when its maker is gone.
+#[test]
+fn a_long_time_without_a_quorum_uses_up_no_number() {
+    let mut s = Sim::with(48, None);
+    s.until("batches", 60_000, |s| s.settled() >= 2);
+    [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    s.run(3_000);
+    let n = s.producer(1).chain().unwrap().next_seq();
+    // One in 67 slots is won by the 600 that are there.
+    s.run(300_000);
+    assert_eq!(s.producer(1).chain().unwrap().next_seq(), n);
+    let rounds = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.0.seq == n).map(|b| b.1).max().unwrap();
+    println!("{rounds} rounds of {} in 3,000 slots", s.manifest.max_rounds);
+    assert!((8..14).contains(&rounds));
+    // Those that made proposals go down, one after another, and come back without them.
+    for i in 1..5 {
+        s.nodes.insert(PeerId::Producer(i), None);
+        s.run(1_000);
+        s.up(PeerId::Producer(i));
+        s.run(6_000);
+    }
+    // Then all of them at once.
+    let all: Vec<PeerId> = s.nodes.keys().copied().collect();
+    all.iter().for_each(|p| drop(s.nodes.insert(*p, None)));
+    s.run(1_000);
+    all.into_iter().for_each(|p| s.up(p));
+    let back = s.now;
+    s.until("the number to be locked", 60_000, |s| s.producer(1).chain().unwrap().next_seq() > n);
+    println!("locked {} ms after the quorum was back", s.now - back);
+    s.until("more batches", 90_000, |s| s.settled() >= n + 2 && s.agree());
+    check_chain(&s);
 }
 
 /// All that are up and follow the chain have the same last certificate.

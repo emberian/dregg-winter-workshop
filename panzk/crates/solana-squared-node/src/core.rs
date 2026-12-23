@@ -275,6 +275,8 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
 // --- What every role has ---
 
 struct Common {
+    /// Where this node keeps what is its own.
+    dir: std::path::PathBuf,
     manifest: NetworkManifest,
     env: Env,
     com: Committee,
@@ -795,6 +797,7 @@ impl NodeCore {
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = DeskState::genesis(&env, manifest)?;
         let mut common = Common {
+            dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
             env,
             com,

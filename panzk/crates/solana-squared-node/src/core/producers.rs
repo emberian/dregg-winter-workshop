@@ -261,38 +261,106 @@ pub struct Chain {
 
 /// The blocks for the next number that a node knows were won, by slot and producer. A proposal of a round needs as many before it: so rounds are used up by
 /// slots that were won, and nobody can take the last one at once.
-#[derive(Default)]
-pub struct Wins(BTreeMap<(u64, [u8; 32]), Block>);
+///
+/// While less than a quorum is there every round comes to nothing, and a number has no more than its members have keys for. So after the first [`FREE`] a round begins only so many slots after the
+/// last, twice as many each time ([`rest`]). In the meantime whoever is there goes on asking for votes for the last proposal, and the quorum that comes back locks that one.
+///
+/// They are on the disk too. When every node goes down while a number has no lock, its members know the rounds they have voted in, and nobody could show them a later one.
+pub struct Wins {
+    dir: PathBuf,
+    of: BTreeMap<(u64, [u8; 32]), Block>,
+}
+
+/// Rounds of a number that follow each other as slots are won.
+pub const FREE: usize = 8;
+
+/// Slots from the block of the round before to that of round `round`, at least.
+pub fn rest(round: usize) -> u64 {
+    match round.checked_sub(FREE) {
+        None => 0,
+        Some(n) => 40u64.saturating_mul(1 << n.min(40)),
+    }
+}
+
+/// How many times as long as a round to wait for round `round` before another is begun without a block that was won for it.
+pub fn patience(round: u8) -> u64 {
+    1 << usize::from(round).saturating_sub(FREE).min(16)
+}
+
+/// How many rounds the blocks of these slots, in ascending order, are of: those that come too early count for none.
+fn rounds(slots: impl Iterator<Item = u64>) -> (usize, u64) {
+    slots.fold((0, 0), |(n, last), slot| if n == 0 || slot >= last.saturating_add(rest(n)) { (n + 1, slot) } else { (n, last) })
+}
 
 impl Wins {
+    /// Those in `dir` that are for the next number of `c`: they were checked before they were written.
+    pub fn open(c: &Chain, dir: PathBuf) -> Result<Self, String> {
+        let bad = |e: std::io::Error| format!("{}: {e}", dir.display());
+        std::fs::create_dir_all(&dir).map_err(bad)?;
+        let mut of = BTreeMap::new();
+        for e in std::fs::read_dir(&dir).map_err(bad)? {
+            let at = e.map_err(bad)?.path();
+            match std::fs::read(&at).ok().and_then(|b| Block::from_bytes(&b)).filter(|b| c.fits(b).is_ok()) {
+                Some(b) => drop(of.insert((b.slot(), b.producer), b)),
+                // Of a number that is over, or half written: whoever has it sends it again.
+                None => std::fs::remove_file(&at).map_err(bad)?,
+            }
+        }
+        Ok(Wins { dir, of })
+    }
+
+    fn file(&self, at: &(u64, [u8; 32])) -> PathBuf {
+        self.dir.join(format!("{}-{}", at.0, hex::encode(&at.1[..8])))
+    }
+
     /// Take in `b`, once it is checked. The other block of its win, if this node has one: then its producer has signed two.
     pub fn add(&mut self, c: &Chain, b: &Block, l1_slot: u64) -> Result<Option<Block>, String> {
-        self.0.retain(|_, b| b.seq == c.next_seq());
+        if self.of.values().any(|b| b.seq != c.next_seq()) {
+            self.clear();
+        }
         let at = (b.slot(), b.producer);
-        if let Some(was) = self.0.get(&at) {
+        if let Some(was) = self.of.get(&at) {
             // One proof is enough for a win, so two blocks of it cost nobody more.
             c.fits(b)?;
             return Ok(Some(was).filter(|w| w.header != b.header).cloned());
         }
         c.check(b, l1_slot)?;
-        if self.0.len() >= MOST_WINS {
+        if self.of.len() >= MOST_WINS {
             return Err("more blocks for one number than it has rounds".into());
         }
-        self.0.insert(at, b.clone());
+        std::fs::write(self.file(&at), b.to_bytes()).map_err(|e| format!("{}: {e}", self.file(&at).display()))?;
+        self.of.insert(at, b.clone());
         Ok(None)
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
+    /// The rounds that they have used up: the next proposal is for this one.
+    pub fn rounds(&self) -> usize {
+        rounds(self.of.keys().map(|k| k.0)).0
+    }
+
+    /// The first slot whose winner may begin the next round.
+    pub fn next_slot(&self) -> u64 {
+        match rounds(self.of.keys().map(|k| k.0)) {
+            (0, _) => 0,
+            (n, last) => last.saturating_add(rest(n)),
+        }
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        for at in std::mem::take(&mut self.of).into_keys() {
+            // One that stays is let go of when the node starts again.
+            let _ = std::fs::remove_file(self.file(&at));
+        }
+    }
+
+    /// The one that proposed `batch`.
+    pub fn of_batch(&self, batch: &Digest) -> Option<&Block> {
+        self.of.values().find(|b| b.batch == *batch)
     }
 
     /// Those beside `b`.
     pub fn beside(&self, b: &Block) -> Vec<String> {
-        self.0.values().filter(|x| x.header != b.header).map(|x| hex::encode(x.to_bytes())).collect()
+        self.of.values().filter(|x| x.header != b.header).map(|x| hex::encode(x.to_bytes())).collect()
     }
 }
 

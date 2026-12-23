@@ -12,7 +12,7 @@ use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Lane, Member, Ph
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 
 use super::observer::Follower;
-use super::producers::Wins;
+use super::producers::{Wins, patience};
 use super::{
     BlindCert, Block, Chain, Common, Proposal, DeskState, Digest, Effects, HEADER_BYTES, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
     keep, lane_of_hex, send, unhex, why,
@@ -43,12 +43,13 @@ pub(super) struct Seat {
     slots: Vec<Vec<Secret>>,
     /// Batches proposed for the next number that it has checked and not voted on: another winner of the slot may still come.
     heard: Vec<Heard>,
-    /// Blocks for that number, and by round the block it voted for.
-    wins: Wins,
-    voted: BTreeMap<(u64, u8), Block>,
+    /// Blocks for that number, where there are many producers.
+    wins: Option<Wins>,
     /// The proposals for that number that it has checked, and the one it precommitted last, with its prevotes: a producer that proposes another is shown it.
     bodies: Vec<Proposal>,
     locked_on: Option<Proposal>,
+    /// The number it votes on, and when it last prevoted there, or first heard of it.
+    voting: (u64, u64),
 }
 
 /// A proposal that waits for its rival.
@@ -87,13 +88,14 @@ impl Seat {
                 s.clear();
             }
         }
+        let wins = c.chain.as_ref().map(|k| Wins::open(k, c.dir.join("wins"))).transpose()?;
         let locked_on = said.committee_locked_on.as_ref().map(|(_, p)| Proposal::from_bytes(p).ok_or("a proposal in the log that does not read")).transpose()?;
         let mut before = BTreeMap::from([(0, c.genesis.clone())]);
         if let Some((_, _, _, state)) = &said.latest_checkpoint {
             let s = DeskState::from_bytes(&c.env, state)?;
             before.insert(s.seq, s);
         }
-        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, follows: Follower::default(), slots, heard: vec![], wins: Wins::default(), voted: BTreeMap::new(), bodies: vec![], locked_on })
+        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, follows: Follower::default(), slots, heard: vec![], wins, bodies: vec![], locked_on, voting: (u64::MAX, 0) })
     }
 
     /// Get the published batches that did not reach this member.
@@ -112,15 +114,16 @@ impl Seat {
         self.heard = rest;
         let best = chain.choose(all.iter().map(|h| &h.block)).map(|b| b.batch);
         let Some(h) = all.into_iter().find(|h| Some(h.block.batch) == best) else { return Ok(vec![]) };
-        self.voted.retain(|at, _| at.0 == h.lane.seq);
-        self.voted.insert((h.lane.seq, h.lane.round), h.block);
         self.vote(c, wal, h.from, h.lane, &h.batch, None)
     }
 
     fn vote(&mut self, c: &Common, wal: &mut Wal, to: PeerId, lane: Lane, batch: &BlindBatch, polka: Option<&BlindCert>) -> Result<Effects, String> {
         let old = self.member.stand(lane.seq);
         match self.member.prevote(&c.com, lane, batch, polka) {
-            Some(b) => self.cast(wal, to, old, b, None),
+            Some(b) => {
+                self.voting = (lane.seq, c.now_ms);
+                self.cast(wal, to, old, b, None)
+            }
             None => match self.locked_on.as_ref().filter(|p| p.blind.lane.seq == lane.seq) {
                 // Whoever wins a slot next makes that one again.
                 Some(p) => Ok(vec![super::to_all(super::BroadcastTarget::AllProducers, p.msg(&c.com.lane(lane.seq, p.round), None)?)]),
@@ -171,7 +174,7 @@ impl Seat {
                 (true, _) => Ok(vec![send(from, Self::vote_msg(vote))]),
                 // Another producer has the round. This one makes its next batch for a later one.
                 (false, Some(_)) => {
-                    let block_hex = self.voted.get(&(lane.seq, lane.round)).map(|b| hex::encode(b.to_bytes()));
+                    let block_hex = self.wins.as_ref().and_then(|w| w.of_batch(was)).map(|b| hex::encode(b.to_bytes()));
                     Ok(vec![send(from, WireMsg::RoundTaken { seq: lane.seq, block_hex })])
                 }
                 (false, None) => Err("another batch has this round's prevote".into()),
@@ -189,6 +192,9 @@ impl Seat {
         batch.check(&c.com, &was.root, was.pair, &was.holders, &a).map_err(why)?;
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
         let Some(chain) = &c.chain else { return self.vote(c, wal, from, lane, &batch, polka.as_ref()) };
+        if self.voting.0 != lane.seq {
+            self.voting = (lane.seq, c.now_ms);
+        }
         if self.heard.iter().any(|h| (h.lane, h.block.batch) == (lane, root)) {
             return Ok(vec![]);
         }
@@ -201,23 +207,28 @@ impl Seat {
         }
         // Once it is locked it is too late to say that L1 has no such entries.
         self.queued(c, lane.seq, said.inbox, &said)?;
-        for b in earlier.iter().take(usize::from(lane.round)) {
-            self.wins.add(chain, &block_of(Some(b))?, c.l1_slot)?;
+        let wins = self.wins.as_mut().ok_or("no blocks here")?;
+        for b in earlier.iter().take(usize::from(u8::MAX)) {
+            wins.add(chain, &block_of(Some(b))?, c.l1_slot)?;
         }
-        let twice = self.wins.add(chain, &block, c.l1_slot)?;
+        let twice = wins.add(chain, &block, c.l1_slot)?;
         if let Some(was) = twice {
             return Ok(vec![super::to_all(super::BroadcastTarget::AllWatchtowers, WireMsg::TwoBlocks { blocks_hex: [was, block].map(|b| hex::encode(b.unproved().to_bytes())).into() })]);
         }
         // A quorum's prevotes for a batch say that its block was good when it came.
         if let Some(p) = &polka {
-            if usize::from(lane.round) > self.wins.len().max(usize::from(p.ballot.lane.round) + 1) {
+            // It needs no block for its round. But rounds that follow each other for want of an answer take their time, or whoever has a quorum's prevotes could use them all up.
+            let known = wins.rounds().max(usize::from(p.ballot.lane.round) + 1);
+            let voted = self.said.committee_votes.range((lane.seq, 0, Phase::Prevote)..=(lane.seq, u8::MAX, Phase::Precommit)).next_back().map_or(0, |v| usize::from(v.0.1) + 1);
+            let waited = c.now_ms >= self.voting.1 + c.round_ms * patience(lane.round.saturating_sub(1)) / 2;
+            if usize::from(lane.round) > if waited { known.max(voted) + 1 } else { known } {
                 return Err("a round that nothing came before".into());
             }
             self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block), lock: None });
             return self.vote(c, wal, from, lane, &batch, polka.as_ref());
         }
-        if usize::from(lane.round) >= self.wins.len() {
-            return Err("a round that nothing came before".into());
+        if usize::from(lane.round) >= wins.rounds() {
+            return Err("a round that nothing came before, or that begins too early".into());
         }
         self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block.clone()), lock: None });
         self.heard.push(Heard { from, lane, batch, block, at_ms: c.now_ms });
