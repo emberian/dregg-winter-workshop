@@ -1,10 +1,10 @@
 # How far the provers are from the processor's limit
 
 Asked on 2026-12-23: is our prover at the physical ceiling? **It was not.** On one core the last proof took 41.5 s and takes 26.2 s; on three cores 37.7 s and
-11.0 s; its memory fell from 33.1 to 11.4 GB. The opening of a `large` batch for L1 took 13.8 s and takes 4.5 s. The proofs are the same bytes.
+11.0 s; its memory fell from 33.1 to 11.4 GB. The opening of a `large` batch for L1 took 13.8 s and takes 4.4 s. The proofs are the same bytes.
 
 **Now, on one core**, the last proof's transforms and hashing run within 1.3 times of what their kernels do alone in cache, and the kernels
-within 1.1 to 1.3 times of what the core's vector units allow. The binary commitment is about 1.7 times from that second limit. More comes from other
+within 1.1 to 1.3 times of what the core's vector units allow. The binary commitment is about 1.6 times from that second limit. More comes from other
 hardware or from another plan, not from much more of this work.
 
 ## The machine
@@ -72,18 +72,19 @@ What changed:
 
 | | `2^-4` before | now | `2^-6` before | now |
 |---|---|---|---|---|
-| Commitment | 2,822 | 999 | 12,757 | 3,829 |
-| Opening | 335 | 294 | 1,083 | 700 |
+| Commitment | 2,822 | 972 | 12,757 | 3,690 |
+| Opening | 335 | 295 | 1,083 | 680 |
 | The rest of the proof (its sum-checks) | 850 | not run again | 856 | not run again |
-| **All** | 4,008 | 2,140 (*sum*) | 14,696 | 5,390 (*sum*) |
+| **All** | 4,008 | 2,120 (*sum*) | 14,696 | 5,230 (*sum*) |
 
-"Before" is a proof of the room; "now" is the commitment and the opening of a random table under the same parameters. On three cores the last column's first two rows
-take 1,485 and 306 ms, 2.5 times faster than on one.
+"Before" is a proof of the room; "now" is the commitment and the opening of a random table under the same parameters. On three cores, before the last change below, the last
+column's first two rows took 1,485 and 306 ms where one core took 3,829 and 700: 2.5 times faster.
 
-At `2^-6` the work is 2.95 G butterflies and 33.5 M permutations: 1.1 s and 1.2 s at the vector units' limits, 2.3 s for the 3.8 s measured.
+At `2^-6` the work is 2.95 G butterflies and 33.5 M permutations: 1.1 s and 1.2 s at the vector units' limits, 2.3 s (*estimate*) for the 3.7 s measured.
 
 * **The Keccak trees were hashed one permutation at a time**, 8,200 instructions each, where the TurboSHAKE trees had batches of eight. Only L1's proofs use them.
 * **A code past `2^26` words went in parts of the table's own size**, whose first layers are shorter than a vector. Parts are eight cosets now.
+* A product's reduction takes two shifts for six: 4% of the commitment, less than the count of operations promised.
 
 **`claims` at `2^-6` against `2^-4`** (19.4 s and 3.3 s on a loaded machine): for its `2^27` bits, commitment and opening are 2.28 s and 0.64 s on a quiet core, 3.6 times for a
 code four times as long. Before, 6.4 s and 1.7 s with the parts already mended. The rest of the 19.4 s was other lanes' load.
@@ -93,12 +94,13 @@ code four times as long. Before, 6.4 s and 1.7 s with the parts already mended. 
 A page advised as huge and not free is looked for by compacting memory, which on a fragmented machine stalls and nine times in ten fails. The last proof on one
 core, the same binary: 26.2 s with huge pages while the system had them free, 27.3 s without, and 29.3 s with them at another moment, 15.6 G cycles in the kernel for
 2.4 G. The user's cycles were the same 121 to 123 G. With 33 GB to touch it had been 54.3 s for 39.2.
+Advising no more than `/proc/buddyinfo` says is free was tried and is not in: in the runs taken beside it pages were free, and it made no difference.
 
 ## What is left
 
 **On this processor**, by size:
 
-1. The binary transform: its reduction takes six shifts, and two of the four units shift. Perhaps 0.4 s of a `large` room's 5.4 (*estimate*).
+1. The binary commitment: 1.4 s over the units' limit in a `large` room's 5.2, in the transform and in Keccak alike.
 2. The last proof's cells' check and the rows read: perhaps 2 s of 26 (*estimate*).
 3. Lazy products with 52-bit integers in the 31-bit transform: the same number of operations by count, so not tried.
 
