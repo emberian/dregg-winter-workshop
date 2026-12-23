@@ -5,6 +5,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -1106,7 +1107,7 @@ bool zc_client_sketch::settle(const zc_layer_params & lp, const std::vector<int6
         }
     }
     const std::vector<uint64_t> & r = v_r;
-    bool ok = true;
+    std::atomic<bool> ok{ true };
     parallel_for((int64_t) rows * ZC_SKETCH_TAU, [&](int64_t task) {
         const size_t m = (size_t) (task / ZC_SKETCH_TAU);
         const int l = (int) (task % ZC_SKETCH_TAU);
@@ -1139,7 +1140,7 @@ bool zc_client_sketch::settle(const zc_layer_params & lp, const std::vector<int6
             rhs_p = p61_add(rhs_p, p61_of_i128(part_p));
             if (dual) rhs_m = m61_add(rhs_m, m61_of_i128(part_m));
         }
-        if (lhs_p != rhs_p || (dual && lhs_m != rhs_m)) ok = false;
+        if (lhs_p != rhs_p || (dual && lhs_m != rhs_m)) ok.store(false, std::memory_order_relaxed);
     });
     if (!ok) {
         erase();

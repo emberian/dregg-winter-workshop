@@ -109,7 +109,8 @@ struct zc_hint {
     mutable size_t cached_bytes = 0, budget_bytes = 8ull << 30;
     std::shared_ptr<std::vector<uint64_t>> expand(int j) const;
 };
-// Miner/anyone holding W: compute H, then check it exactly against A_c W (the setup is checked exactly, not sampled).
+// Miner/anyone holding W: compute H = A_c W exactly. False when W is empty, misshapen, or so large that A_c W could
+// leave int64. A client checks the hint it was given with zc_client_sketch::check_hint_binding.
 bool zc_hint_setup(const zc_params & p, const digest & seed, uint64_t layer, const zc_weight & w, zc_hint & out);
 
 // Public per-member record a client needs (no weights, no hint).
