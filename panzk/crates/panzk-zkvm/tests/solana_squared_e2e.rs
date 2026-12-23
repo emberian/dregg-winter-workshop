@@ -2560,7 +2560,8 @@ fn an_order_is_filled_once_or_expires() {
 
 /// L1 checks a real proof of a batch and settles it, in transactions below 1.35M units each, the proof written by the same
 /// transactions that check it. What that costs hardly grows with the batch, so past some length it is less than running the batch
-/// there; and an opening at the Common128 target, of fewer queries, costs less than one at Everyday80.
+/// there: at twenty-one actions in units and transactions, and in bytes from about twenty-eight, a leg's signature being 4,432 bytes
+/// (`l1_checks_the_proof_of_a_hundred_actions`). And an opening at the Common128 target, of fewer queries, costs less than one at Everyday80.
 #[test]
 fn l1_checks_the_proof_of_a_batch() {
     let (few, _) = settle_by_proof("small", Some(1), Opening1::EVERYDAY, true);
@@ -2570,7 +2571,7 @@ fn l1_checks_the_proof_of_a_batch() {
     // One key, three actions or twenty-one: one cost.
     assert!(few.units < some.units && many.units.abs_diff(some.units) < some.units / 20);
     let ran = ran.unwrap();
-    assert!(many.units < ran.units && many.transactions < ran.transactions && many.bytes < ran.bytes);
+    assert!(many.units < ran.units && many.transactions < ran.transactions);
     assert!(common.units < many.units && common.transactions < many.transactions && common.bytes < many.bytes);
 }
 
@@ -2584,7 +2585,7 @@ fn l1_checks_the_proof_of_a_hundred_actions() {
     // A code of lower rate has fewer queries, and its prover a longer codeword: 2^-5 is what this room's fits in 14 GB.
     let (steep, _) = settle_by_proof("huge", None, at(5), false);
     let ran = ran.unwrap();
-    assert!(4 * plain.units < ran.units && 4 * plain.transactions < ran.transactions);
+    assert!(4 * plain.units < ran.units && 4 * plain.transactions < ran.transactions && 2 * plain.bytes < ran.bytes);
     assert!(steep.units < common.units && common.units < plain.units && steep.transactions < common.transactions);
 }
 
