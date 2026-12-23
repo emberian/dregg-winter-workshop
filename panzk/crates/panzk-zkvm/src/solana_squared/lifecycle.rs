@@ -278,7 +278,8 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let vk = vk_of(&VkDesc::QwenGate(key.clone()));
     b.register(vk).map_err(why)?;
     b.create(key_of(&gate_address()), vk, None, short(&gate.commitment())).map_err(why)?;
-    b.deposit(key_of(&FUNDER), BROUGHT).map_err(why)?;
+    // Alice pays it in above, so she is who has it back.
+    b.deposit_back(key_of(&FUNDER), BROUGHT, key_of(&address(&alice))).map_err(why)?;
     let mut g = GateRun { world: &w, b, key, gate, owner: &devices[3..6], funder, proofs: Vec::new(), salt: 0 };
     let receipt = fixture("ordinary.evidence")?;
     let what = format!("L3 child: a gate of 1,000 SOL, 2 released on a {} B Qwen3.5 receipt", receipt.len());
