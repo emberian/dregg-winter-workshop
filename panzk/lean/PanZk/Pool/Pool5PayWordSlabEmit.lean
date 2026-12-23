@@ -275,8 +275,8 @@ theorem maskWordW_sound (w : Nat → BitVec 64) (mask x : WWord) :
 
 /-! ## 3. Public Statement (`26` Words) & Validated Settlement Witness -/
 
-/-- Public statement handles of `pool5PayWordSettleCircuit` (`26` `u64` words — zero payer↔payee
-graph or amount leaked on-chain!). `settleMode` is `0` for a recipient tick settlement and `1`
+/-- Public statement handles of `pool5PayWordSettleCircuit` (`26` `u64` words; neither party nor
+any amount is among them). `settleMode` is `0` for a recipient tick settlement and `1`
 for a payer refund, which the verifier admits only once `currentSlot ≥ expirySlot`. -/
 structure PayWordSettlePubWires where
   poolRoot        : WVec 4
@@ -384,7 +384,7 @@ theorem payword_refund_recoverable {d maxSteps : Nat}
   rw [← v.hpaidMul, ← v.hconserve, Nat.add_sub_cancel_left]
   simpa using v.hrefundPos h
 
-/-! ## 4. Zero-Magic-Offset `SlabM` Circuit Construction -/
+/-! ## 4. The `SlabM` circuit -/
 
 /-- Allocate the `26`-word public statement of `pool5PayWordSettleCircuit`. -/
 def allocPayWordPub : SlabM PayWordSettlePubWires := do
@@ -435,7 +435,7 @@ structure PayWordPrivHandles where
 /-- Private body of `pool5PayWordSettleCircuit d maxSteps`. -/
 def pool5PayWordBody (d maxSteps : Nat) (pub : PayWordSettlePubWires) :
     SlabM (PayWordSettlePubWires × PayWordPrivHandles) := do
-  -- 1. Allocate private primary witness handles (52 words, zero magic indices):
+  -- 1. The private opening (52 words):
   let asset            ← allocPrivVec 4
   let depositAmt       ← allocPrivWord
   let saltIn           ← allocPrivVec 3

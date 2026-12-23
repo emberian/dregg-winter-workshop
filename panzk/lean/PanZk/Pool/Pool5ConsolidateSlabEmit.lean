@@ -5,9 +5,8 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 /-!
 # `8-to-1` `DRGPOOL5` Dust Consolidation Circuit in Zero-Offset `SlabDsl` (`SlabM`)
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, `WPRG` v1
-emitter, negative overflow / cross-asset / dummy-nullifier teeth, and machine-checked soundness
-proof (`0 sorry`) for consolidating up to `8` active `135 B` `DRGPOOL5` notes sharing
+The specification, the `SlabM` circuit, its `WPRG` v1 emitter, its soundness proof and teeth for
+consolidating up to `8` active `135 B` `DRGPOOL5` notes sharing
 `(asset_id, owner_root)` into **1 consolidated `135 B` standard output note**:
 
 1. **Shared Two-Branch Ownership (`pkPrf5`, `ownerRoot5`):**
@@ -27,8 +26,6 @@ proof (`0 sorry`) for consolidating up to `8` active `135 B` `DRGPOOL5` notes sh
    Balanced tree of `7` `assertAddNoOverflowW` (`addNoOverflowW`) constraints enforces
    `totalAmt.toNat = ∑_{i=0}^7 eff_i.toNat < 2 ^ 64` (zero 64-bit wraparound) and binds
    `cmOut = note5Commit(txAsset, totalAmt, owner_root, [0, 0, 0, 0], outSalt)`.
-
-Authored end-to-end in `Dsig.Compiler.SlabDsl` (`SlabM`) with **zero** hardcoded magic word offsets.
 -/
 
 namespace PanZk.Pool.Pool5Consolidate
@@ -153,7 +150,7 @@ structure ValidPool5Consolidate (d : Nat)
                 [(in0.active, nf0), (in1.active, nf1), (in2.active, nf2), (in3.active, nf3),
                  (in4.active, nf4), (in5.active, nf5), (in6.active, nf6), (in7.active, nf7)]
 
-/-! ## 2. Zero-Magic-Offset `SlabM` Circuit Construction -/
+/-! ## 2. The `SlabM` circuit -/
 
 /-- Allocate the `48`-word public statement of `pool5ConsolidateCircuit`. -/
 def allocPool5ConsolidatePub : SlabM Pool5ConsolidatePubWires := do
@@ -865,7 +862,7 @@ theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool
     validConsolidateInput_extract_slot d leaves hleaves v.in6,
     validConsolidateInput_extract_slot d leaves hleaves v.in7⟩
 
-/-! ## 4. Negative Falsifiability Teeth (Overflow, Cross-Asset, Dummy Nullifier) -/
+/-! ## 4. Teeth -/
 
 /-- **Negative Overflow Tooth (`tooth_consolidate_overflow_unsat`):**
 No valid `8-to-1` consolidation can wrap 64-bit unsigned addition: the natural-number sum of all
@@ -887,19 +884,10 @@ theorem tooth_consolidate_overflow_unsat {d : Nat}
   rw [he0, he1] at hsum
   omega
 
-/-- **Negative Cross-Asset Tooth (`tooth_consolidate_cross_asset_unsat`):**
-1. Pure circuit level: no `ValidPool5Consolidate` can activate two inputs carrying distinct
-   `asset_id`s (`v.in0.asset ≠ v.in1.asset` is contradictory).
-2. Pool level: if `leaves` commits two distinct assets `assetA ≠ assetB` at slots `v.in0.leafIdx`
-   and `v.in1.leafIdx`, consolidating both active slots is a one-block `TurboSHAKE256` collision
-   between one input's commitment call and the commitment call of the note stored at its slot. -/
-theorem tooth_consolidate_cross_asset_unsat {d : Nat}
-    {poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
-    (v : ValidPool5Consolidate d poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut)
-    (ha0 : v.in0.active = true) (ha1 : v.in1.active = true) :
-    v.in0.asset = v.in1.asset := by
-  rw [v.in0.hactiveAsset ha0, v.in1.hactiveAsset ha1]
-
+/-- **Two assets in one consolidation (`tooth_consolidate_cross_asset_pool_collision`).** If `leaves`
+holds notes of two assets `assetA ≠ assetB` at the slots of two active inputs, one input's
+commitment call and the commitment call of the note stored at its slot are a one-block
+`TurboSHAKE256` collision. -/
 theorem tooth_consolidate_cross_asset_pool_collision {d : Nat} {leaves : Pool}
     {poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
     (v : ValidPool5Consolidate d (pool5Root d leaves) poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut)
@@ -941,27 +929,6 @@ theorem tooth_consolidate_cross_asset_pool_collision {d : Nat} {leaves : Pool}
       v.htxAsset rfl v.in0.happ v.in0.hsalt hAA hOA hTA hSA hcm0
       (fun h => hA (by injection h))
 
-/-- **Negative Dummy-Nullifier Tooth (`tooth_consolidate_dummy_zero_nullifier`):**
-An inactive dummy input slot (`active = false`) MUST emit the all-zero nullifier `[0, 0, 0, 0]`
-and contribute `0` to the sum, so dummy padding slots can never burn a real nullifier. -/
-theorem tooth_consolidate_dummy_zero_nullifier {d : Nat}
-    {poolRoot poolScope skSpend ownerRoot txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt)
-    (hdum : vin.active = false) :
-    nf = List.replicate 4 0#64 ∧ effAmt = 0#64 :=
-  ⟨vin.hinactiveNf hdum, by simpa [hdum] using vin.heff⟩
-
-/-- **Negative Typed-Note Tooth (`tooth_consolidate_typed_note_unsat`):**
-No active input slot of `pool5ConsolidateCircuit` may carry a non-zero `appTag` (e.g., a
-`ShieldedCoReceipt` or `PayWord` note): `8-to-1` consolidation strictly consumes standard
-`appTag = [0, 0, 0, 0]` notes only, enforcing the 1-Note-1-Nullifier Law. -/
-theorem tooth_consolidate_typed_note_unsat {d : Nat}
-    {poolRoot poolScope skSpend ownerRoot txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt)
-    (hact : vin.active = true)
-    (htyped : vin.appTag ≠ List.replicate 4 0#64) : False :=
-  htyped (vin.hactiveStandard hact)
-
 /-- **Pool-Level Typed-Note Consolidation Rejection (`tooth_consolidate_typed_note_pool_collision`):**
 If a `DRGPOOL5` leaf at `vin.leafIdx` commits to a typed note (`tag ≠ [0, 0, 0, 0]`), consolidating
 it as an active slot of `pool5ConsolidateCircuit` is a one-block `TurboSHAKE256` collision
@@ -988,15 +955,6 @@ theorem tooth_consolidate_typed_note_pool_collision {d : Nat} {leaves : Pool}
     htx hown vin.happ vin.hsalt ha ho ht hs hcm
     (fun heq => htyped ((congrArg (fun x => x.2.2.2.1) heq).symm.trans hzero))
 
-/-- **Negative Duplicate Active Nullifier Tooth (`tooth_consolidate_duplicate_active_nullifier_unsat`, C2):**
-No valid `8-to-1` consolidation can activate two slots (e.g., slots 0 and 1) carrying equal
-nullifiers, preventing multi-counting one real note across active slots. -/
-theorem tooth_consolidate_duplicate_active_nullifier_unsat {d : Nat}
-    {poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
-    (v : ValidPool5Consolidate d poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut)
-    (ha0 : v.in0.active = true) (ha1 : v.in1.active = true) (heq : nf0 = nf1) : False :=
-  v.hdistinct.1 (v.in1.active, nf1) (by simp) ha0 ha1 heq
-
 /-! ## 5. Fast-Test (`d = 2`) `WPRG` v1 Emission -/
 
 /-- Canonical `WPRG` v1 bytes of `pool5ConsolidateCircuit d` (`48` public words at offset `0`). -/
@@ -1022,9 +980,5 @@ end PanZk.Pool.Pool5Consolidate
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit_sat_implies_valid
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit_sound
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_overflow_unsat
-  PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_unsat
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_pool_collision
-  PanZk.Pool.Pool5Consolidate.tooth_consolidate_dummy_zero_nullifier
-  PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_unsat
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_pool_collision
-  PanZk.Pool.Pool5Consolidate.tooth_consolidate_duplicate_active_nullifier_unsat

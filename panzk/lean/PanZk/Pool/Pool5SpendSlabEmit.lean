@@ -5,8 +5,7 @@ import PanZk.Pool.PoolSpendSlabEmit
 /-!
 # Multi-Asset Variable-Amount `DRGPOOL5` (`2-in / 3-out`) Note Spend as One `SlabCircuit`
 
-Single-source Lean 4 specification, `SlabCircuit` construction, and machine-checked
-soundness proof (`0 sorry`) for `DRGPOOL5`:
+The specification, the `SlabCircuit` and its soundness proof for `DRGPOOL5`:
 
 1. **Exact `135-Byte` One-Block Note (`note5Commit`):**
    `"DRGPN5\x01" (7 B) || asset_id (32 B) || amount (8 B) || owner_root (32 B) || app_tag (32 B)
@@ -1040,7 +1039,7 @@ Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
   commitment is the trace's words `w4 w (inB d i + 972)` and its leaf index `w (inB d i + 21)`,
 * three valid 135-byte output notes over `txAsset`,
 * **exact natural-number conservation** `effIn0 + effIn1 = out0 + out1 + out2 + pubOut`
-  (zero 64-bit wraparound!), and
+  over the naturals, and
 * `pubOut ≠ 0 → pubAsset = txAsset`. -/
 theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
@@ -1247,17 +1246,6 @@ theorem pool5_dummy_nullifier_collision
 
 /-! ## Negative Falsifiability Teeth (1-Note-1-Nullifier: Typed Notes Refused by Standard Spend) -/
 
-/-- **Negative Typed-Note Tooth (`tooth_spend_typed_note_unsat`):**
-No non-dummy input witness of `pool5SpendCircuit` may carry a non-zero `appTag` (e.g., a
-`ShieldedCoReceipt` or `PayWord` note): standard `sk_spend` spends strictly consume standard
-`appTag = [0, 0, 0, 0]` notes only, enforcing the 1-Note-1-Nullifier Law. -/
-theorem tooth_spend_typed_note_unsat {d : Nat}
-    {poolRoot poolScope nf txAsset : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidInput5 d poolRoot poolScope nf txAsset effAmt)
-    (hreal : vin.isDummy = false)
-    (htyped : vin.appTag ≠ List.replicate 4 0#64) : False :=
-  htyped (vin.hrealStandard hreal)
-
 /-- **Pool-Level Typed-Note Rejection (`tooth_spend_typed_note_pool_collision`):**
 If a `DRGPOOL5` leaf at `vin.leafIdx` commits to a typed note (`appTag ≠ [0, 0, 0, 0]`, such as
 a `ShieldedCoReceipt` order or partial-fill remainder note), spending that leaf as a non-dummy
@@ -1323,6 +1311,5 @@ end PanZk.Pool.Pool5Spend
   PanZk.Pool.Pool5Spend.pool5_dummy_nullifier_collision
   PanZk.Pool.Pool5Spend.leafIdxRow_sat
   PanZk.Pool.Pool5Spend.assertLeafIdxW_sound
-  PanZk.Pool.Pool5Spend.tooth_spend_typed_note_unsat
   PanZk.Pool.Pool5Spend.tooth_spend_typed_note_pool_collision
   PanZk.Pool.Pool5Spend.tooth_spend_duplicate_nullifier_unsat

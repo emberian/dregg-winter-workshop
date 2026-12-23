@@ -4,8 +4,7 @@ import PanZk.Pool.Pool5SpendSlabEmit
 /-!
 # Unified Rolling Partial-Fill `ShieldedCoReceipt` Fill / Cancel / Reclaim (`DRGPOOL5`) in `SlabM`
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit construction, negative
-falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) for
+The specification, the `SlabM` circuit, its soundness proof and teeth for
 `dreggference_wire::coreceipt_flash`:
 
 1. **1-Note-1-Nullifier Law (`coReceiptFillKey`, `coReceiptNoteOwnerRoot`, `appTag ≠ 0`):**
@@ -22,8 +21,8 @@ falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) for
      post-expiry reclaims (`tooth_fill_cancel_same_nullifier`).
 2. **Unified `actionMode ∈ {0 = Fill, 1 = MakerCancel, 2 = PostExpiryReclaim}`:**
    * Mode `0` (`Fill`): requires `outAmount = soldAmount > 0`, `soldAmount + remAfter = remSellBefore`,
-     derives deterministic remainder salt `remSalt = remSalt5(nf, remAfter)` in-circuit (preventing
-     solver salt-griefing!), commits `remainderOrRefundCm` to the rolling `RemainderCoReceiptNote`
+     derives the remainder salt `remSalt = remSalt5(nf, remAfter)` in-circuit (a solver
+     cannot choose it), commits `remainderOrRefundCm` to the rolling `RemainderCoReceiptNote`
      (or `[0; 4]` when `remAfter = 0`), enforces `minBuyReq ≤ buyDelivered`, and commits
      `buyProceedsCm = note5Commit(buyMint, buyDelivered, receivePrecommit, [0; 4], proceedsSalt)`
      with `proceedsSalt = proceedsSalt5(fillKey, nf)` derived in-circuit. The salt is no prover
@@ -37,8 +36,6 @@ falsifiability teeth, and machine-checked soundness proofs (`0 sorry`) for
    * All four bus-port payload fields `(busSchema, sellMint, buyMint, outAmount, minBuyReq)` are
      **public wires** bound on-chain into `statements_root`, closing witness substitution across
      `PQMMRA02` `.zolean` theorem and `pqtlsn` oracle receipts while keeping only `busSalt` private.
-
-Authored end-to-end in `Dsig.Compiler.SlabDsl` (`SlabM`) with **zero** hardcoded magic word offsets.
 -/
 
 namespace PanZk.Pool.CoReceiptFill
@@ -505,7 +502,7 @@ structure ValidCoReceiptFill (d : Nat)
       (coReceiptBusWords sellMint buyMint outAmount minBuyReq) busSalt
   hbusOff        : hasBusLink = false → busPortCommit = List.replicate 4 0#64
 
-/-! ## 4. Zero-Magic-Offset `SlabM` Circuit Construction -/
+/-! ## 4. The `SlabM` circuit -/
 
 /-- Allocate the `50`-word public statement of `coReceiptFillCircuit`. -/
 def allocCoReceiptFillPub : SlabM CoReceiptFillPubWires := do
@@ -559,7 +556,7 @@ theorem quadMerkleStepW_adv (leafIdx : WWord) (t : Nat) (cur : WVec 4) :
 
 /-- Private body of the unified `coReceiptFillCircuit` at 4-ary tree depth `d`. -/
 def coReceiptFillBody (d : Nat) (pub : CoReceiptFillPubWires) : SlabM CoReceiptFillPubWires := do
-  -- 1. Allocate private primary witness handles (37 words, zero magic indices):
+  -- 1. The private opening (37 words):
   let isFill         ← allocPrivWord
   let isCancel       ← allocPrivWord
   let isReclaim      ← allocPrivWord
@@ -1251,7 +1248,7 @@ theorem coReceiptFillCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
 
 /-- **Negative Tooth (`tooth_overfill_unsat`):**
 Overfilling or over-reclaiming (`outAmount > remSellBefore`) is **provably unsatisfiable** for any
-action mode and any witness `w` (no 64-bit unsigned subtraction wraparound!). -/
+action mode and any witness `w`. -/
 theorem tooth_overfill_unsat (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf appTag sellMint : List (BitVec 64))
     (actionMode remSellBefore outAmount : BitVec 64)

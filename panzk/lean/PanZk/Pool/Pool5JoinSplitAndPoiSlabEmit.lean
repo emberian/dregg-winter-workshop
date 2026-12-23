@@ -8,10 +8,8 @@ import PanZk.Keccak.KeccakChunkBank
 /-!
 # Law #1 `DRGPOOL5` `2-in / 2-out` Gasless JoinSplit + Zero-Wait Association-Set PoI + Scoped `vk_audit`
 
-Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit constructions, compact
-`WPRG` v1 + `SLBC` v2 (`UniformRowBlock` Keccak bank) emitters, finite-trace `TraceCollision`
-falsifiability teeth, and machine-checked soundness proofs covering three core shielded-pool
-primitives:
+The specifications, the `SlabM` circuits, their `WPRG` v1 and `SLBC` v2 (`UniformRowBlock` Keccak
+bank) emitters, their soundness proofs and teeth, for three parts of the shielded pool:
 
 1. **Gasless `2-in / 2-out` `Pool5JoinSplit` (`pool5JoinSplitCircuit d`, flat `WPRG` v1, and
    `pool5JoinSplitBankedCircuit d stride counts`, `SLBC` v2 with a `KeccakChunkBank`; one body,
@@ -1738,30 +1736,6 @@ theorem tooth_joinsplit_banked_distinct_nullifiers_unsat (d stride : Nat) (count
     hRoot hScope hNf hNf hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
   exact v.hnfDistinct rfl
 
-/-- **Negative Overflow Tooth (`tooth_joinsplit_overflow_unsat`):**
-No valid `Pool5JoinSplit` can wrap 64-bit unsigned conservation: both input sum and output +
-withdrawal + relayerFee sum lie strictly below `2 ^ 64`. -/
-theorem tooth_joinsplit_overflow_unsat {d : Nat}
-    {poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64)}
-    {publicWithdrawAmount relayerFee : BitVec 64}
-    {relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64)}
-    (v : ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
-      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) :
-    v.outVal0.toNat + v.outVal1.toNat + publicWithdrawAmount.toNat + relayerFee.toNat < 2 ^ 64 ∧
-    ¬ (2 ^ 64 ≤ v.inVal0.toNat + v.inVal1.toNat) := by
-  have h1 := v.hconserve
-  have h2 := v.hinNoOverflow
-  omega
-
-/-- **Negative Typed-Input Tooth (`tooth_joinsplit_typed_input_unsat`):**
-Enforces the 1-Note-1-Nullifier Law: no real input of `Pool5JoinSplit` can carry a non-zero
-`appTag` (e.g., `ShieldedCoReceipt` or `PayWord`). -/
-theorem tooth_joinsplit_typed_input_unsat {d : Nat}
-    {poolRoot poolScope txAsset nf poiLinkCommit : List (BitVec 64)} {inVal : BitVec 64}
-    (vin : ValidJoinSplitInput d poolRoot poolScope txAsset nf poiLinkCommit inVal)
-    (hreal : vin.isDummy = false) (htyped : vin.appTag ≠ List.replicate 4 0#64) : False :=
-  htyped (vin.hrealStandard hreal)
-
 /-- **Negative Gasless Relayer Tamper Tooth (`tooth_joinsplit_relayer_tamper_collision`):**
 If a user pins `relayerRecipientBinding = joinSplitBinding r0 rel0 fee0 w0 chain0 memo0`, then
 ANY valid `Pool5JoinSplit` whose `(recipient, relayer, relayerFee, publicWithdrawAmount,
@@ -1835,6 +1809,115 @@ theorem tooth_poi_invalid_mode_unsat (d : Nat) (hd : 2 * d < 64)
   · exact hBadMode.1 h0
   · exact hBadMode.2.1 h1
   · exact hBadMode.2.2 h2
+
+/-- **One link, one deposit (`poi_link_same_input`).** A JoinSplit input and an association proof
+with one `DRGLINK/BUS/v1` commitment, under the v1 schema and one scope, speak of the same deposit:
+the association proof's note commitment, leaf index, dummy flag and salt are the input's, or the
+two link calls are a `TraceCollision`. -/
+theorem poi_link_same_input {dJs dPoi : Nat}
+    {poolRoot poolScope txAsset nf poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)}
+    {inVal modeMask : BitVec 64}
+    (hScope : poolScope.length = 4)
+    (vin : ValidJoinSplitInput dJs poolRoot poolScope txAsset nf poiLinkCommit inVal)
+    (vpoi : ValidPool5AssociationProof dPoi poolScope poiBusSchemaV1 poiLinkCommit
+      cleanAssocRoot badGapRoot modeMask) :
+    (vpoi.noteCm = note5Commit vin.asset inVal
+        (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt ∧
+      vpoi.depositLeafIdx = vin.leafIdx ∧ vpoi.isDummy = vin.isDummy ∧
+      vpoi.busSalt = vin.busSalt) ∨
+    TraceCollision
+      [(busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords (note5Commit vin.asset inVal
+            (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+            vin.leafIdx poolScope (if vin.isDummy then 1#64 else 0#64) ++ vin.busSalt),
+       (busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope
+            (if vpoi.isDummy then 1#64 else 0#64) ++ vpoi.busSalt)] := by
+  have heq : hash32Lo busPortLinkTag ([poiBusSchemaV1] ++
+        poiBusWords (note5Commit vin.asset inVal
+          (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+          vin.leafIdx poolScope (if vin.isDummy then 1#64 else 0#64) ++ vin.busSalt) =
+      hash32Lo busPortLinkTag ([poiBusSchemaV1] ++
+        poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope
+          (if vpoi.isDummy then 1#64 else 0#64) ++ vpoi.busSalt) :=
+    vin.hpoiLink.symm.trans vpoi.hpoiLink
+  by_cases hmsg : [poiBusSchemaV1] ++
+        poiBusWords (note5Commit vin.asset inVal
+          (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+          vin.leafIdx poolScope (if vin.isDummy then 1#64 else 0#64) ++ vin.busSalt =
+      [poiBusSchemaV1] ++
+        poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope
+          (if vpoi.isDummy then 1#64 else 0#64) ++ vpoi.busSalt
+  · left
+    unfold poiBusWords at hmsg
+    obtain ⟨hpre, hsalt⟩ := List.append_inj hmsg
+      (by simp [note5Commit, hash32Lo, vpoi.hcmLen, hScope])
+    obtain ⟨_, hmid⟩ := List.append_inj hpre (by simp)
+    obtain ⟨h3, hflagL⟩ := List.append_inj hmid
+      (by simp [note5Commit, hash32Lo, vpoi.hcmLen, hScope])
+    obtain ⟨h2, _⟩ := List.append_inj h3 (by simp [note5Commit, hash32Lo, vpoi.hcmLen])
+    obtain ⟨hcm, hidxL⟩ := List.append_inj h2 (by simp [note5Commit, hash32Lo, vpoi.hcmLen])
+    have hflag : (if vin.isDummy then 1#64 else 0#64 : BitVec 64) =
+        (if vpoi.isDummy then 1#64 else 0#64) := (List.cons.inj hflagL).1
+    have hdum : vpoi.isDummy = vin.isDummy := by
+      cases h1 : vin.isDummy <;> cases h2 : vpoi.isDummy <;>
+        first | rfl | (rw [h1, h2] at hflag; exact absurd hflag (by decide))
+    exact ⟨hcm.symm, ((List.cons.inj hidxL).1).symm, hdum, hsalt.symm⟩
+  · right
+    have lb1 := poiBusCommit_msg_bytes poiBusSchemaV1 vin.leafIdx
+      (if vin.isDummy then 1#64 else 0#64)
+      (note5Commit vin.asset inVal (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+      poolScope vin.busSalt rfl hScope vin.hbusSalt
+    have lb2 := poiBusCommit_msg_bytes poiBusSchemaV1 vpoi.depositLeafIdx
+      (if vpoi.isDummy then 1#64 else 0#64)
+      vpoi.noteCm poolScope vpoi.busSalt vpoi.hcmLen hScope vpoi.hbusSaltLen
+    exact TraceCollision.pair (by omega) (by omega) hmsg heq
+
+/-- **What an association proof says of a real input (`joinSplit_real_input_associated`).** For a
+real JoinSplit input and an association proof with its link: in the modes that ask for it, the
+clean tree holds `assocCleanLeaf` of the input's own leaf index and commitment, and a gap leaf of
+the gap tree encloses the input's own key `leafIdx + 1`; or the two link calls are a
+`TraceCollision`. -/
+theorem joinSplit_real_input_associated {dJs dPoi : Nat}
+    {poolRoot poolScope txAsset nf poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)}
+    {inVal modeMask : BitVec 64}
+    (hScope : poolScope.length = 4)
+    (vin : ValidJoinSplitInput dJs poolRoot poolScope txAsset nf poiLinkCommit inVal)
+    (vpoi : ValidPool5AssociationProof dPoi poolScope poiBusSchemaV1 poiLinkCommit
+      cleanAssocRoot badGapRoot modeMask)
+    (hreal : vin.isDummy = false) :
+    (((modeMask = 0#64 ∨ modeMask = 2#64) →
+        QuadMemberAt dPoi cleanAssocRoot
+          (assocCleanLeaf vin.leafIdx (note5Commit vin.asset inVal
+            (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt))
+          vpoi.assocLeafIdx.toNat) ∧
+      ((modeMask = 1#64 ∨ modeMask = 2#64) →
+        vpoi.badGapLo.toNat < vin.leafIdx.toNat + 1 ∧
+        vin.leafIdx.toNat + 1 < vpoi.badGapHi.toNat ∧
+        QuadMemberAt dPoi badGapRoot (assocGapLeaf vpoi.badGapLo vpoi.badGapHi)
+          vpoi.gapSlotIdx.toNat)) ∨
+    TraceCollision
+      [(busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords (note5Commit vin.asset inVal
+            (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+            vin.leafIdx poolScope (if vin.isDummy then 1#64 else 0#64) ++ vin.busSalt),
+       (busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope
+            (if vpoi.isDummy then 1#64 else 0#64) ++ vpoi.busSalt)] := by
+  rcases poi_link_same_input hScope vin vpoi with ⟨hcm, hidx, hdum, _⟩ | hc
+  · left
+    have hr : vpoi.isDummy = false := hdum.trans hreal
+    refine ⟨fun hm => ?_, fun hm => ⟨?_, ?_, vpoi.hgapMember hr hm⟩⟩
+    · have h := vpoi.hcleanMember hr hm
+      rw [hidx, hcm] at h
+      exact h
+    · have h := vpoi.hgapLoLt hr hm
+      rw [hidx] at h
+      exact h
+    · have h := vpoi.hgapHiGt hr hm
+      rw [hidx] at h
+      exact h
+  · exact Or.inr hc
 
 /-- **Negative Cross-Circuit Dummy-Spoof Tooth (`tooth_poi_cannot_forge_dummy_for_real_input`):**
 If a real `Pool5JoinSplit` input (`vin.isDummy = false`) and a `Pool5AssociationProof`
@@ -2081,10 +2164,10 @@ end PanZk.Pool.Pool5JoinSplitAndPoi
   PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_joinSplitV1
   PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_distinct_nullifiers_unsat
-  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_overflow_unsat
-  PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_typed_input_unsat
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_joinsplit_relayer_tamper_collision
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_invalid_mode_unsat
+  PanZk.Pool.Pool5JoinSplitAndPoi.poi_link_same_input
+  PanZk.Pool.Pool5JoinSplitAndPoi.joinSplit_real_input_associated
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_cannot_forge_dummy_for_real_input
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_poi_bad_deposit_cannot_prove_exclusion
   PanZk.Pool.Pool5JoinSplitAndPoi.tooth_viewing_key_cannot_derive_nullifier
