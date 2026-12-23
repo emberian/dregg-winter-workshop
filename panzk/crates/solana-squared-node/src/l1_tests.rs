@@ -631,10 +631,11 @@ mod by_last_proof {
             Proved { n, proof, after, programs, exits, checker, ledger_keys }
         }
 
-        /// A new L1 whose vault names `key`, with the deposit the batch takes in, and the batch's header.
+        /// A new L1 in the slot after the vault's first, whose vault names `key`, with the deposit the batch takes in, and the batch's header.
         fn open(&mut self, so: &[u8], key: &[u8; 32]) -> (InMemoryLiteSvmL1, Header) {
             self.n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(key)), floors_enabled: false };
             let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
+            l.warp_slots(self.n.manifest.slot_len).unwrap();
             l.rpc.add_program(&CHECKER, &self.checker).unwrap();
             l.deposit(20_000_000, &solana_key(&A), None).unwrap();
             let h = next(&l, l.vault_address, self.after.commitment(), &self.exits);
@@ -744,6 +745,9 @@ mod by_last_proof {
     }
 
     impl L1Rpc for Metered {
+        fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+            self.l1.owned(program, len)
+        }
         fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
             self.l1.accounts(keys)
         }
