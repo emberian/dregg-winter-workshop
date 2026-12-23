@@ -223,14 +223,14 @@ def handOff : Stm :=
 
 /-! ## The end -/
 
-def fUntil := own
-
-/-- No batch settled for the lease and the slots past it: nothing is taken in or settled any more. Accounts: vault. -/
+/-- No batch settled for the lease and the slots past it: nothing is taken in or settled any more. A time past the largest slot does not come. Accounts: vault. -/
 def freeze : Stm :=
   let v := acct 0
+  let most : E := .lit 0xffffffffffffffff
   .all [
     must 580 (eq (at_ countAt) 1), must 581 (eq ixl 1), isLive v, must 582 (ne (field v vWindSlots) 0),
-    put fUntil (field v vSettled), addTo fUntil (field v vLease), addTo fUntil (field v vWindSlots), clock, must 583 (lt (at_ fUntil) slotNow),
+    must 583 (le (field v vLease) (most - field v vSettled)), must 583 (le (field v vWindSlots) (most - (field v vSettled + field v vLease))),
+    clock, must 583 (lt (field v vSettled + field v vLease + field v vWindSlots) slotNow),
     .st .b1 v (aData + vFrozen) 1]
 
 /-- An entry that no batch took goes back to whom its record names, and the record to who paid for it. Accounts: vault, the record, those two. -/
