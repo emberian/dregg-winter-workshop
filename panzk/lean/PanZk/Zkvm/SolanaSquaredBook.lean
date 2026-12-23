@@ -10,6 +10,7 @@ import PanZk.Zkvm.SolanaSquaredBook.SettlerPay
 import PanZk.Zkvm.SolanaSquaredBook.OrderFill
 import PanZk.Zkvm.SolanaSquaredBook.Pays
 import PanZk.Zkvm.SolanaSquaredBook.Signature
+import PanZk.Zkvm.SolanaSquaredBook.ChildIdentity
 
 /-!
 # `solanaSquaredStepBook`: a batch of the SolanaSquared kernel as one proof
@@ -34,4 +35,5 @@ import PanZk.Zkvm.SolanaSquaredBook.Signature
 * `SettlerPay`: an exit for the work of settling a batch is paid to who did the work, whoever signs the settlement.
 * `OrderFill`: an order from another chain, filled by a deposit: it has one record, filled and delivered or expired and never delivered.
 * `Pays`: whom a batch pays is what its transactions' digests name.
+* `ChildIdentity`: a child ledger is the account it settles through, under its parent. Its key names its code alone, and a signature made in one child is good in no other.
 -/
