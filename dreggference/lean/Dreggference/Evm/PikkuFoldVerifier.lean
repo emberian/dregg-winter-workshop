@@ -5,17 +5,16 @@ import Dsig.Crypto.PikkuFoldSound
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Single-Source Lean-Emitted Post-Quantum EVM Verifier (`Dreggference.Evm.PikkuFoldVerifier`)
+# `PikkuFoldVerifier`: the EVM verifier of `PKFK` proofs
 
-Emits `PikkuFoldVerifier.bin` (`< 24,576 B` EIP-170, zero BN254 curves, zero Groth16 trusted setup,
-zero `solc`) verifying `Standard128` (`>= 128.2b` quantum Core-SVP) `TTRP-PikkuFold` Keccak-256
-(`PKFK`) proofs in a single Ethereum transaction!
+One contract, below the 24,576-byte limit, that verifies a `TTRP-PikkuFold` proof over Keccak-256
+(`PKFK`) at the `Standard128` parameters in one transaction.
 
-## Native EVM Optimizations
+## Arithmetic
 1. **4-Lane SWAR `uint256` Modular `ADD`/`SUB` Packing (`4 x 49-bit` lanes inside `4 x 64-bit` slots)**:
    - Every `K_8 = F_{q_49}[Y] / (Y^8 - w32)` element (`q_49 = 2^49 - 2911`) packs into **two**
      `uint256` words (`lo = [a0, a1, a2, a3]`, `hi = [a4, a5, a6, a7]`) with **15 guard bits per lane**.
-   - `add4` and `sub4` execute branchlessly across 4 lanes simultaneously (borrow-free even in `Nat`!).
+   - `add4` and `sub4` execute branchlessly across 4 lanes simultaneously (borrow-free also in `Nat`).
    - Trace-dual Rademacher accumulation `h_t[c] = sum_{j=0}^{31} ±mu[t][j]` accumulates all 32 rows
      into 64 4-lane SWAR words via a 16-entry nibble LUT with **zero reductions inside the inner
      loop** (`32 * q_49 < 2^54 < 2^64`), followed by one branchless 4-lane SWAR reduction.
@@ -308,7 +307,7 @@ private theorem swar_wrap4_exact (v0 v1 v2 v3 : Nat)
   rw [hw0.2, hw1.2, hw2.2, hw3.2]
 
 /-- **`swar_add4_exact`**: Branchless 4-lane SWAR `ADD` computes exact `(a_i + b_i) % q_49` across
-    all four 49-bit lanes inside a single `uint256` with zero cross-lane carry or borrow! -/
+    all four 49-bit lanes inside a single `uint256` with no carry or borrow between lanes. -/
 theorem swar_add4_exact (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
     (ha0 : a0 < pkfQ49) (ha1 : a1 < pkfQ49) (ha2 : a2 < pkfQ49) (ha3 : a3 < pkfQ49)
     (hb0 : b0 < pkfQ49) (hb1 : b1 < pkfQ49) (hb2 : b2 < pkfQ49) (hb3 : b3 < pkfQ49) :
@@ -320,7 +319,7 @@ theorem swar_add4_exact (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
   exact swar_wrap4_exact _ _ _ _ (by omega) (by omega) (by omega) (by omega)
 
 /-- **`swar_sub4_exact`**: Branchless 4-lane SWAR `SUB` computes exact `(a_i + q_49 - b_i) % q_49`
-    across all four 49-bit lanes inside a single `uint256` with zero cross-lane borrow! -/
+    across all four 49-bit lanes inside a single `uint256` with no borrow between lanes. -/
 theorem swar_sub4_exact (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
     (ha0 : a0 < pkfQ49) (ha1 : a1 < pkfQ49) (ha2 : a2 < pkfQ49) (ha3 : a3 < pkfQ49)
     (hb0 : b0 < pkfQ49) (hb1 : b1 < pkfQ49) (hb2 : b2 < pkfQ49) (hb3 : b3 < pkfQ49) :
@@ -424,7 +423,7 @@ private theorem pseudo_mersenne_mod_eq (s : Nat) :
 
 /-- **`swar_reduce4_32sum_exact`**: One branchless 4-lane SWAR pseudo-Mersenne reduction reduces
     four unreduced 32-row Rademacher accumulators (`s_i < 32 * q_49`) simultaneously to exact
-    canonical `s_i % q_49` with zero loop reductions! -/
+    canonical `s_i % q_49` without a loop. -/
 theorem swar_reduce4_32sum_exact (s0 s1 s2 s3 : Nat)
     (h0 : s0 < 32 * pkfQ49) (h1 : s1 < 32 * pkfQ49)
     (h2 : s2 < 32 * pkfQ49) (h3 : s3 < 32 * pkfQ49) :
@@ -747,7 +746,7 @@ def pkfFnFsChalFq : EvmFn := {
   ]
 }
 
-/-- `fn[9] = _fsChalK8`: draw 8 `F_{q_49}` challenges -> `(var 46, var 47)` in 4-lane SWAR! -/
+/-- `fn[9] = _fsChalK8`: draw 8 `F_{q_49}` challenges -> `(var 46, var 47)` in 4-lane SWAR. -/
 def pkfFnFsChalK8 : EvmFn := {
   name := "_fsChalK8"
   body := seqList [
@@ -1006,7 +1005,7 @@ def pkfFnRingToK8 : EvmFn := {
 }
 
 /-- `fn[15] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
-    64 4-lane SWAR words at `memHSwar`! -/
+    64 4-lane SWAR words at `memHSwar`. -/
 def pkfFnDualK8 : EvmFn := {
   name := "_dualK8"
   body := seqList [
@@ -1927,9 +1926,9 @@ def pkfParamsForVRings (vRings : Nat) : Dsig.Crypto.PikkuFoldSound.PikkuFoldPara
 def pkfEnvelopeByteLen (vRings : Nat) : Nat :=
   5702 + pkfExpectedKappa vRings * 1568 + vRings * 98
 
-/-- **Single-Source Constant & Parameter Parity (`pkf_constants_match_soundness`, `W5_08 #1`):**
+/-- **Single-Source Constant & Parameter Parity (`pkf_constants_match_soundness`):**
     EVM `PikkuFoldVerifier` shares `q49`, `w32`, `w16`, `op18Q16MaxSq`, and `deployedStandard128_n28`
-    definitionally/propositionally with `Dsig.Crypto.PikkuFoldSound` (zero constant drift!). -/
+    definitionally/propositionally with `Dsig.Crypto.PikkuFoldSound`. -/
 theorem pkf_constants_match_soundness :
     pkfQ49 = Dsig.Crypto.PikkuFoldSound.q49 ∧
     pkfW32 = Dsig.Crypto.PikkuFoldSound.w32Q49 ∧
@@ -1940,7 +1939,7 @@ theorem pkf_constants_match_soundness :
 
 /-- **All 20 Admitted Ranks Satisfy `Standard128` Core-SVP (`pkf_all_admitted_ranks_satisfy_standard128_sis`):**
     Kernel-verified across EVERY admitted `vRings ∈ 1..20`: `sisRankOkPow2 (pkfParamsForVRings vRings) .Standard128 = true`,
-    `extractedBetaSis < q49 / 2`, AND every envelope fits within `12,072 .. 17,070` bytes (`≤ 0x8000`)! -/
+    `extractedBetaSis < q49 / 2`, and every envelope has 12,072 to 17,070 bytes. -/
 theorem pkf_all_admitted_ranks_satisfy_standard128_sis :
     ∀ vRings : Nat, 1 ≤ vRings → vRings ≤ 20 →
       Dsig.Crypto.PikkuFoldSound.sisRankOkPow2 (pkfParamsForVRings vRings) .Standard128 = true ∧
@@ -2006,7 +2005,7 @@ def PkfkWireAcceptance.accepted (a : PkfkWireAcceptance) : Prop :=
     its deployed parameter spec `p = pkfParamsForVRings acc.vRings` satisfies `Standard128` Core-SVP
     and `extractedBetaSis < q49 / 2`; therefore any two distinct JL-bounded witness openings
     `z1 ≠ z2` of the same commitment under `A` yield a **nonzero-mod-`q49` Module-SIS solution**
-    `extractSisCollision z1 z2` of norm `≤ p.extractedBetaSis`! -/
+    `extractSisCollision z1 z2` of norm `≤ p.extractedBetaSis`. -/
 theorem pkf_guard_summary_two_openings_yield_sis
     (acc : PkfkWireAcceptance) (hAcc : acc.accepted)
     (n : Nat) (A : Nat → Nat → Nat → Int) (z1 z2 cm : Nat → Nat → Int)
@@ -2033,12 +2032,12 @@ theorem pkf_guard_summary_two_openings_yield_sis
     (pkfParamsForVRings acc.vRings) .Standard128 hVR.1 hVR.2.1
     256 n acc.kappa A z1 z2 cm hOpen1 hOpen2 hNorm1 hNorm2 hDistinct
 
-/-- **Non-Vacuity & Adversarial Acceptance Teeth (`pkf_acceptance_inhabited_and_refuters`):**
+/-- What the abstract predicate `accepted` takes and refuses:
     1. An abstract assignment at `vRings = 20, kappa = 6, len = 17,070 B` satisfies `accepted`.
        This supplies no matching wire envelope or execution witness.
-    2. Under-sized `kappa = 4` at `vRings = 20` (`W5_09 H1`) FAILS `accepted`;
-    3. Non-canonical `cm_fresh` limb (`W5_09 M8`) FAILS `accepted`;
-    4. Nomad zero sentinel (`vkDigest = 0`) FAILS `accepted`. -/
+    2. Under-sized `kappa = 4` at `vRings = 20` FAILS `accepted`;
+    3. Non-canonical `cm_fresh` limb FAILS `accepted`;
+    4. zero sentinel (`vkDigest = 0`) FAILS `accepted`. -/
 theorem pkf_acceptance_inhabited_and_refuters :
     let assignment : PkfkWireAcceptance :=
       { vkDigest := BitVec.ofNat 256 1

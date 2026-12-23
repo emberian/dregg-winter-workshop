@@ -3,10 +3,9 @@ import Dreggference.Evm.Elab
 import Dreggference.Evm.DreggFiVaultHelpers
 
 /-!
-# Single-Source Universal `Anchorcall` & `Powercall` Membrane Portal (`Dreggference.Evm.DreggPortal`)
+# `DreggPortal`: calls between the EVM and DreggOS
 
-Authors `DreggPortal.bin` (`IDreggPortal`) single-source in Lean 4 structured `EvmDsl` (zero `.sol`,
-zero `solc`), refined directly against `emberian/jaune` via `evmCompile_sound_jaune`:
+The contract behind `IDreggPortal`:
 
 1. **Downcall (`executeAnchorcall`):** Lair -> EVM canonical 4-verb frame (`read_roots`,
    `burn_nullifiers` under one portal-wide global namespace, `emit_commits` + `da_payload_root`,
@@ -20,11 +19,11 @@ zero `solc`), refined directly against `emberian/jaune` via `evmCompile_sound_ja
    any other roots does not verify here.
 2. **Synchronous Upcall (`powercallConsumePort`):** External Solidity contract -> DreggOS atomic
    single-use consumption of a verified `.zolean`, `pqtlsn`, `UniformBlindVC`, or `IssuerHook` port,
-   returning its canonical `48 B` (`bytes32`, `bytes16`) `DRGLINK/BUS/v1` digest!
+   returning its 48-byte (`bytes32`, `bytes16`) `DRGLINK/BUS/v1` digest.
 3. **Asynchronous Upcall (`powercallSendAsync` -> `SoonId`, `fulfillPowercall`, `refundExpiredPowercall`):**
    Escrows attached ETH, mints an outbound `48 B` `DRGLINK/BUS/v1` request port + mortal wheel era
    binding, enforces Zoe-offer-safe `minReturnFloor` on `fulfillPowercall`, and refunds expired
-   unfulfilled requests cleanly via `refundExpiredPowercall`!
+   unfulfilled requests via `refundExpiredPowercall`.
 -/
 
 namespace Dreggference.Evm
@@ -229,7 +228,7 @@ evm_fn portalRotateSpineTip := {
   stop!;
 }
 
-/-- `executeAnchorcall(AnchorcallFrameEvm,bytes)` — Canonical 4-verb Lair -> EVM downcall!
+/-- `executeAnchorcall(AnchorcallFrameEvm,bytes)` : the call from DreggOS to the EVM.
     The frame's `stateRoot`, `era`, `eternalGapRoot` and `mortalWheelRoot` must equal the roots
     and era the portal has pinned (`rotateSpineTip` is what moves them); the statement packs the
     pinned values, and the call writes none of them.
@@ -324,10 +323,9 @@ evm_fn portalExecuteAnchorcall := {
   stop!;
 }
 
-/-- **Synchronous Upcall (`powercallConsumePort`):**
-    `powercallConsumePort(bytes32 classOrBookId, bytes32 expectedPublicCtxHash, bytes32 portDigestLo, bytes16 portDigestHi, bytes proof) returns (bytes32, bytes16)`
-    Atomically verifies and consumes a single-use verified `.zolean`, `pqtlsn`, `UniformBlindVC`,
-    or `IssuerHook` port in the same transaction, returning its `48 B` `DRGLINK/BUS/v1` digest! -/
+/-- `powercallConsumePort(bytes32 classOrBookId, bytes32 expectedPublicCtxHash, bytes32 portDigestLo, bytes16 portDigestHi, bytes proof) returns (bytes32, bytes16)`:
+verifies a `.zolean`, `pqtlsn`, `UniformBlindVC` or `IssuerHook` port, marks it used, and returns its
+48-byte `DRGLINK/BUS/v1` digest. -/
 evm_fn portalPowercallConsumePort := {
   raw! pRequireInit;
   raw! pRequireNonPayable;
@@ -439,11 +437,10 @@ evm_fn portalPowercallSendAsync := {
   return_words! [outSoon, outLo, outHi];
 }
 
-/-- **Zoe-Offer-Safe Callback Fulfillment (`fulfillPowercall`):**
-    `fulfillPowercall(uint64 soonId, bytes32 respPortLo, bytes16 respPortHi, bytes proof) payable`
-    Delivers `msg.value >= minReturnFloor` to `callbackTarget`, verifies the `vkKernel` proof over
-    the `SoonId` + request/response port commitments + delivered amount, and releases the escrowed
-    `attachedAmount` to the fulfilling Lair relayer (`msg.sender`)! -/
+/-- `fulfillPowercall(uint64 soonId, bytes32 respPortLo, bytes16 respPortHi, bytes proof) payable`:
+sends `msg.value ≥ minReturnFloor` to `callbackTarget`, verifies the `vkKernel` proof over the
+`SoonId`, both port commitments and the delivered amount, and pays the escrowed `attachedAmount` to
+`msg.sender`. -/
 evm_fn portalFulfillPowercall := {
   raw! pRequireInit;
   with_tmutex! pTSlotMutex, "FlashLockAlreadyOpen()" => {
@@ -499,9 +496,8 @@ evm_fn portalFulfillPowercall := {
   stop!;
 }
 
-/-- **ClockWheel Timeout Refund (`refundExpiredPowercall`):**
-    `refundExpiredPowercall(uint64 soonId)` — permissionless once `currentEra >= expiryEra`,
-    refunding `attachedAmount` strictly back to `caller` and marking status `REFUNDED (3)`! -/
+/-- `refundExpiredPowercall(uint64 soonId)`: once `currentEra ≥ expiryEra` anyone may call it; it returns
+`attachedAmount` to `caller` and marks the request `REFUNDED (3)`. -/
 evm_fn portalRefundExpiredPowercall := {
   raw! pRequireInit;
   raw! pRequireNonPayable;

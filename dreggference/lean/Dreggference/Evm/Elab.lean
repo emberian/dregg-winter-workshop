@@ -2,23 +2,17 @@
 import Dreggference.Evm.Dsl
 
 /-!
-# Lean 4 Metaprogramming DSL & Disjoint Scratch Allocator (`Dreggference.Evm.Elab`)
+# Surface syntax and allocators for `EvmStmt`
 
-Provides a typed, structured Lean 4 `syntax` / `macro_rules` front-end elaborating directly into
-the `Jaune`-verified `EvmStmt` / `EvmFn` IR (`Dreggference.Evm.Dsl`), eliminating two whole
-classes of raw-assembly authoring bugs at compile time:
+`syntax` and `macro_rules` that elaborate to the language of `Dsl`, with two allocators:
 
-1. **Named Local Variable Allocation (`let_var`, `let_abi_*`):**
-   Entrypoint blocks allocate sequentially from caller slots `1..31` and subroutines allocate
-   from subroutine-private slots `36..46`, making accidental register aliasing between locals
-   or between callers and callees structurally unrepresentable.
-2. **Lexical Disjoint Scratch-Memory Region Allocation (`keccak_pack[ ... ]`):**
-   Every `keccak_pack[ ... ]` reserves a word-aligned frame `[base, base + keccakFrameSize totalLen)`
-   inside the `0x0600..0x0c00` Keccak scratch arena (including a 32-byte `MSTORE` overhang guard!)
-   and advances `scratchCursor` *before* elaborating any nested field expression, restoring the
-   cursor on exit. Non-nested `keccak_pack` uses `0x0600` (zero runtime overhead), while nested
-   `keccak_pack`s automatically receive provably disjoint scratch regions—eliminating the
-   `0x0600` scratch-clobber bug class (`keccakPackM_nested_disjoint`).
+1. **Locals** (`let_var`, `let_abi_*`). An entrypoint's locals take slots 1 to 31 in order and a
+   subroutine's 36 to 46, so two locals, or a caller's and its callee's, never share a slot.
+2. **Scratch memory** (`keccak_pack[ ... ]`). Each pack takes a word-aligned frame of
+   `keccakFrameSize totalLen` bytes, which includes the 32 bytes an `MSTORE` may run over, in
+   `0x0600..0x0c00`. The cursor moves past the frame before any field is elaborated and returns
+   after, so a pack inside a field gets a disjoint frame (`keccakPackM_nested_disjoint`). A pack
+   that is not nested starts at `0x0600`.
 -/
 
 namespace Dreggference.Evm.Elab
@@ -157,14 +151,12 @@ def buildSubBlockM (m : EvmBuildM Unit) : EvmBuildM EvmStmt := do
   set { st' with stmts := st.stmts }
   return seqList st'.stmts
 
-/-- Sentinel uncompilable statement emitted by `runEntrypoint`/`runSubroutine` when checked
-    local-variable or scratch-arena limits are exceeded (`EvmProg.compile` unconditionally rejects
-    disallowed opcode `0xfe`, making silent aliasing/overflow impossible to compile!). -/
+/-- The statement `runEntrypoint` and `runSubroutine` give when an allocator limit is exceeded. It holds
+the opcode `0xfe`, which `EvmProg.compile` refuses. -/
 def allocatorOverflowSentinel : EvmStmt :=
   .prim (.coreOp 0xfe)
 
-/-- Checked finalizer predicate: true iff zero allocator errors occurred, `nextVar ≤ varLimit`,
-    and `scratchPeak ≤ scratchArenaLimit`. -/
+/-- No allocator error occurred, `nextVar ≤ varLimit` and `scratchPeak ≤ scratchArenaLimit`. -/
 def EvmBuildState.withinLimits (st : EvmBuildState) : Bool :=
   st.overflowErr.isNone && decide (st.nextVar ≤ st.varLimit) && decide (st.scratchPeak ≤ scratchArenaLimit)
 
@@ -220,8 +212,7 @@ def traceScratchAllocs {α : Type} (m : EvmBuildM α)
 
 /-! ## 3. Automatic Disjoint `keccakPackM` Allocator & Soundness Proofs -/
 
-/-- Monadic `abi.encodePacked` field descriptor whose expressions participate in lexical disjoint
-    scratch allocation (enabling arbitrarily nested `keccak_pack[...]` with zero clobber!). -/
+/-- A field of a packed encoding whose expression may allocate scratch memory, such as another pack. -/
 inductive PackedFieldM where
   | ascii (tag : String)
   | b32   (e : EvmExprM)
@@ -367,12 +358,8 @@ theorem elabPackedFieldsM_scratchRespected (fields : List PackedFieldM)
       ih (fun g hg => hAll g (List.mem_cons_of_mem f hg))
     exact bind_scratchRespected hf (fun _ => bind_scratchRespected hfs (fun _ => pure_scratchRespected _))
 
-/-- **Theorem (`keccakPackM_nested_disjoint`):**
-    1. `keccakPackM fields` itself satisfies `ScratchCursorRespected` (composing to arbitrary depth);
-    2. The outer frame `rOuter = ⟨st.scratchCursor, keccakFrameSize (packedFieldsMByteLen fields)⟩`
-       and **every** inner scratch frame `rInner` allocated while elaborating any field of `fields`
-       are **provably disjoint** (`rOuter.disjoint rInner`, specifically `rOuter.base + rOuter.size ≤ rInner.base`)!
-    This makes the `0x0600` nested-Keccak scratch-clobber bug class structurally impossible. -/
+/-- `keccakPackM fields` respects the scratch cursor, so packs nest to any depth; and its own frame ends
+at or before the start of every frame allocated while one of its fields is elaborated. -/
 theorem keccakPackM_nested_disjoint (fields : List PackedFieldM)
     (hAll : ∀ f ∈ fields, f.Respected) :
     ScratchCursorRespected (keccakPackM fields) ∧
@@ -731,10 +718,8 @@ theorem nestedKeccakDemo_disjoint :
     ScratchRegion.disjoint { base := 0x0600, size := 128 } { base := 0x0680, size := 96 } := by
   refine ⟨by decide, Or.inl (by decide)⟩
 
-/-- **Checked Allocator Bounds Soundness (`runEntrypointChecked_bounds`, `W5_08 #2`):**
-    Whenever `runEntrypointChecked m = .ok s`, the final builder state is guaranteed to satisfy
-    `nextVar ≤ 32` (every allocated local lies strictly in `1..31`) AND `scratchPeak ≤ 0x0c00`
-    (every scratch allocation stays strictly below the `0x0c00` return-buffer boundary)! -/
+/-- When `runEntrypointChecked m = .ok s`, every local lies in slots 1 to 31 and every scratch frame ends
+at or below `0x0c00`, where the return buffer starts. -/
 theorem runEntrypointChecked_bounds (m : EvmBuildM Unit) (s : EvmStmt)
     (hOk : runEntrypointChecked m = .ok s) :
     let st := (m.run EvmBuildState.entrypoint).2
@@ -758,15 +743,9 @@ theorem runEntrypointChecked_bounds (m : EvmBuildM Unit) (s : EvmStmt)
           simp [hGt]
         exact ⟨hErr, Nat.le_of_not_lt hVar, Nat.le_of_not_lt hNotScr⟩
 
-/-- **Allocator Hard-Limit Boundary Teeth (`elab_allocator_hard_limit_teeth`, `W5_08 #2`):**
-    1. Entrypoint locals: `31` locals (slots `1..31`) SUCCEED & compile; `32` locals (reaching arg
-       slot `32`!) FAIL both `runEntrypointChecked` AND `EvmProg.compile`!
-    2. Subroutine locals: `11` locals (slots `36..46`) SUCCEED & compile; `12` locals (reaching
-       return slot `47`!) FAIL both `runSubroutineChecked` AND `EvmProg.compile`!
-    3. Scratch arena (`0x0600..0x0c00`, `1,536` B): a `47`-field `b32` pack (`frame = 1,536 B`,
-       ending at exact `0x0c00`) SUCCEEDS & compiles; a `48`-field `b32` pack (`frame = 1,568 B`,
-       ending at `0x0c20 > 0x0c00`) AND a nested pack exceeding `0x0c00` FAIL BOTH
-       `runEntrypointChecked` AND `EvmProg.compile`! -/
+/-- The limits. An entrypoint compiles with 31 locals and is refused with 32, a subroutine with 11 and
+12. A pack of 47 `b32` fields (1,536 bytes, ending at `0x0c00`) compiles; one of 48 fields and a
+nested pack that passes `0x0c00` are refused, by the checked runners and by `EvmProg.compile`. -/
 theorem elab_allocator_hard_limit_teeth :
     let allocN (n : Nat) : EvmBuildM Unit :=
       (List.range n).forM fun _ => do let _ ← letVarM "v" (pushNat 1); pure ()

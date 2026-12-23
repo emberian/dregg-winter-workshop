@@ -2,16 +2,14 @@
 import Dreggference.Evm.Dsl
 
 /-!
-# `Jaune`-Backed Compiler Soundness Support Lemmas (`Dreggference.Evm.CompileSoundAux`)
+# What the compiler proof rests on
 
-Core foundations for proving `EvmProg.compile` directly against `emberian/jaune` (`Jaune.Frame.run`
-and `Jaune.settle`):
-1. `StateObsEq`, `ExitObsEq`, `ExitObsEq.settle_eq` (exact settled `Frame.Result` equality `=`),
-   and `StateSuffixRel` (single-base stack-suffix witness `∃ base, s₁ = setStateStack base ...`).
+1. `StateObsEq`, `ExitObsEq` and `ExitObsEq.settle_eq` (equivalent exits settle to equal results), and
+   `StateSuffixRel` (two states that differ only in the words below the local stack).
 2. `wfCode`, `PUSH2` decoding, `CodeAt` over `Jaune.noPushBefore`, `CodeAt.jumpable`, and
    `CodeAt.getOp_*` for every compiled instruction.
-3. Gas-measure monotonicity (`evalStmt_gasMeasure_le`) backed by `Jaune`'s own `step_gasBound` and
-   `settledGasLe`.
+3. `evalStmt_gasMeasure_le`: evaluation never raises the gas measure, from Jaune's `step_gasBound`
+   and `settledGasLe`.
 -/
 
 namespace Dreggference.Evm
@@ -249,8 +247,7 @@ private theorem depositCode_obsEq {rules : Jaune.ForkRules} {addr : Jaune.Addres
       rw [setStateStack_self] at h1
       exact h1⟩
 
-/-- **Exact Settlement Theorem:** Observably equivalent raw exits settle to **propositionally
-    identical (`=`)** `Jaune.Frame.Result`s (exact output, gas, stateGas, world, substate, trail). -/
+/-- Equivalent exits settle to equal results: output, gas, state gas, world, substate and trail. -/
 theorem ExitObsEq.settle_eq (f : Jaune.Frame) {e₁ e₂ : Except Jaune.Fault Jaune.Frame.Exit}
     (h : ExitObsEq e₁ e₂) :
     (e₁ >>= Jaune.settle f) = (e₂ >>= Jaune.settle f) := by

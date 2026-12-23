@@ -2,11 +2,10 @@
 import Dreggference.Evm.CompileSoundSuffix
 
 /-!
-# Fuel-Free `Jaune.Frame.run` Stepping & Subroutine Layout (`Dreggference.Evm.CompileSoundSteps`)
+# Single steps of `Jaune.Frame.run`, and where subroutines sit
 
-Proves exact single-instruction stepping lemmas directly on `Jaune.Frame.run` via `Jaune.Frame.run_iff`
-and `Jaune.Frame.Run` (eliminating all fuel bookkeeping!), plus the `FnsAt` compiled-subroutine
-layout invariant for `EvmProg.compile`.
+One lemma per instruction the compiler emits, stated on `Jaune.Frame.run` through
+`Jaune.Frame.run_iff`, so no fuel appears; and `FnsAt`, the layout of the compiled subroutines.
 -/
 
 namespace Dreggference.Evm

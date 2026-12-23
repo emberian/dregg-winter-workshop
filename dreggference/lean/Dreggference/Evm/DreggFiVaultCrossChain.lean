@@ -2,11 +2,11 @@
 import Dreggference.Evm.DreggFiVaultHelpers
 
 /-!
-# `DreggFiVault` Cross-Chain CoReceipt Settlement & View Entrypoints
+# `DreggFiVault`: orders filled on another chain
 
-Implements `escrowCrossChainIntent`, `fillCrossChainIntentOnTarget` (hardened with `REVIEW_08`
-`L-226` unconditional `targetProceedsCm` verification and `L-228` `uint128` overflow check),
-`settleOriginEscrowViaSpine`, `reclaimExpiredCrossChainIntent`, and ABI view getters.
+`escrowCrossChainIntent`, `fillCrossChainIntentOnTarget` (always checks `targetProceedsCm`, and
+that the amounts fit `uint128`), `settleOriginEscrowViaSpine`, the two-step refund
+(`reclaimExpiredCrossChainIntent`) and the view getters.
 -/
 
 namespace Dreggference.Evm
@@ -248,11 +248,10 @@ def vaultSettleOriginEscrowViaSpine : EvmStmt :=
     vReleaseOuterAndStop
   ]
 
-/-- **Phase 1 (`requestOriginRefund`, `W5_09 C2`):**
-    After `timestamp > expiry + finalityGracePeriod`, opens a refund challenge window
-    `[timestamp, timestamp + finalityGracePeriod]` (`OPEN (1) -> REFUND_REQUESTED (4)`) without
-    releasing funds yet, giving any solver with an in-flight pre-expiry target fill a full
-    challenge window to call `settleOriginEscrowViaSpine` and preempt the refund! -/
+/-- `requestOriginRefund`: after `timestamp > expiry + finalityGracePeriod`, moves an escrow from
+`OPEN (1)` to `REFUND_REQUESTED (4)` and opens a window of `finalityGracePeriod`. It pays nothing. In
+the window a solver that filled the order before its expiry can still call
+`settleOriginEscrowViaSpine`. -/
 evm_fn vaultRequestOriginRefund := {
   raw! vRequireInitialized;
   require_non_payable! "TransferFailed()";
@@ -296,10 +295,10 @@ evm_fn vaultRequestOriginRefund := {
   stop!;
 }
 
-/-- **Phase 2 (`finalizeOriginRefund` / 2-phase `reclaimExpiredCrossChainIntent`, `W5_09 C2`):**
-    Completes `REFUND_REQUESTED (4) -> REFUNDED_TO_MAKER (3)` strictly after
-    `timestamp > vMapEscRefundDeadline[intentId]`. Direct 1-phase refund on an `OPEN (1)` escrow
-    is unconditionally refused (`RefundNotRequested()`), eliminating the async target-fill race! -/
+/-- `finalizeOriginRefund`, also reached as `reclaimExpiredCrossChainIntent`: moves
+`REFUND_REQUESTED (4)` to `REFUNDED_TO_MAKER (3)` once
+`timestamp > vMapEscRefundDeadline[intentId]`. An `OPEN (1)` escrow is refused
+(`RefundNotRequested()`). -/
 evm_fn vaultFinalizeOriginRefund := {
   raw! vRequireInitialized;
   require_non_payable! "TransferFailed()";

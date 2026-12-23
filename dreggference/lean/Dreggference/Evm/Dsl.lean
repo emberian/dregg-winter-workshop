@@ -2,26 +2,18 @@
 import Jaune
 
 /-!
-# Structured Computed-Jump-Free EVM IR, `Jaune`-Backed Exact-Gas Semantics & Verified Compiler
+# A structured EVM language, its evaluator and its compiler
 
-Replaces our earlier subset EVM semantics with `emberian/jaune` (Lean `v4.37.0-rc2`, zero-Mathlib,
-100% EEST `v21.0.2` verified across `[Byzantium, BPO2]` including Cancun EIP-1153 `TLOAD`/`TSTORE`,
-Prague, Osaka, and Amsterdam, with FIPS-202-proved `Jaune.Bytes.keccak`):
-
-1. **Pure-Keccak & Word Utilities (`Word`, `keccak256Word`, `abiSelector32`, `abiEventTopic`):**
-   - Backed directly by `Jaune.Bytes.keccak` (proved equal to NIST FIPS-202 `KECCAK[512](M, 256)`
-     in `Jaune.KeccakSpec.Bytes.keccak_eq_fips`).
-2. **Structured Computed-Jump-Free EVM IR (`PrimOp`, `HaltOp`, `EvmStmt`, `EvmFn`, `EvmProg`):**
-   - Zero raw `JUMP` / `JUMPI` / `PC` in user code; `EvmProg.compile` owns all 16-bit `PUSH2` jump
-     targets, `JUMPDEST` (`0x5b`) placements, static stack-underflow freedom (`checkStmtStack`),
-     non-recursive subroutine DAG validation, and EIP-170 `≤ 24,576 B` code-size enforcement.
-3. **`Jaune`-Backed Exact-Gas Operational Evaluator (`EvmProg.eval`):**
-   - Evaluates `EvmStmt` directly over `Jaune.CallContext` and `Jaune.Frame.State`, invoking
-     `Jaune.NextOp.step`, `Jaune.HaltOp.step`, `Jaune.enter`, `Jaune.Frame.run`, `Jaune.settle`,
-     and `Jaune.resumeCaller` directly (zero bespoke opcode semantics).
-4. **High-Level Combinator Layer (`EvmDsl`):**
-   - Canonical ABI decoders, domain-separated `keccak256` packers (`eKeccakPackedAt`), EIP-1153
-     `TLOAD`/`TSTORE`, `SSTORE`/`SLOAD`, `LOG1..4`, custom-error `REVERT`, and selector dispatch.
+1. **Words and hashing** (`Word`, `keccak256Word`, `abiSelector32`, `abiEventTopic`), over
+   `Jaune.Bytes.keccak`, which `Jaune.KeccakSpec.Bytes.keccak_eq_fips` ties to FIPS 202.
+2. **The language** (`PrimOp`, `HaltOp`, `EvmStmt`, `EvmFn`, `EvmProg`). A program has no `JUMP`,
+   `JUMPI` or `PC`. `EvmProg.compile` places the `JUMPDEST`s and the 16-bit `PUSH2` targets, and
+   refuses a program that could underflow the stack (`checkStmtStack`), calls a subroutine
+   recursively, or exceeds 24,576 bytes.
+3. **The evaluator** (`EvmProg.eval`), over `Jaune.CallContext` and `Jaune.Frame.State`: every
+   opcode, frame entry, settlement and return is Jaune's own function.
+4. **Combinators** (`EvmDsl`): ABI decoders, packed Keccak-256 with a domain tag (`eKeccakPackedAt`),
+   storage and transient storage, logs, custom-error reverts and selector dispatch.
 -/
 
 namespace Dreggference.Evm
@@ -162,8 +154,8 @@ inductive EvmStmt where
   | callFn  : Nat → EvmStmt
   deriving Repr
 
-/-- Internal subroutine (`0 -> 0` operand-stack frame discipline; arguments and return values pass
-    via dedicated scratch-memory variables so `[retPc] ++ callerStack` is provably untouched). -/
+/-- An internal subroutine. It takes and leaves nothing on the operand stack (arguments and results are
+in its scratch-memory words), so the return address and the caller's stack stay as they were. -/
 structure EvmFn where
   name : String
   body : EvmStmt
@@ -980,12 +972,9 @@ def repeatPow2 : Nat → EvmStmt → EvmStmt
       let half := repeatPow2 k s
       .seq half half
 
-/-- **Boundary Teeth for `W5_08 #3` (multi-word ASCII chunking) & `#5` (`maxStackDepth ≤ 1024`):**
-    1. `.ascii` tags of lengths `0, 1, 31, 32, 33, 63, 64` emit `0, 1, 1, 1, 2, 2, 2` `MSTORE` chunks
-       (covering all 33..64 bytes with zero unwritten stale gap!).
-    2. A program reaching exact physical depth `1024` compiles (`.isOk = true`), while `1025` net
-       pushes OR a shallow caller (`512` words) calling a shallow subroutine (`512` words,
-       physical peak `512 + 1 (retPc) + 512 = 1025 > 1024`) is statically rejected by `EvmProg.compile`! -/
+/-- The limits of two checks. `.ascii` tags of 0, 1, 31, 32, 33, 63 and 64 bytes emit 0, 1, 1, 1, 2, 2
+and 2 `MSTORE`s. A program that reaches stack depth 1024 compiles; one that reaches 1025, by pushes or
+by a 512-word caller of a 512-word subroutine with its return address, is refused. -/
 theorem dsl_ascii_chunks_and_max_stack_depth_teeth :
     (writeAsciiChunksAux 0 0x0600 (List.replicate 0 0x41)).length = 0 ∧
     (writeAsciiChunksAux 1 0x0600 (List.replicate 1 0x41)).length = 1 ∧

@@ -2,11 +2,10 @@
 import Dreggference.Evm.DreggFiVaultCrossChain
 
 /-!
-# Single-Source Cancun EIP-1153 `TSTORE` `DreggFiVault` (`Dreggference.Evm.DreggFiVault`)
+# `DreggFiVault`: the shielded vault and its flash fills
 
-Authors the complete `DreggFiVault` contract single-source in Lean 4 structured `EvmDsl` (zero `.sol`,
-zero `solc`), upgrading the 12-field `FlashFillLock` (`activeLocks`) and dual reentrancy guards from
-persistent `SSTORE` (~240,000 gas) to Cancun EIP-1153 `TLOAD`/`TSTORE` (~1,200 gas).
+The vault's entrypoints and dispatcher. The 12 fields of a `FlashFillLock` and both reentrancy
+guards are in transient storage (EIP-1153), so they are gone when the transaction ends.
 -/
 
 namespace Dreggference.Evm
@@ -320,7 +319,7 @@ def eFlashFillStatementsRootAt4 (termsHash minBuyReq solver : EvmStmt) : EvmStmt
     ]
   }
 
-/-- `flashBeginCoReceiptFill(FlashFillParams,bytes,address,bytes)` (`30ea47ef`) — Cancun EIP-1153 `TSTORE`! -/
+/-- `flashBeginCoReceiptFill(FlashFillParams,bytes,address,bytes)` (`30ea47ef`): opens the transient lock. -/
 def vaultFlashBeginCoReceiptFill : EvmStmt :=
   seqList [
     vRequireInitialized,
@@ -414,7 +413,7 @@ def vaultFlashBeginCoReceiptFill : EvmStmt :=
     vReleaseOuterAndReturn [getVar 10]
   ]
 
-/-- `flashSettleCoReceiptFill(bytes32,uint128)` (`f106ed79`) — closes EIP-1153 `TSTORE` lock! -/
+/-- `flashSettleCoReceiptFill(bytes32,uint128)` (`f106ed79`): closes the transient lock. -/
 def vaultFlashSettleCoReceiptFill : EvmStmt :=
   seqList [
     vRequireInitialized,

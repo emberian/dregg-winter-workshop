@@ -2,14 +2,15 @@
 import Dreggference.Evm.CompileSoundAux
 
 /-!
-# Stack-Suffix Parametricity Against `Jaune` (`Dreggference.Evm.CompileSoundSuffix`)
+# Instructions do not see the stack below their frame
 
-Proves that every allowed primitive opcode (across all 6 `Jaune.Family` instruction families plus
-multi-frame `CALL` / `STATICCALL`), every terminal `HaltOp`, and every compiler control-flow glue
-step is parametric in hidden operand-stack words beneath the statically verified local frame:
-- `StateSuffixRel loc b₁ b₂ s₁ s₂` with `b₁.length = b₂.length` is preserved by `NextOp.step`,
-  `Jaune.enter`, `Jaune.Frame.run`, `Jaune.settle`, `Jaune.resumeCaller`, and `HaltOp.step`.
-- Every allowed `PlainOp` (`≠ .pc`) is also PC-independent (`PlainOp.stepCore pc₁ = stepCore pc₂`).
+Every primitive opcode the compiler allows (six instruction families, and `CALL`/`STATICCALL` with
+their child frames), every `HaltOp` and every glue step gives the same outcome over two stacks that
+differ only below the checked local height:
+
+* `StateSuffixRel loc b₁ b₂ s₁ s₂`, with `b₁.length = b₂.length`, is preserved by `NextOp.step`,
+  `Jaune.enter`, `Jaune.Frame.run`, `Jaune.settle`, `Jaune.resumeCaller` and `HaltOp.step`.
+* Every allowed `PlainOp` (`≠ .pc`) does not depend on the program counter.
 -/
 
 namespace Dreggference.Evm
@@ -1520,7 +1521,7 @@ theorem messageOp_staticcall_suffix (ctx : Jaune.CallContext) (base : Jaune.Fram
     · simp only [Jaune.Except.assert, hG1, ↓reduceIte]
       exact ⟨rfl, StateObsEq.of_setStateStack base _ _⟩
 
-/-! ## 5. Master `PrimOp`, `HaltOp`, and Glue-Step Suffix Theorems -/
+/-! ## 5. `PrimOp`, `HaltOp` and glue steps -/
 
 /-- Execute one `Jaune.NextOp` at program counter `pc`, matching `runNextOpJaune` at `pc = 0`. -/
 def runNextOpAt (pc : Nat) (ctx : Jaune.CallContext) (s : Jaune.Frame.State) (n : Jaune.NextOp) :
@@ -1563,10 +1564,9 @@ private theorem stmtResult_of_haltStep {hNext : Nat} {b₁ b₂ : List Jaune.U25
     | error _ => exact False.elim h
     | ok s₂ => exact h
 
-/-- **Master `PrimOp` Stack-Suffix & PC-Independence Theorem:**
-    Executing `n` (decoded from a statically valid `p : PrimOp`) at ANY `pc` on `loc ++ b₁`
-    vs `runNextOpJaune` at `pc = 0` on `loc ++ b₂` (with `b₁.length = b₂.length`) either both halt
-    with `ExitObsEq` or both continue with `StateSuffixRel` at the exact static height `hNext`. -/
+/-- Running `n`, decoded from a valid `p : PrimOp`, at any `pc` on `loc ++ b₁` and running
+`runNextOpJaune` at `pc = 0` on `loc ++ b₂` (`b₁.length = b₂.length`) both halt with `ExitObsEq`, or
+both continue with `StateSuffixRel` at the static height `hNext`. -/
 theorem jaune_primOp_runNextOp_suffix (pc : Nat) (ctx : Jaune.CallContext) (p : PrimOp)
     (n : Jaune.NextOp) (base : Jaune.Frame.State) (loc b₁ b₂ : List Jaune.U256) (hNext : Nat)
     (hStep : primOpStepStack p loc.length = .ok hNext)
@@ -1801,7 +1801,7 @@ def evalHaltOpRaw (hop : HaltOp) (ctx : Jaune.CallContext) (s : Jaune.Frame.Stat
   | .revertOp => Jaune.HaltOp.step ctx s .revert
   | .invalid => .ok (.halted (.invalidOpcode .none) s)
 
-/-- **Master `HaltOp` Stack-Suffix Theorem.** -/
+/-- The same for a `HaltOp`. -/
 theorem jaune_haltOp_suffix (hop : HaltOp) (ctx : Jaune.CallContext) (base : Jaune.Frame.State)
     (loc b₁ b₂ : List Jaune.U256) (hCheck : haltOpCheckStack hop loc.length = .ok ()) :
     ExitObsEq

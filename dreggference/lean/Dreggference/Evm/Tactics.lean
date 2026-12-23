@@ -3,11 +3,9 @@ import Dreggference.Evm.CompileSound
 import Dreggference.Evm.Elab
 
 /-!
-# Compositional Hoare Logic, Frame Preservation & Proof Tactics (`Dreggference.Evm.Tactics`)
+# Hoare rules, frame rules and tactics for `EvmStmt`
 
-Provides a compositional verification toolkit directly over the structured IR (`evalStmt`) and
-bridged via `evmCompile_sound_jaune` to `emberian/jaune`'s EEST-verified `Jaune.Frame.run` &
-`Jaune.settle`:
+Rules over `evalStmt`, carried to the compiled bytes by `evmCompile_sound_jaune`:
 
 1. **Compositional Hoare / WP Specification Calculus (`EvmHoare`, `EvmHaltsWhen`):**
    - Structural rules `hoare_skip`, `hoare_seq`, `hoare_ifNz`, `hoare_whileNz`, `hoare_halt`,
@@ -88,8 +86,7 @@ theorem hoare_seq {fns ctx rank hidden P M Q R s1 s2}
   | halt out => rw [hEv1] at hm; exact hm
   | cont sMid => rw [hEv1] at hm; exact h2 sMid hm
 
-/-- If `s1` unconditionally halts under `P` with exit predicate `R`, then `seq s1 s2` ALSO
-    unconditionally halts under `P` with `R` regardless of `s2` (short-circuiting guard law!). -/
+/-- If `s1` always halts under `P` with `R`, so does `seq s1 s2`, whatever `s2` is. -/
 theorem haltsWhen_seq_left {fns ctx rank hidden P R s1} (s2 : EvmStmt)
     (h1 : EvmHaltsWhen fns ctx rank hidden P R s1) :
     EvmHaltsWhen fns ctx rank hidden P R (.seq s1 s2) :=
@@ -617,9 +614,8 @@ theorem hoare_push_on {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden
     rw [hs] at h1; cases h1
     exact ⟨_ :: st, h2, by rw [h3]; exact h _ _ _ hA⟩
 
-/-- **Bridge Theorem (`hoare_to_jaune_run`):**
-    Lifts ANY `EvmHoare` specification proved on `prog.main` directly to **real compiled bytecode
-    executing inside `Jaune.Frame.run`** via `evmCompile_sound_jaune_exit`! -/
+/-- A triple about `prog.main` holds of the compiled bytes run by `Jaune.Frame.run`
+(`evmCompile_sound_jaune_exit`). -/
 theorem hoare_to_jaune_run {prog : EvmProg} {code : ByteArray}
     (hComp : prog.compile = .ok code)
     {ctx : Jaune.CallContext} (hCode : ctx.code = code)
@@ -645,8 +641,8 @@ def exitState : Jaune.Frame.Exit → Jaune.Frame.State
   | .reverted _ s => s
   | .halted _ s   => s
 
-/-- Generic world-projection preservation: `EvmProjPure proj` covers `EvmWorldPure` (`id`),
-    `EvmStoragePure` (`World.state`), and `EvmTStoragePure` (`World.transientStorage`) at once! -/
+/-- A statement leaves `proj world` as it was. `EvmWorldPure` is this at `id`, `EvmStoragePure` at
+`World.state`, `EvmTStoragePure` at `World.transientStorage`. -/
 def EvmProjPure {α : Type} (proj : Jaune.World → α) (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (stmt : EvmStmt) : Prop :=
   ∀ s : Jaune.Frame.State,
@@ -1189,8 +1185,8 @@ theorem EvmWorldPure.toProjPure {α : Type} (proj : Jaune.World → α)
     | error _ => trivial
     | ok e => exact congrArg proj hs
 
-/-- `pushWord w` is unconditionally world-pure for ANY `w : Word` without ever evaluating `w`
-    (so `keccak256Word` / `abiSelectorLeftWord` constants are never forced in kernel WHNF!). -/
+/-- `pushWord w` leaves the world alone for every `w`. The proof does not evaluate `w`, so a
+`keccak256Word` constant is not reduced. -/
 theorem projPure_pushWord {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (w : Word) :
     EvmProjPure proj fns ctx rank hidden (pushWord w) := by
   apply EvmWorldPure.toProjPure proj
@@ -1199,12 +1195,12 @@ theorem projPure_pushWord {α : Type} {proj : Jaune.World → α} {fns ctx rank 
   · exact prim_worldPure (p := .coreOp 0x5f) (by decide)
   · exact prim_worldPure (p := .pushBytes _) rfl
 
-/-- `pushNat n` is unconditionally world-pure for any `n : Nat`. -/
+/-- `pushNat n` leaves the world alone. -/
 theorem projPure_pushNat {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (n : Nat) :
     EvmProjPure proj fns ctx rank hidden (pushNat n) :=
   projPure_pushWord _
 
-/-- `pushU32 v` is unconditionally world-pure for any `v : UInt32`. -/
+/-- `pushU32 v` leaves the world alone. -/
 theorem projPure_pushU32 {α : Type} {proj : Jaune.World → α} {fns ctx rank hidden} (v : UInt32) :
     EvmProjPure proj fns ctx rank hidden (pushU32 v) :=
   projPure_pushWord _
@@ -1533,9 +1529,8 @@ theorem stmtTStoragePure_sound {fns ctx rank hidden stmt}
     EvmTStoragePure fns ctx rank hidden stmt :=
   stmtPureBy_sound isTStoragePureCoreOp (fun _ _ _ _ _ hp => prim_tstoragePure hp) fns ctx rank stmt hidden h
 
-/-- **End-to-End Compiled View-Purity Theorem Directly Over `Jaune.Frame.run`:**
-    Any compiled `EvmProg` whose `stmtWorldPure` holds NEVER mutates `world` when executed as raw
-    bytecode inside `Jaune.Frame.run`! -/
+/-- The compiled bytes of a program for which `stmtWorldPure` holds leave the world as it was when
+`Jaune.Frame.run` runs them. -/
 theorem jaune_run_worldPure {prog : EvmProg} {code : ByteArray}
     (hComp : prog.compile = .ok code)
     (hPure : stmtWorldPure prog.fns prog.fns.size prog.main = true)
@@ -1572,23 +1567,19 @@ theorem jaune_run_worldPure {prog : EvmProg} {code : ByteArray}
 
 /-! ## 3. Exact `Jaune` Guard Theorems (Non-Payable & EIP-1153 `TSTORE` Reentrancy Mutex) -/
 
-/-- Exact predicate asserting that a `Jaune` execution exit is a `REVERT` with the exact 4-byte
-    Solidity custom error selector `abiSelectorLeftWord errSig` (or an earlier OOG/stack halt). -/
+/-- The frame reverts or halts exceptionally; it does not finish. -/
 def IsRevertWithSelectorOrOog (errSig : String) : Except Jaune.Fault Jaune.Frame.Exit → Prop
   | .ok (.reverted out _) => out = (natToBytesBE 32 (abiSelectorLeftWord errSig).toNat).take 4
   | .ok (.halted _ _)     => True
   | _                     => False
 
-/-- Exact predicate asserting an unconditional `REVERT` or exceptional halt (never `.finished`). -/
+/-- The frame reverts or halts exceptionally; it does not finish. -/
 def IsRevertOrHalt : Except Jaune.Fault Jaune.Frame.Exit → Prop
   | .ok (.reverted _ _) => True
   | .ok (.halted _ _)   => True
   | _                   => False
 
-/-- Exact predicate asserting an exceptional halt of the EVM, such as out of gas. It excludes `STOP` and
-    `RETURN` (`.finished`), `REVERT` (`.reverted`), and every `Jaune.Fault`. For the part of a program
-    that runs before its end: as the `R` of `hoare_to_jaune_run` it fails `hQ_stop` unless `Q` is never
-    met, since a `main` that falls through ends in `.finished`. -/
+/-- The frame reverts or halts exceptionally; it does not finish. -/
 def IsExceptionalHalt : Except Jaune.Fault Jaune.Frame.Exit → Prop
   | .ok (.halted _ _) => True
   | _ => False
@@ -1733,10 +1724,8 @@ theorem revertErr_halts (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidd
       rw [this]; trivial)))
   exact hSeqNoFault _ _ (hSeqNoFault _ _ hMst (hP1 _)) (hP1 _) t
 
-/-- **Non-Payable Guard Soundness Directly Over `Jaune`:**
-    Whenever `ctx.value ≠ 0` (`msg.value > 0`), `require (eIsZero eCallvalue) errSig`
-    UNCONDITIONALLY reverts/halts (`IsRevertOrHalt`) — it can NEVER fall through to any
-    subsequent contract logic! -/
+/-- With `ctx.value ≠ 0`, `require (eIsZero eCallvalue) errSig` reverts or halts, so what follows it does
+not run. -/
 theorem requireNonPayable_halts_on_value (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (errSig : String) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen fns ctx rank hidden (fun _ => True) IsRevertOrHalt
@@ -1885,11 +1874,8 @@ theorem requireNonPayable_halts_on_value (fns : Array EvmFn) (ctx : Jaune.CallCo
                       | cont _ => rw [hEvR] at hRev; exact False.elim hRev
                       | halt out => rw [hEvR] at hRev; exact hRev
 
-/-- **EIP-1153 `TSTORE` Reentrancy Mutex Guard Soundness Directly Over `Jaune`:**
-    Whenever transient slot `tslot` is already non-zero (`(s.world.transientStorage.getD ctx.recipient .empty).get tslot ≠ 0`),
-    `require (eIsZero (eTload (pushNat tslot))) errSig` UNCONDITIONALLY halts/reverts (`IsRevertOrHalt`),
-    guaranteeing any re-entrant call into `vWithOuterMutex` or `vWithSettleMutex` is blocked before
-    entering the protected body! -/
+/-- With transient slot `tslot` nonzero, `require (eIsZero (eTload (pushNat tslot))) errSig` reverts or
+halts, so a call that re-enters `vWithOuterMutex` or `vWithSettleMutex` does not reach the body. -/
 theorem requireTMutexZero_halts_when_locked (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (tslot : Nat) (hSmall : tslot < 256) (hPos : 0 < tslot) (errSig : String) :
     EvmHaltsWhen fns ctx rank hidden
@@ -2111,7 +2097,7 @@ theorem requireTMutexZero_halts_when_locked (fns : Array EvmFn) (ctx : Jaune.Cal
                             | cont _ => rw [hEvR] at hRev; exact False.elim hRev
                             | halt out => rw [hEvR] at hRev; exact hRev
 
-/-! ### Overflow-Sentinel Frame & Halt Preservation (`W5_08 #2`) -/
+/-! ### The allocator's refusal statement -/
 
 theorem allocatorOverflowSentinel_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
     {rank hidden : Nat} :

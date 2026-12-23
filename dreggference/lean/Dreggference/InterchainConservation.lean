@@ -5,9 +5,9 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Interchain / Multichain `DreggFi` Value Conservation & Non-Double-Settlement Invariants
 
-Mechanizes the `C`-chain (`chainId : Nat`) shielded pool (`DreggFiVault.sol` / Solana `DRGPOOL5`),
+Mechanizes the `C`-chain (`chainId : Nat`) shielded pool (`Evm/DreggFiVault.lean` / Solana `DRGPOOL5`),
 cross-chain `CoReceipt` intent escrow, and Layerless `Spine` settlement state machine
-(`dreggference/evm/src/{DreggFiVault.sol, DreggFiSpineBridge.sol}` and
+(`Evm/DreggFiVaultCrossChain.lean`, `Evm/DreggFiSpineBridge.lean` and
 `dreggference/crates/dreggference-wire/src/interchain.rs`).
 
 ## Main Kernel-Checked Theorems

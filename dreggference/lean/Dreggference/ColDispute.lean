@@ -3,39 +3,34 @@ import Dreggference.Tactics
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Multi-Width `PTQ1_0` / `Dispute58` Court (`K ∈ {5120, 6144, 10240, 17408}`), Collision-Extracting Framing Immunity, `Ed448` Equivocation Soundness & `dark-pouw/kron-projection/v1` Admissibility
+# The column dispute court
 
-Mechanizes the shipped `#![no_std]` Solana SBF dispute courts (`dreggference-col-dispute`, `Dispute58`
-2-round `(Coarse, Fine)` court over `Q_STREAM = 2^58 - 9·2^28 + 1`, and `ed448_slash.rs`) alongside
-the Round-3 full-block Kronecker admissibility predicate in `dreggference-wire/src/pouw.rs`:
+What `dreggference-col-dispute`, the `Dispute58` court (`hfhss-wire`, `col_dispute`), the `Ed448`
+slasher (`ed448_slash.rs`) and the `dark-pouw/kron-projection/v1` admissibility check compute, and
+what their verdicts mean.
 
-1. **Shipped `i64` SBF Scope (`K = 5120, Q5`, `ptj1_encoded_length`, `shipped_sbf_court_constants_exact`,
-   `columnGroup_length`, `signedI40Int_bounds`, `ptq1Trit_in_ternary`,
-   `dotQ5_i64_exact_no_overflow`, `dotQ5_multiwidth_i64_exact`, `deployed_all_four_widths_fit_i64`)**.
-2. **Non-Vacuous Collision-Extracting 40-Tile `PTC1` Cache Soundness, Honest-Miner Non-Slashing &
-   Forged-Cell Slash Completeness (`merkleFold_same_index_eq_or_collision`,
-   `importGroupSeq_unique_slices`, `honest_miner_never_slashed`, `forged_cell_admits_slash`)**:
-   Zero impossible finite-digest injectivity hypotheses on `Digest32` (`2^512 → 2^256`); every framing
-   attempt constructively extracts an explicit `Digest32` hash collision (`ExplicitHashCollisionExtracted`).
-3. **Full-Block `dark-pouw/kron-projection/v1` Admissibility & Rank Soundness
-   (`kronProjPreimage_injective`, `echelon_pivots_le_factor_rank`,
-   `kron_projection_rejects_pure_kronecker`, `kron_projection_rejects_kron_2x64`,
-   `kron_projection_rejects_rank1_plus_sparse_edits`,
-   `corner_4x4_bypass_closed_by_kron_projection`)**.
-4. **Separated Future `i128` Extension Scope (`FutureI128Extension.k34816_q6_exceeds_i64_requires_i128`)**
-   & **Adversarial Dispute Falsifiers (`unsigned_scale_reinterpretation_frames_honest_miner`,
-   `unbound_merkle_index_frames_honest_miner`)**.
-5. **Shipped `Dispute58` 58-Bit `Q_STREAM` Solinas Fold, 2-Round `(Coarse, Fine)` Court & `Ed448`
-   Finite-Signing-Log Equivocation / Fault Reduction (`reduce_q58_u128_exact_no_overflow`,
-   `dispute58_two_round_cheater_always_slashed`, `honest_worker_framing_immunity`,
-   `single_sig_fraud_statement_slashes_honest_floor`,
-   `colEd448SoundSlasher_accepted_extracts_break`,
-   `equivocation_or_fault_witness_never_slashes_honest`,
-   `equivocation_or_fault_witness_extracts_euf_cma_forgery`,
-   `colEd448_finite_log_reduction_inhabited`,
-   `tooth_universal_unforgeable_premise_vacuous_on_real_key`,
-   `tooth_rollback_equivocation_in_log_slashes_without_forgery`,
-   `tooth_logged_fault_slashes_without_forgery`)**.
+1. **Arithmetic.** The `PTJ1` layout; `signed_i40`, trit and `i8` scale decoding; the column inner
+   product fits `i64` at the four court widths `K ∈ {5120, 6144, 10240, 17408}`
+   (`dotQ5_multiwidth_i64_exact`, `deployed_all_four_widths_fit_i64`) and does not at modulus `Q6`
+   (`k34816_q6_exceeds_i64_requires_i128`); `reduce_q58_u128` is reduction modulo `Q_STREAM` below
+   `2^116`.
+2. **The single-cell court.** A forged cell admits a slash (`forged_cell_admits_slash`). Reading the
+   scale byte unsigned, or not binding the opened column, slashes an honest worker.
+3. **The two-round court.** A false claim is slashed whatever the worker posts
+   (`dispute58_two_round_cheater_always_slashed`), and a worker that posts the true running sums is
+   exonerated whatever the challenger picks (`honest_worker_framing_immunity`).
+4. **The bisection court** over a committed trace, whose verdict reads only openings and one step
+   (`bisect_court_false_claim_slashed_or_collision`, `bisect_court_honest_worker_exonerated`).
+5. **`Ed448` slashing.** An accepted submission yields a signature outside the operator's log, two
+   conflicting log entries, or a logged fault (`colEd448SoundSlasher_accepted_extracts_break`).
+6. **Rank.** Projected Kronecker blocks, also with up to 21 edited columns, have rank below 12 in one
+   half (`kron_projection_rejects_rank1_plus_sparse_edits`).
+
+`honest_miner_never_slashed` and `leaf_step_exonerates_or_collision` have an alternative that only
+says some collision exists, which is true of every function from pairs of digests to digests. The
+bisection court's theorem instead computes the colliding pair from the transcript.
+
+The bond's lock and withdrawal rules are in `VaultInvariants`.
 -/
 
 namespace Dreggference.ColDispute
@@ -44,9 +39,9 @@ open Dreggference.Tactics
 
 set_option autoImplicit false
 
-/-! ## 1. Shipped SBF `i64` Scope (`K = 5120, Q5`) & Exact `PTJ1` / `PTC1` Layouts -/
+/-! ## 1. Layouts -/
 
-/-- Shipped 5-plane RNS modulus `Q5 = 251 * 241 * 239 * 233 * 229` (`dreggference-col-dispute/src/lib.rs:21`). -/
+/-- The court's five-prime modulus. -/
 def Q5 : Nat := 251 * 241 * 239 * 233 * 229
 def H5 : Nat := (Q5 - 1) / 2
 
@@ -76,7 +71,7 @@ theorem shipped_sbf_court_constants_exact :
     bondDisputeRecordBytes = 8 + 4 * 32 + 2 * 8 + 1 := by
   decide
 
-/-- Exact `PTJ1` 198-byte account layout (`dreggference-col-dispute/src/lib.rs:23,164-209,241-264`). -/
+/-- The `PTJ1` job account, 198 bytes. -/
 structure Ptj1JobAccount where
   magic : Vector UInt8 4
   modelRoot : Digest32
@@ -114,7 +109,7 @@ theorem ptj1_trailing_source_job (j : Ptj1JobAccount) :
   have hLen : pre.length = 166 := by rw [← hp]; simp [leBytes_length]
   rw [← hLen, List.drop_left]
 
-/-- Exact `columnGroup` extraction from a `3,712 B` tile (`dreggference-col-dispute/src/lib.rs:100-103`). -/
+/-- Column `col` of a 3,712-byte tile: 28 trit bytes and the scale byte. -/
 def columnGroup (tile : List UInt8) (col : Fin 128) : List UInt8 :=
   (tile.drop (col.val * 28)).take 28 ++ (tile.drop (3584 + col.val)).take 1
 
@@ -125,9 +120,9 @@ theorem columnGroup_length (tile : List UInt8) (col : Fin 128) (hSize : tile.len
     hSize, tileBytes, ptq1GroupRows, ptq1ColGroupBytes, ptq1TritBlockBytes]
   omega
 
-/-! ## 2. Exact `signed_i40`, `PTQ1_0` Trit & Signed `i8` Scale Semantics -/
+/-! ## 2. Decoding -/
 
-/-- Exact two's-complement signed `i8` decoding (`b as i8 as i64`, range `[-128, 127]`). -/
+/-- `b as i8 as i64`. -/
 def decodeSignedI8 (b : UInt8) : Int :=
   if b.toNat < 128 then (b.toNat : Int) else (b.toNat : Int) - 256
 
@@ -142,7 +137,7 @@ theorem decodeSignedI8_natAbs_le_128 (b : UInt8) :
   have hb := decodeSignedI8_bounds b
   omega
 
-/-- Exact mathematical value of `signed_i40(b)` (`dreggference-col-dispute/src/lib.rs:109-115`). -/
+/-- The value of `signed_i40(b)`. -/
 def signedI40Int (w : Vector UInt8 5) : Int :=
   (w[0].toNat : Int) + (w[1].toNat : Int) * 256 + (w[2].toNat : Int) * 65536 +
   (w[3].toNat : Int) * 16777216 + decodeSignedI8 w[4] * 4294967296
@@ -158,7 +153,7 @@ theorem signedI40Int_bounds (w : Vector UInt8 5) :
   have h4 := decodeSignedI8_bounds w[4]
   omega
 
-/-- Exact `PTQ1_0` trit decoder (`dreggference-col-dispute/src/lib.rs:124-125`). -/
+/-- The `PTQ1_0` trit decoder. -/
 def tritInt (b power : UInt8) : Int :=
   Int.ofNat (((b.toNat * power.toNat) % 256) * 3 / 256) - 1
 
@@ -210,7 +205,7 @@ def dotQ5 (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) : UInt64 :=
   UInt64.ofNat ((dotTotalInt rows column).emod (Q5 : Int)).toNat
 
-/-! ## 3. Exact `i64` Overflow Freedom on Shipped `dreggference-col-dispute::dot` (`K = 5120, Q5`) -/
+/-! ## 3. The column inner product fits `i64` -/
 
 theorem planeDotInt_natAbs_le (power : UInt8) :
     ∀ (bs : List UInt8) (ws : List (Vector UInt8 5)),
@@ -338,11 +333,8 @@ theorem int64_ofInt_exact {x : Int} (hLo : -(2 ^ 63 : Int) ≤ x) (hHi : x ≤ 2
     rw [hAdd]
     split <;> omega
 
-/-- **Apex Theorem 2A — Exact `i64` Overflow Freedom of Shipped `dreggference-col-dispute::dot`
-    (`dotQ5_i64_exact_no_overflow`)**:
-    Covers the EXACT shipped `i64` SBF binary (`K = 5120`, 40 groups, `Q5 = 771,400,770,593`):
-    `|dotTotalInt| ≤ 40 * 2^53 = 5120 * 2^46 < 2^59 < i64::MAX`, lossless `Int64` conversion,
-    and canonical residue `< Q5`. -/
+/-- At `K = 5120` the inner product is at most `40 * 2^53` in absolute value, converts to `Int64`
+without loss, and its residue is below `Q5`. -/
 theorem dotQ5_i64_exact_no_overflow
     (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) :
@@ -371,7 +363,7 @@ theorem dotQ5_i64_exact_no_overflow
   rw [hU64]
   omega
 
-/-- General multi-width accumulator sum over `groups` `128`-row `PTQ1_0` tiles. -/
+/-- The sum over `groups` tiles of 128 rows. -/
 def dotTotalIntWidth {groups : Nat}
     (rows : Vector (Vector (Vector UInt8 5) 128) groups)
     (column : Vector (Vector UInt8 29) groups) : Int :=
@@ -393,8 +385,7 @@ theorem foldl_groupDotInt_width_bound {groups : Nat}
       rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
     omega
 
-/-- Multi-width `PTJ1` exact `i64` overflow freedom for any supported width `K = 128 * groups`
-    whose worst-case sum fits in signed 64-bit (`groups * 2^53 < 2^63`). -/
+/-- The same for any width `K = 128 * groups` with `groups * 2^53 < 2^63`. -/
 theorem dotQ5_multiwidth_i64_exact {groups : Nat}
     (hFits : groups * 2 ^ 53 < 2 ^ 63)
     (rows : Vector (Vector (Vector UInt8 5) 128) groups)
@@ -411,18 +402,17 @@ theorem deployed_all_four_widths_fit_i64 :
     ∀ K ∈ courtWidths, (K / ptq1GroupRows) * 2 ^ 53 < 2 ^ 63 := by
   decide
 
-/-! ## 4. Non-Vacuous Collision-Extracting 40-Tile `PTC1` Cache + Dual SHA-256 Row/Output Tree Soundness -/
+/-! ## 4. The single-cell court -/
 
 structure TileTreeHasher where
   leafHash : Nat → Nat → List UInt8 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
 
-/-- Concrete internal-node hash collision on finite `Digest32` (never assumed absent as an impossible
-    global injectivity axiom on `Digest32 × Digest32 → Digest32`!). -/
+/-- Two different pairs of digests with the same node hash exist. -/
 def HasNodeCollision (nodeHash : Digest32 → Digest32 → Digest32) : Prop :=
   ∃ l₁ r₁ l₂ r₂ : Digest32, (l₁ ≠ l₂ ∨ r₁ ≠ r₂) ∧ nodeHash l₁ r₁ = nodeHash l₂ r₂
 
-/-- Concrete `TileTreeHasher` leaf or internal-node collision witness. -/
+/-- Two different leaves or node pairs with the same hash exist. -/
 def HasTileTreeCollision (H : TileTreeHasher) : Prop :=
   (∃ bl₁ bj₁ t₁ bl₂ bj₂ t₂,
       (bl₁ ≠ bl₂ ∨ bj₁ ≠ bj₂ ∨ t₁ ≠ t₂) ∧ H.leafHash bl₁ bj₁ t₁ = H.leafHash bl₂ bj₂ t₂) ∨
@@ -433,17 +423,15 @@ structure ShaMatrixHasher where
   outputLeaf : Nat → Nat → UInt64 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
 
-/-- Explicit hash collision witness extracted whenever an adversary attempts to frame an honest miner
-    over finite 256-bit `Digest32` trees (`0` global injectivity hypotheses!). -/
+/-- One of the court's hashes has two different inputs with the same output. -/
 def ExplicitHashCollisionExtracted (H : TileTreeHasher) (S : ShaMatrixHasher) : Prop :=
   HasTileTreeCollision H ∨
   (∃ t₁ r₁ t₂ r₂, (t₁ ≠ t₂ ∨ r₁ ≠ r₂) ∧ S.rowLeaf t₁ r₁ = S.rowLeaf t₂ r₂) ∨
   (∃ t₁ j₁ y₁ t₂ j₂ y₂, (t₁ ≠ t₂ ∨ j₁ ≠ j₂ ∨ y₁ ≠ y₂) ∧ S.outputLeaf t₁ j₁ y₁ = S.outputLeaf t₂ j₂ y₂) ∨
   HasNodeCollision S.nodeHash
 
-/-- **Collision-Extracting Merkle Binding Lemma (`merkleFold_same_index_eq_or_collision`):**
-    Two equal-depth Merkle paths at the same index folding to the same `Digest32` root either open
-    the **exact same leaf digest** OR exhibit an explicit `nodeHash` collision (`HasNodeCollision`)! -/
+/-- Two paths of equal length at one index with the same root start from the same leaf digest, or
+`nodeHash` has a collision. -/
 theorem merkleFold_same_index_eq_or_collision (nodeHash : Digest32 → Digest32 → Digest32) :
     ∀ (p₁ p₂ : List Digest32) (leaf₁ leaf₂ : Digest32) (idx : Nat),
       p₁.length = p₂.length →
@@ -564,10 +552,7 @@ def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
       else none
   else none
 
-/-- **Apex Theorem 2C — Non-Vacuous Honest-Miner Non-Slashing (`honest_miner_never_slashed`):**
-    Valid over finite `Digest32 = Vector UInt8 32` with **zero** global injectivity assumptions:
-    either `resolveFullDispute ... w ≠ some (2, 3)` (the honest miner is NOT slashed) OR an
-    explicit hash collision `ExplicitHashCollisionExtracted H S` is constructively extracted! -/
+/-- An honest miner is not slashed, or `ExplicitHashCollisionExtracted H S` holds. -/
 theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
     (n m t j tileDepth rowDepth outputDepth : Nat)
@@ -633,7 +618,7 @@ theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
     · cases hSlash
   · exact Or.inl hSlash
 
-/-- **Apex Theorem 2D — Forged-Cell Slash Completeness (`forged_cell_admits_slash`)**. -/
+/-- A cell that differs from the true inner product can be slashed. -/
 theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
     (n m t j tileDepth rowDepth outputDepth : Nat)
@@ -674,15 +659,14 @@ theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
     rw [ite_eq_right hNe]
   · rename_i hNot; exact False.elim (hNot hSLen)
 
-/-! ## 5. Full-Block `dark-pouw/kron-projection/v1` Admissibility & Rank Soundness (`pouw.rs:555-665`) -/
+/-! ## 5. `dark-pouw/kron-projection/v1` -/
 
-/-- Exact ASCII domain bytes `"dark-pouw/kron-projection/v1"` (`pouw.rs:565`). -/
+/-- The domain string `"dark-pouw/kron-projection/v1"`. -/
 def kronProjDomainBytes : List UInt8 :=
   [100, 97, 114, 107, 45, 112, 111, 117, 119, 47, 107, 114, 111, 110, 45,
    112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 47, 118, 49]
 
-/-- Exact Fiat-Shamir preimage of `kronecker_ranks` (`pouw.rs:564-565`):
-    `"dark-pouw/kron-projection/v1" || u32_le(r) || u32_le(p) || block[r*r]`. -/
+/-- The preimage `kronecker_ranks` hashes: domain, `u32_le(r)`, `u32_le(p)`, the `r * r` block. -/
 structure KronProjPreimage where
   dimR : UInt32
   primeP : UInt32
@@ -692,10 +676,7 @@ structure KronProjPreimage where
 def encodeKronProjPreimage (k : KronProjPreimage) : List UInt8 :=
   kronProjDomainBytes ++ leBytes k.dimR.toNat 4 ++ leBytes k.primeP.toNat 4 ++ k.block
 
-/-- **Apex Theorem 2E-0 — Strict Injectivity of `dark-pouw/kron-projection/v1` Preimage
-    (`kronProjPreimage_injective`)**:
-    Every single byte of the `r × r` (`16,384 B` at `r = 128`) block together with `(r, p)` is
-    injectively bound before entering `TurboSHAKE256(ds::LEAF)`! -/
+/-- The preimage determines `r`, `p` and every byte of the block. -/
 theorem kronProjPreimage_injective {a b : KronProjPreimage}
     (hEq : encodeKronProjPreimage a = encodeKronProjPreimage b) : a = b := by
   unfold encodeKronProjPreimage at hEq
@@ -711,14 +692,14 @@ theorem kronProjPreimage_injective {a b : KronProjPreimage}
   subst hR; subst hP; subst hB
   rfl
 
-/-! ### Self-Contained Modular Linear Algebra & Finite-Field Counting Rank Bound over `GF(p)` -/
+/-! ### Rank over `GF(p)` -/
 
-/-- Prime-field specification for `Z / pZ` (e.g., `p ∈ {251, 241, 239, 233, 229, ...}`). -/
+/-- `p ≥ 2` and `Z / pZ` has no zero divisors. -/
 structure PrimeModSpec (p : Nat) : Prop where
   ge_two : 2 ≤ p
   integral : ∀ a b : Nat, (a * b) % p = 0 → a % p = 0 ∨ b % p = 0
 
-/-- Exact finite sum over `Fin n`. -/
+/-- The sum over `Fin n`. -/
 def finSum {n : Nat} (f : Fin n → Nat) : Nat :=
   (List.finRange n).foldl (fun acc i => acc + f i) 0
 
@@ -825,13 +806,12 @@ def matMulMod {m k n : Nat} (p : Nat) (A : Fin m → Fin k → Nat) (B : Fin k �
 def matAddMod {m n : Nat} (p : Nat) (A B : Fin m → Fin n → Nat) : Fin m → Fin n → Nat :=
   fun i j => (A i j + B i j) % p
 
-/-- Exact matrix factorization rank bound over `GF(p)`: `M ≡ L · R (mod p)` with inner dimension `k`. -/
+/-- `M ≡ L · R (mod p)` with inner dimension `k`. -/
 def HasRankLe {m n : Nat} (p k : Nat) (M : Fin m → Fin n → Nat) : Prop :=
   ∃ (L : Fin m → Fin k → Nat) (R : Fin k → Fin n → Nat),
     ∀ i j, M i j % p = finSum (fun t => L i t * R t j) % p
 
-/-- **Rank Submultiplicativity (`hasRankLe_mul_right`)**:
-    Right-multiplying ANY matrix of rank `≤ k` by ANY projection matrix `G` preserves rank `≤ k`! -/
+/-- Multiplying on the right keeps a rank bound. -/
 theorem hasRankLe_mul_right {m n q : Nat} {p k : Nat} {M : Fin m → Fin n → Nat}
     (hRk : HasRankLe p k M) (G : Fin n → Fin q → Nat) :
     HasRankLe p k (matMulMod p M G) := by
@@ -853,8 +833,7 @@ theorem hasRankLe_mul_right {m n q : Nat} {p k : Nat} {M : Fin m → Fin n → N
   intro t
   rw [finSum_mul_left, Nat.mul_mod, Nat.mul_mod (L i t), Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
 
-/-- **Rank Subadditivity (`hasRankLe_add`)**:
-    Sum of a rank-`≤ k₁` matrix and a rank-`≤ k₂` matrix has rank `≤ k₁ + k₂`! -/
+/-- Rank bounds add. -/
 theorem hasRankLe_add {m n : Nat} {p k₁ k₂ : Nat} {A B : Fin m → Fin n → Nat}
     (hA : HasRankLe p k₁ A) (hB : HasRankLe p k₂ B) :
     HasRankLe p (k₁ + k₂) (matAddMod p A B) := by
@@ -941,9 +920,7 @@ private theorem nodup_getElem_inj {α : Type} :
         simp only [List.getElem_cons_succ] at hEq
         exact congrArg Nat.succ (nodup_getElem_inj hNdR (by simp at hi; omega) (by simp at hj; omega) hEq)
 
-/-- **Column-Support Rank Bound (`hasRankLe_of_col_support`)**:
-    Any matrix `E` whose nonzero entries (mod `p`) lie in a list `cols` of column indices has
-    `HasRankLe p cols.length E`! -/
+/-- A matrix whose nonzero columns are among `cols` has rank at most `cols.length`. -/
 theorem hasRankLe_of_col_support {m n : Nat} (p : Nat) (E : Fin m → Fin n → Nat)
     (cols : List (Fin n)) (hNodup : cols.Nodup)
     (hSupp : ∀ i j, j ∉ cols → E i j % p = 0) :
@@ -972,9 +949,9 @@ theorem hasRankLe_of_col_support {m n : Nat} (p : Nat) (E : Fin m → Fin n → 
       rw [ite_eq_right hNe, Nat.mul_zero]
     rw [hZero, finSum_zero, hSupp i j hMem, Nat.zero_mod]
 
-/-! ### Finite Pigeonhole & Non-Vacuity: Echelon Pivot Rank `≤` Factorization Rank over `GF(p)` -/
+/-! ### Independent rows are at most the rank -/
 
-/-- Exact finite pigeonhole for `Fin`: an injective function `Fin a → Fin b` implies `a ≤ b`. -/
+/-- An injective `Fin a → Fin b` gives `a ≤ b`. -/
 private theorem fin_inj_le : ∀ {a b : Nat} (f : Fin a → Fin b), Function.Injective f → a ≤ b
   | 0, _, _, _ => Nat.zero_le _
   | a + 1, 0, f, _ => Fin.elim0 (f ⟨0, by omega⟩)
@@ -1112,9 +1089,7 @@ private theorem pow_le_pow_imp_le {p r k : Nat} (hp : 2 ≤ p) (h : p ^ r ≤ p 
     omega
   · omega
 
-/-- Exact linear independence predicate over `GF(p)`: `r` rows `rows 0, ..., rows (r-1)` of `M`
-    generate distinct linear combinations over `Fin r → Fin p` (true in particular for any `r`
-    non-zero Gaussian elimination pivot rows in echelon form!). -/
+/-- Different coefficient vectors over `Fin r → Fin p` give different combinations of the `r` rows. -/
 def RowsLinearlyIndependent {m n r : Nat} (p : Nat) (M : Fin m → Fin n → Nat)
     (rows : Fin r → Fin m) : Prop :=
   ∀ u v : Fin r → Fin p,
@@ -1122,8 +1097,7 @@ def RowsLinearlyIndependent {m n r : Nat} (p : Nat) (M : Fin m → Fin n → Nat
                   finSum (fun a => (v a).val * M (rows a) j) % p) →
     u = v
 
-/-- Echelon-form certificate over `GF(p)`: `r` rows with nonzero diagonal pivots `M (rows a) (cols a) % p ≠ 0`
-    and zeros below the diagonal (`b > a → M (rows b) (cols a) % p = 0`) are automatically linearly independent! -/
+/-- Rows with a nonzero pivot each and zeros below it are linearly independent. -/
 theorem echelon_rows_linearly_independent {m n r : Nat} {p : Nat} (hPrime : PrimeModSpec p)
     (M : Fin m → Fin n → Nat) (rows : Fin r → Fin m) (cols : Fin r → Fin n)
     (hPiv : ∀ a : Fin r, M (rows a) (cols a) % p ≠ 0)
@@ -1233,11 +1207,8 @@ theorem echelon_rows_linearly_independent {m n r : Nat} {p : Nat} (hPrime : Prim
   funext a
   exact hStrong a.val a.isLt
 
-/-- **Apex Theorem 2E-1 — Finite-Field Counting Rank Bound (`echelon_pivots_le_factor_rank`)**:
-    Over ANY prime field `GF(p)`, if a matrix `M` has factorization rank `HasRankLe p k M`,
-    then ANY set of `r` linearly independent rows (in particular any `r` Gaussian elimination
-    echelon pivot rows!) strictly satisfies **`r ≤ k`** (proved via exact finite-field counting
-    `p^r ≤ p^k`, zero shortcuts!). -/
+/-- `r` linearly independent rows of a matrix of rank at most `k` have `r ≤ k`, by counting
+`p^r ≤ p^k`. -/
 theorem echelon_pivots_le_factor_rank {m n r k p : Nat} (hPrime : PrimeModSpec p)
     (M : Fin m → Fin n → Nat) (rows : Fin r → Fin m)
     (hRank : HasRankLe p k M)
@@ -1285,24 +1256,22 @@ theorem echelon_pivots_le_factor_rank {m n r k p : Nat} (hPrime : PrimeModSpec p
     exact Fin.ext hBack
   exact pow_le_pow_imp_le hPrime.ge_two (fin_inj_le f hFInj)
 
-/-! ### Exact `dark-pouw/kron-projection/v1` Unfolding, Disjoint Halves & Admissibility Proofs -/
+/-! ### The projection and what it rejects -/
 
-/-- Full `16 × sub²` Kronecker unfolding `U(W)` (`dreggference-wire/src/pouw.rs:573`,
-    `hfhss/crates/dark-pouw/src/weight_binding.rs:122`):
-    row `i = 4a + b` (`a, b ∈ Fin 4`), column `j = c * sub + d` (`c, d ∈ Fin sub`). -/
+/-- The `16 × sub²` unfolding: row `4a + b`, column `c * sub + d`. -/
 def unfoldFull (sub p : Nat) (W : Nat → Nat → Nat) : Fin 16 → Fin (sub * sub) → Nat :=
   fun i j => W ((i.val / 4) * sub + j.val / sub) ((i.val % 4) * sub + j.val % sub) % p
 
-/-- Disjoint parity mask (`h = 0`: even inner coords `j % 2 = 0`; `h = 1`: odd inner coords `j % 2 = 1`). -/
+/-- The unfolding restricted to columns of parity `h`. -/
 def unfoldHalf (sub p : Nat) (h : Fin 2) (W : Nat → Nat → Nat) : Fin 16 → Fin (sub * sub) → Nat :=
   fun i j => if j.val % 2 = h.val then unfoldFull sub p W i j else 0
 
-/-- Exact `16 × 16` projected disjoint-half matrix `H_h = U_h(W) · G mod p` (`pouw.rs:572-586`). -/
+/-- `U_h(W) · G mod p`. -/
 def projHalf (sub p : Nat) (h : Fin 2) (W : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
     Fin 16 → Fin 16 → Nat :=
   matMulMod p (unfoldHalf sub p h W) G
 
-/-- Exact `16 × 16` full projected matrix `P = U(W) · G mod p = (H_0 + H_1) mod p` (`pouw.rs:582`). -/
+/-- `U(W) · G mod p`. -/
 def projFull (sub p : Nat) (W : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
     Fin 16 → Fin 16 → Nat :=
   matMulMod p (unfoldFull sub p W) G
@@ -1328,15 +1297,11 @@ theorem supported_rank_at_tile_sizes (full even odd : Nat) :
     supportedProjectionRank (16 / 4) full even odd = full ∧
     supportedProjectionRank (128 / 4) full even odd = min even odd := by constructor <;> rfl
 
-/-- Pure Kronecker block `W = A_4 ⊗ B_sub` (generalizes Walsh-Hadamard `H_128 = H_4 ⊗ H_32`). -/
+/-- The block `A_4 ⊗ B_sub`. -/
 def kronBlock4 (sub : Nat) (A B : Nat → Nat → Nat) : Nat → Nat → Nat :=
   fun row col => A (row / sub) (col / sub) * B (row % sub) (col % sub)
 
-/-- **Apex Theorem 2E-2 — Pure Kronecker Blocks Always Have Projected Rank `≤ 1 < 12`
-    (`kron_projection_rejects_pure_kronecker`)**:
-    For ANY `sub > 0`, ANY prime `p`, ANY `A_4 ⊗ B_sub` block (including `H_128`), and EVERY
-    Fiat-Shamir right-projection matrix `G`, ALL THREE `16 × 16` matrices (`projFull`, `projHalf 0`,
-    `projHalf 1`) have `HasRankLe p 1`, hence can NEVER contain `≥ 12` linearly independent rows! -/
+/-- A Kronecker block `A_4 ⊗ B_sub` has projected rank at most 1, whole and in each half, for every `G`. -/
 theorem kron_projection_rejects_pure_kronecker (sub p : Nat) (hSub : 0 < sub)
     (hPrime : PrimeModSpec p) (A B : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
     HasRankLe p 1 (projFull sub p (kronBlock4 sub A B) G) ∧
@@ -1376,12 +1341,11 @@ theorem kron_projection_rejects_pure_kronecker (sub p : Nat) (hSub : 0 < sub)
   have hLe := echelon_pivots_le_factor_rank hPrime _ rows hProjFull hInd
   omega
 
-/-- Kronecker block `W = A_2 ⊗ B_{2*sub}` (`A_2 ⊗ B_64` at `r = 128`). -/
+/-- The block `A_2 ⊗ B_{2 sub}`. -/
 def kronBlock2 (sub : Nat) (A B : Nat → Nat → Nat) : Nat → Nat → Nat :=
   fun row col => A (row / (2 * sub)) (col / (2 * sub)) * B (row % (2 * sub)) (col % (2 * sub))
 
-/-- **Apex Theorem 2E-3 — `A_2 ⊗ B_64` Kronecker Blocks Always Have Projected Rank `≤ 4 < 12`
-    (`kron_projection_rejects_kron_2x64`)**. -/
+/-- A Kronecker block `A_2 ⊗ B_{2 sub}` has projected rank at most 4, for every `G`. -/
 theorem kron_projection_rejects_kron_2x64 (sub p : Nat) (hSub : 0 < sub)
     (hPrime : PrimeModSpec p) (A B : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
     HasRankLe p 4 (projFull sub p (kronBlock2 sub A B) G) ∧
@@ -1460,17 +1424,9 @@ theorem kron_projection_rejects_kron_2x64 (sub p : Nat) (hSub : 0 < sub)
   have hLe := echelon_pivots_le_factor_rank hPrime _ rows hProj hInd
   omega
 
-/-- **Apex Theorem 2E-4 — Disjoint-Halves Pigeonhole Rejection of Sparse-Edited Kronecker Blocks
-    (`kron_projection_rejects_rank1_plus_sparse_edits`)**:
-    Matches `hfhss/crates/dark-pouw/src/weight_binding.rs:107-108` & `dreggference-wire/src/pouw.rs:560-593`:
-    Suppose a block `W = (A_4 ⊗ B_sub) + E (mod p)` adds an arbitrary sparse perturbation `E`
-    whose nonzero unfolding columns lie in a deduplicated list `editCols` of size `≤ s`.
-    Partitioning `editCols` into even (`j % 2 = 0`) and odd (`j % 2 = 1`) columns yields
-    `min |even| |odd| ≤ s / 2`, hence for **EVERY** right-projection matrix `G`:
-    1. There exists a disjoint half `h : Fin 2` with `HasRankLe p (1 + s / 2) (projHalf sub p h W G)`;
-    2. For the 13-edit bypass (`s ≤ 13`), at least one half has rank `≤ 7 < 12` (unconditionally rejected!);
-    3. For **EVERY `s ≤ 21`** edits anywhere in the `128 × 128` block, at least one half has rank
-       `≤ 11 < 12`, so NO `12` rows can be linearly independent over `GF(p)`! -/
+/-- A Kronecker block plus an edit `E` whose nonzero unfolding columns are among `s` columns: for every
+`G`, one half has rank at most `1 + s / 2`, since one parity holds at most half of the edited columns.
+That is at most 7 for `s ≤ 13` and at most 11 for `s ≤ 21`, so 12 independent rows do not exist. -/
 theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 0 < sub)
     (hPrime : PrimeModSpec p)
     (A B E : Nat → Nat → Nat)
@@ -1619,22 +1575,13 @@ theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 
   have hLe := echelon_pivots_le_factor_rank hPrime _ rows hRk hInd
   omega
 
-/-- Legacy pre-fix `dreggference-wire/src/pouw.rs:565-579` corner-only `16 × 16` unfolding:
-    reads ONLY `c, d ∈ {0, 1, 2, 3}` (`256` entries out of `16,384` at `r = 128`). -/
+/-- The replaced check's unfolding, which reads only `c, d < 4`. -/
 def legacyCornerUnfold (sub p : Nat) (W : Nat → Nat → Nat) : Fin 16 → Fin 16 → Nat :=
   fun i k => W ((i.val / 4) * sub + k.val / 4) ((i.val % 4) * sub + k.val % 4) % p
 
-/-- **Apex Falsifier 2E-5 — Legacy 4×4 Corner Check Bypassed by 12 Corner Edits, Closed by
-    `dark-pouw/kron-projection/v1` (`corner_4x4_bypass_closed_by_kron_projection`)**:
-    At shipped `r = 128` (`sub = 32`, `p = 251`):
-    1. Taking the zero Kronecker matrix (`0 = 0 ⊗ 0`) plus `12` diagonal-corner edits
-       `E[(k/4)*32 + (k/4), (k%4)*32 + (k%4)] = 1` for `k < 12` makes `legacyCornerUnfold` equal
-       to `I_12 ⊕ 0` (`12` linearly independent echelon pivot rows — BYPASSES the old `≥ 12` check!);
-    2. Under `dark-pouw/kron-projection/v1` (`projHalf`), for EVERY Fiat-Shamir challenge matrix `G`,
-       at least one disjoint half has `HasRankLe p 7` (`1 + 12 / 2 = 7 < 12`), so NO `12` rows
-       can be linearly independent (DETERMINISTICALLY REJECTED!);
-    3. Moreover, mutating ANY entry with `c ≥ 4 ∨ d ≥ 4` (`16,128 / 16,384 = 98.4%` of the block!)
-       leaves `legacyCornerUnfold` bit-for-bit invisible! -/
+/-- Twelve edits in the corner gave the replaced check twelve independent rows on a zero Kronecker
+block. Under the projection one half of the same block has rank at most 7 for every `G`. An entry with
+`c ≥ 4` or `d ≥ 4` did not enter the replaced check at all. -/
 theorem corner_4x4_bypass_closed_by_kron_projection (p : Nat) (hPrime : PrimeModSpec p)
     (G : Fin (32 * 32) → Fin 16 → Nat) :
     let E : Nat → Nat → Nat := fun row col =>
@@ -1741,11 +1688,8 @@ theorem corner_4x4_bypass_closed_by_kron_projection (p : Nat) (hPrime : PrimeMod
     have hi := i.isLt; have hk := k.isLt
     rw [hEqCorner (i.val / 4) (i.val % 4) (k.val / 4) (k.val % 4) (by omega) (by omega) (by omega) (by omega)]
 
-/-! ## 6. Separated Future `i128` Extension Scope (`K ∈ {17408, 34816}`, `Q6` — NOT Shipped in `i64` SBF!) -/
+/-! ## 6. Moduli that need `i128` -/
 
-/-! Explicitly separated arithmetic bounds for planned future `i128` extensions (`K ∈ {17408, 34816}`,
-    `Q6`). The currently shipped `dreggference-col-dispute` SBF binary runs ONLY `(K = 5120, Q5)`
-    on signed `i64` (Sections 1–4 above). -/
 namespace FutureI128Extension
 
 def Q4 : Nat := 251 * 241 * 239 * 233
@@ -1766,9 +1710,8 @@ def i64MaxAbs  : Nat := 2 ^ 63 - 1
 def i128MaxAbs : Nat := 2 ^ 127 - 1
 def u128MaxVal : Nat := 2 ^ 128 - 1
 
-/-- Proves WHY `(K = 34816, Q6)` (and `(K = 17408, Q6)`) CANNOT run on the shipped `i64` SBF
-    accumulator (`maxAbsInnerProd > i64::MAX`), strictly requiring a future `i128` dispute binary,
-    while fitting comfortably below `2^69 << i128::MAX`! -/
+/-- At modulus `Q6` and width 17408 or 34816 the worst-case sum exceeds `i64`; every listed
+configuration stays below `2^69`. -/
 theorem k34816_q6_exceeds_i64_requires_i128 :
     i64MaxAbs < (FutureColConfig.mk 17408 Q6).maxAbsInnerProd ∧
     i64MaxAbs < (FutureColConfig.mk 34816 Q6).maxAbsInnerProd ∧
@@ -1781,7 +1724,7 @@ theorem k34816_q6_exceeds_i64_requires_i128 :
 
 end FutureI128Extension
 
-/-! ## 7. Concrete Adversarial Dispute Falsifiers (Unsigned Scale & Unbound Column Index) -/
+/-! ## 7. Two mistakes that slash an honest worker -/
 
 def unpackBlockTrit (blk : List UInt8) (e : Nat) : Int :=
   if e < 80 then
@@ -1831,7 +1774,7 @@ def buggyGroupWeights (g : Ptq1ColGroup) : List Int :=
   let sc := buggyUnsignedScale g.scaleByte
   (List.range ptq1GroupRows).map (fun e => unpackBlockTrit g.tritBlock e * sc)
 
-/-- **Apex Falsifier 2F-1 (`unsigned_scale_reinterpretation_frames_honest_miner`)**. -/
+/-- Reading the scale byte 255 as 255 instead of -1 changes the recomputed cell. -/
 theorem unsigned_scale_reinterpretation_frames_honest_miner :
     let blk : List UInt8 := (255 : UInt8) :: List.replicate 27 (128 : UInt8)
     let grp : Ptq1ColGroup := ⟨blk, 255⟩
@@ -1878,7 +1821,8 @@ def boundColVerify (nodeHash : List UInt8 → List UInt8 → List UInt8)
     decide (claimedY ≠ (colInnerProd bcRow (decodePtq1Column openedGroups)).emod (Q : Int))
   else false
 
-/-- **Apex Falsifier 2F-2 (`unbound_merkle_index_frames_honest_miner`)**. -/
+/-- A court that does not compare the opened column with the disputed one accepts another column's valid
+opening against an honest cell. -/
 theorem unbound_merkle_index_frames_honest_miner :
     let leafH : Nat → List UInt8 := fun idx => [UInt8.ofNat idx]
     let nodeH : List UInt8 → List UInt8 → List UInt8 := fun l r => l ++ r
@@ -1928,16 +1872,15 @@ theorem unbound_merkle_index_frames_honest_miner :
         [UInt8.ofNat 0] ++ [UInt8.ofNat 1]) := by omega
     rw [ite_eq_right hNe]
 
-/-! ## 8. Shipped `Dispute58` 58-Bit `Q_STREAM` Solinas Fold, 2-Round `(Coarse, Fine)` Court & `Ed448` Slashing -/
+/-! ## 8. The `Dispute58` court and the `Ed448` slasher -/
 
-/-- Canonical 58-bit `StreamReinsPIRe` / `Dispute58` prime modulus `Q_STREAM = 2^58 - 9·2^28 + 1`. -/
+/-- The stream modulus `2^58 - 9·2^28 + 1`. -/
 def Q_STREAM : Nat := (1 <<< 58) - (9 <<< 28) + 1
 
-/-- Solinas folding constant `STREAM_Q_FOLD = 2^58 - Q_STREAM = 9·2^28 - 1 = 2,415,919,103`. -/
+/-- `2^58 - Q_STREAM`. -/
 def STREAM_Q_FOLD : Nat := (9 <<< 28) - 1
 
-/-- Exact model of `hfhss-wire/src/col_dispute.rs::reduce_q58_u128` (`lines 730–745`):
-    zero-`udivti3` 3-fold Solinas reduction for `x < 2^116` fitting intermediate `t` in `u64` (`< 2^63`). -/
+/-- `reduce_q58_u128`: two folds of `2^58` and one conditional subtraction. -/
 def reduceQ58U128 (x : Nat) : Nat :=
   let B := 1 <<< 58
   let x1 := x / B
@@ -1976,12 +1919,8 @@ private theorem cond_sub_eq_mod {a q : Nat} (h : a < 2 * q) :
     have hlt : a < q := by omega
     exact ⟨(Nat.mod_eq_of_lt hlt).symm, hlt⟩
 
-/-- **Apex Theorem 8A (`reduce_q58_u128_exact_no_overflow`):**
-    For every `x < 2 ^ 116` (including all products `a * b` with `a, b < Q_STREAM < 2 ^ 58` in `mulq58`),
-    `col_dispute.rs::reduce_q58_u128` satisfies:
-    1. Intermediate `t = y_hi * STREAM_Q_FOLD + y_lo + x0 < 2 ^ 63 < 2 ^ 64` (zero `u64` overflow!),
-    2. Second fold `t2 < 2 * Q_STREAM`, so a single conditional subtract brings `reduceQ58U128 x < Q_STREAM`,
-    3. Exact modular congruence `reduceQ58U128 x = x % Q_STREAM`! -/
+/-- Below `2^116`, which covers every product of two residues, the first fold's sum stays below `2^63`,
+the second fold below `2 * Q_STREAM`, and the result is `x % Q_STREAM`. -/
 theorem reduce_q58_u128_exact_no_overflow (x : Nat) (hx : x < 1 <<< 116) :
     let B := 1 <<< 58
     let x1 := x / B
@@ -2035,116 +1974,224 @@ theorem reduce_q58_u128_exact_no_overflow (x : Nat) (hx : x < 1 <<< 116) :
     exact cond_sub_eq_mod ht2_lt
   exact ⟨ht_lt, ht2_lt, ht2_lt_exp.2, ht2_lt_exp.1.trans hModT2⟩
 
-/-- 2-round `(Coarse, Fine)` `Dispute58` court verdict over `Fin Q_STREAM`. -/
+/-- The verdict of a case. -/
 inductive Dispute58Verdict where
   | slashWorker
   | exonerateWorker
   deriving DecidableEq, Repr
 
 theorem q58Pos : 0 < Q_STREAM := by decide
-def q58Zero : Fin Q_STREAM := ⟨0, q58Pos⟩
-def q58Add (a b : Fin Q_STREAM) : Fin Q_STREAM := ⟨(a.val + b.val) % Q_STREAM, Nat.mod_lt _ q58Pos⟩
-def q58Sub (a b : Fin Q_STREAM) : Fin Q_STREAM := ⟨(a.val + Q_STREAM - b.val) % Q_STREAM, Nat.mod_lt _ q58Pos⟩
 
-private theorem q58Add_sub_cancel (a h : Fin Q_STREAM) : q58Sub (q58Add a h) a = h := by
-  apply Fin.ext; dsimp [q58Add, q58Sub]
-  have ha := a.isLt; have hh := h.isLt
-  by_cases hlt : a.val + h.val < Q_STREAM
-  · rw [Nat.mod_eq_of_lt hlt, show a.val + h.val + Q_STREAM - a.val = h.val + Q_STREAM by omega,
-        Nat.add_mod_right, Nat.mod_eq_of_lt hh]
-  · have hmod : (a.val + h.val) % Q_STREAM = a.val + h.val - Q_STREAM := by
-      conv => lhs; rw [show a.val + h.val = (a.val + h.val - Q_STREAM) + Q_STREAM by omega]
-      rw [Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    rw [hmod, show a.val + h.val - Q_STREAM + Q_STREAM - a.val = h.val by omega, Nat.mod_eq_of_lt hh]
+private theorem dite_pos {α : Sort _} {p : Prop} [Decidable p] (h : p) {a : p → α} {b : ¬p → α} :
+    (if hp : p then a hp else b hp) = a h := by
+  split
+  · rfl
+  · next hnp => exact absurd h hnp
 
-private theorem q58Sub_eq_imp_add (b a h : Fin Q_STREAM) (hsub : q58Sub b a = h) :
-    b = q58Add a h := by
+private theorem dite_neg {α : Sort _} {p : Prop} [Decidable p] (h : ¬p) {a : p → α} {b : ¬p → α} :
+    (if hp : p then a hp else b hp) = b h := by
+  split
+  · next hp => exact absurd hp h
+  · rfl
+
+private theorem ite_pos {α : Sort _} {p : Prop} [Decidable p] (h : p) {a b : α} :
+    (if p then a else b) = a := by
+  split
+  · rfl
+  · next hnp => exact absurd h hnp
+
+private theorem ite_neg {α : Sort _} {p : Prop} [Decidable p] (h : ¬p) {a b : α} :
+    (if p then a else b) = b := by
+  split
+  · next hp => exact absurd hp h
+  · rfl
+
+/-! ### Sums modulo `Q` -/
+
+def zZero (Q : Nat) (hQ : 0 < Q) : Fin Q := ⟨0, hQ⟩
+
+def zAdd (Q : Nat) (hQ : 0 < Q) (x y : Fin Q) : Fin Q :=
+  ⟨(x.val + y.val) % Q, Nat.mod_lt _ hQ⟩
+
+def zSub (Q : Nat) (hQ : 0 < Q) (x y : Fin Q) : Fin Q :=
+  ⟨(x.val + Q - y.val) % Q, Nat.mod_lt _ hQ⟩
+
+private theorem mod_add_sub_cancel_nat (Q a b : Nat) (ha : a < Q) (_hb : b < Q) :
+    ((a + b) % Q + Q - b) % Q = a := by
+  by_cases hlt : a + b < Q
+  · rw [Nat.mod_eq_of_lt hlt]
+    have h1 : a + b + Q - b = a + Q := by omega
+    rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
+  · have hlt2 : a + b - Q < Q := by omega
+    have hmod : (a + b) % Q = a + b - Q := by
+      have heq : a + b = (a + b - Q) + Q := by omega
+      conv => lhs; rw [heq]
+      rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
+    rw [hmod]
+    have h2 : a + b - Q + Q - b = a := by omega
+    rw [h2, Nat.mod_eq_of_lt ha]
+
+private theorem mod_sub_add_cancel_nat (Q a b : Nat) (ha : a < Q) (_hb : b < Q) :
+    ((a + Q - b) % Q + b) % Q = a := by
+  by_cases hle : b ≤ a
+  · have hlt : a - b < Q := by omega
+    have heq : a + Q - b = (a - b) + Q := by omega
+    rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt hlt]
+    have h2 : a - b + b = a := by omega
+    rw [h2, Nat.mod_eq_of_lt ha]
+  · have hlt : a + Q - b < Q := by omega
+    rw [Nat.mod_eq_of_lt hlt]
+    have heq : a + Q - b + b = a + Q := by omega
+    rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
+
+theorem zAdd_sub_cancel (Q : Nat) (hQ : 0 < Q) (a h : Fin Q) :
+    zSub Q hQ (zAdd Q hQ a h) a = h := by
   apply Fin.ext
-  have hv : (b.val + Q_STREAM - a.val) % Q_STREAM = h.val := congrArg Fin.val hsub
-  simp only [q58Add, ← hv]
+  simp only [zAdd, zSub]
+  rw [Nat.add_comm a.val h.val]
+  exact mod_add_sub_cancel_nat Q h.val a.val h.isLt a.isLt
+
+theorem zSub_eq_imp_add (Q : Nat) (hQ : 0 < Q) (b a h : Fin Q)
+    (hsub : zSub Q hQ b a = h) :
+    b = zAdd Q hQ a h := by
+  apply Fin.ext
+  have hval : (b.val + Q - a.val) % Q = h.val := congrArg Fin.val hsub
+  simp only [zAdd, ← hval]
   rw [Nat.add_comm a.val _]
-  have ha := a.isLt; have hb := b.isLt
-  by_cases hle : a.val ≤ b.val
-  · have hlt : b.val - a.val < Q_STREAM := by omega
-    rw [show b.val + Q_STREAM - a.val = (b.val - a.val) + Q_STREAM by omega,
-        Nat.add_mod_right, Nat.mod_eq_of_lt hlt,
-        show b.val - a.val + a.val = b.val by omega, Nat.mod_eq_of_lt hb]
-  · have hlt : b.val + Q_STREAM - a.val < Q_STREAM := by omega
-    rw [Nat.mod_eq_of_lt hlt, show b.val + Q_STREAM - a.val + a.val = b.val + Q_STREAM by omega,
-        Nat.add_mod_right, Nat.mod_eq_of_lt hb]
+  exact (mod_sub_add_cancel_nat Q b.val a.val b.isLt a.isLt).symm
 
-private theorem q58Add_assoc (x y z : Fin Q_STREAM) :
-    q58Add (q58Add x y) z = q58Add x (q58Add y z) :=
-  Fin.ext (by dsimp [q58Add]; rw [Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc])
+theorem zAdd_assoc (Q : Nat) (hQ : 0 < Q) (x y z : Fin Q) :
+    zAdd Q hQ (zAdd Q hQ x y) z = zAdd Q hQ x (zAdd Q hQ y z) := by
+  apply Fin.ext
+  simp only [zAdd, Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc]
 
-def q58PrefixSum {L : Nat} (h : Fin L → Fin Q_STREAM) : Nat → Fin Q_STREAM
-  | 0 => q58Zero
-  | k + 1 => if hk : k < L then q58Add (q58PrefixSum h k) (h ⟨k, hk⟩) else q58PrefixSum h k
+theorem zAdd_zero_right (Q : Nat) (hQ : 0 < Q) (x : Fin Q) :
+    zAdd Q hQ x (zZero Q hQ) = x := by
+  apply Fin.ext
+  simp [zAdd, zZero, Nat.mod_eq_of_lt x.isLt]
 
-def q58ChunkSum {M K_fine : Nat} (h : Fin (M * K_fine) → Fin Q_STREAM) (c : Fin M) : Nat → Fin Q_STREAM
-  | 0 => q58Zero
-  | j + 1 =>
-    if hj : j < K_fine then
-      have hidx : c.val * K_fine + j < M * K_fine := by
-        have : (c.val + 1) * K_fine ≤ M * K_fine := Nat.mul_le_mul_right K_fine c.isLt
-        rw [Nat.add_mul, Nat.one_mul] at this; omega
-      q58Add (q58ChunkSum h c j) (h ⟨c.val * K_fine + j, hidx⟩)
-    else q58ChunkSum h c j
+/-- Prefix sum `∑_{i=0}^{k-1} h_i (mod Q)`. -/
+def prefixSumMod (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) : Nat → Fin Q
+  | 0 => zZero Q hQ
+  | k + 1 =>
+    if hk : k < L then zAdd Q hQ (prefixSumMod Q hQ h k) (h ⟨k, hk⟩)
+    else prefixSumMod Q hQ h k
 
-private theorem q58Prefix_split {M K_fine : Nat} (h : Fin (M * K_fine) → Fin Q_STREAM)
-    (c : Fin M) : ∀ j ≤ K_fine,
-      q58PrefixSum h (c.val * K_fine + j) = q58Add (q58PrefixSum h (c.val * K_fine)) (q58ChunkSum h c j)
-  | 0, _ => Fin.ext (by simp [q58Add, q58Zero, q58ChunkSum, Nat.mod_eq_of_lt (q58PrefixSum h _).isLt])
+/-- Full step sum `∑_{s=0}^{L-1} h_s (mod Q)`. -/
+def totalSumMod (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) : Fin Q :=
+  prefixSumMod Q hQ h L
+
+/-! ### The two-round `(coarse, fine)` court
+
+The worker claims `target` for a sum of `M * K` steps. It posts the running sum at each chunk
+boundary; the challenger picks a chunk; the worker posts the running sum at each step of that chunk;
+the challenger picks a step, and the court checks that one step. The challenger is any function of
+what the worker posted. The court reads the step vector `h` at the picked index and nowhere else. -/
+
+section TwoRound
+variable {M K : Nat}
+
+theorem chunk_index_lt (c : Fin M) (j : Fin K) : c.val * K + j.val < M * K := by
+  have h : (c.val + 1) * K ≤ M * K := Nat.mul_le_mul_right K c.isLt
+  rw [Nat.add_mul, Nat.one_mul] at h
+  have := j.isLt
+  omega
+
+/-- The sum of the first `j` steps of chunk `c`. -/
+def chunkSum (Q : Nat) (hQ : 0 < Q) (h : Fin (M * K) → Fin Q) (c : Fin M) : Nat → Fin Q :=
+  prefixSumMod Q hQ fun j : Fin K => h ⟨c.val * K + j.val, chunk_index_lt c j⟩
+
+theorem prefixSumMod_succ {Q : Nat} (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) {k : Nat} (hk : k < L) :
+    prefixSumMod Q hQ h (k + 1) = zAdd Q hQ (prefixSumMod Q hQ h k) (h ⟨k, hk⟩) := by
+  simp only [prefixSumMod, dite_pos hk]
+
+theorem prefixSumMod_chunk {Q : Nat} (hQ : 0 < Q) (h : Fin (M * K) → Fin Q) (c : Fin M) :
+    ∀ j ≤ K, prefixSumMod Q hQ h (c.val * K + j) =
+      zAdd Q hQ (prefixSumMod Q hQ h (c.val * K)) (chunkSum Q hQ h c j)
+  | 0, _ => (zAdd_zero_right Q hQ _).symm
   | j + 1, hj => by
-    have hj_lt : j < K_fine := hj
-    have hidx : c.val * K_fine + j < M * K_fine := by
-      have : (c.val + 1) * K_fine ≤ M * K_fine := Nat.mul_le_mul_right K_fine c.isLt
-      rw [Nat.add_mul, Nat.one_mul] at this; omega
-    rw [show c.val * K_fine + (j + 1) = (c.val * K_fine + j) + 1 by omega,
-        q58PrefixSum, dite_eq_left hidx, q58Prefix_split h c j (Nat.le_of_lt hj_lt),
-        q58ChunkSum, dite_eq_left hj_lt, q58Add_assoc]
-  where
-    dite_eq_left {α : Sort _} {p : Prop} [Decidable p] (hp : p) {a : p → α} {b : ¬p → α} :
-        (if h : p then a h else b h) = a hp := by split; rfl; rename_i hn; exact absurd hp hn
+    have hi := chunk_index_lt c ⟨j, hj⟩
+    unfold chunkSum
+    rw [← Nat.add_assoc, prefixSumMod_succ hQ h hi, prefixSumMod_succ hQ _ hj, ← zAdd_assoc]
+    exact congrArg (zAdd Q hQ · _) (prefixSumMod_chunk hQ h c j (Nat.le_of_lt hj))
 
+/-- The worker's first message: `M + 1` chunk boundaries, or silence. -/
 inductive Dispute58Round1 (M : Nat) where
   | timeout
   | postCoarse (coarse : Fin (M + 1) → Fin Q_STREAM)
 
-inductive Dispute58Round2 (K_fine : Nat) where
+/-- The worker's second message: the `K + 1` running sums of one chunk, or silence. -/
+inductive Dispute58Round2 (K : Nat) where
   | timeout
-  | postFine (fine : Fin (K_fine + 1) → Fin Q_STREAM)
+  | postFine (fine : Fin (K + 1) → Fin Q_STREAM)
 
-/-- Shipped 2-round `(Coarse, Fine)` `Dispute58` court state machine over `Fin Q_STREAM`. -/
-def adjudicateDispute58CoarseFine {M K_fine : Nat}
-    (h : Fin (M * K_fine) → Fin Q_STREAM) (target : Fin Q_STREAM)
-    (r1 : Dispute58Round1 M) (r2 : Fin M → Dispute58Round2 K_fine) : Dispute58Verdict :=
+/-- The challenger's two picks. `none` concedes the case. -/
+structure Dispute58Challenger (M K : Nat) where
+  chunk : (Fin (M + 1) → Fin Q_STREAM) → Option (Fin M)
+  step : (Fin (M + 1) → Fin Q_STREAM) → Fin M → (Fin (K + 1) → Fin Q_STREAM) → Option (Fin K)
+
+/-- The difference the worker's boundaries claim over chunk or step `i`. -/
+def claimedStep {n : Nat} (v : Fin (n + 1) → Fin Q_STREAM) (i : Fin n) : Fin Q_STREAM :=
+  zSub Q_STREAM q58Pos (v i.succ) (v i.castSucc)
+
+/-- The court. -/
+def adjudicateDispute58CoarseFine
+    (h : Fin (M * K) → Fin Q_STREAM) (target : Fin Q_STREAM)
+    (r1 : Dispute58Round1 M) (r2 : Fin M → Dispute58Round2 K) (C : Dispute58Challenger M K) :
+    Dispute58Verdict :=
   match r1 with
   | .timeout => .slashWorker
   | .postCoarse coarse =>
-    if coarse ⟨0, Nat.zero_lt_succ M⟩ ≠ q58Zero ∨ coarse ⟨M, Nat.lt_succ_self M⟩ ≠ target then
-      .slashWorker
-    else
-      match (List.finRange M).find? (fun c =>
-          decide (q58Sub (coarse ⟨c.val + 1, Nat.succ_lt_succ c.isLt⟩)
-                         (coarse ⟨c.val, Nat.lt_succ_of_lt c.isLt⟩) ≠ q58ChunkSum h c K_fine)) with
+    if coarse 0 = zZero Q_STREAM q58Pos ∧ coarse (Fin.last M) = target then
+      match C.chunk coarse with
       | none => .exonerateWorker
-      | some cStar =>
-        match r2 cStar with
+      | some c =>
+        match r2 c with
         | .timeout => .slashWorker
         | .postFine fine =>
-          if fine ⟨0, Nat.zero_lt_succ K_fine⟩ ≠ coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩ ∨
-             fine ⟨K_fine, Nat.lt_succ_self K_fine⟩ ≠ coarse ⟨cStar.val + 1, Nat.succ_lt_succ cStar.isLt⟩ then
-            .slashWorker
-          else
-            match (List.finRange K_fine).find? (fun (j : Fin K_fine) =>
-                have hidx : cStar.val * K_fine + j.val < M * K_fine := by
-                  have : (cStar.val + 1) * K_fine ≤ M * K_fine := Nat.mul_le_mul_right K_fine cStar.isLt
-                  rw [Nat.add_mul, Nat.one_mul] at this; omega
-                decide (q58Sub (fine ⟨j.val + 1, Nat.succ_lt_succ j.isLt⟩)
-                               (fine ⟨j.val, Nat.lt_succ_of_lt j.isLt⟩) ≠ h ⟨cStar.val * K_fine + j.val, hidx⟩)) with
+          if fine 0 = coarse c.castSucc ∧ fine (Fin.last K) = coarse c.succ then
+            match C.step coarse c fine with
             | none => .exonerateWorker
-            | some _ => .slashWorker
+            | some j =>
+              if claimedStep fine j = h ⟨c.val * K + j.val, chunk_index_lt c j⟩ then .exonerateWorker
+              else .slashWorker
+          else .slashWorker
+    else .slashWorker
+
+/-- The challenger that recomputes `h` and picks the first chunk, then the first step, whose claimed
+difference is wrong. -/
+def recomputingChallenger (h : Fin (M * K) → Fin Q_STREAM) : Dispute58Challenger M K where
+  chunk coarse := (List.finRange M).find? fun c =>
+    decide (claimedStep coarse c ≠ chunkSum Q_STREAM q58Pos h c K)
+  step _ c fine := (List.finRange K).find? fun j =>
+    decide (claimedStep fine j ≠ h ⟨c.val * K + j.val, chunk_index_lt c j⟩)
+
+/-- Running sums that start at `a` and whose claimed differences are all `h`'s are `a` plus the
+prefix sums of `h`. -/
+theorem claimed_eq_prefix {n : Nat} (v : Fin (n + 1) → Fin Q_STREAM) (h : Fin n → Fin Q_STREAM)
+    (hs : ∀ i, claimedStep v i = h i) :
+    ∀ (k : Nat) (hk : k ≤ n), v ⟨k, Nat.lt_succ_of_le hk⟩ =
+      zAdd Q_STREAM q58Pos (v 0) (prefixSumMod Q_STREAM q58Pos h k)
+  | 0, _ => (zAdd_zero_right _ _ _).symm
+  | k + 1, hk => by
+    have h1 := zSub_eq_imp_add _ _ _ _ _ (hs ⟨k, hk⟩)
+    have h2 : v ⟨k, Nat.lt_succ_of_lt hk⟩ = _ := claimed_eq_prefix v h hs k (Nat.le_of_lt hk)
+    have h3 : v ⟨k + 1, Nat.succ_lt_succ hk⟩ =
+        zAdd Q_STREAM q58Pos (v ⟨k, Nat.lt_succ_of_lt hk⟩) (h ⟨k, hk⟩) := h1
+    rw [h3, h2, prefixSumMod_succ q58Pos h hk, zAdd_assoc]
+
+/-- The prefix sums at chunk boundaries are the prefix sums of the chunk sums. -/
+theorem prefixSumMod_chunks (h : Fin (M * K) → Fin Q_STREAM) :
+    ∀ c ≤ M, prefixSumMod Q_STREAM q58Pos (fun c => chunkSum Q_STREAM q58Pos h c K) c =
+      prefixSumMod Q_STREAM q58Pos h (c * K)
+  | 0, _ => by rw [Nat.zero_mul]; rfl
+  | c + 1, hc => by
+    rw [prefixSumMod_succ q58Pos _ hc, prefixSumMod_chunks h c (Nat.le_of_lt hc), Nat.add_mul,
+      Nat.one_mul, prefixSumMod_chunk q58Pos h ⟨c, hc⟩ K (Nat.le_refl K)]
+
+theorem zero_zAdd (x : Fin Q_STREAM) : zAdd Q_STREAM q58Pos (zZero Q_STREAM q58Pos) x = x := by
+  apply Fin.ext
+  simp [zAdd, zZero, Nat.mod_eq_of_lt x.isLt]
 
 private theorem find_finRange_none_imp_all {n : Nat} (p : Fin n → Bool)
     (hnone : (List.finRange n).find? p = none) (x : Fin n) : p x = false := by
@@ -2163,109 +2210,101 @@ private theorem find_finRange_some_imp {n : Nat} (p : Fin n → Bool) {w : Fin n
     · rw [hpa] at hsome; exact ih hsome
     · rw [hpa] at hsome; injection hsome with h; subst h; exact hpa
 
-/-- **Apex Theorem 8B (`dispute58_two_round_cheater_always_slashed`):**
-    In the 2-round `(Coarse, Fine)` `Dispute58` court over `Fin Q_STREAM`, ANY worker claiming
-    `target ≠ q58PrefixSum h (M * K_fine)` (`1 ≤ M`, `1 ≤ K_fine`) is **deterministically slashed**
-    regardless of its Round-1 (`timeout` or arbitrary `coarse`) and Round-2 (`timeout` or arbitrary `fine`) strategies! -/
-theorem dispute58_two_round_cheater_always_slashed {M K_fine : Nat}
-    (_hM : 0 < M) (_hK : 0 < K_fine)
-    (h : Fin (M * K_fine) → Fin Q_STREAM) (target : Fin Q_STREAM)
-    (hCheat : target ≠ q58PrefixSum h (M * K_fine))
-    (r1 : Dispute58Round1 M) (r2 : Fin M → Dispute58Round2 K_fine) :
-    adjudicateDispute58CoarseFine h target r1 r2 = .slashWorker := by
+/-- **A false claim loses.** Against the challenger that recomputes the steps, a worker whose claim is
+not the sum is slashed, whatever it posts and wherever it falls silent. -/
+theorem dispute58_two_round_cheater_always_slashed
+    (h : Fin (M * K) → Fin Q_STREAM) (target : Fin Q_STREAM)
+    (hCheat : target ≠ totalSumMod Q_STREAM q58Pos h)
+    (r1 : Dispute58Round1 M) (r2 : Fin M → Dispute58Round2 K) :
+    adjudicateDispute58CoarseFine h target r1 r2 (recomputingChallenger h) = .slashWorker := by
   cases r1 with
   | timeout => rfl
   | postCoarse coarse =>
-    unfold adjudicateDispute58CoarseFine
-    dsimp only
-    by_cases hB : coarse ⟨0, Nat.zero_lt_succ M⟩ ≠ q58Zero ∨ coarse ⟨M, Nat.lt_succ_self M⟩ ≠ target
-    · rw [ite_eq_left hB]
-    · rw [ite_eq_right hB]
-      have hc0 : coarse ⟨0, Nat.zero_lt_succ M⟩ = q58Zero :=
-        Decidable.byContradiction (fun h0 => hB (Or.inl h0))
-      have hcM : coarse ⟨M, Nat.lt_succ_self M⟩ = target :=
-        Decidable.byContradiction (fun hm => hB (Or.inr hm))
-      cases hfc : (List.finRange M).find? (fun c =>
-          decide (q58Sub (coarse ⟨c.val + 1, Nat.succ_lt_succ c.isLt⟩)
-                         (coarse ⟨c.val, Nat.lt_succ_of_lt c.isLt⟩) ≠ q58ChunkSum h c K_fine)) with
-      | none =>
-        exfalso
-        have hAllC : ∀ k (hk : k ≤ M), coarse ⟨k, Nat.lt_succ_of_le hk⟩ = q58PrefixSum h (k * K_fine) := by
-          intro k
-          induction k with
-          | zero => intro _; simpa [q58PrefixSum] using hc0
-          | succ c ih =>
-            intro hc_le
-            have hc_lt : c < M := hc_le
-            have hstep_f := find_finRange_none_imp_all _ hfc ⟨c, hc_lt⟩
-            have hstep : q58Sub (coarse ⟨c + 1, Nat.succ_lt_succ hc_lt⟩)
-                                (coarse ⟨c, Nat.lt_succ_of_lt hc_lt⟩) = q58ChunkSum h ⟨c, hc_lt⟩ K_fine :=
-              Decidable.byContradiction (fun hne => by simp [hne] at hstep_f)
-            rw [q58Sub_eq_imp_add _ _ _ hstep, ih (Nat.le_of_lt hc_lt),
-                show (c + 1) * K_fine = c * K_fine + K_fine by rw [Nat.add_mul, Nat.one_mul],
-                q58Prefix_split h ⟨c, hc_lt⟩ K_fine (Nat.le_refl K_fine)]
-        exact hCheat (hcM.symm.trans (hAllC M (Nat.le_refl M)))
-      | some cStar =>
+    simp only [adjudicateDispute58CoarseFine]
+    split
+    case isFalse => rfl
+    case isTrue hB =>
+    cases hc : (recomputingChallenger h).chunk coarse with
+    | none =>
+      exfalso
+      have hAll : ∀ c, claimedStep coarse c = chunkSum Q_STREAM q58Pos h c K := fun c =>
+        Decidable.byContradiction fun hne => by
+          have := find_finRange_none_imp_all _ hc c
+          simp [hne] at this
+      have hEnd := claimed_eq_prefix coarse _ hAll M (Nat.le_refl M)
+      rw [hB.1, zero_zAdd, prefixSumMod_chunks h M (Nat.le_refl M)] at hEnd
+      exact hCheat (hB.2.symm.trans hEnd)
+    | some c =>
+      have hBad : claimedStep coarse c ≠ chunkSum Q_STREAM q58Pos h c K :=
+        of_decide_eq_true (find_finRange_some_imp _ hc)
+      dsimp only
+      cases r2 c with
+      | timeout => rfl
+      | postFine fine =>
         dsimp only
-        have hcBad : q58Sub (coarse ⟨cStar.val + 1, Nat.succ_lt_succ cStar.isLt⟩)
-                            (coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩) ≠ q58ChunkSum h cStar K_fine :=
-          of_decide_eq_true (find_finRange_some_imp _ hfc)
-        cases r2 cStar with
-        | timeout => rfl
-        | postFine fine =>
-          dsimp only
-          by_cases hFB : fine ⟨0, Nat.zero_lt_succ K_fine⟩ ≠ coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩ ∨
-                         fine ⟨K_fine, Nat.lt_succ_self K_fine⟩ ≠ coarse ⟨cStar.val + 1, Nat.succ_lt_succ cStar.isLt⟩
-          · rw [ite_eq_left hFB]
-          · rw [ite_eq_right hFB]
-            have hf0 : fine ⟨0, Nat.zero_lt_succ K_fine⟩ = coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩ :=
-              Decidable.byContradiction (fun h0 => hFB (Or.inl h0))
-            have hfK : fine ⟨K_fine, Nat.lt_succ_self K_fine⟩ = coarse ⟨cStar.val + 1, Nat.succ_lt_succ cStar.isLt⟩ :=
-              Decidable.byContradiction (fun hk => hFB (Or.inr hk))
-            cases hff : (List.finRange K_fine).find? _ with
-            | some _ => rfl
-            | none =>
-              exfalso
-              have hAllJ : ∀ j (hj : j ≤ K_fine),
-                  fine ⟨j, Nat.lt_succ_of_le hj⟩ =
-                    q58Add (coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩) (q58ChunkSum h cStar j) := by
-                intro j
-                induction j with
-                | zero =>
-                  intro _
-                  rw [hf0]
-                  exact Fin.ext (by simp [q58Add, q58Zero, q58ChunkSum, Nat.mod_eq_of_lt (coarse _).isLt])
-                | succ j ih =>
-                  intro hj_le
-                  have hj_lt : j < K_fine := hj_le
-                  have hidx : cStar.val * K_fine + j < M * K_fine := by
-                    have : (cStar.val + 1) * K_fine ≤ M * K_fine := Nat.mul_le_mul_right K_fine cStar.isLt
-                    rw [Nat.add_mul, Nat.one_mul] at this; omega
-                  have hj_f := find_finRange_none_imp_all _ hff ⟨j, hj_lt⟩
-                  have hj_eq : q58Sub (fine ⟨j + 1, Nat.succ_lt_succ hj_lt⟩)
-                                      (fine ⟨j, Nat.lt_succ_of_lt hj_lt⟩) = h ⟨cStar.val * K_fine + j, hidx⟩ :=
-                    Decidable.byContradiction (fun hne => by simp [hne] at hj_f)
-                  rw [q58Sub_eq_imp_add _ _ _ hj_eq, ih (Nat.le_of_lt hj_lt), q58Add_assoc]
-                  have hchunk_succ : q58ChunkSum h cStar (j + 1) =
-                      q58Add (q58ChunkSum h cStar j) (h ⟨cStar.val * K_fine + j, hidx⟩) := by
-                    conv => lhs; rw [q58ChunkSum]
-                    split
-                    · rfl
-                    · rename_i hn; exact absurd hj_lt hn
-                  rw [← hchunk_succ]
-              have hEnd := hAllJ K_fine (Nat.le_refl K_fine)
-              rw [hfK] at hEnd
-              have hSub : q58Sub (coarse ⟨cStar.val + 1, Nat.succ_lt_succ cStar.isLt⟩)
-                                 (coarse ⟨cStar.val, Nat.lt_succ_of_lt cStar.isLt⟩) =
-                          q58ChunkSum h cStar K_fine := by
-                rw [hEnd, q58Add_sub_cancel]
-              exact hcBad hSub
+        split
+        case isFalse => rfl
+        case isTrue hF =>
+        cases hj : (recomputingChallenger h).step coarse c fine with
+        | none =>
+          exfalso
+          have hAll : ∀ j : Fin K, claimedStep fine j = h ⟨c.val * K + j.val, chunk_index_lt c j⟩ :=
+            fun j => Decidable.byContradiction fun hne => by
+              have := find_finRange_none_imp_all _ hj j
+              simp [hne] at this
+          have hEnd := claimed_eq_prefix fine _ hAll K (Nat.le_refl K)
+          apply hBad
+          unfold claimedStep
+          rw [← hF.1, ← hF.2]
+          exact (congrArg (zSub Q_STREAM q58Pos · (fine 0)) hEnd).trans (zAdd_sub_cancel _ _ _ _)
+        | some j =>
+          have hStep : claimedStep fine j ≠ h ⟨c.val * K + j.val, chunk_index_lt c j⟩ :=
+            of_decide_eq_true (find_finRange_some_imp _ hj)
+          exact ite_eq_right hStep
 
-def honestDispute58Coarse {M K_fine : Nat} (h : Fin (M * K_fine) → Fin Q_STREAM) :
-    Fin (M + 1) → Fin Q_STREAM :=
-  fun c => q58PrefixSum h (c.val * K_fine)
+/-- The chunk boundaries of the true running sum. -/
+def honestDispute58Coarse (h : Fin (M * K) → Fin Q_STREAM) : Fin (M + 1) → Fin Q_STREAM :=
+  fun c => prefixSumMod Q_STREAM q58Pos h (c.val * K)
 
-/-- Computable `Dispute58` single-step Merkle opening check over finite `Digest32`. -/
+/-- The true running sum inside chunk `c`. -/
+def honestDispute58Fine (h : Fin (M * K) → Fin Q_STREAM) (c : Fin M) : Fin (K + 1) → Fin Q_STREAM :=
+  fun j => prefixSumMod Q_STREAM q58Pos h (c.val * K + j.val)
+
+/-- **A true claim survives every challenger.** A worker that claims the sum and answers with the true
+running sums is exonerated whichever chunk and step the challenger picks. -/
+theorem honest_worker_framing_immunity (h : Fin (M * K) → Fin Q_STREAM)
+    (C : Dispute58Challenger M K) :
+    adjudicateDispute58CoarseFine h (totalSumMod Q_STREAM q58Pos h)
+      (.postCoarse (honestDispute58Coarse h)) (fun c => .postFine (honestDispute58Fine h c)) C =
+      .exonerateWorker := by
+  have hB : honestDispute58Coarse h 0 = zZero Q_STREAM q58Pos ∧
+      honestDispute58Coarse h (Fin.last M) = totalSumMod Q_STREAM q58Pos h := by
+    refine ⟨?_, rfl⟩
+    simp [honestDispute58Coarse, prefixSumMod]
+  simp only [adjudicateDispute58CoarseFine]
+  rw [ite_eq_left hB]
+  cases C.chunk (honestDispute58Coarse h) with
+  | none => rfl
+  | some c =>
+    have hF : honestDispute58Fine h c 0 = honestDispute58Coarse h c.castSucc ∧
+        honestDispute58Fine h c (Fin.last K) = honestDispute58Coarse h c.succ := by
+      refine ⟨rfl, ?_⟩
+      simp [honestDispute58Fine, honestDispute58Coarse, Nat.add_mul]
+    dsimp only
+    rw [ite_eq_left hF]
+    cases C.step (honestDispute58Coarse h) c (honestDispute58Fine h c) with
+    | none => rfl
+    | some j =>
+      refine ite_eq_left ?_
+      have hs := prefixSumMod_succ q58Pos h (chunk_index_lt c j)
+      show zSub Q_STREAM q58Pos (prefixSumMod Q_STREAM q58Pos h (c.val * K + j.val + 1))
+        (prefixSumMod Q_STREAM q58Pos h (c.val * K + j.val)) = _
+      rw [hs, zAdd_sub_cancel]
+
+end TwoRound
+
+/-- One leaf opening judged against the step value the case expects. An opening that does not reach
+`root` changes nothing. -/
 def adjudicateDispute58LeafStep {Leaf : Type}
     (leafHash : Leaf → Digest32) (nodeHash : Digest32 → Digest32 → Digest32)
     (stepVal : Leaf → Fin Q_STREAM)
@@ -2276,18 +2315,9 @@ def adjudicateDispute58LeafStep {Leaf : Type}
   else
     .exonerateWorker
 
-/-- **Apex Theorem 8C (`honest_worker_framing_immunity`):**
-    1. In the 2-round `(Coarse, Fine)` `Dispute58` court over `Fin Q_STREAM`, an honest worker
-       claiming `target = q58PrefixSum h (M * K_fine)` and posting `honestDispute58Coarse h` is
-       **unconditionally exonerated** (`adjudicateDispute58CoarseFine = .exonerateWorker`).
-    2. For ANY finite-digest (`Digest32`) Merkle step opening `(openedLeaf, path)` against the
-       honest root `merkleFold nodeHash (leafHash honestLeaf) idx honestPath` (`honestPath.length = depth`,
-       `stepVal honestLeaf = expectedH`), either `adjudicateDispute58LeafStep ... = .exonerateWorker`
-       OR an **explicit hash collision** (`leafHash` or `nodeHash` on `Digest32`) is extracted —
-       with **zero** finite-type injectivity assumptions! -/
-theorem honest_worker_framing_immunity {M K_fine : Nat} {Leaf : Type} [DecidableEq Leaf]
-    (h : Fin (M * K_fine) → Fin Q_STREAM)
-    (r2 : Fin M → Dispute58Round2 K_fine)
+/-- An honest leaf's address: any opening there exonerates the worker, or opens a different leaf with
+the same digest, or gives a node collision. -/
+theorem leaf_step_exonerates_or_collision {Leaf : Type} [DecidableEq Leaf]
     (leafHash : Leaf → Digest32) (nodeHash : Digest32 → Digest32 → Digest32)
     (stepVal : Leaf → Fin Q_STREAM)
     (idx depth : Nat) (expectedH : Fin Q_STREAM) (honestLeaf openedLeaf : Leaf)
@@ -2295,44 +2325,23 @@ theorem honest_worker_framing_immunity {M K_fine : Nat} {Leaf : Type} [Decidable
     (hHonDepth : honestPath.length = depth)
     (hHonVal : stepVal honestLeaf = expectedH) :
     let root := merkleFold nodeHash (leafHash honestLeaf) idx honestPath
-    adjudicateDispute58CoarseFine h (q58PrefixSum h (M * K_fine))
-      (.postCoarse (honestDispute58Coarse h)) r2 = .exonerateWorker ∧
-    (adjudicateDispute58LeafStep leafHash nodeHash stepVal root idx depth expectedH openedLeaf path =
-       .exonerateWorker ∨
-     (openedLeaf ≠ honestLeaf ∧ leafHash openedLeaf = leafHash honestLeaf) ∨
-     HasNodeCollision nodeHash) := by
+    adjudicateDispute58LeafStep leafHash nodeHash stepVal root idx depth expectedH openedLeaf path =
+      .exonerateWorker ∨
+    (openedLeaf ≠ honestLeaf ∧ leafHash openedLeaf = leafHash honestLeaf) ∨
+    HasNodeCollision nodeHash := by
   intro root
-  refine ⟨?_, ?_⟩
-  · unfold adjudicateDispute58CoarseFine
-    dsimp only
-    have hB : ¬ (honestDispute58Coarse h ⟨0, Nat.zero_lt_succ M⟩ ≠ q58Zero ∨
-                 honestDispute58Coarse h ⟨M, Nat.lt_succ_self M⟩ ≠ q58PrefixSum h (M * K_fine)) := by
-      rintro (h0 | hm)
-      · exact h0 (by simp [honestDispute58Coarse, q58PrefixSum])
-      · exact hm rfl
-    rw [ite_eq_right hB]
-    cases hfc : (List.finRange M).find? _ with
-    | none => rfl
-    | some cStar =>
-      exfalso
-      have hcBad := of_decide_eq_true (find_finRange_some_imp _ hfc)
-      apply hcBad
-      dsimp only [honestDispute58Coarse]
-      rw [show (cStar.val + 1) * K_fine = cStar.val * K_fine + K_fine by rw [Nat.add_mul, Nat.one_mul],
-          q58Prefix_split h cStar K_fine (Nat.le_refl K_fine),
-          q58Add_sub_cancel]
-  · unfold adjudicateDispute58LeafStep
-    by_cases hOpen : path.length = depth ∧ merkleFold nodeHash (leafHash openedLeaf) idx path = root
-    · rw [ite_eq_left hOpen]
-      rcases merkleFold_same_index_eq_or_collision nodeHash path honestPath
-          (leafHash openedLeaf) (leafHash honestLeaf) idx
-          (hOpen.1.trans hHonDepth.symm) hOpen.2 with hLeafDigestEq | hNodeColl
-      · by_cases hLeafEq : openedLeaf = honestLeaf
-        · subst hLeafEq
-          rw [ite_eq_left hHonVal]; exact Or.inl rfl
-        · exact Or.inr (Or.inl ⟨hLeafEq, hLeafDigestEq⟩)
-      · exact Or.inr (Or.inr hNodeColl)
-    · rw [ite_eq_right hOpen]; exact Or.inl rfl
+  unfold adjudicateDispute58LeafStep
+  by_cases hOpen : path.length = depth ∧ merkleFold nodeHash (leafHash openedLeaf) idx path = root
+  · rw [ite_eq_left hOpen]
+    rcases merkleFold_same_index_eq_or_collision nodeHash path honestPath
+        (leafHash openedLeaf) (leafHash honestLeaf) idx
+        (hOpen.1.trans hHonDepth.symm) hOpen.2 with hLeafDigestEq | hNodeColl
+    · by_cases hLeafEq : openedLeaf = honestLeaf
+      · subst hLeafEq
+        rw [ite_eq_left hHonVal]; exact Or.inl rfl
+      · exact Or.inr (Or.inl ⟨hLeafEq, hLeafDigestEq⟩)
+    · exact Or.inr (Or.inr hNodeColl)
+  · rw [ite_eq_right hOpen]; exact Or.inl rfl
 
 /-- `Ed448` `DRGSLSH1` fraud statement & two-purpose on-chain slasher (`ed448_slash.rs`). -/
 structure ColFraudSlot where
@@ -2388,9 +2397,8 @@ def colEd448SoundSlasher {PrivKey PubKey Sig Witness : Type}
       M.verify pk stmt sig &&
       verifyFaultWitness stmt.slot.kind stmt.payloadDigest witness
 
-/-- **Apex Falsifier 8D (`single_sig_fraud_statement_slashes_honest_floor`):**
-    Accepting a lone signed `FraudStatement` without verifying a payload fault predicate convicts
-    every honest node's routine round commitment (`kind ≠ 2`)! -/
+/-- A slasher that takes one signed statement as proof of fraud convicts an operator on any statement it
+signed honestly. -/
 theorem single_sig_fraud_statement_slashes_honest_floor {PrivKey PubKey Sig : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2402,27 +2410,23 @@ theorem single_sig_fraud_statement_slashes_honest_floor {PrivKey PubKey Sig : Ty
   rw [Bool.and_eq_true]
   exact ⟨decide_eq_true ⟨hId, hKind⟩, M.sign_correct sk honestStmt⟩
 
-/-- Persistent deterministic-per-slot signing discipline on an operator's finite signing log `L`:
-    for equivocation-eligible protocol kinds (`1, 2, 3, 6`), `L` never records two distinct
-    `payloadDigest` values on the same `(kind, epoch, sessionId, roundOrStep, accusedOperator)`
-    slot. Excluded per-reply RPC kinds (`4, 5, 7`) may appear multiple times per slot in `L`. -/
+/-- The log never holds two payloads for one slot of a kind that admits equivocation (1, 2, 3, 6). The
+per-reply kinds 4, 5 and 7 may repeat. -/
 def ColSigningLogSlotDet (L : List ColFraudStatement) : Prop :=
   ∀ s₁ ∈ L, ∀ s₂ ∈ L,
     colFraudKindAllowsEquivocation s₁.slot.kind = true →
     s₁.slot = s₂.slot →
     s₁.payloadDigest = s₂.payloadDigest
 
-/-- Honest payload soundness on the finite signing log `L`: no statement recorded in `L`
-    admits a valid computational fault witness. -/
+/-- No logged statement admits a fault witness. -/
 def ColSigningLogFaultFree {Witness : Type}
     (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
     (L : List ColFraudStatement) : Prop :=
   ∀ s ∈ L, ∀ w, verifyFaultWitness s.slot.kind s.payloadDigest w = false
 
-/-- Every `(stmt, sig)` carried by `sub` that verifies under `pk` belongs to the finite log `L`
-    (no existential forgery outside `L` was submitted in `sub`). Unlike a universal quantification
-    over all signatures in the scheme, this holds for every transcript against a real key
-    `pk = M.pubOf sk` in which the adversary failed to forge off-log! -/
+/-- Every statement in `sub` whose signature verifies is in the log. This is about one submission; a
+quantifier over all signatures would contradict `sign_correct` (see
+`tooth_universal_unforgeable_premise_vacuous_on_real_key`). -/
 def ColSubmissionNoOffLogForgery {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig) (pk : PubKey)
     (L : List ColFraudStatement) : ColEd448Submission Sig Witness → Prop
@@ -2432,13 +2436,13 @@ def ColSubmissionNoOffLogForgery {PrivKey PubKey Sig Witness : Type}
   | .computationalFault stmt sig _ =>
       M.verify pk stmt sig = true → stmt ∈ L
 
-/-- Constructive break extracted from any court submission accepted against signing log `L`. -/
+/-- What an accepted submission shows. -/
 inductive ColEd448SlashBreak (Sig Witness : Type) where
   | forgery (stmt : ColFraudStatement) (sig : Sig)
   | loggedEquivocation (stmtA : ColFraudStatement) (stmtB : ColFraudStatement)
   | loggedFault (stmt : ColFraudStatement) (witness : Witness)
 
-/-- Computable case-analysis reduction extractor over the finite signing log `L`. -/
+/-- Reads the break off a submission and the log. -/
 def extractColEd448SlashBreak {Sig Witness : Type}
     (L : List ColFraudStatement) : ColEd448Submission Sig Witness → ColEd448SlashBreak Sig Witness
   | .equivocation stmtA sigA stmtB sigB =>
@@ -2450,7 +2454,7 @@ def extractColEd448SlashBreak {Sig Witness : Type}
       if stmt ∈ L then .loggedFault stmt witness
       else .forgery stmt sig
 
-/-- Semantic validity of an extracted break against `pk` and finite signing log `L`. -/
+/-- When a break is one. -/
 def ColEd448SlashBreak.Valid {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
@@ -2462,11 +2466,7 @@ def ColEd448SlashBreak.Valid {PrivKey PubKey Sig Witness : Type}
   | .loggedFault m w =>
       m ∈ L ∧ verifyFaultWitness m.slot.kind m.payloadDigest w = true
 
-/-- **General Log-Membership Decomposition (`colEd448SoundSlasher_accepted_extracts_break`):**
-    Without any assumption on `L` or `pk`, every accepted court submission constructively yields
-    either (1) an existential forgery `(m ∉ L)` verifying under `pk`, (2) two conflicting logged
-    entries in `L` on an equivocation-eligible slot, or (3) a logged entry `m ∈ L` with an
-    accepting computational fault witness. -/
+/-- Every accepted submission yields a valid break, with no assumption on the log. -/
 theorem colEd448SoundSlasher_accepted_extracts_break {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2501,13 +2501,8 @@ theorem colEd448SoundSlasher_accepted_extracts_break {PrivKey PubKey Sig Witness
     · rw [ite_eq_right hIn]
       exact ⟨hVer, hIn⟩
 
-/-- **Apex Theorem 8E (`equivocation_or_fault_witness_never_slashes_honest`):**
-    Non-vacuous finite-signing-log reduction for `ed448_slash.rs`:
-    Given an operator's finite signing log `L` satisfying deterministic-per-slot discipline
-    (`ColSigningLogSlotDet L`), ANY accepted court slash against `pk` (including any real key
-    `pk = M.pubOf sk`) constructively extracts EITHER:
-    (a) an existential EUF-CMA forgery `(m, sig)` with `M.verify pk m sig = true ∧ m ∉ L`, OR
-    (b) a logged statement `m ∈ L` accepting a valid computational fault witness! -/
+/-- If the log holds one payload per slot, an accepted submission is a signature outside the log or a
+logged fault. -/
 theorem equivocation_or_fault_witness_never_slashes_honest {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2533,11 +2528,8 @@ theorem equivocation_or_fault_witness_never_slashes_honest {PrivKey PubKey Sig W
   | loggedFault m w =>
     exact Or.inr ⟨m, w, rfl, hValid.1, hValid.2⟩
 
-/-- **EUF-CMA Corollary (`equivocation_or_fault_witness_extracts_euf_cma_forgery`):**
-    When the finite signing log `L` satisfies both deterministic-per-slot discipline
-    (`ColSigningLogSlotDet L`) and honest payload soundness (`ColSigningLogFaultFree`), every
-    accepted court slash constructively extracts an explicit EUF-CMA forgery `(m ∉ L)` verifying
-    under `pk`; equivalently, any submission without an off-log forgery is rejected (`= false`). -/
+/-- If moreover no logged statement has a fault witness, an accepted submission is a signature outside
+the log, and a submission without one is refused. -/
 theorem equivocation_or_fault_witness_extracts_euf_cma_forgery {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2591,7 +2583,7 @@ theorem equivocation_or_fault_witness_extracts_euf_cma_forgery {PrivKey PubKey S
       · rw [hNoFault m hmIn w] at hFault
         cases hFault
 
-/-! ### Concrete Non-Vacuity Witness & Negative Teeth -/
+/-! ### The hypotheses are satisfiable, and each is needed -/
 
 def colByteDigest (b : UInt8) : Digest32 := Vector.replicate 32 b
 
@@ -2602,9 +2594,7 @@ theorem colByteDigest_ne_of_ne {a b : UInt8} (h : a ≠ b) :
   simp [colByteDigest] at hGet
   exact h hGet
 
-/-- Concrete deterministic signing scheme (`verify (pubOf sk) m (sign sk m) = true` for ALL `sk, m`),
-    instantiating `ColEd448Scheme` with a total signing function where every off-log statement
-    genuinely possesses a valid mathematical signature under `pubOf sk`. -/
+/-- A scheme whose signature is the key and the statement. Every statement has a valid signature. -/
 def concreteDetEd448Scheme :
     ColEd448Scheme Digest32 Digest32 (Digest32 × ColFraudStatement) where
   pubOf sk := sk
@@ -2614,19 +2604,13 @@ def concreteDetEd448Scheme :
 
 def concreteDeriveOpId (pk _pqRoot : Digest32) : Digest32 := pk
 
-/-- Concrete fault witness verifier: flags payload digest `0xFF` when presented with witness `0xFF`. -/
+/-- Accepts witness `0xFF` for the payload digest of `0xFF` bytes. -/
 def concreteVerifyFaultWitness (_kind : UInt8) (payload : Digest32) (w : UInt8) : Bool :=
   decide (payload = colByteDigest 0xFF ∧ w = 0xFF)
 
-/-- Concrete inhabitedness witness:
-    1. `pk = concreteDetEd448Scheme.pubOf sk` is a real public key of a total deterministic signer
-       (both logged statements AND unlogged conflicting statements verify under `sign sk`);
-    2. The finite signing log `L` contains an equivocation-eligible stream commitment (`kind = 6`)
-       AND two distinct payloads on one slot for an excluded per-reply RPC kind (`kind = 5`),
-       satisfying `ColSigningLogSlotDet L` and `ColSigningLogFaultFree`;
-    3. Every logged statement carries a valid signature `sign sk m`;
-    4. Neither honest logged statements nor RPC multi-query replies can slash the operator, and
-       every submission without an off-log forgery evaluates `colEd448SoundSlasher = false`! -/
+/-- A log with one stream commitment and two replies of kind 5 on one slot satisfies both hypotheses
+under a scheme where unlogged statements also verify; the two replies do not slash, and neither does
+any submission without a signature outside the log. -/
 theorem colEd448_finite_log_reduction_inhabited :
     let M := concreteDetEd448Scheme
     let sk := colByteDigest 0x11
@@ -2711,10 +2695,7 @@ theorem colEd448_finite_log_reduction_inhabited :
       (concreteDetEd448Scheme.pubOf (colByteDigest 0x11)) (colByteDigest 0x22)
       _ hDet hNoFault sub).2 hNoForge
 
-/-- **Negative Tooth 8F-1 (`tooth_universal_unforgeable_premise_vacuous_on_real_key`):**
-    Assuming universal perfect unforgeability
-    (`∀ s sig, M.verify (M.pubOf sk) s sig = true → honestSigned s`) together with slot determinism
-    on `honestSigned` contradicts `M.sign_correct` for EVERY real signing key `pk = M.pubOf sk`! -/
+/-- Assuming that every verifying signature was made by the operator contradicts `sign_correct`. -/
 theorem tooth_universal_unforgeable_premise_vacuous_on_real_key {PrivKey PubKey Sig : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (sk : PrivKey)
@@ -2731,10 +2712,7 @@ theorem tooth_universal_unforgeable_premise_vacuous_on_real_key {PrivKey PubKey 
   have hEq : colByteDigest 0x00 = colByteDigest 0x01 := hDetSlot s₁ s₂ h₁ h₂ rfl
   exact colByteDigest_ne_of_ne (by decide) hEq
 
-/-- **Negative Tooth 8F-2 (`tooth_rollback_equivocation_in_log_slashes_without_forgery`):**
-    Dropping `ColSigningLogSlotDet L` (e.g. signing two distinct payloads on one eligible slot
-    after a state rollback) makes `colEd448SoundSlasher = true` using ONLY logged signatures
-    (`ColSubmissionNoOffLogForgery`) and zero fault witnesses! -/
+/-- Without one payload per slot, two logged statements slash. -/
 theorem tooth_rollback_equivocation_in_log_slashes_without_forgery {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2755,9 +2733,7 @@ theorem tooth_rollback_equivocation_in_log_slashes_without_forgery {PrivKey PubK
   exact ⟨⟨⟨hKind, hId, trivial, colByteDigest_ne_of_ne (by decide)⟩,
     M.sign_correct sk _⟩, M.sign_correct sk _⟩
 
-/-- **Negative Tooth 8F-3 (`tooth_logged_fault_slashes_without_forgery`):**
-    Dropping `ColSigningLogFaultFree` (signing a corrupt commitment `stmt ∈ L` that admits a
-    valid mathematical fault witness `w`) slashes the operator with zero off-log forgeries! -/
+/-- Without fault-freedom, a logged statement with a fault witness slashes. -/
 theorem tooth_logged_fault_slashes_without_forgery {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
@@ -2780,108 +2756,7 @@ theorem tooth_logged_fault_slashes_without_forgery {PrivKey PubKey Sig Witness :
     simp only [Bool.and_eq_true]
     exact ⟨⟨decide_eq_true hId, M.sign_correct sk stmt⟩, hFault⟩
 
-/-! ## 8b. Leaf-Pair Telescoping Completeness, Non-Clairvoyant Merkle Bisection Court & Unbond Timing Safety -/
-
-private theorem dite_pos {α : Sort _} {p : Prop} [Decidable p] (h : p) {a : p → α} {b : ¬p → α} :
-    (if hp : p then a hp else b hp) = a h := by
-  split
-  · rfl
-  · next hnp => exact absurd h hnp
-
-private theorem dite_neg {α : Sort _} {p : Prop} [Decidable p] (h : ¬p) {a : p → α} {b : ¬p → α} :
-    (if hp : p then a hp else b hp) = b h := by
-  split
-  · next hp => exact absurd hp h
-  · rfl
-
-private theorem ite_pos {α : Sort _} {p : Prop} [Decidable p] (h : p) {a b : α} :
-    (if p then a else b) = a := by
-  split
-  · rfl
-  · next hnp => exact absurd h hnp
-
-private theorem ite_neg {α : Sort _} {p : Prop} [Decidable p] (h : ¬p) {a b : α} :
-    (if p then a else b) = b := by
-  split
-  · next hp => exact absurd hp h
-  · rfl
-
-/-! ## 1. Modular Ring `ℤ/Qℤ` Arithmetic & Prefix Sums -/
-
-def zZero (Q : Nat) (hQ : 0 < Q) : Fin Q := ⟨0, hQ⟩
-
-def zAdd (Q : Nat) (hQ : 0 < Q) (x y : Fin Q) : Fin Q :=
-  ⟨(x.val + y.val) % Q, Nat.mod_lt _ hQ⟩
-
-def zSub (Q : Nat) (hQ : 0 < Q) (x y : Fin Q) : Fin Q :=
-  ⟨(x.val + Q - y.val) % Q, Nat.mod_lt _ hQ⟩
-
-private theorem mod_add_sub_cancel_nat (Q a b : Nat) (ha : a < Q) (_hb : b < Q) :
-    ((a + b) % Q + Q - b) % Q = a := by
-  by_cases hlt : a + b < Q
-  · rw [Nat.mod_eq_of_lt hlt]
-    have h1 : a + b + Q - b = a + Q := by omega
-    rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
-  · have hlt2 : a + b - Q < Q := by omega
-    have hmod : (a + b) % Q = a + b - Q := by
-      have heq : a + b = (a + b - Q) + Q := by omega
-      conv => lhs; rw [heq]
-      rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
-    rw [hmod]
-    have h2 : a + b - Q + Q - b = a := by omega
-    rw [h2, Nat.mod_eq_of_lt ha]
-
-private theorem mod_sub_add_cancel_nat (Q a b : Nat) (ha : a < Q) (_hb : b < Q) :
-    ((a + Q - b) % Q + b) % Q = a := by
-  by_cases hle : b ≤ a
-  · have hlt : a - b < Q := by omega
-    have heq : a + Q - b = (a - b) + Q := by omega
-    rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt hlt]
-    have h2 : a - b + b = a := by omega
-    rw [h2, Nat.mod_eq_of_lt ha]
-  · have hlt : a + Q - b < Q := by omega
-    rw [Nat.mod_eq_of_lt hlt]
-    have heq : a + Q - b + b = a + Q := by omega
-    rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
-
-theorem zAdd_sub_cancel (Q : Nat) (hQ : 0 < Q) (a h : Fin Q) :
-    zSub Q hQ (zAdd Q hQ a h) a = h := by
-  apply Fin.ext
-  simp only [zAdd, zSub]
-  rw [Nat.add_comm a.val h.val]
-  exact mod_add_sub_cancel_nat Q h.val a.val h.isLt a.isLt
-
-theorem zSub_eq_imp_add (Q : Nat) (hQ : 0 < Q) (b a h : Fin Q)
-    (hsub : zSub Q hQ b a = h) :
-    b = zAdd Q hQ a h := by
-  apply Fin.ext
-  have hval : (b.val + Q - a.val) % Q = h.val := congrArg Fin.val hsub
-  simp only [zAdd, ← hval]
-  rw [Nat.add_comm a.val _]
-  exact (mod_sub_add_cancel_nat Q b.val a.val b.isLt a.isLt).symm
-
-theorem zAdd_assoc (Q : Nat) (hQ : 0 < Q) (x y z : Fin Q) :
-    zAdd Q hQ (zAdd Q hQ x y) z = zAdd Q hQ x (zAdd Q hQ y z) := by
-  apply Fin.ext
-  simp only [zAdd, Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc]
-
-theorem zAdd_zero_right (Q : Nat) (hQ : 0 < Q) (x : Fin Q) :
-    zAdd Q hQ x (zZero Q hQ) = x := by
-  apply Fin.ext
-  simp [zAdd, zZero, Nat.mod_eq_of_lt x.isLt]
-
-/-- Prefix sum `∑_{i=0}^{k-1} h_i (mod Q)`. -/
-def prefixSumMod (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) : Nat → Fin Q
-  | 0 => zZero Q hQ
-  | k + 1 =>
-    if hk : k < L then zAdd Q hQ (prefixSumMod Q hQ h k) (h ⟨k, hk⟩)
-    else prefixSumMod Q hQ h k
-
-/-- Full step sum `∑_{s=0}^{L-1} h_s (mod Q)`. -/
-def totalSumMod (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) : Fin Q :=
-  prefixSumMod Q hQ h L
-
-/-! ## 2. Leaf-Pair Court Fault Predicates & Constructive Telescoping Completeness -/
+/-! ## 9. Traces of `(before, after)` pairs -/
 
 /-- `(i)` Boundary fault: `a_0 ≠ 0 ∨ b_{L-1} ≠ target`. -/
 def boundaryFault (Q : Nat) (hQ : 0 < Q) {L : Nat} (hL : 0 < L)
@@ -2898,7 +2773,7 @@ def stepFault (Q : Nat) (hQ : 0 < Q) {L : Nat}
     (trace : Fin L → Fin Q × Fin Q) (h : Fin L → Fin Q) (s : Fin L) : Prop :=
   zSub Q hQ (trace s).2 (trace s).1 ≠ h s
 
-/-- Constructive bounded search over `0 .. k - 1` avoiding `Classical.choice`. -/
+/-- Search below `k`, without choice. -/
 private theorem dec_forall_lt (k : Nat) (P : (i : Nat) → i < k → Prop)
     [∀ i (hi : i < k), Decidable (P i hi)] :
     (∃ i, ∃ hi : i < k, ¬ P i hi) ∨ (∀ i (hi : i < k), P i hi) := by
@@ -2915,14 +2790,8 @@ private theorem dec_forall_lt (k : Nat) (P : (i : Nat) → i < k → Prop)
         · exact hall i (by omega)
       · exact Or.inl ⟨k, Nat.lt_succ_self k, hpk⟩
 
-/-- **Positive Theorem 4a (`leaf_pair_telescoping_completeness`):**
-    For any Leaf-Pair trace `trace = {(a_s, b_s)}_{s=0}^{L-1}` over `ℤ/Qℤ` (`0 < Q`, `1 ≤ L`),
-    honest step values `h : Fin L → Fin Q`, and claimed `target : Fin Q`,
-    if `target ≠ ∑_{s=0}^{L-1} h_s (mod Q)`, then **at least one** of:
-    1. `boundaryFault Q hQ hL trace target` (`a_0 ≠ 0 ∨ b_{L-1} ≠ target`),
-    2. `continuityFault trace` (`∃ s < L - 1, b_s ≠ a_{s+1}`), or
-    3. `∃ s : Fin L, stepFault Q hQ trace h s` (`b_s - a_s ≠ h_s`)
-    **must hold** (100% constructively)! -/
+/-- A trace of `(before, after)` pairs for a claim that is not the sum has a wrong end, a gap between
+two neighbours, or a wrong step. -/
 theorem leaf_pair_telescoping_completeness
     (Q : Nat) (hQ : 0 < Q) {L : Nat} (hL : 0 < L)
     (trace : Fin L → Fin Q × Fin Q)
@@ -2985,7 +2854,7 @@ theorem leaf_pair_telescoping_completeness
     exact hLast
   exact False.elim (hTargetNe hTargetEq)
 
-/-- Specialization of `leaf_pair_telescoping_completeness` to canonical 58-bit `Q_STREAM`. -/
+/-- The same at `Q_STREAM`. -/
 theorem leaf_pair_telescoping_completeness_q_stream
     {L : Nat} (hL : 0 < L)
     (trace : Fin L → Fin Q_STREAM × Fin Q_STREAM)
@@ -2998,13 +2867,12 @@ theorem leaf_pair_telescoping_completeness_q_stream
   leaf_pair_telescoping_completeness Q_STREAM (by decide) hL trace h target hTargetNe
 
 
-/-- Domain-separated leaf + internal-node Merkle hash family (instantiable by finite 256-bit `SHA-256`!). -/
+/-- A leaf hash and a node hash. -/
 structure MerkleHash (Leaf Digest : Type) where
   hashLeaf : Leaf → Digest
   hashNode : Digest → Digest → Digest
 
-/-- Concrete hash collision witness (leaf-leaf, node-node, or leaf-node domain collision).
-    Never assumed absent as an unrealizable global injectivity axiom; instead extracted constructively! -/
+/-- Two different inputs, both leaves, both nodes or one of each, with the same digest exist. -/
 def HasHashCollision {Leaf Digest : Type} (H : MerkleHash Leaf Digest) : Prop :=
   (∃ x y : Leaf, x ≠ y ∧ H.hashLeaf x = H.hashLeaf y) ∨
   (∃ a₁ b₁ a₂ b₂ : Digest, (a₁ ≠ a₂ ∨ b₁ ≠ b₂) ∧ H.hashNode a₁ b₁ = H.hashNode a₂ b₂) ∨
@@ -3045,7 +2913,7 @@ def treeLookup {Leaf : Type} : MerkleTree Leaf → List Bool → Option Leaf
   | .node _ r, true :: ds => treeLookup r ds
 
 
-/-- Computable bottom-up/top-down Merkle root evaluator matching `verifyMerkleTD`. -/
+/-- The root a leaf and a path give. -/
 def computeMerkleRootTD {Leaf Digest : Type} (H : MerkleHash Leaf Digest)
     (leafVal : Leaf) : List (MerkleStep Digest) → Digest
   | [] => H.hashLeaf leafVal
@@ -3061,23 +2929,12 @@ theorem computeMerkleRootTD_imp_verify {Leaf Digest : Type} (H : MerkleHash Leaf
   | .fromRight _ :: rest, _, hEq => ⟨computeMerkleRootTD H leafVal rest, hEq, computeMerkleRootTD_imp_verify H leafVal rest _ rfl⟩
 
 
-/-! ## 4b. Non-Clairvoyant Merkle-Composed Bisection Court (audit `L8`)
+/-! ## 10. The bisection court
 
-In §3 the selectors `challengerSelectCoarseChunk` / `challengerSelectFineStep` are evaluated by
-`adjudicateTwoRoundCoarseFine` against the whole honest step vector `h`, so the verdict reads the
-ground truth. The court below does not. Its on-chain state is `(root, claim, lo, hi)` and it
-judges only:
-* Merkle openings against the worker's posted `root` at the public leaf address `posDirs k`;
-* ONE execution of the public transition `step` at the final interval `hi = lo + 1`;
-* the public endpoints `init` (index `0`) and `claim` (index `L`).
-The challenger is an arbitrary function of the on-chain transcript and the opened value; the
-honest one compares against its OWN re-execution `runSteps step init`. Its choice is a bare bit.
-
-`bisect_court_false_claim_slashed_or_collision`: on a false terminal claim, every worker strategy
-is slashed, or the public transcript contains two valid openings of one leaf address with
-different values, from which `extractTranscriptCollision` computes an explicit `MerkleCollision`
-(`x ≠ x'`, `H x = H x'`). `bisect_court_honest_worker_exonerated` is the converse for an honest
-worker who commits to the true trace, against every challenger. -/
+The court's state is `(root, claim, lo, hi)`. It checks openings against the worker's `root` at the
+public leaf address `posDirs k`, one execution of `step` at the final interval `hi = lo + 1`, and the
+endpoints `init` and `claim`. The challenger is any function of the transcript and the opened value
+that answers with a bit; the honest one compares with its own execution. -/
 
 section BisectCourt
 
@@ -3283,7 +3140,7 @@ def pairCollision (H : MerkleHash S Digest) (o o' : CourtOpening S Digest) :
   if o.idx = o'.idx ∧ o.val ≠ o'.val then extractTwoOpeningCollision H o.val o'.val o.path o'.path
   else none
 
-/-- **The collision extractor `B`**: reads only the public on-chain transcript. -/
+/-- The first pair of openings in the transcript that give a collision. -/
 def extractTranscriptCollision (H : MerkleHash S Digest) (tr : List (CourtOpening S Digest)) :
     Option (MerkleCollision S Digest) :=
   firstSome (fun o => firstSome (pairCollision H o) tr) tr
@@ -3474,12 +3331,8 @@ theorem courtBisect_cheater (H : MerkleHash S Digest) (root : Digest) (posDirs :
 termination_by hi - lo
 decreasing_by all_goals omega
 
-/-- **Closes `L8` (`bisect_court_false_claim_slashed_or_collision`).** For a false terminal claim
-    `claim ≠ runSteps step init L` (`L ≥ 1`), any Merkle hash `H`, any posted root, any leaf
-    address map and EVERY adaptive worker strategy `W`, the non-clairvoyant court run with the
-    honest re-executing challenger either slashes the worker, or the reduction
-    `extractTranscriptCollision H` applied to the public on-chain transcript alone outputs an
-    explicit Merkle collision (`x ≠ x'` with equal hash). -/
+/-- On a false claim, against the challenger that recomputes the trace, the worker is slashed, or the
+transcript holds two openings from which `extractTranscriptCollision` computes a collision. -/
 theorem bisect_court_false_claim_slashed_or_collision
     (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
     (step : S → S) (init claim : S) (L : Nat) (hL : 0 < L)
@@ -3585,10 +3438,7 @@ theorem honest_courtBisect (H : MerkleHash S Digest) (tree : MerkleTree S) (posD
 termination_by hi - lo
 decreasing_by all_goals omega
 
-/-- **Honest-worker framing immunity of the non-clairvoyant court
-    (`bisect_court_honest_worker_exonerated`).** A worker whose tree commits the true trace at
-    every address `posDirs k`, `k ≤ L`, and who claims the true result, is exonerated against
-    EVERY (possibly malicious) challenger. -/
+/-- A worker that commits to the true trace and claims its end is exonerated against every challenger. -/
 theorem bisect_court_honest_worker_exonerated
     (H : MerkleHash S Digest) (tree : MerkleTree S) (posDirs : Nat → List Bool)
     (step : S → S) (init : S) (L : Nat) (hL : 0 < L)
@@ -3598,8 +3448,7 @@ theorem bisect_court_honest_worker_exonerated
       (honestBisectWorker H tree posDirs) C).1 = .exonerateWorker :=
   honest_courtBisect H tree posDirs step init L hCommit C 0 L [] hL (Nat.le_refl L)
 
-/-- With an injective hash (e.g. the free "hash" `Digest = MerkleTree S`), collisions cannot
-    exist, so every cheater is slashed: the collision disjunct is the only escape. -/
+/-- With an injective hash every false claim is slashed. -/
 theorem bisect_court_false_claim_slashed_of_injective
     (H : MerkleHash S Digest)
     (hLeafInj : ∀ x y, H.hashLeaf x = H.hashLeaf y → x = y)
@@ -3621,117 +3470,7 @@ theorem bisect_court_false_claim_slashed_of_injective
 
 end BisectCourt
 
-/-! ## 5. Negative Floor 5 & Positive Theorem 4c: Channel PDA Escape vs Bond-Direct Unbond Safety -/
-
-/-- Ephemeral payment-channel PDA state in legacy channel-routed settlement. -/
-structure ChannelPdaState where
-  channelStake : Nat
-  deriving DecidableEq, Repr
-
-/-- Legacy channel-routed slash: requires `Channel` PDA to still exist on-chain (`some ch`). -/
-def slashViaChannel (channelOpt : Option ChannelPdaState) (workerBond slashAmt : Nat) :
-    Option Nat × Nat :=
-  match channelOpt with
-  | none => (none, workerBond)
-  | some _ =>
-      let slashed := if workerBond ≤ slashAmt then workerBond else slashAmt
-      (some slashed, workerBond - slashed)
-
-/-- Bond-direct slash (`Dispute58`): routes directly to `WorkerBond[worker_pubkey]` with zero
-    dependency on whether any ephemeral `Channel` PDA has been closed/reclaimed! -/
-def slashBondDirect (_channelOpt : Option ChannelPdaState) (workerBond slashAmt : Nat) :
-    Nat × Nat :=
-  let slashed := if workerBond ≤ slashAmt then workerBond else slashAmt
-  (slashed, workerBond - slashed)
-
-/-- Worker unbond withdrawal check (`clock_slot ≥ unbond_ready_slot ∧ active_disputes == 0`). -/
-def canWithdrawUnbond (unbond_ready_slot clock_slot : Nat) : Bool :=
-  decide (unbond_ready_slot ≤ clock_slot)
-
-/-- Dynamic unbond horizon update upon receipt issuance / dispute open. -/
-def extendUnbondReady (unbond_ready_slot anchor_slot unbond_slots : Nat) : Nat :=
-  Nat.max unbond_ready_slot (anchor_slot + unbond_slots)
-
-/-- On-chain dispute-open lock extension (`dreggference-program`: `withdraw_locked_until_slot`). -/
-def lockOnDisputeOpen (withdraw_locked_until open_slot court_window safety : Nat) : Nat :=
-  Nat.max withdraw_locked_until (open_slot + court_window + safety)
-
-/-- **Negative Floor 5a (`channel_pda_deletion_slash_escape`):**
-    If slashing routes through an ephemeral `Channel` PDA that can be closed/reclaimed once its
-    payment balance settles (`channelOpt = none`), a corrupt worker escapes with `100%` of its
-    `workerBond > 0` (`slashViaChannel none workerBond slashAmt = (none, workerBond)`)! -/
-theorem channel_pda_deletion_slash_escape
-    (workerBond slashAmt : Nat) (hBondPos : 0 < workerBond) :
-    slashViaChannel none workerBond slashAmt = (none, workerBond) ∧
-    0 < (slashViaChannel none workerBond slashAmt).2 := by
-  exact ⟨rfl, hBondPos⟩
-
-/-- **Negative Floor 5b (`unbond_eq_open_races_court`):**
-    If `unbond_slots ≤ open_window` and the multi-transaction dispute court takes `court_window ≥ 1`
-    slots, there exists a valid timely dispute `(open_slot, clock_at_verdict)` where
-    `unbond_ready_slot < clock_at_verdict` and `canWithdrawUnbond unbond_ready_slot clock_at_verdict = true`! -/
-theorem unbond_eq_open_races_court
-    (issued_slot unbond_slots open_window court_window : Nat)
-    (hUnbondShort : unbond_slots ≤ open_window)
-    (hCourtPos : 1 ≤ court_window) :
-    let unbond_ready_slot := issued_slot + unbond_slots
-    ∃ (open_slot clock_at_verdict : Nat),
-      issued_slot ≤ open_slot ∧
-      open_slot ≤ issued_slot + open_window ∧
-      clock_at_verdict = open_slot + court_window ∧
-      unbond_ready_slot < clock_at_verdict ∧
-      canWithdrawUnbond unbond_ready_slot clock_at_verdict = true := by
-  intro unbond_ready_slot
-  refine ⟨issued_slot + open_window, issued_slot + open_window + court_window, ?_, ?_, rfl, ?_, ?_⟩
-  · omega
-  · omega
-  · dsimp [unbond_ready_slot]; omega
-  · unfold canWithdrawUnbond
-    rw [decide_eq_true_eq]
-    dsimp [unbond_ready_slot]
-    omega
-
-/-- **Positive Theorem 4c (`bond_direct_unbond_extension_prevents_escape`):**
-    When `unbond_slots ≥ open_window + court_window + safety` (`1 ≤ safety`), both:
-    - receipt-horizon `ready' = max(unbond_ready_slot, issued_slot + unbond_slots)`, AND
-    - dispute-open lock `locked' = max(unbond_ready_slot, open_slot + court_window + safety)`
-    guarantee `clock_at_verdict < ready'` and `clock_at_verdict < locked'` across **every** timely
-    dispute (`open_slot ≤ issued_slot + open_window`, `clock_at_verdict ≤ open_slot + court_window`),
-    blocking `canWithdrawUnbond` at every `t ≤ clock_at_verdict` and slashing `WorkerBond` directly
-    even when `channelOpt = none`! -/
-theorem bond_direct_unbond_extension_prevents_escape
-    (unbond_ready_slot issued_slot unbond_slots open_window court_window safety : Nat)
-    (open_slot clock_at_verdict : Nat)
-    (channelOpt : Option ChannelPdaState)
-    (workerBond slashAmt : Nat)
-    (hParam : open_window + court_window + safety ≤ unbond_slots)
-    (hSafety : 1 ≤ safety)
-    (hTimelyOpen : open_slot ≤ issued_slot + open_window)
-    (hTimelyVerdict : clock_at_verdict ≤ open_slot + court_window)
-    (hBondPos : 0 < workerBond)
-    (hSlashPos : 0 < slashAmt) :
-    let ready' := extendUnbondReady unbond_ready_slot issued_slot unbond_slots
-    let locked' := lockOnDisputeOpen unbond_ready_slot open_slot court_window safety
-    clock_at_verdict < ready' ∧
-    clock_at_verdict < locked' ∧
-    clock_at_verdict + safety ≤ ready' ∧
-    (∀ t : Nat, t ≤ clock_at_verdict → canWithdrawUnbond ready' t = false ∧ canWithdrawUnbond locked' t = false) ∧
-    0 < (slashBondDirect channelOpt workerBond slashAmt).1 := by
-  intro ready' locked'
-  have hge_ready : issued_slot + unbond_slots ≤ ready' :=
-    Nat.le_max_right unbond_ready_slot (issued_slot + unbond_slots)
-  have hge_lock : open_slot + court_window + safety ≤ locked' :=
-    Nat.le_max_right unbond_ready_slot (open_slot + court_window + safety)
-  refine ⟨by omega, by omega, by omega, ?_, ?_⟩
-  · intro t ht
-    unfold canWithdrawUnbond
-    exact ⟨decide_eq_false (by omega), decide_eq_false (by omega)⟩
-  · unfold slashBondDirect
-    dsimp only
-    split <;> omega
-
-
-/-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+/-! ## 11. Axioms -/
 
 #assert_std_axioms shipped_sbf_court_constants_exact
 
@@ -3773,6 +3512,8 @@ theorem bond_direct_unbond_extension_prevents_escape
 
 #assert_std_axioms honest_worker_framing_immunity
 
+#assert_std_axioms leaf_step_exonerates_or_collision
+
 #assert_std_axioms single_sig_fraud_statement_slashes_honest_floor
 
 #assert_std_axioms colEd448SoundSlasher_accepted_extracts_break
@@ -3798,11 +3539,5 @@ theorem bond_direct_unbond_extension_prevents_escape
 #assert_std_axioms bisect_court_honest_worker_exonerated
 
 #assert_std_axioms bisect_court_false_claim_slashed_of_injective
-
-#assert_std_axioms channel_pda_deletion_slash_escape
-
-#assert_std_axioms unbond_eq_open_races_court
-
-#assert_std_axioms bond_direct_unbond_extension_prevents_escape
 
 end Dreggference.ColDispute

@@ -10,8 +10,10 @@ Models `crates/dreggference-wire/src/protocol.rs` and `crates/dreggference-progr
 2. Universal `u64` conservation for `compute_payment_split`, the split of every `DRGTAB01`
    escrow claim payout (`100%` worker / `0%` treasury in `$DREGG`, `85/15` in SOL/SPL, net of
    model royalty), and `10/90` `compute_slash_split` (`SLASH_FINDER_BPS = 1000`, rejecting `slash_bps = 0`).
-3. `active_challenges > 0 ∨ active_disputes > 0` withdrawal blocking and advancing-slot unbonding
-   non-evasion across arbitrary multi-step traces.
+3. The bond over time: no stake is withdrawn while a dispute is open
+   (`no_withdrawal_while_disputed`), and stake leaves only after every verdict a timely dispute could
+   reach (`withdrawal_after_every_verdict`, `withdrawal_after_court_window`); a delay no longer than
+   the challenge window fails (`short_delay_empties_bond`).
 4. Sybil-capped reputation weight monotonicity (`min(bond, cap) * isqrt(min(epochs, maxClean) + 1)`)
    and `4x` cap, plus re-bond clean-epoch reset.
 5. The no-wash law: credit attached to settled tab volume, capped by the fee the protocol
@@ -212,7 +214,7 @@ theorem slash_split_conserves_bond
   · simp [computeSlashSplit, hCond, s, slashTotal, bounty]
   · dsimp only [s]; omega
 
-/-! ## 3. Dispute & Challenge Locks & Advancing-Slot Unbond Non-Evasion -/
+/-! ## 3. Disputes, unbonding and withdrawal -/
 
 def mayWithdrawBond (b : OperatorBond) (slot : UInt64) : Bool :=
   (b.unbondingAmount != 0) &&
@@ -245,83 +247,211 @@ theorem dispute_lock_blocks_withdrawal (b b' : OperatorBond) (deadline slot : UI
     have hBeq : (b.activeDisputes + 1 == 0) = false := beq_false_of_ne hPos
     simp [hBeq]
 
-/-- Multi-step advancing-slot vault state for proving unbonding cannot evade slashing. -/
-structure BondVaultState where
+/-! ### The bond over time
+
+`REQUEST_UNBOND`, `WITHDRAW_UNBOND`, `OPEN_BOND_DISPUTE`, `RELEASE_BOND_DISPUTE` and
+`SETTLE_BOND_SLASH` as one transition system over the bond's fields and the slot, under one
+configuration. A refused instruction leaves the state as it was. A release is allowed at any slot
+here, where the program also asks for an exoneration or a passed deadline, so the theorems cover
+more runs than the program has. -/
+
+/-- `window`: slots a receipt stays challengeable. `court`: the longest case. `unbondSlots`: the
+configured unbonding delay. `delay`: the slots `REQUEST_UNBOND` puts before a withdrawal. -/
+structure BondParams where
+  window : Nat
+  court : Nat
+  safety : Nat
+  unbondSlots : Nat
+  delay : Nat
+
+/-- The delay `handle_request_unbond` uses: the configured one, never below
+`ProtocolConfig::min_required_unbond_slots`. -/
+def unbondDelay (window court safety minUnbond unbondSlots : Nat) : Nat :=
+  max unbondSlots (max (window + court + safety) minUnbond)
+
+theorem le_unbondDelay (window court safety minUnbond unbondSlots : Nat) :
+    window + court + safety ≤ unbondDelay window court safety minUnbond unbondSlots := by
+  unfold unbondDelay; omega
+
+/-- The slot and the fields of `OperatorBond` these instructions touch. `withdrawn` is the stake
+`WITHDRAW_UNBOND` has paid out. -/
+structure BondState where
+  slot : Nat
   bonded : Nat
   unbonding : Nat
-  unbondReadySlot : Nat
-  withdrawLockedUntil : Nat
-  activeChallenges : Nat
+  requestedSlot : Nat
+  readySlot : Nat
+  lockedUntil : Nat
+  activeDisputes : Nat
+  withdrawn : Nat
   deriving DecidableEq, Repr
 
-def BondVaultState.totalAtRisk (v : BondVaultState) : Nat := v.bonded + v.unbonding
-
-inductive VaultAction where
-  | advanceSlot (delta : Nat)
-  | requestUnbond (amount unbondCooldown : Nat)
-  | withdrawUnbond
+inductive BondAction where
+  | advance (slots : Nat)
+  | deposit (amount : Nat)
+  | requestUnbond (amount : Nat)
+  | withdraw
+  /-- A dispute of a receipt issued at slot `issued`. -/
+  | openDispute (issued : Nat)
+  | releaseDispute
+  /-- A conviction: the case closes and `amount` is slashed, bonded stake first. -/
+  | settleSlash (amount : Nat)
   deriving DecidableEq, Repr
 
-def stepVault (st : Nat × BondVaultState) : VaultAction → Nat × BondVaultState
-  | .advanceSlot delta => (st.1 + delta, st.2)
-  | .requestUnbond amount cooldown =>
-      let (slot, v) := st
-      if v.unbonding = 0 ∧ 0 < amount ∧ amount ≤ v.bonded then
-        (slot, { v with
-          bonded := v.bonded - amount
-          unbonding := amount
-          unbondReadySlot := slot + cooldown })
-      else st
-  | .withdrawUnbond =>
-      let (slot, v) := st
-      if 0 < v.unbonding ∧ v.activeChallenges = 0 ∧
-          v.unbondReadySlot ≤ slot ∧ v.withdrawLockedUntil ≤ slot then
-        (slot, { v with unbonding := 0, unbondReadySlot := 0 })
-      else st
+/-- How many open disputes an action can close. -/
+def BondAction.closes : BondAction → Nat
+  | .releaseDispute | .settleSlash _ => 1
+  | _ => 0
 
-def runVaultTrace : Nat × BondVaultState → List VaultAction → Nat × BondVaultState
-  | st, [] => st
-  | st, a :: rest => runVaultTrace (stepVault st a) rest
+/-- What `WITHDRAW_UNBOND` asks (`mayWithdrawBond`; no instruction sets `active_challenges`). -/
+abbrev BondState.Withdrawable (s : BondState) : Prop :=
+  0 < s.unbonding ∧ s.activeDisputes = 0 ∧ s.readySlot ≤ s.slot ∧ s.lockedUntil ≤ s.slot
 
-/-- While `activeChallenges > 0`, no sequence of slot advances, unbond requests, or withdrawals
-    can reduce `totalAtRisk = bonded + unbonding`. -/
-theorem active_challenge_preserves_total_at_risk (trace : List VaultAction) :
-    ∀ {slot : Nat} {v : BondVaultState},
-      0 < v.activeChallenges →
-      (runVaultTrace (slot, v) trace).2.totalAtRisk = v.totalAtRisk ∧
-      0 < (runVaultTrace (slot, v) trace).2.activeChallenges := by
-  induction trace with
-  | nil =>
-    intro slot v hChal
-    exact ⟨rfl, hChal⟩
-  | cons act rest ih =>
-    intro slot v hChal
-    unfold runVaultTrace
-    cases act with
-    | advanceSlot delta =>
-      exact ih hChal
-    | requestUnbond amount cooldown =>
-      unfold stepVault
+def stepBond (p : BondParams) (s : BondState) : BondAction → BondState
+  | .advance n => { s with slot := s.slot + n }
+  | .deposit a => { s with bonded := s.bonded + a }
+  | .requestUnbond a =>
+      if s.unbonding = 0 ∧ 0 < a ∧ a ≤ s.bonded then
+        { s with bonded := s.bonded - a, unbonding := a,
+                 requestedSlot := s.slot, readySlot := s.slot + p.delay }
+      else s
+  | .withdraw =>
+      if s.Withdrawable then
+        { s with unbonding := 0, requestedSlot := 0, readySlot := 0,
+                 withdrawn := s.withdrawn + s.unbonding }
+      else s
+  | .openDispute issued =>
+      if s.slot ≤ issued + p.window then
+        { s with
+          activeDisputes := s.activeDisputes + 1
+          lockedUntil := max s.lockedUntil (s.slot + p.court)
+          readySlot := if 0 < s.unbonding ∧ s.requestedSlot < issued
+            then max s.readySlot (issued + p.unbondSlots) else s.readySlot }
+      else s
+  | .releaseDispute =>
+      if 0 < s.activeDisputes then { s with activeDisputes := s.activeDisputes - 1 } else s
+  | .settleSlash a =>
+      if 0 < s.activeDisputes then
+        let left := s.unbonding - (a - min a s.bonded)
+        { s with
+          activeDisputes := s.activeDisputes - 1
+          bonded := s.bonded - min a s.bonded
+          unbonding := left
+          requestedSlot := if left = 0 then 0 else s.requestedSlot
+          readySlot := if left = 0 then 0 else s.readySlot }
+      else s
+
+def runBond (p : BondParams) : BondState → List BondAction → BondState
+  | s, [] => s
+  | s, a :: rest => runBond p (stepBond p s a) rest
+
+theorem stepBond_disputes (p : BondParams) (s : BondState) (a : BondAction) :
+    s.activeDisputes ≤ (stepBond p s a).activeDisputes + a.closes := by
+  cases a <;> simp only [stepBond, BondAction.closes] <;> (try split) <;> simp <;> omega
+
+theorem stepBond_withdrawn (p : BondParams) (s : BondState) (a : BondAction)
+    (h : 0 < s.activeDisputes) : (stepBond p s a).withdrawn = s.withdrawn := by
+  cases a <;> simp only [stepBond] <;> (try split) <;> first | rfl | (rename_i hw; omega)
+
+/-- No stake is withdrawn while a dispute is open: a run that closes fewer disputes than were open
+when it started pays out nothing, whatever else it does. -/
+theorem no_withdrawal_while_disputed (p : BondParams) :
+    ∀ (run : List BondAction) (s : BondState),
+      (run.map BondAction.closes).sum < s.activeDisputes →
+      (runBond p s run).withdrawn = s.withdrawn
+  | [], _, _ => rfl
+  | a :: rest, s, h => by
+    simp only [List.map_cons, List.sum_cons] at h
+    have hd := stepBond_disputes p s a
+    have hw := stepBond_withdrawn p s a (by omega)
+    have ih := no_withdrawal_while_disputed p rest (stepBond p s a) (by omega)
+    simp only [runBond]
+    rw [ih, hw]
+
+/-- Pending stake waits the full delay from its request. -/
+def BondState.Delayed (p : BondParams) (s : BondState) : Prop :=
+  0 < s.unbonding → s.requestedSlot + p.delay ≤ s.readySlot
+
+theorem stepBond_delayed (p : BondParams) (s : BondState) (a : BondAction) (h : s.Delayed p) :
+    (stepBond p s a).Delayed p := by
+  unfold BondState.Delayed at h ⊢
+  cases a with
+  | advance | deposit => exact h
+  | requestUnbond a =>
+    simp only [stepBond]; split
+    · exact fun _ => Nat.le_refl _
+    · exact h
+  | withdraw =>
+    simp only [stepBond]; split
+    · exact fun h0 => absurd h0 (Nat.lt_irrefl 0)
+    · exact h
+  | openDispute issued =>
+    simp only [stepBond]; split
+    · intro hu
+      have := h hu
       dsimp only
-      split
-      next hCond =>
-        let v' : BondVaultState := { v with
-          bonded := v.bonded - amount
-          unbonding := amount
-          unbondReadySlot := slot + cooldown }
-        have hTot : v'.totalAtRisk = v.totalAtRisk := by
-          unfold BondVaultState.totalAtRisk; dsimp [v']; omega
-        have hC' : 0 < v'.activeChallenges := hChal
-        obtain ⟨h1, h2⟩ := ih (v := v') hC'
-        exact ⟨h1.trans hTot, h2⟩
-      next =>
-        exact ih hChal
-    | withdrawUnbond =>
-      unfold stepVault
-      dsimp only
-      split
-      next hCond => omega
-      next => exact ih hChal
+      split <;> omega
+    · exact h
+  | releaseDispute => simp only [stepBond]; split <;> exact h
+  | settleSlash a =>
+    simp only [stepBond]; split
+    · intro hu
+      dsimp only at hu ⊢
+      have hne : ¬ s.unbonding - (a - min a s.bonded) = 0 := by omega
+      rw [ite_eq_right hne, ite_eq_right hne]
+      exact h (by omega)
+    · exact h
+
+theorem runBond_delayed (p : BondParams) :
+    ∀ (run : List BondAction) (s : BondState), s.Delayed p → (runBond p s run).Delayed p
+  | [], _, h => h
+  | a :: rest, s, h => runBond_delayed p rest _ (stepBond_delayed p s a h)
+
+/-- When stake can leave, every dispute that could reach it is over: for a receipt issued no later
+than the unbond request, any slot `opened` in its window and any verdict within `court` slots of
+that lie at least `safety` slots in the past. The run starts from any state with nothing unbonding. -/
+theorem withdrawal_after_every_verdict (p : BondParams)
+    (hDelay : p.window + p.court + p.safety ≤ p.delay)
+    (s₀ : BondState) (h₀ : s₀.unbonding = 0) (run : List BondAction)
+    (hW : (runBond p s₀ run).Withdrawable)
+    {issued opened verdict : Nat} (hIssued : issued ≤ (runBond p s₀ run).requestedSlot)
+    (hOpened : opened ≤ issued + p.window) (hVerdict : verdict ≤ opened + p.court) :
+    verdict + p.safety ≤ (runBond p s₀ run).slot := by
+  have hd := runBond_delayed p run s₀ (fun h => by omega) hW.1
+  have := hW.2.2.1
+  omega
+
+theorem stepBond_lock (p : BondParams) (s : BondState) (a : BondAction) :
+    s.lockedUntil ≤ (stepBond p s a).lockedUntil := by
+  cases a <;> simp only [stepBond] <;> (try split) <;> simp <;> omega
+
+theorem runBond_lock (p : BondParams) :
+    ∀ (run : List BondAction) (s : BondState), s.lockedUntil ≤ (runBond p s run).lockedUntil
+  | [], _ => Nat.le_refl _
+  | a :: rest, s => Nat.le_trans (stepBond_lock p s a) (runBond_lock p rest _)
+
+/-- An accepted dispute holds the stake for a full court window, even if it is closed early and
+whenever its receipt was issued. -/
+theorem withdrawal_after_court_window (p : BondParams) (s : BondState) (issued : Nat)
+    (hTimely : s.slot ≤ issued + p.window) (run : List BondAction)
+    (hW : (runBond p (stepBond p s (.openDispute issued)) run).Withdrawable) :
+    s.slot + p.court ≤ (runBond p (stepBond p s (.openDispute issued)) run).slot := by
+  have hl := runBond_lock p run (stepBond p s (.openDispute issued))
+  have ho : s.slot + p.court ≤ (stepBond p s (.openDispute issued)).lockedUntil := by
+    simp only [stepBond]
+    rw [ite_eq_left hTimely]
+    exact Nat.le_max_right _ _
+  have := hW.2.2.2
+  omega
+
+/-- A delay no longer than the window is too short: the operator withdraws everything and a dispute
+of a receipt issued at the request is still accepted, over an empty bond. -/
+theorem short_delay_empties_bond (p : BondParams) (hShort : p.delay ≤ p.window)
+    (slot stake : Nat) (hStake : 0 < stake) :
+    let s := runBond p ⟨slot, stake, 0, 0, 0, 0, 0, 0⟩
+      [.requestUnbond stake, .advance p.window, .withdraw, .openDispute slot]
+    s.activeDisputes = 1 ∧ s.bonded = 0 ∧ s.unbonding = 0 ∧ s.withdrawn = stake := by
+  simp [runBond, stepBond, BondState.Withdrawable, hStake, hShort]
 
 /-! ## 4. Sybil-Capped Reputation Weight Monotonicity & `4x` Ceiling -/
 
@@ -417,6 +547,19 @@ def deployedSlashFinderBps : Nat := 1000
 def deployedMaxRoyaltyBps : Nat := 2500
 def deployedMaxCleanEpochs : Nat := 15
 def deployedMaxBondCap : Nat := 100000000000
+
+/-- `DEFAULT_DISPUTE_OPEN_SLOTS`, `COURT_WINDOW_SLOTS`, `UNBOND_SAFETY_SLOTS` and a configured delay
+of `MIN_UNBOND_SLOTS`, the smallest `INIT_CONFIG` accepts at this window. -/
+def deployedBondParams : BondParams where
+  window := 14400
+  court := 4 * 4320 + 5 * 4320 + 150
+  safety := 6000
+  unbondSlots := 59430
+  delay := unbondDelay 14400 (4 * 4320 + 5 * 4320 + 150) 6000 59430 59430
+
+theorem deployed_delay_covers_court :
+    deployedBondParams.window + deployedBondParams.court + deployedBondParams.safety ≤
+      deployedBondParams.delay := by decide
 
 theorem deployed_payment_split_conserves (amount : Nat) (isDregg : Bool) (royalty : Nat)
     (hRoy : royalty ≤ deployedMaxRoyaltyBps) :
@@ -1085,10 +1228,8 @@ theorem tooth_pool5_over_withdrawal_rejected (st : Pool5System) (txAsset : Diges
     rw [hStepNone]
   exact ⟨hNone, by unfold applyPool5Tx; rw [hNone]; rfl⟩
 
-/-- **Negative Tooth (`tooth_partial_fill_underpayment_aborts_tx`):**
-Under-delivering `buyDelivered < lock.minBuyRequired` (e.g., `499 < 500 Token-B`) in
-`FLASH_SETTLE_CORECEIPT_FILL` aborts the ENTIRE atomic transaction — zero sell-vault debit,
-zero nullifier burned, zero state change! -/
+/-- A `FLASH_SETTLE_CORECEIPT_FILL` that delivers less than `lock.minBuyRequired` aborts the whole
+transaction: no debit, no nullifier, no change of state. -/
 theorem tooth_partial_fill_underpayment_aborts_tx (st : Pool5System) (lock : FlashLockEntry)
     (buyDelivered actualBuyIn : Nat)
     (hShortfall : buyDelivered < lock.minBuyRequired) :
@@ -1687,7 +1828,12 @@ end Dreggference.VaultInvariants
   Dreggference.VaultInvariants.slash_split_rejects_zero_bps
   Dreggference.VaultInvariants.slash_split_conserves_bond
   Dreggference.VaultInvariants.dispute_lock_blocks_withdrawal
-  Dreggference.VaultInvariants.active_challenge_preserves_total_at_risk
+  Dreggference.VaultInvariants.le_unbondDelay
+  Dreggference.VaultInvariants.no_withdrawal_while_disputed
+  Dreggference.VaultInvariants.withdrawal_after_every_verdict
+  Dreggference.VaultInvariants.withdrawal_after_court_window
+  Dreggference.VaultInvariants.short_delay_empties_bond
+  Dreggference.VaultInvariants.deployed_delay_covers_court
   Dreggference.VaultInvariants.isqrtAux_le_mono
   Dreggference.VaultInvariants.isqrtAux_eq_of_gt
   Dreggference.VaultInvariants.isqrt_mono

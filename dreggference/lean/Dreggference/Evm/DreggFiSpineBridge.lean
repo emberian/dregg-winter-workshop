@@ -3,19 +3,18 @@ import Dreggference.Evm.DreggFiSpineBridgeFaults
 import Dreggference.Evm.Elab
 
 /-!
-# Single-Source `REVIEW_08`-Hardened `DreggFiSpineBridge` (`Dreggference.Evm.DreggFiSpineBridge`)
+# `DreggFiSpineBridge`: the optimistic bridge
 
-Optimistic pure-Keccak spine bridge authored in Lean `EvmDsl` (zero `.sol`, zero `solc`):
-- **C-1** chained adjacent-lane fault court (`DreggFiSpineBridgeFaults`): lane leaves carry
+- A fault court over adjacent chained lanes (`DreggFiSpineBridgeFaults`): lane leaves carry
   `prev/post` state, fault 3's statements root is derived from the lane leaf, fault 4 appends a
   disclosed leaf from the chained (finalized for lane 0) outbox state.
-- **C-2** backing: `assertSpineTip` requires
+- Backing: `assertSpineTip` requires
   `outboxLiability + payoutsTotal + heldChallengeBonds ≤ selfBalance − pendingBond`
   (`pendingBond = msg.value`); payouts are native ETH only.
-- **H-2** no permissionless consumption: `verifyCrossChainFillProof` is a non-consuming view; the
+- Nobody can consume a fill proof: `verifyCrossChainFillProof` is a non-consuming view; the
   origin vault's escrow status is the only replay guard for cross-chain fills, and
   `finalizeOutboxPayout` pays direct (`intentId = 0`) ETH leaves only.
-- **H-3** challenges and answered faults are keyed by `(tipSeq, tipRoot, faultKind, laneIdx)`;
+- Challenges and answered faults are keyed by `(tipSeq, tipRoot, faultKind, laneIdx)`;
   a cancelled tip's open challenges become stale and refundable, never reusable.
 -/
 

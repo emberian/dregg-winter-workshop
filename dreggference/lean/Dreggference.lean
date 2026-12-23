@@ -34,7 +34,8 @@ Kernel-checked models (deployed constants passed as
 theorem inputs) covering the deployed zero-alloc SBF programs:
 - `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`168 B`), `ModelRecord` (`206 B`),
   `Pool5State` (`10,096 B ≤ 10,240 B`), universal `u64` payment split and `10/90` slash
-  conservation (`SLASH_FINDER_BPS = 1000`), advancing-slot unbond non-evasion, and Sybil-capped
+  conservation (`SLASH_FINDER_BPS = 1000`), no withdrawal of stake before every verdict that
+  could reach it, and Sybil-capped
   reputation weight monotonicity, and the no-wash law: credit on settled tab volume capped by
   the captured fee makes every self-dealt (`payer == operator`) tab lose its transaction fee,
   while uncapped credit on a `0%`-fee `$DREGG` tab admits a zero-compute wash trade.
@@ -50,11 +51,10 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   `(worker, receipt_digest)` marker; in the repeated audit game, proportional slashing of a
   shrinking bond stops deterring after finitely many detections, while the `min_operator_bond`
   freeze-until-top-up floor keeps honest play a best response in every subgame.
-- `Dreggference.ColDispute`: multi-width (`K ∈ {5120, 6144, 10240, 17408}`) `PTJ1`/`PTC1`
-  exact `i64` inner-product soundness, collision-extracting honest-worker framing immunity
-  (`ExplicitHashCollisionExtracted`), 2-round `(Coarse, Fine)` `Dispute58` over `Q_STREAM`
-  (`reduce_q58_u128` overflow freedom), `Ed448` equivocation / computational-fault slashing
-  soundness vs single-sig self-slashing floor, and `dark-pouw/kron-projection/v1` rank soundness.
+- `Dreggference.ColDispute`: the column court. Its inner product fits `i64` at the four deployed
+  widths; in the two-round court over `Q_STREAM` a false claim is slashed whatever the worker posts
+  and a true one is exonerated whatever the challenger picks; the bisection court over a committed
+  trace; what an accepted `Ed448` submission shows; `dark-pouw/kron-projection/v1` rank bounds.
 - `Dreggference.ZkPoolSpend`: zero-oracle `DRGPVLT4` pool spend gate (`PQVERF02` receipt from
   pinned `dsig-solana-sbf`), cross-program/claim replay rejection, single-use nullifiers, and
   lamport liability conservation.

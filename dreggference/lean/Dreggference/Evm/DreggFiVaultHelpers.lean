@@ -115,8 +115,8 @@ def vWithOuterMutex (body : EvmStmt) : EvmStmt :=
     tstore (pushNat vTSlotOuterMutex) (pushNat 0)
   ]
 
-/-- Inner EIP-1153 `TSTORE` non-reentrant wrapper for `flashSettleCoReceiptFill` (`TSLOT_SETTLE_MUTEX = 2`).
-    Closes `REVIEW_08` **M-5** so ERC-20/ERC-777 `transferFrom` hooks cannot re-enter settlement! -/
+/-- The settlement's own transient guard (`TSLOT_SETTLE_MUTEX = 2`): a token's `transferFrom` hook cannot
+call `flashSettleCoReceiptFill` again. -/
 def vWithSettleMutex (body : EvmStmt) : EvmStmt :=
   seqList [
     require (eIsZero (eTload (pushNat vTSlotSettleMutex))) "FlashLockNotOpen()",

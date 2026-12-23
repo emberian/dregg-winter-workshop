@@ -2,17 +2,16 @@
 import Dreggference.Evm.Elab
 
 /-!
-# Single-Source Pure-Keccak Post-Quantum Receipt Verifier (`Dreggference.Evm.KeccakReceiptVerifier`)
+# A verifier of receipts admitted by batch
 
-Authors `KeccakReceiptVerifier` single-source in the Lean 4 structured `Elab` / `EvmDsl` frontend
-(zero `.sol`, zero `solc`, zero raw scratch-slot numbering), verifying domain-separated Keccak-256
-Merkle inclusion of `(vkDigest, statementsRoot)` into a registrar-admitted batch root
-(`DRGFI/PQVERF02/{LEAF,NODE}/v1`).
+`KeccakReceiptVerifier` accepts `(vkDigest, statementsRoot)` when a Keccak-256 Merkle path places it
+in a batch root that the registrar has registered (domains `DRGFI/PQVERF02/{LEAF,NODE}/v1`).
 
-## Storage Layout
-- Slot `0`: `initialized` (`0` = uninitialized, `1` = initialized once via `initialize(address)`)
-- Slot `1`: `registrar` (`160`-bit authorized registrar address)
-- Mapping `2`: `registeredBatchRoots[batchRoot]` (`keccak256(batchRoot || 2)` -> `0` or `1`)
+## Storage
+
+- Slot 0: `initialized`, set once by `initialize(address)`
+- Slot 1: `registrar`
+- Mapping 2: `registeredBatchRoots[batchRoot]`, at `keccak256(batchRoot || 2)`, 0 or 1
 -/
 
 namespace Dreggference.Evm

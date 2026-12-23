@@ -2,18 +2,16 @@
 import Dreggference.Evm.CompileSoundSteps
 
 /-!
-# End-to-End Compiler Soundness Directly Against `emberian/jaune` (`Dreggference.Evm.CompileSound`)
+# The compiler is correct over Jaune
 
-Proves that every `EvmProg` accepted by `EvmProg.compile` executes in `emberian/jaune`'s real
-EEST-verified EVM semantics (`Jaune.Frame.run` and `Jaune.settle`) with **exact settled-result
-equality (`=`)** against the structured operational evaluator `EvmProg.eval`:
-- `emitStmt_correct_jaune`: fuel-free big-step simulation over `Jaune.Frame.run` for every
-  structured construct (`skip`, `prim` across all 6 `Jaune.Family` rows + multi-frame
-  `CALL`/`STATICCALL`, `halt`, `seq`, `ifNz`, `whileNz`, `callFn`).
-- `evmCompile_sound_jaune_exit`: `ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s)`.
-- `evmCompile_sound_jaune`: exact propositional equality
-  `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (prog.eval f.message.context s >>= Jaune.settle f)`.
-- Zero homemade EVM opcode semantics, zero unproved bridge assumptions, standard axioms only.
+For a program that `EvmProg.compile` accepts, running its bytes in Jaune gives the result of
+`EvmProg.eval`:
+
+* `emitStmt_correct_jaune`: the simulation, by induction on the statement, without fuel. It covers
+  every construct (`skip`, `prim` with all six instruction families and `CALL`/`STATICCALL` into
+  other frames, `halt`, `seq`, `ifNz`, `whileNz`, `callFn`).
+* `evmCompile_sound_jaune_exit`: `ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s)`.
+* `evmCompile_sound_jaune`: after `Jaune.settle f` the two results are equal.
 -/
 
 namespace Dreggference.Evm
@@ -118,11 +116,10 @@ private theorem wfCode_emitStmt_of_check {fnOffsets : Array Nat} {rank h : Nat}
     wfCode (emitStmt fnOffsets stmt pc) = true :=
   emitStmt_wfCode fnOffsets stmt h out hChk pc
 
-/-- **Main Inductive Compiler Soundness Theorem (Direct Against `Jaune.Frame.run`):**
-    For every well-checked statement `stmt` laid out at `basePc` in `ctx.code` alongside valid
-    subroutines `FnsAt ctx.code fns fnOffsets rank`, executing `Jaune.Frame.run` from `basePc`
-    simulates `evalStmt fns ctx rank stmt below.length` with exact gas, memory, world, substate,
-    trail, and multi-frame child execution. -/
+/-- A checked statement `stmt` laid out at `basePc`, beside its subroutines
+(`FnsAt ctx.code fns fnOffsets rank`), runs in Jaune from `basePc` as
+`evalStmt fns ctx rank stmt below.length` says, including gas, memory, world, substate, trail and
+child frames. -/
 theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx : Jaune.CallContext) :
     ∀ (rank : Nat), FnsAt ctx.code fns fnOffsets rank →
     ∀ (stmt : EvmStmt) (hIn : Nat) (out : Option Nat),
@@ -1098,7 +1095,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                     rfl
       · simp [hLtRank] at hChk
 
-/-! ## 3. Master Program-Level Soundness Theorems Against `Jaune` -/
+/-! ## 3. Programs -/
 
 /-- **Raw Exit Compiler Soundness Against `emberian/jaune`:**
     Running the compiled bytecode from `pc = 0` inside `Jaune.Frame.run` produces an observably
@@ -1147,9 +1144,7 @@ theorem evmCompile_sound_jaune_exit (prog : EvmProg) (code : ByteArray)
     rw [jaune_run_at_haltOp hStopAt']
     exact ExitObsEq.refl _
 
-/-- **Exact Settled-Result Compiler Soundness (`=`) Against `emberian/jaune`:**
-    Running the compiled bytecode from `pc = 0` inside `Jaune.Frame.run` and settling via
-    `Jaune.settle` is **propositionally equal (`=`)** to settling `prog.eval`! -/
+/-- Running the compiled bytes from `pc = 0` and settling equals settling `prog.eval`. -/
 theorem evmCompile_sound_jaune (prog : EvmProg) (code : ByteArray)
     (hComp : prog.compile = .ok code) (f : Jaune.Frame)
     (hCode : f.message.context.code = code)
@@ -1158,10 +1153,8 @@ theorem evmCompile_sound_jaune (prog : EvmProg) (code : ByteArray)
       (prog.eval f.message.context s >>= Jaune.settle f) :=
   (evmCompile_sound_jaune_exit prog code hComp f.message.context hCode s hEmpty).settle_eq f
 
-/-- **Full Message-Call Entry Soundness Against `Jaune.enter` + `Jaune.Frame.run` + `Jaune.settle`:**
-    Whenever `Jaune.enter f = .run r` enters a compiled contract frame, `r.pc = 0` and
-    `r.state.machine.stack = []` automatically, so settling `Jaune.Frame.run r` equals settling
-    `prog.eval r.context r.state` with zero side conditions on stack or PC! -/
+/-- The same from a message call: `Jaune.enter` starts a frame at `pc = 0` with an empty stack, so no
+hypothesis on either is left. -/
 theorem evmCompile_sound_jaune_entered (prog : EvmProg) (code : ByteArray)
     (hComp : prog.compile = .ok code) (f : Jaune.Frame) (r : Jaune.Frame.Running)
     (hEnter : Jaune.enter f = .run r) (hCode : f.message.context.code = code) :
@@ -1186,7 +1179,7 @@ theorem evmCompile_sound_jaune_entered (prog : EvmProg) (code : ByteArray)
   subst hPc; subst hCtx
   exact evmCompile_sound_jaune prog code hComp f hCode st hStk
 
-/-! ## 4. Kernel-Checked Non-Vacuity Tooth on Real `Jaune.Frame.run` -/
+/-! ## 4. One program run by the kernel -/
 
 /-- Smoke-test program exercising `callFn`, `whileNz`, `ifNz`, EIP-1153 `TSTORE`/`TLOAD`,
     `MSTORE`, `KECCAK256`, and `RETURN` in one compiled bytecode artifact:
@@ -2118,14 +2111,9 @@ private theorem smokeProg_eval_concrete (code : ByteArray) :
     exact hTail
   rw [hMain]
 
-/-- **Concrete Behavioral Non-Vacuity Tooth (`jaune_compiled_tstore_loop_tooth`, `W5_08 #7`):**
-    1. Compiling `smokeProg` (exercising `callFn`, `whileNz`, `ifNz`, EIP-1153 `TSTORE`/`TLOAD`,
-       `MSTORE`, `KECCAK256`, and `RETURN`) succeeds and produces real non-empty Osaka bytecode `code`;
-    2. Running the actual compiled bytecode in `Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩`
-       exits cleanly with `.ok (.finished smokeExpectedDigest sOut)` — returning the EXACT 32-byte
-       `keccak256(abi.encode(6))` digest (`smokeExpectedDigest`) with strictly positive remaining gas
-       `sOut.machine.gasLeft > 0` (NOT a revert, NOT OOG, NOT self-agreement on a bug!);
-    3. Generic compiler refinement holds on every frame. -/
+/-- `smokeProg` (a subroutine call, a loop, a conditional, transient storage, memory, `KECCAK256`,
+`RETURN`) compiles, and its bytes run in `Jaune.Frame.run` to a normal finish with the digest
+`smokeExpectedDigest` and gas left. -/
 theorem jaune_compiled_tstore_loop_tooth :
     ∃ code : ByteArray,
       smokeProg.compile = .ok code ∧

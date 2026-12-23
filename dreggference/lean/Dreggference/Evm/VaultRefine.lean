@@ -11,13 +11,13 @@ import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 
 /-!
-# DreggFi EVM Artifacts: Direct `emberian/jaune` Refinement & Tactic-Driven Contract Proofs
+# The DreggFi contracts: refinement and guard proofs
 
-`dreggFiArtifacts` lists every single-source DreggFi EVM contract (`KeccakReceiptVerifier`,
+`dreggFiArtifacts` lists the DreggFi contracts (`KeccakReceiptVerifier`,
 `DreggFiVault`, `DreggFiSpineBridge`). `emit-dreggfi-evm` (`Dreggference.Evm.EmitMain`) writes
 `<name>.bin` only when `EvmProg.compile prog` returns `.ok code`, and writes exactly that `code`.
 
-## Direct `Jaune` Refinement (Zero Homemade EVM Semantics)
+## Refinement
 - `dreggFiArtifacts_refine_exit`: `ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s)`
 - `dreggFiArtifacts_refine`: exact settled equality
   `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (prog.eval f.message.context s >>= Jaune.settle f)`
@@ -170,7 +170,7 @@ theorem krvVerifyReceipt_worldPure (ctx : Jaune.CallContext) :
   unfold krvVerifyReceipt krvReceiptLeafM krvReceiptNodeM
   evm_frame
 
-/-- `eSpendStatementsRootAt4` is strictly world-pure (zero storage or transient writes). -/
+/-- `eSpendStatementsRootAt4` leaves the world as it was. -/
 theorem spendStatementsRoot_worldPure (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) :
     EvmWorldPure fns ctx rank hidden eSpendStatementsRootAt4 := by
@@ -213,32 +213,32 @@ theorem bridgeInitialize_tstoragePure (fns : Array EvmFn) (ctx : Jaune.CallConte
 
 /-! ## 3. `evm_vcgen` Non-Payable & EIP-1153 Reentrancy Guard Proofs -/
 
-/-- `KeccakReceiptVerifier.initialize` unconditionally reverts/halts whenever `msg.value ≠ 0`. -/
+/-- `KeccakReceiptVerifier.initialize` reverts or halts when `msg.value ≠ 0`. -/
 theorem krvInitialize_reverts_on_value (ctx : Jaune.CallContext) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen #[] ctx 0 0 (fun _ => True) IsRevertOrHalt krvInitialize := by
   unfold krvInitialize
   evm_vcgen
 
-/-- `KeccakReceiptVerifier.registerBatchRoot` unconditionally reverts/halts whenever `msg.value ≠ 0`. -/
+/-- `KeccakReceiptVerifier.registerBatchRoot` reverts or halts when `msg.value ≠ 0`. -/
 theorem krvRegisterBatchRoot_reverts_on_value (ctx : Jaune.CallContext) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen #[] ctx 0 0 (fun _ => True) IsRevertOrHalt krvRegisterBatchRoot := by
   unfold krvRegisterBatchRoot
   evm_vcgen
 
-/-- `KeccakReceiptVerifier.verifyReceipt` unconditionally reverts/halts whenever `msg.value ≠ 0`. -/
+/-- `KeccakReceiptVerifier.verifyReceipt` reverts or halts when `msg.value ≠ 0`. -/
 theorem krvVerifyReceipt_reverts_on_value (ctx : Jaune.CallContext) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen #[] ctx 0 0 (fun _ => True) IsRevertOrHalt krvVerifyReceipt := by
   unfold krvVerifyReceipt krvReceiptLeafM krvReceiptNodeM
   evm_vcgen
 
-/-- `DreggFiVault.initialize` unconditionally reverts/halts whenever `msg.value ≠ 0`. -/
+/-- `DreggFiVault.initialize` reverts or halts when `msg.value ≠ 0`. -/
 theorem vaultInitialize_reverts_on_value (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen fns ctx rank hidden (fun _ => True) IsRevertOrHalt vaultInitialize := by
   unfold vaultInitialize
   evm_vcgen
 
-/-- `DreggFiSpineBridge.initialize` unconditionally reverts/halts whenever `msg.value ≠ 0`. -/
+/-- `DreggFiSpineBridge.initialize` reverts or halts when `msg.value ≠ 0`. -/
 theorem bridgeInitialize_reverts_on_value (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (hVal : ctx.value ≠ 0) :
     EvmHaltsWhen fns ctx rank hidden (fun _ => True) IsRevertOrHalt bridgeInitialize := by
@@ -246,7 +246,7 @@ theorem bridgeInitialize_reverts_on_value (fns : Array EvmFn) (ctx : Jaune.CallC
   evm_vcgen
 
 /-- Re-entering `vAcquireOuterMutex` while transient slot `vTSlotOuterMutex` (`1`) is non-zero
-    unconditionally reverts/halts directly under `Jaune` EIP-1153 `TLOAD` semantics. -/
+    reverts or halts. -/
 theorem vAcquireOuterMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) :
     EvmHaltsWhen fns ctx rank hidden
@@ -256,7 +256,7 @@ theorem vAcquireOuterMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaun
   unfold vAcquireOuterMutex
   evm_vcgen
 
-/-- Any entrypoint body guarded by `vWithOuterMutex` unconditionally reverts/halts on re-entry. -/
+/-- Any entrypoint body guarded by `vWithOuterMutex` reverts or halts on re-entry. -/
 theorem vWithOuterMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (body : EvmStmt) :
     EvmHaltsWhen fns ctx rank hidden
@@ -266,7 +266,7 @@ theorem vWithOuterMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaune.C
   unfold vWithOuterMutex
   evm_vcgen
 
-/-- Any entrypoint body guarded by `vWithSettleMutex` unconditionally reverts/halts on re-entry. -/
+/-- Any entrypoint body guarded by `vWithSettleMutex` reverts or halts on re-entry. -/
 theorem vWithSettleMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) (body : EvmStmt) :
     EvmHaltsWhen fns ctx rank hidden
