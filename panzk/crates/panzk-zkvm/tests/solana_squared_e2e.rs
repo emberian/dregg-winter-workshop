@@ -1948,9 +1948,9 @@ fn l1_takes_in_a_deposit_made_to_be_in_the_way() {
     assert_eq!(b.ledger().get(&root_of(&bob)).unwrap().holds(), [(NATIVE, 3_000_000)]);
 
     // The same queue taken in by a proof, in the room that has every kind of item.
-    let (counts, programs) = room::<BinExt>("open");
+    let (counts, programs) = room("open");
     let paid = [(root_of(&squat), 2_000_000)];
-    let (proof, after) = b.prove_l1(&counts, [5; 32]).unwrap();
+    let (proof, after) = b.prove_l1(Opening1::EVERYDAY, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
@@ -1975,9 +1975,8 @@ use dsig_solana_wire::semvm::machine::{self, Refused as Unchecked, k as key_word
 use dsig_solana_wire::semvm::settle;
 use dsig_solana_wire::wire;
 use dsig_binfield::BinTarget;
-use dsig_binfield::BinExt192;
-use panzk_zkvm::sem_vm::{ChainOpening, SemField};
-use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, Programs as RoomPrograms, ROOMS, room_dir};
+use panzk_zkvm::sem_vm::ChainOpening;
+use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, Programs as RoomPrograms, ROOMS};
 
 /// What a call that checks spends, by its count; what its transaction may use, by the validator's.
 const CRANK: u32 = 1_350_000;
@@ -2030,14 +2029,14 @@ fn rooms_at() -> std::path::PathBuf {
     std::env::var_os("SSQ_L1_DIR").map_or_else(|| root().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), Into::into)
 }
 
-/// What the keys of the room `name` over `E` are made of.
-fn room_programs<E: SemField>(name: &str) -> RoomPrograms {
-    RoomPrograms::read::<E>(&rooms_at(), name).unwrap()
+/// What the keys of the room `name` are made of.
+fn room_programs(name: &str) -> RoomPrograms {
+    RoomPrograms::read(&rooms_at(), name).unwrap()
 }
 
-/// The counts of the room `name`, and what the keys of its proofs over `E` are made of.
-fn room<E: SemField>(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, RoomPrograms) {
-    (ROOMS.iter().find(|r| r.0 == name).unwrap().1.counts().unwrap(), room_programs::<E>(name))
+/// The counts of the room `name`, and what the keys of its proofs are made of.
+fn room(name: &str) -> (panzk_zkvm::sem_vm::SemTileCounts, RoomPrograms) {
+    (ROOMS.iter().find(|r| r.0 == name).unwrap().1.counts().unwrap(), room_programs(name))
 }
 
 /// One bit of a word changed, and the grinding done again: a proof whose transcript a verifier follows up to what the word says.
@@ -2075,7 +2074,7 @@ fn changed(key: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
 
 impl L1 {
     /// Seal the key of `proof`'s room, and the rows it names unless they are there.
-    fn seal<E: SemField>(&mut self, proof: &L1Proof<E>, programs: &RoomPrograms) -> L1Key {
+    fn seal(&mut self, proof: &L1Proof, programs: &RoomPrograms) -> L1Key {
         self.seal_key(proof.key(programs).unwrap(), &programs.book)
     }
 
@@ -2258,29 +2257,24 @@ struct Cost {
 /// Prove the batch `pairs` describes (a number of transfers and payments, or the hundred actions) in the room `name` with `opening`,
 /// have L1 check the proof and settle the batch by it. With `run`, also what running the same batch on L1 costs.
 fn settle_by_proof(name: &str, pairs: Option<usize>, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
-    settle_by_proof_in::<BinExt>(name, pairs, opening, run)
-}
-
-/// [`settle_by_proof`] with a proof over the challenge field `E`, checked by the key of that field's programs.
-fn settle_by_proof_in<E: SemField>(name: &str, pairs: Option<usize>, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let p = match pairs {
         Some(n) => paid(&mut c, n, bob),
         None => hundred(&mut c, bob),
     };
-    settle_paid::<E>(name, &c, 1 + pairs.map_or(99, |n| 2 * n), p, opening, run)
+    settle_paid(name, &c, 1 + pairs.map_or(99, |n| 2 * n), p, opening, run)
 }
 
 /// Prove the batch `p` of `actions` actions of a ledger like `c`, whose exits are all to bob, and settle it by the proof.
-fn settle_paid<E: SemField>(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
+fn settle_paid(name: &str, c: &Child, actions: usize, p: Paid, opening: Opening1, run: bool) -> (Cost, Option<Cost>) {
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let genesis = step_ledger(solana_key(&vault.to_bytes())).ledger;
-    let (counts, programs) = room::<E>(name);
+    let (counts, programs) = room(name);
     let Paid { batch, deposits, exits } = p;
     let items = batch.l1_items(PAIRS).unwrap();
     let t = Instant::now();
-    let (proof, after) = batch.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap();
+    let (proof, after) = batch.prove_l1(opening, &counts, [5; 32]).unwrap();
     let proved = t.elapsed();
     let words = proof.words().unwrap();
     // The key names the vault, so it is made before there is one.
@@ -2305,10 +2299,9 @@ fn settle_paid<E: SemField>(name: &str, c: &Child, actions: usize, p: Paid, open
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
     let cost = Cost { units: opened.units + checked.units + told.units + settled.units, transactions: opened.calls + checked.calls + told.calls + 1, bytes: 8 * words.len() };
     println!(
-        "{name} room, {actions} actions, {:?} at 2^-{} over {} words: proved in {proved:?}; {} queries, {} bytes of proof; written and checked in {} calls, {} units ({program} in the program, {weight} in the ring switch's weight, {openings} in the openings), at most {}; told in {}, settled in {}: {} units, {} transactions. Key: {} bytes, {} transactions once",
+        "{name} room, {actions} actions, {:?} at 2^-{}: proved in {proved:?}; {} queries, {} bytes of proof; written and checked in {} calls, {} units ({program} in the program, {weight} in the ring switch's weight, {openings} in the openings), at most {}; told in {}, settled in {}: {} units, {} transactions. Key: {} bytes, {} transactions once",
         opening.target,
         opening.shape.log_inv_rate,
-        key.words[key_word::LIMBS],
         key.words[key_word::QUERIES],
         cost.bytes,
         checked.calls,
@@ -2392,9 +2385,9 @@ fn a_check_pays_who_carried_it() {
     let vault = L1::vault_address();
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = c.ledger.clone();
-    let (counts, programs) = room::<BinExt>("large");
+    let (counts, programs) = room("large");
     let Paid { batch, deposits, exits } = paid(&mut c, 2, l1::SETTLER);
-    let (proof, after) = batch.prove_l1_in::<BinExt>(Opening1::EVERYDAY, &counts, [5; 32]).unwrap();
+    let (proof, after) = batch.prove_l1(Opening1::EVERYDAY, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
@@ -2548,69 +2541,36 @@ fn l1_checks_the_proof_of_a_hundred_actions() {
     let (common, _) = settle_by_proof("huge", None, Opening1::COMMON, false);
     // A code of lower rate has fewer queries, and its prover a longer codeword: 2^-5 is what this room's fits in 14 GB.
     let (steep, _) = settle_by_proof("huge", None, at(5), false);
-    settle_by_proof("large", Some(10), at(6), false);
-    settle_by_proof("small", Some(1), Opening1::COMMON, false);
-    settle_by_proof("small", Some(1), at(6), false);
     let ran = ran.unwrap();
     assert!(4 * plain.units < ran.units && 4 * plain.transactions < ran.transactions);
     assert!(steep.units < common.units && common.units < plain.units && steep.transactions < common.transactions);
 }
 
-/// L1 checks and settles by a proof over `GF(2^192)` at the Common128 target, whose values are three words: in the small room and
-/// in the large, at rates `2^-4` and `2^-6`, and in the room of every kind of item. It takes fewer transactions and fewer units
-/// than the proof of the same batch over `GF(2^320)` at the same opening.
+/// At the Common128 target L1 settles in the small room and in the large, at rates `2^-4` and `2^-6`, and in the room of every kind of
+/// item. The lower rate takes fewer transactions and fewer bytes.
 #[test]
-fn l1_checks_the_proof_of_a_batch_over_192_bits() {
+fn l1_checks_the_proof_at_each_rate() {
     let at = |log_inv_rate| Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
-    let (few, _) = settle_by_proof_in::<BinExt192>("small", Some(1), Opening1::COMMON, false);
-    settle_by_proof_in::<BinExt192>("small", Some(1), at(6), false);
-    let (some, _) = settle_by_proof_in::<BinExt192>("large", Some(1), Opening1::COMMON, false);
-    let (many, _) = settle_by_proof_in::<BinExt192>("large", Some(10), Opening1::COMMON, false);
-    let (steep, _) = settle_by_proof_in::<BinExt192>("large", Some(10), at(6), false);
-    settle_by_proof_in::<BinExt192>("open", Some(10), at(6), false);
-    let (wide, _) = settle_by_proof("large", Some(10), Opening1::COMMON, false);
-    let (wide_steep, _) = settle_by_proof("large", Some(10), at(6), false);
+    let (few, _) = settle_by_proof("small", Some(1), Opening1::COMMON, false);
+    settle_by_proof("small", Some(1), at(6), false);
+    let (some, _) = settle_by_proof("large", Some(1), Opening1::COMMON, false);
+    let (many, _) = settle_by_proof("large", Some(10), Opening1::COMMON, false);
+    let (steep, _) = settle_by_proof("large", Some(10), at(6), false);
+    settle_by_proof("open", Some(10), at(6), false);
     assert!(few.units < some.units && many.units.abs_diff(some.units) < some.units / 20);
-    assert!(many.units < wide.units && many.transactions < wide.transactions && many.bytes < wide.bytes);
-    assert!(steep.units < wide_steep.units && steep.transactions < wide_steep.transactions && steep.bytes < wide_steep.bytes);
     assert!(steep.transactions < many.transactions && steep.bytes < many.bytes);
-}
-
-/// A hundred actions in one batch, proved over `GF(2^192)` at the Common128 target and checked on L1, at rates `2^-4` and `2^-5`
-/// (the lowest whose codeword fits the memory a test has), beside the same over `GF(2^320)`.
-#[test]
-#[ignore = "proves a hundred actions four times"]
-fn l1_checks_the_proof_of_a_hundred_actions_over_192_bits() {
-    let at = |log_inv_rate| Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
-    let (common, _) = settle_by_proof_in::<BinExt192>("huge", None, Opening1::COMMON, false);
-    let (steep, _) = settle_by_proof_in::<BinExt192>("huge", None, at(5), false);
-    let (wide, _) = settle_by_proof("huge", None, Opening1::COMMON, false);
-    let (wide_steep, _) = settle_by_proof("huge", None, at(5), false);
-    assert!(common.units < wide.units && common.transactions < wide.transactions && common.bytes < wide.bytes);
-    assert!(steep.units < wide_steep.units && steep.transactions < wide_steep.transactions && steep.bytes < wide_steep.bytes);
-    assert!(steep.transactions < common.transactions);
 }
 
 /// L1 refuses a proof with a word changed, wherever the word is, though the prover grinds for its change; and with a good proof, a
 /// header that says anything else, whoever signs it.
 #[test]
 fn l1_refuses_a_changed_proof_and_a_false_header() {
-    refuses_a_changed_proof_and_a_false_header::<BinExt>(Opening1::EVERYDAY);
-}
-
-/// The same of a proof over `GF(2^192)` at the Common128 target.
-#[test]
-fn l1_refuses_a_changed_proof_over_192_bits_and_a_false_header() {
-    refuses_a_changed_proof_and_a_false_header::<BinExt192>(Opening1::COMMON);
-}
-
-fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     let (vault, bob, thief) = (L1::vault_address(), addr(&users().bob), [0x7E; 32]);
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = c.ledger.clone();
-    let (counts, programs) = room::<E>("small");
+    let (counts, programs) = room("small");
     let Paid { batch, deposits, exits } = paid(&mut c, 1, bob);
-    let (proof, after) = batch.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap();
+    let (proof, after) = batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     // A second key the vault names, which nobody has.
@@ -2621,7 +2581,7 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     let key = l.seal(&proof, &programs);
 
     // Where each part of the transcript starts, from the shape the key's programs are of: its header is of other words.
-    let cursors = std::fs::read_to_string(rooms_at().join(room_dir::<E>("small")).join("cursors.txt")).unwrap();
+    let cursors = std::fs::read_to_string(rooms_at().join("small/cursors.txt")).unwrap();
     let starts: Vec<(&str, usize)> = cursors.lines().filter(|l| !l.starts_with('#')).map(|l| (l.split(' ').next().unwrap(), l.split(' ').nth(1).unwrap().parse().unwrap())).collect();
     let header = key.words[key_word::HEADER] as usize;
     let part = |name: &str, more: usize| header + starts.iter().find(|s| s.0 == name).unwrap().1 - starts[0].1 + more;
@@ -2633,7 +2593,7 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
         ("a pointer link", part("arena_link", 40), program),
         ("the adjacent link", part("adjacent_link", 30), program),
         ("the wiring", part("wiring", 300), program),
-        ("the opening's sum-check", part("opening_start", E::WORDS * 64 + 3), program),
+        ("the opening's sum-check", part("opening_start", machine::LIMBS * 64 + 3), program),
         ("a committed fiber", absorbed + 77, tree),
         ("a sibling of the last tree", words.len() - 2, tree),
         ("the root after", statement + 11, program),
@@ -2729,12 +2689,12 @@ fn refuses_a_changed_proof_and_a_false_header<E: SemField>(opening: Opening1) {
     assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[check])), DENIED);
 }
 
-/// A key of `limbs` words a value whose program is `ops`, after the lists `lists`, on one turn of the transcript that takes `absorbed` words and draws
+/// A key whose program is `ops`, after the lists `lists`, on one turn of the transcript that takes `absorbed` words and draws
 /// `draws`, and a second that waits for one word more: the program ends waiting for it.
-fn priced_key(limbs: usize, lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
+fn priced_key(lists: &[u16], ops: &[u16], absorbed: usize, draws: usize, scalars: &[u64]) -> Vec<u64> {
     use dsig_solana_wire::semvm::key;
     let mut k = vec![0u64; key_word::LEN];
-    (k[key_word::MAGIC], k[key_word::LIMBS], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, limbs as u64, absorbed as u64 + 1, draws as u64, 3_000);
+    (k[key_word::MAGIC], k[key_word::ABSORBED], k[key_word::DRAWS], k[key_word::REGS]) = (machine::KEY_MAGIC, absorbed as u64 + 1, draws as u64, 3_000);
     let mut table = |at: usize, words: Vec<u64>| {
         k[at] = k.len() as u64;
         k.extend(words);
@@ -2743,7 +2703,7 @@ fn priced_key(limbs: usize, lists: &[u16], ops: &[u16], absorbed: usize, draws: 
     table(key_word::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(key_word::TURNS, key::packed(&[[absorbed as u64, draws as u64], [1, 0]]));
     table(key_word::SCALARS, scalars.iter().map(|x| key::scalar(*x)).collect());
-    let (x, y) = key::ring_tables(limbs);
+    let (x, y) = key::ring_tables();
     table(key_word::FROB_X, x);
     table(key_word::FROB_Y, y);
     (k[key_word::OPS + 1], k[key_word::TURNS + 1], k[key_word::SCALARS + 1]) = (ops.len() as u64, 2, scalars.len() as u64);
@@ -2753,8 +2713,8 @@ fn priced_key(limbs: usize, lists: &[u16], ops: &[u16], absorbed: usize, draws: 
     k
 }
 
-/// The machine counts what it spends by its own prices, and a transaction's limit is the validator's count. For each kind of work,
-/// in both fields: the program computes there what the machine computes here, no call takes more units than the machine was given for it, and what the prices leave unused is said.
+/// The machine counts what it spends by its own prices, and a transaction's limit is the validator's count. For each kind of work
+/// the program computes there what the machine computes here, no call takes more units than the machine was given for it, and what the prices leave unused is said.
 #[test]
 fn the_prices_of_a_check_cover_what_l1_counts() {
     use machine::op;
@@ -2781,94 +2741,92 @@ fn the_prices_of_a_check_cover_what_l1_counts() {
         Some(is)
     }).flatten().chain([1 << 8, 7967]));
     lists.extend((0..33u16).map(|i| i * 5));
-    for limbs in [3usize, 5] {
-        let d = limbs as u16;
-        // Registers 0..12 are drawn values; a value read is the next of the absorbed.
-        let drawn: Vec<u16> = (0..12).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i, d * i]).collect();
-        // The variables of the larger rooms' tables, and of the largest.
-        let (n, most) = (22u16, 28u16);
-        // The table of ten of them, then a region's places.
-        let (table, places) = ([op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0], [op::PLACES as u16, 1_200, 500, 100, 10, 11]);
-        let work: [(&str, Vec<u16>, usize); 19] = [
-            ("two tables of ten variables", [table, table].concat(), 0),
-            ("a table and the weights of 1,500 places", [&table[..], &places].concat(), 0),
-            ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * limbs),
-            ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * limbs),
-            ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * limbs),
-            ("the rows of a region", [&table[..], &places, &[op::CONSTANTS as u16, 50, 0, 1_200, 100, op::ROWS as u16, 51, 1, 1_200, 100, 0]].concat(), 0),
-            ("4 sums of 400 values by powers", [&table[..], &[op::HORNER as u16, 50, 400, 100, 1].repeat(4)].concat(), 0),
-            ("400 values scaled, 4 times", [&table[..], &[op::SCALE as u16, 1_200, 400, 100, 1].repeat(4)].concat(), 0),
-            ("4 times 400 products of two rows", [&table[..], &[op::INNER as u16, 50, 400, 100, 600].repeat(4)].concat(), 0),
-            (
-                "products of runs, gathered and by themselves",
-                (0..100)
-                    .flat_map(|i| {
-                        let runs = [op::PROD as u16 | 3 << 8, 50, 5 << 13, 6, 6 << 13, 0xC000, i % 8, 9];
-                        let gather = [op::GATHER as u16 | 4 << 8, 51, 0, machine::NONE, 5, 6, 7, 8];
-                        [&runs[..], &gather, &[op::DOT as u16 | 2 << 8, 1, 52, 1, 2, 3, 4, 5]].concat()
-                    })
-                    .collect(),
-                0,
-            ),
-            ("300 indices from two tables", [&table[..], &[op::INDEX as u16 | 4 << 8, 1_200, 300, 1, 100, 200].repeat(4)].concat(), 0),
-            (
-                "a layout's selectors and the weights of eight claims",
-                [&table[..], &[op::SELECTORS as u16 | 22 << 8, 1_200, 200, blocks, 100], &[op::TILING as u16 | 27 << 8, 50, tiling, 200, 300, 1_200].repeat(8)].concat(),
-                0,
-            ),
-            ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
-            ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
-            (
-                "300 sums of 6 values, 4 products of sums of two and 2 by the base field",
-                (0..300)
-                    .flat_map(|i| {
-                        let r = |j: u16| (i + j) % 8;
-                        let product = |j: u16| [2 | 2 << 8, r(j), r(j + 1), r(j + 2), r(j + 3)];
-                        [op::SUM as u16 | 6 << 8, 4 | 2 << 8, 8 + i % 8, r(0), r(1), r(2), r(3), r(4), r(5)].into_iter().chain((0..4).flat_map(product)).chain([0, r(6), 1, r(7)]).collect::<Vec<_>>()
-                    })
-                    .collect(),
-                0,
-            ),
-            ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16 | 1 << 8, 8 + i % 8, d * i]).collect(), 3000 * limbs),
-            ("the ring switch's weight at 22 variables", [op::FROB as u16 | n << 8, 40, 0].into_iter().chain((0..2 * n).map(|i| 1 + i % 7)).collect(), 0),
-            ("the ring switch's weight at 28 variables", [op::FROB as u16 | most << 8, 40, 0].into_iter().chain((0..2 * most).map(|i| 1 + i % 7)).collect(), 0),
-            ("the ring switch's sum", vec![op::RING as u16, 40, 0, 0], 64 * limbs),
-        ];
-        let scalars: Vec<u64> = (1..24u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
-        for (what, ops, absorbed) in work {
-            let mut key = priced_key(limbs, &lists, &[drawn.clone(), ops].concat(), absorbed, 12 * limbs, &scalars);
-            key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
-            let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
-            // By the machine's prices.
-            let states = machine::state_words(&key).unwrap();
-            let mut account = vec![0; states + proof.len()];
-            (account[machine::c::MAGIC], account[machine::c::PHASE], account[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, proof.len() as u64);
-            account[states..].copy_from_slice(&proof);
-            account[machine::c::ABSORBED] = key[key_word::ABSORBED];
-            let mut priced = Vec::new();
-            loop {
-                let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, absorbed as u64).unwrap();
-                assert!(!done);
-                if left == CRANK as u64 - machine::price::CALL {
-                    break;
-                }
-                priced.push(CRANK as u64 - left);
+    let d = machine::LIMBS as u16;
+    // Registers 0..12 are drawn values; a value read is the next of the absorbed.
+    let drawn: Vec<u16> = (0..12).flat_map(|i| [op::DRAWN as u16 | 1 << 8, i, d * i]).collect();
+    // The variables of the larger rooms' tables, and of the largest.
+    let (n, most) = (22u16, 28u16);
+    // The table of ten of them, then a region's places.
+    let (table, places) = ([op::TABLE as u16 | 10 << 8, 100, 1 << 10, 0], [op::PLACES as u16, 1_200, 500, 100, 10, 11]);
+    let work: [(&str, Vec<u16>, usize); 19] = [
+        ("two tables of ten variables", [table, table].concat(), 0),
+        ("a table and the weights of 1,500 places", [&table[..], &places].concat(), 0),
+        ("96 rounds of degree 2", (0..8).flat_map(|i| [op::ROUNDS as u16 | 2 << 8, 100, 12, 0, i * 24 * d, 0, 0]).collect(), 192 * machine::LIMBS),
+        ("48 rounds of degree 6", (0..4).flat_map(|i| [op::ROUNDS as u16 | 6 << 8, 100, 12, 0, i * 72 * d, 0, 0]).collect(), 288 * machine::LIMBS),
+        ("96 rounds of two messages", (0..8).flat_map(|i| [op::QUADS as u16, 100, 12, 0, i * 24 * d, 0]).collect(), 192 * machine::LIMBS),
+        ("the rows of a region", [&table[..], &places, &[op::CONSTANTS as u16, 50, 0, 1_200, 100, op::ROWS as u16, 51, 1, 1_200, 100, 0]].concat(), 0),
+        ("4 sums of 400 values by powers", [&table[..], &[op::HORNER as u16, 50, 400, 100, 1].repeat(4)].concat(), 0),
+        ("400 values scaled, 4 times", [&table[..], &[op::SCALE as u16, 1_200, 400, 100, 1].repeat(4)].concat(), 0),
+        ("4 times 400 products of two rows", [&table[..], &[op::INNER as u16, 50, 400, 100, 600].repeat(4)].concat(), 0),
+        (
+            "products of runs, gathered and by themselves",
+            (0..100)
+                .flat_map(|i| {
+                    let runs = [op::PROD as u16 | 3 << 8, 50, 5 << 13, 6, 6 << 13, 0xC000, i % 8, 9];
+                    let gather = [op::GATHER as u16 | 4 << 8, 51, 0, machine::NONE, 5, 6, 7, 8];
+                    [&runs[..], &gather, &[op::DOT as u16 | 2 << 8, 1, 52, 1, 2, 3, 4, 5]].concat()
+                })
+                .collect(),
+            0,
+        ),
+        ("300 indices from two tables", [&table[..], &[op::INDEX as u16 | 4 << 8, 1_200, 300, 1, 100, 200].repeat(4)].concat(), 0),
+        (
+            "a layout's selectors and the weights of eight claims",
+            [&table[..], &[op::SELECTORS as u16 | 22 << 8, 1_200, 200, blocks, 100], &[op::TILING as u16 | 27 << 8, 50, tiling, 200, 300, 1_200].repeat(8)].concat(),
+            0,
+        ),
+        ("1,500 products", (0..1500).flat_map(|i| [op::MUL as u16, 8 + i % 8, i % 8, (i + 3) % 8]).collect(), 0),
+        ("1,500 products added", (0..1500).flat_map(|i| [op::MUL_ADD as u16, 8 + i % 8, i % 8, (i + 1) % 8, (i + 3) % 8]).collect(), 0),
+        (
+            "300 sums of 6 values, 4 products of sums of two and 2 by the base field",
+            (0..300)
+                .flat_map(|i| {
+                    let r = |j: u16| (i + j) % 8;
+                    let product = |j: u16| [2 | 2 << 8, r(j), r(j + 1), r(j + 2), r(j + 3)];
+                    [op::SUM as u16 | 6 << 8, 4 | 2 << 8, 8 + i % 8, r(0), r(1), r(2), r(3), r(4), r(5)].into_iter().chain((0..4).flat_map(product)).chain([0, r(6), 1, r(7)]).collect::<Vec<_>>()
+                })
+                .collect(),
+            0,
+        ),
+        ("3,000 values read", (0..3000).flat_map(|i| [op::ABSORBED as u16 | 1 << 8, 8 + i % 8, d * i]).collect(), 3000 * machine::LIMBS),
+        ("the ring switch's weight at 22 variables", [op::FROB as u16 | n << 8, 40, 0].into_iter().chain((0..2 * n).map(|i| 1 + i % 7)).collect(), 0),
+        ("the ring switch's weight at 28 variables", [op::FROB as u16 | most << 8, 40, 0].into_iter().chain((0..2 * most).map(|i| 1 + i % 7)).collect(), 0),
+        ("the ring switch's sum", vec![op::RING as u16, 40, 0, 0], 64 * machine::LIMBS),
+    ];
+    let scalars: Vec<u64> = (1..24u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+    for (what, ops, absorbed) in work {
+        let mut key = priced_key(&lists, &[drawn.clone(), ops].concat(), absorbed, 12 * machine::LIMBS, &scalars);
+        key[key_word::BOOK..key_word::BOOK + 4].copy_from_slice(&dsig_solana_wire::semvm::key::digest(&book));
+        let proof: Vec<u64> = (0..absorbed as u64 + 1).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555).collect();
+        // By the machine's prices.
+        let states = machine::state_words(&key).unwrap();
+        let mut account = vec![0; states + proof.len()];
+        (account[machine::c::MAGIC], account[machine::c::PHASE], account[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, proof.len() as u64);
+        account[states..].copy_from_slice(&proof);
+        account[machine::c::ABSORBED] = key[key_word::ABSORBED];
+        let mut priced = Vec::new();
+        loop {
+            let (done, left) = machine::spend(&H, &key, &book, &mut account, CRANK as u64, absorbed as u64).unwrap();
+            assert!(!done);
+            if left == CRANK as u64 - machine::price::CALL {
+                break;
             }
-            // By the validator's count.
-            let sealed = l.seal_key(key, &book);
-            salt += 1;
-            let (check, _) = l.upload(&sealed, &proof, salt);
-            l.put(check, &proof[..absorbed.max(1)]);
-            let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, None, absorbed).unwrap().compute_units_consumed).collect();
-            assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
-            // The program leaves what the machine leaves here: every register, and where it is.
-            let there = l.svm.get_account(&check).unwrap().data;
-            let of = 8 * machine::c::AT..8 * states;
-            assert!(there[of.clone()] == machine::bytes(&account)[of], "{limbs} words, {what}: the program computes another value");
-            assert!(counted.iter().zip(&priced).all(|(c, p)| c <= p), "{limbs} words, {what}: counted {counted:?}, priced {priced:?}");
-            let (c, p) = (counted.iter().sum::<u64>(), priced.iter().sum::<u64>());
-            println!("{limbs} words, {what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());
+            priced.push(CRANK as u64 - left);
         }
+        // By the validator's count.
+        let sealed = l.seal_key(key, &book);
+        salt += 1;
+        let (check, _) = l.upload(&sealed, &proof, salt);
+        l.put(check, &proof[..absorbed.max(1)]);
+        let counted: Vec<u64> = priced.iter().map(|_| l.crank(&sealed, check, None, absorbed).unwrap().compute_units_consumed).collect();
+        assert!(counted.iter().all(|c| *c <= CRANK_LIMIT as u64), "{what}: {counted:?}");
+        // The program leaves what the machine leaves here: every register, and where it is.
+        let there = l.svm.get_account(&check).unwrap().data;
+        let of = 8 * machine::c::AT..8 * states;
+        assert!(there[of.clone()] == machine::bytes(&account)[of], "{what}: the program computes another value");
+        assert!(counted.iter().zip(&priced).all(|(c, p)| c <= p), "{what}: counted {counted:?}, priced {priced:?}");
+        let (c, p) = (counted.iter().sum::<u64>(), priced.iter().sum::<u64>());
+        println!("{what}: {c} units counted, {p} priced ({}%), in {} calls", 100 * c / p, priced.len());
     }
 }
 
@@ -3101,8 +3059,8 @@ fn l1_settles_claims_whoever_signs() {
     claims::discharge(&c.world, &c.of, &made, &ClaimBundle { proofs: c.proofs.clone(), pq: None }).unwrap();
     let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
     let opening = l1_claims::opening(&c.world, &c.of, &script).unwrap();
-    let (counts, programs) = room::<BinExt192>("claims");
-    let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (counts, programs) = room("claims");
+    let (proof, after) = c.batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let name = settle::name(&H, &c.of.instance(), &digest);
@@ -3195,7 +3153,7 @@ fn l1_settles_claims_whoever_signs() {
     let c = claiming(&vault.to_bytes(), true);
     let made = c.batch.claims().to_vec();
     let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
-    let (proof, after) = c.batch.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (proof, after) = c.batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let mut l = L1::open_with(&c.genesis.commitment(), name);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();

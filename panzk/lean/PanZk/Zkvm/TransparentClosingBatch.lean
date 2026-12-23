@@ -205,7 +205,7 @@ theorem claims_length (C : Closing) : ∀ c ∈ claims (F := F) S C, c.1.length 
   simp [claimPt, layout]
 
 /-- The closing step of a proof over `GF(2^192)`, three words a value and four an export: the program
-`SolanaSquared.L1.emit bin192` writes for L1 accepts exactly when `Checks` holds over that field. -/
+`SolanaSquared.L1.emit` writes for L1 accepts exactly when `Checks` holds over that field. -/
 theorem closing_accepts_iff_bin192 (C : Closing) (hok : C.ok = true) (cur : Cursor) (epos : Nat) :
     accepts ((closing (F := bin192) C).run { cur, epos }).2.prog S ↔
       Checks (F := bin192) S C (fun z ρ => (layout C).weight z ρ) cur.apos cur.sblocks epos :=

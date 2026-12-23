@@ -151,8 +151,8 @@ The numbers of slots, leaves and touched words show in a proof's shape.
 | | 21 actions | 101 actions |
 |---|---|---|
 | hiding, Everyday80 | 25.5 s, 919 KB, checked in 87 ms | 41 s, 1.1 MB, 51 ms |
-| for L1 over GF(2^192), Everyday80 | 10.5 s, 329 KB, 10 ms | 20.5 s, 374 KB, 7 ms |
-| for L1 over GF(2^192), Common128 | 12.0 s, 274 KB, 12 ms | 23.5 s, 313 KB, 7 ms |
+| for L1, Everyday80 | 10.5 s, 329 KB, 10 ms | 20.5 s, 374 KB, 7 ms |
+| for L1, Common128 | 12.0 s, 274 KB, 12 ms | 23.5 s, 313 KB, 7 ms |
 
 **The same on a graphics card**, an AMD RX 6750 XT (12 GB, AMDVLK) beside the CPU of its machine, an i9-12900 on all its threads
 (`batch <room> gpu`, a build with `--features vulkan`; `solana_squared --gpu`). The less of two runs, each started below a load of 4; the
@@ -160,30 +160,25 @@ card's pipelines were compiled before.
 
 | | 21 actions, CPU | 21, card | 101 actions, CPU | 101, card |
 |---|---|---|---|---|
-| for L1 over GF(2^192), Everyday80 | 0.96 s | 0.57 s | 3.5 s | 1.3 s |
-| for L1 over GF(2^192), Common128 | 0.98 s | 0.58 s | 3.9 s | 1.3 s |
-| for L1 over GF(2^320), Everyday80 | 1.1 s | 0.70 s | 4.3 s | 1.6 s |
-| for L1 over GF(2^320), Common128 | 1.2 s | 0.70 s | 4.2 s | 1.6 s |
+| for L1, Everyday80 | 0.96 s | 0.57 s | 3.5 s | 1.3 s |
+| for L1, Common128 | 0.98 s | 0.58 s | 3.9 s | 1.3 s |
 | hiding, Everyday80 | 2.4 s | 1.2 s | 9.7 s | 6.0 s |
 
 A proof for L1 made on the card is the CPU's, byte for byte (`tests/vulkan_solana_squared.rs`), so L1 takes it as it takes the other.
-Of the 1.3 s of 101 actions over GF(2^192): the table's commitment 0.27 s, the pointer links 0.22 s, the hash permutations 0.14 s, the
+Of the 1.3 s of 101 actions: the table's commitment 0.27 s, the pointer links 0.22 s, the hash permutations 0.14 s, the
 claim batch 0.12 s, the word rows 0.10 s, the opening 0.04 s, and the rest the run and its table on the CPU. The kernels themselves take
 about 0.3 s. The hiding proof of 101 actions has two tables that no buffer of the card holds (its limit is 4 GiB), a zerocheck of 2^26 rows
 and the claim batch's 2^27 entries; the CPU does their sum-checks, and the card gains less there.
 
 **L1**, in LiteSVM. A batch settled on the committee's word is one transaction of 12,430 units (18,464 for the step ledger), and an exit's claim
-9,464. Settled by its proof, at the Common128 target, everything a settlement sends counted:
+9,464. Settled by its proof, at the Common128 target over GF(2^192), everything a settlement sends counted:
 
-| room (most actions) | field | rate | units | transactions | units an action, full |
-|---|---|---|---|---|---|
-| small (3) | GF(2^192) | 2^-6 | 50.3M | 60 | 16.8M |
-| large (21) | GF(2^192) | 2^-6 | 58.2M | 74 | 2.77M |
-| huge (100) | GF(2^192) | 2^-5 | 64.5M | 88 | 645,000 |
-| **span (1,000), ten batches of a hundred** | **GF(2^192)** | **2^-4** | **75.3M** | **114** | **75,300** |
-| large (21) | GF(2^320) | 2^-6 | 118.0M | 108 | 5.62M |
-| huge (100) | GF(2^320) | 2^-5 | 130.0M | 124 | 1.30M |
-| span (1,000) | GF(2^320) | 2^-4 | 149.7M | 158 | 149,700 |
+| room (most actions) | rate | units | transactions | units an action, full |
+|---|---|---|---|---|
+| small (3) | 2^-6 | 50.3M | 60 | 16.8M |
+| large (21) | 2^-6 | 58.2M | 74 | 2.77M |
+| huge (100) | 2^-5 | 64.5M | 88 | 645,000 |
+| **span (1,000), ten batches of a hundred** | **2^-4** | **75.3M** | **114** | **75,300** |
 
 **Many batches, one proof** (`step::span`, Lean `SolanaSquaredBook/BatchSpan`). Consecutive batches are one run of the step book, so a span is
 proved and checked as a batch is, by the same L1 program. A room costs the same however full it is. The span's proof took 61 s
@@ -197,15 +192,13 @@ millionth of one a bit, and 150 USD a SOL, all three assumed:
 |---|---|---|
 | mean fee | 4,485 | 0.00067 |
 | L1's fee on the committee's word, 21 actions | 238 | 0.00004 |
-| L1's fee by the proof over GF(2^192), 21 actions | 17,619 | 0.0026 |
+| L1's fee by the proof, 21 actions | 17,619 | 0.0026 |
 | the same, 100 actions | 4,400 | 0.00066 |
 | the same, a span of 1,000 | 570 | 0.000086 |
-| L1's fee by the proof over GF(2^320), a span of 1,000 | 790 | 0.00012 |
 
-**When the fees cover a settlement by proof** (`qualify_solana_squared spans`), all of the fee counted and L1 paid nothing for priority: over
-GF(2^192) from 99 actions on in the huge room, and from 128 in the span's; over GF(2^320) the huge room, at 139, never pays for itself, and the span's
-does from 177. At 1,000 micro-lamports a unit the span's become 144 and 210. Swaps by bytecode pay a hundredth of what they did for proving, which is
-why the mean fee fell and these rose. A full span pays L1 an eighth of its fees over GF(2^192).
+**When the fees cover a settlement by proof** (`qualify_solana_squared spans`), all of the fee counted and L1 paid nothing for priority: from
+99 actions on in the huge room, and from 128 in the span's. At 1,000 micro-lamports a unit the span's becomes 144. Swaps by bytecode pay a hundredth of what they did for proving, which is
+why the mean fee fell and these rose. A full span pays L1 an eighth of its fees.
 
 A treasury's upgrade is dearer. L1 checks its `.zolean` certificate, 98.1M units in 110 transactions, once for a circuit; a span's proof
 shares nothing with it.

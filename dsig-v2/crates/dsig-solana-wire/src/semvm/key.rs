@@ -5,8 +5,8 @@
 //! `TransparentRun.VOp` whose soundness is proved there), adds the arithmetic of the opening, makes the whole smaller
 //! ([`super::graph::shrink`]) and writes it down, each check as early as the transcript has the words it reads. It then runs both
 //! programs, Lean's and the key's, on random words. Every value the two check is a polynomial in those words of a degree far below
-//! `2^40`, so if one differs, the two values are equal at a random point with a probability below `2^-150` in the field of three
-//! words and `2^-280` in that of five: a key that passes checks what Lean's program checks.
+//! `2^40`, so if one differs, the two values are equal at a random point with a probability below `2^-150`: a key that passes checks
+//! what Lean's program checks.
 //!
 //! Some steps of Lean's program are together one structured operation (`TransparentVm.Mark`): the key has it as one instruction,
 //! which the machine runs as a loop. The rows of the circuits such a loop runs over are in a [`book`] of their own, which the keys of
@@ -15,7 +15,7 @@
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec, vec::Vec};
 
 use super::graph::{E, Graph, Id, Kind, Loop, Node, ONE, ZERO, add, gf64_inv, gf64_mul, mul, shrink};
-use super::machine::{self, BOOK_MAGIC, CONST, KEY_MAGIC, MAX_STAGES, NONE, STATEMENT_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
+use super::machine::{self, BOOK_MAGIC, CONST, KEY_MAGIC, LIMBS, MAX_STAGES, NONE, STATEMENT_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
 use core::cell::RefCell;
 use crate::keccak::{HostKeccak256, Keccak256Oracle};
 
@@ -42,9 +42,7 @@ pub struct Opening {
 
 /// A form of proof.
 pub struct Form<'a> {
-    /// Words of a value of the challenge field: 3 (`GF(2^192)`) or 5 (`GF(2^320)`).
-    pub limbs: usize,
-    /// Lean's programs, for that field.
+    /// Lean's programs.
     pub programs: &'a [u8],
     /// The circuits' rows ([`book`]).
     pub book: &'a [u64],
@@ -135,12 +133,12 @@ impl Reader<'_> {
     fn u64(&mut self) -> Made<u64> {
         Ok(u64::from_le_bytes(self.take()?))
     }
-    fn ext(&mut self, limbs: usize) -> Made<E> {
+    fn ext(&mut self) -> Made<E> {
         if self.u8()? == 1 {
             return Ok(ONE);
         }
         let mut e = ZERO;
-        for w in &mut e[..limbs] {
+        for w in &mut e {
             *w = self.u64()?;
         }
         Ok(e)
@@ -152,12 +150,16 @@ impl Reader<'_> {
 struct Programs {
     steps: Vec<Step>,
     statement: Vec<[u32; 3]>,
-    /// Words of the exports stream a value takes (Lean `exportWords`): its limbs and one more.
-    export: u32,
 }
 
+/// Words of a field value.
+const D: u32 = LIMBS as u32;
+
+/// Words of the exports stream a value takes (Lean `exportWords`): its own and one more.
+const EXPORT: u32 = D + 1;
+
 /// The runs of `r`, their words counted from the transcript's first.
-fn steps(r: &mut Reader<'_>, limbs: usize) -> Made<Vec<Step>> {
+fn steps(r: &mut Reader<'_>) -> Made<Vec<Step>> {
     let mut steps = Vec::new();
     for _ in 0..r.u32()? {
         let (first, last, n) = (r.u32()?, r.u32()?, r.u32()?);
@@ -165,10 +167,10 @@ fn steps(r: &mut Reader<'_>, limbs: usize) -> Made<Vec<Step>> {
         for _ in 0..n {
             ops.push(match r.u8()? {
                 0 => Op::Input(r.u8()?, r.u32()?),
-                1 => Op::Const(r.ext(limbs)?),
+                1 => Op::Const(r.ext()?),
                 2 => {
-                    let (c, n) = (r.ext(limbs)?, r.u32()?);
-                    Op::Lin(c, (0..n).map(|_| Ok((r.u32()?, r.ext(limbs)?))).collect::<Made<_>>()?)
+                    let (c, n) = (r.ext()?, r.u32()?);
+                    Op::Lin(c, (0..n).map(|_| Ok((r.u32()?, r.ext()?))).collect::<Made<_>>()?)
                 }
                 3 => Op::Mul(r.u32()?, r.u32()?),
                 4 => Op::Zero(r.u32()?),
@@ -199,9 +201,9 @@ fn steps(r: &mut Reader<'_>, limbs: usize) -> Made<Vec<Step>> {
 
 /// The programs, for transcripts whose header is of `header` words with the statement at `statement`: Lean wrote them for another
 /// opening, whose header is of the words before the first run.
-fn read(b: &[u8], limbs: usize, header: usize, statement: usize) -> Made<Programs> {
+fn read(b: &[u8], header: usize, statement: usize) -> Made<Programs> {
     let mut r = Reader(b);
-    let mut steps = steps(&mut r, limbs)?;
+    let mut steps = steps(&mut r)?;
     let start = steps.first().map(|s| s.first);
     if let Some(start) = start {
         let moved = |at: &mut u32| {
@@ -236,20 +238,20 @@ fn read(b: &[u8], limbs: usize, header: usize, statement: usize) -> Made<Program
     }
     words.iter_mut().for_each(|w| w[0] = w[0] - first + 4 + statement as u32);
     let statement = words;
-    if r.0.is_empty() { Ok(Programs { steps, statement, export: limbs as u32 + 1 }) } else { Err("words after the programs".into()) }
+    if r.0.is_empty() { Ok(Programs { steps, statement }) } else { Err("words after the programs".into()) }
 }
 
 impl Programs {
     /// The statement's bit at the exports word `at`: its absorbed word and place.
     fn bit(&self, at: u32) -> Option<(u32, u8)> {
-        self.statement.iter().find(|s| (s[2]..s[2] + 64 * self.export).contains(&at)).map(|s| (s[1], ((at - s[2]) / self.export) as u8))
+        self.statement.iter().find(|s| (s[2]..s[2] + 64 * EXPORT).contains(&at)).map(|s| (s[1], ((at - s[2]) / EXPORT) as u8))
     }
 }
 
 /// What the key's program checks, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Check {
-    /// A value in the tower basis, the words past the field's zero.
+    /// A value in the tower basis.
     Zero(E),
     Word(usize, u64),
     Same(usize, usize),
@@ -444,8 +446,8 @@ impl<'a> Parts<'a> {
 /// checks that say so are none.
 ///
 /// With `parts`, the structured operations are [`Loop`]s; without, everything is the steps it is made of.
-fn assemble(p: &Programs, limbs: usize, drawn: &BTreeMap<u32, u32>, parts: Option<&Parts<'_>>) -> Made<(Checks, BTreeMap<u32, Id>)> {
-    let mut out = Checks { g: Graph::new(limbs), zero: Vec::new(), words: Vec::new() };
+fn assemble(p: &Programs, drawn: &BTreeMap<u32, u32>, parts: Option<&Parts<'_>>) -> Made<(Checks, BTreeMap<u32, Id>)> {
+    let mut out = Checks { g: Graph::default(), zero: Vec::new(), words: Vec::new() };
     let mut exports: BTreeMap<u32, Id> = BTreeMap::new();
     for (i, s) in p.steps.iter().enumerate() {
         out.lay(&s.ops, &s.spans, Vec::new(), Some((p, drawn, &mut exports)), parts, i)?;
@@ -588,12 +590,12 @@ fn entry(span: &Span) -> Made<Option<Vec<u16>>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// The rows of the circuits that `programs`, Lean's for proofs over fields of `limbs` words, run over: a word of kind, how many
+/// The rows of the circuits that `programs`, Lean's, run over: a word of kind, how many
 /// entries, where each starts and the last ends, in units, and their units, four a word. A room's circuits are among those of the
 /// room that has every kind of item, so one book serves the rooms of a program.
-pub fn book(limbs: usize, programs: &[u8]) -> Made<Vec<u64>> {
+pub fn book(programs: &[u8]) -> Made<Vec<u64>> {
     let mut entries: Vec<Vec<u16>> = Vec::new();
-    for span in steps(&mut Reader(programs), limbs)?.iter().flat_map(|s| &s.spans) {
+    for span in steps(&mut Reader(programs))?.iter().flat_map(|s| &s.spans) {
         if let Some(e) = entry(span)?.filter(|e| !entries.contains(e)) {
             entries.push(e);
         }
@@ -687,7 +689,7 @@ fn structured(g: &mut Graph, span: &Span, v: &[Id], words: (Option<u32>, Option<
             // The point of the claim, its constants among what is given; then the table's point and the selectors.
             let given = span.params.iter().filter(|x| **x == 2).count();
             let mut values = args[..given].iter();
-            let z: Vec<Id> = span.params.iter().map(|x| if *x == 2 { *values.next().expect("counted") } else { g.constant([*x, 0, 0, 0, 0]) }).collect();
+            let z: Vec<Id> = span.params.iter().map(|x| if *x == 2 { *values.next().expect("counted") } else { g.constant([*x, 0, 0]) }).collect();
             let rest = &args[given..];
             let Some((i, Node::Out(l, _))) = rest.iter().enumerate().find_map(|(i, x)| match g.get(*x) {
                 Node::Out(l, _) if matches!(g.get(*l), Node::Loop(l) if matches!(l.kind, Kind::Selectors { .. })) => Some((i, g.get(*x).clone())),
@@ -740,10 +742,10 @@ impl Checks {
         if t.iter().any(|(y, _)| matches!(self.g.get(*y), Node::Bit(..))) || matches!(t[..], [(y, ONE)] if matches!(self.g.get(y), Node::Absorbed(_))) {
             let words = t.iter().filter_map(|(y, k)| if let (Node::Absorbed(at), ONE) = (self.g.get(*y), *k) { Some(*at) } else { None }).collect::<Vec<_>>();
             let [at] = words[..] else { return Err("a check of bits against no words".into()) };
-            let mut seen = [0u64; 5];
+            let mut seen = ZERO;
             for (y, k) in &t {
                 let Node::Bit(w, b) = self.g.get(*y) else { continue };
-                let l = w.checked_sub(at).filter(|l| (*l as usize) < self.g.limbs).ok_or("a bit of another word")? as usize;
+                let l = w.checked_sub(at).filter(|l| (*l as usize) < LIMBS).ok_or("a bit of another word")? as usize;
                 let mut unit = ZERO;
                 unit[l] = 1 << b;
                 if *k != unit {
@@ -754,7 +756,7 @@ impl Checks {
             if t.len() != 1 + seen.iter().map(|s| s.count_ones() as usize).sum::<usize>() {
                 return Err("a check of bits with something else in it".into());
             }
-            for l in 0..self.g.limbs {
+            for l in 0..LIMBS {
                 match seen[l] {
                     u64::MAX if c[l] == 0 => {}
                     0 if self.words.contains(&(at + l as u32, c[l])) => {}
@@ -792,14 +794,13 @@ struct Places {
 fn opening(o: &Opening, ch: &mut Checks, point: &[Id], value: Id, root: usize, mut at: u32, mut draw: u32) -> Made<(Places, u32, u32)> {
     let mut checks = Vec::new();
     let g = &mut ch.g;
-    let d = g.limbs as u32;
     let take = |g: &mut Graph, at: &mut u32| {
-        *at += d;
-        g.put(Node::Absorbed(*at - d))
+        *at += D;
+        g.put(Node::Absorbed(*at - D))
     };
     let draws = |g: &mut Graph, draw: &mut u32| {
-        *draw += d;
-        g.put(Node::Drawn(*draw - d))
+        *draw += D;
+        g.put(Node::Drawn(*draw - D))
     };
     // The lanes: their value at the point's first six coordinates is the claim's.
     let lanes = at;
@@ -808,7 +809,7 @@ fn opening(o: &Opening, ch: &mut Checks, point: &[Id], value: Id, root: usize, m
         s = s.chunks_exact(2).map(|p| line(g, p[0], p[1], *z)).collect();
     }
     checks.push(g.add(s[0], value));
-    draw += d; // eta, for more claims than one
+    draw += D; // eta, for more claims than one
     let alpha = draws(g, &mut draw);
     let mut claim = g.put(Node::Given(u32::MAX - RING));
     let (mut r, mut folds, mut roots) = (Vec::new(), Vec::new(), vec![root as u64]);
@@ -837,7 +838,7 @@ fn opening(o: &Opening, ch: &mut Checks, point: &[Id], value: Id, root: usize, m
     }
     let final_at = at as usize;
     let mut low: Vec<Id> = (0..1 << o.final_vars).map(|_| take(g, &mut at)).collect();
-    at += d; // the high coefficient, which the queries check
+    at += D; // the high coefficient, which the queries check
     for _ in 0..o.final_vars {
         let (c0, c2) = (take(g, &mut at), take(g, &mut at));
         let a = draws(g, &mut draw);
@@ -952,7 +953,6 @@ impl<'a> Writer<'a> {
     /// A writer of the code of `g` that makes `roots`, whose words of the transcript are counted from `at`.
     fn new(g: &'a Graph, roots: &[Id], shared: &'a mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Self {
         let (mut used, mut words, mut inside) = (BTreeMap::new(), [BTreeMap::new(), BTreeMap::new()], BTreeMap::new());
-        let d = g.limbs as u32;
         for x in g.order(roots) {
             match g.get(x) {
                 Node::Out(l, i) => {
@@ -960,10 +960,10 @@ impl<'a> Writer<'a> {
                     *n = (i + 1).max(*n);
                 }
                 Node::Absorbed(i) => {
-                    words[0].insert(*i, turn((at.0 + i + d, 0)));
+                    words[0].insert(*i, turn((at.0 + i + D, 0)));
                 }
                 Node::Drawn(i) => {
-                    words[1].insert(*i, turn((0, at.1 + i + d)));
+                    words[1].insert(*i, turn((0, at.1 + i + D)));
                 }
                 _ => {}
             }
@@ -996,7 +996,7 @@ impl<'a> Writer<'a> {
     /// The last words of the transcript that each value reads, absorbed and drawn. The values the opening's own operations read are
     /// `rest`, and come first; then theirs are known.
     fn last_reads(&self, rest: &[Id], roots: &[Id]) -> Vec<(u32, u32)> {
-        let (g, d) = (self.g, self.g.limbs as u32);
+        let g = self.g;
         let later = |a: (u32, u32), b: (u32, u32)| (a.0.max(b.0), a.1.max(b.1));
         let mut reads = vec![(0u32, 0u32); g.nodes.len()];
         for pass in [rest, roots] {
@@ -1004,10 +1004,10 @@ impl<'a> Writer<'a> {
                 let of = |ids: &[Id]| ids.iter().fold((0, 0), |m, y| later(m, reads[*y as usize]));
                 reads[x as usize] = match g.get(x) {
                     Node::Const(_) | Node::Arg(_) => (0, 0),
-                    Node::Absorbed(at) => (at + d, 0),
-                    Node::Drawn(at) => (0, at + d),
+                    Node::Absorbed(at) => (at + D, 0),
+                    Node::Drawn(at) => (0, at + D),
                     Node::Bit(at, _) => (at + 1, 0),
-                    Node::Given(i) if *i == u32::MAX - RING => later((self.lanes + 64 * d, 0), reads[self.alpha as usize]),
+                    Node::Given(i) if *i == u32::MAX - RING => later((self.lanes + 64 * D, 0), reads[self.alpha as usize]),
                     Node::Given(i) if *i == u32::MAX - FROB => later(reads[self.alpha as usize], later(of(&self.z), of(&self.r))),
                     Node::Given(_) => (0, 0),
                     Node::Sum(_, t) => t.iter().fold((0, 0), |m, y| later(m, reads[y.0 as usize])),
@@ -1020,7 +1020,7 @@ impl<'a> Writer<'a> {
                             _ => (0, 0),
                         };
                         // A body waits for its words itself: it is begun when those before them are there.
-                        later(of(&l.args), (l.at.0 + d * messages * vars, l.at.1 + d * vars))
+                        later(of(&l.args), (l.at.0 + D * messages * vars, l.at.1 + D * vars))
                     }
                 };
             }
@@ -1222,10 +1222,9 @@ impl<'a> Writer<'a> {
 
     /// Read the value at word `at` of a stream, and those after it that the program reads too and the same turn brings.
     fn read(&mut self, stream: usize, at: u32) -> u32 {
-        let d = self.g.limbs as u32;
         let turn = self.words[stream][&at];
-        let there = |i: &u32| self.words[stream].get(&(at + d * i)) == Some(&turn);
-        let node = |i: u32| if stream == 0 { Node::Absorbed(at + d * i) } else { Node::Drawn(at + d * i) };
+        let there = |i: &u32| self.words[stream].get(&(at + D * i)) == Some(&turn);
+        let node = |i: u32| if stream == 0 { Node::Absorbed(at + D * i) } else { Node::Drawn(at + D * i) };
         let ids: Vec<Id> = (0..200).take_while(there).map(|i| self.g.ids[&node(i)]).take_while(|x| !self.at.contains_key(x)).collect();
         let n = ids.len() as u32;
         let dst = self.block(n);
@@ -1380,7 +1379,7 @@ impl<'a> Writer<'a> {
                     Some(_) => terms.extend(self.operands(y)?),
                     None => terms.push(self.value(y)?),
                 }
-            } else if k[1..] == [0; 4] {
+            } else if k[1..] == [0; 2] {
                 let v = self.value(y)?;
                 scaled.push((self.scalar(k[0]), v));
             } else {
@@ -1650,24 +1649,24 @@ fn tower(x: &E) -> E {
 }
 
 /// `dual_Y(v)^(2^b)` by `b` then `v`, as masks over `1, Y, ..`: `dual_Y` the trace-dual of that basis of `F_2[Y]/(f)`, the subfield of
-/// the field of `d` words that its constants over `F_2` make (`dsig_binfield::pcs::RingFrobCoeffs`).
-pub(super) fn dual_y(d: usize) -> Vec<u64> {
+/// the field that its constants over `F_2` make (`dsig_binfield::pcs::RingFrobCoeffs`).
+pub(super) fn dual_y() -> Vec<u64> {
     let of = |m: u32| -> E { core::array::from_fn(|i| (m >> i & 1) as u64) };
-    let mask = |x: &E| (0..d).fold(0u64, |m, i| m | x[i] << i);
+    let mask = |x: &E| (0..LIMBS).fold(0u64, |m, i| m | x[i] << i);
     let trace = |x: E| {
         let (mut acc, mut cur) = (ZERO, x);
-        for _ in 0..d {
+        for _ in 0..LIMBS {
             acc = add(&acc, &cur);
-            cur = mul(d, &cur, &cur);
+            cur = mul(&cur, &cur);
         }
         acc == ONE
     };
-    let dual = (0..d).map(|v| (0..1u32 << d).find(|m| (0..d).all(|u| trace(mul(d, &of(1 << u), &of(*m))) == (u == v))).expect("a dual basis"));
+    let dual = (0..LIMBS).map(|v| (0..1u32 << LIMBS).find(|m| (0..LIMBS).all(|u| trace(mul(&of(1 << u), &of(*m))) == (u == v))).expect("a dual basis"));
     let mut row: Vec<E> = dual.map(of).collect();
     let mut out = Vec::new();
-    for _ in 0..d {
+    for _ in 0..LIMBS {
         out.extend(row.iter().map(mask));
-        row = row.iter().map(|x| mul(d, x, x)).collect();
+        row = row.iter().map(|x| mul(x, x)).collect();
     }
     out
 }
@@ -1690,9 +1689,9 @@ pub fn scalar(x: u64) -> u64 {
     to_tower(x)
 }
 
-/// The tables of the ring switch, which are the same in every key of a field: `(FROB_X, FROB_Y)`.
-pub fn ring_tables(limbs: usize) -> (Vec<u64>, Vec<u64>) {
-    (conjugates(), dual_y(limbs))
+/// The tables of the ring switch, which are the same in every key: `(FROB_X, FROB_Y)`.
+pub fn ring_tables() -> (Vec<u64>, Vec<u64>) {
+    (conjugates(), dual_y())
 }
 
 /// The digest a sealed account of the words `w` has: of the four bytes that say what it is, then the words.
@@ -1719,11 +1718,8 @@ enum Item {
 
 /// The key of a form.
 pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
-    let (o, d) = (&form.opening, form.limbs);
-    if !matches!(d, 3 | 5) {
-        return Err("a field of neither three words nor five".into());
-    }
-    let programs = read(form.programs, d, form.header.len(), form.statement)?;
+    let o = &form.opening;
+    let programs = read(form.programs, form.header.len(), form.statement)?;
     let (turns, drawn) = turns(form.events);
     let absorbed = form.events.iter().filter(|e| **e == Event::Absorb).count();
     let draws = form.events.iter().filter(|e| **e == Event::Draw).count();
@@ -1731,17 +1727,17 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let start = form.events.iter().position(|e| *e == Event::Align).ok_or("the opening does not start aligned")?;
     let before = |k: Event| form.events[..start].iter().filter(|e| **e == k).count() as u32;
     let parts = Parts::of(&programs, entries(form.book)?, &drawn);
-    let (mut checks, exports) = assemble(&programs, d, &drawn, Some(&parts))?;
+    let (mut checks, exports) = assemble(&programs, &drawn, Some(&parts))?;
     if programs.steps.iter().map(|s| s.last).max() != Some(before(Event::Absorb)) {
         return Err("the programs end before the opening".into());
     }
     // The claim batch exports its claim last: the point, then the value.
     let vars = o.word_vars + 6;
     let end = programs.statement.iter().map(|s| s[2]).min().ok_or("no statement")?;
-    let claim = |exports: &BTreeMap<u32, Id>| (0..=vars as u32).map(|i| exports.get(&(end - programs.export * (vars as u32 + 1 - i))).copied().ok_or("no claim".to_string())).collect::<Made<Vec<_>>>();
+    let claim = |exports: &BTreeMap<u32, Id>| (0..=vars as u32).map(|i| exports.get(&(end - EXPORT * (vars as u32 + 1 - i))).copied().ok_or("no claim".to_string())).collect::<Made<Vec<_>>>();
     let opened = |checks: &mut Checks, claim: Vec<Id>| opening(o, checks, &claim[..vars], claim[vars], form.root, before(Event::Absorb), before(Event::Draw));
     // The same of the steps alone, to compare with.
-    let (mut raw, plain) = assemble(&programs, d, &drawn, None)?;
+    let (mut raw, plain) = assemble(&programs, &drawn, None)?;
     let lean = raw.zero.len();
     opened(&mut raw, claim(&plain)?)?;
     let (places, at, draw) = opened(&mut checks, claim(&exports)?)?;
@@ -1750,7 +1746,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     }
     // Smaller, the values the two operations of their own read among the roots.
     let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).collect();
-    let (g, roots) = shrink(Graph { nodes: checks.g.nodes.clone(), ..Graph::new(d) }, roots);
+    let (g, roots) = shrink(Graph { nodes: checks.g.nodes.clone(), ..Graph::default() }, roots);
     let (zero, rest) = roots.split_at(checks.zero.len());
     let n = places.z.len();
     // Each check where the transcript first has every word it reads: after the turn that takes or draws the last of them. A check
@@ -1767,7 +1763,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     // The bodies first: those that call them have to know what they check, and in what order.
     for (i, b) in parts.bodies.iter().enumerate() {
         let at = checks.g.nodes.iter().find_map(|x| if let Node::Loop(l) = x { matches!(l.kind, Kind::Body { body, .. } if body as usize == i).then_some(l.at) } else { None });
-        let made = body(b, d, &parts, &mut shared, &turn, at.unwrap_or_default())?;
+        let made = body(b, &parts, &mut shared, &turn, at.unwrap_or_default())?;
         shared.bodies.push(made);
     }
     let first = shared.frame;
@@ -1809,7 +1805,6 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     // The words.
     let mut key = vec![0u64; k::LEN];
     key[k::MAGIC] = KEY_MAGIC;
-    key[k::LIMBS] = d as u64;
     key[k::ABSORBED] = absorbed as u64;
     key[k::HEADER] = form.header.len() as u64;
     key[k::STATEMENT] = form.statement as u64;
@@ -1850,14 +1845,14 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let mut consts = vec![ZERO; shared.consts.len()];
     shared.consts.iter().for_each(|(e, i)| consts[*i as usize] = tower(e));
     key[k::CONSTS + 1] = consts.len() as u64;
-    table(&mut key, k::CONSTS, consts.iter().flat_map(|c| c[..d].to_vec()).collect());
+    table(&mut key, k::CONSTS, consts.concat());
     let scalars: Vec<u64> = shared.scalars.iter().map(|x| scalar(*x)).collect();
     key[k::SCALARS + 1] = scalars.len() as u64;
     table(&mut key, k::SCALARS, scalars);
     key[k::OPS + 1] = code.len() as u64;
     table(&mut key, k::OPS, code.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
     table(&mut key, k::FROB_X, conjugates());
-    table(&mut key, k::FROB_Y, dual_y(d));
+    table(&mut key, k::FROB_Y, dual_y());
     table(&mut key, k::STEPS, o.steps.concat().into_iter().map(to_tower).collect());
     table(&mut key, k::FOLDS, places.folds.clone());
 
@@ -1883,7 +1878,6 @@ fn whole(x: &E, words: &[Check], absorbed: &[u64]) -> bool {
 /// they check. The key's program checks the words `words` in that order, and its `i`-th value is the `order[i]`-th of the graph's.
 #[allow(clippy::too_many_arguments)]
 fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, raw: (&Graph, &[Id]), lean: usize, words: &[Check], order: &[usize]) -> Made<()> {
-    let d = raw.0.limbs;
     let mut rng = dsig_field::rng::XofRng::from_seed(HostKeccak256.keccak256(machine::bytes(key)));
     for _ in 0..2 {
         let n = state_words(key).ok_or("no key")?;
@@ -1894,7 +1888,7 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
         check[c::PROOF] = absorbed as u64;
         let (state, proof) = check.split_at_mut(n);
         state[c::LEN..c::LEN + draws].iter_mut().chain(proof).for_each(|w| *w = rng.next_u64());
-        let given = |w: &[u64], at: usize| -> E { core::array::from_fn(|i| if i < d { w[at + i] } else { 0 }) };
+        let given = |w: &[u64], at: usize| -> E { core::array::from_fn(|i| w[at + i]) };
         let absorb = |at: u32| given(&check, n + at as usize);
         let draw = |at: u32| given(&check, c::LEN + at as usize);
         // Lean's program. An exported value is what the run that exports it says; a bit is the word's.
@@ -1911,7 +1905,7 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
                     Op::Input(0, at) => v.push(absorb(*at)),
                     Op::Input(1, at) => v.push(draw(drawn[at])),
                     Op::Input(_, at) => v.push(match (p.bit(*at), exports.get(at)) {
-                        (Some((w, b)), _) => [absorb(w)[0] >> b & 1, 0, 0, 0, 0],
+                        (Some((w, b)), _) => [absorb(w)[0] >> b & 1, 0, 0],
                         (None, Some(x)) => *x,
                         (None, None) => {
                             open.insert(i, *at);
@@ -1920,13 +1914,13 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
                     }),
                     Op::Const(c) => v.push(*c),
                     Op::Lin(c, t) => {
-                        let x = t.iter().fold(*c, |s, (j, k)| add(&s, &if *k == ONE { v[*j as usize] } else { mul(d, &v[*j as usize], k) }));
+                        let x = t.iter().fold(*c, |s, (j, k)| add(&s, &if *k == ONE { v[*j as usize] } else { mul(&v[*j as usize], k) }));
                         if let Some(at) = t.iter().find_map(|(j, k)| open.get(j).filter(|_| *k == ONE)) {
                             left.insert(i, (x, *at));
                         }
                         v.push(x);
                     }
-                    Op::Mul(a, b) => v.push(mul(d, &v[*a as usize], &v[*b as usize])),
+                    Op::Mul(a, b) => v.push(mul(&v[*a as usize], &v[*b as usize])),
                     Op::Zero(a) => {
                         if let Some((x, at)) = left.get(a).filter(|l| !exports.contains_key(&l.1)) {
                             exports.insert(*at, *x);
@@ -1963,12 +1957,12 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
                 Node::Const(c) => *c,
                 Node::Absorbed(at) => given(&absorbed, *at as usize),
                 Node::Drawn(at) => given(&drawn_words, *at as usize),
-                Node::Bit(w, b) => [absorbed[*w as usize] >> b & 1, 0, 0, 0, 0],
+                Node::Bit(w, b) => [absorbed[*w as usize] >> b & 1, 0, 0],
                 Node::Given(g) if *g == u32::MAX - RING => made[0].map(from_tower),
                 Node::Given(g) if *g == u32::MAX - FROB => made[1].map(from_tower),
                 Node::Given(_) | Node::Loop(_) | Node::Out(..) | Node::Arg(_) => ZERO,
-                Node::Sum(c, t) => t.iter().fold(*c, |s, (y, k)| add(&s, &if *k == ONE { v[*y as usize] } else { mul(d, &v[*y as usize], k) })),
-                Node::Prod(f) => f.iter().fold(ONE, |p, y| mul(d, &p, &v[*y as usize])),
+                Node::Sum(c, t) => t.iter().fold(*c, |s, (y, k)| add(&s, &if *k == ONE { v[*y as usize] } else { mul(&v[*y as usize], k) })),
+                Node::Prod(f) => f.iter().fold(ONE, |p, y| mul(&p, &v[*y as usize])),
             };
         }
         if raw.1.iter().zip(&zeros).any(|(x, z)| tower(&v[*x as usize]) != *z) {
@@ -1981,8 +1975,8 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
 /// The code of a body: in the order it makes them, which of its checks each is, and the units. It has what it is given in the first
 /// registers and leaves its values in those after. The words it reads are counted from its own first, which is at `at` when it is
 /// first run.
-fn body(b: &Body, limbs: usize, parts: &Parts<'_>, shared: &mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Made<(Vec<usize>, Vec<u16>)> {
-    let mut c = Checks { g: Graph::new(limbs), zero: Vec::new(), words: Vec::new() };
+fn body(b: &Body, parts: &Parts<'_>, shared: &mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Made<(Vec<usize>, Vec<u16>)> {
+    let mut c = Checks { g: Graph::default(), zero: Vec::new(), words: Vec::new() };
     let args = (0..b.args as u32).map(|i| c.g.put(Node::Arg(i))).collect();
     let v = c.lay(&b.ops, &b.spans, args, None, Some(parts), 0)?;
     let roots: Vec<Id> = c.zero.iter().copied().chain(b.outs.iter().map(|x| v[*x as usize])).collect();

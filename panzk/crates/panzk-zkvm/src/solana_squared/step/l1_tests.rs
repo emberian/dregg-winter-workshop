@@ -90,42 +90,25 @@ fn rooms() -> impl Iterator<Item = (&'static str, Room)> {
     ROOMS.into_iter().filter(|r| r.0 != "span")
 }
 
+/// Lean's programs for proofs in `room`.
 fn programs(room: &str) -> Programs {
-    programs_in::<BinExt>(room)
+    Programs::read(room_at(room).parent().unwrap(), room).unwrap()
 }
 
-/// Lean's programs for proofs in `room` over `E`.
-fn programs_in<E: SemField>(room: &str) -> Programs {
-    Programs::read::<E>(room_at::<E>(room).parent().unwrap(), room).unwrap()
-}
-
-/// The shapes the emitter reads are the rooms', over each field.
+/// The shapes the emitter reads are the rooms'.
 #[test]
 fn the_shapes_are_the_rooms() {
-    fn of<E: SemField>() {
-        for (name, room) in rooms() {
-            shape_is::<E>(name, room.shape_files_in::<E>().unwrap());
-        }
+    for (name, room) in rooms() {
+        shape_is(name, room.shape_files().unwrap());
     }
-    of::<BinExt>();
-    of::<dsig_binfield::BinExt192>();
 }
 
 /// Batches of either size pass the machine in calls that fit a transaction, all in one room under one key.
 #[test]
 fn a_batch_is_checked_a_piece_at_a_time() {
-    pieces::<BinExt>(Opening1::EVERYDAY);
-}
-
-/// The same over `GF(2^192)` at the Common128 target, by the programs of that field.
-#[test]
-fn a_batch_over_192_bits_is_checked_a_piece_at_a_time() {
-    pieces::<dsig_binfield::BinExt192>(Opening1::COMMON);
-}
-
-fn pieces<E: SemField>(opening: Opening1) {
+    let opening = Opening1::COMMON;
     for (name, room) in rooms() {
-        let (programs, counts) = (programs_in::<E>(name), room.counts().unwrap());
+        let (programs, counts) = (programs(name), room.counts().unwrap());
         let sizes: &[u64] = match name {
             "small" => &[0, 1],
             "large" | "open" => &[1, 10],
@@ -138,7 +121,7 @@ fn pieces<E: SemField>(opening: Opening1) {
             // In the room for every item, once with each and once with none of the others.
             let b = batch_of(*n, matches!(name, "open" | "claims") && i == 0);
             let acts = b.acts;
-            let (p, _) = b.prove_l1_in::<E>(opening, &counts, [i as u8; 32]).unwrap();
+            let (p, _) = b.prove_l1(opening, &counts, [i as u8; 32]).unwrap();
             let proved = t.elapsed();
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
@@ -147,32 +130,22 @@ fn pieces<E: SemField>(opening: Opening1) {
             // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
             let beside = check_in(&of_this, &programs.book, &words, 1_300_000, Some(450)).unwrap();
             assert!(beside.calls >= words.len().div_ceil(450) && beside.calls <= all.calls + words.len().div_ceil(450));
-            println!("{name}, {} actions over {} bits at {:?}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, E::BITS, opening.target, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
+            println!("{name}, {} actions at {:?}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes; {all:?}; beside its words {} calls", acts, opening.target, 8 * words.len(), 8 * of_this[machine::k::ABSORBED], 8 * of_this.len(), beside.calls);
             println!("  {:?}", dsig_solana_wire::semvm::key::profile(&of_this).unwrap());
         }
     }
     // A room for no deposit in the way has none.
-    assert!(batch_of(1, true).prove_l1_in::<E>(opening, &ROOMS[1].1.counts().unwrap(), [0; 32]).is_err());
-    assert!(batch(1).prove_l1_in::<E>(opening, &Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
+    assert!(batch_of(1, true).prove_l1(opening, &ROOMS[1].1.counts().unwrap(), [0; 32]).is_err());
+    assert!(batch(1).prove_l1(opening, &Room { legs: 2, ..ROOMS[0].1 }.counts().unwrap(), [0; 32]).is_err());
 }
 
 /// A changed word is refused, by the check that reads it: the prover grinds again after its change, so that the transcript is one a
 /// verifier takes up to the word's own check.
 #[test]
 fn a_changed_word_is_refused_where_it_is_read() {
-    changed_words::<BinExt>(Opening1::EVERYDAY);
-}
-
-/// The same over `GF(2^192)` at the Common128 target.
-#[test]
-fn a_changed_word_over_192_bits_is_refused_where_it_is_read() {
-    changed_words::<dsig_binfield::BinExt192>(Opening1::COMMON);
-}
-
-fn changed_words<E: SemField>(opening: Opening1) {
     let room = ROOMS[0];
-    let (p, _) = batch(1).prove_l1_in::<E>(opening, &room.1.counts().unwrap(), [9; 32]).unwrap();
-    let programs = programs_in::<E>(room.0);
+    let (p, _) = batch(1).prove_l1(Opening1::COMMON, &room.1.counts().unwrap(), [9; 32]).unwrap();
+    let programs = programs(room.0);
     let (mut key, book) = (p.key(&programs).unwrap(), &programs.book);
     // No grinding: what the program checks of the drawn word is that its low bits are zero.
     let ops = key[machine::k::OPS] as usize;
@@ -201,7 +174,7 @@ fn changed_words<E: SemField>(opening: Opening1) {
     // Everything the prover sends before the queries: rounds, values and links of each coprocessor, the claim batch, the opening's
     // sum-check and its final polynomial's low half. A root of an inner tree is absorbed there too and is the trees' to check.
     let roots: Vec<usize> = (1..key[machine::k::STAGES] as usize).map(|s| key[machine::k::STAGE_ROOTS + s] as usize).collect();
-    for i in (header..last + E::WORDS * 64).step_by(211).filter(|i| !roots.iter().any(|r| (*r..r + 4).contains(i))) {
+    for i in (header..last + BinExt192::WORDS * 64).step_by(211).filter(|i| !roots.iter().any(|r| (*r..r + 4).contains(i))) {
         assert_eq!(refused(i, i as u32 % 64), (machine::PROGRAM, Refused::Program), "word {i} of {absorbed}");
     }
     // The root before and after, the instance, a digest: the program ties the statement to the table.
@@ -231,7 +204,7 @@ fn the_openings_a_chain_can_check() {
             for (log_inv_rate, final_vars, grinding) in [(4, 6, 20), (4, 4, 20), (5, 6, 20), (6, 6, 20), (6, 4, 20), (6, 4, 24), (7, 4, 22), (8, 4, 22)] {
                 let opening = Opening1 { target, shape: ChainOpening { log_inv_rate, final_vars, grinding } };
                 let t = std::time::Instant::now();
-                let p = match batch(1).prove_l1_with(opening, &counts, [3; 32]) {
+                let p = match batch(1).prove_l1(opening, &counts, [3; 32]) {
                     Ok(p) => p.0,
                     Err(e) => {
                         println!("{name} {target:?} 2^-{log_inv_rate} final {final_vars} grinding {grinding}: {e:?}");
@@ -266,75 +239,34 @@ fn the_openings_a_chain_can_check() {
     }
 }
 
-/// A batch proved over `GF(2^192)`, in the two smaller rooms and at both targets: the native verifier takes it; it is shorter than
-/// the proof over `GF(2^320)`; it is its bytes; a receiver of the other field, of another target or of another batch refuses it; and
-/// a changed byte anywhere in it is refused.
+/// A batch proved in the two smaller rooms and at both targets: the native verifier takes it; it is its bytes; a receiver of another
+/// target or of another batch refuses it; and a changed byte anywhere in it is refused.
 #[test]
-fn a_batch_is_proved_over_192_bits() {
-    use crate::sem_vm::SemVmBinPcsProof;
-    use dsig_binfield::BinExt192;
+fn a_proof_is_of_its_batch_and_its_target() {
     for (name, room) in &ROOMS[..2] {
         let counts = room.counts().unwrap();
         for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-            let (wide, _) = batch(1).prove_l1_with(opening, &counts, [5; 32]).unwrap();
-            let (narrow, _) = batch(1).prove_l1_in::<BinExt192>(opening, &counts, [5; 32]).unwrap();
-            wide.verify().unwrap();
-            narrow.verify().unwrap_or_else(|e| panic!("{name} {opening:?}: {e:?}"));
-            let (wb, nb) = (wide.proof.to_bytes(), narrow.proof.to_bytes());
-            let (ww, nw) = (wide.words().unwrap().len(), narrow.words().unwrap().len());
-            assert!(nb.len() < wb.len() && nw < ww, "{name}: {} bytes and {nw} words against {} and {ww}", nb.len(), wb.len());
-            assert_eq!(SemVmBinPcsProof::<BinExt192>::decode(&nb).as_ref(), Some(&narrow.proof));
-            // The other field's receiver, and this one's of another target.
-            let as_wide = SemVmBinPcsProof::<BinExt>::decode(&nb);
-            assert!(as_wide.is_none_or(|p| step_book().verify(&narrow.statement, &p, &opening.policy()).is_err()), "{name}: read over GF(2^320)");
+            let (p, _) = batch(1).prove_l1(opening, &counts, [5; 32]).unwrap();
+            p.verify().unwrap_or_else(|e| panic!("{name} {opening:?}: {e:?}"));
+            let bytes = p.proof.to_bytes();
+            assert_eq!(SemVmBinPcsProof::<BinExt192>::decode(&bytes).as_ref(), Some(&p.proof));
+            // The receiver of another target.
             let other = if opening == Opening1::COMMON { Opening1::EVERYDAY } else { Opening1::COMMON };
-            assert!(step_book().verify(&narrow.statement, &narrow.proof, &other.policy().over::<BinExt192>()).is_err(), "{name}: another target");
+            assert!(step_book().verify(&p.statement, &p.proof, &other.policy().over::<BinExt192>()).is_err(), "{name}: another target");
             // Another batch's statement.
-            let (two, _) = batch(2.min(room.transactions as u64 / 2)).prove_l1_in::<BinExt192>(opening, &counts, [6; 32]).unwrap();
-            if two.statement != narrow.statement {
-                assert!(step_book().verify(&two.statement, &narrow.proof, &narrow.policy()).is_err(), "{name}: another statement");
+            let (two, _) = batch(2.min(room.transactions as u64 / 2)).prove_l1(opening, &counts, [6; 32]).unwrap();
+            if two.statement != p.statement {
+                assert!(step_book().verify(&two.statement, &p.proof, &p.policy()).is_err(), "{name}: another statement");
             }
             // A changed byte: the proof does not decode, or the verifier refuses it.
-            let step = nb.len() / 48 + 1;
-            for at in (0..nb.len()).step_by(step).chain([nb.len() - 1]) {
-                let mut bad = nb.clone();
+            let step = bytes.len() / 48 + 1;
+            for at in (0..bytes.len()).step_by(step).chain([bytes.len() - 1]) {
+                let mut bad = bytes.clone();
                 bad[at] ^= 1 << (at % 8);
-                let taken = SemVmBinPcsProof::<BinExt192>::decode(&bad).is_some_and(|p| step_book().verify(&narrow.statement, &p, &narrow.policy()).is_ok());
-                assert!(!taken, "{name} {opening:?}: byte {at} of {} changed", nb.len());
+                let taken = SemVmBinPcsProof::<BinExt192>::decode(&bad).is_some_and(|q| step_book().verify(&p.statement, &q, &p.policy()).is_ok());
+                assert!(!taken, "{name} {opening:?}: byte {at} of {} changed", bytes.len());
             }
-            println!("{name} {:?}: {} proof bytes over GF(2^192), {} over GF(2^320); words for L1 {nw} and {ww}", opening.target, nb.len(), wb.len());
-        }
-    }
-}
-
-/// What a proof over each field is, room by room and opening by opening: the words L1 would be given (as bytes), and the time to
-/// prove. The rate of the largest room is `2^-5`, which fits the memory a test has.
-#[test]
-#[ignore = "a survey; prints"]
-fn the_rooms_over_each_field() {
-    use crate::sem_vm::ChainOpening;
-    use dsig_binfield::BinExt192;
-    fn row<E: SemField>(n: u64, opening: Opening1, counts: &SemTileCounts) -> (usize, std::time::Duration, u64) {
-        let b = batch(n);
-        let acts = b.acts;
-        let t = std::time::Instant::now();
-        let (p, _) = b.prove_l1_in::<E>(opening, counts, [3; 32]).unwrap();
-        let proved = t.elapsed();
-        p.verify().unwrap();
-        (8 * p.words().unwrap().len(), proved, acts)
-    }
-    for (name, room, n) in [("small", ROOMS[0].1, 1), ("large", ROOMS[1].1, 10), ("huge", ROOMS[2].1, 42), ("open", ROOMS[3].1, 10)] {
-        let counts = room.counts().unwrap();
-        let rates: &[usize] = if name == "huge" { &[4, 5] } else { &[4, 6] };
-        for (target, log_inv_rate) in [(BinTarget::Everyday80, 4)].into_iter().chain(rates.iter().map(|r| (BinTarget::Common128, *r))) {
-            let opening = Opening1 { target, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } };
-            let (wide, tw, acts) = row::<BinExt>(n, opening, &counts);
-            let (narrow, tn, _) = row::<BinExt192>(n, opening, &counts);
-            println!(
-                "{name}, {acts} actions, {target:?} 2^-{log_inv_rate}: {narrow} bytes over GF(2^192) ({} transactions of 3,600), proved in {tn:?}; {wide} over GF(2^320) ({}), in {tw:?}",
-                narrow.div_ceil(3600),
-                wide.div_ceil(3600)
-            );
+            println!("{name} {:?}: {} proof bytes, {} words for L1", opening.target, bytes.len(), p.words().unwrap().len());
         }
     }
 }

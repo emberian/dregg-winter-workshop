@@ -7,9 +7,9 @@ import PanZk.Zkvm.SolanaSquaredFold
 A transparent proof of the step book is a list of words, which the transcript absorbs, and the openings of its table. L1
 replays the transcript over the words, runs the verifier of each coprocessor and of the claim batch on the absorbed and the
 drawn words, and checks the opening. Those verifiers are the straight-line programs (`TransparentRun.VOp F`) that
-`TransparentEmit` compiles to regions of a parent book when `F` is `bin320`; here they are written as they are, one step
-after another, for a proof over `bin320` (five words a value) or over `bin192` (three). What a program checks of its
-streams is `TransparentRun.accepts` in that field.
+`TransparentEmit` compiles to regions of a parent book when `F` is `bin320`, the field recursion proves over; here they are
+written as they are, one step after another, for a proof over `bin192`, whose values are three words. What a program checks
+of its streams is `TransparentRun.accepts` in that field.
 
 The verifier is of whatever book the shape is of, so long as its coprocessors are among `TransparentEmit.families`. The book that
 checks `.zolean` certificates is such a one, and L1 checks a treasury's admission by it (`SolanaSquaredBook/L1Vault`).
@@ -49,12 +49,12 @@ def mark (b : ByteArray) (m : TransparentVm.Mark) : ByteArray :=
   let list (b : ByteArray) (put : ByteArray → Nat → ByteArray) (l : List Nat) := l.foldl put (u32 b l.length)
   list (list (list (u32 (u32 (u8 b m.kind) m.first) m.last) u64 m.params) u32 m.args) u32 m.outs
 
-/-- `verifier.vops` of proofs over `F`, from the shape of a batch over `F` in `dir`. The number of steps, and of each its
+/-- `verifier.vops` of a room's proofs, from the shape of one of them in `dir`. The number of steps, and of each its
 first absorbed word, one past its last, its operations and which of them are structured ones; the header's step, which L1 has from the receiver, is not
 among them. Then of each varying statement word its places in the header and in the wiring run, and the exports word its
 bits are from. -/
-def emit (F : ChallengeField) (dir : String) : IO Unit := do
-  let { verifier := B, places, bitsAt, .. } ← Fold.shape F dir
+def emit (dir : String) : IO Unit := do
+  let { verifier := B, places, bitsAt, .. } ← Fold.shape bin192 dir
   let steps := B.steps.filter (·.name != "header")
   let mut b := u32 ByteArray.empty steps.length
   for s in steps do
@@ -63,17 +63,15 @@ def emit (F : ChallengeField) (dir : String) : IO Unit := do
     b := s.marks.foldl mark (u32 b s.marks.length)
   b := u32 b places.wiring.length
   for ((i, w), j) in places.wiring.zipIdx do
-    b := u32 (u32 (u32 b (places.header + i)) w) (bitsAt + TransparentVm.exportWords F * 64 * j)
+    b := u32 (u32 (u32 b (places.header + i)) w) (bitsAt + TransparentVm.exportWords bin192 * 64 * j)
   IO.FS.writeBinFile s!"{dir}/verifier.vops" b
-  IO.println s!"{steps.length} steps over {F.bits} bits, {(steps.map (·.prog.length)).sum} operations, {b.size} bytes"
+  IO.println s!"{steps.length} steps, {(steps.map (·.prog.length)).sum} operations, {b.size} bytes"
 
-/-- `ssq-l1-emit <dir> [192|320]`: the programs of proofs over the field of that many bits, `320` when none is named. A
-room's shape over `GF(2^192)` is in a directory of its own, since its transcript is another. -/
+/-- `ssq-l1-emit <dir>`: the programs of the room whose shape is in `dir`. -/
 def main (args : List String) : IO Unit :=
   match args with
-  | [dir] | [dir, "320"] => emit bin320 dir
-  | [dir, "192"] => emit bin192 dir
-  | _ => throw (IO.userError "usage: ssq-l1-emit <dir> [192|320]")
+  | [dir] => emit dir
+  | _ => throw (IO.userError "usage: ssq-l1-emit <dir>")
 
 #assert_std_axioms op emit main
 

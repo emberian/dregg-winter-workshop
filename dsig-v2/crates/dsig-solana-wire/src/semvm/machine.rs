@@ -2,7 +2,7 @@
 //! The check of a transparent `SemVm` proof in as many calls as it takes.
 //!
 //! A check is an account: the proof, and how far the check has come. The proof is the words its transcript absorbs, in order, and
-//! then the openings of its trees. A call goes on from where the last one stopped, spending what [`Fe`] and [`price`] say each unit
+//! then the openings of its trees. A call goes on from where the last one stopped, spending what [`price`] says each unit
 //! of work costs until the next one does not fit; nothing reads the transaction's meter.
 //!
 //! 1. The key's program runs on the absorbed and the drawn words, and every value it checks is zero. The transcript is run over the
@@ -15,16 +15,18 @@
 //! are there, in order from the first, and the check goes on over those.
 //!
 //! The program is `PanZk.Zkvm.TransparentRun`'s for each coprocessor and the claim batch, made smaller ([`super::key`]), and
-//! the arithmetic of the opening. The challenge field is `GF(2^64)^3` or `GF(2^64)^5`, as the key says ([`Fe`]). Field values are
-//! in the tower basis of [`crate::field`]; the proof's are not, and are mapped as they are read.
+//! the arithmetic of the opening. The challenge field is `GF(2^192)`, three words a value over `GF(2^64)`. Field values are in the tower
+//! basis of [`crate::field`]; the proof's are not, and are mapped as they are read.
 
-use crate::field::{Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, ext5_combine, ext5_forms, gf64_mul};
+use crate::field::{Ext3, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, gf64_mul};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK05");
+pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK06");
 /// The rows of the circuits that keys run over ([`super::key::book`]).
 pub const BOOK_MAGIC: u64 = u64::from_le_bytes(*b"SSQROWS1");
 pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK03");
+/// Words of a value of the challenge field, `GF(2^192)`.
+pub const LIMBS: usize = 3;
 
 /// The words of a key before its tables, by name.
 pub mod k {
@@ -36,8 +38,8 @@ pub mod k {
     pub const STATEMENT: usize = 3;
     pub const ROOT: usize = 4;
     /// The header's words; a word for each run of equal turns of the transcript, the words absorbed, then drawn, 16 bits each, and how
-    /// many turns; a constant, of as many words as the field has limbs, and a constant
-    /// of the base field; the program, four units a word: each where it is in the key and how many.
+    /// many turns; a constant, of three words, and a constant of the base field; the program, four units a word: each where it is in the
+    /// key and how many.
     pub const HEADER_AT: usize = 5;
     pub const TURNS: usize = 6;
     pub const CONSTS: usize = 8;
@@ -64,15 +66,13 @@ pub mod k {
     /// Eight words: each stage's variables, then eight: the first absorbed word of its root.
     pub const STAGE_VARS: usize = 26;
     pub const STAGE_ROOTS: usize = 34;
-    /// Words of a field value: 3 or 5.
-    pub const LIMBS: usize = 42;
     /// Words of the statement: [`super::STATEMENT_WORDS`] of a state book with the step book's outputs, 15 of a book without any.
-    pub const STATEMENT_LEN: usize = 43;
+    pub const STATEMENT_LEN: usize = 42;
     /// The digest of the account that has the circuits' rows.
-    pub const BOOK: usize = 44;
+    pub const BOOK: usize = 43;
     /// The unit the program starts at. Before it are the bodies it calls.
-    pub const START: usize = 48;
-    pub const LEN: usize = 49;
+    pub const START: usize = 47;
+    pub const LEN: usize = 48;
 }
 pub const MAX_STAGES: usize = 8;
 /// Words of step `t` of a code of `2^domain` positions, and where they are among those of all steps.
@@ -223,7 +223,7 @@ const CALLED: usize = 7;
 
 const FACTOR_VARS: usize = 40;
 
-/// Compute units of the work that is no field's, over what it costs at most.
+/// Compute units of the machine's work, over what it costs at most.
 pub mod price {
     /// The instruction, and the one beside it that writes the next words of the proof.
     pub const CALL: u64 = 12_000;
@@ -237,110 +237,30 @@ pub mod price {
     pub const HASH: u64 = 450;
     /// A bit of a query's place, a fold.
     pub const PLACE_BIT: u64 = 90;
-}
 
-/// A challenge field as the machine computes in it: `GF(2^64)^LIMBS` over the tower basis, and what its work costs in compute units,
-/// at most.
-pub trait Fe: SlabExt {
-    /// Base products of a product.
-    const FORMS: usize;
-    const LOAD: u64;
-    const MUL: u64;
-    const ADD: u64;
-    const TERM: u64;
-    const PRODUCT: u64;
-    const SQUARE: u64;
+    // Of field values: one read, a product, a sum, a term of a sum, a product of a sum of products, a square.
+    pub const LOAD: u64 = 300;
+    pub const MUL: u64 = 1_300;
+    pub const ADD: u64 = 110;
+    pub const TERM: u64 = 35;
+    pub const PRODUCT: u64 = 1_330;
+    pub const SQUARE: u64 = 330;
     /// A value times one of the base field.
-    const SCALED: u64;
+    pub const SCALED: u64 = 800;
     /// A value times one that many are multiplied by, in a loop over registers.
-    const PRE: u64;
-
-    fn of(l: impl Fn(usize) -> u64) -> Self;
-    fn words(&self) -> &[u64];
-    /// The values of the linear forms whose products make a product.
-    fn forms(self) -> [u64; 9];
-    fn combine(f: [u64; 9]) -> Self;
-    /// `x^(2^64)`, which is linear over the base field.
-    fn frob64(self) -> Self;
-    /// `x Y`, `Y` the generator over the base field.
-    fn times_y(self) -> Self;
+    pub const PRE: u64 = 1_060;
 }
 
-impl Fe for Ext5 {
-    const FORMS: usize = 9;
-    const LOAD: u64 = 480;
-    const MUL: u64 = 2_600;
-    const ADD: u64 = 150;
-    const TERM: u64 = 50;
-    const PRODUCT: u64 = 2_640;
-    const SQUARE: u64 = 800;
-    const SCALED: u64 = 1_250;
-    const PRE: u64 = 2_150;
-
-    #[inline(always)]
-    fn of(l: impl Fn(usize) -> u64) -> Self {
-        Ext5([l(0), l(1), l(2), l(3), l(4)])
-    }
-    #[inline(always)]
-    fn words(&self) -> &[u64] {
-        &self.0
-    }
-    #[inline(always)]
-    fn forms(self) -> [u64; 9] {
-        ext5_forms(self)
-    }
-    #[inline(always)]
-    fn combine(f: [u64; 9]) -> Self {
-        ext5_combine(f)
-    }
-    #[inline(always)]
-    fn frob64(self) -> Self {
-        self.frob1()
-    }
-    #[inline(always)]
-    fn times_y(self) -> Self {
-        let [a, b, c, d, e] = self.0;
-        Ext5([e, a, b ^ e, c, d])
-    }
+/// The value of the words `l`.
+#[inline(always)]
+fn of(l: impl Fn(usize) -> u64) -> Ext3 {
+    Ext3([l(0), l(1), l(2)])
 }
 
-impl Fe for Ext3 {
-    const FORMS: usize = 5;
-    const LOAD: u64 = 300;
-    const MUL: u64 = 1_300;
-    const ADD: u64 = 110;
-    const TERM: u64 = 35;
-    const PRODUCT: u64 = 1_330;
-    const SQUARE: u64 = 330;
-    const SCALED: u64 = 800;
-    const PRE: u64 = 1_060;
-
-    #[inline(always)]
-    fn of(l: impl Fn(usize) -> u64) -> Self {
-        Ext3([l(0), l(1), l(2)])
-    }
-    #[inline(always)]
-    fn words(&self) -> &[u64] {
-        &self.0
-    }
-    #[inline(always)]
-    fn forms(self) -> [u64; 9] {
-        let [a, b, c, d, e] = ext3_forms(self);
-        [a, b, c, d, e, 0, 0, 0, 0]
-    }
-    #[inline(always)]
-    fn combine([a, b, c, d, e, ..]: [u64; 9]) -> Self {
-        ext3_combine([a, b, c, d, e])
-    }
-    #[inline(always)]
-    fn frob64(self) -> Self {
-        self.frob1()
-    }
-    #[inline(always)]
-    fn times_y(self) -> Self {
-        let [a, b, c] = self.0;
-        Ext3([c, a ^ c, b])
-    }
+/// `x Y`, `Y` the generator over the base field.
+#[inline(always)]
+fn times_y(Ext3([a, b, c]): Ext3) -> Ext3 {
+    Ext3([c, a ^ c, b])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,7 +320,7 @@ pub fn from_tower(x: u64) -> u64 {
 
 /// A key and a check under way. Offsets into the key are the key's own, which whoever trusts the check has pinned; what is
 /// written is inside the check whatever the key says.
-pub struct Machine<'a, H, F> {
+pub struct Machine<'a, H> {
     h: &'a H,
     key: &'a [u64],
     book: &'a [u64],
@@ -420,7 +340,6 @@ pub struct Machine<'a, H, F> {
     /// What the program checks, noted and not checked.
     #[cfg(feature = "std")]
     seen: Option<alloc::vec::Vec<super::key::Check>>,
-    field: core::marker::PhantomData<F>,
 }
 
 /// Whether the payer of the check whose first words are `c` may write into its proof from word `at` on: a word the transcript has
@@ -435,31 +354,24 @@ pub fn writable(c: &[u64], at: u64) -> bool {
     }
 }
 
-/// Words of a field value under a key.
-fn limbs(key: &[u64]) -> Option<usize> {
-    key.get(k::LIMBS).map(|l| *l as usize).filter(|l| matches!(l, 3 | 5))
-}
-
-/// `(frob, query, factors)` words of a check's scratch, for a field of `l` limbs.
-const fn scratch(l: usize) -> (usize, usize, usize) {
-    // `s`, `t`, the two points and the sum; per query its place in two stages and in the tree being climbed, two folds, a digest.
-    (l * (64 + l + 2 * MAX_FROB + 1), MAX_QUERIES * (3 + 2 * l + 4), l * FACTOR_VARS * FACTOR_VARS)
-}
+// Words of a check's scratch. The ring switch's: `s`, `t`, the two points and the sum; per query its place in two stages and in the
+// tree being climbed, two folds, a digest; the folds' factors.
+const FROB_WORDS: usize = LIMBS * (64 + LIMBS + 2 * MAX_FROB + 1);
+const QUERY_WORDS: usize = MAX_QUERIES * (3 + 2 * LIMBS + 4);
+const FACTOR_WORDS: usize = LIMBS * FACTOR_VARS * FACTOR_VARS;
 
 /// Words of a check before its proof.
 pub fn state_words(key: &[u64]) -> Option<usize> {
     let (draws, regs) = (*key.get(k::DRAWS)? as usize, *key.get(k::REGS)? as usize);
-    let l = limbs(key)?;
     if key.len() < k::LEN || key[k::MAGIC] != KEY_MAGIC || draws > 1 << 16 || regs > NONE as usize || key[k::DOMAIN] as usize >= FACTOR_VARS {
         return None;
     }
     // The drawn words and the registers make room for what comes after the check.
-    let room = draws + l * regs;
+    let room = draws + LIMBS * regs;
     if room < STATEMENT_WORDS + super::settle::WORDS {
         return None;
     }
-    let (frob, query, factors) = scratch(l);
-    Some(c::LEN + room + frob + query + factors)
+    Some(c::LEN + room + FROB_WORDS + QUERY_WORDS + FACTOR_WORDS)
 }
 
 type Step<T = ()> = Result<T, Refused>;
@@ -472,15 +384,8 @@ pub fn crank<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64]
 
 /// [`crank`], and how many of the units are left.
 pub fn spend<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64], budget: u64, there: u64) -> Step<(bool, u64)> {
-    fn go<H: Keccak256Oracle, F: Fe>(h: &H, key: &[u64], book: &[u64], c: &mut [u64], budget: u64, there: u64) -> Step<(bool, u64)> {
-        let mut m = Machine::<H, F>::new(h, key, book, c, there)?;
-        Ok((m.crank(budget)?, m.left))
-    }
-    match limbs(key) {
-        Some(3) => go::<H, Ext3>(h, key, book, c, budget, there),
-        Some(5) => go::<H, Ext5>(h, key, book, c, budget, there),
-        _ => Err(Refused::Key),
-    }
+    let mut m = Machine::new(h, key, book, c, there)?;
+    Ok((m.crank(budget)?, m.left))
 }
 
 /// Whether the check under `key` whose first words are `c` is in the middle of the ring switch's weight.
@@ -492,29 +397,21 @@ pub fn weighing(key: &[u64], c: &[u64]) -> bool {
 /// Run the key's program from its start on what the check holds, the transcript being done, and say what it checks.
 #[cfg(feature = "std")]
 pub fn checks<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64]) -> Step<alloc::vec::Vec<super::key::Check>> {
-    match limbs(key) {
-        Some(3) => Machine::<H, Ext3>::new(h, key, book, c, u64::MAX)?.checks(),
-        Some(5) => Machine::<H, Ext5>::new(h, key, book, c, u64::MAX)?.checks(),
-        _ => Err(Refused::Key),
-    }
+    Machine::new(h, key, book, c, u64::MAX)?.checks()
 }
 
-impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
+impl<'a, H: Keccak256Oracle> Machine<'a, H> {
     /// The check in the account `c` under `key`, which has the digest the check names, as `book` has the one the key names.
     pub fn new(h: &'a H, key: &'a [u64], book: &'a [u64], c: &'a mut [u64], there: u64) -> Step<Self> {
         let proof = state_words(key).ok_or(Refused::Key)?;
-        if limbs(key) != Some(F::LIMBS) {
-            return Err(Refused::Key);
-        }
         if c.len() < proof || c[c::MAGIC] != CHECK_MAGIC || c.len() - proof != c[c::PROOF] as usize || c[c::PROOF] < key[k::ABSORBED] {
             return Err(Refused::Length);
         }
         let draws = c::LEN;
         let regs = draws + key[k::DRAWS] as usize;
         let nregs = key[k::REGS] as usize;
-        let frob = regs + F::LIMBS * nregs;
-        let (f, q, _) = scratch(F::LIMBS);
-        let query = frob + f;
+        let frob = regs + LIMBS * nregs;
+        let query = frob + FROB_WORDS;
         let there = there.min(c[c::PROOF]) as usize;
         Ok(Machine {
             h,
@@ -526,7 +423,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             nregs,
             frob,
             query,
-            factors: query + q,
+            factors: query + QUERY_WORDS,
             proof,
             consts: key[k::CONSTS] as usize,
             there,
@@ -534,7 +431,6 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             spent: false,
             #[cfg(feature = "std")]
             seen: None,
-            field: core::marker::PhantomData,
         })
     }
 
@@ -573,8 +469,8 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     }
 
     #[cfg(feature = "std")]
-    fn made(v: &F) -> super::key::Check {
-        super::key::Check::Made(core::array::from_fn(|i| v.words().get(i).copied().unwrap_or(0)))
+    fn made(v: &Ext3) -> super::key::Check {
+        super::key::Check::Made(v.0)
     }
 
     /// Take `n` units for the next piece of work, if there are as many.
@@ -610,22 +506,22 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// Words of the proof or drawn, as a field value.
     #[inline(never)]
-    fn value(&self, at: usize) -> F {
-        F::of(|i| to_tower(look(self.c, at + i)))
+    fn value(&self, at: usize) -> Ext3 {
+        of(|i| to_tower(look(self.c, at + i)))
     }
 
     #[inline(always)]
-    fn load(&self, at: usize) -> F {
-        F::of(|i| look(self.c, at + i))
+    fn load(&self, at: usize) -> Ext3 {
+        of(|i| look(self.c, at + i))
     }
 
     #[inline(always)]
-    fn store(&mut self, at: usize, v: &F) {
-        self.c[at..at + F::LIMBS].copy_from_slice(v.words());
+    fn store(&mut self, at: usize, v: &Ext3) {
+        self.c[at..at + LIMBS].copy_from_slice(&v.0);
     }
 
     #[inline(always)]
-    fn drawn(&self, i: usize) -> F {
+    fn drawn(&self, i: usize) -> Ext3 {
         self.value(self.draws + i)
     }
 
@@ -707,15 +603,15 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// The value in a register or among the constants.
     #[inline(always)]
-    fn operand(&self, r: u16) -> F {
-        let (w, at): (&[u64], usize) = if r < CONST { (self.c, self.regs + F::LIMBS * r as usize) } else { (self.key, self.consts + F::LIMBS * (r - CONST) as usize) };
-        F::of(|i| look(w, at + i))
+    fn operand(&self, r: u16) -> Ext3 {
+        let (w, at): (&[u64], usize) = if r < CONST { (self.c, self.regs + LIMBS * r as usize) } else { (self.key, self.consts + LIMBS * (r - CONST) as usize) };
+        of(|i| look(w, at + i))
     }
 
     /// The sum of the operands `list`.
     #[inline(always)]
-    fn total(&self, list: &[u16]) -> F {
-        let mut s = F::ZERO;
+    fn total(&self, list: &[u16]) -> Ext3 {
+        let mut s = Ext3::ZERO;
         for r in list {
             s ^= self.operand(*r);
         }
@@ -724,9 +620,9 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// Leave `v` in the register `dst`, or check that it is zero.
     #[inline(always)]
-    fn put(&mut self, dst: u16, v: &F) -> Step {
+    fn put(&mut self, dst: u16, v: &Ext3) -> Step {
         #[cfg(feature = "std")]
-        if dst == NONE && self.note(|| super::key::Check::Zero(core::array::from_fn(|i| v.words().get(i).copied().unwrap_or(0)))) {
+        if dst == NONE && self.note(|| super::key::Check::Zero(v.0)) {
             return Ok(());
         }
         if dst == NONE {
@@ -735,7 +631,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         if dst as usize >= self.nregs {
             return Err(Refused::Key);
         }
-        self.store(self.regs + F::LIMBS * dst as usize, v);
+        self.store(self.regs + LIMBS * dst as usize, v);
         Ok(())
     }
 
@@ -744,7 +640,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     fn program(&mut self) -> Step {
         let key = self.key;
         let ops = units(&key[key[k::OPS] as usize..], key[k::OPS + 1] as usize);
-        let (all, l) = (key[k::ABSORBED] as usize, F::LIMBS);
+        let (all, l) = (key[k::ABSORBED] as usize, LIMBS);
         let mut pc = if self.at(PC) == 0 { key[k::START] as usize } else { self.at(PC) };
         let (mut absorbed, mut drawn) = self.bases();
         loop {
@@ -789,7 +685,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     3
                 }
                 op::MUL => {
-                    if !self.take(F::MUL) {
+                    if !self.take(price::MUL) {
                         break;
                     }
                     let v = times(&self.operand(look(o, 2)), &self.operand(look(o, 3)));
@@ -797,7 +693,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     4
                 }
                 op::MUL_ADD => {
-                    if !self.take(F::MUL) {
+                    if !self.take(price::MUL) {
                         break;
                     }
                     let v = self.operand(look(o, 2)) ^ times(&self.operand(look(o, 3)), &self.operand(look(o, 4)));
@@ -805,7 +701,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     5
                 }
                 op::ADD => {
-                    if !self.take(F::ADD) {
+                    if !self.take(price::ADD) {
                         break;
                     }
                     let v = self.operand(look(o, 2)) ^ self.operand(look(o, 3));
@@ -817,11 +713,11 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     len => len,
                 },
                 op::SELECT => {
-                    if !self.take(price::OP + F::TERM * n as u64) {
+                    if !self.take(price::OP + price::TERM * n as u64) {
                         break;
                     }
                     let w = self.word(o[2] as usize);
-                    let mut s = F::ZERO;
+                    let mut s = Ext3::ZERO;
                     for t in o[3..3 + 2 * n].chunks_exact(2) {
                         if w >> (t[0] & 63) & 1 == 1 {
                             s ^= self.total(&t[1..]);
@@ -860,7 +756,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     3
                 }
                 op::RING => {
-                    if !self.take(F::MUL * 64 * l as u64 + 4_000 * l as u64) {
+                    if !self.take(price::MUL * 64 * l as u64 + 4_000 * l as u64) {
                         break;
                     }
                     let v = self.ring(o[2], o[3] as usize);
@@ -892,14 +788,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 }
                 op::PROD => {
                     let count: usize = (0..n).map(|i| 1 + (look(o, 2 + 2 * i) >> 13) as usize).sum();
-                    if !self.take(price::OP + (F::MUL + 2 * F::TERM) * count as u64) {
+                    if !self.take(price::OP + (price::MUL + 2 * price::TERM) * count as u64) {
                         break;
                     }
-                    let (mut v, mut first) = (F::ONE, true);
+                    let (mut v, mut first) = (Ext3::ONE, true);
                     for i in 0..n {
                         let (a, b) = (look(o, 2 + 2 * i), look(o, 3 + 2 * i));
                         for j in 0..=a >> 13 {
-                            let f = self.operand((a & 0x1fff) + j) ^ self.operand(if b < CONST { b + j } else { b }) ^ F::ONE;
+                            let f = self.operand((a & 0x1fff) + j) ^ self.operand(if b < CONST { b + j } else { b }) ^ Ext3::ONE;
                             v = if first { f } else { times(&v, &f) };
                             first = false;
                         }
@@ -909,7 +805,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 }
                 op::LAY => {
                     let count: usize = (0..n).map(|i| look(o, 3 + 2 * i) as usize).sum();
-                    if !self.take(price::OP + price::READ * n as u64 + F::ADD * count as u64) {
+                    if !self.take(price::OP + price::READ * n as u64 + price::ADD * count as u64) {
                         break;
                     }
                     self.lay(&o[2..], n, look(o, 1), count)?;
@@ -938,14 +834,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     5
                 }
                 op::BITS => {
-                    if !self.take(price::OP + F::TERM * n as u64) {
+                    if !self.take(price::OP + price::TERM * n as u64) {
                         break;
                     }
                     let (mut w, mut at) = (self.word(look(o, 2) as usize), self.row(look(o, 3), n)?);
                     if n < 64 {
                         w &= (1 << n) - 1;
                     }
-                    let mut s = F::ZERO;
+                    let mut s = Ext3::ZERO;
                     while w != 0 {
                         if w & 1 == 1 {
                             s ^= self.load(at);
@@ -956,40 +852,40 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                     4
                 }
                 op::GATHER => {
-                    if !self.take(price::OP + F::TERM + F::PRODUCT * n as u64) {
+                    if !self.take(price::OP + price::TERM + price::PRODUCT * n as u64) {
                         break;
                     }
                     let at = self.row(look(o, 2), n)?;
-                    let mut acc = [0u64; 9];
+                    let mut acc = [0u64; 5];
                     for i in 0..n {
                         product(&mut acc, &self.load(at + l * i), &self.operand(look(o, 4 + i)));
                     }
                     let t = look(o, 3);
-                    let v = if t == NONE { F::combine(acc) } else { self.operand(t) ^ F::combine(acc) };
+                    let v = if t == NONE { ext3_combine(acc) } else { self.operand(t) ^ ext3_combine(acc) };
                     self.put(look(o, 1), &v)?;
                     4 + n
                 }
                 op::DOT => {
                     let terms = look(o, 1) as usize;
-                    if !self.take(price::OP + F::TERM * terms as u64 + F::PRODUCT * n as u64) {
+                    if !self.take(price::OP + price::TERM * terms as u64 + price::PRODUCT * n as u64) {
                         break;
                     }
-                    let mut v = F::ZERO;
+                    let mut v = Ext3::ZERO;
                     for i in 0..terms {
                         v ^= self.operand(look(o, 3 + i));
                     }
-                    let mut acc = [0u64; 9];
+                    let mut acc = [0u64; 5];
                     for i in 0..n {
                         let at = 3 + terms + 2 * i;
                         product(&mut acc, &self.operand(look(o, at)), &self.operand(look(o, at + 1)));
                     }
-                    v ^= F::combine(acc);
+                    v ^= ext3_combine(acc);
                     self.put(look(o, 2), &v)?;
                     3 + terms + 2 * n
                 }
                 op::MOVE => {
                     let n = look(o, 2) as usize;
-                    if !self.take(price::OP + F::ADD * n as u64) {
+                    if !self.take(price::OP + price::ADD * n as u64) {
                         break;
                     }
                     let (to, from) = (self.row(look(o, 1), n)?, self.row(look(o, 3), n)?);
@@ -1054,7 +950,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             return Err(Refused::Key);
         }
         let count: usize = (0..n).map(|i| look(o, 6 + 2 * i) as usize).sum();
-        if !self.take(price::OP + price::READ * n as u64 + F::ADD * count as u64) {
+        if !self.take(price::OP + price::READ * n as u64 + price::ADD * count as u64) {
             return Ok(None);
         }
         self.lay(&o[5..], n, 0, count)?;
@@ -1065,7 +961,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// `n` runs of registers, or constants, `count` values in all, into the registers from `dst` on.
     #[inline(never)]
     fn lay(&mut self, runs: &[u16], n: usize, dst: u16, count: usize) -> Step {
-        let (mut to, l) = (self.row(dst, count)?, F::LIMBS);
+        let (mut to, l) = (self.row(dst, count)?, LIMBS);
         for i in 0..n {
             let (x, count) = (look(runs, 2 * i), look(runs, 2 * i + 1) as usize);
             if x < CONST {
@@ -1083,13 +979,13 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// `n` values from word `at` on, into registers from `dst` on, if that fits.
     #[inline(always)]
     fn read(&mut self, at: usize, dst: u16, n: usize) -> Step<bool> {
-        if !self.take(price::READ + F::LOAD * n as u64) {
+        if !self.take(price::READ + price::LOAD * n as u64) {
             return Ok(false);
         }
         let to = self.row(dst, n)?;
         for i in 0..n {
-            let v = self.value(at + F::LIMBS * i);
-            self.store(to + F::LIMBS * i, &v);
+            let v = self.value(at + LIMBS * i);
+            self.store(to + LIMBS * i, &v);
         }
         Ok(true)
     }
@@ -1099,24 +995,24 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// Where the registers `r..r + n` are, which the check has.
     #[inline(always)]
     fn row(&self, r: u16, n: usize) -> Step<usize> {
-        if r as usize + n > self.nregs { Err(Refused::Key) } else { Ok(self.regs + F::LIMBS * r as usize) }
+        if r as usize + n > self.nregs { Err(Refused::Key) } else { Ok(self.regs + LIMBS * r as usize) }
     }
 
     /// [`op::TABLE`]. `PIECE`: the next of the values to be made from the one its highest bit clears.
     #[inline(never)]
     fn table(&mut self, o: &[u16], n: usize) -> Step<bool> {
-        let (l, len) = (F::LIMBS, look(o, 2) as usize);
+        let (l, len) = (LIMBS, look(o, 2) as usize);
         let (t, x) = (self.row(look(o, 1), len)?, self.row(look(o, 3), n)?);
         if n == 0 || n > 16 || len == 0 || len > 1 << n {
             return Err(Refused::Key);
         }
         let mut i = self.at(PIECE);
         if i == 0 {
-            if !self.take(price::OP + 2 * F::ADD) {
+            if !self.take(price::OP + 2 * price::ADD) {
                 return Ok(false);
             }
             let r = self.load(x);
-            self.store(t, &(r ^ F::ONE));
+            self.store(t, &(r ^ Ext3::ONE));
             if len > 1 {
                 self.store(t + l, &r);
             }
@@ -1130,10 +1026,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 break;
             }
             let r = self.load(x + l * layer).pre_mul();
-            while i < end && self.take(F::PRE) {
+            while i < end && self.take(price::PRE) {
                 let low = t + l * (i - half);
                 let a = self.load(low);
-                let high = F::pre_mul_apply(&r, a);
+                let high = Ext3::pre_mul_apply(&r, a);
                 self.store(low, &(a ^ high));
                 if i < len {
                     self.store(t + l * i, &high);
@@ -1153,10 +1049,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::PLACES`]. `PIECE`: values made.
     #[inline(never)]
     fn places_of(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let (t, x) = (self.row(look(o, 1), 3 * n)?, self.row(look(o, 3), n)?);
         let mut i = self.at(PIECE);
-        while i < n && self.take(F::ADD) {
+        while i < n && self.take(price::ADD) {
             let v = self.load(x + l * i);
             self.store(t + l * i, &v);
             i += 1;
@@ -1164,8 +1060,8 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         while i >= n && i < 3 * n && self.take(price::OP) {
             let (by, end) = if i < 2 * n { (look(o, 4), 2 * n) } else { (look(o, 5), 3 * n) };
             let by = self.operand(by).pre_mul();
-            while i < end && self.take(F::PRE) {
-                let v = F::pre_mul_apply(&by, self.load(t + l * (i % n)));
+            while i < end && self.take(price::PRE) {
+                let v = Ext3::pre_mul_apply(&by, self.load(t + l * (i % n)));
                 self.store(t + l * i, &v);
                 i += 1;
             }
@@ -1181,14 +1077,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// coefficients are its value at 0 and the claim. `PIECE`: rounds done.
     #[inline(never)]
     fn rounds(&mut self, o: &[u16], d: usize) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let (base, w) = (self.bases(), look(o, 6) as usize);
         let (absorbed, drawn) = (base.0 + look(o, 4) as usize, base.1 + look(o, 5) as usize);
         let t = self.row(look(o, 1), n + 1)?;
         if d == 0 || d > 16 {
             return Err(Refused::Key);
         }
-        let cost = price::OP + F::LOAD * (d as u64 + 1) + (F::SCALED + F::ADD) * (d * (d + 1) / 2 - 1) as u64 + (F::MUL + 60) * d as u64;
+        let cost = price::OP + price::LOAD * (d as u64 + 1) + (price::SCALED + price::ADD) * (d * (d + 1) / 2 - 1) as u64 + (price::MUL + 60) * d as u64;
         let mut i = self.at(PIECE);
         if i == 0 {
             let claim = self.operand(look(o, 3));
@@ -1199,11 +1095,11 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 break;
             }
             let at = self.proof + absorbed + i * d * l;
-            let mut c = [F::ZERO; 17];
+            let mut c = [Ext3::ZERO; 17];
             c[0] = self.value(at);
             c[1] = self.load(t + l * n);
             // The values at 1, 2, .. less that at 0.
-            let mut y = [F::ZERO; 17];
+            let mut y = [Ext3::ZERO; 17];
             y[1] = c[1];
             for j in 2..=d {
                 y[j] = self.value(at + (j - 1) * l) ^ c[0];
@@ -1218,7 +1114,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let r = self.drawn(drawn + i * l);
             let mut v = c[d];
             for j in (0..d).rev() {
-                v = c[j] ^ times(&(r ^ F::from_gf64(GF2_64(to_tower(j as u64)))), &v);
+                v = c[j] ^ times(&(r ^ Ext3::from_gf64(GF2_64(to_tower(j as u64)))), &v);
             }
             self.store(t + l * i, &r);
             self.store(t + l * n, &v);
@@ -1231,7 +1127,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::QUADS`]. `PIECE`: rounds done.
     #[inline(never)]
     fn quads(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let base = self.bases();
         let (absorbed, drawn) = (base.0 + look(o, 4) as usize, base.1 + look(o, 5) as usize);
         let t = self.row(look(o, 1), n + 1)?;
@@ -1241,7 +1137,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             self.store(t + l * n, &claim);
         }
         while i < n {
-            if !self.reach(absorbed + 2 * (i + 1) * l, drawn + (i + 1) * l)? || !self.take(price::OP + 3 * F::LOAD + 2 * F::MUL) {
+            if !self.reach(absorbed + 2 * (i + 1) * l, drawn + (i + 1) * l)? || !self.take(price::OP + 3 * price::LOAD + 2 * price::MUL) {
                 break;
             }
             let at = self.proof + absorbed + 2 * i * l;
@@ -1269,10 +1165,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// The sum of the values that `list` numbers, of those from word `t` on.
     #[inline(always)]
-    fn sum_at(&self, t: usize, list: &[u16]) -> F {
-        let mut s = F::ZERO;
+    fn sum_at(&self, t: usize, list: &[u16]) -> Ext3 {
+        let mut s = Ext3::ZERO;
         for p in list {
-            s ^= self.load(t + F::LIMBS * *p as usize);
+            s ^= self.load(t + LIMBS * *p as usize);
         }
         s
     }
@@ -1284,22 +1180,22 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         let (dst, places, bits) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), 0)?, self.row(look(o, 4), 64)?);
         let mut i = start + self.at(PIECE);
         if i == start {
-            self.store(dst, &F::ZERO);
+            self.store(dst, &Ext3::ZERO);
         }
         while i < end {
             let e = &b[i..];
             let n = e[4] as usize;
-            if !self.take(price::OP + F::MUL + F::TERM * (64 + n) as u64) {
+            if !self.take(price::OP + price::MUL + price::TERM * (64 + n) as u64) {
                 break;
             }
             let mut c = e[..4].iter().rev().fold(0, |w, u| w << 16 | *u as u64);
-            let mut s = F::ZERO;
+            let mut s = Ext3::ZERO;
             let mut at = bits;
             while c != 0 {
                 if c & 1 == 1 {
                     s ^= self.load(at);
                 }
-                (c, at) = (c >> 1, at + F::LIMBS);
+                (c, at) = (c >> 1, at + LIMBS);
             }
             let v = self.load(dst) ^ times(&s, &self.sum_at(places, &e[5..5 + n]));
             self.store(dst, &v);
@@ -1313,27 +1209,27 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(never)]
     fn rows(&mut self, o: &[u16]) -> Step<bool> {
         let (b, start, end) = self.entry(look(o, 2) as usize)?;
-        let l = F::LIMBS;
+        let l = LIMBS;
         let row = |i: usize| self.row(look(o, i), 0);
         let (dst, places, words, shifts) = (self.row(look(o, 1), 1)?, row(3)?, row(4)?, row(5)?);
         let mut i = start + self.at(PIECE);
         if i == start {
-            self.store(dst, &F::ZERO);
+            self.store(dst, &Ext3::ZERO);
         }
         while i < end {
             let e = &b[i..];
             let (word, n, total) = (e[0] as usize, e[1] as usize, e[2] as usize);
-            if !self.take(price::OP + F::MUL + F::PRODUCT * n as u64 + F::TERM * total as u64) {
+            if !self.take(price::OP + price::MUL + price::PRODUCT * n as u64 + price::TERM * total as u64) {
                 break;
             }
-            let (mut acc, mut at) = ([0u64; 9], 3);
+            let (mut acc, mut at) = ([0u64; 5], 3);
             for _ in 0..n {
                 let (shift, k) = ((e[at] & 0xff) as usize, (e[at] >> 8) as usize);
                 let s = self.sum_at(places, &e[at + 1..at + 1 + k]);
                 product(&mut acc, &s, &self.load(shifts + l * shift));
                 at += 1 + k;
             }
-            let v = self.load(dst) ^ times(&F::combine(acc), &self.load(words + l * word));
+            let v = self.load(dst) ^ times(&ext3_combine(acc), &self.load(words + l * word));
             self.store(dst, &v);
             i += at;
         }
@@ -1344,11 +1240,11 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::INDEX`]. `PIECE`: values made.
     #[inline(never)]
     fn index(&mut self, ops: &[u16], o: &[u16], low: usize) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let t = self.row(look(o, 1), n)?;
         let (a, b) = (self.row(look(o, 4), 0)?, self.row(look(o, 5), 0)?);
         let mut i = self.at(PIECE);
-        while i < n && self.take(F::MUL) {
+        while i < n && self.take(price::MUL) {
             let x = look(ops, look(o, 3) as usize + i) as usize;
             let v = times(&self.load(a + l * (x & ((1 << low) - 1))), &self.load(b + l * (x >> low)));
             self.store(t + l * i, &v);
@@ -1360,15 +1256,15 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// `eq` of a coordinate, the value at `at`, and a bit.
     #[inline(always)]
-    fn eq_bit(&self, at: usize, bit: bool) -> F {
+    fn eq_bit(&self, at: usize, bit: bool) -> Ext3 {
         let x = self.load(at);
-        if bit { x } else { x ^ F::ONE }
+        if bit { x } else { x ^ Ext3::ONE }
     }
 
     /// [`op::SELECTORS`]. `PIECE`: values made.
     #[inline(never)]
     fn selectors(&mut self, ops: &[u16], o: &[u16], vars: usize) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let list = look(o, 3) as usize;
         let (t, r) = (self.row(look(o, 1), n + 1)?, self.row(look(o, 4), vars)?);
         let block = |i: usize| {
@@ -1392,10 +1288,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 let differ = (s >> (d - m)) ^ (sel >> (depth - m));
                 m - (32 - differ.leading_zeros() as usize).min(m)
             };
-            if !self.take(price::OP + F::MUL * (depth - same) as u64) {
+            if !self.take(price::OP + price::MUL * (depth - same) as u64) {
                 break;
             }
-            let mut v = if same == 0 { F::ONE } else { self.load(path + l * same) };
+            let mut v = if same == 0 { Ext3::ONE } else { self.load(path + l * same) };
             for j in same..depth {
                 let f = self.eq_bit(r + l * (vars - 1 - j), sel >> (depth - 1 - j) & 1 == 1);
                 v = if j == 0 { f } else { times(&v, &f) };
@@ -1413,22 +1309,22 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(never)]
     fn covers(&mut self, ops: &[u16], list: usize, n: usize, z: usize, a: usize, to: usize) {
         // `eq` of the coordinates from the highest on, along the last block's place.
-        let mut path = [F::ONE; 17];
-        let (mut sum, mut before) = (F::ONE, (0usize, 0u32));
+        let mut path = [Ext3::ONE; 17];
+        let (mut sum, mut before) = (Ext3::ONE, (0usize, 0u32));
         for i in 0..n {
             let (head, index) = (look(ops, list + 2 * i), look(ops, list + 2 * i + 1) as u32);
             if head >> 8 == 1 {
-                self.store(to + F::LIMBS * i, &sum);
+                self.store(to + LIMBS * i, &sum);
                 continue;
             }
             let depth = a - (head as usize).min(a);
             let m = before.0.min(depth);
             let differ = (before.1 >> (before.0 - m)) ^ (index >> (depth - m));
             for j in m - (32 - differ.leading_zeros() as usize).min(m)..depth {
-                let f = self.eq_bit(z + F::LIMBS * (a - 1 - j), index >> (depth - 1 - j) & 1 == 1);
+                let f = self.eq_bit(z + LIMBS * (a - 1 - j), index >> (depth - 1 - j) & 1 == 1);
                 path[j + 1] = if j == 0 { f } else { times(&path[j], &f) };
             }
-            self.store(to + F::LIMBS * i, &path[depth]);
+            self.store(to + LIMBS * i, &path[depth]);
             sum ^= path[depth];
             before = (depth, index);
         }
@@ -1436,10 +1332,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// `eq` of the first `k` coordinates of an axis, from word `z` on, and as many of the point from word `r` on, for `k` up to `n`.
     #[inline(never)]
-    fn prefixes(&self, z: usize, r: usize, n: usize, out: &mut [F; 17]) {
-        out[0] = F::ONE;
+    fn prefixes(&self, z: usize, r: usize, n: usize, out: &mut [Ext3; 17]) {
+        out[0] = Ext3::ONE;
         for k in 0..n {
-            let f = self.load(z + F::LIMBS * k) ^ self.load(r + F::LIMBS * k) ^ F::ONE;
+            let f = self.load(z + LIMBS * k) ^ self.load(r + LIMBS * k) ^ Ext3::ONE;
             out[k + 1] = if k == 0 { f } else { times(&out[k], &f) };
         }
     }
@@ -1447,7 +1343,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::TILING`]. `PIECE`: one more than the covers of the first axis done.
     #[inline(never)]
     fn tiling(&mut self, ops: &[u16], o: &[u16], vars: usize) -> Step<bool> {
-        let l = F::LIMBS;
+        let l = LIMBS;
         let list = look(o, 2) as usize;
         let [a, m, b, n] = core::array::from_fn(|i| look(ops, list + i) as usize);
         if a > 16 || b > 16 || vars != 6 + a + b {
@@ -1458,11 +1354,11 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         let (first, second) = (list + 4, list + 4 + 2 * m);
         let places = second + 2 * n;
         let (ca, cb, pa) = (dst + l, dst + l * (1 + m), dst + l * (1 + m + n));
-        let mut p = [F::ONE; 17];
+        let mut p = [Ext3::ONE; 17];
         let mut i = self.at(PIECE);
         if i == 0 {
             // At most two products a cover and one a coordinate.
-            if !self.take(price::OP + (F::MUL + F::TERM) * (2 * (m + n) + 2 * a + b) as u64) {
+            if !self.take(price::OP + (price::MUL + price::TERM) * (2 * (m + n) + 2 * a + b) as u64) {
                 return Ok(false);
             }
             self.covers(ops, first, m, z + 6 * l, a, ca);
@@ -1471,29 +1367,29 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             for (k, p) in p.iter().enumerate().take(a + 1) {
                 self.store(pa + l * k, p);
             }
-            self.store(dst, &F::ZERO);
+            self.store(dst, &Ext3::ZERO);
             i = 1;
         }
         let free = |i: usize| (look(ops, i) & 0xff) as usize;
         while i <= m {
             let f = free(first + 2 * (i - 1)).min(a);
             let most = (0..n).map(|j| free(second + 2 * j)).max().unwrap_or(0).min(b);
-            if !self.take(price::OP + F::MUL * (most + n + 2) as u64 + F::PRODUCT * n as u64) {
+            if !self.take(price::OP + price::MUL * (most + n + 2) as u64 + price::PRODUCT * n as u64) {
                 break;
             }
             self.prefixes(z + (6 + a) * l, r + (6 + f) * l, most, &mut p);
-            let mut acc = [0u64; 9];
+            let mut acc = [0u64; 5];
             for j in 0..n {
                 let c = times(&self.load(cb + l * j), &p[free(second + 2 * j).min(b)]);
                 let sel = self.load(s + l * look(ops, places + n * (i - 1) + j) as usize);
                 product(&mut acc, &c, &sel);
             }
             let u = times(&self.load(ca + l * (i - 1)), &self.load(pa + l * f));
-            let v = self.load(dst) ^ times(&F::combine(acc), &u);
+            let v = self.load(dst) ^ times(&ext3_combine(acc), &u);
             self.store(dst, &v);
             i += 1;
         }
-        if i <= m || !self.take(F::MUL * 7) {
+        if i <= m || !self.take(price::MUL * 7) {
             self.set(PIECE, i);
             return Ok(false);
         }
@@ -1507,17 +1403,17 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::HORNER`]. `PIECE`: values taken in, from the last on.
     #[inline(never)]
     fn horner(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let (dst, x) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), n)?);
         let mut i = self.at(PIECE);
-        if !self.take(price::OP + F::ADD) {
+        if !self.take(price::OP + price::ADD) {
             return Ok(false);
         }
         let beta = self.operand(look(o, 4)).pre_mul();
-        let mut v = if i == 0 { F::ZERO } else { self.load(dst) };
-        while i < n && self.take(F::PRE) {
+        let mut v = if i == 0 { Ext3::ZERO } else { self.load(dst) };
+        while i < n && self.take(price::PRE) {
             let at = self.load(x + l * (n - 1 - i));
-            v = if i == 0 { at } else { F::pre_mul_apply(&beta, v) ^ at };
+            v = if i == 0 { at } else { Ext3::pre_mul_apply(&beta, v) ^ at };
             i += 1;
         }
         self.store(dst, &v);
@@ -1528,15 +1424,15 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::SCALE`]. `PIECE`: values made.
     #[inline(never)]
     fn scale(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let (t, x) = (self.row(look(o, 1), n)?, self.row(look(o, 3), n)?);
         let mut i = self.at(PIECE);
         if !self.take(price::OP) {
             return Ok(false);
         }
         let k = self.operand(look(o, 4)).pre_mul();
-        while i < n && self.take(F::PRE) {
-            let v = F::pre_mul_apply(&k, self.load(x + l * i));
+        while i < n && self.take(price::PRE) {
+            let v = Ext3::pre_mul_apply(&k, self.load(x + l * i));
             self.store(t + l * i, &v);
             i += 1;
         }
@@ -1547,19 +1443,19 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// [`op::INNER`]. `PIECE`: products added.
     #[inline(never)]
     fn inner(&mut self, o: &[u16]) -> Step<bool> {
-        let (l, n) = (F::LIMBS, look(o, 2) as usize);
+        let (l, n) = (LIMBS, look(o, 2) as usize);
         let (dst, x, y) = (self.row(look(o, 1), 1)?, self.row(look(o, 3), n)?, self.row(look(o, 4), n)?);
         let mut i = self.at(PIECE);
-        if !self.take(price::OP + F::ADD) {
+        if !self.take(price::OP + price::ADD) {
             return Ok(false);
         }
-        let mut acc = [0u64; 9];
+        let mut acc = [0u64; 5];
         let from = i;
-        while i < n && self.take(F::PRODUCT) {
+        while i < n && self.take(price::PRODUCT) {
             product(&mut acc, &self.load(x + l * i), &self.load(y + l * i));
             i += 1;
         }
-        let v = F::combine(acc) ^ if from == 0 { F::ZERO } else { self.load(dst) };
+        let v = ext3_combine(acc) ^ if from == 0 { Ext3::ZERO } else { self.load(dst) };
         self.store(dst, &v);
         self.set(PIECE, if i == n { 0 } else { i });
         Ok(i == n)
@@ -1570,12 +1466,12 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     fn copy(&mut self, o: &[u16]) -> Step<bool> {
         let n = look(o, 2) as usize;
         let t = self.row(look(o, 1), n)?;
-        if !self.take(price::OP + F::ADD * n as u64) {
+        if !self.take(price::OP + price::ADD * n as u64) {
             return Ok(false);
         }
         for i in 0..n {
             let v = self.operand(look(o, 3 + i));
-            self.store(t + F::LIMBS * i, &v);
+            self.store(t + LIMBS * i, &v);
         }
         Ok(true)
     }
@@ -1584,14 +1480,14 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     #[inline(always)]
     fn sum(&mut self, o: &[u16], terms: usize) -> Step<usize> {
         let (products, scaled) = ((o[1] & 0xff) as usize, (o[1] >> 8) as usize);
-        let cost = price::OP + F::TERM * terms as u64 + F::PRODUCT * products as u64 + F::SCALED * scaled as u64;
+        let cost = price::OP + price::TERM * terms as u64 + price::PRODUCT * products as u64 + price::SCALED * scaled as u64;
         if !self.take(cost) {
             return Ok(0);
         }
         let mut at = 3 + terms;
         let mut v = self.total(&o[3..at]);
         if products != 0 {
-            let mut acc = [0u64; 9];
+            let mut acc = [0u64; 5];
             for _ in 0..products {
                 let (l, r) = ((o[at] & 0xff) as usize, (o[at] >> 8) as usize);
                 let mid = at + 1 + l;
@@ -1604,7 +1500,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 }
                 at = mid + r;
             }
-            v ^= F::combine(acc);
+            v ^= ext3_combine(acc);
         }
         for _ in 0..scaled {
             let x = self.total(&o[at + 1..at + 2]);
@@ -1622,20 +1518,20 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// `x` times the `i`-th constant of the base field.
     #[inline(never)]
-    fn scaled(&self, x: &F, i: usize) -> F {
+    fn scaled(&self, x: &Ext3, i: usize) -> Ext3 {
         x.mul_gf64(self.scalar(i))
     }
 
     /// `ring_sigma`: `sum_(k < 64 LIMBS) c_k alpha^k`, the bits of `c_k` those at `k` of the 64 values.
     #[inline(never)]
-    fn ring(&self, alpha: u16, at: usize) -> F {
+    fn ring(&self, alpha: u16, at: usize) -> Ext3 {
         let a = self.operand(alpha).pre_mul();
-        let mut s = F::ZERO;
-        for limb in (0..F::LIMBS).rev() {
-            let mut m: [u64; 64] = core::array::from_fn(|u| self.word(at + F::LIMBS * u + limb));
+        let mut s = Ext3::ZERO;
+        for limb in (0..LIMBS).rev() {
+            let mut m: [u64; 64] = core::array::from_fn(|u| self.word(at + LIMBS * u + limb));
             transpose(&mut m);
             for c in m.iter().rev() {
-                s = F::pre_mul_apply(&a, s) ^ F::from_gf64(GF2_64(to_tower(*c)));
+                s = Ext3::pre_mul_apply(&a, s) ^ Ext3::from_gf64(GF2_64(to_tower(*c)));
             }
         }
         s
@@ -1660,31 +1556,31 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// `s_a = sum_u alpha^u dual_X(u)^(2^a)` and `t_b = sum_v alpha^(64 v) dual_Y(v)^(2^b)`. The dual of a polynomial basis is
     /// `dual_X(u) = b_u / m'(X)` for `m(T) = (T + X) sum_u b_u T^u`, so `s_a = m(alpha) / ((alpha + X_a) m'(X_a))` with
     /// `X_a = X^(2^a)`, and `m(alpha)` is the product of all `alpha + X_a`: `s_a` is the product of the others over `m'(X_a)`. The
-    /// conjugate `i = a + 64 j` of a value is `frob64^j` of its `2^a`-th power, and `frob64` costs no product.
+    /// conjugate `i = a + 64 j` of a value is `frob1^j` of its `2^a`-th power, and `frob1` costs no product.
     #[inline(never)]
     fn frobenius_piece(&mut self, o: &[u16], n: usize) -> Step<bool> {
         if n > MAX_FROB {
             return Err(Refused::Key);
         }
-        let l = F::LIMBS;
+        let l = LIMBS;
         let (s, t) = (self.frob, self.frob + l * 64);
         let (zs, rs) = (t + l * l, t + l * l + l * MAX_FROB);
         let acc = rs + l * MAX_FROB;
         let key = self.key;
         let i = self.at(PIECE);
         if i == 0 {
-            if !self.take(F::PRODUCT * (3 * 64 + l as u64 + 8) + (F::SCALED + 300) * 64 + 300 * n as u64 + 4_000) {
+            if !self.take(price::PRODUCT * (3 * 64 + l as u64 + 8) + (price::SCALED + 300) * 64 + 300 * n as u64 + 4_000) {
                 return Ok(false);
             }
             let alpha = self.total(&o[2..3]);
             let (xs, ks) = (key[k::FROB_X] as usize, key[k::FROB_X] as usize + 64);
-            let factor = |a: usize| alpha ^ F::from_gf64(GF2_64(look(key, xs + a)));
-            let mut p = F::ONE;
+            let factor = |a: usize| alpha ^ Ext3::from_gf64(GF2_64(look(key, xs + a)));
+            let mut p = Ext3::ONE;
             for a in 0..64 {
                 self.store(s + l * a, &p);
                 p = times(&p, &factor(a));
             }
-            let mut q = F::ONE;
+            let mut q = Ext3::ONE;
             for a in (0..64).rev() {
                 let v = times(&self.load(s + l * a), &q).mul_pre_gf64(&PreMulGf64::new(GF2_64(look(key, ks + a))));
                 self.store(s + l * a, &v);
@@ -1696,9 +1592,9 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 beta = beta.square();
             }
             let masks = key[k::FROB_Y] as usize;
-            let mut q = F::ONE;
+            let mut q = Ext3::ONE;
             for b in 0..l {
-                self.store(t + l * b, &F::ZERO);
+                self.store(t + l * b, &Ext3::ZERO);
             }
             for v in 0..l {
                 let mut x = q;
@@ -1709,13 +1605,13 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                             self.store(t + l * b, &y);
                         }
                     }
-                    x = x.times_y();
+                    x = times_y(x);
                 }
                 q = times(&q, &beta);
             }
-            self.store(acc, &F::ZERO);
+            self.store(acc, &Ext3::ZERO);
             for j in 0..n {
-                let (z, r) = (self.total(&o[3 + j..4 + j]), self.total(&o[3 + n + j..4 + n + j]) ^ F::ONE);
+                let (z, r) = (self.total(&o[3 + j..4 + j]), self.total(&o[3 + n + j..4 + n + j]) ^ Ext3::ONE);
                 self.store(zs + l * j, &z);
                 self.store(rs + l * j, &r);
             }
@@ -1723,16 +1619,16 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             return Ok(true);
         }
         let a = i - 1;
-        if !self.take(F::PRODUCT * (l * n + l + 1) as u64 + F::SQUARE * n as u64 + 60 * (l * n) as u64 + 1_000) {
+        if !self.take(price::PRODUCT * (l * n + l + 1) as u64 + price::SQUARE * n as u64 + 60 * (l * n) as u64 + 1_000) {
             return Ok(false);
         }
-        let mut inner = F::ZERO;
+        let mut inner = Ext3::ZERO;
         for j in 0..l {
             let mut p = self.load(t + l * ((a + 64 * j) % l));
             for v in 0..n {
                 let mut z = self.load(zs + l * v);
                 for _ in 0..j {
-                    z = z.frob64();
+                    z = z.frob1();
                 }
                 p = times(&p, &(z ^ self.load(rs + l * v)));
             }
@@ -1764,12 +1660,12 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     #[inline(always)]
     fn folds(&self, stage: usize) -> usize {
-        self.query + (3 + F::LIMBS * (stage & 1)) * MAX_QUERIES
+        self.query + (3 + LIMBS * (stage & 1)) * MAX_QUERIES
     }
 
     #[inline(always)]
     fn digests(&self) -> usize {
-        self.query + (3 + 2 * F::LIMBS) * MAX_QUERIES
+        self.query + (3 + 2 * LIMBS) * MAX_QUERIES
     }
 
     fn stage_vars(&self, s: usize) -> usize {
@@ -1783,7 +1679,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         if stages == 0 || stages > MAX_STAGES || queries == 0 || queries > MAX_QUERIES {
             return Err(Refused::Key);
         }
-        let l = F::LIMBS;
+        let l = LIMBS;
         if self.at(0) == 0 {
             if !self.take(40 * (queries * queries) as u64 / 4 + 200 * queries as u64) {
                 return Ok(());
@@ -1810,7 +1706,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
         let folds: usize = (0..stages).map(|s| self.stage_vars(s)).sum();
         while self.at(0) <= folds {
             let t = self.at(0) - 1;
-            if domain < t + 1 || !self.take((F::SCALED + 200) * (domain - t) as u64 + 2_000) {
+            if domain < t + 1 || !self.take((price::SCALED + 200) * (domain - t) as u64 + 2_000) {
                 return if domain < t + 1 { Err(Refused::Key) } else { Ok(()) };
             }
             let at = self.key[self.key[k::FOLDS] as usize + t] as usize;
@@ -1819,10 +1715,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let steps = &self.key[self.key[k::STEPS] as usize + step_at(domain, t)..][..2 * len - 1];
             let by = |c: u64| beta.mul_pre_gf64(&PreMulGf64::new(GF2_64(c)));
             let row = self.factors + l * FACTOR_VARS * t;
-            let zero = alpha ^ by(steps[len]) ^ F::from_gf64(GF2_64(steps[0]));
+            let zero = alpha ^ by(steps[len]) ^ Ext3::from_gf64(GF2_64(steps[0]));
             self.store(row, &zero);
             for i in 0..domain - 1 - t {
-                let f = if i == 0 { beta } else { by(steps[len + i]) } ^ F::from_gf64(GF2_64(steps[1 + i]));
+                let f = if i == 0 { beta } else { by(steps[len + i]) } ^ Ext3::from_gf64(GF2_64(steps[1 + i]));
                 self.store(row + l + l * i, &f);
             }
             self.set(0, t + 2);
@@ -1868,16 +1764,16 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 return Ok(());
             }
             let width = 1u64 << vars;
-            let folds = if s == 0 { (width / 2) * (F::SCALED + 250) + (width / 2) * F::PRODUCT } else { width * F::PRODUCT };
+            let folds = if s == 0 { (width / 2) * (price::SCALED + 250) + (width / 2) * price::PRODUCT } else { width * price::PRODUCT };
             // The fiber's words are written, or the whole proof is.
-            let most = self.at(2) + if s == 0 { 1 } else { F::LIMBS } * width as usize;
+            let most = self.at(2) + if s == 0 { 1 } else { LIMBS } * width as usize;
             if most > self.there && self.there != self.c[c::PROOF] as usize {
                 self.spent = true;
                 return Ok(());
             }
             // Each fold adds up what the bits of the place add to its factor.
             let bits = 64 - self.c[self.places(s) + q].leading_zeros() as u64;
-            if !self.take(folds + width * F::LOAD + 1_500 + (400 + price::PLACE_BIT * bits) * vars as u64) {
+            if !self.take(folds + width * price::LOAD + 1_500 + (400 + price::PLACE_BIT * bits) * vars as u64) {
                 return Ok(());
             }
             self.leaf(s, q, vars)?;
@@ -1887,12 +1783,12 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     #[inline(never)]
     fn leaf(&mut self, s: usize, q: usize, vars: usize) -> Step {
-        let l = F::LIMBS;
+        let l = LIMBS;
         let (width, place) = (1usize << vars, self.c[self.places(s) + q]);
         let mut at = self.at(2);
-        let mut v = [F::ZERO; 32];
+        let mut v = [Ext3::ZERO; 32];
         // A fiber's words as they are hashed; of base values, for the first fold: each `lo`, and `lo + hi` to be scaled.
-        let mut raw = [0u64; 80];
+        let mut raw = [0u64; 16 * LIMBS];
         let head = header(0x1A, s, 0, place);
         let digest;
         if s == 0 {
@@ -1914,7 +1810,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             for (i, (v, raw)) in v[..width].iter_mut().zip(raw.chunks_exact_mut(l)).enumerate() {
                 if met < before && self.c[known + met] == place << vars | i as u64 {
                     *v = self.load(self.folds(s - 1) + l * met);
-                    raw.iter_mut().zip(v.words()).for_each(|(r, x)| *r = from_tower(*x));
+                    raw.iter_mut().zip(&v.0).for_each(|(r, x)| *r = from_tower(*x));
                     met += 1;
                 } else {
                     raw.copy_from_slice(self.c.get(self.proof + at..self.proof + at + l).ok_or(Refused::Length)?);
@@ -1935,7 +1831,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             let row = self.factors + l * FACTOR_VARS * (first + t);
             let half = width >> (t + 1);
             let low = vars - 1 - t;
-            let mut f = [F::ZERO; 16];
+            let mut f = [Ext3::ZERO; 16];
             f[0] = self.load(row);
             let mut j = place;
             let mut bit = low;
@@ -1955,7 +1851,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
             if s == 0 && t == 0 {
                 for u in 0..half {
                     let (lo, d) = (raw[2 * u], raw[2 * u + 1]);
-                    v[u] = f[u].mul_pre_gf64(&PreMulGf64::new(GF2_64(d))) ^ F::from_gf64(GF2_64(lo));
+                    v[u] = f[u].mul_pre_gf64(&PreMulGf64::new(GF2_64(d))) ^ Ext3::from_gf64(GF2_64(lo));
                 }
             } else {
                 for u in 0..half {
@@ -2033,7 +1929,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
     /// `AT + 1`: queries done; `AT + 3`: queries of the last stage.
     fn last(&mut self) -> Step {
-        let (vars, l) = (self.key[k::FINAL_VARS] as usize, F::LIMBS);
+        let (vars, l) = (self.key[k::FINAL_VARS] as usize, LIMBS);
         if vars > 6 {
             return Err(Refused::Key);
         }
@@ -2049,7 +1945,7 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
                 self.spent = true;
                 return Ok(());
             }
-            let cost = (1u64 << vars) * (F::SCALED + 350) + 500 + if q == 0 { F::LOAD << vars } else { 0 };
+            let cost = (1u64 << vars) * (price::SCALED + 350) + 500 + if q == 0 { price::LOAD << vars } else { 0 };
             if !self.take(cost) {
                 return Ok(());
             }
@@ -2067,10 +1963,10 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
     /// `final_codeword_at`.
     #[inline(never)]
     fn evaluate(&self, s: usize, q: usize, vars: usize) -> Step {
-        let l = F::LIMBS;
+        let l = LIMBS;
         let mut place = self.c[self.places(s) + q];
         let first: usize = (0..=s).map(|s| self.stage_vars(s)).sum();
-        let mut v = [F::ZERO; 32];
+        let mut v = [Ext3::ZERO; 32];
         let point = |step: usize, j: u64| {
             let domain = self.key[k::DOMAIN] as usize;
             let w = &self.key[self.key[k::STEPS] as usize + step_at(domain, step)..][..step_len(domain, step)];
@@ -2100,18 +1996,16 @@ impl<'a, H: Keccak256Oracle, F: Fe> Machine<'a, H, F> {
 
 /// The product. One copy of it serves the program: written out at each place it is needed, the products are most of the program's bytes.
 #[inline(never)]
-fn times<F: Fe>(a: &F, b: &F) -> F {
+fn times(a: &Ext3, b: &Ext3) -> Ext3 {
     *a * *b
 }
 
 /// Add the product, before its evaluations are put together.
 #[inline(never)]
-fn product<F: Fe>(acc: &mut [u64; 9], a: &F, b: &F) {
-    let (a, b) = (a.forms(), b.forms());
-    let mut i = 0;
-    while i < F::FORMS {
+fn product(acc: &mut [u64; 5], a: &Ext3, b: &Ext3) {
+    let (a, b) = (ext3_forms(*a), ext3_forms(*b));
+    for i in 0..5 {
         acc[i] ^= gf64_mul(a[i], b[i]);
-        i += 1;
     }
 }
 

@@ -3,21 +3,19 @@
 //!
 //! What admits a circuit for a floor is a run of the `.zolean` book, which accepts a kernel proof of the Lean statement about the two
 //! ([`super::super::vault`]). The registry of a receiver off chain checks it by a hiding proof of that run. For L1 the same run is proved
-//! as a batch is ([`super::l1`]): transparently, over `GF(2^192)`, in one room, so that one key checks every certificate, and L1 checks
+//! as a batch is ([`super::l1`]): transparently, in one room, so that one key checks every certificate, and L1 checks
 //! it call by call. Then it writes down the statement about the floor and the circuit it is given, and compares
 //! ([`dsig_solana_wire::claim_run::admitted`]).
 //!
 //! A proof for L1 hides nothing it opens of the run. Whoever wants the Lean proof kept to themselves settles in a vault without a
 //! [`Checker`](super::super::vault::Checker), whose committee takes the hiding certificate.
 
-use dsig_binfield::BinExt192;
-
 use super::StepError;
 use super::l1::{L1Proof, Opening1, shape_files_of_run};
 use crate::sem_vm::SemTileCounts;
 use crate::zolean::{HolographicEnv, ZoleanWitness, zklean_semvm_program};
 
-/// The room's name: where its shape and its programs are, beside the batches' ([`super::l1::room_dir`]).
+/// The room's name: where its shape and its programs are, beside the batches'.
 pub const ROOM: &str = "floor";
 
 /// How many lanes each region of the `.zolean` book has in a certificate, how many words its memory and how many blocks its sponge.
@@ -30,7 +28,7 @@ pub fn room() -> SemTileCounts {
 }
 
 /// Prove for L1 that the kernel accepts the proof in `wit`, of whatever statement its goal is, in the environment `env`.
-pub fn prove(env: &HolographicEnv, wit: &ZoleanWitness, opening: Opening1, entropy: [u8; 32]) -> Result<L1Proof<BinExt192>, String> {
+pub fn prove(env: &HolographicEnv, wit: &ZoleanWitness, opening: Opening1, entropy: [u8; 32]) -> Result<L1Proof, String> {
     let (exec, _) = wit.execute(env).map_err(|e| format!("{e:?}"))?;
     L1Proof::of(zklean_semvm_program(), exec, opening, &room(), entropy).map_err(|e| format!("{e:?}"))
 }
@@ -38,7 +36,7 @@ pub fn prove(env: &HolographicEnv, wit: &ZoleanWitness, opening: Opening1, entro
 /// What `ssq-l1-emit` reads of the room, from any certificate in it.
 pub fn shape_files(env: &HolographicEnv, wit: &ZoleanWitness) -> Result<Vec<(&'static str, String)>, StepError> {
     let (exec, _) = wit.execute(env).map_err(|_| StepError::Refused)?;
-    shape_files_of_run::<BinExt192>(zklean_semvm_program(), exec, &room())
+    shape_files_of_run(zklean_semvm_program(), exec, &room())
 }
 
 #[cfg(test)]
@@ -119,6 +117,6 @@ mod tests {
     fn the_shape_is_the_rooms() {
         let face = interface(&artifacts()).unwrap();
         let (_, _, wit) = statement(&face, "zklean_vaultfloor_fixed");
-        shape_is::<BinExt192>(ROOM, shape_files(face.env(), &wit).unwrap());
+        shape_is(ROOM, shape_files(face.env(), &wit).unwrap());
     }
 }

@@ -425,7 +425,7 @@ bott3-chain-gpu	dsig-vulkan	test:differential	-	keccak_gkr	light	DSIG_VULKAN_REQ
 bott3-chain-gpu	panzk-zkvm	test:vulkan_solana_squared	vulkan	a_small_batch a_hiding_batch a_batch_of_a_hundred	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1 --nocapture
 ssq-192	dsig-keccak-gkr	lib	-	tests:: power:: tail::	light	-	-
 ssq-192	dsig-slab	lib	-	adjacent_link::tests::the_link_runs_over_192_bits_as_over_320 keccak::sponge_tests::	light	-	-
-ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_batch_is_proved_over_192_bits sem_vm::tests::perm_chain_proves_and_refuses_lies_at_the_new_checks	light	-	-
+ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_proof_is_of_its_batch_and_its_target sem_vm::tests::perm_chain_proves_and_refuses_lies_at_the_new_checks	light	-	-
 hiding-memory	dsig-binfield	lib	-	pcs::tests::a_code_made_by_parts_commits_and_opens_as_the_kept_one	light	-	-
 hiding-memory	dsig-slab	lib	-	zk::tests::the_opening_makes_the_committed_words_again	light	-	-
 hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-

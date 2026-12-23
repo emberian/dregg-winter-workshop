@@ -365,7 +365,7 @@ fn pay(l: &mut Devnet, h: &dsig_solana_wire::bridge_vault::Header, exits: &[Exit
 fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     out.title("a step ledger's batch, settled by its proof on L1");
     let name = "small";
-    let programs = l1_proof::Programs::read::<dsig_binfield::BinExt>(&root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), name)?;
+    let programs = l1_proof::Programs::read(&root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), name)?;
     let room = ROOMS.iter().find(|r| r.0 == name).ok_or("the room")?.1.counts().map_err(why)?;
     let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None, floors: None };
     let (a, b, to): (Address, Address, Address) = ([0xA1; 32], [0xB2; 32], [0xAC; 32]);
@@ -392,7 +392,7 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     run(1, &[(0, -1_000), (1, 1_000)], Vec::new())?;
     run(2, &[(0, -(leaves as i64))], vec![(key_of(&to), leaves)])?;
     let data = batch.published();
-    let (proof, after) = out.time("batch of 3 actions proved for L1 (transparent, Common128)", || batch.prove_l1_with(Opening1::COMMON, &room, seed()?).map_err(why))?;
+    let (proof, after) = out.time("batch of 3 actions proved for L1 (transparent, Common128)", || batch.prove_l1(Opening1::COMMON, &room, seed()?).map_err(why))?;
     let (words, key) = (proof.words().map_err(why)?, proof.key(&programs).map_err(why)?);
 
     // The vault's name has the key's digest: the committee cannot settle anything else.

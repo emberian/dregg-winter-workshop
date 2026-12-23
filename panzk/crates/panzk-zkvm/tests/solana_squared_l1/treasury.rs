@@ -26,7 +26,7 @@ fn artifacts() -> std::path::PathBuf {
 
 /// The proof for L1 that the kernel accepts the Lean proof `stem`, over the interface or over the one without liveness. It is kept beside the
 /// hiding ones once made: the native verifier takes a kept one here, and L1 checks it whatever its origin.
-fn certificate(face: &FloorInterface, stem: &str) -> L1Proof<BinExt192> {
+fn certificate(face: &FloorInterface, stem: &str) -> L1Proof {
     let read = |n: &str| std::fs::read_to_string(artifacts().join(n)).unwrap_or_else(|e| panic!("{n}: {e} (scripts/emit-all panzk/zklean-vaultfloor)"));
     let tables = ZkLeanTables::parse(&read(&format!("{stem}.zlwit"))).unwrap();
     let weak = panzk_zkvm::floor_checker::ZkLeanFace::parse(&read("zklean_vaultfloor_weak.zlface")).unwrap().holographic_env(&Default::default()).unwrap();
@@ -35,7 +35,7 @@ fn certificate(face: &FloorInterface, stem: &str) -> L1Proof<BinExt192> {
     let (exec, _) = wit.execute(env).unwrap();
     let name = blake3::hash(&[&exec.statement.settled_root.map(u64::to_le_bytes).concat()[..], &exec.statement.fuel_out.to_le_bytes(), zklean_semvm_program().book_digest()].concat());
     let file = std::env::var_os("SSQ_ADMISSIONS").map(|d| std::path::PathBuf::from(d).join(format!("{stem}-{}.l1", &name.to_hex()[..16])));
-    if let Some(proof) = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| SemVmBinPcsProof::<BinExt192>::decode(&b)) {
+    if let Some(proof) = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| SemVmBinPcsProof::decode(&b)) {
         let p = L1Proof { program: zklean_semvm_program(), statement: exec.statement, proof, opening: Opening1::COMMON };
         p.verify().unwrap();
         return p;
@@ -121,7 +121,7 @@ impl Bench {
     }
 
     /// Have L1 check a certificate, up to the end.
-    fn certify(&mut self, p: &L1Proof<BinExt192>, salt: u8) -> (Pubkey, Spent) {
+    fn certify(&mut self, p: &L1Proof, salt: u8) -> (Pubkey, Spent) {
         let words = p.words().unwrap();
         let (check, opened) = self.l.upload(&self.floors, &words, salt);
         let (s, _) = self.l.check(&self.floors, check, &words).unwrap();
@@ -130,8 +130,8 @@ impl Bench {
 
     /// Check the proof of `batch` and tell L1 its flows. It is settled when its claims are established.
     fn prove(&mut self, s: &Shown, salt: u8) -> (Pubkey, Header, Spent) {
-        let (counts, programs) = room::<BinExt192>("claims");
-        let (proof, after) = s.batch.clone().prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [salt; 32]).unwrap();
+        let (counts, programs) = room("claims");
+        let (proof, after) = s.batch.clone().prove_l1(Opening1::COMMON, &counts, [salt; 32]).unwrap();
         let (words, key) = (proof.words().unwrap(), self.l.seal(&proof, &programs));
         assert_eq!(key.digest, self.batches);
         let (check, _) = self.l.upload(&key, &words, salt);
@@ -151,8 +151,8 @@ impl Bench {
 
 /// The digest of the key of the claims' room, from any proof in it.
 fn batches_key(s: &Shown) -> [u8; 32] {
-    let (counts, programs) = room::<BinExt192>("claims");
-    let (p, _) = s.batch.clone().prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [1; 32]).unwrap();
+    let (counts, programs) = room("claims");
+    let (p, _) = s.batch.clone().prove_l1(Opening1::COMMON, &counts, [1; 32]).unwrap();
     H.keccak256(&[&[0xFF; 4][..], machine::bytes(&p.key(&programs).unwrap())].concat())
 }
 
@@ -167,7 +167,7 @@ fn l1_admits_a_treasurys_key_itself() {
     let t0 = Instant::now();
     let face = interface(&artifacts()).unwrap();
     let c = Candidates::load(&artifacts(), std::env::var_os("SSQ_ADMISSIONS").map(std::path::PathBuf::from).as_deref()).unwrap();
-    let programs = room_programs::<BinExt192>(l1_floor::ROOM);
+    let programs = room_programs(l1_floor::ROOM);
     let owner = user(0x0A);
     let treasury = || Treasury { address: TREASURY, floor: face.floor_digest(&c.v1.floor), owner: owner.clone(), circuit: c.v1.circuit.clone(), released: 0 };
     let [fixed, split, over, dead] = ["fixed", "split", "over", "dead_weak"].map(|s| certificate(&face, &format!("zklean_vaultfloor_{s}")));

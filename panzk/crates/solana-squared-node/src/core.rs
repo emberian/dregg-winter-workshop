@@ -29,7 +29,7 @@ mod committee;
 mod observer;
 mod sequencer;
 
-use dsig_binfield::{BinExt192, BinZkProfile};
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -42,7 +42,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
-use panzk_zkvm::solana_squared::step::{Ledger, Root, prove_published_da_l1_in, wide};
+use panzk_zkvm::solana_squared::step::{Ledger, Root, prove_published_da_l1, wide};
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -648,11 +648,11 @@ fn room(name: &str) -> Result<SemTileCounts, String> {
     Ok(c)
 }
 
-/// Lean's programs for L1's check of a proof in the room `name` over `GF(2^192)`.
+/// Lean's programs for L1's check of a proof in the room `name`.
 fn room_programs(name: &str) -> Result<Programs, String> {
     let base = std::env::var_os("SSQ_L1_DIR")
         .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
-    Programs::read::<BinExt192>(&base, name)
+    Programs::read(&base, name)
 }
 
 fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
@@ -703,7 +703,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
-            let p = on_device(gpu, || tape.prove_l1_in::<BinExt192>(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
+            let p = on_device(gpu, || tape.prove_l1(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
@@ -719,7 +719,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {
             let (counts, programs, data) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
-            let made = on_device(gpu, || prove_published_da_l1_in::<BinExt192>(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
+            let made = on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
             let p = made.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,

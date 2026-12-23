@@ -1025,13 +1025,13 @@ impl ProvingTape {
         Ok(BatchZk { post: s.settled_root, acts: self.acts, claims: self.claims.clone(), ret0: s.ret0, fuel_out: s.fuel_out, proof })
     }
 
-    /// Generate the transparent L1 [`l1::L1Proof`] in `room` over challenge field `E` (e.g. `BinExt192` or `BinExt`).
-    pub fn prove_l1_in<E: crate::sem_vm::SemField>(
+    /// Generate the transparent L1 [`l1::L1Proof`] in `room`.
+    pub fn prove_l1(
         &self,
         opening: l1::Opening1,
         room: &crate::sem_vm::SemTileCounts,
         entropy: [u8; 32],
-    ) -> Result<l1::L1Proof<E>, StepError> {
+    ) -> Result<l1::L1Proof, StepError> {
         if self.exits.len() > dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
@@ -1041,14 +1041,14 @@ impl ProvingTape {
 
 /// Permissionlessly prove a locked batch directly from its ZODA-published DA bytes (`published`) when an
 /// operator's L1 lease lapses (`FractalSolanaSquared.lease_lapse_opens_proving`).
-pub fn prove_published_da_l1_in<E: crate::sem_vm::SemField>(
+pub fn prove_published_da_l1(
     inst: &Root,
     pre: &Root,
     published: &[u8],
     opening: l1::Opening1,
     room: &crate::sem_vm::SemTileCounts,
     entropy: [u8; 32],
-) -> Result<l1::L1Proof<E>, StepError> {
+) -> Result<l1::L1Proof, StepError> {
     if published.len() % 8 != 0 {
         return Err(StepError::Shape("published data is not 64-bit words"));
     }

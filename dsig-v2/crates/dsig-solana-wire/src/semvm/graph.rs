@@ -6,11 +6,13 @@
 
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, vec, vec::Vec};
 
-/// A challenge field as the proof system writes it: `limbs` words over `GF(2^64) = F_2[X]/(X^64 + X^4 + X^3 + X + 1)`, modulo
-/// `Y^5 + Y^2 + 1` for five (`GF(2^320)`) and `Y^3 + Y + 1` for three (`GF(2^192)`), the words past them zero.
-pub type E = [u64; 5];
-pub const ZERO: E = [0; 5];
-pub const ONE: E = [1, 0, 0, 0, 0];
+use super::machine::LIMBS;
+
+/// The challenge field `GF(2^192)` as the proof system writes it: three words over `GF(2^64) = F_2[X]/(X^64 + X^4 + X^3 + X + 1)`,
+/// modulo `Y^3 + Y + 1`.
+pub type E = [u64; LIMBS];
+pub const ZERO: E = [0; LIMBS];
+pub const ONE: E = [1, 0, 0];
 
 pub fn gf64_mul(a: u64, mut b: u64) -> u64 {
     let (mut r, mut a) = (0, a);
@@ -36,24 +38,17 @@ pub fn add(a: &E, b: &E) -> E {
     core::array::from_fn(|i| a[i] ^ b[i])
 }
 
-/// The product in the field of `limbs` words.
-pub fn mul(limbs: usize, a: &E, b: &E) -> E {
-    let mut p = [0u64; 9];
-    for i in 0..limbs {
-        for j in 0..limbs {
+pub fn mul(a: &E, b: &E) -> E {
+    let mut p = [0u64; 2 * LIMBS - 1];
+    for i in 0..LIMBS {
+        for j in 0..LIMBS {
             if a[i] != 0 && b[j] != 0 {
                 p[i + j] ^= gf64_mul(a[i], b[j]);
             }
         }
     }
-    // `Y^5 = Y^2 + 1`; `Y^3 = Y + 1`.
-    let mid = if limbs == 5 { 2 } else { 1 };
-    for i in (limbs..2 * limbs - 1).rev() {
-        let t = core::mem::take(&mut p[i]);
-        p[i - limbs] ^= t;
-        p[i - limbs + mid] ^= t;
-    }
-    [p[0], p[1], p[2], p[3], p[4]]
+    // `Y^3 = Y + 1`.
+    [p[0] ^ p[3], p[1] ^ p[3] ^ p[4], p[2] ^ p[4]]
 }
 
 pub type Id = u32;
@@ -61,9 +56,9 @@ pub type Id = u32;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Node {
     Const(E),
-    /// The five absorbed words from this one on.
+    /// The three absorbed words from this one on.
     Absorbed(u32),
-    /// The five drawn words from this one on.
+    /// The three drawn words from this one on.
     Drawn(u32),
     /// A bit of an absorbed word.
     Bit(u32, u8),
@@ -124,18 +119,13 @@ pub enum Kind {
     Scale,
 }
 
+#[derive(Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub(super) ids: BTreeMap<Node, Id>,
-    /// Words of a field value: 3 or 5.
-    pub limbs: usize,
 }
 
 impl Graph {
-    pub fn new(limbs: usize) -> Self {
-        Graph { nodes: Vec::new(), ids: BTreeMap::new(), limbs }
-    }
-
     pub fn put(&mut self, n: Node) -> Id {
         if let Some(&i) = self.ids.get(&n) {
             return i;
@@ -158,7 +148,7 @@ impl Graph {
         let mut by: BTreeMap<Id, E> = BTreeMap::new();
         for (x, k) in terms {
             match self.get(x) {
-                Node::Const(v) => c = add(&c, &mul(self.limbs, v, &k)),
+                Node::Const(v) => c = add(&c, &mul(v, &k)),
                 _ => {
                     let e = by.entry(x).or_insert(ZERO);
                     *e = add(e, &k);
@@ -181,7 +171,7 @@ impl Graph {
         let (mut k, mut f) = (ONE, Vec::new());
         for x in factors {
             match self.get(x) {
-                Node::Const(v) => k = mul(self.limbs, &k, v),
+                Node::Const(v) => k = mul(&k, v),
                 _ => f.push(x),
             }
         }
@@ -250,7 +240,7 @@ impl Graph {
     /// The graph rebuilt value by value: `f` makes a value of the new graph from one of the old and the new names of the
     /// old one's arguments.
     pub fn rebuild(&self, roots: &[Id], mut f: impl FnMut(&Graph, Id, &mut Graph, &dyn Fn(Id) -> Id) -> Id) -> (Graph, Vec<Id>) {
-        let (mut g, mut to) = (Graph::new(self.limbs), vec![Id::MAX; self.nodes.len()]);
+        let (mut g, mut to) = (Graph::default(), vec![Id::MAX; self.nodes.len()]);
         for x in self.order(roots) {
             to[x as usize] = f(self, x, &mut g, &|i| to[i as usize]);
         }
@@ -277,8 +267,8 @@ pub fn flatten(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
             for (y, k) in t {
                 match (uses[*y as usize], g.get(to(*y)).clone()) {
                     (1, Node::Sum(d, s)) => {
-                        c = add(&c, &mul(old.limbs, &d, k));
-                        out.extend(s.into_iter().map(|(z, m)| (z, mul(old.limbs, &m, k))));
+                        c = add(&c, &mul(&d, k));
+                        out.extend(s.into_iter().map(|(z, m)| (z, mul(&m, k))));
                     }
                     _ => out.push((to(*y), *k)),
                 }
@@ -307,7 +297,7 @@ pub fn interpolate(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
     // `x` as `r + n`.
     let node = |g: &Graph, x: Id| -> Option<(Id, u64)> {
         match g.get(x) {
-            Node::Sum(c, t) if c[1..] == [0; 4] => match t[..] {
+            Node::Sum(c, t) if c[1..] == [0; 2] => match t[..] {
                 [(r, ONE)] => Some((r, c[0])),
                 _ => None,
             },
@@ -350,7 +340,7 @@ pub fn interpolate(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
                 let mut q = vec![ZERO; p.len() + 1];
                 for (i, a) in p.iter().enumerate() {
                     q[i + 1] = add(&q[i + 1], a);
-                    q[i] = add(&q[i], &mul(old.limbs, a, &[n, 0, 0, 0, 0]));
+                    q[i] = add(&q[i], &mul(a, &[n, 0, 0]));
                 }
                 p = q;
             }
@@ -370,11 +360,11 @@ pub fn interpolate(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
                     break;
                 }
                 // p = (r + n) q + rem
-                let n = [at.get(j).copied().unwrap_or(0), 0, 0, 0, 0];
+                let n = [at.get(j).copied().unwrap_or(0), 0, 0];
                 let mut rem = ZERO;
                 let mut q = vec![ZERO; p.len() - 1];
                 for i in (0..p.len()).rev() {
-                    let v = add(&p[i], &mul(old.limbs, &rem, &n));
+                    let v = add(&p[i], &mul(&rem, &n));
                     if i > 0 {
                         q[i - 1] = v;
                     }
@@ -392,7 +382,7 @@ pub fn interpolate(g: &Graph, roots: &[Id]) -> (Graph, Vec<Id>) {
             let here = g.sum(ZERO, core::mem::take(&mut coef[j]));
             // acc = here + (r + n_j) acc, `acc` of the terms above.
             if j < d {
-                let x = g.sum([at[j], 0, 0, 0, 0], [(r, ONE)]);
+                let x = g.sum([at[j], 0, 0], [(r, ONE)]);
                 acc = g.mul(x, acc);
             }
             acc = g.add(acc, here);

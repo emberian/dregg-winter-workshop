@@ -41,26 +41,19 @@ fn opening() -> Opening1 {
     Opening1 { target: BinTarget::Common128, shape: ChainOpening { log_inv_rate, ..ChainOpening::EVEN } }
 }
 
-fn settle_hundreds<E: SemField>(k: usize) -> Cost {
+fn settle_hundreds(k: usize) -> Cost {
     let id = solana_key(&L1::vault_address().to_bytes());
     let span = hundreds(&mut step_ledger(id), k, addr(&users().bob));
     assert_eq!((span.batches().len(), span.batches().iter().map(|p| p.acts).sum::<u64>()), (k, 100 * k as u64));
-    settle_paid::<E>("span", &step_ledger(id), 100 * k, paid_by(&span), opening(), false).0
+    settle_paid("span", &step_ledger(id), 100 * k, paid_by(&span), opening(), false).0
 }
 
-/// Ten batches of a hundred actions settle by one proof over `GF(2^192)` at the Common128 target. The check costs L1 little more than one
+/// Ten batches of a hundred actions settle by one proof at the Common128 target. The check costs L1 little more than one
 /// batch's does, some 65 million units; the vault ends at the last batch's root, and the exits are claimed under the one settlement.
 #[test]
 fn ten_batches_settle_by_one_proof() {
-    let cost = settle_hundreds::<BinExt192>(10);
+    let cost = settle_hundreds(10);
     assert!(cost.units < 90_000_000, "{cost:?}");
-}
-
-/// The same over `GF(2^320)`.
-#[test]
-#[ignore = "for the qualification table"]
-fn ten_batches_settle_by_one_proof_over_320_bits() {
-    settle_hundreds::<BinExt>(10);
 }
 
 /// Whoever signs, L1 refuses a span with one batch's exits or deposit left out of what it is told, a proof of the batches after one that
@@ -83,11 +76,11 @@ fn l1_refuses_a_span_with_a_batch_missing() {
     };
     let span = of(&batches);
     let middle = step::wide(&span.batches()[1].post);
-    let (counts, programs) = room::<BinExt192>("large");
+    let (counts, programs) = room("large");
     let Paid { deposits, exits, .. } = paid_by(&span);
-    let (proof, after) = span.prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (proof, after) = span.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     // A proof of the last two alone is as good a proof. It begins where L1 is not.
-    let (late, late_after) = of(&batches[1..]).prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [6; 32]).unwrap();
+    let (late, late_after) = of(&batches[1..]).prove_l1(Opening1::COMMON, &counts, [6; 32]).unwrap();
     assert_eq!(after.root(), late_after.root());
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));

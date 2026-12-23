@@ -11,12 +11,11 @@
 //! The batches keep their roots ([`Span::batches`]). Members and light clients take each batch when it is made; the settlement goes
 //! through the same roots (`span_settles_on_l1`).
 
-use dsig_binfield::BinExt;
 use dsig_solana_wire::bridge_vault::MAX_EXITS;
 
 use super::l1::{L1Proof, Opening1};
 use super::{Batch, Ledger, Root, StepError};
-use crate::sem_vm::{SemField, SemTileCounts};
+use crate::sem_vm::SemTileCounts;
 
 /// A batch of a span: the root it left and how much of the span's actions, claims, deposits and exits are its.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,17 +97,12 @@ impl Span {
         (&self.whole.deposits, &self.whole.exits)
     }
 
-    /// Its one proof for L1, over the challenge field `E`, and the ledger after it ([`Batch::prove_l1_in`]).
-    pub fn prove_l1_in<E: SemField>(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof<E>, Ledger), StepError> {
+    /// Its one proof for L1, and the ledger after it ([`Batch::prove_l1`]).
+    pub fn prove_l1(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
         if self.whole.exits.len() > MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
-        self.whole.prove_l1_in(opening, room, entropy)
-    }
-
-    /// [`Self::prove_l1_in`] over `GF(2^320)`.
-    pub fn prove_l1(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
-        self.prove_l1_in::<BinExt>(opening, room, entropy)
+        self.whole.prove_l1(opening, room, entropy)
     }
 }
 
@@ -186,13 +180,12 @@ mod tests {
         assert_eq!(span.batches().last().unwrap().post, at.root());
     }
 
-    /// The shape the emitter reads of the room for spans is that room's, over each field.
+    /// The shape the emitter reads of the room for spans is that room's.
     #[test]
     fn the_shape_is_the_rooms() {
         use super::super::l1::{ROOMS, shape_is};
         let room = ROOMS.iter().find(|r| r.0 == "span").unwrap().1;
-        shape_is::<dsig_binfield::BinExt192>("span", room.shape_files_in::<dsig_binfield::BinExt192>().unwrap());
-        shape_is::<BinExt>("span", room.shape_files_in::<BinExt>().unwrap());
+        shape_is("span", room.shape_files().unwrap());
     }
 
     /// A batch left out, one twice, one of another instance: refused when it is added, and a tape made with one anyway does not run.

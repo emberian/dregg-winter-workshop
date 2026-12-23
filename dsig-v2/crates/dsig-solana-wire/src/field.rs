@@ -1106,7 +1106,7 @@ fn translate4([a, b, c, d]: [u64; 4]) -> [u64; 4] {
 // A quartic A = R + e*S with deg(R)<4 and S=Y⁴+Y. S vanishes
 // on GF(4) and is w on t+GF(4). The ninth value is A at infinity.
 #[inline(always)]
-pub(crate) fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
+fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
     let r = [a, b ^ e, c, d];
     let [u, v, x, y] = eval4(r);
     let mut shifted = translate4(r);
@@ -1120,7 +1120,7 @@ pub(crate) fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
 // Q=(1+w)*(translated+R)+w*h. Reduction is especially cheap here:
 // Y*S=1 and S²=1+Y³ modulo Y⁵+Y²+1.
 #[inline(always)]
-pub(crate) fn ext5_combine([a, b, c, d, e, f, g, h, top]: [u64; 9]) -> Ext5 {
+fn ext5_combine([a, b, c, d, e, f, g, h, top]: [u64; 9]) -> Ext5 {
     let r = interp4([a, b, c, d]);
     let shifted = translate4(interp4([e, f, g, h]));
     let mut q: [u64; 4] = core::array::from_fn(|i| {

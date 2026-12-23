@@ -14,9 +14,8 @@ dsig_field::huge_pages_allocator!();
 
 use std::time::Instant;
 
-use dsig_binfield::{BinExt, BinExt192, BinZkProfile};
+use dsig_binfield::BinZkProfile;
 use dsig_slab::gpu::{GpuScopeStats, GpuService, try_with_gpu};
-use panzk_zkvm::sem_vm::SemField;
 use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS, Room};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, tx_of, verify_batch_zk};
 
@@ -69,22 +68,22 @@ fn on_the_device(s: &GpuScopeStats) {
     assert!(s.dense_sessions_started >= 1, "the sum-checks: {s:?}");
 }
 
-fn l1_proofs_agree<E: SemField>(gpu: &GpuService, name: &str, opening: Opening1) {
+fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1) {
     let room = ROOMS.iter().find(|r| r.0 == name).expect("a room of ROOMS").1;
     let counts = room.counts().unwrap();
     let prove = || {
         let (_, b) = filled(&room);
         let t = Instant::now();
-        (b.prove_l1_in::<E>(opening, &counts, [5; 32]).unwrap().0, t.elapsed())
+        (b.prove_l1(opening, &counts, [5; 32]).unwrap().0, t.elapsed())
     };
-    let (cpu, cpu_time): (L1Proof<E>, _) = prove();
+    let (cpu, cpu_time): (L1Proof, _) = prove();
     let ((first, cold), stats) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
     let ((again, warm), _) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
     on_the_device(&stats);
     let words = cpu.words().unwrap();
     for p in [&first, &again] {
         assert_eq!(p.statement, cpu.statement);
-        assert!(p.proof.to_bytes() == cpu.proof.to_bytes(), "{name} at {} bits, {opening:?}: the GPU's proof bytes differ", E::BITS);
+        assert!(p.proof.to_bytes() == cpu.proof.to_bytes(), "{name}, {opening:?}: the GPU's proof bytes differ");
         assert!(p.words().unwrap() == words, "what L1 is given");
         p.verify().expect("the receiver takes the GPU's proof");
     }
@@ -94,23 +93,23 @@ fn l1_proofs_agree<E: SemField>(gpu: &GpuService, name: &str, opening: Opening1)
     let mut bad = first.clone();
     bad.statement.settled_root[0] ^= 1;
     assert!(bad.verify().is_err(), "another ledger's root is refused");
-    eprintln!("[{name}, {} actions, GF(2^{}), {:?}] {} B, the CPU's bytes | CPU {cpu_time:.2?} | GPU {cold:.2?}, then {warm:.2?} | {stats:?}", room.transactions + 1, E::BITS, opening.target, 8 * words.len());
+    eprintln!("[{name}, {} actions, {:?}] {} B, the CPU's bytes | CPU {cpu_time:.2?} | GPU {cold:.2?}, then {warm:.2?} | {stats:?}", room.transactions + 1, opening.target, 8 * words.len());
 }
 
 #[test]
 fn a_small_batch_for_l1_has_the_cpu_bytes() {
     let Some(gpu) = gpu("a_small_batch_for_l1") else { return };
     for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-        l1_proofs_agree::<BinExt192>(&gpu, "small", opening);
-        l1_proofs_agree::<BinExt>(&gpu, "small", opening);
+        l1_proofs_agree(&gpu, "small", opening);
     }
 }
 
 #[test]
 fn a_batch_of_a_hundred_for_l1_has_the_cpu_bytes() {
     let Some(gpu) = gpu("a_batch_of_a_hundred_for_l1") else { return };
-    l1_proofs_agree::<BinExt192>(&gpu, "huge", Opening1::COMMON);
-    l1_proofs_agree::<BinExt>(&gpu, "huge", Opening1::EVERYDAY);
+    for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
+        l1_proofs_agree(&gpu, "huge", opening);
+    }
 }
 
 #[test]

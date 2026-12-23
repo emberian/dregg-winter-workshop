@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use dsig_binfield::BinExt192;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::publish;
 use panzk_zkvm::solana_squared::solana_key;
@@ -382,12 +381,12 @@ fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
 /// L1 checks a proof of the batch under the key its vault names, and settles by it.
 #[test]
 fn a_vault_that_checks_proofs_settles_by_one() {
-    let programs = Programs::read::<BinExt192>(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), "small").unwrap();
+    let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), "small").unwrap();
     let counts = ROOMS[0].1.counts().unwrap();
     let exits = [Exit { recipient: [0xE1; 32], amount: 1_000_000 }];
     // The key names the vault, so the proof is made before there is one.
     let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
-    let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1_in::<BinExt192>(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
     n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), floors_enabled: false };
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));

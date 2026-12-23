@@ -3,21 +3,21 @@
 //!
 //! The proof is transparent and hashes with Keccak-256. [`L1Proof::words`] writes it down as the words its transcript absorbs and the
 //! openings of its trees, which is what `dsig_solana_wire::semvm` reads. A batch is proved in a [`Room`], a number of items of each
-//! kind it may have, and all proofs of one room over one challenge field are checked by one key ([`L1Proof::key`]), made from the
-//! verifier `ssq-l1-emit` writes for the room and the field ([`Room::shape_files_in`], [`room_dir`], Lean
-//! `PanZk.Zkvm.SolanaSquared.L1`).
+//! kind it may have, and all proofs of one room are checked by one key ([`L1Proof::key`]), made from the verifier
+//! `ssq-l1-emit` writes for the room ([`Room::shape_files`], Lean `PanZk.Zkvm.SolanaSquared.L1`). The challenge field is
+//! `GF(2^192)`, whose values are three words.
 //!
 //! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
 
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
-use dsig_binfield::{BinExt, BinTarget, ChallengeField};
+use dsig_binfield::{BinExt192, BinTarget, ChallengeField};
 use dsig_solana_wire::semvm::key::{self, Event, Form, Opening, make};
 
 use super::fold::shape_files_of;
 use crate::transparent_child::TransparentChild;
 use super::super::Account;
 use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, mint_entry, step_book, tx_of};
-use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemExecution, SemField, SemVmProgram, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
+use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemExecution, SemVmProgram, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
 /// The opening of a proof for L1: its target, and its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,30 +94,24 @@ pub const ROOMS: [(&str, Room); 6] = [
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
 ];
 
-/// Where a room's shape and its programs for proofs over `E` are, under `artifacts/sem_vm/solana_squared_l1`: the room's name for
-/// `GF(2^320)`, and that with the field's bits for another (`large-192`).
-pub fn room_dir<E: SemField>(name: &str) -> String {
-    if E::WORDS == BinExt::WORDS { name.into() } else { format!("{name}-{}", E::BITS) }
-}
-
 /// What the keys of a room are made of.
 pub struct Programs {
-    /// The verifier that Lean emits for the room's proofs over one field.
+    /// The verifier that Lean emits for the room's proofs.
     pub programs: Vec<u8>,
     /// The rows of the circuits those run over. The rooms of the step book share them: L1 holds them once.
     pub book: Vec<u64>,
 }
 
 impl Programs {
-    /// Those of the room `name` over `E`, from the directory of all rooms (`artifacts/sem_vm/solana_squared_l1`).
-    pub fn read<E: SemField>(rooms: &std::path::Path, name: &str) -> Result<Self, String> {
+    /// Those of the room `name`, from the directory of all rooms (`artifacts/sem_vm/solana_squared_l1`).
+    pub fn read(rooms: &std::path::Path, name: &str) -> Result<Self, String> {
         let of = |name: &str| {
-            let path = rooms.join(room_dir::<E>(name)).join("verifier.vops");
+            let path = rooms.join(name).join("verifier.vops");
             std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
         };
         // The room of claims has every kind of item, so every circuit of the step book. A certificate's book has one room.
         let whole = if name == super::l1_floor::ROOM { name } else { "claims" };
-        Ok(Self { programs: of(name)?, book: key::book(E::WORDS, &of(whole)?)? })
+        Ok(Self { programs: of(name)?, book: key::book(&of(whole)?)? })
     }
 }
 
@@ -173,31 +167,22 @@ impl Room {
         Ok(SemTileCounts::of(&self.full()?.run()?))
     }
 
-    /// What `ssq-l1-emit` reads of the room: the shape of a proof in it over `GF(2^320)`, `(name, text)`. The programs are of the
-    /// coprocessors and the claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion
-    /// uses.
+    /// What `ssq-l1-emit` reads of the room: the shape of a proof in it, `(name, text)`. The programs are of the coprocessors and the
+    /// claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion uses.
     pub fn shape_files(&self) -> Result<Vec<(&'static str, String)>, StepError> {
-        self.shape_files_in::<BinExt>()
-    }
-
-    /// [`Self::shape_files`] of a proof over the challenge field `E`. A value of `GF(2^192)` is absorbed and drawn as three words
-    /// where one of `GF(2^320)` is five, so each field has its transcript, its shape and its programs.
-    pub fn shape_files_in<E: SemField>(&self) -> Result<Vec<(&'static str, String)>, StepError> {
         let exec = self.full()?.run()?;
         let counts = SemTileCounts::of(&exec);
-        shape_files_of_run::<E>(step_book(), exec, &counts)
+        shape_files_of_run(step_book(), exec, &counts)
     }
 }
 
-/// A run proved for L1, a batch's or a certificate's ([`super::l1_floor`]), over the challenge field `E`: `GF(2^320)`, or `GF(2^192)`,
-/// whose values are three words where the other's are five, so that the proof is shorter and each of the check's products about half
-/// the work.
+/// A run proved for L1, a batch's or a certificate's ([`super::l1_floor`]).
 #[derive(Clone, Debug)]
-pub struct L1Proof<E: SemField = BinExt> {
+pub struct L1Proof {
     /// The book the run is of.
     pub program: &'static SemVmProgram,
     pub statement: SemVmStatement,
-    pub proof: SemVmBinPcsProof<E>,
+    pub proof: SemVmBinPcsProof<BinExt192>,
     /// The opening it was proved with, which its key is of.
     pub opening: Opening1,
 }
@@ -206,41 +191,31 @@ impl Batch {
     /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. The proof names the claims the
     /// batch leaves, and L1 settles by it only when it has established them itself: [`super::l1_claims::script`] of [`Batch::claims`]
     /// says how, or which claim it cannot.
-    pub fn prove_l1(self, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
-        self.prove_l1_with(Opening1::EVERYDAY, room, entropy)
-    }
-
-    /// [`Self::prove_l1`] with the opening `opening`.
-    pub fn prove_l1_with(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
-        self.prove_l1_in(opening, room, entropy)
-    }
-
-    /// [`Self::prove_l1_with`] over the challenge field `E`.
-    pub fn prove_l1_in<E: SemField>(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof<E>, Ledger), StepError> {
+    pub fn prove_l1(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
         Ok((L1Proof::of(step_book(), self.run()?, opening, room, entropy)?, self.ledger))
     }
 }
 
 /// The files `ssq-l1-emit` reads of the form of the runs of `program` in `room`, from one of them.
-pub(super) fn shape_files_of_run<E: SemField>(program: &'static SemVmProgram, exec: SemExecution, room: &SemTileCounts) -> Result<Vec<(&'static str, String)>, StepError> {
+pub(super) fn shape_files_of_run(program: &'static SemVmProgram, exec: SemExecution, room: &SemTileCounts) -> Result<Vec<(&'static str, String)>, StepError> {
     let table = program.assemble_with_room(&exec, room)?;
-    let policy = super::fold::policy().over::<E>();
+    let policy = super::fold::policy().over::<BinExt192>();
     let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy, [0; 32]))?;
     Ok(shape_files_of(&TransparentChild { program, statement: exec.statement, policy, proof })?)
 }
 
-impl<E: SemField> L1Proof<E> {
+impl L1Proof {
     /// Prove the run `exec` of `program` in a room of the counts `room`.
     pub fn of(program: &'static SemVmProgram, exec: SemExecution, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<Self, SemVmError> {
         let table = program.assemble_with_room(&exec, room)?;
-        let options = SemProveOptions::new(opening.policy().over::<E>(), entropy);
+        let options = SemProveOptions::new(opening.policy().over::<BinExt192>(), entropy);
         let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &options)?;
         Ok(L1Proof { program, statement: exec.statement, proof, opening })
     }
 
-    /// The receiver's policy: the opening, over this proof's field.
-    pub fn policy(&self) -> SemBinPcsPolicy<E> {
-        self.opening.policy().over::<E>()
+    /// The receiver's policy.
+    pub fn policy(&self) -> SemBinPcsPolicy<BinExt192> {
+        self.opening.policy().over::<BinExt192>()
     }
 
     /// The native verifier's check of the proof.
@@ -259,13 +234,13 @@ impl<E: SemField> L1Proof<E> {
         let mut out: Vec<u64> = self.transcript()?.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
         for o in &self.proof.opening.pcs.openings {
             out.extend(o.base_fibers.iter().map(|x| x.0));
-            out.extend(o.ext_fibers.iter().flat_map(|x: &E| x.words().iter().map(|l| l.0)));
+            out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt192| x.words().iter().map(|l| l.0)));
             out.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
         }
         Ok(out)
     }
 
-    /// The key of the proofs in this one's room, which `programs` is of, over this field.
+    /// The key of the proofs in this one's room, which `programs` is of.
     pub fn key(&self, programs: &Programs) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;
         let (p, statement, root) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
@@ -289,21 +264,21 @@ impl<E: SemField> L1Proof<E> {
             grinding: p.pow_bits,
             steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
         };
-        make(&Form { limbs: E::WORDS, programs: &programs.programs, book: &programs.book, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+        make(&Form { programs: &programs.programs, book: &programs.book, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
 }
 
-/// Where the shape and the programs of the room `name` over `E` are.
+/// Where the shape and the programs of the room `name` are.
 #[cfg(test)]
-fn room_at<E: SemField>(name: &str) -> std::path::PathBuf {
+fn room_at(name: &str) -> std::path::PathBuf {
     let base = std::env::var_os("SSQ_L1_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
-    base.join(room_dir::<E>(name))
+    base.join(name)
 }
 
 /// The files the emitter reads of the room `name` are `files`. With `SSQ_L1_WRITE` set, write them.
 #[cfg(test)]
-pub(super) fn shape_is<E: SemField>(name: &str, files: Vec<(&'static str, String)>) {
-    let at = room_at::<E>(name);
+pub(super) fn shape_is(name: &str, files: Vec<(&'static str, String)>) {
+    let at = room_at(name);
     for (file, text) in files {
         let path = at.join(file);
         if std::env::var_os("SSQ_L1_WRITE").is_some() {

@@ -10,10 +10,10 @@
 //! * `runs`: a transfer by conservation steps and a swap by two runs of the token program, proved and checked;
 //! * `proofs [times]`: the proof of one run alone: a transfer by the token program, and a router's quotes, without and with
 //!   the token transfer it invokes;
-//! * `batch [large|huge] [gpu]`: a batch of the step ledger as one hiding proof, and as the proof that L1 checks, over `GF(2^192)` and
-//!   `GF(2^320)`; with `gpu`, made on the Vulkan device (a build with `--features vulkan`), each twice: the first compiles pipelines;
+//! * `batch [large|huge] [gpu]`: a batch of the step ledger as one hiding proof, and as the proof that L1 checks; with
+//!   `gpu`, made on the Vulkan device (a build with `--features vulkan`), each twice: the first compiles pipelines;
 //! * `cost <L1 units> <L1 transactions> <actions> <USD a SOL>`: the mix, priced;
-//! * `spans <USD a SOL>`: a batch or a span settled by its proof, by its length and by the proof's field, against what its actions pay.
+//! * `spans <USD a SOL>`: a batch or a span settled by its proof, by its length, against what its actions pay.
 //!
 //! Each part prints rows of `name<TAB>value`. `cost` takes what L1 spent from the LiteSVM tests of `solana_squared_e2e`, which run the
 //! vault's program; nothing here guesses it. Times are of one machine; bytes, bits and units are not.
@@ -22,14 +22,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dsig_binfield::{BinExt, BinExt192, BinZkProfile};
+use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 use panzk_zkvm::sbpf_zk_exec::cpi::{self, Program, Programs, Reserved};
 use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SBPF_MM_RODATA_START as RODATA, SbpfVersion, SbpfShardInput, SbpfSysCfg, execute_sparse_run, insn, pinned_sbpf_zk_exec_sparse_program, sbpf_raw, syscall_number};
-use panzk_zkvm::sem_vm::{SemField, SemTileCounts};
+use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, STEP_BITS, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{Availability, Node, publish};
@@ -540,15 +540,14 @@ fn batch(name: &str, gpu: bool) {
     row(format!("{name}: trace bits"), step_book().zk_trace_bits(&z.proof.trace_shape).unwrap());
     let counts = room.counts().unwrap();
     for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-        batch_for_l1::<BinExt192>(name, opening, gpu, &counts, || make().0);
-        batch_for_l1::<BinExt>(name, opening, gpu, &counts, || make().0);
+        batch_for_l1(name, opening, gpu, &counts, || make().0);
     }
 }
 
-fn batch_for_l1<E: SemField>(name: &str, opening: Opening1, gpu: bool, counts: &SemTileCounts, make: impl Fn() -> Batch) {
-    let (time, (p, _)) = made(gpu, || make().prove_l1_in::<E>(opening, counts, [5; 32]).unwrap());
+fn batch_for_l1(name: &str, opening: Opening1, gpu: bool, counts: &SemTileCounts, make: impl Fn() -> Batch) {
+    let (time, (p, _)) = made(gpu, || make().prove_l1(opening, counts, [5; 32]).unwrap());
     let (checked, _) = least(3, || p.verify().unwrap());
-    println!("{name}, GF(2^{}), {:?}\tmade in {time:?}\tchecked in {checked:?}\t{} B for L1", E::BITS, opening.target, 8 * p.words().unwrap().len());
+    println!("{name}, {:?}\tmade in {time:?}\tchecked in {checked:?}\t{} B for L1", opening.target, 8 * p.words().unwrap().len());
 }
 
 // --- Prices ---
@@ -588,19 +587,14 @@ fn cost(units: f64, transactions: f64, actions: f64, usd: f64) {
 }
 
 /// What L1 spent settling by a proof at the Common128 target, in LiteSVM (`solana_squared_e2e`): the room, how many actions it has a place
-/// for, the bits of the field, `-log2` of the opening's rate, compute units, transactions.
-const SETTLED: [(&str, u64, u32, u32, u64, u64); 11] = [
-    ("small", 3, 192, 6, 50_325_976, 60),
-    ("large", 21, 192, 4, 60_514_249, 84),
-    ("large", 21, 192, 6, 58_155_793, 74),
-    ("huge", 100, 192, 4, 65_801_898, 93),
-    ("huge", 100, 192, 5, 64_475_349, 88),
-    ("span", 1_000, 192, 4, 75_288_373, 114),
-    ("large", 21, 320, 4, 122_091_109, 119),
-    ("large", 21, 320, 6, 118_028_815, 108),
-    ("huge", 100, 320, 4, 132_744_192, 133),
-    ("huge", 100, 320, 5, 129_992_383, 124),
-    ("span", 1_000, 320, 4, 149_723_104, 158),
+/// for, `-log2` of the opening's rate, compute units, transactions.
+const SETTLED: [(&str, u64, u32, u64, u64); 6] = [
+    ("small", 3, 6, 50_325_976, 60),
+    ("large", 21, 4, 60_514_249, 84),
+    ("large", 21, 6, 58_155_793, 74),
+    ("huge", 100, 4, 65_801_898, 93),
+    ("huge", 100, 5, 64_475_349, 88),
+    ("span", 1_000, 4, 75_288_373, 114),
 ];
 
 /// The mean fee of the mix of [`cost`], in lamports.
@@ -612,12 +606,12 @@ fn spans(usd: f64) {
     let fee = mean_fee();
     // Even: the length from which the whole of the fees covers L1's. The prover, the seat and the committee are paid out of what is over.
     row("the mix's mean fee, lamports", fee);
-    for (room, most, bits, rate, units, transactions) in SETTLED {
+    for (room, most, rate, units, transactions) in SETTLED {
         for (price, name) in [(0.0, "no priority"), (0.001, "1,000 micro-lamports a unit")] {
             let lamports = 5_000.0 * transactions as f64 + price * units as f64;
             let even = (lamports / fee).ceil();
             println!(
-                "{room}, GF(2^{bits}), 2^-{rate}, {name}\t{units} units\t{transactions} transactions\t{lamports:.0} lamports\teven at {even} actions{}\t{:.0} lamports an action of {most}\tUSD {:.6}",
+                "{room}, 2^-{rate}, {name}\t{units} units\t{transactions} transactions\t{lamports:.0} lamports\teven at {even} actions{}\t{:.0} lamports an action of {most}\tUSD {:.6}",
                 if even as u64 > most { ", more than it has" } else { "" },
                 lamports / most as f64,
                 lamports / most as f64 / 1e9 * usd
