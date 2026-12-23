@@ -55,8 +55,9 @@ ARTS = ROOT / "artifacts"                            # the last emitted artifact
 SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
-LIGHT_JOBS, LIGHT_MEM, LIGHT_S = 4, "7G" if FORGE else "8G", 300
-MERGED_S, MERGED_MEM = 1500, "12G" if FORGE else "24G"      # the run of one executable for all its gates
+LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 1500      # one gate's limit; of one executable for all its gates
+MEM_SUM = 13 if FORGE else 48                        # GB: the caps of the light runs together; forge has other tenants
+BUILD_MEM, BUILD_JOBS = ("17G", 12) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 90 * 60
 WIDE_S = 3600                                        # gates of a feature set are built this often
@@ -95,7 +96,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": 0, "stepped": {}, "elsewhere": []}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "elsewhere": [], "need": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -190,6 +191,10 @@ def oid(commit, path):
 def checkout(tree, commit):
     """Make every tracked file of `tree` that of `commit` and remove untracked files Git does not
     ignore. A file whose bytes are already right keeps its timestamp."""
+    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], env=dict(os.environ, GIT_DIR=str(GIT)), capture_output=True).returncode:
+        with FETCH:                          # the other machine chose it
+            git("fetch", "-q", "--depth=1", "origin", commit)
+            git("update-ref", f"refs/seen/{commit}", commit)
     git("read-tree", "--reset", commit, tree=tree)
     git("update-index", "-q", "--really-refresh", tree=tree, ok=True)
     bad = git("diff-files", "--name-only", "-z", tree=tree)
@@ -241,7 +246,7 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
         peak = int(Path(f"{logf}.peak").read_text()) >> 20
         oom = bool(re.search(r"oom_kill [1-9]", Path(f"{logf}.oom").read_text()))
     except (OSError, ValueError):
-        pass
+        oom = rc not in (0, 124)             # the scope was stopped whole, before it could write these
     for x in ("peak", "oom"):
         Path(f"{logf}.{x}").unlink(missing_ok=True)
     return rc, round(time.time() - t0), peak, oom or rc in (137, 143)
@@ -250,6 +255,36 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
 # ---------------------------------------------------------------------------------------------
 # Cargo: which directories a crate is built from
 # ---------------------------------------------------------------------------------------------
+class Memory:
+    """The sum of the caps of runs beside each other stays within MEM_SUM. A run's cap is what it needed
+    last time and a third more, 3 GB when it has not run; one stopped at its cap runs again with all."""
+
+    def __init__(self):
+        self.free, self.cv = MEM_SUM, threading.Condition()
+
+    def run(self, key, go):
+        """`go(cap)` with a cap in GB, until it is not stopped for memory or had MEM_SUM."""
+        cap = min(MEM_SUM, max(1, -(-S["need"].get(key, 2300) * 4 // 3072)))
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.free >= cap)
+                self.free -= cap
+            try:
+                res = go(f"{cap}G")
+            finally:
+                with self.cv:
+                    self.free += cap
+                    self.cv.notify_all()
+            if res["status"] != "oom" or cap == MEM_SUM:
+                break
+            cap = min(MEM_SUM, cap * 3)
+        S["need"][key] = max(res["peak"], 300) if res["status"] != "oom" else MEM_SUM * 1024
+        return res
+
+
+MEMORY = Memory()
+
+
 class Workspace:
     """`cargo metadata` of one manifest of a tree, resolved once per lock file and manifests."""
     cache = {}
@@ -680,9 +715,9 @@ def build(src, commit, gates, d, crates, ws, last):
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
             quick = "" if man != "Cargo.toml" else "".join(f" --config profile.test.package.{c}.opt-level=1" for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
-            rc, s, pk, _ = step("batch", "build", cmd, lg, "48G", 2 * 3600, src,
+            rc, s, pk, _ = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", 14 if man == "Cargo.toml" else 4, weight=400)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", BUILD_JOBS if man == "Cargo.toml" else 4, weight=400)
             secs, peak = secs + s, max(peak, pk)
             for l in open(f"{lg}.json", errors="replace"):
                 if not l.startswith("{"):
@@ -875,7 +910,8 @@ def run_merged(src, gs, lg, who):
     names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
     want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
     filters = [] if any(not g["filters"] for g in gs) else sorted({f for g in gs for f in g["filters"].split()})
-    res = run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], MERGED_MEM, MERGED_S, lg, who, 4)
+    res = MEMORY.run(f"{g0['name']} {g0['targets'][0]} {g0['env']}",
+                     lambda cap: run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 4))
     text = lg.read_text(errors="replace")
     # Not anchored: a test may print without a newline before its line. A test that runs its own binary
     # again prints the child's line first; the last one counts.
@@ -934,21 +970,26 @@ def batch_loop():
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
+            if pick and pick == last and not reqs:
+                # Nothing new: one feature set, the one longest without a build.
+                sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
+                if sets and time.time() - S["wide"].get(sets[0], 0) > WIDE_S:
+                    S["wide"][sets[0]] = time.time()
+                    batch(pick, wide=sets[0])
+                    continue
             if not pick or pick == last and not reqs:
                 doing("batch", "waiting for the next emission")
                 time.sleep(10)
                 continue
             batch(pick)
             last = pick
-            if time.time() - S["wide"] > WIDE_S:
-                batch(pick, wide=True)
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
             time.sleep(60)
 
 
-def batch(c, wide=False):
+def batch(c, wide=None):
     src, t0 = GATE / "src", time.time()
     bid = time.strftime("%m%d-%H%M") + ("f" if wide else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
@@ -982,12 +1023,8 @@ def batch(c, wide=False):
             del S["gates"][k]
     for g, why in bad if FORGE else []:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
-    # A feature set rebuilds its crate and what it depends on, so those gates have a batch of their own
-    # once in WIDE_S, after an ordinary one (one that is asked for goes with the ordinary ones).
-    with LOCK:
-        for g in good:
-            if not g.get("request"):
-                S["gates"].setdefault(g["id"], never(g, c, bid))
+    # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
+    # most once in WIDE_S, while no new commit is ready (one that is asked for goes with the ordinary ones).
     # hbox takes what needs its memory or its GPU, forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or g["id"] in away) and not g.get("request")]
@@ -997,7 +1034,7 @@ def batch(c, wide=False):
         for k in [k for k in S["gates"] if k not in mine]:
             del S["gates"][k]
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
-    good = [g for g in good if bool(g["features"] and not g.get("request")) == wide]
+    good = [g for g in good if (f"{g['crate']} {g['features']}" if g["features"] and not g.get("request") else None) == wide]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
     while True:
@@ -1013,8 +1050,6 @@ def batch(c, wide=False):
             if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
                 S["good"][n] = c
     t["build"] = time.time() - t0 - sum(t.values())
-    if wide:
-        S["wide"] = time.time()
     # What has to run: gates whose executable changed, or whose data did (files in the crate's
     # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
     run, seq, shas = [], S["artseq"], {}
@@ -1069,7 +1104,7 @@ def batch(c, wide=False):
         if len(gs) > 1:
             got = run_merged(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
         for n, g in enumerate(gs):
-            res = got.get(g["id"]) or run_gate(src, g, g["exes"], LIGHT_MEM, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "batch", 4)
+            res = got.get(g["id"]) or MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "batch", 4))
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
                 if res["status"] == "oom" and FORGE and not g.get("request"):      # hbox has the memory
@@ -1155,7 +1190,9 @@ def slow_loop(who, heavy):
                 continue
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
-            res = run_gate(GATE / "src", j, exes, HEAVY_MEM if heavy else MERGED_MEM, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 8 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
+            def go(cap):
+                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 8 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
+            res = go(HEAVY_MEM) if heavy else MEMORY.run(gid, go)
             shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
             with LOCK:
                 RUNNING.discard(j["own"])
@@ -1254,6 +1291,7 @@ def run():
         d = mine[-1]
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
+    S["wide"] = S["wide"] or {}
     HEAVY_BINS.mkdir(exist_ok=True)
     kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
     for f in HEAVY_BINS.iterdir():
