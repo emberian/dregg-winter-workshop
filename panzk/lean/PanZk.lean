@@ -176,7 +176,6 @@ import PanZk.Zkvm.HiddenWiring
 import PanZk.Zkvm.HiddenWordBits
 import PanZk.Zkvm.HiddenRowAlgebra
 import PanZk.Zkvm.HiddenRagged
-import PanZk.Zkvm.RaggedInner
 import PanZk.Zkvm.HiddenFinals
 import PanZk.Zkvm.HiddenWordRows
 import PanZk.Zkvm.HiddenSpongeProg
