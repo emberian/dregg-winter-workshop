@@ -221,6 +221,7 @@ provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	lig
 provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-
 zkinfer	dreggference-node	lib	-	open_agent::tests::a_thought_is_kept_on_its_proof_with_no_worker open_agent::tests::mail_is_sealed_thought_about_paid_for_and_kept	light	-	--nocapture
 wibe	dsig-dark-coord	lib	-	gate_slot	light	-	-
+darkcoord-sideaware	dsig-dark-coord	lib	-	side_aware	light	-	-
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_small_stack	heavy	-	--ignored --nocapture
 zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_tiny_stack	heavy	-	--ignored --nocapture
 semvm-cost	panzk-zkvm	lib	-	dag_pcd_reconvergent_diamond_cone_hiding_standard128_and_refusal_teeth in_circuit_recursive_claim_fold_reduces_k_children_and_refuses_tampering horizontal_megacircuit_sharding_associative_boundary_and_tree_folded_matrices successor_matches_verified_opening sem_vm_uniform_zkpcs_roundtrip_tiled_refusals_and_gp_restart	light	DSIG_THREADS=4	--test-threads=1 --nocapture

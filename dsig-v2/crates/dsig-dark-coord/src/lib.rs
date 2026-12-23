@@ -2,7 +2,8 @@
 //! replicated shares and prove the public result (`dark_fba`, `dark_dispatch`, `cce`, `committee`);
 //! a `(t, N)` committee releases a key or an escrow on a condition (`sec_gated_release`,
 //! `gate_slot`); post-quantum adaptor signatures and payment hops (`pq_adaptor_sig`, `pq_ptlc`); a
-//! sequential beacon (`pq_vdf`); and exact optimisation certificates (`optcert`).
+//! sequential beacon (`pq_vdf`); uniform-price clearing of one book or several coupled ones over
+//! `(t, N)` shares (`side_aware_clear`); and exact optimisation certificates (`optcert`).
 //!
 //! The three-custodian evaluation and the collaborative prover are secure with abort against one
 //! deviating custodian: every multiplication is verified before a dependent opening (`active`,
@@ -35,6 +36,7 @@ mod rijndael256;
 pub mod rlwe_ipfe;
 mod seal;
 pub mod sec_gated_release;
+pub mod side_aware_clear;
 mod siv;
 pub mod tape_loader;
 pub mod vole_psi;

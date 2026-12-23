@@ -319,6 +319,7 @@ import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.DarkFbaSound
 import Dsig.DarkCoord.DirectPayout
 import Dsig.DarkCoord.OrderLock
+import Dsig.DarkCoord.SideAwareClearing
 import Dsig.Tactics
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.WRegionOpt

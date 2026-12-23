@@ -42,6 +42,7 @@
 //!    protocol-fixed gap bound, and per-order complementary slackness.
 
 use crate::Error;
+use crate::side_aware_clear::allocate_bucket_side_aware;
 use dsig_field::rng::XofRng;
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
@@ -4097,7 +4098,9 @@ pub fn prove_farkas_cert(
 ///
 /// Every bucket strictly in the money (`alpha * p_k > nu1` for buyers, `< nu1` for sellers) is
 /// filled completely, every bucket strictly out of the money is filled zero, and only the bucket
-/// priced exactly at `nu1` may be rationed (pro-rata, see [`BatchClearingResult::order_fill`]).
+/// priced exactly at `nu1` may be rationed, on one side: if its buyers and its sellers were both
+/// left short, a unit of each would still cross. Those units carry no surplus, so the optimality
+/// gap does not see them.
 /// Together with the uniform price this pins each user's surplus `(p_k - nu1) * amount` at its
 /// maximum, so a solver-inserted order cannot divert any user's surplus to itself.
 pub fn verify_per_order_complementary_slackness(
@@ -4132,7 +4135,7 @@ pub fn verify_per_order_complementary_slackness(
         let ok = match pk.cmp(&b_nu1) {
             std::cmp::Ordering::Greater => xb == bb && xs == 0,
             std::cmp::Ordering::Less => xs == sb && xb == 0,
-            std::cmp::Ordering::Equal => true,
+            std::cmp::Ordering::Equal => xb == bb || xs == sb,
         };
         if !ok {
             return Err(Error::Certificate);
@@ -4314,7 +4317,8 @@ impl BatchClearingResult {
     /// The other orders of the bucket are private, so the units that rounding leaves over cannot be
     /// dealt out among them. Summed over all orders, sellers deliver at least the certified amount and
     /// are paid for at most it, and buyers receive at most the certified amount and pay for at least
-    /// it: the venue is never short of either asset, by less than a unit an order.
+    /// it: the venue is never short of either asset, by less than a unit an order. Whoever holds all
+    /// the orders deals every unit with [`Self::allocate_slot_priority_fills`].
     pub fn order_fill(&self, side: OrderSide) -> OrderFill {
         let pro_rata = |amount: u64, fill: u64, bucket: u64| -> OrderFill {
             if bucket == 0 {
@@ -4346,6 +4350,45 @@ impl BatchClearingResult {
                 pro_rata(amount, cert.sell_fills[t], curves.sell_bucket(t))
             }
         }
+    }
+
+    /// The units each order trades when all orders of the batch are at hand, in slot order: every
+    /// certified unit is dealt, the bucket at the price serving each side in slot order
+    /// ([`allocate_bucket_side_aware`]). [`Error::Admission`] unless the orders add up to the
+    /// aggregate curves.
+    pub fn allocate_slot_priority_fills(&self, orders: &[OrderSide]) -> Result<Vec<u64>, Error> {
+        let curves = &self.aggregate_curves;
+        let cert = &self.farkas_cert;
+        let ticks = curves.buy_demand.len();
+        if [curves.sell_supply.len(), cert.buy_fills.len(), cert.sell_fills.len()] != [ticks; 3] {
+            return Err(Error::Shape);
+        }
+        // Per tick, the slots of its orders and their `(sell, amount)`.
+        let mut buckets = vec![(vec![], vec![]); ticks];
+        for (slot, order) in orders.iter().enumerate() {
+            let (tick, sell, amount) = match *order {
+                OrderSide::Empty => continue,
+                OrderSide::Buy { max_tick, amount } => (max_tick, false, amount),
+                OrderSide::Sell { min_tick, amount } => (min_tick, true, amount),
+            };
+            let (slots, bucket) = buckets.get_mut(usize::from(tick)).ok_or(Error::Admission)?;
+            slots.push(slot);
+            bucket.push((sell, amount));
+        }
+        let mut fills = vec![0; orders.len()];
+        for (t, (slots, bucket)) in buckets.iter().enumerate() {
+            let side = |sell: bool| -> u128 {
+                bucket.iter().filter(|o| o.0 == sell).map(|o| u128::from(o.1)).sum()
+            };
+            if side(false) != u128::from(curves.buy_bucket(t)) || side(true) != u128::from(curves.sell_bucket(t)) {
+                return Err(Error::Admission);
+            }
+            let traded = allocate_bucket_side_aware(bucket, cert.buy_fills[t], cert.sell_fills[t])?;
+            for (&slot, traded) in slots.iter().zip(traded) {
+                fills[slot] = traded;
+            }
+        }
+        Ok(fills)
     }
 }
 
@@ -5090,6 +5133,83 @@ mod tests {
             let ((received, paid_for), (paid, delivered)) = (sum(&r, &buys), sum(&r, &sells));
             assert!(delivered >= received, "short of Asset 1: {delivered} < {received}");
             assert!(paid_for >= paid, "short of Asset 2: {paid_for} < {paid}");
+        }
+    }
+
+    #[test]
+    fn side_aware_slot_priority_deals_every_certified_unit() {
+        let mut rng = test_rng(0x5349_4445);
+        let deep = AmmPool { r1: 100_000, r2: 220_000, fee_num: 997, fee_den: 1000 };
+        // Buyers rationed at the price, sellers rationed at the price, and neither.
+        let mut seen = [0; 3];
+        for i in 0..400u64 {
+            let ticks = 1 + (rng.next_u64() % 6) as usize;
+            let grid = PriceGrid::linear(ticks, 10_000, 21_000, 400).unwrap();
+            let pools: &[AmmPool] = if i % 2 == 0 { &[] } else { &[deep] };
+            let orders: Vec<OrderSide> = (0..1 + rng.next_u64() % 12)
+                .map(|_| {
+                    let (tick, amount) = ((rng.next_u64() % ticks as u64) as u8, 1 + rng.next_u64() % 1000);
+                    match rng.next_u64() % 5 {
+                        0 => OrderSide::Empty,
+                        1 | 2 => OrderSide::Buy { max_tick: tick, amount },
+                        _ => OrderSide::Sell { min_tick: tick, amount },
+                    }
+                })
+                .collect();
+            let curves = curves_of(&orders, ticks);
+            // A book the pools cannot balance on this grid does not clear.
+            let Ok(r) = clear_hybrid_batch(&grid, &curves, pools) else {
+                assert!(!pools.is_empty());
+                continue;
+            };
+            let fills = r.allocate_slot_priority_fills(&orders).unwrap();
+            let mut dealt = [0u64; 2];
+            // A side stops being served at its first order at the price that is left short.
+            let mut closed = [false; 2];
+            for (&o, &fill) in orders.iter().zip(&fills) {
+                let (sell, tick, amount) = match o {
+                    OrderSide::Empty => {
+                        assert_eq!(fill, 0);
+                        continue;
+                    }
+                    OrderSide::Buy { max_tick, amount } => (false, max_tick, amount),
+                    OrderSide::Sell { min_tick, amount } => (true, min_tick, amount),
+                };
+                dealt[usize::from(sell)] += fill;
+                let price = u128::from(grid.prices[usize::from(tick)]);
+                if price == r.clearing_nu1 {
+                    let closed = &mut closed[usize::from(sell)];
+                    assert!(fill <= amount && !(*closed && fill > 0));
+                    *closed |= fill < amount;
+                } else {
+                    assert_eq!(fill, if (price < r.clearing_nu1) == sell { amount } else { 0 });
+                }
+            }
+            assert!(!(closed[0] && closed[1]), "units that cross at the price trade");
+            assert_eq!(dealt[0], r.farkas_cert.buy_fills.iter().sum::<u64>());
+            assert_eq!(dealt[1], r.farkas_cert.sell_fills.iter().sum::<u64>());
+            seen[if closed[0] { 0 } else if closed[1] { 1 } else { 2 }] += 1;
+            // Orders that are not the batch's.
+            let extra = [&orders[..], &[OrderSide::Buy { max_tick: 0, amount: 1 }]].concat();
+            assert_eq!(r.allocate_slot_priority_fills(&extra), Err(Error::Admission));
+        }
+        assert!(seen.iter().all(|&n| n > 30), "{seen:?}");
+    }
+
+    #[test]
+    fn side_aware_certificate_that_leaves_crossing_units_at_the_price_is_refused() {
+        let grid = PriceGrid::linear(3, 10, 10, 1).unwrap();
+        let orders = [OrderSide::Sell { min_tick: 1, amount: 5 }, OrderSide::Buy { max_tick: 1, amount: 5 }];
+        let curves = curves_of(&orders, 3);
+        let r = clear_hybrid_batch(&grid, &curves, &[]).unwrap();
+        assert_eq!(r.allocate_slot_priority_fills(&orders).unwrap(), [5, 5]);
+        // The surplus at the price is zero, so the optimality gap of any smaller volume is too.
+        for traded in 0..5 {
+            let fills = [0, traded, 0];
+            assert_eq!(
+                prove_farkas_cert(&grid, &curves, &[], r.clearing_nu1, &fills, &fills, &[]),
+                Err(Error::Certificate)
+            );
         }
     }
 

@@ -1170,6 +1170,35 @@ mod tests {
         assert!(verify([7, 9], &m, &cand.public, &proof).is_err());
     }
     #[test]
+    fn side_aware_clamp_gives_the_fills_of_the_dark_auction() {
+        use crate::side_aware_clear::{LimitOrder, clear_book};
+        let mut rng = XofRng::from_seed([9; 32]);
+        for i in 0..20 {
+            // The first book is a seller ahead of a buyer at the same tick.
+            let orders: Vec<(bool, u8, u16)> = if i == 0 {
+                vec![(false, 4, 5), (true, 4, 5)]
+            } else {
+                (0..6)
+                    .map(|_| {
+                        let r = rng.next_u64();
+                        (r & 1 == 1, 1 + (r >> 8 & 3) as u8, 1 + (r >> 16 & 7) as u16)
+                    })
+                    .collect()
+            };
+            let (_, keys, ps) = fixture(&orders, &mut rng);
+            let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+            let fills: Vec<u64> =
+                keys.iter().zip(&cand.public.notes).map(|(k, &note)| u64::from(k.open(note).1)).collect();
+            let book: Vec<LimitOrder> = orders
+                .iter()
+                .map(|&(buy, tick, q)| LimitOrder { limit: tick.into(), quantity: q.into(), sell: !buy })
+                .collect();
+            let held = clear_book(&book, K).unwrap().held;
+            let traded: Vec<u64> = book.iter().zip(held).map(|(o, h)| o.traded(h)).collect();
+            assert_eq!(fills, traded, "{orders:?}");
+        }
+    }
+    #[test]
     fn dual_face_and_positive_forgery_fail_the_relation_itself() {
         let mut rng = XofRng::from_seed([8; 32]);
         let (m, _, ps) = fixture(&[(true, 3, 4), (false, 1, 4)], &mut rng);
