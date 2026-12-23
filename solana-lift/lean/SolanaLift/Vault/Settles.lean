@@ -242,7 +242,7 @@ def riseStm : Stm := .all [
 
 theorem odd_half {x : Nat} (q : x % 2 = 1) : 2 * (x / 2) = x - 1 ∧ x - 1 + 1 = x := by omega
 
-theorem rise_ok (T : Tidy S) (H : Hashes S K) (F : Flat g) {a c i : Nat} {f : Nat → Dg} (ha : input ≤ a ∧ a < 2 ^ 41) (hc : c ≤ 256) (hi : i < 8) (z : ∀ j, c ≤ j → f j = Dg.zero)
+theorem rise_ok (T : Tidy S) (H : Hashes S K) {a c i : Nat} {f : Nat → Dg} (ha : input ≤ a ∧ a < 2 ^ 41) (hc : c ≤ 256) (hi : i < 8) (z : ∀ j, c ≤ j → f j = Dg.zero)
     (front : c / 2 ^ i % 2 = 1 → dgOf g (.ofNat (a + (bw bFrontier + 32 * i))) = lev (nodeH K) f i (c / 2 ^ i - 1)) (I : Rising K g m a c f i)
     (h : riseStm.eval S statements (n + 1) d m = .ok m') : Rising K g m' a c f (i + 1) := by
   have i0 : input = 17179869184 := rfl
@@ -336,7 +336,7 @@ theorem rises_ok (T : Tidy S) (H : Hashes S K) (F : Flat g) {a c : Nat} {f : Nat
   | 0, _, _, _, _, _, h => by cases h
   | n + 1, d, i, m, hi, I, h => by
     obtain ⟨u, h1, h2⟩ := Res.bind_ok h
-    have J := rise_ok T H F ha hc hi z (front i hi) I h1
+    have J := rise_ok T H ha hc hi z (front i hi) I h1
     have tv : (Kit.lt (at_ yI) 8).val u = some (decide (i + 1 < 8)) := by
       simp only [Test.val, Kit.lt, at_val, J.level, Option.bind_some]
       exact congrArg some (decide_eq_decide.mpr (by rw [UInt64.lt_iff_toNat_lt, lit_toNat (by omega)]; exact Iff.rfl))
@@ -667,6 +667,7 @@ structure Checked (K : List UInt8 → Nat → UInt64) (g m : GuestMem) (A L : Na
   vault : ∀ j, j < 4 → (ck (bw bVault + 8 * j)).val (envOf A L D l g) = (V.old .b8 2 (aKey + 8 * j)).val (envOf A L D l g)
   pre : ∀ j, j < 4 → (ck (bw bPre + 8 * j)).val (envOf A L D l g) = (was 2 (vState + 8 * j)).val (envOf A L D l g)
   given : Given' (D + 373) g
+  tag : TagSame g m
   post : ∀ j, j < 4 → (ck (bw bPost + 8 * j)).val (envOf A L D l g) = (hd (hPost + 8 * j)).val (envOf A L D l g)
   root : dgOf g (.ofNat (D + hExits)) = treeRoot (nodeH K) 8 (leaves K (dgOf g (.ofNat (A 7 + bw bVault))) (wAt g (.ofNat (A 7 + bw bSeq))) es)
 
@@ -779,7 +780,7 @@ theorem settle_checked (T : Tidy' S) (hK : Hashes S K) (B : Began g0 g 8 A L D l
   -- The check is the one that the premise is about, whose exits are known then: what it says is read before.
   have have_ : ∀ {o : Nat} {x : UInt64} {y : V}, wd g (A 7 + o) = some x → (isV (ck o) y).holds (envOf A L D l g) → x = y.val (envOf A L D l g) := fun h f => (ckw h).symm.trans (isV_eq f)
   -- What is left of the certificate, from a memory in which the words are as they were.
-  have rest_ : Keeps exitsW v2 u6 → ∃ v3, Stage A L D l g v3 ws3 ∧ dgOf v3 (.ofNat zDigest) = dgOf v2 (.ofNat zDigest) ∧ u2 = v3 ∧ (∀ x, wd g (A 7 + bw bEntries) = some x → x = 1) ∧ dgOf u6 (.ofNat zRoot) = dgOf g (.ofNat (D + hExits)) := fun ke => by
+  have rest_ : Keeps exitsW v2 u6 → ∃ v3, Stage A L D l g v3 ws3 ∧ TagSame u6 v3 ∧ dgOf v3 (.ofNat zDigest) = dgOf v2 (.ofNat zDigest) ∧ u2 = v3 ∧ (∀ x, wd g (A 7 + bw bEntries) = some x → x = 1) ∧ dgOf u6 (.ofNat zRoot) = dgOf g (.ofNat (D + hExits)) := fun ke => by
     have S3 : Stage A L D l g u6 ws2 := ⟨S2.keeps.trans (w0 ke), fun x hx => by
       obtain ⟨h1, h2, h3⟩ := S2.says x hx
       have : ∀ x ∈ ws2, Off exitsW x.1 8 := by decide +kernel
@@ -790,7 +791,7 @@ theorem settle_checked (T : Tidy' S) (hK : Hashes S K) (B : Began g0 g 8 A L D l
     simp only [rootSays, Bool.and_eq_true, decide_eq_true_eq] at says3
     obtain ⟨⟨⟨⟨rest3, cells3⟩, kn3⟩, sp3⟩, fs3⟩ := says3
     rw [rest3] at rr3
-    refine ⟨v3, Stage.next W F S3.keeps eb3 e03 H3 cells3 kn3 (by decide +kernel), ?_, rr3, fun x hx => ?_, ?_⟩
+    refine ⟨v3, Stage.next W F S3.keeps eb3 e03 H3 cells3 kn3 (by decide +kernel), tag_run H3 m0 e03 (by decide +kernel), ?_, rr3, fun x hx => ?_, ?_⟩
     · have fr := H3.frame
       rw [e03] at fr
       rw [fr.dg (fun w hw => by have := spared H3 sp3 w hw; rw [show (UInt64.ofNat zDigest).toNat = zDigest from rfl]; omega) (by decide), ke.dg (by decide) (by decide)]
@@ -817,7 +818,8 @@ theorem settle_checked (T : Tidy' S) (hK : Hashes S K) (B : Began g0 g 8 A L D l
       simp only [List.any_eq_true, decide_eq_true_eq] at this
       exact this
     · cases ft
-  obtain ⟨v3, S3, dig3, uv, ent3, rt⟩ := rest_ ke
+  obtain ⟨v3, S3, tag3, dig3, uv, ent3, rt⟩ := rest_ ke
+  have tag : TagSame g v3 := (((tag_run H1 m0 e0 (by decide +kernel)).trans (tag_run H2 m0 e02 (by decide +kernel))).trans (tag_off ke S2.keeps.flat (by decide +kernel))).trans tag3
   have ours : ∀ j, j < 4 → ∀ x, wd g (A 7 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y := fun j hj x hx y hy => by
     have f := fact2 (has_fact fs2 (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (four_mem (f := fun j => isV (ck (aOwner + 8 * j)) (.old .b8 rProg (8 * j))) hj))))))
       (by simp only [isV, ck, V.outer, Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨rfl, by simp only [aOwner]; omega⟩, rfl, by omega⟩)
@@ -840,7 +842,7 @@ theorem settle_checked (T : Tidy' S) (hK : Hashes S K) (B : Began g0 g 8 A L D l
   have t5 := isV_eq (fact2 (has_fact fs2 (List.mem_of_getElem? (i := 4) rfl)) (by decide +kernel))
   have o4 : ∀ {f : Nat → Fact}, (List.range 4).all (fun j => (f j).a.outer 8 && (f j).b.outer 8) = true → ∀ j, j < 4 → ((f j).a.outer 8 && (f j).b.outer 8) = true := fun h j hj => List.all_eq_true.mp h j (List.mem_range.2 hj)
   simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at p3 p4
-  refine ⟨v3, es, ⟨S3, E, R, by rw [dig3, dig2, dig1], isV_eq p1, ⟨isV_eq p2, t3⟩, ⟨p3, p4⟩, t5, fun j hj => ?_, fun j hj => ?_, G, fun j hj => ?_, by rw [← rt]; exact (after es E).2⟩, r⟩
+  refine ⟨v3, es, ⟨S3, E, R, by rw [dig3, dig2, dig1], isV_eq p1, ⟨isV_eq p2, t3⟩, ⟨p3, p4⟩, t5, fun j hj => ?_, fun j hj => ?_, G, tag, fun j hj => ?_, by rw [← rt]; exact (after es E).2⟩, r⟩
   · have a := isV_eq (fact2 (has_fact fs2 (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (four_mem (f := fun j => isV (ck (bw bVault + 8 * j)) (hd (hInstance + 8 * j))) hj))))) (o4 (f := fun j => isV (ck (bw bVault + 8 * j)) (hd (hInstance + 8 * j))) (by decide +kernel) j hj))
     have b := isV_eq (fact1 (has_fact fs (List.mem_append_left _ (List.mem_append_right _ (four_mem (f := fun j => isV (hd (hInstance + 8 * j)) (.old .b8 2 (aKey + 8 * j))) hj)))) (o4 (f := fun j => isV (hd (hInstance + 8 * j)) (.old .b8 2 (aKey + 8 * j))) (by decide +kernel) j hj))
     exact a.trans b
@@ -938,7 +940,7 @@ structure Timed_ (S : Runtime) (g m : GuestMem) (A L : Nat → Nat) (D l : Nat) 
       Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 (inG A L D l g (hd hInbox) - 1)] (dgOf g (.ofNat (A 3 + aKey))))
 
 theorem settle_timed (T : Tidy' S) (W : Walked g 8 A L D l) (F : Flat g) (q : Same 8 A id) (ent : g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some 1) {es : List Exit} (C : Checked K g m A L D l es)
-    (r : Runs S statements (settle.list.drop 14) m g') : ∃ m2 now s s2, Timed_ S g m2 A L D l now s s2 ∧ dgOf m2 (.ofNat zDigest) = dgOf m (.ofNat zDigest) ∧ Runs S statements (settle.list.drop 23) m2 g' := by
+    (r : Runs S statements (settle.list.drop 14) m g') : ∃ m2 now s s2, Timed_ S g m2 A L D l now s s2 ∧ dgOf m2 (.ofNat zDigest) = dgOf m (.ofNat zDigest) ∧ TagSame m m2 ∧ Runs S statements (settle.list.drop 23) m2 g' := by
   have hi := W.high; have lo := W.low
   have i0 : input = 17179869184 := rfl
   have c0 : heap = 12884901888 := rfl
@@ -978,6 +980,9 @@ theorem settle_timed (T : Tidy' S) (W : Walked g 8 A L D l) (F : Flat g) (q : Sa
     have fr := H.frame
     rw [e0] at fr
     exact fr.dg (fun w hw => by have := spared H sp w hw; rw [show (UInt64.ofNat zDigest).toNat = zDigest from rfl]; exact this) (by decide)
+  have tag : TagSame m v := tag_run H m0 e0 (by
+    have : timeOuts.all tagFree = true := by decide +kernel
+    exact List.all_eq_true.mp this o ho)
   -- The clock.
   simp only [clockSays, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at clk
   obtain ⟨nw, cl, hc, ⟨⟨⟨c1, c2⟩, c3⟩, c4⟩, c5⟩ := clk
@@ -1040,12 +1045,12 @@ theorem settle_timed (T : Tidy' S) (W : Walked g 8 A L D l) (F : Flat g) (q : Sa
   · obtain ⟨p1, p2, p3, p4⟩ := paid (by decide +kernel) p
     have f := fact (has_fact h List.mem_cons_self) (by decide +kernel)
     simp only [Fact.holds, evalJcc64] at f
-    exact ⟨v, _, _, _, ⟨S4, ⟨now_, p1, p2⟩, clock, ⟨p3, p4⟩, waits, .inl ⟨by simpa using f, rfl⟩⟩, dig, r2⟩
+    exact ⟨v, _, _, _, ⟨S4, ⟨now_, p1, p2⟩, clock, ⟨p3, p4⟩, waits, .inl ⟨by simpa using f, rfl⟩⟩, dig, tag, r2⟩
   · obtain ⟨p1, p2, p3, p4⟩ := paid (by decide +kernel) p
     have f := fact (has_fact h List.mem_cons_self) (by decide +kernel)
     have f' := fact (has_fact h (List.mem_of_getElem? (i := 1) rfl)) (by decide +kernel)
     simp only [Fact.holds, evalJcc64] at f f'
-    refine ⟨v, _, _, _, ⟨S4, ⟨now_, p1, p2⟩, clock, ⟨p3, p4⟩, waits, .inr ⟨by simpa using f, ?_, rfl, ?_⟩⟩, dig, r2⟩
+    refine ⟨v, _, _, _, ⟨S4, ⟨now_, p1, p2⟩, clock, ⟨p3, p4⟩, waits, .inr ⟨by simpa using f, ?_, rfl, ?_⟩⟩, dig, tag, r2⟩
     · have := UInt64.le_iff_toNat_le.mp (of_decide_eq_true f')
       exact this
     · obtain ⟨u, H', Ku, der⟩ := seeks_ok (r := 3) (p := zUntil) T W F Km R G eb e0 H (log cl hc) sk (by decide) rfl
@@ -1112,6 +1117,7 @@ structure Recorded (S : Runtime) (g m m' : GuestMem) (A L : Nat → Nat) (D l : 
   says : ∀ x ∈ ws3, heap ≤ x.1 ∧ Says m' .b8 x.1 (x.2.val (envOf A L D l m'))
   long : ∀ i, i < 8 → aData + ((wd m' (A i + aLen)).getD 0).toNat ≤ span (L i)
   same : dgOf m' (.ofNat zDigest) = dgOf m (.ofNat zDigest) ∧ wd m' zSum = wd m zSum ∧ wd m' zSum2 = wd m zSum2 ∧ wd m' zNow = wd m zNow
+  tag : TagSame m m'
   record : (inG A L D l g (hd hTotal) = 0 ∧ Keeps [(heap, 32768)] g m') ∨ (inG A L D l g (hd hTotal) ≠ 0 ∧ NewBatch S g m' A L D l (dgOf m (.ofNat zDigest)))
 
 theorem settle_record (T : Tidy' S) (Y : SystemDoes S) (W : Walked g 8 A L D l) (F : Flat g) (q : Same 8 A id) (R : Roomy 4272 g) (G : Given' (D + 373) g) (Z : Stage A L D l g m ws3)
@@ -1144,7 +1150,7 @@ theorem settle_record (T : Tidy' S) (Y : SystemDoes S) (W : Walked g 8 A L D l) 
   rcases unless_ok e with ⟨t, e⟩ | ⟨t, e⟩
   · -- It pays nothing.
     rw [e] at r
-    refine ⟨m, ⟨Km.mono (by simp), fun x hx => ⟨(Z.says x hx).1, ?_⟩, stage_len W F Km, ⟨rfl, rfl, rfl, rfl⟩, .inl ⟨?_, Km⟩⟩, r⟩
+    refine ⟨m, ⟨Km.mono (by simp), fun x hx => ⟨(Z.says x hx).1, ?_⟩, stage_len W F Km, ⟨rfl, rfl, rfl, rfl⟩, fun _ h => h, .inl ⟨?_, Km⟩⟩, r⟩
     · rw [ws3_val (b := g) (Km.load F (by rw [lit_toNat (by omega)]; exact off_heap (by omega))) x hx]; exact (Z.says x hx).2.2
     · rw [test] at t; rw [tv]; simpa using t
   have nz : xt ≠ 0 := by rw [test] at t; simpa using t
@@ -1278,7 +1284,11 @@ theorem settle_record (T : Tidy' S) (Y : SystemDoes S) (W : Walked g 8 A L D l) 
     have := H6.field (w := .b8) (r := 3) (o := o) (by decide) (by show o + 8 ≤ 10328; exact ho) h (y := y) (by rw [e06]; show m1.load _ (.ofNat (ε6.base _ + _)) = _; rw [eb6, B3]; exact hy)
     rwa [show ε6.at_ 3 o = .ofNat (A 2 + o) by show UInt64.ofNat (ε6.base 3 + _) = _; rw [eb6, B3]] at this
   have val6 : ∀ {r o a : Nat}, baseOf A D l r = a → (V.old .b8 r o).val ε6 = (m1.load .b8 (.ofNat (a + o))).getD 0 := fun h => by show (ε6.g0.load _ (.ofNat (ε6.base _ + _))).getD 0 = _; rw [e06, eb6, h]
-  refine ⟨v6, ⟨K6g, fun x hx => ?_, fun i hi => ?_, ⟨?_, keep8 (by decide) (by decide), keep8 (by decide) (by decide), keep8 (by decide) (by decide)⟩, .inr ⟨by rw [tv]; exact nz, ?_⟩⟩, r⟩
+  have tag : TagSame m v6 := ((tag_run H m0 e0 (by decide +kernel)).trans (tag_off Kc Kv.flat fun w hw => by
+    have t1 : tagAt = heap + 1176 := rfl
+    rw [t1]
+    rcases outs w hw with rfl | rfl | rfl | rfl | rfl <;> dsimp only <;> omega)).trans (tag_run H6 m0 e06 (by decide +kernel))
+  refine ⟨v6, ⟨K6g, fun x hx => ?_, fun i hi => ?_, ⟨?_, keep8 (by decide) (by decide), keep8 (by decide) (by decide), keep8 (by decide) (by decide)⟩, tag, .inr ⟨by rw [tv]; exact nz, ?_⟩⟩, r⟩
   · obtain ⟨h1, h2, h3⟩ := Life.knows_says H6 m0 kn6 x hx
     refine ⟨h1, ?_⟩
     rw [ws3_val (b := m1) (k6 (by omega) (by omega) (by simp only [size]; omega)) x hx]
@@ -1387,6 +1397,7 @@ theorem copy_to {a e : E} {oa oe b : Nat} (F : Flat m) (ha : ∀ q, Keeps [(b + 
 structure Written (m g' : GuestMem) (A : Nat → Nat) : Prop where
   keeps : Keeps [(heap, 32768), (A 1 + 88, 10240)] m g'
   same : ∀ o ∈ fields.filter (fun x => !moved_.contains x), ∀ x, dw m (A 1) o = some x → dw g' (A 1) o = some x
+  tag : TagSame m g'
   frozen : ∀ x, m.load .b1 (.ofNat (A 1 + (aData + vFrozen))) = some x → g'.load .b1 (.ofNat (A 1 + (aData + vFrozen))) = some x
 
 theorem in_vault {a p n : Nat} (h1 : a + 88 ≤ p) (h2 : p + n ≤ a + 10328) : a + 88 ≤ p ∧ p + n ≤ a + 88 + 10240 := ⟨h1, by rw [Nat.add_assoc]; exact h2⟩
@@ -1507,7 +1518,8 @@ theorem settle_written (T : Tidy' S) (W : Walked g 8 A L D l) (q : Same 8 A id) 
   have padv : ∀ {p : Nat}, zDigest ≤ p → p + 8 ≤ zDigest + 64 → ∃ x, m.load .b8 (.ofNat p) = some x ∧ (V.old .b8 0 (p - heap)).val ε' = x := fun {p} a b => by
     obtain ⟨x, hx⟩ := R.word F (p := p) (Nat.le_trans (by decide) a) (Nat.le_trans b (by decide))
     exact ⟨x, hx, old (r := 0) (a := heap) rfl (by rw [show heap + (p - heap) = p from Nat.add_sub_cancel' (Nat.le_trans (by decide) a)]; exact (pads a b).trans hx)⟩
-  refine ⟨⟨?_, fun o ho x hx => ?_, fun x hx => ?_⟩, ?_, ?_, ?_, ?_, fun j hj => ?_, xs, hs, ?_⟩
+  have tag : TagSame m v' := ((tag_run H m0 e0 (by decide +kernel)).trans (tag_off k2 k1.flat (tag_input fun w hw => by cases List.mem_singleton.1 hw; dsimp only; omega))).trans (tag_run H' m0 e0' (by decide +kernel))
+  refine ⟨⟨?_, fun o ho x hx => ?_, tag, fun x hx => ?_⟩, ?_, ?_, ?_, ?_, fun j hj => ?_, xs, hs, ?_⟩
   · refine (k1.widen fun w hw => ?_).trans ((k2.widen fun w hw => ?_).trans (k3.widen fun w hw => ?_))
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
       rcases hw with rfl | rfl
@@ -1605,7 +1617,7 @@ theorem settle_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault_ : D
     (hlast : ∀ i : UInt64, (∃ x, wd g (A 3 + aLen) = some x ∧ depositLen ≤ x.toNat) →
       Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 i] (dgOf g (.ofNat (A 3 + aKey))) →
       ∃ x, dw g (A 3) dSum = some x ∧ x.toNat = amt (P.v.deposits.take (i.toNat + 1))) :
-    c = 8 ∧ ∃ now inbox more es, Clock S now ∧ Told K g (A 7) es ∧ (∃ x, dw g (A 1) vKeys = some x ∧ x.toNat = more) ∧
+    c = 8 ∧ ∃ now inbox more es, Clock S now ∧ Told K g (A 7) es ∧ (∃ x, dw g (A 1) vKeys = some x ∧ x.toNat = more) ∧ TagSame g g' ∧
       let P' := settledPort P inbox es (dgOf g (.ofNat (D + hPost))) now
       Acts H Q N vault_ now (patient P more) [] (patient P' more) ∧ Held P' rent g' (A 1) ∧
       dgOf g (.ofNat (A 7 + bw bPre)) = P.v.root ∧ dgOf g (.ofNat (A 7 + bw bPost)) = P'.v.root ∧
@@ -1624,7 +1636,7 @@ theorem settle_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault_ : D
   have c0 : heap = 12884901888 := rfl
   have a0 := eight W 0 (by decide); have a1 := eight W 1 (by decide); have a2 := eight W 2 (by decide); have a3 := eight W 3 (by decide); have a4 := eight W 4 (by decide); have a7 := eight W 7 (by decide)
   obtain ⟨m, es, C, r⟩ := settle_checked T hK B q ent hcheck r
-  obtain ⟨m2, now, s, s2, Z, dig, r⟩ := settle_timed T W F q ent C r
+  obtain ⟨m2, now, s, s2, Z, dig, tag2, r⟩ := settle_timed T W F q ent C r
   obtain ⟨m3, E, r⟩ := settle_record T Y W F q C.room C.given Z.stage r
   obtain ⟨w, wi, wt, we, ws, wr, seq, q1, q2⟩ := settle_written T W q E.keeps.flat (C.room.keeps E.keeps) (C.given.keeps E.keeps) E.says E.long r
   have G := C.given
@@ -1737,7 +1749,7 @@ theorem settle_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault_ : D
     exact v3 (w := .b8) (by decide)
   have seqg : dw g (A 1) vSeq = some seq := (v3 (w := .b8) (o := aData + vSeq) (by decide)).symm.trans q1
   have none_ : P.v.reclaimed = [] := (k.live live).1
-  refine ⟨now.toNat, xh.toNat, xk.toNat, es, Z.clock, C.told, ⟨xk, hk, rfl⟩, ?_, ?_, pre, post, seq, seqg, q2, ?_⟩
+  refine ⟨now.toNat, xh.toNat, xk.toNat, es, Z.clock, C.told, ⟨xk, hk, rfl⟩, ((C.tag.trans tag2).trans E.tag).trans w.tag, ?_, ?_, pre, post, seq, seqg, q2, ?_⟩
   · exact .settle (patient P xk.toNat) xh.toNat (Life.flows es) _ live (by show P.v.inbox ≤ _; omega) recorded covered timely
   · have kw : ∀ {o : Nat}, o ∈ fields.filter (fun x => !moved_.contains x) → ∀ {p : UInt64 → Prop}, (∃ x, dw g (A 1) o = some x ∧ p x) → ∃ x, dw g' (A 1) o = some x ∧ p x := fun {o} ho _ ⟨x, e, z⟩ => by
       have far : ∀ o ∈ fields.filter (fun x => !moved_.contains x), aData + o + 8 ≤ 10328 := by decide +kernel
@@ -1795,7 +1807,35 @@ theorem settle_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault_ : D
         rw [gone_none k.exits, Nat.zero_add] at this
         rw [this, total]
 
-#assert_std_axioms exitsRoot_ok settle_checked settle_timed settle_record settle_written settle_acts
+/-- **A `SETTLE` that the deployed program takes, of a vault of entries alone, is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `settle_acts`. -/
+theorem vault_settles {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault_ : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) {out : Assembled} (b : build = .ok out)
+    {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opSettle) → Same 8 A id → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
+      P.sent.length = P.v.deposits.length → g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some 1 → (∀ x, dw g (A 1) vResolved = some x → x.toNat ≤ P.v.deposits.length) →
+      (Proof_ g A D l → ∃ es, Told K g (A 7) es) →
+      ((∀ j, j < 4 → ∀ x, wd g (A 4 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → ∀ i, dw g (A 4) dIndex = some i →
+        Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 i] (dgOf g (.ofNat (A 4 + aKey))) →
+        ∃ x, dw g (A 4) dSlot = some x ∧ P.sent[i.toNat]? = some x.toNat) →
+      (∀ i : UInt64, (∃ x, wd g (A 3 + aLen) = some x ∧ depositLen ≤ x.toNat) →
+        Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQDEPST", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 i] (dgOf g (.ofNat (A 3 + aKey))) →
+        ∃ x, dw g (A 3) dSum = some x ∧ x.toNat = amt (P.v.deposits.take (i.toNat + 1))) →
+      c = 8 ∧ ∃ now inbox more es, Clock S now ∧ Told K g (A 7) es ∧ (∃ x, dw g (A 1) vKeys = some x ∧ x.toNat = more) ∧
+        let P' := settledPort P inbox es (dgOf g (.ofNat (D + hPost))) now
+        Acts H Q N vault_ now (patient P more) [] (patient P' more) ∧ Held P' rent v.mem (A 1) ∧
+        dgOf g (.ofNat (A 7 + bw bPre)) = P.v.root ∧ dgOf g (.ofNat (A 7 + bw bPost)) = P'.v.root ∧
+        ∃ seq : UInt64, dw g (A 1) vSeq = some seq ∧ dw v.mem (A 1) vSeq = some (seq + 1) ∧
+          ((amt (Life.flows es) = 0 ∧ Keeps [(heap, 32768), (A 1 + 88, 10240)] g v.mem) ∨
+            (amt (Life.flows es) ≠ 0 ∧ NewBatch S g v.mem A L D l (K4 K (tagB "SSQHEAD2" ++ bytesAt g (.ofNat (D + 1)) headerLen)) ∧
+              IsBatch K P' v.mem (A 2) (dgOf g (.ofNat (A 1 + aKey))) seq P.v.exits.length es))) := by
+  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, fun t q P rent hV kp hsent ent hres hcheck hnext hlast => ?_⟩
+  obtain ⟨n, g', r, fin⟩ := r _ settle (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨c8, now, inbox, more, es, clk, told, keys, tag, rest⟩ := settle_acts (H := H) (Q := Q) (N := N) (vault_ := vault_) T Y hK B r q hV kp hsent ent hres hcheck hnext hlast
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact tag _ t)]
+  exact ⟨c8, now, inbox, more, es, clk, told, keys, rest⟩
+
+#assert_std_axioms vault_settles exitsRoot_ok settle_checked settle_timed settle_record settle_written settle_acts
 end Settle
 
 end SolanaLift.Vault

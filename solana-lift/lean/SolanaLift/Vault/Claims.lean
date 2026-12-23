@@ -542,6 +542,23 @@ theorem ran_first {g0 : GuestMem} (T : Tidy' S) (B : Began g0 g c A L D l) (q : 
   exact ⟨ε, u, e1, e3, H, k, r⟩
 end
 
+/-! ## The instruction's number
+
+The word that names it is read again when the handler is over (`main`), so it matters that no handler writes there. -/
+
+/-- The word at `tagAt` is what it was. -/
+def TagSame (g m : GuestMem) : Prop := ∀ t, wd g tagAt = some t → wd m tagAt = some t
+
+theorem TagSame.trans {a b c : GuestMem} (x : TagSame a b) (y : TagSame b c) : TagSame a c := fun t h => y t (x t h)
+theorem tag_off {g m : GuestMem} {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (o : Off W tagAt 8) : TagSame g m := fun t h => (K.wd F (by decide) o).trans h
+
+theorem tag_input {W : List (Nat × Nat)} (h : ∀ w ∈ W, input ≤ w.1) : Off W tagAt 8 := fun w hw => .inl (Nat.le_trans (by decide) (h w hw))
+
+/-- A run did not write it. -/
+def tagFree (o : After) : Bool := Sym.look .b8 0 (tagAt - heap) o.sym.cells = some (.old .b8 0 (tagAt - heap))
+theorem tag_run {ε : Env} {U : List Nat} {o : After} {g u : GuestMem} (H : Holds ε U o.sym u) (h0 : 0 ∈ U) (e0 : ε.g0 = g) (h : tagFree o = true) : TagSame g u := fun _ ht =>
+  tag_kept H h0 (of_decide_eq_true h) (by rw [e0]; exact ht)
+
 /-! ## The heap alone -/
 
 /-- The first `N` bytes of the heap may be read. -/
@@ -776,6 +793,7 @@ structure Looked (S : Runtime) (K : List UInt8 → Nat → UInt64) (who : Nat �
   ours : ∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y
   place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey)))
   whom : to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))
+  tag : TagSame g m
   root : claimRoot K g (A 0) D ix.toNat to = dgOf g (.ofNat (A 1 + sf bExits))
 
 theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : Nat} {A L : Nat → Nat} (B : Began g0 g 4 A L D l) {who : Nat → Nat} (hw : who = id ∨ who = payerToo) (q : Same 4 A who)
@@ -906,12 +924,13 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
     have := K1.fact (fk j hj).1
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at this
     rwa [old b2 hx, old bp hy] at this
+  have tu : TagSame g u := (tag_run K1 m0 e0 (by rcases hw with rfl | rfl <;> decide +kernel)).trans (tag_off ku Kv.flat (by decide +kernel))
   -- To whom.
   have pb : wd u xBatch = some (.ofNat (A 1)) := (nu (xBatch, 2) (by simp [claimPs])).2
   have cs : sf bExits = 128 := rfl
   obtain ⟨n2, d2, e2⟩ := (show Runs S statements [.unless rootTest settlerPart] u m from r2).single
   rcases unless_ok e2 with ⟨t, rfl⟩ | ⟨t, e2⟩
-  · refine ⟨_, ix, _, ⟨Ku, nu, R, G, hix, small, ours, place, .inl rfl, ?_⟩, rlast⟩
+  · refine ⟨_, ix, _, ⟨Ku, nu, R, G, hix, small, ours, place, .inl rfl, tu, ?_⟩, rlast⟩
     obtain ⟨z, h1, h2⟩ := eq_held t
     cases h2
     obtain ⟨x, y, h1, h2, z1⟩ := bin_some h1
@@ -978,7 +997,8 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
     obtain ⟨n4, d4, e4⟩ := r4.single
     obtain ⟨rfl, sm⟩ := same_words e4
     have Km3 := Kv2.trans (inH k3)
-    refine ⟨_, ix, _, ⟨Km3, fun x hx => ⟨(ps x hx).1, ?_⟩, R, G, hix, small, ours, place, .inr ⟨rfl, ?_⟩, ?_⟩, rlast⟩
+    refine ⟨_, ix, _, ⟨Km3, fun x hx => ⟨(ps x hx).1, ?_⟩, R, G, hix, small, ours, place, .inr ⟨rfl, ?_⟩,
+        (tu.trans (tag_run K2 m0 e02 (by rcases hw with rfl | rfl <;> decide +kernel))).trans (tag_off k3 Kv2.flat (by decide +kernel)), ?_⟩, rlast⟩
     · rw [k3.wd Kv2.flat (offp x hx).2 (offp x hx).1]; exact nv2 x hx
     · refine dg4_congr fun j hj => ?_
       obtain ⟨x, hx⟩ := acctw (i := 1) (o := sf claim.bSettler + 8 * j) (by decide) (by simp only [sf, aData, claim.bSettler]; omega)
@@ -1181,7 +1201,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
           Held (claimedPort P (first + i) m) rent g' (A 0) ∧ Paid (claimedPort P (first + i) m) g' (A 0) ∧
           (IsBatch K (claimedPort P (first + i) m) g' (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∨
             Closed g' (A 1) ∧ still (flows es) first (claimedPort P (first + i) m).v.claimed = 0) ∧
-          ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat) := by
+          TagSame g g' ∧ ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat) := by
   have c4 : c = 4 := count_first (N := 4) B (by decide) h
   subst c4
   refine ⟨rfl, ?_⟩
@@ -1262,6 +1282,10 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
       u.load w (.ofNat (a + o')) = some (v.val ε) := fun hr hb ho hl e => by
     have := Kp.field hr ho hl (y := _) (by rw [e0]; show m2.load _ (.ofNat (ε.base _ + _)) = _; rw [hb]; exact e)
     rwa [show ε.at_ _ _ = .ofNat (_ + _) from congrArg (fun a => UInt64.ofNat (a + _)) hb] at this
+  have tag : TagSame g u := (Z.tag.trans (tag_off kb Fm (tag_input fun w hw' => by cases List.mem_singleton.1 hw'; dsimp only; omega))).trans
+    (tag_run Kp List.mem_cons_self e0 (by
+      have : (payOuts who).all tagFree = true := by rcases hw with rfl | rfl <;> decide +kernel
+      exact List.all_eq_true.mp this o ho))
   -- The words.
   obtain ⟨ya, ha⟩ := Z.given.load F (w := .b8) (p := D + cAmount) (by omega) (by simp only [cAmount, size]; omega)
   have am : wAt g (.ofNat (D + cAmount)) = ya := wAt_load F ha
@@ -1352,7 +1376,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
     · obtain ⟨rfl, g1, g4, held, paid⟩ := both pa
       simp only [staysSays, Bool.and_eq_true, decide_eq_true_eq] at sa
       obtain ⟨⟨cells, ll⟩, lp⟩ := sa
-      refine ⟨ya.toNat, run, fresh, acts, held, paid, .inl ?_, yp, _, hp, after mem.2.2 b3 (by decide) lp hp', ?_⟩
+      refine ⟨ya.toNat, run, fresh, acts, held, paid, .inl ?_, tag, yp, _, hp, after mem.2.2 b3 (by decide) lp hp', ?_⟩
       · have fr : Keeps [(heap, 32768), (A 0, 10328), (A 2, 10328), (A 1 + 224, 8)] m2 g' := by
           rw [← e0]
           refine Kp.frame.widen fun w hw' => ?_
@@ -1403,7 +1427,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
       have none_ : ∀ {o' : Nat}, o' + 8 ≤ 232 → Sym.look .b8 2 o' o.sym.cells = some (.lit 0) → wd g' (A 1 + o') = some 0 := fun {o'} h l => by
         obtain ⟨x, hx⟩ := there (w := .b8) (i := 1) (o := o') (by decide) (by simp only [size]; omega)
         exact after mem.2.1 b2 (by rw [cr.1]; simp only [size]; omega) l ((o1 h).trans hx)
-      refine ⟨ya.toNat, run, fresh, acts, held, paid, .inr ⟨⟨none_ (by decide) z1, none_ (by decide) z2, fun j hj => none_ (by simp only [aOwner]; omega) (z3 j hj)⟩, ?_⟩,
+      refine ⟨ya.toNat, run, fresh, acts, held, paid, .inr ⟨⟨none_ (by decide) z1, none_ (by decide) z2, fun j hj => none_ (by simp only [aOwner]; omega) (z3 j hj)⟩, ?_⟩, tag,
         yp, _, hp, after mem.2.2 b3 (by decide) lp hp', ?_⟩
       · have f := Kp.fact fz
         simp only [Fact.holds, evalJcc64] at f
@@ -1425,7 +1449,32 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
           rw [vp, va, UInt64.toNat_add, sum g4]; omega
   · cases says
 
-#assert_std_axioms claim_looks claim_acts
+/-- **A `CLAIM` that the deployed program takes is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `claim_acts`. -/
+theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (hK : Hashes S K) {out : Assembled} (b : build = .ok out)
+    {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opClaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
+      ∀ {P : Port} {rent now : Nat}, Held P rent g (A 0) → Paid P g (A 0) → Kept' P.v →
+      ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
+        Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
+        ∃ first es, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) →
+      c = 4 ∧ ∃ i first es to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
+        (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
+        (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
+          ∃ m, P.v.exits[first + i]? = some (to, m) ∧ first + i ∉ P.v.claimed ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
+            Held (claimedPort P (first + i) m) rent v.mem (A 0) ∧ Paid (claimedPort P (first + i) m) v.mem (A 0) ∧
+            (IsBatch K (claimedPort P (first + i) m) v.mem (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∨
+              Closed v.mem (A 1) ∧ still (flows es) first (claimedPort P (first + i) m).v.claimed = 0) ∧
+            ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd v.mem (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat)) := by
+  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV hP kp hrec => ?_⟩
+  obtain ⟨n, g', r, fin⟩ := r _ claim (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨c4, i, first, es, to, E, whom, z⟩ := claim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T hK B r hw q hV hP kp hrec
+  refine ⟨c4, i, first, es, to, E, whom, z.imp id fun ⟨m, is, fresh, acts, held, paid, rec, tag, y, y', h1, h2, h3⟩ => ?_⟩
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact tag _ t)]
+  exact ⟨m, is, fresh, acts, held, paid, rec, y, y', h1, h2, h3⟩
+
+#assert_std_axioms claim_looks claim_acts vault_claims
 end Life
 
 end SolanaLift.Vault

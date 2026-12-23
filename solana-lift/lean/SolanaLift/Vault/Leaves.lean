@@ -659,6 +659,7 @@ structure Opened (who : Nat → Nat) (g m : GuestMem) (A L : Nat → Nat) (D l :
   room : Roomy 2752 g
   frozen : ∀ x, g.load .b1 (.ofNat (A 1 + (aData + vFrozen))) = some x → x = 1
   place : g.load .b4 (.ofNat (D + 98)) = some pl
+  tag : TagSame g m
   opens : ∀ ib, wd g (A 1 + (aData + vInbox)) = some ib → ∀ x : Nat → UInt64, (∀ j, j < 4 → dw g (A 1) (vState + 8 * j) = some (x j)) →
     dg4 x = chain turbo [chain turbo [openAcc g (D + 2) pl.toNat, dgAt4 g (.ofNat (D + 2)), openIn g (D + 2) ib.toNat], dgAt4 g (.ofNat (D + 2 + 32)), openEnd g (D + 2)]
 
@@ -704,7 +705,8 @@ theorem escape_opens (T : Tidy' S) (B : Began g0 g 5 A L D l) (hw : who = id ∨
   have Km : Keeps [(heap, 32768)] g m := Kv.trans (ka.widen fun w hw => ⟨_, List.mem_singleton_self _, by
     have : ∀ w ∈ leafW, heap ≤ w.1 ∧ w.1 + w.2 ≤ heap + 32768 := by decide
     exact this w hw⟩)
-  refine ⟨m, pl, ⟨Km, fun x hx => ?_, Rv.back Kv, fun x hx => ?_, ?_, fun ib hib x hx => ?_⟩, r2⟩
+  have tg : TagSame g m := (tag_run K1 m0 e0 (by rcases hw with rfl | rfl <;> decide +kernel)).trans (tag_off ka Kv.flat (by decide +kernel))
+  refine ⟨m, pl, ⟨Km, fun x hx => ?_, Rv.back Kv, fun x hx => ?_, ?_, tg, fun ib hib x hx => ?_⟩, r2⟩
   · rcases List.mem_cons.1 hx with rfl | hx
     · refine ⟨by decide, by decide, fun y hy => ?_⟩
       rw [show m.load .b8 (.ofNat zOpening) = _ from oa] at hy
@@ -771,6 +773,7 @@ structure Marks (S : Runtime) (g m : GuestMem) (A L : Nat → Nat) (D l : Nat) (
   keeps : Keeps [(heap, 32768), (A 2 + 40, 10288), (A 0 + aLamports, 8)] g m
   room : Roomy 2864 g
   given : Given' (D + 178) g
+  tag : TagSame g m
   kind : ∀ x, wd g (D + 162) = some x → x ≠ 0 ∧ x.toNat ≤ 3
   some_ : ∀ x, wd g (D + 170) = some x → x ≠ 0
   key : ∀ j, j < 4 → ∃ x, wd g (A 3 + (aKey + 8 * j)) = some x ∧ wd g (D + 98 + 8 * j) = some x
@@ -888,6 +891,9 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
     dg4_congr fun j hj => by
       obtain ⟨x, h1, h2⟩ := h j hj
       rw [ofNat_add, ofNat_add, Nat.add_assoc, wAt_load F h1]; exact h2
+  have tv : TagSame g v := Z.tag.trans (tag_run K1 m0 e0 (by
+    have : (openOuts who).all tagFree = true := by rcases hw with rfl | rfl <;> decide +kernel
+    exact List.all_eq_true.mp this o ho))
   unfold bothSay at says
   split at says
   · rename_i a b ab
@@ -970,7 +976,11 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
       have ck : aKey = 8 := rfl
       have ce : aLen = 80 := rfl
       have cd : aData = 88 := rfl
-      refine ⟨⟨(Kv.mono (by simp)).trans wide, R, G, h1, h2, h3, fun i hi => ?_, ?_, .inr ⟨fun j hj => ?_, fun j hj => ?_, ?_⟩⟩, fun x hx => ⟨(h4 x hx).1, (h4 x hx).2.1, ?_⟩⟩
+      have ts : TagSame g m2 := (tv.trans (tag_off Kc Kv.flat fun w hw => by
+        have t1 : tagAt = heap + 1176 := rfl
+        rw [t1]
+        rcases outs w hw with rfl | rfl | rfl | rfl | rfl <;> dsimp only <;> omega)).trans (tag_off k5 Kc.flat (tag_input fun w hw => by cases List.mem_singleton.1 hw; dsimp only; omega))
+      refine ⟨⟨(Kv.mono (by simp)).trans wide, R, G, ts, h1, h2, h3, fun i hi => ?_, ?_, .inr ⟨fun j hj => ?_, fun j hj => ?_, ?_⟩⟩, fun x hx => ⟨(h4 x hx).1, (h4 x hx).2.1, ?_⟩⟩
       · by_cases e : i = 2
         · subst e
           rw [v2m (by omega) (by omega) (by omega), made.now.len, Option.getD_some, show (UInt64.ofNat 264).toNat = 264 from rfl]
@@ -1019,7 +1029,7 @@ theorem escape_marks (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g
       have rr : m2 = v := rr
       rw [rr]
       have wv : ∀ {i o : Nat}, i < 5 → o + 8 ≤ 10328 → wd v (A i + o) = wd g (A i + o) := fun hi ho => by have := five W _ hi; exact Kv.wd F (by omega) (off_heap (by omega))
-      refine ⟨⟨Kv.mono (by simp), R, G, h1, h2, h3, lens Kv, ?_, .inl ⟨fun j hj x hx y hy => ?_, fun j hj => ?_, wv (by decide) (by decide), wv (by decide) (by decide)⟩⟩, h4⟩
+      refine ⟨⟨Kv.mono (by simp), R, G, tv, h1, h2, h3, lens Kv, ?_, .inl ⟨fun j hj x hx y hy => ?_, fun j hj => ?_, wv (by decide) (by decide), wv (by decide) (by decide)⟩⟩, h4⟩
       · obtain ⟨gc, mc, Hc, call, gave⟩ := log cl hc
         rw [c1, c2] at call
         rw [c3] at Hc gave
@@ -1108,7 +1118,7 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
       ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places P g (A 2) (i / 2048)) ∧
       ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)) :
     c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent g' (A 1) ∧
-      Places (leftPort P i n) g' (A 2) (i / 2048) ∧
+      Places (leftPort P i n) g' (A 2) (i / 2048) ∧ TagSame g g' ∧
       ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd g' (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
         y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n := by
   have c5 : c = 5 := count_first (N := 5) B (by decide) h
@@ -1302,7 +1312,9 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     rw [← worth, ← key]; exact .itself _ _ _ _ _ _ _ sol
   have acts : Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), ya.toNat)] (leftPort P i ya.toNat) :=
     .rest P _ _ (.escape P.v i _ _ none _ froz opens takes (Nat.pos_of_ne_zero fun h => n0 (UInt64.toNat_inj.mp h)) (by rw [out_none fresh, worth]; omega) within rich) rfl rfl rfl
-  refine ⟨ya.toNat, fresh, acts, ?_, fun j hj => ?_, ?_⟩
+  have tag : TagSame g g' := (K.tag.trans (tag_off kb F2 (tag_input fun w hw' => by cases List.mem_singleton.1 hw'; dsimp only; omega))).trans
+    (tag_run Kp List.mem_cons_self e0' (by rcases hw with rfl | rfl <;> decide +kernel))
+  refine ⟨ya.toNat, fresh, acts, ?_, fun j hj => ?_, tag, ?_⟩
   · have kw : ∀ o' ∈ fields.erase vEscaped, ∀ x, dw g (A 1) o' = some x → dw g' (A 1) o' = some x := fun o' ho x e => by
       have small' : ∀ o' ∈ fields.erase vEscaped, aData + o' + 8 ≤ 10328 := by decide
       have := kept_word Kp mem.1 kf ho (x := x) (by rw [B2, e0']; exact (v3 (w := .b8) (small' o' ho)).trans e)
@@ -1400,7 +1412,27 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
       refine ⟨y3, y3 + ya, z, z, w3, h4, hz, by rw [still, b2_, w1]; exact hz, Nat.le_refl _, ?_⟩
       rw [ys, Nat.sub_self]; split <;> rfl
 
-#assert_std_axioms account_ok escape_opens escape_marks escape_acts
+/-- **An `ESCAPE` that the deployed program takes is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `escape_acts`. -/
+theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
+    (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opEscape) → ∀ {who : Nat → Nat}, who = id ∨ who = selfToo → Same 5 A who →
+      ∀ {P : Port} {rent now : Nat}, Held P rent g (A 1) → Kept' P.v → ∀ {i : Nat}, i = slotOf (dgAt4 g (.ofNat (D + 98))) → (∀ b ∈ openBlocks g (D + 2) i P.v.inbox, Q b.1 b.2) →
+      (Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
+        ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places P g (A 2) (i / 2048)) ∧
+        ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)) →
+      c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent v.mem (A 1) ∧
+        Places (leftPort P i n) v.mem (A 2) (i / 2048) ∧
+        ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd v.mem (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd v.mem (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
+          y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n) := by
+  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV kp i hi hQ hrec => ?_⟩
+  obtain ⟨n, g', r, fin⟩ := r _ escape (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨c5, m, fresh, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact tag _ t)]
+  exact ⟨c5, m, fresh, acts, held, places, rest⟩
+
+#assert_std_axioms vault_escapes account_ok escape_opens escape_marks escape_acts
 end Life
 
 end SolanaLift.Vault
