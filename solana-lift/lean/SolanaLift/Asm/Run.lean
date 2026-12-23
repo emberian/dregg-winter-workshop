@@ -134,6 +134,9 @@ theorem VRel.of_eq {vm vm' : VmState} {s : St} (h : VRel vm s) (hr : vm'.regs = 
   refine ⟨by rw [hr]; exact h.size, fun r k => ?_, by rw [hm]; exact h.flat, by rw [hm]; exact h.mem⟩
   rw [← h.reg r k]; simp only [VmState.getReg, hr]
 
+/-- The machine's registers and memory as a state. -/
+def stOf (vm : VmState) : St := ⟨fun r => vm.getReg r, memOf vm.mem⟩
+
 /-- `n` steps take `vm` to `vm'`, whatever follows. -/
 def Steps (prog : VerifiedProgram) (n : Nat) (vm vm' : VmState) : Prop :=
   ∀ k, runFuel prog defaultSyscallHandler (n + k) vm = runFuel prog defaultSyscallHandler k vm'

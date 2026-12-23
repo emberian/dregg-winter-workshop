@@ -20,9 +20,6 @@ open Trjitt Trjitt.Sbpf Dsig.BinField Dsig.Piop
 
 set_option autoImplicit false
 
-/-- The machine's registers and memory as a state. -/
-def stOf (vm : VmState) : St := ⟨fun r => vm.getReg r, memOf vm.mem⟩
-
 /-- The machine is about to call function `f` of `fs`. -/
 structure AtCall (prog : VerifiedProgram) (fs : List Code) (f : Nat) (vm : VmState) : Prop where
   regs : vm.regs.size = 11
