@@ -164,6 +164,17 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok((at, seed))
     }
 
+    /// Close the accounts of a settlement's work that this payer has, and the records of the deposits that were taken in ([`L1Action::Tidy`]).
+    pub(super) fn tidy(&self) -> Result<u64, String> {
+        let (payer, mut units) = (self.payer()?, 0);
+        for (at, op) in [(self.check_address()?.0, vault::CHECK_CLOSE), (self.run_address(SETTLEMENT_RUN)?, vault::RUN_CLOSE)] {
+            if self.account(&at)?.is_some_and(|a| a.owner == self.program_id) {
+                units += self.send(&[self.ix(vec![signer(payer), rw(at)], vec![op])], &[payer], CALL_UNITS)?;
+            }
+        }
+        Ok(units + self.close_deposits(u64_at(&self.vault_data()?, vault::V_INBOX)?)?)
+    }
+
     /// Close the records of deposits before `inbox`, which batches took in: their rent goes back to who paid it. Those that an earlier
     /// attempt left are next to the last. They go from the first on, so what an interruption leaves is still next to the last.
     fn close_deposits(&self, inbox: u64) -> Result<u64, String> {

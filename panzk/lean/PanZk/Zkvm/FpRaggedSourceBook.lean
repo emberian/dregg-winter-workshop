@@ -19,10 +19,8 @@ abbrev E := BinExt320
 /-- One active region's registered dimensions and exact folded-source
 positions. The receiver must select these from its program and group order. -/
 structure Region where
-  activeOrdinal : Nat
   rowVars : Nat
   segmentVars : Nat
-  innerRoundStart : Nat
   wiringGroup : Nat
   constantsGroup : Nat
   wiringSource : Nat
@@ -47,15 +45,15 @@ namespace Run
 
 def outerEnd (r : Run) (i : Nat) : Nat := r.runOff + 2 + 15*(i+1)
 def gammaEnd (r : Run) : Nat := r.runOff + 2 + 15*r.outerRounds + 15*r.regionCount
-def innerEnd (r : Run) (reg : Region) (i : Nat) : Nat :=
-  r.gammaEnd + 10*(reg.innerRoundStart+i+1) + 5*reg.activeOrdinal
+def innerEnd (r : Run) (i : Nat) : Nat := r.gammaEnd + 10*(i+1)
 def crossStart (r : Run) : Nat :=
   r.gammaEnd + 10*r.innerRounds + 5*r.regionCount + 5*r.productCount
 
 /-- Checks every outer and inner squeeze boundary, including the gamma
-boundary after all three finals per region, plus the product/cross seam.
-These equations mirror `ragged_points`' 3-element outer, 3-element final,
-2-element inner, and one segment-value strides. -/
+boundary after the three finals of every region, plus the product/cross seam.
+These equations mirror `ragged_points`' 3-element outer rounds, 3-element
+finals, the 2-element rounds of the one inner sum-check of all regions, and
+then one segment value a region with no draw between them. -/
 def scheduleOk (r : Run) (absorbed endAt : Nat → Nat) : Bool :=
   decide (absorbed r.runOff = 1) &&
   decide (absorbed (r.runOff+1) = r.regionCount) &&
@@ -66,25 +64,24 @@ def scheduleOk (r : Run) (absorbed endAt : Nat → Nat) : Bool :=
   decide (r.sealSqueeze = r.innerSqueeze+r.innerRounds) &&
   (List.range r.outerRounds).all (fun i => decide (endAt (r.outerSqueeze+i) = r.outerEnd i)) &&
   decide (endAt r.gammaSqueeze = r.gammaEnd) &&
+  (List.range r.innerRounds).all (fun i => decide (endAt (r.innerSqueeze+i) = r.innerEnd i)) &&
   decide (r.crossOff = r.crossStart) &&
   decide (endAt r.sealSqueeze = r.crossOff + 5*r.crossCount)
 
 end Run
 
 /-- Derive the row, segment and gamma from receiver-selected squeeze
-positions. A malformed schedule yields `none`; no host parser verdict is
+positions. The region's segment point is the prefix of its `segmentVars` draws
+of the one inner point. A malformed schedule yields `none`; no host parser verdict is
 fed to this function. -/
 def parse (r : Run) (reg : Region) (absorbed endAt : Nat → Nat)
     (squeeze : Nat → E) : Option (List E × List E × E) :=
   if r.scheduleOk absorbed endAt &&
       decide (6 + reg.rowVars ≤ r.outerRounds) &&
-      decide (reg.innerRoundStart + reg.segmentVars ≤ r.innerRounds) &&
-      (List.range reg.segmentVars).all (fun i =>
-        decide (endAt (r.innerSqueeze+reg.innerRoundStart+i) =
-          r.innerEnd reg i)) then
+      decide (reg.segmentVars ≤ r.innerRounds) then
     some (
       (List.range (6 + reg.rowVars)).map fun i => squeeze (r.outerSqueeze+i),
-      (List.range reg.segmentVars).map fun i => squeeze (r.innerSqueeze+reg.innerRoundStart+i),
+      (List.range reg.segmentVars).map fun i => squeeze (r.innerSqueeze+i),
       squeeze r.gammaSqueeze)
   else none
 
@@ -141,24 +138,36 @@ theorem bindSource_sound (r : Run) (reg : Region) (absorbed endAt : Nat → Nat)
     · simpa only [List.append_assoc] using h.1.2
     · exact h.2
 
-/-- The parser's successful result also exposes every offset equation and
-the exact sampled row/segment/gamma values. -/
+/-- The parser's successful result exposes the schedule, the exact sampled
+row/segment/gamma values, and that the region's point has all its coordinates
+among the batch's rounds. -/
 theorem parse_sound (r : Run) (reg : Region) (absorbed endAt : Nat → Nat)
     (squeeze : Nat → E) (row rho : List E) (gamma : E)
     (h : parse r reg absorbed endAt squeeze = some (row, rho, gamma)) :
     r.scheduleOk absorbed endAt = true ∧
+    6 + reg.rowVars ≤ r.outerRounds ∧ reg.segmentVars ≤ r.innerRounds ∧
     row = (List.range (6+reg.rowVars)).map (fun i => squeeze (r.outerSqueeze+i)) ∧
-    rho = (List.range reg.segmentVars).map
-      (fun i => squeeze (r.innerSqueeze+reg.innerRoundStart+i)) ∧
+    rho = (List.range reg.segmentVars).map (fun i => squeeze (r.innerSqueeze+i)) ∧
     gamma = squeeze r.gammaSqueeze := by
   unfold parse at h
   split at h
   · rename_i hok
     simp only [Option.some.injEq, Prod.mk.injEq] at h
     rcases h with ⟨hrow, hrho, hgamma⟩
-    simp only [Bool.and_eq_true] at hok
-    exact ⟨hok.1.1.1, hrow.symm, hrho.symm, hgamma.symm⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    exact ⟨hok.1.1, hok.1.2, hok.2, hrow.symm, hrho.symm, hgamma.symm⟩
   · cases h
+
+/-- **One inner point.** Of two regions of one run, the segment point of the one
+with fewer segment variables is the prefix of the other's. -/
+theorem parse_prefix (r : Run) (reg reg' : Region) (absorbed endAt : Nat → Nat)
+    (squeeze : Nat → E) (row rho row' rho' : List E) (gamma gamma' : E)
+    (h : parse r reg absorbed endAt squeeze = some (row, rho, gamma))
+    (h' : parse r reg' absorbed endAt squeeze = some (row', rho', gamma'))
+    (le : reg.segmentVars ≤ reg'.segmentVars) : rho = rho'.take reg.segmentVars := by
+  obtain ⟨_, _, _, _, rfl, _⟩ := parse_sound r reg absorbed endAt squeeze row rho gamma h
+  obtain ⟨_, _, _, _, rfl, _⟩ := parse_sound r reg' absorbed endAt squeeze row' rho' gamma' h'
+  rw [← List.map_take, List.take_range, Nat.min_eq_left le]
 
 /-- Once the public fold's good event has established the carried source
 claims, their deferred values are evaluations of the registered matrices at
@@ -188,6 +197,7 @@ theorem bound_values_on_fold_good_event
 
 #assert_std_axioms bindSource_sound
 #assert_std_axioms parse_sound
+#assert_std_axioms parse_prefix
 #assert_std_axioms bound_values_on_fold_good_event
 
 end PanZk.Zkvm.FpRaggedSourceBook

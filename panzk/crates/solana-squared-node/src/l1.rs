@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pluggable L1 Backend (`L1Adapter`) executing real `solana_squared_sbf.so` (`dsig_solana_wire::bridge_vault`)
-//! over standard Solana HTTP JSON-RPC (`solana-test-validator`, Solana Devnet, `emberdancer`, or an embedded
-//! multi-client `LiteSvmRpcServer`), plus `InMemoryLiteSvmL1` for deterministic `chaos_netsim` testing.
+//! The vault on L1: what is seen of it ([`L1VaultSnapshot`]) and what is done there ([`L1Action`]), by transactions for `solana_squared_sbf.so`. They go over
+//! Solana's JSON-RPC to a cluster ([`HttpRpc`]), or to LiteSVM in this process.
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
@@ -233,6 +232,9 @@ pub enum L1Action {
         /// `Batch::l1_items` with [`RUN_PAIRS`] pairs of a signature to an item.
         items: Vec<Vec<u8>>,
     },
+    /// Close what an attempt that was stopped after its batch settled left on L1: the account of its work, and the records of deposits taken in. Only when this
+    /// payer has no settlement to go on with, whose work the account may be.
+    Tidy,
     /// Claim exit `index` from a settled batch (`CLAIM`).
     ClaimExit {
         header: Header,
@@ -789,6 +791,21 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(account)
     }
 
+    /// Which of the `n` exits of batch `seq` nobody has claimed. L1 closes a batch's record when all are.
+    pub fn unclaimed(&self, seq: u64, n: usize) -> Result<Vec<usize>, String> {
+        if u64_at(&self.vault_data()?, vault::V_SEQ)? <= seq {
+            return Err(format!("batch {seq} is not settled"));
+        }
+        let Some(r) = self.rpc.data_prefix(&self.record(vault::BATCH_SEED, seq), vault::BATCH_LEN)?.filter(|r| r.len() == vault::BATCH_LEN) else { return Ok(vec![]) };
+        Ok((0..n.min(vault::MAX_EXITS)).filter(|i| r[vault::B_CLAIMED + i / 8] >> (i % 8) & 1 == 0).collect())
+    }
+
+    /// The address of the account that is away in `shell`.
+    pub fn shell_address(&self, shell: &Address) -> Result<Address, String> {
+        let held = self.rpc.data_prefix(&Pubkey::new_from_array(*shell), crossing::S_OWNER)?.filter(|s| s.starts_with(crossing::SHELL_SEED));
+        bytes_at(&held.ok_or("no account is away there")?, crossing::S_KEY)
+    }
+
     fn land(&self, header: &Header, exits: &[Exit], index: usize, owner: &Address, data: &[u8]) -> Result<u64, String> {
         let payer = self.payer()?;
         let exit = exits.get(index).ok_or("no exit of that number")?;
@@ -799,9 +816,8 @@ impl<R: L1Rpc> VaultClient<R> {
         let (key, shell) = match exit.kind {
             ledger_run::ACCOUNT => (Pubkey::new_from_array(exit.recipient), self.pda(&[crossing::SHELL_SEED, &exit.recipient])),
             _ => {
-                let shell = Pubkey::new_from_array(exit.recipient);
-                let held = self.rpc.data_prefix(&shell, crossing::S_OWNER)?.filter(|s| s.starts_with(crossing::SHELL_SEED)).ok_or("an exit that is no account")?;
-                (Pubkey::new_from_array(bytes_at(&held, crossing::S_KEY)?), shell)
+                let key = self.shell_address(&exit.recipient)?;
+                (Pubkey::new_from_array(key), Pubkey::new_from_array(exit.recipient))
             }
         };
         let batch = self.record(vault::BATCH_SEED, header.seq);
@@ -1100,6 +1116,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SettleLedgerRun { header, cert, opening, items } => {
                 self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }))
             }
+            L1Action::Tidy => self.tidy(),
             L1Action::ClaimExit { header, exits, index } => {
                 let payer = self.payer()?;
                 let exit = exits.get(*index).ok_or("no exit of that number")?;

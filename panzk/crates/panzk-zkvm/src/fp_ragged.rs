@@ -40,8 +40,9 @@ pub(crate) fn check_child(
     // The regions batch is the child's first run: its masks and queries come first.
     const BASE: usize = 0;
     const FIRST: usize = 0;
+    // The words the transcript holds unpermuted: the statement's last ones.
     let start = before.pending_len();
-    assert_eq!(start, 5);
+    assert!(start <= 16);
     let initial_state = *before.state();
     let (ragged, tape) = with_duplex_tap(|| {
         before.absorb_word(b"dsig-spine/zk/coprocessor", 0);
@@ -53,7 +54,8 @@ pub(crate) fn check_child(
     let k = co.num_regions();
     let w = co.max_outer_vars();
     let slots = shape.slots();
-    let end = FIRST + 1 + 3 * k;
+    // The outer and the inner sum-check's ends, then two of each region's product.
+    let end = FIRST + 2 + 2 * k;
     assert_eq!(&ragged, &queries[FIRST..end]);
     let ordinal = queries.len() - 1;
     assert!(end <= ordinal);
@@ -91,11 +93,13 @@ pub(crate) fn check_child(
         }
     }
 
+    // One inner sum-check of all regions, over the variables of the longest.
     let inner_n: usize = co
         .regions
         .iter()
         .map(|r| r.system.transparent_segment_vars())
-        .sum();
+        .max()
+        .unwrap();
     let mut arena = vec![
         k as u64,
         w as u64,
@@ -107,7 +111,7 @@ pub(crate) fn check_child(
     arena.extend(limbs(lambda));
     arena.extend(limbs(gamma_batch));
     arena.extend(limbs(bank.value ^ others));
-    arena.push(0);
+    arena.push(start as u64);
     arena.extend(rhos.iter().copied().flat_map(limbs));
     let tau_words = (w + 1) * 5;
     let blocks = tau_words.div_ceil(17);
@@ -120,13 +124,13 @@ pub(crate) fn check_child(
     arena.extend(draws.iter().copied().flat_map(limbs));
     let outer = &draws[..w];
     let gamma = draws[w];
-    let mut cursor = w + 1;
+    let first_inner = w + 1;
     // Match the native public matrix evaluators on the actual side
     // coordinates, independently of the sparse terms and gate checks.
     for region in &co.regions {
         let n = region.system.transparent_segment_vars();
-        let inner = &draws[cursor..cursor + n];
-        cursor += n;
+        // Every region's inner point is a prefix of the one inner point.
+        let inner = &draws[first_inner..first_inner + n];
         let wiring = WordSystemWiringOracle::new(region.system);
         let constants = WordSystemConstOracle::new(region.system);
         let mut wire = BinExt::ZERO;
@@ -143,7 +147,7 @@ pub(crate) fn check_child(
         arena.extend(limbs(wire));
         arena.extend(limbs(constant));
     }
-    assert_eq!(&tape.absorbed[start..start + 2], &[1, k as u64]);
+    assert_eq!(&tape.absorbed[start..start + 2], &[0, k as u64]);
     assert_eq!(tape.absorbed.len() - start - 2, 5 * slots);
     let messages = arena.len() + start + 2;
     arena.extend_from_slice(&tape.absorbed);
@@ -163,32 +167,44 @@ pub(crate) fn check_child(
             .outcome
     };
     assert_eq!(execute(arena.clone()), SemOutcome::Ok);
-    // Change every class of contributing view independently on the
+    // Change every class of contributing view independently on a
     // small leaf, keeping the other equations fixed.
-    if k == 1 {
+    if k <= 4 {
         let tau = 22 + 5 * rhos.len();
         let finals = messages + 15 * w;
+        let inner_rounds = finals + 15 * k;
+        let values = inner_rounds + 10 * inner_n;
         let product = messages + 5 * shape.sends;
+        assert_eq!(values + 5 * k, product);
         for word in [
             prior,
             prior + 25,
-            messages - 7,
+            messages - 2 - start,
+            messages - 2,
             messages - 1,
             2,
+            5,
             6,
             11,
             16,
             22,
             tau,
             tau + 5 * (w + 1),
+            tau + 5 * (2 * w + 2),
+            tau + 5 * (2 * w + 2 + inner_n - 1),
             messages,
             finals,
-            finals + 15,
+            inner_rounds,
+            values,
+            values + 5 * (k - 1),
             product,
             product + 5 * k,
             product + 10 * k,
             coefficient_base,
             coefficient_base + 15 * w,
+            coefficient_base + 15 * w + 15 * k,
+            coefficient_base + 5 * (shape.sends - k),
+            coefficient_base + 5 * (shape.sends - 1),
             coefficient_base + 5 * (slots - 1),
         ] {
             let mut changed = arena.clone();

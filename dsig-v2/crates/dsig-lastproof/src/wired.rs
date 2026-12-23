@@ -6,6 +6,7 @@
 //! function of a row's 2,048 cells times a function of the row, so the table is summed against it a row at a time, each row by one element.
 
 use crate::circuit::{BASE, BLOCKS, Circuit, FIXED, PUBLIC, ROW, WORDS};
+use crate::hashing::RAW;
 use crate::lanes;
 use crate::field::{E, P, Sum6, inverse, mul, sub, wide};
 use crate::prover::{Clock, Committed, Order, Plan, Wire, cells, eq_table, fold, opening, powers, round2};
@@ -32,9 +33,9 @@ impl Key {
             return Err(format!("a plan of 2^{} rows for a circuit of 2^{}", plan.k, circuit.k));
         }
         let which: Vec<usize> = (0..CODE_WORDS).filter(|w| w % 32 >= FIXED).collect();
+        let words = circuit.fixed();
         let row = |j: usize, out: &mut [u32]| {
-            let gate = circuit.gate(j >> 5);
-            out.iter_mut().zip(&which).for_each(|(o, w)| *o = gate.fixed(circuit.nch, w % 32 - FIXED, w / 32 + 2 * (j % 32)) as u32);
+            out.iter_mut().zip(&which).for_each(|(o, w)| *o = (words[j >> 5][w % 32 - FIXED] >> (w / 32 + 2 * (j % 32)) & 1) as u32);
         };
         let fixed = Committed::of(which.clone(), row, ROW + plan.k - plan.rounds[0].k, plan.rounds[0].d, cap);
         let name = Sha256::new().chain_update(&plan.description).chain_update(fixed.root()).finalize().into();
@@ -150,6 +151,10 @@ fn halved(e: &[E]) -> Vec<E> {
     e.par_chunks(2).with_min_len(1 << 10).map(|p| p.iter().copied().sum()).collect()
 }
 
+/// Values the rows' check ends on: the twelve words read, the value, the quotients, twice the carries, the constant, the three selectors, and
+/// whether the row's equation is off.
+const ENDS: usize = 20;
+
 /// `β` as the rows' equation uses it.
 struct AtBeta {
     b128: E,
@@ -162,8 +167,8 @@ impl AtBeta {
         x0 + self.b128 * x1 + self.b256 * x2
     }
     /// The part of degree two of `Dsig.LastProof.rowForm`, of the values in the order they are sent.
-    fn square(&self, x: &[E; 19]) -> E {
-        let [a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, v, _, _, _, sv, cp, cm] = *x;
+    fn square(&self, x: &[E; ENDS]) -> E {
+        let [a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, v, _, _, _, sv, cp, cm, _] = *x;
         let b02 = b0 + b2;
         a0 * self.comb(b0, b1, b2) + a1 * self.comb(b2, b02, b1) + a2 * self.comb(b1, b1 + b2, b02)
             - (cp + cm) * self.comb(c0 + d0, c1 + d1, c2 + d2)
@@ -171,7 +176,7 @@ impl AtBeta {
             + cm * (c0 + d0)
             - sv * v
     }
-    fn line(&self, x: &[E; 19]) -> E {
+    fn line(&self, x: &[E; ENDS]) -> E {
         self.modulus * x[13] + x[15] + self.comb(x[6] + x[9], x[7] + x[10], x[8] + x[11]) - x[14]
     }
 }
@@ -245,35 +250,43 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
             carry[23 + e] = (by * betas[32]).scale(2 * BASE.pow(3));
         }
     }
-    let mut values: Vec<[E; 19]> = gates
+    let mut values: Vec<[E; ENDS]> = gates
         .par_iter()
         .enumerate()
         .map(|(r, g)| {
             let own = &words[32 * r..32 * r + 32];
             let flag = |u: usize| E::base(table[(r << ROW) + 31 + 32 * u] as u32);
-            let mut x = [E::ZERO; 19];
+            let mut x = [E::ZERO; ENDS];
             (0..12).for_each(|j| x[j] = words[g.addr[j / 3] as usize + j % 3]);
             x[12] = comb([own[0], own[1], own[2]]);
             x[13] = comb([own[3], own[4], own[5]]);
             x[14] = (6..26).map(|b| carry[b] * own[b]).sum();
             x[15] = own[FIXED];
             (0..3).for_each(|u| x[16 + u] = flag(u));
+            x[19] = flag(RAW);
             x
         })
         .collect();
     let mut rounds = EqRounds::new(&rho);
     let mut e = halved(&eq_table(&rho));
     for _ in 0..k {
-        let [q0, q1, q2] = values
+        // The equation, of degree two in the round's variable, times what is left of a row that is on.
+        let q = values
             .par_chunks_exact(2)
             .zip(&e)
             .with_min_len(1 << 6)
             .map(|(x, e)| {
-                let d: [E; 19] = std::array::from_fn(|i| x[1][i] - x[0][i]);
-                [at_beta.square(&x[0]) + at_beta.line(&x[0]), at_beta.square(&x[1]) + at_beta.line(&x[1]), at_beta.square(&d)].map(|q| q * *e)
+                let d: [E; ENDS] = std::array::from_fn(|i| x[1][i] - x[0][i]);
+                let (on, by) = ((E::ONE - x[0][19]) * *e, d[19] * *e);
+                if on == E::ZERO && by == E::ZERO {
+                    return [E::ZERO; 4];
+                }
+                let (a0, a2) = (at_beta.square(&x[0]) + at_beta.line(&x[0]), at_beta.square(&d));
+                let a1 = at_beta.square(&x[1]) + at_beta.line(&x[1]) - a0 - a2;
+                [a0 * on, a1 * on - a0 * by, a2 * on - a1 * by, E::ZERO - a2 * by]
             })
-            .reduce(|| [E::ZERO; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]));
-        let x = rounds.round(&[q0, q1 - q0 - q2, q2], &mut wire);
+            .reduce(|| [E::ZERO; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+        let x = rounds.round(&q, &mut wire);
         values = values
             .par_chunks_exact(2)
             .with_min_len(1 << 6)
@@ -365,7 +378,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     clock.part("the wires' check");
 
     // One linear function of the table for all the claims: a sum of functions of a row's cells, each times a function of the row.
-    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(13 + 4 * nch).collect();
+    let g: Vec<E> = std::iter::successors(Some(E::ONE), |x| Some(*x * gamma)).take(14 + 4 * nch).collect();
     let cell = |b: usize, u: usize| b + 32 * u;
     // The blocks' weights in the value and in the three words from an address, whose places weigh `β^u`.
     let value = |b: usize| [E::ONE, b128, at_beta.b256].get(b).copied().unwrap_or(E::ZERO);
@@ -380,6 +393,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
         _ => g[4] * carry[b],
     });
     (0..3).for_each(|u| of_row[cell(31, u)] = g[6 + u]);
+    of_row[cell(31, RAW)] = g[13 + 4 * nch];
     let of_words = places(&|b| (0..3).filter(|i| b >= *i).map(|i| g[9 + i] * es_low[b - i]).sum());
     let mut of_wires = vec![E::ZERO; 1 << ROW];
     for (t, c, j) in (0..4).flat_map(|t| (0..nch).flat_map(move |c| (0..4).map(move |j| (t, c, j)))) {

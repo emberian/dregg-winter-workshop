@@ -65,17 +65,17 @@ before it the footer.
 
 ## Binding (`open_binds`)
 
-Two openings of one `(slot, version, BlockId)` give the same `Opening`, or an explicit
-collision of SHA-256 truncated to its first 20 bytes exists (`Collision20`): `∃ x ≠ y` with
-`(sha256 x).take 20 = (sha256 y).take 20`. That is the real security level of the shred and
+Two openings of one `(slot, version, BlockId)` give the same `Opening`, or two inputs hashed for
+the two witnesses collide under SHA-256 truncated to its first 20 bytes (`Dsig.CollisionIn sha20
+(witnessInputs w ++ witnessInputs w')`). That is the real security level of the shred and
 BlockId trees: every inner node and the comparison of FEC roots reads 20 bytes, so binding rests
 on 160-bit collision resistance (2^80 work generically). A full SHA-256 collision is one of these.
 
-`opensTarget` reads a `Votor.Target` through `opens`, and `binding` proves
-`Votor.Binding (Consensus.checks opensTarget transition)` from `¬ Collision20`, the
-hypothesis `Consensus.alpenglow_safe` takes. `footer_last` ties the opened last blockhash to
-proof of history: when the decoded final tick is the slot's last entry, it is the last blockhash
-`PanZk.Solana.Poh.Gives` gives the bank.
+`opensTargetIn ws` reads a `Votor.Target` through `opens` at a witness in the finite list `ws`,
+and `binding` proves `Votor.Binding (Consensus.checks (opensTargetIn ws) transition)` from
+`¬ Dsig.CollisionIn sha20 (ws.flatMap witnessInputs)`, the hypothesis `alpenglow_safe` takes.
+`footer_last` ties the opened last blockhash to proof of history: when the decoded final tick is
+the slot's last entry, it is the last blockhash `PanZk.Solana.Poh.Gives` gives the bank.
 -/
 
 namespace Solana.AlpenglowBlock
@@ -116,10 +116,11 @@ theorem foldPath_length {a : Bytes} (ha : a.length = 32) :
   | cons s ss ih => exact ih (by split <;> exact pair_length _ _) _
 
 /-- Equal truncated roots from one position through paths of one length: equal truncated
-leaves, or a collision. -/
+leaves, or two SHA-256 inputs hashed along the two paths collide under `sha20`. -/
 theorem foldPath_inv : ∀ (ps ps' : List Bytes) (pos : Nat) (a a' : Bytes), ps.length = ps'.length →
     (∀ s ∈ ps, 20 ≤ s.length) → (∀ s ∈ ps', 20 ≤ s.length) → 20 ≤ a.length → 20 ≤ a'.length →
-    tr (foldPath pos a ps) = tr (foldPath pos a' ps') → tr a = tr a' ∨ Collision20
+    tr (foldPath pos a ps) = tr (foldPath pos a' ps') →
+    tr a = tr a' ∨ Dsig.CollisionIn sha20 (foldPathInputs pos a ps ++ foldPathInputs pos a' ps')
   | [], [], _, _, _, _, _, _, _, _, e => .inl e
   | s :: ss, s' :: ss', pos, a, a', len, hs, hs', ha, ha', e => by
     have up := foldPath_inv ss ss' (pos / 2) _ _ (by simpa using len)
@@ -128,11 +129,28 @@ theorem foldPath_inv : ∀ (ps ps' : List Bytes) (pos : Nat) (a a' : Bytes), ps.
     rcases up with u | c
     · by_cases even : pos % 2 = 0
       · simp only [even, ↓reduceIte] at u
-        exact (pair_inv ha ha' u).elim (fun p => .inl p.1) .inr
+        rcases pair_inv ha ha' u with p | c
+        · exact .inl p.1
+        · refine .inr (c.mono fun q hq => ?_)
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+          simp only [foldPathInputs, even, ↓reduceIte]
+          rcases hq with rfl | rfl
+          · exact List.mem_append_left _ List.mem_cons_self
+          · exact List.mem_append_right _ List.mem_cons_self
       · simp only [even, ↓reduceIte] at u
-        exact (pair_inv (hs s List.mem_cons_self) (hs' s' List.mem_cons_self) u).elim
-          (fun p => .inl p.2) .inr
-    · exact .inr c
+        rcases pair_inv (hs s List.mem_cons_self) (hs' s' List.mem_cons_self) u with p | c
+        · exact .inl p.2
+        · refine .inr (c.mono fun q hq => ?_)
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+          simp only [foldPathInputs, even, ↓reduceIte]
+          rcases hq with rfl | rfl
+          · exact List.mem_append_left _ List.mem_cons_self
+          · exact List.mem_append_right _ List.mem_cons_self
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [foldPathInputs]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+      · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
   | [], _ :: _, _, _, _, len, _, _, _, _, _ => by simp at len
   | _ :: _, [], _, _, _, len, _, _, _, _, _ => by simp at len
 
@@ -154,6 +172,16 @@ theorem packet_length {slot version index : Nat} {c : Option Nat} {p : Packet} {
       exact foldPath_length (sha256_length _) _ _
     · cases h
 
+theorem packet_root_eq {slot version index : Nat} {c : Option Nat} {p : Packet} {r b : Bytes}
+    (h : packet slot version index c p = some (r, b)) : r = packetRoot (index % 32) p := by
+  unfold packet at h
+  unfold packetRoot
+  split at h
+  · cases h
+  · split at h
+    · cases h; rfl
+    · cases h
+
 theorem Packet.ok_facts {slot version index : Nat} {c : Option Nat} {cap : Nat} {p : Packet}
     (h : p.ok slot version index c cap = true) :
     p.header.length = 24 ∧ p.path.length = 6 ∧ (∀ s ∈ p.path, s.length = 20) ∧
@@ -165,11 +193,11 @@ theorem Packet.ok_facts {slot version index : Nat} {c : Option Nat} {cap : Nat} 
   exact ⟨h1, h3, fun s m => by simpa using h4 s m, h13⟩
 
 /-- **One shred binds its body.** Two shreds at one index whose FEC roots agree in their first
-20 bytes have one body, or a collision. -/
+20 bytes have one body, or two SHA-256 inputs hashed for the two packets collide under `sha20`. -/
 theorem packet_binds {slot slot' version version' index : Nat} {c c' : Option Nat} {p p' : Packet}
     {r r' b b' : Bytes} (h : packet slot version index c p = some (r, b))
     (h' : packet slot' version' index c' p' = some (r', b')) (e : tr r = tr r') :
-    b = b' ∨ Collision20 := by
+    b = b' ∨ Dsig.CollisionIn sha20 (packetInputs (index % 32) p ++ packetInputs (index % 32) p') := by
   unfold packet at h h'
   split at h
   · cases h
@@ -184,6 +212,7 @@ theorem packet_binds {slot slot' version version' index : Nat} {c c' : Option Na
       cases h'
       obtain ⟨hl, pl, ps, bl⟩ := Packet.ok_facts ok
       obtain ⟨hl', pl', ps', bl'⟩ := Packet.ok_facts ok'
+      simp only [packetInputs, hcap, hcap']
       rcases foldPath_inv _ _ _ _ _ (pl.trans pl'.symm) (fun s m => by rw [ps s m]; omega)
           (fun s m => by rw [ps' s m]; omega) (by rw [sha256_length]; omega)
           (by rw [sha256_length]; omega) e with leaf | col
@@ -202,8 +231,15 @@ theorem packet_binds {slot slot' version version' index : Nat} {c c' : Option Na
               (p'.body ++ List.replicate (cap' - p'.body.length) 0).length := by
             simp [blen, cc]
           exact .inl (List.append_inj (List.append_inj rest l1).1 blen).1
-        · exact .inr col
-      · exact .inr col
+        · refine .inr (col.mono fun q hq => ?_)
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+          rcases hq with rfl | rfl
+          · exact List.mem_append_left _ List.mem_cons_self
+          · exact List.mem_append_right _ List.mem_cons_self
+      · refine .inr (col.mono fun q hq => ?_)
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
     · cases h'
   · cases h
 
@@ -218,38 +254,42 @@ theorem upLevel_mem_length : ∀ {l : List Bytes} {x : Bytes}, x ∈ upLevel l �
     · exact pair_length _ _
     · exact upLevel_mem_length h
 
-/-- `h` lies above `x` on a right spine: `x`, or `pair a h'` with `h'` above `x`. -/
-inductive Above : Bytes → Bytes → Prop
-  | refl (x : Bytes) : Above x x
-  | step {h x : Bytes} (a : Bytes) : 20 ≤ a.length → 20 ≤ h.length → Above h x → Above (pair a h) x
+/-- `h` lies above `x` on a right spine whose node preimages are `qs`: `x`, or `pair a h'` with
+`h'` above `x`. -/
+inductive Above : List Bytes → Bytes → Bytes → Prop
+  | refl (x : Bytes) : Above [] x x
+  | step {qs : List Bytes} {h x : Bytes} (a : Bytes) : 20 ≤ a.length → 20 ≤ h.length →
+      Above qs h x → Above ((nodePrefix ++ tr a ++ tr h) :: qs) (pair a h) x
 
-theorem Above.trans {h m x : Bytes} (A : Above h m) (B : Above m x) : Above h x := by
+theorem Above.trans {qs₁ qs₂ : List Bytes} {h m x : Bytes} (A : Above qs₁ h m) (B : Above qs₂ m x) :
+    Above (qs₁ ++ qs₂) h x := by
   induction A with
   | refl => exact B
   | step a ha hh _ ih => exact .step a ha hh (ih B)
 
 theorem upLevel_last : ∀ (l : List Bytes) (z : Bytes), l.getLast? = some z → (∀ x ∈ l, 20 ≤ x.length) →
-    ∃ a, 20 ≤ a.length ∧ (upLevel l).getLast? = some (pair a z)
+    ∃ a, 20 ≤ a.length ∧ (upLevel l).getLast? = some (pair a z) ∧
+      (nodePrefix ++ tr a ++ tr z) ∈ upLevelInputs l
   | [], _, h, _ => by simp at h
   | [x], z, h, hl => by
     simp only [List.getLast?_singleton, Option.some.injEq] at h
     subst h
-    exact ⟨x, hl x (by simp), by simp [upLevel]⟩
+    exact ⟨x, hl x (by simp), by simp [upLevel], by simp [upLevelInputs]⟩
   | [x, y], z, h, hl => by
     simp only [List.getLast?_cons_cons, List.getLast?_singleton, Option.some.injEq] at h
     subst h
-    exact ⟨x, hl x (by simp), by simp [upLevel]⟩
+    exact ⟨x, hl x (by simp), by simp [upLevel], by simp [upLevelInputs]⟩
   | x :: y :: c :: rest, z, h, hl => by
     have h2 : (c :: rest).getLast? = some z := by
       simpa only [List.getLast?_cons_cons] using h
-    obtain ⟨a, ha, e⟩ := upLevel_last (c :: rest) z h2 (fun q m => hl q (by simp_all))
-    refine ⟨a, ha, ?_⟩
+    obtain ⟨a, ha, e, hm⟩ := upLevel_last (c :: rest) z h2 (fun q m => hl q (by simp_all))
+    refine ⟨a, ha, ?_, List.mem_cons_of_mem _ hm⟩
     rw [upLevel, List.getLast?_cons, e]
     rfl
 
-/-- **The root lies above the last leaf.** -/
+/-- **The root lies above the last leaf**, with every spine node preimage in `upRootInputs l`. -/
 theorem upRoot_above : ∀ (n : Nat) (l : List Bytes) (z : Bytes), l.length = n → l.getLast? = some z →
-    (∀ x ∈ l, 20 ≤ x.length) → Above (upRoot l) z
+    (∀ x ∈ l, 20 ≤ x.length) → ∃ qs, (∀ q ∈ qs, q ∈ upRootInputs l) ∧ Above qs (upRoot l) z
   | n, l, z, ln, hz, hl => by
     rw [upRoot.eq_1]
     by_cases small : l.length ≤ 1
@@ -258,50 +298,77 @@ theorem upRoot_above : ∀ (n : Nat) (l : List Bytes) (z : Bytes), l.length = n 
       | [x], hz =>
         simp only [List.getLast?_singleton, Option.some.injEq] at hz
         subst hz
-        exact .refl _
+        exact ⟨[], (fun _ h => nomatch h), .refl _⟩
     · simp only [small, ↓reduceDIte]
-      obtain ⟨a, ha, e⟩ := upLevel_last l z hz hl
+      obtain ⟨a, ha, e, hm⟩ := upLevel_last l z hz hl
       have zl : 20 ≤ z.length := hl z (List.mem_of_getLast? hz)
-      have up := upRoot_above ((n + 1) / 2) (upLevel l) (pair a z) (by rw [upLevel_length, ln]) e
-        (fun x m => by rw [upLevel_mem_length m]; omega)
-      exact up.trans (.step a ha zl (.refl z))
+      obtain ⟨qs, hqs, up⟩ := upRoot_above ((n + 1) / 2) (upLevel l) (pair a z)
+        (by rw [upLevel_length, ln]) e (fun x m => by rw [upLevel_mem_length m]; omega)
+      refine ⟨qs ++ [nodePrefix ++ tr a ++ tr z], fun q hq => ?_, up.trans (.step a ha zl (.refl z))⟩
+      rw [upRootInputs.eq_1]; simp only [small, ↓reduceDIte]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_right _ (hqs q hq)
+      · rw [List.mem_singleton.1 hq]; exact List.mem_append_left _ hm
 termination_by n => n
 decreasing_by omega
 
 /-- **Equal truncated roots of two right spines reach equal truncated bottoms**, when each
-bottom is SHA-256 of 44 bytes (a parent leaf) and every node SHA-256 of 66 (`pair`), or a
-collision. -/
-theorem above_binds {h h' x y : Bytes} (A : Above h x) (B : Above h' y)
-    (hx : ∃ p : Bytes, p.length = 44 ∧ x = sha256 p) (hy : ∃ p : Bytes, p.length = 44 ∧ y = sha256 p)
-    (e : tr h = tr h') : tr x = tr y ∨ Collision20 := by
-  induction A generalizing h' with
+bottom is SHA-256 of 44 bytes (a parent leaf) and every node SHA-256 of 66 (`pair`), or two
+inputs along the two spines collide under `sha20`. -/
+theorem above_binds {qs qs' : List Bytes} {h h' x y px py : Bytes}
+    (A : Above qs h x) (B : Above qs' h' y)
+    (hpx : px.length = 44) (hx : x = sha256 px) (hpy : py.length = 44) (hy : y = sha256 py)
+    (e : tr h = tr h') :
+    tr x = tr y ∨ Dsig.CollisionIn sha20 ((px :: qs) ++ (py :: qs')) := by
+  induction A generalizing qs' h' with
   | refl =>
     cases B with
     | refl => exact .inl e
     | step b hb hh' _ =>
-      obtain ⟨p, pl, rfl⟩ := hx
+      subst hx
       rcases sha_tr e with q | c
       · have := congrArg List.length q
-        rw [pl, pair_pre_length hb hh'] at this
+        rw [hpx, pair_pre_length hb hh'] at this
         omega
-      · exact .inr c
+      · refine .inr (c.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_append_left _ List.mem_cons_self
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ List.mem_cons_self)
   | step a ha hh _ ih =>
     cases B with
     | refl =>
-      obtain ⟨p, pl, rfl⟩ := hy
+      subst hy
       rcases sha_tr e with q | c
       · have := congrArg List.length q
-        rw [pl, pair_pre_length ha hh] at this
+        rw [hpy, pair_pre_length ha hh] at this
         omega
-      · exact .inr c
+      · refine .inr (c.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self)
+        · exact List.mem_append_right _ List.mem_cons_self
     | step b hb hh' B' =>
       rcases pair_inv ha hb e with ⟨_, r⟩ | c
-      · exact ih B' hx r
-      · exact .inr c
+      · rcases ih B' hx r with res | c
+        · exact .inl res
+        · refine .inr (c.mono fun z hz => ?_)
+          rcases List.mem_append.1 hz with hz | hz
+          · rcases List.mem_cons.1 hz with rfl | hz
+            · exact List.mem_append_left _ List.mem_cons_self
+            · exact List.mem_append_left _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hz))
+          · rcases List.mem_cons.1 hz with rfl | hz
+            · exact List.mem_append_right _ List.mem_cons_self
+            · exact List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hz))
+      · refine .inr (c.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ List.mem_cons_self)
 
 theorem upLevel_inj : ∀ {xs ys : List Bytes}, xs.length = ys.length → (∀ x ∈ xs, 20 ≤ x.length) →
     (∀ y ∈ ys, 20 ≤ y.length) → (upLevel xs).map tr = (upLevel ys).map tr →
-    xs.map tr = ys.map tr ∨ Collision20
+    xs.map tr = ys.map tr ∨ Dsig.CollisionIn sha20 (upLevelInputs xs ++ upLevelInputs ys)
   | [], [], _, _, _, _ => .inl rfl
   | [a], [b], _, hx, hy, h => by
     simp only [upLevel, List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
@@ -314,17 +381,27 @@ theorem upLevel_inj : ∀ {xs ys : List Bytes}, xs.length = ys.length → (∀ x
     · rcases upLevel_inj (by simpa using len) (fun x m => hx x (by simp [m]))
           (fun y m => hy y (by simp [m])) h.2 with r | c
       · exact .inl (by simp only [List.map_cons, e, e', r])
-      · exact .inr c
-    · exact .inr c
+      · refine .inr (c.mono fun q hq => ?_)
+        simp only [upLevelInputs]
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      simp only [upLevelInputs]
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
   | [], _ :: _, len, _, _, _ => by simp at len
   | _ :: _, [], len, _, _, _ => by simp at len
   | [_], _ :: _ :: _, len, _, _, _ => by simp at len
   | _ :: _ :: _, [_], len, _, _, _ => by simp at len
 
-/-- **Equally many leaves.** Equal truncated roots: equal truncated leaves, or a collision. -/
+/-- **Equally many leaves.** Equal truncated roots: equal truncated leaves, or two SHA-256 inputs
+hashed while computing the two roots collide under `sha20`. -/
 theorem upRoot_inj : ∀ (n : Nat) {xs ys : List Bytes}, xs.length = n → ys.length = n →
     (∀ x ∈ xs, 20 ≤ x.length) → (∀ y ∈ ys, 20 ≤ y.length) → tr (upRoot xs) = tr (upRoot ys) →
-    xs.map tr = ys.map tr ∨ Collision20
+    xs.map tr = ys.map tr ∨ Dsig.CollisionIn sha20 (upRootInputs xs ++ upRootInputs ys)
   | n, xs, ys, lx, ly, hx, hy, h => by
     rw [upRoot.eq_1 xs, upRoot.eq_1 ys] at h
     by_cases small : n ≤ 1
@@ -337,11 +414,24 @@ theorem upRoot_inj : ∀ (n : Nat) {xs ys : List Bytes}, xs.length = n → ys.le
       | _ :: _ :: _, _, l, _ => simp at l; omega
       | _, _ :: _ :: _, _, l => simp at l; omega
     · simp only [lx, ly, small, ↓reduceDIte] at h
+      have rx : upRootInputs xs = upLevelInputs xs ++ upRootInputs (upLevel xs) := by
+        rw [upRootInputs.eq_1]; simp [lx, small]
+      have ry : upRootInputs ys = upLevelInputs ys ++ upRootInputs (upLevel ys) := by
+        rw [upRootInputs.eq_1]; simp [ly, small]
+      rw [rx, ry]
       rcases upRoot_inj ((n + 1) / 2) (by rw [upLevel_length, lx]) (by rw [upLevel_length, ly])
           (fun _ m => by rw [upLevel_mem_length m]; omega) (fun _ m => by rw [upLevel_mem_length m]; omega)
           h with e | c
-      · exact upLevel_inj (lx.trans ly.symm) hx hy e
-      · exact .inr c
+      · rcases upLevel_inj (lx.trans ly.symm) hx hy e with r | c
+        · exact .inl r
+        · refine .inr (c.mono fun q hq => ?_)
+          rcases List.mem_append.1 hq with hq | hq
+          · exact List.mem_append_left _ (List.mem_append_left _ hq)
+          · exact List.mem_append_right _ (List.mem_append_left _ hq)
+      · refine .inr (c.mono fun q hq => ?_)
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_append_right _ hq)
+        · exact List.mem_append_right _ (List.mem_append_right _ hq)
 termination_by n => n
 decreasing_by omega
 
@@ -363,89 +453,147 @@ theorem leaves_facts {slot version : Nat} {w : Witness}
   · rw [packet_length ht]; omega
   · rw [link, sha256_length]; omega
 
-/-- **Two openings of one block agree**, or an explicit collision of SHA-256 truncated to 20
-bytes exists. -/
+/-- **Two openings of one block agree**, or two SHA-256 inputs hashed for the two witnesses
+collide under 20-byte-truncated SHA-256. -/
 theorem open_binds {slot version : Nat} {block : Bytes} {w w' : Witness} {o o' : Opening}
     (h : opens slot version block w = some o) (h' : opens slot version block w' = some o') :
-    o = o' ∨ Collision20 := by
+    o = o' ∨ Dsig.CollisionIn sha20 (witnessInputs w ++ witnessInputs w') := by
   obtain ⟨prev, mr, marker, tk, entry, b1, _, hp, hm, ht, hc, h20, hps, hpl, hroot, hf, _⟩ := opens_some h
   obtain ⟨prev', mr', marker', tk', entry', b1', _, hp', hm', ht', hc', h20', hps', hpl', hroot', hf', _⟩ :=
     opens_some h'
   have big := leaves_facts hp hm ht h20
   have big' := leaves_facts hp' hm' ht' h20'
+  have hprev : prev = packetRoot 31 w.before := by
+    have := packet_root_eq hp
+    rwa [show ((w.fecRoots.length + 3 - 2) * 32 - 1) % 32 = 31 by omega] at this
+  have hmr : mr = packetRoot 0 w.first := by
+    have := packet_root_eq hm
+    rwa [show (w.fecRoots.length + 3 - 2) * 32 % 32 = 0 by omega] at this
+  have htk : tk = packetRoot 0 w.tick := by
+    have := packet_root_eq ht
+    rwa [show ((w.fecRoots.length + 3 - 2) * 32 + 32) % 32 = 0 by omega] at this
+  have hprev' : prev' = packetRoot 31 w'.before := by
+    have := packet_root_eq hp'
+    rwa [show ((w'.fecRoots.length + 3 - 2) * 32 - 1) % 32 = 31 by omega] at this
+  have hmr' : mr' = packetRoot 0 w'.first := by
+    have := packet_root_eq hm'
+    rwa [show (w'.fecRoots.length + 3 - 2) * 32 % 32 = 0 by omega] at this
+  have htk' : tk' = packetRoot 0 w'.tick := by
+    have := packet_root_eq ht'
+    rwa [show ((w'.fecRoots.length + 3 - 2) * 32 + 32) % 32 = 0 by omega] at this
+  have hwi : witnessInputs w = packetInputs 0 w.first ++ packetInputs 0 w.tick ++
+      (linkPreimage w.parentSlot w.parent (w.fecRoots.length + 3) :: upRootInputs (leaves w prev mr tk)) := by
+    simp only [witnessInputs, hprev, hmr, htk]
+  have hwi' : witnessInputs w' = packetInputs 0 w'.first ++ packetInputs 0 w'.tick ++
+      (linkPreimage w'.parentSlot w'.parent (w'.fecRoots.length + 3) :: upRootInputs (leaves w' prev' mr' tk')) := by
+    simp only [witnessInputs, hprev', hmr', htk']
   have last (v : Witness) (a b c : Bytes) : (leaves v a b c).getLast? =
       some (link v.parentSlot v.parent (v.fecRoots.length + 3)) := by
     simp [leaves]
-  have link44 (v : Witness) (hv : v.parent.length = 32) : ∃ p : Bytes, p.length = 44 ∧
-      link v.parentSlot v.parent (v.fecRoots.length + 3) = sha256 p :=
-    ⟨_, by simp [hv], rfl⟩
-  have A := upRoot_above _ _ _ rfl (last w prev mr tk) big
-  have B := upRoot_above _ _ _ rfl (last w' prev' mr' tk') big'
-  refine (above_binds A B (link44 w hpl) (link44 w' hpl') (by rw [hroot, hroot'])).elim
-    (fun lk => ?_) Or.inr
-  refine (sha_tr lk).elim (fun pre => ?_) Or.inr
-  have l40 : (leBytes 8 w.parentSlot ++ w.parent).length = (leBytes 8 w'.parentSlot ++ w'.parent).length := by
-    simp [hpl, hpl']
-  obtain ⟨front, cnt⟩ := List.append_inj pre l40
-  obtain ⟨ps, par⟩ := List.append_inj front (by simp)
-  have ps' : w.parentSlot = w'.parentSlot :=
-    leBytes_injective 8 _ _ (by simpa using hps) (by simpa using hps') ps
-  have count : w.fecRoots.length = w'.fecRoots.length := by
-    have := leBytes_injective 4 _ _ (by unfold maxFecSets at hc; omega)
-      (by unfold maxFecSets at hc'; omega) cnt
-    omega
-  refine (upRoot_inj _ rfl (by simp [leaves, count]) big big' (by rw [hroot, hroot'])).elim
-    (fun all => ?_) Or.inr
-  simp only [leaves, List.map_append, List.map_cons, List.map_nil] at all
-  obtain ⟨_, four⟩ := List.append_inj all (by simp [count])
-  simp only [List.cons.injEq] at four
-  rw [count] at hm ht
-  refine (packet_binds hm hm' four.2.1).elim (fun em => ?_) Or.inr
-  refine (packet_binds ht ht' four.2.2.1).elim (fun et => ?_) Or.inr
-  rw [em, et, ps', par] at hf
-  exact .inl (Option.some.inj (hf.symm.trans hf'))
+  obtain ⟨qs, hqs, A⟩ := upRoot_above _ _ _ rfl (last w prev mr tk) big
+  obtain ⟨qs', hqs', B⟩ := upRoot_above _ _ _ rfl (last w' prev' mr' tk') big'
+  rcases above_binds A B (by simp [linkPreimage, hpl]) rfl (by simp [linkPreimage, hpl']) rfl
+      (by rw [hroot, hroot']) with lk | col
+  · rcases sha_tr lk with pre | col
+    · unfold linkPreimage at pre
+      have l40 : (leBytes 8 w.parentSlot ++ w.parent).length = (leBytes 8 w'.parentSlot ++ w'.parent).length := by
+        simp [hpl, hpl']
+      obtain ⟨front, cnt⟩ := List.append_inj pre l40
+      obtain ⟨ps, par⟩ := List.append_inj front (by simp)
+      have ps' : w.parentSlot = w'.parentSlot :=
+        leBytes_injective 8 _ _ (by simpa using hps) (by simpa using hps') ps
+      have count : w.fecRoots.length = w'.fecRoots.length := by
+        have := leBytes_injective 4 _ _ (by unfold maxFecSets at hc; omega)
+          (by unfold maxFecSets at hc'; omega) cnt
+        omega
+      rcases upRoot_inj _ rfl (by simp [leaves, count]) big big' (by rw [hroot, hroot']) with all | col
+      · simp only [leaves, List.map_append, List.map_cons, List.map_nil] at all
+        obtain ⟨_, four⟩ := List.append_inj all (by simp [count])
+        simp only [List.cons.injEq] at four
+        rw [count] at hm ht
+        rcases packet_binds hm hm' four.2.1 with em | col
+        · rcases packet_binds ht ht' four.2.2.1 with et | col
+          · rw [em, et, ps', par] at hf
+            exact .inl (Option.some.inj (hf.symm.trans hf'))
+          · refine .inr (col.mono fun q hq => ?_)
+            rw [hwi, hwi']
+            rw [show ((w'.fecRoots.length + 3 - 2) * 32 + 32) % 32 = 0 by omega] at hq
+            rcases List.mem_append.1 hq with hq | hq
+            · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hq))
+            · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hq))
+        · refine .inr (col.mono fun q hq => ?_)
+          rw [hwi, hwi']
+          rw [show (w'.fecRoots.length + 3 - 2) * 32 % 32 = 0 by omega] at hq
+          rcases List.mem_append.1 hq with hq | hq
+          · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hq))
+          · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_left _ hq))
+      · refine .inr (col.mono fun q hq => ?_)
+        rw [hwi, hwi']
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_cons_of_mem _ hq))
+        · exact List.mem_append_right _ (List.mem_append_right _ (List.mem_cons_of_mem _ hq))
+    · refine .inr (col.mono fun q hq => ?_)
+      rw [hwi, hwi']
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)
+      · exact List.mem_append_right _ (List.mem_append_right _ List.mem_cons_self)
+  · refine .inr (col.mono fun q hq => ?_)
+    rw [hwi, hwi']
+    rcases List.mem_append.1 hq with hq | hq
+    · rcases List.mem_cons.1 hq with rfl | hq
+      · exact List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)
+      · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_cons_of_mem _ (hqs q hq)))
+    · rcases List.mem_cons.1 hq with rfl | hq
+      · exact List.mem_append_right _ (List.mem_append_right _ List.mem_cons_self)
+      · exact List.mem_append_right _ (List.mem_append_right _ (List.mem_cons_of_mem _ (hqs' q hq)))
 
 /-! ## The Votor instance -/
 
-/-- A target opens when some witness opens its `(slot, version, BlockId)` to its bank hash,
-last blockhash and producer time (big-endian numbers of the opened bytes, as `Votor.Target`
-reads digests). -/
-def opensTarget (t : Votor.Target) : Prop :=
-  ∃ w o, opens t.slot t.version (PanZk.Passkey.beBytes 32 t.block) w = some o ∧
+/-- A target opens via a witness in the finite list `ws` when some `w ∈ ws` opens its
+`(slot, version, BlockId)` to its bank hash, last blockhash and producer time (big-endian numbers
+of the opened bytes, as `Votor.Target` reads digests). -/
+def opensTargetIn (ws : List Witness) (t : Votor.Target) : Prop :=
+  ∃ w ∈ ws, ∃ o, opens t.slot t.version (PanZk.Passkey.beBytes 32 t.block) w = some o ∧
     t.bank = PanZk.Passkey.beNat o.bank ∧ t.last = PanZk.Passkey.beNat o.last ∧ t.nanos = o.producerNs
 
-/-- **The footer opening binds its target**, unless an explicit collision of SHA-256 truncated to
-20 bytes exists. The hypothesis is the 160-bit collision resistance the shred trees rest on;
-this is the `Votor.Binding` that `Consensus.alpenglow_safe` takes. -/
-theorem binding (transition : Votor.Schedule → Votor.Schedule → Prop) (safe : ¬ Collision20) :
-    Votor.Binding (Consensus.checks opensTarget transition) := by
+/-- **The footer opening binds its target** over a finite list of witnesses `ws`, when no two
+inputs hashed for `ws` collide under 20-byte-truncated SHA-256. -/
+theorem binding (ws : List Witness) (transition : Votor.Schedule → Votor.Schedule → Prop)
+    (safe : ¬ Dsig.CollisionIn sha20 (ws.flatMap witnessInputs)) :
+    Votor.Binding (Consensus.checks (opensTargetIn ws) transition) := by
   intro a b pa pb ha hb hn hv hs hk
-  have oa : opensTarget a := by simpa [Consensus.checks] using ha
-  have ob : opensTarget b := by simpa [Consensus.checks] using hb
-  obtain ⟨w, o, hw, b1, l1, n1⟩ := oa
-  obtain ⟨w', o', hw', b2, l2, n2⟩ := ob
+  have oa : opensTargetIn ws a := by simpa [Consensus.checks] using ha
+  have ob : opensTargetIn ws b := by simpa [Consensus.checks] using hb
+  obtain ⟨w, hwm, o, hw, b1, l1, n1⟩ := oa
+  obtain ⟨w', hwm', o', hw', b2, l2, n2⟩ := ob
   rw [← hv, ← hs, ← hk] at hw'
   rcases open_binds hw hw' with e | c
   · subst e
     cases a
     cases b
     simp_all
-  · exact absurd c safe
+  · refine absurd (c.mono fun q hq => ?_) safe
+    rcases List.mem_append.1 hq with hq | hq
+    · exact List.mem_flatMap.2 ⟨w, hwm, hq⟩
+    · exact List.mem_flatMap.2 ⟨w', hwm', hq⟩
 
 /-! ## The receiver that is run
 
-`Consensus.checks` asks that some witness open the target, which nothing computes. A receiver is
-handed the witness: `runChecks w` are Votor's checks as it runs them, with the BLS check
-`Consensus.checks`' own (`blsVerify` on the vote's wire payload), the opening computed from `w`,
-and no succession. `run_finalizes`: what that receiver receives, `Consensus.alpenglow` with this
-module's opening finalizes, so one evaluation of `Votor.receive (runChecks w)` on a certificate,
-the epoch's voters and an opening is a finalized bank hash under `alpenglow_safe`'s regime. -/
+`Consensus.checks` asks that some witness in `ws` open the target, which nothing computes. A
+receiver is handed the witness `w`: `runChecks w` are Votor's checks as it runs them, with the
+BLS check `Consensus.checks`' own (`blsVerify` on the vote's wire payload), the opening computed
+from `w`, and no succession. `run_finalizes`: what that receiver receives, `Consensus.alpenglow`
+with `opensTargetIn ws` (for any `ws` containing `w`) finalizes, so one evaluation of
+`Votor.receive (runChecks w)` on a certificate, the epoch's voters and an opening is a finalized
+bank hash under `alpenglow_safe`'s regime. -/
 
 /-- **What the run receiver receives is finalized.** -/
-theorem run_finalizes (transition : Votor.Schedule → Votor.Schedule → Prop) {w : Witness}
+theorem run_finalizes (transition : Votor.Schedule → Votor.Schedule → Prop)
+    {ws : List Witness} {w : Witness} (hw : w ∈ ws)
     {s : Votor.Schedule} {changes : List Votor.Schedule} {c : Votor.Certificate} {f : Votor.Footer}
     {t : Votor.Target} (r : Votor.receive (runChecks w) s changes c f = some t) :
-    (Consensus.alpenglow opensTarget transition).Finalizes (s, changes) (c, f) t.slot
+    (Consensus.alpenglow (opensTargetIn ws) transition).Finalizes (s, changes) (c, f) t.slot
       (PanZk.Passkey.beBytes 32 t.bank) := by
   refine ⟨t, Votor.receive_mono (h := runChecks w) ?_ ?_ ?_ r, rfl, rfl⟩
   · intro v keys sig ok
@@ -454,7 +602,7 @@ theorem run_finalizes (transition : Votor.Schedule → Votor.Schedule → Prop) 
     simp only [runChecks, target, beq_iff_eq, Option.map_eq_some_iff] at ok
     obtain ⟨o, ho, e⟩ := ok
     simp only [Consensus.checks, decide_eq_true_eq]
-    exact ⟨w, o, ho, by rw [← e], by rw [← e], by rw [← e]⟩
+    exact ⟨w, hw, o, ho, by rw [← e], by rw [← e], by rw [← e]⟩
   · intro a b ok
     simp [runChecks] at ok
 
@@ -552,18 +700,19 @@ private def mainnetId : Bytes := hex "3edf18b21d8b10d336483fd39b8150434fb8b4e1a3
 #guard (opens 473100911 50094 mainnetId mainnet).isNone
 #guard (opens 473100911 50093 (mainnetId.set 31 0) mainnet).isNone
 
-/-- **Alpenglow with the opening is safe.** `Consensus.alpenglow` with this module's opening
-is a safe regime when succession is functional, every table reached has less than a fifth of its
-stake faulty with honest voters notarizing one block per slot, and no 20-byte-truncated SHA-256
-collision exists (the opening's binding, `binding`). -/
-theorem alpenglow_safe {transition : Votor.Schedule → Votor.Schedule → Prop}
+/-- **Alpenglow with the opening is safe** over a finite list of witnesses `ws`.
+`Consensus.alpenglow` with `opensTargetIn ws` is a safe regime when succession is functional,
+every table reached has less than a fifth of its stake faulty with honest voters notarizing one
+block per slot, and no two inputs hashed for `ws` collide under 20-byte-truncated SHA-256
+(`binding`). -/
+theorem alpenglow_safe {ws : List Witness} {transition : Votor.Schedule → Votor.Schedule → Prop}
     {held : Votor.Schedule × List Votor.Schedule}
-    (canonical : Votor.Canonical (Consensus.checks opensTarget transition))
-    (safe : ¬ Collision20)
-    (discipline : ∀ b, Votor.Chain (Consensus.checks opensTarget transition) held.1 held.2 b →
+    (canonical : Votor.Canonical (Consensus.checks (opensTargetIn ws) transition))
+    (safe : ¬ Dsig.CollisionIn sha20 (ws.flatMap witnessInputs))
+    (discipline : ∀ b, Votor.Chain (Consensus.checks (opensTargetIn ws) transition) held.1 held.2 b →
       ∃ bad : Votor.Voter → Bool, 5 * Votor.weight ((Votor.ranks b).filter bad) < Votor.weight (Votor.ranks b) ∧
-        Votor.HonestVotes (Consensus.checks opensTarget transition) b bad) :
-    (Consensus.alpenglow opensTarget transition).Safe held :=
-  Consensus.alpenglow_safe canonical (binding transition safe) discipline
+        Votor.HonestVotes (Consensus.checks (opensTargetIn ws) transition) b bad) :
+    (Consensus.alpenglow (opensTargetIn ws) transition).Safe held :=
+  Consensus.alpenglow_safe canonical (binding ws transition safe) discipline
 
 end Solana.AlpenglowBlock

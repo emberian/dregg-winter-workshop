@@ -1,0 +1,4 @@
+session PE_Dump = TSKE_E2E +
+  options [timeout = 900]
+  theories
+    PE_Dump

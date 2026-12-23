@@ -174,28 +174,28 @@ theorem draws (seed : Dg) (slot : Word) (h : wins (vrfOut mixH key seed slot) 1 
     Won mixH all seed stakes slot (vrfOut mixH key seed slot) :=
   ⟨_, 0, 1#64, 1#64, ⟨key, trivial, rfl, trivial, trivial, rfl⟩, ⟨table, trivial, ⟨_, by simp, over_path _ _⟩, trivial, rfl⟩, h⟩
 
-def h₀ : Head := ⟨⟨1#64, 0#64, 0#64, 0#64⟩, ⟨1#64, 0#64, 0#64, 640#64⟩, Dg.zero, Dg.zero, stakes, stakes, Dg.zero, Dg.zero, Dg.zero, Dg.zero⟩
+def h₀ : Head := ⟨⟨1#64, 0#64, 0#64, 0#64⟩, ⟨1#64, 0#64, 0#64, 163840#64⟩, Dg.zero, Dg.zero, stakes, stakes, Dg.zero, Dg.zero, Dg.zero, Dg.zero⟩
 def r₀ : Dg := chain mixH h₀.blocks
 def out₁ : Dg := vrfOut mixH key Dg.zero 1#64
 def h₁ : Head :=
-  ⟨⟨2#64, 1#64, 0#64, 1#64⟩, ⟨2#64, 0#64, 0#64, 640#64⟩, Dg.zero, mixH Dg.zero out₁, stakes, stakes, Dg.zero, r₀, out₁, Dg.zero⟩
+  ⟨⟨2#64, 1#64, 0#64, 1#64⟩, ⟨2#64, 0#64, 0#64, 163840#64⟩, Dg.zero, mixH Dg.zero out₁, stakes, stakes, Dg.zero, r₀, out₁, Dg.zero⟩
 def r₁ : Dg := chain mixH h₁.blocks
-def out₂ : Dg := vrfOut mixH key Dg.zero 65#64
+def out₂ : Dg := vrfOut mixH key Dg.zero 16385#64
 /-- In the next sub-window, so the counts move. -/
 def h₂ : Head :=
-  ⟨⟨3#64, 65#64, 0#64, 65#64⟩, ⟨0x20001#64, 0#64, 0#64, 640#64⟩, Dg.zero, mixH (mixH Dg.zero out₁) out₂, stakes, stakes, Dg.zero, r₁, out₂, Dg.zero⟩
+  ⟨⟨3#64, 16385#64, 0#64, 16385#64⟩, ⟨0x20001#64, 0#64, 0#64, 163840#64⟩, Dg.zero, mixH (mixH Dg.zero out₁) out₂, stakes, stakes, Dg.zero, r₁, out₂, Dg.zero⟩
 def r₂ : Dg := chain mixH h₂.blocks
 
 theorem first_block : OneBlock mixH all r₀ r₁ (takenOf h₀ h₁ Dg.zero ++ (h₀.ledger.words ++ h₁.ledger.words)) :=
   ⟨h₀, h₁, 1#64, Dg.zero, ⟨asked _ _, rfl⟩, ⟨asked _ _, rfl⟩, by decide, by decide +kernel, draws _ _ (by decide +kernel), rfl⟩
 
 theorem second_block : OneBlock mixH all r₁ r₂ (takenOf h₁ h₂ Dg.zero ++ (h₁.ledger.words ++ h₂.ledger.words)) :=
-  ⟨h₁, h₂, 65#64, Dg.zero, ⟨asked _ _, rfl⟩, ⟨asked _ _, rfl⟩, by decide, by decide +kernel, draws _ _ (by decide +kernel), rfl⟩
+  ⟨h₁, h₂, 16385#64, Dg.zero, ⟨asked _ _, rfl⟩, ⟨asked _ _, rfl⟩, by decide, by decide +kernel, draws _ _ (by decide +kernel), rfl⟩
 
 /-- Two blocks, as one span. -/
-theorem a_span : Span mixH all (fun _ _ _ => True) r₀ [⟨1, out₁, r₀, Dg.zero⟩, ⟨65, out₂, r₁, Dg.zero⟩] (({} : Left).add {}) r₂ :=
+theorem a_span : Span mixH all (fun _ _ _ => True) r₀ [⟨1, out₁, r₀, Dg.zero⟩, ⟨16385, out₂, r₁, Dg.zero⟩] (({} : Left).add {}) r₂ :=
   ⟨h₀, h₂, .more ⟨asked _ _, rfl⟩ ⟨by decide, by decide +kernel, rfl, ⟨1#64, rfl, draws _ _ (by decide +kernel)⟩, trivial⟩
-    (.one ⟨asked _ _, rfl⟩ ⟨asked _ _, rfl⟩ ⟨by decide, by decide +kernel, rfl, ⟨65#64, rfl, draws _ _ (by decide +kernel)⟩, trivial⟩)⟩
+    (.one ⟨asked _ _, rfl⟩ ⟨asked _ _, rfl⟩ ⟨by decide, by decide +kernel, rfl, ⟨16385#64, rfl, draws _ _ (by decide +kernel)⟩, trivial⟩)⟩
 
 end Example
 

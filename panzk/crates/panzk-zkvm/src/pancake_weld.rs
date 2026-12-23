@@ -20,9 +20,10 @@ use crate::sem_vm::{
     SemHidingPolicy, SemProveOptions,
 };
 use crate::zolean::{
-    BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, IMPORT_FVAR_BASE, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
+    BusPortDir, DOM_EXPR_NODE, EMPTY_CTX_SENTINEL, HolographicEnv, IMPORT_FVAR_BASE, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
     ZoleanBusWitness, ZoleanCert, ZoleanDeclKind, ZoleanDomain, ZoleanEntryMode, ZoleanEnvEntry,
     ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
+    zolean_pred_app_hash,
 };
 
 #[inline]
@@ -67,9 +68,6 @@ pub const CAP_RING_CELLS: usize = 1 << CAP_RING_LOG_K;
 pub const CAP_RING_STATIC_EVENTS: usize = 25;
 /// Arena words the loads' words take: one per event, two to a cell.
 const CAP_RING_RESP_WORDS: usize = CAP_RING_STATIC_EVENTS.next_multiple_of(2);
-
-const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431;
-const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431;
 
 const SEED_DOMAIN_SALT: &[u8] = b"panzk-zkvm/pancake_weld/bus_salt/v1";
 const SEED_DOMAIN_PAGE: &[u8] = b"panzk-zkvm/pancake_weld/page_salt/v1";
@@ -178,18 +176,6 @@ fn hash_pair(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     ts12([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
 }
 
-/// The expression hash of the constant `const_id` applied to the literals `args` in order.
-fn pred_app_hash(const_id: u64, args: &[u64]) -> [u64; 4] {
-    let lu = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
-    let mut cur = ts12([DOM_EXPR_NODE, 3, const_id, 0, lu[0], lu[1], lu[2], lu[3]]);
-    for &w in args {
-        let lit = ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]);
-        let pair = ts12([cur[0], cur[1], cur[2], cur[3], lit[0], lit[1], lit[2], lit[3]]);
-        cur = ts12([DOM_EXPR_NODE, 4, pair[0], pair[1], pair[2], pair[3], 0, 0]);
-    }
-    cur
-}
-
 /// The arguments of `CrepSpec`: the memory roots before and after, then the statement payload.
 fn crep_spec_args(pre_mem_root: [u64; 4], post_mem_root: [u64; 4], payload: [u64; 4]) -> [u64; 12] {
     let mut args = [0u64; 12];
@@ -201,7 +187,7 @@ fn crep_spec_args(pre_mem_root: [u64; 4], post_mem_root: [u64; 4], payload: [u64
 
 /// Mirror of `PanZk.Zkvm.PancakeSemVmWeld.crepSpecExprHashDirect`.
 pub fn crep_spec_expr_hash(const_id: u64, pre_mem_root: [u64; 4], post_mem_root: [u64; 4], payload: [u64; 4]) -> [u64; 4] {
-    pred_app_hash(const_id, &crep_spec_args(pre_mem_root, post_mem_root, payload))
+    zolean_pred_app_hash(const_id, &crep_spec_args(pre_mem_root, post_mem_root, payload))
 }
 
 /// Mirror of `PanZk.Zkvm.PancakeSemVmWeld.pancakeSettledRoot`.
@@ -535,7 +521,7 @@ pub fn build_pancake_hoare_zolean_env(
         reflect: None,
     };
     let crep_hash = crep_spec_expr_hash(CREP_SPEC_CONST_ID_CAP_RING, pre_mem_root, post_mem_root, payload);
-    let safety_expr_hash = pred_app_hash(SAFETY_INVARIANT_CONST_ID, &post_mem_root);
+    let safety_expr_hash = zolean_pred_app_hash(SAFETY_INVARIANT_CONST_ID, &post_mem_root);
     let imp_pair = ts12([
         crep_hash[0],
         crep_hash[1],

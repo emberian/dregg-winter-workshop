@@ -28,6 +28,7 @@
 //!   claims from, a treasury's floor among them by a certificate it checks itself ([`l1_floor`]). A short batch is cheaper run there
 //!   ([`dsig_solana_wire::ledger_run`]): [`Batch::l1_items`] is the tape in the form it reads.
 //! * [`span`] settles many batches there by one such proof.
+//! * [`last_wire`] makes the proof that a last proof, checked on L1 in place of it, is of.
 //!
 //! * [`settle`] is what the committee, L1 and a light client take of a proved batch.
 //!
@@ -35,9 +36,11 @@
 
 pub mod claims;
 pub mod fold;
+mod keys;
 pub mod l1;
 pub mod l1_claims;
 pub mod l1_floor;
+pub mod last_wire;
 pub mod settle;
 pub mod span;
 pub mod stuck;
@@ -46,10 +49,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
-use dsig_field::rng::XofRng;
 use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, owed};
 
 use claims::{Claim, EvItem};
+pub use keys::{Keys, Signature, sig_ok};
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::bushel_host::digest50;
@@ -164,89 +167,6 @@ impl Tree {
         self.nodes.insert((DEPTH as u8, 0), x);
         sibs
     }
-}
-
-// --- Keys ---
-
-/// The one-time keys of an account.
-#[derive(Clone)]
-pub struct Keys {
-    seed: [u8; 32],
-    /// The tree over the one-time keys, level by level.
-    levels: Vec<Vec<Root>>,
-}
-
-/// A one-time signature: for each bit of the message the preimage of one hash of a pair and the other
-/// hash, then the siblings of the one-time key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Signature {
-    pub pairs: Vec<(Root, Root)>,
-    pub path: Vec<Root>,
-}
-
-impl Signature {
-    /// Lean `openKey`: the one-time key that the pairs open to on the bits of `m`.
-    fn one_time_key(&self, m: &Root) -> Root {
-        (0..256).zip(&self.pairs).fold(ZERO, |acc, (i, (x, y))| {
-            let x = h(*x, ZERO);
-            if bit(m, i) { h(h(acc, *y), x) } else { h(h(acc, x), *y) }
-        })
-    }
-}
-
-fn bit(m: &Root, i: usize) -> bool {
-    m[i / 64] >> (i % 64) & 1 == 1
-}
-
-impl Keys {
-    pub fn new(seed: [u8; 32]) -> Self {
-        let mut keys = Keys { seed, levels: Vec::new() };
-        let mut level: Vec<Root> = (0..1 << KEY_DEPTH)
-            .map(|n| {
-                keys.secrets(n).chunks_exact(2).fold(ZERO, |acc, s| h(h(acc, h(s[0], ZERO)), h(s[1], ZERO)))
-            })
-            .collect();
-        while level.len() > 1 {
-            let next = level.chunks_exact(2).map(|c| h(c[0], c[1])).collect();
-            keys.levels.push(std::mem::replace(&mut level, next));
-        }
-        keys.levels.push(level);
-        keys
-    }
-
-    /// The 512 secrets of one-time key `n`, two a bit.
-    fn secrets(&self, n: u64) -> Vec<Root> {
-        let mut rng = XofRng::bound(self.seed, b"solana-squared/one-time-key/v1", &[&n.to_le_bytes()], &[]);
-        (0..512).map(|_| std::array::from_fn(|_| rng.next_u64())).collect()
-    }
-
-    /// The account's verifier key.
-    pub fn vk(&self) -> Root {
-        self.levels[KEY_DEPTH][0]
-    }
-
-    /// Sign `m` with key `nonce`; `None` once the keys are used up.
-    pub fn sign(&self, nonce: u64, m: &Root) -> Option<Signature> {
-        if nonce >> KEY_DEPTH != 0 {
-            return None;
-        }
-        let secrets = self.secrets(nonce);
-        let pairs = (0..256)
-            .map(|i| {
-                let b = bit(m, i) as usize;
-                (secrets[2 * i + b], h(secrets[2 * i + 1 - b], ZERO))
-            })
-            .collect();
-        Some(Signature { pairs, path: (0..KEY_DEPTH).map(|l| self.levels[l][(nonce as usize >> l) ^ 1]).collect() })
-    }
-}
-
-/// Lean `SigOk`.
-pub fn sig_ok(vk: &Root, nonce: u64, m: &Root, s: &Signature) -> bool {
-    if s.pairs.len() != 256 || s.path.len() != KEY_DEPTH || nonce >> KEY_DEPTH != 0 {
-        return false;
-    }
-    s.path.iter().enumerate().fold(s.one_time_key(m), |v, (l, sib)| if nonce >> l & 1 == 1 { h(*sib, v) } else { h(v, *sib) }) == *vk
 }
 
 // --- Records ---

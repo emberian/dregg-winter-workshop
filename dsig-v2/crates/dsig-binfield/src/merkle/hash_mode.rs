@@ -1,5 +1,6 @@
 use super::*;
 use dsig_field::keccak::{DOMAIN_NODE, keccak256, keccak256_padded_batch};
+use dsig_field::merkle::octopus_root_from_opening;
 
 /// Which permutation-based hash a binary Merkle commitment uses at every level.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -232,7 +233,7 @@ impl BinMerkleHash {
         leaves: &[(usize, BinDigest)],
         siblings: &[BinDigest],
     ) -> Option<BinDigest> {
-        root_from_opening_with(height, leaves, siblings, |level, index, left, right| {
+        octopus_root_from_opening(height, leaves, siblings, |level, index, left, right| {
             self.hash_node(tree, level, index, left, right)
         })
     }

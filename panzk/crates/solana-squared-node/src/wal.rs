@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Crash-safe Write-Ahead Log (`wal.rs`) with mandatory `fsync` and torn-tail recovery.
+//! The write-ahead log of a sequencer or a member of the committee.
 //!
-//! Before a Sequencer emits any signed `Preconf`, or a Committee member emits any signed Tendermint
-//! round-1 (`Prevote`) / round-2 (`Precommit`) `Vote`, `Header` signature, or `pqtr-sched` `TicketRelease`,
-//! its lock/promise state is appended here and `fsync`ed to disk. On restart after power loss or `SIGKILL`,
-//! torn trailing frames are truncated cleanly back to the last checksummed `fsync`ed boundary and replayed
-//! into `NodeCore`, guaranteeing zero honest equivocations (`SLASH_EQUIVOCATION`) and zero excluded-ticket
-//! seed leaks (`excluded_order_stays_sealed`).
+//! A promise, a vote, a release of ticket keys or a signature is on the disk before it is sent, so a node that starts again never contradicts what it said. What a
+//! crash left of a record at the end is cut off; damage before the end is an error. One process at a time has the log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -31,11 +27,13 @@ pub enum WalError {
     Io { path: PathBuf, source: std::io::Error },
     #[error("corrupt wal frame at byte offset {offset}: {reason}")]
     Corrupt { offset: u64, reason: String },
+    #[error("{0}: another process of this node has the log")]
+    Held(PathBuf),
     #[error("wal frame payload too large ({0} bytes)")]
     TooLarge(usize),
 }
 
-/// Durable records persisted and `fsync`ed before any external signature or seed release leaves the node.
+/// What is in the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalRecord {
     /// Sequencer pre-confirmation promise for `(instance, seq)` (`Preconf`), persisted before returning/broadcasting.
@@ -358,7 +356,7 @@ pub struct RecordedPreconf {
     pub promised: bool,
 }
 
-/// Reconstructed safety state from replaying a [`Wal`]'s committed records.
+/// What the records of a log say together.
 #[derive(Clone, Debug, Default)]
 pub struct ReplayState {
     pub sequencer_preconfs: BTreeMap<u64, RecordedPreconf>,
@@ -429,13 +427,76 @@ impl ReplayState {
     }
 }
 
-/// Crash-safe append-only Write-Ahead Log backed by an open file descriptor with mandatory `fsync`.
+/// The whole records at the start of a log, and where they end: what follows was being written when the node went down.
+fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    let mut expected_seq = 0u64;
+
+    while offset < raw.len() {
+        let rem = &raw[offset..];
+        if rem.len() < FRAME_HEADER_BYTES {
+            // Torn trailing frame header at EOF: truncate cleanly to `offset`.
+            break;
+        }
+        if rem[..4] != FRAME_MAGIC {
+            return Err(WalError::Corrupt {
+                offset: offset as u64,
+                reason: format!("bad frame magic {:02x?}", &rem[..4]),
+            });
+        }
+        let len = u32::from_le_bytes(rem[4..8].try_into().expect("4 bytes")) as usize;
+        if len > MAX_FRAME_PAYLOAD {
+            return Err(WalError::Corrupt {
+                offset: offset as u64,
+                reason: format!("frame payload length {len} exceeds max {MAX_FRAME_PAYLOAD}"),
+            });
+        }
+        let seq = u64::from_le_bytes(rem[8..16].try_into().expect("8 bytes"));
+        let tag: [u8; 8] = rem[16..24].try_into().expect("8 bytes");
+
+        if rem.len() < FRAME_HEADER_BYTES + len {
+            // Torn trailing payload at EOF: truncate cleanly back to `offset`.
+            break;
+        }
+        let payload = &rem[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len];
+        if frame_checksum(seq, payload) != tag {
+            // If this is the very last frame in the file, treat a checksum mismatch at tail as a torn write
+            // during crash before `fsync` completed; mid-file corruption is a hard error.
+            if offset + FRAME_HEADER_BYTES + len == raw.len() {
+                break;
+            }
+            return Err(WalError::Corrupt {
+                offset: offset as u64,
+                reason: format!("frame {seq} checksum mismatch in middle of WAL"),
+            });
+        }
+        if seq != expected_seq {
+            return Err(WalError::Corrupt {
+                offset: offset as u64,
+                reason: format!("out-of-order frame seq {seq}, expected {expected_seq}"),
+            });
+        }
+        let rec = WalRecord::from_bytes(payload).ok_or_else(|| WalError::Corrupt {
+            offset: offset as u64,
+            reason: format!("malformed record payload in frame {seq}"),
+        })?;
+        records.push(rec);
+        offset += FRAME_HEADER_BYTES + len;
+        expected_seq += 1;
+    }
+    Ok((records, offset))
+}
+
+/// An open log.
 pub struct Wal {
     dir: PathBuf,
     path: PathBuf,
     file: File,
     next_seq: u64,
     truncated_torn_bytes: u64,
+    /// Held locked while the log is open.
+    _held: File,
 }
 
 impl Wal {
@@ -444,6 +505,14 @@ impl Wal {
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, Vec<WalRecord>), WalError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|source| WalError::Io { path: dir.clone(), source })?;
+        // Two processes that go by one log would each sign what the other has not seen.
+        let lock_path = dir.join("node.lock");
+        let held = File::create(&lock_path).map_err(|source| WalError::Io { path: lock_path.clone(), source })?;
+        match held.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(WalError::Held(dir)),
+            Err(fs::TryLockError::Error(source)) => return Err(WalError::Io { path: lock_path, source }),
+        }
         let path = dir.join(WAL_FILENAME);
         let existed = path.exists();
         let mut file = OpenOptions::new()
@@ -461,66 +530,8 @@ impl Wal {
         file.seek(SeekFrom::Start(0)).map_err(|source| WalError::Io { path: path.clone(), source })?;
         file.read_to_end(&mut raw).map_err(|source| WalError::Io { path: path.clone(), source })?;
 
-        let mut records = Vec::new();
-        let mut offset = 0usize;
-        let mut expected_seq = 0u64;
-        let mut truncated_torn_bytes = 0u64;
-
-        while offset < raw.len() {
-            let rem = &raw[offset..];
-            if rem.len() < FRAME_HEADER_BYTES {
-                // Torn trailing frame header at EOF: truncate cleanly to `offset`.
-                truncated_torn_bytes = rem.len() as u64;
-                break;
-            }
-            if rem[..4] != FRAME_MAGIC {
-                return Err(WalError::Corrupt {
-                    offset: offset as u64,
-                    reason: format!("bad frame magic {:02x?}", &rem[..4]),
-                });
-            }
-            let len = u32::from_le_bytes(rem[4..8].try_into().expect("4 bytes")) as usize;
-            if len > MAX_FRAME_PAYLOAD {
-                return Err(WalError::Corrupt {
-                    offset: offset as u64,
-                    reason: format!("frame payload length {len} exceeds max {MAX_FRAME_PAYLOAD}"),
-                });
-            }
-            let seq = u64::from_le_bytes(rem[8..16].try_into().expect("8 bytes"));
-            let tag: [u8; 8] = rem[16..24].try_into().expect("8 bytes");
-
-            if rem.len() < FRAME_HEADER_BYTES + len {
-                // Torn trailing payload at EOF: truncate cleanly back to `offset`.
-                truncated_torn_bytes = rem.len() as u64;
-                break;
-            }
-            let payload = &rem[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len];
-            if frame_checksum(seq, payload) != tag {
-                // If this is the very last frame in the file, treat a checksum mismatch at tail as a torn write
-                // during crash before `fsync` completed; mid-file corruption is a hard error.
-                if offset + FRAME_HEADER_BYTES + len == raw.len() {
-                    truncated_torn_bytes = rem.len() as u64;
-                    break;
-                }
-                return Err(WalError::Corrupt {
-                    offset: offset as u64,
-                    reason: format!("frame {seq} checksum mismatch in middle of WAL"),
-                });
-            }
-            if seq != expected_seq {
-                return Err(WalError::Corrupt {
-                    offset: offset as u64,
-                    reason: format!("out-of-order frame seq {seq}, expected {expected_seq}"),
-                });
-            }
-            let rec = WalRecord::from_bytes(payload).ok_or_else(|| WalError::Corrupt {
-                offset: offset as u64,
-                reason: format!("malformed record payload in frame {seq}"),
-            })?;
-            records.push(rec);
-            offset += FRAME_HEADER_BYTES + len;
-            expected_seq += 1;
-        }
+        let (records, offset) = scan(&raw)?;
+        let (expected_seq, truncated_torn_bytes) = (records.len() as u64, (raw.len() - offset) as u64);
 
         if truncated_torn_bytes > 0 {
             file.set_len(offset as u64).map_err(|source| WalError::Io { path: path.clone(), source })?;
@@ -535,9 +546,18 @@ impl Wal {
                 file,
                 next_seq: expected_seq,
                 truncated_torn_bytes,
+                _held: held,
             },
             records,
         ))
+    }
+
+    /// The records in `dir` and the bytes after the last whole one, without touching them or waiting for the node that writes there.
+    pub fn read(dir: impl AsRef<Path>) -> Result<(Vec<WalRecord>, u64), WalError> {
+        let path = dir.as_ref().join(WAL_FILENAME);
+        let raw = fs::read(&path).map_err(|source| WalError::Io { path, source })?;
+        let (records, end) = scan(&raw)?;
+        Ok((records, (raw.len() - end) as u64))
     }
 
     /// Directory containing this WAL.
@@ -553,6 +573,11 @@ impl Wal {
     /// Number of committed records currently in this WAL segment.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// Bytes of the log on disk.
+    pub fn bytes(&self) -> u64 {
+        self.file.metadata().map_or(0, |m| m.len())
     }
 
     /// Bytes truncated from a torn trailing frame on `open`, if any (`0` on clean startup).
@@ -670,6 +695,26 @@ mod tests {
             },
             WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
         ]
+    }
+
+    #[test]
+    fn one_process_has_the_log_and_others_may_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        let all = sample_records();
+        all.iter().for_each(|r| drop(wal.append(r).unwrap()));
+        assert!(matches!(Wal::open(dir.path()), Err(WalError::Held(_))));
+        // Half of a record more, as a reader may find it.
+        let path = wal.path().to_path_buf();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&FRAME_MAGIC).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(Wal::read(dir.path()).unwrap(), (all.clone(), 4));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // Another log in its place is still this process's.
+        wal.compact(&all[..1]).unwrap();
+        assert!(matches!(Wal::open(dir.path()), Err(WalError::Held(_))));
+        drop(wal);
+        assert_eq!(Wal::open(dir.path()).unwrap().1, all[..1]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A batch whose proof the program of a last proof checked (`SolanaLift.LastProof.Verifier.twoCalls`).
+//! A batch whose proof the program of a last proof checked (`SolanaLift.LastProof.Verifier.inCalls`).
 //!
-//! That program reads a statement and a proof from an account and, when two calls have found them good, leaves in an account of its own the word
+//! That program reads a statement and a proof from an account and, when its calls have found them good, leaves in an account of its own the word
 //! [`CHECKED`], the name of its plan and circuit, and the statement. [`take`] makes of such an account a finished check
 //! ([`super::machine`]), from which a batch settles as from any other: its flows are told, its claims shown, and the vault names the check's key.
 //!
@@ -42,7 +42,7 @@ pub const S_OPENER: usize = 104;
 pub const S_STATEMENT: usize = 136;
 /// The work of the first call follows.
 pub const S_WORK: usize = S_STATEMENT + 8 * WORDS;
-/// Its first word: nothing yet, the first of two calls has run, both have.
+/// Its first word: the first of its calls has run and the second is next, or all have run; zero before.
 pub const BEGUN: u64 = 1;
 pub const CHECKED: u64 = 2;
 

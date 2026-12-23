@@ -145,3 +145,5 @@ large batches and sign small ones.
 `tests/e2e_custody.rs` runs the wallet: swaps on two chains under one aggregate, what the lower tiers are refused, caps
 over sliding windows, replay, a freeze and a hostile recovery, the loss of every device, an exit without witnesses, legs
 on the ledger's kernel, and vouchers.
+`tests/e2e_pq_threshold_and_prestaged.rs` has the committee's two post-quantum voucher schemes (`pq_threshold`), tickets
+staged ahead of their block (`prestaged`), and a ticket's trade leaving under a voucher of each scheme.

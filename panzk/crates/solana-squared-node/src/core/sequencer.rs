@@ -27,6 +27,7 @@ use super::{
 use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_PAIRS;
+use crate::l1_proof::{self, Claimed, Words};
 use crate::wal::RecordedPreconf;
 use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, decode_vote,
@@ -45,7 +46,8 @@ const MOST_DEPOSITS: usize = 64;
 /// Checkpoints before the log is cut.
 const CHECKPOINTS: u32 = 16;
 
-/// How long a prover has for a job before another gets it.
+/// How long a prover has for a job before another gets it. One that let a lease run out, or sent something else than a proof, is passed over for
+/// that batch for as long again.
 pub(super) fn lease_ms(c: &Common) -> u64 {
     (20 * c.round_ms).max(30_000)
 }
@@ -137,7 +139,10 @@ struct Sequenced {
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
+    /// Who has a lease on its job, and until when.
     assigned: Option<(u32, u64)>,
+    /// Provers that are passed over for its job, and until when.
+    passed: BTreeMap<u32, u64>,
     settled: Option<String>,
     signatures: BTreeMap<u32, [u8; 64]>,
     cert: Option<Certificate>,
@@ -175,6 +180,8 @@ pub(super) struct Sequencer {
     keys_ms: u64,
     strips: BTreeMap<u64, WireMsg>,
     checkpoints: u32,
+    /// Whether it has looked for what it left on L1 before it was started.
+    tidied: bool,
 }
 
 /// What a checkpoint has: the state, the batch before with its lock, and the last certified header for wallets.
@@ -232,7 +239,9 @@ impl Sequencer {
             let light;
             (head, last, light) = restored(c, b)?;
             if let Some((header, cert, availability)) = light {
-                c.view = Some(View { header, cert, availability, state: head.clone() }).filter(|v| v.header.post_state == head.ledger.commitment());
+                if header.post_state == head.ledger.commitment() {
+                    c.show(View { header, cert, availability, state: head.clone() });
+                }
             }
         }
         let mut resume = BTreeMap::new();
@@ -266,6 +275,7 @@ impl Sequencer {
             keys_ms: 0,
             strips: BTreeMap::new(),
             checkpoints: 0,
+            tidied: false,
         })
     }
 
@@ -831,6 +841,7 @@ impl Sequencer {
             waiting,
             job,
             assigned: None,
+            passed: BTreeMap::new(),
             settled: None,
             signatures: BTreeMap::new(),
             cert: None,
@@ -863,23 +874,37 @@ impl Sequencer {
     }
 
     fn assign(&mut self, c: &Common, from: PeerId, id: u32) -> Effects {
-        let now = c.now_ms;
-        let free = |q: &Sequenced| q.assigned.is_none_or(|(p, until)| p == id || until <= now);
-        let next = self.behind.values_mut().filter(|q| free(q)).find_map(|q| Self::job_of(q, &c.manifest.execution).map(|j| (q, j)));
-        let job = next.map(|(q, j)| {
-            q.assigned = Some((id, now + lease_ms(c)));
-            j
+        let (now, lease) = (c.now_ms, lease_ms(c));
+        let job = self.behind.values_mut().find_map(|q| {
+            if let Some((p, until)) = q.assigned.filter(|a| a.1 <= now) {
+                q.assigned = None;
+                q.passed.insert(p, until + lease);
+            }
+            let may = match q.assigned {
+                // It lost what it had, and its lease goes on as it was.
+                Some((p, _)) => p == id,
+                None => q.passed.get(&id).is_none_or(|until| *until <= now),
+            };
+            let job = Self::job_of(q, &c.manifest.execution).filter(|_| may)?;
+            q.assigned = q.assigned.or(Some((id, now + lease)));
+            Some(job)
         });
         vec![send(from, WireMsg::ProverJobAssigned { job })]
     }
 
-    pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {
+    /// What the prover `by` sent for `q` is not its proof.
+    fn passes(q: &mut Sequenced, c: &Common, by: u32) {
+        q.assigned = q.assigned.filter(|a| a.0 != by);
+        q.passed.insert(by, c.now_ms + lease_ms(c));
+    }
+
+    pub(super) fn on_output(&mut self, c: &mut Common, by: u32, o: ProverOutput) -> Result<Effects, String> {
         match o {
             ProverOutput::OffchainStepBatch { seq, settled_wire_hex, .. } => {
                 let Some(q) = self.behind.get_mut(&seq).filter(|q| q.settled.is_none()) else { return Ok(vec![]) };
                 // A prover is not trusted: what it sends is checked here as the members check it.
-                let s = decode_settled_step_batch(&unhex("a batch", &settled_wire_hex)?).ok_or("not a proved batch");
-                let ok = s.map_err(String::from).and_then(|s| {
+                let s = unhex("a batch", &settled_wire_hex).and_then(|b| decode_settled_step_batch(&b).ok_or_else(|| "not a proved batch".into()));
+                let ok = s.and_then(|s| {
                     if s.header != q.a.header {
                         return Err("a proof of another batch".into());
                     }
@@ -887,13 +912,28 @@ impl Sequencer {
                     s.verify(&c.env.world, &c.env.of, &q.a.place, q.a.inbox, &q.pre_state)?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
-                q.assigned = None;
-                ok.map_err(|e| format!("a prover's batch {seq}: {e}"))?;
-                q.settled = Some(settled_wire_hex);
+                if let Err(e) = ok {
+                    Self::passes(q, c, by);
+                    return Err(format!("prover {by}'s batch {seq}: {e}"));
+                }
+                (q.assigned, q.settled) = (None, Some(settled_wire_hex));
+                q.passed.clear();
                 self.certify(seq, c)
             }
             ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, .. } => {
-                let Some(q) = self.behind.get_mut(&first_seq) else { return Ok(vec![]) };
+                let Some(q) = self.behind.get_mut(&first_seq).filter(|q| q.l1_proof.is_none()) else { return Ok(vec![]) };
+                let of = Claimed {
+                    header: &q.a.header,
+                    place: &q.a.place,
+                    inbox: q.a.inbox,
+                    deposits: &q.a.tape.deposits,
+                    exits: &q.a.tape.exits,
+                    leaves_claims: !q.a.tape.claims.is_empty(),
+                };
+                if let Err(e) = l1_proof::check(&c.manifest, Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of) {
+                    Self::passes(q, c, by);
+                    return Err(format!("prover {by}'s proof of batch {first_seq} for L1: {e}"));
+                }
                 (q.assigned, q.l1_proof, q.l1_ms) = (None, Some((vk_words, book_words, proof_words)), None);
                 self.push(c)
             }
@@ -948,7 +988,7 @@ impl Sequencer {
             state: Some(q.a.after.to_bytes()),
         };
         let msg = strip.to_msg(Some(&q.a.after));
-        c.view = Some(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
+        c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
         let mut out: Effects = [BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers]
             .map(|t| to_all(t, msg.clone()))
             .into();
@@ -1010,7 +1050,11 @@ impl Sequencer {
         let l1 = c.l1.as_ref().ok_or("no observation")?;
         let bond = if l1.frozen || l1.convicted { Bond { bonded: 0, unbonding: 0 } } else { Bond { bonded: l1.bonded, unbonding: l1.unbonding } };
         self.desk = Desk::restore(self.risk, bond, self.open, 0);
+        // A batch from before a restart that L1 still waits for goes on in the account of its work. With none, whatever is there is of a settlement
+        // that ended without its last steps.
+        let left = !std::mem::replace(&mut self.tidied, true) && !self.resume.contains_key(&l1.seq);
         let mut out = self.settled(c, wal)?;
+        out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
         out.extend(self.push(c)?);
         Ok(out)
     }
@@ -1022,7 +1066,7 @@ impl Sequencer {
             if seq + 1 == l1.seq && l1.last_batch != digest_of(&q.a.header) {
                 return Err(format!("L1 settled another batch at {seq}"));
             }
-            let light = c.view.as_ref().filter(|v| v.header.seq == seq);
+            let light = c.views.get(&seq);
             let after = &q.a.after;
             // The batch after the settled one names this one, so its lock is kept with the state.
             let blind = wire::decode_blind_batch(&unhex("a batch", &q.how.batch_wire_hex)?).ok_or("a batch")?;
@@ -1088,8 +1132,11 @@ impl Sequencer {
             WireMsg::TicketReleaseReply { seq, release_wire_hex, .. } => self.on_release(c, wal, from, seq, release_wire_hex.as_deref()),
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, .. } => self.on_signature(c, from, member, seq, &signature_hex),
-            WireMsg::PollProverJob { prover_id } => Ok(self.assign(c, from, prover_id)),
-            WireMsg::SubmitProverOutput { output } => self.on_output(c, output),
+            WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => Ok(self.assign(c, from, prover_id)),
+            WireMsg::SubmitProverOutput { output } => match from {
+                PeerId::Prover(by) => self.on_output(c, by, output),
+                _ => Err("proofs come from provers".into()),
+            },
             WireMsg::SampleDa { seq, .. } => Ok(self.strips.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
             WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { .. } => Ok(vec![]),

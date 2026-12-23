@@ -27,19 +27,37 @@ structure Grammar where
   outerRounds : Nat
   deriving Inhabited
 
+/-- The rounds of the one inner sum-check of a regions batch over `specs`: the
+segment variables of the region with the most. -/
+def innerRounds (specs : List RegionSpec) : Nat := (specs.map (·.segmentVars)).foldl max 0
+
+/-- The sends of a regions batch that do not depend on its outer rounds: a
+region's three finals and its masked segment value, and two a round of the one
+inner sum-check. -/
+def fixedSends (specs : List RegionSpec) : Nat := 4 * specs.length + 2 * innerRounds specs
+
 /-- The sends of a regions batch over `specs` with `outer` shared rounds
-(`RaggedSimdWordAndCo::hidden_shape`): three a round, then per region its
-three finals, two a round of its inner sum-check and its masked segment value. -/
-def batchSends (specs : List RegionSpec) (outer : Nat) : Nat :=
-  3 * outer + (specs.map fun s => 4 + 2 * s.segmentVars).sum
+(`RaggedSimdWordAndCo::hidden_shape`): three an outer round, and `fixedSends`. -/
+def batchSends (specs : List RegionSpec) (outer : Nat) : Nat := 3 * outer + fixedSends specs
 
 /-- The shared outer rounds of the regions batch a registered grammar's first
 run describes, when its sends are `batchSends specs w` for one `w`. -/
 def outerRoundsOf (specs : List RegionSpec) (sends : Nat) : Option Nat :=
-  let rest := (specs.map fun s => 4 + 2 * s.segmentVars).sum
+  let rest := fixedSends specs
   if rest ≤ sends ∧ (sends - rest) % 3 = 0 then some ((sends - rest) / 3) else none
 
-example : batchSends [⟨3, 4, 11, [], []⟩, ⟨0, 8, 15, [], []⟩] 15 = 45 + 26 + 34 := rfl
+/-- `outerRoundsOf` inverts `batchSends`: a run's sends name its outer rounds. -/
+theorem outerRoundsOf_eq_some (specs : List RegionSpec) (sends w : Nat) :
+    outerRoundsOf specs sends = some w ↔ sends = batchSends specs w := by
+  unfold outerRoundsOf batchSends
+  dsimp only
+  split
+  · rw [Option.some.injEq]; omega
+  · constructor
+    · intro h; cases h
+    · intro h; omega
+
+example : batchSends [⟨3, 4, 11, [], []⟩, ⟨0, 8, 15, [], []⟩] 15 = 45 + 8 + 30 := rfl
 example : outerRoundsOf [⟨3, 4, 11, [], []⟩] (batchSends [⟨3, 4, 11, [], []⟩] 10) = some 10 := rfl
 
 private def word (n : Nat) : SP Nat := SP.const (BitVec.ofNat 64 n)
@@ -108,9 +126,8 @@ and offset is a function of `specs` and those rounds. -/
 def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : SemSrc :=
     SP.regionC id "fp_ragged_leaf_source" 1 8 do
   let k := specs.length
-  let innerTotal := (specs.map (·.segmentVars)).sum
+  let inner := innerRounds specs
   let recordW := 16 + 8 * k
-  let regionOf := specs.zipIdx.flatMap fun (s, j) => List.replicate s.segmentVars j
   let maxOuter := (grammars.map (·.outerRounds)).foldl max 0
   let one ← word 1; let z ← word 0
   let idx ← SP.arg0
@@ -128,9 +145,9 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
     hits ← SP.add hits en
     outer ← SP.or outer (← SP.and en (← word grammar.outerRounds))
   SP.trapIf (← SP.neZero (← SP.xor hits (← SP.const (BitVec.allOnes 64))))
-  -- `2 + 15 outer + 15 k`, `gammaOff + 10 innerTotal + 10 k`, `batchSends specs outer`.
+  -- `2 + 15 outer + 15 k`, `gammaOff + 10 inner + 10 k`, `batchSends specs outer`.
   let gammaOff ← SP.addK (← SP.sub (← SP.shl outer 4) outer) (BitVec.ofNat 64 (2 + 15 * k))
-  let crossOff ← SP.addK gammaOff (BitVec.ofNat 64 (10 * innerTotal + 10 * k))
+  let crossOff ← SP.addK gammaOff (BitVec.ofNat 64 (10 * inner + 10 * k))
   let sends ← SP.addK (← SP.add (← SP.shl outer 1) outer) (BitVec.ofNat 64 (batchSends specs 0))
   let (nChildren, _) ← SP.consRead one (← word 4)
   let (nRecursive, _) ← SP.consRead one (← word 6)
@@ -145,7 +162,7 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
   let regions := hdr.getD 4 z
   let outerW := hdr.getD 5 z
   let finalRounds := hdr.getD 6 z
-  let innerRounds := hdr.getD 7 z
+  let innerCount := hdr.getD 7 z
   let productCount := hdr.getD 8 z
   let crossCount := hdr.getD 9 z
   let outerSq := hdr.getD 10 z
@@ -165,14 +182,14 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
     ← SP.neZero (← SP.shr pGroups 32),
     ← SP.neZero (← SP.shr pSqueezed 32),
     ← neqWords [sectionWords.getD 0 z, hdr.getD 0 z, regions, finalRounds,
-      outerW, innerRounds, productCount, crossCount]
-        [← word 2, idx, ← word k, ← word k, outer, ← word innerTotal,
+      outerW, innerCount, productCount, crossCount]
+        [← word 2, idx, ← word k, ← word k, outer, ← word inner,
          ← word k, ← word k],
     ← neqWords [recordWords] [← SP.addK (← SP.shl regions 3) 16#64],
     ← SP.isZero regions, ← SP.isZero outerSq, ← SP.neZero sourceHi,
     ← neqWords [gammaSq, innerSq, hdr.getD 3 z]
         [← SP.add outerSq outerW, ← SP.addK gammaSq 1#64,
-         ← SP.add innerSq innerRounds],
+         ← SP.add innerSq innerCount],
     ← neqWords [sectionWords.getD 1 z]
         [← SP.add (firstHdr.getD 15 z) recordWords],
     ← neqWords [sourceCount] [← SP.shl sources 1]])
@@ -194,11 +211,11 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
       (BitVec.ofNat 64 (2 + 15*(i+1)))]))
   let gammaGot ← endAt pAbsorbed pSqueezed gammaSq
   SP.trapIf (← neqWords [gammaGot] [gammaEnd])
-  for i in List.range innerTotal do
-    let active := regionOf.getD i 0
+  -- One inner sum-check of all regions: each round's draw follows its two values.
+  for i in List.range inner do
     let got ← endAt pAbsorbed pSqueezed (← SP.addK innerSq (BitVec.ofNat 64 i))
     SP.trapIf (← neqWords [got] [← SP.addK gammaEnd
-      (BitVec.ofNat 64 (10*(i+1)+5*active))])
+      (BitVec.ofNat 64 (10*(i+1)))])
   let sealGot ← endAt pAbsorbed pSqueezed (hdr.getD 3 z)
   SP.trapIf (← neqWords [sealGot] [← SP.addK (hdr.getD 2 z) (BitVec.ofNat 64 (5 * k))])
   let gammaW := (← drawWords pSqueezed gammaSq).take 5
@@ -209,7 +226,6 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
     [← word specs.length, ← word mids.length])
   let firstSelectors := firstHdr.getD 13 z
   let totalSelectors ← SP.add firstSelectors (secondHdr.getD 13 z)
-  let mut innerStart := 0
   for (spec, i) in specs.zipIdx do
     let rowPtr ← SP.addK ptr (BitVec.ofNat 64 (16+8*i))
     let rw ← arenaWordsDyn one rowPtr 8
@@ -217,7 +233,7 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
     let wSource := rw.getD 6 z; let cSource := rw.getD 7 z
     SP.trapIf (← neqWords (rw.take 4)
       [← word spec.programRegion, ← word spec.rowVars,
-       ← word spec.segmentVars, ← word innerStart])
+       ← word spec.segmentVars, z])
     let wBase ← expectedSource idx selectors firstSelectors
       (countId specs spec.wiringId) (countId (specs.take i) spec.wiringId)
     let cBase ← expectedSource idx selectors firstSelectors
@@ -236,9 +252,10 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
         (← SP.addK cSource (BitVec.ofNat 64 j)) spec.constantsId
         [5, spec.rowVars]
         (6 + spec.rowVars + 2) cTotal
+      -- Every region's inner point is a prefix of the one inner point.
       for k in List.range spec.segmentVars do
         let draw ← drawWords pSqueezed
-          (← SP.addK innerSq (BitVec.ofNat 64 (innerStart+k)))
+          (← SP.addK innerSq (BitVec.ofNat 64 k))
         let got ← arenaWordsDyn en
           (← SP.addK wPtr (BitVec.ofNat 64 (5*k))) 5
         SP.trapIf (← SP.and en (← neqWords got (draw.take 5)))
@@ -271,7 +288,6 @@ def sourceRow (id : Nat) (grammars : List Grammar) (specs : List RegionSpec) : S
       let poleY := if j == 2 then one else z
       let badPole ← neqWords wSel [poleX,z,z,z,z,poleY,z,z,z,z]
       SP.trapIf (← SP.and en (← SP.mux pole badPole badNonPole))
-    innerStart := innerStart + spec.segmentVars
   pure z
 
 end PanZk.Zkvm.FpRaggedSourceRow

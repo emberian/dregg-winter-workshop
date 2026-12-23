@@ -26,12 +26,13 @@ def vectors (_ : Unit) : String := Id.run do
   for j in List.range 8 do
     out := out ++ s!"m {j} {String.intercalate " " ((List.range 16).map fun d => toString (missEntry j d))}\n"
   let z := SolanaSquared.Book.Dg.zero
-  for (tag, q) in [("a", smallParams), ("b", ssqParams)] do
+  -- Most gaps are under one and a half sub-windows; every thirteenth may be longer than a whole window.
+  for (tag, q, near) in [("a", smallParams, 3), ("b", ssqParams, 24576)] do
     let mut s := genesis q z z z
     let mut x := 7
     for i in List.range 160 do
       x := (x * 1103515245 + 12345) % 2147483648
-      let gap := if i % 13 = 12 then 1 + x / 65536 % (14 * q.subWindowSlots) else 1 + x / 65536 % (if tag = "a" then 3 else 90)
+      let gap := if i % 13 = 12 then 1 + x / 16 % (14 * q.subWindowSlots) else 1 + x / 16 % near
       s := Samasika.stepDensity q s (s.globalSlot + gap)
       out := out ++ s!"{tag} {s.chainLength} {s.globalSlot} {s.epoch} {s.slotInEpoch} {s.minWindowDensity} {String.intercalate " " (s.subWindows.map toString)}\n"
   return out

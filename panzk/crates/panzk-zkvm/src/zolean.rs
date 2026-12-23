@@ -10,6 +10,7 @@
 pub(crate) mod lean_ffi;
 #[cfg(feature = "lean-native")]
 mod native;
+pub mod hol_to_lean;
 pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -133,6 +134,19 @@ pub fn pack32(lo: u64, hi: u64) -> u64 {
 }
 
 pub use dsig_field::drglink::{digest48_to_words, words_to_digest48};
+
+/// The `exprHash` of the constant `const_id` (no universe levels) applied to the `Nat` literals
+/// `args` in order.
+pub fn zolean_pred_app_hash(const_id: u64, args: &[u64]) -> [u64; 4] {
+    let nil = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
+    let mut cur = ts12([DOM_EXPR_NODE, 3, const_id, 0, nil[0], nil[1], nil[2], nil[3]]);
+    for &w in args {
+        let lit = ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]);
+        let pair = ts12([cur[0], cur[1], cur[2], cur[3], lit[0], lit[1], lit[2], lit[3]]);
+        cur = ts12([DOM_EXPR_NODE, 4, pair[0], pair[1], pair[2], pair[3], 0, 0]);
+    }
+    cur
+}
 
 fn extend_to_digest48(lo: [u64; 4], ext_dom: u64, aux0: u64, aux1: u64) -> BinDigest {
     let hi = ts12([ext_dom, lo[0], lo[1], lo[2], lo[3], aux0, aux1, 0]);
@@ -931,7 +945,7 @@ struct CertLevel {
     hash: [u64; 4],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ZoleanExprKind {
     Bvar(u64),
     Fvar(u64),
@@ -5728,212 +5742,6 @@ impl UpgradeFloorGate {
         let code = self.verify_and_install(cert, profile, target)?;
         Ok((code, eval_upgrade_code_step(code, st, call)))
     }
-}
-
-/// Linked `zkHOL ⟹ zkLean` `DRGLINK/BUS/v1` reflection bundle (`PanZk.ZkHol.HolToLeanBridge`):
-/// * `zkhol_cert` (`ZoleanDomain::ZkHol`): closed `zkhol_semvm.sembook` proof exporting its
-///   authenticated sequent semantic hash `[gh0..gh3]` on slot 0 (`BusPortDir::Export`);
-/// * `zklean_cert` (`ZoleanDomain::ZkLean`): `zklean_semvm.sembook` proof importing that exact
-///   48-byte `commit48` via `BusPortDir::ImportHyp` (`R_8`, `sub = 3`) and deriving the target
-///   `zkLean` theorem `goal_expr_hash` via `ModusPonens` (`R_10`, `sub = 6`).
-#[derive(Clone, Debug)]
-pub struct ZkHolToZkLeanBundle {
-    pub zkhol_cert: ZoleanCert,
-    pub zklean_cert: ZoleanCert,
-    pub shared_bus_commit48: BinDigest,
-}
-
-impl ZkHolToZkLeanBundle {
-    /// **Conditional** verification (`REVIEW_06 H-3`): checks `zkhol_cert.verify_closed` and
-    /// binds slot 1 (`shared_bus_commit48`), while import slot 0 (`expected_bridge_imp_commit48`)
-    /// remains an undischarged open import (`verify_with_open_imports`). For a closed theorem check
-    /// discharging slot 0 with a real proof certificate, call [`Self::verify_with_bridge_cert`].
-    pub fn verify_conditional(
-        &self,
-        expected_hol_theory_root: &BinDigest,
-        expected_hol_goal_hash: &BinDigest,
-        expected_lean_env_root: &BinDigest,
-        expected_lean_goal_hash: &BinDigest,
-        expected_bridge_imp_commit48: &BinDigest,
-        profile: BinZkProfile,
-        target: BinTarget,
-    ) -> Result<(), ZoleanError> {
-        self.zkhol_cert.verify_closed(
-            expected_hol_theory_root,
-            expected_hol_goal_hash,
-            profile,
-            target,
-        )?;
-        if self.zkhol_cert.bus_port_commits.len() != 1 {
-            return Err(ZoleanError::Codec);
-        }
-        let exp_port = &self.zkhol_cert.bus_port_commits[0];
-        if exp_port.direction != BusPortDir::Export
-            || exp_port.schema != ZOLEAN_PROP_BUS_SCHEMA
-            || exp_port.commit != self.shared_bus_commit48
-        {
-            return Err(ZoleanError::StatementMismatch(
-                "zkHol Export port does not match shared_bus_commit48",
-            ));
-        }
-
-        if self.zklean_cert.domain != ZoleanDomain::ZkLean
-            || self.zklean_cert.env_root != *expected_lean_env_root
-            || self.zklean_cert.goal_expr_hash != *expected_lean_goal_hash
-        {
-            return Err(ZoleanError::StatementMismatch(
-                "zkLean env_root or goal_expr_hash mismatch",
-            ));
-        }
-        if self.zklean_cert.bus_port_commits.len() != 2 {
-            return Err(ZoleanError::Codec);
-        }
-        let imp0 = &self.zklean_cert.bus_port_commits[0];
-        let imp1 = &self.zklean_cert.bus_port_commits[1];
-        if imp0.direction != BusPortDir::ImportHyp
-            || imp1.direction != BusPortDir::ImportHyp
-            || imp0.schema != ZOLEAN_PROP_BUS_SCHEMA
-            || imp1.schema != ZOLEAN_PROP_BUS_SCHEMA
-            || imp0.commit != *expected_bridge_imp_commit48
-            || imp1.commit != self.shared_bus_commit48
-        {
-            return Err(ZoleanError::StatementMismatch(
-                "zkLean ImportHyp ports do not match shared zkHol Export commit48",
-            ));
-        }
-        self.zklean_cert.verify_with_open_imports(profile, target)
-    }
-
-    /// Closed end-to-end verification discharging BOTH open imports of `zklean_cert` (`REVIEW_06 H-3`):
-    /// slot 0 via a closed `bridge_imp_cert` exporting `P -> Q`, and slot 1 via `zkhol_cert` exporting `P`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_with_bridge_cert(
-        &self,
-        bridge_imp_cert: &ZoleanCert,
-        expected_hol_theory_root: &BinDigest,
-        expected_hol_goal_hash: &BinDigest,
-        expected_lean_env_root: &BinDigest,
-        expected_bridge_goal_hash: &BinDigest,
-        expected_lean_goal_hash: &BinDigest,
-        profile: BinZkProfile,
-        target: BinTarget,
-    ) -> Result<(), ZoleanError> {
-        bridge_imp_cert.verify_closed(
-            expected_lean_env_root,
-            expected_bridge_goal_hash,
-            profile,
-            target,
-        )?;
-        if bridge_imp_cert.bus_port_commits.len() != 1 {
-            return Err(ZoleanError::Codec);
-        }
-        let bridge_exp = &bridge_imp_cert.bus_port_commits[0];
-        if bridge_exp.direction != BusPortDir::Export || bridge_exp.schema != ZOLEAN_PROP_BUS_SCHEMA {
-            return Err(ZoleanError::StatementMismatch(
-                "bridge certificate must export a ZOLEAN_PROP_BUS_SCHEMA proposition",
-            ));
-        }
-        self.verify_conditional(
-            expected_hol_theory_root,
-            expected_hol_goal_hash,
-            expected_lean_env_root,
-            expected_lean_goal_hash,
-            &bridge_exp.commit,
-            profile,
-            target,
-        )
-    }
-}
-
-/// Prove a higher-order / equational HOL derivation in `zkhol_semvm.sembook` and link its exported
-/// 48-byte `DRGLINK/BUS/v1` `commit48` directly into a `zklean_semvm.sembook` `.zolean` theorem
-/// certificate using fresh OS CSPRNG entropy.
-#[allow(clippy::too_many_arguments)]
-pub fn prove_zkhol_to_zklean_bus_bridge(
-    dag: &HolDag,
-    theory: &HolTheory,
-    target_step_idx: usize,
-    mut lean_env_entries: Vec<ZoleanEnvEntry>,
-    goal_levels: Vec<ZoleanLevelKind>,
-    mut goal_exprs: Vec<ZoleanExprKind>,
-    goal_expr_idx: u32,
-    profile: BinZkProfile,
-    caller_entropy: [u8; 32],
-) -> Result<(ZkHolToZkLeanBundle, HolographicEnv, BinDigest), ZoleanError> {
-    let t_step = &dag.steps[target_step_idx];
-    let hol_goal48 = hol_sequent_hash48(&dag.w.ar, t_step.hyps, t_step.concl);
-    let gh_words = digest48_to_words(&hol_goal48);
-    let hol_seq_lo = [gh_words[0], gh_words[1], gh_words[2], gh_words[3]];
-
-    let salt_bytes = crate::fresh_zk_seed(b"panzk-zkvm/zkhol-to-zklean/bus-salt/v1", caller_entropy)
-        .map_err(|e| SemVmError::Prove(format!("OS entropy unavailable: {e}")))?;
-    let mut shared_salt = [0u64; 4];
-    let mut bridge_salt = [0u64; 4];
-    for i in 0..4 {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&salt_bytes[i * 8..(i + 1) * 8]);
-        shared_salt[i] = u64::from_le_bytes(w);
-        bridge_salt[i] = shared_salt[i] ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i + 1) as u64);
-    }
-
-    let hol_export_wit = ZoleanBusWitness {
-        direction: BusPortDir::Export,
-        schema: ZOLEAN_PROP_BUS_SCHEMA,
-        payload_words: hol_seq_lo,
-        salt: shared_salt,
-    };
-    let shared_bus_commit48 = hol_export_wit.commit48();
-    let zkhol_cert = ZoleanCert::prove_zkhol_zk_with_bus(
-        dag,
-        theory,
-        target_step_idx,
-        std::slice::from_ref(&hol_export_wit),
-        profile,
-        caller_entropy,
-    )?;
-
-    // Register the reflected HOL sequent proposition as an `OpaqueSubterm` AST handle (NOT an Axiom!):
-    // `R_6` forces an opaque row's low summary word to `OPAQUE_SUBTERM_SUMMARY_LO32` (`10`, `REVIEW_06 H-5`).
-    let opaque_env_idx = lean_env_entries.len();
-    lean_env_entries.push(ZoleanEnvEntry::OpaqueSubterm {
-        summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
-        expr_hash: hol_seq_lo,
-    });
-    let holo_env = HolographicEnv::build(lean_env_entries);
-
-    let p_expr_idx = goal_exprs.len() as u32;
-    goal_exprs.push(ZoleanExprKind::OpaqueSubterm {
-        has_fvar: false,
-        has_lparam: false,
-        is_ctor_nf: false,
-        bvar_range: 0,
-        fvb: 0,
-        expr_hash: hol_seq_lo,
-        env_idx: opaque_env_idx,
-    });
-
-    let linker_wit = build_modus_ponens_linker_witness(
-        goal_levels,
-        goal_exprs,
-        p_expr_idx,
-        goal_expr_idx,
-        bridge_salt,
-        shared_salt,
-    )?;
-    let bridge_imp_commit48 = linker_wit.bus_ports[0].commit48();
-    debug_assert_eq!(linker_wit.bus_ports[1].commit48(), shared_bus_commit48);
-
-    let zklean_cert = ZoleanCert::prove_zklean_zk(&holo_env, &linker_wit, profile, caller_entropy)?;
-
-    Ok((
-        ZkHolToZkLeanBundle {
-            zkhol_cert,
-            zklean_cert,
-            shared_bus_commit48,
-        },
-        holo_env,
-        bridge_imp_commit48,
-    ))
 }
 
 #[cfg(test)]

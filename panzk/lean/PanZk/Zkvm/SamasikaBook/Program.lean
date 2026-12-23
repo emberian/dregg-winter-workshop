@@ -156,7 +156,7 @@ def blockProg : SemM (W .u64) := do
   let lock ← muxD same h.lock h.nextLock
   let vrf ← drawM seed stakes t.a zero one
   -- The next epoch's seed takes this output in only before the cutoff.
-  let cut ← constW 8192#64
+  let cut ← constW 688128#64
   let early ← t.c <w cut
   let mixed ← hashD h.nextSeed vrf
   let nextSeed ← muxD early mixed h.nextSeed

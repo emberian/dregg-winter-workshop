@@ -162,8 +162,6 @@ full = [
     "dep:pqtr-core",
     "dep:libcrux-ml-kem",
 ]
-# `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
-cap-fold = ["full"]
 # The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
 devnet = [
     "full",
@@ -179,6 +177,8 @@ devnet = [
     "dep:solana-signer",
     "dep:solana-transaction",
 ]
+# `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
+cap-fold = ["full"]
 # Explicit Vulkan GPU acceleration (`dsig_slab::gpu`) for `BinPcs` / `PrefixBinPcs` /
 # `UniformPlan` (`ZKU1`) and `ZkSlab` sumchecks; proofs are bit-identical to the CPU prover.
 vulkan = ["dsig-slab/vulkan"]

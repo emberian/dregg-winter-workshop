@@ -1,4 +1,5 @@
 import PanZk.Passkey.Sha256Words
+import Dsig.Prelude.CollisionIn
 
 /-!
 # Solana proof of history: entries, ticks, and what a slot's entries give its bank
@@ -74,16 +75,18 @@ read. `numHashes` is a `u64` on the wire; with natural numbers the saturating ad
 
 * `chain_binds`: two entry lists that verify from 32-byte start hashes, with the same structure
   (number of entries, `num_hashes`, which are ticks) and the same final hash, start from the same
-  hash and agree on every entry's hash and mixin, or an explicit SHA-256 collision exists.
+  hash and agree on every entry's hash and mixin, or two SHA-256 inputs hashed along the two
+  chains collide (`chainInputs`).
 * `slot_binds`: so two slots verified from one parent blockhash under the slot rules, of the same
-  structure and with the same last blockhash, agree on every entry's hash and mixin, or a collision
-  exists.
+  structure and with the same last blockhash, agree on every entry's hash and mixin, or two
+  SHA-256 inputs hashed along them collide.
 * `slot_last`, `bank_gives`: a verified slot ends with a tick whose hash is the final hash, holds
   the regime's tick count, and determines the last blockhash and signature count its bank records.
-* `merkleRoot_inj`: equal roots of equally many items are the same items, or a collision;
-  `merkleRoot_three_four`: the root alone does not fix the count. `slot_binds_signatures`: two
-  slots as in `slot_binds` with the same number of signatures in each entry agree on every entry's
-  signatures, or a collision exists.
+* `merkleRoot_inj`: equal roots of equally many items are the same items, or two SHA-256 inputs
+  hashed in the two trees collide (`merkleRootInputs`); `merkleRoot_three_four`: the root alone
+  does not fix the count. `slot_binds_signatures`: two slots as in `slot_binds` with the same
+  number of signatures in each entry agree on every entry's signatures, or two SHA-256 inputs
+  hashed in the two slots collide (`slotSigInputs`).
 
 `PanZk.Solana.PohSlab` is the circuit and its soundness against `nextHash` and `verify`.
 -/
@@ -246,8 +249,32 @@ def Gives (r : Regime) (parentLast : Bytes) (es : List Entry) (last : Bytes) (si
 
 /-! ## Binding -/
 
-/-- An explicit SHA-256 collision. -/
-def Collision : Prop := ∃ x y : Bytes, x ≠ y ∧ sha256 x = sha256 y
+/-- Every SHA-256 input hashed by `hashes k h`. -/
+def hashesInputs : Nat → Bytes → List Bytes
+  | 0, _ => []
+  | k + 1, h => hashes k h :: hashesInputs k h
+
+/-- Every SHA-256 input hashed by `nextHash start n txs` along the PoH chain. -/
+def nextHashInputs (start : Bytes) (n : Nat) (txs : List (List Bytes)) : List Bytes :=
+  if n = 0 ∧ txs = [] then []
+  else
+    let h := hashes (n - 1) start
+    (if txs = [] then h else h ++ hashTransactions txs) :: hashesInputs (n - 1) start
+
+theorem nextHashInputs_tick (s : Bytes) (n : Nat) : nextHashInputs s n [] = hashesInputs n s := by
+  unfold nextHashInputs
+  cases n with
+  | zero => simp [hashesInputs]
+  | succ n => simp [hashesInputs]
+
+theorem nextHashInputs_txs (s : Bytes) (n : Nat) {txs : List (List Bytes)} (h : txs ≠ []) :
+    nextHashInputs s n txs = (hashes (n - 1) s ++ hashTransactions txs) :: hashesInputs (n - 1) s := by
+  simp [nextHashInputs, h]
+
+/-- Every SHA-256 input hashed along the PoH chain of `es` starting from `s`. -/
+def chainInputs : Bytes → List Entry → List Bytes
+  | _, [] => []
+  | s, e :: es => nextHashInputs s e.numHashes e.transactions ++ chainInputs e.hash es
 
 theorem sha256_length (m : Bytes) : (sha256 m).length = 32 :=
   PanZk.Passkey.Sha256Words.length_digestBytes _
@@ -265,32 +292,56 @@ theorem nextHash_length {s : Bytes} (hs : s.length = 32) (n : Nat) (txs : List (
     · exact sha256_length _
     · exact sha256_length _
 
-theorem sha256_inj {x y : Bytes} (h : sha256 x = sha256 y) : x = y ∨ Collision := by
-  by_cases e : x = y
-  · exact .inl e
-  · exact .inr ⟨x, y, e, h⟩
+theorem sha256_inj {x y : Bytes} (h : sha256 x = sha256 y) :
+    x = y ∨ Dsig.CollisionIn sha256 [x, y] :=
+  Dsig.eq_or_collisionIn_pair h
 
-theorem hashes_inj {x y : Bytes} : ∀ k, hashes k x = hashes k y → x = y ∨ Collision
+theorem hashes_inj {x y : Bytes} : ∀ k, hashes k x = hashes k y →
+    x = y ∨ Dsig.CollisionIn sha256 (hashesInputs k x ++ hashesInputs k y)
   | 0, h => .inl h
-  | k + 1, h => (sha256_inj h).elim (hashes_inj k) .inr
+  | k + 1, h => by
+    rcases sha256_inj h with e | c
+    · rcases hashes_inj k e with e | c
+      · exact .inl e
+      · refine .inr (c.mono fun q hq => ?_)
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
 
 /-- **One entry.** Equal hashes of the same number of steps from 32-byte starts, both ticks or
-both not: the same start and mixin, or a collision. -/
+both not: the same start and mixin, or two SHA-256 inputs hashed for them collide. -/
 theorem nextHash_inj {s s' : Bytes} {n : Nat} {t t' : List (List Bytes)} (hs : s.length = 32)
     (hs' : s'.length = 32) (tick : t.isEmpty = t'.isEmpty)
-    (eq : nextHash s n t = nextHash s' n t') : (s = s' ∧ mixinOf t = mixinOf t') ∨ Collision := by
+    (eq : nextHash s n t = nextHash s' n t') :
+    (s = s' ∧ mixinOf t = mixinOf t') ∨
+      Dsig.CollisionIn sha256 (nextHashInputs s n t ++ nextHashInputs s' n t') := by
   by_cases ht : t = []
   · have ht' : t' = [] := by subst ht; exact List.isEmpty_iff.1 tick.symm
     subst ht ht'
     rw [nextHash_tick, nextHash_tick] at eq
+    rw [nextHashInputs_tick, nextHashInputs_tick]
     exact (hashes_inj n eq).elim (fun e => .inl ⟨e, rfl⟩) .inr
   · have ht' : t' ≠ [] := fun e => ht (List.isEmpty_iff.1 (by rw [tick, e]; rfl))
     rw [nextHash_txs s n ht, nextHash_txs s' n ht'] at eq
+    rw [nextHashInputs_txs s n ht, nextHashInputs_txs s' n ht']
     rcases sha256_inj eq with e | c
     · obtain ⟨a, m⟩ := List.append_inj e (by rw [hashes_length hs, hashes_length hs'])
-      refine (hashes_inj (n - 1) a).elim (fun e => .inl ⟨e, ?_⟩) .inr
-      simp [mixinOf, ht, ht', m]
-    · exact .inr c
+      rcases hashes_inj (n - 1) a with e | c
+      · exact .inl ⟨e, by simp [mixinOf, ht, ht', m]⟩
+      · refine .inr (c.mono fun q hq => ?_)
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
 
 /-- `R` holds of the entries at each position of two lists of one length. -/
 inductive Pointwise (R : Entry → Entry → Prop) : List Entry → List Entry → Prop
@@ -306,10 +357,12 @@ def Agree (e e' : Entry) : Prop := e.hash = e'.hash ∧ e.mixin = e'.mixin
 
 /-- **The entries bind their mixins.** Two entry lists that verify from 32-byte start hashes, of
 the same structure, ending at the same hash: the same start, and the same hash and mixin at every
-entry, or an explicit SHA-256 collision. -/
+entry, or two SHA-256 inputs hashed along the two chains collide. -/
 theorem chain_binds : ∀ {s s' : Bytes} {es es' : List Entry}, s.length = 32 → s'.length = 32 →
     verify s es = true → verify s' es' = true → Pointwise SameShape es es' →
-    final s es = final s' es' → (s = s' ∧ Pointwise Agree es es') ∨ Collision
+    final s es = final s' es' →
+    (s = s' ∧ Pointwise Agree es es') ∨
+      Dsig.CollisionIn sha256 (chainInputs s es ++ chainInputs s' es')
   | _, _, [], [], _, _, _, _, .nil, eq => .inl ⟨eq, .nil⟩
   | s, s', e :: es, e' :: es', hs, hs', v, v', .cons sh rest, eq => by
     simp only [verify, Bool.and_eq_true, beq_iff_eq] at v v'
@@ -320,8 +373,16 @@ theorem chain_binds : ∀ {s s' : Bytes} {es es' : List Entry}, s.length = 32 �
         rw [← v.1, he, v'.1, sh.1]
       rcases nextHash_inj hs hs' sh.2 step with ⟨st, m⟩ | c
       · exact .inl ⟨st, .cons ⟨he, m⟩ all⟩
-      · exact .inr c
-    · exact .inr c
+      · refine .inr (c.mono fun q hq => ?_)
+        simp only [chainInputs, sh.1] at *
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_append_left _ hq)
+        · exact List.mem_append_right _ (List.mem_append_left _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [chainInputs]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_append_right _ hq)
+      · exact List.mem_append_right _ (List.mem_append_right _ hq)
 
 theorem final_getLast : ∀ (s : Bytes) (es : List Entry) (e : Entry), es.getLast? = some e →
     final s es = e.hash
@@ -363,10 +424,11 @@ theorem bank_gives {r : Regime} {p : Bytes} {es : List Entry} {l l' : Bytes} {n 
 
 /-- **The last blockhash binds the slot's mixins.** Two slots given from one 32-byte parent
 blockhash, of the same structure, with the same last blockhash: the same hash and mixin at every
-entry, or an explicit SHA-256 collision. -/
+entry, or two SHA-256 inputs hashed along them collide. -/
 theorem slot_binds {r r' : Regime} {p l : Bytes} {es es' : List Entry} {n n' : UInt64}
     (hp : p.length = 32) (g : Gives r p es l n) (g' : Gives r' p es' l n')
-    (shape : Pointwise SameShape es es') : Pointwise Agree es es' ∨ Collision := by
+    (shape : Pointwise SameShape es es') :
+    Pointwise Agree es es' ∨ Dsig.CollisionIn sha256 (chainInputs p es ++ chainInputs p es') := by
   have v : verify p es = true := by have := g.1; unfold SlotOk at this; simp_all
   have v' : verify p es' = true := by have := g'.1; unfold SlotOk at this; simp_all
   rcases chain_binds hp hp v v' shape (g.2.1.symm.trans g'.2.1) with ⟨_, a⟩ | c
@@ -374,6 +436,25 @@ theorem slot_binds {r r' : Regime} {p l : Bytes} {es es' : List Entry} {n n' : U
   · exact .inr c
 
 /-! ## The signature tree -/
+
+/-- Every SHA-256 input hashed while computing `level l`. -/
+def levelInputs : List Bytes → List Bytes
+  | [] => []
+  | [a] => [1 :: (a ++ a)]
+  | a :: b :: rest => (1 :: (a ++ b)) :: levelInputs rest
+
+/-- Every SHA-256 input hashed while computing `root l`. -/
+def rootInputs (l : List Bytes) : List Bytes :=
+  if _h : l.length ≤ 1 then [] else levelInputs l ++ rootInputs (level l)
+termination_by l.length
+decreasing_by rw [level_length]; omega
+
+/-- Every SHA-256 leaf input hashed by `items.map leafHash`. -/
+def leafInputs (items : List Bytes) : List Bytes := items.map (0 :: ·)
+
+/-- Every SHA-256 input hashed by `merkleRoot items`. -/
+def merkleRootInputs (items : List Bytes) : List Bytes :=
+  leafInputs items ++ rootInputs (items.map leafHash)
 
 /-- **The root does not fix the number of leaves.** An odd level's last node is paired with
 itself, so appending a copy of the last of three items keeps the root. -/
@@ -395,13 +476,16 @@ theorem level_mem_length {l : List Bytes} {x : Bytes} (h : x ∈ level l) : x.le
     · exact ih h
 
 theorem nodeHash_inj {a b a' b' : Bytes} (ha : a.length = 32) (ha' : a'.length = 32)
-    (h : nodeHash a b = nodeHash a' b') : (a = a' ∧ b = b') ∨ Collision :=
+    (h : nodeHash a b = nodeHash a' b') :
+    (a = a' ∧ b = b') ∨ Dsig.CollisionIn sha256 [1 :: (a ++ b), 1 :: (a' ++ b')] :=
   (sha256_inj h).elim (fun e => .inl (List.append_inj (List.cons.inj e).2 (by rw [ha, ha'])))
     .inr
 
-/-- One level of 32-byte nodes of equal length: the same nodes, or a collision. -/
+/-- One level of 32-byte nodes of equal length: the same nodes, or two SHA-256 inputs hashed for
+the two levels collide. -/
 theorem level_inj : ∀ {xs ys : List Bytes}, xs.length = ys.length → (∀ x ∈ xs, x.length = 32) →
-    (∀ y ∈ ys, y.length = 32) → level xs = level ys → xs = ys ∨ Collision
+    (∀ y ∈ ys, y.length = 32) → level xs = level ys →
+    xs = ys ∨ Dsig.CollisionIn sha256 (levelInputs xs ++ levelInputs ys)
   | [], [], _, _, _, _ => .inl rfl
   | [a], [b], _, hx, hy, h => by
     simp only [level, List.cons.injEq, and_true] at h
@@ -414,16 +498,27 @@ theorem level_inj : ∀ {xs ys : List Bytes}, xs.length = ys.length → (∀ x �
     · rcases level_inj (by simpa using len) (fun x m => hx x (by simp [m]))
           (fun y m => hy y (by simp [m])) h.2 with r | c
       · exact .inl (by rw [e, e', r])
-      · exact .inr c
-    · exact .inr c
+      · refine .inr (c.mono fun q hq => ?_)
+        simp only [levelInputs]
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      simp only [levelInputs]
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
   | [], _ :: _, len, _, _, _ => by simp at len
   | _ :: _, [], len, _, _, _ => by simp at len
   | [_], _ :: _ :: _, len, _, _, _ => by simp at len
   | _ :: _ :: _, [_], len, _, _, _ => by simp at len
 
-/-- Roots of two levels of 32-byte nodes of one length: the same nodes, or a collision. -/
+/-- Roots of two levels of 32-byte nodes of one length: the same nodes, or two SHA-256 inputs
+hashed while computing the two roots collide. -/
 theorem root_inj : ∀ (n : Nat) {xs ys : List Bytes}, xs.length = n → ys.length = n →
-    (∀ x ∈ xs, x.length = 32) → (∀ y ∈ ys, y.length = 32) → root xs = root ys → xs = ys ∨ Collision
+    (∀ x ∈ xs, x.length = 32) → (∀ y ∈ ys, y.length = 32) → root xs = root ys →
+    xs = ys ∨ Dsig.CollisionIn sha256 (rootInputs xs ++ rootInputs ys)
   | n, xs, ys, lx, ly, hx, hy, h => by
     rw [root.eq_1 xs, root.eq_1 ys] at h
     by_cases small : n ≤ 1
@@ -437,27 +532,52 @@ theorem root_inj : ∀ (n : Nat) {xs ys : List Bytes}, xs.length = n → ys.leng
       | _, _ :: _ :: _, _, l => simp at l; omega
     · simp only [lx, ly, small, ↓reduceDIte] at h
       have lt : (n + 1) / 2 < n := by omega
+      have rx : rootInputs xs = levelInputs xs ++ rootInputs (level xs) := by
+        rw [rootInputs.eq_1]; simp [lx, small]
+      have ry : rootInputs ys = levelInputs ys ++ rootInputs (level ys) := by
+        rw [rootInputs.eq_1]; simp [ly, small]
+      rw [rx, ry]
       rcases root_inj ((n + 1) / 2) (by rw [level_length, lx]) (by rw [level_length, ly])
           (fun _ m => level_mem_length m) (fun _ m => level_mem_length m) h with e | c
-      · exact level_inj (lx.trans ly.symm) hx hy e
-      · exact .inr c
+      · rcases level_inj (lx.trans ly.symm) hx hy e with r | c
+        · exact .inl r
+        · refine .inr (c.mono fun q hq => ?_)
+          rcases List.mem_append.1 hq with hq | hq
+          · exact List.mem_append_left _ (List.mem_append_left _ hq)
+          · exact List.mem_append_right _ (List.mem_append_left _ hq)
+      · refine .inr (c.mono fun q hq => ?_)
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_append_right _ hq)
+        · exact List.mem_append_right _ (List.mem_append_right _ hq)
 termination_by n => n
 
-theorem leaves_inj : ∀ {xs ys : List Bytes}, xs.map leafHash = ys.map leafHash → xs = ys ∨ Collision
+theorem leaves_inj : ∀ {xs ys : List Bytes}, xs.map leafHash = ys.map leafHash →
+    xs = ys ∨ Dsig.CollisionIn sha256 (leafInputs xs ++ leafInputs ys)
   | [], [], _ => .inl rfl
   | x :: xs, y :: ys, h => by
     simp only [List.map_cons, List.cons.injEq] at h
     rcases sha256_inj h.1 with e | c
     · rcases leaves_inj h.2 with r | c
       · exact .inl (by rw [(List.cons.inj e).2, r])
-      · exact .inr c
-    · exact .inr c
+      · refine .inr (c.mono fun q hq => ?_)
+        simp only [leafInputs, List.map_cons] at *
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hq)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+      simp only [leafInputs, List.map_cons]
+      rcases hq with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
   | [], _ :: _, h => by simp at h
   | _ :: _, [], h => by simp at h
 
-/-- **Equal roots of equally many items.** The same items, or an explicit SHA-256 collision. -/
+/-- **Equal roots of equally many items.** The same items, or two SHA-256 inputs hashed in the
+two signature trees collide. -/
 theorem merkleRoot_inj {xs ys : List Bytes} (len : xs.length = ys.length)
-    (h : merkleRoot xs = merkleRoot ys) : xs = ys ∨ Collision := by
+    (h : merkleRoot xs = merkleRoot ys) :
+    xs = ys ∨ Dsig.CollisionIn sha256 (merkleRootInputs xs ++ merkleRootInputs ys) := by
   have leaf : ∀ z ∈ List.map leafHash xs ++ List.map leafHash ys, z.length = 32 := by
     intro z m
     simp only [List.mem_append, List.mem_map] at m
@@ -465,8 +585,18 @@ theorem merkleRoot_inj {xs ys : List Bytes} (len : xs.length = ys.length)
   rcases root_inj xs.length (List.length_map _) (by rw [List.length_map, len])
       (fun z m => leaf z (List.mem_append_left _ m)) (fun z m => leaf z (List.mem_append_right _ m))
       h with e | c
-  · exact leaves_inj e
-  · exact .inr c
+  · rcases leaves_inj e with r | c
+    · exact .inl r
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [merkleRootInputs]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_append_left _ hq)
+      · exact List.mem_append_right _ (List.mem_append_left _ hq)
+  · refine .inr (c.mono fun q hq => ?_)
+    simp only [merkleRootInputs]
+    rcases List.mem_append.1 hq with hq | hq
+    · exact List.mem_append_left _ (List.mem_append_right _ hq)
+    · exact List.mem_append_right _ (List.mem_append_right _ hq)
 
 /-- Same structure, and the same number of signatures in each entry. -/
 def SameCounts (e e' : Entry) : Prop :=
@@ -475,8 +605,18 @@ def SameCounts (e e' : Entry) : Prop :=
 /-- The same hash and the same signatures, in order. -/
 def AgreeSigs (e e' : Entry) : Prop := e.hash = e'.hash ∧ e.transactions.flatten = e'.transactions.flatten
 
-theorem agree_sigs {e e' : Entry} (sc : SameCounts e e') (a : Agree e e') : AgreeSigs e e' ∨ Collision := by
-  refine (?_ : e.transactions.flatten = e'.transactions.flatten ∨ Collision).elim
+/-- Every SHA-256 input hashed by an entry's signature Merkle tree. -/
+def entrySigInputs (e : Entry) : List Bytes :=
+  if e.transactions = [] then [] else merkleRootInputs e.transactions.flatten
+
+/-- Every SHA-256 input hashed across a slot's PoH chain and signature trees. -/
+def slotSigInputs (p : Bytes) (es : List Entry) : List Bytes :=
+  chainInputs p es ++ es.flatMap entrySigInputs
+
+theorem agree_sigs {e e' : Entry} (sc : SameCounts e e') (a : Agree e e') :
+    AgreeSigs e e' ∨ Dsig.CollisionIn sha256 (entrySigInputs e ++ entrySigInputs e') := by
+  refine (?_ : e.transactions.flatten = e'.transactions.flatten ∨
+      Dsig.CollisionIn sha256 (entrySigInputs e ++ entrySigInputs e')).elim
     (fun f => .inl ⟨a.1, f⟩) .inr
   have tick := sc.1.2
   have m := a.2
@@ -487,13 +627,27 @@ theorem agree_sigs {e e' : Entry} (sc : SameCounts e e') (a : Agree e e') : Agre
     exact .inl (by rw [t, t'])
   · have t' : e'.transactions ≠ [] := fun t' => t (by simpa [Entry.isTick, t'] using tick)
     simp only [t, t', ↓reduceIte, Option.some.injEq, hashTransactions] at m
+    simp only [entrySigInputs, t, t', ↓reduceIte]
     exact merkleRoot_inj sc.2 m
 
 theorem pointwise_sigs : ∀ {es es' : List Entry}, Pointwise SameCounts es es' → Pointwise Agree es es' →
-    Pointwise AgreeSigs es es' ∨ Collision
+    Pointwise AgreeSigs es es' ∨
+      Dsig.CollisionIn sha256 (es.flatMap entrySigInputs ++ es'.flatMap entrySigInputs)
   | [], [], .nil, .nil => .inl .nil
-  | _ :: _, _ :: _, .cons sc scs, .cons a as =>
-    (agree_sigs sc a).elim (fun h => (pointwise_sigs scs as).elim (fun r => .inl (.cons h r)) .inr) .inr
+  | _ :: _, _ :: _, .cons sc scs, .cons a as => by
+    rcases agree_sigs sc a with h | c
+    · rcases pointwise_sigs scs as with r | c
+      · exact .inl (.cons h r)
+      · refine .inr (c.mono fun q hq => ?_)
+        simp only [List.flatMap_cons]
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_append_left _ (List.mem_append_right _ hq)
+        · exact List.mem_append_right _ (List.mem_append_right _ hq)
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [List.flatMap_cons]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_append_left _ hq)
+      · exact List.mem_append_right _ (List.mem_append_left _ hq)
 
 theorem pointwise_shape : ∀ {es es' : List Entry}, Pointwise SameCounts es es' → Pointwise SameShape es es'
   | [], [], .nil => .nil
@@ -501,13 +655,26 @@ theorem pointwise_shape : ∀ {es es' : List Entry}, Pointwise SameCounts es es'
 
 /-- **The last blockhash binds the slot's signatures.** Two slots given from one 32-byte parent
 blockhash, of the same structure and the same number of signatures in each entry, with the same
-last blockhash: the same hash and the same signatures at every entry, or an explicit SHA-256
-collision. The count per entry is part of the hypothesis because the root does not fix it
-(`merkleRoot_three_four`). -/
+last blockhash: the same hash and the same signatures at every entry, or two SHA-256 inputs
+hashed in the two slots collide. The count per entry is part of the hypothesis because the root
+does not fix it (`merkleRoot_three_four`). -/
 theorem slot_binds_signatures {r r' : Regime} {p l : Bytes} {es es' : List Entry} {n n' : UInt64}
     (hp : p.length = 32) (g : Gives r p es l n) (g' : Gives r' p es' l n')
-    (counts : Pointwise SameCounts es es') : Pointwise AgreeSigs es es' ∨ Collision :=
-  (slot_binds hp g g' (pointwise_shape counts)).elim (pointwise_sigs counts) .inr
+    (counts : Pointwise SameCounts es es') :
+    Pointwise AgreeSigs es es' ∨ Dsig.CollisionIn sha256 (slotSigInputs p es ++ slotSigInputs p es') := by
+  rcases slot_binds hp g g' (pointwise_shape counts) with a | c
+  · rcases pointwise_sigs counts a with r | c
+    · exact .inl r
+    · refine .inr (c.mono fun q hq => ?_)
+      simp only [slotSigInputs]
+      rcases List.mem_append.1 hq with hq | hq
+      · exact List.mem_append_left _ (List.mem_append_right _ hq)
+      · exact List.mem_append_right _ (List.mem_append_right _ hq)
+  · refine .inr (c.mono fun q hq => ?_)
+    simp only [slotSigInputs]
+    rcases List.mem_append.1 hq with hq | hq
+    · exact List.mem_append_left _ (List.mem_append_left _ hq)
+    · exact List.mem_append_right _ (List.mem_append_left _ hq)
 
 /-! ## Known answers
 

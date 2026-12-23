@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Bare-metal `systemd` service generator and SSH/rsync rollout manifest emitter (`solana-squared deploy-systemd`).
-//! Zero Kubernetes, zero Helm, zero Docker.
+//! `solana-squared deploy-systemd`: a network's `systemd` user units, and a script that takes them to its hosts by ssh and rsync.
 //!
 //! Everything a rollout needs beside the binary and the keys is written to one directory, and nothing leaves this machine until
 //! somebody runs its `rollout.sh`. Each host gets the secret keys of its own nodes and of no other.
@@ -72,6 +71,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         poll_interval_ms: 100,
         round_timeout_ms: 1_500,
         auth_token: None,
+        prover_keys: vec![],
         risk: Default::default(),
         prices: Default::default(),
         certs_dir: None,
@@ -214,17 +214,17 @@ WantedBy=default.target
     )
 }
 
-/// Where a node answers `/health` on its own host.
-fn health_url(n: &ClusterNodeSpec) -> Result<String, String> {
+/// Where a node answers on its own host.
+fn local_url(n: &ClusterNodeSpec) -> Result<String, String> {
     let mut addr: SocketAddr = n.bind_addr.parse().map_err(|_| format!("node {}: bind_addr", n.unit_name))?;
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv6() { std::net::Ipv6Addr::LOCALHOST.into() } else { std::net::Ipv4Addr::LOCALHOST.into() });
     }
-    Ok(format!("http://{addr}/health"))
+    Ok(format!("http://{addr}"))
 }
 
 const ROLLOUT: &str = r#"#!/usr/bin/env bash
-# Rolls the cluster out over ssh and rsync, one node at a time, and waits for each to answer /health before it goes to the next, so
+# Rolls the cluster out over ssh and rsync, one node at a time, and waits for each to be ready (/ready) before it goes to the next, so
 # that a committee keeps its quorum. Running it again changes nothing but what differs. Written by `solana-squared deploy-systemd`.
 #
 #   BINARY=<path>    the binary for the hosts (default: the cluster manifest's)
@@ -249,9 +249,9 @@ wanted() {
   return 1
 }
 
-# deploy <unit> <target> <remote dir> <health url> <keys, comma separated> <keys that may be absent>
+# deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent>
 deploy() {
-  local name="$1" target="$2" dir="$3" health="$4" needed="$5" optional="$6" unit="solana-squared-$1.service" key
+  local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" unit="solana-squared-$1.service" key
   wanted "$name" || return 0
   echo "== $name on $target"
   ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/etc/keys' '$dir/wal' '$dir/logs' ~/.config/systemd/user"
@@ -271,9 +271,9 @@ deploy() {
   ssh "${SSH_OPTS[@]}" "$target" "chmod 755 '$dir/bin/@BINARY_NAME@' && chmod 600 '$dir'/etc/*.toml && find '$dir/etc/keys' -type f -exec chmod 600 {} +"
   # Without lingering a user's services stop when the user logs out.
   ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'"
-  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 2 '$health' >/dev/null 2>&1 && exit 0; sleep 1; done; tail -n 40 '$dir/logs/$name.log'; exit 1" \
-    || { echo "$name does not answer $health" >&2; return 1; }
-  echo "   $name is healthy"
+  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 12 '$ready' >/dev/null 2>&1 && exit 0; sleep 1; done; curl -sS --max-time 12 '$ready'; echo; tail -n 40 '$dir/logs/$name.log'; exit 1" \
+    || { echo "$name is not ready: $ready" >&2; return 1; }
+  echo "   $name is ready"
 }
 
 "#;
@@ -287,7 +287,7 @@ fn write(path: PathBuf, text: &str, written: &mut Vec<PathBuf>) -> Result<(), St
     Ok(())
 }
 
-/// Validate `manifest` and emit hardened `systemd` user units + `rollout.sh` into `out_dir`: the files written.
+/// Check `manifest`, and write its units, configurations and `rollout.sh` into `out_dir`: the files written.
 pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut network = NetworkManifest::load(&manifest.network_manifest)?;
     validate(manifest, &network)?;
@@ -329,19 +329,19 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
         let unit_file = format!("solana-squared-{}.service", n.unit_name);
         write(out_dir.join("units").join(&unit_file), &unit(manifest, n, binary, takes_subcommand), &mut written)?;
         let keys = RoleKeys::of(n.role, n.index());
-        let health = health_url(n)?;
+        let local = local_url(n)?;
         let args = [
             n.unit_name.clone(),
             format!("{}@{}", n.ssh_user, n.ssh_host),
             dir.to_string_lossy().into_owned(),
-            health.clone(),
+            format!("{local}/ready"),
             keys.needed().into_iter().collect::<Vec<_>>().join(","),
             keys.beside.unwrap_or_default(),
         ];
         writeln!(rollout, "deploy {}", args.map(|a| quoted(&a)).join(" ")).expect("a string takes text");
         inventory.push(json!({
             "unit": unit_file, "name": n.unit_name, "role": n.role.as_str(), "member_index": n.member_index, "prover_id": n.prover_id, "gpu": n.gpu,
-            "ssh": format!("{}@{}", n.ssh_user, n.ssh_host), "remote_dir": n.remote_dir, "bind_addr": n.bind_addr, "public_url": n.public_url, "health": health,
+            "ssh": format!("{}@{}", n.ssh_user, n.ssh_host), "remote_dir": n.remote_dir, "bind_addr": n.bind_addr, "public_url": n.public_url, "ready": format!("{local}/ready"), "metrics": format!("{local}/metrics"),
         }));
     }
     let summary = json!({

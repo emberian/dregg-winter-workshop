@@ -22,6 +22,15 @@ pub mod guarded_wallet;
 #[allow(dead_code)]
 pub mod shielded_note;
 
+/// One-time keys, and what that file takes from beside it.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/keys.rs"]
+mod one_time;
+use dsig_solana_wire::ledger_run::ZERO;
+use step::{KEY_DEPTH, Root};
+fn h(a: Root, b: Root) -> Root {
+    dsig_solana_wire::ledger_run::compress(&a, &b)
+}
+
 pub type Digest = [u8; 50];
 pub type Key = Digest;
 pub type Asset = u64;
@@ -89,7 +98,8 @@ pub mod step {
     use super::{Digest, digest50};
     pub use dsig_solana_wire::claim_run::dg as short;
     use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, compress, owed};
-    pub use dsig_solana_wire::ledger_run::{Dg as Root, wide};
+    pub use dsig_solana_wire::ledger_run::{Dg as Root, KEY_DEPTH, wide};
+    pub use super::one_time::{Keys, Signature, sig_ok};
 
     pub fn chain(l: &[Root]) -> Root {
         chain_from(ZERO, l)

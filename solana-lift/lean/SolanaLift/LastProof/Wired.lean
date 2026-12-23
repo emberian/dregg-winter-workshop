@@ -11,7 +11,7 @@ part of the first code is in a tree of its own whose commitment is in the progra
 (`verifier`). The statement is 39 words, which rows 19 to 31 hold; rows 16, 17, 18 hold `1`, `Z` and `Z^2`.
 
 The parts, in the order of the transcript: the name, statement and commitment, the point `β` and the cells' check (`startG`,
-`cellsG`); the **rows'** sum-check at `β` and the nineteen values it ends on; the **reads'**, over the addresses, and its seven; the
+`cellsG`); the **rows'** sum-check at `β`, of the row's equation times one less the cell that switches it off, and the twenty values it ends on; the **reads'**, over the addresses, and its seven; the
 **wires'**, over the rows, and its `4 nch`; one opening of all of them by powers of `γ` (`openingG`, `closingG`). The weight of the opened
 claim at the last point `x` is made here from closed forms: coordinates `x_0 .. x_4` are the word of a row, `x_5 .. x_10` the place in
 the word, `x_11 ..` the row.
@@ -25,9 +25,6 @@ set_option autoImplicit false
 /-- The statement's words, and its bytes. -/
 def statementWords : Nat := 39
 def statementBytes : Nat := 8 * statementWords
-
-/-- Values the rows' check ends on: twelve words read, then the value, the quotients, twice the carries, the constant and three selectors. -/
-def rowValues : Nat := 19
 
 /-- `fWord`: `r1 := Σ bit_i β^i` over the 64 bits of the word at `r2`, from the powers of `β` below the 64th at `r3`. -/
 def wordF : Code :=
@@ -96,10 +93,10 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   copyTo claim s.naught
   let r ← room k
   let rows := pr + p.rowsAt
-  canonical rows (3 * k + rowValues)
-  roundsG fRound3 rows k 3 claim r
-  let ends := rows + 72 * k
-  take ends (24 * rowValues)
+  canonical rows (4 * k + Plan.rowValues)
+  roundsG fRound4 rows k 4 claim r
+  let ends := rows + 96 * k
+  take ends (24 * Plan.rowValues)
   let rd (t i : Nat) : Nat := ends + 24 * (3 * t + i)
   let v := ends + 24 * 12
   let q := ends + 24 * 13
@@ -108,6 +105,7 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   let sv := ends + 24 * 16
   let cp := ends + 24 * 17
   let cm := ends + 24 * 18
+  let raw := ends + 24 * 19
   let form ← room 1
   -- The product: `a_0 (b_0, b_1, b_2) + a_1 (b_2, b_0 + b_2, b_1) + a_2 (b_1, b_1 + b_2, b_0 + b_2)`.
   let b02 ← fAddNew (rd 1 0) (rd 1 2)
@@ -128,6 +126,7 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   mulAddTo form cm words
   subTo form form (← fMulNew sv v)
   subTo form form h
+  mulTo form form (← fSubNew one raw)
   mulTo form form (← eqOf one rho r k)
   same form claim
   mark
@@ -184,8 +183,9 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   let pub ← comb3New b128 b256 columns (columns + 24) (columns + 48)
   mark
   -- One claim.
-  combineTo claim gamma ([s.ood, t1, v, q, h, kap, sv, cp, cm, m, m + 24, m + 48] ++ ((List.range (4 * nch)).map fun i => e + 24 * i) ++ [pub])
+  combineTo claim gamma ([s.ood, t1, v, q, h, kap, sv, cp, cm, m, m + 24, m + 48] ++ ((List.range (4 * nch)).map fun i => e + 24 * i) ++ [pub, raw])
   let o ← openingG p pr pr capAt claim
+  cutAt p .opened
   mark
   let x := o.x
   let xb ← pairsG one x n
@@ -241,7 +241,8 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   mulAddTo flags third (x + 24 * 6)
   for i in [7:11] do mulTo flags flags (co i)
   mulAddTo ofRow flags (block 31)
-  mulAddTo weight ofRow (← eqOf one r xr k)
+  let atRow ← eqOf one r xr k
+  mulAddTo weight ofRow atRow
   -- The three words from an address: `Σ_b eq(s_0 .. s_4, b) B(b + i)`.
   let low ← eqTableNew a 5
   let ofWords ← room 1
@@ -279,9 +280,18 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   mulTo ofPublic ofPublic (← eqOf one xi xr 4)
   mulTo ofPublic ofPublic (xr + 24 * 4)
   for i in [16:n] do mulTo ofPublic ofPublic (co i)
-  for _ in [0:4] do mulTo ofPublic ofPublic gc
-  mulTo ofPublic ofPublic (gam 12)
-  addTo weight weight ofPublic
+  let after ← fMulNew gc gc
+  let twice ← room 1
+  copyTo twice after
+  mulTo after after twice
+  mulTo after after (gam 12)
+  mulAddTo weight ofPublic after
+  -- The cell that switches a row's equation off, place 7 of block 31.
+  let off ← fMulNew after gamma
+  for i in [5:8] do mulTo off off (x + 24 * i)
+  for i in [8:11] do mulTo off off (co i)
+  mulTo off off (block 31)
+  mulAddTo weight off atRow
   mark
   let last ← closingG p s o xb weight claim
   mark
@@ -299,20 +309,22 @@ structure Made where
   data : ByteArray
   /-- The bytes of heap it uses. -/
   heap : Nat
-  /-- The bytes of the state account's data, where the check is in two calls. -/
+  /-- The bytes of the state account's data, where the check is in several calls. -/
   state : Option Nat
 
-/-- The verifier of the circuit whose fixed words are committed to by `cap`: `mainG` in one call, or where the plan has a cut in two
-(`twoCalls`). `marks`: the program logs the units left after each part, and in two calls as each begins and where the first has saved its work. -/
+/-- The verifier of the circuit whose fixed words are committed to by `cap`: `mainG` in one call, or where the plan has cuts in several
+(`inCalls`). `marks`: the program logs the units left after each part, and in several calls as each begins and where one has saved its work. -/
 def verifier (p : Plan) (cap : ByteArray) (marks : Bool := false) : Made :=
   let name := circuitName p cap
   let ((qs, ends), b) := (mainG p name rootTable.size).run { marks }
-  let used := b.cut.map fun c => c.2 - heap
-  let main : Code := match b.cut with
-    | none => .all b.code.toList
-    | some (at_, next) => twoCalls name statementBytes (next - heap) (.all (b.code.toList.take at_)) (.all (b.code.toList.drop at_)) marks
+  let pieces (from_ to : Nat) : Code := .all (b.code.toList.drop from_ |>.take (to - from_))
+  let used := b.cuts.foldl (fun m c => max m (c.2 - heap)) 0
+  let starts := 0 :: b.cuts.toList.map (·.1)
+  let main : Code := if b.cuts.isEmpty then pieces 0 b.code.size
+    else inCalls name statementBytes used ((starts.zip b.cuts.toList).map fun (s, c) => (pieces s c.1, c.2 - heap))
+      (pieces (starts.getLast?.getD 0) b.code.size) marks
   ⟨[.seq main [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
-    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF] ++
-    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap, used.map (stateBytes statementBytes)⟩
+    hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF, roundF 4] ++
+    qs ++ [roundF (p.nch + 1)], rootTable ++ cap, b.next - heap, if b.cuts.isEmpty then none else some (stateBytes statementBytes used)⟩
 
 end SolanaLift.LastProof

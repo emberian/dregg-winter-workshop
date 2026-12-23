@@ -863,7 +863,7 @@ pub(super) fn ragged_points(
     // SemVM's regions batch is run 0. Its bound descriptor absorbs only the count
     // before tau and alpha, which can occupy multiple squeeze blocks.
     let mut at = step.a_run_off;
-    if tap.absorbed.get(at..at + 2) != Some(&[0, ragged.inners.len() as u64][..]) {
+    if tap.absorbed.get(at..at + 2) != Some(&[0, ragged.finals.len() as u64][..]) {
         return Err(bad());
     }
     at += 2;
@@ -897,14 +897,13 @@ pub(super) fn ragged_points(
         absorb(finals, &mut at)?;
     }
     let gamma = draw(at)?;
-    let mut inner = Vec::new();
-    for (rounds, value) in ragged.inners.iter().zip(&ragged.seg_vals) {
-        for msg in rounds {
-            absorb(msg, &mut at)?;
-            inner.push(draw(at)?);
-        }
-        absorb(std::slice::from_ref(value), &mut at)?;
+    // One inner sum-check for all regions, then each region's value.
+    let mut inner = Vec::with_capacity(ragged.inner.len());
+    for msg in &ragged.inner {
+        absorb(msg, &mut at)?;
+        inner.push(draw(at)?);
     }
+    absorb(&ragged.seg_vals, &mut at)?;
     absorb(proof.products(), &mut at)?;
     if at != step.a_cross_off {
         return Err(bad());
@@ -968,20 +967,15 @@ fn leaf_word_claims(
     let ragged = proof.regions.inner();
     let (outer, inner, gamma) = ragged_points(tap, ends, step, &proof.regions)?;
     let selectors = side_selectors(gamma);
-    let mut claims = Vec::with_capacity(2 * selectors.len() * ragged.inners.len());
-    let mut cursor = 0;
+    let mut claims = Vec::with_capacity(2 * selectors.len() * ragged.finals.len());
     let systems = program.regions_batch_systems(&proof.trace_shape, true);
-    if systems.len() != ragged.inners.len() {
+    if systems.len() != ragged.finals.len() || systems.iter().map(|s| s.transparent_segment_vars()).max() != Some(inner.len()) {
         return Err(bad());
     }
-    for (rounds, &system) in ragged.inners.iter().zip(&systems) {
+    // Every region's inner point is a prefix of the one inner point.
+    for &system in &systems {
         let row = outer.get(..6 + system.transparent_row_vars()).ok_or_else(bad)?;
-        if rounds.len() != system.transparent_segment_vars() {
-            return Err(bad());
-        }
-        let rho = &inner[cursor..cursor + rounds.len()];
-        cursor += rounds.len();
-        append_word_claims(&mut claims, system, row, rho, &selectors);
+        append_word_claims(&mut claims, system, row, &inner[..system.transparent_segment_vars()], &selectors);
     }
     Ok(claims)
 }

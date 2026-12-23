@@ -147,39 +147,49 @@ impl<const N: usize> MerkleTreeN<N> {
 
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
     pub fn open(&self, indices: &[usize]) -> Vec<[u8; N]> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.push(self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
+        octopus_open(self.leaves, &self.nodes, indices)
     }
 }
 
-/// Recompute the root of a tree over `N`-byte digests from sorted, strictly increasing
-/// `(index, leaf_digest)` pairs and deduplicated siblings; returns `None` on unsorted indices,
-/// out-of-range indices, or under/over-supplied siblings.
-pub fn root_from_opening_n<const N: usize>(
+/// The sibling frontier that opens the leaves `indices` (sorted, strictly increasing) of a
+/// heap-ordered tree: `nodes[1]` is the root, the children of `i` are `2i, 2i + 1`, leaf `j` is
+/// `nodes[leaves + j]`. Level by level from the leaves up, left to right, it holds the siblings a
+/// verifier cannot recompute from an opened partner.
+pub fn octopus_open<D: Copy>(leaves: usize, nodes: &[D], indices: &[usize]) -> Vec<D> {
+    debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
+    if leaves == 1 || indices.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut level: Vec<usize> = indices.iter().map(|&i| leaves + i).collect();
+    while level[0] > 1 {
+        let mut next = Vec::with_capacity(level.len());
+        let mut k = 0;
+        while k < level.len() {
+            let node = level[k];
+            if k + 1 < level.len() && level[k + 1] == node ^ 1 {
+                k += 2;
+            } else {
+                out.push(nodes[node ^ 1]);
+                k += 1;
+            }
+            next.push(node / 2);
+        }
+        level = next;
+    }
+    out
+}
+
+/// The root of a tree of height `height` from `(index, leaf digest)` pairs and the siblings
+/// [`octopus_open`] gives. `hash_parent(level, index, left, right)` is the node `index` (`0`
+/// leftmost) at `level` above the leaves (`1` for their parents). `None` on an empty, unsorted or
+/// out-of-range index set and on missing or surplus siblings.
+pub fn octopus_root_from_opening<D: Copy>(
     height: usize,
-    leaves: &[(usize, [u8; N])],
-    siblings: &[[u8; N]],
-) -> Option<[u8; N]> {
+    leaves: &[(usize, D)],
+    siblings: &[D],
+    hash_parent: impl Fn(u32, u64, &D, &D) -> D,
+) -> Option<D> {
     if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
         return None;
     }
@@ -189,9 +199,11 @@ pub fn root_from_opening_n<const N: usize>(
     if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
         return None;
     }
-    let mut level: Vec<(usize, [u8; N])> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
+    let mut level: Vec<(usize, D)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
     let mut sib = siblings.iter();
+    let mut cur_level = 1u32;
     while level[0].0 > 1 {
+        let half = 1usize << (height - cur_level as usize);
         let mut next = Vec::with_capacity(level.len());
         let mut k = 0;
         while k < level.len() {
@@ -204,11 +216,22 @@ pub fn root_from_opening_n<const N: usize>(
                 let s = *sib.next()?;
                 if node & 1 == 0 { (digest, s) } else { (s, digest) }
             };
-            next.push((node / 2, hash_node_n(&left, &right)));
+            let parent = node / 2;
+            next.push((parent, hash_parent(cur_level, (parent - half) as u64, &left, &right)));
         }
         level = next;
+        cur_level += 1;
     }
     sib.next().is_none().then_some(level[0].1)
+}
+
+/// [`octopus_root_from_opening`] of a [`MerkleTreeN`].
+pub fn root_from_opening_n<const N: usize>(
+    height: usize,
+    leaves: &[(usize, [u8; N])],
+    siblings: &[[u8; N]],
+) -> Option<[u8; N]> {
+    octopus_root_from_opening(height, leaves, siblings, |_, _, left, right| hash_node_n(left, right))
 }
 
 /// [`root_from_opening_n`] over 50-byte digests.
@@ -317,70 +340,20 @@ impl SaltedMerkleTree {
 
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
     pub fn open(&self, indices: &[usize]) -> Vec<Digest32> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.push(self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
+        octopus_open(self.leaves, &self.nodes, indices)
     }
 }
 
-/// Recompute the 32-byte salted Merkle root from sorted, strictly increasing `(index, leaf_digest)`
-/// pairs and deduplicated siblings; returns `None` on unsorted/out-of-range indices or
-/// under/over-supplied siblings.
+/// [`octopus_root_from_opening`] of a [`SaltedMerkleTree`], whose nodes hash their heap index.
 pub fn salted_root_from_opening(
     salt: &[u8; 32],
     height: usize,
     leaves: &[(usize, Digest32)],
     siblings: &[Digest32],
 ) -> Option<Digest32> {
-    if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return None;
-    }
-    if height == 0 {
-        return (leaves.len() == 1 && leaves[0].0 == 0 && siblings.is_empty()).then_some(leaves[0].1);
-    }
-    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
-        return None;
-    }
-    let mut level: Vec<(usize, Digest32)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
-    let mut sib = siblings.iter();
-    while level[0].0 > 1 {
-        let mut next = Vec::with_capacity(level.len());
-        let mut k = 0;
-        while k < level.len() {
-            let (node, digest) = level[k];
-            let (left, right) = if k + 1 < level.len() && level[k + 1].0 == node ^ 1 {
-                k += 2;
-                (digest, level[k - 1].1)
-            } else {
-                k += 1;
-                let s = *sib.next()?;
-                if node & 1 == 0 { (digest, s) } else { (s, digest) }
-            };
-            let parent = node / 2;
-            next.push((parent, hash_salted_node(salt, parent as u64, &left, &right)));
-        }
-        level = next;
-    }
-    sib.next().is_none().then_some(level[0].1)
+    octopus_root_from_opening(height, leaves, siblings, |level, index, left, right| {
+        hash_salted_node(salt, (1u64 << (height - level as usize)) + index, left, right)
+    })
 }
 
 #[cfg(test)]

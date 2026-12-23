@@ -74,23 +74,26 @@ fixture.
 | Sparse RAM leaf | 22 | 223 | 103 | 3,493 |
 | Sparse RAM predecessor | 28 | 719 | 115 | 9,750 |
 
-## Shared ragged gate and per-region inner checks
+## The regions batch: one outer and one inner check
 
-The second SemVM run has k active regions. The [emitted ragged
+A child's first run is its regions batch over k regions, the entry's rows
+region zero. The [emitted ragged
 book](../../panzk/lean/PanZk/Zkvm/FpRagged.lean) derives the following
-global zero-check ordinals from k. Ordinals start at zero.
+global zero-check ordinals from k. Ordinals start at zero. W and N are the
+rounds of the two shared sum-checks, w_m and n_m region m's own variables,
+r and ρ the two points.
 
-| Equation | Ordinal | Per-region factor |
+| Equation | Ordinal | What it states of region m |
 |---|---:|---|
-| Outer | 4 | α^m eq(τ,r) ∏_{j=w_m}^{W−1}(1+r_j) |
-| Inner m | 5+m | A_m + γ B_m + γ² C_m plus constant term |
-| Seal opening m | 5+k+2m | e A_m + z_m plus auxiliary mask |
-| Seal tie m | 6+k+2m | z_m B_m + e P_m + X_m |
+| Outer | 0 | α^m eq(τ,r) ∏_{j=w_m}^{W−1}(1+r_j) times A_m B_m + C_m |
+| Inner, claim | 1 | γ^{3m} (A_m + γ B_m + γ² C_m plus constant term) |
+| Inner, end | 1 | γ^{3m} ∏_{j=n_m}^{N−1}(1+ρ_j) times the segment value and its wiring at the first n_m coordinates of ρ |
+| Seal opening m | 2+2m | e A_m + z_m plus auxiliary mask |
+| Seal tie m | 3+2m | z_m B_m + e P_m + X_m |
 
-The next family starts at 5+3k. The segment coefficient combines the
-inner equation at λ^(5+m) with λ^q ∏ρ γ_batch^(1+m). The latter term
-comes from ClaimBatch's reuse of the same segment pad. Entry consumes
-the first claim, so the first ragged region uses γ_batch to power one.
+The next family starts at 2+2k. The segment coefficient combines the
+inner equation at λ with λ^q ∏ρ_batch γ_batch^m. The latter term
+comes from ClaimBatch's reuse of the same segment pad.
 The fixture compares the residual of the ragged checks alone. Adding the
 batch's residual again here would double count it.
 
@@ -98,17 +101,20 @@ batch's residual again here would double count it.
 handles product deltas and cubic and quadratic pullbacks. Each reverse
 round advances three independent cursors over native sends, field draws
 and consecutive logical bank coefficients. No padded dense zero table is
-needed for a short region. The varying region widths determine where
-each walk stops. The last draw, send and maximum width must agree with
-the shared header.
+needed for a short region. Both walks run once, over the longest region;
+a shorter region enters by its suffix selector. The greatest region
+dimensions must be the shared header's two round counts.
 
 The [Rust differential](../../panzk/crates/panzk-zkvm/src/fp_ragged.rs)
-runs alongside the entry check under `DWW_FP_BANK=1`. It compares the
+runs under `DWW_FP_BANK=1` on each child the test build records. It compares the
 selected slot limbs with the complete native PCS WordClaim, including
 implicit zero coefficients, then executes the emitted verifier and
 compares the aggregate scalar after removing all other coprocessors.
 These are arithmetic checks on the real child tapes, outside the
-registered recursive relation.
+registered recursive relation. A run over K regions has 3 W + 4 K + 2 N sends
+and K products. The slot counts below were measured on the shapes of early
+December, when the entry was a run of its own and every region had an inner
+sum-check.
 
 | Child | k | Ragged slots | Entry + batch + ragged | Total slots |
 |---|---:|---:|---:|---:|
@@ -128,12 +134,12 @@ the same final bank and opening.
 
 ### Local duplex boundary
 
-The ragged book replays the native duplex starting from entry's last
-seal state and five pending opened words. It absorbs run one and k,
+The ragged book replays the native duplex starting from the statement's
+last state and the words it leaves pending. It absorbs run zero and k,
 reads τ and α across the full 17-word rate, and squeezes again after
 each of the W 15-word cubic messages. It consumes all region finals
-before γ, then each ten-word quadratic message with the previous
-segment send preceding the next region. The final segment send and
+before γ, then each ten-word quadratic message of the one inner
+sum-check. The segment values, one a region, and
 both product and cross blocks precede the seal challenge. A separate
 copy of the native verifier aligns after all opened values to give the
 closing state for this comparison.

@@ -3,6 +3,7 @@ import PanZk.Solana.Blake3
 import PanZk.Solana.BankSlab
 import PanZk.Passkey.Sha256
 import Solana.Bank
+import Dsig.Prelude.CollisionIn
 
 /-!
 # The consensus half of a proof of Solana
@@ -33,12 +34,12 @@ here a change table is any table of the right shape; that the transactions of th
 is what the transaction leaves prove (`PanZk.Solana.Effect`, joined by `PanZk.Solana.run_net`).
 
 **What a receipt means (`chain_binds`).** Two chains of the same length from the same checkpoint
-to the same final bank hash remove and add exactly the same account images at every bank, or one
-of them exhibits an explicit SHA-256 collision, or an explicit short relation in the lattice
-(`Bank.RelationFound`: coefficients in `[-2, 2]` on distinct images summing to zero in every
-coordinate). No property of the hash functions is assumed; the failure cases are the exact
-objects whose existence their security rules out. So a receipt ending at the bank hash that
-consensus finalized speaks for the chain's real account changes.
+to the same final bank hash remove and add exactly the same account images at every bank, or two
+SHA-256 inputs hashed along the two receipts collide (`receiptInputs`), or an explicit short
+relation in the lattice (`Bank.RelationFound`: coefficients in `[-2, 2]` on distinct images
+summing to zero in every coordinate) is exhibited. No property of the hash functions is assumed;
+the failure cases are the exact objects whose existence their security rules out. So a receipt
+ending at the bank hash that consensus finalized speaks for the chain's real account changes.
 
 **Finality** is `Solana.Consensus`: which bank hash a slot finalizes, under
 each of Solana's consensus regimes (tower votes, Alpenglow certificates, and the hash-based votes
@@ -112,17 +113,82 @@ structure Checkpoint where
   bank : Bytes
   slot : Nat
 
+/-- The checkpoint's lattice vector, opened inside the proof against the trusted hash with
+32-byte inner hash `inner`. -/
+def OpensWith (cp : Checkpoint) (inner : Bytes) (s : State) : Prop :=
+  s.hash = cp.bank ∧ inner.length = 32 ∧ cp.bank = sha256 (inner ++ serialize s.raw)
+
+theorem OpensWith.of_raw (inner : Bytes) (h : inner.length = 32) (r : Raw) (slot : Nat) :
+    OpensWith ⟨sha256 (inner ++ serialize r), slot⟩ inner ⟨sha256 (inner ++ serialize r), r⟩ :=
+  ⟨rfl, h, rfl⟩
+
 /-- The checkpoint's lattice vector, opened inside the proof against the trusted hash: some
 32-byte inner hash and this vector hash to it. -/
 def Opens (cp : Checkpoint) (s : State) : Prop :=
   s.hash = cp.bank ∧ ∃ inner : Bytes, inner.length = 32 ∧ cp.bank = sha256 (inner ++ serialize s.raw)
 
+theorem OpensWith.opens {cp : Checkpoint} {inner : Bytes} {s : State} (h : OpensWith cp inner s) :
+    Opens cp s := ⟨h.1, inner, h.2⟩
+
+/-- The deterministic child state of a bank step. -/
+def stepState (p : State) (b : Block) : State :=
+  let r := advance p.raw b.changes
+  ⟨bankHash p.hash b.signatures b.last r, r⟩
+
+/-- The state reached from `s0` by applying `bs`. -/
+def chainState : State → List Block → State
+  | s0, [] => s0
+  | s0, b :: bs => chainState (stepState s0 b) bs
+
+theorem chainState_append (s0 : State) : ∀ (bs bs' : List Block),
+    chainState s0 (bs ++ bs') = chainState (chainState s0 bs) bs'
+  | [], _ => rfl
+  | b :: bs, bs' => chainState_append (stepState s0 b) bs bs'
+
+theorem step_eq_stepState {p c : State} {b : Block} (h : Step p b c) : c = stepState p b := by
+  cases c
+  obtain ⟨_, _, hr, hh⟩ := h
+  simp only at hr hh
+  subst hr
+  simp only [stepState, hh]
+
+theorem chain_eq_chainState {s0 t : State} {bs : List Block} (h : Chain s0 bs t) :
+    t = chainState s0 bs := by
+  induction h with
+  | nil => rfl
+  | snoc _ st ih => rw [chainState_append, ← ih, chainState, chainState, step_eq_stepState st]
+
+/-- The two SHA-256 inputs (inner and outer) hashed by one bank step from `p` with block `b`. -/
+def stepInputs (p : State) (b : Block) : List Bytes :=
+  let inner := p.hash ++ le64 b.signatures ++ b.last
+  [inner, sha256 inner ++ serialize (advance p.raw b.changes)]
+
+/-- Every SHA-256 input hashed along the bank chain from `s0` through `bs`. -/
+def chainInputs : State → List Block → List Bytes
+  | _, [] => []
+  | p, b :: bs => stepInputs p b ++ chainInputs (stepState p b) bs
+
+theorem chainInputs_append (s0 : State) : ∀ (bs bs' : List Block),
+    chainInputs s0 (bs ++ bs') = chainInputs s0 bs ++ chainInputs (chainState s0 bs) bs'
+  | [], _ => by simp [chainInputs, chainState]
+  | b :: bs, bs' => by
+    simp only [List.cons_append, chainInputs, chainState, List.append_assoc]
+    rw [chainInputs_append (stepState s0 b) bs bs']
+
+/-- Every SHA-256 input hashed by a chain receipt opened with `inner` at `s0`. -/
+def receiptInputs (inner : Bytes) (s0 : State) (bs : List Block) : List Bytes :=
+  (inner ++ serialize s0.raw) :: chainInputs s0 bs
+
+/-- The relation a chain receipt certifies, naming its checkpoint opening `(inner, s0)`. -/
+def ReceiptWith (cp : Checkpoint) (inner : Bytes) (s0 : State) (blocks : List Block) (target : Bytes) : Prop :=
+  OpensWith cp inner s0 ∧ ∃ s, Chain s0 blocks s ∧ s.hash = target
+
+theorem ReceiptWith.nil {cp : Checkpoint} {inner : Bytes} {s0 : State} (o : OpensWith cp inner s0) :
+    ReceiptWith cp inner s0 [] s0.hash := ⟨o, s0, .nil s0, rfl⟩
+
 /-- The relation a chain receipt certifies. -/
 def Receipt (cp : Checkpoint) (blocks : List Block) (target : Bytes) : Prop :=
   ∃ s0 s, Opens cp s0 ∧ Chain s0 blocks s ∧ s.hash = target
-
-/-- An explicit SHA-256 collision. -/
-def Collision : Prop := ∃ x y : Bytes, x ≠ y ∧ sha256 x = sha256 y
 
 /-- An explicit short lattice relation between two change tables (see `Bank.RelationFound`). -/
 def Relation (cs ds : List Change) : Prop :=
@@ -154,18 +220,18 @@ theorem serialize_injective {r r' : Raw} (h : serialize r = serialize r') : r = 
   exact Fin.ext (by omega)
 
 /-- Equal hashes of two `prefix ‖ vector` preimages with prefixes of equal length: equal
-prefixes and vectors, or a collision. -/
+prefixes and vectors, or the two preimages collide under SHA-256. -/
 theorem open_binds {a a' : Bytes} {r r' : Raw} (len : a.length = a'.length)
     (eq : sha256 (a ++ serialize r) = sha256 (a' ++ serialize r')) :
-    (a = a' ∧ r = r') ∨ Collision := by
+    (a = a' ∧ r = r') ∨ Dsig.CollisionIn sha256 [a ++ serialize r, a' ++ serialize r'] := by
   by_cases same : a ++ serialize r = a' ++ serialize r'
   · obtain ⟨x, y⟩ := List.append_inj same len
     exact .inl ⟨x, serialize_injective y⟩
-  · exact .inr ⟨_, _, same, eq⟩
+  · exact .inr (Dsig.CollisionIn.intro (by simp) (by simp) same eq)
 
 theorem inner_binds {p p' l l' : Bytes} {s s' : UInt64} (hp : p.length = p'.length)
     (eq : sha256 (p ++ le64 s ++ l) = sha256 (p' ++ le64 s' ++ l')) :
-    (p = p' ∧ s = s' ∧ l = l') ∨ Collision := by
+    (p = p' ∧ s = s' ∧ l = l') ∨ Dsig.CollisionIn sha256 [p ++ le64 s ++ l, p' ++ le64 s' ++ l'] := by
   by_cases same : p ++ le64 s ++ l = p' ++ le64 s' ++ l'
   · have h8 : (p ++ le64 s).length = (p' ++ le64 s').length := by
       simp [le64, hp]
@@ -174,7 +240,7 @@ theorem inner_binds {p p' l l' : Bytes} {s s' : UInt64} (hp : p.length = p'.leng
     have sig : s = s' := UInt64.toNat_inj.1
       (PanZk.Solana.leBytes_injective 8 _ _ s.toNat_lt s'.toNat_lt y)
     exact .inl ⟨x, sig, back⟩
-  · exact .inr ⟨_, _, same, eq⟩
+  · exact .inr (Dsig.CollisionIn.intro (by simp) (by simp) same eq)
 
 theorem step_hash_length {p c : State} {b : Block} (h : Step p b c) : c.hash.length = 32 := by
   rw [h.hash, bankHash, sha256_length]
@@ -201,39 +267,53 @@ def Same (b b' : Block) : Prop :=
 /-- **A chain receipt binds every bank's change table.** Two chains of equal length from
 openings of the same checkpoint that end at the same bank hash agree on the final vector and,
 at every bank, on the images it removes and adds, its signature count and its last blockhash,
-unless a SHA-256 collision or a lattice relation between the two tables of some bank is
-exhibited. -/
-theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block}
-    (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s) (hc' : Chain s0' bs' s')
+unless two SHA-256 inputs hashed along the two receipts collide or a lattice relation between
+the two tables of some bank is exhibited. -/
+theorem chain_binds {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' s s' : State}
+    {bs bs' : List Block} (o : OpensWith cp inner s0) (o' : OpensWith cp inner' s0')
+    (hc : Chain s0 bs s) (hc' : Chain s0' bs' s')
     (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
     (s.raw = s'.raw ∧ ∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' → Same b b') ∨
-      Collision ∨
+      Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ receiptInputs inner' s0' bs') ∨
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes := by
   induction hc generalizing bs' s' with
   | nil =>
     cases hc' with
     | nil =>
-      obtain ⟨_, inner, il, hi⟩ := o
-      obtain ⟨_, inner', il', hi'⟩ := o'
+      obtain ⟨_, il, hi⟩ := o
+      obtain ⟨_, il', hi'⟩ := o'
       rcases open_binds (il.trans il'.symm) (hi.symm.trans hi') with ⟨_, r⟩ | c
       · exact .inl ⟨r, fun k b _ hb => by simp at hb⟩
-      · exact .inr (.inl c)
+      · refine .inr (.inl (c.mono fun q hq => ?_))
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+        simp only [receiptInputs]
+        rcases hq with rfl | rfl
+        · exact List.mem_append_left _ List.mem_cons_self
+        · exact List.mem_append_right _ List.mem_cons_self
     | snoc _ _ => simp at len
   | @snoc m t bs b pre step ih =>
     cases hc' with
     | nil => simp at len
     | @snoc m' t' bs'' b' pre' step' =>
       have len' : bs.length = bs''.length := by simpa using len
+      have hm : m = chainState s0 bs := chain_eq_chainState pre
+      have hm' : m' = chainState s0' bs'' := chain_eq_chainState pre'
+      have hri : receiptInputs inner s0 (bs ++ [b]) =
+          receiptInputs inner s0 bs ++ stepInputs m b := by
+        simp [receiptInputs, chainInputs_append, chainInputs, hm]
+      have hri' : receiptInputs inner' s0' (bs'' ++ [b']) =
+          receiptInputs inner' s0' bs'' ++ stepInputs m' b' := by
+        simp [receiptInputs, chainInputs_append, chainInputs, hm']
       rw [step.hash, step'.hash, bankHash, bankHash] at eq
-      rcases open_binds (by rw [sha256_length, sha256_length]) eq with ⟨inner, raw⟩ | c
+      rcases open_binds (by rw [sha256_length, sha256_length]) eq with ⟨hinner, raw⟩ | c
       · have mlen : m.hash.length = m'.hash.length := by
           have a (st x : State) (y : List Block) (h : Chain st y x) (o : Opens cp st) :
               x.hash.length = 32 := by
             cases h with
             | nil => rw [o.1]; obtain ⟨_, i, _, hb⟩ := o; rw [hb, sha256_length]
             | snoc _ st => exact step_hash_length st
-          rw [a _ m bs pre o, a _ m' bs'' pre' o']
-        rcases inner_binds mlen inner with ⟨hp, hsig, hlast⟩ | c
+          rw [a _ m bs pre o.opens, a _ m' bs'' pre' o'.opens]
+        rcases inner_binds mlen hinner with ⟨hp, hsig, hlast⟩ | c
         · rcases ih pre' len' hp with ⟨mr, earlier⟩ | c | ⟨k, x, y, hx, hy, rel⟩
           · have adv : SignedDifference.advance (rawInt m.raw) (delta b.changes) L =
                 SignedDifference.advance (rawInt m.raw) (delta b'.changes) L := by
@@ -256,13 +336,27 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
                 rw [List.getElem?_append_left (len' ▸ lt)] at hy
                 exact earlier k x y hx hy
             · refine .inr (.inr ⟨bs.length, b, b', by simp, by rw [len']; simp, rel⟩)
-          · exact .inr (.inl c)
+          · refine .inr (.inl (c.mono fun q hq => ?_))
+            rw [hri, hri']
+            rcases List.mem_append.1 hq with hq | hq
+            · exact List.mem_append_left _ (List.mem_append_left _ hq)
+            · exact List.mem_append_right _ (List.mem_append_left _ hq)
           · have lt : k < bs.length := by
               have := (List.getElem?_eq_some_iff.1 hx).1; omega
             refine .inr (.inr ⟨k, x, y, ?_, ?_, rel⟩)
             · rw [List.getElem?_append_left lt]; exact hx
             · rw [List.getElem?_append_left (len' ▸ lt)]; exact hy
-        · exact .inr (.inl c)
-      · exact .inr (.inl c)
+        · refine .inr (.inl (c.mono fun q hq => ?_))
+          rw [hri, hri']
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+          rcases hq with rfl | rfl
+          · exact List.mem_append_left _ (List.mem_append_right _ (by simp [stepInputs]))
+          · exact List.mem_append_right _ (List.mem_append_right _ (by simp [stepInputs]))
+      · refine .inr (.inl (c.mono fun q hq => ?_))
+        rw [hri, hri', step.raw, step'.raw] at *
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+        rcases hq with rfl | rfl
+        · exact List.mem_append_left _ (List.mem_append_right _ (by simp [stepInputs]))
+        · exact List.mem_append_right _ (List.mem_append_right _ (by simp [stepInputs]))
 
 end Solana.Chain

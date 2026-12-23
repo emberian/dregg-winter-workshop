@@ -24,18 +24,21 @@ export type Network = {
   bridge: string; vault: string; chain: string; instance: string; anchor: string;
   /** Where the ledger runs Solana programs: what its messages are known by, and the programs, each fixed for good at its address on L1. */
   solana: string | null; programs: string[];
+  /** Whether L1 checks the ledger's signatures inside a proof, which reads one-time keys and no others. */
+  oneTime: boolean;
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
   if (!n || typeof n !== "object" || typeof n.name !== "string" || !n.name.trim() || n.name.length > 64) throw new Error("A network has a name.");
   const of = (x: unknown, bytes: number) => typeof x === "string" && x.length === 2 * bytes && /^[0-9a-f]+$/.test(x);
   for (const [k, bytes] of Object.entries(SHAPE)) if (!of(n[k], bytes)) throw new Error(k + " is not " + bytes + " bytes in hex.");
-  const solana = n.solana ?? null, programs = n.programs ?? [];
+  const solana = n.solana ?? null, programs = n.programs ?? [], oneTime = n.oneTime ?? false;
+  if (typeof oneTime !== "boolean") throw new Error("oneTime is not true or false.");
   if (solana !== null && !of(solana, 50)) throw new Error("solana is not 50 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
-  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs } as Network;
+  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -45,6 +48,7 @@ export type PageRequest =
   | { method: "sign"; account: string; chain?: string; request: Record<string, unknown> }
   | { method: "verifyZodaLight"; package: string }
   | { method: "verifyRecovery"; recovery: Record<string, unknown> }
+  | { method: "oneTimeKey" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
   | { method: "requestDisclosure"; about: DisclosureRequest };
@@ -64,6 +68,11 @@ export type DisclosureRequest = { challenge: string; expires: string; scope: str
   candidates: { record: Record<string, unknown>; innocence?: Innocence }[] };
 export type Choice = { commitment: string; innocence: boolean; opening: boolean };
 type Found = { commitment: string; leafIndex: string; asset: string; amount: string; salt: string; ownerRoot: string };
+
+/** One-time keys that signed: of `account`, the key `nonce`, on `digest`. */
+type Use = { account: string; nonce: string; digest: string };
+/** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
+const A_KEY = 2;
 
 const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
@@ -193,6 +202,8 @@ export class Wallet {
     if (r.method === "disconnect") return this.forget(origin);
     if (!connected) throw new Error("Connect this site first.");
     switch (r.method) {
+      // As public as the address: anybody sees what an account of the ledger is under.
+      case "oneTimeKey": await this.#unlocked(origin); return this.oneTimeKey();
       case "verifyZodaLight": {
         const pinned = (await this.network())?.anchor;
         if (!pinned) throw new Error("No committee is pinned in the wallet's settings.");
@@ -240,9 +251,38 @@ export class Wallet {
       const shown = await this.ask<string>("intent", { origin, review, network: name, proves }, undefined, proves ? work : undefined);
       if (review.refused !== null) throw new Error("Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
+      const update = request.update as Record<string, unknown> | undefined;
+      // Where it goes now. The batch may have moved on while the user read.
+      if (update) update.slot = await this.#slot();
       const signed = this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } }), job = this.core.takeJob();
+      if (update) await this.#count(signed.uses as Use[]);
       return job ? { ...signed, spend: hex(await this.prove(job)) } : signed;
     } finally { done(); }
+  }
+
+  /** What the wallet's account is under where the ledger takes one-time keys. */
+  async oneTimeKey(): Promise<string> { return this.core.call<string>("oneTimeKey"); }
+
+  async #slot(): Promise<string> {
+    const n = await this.network();
+    if (!n) throw new Error("No network is pinned.");
+    return (await new Node(n.sequencer).next()).slot;
+  }
+
+  /** Keep what the keys signed, before anybody is given it. A key that has signed all it may signs nothing else. */
+  #count(uses: readonly Use[]): Promise<void> {
+    return this.#write(async () => {
+      const vault = (await this.network())?.vault ?? "", all = (await this.store.get("oneTime") ?? {}) as Record<string, Record<string, string[]>>;
+      for (const { account, nonce, digest } of uses) {
+        const of = all[vault + "/" + account] ??= {}, on = of[nonce] ??= [];
+        if (Object.keys(of).some(n => BigInt(n) > BigInt(nonce))) throw new Error("The node shows an older state of the account than the wallet has signed for. Nothing was signed.");
+        if (on.includes(digest)) continue;
+        if (on.length >= A_KEY) throw new Error("The account's next one-time key has signed " + A_KEY + " updates that no batch took. It signs no other. Nothing was signed.");
+        on.push(digest);
+        for (const n of Object.keys(of)) if (BigInt(n) + 4n < BigInt(nonce)) delete of[n];
+      }
+      await this.store.set("oneTime", all);
+    });
   }
 
   async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }

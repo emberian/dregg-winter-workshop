@@ -5,9 +5,10 @@
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
 //! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it.
-//! * `last-proof-wired sample K USED DIR`: the circuit the tests and timings prove, with `USED` rows of `2^K`, as those two files.
+//! * `last-proof-wired sample K USED DIR [hashed]`: the circuit the tests and timings prove, with `USED` gates of `2^K` rows, as those two files; `hashed`, the one
+//!   whose streams are hashed in its rows.
 
-use dsig_lastproof::circuit::{Circuit, read_streams, sample, streams_bytes};
+use dsig_lastproof::circuit::{Circuit, read_streams, sample, sample_hashed, streams_bytes};
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove_in, statement_bytes};
 use std::path::Path;
@@ -23,9 +24,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn run(args: &[&str]) -> Result<(), String> {
-    if let ["sample", k, used, dir] = args {
+    if let ["sample", k, used, dir, hashed @ ..] = args {
         let number = |s: &str| s.parse::<usize>().map_err(|e| format!("{s}: {e}"));
-        let (circuit, streams) = sample(number(k)?, number(used)?);
+        let of = match hashed {
+            [] => sample,
+            ["hashed"] => sample_hashed,
+            _ => return Err("sample K USED DIR [hashed]".into()),
+        };
+        let (circuit, streams) = of(number(k)?, number(used)?);
         write(&Path::new(dir).join("lastproof.rows"), &circuit.bytes())?;
         return write(&Path::new(dir).join("streams.bin"), &streams_bytes(&streams));
     }
@@ -34,11 +40,11 @@ fn run(args: &[&str]) -> Result<(), String> {
         let circuit = Circuit::read(&read(&dir.join("lastproof.rows"))?)?;
         let (table, statement) = circuit.fill(&read_streams(&read(&dir.join("streams.bin"))?)?)?;
         let used = table.iter().filter(|d| **d != 0).count();
-        println!("{} rows of 2^{} hold; {used} of {} cells are not zero; the statement {statement:x?}", circuit.gates.len(), circuit.k, table.len());
+        println!("{} gates of 2^{} rows hold; {used} of {} cells are not zero; the statement {statement:x?}", circuit.gates.len(), circuit.k, table.len());
         return Ok(());
     }
     let [what @ ("cap" | "prove"), plan, dir] = args else {
-        return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR".into());
+        return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR [hashed]".into());
     };
     let dir = Path::new(dir);
     let plan = String::from_utf8(read(Path::new(plan))?).ok().and_then(|t| Plan::read(&t)).ok_or("not a plan")?;
@@ -55,11 +61,12 @@ fn run(args: &[&str]) -> Result<(), String> {
     part("the rows' values and the table", start.elapsed().as_secs_f64());
     let proof = prove_in(&key, &table, &statement, &mut |name, seconds| part(name, seconds), &|drawn| drawn.sort());
     println!(
-        "{:8.3} s  in all, {} threads; {} B of proof for {} rows of 2^{}",
+        "{:8.3} s  in all, {} threads; {} B of proof for {} gates and {} rows that hash of 2^{}",
         start.elapsed().as_secs_f64(),
         rayon::current_num_threads(),
         proof.len(),
         key.circuit.gates.len(),
+        key.circuit.hashing.rows,
         key.plan.k
     );
     write(&dir.join("lastproof.statement"), &statement_bytes(&statement))?;

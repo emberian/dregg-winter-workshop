@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch's proof as the last proof takes it in.
+//!
+//! The last proof's table says that a verifier accepts a transparent proof, and hashes that proof's transcript and trees itself, so
+//! the proof is made with the hash the table has rows for: the word duplex ([`dsig_binfield::BinTranscript::new`]) and
+//! `TurboSHAKE256` trees, both one `Keccak-p[1600, 12]` a block. A table is of one circuit, so what is hashed has to be a function of
+//! the opening's shape: the trees are opened by canopies and paths ([`OpeningEncoding::CanopyPaths`]), each query alone.
+//!
+//! [`LastWireProof::streams`] is the proof as the words the table holds, and [`Schedule`] says which call of the hash each word is of.
+//! [`Room::last_wire_files`] is what the Lean emitter reads of a room: the shape of these proofs, so that the programs it writes are
+//! of this proof's header. An [`super::l1::L1Proof`] is the same run proved for a program on L1 that hashes with Keccak-256.
+
+use std::fmt::Write as _;
+
+use dsig_binfield::merkle::BinMerkleHash;
+use dsig_binfield::pcs::{OpenedCounts, OpenedFibers, OpeningEncoding, TreeOpening};
+use dsig_binfield::{BinDigest, BinExt192, BinPcsParams, BinTarget, ChallengeField};
+use dsig_field::binmerkle::bin_leaf_addr;
+use dsig_field::duplex::DUPLEX_RATE;
+use dsig_solana_wire::semvm::key;
+
+use super::fold::shape_files_of;
+use super::l1::Room;
+use super::{Batch, Ledger, StepError, step_book};
+use crate::sem_vm::{SemBinPcsPolicy, SemExecution, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, TableOpening};
+use crate::transparent_child::{RunCursor, TransparentChild, TransparentChildTrace};
+
+type E = BinExt192;
+
+/// The opening of a proof for the last proof, at [`BinTarget::Common128`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastOpening {
+    pub shape: TableOpening,
+    /// [`OpeningEncoding::CanopyPaths`] for a table. A merged opening hashes less, and how much depends on the places drawn.
+    pub encoding: OpeningEncoding,
+}
+
+impl LastOpening {
+    pub const fn paths(shape: TableOpening) -> Self {
+        Self { shape, encoding: OpeningEncoding::CanopyPaths }
+    }
+
+    pub fn policy(&self) -> SemBinPcsPolicy<E> {
+        SemBinPcsPolicy::table(BinTarget::Common128, self.shape).with_encoding(self.encoding).over()
+    }
+}
+
+/// A run proved for the last proof.
+#[derive(Clone, Debug)]
+pub struct LastWireProof {
+    /// The book the run is of.
+    pub program: &'static SemVmProgram,
+    pub statement: SemVmStatement,
+    pub proof: SemVmBinPcsProof<E>,
+    pub opening: LastOpening,
+}
+
+impl Batch {
+    /// Close the batch with a proof for the last proof in a room of the counts `room`, and the ledger after it.
+    pub fn prove_last_wire(self, opening: LastOpening, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(LastWireProof, Ledger), StepError> {
+        Ok((LastWireProof::of(step_book(), self.run()?, opening, room, entropy)?, self.ledger))
+    }
+}
+
+impl Room {
+    /// What the Lean emitter reads of the room's proofs under `opening`, `(name, text)`: the files of [`Room::shape_files`], of a proof
+    /// with this opening, and `trees.txt` ([`Schedule::text`]).
+    pub fn last_wire_files(&self, opening: LastOpening) -> Result<Vec<(&'static str, String)>, StepError> {
+        let exec = self.full()?.run()?;
+        let counts = SemTileCounts::of(&exec);
+        Ok(LastWireProof::of(step_book(), exec, opening, &counts, [0; 32])?.files()?)
+    }
+}
+
+/// A block or more that a tree's sponge absorbs, in the order the verifier hashes them ([`Schedule`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeCall {
+    /// A node above the canopy's: its children are two of the canopy's digests, which the proof gives, or the digests of the calls
+    /// `below` and `below + 1`.
+    Canopy { tree: usize, level: usize, index: usize, below: Option<usize> },
+    /// The fiber a query reads, `words` words, at level 0. After the first tree one symbol of it is what the query's fiber of the tree
+    /// before folds to: the one at the low bits of that fiber's place.
+    Leaf { query: usize, tree: usize, words: usize },
+    /// A step of a path: the digest of the call `below`, the call before, and a sibling the proof gives. The digest is the left child
+    /// where the bit `bit` of the query's drawn place is zero.
+    Node { query: usize, tree: usize, level: usize, below: usize, bit: usize },
+}
+
+/// A tree of the opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tree {
+    /// A query's leaf in it is the query's drawn place without its low `shift` bits.
+    pub shift: usize,
+    pub height: usize,
+    /// The depth of the canopy, whose node over a query's leaf is at the place's top `canopy` bits: the same in every tree that is as
+    /// high as its canopy is deep.
+    pub canopy: usize,
+    /// The words of a fiber.
+    pub fiber: usize,
+    /// Where the transcript absorbs its root.
+    pub root: usize,
+}
+
+/// What a verifier of proofs of one shape hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Schedule {
+    /// The duplex's calls: the words of the first stream each takes, at most 16, and whether it is drawn from. The `i`-th that is has
+    /// the words `17 i .. 17 i + 17` of the second stream.
+    pub duplex: Vec<(usize, bool)>,
+    /// Words of a digest.
+    pub digest: usize,
+    /// The places the queries draw: the first one's word of the second stream, which the others follow, and the bits of a place, the
+    /// word's low ones.
+    pub places: (usize, usize),
+    pub queries: usize,
+    pub trees: Vec<Tree>,
+    /// The third stream has of each its words and then its digest.
+    pub calls: Vec<TreeCall>,
+}
+
+impl TreeCall {
+    /// The words its sponge absorbs, the address among them.
+    pub fn words(&self, digest: usize) -> usize {
+        match self {
+            // The two children, the tree, the level and the index.
+            Self::Canopy { .. } | Self::Node { .. } => 2 * digest + 3,
+            // The fiber, and the tree and the index in one word.
+            Self::Leaf { words, .. } => words + 1,
+        }
+    }
+
+    /// The permutations its sponge takes: a block is 17 words and the last one has 16 at most, a word being left to the padding's end.
+    pub fn permutations(&self, digest: usize) -> usize {
+        self.words(digest) / DUPLEX_RATE + 1
+    }
+}
+
+/// The trees of an opening and the calls that check them, `roots` being where the transcript absorbs the trees' roots.
+fn tree_calls(p: &BinPcsParams, roots: &[usize]) -> (Vec<Tree>, Vec<TreeCall>) {
+    let heights = p.stage_leaf_bits();
+    let trees: Vec<Tree> = (0..heights.len())
+        .map(|s| Tree {
+            shift: heights[0] - heights[s],
+            height: heights[s],
+            canopy: p.canopy_depth(heights[s]),
+            fiber: (if s == 0 { 1 } else { E::WORDS }) << p.fold_schedule[s],
+            root: roots[s],
+        })
+        .collect();
+    let mut calls = Vec::new();
+    for (tree, t) in trees.iter().enumerate() {
+        for d in (0..t.canopy).rev() {
+            let below = (d + 1 < t.canopy).then(|| calls.len() - (2 << d));
+            calls.extend((0..1 << d).map(|index| TreeCall::Canopy { tree, level: t.height - d, index, below: below.map(|b| b + 2 * index) }));
+        }
+    }
+    for query in 0..p.queries {
+        for (tree, t) in trees.iter().enumerate() {
+            calls.push(TreeCall::Leaf { query, tree, words: t.fiber });
+            calls.extend((1..=t.height - t.canopy).scan(calls.len() - 1, |below, level| {
+                *below += 1;
+                Some(TreeCall::Node { query, tree, level, below: *below - 1, bit: t.shift + level - 1 })
+            }));
+        }
+    }
+    (trees, calls)
+}
+
+/// The words of a digest of `n` words.
+fn digest_words(d: &BinDigest, n: usize) -> impl Iterator<Item = u64> + '_ {
+    d.chunks_exact(8).take(n).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")))
+}
+
+/// The permutations of a proof's verifier, by what they are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Permutations {
+    /// The duplex's calls. One that takes words of two parts is of the first.
+    pub header: usize,
+    pub runs: usize,
+    pub claim_batch: usize,
+    pub opening: usize,
+    pub leaves: usize,
+    /// The nodes of the paths, or all of a merged opening's.
+    pub nodes: usize,
+    pub canopies: usize,
+}
+
+impl Permutations {
+    pub fn transcript(&self) -> usize {
+        self.header + self.runs + self.claim_batch + self.opening
+    }
+
+    pub fn trees(&self) -> usize {
+        self.leaves + self.nodes + self.canopies
+    }
+
+    pub fn total(&self) -> usize {
+        self.transcript() + self.trees()
+    }
+
+    /// The trees' under `p`. Of a merged opening, for what the proof opened.
+    pub fn of_trees(p: &BinPcsParams, opened: Option<&[OpenedCounts]>) -> Self {
+        let dw = p.digest_width().words();
+        let mut out = Self::default();
+        let (trees, calls) = tree_calls(p, &vec![0; p.fold_schedule.len()]);
+        if let Some(opened) = opened {
+            for (t, o) in trees.iter().zip(opened) {
+                out.leaves += o.fibers * TreeCall::Leaf { query: 0, tree: 0, words: t.fiber }.permutations(dw);
+                // Every node takes two digests and leaves one, and the last is the root.
+                out.nodes += o.fibers + o.siblings - 1;
+            }
+            return out;
+        }
+        for c in &calls {
+            let n = c.permutations(dw);
+            match c {
+                TreeCall::Canopy { .. } => out.canopies += n,
+                TreeCall::Leaf { .. } => out.leaves += n,
+                TreeCall::Node { .. } => out.nodes += n,
+            }
+        }
+        out
+    }
+}
+
+impl LastWireProof {
+    /// Prove the run `exec` of `program` in a room of the counts `room`.
+    pub fn of(program: &'static SemVmProgram, exec: SemExecution, opening: LastOpening, room: &SemTileCounts, entropy: [u8; 32]) -> Result<Self, SemVmError> {
+        let table = program.assemble_with_room(&exec, room)?;
+        let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(opening.policy(), entropy))?;
+        Ok(Self { program, statement: exec.statement, proof, opening })
+    }
+
+    /// The native verifier's check of the proof.
+    pub fn verify(&self) -> Result<(), SemVmError> {
+        self.program.verify(&self.statement, &self.proof, &self.opening.policy())
+    }
+
+    fn child(&self) -> TransparentChild<'static, E> {
+        TransparentChild { program: self.program, statement: self.statement.clone(), policy: self.opening.policy(), proof: self.proof.clone() }
+    }
+
+    /// What the native verifier does to the transcript: every word it absorbs, every block it is given to draw from, and its calls. It
+    /// accepts the proof.
+    pub fn transcript(&self) -> Result<TransparentChildTrace<E>, SemVmError> {
+        self.child().record()
+    }
+
+    /// The opening's parameters.
+    pub fn params(&self) -> Result<BinPcsParams, SemVmError> {
+        let child = self.child();
+        child.pcs_params(&child.layout()?)
+    }
+
+    /// What the proof's verifier hashes.
+    pub fn schedule(&self) -> Result<Schedule, SemVmError> {
+        self.schedule_of(&self.transcript()?)
+    }
+
+    fn schedule_of(&self, t: &TransparentChildTrace<E>) -> Result<Schedule, SemVmError> {
+        let bad = |what: &str| SemVmError::Opening(what.into());
+        if self.opening.encoding != OpeningEncoding::CanopyPaths {
+            return Err(bad("what a merged opening hashes is of the places drawn, not of its shape"));
+        }
+        let child = self.child();
+        let (p, dw) = (self.params()?, self.params()?.digest_width().words());
+        // The first root ends the header. Another follows the rounds of its stage: four values each, after the lanes'.
+        let header: usize = child.header_parts()?.iter().map(|part| part.1).sum();
+        let mut at = t.opening_start.absorbed + 64 * E::WORDS;
+        let mut roots = vec![header - dw];
+        for k in &p.fold_schedule[..p.fold_schedule.len() - 1] {
+            at += 4 * E::WORDS * k;
+            roots.push(at);
+            at += dw;
+        }
+        let given = [&self.proof.opening.commitment.root].into_iter().chain(&self.proof.opening.pcs.inner_roots);
+        if !roots.iter().zip(given).all(|(at, root)| t.absorbed[*at..*at + dw].iter().copied().eq(digest_words(root, dw))) {
+            return Err(bad("the transcript has the roots elsewhere"));
+        }
+        // A block for the two coins, one a round, and those of the places, whose first word is the grinding's.
+        let drawn = t.opening_start.squeeze_blocks + 1 + p.word_vars;
+        if t.squeezed.len() != drawn + (1 + p.queries).div_ceil(DUPLEX_RATE) {
+            return Err(bad("the transcript draws the places elsewhere"));
+        }
+        let (trees, calls) = tree_calls(&p, &roots);
+        Ok(Schedule { duplex: t.calls.clone(), digest: dw, places: (DUPLEX_RATE * drawn + 1, trees[0].height), queries: p.queries, trees, calls })
+    }
+
+    /// The third stream under `s`: the words of each call of the trees and its digest, from the proof and what its transcript draws. Every
+    /// path ends in the canopy and every canopy in its root.
+    fn opened(&self, t: &TransparentChildTrace<E>, s: &Schedule) -> Result<Vec<u64>, SemVmError> {
+        let refused = |what: String| SemVmError::Opening(what);
+        let (p, pcs, dw) = (self.params()?, &self.proof.opening.pcs, s.digest);
+        let hash = BinMerkleHash::turboshake(p.digest_width());
+        let coin = |block: usize, at: usize| E::from_words(&t.squeezed[block][at..at + E::WORDS].iter().map(|w| dsig_binfield::GF2_64(*w)).collect::<Vec<_>>());
+        let folds: Vec<(E, E)> = (0..p.total_folds()).map(|i| t.opening_start.squeeze_blocks + 1 + i).map(|b| (coin(b, 0), coin(b, E::WORDS))).collect();
+        let drawn: Vec<u64> = t.squeezed.iter().flatten().copied().collect();
+        let places: Vec<usize> = drawn[s.places.0..][..s.queries].iter().map(|w| (w & ((1 << s.places.1) - 1)) as usize).collect();
+        // Each query's fibers, the folded symbols in their places.
+        let subspaces = p.subspaces(p.word_vars + 1);
+        let fibers = places
+            .iter()
+            .enumerate()
+            .map(|(q, place)| {
+                let one: Vec<TreeOpening<E>> = pcs
+                    .openings
+                    .iter()
+                    .map(|o| {
+                        let (base, ext) = (o.base_fibers.len() / s.queries, o.ext_fibers.len() / s.queries);
+                        TreeOpening { base_fibers: o.base_fibers[q * base..][..base].to_vec(), ext_fibers: o.ext_fibers[q * ext..][..ext].to_vec(), siblings: Vec::new() }
+                    })
+                    .collect();
+                OpenedFibers::rebuild_openings(&p, &one, vec![*place], &folds, &subspaces).map_err(|e| refused(format!("query {q}: {e:?}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::new();
+        let mut digests: Vec<BinDigest> = Vec::with_capacity(s.calls.len());
+        for c in &s.calls {
+            let node = |tree: usize, level: usize, index: usize, l: &BinDigest, r: &BinDigest| {
+                let words: Vec<u64> = digest_words(l, dw).chain(digest_words(r, dw)).chain([tree as u64, level as u64, index as u64]).collect();
+                (words, hash.hash_node(tree as u64, level as u32, index as u64, l, r))
+            };
+            let (words, digest) = match *c {
+                TreeCall::Canopy { tree, level, index, below } => {
+                    let [l, r] = [0, 1].map(|i| below.map_or_else(|| &pcs.canopies[tree][2 * index + i], |b| &digests[b + i]));
+                    node(tree, level, index, l, r)
+                }
+                TreeCall::Leaf { query, tree, .. } => {
+                    let at = (places[query] >> s.trees[tree].shift) as u64;
+                    let (mut words, digest): (Vec<u64>, _) = if tree == 0 {
+                        let n = s.trees[0].fiber;
+                        let fiber = &pcs.openings[0].base_fibers[query * n..][..n];
+                        (fiber.iter().map(|x| x.0).collect(), hash.hash_field_leaf(0, at, fiber))
+                    } else {
+                        let fiber = &fibers[query].stages[tree].fibers;
+                        (fiber.iter().flat_map(|x| x.words().iter().map(|w| w.0)).collect(), hash.hash_field_leaf(tree as u64, at, fiber))
+                    };
+                    words.push(bin_leaf_addr(tree as u64, at));
+                    (words, digest)
+                }
+                TreeCall::Node { query, tree, level, below, bit } => {
+                    let steps = s.trees[tree].height - s.trees[tree].canopy;
+                    let sibling = &pcs.openings[tree].siblings[query * steps + level - 1];
+                    let [l, r] = if places[query] >> bit & 1 == 0 { [&digests[below], sibling] } else { [sibling, &digests[below]] };
+                    node(tree, level, places[query] >> (bit + 1), l, r)
+                }
+            };
+            out.extend(words);
+            out.extend(digest_words(&digest, dw));
+            digests.push(digest);
+        }
+        // The ends: a canopy's last call is its root, a path's last the canopy's node over it.
+        let mut first = 0;
+        for (i, tree) in s.trees.iter().enumerate() {
+            let root = if tree.canopy == 0 { pcs.canopies[i][0] } else { digests[first + (1 << tree.canopy) - 2] };
+            if !digest_words(&root, dw).eq(t.absorbed[tree.root..][..dw].iter().copied()) {
+                return Err(refused(format!("the canopy of tree {i} is not its root's")));
+            }
+            first += (1 << tree.canopy) - 1;
+        }
+        for (i, c) in s.calls.iter().enumerate().skip(first) {
+            let (TreeCall::Leaf { query, tree, .. } | TreeCall::Node { query, tree, .. }) = *c else { continue };
+            let last = !matches!(s.calls.get(i + 1), Some(TreeCall::Node { .. }));
+            let of = &s.trees[tree];
+            if last && digests[i] != pcs.canopies[tree][places[query] >> (of.shift + of.height - of.canopy)] {
+                return Err(refused(format!("query {query} of tree {tree} is not under its canopy")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The four streams the last proof's rows are over: the words the transcript absorbs, from its header on; the words its calls
+    /// expose, seventeen for each that is drawn from; what one run hands another (`dsig_solana_wire::semvm::key::exports`), by
+    /// `programs`, which Lean wrote for proofs of this shape, with the header `header`; and the trees' calls ([`Schedule::calls`]).
+    pub fn streams(&self, programs: &[u8], header: &[u64]) -> Result<[Vec<u64>; 4], SemVmError> {
+        let t = self.transcript()?;
+        let trees = self.opened(&t, &self.schedule_of(&t)?)?;
+        let drawn: Vec<u64> = t.squeezed.iter().flatten().copied().collect();
+        let exports = key::exports(programs, header, &t.absorbed, &drawn).map_err(SemVmError::Opening)?;
+        Ok([t.absorbed, drawn, exports, trees])
+    }
+
+    /// The files of [`Room::last_wire_files`], of this proof.
+    pub fn files(&self) -> Result<Vec<(&'static str, String)>, SemVmError> {
+        let mut files = shape_files_of(&self.child())?;
+        files.push(("trees.txt", self.schedule()?.text()));
+        Ok(files)
+    }
+
+    /// The permutations of the proof's verifier.
+    pub fn permutations(&self) -> Result<Permutations, SemVmError> {
+        let (t, p) = (self.transcript()?, self.params()?);
+        let opened = (self.opening.encoding == OpeningEncoding::Merged).then(|| OpenedCounts::of(&p, &self.proof.opening.pcs));
+        // The words pending at a cursor are of a call that is not made yet.
+        let calls = |c: &RunCursor| c.calls + usize::from(c.pending > 0);
+        let runs = calls(t.runs.first().unwrap_or(&t.end));
+        let (end, opening) = (calls(&t.end), calls(&t.opening_start));
+        Ok(Permutations { header: runs, runs: end - runs, claim_batch: opening - end, opening: t.calls.len() - opening, ..Permutations::of_trees(&p, opened.as_deref()) })
+    }
+}
+
+impl Schedule {
+    /// The words of the third stream.
+    pub fn tree_words(&self) -> usize {
+        self.calls.iter().map(|c| c.words(self.digest) + self.digest).sum()
+    }
+
+    /// `trees.txt`: a line a tree and a line a call of the trees. The duplex's calls are `calls.txt`.
+    pub fn text(&self) -> String {
+        let mut out = String::from("# what a verifier hashes of the trees, in order; the third stream has of each call its words and then its digest\n");
+        writeln!(out, "digest_words {}", self.digest).unwrap();
+        writeln!(out, "# places: queries, the first one's word of the drawn stream, the bits of a place").unwrap();
+        writeln!(out, "places {} {} {}", self.queries, self.places.0, self.places.1).unwrap();
+        writeln!(out, "# tree: number, bits its places lack, height, depth of its canopy, words of a fiber, its root's word of the absorbed stream").unwrap();
+        for (i, t) in self.trees.iter().enumerate() {
+            writeln!(out, "tree {i} {} {} {} {} {}", t.shift, t.height, t.canopy, t.fiber, t.root).unwrap();
+        }
+        writeln!(out, "# canopy: tree, level, index, the call whose digest is its left child, the next one's its right (-: both the proof's)").unwrap();
+        writeln!(out, "# leaf: query, tree, words of the fiber").unwrap();
+        writeln!(out, "# node: query, tree, level, the call whose digest is one child, the bit of the place that puts it right").unwrap();
+        for c in &self.calls {
+            match c {
+                TreeCall::Canopy { tree, level, index, below: Some(b) } => writeln!(out, "canopy {tree} {level} {index} {b}"),
+                TreeCall::Canopy { tree, level, index, below: None } => writeln!(out, "canopy {tree} {level} {index} -"),
+                TreeCall::Leaf { query, tree, words } => writeln!(out, "leaf {query} {tree} {words}"),
+                TreeCall::Node { query, tree, level, below, bit } => writeln!(out, "node {query} {tree} {level} {below} {bit}"),
+            }
+            .unwrap();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+#[path = "last_wire_tests.rs"]
+mod tests;

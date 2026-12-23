@@ -238,10 +238,7 @@ impl NetworkManifest {
     }
 
     pub fn bin_profile(&self) -> BinZkProfile {
-        match self.profile.to_ascii_lowercase().as_str() {
-            "standard128" => BinZkProfile::Standard128,
-            _ => BinZkProfile::Everyday80,
-        }
+        profile_named(&self.profile)
     }
 
     pub fn handoff(&self) -> Result<Handoff, String> {
@@ -422,6 +419,9 @@ pub struct RoleConfig {
     pub round_timeout_ms: u64,
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).
+    #[serde(default)]
+    pub prover_keys: Vec<String>,
     #[serde(default)]
     pub risk: RiskToml,
     #[serde(default)]
@@ -560,6 +560,14 @@ pub fn load_secret_32(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
         return Ok(arr[..32].try_into().expect("32 bytes"));
     }
     decode_hex_exact::<32>(&p.display().to_string(), trimmed)
+}
+
+/// A manifest's `profile`.
+pub fn profile_named(name: &str) -> BinZkProfile {
+    match name.to_ascii_lowercase().as_str() {
+        "standard128" => BinZkProfile::Standard128,
+        _ => BinZkProfile::Everyday80,
+    }
 }
 
 pub fn load_ed25519_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, String> {

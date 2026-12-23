@@ -1,0 +1,71 @@
+session TKC_Threshold in threshold_mlkem = Game_Based_Crypto +
+  options [timeout = 1800]
+  theories
+    Sqrt_Bits
+    Sqrt_Bits_3329
+    Exec_Stop
+    Threshold_Release
+    Shamir
+    GF3329
+    MLKEM_Keygen
+    KEM_Steps
+    Checks
+    Random_Function
+    ROM_Release
+
+session TKC_Coupling in coupling = TKC_Threshold +
+  options [timeout = 1800]
+  theories
+    Consensus_Coupling
+    Tendermint_Model
+    Coupled_Release
+    Dispute
+    Coupling_Audit
+    Coupled_ROM
+    Round_Key
+
+session TKC_Adaptive in mpc_adaptive = TKC_Threshold +
+  options [timeout = 1800]
+  theories
+    Adaptive_Core
+    Adaptive_Sim
+    Share_Through
+    Core_Protocol
+    Replay_Read
+    Dealt_Rows
+
+session TKC_Active in mpc_active = TKC_Adaptive +
+  options [timeout = 2400]
+  sessions
+    TKC_Coupling
+  theories
+    Attempts
+    Leak_Ext
+    Check_Sound
+    Active_Checks
+    Core_Active
+    Abort_Blame
+    Degree_Check
+    Erase_Order
+    Row_Select
+    Full_State
+    Full_Wire
+    Commit_Program
+
+session TKC_E2E in e2e = TKC_Active +
+  options [timeout = 2400]
+  sessions
+    TKC_Coupling
+  theories
+    Shared_Z
+    Coupled_Shared_Z
+    Composed_Keygen
+    Availability
+    Composed_Shared_Z
+
+session TKC_Compose in tske_compose = TKC_E2E +
+  options [timeout = 1800]
+  theories
+    TSKE_Compose
+    TSKE_Compose_2f
+    TSKE_Compose_Shape

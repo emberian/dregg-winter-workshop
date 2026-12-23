@@ -2687,7 +2687,7 @@ pub fn pinned_leg_circuit(_bushel_id: BushelId, vk: &Digest50) -> Result<&'stati
     Err(CoReceiptError::LegCircuitVkMismatch { side: PortSide::Left, expected: *vk, got: [0u8; 50] })
 }
 
-/// Verify an assembled batch end to end (`batchCoReceipt_conserves_and_zero_leakage`): expiry,
+/// Verify an assembled batch end to end (`batchCoReceipt_conserves_and_enforces_policies`): expiry,
 /// the envelope's padded slots, the dark auction settlement if the batch carries one, every
 /// edge under the one clearing vector, the matcher fee claim if the batch carries one, the conservation
 /// target `[native, 0, fee]` at the era-pinned fee, legs that are exactly the batch's trades,

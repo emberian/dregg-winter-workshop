@@ -23,13 +23,13 @@ type Key = [u8; 32];
 // --- The tip ---
 
 /// Slots in a sub-window, and in an epoch (Lean `ssqParams`).
-pub const SUB_WINDOW_SLOTS: u64 = 64;
-pub const EPOCH_SLOTS: u64 = 12_288;
+pub const SUB_WINDOW_SLOTS: u64 = 1 << 14;
+pub const EPOCH_SLOTS: u64 = 63 * SUB_WINDOW_SLOTS;
 /// Sub-windows in a window, and the counts kept: a window's and the current sub-window's.
 pub const WINDOW: u64 = 10;
 pub const COUNTS: usize = 11;
 /// No window that ends before this sub-window is measured: the producers are still joining.
-pub const MEASURED_FROM: u64 = 64 + WINDOW;
+pub const MEASURED_FROM: u64 = 21 + WINDOW;
 /// The density of a window with a block in every slot.
 pub const FULL_DENSITY: u32 = (WINDOW * SUB_WINDOW_SLOTS) as u32;
 

@@ -59,7 +59,7 @@ type Made<T> = Result<T, String>;
 
 #[path = "streams.rs"]
 mod streams;
-pub use streams::streams;
+pub use streams::{exports, streams};
 
 // --- Lean's programs ---
 

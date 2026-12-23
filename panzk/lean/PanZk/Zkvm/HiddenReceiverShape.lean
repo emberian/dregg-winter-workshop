@@ -75,7 +75,21 @@ theorem finals_shape {m : Nat} (qs : List Region) (n : Nat)
     apply h
     rw [List.map_cons,e]; rfl
 
-def rowSends (qs : List Region) := 3*height qs + (3*qs.length + (2*innerN qs + qs.length))
+theorem opens_shape (nv : Nat) (r x : List R) (fs : List (Final R)) (j : Nat) :
+    Shaped (opens nv r x fs j) 0 0 := by
+  induction fs generalizing j with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons f fs ih => exact ih _
+
+theorem inner_shape (nv : Nat) (r : List R) (γ : R) (n : Nat) (fs : List (Final R)) :
+    Shaped (inner nv r γ n fs) (2*width (fs.map Final.q) + fs.length) 0 := by
+  apply quad_shape
+  intro j x g
+  exact recv_shape (m := 0) (show Shaped (.check _ (opens nv r x fs j)) 0 0 from opens_shape nv r x fs j) _
+
+/-- `RaggedSimdWordAndCo::hidden_shape`: three an outer round, three finals and
+one value a region, two a round of the one inner sum-check. -/
+def rowSends (qs : List Region) := 3*height qs + (3*qs.length + (2*width qs + qs.length))
 
 theorem wordRows_shape (node : Nat → R) (nv : Nat) (qs : List Region) :
     Shaped (wordRowsProg node nv qs) (rowSends qs) qs.length := by
@@ -91,8 +105,7 @@ theorem wordRows_shape (node : Nat → R) (nv : Nat) (qs : List Region) :
   rw [Shaped]
   intro γ
   rw [Shaped,← e]
-  simpa only [List.length_map,draws,innerN,List.map_map,Function.comp_def,inner] using
-    dots_shape (fs.map (inner nv r γ)) j
+  simpa only [List.length_map] using inner_shape nv r γ j fs
 
 def wireSends (w : Wiring) (l : Layout) :=
   let n := (w.blocks l).length
@@ -107,5 +120,5 @@ theorem wiring_shape (w : Wiring) (l : Layout) :
   simpa only [bs,draws,List.length_map,List.length_range,List.map_map,Function.comp_def,block] using
     dots_shape (bs w l r) (w.blocks l).length
 
-#assert_std_axioms recv_shape coins_shape quad_shape dots_shape rounds_shape finals_shape wordRows_shape wiring_shape
+#assert_std_axioms recv_shape coins_shape quad_shape dots_shape opens_shape inner_shape rounds_shape finals_shape wordRows_shape wiring_shape
 end PanZk.Zkvm.HiddenReceiverShape

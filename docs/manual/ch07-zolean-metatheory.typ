@@ -148,9 +148,9 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
 
 === The HOL bridge
 
-The 12 regions of `zkhol_semvm.sembook` check typed terms, substitution records, hypotheses and inference steps under a HOL theory root. To use the conclusion in the Lean book, the producer exports the sequent via a salted 48-byte `DRGLINK/BUS/v1` commitment with schema `PROPV1`. The interpretation matters. Write $P$ for the reflected proposition and $Q$ for the requested Lean goal.
+The 12 regions of `zkhol_semvm.sembook` check typed terms, substitution records, hypotheses and inference steps under a HOL theory root. A HOL conclusion enters the Lean book as a declaration. The receiver translates the sequent it holds into a proposition: `bool` is `Prop`, a function type is a $Pi$, equality is `Eq`, hypotheses are premises. It checks the HOL certificate against that sequent and adds one environment entry, a theorem constant of the translated type (`admit_hol_theorem`). Any closed Lean certificate over the extended environment may cite it.
 
-`ZkHolToZkLeanBundle` gives the Lean derivation two ordered imports. Slot 0 supplies $P arrow.r Q$ and slot 1 supplies $P$. The kernel combines them by modus ponens. `verify_conditional` verifies the HOL parent, matches its export to slot 1 and checks the expected commitment at slot 0. The implication remains an assumption. `verify_with_bridge_cert` additionally requires a closed certificate for the independently requested bridge goal under the Lean root and checks that its export supplies slot 0. A shared encoding alone gives no translation theorem between logics.
+The step rests on a theorem about derivations. `HolToLean.deriv_to_lean` turns each of the ten HOL rules into a step of the Lean typing judgment, so an accepted run over a theory without axioms gives a proof term of the translated proposition, or a hash event among the blocks hashed (`zkHolRun_admits`). It uses five facts about `Eq`: reflexivity, transport, congruence, and function and propositional extensionality. A theory with axioms needs their translations to hold as well, and the receiver does not admit one.
 
 == Universe levels in two machine words
 

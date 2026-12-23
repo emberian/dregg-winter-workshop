@@ -26,6 +26,7 @@ pub mod node;
 pub mod notes;
 pub mod solana;
 pub mod spend;
+pub mod update;
 
 use std::cell::RefCell;
 
@@ -128,8 +129,8 @@ choice! {
         /// Check a batch header, its committee and a sample of its data. The blob is a [`light::Package`].
         VerifyLight { anchor: Hex<{ light::ANCHOR_BYTES }> },
         /// Check an account that a node shows. The blob is the [`light::Package`] of the batch it is of.
-        /// `me` here and below is the Ed25519 key of whoever asks, for a page that has this module without keys; without it, the open wallet's.
-        VerifyAccount { anchor: Hex<{ light::ANCHOR_BYTES }>, account: node::Account, me: Option<Hex<32>> },
+        /// `me` here and below is the Ed25519 key of whoever asks, for a page that has this module without keys; without it, the open wallet's. `one_time` is the key that [`Call::OneTimeKey`] gives, on a network that takes such keys.
+        VerifyAccount { anchor: Hex<{ light::ANCHOR_BYTES }>, account: node::Account, me: Option<Hex<32>>, one_time: Option<Hex<32>> },
         /// Check that a batch's published bytes are the ones its header commits to, all of them. The blob is the [`light::Package`], of `light`
         /// bytes, and then those.
         VerifyBatch { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
@@ -149,6 +150,10 @@ choice! {
         Home { pins: intent::Pins, lamports: json::Num, nonce: json::Num, me: Option<Hex<32>> },
         /// What an account of the ledger is under that this wallet's Ed25519 key signs for.
         SignerKey { me: Option<Hex<32>> },
+        /// What the wallet's account is under in a ledger whose proof checks the signatures: the root of its one-time keys.
+        OneTimeKey,
+        /// The account that the seed of a payment link opens.
+        Link { seed: Hex<32> },
         /// What an anchor says, for the user to compare.
         Anchor { anchor: Hex<{ light::ANCHOR_BYTES }> },
         /// Whether guardians' releases satisfy a recovery formula.
@@ -190,7 +195,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
-        Call::VerifyAccount { anchor, account, me } => out(account.verify(&anchor.0, blob, asker(me).ok().as_ref())?),
+        Call::VerifyAccount { anchor, account, me, one_time } =>             out(account.verify(&anchor.0, blob, asker(me).ok().as_ref(), one_time.as_ref().map(|k| &k.0))?),
         Call::VerifyBatch { anchor, light } => {
             let (package, data) = blob.split_at_checked(light).ok_or("Not a header with its evidence.")?;
             out(light::verify_published(&anchor.0, package, data)?)
@@ -203,6 +208,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
+        Call::OneTimeKey => with_keys(|k| out(Hex(update::key(k.one_time())))),
+        Call::Link { seed } => out(update::link(&seed.0)),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),

@@ -55,7 +55,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dregg_authmesh::{AuthCtx, AuthGrant, GrantScope, Meter, PrincipalGenesis, PrincipalId, Target, compact_index, digest50};
 use dsig_binfield::BinZkProfile;
@@ -66,7 +66,7 @@ use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
 use dsig_mldsa::{
-    MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify,
+    MlDsaLevel, MlDsaSigningKey, MlDsaVerifyingKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -749,16 +749,17 @@ impl StampBatchTree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqMintPublicKey {
     pk_bytes: [u8; MLDSA44_PK_BYTES],
+    /// The key expanded once: a relay checks every stamp of an epoch under it.
+    verifying: Arc<MlDsaVerifyingKey>,
     principal: PrincipalId,
 }
 
 impl PqMintPublicKey {
     /// Parse a canonical `1,312 B` FIPS 204 `ML-DSA-44` public key.
     pub fn from_bytes(bytes: [u8; MLDSA44_PK_BYTES]) -> Result<Self, StampError> {
-        if dsig_mldsa::pk_decode(&MlDsaLevel::MlDsa44.params(), &bytes).is_none() {
-            return Err(StampError::BadPublicKey("invalid ML-DSA-44 public key encoding"));
-        }
-        Ok(Self { principal: PrincipalGenesis::of_key(&bytes).id(), pk_bytes: bytes })
+        let verifying = MlDsaVerifyingKey::from_bytes(MlDsaLevel::MlDsa44, &bytes)
+            .ok_or(StampError::BadPublicKey("invalid ML-DSA-44 public key encoding"))?;
+        Ok(Self { principal: PrincipalGenesis::of_key(&bytes).id(), pk_bytes: bytes, verifying: Arc::new(verifying) })
     }
 
     pub fn as_bytes(&self) -> &[u8; MLDSA44_PK_BYTES] {
@@ -905,13 +906,7 @@ impl PqMintPublicKey {
             membership.batch_id,
             &membership.root,
         );
-        if !ml_dsa_verify(
-            MlDsaLevel::MlDsa44,
-            &self.pk_bytes,
-            &sign_msg,
-            MLDSA_CTX,
-            &membership.root_sig,
-        ) {
+        if !self.verifying.verify(&sign_msg, MLDSA_CTX, &membership.root_sig) {
             return Err(StampError::InvalidSignature);
         }
 
@@ -1028,13 +1023,7 @@ impl PqMintPublicKey {
             stamp.batch_id,
             &stamp.root,
         );
-        if !ml_dsa_verify(
-            MlDsaLevel::MlDsa44,
-            &self.pk_bytes,
-            &sign_msg,
-            MLDSA_CTX,
-            &stamp.root_sig,
-        ) {
+        if !self.verifying.verify(&sign_msg, MLDSA_CTX, &stamp.root_sig) {
             return false;
         }
         // 2. Verify 128-bit QROM ZK membership + deterministic nullifier proof against Lean SLBC.

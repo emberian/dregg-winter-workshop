@@ -48,7 +48,7 @@ use solana_signer::Signer as _;
 use solana_squared_node::book::{
     DeskState, Env, PoolEnv, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
 };
-use solana_squared_node::cli::{KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
+use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
 use solana_squared_node::l1::{L1Action, L1Adapter as _, L1Rpc as _, L1VaultSnapshot, SolanaRpcL1Client};
 use solana_squared_node::wire::{
@@ -65,6 +65,10 @@ mod json;
 #[allow(dead_code)]
 #[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
 mod light;
+#[path = "multi_node/faults.rs"]
+mod faults;
+#[path = "multi_node/outside.rs"]
+mod outside;
 mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
@@ -201,6 +205,11 @@ impl Net {
 
     /// A network on ports that nobody has.
     fn with(change: impl FnOnce(&mut KeygenOptions)) -> Net {
+        Self::made(change, |_| ())
+    }
+
+    /// And with its files changed by `after` before anything starts.
+    fn made(change: impl FnOnce(&mut KeygenOptions), after: impl FnOnce(&GeneratedCluster)) -> Net {
         let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
         let mut options = KeygenOptions { base_port: free_ports(), ..KeygenOptions::new(dir.path()) };
         change(&mut options);
@@ -209,6 +218,7 @@ impl Net {
             let c = RoleConfig::load(path).unwrap();
             RoleConfig { auth_token: Some(TOKEN.into()), poll_interval_ms: 50, ..c }.save(path).unwrap();
         }
+        after(&made);
         let options = LocalnetOptions { program: Some(vault_program()), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
         let of = localnet_up(&options).unwrap();
         let m = &of.manifest;
@@ -1201,14 +1211,18 @@ const HAS: u64 = 5_000_000;
 
 impl Counting {
     fn up(change: impl FnOnce(&mut KeygenOptions)) -> Self {
+        Self::made(change, |_| ())
+    }
+
+    fn made(change: impl FnOnce(&mut KeygenOptions), after: impl FnOnce(&GeneratedCluster)) -> Self {
         let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
         let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
-        let n = Net::with(|o| {
+        let n = Net::made(|o| {
             // The program names the bridge on Solana, so the bridge is there.
             o.program_id = Some([97; 32]);
             o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
             change(o);
-        });
+        }, after);
         let (alice, holder) = (user(60), Keypair::new_from_array([60; 32]));
         n.l1.airdrop_rpc(&addr(&alice), 1_000_000_000).unwrap();
         Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n }

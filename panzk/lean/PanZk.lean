@@ -176,6 +176,7 @@ import PanZk.Zkvm.HiddenWiring
 import PanZk.Zkvm.HiddenWordBits
 import PanZk.Zkvm.HiddenRowAlgebra
 import PanZk.Zkvm.HiddenRagged
+import PanZk.Zkvm.RaggedInner
 import PanZk.Zkvm.HiddenFinals
 import PanZk.Zkvm.HiddenWordRows
 import PanZk.Zkvm.HiddenSpongeProg
@@ -397,6 +398,7 @@ import PanZk.Zkvm.Samasika.ConsensusSound
 import PanZk.Zkvm.Samasika.DrawCount
 import PanZk.Zkvm.Samasika.SlotOdds
 import PanZk.Zkvm.Samasika.MarginOdds
+import PanZk.Zkvm.Samasika.Parameters
 import PanZk.Zkvm.Samasika.Checkpoint
 import PanZk.Zkvm.Samasika.Slashing
 import PanZk.Zkvm.SolanaSquaredPayWord

@@ -670,8 +670,10 @@ theorem receive_span_accepted (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRe
     Escapes steps block lift q claims rounds points ∨
       (Votor.receive (AlpenglowBlock.runChecks r.tip.opening) h.schedule [] r.tip.cert ⟨st.tip.target, 0⟩ =
           some st.tip.target ∧
-        (Chain.Collision ∨ ∃ (s0 s : Chain.State) (bs : List Root.Block), bs.length = r.links.length + 1 ∧
-          Chain.Opens ⟨h.parent, st.tip.target.slot⟩ s0 ∧ Root.Chain s0 bs s ∧
+        (Dsig.CollisionIn PanZk.Passkey.sha256 (steps.flatMap BankKey.Reading.seamInputs) ∨
+          ∃ (inner : Solana.SlotReceipt.Bytes) (s0 s : Chain.State) (bs : List Root.Block),
+          bs.length = r.links.length + 1 ∧
+          Chain.OpensWith ⟨h.parent, st.tip.target.slot⟩ inner s0 ∧ Root.Chain s0 bs s ∧
           s.hash = PanZk.Passkey.beBytes 32 st.tip.target.bank ∧
           Paired (fun (b : Root.Block) (x : Solana.SlotReceipt.Bytes × List PanZk.Solana.Poh.Entry) =>
             PanZk.Solana.Poh.Gives .alpenglow x.1 x.2 b.last b.signatures) bs (st.slots h.parentLast))) := by

@@ -12,12 +12,16 @@
 //! * [`recovery`]: the clock, guardians' claims and vetoes.
 //! * [`turn`]: who must sign a turn, and what it does.
 //! * [`settle`]: a turn as a leg of a ledger that checks proofs, or as a voucher for a chain that checks one signature.
+//! * [`pq_threshold`]: Regime A Module-LWE (`O(1)` 9,256 B) and Regime B puncturable WOTS+C (`ThresholdScheme`) vouchers.
+//! * [`prestaged`]: 1-slot pre-staged encrypted envelope tickets with asymmetric slot adjacency and spend-floor decoding.
 
 pub mod decode_evm;
 pub mod decode_solana;
 pub mod effect;
 pub mod floor;
 pub mod policy;
+pub mod pq_threshold;
+pub mod prestaged;
 pub mod quorum;
 pub mod recovery;
 pub mod settle;

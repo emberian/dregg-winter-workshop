@@ -51,12 +51,16 @@ export class Node {
   }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   state(): Promise<NodeState> { return this.#ask("/state"); }
+  /** The batch that an action sent now goes into, and its slot. */
+  next(): Promise<{ seq: string; slot: string }> { return this.#ask("/next"); }
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
   batch(seq: bigint): Promise<NodeBatch> { return this.#ask("/light/batch/" + seq); }
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
   /** `/faucet`, `/swap` and `/exit`, answered when the batch is certified. */
   desk<T>(path: "/faucet" | "/swap" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
+  /** Lamports of the network's faucet: into the account at `address` here, and to that address on Solana. */
+  lamports(address: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address })); }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
   submit(action: Record<string, unknown>): Promise<Receipt> { return this.#ask("/submit", actionJson(action)); }
 }

@@ -7,8 +7,8 @@ import PanZk.WitnessedCall.RunBook
 statement, records and template, `Call.CallCheck.Ok`; the chain of the statements' contexts,
 `Transcript.Chained`; the carries, `CarryOk`) and an accepted proof of the run book whose
 settled root is the fold the verifier recomputes from the run's identifier and the calls' roots
-(`runRoot`), the transcript is sealed (`Transcript.Sealed realPrimitives`), or the book's
-one-block sponge breaks (`Call.SpongeBreak`), or TurboSHAKE256 collides (`Call.VcCollision`).
+(`runRoot`), the transcript is sealed (`Transcript.Sealed realPrimitives`), or a located hash break
+occurs among the inputs hashed by the run book execution and the verifier (`RunBreak`).
 
 The proof composes three facts. `runBook_sound`: every status-0 run of `run_root` satisfies
 `rootC Hr bodyC Tables` (the call book's regions carried into the run book with `rsc_transfer`,
@@ -19,9 +19,8 @@ gate is a theorem (`runBook_anchors`), so nothing about the book itself is assum
 
 `run_carried`: under the same hypotheses, every carry of the transcript carries the answer: the
 later call's hole holds the text of the earlier call's committed answer as its response records
-give it (`CarriedText`), or one of the same two hashes breaks. A committed hole and a committed
-reveal are committed under 32-byte salts (`HoleAgrees`), so two openings of one commitment with
-different texts are a `TurboSHAKE256` collision (`sealed_carried`).
+give it (`CarriedText`), or those two committed messages collide under `TurboSHAKE256`
+(`sealed_carried`), or `RunBreak`.
 
 `run_sealed_chain`: the same, with the chain. Any other chained transcript that ends at the same
 signed statement is the same run, with the same statements and authorization digests in order, or
@@ -37,7 +36,7 @@ open PanZk.WitnessedCall
 open PanZk.WitnessedCall.Text (leWords4 table_of_row0 digestAt)
 open PanZk.WitnessedCall.RecordBook (Hash8 spongeOf callBook ridBody callTextIds callStreamIds)
 open PanZk.WitnessedCall.Call (realSponge Hr real_spongeOf rsc_transfer callContracts callBook_regions bodyC
-  Tables CallFacts CallCheck SpongeBreak VcCollision holds_of_facts Hr_length leWords4_length)
+  Tables CallFacts CallCheck CallBreak VcCollisionIn holds_of_facts Hr_length leWords4_length)
 
 set_option autoImplicit false
 
@@ -220,13 +219,38 @@ theorem witnesses_of (P : Primitives) : ∀ (cs : List CallRecord),
 
 /-! ## 4. The theorem -/
 
+/-- The eight-word blocks hashed by `foldRoots H a rs`. -/
+def foldRootsInputs (H : Hash8) : List (BitVec 64) → List (List (BitVec 64)) → List (List (BitVec 64))
+  | _, [] => []
+  | a, r :: rs => (a ++ r) :: foldRootsInputs H (H (a ++ r)) rs
+
+theorem mem_foldRootsInputs_of_foldHashed {H : Hash8} {a : List (BitVec 64)}
+    {rs : List (List (BitVec 64))} {x : List (BitVec 64)} (h : FoldHashed H a rs x) :
+    x ∈ foldRootsInputs H a rs := by
+  obtain ⟨pre, r, post, rfl, rfl⟩ := h
+  induction pre generalizing a with
+  | nil => exact List.mem_cons_self
+  | cons r0 pre ih => exact List.mem_cons_of_mem _ (ih (a := H (a ++ r0)))
+
+/-- **A located hash break for a run**: either the run-root fold of a valid execution's roots
+collides under `Hr` with the verifier's fold of `callRoots t.calls ds`, or one of the calls
+exhibits `CallBreak`. -/
+def RunBreak (t : Transcript) (ds : List CallCheck) (mem : Heap) (rec : SRec) : Prop :=
+  (∃ roots, roots.length = t.calls.length ∧ CallsAt bodyC mem (mem rec.arg0).1 roots ∧
+    recWords mem rec.ret = foldRoots Hr (startWords mem rec.arg0) roots ∧
+    Dsig.CollisionIn Hr
+      (foldRootsInputs Hr (startWords mem rec.arg0) roots ++
+       foldRootsInputs Hr (leWords4 t.id) (callRoots t.calls ds))) ∨
+  (∃ (j : Nat) (c : CallRecord) (d : CallCheck) (a ret : BitVec 64),
+    t.calls[j]? = some c ∧ ds[j]? = some d ∧ CallBreak c.inst d mem a ret)
+
 /-- **A verified proof of the run book seals the transcript.** For every transcript `t` and every
 list `ds` of verifier data, one a call, each passing the verifier's checks of its call
 (`CallCheck.Ok`), with the calls chained (`Transcript.Chained`) and every carry written in the
 records (`CarryOk`): every accepted proof of `runBook` whose statement names `run_root` (58),
 outcome `Ok`, `arg1` the number of calls and the settled root `runRoot t ds` gives a sealed
 transcript (`Transcript.Sealed realPrimitives t`: witnesses under which every call satisfies
-`Holds realPrimitives`), or the book's one-block sponge breaks, or TurboSHAKE256 collides.
+`Holds realPrimitives`), or a located hash break between the execution and the verifier (`RunBreak`).
 
 Who discharges the hypotheses:
 * the verifier's Rust, on public data: `hd` (per call: the signed statement parsed with pqtlsn's
@@ -244,11 +268,9 @@ theorem run_sealed (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
     (hentry : rec.region = BitVec.ofNat 64 58) (hok : rec.status = 0#64)
     (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds) :
-    t.Sealed realPrimitives ∨ SpongeBreak ∨ VcCollision := by
-  by_cases hno : SpongeBreak
-  · exact Or.inr (Or.inl hno)
-  by_cases hvc : VcCollision
-  · exact Or.inr (Or.inr hvc)
+    t.Sealed realPrimitives ∨ RunBreak t ds mem rec := by
+  by_cases hbrk : RunBreak t ds mem rec
+  · exact Or.inr hbrk
   refine Or.inl ?_
   obtain ⟨htab, roots, hrl, hcalls, hfold⟩ := runBook_sound mem rec hsem hentry hok
   have hn' : rec.arg1.toNat = t.calls.length := by
@@ -260,8 +282,9 @@ theorem run_sealed (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.
     rcases foldRoots_pins Hr _ _ roots _ (callsAt_length _ _ _ _ hcalls) (callRoots_four _ _)
         (by rw [hrl, hn', callRoots_length _ _ hlen]) hfold' with ⟨_, h⟩ | ⟨x, y, hx, hy, hne, hxy⟩
     · exact h
-    · exact absurd (Or.inl ⟨x, y, foldHashed_length rfl (callsAt_length _ _ _ _ hcalls) hx,
-        foldHashed_length (leWords4_length _) (callRoots_four _ _) hy, hne, hxy⟩) hno
+    · exact absurd (show RunBreak t ds mem rec from Or.inl ⟨roots, hrl.trans hn', hcalls, hfold,
+        x, List.mem_append_left _ (mem_foldRootsInputs_of_foldHashed hx),
+        y, List.mem_append_right _ (mem_foldRootsInputs_of_foldHashed hy), hne, hxy⟩) hbrk
   -- each call has a witness
   obtain ⟨ws, hwl, hws⟩ := witnesses_of realPrimitives t.calls (fun j c hc => by
     have hj := (List.getElem?_eq_some_iff.mp hc).1
@@ -270,21 +293,35 @@ theorem run_sealed (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.
     rw [← hroots] at hr
     obtain ⟨a, ret, hb, hw⟩ := callsAt_get _ mem _ roots hcalls j _ hr
     have hb' : Tables mem → CallFacts mem a ret := hb
-    rcases holds_of_facts c.inst _ (hd j c _ hc hdj) mem a ret ⟨htab, hb' htab⟩ hw with h | h | h
+    rcases holds_of_facts c.inst _ (hd j c _ hc hdj) mem a ret ⟨htab, hb' htab⟩ hw with h | h
     · exact h
-    · exact absurd h hno
-    · exact absurd h hvc)
+    · exact absurd (show RunBreak t ds mem rec from Or.inr ⟨j, c, ds[j]'(by omega), a, ret, hc, hdj, h⟩) hbrk)
   exact ⟨ws, hchain, hwl, hws, hcarry⟩
 
 /-! ## 5. Carried answers -/
 
-/-- Under the real primitives, two different committed messages with one value commitment are a
-`TurboSHAKE256` collision. -/
-theorem vcCollision_of (s₁ v₁ s₂ v₂ : Bytes) (hne : toU8 (s₁ ++ v₁) ≠ toU8 (s₂ ++ v₂))
-    (h : realPrimitives.valueCommit s₁ v₁ = realPrimitives.valueCommit s₂ v₂) : VcCollision := by
-  have h' : ofU8 (Dsig.Emit.turboShake256List (toU8 (s₁ ++ v₁)) 0x2A 32) =
-      ofU8 (Dsig.Emit.turboShake256List (toU8 (s₂ ++ v₂)) 0x2A 32) := h
-  exact ⟨_, _, hne, ofU8_inj h'⟩
+/-- The two value-commitment messages compared by carry `k` of transcript `t` under witnesses `ws`. -/
+def carryVcInputs (t : Transcript) (ws : List CallWitness) (k : Carry) : List (List UInt8) :=
+  match t.calls[k.src]?, ws[k.src]?, ws[k.dst]? with
+  | some s, some w, some v =>
+    match s.inst.reveals[k.reveal]? with
+    | some (.committedText arr each _) =>
+      match appStream realPrimitives true w.sats 0 w.responseRecords with
+      | some plain =>
+        match readResponse plain with
+        | some resp =>
+          match responseView s.inst.form resp.body with
+          | some doc =>
+            match doc.at? arr with
+            | some (.arr xs) =>
+              [toU8 (w.revealSalts k.reveal ++ esc (xs.textAt each)),
+               toU8 (v.holeSalts k.hole ++ esc (v.holeValues k.hole))]
+            | _ => []
+          | none => []
+        | none => []
+      | none => []
+    | _ => []
+  | _, _, _ => []
 
 /-- What a carry of a run establishes: the destination call's hole holds the text of the source
 call's committed answer, read from the source's response records. -/
@@ -298,9 +335,10 @@ def CarriedText (t : Transcript) (ws : List CallWitness) (k : Carry) : Prop :=
     v.holeValues k.hole = xs.textAt each
 
 /-- **Every carry of a transcript sealed under the real primitives carries the answer**: the
-destination's hole value is the text of the source's answer, or TurboSHAKE256 collides. -/
+destination's hole value is the text of the source's answer, or those two committed messages
+collide under `TurboSHAKE256` (`carryVcInputs`). -/
 theorem sealed_carried (t : Transcript) (ws : List CallWitness) (h : t.SealedBy realPrimitives ws)
-    (k : Carry) (hk : k ∈ t.carries) : CarriedText t ws k ∨ VcCollision := by
+    (k : Carry) (hk : k ∈ t.carries) : CarriedText t ws k ∨ VcCollisionIn (carryVcInputs t ws k) := by
   obtain ⟨_, hlen, hholds, hcar⟩ := h
   obtain ⟨_, s, d, arr, each, c, hs, hd, hr, hh, hv⟩ := hcar k hk
   have hsl := (List.getElem?_eq_some_iff.mp hs).1
@@ -311,29 +349,33 @@ theorem sealed_carried (t : Transcript) (ws : List CallWitness) (h : t.SealedBy 
     (hholds _ s _ hs hw) (hholds _ d _ hd hv') k.reveal k.hole arr each c hr hh hv
   rcases hor with he | ⟨hne, hcm⟩
   · exact Or.inl ⟨s, d, _, _, arr, each, c, plain, resp, doc, xs, hs, hd, hw, hv', hr, hp, hresp, hview, hxs, he⟩
-  · exact Or.inr (vcCollision_of _ _ _ _ hne hcm)
+  · refine Or.inr ?_
+    have hci : carryVcInputs t ws k =
+        [toU8 ((ws[k.src]'(by omega)).revealSalts k.reveal ++ esc (xs.textAt each)),
+         toU8 ((ws[k.dst]'(by omega)).holeSalts k.hole ++ esc ((ws[k.dst]'(by omega)).holeValues k.hole))] := by
+      simp [carryVcInputs, hs, hw, hv', hr, hp, hresp, hview, hxs]
+    rw [hci]
+    have hcm' : ofU8 (Dsig.Emit.turboShake256List (toU8 ((ws[k.src]'(by omega)).revealSalts k.reveal ++ esc (xs.textAt each))) 0x2A 32) =
+        ofU8 (Dsig.Emit.turboShake256List (toU8 ((ws[k.dst]'(by omega)).holeSalts k.hole ++ esc ((ws[k.dst]'(by omega)).holeValues k.hole))) 0x2A 32) := hcm
+    exact ⟨_, List.mem_cons_self, _, List.mem_cons_of_mem _ List.mem_cons_self, hne, ofU8_inj hcm'⟩
 
 /-- **A verified proof of the run book carries every answer it says it carries.** Under the
 hypotheses of `run_sealed`: witnesses seal the transcript and, for every carry, the later call's
 hole holds the text of the earlier call's committed answer as its response records give it
-(`CarriedText`); or the book's one-block sponge breaks, or TurboSHAKE256 collides. Who discharges
-each hypothesis: as for `run_sealed`. -/
+(`CarriedText`) or those two committed messages collide under `TurboSHAKE256`; or `RunBreak`.
+Who discharges each hypothesis: as for `run_sealed`. -/
 theorem run_carried (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
     (mem : Heap) (rec : SRec) (hsem : BookSem runBook mem realSponge rec)
     (hentry : rec.region = BitVec.ofNat 64 58) (hok : rec.status = 0#64)
     (hn : rec.arg1 = BitVec.ofNat 64 t.calls.length) (hroot : digestAt mem rec.ret = runRoot t ds) :
-    (∃ ws, t.SealedBy realPrimitives ws ∧ ∀ k ∈ t.carries, CarriedText t ws k) ∨ SpongeBreak ∨ VcCollision := by
-  by_cases hvc : VcCollision
-  · exact Or.inr (Or.inr hvc)
-  rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with ⟨ws, hws⟩ | h | h
-  · refine Or.inl ⟨ws, hws, fun k hk => ?_⟩
-    rcases sealed_carried t ws hws k hk with h | h
-    · exact h
-    · exact absurd h hvc
-  · exact Or.inr (Or.inl h)
-  · exact absurd h hvc
+    (∃ ws, t.SealedBy realPrimitives ws ∧
+      ∀ k ∈ t.carries, CarriedText t ws k ∨ VcCollisionIn (carryVcInputs t ws k)) ∨
+      RunBreak t ds mem rec := by
+  rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with ⟨ws, hws⟩ | h
+  · exact Or.inl ⟨ws, hws, fun k hk => sealed_carried t ws hws k hk⟩
+  · exact Or.inr h
 
 /-! ## 6. What a sealed transcript establishes -/
 
@@ -342,10 +384,10 @@ hypotheses of `run_sealed` for the transcript `t`: for every other chained trans
 verifier's `run::check_chain` on its statements) whose last call has the statement `t`'s last call
 has, `t` is sealed (`Transcript.Sealed realPrimitives`), `t'` is the same run (the same identifier)
 with the same signed statements and authorization digests in the same order (`head_pins`), and so
-every call of `t'` is a witnessed call of that sealed run; or the run book's one-block sponge
-breaks, or TurboSHAKE256 collides, or the two chains hash two different byte strings to one
-Keccak-256 (`Collision`). Who discharges each hypothesis: as for `run_sealed`, and `h'` by the
-verifier's chain check on `t'`. -/
+every call of `t'` is a witnessed call of that sealed run; or a located hash break occurs in the
+run proof (`RunBreak`), or the two chains hash two different byte strings to one Keccak-256
+(`Collision`). Who discharges each hypothesis: as for `run_sealed`, and `h'` by the verifier's
+chain check on `t'`. -/
 theorem run_sealed_chain (t : Transcript) (ds : List CallCheck) (hlen : ds.length = t.calls.length)
     (hd : ∀ (j : Nat) (c : CallRecord) (d : CallCheck), t.calls[j]? = some c → ds[j]? = some d → d.Ok c.inst)
     (hchain : t.Chained) (hcarry : ∀ k ∈ t.carries, CarryOk t.calls k)
@@ -355,13 +397,12 @@ theorem run_sealed_chain (t : Transcript) (ds : List CallCheck) (hlen : ds.lengt
     (t' : Transcript) (h' : t'.Chained) (c c' : CallRecord) (hl : t.calls.getLast? = some c)
     (hl' : t'.calls.getLast? = some c') (hst : c.inst.statement = c'.inst.statement) :
     (t.Sealed realPrimitives ∧ t.id = t'.id ∧ t.calls.map CallRecord.key = t'.calls.map CallRecord.key) ∨
-      SpongeBreak ∨ VcCollision ∨ Collision t.id t.calls t'.id t'.calls := by
+      RunBreak t ds mem rec ∨ Collision t.id t.calls t'.id t'.calls := by
   rcases head_pins t t' hchain h' c c' hl hl' hst with ⟨hid, hkeys⟩ | hcol
-  · rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with hs | h | h
+  · rcases run_sealed t ds hlen hd hchain hcarry mem rec hsem hentry hok hn hroot with hs | h
     · exact Or.inl ⟨hs, hid, hkeys⟩
     · exact Or.inr (Or.inl h)
-    · exact Or.inr (Or.inr (Or.inl h))
-  · exact Or.inr (Or.inr (Or.inr hcol))
+  · exact Or.inr (Or.inr hcol)
 
 end PanZk.WitnessedCall.Run
 

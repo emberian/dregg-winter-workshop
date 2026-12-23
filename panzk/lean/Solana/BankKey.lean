@@ -112,8 +112,8 @@ open PanZk.Solana.BankSlab (Raw serialize bankHash rawOf innerOf digestOf innerM
 open PanZk.Passkey (sha256 digestBytes)
 open PanZk.Passkey.Sha256Slab (u)
 open PanZk.Passkey.Sha256Words (stream stream_add stream_congr length_stream)
-open Chain (State Block Chain Step Collision)
-open FoldChain (Opened BankInv)
+open Chain (State Block Chain Step)
+open FoldChain (Opened OpenedAt BankInv BankInvAt Ends)
 open PanZk.Solana.BankOpen (openShapeOk openShapeOk_ok openShapeOk_alone)
 
 set_option autoImplicit false
@@ -138,6 +138,37 @@ def lastHash (p : List Word) : Bytes := (inner p).drop 40
 /-- The child's bank hash: words 18 to 25. -/
 def childHash (p : List Word) : Bytes :=
   digestBytes (Vector.ofFn fun i : Fin 8 => u (pw p (18 + i.val)))
+
+/-- Boundary witness of a bank step: the 32-byte parent opening inner hash, the parent lattice
+vector, and the child lattice vector. -/
+structure StepWit where
+  openInner : Bytes
+  pr : Raw
+  cr : Raw
+
+def StepWit.openInput (w : StepWit) : Bytes := w.openInner ++ serialize w.pr
+
+def StepWit.closeInput (p : List Word) (w : StepWit) : Bytes :=
+  sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize w.cr
+
+def StepWit.seamInputs (p : List Word) (w : StepWit) : List Bytes :=
+  [w.openInput, w.closeInput p]
+
+def StepWit.ends (p : List Word) (w : StepWit) : Ends :=
+  ⟨w.openInput, w.closeInput p⟩
+
+/-- `Bank` with explicit boundary witness `w` and change table `changes`. -/
+def BankAt (p : List Word) (w : StepWit) (changes : List PanZk.Solana.Change) : Prop :=
+  Step ⟨parentHash p, w.pr⟩ ⟨signatures p, lastHash p, changes⟩ ⟨childHash p, w.cr⟩ ∧
+    OpenedAt (parentHash p) w.openInner w.pr
+
+/-- `BankAt` from its parts, with the boundary witness given by its three fields. -/
+theorem BankAt.intro {p : List Word} {openInner : Bytes} {pr cr : Raw}
+    {changes : List PanZk.Solana.Change}
+    (st : Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, changes⟩ ⟨childHash p, cr⟩)
+    (hl : openInner.length = 32) (ho : parentHash p = sha256 (openInner ++ serialize pr)) :
+    BankAt p ⟨openInner, pr, cr⟩ changes :=
+  ⟨st, hl, ho⟩
 
 /-- **The statement of one bank**, on public words: a parent vector that opens from the parent
 bank hash, a child vector and a change table of `n` changes that make a step between the two
@@ -198,17 +229,20 @@ theorem childHash_eq : digestBytes (digestOf 0 w) = childHash p := by
 
 end Pub
 
+/-- The boundary witness extracted from a whole-image bank trace. -/
+def wholeWit (s : List Change) (w : Nat → Word) : StepWit :=
+  ⟨openInnerAt (openBase s) w, laneRaw w parentAccA, laneRaw w (stepAcc s)⟩
+
 section Sat
 variable {s : List Change} {p : List Word} {w : Nat → Word} (h : (stepCircuit s).Sat p w)
 include h
 
-/-- **One bank, on its public words.** A satisfying trace of the circuit of a well-formed shape
-makes `Bank` of its public words, with the trace's vectors and change table. -/
-theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.length p := by
+/-- **One bank, on its public words, with explicit boundary witness.** -/
+theorem step_pub_at (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) :
+    BankAt p (wholeWit s w) (Step.changesOf w s) := by
   have st := Step.stepCircuit_step s hs hn p w h
-  obtain ⟨x, xl, hx⟩ := stepCircuit_opens s p w h
-  refine ⟨laneRaw w parentAccA, laneRaw w (stepAcc s), Step.changesOf w s,
-    by simp [Step.changesOf, Step.place_length], ?_, x, xl, ?_⟩
+  have hx := stepCircuit_opens_at s p w h
+  refine BankAt.intro ?_ (openInnerAt_length (openBase s) w) ?_
   · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
       simp only [Step.parentState, parentHash, inner_eq rfl h.1]
     have e2 : Step.childState w s = ⟨childHash p, laneRaw w (stepAcc s)⟩ := by
@@ -219,6 +253,13 @@ theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.len
     exact st
   · rw [inner_eq rfl h.1] at hx
     exact hx
+
+/-- **One bank, on its public words.** A satisfying trace of the circuit of a well-formed shape
+makes `Bank` of its public words, with the trace's vectors and change table. -/
+theorem step_pub (hs : ∀ c ∈ s, c.WF) (hn : s.length ≤ 65536) : Bank s.length p := by
+  obtain ⟨st, op⟩ := step_pub_at h hs hn
+  exact ⟨laneRaw w parentAccA, laneRaw w (stepAcc s), Step.changesOf w s,
+    by simp [Step.changesOf, Step.place_length], st, op.opened⟩
 
 end Sat
 
@@ -309,6 +350,15 @@ theorem bank_fold {n : Nat} {p : List Word} (h : Bank n p) :
   exact ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
     Chain.snoc (Chain.nil _) st, rfl, fun _ => op⟩
 
+theorem bankAt_fold {p : List Word} {w : StepWit} {cs : List PanZk.Solana.Change}
+    (h : BankAt p w cs) : BankInvAt (parentHash p) (childHash p) 1 (w.ends p) := by
+  obtain ⟨st, op⟩ := h
+  exact ⟨⟨parentHash p, w.pr⟩, ⟨childHash p, w.cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
+    Chain.snoc (Chain.nil _) st, rfl, fun _ =>
+      ⟨⟨w.openInner, op.1, rfl, op.2⟩,
+       ⟨sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p),
+        Chain.sha256_length _, rfl, st.hash⟩⟩⟩
+
 /-! ## Beside the fold: a sequence of banks -/
 
 /-- Each claim's child bank hash is the next claim's parent bank hash. -/
@@ -321,45 +371,51 @@ def lastHashOf : List Word → List (List Word) → Bytes
   | p, [] => childHash p
   | _, q :: rest => lastHashOf q rest
 
-/-- A sequence of flat claims is a chain of as many banks from a state that opens from the first
-parent hash, or a SHA-256 collision is exhibited. -/
-theorem banks_chain : ∀ (p : List Word) (rest : List (List Word)),
-    (∀ q ∈ p :: rest, ∃ n, Bank n q) → Seams (p :: rest) →
-    (∃ (s0 t : State) (bs : List Block), bs.length = rest.length + 1 ∧ s0.hash = parentHash p ∧
-      Opened (parentHash p) s0.raw ∧ Chain s0 bs t ∧ t.hash = lastHashOf p rest) ∨ Collision
-  | p, [], hb, _ => by
-    obtain ⟨n, pr, cr, cs, _, st, op⟩ := hb p List.mem_cons_self
-    exact .inl ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, rfl,
-      op, Chain.snoc (Chain.nil _) st, rfl⟩
-  | p, q :: rest, hb, hs => by
-    obtain ⟨n, pr, cr, cs, _, st, op⟩ := hb p List.mem_cons_self
-    rcases banks_chain q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq')) hs.2 with
-      ⟨s1, t, bs, len, h1, ⟨x, xl, hx⟩, ch, ht⟩ | col
+/-- A sequence of flat claims with boundary witnesses is a chain of as many banks from a state
+that opens from the first parent hash, or two seam outer preimages collide under SHA-256. -/
+theorem banks_chain : ∀ (first : List Word × StepWit) (rest : List (List Word × StepWit)),
+    (∀ x ∈ first :: rest, ∃ cs, BankAt x.1 x.2 cs) → Seams (first.1 :: rest.map (·.1)) →
+    (∃ (t : State) (bs : List Block), bs.length = rest.length + 1 ∧
+      OpenedAt (parentHash first.1) first.2.openInner first.2.pr ∧
+      Chain ⟨parentHash first.1, first.2.pr⟩ bs t ∧
+      t.hash = lastHashOf first.1 (rest.map (·.1))) ∨
+      CollisionIn sha256 ((first :: rest).flatMap fun x => x.2.seamInputs x.1)
+  | (p, w), [], hb, _ => by
+    obtain ⟨cs, st, op⟩ := hb (p, w) List.mem_cons_self
+    exact .inl ⟨⟨childHash p, w.cr⟩, [⟨signatures p, lastHash p, cs⟩], rfl, op,
+      Chain.snoc (Chain.nil _) st, rfl⟩
+  | (p, w), (q, wq) :: rest, hb, hs => by
+    obtain ⟨cs, st, op⟩ := hb (p, w) List.mem_cons_self
+    rcases banks_chain (q, wq) rest (fun x hx => hb x (List.mem_cons_of_mem _ hx)) hs.2 with
+      ⟨t, bs, len, ⟨xl, hx⟩, ch, ht⟩ | col
     · have seam : childHash p = parentHash q := hs.1
       have hc : childHash p = sha256 (sha256 (parentHash p ++
-          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize cr) := st.hash
+          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize w.cr) := st.hash
       have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
-          lastHash p) ++ serialize cr) = sha256 (x ++ serialize s1.raw) := by
+          lastHash p) ++ serialize w.cr) = sha256 (wq.openInner ++ serialize wq.pr) := by
         rw [← hc, ← hx]; exact seam
       rcases Chain.open_binds (by rw [Chain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
-      · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
-          cases s1
-          simp only at h1 raw
-          rw [seam, raw, h1]
-        refine .inl ⟨⟨parentHash p, pr⟩, t, [⟨signatures p, lastHash p, cs⟩] ++ bs, by simp [len],
-          rfl, op, ?_, ht⟩
+      · have meet : (⟨childHash p, w.cr⟩ : State) = ⟨parentHash q, wq.pr⟩ := by
+          rw [seam, raw]
+        refine .inl ⟨t, [⟨signatures p, lastHash p, cs⟩] ++ bs, by simp [len], op, ?_, ht⟩
         exact Chain.chain_append (Chain.snoc (Chain.nil _) st) (meet ▸ ch)
-      · exact .inr col
-    · exact .inr col
+      · refine .inr (col.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_flatMap.2 ⟨(p, w), List.mem_cons_self, by simp [StepWit.seamInputs, StepWit.closeInput]⟩
+        · exact List.mem_flatMap.2 ⟨(q, wq), List.mem_cons_of_mem _ List.mem_cons_self,
+            by simp [StepWit.seamInputs, StepWit.openInput]⟩
+    · refine .inr (col.mono fun z hz => ?_)
+      obtain ⟨x, hx, hzx⟩ := List.mem_flatMap.1 hz
+      exact List.mem_flatMap.2 ⟨x, List.mem_cons_of_mem _ hx, hzx⟩
 
-/-- **A sequence of banks proved flat is the fold's chain of those banks.** Who discharges the
-hypotheses: `hb` is each claim's acceptance (`accepted_bank` or `committed_bank` without their
-last step, or `SlabKey.accepts_means`); `hs` is the node's comparison of 32 bytes per seam. -/
-theorem banks_fold (p : List Word) (rest : List (List Word))
-    (hb : ∀ q ∈ p :: rest, ∃ n, Bank n q) (hs : Seams (p :: rest)) :
-    BankInv (parentHash p) (lastHashOf p rest) (rest.length + 1) ∨ Collision := by
-  rcases banks_chain p rest hb hs with ⟨s0, t, bs, len, h0, op, ch, ht⟩ | col
-  · exact .inl ⟨s0, t, bs, len, h0, ch, ht, fun _ => h0 ▸ op⟩
+/-- **A sequence of banks proved flat is the fold's chain of those banks.** -/
+theorem banks_fold (first : List Word × StepWit) (rest : List (List Word × StepWit))
+    (hb : ∀ x ∈ first :: rest, ∃ cs, BankAt x.1 x.2 cs) (hs : Seams (first.1 :: rest.map (·.1))) :
+    BankInv (parentHash first.1) (lastHashOf first.1 (rest.map (·.1))) (rest.length + 1) ∨
+      CollisionIn sha256 ((first :: rest).flatMap fun x => x.2.seamInputs x.1) := by
+  rcases banks_chain first rest hb hs with ⟨t, bs, len, op, ch, ht⟩ | col
+  · exact .inl ⟨⟨parentHash first.1, first.2.pr⟩, t, bs, len, rfl, ch, ht, fun _ => op.opened⟩
   · exact .inr col
 
 /-! ## From what a node holds -/
@@ -370,11 +426,12 @@ each entry admitted by recomputing `bankKey` of the claim's shape or by a checke
 against it); `hacc` the node's lookup; `proved` the proof system's statement for the claim's
 proof. -/
 theorem accepted_bank {R : SlabKey.Rels} (hR : ArxRels R) {Hk : SlabKey.Key → Digest50}
-    {reg : SlabKey.Registry Shape} (hreg : SlabKey.Registry.Sound (bankCanon R hR) Hk reg)
+    {reg : SlabKey.Registry Shape} {keys : List SlabKey.Key}
+    (hreg : SlabKey.Registry.Sound (bankCanon R hR) Hk reg keys)
     (cl : SlabKey.Claim Shape) (hacc : reg.accepts cl = true)
-    (proved : ∃ k, Hk k = cl.key ∧ k.proves R cl.pubIo) :
-    Nonempty (Digest50.Collision Hk) ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
-  (SlabKey.accepts_means hreg hacc proved).imp id bank_fold
+    {k : SlabKey.Key} (hk : Hk k = cl.key) (hproves : k.proves R cl.pubIo) :
+    CollisionIn Hk (k :: keys) ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
+  (SlabKey.accepts_means hreg hacc hk hproves).imp id bank_fold
 
 /-- What a bank claim carries when its key is named by its code: the shape and the public words.
 There is no key digest and no registry: the shape is 24 bytes per account change, and the key is
@@ -398,40 +455,70 @@ theorem planned_bank {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {
     Bad ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
   (SlabKey.planned_child sound hw hval hcheck).imp id bank_fold
 
+/-- Boundary witness extracted from a planned claim and its proof via `extract`. -/
+def plannedWit {Proof : Type} (extract : SlabKey.Key → List Word → Proof → (Nat → Word))
+    (cl : Planned Shape) (π : Proof) : StepWit :=
+  wholeWit cl.shape (extract (SlabKey.Circuit.key (stepCircuit cl.shape)) cl.pubIo π)
+
 /-- **A chain of banks, each under the key of its own block.** The receiver of `first :: rest`
 computes each claim's wiring value from its shape, verifies each proof with it, and compares 32
-bytes per seam. It concludes the fold's statement of the whole chain, or a SHA-256 collision, or
-the failure event. Who discharges the hypotheses: as in `planned_bank`, for every claim; `hs`
-the seam comparisons. -/
+bytes per seam. It concludes the fold's statement of the whole chain, or two seam outer preimages
+extracted from the claims' proofs collide under SHA-256, or the failure event. -/
 theorem planned_banks {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {Bad : Prop}
     {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (extract : SlabKey.Key → List Word → Proof → (Nat → Word))
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.Sat R pub (extract k pub π))
     {weight : Shape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (bankCanon R hR).key c = some k ∧ wiring k x = v)
-    (first : Planned Shape) (rest : List (Planned Shape))
-    (hver : ∀ cl ∈ first :: rest, ∃ (π : Proof) (v : Val),
-      weight cl.shape (point cl.pubIo π) = some v ∧ check cl.pubIo π v)
-    (hs : Seams (first.pubIo :: rest.map (·.pubIo))) :
-    Bad ∨ Collision ∨ BankInv (parentHash first.pubIo)
-      (lastHashOf first.pubIo (rest.map (·.pubIo))) (rest.length + 1) := by
+    (first : Planned Shape × Proof) (rest : List (Planned Shape × Proof))
+    (hver : ∀ x ∈ first :: rest, ∃ v : Val,
+      weight x.1.shape (point x.1.pubIo x.2) = some v ∧ check x.1.pubIo x.2 v)
+    (hs : Seams (first.1.pubIo :: rest.map (fun x => x.1.pubIo))) :
+    Bad ∨
+      CollisionIn sha256
+        ((first :: rest).flatMap fun x => (plannedWit extract x.1 x.2).seamInputs x.1.pubIo) ∨
+      BankInv (parentHash first.1.pubIo)
+        (lastHashOf first.1.pubIo (rest.map fun x => x.1.pubIo)) (rest.length + 1) := by
   by_cases bad : Bad
   · exact .inl bad
-  · have each : ∀ q ∈ first.pubIo :: rest.map (·.pubIo), ∃ n, Bank n q := by
+  · let mk : Planned Shape × Proof → List Word × StepWit :=
+      fun x => (x.1.pubIo, plannedWit extract x.1 x.2)
+    have agrees : ∀ s : Shape, SlabKey.Agrees R (stepCircuit s) := by
+      intro s b hb i o
+      simp only [stepCircuit, List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with rfl | rfl | rfl
+      · exact hR.blake3 i o
+      · exact hR.sha256 i o
+      · exact hR.blake3Packed i o
+    have each : ∀ q ∈ mk first :: rest.map mk, ∃ cs, BankAt q.1 q.2 cs := by
       intro q hq
-      have : ∃ cl ∈ first :: rest, cl.pubIo = q := by
+      have : ∃ x ∈ first :: rest, mk x = q := by
         rcases List.mem_cons.1 hq with rfl | hq
         · exact ⟨first, List.mem_cons_self, rfl⟩
-        · obtain ⟨cl, hcl, rfl⟩ := List.mem_map.1 hq
-          exact ⟨cl, List.mem_cons_of_mem _ hcl, rfl⟩
-      obtain ⟨cl, hcl, rfl⟩ := this
-      obtain ⟨π, v, hv, hc⟩ := hver cl hcl
-      rcases SlabKey.planned_child sound hw hv hc with b | h
-      · exact absurd b bad
-      · exact ⟨_, h⟩
-    rcases banks_fold first.pubIo (rest.map (·.pubIo)) each hs with inv | col
-    · exact .inr (.inr (by simpa using inv))
-    · exact .inr (.inl col)
+        · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hq
+          exact ⟨x, List.mem_cons_of_mem _ hx, rfl⟩
+      obtain ⟨⟨cl, π⟩, hcl, rfl⟩ := this
+      obtain ⟨v, hv, hc⟩ := hver (cl, π) hcl
+      obtain ⟨k, hk, he⟩ := hw cl.shape _ v hv
+      simp only [bankCanon, bankKey] at hk
+      split at hk
+      · next ok =>
+        simp only [Option.some.injEq] at hk
+        subst hk
+        rcases sound _ cl.pubIo π (he ▸ hc) with b | hsat
+        · exact absurd b bad
+        · simp only [shapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+          have hcsat : (stepCircuit cl.shape).Sat cl.pubIo
+              (extract (SlabKey.Circuit.key (stepCircuit cl.shape)) cl.pubIo π) :=
+            (SlabKey.key_sat R (stepCircuit cl.shape) (agrees cl.shape) cl.pubIo _).1 hsat
+          exact ⟨_, step_pub_at hcsat (fun c hc => changeOk_wf (ok.1 c hc)) ok.2⟩
+      · cases hk
+    have hmap : (rest.map mk).map (·.1) = rest.map (fun x => x.1.pubIo) := by
+      simp [mk, List.map_map, Function.comp_def]
+    rcases banks_fold (mk first) (rest.map mk) each (hmap.symm ▸ hs) with inv | col
+    · exact .inr (.inr (by simpa [mk, hmap] using inv))
+    · exact .inr (.inl (by simpa [mk, List.flatMap_map, Function.comp_def] using col))
 
 /-! ## The converse: the fold's statement of one bank is a flat statement
 
@@ -536,6 +623,19 @@ theorem bank_iff_fold (h0 h : Bytes) :
 
 /-! ## The tree-opened key -/
 
+/-- `RootBank` with explicit boundary witness `w` and root-record delta `d`. -/
+def RootBankAt (p : List Word) (w : StepWit) (d : SignedDifference.DeltaOn Root.Root) : Prop :=
+  Root.Step ⟨parentHash p, w.pr⟩ ⟨signatures p, lastHash p, d⟩ ⟨childHash p, w.cr⟩ ∧
+    OpenedAt (parentHash p) w.openInner w.pr
+
+/-- `RootBankAt` from its parts, with the boundary witness given by its three fields. -/
+theorem RootBankAt.intro {p : List Word} {openInner : Bytes} {pr cr : Raw}
+    {d : SignedDifference.DeltaOn Root.Root}
+    (st : Root.Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, d⟩ ⟨childHash p, cr⟩)
+    (hl : openInner.length = 32) (ho : parentHash p = sha256 (openInner ++ serialize pr)) :
+    RootBankAt p ⟨openInner, pr, cr⟩ d :=
+  ⟨st, hl, ho⟩
+
 /-- **The statement of one bank over root records**, on public words: a parent vector that opens
 from the parent bank hash, a child vector and a table of root records (each an account's
 address, its image's length and BLAKE3 root output, bound by an opening) that make a `Root.Step`
@@ -545,10 +645,66 @@ def RootBank : SlabKey.Statement := fun p =>
     Root.Step ⟨parentHash p, pr⟩ ⟨signatures p, lastHash p, d⟩ ⟨childHash p, cr⟩ ∧
       Opened (parentHash p) pr
 
+theorem BankAt.of_empty (openInner last : Bytes) (hi : openInner.length = 32)
+    (hl : last.length = 32) (pr : Raw) (sig : UInt64) :
+    let ph := sha256 (openInner ++ serialize pr)
+    let cr := Chain.advance pr []
+    let ch := bankHash ph sig last cr
+    BankAt (words ph sig last ch) ⟨openInner, pr, cr⟩ [] := by
+  intro ph cr ch
+  obtain ⟨rp, rc, rs, rl⟩ := words_reads ph sig last ch (Chain.sha256_length _) hl (Chain.sha256_length _)
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, hi, ?_⟩
+  · show Bank.shape (Chain.delta []) = true; decide
+  · simpa [rl] using hl
+  · simp [cr]
+  · simp [rp, rc, rs, rl, ch]
+  · simp [rp, ph]
+
+theorem RootBankAt.of_empty (openInner last : Bytes) (hi : openInner.length = 32)
+    (hl : last.length = 32) (pr : Raw) (sig : UInt64) :
+    let ph := sha256 (openInner ++ serialize pr)
+    let cr := Root.advance pr ⟨[], []⟩
+    let ch := bankHash ph sig last cr
+    RootBankAt (words ph sig last ch) ⟨openInner, pr, cr⟩ ⟨[], []⟩ := by
+  intro ph cr ch
+  obtain ⟨rp, rc, rs, rl⟩ := words_reads ph sig last ch (Chain.sha256_length _) hl (Chain.sha256_length _)
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, hi, ?_⟩
+  · exact ⟨.nil, .nil, (fun _ h => nomatch h), (fun _ h => nomatch h)⟩
+  · simpa [rl] using hl
+  · simp [cr]
+  · simp [rp, rc, rs, rl, ch]
+  · simp [rp, ph]
+
 /-- What the tree-opened key depends on (`PanZk.Solana.BankOpen.Shape`): the changes by form (each
 side's image length, the chunks a change opens and, for a pair of one length, a word where the two
 differ), how many there are of each, and the order of their addresses. -/
 abbrev OpenShape := PanZk.Solana.BankOpen.Shape
+
+/-- The boundary witness extracted from a tree-opened bank trace. -/
+def openWit (s : OpenShape) (w : Nat → Word) : StepWit :=
+  ⟨openInnerAt (PanZk.Solana.BankOpen.openBase s) w, laneRaw w parentAccA,
+    laneRaw w (PanZk.Solana.BankOpen.stepAcc s)⟩
+
+/-- **One tree-opened bank that reads old sides, on its public words, with explicit boundary witness.** -/
+theorem read_pub_at {s : OpenShape} (hs : s.Ok) {p : List Word}
+    {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w)
+    (g : Carried.Good (OpenStep.readRecs w s)) :
+    RootBankAt p (openWit s w) (OpenStep.deltaOf w s) := by
+  have st := OpenStep.stepCircuit_step s hs p w h g
+  have hx := PanZk.Solana.BankOpen.stepCircuit_opens_at s p w h
+  have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
+  have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
+  refine RootBankAt.intro ?_ (openInnerAt_length (PanZk.Solana.BankOpen.openBase s) w) ?_
+  · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
+      simp only [Step.parentState, parentHash, hi]
+    have e2 : OpenStep.childState w s = ⟨childHash p, laneRaw w (PanZk.Solana.BankOpen.stepAcc s)⟩ := by
+      simp only [OpenStep.childState, hch]
+    have e3 : OpenStep.blockOf w s = ⟨signatures p, lastHash p, OpenStep.deltaOf w s⟩ := by
+      simp only [OpenStep.blockOf, signatures, lastHash, hi]
+    rw [e1, e2, e3] at st
+    exact st
+  · rw [hi] at hx
+    exact hx
 
 /-- **One tree-opened bank that reads old sides, on its public words.** A satisfying trace of the
 tree-opened circuit of a shape that checks, whose read table is good (`Carried.Good`: every record
@@ -561,21 +717,9 @@ that reads nothing (`open_pub`). -/
 theorem read_pub {s : OpenShape} (hs : s.Ok) {p : List Word}
     {w : Nat → Word} (h : (PanZk.Solana.BankOpen.stepCircuit s).Sat p w)
     (g : Carried.Good (OpenStep.readRecs w s)) : RootBank p := by
-  have st := OpenStep.stepCircuit_step s hs p w h g
-  obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens s p w h
-  have hi := inner_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
-  have hch := childHash_eq (c := (PanZk.Solana.BankOpen.stepCircuit s).base) rfl h.1
-  refine ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s), OpenStep.deltaOf w s, ?_, x, xl, ?_⟩
-  · have e1 : Step.parentState w = ⟨parentHash p, laneRaw w parentAccA⟩ := by
-      simp only [Step.parentState, parentHash, hi]
-    have e2 : OpenStep.childState w s = ⟨childHash p, laneRaw w (PanZk.Solana.BankOpen.stepAcc s)⟩ := by
-      simp only [OpenStep.childState, hch]
-    have e3 : OpenStep.blockOf w s = ⟨signatures p, lastHash p, OpenStep.deltaOf w s⟩ := by
-      simp only [OpenStep.blockOf, signatures, lastHash, hi]
-    rw [e1, e2, e3] at st
-    exact st
-  · rw [hi] at hx
-    exact hx
+  obtain ⟨st, op⟩ := read_pub_at hs h g
+  exact ⟨laneRaw w parentAccA, laneRaw w (PanZk.Solana.BankOpen.stepAcc s), OpenStep.deltaOf w s,
+    st, op.opened⟩
 
 /-- A step that reads nothing has a good read table. -/
 theorem no_reads {s : OpenShape} (hr : s.reads = 0) (w : Nat → Word) : Carried.Good (OpenStep.readRecs w s) := by
@@ -646,21 +790,33 @@ theorem openKeyBytes_sound (R : SlabKey.Rels) (hR : ArxRels R) {limit before : N
 
 /-! ## The tree-opened statement beside the whole-image one -/
 
-/-- **The whole-image statement gives the root-record statement**, or a BLAKE3 compression
-collision is exhibited (`Root.step_of_step`). -/
-theorem bank_root {n : Nat} {p : List Word} (h : Bank n p) :
-    RootBank p ∨ PanZk.Solana.Blake3.Collision := by
-  obtain ⟨pr, cr, cs, _, st, op⟩ := h
+/-- **The whole-image statement gives the root-record statement**, or two BLAKE3 compression
+inputs evaluated for the change table's images collide (`Root.step_of_step`). -/
+theorem bank_root {p : List Word} {w : StepWit} {cs : List PanZk.Solana.Change}
+    (h : BankAt p w cs) :
+    RootBankAt p w (Root.rdelta (Chain.delta cs)) ∨
+      CollisionIn PanZk.Solana.Blake3.compChain (Root.blockBlake3Inputs ⟨signatures p, lastHash p, cs⟩) := by
+  obtain ⟨st, op⟩ := h
   rcases Root.step_of_step st with st' | col
-  · exact .inl ⟨pr, cr, _, st', op⟩
+  · exact .inl ⟨st', op⟩
   · exact .inr col
 
-/-- **The fold's statement of one bank gives the root-record statement** of public words holding
-its two hashes, or a BLAKE3 compression collision is exhibited. -/
-theorem fold_root {h0 h : Bytes} (inv : BankInv h0 h 1) :
-    (∃ p, RootBank p ∧ parentHash p = h0 ∧ childHash p = h) ∨ PanZk.Solana.Blake3.Collision := by
-  obtain ⟨_, p, hb, e0, e1⟩ := fold_bank inv
-  exact (bank_root hb).imp (fun r => ⟨p, r, e0, e1⟩) id
+/-- **A single folded bank step gives the root-record statement** of public words holding its two
+hashes, or two BLAKE3 compression inputs evaluated for the block's images collide. -/
+theorem fold_root {s0 s : State} {b : Block} (st : Chain.Step s0 b s)
+    (op : Opened s0.hash s0.raw) :
+    (∃ p, RootBank p ∧ parentHash p = s0.hash ∧ childHash p = s.hash) ∨
+      CollisionIn PanZk.Solana.Blake3.compChain (Root.blockBlake3Inputs b) := by
+  obtain ⟨x, xl, hx⟩ := op
+  have hph : s0.hash.length = 32 := by rw [hx, Chain.sha256_length]
+  have hch : s.hash.length = 32 := by rw [st.hash]; exact Chain.sha256_length _
+  obtain ⟨rp, rc, rs, rl⟩ := words_reads s0.hash b.signatures b.last s.hash hph st.last hch
+  rcases Root.step_of_step st with st' | col
+  · refine .inl ⟨words s0.hash b.signatures b.last s.hash,
+      ⟨s0.raw, s.raw, (Root.block b).delta, ?_, x, xl, ?_⟩, rp, rc⟩
+    · rw [rp, rc, rs, rl]; exact st'
+    · rw [rp]; exact hx
+  · exact .inr col
 
 /-- **The converse, given the images.** A root-record step whose table is the root records of a
 table of images `cs` of `Chain`'s shape makes `Bank cs.length`. Who discharges the hypotheses: the
@@ -691,35 +847,41 @@ theorem root_chain_append {s m : State} {bs : List Root.Block} (h1 : Root.Chain 
 
 /-- **A sequence of tree-opened claims is a chain over root records** of as many banks from a
 state that opens from the first parent hash, or a SHA-256 collision is exhibited. -/
-theorem root_chain : ∀ (p : List Word) (rest : List (List Word)),
-    (∀ q ∈ p :: rest, RootBank q) → Seams (p :: rest) →
-    (∃ (s0 t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
-      s0.hash = parentHash p ∧ Opened (parentHash p) s0.raw ∧ Root.Chain s0 bs t ∧
-      t.hash = lastHashOf p rest) ∨ Collision
-  | p, [], hb, _ => by
-    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
-    exact .inl ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨signatures p, lastHash p, d⟩], rfl, rfl,
-      op, Root.Chain.snoc (Root.Chain.nil _) st, rfl⟩
-  | p, q :: rest, hb, hs => by
-    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
-    rcases root_chain q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq')) hs.2 with
-      ⟨s1, t, bs, len, h1, ⟨x, xl, hx⟩, ch, ht⟩ | col
+theorem root_chain : ∀ (first : List Word × StepWit) (rest : List (List Word × StepWit)),
+    (∀ x ∈ first :: rest, ∃ d, RootBankAt x.1 x.2 d) → Seams (first.1 :: rest.map (·.1)) →
+    (∃ (t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
+      OpenedAt (parentHash first.1) first.2.openInner first.2.pr ∧
+      Root.Chain ⟨parentHash first.1, first.2.pr⟩ bs t ∧
+      t.hash = lastHashOf first.1 (rest.map (·.1))) ∨
+      CollisionIn sha256 ((first :: rest).flatMap fun x => x.2.seamInputs x.1)
+  | (p, w), [], hb, _ => by
+    obtain ⟨d, st, op⟩ := hb (p, w) List.mem_cons_self
+    exact .inl ⟨⟨childHash p, w.cr⟩, [⟨signatures p, lastHash p, d⟩], rfl, op,
+      Root.Chain.snoc (Root.Chain.nil _) st, rfl⟩
+  | (p, w), (q, wq) :: rest, hb, hs => by
+    obtain ⟨d, st, op⟩ := hb (p, w) List.mem_cons_self
+    rcases root_chain (q, wq) rest (fun x hx => hb x (List.mem_cons_of_mem _ hx)) hs.2 with
+      ⟨t, bs, len, ⟨xl, hx⟩, ch, ht⟩ | col
     · have seam : childHash p = parentHash q := hs.1
       have hc : childHash p = sha256 (sha256 (parentHash p ++
-          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize cr) := st.hash
+          PanZk.Solana.BankSlab.le64 (signatures p) ++ lastHash p) ++ serialize w.cr) := st.hash
       have eq : sha256 (sha256 (parentHash p ++ PanZk.Solana.BankSlab.le64 (signatures p) ++
-          lastHash p) ++ serialize cr) = sha256 (x ++ serialize s1.raw) := by
+          lastHash p) ++ serialize w.cr) = sha256 (wq.openInner ++ serialize wq.pr) := by
         rw [← hc, ← hx]; exact seam
       rcases Chain.open_binds (by rw [Chain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
-      · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
-          cases s1
-          simp only at h1 raw
-          rw [seam, raw, h1]
-        refine .inl ⟨⟨parentHash p, pr⟩, t, [⟨signatures p, lastHash p, d⟩] ++ bs, by simp [len],
-          rfl, op, ?_, ht⟩
+      · have meet : (⟨childHash p, w.cr⟩ : State) = ⟨parentHash q, wq.pr⟩ := by
+          rw [seam, raw]
+        refine .inl ⟨t, [⟨signatures p, lastHash p, d⟩] ++ bs, by simp [len], op, ?_, ht⟩
         exact root_chain_append (Root.Chain.snoc (Root.Chain.nil _) st) (meet ▸ ch)
-      · exact .inr col
-    · exact .inr col
+      · refine .inr (col.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_flatMap.2 ⟨(p, w), List.mem_cons_self, by simp [StepWit.seamInputs, StepWit.closeInput]⟩
+        · exact List.mem_flatMap.2 ⟨(q, wq), List.mem_cons_of_mem _ List.mem_cons_self,
+            by simp [StepWit.seamInputs, StepWit.openInput]⟩
+    · refine .inr (col.mono fun z hz => ?_)
+      obtain ⟨x, hx, hzx⟩ := List.mem_flatMap.1 hz
+      exact List.mem_flatMap.2 ⟨x, List.mem_cons_of_mem _ hx, hzx⟩
 
 /-- **What a chain of tree-opened bank proofs binds.** Claims with `RootBank` whose hashes meet
 are a chain over root records from a state that opens from the first parent hash to the last
@@ -735,23 +897,30 @@ as many banks, the records it was shown are that history's records, bank by bank
 the hypotheses: `hb` each claim's acceptance (`planned_open`); `hs` the node's 32-byte comparison
 per seam; `hcp` the receiver's choice of checkpoint; `o'`, `hc'`, `len`, `eq` describe the history
 over images the receiver compares against (Agave's, for instance), which no proof here provides. -/
-theorem open_banks_bind (cp : Chain.Checkpoint) (p : List Word) (rest : List (List Word))
-    (hb : ∀ q ∈ p :: rest, RootBank q) (hs : Seams (p :: rest)) (hcp : cp.bank = parentHash p)
-    {s0' s' : State} {bs' : List Block} (o' : Chain.Opens cp s0') (hc' : Chain s0' bs' s')
-    (len : bs'.length = rest.length + 1) (eq : s'.hash = lastHashOf p rest) :
-    Collision ∨ ∃ (s0 t : State) (bs : List Root.Block), Root.Chain s0 bs t ∧
-      s0.hash = parentHash p ∧ t.hash = lastHashOf p rest ∧ bs.length = bs'.length ∧
-      ((∀ (k : Nat) (b : Root.Block) (b' : Block), bs[k]? = some b → bs'[k]? = some b' →
-          Root.Same b (Root.block b')) ∨
-        Collision ∨
-        (∃ k : Nat, ∃ b : Root.Block, ∃ b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
-          Root.Relation b.delta (Root.block b').delta) ∨
-        PanZk.Solana.Blake3.Collision) := by
-  rcases root_chain p rest hb hs with ⟨s0, t, bs, l, h0, ⟨x, xl, hx⟩, ch, ht⟩ | col
-  · have o : Chain.Opens cp s0 := ⟨h0.trans hcp.symm, x, xl, hcp.trans hx⟩
+theorem open_banks_bind (cp : Chain.Checkpoint) (first : List Word × StepWit)
+    (rest : List (List Word × StepWit))
+    (hb : ∀ x ∈ first :: rest, ∃ d, RootBankAt x.1 x.2 d) (hs : Seams (first.1 :: rest.map (·.1)))
+    (hcp : cp.bank = parentHash first.1)
+    {inner' : Bytes} {s0' s' : State} {bs' : List Block}
+    (o' : Chain.OpensWith cp inner' s0') (hc' : Chain s0' bs' s')
+    (len : bs'.length = rest.length + 1) (eq : s'.hash = lastHashOf first.1 (rest.map (·.1))) :
+    CollisionIn sha256 ((first :: rest).flatMap fun x => x.2.seamInputs x.1) ∨
+      ∃ (t : State) (bs : List Root.Block),
+        Root.Chain ⟨parentHash first.1, first.2.pr⟩ bs t ∧
+        t.hash = lastHashOf first.1 (rest.map (·.1)) ∧ bs.length = bs'.length ∧
+        ((∀ (k : Nat) (b : Root.Block) (b' : Block), bs[k]? = some b → bs'[k]? = some b' →
+            Root.Same b (Root.block b')) ∨
+          CollisionIn sha256
+            (Root.receiptInputs first.2.openInner ⟨parentHash first.1, first.2.pr⟩ bs ++
+              Chain.receiptInputs inner' s0' bs') ∨
+          (∃ k : Nat, ∃ b : Root.Block, ∃ b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
+            Root.Relation b.delta (Root.block b').delta) ∨
+          CollisionIn PanZk.Solana.Blake3.compChain (bs'.flatMap Root.blockBlake3Inputs)) := by
+  rcases root_chain first rest hb hs with ⟨t, bs, l, ⟨xl, hx⟩, ch, ht⟩ | col
+  · have o : Chain.OpensWith cp first.2.openInner ⟨parentHash first.1, first.2.pr⟩ :=
+      ⟨hcp.symm, xl, hcp.trans hx⟩
     have l' : bs.length = bs'.length := l.trans len.symm
-    exact .inr ⟨s0, t, bs, ch, h0, ht, l',
-      Root.chain_binds_images o o' ch hc' l' (ht.trans eq.symm)⟩
+    exact .inr ⟨t, bs, ch, ht, l', Root.chain_binds_images o o' ch hc' l' (ht.trans eq.symm)⟩
   · exact .inl col
 
 /-! ## Steps that read old sides, in a chain -/
@@ -761,6 +930,12 @@ structure Reading where
   shape : OpenShape
   pubIo : List Word
   w : Nat → Word
+
+/-- Boundary witness of a `Reading`. -/
+def Reading.wit (x : Reading) : StepWit := openWit x.shape x.w
+
+/-- Seam SHA-256 outer preimages of a `Reading`. -/
+def Reading.seamInputs (x : Reading) : List Bytes := x.wit.seamInputs x.pubIo
 
 /-- The step's shape checks and its circuit holds on the trace. -/
 structure Reading.Ok (x : Reading) : Prop where
@@ -794,6 +969,13 @@ theorem readings_good {xs : List Reading} (ok : ∀ x ∈ xs, x.Ok) (seam : Seam
   exact ⟨y.w, y.shape, index, lt,
     OpenStep.stepCircuit_added _ oky.shape _ _ oky.sat (ih (t - back) (by omega) y hy), hh, hl⟩
 
+/-- **The steps of a seamed span each make `RootBankAt`** at their trace boundary witness. -/
+theorem readings_pub_at {xs : List Reading} (ok : ∀ x ∈ xs, x.Ok) (seam : Seamed xs) :
+    ∀ x ∈ xs, RootBankAt x.pubIo x.wit (OpenStep.deltaOf x.w x.shape) := by
+  intro x hx
+  obtain ⟨t, ht⟩ := List.mem_iff_getElem?.1 hx
+  exact read_pub_at (ok x hx).shape (ok x hx).sat (readings_good ok seam t x ht)
+
 /-- **The steps of a seamed span each make `RootBank`** of their public words.
 
 Who discharges the hypotheses: `ok` each proof's statement for its circuit and the shape's check
@@ -806,23 +988,31 @@ theorem readings_pub {xs : List Reading} (ok : ∀ x ∈ xs, x.Ok) (seam : Seame
   exact read_pub (ok x hx).shape (ok x hx).sat (readings_good ok seam t x ht)
 
 /-- **A seamed span is a chain over root records** of as many banks from a state that opens from the
-first parent hash, or a SHA-256 collision is exhibited.
-
-Who discharges the hypotheses: `ok`, `seam` as in `readings_pub`; `hs` the 32-byte comparison of bank
-hashes per seam. -/
+first parent hash, or two seam outer preimages of the readings collide under SHA-256. -/
 theorem readings_chain (x : Reading) (rest : List Reading) (ok : ∀ y ∈ x :: rest, y.Ok) (seam : Seamed (x :: rest))
     (hs : Seams (x.pubIo :: rest.map (·.pubIo))) :
-    (∃ (s0 t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
-      s0.hash = parentHash x.pubIo ∧ Opened (parentHash x.pubIo) s0.raw ∧ Root.Chain s0 bs t ∧
-      t.hash = lastHashOf x.pubIo (rest.map (·.pubIo))) ∨ Collision := by
-  have all := readings_pub ok seam
-  have hb : ∀ q ∈ x.pubIo :: rest.map (·.pubIo), RootBank q := by
+    (∃ (t : State) (bs : List Root.Block), bs.length = rest.length + 1 ∧
+      OpenedAt (parentHash x.pubIo) x.wit.openInner x.wit.pr ∧
+      Root.Chain ⟨parentHash x.pubIo, x.wit.pr⟩ bs t ∧
+      t.hash = lastHashOf x.pubIo (rest.map (·.pubIo))) ∨
+      CollisionIn sha256 ((x :: rest).flatMap Reading.seamInputs) := by
+  have all := readings_pub_at ok seam
+  let mk : Reading → List Word × StepWit := fun y => (y.pubIo, y.wit)
+  have hb : ∀ q ∈ mk x :: rest.map mk, ∃ d, RootBankAt q.1 q.2 d := by
     intro q hq
     rcases List.mem_cons.1 hq with rfl | hq
-    · exact all x List.mem_cons_self
+    · exact ⟨_, all x List.mem_cons_self⟩
     · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hq
-      exact all y (List.mem_cons_of_mem _ hy)
-  simpa using root_chain x.pubIo (rest.map (·.pubIo)) hb hs
+      exact ⟨_, all y (List.mem_cons_of_mem _ hy)⟩
+  have hmap : (rest.map mk).map (·.1) = rest.map (·.pubIo) := by
+    simp [mk, List.map_map, Function.comp_def]
+  have res := root_chain (mk x) (rest.map mk) hb (hmap.symm ▸ hs)
+  simp only [mk, List.length_map, hmap, List.flatMap_cons, List.flatMap_map] at res
+  rcases res with r | c
+  · exact .inl r
+  · refine .inr ?_
+    rw [List.flatMap_cons]
+    exact c
 
 /-- **A tree-opened claim that names its shape.** As `planned_bank`, for `openCanon`: the receiver
 computes the wiring value of `openKey` of the claimed shape and verifies the proof with it. Who

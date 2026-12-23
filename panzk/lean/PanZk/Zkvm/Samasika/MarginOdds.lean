@@ -186,13 +186,13 @@ section Odds
 variable {hs os : List Nat} {total PL PH DP PA DA : Nat}
 
 /-- **Few isolated honest slots in a window are rare.** Of all draws, those with fewer than `φ` isolated honest slots
-in the `W` slots from `a` on are at most the fraction `v 0 · (L / (DP · E))^W · (E / Y)^(φ - 1)`. -/
-theorem honest_window_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {a W N φ : Nat} (hN : a + W ≤ N) (hφ : 0 < φ)
+in the `W` slots from `a` on are at most the fraction `v 0 / m0 · (L / (DP · E))^W · (E / Y)^(φ - 1)`. -/
+theorem honest_window_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {a W N φ : Nat} (hN : a + W ≤ N) (hφ : 0 < φ)
     (hφW : φ ≤ W + 1) :
     failures (draws hs.length os.length N)
         (fun ω => φ ≤ slotsIn (isolated Δ (won (producersOf hs os ω) total true)) a (a + W)) *
-        (Y ^ (φ - 1) * E ^ (W - (φ - 1)) * DP ^ W) ≤ v 0 * L ^ W * (draws hs.length os.length N).length := by
+        (Y ^ (φ - 1) * E ^ (W - (φ - 1)) * DP ^ W * m0) ≤ v 0 * L ^ W * (draws hs.length os.length N).length := by
   have h1 : failures (draws hs.length os.length N)
       (fun ω => φ ≤ slotsIn (isolated Δ (won (producersOf hs os ω) total true)) a (a + W)) ≤
       (draws hs.length os.length N).countP fun ω =>
@@ -228,17 +228,17 @@ theorem off_window_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Y E : 
 /-- **The race.** Of all draws, those on which the slots won off the rules in the `n` slots from `a'` on are not fewer
 than the isolated honest slots in the `m` slots from `a` on are at most the fraction
 
-  `v 0 · (L / (DP · E))^m · ((PA · E + (DA - PA) · Y) / (DA · Y))^n`:
+  `v 0 / m0 · (L / (DP · E))^m · ((PA · E + (DA - PA) · Y) / (DA · Y))^n`:
 
 a factor for each slot in which an isolated honest slot is counted and a factor for each slot in which a slot won off
 the rules is. The two windows are any two. -/
-theorem race_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {a m a' n N : Nat} (ha : a + m ≤ N)
+theorem race_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {a m a' n N : Nat} (ha : a + m ≤ N)
     (ha' : a' + n ≤ N) :
     failures (draws hs.length os.length N)
         (fun ω => slotsIn (won (producersOf hs os ω) total false) a' (a' + n) <
           slotsIn (isolated Δ (won (producersOf hs os ω) total true)) a (a + m)) *
-        ((DP * E) ^ m * (DA * Y) ^ n) ≤
+        ((DP * E) ^ m * (DA * Y) ^ n * m0) ≤
       v 0 * L ^ m * (PA * E + (DA - PA) * Y) ^ n * (draws hs.length os.length N).length := by
   -- the draws on which the race is lost in the two windows
   have h1 : failures (draws hs.length os.length N)
@@ -283,10 +283,11 @@ theorem race_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : N
   generalize failures (draws hs.length os.length N) _ = F at *
   generalize (draws hs.length os.length N).countP _ = C at *
   generalize PA * E + (DA - PA) * Y = R at *
-  calc F * ((DP * E) ^ m * (DA * Y) ^ n) ≤ C * ((DP * E) ^ m * (DA * Y) ^ n) := Nat.mul_le_mul_right _ h1
-    _ = C * (E ^ m * Y ^ n) * (DP ^ m * DA ^ n) := by rw [Nat.mul_pow, Nat.mul_pow]; ac_rfl
-    _ ≤ uH ^ rm * SH * (uA ^ rn * SA) * (DP ^ m * DA ^ n) := Nat.mul_le_mul_right _ h2
-    _ = uH ^ rm * uA ^ rn * ((SH * DP ^ m) * (SA * DA ^ n)) := by ac_rfl
+  calc F * ((DP * E) ^ m * (DA * Y) ^ n * m0) ≤ C * ((DP * E) ^ m * (DA * Y) ^ n * m0) :=
+        Nat.mul_le_mul_right _ h1
+    _ = C * (E ^ m * Y ^ n) * (DP ^ m * DA ^ n * m0) := by rw [Nat.mul_pow, Nat.mul_pow]; ac_rfl
+    _ ≤ uH ^ rm * SH * (uA ^ rn * SA) * (DP ^ m * DA ^ n * m0) := Nat.mul_le_mul_right _ h2
+    _ = uH ^ rm * uA ^ rn * ((SH * DP ^ m * m0) * (SA * DA ^ n)) := by ac_rfl
     _ ≤ uH ^ rm * uA ^ rn * (((uH * L) ^ m * v 0) * (uA * R) ^ n) :=
         Nat.mul_le_mul_left _ (Nat.mul_le_mul h3 h4)
     _ = v 0 * L ^ m * R ^ n * (uH ^ N * uA ^ N) := by
@@ -298,11 +299,11 @@ theorem race_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : N
 
 /-- **One fork point, one reader.** Of all draws, those on which `ShortRangeMargin` fails for the fork point `t₀` and
 the reader's slot `now` are at most the fraction of `race_fails_le` with `n = now - t₀` and `m = n + 1 - 2Δ`. -/
-theorem short_margin_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {t₀ now N : Nat} (heard : t₀ + Δ ≤ now)
+theorem short_margin_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {t₀ now N : Nat} (heard : t₀ + Δ ≤ now)
     (hN : now < N) :
     failures (draws hs.length os.length N) (fun ω => ShortRangeMargin (producersOf hs os ω) total Δ t₀ now) *
-        ((DP * E) ^ (now + 1 - t₀ - 2 * Δ) * (DA * Y) ^ (now - t₀)) ≤
+        ((DP * E) ^ (now + 1 - t₀ - 2 * Δ) * (DA * Y) ^ (now - t₀) * m0) ≤
       v 0 * L ^ (now + 1 - t₀ - 2 * Δ) * (PA * E + (DA - PA) * Y) ^ (now - t₀) *
         (draws hs.length os.length N).length := by
   refine Nat.le_trans (Nat.mul_le_mul_right _ (failures_mono fun ω _ race => ⟨heard, ?_⟩))
@@ -317,12 +318,12 @@ theorem short_margin_fails_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y
   · rwa [show t₀ + Δ + (now + 1 - t₀ - 2 * Δ) = now - Δ + 1 by omega] at race
 
 /-- The same as a geometric bound in `n = now - t₀` alone:
-`v 0 · (DP · E / L)^(2Δ - 1) · (L · R / (DP · E · DA · Y))^n`. -/
-theorem short_margin_geometric (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {t₀ now N : Nat} (heard : t₀ + 2 * Δ ≤ now + 1)
+`v 0 / m0 · (DP · E / L)^(2Δ - 1) · (L · R / (DP · E · DA · Y))^n`. -/
+theorem short_margin_geometric (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {t₀ now N : Nat} (heard : t₀ + 2 * Δ ≤ now + 1)
     (hN : now < N) :
     failures (draws hs.length os.length N) (fun ω => ShortRangeMargin (producersOf hs os ω) total Δ t₀ now) *
-        L ^ (2 * Δ - 1) * (DP * E * (DA * Y)) ^ (now - t₀) ≤
+        (L ^ (2 * Δ - 1) * m0) * (DP * E * (DA * Y)) ^ (now - t₀) ≤
       v 0 * (DP * E) ^ (2 * Δ - 1) * (draws hs.length os.length N).length *
         (L * (PA * E + (DA - PA) * Y)) ^ (now - t₀) := by
   have h := short_margin_fails_le odds cert hΔ hYE (t₀ := t₀) (now := now) (N := N) (by omega) hN
@@ -334,8 +335,8 @@ theorem short_margin_geometric (odds : SlotOdds hs os total PL PH DP PA DA) {Δ 
   generalize failures (draws hs.length os.length N) _ = F at *
   generalize (draws hs.length os.length N).length = Om at *
   generalize PA * E + (DA - PA) * Y = R at *
-  calc F * L ^ e * (DP * E * (DA * Y)) ^ (m + e)
-      = F * ((DP * E) ^ m * (DA * Y) ^ (m + e)) * (L ^ e * (DP * E) ^ e) := by
+  calc F * (L ^ e * m0) * (DP * E * (DA * Y)) ^ (m + e)
+      = F * ((DP * E) ^ m * (DA * Y) ^ (m + e) * m0) * (L ^ e * (DP * E) ^ e) := by
         rw [Nat.mul_pow (DP * E), Nat.pow_add (DP * E)]; ac_rfl
     _ ≤ v 0 * L ^ m * R ^ (m + e) * Om * (L ^ e * (DP * E) ^ e) := Nat.mul_le_mul_right _ h
     _ = v 0 * (DP * E) ^ e * Om * (L * R) ^ (m + e) := by
@@ -344,16 +345,16 @@ theorem short_margin_geometric (odds : SlotOdds hs os total PL PH DP PA DA) {Δ 
 /-- **Every fork point before `b` and every reader from `b + k` on.** Of all draws, those on which some
 `ShortRangeMargin` with `t₀ < b` and `b + k ≤ now < N` fails are at most the fraction
 
-  `c · λ^(k + 1) / (1 - λ)^2`,  `λ = L · R / (DP · E · DA · Y)`,  `c = v 0 · (DP · E / L)^(2Δ - 1)`,
+  `c · λ^(k + 1) / (1 - λ)^2`,  `λ = L · R / (DP · E · DA · Y)`,  `c = v 0 / m0 · (DP · E / L)^(2Δ - 1)`,
 
 whatever `b` and the horizon `N` are. -/
-theorem short_margins_fail_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {b k N : Nat} (hk : 2 * Δ ≤ k + 2)
+theorem short_margins_fail_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {b k N : Nat} (hk : 2 * Δ ≤ k + 2)
     (hlam : L * (PA * E + (DA - PA) * Y) ≤ DP * E * (DA * Y)) (hpos : 0 < DP * E * (DA * Y)) :
     failures (draws hs.length os.length N)
         (fun ω => ∀ t₀ now, t₀ < b → b + k ≤ now → now < N →
           ShortRangeMargin (producersOf hs os ω) total Δ t₀ now) *
-        (L ^ (2 * Δ - 1) * (DP * E * (DA * Y) - L * (PA * E + (DA - PA) * Y)) ^ 2 *
+        ((L ^ (2 * Δ - 1) * m0) * (DP * E * (DA * Y) - L * (PA * E + (DA - PA) * Y)) ^ 2 *
           (DP * E * (DA * Y)) ^ (k + 1)) ≤
       v 0 * (DP * E) ^ (2 * Δ - 1) * (L * (PA * E + (DA - PA) * Y)) ^ (k + 1) * (DP * E * (DA * Y)) ^ 2 *
         (draws hs.length os.length N).length := by
@@ -372,7 +373,7 @@ theorem short_margins_fail_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y
   have each : ∀ i, i < b → ∀ j, j < N - (b + k) →
       failures (draws hs.length os.length N)
           (fun ω => ShortRangeMargin (producersOf hs os ω) total Δ (b - 1 - i) (b + k + j)) *
-        L ^ (2 * Δ - 1) * (DP * E * (DA * Y)) ^ (k + 1 + i + j) ≤
+        (L ^ (2 * Δ - 1) * m0) * (DP * E * (DA * Y)) ^ (k + 1 + i + j) ≤
       v 0 * (DP * E) ^ (2 * Δ - 1) * (draws hs.length os.length N).length *
         (L * (PA * E + (DA - PA) * Y)) ^ (k + 1 + i + j) := by
     intro i hi j hj
@@ -390,26 +391,26 @@ theorem short_margins_fail_le (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y
   have inner : ∀ i, i < b →
       (sumOver (List.range (N - (b + k))) fun j => failures (draws hs.length os.length N)
         (fun ω => ShortRangeMargin (producersOf hs os ω) total Δ (b - 1 - i) (b + k + j))) *
-        (L ^ (2 * Δ - 1) * (D - Nm)) * D ^ (k + 1 + i) ≤ K * D * Nm ^ (k + 1 + i) := by
+        ((L ^ (2 * Δ - 1) * m0) * (D - Nm)) * D ^ (k + 1 + i) ≤ K * D * Nm ^ (k + 1 + i) := by
     intro i hi
-    have := geom_sum_le (c := L ^ (2 * Δ - 1)) (K := K) hlam hpos (N - (b + k)) (k + 1 + i) _ (each i hi)
-    calc _ = _ * L ^ (2 * Δ - 1) * D ^ (k + 1 + i) * (D - Nm) := by ac_rfl
+    have := geom_sum_le (c := (L ^ (2 * Δ - 1) * m0)) (K := K) hlam hpos (N - (b + k)) (k + 1 + i) _ (each i hi)
+    calc _ = _ * (L ^ (2 * Δ - 1) * m0) * D ^ (k + 1 + i) * (D - Nm) := by ac_rfl
       _ ≤ K * Nm ^ (k + 1 + i) * D := this
       _ = _ := by ac_rfl
-  have outer := geom_sum_le (c := L ^ (2 * Δ - 1) * (D - Nm)) (K := K * D) hlam hpos b (k + 1) _ inner
+  have outer := geom_sum_le (c := (L ^ (2 * Δ - 1) * m0) * (D - Nm)) (K := K * D) hlam hpos b (k + 1) _ inner
   generalize failures (draws hs.length os.length N) _ = F at *
   generalize (sumOver (List.range b) fun i => sumOver (List.range (N - (b + k))) fun j => _) = S at *
-  calc F * (L ^ (2 * Δ - 1) * (D - Nm) ^ 2 * D ^ (k + 1))
-      ≤ S * (L ^ (2 * Δ - 1) * (D - Nm) ^ 2 * D ^ (k + 1)) := Nat.mul_le_mul_right _ cover
-    _ = S * (L ^ (2 * Δ - 1) * (D - Nm)) * D ^ (k + 1) * (D - Nm) := by rw [Nat.pow_two]; ac_rfl
+  calc F * ((L ^ (2 * Δ - 1) * m0) * (D - Nm) ^ 2 * D ^ (k + 1))
+      ≤ S * ((L ^ (2 * Δ - 1) * m0) * (D - Nm) ^ 2 * D ^ (k + 1)) := Nat.mul_le_mul_right _ cover
+    _ = S * ((L ^ (2 * Δ - 1) * m0) * (D - Nm)) * D ^ (k + 1) * (D - Nm) := by rw [Nat.pow_two]; ac_rfl
     _ ≤ K * D * Nm ^ (k + 1) * D := outer
 
 /-- **Persistence, but for rare draws.** `short_range_persistence` for every fork that leaves before slot `b` and
 every reader from slot `b + k` on, with the margin replaced by the draw: the fraction of draws on which some reader
 does not keep its chain against some such fork is at most the bound of `short_margins_fail_le`. Whoever makes the fork
 may know the whole draw. -/
-theorem persistence_but_rarely (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {b k N : Nat} (hk : 2 * Δ ≤ k + 2)
+theorem persistence_but_rarely (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {b k N : Nat} (hk : 2 * Δ ≤ k + 2)
     (hlam : L * (PA * E + (DA - PA) * Y) ≤ DP * E * (DA * Y)) (hpos : 0 < DP * E * (DA * Y)) :
     failures (draws hs.length os.length N)
         (fun ω => ∀ (p : Params) (mix : Dg → Dg → Dg) (now : Nat) (len : Nat → Nat) (s : SamasikaSummary)
@@ -419,7 +420,7 @@ theorem persistence_but_rarely (odds : SlotOdds hs os total PL PH DP PA DA) {Δ 
           (∀ x, x ∈ fs → x.slot ≤ now ∧ won (producersOf hs os ω) total false x.slot = true) →
           shortRange p now ⟨replay p mix s fs, h₂⟩ ⟨replay p mix s hb, h₁⟩ = true →
           selectChain p now ⟨replay p mix s hb, h₁⟩ ⟨replay p mix s fs, h₂⟩ = ⟨replay p mix s hb, h₁⟩) *
-        (L ^ (2 * Δ - 1) * (DP * E * (DA * Y) - L * (PA * E + (DA - PA) * Y)) ^ 2 *
+        ((L ^ (2 * Δ - 1) * m0) * (DP * E * (DA * Y) - L * (PA * E + (DA - PA) * Y)) ^ 2 *
           (DP * E * (DA * Y)) ^ (k + 1)) ≤
       v 0 * (DP * E) ^ (2 * Δ - 1) * (L * (PA * E + (DA - PA) * Y)) ^ (k + 1) * (DP * E * (DA * Y)) ^ 2 *
         (draws hs.length os.length N).length :=
@@ -443,18 +444,18 @@ reader's slot in a sub-window up to `S` fails for the floor `floor` are at most
 a term for each measured window: `off`, the chance that the slots won off the rules in it reach the floor
 (`off_window_fails_le`, with its own `Ea / Ya`), and `honest`, the chance that the isolated honest slots in it do not
 (`honest_window_fails_le`). -/
-theorem long_margins_fail_le (p : Params) (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat}
-    {v : Nat → Nat} (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {Ya Ea : Nat} (hYEa : Ya ≤ Ea)
+theorem long_margins_fail_le (p : Params) (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat}
+    {v : Nat → Nat} (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {Ya Ea : Nat} (hYEa : Ya ≤ Ea)
     {floor S N : Nat} (hfl : 0 < floor) (hfW : floor ≤ p.fullDensity) (hN : S * p.subWindowSlots ≤ N) :
     failures (draws hs.length os.length N)
         (fun ω => ∀ fork now, p.subWindow now ≤ S → p.graceSubWindows ≤ p.subWindow fork + 1 →
           p.subWindow fork + 1 + windowLen ≤ p.subWindow now →
           LongRangeMargin p (producersOf hs os ω) total Δ fork now floor) *
         (Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity *
-          (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity)) ≤
+          (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0)) ≤
       (S + 1 - windowLen - p.graceSubWindows) *
         (((PA * Ea + (DA - PA) * Ya) ^ p.fullDensity *
-            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity) +
+            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0) +
           v 0 * L ^ p.fullDensity * (Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity)) *
           (draws hs.length os.length N).length) := by
   obtain ⟨k, hk⟩ : ∃ k, k = S + 1 - windowLen - p.graceSubWindows := ⟨_, rfl⟩
@@ -486,9 +487,9 @@ theorem long_margins_fail_le (p : Params) (odds : SlotOdds hs os total PL PH DP 
     · exact Nat.le_trans (failures_forall_le _ _ _) (sumOver_le fun j _ => failures_and_le _ _ _)
   refine Nat.le_trans (Nat.mul_le_mul_right _ cover) ?_
   have := sumOver_le_const (I := List.range k) (d := Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity *
-      (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity))
+      (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0))
     (c := ((PA * Ea + (DA - PA) * Ya) ^ p.fullDensity *
-            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity) +
+            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0) +
           v 0 * L ^ p.fullDensity * (Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity)) *
           (draws hs.length os.length N).length) (f := fun j =>
         failures (draws hs.length os.length N) (fun ω => slotsIn (won (producersOf hs os ω) total false)
@@ -509,7 +510,7 @@ theorem long_margins_fail_le (p : Params) (odds : SlotOdds hs os total PL PH DP 
       _ _ < floor) = FA at *
     generalize failures (draws hs.length os.length N) (fun ω => floor ≤ slotsIn _ _ _) = FH at *
     generalize Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity = dA at *
-    generalize Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity = dH at *
+    generalize Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0 = dH at *
     generalize (PA * Ea + (DA - PA) * Ya) ^ p.fullDensity = nA at *
     generalize v 0 * L ^ p.fullDensity = nH at *
     generalize (draws hs.length os.length N).length = Om at *
@@ -520,8 +521,8 @@ theorem long_margins_fail_le (p : Params) (odds : SlotOdds hs os total PL PH DP 
 
 /-- **The long-range rule, but for rare draws.** `margin_beats_long_range_fork` for every fork and every reader up to
 sub-window `S`, with the margin replaced by the draw. Whoever makes the fork may know the whole draw. -/
-theorem long_range_rule_but_rarely (p : Params) (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L : Nat}
-    {v : Nat → Nat} (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {Ya Ea : Nat} (hYEa : Ya ≤ Ea)
+theorem long_range_rule_but_rarely (p : Params) (odds : SlotOdds hs os total PL PH DP PA DA) {Δ Y E L m0 : Nat}
+    {v : Nat → Nat} (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) {Ya Ea : Nat} (hYEa : Ya ≤ Ea)
     {floor S N : Nat} (hfl : 0 < floor) (hfW : floor ≤ p.fullDensity) (hN : S * p.subWindowSlots ≤ N) :
     failures (draws hs.length os.length N)
         (fun ω => ∀ (mix : Dg → Dg → Dg) (seed stakes hash : Dg) (fork now : Nat) (hb fs : List Block)
@@ -537,10 +538,10 @@ theorem long_range_rule_but_rarely (p : Params) (odds : SlotOdds hs os total PL 
           betterChain p now ⟨replay p mix (genesis p seed stakes hash) hb, h₁⟩
             ⟨replay p mix (genesis p seed stakes hash) fs, h₂⟩ = true) *
         (Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity *
-          (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity)) ≤
+          (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0)) ≤
       (S + 1 - windowLen - p.graceSubWindows) *
         (((PA * Ea + (DA - PA) * Ya) ^ p.fullDensity *
-            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity) +
+            (Y ^ (floor - 1) * E ^ (p.fullDensity - (floor - 1)) * DP ^ p.fullDensity * m0) +
           v 0 * L ^ p.fullDensity * (Ea ^ floor * Ya ^ (p.fullDensity - floor) * DA ^ p.fullDensity)) *
           (draws hs.length os.length N).length) :=
   Nat.le_trans (Nat.mul_le_mul_right _ (failures_mono fun _ _ margins _ _ _ _ fork now _ _ _ _ h1

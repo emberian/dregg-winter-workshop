@@ -52,13 +52,13 @@ structure Params where
   slotsPerEpoch_pos : 0 < slotsPerEpoch := by decide
   seedCutoff_le : seedCutoff ≤ slotsPerEpoch := by decide
 
-/-- 64-slot sub-windows, epochs of 3 · 4096 slots with the cutoff at two thirds, and no measured window in the first
-third of the first epoch, while producers are still joining. -/
+/-- Sub-windows of `2^14` slots; epochs of 63 of them, with the cutoff at two thirds; no measured window in the first
+third of the first epoch, while producers are still joining. `Parameters` says what each number is for. -/
 def ssqParams : Params where
-  subWindowSlots := 64
-  slotsPerEpoch := 12288
-  seedCutoff := 8192
-  graceSubWindows := 64
+  subWindowSlots := 16384
+  slotsPerEpoch := 1032192
+  seedCutoff := 688128
+  graceSubWindows := 21
 
 /-- Sub-windows in a window. -/
 abbrev windowLen : Nat := 10

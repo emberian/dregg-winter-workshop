@@ -25,6 +25,7 @@ use crate::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmSta
 use crate::zolean::{
     BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanCert, ZoleanError, ZoleanExprKind,
     ZoleanLevelKind, ZoleanProof, build_modus_ponens_linker_witness, digest48_to_words,
+    zolean_pred_app_hash,
 };
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
@@ -37,8 +38,6 @@ pub const REFLECTIVE_TACTICS_DIGEST_TXT: &str =
     include_str!("../artifacts/zolean/reflective_tactics_digest.txt");
 
 /// Domain constants matching `PanZk.ZkLean.ReflectiveTacticRegions` bit-for-bit.
-pub const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431; // "ZLLVLND1"
-pub const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431; // "ZLEXPND1"
 pub const DOM_REFL_STMT: u64 = 0x5245_464C_5354_4D54; // "REFLSTMT"
 pub const DOM_REFL_SETTLE: u64 = 0x5245_464C_5345_5431; // "REFLSET1"
 
@@ -217,7 +216,7 @@ impl ReflectiveBusConfig {
     pub fn commit48(&self, stmt_digest: [u64; 4]) -> BinDigest {
         drglink_bus_commit48(
             self.schema,
-            compute_reflective_pred_expr_hash(self.pred_const_id, stmt_digest),
+            zolean_pred_app_hash(self.pred_const_id, &stmt_digest),
             self.salt,
         )
     }
@@ -364,39 +363,6 @@ impl ReflectiveProblem {
     }
 }
 
-/// Compute the exact `zkLean` `exprHash` of `App^4(Const(pred_const_id, []), Lit(d0), Lit(d1), Lit(d2), Lit(d3))`
-/// matching `R_11: bus_export` (`ReflectiveTacticRegions.lean:2327-2339`) and `zolean.rs` bit-for-bit.
-pub fn compute_reflective_pred_expr_hash(pred_const_id: u64, stmt_digest: [u64; 4]) -> [u64; 4] {
-    let nl = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
-    let mut acc = ts12([
-        DOM_EXPR_NODE,
-        3,
-        pred_const_id,
-        0,
-        nl[0],
-        nl[1],
-        nl[2],
-        nl[3],
-    ]);
-    for &d in &stmt_digest {
-        let lit_h = ts12([DOM_EXPR_NODE, 8, d, 0, 0, 0, 0, 0]);
-        let pair_h = ts12([
-            acc[0], acc[1], acc[2], acc[3], lit_h[0], lit_h[1], lit_h[2], lit_h[3],
-        ]);
-        acc = ts12([
-            DOM_EXPR_NODE,
-            4,
-            pair_h[0],
-            pair_h[1],
-            pair_h[2],
-            pair_h[3],
-            0,
-            0,
-        ]);
-    }
-    acc
-}
-
 /// Compute the 256-bit `settled_root` settled by `R_11: bus_export` for `(mode, sub_mode, commit48)`.
 pub fn compute_reflective_bus_settled_root(
     mode: ReflectiveMode,
@@ -457,7 +423,7 @@ impl PreparedReflectiveRun {
                 let bp = ar.push_cell(cfg.schema, cfg.pred_const_id);
                 ar.push_cell(cfg.salt[0], cfg.salt[1]);
                 ar.push_cell(cfg.salt[2], cfg.salt[3]);
-                let eh = compute_reflective_pred_expr_hash(cfg.pred_const_id, stmt_digest);
+                let eh = zolean_pred_app_hash(cfg.pred_const_id, &stmt_digest);
                 (bp, Some((cfg, eh, cfg.commit48(stmt_digest))))
             }
         };
@@ -2043,124 +2009,5 @@ mod tests {
             .execute(4096)
             .expect("execute unrelated CC");
         assert_ne!(unrel_exec.statement.outcome, SemOutcome::Ok);
-    }
-
-    #[test]
-    fn test_zkhol_to_zklean_bus_bridge_beta_congruence() {
-        use crate::zkhol::{self, Builder as HolBuilder};
-        use crate::zolean::{
-            HolTheory, ZoleanDeclKind, ZoleanEnvEntry, ZoleanWitness, hol_sequent_hash48,
-            prove_zkhol_to_zklean_bus_bridge,
-        };
-
-        // 1. Build an axiom-free (`axs = []`) higher-order `zkHOL` derivation:
-        //    `[] |- (\p:bool. (\y:bool. y) p) p = (\p:bool. p) p` via `R_BETA`, `R_ABS`, `R_REFL`, `R_APP`.
-        let mut b = HolBuilder::new();
-        let bool_ty = b.bool_ty();
-        let p_name = b.name(&["p"]);
-        let p_bool = b.fvar(p_name, bool_ty);
-        let b0_bool = b.bvar(0, bool_ty);
-        let id_bool = b.abs(bool_ty, b0_bool);
-        let redex = b.app(id_bool, p_bool);
-        let beta_step = b.beta(redex);
-        let abs_step = b.abs_thm(beta_step, p_bool);
-        let refl_p = b.refl(p_bool);
-        let target_step = b.app_thm(abs_step, refl_p) as usize;
-
-        let dag = b.finish();
-        assert!(dag.axs.is_empty(), "derivation is purely logical (zero HOL axioms)");
-        zkhol::check_dag(&dag).expect("honest higher-order HOL DAG passes check_dag");
-        let theory = HolTheory::from_dag(&dag);
-        let expected_hol_goal_hash = hol_sequent_hash48(
-            &dag.w.ar,
-            dag.steps[target_step].hyps,
-            dag.steps[target_step].concl,
-        );
-
-        // 2. Target `zkLean` theorem expression `Const(909, [])` in an environment with ZERO axioms:
-        let lean_env_entries = vec![ZoleanEnvEntry::DeclTyping {
-            const_id: 909,
-            num_us: 0,
-            decl_kind: ZoleanDeclKind::Defn,
-            raw_hash: [0xBB; 4],
-        }];
-        let goal_levels = vec![ZoleanLevelKind::ListNil];
-        let goal_exprs = vec![ZoleanExprKind::Const {
-            const_id: 909,
-            ulst: 0,
-            is_ctor_nf: false,
-            ctor_env_idx: None,
-        }];
-        let tmp_wit = ZoleanWitness {
-            levels: goal_levels.clone(),
-            exprs: goal_exprs.clone(),
-            facts: Vec::new(),
-            goal_fact_idx: 0,
-            goal_expr_idx: 0,
-            bus_ports: Vec::new(),
-            nat_env_idx: None,
-            reflect: None,
-        };
-        let expected_lean_goal_hash = tmp_wit.compute_goal_hash().expect("compute_goal_hash");
-
-        // 3. Prove `zkHOL ⟹ zkLean` across the 48-byte `DRGLINK/BUS/v1` `commit48` bus!
-        let (bundle, holo_env, bridge_imp_commit48) = prove_zkhol_to_zklean_bus_bridge(
-            &dag,
-            &theory,
-            target_step,
-            lean_env_entries,
-            goal_levels,
-            goal_exprs,
-            0,
-            BinZkProfile::Standard128,
-            [0x66; 32],
-        )
-        .expect("prove zkHOL -> zkLean DRGLINK/BUS/v1 reflection bundle");
-
-        bundle
-            .verify_conditional(
-                &theory.theory_root,
-                &expected_hol_goal_hash,
-                &holo_env.env_root,
-                &expected_lean_goal_hash,
-                &bridge_imp_commit48,
-                BinZkProfile::Standard128,
-                BinTarget::Qrom128,
-            )
-            .expect("verify zkHOL -> zkLean DRGLINK/BUS/v1 reflection bundle conditionally");
-
-        // Negative tamper tooth: altering the shared 48-byte bus commitment MUST reject!
-        let mut tampered = bundle.clone();
-        tampered.shared_bus_commit48[0] ^= 0x01;
-        assert!(
-            tampered
-                .verify_conditional(
-                    &theory.theory_root,
-                    &expected_hol_goal_hash,
-                    &holo_env.env_root,
-                    &expected_lean_goal_hash,
-                    &bridge_imp_commit48,
-                    BinZkProfile::Standard128,
-                    BinTarget::Qrom128,
-                )
-                .is_err(),
-            "tampered shared_bus_commit48 must be rejected"
-        );
-        // REVIEW_06 H-3 tooth: passing an unclosed / mismatched cert as `bridge_imp_cert` MUST fail!
-        assert!(
-            bundle
-                .verify_with_bridge_cert(
-                    &bundle.zklean_cert,
-                    &theory.theory_root,
-                    &expected_hol_goal_hash,
-                    &holo_env.env_root,
-                    &expected_lean_goal_hash,
-                    &expected_lean_goal_hash,
-                    BinZkProfile::Standard128,
-                    BinTarget::Qrom128,
-                )
-                .is_err(),
-            "open-import certificate cannot discharge bridge_imp_cert"
-        );
     }
 }

@@ -37,6 +37,7 @@ use dsig_field::keccak::turboshake256;
 use dsig_field::keccak::{round, State, RC12};
 
 use crate::anon_pool::keccak256_hash;
+use crate::statement::{encode_public_io_words, single_statement_root};
 #[cfg(feature = "alloc")]
 use crate::pool5::{
     absorb_one_block, pool5_nullifier, pool5_owner_root, pool5_pk_prf, POOL5_NOTE_TAG,
@@ -614,23 +615,12 @@ impl Pool5PayWordSettlePublic {
 
     /// Canonical verifier public-I/O encoding: `count_le16 || (idx_le16 || val_le64) * 26`.
     pub fn public_io(&self) -> [u8; POOL5_PAYWORD_PUB_IO_BYTES] {
-        let words = self.public_words();
-        let mut out = [0u8; POOL5_PAYWORD_PUB_IO_BYTES];
-        out[0..2].copy_from_slice(&(POOL5_PAYWORD_PUB_WORDS as u16).to_le_bytes());
-        for (i, w) in words.iter().enumerate() {
-            let at = 2 + 10 * i;
-            out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
-            out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
-        }
-        out
+        encode_public_io_words(&self.public_words())
     }
 
     /// Verifier `PQVERF02` statements root (`keccak256(1_le16 || keccak256(public_io))`).
     pub fn statements_root(&self) -> [u8; 32] {
-        let mut buf = [0u8; 2 + 32];
-        buf[0..2].copy_from_slice(&1u16.to_le_bytes());
-        buf[2..34].copy_from_slice(&keccak256_hash(&self.public_io()));
-        keccak256_hash(&buf)
+        single_statement_root(&self.public_io())
     }
 }
 

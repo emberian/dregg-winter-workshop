@@ -139,7 +139,7 @@ impl Batch {
 
     /// Everything is told, whatever the proof leaves to be claimed `claims` established, and the vault named `is` settles by the key
     /// `key`, one of `keys`.
-    pub fn is_whole(&self, h: &impl Keccak256Oracle, is: &[u8], key: &[u64], keys: &[u8], claims: Option<&Head>) -> Result<(), Refused> {
+    pub fn is_whole(&self, h: &impl Keccak256Oracle, is: &[u8], key: &[u64; 4], keys: &[u8], claims: Option<&Head>) -> Result<(), Refused> {
         if self.begun != 1 || self.told != [self.deposits, self.exits] {
             return Err(Refused::Flows);
         }

@@ -161,7 +161,7 @@ impl<E: ChallengeField> SparseWeights<E> {
 }
 
 /// The message of one round on the CPU.
-fn message<E: ChallengeField>(w: &[E], m: &[E]) -> [E; 2] {
+pub(crate) fn message<E: ChallengeField>(w: &[E], m: &[E]) -> [E; 2] {
     if w.len() >= PAR_MIN {
         dsig_field::sumcheck::quadratic_message(w, m)
     } else {

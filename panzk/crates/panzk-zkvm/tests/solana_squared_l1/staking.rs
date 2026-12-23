@@ -330,10 +330,12 @@ fn anybody_settles_a_span() {
         let (s, _) = Settled::new(&p.w, &p.w.chains[&chain], &Place { tip, ..p.l.place() }, a.finish()).unwrap();
         (n, p.l.certificate(&s.header, &[0, 1, 2]), s.header)
     };
-    p.l.warp(300);
-    let good = on(&p.l, &[3, 70, 71, 200, 300]);
+    const S: u64 = SUB_WINDOW_SLOTS;
+    let now = 4 * S + 44;
+    p.l.warp(now);
+    let good = on(&p.l, &[3, S + 6, S + 7, 3 * S + 8, now]);
     let bad = [
-        ("a slot to come", on(&p.l, &[3, 70, 71, 200, 301])),
+        ("a slot to come", on(&p.l, &[3, S + 6, S + 7, 3 * S + 8, now + 1])),
         ("a block no count shows", Tip { length: good.length + 1, ..good }),
         ("a count of no block", Tip { length: good.length - 1, ..good }),
         ("no block", p.l.tip()),
@@ -349,10 +351,10 @@ fn anybody_settles_a_span() {
     assert_eq!(samasika::density(&p.vault()), FULL_DENSITY, "no window is measured yet");
 
     // Forty blocks in the sub-windows from 70 on, then one long after: the windows between are counted by nobody and known all the same.
-    let from = 70 * SUB_WINDOW_SLOTS;
-    p.l.warp(from + 2_000);
-    let thick: Vec<u64> = (0..40).map(|i| from + 13 * i).collect();
-    for (blocks, least) in [(thick, 5), (vec![from + 640 + 64], 4)] {
+    let from = 70 * S;
+    p.l.warp(from + 12 * S);
+    let thick: Vec<u64> = (0..40).map(|i| from + S / 5 * i).collect();
+    for (blocks, least) in [(thick, 5), (vec![from + 11 * S], 4)] {
         let tip = on(&p.l, &blocks);
         let was = (p.l.tip(), samasika::density(&p.vault()));
         let (n, cert, h) = batch(&mut p, tip);
@@ -361,13 +363,13 @@ fn anybody_settles_a_span() {
         println!("the least window: {}, expected about {least}", samasika::density(&p.vault()));
         assert_eq!(Some(samasika::density(&p.vault())), was.0.span(was.1, &tip));
     }
-    p.l.warp(3_000 * SUB_WINDOW_SLOTS);
+    p.l.warp(3_000 * S);
     p.batch();
     assert_eq!(samasika::density(&p.vault()), 0, "a window went by without a block");
     // A span whose blocks are in more sub-windows than are counted settles in parts.
     let slot = p.l.tip().slot;
-    p.l.warp(2_000);
-    let tip = on(&p.l, &[slot + 1, slot + 1_500]);
+    p.l.warp(24 * S);
+    let tip = on(&p.l, &[slot + 1, slot + 23 * S]);
     let (_, cert, h) = batch(&mut p, tip);
     assert!(bad_state(p.l.settle_now(&h, &cert, false, &[])));
 }

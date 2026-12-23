@@ -27,7 +27,7 @@ use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftGkrSpec};
 use crate::ring_frob_gkr::{RingFrobGkrProof, RingFrobGkrSpec};
 use crate::structured::{
     LaneRef, LinkRangeRule, LinkTripleRule, RangeSums, RowBinExtRegion, RowSimdBinExtCo, StridedSums,
-    StructWordRegion, StructuredError, StructuredWordCo, eq_prefix, eq_range_sum, eq_shifted_range,
+    StructWordRegion, StructuredError, StructuredWordCo, eq_prefix, eq_shifted_range,
     expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
     tilde_beta_gf64, write_quad_rounds,
 };
@@ -1341,6 +1341,7 @@ impl<'a> UnifiedStepCo<'a> {
                 let mut slot_id = vec![BinExt::ZERO; n_lanes * n_slots];
                 let mut frob_acc: Vec<(usize, u16, BinExt)> = Vec::new();
                 let mut gf64_acc: Vec<(usize, u8, u16, BinExt)> = Vec::new();
+                let mut ranges = RangeSums::new(r_lane);
                 for (i, row) in reg.rows.iter().enumerate() {
                     let ei = sc * eq_r_i[i];
                     if ei == BinExt::ZERO || row.active_count == 0 {
@@ -1355,7 +1356,7 @@ impl<'a> UnifiedStepCo<'a> {
                         for &term in &lin.terms {
                             match term.lane_ref {
                                 LaneRef::Fixed(fl) => {
-                                    let coeff = eg * eq_range_sum(r_lane, row.active_start, row.active_count);
+                                    let coeff = eg * ranges.get(row.active_start, row.active_count);
                                     let dst = ((fl as usize) << reg.slot_vars) | (term.slot as usize);
                                     match term.gf64_word {
                                         None if term.frob == 0 => slot_id[dst] ^= coeff,

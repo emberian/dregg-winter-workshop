@@ -77,21 +77,29 @@ def constSum (rows : List Row) (eqRJ eqRI : List V) (gamma g2 : V) : VM F V :=
   marked .constants (eqRI.length :: TransparentRows.flatSides cs) (eqRI ++ eqRJ ++ [gamma, g2]) (fun v => [v])
     (TransparentRows.constants (eqRJ.getD · 0) (eqRI.getD · 0) (sideWeight gamma g2) cs)
 
-/-- `word_ops::eval_step_weight` on flat rows: per row, side and term
-`eq(r_i, i) · γ^side · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))` (`TransparentRows.weight_spec`), from the points
-`r_j` and `ρ_j` and the `eq` tables of `r_i` and `ρ_w`; one shift form per distinct shift (`TransparentShift.shift_spec`), over
-blocks the shifts share. -/
-def stepWeight (rows : List Row) (rJ rhoJ eqRhoW eqRI : List V) (gamma g2 : V) : VM F V := do
+/-- The shift forms `Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))` of the shifts `ops` at the points `r_j` and `ρ_j`, one per
+distinct shift (`TransparentShift.shift_spec`), over blocks the shifts share. -/
+def shiftForms (ops : List Nat) (rJ rhoJ : List V) : VM F (List (Nat × V)) := do
   let both ← (rJ.zip rhoJ).mapM fun (x, y) => mul x y
-  let ts := terms rows
   let mut known : TransparentShift.Known := []
   let mut shifts : List (Nat × V) := []
-  for op in (ts.map (·.2.1)).eraseDups do
+  for op in ops.eraseDups do
     let (v, k) ← TransparentShift.shift (rJ.getD · 0) (rhoJ.getD · 0) (both.getD · 0) op known
     known := k
     shifts := shifts ++ [(op, v)]
+  return shifts
+
+/-- The shifts of rows, each once, in the order the rows have them. -/
+def shiftsOf (rows : List Row) : List Nat := ((terms rows).map (·.2.1)).eraseDups
+
+/-- `word_ops::eval_step_weight` on flat rows: per row, side and term
+`eq(r_i, i) · γ^side · eq(ρ_w, word) · Σ_dst eq(r_j, dst) eq(ρ_j, src_op(dst))` (`TransparentRows.weight_spec`), from the
+`eq` tables of `r_i` and `ρ_w` and the shift forms `shifts` at `r_j` and `ρ_j` (`shiftForms`), which have every shift of the
+rows. -/
+def stepWeight (rows : List Row) (shifts : List (Nat × V)) (eqRhoW eqRI : List V) (gamma g2 : V) : VM F V := do
+  let ts := terms rows
   let gs := TransparentRows.byShift ts
-  let forms := shifts
+  let forms := (shiftsOf rows).map fun op => (op, (shifts.lookup op).getD 0)
   marked .rows (eqRI.length :: eqRhoW.length :: TransparentRows.flatShifts (forms.map (·.1)) gs)
     (eqRI ++ eqRhoW ++ forms.map (·.2) ++ [gamma, g2]) (fun v => [v])
     (TransparentRows.weight (eqRI.getD · 0) (eqRhoW.getD · 0) (fun op => (forms.lookup op).getD 0) (sideWeight gamma g2) gs)
@@ -113,14 +121,19 @@ word system (`2^word_vars_m` words each); every lane satisfies every row. One
 outer zero-check of degree 3 over `W = max_m w_m` variables
 (`w_m = 6 + row_vars_m + lane_vars_m`) batches the regions with the powers of
 `α` and the zero-suffix selectors `Π_{j ≥ w_m} (1 + r_j)`, ending at
-`Σ_m α^m sel_m (A_m B_m + C_m)(r) · eq(τ, r)`; then per region the inner
-sum-check over `6 + word_vars_m` variables
-(`verify_inner_in`, `compute_const_sum`, `eval_step_weight` at the region's
-`r_i`), the lanes left at `r`'s lane coordinates.
+`Σ_m α^m sel_m (A_m B_m + C_m)(r) · eq(τ, r)`; then one inner sum-check of
+degree 2 for all regions over `N = 6 + max_m word_vars_m` variables
+(`verify_ragged_inner_in`, `compute_const_sum`, `eval_step_weight` at each
+region's `r_i`): region `m`'s claim `A_m + γ B_m + γ² C_m` less its constants is
+weighed by `γ^(3m)`, and its sum over its own `n_m = 6 + word_vars_m` variables is
+laid in the `N` by the zero-suffix selector `Π_{j ≥ n_m} (1 + x_j)`
+(`PanZk.Zkvm.RaggedInner`). It ends at
+`Σ_m γ^(3m) Π_{j ≥ n_m} (1 + ρ_j) · val_m · W_m(ρ_{<n_m})`, so every region's inner
+point is a prefix of the one point `ρ`, the lanes left at `r`'s lane coordinates.
 
 **What it exports.** Its table claims, one per region in region order: the
-inner point followed by the lane coordinates, lifted into the table
-(`Layout::lift`), and the segment's value there.
+region's prefix of the inner point followed by the lane coordinates, lifted
+into the table (`Layout::lift`), and the segment's value there.
 
 **What it takes as given.** Nothing. Every region's constants' sum and step
 weight are computed here in closed form from the drawn values and the public
@@ -229,19 +242,61 @@ def verifyRagged (G : Ragged) : VM F Unit := do
   for k in (List.range maxRv).reverse do
     if minRv ≤ k then
       rowTables := (k, ← TransparentRows.halveTable ((rowTables.headD (0, [])).2)) :: rowTables
+  -- Each region's claim, `A + γ B + γ² C` at the outer point less its rows' constants; and the claims by `γ^(3m)`, `γ^0 = 1`.
+  let g3 ← mul g2 gamma
+  let mut target : List V := []
+  let mut scales : List (Option V) := []
   for (R, fin) in G.regions.zip fins do
+    -- The rows fill `r_i`, so `flat_scale` is one.
+    let eqRI := ((rowTables.lookup R.rowVars).getD []).take R.rows.length
+    let cSum ← constSum R.rows eqRJ eqRI gamma g2
+    let claim ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
+    let scale ← match scales.getLast? with
+      | none => pure none
+      | some none => pure (some g3)
+      | some (some p) => some <$> mul p g3
+    target := target ++ [← match scale with
+      | none => pure claim
+      | some p => mul claim p]
+    scales := scales ++ [scale]
+  -- One inner sum-check for all regions, over the variables of the one with the most words.
+  let maxWv := G.regions.foldl (fun m R => max m R.wordVars) 0
+  let minWv := G.regions.foldl (fun m R => min m R.wordVars) maxWv
+  let nIn := bitVarsWord + maxWv
+  let (rho, fInner) ← verifyQuadRounds (← sum target) nIn
+  -- `chi[j] = Π_{j ≤ k < N} (1 + ρ_k)`, built from the top: what the selector of a region of `j` variables leaves.
+  let mut chi : List V := [← const 1]
+  for j in (List.range nIn).reverse do
+    let f ← lin 1 [(rho.getD j 0, 1)]
+    chi := (← if j + 1 = nIn then pure f else mul (chi.headD 0) f) :: chi
+  -- `eq(ρ_w, w)` for each word of each region. The regions' word points are prefixes of one point, so one table is made, that
+  -- of the longest, and a shorter point's is its halves' sums, by number of word variables, as for the rows.
+  let rhoW := rho.drop bitVarsWord
+  let mut wordTables : List (Nat × List V) := [(maxWv, ← marked .table [] rhoW id (eqTable rhoW))]
+  for k in (List.range maxWv).reverse do
+    if minWv ≤ k then
+      wordTables := (k, ← TransparentRows.halveTable ((wordTables.headD (0, [])).2)) :: wordTables
+  -- The shift forms are at `r_j` and `ρ_j`, which every region has: one of each shift of any region.
+  let shifts ← shiftForms (G.regions.flatMap fun R => shiftsOf R.rows) (rOuter.take bitVarsWord) (rho.take bitVarsWord)
+  let mut left : List V := []
+  for (R, scale) in G.regions.zip scales do
     let (rv, wv) := (R.rowVars, R.wordVars)
     let rhoLane := (rOuter.drop (bitVarsWord + rv)).take R.laneVars
-    -- The rows fill `r_i`, so `flat_scale` is one.
     let eqRI := ((rowTables.lookup rv).getD []).take R.rows.length
-    let cSum ← constSum R.rows eqRJ eqRI gamma g2
-    let target ← lin 0 [(fin.getD 0 0, 1), (← mul (fin.getD 1 0) gamma, 1), (← mul (fin.getD 2 0) g2, 1), (cSum, 1)]
-    let (rho, fInner) ← verifyQuadRounds target (bitVarsWord + wv)
     let val ← recv1
-    let eqRhoW ← marked .table [] (rho.drop bitVarsWord) id (eqTable (rho.drop bitVarsWord))
-    let wRho ← stepWeight R.rows (rOuter.take bitVarsWord) (rho.take bitVarsWord) eqRhoW eqRI gamma g2
-    assertZero (← add fInner (← mul val wRho))
-    «export» (rho ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
+    let wRho ← stepWeight R.rows shifts ((wordTables.lookup wv).getD []) eqRI gamma g2
+    -- `γ^(3m)` times what the selector leaves; of the first region with the most words, one.
+    let weight ← match scale, decide (wv = maxWv) with
+      | none, true => pure none
+      | none, false => pure (some (chi.getD (bitVarsWord + wv) 0))
+      | some p, true => pure (some p)
+      | some p, false => some <$> mul p (chi.getD (bitVarsWord + wv) 0)
+    let term ← mul val wRho
+    left := left ++ [← match weight with
+      | none => pure term
+      | some w => mul term w]
+    «export» (rho.take (bitVarsWord + wv) ++ rhoLane ++ (← liftBits G.bitVars R.segVars R.sel) ++ [val])
+  assertZero (← add fInner (← sum left))
 
 /-- The `ragged_word_and` family of `TransparentEmit.families`. -/
 def raggedFamily (ps : List Nat) : Option (VM F Unit) := (parseRagged ps).map verifyRagged

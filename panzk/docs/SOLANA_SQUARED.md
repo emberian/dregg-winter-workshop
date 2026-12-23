@@ -369,7 +369,28 @@ function of what was locked, so its header is known before its proof is, and a m
 moves one or adds one gets no certificate.
 
 **The log** (`wal.rs`). What a node promises, votes, releases or signs is in a log on its disk, with `fsync`, before it is sent. A node that is
-killed starts again from it and answers as it did. A record that was half written when the power went is cut off.
+killed starts again from it and answers as it did. A record that was half written when the power went is cut off. A second process that is started on the
+same log stops at once.
+
+**The published batches** (`core/shelf.rs`). Each member and the light client keep every certified batch under `wal/batches`, and the ledger after each from the last
+that L1 settled. So a light client that starts again when the committee is gone still shows every account. In a frozen vault it shows them as L1 ended with them,
+whatever was certified after that. A light client that was away asks the members for the batches it lacks. Nobody deletes old ones: `<number>.batch` may be
+moved away once all it pays is claimed.
+
+**Running it.** `/health` answers while a node runs. `/ready` answers 200 when it can do its work, and 503 with the reasons when L1 has gone quiet, the vault is
+frozen or holds less than it owes, or a light client lacks the settled state; `rollout.sh` waits for it at each host. `/status` is JSON and `/metrics` the same for Prometheus.
+
+```sh
+solana-squared check --config sequencer.toml          # before a start: manifest, keys and who can read them, log, port, vault, the payer's lamports
+solana-squared status --manifest network.toml         # every node: ready or why not; fails when one is not (--json for all of it)
+solana-squared vault --manifest network.toml          # the vault, from L1 alone
+solana-squared wal --dir wal/committee-0 [--records]  # reads a log, also of a node that runs
+solana-squared deposit | claim --seq N                # in and out (--manifest, --payer-key)
+solana-squared wind-out | reclaim | escape --address A [--to B --signer-key K]   # out of a network whose committee is gone
+```
+
+`claim` lands what batch N pays: lamports and accounts of Solana programs. `submit` and `account` send an action and show an account. A treasury leaves a frozen
+vault by its circuit, and these commands do not do that (`L1Action::EscapeAccount` does).
 
 **L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
 the same calls and one more that moves its clock. `--execution` says what the vault asks of a batch: `committee-fast-path` or `step-ledger-run`,
@@ -396,7 +417,7 @@ in the instance's name. `localnet up` puts them on its L1, and opening the vault
 * When the committee is gone, `GET /light/account/<key>` has what lands an account as it last was (`L1Action::LandEscaped`), and `L1Action::ReclaimDeposit` gives
   back one that no batch took in.
 
-**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
+**For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`dreggference/web` finds it on this machine, or by `VITE_SOLANA2_NODE`).
 Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
 
 | Request | Answer |

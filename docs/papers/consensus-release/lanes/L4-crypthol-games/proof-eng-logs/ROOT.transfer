@@ -1,0 +1,13 @@
+session PE_SA in sa = Consensus_Release_Base +
+  options [timeout = 1800]
+  sessions
+    Consensus_Release_A
+  theories
+    Consensus_Release_A.Secrecy_Adaptive
+
+session PE_Transfer in t = PE_SA +
+  options [timeout = 600]
+  sessions
+    Game_Tools
+  theories
+    PE_Transfer

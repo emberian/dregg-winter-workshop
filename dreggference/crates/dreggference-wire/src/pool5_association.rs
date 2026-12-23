@@ -33,7 +33,7 @@
 //! circuit that checks membership in them. The pinned key fixes the depth of the association
 //! trees, so every publisher of a pool keeps its sets at that depth.
 
-use crate::anon_pool::keccak256_hash;
+use crate::statement::{encode_public_io_words, pair_statements_root};
 use crate::pool5_joinsplit::{ExecutePool5JoinSplitArgs, POOL5_POI_BUS_SCHEMA_V1, POOL5_POI_PUB_WORDS};
 
 pub mod ix {
@@ -254,17 +254,6 @@ pub fn association_public_words(
     out
 }
 
-fn public_io(words: &[u64; POOL5_POI_PUB_WORDS]) -> [u8; POOL5_POI_PUB_IO_BYTES] {
-    let mut out = [0u8; POOL5_POI_PUB_IO_BYTES];
-    out[0..2].copy_from_slice(&(POOL5_POI_PUB_WORDS as u16).to_le_bytes());
-    for (i, v) in words.iter().enumerate() {
-        let at = 2 + 10 * i;
-        out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
-        out[at + 2..at + 10].copy_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
 /// `PQVERF02` statements root of the batch of two association proofs, one per link in order:
 /// `keccak256(2_le16 || keccak256(io(link0)) || keccak256(io(link1)))`, the verifier's batch layout.
 pub fn association_statements_root(
@@ -273,13 +262,10 @@ pub fn association_statements_root(
     clean_root: &[u8; 32],
     bad_gap_root: &[u8; 32],
 ) -> [u8; 32] {
-    let mut buf = [0u8; 66];
-    buf[..2].copy_from_slice(&2u16.to_le_bytes());
-    for (k, link) in links.iter().enumerate() {
-        let io = public_io(&association_public_words(pool_scope, link, clean_root, bad_gap_root));
-        buf[2 + 32 * k..34 + 32 * k].copy_from_slice(&keccak256_hash(&io));
-    }
-    keccak256_hash(&buf)
+    let [first, second] = links.map(|link| -> [u8; POOL5_POI_PUB_IO_BYTES] {
+        encode_public_io_words(&association_public_words(pool_scope, &link, clean_root, bad_gap_root))
+    });
+    pair_statements_root(&first, &second)
 }
 
 /// The `(poi_link_commit0, poi_link_commit1)` pairs an `EXECUTE_POOL5_JOINSPLIT` instruction's data

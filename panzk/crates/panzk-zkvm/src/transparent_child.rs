@@ -482,10 +482,9 @@ impl<E: SemField> TransparentChild<'_, E> {
         self.program.build_plain_layout(&self.proof.trace_shape)
     }
 
-    fn pcs_params(&self, layout: &dsig_slab::Layout) -> Result<BinPcsParams, SemVmError> {
-        Ok(BinPcsParams::for_destination(layout.committed_vars(), self.policy.target, self.policy.dest)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
-            .with_encoding(self.policy.encoding))
+    /// The child's opening's parameters.
+    pub(crate) fn pcs_params(&self, layout: &dsig_slab::Layout) -> Result<BinPcsParams, SemVmError> {
+        self.policy.params(layout).map_err(SemVmError::Opening)
     }
 
     /// The parts of the proof's header in absorb order (`notes/wire.md` 2.3) and the words of

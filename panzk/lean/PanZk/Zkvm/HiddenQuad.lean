@@ -64,6 +64,30 @@ theorem clear_quad (Q : List R → R → Bool) (msg : Nat → List R → R) (h2 
       rw [show i + 2*p.length + 2 = i + 2*(p ++ [r]).length by simp; omega, List.append_assoc dr, e']
       simp only [List.append_assoc, List.singleton_append]
 
+/-- **A coefficient-pair sum-check on a false claim.** If the running claim is
+not the cube sum of `ts`, the prover gains at most `2 v / |S|` before the
+continuation starts from a reduced claim that is not the value of `ts` at the
+point. -/
+theorem quad_bound (h2 : Char2 R) (hS : S.Nodup) {v : Nat} {k : Nat → List R → Lin R → VProg R (List R)}
+    {i : Nat} {dr env : List R} {f : Lin R} {c : R} (hf : Val env f c)
+    (ts : List (Term R)) (hv : TermsValid ts) (hd : ∀ t ∈ ts, ∀ i, termDeg t i ≤ 2)
+    (bad : c ≠ cubeSum ts v) {n X : Nat}
+    (h : ∀ ρ ∈ tuples S v, ∀ ext g c', Val (env ++ ext) g c' → c' ≠ evalMle ts ρ →
+      Bound Q msg S (k (env ++ ext).length ρ g) (i + 2*v) (dr ++ ρ) (env ++ ext) n X) :
+    Bound Q msg S (quad v env.length f [] k) i dr env (v + n) (v*2 + X) := by
+  let P := fun p (_ : Nat) => roundStrat msg 2 i dr p
+  have sc := sumcheck_sound_terms S hS v ts hv (fun _ => 2) hd (fun p => ⟨scStratC P 0 2 c p 0⟩) c bad
+  rw [degSum_const _ 2 v 0 (fun _ _ => rfl)] at sc
+  refine count_compose S v n _ X _ _ sc fun ρ hρ ha => ?_
+  obtain ⟨ext,g,hg,e⟩ := clear_quad Q msg h2 k i dr ρ [] env _ _ hf
+  have hl := tuples_length S _ ρ hρ
+  rw [scRun_stratC P 0 2 (by decide) c ρ [] c rfl] at ha
+  have ne : scRunC (fun p => P p 0) 2 [] c ρ ≠ evalMle ts ρ := fun he => by simp [he] at ha
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ fun u _ hu => ?_)) (h ρ hρ ext g _ hg ne)
+  specialize e u
+  simp only [List.length_nil, Nat.mul_zero, Nat.add_zero, List.append_nil, List.nil_append, hl] at e
+  rwa [e] at hu
+
 /-- One coefficient-pair reduction. The continuation first receives the
 segment value and then checks the terminal product. -/
 structure Dot (R : Type) where
@@ -149,5 +173,5 @@ theorem force (h2 : Char2 R) (hS : S.Nodup) (ds : List (Dot R)) (X : Nat)
       rw [show (env ++ ext ++ [y]).length = (env ++ ext).length + 1 by simp; omega]
       exact hu.2.2
 
-#assert_std_axioms step_val clear_quad force
+#assert_std_axioms step_val clear_quad quad_bound force
 end PanZk.Zkvm.HiddenQuad

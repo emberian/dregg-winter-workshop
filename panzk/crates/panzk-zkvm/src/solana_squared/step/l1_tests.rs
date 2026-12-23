@@ -9,7 +9,7 @@ const A: Root = [1, 0, 0, 0];
 const B: Root = [2, 0, 0, 0];
 
 /// A deposit, with `every` one of each other item without a signature, then `n` times a transfer of two legs and an exit.
-fn batch(n: u64) -> Batch {
+pub(in super::super) fn batch(n: u64) -> Batch {
     batch_of(n, false)
 }
 

@@ -441,6 +441,37 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         deposits: vec![panzk_zkvm::solana_squared::Deposit::value(20_000_000, panzk_zkvm::solana_squared::solana_key(&A)).crossing().unwrap()],
         exits: vec![exits[0].crossing()],
     };
+    // What the sequencer says of a proof before it takes it ([`crate::l1_proof`]) is what L1 says below.
+    {
+        use crate::l1_proof::{Claimed, Words, check};
+        let s = l.observe_vault().unwrap();
+        let (place, deposits) = (s.place(l.vault_address).unwrap(), [Crossing::value(root_of(&A), 20_000_000)]);
+        let (others, paid) = ([Crossing::value(root_of(&A), 20_000_001)], [exits[0].crossing()]);
+        let good = Words { key: &vk_words, book: &programs.book, proof: &proof_words };
+        let of = Claimed { header: &h, place: &place, inbox: s.inbox, deposits: &deposits, exits: &paid, leaves_claims: false };
+        let began = std::time::Instant::now();
+        check(&n.manifest, good, &of).unwrap();
+        println!("a proof is checked as L1 does in {:?}", began.elapsed());
+        let no = |w: Words<'_>, of: &Claimed<'_>, why: &str| {
+            let e = check(&n.manifest, w, of).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        };
+        no(good, &Claimed { header: &Header { post_state: [9; 50], ..h }, ..of }, "another batch");
+        no(good, &Claimed { deposits: &others, ..of }, "Flows");
+        no(good, &Claimed { exits: &[], ..of }, "Flows");
+        for at in [machine::written_from(&vk_words), proof_words.len() / 2, proof_words.len() - 1] {
+            let mut bent = proof_words.clone();
+            bent[at] ^= 1;
+            no(Words { proof: &bent, ..good }, &of, "refuse");
+        }
+        no(Words { proof: &proof_words[..proof_words.len() - 1], ..good }, &of, "refuse");
+        no(Words { proof: &[], ..good }, &of, "refuse");
+        let (mut key, mut book) = (vk_words.clone(), programs.book.clone());
+        *key.last_mut().unwrap() ^= 1;
+        *book.last_mut().unwrap() ^= 1;
+        no(Words { key: &key, ..good }, &of, "another key");
+        no(Words { book: &book, ..good }, &of, "other circuits");
+    }
     refused(l.execute_action(&by_proof(&Header { post_state: [9; 50], ..h }, &proof_words)), DENIED);
     let mut bad = proof_words.clone();
     *bad.last_mut().unwrap() ^= 1;
@@ -633,7 +664,7 @@ mod by_last_proof {
         let prover = LastProver::new(std::str::from_utf8(&of_lastproof("wired-9.plan")).unwrap(), &circuit.bytes(), CHECKER).unwrap();
         let last = prover.prove(&streams).unwrap();
         let key = last.key().unwrap();
-        assert!(matches!(LastProver::new("not\na plan", &circuit.bytes(), CHECKER), Err(e) if e.contains("two calls")));
+        assert!(matches!(LastProver::new("not\na plan", &circuit.bytes(), CHECKER), Err(e) if e.contains("in several")));
 
         let (l, h) = p.open(&settler(), &key);
         let before = purse(&l);

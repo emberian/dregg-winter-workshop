@@ -173,7 +173,9 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-7.plan
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-8.plan
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-9.plan
+/dsig-v2/crates/dsig-lastproof/artifacts/wired-10.plan
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-17.plan
+/dsig-v2/crates/dsig-lastproof/artifacts/wired-18.plan
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-6.so
 /dsig-v2/crates/dsig-lastproof/artifacts/marked-6.so
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-7.so
@@ -182,6 +184,10 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-lastproof/artifacts/marked-8.so
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so
 /dsig-v2/crates/dsig-lastproof/artifacts/marked-9.so
+/dsig-v2/crates/dsig-lastproof/artifacts/hashed-8.so
+/dsig-v2/crates/dsig-lastproof/artifacts/hashed-marked-8.so
+/dsig-v2/crates/dsig-lastproof/artifacts/hashed-10.so
+/dsig-v2/crates/dsig-lastproof/artifacts/hashed-marked-10.so
 /dsig-v2/crates/dsig-lastproof/artifacts/core-vault.so
 /solana-lift/artifacts/solana_partial_token_conservation.wprg
 /solana-lift/artifacts/spl_token_transfer.chain
@@ -977,6 +983,8 @@ dreggference/web/public/*.wasm
 /dreggference/crates/voice-cell-rs/artifacts/principal_registry_lean.so.stepbound
 /dreggference/crates/voice-cell-rs/artifacts/voice_cell.vectors
 /dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc
@@ -1137,4 +1145,3 @@ docs/papers/consensus-release/**/*.tar.gz
 /dsig-v2/crates/dsig-sidecar/circuits/*.qcir
 /dsig-v2/crates/dsig-sidecar/circuits/*.qrun
 /dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
-/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so

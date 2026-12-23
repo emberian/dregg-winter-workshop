@@ -66,7 +66,11 @@ fn the_book_takes_a_chain_as_the_rules_do() {
     let mut stakes = table();
     let mut tables = [stakes.clone(), stakes.clone()];
     let mut at = genesis(&stakes);
-    let from = [1, 2, 63, 64, 65, 700, 5_000, 5_001, 8_191, 8_192, 8_300, 12_287, 12_288, 12_289, 20_000, 24_575, 24_576, 24_577, 33_000, 40_000];
+    // A slot in forty has a winner, so each block is some way after the slot named here.
+    let (w, cut, e) = (SSQ.sub_window_slots, SSQ.seed_cutoff, SSQ.slots_per_epoch);
+    let from = [
+        1, 2, w - 1, w, w + 1, 11 * w, 35 * w, 35 * w + 1, cut - 1, cut, cut + 99, e - 400, e, e + 1, e + 30 * w, 2 * e - 400, 2 * e, 2 * e + 1, 2 * e + 33 * w, 3 * e + 9 * w,
+    ];
     let (mut crossed, mut frozen, mut fell) = (0, 0, 0);
     for (i, slot) in from.into_iter().enumerate() {
         // L1's table changes as the chain goes.
@@ -122,8 +126,9 @@ fn the_book_refuses_what_the_rules_do() {
         a[60..63].copy_from_slice(&[slot, SSQ.epoch_of(slot), slot % SSQ.slots_per_epoch]);
         a
     };
+    let again = (win.slot + 1..).find(|s| (0..5).any(|i| win.sk.0 == sk(i).0 && draw(&SSQ, &sk(i), &t, PLACES[i as usize], &parent.summary, *s).is_some())).unwrap();
     let mut wins = 0;
-    for slot in 0..40 {
+    for slot in (0..20).chain(again - 10..again + 10) {
         let won = (0..5).any(|i| win.sk.0 == sk(i).0 && draw(&SSQ, &sk(i), &t, PLACES[i as usize], &parent.summary, slot).is_some());
         assert_eq!(takes(lost(slot)), won, "slot {slot}");
         wins += won as u32;
@@ -155,7 +160,7 @@ fn stakes_win_their_share() {
     for (i, place) in PLACES.into_iter().enumerate() {
         let part = t.get(place).unwrap().1 as f64 / t.total() as f64;
         let wins = (1..=8_000).filter(|slot| draw_fast(&t, i as u8, place, &s, *slot)).count() as f64 / 8_000.0;
-        assert!((wins - (1.0 - 0.5f64.powf(part))).abs() < 0.02, "{part} {wins}");
+        assert!((wins - (1.0 - 0.975f64.powf(part))).abs() < 0.005, "{part} {wins}");
     }
 }
 

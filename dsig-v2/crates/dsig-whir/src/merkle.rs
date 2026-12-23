@@ -20,7 +20,7 @@ pub use dsig_field::keccak::{DIGEST_BYTES, Digest};
 pub use dsig_field::merkle::{MerkleTree, hash_leaves, root_from_opening};
 
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge, keccak256};
-use dsig_field::merkle::hash_field_leaf;
+use dsig_field::merkle::{hash_field_leaf, octopus_open, octopus_root_from_opening};
 use dsig_field::{Ext5, Fp, par};
 
 /// How a WHIR commitment hashes its leaves and nodes, and how its digests travel.
@@ -215,28 +215,7 @@ impl KeccakTree {
     }
 
     pub fn open(&self, indices: &[usize]) -> Vec<Digest32> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.push(self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
+        octopus_open(self.leaves, &self.nodes, indices)
     }
 }
 
@@ -244,35 +223,7 @@ impl KeccakTree {
 /// `(index, leaf digest)` pairs and the siblings [`KeccakTree::open`] gives; `None` on unsorted or
 /// out-of-range indices and on missing or surplus siblings.
 pub fn keccak_root_from_opening(height: usize, leaves: &[(usize, Digest32)], siblings: &[Digest32]) -> Option<Digest32> {
-    if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return None;
-    }
-    if height == 0 {
-        return (leaves.len() == 1 && leaves[0].0 == 0 && siblings.is_empty()).then_some(leaves[0].1);
-    }
-    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
-        return None;
-    }
-    let mut level: Vec<(usize, Digest32)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
-    let mut sib = siblings.iter();
-    while level[0].0 > 1 {
-        let mut next = Vec::with_capacity(level.len());
-        let mut k = 0;
-        while k < level.len() {
-            let (node, digest) = level[k];
-            let (left, right) = if k + 1 < level.len() && level[k + 1].0 == node ^ 1 {
-                k += 2;
-                (digest, level[k - 1].1)
-            } else {
-                k += 1;
-                let s = *sib.next()?;
-                if node & 1 == 0 { (digest, s) } else { (s, digest) }
-            };
-            next.push((node / 2, keccak_node(&left, &right)));
-        }
-        level = next;
-    }
-    sib.next().is_none().then_some(level[0].1)
+    octopus_root_from_opening(height, leaves, siblings, |_, _, left, right| keccak_node(left, right))
 }
 
 impl WhirHash for Keccak256 {

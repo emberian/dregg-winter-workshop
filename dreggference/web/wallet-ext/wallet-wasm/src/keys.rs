@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The keys of one wallet, and the one way to a signature.
 
+use std::cell::OnceCell;
+
 use dsig_realcrypto::mldsa65::{self, SIG_BYTES};
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{B32, ExpandedSigningKey, MlDsa65, Seed};
@@ -8,6 +10,7 @@ use sha2::{Digest as _, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::disclose::{self, Disclosure};
+use crate::engine::step;
 use crate::engine::pq_wallet::{WALLET_CTX, device_digest};
 use crate::intent::{Pins, Request, Scheme, Signs, review, signs};
 use crate::json::{Bytes, Hex, Json as _, Value};
@@ -30,6 +33,9 @@ pub struct Keys {
     pq: ExpandedSigningKey<MlDsa65>,
     pq_public: Vec<u8>,
     notes: NoteKeys,
+    /// The seed of [`Keys::one_time`]'s, whose tree takes a moment to make.
+    once: Zeroizing<[u8; 32]>,
+    one_time: OnceCell<step::Keys>,
 }
 
 fn derive(label: &str, seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
@@ -53,6 +59,8 @@ impl Keys {
             pq_public: pq.verifying_key().encode().as_slice().to_vec(),
             pq,
             notes: NoteKeys::new(&derive("drgpool5-spend", seed), &derive("drgpool5-view", seed)),
+            once: derive("one-time", seed),
+            one_time: OnceCell::new(),
         }
     }
 
@@ -64,6 +72,11 @@ impl Keys {
             pq_public_key: Bytes(self.pq_public.clone()),
             pq_device: Hex(device_digest(&self.pq_public)),
         }
+    }
+
+    /// The keys of the wallet's account in a ledger whose proof checks the signatures ([`crate::update`]).
+    pub fn one_time(&self) -> &step::Keys {
+        self.one_time.get_or_init(|| step::Keys::new(*self.once))
     }
 
     pub fn notes(&self) -> &NoteKeys {
@@ -110,6 +123,7 @@ impl Keys {
                 ("signedDigest", Bytes(bytes).write()),
                 ("publicKey", account.public_key.write()),
             ])),
+            Signs::Update(u) => Ok(u.sign(pins, &account, self.one_time())?.write()),
             Signs::Spend(plan) => {
                 let (job, public) = plan.job(self.notes.secret(b"proof", &[random, shown]));
                 crate::leave_job(job.to_bytes().ok_or("The ledger's proofs have parameters this wallet does not know.")?);

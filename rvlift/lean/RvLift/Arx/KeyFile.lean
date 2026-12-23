@@ -286,13 +286,18 @@ whose bytes have the digest `id`; `hR`, `hM`, `hE` are the provers the node runs
 theorem registered_received {R : Rels} (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E}
     (hn : Nodes F node) (hM : ∀ e, MemAccepted F node R e) (hE : ArxEmpty R)
     {Hk : Key → Digest50} {g : Guest} {id : Digest50} (hreg : Recomputed (rvCanon hR hn hM hE) Hk g id)
-    {Bad : Prop} {io : List Word} (proved : Bad ∨ ∃ k, Hk k = id ∧ k.proves R io) :
-    Bad ∨ Nonempty (Digest50.Collision Hk) ∨ g.Halts := by
-  rcases proved with hb | ⟨k, hk, hp⟩
+    {Bad : Prop} {io : List Word} {k : Key} (proved : Bad ∨ (Hk k = id ∧ k.proves R io)) :
+    Bad ∨ Dsig.CollisionIn Hk (k :: g.key.toList) ∨ g.Halts := by
+  rcases proved with hb | ⟨hk, hp⟩
   · exact .inl hb
-  · rcases recomputed_stands hreg with hc | hs
-    · exact .inr (.inl hc)
-    · exact .inr (.inr (hs k hk io hp))
+  · obtain ⟨k₀, hk₀, hst⟩ := recomputed_stands hreg
+    rcases hst.refines_or_collision hk with hc | href
+    · refine .inr (.inl (hc.mono fun x hx => ?_))
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (by simpa [rvCanon, hk₀])
+    · exact .inr (.inr (href io hp))
 
 /-! ## Bytes -/
 

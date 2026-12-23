@@ -4,7 +4,7 @@ import SolanaLift.LastProof.Wired
 /-! The programs that check last proofs, and what their prover (`dsig-v2/crates/dsig-lastproof`) reads.
 
 * `solana-lift-last-proof plans OUT_DIR`: the files of the plans of `SolanaLift.LastProof.Plan` (`wired-<k>.plan`: a plan's description and
-  its proof's bytes, and for a check in two calls the round after which it is cut and the bytes of the state account).
+  its proof's bytes, and for a check in several calls how many they are and the bytes of the state account).
 * `solana-lift-last-proof program K CAP OUT.so [marks]`: the program of the circuit of `2^K` rows whose words `CAP` commits to, which
   `last-proof-wired cap` writes; with `marks`, a program that logs the units left after each part. -/
 
@@ -33,7 +33,7 @@ def main (args : List String) : IO UInt32 := do
     for p in plans do
       -- The heap in use at the cut is the same whatever the circuit.
       let state := (verifier p ⟨Array.replicate (32 <<< p.fixed.cap) 0⟩).state
-      let cut := match p.cut, state with | some i, some bytes => s!"cut {i} state {bytes}\n" | _, _ => ""
+      let cut := match state with | some bytes => s!"calls {p.cuts.length + 1} state {bytes}\n" | none => ""
       IO.FS.writeFile s!"{dir}/wired-{p.k}.plan" s!"{p.describe}\nbytes {p.bytes}\n{cut}"
     return 0
   | ["program", k, cap, out] => program k cap out false

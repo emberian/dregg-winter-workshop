@@ -5,9 +5,9 @@ import Dsig.Tooth
 /-!
 # Winning a slot, in integers
 
-A key with the fraction `α` of the stake wins a slot with chance `φ(α) = 1 - (1 - f)^α`, with `f = 1/2`: `2^-α` is the
-chance that it does not. Here a VRF output wins when its first word is below `thresholdValue stake total`, so
-`missValue`, the words that do not win, stands for `2^64 · 2^-α`.
+A key with the fraction `α` of the stake wins a slot with chance `φ(α) = 1 - (1 - f)^α`, with `f = 1/40`: `(39/40)^α` is the
+chance that it does not. `Parameters` says why `f` is that small. Here a VRF output wins when its first word is below `thresholdValue stake total`, so
+`missValue`, the words that do not win, stands for `2^64 · (39/40)^α`.
 
 * `units`: the stake as `q` parts of `2^32`, rounded down.
 * The chance to miss with one part is `u / 2^128`, `u = unitMiss`; with `q` parts it is `(u / 2^128)^q`. It is computed
@@ -28,8 +28,8 @@ set_option autoImplicit false
 
 /-! ## Definitions -/
 
-/-- `2^128 · 2^(-1/2^32)`, rounded down. -/
-def unitMiss : Nat := 340282366866021686000098530973984089421
+/-- `2^128 · (39/40)^(1/2^32)`, rounded down. -/
+def unitMiss : Nat := 340282366918932580057896262078125887136
 
 /-- `g^d / 2^(128 (d-1))`, rounding down at each multiplication. -/
 def powDown (g : Nat) : Nat → Nat
@@ -203,10 +203,10 @@ theorem missWord_near {q : Nat} (hq : q < 2 ^ 32) : Near (2 ^ 64) unitMiss (2 ^ 
   have h := missFold_near q (j := 7) (by decide)
   rwa [show (16 : Nat) ^ (7 + 1) = 2 ^ 32 from rfl, Nat.mod_eq_of_lt hq] at h
 
-/-- `2^32` parts, the whole stake, miss half the slots, to within `2^-94`. -/
-theorem whole_stake_misses_half :
+/-- `2^32` parts, the whole stake, miss 39 slots in 40, to within `2^-94`. -/
+theorem whole_stake_misses :
     Near (2 ^ 128) unitMiss (2 ^ 128) (digitMiss 8) (2 ^ 32) (2 ^ 33) ∧
-      2 ^ 127 ≤ digitMiss 8 + 2 ^ 34 ∧ digitMiss 8 ≤ 2 ^ 127 := by
+      39 * 2 ^ 128 ≤ 40 * (digitMiss 8 + 2 ^ 34) ∧ 40 * digitMiss 8 ≤ 39 * 2 ^ 128 := by
   refine ⟨(digitMiss_near 8).weaken (by decide), ?_, ?_⟩ <;> decide +kernel
 
 /-! ## Inequalities between powers -/
@@ -229,8 +229,8 @@ theorem pow_ge_of_near {S u D x N e : Nat} (h : Near S u D x N e) (hx : 2 * S �
 
 /-- At most the whole stake misses at least two slots in five. -/
 theorem miss_ge {q : Nat} (hq : q ≤ 2 ^ 32) : 2 * (2 ^ 128) ^ q ≤ 5 * unitMiss ^ q :=
-  pow_ge_of_near whole_stake_misses_half.1
-    (by have := whole_stake_misses_half.2.1; omega) unitMiss_le (Nat.two_pow_pos _) (by decide) hq
+  pow_ge_of_near whole_stake_misses.1
+    (by have := whole_stake_misses.2.1; omega) unitMiss_le (Nat.two_pow_pos _) (by decide) hq
 
 /-- One part more lowers the value by more than its error. -/
 theorem near_step {S u D x x' q q' : Nat} (h : Near S u D x q 23) (h' : Near S u D x' q' 23) (hq : q < q')
@@ -453,6 +453,6 @@ threshold of the whole, and still win a slot between them no more often. -/
       2 ^ 64 * missValue 1000 1000 ≤ missValue 500 1000 * missValue 500 1000 := by decide +kernel
 
 #assert_std_axioms split_never_gains split_list_never_gains threshold_mono thresholdOfUnits_strict miss_accuracy
-  whole_stake_misses_half unstaked_never_wins tooth_rounding_up_pays_for_splitting tooth_thresholds_add_to_more
+  whole_stake_misses unstaked_never_wins tooth_rounding_up_pays_for_splitting tooth_thresholds_add_to_more
 
 end PanZk.Zkvm.Samasika

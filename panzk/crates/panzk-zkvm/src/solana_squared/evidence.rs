@@ -36,6 +36,8 @@
 //!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]);
 //! * a policy of guardians over devices ([`guarded_wallet`](super::guarded_wallet)): a leg shows the wallet's state and one move
 //!   of it, signed by a quorum of the devices in force, or by releases of the guardians when it replaces them;
+//! * a house's owner and authors ([`home`](super::home)), in a step ledger: a leg shows the house and its calls, whose callers' accounts sign
+//!   the transaction, or posts that their authors signed;
 //! * a payment channel's terms ([`payword`](super::payword)): the commitment counts the ticks settled, and one leg settles any
 //!   number of them by one string of the payer's hash chain;
 //! * a gate's three circuits ([`gate`]): the commitment is a withdrawal, and a leg is a proof of one move of the gate
@@ -64,7 +66,8 @@ use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
 use super::fission_clmm::{ClmmKey, ClmmLeg};
 use super::fission_lob::{LobKey, LobLeg, MakerFilled};
 use super::gate::{self, GateProof};
-use super::guarded_wallet::{Policy, WalletLeg};
+use super::guarded_wallet::{Move as WalletMove, Policy, WalletLeg};
+use super::home::{HouseKey, HouseLeg};
 use super::operator::signed_by;
 use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
@@ -252,6 +255,7 @@ pub enum VkDesc {
     Step(Digest),
     PqWallet(Keyset),
     GuardedWallet(Policy),
+    House(HouseKey),
     PayWord(Channel),
     Gate,
     QwenGate(GateKey),
@@ -273,6 +277,7 @@ impl VkDesc {
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
             VkDesc::GuardedWallet(policy) => policy.digest(),
+            VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
@@ -293,6 +298,7 @@ impl VkDesc {
             | VkDesc::Step(_)
             | VkDesc::PqWallet(_)
             | VkDesc::GuardedWallet(_)
+            | VkDesc::House(_)
             | VkDesc::PayWord(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
@@ -334,6 +340,8 @@ pub enum Proof {
     PqStripped { desc: VkDesc, approval: StrippedApproval },
     /// A move of a wallet of devices and guardians.
     GuardedWallet(Box<WalletLeg>),
+    /// Calls of a house, or posts on its board, in a step ledger.
+    House(Box<HouseLeg>),
     /// A move of a payment channel.
     PayWord(Box<PayLeg>),
     /// A move of a gate.
@@ -596,6 +604,23 @@ fn parse(message: &[u8]) -> Result<ParsedSolanaMessage<'_>, String> {
 
 fn moves(msg: &ParsedSolanaMessage<'_>) -> Result<Vec<Move>, String> {
     (0..msg.instructions.len()).filter_map(|i| move_of(msg, i).transpose()).collect()
+}
+
+/// Whether an instruction of `message` for a deployed program names the account at `key` and has data that ends in `end`.
+pub(super) fn instructs(chain: &Chain, message: &[u8], key: &Key, end: &[u8; 32]) -> Result<bool, String> {
+    let msg = parse(message)?;
+    let at = |i: u8| msg.static_keys.get(i as usize);
+    Ok(msg.instructions.iter().any(|ix| {
+        at(ix.program_idx).is_some_and(|p| chain.programs.deployed.iter().any(|d| d.0 == *p))
+            && ix.accounts.iter().any(|&a| at(a).is_some_and(|k| solana_key(k) == *key))
+            && ix.data.ends_with(end)
+    }))
+}
+
+/// Who signs a message.
+pub(super) fn signers_of(message: &[u8]) -> Result<Vec<Key>, String> {
+    let msg = parse(message)?;
+    Ok(msg.static_keys[..msg.num_required_signatures].iter().map(solana_key).collect())
 }
 
 /// The exits a message asks for.
@@ -1517,7 +1542,13 @@ impl Backend<Proof> for Verifier<'_> {
     }
 
     fn leg(&self, vk: &Digest, st: &LegStatement, p: &Proof) -> bool {
-        self.ok(match p {
+        // Whose holder signs what the leg states, and so its transaction. An order, a quote, a recovery and a voucher are good in any.
+        let signs = match p {
+            Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::PqSigned { .. } | Proof::PqStripped { .. } => true,
+            Proof::GuardedWallet(p) => p.action == WalletMove::Spend,
+            _ => false,
+        };
+        let ok = self.ok(match p {
             Proof::Signed { desc: desc @ VkDesc::Signer(pk), signature } if self.name(&desc.digest()) == *vk => {
                 if signed_by(pk, &self.usage(vk, st), signature) { Ok(()) } else { Err("the key's signature".into()) }
             }
@@ -1562,8 +1593,15 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))
             }
+            Proof::House(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|of| p.check(&of.instance(), of.solana.as_ref().and_then(|d| self.world.chains.get(d)), &self.world.devices, &self.orders, st))
+            }
             _ => Err("not a proof under the account's key".into()),
-        })
+        });
+        if ok && signs {
+            self.orders.signs(st.tx, st.key);
+        }
+        ok
     }
 
     fn handover(&self, vk: &Digest, tx: &Digest, _: &Key, _: u64, _: &Digest, p: &Proof) -> bool {

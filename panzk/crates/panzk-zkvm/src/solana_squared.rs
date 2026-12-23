@@ -16,6 +16,7 @@
 //! * [`pq_wallet`]: accounts under a quorum of ML-DSA-65 device keys, whose legs carry the signatures
 //!   or leave them to one proof a batch;
 //! * [`guarded_wallet`]: accounts of devices that guardians can give other devices, by releases of one event;
+//! * [`home`]: accounts that are an owner's house, of escrows, capabilities and voices whose steps are the program Lean emitted for them;
 //! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
@@ -23,6 +24,10 @@
 //!   receipt, a matured bond or time;
 //! * [`step`]: a ledger of accounts under keys whose batches are one proof, by the Lean-authored program
 //!   `solanaSquaredStepBook`;
+//! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
+//! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
+//! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
+//!   `solana_squared` program;
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
 //!   (`BlindSequencing.lean`);
 //! * [`slot_encrypt`]: orders sealed to the whole committee under one short lattice ciphertext, opened by the keys
@@ -31,10 +36,6 @@
 //!   (`Samasika/*.lean`, `SamasikaBook.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * `simulator` (tests): an instance over several epochs with people in it who cheat;
-//! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
-//! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
-//! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
-//!   `solana_squared` program;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
 //!   (`FractalSolanaSquared.lean`, sections 4 and 5).
 //!
@@ -44,34 +45,35 @@
 //! port that would go below zero whatever the child's proof says.
 
 pub mod batch;
+pub mod blind_seq;
+pub mod clock;
 #[cfg(feature = "devnet")]
 pub mod devnet;
-pub mod blind_seq;
 pub mod economics;
-pub mod clock;
 pub mod evidence;
 pub mod fission;
 pub mod fission_clmm;
 pub mod fission_lob;
 pub mod gate;
+pub mod guarded_wallet;
+pub mod home;
 #[cfg(feature = "devnet")]
 pub mod lifecycle;
-pub mod guarded_wallet;
 pub mod mempool;
 pub mod operator;
 pub mod payword;
 pub mod pq_wallet;
+pub mod private_l3;
 pub mod qwen_gate;
 pub mod routed_nullifiers;
 pub mod samasika;
 pub mod sealed_queue;
 pub mod self_upgrade;
-#[cfg(any(test, feature = "deterministic-testing"))]
-pub mod simulator;
-pub mod private_l3;
 pub mod shielded_amm;
 pub mod shielded_note;
 pub mod shielded_spend;
+#[cfg(any(test, feature = "deterministic-testing"))]
+pub mod simulator;
 pub mod slot_encrypt;
 pub mod step;
 mod tape;

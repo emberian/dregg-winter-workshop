@@ -36,6 +36,7 @@ use crate::zolean::{
     BusPortDir, EMPTY_CTX_SENTINEL, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort,
     ZoleanBusWitness, ZoleanCert, ZoleanDeclKind, ZoleanDomain, ZoleanEntryMode, ZoleanEnvEntry,
     ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
+    zolean_pred_app_hash,
 };
 
 /// Canonical Lean-emitted 10-region `SVB6` bytes of `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`.
@@ -70,9 +71,6 @@ pub const RV64_TWIST_WORDS: usize = 1 << RV64_TWIST_LOG_K;
 pub const RV64_TWIST_LOG_T: usize = 4;
 /// Number of Twist RAM cycles per batch (`16`).
 pub const RV64_TWIST_CYCLES: usize = 1 << RV64_TWIST_LOG_T;
-
-const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431;
-const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431;
 
 const SEED_DOM_MMAP_SALT: &[u8] = b"panzk-zkvm/rv64im_gpt/mmap_bus_salt/v1";
 const SEED_DOM_PORTAL_SALT: &[u8] = b"panzk-zkvm/rv64im_gpt/portal_bus_salt/v1";
@@ -644,18 +642,6 @@ pub fn mmap_obj_digest48(words8: &[u64; 8]) -> ([u64; 4], BinDigest) {
         d_lo,
         words_to_digest48([d_lo[0], d_lo[1], d_lo[2], d_lo[3], d_hi[0], d_hi[1]]),
     )
-}
-
-/// Compute `.zolean` `rv64PredExprHashDirect` for `App^4 (Const const_id []) (LitNat w0..w3)`.
-pub fn rv64_pred_expr_hash(const_id: u64, words: [u64; 4]) -> [u64; 4] {
-    let lu = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
-    let mut cur = ts12([DOM_EXPR_NODE, 3, const_id, 0, lu[0], lu[1], lu[2], lu[3]]);
-    for w in words {
-        let lit = ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]);
-        let pair = ts12([cur[0], cur[1], cur[2], cur[3], lit[0], lit[1], lit[2], lit[3]]);
-        cur = ts12([DOM_EXPR_NODE, 4, pair[0], pair[1], pair[2], pair[3], 0, 0]);
-    }
-    cur
 }
 
 /// Native `SemDsl` semantic portal accelerator (`PanZk.Zkvm.Rv64ImGptMmap.evalNativePortal`).
@@ -1455,7 +1441,7 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
         nat_env_idx: None,
         reflect: None,
     };
-    let obj_expr_hash = rv64_pred_expr_hash(CERTIFIED_MMAP_OBJ_CONST_ID, d_lo);
+    let obj_expr_hash = zolean_pred_app_hash(CERTIFIED_MMAP_OBJ_CONST_ID, &d_lo);
     let goal_hash = tmp.compute_goal_hash()?;
 
     let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
@@ -1640,7 +1626,7 @@ fn rv64_elf_boot(
     let portal_vaddr = gpt.slot_vaddr(4, 0, 12);
 
     let (d_lo, obj_digest48) = mmap_obj_digest48(&mmap_proof_words8);
-    let mmap_eh = rv64_pred_expr_hash(CERTIFIED_MMAP_OBJ_CONST_ID, d_lo);
+    let mmap_eh = zolean_pred_app_hash(CERTIFIED_MMAP_OBJ_CONST_ID, &d_lo);
     let mmap_bus_commit48 = rv64_bus_commit48(ZOLEAN_PROP_BUS_SCHEMA, mmap_eh, mmap_salt);
 
     // Pre-populate `GptAddressSpace` (portal commit48 updated once exact portal args/rets are traced):
@@ -2276,7 +2262,7 @@ mod tests {
         let mmap_words: [u64; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
         let mmap_salt = [11, 22, 33, 44];
         let (d_lo, obj_dig) = mmap_obj_digest48(&mmap_words);
-        let eh = rv64_pred_expr_hash(CERTIFIED_MMAP_OBJ_CONST_ID, d_lo);
+        let eh = zolean_pred_app_hash(CERTIFIED_MMAP_OBJ_CONST_ID, &d_lo);
         let mmap_c48 = rv64_bus_commit48(ZOLEAN_PROP_BUS_SCHEMA, eh, mmap_salt);
 
         let make_single_inst_gpt = |inst: u32| -> GptAddressSpace {

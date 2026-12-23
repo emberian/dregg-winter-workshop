@@ -26,6 +26,13 @@ are those of `PqSmartWallet`.
 `open_claim_matures`, `vetoes_bounded` and `cold_approval_survives` say what an adversary who interleaves
 calls can do to the paths of `wallet_vault_live`.
 
+The last part is the machine of `wallet-authority::prestaged`: a ticket the devices approve ahead of its block,
+whose effects a trader names one slot before they run. `prestaged_watcher_compromise_safe` says what the theft
+of the always-online watcher's keys can do, `asymmetric_adjacency_kills_case4` and
+`case3_requires_same_slot_equivocation` what a reorganisation of the chain can do to a ticket whose key is out,
+`refusal_certificate_binds_release` what refusals of a block buy, and `prestaged_no_endogenous_option` that
+nothing chosen after the key decides what the ticket does.
+
 The Rust machine refuses more than this one: a sum cap per transaction at the hot tier, a drawdown floor
 under a high-water mark, and a revoked allowance that stays charged for a window. The first two are not here.
 -/
@@ -1670,5 +1677,1608 @@ theorem toy_live : ∃ t, Runs toyC toyP toy t ∧ t.keys = toyKeys 4 5 6 ∧ t.
     match i, hx with
     | 0, hx | 1, hx => cases hx; decide
     | _ + 2, hx => cases hx
+
+/-! ## Tickets staged ahead of their block
+
+The machine of `wallet-authority::prestaged`. The devices sign an envelope long before it is used: a key
+`kLate`, the public half `lateAuthPk` of a one-time key, and bounds on what may be done. A ticket commits to the
+envelope. A watcher that is always online holds a one-time key and the key `kTicket` of the envelope's
+ciphertext; when the ticket's block `B_0` arrives it seals `kTicket` to that slot's committee. One slot later
+the trader posts a blob in the inbox of `B_1`: the effects it wants, under `kLate`, signed with the one-time
+key behind `lateAuthPk`. When the committee has released the slot's key, the next block opens everything and
+runs the effects under the bounds and under the wallet's floor.
+
+The watcher reads the envelope, since `kTicket` opens it, and so it reads `kLate`. What it lacks is the secret
+behind `lateAuthPk`. `prestaged_watcher_compromise_safe` is stated for an inbox whose blobs may all open under
+`kLate`; `late_signature_is_what_stops_the_watcher` is the same ticket with the signature check removed, and
+there the watcher's blob runs. -/
+
+/-- What a late intent may do (`wallet-authority::prestaged::IntentBounds`). -/
+structure IntentBounds where
+  allowedTarget : Nat → Bool
+  allowedAsset : Nat → Bool
+  maxSpendDelta : Nat
+  allowApprovals : Bool
+  expiresSlot : Nat
+
+/-- What a list of effects sends or lets be taken. -/
+def spendDelta : List Effect → Nat
+  | [] => 0
+  | .transfer _ _ x :: l => x + spendDelta l
+  | .approve _ _ x :: l => x + spendDelta l
+  | .draw _ _ x :: l => x + spendDelta l
+  | .revoke _ _ :: l => spendDelta l
+  | .unparsed _ :: l => spendDelta l
+
+/-- An effect the bounds allow. One the decoder could not read is never allowed. -/
+def IntentBounds.allowsEffect (b : IntentBounds) : Effect → Bool
+  | .transfer a to _ => b.allowedAsset a && b.allowedTarget to
+  | .approve a sp _ => b.allowApprovals && b.allowedAsset a && b.allowedTarget sp
+  | .revoke _ _ => true
+  | .draw a sp _ => b.allowedAsset a && b.allowedTarget sp
+  | .unparsed _ => false
+
+def IntentBounds.check (b : IntentBounds) (effs : List Effect) : Bool :=
+  effs.all b.allowsEffect && decide (spendDelta effs ≤ b.maxSpendDelta)
+
+/-- What is on the chain before `B_0` (`PreStagedTicket`). -/
+structure PreStagedTicket where
+  ticketId : Nat
+  walletId : Nat
+  maxGas : Nat
+  otsPk : Bytes
+  comEnv : Nat
+
+/-- What `comEnv` commits to (`TicketEnvelope`). -/
+structure TicketEnvelope where
+  ticketId : Nat
+  hot : Bool
+  /-- Hides the late intent until the slot's key is out. The watcher can read it. -/
+  kLate : Bytes
+  /-- The one-time key a late intent is signed under. Its secret is the trader's and never the watcher's. -/
+  lateAuthPk : Bytes
+  bounds : IntentBounds
+  approval : Approval
+
+/-- The watcher's statement at `B_0`, under the ticket's one-time key (`SpentTicketEtx`). -/
+structure SpentTicketEtx where
+  ticketId : Nat
+  b0Slot : Nat
+  b0Hash : Nat
+  encapsulatedKTicket : Bytes
+  otsSig : Bytes
+  deriving DecidableEq
+
+/-- The primitives of a ticket, as `Ctx` has the wallet's. -/
+structure TicketCtx where
+  envDigest : Nat → Bytes → Bool → Bytes → Bytes → IntentBounds → Nat
+  comEnv : Nat → Nat → Nat → Bytes → TicketEnvelope → Nat
+  slotUnwrap : Bytes → Option Bytes
+  sidecarOpen : Bytes → Nat → Bytes → Option TicketEnvelope
+  /-- A blob opened under `kLate`: the effects it asks for and the signature it carries. -/
+  lateOpen : Bytes → Nat → Bytes → Option (List Effect × Bytes)
+  /-- That signature checked under the envelope's `lateAuthPk`, for this ticket and these effects. -/
+  lateVerify : Bytes → Nat → List Effect → Bytes → Bool
+  otsVerify : Bytes → Bytes → Bytes → Bool
+  etxBytes : SpentTicketEtx → Bytes
+
+/-- What the devices sign for an envelope: operation 8, with the ticket's number where a spend has its nonce. -/
+def envelopeMsg (C : Ctx) (TC : TicketCtx) (P : Charter) (s : St) (ticketId maxGas : Nat)
+    (otsPk : Bytes) (env : TicketEnvelope) : AuthMsg :=
+  ⟨8, P.walletId, ticketId, s.freezeEpoch, s.keyEpoch, C.limitsDigest s.limits,
+    TC.envDigest maxGas otsPk env.hot env.kLate env.lateAuthPk env.bounds⟩
+
+inductive VoidReason where
+  | missedAdjacentSlot
+  | etxUnseen
+  | watcherEquivocated
+  | recoveryExpired
+  deriving DecidableEq, Repr
+
+inductive TicketOutcome where
+  | voidRefunded (reason : VoidReason)
+  | noOpClean
+  | rejectedInvalidEncapsulation
+  | rejectedInvalidSidecar
+  | rejectedCommitmentMismatch
+  | rejectedExpired
+  | rejectedWalletPolicy
+  | rejectedBounds
+  | executed (effs : List Effect)
+
+/-- Two different statements that verify under the ticket's one-time key. -/
+def watcherEquivocates (TC : TicketCtx) (t : PreStagedTicket) (e₁ e₂ : SpentTicketEtx) : Prop :=
+  e₁.ticketId = t.ticketId ∧ e₂.ticketId = t.ticketId ∧
+    TC.etxBytes e₁ ≠ TC.etxBytes e₂ ∧
+    TC.otsVerify t.otsPk (TC.etxBytes e₁) e₁.otsSig = true ∧
+    TC.otsVerify t.otsPk (TC.etxBytes e₂) e₂.otsSig = true
+
+instance (TC : TicketCtx) (t : PreStagedTicket) (e₁ e₂ : SpentTicketEtx) :
+    Decidable (watcherEquivocates TC t e₁ e₂) := by
+  unfold watcherEquivocates; exact inferInstance
+
+/-- Two statements void the ticket, and touch nothing, while the block after `B_0` has not committed its inbox.
+Once it has, the evidence does nothing: whoever holds the one-time key could otherwise read what the released
+key opens and then take the ticket back. -/
+def slashWatcher (TC : TicketCtx) (t : PreStagedTicket) (e₁ e₂ : SpentTicketEtx) (inboxCommitted : Bool)
+    (s : St) : Option (TicketOutcome × St) :=
+  if inboxCommitted = false ∧ watcherEquivocates TC t e₁ e₂ then some (.voidRefunded .watcherEquivocated, s)
+  else none
+
+/-- What a blob asks for under an envelope: it opens under `kLate` and its signature verifies under
+`lateAuthPk`. -/
+def lateIntent (TC : TicketCtx) (env : TicketEnvelope) (ticketId : Nat) (blob : Bytes) : Option (List Effect) :=
+  match TC.lateOpen env.kLate ticketId blob with
+  | some (effs, sig) => if TC.lateVerify env.lateAuthPk ticketId effs sig = true then some effs else none
+  | none => none
+
+theorem lateIntent_some {TC : TicketCtx} {env : TicketEnvelope} {ticketId : Nat} {blob : Bytes}
+    {effs : List Effect} (h : lateIntent TC env ticketId blob = some effs) :
+    ∃ sig, TC.lateOpen env.kLate ticketId blob = some (effs, sig) ∧
+      TC.lateVerify env.lateAuthPk ticketId effs sig = true := by
+  unfold lateIntent at h
+  split at h
+  · rename_i e sig ho
+    split at h
+    · rename_i hv
+      cases h
+      exact ⟨sig, ho, hv⟩
+    · cases h
+  · cases h
+
+/-- The first blob of a committed inbox that is a late intent of the envelope. -/
+def openInbox (TC : TicketCtx) (env : TicketEnvelope) (ticketId : Nat) : List Bytes → Option (List Effect)
+  | [] => none
+  | blob :: rest =>
+    match lateIntent TC env ticketId blob with
+    | some effs => some effs
+    | none => openInbox TC env ticketId rest
+
+theorem openInbox_some_mem {TC : TicketCtx} {env : TicketEnvelope} {ticketId : Nat} :
+    ∀ {inbox : List Bytes} {effs : List Effect},
+      openInbox TC env ticketId inbox = some effs →
+      ∃ blob ∈ inbox, lateIntent TC env ticketId blob = some effs
+  | [], _, h => by cases h
+  | blob :: rest, effs, h => by
+    simp only [openInbox] at h
+    cases ho : lateIntent TC env ticketId blob with
+    | some e =>
+      rw [ho] at h
+      cases h
+      exact ⟨blob, List.mem_cons_self, ho⟩
+    | none =>
+      rw [ho] at h
+      obtain ⟨b, hb, hopen⟩ := openInbox_some_mem h
+      exact ⟨b, List.mem_cons_of_mem _ hb, hopen⟩
+
+theorem openInbox_none_of_all_none {TC : TicketCtx} {env : TicketEnvelope} {ticketId : Nat} :
+    ∀ {inbox : List Bytes}, (∀ blob ∈ inbox, lateIntent TC env ticketId blob = none) →
+      openInbox TC env ticketId inbox = none
+  | [], _ => rfl
+  | blob :: rest, h => by
+    simp only [openInbox, h blob List.mem_cons_self]
+    exact openInbox_none_of_all_none fun b hb => h b (List.mem_cons_of_mem _ hb)
+
+/-- Up to the envelope: the block after `B_0` is in the next slot, the committee saw the watcher's statement,
+the key unwraps, the ciphertext opens, and what opens is what the ticket committed to. -/
+def openEnvelope (TC : TicketCtx) (t : PreStagedTicket) (etx : SpentTicketEtx) (b1Slot : Nat) (etxSeen : Bool)
+    (cSidecar : Bytes) : Except TicketOutcome TicketEnvelope :=
+  if b1Slot ≠ etx.b0Slot + 1 then .error (.voidRefunded .missedAdjacentSlot)
+  else if etxSeen = false then .error (.voidRefunded .etxUnseen)
+  else
+    match TC.slotUnwrap etx.encapsulatedKTicket with
+    | none => .error .rejectedInvalidEncapsulation
+    | some kTicket =>
+      match TC.sidecarOpen kTicket t.ticketId cSidecar with
+      | none => .error .rejectedInvalidSidecar
+      | some env =>
+        if env.ticketId ≠ t.ticketId ∨ TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env ≠ t.comEnv then
+          .error .rejectedCommitmentMismatch
+        else .ok env
+
+/-- From the envelope on: the devices' approval under the keys of now, the inbox, the bounds, the floor. -/
+def settleIntent (C : Ctx) (TC : TicketCtx) (P : Charter) (s : St) (t : PreStagedTicket) (env : TicketEnvelope)
+    (inbox : List Bytes) : TicketOutcome × St :=
+  if s.frozenUntil ≤ s.clock ∧
+      gateOk C s.keys.devices (s.keys.spendGate env.hot) (envelopeMsg C TC P s t.ticketId t.maxGas t.otsPk env)
+        env.approval then
+    match openInbox TC env t.ticketId inbox with
+    | none => (.noOpClean, s)
+    | some effs =>
+      if env.bounds.check effs = true then
+        match applyEffects P env.hot s effs with
+        | none => (.rejectedWalletPolicy, s)
+        | some u => (.executed effs, { u with nonce := s.nonce + 1 })
+      else (.rejectedBounds, s)
+  else (.rejectedWalletPolicy, s)
+
+/-- What a ticket does at the top of the block in slot `execSlot`. -/
+def resolveTicket (C : Ctx) (TC : TicketCtx) (P : Charter) (s : St) (t : PreStagedTicket)
+    (etx : SpentTicketEtx) (b1Slot : Nat) (etxSeen : Bool) (cSidecar : Bytes)
+    (inbox : List Bytes) (execSlot : Nat) : TicketOutcome × St :=
+  match openEnvelope TC t etx b1Slot etxSeen cSidecar with
+  | .error o => (o, s)
+  | .ok env => if env.bounds.expiresSlot < execSlot then (.rejectedExpired, s) else settleIntent C TC P s t env inbox
+
+theorem openEnvelope_ok {TC : TicketCtx} {t : PreStagedTicket} {etx : SpentTicketEtx} {b1Slot : Nat}
+    {etxSeen : Bool} {cSidecar : Bytes} {env : TicketEnvelope}
+    (h : openEnvelope TC t etx b1Slot etxSeen cSidecar = .ok env) :
+    b1Slot = etx.b0Slot + 1 ∧ etxSeen = true ∧
+      ∃ kTicket, TC.slotUnwrap etx.encapsulatedKTicket = some kTicket ∧
+        TC.sidecarOpen kTicket t.ticketId cSidecar = some env ∧ env.ticketId = t.ticketId ∧
+        TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env = t.comEnv := by
+  unfold openEnvelope at h
+  split at h
+  · cases h
+  · rename_i hslot
+    split at h
+    · cases h
+    · rename_i hseen
+      split at h
+      · cases h
+      · rename_i kTicket hu
+        split at h
+        · cases h
+        · rename_i env' ho
+          split at h
+          · cases h
+          · rename_i hc
+            cases h
+            exact ⟨Classical.byContradiction hslot, by cases etxSeen <;> simp_all, kTicket, hu, ho,
+              Classical.byContradiction fun q => hc (.inl q), Classical.byContradiction fun q => hc (.inr q)⟩
+
+theorem openEnvelope_not_executed {TC : TicketCtx} {t : PreStagedTicket} {etx : SpentTicketEtx} {b1Slot : Nat}
+    {etxSeen : Bool} {cSidecar : Bytes} {effs : List Effect} :
+    openEnvelope TC t etx b1Slot etxSeen cSidecar ≠ .error (.executed effs) := by
+  intro h
+  unfold openEnvelope at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · split at h <;> cases h
+
+theorem settleIntent_inv {C : Ctx} {TC : TicketCtx} {P : Charter} {s : St} (h : Inv P s) (t : PreStagedTicket)
+    (env : TicketEnvelope) (inbox : List Bytes) :
+    Inv P (settleIntent C TC P s t env inbox).2 ∧
+      ((∀ effs, (settleIntent C TC P s t env inbox).1 ≠ .executed effs) → (settleIntent C TC P s t env inbox).2 = s) := by
+  unfold settleIntent
+  split
+  · split
+    · exact ⟨h, fun _ => rfl⟩
+    · split
+      · split
+        · exact ⟨h, fun _ => rfl⟩
+        · rename_i u he
+          have hu : Inv P u := inv_effects _ h he
+          exact ⟨{ hu with }, fun hn => absurd rfl (hn _)⟩
+      · exact ⟨h, fun _ => rfl⟩
+  · exact ⟨h, fun _ => rfl⟩
+
+/-- What a run of effects by `settleIntent` had to pass. -/
+theorem settleIntent_executed {C : Ctx} {TC : TicketCtx} {P : Charter} {s s' : St} {t : PreStagedTicket}
+    {env : TicketEnvelope} {inbox : List Bytes} {effs : List Effect}
+    (hx : settleIntent C TC P s t env inbox = (.executed effs, s')) :
+    s.frozenUntil ≤ s.clock ∧
+      gateOk C s.keys.devices (s.keys.spendGate env.hot) (envelopeMsg C TC P s t.ticketId t.maxGas t.otsPk env)
+        env.approval ∧
+      (∃ blob ∈ inbox, lateIntent TC env t.ticketId blob = some effs) ∧
+      env.bounds.check effs = true ∧
+      ∃ u, applyEffects P env.hot s effs = some u ∧ s' = { u with nonce := s.nonce + 1 } := by
+  unfold settleIntent at hx
+  split at hx
+  · rename_i hg
+    split at hx
+    · cases hx
+    · rename_i effs' hin
+      split at hx
+      · rename_i hb
+        split at hx
+        · cases hx
+        · rename_i u ha
+          cases hx
+          exact ⟨hg.1, hg.2, openInbox_some_mem hin, hb, u, ha, rfl⟩
+      · cases hx
+  · cases hx
+
+/-- A ticket leaves the wallet as its floor has it, and leaves it untouched unless it ran effects. -/
+theorem resolveTicket_inv {C : Ctx} {TC : TicketCtx} {P : Charter} {s : St} (h : Inv P s)
+    (t : PreStagedTicket) (etx : SpentTicketEtx) (b1Slot : Nat) (etxSeen : Bool)
+    (cSidecar : Bytes) (inbox : List Bytes) (execSlot : Nat) :
+    Inv P (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox execSlot).2 ∧
+      ((∀ effs, (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox execSlot).1 ≠ .executed effs) →
+        (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox execSlot).2 = s) := by
+  unfold resolveTicket
+  split
+  · exact ⟨h, fun _ => rfl⟩
+  · split
+    · exact ⟨h, fun _ => rfl⟩
+    · exact settleIntent_inv h t _ inbox
+
+/-- What a ticket that ran effects had to pass: an envelope the ticket committed to, the devices' approval of
+it, a blob of the committed inbox that opens under its `kLate` and is signed under its `lateAuthPk`, its
+bounds, and the wallet's own check of the effects. -/
+theorem resolveTicket_executed_witness {C : Ctx} {TC : TicketCtx} {P : Charter} {s s' : St}
+    {t : PreStagedTicket} {etx : SpentTicketEtx} {b1Slot : Nat} {etxSeen : Bool}
+    {cSidecar : Bytes} {inbox : List Bytes} {execSlot : Nat} {effs : List Effect}
+    (hx : resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox execSlot = (.executed effs, s')) :
+    b1Slot = etx.b0Slot + 1 ∧ etxSeen = true ∧
+      ∃ kTicket env u,
+        TC.slotUnwrap etx.encapsulatedKTicket = some kTicket ∧
+        TC.sidecarOpen kTicket t.ticketId cSidecar = some env ∧
+        env.ticketId = t.ticketId ∧
+        TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env = t.comEnv ∧
+        execSlot ≤ env.bounds.expiresSlot ∧
+        s.frozenUntil ≤ s.clock ∧
+        gateOk C s.keys.devices (s.keys.spendGate env.hot) (envelopeMsg C TC P s t.ticketId t.maxGas t.otsPk env)
+          env.approval ∧
+        (∃ blob ∈ inbox, lateIntent TC env t.ticketId blob = some effs) ∧
+        env.bounds.check effs = true ∧
+        applyEffects P env.hot s effs = some u ∧
+        s' = { u with nonce := s.nonce + 1 } := by
+  unfold resolveTicket at hx
+  split at hx
+  · rename_i o ho
+    cases hx
+    exact absurd ho openEnvelope_not_executed
+  · rename_i env ho
+    obtain ⟨h1, h2, kTicket, h3, h4, h5, h6⟩ := openEnvelope_ok ho
+    split at hx
+    · cases hx
+    · rename_i hexp
+      obtain ⟨g1, g2, g3, g4, u, g5, g6⟩ := settleIntent_executed hx
+      exact ⟨h1, h2, kTicket, env, u, h3, h4, h5, h6, Nat.not_lt.1 hexp, g1, g2, g3, g4, g5, g6⟩
+
+/-- **The slot a ticket runs in changes nothing short of its expiry.** Whoever proposes the blocks after `B_1`
+may leave slots empty. Two slots in neither of which the ticket has expired give the same outcome and the same
+wallet. -/
+theorem resolveTicket_execSlot {C : Ctx} {TC : TicketCtx} {P : Charter} {s : St} {t : PreStagedTicket}
+    {etx : SpentTicketEtx} {b1Slot : Nat} {etxSeen : Bool} {cSidecar : Bytes} {inbox : List Bytes} {e₁ e₂ : Nat}
+    (h₁ : (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₁).1 ≠ .rejectedExpired)
+    (h₂ : (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₂).1 ≠ .rejectedExpired) :
+    resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₁ =
+      resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₂ := by
+  unfold resolveTicket at h₁ h₂ ⊢
+  cases ho : openEnvelope TC t etx b1Slot etxSeen cSidecar with
+  | error o => rfl
+  | ok env =>
+    simp only [ho] at h₁ h₂ ⊢
+    by_cases a : env.bounds.expiresSlot < e₁
+    · simp [a] at h₁
+    · by_cases b : env.bounds.expiresSlot < e₂
+      · simp [b] at h₂
+      · simp [a, b]
+
+/-- **A stolen watcher cannot spend.**
+
+Take a wallet reached from a state with its floor, a ticket that commits to an envelope `env₀`, and anything
+at all in place of what the watcher would have sent: its statement, the ciphertext, the slots, the inbox.
+
+1. The wallet keeps its floor after the ticket and in every run after that (`wallet_vault_safe`).
+2. Two statements under the one-time key void the ticket before the inbox is committed and leave the wallet
+   as it was. After the commitment they do nothing.
+3. If effects ran, they are a late intent of `env₀` found in the inbox, within its bounds and its expiry, and
+   the devices approved `env₀` under the keys of now; or another envelope has the commitment of `env₀`.
+4. Suppose no other envelope has that commitment, and no blob of the inbox carries a signature that verifies
+   under `env₀.lateAuthPk`. The blobs may open under `env₀.kLate`: the watcher holds `kTicket`, which opens
+   the envelope, so it can make such blobs. Then nothing runs and the wallet is as it was. -/
+theorem prestaged_watcher_compromise_safe {C : Ctx} {TC : TicketCtx} {P : Charter} {g s : St}
+    (hg : Inv P g) (r : Runs C P g s) (t : PreStagedTicket) (env₀ : TicketEnvelope)
+    (hcom₀ : t.comEnv = TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env₀)
+    (etx : SpentTicketEtx) (b1Slot : Nat) (etxSeen : Bool) (cSidecar' : Bytes)
+    (inbox : List Bytes) (execSlot : Nat) :
+    (Inv P (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).2 ∧
+      ∀ {u : St}, Runs C P (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).2 u →
+        (∀ a, a < P.assets → ∀ w, within P.window w a u.out ≤ u.peak a) ∧
+        (∀ a, a < P.assets → recent P.window u.clock a u.out + live a u.grants ≤ u.limits.cap a) ∧
+        (∀ a, u.bal a + total a u.out + u.paid a + u.haven a = u.deposited a) ∧
+        (∀ hot effs ap d, Effect.unparsed d ∈ effs → step C P u (.spend hot effs ap) = none)) ∧
+    (∀ e₁ e₂, watcherEquivocates TC t e₁ e₂ →
+      slashWatcher TC t e₁ e₂ false s = some (.voidRefunded .watcherEquivocated, s) ∧
+      slashWatcher TC t e₁ e₂ true s = none) ∧
+    (∀ effs, (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).1 = .executed effs →
+      ((env₀.bounds.check effs = true ∧
+        (∀ e ∈ effs, env₀.bounds.allowsEffect e = true) ∧
+        spendDelta effs ≤ env₀.bounds.maxSpendDelta ∧
+        execSlot ≤ env₀.bounds.expiresSlot ∧
+        (∃ blob ∈ inbox, ∃ sig, TC.lateOpen env₀.kLate t.ticketId blob = some (effs, sig) ∧
+          TC.lateVerify env₀.lateAuthPk t.ticketId effs sig = true) ∧
+        gateOk C s.keys.devices (s.keys.spendGate env₀.hot)
+          (envelopeMsg C TC P s t.ticketId t.maxGas t.otsPk env₀) env₀.approval) ∨
+       (∃ env', env' ≠ env₀ ∧
+         TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env' =
+           TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env₀))) ∧
+    ((∀ env', TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env' =
+        TC.comEnv t.ticketId t.walletId t.maxGas t.otsPk env₀ → env' = env₀) →
+      (∀ blob ∈ inbox, ∀ effs sig, TC.lateOpen env₀.kLate t.ticketId blob = some (effs, sig) →
+        TC.lateVerify env₀.lateAuthPk t.ticketId effs sig = false) →
+      (∀ effs, (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).1 ≠ .executed effs) ∧
+        (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).2 = s) := by
+  have hs : Inv P s := runs_inv r hg
+  have hinv := resolveTicket_inv (C := C) (TC := TC) hs t etx b1Slot etxSeen cSidecar' inbox execSlot
+  have hpair : ∀ effs, (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).1 = .executed effs →
+      resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot =
+        (.executed effs, (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).2) := by
+    intro effs hx
+    cases hr : resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot with
+    | mk o st =>
+      simp only [hr] at hx
+      subst hx
+      rfl
+  refine ⟨⟨hinv.1, fun ru => wallet_vault_safe hinv.1 ru⟩, ?_, ?_, ?_⟩
+  · intro e₁ e₂ heq
+    simp [slashWatcher, heq]
+  · intro effs hx
+    obtain ⟨-, -, kTicket, env, u, -, -, -, hcom, hexp, -, hgate, ⟨blob, hmem, hlate⟩, hbnd, -, -⟩ :=
+      resolveTicket_executed_witness (hpair effs hx)
+    by_cases henv : env = env₀
+    · subst henv
+      have hparts := hbnd
+      simp only [IntentBounds.check, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hparts
+      obtain ⟨sig, ho, hv⟩ := lateIntent_some hlate
+      exact .inl ⟨hbnd, hparts.1, hparts.2, hexp, ⟨blob, hmem, sig, ho, hv⟩, hgate⟩
+    · exact .inr ⟨env, henv, hcom.trans hcom₀⟩
+  · intro hnoCol hnoSig
+    have hnotExec : ∀ effs,
+        (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar' inbox execSlot).1 ≠ .executed effs := by
+      intro effs hx
+      obtain ⟨-, -, -, env, -, -, -, -, hcom, -, -, -, ⟨blob, hmem, hlate⟩, -, -, -⟩ :=
+        resolveTicket_executed_witness (hpair effs hx)
+      have heq : env = env₀ := hnoCol env (hcom.trans hcom₀)
+      subst heq
+      obtain ⟨sig, ho, hv⟩ := lateIntent_some hlate
+      rw [hnoSig blob hmem effs sig ho] at hv
+      cases hv
+    exact ⟨hnotExec, hinv.2 hnotExec⟩
+
+/-! ### Forks, proposers who sign twice, rejected payloads and refusals
+
+The blocks after `B_0`, as a tree. A proposer may build on any block at any later slot, and may sign two
+blocks for one slot: nothing here forbids it, and `case3_requires_same_slot_equivocation` says what it costs.
+A block's payload may be rejected. Committee members release their share of the key of `B_0`, or refuse.
+
+* The block after `B_0` must be in the next slot, or the ticket is void (`missedAdjacentSlot`).
+* With a valid payload it commits the inbox. Honest members release once they see such a block.
+* With a rejected payload whose header had committed the inbox, the block after it, in the next slot, runs
+  exactly that inbox (the first of the two batches).
+* With a rejected payload and no committed inbox, the block after it, in the next slot, may commit a fresh
+  inbox only with refusals of that very block by `refusalQuorum` members. An honest member refuses one block
+  and no more, never after it released, and after it refused it releases only for a block built on the one
+  it refused.
+* A block built on one that committed an inbox runs the ticket at its top. There is no other block there. -/
+
+/-- The ticket as the fork that ends in a block has it. -/
+inductive ForkStatus where
+  | pending
+  /-- The inbox of block `commit` is committed; the key is awaited. -/
+  | awaiting (commit : Nat) (inbox : List Bytes)
+  /-- This block's payload was rejected; its header committed `root`, or nothing. -/
+  | recovering (root : Option (List Bytes))
+  | executed (commit : Nat) (inbox : List Bytes) (exec : Nat)
+  | void (reason : VoidReason)
+  deriving DecidableEq, Repr
+
+structure ForkBlock where
+  id : Nat
+  slot : Nat
+  parent : Nat
+  /-- It runs transactions of its own. -/
+  ordinary : Bool
+  /-- When it was built, enough shares of the key of `B_0` were out. -/
+  postRelease : Bool
+  status : ForkStatus
+  stepIdx : Nat
+  deriving DecidableEq, Repr
+
+structure ShareReleaseEv where
+  member : Nat
+  /-- The block an honest member saw. -/
+  trigger : Nat
+  stepIdx : Nat
+  deriving DecidableEq, Repr
+
+/-- A member's signed word that it gives no share on the strength of `block`. -/
+structure RefusalEv where
+  member : Nat
+  block : Nat
+  deriving DecidableEq, Repr
+
+structure ForkCfg where
+  /-- Whether the block after `B_0`, and the block after a rejected one, must be in the next slot. -/
+  enforceAdjacency : Bool
+  committeeSize : Nat
+  threshold : Nat
+  badMembers : List Nat
+  b0Slot : Nat
+  deriving DecidableEq, Repr
+
+structure ForkState where
+  clock : Nat
+  blocks : List ForkBlock
+  releases : List ShareReleaseEv
+  refusals : List RefusalEv
+  deriving DecidableEq, Repr
+
+def findBlock (st : ForkState) (id : Nat) : Option ForkBlock :=
+  st.blocks.find? fun b => b.id == id
+
+/-- How many members have a share out. -/
+def releasedCount (cfg : ForkCfg) (st : ForkState) : Nat :=
+  ((List.range cfg.committeeSize).filter fun m => st.releases.any fun r => r.member == m).length
+
+/-- Enough shares are out to open what was sealed to `B_0`. -/
+def keyReleased (cfg : ForkCfg) (st : ForkState) : Bool :=
+  decide (cfg.threshold ≤ releasedCount cfg st)
+
+/-- How many members refused block `x`. -/
+def refusedCount (cfg : ForkCfg) (st : ForkState) (x : Nat) : Nat :=
+  ((List.range cfg.committeeSize).filter fun m => st.refusals.any fun r => r.member == m && r.block == x).length
+
+/-- So many refusals that the members left over, with every corrupt one, are fewer than the threshold. -/
+def refusalQuorum (cfg : ForkCfg) : Nat :=
+  cfg.committeeSize - cfg.threshold + cfg.badMembers.length + 1
+
+def refusalCert (cfg : ForkCfg) (st : ForkState) (x : Nat) : Bool :=
+  decide (refusalQuorum cfg ≤ refusedCount cfg st x)
+
+/-- The block fixed an inbox: in its payload, or in its header though its payload was rejected. -/
+def commitsInbox (b : ForkBlock) : Bool :=
+  match b.status with
+  | .awaiting c _ => c == b.id
+  | .recovering (some _) => true
+  | _ => false
+
+def forkGenesis (cfg : ForkCfg) : ForkState where
+  clock := 1
+  blocks := [⟨0, cfg.b0Slot, 0, true, false, .pending, 0⟩]
+  releases := []
+  refusals := []
+
+/-- A new block on `parent`. -/
+def child (cfg : ForkCfg) (st : ForkState) (parent slot : Nat) (ordinary : Bool) (s : ForkStatus) : ForkState :=
+  { st with
+    clock := st.clock + 1
+    blocks := ⟨st.blocks.length, slot, parent, ordinary, keyReleased cfg st, s, st.clock⟩ :: st.blocks }
+
+inductive ForkAction where
+  /-- A block on `parent` in `slot`. Its payload is valid or rejected; it says whether the committee saw the
+  watcher's statement; `inbox` is the inbox it would commit, and `headerRoot` whether its header commits it. -/
+  | propose (parent slot : Nat) (payloadOk etxSeen ordinary : Bool) (inbox : List Bytes) (headerRoot : Bool)
+  | honestRelease (m trigger : Nat)
+  | honestRefuse (m block : Nat)
+  | corruptRelease (m : Nat)
+  | corruptRefuse (m block : Nat)
+  deriving DecidableEq, Repr
+
+def forkStep (cfg : ForkCfg) (st : ForkState) : ForkAction → Option ForkState
+  | .propose parent slot payloadOk etxSeen ordinary inbox headerRoot =>
+    match findBlock st parent with
+    | none => none
+    | some p =>
+      if p.slot < slot then
+        match p.status with
+        | .pending =>
+          if (cfg.enforceAdjacency && slot != cfg.b0Slot + 1) = true then
+            some (child cfg st parent slot (payloadOk && ordinary) (.void .missedAdjacentSlot))
+          else if etxSeen = false then
+            some (child cfg st parent slot (payloadOk && ordinary) (.void .etxUnseen))
+          else if payloadOk = true then
+            some (child cfg st parent slot ordinary (.awaiting st.blocks.length inbox))
+          else
+            some (child cfg st parent slot false (.recovering (if headerRoot = true then some inbox else none)))
+        | .awaiting c inb =>
+          if (keyReleased cfg st && payloadOk) = true then
+            some (child cfg st parent slot ordinary (.executed c inb st.blocks.length))
+          else none
+        | .recovering root =>
+          if (cfg.enforceAdjacency && slot != p.slot + 1) = true then
+            some (child cfg st parent slot (payloadOk && ordinary) (.void .recoveryExpired))
+          else if payloadOk = false then
+            some (child cfg st parent slot false (.void .recoveryExpired))
+          else
+            match root with
+            | some inb =>
+              if keyReleased cfg st = true then
+                some (child cfg st parent slot ordinary (.executed parent inb st.blocks.length))
+              else none
+            | none =>
+              if refusalCert cfg st parent = true then
+                some (child cfg st parent slot ordinary (.awaiting st.blocks.length inbox))
+              else none
+        | .executed c inb e => some (child cfg st parent slot (payloadOk && ordinary) (.executed c inb e))
+        | .void r => some (child cfg st parent slot (payloadOk && ordinary) (.void r))
+      else none
+  | .honestRelease m trigger =>
+    if m < cfg.committeeSize ∧ cfg.badMembers.contains m = false then
+      match findBlock st trigger with
+      | some b =>
+        if commitsInbox b = true ∧ (st.refusals.all fun r => r.member != m || b.parent == r.block) = true then
+          some { st with clock := st.clock + 1, releases := ⟨m, trigger, st.clock⟩ :: st.releases }
+        else none
+      | none => none
+    else none
+  | .honestRefuse m x =>
+    if m < cfg.committeeSize ∧ cfg.badMembers.contains m = false ∧
+        (st.releases.all fun r => r.member != m) = true ∧ (st.refusals.all fun r => r.member != m) = true then
+      match findBlock st x with
+      | some b =>
+        if b.status = .recovering none then
+          some { st with clock := st.clock + 1, refusals := ⟨m, x⟩ :: st.refusals }
+        else none
+      | none => none
+    else none
+  | .corruptRelease m =>
+    if m < cfg.committeeSize ∧ cfg.badMembers.contains m = true then
+      some { st with clock := st.clock + 1, releases := ⟨m, 0, st.clock⟩ :: st.releases }
+    else none
+  | .corruptRefuse m x =>
+    if m < cfg.committeeSize ∧ cfg.badMembers.contains m = true then
+      some { st with clock := st.clock + 1, refusals := ⟨m, x⟩ :: st.refusals }
+    else none
+
+inductive ForkRuns (cfg : ForkCfg) : ForkState → ForkState → Prop
+  | refl (s : ForkState) : ForkRuns cfg s s
+  | step {s t u : ForkState} (a : ForkAction) :
+      forkStep cfg s a = some t → ForkRuns cfg t u → ForkRuns cfg s u
+
+theorem ForkRuns.keeps {cfg : ForkCfg} {I : ForkState → Prop}
+    (h : ∀ {s t : ForkState} {a : ForkAction}, forkStep cfg s a = some t → I s → I t)
+    {s t : ForkState} (r : ForkRuns cfg s t) : I s → I t := by
+  induction r with
+  | refl => exact id
+  | step a hs _ ih => exact fun i => ih (h hs i)
+
+/-- `a` is before `d` on the fork that ends in `d`. -/
+inductive StrictAnc (st : ForkState) : Nat → Nat → Prop
+  | parent {d : ForkBlock} : d ∈ st.blocks → d.id ≠ d.parent → StrictAnc st d.parent d.id
+  | trans {a b c : Nat} : StrictAnc st a b → StrictAnc st b c → StrictAnc st a c
+
+def StrictBetween (st : ForkState) (b0 m b2 : Nat) : Prop :=
+  StrictAnc st b0 m ∧ StrictAnc st m b2
+
+/-- Two blocks in one slot, the slot after `B_0` or the one after that: a proposer signed twice. -/
+def SameSlotEquivocation (cfg : ForkCfg) (st : ForkState) : Prop :=
+  ∃ x ∈ st.blocks, ∃ y ∈ st.blocks, x ≠ y ∧ x.slot = y.slot ∧
+    (x.slot = cfg.b0Slot + 1 ∨ x.slot = cfg.b0Slot + 2)
+
+/-- With fewer corrupt members than the threshold, a released key has an honest member's share in it. -/
+theorem keyReleased_has_honest {cfg : ForkCfg} {st : ForkState}
+    (hbad : cfg.badMembers.length < cfg.threshold) (hrel : keyReleased cfg st = true) :
+    ∃ r ∈ st.releases, r.member < cfg.committeeSize ∧ cfg.badMembers.contains r.member = false := by
+  have hlen : cfg.threshold ≤
+      ((List.range cfg.committeeSize).filter fun m => st.releases.any fun r => r.member == m).length :=
+    of_decide_eq_true hrel
+  have hex : ∃ m ∈ (List.range cfg.committeeSize).filter (fun m => st.releases.any fun r => r.member == m),
+      cfg.badMembers.contains m = false :=
+    Classical.byContradiction fun no => by
+      have hsub : ((List.range cfg.committeeSize).filter (fun m => st.releases.any fun r => r.member == m)).length ≤
+          cfg.badMembers.length :=
+        List.Nodup.length_le_of_subset (nodup_range_filter _ _) fun m hm => by
+          have hb : cfg.badMembers.contains m = true := by
+            cases hc : cfg.badMembers.contains m with
+            | true => rfl
+            | false => exact absurd ⟨m, hm, hc⟩ no
+          exact List.contains_iff_mem.1 hb
+      omega
+  obtain ⟨m, hm, hnb⟩ := hex
+  obtain ⟨hrm, hany⟩ := List.mem_filter.1 hm
+  obtain ⟨r, hr, hreq⟩ := List.any_eq_true.1 hany
+  have hmeq : r.member = m := by simpa using hreq
+  subst hmeq
+  exact ⟨r, hr, List.mem_range.1 hrm, hnb⟩
+
+/-- Two sets of members that together outnumber the committee and the corrupt share an honest member. -/
+theorem common_member {n : Nat} {A B bad : List Nat} (hA : A.Nodup) (hB : B.Nodup) (iA : ∀ i ∈ A, i < n)
+    (iB : ∀ i ∈ B, i < n) (hf : n + bad.length < A.length + B.length) : ∃ i, i ∈ A ∧ i ∈ B ∧ i ∉ bad := by
+  refine Classical.byContradiction fun no => ?_
+  have h1 := filter_split (fun i => B.contains i) A
+  have h2 : (A.filter fun i => B.contains i).length ≤ bad.length :=
+    List.Nodup.length_le_of_subset (hA.filter _) fun i hi => by
+      obtain ⟨m, q⟩ := List.mem_filter.1 hi
+      exact Classical.byContradiction fun nb => no ⟨i, m, List.contains_iff_mem.1 q, nb⟩
+  have h3 : ((A.filter fun i => !B.contains i) ++ B).length ≤ (List.range n).length := by
+    refine List.Nodup.length_le_of_subset (List.nodup_append.2 ⟨hA.filter _, hB, ?_⟩) fun i hi => ?_
+    · intro a ha b hb q
+      subst q
+      have := (List.mem_filter.1 ha).2
+      simp [hb] at this
+    · rcases List.mem_append.1 hi with hi | hi
+      · exact List.mem_range.2 (iA i (List.mem_filter.1 hi).1)
+      · exact List.mem_range.2 (iB i hi)
+  rw [List.length_append, List.length_range] at h3
+  omega
+
+theorem findBlock_mem {st : ForkState} {id : Nat} {b : ForkBlock} (h : findBlock st id = some b) :
+    b ∈ st.blocks ∧ b.id = id := by
+  unfold findBlock at h
+  exact ⟨List.mem_of_find?_eq_some h, by simpa using List.find?_some h⟩
+
+/-- What a block's status says of the block it is built on. A block on a committed inbox runs it. -/
+def Follows (p d : ForkBlock) : Prop :=
+  (∀ c inb, p.status = .awaiting c inb → d.status = .executed c inb d.id) ∧
+  (∀ c inb e, p.status = .executed c inb e → d.status = .executed c inb e) ∧
+  (∀ r, p.status = .void r → d.status = .void r)
+
+/-- What holds of every state a run reaches. -/
+structure ForkInv (cfg : ForkCfg) (st : ForkState) : Prop where
+  idsOk : ∀ b ∈ st.blocks, b.id < st.blocks.length ∧ b.stepIdx < st.clock
+  idsUnique : ∀ b₁ ∈ st.blocks, ∀ b₂ ∈ st.blocks, b₁.id = b₂.id → b₁ = b₂
+  b0 : ∃ b0 ∈ st.blocks, b0.id = 0 ∧ b0.slot = cfg.b0Slot ∧ b0.parent = 0 ∧ b0.status = .pending
+  pendingOnly : ∀ b ∈ st.blocks, b.status = .pending → b.id = 0
+  parentLt : ∀ b ∈ st.blocks, b.id ≠ 0 →
+    ∃ p ∈ st.blocks, p.id = b.parent ∧ p.slot < b.slot ∧ p.id < b.id ∧ Follows p b
+  /-- A block that awaits the key committed the inbox itself: it is the block after `B_0`, or the block
+  after one whose payload was rejected with nothing committed. -/
+  awaitingShape : ∀ b ∈ st.blocks, ∀ c inb, b.status = .awaiting c inb →
+    c = b.id ∧ b.id ≠ 0 ∧
+      ((b.parent = 0 ∧ (cfg.enforceAdjacency = true → b.slot = cfg.b0Slot + 1)) ∨
+        (∃ x ∈ st.blocks, x.id = b.parent ∧ x.status = .recovering none ∧
+          (cfg.enforceAdjacency = true → b.slot = x.slot + 1)))
+  recoveringShape : ∀ b ∈ st.blocks, ∀ root, b.status = .recovering root →
+    b.parent = 0 ∧ b.id ≠ 0 ∧ b.ordinary = false ∧ (cfg.enforceAdjacency = true → b.slot = cfg.b0Slot + 1)
+  /-- A ticket ran at block `e`, built on the block `c` that committed the inbox it ran. -/
+  executedShape : ∀ b ∈ st.blocks, ∀ c inb e, b.status = .executed c inb e →
+    ∃ cb ∈ st.blocks, ∃ eb ∈ st.blocks, cb.id = c ∧ eb.id = e ∧ eb.parent = c ∧
+      (cb.status = .awaiting c inb ∨ cb.status = .recovering (some inb))
+  releasesTime : ∀ r ∈ st.releases, r.stepIdx < st.clock
+  /-- An honest share came after a block that had committed an inbox. -/
+  honestTrigger : ∀ r ∈ st.releases, cfg.badMembers.contains r.member = false →
+    ∃ t ∈ st.blocks, t.id = r.trigger ∧ commitsInbox t = true ∧ t.stepIdx < r.stepIdx
+  /-- A block built with the key out was built after an honest share. -/
+  postRelease : ∀ b ∈ st.blocks, b.postRelease = true → cfg.badMembers.length < cfg.threshold →
+    ∃ r ∈ st.releases, cfg.badMembers.contains r.member = false ∧ r.stepIdx < b.stepIdx
+  /-- An honest member that refused a block released only for a block built on it. -/
+  releaseAfterRefusal : ∀ rel ∈ st.releases, ∀ rf ∈ st.refusals, cfg.badMembers.contains rel.member = false →
+    rel.member = rf.member → ∃ t ∈ st.blocks, t.id = rel.trigger ∧ t.parent = rf.block
+
+theorem forkGenesis_inv (cfg : ForkCfg) : ForkInv cfg (forkGenesis cfg) where
+  idsOk := fun b hb => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; exact ⟨Nat.zero_lt_one, Nat.zero_lt_one⟩
+  idsUnique := fun b₁ h₁ b₂ h₂ _ => by
+    simp only [forkGenesis, List.mem_singleton] at h₁ h₂
+    subst h₁; subst h₂; rfl
+  b0 := ⟨_, List.mem_singleton.2 rfl, rfl, rfl, rfl, rfl⟩
+  pendingOnly := fun b hb _ => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; rfl
+  parentLt := fun b hb hne => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; exact absurd rfl hne
+  awaitingShape := fun b hb c inb hs => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; cases hs
+  recoveringShape := fun b hb root hs => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; cases hs
+  executedShape := fun b hb c inb e hs => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; cases hs
+  releasesTime := fun _ hr => by cases hr
+  honestTrigger := fun _ hr _ => by cases hr
+  postRelease := fun b hb hp _ => by
+    simp only [forkGenesis, List.mem_singleton] at hb
+    subst hb; cases hp
+  releaseAfterRefusal := fun _ hr => by cases hr
+
+/-- A new block keeps what holds, given what its own status needs of the block it is built on. -/
+theorem child_inv {cfg : ForkCfg} {st : ForkState} (h : ForkInv cfg st) {p : ForkBlock} (hp : p ∈ st.blocks)
+    {slot : Nat} (hlt : p.slot < slot) (ord : Bool) (s : ForkStatus) (hne : s ≠ .pending)
+    (hfol : Follows p ⟨st.blocks.length, slot, p.id, ord, keyReleased cfg st, s, st.clock⟩)
+    (hA : ∀ c inb, s = .awaiting c inb → c = st.blocks.length ∧
+      ((p.id = 0 ∧ (cfg.enforceAdjacency = true → slot = cfg.b0Slot + 1)) ∨
+        (p.status = .recovering none ∧ (cfg.enforceAdjacency = true → slot = p.slot + 1))))
+    (hR : ∀ root, s = .recovering root →
+      p.id = 0 ∧ ord = false ∧ (cfg.enforceAdjacency = true → slot = cfg.b0Slot + 1))
+    (hE : ∀ c inb e, s = .executed c inb e →
+      (∃ cb ∈ st.blocks, ∃ eb ∈ st.blocks, cb.id = c ∧ eb.id = e ∧ eb.parent = c ∧
+          (cb.status = .awaiting c inb ∨ cb.status = .recovering (some inb))) ∨
+        (e = st.blocks.length ∧ p.id = c ∧ (p.status = .awaiting c inb ∨ p.status = .recovering (some inb)))) :
+    ForkInv cfg (child cfg st p.id slot ord s) := by
+  have hnew : ∀ b ∈ st.blocks, b.id ≠ st.blocks.length := fun b hb => by
+    have := (h.idsOk b hb).1; omega
+  have hpos : st.blocks.length ≠ 0 := by
+    obtain ⟨b0, hb0, -⟩ := h.b0
+    have := (h.idsOk b0 hb0).1; omega
+  have hpid := (h.idsOk p hp).1
+  refine
+    { idsOk := fun b hb => ?_
+      idsUnique := fun b₁ h₁ b₂ h₂ e => ?_
+      b0 := ?_
+      pendingOnly := fun b hb hs => ?_
+      parentLt := fun b hb hz => ?_
+      awaitingShape := fun b hb c inb hs => ?_
+      recoveringShape := fun b hb root hs => ?_
+      executedShape := fun b hb c inb e hs => ?_
+      releasesTime := fun r hr => Nat.lt_succ_of_lt (h.releasesTime r hr)
+      honestTrigger := fun r hr hn => ?_
+      postRelease := fun b hb hpr hbad => ?_
+      releaseAfterRefusal := fun rel hrel rf hrf hn he => ?_ }
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · exact ⟨Nat.lt_succ_self _, Nat.lt_succ_self _⟩
+    · have := h.idsOk b hb
+      exact ⟨Nat.lt_succ_of_lt this.1, Nat.lt_succ_of_lt this.2⟩
+  · rcases List.mem_cons.1 h₁ with rfl | h₁ <;> rcases List.mem_cons.1 h₂ with rfl | h₂
+    · rfl
+    · exact absurd e.symm (hnew b₂ h₂)
+    · exact absurd e (hnew b₁ h₁)
+    · exact h.idsUnique b₁ h₁ b₂ h₂ e
+  · obtain ⟨b0, hb0, r⟩ := h.b0
+    exact ⟨b0, List.mem_cons_of_mem _ hb0, r⟩
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · exact absurd hs hne
+    · exact h.pendingOnly b hb hs
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · exact ⟨p, List.mem_cons_of_mem _ hp, rfl, hlt, hpid, hfol⟩
+    · obtain ⟨q, hq, r⟩ := h.parentLt b hb hz
+      exact ⟨q, List.mem_cons_of_mem _ hq, r⟩
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · obtain ⟨hc, hsh⟩ := hA c inb hs
+      refine ⟨hc, hpos, ?_⟩
+      rcases hsh with ⟨h1, h2⟩ | ⟨h1, h2⟩
+      · exact .inl ⟨h1, h2⟩
+      · exact .inr ⟨p, List.mem_cons_of_mem _ hp, rfl, h1, h2⟩
+    · obtain ⟨h1, h2, h3⟩ := h.awaitingShape b hb c inb hs
+      refine ⟨h1, h2, ?_⟩
+      rcases h3 with h3 | ⟨x, hx, r⟩
+      · exact .inl h3
+      · exact .inr ⟨x, List.mem_cons_of_mem _ hx, r⟩
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · obtain ⟨h1, h2, h3⟩ := hR root hs
+      exact ⟨h1, hpos, h2, h3⟩
+    · exact h.recoveringShape b hb root hs
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · rcases hE c inb e hs with ⟨cb, hcb, eb, heb, r⟩ | ⟨h1, h2, h3⟩
+      · exact ⟨cb, List.mem_cons_of_mem _ hcb, eb, List.mem_cons_of_mem _ heb, r⟩
+      · exact ⟨p, List.mem_cons_of_mem _ hp, _, List.mem_cons_self, h2, h1.symm, h2, h2 ▸ h3⟩
+    · obtain ⟨cb, hcb, eb, heb, r⟩ := h.executedShape b hb c inb e hs
+      exact ⟨cb, List.mem_cons_of_mem _ hcb, eb, List.mem_cons_of_mem _ heb, r⟩
+  · obtain ⟨t, ht, r⟩ := h.honestTrigger r hr hn
+    exact ⟨t, List.mem_cons_of_mem _ ht, r⟩
+  · rcases List.mem_cons.1 hb with rfl | hb
+    · obtain ⟨r, hr, -, hn⟩ := keyReleased_has_honest hbad hpr
+      exact ⟨r, hr, hn, h.releasesTime r hr⟩
+    · exact h.postRelease b hb hpr hbad
+  · obtain ⟨t, ht, r⟩ := h.releaseAfterRefusal rel hrel rf hrf hn he
+    exact ⟨t, List.mem_cons_of_mem _ ht, r⟩
+
+theorem forkStep_inv {cfg : ForkCfg} {st st' : ForkState} {a : ForkAction}
+    (h : ForkInv cfg st) (hs : forkStep cfg st a = some st') : ForkInv cfg st' := by
+  cases a with
+  | propose parent slot payloadOk etxSeen ordinary inbox headerRoot =>
+    simp only [forkStep] at hs
+    split at hs
+    · cases hs
+    · rename_i p hfb
+      obtain ⟨hp, hpid⟩ := findBlock_mem hfb
+      subst hpid
+      split at hs
+      · rename_i hlt
+        split at hs
+        · rename_i hst
+          have hp0 : p.id = 0 := h.pendingOnly p hp hst
+          split at hs
+          · cases hs
+            exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+              (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+          · rename_i hadj
+            have hslot : cfg.enforceAdjacency = true → slot = cfg.b0Slot + 1 := fun ha => by
+              simpa [ha] using hadj
+            split at hs
+            · cases hs
+              exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+                (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+            · split at hs
+              · cases hs
+                exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst])
+                  (fun _ _ q => by cases q; exact ⟨rfl, .inl ⟨hp0, hslot⟩⟩)
+                  (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+              · cases hs
+                exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+                  (fun _ _ => ⟨hp0, rfl, hslot⟩) (fun _ _ _ q => by cases q)
+        · rename_i c inb hst
+          split at hs
+          · cases hs
+            exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+              (fun _ q => by cases q)
+              (fun _ _ _ q => by
+                cases q
+                exact .inr ⟨rfl, (h.awaitingShape p hp c inb hst).1.symm, .inl hst⟩)
+          · cases hs
+        · rename_i root hst
+          split at hs
+          · cases hs
+            exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+              (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+          · rename_i hadj
+            have hslot : cfg.enforceAdjacency = true → slot = p.slot + 1 := fun ha => by
+              simpa [ha] using hadj
+            split at hs
+            · cases hs
+              exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+                (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+            · split at hs
+              · rename_i inb
+                split at hs
+                · cases hs
+                  exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+                    (fun _ q => by cases q)
+                    (fun _ _ _ q => by
+                      cases q
+                      exact .inr ⟨rfl, rfl, .inr hst⟩)
+                · cases hs
+              · split at hs
+                · cases hs
+                  exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst])
+                    (fun _ _ q => by cases q; exact ⟨rfl, .inr ⟨hst, hslot⟩⟩)
+                    (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+                · cases hs
+        · rename_i c inb e hst
+          cases hs
+          exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+            (fun _ q => by cases q)
+            (fun _ _ _ q => by
+              cases q
+              exact .inl (h.executedShape p hp c inb e hst))
+        · rename_i r hst
+          cases hs
+          exact child_inv h hp hlt _ _ (by simp) (by simp [Follows, hst]) (fun _ _ q => by cases q)
+            (fun _ q => by cases q) (fun _ _ _ q => by cases q)
+      · cases hs
+  | honestRelease m trigger =>
+    simp only [forkStep] at hs
+    split at hs
+    · rename_i hm
+      split at hs
+      · rename_i b hfb
+        obtain ⟨hb, hbid⟩ := findBlock_mem hfb
+        split at hs
+        · rename_i hc
+          cases hs
+          refine
+            { h with
+              idsOk := fun x hx => ⟨(h.idsOk x hx).1, Nat.lt_succ_of_lt (h.idsOk x hx).2⟩
+              releasesTime := fun r hr => ?_
+              honestTrigger := fun r hr hn => ?_
+              postRelease := fun x hx hpr hbad => ?_
+              releaseAfterRefusal := fun rel hrel rf hrf hn he => ?_ }
+          · rcases List.mem_cons.1 hr with rfl | hr
+            · exact Nat.lt_succ_self _
+            · exact Nat.lt_succ_of_lt (h.releasesTime r hr)
+          · rcases List.mem_cons.1 hr with rfl | hr
+            · exact ⟨b, hb, hbid, hc.1, (h.idsOk b hb).2⟩
+            · exact h.honestTrigger r hr hn
+          · obtain ⟨r, hr, r1, r2⟩ := h.postRelease x hx hpr hbad
+            exact ⟨r, List.mem_cons_of_mem _ hr, r1, r2⟩
+          · rcases List.mem_cons.1 hrel with rfl | hrel
+            · have hall := List.all_eq_true.1 hc.2 rf hrf
+              have hpar : b.parent = rf.block := by
+                simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq] at hall
+                rcases hall with hall | hall
+                · exact absurd he.symm hall
+                · exact hall
+              exact ⟨b, hb, hbid, hpar⟩
+            · exact h.releaseAfterRefusal rel hrel rf hrf hn he
+        · cases hs
+      · cases hs
+    · cases hs
+  | honestRefuse m x =>
+    simp only [forkStep] at hs
+    split at hs
+    · rename_i hm
+      split at hs
+      · split at hs
+        · cases hs
+          refine
+            { h with
+              idsOk := fun y hy => ⟨(h.idsOk y hy).1, Nat.lt_succ_of_lt (h.idsOk y hy).2⟩
+              releasesTime := fun r hr => Nat.lt_succ_of_lt (h.releasesTime r hr)
+              releaseAfterRefusal := fun rel hrel rf hrf hn he => ?_ }
+          rcases List.mem_cons.1 hrf with rfl | hrf
+          · have hall := List.all_eq_true.1 hm.2.2.1 rel hrel
+            simp only [bne_iff_ne, ne_eq] at hall
+            exact absurd he hall
+          · exact h.releaseAfterRefusal rel hrel rf hrf hn he
+        · cases hs
+      · cases hs
+    · cases hs
+  | corruptRelease m =>
+    simp only [forkStep] at hs
+    split at hs
+    · rename_i hm
+      cases hs
+      refine
+        { h with
+          idsOk := fun y hy => ⟨(h.idsOk y hy).1, Nat.lt_succ_of_lt (h.idsOk y hy).2⟩
+          releasesTime := fun r hr => ?_
+          honestTrigger := fun r hr hn => ?_
+          postRelease := fun y hy hpr hbad => ?_
+          releaseAfterRefusal := fun rel hrel rf hrf hn he => ?_ }
+      · rcases List.mem_cons.1 hr with rfl | hr
+        · exact Nat.lt_succ_self _
+        · exact Nat.lt_succ_of_lt (h.releasesTime r hr)
+      · rcases List.mem_cons.1 hr with rfl | hr
+        · rw [hm.2] at hn; cases hn
+        · exact h.honestTrigger r hr hn
+      · obtain ⟨r, hr, r1, r2⟩ := h.postRelease y hy hpr hbad
+        exact ⟨r, List.mem_cons_of_mem _ hr, r1, r2⟩
+      · rcases List.mem_cons.1 hrel with rfl | hrel
+        · rw [hm.2] at hn; cases hn
+        · exact h.releaseAfterRefusal rel hrel rf hrf hn he
+    · cases hs
+  | corruptRefuse m x =>
+    simp only [forkStep] at hs
+    split at hs
+    · rename_i hm
+      cases hs
+      refine
+        { h with
+          idsOk := fun y hy => ⟨(h.idsOk y hy).1, Nat.lt_succ_of_lt (h.idsOk y hy).2⟩
+          releasesTime := fun r hr => Nat.lt_succ_of_lt (h.releasesTime r hr)
+          releaseAfterRefusal := fun rel hrel rf hrf hn he => ?_ }
+      rcases List.mem_cons.1 hrf with rfl | hrf
+      · rw [he, hm.2] at hn; cases hn
+      · exact h.releaseAfterRefusal rel hrel rf hrf hn he
+    · cases hs
+
+theorem forkRuns_inv' {cfg : ForkCfg} {s t : ForkState} (r : ForkRuns cfg s t) (h : ForkInv cfg s) :
+    ForkInv cfg t :=
+  r.keeps (fun hs i => forkStep_inv i hs) h
+
+theorem forkRuns_inv {cfg : ForkCfg} {st : ForkState} (r : ForkRuns cfg (forkGenesis cfg) st) :
+    ForkInv cfg st :=
+  forkRuns_inv' r (forkGenesis_inv cfg)
+
+/-- No step takes a block away or changes one. -/
+theorem forkStep_blocks {cfg : ForkCfg} {s t : ForkState} {a : ForkAction} (hs : forkStep cfg s a = some t) :
+    ∀ b ∈ s.blocks, b ∈ t.blocks := by
+  intro b hb
+  cases a with
+  | propose parent slot payloadOk etxSeen ordinary inbox headerRoot =>
+    simp only [forkStep] at hs
+    repeat' split at hs
+    all_goals first
+      | (cases hs; exact List.mem_cons_of_mem _ hb)
+      | cases hs
+  | honestRelease m trigger =>
+    simp only [forkStep] at hs
+    repeat' split at hs
+    all_goals first
+      | (cases hs; exact hb)
+      | cases hs
+  | honestRefuse m x =>
+    simp only [forkStep] at hs
+    repeat' split at hs
+    all_goals first
+      | (cases hs; exact hb)
+      | cases hs
+  | corruptRelease m =>
+    simp only [forkStep] at hs
+    split at hs
+    · cases hs; exact hb
+    · cases hs
+  | corruptRefuse m x =>
+    simp only [forkStep] at hs
+    split at hs
+    · cases hs; exact hb
+    · cases hs
+
+theorem forkRuns_blocks {cfg : ForkCfg} {s t : ForkState} (r : ForkRuns cfg s t) :
+    ∀ b ∈ s.blocks, b ∈ t.blocks := by
+  induction r with
+  | refl => exact fun _ hb => hb
+  | step a hs _ ih => exact fun b hb => ih b (forkStep_blocks hs b hb)
+
+theorem strictAnc_lt {cfg : ForkCfg} {st : ForkState} (h : ForkInv cfg st) {a b : Nat}
+    (ha : StrictAnc st a b) : a < b := by
+  induction ha with
+  | parent hd hne =>
+    rename_i d
+    have hd0 : d.id ≠ 0 := by
+      intro hz
+      obtain ⟨b0, hb0, hb0Id, -, hb0Par, -⟩ := h.b0
+      have heq := h.idsUnique d hd b0 hb0 (hz.trans hb0Id.symm)
+      subst heq
+      exact hne (hb0Id.trans hb0Par.symm)
+    obtain ⟨p, -, hpId, -, hpLt, -⟩ := h.parentLt d hd hd0
+    omega
+  | trans _ _ ih1 ih2 => omega
+
+/-- What is before a block is its parent or before its parent. -/
+theorem strictAnc_parent_cases {cfg : ForkCfg} {st : ForkState} (h : ForkInv cfg st)
+    {a : Nat} {d : ForkBlock} (hd : d ∈ st.blocks) (ha : StrictAnc st a d.id) :
+    a = d.parent ∨ StrictAnc st a d.parent := by
+  generalize hx : d.id = x at ha
+  induction ha with
+  | parent hd' hne =>
+    rename_i d'
+    have heq := h.idsUnique d' hd' d hd hx.symm
+    subst heq
+    exact .inl rfl
+  | trans h1 h2 _ ih2 =>
+    rcases ih2 hx with rfl | hanc
+    · exact .inr h1
+    · exact .inr (.trans h1 hanc)
+
+/-- Nothing is strictly between `B_0` and a block built on it. -/
+theorem no_between_child {cfg : ForkCfg} {st : ForkState} (h : ForkInv cfg st) {d : ForkBlock}
+    (hd : d ∈ st.blocks) (hp : d.parent = 0) {m : Nat} (h0 : StrictAnc st 0 m) (hm : StrictAnc st m d.id) :
+    False := by
+  have hlt := strictAnc_lt h h0
+  rcases strictAnc_parent_cases h hd hm with rfl | hm'
+  · omega
+  · rw [hp] at hm'
+    have := strictAnc_lt h hm'
+    omega
+
+/-- Where a block that committed an inbox is: in the slot after `B_0`, or in the one after that on a block
+whose payload was rejected with nothing committed. -/
+theorem commit_block_position {cfg : ForkCfg} {st : ForkState} (h : ForkInv cfg st)
+    (hadj : cfg.enforceAdjacency = true) {b : ForkBlock} (hb : b ∈ st.blocks) (hc : commitsInbox b = true) :
+    (b.slot = cfg.b0Slot + 1 ∧ b.parent = 0 ∧ b.status ≠ .recovering none) ∨
+      (b.slot = cfg.b0Slot + 2 ∧ ∃ x ∈ st.blocks, x.id = b.parent ∧ x.parent = 0 ∧ x.slot = cfg.b0Slot + 1 ∧
+        x.ordinary = false ∧ x.status = .recovering none) := by
+  unfold commitsInbox at hc
+  split at hc
+  · rename_i c inb hst
+    obtain ⟨-, -, hsh⟩ := h.awaitingShape b hb c inb hst
+    rcases hsh with ⟨h1, h2⟩ | ⟨x, hx, h1, h2, h3⟩
+    · exact .inl ⟨h2 hadj, h1, by rw [hst]; intro q; cases q⟩
+    · obtain ⟨r1, -, r3, r4⟩ := h.recoveringShape x hx none h2
+      exact .inr ⟨by rw [h3 hadj, r4 hadj], x, hx, h1, r1, r4 hadj, r3, h2⟩
+  · rename_i inb hst
+    obtain ⟨r1, -, -, r4⟩ := h.recoveringShape b hb _ hst
+    exact .inl ⟨r4 hadj, r1, by rw [hst]; intro q; cases q⟩
+  · cases hc
+
+/-- **No fork with a missed slot runs the ticket.**
+
+Wherever a ticket ran, on any fork of any run, the block after `B_0` on that fork is in the very next slot.
+Every block strictly between `B_0` and the block that ran the ticket is that one, or the block in the slot
+after it on one whose payload was rejected. So a fork in which more slots passed between `B_0` and the block
+that fixes the inbox than in the fork where the key came out never runs the ticket: it is void there.
+
+Nothing is asked of the committee, and nothing of the proposers: they may sign two blocks for a slot. -/
+theorem asymmetric_adjacency_kills_case4 {cfg : ForkCfg} (hadj : cfg.enforceAdjacency = true) {st : ForkState}
+    (r : ForkRuns cfg (forkGenesis cfg) st) :
+    ∀ b ∈ st.blocks, ∀ c inb e, b.status = .executed c inb e →
+      ∀ m ∈ st.blocks, StrictBetween st 0 m.id e →
+        (m.parent = 0 ∧ m.slot = cfg.b0Slot + 1) ∨
+          (m.slot = cfg.b0Slot + 2 ∧
+            ∃ x ∈ st.blocks, x.id = m.parent ∧ x.parent = 0 ∧ x.slot = cfg.b0Slot + 1 ∧ x.ordinary = false) := by
+  intro b hb c inb e hst m hm ⟨h0m, hme⟩
+  have h := forkRuns_inv r
+  obtain ⟨cb, hcb, eb, heb, hcid, heid, hepar, hcst⟩ := h.executedShape b hb c inb e hst
+  have hcommit : commitsInbox cb = true := by
+    unfold commitsInbox
+    rcases hcst with q | q
+    · rw [q]; simp [hcid]
+    · rw [q]
+  have hme' : StrictAnc st m.id eb.id := heid ▸ hme
+  have hmc : m.id = cb.id ∨ StrictAnc st m.id cb.id := by
+    rcases strictAnc_parent_cases h heb hme' with q | q
+    · exact .inl (q.trans (hepar.trans hcid.symm))
+    · exact .inr (by rw [hepar, ← hcid] at q; exact q)
+  rcases commit_block_position h hadj hcb hcommit with ⟨p1, p2, -⟩ | ⟨p1, x, hx, x1, x2, x3, x4, -⟩
+  · rcases hmc with q | q
+    · have : m = cb := h.idsUnique m hm cb hcb q
+      subst this
+      exact .inl ⟨p2, p1⟩
+    · exact absurd (no_between_child h hcb p2 h0m q) id
+  · rcases hmc with q | q
+    · have : m = cb := h.idsUnique m hm cb hcb q
+      subst this
+      exact .inr ⟨p1, x, hx, x1, x2, x3, x4⟩
+    · rcases strictAnc_parent_cases h hcb q with q' | q'
+      · have : m = x := h.idsUnique m hm x hx (q'.trans x1.symm)
+        subst this
+        exact .inl ⟨x2, x3⟩
+      · rw [← x1] at q'
+        exact absurd (no_between_child h hx x2 h0m q') id
+
+/-- **An inbox fixed after the key came out means a proposer signed twice.**
+
+With fewer corrupt members than the threshold: if a ticket ran, and the block that committed the inbox it
+ran was built when the key of `B_0` was already out, then two different blocks share the slot after `B_0` or
+the slot after that. The proposer of a slot signs its blocks, so the two are evidence against it. -/
+theorem case3_requires_same_slot_equivocation {cfg : ForkCfg} (hadj : cfg.enforceAdjacency = true)
+    (hbad : cfg.badMembers.length < cfg.threshold) {st : ForkState}
+    (r : ForkRuns cfg (forkGenesis cfg) st) :
+    ∀ b ∈ st.blocks, ∀ c inb e, b.status = .executed c inb e →
+      ∀ cb ∈ st.blocks, cb.id = c → cb.postRelease = true → SameSlotEquivocation cfg st := by
+  intro b hb c inb e hst cb' hcb' hcid' hpost
+  have h := forkRuns_inv r
+  obtain ⟨cb, hcb, eb, heb, hcid, -, -, hcst⟩ := h.executedShape b hb c inb e hst
+  have : cb' = cb := h.idsUnique cb' hcb' cb hcb (hcid'.trans hcid.symm)
+  subst this
+  have hcommit : commitsInbox cb' = true := by
+    unfold commitsInbox
+    rcases hcst with q | q
+    · rw [q]; simp [hcid]
+    · rw [q]
+  obtain ⟨rel, hrel, hn, hlt⟩ := h.postRelease cb' hcb' hpost hbad
+  obtain ⟨t, ht, -, htc, htlt⟩ := h.honestTrigger rel hrel hn
+  have hne : t ≠ cb' := fun q => by subst q; omega
+  rcases commit_block_position h hadj ht htc with ⟨t1, -, t3⟩ | ⟨t1, x, hx, -, -, x3, -, x5⟩ <;>
+    rcases commit_block_position h hadj hcb' hcommit with ⟨c1, -, c3⟩ | ⟨c1, y, hy, -, -, y3, -, y5⟩
+  · exact ⟨t, ht, cb', hcb', hne, t1.trans c1.symm, .inl t1⟩
+  · exact ⟨t, ht, y, hy, fun q => t3 (q ▸ y5), t1.trans y3.symm, .inl t1⟩
+  · exact ⟨x, hx, cb', hcb', fun q => c3 (q ▸ x5), x3.trans c1.symm, .inl x3⟩
+  · exact ⟨t, ht, cb', hcb', hne, t1.trans c1.symm, .inr t1⟩
+
+/-- **No transaction of its own slips in after the key.** Under the same assumptions, a block strictly between
+`B_0` and the block where the ticket ran, built with the key out and running transactions of its own, means a
+proposer signed twice. -/
+theorem post_release_payload_requires_equivocation {cfg : ForkCfg} (hadj : cfg.enforceAdjacency = true)
+    (hbad : cfg.badMembers.length < cfg.threshold) {st : ForkState}
+    (r : ForkRuns cfg (forkGenesis cfg) st) :
+    ∀ b ∈ st.blocks, ∀ c inb e, b.status = .executed c inb e →
+      ∀ m ∈ st.blocks, StrictBetween st 0 m.id e → m.postRelease = true → m.ordinary = true →
+        SameSlotEquivocation cfg st := by
+  intro b hb c inb e hst m hm ⟨h0m, hme⟩ hpost hord
+  have h := forkRuns_inv r
+  obtain ⟨cb, hcb, eb, heb, hcid, heid, hepar, hcst⟩ := h.executedShape b hb c inb e hst
+  have hcommit : commitsInbox cb = true := by
+    unfold commitsInbox
+    rcases hcst with q | q
+    · rw [q]; simp [hcid]
+    · rw [q]
+  have hme' : StrictAnc st m.id eb.id := heid ▸ hme
+  have hmc : m.id = cb.id ∨ StrictAnc st m.id cb.id := by
+    rcases strictAnc_parent_cases h heb hme' with q | q
+    · exact .inl (q.trans (hepar.trans hcid.symm))
+    · exact .inr (by rw [hepar, ← hcid] at q; exact q)
+  have hmcb : m = cb := by
+    rcases hmc with q | q
+    · exact h.idsUnique m hm cb hcb q
+    · rcases commit_block_position h hadj hcb hcommit with ⟨-, p2, -⟩ | ⟨-, x, hx, x1, x2, -, x4, -⟩
+      · exact absurd (no_between_child h hcb p2 h0m q) id
+      · rcases strictAnc_parent_cases h hcb q with q' | q'
+        · have : m = x := h.idsUnique m hm x hx (q'.trans x1.symm)
+          subst this
+          rw [x4] at hord
+          cases hord
+        · rw [← x1] at q'
+          exact absurd (no_between_child h hx x2 h0m q') id
+  subst hmcb
+  exact case3_requires_same_slot_equivocation hadj hbad r b hb c inb e hst m hm hcid hpost
+
+/-- **Refusals of a block tie the key to that block.**
+
+If `refusalQuorum` members refused block `x`, and the key of `B_0` is out all the same, then an honest member
+gave its share for a block built on `x`. A key that came out on the strength of any other block would need an
+honest member that refused `x` and released elsewhere, and there is none. So a fresh inbox taken under a
+refusal certificate of `x` was fixed by a block on `x` before that honest share. -/
+theorem refusal_certificate_binds_release {cfg : ForkCfg} {st : ForkState}
+    (r : ForkRuns cfg (forkGenesis cfg) st) {x : Nat} (hcert : refusalCert cfg st x = true)
+    (hkey : keyReleased cfg st = true) :
+    ∃ rel ∈ st.releases, cfg.badMembers.contains rel.member = false ∧
+      ∃ t ∈ st.blocks, t.id = rel.trigger ∧ t.parent = x := by
+  have h := forkRuns_inv r
+  have hA : refusalQuorum cfg ≤ refusedCount cfg st x := of_decide_eq_true hcert
+  have hB : cfg.threshold ≤ releasedCount cfg st := of_decide_eq_true hkey
+  unfold refusalQuorum refusedCount at hA
+  unfold releasedCount at hB
+  obtain ⟨i, iA, iB, inb⟩ := common_member (bad := cfg.badMembers) (n := cfg.committeeSize)
+    (A := (List.range cfg.committeeSize).filter fun m => st.refusals.any fun r => r.member == m && r.block == x)
+    (B := (List.range cfg.committeeSize).filter fun m => st.releases.any fun r => r.member == m)
+    (nodup_range_filter _ _) (nodup_range_filter _ _)
+    (fun i hi => List.mem_range.1 (List.mem_filter.1 hi).1)
+    (fun i hi => List.mem_range.1 (List.mem_filter.1 hi).1) (by omega)
+  obtain ⟨rf, hrf, hrfeq⟩ := List.any_eq_true.1 (List.mem_filter.1 iA).2
+  obtain ⟨rel, hrel, hreleq⟩ := List.any_eq_true.1 (List.mem_filter.1 iB).2
+  have hrf2 : rf.member = i ∧ rf.block = x := by simpa using hrfeq
+  have hrel2 : rel.member = i := by simpa using hreleq
+  have hn : cfg.badMembers.contains rel.member = false := by
+    cases hc : cfg.badMembers.contains rel.member with
+    | false => rfl
+    | true => exact absurd (hrel2 ▸ List.contains_iff_mem.1 hc) inb
+  obtain ⟨t, ht, t1, t2⟩ := h.releaseAfterRefusal rel hrel rf hrf hn (hrel2.trans hrf2.1.symm)
+  exact ⟨rel, hrel, hn, t, ht, t1, t2.trans hrf2.2⟩
+
+/-- **A committed inbox is final.**
+
+Take any state a run reaches and a block in it that committed an inbox. In every continuation of the run,
+whatever is released, refused or proposed and in whatever slot, each block built on that block runs the
+ticket at its top with exactly that inbox. No block on it is void, none leaves the ticket out, none runs
+another inbox. -/
+theorem committed_inbox_is_final {cfg : ForkCfg} {st st' : ForkState} (h : ForkInv cfg st)
+    (r : ForkRuns cfg st st') {b : ForkBlock} (hb : b ∈ st.blocks) {c : Nat} {inb : List Bytes}
+    (hst : b.status = .awaiting c inb) :
+    ∀ d ∈ st'.blocks, d.parent = b.id → d.status = .executed c inb d.id := by
+  intro d hd hpar
+  have h' := forkRuns_inv' r h
+  have hb' := forkRuns_blocks r b hb
+  have hb0 : b.id ≠ 0 := (h.awaitingShape b hb c inb hst).2.1
+  have hd0 : d.id ≠ 0 := by
+    intro hz
+    obtain ⟨b0, hb0m, hb0Id, -, hb0Par, -⟩ := h'.b0
+    have heq := h'.idsUnique d hd b0 hb0m (hz.trans hb0Id.symm)
+    subst heq
+    exact hb0 (hpar.symm.trans hb0Par)
+  obtain ⟨p, hp, hpid, -, -, hfol⟩ := h'.parentLt d hd hd0
+  have : p = b := h'.idsUnique p hp b hb' (hpid.trans hpar)
+  subst this
+  exact hfol.1 c inb hst
+
+/-- **Nothing chosen after the key decides what a ticket does.**
+
+In every run with fewer corrupt members than the threshold:
+
+1. An honest member's share came after a block that had committed an inbox.
+2. If the key of `B_0` is out, there is such a share.
+3. The inbox a ticket ran was committed by a block of its own fork; had that block been built with the key
+   out, a proposer signed two blocks for one slot.
+4. Once a block has committed an inbox, every block built on it, in any continuation, runs the ticket with
+   that inbox (`committed_inbox_is_final`). Which blob of the inbox is the late intent is `openInbox` of the
+   inbox and the envelope, so it is fixed too.
+5. The slot in which the ticket runs changes nothing, short of its expiry (`resolveTicket_execSlot`).
+6. Two statements under the watcher's one-time key do nothing once the inbox is committed. -/
+theorem prestaged_no_endogenous_option {cfg : ForkCfg} (hbad : cfg.badMembers.length < cfg.threshold)
+    {st : ForkState} (r : ForkRuns cfg (forkGenesis cfg) st) :
+    (∀ ev ∈ st.releases, cfg.badMembers.contains ev.member = false →
+      ∃ t ∈ st.blocks, t.id = ev.trigger ∧ commitsInbox t = true ∧ t.stepIdx < ev.stepIdx) ∧
+    (keyReleased cfg st = true →
+      ∃ ev ∈ st.releases, cfg.badMembers.contains ev.member = false ∧
+        ∃ t ∈ st.blocks, t.id = ev.trigger ∧ commitsInbox t = true ∧ t.stepIdx < ev.stepIdx) ∧
+    (∀ b ∈ st.blocks, ∀ c inb e, b.status = .executed c inb e →
+      ∃ cb ∈ st.blocks, cb.id = c ∧ commitsInbox cb = true ∧
+        (cb.status = .awaiting c inb ∨ cb.status = .recovering (some inb)) ∧
+        (cfg.enforceAdjacency = true → cb.postRelease = true → SameSlotEquivocation cfg st)) ∧
+    (∀ b ∈ st.blocks, ∀ c inb, b.status = .awaiting c inb →
+      ∀ st', ForkRuns cfg st st' → ∀ d ∈ st'.blocks, d.parent = b.id → d.status = .executed c inb d.id) ∧
+    (∀ (C : Ctx) (TC : TicketCtx) (P : Charter) (s : St) (t : PreStagedTicket) (etx : SpentTicketEtx)
+        (b1Slot : Nat) (etxSeen : Bool) (cSidecar : Bytes) (inbox : List Bytes) (e₁ e₂ : Nat),
+      (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₁).1 ≠ .rejectedExpired →
+      (resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₂).1 ≠ .rejectedExpired →
+      resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₁ =
+        resolveTicket C TC P s t etx b1Slot etxSeen cSidecar inbox e₂) ∧
+    (∀ (TC : TicketCtx) (t : PreStagedTicket) (e₁ e₂ : SpentTicketEtx) (s : St),
+      slashWatcher TC t e₁ e₂ true s = none) := by
+  have h := forkRuns_inv r
+  refine ⟨fun ev hev hn => h.honestTrigger ev hev hn, fun hkr => ?_, fun b hb c inb e hst => ?_,
+    fun b hb c inb hst st' r' => committed_inbox_is_final h r' hb hst,
+    fun _ _ _ _ _ _ _ _ _ _ _ _ h₁ h₂ => resolveTicket_execSlot h₁ h₂, fun _ _ _ _ _ => by simp [slashWatcher]⟩
+  · obtain ⟨ev, hev, -, hn⟩ := keyReleased_has_honest hbad hkr
+    exact ⟨ev, hev, hn, h.honestTrigger ev hev hn⟩
+  · obtain ⟨cb, hcb, eb, heb, hcid, -, -, hcst⟩ := h.executedShape b hb c inb e hst
+    have hcommit : commitsInbox cb = true := by
+      unfold commitsInbox
+      rcases hcst with q | q
+      · rw [q]; simp [hcid]
+      · rw [q]
+    exact ⟨cb, hcb, hcid, hcommit, hcst, fun hadj hpost =>
+      case3_requires_same_slot_equivocation hadj hbad r b hb c inb e hst cb hcb hcid hpost⟩
+
+/-! ### Runs that exist
+
+Each theorem above is about every run. These are particular runs: one in which the ticket runs across an
+empty slot while a late sibling is void, one for each way the conclusions above can fail when an assumption is
+dropped, and the two recoveries from a rejected payload. -/
+
+instance (cfg : ForkCfg) (st : ForkState) : Decidable (SameSlotEquivocation cfg st) := by
+  unfold SameSlotEquivocation; exact inferInstance
+
+/-- The actions in order from the state after `B_0`. -/
+def runFork (cfg : ForkCfg) : List ForkAction → Option ForkState :=
+  go (forkGenesis cfg)
+where
+  go (st : ForkState) : List ForkAction → Option ForkState
+    | [] => some st
+    | a :: rest => match forkStep cfg st a with
+      | some st' => go st' rest
+      | none => none
+
+theorem runFork_go_runs {cfg : ForkCfg} : ∀ (acts : List ForkAction) {st st' : ForkState},
+    runFork.go cfg st acts = some st' → ForkRuns cfg st st'
+  | [], _, _, h => by cases h; exact .refl _
+  | a :: rest, st, st', h => by
+    simp only [runFork.go] at h
+    cases hs : forkStep cfg st a with
+    | none => rw [hs] at h; cases h
+    | some mid =>
+      rw [hs] at h
+      exact .step a hs (runFork_go_runs rest h)
+
+def statusOf (st : ForkState) (id : Nat) : Option ForkStatus :=
+  (findBlock st id).map (·.status)
+
+/-- Four members, three to open, member 3 corrupt; `B_0` in slot 100. Three refusals make a certificate. -/
+def toyForkCfg (enforceAdj : Bool) : ForkCfg where
+  enforceAdjacency := enforceAdj
+  committeeSize := 4
+  threshold := 3
+  badMembers := [3]
+  b0Slot := 100
+
+/-- Block 1 in slot 101 commits an inbox and three members release. A sibling on `B_0` in slot 102 comes too
+late. Slot 102 stays empty on the first fork, and block 3 in slot 103 runs the ticket. -/
+def toyMultiForkActs : List ForkAction :=
+  [ .propose 0 101 true true true [[0xAB]] false
+  , .honestRelease 0 1
+  , .honestRelease 1 1
+  , .honestRelease 2 1
+  , .propose 0 102 true true true [[0xCD]] false
+  , .propose 1 103 true true true [] false ]
+
+theorem toy_asymmetric_adjacency_witness :
+    ∃ st, ForkRuns (toyForkCfg true) (forkGenesis (toyForkCfg true)) st ∧
+      keyReleased (toyForkCfg true) st = true ∧
+      statusOf st 2 = some (.void .missedAdjacentSlot) ∧
+      statusOf st 3 = some (.executed 1 [[0xAB]] 3) := by
+  let st := (runFork (toyForkCfg true) toyMultiForkActs).get (by decide)
+  have h : runFork (toyForkCfg true) toyMultiForkActs = some st := by decide
+  exact ⟨st, runFork_go_runs toyMultiForkActs h, by decide, by decide, by decide⟩
+
+/-- The same run without the rule of the next slot. The sibling in slot 102, built with the key out, commits
+an inbox of its own and block 3 runs it. -/
+def toyCase4ToothActs : List ForkAction :=
+  [ .propose 0 101 true true true [[0xAB]] false
+  , .honestRelease 0 1
+  , .honestRelease 1 1
+  , .honestRelease 2 1
+  , .propose 0 102 true true true [[0xCD]] false
+  , .propose 2 103 true true true [] false ]
+
+/-- **Without the rule, a late fork runs an inbox chosen after the key, and nobody signed twice.** -/
+theorem case4_without_adjacency_tooth :
+    ∃ st m, ForkRuns (toyForkCfg false) (forkGenesis (toyForkCfg false)) st ∧
+      statusOf st 3 = some (.executed 2 [[0xCD]] 3) ∧
+      m ∈ st.blocks ∧ StrictBetween st 0 m.id 3 ∧ m.slot = 102 ∧
+      m.postRelease = true ∧ m.ordinary = true ∧
+      ¬ SameSlotEquivocation (toyForkCfg false) st := by
+  let st := (runFork (toyForkCfg false) toyCase4ToothActs).get (by decide)
+  have h : runFork (toyForkCfg false) toyCase4ToothActs = some st := by decide
+  let m : ForkBlock := ⟨2, 102, 0, true, true, .awaiting 2 [[0xCD]], 5⟩
+  let b3 : ForkBlock := ⟨3, 103, 2, true, true, .executed 2 [[0xCD]] 3, 6⟩
+  have hm : m ∈ st.blocks := by decide
+  have hb3 : b3 ∈ st.blocks := by decide
+  exact ⟨st, m, runFork_go_runs toyCase4ToothActs h, by decide, hm,
+    ⟨.parent hm (by decide), .parent hb3 (by decide)⟩, rfl, rfl, rfl, by decide⟩
+
+/-- The rule is on. The proposer of slot 101 signs a second block there once the key is out, with an inbox
+of its own, and block 3 runs it. -/
+def toyCase3Acts : List ForkAction :=
+  [ .propose 0 101 true true true [[0xAB]] false
+  , .honestRelease 0 1
+  , .honestRelease 1 1
+  , .honestRelease 2 1
+  , .propose 0 101 true true true [[0xCD]] false
+  , .propose 2 102 true true true [] false ]
+
+/-- **With the rule, the same harm is done only by signing two blocks for slot 101.** The run exists, so
+`case3_requires_same_slot_equivocation` cannot conclude more than it does; and its conclusion holds here of
+blocks 1 and 2. -/
+theorem case3_same_slot_equivocation_witness :
+    ∃ st cb, ForkRuns (toyForkCfg true) (forkGenesis (toyForkCfg true)) st ∧
+      statusOf st 3 = some (.executed 2 [[0xCD]] 3) ∧
+      cb ∈ st.blocks ∧ cb.id = 2 ∧ cb.slot = 101 ∧ cb.postRelease = true ∧ cb.ordinary = true ∧
+      SameSlotEquivocation (toyForkCfg true) st := by
+  let st := (runFork (toyForkCfg true) toyCase3Acts).get (by decide)
+  have h : runFork (toyForkCfg true) toyCase3Acts = some st := by decide
+  let cb : ForkBlock := ⟨2, 101, 0, true, true, .awaiting 2 [[0xCD]], 5⟩
+  exact ⟨st, cb, runFork_go_runs toyCase3Acts h, by decide, by decide, rfl, rfl, rfl, rfl, by decide⟩
+
+/-- Block 1 in slot 101 has a rejected payload and committed nothing. Members 0 and 1 refuse it. -/
+def toyRejectedActs : List ForkAction :=
+  [ .propose 0 101 false true true [] false
+  , .honestRefuse 0 1
+  , .honestRefuse 1 1 ]
+
+/-- **The second batch after a rejected payload that committed nothing.**
+
+1. Two refusals are not a certificate: no block on block 1 may take a fresh inbox.
+2. With a third, block 2 in slot 102 commits a fresh inbox; the members that refused block 1 release for
+   block 2, which is built on it; block 3 runs that inbox, across an empty slot.
+3. A member that refused block 1 gives nothing for a second block that the proposer of slot 101 signs.
+4. A block on block 1 later than slot 102 voids the ticket. -/
+theorem toy_two_batch_recovery :
+    runFork (toyForkCfg true) (toyRejectedActs ++ [.propose 1 102 true true true [[0xEE]] false]) = none ∧
+    (∃ st, ForkRuns (toyForkCfg true) (forkGenesis (toyForkCfg true)) st ∧
+      statusOf st 1 = some (.recovering none) ∧
+      statusOf st 2 = some (.awaiting 2 [[0xEE]]) ∧
+      statusOf st 3 = some (.executed 2 [[0xEE]] 3) ∧
+      refusalCert (toyForkCfg true) st 1 = true ∧ keyReleased (toyForkCfg true) st = true) ∧
+    runFork (toyForkCfg true) (toyRejectedActs ++
+      [.corruptRefuse 3 1, .propose 0 101 true true true [[0x11]] false, .honestRelease 0 2]) = none ∧
+    (runFork (toyForkCfg true) (toyRejectedActs ++
+      [.corruptRefuse 3 1, .propose 1 103 true true true [[0xEE]] false])).bind (statusOf · 2) =
+        some (.void .recoveryExpired) := by
+  refine ⟨by decide, ?_, by decide, by decide⟩
+  let acts := toyRejectedActs ++
+    [.corruptRefuse 3 1, .propose 1 102 true true true [[0xEE]] false, .honestRelease 0 2, .honestRelease 1 2,
+      .corruptRelease 3, .propose 2 104 true true true [] false]
+  let st := (runFork (toyForkCfg true) acts).get (by decide)
+  have h : runFork (toyForkCfg true) acts = some st := by decide
+  exact ⟨st, runFork_go_runs acts h, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- **The first batch after a rejected payload whose header committed the inbox.** Block 1's payload is
+rejected, its header committed `[[0xAB]]`, and members release. Block 2 in slot 102 proposes another inbox;
+what runs at its top is the one block 1 committed. -/
+theorem toy_attested_inbox_carryover :
+    (runFork (toyForkCfg true)
+      [ .propose 0 101 false true true [[0xAB]] true
+      , .honestRelease 0 1
+      , .honestRelease 1 1
+      , .honestRelease 2 1
+      , .propose 1 102 true true true [[0xFF]] false ]).bind (statusOf · 2) =
+        some (.executed 1 [[0xAB]] 2) := by decide
+
+/-- Asset 0 to place 5, ten at most, until slot 105. -/
+def toyBounds : IntentBounds where
+  allowedTarget := fun to => to == 5
+  allowedAsset := fun a => a == 0
+  maxSpendDelta := 10
+  allowApprovals := false
+  expiresSlot := 105
+
+def toyEnv : TicketEnvelope where
+  ticketId := 42
+  hot := true
+  kLate := [0x44]
+  lateAuthPk := [0x77]
+  bounds := toyBounds
+  approval := signAt toy.keys.devices
+    ⟨8, toyP.walletId, 42, toy.freezeEpoch, toy.keyEpoch, toyC.limitsDigest toy.limits, 9⟩ [1]
+
+/-- Primitives without security. Blobs `[1]` and `[2]` are the trader's: they open under `kLate` and carry a
+signature that starts with `lateAuthPk`. Blob `[3]` is what somebody who read `kLate` can make: it opens, and
+its signature is not the trader's. -/
+def toyTC : TicketCtx where
+  envDigest := fun _ _ _ _ _ _ => 9
+  comEnv := fun tid wid mg _ env => tid + wid + mg + (if env.hot then 1 else 0) + env.bounds.maxSpendDelta
+  slotUnwrap := fun b => if b == [0x33] then some [0x33] else none
+  sidecarOpen := fun kt _ sc => if kt == [0x33] && sc == [0x55] then some toyEnv else none
+  lateOpen := fun kl _ blob =>
+    if kl == [0x44] && blob == [0x01] then some ([.transfer 0 5 10], [0x77, 0x01])
+    else if kl == [0x44] && blob == [0x02] then some ([.transfer 0 5 11], [0x77, 0x02])
+    else if kl == [0x44] && blob == [0x03] then some ([.transfer 0 5 10], [0x00, 0x03])
+    else none
+  lateVerify := fun pk _ _ sig => sig.take 1 == pk
+  otsVerify := fun pk msg sig => sig == pk ++ msg
+  etxBytes := fun e => [UInt8.ofNat e.ticketId, UInt8.ofNat e.b0Slot, UInt8.ofNat e.b0Hash]
+
+def toyTicket : PreStagedTicket where
+  ticketId := 42
+  walletId := toyP.walletId
+  maxGas := 150000
+  otsPk := [0x99]
+  comEnv := toyTC.comEnv 42 toyP.walletId 150000 [0x99] toyEnv
+
+def toyEtxA : SpentTicketEtx :=
+  ⟨42, 100, 1, [0x33], [0x99, 42, 100, 1]⟩
+
+def toyEtxB : SpentTicketEtx :=
+  ⟨42, 100, 2, [0x33], [0x99, 42, 100, 2]⟩
+
+/-- What the toy ticket sent, if it ran, and the wallet's balance of asset 0 and nonce after it. -/
+def toyRun (TC : TicketCtx) (b1Slot : Nat) (inbox : List Bytes) (execSlot : Nat) : Option Nat × Nat × Nat :=
+  match resolveTicket toyC TC toyP toy toyTicket toyEtxA b1Slot true [0x55] inbox execSlot with
+  | (.executed effs, s') => (some (spendDelta effs), s'.bal 0, s'.nonce)
+  | (_, s') => (none, s'.bal 0, s'.nonce)
+
+/-- The trader's intent runs, past a blob that only opens. A blob that only opens does nothing. An intent
+past the bounds does nothing. A missed slot does nothing. The slot of the run does not matter until the
+expiry. Two statements void the ticket before the inbox is committed and not after. -/
+theorem toy_prestaged_ticket_witness :
+    toyRun toyTC 101 [[0x03], [0x01]] 102 = (some 10, 990, 1) ∧
+    toyRun toyTC 101 [[0x03]] 102 = (none, 1000, 0) ∧
+    toyRun toyTC 101 [[0x02]] 102 = (none, 1000, 0) ∧
+    toyRun toyTC 102 [[0x01]] 103 = (none, 1000, 0) ∧
+    toyRun toyTC 101 [[0x01]] 105 = (some 10, 990, 1) ∧
+    toyRun toyTC 101 [[0x01]] 106 = (none, 1000, 0) ∧
+    (slashWatcher toyTC toyTicket toyEtxA toyEtxB false toy).isSome = true ∧
+    (slashWatcher toyTC toyTicket toyEtxA toyEtxB true toy).isSome = false := by decide
+
+/-- **The signature is what stops the watcher.** Take the same ticket with the check of the late signature
+removed, so that a blob that opens under `kLate` is an intent, as in a design that keeps `kLate` for
+authority. The blob that the reader of `kLate` made then moves ten out of the wallet. -/
+theorem late_signature_is_what_stops_the_watcher :
+    toyRun { toyTC with lateVerify := fun _ _ _ _ => true } 101 [[0x03]] 102 = (some 10, 990, 1) ∧
+    toyRun toyTC 101 [[0x03]] 102 = (none, 1000, 0) := by decide
 
 end PanZk.Bushel.WalletAuthority

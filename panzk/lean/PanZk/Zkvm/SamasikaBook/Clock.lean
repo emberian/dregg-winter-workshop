@@ -74,11 +74,11 @@ theorem advance_shiftIn {r : List Nat} (h : r.length = 11) (d : Nat) : advance d
   · rw [Nat.min_eq_right (by omega), List.take_append_of_le_length (by simp), List.take_append_of_le_length (by simp; omega),
       List.take_replicate, List.take_replicate, Nat.min_eq_left (by omega), Nat.min_eq_left (by omega)]
 
-/-- The slot's epoch and place in it, given as advice: `e * 12288 + r = slot` over the integers, and `r < 12288`. -/
+/-- The slot's epoch and place in it, given as advice: `e * 1032192 + r = slot` over the integers, and `r < 1032192`. -/
 def epochM (slot e r : W .u64) : SemM Unit := do
-  let len ← constW 12288#64
+  let len ← constW 1032192#64
   requireLtW r len
-  let top ← constW 0x4000000000000#64
+  let top ← constW 0x80000000000#64
   requireLtW e top
   let x ← mulW e len
   let s ← x.1 +w r
@@ -92,8 +92,8 @@ def clockM (c w : DW) (slot e r zero one : W .u64) : SemM (DW × DW) := do
   let ok ← neZeroW len
   requireW ok
   -- The counts, moved on by as many sub-windows as passed.
-  let s₀ ← shrW c.b 6
-  let s₁ ← shrW slot 6
+  let s₀ ← shrW c.b 14
+  let s₁ ← shrW slot 14
   let d ← s₁ -w s₀
   let xs ← lanesM w.a 4
   let ys ← lanesM w.b 4
@@ -103,7 +103,7 @@ def clockM (c w : DW) (slot e r zero one : W .u64) : SemM (DW × DW) := do
   let sum ← sumM zero l.tail
   let least ← minM w.d sum
   let still ← d === zero
-  let first ← constW 74#64
+  let first ← constW 31#64
   let grace ← s₁ <w first
   let keep ← still ||w grace
   let m ← muxW keep w.d least
@@ -161,17 +161,17 @@ theorem epochM_bwp {slot e r : W .u64} (hs : slot.id < n) (he : e.id < n) (hr : 
   have h7 := h7 rfl
   rw [h1] at h2 h5
   rw [h3] at h4
-  have h2 : (V r.id).toNat < 12288 := h2
-  have h4 : (V e.id).toNat < 1125899906842624 := h4
-  have h5 : (V x.1.id).toNat = (V e.id).toNat * 12288 % 18446744073709551616 := by rw [h5]; exact BitVec.toNat_ofNat _ 64
-  have e₁ : (V slot.id).toNat = (V e.id).toNat * 12288 + (V r.id).toNat := by
-    have small : (V e.id).toNat * 12288 < 18446744073709551616 := by omega
+  have h2 : (V r.id).toNat < 1032192 := h2
+  have h4 : (V e.id).toNat < 8796093022208 := h4
+  have h5 : (V x.1.id).toNat = (V e.id).toNat * 1032192 % 18446744073709551616 := by rw [h5]; exact BitVec.toNat_ofNat _ 64
+  have e₁ : (V slot.id).toNat = (V e.id).toNat * 1032192 + (V r.id).toNat := by
+    have small : (V e.id).toNat * 1032192 < 18446744073709551616 := by omega
     rw [Nat.mod_eq_of_lt small] at h5
     rw [← h7, h6, add_word (by omega), h5]
   refine ⟨by omega, ?_, ?_⟩
-  · show _ = (V slot.id).toNat / 12288
+  · show _ = (V slot.id).toNat / 1032192
     omega
-  · show _ = (V slot.id).toNat % 12288
+  · show _ = (V slot.id).toNat % 1032192
     omega
 
 theorem getD_lt {l : List (W .u64)} {zero : W .u64} {m : Nat} (hl : ∀ x ∈ l, x.id < m) (hz : zero.id < m) (i : Nat) :
@@ -293,7 +293,7 @@ theorem clockM_bwp {c w : DW} {slot e r zero one : W .u64} (hc : c.Lt n) (hw : w
   refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt⟩, ⟨rfl, rfl⟩, ?_⟩
   have x₁ : (V x.id).toNat = (V q₀.id).toNat + 1 := by rw [h18, o]; exact add_word (show _ + 1 < _ by omega)
   have x₂ : (V x.id).toNat < 65536 := by rw [h19] at h20; exact h20
-  have sh : ∀ y : Word, (y >>> (6 : UInt8).toNat).toNat = ssqParams.subWindow y.toNat := fun y => by
+  have sh : ∀ y : Word, (y >>> (14 : UInt8).toNat).toNat = ssqParams.subWindow y.toNat := fun y => by
     rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; rfl
   have sub : (V d.id).toNat = ssqParams.subWindow (V slot.id).toNat - ssqParams.subWindow (V c.b.id).toNat := by
     rw [h6, h5, h4, sub_word (by

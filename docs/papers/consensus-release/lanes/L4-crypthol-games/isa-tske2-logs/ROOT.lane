@@ -1,0 +1,45 @@
+session TK2_Threshold in threshold_mlkem = Game_Based_Crypto +
+  options [timeout = 1800]
+  theories
+    Sqrt_Bits
+    Sqrt_Bits_3329
+    Exec_Stop
+    Threshold_Release
+    Shamir
+    GF3329
+    MLKEM_Keygen
+    KEM_Steps
+    Checks
+    Random_Function
+    ROM_Release
+
+session TK2_Coupling in coupling = TK2_Threshold +
+  options [timeout = 1800]
+  theories
+    Consensus_Coupling
+    Tendermint_Model
+    Coupled_Release
+    Dispute
+    Coupling_Audit
+    Coupled_ROM
+
+session TK2_Lattice in lattice = Game_Based_Crypto +
+  options [timeout = 1800]
+  theories
+    Lattice_Assumptions
+    Lattice_Hints
+
+session TK2_TSKE in tske = TK2_Coupling +
+  options [timeout = 2400]
+  sessions
+    TK2_Lattice
+  theories
+    TSKE_DKG
+    TSKE_Generation
+    TSKE_Verify
+    TSKE_Release
+    TSKE_Dealers
+    TSKE_Signs
+    TSKE_KEM
+    TSKE_Avail
+    TSKE_FO

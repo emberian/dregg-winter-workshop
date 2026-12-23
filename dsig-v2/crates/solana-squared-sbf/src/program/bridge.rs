@@ -18,7 +18,7 @@ use pinocchio::{
     cpi::{Seed, Signer, invoke_signed},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{Sysvar, clock::Clock, instructions::Instructions},
+    sysvars::{Sysvar, clock::Clock, instructions::{INSTRUCTIONS_ID, Instructions}},
 };
 use pinocchio_system::instructions::Transfer;
 
@@ -78,6 +78,9 @@ pub(super) fn signs_with_vault(v: &[u8; VAULT_LEN], call: impl FnOnce(&[Signer])
 /// The signatures of the transaction's Ed25519 instruction at `index`: each signer and message, all
 /// carried in that instruction. The transaction fails unless the precompile accepted every one.
 pub(super) fn signatures(sysvar: &AccountView, index: u8, mut each: impl FnMut(&Digest, &[u8]) -> ProgramResult) -> ProgramResult {
+    if sysvar.address() != &INSTRUCTIONS_ID {
+        return Err(DENIED);
+    }
     let all = Instructions::try_from(sysvar)?;
     let ix = all.load_instruction_at(index as usize)?;
     if ix.get_program_id() != &ED25519 {

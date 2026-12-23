@@ -59,7 +59,7 @@ theorem gives_of (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {st : 
   obtain ⟨w, hw⟩ := bank
   obtain ⟨a, b, c, d, e⟩ := receive_sound hE ok cert hs hr hw
   obtain ⟨f, g⟩ := receive_signatures ok batches cover sigs
-  exact ⟨a, ⟨w, b, c, d, e⟩, f, g⟩
+  exact ⟨a, ⟨w, b.opens, c, d, e⟩, f, g⟩
 
 /-- **The receiver's four proof checks, counted.** When `receive` returns `st` and what the receipt
 gives fails (`hfail`), the challenge tuples of the four proofs on which all four accept number at

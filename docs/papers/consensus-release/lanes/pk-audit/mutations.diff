@@ -1,0 +1,225 @@
+--- src-orig-mpc/lib.rs	2026-12-22 00:18:36
++++ src/crates/pqtr-mpc/src/lib.rs	2026-12-22 00:18:36
+@@ -394,3 +394,11 @@
+ mod tests;
+ #[cfg(test)]
+ mod tests_packed;
++#[cfg(test)]
++mod tests_audit;
++
++/// AUDIT ONLY: one named mutation, selected by the environment variable PK_MUT.
++pub(crate) fn mutant(name: &str) -> bool {
++    static M: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("PK_MUT").ok());
++    M.as_deref() == Some(name)
++}
+--- src-orig-mpc/packed.rs	2026-12-22 00:18:36
++++ src/crates/pqtr-mpc/src/packed.rs	2026-12-22 00:18:36
+@@ -373,12 +373,12 @@
+         }
+         shapes.push((tile, tiles + EXT_DEG));
+         // FTM: re-randomisers of `t̂` (multiplied by Z when used).
+-        shapes.push((vec![free_comp(class(&all, dc - ell, 0, 0))], chunks * COEF));
++        shapes.push((vec![free_comp(class(&all, if crate::mutant("ftmdeg0") { 0 } else { dc - ell }, 0, 0))], chunks * COEF));
+         // FFP: the blind of the fingerprint.
+         shapes.push((vec![free_comp(class(&all, dc, 0, 0))], EXT_DEG));
+         // FMASK: square masks on each collector's basis (multiplied by Z when used).
+         for c in &collectors {
+-            shapes.push((vec![free_comp(class(&c.basis, 2 * d - ell, 0, 0))], c.rows.len()));
++            shapes.push((vec![free_comp(class(&c.basis, if crate::mutant("maskdeg0") { 0 } else { 2 * d - ell }, 0, 0))], c.rows.len()));
+         }
+         // Double sharings per level: the same slots at degree `D` (all) and `2D` (the king's basis).
+         for lv in &levels {
+@@ -524,13 +524,22 @@
+             return p.clone();
+         }
+         let s = |tag: &[u8], n: usize| Ext::sample_shake(tag, &[coin], n);
++        let one = |m: &str, v: Vec<Ext>| if crate::mutant(m) { vec![Ext::ONE; v.len()] } else { v };
++        let mut gamma = one("gamma1", s(b"pqtr/mpc/v2/pk-gamma", self.rows));
++        if crate::mutant("nospare") {
++            for (row, g) in gamma.iter_mut().enumerate() {
++                if Self::is_spare(row) {
++                    *g = Ext::ZERO;
++                }
++            }
++        }
+         let p = Arc::new(Pub0 {
+-            gamma: s(b"pqtr/mpc/v2/pk-gamma", self.rows),
+-            g: s(b"pqtr/mpc/v2/pk-uc", 4 * self.rows),
+-            tau: s(b"pqtr/mpc/v2/pk-tau", self.tiles),
+-            theta: s(b"pqtr/mpc/v2/pk-theta", self.ell_s),
+-            psi: s(b"pqtr/mpc/v2/pk-psi", self.ell),
+-            eta: s(b"pqtr/mpc/v2/pk-eta", self.chunks * COEF),
++            gamma,
++            g: one("g1", s(b"pqtr/mpc/v2/pk-uc", 4 * self.rows)),
++            tau: one("tau1", s(b"pqtr/mpc/v2/pk-tau", self.tiles)),
++            theta: one("theta1", s(b"pqtr/mpc/v2/pk-theta", self.ell_s)),
++            psi: one("psi1", s(b"pqtr/mpc/v2/pk-psi", self.ell)),
++            eta: one("eta1", s(b"pqtr/mpc/v2/pk-eta", self.chunks * COEF)),
+         });
+         *guard = Some((*coin, p.clone()));
+         p
+@@ -538,7 +547,8 @@
+ 
+     /// Challenges of the claim check, from the coin drawn after the king's post.
+     pub(crate) fn eta2(&self, coin: &Hash) -> Vec<Ext> {
+-        Ext::sample_shake(b"pqtr/mpc/v2/pk-claim", &[coin], self.chunks * COEF)
++        let v = Ext::sample_shake(b"pqtr/mpc/v2/pk-claim", &[coin], self.chunks * COEF);
++        if crate::mutant("eta2_1") { vec![Ext::ONE; v.len()] } else { v }
+     }
+ 
+     fn is_spare(row: usize) -> bool {
+@@ -1226,7 +1236,7 @@
+         }
+         // The coin of the claim check belongs to the opening: only a party that has erased reveals it.
+         Round::Coin(i) if i == pk.claim_coin() => {
+-            if party.erased {
++            if party.erased || crate::mutant("coin_noerase") {
+                 post = st.kept.as_ref().map(|k| PostBody::Reveal(k.claim_coin));
+             }
+         }
+@@ -1434,7 +1444,7 @@
+     let mut cols: Vec<Vec<Ext>> = vec![Vec::with_capacity(pk.m()); 9];
+     for &p in &pk.mem {
+         match chain.get(Round::Check, p) {
+-            Some(PostBody::Check { complaint: true, .. }) => return Err(CheckFailure::Complaint(p)),
++            Some(PostBody::Check { complaint: true, .. }) if !crate::mutant("nocomplaint") => return Err(CheckFailure::Complaint(p)),
+             Some(PostBody::Check { values, .. }) if values.len() == 9 => cols.iter_mut().zip(values).for_each(|(c, &v)| c.push(v)),
+             _ => return Err(CheckFailure::Missing(p)),
+         }
+@@ -1454,7 +1464,7 @@
+         (Some(a), Some(b), Some(c)) if a.iter().zip(&b).zip(&c).all(|((&a, &b), &c)| a * b == c) => {}
+         _ => return fail(PackedCheck::Squares),
+     }
+-    match (open(2, pk.dc, pk.ell), open(3, pk.d, pk.ell), open(4, pk.ds, pk.ell_s)) {
++    match (open(2, pk.dc, pk.ell), open(3, pk.d, pk.ell), open(4, if crate::mutant("ds_loose") { honest } else { pk.ds }, pk.ell_s)) {
+         (Some(rows), Some(reduced), Some(columns)) => {
+             let by_columns = rows.iter().zip(&p0.psi).fold(Ext::ZERO, |a, (&v, &w)| a + v * w);
+             let by_rows = columns.iter().zip(&p0.theta).fold(Ext::ZERO, |a, (&v, &w)| a + v * w);
+@@ -1533,7 +1543,7 @@
+         let mut valid: Vec<(usize, &Vec<F>)> = Vec::new();
+         for (j, &p) in self.mem.iter().enumerate() {
+             match chain.get(Round::ChainOpen, p) {
+-                Some(PostBody::Fields(body)) if self.opening_is_authentic(plan, chain, j, body) => valid.push((j, body)),
++                Some(PostBody::Fields(body)) if self.opening_is_authentic(plan, chain, j, body) || (crate::mutant("chainopen_noauth") && body.len() == SEED_LEN + EXT_DEG + self.chunks * COEF) => valid.push((j, body)),
+                 _ => {
+                     slashed.insert(p);
+                 }
+--- src-orig-mpc/release.rs	2026-12-22 00:18:36
++++ src/crates/pqtr-mpc/src/release.rs	2026-12-22 00:33:37
+@@ -124,7 +124,14 @@
+             // radius of the votes (possible once packing puts the degree above f): look further.
+             Some((s, bad)) if key_valid(&s) || self.ell_s == 1 => (s, bad),
+             _ if self.ell_s == 1 => return Err(ReleaseError::Uncorrectable),
+-            _ => list_decode_columns(&xs, k - 1, &slots, &cols, votes.len().saturating_sub(self.f).max(k), &key_valid).ok_or(ReleaseError::Uncorrectable)?,
++            _ => {
++                let m = votes.len();
++                let floor = m.saturating_sub(self.f).max(k);
++                // AUDIT FIX (PK_MUT=fix_release): ask for the smallest agreement the list decoder can
++                // handle among the votes present, not for `m - f` when that is below the list radius.
++                let min_agree = if crate::mutant("fix_release") { (floor..=m).find(|&a| crate::gs::gs_params(m, k - 1, a, 24).is_some()).unwrap_or(floor) } else { floor };
++                list_decode_columns(&xs, k - 1, &slots, &cols, min_agree, &key_valid).ok_or(ReleaseError::Uncorrectable)?
++            }
+         };
+         validate_short_s_and_e(ek, &mut Zeroizing::new(s_hat.clone()))?;
+         let mut dk = Zeroizing::new([0u8; 2400]);
+--- src-orig-mpc/tests_packed.rs	2026-12-22 00:18:36
++++ src/crates/pqtr-mpc/src/tests_packed.rs	2026-12-22 00:33:37
+@@ -20,20 +20,20 @@
+ use pqtr_core::sha3_256;
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+-fn pk(n: usize, ell: usize, ell_s: usize) -> Params {
++pub(crate) fn pk(n: usize, ell: usize, ell_s: usize) -> Params {
+     Params::with_widths(n, ell, ell_s).unwrap()
+ }
+ 
+ /// `n = 10`, `f = 3`, two keys per chunk, stored blocks of two coefficients, every share sent, and
+ /// fixed roles in a session of all ten: member `i` is a collector (rows `619 i ..`) and a king of
+ /// the storage step; members 0, 1, 2 are the kings of the three compression levels; member 3 opens.
+-fn fixed() -> Params {
++pub(crate) fn fixed() -> Params {
+     Params { rotation: Some(0), ..pk(10, 2, 2).with_seeded_dealing(false) }
+ }
+ 
+ /// Run a generation of `keys` keys against corrupt parties acting by `act`; blame must be sound and
+ /// every key valid.
+-fn run(p: Params, keys: usize, corrupt: &[Pid], act: impl FnMut(&AdvCtx<'_>, Pid, Outgoing) -> Outgoing) -> (KeyGenOutput, BTreeSet<Pid>) {
++pub(crate) fn run(p: Params, keys: usize, corrupt: &[Pid], act: impl FnMut(&AdvCtx<'_>, Pid, Outgoing) -> Outgoing) -> (KeyGenOutput, BTreeSet<Pid>) {
+     let set: BTreeSet<Pid> = corrupt.iter().copied().collect();
+     let mut adv = adversary(corrupt, act);
+     let rhos: Vec<[u8; 32]> = (0..keys).map(|_| random32()).collect();
+@@ -46,24 +46,24 @@
+ }
+ 
+ /// The first attempt aborted at `check` and the replay blamed exactly `blamed`.
+-fn assert_caught(out: &KeyGenOutput, check: PackedCheck, blamed: &[Pid]) {
++pub(crate) fn assert_caught(out: &KeyGenOutput, check: PackedCheck, blamed: &[Pid]) {
+     assert_eq!(out.report.attempts[0].reason, Some(AbortReason::Check(CheckFailure::Packed(check))));
+     assert_eq!(out.report.attempts[0].dispute.blamed, blamed.iter().copied().collect());
+     assert_eq!(out.report.attempts.len(), 2);
+ }
+ 
+ /// Is this the first attempt (all ten members, nothing relayed)?
+-fn first(ctx: &AdvCtx<'_>) -> bool {
++pub(crate) fn first(ctx: &AdvCtx<'_>) -> bool {
+     ctx.plan.committees[0].members.len() == 10 && ctx.plan.relay.is_empty()
+ }
+ 
+ /// What a public function of the session would give as coin `i`: the adversary's best guess.
+-fn guess(ctx: &AdvCtx<'_>, i: u8) -> pqtr_core::Hash {
++pub(crate) fn guess(ctx: &AdvCtx<'_>, i: u8) -> pqtr_core::Hash {
+     sha3_256(&[b"guess", &ctx.plan.session, &[i]])
+ }
+ 
+ /// Rerun a corrupt party's honest program up to and including `upto`.
+-fn rerun<'a>(ctx: &'a AdvCtx<'_>, me: Pid, upto: Round) -> Party<'a> {
++pub(crate) fn rerun<'a>(ctx: &'a AdvCtx<'_>, me: Pid, upto: Round) -> Party<'a> {
+     let mut party = Party::new(ctx.plan, me, ctx.corrupt_seeds[&me]);
+     for round in ctx.plan.schedule() {
+         party.step(round, &|r| ctx.inbox(me, r), ctx.chain);
+@@ -75,20 +75,20 @@
+ }
+ 
+ /// Slot `u` of a polynomial of degree `< ell` from its evaluations at the members (in order).
+-fn slot_of(pk: &Packed, evals: &[F], u: usize) -> F {
++pub(crate) fn slot_of(pk: &Packed, evals: &[F], u: usize) -> F {
+     dot(&interpolate(&pk.alpha[..pk.ell], &[pk.beta[u]]), &evals[..pk.ell])
+ }
+ 
+ /// In messages to all members (in member order), add `delta` to slot `u` of the polynomial whose
+ /// evaluations sit at position `pos` (it stays a polynomial of degree `< ell`).
+-fn add_to_slot(pk: &Packed, p2p: &mut [(Pid, Vec<F>)], pos: usize, u: usize, delta: F) {
++pub(crate) fn add_to_slot(pk: &Packed, p2p: &mut [(Pid, Vec<F>)], pos: usize, u: usize, delta: F) {
+     for (j, (_, body)) in p2p.iter_mut().enumerate() {
+         body[pos] = body[pos] + delta * pk.e[j * pk.ell + u];
+     }
+ }
+ 
+ /// A collector's main row (by position) whose two slots are live, and the slot values of its `U` and `C`.
+-fn live_row(pk: &Packed, p2p: &[(Pid, Vec<F>)], from: usize) -> (usize, Vec<F>, Vec<F>) {
++pub(crate) fn live_row(pk: &Packed, p2p: &[(Pid, Vec<F>)], from: usize) -> (usize, Vec<F>, Vec<F>) {
+     for mi in from.. {
+         let evals = |pos: usize| -> Vec<F> { p2p.iter().map(|(_, b)| b[pos]).collect() };
+         let (ue, ce) = (evals(2 * mi), evals(2 * mi + 1));
+@@ -468,7 +468,7 @@
+ }
+ 
+ /// Drive honest parties through a session up to and including `upto`, delivering by hand.
+-fn drive(plan: &Plan, upto: Round) -> (Vec<Party<'_>>, Chain) {
++pub(crate) fn drive(plan: &Plan, upto: Round) -> (Vec<Party<'_>>, Chain) {
+     let mut parties: Vec<Party<'_>> = plan.participants().into_iter().map(|p| Party::new(plan, p, random32())).collect();
+     let mut chain = Chain::default();
+     let mut boxes: BTreeMap<(Round, Pid), BTreeMap<Pid, Vec<F>>> = BTreeMap::new();
+@@ -892,9 +892,9 @@
+ }
+ 
+ /// An adversary that also delays finality of the check round to some honest parties beyond Δ.
+-struct Delaying<A> {
+-    inner: A,
+-    late: BTreeSet<Pid>,
++pub(crate) struct Delaying<A> {
++    pub(crate) inner: A,
++    pub(crate) late: BTreeSet<Pid>,
+ }
+ 
+ impl<A: Adversary> Adversary for Delaying<A> {

@@ -96,6 +96,8 @@ pub struct ArenaRelation<'a> {
     plan: ArenaPlan,
     system: WordSystem,
     ports: RootPorts,
+    /// `(word, copy)` for each reply word that repeats an earlier one.
+    copies: Vec<(usize, usize)>,
 }
 
 impl<'a> ArenaRelation<'a> {
@@ -141,7 +143,20 @@ impl<'a> ArenaRelation<'a> {
         let map = c.alloc_vec(r.system.word_count);
         c.embed(&r.system, &map).map_err(|_| StepError::Codec)?;
         let plan = ArenaPlan::pair(&mut c, r, 0, initial_cells, memory)?;
+        // A region may return one word in two places (two zeros, say); the reply's ports are distinct words.
+        let mut output = [cells[0][1], cells[0][2], cells[1][1], cells[1][2]];
+        let mut copies = Vec::new();
+        for k in 1..output.len() {
+            if output[..k].contains(&output[k]) {
+                let copy = c.alloc_word();
+                copies.push((output[k], copy));
+                output[k] = copy;
+            }
+        }
         let mut system = c.finish().map_err(|_| StepError::Codec)?;
+        for &(word, copy) in &copies {
+            system.push_lin(&L::zero(), &L::zero(), &L::word(word).xor_with(&L::word(copy)));
+        }
         for (word, value) in [
             (r.en_word, u64::MAX),
             (r.region_id_word, r.region_id),
@@ -160,7 +175,7 @@ impl<'a> ArenaRelation<'a> {
         }
         let ports = RootPorts {
             input: [r.region_id_word, r.arg0_word, r.arg1_word, r.fuel_in_word],
-            output: [cells[0][1], cells[0][2], cells[1][1], cells[1][2]],
+            output,
         };
         Ok(Self {
             program,
@@ -168,6 +183,7 @@ impl<'a> ArenaRelation<'a> {
             plan,
             system,
             ports,
+            copies,
         })
     }
 
@@ -197,6 +213,9 @@ impl<'a> ArenaRelation<'a> {
             .map_err(|_| StepError::BadStatement("Arena execution failed"))?;
         row.resize(self.system.word_count, 0);
         self.plan.fill(&mut row, arena)?;
+        for &(word, copy) in &self.copies {
+            row[copy] = row[word];
+        }
         if !self.system.eval_check(&row) {
             return Err(StepError::BadStatement("invalid Arena witness"));
         }

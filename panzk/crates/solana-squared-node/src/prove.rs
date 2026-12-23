@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Provers outside the network.
+//!
+//! A prover of the network's own is a peer and has the peers' token. One outside, on a rented GPU or behind somebody's NAT, has a key of its
+//! own and nothing else: no log, no address, no L1 and no token. It asks the sequencer for a job over a connection it opens, proves, and
+//! sends the proof back:
+//!
+//! * `GET /v1/prover/lease?wait_ms=N` answers `{"ok": Lease}`, at once when there is a job and otherwise within `N` ms ([`MOST_WAIT`] at most);
+//! * `POST /v1/prover/submit` takes a [`ProverOutput`] and answers `{"ok": …}` when the proof is accepted, or `{"error": …}` with what is wrong with it.
+//!
+//! A job is leased, and a prover that is gone loses it to the next that asks when the lease is over. Asking again does not make a lease longer.
+//! The sequencer checks what it gets as the committee and L1 do ([`crate::l1_proof`]), so the worst that a prover can do is to waste its own
+//! lease; it is then passed over for that batch while others ask.
+//!
+//! Every request is signed ([`sign_request`]) for one vault, method, target and body, at one time. The answers are not encrypted here: a job
+//! has the batch before it is published, so whoever runs the sequencer outside one machine puts TLS or an SSH tunnel in front.
+
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use dsig_binfield::BinZkProfile;
+use dsig_field::keccak::digest50_framed;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::step::l1::ROOMS;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{decode_hex_exact, load_ed25519_signing_key, profile_named};
+use crate::core::{execute_prover_job, prove_batch};
+use crate::wire::{PeerId, ProverJob, ProverOutput};
+
+pub const LEASE_PATH: &str = "/v1/prover/lease";
+pub const SUBMIT_PATH: &str = "/v1/prover/submit";
+/// The number of the first prover outside. The network's own have the numbers of its cluster.
+pub const OUTSIDE: u32 = 1 << 16;
+/// How long the sequencer holds a request for which there is no job.
+pub const MOST_WAIT: Duration = Duration::from_secs(25);
+/// How far the clocks of a prover and the sequencer may be apart.
+const SKEW_MS: u64 = 60_000;
+const SCHEME: &str = "SolanaSquared-Prover ";
+/// The largest job taken.
+const MAX_JOB: u64 = 64 << 20;
+
+/// The answer to a request for a job.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lease {
+    /// Who the prover is to the sequencer.
+    pub prover_id: u32,
+    /// The network's, as its manifest names it.
+    pub profile: String,
+    pub job: Option<ProverJob>,
+}
+
+fn message(vault: &[u8; 32], method: &str, target: &str, at_ms: u64, body: &[u8; 32]) -> [u8; 50] {
+    digest50_framed(b"solana-squared.prover-request/v1", &[vault, method.as_bytes(), target.as_bytes(), &at_ms.to_le_bytes(), body])
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The `Authorization` of a request with `body` to the sequencer of `vault`.
+pub fn sign_request(key: &SigningKey, vault: &[u8; 32], method: &str, target: &str, body: &[u8]) -> String {
+    sign_at(key, vault, method, target, body, now_ms())
+}
+
+fn sign_at(key: &SigningKey, vault: &[u8; 32], method: &str, target: &str, body: &[u8], at: u64) -> String {
+    let body = blake3::hash(body);
+    let sig = key.sign(&message(vault, method, target, at, body.as_bytes())).to_bytes();
+    format!("{SCHEME}{}:{at}:{}:{}", hex::encode(key.verifying_key().to_bytes()), body.to_hex(), hex::encode(sig))
+}
+
+/// The provers outside that a sequencer takes proofs from, by their keys.
+#[derive(Clone, Debug, Default)]
+pub struct Outsiders {
+    pub vault: [u8; 32],
+    pub keys: Vec<[u8; 32]>,
+}
+
+/// Who asks, and the BLAKE3 digest that the body has to have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asker {
+    pub id: u32,
+    pub body: [u8; 32],
+}
+
+impl Asker {
+    pub fn peer(&self) -> PeerId {
+        PeerId::Prover(self.id)
+    }
+
+    pub fn sent(&self, body: &[u8]) -> bool {
+        *blake3::hash(body).as_bytes() == self.body
+    }
+}
+
+impl Outsiders {
+    /// Those a sequencer's configuration names: Ed25519 keys, in hex or as a Solana address.
+    pub fn of(vault: [u8; 32], keys: &[String]) -> Result<Self, String> {
+        let one = |s: &String| {
+            let s = s.trim();
+            let b58 = || bs58::decode(s).into_vec().ok().and_then(|v| v.try_into().ok());
+            decode_hex_exact("prover_keys", s).ok().or_else(b58).ok_or_else(|| format!("prover_keys: {s:?} is no public key"))
+        };
+        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()? })
+    }
+
+    /// Read before the body is: a stranger's is not taken.
+    pub fn asker(&self, authorization: Option<&str>, method: &str, target: &str) -> Result<Asker, String> {
+        self.asker_at(authorization, method, target, now_ms())
+    }
+
+    fn asker_at(&self, authorization: Option<&str>, method: &str, target: &str, now: u64) -> Result<Asker, String> {
+        let parts: Vec<&str> = authorization.and_then(|a| a.strip_prefix(SCHEME)).ok_or("a prover signs its requests")?.split(':').collect();
+        let [key, at, body, sig] = parts[..] else { return Err("not a prover's signature".into()) };
+        let key: [u8; 32] = decode_hex_exact("the key", key)?;
+        let i = self.keys.iter().position(|k| *k == key).ok_or("no prover of this network")?;
+        let at: u64 = at.parse().map_err(|_| "not a time")?;
+        if now.abs_diff(at) > SKEW_MS {
+            return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000));
+        }
+        let (body, sig) = (decode_hex_exact("the body's digest", body)?, decode_hex_exact("the signature", sig)?);
+        if !signed_by(&key, &message(&self.vault, method, target, at, &body), &sig) {
+            return Err("not the key's signature of this request".into());
+        }
+        Ok(Asker { id: OUTSIDE + i as u32, body })
+    }
+}
+
+// --- The prover ---
+
+/// A prover outside: where the sequencer is, and whose vault its batches are for.
+pub struct Outside {
+    url: String,
+    vault: [u8; 32],
+    key: SigningKey,
+    agent: ureq::Agent,
+}
+
+/// What became of one request for a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Idle,
+    /// The job's name, and how long its proof took.
+    Proved(String, Duration),
+    /// The proof was made and not accepted, or not made.
+    Failed(String),
+}
+
+fn name_of(j: &ProverJob) -> String {
+    match j {
+        ProverJob::OffchainStepBatch { seq, .. } => format!("batch {seq}"),
+        ProverJob::L1TransparentSpan { first_seq, room_name, .. } => format!("batch {first_seq} for L1 in {}", crate::l1::room_name(room_name)),
+        ProverJob::PermissionlessDaFallback { seq, .. } => format!("lapsed batch {seq}"),
+    }
+}
+
+impl Outside {
+    pub fn new(url: &str, vault: [u8; 32], key: &Path) -> Result<Self, String> {
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(180)).build();
+        Ok(Outside { url: url.trim_end_matches('/').to_string(), vault, key: load_ed25519_signing_key(key)?, agent })
+    }
+
+    /// Its public key, for the sequencer's `prover_keys`.
+    pub fn address(&self) -> String {
+        bs58::encode(self.key.verifying_key().to_bytes()).into_string()
+    }
+
+    fn ask(&self, method: &str, target: &str, body: &[u8]) -> Result<Value, String> {
+        use std::io::Read as _;
+        let req = self.agent.request(method, &format!("{}{target}", self.url)).set("Authorization", &sign_request(&self.key, &self.vault, method, target, body));
+        let sent = if method == "GET" { req.call() } else { req.set("Content-Type", "application/json").send_bytes(body) };
+        let r = match sent {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(e.to_string()),
+        };
+        let status = r.status();
+        let mut b = Vec::new();
+        r.into_reader().take(MAX_JOB).read_to_end(&mut b).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_slice(&b).map_err(|_| format!("HTTP {status}, and no JSON"))?;
+        v.get("ok").cloned().ok_or_else(|| v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned))
+    }
+
+    /// Ask for a job. An error is of the connection or of who this is.
+    pub fn lease(&self, wait: Duration) -> Result<Lease, String> {
+        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}", wait.as_millis()), &[])?).map_err(|e| e.to_string())
+    }
+
+    pub fn submit(&self, output: &ProverOutput) -> Result<(), String> {
+        let body = serde_json::to_vec(output).map_err(|e| e.to_string())?;
+        // The proof is worth more than one connection. It is the same proof, however often it comes.
+        let mut tried = 0;
+        loop {
+            match self.ask("POST", SUBMIT_PATH, &body) {
+                Err(e) if tried < 3 && e.contains("Network Error") => {
+                    tried += 1;
+                    std::thread::sleep(Duration::from_secs(1 << tried));
+                }
+                r => return r.map(drop),
+            }
+        }
+    }
+
+    /// Ask for a job, and do it: what is submitted has been checked here ([`execute_prover_job`]).
+    pub fn turn(&self, wait: Duration, gpu: bool) -> Result<Turn, String> {
+        let l = self.lease(wait)?;
+        let Some(job) = l.job else { return Ok(Turn::Idle) };
+        let (what, start) = (name_of(&job), Instant::now());
+        let made = execute_prover_job(&job, profile_named(&l.profile), l.prover_id, gpu);
+        let took = start.elapsed();
+        Ok(match made.and_then(|o| self.submit(&o)) {
+            Ok(()) => Turn::Proved(what, took),
+            Err(e) => Turn::Failed(format!("{what}: {e}")),
+        })
+    }
+
+    /// Prove until `idle` passes without a job (never, without one), or the process is stopped. A sequencer that does not answer is asked again.
+    pub fn run(&self, gpu: bool, idle: Option<Duration>) -> Result<(), String> {
+        let (mut last, mut wait) = (Instant::now(), 1);
+        loop {
+            match self.turn(MOST_WAIT.min(idle.unwrap_or(MOST_WAIT)), gpu) {
+                Ok(Turn::Idle) => wait = 1,
+                Ok(Turn::Proved(what, took)) => {
+                    println!("{what}: proved in {:.2} s and accepted", took.as_secs_f64());
+                    (last, wait) = (Instant::now(), 1);
+                }
+                Ok(Turn::Failed(e)) => {
+                    eprintln!("{e}");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(e) => {
+                    eprintln!("the sequencer: {e}");
+                    std::thread::sleep(Duration::from_secs(wait));
+                    wait = (2 * wait).min(30);
+                }
+            }
+            if idle.is_some_and(|i| last.elapsed() >= i) {
+                println!("no job for {} s", last.elapsed().as_secs());
+                return Ok(());
+            }
+        }
+    }
+}
+
+// --- What a machine is good for ---
+
+/// Prove a batch that fills `room`, for the committee and for L1, `runs` times each, and print how long each took: with its check, as a job does.
+pub fn bench(room: &str, gpu: bool, runs: u32) -> Result<(), String> {
+    let full = ROOMS.iter().find(|r| r.0 == room).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?;
+    let tape = full.proving_tape();
+    let ms = |f: &dyn Fn() -> Result<usize, String>| -> Result<(), String> {
+        for _ in 0..runs {
+            let start = Instant::now();
+            let size = f()?;
+            println!("    {:>8.0} ms, {size} bytes", 1e3 * start.elapsed().as_secs_f64());
+        }
+        Ok(())
+    };
+    println!("{room}: {} actions, {}", tape.acts, if gpu { "on the GPU" } else { "without a GPU" });
+    println!("  for the committee");
+    ms(&|| prove_batch(&tape, BinZkProfile::Standard128, gpu).map(|p| p.proof.to_bytes().len()))?;
+    println!("  for L1 (the first has the room's counts to make)");
+    let job = ProverJob::L1TransparentSpan {
+        job_id: 0,
+        first_seq: 0,
+        last_seq: 0,
+        room_name: room.into(),
+        tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
+        lease_deadline_slot: 0,
+    };
+    ms(&|| match execute_prover_job(&job, BinZkProfile::Standard128, 0, gpu)? {
+        ProverOutput::L1TransparentSpan { proof_words, .. } => Ok(8 * proof_words.len()),
+        _ => Err("another job's proof".into()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_is_its_signers_for_one_vault_target_body_and_time() {
+        let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000);
+        let all = Outsiders::of(vault, &[hex::encode([9; 32]), bs58::encode(key.verifying_key().to_bytes()).into_string()]).unwrap();
+        let a = sign_at(&key, &vault, "POST", SUBMIT_PATH, b"proof", now);
+        let who = all.asker_at(Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS).unwrap();
+        assert_eq!(who.id, OUTSIDE + 1);
+        assert!(who.sent(b"proof") && !who.sent(b"other"));
+        let no = |o: &Outsiders, a: Option<&str>, method, target, now| o.asker_at(a, method, target, now).unwrap_err();
+        assert!(no(&all, Some(&a), "GET", SUBMIT_PATH, now).contains("signature"));
+        assert!(no(&all, Some(&a), "POST", LEASE_PATH, now).contains("signature"));
+        assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS + 1).contains("clock"));
+        assert!(no(&Outsiders { vault: [4; 32], ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("signature"));
+        assert!(no(&Outsiders { keys: vec![[9; 32]], ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("no prover"));
+        // Another body's digest under the same signature.
+        let other = a.replace(&*blake3::hash(b"proof").to_hex(), &blake3::hash(b"other").to_hex());
+        assert!(no(&all, Some(&other), "POST", SUBMIT_PATH, now).contains("signature"));
+        assert!(no(&all, None, "POST", SUBMIT_PATH, now).contains("signs"));
+        assert!(Outsiders::of(vault, &["not a key".into()]).is_err());
+    }
+}

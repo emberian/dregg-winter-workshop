@@ -103,6 +103,28 @@ than the recurrence costs to run. One token of one head, one core of an M2 Max u
 | 128 | 26 us | 11 us | 512 |
 | 256 | 104 us | 22 us | 1024 |
 
+### Private weights
+
+`private` proves a verdict and nothing about the weights. The network is a circuit (`Dreggference.Moe.Private`): the public words are a
+salted Keccak-256 commitment to the weights, the input and the verdict, and the weights, their block scales, the router's logits, the expert
+that was taken and the activations are witness of a hiding proof. `circuit_sound`: a trace that satisfies it opens the commitment, and the
+verdict is that of the weights in the opening. `same_weights`: two verdicts that differ on one input under one commitment show a Keccak
+collision. So a gate can pin a model without having it, and the operator cannot change it between two withdrawals.
+
+Hiding only the claims would not do this. A one-time pad on a product hides it perfectly, and the verifier can then no longer run the
+network, whose routes and activations it computes from the products. What it would need to go on is what determines the weights.
+
+It is a smaller network than the receipts': features that are set or not, one expert for a request, one hidden layer `max(0, x)`. An
+expert's weight costs about two and a half rows. Every weight of every expert is hashed for each verdict, which is most of the circuit.
+
+`emit-moe-private 4 32 32` writes the circuit for four experts of 1,056 weights: 15,049 rows, 11,250 of them Keccak. At the hiding prover's
+`Standard128`, on an M2 Max at a load above 80:
+
+| Threads | Prove | Verify | Evidence |
+|---|---|---|---|
+| 1 | 407 ms | 26 ms | 179 kB |
+| 8 | 289 ms | 18 ms | 175 kB |
+
 ### One block at Maverick's shape
 
 5120 wide, experts 8192 wide, one of 128 experts and the shared one for each request, generated weights and a two-output head

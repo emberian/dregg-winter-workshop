@@ -307,19 +307,35 @@ impl Tower {
 #[derive(Default)]
 pub(super) struct Follower {
     asked_ms: u64,
+    /// The batches before this one are all on the shelf.
+    whole: u64,
+    /// The pass through the batches after those, from the last settled one down: where it is, and the lowest that was not there.
+    pass: Option<(u64, Option<u64>)>,
 }
 
 impl Follower {
-    /// Ask for the batch L1 has and this client does not.
-    pub(super) fn tick(&mut self, c: &mut Common) -> Effects {
-        let have = c.view.as_ref().map_or(0, |v| v.header.seq + 1);
-        let behind = c.l1.as_ref().is_some_and(|l| l.seq > have);
-        if !behind || c.now_ms.saturating_sub(self.asked_ms) < 2 * c.retry_ms() {
-            return vec![];
+    /// Ask for the state L1 has and this node does not, which is what a vault that is frozen now would end in; and then for each settled batch it lacks, one
+    /// after another and each of one member. A batch is lost on its way when the sequencer goes down while it is publishing it. `me` is a member's number.
+    pub(super) fn tick(&mut self, c: &Common, me: Option<u32>) -> Effects {
+        let Some(settled) = c.last_settled().filter(|_| c.now_ms.saturating_sub(self.asked_ms) >= 2 * c.retry_ms()) else { return vec![] };
+        let ask = |seq| WireMsg::SampleDa { seq, include_full_data: true };
+        if !c.views.contains_key(&settled) {
+            self.asked_ms = c.now_ms;
+            return vec![send(PeerId::Sequencer, ask(settled)), to_all(BroadcastTarget::AllCommittee, ask(settled))];
         }
-        self.asked_ms = c.now_ms;
-        let ask = WireMsg::SampleDa { seq: c.l1.as_ref().map_or(0, |l| l.seq - 1), include_full_data: true };
-        vec![send(PeerId::Sequencer, ask.clone()), to_all(BroadcastTarget::AllCommittee, ask)]
+        let (at, lowest) = self.pass.unwrap_or((settled, None));
+        let lacks = |seq: &u64| c.shelf.as_ref().is_some_and(|s| !s.has(*seq));
+        let Some(seq) = (self.whole..at).rev().find(lacks) else {
+            // What was asked for may be here by the next pass, which begins with it.
+            (self.whole, self.pass) = (lowest.unwrap_or(settled.min(at.max(self.whole))), None);
+            return vec![];
+        };
+        (self.asked_ms, self.pass) = (c.now_ms, Some((seq, Some(seq))));
+        // Another member every time.
+        let n = c.roster.len() as u64;
+        let of = (seq + c.now_ms / c.retry_ms()) % n;
+        let of = if me == Some(of as u32) { (of + 1) % n } else { of };
+        vec![send(PeerId::Committee(of as u32), ask(seq))]
     }
 
     pub(super) fn on_msg(&mut self, c: &mut Common, msg: WireMsg) -> Result<Effects, String> {

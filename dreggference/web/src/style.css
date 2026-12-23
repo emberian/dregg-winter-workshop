@@ -127,6 +127,9 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=S
 .moves { display: grid; align-content: center; gap: 10px; }
 .moves button { width: 100%; }
 .exits > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; padding: 10px 0; }
+.plain { margin: 0; padding-left: 1.1em; display: grid; gap: 7px; font-size: 14px; }
+.quiet { color: var(--soft); }
+.log .track { grid-column: 1 / -1; margin-top: 4px; font-size: 13px; }
 .where { margin: 16px 0 10px; font-weight: 580; }
 .wait { padding: 60px 0; }
 

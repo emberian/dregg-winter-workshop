@@ -47,8 +47,8 @@ pub struct Params {
     pub grace_sub_windows: u64,
 }
 
-/// Lean `ssqParams`: the ones [`SlotProof`] is about.
-pub const SSQ: Params = Params { sub_window_slots: 64, slots_per_epoch: 12_288, seed_cutoff: 8_192, grace_sub_windows: 64 };
+/// Lean `ssqParams`: the ones [`SlotProof`] is about. `Samasika/Parameters.lean` says why these.
+pub const SSQ: Params = Params { sub_window_slots: 1 << 14, slots_per_epoch: 63 << 14, seed_cutoff: 42 << 14, grace_sub_windows: 21 };
 
 impl Params {
     pub fn sub_window(&self, slot: u64) -> u64 {
@@ -282,7 +282,7 @@ const fn high(a: u128, b: u128) -> u128 {
 const MISS: [[u64; 16]; 8] = {
     let mut t = [[u64::MAX; 16]; 8];
     // Lean `unitMiss`.
-    let mut unit: u128 = 340_282_366_866_021_686_000_098_530_973_984_089_421;
+    let mut unit: u128 = 340_282_366_918_932_580_057_896_262_078_125_887_136;
     let mut j = 0;
     while j < 8 {
         let mut x = unit;
@@ -303,7 +303,7 @@ fn units(stake: u64, total: u64) -> u128 {
     ((stake as u128) << 32) / (total as u128 + 1)
 }
 
-/// How many of the `2^64` first words win a slot for `stake` of `total` (Lean `thresholdValue`): the chance is `1 - 2^(-stake/total)`.
+/// How many of the `2^64` first words win a slot for `stake` of `total` (Lean `thresholdValue`): the chance is `1 - (39/40)^(stake/total)`.
 pub fn threshold_value(stake: u64, total: u64) -> u64 {
     let q = units(stake, total);
     if q == 0 {

@@ -25,15 +25,30 @@ async function approved(wallet: SolanaSquaredWallet, request: Record<string, unk
   const [kind, body] = Object.entries(request)[0] as [string, never];
   const answer = kind === "shieldedSwap" ? await f["solanasquared:shielded"].swap({ account, ...body as object } as never)
     : kind === "shieldedExit" ? await f["solanasquared:shielded"].exit({ account, ...body as object, to: unhex((body as { to: string }).to) } as never)
+    : kind === "update" ? await f["solanasquared:oneTime"].sign({ account, update: body as Record<string, unknown> })
     : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction) }))[0]
     : (await f["solanasquared:signPqLeg"].signPqLeg({ account, request }))[0];
   return encode(answer) as Record<string, unknown>;
 }
 
+/** What the wallet's account is under where the ledger takes one-time keys. The wallet takes a moment to make them. */
+async function oneTimeKeyOf(wallet: SolanaSquaredWallet): Promise<string> {
+  const account = wallet.accounts[0];
+  if (!account) throw new Error("The wallet is locked.");
+  return hex(await wallet.features["solanasquared:oneTime"].key(account));
+}
+
 const pinsOf = ({ bridge, vault, chain, instance, solana, programs }: Network) => ({ bridge, vault, chain, instance, solana, programs });
+
+/** The ledger as anybody reads it. */
+function reader(core: Core, network: Network): Ledger {
+  const nobody = async () => { throw new Error("Connect the wallet first."); };
+  return new Ledger({ core, account: undefined, store: { get: nobody, set: nobody }, network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody });
+}
 
 function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean): Party {
   const at = "solana2/" + network.vault.slice(0, 16) + "/" + me.address + "/";
+  let key: Promise<string> | undefined;
   return {
     core, account: me,
     store: { get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => localStorage.setItem(at + k, JSON.stringify(v)) },
@@ -42,6 +57,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     approve: request => approved(wallet, request),
     // A site sees no notes until the user says so in the wallet.
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
+    oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
     receive: async nonce => hex((await wallet.features["solanasquared:receive"].address(nonce)).address),
   };
 }
@@ -106,12 +122,18 @@ export function createSession(chain: Chain) {
   async function crossing(address: string): Promise<Crossing> {
     const network = chain.network();
     if (!network) throw new Error("There is no network yet.");
-    const nobody = async () => { throw new Error("Connect the wallet first."); };
-    return new Ledger({ core: await checker(), account: undefined, store: { get: nobody, set: nobody }, network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, receive: nobody }).crossing(address);
+    return reader(await checker(), network).crossing(address);
+  }
+
+  /** What is in the account that a link opens: `null` where no batch has made it. It takes no wallet. */
+  async function payment(seed: string): Promise<string | null> {
+    const network = chain.network();
+    if (!network) throw new Error("There is no network yet.");
+    return reader(await checker(), network).payment(seed);
   }
 
   return {
-    asset, crossing, me, view, trouble, elsewhere, showing, inPage, connect, refresh, moved, act, ledger: mine,
+    asset, crossing, payment, me, view, trouble, elsewhere, showing, inPage, connect, refresh, moved, act, ledger: mine,
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
     async disconnect() { await wallet?.features["standard:disconnect"].disconnect(); ledger = undefined; setMe(undefined); setView(undefined); setShowing(false); },
     /** An address for one payment to this wallet. */

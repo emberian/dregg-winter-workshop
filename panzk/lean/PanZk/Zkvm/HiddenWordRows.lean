@@ -4,7 +4,8 @@ import PanZk.Zkvm.HiddenFinals
 /-! RaggedSimdWordAndCo::verify_in at a fixed list of flat systems.
 Draw τ and α, run one cubic sum-check over the tallest system, receive
 all triples and record their products, draw γ and check the outer value,
-then reduce the regions in order. No new γ between regions. -/
+then reduce all regions by one quadratic sum-check over the widest system and
+receive one segment value a region. No coin between the values. -/
 
 namespace PanZk.Zkvm.HiddenWordRows
 open Dsig.Crypto.HiddenRun Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
@@ -18,16 +19,16 @@ def wordRowsProg (node : Nat → R) (nv : Nat) (qs : List Region) : VProg R (Lis
       finals qs n (tailProg nv τ r α red)
 
 def wordCoins (qs : List Region) :=
-  height qs + (1 + (height qs + (1 + innerN qs)))
+  height qs + (1 + (height qs + (1 + width qs)))
 
 def wordBound (qs : List Region) :=
-  height qs + ((qs.length - 1) + (height qs * 3 + (2 + width qs * 2)))
+  height qs + ((qs.length - 1) + (height qs * 3 + ((3 * qs.length - 1) + width qs * 2)))
 
 variable [DecidableEq R]
 
 /-- A bad gate in any lane, including a padding lane, suffices. The
 numerator accounts for τ, the α batch, the shared cubic rounds, the γ
-batch of three sides and one offending quadratic transpose. -/
+batch of three sides a region and the shared quadratic rounds. -/
 theorem wordRowsProg_bound (S : List R) (hS : S.Nodup) (h2 : Char2 R)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 4)
     (nv : Nat) (qs : List Region) (W : Nat → Nat) (Q : List R → R → Bool)
@@ -56,7 +57,8 @@ theorem wordRowsProg_bound (S : List R) (hS : S.Nodup) (h2 : Char2 R)
   have cap : height (fs.map Final.q) ≤ r.length := by rw [he, tuples_length S _ r hr]; exact Nat.le_refl _
   have fin := tail_bound (msg := msg) h2 hS nv W hq τ r α j ([] ++ τ ++ [α] ++ r)
     _ fs ready cap (vf.ext e) bad'
-  rw [he] at fin
+  have count : fs.length = qs.length := by rw [← he,List.length_map]
+  rw [he,count] at fin
   exact fin
 
 theorem rows_checked (S : List R) (hS : S.Nodup) (h2 : Char2 R)

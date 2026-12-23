@@ -42,11 +42,14 @@ Who discharges the hypotheses:
 
 namespace SolanaLift.Consensus.ChainReceipt
 
-open SolanaLift.Consensus.Finality (Within Runs final)
-open Solana.Chain (State Block Checkpoint Opens Collision Relation delta)
-open Solana.SlotChain (BankCircuit SlotStart)
-open PanZk.Solana.Fold (dec)
-open PanZk.Zkvm.CycleSound (Residual Decision Failure Experiment Leaf Compress Combine Play Frame Kind
+open SolanaLift.Consensus.Finality (Within Runs final stateOf finishedInner)
+open Solana.Chain (State Block Checkpoint OpensWith Relation delta)
+open Solana.SlotChain (BankCircuit SlotStart RootInv slotInputs)
+open Solana.FoldChain (BankInvAt Ends)
+open PanZk.Solana.Fold (Word dec)
+open PanZk.Passkey (sha256)
+open PanZk.Solana.Blake3 (compChain)
+open PanZk.Zkvm.CycleSound (Run Log Residual Decision Failure Experiment Leaf Compress Combine Play Frame Kind
   JoinRelation)
 open PanZk.Zkvm.CycleCounter (Counter value)
 open PanZk.Solana.FoldJoin (joinCircuit joinPorts)
@@ -65,42 +68,50 @@ theorem chain_received_roots_are_execution {sched : List (Nat × Svm.Block)} {b 
     (noFork₀ : ∀ f ∈ b.hardForks, ¬ (b.parentSlot < f.1 ∧ f.1 ≤ b.slot))
     (sig₀ : b.signatureCount < 2 ^ 64) (size₀ : b.lthash.size = 2048) (within : Within b sched os)
     {cp : Checkpoint} (trusted : cp.bank = Sha256.bytes h)
+    {ws : List Solana.AlpenglowBlock.Witness}
     {transition : Solana.Votor.Schedule → Solana.Votor.Schedule → Prop}
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
-    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition))
-    (noCollision : ¬ Solana.AlpenglowBlock.Collision20)
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition)
+    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
+    (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
         held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
         5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition) s bad)
-    {w : Solana.AlpenglowBlock.Witness} {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer}
-    {t : Solana.Votor.Target}
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
+    {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
+    {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
-    (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes held e t.slot
+    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
-    {bc : BankCircuit} (hbc : bc.Roots)
+    {bc : BankCircuit} (leafEnds : List Word → Ends)
+    (hbc : ∀ s, SlotStart bc s → RootInv (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
     (ok : Decision k ex a fr κ count coins)
     (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, ex.start a s → SlotStart bc s)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
-    Collision ∨ ∃ (s0 s : State) (bs : List Solana.Root.Block), bs.length = os.length ∧
-      Opens cp s0 ∧ Solana.Root.Chain s0 bs s ∧ s.hash = PanZk.Passkey.beBytes 32 t.bank ∧
-      ∃ xs : List Block, Runs b sched os xs ∧
-        ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), bs[k]? = some y → xs[k]? = some x →
-            Solana.Root.Same y (Solana.Root.block x)) ∨
-          Collision ∨
-          (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, bs[k]? = some y ∧ xs[k]? = some x ∧
-            Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
-          PanZk.Solana.Blake3.Collision) := by
-  obtain ⟨-, -, -, inv⟩ := Solana.SlotChain.open_slots_reached hbc res ok clean hst
+    ∃ log : Log, log.size = value count ∧
+      Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (SlotStart bc) log fr.state ∧
+      (Dsig.CollisionIn sha256 (slotInputs leafEnds log) ∨
+        ∃ (inner : List UInt8) (s0 s : State) (bs : List Solana.Root.Block), bs.length = os.length ∧
+          OpensWith cp inner s0 ∧ Solana.Root.Chain s0 bs s ∧ s.hash = PanZk.Passkey.beBytes 32 t.bank ∧
+          ∃ xs : List Block, Runs b sched os xs ∧
+            ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), bs[k]? = some y → xs[k]? = some x →
+                Solana.Root.Same y (Solana.Root.block x)) ∨
+              Dsig.CollisionIn sha256
+                (Solana.Root.receiptInputs inner s0 bs ++
+                  Solana.Chain.receiptInputs (finishedInner b bh) (stateOf b h) xs) ∨
+              (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, bs[k]? = some y ∧ xs[k]? = some x ∧
+                Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
+              Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs))) := by
+  obtain ⟨-, -, -, log, size, rlog, inv⟩ := Solana.SlotChain.open_slots_reached leafEnds hbc res ok clean hst
+  refine ⟨log, size, rlog, ?_⟩
   rcases inv with all | col
-  · obtain ⟨s0, s, bs, l, o, ch, hs⟩ := all cp hcp
-    exact .inr ⟨s0, s, bs, l.trans len, o, ch, hs.trans ends,
+  · obtain ⟨inner, s0, s, bs, l, o, ch, hs⟩ := all cp hcp
+    exact .inr ⟨inner, s0, s, bs, l.trans len, o, ch, hs.trans ends,
       Finality.received_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted canonical
-        noCollision discipline received fin o ch (hs.trans ends) (l.trans len)⟩
+        noCollision discipline hw received fin o ch (hs.trans ends) (l.trans len)⟩
   · exact .inl col
 
 /-- **A folded chain of whole-image slots with one certificate at its tip states Svm's
@@ -111,40 +122,48 @@ theorem chain_received_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.S
     (noFork₀ : ∀ f ∈ b.hardForks, ¬ (b.parentSlot < f.1 ∧ f.1 ≤ b.slot))
     (sig₀ : b.signatureCount < 2 ^ 64) (size₀ : b.lthash.size = 2048) (within : Within b sched os)
     {cp : Checkpoint} (trusted : cp.bank = Sha256.bytes h)
+    {ws : List Solana.AlpenglowBlock.Witness}
     {transition : Solana.Votor.Schedule → Solana.Votor.Schedule → Prop}
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
-    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition))
-    (noCollision : ¬ Solana.AlpenglowBlock.Collision20)
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition)
+    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
+    (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
         held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
         5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition) s bad)
-    {w : Solana.AlpenglowBlock.Witness} {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer}
-    {t : Solana.Votor.Target}
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
+    {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
+    {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
-    (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes held e t.slot
+    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
-    {bc : BankCircuit} (hbc : bc.Whole)
+    {bc : BankCircuit} (leafEnds : List Word → Ends)
+    (hbc : ∀ s, SlotStart bc s → BankInvAt (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
     (ok : Decision k ex a fr κ count coins)
     (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, ex.start a s → SlotStart bc s)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
-    Collision ∨ ∃ bs : List Block, bs.length = os.length ∧
-      Solana.Chain.Receipt cp bs (PanZk.Passkey.beBytes 32 t.bank) ∧
-      ∃ xs : List Block, Runs b sched os xs ∧
-        ((∀ (k : Nat) (x y : Block), xs[k]? = some x → bs[k]? = some y →
-            delta y.changes = delta x.changes) ∨
-          Collision ∨
-          ∃ k : Nat, ∃ x y : Block, xs[k]? = some x ∧ bs[k]? = some y ∧ Relation x.changes y.changes) := by
-  obtain ⟨-, -, -, inv⟩ := Solana.SlotChain.slots_reached hbc res ok clean hst
+    ∃ log : Log, log.size = value count ∧
+      Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (SlotStart bc) log fr.state ∧
+      (Dsig.CollisionIn sha256 (slotInputs leafEnds log) ∨
+        ∃ (inner : List UInt8) (s0 : State) (bs : List Block), bs.length = os.length ∧
+          Solana.Chain.ReceiptWith cp inner s0 bs (PanZk.Passkey.beBytes 32 t.bank) ∧
+          ∃ xs : List Block, Runs b sched os xs ∧
+            ((∀ (k : Nat) (x y : Block), xs[k]? = some x → bs[k]? = some y →
+                delta y.changes = delta x.changes) ∨
+              Dsig.CollisionIn sha256
+                (Solana.Chain.receiptInputs (finishedInner b bh) (stateOf b h) xs ++
+                  Solana.Chain.receiptInputs inner s0 bs) ∨
+              ∃ k : Nat, ∃ x y : Block, xs[k]? = some x ∧ bs[k]? = some y ∧ Relation x.changes y.changes)) := by
+  obtain ⟨-, -, -, log, size, rlog, inv⟩ := Solana.SlotChain.slots_reached leafEnds hbc res ok clean hst
+  refine ⟨log, size, rlog, ?_⟩
   rcases inv with all | col
-  · obtain ⟨bs, l, rc⟩ := all cp hcp
+  · obtain ⟨inner, s0, bs, l, rc⟩ := all cp hcp
     rw [ends] at rc
-    have fin' := Solana.AlpenglowBlock.run_finalizes transition (s := held.1) (changes := held.2) received
-    exact .inr ⟨bs, l.trans len, rc,
+    have fin' := Solana.AlpenglowBlock.run_finalizes transition hw (s := held.1) (changes := held.2) received
+    exact .inr ⟨inner, s0, bs, l.trans len, rc,
       Finality.finalized_is_execution run finished noFork₀ sig₀ size₀ within trusted
         (Solana.AlpenglowBlock.alpenglow_safe canonical noCollision discipline) fin
         ⟨_, fin', rc⟩ (l.trans len)⟩
@@ -196,21 +215,23 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
     (noFork₀ : ∀ f ∈ b.hardForks, ¬ (b.parentSlot < f.1 ∧ f.1 ≤ b.slot))
     (sig₀ : b.signatureCount < 2 ^ 64) (size₀ : b.lthash.size = 2048) (within : Within b sched os)
     {cp : Checkpoint} (trusted : cp.bank = Sha256.bytes h)
+    {ws : List Solana.AlpenglowBlock.Witness}
     {transition : Solana.Votor.Schedule → Solana.Votor.Schedule → Prop}
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
-    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition))
-    (noCollision : ¬ Solana.AlpenglowBlock.Collision20)
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition)
+    (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
+    (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
         held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
         5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks Solana.AlpenglowBlock.opensTarget transition) s bad)
-    {w : Solana.AlpenglowBlock.Witness} {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer}
-    {t : Solana.Votor.Target}
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
+    {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
+    {c : Solana.Votor.Certificate} {ft : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c ft = some t)
-    {e : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Evidence}
-    (fin : (Solana.Consensus.alpenglow Solana.AlpenglowBlock.opensTarget transition).Finalizes held e t.slot
+    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
-    {bc : BankCircuit} (hbc : bc.Roots)
+    {bc : BankCircuit} (leafEnds : List Word → Ends)
+    (hbc : ∀ s, SlotStart bc s → RootInv (dec s).h0 (dec s).h 1 (leafEnds s))
     (perm : List UInt64 → List UInt64) {Hd O Pf : Type} (ex : Experiment A PanZk.Zkvm.CycleBase.ι)
     (P : Pool A PanZk.Zkvm.CycleBase.ι Hd O Pf) (k : PanZk.Zkvm.CycleKeyList.KeyList PanZk.Zkvm.CycleBase.ι)
     (play : Play PanZk.Zkvm.CycleBase.ι deg) (bk : BaseKey)
@@ -232,17 +253,22 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
       (stepDigest perm) (joinDigest perm) k play κ count coins)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
-    Collision ∨ ∃ (s0 s : State) (bs : List Solana.Root.Block), bs.length = os.length ∧
-      Opens cp s0 ∧ Solana.Root.Chain s0 bs s ∧ s.hash = PanZk.Passkey.beBytes 32 t.bank ∧
-      ∃ xs : List Block, Runs b sched os xs ∧
-        ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), bs[k]? = some y → xs[k]? = some x →
-            Solana.Root.Same y (Solana.Root.block x)) ∨
-          Collision ∨
-          (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, bs[k]? = some y ∧ xs[k]? = some x ∧
-            Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
-          PanZk.Solana.Blake3.Collision) :=
+    ∃ log : Log, log.size = value count ∧
+      Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (SlotStart bc) log fr.state ∧
+      (Dsig.CollisionIn sha256 (slotInputs leafEnds log) ∨
+        ∃ (inner : List UInt8) (s0 s : State) (bs : List Solana.Root.Block), bs.length = os.length ∧
+          OpensWith cp inner s0 ∧ Solana.Root.Chain s0 bs s ∧ s.hash = PanZk.Passkey.beBytes 32 t.bank ∧
+          ∃ xs : List Block, Runs b sched os xs ∧
+            ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), bs[k]? = some y → xs[k]? = some x →
+                Solana.Root.Same y (Solana.Root.block x)) ∨
+              Dsig.CollisionIn sha256
+                (Solana.Root.receiptInputs inner s0 bs ++
+                  Solana.Chain.receiptInputs (finishedInner b bh) (stateOf b h) xs) ∨
+              (∃ k : Nat, ∃ y : Solana.Root.Block, ∃ x : Block, bs[k]? = some y ∧ xs[k]? = some x ∧
+                Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
+              Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs))) :=
   chain_received_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted canonical noCollision
-    discipline received fin hbc
+    discipline hw received fin leafEnds hbc
     (slot_residual perm ex P k play bk rec hmap good hs tr hjc hjp hjh hd z hsel hp2 hp4 hk2 hk4 h2 h4 hg hgj
       hreg hp hnostep ext closes)
     ok clean (fun _ h => h) hcp ends len

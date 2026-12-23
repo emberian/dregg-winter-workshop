@@ -1348,6 +1348,7 @@ impl CoProver for RowSimdBinExtCo {
             let mut slot_id = vec![BinExt::ZERO; n_lanes * n_slots];
             let mut frob_acc: Vec<(usize, u16, BinExt)> = Vec::new();
             let mut gf64_acc: Vec<(usize, u8, u16, BinExt)> = Vec::new();
+            let mut ranges = RangeSums::new(r_lane);
             for (i, row) in reg.rows.iter().enumerate() {
                 let ei = eq_r_i[i];
                 if ei == BinExt::ZERO || row.active_count == 0 {
@@ -1362,7 +1363,7 @@ impl CoProver for RowSimdBinExtCo {
                     for &term in &lin.terms {
                         match term.lane_ref {
                             LaneRef::Fixed(fl) => {
-                                let coeff = eg * eq_range_sum(r_lane, row.active_start, row.active_count);
+                                let coeff = eg * ranges.get(row.active_start, row.active_count);
                                 let dst = ((fl as usize) << reg.slot_vars) | (term.slot as usize);
                                 match term.gf64_word {
                                     None if term.frob == 0 => slot_id[dst] ^= coeff,
@@ -2266,6 +2267,7 @@ impl CoProver for StructuredWordCo {
             let eq_r_lane = eq_table(r_lane);
 
             let mut w_tbl = vec![BinExt::ZERO; 1usize << reg.segment_vars()];
+            let mut ranges = RangeSums::new(r_lane);
             for (i, row) in reg.rows.iter().enumerate() {
                 let ei = eq_r_i[i];
                 if ei == BinExt::ZERO || row.active_count == 0 {
@@ -2280,7 +2282,7 @@ impl CoProver for StructuredWordCo {
                     for &term in &lin.terms {
                         match term.lane_ref {
                             LaneRef::Fixed(fl) => {
-                                let coeff = eg * eq_range_sum(r_lane, row.active_start, row.active_count);
+                                let coeff = eg * ranges.get(row.active_start, row.active_count);
                                 let base = (((fl as usize) << reg.word_vars) | (term.word_idx as usize)) << BIT_VARS;
                                 for dst_bit in 0..64 {
                                     if let Some(src_bit) = term.op.src_bit(dst_bit) {
@@ -2909,6 +2911,25 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Every range of every small lane count (empty, partial, unaligned, full), asked for twice in
+    /// two orders, is the sum of the dense `eq` table's entries and the value of [`eq_range_sum`].
+    #[test]
+    fn range_sums_match_the_dense_table_on_every_range() {
+        let mut rng = SplitMix64::new(0x5241_4e47);
+        for lane_vars in 0..=5usize {
+            let r: Vec<BinExt> = (0..lane_vars).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let dense = eq_table(&r);
+            let lanes = 1usize << lane_vars;
+            let keys: Vec<(usize, usize)> = (0..=lanes).flat_map(|s| (0..=lanes - s).map(move |c| (s, c))).collect();
+            let mut ranges = RangeSums::new(&r);
+            for &(start, count) in keys.iter().chain(keys.iter().rev()) {
+                let want = dense[start..start + count].iter().fold(BinExt::ZERO, |acc, &e| acc ^ e);
+                assert_eq!(ranges.get(start, count), want, "lane_vars {lane_vars} start {start} count {count}");
+                assert_eq!(eq_range_sum(&r, start, count), want, "lane_vars {lane_vars} start {start} count {count}");
             }
         }
     }

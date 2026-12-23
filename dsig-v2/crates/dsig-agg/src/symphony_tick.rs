@@ -36,6 +36,8 @@
 //! Discharges `dsig_piop::verify`'s [`KeccakObligation`]s through `Keccak-GKR` and ring-switch
 //! HVZK openings against single-column `Fp61` WHIR commitments.
 
+use std::collections::BTreeMap;
+
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, sumcheck_queries};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, ZkSumcheckProof};
@@ -1237,6 +1239,8 @@ pub fn verify_keccak_discharge(desc: &PiopDescriptor, claims: &Claims, proof: &K
         return Err(DischargeError::ProofShape);
     }
     let mut t = discharge_transcript(claims, &keccak_tables);
+    // The parameters of each table height, derived once: a call's sides share theirs.
+    let mut seams = BTreeMap::new();
     for (k, cd) in claims.keccak.iter().zip(&proof.calls) {
         let variant = gkr_variant(k)?;
         let log_rows = k.log_rows;
@@ -1256,6 +1260,7 @@ pub fn verify_keccak_discharge(desc: &PiopDescriptor, claims: &Claims, proof: &K
         if cd.openings.len() != s.len() {
             return Err(DischargeError::ProofShape);
         }
+        let params = seams.entry(log_rows).or_insert_with(|| seam_params(log_rows)).as_ref();
         for ((side, (table, column)), opening) in s.into_iter().zip(&cd.openings) {
             let boundary = match side {
                 Boundary::Input => &inp,
@@ -1267,13 +1272,13 @@ pub fn verify_keccak_discharge(desc: &PiopDescriptor, claims: &Claims, proof: &K
             if comm.0.to_bytes() != *bytes {
                 return Err(DischargeError::CommitmentBytes(table));
             }
-            let params = seam_params(log_rows).map_err(|_| DischargeError::RingSwitchParams(table))?;
+            let params = params.map_err(|_| DischargeError::RingSwitchParams(table))?;
             let (r_p, v_p) = prime_claim(claims, (table, column))?;
             if r_p.len() != log_rows {
                 return Err(DischargeError::ProofShape);
             }
             let claim = RingSwitchClaim { r_p, v_p, r_bin: boundary.point.clone(), v_bin: boundary.value };
-            verify_keccak_hvzk_via_ring_switch(&params, &comm, side, boundary, &claim, opening, &mut t)
+            verify_keccak_hvzk_via_ring_switch(params, &comm, side, boundary, &claim, opening, &mut t)
                 .map_err(|_| DischargeError::RingSwitch { call: k.name.clone(), table })?;
         }
     }

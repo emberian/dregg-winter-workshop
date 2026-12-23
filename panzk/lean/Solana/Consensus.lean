@@ -67,7 +67,8 @@ What each hypothesis stands for, and who discharges it:
 
 namespace Solana.Consensus
 
-open Chain (Bytes Block Checkpoint Receipt Collision Relation delta chain_binds)
+open Chain (Bytes State Block Checkpoint ReceiptWith Relation delta chain_binds receiptInputs)
+open PanZk.Passkey (sha256)
 open Votor (Voter Schedule weight select ranks)
 
 set_option autoImplicit false
@@ -86,24 +87,27 @@ def Regime.Safe (r : Regime) (held : r.Held) : Prop :=
   ∀ (e e' : r.Evidence) (slot : Nat) (x y : Bytes),
     r.Finalizes held e slot x → r.Finalizes held e' slot y → x = y
 
-/-- A chain receipt from the checkpoint to a bank hash the evidence finalizes at `slot`. -/
-def Finalized (r : Regime) (held : r.Held) (cp : Checkpoint) (blocks : List Block)
-    (e : r.Evidence) (slot : Nat) : Prop :=
-  ∃ target, r.Finalizes held e slot target ∧ Receipt cp blocks target
+/-- A chain receipt from the checkpoint (opened with `inner` at `s0`) to a bank hash the
+evidence finalizes at `slot`. -/
+def Finalized (r : Regime) (held : r.Held) (cp : Checkpoint) (inner : Bytes) (s0 : State)
+    (blocks : List Block) (e : r.Evidence) (slot : Nat) : Prop :=
+  ∃ target, r.Finalizes held e slot target ∧ ReceiptWith cp inner s0 blocks target
 
 /-- **Finality binds the account changes.** Under a safe regime, two receipts finalized at one
 slot from one checkpoint, with chains of equal length, remove and add the same account images at
-every bank, unless a SHA-256 collision or a lattice relation is exhibited. -/
+every bank, unless two SHA-256 inputs hashed along the two receipts collide or a lattice relation
+is exhibited. -/
 theorem finalized_binds {r : Regime} {held : r.Held} (safe : r.Safe held) {cp : Checkpoint}
-    {bs bs' : List Block} {e e' : r.Evidence} {slot : Nat}
-    (left : Finalized r held cp bs e slot) (right : Finalized r held cp bs' e' slot)
+    {inner inner' : Bytes} {s0 s0' : State} {bs bs' : List Block} {e e' : r.Evidence} {slot : Nat}
+    (left : Finalized r held cp inner s0 bs e slot)
+    (right : Finalized r held cp inner' s0' bs' e' slot)
     (len : bs.length = bs'.length) :
     (∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' →
         delta b.changes = delta b'.changes) ∨
-      Collision ∨
+      Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ receiptInputs inner' s0' bs') ∨
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes := by
-  obtain ⟨x, fx, s0, s, o, ch, hs⟩ := left
-  obtain ⟨y, fy, s0', s', o', ch', hs'⟩ := right
+  obtain ⟨x, fx, o, s, ch, hs⟩ := left
+  obtain ⟨y, fy, o', s', ch', hs'⟩ := right
   have same := safe e e' slot x y fx fy
   subst same
   rcases chain_binds o o' ch ch' len (hs.trans hs'.symm) with ⟨_, all⟩ | c | rel

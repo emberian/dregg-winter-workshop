@@ -28,6 +28,7 @@
 use dsig_field::keccak::{digest50_to_words, turboshake256, DOMAIN_IDEAL_ORACLE};
 
 use crate::anon_pool::keccak256_hash;
+use crate::statement::single_statement_root;
 
 /// Levels of the outbox tree: `prefixSpineDepth` of the pinned circuit. `2^4` payouts per root.
 pub const SPINE_OUTBOX_DEPTH: usize = 4;
@@ -207,10 +208,7 @@ impl SpineOutboxClaim {
     /// The statements root a verified proof of this payout carries:
     /// `keccak256(1_le16 || keccak256(public_io))`.
     pub fn statements_root(&self, program_id: &[u8; 32]) -> [u8; 32] {
-        let mut buf = [0u8; 2 + 32];
-        buf[..2].copy_from_slice(&1u16.to_le_bytes());
-        buf[2..].copy_from_slice(&keccak256_hash(&self.public_io(program_id)));
-        keccak256_hash(&buf)
+        single_statement_root(&self.public_io(program_id))
     }
 }
 

@@ -371,7 +371,7 @@ fn package(word_vars: u8) -> (Handoff, Package) {
     let plan = TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128).unwrap();
     let words: Vec<GF2_64> = (0..1u64 << word_vars).map(|i| GF2_64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
     let (com, state) = commit_zoda(&plan, &words).unwrap();
-    let header = Header { instance: [8; 32], epoch: 2, seq: 41, prev_state: [1; 50], post_state: [2; 50], zoda: com.to_bytes(), inbox: 3, inbox_chain: [4; 32], exits_root: [5; 32], exits_total: 6 };
+    let header = Header { instance: [8; 32], epoch: 2, seq: 41, prev_state: [1; 50], post_state: [2; 50], zoda: com.to_bytes(), inbox: 3, inbox_chain: [4; 32], exits_root: [5; 32], exits_total: 6, tip: dsig_solana_wire::samasika::Tip::GENESIS };
     let published = digest50(b"solana-squared.published/v1", &[b"the batch"]);
     let mut t = BinTranscript::new(b"solana-squared/availability/v1");
     t.absorb_header(b"header", &header.to_bytes());
@@ -439,17 +439,19 @@ fn an_account_is_taken_under_a_certified_header() {
         p.header.post_state = state;
         (anchor, p, [&[2][..], &words].concat())
     };
+    let one_time = ask(json!("oneTimeKey")).unwrap();
     let ask_ = |(anchor, p, opening): &(Handoff, Package, Vec<u8>), address: &[u8], held: Value| {
         let sets = committee(30);
         // The sample is bound to the header: it is made again for the state.
         let p = resampled(p, &sets);
-        call(json!({ "verifyAccount": { "anchor": hex(&anchor.to_bytes()), "account": { "address": hex(address), "opening": hex(opening), "held": held } } }).to_string().as_bytes(), &p.to_bytes())
+        call(json!({ "verifyAccount": { "anchor": hex(&anchor.to_bytes()), "account": { "address": hex(address), "opening": hex(opening), "held": held }, "oneTime": one_time } }).to_string().as_bytes(), &p.to_bytes())
             .map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap())
     };
     let good = shown(under(short(&signer)));
     let a = ask_(&good, &mine, Value::Null).unwrap();
     assert_eq!((&a["lamports"], &a["tokens"], &a["nonce"], &a["mine"]), (&json!("1000"), &json!("50"), &json!("9"), &json!(true)));
     assert_eq!(ask_(&shown(under([3; 4])), &mine, Value::Null).unwrap()["mine"], false, "whoever was first there has another key");
+    assert_eq!(ask_(&shown(under(short(&un(&one_time)))), &mine, Value::Null).unwrap()["mine"], true, "the wallet's one-time keys are its own too");
     assert!(ask_(&good, &[9; 32], Value::Null).unwrap_err().contains("another account"));
     let mut richer = good.clone();
     richer.2[1 + 96 + 5 * 32 + 9] ^= 1;
@@ -686,6 +688,51 @@ fn an_exit_says_what_everybody_sees() {
     assert!(take_job().is_none());
 }
 
+/// An update of the wallet's account under its one-time keys: a payment by a link, or out to L1.
+fn update(what: Value) -> Value {
+    json!({ "update": { "nonce": "3", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": what, "slot": "4", "salt": hex(&[1; 32]) } })
+}
+
+fn link(nonce: &str) -> Value {
+    json!({ "link": { "seed": hex(&[6; 32]), "nonce": nonce, "commitment": hex(&[&[1][..], &[0; 49]].concat()) } })
+}
+
+#[test]
+fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
+    use solana2_wallet::engine::step::{Signature, sig_ok};
+    let me = me();
+    let mine = un(&ask(json!("oneTimeKey")).unwrap());
+    let opens = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap();
+    let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
+    for (what, says, payer_is_me) in [
+        (json!({ "leave": { "to": hex(&[5; 32]) } }), "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY", true),
+        (json!({ "give": link("0") }), "whoever opens the link", true),
+        (json!({ "take": link("1") }), "Receives: 0.000005 SOL", false),
+    ] {
+        let u = update(what);
+        let r = review(&u);
+        assert_eq!(r["refused"], Value::Null);
+        assert!(text_of(&r).to_lowercase().contains(&says.to_lowercase()), "{}", text_of(&r));
+        let s = sign(&u, &r["shown"]).unwrap();
+        assert_eq!(s["from"] == me["publicKey"], payer_is_me);
+        let uses = s["uses"].as_array().unwrap();
+        assert_eq!(uses.len(), s["auth"].as_array().unwrap().len());
+        for (u, a) in uses.iter().zip(s["auth"].as_array().unwrap()) {
+            let of = if u["account"] == me["publicKey"] { mine.clone() } else { assert_eq!(u["account"], opens["address"]); un(&opens["key"]) };
+            let sig = Signature::from_bytes(&un(a)).unwrap();
+            assert_eq!(sig.to_bytes(), un(a));
+            assert!(sig_ok(&word(&of), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &sig));
+        }
+        // The batch may move on while the user reads. Nothing else may.
+        let with = |at: &str, v: Value| { let mut o = u.clone(); *o.pointer_mut(at).unwrap() = v; o };
+        assert_ne!(sign(&with("/update/slot", json!("5")), &r["shown"]).unwrap()["uses"][0]["digest"], uses[0]["digest"]);
+        for (at, v) in [("/update/nonce", json!("4")), ("/update/lamports", json!("5001")), ("/update/fee", json!("8")), ("/update/commitment", json!(hex(&[2; 50])))] {
+            assert!(sign(&with(at, v), &r["shown"]).unwrap_err().contains("not the one that was shown"), "{at}");
+        }
+    }
+    assert!(review(&{ let mut o = update(json!({ "give": link("0") })); o["update"]["nonce"] = json!("1024"); o })["refused"].as_str().unwrap().contains("all its one-time keys"));
+}
+
 #[test]
 fn a_disclosure_says_what_it_says() {
     use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
@@ -757,6 +804,18 @@ fn vectors_for_the_receiver() {
     }
     vector("guarded_freeze", guarded(&me, json!("freeze")));
     vector("order", json!({ "order": { "pool": hex(&[&[4; 32][..], &[0; 18]].concat()), "asset": "7", "sell": true, "amount": "100", "least": "90", "fee": "1", "until": "500", "owner": hex(&[2; 32]), "nonce": "3" } }));
+    // Of each one-time key that signed: what it signed, the key's root, and the signature's digest.
+    let mine = ask(json!("oneTimeKey")).unwrap();
+    let other = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap()["key"].clone();
+    for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") }))] {
+        let u = update(what);
+        let s = sign(&u, &review(&u)["shown"]).unwrap();
+        let each = s["uses"].as_array().unwrap().iter().zip(s["auth"].as_array().unwrap()).map(|(u, a)| {
+            let key = if u["account"] == me["publicKey"] { &mine } else { &other };
+            format!(" {} {} {}", u["digest"].as_str().unwrap(), key.as_str().unwrap(), hex(&digest50(b"signature", &[&un(a)])))
+        });
+        lines.push(name.to_string() + &each.collect::<String>());
+    }
     lines.push(format!("message {}", hex(&m)));
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/vectors.txt");
     let made = lines.join("\n") + "\n";

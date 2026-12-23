@@ -9,8 +9,8 @@ whole check together from them.
 
 The instruction's first account holds, from byte `64` of its data, the statement and after it the proof, laid out as `Plan` says. The
 program returns when the proof is good and ends with a fault otherwise. It keeps its work in the heap and writes nothing to that account.
-Where a plan has a cut, the check is made in two calls with a state account between them, which then holds the statement that was checked
-and is closed by a third call (`twoCalls`); otherwise in one, of one account.
+Where a plan has cuts, the check is made in several calls with a state account between them, which then holds the statement that was checked
+and is closed by one more (`inCalls`); otherwise in one, of one account.
 
 **The transcript** is one digest `s`. It starts as the name of the plan and the circuit. Taking in bytes makes it `sha256(s ‖ bytes)`, and a challenge drawn with
 nothing taken in between makes it `sha256(s)`. The trees are of SHA-256 too: Solana charges it as it charges Keccak, and a prover's
@@ -52,8 +52,9 @@ def fRootPower := 18
 def fMulAdd := 19
 def fRound6 := 20
 def fMerge := 21
+def fRound4 := 22
 /-- The queries of round `i` are function `fQueries + i`. -/
-def fQueries := 22
+def fQueries := 23
 
 def heap : Nat := 0x300000000
 /-- The transcript's digest, and eight bytes more that a read of the last field may touch. -/
@@ -127,7 +128,7 @@ def frame (i : Nat) : List Insn := [mov r1 fp, addi r1 (-(24 * Int32.ofNat (i + 
 def call3 (f : Nat) (d a b : Reg × Int32) : Code :=
   .seq (.ops ([mov r1 d.1, addi r1 d.2, mov r2 a.1, addi r2 a.2, mov r3 b.1, addi r3 b.2])) (.call f)
 
-/-- `fRound3`, `fRound2`, `fRound6`: the claim at `r1` against the round polynomial `c0 + c1 x + … + cd x^d`, sent as `(c0, c2, …, cd)` at `r2`:
+/-- `fRound2`, `fRound3`, `fRound4`, `fRound6`: the claim at `r1` against the round polynomial `c0 + c1 x + … + cd x^d`, sent as `(c0, c2, …, cd)` at `r2`:
 `c1` is what makes the sum over `0` and `1` the claim. The claim becomes the value at the element at `r3`. -/
 def roundF (d : Nat) : Code :=
   let claim : Reg × Int32 := (r6, 0)
@@ -172,8 +173,8 @@ structure Build where
   next : Nat := heap + 128
   /-- Log the units left at each `mark`, which a program for measuring does. -/
   marks : Bool := false
-  /-- Where the check is cut: the pieces of code before the cut, and the heap in use there. -/
-  cut : Option (Nat × Nat) := none
+  /-- Where the check is cut: at each cut the pieces of code before it, and the heap in use there. -/
+  cuts : Array (Nat × Nat) := #[]
 
 abbrev Gen := StateM Build
 
@@ -182,8 +183,9 @@ def put (c : Code) : Gen Unit := modify fun b => { b with code := b.code.push c 
 /-- The end of a part of the check: `sol_log_compute_units_` in a program for measuring, nothing in any other. -/
 def mark : Gen Unit := do if (← get).marks then put (.ops [.callSyscall 0x52ba5096])
 
-/-- The check is cut here, if the program is one of two calls. -/
-def cutHere : Gen Unit := modify fun b => { b with cut := some (b.code.size, b.next) }
+/-- The check is cut here, if the plan says so. -/
+def cutAt (p : Plan) (c : Cut) : Gen Unit := do
+  if p.cuts.contains c then modify fun b => { b with cuts := b.cuts.push (b.code.size, b.next) }
 
 /-- Room for `n` elements of `E`. -/
 def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n })
@@ -478,7 +480,7 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
       addTo claim claim acc
       batches := batches ++ [⟨g, ood, points, rd.t, p.bound (i + 1)⟩]
       cap := next
-    if p.cut = some i then cutHere
+    cutAt p (.rows i)
   -- The table that was sent, bound at the last point.
   let finals := pr + p.roundAt p.rounds.length
   let start := p.bound p.rounds.length
@@ -536,7 +538,7 @@ def closingG (p : Plan) (s : Begun) (o : Opened) (xb weight claim : Nat) : Gen N
   put (.seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩))
   return cubes + 192 * threes
 
-/-! ## The check in two calls
+/-! ## The check in several calls
 
 The input of an instruction, as the runtime lays it out: the number of accounts, 8 bytes; each account; the length of the instruction's data,
 8 bytes; the data; the program's address. An account is a byte `255` (another value says it is an earlier account again), a byte each for
@@ -555,57 +557,62 @@ def callCopy : Code := .ops [.callSyscall 0x717cc4a3]
 /-- `sol_memset_`: the `r3` bytes at `r1` are the byte `r2`. -/
 def callFill : Code := .ops [.callSyscall 0x3770fb22]
 
-/-- Where the first call's work goes on in the second: the check `first` and then `second`, which keep nothing but the first `used` bytes of
-the heap from the one to the other; and the call that closes the account between them. The statement is `said` bytes, a multiple of 8.
+/-- The byte of data that calls part `i` of the check: `0`, `1`, `3`, `4`, … -/
+def callByte (i : Nat) : Nat := if i < 2 then i else i + 1
+
+/-- The check in parts, each a call of the program, and the call that closes the account between them. `parts` is every part but the last, each with
+the bytes of the heap in use at its end, and `last` the last one: a part keeps nothing for the next but those bytes. The statement is `said`
+bytes, a multiple of 8, and `used` is the most of the heap that is kept.
 
 **The instruction** has one byte of data, which says what the call is, and these accounts:
 
 | byte | call | accounts |
 |---|---|---|
-| `0` | the first half of the check | the statement and proof; the state account; the opener, who signs |
-| `1` | the second half | the statement and proof; the state account |
+| `0` | the first part of the check | the statement and proof; the state account; the opener, who signs |
+| `1`, `3`, `4`, … | the second part, the third, … | the statement and proof; the state account |
 | `2` | closing | the opener, who signs; the state account; the recipient, writable, who may be the opener |
 
 The state account is the program's own, writable, another account than the first, and has `stateBytes said used` bytes of data:
 
 | at | bytes | |
 |---|---|---|
-| 0 | 8 | `0` as the account is made, `1` when the first half has run, `2` when the second has too |
+| 0 | 8 | `0` as the account is made, `2` when the last part has run, and between them the byte of the call that is next |
 | 8 | 32 | `name`, the digest of the plan and the circuit |
 | 40 | 32 | the first account's address |
 | 72 | 32 | SHA-256 of the first account's data from byte `64` on: the statement and the whole proof |
 | 104 | 32 | the opener's address |
-| 136 | `said` | the statement, when the second half has run; zero before |
-| 136 + `said` | `used` | the heap at the cut |
+| 136 | `said` | the statement, when the last part has run; zero before |
+| 136 + `said` | `used` | the heap at the last cut that was reached |
 
-**The first half** takes a state account whose first word is `0` and fills it. An account made in the transaction of its first half has been
-used by nobody before. **The second half** takes one whose first word is `1`, whose name is this program's, whose address is the first account's,
-and whose digest is that of what the first account holds now. It puts the heap back, finishes the check, writes the statement and sets the
-word to `2`, so it succeeds once for each first half. Anyone may call it. **Closing** takes a state account whose first word is not `0`, at any time
-after its first half, from the opener alone. It gives all its lamports to the recipient and makes its data zero. The runtime removes an
+**The first part** takes a state account whose first word is `0` and fills it. An account made in the transaction of its first part has been
+used by nobody before. **A later part** takes one whose first word is its own byte, whose name is this program's, whose address is the first account's,
+and whose digest is that of what the first account holds now. It puts the heap back and goes on. The last part writes the statement and sets
+the word to `2`, any other saves the heap and sets it to the next part's byte, so each succeeds once for each first part. Anyone may call it. **Closing**
+takes a state account whose first word is not `0`, at any time after its first part, from the opener alone. It gives all its lamports to the
+recipient and makes its data zero. The runtime removes an
 account without lamports as the transaction ends; one that is given lamports again before that is as it was first made, with word `0`.
 
-**What a second half that succeeds says**: one run of the whole check, on the statement and the proof the first account holds now, succeeded,
+**What a last part that succeeds says**: one run of the whole check, on the statement and the proof the first account holds now, succeeded,
 or two byte strings with one SHA-256 are known. A program's account gets data that is not zero from that program only: the runtime
-gives an account to a program with its data zero. So a state account whose word is `1` was filled by a first half that returned, on a
-statement and proof of that digest. The heap is zero as a call starts, `first` writes nothing past `used`, and everything `first` and
-`second` read is the heap, the program and the first account, which lies at the same address in both calls. So `second` does what it would
-have done after `first` in one call.
+gives an account to a program with its data zero. So a state account whose word is a part's byte was filled by the part before, which returned, on a
+statement and proof of that digest. The heap is zero as a call starts, a part writes nothing past the bytes it says are in use, and everything a part
+reads is the heap, the program and the first account, which lies at the same address in every call. So each part does what it would have
+done after those before it in one call.
 
 **What a reader of a state account may conclude.** Where the owner is this program, the word is `2`, and the name is that of the circuit the reader
 expects, one run of the whole check of that circuit on the statement at byte `136` succeeded, with the same exception. The reader has to check those three
 things itself, and that the program at the owner's address is this one and stays it: whoever may replace the program may write any state. With
 any other word the account says nothing. It does not say that nobody has acted on the statement before, and the opener may close it at any time.
 
-**The bytes the digest is needed for.** `second` reads again only one thing that `first` has read: the commitment to the table after the
-round of the cut, which `first` gave to the transcript and `second` climbs its first rows to. The sum-checks' values and what the check needs
-of the statement are in the heap by then, as points, claims and the public rows' value; the rows read before the cut are there as their
-places. With that commitment alone kept, a second half would say that some proof is good. The digest says that this one is, and of which
-statement, and so the statement the second half writes is the one that was checked. -/
-def twoCalls (name : List UInt64) (said used : Nat) (first second : Code) (marked : Bool) : Code :=
+**The bytes the digest is needed for.** After a cut that follows a round's rows, a part reads again one thing that the part before has read: the
+commitment to the table after that round, which was given to the transcript and to which the next rows climb. The sum-checks' values and
+what the check needs of the statement are in the heap by then, as points, claims and the public rows' value; the rows read before the cut are there as their
+places. With that commitment alone kept, a last part would say that some proof is good. The digest says that this one is, and of which
+statement, and so the statement the last part writes is the one that was checked. -/
+def inCalls (name : List UInt64) (said used : Nat) (parts : List (Code × Nat)) (last : Code) (marked : Bool) : Code :=
   let four (f : Nat → Code) : Code := .all ((List.range 4).map f)
   -- the frame: which call, the state account's data, the digest, its slice, where the accounts are
-  let half : Int16 := -8
+  let called : Int16 := -8
   let stateData : Int16 := -16
   let digest : Int16 := -48
   let account (i : Nat) : Int16 := -88 + 8 * i16 i
@@ -627,12 +634,12 @@ def twoCalls (name : List UInt64) (said used : Nat) (first second : Code) (marke
         ⟨.ne, r7, .imm 0⟩,
       -- `r8` the length of the instruction's data, `r7` which call, `r9` the state account, then its data
       .ops [mov r8 r9, ld64 r0 r8 0], require ⟨.eq, r0, .imm 1⟩,
-      .ops [ld8 r7 r8 8], require ⟨.lt, r7, .imm 3⟩,
+      .ops [ld8 r7 r8 8], require ⟨.lt, r7, .imm (Int32.ofNat (max 3 (callByte parts.length + 1)))⟩,
       .ops [ld64 r9 fp (account 1), ld64 r1 fp (account 0)], require ⟨.ne, r9, .reg r1⟩, writable r9,
       .ops [ld64 r0 r9 80], require ⟨.eq, r0, .imm (Int32.ofNat (stateBytes said used))⟩,
       .ops [addi r9 88],
       four fun i => .seq [ld64 r0 r9 (i16 (8 * i) - 48), ld64 r1 r8 (i16 (9 + 8 * i))] (require ⟨.eq, r0, .reg r1⟩),
-      .ops [st64 fp half r7, st64 fp stateData r9] ]) <|
+      .ops [st64 fp called r7, st64 fp stateData r9] ]) <|
   .seq (.unless ⟨.ne, r7, .imm 2⟩ <| .all
     [ accounts 3, .ops [ld64 r0 r9 0], require ⟨.ne, r0, .imm 0⟩,
       .ops [ld64 r2 fp (account 0)], signer r2, four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 104 i),
@@ -642,22 +649,34 @@ def twoCalls (name : List UInt64) (said used : Nat) (first second : Code) (marke
   .unless ⟨.eq, r7, .imm 2⟩ <|
   .seq (.ops [const r0 (.ofNat statementAt), st64 fp (-64) r0, const r1 (.ofNat accountData), ld64 r0 r1 (-8), addi r0 (-64), st64 fp (-56) r0,
     mov r1 fp, addi r1 (-64), movi r2 1, mov r3 fp, addi r3 (-48)]) <| .seq callHash <|
-  .seq (.unless ⟨.ne, r7, .imm 0⟩ <| .all
-    [ accounts 3, .ops [ld64 r2 fp (account 2)], signer r2, .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 0⟩, mark, first,
-      .ops [ld64 r9 fp stateData, movi r0 1, st64 r9 0 r0, ld64 r1 fp (account 0), ld64 r2 fp (account 2)],
-      .ops (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r9 (i16 (8 + 8 * i)) r0]),
-      four fun i => .ops [ld64 r0 r1 (i16 (8 + 8 * i)), st64 r9 (i16 (40 + 8 * i)) r0, ld64 r0 fp (digest + i16 (8 * i)), st64 r9 (i16 (72 + 8 * i)) r0,
-        ld64 r0 r2 (i16 (8 + 8 * i)), st64 r9 (i16 (104 + 8 * i)) r0],
-      .ops [mov r1 r9, addi r1 (Int32.ofNat (savedAt said)), const r2 (.ofNat heap), movi r3 (Int32.ofNat used)], callCopy, mark ]) <|
-  .seq [ld64 r7 fp half] <|
-  .unless ⟨.eq, r7, .imm 0⟩ <| .all
-    [ accounts 2, .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 1⟩,
-      .all (name.zipIdx.map fun (v, i) => .seq [const r0 v] (is 8 i)),
-      .ops [ld64 r2 fp (account 0)],
-      four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 40 i),
-      four fun i => .seq [ld64 r0 fp (digest + i16 (8 * i))] (is 72 i),
-      .ops [const r1 (.ofNat heap), mov r2 r9, addi r2 (Int32.ofNat (savedAt said)), movi r3 (Int32.ofNat used)], callCopy, mark, second,
-      .ops [ld64 r9 fp stateData, movi r0 2, st64 r9 0 r0,
-        mov r1 r9, addi r1 (Int32.ofNat saidAt), const r2 (.ofNat statementAt), movi r3 (Int32.ofNat said)], callCopy ]
+  let move (toState : Bool) (count : Nat) : Code :=
+    let (saved, kept) : List Insn × List Insn :=
+      if toState then ([mov r1 r9, addi r1 (Int32.ofNat (savedAt said))], [const r2 (.ofNat heap)])
+      else ([const r1 (.ofNat heap)], [mov r2 r9, addi r2 (Int32.ofNat (savedAt said))])
+    .seq (.ops (saved ++ kept ++ [movi r3 (Int32.ofNat count)])) callCopy
+  -- What a part finds: a new account for the first, what the part before left for any other.
+  let found (i : Nat) : Code := match i with
+    | 0 => .all [accounts 3, .ops [ld64 r2 fp (account 2)], signer r2, .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm 0⟩]
+    | i + 1 => .all
+      [ accounts 2, .ops [ld64 r0 r9 0], require ⟨.eq, r0, .imm (Int32.ofNat (callByte (i + 1)))⟩,
+        .all (name.zipIdx.map fun (v, i) => .seq [const r0 v] (is 8 i)),
+        .ops [ld64 r2 fp (account 0)],
+        four fun i => .seq [ld64 r0 r2 (i16 (8 + 8 * i))] (is 40 i),
+        four fun i => .seq [ld64 r0 fp (digest + i16 (8 * i))] (is 72 i),
+        move false ((parts[i]?).map (·.2) |>.getD 0) ]
+  let word (v : Nat) : List Insn := [ld64 r9 fp stateData, movi r0 (Int32.ofNat v), st64 r9 0 r0]
+  let left (i : Nat) : Code := match parts[i]? with
+    | some (_, inUse) => .all
+      [ .ops (word (callByte (i + 1))),
+        if i = 0 then .all
+          [ .ops [ld64 r1 fp (account 0), ld64 r2 fp (account 2)],
+            .ops (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r9 (i16 (8 + 8 * i)) r0]),
+            four fun i => .ops [ld64 r0 r1 (i16 (8 + 8 * i)), st64 r9 (i16 (40 + 8 * i)) r0, ld64 r0 fp (digest + i16 (8 * i)), st64 r9 (i16 (72 + 8 * i)) r0,
+              ld64 r0 r2 (i16 (8 + 8 * i)), st64 r9 (i16 (104 + 8 * i)) r0] ]
+        else .ops [],
+        move true inUse, mark ]
+    | none => .seq (.ops (word 2 ++ [mov r1 r9, addi r1 (Int32.ofNat saidAt), const r2 (.ofNat statementAt), movi r3 (Int32.ofNat said)])) callCopy
+  .all <| (parts.map (·.1) ++ [last]).zipIdx.map fun (part, i) =>
+    .seq [ld64 r7 fp called] <| .unless ⟨.ne, r7, .imm (Int32.ofNat (callByte i))⟩ <| .all [found i, mark, part, left i]
 
 end SolanaLift.LastProof

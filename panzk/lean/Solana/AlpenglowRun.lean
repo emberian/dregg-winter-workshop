@@ -2,6 +2,7 @@
 import PanZk.Solana.Poh
 import Solana.Votor
 import Dsig.Bls12381.Pairing
+import Dsig.Prelude.CollisionIn
 
 /-!
 # Opening an Alpenglow block, as its receiver runs it
@@ -46,21 +47,20 @@ theorem leafPrefix_length : leafPrefix.length = 26 := by decide
 /-- The 20 bytes a node reads of a child. -/
 def tr (h : Bytes) : Bytes := h.take 20
 
+/-- SHA-256 truncated to its first 20 bytes. -/
+def sha20 (x : Bytes) : Bytes := tr (sha256 x)
+
 /-- `join_nodes`. -/
 def pair (l r : Bytes) : Bytes := sha256 (nodePrefix ++ tr l ++ tr r)
-
-/-- An explicit collision of SHA-256 truncated to 20 bytes. -/
-def Collision20 : Prop := ∃ x y : Bytes, x ≠ y ∧ tr (sha256 x) = tr (sha256 y)
 
 theorem sha256_length (m : Bytes) : (sha256 m).length = 32 := PanZk.Solana.Poh.sha256_length m
 
 theorem tr_length {x : Bytes} (h : 20 ≤ x.length) : (tr x).length = 20 := by
   simp [tr]; omega
 
-theorem sha_tr {x y : Bytes} (h : tr (sha256 x) = tr (sha256 y)) : x = y ∨ Collision20 := by
-  by_cases e : x = y
-  · exact .inl e
-  · exact .inr ⟨x, y, e, h⟩
+theorem sha_tr {x y : Bytes} (h : tr (sha256 x) = tr (sha256 y)) :
+    x = y ∨ Dsig.CollisionIn sha20 [x, y] :=
+  Dsig.eq_or_collisionIn_pair (H := sha20) h
 
 theorem pair_length (l r : Bytes) : (pair l r).length = 32 := sha256_length _
 
@@ -68,9 +68,12 @@ theorem pair_pre_length {l r : Bytes} (hl : 20 ≤ l.length) (hr : 20 ≤ r.leng
     (nodePrefix ++ tr l ++ tr r).length = 66 := by
   simp [nodePrefix_length, tr_length hl, tr_length hr]
 
-/-- Equal truncated parents: equal truncated children, or a collision. -/
+/-- Equal truncated parents: equal truncated children, or the two node preimages collide under
+20-byte-truncated SHA-256. -/
 theorem pair_inv {l r l' r' : Bytes} (hl : 20 ≤ l.length) (hl' : 20 ≤ l'.length)
-    (e : tr (pair l r) = tr (pair l' r')) : (tr l = tr l' ∧ tr r = tr r') ∨ Collision20 := by
+    (e : tr (pair l r) = tr (pair l' r')) :
+    (tr l = tr l' ∧ tr r = tr r') ∨
+      Dsig.CollisionIn sha20 [nodePrefix ++ tr l ++ tr r, nodePrefix ++ tr l' ++ tr r'] := by
   rcases sha_tr e with p | c
   · have len : (nodePrefix ++ tr l).length = (nodePrefix ++ tr l').length := by
       simp [tr_length hl, tr_length hl']
@@ -108,6 +111,27 @@ def foldPath : Nat → Bytes → List Bytes → Bytes
   | _, node, [] => node
   | pos, node, s :: ss => foldPath (pos / 2) (if pos % 2 = 0 then pair node s else pair s node) ss
 
+/-- Every SHA-256 input hashed while folding `node` at position `pos` up through `ps`. -/
+def foldPathInputs : Nat → Bytes → List Bytes → List Bytes
+  | _, _, [] => []
+  | pos, node, s :: ss =>
+    let pre := if pos % 2 = 0 then nodePrefix ++ tr node ++ tr s else nodePrefix ++ tr s ++ tr node
+    pre :: foldPathInputs (pos / 2) (if pos % 2 = 0 then pair node s else pair s node) ss
+
+/-- The FEC-set root of packet `p` at erasure position `pos` (empty if variant is invalid). -/
+def packetRoot (pos : Nat) (p : Packet) : Bytes :=
+  match capacity (byteAt p.header 0) with
+  | none => []
+  | some cap => foldPath pos (sha256 (leafPreimage cap p)) p.path
+
+/-- Every SHA-256 input hashed by `packet` at erasure position `pos`. -/
+def packetInputs (pos : Nat) (p : Packet) : List Bytes :=
+  match capacity (byteAt p.header 0) with
+  | none => []
+  | some cap =>
+    let leaf := leafPreimage cap p
+    leaf :: foldPathInputs pos (sha256 leaf) p.path
+
 /-- The header checks of `footer.rs::packet_root`. -/
 def Packet.ok (slot version index : Nat) (completion : Option Nat) (cap : Nat) (p : Packet) : Bool :=
   p.header.length == 24 && p.chained.length == 32 && p.path.length == 6 &&
@@ -137,6 +161,12 @@ def upLevel : List Bytes → List Bytes
   | [a] => [pair a a]
   | a :: b :: rest => pair a b :: upLevel rest
 
+/-- Every SHA-256 input hashed while computing `upLevel l`. -/
+def upLevelInputs : List Bytes → List Bytes
+  | [] => []
+  | [a] => [nodePrefix ++ tr a ++ tr a]
+  | a :: b :: rest => (nodePrefix ++ tr a ++ tr b) :: upLevelInputs rest
+
 theorem upLevel_length : ∀ l : List Bytes, (upLevel l).length = (l.length + 1) / 2
   | [] => rfl
   | [_] => by simp [upLevel]
@@ -149,9 +179,19 @@ def upRoot (l : List Bytes) : Bytes :=
 termination_by l.length
 decreasing_by rw [upLevel_length]; omega
 
+/-- Every SHA-256 input hashed while computing `upRoot l`. -/
+def upRootInputs (l : List Bytes) : List Bytes :=
+  if _h : l.length ≤ 1 then [] else upLevelInputs l ++ upRootInputs (upLevel l)
+termination_by l.length
+decreasing_by rw [upLevel_length]; omega
+
+/-- The parent leaf preimage. -/
+def linkPreimage (parentSlot : Nat) (parent : Bytes) (count : Nat) : Bytes :=
+  leBytes 8 parentSlot ++ parent ++ leBytes 4 count
+
 /-- The parent leaf. -/
 def link (parentSlot : Nat) (parent : Bytes) (count : Nat) : Bytes :=
-  sha256 (leBytes 8 parentSlot ++ parent ++ leBytes 4 count)
+  sha256 (linkPreimage parentSlot parent count)
 
 /-- `MAX_DATA_SHREDS_PER_SLOT / 32` FEC sets at most. -/
 def maxFecSets : Nat := 1024
@@ -190,6 +230,14 @@ structure Witness where
 /-- The upper tree's leaves. -/
 def leaves (w : Witness) (prev mr tk : Bytes) : List Bytes :=
   w.fecRoots ++ [prev, mr, tk, link w.parentSlot w.parent (w.fecRoots.length + 3)]
+
+/-- Every SHA-256 input hashed by `opens` on witness `w` (independent of slot, version, and BlockId). -/
+def witnessInputs (w : Witness) : List Bytes :=
+  let prev := packetRoot 31 w.before
+  let mr := packetRoot 0 w.first
+  let tk := packetRoot 0 w.tick
+  packetInputs 0 w.first ++ packetInputs 0 w.tick ++
+    (linkPreimage w.parentSlot w.parent (w.fecRoots.length + 3) :: upRootInputs (leaves w prev mr tk))
 
 /-- **`footer.rs::open`.** -/
 def opens (slot version : Nat) (block : Bytes) (w : Witness) : Option Opening :=

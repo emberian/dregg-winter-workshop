@@ -38,7 +38,7 @@ use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, e
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::wal::Wal;
 use solana_squared_node::wire::{
-    MempoolAction, PeerId, PreconfReceipt, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
+    MempoolAction, PeerId, PreconfReceipt, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
     decode_ticket_release, decode_vote, encode_blind_batch, encode_blind_cert, encode_vote,
 };
 
@@ -1104,6 +1104,60 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     assert_eq!(slashes(&s), [false, false, true].map(|ok| (tower, "slash broken promise", ok)), "once, when it lands");
     assert!(s.alerts.iter().filter(|a| a.1 == "broken_preconf").count() == 2, "once, and once more after the restart: {:?}", s.alerts);
     s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
+}
+
+// --- Leases ---
+
+/// A prover that is gone loses its job when its lease is over, however often it asks for it before; one that sends something else than a proof
+/// loses it at once. Both are passed over while others ask, and the batch goes on by the first honest one.
+#[test]
+fn a_prover_holds_a_job_no_longer_than_its_lease() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    for p in [0, 1] {
+        s.nodes.insert(PeerId::Prover(p), None);
+    }
+    let tell = |s: &mut Sim, from: PeerId, msg: WireMsg| s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from, msg });
+    let poll = |s: &mut Sim, id: u32| match &tell(s, PeerId::Prover(id), WireMsg::PollProverJob { prover_id: id }).unwrap()[..] {
+        [NodeEffect::Send { to, msg: WireMsg::ProverJobAssigned { job } }] if *to == PeerId::Prover(id) => job.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut job = None;
+    for _ in 0..600 {
+        s.run(TICK);
+        job = poll(&mut s, 9);
+        if job.is_some() {
+            break;
+        }
+    }
+    let same = |a: &ProverJob, b: &ProverJob| serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap();
+    let (job, leased) = (job.expect("a job"), s.now);
+    // The one that has it asks again and again; the lease goes on as it was.
+    while s.now < leased + 28_000 {
+        s.run(1_000);
+        assert!(same(&poll(&mut s, 9).unwrap(), &job));
+        assert!(!poll(&mut s, 8).is_some_and(|j| same(&j, &job)));
+    }
+    s.run(3_000);
+    assert!(!poll(&mut s, 9).is_some_and(|j| same(&j, &job)), "it had its lease");
+    let output = execute_prover_job(&job, c.manifest.bin_profile(), 7, false).unwrap();
+    let ProverOutput::OffchainStepBatch { job_id, seq, settled_wire_hex, .. } = &output else { panic!("a batch's proof") };
+    let bent = ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id: 8, seq: *seq, settled_wire_hex: settled_wire_hex[..settled_wire_hex.len() - 2].into() };
+    let first = |s: &mut Sim, id: u32| poll(s, id).is_some_and(|j| same(&j, &job));
+    // One that has not asked for it yet takes it, and one without a lease does not end that by sending rubbish.
+    assert!(first(&mut s, 5));
+    tell(&mut s, PeerId::Prover(6), WireMsg::SubmitProverOutput { output: bent.clone() }).unwrap_err();
+    assert!(!first(&mut s, 7));
+    // The one that has it does.
+    tell(&mut s, PeerId::Prover(5), WireMsg::SubmitProverOutput { output: bent }).unwrap_err();
+    assert!([5, 6, 9].iter().all(|p| !first(&mut s, *p)));
+    assert!(first(&mut s, 7));
+    // Nobody else speaks for a prover.
+    tell(&mut s, PeerId::Prover(6), WireMsg::PollProverJob { prover_id: 7 }).unwrap_err();
+    tell(&mut s, PeerId::Committee(1), WireMsg::SubmitProverOutput { output: output.clone() }).unwrap_err();
+
+    let asks = tell(&mut s, PeerId::Prover(7), WireMsg::SubmitProverOutput { output }).unwrap();
+    assert!(asks.iter().any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::CertifySettledBatch { .. }, .. })), "the committee is asked to sign");
 }
 
 // --- What a member that was away does not know ---

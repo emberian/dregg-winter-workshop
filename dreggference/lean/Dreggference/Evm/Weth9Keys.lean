@@ -100,12 +100,14 @@ public words with the digest of the callee claim's shape and public words. -/
 theorem transfer_called {R : SlabKey.Rels}
     (hR : ∀ i o, R keccakFCo.tag keccakFCo.params i o ↔ keccakFCo.Rel i o) [DecidableEq TxShape]
     {Hk : SlabKey.Key → Digest50} {Hr : SlabKey.Record TxShape → Digest50}
-    {reg : SlabKey.Registry TxShape} (hreg : SlabKey.Registry.Sound (txCanon R hR) Hk reg)
+    {reg : SlabKey.Registry TxShape} {keys : List SlabKey.Key}
+    (hreg : SlabKey.Registry.Sound (txCanon R hR) Hk reg keys)
     (callee : SlabKey.Claim TxShape) (hacc : reg.accepts callee = true)
-    (proved : ∃ k, Hk k = callee.key ∧ k.proves R callee.pubIo)
+    {k : SlabKey.Key} (hk : Hk k = callee.key) (hproves : k.proves R callee.pubIo)
     (rec : SlabKey.Record TxShape) (hlink : Hr rec = Hr ⟨callee.code, callee.pubIo⟩) :
-    Nonempty (Digest50.Collision Hk) ∨ Nonempty (Digest50.Collision Hr) ∨ TxRoot rec.code.acct rec.pubIo :=
-  SlabKey.call_linked hreg callee hacc proved rec hlink
+    CollisionIn Hk (k :: keys) ∨ CollisionIn Hr [rec, ⟨callee.code, callee.pubIo⟩] ∨
+      TxRoot rec.code.acct rec.pubIo :=
+  SlabKey.call_linked hreg callee hacc hk hproves rec hlink
 
 #assert_std_axioms transfer_called
 

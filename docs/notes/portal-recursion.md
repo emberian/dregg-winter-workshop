@@ -73,7 +73,7 @@ The same fixture on a subsequent run encoded 997,096 bytes. The opening object v
 | Wiring | 992 |
 | Header, shape and three absent options | 72 |
 
-The [ragged batch](../../dsig-v2/crates/dsig-slab/src/word_ops.rs) shares outer rounds already. It retains inner rounds per region. The ordinary sponge option is absent. Charge the active permutation and companion sections when evaluating checkpoint changes. The eight carried matrix groups sit outside this encoding.
+The [ragged batch](../../dsig-v2/crates/dsig-slab/src/word_ops.rs) shares its outer rounds, and since 2026-12-23 its inner rounds: the 181 inner rounds below are now those of the longest region. The ordinary sponge option is absent. Charge the active permutation and companion sections when evaluating checkpoint changes. The eight carried matrix groups sit outside this encoding.
 
 The instrumented repeat measured 998,312 bytes including 570,744 opening bytes before framing. Thirteen active regions share 29 outer rounds and have 181 inner rounds in total. The arena has thirteen hosts and one target batch, with 72,840 payload bytes and 18,840 added hiding bytes before framing. Wide calls run ten distinct link proofs grouped by record width, nine with only one target batch. Measure the cost of normalizing carried argument layouts against the extra padding and resulting slab size.
 

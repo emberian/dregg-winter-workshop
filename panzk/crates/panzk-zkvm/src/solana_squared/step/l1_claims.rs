@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 
 use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_FLOOR, CLAIMS_LEG};
 use dsig_solana_wire::claim_run::{self as l1, HEAD, IMAGE_HEAD, MAX_IMAGES, MESSAGE, Prog, RECORD, Tx};
-use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
 use super::super::evidence::{Address, Chain, Marks, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
@@ -22,7 +21,6 @@ use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::stuck::StuckProof;
 use super::{Ledger, Root, StepError, step_book, wide};
 use crate::sbpf_zk_exec::cpi::{derive_address, on_curve};
-use crate::sem_vm::SemVmStatement;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
@@ -232,8 +230,9 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
 
 /// A check L1 finished under the key with the digest `key`, as its account has it: the statement it is of. For [`rehearse`], where nobody
 /// checks a proof.
-pub fn finished(key: &Root, st: &SemVmStatement) -> Vec<u64> {
-    use machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
+#[cfg(any(test, feature = "deterministic-testing"))]
+pub fn finished(key: &Root, st: &crate::sem_vm::SemVmStatement) -> Vec<u64> {
+    use dsig_solana_wire::semvm::machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
     let mut w = vec![0; c::LEN + STATEMENT_WORDS];
     (w[c::MAGIC], w[c::PHASE]) = (CHECK_MAGIC, DONE);
     w[c::KEY..c::PHASE].copy_from_slice(key);

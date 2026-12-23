@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
 
+use super::observer::Follower;
 use super::{
     BlindCert, Common, DeskState, Digest, Effects, HEADER_BYTES, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
     keep, lane_of_hex, send, unhex, why,
@@ -34,8 +35,8 @@ pub(super) struct Seat {
     locked: BTreeMap<u64, (Digest, Vec<[u8; 32]>)>,
     /// The state before each batch, of the last ones.
     before: BTreeMap<u64, DeskState>,
-    strips: BTreeMap<u64, Strip>,
     checkpoints: u32,
+    follows: Follower,
 }
 
 impl Seat {
@@ -51,7 +52,12 @@ impl Seat {
             let s = DeskState::from_bytes(&c.env, state)?;
             before.insert(s.seq, s);
         }
-        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, strips: BTreeMap::new(), checkpoints: 0 })
+        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, follows: Follower::default() })
+    }
+
+    /// Get the published batches that did not reach this member.
+    pub(super) fn tick(&mut self, c: &Common) -> Effects {
+        self.follows.tick(c, Some(self.member.index()))
     }
 
     pub(super) fn status(&self) -> Value {
@@ -310,20 +316,20 @@ impl Seat {
 
     fn strip(&mut self, c: &mut Common, wal: &mut Wal, msg: &WireMsg) -> Result<Effects, String> {
         let s = Strip::read(msg)?;
-        if !self.strips.contains_key(&s.header.seq) {
-            c.check_strip(&s)?;
-            if let (false, Some(state)) = (self.before.contains_key(&(s.header.seq + 1)), &s.state) {
-                let state = c.state_of(&s.header, state)?;
-                self.known(wal, state)?;
-            }
-            c.follow(&s)?;
-            keep(&mut self.strips, s.header.seq, s);
+        if c.knows(s.header.seq) {
+            return Ok(vec![]);
         }
+        c.check_strip(&s)?;
+        if let (false, Some(state)) = (self.before.contains_key(&(s.header.seq + 1)), &s.state) {
+            let state = c.state_of(&s.header, state)?;
+            self.known(wal, state)?;
+        }
+        c.follow(&s)?;
         Ok(vec![])
     }
 
-    fn sample(&self, to: PeerId, seq: u64, full: bool) -> Effects {
-        let Some(s) = self.strips.get(&seq) else { return vec![] };
+    fn sample(c: &Common, to: PeerId, seq: u64, full: bool) -> Effects {
+        let Some(s) = c.shelf.as_ref().and_then(|f| f.get(seq)) else { return vec![] };
         let has_state = matches!(to, PeerId::Committee(_) | PeerId::LightClient(_)) && full;
         vec![send(to, if has_state { s.to_msg(None) } else { s.sample(full) })]
     }
@@ -343,7 +349,7 @@ impl Seat {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, &settled_wire_hex, &sequencing)
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, wal, &msg),
-            WireMsg::SampleDa { seq, include_full_data } => Ok(self.sample(from, seq, include_full_data)),
+            WireMsg::SampleDa { seq, include_full_data } => Ok(Self::sample(c, from, seq, include_full_data)),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
             WireMsg::AdmissionReply { statement_words, zolean_cert_hex } => {
                 let last = self.before.last_key_value().map(|b| b.1.admitted.clone()).unwrap_or_default();

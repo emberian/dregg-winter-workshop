@@ -1444,7 +1444,7 @@ mod tests {
         let regions = proof.regions.inner();
         eprintln!("depth2 regions={} shared_outer={} inner_rounds={} batch_bytes={}",
             regions.num_regions(), regions.outer.len(),
-            regions.inners.iter().map(Vec::len).sum::<usize>(), proof.opening.batch_byte_len());
+            regions.inner.len(), proof.opening.batch_byte_len());
         for (name, link) in proof.arena_link.iter().map(|l| ("arena", l))
             .chain(proof.exec_links.iter().map(|l| ("exec", l))) {
             let inner = link.inner();

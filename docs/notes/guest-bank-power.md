@@ -48,7 +48,7 @@ run the guest compares these two packed coefficients to the corresponding
 powers of λ, then advances to the next run.
 
 The entry and single SIMD systems require outer and inner checks.
-The ragged system has one outer check and one inner per active region.
+The ragged system has one outer check and one inner check, whatever its regions.
 A [pointer link](../../dsig-v2/crates/dsig-slab/src/pointer_link.rs)
 with h hosts, d chunks and t target parts has 1 + 2dh products, t + 2h
 claims and 3 + h + t + 1 checks before sealing: the index, two share sums,

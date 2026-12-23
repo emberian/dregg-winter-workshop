@@ -15,7 +15,7 @@ use panzk_zkvm::solana_squared::guarded_wallet::{Devices, Formula, Move, Policy,
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, check_signed};
 use panzk_zkvm::solana_squared::step::claims::{Claim, consent_digest};
-use panzk_zkvm::solana_squared::step::{Moves, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::{Delta, Digest, LegStatement, solana_key};
 use pqtr_sched::Commitment;
 
@@ -80,6 +80,36 @@ fn the_browser_wallets_signatures_are_the_receivers() {
 
     let order = Order { pool: solana_key(&[4; 32]), asset: 7, ask: Ask { sell: true, amount: 100, least: 90 }, fee: 1, until: 500 };
     of_ed25519("order", &order.signed_digest(&inst, &root(2), 3));
+}
+
+/// An account of one-time keys pays out to L1, into a link, and is paid out of one. The wallet's account is at `ed25519`, and the link's seed is `[6; 32]`.
+#[test]
+fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
+    let v = vectors();
+    let root = |b: &[u8]| short(&solana_key(&b.try_into().unwrap()));
+    let (inst, me) = (root(&[10; 32]), root(&v["ed25519"][0]));
+    let keys = Keys::new([6; 32]);
+    let link = root(ed25519_dalek::SigningKey::from_bytes(&[6; 32]).verifying_key().as_bytes());
+    let state: Root = [1, 0, 0, 0];
+    for (name, exits, legs) in [
+        ("update_leave", vec![Crossing::value(root(&[5; 32]), 5000)], vec![(me, -5007, 3)]),
+        ("update_give", vec![], vec![(me, -5007, 3), (link, 5000, 0)]),
+        ("update_take", vec![], vec![(link, -5007, 1), (me, 5000, 3)]),
+    ] {
+        let tx = tx_of(&root(&[1; 32]), &exits, legs.iter().map(|g| g.0));
+        assert_eq!(v[name].len(), 3 * legs.len(), "{name}");
+        for ((key, lamports, nonce), signed) in legs.into_iter().zip(v[name].chunks(3)) {
+            let vk = root(&signed[1]);
+            let leg = Claim::Leg { tx, key, commitment: state, moves: Moves::lamports(lamports), before: state, vk, nonce, slot: 4 };
+            let digest = leg.digest(&inst).unwrap();
+            assert_eq!(wide(&digest)[..32], signed[0][..], "{name}");
+            if key == link {
+                let s = keys.sign(nonce, &digest).unwrap();
+                assert!(vk == keys.vk() && sig_ok(&vk, nonce, &digest, &s));
+                assert_eq!(digest50_framed(b"signature", &[&s.to_bytes()])[..], signed[2][..], "{name}");
+            }
+        }
+    }
 }
 
 /// The package a page shows the wallet has two hand-offs of 513 bytes, the header, a certificate of 325, and the sample.

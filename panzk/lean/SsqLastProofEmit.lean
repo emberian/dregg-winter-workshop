@@ -1,4 +1,4 @@
-import PanZk.Zkvm.LastProofSteps
+import PanZk.Zkvm.LastProofHashing
 
 /-! `ssq-lastproof-emit <dir>`: `PanZk.Zkvm.LastProofSteps.main` on the shape of a room. -/
 

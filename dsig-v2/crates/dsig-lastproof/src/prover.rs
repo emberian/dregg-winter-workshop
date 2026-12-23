@@ -73,7 +73,7 @@ impl Plan {
     /// the wires'.
     pub fn parts(&self) -> Vec<usize> {
         let (n, k, nch) = (ROW + self.k, self.k, self.nch());
-        let checks = [6 * n + 1, 3 * k + 19, 2 * (k + 5) + 7, (nch + 1) * k + 4 * nch];
+        let checks = [6 * n + 1, 4 * k + 20, 2 * (k + 5) + 7, (nch + 1) * k + 4 * nch];
         [vec![(32 << self.rounds[0].cap) + 24], checks.map(|c| 24 * c).to_vec()].concat()
     }
     /// Where the rows read in round `i` begin in the proof, at the numbers of their draws: `SolanaLift.LastProof.Plan.roundAt i` and

@@ -38,9 +38,9 @@ namespace Solana.FoldChain
 open PanZk.Solana.Fold
 open PanZk.Solana.Blake3 (Output node chunkOutput parentOutput pieces rootOutput splitAt)
 open PanZk.Solana.BankStep (Live keyOf lamportsOf Increasing latOpt)
-open PanZk.Solana.BankSlab (Raw serialize bankHash)
+open PanZk.Solana.BankSlab (Raw serialize bankHash le64)
 open PanZk.Passkey (sha256)
-open Chain (State Block Chain Step Collision chain_nil chain_append)
+open Chain (State Block Chain Step chain_nil chain_append)
 
 set_option autoImplicit false
 
@@ -500,8 +500,42 @@ theorem work_img {s t : St} (w : WorkInv s) (act : s.active = true)
 
 /-! ## Chains of banks -/
 
+/-- `r` hashes to `h` behind the 32-byte prefix `inner`: the form of a bank hash. -/
+def OpenedAt (h inner : Bytes) (r : Raw) : Prop :=
+  inner.length = 32 ∧ h = sha256 (inner ++ serialize r)
+
+theorem OpenedAt.of_raw (inner : Bytes) (hl : inner.length = 32) (r : Raw) :
+    OpenedAt (sha256 (inner ++ serialize r)) inner r := ⟨hl, rfl⟩
+
 /-- `r` hashes to `h` behind some 32-byte prefix: the form of a bank hash. -/
 def Opened (h : Bytes) (r : Raw) : Prop := ∃ x : Bytes, x.length = 32 ∧ h = sha256 (x ++ serialize r)
+
+theorem OpenedAt.opened {h inner : Bytes} {r : Raw} (o : OpenedAt h inner r) : Opened h r :=
+  ⟨inner, o⟩
+
+/-- Boundary SHA-256 outer preimages of a bank chain: `first` opens the first bank hash (`h0`)
+and `last` is the outer preimage of the last bank hash (`h`) when the chain is nonempty. -/
+structure Ends where
+  first : Bytes
+  last : Bytes
+
+def Ends.empty : Ends := ⟨[], []⟩
+
+def Ends.close (k : Nat) (ea : Ends) (op cl : Bytes) : Ends :=
+  ⟨if k = 0 then op else ea.first, cl⟩
+
+def Ends.chain (ka kb : Nat) (ea eb : Ends) : Ends :=
+  ⟨if ka = 0 then eb.first else ea.first, if kb = 0 then ea.last else eb.last⟩
+
+/-- A chain of `k` banks from `h0` to `h` whose boundary outer preimages are `e`. -/
+def BankInvAt (h0 h : Bytes) (k : Nat) (e : Ends) : Prop :=
+  ∃ (s0 s : State) (bs : List Block), bs.length = k ∧ s0.hash = h0 ∧ Chain s0 bs s ∧ s.hash = h ∧
+    (k ≠ 0 →
+      (∃ x : Bytes, x.length = 32 ∧ e.first = x ++ serialize s0.raw ∧ h0 = sha256 e.first) ∧
+      (∃ y : Bytes, y.length = 32 ∧ e.last = y ++ serialize s.raw ∧ h = sha256 e.last))
+
+theorem BankInvAt.of_nil (h : Bytes) (e : Ends) : BankInvAt h h 0 e :=
+  ⟨⟨h, fun _ => 0⟩, ⟨h, fun _ => 0⟩, [], rfl, rfl, .nil _, rfl, fun k => absurd rfl k⟩
 
 /-- A chain of `k` banks from a bank with hash `h0` (whose vector is opened from `h0` once the
 chain is not empty) to a bank with hash `h`. -/
@@ -509,9 +543,15 @@ def BankInv (h0 h : Bytes) (k : Nat) : Prop :=
   ∃ (s0 s : State) (bs : List Block), bs.length = k ∧ s0.hash = h0 ∧ Chain s0 bs s ∧ s.hash = h ∧
     (k ≠ 0 → Opened h0 s0.raw)
 
+theorem BankInvAt.toBankInv {h0 h : Bytes} {k : Nat} {e : Ends} (inv : BankInvAt h0 h k e) :
+    BankInv h0 h k := by
+  obtain ⟨s0, s, bs, len, h0', ch, hh, op⟩ := inv
+  refine ⟨s0, s, bs, len, h0', ch, hh, fun hk => ?_⟩
+  obtain ⟨⟨x, xl, ef, hx⟩, _⟩ := op hk
+  exact ⟨x, xl, ef ▸ hx⟩
+
 theorem step_opened {p c : State} {b : Block} (st : Step p b c) : Opened c.hash c.raw :=
-  ⟨sha256 (p.hash ++ PanZk.Solana.BankSlab.le64 b.signatures ++ b.last), Chain.sha256_length _,
-    st.hash⟩
+  ⟨sha256 (p.hash ++ le64 b.signatures ++ b.last), Chain.sha256_length _, st.hash⟩
 
 theorem last_opened {s0 s : State} {bs : List Block} (h : Chain s0 bs s) (ne : bs ≠ []) :
     Opened s.hash s.raw := by
@@ -524,16 +564,31 @@ theorem state_eq {s t : State} (h : s.hash = t.hash) (r : s.raw = t.raw) : s = t
 
 /-! ## The invariant and its preservation -/
 
+/-- What every state the fold reaches satisfies, naming its chain's boundary preimages `e`. -/
+def InvAt (s : St) (e : Ends) : Prop :=
+  (s.banks = true ∧ BankInvAt s.h0 s.h s.k e) ∨ (s.banks = false ∧ WorkInv s)
+
 /-- What every state the fold reaches satisfies. -/
 def Inv (s : St) : Prop :=
   (s.banks = true ∧ BankInv s.h0 s.h s.k) ∨ (s.banks = false ∧ WorkInv s)
+
+theorem InvAt.toInv {s : St} {e : Ends} (h : InvAt s e) : Inv s :=
+  h.imp (fun ⟨hb, bi⟩ => ⟨hb, bi.toBankInv⟩) id
 
 theorem work_of {s : St} (inv : Inv s) (h : s.banks = false) : WorkInv s := by
   rcases inv with ⟨b, _⟩ | ⟨_, w⟩
   · rw [h] at b; cases b
   · exact w
 
+theorem work_ofAt {s : St} {e : Ends} (inv : InvAt s e) (h : s.banks = false) : WorkInv s :=
+  work_of inv.toInv h
+
 theorem bank_of {s : St} (inv : Inv s) (h : s.banks = true) : BankInv s.h0 s.h s.k := by
+  rcases inv with ⟨_, b⟩ | ⟨b, _⟩
+  · exact b
+  · rw [h] at b; cases b
+
+theorem bank_ofAt {s : St} {e : Ends} (inv : InvAt s e) (h : s.banks = true) : BankInvAt s.h0 s.h s.k e := by
   rcases inv with ⟨_, b⟩ | ⟨b, _⟩
   · exact b
   · rw [h] at b; cases b
@@ -542,7 +597,7 @@ theorem latOpt_some (x : Bytes) (i : Fin 1024) : latOpt (some x) i = (latticeOut
 
 theorem latOpt_none (i : Fin 1024) : latOpt none i = 0 := rfl
 
-theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
+theorem act_invAt {s t : St} {e : Ends} (inv : InvAt s e) (a : Act s t) : InvAt t e := by
   cases a with
   | begin _ h hl tb th0 th tk =>
     refine .inl ⟨tb, ⟨h, fun _ => 0⟩, ⟨h, fun _ => 0⟩, [], tk.symm, ?_, .nil _, ?_,
@@ -550,7 +605,7 @@ theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
     · exact th0.symm
     · exact th.symm
   | openChange key o nw hb ha hk ho hord =>
-    obtain ⟨cs, ok, inc, len, fst, lst, idle, _⟩ := work_of inv hb
+    obtain ⟨cs, ok, inc, len, fst, lst, idle, _⟩ := work_ofAt inv hb
     refine .inr ⟨hb, cs, ok, inc, len, fst, lst, fun h => by simp [St.resetImage] at h, fun _ => ?_⟩
     refine ⟨hk, fun g hg => ?_, by simpa [St.resetImage] using ho, fun h => by simp [St.resetImage] at h,
       fun h => by simp [St.resetImage] at h, fun h => by simp [St.resetImage] at h,
@@ -561,19 +616,19 @@ theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
     · simp only [St.resetImage, latOpt_none, Int.add_zero, Int.sub_zero]
       have := idle ha i; simpa using this
   | chunkPush c hb ha hr he hc hc' =>
-    refine .inr ⟨hb, work_img (work_of inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine .inr ⟨hb, work_img (work_ofAt inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
       (fun b ib => ⟨_, img_chunkPush ib hr he hc hc'⟩)⟩
   | chunkRoot c hb ha hr hz hc hc' =>
-    refine .inr ⟨hb, work_img (work_of inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine .inr ⟨hb, work_img (work_ofAt inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
       (fun b ib => ⟨_, img_chunkRoot ib hr hz hc hc'⟩)⟩
   | mergePush pre l r hb ha hr st pow h1 h2 =>
-    refine .inr ⟨hb, work_img (work_of inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine .inr ⟨hb, work_img (work_ofAt inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
       (fun b ib => ⟨_, img_mergePush ib hr st pow h1 h2⟩)⟩
   | mergeRoot l r hb ha hr st pow h1 h2 =>
-    refine .inr ⟨hb, work_img (work_of inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    refine .inr ⟨hb, work_img (work_ofAt inv hb) ha ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
       (fun b ib => ⟨_, img_mergeRoot ib hr st pow h1 h2⟩)⟩
   | finishOld o f ho hd =>
-    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_of inv f.work
+    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_ofAt inv f.work
     have c := cur f.active
     obtain ⟨xo, xn, so, sn, _, _, acc, b, ib⟩ := c.ghosts
     obtain ⟨live, key, ro⟩ := live_of ib f
@@ -596,7 +651,7 @@ theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
       have := (latticeOut o i).isLt
       omega
   | finishNew o f hn hd hold =>
-    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_of inv f.work
+    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_ofAt inv f.work
     have c := cur f.active
     obtain ⟨xo, xn, so, sn, hxo, _, acc, b, ib⟩ := c.ghosts
     obtain ⟨live, key, ro⟩ := live_of ib f
@@ -622,7 +677,7 @@ theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
       have := (latticeOut o i).isLt
       omega
   | close hb ha hdo hdn =>
-    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_of inv hb
+    obtain ⟨cs, ok, inc, len, fst, lst, _, cur⟩ := work_ofAt inv hb
     have c := cur ha
     obtain ⟨xo, xn, so, sn, hxo, hxn, acc, _⟩ := c.ghosts
     have gok : (G.mk s.key xo xn).Ok := by
@@ -669,12 +724,45 @@ theorem act_inv {s t : St} (inv : Inv s) (a : Act s t) : Inv t := by
       simp only [total, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil] at this ⊢
       omega
 
+/-- One Join action, naming `(openPre, closePre)` when it closes a bank (`none` for `concat` or `chain`). -/
+inductive JActAt : St → St → St → Option (Bytes × Bytes) → Prop
+  | concat (a b c : St) : a.banks = false → b.banks = false → a.active = false →
+      b.active = false → (a.n = 0 ∨ b.n = 0 ∨ a.last < b.first) → c.banks = false →
+      c.active = false → c.n = a.n + b.n → c.first = (if a.n = 0 then b.first else a.first) →
+      c.last = (if b.n = 0 then a.last else b.last) → c.acc = plus a.acc b.acc → JActAt a b c none
+  | close (a b c : St) (sig : UInt64) (last inner : Bytes) (raw : Raw) : a.banks = true →
+      b.banks = false → b.active = false → b.n ≤ 65536 → last.length = 32 →
+      inner.length = 32 → sha256 (inner ++ serialize raw) = a.h → c.banks = true →
+      c.h0 = a.h0 → c.h = bankHash a.h sig last (plus raw b.acc) → c.k = a.k + 1 →
+      JActAt a b c (some (inner ++ serialize raw,
+        sha256 (a.h ++ le64 sig ++ last) ++ serialize (plus raw b.acc)))
+  | chain (a b c : St) : a.banks = true → b.banks = true → a.h = b.h0 → c.banks = true →
+      c.h0 = a.h0 → c.h = b.h → c.k = a.k + b.k → JActAt a b c none
 
-theorem jact_inv {a b c : St} (ia : Inv a) (ib : Inv b) (j : JAct a b c) : Inv c ∨ Collision := by
+theorem JActAt.of_jact_banks {a b c : St} (j : JAct a b c) (ha : a.banks = true)
+    (hb : b.banks = true) : JActAt a b c none := by
+  cases j with
+  | concat ha' => rw [ha] at ha'; cases ha'
+  | close _ _ _ _ _ hb' => rw [hb] at hb'; cases hb'
+  | chain ha' hb' hab cb ch0 ch ck => exact .chain a b c ha' hb' hab cb ch0 ch ck
+
+/-- The boundary preimages produced by a Join action. -/
+def jactEnds (a b : St) (ea eb : Ends) : Option (Bytes × Bytes) → Ends
+  | none => if a.banks then Ends.chain a.k b.k ea eb else Ends.empty
+  | some (op, cl) => Ends.close a.k ea op cl
+
+/-- The two SHA-256 outer preimages compared by a Join action. -/
+def jactInputs (ea eb : Ends) : Option (Bytes × Bytes) → List Bytes
+  | none => [ea.last, eb.first]
+  | some (op, _) => [op, ea.last]
+
+theorem jact_inv {a b c : St} {ea eb : Ends} {cl : Option (Bytes × Bytes)}
+    (ia : InvAt a ea) (ib : InvAt b eb) (j : JActAt a b c cl) :
+    InvAt c (jactEnds a b ea eb cl) ∨ Dsig.CollisionIn sha256 (jactInputs ea eb cl) := by
   cases j with
   | concat ha hb aa ba ord cb ca cn cf cl cacc =>
-    obtain ⟨csa, oka, inca, lena, fsta, lsta, idlea, _⟩ := work_of ia ha
-    obtain ⟨csb, okb, incb, lenb, fstb, lstb, idleb, _⟩ := work_of ib hb
+    obtain ⟨csa, oka, inca, lena, fsta, lsta, idlea, _⟩ := work_ofAt ia ha
+    obtain ⟨csb, okb, incb, lenb, fstb, lstb, idleb, _⟩ := work_ofAt ib hb
     refine .inl (.inr ⟨cb, csa ++ csb, fun g hg => ?_, ?_, by simp [cn, lena, lenb], fun g hg => ?_,
       fun g hg => ?_, fun _ i => ?_, fun h => by rw [ca] at h; cases h⟩)
     · rcases List.mem_append.1 hg with hg | hg
@@ -722,8 +810,8 @@ theorem jact_inv {a b c : St} (ia : Inv a) (ib : Inv b) (j : JAct a b c) : Inv c
       have := (b.acc i).isLt
       omega
   | close sig last inner raw ha hb ba bn hlast hinner hopen cb ch0 ch ck =>
-    obtain ⟨s0, s, bs, len, h0, chain, hs, op⟩ := bank_of ia ha
-    obtain ⟨csb, okb, incb, lenb, _, _, idleb, _⟩ := work_of ib hb
+    obtain ⟨s0, s, bs, len, h0, chain, hs, op⟩ := bank_ofAt ia ha
+    obtain ⟨csb, okb, incb, lenb, _, _, idleb, _⟩ := work_ofAt ib hb
     have step : ∀ p : State, p.hash = a.h → p.raw = raw →
         Step p ⟨sig, last, csb.map toChange⟩ ⟨bankHash a.h sig last (plus raw b.acc), plus raw b.acc⟩ := by
       intro p ph pr
@@ -738,75 +826,134 @@ theorem jact_inv {a b c : St} (ia : Inv a) (ib : Inv b) (j : JAct a b c) : Inv c
       refine .inl (.inl ⟨cb, ⟨a.h0, raw⟩, ⟨bankHash a.h sig last (plus raw b.acc), plus raw b.acc⟩,
         [] ++ [⟨sig, last, csb.map toChange⟩], by simp [ck, k0],
         ch0.symm, Chain.snoc (.nil _) (step _ (h0.symm.trans hs) rfl), ch.symm, fun _ => ?_⟩)
-      refine ⟨inner, hinner, ?_⟩
-      rw [ch0, ← h0, hs]; exact hopen.symm
-    · obtain ⟨x, xl, hx⟩ := last_opened chain (by intro e; rw [e] at len; exact k0 len.symm)
-      rcases Chain.open_binds (hinner.trans xl.symm) (hopen.trans (hs.symm.trans hx)) with
-        ⟨_, r⟩ | col
+      refine ⟨⟨inner, hinner, by simp [jactEnds, Ends.close, k0], ?_⟩,
+        ⟨sha256 (a.h ++ le64 sig ++ last), Chain.sha256_length _, rfl, ?_⟩⟩
+      · simp only [jactEnds, Ends.close, k0, ↓reduceIte]
+        rw [ch0, ← h0, hs]; exact hopen.symm
+      · simp only [jactEnds, Ends.close, ch]; rfl
+    · obtain ⟨opF, ⟨x, xl, hxpre, hx⟩⟩ := op k0
+      have eq : sha256 (inner ++ serialize raw) = sha256 (x ++ serialize s.raw) := by
+        rw [hopen, hx, hxpre]
+      rcases Chain.open_binds (hinner.trans xl.symm) eq with ⟨_, r⟩ | col
       · refine .inl (.inl ⟨cb, s0, _, bs ++ [⟨sig, last, csb.map toChange⟩], by simp [len, ck],
-          h0.trans ch0.symm, Chain.snoc chain (step s hs r.symm), ch.symm, fun _ => ch0 ▸ op k0⟩)
-      · exact .inr col
+          h0.trans ch0.symm, Chain.snoc chain (step s hs r.symm), ch.symm, fun _ => ?_⟩)
+        refine ⟨?_, ⟨sha256 (a.h ++ le64 sig ++ last), Chain.sha256_length _, rfl, by simp [jactEnds, Ends.close, ch, bankHash]⟩⟩
+        obtain ⟨xf, xfl, hxfpre, hxf⟩ := opF
+        exact ⟨xf, xfl, by simp [jactEnds, Ends.close, k0, hxfpre], by simp [jactEnds, Ends.close, k0, ch0, hxf]⟩
+      · rw [← hxpre] at col
+        exact .inr col
   | chain ha hb hab cb ch0 ch ck =>
-    obtain ⟨s0, s, bs, len, h0, chainA, hs, opA⟩ := bank_of ia ha
-    obtain ⟨t0, t, bs', len', h0', chainB, ht, opB⟩ := bank_of ib hb
+    obtain ⟨s0, s, bs, len, h0, chainA, hs, opA⟩ := bank_ofAt ia ha
+    obtain ⟨t0, t, bs', len', h0', chainB, ht, opB⟩ := bank_ofAt ib hb
     by_cases kb : b.k = 0
     · have bs0 : bs' = [] := List.eq_nil_of_length_eq_zero (len'.trans kb)
       subst bs0
       have e := chain_nil chainB
       subst e
-      exact .inl (.inl ⟨cb, s0, s, bs, by simp [ck, kb, len], h0.trans ch0.symm, chainA,
-        by rw [hs, ch, ← ht, h0', hab], fun k => ch0 ▸ opA (by rw [ck, kb] at k; simpa using k)⟩)
+      refine .inl (.inl ⟨cb, s0, s, bs, by simp [ck, kb, len], h0.trans ch0.symm, chainA,
+        by rw [hs, ch, ← ht, h0', hab], fun k => ?_⟩)
+      have ka : a.k ≠ 0 := by rw [ck, kb] at k; simpa using k
+      obtain ⟨opF, opL⟩ := opA ka
+      simp only [jactEnds, ha, ↓reduceIte, Ends.chain, ka, kb, ↓reduceIte]
+      exact ⟨by rw [ch0]; exact opF, by rw [ch, ← ht, h0', ← hab]; exact opL⟩
     · by_cases ka : a.k = 0
       · have bs0 : bs = [] := List.eq_nil_of_length_eq_zero (len.trans ka)
         subst bs0
         have e := chain_nil chainA
         subst e
-        exact .inl (.inl ⟨cb, t0, t, bs', by simp [ck, ka, len'],
-          by rw [h0', ← hab, ← hs, h0, ch0], chainB, by rw [ht, ch],
-          fun _ => by rw [ch0, ← h0, hs, hab]; exact opB kb⟩)
-      · obtain ⟨x, xl, hx⟩ := last_opened chainA (by intro e; rw [e] at len; exact ka len.symm)
-        obtain ⟨y, yl, hy⟩ := opB kb
-        rcases Chain.open_binds (xl.trans yl.symm) (hx.symm.trans (hs.trans (hab.trans hy))) with
-          ⟨_, r⟩ | col
+        refine .inl (.inl ⟨cb, t0, t, bs', by simp [ck, ka, len'],
+          by rw [h0', ← hab, ← hs, h0, ch0], chainB, by rw [ht, ch], fun _ => ?_⟩)
+        obtain ⟨opF, opL⟩ := opB kb
+        simp only [jactEnds, ha, ↓reduceIte, Ends.chain, ka, kb, ↓reduceIte]
+        exact ⟨by rw [ch0, ← h0, hs, hab]; exact opF, by rw [ch]; exact opL⟩
+      · obtain ⟨opAF, ⟨x, xl, hxpre, hx⟩⟩ := opA ka
+        obtain ⟨⟨y, yl, hypre, hy⟩, opBL⟩ := opB kb
+        have eq : sha256 (x ++ serialize s.raw) = sha256 (y ++ serialize t0.raw) := by
+          rw [← hxpre, ← hypre, ← hx, ← hy, hab]
+        rcases Chain.open_binds (xl.trans yl.symm) eq with ⟨_, r⟩ | col
         · have e : s = t0 := state_eq (hs.trans (hab.trans h0'.symm)) r
           subst e
-          exact .inl (.inl ⟨cb, s0, t, bs ++ bs', by simp [ck, len, len'], h0.trans ch0.symm,
-            chain_append chainA chainB, by rw [ht, ch], fun _ => ch0 ▸ opA ka⟩)
-        · exact .inr col
+          refine .inl (.inl ⟨cb, s0, t, bs ++ bs', by simp [ck, len, len'], h0.trans ch0.symm,
+            chain_append chainA chainB, by rw [ht, ch], fun _ => ?_⟩)
+          simp only [jactEnds, ha, ↓reduceIte, Ends.chain, ka, kb, ↓reduceIte]
+          exact ⟨by rw [ch0]; exact opAF, by rw [ch]; exact opBL⟩
+        · rw [← hxpre, ← hypre] at col
+          exact .inr col
 
-theorem acts_inv {s t : St} (inv : Inv s) (h : Acts s t) : Inv t := by
+theorem acts_invAt {s t : St} {e : Ends} (inv : InvAt s e) (h : Acts s t) : InvAt t e := by
   induction h with
   | refl => exact inv
-  | cons a _ ih => exact ih (act_inv inv a)
+  | cons a _ ih => exact ih (act_invAt inv a)
 
 /-! ## The fold -/
 
-/-- **A tree of fold applications reaches only states satisfying `Inv`, or exhibits a SHA-256
-collision.** `R` and `J` are the relations a Step and a Join application register; every state
-they produce has `n` words, as every start does. The hypotheses `hR` and `hJ` are the soundness
-theorems of the fixed circuits (`stepCircuit_acts`, `joinCircuit_jact`, whose left input is a
-state of `n` words); `st` holds of the starts the registration admits: for the all-zero start by
-`inv_zero`. -/
+/-- The state words a log tree ends at. -/
+def logState : PanZk.Zkvm.CycleSound.Log → List Word
+  | .leaf s => s
+  | .step _ _ t => t
+  | .join _ _ _ t => t
+
+theorem run_logState {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop} {St : List Word → Prop}
+    {log : PanZk.Zkvm.CycleSound.Log} {fin : List Word}
+    (run : PanZk.Zkvm.CycleSound.Run R J St log fin) : logState log = fin := by
+  cases run <;> rfl
+
+/-- The boundary preimages of the chain computed by `log`. -/
+def logEnds (ends : List Word → Ends)
+    (closeOf : List Word → List Word → List Word → List Word → Option (Bytes × Bytes)) :
+    PanZk.Zkvm.CycleSound.Log → Ends
+  | .leaf s => ends s
+  | .step p _ _ => logEnds ends closeOf p
+  | .join l r x t =>
+    jactEnds (dec (logState l)) (dec (logState r))
+      (logEnds ends closeOf l) (logEnds ends closeOf r)
+      (closeOf (logState l) (logState r) x t)
+
+/-- Every SHA-256 outer preimage compared at Join seams across the tree `log`. -/
+def logInputs (ends : List Word → Ends)
+    (closeOf : List Word → List Word → List Word → List Word → Option (Bytes × Bytes)) :
+    PanZk.Zkvm.CycleSound.Log → List Bytes
+  | .leaf _ => []
+  | .step p _ _ => logInputs ends closeOf p
+  | .join l r x t =>
+    jactInputs (logEnds ends closeOf l) (logEnds ends closeOf r)
+      (closeOf (logState l) (logState r) x t) ++
+      (logInputs ends closeOf l ++ logInputs ends closeOf r)
+
+/-- **A tree of fold applications reaches only states satisfying `InvAt`, or two SHA-256 outer
+preimages compared at its joins collide.** `ends` gives each leaf start's boundary preimages,
+and `closeOf` gives each closing join's `(openPre, closePre)` pair (`none` for `concat` and
+`chain`). -/
 theorem fold_sound {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop} {n : Nat}
+    (ends : List Word → Ends)
+    (closeOf : List Word → List Word → List Word → List Word → Option (Bytes × Bytes))
     (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
-    (hJ : ∀ l r x t, l.length = n → J l r x t → JAct (dec l) (dec r) (dec t))
+    (hJ : ∀ l r x t, l.length = n → J l r x t → JActAt (dec l) (dec r) (dec t) (closeOf l r x t))
     (lenR : ∀ s x t, R s x t → t.length = n) (lenJ : ∀ l r x t, J l r x t → t.length = n)
-    {St : List Word → Prop} (st : ∀ s, St s → Inv (dec s) ∧ s.length = n)
+    {St : List Word → Prop} (st : ∀ s, St s → InvAt (dec s) (ends s) ∧ s.length = n)
     {log : PanZk.Zkvm.CycleSound.Log} {fin : List Word}
     (run : PanZk.Zkvm.CycleSound.Run R J St log fin) :
-    fin.length = n ∧ (Inv (dec fin) ∨ Collision) := by
+    fin.length = n ∧
+      (InvAt (dec fin) (logEnds ends closeOf log) ∨
+        Dsig.CollisionIn sha256 (logInputs ends closeOf log)) := by
   induction run with
   | leaf h => exact ⟨(st _ h).2, .inl (st _ h).1⟩
   | step _ rel ih =>
-    exact ⟨lenR _ _ _ rel, ih.2.elim (fun i => .inl (acts_inv i (hR _ _ _ rel))) .inr⟩
-  | join _ _ rel ihl ihr =>
+    exact ⟨lenR _ _ _ rel, ih.2.elim (fun i => .inl (acts_invAt i (hR _ _ _ rel))) .inr⟩
+  | @join l r a b x t rl rr rel ihl ihr =>
+    have ha : logState l = a := run_logState rl
+    have hb : logState r = b := run_logState rr
     refine ⟨lenJ _ _ _ _ rel, ?_⟩
-    rcases ihl.2 with a | c
-    · rcases ihr.2 with b | c
-      · exact jact_inv a b (hJ _ _ _ _ ihl.1 rel)
-      · exact .inr c
-    · exact .inr c
+    simp only [logEnds, logInputs, ha, hb]
+    rcases ihl.2 with ia | c
+    · rcases ihr.2 with ib | c
+      · rcases jact_inv ia ib (hJ _ _ _ _ ihl.1 rel) with ic | c
+        · exact .inl ic
+        · exact .inr (c.append_left _)
+      · exact .inr ((Dsig.CollisionIn.append_right _ c).append_right _)
+    · exact .inr ((c.append_left _).append_right _)
 
 /-- The start: all state words zero is a run of no changes. -/
 theorem inv_zero (w : List Word) (hz : ∀ i, w.getD i 0 = 0) : Inv (dec w) := by
@@ -819,6 +966,13 @@ theorem inv_zero (w : List Word) (hz : ∀ i, w.getD i 0 = 0) : Inv (dec w) := b
     rw [wz]; rfl
   · rw [act] at h; cases h
 
+theorem invAt_zero (w : List Word) (hz : ∀ i, w.getD i 0 = 0) (e : Ends) : InvAt (dec w) e := by
+  have wz : ∀ i, wd w i = 0 := hz
+  rcases inv_zero w hz with ⟨hb, _⟩ | ⟨hb, hw⟩
+  · have : (dec w).banks = false := by show (wd w tagAt).getLsbD 0 = false; rw [wz]; rfl
+    rw [this] at hb; cases hb
+  · exact .inr ⟨hb, hw⟩
+
 /-- **What a folded chain of banks proves.** A reached state that is a chain of `k ≥ 1` banks
 from `h0` to `h` is a `Chain.Receipt` from any checkpoint holding `h0` to `h`, of exactly
 `k` blocks. -/
@@ -829,6 +983,14 @@ theorem receipt_of {s : St} (inv : Inv s) (hb : s.banks = true) (hk : s.k ≠ 0)
   obtain ⟨x, xl, hx⟩ := op hk
   exact ⟨bs, len, s0, t, ⟨h0.trans hcp.symm, x, xl, hcp.trans hx⟩, chain, ht⟩
 
-#assert_std_axioms fold_sound receipt_of inv_zero
+theorem receiptWith_of {s : St} {e : Ends} (inv : InvAt s e) (hb : s.banks = true) (hk : s.k ≠ 0)
+    (cp : Chain.Checkpoint) (hcp : cp.bank = s.h0) :
+    ∃ (inner : Bytes) (s0 : State) (bs : List Block),
+      bs.length = s.k ∧ Chain.ReceiptWith cp inner s0 bs s.h := by
+  obtain ⟨s0, t, bs, len, h0, chain, ht, op⟩ := bank_ofAt inv hb
+  obtain ⟨⟨x, xl, ef, hx⟩, _⟩ := op hk
+  exact ⟨x, s0, bs, len, ⟨h0.trans hcp.symm, xl, hcp.trans (ef ▸ hx)⟩, t, chain, ht⟩
+
+#assert_std_axioms fold_sound receipt_of receiptWith_of inv_zero invAt_zero jact_inv
 
 end Solana.FoldChain

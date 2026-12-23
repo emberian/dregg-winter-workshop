@@ -24,7 +24,6 @@ use crate::engine::step::{short, wide};
 use crate::engine::{solana_key, NATIVE};
 use crate::intent::{KeyDesc, Pins, pinned};
 use crate::json::{Bytes, Hex, Num};
-use crate::keys;
 use crate::light;
 use crate::solana::{BUDGET, SYSTEM, base58};
 use dsig_solana_wire::claim_run::BRIDGE;
@@ -62,7 +61,7 @@ record! {
         pub lamports: Num,
         pub asset: Num,
         pub tokens: Num,
-        /// Of an account under a key: its updates so far, its state, and whether the key is this wallet's Ed25519 key.
+        /// Of an account under a key: its updates so far, its state, and whether the key is one of this wallet's.
         pub nonce: Option<Num>,
         pub commitment: Option<Hex<50>>,
         pub mine: bool,
@@ -74,7 +73,7 @@ record! {
 }
 
 impl Account {
-    pub fn verify(&self, anchor: &[u8; light::ANCHOR_BYTES], package: &[u8], me: Option<&Address>) -> Result<Shown, String> {
+    pub fn verify(&self, anchor: &[u8; light::ANCHOR_BYTES], package: &[u8], me: Option<&Address>, one_time: Option<&[u8; 32]>) -> Result<Shown, String> {
         let h = light::verify(anchor, package)?;
         let mut r = Reader(self.opening.0.get(1..).ok_or("Not an account's opening.")?);
         let rec = wind_out::account(&h.post_state.0, h.inbox.0, &mut r).ok().filter(|_| r.0.is_empty());
@@ -95,7 +94,7 @@ impl Account {
                 Ok(Shown { held: Some(held.clone()), ..if m[0] == 2 { shown(m[1], m[2], m[3]) } else { shown(m[1], NATIVE, 0) } })
             }
             5 | 6 => {
-                let mine = me.is_some_and(|a| x == short(&KeyDesc::Signer { key: Hex(*a) }.digest()));
+                let mine = me.is_some_and(|a| x == short(&KeyDesc::Signer { key: Hex(*a) }.digest())) || one_time.is_some_and(|k| x == dg(k));
                 let holds = match port[0] {
                     0 => shown(0, NATIVE, 0),
                     1 => shown(port[1], NATIVE, 0),

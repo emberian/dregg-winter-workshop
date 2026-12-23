@@ -106,17 +106,16 @@ pub(super) fn registered_leaf_word_claims(
     let gamma = squeezed(tap, first_outer + ragged.outer.len()).ok_or_else(bad)?;
     let first_inner = first_outer + ragged.outer.len() + 1;
     let systems = program.regions_batch_systems(&proof.trace_shape, true);
-    if systems.len() != ragged.inners.len() { return Err(bad()); }
+    if systems.len() != ragged.finals.len()
+        || systems.iter().map(|s| s.transparent_segment_vars()).max() != Some(ragged.inner.len()) { return Err(bad()); }
     let mut claims = Vec::new();
-    let mut inner_start = 0;
-    for (rounds, &system) in ragged.inners.iter().zip(&systems) {
+    // Every region's inner point is a prefix of the one inner point.
+    let inner: Vec<_> = (0..ragged.inner.len())
+        .map(|i| squeezed(tap, first_inner + i).ok_or_else(bad))
+        .collect::<Result<_, _>>()?;
+    for &system in &systems {
         let row = outer.get(..6 + system.transparent_row_vars()).ok_or_else(bad)?;
-        if rounds.len() != system.transparent_segment_vars() { return Err(bad()); }
-        let rho: Vec<_> = (inner_start..inner_start + rounds.len())
-            .map(|i| squeezed(tap, first_inner + i).ok_or_else(bad))
-            .collect::<Result<_, _>>()?;
-        append_word_claims(&mut claims, system, row, &rho, &side_selectors(gamma));
-        inner_start += rounds.len();
+        append_word_claims(&mut claims, system, row, &inner[..system.transparent_segment_vars()], &side_selectors(gamma));
     }
     Ok(claims)
 }
@@ -152,17 +151,17 @@ pub(super) fn build_leaf_source_descriptor(
     let selectors = side_selectors(gamma);
     let labels = regions_batch_labels(program, &proof.trace_shape);
     let systems = program.regions_batch_systems(&proof.trace_shape, true);
-    if systems.len() != ragged.inners.len() || labels.len() != systems.len() { return Err(bad()); }
-    let mut source_words = Vec::with_capacity(8 * ragged.inners.len());
+    if systems.len() != ragged.finals.len() || labels.len() != systems.len() { return Err(bad()); }
+    let mut source_words = Vec::with_capacity(8 * systems.len());
     let mut expected = Vec::new();
-    let mut segment_start = 0;
-    for ((rounds, &system), &region_ordinal) in ragged.inners.iter().zip(&systems).zip(&labels) {
+    // Every region's inner point starts at the first inner round: it is a prefix of the one inner point.
+    let segment_start = 0;
+    for (&system, &region_ordinal) in systems.iter().zip(&labels) {
         let row_vars = system.transparent_row_vars();
         let segment_vars = system.transparent_segment_vars();
-        if rounds.len() != segment_vars || outer.len() < 6 + row_vars
-            || segment_start + segment_vars > inner.len() { return Err(bad()); }
+        if outer.len() < 6 + row_vars || segment_vars > inner.len() { return Err(bad()); }
         let row = &outer[..6 + row_vars];
-        let rho = &inner[segment_start..segment_start + segment_vars];
+        let rho = &inner[..segment_vars];
         append_word_claims(&mut expected, system, row, rho, &selectors);
         let wiring = WordSystemWiringOracle::new(system).matrix_id();
         let constants = WordSystemConstOracle::new(system).matrix_id();
@@ -177,16 +176,15 @@ pub(super) fn build_leaf_source_descriptor(
             segment_start as u64, wiring_group as u64, constants_group as u64,
             wiring_source as u64, constants_source as u64,
         ]);
-        segment_start += segment_vars;
     }
-    if segment_start != inner.len() || expected != native_claims {
+    if systems.iter().map(|s| s.transparent_segment_vars()).max() != Some(inner.len()) || expected != native_claims {
         return Err(bad());
     }
     let record_words = 16 + source_words.len();
     let mut words = Vec::with_capacity(record_words);
     words.extend_from_slice(&[
         child_ordinal as u64, step.a_run_off as u64, step.a_cross_off as u64,
-        step.seal_squeeze as u64, ragged.inners.len() as u64,
+        step.seal_squeeze as u64, ragged.finals.len() as u64,
         ragged.outer.len() as u64, ragged.finals.len() as u64,
         inner.len() as u64, proof.regions.products().len() as u64,
         proof.regions.cross().len() as u64, first_outer as u64, gamma_sq as u64,
@@ -196,7 +194,7 @@ pub(super) fn build_leaf_source_descriptor(
     words.extend(source_words);
     if std::env::var_os("PANZK_FP_LEAF_SOURCE_METRICS").is_some() {
         eprintln!("fp leaf_source child={child_ordinal} outer={} finals={} inner={} regions={} selectors={} rows={:?}",
-            ragged.outer.len(), ragged.finals.len(), inner.len(), ragged.inners.len(),
+            ragged.outer.len(), ragged.finals.len(), inner.len(), ragged.finals.len(),
             selectors.len(), words[16..].chunks_exact(8).map(|r| (r[0], r[1], r[2])).collect::<Vec<_>>());
     }
     Ok(LeafSourceDescriptor { words })

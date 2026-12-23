@@ -15,7 +15,7 @@ of draws over the number of draws, and a bound `num / den` on it is `count * den
 * `isoN Δ h c`: hits that come after at least `Δ - 1` misses, with `c` misses known before the sequence. These are not
   independent from one draw to the next. `isoW` is their weight, and its sum obeys a recurrence in the state `c`
   (`min (Δ - 1)` of the misses just before). A vector `v` that the recurrence shrinks by `L` in every state (`Cert`)
-  bounds the sum by `L^n · v c` (`sumOver_isoW_le`): the count of sequences with few isolated hits is small
+  bounds the sum by `L^n · v c / m0`, `m0` below every entry (`sumOver_isoW_le`): the count of sequences with few isolated hits is small
   (`iso_tail`). `Cert` asks this at both ends of an interval for the chance of a hit, and the recurrence is linear in
   that chance.
 * `failures Ω P`: the draws of `Ω` on which `P` does not hold; a union costs the sum (`failures_forall_le`).
@@ -315,13 +315,14 @@ theorem isoW_eq (Δ : Nat) (h : α → Bool) (Y E c : Nat) (xs : List α) :
       grind
 
 /-- **A certificate for the recurrence.** With the chance of a hit anywhere in `[PL / DP, PH / DP]`, one draw from
-state `c` leaves at most `L / DP · v c` of weight, counted by `v` in the state it leads to. -/
-def Cert (Δ Y E PL PH DP L : Nat) (v : Nat → Nat) : Prop :=
-  ∀ c, c < Δ → 1 ≤ v c ∧
+state `c` leaves at most `L / DP · v c` of weight, counted by `v` in the state it leads to. `v` is in units of `m0`:
+no entry is below it. -/
+def Cert (Δ Y E PL PH DP L m0 : Nat) (v : Nat → Nat) : Prop :=
+  ∀ c, c < Δ → m0 ≤ v c ∧
     PL * ((if Δ ≤ c + 1 then Y else E) * v 0) + (DP - PL) * (E * v (nxt Δ c)) ≤ L * v c ∧
     PH * ((if Δ ≤ c + 1 then Y else E) * v 0) + (DP - PH) * (E * v (nxt Δ c)) ≤ L * v c
 
-instance (Δ Y E PL PH DP L : Nat) (v : Nat → Nat) : Decidable (Cert Δ Y E PL PH DP L v) := by
+instance (Δ Y E PL PH DP L m0 : Nat) (v : Nat → Nat) : Decidable (Cert Δ Y E PL PH DP L m0 v) := by
   unfold Cert; infer_instance
 
 /-- A weight linear in the chance of a hit is largest at an end of the interval. -/
@@ -356,11 +357,11 @@ theorem interval_le {u nh PL PH DP A B K : Nat} (hu : nh ≤ u) (lo : PL * u ≤
       _ = (nh + mh) * (PH * (B + g) + d * B) := by grind
       _ ≤ (nh + mh) * K := Nat.mul_le_mul_left _ c2
 
-/-- **The sum of the weights.** `n` draws from state `c` leave at most `(L / DP)^n · v c`. -/
-theorem sumOver_isoW_le {U : List α} {h : α → Bool} {Δ Y E PL PH DP L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (lo : PL * U.length ≤ U.countP h * DP)
+/-- **The sum of the weights.** `n` draws from state `c` leave at most `(L / DP)^n · v c / m0`. -/
+theorem sumOver_isoW_le {U : List α} {h : α → Bool} {Δ Y E PL PH DP L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (lo : PL * U.length ≤ U.countP h * DP)
     (hi : U.countP h * DP ≤ PH * U.length) (hPH : PH ≤ DP) (n : Nat) {c : Nat} (hc : c < Δ) :
-    sumOver (seqs U n) (isoW Δ h Y E c) * DP ^ n ≤ (U.length * L) ^ n * v c := by
+    sumOver (seqs U n) (isoW Δ h Y E c) * DP ^ n * m0 ≤ (U.length * L) ^ n * v c := by
   induction n generalizing c with
   | zero => simpa [seqs, isoW] using (cert c hc).1
   | succ n ih =>
@@ -382,20 +383,21 @@ theorem sumOver_isoW_le {U : List α} {h : α → Bool} {Δ Y E PL PH DP L : Nat
     generalize U.countP h = nh at *
     generalize U.length = u at *
     generalize u - nh = mh at *
-    calc (nh * (w * S0) + mh * (E * S1)) * DP ^ (n + 1)
-        = DP * (nh * w * (S0 * DP ^ n) + mh * E * (S1 * DP ^ n)) := by rw [Nat.pow_succ]; grind
+    calc (nh * (w * S0) + mh * (E * S1)) * DP ^ (n + 1) * m0
+        = DP * (nh * w * (S0 * DP ^ n * m0) + mh * E * (S1 * DP ^ n * m0)) := by rw [Nat.pow_succ]; grind
       _ ≤ DP * (nh * w * ((u * L) ^ n * v 0) + mh * E * ((u * L) ^ n * v (nxt Δ c))) :=
           Nat.mul_le_mul_left _ (Nat.add_le_add (Nat.mul_le_mul_left _ i0) (Nat.mul_le_mul_left _ i1))
       _ = (u * L) ^ n * (DP * (nh * (w * v 0) + mh * (E * v (nxt Δ c)))) := by grind
       _ ≤ (u * L) ^ n * (u * (L * v c)) := Nat.mul_le_mul_left _ key
       _ = (u * L) ^ (n + 1) * v c := by rw [Nat.pow_succ]; grind
 
-/-- **Few isolated hits are rare.** Of the sequences of `m` draws, those with fewer than `φ` isolated hits, times
-`Y^(φ-1) · E^(m-φ+1)`, are at most `(L / DP)^m · v 0`. Nothing is known before the sequence: it is read from state 0. -/
-theorem iso_tail {U : List α} {h : α → Bool} {Δ Y E PL PH DP L : Nat} {v : Nat → Nat}
-    (cert : Cert Δ Y E PL PH DP L v) (hΔ : 0 < Δ) (hYE : Y ≤ E) (lo : PL * U.length ≤ U.countP h * DP)
+/-- **Few isolated hits are rare.** Of the sequences of `m` draws, those with fewer than `φ` isolated hits are at most
+the fraction `v 0 / m0 · (L / (DP · E))^m · (E / Y)^(φ - 1)`. Nothing is known before the sequence: it is read from
+state 0. -/
+theorem iso_tail {U : List α} {h : α → Bool} {Δ Y E PL PH DP L m0 : Nat} {v : Nat → Nat}
+    (cert : Cert Δ Y E PL PH DP L m0 v) (hΔ : 0 < Δ) (hYE : Y ≤ E) (lo : PL * U.length ≤ U.countP h * DP)
     (hi : U.countP h * DP ≤ PH * U.length) (hPH : PH ≤ DP) {m φ : Nat} (hφ : 0 < φ) (hφm : φ ≤ m + 1) :
-    (seqs U m).countP (fun xs => decide (isoN Δ h 0 xs < φ)) * (Y ^ (φ - 1) * E ^ (m - (φ - 1)) * DP ^ m) ≤
+    (seqs U m).countP (fun xs => decide (isoN Δ h 0 xs < φ)) * (Y ^ (φ - 1) * E ^ (m - (φ - 1)) * DP ^ m * m0) ≤
       v 0 * L ^ m * (seqs U m).length := by
   have h1 : (seqs U m).countP (fun xs => decide (isoN Δ h 0 xs < φ)) * (Y ^ (φ - 1) * E ^ (m - (φ - 1))) ≤
       sumOver (seqs U m) (isoW Δ h Y E 0) := by
@@ -405,8 +407,8 @@ theorem iso_tail {U : List α} {h : α → Bool} {Δ Y E PL PH DP L : Nat} {v : 
     rw [isoW_eq, hl]
     exact pow_weight_le hYE (by omega) (by omega)
   have h2 := sumOver_isoW_le (Y := Y) (E := E) cert lo hi hPH m hΔ
-  rw [length_seqs, ← Nat.mul_assoc]
-  refine Nat.le_trans (Nat.mul_le_mul_right _ h1) (Nat.le_trans h2 (Nat.le_of_eq ?_))
+  rw [length_seqs, ← Nat.mul_assoc, ← Nat.mul_assoc]
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ h1)) (Nat.le_trans h2 (Nat.le_of_eq ?_))
   rw [Nat.mul_pow]; grind
 
 /-- More hits than isolated hits: the two weights multiply to at least `E^m · Y^n`. -/

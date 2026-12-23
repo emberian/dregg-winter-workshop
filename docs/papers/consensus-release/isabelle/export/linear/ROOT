@@ -1,0 +1,16 @@
+chapter Conformance
+
+(* Route M of session Consensus_Release_A (Linear_Release: the shares, the masked vector, a
+   member's sum, the batch rule) at the field of the code, p = 2^32 - 5, exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). *)
+
+session Conformance_Linear = Consensus_Release_A +
+  options [timeout = 900]
+  sessions
+    "HOL-Number_Theory"
+    "HOL-Library"
+    Pratt_Certificate
+  theories
+    Conf_Zp
+    Conf_Linear
+  export_files (in "../generated") [1] "*:code/**"

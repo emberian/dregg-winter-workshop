@@ -13,7 +13,7 @@
 //! is one its owner signed, at the pool's price, and each leg by an order is of an order in the proof.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
@@ -403,6 +403,9 @@ pub struct Book {
     makers: RefCell<Vec<(Place, u64, Key)>>,
     /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
     owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
+    /// The accounts whose legs' proofs sign their transactions, and those whose word a house's calls are ([`super::home`]).
+    signed: RefCell<BTreeSet<(Digest, Key)>>,
+    called: RefCell<BTreeSet<(Digest, Key)>>,
 }
 
 impl Book {
@@ -449,6 +452,16 @@ impl Book {
         self.add((tx, pool, asset), vec![block(ask, paid)]);
     }
 
+    /// The proof of the leg of `key` in `tx` signs the transaction.
+    pub(super) fn signs(&self, tx: Digest, key: Key) {
+        self.signed.borrow_mut().insert((tx, key));
+    }
+
+    /// A house does something in `tx` on the word of the holder of `key`.
+    pub(super) fn calls(&self, tx: Digest, key: Key) {
+        self.called.borrow_mut().insert((tx, key));
+    }
+
     /// A private child pays `lamports` for the order with the digest `order`.
     pub(super) fn owes(&self, tx: Digest, order: Root, lamports: u64) {
         *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() += 1;
@@ -486,8 +499,11 @@ impl Book {
 
     /// Check that the legs by orders are the orders of the venues' proofs, all of them, in the proofs' order (Lean `batch_fills`,
     /// `clmm_batch_fills`, `lob_batch_fills`), and that every quote is of the account its book's ring has under the maker's number.
-    /// Every order a private child pays for is delivered, once.
+    /// Every order a private child pays for is delivered, once. Whoever a house was called by signed the transaction.
     pub(super) fn settle(&self) -> Result<(), String> {
+        if !self.called.borrow().is_subset(&self.signed.borrow()) {
+            return Err("a house's call by an account that does not sign the transaction".into());
+        }
         if self.owed.borrow().values().any(|n| *n != 0) {
             return Err("a child's order that is not delivered, or not paid for".into());
         }

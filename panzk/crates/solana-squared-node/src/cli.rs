@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Zero-Kubernetes operator CLI (`solana-squared` & `solana-squared-node`):
-//! `keygen`, `node`, `l1-server`, `localnet up|status|down`, and `deploy-systemd`.
+//! The commands of `solana-squared` and `solana-squared-node`: `keygen`, `node`, `l1-server`, `localnet up|status|down`, `deploy-systemd`, and what is done by hand ([`crate::ops`]).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,7 +28,7 @@ use crate::deploy::role_config;
 use crate::l1::{associated_token_address, sealed_key_digest, vault_address};
 
 #[derive(Debug, Parser)]
-#[command(name = "solana-squared", about = "SolanaSquared production node & zero-Kubernetes cluster manager")]
+#[command(name = "solana-squared", about = "Makes, runs and looks after a SolanaSquared network")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -76,6 +75,9 @@ pub enum Commands {
         /// Slots a bond waits before its operator has it back.
         #[arg(long, default_value_t = UNBOND_SLOTS)]
         unbond_slots: u64,
+        /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
+        #[arg(long, default_value_t = SLOT_LEN)]
+        slot_len: u64,
         /// Batches the committee has keys for. The network ends there until its committee hands over.
         #[arg(long, default_value_t = MAX_SEQS)]
         max_seqs: u64,
@@ -93,6 +95,34 @@ pub enum Commands {
         role: Option<RoleKind>,
         #[arg(long)]
         gpu: bool,
+    },
+    /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It needs a key that the
+    /// sequencer's `prover_keys` names, and has no other state; stop it at any time, and its job goes to another.
+    Prove {
+        /// The sequencer, `https://…` or the near end of a tunnel to it.
+        #[arg(long)]
+        sequencer: String,
+        /// The vault's address, base58 or hex.
+        #[arg(long)]
+        vault: String,
+        /// Made if there is none; its public key is printed.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Prove on a GPU, in a build with the `vulkan` feature.
+        #[arg(long)]
+        gpu: bool,
+        /// Stop after so many seconds without a job.
+        #[arg(long)]
+        idle_s: Option<u64>,
+    },
+    /// Time the proofs of a full batch on this machine, for its committee and for L1, each checked. Nothing is sent anywhere.
+    ProveBench {
+        #[arg(long, default_value = "small")]
+        room: String,
+        #[arg(long)]
+        gpu: bool,
+        #[arg(long, default_value_t = 3)]
+        runs: u32,
     },
     /// Print the public key of a node's `onion_key_file`, for the routes of wallets; make the file if there is none.
     OnionKey {
@@ -119,18 +149,20 @@ pub enum Commands {
         #[arg(long)]
         bootstrap_keys_dir: Option<PathBuf>,
     },
-    /// Manage a zero-Docker, zero-Kubernetes multi-process local cluster with PID files and per-role logs.
+    /// A whole network on this machine: a process for each node, with its PID file and log.
     Localnet {
         #[command(subcommand)]
         action: LocalnetAction,
     },
-    /// Emit hardened `systemd` user units and an idempotent SSH/rsync rollout script from `cluster.toml`.
+    /// Write `systemd` user units and an idempotent SSH/rsync rollout script from `cluster.toml`.
     DeploySystemd {
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
         out_dir: PathBuf,
     },
+    #[command(flatten)]
+    Ops(crate::ops::Ops),
     /// Open the vault of a network that `keygen` made on its cluster, where the vault program is already: pay its keys, make its token, seal the key of its
     /// proofs, open and bond. Begun again, it goes on from what is there. Not for mainnet.
     Bootstrap {
@@ -235,7 +267,7 @@ impl From<ExecutionArg> for L1ExecutionKind {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "solana-squared-node", about = "SolanaSquared single-role production daemon")]
+#[command(name = "solana-squared-node", about = "One node of a SolanaSquared network")]
 pub struct NodeDaemonArgs {
     #[arg(long)]
     pub config: PathBuf,
@@ -247,7 +279,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, lease_slots, unbond_slots, max_seqs, name } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, lease_slots, unbond_slots, slot_len, max_seqs, name } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -263,6 +295,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 pool: !no_pool,
                 lease_slots,
                 unbond_slots,
+                slot_len,
                 max_seqs,
                 name: name.unwrap_or_else(|| NAME.into()),
                 ..KeygenOptions::new(out_dir)
@@ -280,6 +313,17 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             let manifest = NetworkManifest::load(&role_cfg.network_manifest)?;
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
         }
+        Commands::Prove { sequencer, vault, key_file, gpu, idle_s } => {
+            if !key_file.exists() {
+                write_secret_0600(&key_file, &fresh_secret()?)?;
+            }
+            let b58 = || bs58::decode(&vault).into_vec().ok().and_then(|v| v.try_into().ok());
+            let vault = crate::config::decode_hex_exact("vault", &vault).ok().or_else(b58).ok_or("--vault is no address")?;
+            let prover = crate::prove::Outside::new(&sequencer, vault, &key_file)?;
+            println!("prover {}", prover.address());
+            prover.run(gpu, idle_s.map(Duration::from_secs))
+        }
+        Commands::ProveBench { room, gpu, runs } => crate::prove::bench(&room, gpu, runs),
         Commands::OnionKey { key_file } => {
             if !key_file.exists() {
                 write_secret_0600(&key_file, &fresh_secret()?)?;
@@ -349,6 +393,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::Ops(ops) => crate::ops::run(ops),
     }
 }
 
@@ -375,6 +420,8 @@ pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 /// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
+/// Slots of L1 in one of the ledger's: a second, at Solana's 200 ms. Lean `designDelay` is four of the ledger's.
+const SLOT_LEN: u64 = 5;
 const MAX_SEQS: u64 = 256;
 const NAME: &str = "Solana² localnet";
 const WIND_SLOTS: u64 = 216_000;
@@ -417,6 +464,8 @@ pub struct KeygenOptions {
     /// Slots the operator has for the next batch, and a bond waits.
     pub lease_slots: u64,
     pub unbond_slots: u64,
+    /// Slots of L1 in one of the ledger's.
+    pub slot_len: u64,
     /// Whether a committee's network begins with a public pool, a shielded account and a faucet.
     pub pool: bool,
 }
@@ -442,6 +491,7 @@ impl KeygenOptions {
             wind_slots: WIND_SLOTS,
             lease_slots: LEASE_SLOTS,
             unbond_slots: UNBOND_SLOTS,
+            slot_len: SLOT_LEN,
             pool: true,
         }
     }
@@ -636,7 +686,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,
-        slot_len: 1,
+        slot_len: o.slot_len,
         wind_slots: o.wind_slots,
         ticket_bits: o.ticket_bits,
         max_rounds: o.max_rounds,
@@ -912,7 +962,7 @@ fn read_pid(path: &Path) -> Option<i32> {
     fs::read_to_string(path).ok()?.trim().parse().ok().filter(|p| *p > 1)
 }
 
-/// The command line of a running process; `None` when it has ended. A child of this process that ended is reaped.
+/// The command line of a running process; `None` when it has ended with all its threads. A child of this process that ended is reaped.
 fn command_line(pid: i32) -> Option<String> {
     let mut status = 0;
     // SAFETY: `status` is a valid place for the result, and a process that is no child of this one is left alone.
@@ -922,7 +972,13 @@ fn command_line(pid: i32) -> Option<String> {
     let out = Command::new("ps").args(["-ww", "-o", "stat=,args=", "-p", &pid.to_string()]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let (state, args) = text.trim().split_once(char::is_whitespace)?;
-    (!state.starts_with('Z')).then(|| args.trim().to_owned())
+    // Its first thread may have ended and others not, which still hold its files and ports.
+    (!state.starts_with('Z') || state.contains('l')).then(|| args.trim().to_owned())
+}
+
+/// Whether a process is ending: it has no command line any more, and `ps` writes its name in brackets. Its ports may still be taken.
+fn ending(args: &str) -> bool {
+    args.starts_with(['[', '('])
 }
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
@@ -1048,7 +1104,7 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
     let done = |what: String| fs::remove_file(&file).map(|()| what).map_err(|e| format!("{}: {e}", file.display()));
     match command_line(pid) {
         None => return done(format!("{name} ({pid}) had ended")),
-        Some(a) if !ours(&a, dir) => return done(format!("{name} had ended: {pid} is another program's now, and was left alone")),
+        Some(a) if !ours(&a, dir) && !ending(&a) => return done(format!("{name} had ended: {pid} is another program's now, and was left alone")),
         Some(_) => {}
     }
     // SAFETY: a plain system call. The process leads its own group, which `spawn` made, and was just seen to be one of this localnet's.
@@ -1058,7 +1114,7 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
     }
     let gone = |within: Duration| {
         let begun = Instant::now();
-        while command_line(pid).is_some_and(|a| ours(&a, dir)) {
+        while command_line(pid).is_some_and(|a| ours(&a, dir) || ending(&a)) {
             if begun.elapsed() > within {
                 return false;
             }

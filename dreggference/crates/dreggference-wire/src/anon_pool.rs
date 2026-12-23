@@ -32,6 +32,9 @@ use alloc::boxed::Box;
 #[cfg(test)]
 use dsig_field::keccak::keccak256;
 
+use crate::blake3_const;
+use crate::statement::{encode_public_io_words, single_statement_root};
+
 use crate::pool_spend::{quad_node_hash, POOL_QUAD_DEPTH, POOL_QUAD_ZERO_HASHES};
 use crate::tab_escrow::PoolTabTerms;
 
@@ -133,101 +136,8 @@ pub const ZK_PHASE_FROZEN: u8 = 1;
 /// Phase of a stage whose proof verified.
 pub const ZK_PHASE_VERIFIED: u8 = 3;
 
-// ---------------------------------------------------------------------------
-// Zero-dependency `#![no_std]` BLAKE3 single-block compression (`0x0b` / `0x1b`)
-// ---------------------------------------------------------------------------
-
-const BLAKE3_IV: [u32; 8] = [
-    0x6A09_E667,
-    0xBB67_AE85,
-    0x3C6E_F372,
-    0xA54F_F53A,
-    0x510E_527F,
-    0x9B05_688C,
-    0x1F83_D9AB,
-    0x5BE0_CD19,
-];
-const BLAKE3_MSG_SCHEDULE: [[usize; 16]; 7] = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
-    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
-    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
-    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
-    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
-    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
-];
-const BLAKE3_ROOT_SINGLE_FLAGS: u32 = 0x0b; // CHUNK_START | CHUNK_END | ROOT
-const BLAKE3_KEYED_ROOT_SINGLE_FLAGS: u32 = 0x1b; // CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
-
-#[inline(always)]
-const fn blake3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
-    s[d] = (s[d] ^ s[a]).rotate_right(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_right(12);
-    s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
-    s[d] = (s[d] ^ s[a]).rotate_right(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_right(7);
-}
-
-#[inline(always)]
-const fn blake3_round_sched(s: &mut [u32; 16], m: &[u32; 16], sched: &[usize; 16]) {
-    blake3_g(s, 0, 4, 8, 12, m[sched[0]], m[sched[1]]);
-    blake3_g(s, 1, 5, 9, 13, m[sched[2]], m[sched[3]]);
-    blake3_g(s, 2, 6, 10, 14, m[sched[4]], m[sched[5]]);
-    blake3_g(s, 3, 7, 11, 15, m[sched[6]], m[sched[7]]);
-    blake3_g(s, 0, 5, 10, 15, m[sched[8]], m[sched[9]]);
-    blake3_g(s, 1, 6, 11, 12, m[sched[10]], m[sched[11]]);
-    blake3_g(s, 2, 7, 8, 13, m[sched[12]], m[sched[13]]);
-    blake3_g(s, 3, 4, 9, 14, m[sched[14]], m[sched[15]]);
-}
-
-#[inline(never)]
-const fn blake3_compress_words(
-    cv: &[u32; 8],
-    m: [u32; 16],
-    block_len: u32,
-    flags: u32,
-) -> [u8; 32] {
-    let mut s = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        BLAKE3_IV[0],
-        BLAKE3_IV[1],
-        BLAKE3_IV[2],
-        BLAKE3_IV[3],
-        0,
-        0,
-        block_len,
-        flags,
-    ];
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[0]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[1]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[2]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[3]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[4]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[5]);
-    blake3_round_sched(&mut s, &m, &BLAKE3_MSG_SCHEDULE[6]);
-    let mut out = [0u8; 32];
-    let mut i = 0usize;
-    while i < 8 {
-        let w = (s[i] ^ s[i.wrapping_add(8)]).to_le_bytes();
-        let off = i << 2;
-        out[off] = w[0];
-        out[off.wrapping_add(1)] = w[1];
-        out[off.wrapping_add(2)] = w[2];
-        out[off.wrapping_add(3)] = w[3];
-        i = i.wrapping_add(1);
-    }
-    out
-}
+const BLAKE3_ROOT_SINGLE_FLAGS: u32 = blake3_const::CHUNK_START | blake3_const::CHUNK_END | blake3_const::ROOT;
+const BLAKE3_KEYED_ROOT_SINGLE_FLAGS: u32 = BLAKE3_ROOT_SINGLE_FLAGS | blake3_const::KEYED_HASH;
 
 const fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> [u8; 32] {
     debug_assert!(msg.len() <= 64);
@@ -237,48 +147,19 @@ const fn blake3_compress_single_block(cv: &[u32; 8], msg: &[u8], flags: u32) -> 
         padded[i] = msg[i];
         i = i.wrapping_add(1);
     }
-    let mut m = [0u32; 16];
-    i = 0;
-    while i < 16 {
-        let off = i << 2;
-        m[i] = u32::from_le_bytes([
-            padded[off],
-            padded[off.wrapping_add(1)],
-            padded[off.wrapping_add(2)],
-            padded[off.wrapping_add(3)],
-        ]);
-        i = i.wrapping_add(1);
-    }
-    blake3_compress_words(cv, m, msg.len() as u32, flags)
-}
-
-const fn bytes32_to_cv(key: &[u8; 32]) -> [u32; 8] {
-    let mut cv = [0u32; 8];
-    let mut i = 0usize;
-    while i < 8 {
-        let off = i << 2;
-        cv[i] = u32::from_le_bytes([
-            key[off],
-            key[off.wrapping_add(1)],
-            key[off.wrapping_add(2)],
-            key[off.wrapping_add(3)],
-        ]);
-        i = i.wrapping_add(1);
-    }
-    cv
+    blake3_const::bytes_of(&blake3_const::compress(cv, &blake3_const::words_of(&padded), msg.len() as u32, flags))
 }
 
 /// Compile-time precomputed keyed-BLAKE3 chaining value for `POOL_SPEND_NONCE_DOMAIN`,
 /// halving runtime BLAKE3 compression cost on SBF during `OPEN_ANON_POOL_TAB`.
-const POOL_SPEND_NONCE_CV: [u32; 8] = bytes32_to_cv(&blake3_compress_single_block(
-    &BLAKE3_IV,
+const POOL_SPEND_NONCE_CV: [u32; 8] = blake3_const::words_of(&blake3_compress_single_block(
+    &blake3_const::IV,
     POOL_SPEND_NONCE_DOMAIN,
     BLAKE3_ROOT_SINGLE_FLAGS,
 ));
 
 fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let cv = bytes32_to_cv(key);
-    blake3_compress_single_block(&cv, msg, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
+    blake3_compress_single_block(&blake3_const::words_of(key), msg, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
 }
 
 /// Canonical `#![no_std]` single-spend `ticket_nonce` for `pool_id`:
@@ -287,18 +168,8 @@ fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
 /// Bit-identical to `panzk_passkey::statement::spend_ticket_nonce`.
 pub fn spend_ticket_nonce(pool_id: &[u8; 32]) -> [u8; 32] {
     let mut m = [0u32; 16];
-    let mut i = 0usize;
-    while i < 8 {
-        let off = i << 2;
-        m[i] = u32::from_le_bytes([
-            pool_id[off],
-            pool_id[off.wrapping_add(1)],
-            pool_id[off.wrapping_add(2)],
-            pool_id[off.wrapping_add(3)],
-        ]);
-        i = i.wrapping_add(1);
-    }
-    blake3_compress_words(&POOL_SPEND_NONCE_CV, m, 64, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
+    m[..8].copy_from_slice(&blake3_const::words_of::<8>(pool_id));
+    blake3_const::bytes_of(&blake3_const::compress(&POOL_SPEND_NONCE_CV, &m, 64, BLAKE3_KEYED_ROOT_SINGLE_FLAGS))
 }
 
 /// Canonical `#![no_std]` channel re-delegation `ticket_nonce` for `(pool_id, channel_pda, epoch)`:
@@ -314,7 +185,7 @@ pub fn redelegation_ticket_nonce(
     let mut key_pre = [0u8; 54]; // 22 + 32
     key_pre[..22].copy_from_slice(POOL_REDELEGATE_NONCE_DOMAIN);
     key_pre[22..54].copy_from_slice(pool_id);
-    let key = blake3_compress_single_block(&BLAKE3_IV, &key_pre, BLAKE3_ROOT_SINGLE_FLAGS);
+    let key = blake3_compress_single_block(&blake3_const::IV, &key_pre, BLAKE3_ROOT_SINGLE_FLAGS);
     let mut body = [0u8; 40];
     body[..32].copy_from_slice(channel_pda);
     body[32..40].copy_from_slice(&epoch.to_le_bytes());
@@ -435,7 +306,7 @@ impl PoolOpenClaim {
 
     /// The verifier's canonical public-I/O block for [`Self::spend_public_words`].
     pub fn spend_public_io(&self, program_id: &[u8; 32]) -> [u8; POOL_SPEND_PUB_IO_BYTES] {
-        zk_public_io(&self.spend_public_words(program_id))
+        encode_public_io_words(&self.spend_public_words(program_id))
     }
 
     /// The verifier's statements root of the single-statement batch holding this claim:
@@ -458,26 +329,11 @@ pub fn zk_public_words(root: &[u8; 32], nullifier: &[u8; 32], binding: &[u8; 32]
     out
 }
 
-/// The verifier's canonical public-I/O block for `words`:
-/// `count_le16 || (word_index_le16 || value_le64) * 12`.
-pub fn zk_public_io(words: &[u64; POOL_SPEND_PUB_WORDS]) -> [u8; POOL_SPEND_PUB_IO_BYTES] {
-    let mut out = [0u8; POOL_SPEND_PUB_IO_BYTES];
-    out[..2].copy_from_slice(&(POOL_SPEND_PUB_WORDS as u16).to_le_bytes());
-    for (i, w) in words.iter().enumerate() {
-        let at = 2 + 10 * i;
-        out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
-        out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
 /// The verifier's statements root of the single-statement batch over [`zk_public_words`]:
 /// `keccak256(1_le16 || keccak256(public_io))`.
 pub fn zk_statements_root(root: &[u8; 32], nullifier: &[u8; 32], binding: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 2 + 32];
-    buf[..2].copy_from_slice(&1u16.to_le_bytes());
-    buf[2..].copy_from_slice(&keccak256_hash(&zk_public_io(&zk_public_words(root, nullifier, binding))));
-    keccak256_hash(&buf)
+    let io: [u8; POOL_SPEND_PUB_IO_BYTES] = encode_public_io_words(&zk_public_words(root, nullifier, binding));
+    single_statement_root(&io)
 }
 
 /// The zero-knowledge spend gate a pool vault pins at `INIT_ANON_POOL`, immutable afterwards.

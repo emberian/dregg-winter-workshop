@@ -20,6 +20,7 @@ pub use hfhss_wire::erasure;
 pub use hfhss_wire::pouw;
 
 pub mod anon_pool;
+mod blake3_const;
 #[cfg(feature = "evm-proof")]
 pub mod cohort;
 pub mod coreceipt_flash;
@@ -55,6 +56,7 @@ pub mod scan_slash;
 pub mod service_offer;
 pub mod spine_outbox;
 pub mod spine_vault;
+pub mod statement;
 pub mod tab_escrow;
 pub mod zku1_sub;
 

@@ -86,7 +86,7 @@ fn silhouette(p: &SemVmZkProof) -> Vec<usize> {
         p.wiring.inner().byte_len(),
         p.opening.batch_byte_len(),
     ];
-    s.extend(p.regions.inner().inners.iter().map(Vec::len));
+    s.push(p.regions.inner().inner.len());
     for l in p.exec_links.iter().chain(&p.arena_link).chain(&p.hash_link) {
         s.extend([l.inner().byte_len(), l.added_bytes(), l.inner().t_vals.len(), l.inner().index_rounds.len()]);
     }

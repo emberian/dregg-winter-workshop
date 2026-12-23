@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Which node this page reads, and what to do when there is none.
 import { Show, createSignal } from "solid-js";
-import { type Chain, LOCAL } from "../chain";
+import { type Chain, HOME, LOCAL } from "../chain";
 import { said } from "../format";
 import { Copy, Facts, Panel, type Fact } from "../ui";
 
@@ -25,7 +25,7 @@ export function Offline(p: { chain: Chain }) {
     <h1>No ledger to show</h1>
     <p class="banner" role="alert">{why()} <span class="mono">{p.chain.url()}</span></p>
     <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Pin the network that is there now</button></p></Show>
-    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Start /></div>
+    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="It may come back"><p class="empty">The network behind this page is an experiment that one operator runs. If it stays away, there is nothing you can do from here.</p></Panel>}><Start /></Show></div>
   </Show>;
 }
 

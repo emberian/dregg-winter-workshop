@@ -4,10 +4,11 @@
 use std::sync::LazyLock;
 
 use crate::gf64::GF2_64 as K;
-use crate::merkle::{BinDigest, BinMerkleTree, root_from_opening_with};
+use crate::merkle::{BinDigest, BinMerkleTree};
 use crate::pcs::{Subspaces, bit_reverse, prefix};
 use dsig_field::{
     keccak::{keccak_f_batch, keccak256},
+    merkle::octopus_root_from_opening,
     par,
 };
 
@@ -192,7 +193,7 @@ pub(super) fn verify(
         })
         .collect();
     // Also enforces a nonempty, strictly increasing index set and exact sibling count.
-    root_from_opening_with(HEIGHT, &leaves, siblings, |level, index, left, right| {
+    octopus_root_from_opening(HEIGHT, &leaves, siblings, |level, index, left, right| {
         hash_pair(level, index, [*left, *right].as_flattened())
     }) == Some(*root)
 }

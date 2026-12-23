@@ -361,8 +361,8 @@ theorem span_goes_on {p : Params} {t n : Tip} {least m : Nat} (h : t.span p leas
 keep the density of a chain that never paused. -/
 #tooth tooth_a_named_minimum :
     let p := ssqParams
-    let s := [64 * 70, 64 * 80].foldl (stepDensity p) (genesis p .zero .zero .zero)
-    let s' := stepDensity p s (64 * 200)
+    let s := [p.subWindowSlots * 27, p.subWindowSlots * 37].foldl (stepDensity p) (genesis p .zero .zero .zero)
+    let s' := stepDensity p s (p.subWindowSlots * 157)
     s.tip.span p s.minWindowDensity s'.tip = some 0 ∧ s.minWindowDensity = 1 := by
   decide
 
@@ -371,8 +371,8 @@ two batches of one block each. -/
 #tooth tooth_a_hidden_block :
     let p := ssqParams
     let s := genesis p .zero .zero .zero
-    let a := stepDensity p s 100
-    let b := stepDensity p a 5000
+    let a := stepDensity p s (p.subWindowSlots + 36)
+    let b := stepDensity p a (p.subWindowSlots * 78 + 8)
     s.tip.span p s.minWindowDensity b.tip = none ∧ s.tip.span p s.minWindowDensity a.tip = some a.minWindowDensity ∧
       a.tip.span p a.minWindowDensity b.tip = some b.minWindowDensity := by
   decide

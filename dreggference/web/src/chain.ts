@@ -13,7 +13,8 @@ import walletModule from "./wasm/wallet.wasm?url";
 
 /** Where `solana-squared localnet up` serves wallets. */
 export const LOCAL = "http://127.0.0.1:18902";
-const START = import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL;
+/** Where this page's own node is: a path is one of the page's own server. */
+export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, location.href).href.replace(/\/$/, "");
 
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
@@ -37,7 +38,7 @@ const PINS = "solana2/pins", NODE = "solana2/node";
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
 export function createChain() {
-  const [url, setUrl] = createSignal(localStorage.getItem(NODE) ?? START);
+  const [url, setUrl] = createSignal(localStorage.getItem(NODE) ?? HOME);
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();

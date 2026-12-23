@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { U64, actionJson, baseUrl, words } from "../src/node.ts";
-import { readNetwork } from "../src/wallet.ts";
+import { Wallet, readNetwork } from "../src/wallet.ts";
 import { address32 } from "../src/wire.ts";
 
 test("an action keeps every digit of its numbers", () => {
@@ -26,6 +26,31 @@ test("a node is on https or this machine", () => {
 test("a pin has the ledger's programs, or was made before there were any", () => {
   const h = n => "11".repeat(n), old = { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156) };
   assert.deepEqual([readNetwork(old).solana, readNetwork(old).programs], [null, []]);
-  assert.deepEqual(readNetwork({ ...old, solana: h(50), programs: [h(32)], more: 1 }), { ...old, solana: h(50), programs: [h(32)] });
-  for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }]) assert.throws(() => readNetwork({ ...old, ...bad }));
+  assert.deepEqual(readNetwork({ ...old, solana: h(50), programs: [h(32)], more: 1 }), { ...old, solana: h(50), programs: [h(32)], oneTime: false });
+  assert.equal(readNetwork({ ...old, oneTime: true }).oneTime, true);
+  for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }]) assert.throws(() => readNetwork({ ...old, ...bad }));
+});
+
+test("a one-time key signs one update, and a second only where no batch took the first", async () => {
+  const h = n => "11".repeat(n), kept = new Map([["network", { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), oneTime: true }]]);
+  let slot = "7", signs = "";
+  const seen = [], core = { open() {}, takeJob: () => undefined, call(r) {
+    if (r === "account") return { address: "me" };
+    if (r.review) return { title: "", effects: [], shown: "s", refused: null };
+    if (r.authorize) { const u = r.authorize.request.update; seen.push(u.slot); return { auth: ["00"], uses: [{ account: "a", nonce: u.nonce, digest: signs + u.slot + u.salt }] }; }
+  } };
+  const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
+  await wallet.create(Array.from({ length: 32 }, () => "01").join(""), "correct horse battery").catch(() => {});
+  const fetched = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: { seq: "1", slot } }));
+  try {
+    const sign = (nonce, salt) => wallet.approve({ update: { nonce, salt, slot: "0" } });
+    await sign("3", "x"); await sign("3", "x");
+    assert.deepEqual(seen, ["7", "7"], "the slot is the node's when the user has said yes");
+    slot = "8"; await sign("3", "x");
+    slot = "9"; await assert.rejects(sign("3", "x"), /signs no other/);
+    slot = "8"; await sign("3", "x");
+    slot = "9"; await sign("4", "y");
+    await assert.rejects(sign("3", "z"), /older state/);
+  } finally { globalThis.fetch = fetched; }
 });

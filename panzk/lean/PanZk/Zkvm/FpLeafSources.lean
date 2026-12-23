@@ -28,25 +28,26 @@ structure WordSource where
 
 /-- A receiver view is pinned to the child verifier's squeeze stream.
 `outer` and `inner` are the draw indices produced by `ragged_points`;
-the source slices use the same row/segment widths as the active word system. -/
+the source slices use the same row/segment widths as the active word system.
+Both are prefixes: the batch has one outer and one inner sum-check, and a region
+reads the first coordinates of each point. -/
 structure PinnedRaggedView where
   squeezed : Nat → E
   outer : List Nat
   inner : List Nat
   rowWidth : Nat
-  segmentStart : Nat
   segmentWidth : Nat
   row : List E
   rho : List E
   rowPin : row = (outer.map squeezed).take rowWidth
-  rhoPin : rho = ((inner.drop segmentStart).take segmentWidth).map squeezed
+  rhoPin : rho = (inner.map squeezed).take segmentWidth
 
 /-- For a source built from the pinned views, the two oracle points contain
 exactly the child-derived outer and inner challenges. -/
 theorem source_points_of_pinned_view (v : PinnedRaggedView) (s : WordSource)
     (hrow : s.row = v.row) (hrho : s.rho = v.rho) :
     s.wiringPoint =
-      ((v.inner.drop v.segmentStart).take v.segmentWidth).map v.squeezed ++
+      (v.inner.map v.squeezed).take v.segmentWidth ++
         (v.outer.map v.squeezed).take v.rowWidth ++ [s.side.1, s.side.2] ∧
     s.constantsPoint =
       (v.outer.map v.squeezed).take v.rowWidth ++ [s.side.1, s.side.2] := by

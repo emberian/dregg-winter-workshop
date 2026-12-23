@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A batch settled by a last proof: the statement and the proof are written to L1, the program of the last proof checks them in two calls, and the vault's program
+//! A batch settled by a last proof: the statement and the proof are written to L1, the program of the last proof checks them in several calls, and the vault's program
 //! makes a check of what it says (`dsig_solana_wire::semvm::last_proof`), from which the batch settles as from any other.
 //!
 //! The work is in three accounts at addresses that the payer and the vault determine: the statement and proof, the state of the other program, and the check.
@@ -8,19 +8,18 @@
 //! This is behind the feature `last-proof`, here and in the vault's program. An accepted last proof does not yet say that the binary proof is good; what it does say is
 //! in that module.
 
-use dsig_lastproof::circuit::{Circuit, Streams};
+use dsig_lastproof::circuit::Circuit;
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired;
-use dsig_solana_wire::semvm::last_proof::{self, BEGUN, CHECKED, P_STATEMENT, PROOF_CLOSE, PROOF_OPEN, PROOF_WRITE, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_WORK, TAKE};
+use dsig_solana_wire::semvm::last_proof::{self, CHECKED, P_STATEMENT, PROOF_CLOSE, PROOF_OPEN, PROOF_WRITE, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_WORK, TAKE};
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
 use super::settling::{Settling, words};
 use super::*;
 
-/// The calls of the other program.
+/// The calls of the other program: the first of its check, and the one that closes. The state of a check that is not done says which call is next.
 const FIRST: u8 = 0;
-const SECOND: u8 = 1;
 const CLOSE: u8 = 2;
 
 /// Who makes last proofs of one circuit, and the program on L1 that checks them. It takes as much memory as the circuit's table times its code: 33 GB for `2^17` rows.
@@ -45,8 +44,8 @@ impl LastProver {
     /// Of the plan and the rows in the files Lean writes them to (`wired-<k>.plan`, `lastproof.rows`), for the program at `program`.
     pub fn new(plan: &str, rows: &[u8], program: Address) -> Result<Self, String> {
         let circuit = Circuit::read(rows)?;
-        // The third line says after which round the check is cut, and what its state takes.
-        let state = plan.lines().nth(2).and_then(|l| l.split(' ').nth(3)?.parse().ok()).ok_or("a plan whose check is not in two calls")?;
+        // The third line says in how many calls the check is made, and what its state takes.
+        let state = plan.lines().nth(2).and_then(|l| l.split(' ').nth(3)?.parse().ok()).ok_or("a plan whose check is in one call and not in several")?;
         Ok(LastProver { key: wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?, program, state })
     }
 
@@ -56,7 +55,7 @@ impl LastProver {
     }
 
     /// Prove that the circuit's rows hold on `streams`, which has a batch's statement.
-    pub fn prove(&self, streams: &Streams) -> Result<LastProof, String> {
+    pub fn prove(&self, streams: &[Vec<u64>]) -> Result<LastProof, String> {
         let (table, statement) = self.key.circuit.fill(streams)?;
         let bytes = [wired::statement_bytes(&statement), wired::prove(&self.key, &table, &statement)].concat();
         Ok(LastProof { program: self.program, circuit: self.key.name, state: self.state, bytes })
@@ -137,7 +136,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         let me = self.l1.payer()?.pubkey();
         Ok(state.len() == p.state
             && proof[P_STATEMENT..] == p.bytes[..]
-            && matches!(u64_at(state, 0)?, BEGUN | CHECKED)
+            && u64_at(state, 0)? != FIRST as u64
             && state[S_NAME..S_PROOF] == p.circuit
             && state[S_PROOF..S_DIGEST] == *at.proof.0.as_ref()
             && state[S_DIGEST..S_OPENER] == Sha256::digest(&p.bytes)[..]
@@ -208,22 +207,26 @@ impl<R: L1Rpc> Settling<'_, R> {
                 }
                 there[here].copy_from_slice(c);
             }
-            let phase = held.state.as_ref().map_or(Ok(0), |s| u64_at(s, 0))?;
-            let call = |half: u8, more: Vec<AccountMeta>| Instruction {
+            let call = |part: u8, more: Vec<AccountMeta>| Instruction {
                 program_id: p.program(),
                 accounts: [vec![ro(at.proof.0), rw(at.state.0)], more].concat(),
-                data: vec![half],
+                data: vec![part],
             };
-            if phase < BEGUN {
+            if held.state.as_ref().map_or(Ok(0), |s| u64_at(s, 0))? == FIRST as u64 {
                 let mut first = self.made(&at.state, p.state, &p.program())?;
                 first.push(call(FIRST, vec![AccountMeta::new_readonly(payer.pubkey(), true)]));
                 if !self.begin(at.state.0, &first, HEAVY_UNITS)? {
                     return Ok(false);
                 }
             }
-            if phase < CHECKED {
+            loop {
                 let seen = l1.rpc.data_prefix(&at.state.0, S_WORK)?.ok_or("the state of the last proof's check is gone")?;
-                if !self.step(at.state.0, &seen, &[call(SECOND, vec![])], HEAVY_UNITS)? {
+                let next = u64_at(&seen, 0)?;
+                if next == CHECKED {
+                    break;
+                }
+                let part = u8::try_from(next).map_err(|_| "the state of the last proof's check names no call")?;
+                if !self.step(at.state.0, &seen, &[call(part, vec![])], HEAVY_UNITS)? {
                     return Ok(false);
                 }
             }

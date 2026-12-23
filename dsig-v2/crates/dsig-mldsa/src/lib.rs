@@ -20,7 +20,7 @@ mod ntt;
 pub mod wipe;
 
 pub use fips204::{
-    MLDSA_D, MLDSA_N, MLDSA_Q, MlDsaLevel, MlDsaParams, MlDsaSigningKey, Poly256,
+    MLDSA_D, MLDSA_N, MLDSA_Q, MlDsaLevel, MlDsaParams, MlDsaSigningKey, MlDsaVerifyingKey, Poly256,
     ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, pk_encode,
     sig_decode, sig_encode,
 };

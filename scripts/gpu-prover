@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# A SolanaSquared prover for a machine with a GPU that is somebody else's and may go away: `solana-squared` with Vulkan, and what it reads.
+#
+#   gpu-prover bundle <out.tar.gz>       build it, for x86-64 Linux with glibc 2.35 or later (cargo-zigbuild; zig on PATH)
+#   gpu-prover start [bench]             on the machine, in the unpacked bundle: find the GPU, time a batch, and with SEQUENCER and VAULT set, prove
+#   gpu-prover colab-bench <bundle> [GPU]  time a batch on one Colab VM of the account that `colab` is logged in to, and stop the VM
+#
+# Provers: docs/notes/outside-provers.md. BUNDLE_PROFILE picks the cargo profile (release).
+set -euo pipefail
+
+bundle() {
+  local out=$1 root profile=${BUNDLE_PROFILE:-release} target=x86_64-unknown-linux-gnu dir bin rooms
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  rooms=$root/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1
+  [ -f "$rooms/small/verifier.vops" ] || { echo "no $rooms: scripts/emit-all panzk/solana-squared-l1" >&2; exit 1; }
+  (cd "$root" && cargo zigbuild --locked --profile "$profile" --target $target.2.35 -p solana-squared-node --bin solana-squared --no-default-features --features vulkan)
+  bin=$(cd "$root" && cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/$target/$profile/solana-squared
+  dir=$(mktemp -d)
+  mkdir "$dir/gpu-prover"
+  cp "$bin" "$root/scripts/gpu-prover" "$dir/gpu-prover/"
+  (cd "$rooms" && for v in */verifier.vops; do install -D -m 644 "$v" "$dir/gpu-prover/rooms/$v"; done)
+  tar -C "$dir" -czf "$out" gpu-prover
+  rm -r "$dir"
+  ls -l "$out"
+}
+
+# The Vulkan loader, and the driver's manifest where a container has the driver without one.
+vulkan() {
+  if ! ldconfig -p | grep -q 'libvulkan\.so\.1'; then
+    echo "installing libvulkan1"
+    apt-get install -y -qq libvulkan1 >/dev/null || { apt-get update -qq && apt-get install -y -qq libvulkan1 >/dev/null; }
+  fi
+  if command -v nvidia-smi >/dev/null; then
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+    if ! ls /usr/share/vulkan/icd.d/nvidia*.json /etc/vulkan/icd.d/nvidia*.json >/dev/null 2>&1; then
+      local lib
+      lib=$(ldconfig -p | sed -n 's/.*libGLX_nvidia\.so\.0 .*=> //p' | head -1)
+      [ -n "$lib" ] || lib=$(find /usr/lib64-nvidia /usr/lib/x86_64-linux-gnu -maxdepth 1 -name libGLX_nvidia.so.0 2>/dev/null | head -1)
+      [ -n "$lib" ] || { echo "this machine has the compute half of NVIDIA's driver only: no libGLX_nvidia.so.0, so no Vulkan" >&2; exit 1; }
+      printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.3.0"}}\n' "$lib" >nvidia_icd.json
+      export VK_ICD_FILENAMES=$PWD/nvidia_icd.json
+    fi
+  fi
+}
+
+start() {
+  cd "$(dirname "$0")"
+  local from=$SECONDS
+  export SSQ_L1_DIR=$PWD/rooms
+  vulkan
+  ./solana-squared prove-bench --gpu --room "${ROOM:-small}" --runs "${RUNS:-3}"
+  echo "ready after $((SECONDS - from)) s"
+  if [ "${1:-}" != bench ]; then
+    exec ./solana-squared prove --gpu --sequencer "${SEQUENCER:?}" --vault "${VAULT:?}" --key-file "${KEY_FILE:-prover.key}"
+  fi
+}
+
+colab_bench() {
+  local bundle=$1 gpu=${2:-L4} s=ssq-bench-$$
+  # Whatever happens from here, the VM is stopped.
+  trap 'colab stop -s '"$s"' || echo "STOP IT BY HAND: colab stop -s '"$s"'" >&2' EXIT
+  colab new -s "$s" --gpu "$gpu"
+  colab upload -s "$s" "$bundle" /content/gpu-prover.tar.gz
+  colab ssh -s "$s" -- 'tar xzf gpu-prover.tar.gz && nproc && gpu-prover/gpu-prover start bench' </dev/null
+}
+
+case ${1:-} in
+  bundle) bundle "${2:?where to write it}" ;;
+  start) start "${2:-}" ;;
+  colab-bench) colab_bench "${2:?a bundle}" "${3:-}" ;;
+  *) sed -n '3,11p' "$0"; exit 2 ;;
+esac

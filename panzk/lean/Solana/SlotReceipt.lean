@@ -188,7 +188,7 @@ theorem receive_votor (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
   simp only [checks, query, Bool.and_eq_true, beq_iff_eq] at q
   obtain ⟨⟨rfl, rfl⟩, rfl⟩ := q
   rw [hsig] at cert
-  have c := Consensus.received_bls (opens := AlpenglowBlock.opensTarget) (transition := fun _ _ => False) hpay cert
+  have c := Consensus.received_bls (opens := AlpenglowBlock.opensTargetIn []) (transition := fun _ _ => False) hpay cert
   have b := Consensus.circuit_bls hE _ _ _ c
   simpa [Consensus.checks, AlpenglowBlock.runChecks] using b
 
@@ -219,7 +219,8 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok) (hr : s.reads = 0)
     {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w) :
     Votor.receive (AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target ∧
-    Chain.Opens ⟨h.parent, st.target.slot⟩ (Step.parentState w) ∧
+    Chain.OpensWith ⟨h.parent, st.target.slot⟩
+      (PanZk.Solana.BankStep.openInnerAt (PanZk.Solana.BankOpen.openBase s) w) (Step.parentState w) ∧
     Root.Chain (Step.parentState w) [OpenStep.blockOf w s] (OpenStep.childState w s) ∧
     (OpenStep.childState w s).hash = PanZk.Passkey.beBytes 32 st.target.bank ∧
     PanZk.Solana.Poh.Gives .alpenglow h.parentLast st.poh (OpenStep.blockOf w s).last
@@ -234,8 +235,8 @@ theorem receive_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SlotReceipt} {
     rw [inner, List.append_assoc, List.take_left' plen]
   refine ⟨?_, ?_, ?_, digest, slotOk, ?_, ?_⟩
   · exact receive_votor hE ok cert
-  · obtain ⟨x, xl, hx⟩ := PanZk.Solana.BankOpen.stepCircuit_opens (s := s) (w := w) (h := bank)
-    exact ⟨top, x, xl, by rw [← top]; exact hx⟩
+  · have hx := PanZk.Solana.BankOpen.stepCircuit_opens_at (s := s) (w := w) (h := bank)
+    exact ⟨top, PanZk.Solana.BankStep.openInnerAt_length _ w, by rw [← top]; exact hx⟩
   · exact Root.Chain.snoc (Root.Chain.nil _) (OpenStep.stepCircuit_step s hs _ w bank (BankKey.no_reads hr w))
   · show (PanZk.Solana.BankSlab.innerOf w 0).drop 40 = _
     rw [inner, ← fin, List.drop_append_of_le_length (by simp [plen, l8]), List.drop_eq_nil_of_le (by simp [plen, l8])]

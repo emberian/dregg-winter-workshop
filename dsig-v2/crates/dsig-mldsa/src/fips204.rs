@@ -891,17 +891,26 @@ pub fn sig_decode(params: &MlDsaParams, sig: &[u8]) -> Option<DecodedSignature> 
 /// Compute FIPS 204 message representative $\mu = \text{SHAKE256}(\text{tr} \| [0, |\text{ctx}|] \| \text{ctx} \| M, 64)$
 /// where $\text{tr} = \text{SHAKE256}(\text{pk}, 64)$.
 pub fn compute_fips204_mu(pk_bytes: &[u8], msg: &[u8], ctx: &[u8]) -> Option<[u8; 64]> {
-    if ctx.len() > 255 {
-        return None;
-    }
+    mu_from_tr(&public_key_hash(pk_bytes), msg, ctx)
+}
+
+/// $\text{tr} = \text{SHAKE256}(\text{pk}, 64)$.
+fn public_key_hash(pk_bytes: &[u8]) -> [u8; 64] {
     let mut tr = [0u8; 64];
     let mut sp_tr = Shake256::new();
     sp_tr.absorb(pk_bytes);
     sp_tr.finalize(0x1F);
     sp_tr.squeeze(&mut tr);
+    tr
+}
 
+/// [`compute_fips204_mu`] from the key's hash.
+fn mu_from_tr(tr: &[u8; 64], msg: &[u8], ctx: &[u8]) -> Option<[u8; 64]> {
+    if ctx.len() > 255 {
+        return None;
+    }
     let mut sp_mu = Shake256::new();
-    sp_mu.absorb(&tr);
+    sp_mu.absorb(tr);
     sp_mu.absorb(&[0x00, ctx.len() as u8]);
     sp_mu.absorb(ctx);
     sp_mu.absorb(msg);
@@ -911,8 +920,106 @@ pub fn compute_fips204_mu(pk_bytes: &[u8], msg: &[u8], ctx: &[u8]) -> Option<[u8
     Some(mu)
 }
 
-/// FIPS 204 `ML-DSA.Verify` (`Algorithm 3` over `Algorithm 8`): pure ML-DSA with context string `ctx`.
-/// Malformed keys and signatures and contexts above 255 bytes are refused.
+/// The decoded signature, if it is well formed and `||z||_inf < gamma1 - beta`.
+fn decode_bounded_signature(params: &MlDsaParams, sig_bytes: &[u8]) -> Option<DecodedSignature> {
+    let sig = sig_decode(params, sig_bytes)?;
+    let z_bound = params.gamma1 - params.beta;
+    sig.1.iter().all(|z| z.inf_norm() < z_bound).then_some(sig)
+}
+
+/// A public key with everything verification derives from the key alone: the matrix `A_hat`,
+/// `NTT(t1 * 2^d)` and the key's hash `tr`. Verifying many signatures under one key through it
+/// expands the key once.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlDsaVerifyingKey {
+    level: MlDsaLevel,
+    params: MlDsaParams,
+    tr: [u8; 64],
+    a_hat: Vec<Vec<Poly256>>,
+    t1_scaled_hat: Vec<Poly256>,
+}
+
+impl core::fmt::Debug for MlDsaVerifyingKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MlDsaVerifyingKey")
+            .field("level", &self.level)
+            .field("tr", &self.tr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlDsaVerifyingKey {
+    /// Decode and expand a public key; `None` when its length is not `level`'s.
+    pub fn from_bytes(level: MlDsaLevel, pk_bytes: &[u8]) -> Option<Self> {
+        let params = level.params();
+        let (rho, mut t1_scaled_hat) = pk_decode(&params, pk_bytes)?;
+        for poly in &mut t1_scaled_hat {
+            for c in &mut poly.coeffs {
+                *c = (*c << MLDSA_D) % MLDSA_Q;
+            }
+            poly.ntt();
+        }
+        Some(Self {
+            level,
+            params,
+            tr: public_key_hash(pk_bytes),
+            a_hat: expand_a_ntt(&params, &rho),
+            t1_scaled_hat,
+        })
+    }
+
+    pub fn level(&self) -> MlDsaLevel {
+        self.level
+    }
+
+    /// FIPS 204 `ML-DSA.Verify` (`Algorithm 3` over `Algorithm 8`): pure ML-DSA with context
+    /// string `ctx`. Malformed signatures and contexts above 255 bytes are refused.
+    pub fn verify(&self, msg: &[u8], ctx: &[u8], sig_bytes: &[u8]) -> bool {
+        decode_bounded_signature(&self.params, sig_bytes)
+            .is_some_and(|sig| self.verify_decoded(msg, ctx, sig))
+    }
+
+    fn verify_decoded(&self, msg: &[u8], ctx: &[u8], (c_tilde, z, hints): DecodedSignature) -> bool {
+        let params = &self.params;
+        let Some(mu) = mu_from_tr(&self.tr, msg, ctx) else {
+            return false;
+        };
+        let mut c_hat = sample_in_ball(&c_tilde, params.tau);
+        c_hat.ntt();
+
+        let mut z_hat = z;
+        for p in &mut z_hat {
+            p.ntt();
+        }
+        let az_hat = mat_vec_mul_ntt(&self.a_hat, &z_hat);
+
+        // `w'_approx = NTT^{-1}(A_hat * z_hat - c_hat * NTT(t1 * 2^d))`, `w'_1 = UseHint(h, w'_approx)`.
+        let mut w1_prime = Vec::with_capacity(params.k);
+        for ((hint_row, az_row), t1_row) in hints.iter().zip(&az_hat).zip(&self.t1_scaled_hat) {
+            let mut w_approx = az_row.sub(&c_hat.pointwise_mul(t1_row));
+            w_approx.inv_ntt();
+
+            let mut w1_row = Poly256::zero();
+            for ((out, &hint), &value) in w1_row.coeffs.iter_mut().zip(hint_row).zip(&w_approx.coeffs) {
+                *out = use_hint(hint, value, params.gamma2);
+            }
+            w1_prime.push(w1_row);
+        }
+
+        // Recompute `c_tilde' = SHAKE256(mu || w1Encode(w'_1), c_tilde_bytes)` and compare.
+        let mut sp_c = Shake256::new();
+        sp_c.absorb(&mu);
+        sp_c.absorb(&w1_encode(params, &w1_prime));
+        sp_c.finalize(0x1F);
+        let mut c_prime = vec![0u8; params.c_tilde_bytes];
+        sp_c.squeeze(&mut c_prime);
+
+        ct_eq_bytes(&c_tilde, &c_prime)
+    }
+}
+
+/// [`MlDsaVerifyingKey::verify`] for one signature under a key given as bytes. Malformed keys are
+/// refused, and a malformed signature is refused before the key is expanded.
 pub fn ml_dsa_verify(
     level: MlDsaLevel,
     pk_bytes: &[u8],
@@ -920,68 +1027,12 @@ pub fn ml_dsa_verify(
     ctx: &[u8],
     sig_bytes: &[u8],
 ) -> bool {
-    let params = level.params();
-    let Some((rho, t1)) = pk_decode(&params, pk_bytes) else {
+    if ctx.len() > 255 {
         return false;
-    };
-    let Some((c_tilde, z, hints)) = sig_decode(&params, sig_bytes) else {
-        return false;
-    };
-
-    // 1. Check `||z||_inf < gamma1 - beta`.
-    let z_bound = params.gamma1 - params.beta;
-    for z_poly in &z {
-        let z_norm = z_poly.inf_norm();
-        let z_ok = z_norm < z_bound;
-        if !z_ok {
-            return false;
-        }
     }
-
-    let Some(mu) = compute_fips204_mu(pk_bytes, msg, ctx) else {
-        return false;
-    };
-
-    // 2. Expand `A_hat`, `c = SampleInBall(c_tilde)`, `c_hat = NTT(c)`
-    let a_hat = expand_a_ntt(&params, &rho);
-    let mut c_hat = sample_in_ball(&c_tilde, params.tau);
-    c_hat.ntt();
-
-    let mut z_hat = z;
-    for p in &mut z_hat {
-        p.ntt();
-    }
-    let az_hat = mat_vec_mul_ntt(&a_hat, &z_hat);
-
-    // 3. Compute `w'_approx = NTT^{-1}(A_hat * z_hat - c_hat * NTT(t1 * 2^d))` and `w'_1 = UseHint(h, w'_approx)`
-    let mut w1_prime = Vec::with_capacity(params.k);
-    for (row, hint_row) in hints.iter().enumerate() {
-        let mut t1_scaled = Poly256::zero();
-        for (out, &value) in t1_scaled.coeffs.iter_mut().zip(&t1[row].coeffs) {
-            *out = (value << MLDSA_D) % MLDSA_Q;
-        }
-        t1_scaled.ntt();
-        let ct1_hat = c_hat.pointwise_mul(&t1_scaled);
-        let mut w_approx = az_hat[row].sub(&ct1_hat);
-        w_approx.inv_ntt();
-
-        let mut w1_row = Poly256::zero();
-        for ((out, &hint), &value) in w1_row.coeffs.iter_mut().zip(hint_row).zip(&w_approx.coeffs) {
-            *out = use_hint(hint, value, params.gamma2);
-        }
-        w1_prime.push(w1_row);
-    }
-
-    // 4. Recompute `c_tilde' = SHAKE256(mu || w1Encode(w'_1), c_tilde_bytes)` and compare.
-    let w1_bytes = w1_encode(&params, &w1_prime);
-    let mut sp_c = Shake256::new();
-    sp_c.absorb(&mu);
-    sp_c.absorb(&w1_bytes);
-    sp_c.finalize(0x1F);
-    let mut c_prime = vec![0u8; params.c_tilde_bytes];
-    sp_c.squeeze(&mut c_prime);
-
-    ct_eq_bytes(&c_tilde, &c_prime)
+    decode_bounded_signature(&level.params(), sig_bytes).is_some_and(|sig| {
+        MlDsaVerifyingKey::from_bytes(level, pk_bytes).is_some_and(|key| key.verify_decoded(msg, ctx, sig))
+    })
 }
 
 /// Expanded private signing material. Secret polynomials stay in the NTT domain.
@@ -1485,6 +1536,39 @@ mod signing_tests {
                 ml_dsa_sign_deterministic(&sk, b"message", b"context")
             );
             assert!(ml_dsa_sign_deterministic(&sk, b"message", &[0; 256]).is_none());
+        }
+    }
+
+    #[test]
+    fn one_verifying_key_checks_many_messages() {
+        for level in [
+            MlDsaLevel::MlDsa44,
+            MlDsaLevel::MlDsa65,
+            MlDsaLevel::MlDsa87,
+        ] {
+            let (pk, sk) = ml_dsa_keygen_from_seed(level, &[0x35; 32]);
+            let key = MlDsaVerifyingKey::from_bytes(level, &pk).unwrap();
+            let sigs: Vec<Vec<u8>> = (0u8..4)
+                .map(|m| ml_dsa_sign_deterministic(&sk, &[m; 40], b"ctx").unwrap())
+                .collect();
+            for (m, sig) in (0u8..4).zip(&sigs) {
+                assert!(key.verify(&[m; 40], b"ctx", sig));
+                assert!(!key.verify(&[m; 40], b"other", sig));
+                assert!(!key.verify(&[m; 40], &[0; 256], sig));
+                assert!(!key.verify(&[m + 1; 40], b"ctx", sig));
+                assert!(!key.verify(&[m; 40], b"ctx", &sig[1..]));
+                // One flipped bit in the challenge, in a response and in the hints.
+                for at in [0, level.params().c_tilde_bytes + 9, sig.len() - 1] {
+                    let mut bad = sig.clone();
+                    bad[at] ^= 1;
+                    assert!(!key.verify(&[m; 40], b"ctx", &bad), "{level:?} byte {at}");
+                    assert!(!ml_dsa_verify(level, &pk, &[m; 40], b"ctx", &bad));
+                }
+            }
+            let (other_pk, _) = ml_dsa_keygen_from_seed(level, &[0x36; 32]);
+            let other = MlDsaVerifyingKey::from_bytes(level, &other_pk).unwrap();
+            assert!(!other.verify(&[0; 40], b"ctx", &sigs[0]));
+            assert!(MlDsaVerifyingKey::from_bytes(level, &pk[1..]).is_none());
         }
     }
 

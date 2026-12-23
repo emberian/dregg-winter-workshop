@@ -35,9 +35,10 @@ key). This module is `Chain` with root records in place of images.
 namespace Solana.Root
 
 open SignedDifference (LatticeOn DeltaOn Canonical)
-open PanZk.Solana.BankSlab (Raw bankHash)
-open Chain (Bytes State Checkpoint Opens Collision rawInt open_binds inner_binds sha256_length)
-open PanZk.Solana.Blake3 (Output rootOutput Tree chunks pieces)
+open PanZk.Solana.BankSlab (Raw bankHash serialize le64)
+open PanZk.Passkey (sha256)
+open Chain (Bytes State Checkpoint Opens OpensWith rawInt open_binds inner_binds sha256_length)
+open PanZk.Solana.Blake3 (Output CompIn compChain rootOutput rootOutputInputs Tree chunks pieces)
 
 set_option autoImplicit false
 
@@ -83,19 +84,17 @@ theorem bound_rootOf (img : Bytes) (h : 32 ≤ img.length ∧ img.length < 2 ^ 6
     rw [Tree.full_byteAt img _ (by omega)]
     simp only [Bank.key, List.getElem?_drop]
 
-/-- **Records bound by openings are determined by their root output**, or a BLAKE3 compression
-collision is exhibited: equal root outputs give equal lengths (`Tree.spine_binds`) and then
-equal key bytes (`Tree.same_binds`). -/
+/-- **Records bound by openings are determined by their root output**, or two BLAKE3
+compression inputs evaluated for the two openings collide: equal root outputs give equal lengths
+(`Tree.spine_binds_out`) and then equal key bytes (`Tree.same_binds_out`). -/
 theorem out_inj {r r' : Root} {t t' : Tree} (b : Bound r t) (b' : Bound r' t') (h : r.out = r'.out) :
-    r = r' ∨ PanZk.Solana.Blake3.Collision := by
-  have c := Tree.chain_of_out b.out
-  have c' := Tree.chain_of_out b'.out
+    r = r' ∨ Dsig.CollisionIn compChain (t.outInputs (chunks r.len) 0 ++ t'.outInputs (chunks r'.len) 0) := by
   have cl := Tree.chunks_le r.len
   have cl' := Tree.chunks_le r'.len
   have bl := b.len
   have bl' := b'.len
-  rcases Tree.spine_binds _ _ t t' _ _ 0 0 b.fits b'.fits b.spine b'.spine (by omega) (by omega)
-    (by rw [c, c', h]) with ⟨n, x, hx, hx'⟩ | col
+  rcases Tree.spine_binds_out _ _ b.fits b'.fits b.spine b'.spine (by omega) (by omega)
+    b.out (h ▸ b'.out) with ⟨n, x, hx, hx'⟩ | col
   · simp only [Nat.zero_add] at n hx hx'
     have len : r.len = r'.len := by
       rw [Tree.chunks_last r.len, Tree.chunks_last r'.len,
@@ -104,8 +103,7 @@ theorem out_inj {r r' : Root} {t t' : Tree} (b : Bound r t) (b' : Bound r' t') (
     rw [← len] at f'
     have o' := b'.out
     rw [← len] at o'
-    rcases Tree.same_binds r.len t t' _ 0 b.fits f'
-        (by rw [c, Tree.chain_of_out o', h]) with all | col
+    rcases Tree.same_binds_out r.len b.fits f' b.out (h ▸ o') with all | col
     · left
       have key : r.key = r'.key := by
         apply List.ext_getElem? 
@@ -128,20 +126,21 @@ theorem out_inj {r r' : Root} {t t' : Tree} (b : Bound r t) (b' : Bound r' t') (
             List.getElem?_eq_none (by rw [b'.keyLen]; omega)]
       cases r; cases r'
       simp_all
-    · exact .inr col
+    · rw [← len]; exact .inr col
   · exact .inr col
 
 /-- **An opening that binds an image's record opens that image**: its closed chaining values are
-the image's subtrees' and its chunks are the image's chunks, or a BLAKE3 compression collision is
-exhibited. -/
+the image's subtrees' and its chunks are the image's chunks, or two BLAKE3 compression inputs
+evaluated for the opening and the image collide. -/
 theorem bound_opens {img : Bytes} {t : Tree} (b : Bound (rootOf img) t) :
-    t.OpensImage img ∨ PanZk.Solana.Blake3.Collision := by
+    t.OpensImage img ∨
+      Dsig.CollisionIn compChain (t.outInputs (chunks img.length) 0 ++ rootOutputInputs img) := by
   have pl := Tree.pieces_length img
   have f := b.fits
   have o := b.out
   simp only [rootOf] at f o
   rw [← pl] at f o
-  exact Tree.root_binds f o
+  simpa [pl] using Tree.root_binds f o
 
 /-- Keys strictly increasing on each side, no record both removed and added, and every record
 bound by an opening. -/
@@ -193,20 +192,80 @@ between distinct BLAKE3 extended outputs. -/
 def Relation (d d' : DeltaOn Root) : Prop :=
   Bank.RelationFound L d d' (Bank.size d) (Bank.size d')
 
-/-- **The records of two tables of `Shape` have distinct root outputs**, or a BLAKE3 compression
-collision is exhibited. -/
-theorem distinct_outs {d d' : DeltaOn Root} (h : Shape d) (h' : Shape d') :
+/-- Every BLAKE3 compression input evaluated across the binding openings of `d` given by `t`. -/
+def tableBlake3Inputs (d : DeltaOn Root) (t : Root → Tree) : List CompIn :=
+  (d.pre ++ d.post).flatMap fun x => (t x).outInputs (chunks x.len) 0
+
+/-- **The records of two tables with binding openings have distinct root outputs**, or two BLAKE3
+compression inputs evaluated for those openings collide. -/
+theorem distinct_outs {d d' : DeltaOn Root} (t : Root → Tree)
+    (ht : ∀ x ∈ d.pre ++ d.post ++ (d'.pre ++ d'.post), Bound x (t x)) :
     ∀ x ∈ d.pre ++ d.post ++ (d'.pre ++ d'.post), ∀ y ∈ d.pre ++ d.post ++ (d'.pre ++ d'.post),
-      x.out = y.out → x = y ∨ PanZk.Solana.Blake3.Collision := by
-  have bnd : ∀ x ∈ d.pre ++ d.post ++ (d'.pre ++ d'.post), ∃ t, Bound x t := by
-    intro x hx
-    rcases List.mem_append.1 hx with hx | hx
-    · exact h.2.2.2 x hx
-    · exact h'.2.2.2 x hx
+      x.out = y.out →
+      x = y ∨ Dsig.CollisionIn compChain (tableBlake3Inputs d t ++ tableBlake3Inputs d' t) := by
   intro x hx y hy e
-  obtain ⟨t, bt⟩ := bnd x hx
-  obtain ⟨t', bt'⟩ := bnd y hy
-  exact out_inj bt bt' e
+  rcases out_inj (ht x hx) (ht y hy) e with rfl | col
+  · exact .inl rfl
+  · refine .inr (col.mono fun q hq => ?_)
+    have lift : ∀ z ∈ d.pre ++ d.post ++ (d'.pre ++ d'.post),
+        q ∈ (t z).outInputs (chunks z.len) 0 →
+        q ∈ tableBlake3Inputs d t ++ tableBlake3Inputs d' t := by
+      intro z hz hqz
+      rcases List.mem_append.1 hz with hz | hz
+      · exact List.mem_append_left _ (List.mem_flatMap.2 ⟨z, hz, hqz⟩)
+      · exact List.mem_append_right _ (List.mem_flatMap.2 ⟨z, hz, hqz⟩)
+    rcases List.mem_append.1 hq with hq | hq
+    · exact lift x hx hq
+    · exact lift y hy hq
+
+/-- The deterministic child state of a root-record bank step. -/
+def stepState (p : State) (b : Block) : State :=
+  let r := advance p.raw b.delta
+  ⟨bankHash p.hash b.signatures b.last r, r⟩
+
+/-- The state reached from `s0` by applying root-record blocks `bs`. -/
+def chainState : State → List Block → State
+  | s0, [] => s0
+  | s0, b :: bs => chainState (stepState s0 b) bs
+
+theorem chainState_append (s0 : State) : ∀ (bs bs' : List Block),
+    chainState s0 (bs ++ bs') = chainState (chainState s0 bs) bs'
+  | [], _ => rfl
+  | b :: bs, bs' => chainState_append (stepState s0 b) bs bs'
+
+theorem step_eq_stepState {p c : State} {b : Block} (h : Step p b c) : c = stepState p b := by
+  cases c
+  obtain ⟨_, _, hr, hh⟩ := h
+  simp only at hr hh
+  subst hr
+  simp only [stepState, hh]
+
+theorem chain_eq_chainState {s0 t : State} {bs : List Block} (h : Chain s0 bs t) :
+    t = chainState s0 bs := by
+  induction h with
+  | nil => rfl
+  | snoc _ st ih => rw [chainState_append, ← ih, chainState, chainState, step_eq_stepState st]
+
+/-- The two SHA-256 inputs (inner and outer) hashed by one root-record bank step. -/
+def stepInputs (p : State) (b : Block) : List Bytes :=
+  let inner := p.hash ++ le64 b.signatures ++ b.last
+  [inner, sha256 inner ++ serialize (advance p.raw b.delta)]
+
+/-- Every SHA-256 input hashed along a root-record bank chain from `s0` through `bs`. -/
+def chainInputs : State → List Block → List Bytes
+  | _, [] => []
+  | p, b :: bs => stepInputs p b ++ chainInputs (stepState p b) bs
+
+theorem chainInputs_append (s0 : State) : ∀ (bs bs' : List Block),
+    chainInputs s0 (bs ++ bs') = chainInputs s0 bs ++ chainInputs (chainState s0 bs) bs'
+  | [], _ => by simp [chainInputs, chainState]
+  | b :: bs, bs' => by
+    simp only [List.cons_append, chainInputs, chainState, List.append_assoc]
+    rw [chainInputs_append (stepState s0 b) bs bs']
+
+/-- Every SHA-256 input hashed by a root-record chain receipt opened with `inner` at `s0`. -/
+def receiptInputs (inner : Bytes) (s0 : State) (bs : List Block) : List Bytes :=
+  (inner ++ serialize s0.raw) :: chainInputs s0 bs
 
 theorem step_hash_length {p c : State} {b : Block} (h : Step p b c) : c.hash.length = 32 := by
   rw [h.hash, bankHash, sha256_length]
@@ -220,34 +279,48 @@ theorem chain_hash_length {cp : Checkpoint} {s t : State} {bs : List Block} (h :
 /-- **A chain receipt over root records binds every bank's records.** Two chains of equal length
 from openings of the same checkpoint that end at the same bank hash agree on the final vector
 and, at every bank, on the root records it removes and adds, its signature count and its last
-blockhash, unless a SHA-256 collision or a lattice relation between the two tables' root records
-at some bank is exhibited. -/
-theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block}
-    (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s) (hc' : Chain s0' bs' s')
+blockhash, unless two SHA-256 inputs hashed along the two receipts collide or a lattice relation
+between the two tables' root records at some bank is exhibited. -/
+theorem chain_binds {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' s s' : State}
+    {bs bs' : List Block} (o : OpensWith cp inner s0) (o' : OpensWith cp inner' s0')
+    (hc : Chain s0 bs s) (hc' : Chain s0' bs' s')
     (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
     (s.raw = s'.raw ∧ ∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' → Same b b') ∨
-      Collision ∨
+      Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ receiptInputs inner' s0' bs') ∨
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.delta b'.delta := by
   induction hc generalizing bs' s' with
   | nil =>
     cases hc' with
     | nil =>
-      obtain ⟨_, inner, il, hi⟩ := o
-      obtain ⟨_, inner', il', hi'⟩ := o'
+      obtain ⟨_, il, hi⟩ := o
+      obtain ⟨_, il', hi'⟩ := o'
       rcases open_binds (il.trans il'.symm) (hi.symm.trans hi') with ⟨_, r⟩ | c
       · exact .inl ⟨r, fun k b _ hb => by simp at hb⟩
-      · exact .inr (.inl c)
+      · refine .inr (.inl (c.mono fun q hq => ?_))
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+        simp only [receiptInputs]
+        rcases hq with rfl | rfl
+        · exact List.mem_append_left _ List.mem_cons_self
+        · exact List.mem_append_right _ List.mem_cons_self
     | snoc _ _ => simp at len
   | @snoc m t bs b pre step ih =>
     cases hc' with
     | nil => simp at len
     | @snoc m' t' bs'' b' pre' step' =>
       have len' : bs.length = bs''.length := by simpa using len
+      have hm : m = chainState s0 bs := chain_eq_chainState pre
+      have hm' : m' = chainState s0' bs'' := chain_eq_chainState pre'
+      have hri : receiptInputs inner s0 (bs ++ [b]) =
+          receiptInputs inner s0 bs ++ stepInputs m b := by
+        simp [receiptInputs, chainInputs_append, chainInputs, hm]
+      have hri' : receiptInputs inner' s0' (bs'' ++ [b']) =
+          receiptInputs inner' s0' bs'' ++ stepInputs m' b' := by
+        simp [receiptInputs, chainInputs_append, chainInputs, hm']
       rw [step.hash, step'.hash, bankHash, bankHash] at eq
-      rcases open_binds (by rw [sha256_length, sha256_length]) eq with ⟨inner, raw⟩ | c
+      rcases open_binds (by rw [sha256_length, sha256_length]) eq with ⟨hinner, raw⟩ | c
       · have mlen : m.hash.length = m'.hash.length := by
-          rw [chain_hash_length pre o, chain_hash_length pre' o']
-        rcases inner_binds mlen inner with ⟨hp, hsig, hlast⟩ | c
+          rw [chain_hash_length pre o.opens, chain_hash_length pre' o'.opens]
+        rcases inner_binds mlen hinner with ⟨hp, hsig, hlast⟩ | c
         · rcases ih pre' len' hp with ⟨mr, earlier⟩ | c | ⟨k, x, y, hx, hy, rel⟩
           · have adv : SignedDifference.advance (rawInt m.raw) b.delta L =
                 SignedDifference.advance (rawInt m.raw) b'.delta L := by
@@ -271,14 +344,28 @@ theorem chain_binds {cp : Checkpoint} {s0 s0' s s' : State} {bs bs' : List Block
                 rw [List.getElem?_append_left (len' ▸ lt)] at hy
                 exact earlier k x y hx hy
             · exact .inr (.inr ⟨bs.length, b, b', by simp, by rw [len']; simp, rel⟩)
-          · exact .inr (.inl c)
+          · refine .inr (.inl (c.mono fun q hq => ?_))
+            rw [hri, hri']
+            rcases List.mem_append.1 hq with hq | hq
+            · exact List.mem_append_left _ (List.mem_append_left _ hq)
+            · exact List.mem_append_right _ (List.mem_append_left _ hq)
           · have lt : k < bs.length := by
               have := (List.getElem?_eq_some_iff.1 hx).1; omega
             refine .inr (.inr ⟨k, x, y, ?_, ?_, rel⟩)
             · rw [List.getElem?_append_left lt]; exact hx
             · rw [List.getElem?_append_left (len' ▸ lt)]; exact hy
-        · exact .inr (.inl c)
-      · exact .inr (.inl c)
+        · refine .inr (.inl (c.mono fun q hq => ?_))
+          rw [hri, hri']
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+          rcases hq with rfl | rfl
+          · exact List.mem_append_left _ (List.mem_append_right _ (by simp [stepInputs]))
+          · exact List.mem_append_right _ (List.mem_append_right _ (by simp [stepInputs]))
+      · refine .inr (.inl (c.mono fun q hq => ?_))
+        rw [hri, hri', step.raw, step'.raw] at *
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
+        rcases hq with rfl | rfl
+        · exact List.mem_append_left _ (List.mem_append_right _ (by simp [stepInputs]))
+        · exact List.mem_append_right _ (List.mem_append_right _ (by simp [stepInputs]))
 
 /-! ## Chains over images are chains over their root records -/
 
@@ -293,11 +380,39 @@ theorem advance_rdelta (r : Raw) (d : SignedDifference.Delta) :
   simp only [SignedDifference.advance, SignedDifference.net, SignedDifference.sum, rdelta, List.map_map]
   rfl
 
-/-- **A bank over images is a bank over their root records**, unless two distinct images of one
-length with one root output give a BLAKE3 compression collision. -/
+theorem advance_block (r : Raw) (b : Chain.Block) : advance r (block b).delta = Chain.advance r b.changes := by
+  funext i
+  apply Fin.ext
+  simp only [Chain.advance, advance, block, advance_rdelta]
+
+theorem stepState_block (p : State) (b : Chain.Block) : stepState p (block b) = Chain.stepState p b := by
+  simp only [stepState, Chain.stepState, advance_block]
+  rfl
+
+theorem stepInputs_block (p : State) (b : Chain.Block) : stepInputs p (block b) = Chain.stepInputs p b := by
+  simp only [stepInputs, Chain.stepInputs, advance_block]
+  rfl
+
+theorem chainInputs_map_block : ∀ (s0 : State) (bs : List Chain.Block),
+    chainInputs s0 (bs.map block) = Chain.chainInputs s0 bs
+  | _, [] => rfl
+  | s0, b :: bs => by
+    simp only [List.map_cons, chainInputs, Chain.chainInputs, stepInputs_block, stepState_block]
+    rw [chainInputs_map_block]
+
+theorem receiptInputs_map_block (inner : Bytes) (s0 : State) (bs : List Chain.Block) :
+    receiptInputs inner s0 (bs.map block) = Chain.receiptInputs inner s0 bs := by
+  simp only [receiptInputs, Chain.receiptInputs, chainInputs_map_block]
+
+/-- Every BLAKE3 compression input evaluated across the images of a block's change table. -/
+def blockBlake3Inputs (b : Chain.Block) : List CompIn :=
+  ((Chain.delta b.changes).pre ++ (Chain.delta b.changes).post).flatMap rootOutputInputs
+
+/-- **A bank over images is a bank over their root records**, unless two BLAKE3 compression inputs
+evaluated for its images collide. -/
 theorem step_of_step {p c : State} {b : Chain.Block} (h : Chain.Step p b c) :
-    Step p (block b) c ∨ PanZk.Solana.Blake3.Collision := by
-  by_cases col : PanZk.Solana.Blake3.Collision
+    Step p (block b) c ∨ Dsig.CollisionIn compChain (blockBlake3Inputs b) := by
+  by_cases col : Dsig.CollisionIn compChain (blockBlake3Inputs b)
   · exact .inr col
   · obtain ⟨_, pre, post⟩ := Bank.canonical h.shape
     have cw := (Bank.canonical h.shape).1
@@ -321,47 +436,55 @@ theorem step_of_step {p c : State} {b : Chain.Block} (h : Chain.Step p b c) :
       have vy := valid y (List.mem_append_left _ hy)
       rcases PanZk.Solana.Blake3.rootOutput_binds vy.2 va.2 e.2.2 with same | c
       · subst same; exact cw.noCancellation y ha hy
-      · exact col c
+      · exfalso
+        apply col
+        refine c.mono fun q hq => ?_
+        rcases List.mem_append.1 hq with hq | hq
+        · exact List.mem_flatMap.2 ⟨y, List.mem_append_left _ hy, hq⟩
+        · exact List.mem_flatMap.2 ⟨a, List.mem_append_right _ ha, hq⟩
     · intro x hx
       simp only [block, rdelta, ← List.map_append] at hx
       obtain ⟨a, ha, rfl⟩ := List.mem_map.1 hx
       exact ⟨_, bound_rootOf a (valid a ha)⟩
-    · funext i
-      rw [h.raw]
-      apply Fin.ext
-      simp only [Chain.advance, advance, block, advance_rdelta]
+    · rw [h.raw, advance_block]
 
-/-- A chain over images is a chain over their root records, or a BLAKE3 compression collision
-is exhibited. -/
+/-- A chain over images is a chain over their root records, or two BLAKE3 compression inputs
+evaluated for its blocks' images collide. -/
 theorem chain_of_chain {s t : State} {bs : List Chain.Block} (h : Chain.Chain s bs t) :
-    Chain s (bs.map block) t ∨ PanZk.Solana.Blake3.Collision := by
+    Chain s (bs.map block) t ∨ Dsig.CollisionIn compChain (bs.flatMap blockBlake3Inputs) := by
   induction h with
   | nil => exact .inl (.nil _)
   | snoc _ st ih =>
     rcases ih with ch | c
     · rcases step_of_step st with st' | c
       · rw [List.map_append]; exact .inl (.snoc ch st')
-      · exact .inr c
-    · exact .inr c
+      · refine .inr (c.mono fun q hq => ?_)
+        exact List.mem_flatMap.2 ⟨_, List.mem_append_right _ List.mem_cons_self, hq⟩
+    · refine .inr (c.mono fun q hq => ?_)
+      obtain ⟨b, hb, hqb⟩ := List.mem_flatMap.1 hq
+      exact List.mem_flatMap.2 ⟨b, List.mem_append_left _ hb, hqb⟩
 
 /-- **A chain over root records ending where a chain over images ends.** From openings of one
 checkpoint, of equal length and ending at one bank hash: at every bank the records removed and
 added are the root records of the images the chain over images removes and adds, with the same
-signature count and last blockhash, or a SHA-256 collision, a lattice relation between root
-records at some bank, or a BLAKE3 compression collision is exhibited. -/
-theorem chain_binds_images {cp : Checkpoint} {s0 s0' s s' : State} {bs : List Block}
-    {bs' : List Chain.Block} (o : Opens cp s0) (o' : Opens cp s0') (hc : Chain s0 bs s)
-    (hc' : Chain.Chain s0' bs' s') (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
+signature count and last blockhash, or two SHA-256 inputs hashed along the two receipts collide,
+or a lattice relation between root records at some bank is exhibited, or two BLAKE3 compression
+inputs evaluated for the image chain collide. -/
+theorem chain_binds_images {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' s s' : State}
+    {bs : List Block} {bs' : List Chain.Block}
+    (o : OpensWith cp inner s0) (o' : OpensWith cp inner' s0')
+    (hc : Chain s0 bs s) (hc' : Chain.Chain s0' bs' s') (len : bs.length = bs'.length) (eq : s.hash = s'.hash) :
     (∀ (k : Nat) (b : Block) (b' : Chain.Block), bs[k]? = some b → bs'[k]? = some b' →
         Same b (block b')) ∨
-      Collision ∨
+      Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ Chain.receiptInputs inner' s0' bs') ∨
       (∃ k : Nat, ∃ b : Block, ∃ b' : Chain.Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧
         Relation b.delta (block b').delta) ∨
-      PanZk.Solana.Blake3.Collision := by
+      Dsig.CollisionIn compChain (bs'.flatMap blockBlake3Inputs) := by
   rcases chain_of_chain hc' with ch | c
   · rcases chain_binds o o' hc ch (by simpa using len) eq with ⟨_, all⟩ | c | ⟨k, x, y, hx, hy, rel⟩
     · exact .inl fun k b b' hb hb' => all k b (block b') hb (by simp [hb'])
-    · exact .inr (.inl c)
+    · rw [receiptInputs_map_block] at c
+      exact .inr (.inl c)
     · simp only [List.getElem?_map, Option.map_eq_some_iff] at hy
       obtain ⟨y', hy', rfl⟩ := hy
       exact .inr (.inr (.inl ⟨k, x, y', hx, hy', rel⟩))

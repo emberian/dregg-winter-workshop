@@ -1,6 +1,6 @@
 [package]
 name = "solana-squared-node"
-description = "Production networked SolanaSquared nodes (Sequencer/Desk, Committee, Prover Worker, Watchtower, Light Client & Cipherclerk Gateway), crash-safe fsync WAL, pluggable Solana RPC / LiteSVM L1 adapter, and zero-Kubernetes CLI"
+description = "The nodes of a SolanaSquared network: sequencer, committee, provers, watchtower and light client, and the operator's command line"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

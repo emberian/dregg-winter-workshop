@@ -30,6 +30,7 @@
 //!   `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different
 //!   `payload_digest`s.
 
+use crate::blake3_const;
 use dregg_id::ed448::{ED448_VERIFY_CURSOR_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::slash::{FraudKind, FraudStatement};
 use dregg_id::x448::X448_LEN;
@@ -894,68 +895,6 @@ fn m61_inv(mut base: u64) -> u64 {
     acc
 }
 
-const B3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-const B3_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-const B3_CHUNK_START: u32 = 1 << 0;
-const B3_CHUNK_END: u32 = 1 << 1;
-const B3_ROOT: u32 = 1 << 3;
-
-#[inline(always)]
-fn b3_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(12);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(my);
-    v[d] = (v[d] ^ v[a]).rotate_right(8);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(7);
-}
-
-#[cfg_attr(target_os = "solana", inline(never))]
-fn b3_compress(cv: &mut [u32; 8], block: &[u8; 64], block_len: u32, flags: u32) {
-    let mut m = [0u32; 16];
-    let mut i = 0;
-    while i < 16 {
-        let o = i * 4;
-        m[i] = u32::from_le_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
-        i += 1;
-    }
-    let mut v = [
-        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
-        0, 0, block_len, flags,
-    ];
-    let mut r = 0;
-    while r < 7 {
-        b3_g(&mut v, 0, 4, 8, 12, m[0], m[1]);
-        b3_g(&mut v, 1, 5, 9, 13, m[2], m[3]);
-        b3_g(&mut v, 2, 6, 10, 14, m[4], m[5]);
-        b3_g(&mut v, 3, 7, 11, 15, m[6], m[7]);
-        b3_g(&mut v, 0, 5, 10, 15, m[8], m[9]);
-        b3_g(&mut v, 1, 6, 11, 12, m[10], m[11]);
-        b3_g(&mut v, 2, 7, 8, 13, m[12], m[13]);
-        b3_g(&mut v, 3, 4, 9, 14, m[14], m[15]);
-        if r < 6 {
-            let prev = m;
-            let mut k = 0;
-            while k < 16 {
-                m[k] = prev[B3_PERM[k]];
-                k += 1;
-            }
-        }
-        r += 1;
-    }
-    let mut j = 0;
-    while j < 8 {
-        cv[j] = v[j] ^ v[j + 8];
-        j += 1;
-    }
-}
-
 /// Exact zero-alloc single-chunk (`<= 1,024 B`) `BLAKE3` hash over `parts`, avoiding the `1,912 B`
 /// `blake3::Hasher` Merkle stack on SBPFv3 (`< 200 B` stack frame). Returns `None` if total input
 /// exceeds one `1,024 B` BLAKE3 chunk.
@@ -970,17 +909,17 @@ pub fn blake3_1chunk_parts(parts: &[&[u8]]) -> Option<[u8; 32]> {
     if total > 1024 {
         return None;
     }
-    let mut cv = B3_IV;
+    let mut cv = blake3_const::IV;
     let mut block = [0u8; 64];
     let mut block_len = 0usize;
-    let mut blocks_compressed = 0u32;
+    // `CHUNK_START` until the first block is compressed.
+    let mut start = blake3_const::CHUNK_START;
 
     for part in parts {
         for &byte in *part {
             if block_len == 64 {
-                let flags = if blocks_compressed == 0 { B3_CHUNK_START } else { 0 };
-                b3_compress(&mut cv, &block, 64, flags);
-                blocks_compressed += 1;
+                cv = blake3_const::compress(&cv, &blake3_const::words_of(&block), 64, start);
+                start = 0;
                 block = [0u8; 64];
                 block_len = 0;
             }
@@ -989,18 +928,9 @@ pub fn blake3_1chunk_parts(parts: &[&[u8]]) -> Option<[u8; 32]> {
         }
     }
 
-    let final_flags = (if blocks_compressed == 0 { B3_CHUNK_START } else { 0 })
-        | B3_CHUNK_END
-        | B3_ROOT;
-    b3_compress(&mut cv, &block, block_len as u32, final_flags);
-
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 8 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&cv[i].to_le_bytes());
-        i += 1;
-    }
-    Some(out)
+    let flags = start | blake3_const::CHUNK_END | blake3_const::ROOT;
+    cv = blake3_const::compress(&cv, &blake3_const::words_of(&block), block_len as u32, flags);
+    Some(blake3_const::bytes_of(&cv))
 }
 
 /// Zero-alloc FIPS 202 `SHAKE256` (`32 B` output) matching `sha3::Shake256` in `dragons-breath`,

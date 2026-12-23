@@ -10,9 +10,14 @@
 //! as a prover behind a NAT, gets its jobs in the answers to its polls. `from` is what the sender says: votes, headers, releases and
 //! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint.
 //!
+//! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by a key that the sequencer's `prover_keys` has ([`crate::prove`]).
+//!
 //! **Wallets.** `/network`, `/state`, `/quote`, `/faucet`, `/swap` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
+//!
+//! **Operators.** `/health` answers while the process runs, `/ready` when it can do its work and otherwise with 503 and why ([`crate::health`]), `/status`
+//! says how it stands, and `/metrics` says it to Prometheus.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -42,8 +47,10 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::config::{NetworkManifest, RoleConfig, RoleKind};
 use crate::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use crate::health::{L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::wire::{MempoolAction, PeerId, ProverJob, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
+use crate::prove::{self, Asker, Lease, Outsiders};
+use crate::wire::{MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
 pub const MAX_BODY: usize = 16 << 20;
@@ -51,6 +58,8 @@ pub const MAX_BODY: usize = 16 << 20;
 pub const MAX_PEER_BODY: usize = 64 << 20;
 /// The largest answer taken from a peer.
 const MAX_REPLY: usize = 64 << 20;
+/// How often a prover outside that waits for a job is looked for one.
+const LEASE_POLL: Duration = Duration::from_millis(250);
 /// Events that wait for the state machine before senders wait.
 const CORE_QUEUE: usize = 1_024;
 /// Messages that wait for one peer. More are dropped, as a network would: the protocol's timers send again.
@@ -63,6 +72,8 @@ pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Tries of one message to a peer that does not answer the connection.
 const TRIES: u32 = 4;
+/// How long a state machine that checks a batch may take to say how it stands.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a gateway waits to see a batch that the sequencer says is settled.
 const CATCH_UP: Duration = Duration::from_secs(20);
 
@@ -193,6 +204,8 @@ fn settles(a: &L1Action) -> Option<u64> {
         L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { header, .. } => Some(header.seq),
+        #[cfg(feature = "last-proof")]
+        L1Action::SettleLastProof { header, .. } => Some(header.seq),
         _ => None,
     }
 }
@@ -201,15 +214,16 @@ fn settles(a: &L1Action) -> Option<u64> {
 /// takes minutes to settle on a real cluster, and meanwhile deposits come in and leases end.
 fn l1_loop(
     role: RoleKind, client: &SolanaRpcL1Client, every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
-    ws: &broadcast::Sender<WsEvent>,
+    ws: &broadcast::Sender<WsEvent>, watch: &L1Watch,
 ) {
     let (did, done) = std_mpsc::channel();
     std::thread::scope(|s| {
-        s.spawn(move || l1_actions(role, client, &actions, slot, ws, &did));
+        s.spawn(move || l1_actions(role, client, &actions, slot, ws, watch, &did));
         let mut down: Option<String> = None;
         loop {
             match client.observe_vault() {
                 Ok(snap) => {
+                    watch.answered();
                     if down.take().is_some() {
                         eprintln!("[{}] L1 answers again", role.as_str());
                     }
@@ -219,6 +233,7 @@ fn l1_loop(
                     }
                 }
                 Err(e) => {
+                    watch.silent(&e);
                     if down.as_ref() != Some(&e) {
                         eprintln!("[{}] L1 does not answer: {e}", role.as_str());
                         down = Some(e);
@@ -235,12 +250,15 @@ fn l1_loop(
 /// Carry out what the state machine submits, until it ends.
 fn l1_actions(
     role: RoleKind, client: &SolanaRpcL1Client, actions: &std_mpsc::Receiver<L1Action>, slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>,
-    did: &std_mpsc::Sender<()>,
+    watch: &L1Watch, did: &std_mpsc::Sender<()>,
 ) {
     let mut waiting: VecDeque<L1Action> = VecDeque::new();
     while let Some(action) = waiting.pop_front().or_else(|| actions.recv().ok()) {
         let settled = settles(&action);
-        match client.execute_action(&action) {
+        watch.begins(&name_of(&action));
+        let did_it = client.execute_action(&action);
+        watch.ends(&did_it);
+        match did_it {
             Ok(units) => {
                 if let Some(seq) = settled {
                     let _ = ws.send(WsEvent::BatchSettledOnL1 { seq, l1_slot: *slot.borrow(), units });
@@ -520,10 +538,13 @@ pub(crate) type Reply = Response<Full<Bytes>>;
 pub(crate) struct Server {
     role: RoleKind,
     token: Option<String>,
+    provers: Outsiders,
+    profile: String,
     sequencer: String,
     http: reqwest::Client,
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
+    l1: Arc<L1Watch>,
     stop: watch::Receiver<bool>,
 }
 
@@ -566,6 +587,39 @@ impl Server {
             Ok(r) => r.map_err(|_| gone()),
             Err(_) => Err(refuse(StatusCode::GATEWAY_TIMEOUT, "no answer yet: the request may still be carried out")),
         }
+    }
+
+    /// How this node stands, with what its L1 thread is at.
+    async fn status(&self) -> Result<Value, Reply> {
+        let busy = || refuse(StatusCode::SERVICE_UNAVAILABLE, "the state machine is busy");
+        match tokio::time::timeout(STATUS_TIMEOUT, self.ask(RpcRequest::Status)).await.map_err(|_| busy())?? {
+            RpcResponse::Ok(mut v) => {
+                v["l1"] = self.l1.to_json();
+                Ok(v)
+            }
+            RpcResponse::Err(e) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+        }
+    }
+
+    async fn ready(&self) -> Reply {
+        match self.status().await {
+            Ok(v) => match unready(self.role, &self.l1, &v) {
+                why if why.is_empty() => answer(RpcResponse::Ok(json!({ "ready": true, "role": self.role.as_str() }))),
+                why => refuse(StatusCode::SERVICE_UNAVAILABLE, &why.join("; ")),
+            },
+            Err(r) => r,
+        }
+    }
+
+    async fn metrics(&self) -> Reply {
+        // One that does not answer in time is not ready, and that is what there is to say of it.
+        let (why, v) = match self.status().await {
+            Ok(v) => (unready(self.role, &self.l1, &v), v),
+            Err(_) => (vec!["busy".into()], json!({ "l1": self.l1.to_json() })),
+        };
+        let mut r = reply(StatusCode::OK, metrics(self.role, &why, &v).into_bytes(), true);
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
+        r
     }
 
     async fn asked(&self, req: RpcRequest) -> Reply {
@@ -641,6 +695,47 @@ impl Server {
         }
     }
 
+    /// A message of a prover outside, and what the state machine answers it.
+    async fn of_prover(&self, by: Asker, msg: WireMsg) -> Result<Vec<WireMsg>, Reply> {
+        let gone = || refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping");
+        let (tx, got) = oneshot::channel();
+        self.core.send(CoreCmd::Peer { from: by.peer(), msg, reply: tx }).await.map_err(|_| gone())?;
+        got.await.map_err(|_| gone())?.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, &e))
+    }
+
+    /// `GET` [`prove::LEASE_PATH`]: a job, as soon as there is one.
+    async fn lease(&self, by: Asker, q: Option<&str>) -> Reply {
+        let wait = query_num(q, "wait_ms").map_or(Duration::ZERO, Duration::from_millis).min(prove::MOST_WAIT);
+        let (end, mut stop) = (Instant::now() + wait, self.stop.clone());
+        loop {
+            let job = match self.of_prover(by, WireMsg::PollProverJob { prover_id: by.id }).await {
+                Ok(m) => m.into_iter().find_map(|m| if let WireMsg::ProverJobAssigned { job } = m { job } else { None }),
+                Err(r) => return r,
+            };
+            if job.is_some() || Instant::now() >= end {
+                return match serde_json::to_vec(&json!({ "ok": Lease { prover_id: by.id, profile: self.profile.clone(), job } })) {
+                    Ok(b) => reply(StatusCode::OK, b, false),
+                    Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                };
+            }
+            tokio::select! {
+                () = set(&mut stop) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
+                () = tokio::time::sleep(LEASE_POLL) => {}
+            }
+        }
+    }
+
+    /// `POST` [`prove::SUBMIT_PATH`]: a proof, which the state machine checks before it answers.
+    async fn proved(&self, by: Asker, body: &[u8]) -> Reply {
+        if !by.sent(body) {
+            return refuse(StatusCode::UNAUTHORIZED, "another body than the one that is signed");
+        }
+        match parse::<ProverOutput>(body) {
+            Ok(output) => self.of_prover(by, WireMsg::SubmitProverOutput { output }).await.map_or_else(|r| r, |_| answer(RpcResponse::Ok(json!("accepted")))),
+            Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+        }
+    }
+
     /// Whether the sequencer has to be asked, because this node only serves wallets.
     fn gateway(&self) -> bool {
         self.role == RoleKind::LightClient
@@ -691,10 +786,18 @@ impl Server {
                     Err(e) => bad(e),
                 };
             }
+            if let Some(seq) = path.strip_prefix("/light/batch/") {
+                return match seq.parse() {
+                    Ok(seq) => self.asked(RpcRequest::GetBatch { seq }).await,
+                    Err(_) => bad("a batch's number".into()),
+                };
+            }
             return match path {
                 "/health" if self.core.is_closed() => refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
                 "/health" => answer(RpcResponse::Ok(json!({ "status": "ready", "role": self.role.as_str() }))),
-                "/status" => self.asked(RpcRequest::Status).await,
+                "/ready" => self.ready().await,
+                "/status" => self.status().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v))),
+                "/metrics" => self.metrics().await,
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
                 "/ticket-keys" => {
@@ -799,7 +902,18 @@ impl Server {
         if path == "/peer" && req.method() == Method::POST && !self.authorized(req.headers()) {
             return reply(StatusCode::UNAUTHORIZED, json!({ "error": "no such peer" }).to_string().into_bytes(), false);
         }
-        let most = if path == "/peer" { MAX_PEER_BODY } else { MAX_BODY };
+        let prover = matches!((req.method(), path.as_str()), (&Method::GET, prove::LEASE_PATH) | (&Method::POST, prove::SUBMIT_PATH));
+        let asker = if prover {
+            let said = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+            let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
+            match self.provers.asker(said, req.method().as_str(), target) {
+                Ok(a) => Some(a),
+                Err(e) => return refuse(StatusCode::UNAUTHORIZED, &e),
+            }
+        } else {
+            None
+        };
+        let most = if path == "/peer" || prover { MAX_PEER_BODY } else { MAX_BODY };
         let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("a body of more than {} MiB", most >> 20));
         let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         if length.is_some_and(|n| n > most as u64) {
@@ -812,7 +926,11 @@ impl Server {
             Ok(Err(e)) => return refuse(StatusCode::BAD_REQUEST, &format!("the body: {e}")),
             Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
         };
-        self.route(&parts.method, &path, parts.uri.query(), &parts.headers, body).await
+        match asker {
+            Some(by) if parts.method == Method::GET => self.lease(by, parts.uri.query()).await,
+            Some(by) => self.proved(by, &body).await,
+            None => self.route(&parts.method, &path, parts.uri.query(), &parts.headers, body).await,
+        }
     }
 }
 
@@ -933,6 +1051,10 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         _ => return Err("onion_bind_addr and onion_key_file go together".into()),
     };
     let onion_addr = onion.as_ref().map(|(l, _)| l.local_addr()).transpose().map_err(|e| e.to_string())?;
+    let provers = Outsiders::of(manifest.vault_address()?, if role == RoleKind::Sequencer { &cfg.prover_keys } else { &[] })?;
+    if !provers.keys.is_empty() && cfg.auth_token.is_none() {
+        return Err("prover_keys are for provers outside the network, and without an auth_token everybody outside is a peer".into());
+    }
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
     let (core_tx, mut core_rx) = mpsc::channel(CORE_QUEUE);
     let (ws, _) = broadcast::channel(4_096);
@@ -988,14 +1110,16 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
 
     // L1. The client may block, and is made, used and dropped on its own thread.
     let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone());
+    let looks = if crate::l1::is_local(&crate::l1::rpc_url(&manifest)) { every } else { every.max(REMOTE_L1) };
+    let l1_watch = Arc::new(L1Watch::new(looks));
+    let watching = l1_watch.clone();
     let (made_tx, made) = oneshot::channel();
     thread("ssq-l1".into(), move || {
         let operator = l1_cfg.secret_key_file.as_deref().filter(|_| role == RoleKind::Sequencer);
         match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
             Ok(client) => {
                 let _ = made_tx.send(Ok(()));
-                let every = if crate::l1::is_local(&crate::l1::rpc_url(&l1_manifest)) { every } else { every.max(REMOTE_L1) };
-                l1_loop(role, &client, every, l1_rx, &l1_core, &l1_slot, &l1_ws);
+                l1_loop(role, &client, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching);
             }
             Err(e) => drop(made_tx.send(Err(e))),
         }
@@ -1034,7 +1158,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         }
     });
 
-    let server = Arc::new(Server { role, token: cfg.auth_token, sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, stop: stopping.clone() });
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencer: base_url(&manifest.sequencer_url), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone() });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

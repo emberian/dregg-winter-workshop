@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana-squared front`: what strangers reach of a network. It serves a built web app at `/` and, under `/node`, what a browser needs of the node that
+//! serves wallets: to look, to hand in an action, and to ask the faucet. It holds no key and no state, and it is the one process with a public address.
+//!
+//! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics`, the provers' paths and what a node
+//! may add later answer 404 here. An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes and one run
+//! of the ledger's program.
+//!
+//! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments. All of them together have a number of actions a
+//! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. A look that many want at once is asked of the node once a
+//! second, and events come from one socket for all.
+//!
+//! **Who asks.** The address is the connection's, or, of a connection from one of `behind`, the last that a proxy put into `X-Forwarded-For`. It is kept in
+//! memory for as long as its limits need it, and in no log.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::Deserialize;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
+
+use crate::net::{Reply, refuse, reply, websocket};
+use crate::wire::WsEvent;
+
+/// `front.toml`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontConfig {
+    pub bind_addr: String,
+    /// The built web app. It is read once, at the start.
+    pub web_root: PathBuf,
+    /// The node that serves wallets, and the faucet if there is one: on this machine or its private network.
+    pub node: String,
+    #[serde(default)]
+    pub faucet: Option<String>,
+    /// Proxies whose word on who asks is taken.
+    #[serde(default)]
+    pub behind: Vec<IpAddr>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// How much is let through.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Looks of one address in ten seconds.
+    pub looks: u32,
+    /// Actions of one address in ten minutes, and of all in a minute.
+    pub actions: u32,
+    pub all_actions: u32,
+    /// Faucet payments one address is let ask for in a day.
+    pub faucet: u32,
+    /// Open sockets for events of one address, and of all.
+    pub sockets: usize,
+    pub all_sockets: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { looks: 200, actions: 20, all_actions: 60, faucet: 3, sockets: 4, all_sockets: 500 }
+    }
+}
+
+/// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
+const KINDS: [&str; 4] = ["create_account", "transfer_or_exit", "fission_order", "message"];
+/// The largest action: a transfer with two one-time signatures in hex is 67 KB, and a spend of notes 210 KB.
+const MOST: usize = 512 << 10;
+/// The largest answer of the node.
+const MOST_ANSWER: usize = 32 << 20;
+/// Requests at once, of everybody.
+const ROOM: usize = 512;
+/// How long an answer to a look is good for everybody who asks the same.
+const FRESH: Duration = Duration::from_secs(1);
+/// Answers to looks that are kept.
+const KEPT: usize = 256;
+const LOOK: Duration = Duration::from_secs(20);
+const ACT: Duration = Duration::from_secs(300);
+/// The body of a slow sender.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// Addresses whose limits are remembered at once.
+const MOST_KNOWN: usize = 100_000;
+
+/// Whether `GET /node<path>` is somebody's look at the ledger.
+fn looks(path: &str) -> bool {
+    let tail = |head: &str| path.strip_prefix(head);
+    matches!(path, "/network" | "/state" | "/status" | "/next" | "/health" | "/faucet")
+        || tail("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether `POST /node<path>` with this body is something that strangers do here.
+fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    struct Kind {
+        kind: String,
+    }
+    match path {
+        "/faucet" | "/swap" | "/exit" => Ok(()),
+        "/submit" => match serde_json::from_slice::<Kind>(body) {
+            Ok(k) if KINDS.contains(&k.kind.as_str()) => Ok(()),
+            _ => Err("not an action that this network takes from outside"),
+        },
+        _ => Err("no such thing here"),
+    }
+}
+
+// --- Limits ---
+
+/// So many in a time, refilled evenly.
+#[derive(Clone, Copy)]
+struct Bucket {
+    left: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn take(&mut self, most: u32, span: Duration, now: Instant) -> bool {
+        let gained = now.duration_since(self.at).as_secs_f64() / span.as_secs_f64() * f64::from(most);
+        (self.left, self.at) = ((self.left + gained).min(f64::from(most)), now);
+        let ok = self.left >= 1.0;
+        if ok {
+            self.left -= 1.0;
+        }
+        ok
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum What {
+    Look,
+    Act,
+    Faucet,
+}
+
+const SPAN: fn(What) -> Duration = |w| match w {
+    What::Look => Duration::from_secs(10),
+    What::Act => Duration::from_secs(600),
+    What::Faucet => Duration::from_secs(86_400),
+};
+
+#[derive(Default)]
+struct Known {
+    each: HashMap<(IpAddr, What), Bucket>,
+    all: Option<Bucket>,
+    sockets: HashMap<IpAddr, usize>,
+}
+
+impl Known {
+    fn admit(&mut self, l: &Limits, who: IpAddr, what: What, now: Instant) -> Result<(), &'static str> {
+        if self.each.len() >= MOST_KNOWN {
+            self.each.retain(|(_, w), b| now.duration_since(b.at) < SPAN(*w));
+            if self.each.len() >= MOST_KNOWN {
+                return Err("too many ask at once: try again in a while");
+            }
+        }
+        let (most, no) = match what {
+            What::Look => (l.looks, "you ask too often: wait some seconds"),
+            What::Act => (l.actions, "too many actions from your address: wait some minutes"),
+            What::Faucet => (l.faucet, "the faucet has paid your address today"),
+        };
+        if !self.each.entry((who, what)).or_insert(Bucket { left: f64::from(most), at: now }).take(most, SPAN(what), now) {
+            return Err(no);
+        }
+        let all = self.all.get_or_insert(Bucket { left: f64::from(l.all_actions), at: now });
+        if what == What::Look || all.take(l.all_actions, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
+    }
+}
+
+/// Whose limits an address has: of IPv6 a customer has at least a /64.
+fn known_as(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
+        v4 => v4,
+    }
+}
+
+fn who(peer: IpAddr, headers: &HeaderMap, behind: &[IpAddr]) -> IpAddr {
+    let said = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse().ok();
+    known_as(if behind.contains(&peer.to_canonical()) { said().unwrap_or(peer) } else { peer })
+}
+
+// --- The web app ---
+
+struct File {
+    mime: &'static str,
+    body: Bytes,
+}
+
+fn mime(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript",
+        "css" => "text/css",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Every file under `root`, by its path from there. A path that is not among them is not there, whatever is on the disk.
+fn site(root: &Path) -> Result<HashMap<String, File>, String> {
+    let (mut files, mut dirs) = (HashMap::new(), vec![root.to_path_buf()]);
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let (path, kind) = (e.path(), e.file_type().map_err(|e| e.to_string())?);
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let name = path.strip_prefix(root).ok().and_then(|p| p.to_str()).ok_or("a file whose name is no text")?;
+                let body = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?.into();
+                files.insert(format!("/{name}"), File { mime: mime(&path), body });
+            }
+        }
+    }
+    if !files.contains_key("/index.html") {
+        return Err(format!("{} has no index.html", root.display()));
+    }
+    Ok(files)
+}
+
+// --- The server ---
+
+type Kept = Arc<tokio::sync::Mutex<Option<(Instant, StatusCode, Bytes)>>>;
+
+struct Front {
+    files: HashMap<String, File>,
+    node: String,
+    faucet: Option<String>,
+    behind: Vec<IpAddr>,
+    limits: Limits,
+    http: reqwest::Client,
+    known: Mutex<Known>,
+    kept: Mutex<HashMap<String, (Instant, Kept)>>,
+    events: broadcast::Sender<WsEvent>,
+    stop: watch::Receiver<bool>,
+}
+
+/// One of an address's sockets, until it is dropped.
+struct Seat {
+    front: Arc<Front>,
+    who: IpAddr,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut k = self.front.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = k.sockets.get_mut(&self.who) {
+            *n -= 1;
+            if *n == 0 {
+                k.sockets.remove(&self.who);
+            }
+        }
+    }
+}
+
+impl Front {
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn admit(&self, who: IpAddr, what: What) -> Result<(), Reply> {
+        self.known().admit(&self.limits, who, what, Instant::now()).map_err(|why| {
+            let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, why);
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+            r
+        })
+    }
+
+    fn base(&self, path: &str) -> Option<&str> {
+        if path == "/faucet" { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
+    }
+
+    async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
+        let failed = |why: &str| (StatusCode::BAD_GATEWAY, Bytes::from(serde_json::json!({ "error": why }).to_string()));
+        let Some(base) = self.base(path) else { return failed("no such thing here") };
+        let sent = self.http.request(method, format!("{base}{path}")).timeout(wait).header(header::CONTENT_TYPE, "application/json").body(body).send().await;
+        let Ok(mut r) = sent else { return failed("the node does not answer") };
+        let (status, mut out) = (r.status(), Vec::new());
+        loop {
+            match r.chunk().await {
+                Ok(Some(c)) if out.len() + c.len() <= MOST_ANSWER => out.extend_from_slice(&c),
+                Ok(None) => return (status, out.into()),
+                _ => return failed("the node's answer broke off"),
+            }
+        }
+    }
+
+    /// A look, asked of the node once for all who want it within [`FRESH`].
+    async fn look(&self, path: &str) -> Reply {
+        // The slot an action goes into has to be the one there is now.
+        if path == "/next" {
+            let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
+            return passed(status, b);
+        }
+        let slot = {
+            let (mut kept, now) = (self.kept.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
+            if kept.len() >= KEPT {
+                kept.retain(|_, k| now.duration_since(k.0) < FRESH || Arc::strong_count(&k.1) > 1);
+            }
+            let k = kept.entry(path.into()).or_insert_with(|| (now, Kept::default()));
+            k.0 = now;
+            k.1.clone()
+        };
+        let mut at = slot.lock().await;
+        if let Some((when, status, b)) = at.as_ref()
+            && when.elapsed() < FRESH
+        {
+            return passed(*status, b.clone());
+        }
+        let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
+        *at = Some((Instant::now(), status, b.clone()));
+        passed(status, b)
+    }
+
+    fn file(&self, path: &str) -> Reply {
+        let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
+            let mut r = Response::new(Full::new(Bytes::from_static(b"Not found.\n")));
+            *r.status_mut() = StatusCode::NOT_FOUND;
+            return guarded(r);
+        };
+        let mut r = Response::new(Full::new(f.body.clone()));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(f.mime));
+        // The bundler puts a digest of its bytes into the name of each file there.
+        let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        guarded(r)
+    }
+
+    fn listen(self: &Arc<Self>, who: IpAddr, req: &mut Request<Incoming>) -> Reply {
+        {
+            let mut k = self.known();
+            let (all, mine) = (k.sockets.values().sum::<usize>(), k.sockets.get(&who).copied().unwrap_or(0));
+            if mine >= self.limits.sockets || all >= self.limits.all_sockets {
+                return refuse(StatusCode::TOO_MANY_REQUESTS, "too many sockets");
+            }
+            k.sockets.insert(who, mine + 1);
+        }
+        let seat = Seat { front: self.clone(), who };
+        websocket(req, self.events.subscribe(), self.stop.clone(), seat)
+    }
+
+    async fn serve(self: Arc<Self>, peer: IpAddr, mut req: Request<Incoming>) -> Reply {
+        let (path, head) = (req.uri().path().to_string(), req.method() == Method::HEAD);
+        let Some(path) = path.strip_prefix("/node") else {
+            if !head && req.method() != Method::GET {
+                return guarded(refuse(StatusCode::METHOD_NOT_ALLOWED, "GET"));
+            }
+            return self.file(&path);
+        };
+        let who = who(peer, req.headers(), &self.behind);
+        match *req.method() {
+            Method::OPTIONS => reply(StatusCode::NO_CONTENT, Vec::new(), true),
+            Method::GET if path == "/ws" => match self.admit(who, What::Look) {
+                Ok(()) => self.listen(who, &mut req),
+                Err(r) => r,
+            },
+            Method::GET if looks(path) => match self.admit(who, What::Look) {
+                Ok(()) => self.look(path).await,
+                Err(r) => r,
+            },
+            Method::POST if matches!(path, "/submit" | "/swap" | "/exit" | "/faucet" | "/quote") => {
+                let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST).collect()).await {
+                    Ok(Ok(b)) => b.to_bytes(),
+                    Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
+                    Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
+                };
+                let what = match path {
+                    "/quote" => What::Look,
+                    "/faucet" => What::Faucet,
+                    _ => What::Act,
+                };
+                // What is not taken here uses up nobody's share.
+                if let Err(why) = if what == What::Look { Ok(()) } else { acts(path, &body) } {
+                    return refuse(StatusCode::BAD_REQUEST, why);
+                }
+                if let Err(r) = self.admit(who, what) {
+                    return r;
+                }
+                let (status, b) = self.ask(Method::POST, path, body, if what == What::Look { LOOK } else { ACT }).await;
+                passed(status, b)
+            }
+            _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+        }
+    }
+}
+
+fn passed(status: StatusCode, b: Bytes) -> Reply {
+    let mut r = reply(status, Vec::new(), true);
+    *r.body_mut() = Full::new(b);
+    r
+}
+
+/// What a browser is told of a page of ours. The page's own policy is in its HTML.
+fn guarded(mut r: Reply) -> Reply {
+    const SAYS: [(HeaderName, &str); 4] = [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (HeaderName::from_static("cross-origin-opener-policy"), "same-origin"),
+    ];
+    for (k, v) in SAYS {
+        r.headers_mut().insert(k, HeaderValue::from_static(v));
+    }
+    r
+}
+
+/// Pass the node's events on to everybody who listens, from one socket.
+async fn relay(node: String, events: broadcast::Sender<WsEvent>) {
+    let host = node.trim_start_matches("http://").to_string();
+    loop {
+        if let Ok(tcp) = TcpStream::connect(&host).await
+            && let Ok((mut ws, _)) = tokio_tungstenite::client_async(format!("ws://{host}/ws"), tcp).await
+        {
+            // The node pings every twenty seconds.
+            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(60), ws.next()).await {
+                if let Some(e) = m.to_text().ok().and_then(|t| serde_json::from_str(t).ok()) {
+                    let _ = events.send(e);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Serve HTTP/1.1 on `listener` with `answer`, at most `most` connections at once.
+pub(crate) async fn listen<F>(listener: TcpListener, most: usize, answer: impl Fn(IpAddr, Request<Incoming>) -> F + Clone + Send + Sync + 'static)
+where
+    F: Future<Output = Reply> + Send + 'static,
+{
+    let room = Arc::new(Semaphore::new(most));
+    loop {
+        let permit: OwnedSemaphorePermit = room.clone().acquire_owned().await.expect("the semaphore stays open");
+        let Ok((conn, from)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        let (answer, from): (_, SocketAddr) = (answer.clone(), from);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = conn.set_nodelay(true);
+            let service = service_fn(move |req| {
+                let reply = answer(from.ip(), req);
+                async move { Ok::<_, Infallible>(reply.await) }
+            });
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
+            // An error is the other side's.
+            let _ = http.serve_connection(TokioIo::new(conn), service).with_upgrades().await;
+        });
+    }
+}
+
+/// Serve until the process ends.
+pub async fn run(c: FrontConfig) -> Result<(), String> {
+    let plain = |u: &str| {
+        let u = u.trim_end_matches('/').to_string();
+        if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
+    };
+    let node = plain(&c.node)?;
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
+    let (events, _) = broadcast::channel(256);
+    // It stays up for as long as this runs.
+    let (_running, stop) = watch::channel(false);
+    let files = site(&c.web_root)?;
+    let listener = TcpListener::bind(&c.bind_addr).await.map_err(|e| format!("{}: {e}", c.bind_addr))?;
+    eprintln!("serving {} files and {node} at http://{}", files.len(), c.bind_addr);
+    let front = Arc::new(Front {
+        files,
+        faucet: c.faucet.as_deref().map(plain).transpose()?,
+        behind: c.behind,
+        limits: c.limits,
+        http,
+        known: Mutex::default(),
+        kept: Mutex::default(),
+        events: events.clone(),
+        stop,
+        node: node.clone(),
+    });
+    tokio::spawn(relay(node, events));
+    listen(listener, ROOM + front.limits.all_sockets, move |from, req| front.clone().serve(from, req)).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strangers_get_what_is_named_and_nothing_else() {
+        let k = "ab".repeat(32);
+        for p in ["/network", "/state", "/status", "/next", "/faucet", "/light/batch/0", &format!("/light/account/{k}")] {
+            assert!(looks(p), "{p}");
+        }
+        for p in ["/peer", "/rpc", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
+            assert!(!looks(p), "{p}");
+        }
+        assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok());
+        for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}")] {
+            assert!(acts(p, b.as_bytes()).is_err(), "{p} {b}");
+        }
+    }
+
+    #[test]
+    fn an_address_has_its_share_and_all_have_theirs() {
+        let (l, now, mut k) = (Limits { actions: 2, all_actions: 3, ..Limits::default() }, Instant::now(), Known::default());
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        for _ in 0..2 {
+            k.admit(&l, ip(1), What::Act, now).unwrap();
+        }
+        assert!(k.admit(&l, ip(1), What::Act, now).unwrap_err().contains("your address"));
+        k.admit(&l, ip(2), What::Act, now).unwrap();
+        assert!(k.admit(&l, ip(3), What::Act, now).unwrap_err().contains("busy"));
+        k.admit(&l, ip(3), What::Look, now).unwrap();
+        // Half of ten minutes gives one of two back, and a minute all of everybody's.
+        k.admit(&l, ip(1), What::Act, now + Duration::from_secs(301)).unwrap();
+        assert!(k.admit(&l, ip(1), What::Act, now + Duration::from_secs(302)).is_err());
+    }
+
+    #[test]
+    fn who_asks_is_a_proxys_word_only_where_it_is_ours() {
+        let (proxy, stranger) = (IpAddr::from([100, 64, 0, 3]), IpAddr::from([8, 8, 8, 8]));
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("1.1.1.1, 2.2.2.2"));
+        assert_eq!(who(proxy, &h, &[proxy]), IpAddr::from([2, 2, 2, 2]), "what the proxy added, and not what it was told");
+        assert_eq!(who(stranger, &h, &[proxy]), stranger);
+        assert_eq!(who(proxy, &HeaderMap::new(), &[proxy]), proxy);
+        let six = |s: &str| known_as(s.parse().unwrap());
+        assert_eq!(six("2001:db8:1:2:3::4"), six("2001:db8:1:2::9"));
+        assert_ne!(six("2001:db8:1:2::1"), six("2001:db8:1:3::1"));
+        assert_eq!(six("::ffff:9.9.9.9"), IpAddr::from([9, 9, 9, 9]));
+    }
+
+    #[test]
+    fn a_site_is_the_files_it_had_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(site(dir.path()).is_err());
+        std::fs::write(dir.path().join("index.html"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/a.wasm"), "y").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hosts", dir.path().join("hosts")).unwrap();
+        let s = site(dir.path()).unwrap();
+        let mut names: Vec<_> = s.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["/assets/a.wasm", "/index.html"]);
+        assert_eq!(s["/assets/a.wasm"].mime, "application/wasm");
+    }
+}

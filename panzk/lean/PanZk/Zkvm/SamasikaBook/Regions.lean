@@ -203,14 +203,14 @@ theorem block_region (hs : IsComp H Q sponge) : RegionSatisfiesContract samasika
     have pl : (V t.c.id).toNat = (V t.a.id).toNat % ssqParams.slotsPerEpoch := by rw [← e18]; exact tick.place
     have cross : (ssqParams.epochOf (V t.a.id).toNat ≠ (h.v V).summary.epoch) ↔ ¬ V t.b.id = V h.clock.c.id := by
       rw [← ep, ← BitVec.toNat_inj]; exact Iff.rfl
-    have range : ssqParams.inSeedRange (V t.a.id).toNat = decide ((V t.c.id).toNat < 8192) := by
+    have range : ssqParams.inSeedRange (V t.a.id).toNat = decide ((V t.c.id).toNat < 688128) := by
       unfold Params.inSeedRange; rw [← pl]; rfl
     unfold step
     simp only [ts, range, cross]
     unfold Head.summary HW.v
     dsimp only
     rw [e4, e5, e6, e7, e11, e12, e10.1]
-    by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 8192 <;> simp [c, k]
+    by_cases c : V t.b.id = V h.clock.c.id <;> by_cases k : (V t.c.id).toNat < 688128 <;> simp [c, k]
   · rw [qr]
     simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12]
     unfold takenOf

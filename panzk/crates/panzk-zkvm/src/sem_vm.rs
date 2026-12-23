@@ -5504,7 +5504,7 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy,
         proof: &SemVmBinPcsProof,
     ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
-        if policy.chain.is_some() {
+        if matches!(policy.shape, Shape::Keccak(_)) {
             return Err(SemVmError::Opening("a Keccak transcript has no duplex state".into()));
         }
         let (bound, claims, t) = self.before_opening(stmt, policy, proof)?;
@@ -7333,10 +7333,37 @@ pub struct SemBinPcsPolicy<E: ChallengeField = BinExt> {
     /// Where the proof goes, which picks `target`'s row (`BinPcsParams::for_destination`).
     pub dest: Destination,
     pub encoding: OpeningEncoding,
-    /// Keccak-256 for the transcript and the trees, which a chain computes natively, and a shape of opening whose field work is
-    /// small ([`Self::keccak`]).
-    chain: Option<ChainOpening>,
+    shape: Shape,
     field: core::marker::PhantomData<E>,
+}
+
+/// Whose shape a policy's opening has, and the hash of its transcript and trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// The target's row for the destination.
+    Row,
+    /// Keccak-256 for the transcript and the trees, which a chain computes natively, and a shape of opening whose field work is
+    /// small ([`SemBinPcsPolicy::keccak`]).
+    Keccak(ChainOpening),
+    /// The word duplex and its trees, as a row has, for a table of rows that checks the proof ([`SemBinPcsPolicy::table`]).
+    Table(TableOpening),
+}
+
+/// The shape of an opening for a proof that a table of rows checks ([`SemBinPcsPolicy::table`]): the code's rate, the variables of the
+/// final polynomial, the bits of grinding, the variables of the first fold, and the most a later one has. The later folds are as few as
+/// that allows and as even as they can be, the larger first. The queries are the accounting's for the policy's target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableOpening {
+    pub log_inv_rate: usize,
+    pub final_vars: usize,
+    pub grinding: u32,
+    pub first_fold: usize,
+    pub fold: usize,
+}
+
+/// `vars` variables in `trees` folds as even as they can be, the larger first.
+fn even_folds(vars: usize, trees: usize) -> impl Iterator<Item = usize> {
+    (0..trees).map(move |i| vars / trees + usize::from(i < vars % trees))
 }
 
 /// The shape of an opening for a program on a chain ([`SemBinPcsPolicy::keccak`]): the code's rate, the variables of the final
@@ -7357,9 +7384,8 @@ impl SemBinPcsPolicy {
     /// `target`'s row for `dest` under [`OpeningEncoding::Merged`], for proofs a native verifier
     /// reads.
     pub fn new(target: BinTarget, dest: Destination) -> Self {
-        Self { target, dest, encoding: OpeningEncoding::Merged, chain: None, field: core::marker::PhantomData }
+        Self { target, dest, encoding: OpeningEncoding::Merged, shape: Shape::Row, field: core::marker::PhantomData }
     }
-
 
     /// For a program on a chain that hashes natively and has no field instructions: `dsig_solana_wire::semvm` checks these proofs. A
     /// receiver of either kind refuses the other.
@@ -7369,14 +7395,20 @@ impl SemBinPcsPolicy {
 
     /// [`Self::keccak`] with an opening of the shape `shape`.
     pub fn keccak_shaped(target: BinTarget, shape: ChainOpening) -> Self {
-        Self { chain: Some(shape), ..Self::new(target, Destination::Chain) }
+        Self { shape: Shape::Keccak(shape), ..Self::new(target, Destination::Chain) }
+    }
+
+    /// For a table of rows that checks the proof, its hashing included: every permutation is 37 or 38 rows, so the opening's shape is
+    /// the caller's, and what is hashed is a function of it alone ([`OpeningEncoding::CanopyPaths`]).
+    pub fn table(target: BinTarget, shape: TableOpening) -> Self {
+        Self { shape: Shape::Table(shape), encoding: OpeningEncoding::CanopyPaths, ..Self::new(target, Destination::Chain) }
     }
 }
 
 impl<E: ChallengeField> SemBinPcsPolicy<E> {
     /// The same policy with the proof over the challenge field `F`.
     pub fn over<F: ChallengeField>(self) -> SemBinPcsPolicy<F> {
-        SemBinPcsPolicy { target: self.target, dest: self.dest, encoding: self.encoding, chain: self.chain, field: core::marker::PhantomData }
+        SemBinPcsPolicy { target: self.target, dest: self.dest, encoding: self.encoding, shape: self.shape, field: core::marker::PhantomData }
     }
 
     /// The same target under `encoding` ([`OpeningEncoding::CanopyPaths`] for proofs a program
@@ -7386,7 +7418,7 @@ impl<E: ChallengeField> SemBinPcsPolicy<E> {
     }
 
     fn transcript(&self) -> BinTranscript {
-        if self.chain.is_some() { BinTranscript::new_evm(PROTOCOL_KECCAK) } else { BinTranscript::new(PROTOCOL_BINPCS) }
+        if matches!(self.shape, Shape::Keccak(_)) { BinTranscript::new_evm(PROTOCOL_KECCAK) } else { BinTranscript::new(PROTOCOL_BINPCS) }
     }
 
     /// Hashing costs such a verifier next to nothing beside a product, so the final polynomial is small and the trees are many:
@@ -7394,20 +7426,31 @@ impl<E: ChallengeField> SemBinPcsPolicy<E> {
     fn keccak_params(bit_vars: usize, target: BinTarget, shape: ChainOpening) -> Result<BinPcsParams, String> {
         let left = bit_vars.checked_sub(6 + shape.final_vars + 5 + 2).ok_or("a table too small for a chain's opening")? + 2;
         let trees = (left / 3).max(left.div_ceil(4));
-        let folds = (0..trees).map(|i| left / trees + usize::from(i < left % trees)).collect();
-        BinPcsParams::new_with_schedule(bit_vars, shape.log_inv_rate, [vec![5], folds].concat(), shape.final_vars, target, shape.grinding)
+        let folds = [5].into_iter().chain(even_folds(left, trees)).collect();
+        BinPcsParams::new_with_schedule(bit_vars, shape.log_inv_rate, folds, shape.final_vars, target, shape.grinding)
             .map(BinPcsParams::with_keccak_merkle)
             .map_err(|e| format!("params: {e:?}"))
     }
 
+    /// The opening parameters of a table of `2^bit_vars` bits under a [`TableOpening`].
+    pub(crate) fn table_params(bit_vars: usize, target: BinTarget, shape: TableOpening) -> Result<BinPcsParams, String> {
+        let left = bit_vars.checked_sub(6 + shape.final_vars + shape.first_fold).ok_or("a table too small for the opening's folds")?;
+        if shape.fold == 0 {
+            return Err("folds of no variables".into());
+        }
+        let folds = [shape.first_fold].into_iter().chain(even_folds(left, left.div_ceil(shape.fold))).collect();
+        BinPcsParams::new_with_schedule(bit_vars, shape.log_inv_rate, folds, shape.final_vars, target, shape.grinding).map_err(|e| format!("params: {e:?}"))
+    }
+
     /// The opening parameters of a table with this layout.
     pub(crate) fn params(&self, layout: &Layout) -> Result<BinPcsParams, String> {
-        if let Some(shape) = self.chain {
-            return Self::keccak_params(layout.committed_vars(), self.target, shape);
+        let vars = layout.committed_vars();
+        Ok(match self.shape {
+            Shape::Keccak(shape) => return Self::keccak_params(vars, self.target, shape),
+            Shape::Table(shape) => Self::table_params(vars, self.target, shape)?,
+            Shape::Row => BinPcsParams::for_destination(vars, self.target, self.dest).map_err(|e| format!("params: {e:?}"))?,
         }
-        Ok(BinPcsParams::for_destination(layout.committed_vars(), self.target, self.dest)
-            .map_err(|e| format!("params: {e:?}"))?
-            .with_encoding(self.encoding))
+        .with_encoding(self.encoding))
     }
 }
 

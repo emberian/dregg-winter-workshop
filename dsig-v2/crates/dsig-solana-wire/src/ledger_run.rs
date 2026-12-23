@@ -70,7 +70,7 @@ pub const VALUE: u64 = 0;
 /// A call. Down: a message its signers signed above, which runs as its entry is taken or goes back. Up: an instruction for a program
 /// above ([`crate::bridge_vault::Call`]).
 pub const CALL: u64 = 1;
-/// An account of a Solana program, on its way to the other side with its data.
+/// An account of a Solana program, on its way to the other side with its data ([`crate::crossing`]).
 pub const ACCOUNT: u64 = 2;
 /// Up only: the entry numbered in `data` goes back to whom it named (Lean `kBack`).
 pub const BACK: u64 = 3;

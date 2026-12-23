@@ -60,10 +60,11 @@ impl SemVmProgram {
                 // the multiplication segment's claim and the mask segment's.
                 (2, $p + 4)
             };
-            (1, $co:expr, $p:expr) => {{
-                let n = ($co).num_regions();
-                (n, 1 + n)
-            }};
+            (1, $co:expr, $p:expr) => {
+                // The outer sum-check's end and the one inner sum-check's, whatever the
+                // number of regions; a claim a region.
+                (($co).num_regions(), 2)
+            };
             (2, $co:expr, $p:expr) => {
                 (1, 2)
             };
@@ -248,15 +249,16 @@ mod tests {
         let mut shape = prog.compute_shape(&exec, true, false);
         let runs = prog.zk_query_ordinals(&exec.statement, &shape).unwrap();
         // The regions batch holds the entry rows and the aligned-sponge
-        // companion beside the leaf's one region: three claims.
+        // companion beside the leaf's one region: three claims, three products and the
+        // ends of the two shared sum-checks.
         assert_eq!(
             runs.iter().map(|r| (r.family, r.claims.len(), r.queries.len())).collect::<Vec<_>>(),
-            [("regions", 3, 10), ("arena_link", 5, 17), ("aligned_link", 2, 2), ("wiring", 2, 3)]
+            [("regions", 3, 8), ("arena_link", 5, 17), ("aligned_link", 2, 2), ("wiring", 2, 3)]
         );
         let end = runs.last().unwrap();
         assert_eq!(
             (end.slots.end, end.claims.end, end.queries.end),
-            (345, 12, 32)
+            (301, 12, 30)
         );
         let mut zeros = vec![BinExt::ZERO; end.slots.end + 2 * 20];
         assert!(check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));

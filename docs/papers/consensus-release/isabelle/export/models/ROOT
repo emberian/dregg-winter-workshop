@@ -1,0 +1,14 @@
+chapter Conformance
+
+(* Executable versions of the consensus models of session Consensus_Models (Algorithm 1 line by
+   line, the weighted Tendermint model, the CometBFT model), exported as SML for the
+   pqtr-conformance tests (see README.md in the directory above). Only the four model theories
+   are loaded, not the executions of Runs_*. *)
+
+session Conformance_Models = Consensus_Coupling +
+  options [timeout = 900]
+  sessions
+    Consensus_Models
+  theories
+    Conf_Models
+  export_files (in "../generated") [1] "*:code/**"

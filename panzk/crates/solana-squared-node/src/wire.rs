@@ -1813,6 +1813,8 @@ pub enum RpcRequest {
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
+    /// `GET /light/batch/<seq>`: a certified batch with what it pays, for the calls on L1 that claim it.
+    GetBatch { seq: u64 },
     /// Fetch horizon-routed nullifier interval gap openings (`routed_nullifiers::SpendTx`) for `(nk, born, horizon)`.
     GetRoutedNullifierWitness { nk_hex: String, born: u64, horizon: u64 },
     /// Submit an observed `Preconf` directly to a Watchtower.

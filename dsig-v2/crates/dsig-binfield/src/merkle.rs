@@ -18,6 +18,7 @@
 
 use dsig_field::Field;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge, State, hash_addressed_nodes_batch, keccak_p12_batch};
+use dsig_field::merkle::octopus_open;
 use dsig_field::par;
 
 use crate::ext::{BinExt, ChallengeField};
@@ -196,28 +197,7 @@ impl BinMerkleTree {
 
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
     pub fn open(&self, indices: &[usize]) -> Vec<BinDigest> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.push(self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
+        octopus_open(self.leaves, &self.nodes, indices)
     }
 }
 
@@ -230,48 +210,6 @@ pub fn bin_root_from_opening(
     siblings: &[BinDigest],
 ) -> Option<BinDigest> {
     BinMerkleHash::TURBOSHAKE48.root_from_opening(tree, height, leaves, siblings)
-}
-
-pub(crate) fn root_from_opening_with(
-    height: usize,
-    leaves: &[(usize, BinDigest)],
-    siblings: &[BinDigest],
-    hash: impl Fn(u32, u64, &BinDigest, &BinDigest) -> BinDigest,
-) -> Option<BinDigest> {
-    if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return None;
-    }
-    if height == 0 {
-        return (leaves.len() == 1 && leaves[0].0 == 0 && siblings.is_empty()).then_some(leaves[0].1);
-    }
-    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
-        return None;
-    }
-    let mut level: Vec<(usize, BinDigest)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
-    let mut sib = siblings.iter();
-    let mut cur_level = 1u32;
-    while level[0].0 > 1 {
-        let half = 1usize << (height - cur_level as usize);
-        let mut next = Vec::with_capacity(level.len());
-        let mut k = 0;
-        while k < level.len() {
-            let (node, digest) = level[k];
-            let (left, right) = if k + 1 < level.len() && level[k + 1].0 == node ^ 1 {
-                k += 2;
-                (digest, level[k - 1].1)
-            } else {
-                k += 1;
-                let s = *sib.next()?;
-                if node & 1 == 0 { (digest, s) } else { (s, digest) }
-            };
-            let parent = node / 2;
-            let parent_idx = (parent - half) as u64;
-            next.push((parent, hash(cur_level, parent_idx, &left, &right)));
-        }
-        level = next;
-        cur_level += 1;
-    }
-    sib.next().is_none().then_some(level[0].1)
 }
 
 /// Hash the `2^c` canopy digests (at depth `c <= height` below the root, i.e. height `height - c`

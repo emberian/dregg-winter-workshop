@@ -9,6 +9,7 @@ pub mod circuit;
 pub mod code;
 pub mod field;
 pub mod hash;
+pub mod hashing;
 pub mod lanes;
 pub mod prover;
 #[cfg(target_arch = "x86_64")]

@@ -19,7 +19,7 @@
 //!
 //! The validator is Lean `PanZk.Pool.RoutedNullifiers.Step.VState`: [`RoutedVerifier::accept`] is
 //! `acceptsB`, [`RoutedVerifier::commit`] is `recordSpend` behind `levelOk`, and
-//! [`RoutedVerifier::end_epoch`] is `stepAdvance`. `inv_insert` and `inv_advance` show that these keep
+//! [`RoutedVerifier::end_epoch`] is `stepAdvance`. `honestView_insert_preserved` and `honestView_rollover_preserved` show that these keep
 //! the state the honest one for the history of accepted spends, and `honestView_trace_sound` that
 //! along any sequence of them no note is spent twice without a hash collision.
 //!

@@ -38,9 +38,10 @@ namespace Solana.SpanReceipt
 open PanZk.Solana.Poh (Entry)
 open Solana.SlotReceipt (Bytes EntryRec Signed Held SlotReceipt Statement pubWords words word)
 open Solana.Votor (ranks)
-open BankKey (RootBank Seams parentHash childHash lastHash lastHashOf)
-open Chain (State Collision)
-open FoldChain (Opened)
+open BankKey (RootBank RootBankAt StepWit Seams parentHash childHash lastHash lastHashOf)
+open Chain (State)
+open FoldChain (Opened OpenedAt)
+open PanZk.Passkey (sha256)
 
 set_option autoImplicit false
 
@@ -235,48 +236,58 @@ theorem links_meet : ∀ (links : List Link) (parent parentLast : Bytes) (ss : L
 
 /-! ## The chain, with each block's last blockhash and signature count -/
 
-/-- `BankKey.root_chain` with the proved chain's blocks named: claims with `RootBank` whose hashes
-meet are a chain over root records from a state that opens from the first parent hash to the last
-child hash, block `k` holding claim `k`'s signature count and last blockhash; or a SHA-256
-collision is exhibited. -/
-theorem root_chain_blocks : ∀ (p : List (BitVec 64)) (rest : List (List (BitVec 64))),
-    (∀ q ∈ p :: rest, RootBank q) → Seams (p :: rest) →
-    (∃ (s0 t : State) (bs : List Root.Block), s0.hash = parentHash p ∧ Opened (parentHash p) s0.raw ∧
-      Root.Chain s0 bs t ∧ t.hash = lastHashOf p rest ∧
+/-- `BankKey.root_chain` with the proved chain's blocks named: claims with `RootBankAt` whose
+hashes meet are a chain over root records from a state that opens from the first parent hash to
+the last child hash, block `k` holding claim `k`'s signature count and last blockhash; or two seam
+outer preimages collide under SHA-256. -/
+theorem root_chain_blocks : ∀ (first : List (BitVec 64) × StepWit)
+    (rest : List (List (BitVec 64) × StepWit)),
+    (∀ x ∈ first :: rest, ∃ d, RootBankAt x.1 x.2 d) → Seams (first.1 :: rest.map (·.1)) →
+    (∃ (t : State) (bs : List Root.Block),
+      OpenedAt (parentHash first.1) first.2.openInner first.2.pr ∧
+      Root.Chain ⟨parentHash first.1, first.2.pr⟩ bs t ∧
+      t.hash = lastHashOf first.1 (rest.map (·.1)) ∧
       Paired (fun (b : Root.Block) (q : List (BitVec 64)) =>
-        b.signatures = BankKey.signatures q ∧ b.last = lastHash q) bs (p :: rest)) ∨ Collision
-  | p, [], hb, _ => by
-    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
-    exact .inl ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨BankKey.signatures p, lastHash p, d⟩], rfl, op,
+        b.signatures = BankKey.signatures q ∧ b.last = lastHash q) bs
+        (first.1 :: rest.map (·.1))) ∨
+      Dsig.CollisionIn sha256 ((first :: rest).flatMap fun x => x.2.seamInputs x.1)
+  | (p, w), [], hb, _ => by
+    obtain ⟨d, st, op⟩ := hb (p, w) List.mem_cons_self
+    exact .inl ⟨⟨childHash p, w.cr⟩, [⟨BankKey.signatures p, lastHash p, d⟩], op,
       Root.Chain.snoc (Root.Chain.nil _) st, rfl, .cons ⟨rfl, rfl⟩ .nil⟩
-  | p, q :: rest, hb, hs => by
-    obtain ⟨pr, cr, d, st, op⟩ := hb p List.mem_cons_self
-    rcases root_chain_blocks q rest (fun q' hq' => hb q' (List.mem_cons_of_mem _ hq')) hs.2 with
-      ⟨s1, t, bs, h1, ⟨x, xl, hx⟩, ch, ht, pd⟩ | col
+  | (p, w), (q, wq) :: rest, hb, hs => by
+    obtain ⟨d, st, op⟩ := hb (p, w) List.mem_cons_self
+    rcases root_chain_blocks (q, wq) rest (fun x hx => hb x (List.mem_cons_of_mem _ hx)) hs.2 with
+      ⟨t, bs, ⟨xl, hx⟩, ch, ht, pd⟩ | col
     · have seam : childHash p = parentHash q := hs.1
-      have hc : childHash p = PanZk.Passkey.sha256 (PanZk.Passkey.sha256 (parentHash p ++
+      have hc : childHash p = sha256 (sha256 (parentHash p ++
           PanZk.Solana.BankSlab.le64 (BankKey.signatures p) ++ lastHash p) ++
-          PanZk.Solana.BankSlab.serialize cr) := st.hash
-      have eq : PanZk.Passkey.sha256 (PanZk.Passkey.sha256 (parentHash p ++
+          PanZk.Solana.BankSlab.serialize w.cr) := st.hash
+      have eq : sha256 (sha256 (parentHash p ++
           PanZk.Solana.BankSlab.le64 (BankKey.signatures p) ++ lastHash p) ++
-          PanZk.Solana.BankSlab.serialize cr) =
-          PanZk.Passkey.sha256 (x ++ PanZk.Solana.BankSlab.serialize s1.raw) := by
+          PanZk.Solana.BankSlab.serialize w.cr) =
+          sha256 (wq.openInner ++ PanZk.Solana.BankSlab.serialize wq.pr) := by
         rw [← hc, ← hx]; exact seam
       rcases Chain.open_binds (by rw [Chain.sha256_length, xl]) eq with ⟨_, raw⟩ | col
-      · have meet : (⟨childHash p, cr⟩ : State) = s1 := by
-          cases s1
-          simp only at h1 raw
-          rw [seam, raw, h1]
-        have chain : Root.Chain ⟨parentHash p, pr⟩ (⟨BankKey.signatures p, lastHash p, d⟩ :: bs) t := by
+      · have meet : (⟨childHash p, w.cr⟩ : State) = ⟨parentHash q, wq.pr⟩ := by
+          rw [seam, raw]
+        have chain : Root.Chain ⟨parentHash p, w.pr⟩ (⟨BankKey.signatures p, lastHash p, d⟩ :: bs) t := by
           have c := BankKey.root_chain_append (Root.Chain.snoc (Root.Chain.nil _) st) (meet ▸ ch)
           simpa using c
         have first : (fun (b : Root.Block) (q : List (BitVec 64)) =>
             b.signatures = BankKey.signatures q ∧ b.last = lastHash q)
             ⟨BankKey.signatures p, lastHash p, d⟩ p := ⟨rfl, rfl⟩
-        exact .inl ⟨⟨parentHash p, pr⟩, t, ⟨BankKey.signatures p, lastHash p, d⟩ :: bs, rfl, op, chain, ht,
+        exact .inl ⟨t, ⟨BankKey.signatures p, lastHash p, d⟩ :: bs, op, chain, ht,
           Paired.cons first pd⟩
-      · exact .inr col
-    · exact .inr col
+      · refine .inr (col.mono fun z hz => ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hz
+        rcases hz with rfl | rfl
+        · exact List.mem_flatMap.2 ⟨(p, w), List.mem_cons_self, by simp [StepWit.seamInputs, StepWit.closeInput]⟩
+        · exact List.mem_flatMap.2 ⟨(q, wq), List.mem_cons_of_mem _ List.mem_cons_self,
+            by simp [StepWit.seamInputs, StepWit.openInput]⟩
+    · refine .inr (col.mono fun z hz => ?_)
+      obtain ⟨x, hx, hzx⟩ := List.mem_flatMap.1 hz
+      exact List.mem_flatMap.2 ⟨x, List.mem_cons_of_mem _ hx, hzx⟩
 
 /-! ## What acceptance gives -/
 
@@ -320,8 +331,9 @@ theorem receive_span_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRecei
     (pubs : steps.map (·.pubIo) = st.pubIos) :
     Votor.receive (AlpenglowBlock.runChecks r.tip.opening) h.schedule [] r.tip.cert ⟨st.tip.target, 0⟩ =
         some st.tip.target ∧
-      (Collision ∨ ∃ (s0 s : State) (bs : List Root.Block), bs.length = r.links.length + 1 ∧
-        Chain.Opens ⟨h.parent, st.tip.target.slot⟩ s0 ∧ Root.Chain s0 bs s ∧
+      (Dsig.CollisionIn sha256 (steps.flatMap BankKey.Reading.seamInputs) ∨
+        ∃ (inner : Bytes) (s0 s : State) (bs : List Root.Block), bs.length = r.links.length + 1 ∧
+        Chain.OpensWith ⟨h.parent, st.tip.target.slot⟩ inner s0 ∧ Root.Chain s0 bs s ∧
         s.hash = PanZk.Passkey.beBytes 32 st.tip.target.bank ∧
         Paired (fun (b : Root.Block) (x : Bytes × List Entry) =>
           PanZk.Solana.Poh.Gives .alpenglow x.1 x.2 b.last b.signatures) bs (st.slots h.parentLast)) := by
@@ -331,20 +343,40 @@ theorem receive_span_sound (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRecei
     st.tip.pubIo st.tip.poh tp tg
   refine ⟨?_, ?_⟩
   · exact Solana.SlotReceipt.receive_votor (h := ⟨h.schedule, p, q⟩) hE htip cert
-  · obtain ⟨x, rest, ex⟩ := pubIosFrom_ne st.links st.tip.pubIo
-    have roots : ∀ q ∈ x :: rest, RootBank q := fun q hq => by
-      have hq : q ∈ steps.map (·.pubIo) := by rw [pubs, SpanStatement.pubIos, ex]; exact hq
-      obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hq
-      exact BankKey.readings_pub banks seam y hy
-    rcases root_chain_blocks x rest roots (ex ▸ seams) with ⟨s0, t, bs, h0, ⟨y, yl, hy⟩, ch, ht, pd⟩ | col
-    · have hx : parentHash x = h.parent := starts x rest ex
-      have pd' := pd.comp (T := fun (b : Root.Block) (z : Bytes × List Entry) =>
-          PanZk.Solana.Poh.Gives .alpenglow z.1 z.2 b.last b.signatures)
-        (fun b pub z hb hz => by rw [hb.1, hb.2]; exact hz) (ex ▸ paired)
-      refine .inr ⟨s0, t, bs, ?_, ⟨h0.trans hx, y, yl, hx ▸ hy⟩, ch, ?_, pd'⟩
-      · rw [pd.length, ← ex]; exact len
-      · rw [ht, lastHashOf_pubIos st.links st.tip.pubIo x rest ex, tc]
-    · exact .inl col
+  · cases hsteps : steps with
+    | nil =>
+      obtain ⟨x, rest, ex⟩ := pubIosFrom_ne st.links st.tip.pubIo
+      rw [hsteps, List.map_nil, SpanStatement.pubIos, ex] at pubs
+      cases pubs
+    | cons first rest =>
+      subst hsteps
+      have hpubs : first.pubIo :: rest.map (·.pubIo) = pubIosFrom st.links st.tip.pubIo := by
+        simpa [SpanStatement.pubIos] using pubs
+      have all := BankKey.readings_pub_at banks seam
+      let mk : BankKey.Reading → List (BitVec 64) × StepWit := fun y => (y.pubIo, y.wit)
+      have roots : ∀ z ∈ mk first :: rest.map mk, ∃ d, RootBankAt z.1 z.2 d := by
+        intro z hz
+        rcases List.mem_cons.1 hz with rfl | hz
+        · exact ⟨_, all first List.mem_cons_self⟩
+        · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hz
+          exact ⟨_, all y (List.mem_cons_of_mem _ hy)⟩
+      have hmap : (rest.map mk).map (·.1) = rest.map (·.pubIo) := by
+        simp [mk, List.map_map, Function.comp_def]
+      rcases root_chain_blocks (mk first) (rest.map mk) roots (hmap.symm ▸ hpubs.symm ▸ seams) with
+        ⟨t, bs, ⟨yl, hy⟩, ch, ht, pd⟩ | col
+      · have hx : parentHash first.pubIo = h.parent := starts first.pubIo (rest.map (·.pubIo)) hpubs.symm
+        rw [hmap] at ht pd
+        have pd' := pd.comp (T := fun (b : Root.Block) (z : Bytes × List Entry) =>
+            PanZk.Solana.Poh.Gives .alpenglow z.1 z.2 b.last b.signatures)
+          (fun b pub z hb hz => by rw [hb.1, hb.2]; exact hz) (hpubs ▸ paired)
+        refine .inr ⟨first.wit.openInner, ⟨parentHash first.pubIo, first.wit.pr⟩, t, bs, ?_,
+          ⟨hx, yl, hx ▸ hy⟩, ch, ?_, pd'⟩
+        · rw [pd.length, hpubs]; exact len
+        · rw [ht, lastHashOf_pubIos st.links st.tip.pubIo first.pubIo (rest.map (·.pubIo)) hpubs.symm, tc]
+      · refine .inl ?_
+        simp only [mk, List.flatMap_cons, List.flatMap_map] at col
+        rw [List.flatMap_cons]
+        exact col
 
 /-! ## The signatures -/
 

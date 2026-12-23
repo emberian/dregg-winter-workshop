@@ -1,5 +1,6 @@
 import Dsig.Compiler.SlabCall
 import Dsig.Digest50
+import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -47,23 +48,24 @@ of one value from the same words), dropping words nothing reads, reordering, and
 
 ## What a node records, and what a receipt says
 
-`Stands R Hk S id`: every key whose digest is `id` refines `S`, or the key digest `Hk` has a
-collision. A registry is a list of `Entry` (a code and a key digest), and `Registry.Sound` is
-`Stands` of every entry at its code's specification.
+`Stands R Hk S id k`: `k` has digest `id` and refines `S`, so any other key with digest `id`
+collides with `k` under `Hk`. A registry is a list of `Entry` (a code and a key digest), and
+`Registry.Sound C Hk reg keys` records that every entry in `reg` is justified by a key in the
+finite list `keys` that stands for its code's specification.
 
 `Evidence` is why a node adds an entry: it recomputed the key, or it checked a certificate
-against the recomputed key. `admits_stands`: either makes the entry `Stand`. `Recomputed C Hk c
-id` is the proposition recomputation decides (`admits_recomputed_iff`): `id` is the digest of
-`C.key c`. A proof that the recomputation was done, checked by any verifier, has `Recomputed` as
-the conclusion of its soundness statement, and `recomputed_stands` is then all a registry needs:
-no definition here changes.
+against the recomputed key (`Evidence.key` gives that key). `admits_stands`: either gives a key
+that `Stands`. `Recomputed C Hk c id` is the proposition recomputation decides
+(`admits_recomputed_iff`): `id` is the digest of `C.key c`. A proof that the recomputation was
+done, checked by any verifier, has `Recomputed` as the conclusion of its soundness statement, and
+`recomputed_stands` is then all a registry needs: no definition here changes.
 
 A `Claim` is what a receipt says: a code, a key digest and public words. It has no field for
-how the key came to stand for the code. `accepts_means`: if the registry is sound and holds the
-claim's pair, and the proof system has established that some key with the claim's digest proves
-the claim's public words, then the code's specification holds of those words (or `Hk` collides).
-Adding an entry changes no other entry and no key's digest (`admit_keeps`): a key's identity is
-its own digest, never a digest of the registry.
+how the key came to stand for the code. `accepts_means`: if the registry is sound with admitted
+keys `keys` and holds the claim's pair, and a key `k` with the claim's digest proves the claim's
+public words, then the code's specification holds of those words, or two keys in `k :: keys`
+collide under `Hk`. Adding an entry changes no other entry and no key's digest (`admit_keeps`):
+a key's identity is its own digest, never a digest of the registry.
 
 ## Changing the code over time
 
@@ -83,8 +85,9 @@ proof binds a digest `Hr` of the record among its public words and uses the retu
 advice. The callee's proof is made separately, under whatever key the registry holds for the
 record's code: the key is chosen by data. `call_linked`: when the callee's claim is accepted and
 its digest of (code, public words) is the one the caller bound, the callee's specification holds
-of the very record the caller used, or one of the two digests collides. Nothing has to cancel
-under a challenge, so the two proofs share no randomness.
+of the very record the caller used, or two keys in `k :: keys` collide under `Hk`, or the two
+compared records collide under `Hr`. Nothing has to cancel under a challenge, so the two proofs
+share no randomness.
 
 ## A key known by its digest
 
@@ -369,23 +372,26 @@ theorem simCheck_sound (R : Rels) (K' K : Key) (s : Sim) (h : simCheck K' K s = 
 
 /-! ## What a node records -/
 
-/-- Every key with digest `id` refines `S`, or the key digest collides. -/
-def Stands (R : Rels) (Hk : Key → Digest50) (S : Statement) (id : Digest50) : Prop :=
-  Nonempty (Digest50.Collision Hk) ∨ ∀ k, Hk k = id → Refines (k.proves R) S
+/-- `k` has digest `id` and refines `S`: any other key with digest `id` collides with `k` under
+`Hk`. -/
+def Stands (R : Rels) (Hk : Key → Digest50) (S : Statement) (id : Digest50) (k : Key) : Prop :=
+  Hk k = id ∧ Refines (k.proves R) S
 
 theorem stands_of_key {R : Rels} {Hk : Key → Digest50} {S : Statement} {k : Key}
-    (h : Refines (k.proves R) S) : Stands R Hk S (Hk k) := by
-  by_cases hc : Nonempty (Digest50.Collision Hk)
-  · exact .inl hc
-  · refine .inr fun k' hk' => ?_
-    by_cases he : k' = k
-    · exact he ▸ h
-    · exact absurd ⟨⟨k', k, he, hk'⟩⟩ hc
+    (h : Refines (k.proves R) S) : Stands R Hk S (Hk k) k := ⟨rfl, h⟩
 
 /-- A key that stands for a statement stands for every statement it refines. -/
-theorem Stands.weaken {R : Rels} {Hk : Key → Digest50} {S F : Statement} {id : Digest50}
-    (h : Stands R Hk S id) (hF : Refines S F) : Stands R Hk F id :=
-  h.imp (fun hc => hc) fun h k hk => (h k hk).trans hF
+theorem Stands.weaken {R : Rels} {Hk : Key → Digest50} {S F : Statement} {id : Digest50} {k : Key}
+    (h : Stands R Hk S id k) (hF : Refines S F) : Stands R Hk F id k :=
+  ⟨h.1, h.2.trans hF⟩
+
+/-- Any key `k` with digest `id` refines `S`, or `k` and `k₀` collide under `Hk`. -/
+theorem Stands.refines_or_collision {R : Rels} {Hk : Key → Digest50} {S : Statement}
+    {id : Digest50} {k₀ k : Key} (h : Stands R Hk S id k₀) (hk : Hk k = id) :
+    CollisionIn Hk [k, k₀] ∨ Refines (k.proves R) S := by
+  by_cases e : k = k₀
+  · exact .inr (e ▸ h.2)
+  · exact .inl (CollisionIn.intro (by simp) (by simp) e (hk.trans h.1.symm))
 
 /-- `id` is the digest of the key the rewriting gives `c`. Recomputation decides this; a proof of
 the recomputation has it as the conclusion of its soundness statement. -/
@@ -394,9 +400,10 @@ def Recomputed {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest5
   ∃ k, C.key c = some k ∧ Hk k = id
 
 theorem recomputed_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
-    {c : Code} {id : Digest50} (h : Recomputed C Hk c id) : Stands R Hk (C.spec c) id := by
-  obtain ⟨k, hk, rfl⟩ := h
-  exact stands_of_key (C.sound c k hk)
+    {c : Code} {id : Digest50} (h : Recomputed C Hk c id) :
+    ∃ k, C.key c = some k ∧ Stands R Hk (C.spec c) id k := by
+  obtain ⟨k, hk, hid⟩ := h
+  exact ⟨k, hk, hid, C.sound c k hk⟩
 
 /-- Why a node adds an entry. -/
 inductive Evidence where
@@ -404,6 +411,11 @@ inductive Evidence where
   | recomputed
   /-- The node was given a key and a simulation to the key it recomputed. -/
   | certified (key : Key) (sim : Sim)
+
+/-- The key an admission evidence certifies. -/
+def Evidence.key {R : Rels} {Code : Type} (C : Canon R Code) (c : Code) : Evidence → Option Key
+  | .recomputed => C.key c
+  | .certified k' _ => some k'
 
 /-- The node's check of an entry `(c, id)` on its evidence. -/
 def admits {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50) (c : Code)
@@ -422,9 +434,10 @@ theorem admits_recomputed_iff {R : Rels} {Code : Type} (C : Canon R Code) (Hk : 
   unfold admits Recomputed
   cases C.key c <;> simp
 
-/-- **Either evidence makes the entry stand.** -/
+/-- **Either evidence gives the admitted key that stands.** -/
 theorem admits_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50} {c : Code}
-    {id : Digest50} {ev : Evidence} (h : admits C Hk c id ev = true) : Stands R Hk (C.spec c) id := by
+    {id : Digest50} {ev : Evidence} (h : admits C Hk c id ev = true) :
+    ∃ k, ev.key C c = some k ∧ Stands R Hk (C.spec c) id k := by
   cases ev with
   | recomputed => exact recomputed_stands ((admits_recomputed_iff C Hk c id).1 h)
   | certified k' s =>
@@ -433,7 +446,7 @@ theorem admits_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → 
     | none => simp [hk] at h
     | some k =>
       simp only [hk, Bool.and_eq_true, beq_iff_eq] at h
-      exact h.1 ▸ stands_of_key ((simCheck_sound R k' k s h.2).trans (C.sound c k hk))
+      exact ⟨k', rfl, h.1, (simCheck_sound R k' k s h.2).trans (C.sound c k hk)⟩
 
 /-- A code and the digest of a key accepted for it. -/
 structure Entry (Code : Type) where
@@ -442,9 +455,11 @@ structure Entry (Code : Type) where
 
 abbrev Registry (Code : Type) := List (Entry Code)
 
+/-- Every entry in `reg` is justified by an admitted key in the finite list `keys` that stands for
+its code's specification. -/
 def Registry.Sound {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
-    (reg : Registry Code) : Prop :=
-  ∀ e ∈ reg, Stands R Hk (C.spec e.code) e.id
+    (reg : Registry Code) (keys : List Key) : Prop :=
+  ∀ e ∈ reg, ∃ k ∈ keys, Stands R Hk (C.spec e.code) e.id k
 
 /-- Add `(c, id)` when its evidence checks. -/
 def Registry.admit {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
@@ -452,17 +467,19 @@ def Registry.admit {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Dig
   if admits C Hk c id ev then some (⟨c, id⟩ :: reg) else none
 
 theorem admit_sound {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
-    {reg reg' : Registry Code} {c : Code} {id : Digest50} {ev : Evidence}
-    (hreg : Registry.Sound C Hk reg) (h : Registry.admit C Hk reg c id ev = some reg') :
-    Registry.Sound C Hk reg' := by
+    {reg reg' : Registry Code} {keys : List Key} {c : Code} {id : Digest50} {ev : Evidence}
+    (hreg : Registry.Sound C Hk reg keys) (h : Registry.admit C Hk reg c id ev = some reg') :
+    Registry.Sound C Hk reg' ((ev.key C c).toList ++ keys) := by
   unfold Registry.admit at h
   split at h
   · next ha =>
     cases h
+    obtain ⟨k₀, hk₀, hst⟩ := admits_stands ha
     intro e he
     rcases List.mem_cons.1 he with rfl | he
-    · exact admits_stands ha
-    · exact hreg e he
+    · exact ⟨k₀, List.mem_append_left _ (by simp [hk₀]), hst⟩
+    · obtain ⟨k, hk, hsk⟩ := hreg e he
+      exact ⟨k, List.mem_append_right _ hk, hsk⟩
   · cases h
 
 /-- Admission adds one entry and changes none. -/
@@ -486,33 +503,40 @@ def Registry.accepts {Code : Type} [DecidableEq Code] (reg : Registry Code) (cl 
 
 /-- **An accepted claim means the code's specification.** Who discharges the hypotheses:
 `hreg` is the invariant `admit_sound` keeps from the empty registry; `hacc` is the node's
-lookup; `proved` is the proof system's soundness for the receipt's proof (a verified proof under
-the key digest `cl.key` gives a satisfying witness of a key with that digest). -/
+lookup; `hk` and `hproves` are the proof system's soundness for the receipt's proof (a verified
+proof under the key digest `cl.key` gives a satisfying witness of a key `k` with that digest).
+Otherwise `k` collides with one of the registry's admitted keys `keys` under `Hk`. -/
 theorem accepts_means {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
-    {Hk : Key → Digest50} {reg : Registry Code} {cl : Claim Code}
-    (hreg : Registry.Sound C Hk reg) (hacc : reg.accepts cl = true)
-    (proved : ∃ k, Hk k = cl.key ∧ k.proves R cl.pubIo) :
-    Nonempty (Digest50.Collision Hk) ∨ C.spec cl.code cl.pubIo := by
+    {Hk : Key → Digest50} {reg : Registry Code} {keys : List Key} {cl : Claim Code}
+    (hreg : Registry.Sound C Hk reg keys) (hacc : reg.accepts cl = true)
+    {k : Key} (hk : Hk k = cl.key) (hproves : k.proves R cl.pubIo) :
+    CollisionIn Hk (k :: keys) ∨ C.spec cl.code cl.pubIo := by
   unfold Registry.accepts at hacc
   obtain ⟨e, he, hm⟩ := List.any_eq_true.1 hacc
   obtain ⟨hc, hid⟩ := Bool.and_eq_true_iff.1 hm
   have hc : e.code = cl.code := of_decide_eq_true hc
   have hid : e.id = cl.key := by simpa using hid
-  obtain ⟨k, hk, hp⟩ := proved
-  rcases hreg e he with hcol | hst
-  · exact .inl hcol
-  · exact .inr (hc ▸ hst k (hk.trans hid.symm) cl.pubIo hp)
+  obtain ⟨k₀, hk₀, hst⟩ := hreg e he
+  rcases hst.refines_or_collision (hk.trans hid.symm) with hcol | href
+  · refine .inl (hcol.mono fun x hx => ?_)
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ hk₀
+  · exact .inr (hc ▸ href cl.pubIo hproves)
 
 /-! ## A floor -/
 
 /-- **A new version of the code is admitted by the same evidence.** `F` is the floor: a
 statement every key standing for the code must refine. If the rewriting `C'` of the new version
 keeps its specification within the floor (`hF`, a theorem about `C'`, proved once), an entry its
-evidence admits stands for the floor. -/
+evidence admits gives an admitted key that stands for the floor. -/
 theorem upgrade_stands {R : Rels} {Code : Type} {C' : Canon R Code} {Hk : Key → Digest50}
     {F : Statement} {c : Code} {id : Digest50} {ev : Evidence}
-    (hF : Refines (C'.spec c) F) (h : admits C' Hk c id ev = true) : Stands R Hk F id :=
-  (admits_stands h).weaken hF
+    (hF : Refines (C'.spec c) F) (h : admits C' Hk c id ev = true) :
+    ∃ k, ev.key C' c = some k ∧ Stands R Hk F id k := by
+  obtain ⟨k, hk, hs⟩ := admits_stands h
+  exact ⟨k, hk, hs.weaken hF⟩
 
 
 /-! ## A call between separately proved statements -/
@@ -526,19 +550,21 @@ structure Record (Code : Type) where
 /-- **The record a caller bound is the statement the callee proved.** `rec` is the record the
 caller's rows hashed into its public words; `hlink` is the receiver's (or a join's) comparison
 of that digest with the digest of the callee claim's code and public words. Who discharges the
-rest: as in `accepts_means`, for the callee's claim. -/
+rest: as in `accepts_means`, for the callee's claim. Otherwise `k` collides with an admitted key
+in `keys` under `Hk`, or the two records collide under `Hr`. -/
 theorem call_linked {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
-    {Hk : Key → Digest50} {Hr : Record Code → Digest50} {reg : Registry Code}
-    (hreg : Registry.Sound C Hk reg) (callee : Claim Code) (hacc : reg.accepts callee = true)
-    (proved : ∃ k, Hk k = callee.key ∧ k.proves R callee.pubIo)
+    {Hk : Key → Digest50} {Hr : Record Code → Digest50}
+    {reg : Registry Code} {keys : List Key}
+    (hreg : Registry.Sound C Hk reg keys) (callee : Claim Code) (hacc : reg.accepts callee = true)
+    {k : Key} (hk : Hk k = callee.key) (hproves : k.proves R callee.pubIo)
     (rec : Record Code) (hlink : Hr rec = Hr ⟨callee.code, callee.pubIo⟩) :
-    Nonempty (Digest50.Collision Hk) ∨ Nonempty (Digest50.Collision Hr) ∨
+    CollisionIn Hk (k :: keys) ∨ CollisionIn Hr [rec, ⟨callee.code, callee.pubIo⟩] ∨
       C.spec rec.code rec.pubIo := by
-  rcases accepts_means hreg hacc proved with hcol | hspec
+  rcases accepts_means hreg hacc hk hproves with hcol | hspec
   · exact .inl hcol
   · by_cases he : rec = ⟨callee.code, callee.pubIo⟩
     · exact .inr (.inr (he ▸ hspec))
-    · exact .inr (.inl ⟨⟨rec, ⟨callee.code, callee.pubIo⟩, he, hlink⟩⟩)
+    · exact .inr (.inl (CollisionIn.intro (by simp) (by simp) he hlink))
 
 /-! ## A child proved under a key the node does not hold
 
@@ -697,13 +723,13 @@ def direct {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val)
     Digest50 → Pt → Val → Key → Prop :=
   fun id x v k => Hk k = id ∧ wiring k x = v
 
-/-- A node that holds the key binds the value, or the key digest collides. -/
+/-- A node that holds the key binds the value, or the two keys collide under `Hk`. -/
 theorem direct_binding {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val) :
-    ∀ k x v o, direct Hk wiring (Hk k) x v o → Nonempty (Digest50.Collision Hk) ∨ wiring k x = v := by
+    ∀ k x v o, direct Hk wiring (Hk k) x v o → CollisionIn Hk [o, k] ∨ wiring k x = v := by
   intro k x v o ⟨hd, hv⟩
   by_cases e : o = k
   · exact .inr (e ▸ hv)
-  · exact .inl ⟨⟨o, k, e, hd⟩⟩
+  · exact .inl (CollisionIn.intro (by simp) (by simp) e hd)
 
 /-! ## A block: many keys under one proof
 
@@ -834,10 +860,10 @@ recomputation, or of the check of a certificate against the recomputed key, give
 (`recomputed_admitted`, `admits_admitted`).
 
 `shown` is how one entry is shown under a root: the root before it and the entries added after
-it. `shown_mem`: an entry shown under the root of a registry is an entry of that registry, or the
-chain hash collides (`ChainCollision`). `root_accepts` puts the pieces together for a receiver
-that holds a root, is shown the claim's entry under it, and verifies the claim's proof with an
-opening of the key's digest. -/
+it. `shown_mem`: an entry shown under the root of a registry is an entry of that registry, or two
+inputs hashed for the showing and the registry collide or hit the genesis root (`ChainCollisionIn`).
+`root_accepts` puts the pieces together for a receiver that holds a root, is shown the claim's
+entry under it, and verifies the claim's proof with an opening of the key's digest. -/
 
 /-- The root of a registry: each entry hashed onto the root of the entries before it. -/
 def Registry.root {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) :
@@ -845,47 +871,84 @@ def Registry.root {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g :
   | [] => g
   | e :: reg => Hr (Registry.root Hr g reg) e
 
-/-- Two different (root, entry) pairs with one hash, or a pair whose hash is the genesis root. -/
-def ChainCollision {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) : Prop :=
-  (∃ a e a' e', (a, e) ≠ (a', e') ∧ Hr a e = Hr a' e') ∨ ∃ a e, Hr a e = g
+/-- Every `(root, entry)` pair hashed while computing `Registry.root Hr g reg`. -/
+def Registry.rootInputs {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) :
+    Registry Code → List (Digest50 × Entry Code)
+  | [] => []
+  | e :: reg => (Registry.root Hr g reg, e) :: Registry.rootInputs Hr g reg
 
-theorem chain_inj {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g : Digest50}
+/-- Two different `(root, entry)` pairs among `qs` with one hash, or a pair among `qs` whose hash
+is the genesis root `g`. -/
+def ChainCollisionIn {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (g : Digest50)
+    (qs : List (Digest50 × Entry Code)) : Prop :=
+  CollisionIn (fun p : Digest50 × Entry Code => Hr p.1 p.2) qs ∨ ∃ p ∈ qs, Hr p.1 p.2 = g
+
+theorem ChainCollisionIn.of_collision {Code : Type} {Hr : Digest50 → Entry Code → Digest50}
+    {g : Digest50} {qs : List (Digest50 × Entry Code)} {p q : Digest50 × Entry Code}
+    (hp : p ∈ qs) (hq : q ∈ qs) (ne : p ≠ q) (eq : Hr p.1 p.2 = Hr q.1 q.2) :
+    ChainCollisionIn Hr g qs :=
+  .inl (CollisionIn.intro hp hq ne eq)
+
+theorem ChainCollisionIn.of_genesis {Code : Type} {Hr : Digest50 → Entry Code → Digest50}
+    {g : Digest50} {qs : List (Digest50 × Entry Code)} {p : Digest50 × Entry Code}
+    (hp : p ∈ qs) (eq : Hr p.1 p.2 = g) : ChainCollisionIn Hr g qs :=
+  .inr ⟨p, hp, eq⟩
+
+theorem ChainCollisionIn.mono {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g : Digest50}
+    {qs rs : List (Digest50 × Entry Code)} (h : ChainCollisionIn Hr g qs)
+    (s : ∀ p ∈ qs, p ∈ rs) : ChainCollisionIn Hr g rs :=
+  h.imp (fun c => c.mono s) fun ⟨p, hp, eq⟩ => ⟨p, s p hp, eq⟩
+
+theorem chain_inj {Code : Type} {Hr : Digest50 → Entry Code → Digest50}
     {a a' : Digest50} {e e' : Entry Code} (h : Hr a e = Hr a' e') :
-    ChainCollision Hr g ∨ (a = a' ∧ e = e') := by
+    CollisionIn (fun p : Digest50 × Entry Code => Hr p.1 p.2) [(a, e), (a', e')] ∨
+      (a = a' ∧ e = e') := by
   by_cases hne : (a, e) = (a', e')
   · exact .inr (by cases hne; exact ⟨rfl, rfl⟩)
-  · exact .inl (.inl ⟨a, e, a', e', hne, h⟩)
+  · exact .inl (CollisionIn.intro (by simp) (by simp) hne h)
 
-/-- **A root names one registry**, or the chain hash collides. -/
+/-- **A root names one registry**, or two inputs hashed for the two registries collide or hit `g`. -/
 theorem root_inj {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g : Digest50} :
     ∀ (reg reg' : Registry Code), Registry.root Hr g reg = Registry.root Hr g reg' →
-      ChainCollision Hr g ∨ reg = reg'
+      ChainCollisionIn Hr g (Registry.rootInputs Hr g reg ++ Registry.rootInputs Hr g reg') ∨
+        reg = reg'
   | [], [], _ => .inr rfl
-  | [], e :: reg', h => .inl (.inr ⟨_, e, h.symm⟩)
-  | e :: reg, [], h => .inl (.inr ⟨_, e, h⟩)
+  | [], e :: reg', h =>
+    .inl (.of_genesis (List.mem_append_right _ List.mem_cons_self) h.symm)
+  | e :: reg, [], h =>
+    .inl (.of_genesis (List.mem_append_left _ List.mem_cons_self) h)
   | e :: reg, e' :: reg', h => by
-    rcases chain_inj (g := g) h with c | ⟨ha, he⟩
-    · exact .inl c
+    rcases chain_inj h with c | ⟨ha, he⟩
+    · refine .inl (.inl (c.mono fun p hp => ?_))
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · exact List.mem_append_left _ List.mem_cons_self
+      · exact List.mem_append_right _ List.mem_cons_self
     · rcases root_inj reg reg' ha with c | hr
-      · exact .inl c
+      · refine .inl (c.mono fun p hp => ?_)
+        rcases List.mem_append.1 hp with hp | hp
+        · exact List.mem_append_left _ (List.mem_cons_of_mem _ hp)
+        · exact List.mem_append_right _ (List.mem_cons_of_mem _ hp)
       · exact .inr (by rw [he, hr])
 
-/-- The roots reachable from genesis by adding admitted entries. -/
+/-- The registries and roots reachable from genesis by adding admitted entries. -/
 inductive Reaches {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
-    (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) : Digest50 → Prop
-  | genesis : Reaches C Hk Hr g g
-  | add {r : Digest50} (e : Entry Code) : Reaches C Hk Hr g r → Admitted R Hk (C.spec e.code) e.id →
-      Reaches C Hk Hr g (Hr r e)
+    (Hr : Digest50 → Entry Code → Digest50) (g : Digest50) : Registry Code → Digest50 → Prop
+  | genesis : Reaches C Hk Hr g [] g
+  | add {reg : Registry Code} {r : Digest50} (e : Entry Code) :
+      Reaches C Hk Hr g reg r → Admitted R Hk (C.spec e.code) e.id →
+      Reaches C Hk Hr g (e :: reg) (Hr r e)
 
-/-- **A reachable root is the root of a registry whose every entry is admitted.** -/
+/-- **A reachable root is the root of its registry, whose every entry is admitted.** -/
 theorem reaches_registry {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
-    {Hr : Digest50 → Entry Code → Digest50} {g r : Digest50} (h : Reaches C Hk Hr g r) :
-    ∃ reg, Registry.Admits C Hk reg ∧ Registry.root Hr g reg = r := by
+    {Hr : Digest50 → Entry Code → Digest50} {g r : Digest50} {reg : Registry Code}
+    (h : Reaches C Hk Hr g reg r) :
+    Registry.Admits C Hk reg ∧ Registry.root Hr g reg = r := by
   induction h with
-  | genesis => exact ⟨[], fun _ he => (by cases he), rfl⟩
+  | genesis => exact ⟨fun _ he => (by cases he), rfl⟩
   | add e _ hadm ih =>
-    obtain ⟨reg, hreg, hroot⟩ := ih
-    refine ⟨e :: reg, fun e' he' => ?_, by simp [Registry.root, hroot]⟩
+    obtain ⟨hreg, hroot⟩ := ih
+    refine ⟨fun e' he' => ?_, by simp [Registry.root, hroot]⟩
     rcases List.mem_cons.1 he' with rfl | he'
     · exact hadm
     · exact hreg e' he'
@@ -894,12 +957,6 @@ theorem recomputed_admitted {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Ke
     {c : Code} {id : Digest50} (h : Recomputed C Hk c id) : Admitted R Hk (C.spec c) id := by
   obtain ⟨k, hk, hid⟩ := h
   exact ⟨k, hid, C.sound c k hk⟩
-
-/-- A key that is admitted stands, or the key digest collides. -/
-theorem admitted_stands {R : Rels} {Hk : Key → Digest50} {S : Statement} {id : Digest50}
-    (h : Admitted R Hk S id) : Stands R Hk S id := by
-  obtain ⟨k, hk, href⟩ := h
-  exact hk ▸ stands_of_key href
 
 /-- The receiver's check of a list of moves of the root, each the next root and a proof of the
 move: the root it ends at. -/
@@ -917,18 +974,19 @@ theorem follow_reaches {R : Rels} {Code Proof : Type} {C : Canon R Code} {Hk : K
     {verify : Digest50 → Digest50 → Proof → Bool}
     (sound : ∀ r r' π, verify r r' π = true →
       Bad ∨ ∃ e : Entry Code, r' = Hr r e ∧ Admitted R Hk (C.spec e.code) e.id) :
-    ∀ (moves : List (Digest50 × Proof)) (r r' : Digest50), Reaches C Hk Hr g r →
-      follow verify r moves = some r' → Bad ∨ Reaches C Hk Hr g r'
-  | [], r, r', hr, h => by
+    ∀ (moves : List (Digest50 × Proof)) (reg : Registry Code) (r r' : Digest50),
+      Reaches C Hk Hr g reg r → follow verify r moves = some r' →
+      Bad ∨ ∃ reg', Reaches C Hk Hr g reg' r'
+  | [], reg, r, r', hr, h => by
     simp only [follow, Option.some.injEq] at h
-    exact .inr (h ▸ hr)
-  | (r₁, π) :: rest, r, r', hr, h => by
+    exact .inr ⟨reg, h ▸ hr⟩
+  | (r₁, π) :: rest, reg, r, r', hr, h => by
     simp only [follow] at h
     split at h
     · next hv =>
       rcases sound r r₁ π hv with bad | ⟨e, he, hadm⟩
       · exact .inl bad
-      · exact follow_reaches sound rest r₁ r' (he ▸ Reaches.add e hr hadm) h
+      · exact follow_reaches sound rest (e :: reg) r₁ r' (he ▸ Reaches.add e hr hadm) h
     · cases h
 
 /-- The move proof of a node that holds the entry and its evidence: the entry, and the evidence
@@ -951,39 +1009,66 @@ def shown {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (r : Digest5
   | [] => r
   | e :: later => Hr (shown Hr r later) e
 
-/-- **An entry shown under a registry's root is an entry of the registry**, or the chain hash
-collides. The showing is the root before the entry (`prev`) and the entries added after it. -/
+/-- Every `(root, entry)` pair hashed while computing `shown Hr r later`. -/
+def shownInputs {Code : Type} (Hr : Digest50 → Entry Code → Digest50) (r : Digest50) :
+    List (Entry Code) → List (Digest50 × Entry Code)
+  | [] => []
+  | e :: later => (shown Hr r later, e) :: shownInputs Hr r later
+
+/-- **An entry shown under a registry's root is an entry of the registry**, or two inputs hashed
+for the showing and the registry collide or hit `g`. The showing is the root before the entry
+(`prev`) and the entries added after it. -/
 theorem shown_mem {Code : Type} {Hr : Digest50 → Entry Code → Digest50} {g prev : Digest50}
     {e : Entry Code} : ∀ (later : List (Entry Code)) (reg : Registry Code),
-      shown Hr (Hr prev e) later = Registry.root Hr g reg → ChainCollision Hr g ∨ e ∈ reg
-  | [], [], h => .inl (.inr ⟨prev, e, h⟩)
+      shown Hr (Hr prev e) later = Registry.root Hr g reg →
+      ChainCollisionIn Hr g
+        ((prev, e) :: shownInputs Hr (Hr prev e) later ++ Registry.rootInputs Hr g reg) ∨
+        e ∈ reg
+  | [], [], h => .inl (.of_genesis List.mem_cons_self h)
   | [], e' :: reg, h => by
-    rcases chain_inj (g := g) h with c | ⟨_, he⟩
-    · exact .inl c
+    rcases chain_inj h with c | ⟨_, he⟩
+    · refine .inl (.inl (c.mono fun p hp => ?_))
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (List.mem_append_right _ List.mem_cons_self)
     · exact .inr (he ▸ List.mem_cons_self)
-  | l :: later, [], h => .inl (.inr ⟨_, l, h⟩)
+  | l :: later, [], h =>
+    .inl (.of_genesis (List.mem_cons_of_mem _ (List.mem_append_left _ List.mem_cons_self)) h)
   | l :: later, e' :: reg, h => by
-    rcases chain_inj (g := g) h with c | ⟨ha, _⟩
-    · exact .inl c
-    · exact (shown_mem later reg ha).imp (fun c => c) (List.mem_cons_of_mem _)
+    rcases chain_inj h with c | ⟨ha, _⟩
+    · refine .inl (.inl (c.mono fun p hp => ?_))
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl
+      · exact List.mem_cons_of_mem _ (List.mem_append_left _ List.mem_cons_self)
+      · exact List.mem_cons_of_mem _ (List.mem_append_right _ List.mem_cons_self)
+    · refine (shown_mem later reg ha).imp (fun c => c.mono fun p hp => ?_) (List.mem_cons_of_mem _)
+      rcases List.mem_cons.1 hp with rfl | hp
+      · exact List.mem_cons_self
+      · rcases List.mem_append.1 hp with hp | hp
+        · exact List.mem_cons_of_mem _ (List.mem_append_left _ (List.mem_cons_of_mem _ hp))
+        · exact List.mem_cons_of_mem _ (List.mem_append_right _ (List.mem_cons_of_mem _ hp))
 
 /-- **A claim accepted by a receiver that holds only the registry's root.** The receiver followed
-the root from genesis (`hreach`, from `follow_reaches`), is shown the claim's entry under it
-(`hshown`), and verifies the claim's proof with the key's one wiring value opened from the
-claim's digest. Who discharges `sound` and `binding`: as in `committed_child`. -/
+the root from genesis (`hreach`, from `follow_reaches`, for registry `reg`), is shown the claim's
+entry under it (`hshown`), and verifies the claim's proof with the key's one wiring value opened
+from the claim's digest. Who discharges `sound` and `binding`: as in `committed_child`. -/
 theorem root_accepts {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
-    {Hr : Digest50 → Entry Code → Digest50} {g r prev : Digest50}
+    {Hr : Digest50 → Entry Code → Digest50} {g r prev : Digest50} {reg : Registry Code}
     {Proof Pt Val Opening : Type} {Bad : Prop}
     {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop} {opened : Digest50 → Pt → Val → Opening → Prop}
     (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
     (binding : ∀ k x v o, opened (Hk k) x v o → Bad ∨ wiring k x = v)
-    (hreach : Reaches C Hk Hr g r) {cl : Claim Code} {later : List (Entry Code)}
+    (hreach : Reaches C Hk Hr g reg r) {cl : Claim Code} {later : List (Entry Code)}
     (hshown : shown Hr (Hr prev ⟨cl.code, cl.key⟩) later = r)
     {π : Proof} {v : Val} {o : Opening}
     (hcheck : check cl.pubIo π v) (hopen : opened cl.key (point cl.pubIo π) v o) :
-    ChainCollision Hr g ∨ Bad ∨ C.spec cl.code cl.pubIo := by
-  obtain ⟨reg, hreg, hroot⟩ := reaches_registry hreach
+    ChainCollisionIn Hr g
+        ((prev, ⟨cl.code, cl.key⟩) :: shownInputs Hr (Hr prev ⟨cl.code, cl.key⟩) later ++
+          Registry.rootInputs Hr g reg) ∨
+      Bad ∨ C.spec cl.code cl.pubIo := by
+  obtain ⟨hreg, hroot⟩ := reaches_registry hreach
   rcases shown_mem later reg (hshown.trans hroot.symm) with c | hmem
   · exact .inl c
   · exact .inr (committed_child sound binding (hreg _ hmem) hcheck hopen)
@@ -1015,10 +1100,11 @@ example : once.weight < twice.weight := by decide
 end Small
 
 #assert_std_axioms key_sat equivalent_iff refines_of_circuit Canon.capped_bounded calls_sat_iff
-  simCheck_sound stands_of_key Stands.weaken recomputed_stands admits_recomputed_iff admits_stands
-  admit_sound admit_keeps accepts_means upgrade_stands call_linked admits_admitted admit_admits
-  committed_child committed_accepts planned_child expand_spec direct_binding plan_items planned_block
-  chain_inj root_inj reaches_registry recomputed_admitted admitted_stands follow_reaches recheck_sound
-  shown_mem root_accepts
+  simCheck_sound stands_of_key Stands.weaken Stands.refines_or_collision recomputed_stands
+  admits_recomputed_iff admits_stands admit_sound admit_keeps accepts_means upgrade_stands
+  call_linked admits_admitted admit_admits committed_child committed_accepts planned_child
+  expand_spec direct_binding plan_items planned_block ChainCollisionIn.of_collision
+  ChainCollisionIn.of_genesis ChainCollisionIn.mono chain_inj root_inj reaches_registry
+  recomputed_admitted follow_reaches recheck_sound shown_mem root_accepts
 
 end Dsig.Compiler.SlabKey

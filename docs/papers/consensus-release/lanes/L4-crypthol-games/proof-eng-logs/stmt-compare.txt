@@ -1,0 +1,4 @@
+before facts: 1975  identical in place: 1959  moved to Game_Tools with identical statement: 16  FAILED: 0
+moved: FO_Tools.abs_bind_le FO_Tools.abs_bind_le_lin FO_Tools.bind_pair_pmf FO_Tools.integrable_spmf_fn FO_Tools.prob_pair_snd FO_Tools.spmf_bind_le_add FO_Tools.spmf_bind_le_const FO_Tools.spmf_bind_le_lin FO_Tools.spmf_bind_mono FO_Tools.spmf_map_pred FO_Tools.spmf_map_pred_mono FO_Tools.spmf_map_pred_or FO_Tools.spmf_pred_of_pmf FO_Tools.spmf_some_union TSKE_CCA.bind_uniform_bij TSKE_CCA.spmf_bind_sum
+new facts in pilot theories: 0
+facts in Game_Tools: 26

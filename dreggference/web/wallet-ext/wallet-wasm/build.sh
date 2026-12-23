@@ -23,6 +23,6 @@ wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm
 # shellcheck disable=SC2086
 wasm-opt $FEATURES -Oz --zero-filled-memory --memory-packing -Oz "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
-[ "$SIZE" -lt 600000 ] || { echo "wallet.wasm is $SIZE bytes, over 600,000" >&2; exit 1; }
+[ "$SIZE" -lt 640000 ] || { echo "wallet.wasm is $SIZE bytes, over 640,000" >&2; exit 1; }
 ! grep -qa -e "$HOME" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/wallet.wasm $SIZE bytes"

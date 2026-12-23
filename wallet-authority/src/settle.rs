@@ -205,7 +205,7 @@ impl Lock {
 }
 
 /// The payload a turn sends to a chain outside.
-fn outside(turn: &Turn) -> Result<&Payload, Refusal> {
+pub(crate) fn outside(turn: &Turn) -> Result<&Payload, Refusal> {
     match turn {
         Turn::Spend { payload, .. } | Turn::Cold(ColdAct::Execute(payload)) => Ok(payload),
         Turn::Cold(ColdAct::Exit(l)) | Turn::RunExit(l) if l.len() == 1 => Ok(&l[0]),
@@ -229,21 +229,31 @@ pub struct CombinedVoucher<S> {
     pub signature: S,
 }
 
+/// A turn a member has checked against its own copy of the wallet and will give a share for. Only a member
+/// makes one: from a signed turn ([`VoucherMember::check`]) or from a ticket that ran (`check_ticket`).
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub lock: Lock,
+    pub(crate) message: Vec<u8>,
+    pub(crate) next: State,
+}
+
 /// One member's own copy of a wallet, and the log of the turns it gave a share for.
 ///
 /// A share is out of the member's hands once given, so the turn's number is bound to the lock before: a member that
 /// crashes, or is shown a second turn of the same number, never gives shares for two.
 pub struct VoucherMember {
     pub index: u8,
-    charter: Charter,
-    state: State,
-    log: FsBeltWal,
+    pub(crate) charter: Charter,
+    pub(crate) state: State,
+    pub(crate) log: FsBeltWal,
+    pub(crate) pool_log: Option<FsBeltWal>,
 }
 
 impl VoucherMember {
     pub fn create(index: u8, charter: Charter, state: State, path: impl Into<PathBuf>, log_key: [u8; 32]) -> Result<Self, Refusal> {
         let log = FsBeltWal::provision_genesis(path, log_key).map_err(|e| Refusal::Latch(e.to_string()))?;
-        Ok(Self { index, charter, state, log })
+        Ok(Self { index, charter, state, log, pool_log: None })
     }
 
     /// The member again after a restart, with whatever state it last kept.
@@ -251,7 +261,7 @@ impl VoucherMember {
         index: u8, charter: Charter, state: State, path: impl Into<PathBuf>, log_key: [u8; 32], floor: LedgerCheckpoint,
     ) -> Result<Self, Refusal> {
         let log = FsBeltWal::open_existing_at_least(path, log_key, floor).map_err(|e| Refusal::Latch(e.to_string()))?;
-        Ok(Self { index, charter, state, log })
+        Ok(Self { index, charter, state, log, pool_log: None })
     }
 
     pub fn state(&self) -> &State {
@@ -269,12 +279,21 @@ impl VoucherMember {
         Ok(())
     }
 
+    /// Follow a turn this member checked and gave no share for.
+    pub fn follow_checked(&mut self, checked: &Checked) -> Result<(), Refusal> {
+        if checked.lock.turn != self.state.turns {
+            return Err(Refusal::Voucher("checked against another state of the wallet"));
+        }
+        self.state = checked.next.clone();
+        Ok(())
+    }
+
     /// The lock of a turn on this member's state, before anybody signs.
     pub fn lock(&self, keys: &DeviceKeys, e: &Envelope, expires: u64) -> Result<Lock, Refusal> {
         self.lock_of(&self.state.admit(&self.charter, keys, e)?, e, expires)
     }
 
-    fn lock_of(&self, a: &Admission, e: &Envelope, expires: u64) -> Result<Lock, Refusal> {
+    pub(crate) fn lock_of(&self, a: &Admission, e: &Envelope, expires: u64) -> Result<Lock, Refusal> {
         Ok(Lock {
             wallet: self.charter.digest(),
             policy: self.state.limits.digest(),
@@ -284,6 +303,18 @@ impl VoucherMember {
             after: a.provisional().commitment(),
             expires,
         })
+    }
+
+    /// Check a signed turn against this member's copy of the wallet: its lock, what the chain outside signs
+    /// over, and the state after it.
+    pub fn check(&self, keys: &DeviceKeys, e: &Envelope, proven: &Proven, expires: u64) -> Result<Checked, Refusal> {
+        let a = self.state.admit(&self.charter, keys, e)?;
+        let lock = self.lock_of(&a, e, expires)?;
+        if self.state.clock > expires {
+            return Err(Refusal::Voucher("expired"));
+        }
+        let message = outside(&e.turn)?.signing_bytes(&self.state.limits)?;
+        Ok(Checked { lock, message, next: a.settle(proven)? })
     }
 
     /// Check the turn and that `lock` is its lock; bind its number on disk; then ask `sign` for the share.

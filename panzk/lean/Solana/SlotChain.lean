@@ -42,10 +42,11 @@ namespace Solana.SlotChain
 
 open PanZk.Solana.Fold (Word dec stateWords Act Acts JAct)
 open PanZk.Zkvm.CycleSound (Run Log JoinRelation)
-open FoldChain (Inv BankInv Opened)
+open FoldChain (Inv InvAt BankInv BankInvAt Opened Ends JActAt)
 open BankKey (Bank RootBank parentHash childHash)
-open Chain (State Collision)
-open PanZk.Solana.BankSlab (Raw serialize bankHash)
+open Chain (State)
+open PanZk.Solana.BankSlab (Raw serialize bankHash le64)
+open PanZk.Passkey (sha256)
 
 set_option autoImplicit false
 
@@ -53,11 +54,13 @@ abbrev Bytes := List UInt8
 
 /-! ## The start a slot leaf states -/
 
-/-- `BankInv` over root records: a `Root.Chain` of `k` banks from a bank whose hash is `h0` (whose
-vector is opened from `h0` once the chain is not empty) to a bank whose hash is `h`. -/
-def RootInv (h0 h : Bytes) (k : Nat) : Prop :=
+/-- `BankInvAt` over root records: a `Root.Chain` of `k` banks from a bank whose hash is `h0` to
+a bank whose hash is `h`, with boundary SHA-256 outer preimages `e`. -/
+def RootInv (h0 h : Bytes) (k : Nat) (e : Ends) : Prop :=
   ∃ (s0 s : State) (bs : List Root.Block), bs.length = k ∧ s0.hash = h0 ∧ Root.Chain s0 bs s ∧
-    s.hash = h ∧ (k ≠ 0 → Opened h0 s0.raw)
+    s.hash = h ∧ (k ≠ 0 →
+      (∃ x : Bytes, x.length = 32 ∧ e.first = x ++ serialize s0.raw ∧ h0 = sha256 e.first) ∧
+      (∃ y : Bytes, y.length = 32 ∧ e.last = y ++ serialize s.raw ∧ h = sha256 e.last))
 
 /-- **A bank circuit as a slot leaf sees it**: the public words of which some trace satisfies the
 circuit (`Proved`), and where in them the parent and the child bank hashes are. Today's circuits
@@ -79,7 +82,7 @@ def BankCircuit.Whole (c : BankCircuit) : Prop :=
 bank over BLAKE3 root records between the two hashes. Who discharges it: the circuit's soundness
 (`openStep_roots` for the emitted tree-opened step). -/
 def BankCircuit.Roots (c : BankCircuit) : Prop :=
-  ∀ p, c.Proved p → RootInv (c.parent p) (c.child p) 1
+  ∀ p, c.Proved p → ∃ e, RootInv (c.parent p) (c.child p) 1 e
 
 /-- **The fold's state words of one bank.** `s` has the fold's width and decodes to a chain of one
 bank from `h0` to `h`. A verified leaf's rows enforce it between the flat proof's public words and
@@ -115,19 +118,27 @@ theorem wholeStep_whole : wholeStep.Whole := by
 /-- **The emitted tree-opened step is a bank over root records**, by `BankKey.open_pub`. -/
 theorem openStep_roots : openStep.Roots := by
   intro p ⟨shape, w, ok, sat⟩
-  obtain ⟨pr, cr, d, st, op⟩ := BankKey.open_pub (PanZk.Solana.BankOpen.openShapeOk_ok ok)
-    (PanZk.Solana.BankOpen.openShapeOk_alone ok) sat
-  exact ⟨⟨parentHash p, pr⟩, ⟨childHash p, cr⟩, [⟨BankKey.signatures p, BankKey.lastHash p, d⟩],
-    rfl, rfl, Root.Chain.snoc (Root.Chain.nil _) st, rfl, fun _ => op⟩
+  obtain ⟨st, op⟩ := BankKey.read_pub_at (PanZk.Solana.BankOpen.openShapeOk_ok ok) sat
+    (BankKey.no_reads (PanZk.Solana.BankOpen.openShapeOk_alone ok) w)
+  refine ⟨(BankKey.openWit shape w).ends p, ⟨parentHash p, (BankKey.openWit shape w).pr⟩,
+    ⟨childHash p, (BankKey.openWit shape w).cr⟩,
+    [⟨BankKey.signatures p, BankKey.lastHash p, OpenStep.deltaOf w shape⟩],
+    rfl, rfl, Root.Chain.snoc (Root.Chain.nil _) st, rfl, fun _ => ?_⟩
+  exact ⟨⟨(BankKey.openWit shape w).openInner, op.1, rfl, op.2⟩,
+    ⟨sha256 (parentHash p ++ le64 (BankKey.signatures p) ++ BankKey.lastHash p),
+      Chain.sha256_length _, rfl, st.hash⟩⟩
 
 /-- **A slot leaf is a start of the fold.** The hypothesis `st` of `FoldChain.fold_sound` at
-`St := SlotStart c`, for any bank circuit with its whole-image front-end theorem. -/
-theorem slotStart_inv {c : BankCircuit} (hc : c.Whole) {s : List Word} (h : SlotStart c s) :
-    Inv (dec s) ∧ s.length = stateWords := by
-  obtain ⟨p, pr, len, hb, hk, h0, hh⟩ := h
+`St := SlotStart c`, given boundary preimages `ends` for each start. -/
+theorem slotStart_inv {c : BankCircuit} {ends : List Word → Ends}
+    (hc : ∀ s, SlotStart c s → BankInvAt (dec s).h0 (dec s).h 1 (ends s))
+    {s : List Word} (h : SlotStart c s) :
+    InvAt (dec s) (ends s) ∧ s.length = stateWords := by
+  have inv := hc s h
+  obtain ⟨_, _, len, hb, hk, _, _⟩ := h
   refine ⟨.inl ⟨hb, ?_⟩, len⟩
-  rw [hk, h0, hh]
-  exact hc p pr
+  rw [hk]
+  exact inv
 
 /-- A slot leaf's start is a chain of one bank of the fold's width. -/
 theorem slotStart_one {c : BankCircuit} {s : List Word} (h : SlotStart c s) :
@@ -136,12 +147,15 @@ theorem slotStart_one {c : BankCircuit} {s : List Word} (h : SlotStart c s) :
   exact ⟨len, hb, hk⟩
 
 /-- A slot leaf's start is a chain of one bank over root records. -/
-theorem slotStart_roots {c : BankCircuit} (hc : c.Roots) {s : List Word} (h : SlotStart c s) :
-    s.length = stateWords ∧ (dec s).banks = true ∧ RootInv (dec s).h0 (dec s).h (dec s).k := by
-  obtain ⟨p, pr, len, hb, hk, h0, hh⟩ := h
+theorem slotStart_roots {c : BankCircuit} {ends : List Word → Ends}
+    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
+    {s : List Word} (h : SlotStart c s) :
+    s.length = stateWords ∧ (dec s).banks = true ∧ RootInv (dec s).h0 (dec s).h (dec s).k (ends s) := by
+  have inv := hc s h
+  obtain ⟨_, _, len, hb, hk, _, _⟩ := h
   refine ⟨len, hb, ?_⟩
-  rw [hk, h0, hh]
-  exact hc p pr
+  rw [hk]
+  exact inv
 
 /-! ## Counting the banks of a tree of slot leaves -/
 
@@ -199,30 +213,54 @@ theorem slots_count {J : List Word → List Word → List Word → List Word →
     simp only [Log.size]
     omega
 
+/-- Every SHA-256 outer preimage compared at Join seams in a tree of slot leaves. -/
+def slotInputs (ends : List Word → Ends) (log : Log) : List Bytes :=
+  FoldChain.logInputs ends (fun _ _ _ _ => none) log
+
 /-- **A tree of slot leaves is a chain of as many banks.** A run with no Step relation, a Join
 performing `Fold.JAct` on states of the fold's width, and `SlotStart` leaves ends at state words of
 the fold's width that decode to a chain of `log.size + 1` banks; from any checkpoint holding its
-first bank hash `h0` it is a `Chain.Receipt` of that many blocks to its last bank hash `h`, or a
-SHA-256 collision is exhibited. `fold_sound` and `receipt_of` at `St := SlotStart`. Who
-discharges `hJ` and `lenJ`: the Join program's soundness and its ports (`chain_of_slots_join` at
-`joinCircuit`). -/
-theorem chain_of_slots {c : BankCircuit} (hc : c.Whole)
+first bank hash `h0` it is a `Chain.ReceiptWith` of that many blocks to its last bank hash `h`, or
+two SHA-256 outer preimages compared at its joins collide. -/
+theorem chain_of_slots {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → BankInvAt (dec s).h0 (dec s).h 1 (ends s))
     {J : List Word → List Word → List Word → List Word → Prop}
     (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
     (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
     {log : Log} {fin : List Word} (run : Run (fun _ _ _ => False) J (SlotStart c) log fin) :
     fin.length = stateWords ∧ (dec fin).banks = true ∧ (dec fin).k = log.size + 1 ∧
       ((∀ cp : Chain.Checkpoint, cp.bank = (dec fin).h0 →
-          ∃ bs : List Chain.Block, bs.length = log.size + 1 ∧ Chain.Receipt cp bs (dec fin).h) ∨
-        Collision) := by
-  obtain ⟨len, hb, hk⟩ := slots_count hJ lenJ
-    (fun _ h => slotStart_one h) run
-  obtain ⟨-, inv⟩ := FoldChain.fold_sound (R := fun _ _ _ => False) (J := J) (n := stateWords)
-    (fun _ _ _ h => h.elim) hJ (fun _ _ _ h => h.elim) lenJ (St := SlotStart c)
-    (fun _ h => slotStart_inv hc h) run
+          ∃ (inner : Bytes) (s0 : State) (bs : List Chain.Block),
+            bs.length = log.size + 1 ∧ Chain.ReceiptWith cp inner s0 bs (dec fin).h) ∨
+        Dsig.CollisionIn sha256 (slotInputs ends log)) := by
+  obtain ⟨len, hb, hk⟩ := slots_count hJ lenJ (fun _ h => slotStart_one h) run
+  have hInv : ∀ {lg : Log} {f : List Word}, Run (fun _ _ _ => False) J (SlotStart c) lg f →
+      f.length = stateWords ∧ (dec f).banks = true ∧
+        (InvAt (dec f) (FoldChain.logEnds ends (fun _ _ _ _ => none) lg) ∨
+          Dsig.CollisionIn sha256 (slotInputs ends lg)) := by
+    intro lg f r
+    induction r with
+    | leaf h =>
+      obtain ⟨inv, l⟩ := slotStart_inv hc h
+      exact ⟨l, (slotStart_one h).2.1, .inl inv⟩
+    | step _ rel => exact rel.elim
+    | @join l r a b x t rl rr rel ihl ihr =>
+      have ha : FoldChain.logState l = a := FoldChain.run_logState rl
+      have hb' : FoldChain.logState r = b := FoldChain.run_logState rr
+      have jb := jact_of_banks (hJ _ _ _ _ ihl.1 rel) ihl.2.1 ihr.2.1
+      refine ⟨lenJ _ _ _ _ rel, jb.1, ?_⟩
+      simp only [FoldChain.logEnds, slotInputs, FoldChain.logInputs, ha, hb']
+      rcases ihl.2.2 with ia | col
+      · rcases ihr.2.2 with ib | col
+        · rcases FoldChain.jact_inv ia ib (JActAt.of_jact_banks (hJ _ _ _ _ ihl.1 rel) ihl.2.1 ihr.2.1) with ic | col
+          · exact .inl ic
+          · exact .inr (col.append_left _)
+        · exact .inr ((Dsig.CollisionIn.append_right _ col).append_right _)
+      · exact .inr ((col.append_left _).append_right _)
+  obtain ⟨-, -, inv⟩ := hInv run
   refine ⟨len, hb, hk, inv.imp (fun i cp hcp => ?_) id⟩
   rw [← hk]
-  exact FoldChain.receipt_of i hb (by rw [hk]; omega) cp hcp
+  exact FoldChain.receiptWith_of i hb (by rw [hk]; omega) cp hcp
 
 /-- The registered Join relation ends at state words of the fold's width. -/
 theorem join_length {l r x t : List Word}
@@ -234,33 +272,39 @@ theorem join_length {l r x t : List Word}
 
 /-- **`chain_of_slots` at the registered Join program.** Nothing is assumed beyond the run: the
 Join's hypothesis is `FoldJoin.joinCircuit_jact`. -/
-theorem chain_of_slots_join {c : BankCircuit} (hc : c.Whole) {log : Log} {fin : List Word}
+theorem chain_of_slots_join {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → BankInvAt (dec s).h0 (dec s).h 1 (ends s))
+    {log : Log} {fin : List Word}
     (run : Run (fun _ _ _ => False)
       (JoinRelation PanZk.Solana.FoldJoin.joinCircuit PanZk.Solana.FoldJoin.joinPorts) (SlotStart c) log fin) :
     fin.length = stateWords ∧ (dec fin).banks = true ∧ (dec fin).k = log.size + 1 ∧
       ((∀ cp : Chain.Checkpoint, cp.bank = (dec fin).h0 →
-          ∃ bs : List Chain.Block, bs.length = log.size + 1 ∧ Chain.Receipt cp bs (dec fin).h) ∨
-        Collision) :=
-  chain_of_slots hc (fun _ _ _ _ hl h => PanZk.Solana.FoldJoin.joinCircuit_jact h hl)
+          ∃ (inner : Bytes) (s0 : State) (bs : List Chain.Block),
+            bs.length = log.size + 1 ∧ Chain.ReceiptWith cp inner s0 bs (dec fin).h) ∨
+        Dsig.CollisionIn sha256 (slotInputs ends log)) :=
+  chain_of_slots ends hc (fun _ _ _ _ hl h => PanZk.Solana.FoldJoin.joinCircuit_jact h hl)
     (fun _ _ _ _ h => join_length h) run
 
-/-- **Any start whose states satisfy `Inv` and are chains of banks reaches a receipt.** For a
-run with any Step relation performing `Fold.Acts` and any Join performing `Fold.JAct` (the fold's
-own programs, `stepCircuit_acts` and `joinCircuit_jact`), from starts that satisfy `Inv`, a final
-state that decodes to a chain of `k ≠ 0` banks is a `Chain.Receipt` of `k` blocks from any
-checkpoint at its `h0` to its `h`, or a SHA-256 collision is exhibited. The receiver reads
-`banks` and `k` from the final state words. -/
+/-- **Any start whose states satisfy `InvAt` and are chains of banks reaches a receipt.** For a
+run with any Step relation performing `Fold.Acts` and any Join performing `FoldChain.JActAt`,
+from starts satisfying `InvAt`, a final state decoding to a chain of `k ≠ 0` banks is a
+`Chain.ReceiptWith` of `k` blocks from any checkpoint at its `h0` to its `h`, or two SHA-256
+outer preimages compared at its joins collide. -/
 theorem receipt_of_run {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop}
+    (ends : List Word → Ends)
+    (closeOf : List Word → List Word → List Word → List Word → Option (Bytes × Bytes))
     (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
-    (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
+    (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JActAt (dec l) (dec r) (dec t) (closeOf l r x t))
     (lenR : ∀ s x t, R s x t → t.length = stateWords) (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
-    {St : List Word → Prop} (st : ∀ s, St s → Inv (dec s) ∧ s.length = stateWords)
+    {St : List Word → Prop} (st : ∀ s, St s → InvAt (dec s) (ends s) ∧ s.length = stateWords)
     {log : Log} {fin : List Word} (run : Run R J St log fin)
     (hb : (dec fin).banks = true) (hk : (dec fin).k ≠ 0) (cp : Chain.Checkpoint) (hcp : cp.bank = (dec fin).h0) :
-    (∃ bs : List Chain.Block, bs.length = (dec fin).k ∧ Chain.Receipt cp bs (dec fin).h) ∨ Collision := by
-  obtain ⟨-, inv⟩ := FoldChain.fold_sound hR hJ lenR lenJ st run
-  exact inv.imp (fun i => FoldChain.receipt_of i hb hk cp hcp) id
+    (∃ (inner : Bytes) (s0 : State) (bs : List Chain.Block),
+      bs.length = (dec fin).k ∧ Chain.ReceiptWith cp inner s0 bs (dec fin).h) ∨
+      Dsig.CollisionIn sha256 (FoldChain.logInputs ends closeOf log) := by
+  obtain ⟨-, inv⟩ := FoldChain.fold_sound ends closeOf hR hJ lenR lenJ st run
+  exact inv.imp (fun i => FoldChain.receiptWith_of i hb hk cp hcp) id
 
 /-! ## Tree-opened leaves: the invariant over root records -/
 
@@ -278,10 +322,11 @@ theorem root_last_opened {s0 s : State} {bs : List Root.Block} (h : Root.Chain s
     exact ⟨PanZk.Passkey.sha256 (m.hash ++ PanZk.Solana.BankSlab.le64 b.signatures ++ b.last),
       Chain.sha256_length _, st.hash⟩
 
-/-- Two chains of banks over root records that meet are one, or a SHA-256 collision is
-exhibited: `FoldChain.jact_inv`'s `chain` case over root records. -/
-theorem rootInv_chain {a0 a b0 b : Bytes} {ka kb : Nat} (ia : RootInv a0 a ka) (ib : RootInv b0 b kb)
-    (hab : a = b0) : RootInv a0 b (ka + kb) ∨ Collision := by
+/-- Two chains of banks over root records that meet are one, or the two seam outer preimages
+collide under SHA-256. -/
+theorem rootInv_chain {a0 a b0 b : Bytes} {ka kb : Nat} {ea eb : Ends}
+    (ia : RootInv a0 a ka ea) (ib : RootInv b0 b kb eb) (hab : a = b0) :
+    RootInv a0 b (ka + kb) (Ends.chain ka kb ea eb) ∨ Dsig.CollisionIn sha256 [ea.last, eb.first] := by
   obtain ⟨s0, s, bs, len, h0, chainA, hs, opA⟩ := ia
   obtain ⟨t0, t, bs', len', h0', chainB, ht, opB⟩ := ib
   by_cases kb0 : kb = 0
@@ -290,37 +335,48 @@ theorem rootInv_chain {a0 a b0 b : Bytes} {ka kb : Nat} (ia : RootInv a0 a ka) (
     subst bs0
     have e := root_chain_nil chainB
     subst e
-    exact .inl ⟨s0, s, bs, by simp [len], h0, chainA, by rw [hs, ← ht, h0', hab], fun k => opA k⟩
+    refine .inl ⟨s0, s, bs, by simp [len], h0, chainA, by rw [hs, ← ht, h0', hab], fun k => ?_⟩
+    have ka0 : ka ≠ 0 := by simpa using k
+    obtain ⟨opAF, opAL⟩ := opA ka0
+    simp only [Ends.chain, ka0, ↓reduceIte]
+    exact ⟨opAF, by rw [← ht, h0', ← hab]; exact opAL⟩
   · by_cases ka0 : ka = 0
     · subst ka0
       have bs0 : bs = [] := List.eq_nil_of_length_eq_zero len
       subst bs0
       have e := root_chain_nil chainA
       subst e
-      exact .inl ⟨t0, t, bs', by simp [len'], by rw [h0', ← hab, ← hs, h0], chainB, ht,
-        fun _ => by rw [← h0, hs, hab]; exact opB kb0⟩
-    · obtain ⟨x, xl, hx⟩ := root_last_opened chainA (by intro e; rw [e] at len; exact ka0 len.symm)
-      obtain ⟨y, yl, hy⟩ := opB kb0
-      rcases Chain.open_binds (xl.trans yl.symm) (hx.symm.trans (hs.trans (hab.trans hy))) with
-        ⟨_, r⟩ | col
+      refine .inl ⟨t0, t, bs', by simp [len'], by rw [h0', ← hab, ← hs, h0], chainB, ht, fun _ => ?_⟩
+      obtain ⟨opBF, opBL⟩ := opB kb0
+      simp only [Ends.chain, kb0, ↓reduceIte]
+      exact ⟨by rw [← h0, hs, hab]; exact opBF, opBL⟩
+    · obtain ⟨opAF, ⟨x, xl, hxpre, hx⟩⟩ := opA ka0
+      obtain ⟨⟨y, yl, hypre, hy⟩, opBL⟩ := opB kb0
+      have eq : sha256 (x ++ serialize s.raw) = sha256 (y ++ serialize t0.raw) := by
+        rw [← hxpre, ← hypre, ← hx, ← hy, hab]
+      rcases Chain.open_binds (xl.trans yl.symm) eq with ⟨_, r⟩ | col
       · have e : s = t0 := FoldChain.state_eq (hs.trans (hab.trans h0'.symm)) r
         subst e
-        exact .inl ⟨s0, t, bs ++ bs', by simp [len, len'], h0,
-          BankKey.root_chain_append chainA chainB, ht, fun _ => opA ka0⟩
-      · exact .inr col
+        refine .inl ⟨s0, t, bs ++ bs', by simp [len, len'], h0,
+          BankKey.root_chain_append chainA chainB, ht, fun _ => ?_⟩
+        simp only [Ends.chain, ka0, kb0, ↓reduceIte]
+        exact ⟨opAF, opBL⟩
+      · rw [← hxpre, ← hypre] at col
+        exact .inr col
 
 /-- **Every state a run of tree-opened leaves reaches is a chain of banks over root records**, or
-a SHA-256 collision is exhibited. Any Step relation performing `Fold.Acts` (from a chain of banks
-it can only `begin` an empty chain) and any Join performing `Fold.JAct` (of two chains of banks,
-`chain`). -/
-theorem open_slots_inv {c : BankCircuit} (hc : c.Roots) {R : List Word → List Word → List Word → Prop}
+two SHA-256 outer preimages compared at its joins collide. -/
+theorem open_slots_inv {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
+    {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop}
     (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
     (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
     (lenR : ∀ s x t, R s x t → t.length = stateWords) (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
     {log : Log} {fin : List Word} (run : Run R J (SlotStart c) log fin) :
     fin.length = stateWords ∧ (dec fin).banks = true ∧
-      (RootInv (dec fin).h0 (dec fin).h (dec fin).k ∨ Collision) := by
+      (RootInv (dec fin).h0 (dec fin).h (dec fin).k (FoldChain.logEnds ends (fun _ _ _ _ => none) log) ∨
+        Dsig.CollisionIn sha256 (slotInputs ends log)) := by
   induction run with
   | leaf h => obtain ⟨l, b, i⟩ := slotStart_roots hc h; exact ⟨l, b, .inl i⟩
   | step _ rel ih =>
@@ -330,37 +386,45 @@ theorem open_slots_inv {c : BankCircuit} (hc : c.Roots) {R : List Word → List 
     · rw [e]; exact ⟨hb, inv⟩
     · refine ⟨tb, .inl ⟨⟨_, fun _ => 0⟩, ⟨_, fun _ => 0⟩, [], tk.symm, rfl, .nil _, th, fun k => ?_⟩⟩
       rw [tk] at k; exact absurd rfl k
-  | join _ _ rel ihl ihr =>
+  | @join l r a b x t rl rr rel ihl ihr =>
+    have ha : FoldChain.logState l = a := FoldChain.run_logState rl
+    have hb' : FoldChain.logState r = b := FoldChain.run_logState rr
     obtain ⟨cb, hab, ch0, ch, ck⟩ := jact_of_banks (hJ _ _ _ _ ihl.1 rel) ihl.2.1 ihr.2.1
     refine ⟨lenJ _ _ _ _ rel, cb, ?_⟩
-    rcases ihl.2.2 with a | c
-    · rcases ihr.2.2 with b | c
-      · rw [ch0, ch, ck]; exact rootInv_chain a b hab
-      · exact .inr c
-    · exact .inr c
+    simp only [FoldChain.logEnds, slotInputs, FoldChain.logInputs, ha, hb', FoldChain.jactEnds,
+      FoldChain.jactInputs, ihl.2.1, ↓reduceIte]
+    rcases ihl.2.2 with ia | col
+    · rcases ihr.2.2 with ib | col
+      · rw [ch0, ch, ck]
+        rcases rootInv_chain ia ib hab with ic | col
+        · exact .inl ic
+        · exact .inr (col.append_left _)
+      · exact .inr ((Dsig.CollisionIn.append_right _ col).append_right _)
+    · exact .inr ((col.append_left _).append_right _)
 
 /-- **The count and the receipt for tree-opened leaves.** With no Step relation and a Join
 performing `Fold.JAct`, a run of tree-opened leaves ends at a chain over root records of
-`log.size + 1` banks from a state that opens from any checkpoint at its `h0`, to its `h`, or a
-SHA-256 collision is exhibited. -/
-theorem open_chain_of_slots {c : BankCircuit} (hc : c.Roots)
+`log.size + 1` banks from a state that opens from any checkpoint at its `h0`, to its `h`, or two
+SHA-256 outer preimages compared at its joins collide. -/
+theorem open_chain_of_slots {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
     {J : List Word → List Word → List Word → List Word → Prop}
     (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
     (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
     {log : Log} {fin : List Word} (run : Run (fun _ _ _ => False) J (SlotStart c) log fin) :
     fin.length = stateWords ∧ (dec fin).banks = true ∧ (dec fin).k = log.size + 1 ∧
       ((∀ cp : Chain.Checkpoint, cp.bank = (dec fin).h0 →
-          ∃ (s0 s : State) (bs : List Root.Block), bs.length = log.size + 1 ∧ Chain.Opens cp s0 ∧
+          ∃ (inner : Bytes) (s0 s : State) (bs : List Root.Block),
+            bs.length = log.size + 1 ∧ Chain.OpensWith cp inner s0 ∧
             Root.Chain s0 bs s ∧ s.hash = (dec fin).h) ∨
-        Collision) := by
-  obtain ⟨len, hb, hk⟩ := slots_count hJ lenJ
-    (fun _ h => slotStart_one h) run
-  obtain ⟨-, -, inv⟩ := open_slots_inv hc (R := fun _ _ _ => False) (fun _ _ _ h => h.elim) hJ
+        Dsig.CollisionIn sha256 (slotInputs ends log)) := by
+  obtain ⟨len, hb, hk⟩ := slots_count hJ lenJ (fun _ h => slotStart_one h) run
+  obtain ⟨-, -, inv⟩ := open_slots_inv ends hc (R := fun _ _ _ => False) (fun _ _ _ h => h.elim) hJ
     (fun _ _ _ h => h.elim) lenJ run
   refine ⟨len, hb, hk, inv.imp (fun i cp hcp => ?_) id⟩
   obtain ⟨s0, s, bs, l, h0, ch, hs, op⟩ := i
-  obtain ⟨x, xl, hx⟩ := op (by rw [hk]; omega)
-  exact ⟨s0, s, bs, l.trans hk, ⟨h0.trans hcp.symm, x, xl, hcp.trans hx⟩, ch, hs⟩
+  obtain ⟨⟨x, xl, ef, hx⟩, _⟩ := op (by rw [hk]; omega)
+  exact ⟨x, s0, s, bs, l.trans hk, ⟨h0.trans hcp.symm, xl, hcp.trans (ef ▸ hx)⟩, ch, hs⟩
 
 /-! ## An accepted cycle receipt of slot leaves -/
 
@@ -374,46 +438,55 @@ variable {ι A : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
   {deg : Nat} {p : Play ι deg} {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind} {count : Counter}
   {coins : List PanZk.Zkvm.LineFold.E}
 
-/-- **An accepted cycle receipt of whole-image slot leaves is a chain of banks.** A registration
-whose leaves state `SlotStart c` starts under the anchor `a` (`hst`; for
-`CycleBase.registered e kb (SlotStart c) sh` it is `fun _ h => h`), `c` a bank circuit with its
-front-end theorem `hc`, with no Step relation and the fold's
-Join program: an accepted receipt of size `value count` outside the failure event ends at state
-words that decode to a chain of `value count + 1` banks, a `Chain.Receipt` of that many blocks from
-any checkpoint at its `h0` to its `h`, or a SHA-256 collision is exhibited. Who discharges the
-hypotheses: `res` and `clean` are `CycleSound.reaches`' premises, at any line degree (`res` for
-slot leaves under the bank fold's Join keys is `Solana.SlotLeaf.slot_residual`, whose `base` is
-`SlotLeaf.slot_base`; `clean`'s failures are counted by `SlotLeaf.slot_failures`); `ok` is the
-receiver's acceptance; `hst` the registration's start. -/
-theorem slots_reached {c : BankCircuit} (hc : c.Whole)
+/-- **An accepted cycle receipt of whole-image slot leaves is a chain of banks.** An accepted
+receipt of size `value count` outside the failure event extracts a run `log` of `value count + 1`
+slot leaves that either gives a `Chain.ReceiptWith` of `value count + 1` blocks from any
+checkpoint at `h0` to `h`, or exhibits a SHA-256 collision among the join seam outer preimages of
+that run `log`. -/
+theorem slots_reached {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → BankInvAt (dec s).h0 (dec s).h 1 (ends s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, e.start a s → SlotStart c s) :
     f.state.length = stateWords ∧ (dec f.state).banks = true ∧ (dec f.state).k = value count + 1 ∧
-      ((∀ cp : Chain.Checkpoint, cp.bank = (dec f.state).h0 →
-          ∃ bs : List Chain.Block, bs.length = value count + 1 ∧ Chain.Receipt cp bs (dec f.state).h) ∨
-        Collision) := by
+      ∃ log : Log, log.size = value count ∧
+        Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (SlotStart c) log f.state ∧
+        ((∀ cp : Chain.Checkpoint, cp.bank = (dec f.state).h0 →
+            ∃ (inner : Bytes) (s0 : State) (bs : List Chain.Block),
+              bs.length = value count + 1 ∧ Chain.ReceiptWith cp inner s0 bs (dec f.state).h) ∨
+          Dsig.CollisionIn sha256 (slotInputs ends log)) := by
   obtain ⟨log, size, run, -⟩ := reaches res ok clean
-  rw [← size]
-  exact chain_of_slots_join hc (run.weaken hst)
+  have run' := run.weaken hst
+  obtain ⟨len, hb, hk, inv⟩ := chain_of_slots_join ends hc run'
+  rw [size] at hk inv
+  exact ⟨len, hb, hk, log, size, run', inv⟩
 
-/-- **The same for tree-opened slot leaves**: a chain over root records of `value count + 1`
-banks from a state that opens from any checkpoint at `h0`, to `h`, or a SHA-256 collision. -/
-theorem open_slots_reached {c : BankCircuit} (hc : c.Roots)
+/-- **The same for tree-opened slot leaves**: an accepted receipt extracts a run `log` of
+`value count + 1` slot leaves that either gives a chain over root records from a state opening
+from any checkpoint at `h0` to `h`, or exhibits a SHA-256 collision among the join seam outer
+preimages of `log`. -/
+theorem open_slots_reached {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, e.start a s → SlotStart c s) :
     f.state.length = stateWords ∧ (dec f.state).banks = true ∧ (dec f.state).k = value count + 1 ∧
-      ((∀ cp : Chain.Checkpoint, cp.bank = (dec f.state).h0 →
-          ∃ (s0 s : State) (bs : List Root.Block), bs.length = value count + 1 ∧ Chain.Opens cp s0 ∧
-            Root.Chain s0 bs s ∧ s.hash = (dec f.state).h) ∨
-        Collision) := by
+      ∃ log : Log, log.size = value count ∧
+        Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (SlotStart c) log f.state ∧
+        ((∀ cp : Chain.Checkpoint, cp.bank = (dec f.state).h0 →
+            ∃ (inner : Bytes) (s0 s : State) (bs : List Root.Block),
+              bs.length = value count + 1 ∧ Chain.OpensWith cp inner s0 ∧
+              Root.Chain s0 bs s ∧ s.hash = (dec f.state).h) ∨
+          Dsig.CollisionIn sha256 (slotInputs ends log)) := by
   obtain ⟨log, size, run, -⟩ := reaches res ok clean
-  rw [← size]
-  exact open_chain_of_slots hc (fun _ _ _ _ hl h => PanZk.Solana.FoldJoin.joinCircuit_jact h hl)
-    (fun _ _ _ _ h => join_length h) (run.weaken hst)
+  have run' := run.weaken hst
+  obtain ⟨len, hb, hk, inv⟩ := open_chain_of_slots ends hc
+    (fun _ _ _ _ hl h => PanZk.Solana.FoldJoin.joinCircuit_jact h hl)
+    (fun _ _ _ _ h => join_length h) run'
+  rw [size] at hk inv
+  exact ⟨len, hb, hk, log, size, run', inv⟩
 
 end Reached
 

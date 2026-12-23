@@ -18,7 +18,7 @@
 
 use dsig_solana_wire::ledger_run::Crossing;
 use super::super::evidence::{
-    Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, Walked, World, exits_of, ledger_accounts, message_accounts, step_account_of,
+    Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, Walked, World, exits_of, ledger_accounts, message_accounts, signers_of, step_account_of,
     step_consent, tx_digest,
 };
 use super::super::pq_wallet::{Aggregate, SigClaim};
@@ -237,7 +237,9 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> 
         Claim::Evidence { tx, slot, fee, items } => {
             let Proof::Solana(p) = p else { return Err("not a Solana transaction's proof".into()) };
             let chain = solana.ok_or("evidence of writes for a ledger that runs no Solana programs")?;
-            return check_evidence(chain, tx, *slot, *fee, items, p);
+            check_evidence(chain, tx, *slot, *fee, items, p)?;
+            signers_of(&p.message)?.into_iter().for_each(|k| v.orders.signs(wide(tx), k));
+            return Ok(());
         }
         Claim::Stuck { .. } => return Err("a call that does not run is shown by a run".into()),
     };

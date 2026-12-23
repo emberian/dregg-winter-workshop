@@ -675,7 +675,7 @@ impl<E: ChallengeField> payload_seal::Sealed for crate::word_ops::RaggedSimdWord
 impl<E: ChallengeField> ApprovedHidingPayload for crate::word_ops::RaggedSimdWordAndProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         let k = self.finals.len();
-        if k == 0 || self.inners.len() != k || self.seg_vals.len() != k {
+        if k == 0 || self.seg_vals.len() != k {
             return None;
         }
         if !self.outer.iter().all(|r| r.len() == 3) {
@@ -683,11 +683,8 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::word_ops::RaggedSimdWor
         }
         let outer = self.outer.len().checked_mul(3)?;
         let finals = k.checked_mul(3)?;
-        let mut inners = 0usize;
-        for r in &self.inners {
-            inners = inners.checked_add(r.len().checked_mul(2)?)?;
-        }
-        outer.checked_add(finals)?.checked_add(inners)?.checked_add(k)
+        let inner = self.inner.len().checked_mul(2)?;
+        outer.checked_add(finals)?.checked_add(inner)?.checked_add(k)
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {

@@ -28,6 +28,7 @@
 mod committee;
 mod observer;
 mod sequencer;
+mod shelf;
 
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::ledger_run::Crossing;
@@ -45,13 +46,13 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::ClaimBundle;
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
-use panzk_zkvm::solana_squared::step::{Batch, Ledger, Root, prove_published_da_l1, wide};
+use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, prove_published_da_l1, verify_batch_zk, wide};
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use crate::book::{CLEARING_FEE, DeskState, Env, unhex};
+use crate::book::{CLEARING_FEE, DeskState, Env, accounts_of, flows_of, unhex};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
 use crate::l1::{L1Action, L1VaultSnapshot};
 use crate::wal::{ReplayState, Wal, WalRecord};
@@ -63,6 +64,7 @@ use crate::wire::{
 use committee::Seat;
 use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
+use shelf::Shelf;
 
 pub use sequencer::Proposal;
 
@@ -270,7 +272,10 @@ struct Common {
     now_ms: u64,
     poll_ms: u64,
     round_ms: u64,
-    view: Option<View>,
+    /// The certified batches this node has checked and knows the states after, by number: the newest, and from the last that L1 settled on.
+    views: BTreeMap<u64, View>,
+    /// Where a member and a light client keep the batches.
+    shelf: Option<Shelf>,
 }
 
 impl Common {
@@ -310,15 +315,96 @@ impl Common {
         Ok(s)
     }
 
-    /// Take a published batch that is newer than the last one.
+    /// The number of the last batch that L1 settled, as far as this node has seen.
+    fn last_settled(&self) -> Option<u64> {
+        self.l1.as_ref()?.seq.checked_sub(1)
+    }
+
+    /// Whether another copy of batch `seq` says nothing new here.
+    fn knows(&self, seq: u64) -> bool {
+        self.shelf.as_ref().is_some_and(|f| f.has(seq)) && (self.views.contains_key(&seq) || Some(seq) < self.last_settled())
+    }
+
+    /// Take a checked batch, and keep it: whether its state is new here. An older batch than the last settled one has no state that anybody asks for.
     fn follow(&mut self, s: &Strip) -> Result<bool, String> {
-        if self.view.as_ref().is_some_and(|v| v.header.seq >= s.header.seq) {
-            return Ok(false);
+        let seq = s.header.seq;
+        let state = s.state.as_ref().filter(|_| !self.views.contains_key(&seq) && Some(seq) >= self.last_settled());
+        let state = state.map(|b| self.state_of(&s.header, b)).transpose()?;
+        if let Some(shelf) = self.shelf.as_ref().filter(|f| state.is_some() || !f.has(seq)) {
+            shelf.put(&Strip { state: s.state.clone().filter(|_| state.is_some()), ..s.clone() })?;
         }
-        let Some(bytes) = &s.state else { return Ok(false) };
-        let state = self.state_of(&s.header, bytes)?;
-        self.view = Some(View { header: s.header, cert: s.cert.clone(), availability: s.availability.clone(), state });
+        let Some(state) = state else { return Ok(false) };
+        self.show(View { header: s.header, cert: s.cert.clone(), availability: s.availability.clone(), state });
         Ok(true)
+    }
+
+    fn show(&mut self, v: View) {
+        self.views.insert(v.header.seq, v);
+        self.let_go();
+    }
+
+    /// Let go of the states before the last settled one. A vault that is frozen ends in that one, whatever was certified after it.
+    fn let_go(&mut self) {
+        let (Some(settled), Some((newest, _))) = (self.last_settled(), self.views.last_key_value()) else { return };
+        let kept = self.views.split_off(&settled.min(*newest));
+        for seq in std::mem::replace(&mut self.views, kept).into_keys() {
+            self.shelf.iter().for_each(|s| s.drop_state(seq));
+        }
+    }
+
+    /// Take up what the shelf has from before a restart.
+    fn restore(&mut self) {
+        for seq in self.shelf.as_ref().map(Shelf::states).unwrap_or_default() {
+            let s = self.shelf.as_ref().and_then(|f| f.get(seq)).ok_or_else(|| "it does not read".to_string());
+            if let Err(e) = s.and_then(|s| self.check_strip(&s).and_then(|()| self.follow(&s))) {
+                eprintln!("batch {seq} on this node's disk is not good, and is asked for again: {e}");
+                self.shelf.iter().for_each(|f| f.discard(seq));
+            }
+        }
+    }
+
+    /// What accounts are shown under: the last certified batch, and in a frozen vault the one that L1 ended in.
+    fn view(&self) -> Option<&View> {
+        match self.l1.as_ref().filter(|l| l.frozen) {
+            Some(l1) => self.views.values().find(|v| v.header.post_state[..] == l1.state[..]),
+            None => self.views.last_key_value().map(|v| v.1),
+        }
+    }
+
+    /// The vault as L1 has it, with what it holds and what it owes where this node knows the settled ledger.
+    fn vault(&self) -> Value {
+        let Some(l) = &self.l1 else { return Value::Null };
+        let held = l.vault_lamports.saturating_sub(l.rent_exempt_minimum);
+        let settled = match self.last_settled() {
+            None => Some(&self.genesis),
+            Some(s) => self.views.get(&s).map(|v| &v.state),
+        };
+        // Exits that nobody has claimed yet are held beside these.
+        let owed = settled.filter(|s| s.ledger.commitment()[..] == l.state[..]).map(|s| {
+            let waiting: u64 = l.pending_deposits.iter().map(|d| d.amount).sum();
+            s.ledger.vault.saturating_sub(l.escaped).saturating_add(waiting)
+        });
+        let left = |at: u64| at.saturating_sub(self.l1_slot);
+        json!({
+            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "seated": l.seated, "bonded": l.bonded,
+            "lease_slots_left": l.seated.then(|| left(l.deadline)),
+            "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
+            "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
+        })
+    }
+
+    /// Batch `seq` for whoever claims what it pays on L1.
+    fn batch(&self, seq: u64) -> Result<Value, String> {
+        let s = self.shelf.as_ref().ok_or("a light client and the members keep the batches")?.get(seq).ok_or_else(|| format!("no batch {seq} here"))?;
+        self.check_strip(&s)?;
+        let exits = flows_of(&s.data).ok_or("published data that is no batch's")?.1;
+        let accounts = accounts_of(&s.data).ok_or("published data that is no batch's")?;
+        Ok(json!({
+            "seq": seq.to_string(), "header_hex": hex::encode(s.header.to_bytes()), "cert_hex": cert_to_hex(&s.cert), "data_hex": hex::encode(&s.data),
+            "availability_hex": hex::encode(encode_availability(&s.availability)), "settled": self.last_settled().is_some_and(|l| l >= seq),
+            "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
+            "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),
+        }))
     }
 
     /// Answer a member that asks for a circuit's certificate.
@@ -329,7 +415,7 @@ impl Common {
     }
 
     fn state(&self) -> &DeskState {
-        self.view.as_ref().map_or(&self.genesis, |v| &v.state)
+        self.view().map_or(&self.genesis, |v| &v.state)
     }
 
     // --- Answers to wallets ---
@@ -355,7 +441,7 @@ impl Common {
         });
         json!({
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
-            "light": self.view.as_ref().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
+            "light": self.view().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
         })
     }
@@ -372,8 +458,12 @@ impl Common {
 
     /// An account with what shows it, which has passed the light client's own check here.
     fn account_proof(&self, key: &Root) -> Result<Value, String> {
-        let v = self.view.as_ref().ok_or("no certified batch yet")?;
-        let account = v.state.ledger.get(key).ok_or("no account there")?;
+        let frozen = self.l1.as_ref().is_some_and(|l| l.frozen);
+        if frozen && self.view().is_none() {
+            return Err("this node does not have the state the vault was frozen in".into());
+        }
+        // Null says that there is none, which nothing proves.
+        let Some((v, account)) = self.view().and_then(|v| Some((v, v.state.ledger.get(key)?))) else { return Ok(Value::Null) };
         let p = LightProof {
             walk: Vec::new(),
             header: v.header,
@@ -468,8 +558,10 @@ impl NodeCore {
             now_ms: 0,
             poll_ms: cfg.poll_interval_ms,
             round_ms: cfg.round_timeout_ms,
-            view: None,
+            views: BTreeMap::new(),
+            shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
         };
+        common.restore();
         let (peer_id, of) = match cfg.role {
             RoleKind::Sequencer => (PeerId::Sequencer, Role::Sequencer(Box::new(Sequencer::open(&mut common, cfg, key()?, replay)?))),
             RoleKind::Committee => {
@@ -497,10 +589,10 @@ impl NodeCore {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
                 match &mut self.of {
                     Role::Sequencer(s) => s.tick(c, wal),
-                    Role::Committee(_) => Ok(vec![]),
+                    Role::Committee(s) => Ok(s.tick(c)),
                     Role::Prover(w) => w.tick(c),
                     Role::Watchtower(t) => t.look(c),
-                    Role::LightClient(f) => Ok(f.tick(c)),
+                    Role::LightClient(f) => Ok(f.tick(c, None)),
                 }
             }
             NodeIn::L1Observed(l1) => {
@@ -510,6 +602,7 @@ impl NodeCore {
                     return Ok(vec![]);
                 }
                 c.l1 = Some(l1);
+                c.let_go();
                 match &mut self.of {
                     Role::Sequencer(s) => s.on_l1(c, wal),
                     Role::Prover(w) => w.tick(c),
@@ -518,7 +611,8 @@ impl NodeCore {
                 }
             }
             NodeIn::ProverCompleted(output) => match &mut self.of {
-                Role::Sequencer(s) => s.on_output(c, output),
+                // Of the sequencer's own thread, which has no number among the provers.
+                Role::Sequencer(s) => s.on_output(c, u32::MAX, output),
                 Role::Prover(w) => w.on_output(c, output),
                 _ => Ok(vec![]),
             },
@@ -549,6 +643,7 @@ impl NodeCore {
             RpcRequest::GetDeskState => Ok(c.desk_state()),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
+            RpcRequest::GetBatch { seq } => c.batch(seq),
             RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => return s.submit(c, req_id, action),
@@ -580,8 +675,9 @@ impl NodeCore {
     pub fn status(&self) -> Value {
         let c = &self.common;
         let mut v = json!({
-            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.env.epoch, "certified_seq": c.view.as_ref().map(|v| v.header.seq),
-            "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(),
+            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.env.epoch, "certified_seq": c.views.last_key_value().map(|v| *v.0),
+            "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
+            "vault": c.vault(), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),
@@ -598,7 +694,7 @@ impl NodeCore {
 
     /// The last certified batch this node has checked.
     pub fn view(&self) -> Option<&View> {
-        self.common.view.as_ref()
+        self.common.view()
     }
 
     /// The public side of the committee.
@@ -694,6 +790,15 @@ fn l1_seed(of: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// The proof of a batch for its committee, checked: a device that computes wrong is found here, and not by whoever gets the proof. The proofs for L1
+/// are checked as their words are made.
+pub fn prove_batch(tape: &ProvingTape, profile: BinZkProfile, gpu: bool) -> Result<BatchZk, String> {
+    let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
+    let batch = on_device(gpu, || tape.prove_offchain(profile, seed))?.map_err(why)?;
+    verify_batch_zk(&tape.inst, &tape.pre, &tape.deposits, &tape.exits, profile, &batch).map_err(|e| format!("the proof made here does not verify: {e:?}"))?;
+    Ok(batch)
+}
+
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
@@ -720,8 +825,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 inbox_chain: decode_hex_exact("at_inbox_chain_hex", at_inbox_chain_hex)?,
                 tip: Tip::from_bytes(&decode_hex_exact("at_tip_hex", at_tip_hex)?),
             };
-            let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared/prover-job/v1", [0; 32]).map_err(why)?;
-            let batch = on_device(gpu, || tape.prove_offchain(profile, seed))?.map_err(why)?;
+            let batch = prove_batch(&tape, profile, gpu)?;
             let settled = Settled::new(&at, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
             let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled, &before)?);
             Ok(ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id, seq: *seq, settled_wire_hex })

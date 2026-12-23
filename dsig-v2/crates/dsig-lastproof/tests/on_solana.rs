@@ -3,9 +3,10 @@
 //!
 //! A program is of one circuit, by the commitment in its read-only data. Those of the sample circuits are in `artifacts`
 //! (`scripts/emit-all solift/last-proof`), or where `LAST_PROOF` says: for `2^k` rows `wired-<k>.plan`, `wired-<k>.so`, and `marked-<k>.so`,
-//! which logs the units left after each part of the check. The plan of `2^9` rows is checked in two calls, the others in one.
+//! which logs the units left after each part of the check; `hashed-<k>.so` and `hashed-marked-<k>.so` are of the sample circuits whose streams are hashed in their
+//! rows. The plan of `2^9` rows is checked in two calls, that of `2^10` in three, the others in one.
 
-use dsig_lastproof::circuit::{Circuit, Gate, Streams, WORDS, sample};
+use dsig_lastproof::circuit::{Circuit, Gate, Streams, WORDS, sample, sample_hashed};
 use dsig_lastproof::prover::Plan;
 use dsig_lastproof::wired::{Key, prove, prove_in, statement_bytes};
 use litesvm::LiteSVM;
@@ -85,16 +86,19 @@ fn marks(log: &[String]) -> Vec<u64> {
     log.iter().filter_map(|l| l.strip_prefix("Program consumption: ")?.split(' ').next()?.parse().ok()).collect()
 }
 
-/// A program that checks in two calls (`SolanaLift.LastProof.twoCalls`), and what is in its two accounts.
+/// A program that checks in several calls (`SolanaLift.LastProof.inCalls`), and what is in its two accounts.
 struct Two {
     chain: Chain,
     /// The bytes of its state account.
     size: usize,
+    /// The bytes that call its parts, in order.
+    parts: Vec<u8>,
 }
 
-/// The two calls, and the one that closes the state account.
+/// The calls of a check in three, and the one that closes the state account. A check in two has the first two.
 const FIRST: &[u8] = &[0];
 const SECOND: &[u8] = &[1];
+const THIRD: &[u8] = &[3];
 const CLOSE: &[u8] = &[2];
 
 /// Where the state account's data has the name of the plan and circuit, the digest of statement and proof, the opener's address, the
@@ -108,8 +112,10 @@ const HEAP: usize = SAID + 8 * WORDS;
 impl Two {
     /// `plan` is the text of the plan's file, which says the size of the state account; none if the plan has no cut.
     fn new(so: &[u8], plan: &str, limit: u64) -> Option<Two> {
-        let size = plan.lines().nth(2)?.split(' ').nth(3)?.parse().ok()?;
-        let mut two = Two { chain: Chain::with_limit(so, limit), size };
+        let mut line = plan.lines().nth(2)?.split(' ').filter_map(|w| w.parse().ok());
+        let (calls, size): (usize, usize) = (line.next()?, line.next()?);
+        let parts = (0..=calls as u8).filter(|b| *b != CLOSE[0]).collect();
+        let mut two = Two { chain: Chain::with_limit(so, limit), size, parts };
         two.set(vec![0; size]);
         Some(two)
     }
@@ -145,6 +151,12 @@ impl Two {
     fn refuses_signed(&mut self, instruction: Instruction, signers: &[&Keypair], what: &str) {
         let log = self.chain.run(&[instruction], signers).expect_err(what).meta.logs.join("\n");
         assert!(log.contains(REFUSED), "{what}: {log}");
+    }
+    /// Every part in order, up to the one that is refused: the units of each.
+    fn all(&mut self) -> Result<Vec<u64>, usize> {
+        self.set(vec![0; self.size]);
+        let parts = self.parts.clone();
+        parts.iter().enumerate().map(|(i, b)| self.call(&[*b]).map(|r| r.compute_units_consumed).map_err(|_| i)).collect()
     }
     fn refuses_second(&mut self, what: &str) {
         self.refuses(self.instruction(STATE, SECOND), what);
@@ -186,12 +198,17 @@ struct Sample {
 
 impl Sample {
     fn new(k: usize, used: usize) -> Sample {
+        Sample::of(k, sample(k, used), ["wired", "marked"])
+    }
+    fn hashed(k: usize, used: usize) -> Sample {
+        Sample::of(k, sample_hashed(k, used), ["hashed", "hashed-marked"])
+    }
+    fn of(k: usize, (circuit, streams): (Circuit, Streams), names: [&str; 2]) -> Sample {
         let dir = artifacts();
         let file = |name: String| std::fs::read(dir.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         let plan = Plan::read(&String::from_utf8(file(format!("wired-{k}.plan"))).unwrap()).unwrap();
-        let (circuit, streams) = sample(k, used);
         let key = Key::new(plan, circuit).unwrap();
-        let [so, marked] = ["wired", "marked"].map(|name| file(format!("{name}-{k}.so")));
+        let [so, marked] = names.map(|name| file(format!("{name}-{k}.so")));
         let cap = key.cap();
         for so in [&so, &marked] {
             assert!(so.windows(cap.len()).any(|w| w == cap), "the program is of another circuit than this one of 2^{k} rows");
@@ -207,8 +224,8 @@ impl Sample {
     }
 }
 
-fn circuit_of(k: usize, used: usize) {
-    let mut c = Sample::new(k, used);
+fn circuit_of(mut c: Sample) {
+    let (k, used) = (c.key.circuit.k, c.key.circuit.gates.len());
     let (table, statement) = c.key.circuit.fill(&c.streams).unwrap();
     let clock = std::time::Instant::now();
     let proof = prove(&c.key, &table, &statement);
@@ -380,15 +397,120 @@ fn rows_not_opened_as_drawn() {
 
 #[test]
 fn a_circuit_of_64() {
-    circuit_of(6, 64);
+    circuit_of(Sample::new(6, 64));
 }
 #[test]
 fn a_circuit_of_128() {
-    circuit_of(7, 101);
+    circuit_of(Sample::new(7, 101));
 }
 #[test]
 fn a_circuit_of_256() {
-    circuit_of(8, 256);
+    circuit_of(Sample::new(8, 256));
+}
+
+#[test]
+fn a_circuit_that_hashes() {
+    circuit_of(Sample::hashed(8, 64));
+}
+
+/// A row's own equation is off where the circuit says so and nowhere else.
+#[test]
+fn rows_that_are_off() {
+    let mut c = Sample::hashed(8, 64);
+    let (table, statement) = c.key.circuit.fill(&c.streams).unwrap();
+    let cell = |r: usize, b: usize, u: usize| b + 32 * u + 2048 * r;
+    let base = c.key.circuit.hashing.base as usize;
+    let gates = &c.key.circuit.gates;
+    // A row with a value that no other row reads.
+    let last = (0..gates.len()).rev().find(|r| gates[*r].sv && gates.iter().all(|g| g.addr.iter().all(|a| *a as usize / 32 != *r))).unwrap();
+    let copied = gates.iter().find(|g| g.cp).unwrap().addr[1] as usize;
+    let mut stops = |fault: &dyn Fn(&mut Vec<u8>)| {
+        let mut t = table.clone();
+        fault(&mut t);
+        let proof = prove(&c.key, &t, &statement);
+        c.stops(&statement, &proof)
+    };
+    assert_eq!(stops(&|_| ()), None, "the circuit's own table");
+    assert!(copied / 32 >= base);
+    assert_eq!(stops(&|t| t[cell(copied / 32, copied % 32, 5)] ^= 1), Some(Part::Rows), "a word that hashes and that a gate reads");
+    assert_eq!(stops(&|t| t[cell(last, 0, 7)] ^= 1), Some(Part::Rows), "a value's bit");
+    // The same with the row said to be off, by a table whose fixed cell is not the circuit's; and a row that is off said to be on.
+    for (r, value) in [(last, true), (base + 1, false)] {
+        let stopped = stops(&|t| {
+            t[cell(r, 31, 7)] ^= 1;
+            t[cell(r, 0, 7)] ^= value as u8;
+        });
+        println!("row {r}: {stopped:?}");
+        assert!(stopped.is_some(), "row {r} switched");
+    }
+}
+
+/// A check in three calls: each in its turn, on the statement and proof of the first, and none in another's.
+#[test]
+fn a_check_in_three_calls() {
+    let Sample { key, streams, .. } = Sample::hashed(10, 800);
+    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    let (proof, statement) = (prove(&key, &table, &statement), statement_bytes(&statement));
+    let file = |name: &str| std::fs::read(artifacts().join(name)).unwrap();
+    let mut two = Two::new(&file("hashed-10.so"), std::str::from_utf8(&file("wired-10.plan")).unwrap(), LIMIT).expect("a plan with cuts");
+    assert_eq!(two.parts, [FIRST[0], SECOND[0], THIRD[0]]);
+    two.hold(&statement, &proof);
+    let units = two.all().expect("a good proof");
+    println!("{units:?} units, {} B of proof, {} B of state", proof.len(), two.size);
+    let done = two.state();
+    assert_eq!(done[..NAME], 2u64.to_le_bytes());
+    assert_eq!(done[NAME..NAME + 32], key.name);
+    assert_eq!(done[SAID..HEAP], statement);
+    for part in [FIRST, SECOND, THIRD, &[4], &[5]] {
+        two.refuses(two.instruction(STATE, part), "a part of a check that is done");
+    }
+    // Only the part that is next runs, and only the last says what was checked.
+    let mut states = vec![vec![0; two.size]];
+    for (i, part) in [FIRST, SECOND].into_iter().enumerate() {
+        two.set(states[i].clone());
+        two.call(part).expect("a part in its turn");
+        states.push(two.state());
+        assert!(states[i + 1][SAID..HEAP].iter().all(|b| *b == 0), "no statement before the check is done");
+    }
+    assert_eq!([&states[1][..NAME], &states[2][..NAME]], [1u64.to_le_bytes(), 3u64.to_le_bytes()]);
+    for (i, state) in states.iter().enumerate() {
+        for (j, part) in [FIRST, SECOND, THIRD].into_iter().enumerate().filter(|(j, _)| *j != i) {
+            two.set(state.clone());
+            two.refuses(two.instruction(STATE, part), &format!("part {j} where part {i} is next"));
+        }
+    }
+    // Another statement or proof under a later part, and a state that is not of this one.
+    let places = places(&key.plan, &proof);
+    for (state, part) in [(&states[1], SECOND), (&states[2], THIRD)] {
+        for at in places.iter().step_by(5) {
+            let mut p = proof.clone();
+            p[*at] ^= 1;
+            two.hold(&statement, &p);
+            two.set(state.clone());
+            two.refuses(two.instruction(STATE, part), &format!("proof byte {at}"));
+        }
+        let mut s = statement.clone();
+        s[100] ^= 1;
+        two.hold(&s, &proof);
+        two.refuses(two.instruction(STATE, part), "another statement");
+        two.hold(&statement, &proof);
+        for at in (NAME..OPENER).step_by(7) {
+            let mut other = state.clone();
+            other[at] ^= 1;
+            two.set(other);
+            two.refuses(two.instruction(STATE, part), &format!("byte {at} of what the state is of"));
+        }
+    }
+    // A proof changed from the start is stopped by one part or another.
+    let mut stopped = [0; 3];
+    for at in &places {
+        let mut p = proof.clone();
+        p[*at] ^= 1;
+        two.hold(&statement, &p);
+        stopped[two.all().expect_err(&format!("proof byte {at}"))] += 1;
+    }
+    println!("stopped by each part: {stopped:?}");
+    assert!(stopped[0] > 10 && stopped[1] > 10);
 }
 
 /// The circuit of `2^9` rows, its proof, and its program in two calls.
@@ -573,7 +695,7 @@ fn a_state_that_is_not_the_first_halfs() {
         two.refuses(with(vec![its.clone(), writes.clone(), its.clone()]), "an account too many");
         two.refuses(two.instruction(STATE, &[half, &[0]].concat()), "two bytes of data");
         two.refuses(two.instruction(STATE, &[]), "no data");
-        two.refuses(two.instruction(STATE, &[3]), "a call that is none of the three");
+        two.refuses(two.instruction(STATE, THIRD), "a part that this check has not");
     }
     two.set(zeros);
     let unsigned = AccountMeta::new_readonly(elsewhere, false);
@@ -638,7 +760,7 @@ fn a_state_account_closed() {
 }
 
 /// The check of a proof made elsewhere: `LAST_PROOF_OF` is a directory with `lastproof.statement`, `lastproof.proof`, `last-proof.plan` (the
-/// plan's file), `last-proof.so`, and `marked.so`. Says the units of each part. Two calls are held to a transaction's limit each; one is not.
+/// plan's file), `last-proof.so`, and `marked.so`. Says the units of each part. Several calls are held to a transaction's limit each; one is not.
 #[test]
 #[ignore = "reads LAST_PROOF_OF"]
 fn a_proof_made_elsewhere() {
@@ -650,13 +772,13 @@ fn a_proof_made_elsewhere() {
     let between = |left: &[u64]| left.windows(2).map(|w| w[0] - w[1]).collect::<Vec<_>>();
     if let Some(mut two) = Two::new(&file("last-proof.so"), &plan, LIMIT) {
         two.hold(&statement, &proof);
-        let units = [FIRST, SECOND].map(|half| two.call(half).expect("a good proof").compute_units_consumed);
+        let units = two.all().expect("a good proof");
         println!("{units:?} units, {} B of state", two.size);
         assert_eq!(two.state()[SAID..HEAP], statement);
         let mut marked = Two::new(&file("marked.so"), &plan, LIMIT).unwrap();
         marked.hold(&statement, &proof);
-        for half in [FIRST, SECOND] {
-            let left = marks(&marked.call(half).expect("a good proof").logs);
+        for part in marked.parts.clone() {
+            let left = marks(&marked.call(&[part]).expect("a good proof").logs);
             println!("units before the first mark {}, between marks {:?}", LIMIT - left[0], between(&left));
         }
     } else {

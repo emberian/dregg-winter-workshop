@@ -132,7 +132,7 @@ impl Programs {
 
 impl Room {
     /// A batch that fills it.
-    fn full(&self) -> Result<Batch, StepError> {
+    pub fn full(&self) -> Result<Batch, StepError> {
         let keys = Keys::new([7; 32]);
         // One transaction has the legs the others leave, each of its own account.
         let most = (self.legs + 1).checked_sub(self.transactions).filter(|n| *n > 0).ok_or(StepError::Shape("a transaction without a leg"))?;
@@ -430,4 +430,4 @@ pub(super) fn shape_is(name: &str, files: Vec<(&'static str, String)>) {
 
 #[cfg(test)]
 #[path = "l1_tests.rs"]
-mod tests;
+pub(super) mod tests;

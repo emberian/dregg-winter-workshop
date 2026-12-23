@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What an operator, and a user without a wallet, does by hand: look over a node's configuration before it is started ([`check`]), ask the nodes and the vault
+//! how they stand, read a log, and make the calls on L1 that anybody may make, which are the ones by which everybody is paid out.
+
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::Subcommand;
+use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::crossing::SHELL_SEED;
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL};
+use ed25519_dalek::Signer as _;
+use panzk_zkvm::solana_squared::blind_seq::Committee;
+use panzk_zkvm::solana_squared::step::claims::key_of;
+use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
+use panzk_zkvm::solana_squared::step::{Keys, wide};
+use panzk_zkvm::solana_squared::solana_key;
+use serde_json::{Value, json};
+use solana_address::Address as Pubkey;
+use solana_signer::Signer as _;
+
+use crate::book::{accounts_of, flows_of};
+use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, execution_name};
+use crate::wal::{Wal, WalRecord};
+
+#[derive(Debug, Subcommand)]
+pub enum Ops {
+    /// Look over a node's configuration, keys, log and L1 without starting it or changing anything.
+    Check {
+        #[arg(long)]
+        config: PathBuf,
+        /// Do not ask L1.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Whether the nodes of a network, or the one at a URL, can do their work, and how they stand. Fails when one cannot.
+    Status {
+        #[arg(long, required_unless_present = "url", conflicts_with = "url")]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        url: Option<String>,
+        /// The whole of what each says, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// What is in a node's write-ahead log. It is only read, so the node may be running.
+    Wal {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Every record, and not only how many there are.
+        #[arg(long)]
+        records: bool,
+    },
+    /// The vault as L1 has it now.
+    Vault {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Send an action (`MempoolAction` in JSON) to the network and print the receipt.
+    Submit {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        action: PathBuf,
+    },
+    /// An account as a certified batch has it, with what proves it.
+    Account {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_parser = address)]
+        address: Pubkey,
+    },
+    /// Pay lamports into the vault for an account of the network.
+    Deposit {
+        #[command(flatten)]
+        by: Payer,
+        #[arg(long, value_parser = address)]
+        to: Pubkey,
+        #[arg(long)]
+        lamports: u64,
+        /// Who has them back if no batch takes them (default: the account they are for).
+        #[arg(long, value_parser = address)]
+        refund_to: Option<Pubkey>,
+    },
+    /// Have L1 pay everything that a settled batch pays and nobody has claimed: lamports to their addresses, and accounts home.
+    Claim {
+        #[command(flatten)]
+        by: Payer,
+        #[arg(long)]
+        seq: u64,
+    },
+    /// Freeze a vault whose committee is gone, for good, once L1 allows it.
+    WindOut {
+        #[command(flatten)]
+        by: Payer,
+    },
+    /// Give back the entries of a frozen vault's queue that no batch took.
+    Reclaim {
+        #[command(flatten)]
+        by: Payer,
+        /// One entry (default: all of them).
+        #[arg(long)]
+        index: Option<u64>,
+    },
+    /// Take an account out of a frozen vault: a Solana account to its address, or lamports to where their holder says.
+    Escape {
+        #[command(flatten)]
+        by: Payer,
+        /// The account's address in the network.
+        #[arg(long, value_parser = address)]
+        address: Pubkey,
+        /// Where its lamports go (default: the same address on L1, which needs nobody's word).
+        #[arg(long, value_parser = address)]
+        to: Option<Pubkey>,
+        /// The Ed25519 key of an account that a key signs for.
+        #[arg(long, conflicts_with = "one_time_key")]
+        signer_key: Option<PathBuf>,
+        /// The seed of the one-time keys of an account that has those.
+        #[arg(long)]
+        one_time_key: Option<PathBuf>,
+    },
+}
+
+/// Who pays for a call on L1.
+#[derive(Debug, clap::Args)]
+pub struct Payer {
+    #[arg(long)]
+    manifest: PathBuf,
+    /// The key that pays the fees, in hex or as the Solana CLI writes it.
+    #[arg(long)]
+    payer_key: PathBuf,
+}
+
+impl Payer {
+    fn open(&self) -> Result<(NetworkManifest, SolanaRpcL1Client), String> {
+        let m = NetworkManifest::load(&self.manifest)?;
+        let l1 = SolanaRpcL1Client::from_manifest(&m, Some(&self.payer_key), None)?;
+        Ok((m, l1))
+    }
+}
+
+/// An address, as Solana writes it or in hex.
+fn address(s: &str) -> Result<Pubkey, String> {
+    s.parse().or_else(|_| decode_hex_exact::<32>("an address", s).map(Pubkey::new_from_array))
+}
+
+// --- HTTP ---
+
+/// `GET` a node, or `POST` it `body`: what is under `ok`.
+fn ask(url: &str, body: Option<&[u8]>, within: Duration) -> Result<Value, String> {
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(3)).timeout(within).build();
+    let sent = match body {
+        Some(b) => agent.post(url).set("Content-Type", "application/json").send_bytes(b),
+        None => agent.get(url).call(),
+    };
+    match sent {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+            let status = r.status();
+            let mut v: Value = r.into_json().map_err(|e| format!("{url}: HTTP {status}, not JSON: {e}"))?;
+            match v.get_mut("ok").map(Value::take) {
+                Some(ok) if status == 200 => Ok(ok),
+                _ => Err(v["error"].as_str().map_or_else(|| format!("{url}: HTTP {status}"), str::to_owned)),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A look at a node: longer than a state machine that checks a batch may take to answer.
+const LOOK: Duration = Duration::from_secs(12);
+
+fn base(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+pub fn run(ops: Ops) -> Result<(), String> {
+    match ops {
+        Ops::Check { config, offline } => {
+            let found = check(&config, offline);
+            found.iter().for_each(|f| println!("{:<5} {}", f.0.word(), f.1));
+            match found.iter().filter(|f| f.0 == Found::Bad).count() {
+                0 => Ok(()),
+                n => Err(format!("{n} of {} checks failed", found.len())),
+            }
+        }
+        Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
+        Ops::Wal { dir, records } => {
+            let (all, torn) = Wal::read(&dir).map_err(|e| e.to_string())?;
+            wal_lines(&all, records).iter().for_each(|l| println!("{l}"));
+            if torn > 0 {
+                println!("{torn} bytes of a record that is not whole at the end: being written now, or cut off when the node starts");
+            }
+            Ok(())
+        }
+        Ops::Vault { manifest } => {
+            let m = NetworkManifest::load(manifest)?;
+            let s = SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?;
+            let waiting: u64 = s.pending_deposits.iter().map(|d| d.amount).sum();
+            print_json(&json!({
+                "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
+                "last_batch_hex": hex::encode(s.last_batch), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
+                "operator": s.seated.then(|| Pubkey::new_from_array(s.operator).to_string()), "bonded": s.bonded, "unbonding": s.unbonding, "lease_ends": s.deadline,
+                "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": (s.wind_slots != 0).then(|| s.last_settled_slot.saturating_add(s.lease_slots).saturating_add(s.wind_slots)),
+                "entries": s.deposits_total_count, "entries_taken_in": s.inbox, "entries_waiting": s.pending_deposits.len(), "lamports_waiting": waiting,
+                "escaped": s.escaped, "reclaimed": s.reclaimed,
+            }))
+        }
+        Ops::Submit { manifest, action } => {
+            let m = NetworkManifest::load(manifest)?;
+            let text = std::fs::read(&action).map_err(|e| format!("{}: {e}", action.display()))?;
+            let a: crate::wire::MempoolAction = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", action.display()))?;
+            let body = serde_json::to_vec(&a).map_err(|e| e.to_string())?;
+            print_json(&ask(&format!("{}/submit", base(&m.light_client_url)), Some(&body), crate::net::ANSWER_TIMEOUT)?)
+        }
+        Ops::Account { manifest, address } => print_json(&account(&NetworkManifest::load(manifest)?, &address.to_bytes())?),
+        Ops::Deposit { by, to, lamports, refund_to } => {
+            let (_, l1) = by.open()?;
+            let units = l1.deposit(lamports, &solana_key(&to.to_bytes()), refund_to.map(|k| k.to_bytes()))?;
+            println!("{lamports} lamports for {to} are in the vault's queue ({units} units)");
+            Ok(())
+        }
+        Ops::Claim { by, seq } => claim(&by, seq),
+        Ops::WindOut { by } => {
+            let (_, l1) = by.open()?;
+            l1.execute_action(&L1Action::WindOut)?;
+            println!("the vault is frozen in its state before batch {}", l1.observe_vault()?.seq);
+            Ok(())
+        }
+        Ops::Reclaim { by, index } => reclaim(&by, index),
+        Ops::Escape { by, address, to, signer_key, one_time_key } => escape(&by, address, to, signer_key.as_deref(), one_time_key.as_deref()),
+    }
+}
+
+fn print_json(v: &Value) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// Every part is tried; an error when one failed.
+fn each<T>(all: impl IntoIterator<Item = T>, mut f: impl FnMut(T) -> Result<String, String>) -> Result<(), String> {
+    let mut failed = 0;
+    for x in all {
+        match f(x) {
+            Ok(done) => println!("{done}"),
+            Err(e) => {
+                failed += 1;
+                eprintln!("{e}");
+            }
+        }
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("{failed} failed: run it again for those")) }
+}
+
+// --- Looking ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    Good,
+    /// It runs so, and probably should not.
+    Odd,
+    Bad,
+}
+
+impl Found {
+    fn word(self) -> &'static str {
+        match self {
+            Found::Good => "ok",
+            Found::Odd => "warn",
+            Found::Bad => "FAIL",
+        }
+    }
+}
+
+/// What there is to say of a node's configuration. It goes on after a failure as far as it can.
+pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
+    let mut out = Vec::new();
+    let mut say = |r: Result<String, String>| match r {
+        Ok(s) => out.push((Found::Good, s)),
+        Err(s) => out.push((Found::Bad, s)),
+    };
+    let c = match RoleConfig::load(config) {
+        Ok(c) => c,
+        Err(e) => return vec![(Found::Bad, e)],
+    };
+    say(Ok(format!("{}: a {}", config.display(), c.role.as_str())));
+    let m = match NetworkManifest::load(&c.network_manifest) {
+        Ok(m) => m,
+        Err(e) => {
+            say(Err(e));
+            return out;
+        }
+    };
+    say(network(&m));
+    say(keys(&c, &m));
+    say(log(&c));
+    let addr = c.bind_addr.parse::<SocketAddr>().map_err(|_| format!("bind_addr {:?} is not <ip>:<port>", c.bind_addr));
+    match addr {
+        Err(e) => say(Err(e)),
+        Ok(a) => {
+            match TcpListener::bind(a) {
+                Ok(_) => say(Ok(format!("{a} is free"))),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => out.push((Found::Odd, format!("{a} is taken: by this node, if it runs"))),
+                Err(e) => out.push((Found::Bad, format!("{a}: {e}"))),
+            }
+            if !a.ip().is_loopback() && c.auth_token.is_none() {
+                out.push((Found::Odd, format!("{a} is open to others and there is no auth_token: anybody who reaches it speaks for peers")));
+            }
+        }
+    }
+    if c.onion_bind_addr.is_some() != c.onion_key_file.is_some() {
+        out.push((Found::Bad, "onion_bind_addr and onion_key_file go together".into()));
+    }
+    if !offline {
+        out.extend(on_l1(&c, &m));
+    }
+    out
+}
+
+/// The manifest is of one network: its committee, its ledger's name and its genesis are each other's.
+fn network(m: &NetworkManifest) -> Result<String, String> {
+    let h = m.handoff()?;
+    Committee::new(h, &m.member_pubkeys()?, m.ticket_bits, &m.member_registrations()?).map_err(|e| format!("the committee: {e:?}"))?;
+    let chain = m.step_chain()?;
+    if m.chain_digest_hex != hex::encode(chain.digest()) || m.step_instance_hex != hex::encode(&wide(&chain.instance())[..32]) {
+        return Err("chain_digest_hex and step_instance_hex are of another vault, profile or list of programs".into());
+    }
+    if h.instance != m.vault_address()? {
+        return Err("the committee's handoff is for another vault".into());
+    }
+    m.genesis_ledger()?;
+    execution_name(m)?;
+    Ok(format!("network {:?}: {} members, {} sign a batch, {} may be corrupt", m.name, h.committee_size, h.quorum, h.fault_bound))
+}
+
+/// The keys the role needs are there, nobody else reads them, and they are the ones the manifest names.
+fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
+    let files: Vec<&PathBuf> = [&c.secret_key_file, &c.payer_key_file, &c.member_master_seed_file, &c.onion_key_file].into_iter().flatten().collect();
+    for f in &files {
+        load_secret_32(f)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!("{} can be read by others (mode {mode:o}): chmod 600", f.display()));
+            }
+        }
+    }
+    let is = |want: [u8; 32], whose: &str| {
+        let f = c.secret_key_file.as_ref().ok_or(format!("secret_key_file is missing: {whose} key"))?;
+        if load_ed25519_signing_key(f)?.verifying_key().to_bytes() == want { Ok(()) } else { Err(format!("{} is not {whose} key", f.display())) }
+    };
+    match c.role {
+        RoleKind::Sequencer => {
+            is(m.operator_pubkey()?, "the operator's")?;
+            c.payer_key_file.as_ref().ok_or("payer_key_file is missing: a sequencer settles on L1")?;
+        }
+        RoleKind::Committee => {
+            let i = c.member_index.ok_or("member_index is missing")?;
+            let e = m.members.iter().find(|e| e.index == i).ok_or(format!("no member {i} in this network"))?;
+            is(decode_hex_exact("ed25519_pubkey_hex", &e.ed25519_pubkey_hex)?, &format!("member {i}'s"))?;
+            c.member_master_seed_file.as_ref().ok_or("member_master_seed_file is missing")?;
+        }
+        RoleKind::Watchtower => {
+            c.payer_key_file.as_ref().ok_or("payer_key_file is missing: a watchtower that cannot send a transaction watches in vain")?;
+        }
+        RoleKind::Prover | RoleKind::LightClient => {}
+    }
+    Ok(format!("{} key files, for this role and for its owner alone", files.len()))
+}
+
+fn log(c: &RoleConfig) -> Result<String, String> {
+    if !c.wal_dir.exists() {
+        return Ok(format!("{}: no log yet: this node has not run", c.wal_dir.display()));
+    }
+    let (all, torn) = Wal::read(&c.wal_dir).map_err(|e| e.to_string())?;
+    let torn = if torn > 0 { format!(", and {torn} bytes of one that is not whole") } else { String::new() };
+    Ok(format!("{}: {} records{torn}", c.wal_dir.display(), all.len()))
+}
+
+/// L1 answers, has this network's vault, and the node can pay there.
+fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
+    let look = || {
+        let l1 = SolanaRpcL1Client::from_manifest(m, None, None)?;
+        Ok::<_, String>((l1.observe_vault()?, l1))
+    };
+    let (s, l1) = match look() {
+        Ok(x) => x,
+        Err(e) => return vec![(Found::Bad, format!("L1 at {}: {e}", m.l1_rpc_url))],
+    };
+    let mut out = vec![(Found::Good, format!("L1 at {}: slot {}, the vault is at batch {}", m.l1_rpc_url, s.slot, s.seq))];
+    if execution_name(m) != Ok(s.execution) {
+        out.push((Found::Bad, "the vault asks something else of a batch than the manifest's `execution`".into()));
+    }
+    if s.roster.to_handoff() != m.handoff() {
+        out.push((Found::Bad, "the vault is with another committee than the manifest's".into()));
+    }
+    if s.frozen {
+        out.push((Found::Bad, "the vault is frozen: this network has ended".into()));
+    } else if !s.seated {
+        out.push((Found::Odd, "no operator is seated: batches settle, and nothing is promised".into()));
+    }
+    if let Some(p) = &c.payer_key_file {
+        match load_solana_keypair(p).map(|k| k.pubkey()).and_then(|k| Ok((k, l1.balance(&k.to_bytes())?))) {
+            Ok((k, 0)) => out.push((Found::Bad, format!("{k} pays for this node's transactions and has no lamports"))),
+            Ok((k, n)) => out.push((Found::Good, format!("{k} pays for this node's transactions and has {n} lamports"))),
+            Err(e) => out.push((Found::Bad, e)),
+        }
+    }
+    out
+}
+
+fn status(manifest: Option<&Path>, url: Option<String>, whole: bool) -> Result<(), String> {
+    let nodes: Vec<(String, String)> = match (manifest, url) {
+        (_, Some(u)) => vec![("node".into(), u)],
+        (Some(p), None) => {
+            let m = NetworkManifest::load(p)?;
+            let members = m.members.iter().map(|e| (format!("committee-{}", e.index), e.endpoint.clone()));
+            let towers = m.watchtower_urls.iter().enumerate().map(|(i, u)| (format!("watchtower-{i}"), u.clone()));
+            [("sequencer".to_string(), m.sequencer_url.clone()), ("light-client".to_string(), m.light_client_url.clone())].into_iter().chain(members).chain(towers).collect()
+        }
+        (None, None) => return Err("--manifest or --url".into()),
+    };
+    type Look = (Result<Value, String>, Result<Value, String>);
+    let looks: Vec<Look> = std::thread::scope(|s| {
+        let all: Vec<_> = nodes.iter().map(|(_, u)| s.spawn(move || (ask(&format!("{}/ready", base(u)), None, LOOK), ask(&format!("{}/status", base(u)), None, LOOK)))).collect();
+        all.into_iter().map(|t| t.join().unwrap_or_else(|_| (Err("no answer".into()), Err("no answer".into())))).collect()
+    });
+    let mut json_out = BTreeMap::new();
+    for ((name, url), (ready, says)) in nodes.iter().zip(&looks) {
+        if whole {
+            json_out.insert(name, json!({ "url": url, "ready": ready.is_ok(), "why": ready.as_ref().err(), "status": says.as_ref().ok() }));
+            continue;
+        }
+        let what = match ready {
+            Ok(_) => "ready".to_string(),
+            Err(e) => format!("NOT READY: {e}"),
+        };
+        let at = says.as_ref().map_or(String::new(), |v| {
+            let n = |p: &str| v.pointer(p).map_or("-".into(), |x| x.as_str().map_or_else(|| x.to_string(), str::to_owned));
+            format!("L1 at batch {}, certified {}, log {} records", n("/vault/seq"), n("/certified_seq"), n("/wal_records"))
+        });
+        println!("{name:<14} {url:<28} {what}  {at}");
+    }
+    if whole {
+        print_json(&json!(json_out))?;
+    }
+    match looks.iter().filter(|l| l.0.is_err()).count() {
+        0 => Ok(()),
+        n => Err(format!("{n} of {} nodes are not ready", nodes.len())),
+    }
+}
+
+fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
+    let line = |r: &WalRecord| match r {
+        WalRecord::SequencerPreconf { seq, digest, value_at_risk, promised, .. } => {
+            ("promise", format!("batch {seq}: header {}, {value_at_risk} lamports at risk{}", hex::encode(digest), if *promised { "" } else { ", not promised" }))
+        }
+        WalRecord::SequencerProposal { lane_bytes, blind_root, .. } => {
+            let seq = u64::from_le_bytes(lane_bytes[40..48].try_into().expect("8 bytes"));
+            ("proposal", format!("batch {seq}, round {}: {}", lane_bytes[48], hex::encode(blind_root)))
+        }
+        WalRecord::SequencerSettled { seq, post_state, released_var } => ("settled", format!("batch {seq}: state {}, {released_var} lamports no longer at risk", hex::encode(post_state))),
+        WalRecord::CommitteeBallot { seq, round, phase, batch_root, .. } => ("vote", format!("batch {seq}, round {round}, {phase:?}: {}", hex::encode(batch_root))),
+        WalRecord::CommitteeRelease { seq, round, batch_root, .. } => ("release", format!("batch {seq}, round {round}: {}", hex::encode(batch_root))),
+        WalRecord::CommitteeHeaderSig { seq, header_bytes, .. } => ("signature", format!("batch {seq}: state {}", hex::encode(Header::from_bytes(header_bytes).post_state))),
+        WalRecord::WatchtowerPreconf { preconf, .. } => ("shown", format!("a promise of batch {}: header {}", preconf.seq, hex::encode(preconf.digest))),
+        WalRecord::LedgerCheckpoint { seq, inbox, ledger_snapshot, .. } => ("checkpoint", format!("before batch {seq}, entry {inbox}: {} bytes", ledger_snapshot.len())),
+    };
+    if each {
+        return all.iter().enumerate().map(|(i, r)| { let (kind, what) = line(r); format!("{i:>6} {kind:<10} {what}") }).collect();
+    }
+    let mut kinds: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+    for r in all {
+        let (kind, what) = line(r);
+        let e = kinds.entry(kind).or_default();
+        *e = (e.0 + 1, what);
+    }
+    kinds.into_iter().map(|(k, (n, last))| format!("{n:>6} {k:<10} last: {last}")).collect()
+}
+
+fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
+    let key = hex::encode(&wide(&key_of(address))[..32]);
+    ask(&format!("{}/light/account/{key}", base(&m.light_client_url)), None, LOOK)
+}
+
+// --- Paying out ---
+
+/// L1 checks all of it against the batch it settled, so a light client that lies about it has the claims refused.
+fn claim(by: &Payer, seq: u64) -> Result<(), String> {
+    let (m, l1) = by.open()?;
+    let b = ask(&format!("{}/light/batch/{seq}", base(&m.light_client_url)), None, LOOK)?;
+    let bytes = |name: &str| hex::decode(b[name].as_str().unwrap_or("")).map_err(|e| format!("{name}: {e}"));
+    let header = Header::from_bytes(&bytes("header_hex")?.try_into().map_err(|_| "not a header")?);
+    let data = bytes("data_hex")?;
+    let exits = flows_of(&data).ok_or("not a batch's data")?.1;
+    let accounts: BTreeMap<_, _> = accounts_of(&data).ok_or("not a batch's data")?.into_iter().collect();
+    if exits.is_empty() {
+        println!("batch {seq} pays nobody");
+        return Ok(());
+    }
+    let left = l1.unclaimed(seq, exits.len())?;
+    println!("batch {seq} pays {} and {} of them are still to be claimed", exits.len(), left.len());
+    each(left, |index| {
+        let e = &exits[index];
+        let to = Pubkey::new_from_array(e.recipient);
+        let shell = || Ok::<_, String>(l1.rpc.data_prefix(&to, SHELL_SEED.len())?.is_some_and(|d| d == SHELL_SEED));
+        let (action, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
+            (L1Action::LandAccount { header, exits: exits.clone(), index, owner: a.owner, data: a.data.clone() }, "the account")
+        } else if e.kind == CALL {
+            return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
+        } else if shell()? {
+            (L1Action::LandAccount { header, exits: exits.clone(), index, owner: [0; 32], data: vec![] }, "back, the account in")
+        } else {
+            (L1Action::ClaimExit { header, exits: exits.clone(), index }, "to")
+        };
+        let units = l1.execute_action(&action).map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
+        Ok(format!("exit {index}: {} lamports, {what} {to} ({units} units)", e.amount))
+    })
+}
+
+fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
+    let (_, l1) = by.open()?;
+    let s = l1.observe_vault()?;
+    if !s.frozen {
+        return Err("the vault is not frozen: the next batches take its queue in".into());
+    }
+    let waiting: Vec<_> = s.pending_deposits.iter().filter(|d| only.is_none_or(|i| i == d.index)).collect();
+    if waiting.is_empty() {
+        return Err("no such entry waits".into());
+    }
+    each(waiting, |d| {
+        // An account's record names its shell, and the shell has where it was.
+        let to = if d.kind == ACCOUNT { l1.shell_address(&d.back_pubkey)? } else { d.back_pubkey };
+        let units = l1.execute_action(&L1Action::ReclaimDeposit { index: d.index, recipient: to }).map_err(|e| format!("entry {}: {e}", d.index))?;
+        Ok(format!("entry {}: {} lamports, back to {} ({units} units)", d.index, d.amount, Pubkey::new_from_array(to)))
+    })
+}
+
+fn escape(by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>) -> Result<(), String> {
+    let (m, l1) = by.open()?;
+    if !l1.observe_vault()?.frozen {
+        return Err("the vault is not frozen: leave by an exit".into());
+    }
+    let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
+    let v = account(&m, &at)?;
+    let opening = |how: &str| hex::decode(v["escape"][how].as_str().ok_or("this account does not leave that way")?).map_err(|e| e.to_string());
+    if let Some(owner) = v["owner_hex"].as_str() {
+        let (owner, data) = (decode_hex_exact("owner_hex", owner)?, hex::decode(v["data_hex"].as_str().unwrap_or("")).map_err(|e| e.to_string())?);
+        let units = l1.execute_action(&L1Action::LandEscaped { account: at, escape_data: opening("self")?, owner, data })?;
+        println!("the account {address} is on L1 again, for its program to fetch ({units} units)");
+        return Ok(());
+    }
+    let recipient = to.unwrap_or(address).to_bytes();
+    let (escape_data, ed25519_consent, onetime_consent_run) = if let Some(f) = signer_key {
+        let k = load_ed25519_signing_key(f)?;
+        let message = escape_message(&m.vault_address()?, &key, &recipient).to_vec();
+        let signed = (k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message);
+        (opening("signer")?, Some((signed, vec![])), None)
+    } else if let Some(f) = one_time_key {
+        // Its place tells the account's run from the payer's others.
+        let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &Keys::new(load_secret_32(f)?), recipient)?;
+        (opening("one_time")?, None, Some(run))
+    } else if recipient == at {
+        (opening("self")?, None, None)
+    } else {
+        return Err("only the account's holder sends it elsewhere: name --signer-key or --one-time-key".into());
+    };
+    let units = l1.execute_action(&L1Action::EscapeAccount { place: key[0] as u32, recipient, escape_data, ed25519_consent, onetime_consent_run })?;
+    println!("{} lamports of {address} went to {} ({units} units)", v["lamports"].as_str().unwrap_or("the"), Pubkey::new_from_array(recipient));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+
+    fn bad(l: &[(Found, String)]) -> Vec<&str> {
+        l.iter().filter(|f| f.0 == Found::Bad).map(|f| f.1.as_str()).collect()
+    }
+
+    #[test]
+    fn check_finds_what_would_stop_a_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        for c in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
+            assert_eq!(bad(&check(c, true)), [""; 0], "{}", c.display());
+        }
+        let member = RoleConfig::load(&made.committee[1]).unwrap();
+        let with = |change: &dyn Fn(&mut RoleConfig)| {
+            let (mut c, path) = (member.clone(), dir.path().join("changed.toml"));
+            change(&mut c);
+            c.save(&path).unwrap();
+            let found = check(&path, true);
+            (bad(&found).join("; "), found.iter().filter(|f| f.0 == Found::Odd).count())
+        };
+        assert!(with(&|c| c.member_index = Some(2)).0.contains("is not member 2's key"));
+        assert!(with(&|c| c.member_master_seed_file = None).0.contains("member_master_seed_file"));
+        assert!(with(&|c| c.bind_addr = "somewhere".into()).0.contains("bind_addr"));
+        assert_eq!(with(&|c| c.bind_addr = "0.0.0.0:0".into()), (String::new(), 1), "open to others, and without a token");
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(with(&|c| c.bind_addr = taken.local_addr().unwrap().to_string()), (String::new(), 1));
+        // Nobody serves L1 there.
+        assert!(bad(&check(&made.watchtower, false)).iter().any(|e| e.contains("L1 at")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let key = made.keys_dir.join("finder.key");
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(bad(&check(&made.watchtower, true))[0].contains("chmod 600"));
+        }
+        // A manifest that somebody put another vault in.
+        let m = NetworkManifest { vault_address_hex: "07".repeat(32), ..made.manifest };
+        m.save(&made.network).unwrap();
+        assert!(bad(&check(&made.light_client, true))[0].contains("another vault"));
+    }
+}

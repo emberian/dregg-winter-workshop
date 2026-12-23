@@ -19,6 +19,7 @@ use crate::keys::Account;
 use crate::notes::NoteKeys;
 use crate::solana::{Message, account, base58, plain, sol, split};
 use crate::spend::{self, Plan};
+use crate::update::Update;
 
 type H32 = Hex<32>;
 type H50 = Hex<50>;
@@ -115,6 +116,8 @@ pub enum Signs {
     Digest { bytes: Vec<u8>, scheme: Scheme },
     /// A spend of a shielded note: a proof authorizes it, not a signature.
     Spend(Box<Plan>),
+    /// An update of the wallet's account under its one-time keys.
+    Update(Box<Update>),
 }
 
 impl Signs {
@@ -123,6 +126,7 @@ impl Signs {
             Signs::Transaction { message: b, .. } | Signs::Message(b) => digest50(b"solana2-wallet.shown/v1", &[b]),
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Spend(p) => p.shown(),
+            Signs::Update(u) => u.shown(),
         }
     }
 }
@@ -386,6 +390,7 @@ choice! {
         Order(Order),
         ShieldedSwap(Box<spend::Swap>),
         ShieldedExit(Box<spend::Exit>),
+        Update(Box<Update>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
         /// Where one update of a treasury pays if its vault is wound out: from the count of lamports it has released to the count after.
@@ -807,6 +812,10 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Order(o) => read_order(o, pins, me),
         Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::Update(u) => {
+            let (title, effects) = u.read(pins, me)?;
+            Ok(Read { title: title.into(), effects, signs: Signs::Update(u.clone()) })
+        }
         Request::Escape { key, to } => {
             let vault = pinned(pins.vault, "vault")?;
             let digest = wide(&wind_out::consent(&vault.0, &short(&key.0), &to.0));
