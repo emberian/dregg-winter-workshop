@@ -274,6 +274,7 @@ leansbpf	path:dreggference/crates/weth-transfer-rs	test:lean_sbpf_weth_litesvm	-
 leansbpf	path:dreggference/crates/voice-cell-rs	test:lean_sbpf_voice_litesvm	-	-	light	-	--nocapture
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_reduced_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
+costmodel	dsig-binfield	lib	-	accounting::tests::	light	-	-
 evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 costmodel	dsig-binfield	test:lean_opening_bytes	-	-	light	-	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_lane_form_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
