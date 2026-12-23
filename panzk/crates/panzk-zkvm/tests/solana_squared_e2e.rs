@@ -3167,7 +3167,7 @@ fn l1_settles_claims_whoever_signs() {
     let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
     let opening = l1_claims::opening(&c.world, &c.of, &script).unwrap();
     let (counts, programs) = room("claims");
-    let (proof, after) = c.batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (proof, after) = c.batch.prove_l1(Opening1::of_room("claims"), &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let name = settle::name(&H, &c.of.instance(), &digest);
@@ -3260,7 +3260,7 @@ fn l1_settles_claims_whoever_signs() {
     let c = claiming(&vault.to_bytes(), true);
     let made = c.batch.claims().to_vec();
     let script = l1_claims::script(&c.world, &c.of, &made, &c.proofs, &Default::default()).unwrap();
-    let (proof, after) = c.batch.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let (proof, after) = c.batch.prove_l1(Opening1::of_room("claims"), &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();
     let mut l = L1::open_with(&c.genesis.commitment(), name);
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();

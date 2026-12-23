@@ -77,13 +77,15 @@ Proved at other rates (`SSQ_L1_RATE`), same machine, eight threads:
 | | `2^-8`, 29 | 228,000 B | 64 | 26.6 s | 4.9 GB |
 | `open` | `2^-6`, 38, today | 277,752 B | 78 | 8.1 s | |
 | | `2^-8`, 29 | 263,712 B | 74 | 16.0 s | 4.9 GB |
-| `claims` | `2^-4`, 58, today | 307,296 B | 86 | 1.5 s | |
-| | `2^-6`, 38 | 282,816 B | 79 | 2.8 s | 1.8 GB |
+| `claims` | `2^-4`, 58 | 307,296 B | 86 | 1.5 s | |
+| | `2^-6`, 38, today | 282,816 B | 79 | 2.8 s | 1.8 GB |
 | `huge` | `2^-4`, 58, today | 306,584 B | 86 | 8.1 to 9.5 s | |
 | | `2^-5`, 46 | 287,744 B | 80 | 11.1 s | 7.3 GB |
 | | `2^-6`, 38 | 275,104 B | 77 | 22.8 s | 5.4 GB |
 
-`claims` at `2^-6` is seven transactions for 1.3 s; it is a smaller table than `large`, which is already there. `huge` at `2^-5` is six for
+`claims` at `2^-6` is seven transactions for 1.3 s, and is proved there since. Measured again on the step book of that day, with more kinds of
+action in the room, it is 308,288 bytes where `2^-4` is 333,728, still seven transactions (86 pieces, not 93); one run of each, on a shared build
+machine, took 19.4 s and 3.3 s. `huge` at `2^-5` is six for
 two or three seconds. Below `2^-6` each transaction costs seconds of proving.
 
 ## What is far from its floor
@@ -121,7 +123,7 @@ A quarter to a third of every proof. With the opening's 14 KB as well, a `large`
 
 Looked for and not found: an opening sent twice (there is one table and one opening), paths that share nodes sent whole (they are merged), a
 query set a tree (one set walks every tree, and it is a count a tree that would be cheaper, above), digests wider than the target needs. A rate
-chosen for the prover where bytes are paid for: `claims`, `huge` and `span` are proved at `2^-4`, and the table above has what `2^-6` and `2^-5`
+chosen for the prover where bytes are paid for: `huge` and `span` are proved at `2^-4`, as `claims` was, and the table above has what `2^-6` and `2^-5`
 give the first two. The Keccak GKR's 13.7 KB of lane values buy the verifier a linear layer it evaluates lane by lane; one value a round
 would cost it products of public polynomials, which is the other thing L1 is short of.
 
