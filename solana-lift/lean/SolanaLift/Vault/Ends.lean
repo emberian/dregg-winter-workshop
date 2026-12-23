@@ -80,6 +80,17 @@ theorem count_first (B : Began g0 g c A L D l) {r N n d : Nat} {b : Stm} {k : Li
 theorem base_acct {i : Nat} (hi : i < 32) : baseOf A D l (i + 1) = A i := by
   unfold baseOf rData rProg; rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]; rfl
 
+/-- The word that says which instruction it is, after a run that does not write it. -/
+theorem tag_kept {ε : Env} {U : List Nat} {s : Sym} {u : GuestMem} (K : Holds ε U s u) (h0 : 0 ∈ U) (hl : Sym.look .b8 0 (tagAt - heap) s.cells = some (.old .b8 0 (tagAt - heap))) {t : UInt64}
+    (h : wd ε.g0 tagAt = some t) : wd u tagAt = some t := by
+  have e : ε.at_ 0 (tagAt - heap) = .ofNat tagAt := by
+    show UInt64.ofNat (ε.base 0 + (tagAt - heap)) = _; rw [K.lay.heap]; rfl
+  have := K.field (w := .b8) h0 (by decide) hl (y := t) (by rw [e]; exact h)
+  rw [e] at this
+  refine this.trans ?_
+  show some ((ε.g0.load .b8 (ε.at_ 0 (tagAt - heap))).getD 0) = _
+  rw [e, show ε.g0.load .b8 (.ofNat tagAt) = some t from h]; rfl
+
 theorem same_self (d : ∀ i j, i < c → j < c → i ≠ j → A i ≠ A j) : Same c A id := ⟨fun _ _ => ⟨Nat.le_refl _, rfl, rfl⟩, fun i j hi hj _ _ ne => d i j hi hj ne⟩
 end
 
@@ -112,7 +123,7 @@ theorem kept_word {ε : Env} {U : List Nat} {s : Sym} {u : GuestMem} (K : Holds 
 theorem freeze_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (h : freeze.eval S statements (n + 1) d g = .ok g')
     {P : Port} {rent : Nat} (hV : Held P rent g (A 0)) : c = 1 ∧ ∃ now, Clock S now ∧
       Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window⟩ rent g' (A 0) ∧
-      ∀ x, ¬ (heap ≤ x.toNat ∧ x.toNat < heap + 32768) → x.toNat ≠ A 0 + (aData + vFrozen) → (memOf g').byte x = (memOf g).byte x := by
+      (∀ x, ¬ (heap ≤ x.toNat ∧ x.toNat < heap + 32768) → x.toNat ≠ A 0 + (aData + vFrozen) → (memOf g').byte x = (memOf g).byte x) ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have c1 : c = 1 := count_first (N := 1) B (by decide) h
   subst c1
   refine ⟨rfl, ?_⟩
@@ -163,7 +174,7 @@ theorem freeze_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d 
     | some x => rw [z] at k0; exact ⟨x, rfl, k0.symm⟩
     | none => rw [z] at k0; rw [show ε.gave 0 = 0 from k0] at f3; exact absurd f3 (by show ¬ _ < 0; omega)
   obtain ⟨x, z, rfl⟩ := told
-  refine ⟨(ε.gave 0).toNat, ⟨w, w', _, hs, z, rfl⟩, ?_, ?_, ?_⟩
+  refine ⟨(ε.gave 0).toNat, ⟨w, w', _, hs, z, rfl⟩, ?_, ?_, ?_, fun t h => tag_kept K (by decide) (by decide +kernel) (by rw [e0]; exact h)⟩
   · exact .rest P [] _ (.windOut P.v live (by omega)) rfl rfl rfl
   · have go : ∀ {o : Nat}, o ∈ fields → ∀ {p : UInt64 → Prop}, (∃ x, dw g (A 0) o = some x ∧ p x) → ∃ x, dw g' (A 0) o = some x ∧ p x := fun ho _ ⟨x, e, q⟩ => ⟨x, kw _ ho x e, q⟩
     refine ⟨?_, go (by decide) hV.made, go (by decide) hV.sum, go (by decide) hV.inbox, go (by decide) hV.taken, go (by decide) hV.exited, go (by decide) hV.reclaimed, go (by decide) hV.escaped,
@@ -252,7 +263,7 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
     c = 4 ∧ ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window⟩ ∧
       Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window⟩ rent g' (A 0) ∧
       (∃ x : Nat → UInt64, (∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = some (x j)) ∧ dg4 x = to) ∧
-      ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat := by
+      ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat ∧ ∀ t, wd g tagAt = some t → wd g' tagAt = some t := by
   have c4 : c = 4 := count_first (N := 4) B (by decide) h
   subst c4
   refine ⟨rfl, ?_⟩
@@ -315,7 +326,7 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
     have := K.fact (fk j hj).1
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at this
     rwa [old b3 (hk j hj), show (was 2 (dBack + 8 * j)).val ε = xb j from old b2 (back j hj)] at this
-  refine ⟨i.toNat, dg4 xb, m, .rest P _ _ (.reclaim P.v i.toNat _ m froz lo is E.fresh ric) rfl rfl rfl, ?_, ⟨yk, hk, who_⟩, yp, _, hp, after mem.2 b3 (by decide) lt hp, ?_⟩
+  refine ⟨i.toNat, dg4 xb, m, .rest P _ _ (.reclaim P.v i.toNat _ m froz lo is E.fresh ric) rfl rfl rfl, ?_, ⟨yk, hk, who_⟩, yp, _, hp, after mem.2 b3 (by decide) lt hp, ?_, fun t h => tag_kept K (by rcases hw with rfl | rfl <;> decide) (by rcases hw with rfl | rfl <;> decide +kernel) (by rw [e0]; exact h)⟩
   · have kw : ∀ o ∈ fields.erase vReclaimed, ∀ x, dw g (A 0) o = some x → dw g' (A 0) o = some x := fun o ho x e => by
       have := kept_word K mem.1 kf ho (x := x) (by rw [b1, e0]; exact e)
       rwa [b1] at this
@@ -345,6 +356,38 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
       show _ ≤ ((lam 3).val ε + (was 2 dAmount).val ε + (lam 2).val ε).toNat
       rw [vp, va, UInt64.toNat_add]; omega
 
-#assert_std_axioms freeze_acts reclaim_acts
+/-! ## Of the deployed file -/
+
+/-- **A `WIND_OUT` that the deployed program takes is the model's freeze**, and the vault's account in the memory that the machine ends with is the frozen port. -/
+theorem vault_freezes {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
+    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
+      ∃ now, Clock S now ∧ Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window⟩ rent v.mem (A 0)) := by
+  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, fun t P rent hV => ?_⟩
+  obtain ⟨n, m', r, fin⟩ := r _ freeze (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨-, now, clk, acts, held, -, kept⟩ := freeze_acts (H := H) (Q := Q) (N := N) (vault := vault) T B r hV
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact kept _ t)]
+  exact ⟨now, clk, acts, held⟩
+
+/-- **A `RECLAIM` that the deployed program takes is the model's**, with the vault's account and the lamports that arrived in the memory that the machine ends with. The premises on the accounts are
+those of `reclaim_acts`. -/
+theorem vault_reclaims {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
+    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opReclaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
+      ∀ {P : Port} {rent now : Nat}, Held P rent m (A 0) → Kept' P.v →
+      ((∀ j, j < 4 → ∀ x, wd m (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd m (D + l + 8 * j) = some y → x = y) → ∀ i, dw m (A 1) dIndex = some i → IsEntry P m (A 1) i.toNat) →
+      (∃ i, dw m (A 1) dIndex = some i) → (∃ x : Nat → UInt64, ∀ j, j < 4 → wd m (A 2 + (aKey + 8 * j)) = some (x j)) → (∃ y, wd m (A 2 + aLamports) = some y) →
+      ∃ i to n, Acts H Q N vault now P [(to, n)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window⟩ ∧
+        Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window⟩ rent v.mem (A 0) ∧
+        ∃ y y', wd m (A 2 + aLamports) = some y ∧ wd v.mem (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat) := by
+  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, fun t who hw q P rent now hV k hrec there key pay => ?_⟩
+  obtain ⟨n, m', r, fin⟩ := r _ reclaim (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨-, i, to, n, acts, held, -, y, y', h1, h2, h3, kept⟩ := reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T B r hw q hV k hrec there key pay
+  rw [at_val] at t
+  rw [fin (by rw [at_val]; exact kept _ t)]
+  exact ⟨i, to, n, acts, held, y, y', h1, h2, h3⟩
+
+#assert_std_axioms freeze_acts reclaim_acts vault_freezes vault_reclaims
 end Life
 end SolanaLift.Vault

@@ -58,15 +58,43 @@ theorem plain_flat {fs : List Stm} : ∀ (n d : Nat) (s : Stm), s.plain = true �
       · exact again (.loop s t) p k h2
       · cases h2; exact k
 
+/-- A list of tests leaves the memory. -/
+theorem need_same {fs : List Stm} {n d r : Nat} : ∀ {ts : List Test} {g g' : GuestMem}, (need r ts).eval S fs (n + 1) d g = .ok g' → g' = g
+  | [], _, _, h => by cases h
+  | _ :: _, _, _, h => by
+    rcases unless_ok h with ⟨-, e⟩ | ⟨-, h⟩
+    · exact e
+    · exact need_same h
+
+/-- The entries after the one of the tag do nothing, as long as the tag is there. -/
+theorem passed {fs : List Stm} {n d : Nat} {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ x ∈ l, tag ≠ .ofNat x.1) → ∀ (ts : List Test) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
+    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' → g' = g
+  | [], _, _, _, _, _, _, h => need_same h
+  | (op, s) :: l, k, no, ts, g, g', t, h => by
+    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + k))).eval S fs (n + 1) d g = .ok m ∧
+        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
+      cases l with
+      | nil => exact Res.bind_ok h
+      | cons x l => exact Res.bind_ok h
+    obtain ⟨m, h1, h2⟩ := cut
+    have e : m = g := by
+      rcases unless_ok h1 with ⟨-, e⟩ | ⟨e, -⟩
+      · exact e
+      · obtain ⟨x, p1, p2⟩ := ne_false e
+        rw [t] at p1; cases p1; cases p2
+        exact absurd rfl (no _ List.mem_cons_self)
+    subst e
+    exact passed l (k + 1) (fun x hx => no x (List.mem_cons_of_mem _ hx)) ts t h2
+
 /-- The entries of the table, tried one after another: the one of the tag is called, and before it nothing is written. -/
 theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ (j : Nat) (x : Nat × Stm), l[j]? = some x → fs[fHandlers + (k + j)]? = some x.2 ∧ x.1 < 256) →
-    (l.map (·.1)).Nodup → ∀ (rest : Stm) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
-    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [rest])).eval S fs (n + 1) d g = .ok g' →
-    (∀ x ∈ l, tag ≠ .ofNat x.1) ∨ ∃ x ∈ l, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S fs n (d + 1) g = .ok m
-  | [], _, _, _, _, _, _, _, _ => .inl fun _ h => by cases h
-  | (op, s) :: l, k, at_', nd, rest, g, g', ht, h => by
+    (l.map (·.1)).Nodup → (∀ x ∈ l, x.1 < 256) → ∀ (ts : List Test) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
+    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' →
+    (∀ x ∈ l, tag ≠ .ofNat x.1) ∨ ∃ x ∈ l, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S fs n (d + 1) g = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m)
+  | [], _, _, _, _, _, _, _, _, _ => .inl fun _ h => by cases h
+  | (op, s) :: l, k, at_', nd, sm, ts, g, g', ht, h => by
     have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + k))).eval S fs (n + 1) d g = .ok m ∧
-        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [rest])).eval S fs (n + 1) d m = .ok g' := by
+        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
       cases l with
       | nil => exact Res.bind_ok h
       | cons x l => exact Res.bind_ok h
@@ -84,19 +112,23 @@ theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ 
       refine .inr ⟨_, List.mem_cons_self, c, ?_⟩
       simp only [Stm.evalWith, hd, ite_true] at h1
       rw [show fs[fHandlers + k]? = some s from (at_' 0 _ rfl).1] at h1
-      exact ⟨m, h1⟩
+      refine ⟨m, h1, fun t => passed l (k + 1) (fun x hx e => nd.1 ?_) ts t h2⟩
+      have a := sm (op, s) List.mem_cons_self; have b := sm x (List.mem_cons_of_mem _ hx)
+      have e := congrArg UInt64.toNat (c.symm.trans e)
+      rw [lit_toNat (by simp only at a; omega), lit_toNat (by omega)] at e
+      exact e ▸ List.mem_map_of_mem hx
     · have : (tag != .ofNat op) = true := by simpa using c
       rw [this] at h1; cases h1
       rcases dispatch hd l (k + 1) (fun j x hx => by
         have := at_' (j + 1) x (by simpa using hx)
-        rwa [show k + (j + 1) = k + 1 + j by omega] at this) nd.2 rest ht h2 with a | ⟨x, hx, e, r⟩
+        rwa [show k + (j + 1) = k + 1 + j by omega] at this) nd.2 (fun x hx => sm x (List.mem_cons_of_mem _ hx)) ts ht h2 with a | ⟨x, hx, e, r⟩
       · exact .inl fun x hx => (List.mem_cons.1 hx).elim (fun e => e ▸ c) (a x)
       · exact .inr ⟨x, List.mem_cons_of_mem _ hx, e, r⟩
 
 /-- What `main` means: its handlers, by the instruction's first byte. `m0` is the memory after the walk of the accounts. -/
 theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S statements (n + 1) 0 g = .ok g') :
     ∃ m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 g = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
-      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m := by
+      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m) := by
   obtain ⟨m0, h1, h2⟩ := Res.bind_ok (show (accounts.eval S statements (n + 1) 0 g).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h)
   obtain ⟨m0', h3, h4⟩ := Res.bind_ok (show ((must 7 (Kit.ne ixl 0)).eval S statements (n + 1) 0 m0).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h2)
   have e0 : m0' = m0 := by
@@ -123,7 +155,7 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
           show fHandlers + (0 + j) - 11 = j; simp only [fHandlers]; omega, hx]; rfl
     · have small : handlers.all (fun x => decide (x.1 < 256)) = true := by decide
       exact of_decide_eq_true (List.all_eq_true.mp small x (List.mem_of_getElem? hx))
-  rcases dispatch (by decide) handlers 0 places (by decide) _ ht h6 with a | a
+  rcases dispatch (by decide) handlers 0 places (by decide) (fun x hx => of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) x hx)) _ ht h6 with a | a
   · -- None is its: the last check says no.
     exfalso
     have last : ∀ (l : List Stm) (r : Stm) {u u' : GuestMem}, (Stm.all (l ++ [r])).eval S statements (n + 1) 0 u = .ok u' → (∀ s ∈ l, ∀ v v', (at_ tagAt).val v = some tag → s.eval S statements (n + 1) 0 v = .ok v' → v' = v) →
@@ -161,7 +193,7 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
 /-- **A success of the deployed program is a handler's.** `m0` is the memory after the walk of the accounts; the handler starts from it, with the first byte of the data written down. -/
 theorem vault_runs {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
     (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 vm.mem = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
-      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m := by
+      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → v.mem = m) := by
   have r := vault_accepted b hS V e
   cases k with
   | zero => cases r
@@ -198,7 +230,7 @@ structure Began (g0 g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l : Nat) : Pr
 
 /-- A success of the deployed program is a handler's, from the accounts that the runtime gave it. Nothing is asked of its input. -/
 theorem vault_began {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' := by
+    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat x.1) → v.mem = m') := by
   obtain ⟨n, m0, m1, tag, F1, h0, -, K1, t, x, hx, rfl, r⟩ := vault_runs b hS V F e
   obtain ⟨c, A, L, D, l, K0, w⟩ := walked F h0
   have t0 : tagAt = heap + 1176 := rfl
@@ -206,17 +238,17 @@ theorem vault_began {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
   · intro x hx; cases List.mem_singleton.1 hx; simp only [t0, heap, input]; omega
   · intro x hx; cases List.mem_singleton.1 hx; exact ⟨_, List.mem_singleton_self _, by simp only [t0]; omega⟩
 
-/-- The handler of `op` went through, when that is the instruction. -/
+/-- The handler of `op` went through, when that is the instruction; and the memory it leaves is the one that the program ends with, if it left the word that says which instruction it is. -/
 theorem vault_ran {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
     (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ∀ op s, (op, s) ∈ handlers → (at_ tagAt).val m = some (.ofNat op) →
-      ∃ n m', s.eval S statements (n + 1) 1 m = .ok m' := by
-  obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r⟩ := vault_began b hS V F e
+      ∃ n m', s.eval S statements (n + 1) 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat op) → v.mem = m') := by
+  obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r, fin⟩ := vault_began b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun op s hs t' => ?_⟩
   have : x = (op, s) := handler_is hx hs (Option.some.inj (t.symm.trans t'))
   subst this
   cases n with
   | zero => cases r
-  | succ n => exact ⟨n, m', r⟩
+  | succ n => exact ⟨n, m', r, fin⟩
 
 /-- The count of the accounts, where a handler asks it. -/
 theorem counted {fs : List Stm} {n d : Nat} (T : Tidy S) {s : Stm} (q : s.quiet = true) {g0 g g' : GuestMem} {c D l r N : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l)
@@ -238,7 +270,7 @@ theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes
       ((at_ tagAt).val m = some (.ofNat OrderFill.opFill) → c = 5 ∧ OrderFill.Filled S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩
-  obtain ⟨n, m', r⟩ := r _ OrderFill.fill (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨n, m', r, -⟩ := r _ OrderFill.fill (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨u, h1, -⟩ := Res.bind_ok (show (OrderFill.fillChecks.eval S statements (n + 1) 1 m).bind (fun g => (OrderFill.record ++ OrderFill.deposit).eval S statements (n + 1) 1 g) = .ok m' from r)
   have c5 := counted (r := 70) (N := 5) T OrderFill.fillChecks_quiet B h1 (by decide) (by decide +kernel)
   exact ⟨c5, OrderFill.fill_accepts T H B.flat B.walked.data_points (B.walked.acct_points (i := 1) (by omega)) B.walked.prog_points r⟩
@@ -249,7 +281,7 @@ theorem vault_expires {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hash
       ((at_ tagAt).val m = some (.ofNat OrderFill.opExpire) → c = 4 ∧ OrderFill.Expired S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩
-  obtain ⟨n, m', r⟩ := r _ OrderFill.expire (by simp only [handlers, List.mem_cons, true_or, or_true]) t
+  obtain ⟨n, m', r, -⟩ := r _ OrderFill.expire (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨u, h1, -⟩ := Res.bind_ok (show (OrderFill.expireChecks.eval S statements (n + 1) 1 m).bind (fun g => OrderFill.record.eval S statements (n + 1) 1 g) = .ok m' from r)
   have c4 := counted (r := 70) (N := 4) T OrderFill.expireChecks_quiet B h1 (by decide) (by decide +kernel)
   exact ⟨c4, OrderFill.expire_accepts T H B.flat B.walked.data_points (B.walked.acct_points (i := 1) (by omega)) B.walked.prog_points r⟩
