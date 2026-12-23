@@ -19,6 +19,7 @@ pub mod faucet;
 pub mod front;
 pub mod health;
 pub mod journey;
+pub mod keystore;
 pub mod l1;
 pub mod l1_proof;
 pub mod net;
