@@ -502,3 +502,7 @@ ssq-node	solana-squared-node	lib	-	finals::	light	-	-
 last-proof	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::the_streams_are	light	-	--nocapture
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
+structured	dsig-slab	test:structured_kernels	-	-	light	-	-
+structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
+structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ/src/dsig-v2/lean/.lake/build/bin/dsigc	-
+structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ/src/dsig-v2/lean/.lake/build/bin/dsigc	-
