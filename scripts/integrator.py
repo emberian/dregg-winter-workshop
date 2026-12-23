@@ -943,9 +943,11 @@ def batch_loop():
             if e and e["commit"] != head:
                 d = changed(e["commit"], head)
                 lean = d is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in d)
-                fresh = time.time() - e["at"] < ARTIFACT_WAIT_S
+                fresh = time.time() - max(e["at"], start) < ARTIFACT_WAIT_S
                 if lean and fresh:
                     pick = e["commit"]       # the newest commit whose artifacts are its own
+                    if last is None and any(b["commit"] == pick for b in S["batches"]):
+                        last = pick          # an earlier loop had it
             if last in S["seen"] and pick in S["seen"] and S["seen"].index(pick) < S["seen"].index(last):
                 pick = last                  # never back to an older commit
             if (LOOP / "pin").exists():      # one batch on a named commit
