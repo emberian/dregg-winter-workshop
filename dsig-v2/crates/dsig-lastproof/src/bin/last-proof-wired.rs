@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The prover of wired tables, on files.
 //!
-//! * `last-proof-wired cap PLAN DIR`: from `DIR/lastproof.rows`, the commitment its program is made with, to `DIR/lastproof.cap`; and to
-//!   `DIR/lastproof.cols` the words `cols LEFT RIGHT`, the rows of the columns' check, or nothing where the circuit has no lanes: what
-//!   `solana-lift-last-proof program` is given after the program's file.
+//! * `last-proof-wired cap PLAN DIR`: from `DIR/lastproof.rows`, the commitment its program is made with, to `DIR/lastproof.cap`
+//!   (`solana-lift-last-proof program DIR/lastproof.rows DIR/lastproof.cap OUT.so` reads the circuit's size and columns from the rows).
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
 //! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it; and how many cells of the table it fills
@@ -72,8 +71,6 @@ fn run(args: &[&str]) -> Result<(), String> {
     let key = Key::new(plan, Circuit::read(&read(&dir.join("lastproof.rows"))?)?)?;
     part("the circuit's code and tree, once for a circuit", start.elapsed().as_secs_f64());
     if *what == "cap" {
-        let cols = key.circuit.lanes.map_or(String::new(), |(_, right)| format!("cols {} {right}\n", key.circuit.hashing.base));
-        write(&dir.join("lastproof.cols"), cols.as_bytes())?;
         return write(&dir.join("lastproof.cap"), &key.cap());
     }
     let streams = read_streams(&read(&dir.join("streams.bin"))?)?;

@@ -102,7 +102,7 @@ root = "SolanaCpiJoin"
 
 # The programs that check a last proof (SolanaLift.LastProof), one for a circuit, and the plans that the
 # prover, dsig-v2/crates/dsig-lastproof, reads: `solana-lift-last-proof plans OUT_DIR`, and
-# `solana-lift-last-proof program K CAP OUT.so`.
+# `solana-lift-last-proof program ROWS CAP OUT.so [marks]`.
 [[lean_exe]]
 name = "solana-lift-last-proof"
 root = "SolanaLiftLastProof"
