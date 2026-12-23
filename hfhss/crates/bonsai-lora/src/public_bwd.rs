@@ -5,10 +5,10 @@
 //! No [`PublicGemmTrainBackend`] implementation calls `open_raw` on secret activations or cotangents or
 //! derives quantization shifts from secret activation magnitudes:
 //! - [`ClearRefTrainBackend`]: strictly per-holder local `M61` share-by-public-weight multiplication (`0` comm);
-//! - [`SprayedDropletTrainBackend`]: uses **2-prime 31-bit CRT** (`P1 = 2^31 - 1`, `P2 = 2^31 - 19`,
+//! - [`SprayedDropletTrainBackend`]: uses 2-prime 31-bit CRT (`P1 = 2^31 - 1`, `P2 = 2^31 - 19`,
 //!   CRT modulus `P1 * P2 ~ 2^62 > 4 * 2^58`), converts `M61` shares to `N`-holder Shamir `(P1, P2)` shares via
-//!   unbiased 1-round uniform-pad masking (`pub_shift = 0` even at 27B `K = 34816, g128 lq = 127`!),
-//!   sprays **each holder's shares to a disjoint worker fleet** with CSPRNG 256-bit keys and 2-probe
+//!   unbiased 1-round uniform-pad masking (`pub_shift = 0` even at 27B `K = 34816, g128 lq = 127`),
+//!   sprays each holder's shares to a disjoint worker fleet with CSPRNG 256-bit keys and 2-probe
 //!   private Freivalds Byzantine rejection, and lifts `(P1, P2)` output shares back to `M61` via oblivious
 //!   Garner CRT without ever opening any secret;
 //! - [`SingleKskMultiAStreamTrainBackend`]: enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
@@ -17,7 +17,7 @@
 //!   `DirectStreamSketch` 2-probe `F_{Q_STREAM}` adjoint + exact `(a1, a2)` public Horner checks strictly
 //!   before reading `secret_hat_shares` (the RLWE key is degree-`t` Shamir-shared over the `MpcCtx` committee and
 //!   the split-key ciphertext is robustly opened), and recovers `[y_q]` via **oblivious `Q_STREAM -> M61` MPC phase
-//!   rounding** (`convert_mod_q_to_m61_slice` + `ctx.trunc_slice`, zero smudge noise, zero phase/mask opening!);
+//!   rounding** (`convert_mod_q_to_m61_slice` + `ctx.trunc_slice`, zero smudge noise, zero phase/mask opening);
 //! - [`PackedFountainTrainBackend`]: connects forward & backward public-transpose `PTQ1_0` (`g128` +
 //!   Hadamard `H_512`/`H_1024`) projections directly to `share-fountain`'s `N`-holder `PssContext`
 //!   (`MuQuotientScrape` `DRG-SCRAPE-FS-v1` Fiat-Shamir verification & Berlekamp-Welch Byzantine liar blame),
@@ -357,7 +357,7 @@ impl PublicTernaryProj {
     ) -> Result<Vec<Sh>, String> {
         assert_eq!(x.len(), b * self.cols);
         let (frot, adj) = hadamard_frot_and_adj(self.hadamard_block);
-        // Purely public magnitude envelope of unrotated activations: frac + 4 bits (generous 4-sigma outlier margin, 0 secret leakage!).
+        // Purely public magnitude envelope of unrotated activations: frac + 4 bits (generous 4-sigma outlier margin, 0 secret leakage).
         let pub_mag_bits_unrotated = frac + 4;
         let w_fwd = self.int_matrix_fwd();
         let raw = backend.public_hadamard_fwd_gemm_m61(
@@ -407,7 +407,7 @@ impl PublicTernaryProj {
             })
             .collect();
         let g_tilde = prescale_cols_m61(ctx, dy, &ratio_q, frac);
-        // Purely public magnitude envelope for loss-scaled cotangents (scaled by 2^S / b_tok): generous outlier margin, 0 secret leakage!
+        // Purely public magnitude envelope for loss-scaled cotangents (scaled by 2^S / b_tok): generous outlier margin, 0 secret leakage.
         let pub_mag_bits = frac + loss_scale_shift.saturating_sub(b.max(1).ilog2()) + 4;
         let w_bwd = self.int_matrix_bwd();
         let mut dz = backend.public_gemm_m61(
@@ -432,7 +432,7 @@ impl PublicTernaryProj {
     }
 }
 
-/// Evaluate a stacked pair of projections sharing identical Hadamard signs & block size in ONE forward call.
+/// Evaluate a stacked pair of projections sharing identical Hadamard signs & block size in one forward call.
 pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
@@ -487,7 +487,7 @@ pub fn stacked_pair_fwd_m61<B: PublicGemmTrainBackend>(
     Ok((parts.pop().unwrap(), yb))
 }
 
-/// Exact transpose backward for a stacked pair `[a | b]^T` in ONE public integer GEMM + ONE local Hadamard pullback.
+/// Exact transpose backward for a stacked pair `[a | b]^T` in one public integer GEMM + one local Hadamard pullback.
 pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
@@ -539,7 +539,7 @@ pub fn stacked_pair_bwd_m61<B: PublicGemmTrainBackend>(
     Ok(renorm_cols_m61(ctx, &dz, frot, &[(gq, sf)]))
 }
 
-/// Evaluate a stacked triple `[q | k | v]` in ONE forward public GEMM call when Hadamard signs match.
+/// Evaluate a stacked triple `[q | k | v]` in one forward public GEMM call when Hadamard signs match.
 pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
@@ -611,7 +611,7 @@ pub fn stacked_triple_fwd_m61<B: PublicGemmTrainBackend>(
     Ok((parts.pop().unwrap(), yb, yc))
 }
 
-/// Exact transpose backward for stacked `[q | k | v]^T` in ONE public integer GEMM + ONE local Hadamard pullback.
+/// Exact transpose backward for stacked `[q | k | v]^T` in one public integer GEMM + one local Hadamard pullback.
 pub fn stacked_triple_bwd_m61<B: PublicGemmTrainBackend>(
     a: &PublicTernaryProj,
     b_proj: &PublicTernaryProj,
@@ -810,7 +810,7 @@ pub struct PublicBackendStats {
 /// Pluggable untrusted-worker public integer GEMM backend for both forward `X * W_int` and
 /// backward transpose `G_tilde * W_int^T` over `M61` shares.
 ///
-/// `pub_mag_bits` is a **purely public** architectural magnitude upper bound (never derived from secret values).
+/// `pub_mag_bits` is a purely public architectural magnitude upper bound (never derived from secret values).
 pub trait PublicGemmTrainBackend {
     fn name(&self) -> &'static str;
 
@@ -859,7 +859,7 @@ pub trait PublicGemmTrainBackend {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Backend 1: ClearRefTrainBackend (Exact M61 Share-Local Reference — ZERO open_raw!)
+// Backend 1: ClearRefTrainBackend (Exact M61 Share-Local Reference — zero open_raw)
 // ---------------------------------------------------------------------------------------------------------
 
 /// Deterministic exact `M61` share-local public GEMM backend (`0` communication, `0` rounds, `0` secret openings).
@@ -925,7 +925,7 @@ impl PublicGemmTrainBackend for ClearRefTrainBackend {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Backend 2: SprayedDropletTrainBackend (2-Prime CRT (M31, P31_B) Disjoint-Fleet Spraying — ZERO open_raw!)
+// Backend 2: SprayedDropletTrainBackend (2-Prime CRT (M31, P31_B) Disjoint-Fleet Spraying — zero open_raw)
 // ---------------------------------------------------------------------------------------------------------
 
 #[inline(always)]
@@ -1062,12 +1062,12 @@ impl SprayedConfig {
 /// Cauchy-ramp sprayed public GEMM backend.
 ///
 /// Never reconstructs cleartext activations or cotangents:
-/// 1. Enforces the exact 2-prime CRT range guard (`CRT_SAFE_RANGE = 2^58`, with NO dead `.max(1)` clamp!),
-///    yielding `pub_shift = 0` (zero input pre-truncation loss!) even at 27B `K = 34816, g128 lq = 127`;
+/// 1. Enforces the exact 2-prime CRT range guard (`CRT_SAFE_RANGE = 2^58`, with NO dead `.max(1)` clamp),
+///    yielding `pub_shift = 0` (zero input pre-truncation loss) even at 27B `K = 34816, g128 lq = 127`;
 /// 2. Converts `M61` shares into `N`-holder Shamir `(P31_A, P31_B)` shares via unbiased 1-round uniform-pad
 ///    [`MpcCtx::convert_m61_to_mod_q`];
 /// 3. Each holder independently sprays both CRT limbs of its shares under its own BLAKE3-derived key
-///    to a **disjoint worker fleet** with 2-probe private Freivalds verification strictly before peeling;
+///    to a disjoint worker fleet with 2-probe private Freivalds verification strictly before peeling;
 /// 4. Lifts the `N`-holder `(P31_A, P31_B)` output shares directly back to `M61` via oblivious Garner CRT
 ///    [`MpcCtx::convert_crt2_to_m61`] without opening any secret.
 #[derive(Clone, Debug)]
@@ -1274,7 +1274,7 @@ impl SprayedDropletTrainBackend {
                 resp[pos] = add_p31(resp[pos], delta, prime);
             }
 
-            // Private 2-probe Freivalds spark check strictly BEFORE peeling (division-free fold).
+            // Private 2-probe Freivalds spark check strictly before peeling (division-free fold).
             let mut pass = true;
             for p_idx in 0..2 {
                 let pr = &probes[p_idx];
@@ -1462,9 +1462,9 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         if x_sh.len() != b * k || w_int.len() != k * n {
             return Err("SprayedDropletTrainBackend shape mismatch".into());
         }
-        // 1. Live 2-prime CRT range guard (NO dead .max(1) clamp!):
+        // 1. Live 2-prime CRT range guard (NO dead .max(1) clamp):
         //    CRT_SAFE_RANGE = 2^58 => at 27B K = 34816, g128 lq = 127 (max_col_l1 <= 4.42e6),
-        //    range_cap >= 6.5e10 (avail_bits = 35), yielding pub_shift = 0 (ZERO input truncation loss!).
+        //    range_cap >= 6.5e10 (avail_bits = 35), yielding pub_shift = 0 (zero input truncation loss).
         let max_col_l1: i128 = (0..n)
             .map(|j| (0..k).map(|c| (w_int[c * n + j] as i128).abs()).sum::<i128>())
             .max()
@@ -1480,13 +1480,13 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
         let pub_shift = pub_mag_bits.saturating_sub(avail_bits);
         self.last_pub_shift = pub_shift;
 
-        // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths!) into N-holder Shamir (P31_A, P31_B)
-        //    shares. Both CRT limbs come from ONE masked opening per element.
+        // 2. Convert M61 shares (with pub_shift == 0 across all 27B widths) into N-holder Shamir (P31_A, P31_B)
+        //    shares. Both CRT limbs come from one masked opening per element.
         let truncated = ctx.trunc_slice(x_sh, pub_shift);
         let limbs = ctx.convert_m61_to_mod_qs_slice(&truncated, &[P31_A as u64, P31_B as u64]);
         let nh = ctx.holders();
 
-        // 3. Each holder independently sprays BOTH 31-bit CRT limbs of its own shares to its OWN disjoint worker
+        // 3. Each holder independently sprays both 31-bit CRT limbs of its own shares to its OWN disjoint worker
         //    fleet. The public GEMM is linear, so holder h's outputs are its Shamir shares of y.
         let mut y_a = Vec::with_capacity(nh);
         let mut y_b = Vec::with_capacity(nh);
@@ -1497,7 +1497,7 @@ impl PublicGemmTrainBackend for SprayedDropletTrainBackend {
             y_b.push(self.spray_prime31_field_matmul(P31_B, h as u8, 1, tag, &xb, w_int, b, k, n)?);
         }
 
-        // 4. Oblivious 2-prime Garner CRT lift back into M61 shares (ZERO open_raw!) and local 2^pub_shift rescale.
+        // 4. Oblivious 2-prime Garner CRT lift back into M61 shares (zero open_raw) and local 2^pub_shift rescale.
         let scale_back = to_m61(1i128 << pub_shift);
         let gather = |ys: &[Vec<u32>], i: usize| ShQ::from_lanes(&ys.iter().map(|v| v[i] as u64).collect::<Vec<_>>());
         let ya: Vec<ShQ> = (0..b * n).map(|i| gather(&y_a, i)).collect();
@@ -1757,7 +1757,7 @@ pub enum StreamTamperMode {
     None,
     /// Shift `b_star[0]` by `+1` (server scan corruption).
     BStarPlusOne,
-    /// Shift BOTH `b_star[0]` and `m_mask[0]` by `Delta * bias` (bypasses any check trusting server's `m_mask`!).
+    /// Shift both `b_star[0]` and `m_mask[0]` by `Delta * bias` (bypasses any check trusting server's `m_mask`).
     BStarAndMaskBias(i64),
     /// Malicious 1-query decryption oracle: returns `a1 = 1, a2 = 0, b_star = 0, m_mask = 0`.
     OracleA1OneZeroRest,
@@ -1774,19 +1774,19 @@ struct StreamSchedule {
 }
 
 /// Split-Key Single-`ksk` Multi-`A_r` batched `StreamReinsPIRe` backend over the 58-bit Proth prime `Q_STREAM`
-/// with **oblivious `Q_STREAM -> M61` MPC phase rounding** and full **`DirectStreamSketch` `(b_star, m_mask, a1, a2)`**
+/// with oblivious `Q_STREAM -> M61` MPC phase rounding and full `DirectStreamSketch` `(b_star, m_mask, a1, a2)`
 /// pre-decrypt verification.
 ///
 /// Security invariants:
-/// - **Zero cleartext phase or mask opening:** NEVER opens `z_masked` or `y + m` in clear. Each holder `h`
+/// - Zero cleartext phase or mask opening: never opens `z_masked` or `y + m` in clear. Each holder `h`
 ///   computes its Shamir share `z_h in Z_{Q_STREAM}` of `Delta * y_q + e_total` from its degree-`t` key share,
 ///   lifts `[z]` directly into `M61` shares via [`MpcCtx::convert_q_stream_to_m61`], and rounds obliviously with
 ///   `ctx.trunc`.
 ///   Zero smudge noise required, zero RLWE noise leaked, zero plaintext bits leaked.
-/// - **Zero decryption oracle:** Strictly BEFORE touching `secret_hat_shares`, verifies exact `(a1, a2)` against
+/// - Zero decryption oracle: Strictly before touching `secret_hat_shares`, verifies exact `(a1, a2)` against
 ///   the public `c1`-only Horner chains AND verifies `b_star` via 2-probe private `DirectStreamSketch` adjoint
 ///   `<rho, b*> == <rho, B_in W> + <H'^T rho, ksk_b>` (never trusting the server's `m_mask`).
-/// - **Verified noise floor + balanced-radix slicing:** Enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
+/// - Verified noise floor + balanced-radix slicing: Enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
 ///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(params.cbd_eta())` for `ksk` and
 ///   `CBD(ceil(20 / (t + 1)))` from each of `t + 1` Shamir-sharing noise contributors (no `t` holders know the
 ///   total query noise), slices wide `g128` (`lq <= 127`) inputs into exact balanced-radix planes, and
@@ -1863,7 +1863,7 @@ impl SingleKskMultiAStreamTrainBackend {
         Ok(Self::new_with_session_nonce(params, session_key, session_nonce))
     }
 
-    /// Construct with explicit 256-bit `session_key` and unique `session_nonce` (never reuse across restarts!).
+    /// Construct with explicit 256-bit `session_key` and unique `session_nonce` (never reuse across restarts).
     pub fn new_with_session_nonce(params: StreamParams, session_key: [u8; 32], session_nonce: [u8; 32]) -> Self {
         Self::new_with_session_nonce_for(params, session_key, session_nonce, &Committee::three_party())
     }
@@ -2130,8 +2130,8 @@ impl SingleKskMultiAStreamTrainBackend {
     /// Core split-key encrypt -> server scan -> Single-`ksk` packing -> **Full `DirectStreamSketch` + `(a1, a2)`
     /// pre-decrypt verification** over `N`-holder Shamir `Q_STREAM` shares `x_q_shares`.
     ///
-    /// Strictly BEFORE returning `(b_stars, a1s, a2s)` (and strictly before ANY read of `secret_hat_shares`
-    /// for decryption), verifies BOTH `(a1, a2)` against the public `c1`-only Horner chains AND `b_star` via
+    /// Strictly before returning `(b_stars, a1s, a2s)` (and strictly before ANY read of `secret_hat_shares`
+    /// for decryption), verifies both `(a1, a2)` against the public `c1`-only Horner chains AND `b_star` via
     /// 2 private `F_{Q_STREAM}` probes against `(B_in * W_int, H'^T * ksk_b)` without trusting server `m_mask`.
     fn run_split_key_packing(
         &mut self,
@@ -2156,7 +2156,7 @@ impl SingleKskMultiAStreamTrainBackend {
         // 1. Split-key encryption: holder h computes its Shamir share ct_h = -s_h * A_r + eps_h + Delta * x_h of
         //    B_in = -s * A_r + e + Delta * x, where eps is the sum of the t + 1 contributors' Shamir-shared CBD noise
         //    (no t holders know e). B_in is an RLWE ciphertext, public by design: it is robustly opened (SCRAPE +
-        //    Berlekamp-Welch over F_{Q_STREAM}) with collision-free BLAKE3 A_r derivation (ZERO cleartext x!).
+        //    Berlekamp-Welch over F_{Q_STREAM}) with collision-free BLAKE3 A_r derivation (zero cleartext x).
         self.call_seq = self.call_seq.checked_add(1).ok_or("call_seq overflow")?;
         let call_seq = self.call_seq;
         let (holders, t) = (self.holders, self.t);
@@ -2240,7 +2240,7 @@ impl SingleKskMultiAStreamTrainBackend {
             }
         }
 
-        // 3. Single-ksk flat (row, col) ReinsPIRe packing: ceil(B * n_cols / n) blocks under ONE ksk!
+        // 3. Single-ksk flat (row, col) ReinsPIRe packing: ceil(B * n_cols / n) blocks under one ksk.
         let total_outputs = b * n_cols;
         let num_pack_blocks = total_outputs.div_ceil(n);
         let inv5 = inv5_powers(n);
@@ -2263,7 +2263,7 @@ impl SingleKskMultiAStreamTrainBackend {
             let slot_end = (slot_start + n).min(total_outputs);
             let slot_count = slot_end - slot_start;
 
-            // Fast native-Q_STREAM O(n^2 log n) chain_inputs via length-2n DFT in the NTT domain!
+            // Fast native-Q_STREAM O(n^2 log n) chain_inputs via length-2n DFT in the NTT domain.
             let mut f_hat = vec![vec![0u64; n]; slot_count];
             for i in 0..slot_count {
                 let flat = slot_start + i;
@@ -2384,9 +2384,9 @@ impl SingleKskMultiAStreamTrainBackend {
                 }
             }
 
-            // 4. Pre-decrypt DirectStreamSketch + exact (a1, a2) verification STRICTLY BEFORE any sk access!
-            //    Never trusts server's `m_mask`: verifies BOTH `(a1, a2)` against the public c1-only Horner
-            //    chains AND `<rho_t, b*> == <rho_t, B_in W> + <H'^T rho_t, ksk_b>` for 2 fresh private probes!
+            // 4. Pre-decrypt DirectStreamSketch + exact (a1, a2) verification STRICTLY before any sk access.
+            //    Never trusts server's `m_mask`: verifies both `(a1, a2)` against the public c1-only Horner
+            //    chains AND `<rho_t, b*> == <rho_t, B_in W> + <H'^T rho_t, ksk_b>` for 2 fresh private probes.
             if b_star.len() != n
                 || a1.len() != n
                 || a2.len() != n
@@ -2403,7 +2403,7 @@ impl SingleKskMultiAStreamTrainBackend {
                 std::array::from_fn(|t| ntt_q_simd::ShoupPoly::from_canonical(&rho_hats[t]));
             let mut c_probe_hat = vec![vec![vec![0u64; n]; self.params.ell]; 2];
 
-            // Public c1-only verifier chain: derives exact expected (a1, a2) AND NTT-domain H'^T rho_t!
+            // Public c1-only verifier chain: derives exact expected (a1, a2) AND NTT-domain H'^T rho_t.
             let mut verify_public_chain =
                 |w_k: &[Vec<u64>], a_hats: &[ntt_q_simd::ShoupPoly], is_plus: bool| -> Result<Vec<u64>, String> {
                     let mut c1 = vec![0u64; n];
@@ -2429,7 +2429,7 @@ impl SingleKskMultiAStreamTrainBackend {
                         }
                         acc_a_hat.fill(0);
                         let hk_k = inv5[k_step];
-                        // Pre-gather permuted probe Shoup weights ONCE across all `ell` gadget limbs!
+                        // Pre-gather permuted probe Shoup weights ONCE across all `ell` gadget limbs.
                         if is_plus {
                             for s in 0..n {
                                 let r_idx = (((2 * s + 1).wrapping_mul(hk_k)) & mask_2n) >> 1;
@@ -2546,7 +2546,7 @@ impl SingleKskMultiAStreamTrainBackend {
                     );
                 }
             }
-            let _ = m_mask; // Explicitly unused by verifier (never trusted!)
+            let _ = m_mask; // Explicitly unused by verifier (never trusted)
 
             b_stars.push(b_star);
             a1s.push(a1);
@@ -2700,7 +2700,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
 
         // Public input precision envelope (15 signed magnitude bits + 2 outlier bits = 17 magnitude bits).
         // P balanced-radix planes of width `plane_bits` represent signed values up to ~2^(P * plane_bits - 1),
-        // so magnitude `< 2^eff_bits` requires `P * plane_bits >= eff_bits + 1` (1 sign bit!).
+        // so magnitude `< 2^eff_bits` requires `P * plane_bits >= eff_bits + 1` (1 sign bit).
         let pub_shift = pub_mag_bits.saturating_sub(15);
         let eff_bits = (pub_mag_bits - pub_shift) + 2;
         let num_planes = (eff_bits + 1).div_ceil(plane_bits).max(1) as usize;
@@ -2714,7 +2714,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
         self.last_num_planes = num_planes;
         self.last_noise_bound = sched.total_noise_bound;
 
-        // 2. Truncate M61 shares by public shift and obliviously slice into balanced-radix planes (ZERO open_raw!).
+        // 2. Truncate M61 shares by public shift and obliviously slice into balanced-radix planes (zero open_raw).
         let mut x_rem: Vec<Sh> = ctx.trunc_slice(x_sh, pub_shift);
 
         let ring_n = self.params.n;
@@ -2727,7 +2727,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
                 x_rem.clone()
             } else {
                 // Exact balanced-radix digit: d = rem - round(rem / 2^plane_bits) * 2^plane_bits
-                // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error (one batched truncation)!
+                // in [-2^(plane_bits - 1), +2^(plane_bits - 1) - 1], zero rounding error (one batched truncation).
                 let hi = ctx.trunc_slice(&x_rem, plane_bits);
                 let digits: Vec<Sh> =
                     x_rem.iter().zip(&hi).map(|(&rem, &h)| MpcCtx::sub(rem, MpcCtx::mul_pub(h, base_pub))).collect();
@@ -2737,7 +2737,7 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
 
             let x_q_shares = ctx.convert_m61_to_mod_q_slice(&x_plane, Q_STREAM);
 
-            // 3. Split-key encrypt -> GPU scan -> Single-ksk packing -> DirectStreamSketch + (a1, a2) verification!
+            // 3. Split-key encrypt -> GPU scan -> Single-ksk packing -> DirectStreamSketch + (a1, a2) verification.
             let mut open_ct = |cts: &[ShQ]| ctx.open_mod_q_batch(OpenKind::ModQ, Q_STREAM, cts);
             let (b_stars, a1s, a2s) = self.run_split_key_packing(
                 tag,
@@ -2751,9 +2751,9 @@ impl PublicGemmTrainBackend for SingleKskMultiAStreamTrainBackend {
                 &mut open_ct,
             )?;
 
-            // 4. Oblivious Q_STREAM -> M61 MPC Phase Rounding (ZERO cleartext phase opening, ZERO smudge noise!):
+            // 4. Oblivious Q_STREAM -> M61 MPC Phase Rounding (zero cleartext phase opening, zero smudge noise):
             //    Each holder computes its Shamir share z_h in Z_{Q_STREAM} of z = Delta * y_q + e_total;
-            //    convert [z] directly into M61 shares and compute [y_q] = ctx.trunc([z], delta_bits)!
+            //    convert [z] directly into M61 shares and compute [y_q] = ctx.trunc([z], delta_bits).
             let plane_scale = to_m61(1i128 << ((plane_idx as u32) * plane_bits));
             for (pblk, ((b_star, a1), a2)) in b_stars.iter().zip(&a1s).zip(&a2s).enumerate() {
                 let slot_start = pblk * ring_n;
@@ -2965,9 +2965,9 @@ impl PackedFountainConfig {
 /// Cryptographic custody & Byzantine fault-recovery audit counters for [`PackedFountainTrainBackend`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackedFountainAudit {
-    /// Cleartext input `x` openings inside the backend (ALWAYS `0`!).
+    /// Cleartext input `x` openings inside the backend (ALWAYS `0`).
     pub cleartext_x_openings: u64,
-    /// Cleartext output `y` openings inside the backend (ALWAYS `0`!).
+    /// Cleartext output `y` openings inside the backend (ALWAYS `0`).
     pub cleartext_y_openings: u64,
     /// Masked `Sh -> N-holder PSS M61` conversions executed.
     pub masked_input_conversions: u64,
@@ -2977,7 +2977,7 @@ pub struct PackedFountainAudit {
     pub mu_quotient_scrape_checks: u64,
     /// Malicious ceremony dealers rejected by `MuQuotientScrape` with `0` abort.
     pub mu_quotient_malicious_dealers_rejected: u64,
-    /// Total `M61` Rotating-King openings executed via `PssContext::rotating_king_open_grief_free`.
+    /// Total `M61` Rotating-King openings executed via `PssContext::king_open_arrivals`.
     pub king_openings_total: u64,
     /// Optimistic `p50` fastest-`(deg + 1)` Rotating-King openings that passed `DRG-SCRAPE-FS-v1`.
     pub king_optimistic_hits: u64,
@@ -2985,9 +2985,9 @@ pub struct PackedFountainAudit {
     pub bw_fallbacks: u64,
     /// Exact Byzantine Shamir liar holder instances identified & blamed by Berlekamp-Welch.
     pub shamir_liars_caught: u64,
-    /// Honest Shamir holders falsely blamed (ALWAYS `0`!).
+    /// Honest Shamir holders falsely blamed (ALWAYS `0`).
     pub shamir_honest_blamed: u64,
-    /// Fused Algebraic Packed Queries built via `RegimeBSessionMaterial::build_fused_packed_query`.
+    /// Packed Queries built via `RegimeBSessionMaterial::build_fused_packed_query`.
     pub fused_queries_built: u64,
     /// Confirms mandatory `[[0]]_{2d}` degree-blinding was enforced on every fused query.
     pub zero_2d_blinding_enforced: bool,
@@ -3060,7 +3060,7 @@ fn decompose_weight_planes_i8(
         }
         return vec![(1i128, w_i8)];
     }
-    // Balanced base-128 decomposition: digits in [-64, 63] (strictly inside [-127, 127]!).
+    // Balanced base-128 decomposition: digits in [-64, 63] (strictly inside [-127, 127]).
     let mut rem: Vec<i64> = vec![0i64; k_pad * n_pad];
     for c in 0..k {
         for j in 0..n {
@@ -3166,30 +3166,30 @@ fn effective_col_l1_max_fused(w_iw: &IntWeight, n_live: usize, hadamard_block: u
     max_l1
 }
 
-/// Fourth [`PublicGemmTrainBackend`]: **`PackedFountainTrainBackend`** unifying `bonsai-lora`'s confidential
+/// Fourth [`PublicGemmTrainBackend`]: `PackedFountainTrainBackend` unifying `bonsai-lora`'s confidential
 /// forward & backward public-transpose `PTQ1_0` (`g128` + Hadamard `H_512`/`H_1024`) projections directly onto
-/// `share-fountain`'s `N`-holder Packed Shamir + Regime B `93.3x` Fused Algebraic Packed `StreamReinsPIRe` bridge!
+/// `share-fountain`'s `N`-holder Packed Shamir + Regime B `93.3x` Packed `StreamReinsPIRe` bridge.
 ///
 /// Protocol & security guarantees:
-/// 1. **Zero cleartext openings (`cleartext_x_openings == 0`, `cleartext_y_openings == 0`):**
+/// 1. Zero cleartext openings (`cleartext_x_openings == 0`, `cleartext_y_openings == 0`):
 ///    - Input `[x]` (`MpcCtx` `(t, N)` Shamir) -> `N`-holder `PssContext` (`M61`, deg `d`) uses a dealer-correlated
 ///      `([m], [[m]]_d, [[m]]_{2d})` mask whose packed degrees are `MuQuotientScrape`-verified (`DRG-SCRAPE-FS-v1`),
 ///      opening only `x + m` through the `MpcCtx` grief-repellent engine (`ctx.open_masked_batch`),
 ///    - `M61` -> `Q_STREAM` uses exact Mersenne `C_msb` masked conversion opened via
-///      `PssContext::rotating_king_open_grief_free` (Berlekamp-Welch Byzantine liar recovery & exact holder blame!),
+///      `PssContext::king_open_arrivals` (Berlekamp-Welch Byzantine liar recovery & exact holder blame),
 ///    - Output `HighDegreeShare` (`M61`, deg `d + l - 1`) -> `[y]` (`MpcCtx` committee) uses Trap-2B-safe `Degree2dZeroMask`
-///      (degree `d + l - 1`) masked conversion opened via `rotating_king_open_grief_free` (Berlekamp-Welch)!
-/// 2. **Mandatory `[[0]]_{2d}` degree-blinding & fused Hadamard:**
+///      (degree `d + l - 1`) masked conversion opened via `king_open_arrivals` (Berlekamp-Welch).
+/// 2. Mandatory `[[0]]_{2d}` degree-blinding & fused Hadamard:
 ///    Every RLWE query is constructed via `RegimeBSessionMaterial::build_fused_packed_query` (always enforcing
 ///    `[[0]]_{2d}` blinding) and unpacked via `gpu_unpack_fused_query`, fusing `L(x) = H_block(signs * x)` on
 ///    forward `PTQ1_0` projections.
-/// 3. **Pre-decrypt RLWE integrity (`sk_reads == 0` on tamper):**
-///    Worker responses from `StreamServerLayer::respond` are verified against BOTH certified public masks
-///    `(a1, a2)` AND `DirectStreamSketch::verify_row` strictly BEFORE accessing any RLWE secret shares
+/// 3. Pre-decrypt RLWE integrity (`sk_reads == 0` on tamper):
+///    Worker responses from `StreamServerLayer::respond` are verified against both certified public masks
+///    `(a1, a2)` AND `DirectStreamSketch::verify_row` strictly before accessing any RLWE secret shares
 ///    (`holder_u`), rotating retired sketches automatically on rejection.
-/// 4. **Oblivious multi-plane balanced-radix slicing & exact `BfvWrapLiftParams` (`Q_STREAM -> M61`):**
+/// 4. Oblivious multi-plane balanced-radix slicing & exact `BfvWrapLiftParams` (`Q_STREAM -> M61`):
 ///    Whenever `msg_bound * Delta >= Q_STREAM / 2` (or `msg_bound >= 2^{k_msg - 2}`), inputs are obliviously
-///    sliced into exact balanced-radix planes in `M61` (`pub_shift == 0`, zero quantization loss!), lifted via
+///    sliced into exact balanced-radix planes in `M61` (`pub_shift == 0`, zero quantization loss), lifted via
 ///    `BfvWrapLiftParams::proth_58b(k_msg)` with exact `noise_bound + smudge_bound < max_noise_margin()`.
 pub struct PackedFountainTrainBackend {
     pub cfg: PackedFountainConfig,
@@ -3387,7 +3387,7 @@ impl PackedFountainTrainBackend {
         Ok(key)
     }
 
-    /// Grief-free `M61` Rotating-King opening via `PssContext::rotating_king_open_grief_free`
+    /// Verified `M61` Rotating-King opening via `PssContext::king_open_arrivals`
     /// (`DRG-SCRAPE-FS-v1` Fiat-Shamir dual-RS check + Berlekamp-Welch Byzantine liar recovery & exact blame).
     fn grief_free_king_open_m61(&mut self, shares: &[u64], deg: usize) -> Result<Vec<u64>, String> {
         let n_h = self.ctx_m61.n;
@@ -3408,7 +3408,7 @@ impl PackedFountainTrainBackend {
         }
 
         // Inject configured Byzantine Shamir liars right inside the fastest-(deg + 1) arrivals so that
-        // optimistic fastest-(deg + 1) interpolation would be poisoned unless SCRAPE + Berlekamp-Welch catches them!
+        // optimistic fastest-(deg + 1) interpolation would be poisoned unless SCRAPE + Berlekamp-Welch catches them.
         let k_liars = if self.inject_shamir_liars_next > 0 {
             std::mem::take(&mut self.inject_shamir_liars_next)
         } else if self.cfg.shamir_liars > 0
@@ -3437,8 +3437,8 @@ impl PackedFountainTrainBackend {
 
         let res = self
             .ctx_m61
-            .rotating_king_open_grief_free(batch_idx, &arrivals, deg)
-            .map_err(|e| format!("PackedFountainTrainBackend rotating_king_open_grief_free failed: {e}"))?;
+            .king_open_arrivals(batch_idx, &arrivals, deg)
+            .map_err(|e| format!("PackedFountainTrainBackend king_open_arrivals failed: {e}"))?;
 
         self.audit.king_openings_total += 1;
         if res.optimistic_hit {
@@ -3623,7 +3623,7 @@ impl PackedFountainTrainBackend {
             let shift_bstar = mul_qstream(delta_bfv, 1u64 << (bfv.k_msg - 2));
             let base_pub_m61 = to_m61(1i128 << plane_bits);
 
-            // 6. Oblivious batched balanced-radix slicing in M61 (pub_shift == 0, ZERO open_raw!).
+            // 6. Oblivious batched balanced-radix slicing in M61 (pub_shift == 0, zero open_raw).
             let mut x_rem = active_x_base_sh;
             for x_plane_idx in 0..num_x_planes {
                 let x_plane_sh: Vec<Sh> = if x_plane_idx + 1 == num_x_planes {
@@ -3642,7 +3642,7 @@ impl PackedFountainTrainBackend {
                 // 7. Masked Share Conversion `[x_plane]` (MpcCtx (t, N) Shamir, M61) -> packed `[[x_plane]]_{M61, d}`:
                 //    the offline dealer supplies `[m]` in the MpcCtx committee together with the packed double sharing
                 //    `([[m]]_d, [[m]]_{2d})` (degrees verified by `DRG-SCRAPE-FS-v1` `MuQuotientScrape`); the MpcCtx
-                //    holders robustly open ONLY `z = x + m` for the whole tensor in ONE batch, then
+                //    holders robustly open only `z = x + m` for the whole tensor in one batch, then
                 //    `[[x]]_d = encode(z) - [[m]]_d` (0 cleartext opens of x).
                 let total_in_blocks = b * blocks_k;
                 let (mask_m_sh, dealer_d, dealer_2d) = ctx.deal_pss_input_masks(&self.ctx_m61, total_in_blocks);
@@ -3673,7 +3673,7 @@ impl PackedFountainTrainBackend {
                 self.audit.masked_input_conversions += total_in_blocks as u64;
 
                 // 8. Exact Mersenne `C_msb` Conversion `[[x_plane]]_{M61, d}` -> `[[x_plane]]_{Q_STREAM, <=2d}`
-                //    via grief-free Rotating-King (`DRG-SCRAPE-FS-v1` + Berlekamp-Welch liar recovery!).
+                //    via verified Rotating-King (`DRG-SCRAPE-FS-v1` + Berlekamp-Welch liar recovery).
                 let mut sh_x_q = vec![vec![vec![0u64; n_h]; blocks_k]; b];
                 for r in 0..b {
                     for blk in 0..blocks_k {
@@ -3704,7 +3704,7 @@ impl PackedFountainTrainBackend {
                 }
 
                 // 9. Per-row fresh ephemeral `RegimeBSessionMaterial` + `KskUpload` + Holder-Side Fused
-                //    Algebraic Packed Query (`build_fused_packed_query`, mandatory `[[0]]_{2d}` blinding!).
+                //    Algebraic Packed Query (`build_fused_packed_query`, mandatory `[[0]]_{2d}` blinding).
                 let (a_blocks_ntt, ksk_a_ntt, layer_id) = {
                     let entry = self.layer_cache.get(&cache_key).unwrap();
                     (
@@ -3746,7 +3746,7 @@ impl PackedFountainTrainBackend {
 
                 // 10. Real 58-bit `Q_STREAM` RLWE/NTT Worker Evaluation (`StreamServerLayer::respond`) +
                 //     Mandatory Pre-Decrypt Verification (`DirectStreamSketch` + `(a1, a2)` mask digest,
-                //     STRICTLY BEFORE any read of RLWE secret shares `holder_u`!).
+                //     STRICTLY before any read of RLWE secret shares `holder_u`).
                 let query = StreamQuery {
                     layer: layer_id,
                     rows: b,
@@ -3791,7 +3791,7 @@ impl PackedFountainTrainBackend {
                                 .into(),
                         );
                     }
-                    // Pre-decrypt integrity gate #3: 2-probe F_{Q_STREAM} DirectStreamSketch (2^-116 soundness!)
+                    // Pre-decrypt integrity gate #3: 2-probe F_{Q_STREAM} DirectStreamSketch (2^-116 soundness)
                     for r in 0..b {
                         if !entry.sketch.verify_row(
                             &entry.server.public,
@@ -3809,8 +3809,8 @@ impl PackedFountainTrainBackend {
                 };
                 self.audit.rlwe_responses_verified += b as u64;
 
-                // 11. GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption & MSB Wrap-Lift (`Q_STREAM -> M61`)!
-                //     ONLY reached strictly after ALL pre-decrypt verification gates passed!
+                // 11. GPU-Prepacked `B*_b(alpha_i)` + Packed BFV Decryption & MSB Wrap-Lift (`Q_STREAM -> M61`).
+                //     only reached strictly after all pre-decrypt verification gates passed.
                 self.stats.stream_sk_reads += (b * n_rlwe_blocks) as u64;
                 let total_scale_i128 = w_scale
                     .checked_mul(1i128 << ((x_plane_idx as u32) * plane_bits))
