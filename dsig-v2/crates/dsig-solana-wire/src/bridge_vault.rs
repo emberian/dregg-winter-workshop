@@ -30,7 +30,7 @@
 //! * A vault of a step ledger ends when its committee is gone ([`WIND_OUT`]): once no batch has settled for the lease and
 //!   [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The deposits no batch took
 //!   go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave with a path to
-//!   it under the settled state ([`ESCAPE`], [`crate::wind_out`]).
+//!   it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
 
 use crate::keccak::{Digest, Keccak256Oracle};
 
@@ -96,6 +96,9 @@ pub const CONVICTED_SEED: &[u8; 8] = b"SSQCONVD";
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
 pub const ESCAPE_BITS: u32 = 11;
 pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;
+/// The lamports paid out of a treasury since the freeze, at `[TREASURY_SEED, vault, place]`.
+pub const TREASURY_SEED: &[u8; 8] = b"SSQTRSRY";
+pub const TREASURY_LEN: usize = 16;
 
 // The vault account. Integers are little-endian.
 pub const V_AUTHORITY: usize = 8;

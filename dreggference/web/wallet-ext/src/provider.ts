@@ -18,7 +18,7 @@ export type Transport = {
 export const SignPqLeg = "solanasquared:signPqLeg", VerifyZodaLight = "solanasquared:verifyZodaLight", Disclose = "solanasquared:disclose",
   Receive = "solanasquared:receive", Shielded = "solanasquared:shielded";
 /** One of `wallet-wasm/src/intent.rs` `Request` but for texts and transactions, as `{ leg: { … } }`: every field that the digest is of, with bytes as `Uint8Array` or hex, 64-bit integers as `bigint` or decimal strings. */
-export type Intent = { [K in "leg" | "handover" | "gate" | "guarded" | "order" | "escape"]?: Record<string, unknown> };
+export type Intent = { [K in "leg" | "handover" | "gate" | "guarded" | "order" | "escape" | "release"]?: Record<string, unknown> };
 export type PqSignature = { scheme: "ml-dsa-65" | "ed25519"; signedDigest: Uint8Array; signature: Uint8Array; publicKey: Uint8Array; device?: Uint8Array };
 export type PinnedNetwork = { name: string; rpc: string; sequencer: string; vault: string };
 export type CheckedHeader = { instance: string; epoch: string; seq: string; prevState: string; postState: string; zoda: string; inbox: string;

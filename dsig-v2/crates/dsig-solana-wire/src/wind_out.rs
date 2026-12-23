@@ -9,11 +9,18 @@
 //! key has only a key: its holder signs where they go ([`consent`]), with the last of its one-time keys or with
 //! the Ed25519 key it is under. The owner of a program's account signs as well, unless the account has a floor:
 //! an owner may give an account without one any key, so could take the lamports before, and with one could not.
+//!
+//! **An account with a floor** goes on as it did, by what L1 asked of its legs (Lean `Takes`, `who_could_move_it_can_leave`). Under a
+//! program's key the program runs on the account's state, and the account leaves whole ([`RUNS`]). Under a treasury's key one update of its
+//! circuit after another pays what the count gains ([`TREASURY`]), so that no update releases more than the floor lets it, the last
+//! ones as the first (Lean `frozen_treasury_keeps_its_floor`).
+//!
+//! An account under a key that [`crate::claim_run`] does not read has no way out, and had none before (Lean `unread_key_never_moves`): do
+//! not deposit to one in a vault that L1 checks.
 
-use dsig_field::keccak::digest50_framed;
-
-use crate::claim_run::{Reader, Refused, dg};
+use crate::claim_run::{Key, Reader, Refused, canon, canon_digest, cell, dg, program_vk, signer_vk, vault_vk};
 use crate::ledger_run::{DEPTH, Dg, LIMIT, ZERO, chain_from, compress, wide};
+use crate::vault_floor::{Circuit, satisfied};
 
 /// The record opened, 1 + 96 + 192 + 1,024 bytes of [`Escape::read`]'s data.
 pub const DATA: usize = 1 + 96 + 6 * 32 + 32 * DEPTH;
@@ -21,11 +28,13 @@ pub const DATA: usize = 1 + 96 + 6 * 32 + 32 * DEPTH;
 /// An account of the state, and how its lamports are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Escape {
-    /// How the recipient is known: [`SELF`], [`ONE_TIME`], [`SIGNER`] or [`OWNER`].
+    /// How the recipient is known: [`SELF`], [`ONE_TIME`], [`SIGNER`], [`OWNER`], [`RUNS`] or [`TREASURY`].
     pub by: u8,
     pub key: Dg,
     /// The verifier key of an account of a key.
     pub vk: Dg,
+    /// The commitment to its state.
+    pub commitment: Dg,
     pub lamports: u64,
     /// Its place in the tree.
     pub place: u32,
@@ -37,8 +46,39 @@ pub const SELF: u8 = 0;
 pub const ONE_TIME: u8 = 1;
 /// The Ed25519 key the account is under.
 pub const SIGNER: u8 = 2;
-/// The owner of the program the account is under.
+/// The owner of the program the account is under, which has no floor.
 pub const OWNER: u8 = 3;
+/// The owner of the program the account is under, with a floor: the program runs on the account's state.
+pub const RUNS: u8 = 4;
+/// The owner of a treasury, for one update of it.
+pub const TREASURY: u8 = 5;
+
+/// Whose signature sends lamports out of an account, of what, and how many.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Asked<'a> {
+    holder: Holder<'a>,
+    /// The bytes to sign.
+    pub message: [u8; 50],
+    pub lamports: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Holder<'a> {
+    Signer,
+    Program { prog: [u8; 50], circuit: &'a [u8] },
+    Treasury { floor: &'a [u8], circuit: [u8; 50] },
+}
+
+impl Asked<'_> {
+    /// Whether `pk` signs for an account of the key `vk`.
+    pub fn of(&self, vk: &Dg, pk: &Key) -> bool {
+        *vk == match &self.holder {
+            Holder::Signer => signer_vk(pk),
+            Holder::Program { prog, circuit } => program_vk(prog, circuit, pk),
+            Holder::Treasury { floor, circuit } => vault_vk(floor, circuit, pk),
+        }
+    }
+}
 
 impl Escape {
     /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, the roots of the done transactions and of the
@@ -49,7 +89,7 @@ impl Escape {
         let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let blocks = r.take(6 * 32)?;
         let rec: [Dg; 6] = core::array::from_fn(|i| dg(&blocks[32 * i..]));
-        let [key, x, m, _, _, pt] = rec;
+        let [key, x, m, _, commitment, pt] = rec;
         let place = key[0] as u32;
         let mut v = chain_from(ZERO, &rec);
         for l in 0..DEPTH {
@@ -62,13 +102,59 @@ impl Escape {
         }
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
-            (5 | 6, ONE_TIME | SIGNER) | (5, OWNER) => (if pt[0] == 0 { 0 } else { pt[1] }, x),
+            (5 | 6, ONE_TIME | SIGNER | TREASURY) | (5, OWNER) | (6, RUNS) => (if pt[0] == 0 { 0 } else { pt[1] }, x),
             _ => return Err(Refused::Rule),
         };
         if lamports == 0 || lamports >= LIMIT {
             return Err(Refused::Amount);
         }
-        Ok(Escape { by, key, vk, lamports, place })
+        Ok(Escape { by, key, vk, commitment, lamports, place })
+    }
+
+    /// What an Ed25519 key signs to have `to` paid out of the account, of which `paid` left before (Lean `Takes`). Data: nothing for a
+    /// signer; for the owner of a program without a floor the digests of the program and the circuit; with one the circuit's digest, the
+    /// state and the program; for a treasury its floor's digest, the count of the settled state, the lamports to release, the length of the
+    /// circuit's code (`u16`), the code, and the wires ([`satisfied`]).
+    pub fn asks<'a>(&self, vault: &Key, to: &Key, paid: u64, data: &'a [u8]) -> Result<Asked<'a>, Refused> {
+        let mut r = Reader(data);
+        let holder = match self.by {
+            SIGNER => Holder::Signer,
+            OWNER => Holder::Program { prog: r.take(50)?.try_into().expect("50 bytes"), circuit: r.take(50)? },
+            RUNS => {
+                let (circuit, state) = (r.take(50)?, r.u64()?);
+                let prog = core::mem::take(&mut r.0);
+                if cell(state) != self.commitment {
+                    return Err(Refused::Program);
+                }
+                canon(prog, state)?;
+                Holder::Program { prog: canon_digest(prog), circuit }
+            }
+            TREASURY => {
+                let (floor, count, lamports) = (r.take(50)?, r.u64()?, r.u64()?);
+                let n = u16::from_le_bytes(r.take(2)?.try_into().expect("2 bytes")) as usize;
+                let circuit = Circuit::read(r.take(n)?)?;
+                let from = count.checked_add(paid).ok_or(Refused::Amount)?;
+                let after = from.checked_add(lamports).ok_or(Refused::Amount)?;
+                satisfied(&circuit, from, after, &mut r)?;
+                if cell(count) != self.commitment || !r.0.is_empty() {
+                    return Err(Refused::Program);
+                }
+                if lamports == 0 || paid.checked_add(lamports).is_none_or(|n| n > self.lamports) {
+                    return Err(Refused::Amount);
+                }
+                let message = wide(&release(vault, &self.key, to, from, after));
+                return Ok(Asked { holder: Holder::Treasury { floor, circuit: circuit.digest() }, message, lamports });
+            }
+            _ => return Err(Refused::Rule),
+        };
+        if !r.0.is_empty() {
+            return Err(Refused::Shape);
+        }
+        // Those leave whole.
+        if paid != 0 {
+            return Err(Refused::Amount);
+        }
+        Ok(Asked { holder, message: wide(&consent(vault, &self.key, to)), lamports: self.lamports })
     }
 }
 
@@ -78,18 +164,16 @@ pub fn consent(vault: &[u8; 32], key: &Dg, to: &[u8; 32]) -> Dg {
     chain_from(ZERO, &[dg(vault), *key, dg(to), [10, 0, 0, 0]])
 }
 
-/// The key of an account whose holder signs with `pk`, itself or as the owner of a program: `of` is the digests of the program and
-/// the circuit then.
-pub fn holder_vk(pk: &[u8; 32], of: Option<(&[u8], &[u8])>) -> Dg {
-    dg(&match of {
-        None => digest50_framed(b"solana-squared.vk.signer/v1", &[pk]),
-        Some((prog, circuit)) => digest50_framed(b"solana-squared.vk.program/v1", &[prog, circuit, pk]),
-    }[..32])
+/// What the owner of the treasury at `key` signs, by the 50 bytes of [`wide`], to have `to` paid what its count gains from `from` to `after`
+/// when `vault` is frozen. The count only grows, so each is of one payment.
+pub fn release(vault: &[u8; 32], key: &Dg, to: &[u8; 32], from: u64, after: u64) -> Dg {
+    chain_from(ZERO, &[dg(vault), *key, dg(to), [11, from, after, 0]])
 }
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// The data that opens a state of one record at its place, with siblings of zero, and the state.
@@ -116,11 +200,11 @@ mod tests {
         };
         for tag in 1..=3 {
             assert_eq!(read(SELF, sol(tag)), Ok((50, 9)));
-            assert!([ONE_TIME, SIGNER, OWNER].iter().all(|by| read(*by, sol(tag)) == Err(Refused::Rule)));
+            assert!([ONE_TIME, SIGNER, OWNER, RUNS, TREASURY].iter().all(|by| read(*by, sol(tag)) == Err(Refused::Rule)));
         }
-        for by in [ONE_TIME, SIGNER, OWNER] {
-            assert_eq!(read(by, key(5, [2, 60, 7, 8])), Ok((60, 9)));
-            assert_eq!(read(by, key(5, ZERO)), Err(Refused::Amount));
+        for by in [ONE_TIME, SIGNER, OWNER, RUNS, TREASURY] {
+            assert_eq!(read(by, key(5, ZERO)), Err(if by == RUNS { Refused::Rule } else { Refused::Amount }));
+            assert_eq!(read(by, key(5, [2, 60, 7, 8])), if by == RUNS { Err(Refused::Rule) } else { Ok((60, 9)) });
             assert_eq!(read(by, key(6, [1, 60, 0, 0])), if by == OWNER { Err(Refused::Rule) } else { Ok((60, 9)) });
         }
         assert_eq!(read(SELF, key(5, [1, 60, 0, 0])), Err(Refused::Rule));
@@ -128,5 +212,69 @@ mod tests {
         // Another number of deposits taken in is another state.
         let (d, s) = state(SELF, sol(1));
         assert_eq!(Escape::read(&s, 2, &mut Reader(&d)), Err(Refused::Account));
+    }
+
+    const PK: Key = [7; 32];
+    const VAULT: Key = [8; 32];
+    const TO: Key = [9; 32];
+
+    fn account(by: u8, vk: Dg, state: u64) -> Escape {
+        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, place: 9 }
+    }
+
+    /// Lean `treasury`: an update of three lamports, `3 * 1 = w0`, `inp + w0 = out`, from the count that was settled and what was paid since.
+    #[test]
+    fn a_treasury_is_paid_by_its_updates() {
+        let wire = |tag: u8, n: u64| [&[tag][..], &n.to_le_bytes()].concat();
+        let mul = [vec![1], wire(3, 3), wire(3, 1), wire(2, 0)].concat();
+        let add = [vec![0], wire(0, 0), wire(2, 0), wire(1, 0)].concat();
+        let code = [&1u64.to_le_bytes()[..], &mul, &add].concat();
+        let floor = [5; 50];
+        let data = |count: u64, n: u64, wit: u64, out: u64| {
+            let words = |l: &[u64]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            [&floor[..], &words(&[count, n]), &(code.len() as u16).to_le_bytes(), &code, &[1], &words(&[wit, out])].concat()
+        };
+        let e = account(TREASURY, vault_vk(&floor, &Circuit::read(&code).unwrap().digest(), &PK), 10);
+        let no = |paid, d: &[u8]| e.asks(&VAULT, &TO, paid, d).err();
+        let first = data(10, 3, 3, 13);
+        let a = e.asks(&VAULT, &TO, 0, &first).unwrap();
+        assert_eq!((a.lamports, a.message), (3, wide(&release(&VAULT, &e.key, &TO, 10, 13))));
+        assert!(a.of(&e.vk, &PK) && !a.of(&e.vk, &TO));
+        // The next one goes on from there, and the first is not taken again.
+        let next = data(10, 3, 3, 16);
+        assert_eq!(e.asks(&VAULT, &TO, 3, &next).unwrap().message, wide(&release(&VAULT, &e.key, &TO, 13, 16)));
+        assert_eq!(no(3, &first), Some(Refused::Program));
+        // More than the circuit releases, all at once, another count than the settled one, and what is not there any more.
+        assert_eq!(no(0, &data(10, 4, 3, 14)), Some(Refused::Program));
+        assert_eq!(no(0, &data(10, 60, 60, 70)), Some(Refused::Program));
+        assert_eq!(no(0, &data(11, 3, 3, 14)), Some(Refused::Program));
+        assert!(e.asks(&VAULT, &TO, 57, &data(10, 3, 3, 70)).is_ok());
+        assert_eq!(no(58, &data(10, 3, 3, 71)), Some(Refused::Amount));
+        assert_eq!(no(0, &[&first[..], &[0]].concat()), Some(Refused::Program));
+        // Another circuit's or floor's treasury is another key's.
+        let mut other = first.clone();
+        other[0] ^= 1;
+        assert!(!e.asks(&VAULT, &TO, 0, &other).unwrap().of(&e.vk, &PK));
+        // The consent that empties an account without a floor is not one here.
+        assert_eq!(account(OWNER, e.vk, 10).asks(&VAULT, &TO, 0, &[0; 100]).map(|a| a.of(&e.vk, &PK)), Ok(false));
+    }
+
+    /// Lean `runs`: the program is run on the settled state, and the account leaves whole or not at all.
+    #[test]
+    fn a_floored_program_runs_once_more() {
+        // Asserts `5 <= r0`, and returns `r0 - 5`.
+        let code = [&[4, 1][..], &5u64.to_le_bytes(), &[0, 0, 4, 0, 0, 1], &5u64.to_le_bytes()].concat();
+        assert_eq!((canon(&code, 9), canon(&code, 4)), (Ok(4), Err(Refused::Program)));
+        let circuit = [6; 50];
+        let data = |state: u64| [&circuit[..], &state.to_le_bytes(), &code].concat();
+        let vk = program_vk(&canon_digest(&code), &circuit, &PK);
+        let (e, stuck) = (account(RUNS, vk, 9), account(RUNS, vk, 4));
+        let d = data(9);
+        let a = e.asks(&VAULT, &TO, 0, &d).unwrap();
+        assert_eq!((a.lamports, a.message), (60, wide(&consent(&VAULT, &e.key, &TO))));
+        assert!(a.of(&vk, &PK) && !a.of(&vk, &TO));
+        assert_eq!(e.asks(&VAULT, &TO, 0, &data(8)).err(), Some(Refused::Program));
+        assert_eq!(stuck.asks(&VAULT, &TO, 0, &data(4)).err(), Some(Refused::Program));
+        assert_eq!(e.asks(&VAULT, &TO, 60, &d).err(), Some(Refused::Amount));
     }
 }

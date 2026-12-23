@@ -218,6 +218,29 @@ fn moves_of_a_guarded_wallet_run_before_they_are_signed() {
     assert!(review(&sly)["refused"].is_string());
 }
 
+/// What leaves a vault that has ended: the digests are the L1 program's, and a treasury's update is of its counts.
+#[test]
+fn escapes_are_signed_as_l1_reads_them() {
+    use dsig_solana_wire::wind_out::{consent, release};
+    use solana2_wallet::engine::step::wide;
+    me();
+    let digest = |s: &Value| s["signedDigest"].as_str().unwrap().to_string();
+    let (key, to) = ([2; 32], [5; 32]);
+    let of = |x: [u8; 32]| short(&{ let mut d = [0; 50]; d[..32].copy_from_slice(&x); d });
+    let whole = json!({ "escape": { "key": hex(&key), "to": hex(&to) } });
+    let r = review(&whole);
+    assert_eq!(digest(&sign(&whole, &r["shown"]).unwrap()), hex(&wide(&consent(&[8; 32], &of(key), &to))));
+    let update = |from: u64, after: u64| json!({ "release": { "key": hex(&key), "to": hex(&to), "from": from.to_string(), "after": after.to_string() } });
+    let u = update(10, 5010);
+    let r = review(&u);
+    assert!(text_of(&r).contains("0.000005 SOL"), "{}", text_of(&r));
+    assert_eq!(digest(&sign(&u, &r["shown"]).unwrap()), hex(&wide(&release(&[8; 32], &of(key), &to, 10, 5010))));
+    assert_ne!(review(&update(11, 5011))["shown"], r["shown"]);
+    for (from, after) in [(10, 10), (10, 9)] {
+        assert!(review(&update(from, after))["refused"].is_string());
+    }
+}
+
 #[test]
 fn a_locked_wallet_signs_nothing() {
     let g = leg(&me());

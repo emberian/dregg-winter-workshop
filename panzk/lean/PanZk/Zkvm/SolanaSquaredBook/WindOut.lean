@@ -1,17 +1,29 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.Liveness
+import PanZk.Zkvm.SolanaSquaredBook.L1Vault
 
 /-!
 # The end of a vault whose committee is gone
 
 The L1 vault as a machine (`Vault`, `Moves`), its frozen part included: `bridge.rs`'s deposit, settlement, claim, `WIND_OUT`, `RECLAIM`
-and `ESCAPE`, by their checks. An escape shows a path from the settled root to a record (`Opens`); the machine is given no ledger.
+and `ESCAPE`, by their checks. An escape shows a path from the settled root to a record (`Opens`) and what gives its lamports to somebody
+(`Takes`); the machine is given no ledger.
 
 * `windout_solvent`: in any reachable frozen vault the lamports are at least the deposits no batch took and nobody reclaimed, the
-  settled exits nobody claimed, and the lamports of every account of the settled ledger that has not left, together.
-* `windout_no_double_claim`: nothing is paid twice, and no deposit that a batch took is reclaimed.
+  settled exits nobody claimed, and what every account of the settled ledger still has, together.
+* `windout_no_double_claim`, `escapes_within`: nothing is paid twice, no deposit that a batch took is reclaimed, and no account is paid
+  more than it had.
 * `no_permanent_lock_under_dead_committee`: when the slots are over the vault can be frozen, and from then on each of the three can be
   paid, whatever else was paid before. No move after the last settlement has a signature of the committee or the operator among its checks.
+* `who_could_move_it_can_leave`: **a freeze takes no account from its holder.** If L1 would have accepted a leg that takes lamports out of an account
+  (`l1Backend`), the holder of the same key has at least as many out of the frozen vault. An account without a floor leaves whole. One
+  whose floor is a program leaves whole when the program runs on its state, as a leg does. A treasury is paid by updates of its circuit, one after
+  another, so its floor holds to the end (`frozen_treasury_keeps_its_floor`), and it always has a next one (`treasury_has_a_next_update`).
+* `unread_key_never_moves`: an account under a key L1 does not read (a post-quantum wallet's, a pool's, a child ledger's) has no way out of a
+  frozen vault. No leg of it settles in the live one either, so its lamports are out of reach from the day they come.
+
+Two things may stay behind. A treasury keeps what is less than any update of its circuit releases. And a Solana account is paid at its own address:
+where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed.
 
 The ledger `s` is the one under the vault's root, and `Under` says what the last settlement left true of it: its vault is what batches
 took in less what they paid out, and backs what it holds (`backed_stays`, `l1_claims_chain_settles`). Whoever escapes needs the records and
@@ -99,7 +111,7 @@ structure Vault where
   frozen : Bool
   claimed : List Nat
   reclaimed : List Nat
-  /-- The places of the ledger that left, and with how much. -/
+  /-- What was paid to accounts of the ledger: the place of each, and lamports. -/
   escaped : List (Nat × Nat)
   lamports : Nat
 
@@ -112,10 +124,49 @@ def lamportsOf : List Dg → Nat
   | [_, _, m, _, _, pt] => if m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64 then m.b.toNat else if m.a = tagPlain ∨ m.a = tagFloor then (if pt.a = 0#64 then 0 else pt.b.toNat) else 0
   | _ => 0
 
-/-- `to` may have the lamports of the record: it is a Solana account's own address, or the holder of the account's key signed for it. -/
-def May (signs : Dg → Dg → Dg → Prop) (to : Dg) : List Dg → Prop
-  | [k, x, m, _, _, _] => if m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64 then to = k else signs x k to
-  | _ => False
+/-- The one-time key that signs where an account goes: the last (`ledger_run::LAST_KEY`). -/
+def lastKey : Nat := 2 ^ keyDepth - 1
+
+/-- What the holder of the account at `k` signs to have its lamports at `to` when `vault` is frozen (`wind_out::consent`). -/
+def consentFor (H : Comp) (vault k to : Dg) : Dg := chain H [vault, k, to, ⟨10#64, 0#64, 0#64, 0#64⟩]
+
+/-- What the owner of a treasury signs to have `to` paid what its count gains from `i` to `o` (`wind_out::release`). -/
+def releaseTo (H : Comp) (vault k to : Dg) (i o : Nat) : Dg := chain H [vault, k, to, ⟨11#64, w64 i, w64 o, 0#64⟩]
+
+/-- A record of an account of a key. -/
+def Keyed (m : Dg) : Prop := m.a = tagPlain ∨ m.a = tagFloor
+
+/-- `to` may have `n` lamports of the account with the record `R`, of which `paid` have left: it is a Solana account's own address, or L1
+saw `p` (`bridge.rs`'s `escape`). A treasury's updates go on from the count in its record and what it was paid since. -/
+inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : List Dg → Nat → Option (Seen M) → Dg → Nat → Prop where
+  | itself (k x m a b c : Dg) (paid : Nat) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) :
+      Takes H Q N vault [k, x, m, a, b, c] paid none k (lamportsOf [k, x, m, a, b, c])
+  | oneTime (k x m fl cm pt to : Dg) (paid : Nat) (ps : List (Dg × Dg)) (path : List Dg) (tag : Keyed m)
+      (sig : SigOk H Q x lastKey (consentFor H vault k to) ps path) :
+      Takes H Q N vault [k, x, m, fl, cm, pt] paid (some (.oneTime ps path)) to (lamportsOf [k, x, m, fl, cm, pt])
+  | signer (k m fl cm pt to : Dg) (paid : Nat) (pk : Digest) (tag : Keyed m) (made : N.made (.signer pk) = true)
+      (signed : N.signs pk (wide (consentFor H vault k to)) = true) :
+      Takes H Q N vault [k, N.vk (.signer pk), m, fl, cm, pt] paid (some (.signer pk)) to (lamportsOf [k, N.vk (.signer pk), m, fl, cm, pt])
+  /-- Without a floor the owner could give the account any key, so its program is not run. -/
+  | owner (k m fl cm pt to : Dg) (paid : Nat) (prog : Dg) (circuit owner : Digest) (i o : Nat) (tag : m.a = tagPlain)
+      (made : N.made (.program prog circuit owner) = true) (signed : N.signs owner (wide (consentFor H vault k to)) = true) :
+      Takes H Q N vault [k, N.vk (.program prog circuit owner), m, fl, cm, pt] paid (some (.program prog circuit owner i o)) to
+        (lamportsOf [k, N.vk (.program prog circuit owner), m, fl, cm, pt])
+  | runs (k m fl pt to : Dg) (paid : Nat) (prog : Dg) (circuit owner : Digest) (i o : Nat) (tag : m.a = tagFloor)
+      (made : N.made (.program prog circuit owner) = true) (run : N.runs prog i = some o)
+      (signed : N.signs owner (wide (consentFor H vault k to)) = true) :
+      Takes H Q N vault [k, N.vk (.program prog circuit owner), m, fl, N.cell i, pt] paid (some (.program prog circuit owner i o)) to
+        (lamportsOf [k, N.vk (.program prog circuit owner), m, fl, N.cell i, pt])
+  | treasury (k m fl pt to : Dg) (paid : Nat) (floor : Dg) (circuit owner : Digest) (c n : Nat) (ws : List (List Nat × Nat)) (tag : Keyed m)
+      (made : N.made (.vault floor circuit owner) = true) (sat : N.satisfied circuit (c + paid) (c + paid + n) ws = true)
+      (signed : N.signs owner (wide (releaseTo H vault k to (c + paid) (c + paid + n))) = true) :
+      Takes H Q N vault [k, N.vk (.vault floor circuit owner), m, fl, N.cell c, pt] paid
+        (some (.vault floor circuit owner (c + paid) (c + paid + n) ws)) to n
+
+/-- What left the place `i`. -/
+def out : List (Nat × Nat) → Nat → Nat
+  | [], _ => 0
+  | e :: m, i => (if e.1 = i then e.2 else 0) + out m i
 
 /-- `R` is a record under `root`, at the place `i`: the hashes `Escape::read` makes. -/
 def Opens (H : Comp) (Q : Asked) (root : Dg) (i : Nat) (R : List Dg) : Prop :=
@@ -124,29 +175,30 @@ def Opens (H : Comp) (Q : Asked) (root : Dg) (i : Nat) (R : List Dg) : Prop :=
     ChainIn H Q Dg.zero [acc, done, x] ∧ ChainIn H Q Dg.zero [chain H [acc, done, x], reg, y] ∧ root = chain H [chain H [acc, done, x], reg, y]
 
 /-- One instruction in slot `now`, with whom it pays. -/
-inductive Moves (H : Comp) (Q : Asked) (signs : Dg → Dg → Dg → Prop) (now : Nat) : Vault → List (Dg × Nat) → Vault → Prop where
+inductive Moves {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Vault → List (Dg × Nat) → Vault → Prop where
   | deposit (v : Vault) (back : Dg) (n : Nat) (live : v.frozen = false) :
-      Moves H Q signs now v [] { v with deposits := v.deposits ++ [(back, n)], lamports := v.lamports + n }
+      Moves H Q N vault now v [] { v with deposits := v.deposits ++ [(back, n)], lamports := v.lamports + n }
   /-- A batch. What else a settlement asks, a quorum and a proof, is `l1_claims_chain_settles`'. -/
   | settle (v : Vault) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) (live : v.frozen = false) (on : v.inbox ≤ inbox')
       (recorded : inbox' ≤ v.deposits.length) (covered : amt (v.exits ++ es) ≤ amt (v.deposits.take inbox')) :
-      Moves H Q signs now v [] { v with inbox := inbox', exits := v.exits ++ es, root := root', settledAt := now }
+      Moves H Q N vault now v [] { v with inbox := inbox', exits := v.exits ++ es, root := root', settledAt := now }
   | claim (v : Vault) (i : Nat) (to : Dg) (n : Nat) (is : v.exits[i]? = some (to, n)) (fresh : i ∉ v.claimed) (rich : n ≤ v.lamports) :
-      Moves H Q signs now v [(to, n)] { v with claimed := i :: v.claimed, lamports := v.lamports - n }
-  | windOut (v : Vault) (live : v.frozen = false) (late : v.settledAt + v.lease + v.wind < now) : Moves H Q signs now v [] { v with frozen := true }
+      Moves H Q N vault now v [(to, n)] { v with claimed := i :: v.claimed, lamports := v.lamports - n }
+  | windOut (v : Vault) (live : v.frozen = false) (late : v.settledAt + v.lease + v.wind < now) : Moves H Q N vault now v [] { v with frozen := true }
   | reclaim (v : Vault) (i : Nat) (to : Dg) (n : Nat) (frozen : v.frozen = true) (untaken : v.inbox ≤ i) (is : v.deposits[i]? = some (to, n))
       (fresh : i ∉ v.reclaimed) (rich : n ≤ v.lamports) :
-      Moves H Q signs now v [(to, n)] { v with reclaimed := i :: v.reclaimed, lamports := v.lamports - n }
-  | escape (v : Vault) (i : Nat) (to : Dg) (R : List Dg) (frozen : v.frozen = true) (opens : Opens H Q v.root i R) (may : May signs to R)
-      (some_ : 0 < lamportsOf R) (fresh : i ∉ v.escaped.map (·.1)) (within : v.left + lamportsOf R ≤ v.taken - amt v.exits) (rich : lamportsOf R ≤ v.lamports) :
-      Moves H Q signs now v [(to, lamportsOf R)] { v with escaped := (i, lamportsOf R) :: v.escaped, lamports := v.lamports - lamportsOf R }
+      Moves H Q N vault now v [(to, n)] { v with reclaimed := i :: v.reclaimed, lamports := v.lamports - n }
+  | escape (v : Vault) (i : Nat) (to : Dg) (R : List Dg) (p : Option (Seen M)) (n : Nat) (frozen : v.frozen = true) (opens : Opens H Q v.root i R)
+      (takes : Takes H Q N vault R (out v.escaped i) p to n) (some_ : 0 < n) (fits : out v.escaped i + n ≤ lamportsOf R)
+      (within : v.left + n ≤ v.taken - amt v.exits) (rich : n ≤ v.lamports) :
+      Moves H Q N vault now v [(to, n)] { v with escaped := (i, n) :: v.escaped, lamports := v.lamports - n }
 
 /-- A vault some instructions led to from an opened one. -/
-inductive Reached (H : Comp) (Q : Asked) (signs : Dg → Dg → Dg → Prop) : Vault → Prop where
-  | opened (root : Dg) (now lease wind : Nat) : Reached H Q signs ⟨[], 0, [], root, now, lease, wind, false, [], [], [], 0⟩
-  | then_ {v v' : Vault} {ps : List (Dg × Nat)} (now : Nat) (h : Reached H Q signs v) (m : Moves H Q signs now v ps v') : Reached H Q signs v'
+inductive Reached {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Vault → Prop where
+  | opened (root : Dg) (now lease wind : Nat) : Reached H Q N vault ⟨[], 0, [], root, now, lease, wind, false, [], [], [], 0⟩
+  | then_ {v v' : Vault} {ps : List (Dg × Nat)} (now : Nat) (h : Reached H Q N vault v) (m : Moves H Q N vault now v ps v') : Reached H Q N vault v'
 
-variable {signs : Dg → Dg → Dg → Prop}
+variable {M : Type} {N : Native M} {vault : Dg}
 
 /-- What every instruction keeps. -/
 structure Kept' (v : Vault) : Prop where
@@ -155,7 +207,7 @@ structure Kept' (v : Vault) : Prop where
   inbox : v.inbox ≤ v.deposits.length
   covered : amt v.exits + v.left ≤ v.taken
   live : v.frozen = false → v.reclaimed = [] ∧ v.escaped = []
-  once : v.claimed.Nodup ∧ v.reclaimed.Nodup ∧ (v.escaped.map (·.1)).Nodup
+  once : v.claimed.Nodup ∧ v.reclaimed.Nodup
   untaken : ∀ i ∈ v.reclaimed, v.inbox ≤ i
   exits : ∀ i ∈ v.claimed, i < v.exits.length
 
@@ -172,7 +224,7 @@ theorem gone_append {m : List Nat} (es : List (Dg × Nat)) : ∀ (l : List (Dg �
     simp only [List.cons_append, gone]
     rw [gone_append es l (i + 1) fun j q => by have := h j q; simp only [List.length_cons] at this; omega]
 
-theorem reached_kept {v : Vault} (h : Reached H Q signs v) : Kept' v := by
+theorem reached_kept {v : Vault} (h : Reached H Q N vault v) : Kept' v := by
   induction h with
   | opened root now lease wind => exact ⟨rfl, Nat.le_refl _, Nat.le_refl _, fun _ => ⟨rfl, rfl⟩, by simp, by simp, by simp⟩
   | @then_ v v' ps now _ m k =>
@@ -206,24 +258,24 @@ theorem reached_kept {v : Vault} (h : Reached H Q signs v) : Kept' v := by
       have hs := k.sum
       have g := gone_cons (m := v.reclaimed) fresh v.untaken v.inbox untaken (by
         rw [Vault.untaken, List.getElem?_drop, show v.inbox + (i - v.inbox) = i by omega]; exact is)
-      refine ⟨?_, k.inbox, k.covered, fun q => absurd (frozen.symm.trans q) (by decide), ⟨k.once.1, List.nodup_cons.2 ⟨fresh, k.once.2.1⟩, k.once.2.2⟩, fun j m => ?_, k.exits⟩
+      refine ⟨?_, k.inbox, k.covered, fun q => absurd (frozen.symm.trans q) (by decide), ⟨k.once.1, List.nodup_cons.2 ⟨fresh, k.once.2⟩⟩, fun j m => ?_, k.exits⟩
       · simp only [Vault.untaken, Vault.left] at hs g ⊢; omega
       · rcases List.mem_cons.1 m with rfl | m
         · exact untaken
         · exact k.untaken j m
-    | escape i to R frozen opens may some_ fresh within rich =>
+    | escape i to R p n frozen opens takes some_ fits within rich =>
       have hs := k.sum
-      refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), ⟨k.once.1, k.once.2.1, List.nodup_cons.2 ⟨fresh, k.once.2.2⟩⟩, k.untaken, k.exits⟩
+      refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), k.once, k.untaken, k.exits⟩
       · simp only [Vault.untaken, Vault.left, List.map_cons, List.sum_cons] at hs ⊢; omega
       · have := k.covered; simp only [Vault.taken, Vault.left, List.map_cons, List.sum_cons] at this within ⊢; omega
 
-/-- **Nothing is paid twice**, and no deposit that a batch took in is reclaimed: it is in the ledger's accounts. -/
-theorem windout_no_double_claim {v : Vault} (h : Reached H Q signs v) :
-    v.claimed.Nodup ∧ v.reclaimed.Nodup ∧ (v.escaped.map (·.1)).Nodup ∧ ∀ i ∈ v.reclaimed, v.inbox ≤ i :=
-  ⟨(reached_kept h).once.1, (reached_kept h).once.2.1, (reached_kept h).once.2.2, (reached_kept h).untaken⟩
+/-- **No exit and no deposit is paid twice**, and no deposit that a batch took in is reclaimed: it is in the ledger's accounts. -/
+theorem windout_no_double_claim {v : Vault} (h : Reached H Q N vault v) :
+    v.claimed.Nodup ∧ v.reclaimed.Nodup ∧ ∀ i ∈ v.reclaimed, v.inbox ≤ i :=
+  ⟨(reached_kept h).once.1, (reached_kept h).once.2, (reached_kept h).untaken⟩
 
 /-- **A freeze is for good**: every instruction leaves a frozen vault frozen, with its state, its deposits and its exits as they were. -/
-theorem frozen_for_good {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} (m : Moves H Q signs now v ps v') (f : v.frozen = true) :
+theorem frozen_for_good {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} (m : Moves H Q N vault now v ps v') (f : v.frozen = true) :
     v'.frozen = true ∧ v'.root = v.root ∧ v'.deposits = v.deposits ∧ v'.inbox = v.inbox ∧ v'.exits = v.exits := by
   cases m with
   | deposit _ _ live => rw [f] at live; cases live
@@ -257,47 +309,60 @@ theorem lamportsOf_enc {k : Key} {a : Account} (g : GoodAcc a) : lamportsOf (enc
     | one n h => simp [portW, net]; rw [lim_eq] at h; omega
     | two n b m h hb => simp [portW, net, hb]; rw [lim_eq] at h; omega
 
-/-- The lamports of the accounts at the marked places, and of the others. -/
-def leftOf : Ledger → List Nat → Nat
+/-- What left the accounts of a ledger, by the payments `m`; and what they still have. -/
+def outOf : Ledger → List (Nat × Nat) → Nat
   | [], _ => 0
-  | e :: l, m => (if slot e.1 ∈ m then lam e.2 else 0) + leftOf l m
+  | e :: l, m => out m (slot e.1) + outOf l m
 
-def stays : Ledger → List Nat → Nat
+def stays : Ledger → List (Nat × Nat) → Nat
   | [], _ => 0
-  | e :: l, m => (if slot e.1 ∈ m then 0 else lam e.2) + stays l m
+  | e :: l, m => (lam e.2 - out m (slot e.1)) + stays l m
 
-theorem leftOf_stays : ∀ {l : Ledger}, (∀ e ∈ l, GoodAcc e.2) → ∀ m : List Nat, ((leftOf l m + stays l m : Nat) : Int) = net (SolanaSquared.held l) native
+theorem outOf_stays {m : List (Nat × Nat)} : ∀ {l : Ledger}, (∀ e ∈ l, GoodAcc e.2) → (∀ e ∈ l, out m (slot e.1) ≤ lam e.2) →
+    ((outOf l m + stays l m : Nat) : Int) = net (SolanaSquared.held l) native
   | [], _, _ => rfl
-  | e :: l, g, m => by
-    have ih := leftOf_stays (fun x q => g x (List.mem_cons_of_mem _ q)) m
+  | e :: l, g, h => by
+    have ih := outOf_stays (fun x q => g x (List.mem_cons_of_mem _ q)) (fun x q => h x (List.mem_cons_of_mem _ q))
     have hl := lam_int (g e List.mem_cons_self)
+    have he := h e List.mem_cons_self
     show _ = net (e.2.holds ++ SolanaSquared.held l) native
     rw [net_append, ← ih, ← hl]
-    simp only [leftOf, stays]
-    split <;> omega
+    simp only [outOf, stays]
+    omega
 
-theorem leftOf_nil : ∀ l : Ledger, leftOf l [] = 0
+theorem outOf_nil : ∀ l : Ledger, outOf l [] = 0
   | [] => rfl
-  | e :: l => by simp [leftOf, leftOf_nil l]
+  | e :: l => by simp [outOf, out, outOf_nil l]
 
-theorem leftOf_other {i : Nat} {m : List Nat} : ∀ {l : Ledger}, (∀ e ∈ l, slot e.1 ≠ i) → leftOf l (i :: m) = leftOf l m
+theorem outOf_other {i n : Nat} {m : List (Nat × Nat)} : ∀ {l : Ledger}, (∀ e ∈ l, slot e.1 ≠ i) → outOf l ((i, n) :: m) = outOf l m
   | [], _ => rfl
-  | e :: l, h => by simp only [leftOf, List.mem_cons, h e List.mem_cons_self, false_or, leftOf_other fun x q => h x (List.mem_cons_of_mem _ q)]
+  | e :: l, h => by
+    simp only [outOf, out, (h e List.mem_cons_self).symm, ite_false, Nat.zero_add, outOf_other fun x q => h x (List.mem_cons_of_mem _ q)]
 
-/-- One more account leaves: no two have a place. -/
-theorem leftOf_cons {e : Key × Account} {m : List Nat} (fresh : slot e.1 ∉ m) : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → e ∈ l →
-    leftOf l (slot e.1 :: m) = leftOf l m + lam e.2
+/-- One more payment to an account: no two have a place. -/
+theorem outOf_cons {e : Key × Account} {n : Nat} {m : List (Nat × Nat)} : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → e ∈ l →
+    outOf l ((slot e.1, n) :: m) = outOf l m + n
   | x :: l, p, q => by
     obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
     rcases List.mem_cons.1 q with rfl | q
-    · simp only [leftOf, List.mem_cons, true_or, ite_true, fresh, ite_false, leftOf_other fun y hy => (p₁ y hy).symm]; omega
-    · simp only [leftOf, List.mem_cons, p₁ e q, false_or, leftOf_cons fresh p₂ q]; omega
+    · simp only [outOf, out, ite_true, outOf_other fun y hy => (p₁ y hy).symm]; omega
+    · simp only [outOf, out, (p₁ e q).symm, ite_false, outOf_cons p₂ q]; omega
 
-theorem stays_ge {e : Key × Account} {m : List Nat} (fresh : slot e.1 ∉ m) : ∀ {l : Ledger}, e ∈ l → lam e.2 ≤ stays l m
+theorem stays_ge {e : Key × Account} {m : List (Nat × Nat)} : ∀ {l : Ledger}, e ∈ l → lam e.2 - out m (slot e.1) ≤ stays l m
   | x :: l, q => by
     rcases List.mem_cons.1 q with rfl | q
-    · simp only [stays, fresh, ite_false]; omega
-    · have := stays_ge fresh q; simp only [stays]; omega
+    · simp only [stays]; omega
+    · have := stays_ge (m := m) q; simp only [stays]; omega
+
+/-- No two accounts have a place. -/
+theorem one_at_place {e x : Key × Account} : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → x ∈ l → e ∈ l → slot x.1 = slot e.1 → x = e
+  | z :: l, q, hx, he, px => by
+    obtain ⟨q₁, q₂⟩ := List.pairwise_cons.1 q
+    rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 he with rfl | he'
+    · rfl
+    · exact absurd px (q₁ _ he')
+    · exact absurd px.symm (q₁ _ hx')
+    · exact one_at_place q₂ hx' he' px
 
 /-- What the last settlement left: `s` is the ledger under the vault's root, holds what its own vault backs, and that is what batches took in
 less what they paid out. -/
@@ -325,39 +390,49 @@ theorem opens_account (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under 
   obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh u.good.ledger.keys u.within.ledger.records leaf.symm
   exact ⟨_, mem_of_get_at gb, slot_wide k, eb⟩
 
-/-- What left is what the accounts at those places had. -/
-theorem left_is (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q signs v) : ∀ {s : L2State}, Under H Q v s → v.left = leftOf s.accounts (v.escaped.map (·.1)) := by
+/-- **What left the vault left its accounts, and none more than it had.** -/
+theorem left_is (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) : ∀ {s : L2State}, Under H Q v s →
+    v.left = outOf s.accounts v.escaped ∧ ∀ e ∈ s.accounts, out v.escaped (slot e.1) ≤ lam e.2 := by
   induction h with
-  | opened => intro s _; simp [Vault.left, leftOf_nil]
+  | opened => intro s _; simp [Vault.left, outOf_nil, out]
   | @then_ v v' ps now r m ih =>
     intro s u
     have k := reached_kept r
     cases m with
-    | deposit back n live => simp [Vault.left, (k.live live).2, leftOf_nil]
-    | settle _ _ _ live => simp [Vault.left, (k.live live).2, leftOf_nil]
-    | windOut live => simp [Vault.left, (k.live live).2, leftOf_nil]
+    | deposit back n live => simp [Vault.left, (k.live live).2, outOf_nil, out]
+    | settle _ _ _ live => simp [Vault.left, (k.live live).2, outOf_nil, out]
+    | windOut live => simp [Vault.left, (k.live live).2, outOf_nil, out]
     | claim => exact ih ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩
     | reclaim => exact ih ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩
-    | escape i to R frozen opens may some_ fresh within rich =>
+    | escape i to R p n frozen opens takes some_ fits within rich =>
       have u' : Under H Q v s := ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩
-      have l := ih u'
+      obtain ⟨l, b⟩ := ih u'
       obtain ⟨e, m, rfl, rfl⟩ := opens_account nb u' opens
-      have c := leftOf_cons fresh u.good.ledger.slots m
-      rw [lamportsOf_enc (u.good.ledger.accounts e m)]
-      simp only [Vault.left, List.map_cons, List.sum_cons] at l ⊢
-      omega
+      have c := outOf_cons (n := n) (m := v.escaped) u.good.ledger.slots m
+      rw [lamportsOf_enc (u.good.ledger.accounts e m)] at fits
+      refine ⟨?_, fun x hx => ?_⟩
+      · simp only [Vault.left, List.map_cons, List.sum_cons] at l ⊢; omega
+      · have hb := b x hx
+        by_cases q : slot e.1 = slot x.1
+        · obtain rfl := one_at_place u.good.ledger.slots m hx q
+          simp only [out, ite_true]; omega
+        · simp only [out, q, ite_false]; omega
+
+/-- **No account is paid more than it had.** -/
+theorem escapes_within (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) {s : L2State} (u : Under H Q v s) :
+    ∀ e ∈ s.accounts, out v.escaped (slot e.1) ≤ lam e.2 := (left_is nb h u).2
 
 /-- **A frozen vault pays everybody.** Its lamports are at least the deposits no batch took and nobody reclaimed, the settled exits
-nobody claimed, and the lamports of every account that has not left, all together. -/
-theorem windout_solvent {v : Vault} (h : Reached H Q signs v) {s : L2State} (u : Under H Q v s) :
-    Broken H Q ∨ still v.untaken v.inbox v.reclaimed + still v.exits 0 v.claimed + stays s.accounts (v.escaped.map (·.1)) ≤ v.lamports := by
+nobody claimed, and what every account still has, all together. -/
+theorem windout_solvent {v : Vault} (h : Reached H Q N vault v) {s : L2State} (u : Under H Q v s) :
+    Broken H Q ∨ still v.untaken v.inbox v.reclaimed + still v.exits 0 v.claimed + stays s.accounts v.escaped ≤ v.lamports := by
   by_cases nb : Broken H Q
   · exact .inl nb
   have k := reached_kept h
-  have l := left_is nb h u
+  obtain ⟨l, low⟩ := left_is nb h u
   have a := gone_still v.untaken v.inbox v.reclaimed
   have b := gone_still v.exits 0 v.claimed
-  have c := leftOf_stays u.good.ledger.accounts (v.escaped.map (·.1))
+  have c := outOf_stays u.good.ledger.accounts low
   have d := amt_take_drop v.deposits v.inbox
   have e := u.backed
   have f := u.vault
@@ -402,19 +477,7 @@ theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × 
     · rename_i x hx
       have mx := List.mem_of_find?_eq_some hx
       have px : slot x.1 = slot e.1 := by simpa using List.find?_some hx
-      have one : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → x ∈ l → e ∈ l → x = e := by
-        intro l
-        induction l with
-        | nil => intro _ hx; cases hx
-        | cons z l ih =>
-          intro q hx he
-          obtain ⟨q₁, q₂⟩ := List.pairwise_cons.1 q
-          rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 he with rfl | he'
-          · rfl
-          · exact absurd px (q₁ _ he')
-          · exact absurd px.symm (q₁ _ hx')
-          · exact ih q₂ hx' he'
-      rw [one u.good.ledger.slots mx m]
+      rw [one_at_place u.good.ledger.slots mx m px]
     · rename_i hx
       exact absurd (List.find?_eq_none.1 hx e m) (by simp)
   rw [leaf] at p
@@ -433,59 +496,268 @@ theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × 
 
 /-- **A dead committee locks nothing.** Once the lease and the slots past it are over with no batch settled, anybody freezes the vault. And in
 a frozen vault, whatever left it before: each deposit no batch took goes back, each settled exit is claimed, and each account of the
-ledger with lamports leaves with all of them for wherever its holder may send them. None of these moves asks the committee or the operator. -/
-theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q signs v) (now : Nat) :
-    (v.frozen = false → v.settledAt + v.lease + v.wind < now → Moves H Q signs now v [] { v with frozen := true }) ∧
+ledger pays whatever its holder may take of what it still has. None of these moves asks the committee or the operator. -/
+theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (now : Nat) :
+    (v.frozen = false → v.settledAt + v.lease + v.wind < now → Moves H Q N vault now v [] { v with frozen := true }) ∧
     (v.frozen = true → ∀ {s : L2State}, Under H Q v s →
-      (∀ i to n, v.inbox ≤ i → v.deposits[i]? = some (to, n) → i ∉ v.reclaimed → ∃ v', Moves H Q signs now v [(to, n)] v') ∧
-      (∀ i to n, v.exits[i]? = some (to, n) → i ∉ v.claimed → ∃ v', Moves H Q signs now v [(to, n)] v') ∧
-      (∀ e ∈ s.accounts, ∀ to, May signs to (enc e.1 e.2) → 0 < lam e.2 → slot e.1 ∉ v.escaped.map (·.1) → ∃ v', Moves H Q signs now v [(to, lam e.2)] v')) := by
+      (∀ i to n, v.inbox ≤ i → v.deposits[i]? = some (to, n) → i ∉ v.reclaimed → ∃ v', Moves H Q N vault now v [(to, n)] v') ∧
+      (∀ i to n, v.exits[i]? = some (to, n) → i ∉ v.claimed → ∃ v', Moves H Q N vault now v [(to, n)] v') ∧
+      (∀ e ∈ s.accounts, ∀ p to n, Takes H Q N vault (enc e.1 e.2) (out v.escaped (slot e.1)) p to n → 0 < n → out v.escaped (slot e.1) + n ≤ lam e.2 →
+        ∃ v', Moves H Q N vault now v [(to, n)] v')) := by
   refine ⟨fun live late => .windOut v live late, fun f s u => ?_⟩
   have sol := (windout_solvent h u).resolve_left nb
-  refine ⟨fun i to n un is fresh => ?_, fun i to n is fresh => ?_, fun e m to may pos fresh => ?_⟩
+  refine ⟨fun i to n un is fresh => ?_, fun i to n is fresh => ?_, fun e m p to n takes pos fits => ?_⟩
   · have := still_ge fresh v.untaken v.inbox un (by rw [Vault.untaken, List.getElem?_drop, show v.inbox + (i - v.inbox) = i by omega]; exact is)
     exact ⟨_, .reclaim v i to n f un is fresh (by omega)⟩
   · have := still_ge fresh v.exits 0 (Nat.zero_le _) (by simpa using is)
     exact ⟨_, .claim v i to n is fresh (by omega)⟩
   · have g := u.good.ledger.accounts e m
-    have here := stays_ge fresh m
-    have l := left_is nb h u
-    have c := leftOf_stays u.good.ledger.accounts (v.escaped.map (·.1))
+    have here := stays_ge (m := v.escaped) m
+    obtain ⟨l, low⟩ := left_is nb h u
+    have c := outOf_stays u.good.ledger.accounts low
     have b := u.backed
     have w := u.vault
     unfold Backed supply at b
     simp only [ite_true] at b
-    rw [← lamportsOf_enc (k := e.1) g] at pos here ⊢
-    exact ⟨_, .escape v (slot e.1) to (enc e.1 e.2) f (account_opens u m) may pos fresh (by omega) (by omega)⟩
+    exact ⟨_, .escape v (slot e.1) to (enc e.1 e.2) p n f (account_opens u m) takes pos (by rw [lamportsOf_enc g]; exact fits) (by omega) (by omega)⟩
+
+/-! ## A freeze takes no account from its holder -/
+
+/-- The holder of the key L1 saw in `p` signs for `to`: the consent, or for a treasury this update of it. -/
+def Agrees (H : Comp) (Q : Asked) (N : Native M) (vault k x to : Dg) : Seen M → Prop
+  | .signer pk => N.signs pk (wide (consentFor H vault k to)) = true
+  | .program _ _ owner _ _ => N.signs owner (wide (consentFor H vault k to)) = true
+  | .vault _ _ owner i o _ => N.signs owner (wide (releaseTo H vault k to i o)) = true
+  | .oneTime _ _ => ∃ ps path, SigOk H Q x lastKey (consentFor H vault k to) ps path
+  | .tx _ => False
+
+theorem keyed_vk (k : Key) (v : VkAccount) : ∃ m fl pt, enc k (.vk v) = [nar k, nar v.vk, m, fl, nar v.commitment, pt] ∧ Keyed m ∧
+    (m.a = tagPlain ∨ m.a = tagFloor) := by
+  refine ⟨_, _, _, rfl, ?_, ?_⟩ <;> cases v.floor <;> simp [Keyed]
+
+/-- **Whoever could take lamports out of an account by a leg can take as many out of the frozen vault**, by the same key. `p` is the evidence with
+which L1 would have accepted the leg `st` from the account's settled state. Nothing is asked of the committee, and nothing of the holder but
+the key and, for an account with a floor, the same run of its program or the same update of its circuit. -/
+theorem taken_as_by_a_leg {inst : Dg} {k : Key} {v : VkAccount} (gv : GoodVk v) {st : LegStatement} {p : Seen M}
+    (leg : (l1Backend H Q N inst).leg v.vk st p = true) (from_ : st.before = v.commitment) (outward : net (ofDeltas st.deltas) native < 0)
+    (rich : -net (ofDeltas st.deltas) native ≤ lam (.vk v)) {to : Dg} (agrees : Agrees H Q N vault (nar k) (nar v.vk) to p) :
+    ∃ p' n, Takes H Q N vault (enc k (.vk v)) 0 p' to n ∧ 0 < n ∧ n ≤ lam (.vk v) ∧ -net (ofDeltas st.deltas) native ≤ n := by
+  obtain ⟨m, fl, pt, e, keyed, tag⟩ := keyed_vk k v
+  have all : lamportsOf (enc k (.vk v)) = lam (.vk v) := lamportsOf_enc (.vk v gv)
+  have pos : 0 < lam (.vk v) := by omega
+  simp only [l1Backend, decide_eq_true_eq] at leg
+  obtain ⟨tx, key, com, d0, a, d1, before, x, nonce, slot, ev, rfl, h⟩ := leg
+  have ex : nar v.vk = x := by rw [ev, nar_wide]
+  have eb : nar v.commitment = before := by rw [← from_]; exact nar_wide _
+  rw [e, ex, eb] at all ⊢
+  rw [ex] at agrees
+  cases p with
+  | signer pk =>
+    obtain ⟨made, rfl, _⟩ := h
+    exact ⟨_, _, .signer _ _ _ _ _ to 0 pk keyed made agrees, by omega, by omega, by omega⟩
+  | oneTime ps path =>
+    obtain ⟨ps', path', sig⟩ := agrees
+    exact ⟨_, _, .oneTime _ _ _ _ _ _ to 0 ps' path' keyed sig, by omega, by omega, by omega⟩
+  | program prog circuit owner i o =>
+    obtain ⟨made, rfl, run, rfl, _, _⟩ := h
+    rcases tag with plain | floored
+    · exact ⟨_, _, .owner _ _ _ _ _ to 0 prog circuit owner i o plain made agrees, by omega, by omega, by omega⟩
+    · exact ⟨_, _, .runs _ _ _ _ to 0 prog circuit owner i o floored made run agrees, by omega, by omega, by omega⟩
+  | vault floor circuit owner i o ws =>
+    obtain ⟨made, rfl, sat, rfl, rfl, ⟨rfl, rfl, moved⟩, _⟩ := h
+    have q : net (ofDeltas (legSt tx key (N.cell o) d0 0#64 0#64 (N.cell i) nonce slot).deltas) native = d0.toInt := by
+      simp [legSt, deltasOf, ofDeltas, net]
+    rw [q] at outward rich ⊢
+    obtain ⟨n, rfl⟩ : ∃ n, o = i + n := ⟨o - i, by omega⟩
+    exact ⟨_, n, .treasury _ _ _ _ to 0 floor circuit owner i n ws keyed made (by simpa using sat) (by simpa [Agrees] using agrees),
+      by omega, by omega, by omega⟩
+  | tx m => exact absurd h id
+
+/-- **A freeze takes no account from its holder**: in a frozen vault that has paid an account nothing yet, whoever could have moved lamports out of
+it by a leg on L1 is paid at least as many. -/
+theorem who_could_move_it_can_leave (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (now : Nat) (f : v.frozen = true) {s : L2State}
+    (u : Under H Q v s) {inst : Dg} {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) (whole : out v.escaped (slot k) = 0)
+    {st : LegStatement} {p : Seen M} (leg : (l1Backend H Q N inst).leg w.vk st p = true) (from_ : st.before = w.commitment)
+    (outward : net (ofDeltas st.deltas) native < 0) (rich : -net (ofDeltas st.deltas) native ≤ lam (.vk w)) {to : Dg}
+    (agrees : Agrees H Q N vault (nar k) (nar w.vk) to p) :
+    ∃ v' n, Moves H Q N vault now v [(to, n)] v' ∧ -net (ofDeltas st.deltas) native ≤ n := by
+  have gv : GoodVk w := by have g := u.good.ledger.accounts _ here; cases g; assumption
+  obtain ⟨p', n, takes, pos, fits, le⟩ := taken_as_by_a_leg gv leg from_ outward rich agrees
+  obtain ⟨v', m⟩ := ((no_permanent_lock_under_dead_committee nb h now).2 f u).2.2 _ here p' to n (by rw [whole]; exact takes) pos (by
+    show out v.escaped (slot k) + n ≤ lam (.vk w); rw [whole]; omega)
+  exact ⟨v', n, m, le⟩
+
+/-- **A key L1 does not read never moved its account.** Where the key of an account is no key L1 makes and signs nothing as a tree of one-time
+keys, the frozen vault pays it to nobody, and the live one accepts no leg of it: the freeze is not what locks it. -/
+theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : ∀ q, N.made q = true → nar v.vk ≠ N.vk q)
+    (tree : ∀ i m ps path, ¬ SigOk H Q (nar v.vk) i m ps path) :
+    (∀ st p, (l1Backend H Q N inst).leg v.vk st p = false) ∧ ∀ paid p to n, ¬ Takes H Q N vault (enc k (.vk v)) paid p to n := by
+  refine ⟨fun st p => ?_, fun paid p to n t => ?_⟩
+  · refine Bool.eq_false_iff.2 fun h => ?_
+    simp only [l1Backend, decide_eq_true_eq] at h
+    obtain ⟨tx, key, com, d0, a, d1, before, x, nonce, slot, ev, _, h⟩ := h
+    have ex : nar v.vk = x := by rw [ev, nar_wide]
+    subst ex
+    cases p with
+    | signer pk => exact none_ _ h.1 h.2.1
+    | program => exact none_ _ h.1 h.2.1
+    | vault => exact none_ _ h.1 h.2.1
+    | oneTime ps path => exact tree _ _ _ _ h
+    | tx m => exact h
+  · obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk k v
+    rw [e] at t
+    generalize ex : nar v.vk = x at t none_ tree
+    generalize nar v.commitment = cm at t
+    cases t with
+    | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
+    | oneTime _ _ _ _ _ _ _ _ ps path _ sig => exact tree _ _ _ _ sig
+    | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
+    | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
+    | runs _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
+    | treasury _ _ _ _ _ _ f c o _ _ _ _ made => exact none_ _ made rfl
+
+/-! ## A treasury to its end -/
+
+open PanZk.ZkLean.VkRefinement (CircuitDesc Gates Gate Wire CircuitSat rowsSat gatesSat gateSat wireVal)
+open PanZk.ZkLean.VaultFloor (FloorSpec VaultAdmits allows_iff add_eq mul_eq)
+
+/-- **The floor of a treasury outlives its committee.** What the frozen vault pays out of an account under a treasury's key is an update of the key's circuit
+from the count reached so far, so no more than the floor lets one update release, whatever the owner signs. -/
+theorem frozen_treasury_keeps_its_floor {circuitAt : Digest → CircuitDesc} {floorAt : Dg → FloorSpec} {read : Digest → Nat}
+    (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c owner : Digest} (made : N.made (.vault f c owner) = true) (adm : N.admitted f c = true)
+    {unit count : Nat} (ef : floorAt f = .mk unit count) {k m fl cm pt to : Dg} (keyed : Keyed m) {paid n : Nat} {p : Option (Seen M)}
+    (t : Takes H Q N vault [k, N.vk (.vault f c owner), m, fl, cm, pt] paid p to n) :
+    n ≤ unit * count ∧ ∃ i wit, cm = N.cell i ∧ CircuitSat (circuitAt c) (i + paid) (i + paid + n) wit := by
+  generalize ex : N.vk (.vault f c owner) = x at t
+  cases t with
+  | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
+  | oneTime _ _ _ _ _ _ _ _ ps path _ sig => subst ex; exact absurd sig (S.trees made)
+  | signer _ _ _ _ _ _ _ pk _ made' => exact absurd (S.keys made made' ex) (by simp)
+  | owner _ _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
+  | runs _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
+  | treasury _ _ _ _ _ _ f' c' o' i _ ws _ made' sat =>
+    obtain ⟨rfl, rfl, rfl⟩ := KeyOf.vault.inj (S.keys made made' ex)
+    obtain ⟨wit, sat⟩ := evalCircuit_sat (S.evaluates sat).1
+    have safe := S.checked adm
+    rw [ef] at safe
+    exact ⟨by have := (allows_iff.1 (safe.1 _ _ wit sat)).2; omega, i, wit, rfl, sat⟩
+
+/-- One more than the private wires of some gates. -/
+def wiresOf : Gates → Nat
+  | .nil => 0
+  | .cons (.mul a b c) gs | .cons (.add a b c) gs => max (max (top a) (max (top b) (top c))) (wiresOf gs)
+where
+  top : Wire → Nat
+    | .wit k => k + 1
+    | _ => 0
+
+theorem wireAt_range {i o b : Nat} {w : Nat → Nat} {x : Wire} (h : wiresOf.top x ≤ b) :
+    wireAt i o ((List.range b).map w) x = wireVal i o w x := by
+  cases x with
+  | wit k =>
+    have h : k < b := h
+    show ((List.range b).map w).getD k 0 = w k
+    simp [List.getD, h]
+  | _ => rfl
+
+theorem gatesOk_of_sat {i o b : Nat} {w : Nat → Nat} : ∀ {gs : Gates}, wiresOf gs ≤ b → gatesSat i o w gs → gatesOk i o ((List.range b).map w) gs = true
+  | .nil, _, _ => rfl
+  | .cons (.mul x y z) gs, h, s => by
+    simp only [wiresOf] at h
+    have s₁ : PanZk.ZkLean.VkRefinement.mul (wireVal i o w x) (wireVal i o w y) = wireVal i o w z := s.1
+    rw [mul_eq] at s₁
+    simp only [gatesOk, gateOk, Bool.and_eq_true, beq_iff_eq]
+    exact ⟨by rw [wireAt_range (by omega), wireAt_range (by omega), wireAt_range (by omega)]; exact s₁, gatesOk_of_sat (by omega) s.2⟩
+  | .cons (.add x y z) gs, h, s => by
+    simp only [wiresOf] at h
+    have s₁ : PanZk.ZkLean.VkRefinement.add (wireVal i o w x) (wireVal i o w y) = wireVal i o w z := s.1
+    rw [add_eq] at s₁
+    simp only [gatesOk, gateOk, Bool.and_eq_true, beq_iff_eq]
+    exact ⟨by rw [wireAt_range (by omega), wireAt_range (by omega), wireAt_range (by omega)]; exact s₁, gatesOk_of_sat (by omega) s.2⟩
+
+theorem rowsOk_append {gs : Gates} {w : List Nat} {m o : Nat} (last : gatesOk m o w gs = true) : ∀ {rs : List (List Nat × Nat)} {i : Nat},
+    rowsOk gs rs i m = true → rowsOk gs (rs ++ [(w, o)]) i o = true
+  | [], i, h => by
+    obtain rfl : i = m := by simpa [rowsOk] using h
+    simp [rowsOk, last]
+  | (w', m') :: rs, i, h => by
+    simp only [rowsOk, List.cons_append, Bool.and_eq_true] at h ⊢
+    exact ⟨h.1, rowsOk_append last h.2⟩
+
+theorem rowsOk_of_sat {gs : Gates} {w : Nat → Nat → Nat} {i : Nat} : ∀ {n o : Nat}, rowsSat gs w n i o →
+    ∃ rs : List (List Nat × Nat), rs.length = n ∧ rowsOk gs rs i o = true
+  | 0, o, h => ⟨[], rfl, by have h : i = o := h; simp [rowsOk, h]⟩
+  | n + 1, o, h => by
+    obtain ⟨m, before, last⟩ := h
+    obtain ⟨rs, len, ok⟩ := rowsOk_of_sat before
+    exact ⟨rs ++ [(_, o)], by simp [len], rowsOk_append (gatesOk_of_sat (Nat.le_refl _) last) ok⟩
+
+/-- **Whatever satisfies a circuit, L1 can be shown**: the converse of `evalCircuit_sat`. -/
+theorem evalCircuit_of_sat {c : CircuitDesc} {i o : Nat} {wit : Nat → Nat → Nat} (h : CircuitSat c i o wit) : ∃ rs, evalCircuit c i o rs = true := by
+  cases c with
+  | mk rows gs =>
+    obtain ⟨rs, len, ok⟩ := rowsOk_of_sat (show rowsSat gs wit rows i o from h)
+    exact ⟨rs, by simp [evalCircuit, len, ok]⟩
+
+/-- **A treasury has a next update, from every count**: one that releases a lamport or more, and no more than its floor lets go. So it goes on
+until it has less than that left. -/
+theorem treasury_has_a_next_update {unit count : Nat} {c : CircuitDesc} (adm : VaultAdmits (.mk (.mk unit count) c)) (released : Nat) :
+    ∃ n rs, 0 < n ∧ n ≤ unit * count ∧ evalCircuit c released (released + n) rs = true := by
+  obtain ⟨o, wit, sat, more, cap⟩ := Vault.admitted_can_pay adm released
+  obtain ⟨n, rfl⟩ : ∃ n, o = released + n := ⟨o - released, by omega⟩
+  obtain ⟨rs, h⟩ := evalCircuit_of_sat sat
+  exact ⟨n, rs, by omega, by omega, h⟩
+
+/-- A treasury with 50 lamports that released 10 is paid 3, by one update of its circuit: `3 * 1 = w0`, `inp + w0 = out`. -/
+example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
+    let N : Native Unit := ⟨fun _ _ => true, fun _ => Dg.zero, fun _ => true, fun _ _ => none,
+      fun _ i o ws => evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) i o ws,
+      fun _ _ => true, fun n => ⟨w64 n, 0#64, 0#64, 0#64⟩, fun _ => 0, fun _ => none⟩
+    ∃ p, Takes H Q N vault [k, N.vk (.vault f c o), ⟨tagFloor, 0#64, 0#64, 0#64⟩, fl, N.cell 10, ⟨1#64, 50#64, 0#64, 0#64⟩] 0 p to 3 :=
+  ⟨_, .treasury _ _ _ _ _ 0 f c o 10 3 [([3], 13)] (.inr rfl) rfl
+    (show evalCircuit (.mk 1 (.cons (.mul (.lit 3) (.lit 1) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil))) 10 13 [([3], 13)] = true by decide) rfl⟩
 
 /-! ## What the vault refuses -/
 
 /-- **No freeze before its time.** -/
 #tooth tooth_no_early_freeze : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)}, now ≤ v.settledAt + v.lease + v.wind → v.frozen = false →
-    Moves H Q signs now v ps v' → v'.frozen = false := by
+    Moves H Q N vault now v ps v' → v'.frozen = false := by
   intro now v v' ps early live m
   cases m with
   | windOut _ late => omega
   | reclaim _ _ _ f => rw [live] at f; cases f
-  | escape _ _ _ f => rw [live] at f; cases f
+  | escape _ _ _ _ _ f => rw [live] at f; cases f
   | deposit => exact live
   | settle => exact live
   | claim => exact live
 
-/-- **An account leaves once**: with its place marked, no instruction marks it again, so none pays it. -/
-#tooth tooth_double_escape : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} {i n : Nat}, i ∈ v.escaped.map (·.1) → Moves H Q signs now v ps v' →
-    v'.escaped ≠ (i, n) :: v.escaped := by
-  intro now v v' ps i n there m
+/-- **An account that was paid all it had is paid no more.** -/
+#tooth tooth_double_escape : ¬ Broken H Q → ∀ {now : Nat} {v v' : Vault} {s : L2State} {ps : List (Dg × Nat)}, Under H Q v s → ∀ {e : Key × Account} {n : Nat},
+    e ∈ s.accounts → out v.escaped (slot e.1) = lam e.2 → Moves H Q N vault now v ps v' → v'.escaped ≠ (slot e.1, n) :: v.escaped := by
+  intro nb now v v' s ps u e n here gone_ m
   have self : ∀ {α : Type} (x : α) (l : List α), l ≠ x :: l := fun x l e => by have := congrArg List.length e; simp at this
   cases m with
-  | escape j _ _ _ _ _ _ fresh =>
-    intro e
-    have := congrArg Prod.fst (List.cons.inj e).1
-    simp only at this; subst this; exact fresh there
+  | escape j _ R _ n' _ opens _ some_ fits =>
+    intro q
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (List.cons.inj q).1
+    obtain ⟨x, hx, ps, rfl⟩ := opens_account nb u opens
+    obtain rfl := one_at_place u.good.ledger.slots hx here ps
+    rw [lamportsOf_enc (u.good.ledger.accounts _ hx)] at fits
+    omega
   | _ => exact self _ _
 
+/-- **An owner's signature does not empty a treasury.** The consent with which an account without a floor leaves whole moves nothing of an account under a
+treasury's key: with lamports beyond what the floor lets one update release, no evidence takes them all. -/
+#tooth tooth_an_owner_does_not_empty_a_treasury : ∀ {circuitAt : Digest → CircuitDesc} {floorAt : Dg → FloorSpec} {read : Digest → Nat},
+    Sight H Q N circuitAt floorAt read → ∀ {f : Dg} {c owner : Digest}, N.made (.vault f c owner) = true → N.admitted f c = true →
+    ∀ {unit count : Nat}, floorAt f = .mk unit count → ∀ {k m fl cm pt to : Dg}, Keyed m →
+    unit * count < lamportsOf [k, N.vk (.vault f c owner), m, fl, cm, pt] → ∀ p paid,
+    ¬ Takes H Q N vault [k, N.vk (.vault f c owner), m, fl, cm, pt] paid p to (lamportsOf [k, N.vk (.vault f c owner), m, fl, cm, pt]) := by
+  intro circuitAt floorAt read S f c owner made adm unit count ef k m fl cm pt to keyed big p paid t
+  exact absurd (frozen_treasury_keeps_its_floor S made adm ef keyed t).1 (by omega)
+
 /-- **A deposit a batch took is not reclaimed**: its lamports are an account's. -/
-#tooth tooth_reclaim_a_taken_deposit : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} {i : Nat}, i < v.inbox → Moves H Q signs now v ps v' →
+#tooth tooth_reclaim_a_taken_deposit : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} {i : Nat}, i < v.inbox → Moves H Q N vault now v ps v' →
     v'.reclaimed ≠ i :: v.reclaimed := by
   intro now v v' ps i taken m
   have self : ∀ {α : Type} (x : α) (l : List α), l ≠ x :: l := fun x l e => by have := congrArg List.length e; simp at this
@@ -494,7 +766,7 @@ theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} 
   | _ => exact self _ _
 
 /-- **No batch settles in a frozen vault**, and nobody deposits into one. -/
-#tooth tooth_frozen_takes_nothing : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)}, v.frozen = true → Moves H Q signs now v ps v' →
+#tooth tooth_frozen_takes_nothing : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)}, v.frozen = true → Moves H Q N vault now v ps v' →
     v'.root = v.root ∧ v'.deposits = v.deposits ∧ v'.exits = v.exits :=
   fun f m => ⟨(frozen_for_good m f).2.1, (frozen_for_good m f).2.2.1, (frozen_for_good m f).2.2.2.2⟩
 
@@ -504,7 +776,8 @@ theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} 
   fun nb _ _ u _ _ no h => let ⟨e, m, _, q⟩ := opens_account nb u h; no e m q
 
 #assert_std_axioms reached_kept windout_no_double_claim frozen_for_good opens_account left_is windout_solvent account_opens
-  no_permanent_lock_under_dead_committee tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
+  escapes_within no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave unread_key_never_moves
+  frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
   tooth_forged_escape
 
 end PanZk.Zkvm.SolanaSquared.Book

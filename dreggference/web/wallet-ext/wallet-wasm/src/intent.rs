@@ -374,6 +374,8 @@ choice! {
         ShieldedExit(Box<spend::Exit>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
+        /// Where one update of a treasury pays if its vault is wound out: from the count of lamports it has released to the count after.
+        Release { key: H32, to: H32, from: Num, after: Num },
     }
 }
 
@@ -801,6 +803,18 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
                 danger("Good forever", "the approval has no expiry"),
             ];
             Ok(Read { title: "Say where an account's lamports escape to".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
+        }
+        Request::Release { key, to, from, after } => {
+            let vault = pinned(pins.vault, "vault")?;
+            let paid = after.0.checked_sub(from.0).filter(|n| *n != 0).ok_or("an update that releases nothing")?;
+            let digest = wide(&wind_out::release(&vault.0, &short(&key.0), &to.0, from.0, after.0));
+            let who = |a: &H32| account(&solana_key(&a.0), &me.public_key.0);
+            let effects = vec![
+                info("Vault", base58(&vault.0)),
+                danger("If the vault is wound out", format!("treasury {} pays {} to the L1 address {}", who(key), sol(paid), who(to))),
+                info("Good for", format!("one update, once it has released {} lamports", from.0)),
+            ];
+            Ok(Read { title: "Pay out of a treasury whose vault has ended".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
         }
     }
 }

@@ -2952,6 +2952,9 @@ impl L1 {
         let mut all = Vec::new();
         if let Some((s, of)) = signed {
             accounts.push(ro(SYSVAR_INSTRUCTIONS));
+            if data[1] == wind_out::TREASURY {
+                accounts.push(rw(Pubkey::find_program_address(&[l1::TREASURY_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0));
+            }
             data.push(0);
             data.extend(of);
             all.push(ed25519_ix(&[s]));
@@ -3107,4 +3110,98 @@ fn a_dead_committee_locks_nothing() {
     assert_eq!(homes.map(|k| paid_to(&l, k)), [700_000, 1_060_000, 2_800_000, 1_000_000]);
     // All of it left: the vault holds what it was made with.
     assert_eq!(l.svm.get_balance(&l.vault), Some(rent));
+}
+
+/// A frozen vault pays an account with a floor as its floor allows, whatever its owner signs. The treasury's circuit releases 400,000 lamports an
+/// update, so its 800,000 leave by two. The floor of the other two accounts is a program, which runs on their settled states: one leaves whole,
+/// and the one on whose state the program fails could not have moved before either.
+#[test]
+fn a_frozen_vault_keeps_the_floors() {
+    use panzk_zkvm::vk_refine::{Cmd, Exp, Gate, Reg, Wire};
+    const TREASURY: Address = [0x71; 32];
+    const STUCK: Address = [0x72; 32];
+    let (owner, vault) = (user(68), L1::vault_address());
+    let (me, thief) = (addr(&owner), user(69));
+    let floor = [0xF1; 50];
+    let circuit = CircuitDesc { rows: 1, gates: vec![Gate::Mul(Wire::Lit(40_000), Wire::Lit(10), Wire::Wit(0)), Gate::Add(Wire::Inp, Wire::Wit(0), Wire::Out)] };
+    let prog = CanonProg { body: Cmd::AssertLe(Exp::Lit(5), Exp::Reg(Reg::R0)), out: Exp::Reg(Reg::R0) };
+    let of_prog = [3; 50];
+    let account = |desc: VkDesc, floor: &Digest, state: u64| {
+        let narrowed = |d: &Digest| step::wide(&step::short(d));
+        let (vk, commitment) = (narrowed(&desc.digest()), narrowed(&cell_commitment(state)));
+        Account::Vk(VkAccount { vk, floor: Some(narrowed(floor)), commitment, port: Vec::new(), nonce: 0 })
+    };
+    let treasury = VkDesc::Vault { floor, circuit: circuit.digest(), owner: me };
+    let program = VkDesc::Program { prog: prog.digest(), circuit: of_prog, owner: me };
+    let accounts = [
+        (TREASURY, account(treasury, &floor, 10), 800_000),
+        (CELL, account(program.clone(), &prog.digest(), 9), 900_000),
+        (STUCK, account(program, &prog.digest(), 4), 700_000),
+    ];
+    let genesis = StepLedger::genesis(accounts.iter().map(|a| (root_of(&a.0), a.1.clone())).collect(), &[]).unwrap();
+    let chain = StepChain { id: solana_key(&vault.to_bytes()), profile: E80, solana: None, floors: None };
+    let name: Vec<u8> = chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
+    let rent = l.svm.get_balance(&l.vault).unwrap();
+    let mut b = Batch::new(chain.instance(), &genesis);
+    for (to, _, n) in &accounts {
+        l.deposit(*n, *to);
+        b.deposit(root_of(to), *n).unwrap();
+    }
+    let r = l.open_run(1, &genesis).unwrap();
+    l.run_batch(r, &b.l1_items(PAIRS).unwrap()).unwrap();
+    let last = b.ledger().clone();
+    let h = Header { inbox: 3, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
+    l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    l.wind_out().unwrap();
+
+    let custom = |r: TransactionResult, e: Unshown| assert!(error_of(r).ends_with(&unshown(e)), "{e:?}");
+    let denied = |r: TransactionResult| assert_eq!(error_of(r), DENIED);
+    let (place, home, other) = (|k: &Address| root_of(k)[0] as u32, [0xE5; 32], [0xE6; 32]);
+    for k in [home, other] {
+        l.svm.airdrop(&Pubkey::new_from_array(k), 1_000_000).unwrap();
+    }
+    let paid_to = |l: &L1| l.svm.get_balance(&Pubkey::new_from_array(home)).unwrap() - 1_000_000;
+    let signed = |by: &SigningKey, m: Digest| (addr(by), by.sign(&m).to_bytes(), m.to_vec());
+    let consent = |by: &SigningKey, k: &Address| signed(by, l1_claims::escape_message(&vault.to_bytes(), &root_of(k), &home));
+
+    // The consent that empties an account without a floor takes nothing here.
+    let whole = |by| last.escape(&root_of(&TREASURY), by).unwrap();
+    custom(l.escape(place(&TREASURY), home, &whole(wind_out::OWNER), Some((consent(&owner, &TREASURY), [floor, circuit.digest()].concat())), None), Unshown::Rule);
+    denied(l.escape(place(&TREASURY), home, &whole(wind_out::SIGNER), Some((consent(&owner, &TREASURY), vec![])), None));
+    // One update after another, each once, by its owner and to whom the owner names.
+    let update = |paid: u64| {
+        let u = l1_claims::LastUpdate { floor: &floor, circuit: &circuit, settled: 10, paid, lamports: 400_000 };
+        let data = u.data(&circuit.solve(10 + paid, 10 + paid + 400_000).unwrap()).unwrap();
+        (data, u.message(&vault.to_bytes(), &root_of(&TREASURY), &home))
+    };
+    let data = whole(wind_out::TREASURY);
+    let (first, m) = update(0);
+    denied(l.escape(place(&TREASURY), home, &data, Some((signed(&thief, m), first.clone())), None));
+    denied(l.escape(place(&TREASURY), other, &data, Some((signed(&owner, m), first.clone())), None));
+    let mut all = first.clone();
+    all[58..66].copy_from_slice(&800_000u64.to_le_bytes());
+    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), all)), None), Unshown::Program);
+    let r = l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), first.clone())), None).unwrap();
+    println!("an update of a frozen treasury: {} units", r.compute_units_consumed);
+    assert_eq!(paid_to(&l), 400_000);
+    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), first)), None), Unshown::Program);
+    let (second, m) = update(400_000);
+    l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), second)), None).unwrap();
+    assert_eq!(paid_to(&l), 800_000);
+    let (third, m) = update(800_000);
+    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), third)), None), Unshown::Amount);
+
+    // A program's account, when the program runs on its state.
+    let runs = |k: &Address, state| (last.escape(&root_of(k), wind_out::RUNS).unwrap(), l1_claims::escape_by_run(&of_prog, state, &prog));
+    let (data, run) = runs(&CELL, 9);
+    denied(l.escape(place(&CELL), home, &data, Some((consent(&thief, &CELL), run.clone())), None));
+    custom(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), runs(&CELL, 8).1)), None), Unshown::Program);
+    l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), run.clone())), None).unwrap();
+    assert_eq!(paid_to(&l), 1_700_000);
+    assert!(bad_state(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), run)), None)));
+    let (data, run) = runs(&STUCK, 4);
+    custom(l.escape(place(&STUCK), home, &data, Some((consent(&owner, &STUCK), run)), None), Unshown::Program);
+    assert_eq!(l.svm.get_balance(&l.vault), Some(rent + 700_000));
 }

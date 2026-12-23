@@ -5,7 +5,7 @@
 use super::{BAD, STATE, create_pda_funded, credit, rd_u64, wipe_close_and_refund};
 use crate::{
     bridge_vault::*,
-    claim_run::Reader,
+    claim_run::{Reader, Refused},
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, Counters, RUN_LEN, RUN_SEED, Run},
     wind_out::{self, Escape},
@@ -671,9 +671,10 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..])))
 }
 
-/// Pay an account of the last settled state its lamports, once. Data: [`Escape::read`]'s; for an Ed25519 key the index of the
-/// signature's instruction, and for a program's owner the digests of the program and the circuit. Accounts: payer (signer), vault, the
-/// record of the places paid, the recipient, system program; and the run that read a one-time signature, or the instructions sysvar.
+/// Pay out of an account of the last settled state: all its lamports, once, or what one update of a treasury releases. Data:
+/// [`Escape::read`]'s; for an Ed25519 key the index of the signature's instruction, then what [`Escape::asks`] reads. Accounts: payer
+/// (signer), vault, the record of the places paid, the recipient, system program; and the run that read a one-time signature, or the
+/// instructions sysvar, and for a treasury the record of what it was paid.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, paid, to, system, shown @ ..] = a else { return Err(BAD) };
@@ -681,27 +682,41 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(BAD);
     }
     let v = frozen(id, vault)?;
+    let refused = |e: Refused| ProgramError::Custom(e as u32);
     let mut r = Reader(data);
-    let e = Escape::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(|e| ProgramError::Custom(e as u32))?;
-    let may = match (e.by, shown, r.0) {
-        (wind_out::SELF, [], []) => to.address().as_array() == crate::claim_run::bytes(&e.key),
-        (wind_out::ONE_TIME, [run], []) => {
-            let m = wind_out::consent(vault.address().as_array(), &e.key, to.address().as_array());
-            run_of(id, run)?.consents(vault.address().as_array(), &m, &e.vk)
+    let e = Escape::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
+    let (at, home) = (*vault.address().as_array(), *to.address().as_array());
+    let place = e.place.to_le_bytes();
+    let of_treasury: [&[u8]; 3] = [TREASURY_SEED, &at, &place];
+    // What a treasury was paid, and whether it was.
+    let before = match shown {
+        [_, record] if e.by == wind_out::TREASURY && record.address() != to.address() => {
+            if record.owned_by(id) {
+                if record.address() != &Address::find_program_address(&of_treasury, id).0 {
+                    return Err(STATE);
+                }
+                Some(rd_u64(&record.try_borrow()?, 8))
+            } else {
+                None
+            }
         }
-        (wind_out::SIGNER | wind_out::OWNER, [sysvar], [index, of @ ..]) => {
-            let of = match (e.by, of.len()) {
-                (wind_out::SIGNER, 0) => None,
-                (wind_out::OWNER, 100) => Some(of.split_at(50)),
-                _ => return Err(BAD),
-            };
-            let m = ledger_run::wide(&wind_out::consent(vault.address().as_array(), &e.key, to.address().as_array()));
+        [_, ..] if e.by == wind_out::TREASURY => return Err(BAD),
+        _ => None,
+    };
+    let (may, lamports) = match (e.by, &*shown, r.0) {
+        (wind_out::SELF, [], []) => (&home == crate::claim_run::bytes(&e.key), e.lamports),
+        (wind_out::ONE_TIME, [run], []) => {
+            let m = wind_out::consent(&at, &e.key, &home);
+            (run_of(id, run)?.consents(&at, &m, &e.vk), e.lamports)
+        }
+        (wind_out::SIGNER | wind_out::OWNER | wind_out::RUNS, [sysvar], [index, rest @ ..]) | (wind_out::TREASURY, [sysvar, _], [index, rest @ ..]) => {
+            let asked = e.asks(&at, &home, before.unwrap_or(0), rest).map_err(refused)?;
             let mut ok = false;
             signatures(sysvar, *index, |k, said| {
-                ok |= said == m && wind_out::holder_vk(k, of) == e.vk;
+                ok |= said == asked.message && asked.of(&e.vk, k);
                 Ok(())
             })?;
-            ok
+            (ok, asked.lamports)
         }
         _ => return Err(BAD),
     };
@@ -709,7 +724,7 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(DENIED);
     }
     let chunk = (e.place >> ESCAPE_BITS).to_le_bytes();
-    let seeds: [&[u8]; 3] = [ESCAPE_SEED, vault.address().as_ref(), &chunk];
+    let seeds: [&[u8]; 3] = [ESCAPE_SEED, &at, &chunk];
     if paid.owned_by(id) {
         if paid.address() != &Address::find_program_address(&seeds, id).0 {
             return Err(STATE);
@@ -719,16 +734,24 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         paid.try_borrow_mut()?[..8].copy_from_slice(ESCAPE_SEED);
     }
     {
+        // The place is marked with the first payment. Only a treasury's record lets it be paid again.
         let mut b = paid.try_borrow_mut()?;
         let i = (e.place & ((1 << ESCAPE_BITS) - 1)) as usize;
-        if b[8 + i / 8] >> (i % 8) & 1 == 1 {
+        if (b[8 + i / 8] >> (i % 8) & 1 == 1) != before.is_some() {
             return Err(STATE);
         }
         b[8 + i / 8] |= 1 << (i % 8);
     }
+    if let (wind_out::TREASURY, [_, record]) = (e.by, shown) {
+        if before.is_none() {
+            create_pda_funded(id, payer, record, &of_treasury, TREASURY_LEN, TREASURY_LEN)?;
+            record.try_borrow_mut()?[..8].copy_from_slice(TREASURY_SEED);
+        }
+        wr_u64(&mut record.try_borrow_mut()?, 8, before.unwrap_or(0) + lamports);
+    }
     // The state's accounts are paid out of what batches took in and did not pay: never out of an exit or a deposit no batch took.
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
-    pay(vault, to, &v, V_ESCAPED, e.lamports, most)
+    pay(vault, to, &v, V_ESCAPED, lamports, most)
 }
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {

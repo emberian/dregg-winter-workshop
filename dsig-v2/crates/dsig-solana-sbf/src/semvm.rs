@@ -161,7 +161,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         (CHECK_CLOSE, [payer, check]) if data.is_empty() => {
             let owned = check.owned_by(id);
             opened(payer, owned, &mut check.try_borrow_mut()?)?;
-            close_and_refund(check, payer)
+            wipe_close_and_refund(check, payer)
         }
         _ => Err(BAD),
     }

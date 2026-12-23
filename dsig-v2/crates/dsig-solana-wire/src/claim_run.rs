@@ -524,22 +524,22 @@ const PROGRAM: u8 = 1;
 const VAULT: u8 = 2;
 
 /// The digest a treasury's key goes by.
-fn vault_vk(floor: &[u8], circuit: &[u8], owner: &Key) -> Dg {
+pub(crate) fn vault_vk(floor: &[u8], circuit: &[u8], owner: &Key) -> Dg {
     short(&digest50_framed(b"solana-squared.vk.vault/v1", &[floor, circuit, owner]))
 }
 
 /// The digest a program's key goes by.
-fn program_vk(prog: &[u8], circuit: &[u8], owner: &Key) -> Dg {
+pub(crate) fn program_vk(prog: &[u8], circuit: &[u8], owner: &Key) -> Dg {
     short(&digest50_framed(b"solana-squared.vk.program/v1", &[prog, circuit, owner]))
 }
 
 /// The key of an Ed25519 signer.
-fn signer_vk(pk: &Key) -> Dg {
+pub(crate) fn signer_vk(pk: &Key) -> Dg {
     short(&digest50_framed(b"solana-squared.vk.signer/v1", &[pk]))
 }
 
 /// The commitment of a program account in state `v`.
-fn cell(v: u64) -> Dg {
+pub(crate) fn cell(v: u64) -> Dg {
     short(&digest50_framed(b"solana-squared.cell/v1", &[&v.to_le_bytes()]))
 }
 
@@ -668,7 +668,7 @@ pub fn admitted(h: &mut Head, data: &[u8], check: &[u64]) -> Res {
 
 // --- A key's program ---
 
-fn canon_digest(b: &[u8]) -> D50 {
+pub(crate) fn canon_digest(b: &[u8]) -> D50 {
     digest50_framed(b"panzk.vk-refine.program", &[b])
 }
 

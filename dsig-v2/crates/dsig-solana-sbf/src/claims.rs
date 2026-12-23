@@ -164,7 +164,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         (CLAIMS_CLOSE, [payer, claims]) if data.is_empty() => {
             let owned = claims.owned_by(id);
             opened(payer, owned, &mut claims.try_borrow_mut()?)?;
-            close_and_refund(claims, payer)
+            wipe_close_and_refund(claims, payer)
         }
         _ => Err(BAD),
     }

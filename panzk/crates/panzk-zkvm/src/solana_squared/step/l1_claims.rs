@@ -21,7 +21,7 @@ use super::super::{Digest, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::{Root, StepError, step_book, wide};
 use crate::sem_vm::SemVmStatement;
-use crate::vk_refine::Witness;
+use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
 /// An Ed25519 signature: whose, and of what.
 pub type Signed = (Address, [u8; 64], Vec<u8>);
@@ -291,6 +291,37 @@ pub fn digest(of: &StepChain, claims: &[Claim]) -> Result<Root, StepError> {
 /// The message of an Ed25519 key's holder that sends its account's lamports to `to` when the vault is frozen.
 pub fn escape_message(vault: &Address, key: &Root, to: &Address) -> Digest {
     wide(&dsig_solana_wire::wind_out::consent(vault, key, to))
+}
+
+/// What the data of an escape has after the index of the signature, for an account whose floor is the program `prog` and whose settled state is
+/// `state` ([`dsig_solana_wire::wind_out::RUNS`]). Its owner signs [`escape_message`].
+pub fn escape_by_run(circuit: &Digest, state: u64, prog: &CanonProg) -> Vec<u8> {
+    [&circuit[..], &state.to_le_bytes(), &prog.code()].concat()
+}
+
+/// An update of a treasury in a frozen vault: from the count `settled` of the settled state and the lamports `paid` it was paid since, it
+/// releases `lamports` by the wires `w` ([`dsig_solana_wire::wind_out::TREASURY`]).
+pub struct LastUpdate<'a> {
+    pub floor: &'a Digest,
+    pub circuit: &'a CircuitDesc,
+    pub settled: u64,
+    pub paid: u64,
+    pub lamports: u64,
+}
+
+impl LastUpdate<'_> {
+    /// What the data of the escape has after the index of the signature.
+    pub fn data(&self, w: &Witness) -> Result<Vec<u8>, VkError> {
+        let code = self.circuit.code();
+        let len = u16::try_from(code.len()).map_err(|_| VkError::CircuitSize)?.to_le_bytes();
+        Ok([&self.floor[..], &self.settled.to_le_bytes(), &self.lamports.to_le_bytes(), &len, &code, &self.circuit.wires_of(w)?].concat())
+    }
+
+    /// The message of the treasury's owner that has `to` paid by it.
+    pub fn message(&self, vault: &Address, key: &Root, to: &Address) -> Digest {
+        let from = self.settled + self.paid;
+        wide(&dsig_solana_wire::wind_out::release(vault, key, to, from, from + self.lamports))
+    }
 }
 
 #[cfg(test)]
