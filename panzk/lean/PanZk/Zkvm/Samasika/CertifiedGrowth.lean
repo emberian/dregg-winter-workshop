@@ -12,36 +12,48 @@ producers and the stakers do between two certificates, however long that is.
 last block they know certified or locked, and among those what the lottery's rule prefers (`tipHaving`, the fold of
 `Finality.takeTip`). They do not wait for a lock.
 
-* `CertifiedRun`: a run in which, from some slot on, every producer on the rules builds so. `CertifiedRun.has`: its
-  blocks all have the certified block. `CertifiedRun.after`: the blocks above the certified one are a run of
-  `Theorem2` under the same rule, with the slots before that slot counted as won off the rules. So for every rule
-  that `Theorem2.Rule` holds of, the chain above a certificate has common prefix, existential chain quality, chain
-  growth and chain quality whether or not another certificate ever comes (`CertifiedRun.sound`), and the two facts
-  that `Finality.CertRun` assumes of its producers are consequences of the rule (`CertifiedRun.certRun`). A run of
-  `Theorem2` is the case in which only the genesis block is certified (`CertifiedRun.genesis`).
+* `CertifiedRun`: a run in which, from some slot on, every producer on the rules builds so with one block `cert`.
+  `CertifiedRun.has`: its blocks all have that block, whatever longer or denser chains are shown
+  (`tooth_a_longer_chain_without_the_block`). `CertifiedRun.after`: the blocks above it are a run of `Theorem2`, whose
+  rule compares two chains above the block as the lottery's rule compares the whole chains, with the slots before that
+  slot counted as won off the rules. So for every rule that `Theorem2.Rule` holds of, the chain above a certificate has
+  common prefix, existential chain quality, chain growth and chain quality whether or not another certificate ever
+  comes (`CertifiedRun.sound`), and the two facts that `Finality.CertRun` assumes of its producers are consequences of
+  the rule (`CertifiedRun.certRun`). A run of `Theorem2` is the case in which only the genesis block is certified
+  (`CertifiedRun.genesis`).
+* The blocks that locks lead to are on one chain (`LockedTo.head_suffix`), so a producer that goes on to a later lock
+  keeps every block locked before (`keeps_every_lock`).
 
 **Stakers** vote, after the last lock, for a block at any height above it; a lock there locks every block up to it,
 and the statements stay one a block, in order (`spanOn`, `Next`, `LockedAhead`).
 
 * `stakers_sign_one_statement`: stakers on the rules sign one statement a number between them, the same history and
-  the same block, however far ahead of the last lock each lock was.
+  the same block, however far ahead of the last lock each lock was. `signsAhead_ruled`: each is then on the rules of
+  `Finality` (`Net.Ruled`), so its theorems are about them. `certified_is_locked`: nothing is certified that is not
+  locked.
 * `lockedAhead_one_block`, `lockedAhead_height`: statement number `k` is of a chain of `k` blocks, each statement's
-  the one before it and one block, so a staker that signs by the rule keeps `Net.Ruled.onward` (`signsAhead_onward`).
-* Votes follow a lock, never a certificate alone: a statement inside a locked span is certified before the span's
-  last, and a lock by the votes after it locks nothing (`tooth_votes_follow_a_lock_not_a_certificate`). A staker on
-  the rules precommits only after a lock it holds (`VotesAtLocks`), so whoever is shown a lock may sign the statements
-  of its span without knowing the locks before it (`holder_signs_locked`).
-* A staker on the rules prevotes only a block of a chain it holds (`PrevotesHeld`). So a locked block is on a chain
-  that a staker on the rules held when it voted (`locked_is_held`), and against any chain a party on the rules holds
-  then or later it has, or is within, the block of every pivot that was `delay` old when the votes were cast
-  (`lock_keeps_what_settled`): the quorum that returns certifies the chain that grew, and nothing the lottery had
-  settled is left. `next_statements_are_held` is that for the statements signed after the lock.
+  the one before it and one block.
+* What a staker can check with the locks it is shown (`VotesAtLocks`, `PrevotesAbove`, `SignsSpans`): it precommits only
+  after a statement that ends the span of a lock, never after a certificate alone; it prevotes only a block above the
+  last locked one; it signs the statements of the span of a lock. Then every lock is a lock after a lock
+  (`lock_is_at_a_lock`), the stakers sign statements whose blocks are locked (`signsSpans_ahead`), and whatever locks
+  is the next lock (`lock_makes_next`: no quorum locks a block beside the chain, after which no statement could
+  follow). `tooth_votes_follow_a_lock_not_a_certificate`: a statement inside a locked span is certified before the
+  span's last, and stakers that vote after it, breaking no other rule, are convicted of two statements of one number.
+* A staker on the rules prevotes only a block of the chain it holds, or one that a quorum prevoted in an earlier round
+  (`PrevotesHeld`). So a locked block is on the chain that a staker on the rules held (`locked_is_held`), and against
+  any chain a party on the rules holds from then on it has, or is within, the block of every pivot that was `delay`
+  old when the votes were cast (`lock_keeps_what_settled`): the quorum that returns certifies the chain that grew, and
+  nothing the lottery had settled is left. `next_statements_are_held` is that for the statements signed after the
+  lock, and `CertifiedRun.next_is_of_what_grew` for a run whose producers keep the last locked block.
 * `a_returning_quorum_locks`: the block of such a pivot is on the chain of every staker on the rules, so the rules let
   all of them prevote it, and stakers with more than two thirds of the stake that are back lock it in one round.
 
-Not covered: that the votes end when messages are delayed; `Theorem2.Rule` for `betterChain` on the chains above a
-certificate (`Run.rule_ours` is from the genesis block: its windows and seeds are counted from there); that a block
-whose parent is not locked carries no orders (the ledger's rule, in the node).
+Not covered: a clock for the votes (that they are cast, arrive and end when messages are delayed; "held when it voted"
+is a slot from `since` on, not the round's); `Theorem2.Rule` for `betterChain` on the chains above a certificate
+(`Run.rule_ours` is from the genesis block: its windows and seeds are counted from there); the table that L1 measures a
+late certificate by (`Certify`): here the votes after a statement have one table; that a block whose parent is not
+locked carries no orders (the ledger's rule, in the node).
 -/
 
 namespace PanZk.Zkvm.Samasika.Finality
@@ -214,23 +226,100 @@ theorem signsAhead_onward {off : ι → Bool} (hS : SignsAhead N off V) {i : ι}
   obtain ⟨x, rfl⟩ := lockedAhead_one_block (hS i _ hi s)
   exact List.suffix_cons _ _
 
-/-- **Votes follow a lock.** A staker on the rules precommits only in the votes after a statement that locks lead to:
-a lock it holds, never a certificate alone, since a statement inside a locked span is certified before the span's last. -/
+/-- A staker that signs by the rule is on the rules of `Finality` (`Net.Ruled`): one statement a number, for a block
+that has the block certified before it. So every theorem of `Finality` about stakers on the rules is about these. -/
+theorem signsAhead_ruled {off : ι → Bool} (hV : ∀ h, Follows (N.table h) off (V h)) (ho : ∀ h, (N.table h).Third off)
+    (hS : SignsAhead N off V) {i : ι} (hi : off i = false) : N.Ruled i where
+  once _ _ s s' e := stakers_sign_one_statement hV ho hS hi hi s s' e
+  onward b c h s := signsAhead_onward hS hi b c h s
+
+/-- **Nothing is certified that is not locked**, while at most two thirds of the table's stake are off the rules: a
+quorum of signatures has one of a staker on the rules. -/
+theorem certified_is_locked {off : ι → Bool} {b : List α} {h : Statement α} (two : (N.table h).TwoThirds off)
+    (hS : SignsAhead N off V) (c : N.Certified (b :: h)) : LockedAhead N V (b :: h) := by
+  obtain ⟨s, hs, q⟩ := c
+  obtain ⟨i, hi, si, oi⟩ := Table.quorum_has two q
+  exact hS i _ oi (hs i hi si)
+
+/-- The blocks that locks lead to are on one chain, each lock's block having those before it. -/
+theorem LockedTo.head_suffix {h q : Statement α} (l : LockedTo N V h q) : h.headD [] <:+ q.headD [] := by
+  induction l with
+  | refl => exact List.suffix_refl _
+  | step _ n ih =>
+    obtain ⟨w, _, _, _, rfl⟩ := n
+    rw [spanOn_head]
+    exact ih.trans (List.suffix_append _ _)
+
+/-! ### What a staker can check
+
+`SignsAhead` and `LockedTo` speak of all the locks there are. A staker sees one lock at a time. These are the rules it
+can follow with what it is shown, and the two above follow from them. -/
+
+/-- The statement ends the span of a lock, or is the genesis block's. -/
+def EndsLock (N : Net ι α) (V : Statement α → Votes ι (List α)) (h : Statement α) : Prop :=
+  h = [] ∨ ∃ h₀, Next N V h₀ h
+
+/-- **Votes follow a lock.** A staker on the rules precommits only in the votes after a statement that ends the span
+of a lock: never after a certificate alone, since a statement inside a locked span is certified before the span's
+last. -/
 def VotesAtLocks (N : Net ι α) (off : ι → Bool) (V : Statement α → Votes ι (List α)) : Prop :=
-  ∀ i h r v, off i = false → (V h).precommit r i v = true → LockedTo N V [] h
+  ∀ i h r v, off i = false → (V h).precommit r i v = true → EndsLock N V h
 
-/-- So every lock anybody is shown is a lock after a lock, while at most two thirds of each table's stake are off the
-rules: a staker need not know the locks before it. -/
-theorem lock_is_at_a_lock {off : ι → Bool} (two : ∀ h, (N.table h).TwoThirds off) (hv : VotesAtLocks N off V)
-    {h : Statement α} {r : Nat} {v : List α} (l : Locked (N.table h) (V h) r v) : LockedTo N V [] h := by
-  obtain ⟨i, _, pi, oi⟩ := Table.quorum_has (two h) l
-  exact hv i h r v oi pi
+/-- **And for a block above the lock.** A staker on the rules prevotes, after the statement `h`, only a block that has
+the block `h` has last and is above it. -/
+def PrevotesAbove (off : ι → Bool) (V : Statement α → Votes ι (List α)) : Prop :=
+  ∀ i h r v, off i = false → (V h).prevote r i v = true → ∃ w, w ≠ [] ∧ v = w ++ h.headD []
 
-/-- **Whoever holds a lock may sign the statements of its span**: they are statements whose blocks are locked. -/
+/-- **A staker signs the statements of the span of a lock.** -/
+def SignsSpans (N : Net ι α) (off : ι → Bool) (V : Statement α → Votes ι (List α)) : Prop :=
+  ∀ i s, off i = false → N.signs i s → ∃ h p, Next N V h p ∧ s <:+ p
+
+theorem Next.longer {h p : Statement α} (n : Next N V h p) : h.length < p.length := by
+  obtain ⟨w, _, ne, _, rfl⟩ := n
+  have := List.length_pos_iff.mpr ne
+  rw [spanOn_length]
+  omega
+
+/-- **Every lock is a lock after a lock**, while at most two thirds of each table's stake are off the rules: a lock
+has the precommit of a staker on the rules, who voted after a lock, which had one too. So a staker that is shown a
+lock need not know the locks before it. -/
+theorem lock_is_at_a_lock {off : ι → Bool} (two : ∀ h, (N.table h).TwoThirds off) (hv : VotesAtLocks N off V) :
+    ∀ (n : Nat) {h : Statement α} {r : Nat} {v : List α}, h.length = n → Locked (N.table h) (V h) r v →
+      LockedTo N V [] h := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro h r v e l
+    obtain ⟨i, _, pi, oi⟩ := Table.quorum_has (two h) l
+    rcases hv i h r v oi pi with rfl | ⟨h₀, nx⟩
+    · exact .refl _
+    · obtain ⟨w, r₀, ne, l₀, eq⟩ := nx
+      have lt := Next.longer ⟨w, r₀, ne, l₀, eq⟩
+      exact .step (ih h₀.length (e ▸ lt) rfl l₀) ⟨w, r₀, ne, l₀, eq⟩
+
+/-- **Whoever is shown a lock may sign the statements of its span**: they are statements whose blocks are locked. -/
 theorem holder_signs_locked {off : ι → Bool} (two : ∀ h, (N.table h).TwoThirds off) (hv : VotesAtLocks N off V)
     {h : Statement α} {w w' : List α} {r : Nat} (ne : w ≠ []) (l : Locked (N.table h) (V h) r (w ++ h.headD []))
     (s : w' <:+ w) : LockedAhead N V (spanOn h (h.headD []) w') :=
-  locked_span (lock_is_at_a_lock two hv l) ne l s
+  locked_span (lock_is_at_a_lock two hv _ rfl l) ne l s
+
+/-- **The rule a staker can check gives the rule.** Stakers that vote after locks and sign the statements of the spans
+of locks sign statements whose blocks are locked. -/
+theorem signsSpans_ahead {off : ι → Bool} (two : ∀ h, (N.table h).TwoThirds off) (hv : VotesAtLocks N off V)
+    (hS : SignsSpans N off V) : SignsAhead N off V := fun i s oi si => by
+  obtain ⟨h, p, nx, sp⟩ := hS i s oi si
+  obtain ⟨w, r, ne, l, eq⟩ := nx
+  exact ⟨p, .step (lock_is_at_a_lock two hv _ rfl l) ⟨w, r, ne, l, eq⟩, sp⟩
+
+/-- **No lock is beside the chain.** Whatever locks after a statement that locks lead to is a block above its last
+block, so it is the next lock, and the statements go on from it. Without `PrevotesAbove` a quorum could lock a block
+that parts from the last locked one, and no statement would ever follow. -/
+theorem lock_makes_next {off : ι → Bool} {h : Statement α} (hV : Follows (N.table h) off (V h))
+    (ho : (N.table h).Third off) (pa : PrevotesAbove off V) {r : Nat} {v : List α}
+    (l : Locked (N.table h) (V h) r v) : ∃ p, Next N V h p := by
+  obtain ⟨i, _, pi, oi⟩ := Table.quorum_has ho.twoThirds (lock_has_polka hV ho l)
+  obtain ⟨w, ne, rfl⟩ := pa i h r v oi pi
+  exact ⟨_, w, r, ne, l, rfl⟩
 
 /-! ### Votes after a certificate inside a span -/
 
@@ -240,7 +329,9 @@ def toyAheadVotes : Statement Nat → Votes Nat (List Nat) := fun h =>
   ⟨fun r i v => decide (r = 0 ∧ i < 3 ∧ (h = [] ∧ v = [8, 7] ∨ h = [[7]] ∧ v = [9, 7])),
    fun r i v => decide (r = 0 ∧ i < 3 ∧ (h = [] ∧ v = [8, 7] ∨ h = [[7]] ∧ v = [9, 7]))⟩
 
-def toyAhead : Net Nat Nat := ⟨fun _ => toyTable, fun _ _ => False⟩
+/-- And they sign the statements of the spans of both locks. -/
+def toyAhead : Net Nat Nat :=
+  ⟨fun _ => toyTable, fun i s => i < 3 ∧ (s = [[7]] ∨ s = [[8, 7], [7]] ∨ s = [[9, 7], [7]])⟩
 
 theorem toyAheadVotes_follow (h : Statement Nat) : Follows toyTable toyOff (toyAheadVotes h) where
   prevote_once i r v w _ h₁ h₂ := by
@@ -254,19 +345,35 @@ theorem toyAheadVotes_follow (h : Statement Nat) : Follows toyTable toyOff (toyA
     simp only [toyAheadVotes, decide_eq_true_eq] at h₁ h₂
     omega
 
-/-- **A lock by the votes after a statement inside a span locks nothing.** The lock two blocks ahead makes the
-statements of blocks 7 and 8. The votes after the statement of block 7 lock block 9 with every staker following the
-rules of the two votes, and the statement of block 9 is not one whose blocks are locked: had votes followed any
-certified statement, two statements of number 2 would both be signed by stakers on the rules. -/
+/-- **Votes after a certificate inside a span convict stakers that broke no other rule.** The lock two blocks ahead
+makes the statements of blocks 7 and 8, and the statement of block 7 is certified first. The votes after it lock block
+9, with every staker following the rules of the two votes and voting for a block above block 7; the stakers sign the
+statements of the spans of the locks they are shown, and are on two statements of number 2. Only `VotesAtLocks` is
+broken: the statement of block 7 ends no lock. -/
 theorem tooth_votes_follow_a_lock_not_a_certificate :
-    (∀ h, Follows (toyAhead.table h) toyOff (toyAheadVotes h)) ∧ LockedAhead toyAhead toyAheadVotes [[8, 7], [7]] ∧
-      LockedAhead toyAhead toyAheadVotes [[7]] ∧ Next toyAhead toyAheadVotes [[7]] [[9, 7], [7]] ∧
-      ¬ LockedAhead toyAhead toyAheadVotes [[9, 7], [7]] := by
-  have two : LockedTo toyAhead toyAheadVotes [] [[8, 7], [7]] :=
-    .step (.refl _) ⟨[8, 7], 0, by decide, by decide, rfl⟩
-  have a : LockedAhead toyAhead toyAheadVotes [[8, 7], [7]] := ⟨_, two, List.suffix_refl _⟩
-  refine ⟨toyAheadVotes_follow, a, ⟨_, two, List.suffix_cons _ _⟩, ⟨[9], 0, by decide, by decide, rfl⟩, fun b => ?_⟩
-  exact absurd (lockedAhead_unique (off := toyOff) toyAheadVotes_follow (fun _ => (by decide : toyTable.Third toyOff)) b a rfl) (by decide)
+    (∀ h, Follows (toyAhead.table h) toyOff (toyAheadVotes h)) ∧ PrevotesAbove toyOff toyAheadVotes ∧
+      SignsSpans toyAhead toyOff toyAheadVotes ∧ toyAhead.Certified [[7]] ∧ toyOff 0 = false ∧ toyAhead.Convicted 0 ∧
+      ¬ VotesAtLocks toyAhead toyOff toyAheadVotes ∧ ¬ LockedAhead toyAhead toyAheadVotes [[9, 7], [7]] := by
+  have n8 : Next toyAhead toyAheadVotes [] [[8, 7], [7]] := ⟨[8, 7], 0, by decide, by decide, rfl⟩
+  have n9 : Next toyAhead toyAheadVotes [[7]] [[9, 7], [7]] := ⟨[9], 0, by decide, by decide, rfl⟩
+  have a : LockedAhead toyAhead toyAheadVotes [[8, 7], [7]] := ⟨_, .step (.refl _) n8, List.suffix_refl _⟩
+  have third : ∀ h, (toyAhead.table h).Third toyOff := fun _ => (by decide : toyTable.Third toyOff)
+  have no9 : ¬ LockedAhead toyAhead toyAheadVotes [[9, 7], [7]] := fun b =>
+    absurd (lockedAhead_unique toyAheadVotes_follow third b a rfl) (by decide)
+  refine ⟨toyAheadVotes_follow, fun i h r v _ pv => ?_, fun i s _ si => ?_,
+    ⟨fun i => decide (i < 3), fun i _ hs => ⟨by simpa using hs, .inl rfl⟩, by decide⟩, by decide,
+    ⟨[[8, 7], [7]], [[9, 7], [7]], ⟨by decide, .inr (.inl rfl)⟩, ⟨by decide, .inr (.inr rfl)⟩, rfl, by decide⟩,
+    fun hv => ?_, no9⟩
+  · simp only [toyAheadVotes, decide_eq_true_eq] at pv
+    rcases pv.2.2 with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    · exact ⟨[8, 7], by decide, rfl⟩
+    · exact ⟨[9], by decide, rfl⟩
+  · rcases si.2 with rfl | rfl | rfl
+    · exact ⟨_, _, n8, List.suffix_cons _ _⟩
+    · exact ⟨_, _, n8, List.suffix_refl _⟩
+    · exact ⟨_, _, n9, List.suffix_refl _⟩
+  · have l9 : Locked (toyAhead.table [[7]]) (toyAheadVotes [[7]]) 0 [9, 7] := by decide
+    exact no9 ⟨_, .step (lock_is_at_a_lock (fun h => (third h).twoThirds) hv _ rfl l9) n9, List.suffix_refl _⟩
 
 end Ahead
 
@@ -298,6 +405,13 @@ theorem fold_has (better : Nat → List β → List β → Bool) (cert : List β
 theorem tipHaving_has (better : Nat → List β → List β → Bool) (cert : List β) (evs : List (Nat × List β)) :
     cert <:+ tipHaving better cert evs :=
   fold_has better cert evs cert (List.suffix_refl _)
+
+/-- **A longer chain without the block is not taken.** A party that holds block 3 is shown a chain of four blocks that
+lacks it and one of three that has it, and its rule goes by length: it takes the one of three. -/
+theorem tooth_a_longer_chain_without_the_block :
+    tipHaving (fun _ c l => decide (l.length < c.length)) [3] [(6, [6, 5, 2, 1]), (6, [6, 5, 3])] = [6, 5, 3] ∧
+      tipAfter (fun _ c l => decide (l.length < c.length)) [(6, [6, 5, 2, 1]), (6, [6, 5, 3])] = [6, 5, 2, 1] := by
+  decide
 
 theorem fold_having (better : Nat → List β → List β → Bool) (cert : List β) : ∀ (evs : List (Nat × List β)) (cur : List β),
     evs.foldl (fun cur e => if cert.isSuffixOf e.2 && better e.1 e.2 cur then e.2 else cur) cur =
@@ -374,11 +488,12 @@ theorem fold_above (better : Nat → List β → List β → Bool) (cert : List 
 
 variable (slot : β → Nat)
 
-/-- **A run with a certified block, by what its producers do.** Every chain anybody made up to slot `upto`, as in
-`Theorem2.Run`, and the block `cert` that every producer on the rules holds from slot `from_` on: certified, locked, or
-with a quorum of prevotes. From then on a producer on the rules builds on `tipHaving`: of the chains it was shown, on
-what the rule prefers among those that have the block. Of what was built before `from_`, by whom and on what, nothing
-is asked. -/
+/-- **A run with a block that the producers keep, by what they do.** Every chain anybody made up to slot `upto`, as
+in `Theorem2.Run`, and a block `cert` of it: from slot `from_` on a producer on the rules builds on `tipHaving`, of the
+chains it was shown on what the rule prefers among those that have the block. Of what was built before `from_`, by
+whom and on what, nothing is asked. The structure does not say why the producers keep the block: a certificate or a
+lock they were all shown by `from_` is what makes them, and the blocks that locks lead to are on one chain
+(`LockedTo.head_suffix`), so a producer that goes on to a later lock keeps every earlier one (`keeps_every_lock`). -/
 structure CertifiedRun (W : Wins) (delay upto : Nat) (better : Nat → List β → List β → Bool) where
   chain : List β → Prop
   ruled : List β → Bool
@@ -413,10 +528,10 @@ theorem CertifiedRun.has (R : CertifiedRun slot W delay upto better) {l : List �
     obtain ⟨evs, _, e⟩ := R.built r f
     exact (e ▸ tipHaving_has better R.cert evs).trans (List.suffix_cons _ _)
 
-/-- **The blocks above the certified one are a run of `Theorem2` under the same rule**: a chain is the blocks that
-follow `cert`, a block is on the rules when its producer is and it is of slot `from_` or later, and the slots before
-`from_` count as won off the rules. A producer's chain above the block is what the rule prefers among the chains above
-the block that it was shown. -/
+/-- **The blocks above the certified one are a run of `Theorem2`**: a chain is the blocks that follow `cert`, a block
+is on the rules when its producer is and it is of slot `from_` or later, and the slots before `from_` count as won off
+the rules. Its rule compares two chains above the block as `better` compares the whole chains, and a producer's chain
+above the block is what that prefers among the chains above the block that it was shown. -/
 def CertifiedRun.after (R : CertifiedRun slot W delay upto better) :
     Run slot (W.after R.from_) delay upto (fun n c l => better n (c ++ R.cert) (l ++ R.cert)) where
   chain l := R.chain (l ++ R.cert)
@@ -501,6 +616,28 @@ def CertifiedRun.after (R : CertifiedRun slot W delay upto better) :
       rw [List.nil_append, tip] at this
       exact List.append_cancel_right this
 
+/-- **A producer that goes on to a later lock keeps every earlier one.** The chain it holds with the block of a
+statement that locks lead to has every block of every statement whose blocks are locked up to there. -/
+theorem keeps_every_lock {ι : Type} {N : Net ι β} {V : Statement β → Votes ι (List β)} {p : Statement β}
+    (lp : LockedTo N V [] p) (better : Nat → List β → List β → Bool) (evs : List (Nat × List β)) :
+    ∀ x ∈ p, x <:+ tipHaving better (p.headD []) evs := by
+  have o : OneABlock p := lp.oneABlock fun _ _ s => absurd (List.eq_nil_of_suffix_nil s) (List.cons_ne_nil _ _)
+  have lin : ∀ (q : Statement β), OneABlock q → Linear q := by
+    intro q
+    induction q with
+    | nil => intro _; trivial
+    | cons b q ih =>
+      intro oq
+      cases q with
+      | nil => trivial
+      | cons c q =>
+        obtain ⟨x, rfl⟩ := oq b (c :: q) (List.suffix_refl _)
+        exact ⟨List.suffix_cons _ _, ih fun b' g s => oq b' g (s.trans (List.suffix_cons _ _))⟩
+  intro x hx
+  cases p with
+  | nil => simp at hx
+  | cons b p => exact ((lin _ o).head_has x hx).trans (tipHaving_has better b evs)
+
 /-- **A run of `Theorem2` is the case in which only the genesis block is certified.** -/
 def CertifiedRun.genesis (R : Run slot W delay upto better) : CertifiedRun slot W delay upto better where
   chain := R.chain
@@ -525,10 +662,11 @@ def CertifiedRun.genesis (R : Run slot W delay upto better) : CertifiedRun slot 
     exact ⟨evs, seen, (tipHaving_nil better evs).trans tip⟩
 
 /-- **The chain grows without a quorum.** For every rule that goes by length in its short range and keeps a viable chain
-against any other (`Theorem2.Rule`, of the chains above the certified block), with a pivot in every `k` slots after the
-slot by which the producers hold the certificate: what a producer on the rules builds on is viable, and viable chains
-have common prefix, existential chain quality, chain growth and chain quality, as from the genesis block. No further
-certificate is asked for. -/
+against any other (`Theorem2.Rule`, of the chains above the certified block), with a pivot in every `k` slots from
+`start` on: what a producer on the rules builds on is viable, and viable chains have common prefix, existential chain
+quality, chain growth and chain quality, as from the genesis block. No further certificate is asked for. The slots
+before `from_` are no pivots (`Wins.after`), so `start` is `from_` or later. This is `Run.theorem2` of
+`CertifiedRun.after`; what is new is that the run is one. -/
 theorem CertifiedRun.sound (R : CertifiedRun slot W delay upto better) {near : Nat → List β → List β → Prop}
     (rule : Rule R.after near) {k start : Nat} (ps : Pivots (W.after R.from_) delay k start upto) :
     R.after.Sound rule k start :=
@@ -581,29 +719,51 @@ section Return
 
 variable {ι β : Type} {slot : β → Nat} {W : Wins} {delay upto : Nat}
 
-/-- **What a staker on the rules prevotes**: a block of a chain it holds, at a slot from `since` on. `T` is the tree of
-the chains above the last lock (`CertifiedRun.after`, `CertRun.tree`), and a block is its chain above that lock. -/
-def PrevotesHeld (T : Tree slot W delay upto) (off : ι → Bool) (V : Votes ι (List β)) (since : Nat) : Prop :=
-  ∀ i r v, off i = false → V.prevote r i v = true → ∃ n t, since ≤ n ∧ n ≤ upto ∧ T.Viable n t ∧ v <:+ t
+/-- **What a staker on the rules prevotes**: a block of the chain it holds at some slot from `since` on, or a block
+that a quorum prevoted in an earlier round (so a staker that precommitted a block may vote for it again when the
+lottery's chain has moved on). `holds i n` is the chain of staker `i` at slot `n`, above the last lock. -/
+def PrevotesHeld (holds : ι → Nat → List β) (Tb : Table ι) (off : ι → Bool) (V : Votes ι (List β)) (since upto : Nat) :
+    Prop :=
+  ∀ i r v, off i = false → V.prevote r i v = true →
+    (∃ n, since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n) ∨ ∃ r', r' < r ∧ Polka Tb V r' v
+
+/-- What the stakers on the rules hold from slot `since` on are chains that parties on the rules hold in the tree `T`
+of the chains above the last lock (`CertifiedRun.after`, `CertRun.tree`). -/
+def HoldsViable (T : Tree slot W delay upto) (off : ι → Bool) (holds : ι → Nat → List β) (since : Nat) : Prop :=
+  ∀ i n, off i = false → since ≤ n → n ≤ upto → T.Viable n (holds i n)
 
 variable {Tb : Table ι} {off : ι → Bool} {V : Votes ι (List β)} {T : Tree slot W delay upto} {since : Nat}
+  {holds : ι → Nat → List β}
 
-/-- **A locked block is on a chain that a staker on the rules held when it voted**, while at most a third of the stake
-is off the rules. -/
-theorem locked_is_held (hV : Follows Tb off V) (ho : Tb.Third off) (hp : PrevotesHeld T off V since) {r : Nat}
-    {v : List β} (l : Locked Tb V r v) : ∃ n t, since ≤ n ∧ n ≤ upto ∧ T.Viable n t ∧ v <:+ t := by
-  obtain ⟨i, _, pi, oi⟩ := Tb.quorum_has ho.twoThirds (lock_has_polka hV ho l)
-  exact hp i r v oi pi
+/-- A block that a quorum prevoted is on the chain that some staker on the rules held, while at most two thirds of the
+stake are off the rules: the first quorum for it has a staker that voted for what it held. -/
+theorem polka_is_held (two : Tb.TwoThirds off) (hp : PrevotesHeld holds Tb off V since upto) : ∀ (r : Nat) {v : List β},
+    Polka Tb V r v → ∃ i n, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n := by
+  intro r
+  induction r using Nat.strongRecOn with
+  | ind r ih =>
+    intro v pk
+    obtain ⟨i, _, pi, oi⟩ := Tb.quorum_has two pk
+    rcases hp i r v oi pi with ⟨n, a, b, c⟩ | ⟨r', lt, pk'⟩
+    · exact ⟨i, n, oi, a, b, c⟩
+    · exact ih r' lt pk'
+
+/-- **A locked block is on the chain that a staker on the rules held**, while at most a third of the stake is off the
+rules. -/
+theorem locked_is_held (hV : Follows Tb off V) (ho : Tb.Third off) (hp : PrevotesHeld holds Tb off V since upto)
+    {r : Nat} {v : List β} (l : Locked Tb V r v) : ∃ i n, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n :=
+  polka_is_held ho.twoThirds hp r (lock_has_polka hV ho l)
 
 /-- **The quorum that returns certifies the chain that grew.** Let the votes be cast from slot `since` on, and take any
 pivot that was `delay` slots old by then. Against every chain that a party on the rules holds from then on, the locked
 block has the pivot's block, which that chain has too, or is itself within it: the lock leaves no block that the
-lottery had settled, and what it locks beyond is on a chain that was held. -/
-theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hp : PrevotesHeld T off V since) {r : Nat}
-    {v : List β} (l : Locked Tb V r v) {s : Nat} (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β}
-    (v₂ : T.Viable n₂ t₂) (h₂ : s + delay ≤ n₂) (u₂ : n₂ ≤ upto) :
-    ∃ P, T.ruled P = true ∧ label slot P = s ∧ P <:+ t₂ ∧ (P <:+ v ∨ v <:+ P) := by
-  obtain ⟨n, t, sn, un, vt, vs⟩ := locked_is_held hV ho hp l
+lottery had settled, and what it locks beyond is on a chain that a staker on the rules held. -/
+theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hh : HoldsViable T off holds since)
+    (hp : PrevotesHeld holds Tb off V since upto) {r : Nat} {v : List β} (l : Locked Tb V r v) {s : Nat}
+    (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β} (v₂ : T.Viable n₂ t₂) (h₂ : s + delay ≤ n₂)
+    (u₂ : n₂ ≤ upto) : ∃ P, T.ruled P = true ∧ label slot P = s ∧ P <:+ t₂ ∧ (P <:+ v ∨ v <:+ P) := by
+  obtain ⟨i, n, oi, sn, un, vs⟩ := locked_is_held hV ho hp l
+  have vt := hh i n oi sn un
   have hd := T.delay_pos
   have su : s < upto := by omega
   obtain ⟨P, hP, eP⟩ := T.pivot_block p su
@@ -613,12 +773,13 @@ theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hp 
 
 /-- **The rules let a quorum that is back lock what grew, in one round.** The block of a pivot `delay` slots old is on
 the chain of every staker on the rules, so each of them may prevote it; when those awake have more than two thirds of
-the stake, there are votes on the rules that lock it. -/
+the stake, there are votes on the rules that lock it. (That they are cast and arrive is not said: there is no clock
+for the votes here.) -/
 theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s : Nat} (p : Pivot W delay s)
     (hs : s + delay ≤ since) (hu : since ≤ upto) (q : Tb.Quorum (fun i => awake i && !off i))
-    (hold : ∀ i, awake i = true → off i = false → ∃ t, T.Viable since t) :
+    (hh : HoldsViable T off holds since) :
     ∃ (P : List β) (V : Votes ι (List β)), T.ruled P = true ∧ label slot P = s ∧ Follows Tb off V ∧
-      PrevotesHeld T off V since ∧ Locked Tb V 0 P := by
+      PrevotesHeld holds Tb off V since upto ∧ Locked Tb V 0 P := by
   have hd := T.delay_pos
   have su : s < upto := by omega
   obtain ⟨P, hP, eP⟩ := T.pivot_block p su
@@ -636,9 +797,8 @@ theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s : Nat
   · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at h₁ h₂
     omega
   · simp only [vote, Bool.and_eq_true, decide_eq_true_eq] at pv
-    obtain ⟨⟨_, rfl⟩, aw, _⟩ := pv
-    obtain ⟨t, vt⟩ := hold i aw oi
-    exact ⟨since, t, Nat.le_refl _, hu, vt, T.viable_through_pivot p su hP eP vt hs hu⟩
+    obtain ⟨⟨_, rfl⟩, _⟩ := pv
+    exact .inl ⟨since, Nat.le_refl _, hu, T.viable_through_pivot p su hP eP (hh i since oi (Nat.le_refl _) hu) hs hu⟩
 
 /-- The votes for chains, as votes for the blocks above the block `c`. -/
 def _root_.PanZk.Zkvm.Samasika.Finality.Votes.above (V : Votes ι (List β)) (c : List β) : Votes ι (List β) :=
@@ -650,21 +810,37 @@ theorem Follows.above (hV : Follows Tb off V) (c : List β) : Follows Tb off (V.
   locked i r r' _ _ o lt h₁ h₂ ne := hV.locked i r r' _ _ o lt h₁ h₂ fun e => ne (List.append_cancel_right e)
 
 /-- **The statements signed after the quorum is back are of a chain that was held.** The lock that follows the
-statement `h` is of blocks `w` above its last block, the statements are theirs, one a block, and `w` is on a chain
+statement `h` is of blocks `w` above its last block, the statements are theirs, one a block, and `w` is on the chain
 that a staker on the rules held when the votes were cast. -/
 theorem next_statements_are_held {N : Net ι β} {Vs : Statement β → Votes ι (List β)} {h p : Statement β}
     (hV : Follows (N.table h) off (Vs h)) (ho : (N.table h).Third off)
-    (hp : PrevotesHeld T off ((Vs h).above (h.headD [])) since) (n : Next N Vs h p) :
-    ∃ w m t, p = spanOn h (h.headD []) w ∧ since ≤ m ∧ m ≤ upto ∧ T.Viable m t ∧ w <:+ t := by
+    (hp : PrevotesHeld holds (N.table h) off ((Vs h).above (h.headD [])) since upto) (n : Next N Vs h p) :
+    ∃ w i m, p = spanOn h (h.headD []) w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ w <:+ holds i m := by
   obtain ⟨w, r, _, l, rfl⟩ := n
-  obtain ⟨m, t, a, b, c, d⟩ := locked_is_held (hV.above (h.headD [])) ho hp (r := r) (v := w) l
-  exact ⟨w, m, t, rfl, a, b, c, d⟩
+  obtain ⟨i, m, a, b, c, d⟩ := locked_is_held (hV.above (h.headD [])) ho hp (r := r) (v := w) l
+  exact ⟨w, i, m, rfl, a, b, c, d⟩
+
+/-- **In a run whose producers keep the last locked block**, the statements that the next lock makes are of blocks of
+a chain of the run that has that block: the two halves of this file in one statement. -/
+theorem CertifiedRun.next_is_of_what_grew [DecidableEq β] {better : Nat → List β → List β → Bool}
+    (R : CertifiedRun slot W delay upto better) {near : Nat → List β → List β → Prop} (rule : Rule R.after near)
+    {N : Net ι β} {Vs : Statement β → Votes ι (List β)} {h p : Statement β} (hc : h.headD [] = R.cert)
+    (hV : Follows (N.table h) off (Vs h)) (ho : (N.table h).Third off)
+    (hh : HoldsViable (R.after.tree rule) off holds since)
+    (hp : PrevotesHeld holds (N.table h) off ((Vs h).above R.cert) since upto) (n : Next N Vs h p) :
+    ∃ w i m, p = spanOn h R.cert w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ w <:+ holds i m ∧
+      R.chain (holds i m ++ R.cert) := by
+  rw [← hc] at hp
+  obtain ⟨w, i, m, e, oi, a, b, c⟩ := next_statements_are_held hV ho hp n
+  exact ⟨w, i, m, hc ▸ e, oi, a, b, c, (hh i m oi a b).1⟩
 
 end Return
 
 #assert_std_axioms stakers_sign_one_statement lockedAhead_unique lockedAhead_one_block lockedAhead_height
-  signsAhead_onward holder_signs_locked tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_eq_having
-  CertifiedRun.has CertifiedRun.after CertifiedRun.genesis CertifiedRun.sound CertifiedRun.certRun locked_is_held lock_keeps_what_settled
-  a_returning_quorum_locks next_statements_are_held
+  signsAhead_onward signsAhead_ruled certified_is_locked lock_is_at_a_lock holder_signs_locked signsSpans_ahead
+  lock_makes_next tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_eq_having
+  tooth_a_longer_chain_without_the_block keeps_every_lock CertifiedRun.has CertifiedRun.after CertifiedRun.genesis
+  CertifiedRun.sound CertifiedRun.certRun polka_is_held locked_is_held lock_keeps_what_settled a_returning_quorum_locks
+  next_statements_are_held CertifiedRun.next_is_of_what_grew
 
 end PanZk.Zkvm.Samasika.Finality
