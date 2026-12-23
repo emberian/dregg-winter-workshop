@@ -20,9 +20,10 @@ use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 use serde::{Deserialize, Serialize};
+use solana_address::Address as Pubkey;
 
 use crate::config::{
-    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, RoleConfig, RoleKind, write_secret_0600,
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::deploy::role_config;
 use crate::l1::{associated_token_address, vault_address};
@@ -58,6 +59,13 @@ pub enum Commands {
         /// Provers use a GPU.
         #[arg(long)]
         gpu: bool,
+        /// A Solana program that the ledger runs, as `<its address on L1>=<its .so>`: built for SBPF version 3, and without an upgrade authority. Once
+        /// for each.
+        #[arg(long = "solana-program", value_parser = program_entry)]
+        programs: Vec<ProgramEntry>,
+        /// Where the vault program is on L1, if it is there already. Otherwise a key is made for it.
+        #[arg(long, value_parser = l1_address)]
+        program_id: Option<Pubkey>,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -114,6 +122,12 @@ pub enum LocalnetAction {
         gpu: bool,
         #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
         execution: ExecutionArg,
+        /// As `keygen`'s.
+        #[arg(long = "solana-program", value_parser = program_entry)]
+        programs: Vec<ProgramEntry>,
+        /// The address of the vault program, for programs that were built to name it.
+        #[arg(long, value_parser = l1_address)]
+        program_id: Option<Pubkey>,
     },
     /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
     Status {
@@ -133,6 +147,16 @@ pub enum LocalnetAction {
 pub enum ExecutionArg {
     CommitteeFastPath,
     StepLedgerRun,
+}
+
+fn l1_address(s: &str) -> Result<Pubkey, String> {
+    s.parse().map_err(|_| format!("{s}: not an address of L1"))
+}
+
+fn program_entry(s: &str) -> Result<ProgramEntry, String> {
+    let (address, path) = s.split_once('=').ok_or("write <address>=<path of the .so>")?;
+    let elf = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(ProgramEntry { address_hex: hex::encode(l1_address(address)?), elf_hex: hex::encode(elf) })
 }
 
 impl From<ExecutionArg> for L1ExecutionKind {
@@ -157,7 +181,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -167,6 +191,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 l1_rpc_url,
                 gpu,
                 execution: execution.into(),
+                programs,
+                program_id: program_id.map(|k| k.to_bytes()),
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -186,7 +212,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
         }
         Commands::Localnet { action } => match action {
-            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution } => {
+            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id } => {
                 let net = localnet_up(&LocalnetOptions {
                     committee_size,
                     fault_bound,
@@ -195,6 +221,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     program,
                     gpu,
                     execution: execution.into(),
+                    programs,
+                    program_id: program_id.map(|k| k.to_bytes()),
                     ..LocalnetOptions::new(dir)
                 })?;
                 for p in &net.processes {
@@ -285,6 +313,10 @@ pub struct KeygenOptions {
     /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
     pub max_seqs: u64,
     pub max_rounds: u8,
+    /// The Solana programs that the ledger runs.
+    pub programs: Vec<ProgramEntry>,
+    /// Where the vault program is on L1. `None`: a key is made for it.
+    pub program_id: Option<[u8; 32]>,
 }
 
 impl KeygenOptions {
@@ -303,6 +335,8 @@ impl KeygenOptions {
             execution: L1ExecutionKind::CommitteeFastPath,
             max_seqs: 256,
             max_rounds: 4,
+            programs: vec![],
+            program_id: None,
         }
     }
 }
@@ -426,7 +460,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let finder = public(&secret("finder.key")?);
     let faucet = public(&secret("faucet.key")?);
     // The addresses the program and the token are deployed at, where they are not there yet.
-    let program_id = public(&secret("program.key")?);
+    let program_id = o.program_id.map_or_else(|| secret("program.key").map(|s| public(&s)), Ok)?;
     let mint = public(&secret("dregg-mint.key")?);
     secret("payer.key")?;
     (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
@@ -518,6 +552,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             .collect(),
         genesis_pool: None,
         genesis_ledger_hex: String::new(),
+        programs: o.programs.clone(),
     };
     let chain = manifest.step_chain()?;
     manifest.chain_digest_hex = hex::encode(chain.digest());
@@ -621,7 +656,7 @@ fn l1_server(bind_addr: &str, program: &Path, manifest: Option<&Path>, keys_dir:
     // The vault is there before anybody is answered.
     let rpc = match (&manifest, keys_dir) {
         (Some(m), Some(keys)) => bootstrap_l1(m, &so, keys)?.rpc,
-        (Some(m), None) => LiteSvmRpc::new(&m.program_id()?, &so)?.into(),
+        (Some(m), None) => LiteSvmRpc::of_manifest(m, &so)?.into(),
         (None, Some(_)) => return Err("--bootstrap-keys-dir opens the vault of a --manifest".into()),
         (None, None) => return Err("--manifest says at which address the program is".into()),
     };
@@ -670,6 +705,9 @@ pub struct LocalnetOptions {
     pub base_port: u16,
     pub gpu: bool,
     pub execution: L1ExecutionKind,
+    /// As [`KeygenOptions`] has them.
+    pub programs: Vec<ProgramEntry>,
+    pub program_id: Option<[u8; 32]>,
     /// `solana_squared_sbf.so`; `$SOLANA_SQUARED_SBF_SO` when it is not named.
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
@@ -687,6 +725,8 @@ impl LocalnetOptions {
             base_port: k.base_port,
             gpu: false,
             execution: k.execution,
+            programs: k.programs,
+            program_id: k.program_id,
             program: None,
             binary: None,
         }
@@ -917,6 +957,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             base_port: o.base_port,
             gpu: o.gpu,
             execution: o.execution.clone(),
+            programs: o.programs.clone(),
+            program_id: o.program_id,
             ..KeygenOptions::new(&dir)
         })?;
     }

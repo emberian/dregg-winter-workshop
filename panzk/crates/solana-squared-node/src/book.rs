@@ -6,12 +6,17 @@
 //! computes it before it signs a header. So a header is of the batch that the committee locked, and an operator that leaves out an order,
 //! changes the order of two or adds one of its own gets no certificate.
 //!
-//! A batch is, in this order: a tick, L1's deposits, the public actions as they were accepted, one transaction for all trades with the
-//! public pool ([`Draft::net`]), the fee of each blind order by ticket, and then what each of them holds. An action that the ledger
-//! refuses leaves the state as it was, and so does an opened order that holds no transaction (Lean `garbage_changes_nothing`): its fee is
-//! paid.
+//! A batch is, in this order: a tick, what L1's queue brings ([`Entry`]), the public actions as they were accepted, one transaction for all
+//! trades with the public pool ([`Draft::net`]), the fee of each blind order by ticket, and then what each of them holds. An action that the
+//! ledger refuses leaves the state as it was, and so does an opened order that holds no transaction (Lean `garbage_changes_nothing`): its fee
+//! is paid.
+//!
+//! A network whose manifest names Solana programs runs them. Their accounts come down from L1 with their bytes, which the state keeps beside
+//! the ledger's digests of them ([`Held`]), and a message changes them as it would there. Nobody proves the run: whoever makes the batch again has
+//! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it.
 
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried};
+use dsig_solana_wire::crossing::marked;
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -19,21 +24,23 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
-use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::bridge_vault::{Header, message_salt};
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_slot::partial_zk::SYSTEM_PROGRAM_ID;
 use panzk_zkvm::solana_squared::batch::{Availability, Place, publish};
 use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
 use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, trace_bits};
-use panzk_zkvm::solana_squared::evidence::{Exit, Proof, StepChain, VkDesc, World};
+use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, swap_binding};
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, stripped, vk_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
 use panzk_zkvm::solana_squared::step::settle::header_of;
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, StepLeg, Transaction, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, StepError, StepLeg, Transaction, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use serde::{Deserialize, Serialize};
@@ -113,6 +120,8 @@ pub struct Env {
     pub instance: [u8; 32],
     pub epoch: u64,
     pub world: World,
+    /// The Solana programs that run here, if any do.
+    pub solana: Option<Chain>,
     pub pool: Option<PoolEnv>,
     /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: they leave nothing.
     pub claimless: bool,
@@ -130,6 +139,8 @@ impl Env {
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
+        let solana = m.solana_chain()?;
+        world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
         let has = |p: &Path| p.join("zklean_vaultfloor.zlface").is_file();
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
         Ok(Env {
@@ -138,6 +149,7 @@ impl Env {
             instance: m.vault_address()?,
             epoch: m.handoff()?.epoch,
             world,
+            solana,
             pool: PoolEnv::of(m)?,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             faucet: None,
@@ -149,6 +161,11 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
+    }
+
+    /// Whether accounts of the program at `owner` live here: it runs here, on messages whose claims somebody checks.
+    fn runs(&self, owner: &[u8; 32]) -> bool {
+        !self.claimless && self.solana.as_ref().is_some_and(|c| c.programs.deployed.iter().any(|p| p.0 == *owner))
     }
 
     /// Randomness for one use, which `parts` name.
@@ -281,6 +298,30 @@ impl Env {
 /// A floor, and a circuit admitted for it.
 pub type Admission = (Digest, Digest);
 
+/// A Solana account that came down, but for its lamports, which the ledger has with a digest of the rest: the program whose it is, its data, and its number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub owner: [u8; 32],
+    pub data: Vec<u8>,
+    pub mark: u64,
+}
+
+impl Held {
+    pub fn digest(&self) -> Root {
+        marked(self.mark, &self.owner, &self.data)
+    }
+
+    fn write(&self, w: &mut BinWriter) {
+        w.u64(self.mark);
+        w.fixed(&self.owner);
+        w.bytes(&self.data);
+    }
+
+    fn read(r: &mut BinReader<'_>) -> Option<Self> {
+        Some(Held { mark: r.u64()?, owner: r.fixed()?, data: r.vec(16 << 20)? })
+    }
+}
+
 #[derive(Clone)]
 pub struct DeskState {
     /// The number of the next batch, and L1's chain of deposits up to the first one no batch took.
@@ -296,6 +337,8 @@ pub struct DeskState {
     /// The circuits of treasuries admitted so far. Whether a treasury may pay is judged by this and not by what a node happens to have
     /// checked: a batch has to come out the same at all of them.
     pub admitted: BTreeSet<Admission>,
+    /// The accounts that came down and are here, by address.
+    pub svm: BTreeMap<[u8; 32], Held>,
 }
 
 impl DeskState {
@@ -308,19 +351,38 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new() };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), svm: BTreeMap::new() };
         s.holds(env)?;
         Ok(s)
     }
 
-    /// The ledger's accounts of the pool and the notes are under what this state has of them.
+    /// The ledger's accounts of the pool and the notes, and those with data, are under what this state has of them.
     fn holds(&self, env: &Env) -> Result<(), String> {
+        let with_data = self.ledger.accounts().filter_map(|(k, a)| match a {
+            Account::Svm { token: None, data, .. } if *data != wide(&EMPTY_DATA) => Some((address_of(k), *data)),
+            _ => None,
+        });
+        if !with_data.eq(sorted(&self.svm)) {
+            return Err("the data of an account is not the ledger's".into());
+        }
         let Some(p) = &env.pool else { return Ok(()) };
         let at = |k: &Root| self.ledger.get(k).and_then(Account::as_vk).map(|v| v.commitment);
         if at(&p.pool) != self.pool.map(|x| wide(&x.commitment())) || at(&p.notes) != self.notes.as_ref().map(|x| wide(&x.commitment())) {
             return Err("the pool or the notes are not the ledger's".into());
         }
         Ok(())
+    }
+
+    /// The Solana account at `k`, where `ledger` is the one this state goes with: `None` where nothing is.
+    fn image(&self, ledger: &Ledger, k: &[u8; 32]) -> Result<Option<AccountInfoSnapshot>, String> {
+        let of = |lamports, owner, data| Some(AccountInfoSnapshot { pubkey: *k, lamports, owner, executable: false, data });
+        match ledger.get(&key_of(k)) {
+            None => Ok(None),
+            Some(Account::Svm { lamports, token: None, .. }) => {
+                Ok(self.svm.get(k).map_or_else(|| of(*lamports, SYSTEM_PROGRAM_ID, vec![]), |h| of(*lamports, h.owner, h.data.clone())))
+            }
+            Some(_) => Err("an account of a key, or of tokens, which a message does not move here".into()),
+        }
     }
 
     /// Whether the parts agree that the ledger's root does not have.
@@ -354,6 +416,11 @@ impl DeskState {
             w.fixed(floor);
             w.fixed(circuit);
         }
+        w.u32(self.svm.len() as u32);
+        for (k, h) in &self.svm {
+            w.fixed(k);
+            h.write(&mut w);
+        }
         w.finish()
     }
 
@@ -373,10 +440,11 @@ impl DeskState {
             })?;
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
-            r.is_empty().then_some((seq, inbox_chain, ledger, pool, notes, records, admitted))
+            let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
+            r.is_empty().then_some((seq, inbox_chain, ledger, pool, notes, records, admitted, svm))
         };
-        let (seq, inbox_chain, ledger, pool, parts, records, admitted) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted };
+        let (seq, inbox_chain, ledger, pool, parts, records, admitted, svm) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, svm };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -386,7 +454,39 @@ impl DeskState {
     }
 }
 
+/// The addresses and digests of `svm`, in the order of the ledger's keys, whose first word is little-endian.
+fn sorted(svm: &BTreeMap<[u8; 32], Held>) -> impl Iterator<Item = ([u8; 32], Digest)> {
+    let by_key: BTreeMap<Root, _> = svm.iter().map(|(k, h)| (key_of(k), (*k, wide(&h.digest())))).collect();
+    by_key.into_values()
+}
+
 // --- What a proposer adds to the sealed orders ---
+
+/// An entry of L1's queue with what it brings, of which L1's chain of entries has the digest: a call's message; an account's owner, and then its
+/// data; nothing with lamports alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub of: Deposit,
+    pub brings: Vec<u8>,
+}
+
+impl Entry {
+    /// [`Deposit::to_bytes`], and then what it brings.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [self.of.to_bytes(), self.brings.clone()].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (of, brings) = b.split_first_chunk()?;
+        Some(Entry { of: Deposit::from_bytes(of), brings: brings.to_vec() })
+    }
+
+    /// The account that entry number `index` brings.
+    fn held(&self, index: u64) -> Option<Held> {
+        let (owner, data) = self.brings.split_first_chunk()?;
+        Some(Held { owner: *owner, data: data.to_vec(), mark: index }).filter(|h| h.digest() == self.of.what)
+    }
+}
 
 /// An action of a batch, with the randomness that a faucet's payment is made with.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -399,7 +499,7 @@ pub struct PublicItem {
 /// What a batch does in public. Its bytes are under the blind batch's `public` digest, which the committee locks.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublicPart {
-    /// L1's next entries, each [`Deposit::to_bytes`] in hex.
+    /// L1's next entries, each [`Entry::to_bytes`] in hex.
     pub deposits: Vec<String>,
     pub items: Vec<PublicItem>,
     /// Prices of a byte, a bit and the margin, by which blind orders pay.
@@ -419,8 +519,8 @@ impl PublicPart {
         digest50_framed(b"solana-squared.public-part/v1", &[bytes])
     }
 
-    fn deposits(&self) -> Result<Vec<Deposit>, String> {
-        self.deposits.iter().map(|d| Ok(Deposit::from_bytes(&decode_hex_exact("a deposit", d)?))).collect()
+    pub fn entries(&self) -> Result<Vec<Entry>, String> {
+        self.deposits.iter().map(|d| Entry::from_bytes(&unhex("an entry", d)?).ok_or("an entry cut short".into())).collect()
     }
 
     fn prices(&self) -> Prices {
@@ -478,6 +578,8 @@ struct Work {
     /// For the claims shown by a leg of shielded notes: how many notes there were before it.
     notes_at: BTreeMap<usize, usize>,
     state: DeskState,
+    /// The accounts that went home, as they left.
+    gone: Vec<([u8; 32], Held)>,
 }
 
 struct Swap {
@@ -543,6 +645,67 @@ impl Work {
     fn run(&mut self, t: &Transaction, proofs: Vec<Proof>) -> Result<(), String> {
         self.batch.transaction(t).map_err(why)?;
         self.proofs.extend(proofs);
+        Ok(())
+    }
+
+    /// Run a Solana message, which `enter` writes into the batch. `paid` is who has just been given how much to pay for it. The message has its
+    /// signatures, or is one that L1's queue ordered and has none.
+    fn message(
+        &mut self, env: &Env, message: &[u8], signatures: Vec<[u8; 64]>, paid: Option<([u8; 32], u64)>, enter: impl FnOnce(&mut Batch, &Transaction) -> Result<(), StepError>,
+    ) -> Result<(), String> {
+        let chain = env.solana.as_ref().ok_or("this network runs no Solana programs")?;
+        let (mut before, mut aside) = (Vec::new(), Aside::default());
+        for k in ledger_accounts(chain, message, &[])? {
+            let mut a = self.state.image(self.batch.ledger(), &k)?;
+            if let Some((_, n)) = paid.filter(|p| p.0 == k) {
+                let a = a.get_or_insert(AccountInfoSnapshot { pubkey: k, lamports: 0, owner: SYSTEM_PROGRAM_ID, executable: false, data: vec![] });
+                a.lamports = a.lamports.checked_add(n).ok_or("an amount")?;
+            }
+            before.extend(a);
+            aside.marks.extend(self.state.svm.get(&k).map(|h| (k, h.mark)));
+        }
+        let (t, proof, did) = solana_run(chain, message.to_vec(), signatures, before, &aside, vec![])?;
+        enter(&mut self.batch, &t).map_err(why)?;
+        self.proofs.push(proof);
+        for a in did.after {
+            match did.marks.get(&a.pubkey) {
+                Some(mark) => drop(self.state.svm.insert(a.pubkey, Held { owner: a.owner, data: a.data, mark: *mark })),
+                None if a.owner == SYSTEM_PROGRAM_ID && a.data.is_empty() => drop(self.state.svm.remove(&a.pubkey)),
+                None => return Err("an account with data that did not come down".into()),
+            }
+        }
+        self.gone.extend(did.gone.into_iter().map(|(mark, a)| (a.pubkey, Held { owner: a.owner, data: a.data, mark })));
+        Ok(())
+    }
+
+    /// Take in L1's entry number `index`. One that is not what L1's chain has is no entry; one that cannot be here goes back.
+    fn take_in(&mut self, env: &mut Env, index: u64, e: &Entry) -> Result<(), String> {
+        let (d, brings) = (&e.of, &e.brings);
+        let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
+        match d.kind {
+            CALL => {
+                if message_salt(brings) != d.what {
+                    return Err("another message than the entry's".into());
+                }
+                let paid = Some((address_of(&to), d.amount));
+                let run = |env: &Env, w: &mut Work| w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, t));
+                match tried(env, self, run, true) {
+                    Ok((next, ())) => *self = next,
+                    Err(_) => self.batch.bounce(to, d.amount, back, d.what).map_err(why)?,
+                }
+            }
+            ACCOUNT => {
+                let h = e.held(index).ok_or("another account than the entry's")?;
+                let came = if env.runs(&h.owner) { self.batch.arrive(to, d.amount, back, d.what) } else { Err(StepError::Place) };
+                match came {
+                    Ok(()) => drop(self.state.svm.insert(address_of(&to), h)),
+                    Err(StepError::Place) => self.batch.send_back(to, d.amount, back, d.what).map_err(why)?,
+                    Err(e) => return Err(why(e)),
+                }
+            }
+            _ if !brings.is_empty() => return Err("lamports that bring something".into()),
+            _ => self.batch.deposit_back(to, d.amount, back).map_err(why)?,
+        }
         Ok(())
     }
 
@@ -655,6 +818,11 @@ impl Work {
                     let cert = zolean_cert_hex.as_deref().map(|c| unhex("zolean_cert_hex", c)).transpose()?;
                     self.proofs.push(Proof::Floor { desc: next, admission: statement_words.clone().zip(cert) });
                 }
+                none
+            }
+            MempoolAction::Message { message_hex, signatures_hex } => {
+                let signatures = signatures_hex.iter().map(|s| decode_hex_exact("a signature", s)).collect::<Result<_, _>>()?;
+                self.message(env, &unhex("a message", message_hex)?, signatures, None, |b, t| b.transaction(t))?;
                 none
             }
             MempoolAction::FissionOrder { .. } | MempoolAction::ShieldedSwap { .. } => Err("trades run together".into()),
@@ -835,21 +1003,15 @@ fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
 }
 
 impl Draft {
-    /// Begin the batch after `state`, with L1's next `deposits`.
-    pub fn new(env: &Env, state: &DeskState, deposits: Vec<Deposit>) -> Result<Self, String> {
+    /// Begin the batch after `state`, with L1's next `entries`.
+    pub fn new(env: &mut Env, state: &DeskState, entries: &[Entry]) -> Result<Self, String> {
         let mut batch = Batch::new(env.inst, &state.ledger);
         batch.tick();
-        for d in &deposits {
-            let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
-            // This network's ledger runs no Solana program, so a message goes back to whoever sent it, and an account to its program.
-            match d.kind {
-                CALL => batch.bounce(to, d.amount, back, d.what),
-                ACCOUNT => batch.send_back(to, d.amount, back, d.what),
-                _ => batch.deposit_back(to, d.amount, back),
-            }
-            .map_err(why)?;
+        let mut w = Work { batch, proofs: vec![], notes_at: BTreeMap::new(), state: state.clone(), gone: vec![] };
+        for (index, e) in (state.ledger.inbox..).zip(entries) {
+            w.take_in(env, index, e)?;
         }
-        let w = Work { batch, proofs: vec![], notes_at: BTreeMap::new(), state: state.clone() };
+        let deposits = entries.iter().map(|e| e.of.clone()).collect();
         Ok(Draft { w, deposits, swaps: vec![], trades: vec![], held: BTreeSet::new(), items: vec![], results: vec![] })
     }
 
@@ -889,6 +1051,12 @@ impl Draft {
             MempoolAction::ShieldedSwap { sell, amount, .. } => if *sell { self.worth(*amount) } else { *amount },
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
             MempoolAction::TreasuryPay { payouts, .. } => payouts.iter().fold(0, |s, p| s.saturating_add(p.1)),
+            // All that the accounts it names have.
+            MempoolAction::Message { message_hex, .. } => {
+                let named = unhex("a message", message_hex).and_then(|m| message_accounts(&m)).unwrap_or_default();
+                let has = |k: &[u8; 32]| self.ledger().get(&key_of(k)).map_or(0, |a| net(&a.holds(), NATIVE) as u64);
+                named.iter().fold(0, |s, k| s.saturating_add(has(k)))
+            }
             _ => 0,
         }
     }
@@ -1141,8 +1309,7 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(S
     if public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());
     }
-    let deposits = public.deposits()?;
-    let mut d = Draft::new(env, pre, deposits.clone())?;
+    let mut d = Draft::new(env, pre, &public.entries()?)?;
     // Results stay by the item's place in the public part.
     let mut results: Vec<Result<Value, String>> = Vec::new();
     let mut placed = Vec::new();
@@ -1164,8 +1331,11 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(S
     let paid: Vec<bool> = blind.iter().map(|(o, _)| d.pay_blind(env, &prices, o).is_ok()).collect();
     let ran = blind.iter().zip(paid).map(|((o, p), paid)| paid && p.as_ref().is_some_and(|p| d.run_blind(env, o.bits, p).is_ok())).collect();
 
-    let Work { batch, proofs, notes_at, mut state } = d.w;
-    let tape = batch.proving_tape();
+    let deposits = d.deposits;
+    let Work { batch, proofs, notes_at, mut state, gone } = d.w;
+    let mut tape = batch.proving_tape();
+    // The run is given them with the rest of its advice, and nothing in the tape points to them.
+    tape.far.extend(accounts_beside(&tape.published(), &state.svm, &gone)?);
     let data = tape.published();
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let (zoda, coded) = publish(&data).map_err(why)?;
@@ -1180,11 +1350,24 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[(S
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
 /// compares them with the header.
 pub fn flows_of(data: &[u8]) -> Option<(Vec<Crossing>, Vec<Exit>)> {
+    told_of(data).map(|t| (t.deposits, t.exits))
+}
+
+/// What a batch's tape says of the world outside its ledger.
+struct Told {
+    deposits: Vec<Crossing>,
+    exits: Vec<Exit>,
+    /// The accounts whose data came or changed, and the exits that are accounts: each with the digest it has then.
+    accounts: Vec<(Root, Root)>,
+}
+
+fn told_of(data: &[u8]) -> Option<Told> {
     let words: Vec<u64> = data.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     // Past the header's cells, each item is its tag's block and its own words.
     // The header has how many entries the ledger had taken in.
-    let (mut t, first) = (words.get(20..)?, *words.get(13)?);
+    let (mut t, first) = (words.get(20..)?, *words.get(14)?);
     let (mut deposits, mut exits) = (Vec::new(), Vec::new());
+    let (mut there, mut gone) = (BTreeMap::new(), Vec::new());
     let root = |w: &[u64], at: usize| -> Option<Root> { w.get(at..at + 4)?.try_into().ok() };
     loop {
         let (tag, w) = (*t.first()?, t.get(4..)?);
@@ -1196,17 +1379,27 @@ pub fn flows_of(data: &[u8]) -> Option<(Vec<Crossing>, Vec<Exit>)> {
             Some(())
         };
         let len = match tag {
-            3 => return Some((deposits, exits)),
+            3 => return Some(Told { deposits, exits, accounts: there.into_iter().chain(gone).collect() }),
             4 => 0,
             5 => {
                 deposits.push(entry(0, 24, VALUE, root(w, 28)?)?);
                 32
             }
             6 => 12,
-            7 => 24,
+            7 => {
+                let (key, was, is) = (root(w, 0)?, root(w, 4)?, root(w, 12)?);
+                if is == EMPTY_DATA {
+                    there.remove(&key);
+                } else if is != was {
+                    there.insert(key, is);
+                }
+                24
+            }
             8 => 36,
             9 => {
-                exits.push(Exit::of(&Crossing { to: root(w, 0)?, n: *w.get(12)?, kind: *w.get(13)?, data: root(w, 8)? }));
+                let x = Crossing { to: root(w, 0)?, n: *w.get(12)?, kind: *w.get(13)?, data: root(w, 8)? };
+                gone.extend((x.kind == ACCOUNT).then_some((x.to, x.data)));
+                exits.push(Exit::of(&x));
                 16
             }
             10 => 4,
@@ -1224,7 +1417,13 @@ pub fn flows_of(data: &[u8]) -> Option<(Vec<Crossing>, Vec<Exit>)> {
                 32
             }
             17 => {
-                back(entry(0, 12, CALL, [0; 4])?, 4)?;
+                back(entry(0, 12, *w.get(13)?, [0; 4])?, 4)?;
+                16
+            }
+            18 => {
+                let (to, what) = (root(w, 0)?, root(w, 12)?);
+                there.insert(to, what);
+                deposits.push(entry(0, 4, ACCOUNT, carried(&root(w, 8)?, &what))?);
                 16
             }
             14 => 20,
@@ -1233,6 +1432,42 @@ pub fn flows_of(data: &[u8]) -> Option<(Vec<Crossing>, Vec<Exit>)> {
         };
         t = w.get(len..)?;
     }
+}
+
+/// What goes after the tape in a batch's published data: the bytes of each account that came down, changed or went home in it, so that whoever has
+/// the data can run the ledger on, or land the account on L1. Nothing for a batch without any. Else they are in blocks of four words, and the last
+/// word of all counts the words before it.
+fn accounts_beside(tape: &[u8], svm: &BTreeMap<[u8; 32], Held>, gone: &[([u8; 32], Held)]) -> Result<Vec<Root>, String> {
+    let told = told_of(tape).ok_or("a tape that does not read")?;
+    if told.accounts.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut w = BinWriter::new();
+    w.u32(told.accounts.len() as u32);
+    for (k, what) in &told.accounts {
+        let k = address_of(k);
+        let h = svm.get(&k).into_iter().chain(gone.iter().filter(|g| g.0 == k).map(|g| &g.1)).find(|h| h.digest() == *what);
+        w.fixed(&k);
+        h.ok_or("an account whose bytes nobody has")?.write(&mut w);
+    }
+    let mut b = w.finish();
+    b.resize((b.len() + 8).next_multiple_of(32) - 8, 0);
+    b.extend((b.len() as u64 / 8).to_le_bytes());
+    let words: Vec<u64> = b.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+    Ok(words.as_chunks::<4>().0.to_vec())
+}
+
+/// The accounts that came down, changed or went home in a batch, by its published data. `None` when they are not the ones its tape has the digests of.
+pub fn accounts_of(data: &[u8]) -> Option<Vec<([u8; 32], Held)>> {
+    let told = told_of(data)?.accounts;
+    if told.is_empty() {
+        return Some(vec![]);
+    }
+    let (rest, count) = data.split_last_chunk::<8>()?;
+    let from = rest.len().checked_sub(usize::try_from(u64::from_le_bytes(*count)).ok()?.checked_mul(8)?)?;
+    let mut r = BinReader::new(&rest[from..]);
+    let all = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<Vec<([u8; 32], Held)>>>()?;
+    told.iter().copied().eq(all.iter().map(|(k, h)| (key_of(k), h.digest()))).then_some(all)
 }
 
 #[cfg(all(test, feature = "litesvm-backend"))]
@@ -1256,8 +1491,12 @@ mod tests {
 
     impl Two {
         fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>, blind: &[(SealedOrder, Option<Payload>)]) -> Assembled {
+            self.take(deposits.iter().map(|(to, n)| Entry { of: Deposit::value(*n, solana_key(to)), brings: vec![] }).collect(), actions, blind)
+        }
+
+        fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[(SealedOrder, Option<Payload>)]) -> Assembled {
             let public = PublicPart {
-                deposits: deposits.iter().map(|(to, n)| hex::encode(Deposit::value(*n, solana_key(to)).to_bytes())).collect(),
+                deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
                 items: actions
                     .into_iter()
                     .map(|action| PublicItem { seed_hex: matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32])), action })
@@ -1273,6 +1512,9 @@ mod tests {
             let bytes = a.after.to_bytes();
             let again = DeskState::from_bytes(&self.member, &bytes).unwrap();
             assert_eq!((again.to_bytes(), again.ledger.commitment()), (bytes, a.header.post_state));
+            // Whoever has the data has the accounts that the batch changed, as the state has them.
+            let accounts = accounts_of(&a.data).unwrap();
+            assert!(accounts.iter().all(|(k, h)| a.after.svm.get(k) == Some(h) || a.exits.iter().any(|x| x.recipient == *k && x.data == h.digest())));
             // The claims of the batch have their proofs.
             self.member.prepare(a.batch.claims().iter().zip(&a.proofs)).unwrap();
             assert!(stripped(&self.member.world, &self.member.of, a.batch.claims(), &a.proofs).unwrap().is_empty());
@@ -1283,6 +1525,90 @@ mod tests {
         fn commitment(&self, k: &Root) -> Digest {
             self.state.ledger.get(k).unwrap().as_vk().unwrap().commitment
         }
+    }
+
+    const COUNTERS: [u8; 32] = [0xC0; 32];
+    const COUNTER: [u8; 32] = [0xC1; 32];
+    const HELD: u64 = 5_000_000;
+
+    /// The counter goes down, is counted on by messages of a signer here and of L1's queue, and leaves. What the program or the ledger refuses changes
+    /// nothing, and an entry that cannot be here goes back.
+    #[test]
+    fn an_account_comes_down_is_changed_by_messages_and_leaves() {
+        use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Instruction, message, release_data};
+        let dir = tempfile::tempdir().unwrap();
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
+        let elf = std::fs::read(built).expect("scripts/emit-all panzk/crossing-counter-sbf");
+        let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
+        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs, ..KeygenOptions::new(dir.path().join("net")) };
+        let m = generate_cluster_configs(&options).unwrap().manifest;
+        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &m).unwrap();
+        let chain = member.solana.clone().unwrap();
+        let mut t = Two { sequencer, member, state };
+        let alice = SigningKey::from_bytes(&[0x61; 32]);
+        let hers = alice.verifying_key().to_bytes();
+        let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();
+        // Entry number `index`: an account of the program `owner` at the address `to`, whose shell has it back.
+        let account = |index: u64, to: [u8; 32], owner: [u8; 32], data: Vec<u8>| {
+            let what = marked(index, &owner, &data);
+            let of = Deposit { asset: NATIVE, amount: HELD, to: solana_key(&to), kind: ACCOUNT, back: [0x5e; 32], what };
+            Entry { of, brings: [&owner[..], &data].concat() }
+        };
+        let count = |n: u8| Instruction { program: COUNTERS, accounts: vec![(COUNTER, false, true), (hers, true, false)], data: vec![n] };
+        let signed = |m: Vec<u8>, by: &SigningKey| MempoolAction::Message { signatures_hex: vec![hex::encode(by.sign(&m).to_bytes())], message_hex: hex::encode(m) };
+
+        // The counter at 3; and an account of a program that does not run here, which goes back as it came.
+        let purse = Entry { of: Deposit::value(100_000, solana_key(&hers)), brings: vec![] };
+        let five = message(&chain, 0, &hers, &[count(5)]);
+        let a = t.take(vec![purse, account(1, COUNTER, COUNTERS, counted(3)), account(2, [0xC2; 32], [9; 32], vec![1])], vec![
+            signed(five.clone(), &alice),
+            signed(five, &alice),
+            signed(message(&chain, 1, &hers, &[count(1)]), &SigningKey::from_bytes(&[0x62; 32])),
+        ], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false], "once, and by its holder: {:?}", a.results);
+        assert_eq!(a.exits, [Exit::of(&Crossing::given_back(key_of(&[0x5e; 32]), HELD, 2))]);
+        assert_eq!(t.state.svm, BTreeMap::from([(COUNTER, Held { owner: COUNTERS, data: counted(8), mark: 1 })]));
+        // Its evidence is what a member reads from the network, and no proof is in it.
+        for p in &a.proofs {
+            let mut w = BinWriter::new();
+            crate::wire::write_claim_proof(&mut w, p, &[]).unwrap();
+            let b = w.finish();
+            println!("the evidence of a message on the network: {} bytes", b.len());
+            let read = read_claim_proof(&mut BinReader::new(&b)).unwrap();
+            assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &[read]).unwrap().is_empty());
+        }
+
+        // L1's queue orders a message, which its signer signed there; and one that the program refuses.
+        let post = |m: Vec<u8>| Entry { of: Deposit { asset: NATIVE, amount: 50_000, to: solana_key(&hers), kind: CALL, back: hers, what: message_salt(&m) }, brings: m };
+        let a = t.take(vec![post(message(&chain, 2, &hers, &[count(2)])), post(message(&chain, 3, &hers, &[count(0)]))], vec![], &[]);
+        assert_eq!((a.exits.len(), &t.state.svm[&COUNTER].data), (1, &counted(10)), "the counter is made already, so the second goes back");
+        assert_eq!(a.exits[0], Exit::of(&Crossing::given_back(key_of(&hers), 50_000, 4)));
+
+        // It leaves with what it became, and its bytes are in the data that names it.
+        let data = t.state.svm[&COUNTER].data.clone();
+        let (signs, bump) = solana_address::Address::find_program_address(&[dsig_solana_wire::crossing::SIGNER_SEED], &solana_address::Address::new_from_array(COUNTERS));
+        let none = (SYSTEM_PROGRAM_ID, false, false);
+        let accounts = vec![(COUNTER, false, true), (signs.to_bytes(), false, false), (hers, true, true), none, (BRIDGE_PROGRAM, false, false), none, none, none, (BRIDGE_PROGRAM, false, false), (hers, true, true)];
+        let leave = Instruction { program: COUNTERS, accounts, data: [&b"SSQcross"[..], &[0, bump]].concat() };
+        let home = marked(1, &COUNTERS, &data);
+        let release = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(COUNTER, false, true)], data: release_data(HELD, &home) };
+        let a = t.batch(&[], vec![signed(message(&chain, 4, &hers, &[leave, release]), &alice)], &[]);
+        assert_eq!(a.exits, [Exit { recipient: COUNTER, amount: HELD, kind: ACCOUNT, data: home }], "{:?}", a.results);
+        assert_eq!(accounts_of(&a.data).unwrap(), [(COUNTER, Held { owner: COUNTERS, data, mark: 1 })]);
+        assert!(t.state.svm.is_empty());
+
+        // Other bytes than L1's chain has are no entry, and a state with other bytes than its ledger's does not read.
+        let mut wrong = account(5, COUNTER, COUNTERS, counted(3));
+        *wrong.brings.last_mut().unwrap() ^= 1;
+        assert!(Draft::new(&mut t.member, &t.state, &[wrong]).is_err());
+        t.take(vec![account(5, COUNTER, COUNTERS, counted(3))], vec![], &[]);
+        let mut other = t.state.clone();
+        other.svm.get_mut(&COUNTER).unwrap().data[33] ^= 1;
+        assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
+        other.svm.clear();
+        assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
     }
 
     #[test]

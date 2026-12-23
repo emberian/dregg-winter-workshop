@@ -76,7 +76,7 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
     let s = l.observe_vault().unwrap();
     let at = s.place(vault).unwrap();
     let inbox_chain = s.pending_deposits.iter().fold(s.inbox_chain, |c, d| {
-        let e = d.to_deposit().unwrap();
+        let e = d.to_entry().unwrap().of;
         vault::deposit_link(&HostKeccak256, &c, d.index, d.amount, &e.to, e.kind, &dsig_solana_wire::ledger_run::bytes(&e.data()))
     });
     Header {
@@ -124,7 +124,7 @@ fn a_committee_vault_over_http() {
     assert!(l.deposit(5_000_000, &solana_key(&A), None).unwrap() > 0, "the server says what a transaction took");
     l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
     let s = l.observe_vault().unwrap();
-    let seen: Vec<_> = s.pending_deposits.iter().map(|d| (d.index, d.amount, d.to_deposit().unwrap().to, d.back_pubkey)).collect();
+    let seen: Vec<_> = s.pending_deposits.iter().map(|d| (d.index, d.amount, d.to_entry().unwrap().of.to, d.back_pubkey)).collect();
     assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
@@ -421,4 +421,67 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     println!("a batch settled by its proof of {} bytes: {units} units", 8 * proof_words.len());
     assert_eq!(l.observe_vault().unwrap().state, after.commitment());
     everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
+}
+
+/// Accounts of a manifest's program leave L1 with their bytes in the queue's observation, and are landed: with a few bytes in the instruction, with
+/// more in an account that is written first, and one given back with none.
+#[test]
+fn accounts_leave_and_land() {
+    use dsig_solana_wire::ledger_run::ACCOUNT;
+    let dir = tempfile::tempdir().unwrap();
+    let elf = std::fs::read(workshop().join("dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so")).expect("scripts/emit-all panzk/crossing-counter-sbf");
+    let (counters, holder) = (Pubkey::new_from_array([0xC0; 32]), Keypair::new_from_array([0x61; 32]));
+    let options = KeygenOptions {
+        max_seqs: 1,
+        max_rounds: 1,
+        ticket_bits: 1,
+        programs: vec![crate::config::ProgramEntry { address_hex: hex::encode(counters), elf_hex: hex::encode(elf) }],
+        program_id: Some([97; 32]),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let n = Net { keys: made.keys_dir, manifest: NetworkManifest { genesis_pool: None, ..made.manifest }, committee, _dir: dir };
+    let l = n.open();
+    let payer = l.payer.clone().unwrap();
+    let hers = holder.pubkey().to_bytes();
+    let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();
+    let (signs, bump) = Pubkey::find_program_address(&[crossing::SIGNER_SEED], &counters);
+    let by = AccountMeta::new_readonly(holder.pubkey(), true);
+    let call = |accounts: Vec<AccountMeta>, data: Vec<u8>, by: &[&Keypair]| l.send(&[Instruction { program_id: counters, accounts, data }], by, CALL_UNITS);
+
+    let keys: Vec<Keypair> = (0xC1..0xC4).map(|n| Keypair::new_from_array([n; 32])).collect();
+    for (i, k) in keys.iter().enumerate() {
+        let make = solana_system_interface::instruction::create_account(&payer.pubkey(), &k.pubkey(), 5_000_000, 40, &counters);
+        l.send(&[make], &[&payer, k], CALL_UNITS).unwrap();
+        call(vec![rw(k.pubkey()), by.clone()], vec![0], &[&payer, &holder]).unwrap();
+        call(vec![rw(k.pubkey()), by.clone()], vec![3], &[&payer, &holder]).unwrap();
+        let (shell, mover) = (l.pda(&[crossing::SHELL_SEED, k.pubkey().as_ref()]), l.pda(&[crossing::MOVER_SEED, &l.vault_address, counters.as_ref()]));
+        let accounts = vec![rw(k.pubkey()), ro(signs), signer(&payer), rw(shell), rw(l.vault()), ro(mover), rw(l.record(vault::DEPOSIT_SEED, i as u64)), ro(SYSTEM), ro(l.program()), by.clone()];
+        call(accounts, [&b"SSQcross"[..], &[0, bump]].concat(), &[&payer, &holder]).unwrap();
+    }
+    let s = l.observe_vault().unwrap();
+    for (i, d) in s.pending_deposits.iter().enumerate() {
+        let e = d.to_entry().unwrap();
+        assert_eq!((e.of.kind, &e.brings), (ACCOUNT, &[counters.as_ref(), &counted(3)].concat()), "entry {i}");
+    }
+
+    // What the ledger made of them is the committee's word here.
+    let became = [counted(9), vec![7; 6_000], vec![]];
+    let exits: Vec<Exit> = vec![
+        Exit { recipient: keys[0].pubkey().to_bytes(), amount: 5_000_000, kind: ACCOUNT, data: crossing::marked(0, counters.as_array(), &became[0]) },
+        Exit { recipient: keys[1].pubkey().to_bytes(), amount: 5_000_000, kind: ACCOUNT, data: crossing::marked(1, counters.as_array(), &became[1]) },
+        Exit::of(&Crossing::given_back(panzk_zkvm::solana_squared::step::claims::key_of(&s.pending_deposits[2].back_pubkey), 5_000_000, 2)),
+    ];
+    let h = next(&l, l.vault_address, [5; 50], &exits);
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]), true)).unwrap();
+    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, data: data.to_vec() });
+    assert!(land(0, &counted(8)).is_err(), "other bytes than it went home with");
+    for (i, k) in keys.iter().enumerate() {
+        let units = land(i, &became[i]).unwrap();
+        let shell = l.account(&l.pda(&[crossing::SHELL_SEED, k.pubkey().as_ref()])).unwrap().unwrap();
+        let there = if i == 2 { counted(3) } else { became[i].clone() };
+        assert_eq!((shell.data[crossing::S_PHASE], &shell.data[crossing::S_DATA..]), (crossing::HOME, &there[..]));
+        println!("landed with {} bytes for {units} units", there.len());
+    }
 }

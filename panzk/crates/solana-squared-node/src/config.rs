@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::crossing::strict_elf;
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::blind_seq::Registration;
 use panzk_zkvm::solana_squared::economics::{Prices, Risk};
-use panzk_zkvm::solana_squared::evidence::StepChain;
+use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
+use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
+use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+use panzk_zkvm::solana_squared::evidence::{Chain, StepChain};
 use panzk_zkvm::solana_squared::solana_key;
 use panzk_zkvm::solana_squared::step::{self, wide};
 use serde::{Deserialize, Serialize};
@@ -89,6 +93,14 @@ fn default_epoch_slots() -> u64 {
     16
 }
 
+/// A Solana program that the ledger runs: the one that is at this address on L1, with the same code, which nobody can change there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramEntry {
+    pub address_hex: String,
+    /// The program's file as it is deployed, built for SBPF version 3.
+    pub elf_hex: String,
+}
+
 /// Shared cluster genesis and L1 anchor (`network.toml`), readable by all roles and wallets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkManifest {
@@ -131,11 +143,21 @@ pub struct NetworkManifest {
     pub genesis_pool: Option<GenesisPoolConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
+    /// The Solana programs the ledger runs. They are in its name: another list is another instance. Their accounts and messages come down from L1
+    /// to it where the committee vouches for a batch ([`L1ExecutionKind::CommitteeFastPath`]); any other goes back as it came.
+    #[serde(default)]
+    pub programs: Vec<ProgramEntry>,
 }
 
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
     let bytes = hex::decode(s.trim()).map_err(|e| format!("{field}: invalid hex ({e})"))?;
     bytes.try_into().map_err(|v: Vec<u8>| format!("{field}: expected {N} bytes, got {}", v.len()))
+}
+
+impl ProgramEntry {
+    pub fn elf(&self) -> Result<Vec<u8>, String> {
+        hex::decode(self.elf_hex.trim()).map_err(|e| format!("programs.elf_hex: {e}"))
+    }
 }
 
 impl NetworkManifest {
@@ -216,13 +238,31 @@ impl NetworkManifest {
     }
 
     pub fn step_chain(&self) -> Result<StepChain, String> {
-        let vault = self.vault_address()?;
         Ok(StepChain {
-            id: solana_key(&vault),
+            id: solana_key(&self.vault_address()?),
             profile: self.bin_profile(),
-            solana: None,
+            solana: self.solana_chain()?.map(|c| c.digest()),
             floors: None,
         })
+    }
+
+    /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.
+    pub fn solana_chain(&self) -> Result<Option<Chain>, String> {
+        if self.programs.is_empty() {
+            return Ok(None);
+        }
+        let mut deployed: Vec<([u8; 32], Program)> = Vec::new();
+        for p in &self.programs {
+            let (address, elf) = (decode_hex_exact("programs.address_hex", &p.address_hex)?, p.elf()?);
+            let (code, data, entry) = strict_elf(&elf).ok_or_else(|| format!("the program {} is not of SBPF version 3", p.address_hex))?;
+            if deployed.iter().any(|d| d.0 == address) {
+                return Err(format!("the program {} is named twice", p.address_hex));
+            }
+            let code = code.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+            deployed.push((address, Program::new(SbpfVersion::V3, code, entry as usize, data.to_vec())));
+        }
+        let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime() };
+        Ok(Some(Chain { id: solana_key(&self.vault_address()?), assets: Default::default(), bridged: Default::default(), programs, profile: self.bin_profile() }))
     }
 
     pub fn genesis_ledger(&self) -> Result<step::Ledger, String> {
@@ -263,6 +303,8 @@ impl NetworkManifest {
             "vault": hex::encode(vault),
             "chain": hex::encode(step_chain.digest()),
             "instance": hex::encode(instance),
+            // What a Solana message for this ledger names in place of a blockhash begins with it; null when the ledger runs none.
+            "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "anchor": hex::encode(handoff.to_bytes()),
         }))
     }

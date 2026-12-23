@@ -380,12 +380,15 @@ impl Common {
             opening: v.state.ledger.open(key),
         };
         light_verify(&self.manifest.handoff()?, &p, key, account).map_err(why)?;
+        // Of a Solana account that came down: whose it is, its data, and the number it left L1 under.
+        let held = wide(key)[..32].try_into().ok().and_then(|k: [u8; 32]| v.state.svm.get(&k));
         let (vk, escape) = (account.as_vk(), |by| v.state.ledger.escape(key, by).map(hex::encode));
         Ok(json!({
             "key_hex": hex::encode(&wide(key)[..32]), "seq": v.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
             "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(v.package()),
             "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
             "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
+            "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
             // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
             "place": key[0] & 0xffff_ffff,
             "escape": {

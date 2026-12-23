@@ -24,7 +24,7 @@ use super::{
     RoleConfig, RpcResponse, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
-use crate::book::{Assembled, CLAIMLESS, Draft, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message};
+use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_PAIRS;
 use crate::wal::RecordedPreconf;
@@ -34,7 +34,7 @@ use crate::wire::{
 };
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::step::narrow;
-use panzk_zkvm::solana_squared::{Account, Deposit};
+use panzk_zkvm::solana_squared::Account;
 
 /// Batches sequenced and not settled, at most.
 const MOST_UNSETTLED: usize = KEPT;
@@ -342,20 +342,20 @@ impl Sequencer {
     fn begin(&mut self, c: &mut Common) -> Result<(), String> {
         let first = self.head.ledger.inbox;
         let queue = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|d| d.index >= first).take(MOST_DEPOSITS);
-        let mut deposits: Vec<Deposit> = queue.enumerate().take_while(|(i, d)| d.index == first + *i as u64).map(|(_, d)| d.to_deposit()).collect::<Result<_, _>>()?;
+        let mut entries: Vec<Entry> = queue.enumerate().take_while(|(i, d)| d.index == first + *i as u64).map(|(_, d)| d.to_entry()).collect::<Result<_, _>>()?;
         let idle = self.waiting.is_empty() && self.blind.is_empty();
-        if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= deposits.len()) {
+        if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
             return Ok(());
         }
         loop {
-            match Draft::new(&c.env, &self.head, deposits.clone()) {
+            match Draft::new(&mut c.env, &self.head, &entries) {
                 Ok(d) => {
                     self.draft = Some(d);
                     return Ok(());
                 }
                 // Fewer refunds fit a batch than it takes deposits.
-                Err(e) if deposits.is_empty() => return Err(e),
-                Err(_) => drop(deposits.pop()),
+                Err(e) if entries.is_empty() => return Err(e),
+                Err(_) => drop(entries.pop()),
             }
         }
     }
@@ -542,7 +542,7 @@ impl Sequencer {
         let n = d.deposits();
         let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(n);
         let public = PublicPart {
-            deposits: deposits.map(|x| Ok(hex::encode(x.to_deposit()?.to_bytes()))).collect::<Result<_, String>>()?,
+            deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
             items: d.items().to_vec(),
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
         }

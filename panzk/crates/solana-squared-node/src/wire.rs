@@ -15,11 +15,12 @@ use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff, Header};
 use panzk_zkvm::sem_vm::SemVmZkProof;
+use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{
     self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Seal, SealedOrder, Tick, Vote,
 };
-use panzk_zkvm::solana_squared::evidence::{Exit, Proof, VkDesc};
+use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
@@ -1069,6 +1070,21 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             w.u64(pl.nonce);
             write_tx_opening(w, &pl.opening);
         }
+        // A message with its accounts as they were: whoever reads this runs it.
+        Proof::Solana(p) if p.steps.is_none() && p.runs.is_empty() && p.aside.brought.is_empty() => {
+            w.u8(7);
+            w.bytes(&p.message);
+            w.bytes(p.signatures.as_flattened());
+            w.u32(p.before.len() as u32);
+            for a in &p.before {
+                w.fixed(&a.pubkey);
+                w.u64(a.lamports);
+                w.fixed(&a.owner);
+                w.bool(a.executable);
+                w.bytes(&a.data);
+                w.opt(p.aside.marks.get(&a.pubkey), |w, m| w.u64(*m));
+            }
+        }
         other => return Err(format!("unsupported Proof wire variant: {other:?}")),
     }
     Ok(())
@@ -1270,6 +1286,18 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 nonce,
                 opening,
             }))
+        }
+        7 => {
+            let message = r.vec(1 << 16)?;
+            let (signatures, rest) = r.slice(1 << 16)?.as_chunks::<64>();
+            let signatures = rest.is_empty().then(|| signatures.to_vec())?;
+            let (mut before, mut aside) = (Vec::new(), Aside::default());
+            for _ in 0..r.u32()? {
+                let a = AccountInfoSnapshot { pubkey: r.fixed()?, lamports: r.u64()?, owner: r.fixed()?, executable: r.bool()?, data: r.vec(16 << 20)? };
+                aside.marks.extend(r.opt(|r| r.u64())?.map(|m| (a.pubkey, m)));
+                before.push(a);
+            }
+            Proof::Solana(Box::new(SolanaProof { message, signatures, before, aside, runs: BTreeMap::new(), steps: None }))
         }
         _ => return None,
     })
@@ -1494,6 +1522,12 @@ pub enum MempoolAction {
         consent_signature_hex: String,
         statement_words: Option<Vec<u64>>,
         zolean_cert_hex: Option<String>,
+    },
+    /// Run a legacy Solana message, made for this ledger (`evidence::message`), on the accounts that came down to it.
+    Message {
+        message_hex: String,
+        /// Of the message's signers, in its order.
+        signatures_hex: Vec<String>,
     },
 }
 

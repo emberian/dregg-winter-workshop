@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, Preconf, cert_message};
+use dsig_solana_wire::bridge_vault::{self as bridge, HEADER_BYTES, Header, Preconf, cert_message};
+use dsig_solana_wire::crossing::{MOVER_SEED, SHELL_SEED, SIGNER_SEED, marked};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::StreamExt as _;
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
-use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc};
+use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Instruction, Proof, StepChain, VkDesc, message, release_data};
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
@@ -39,12 +40,16 @@ use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Keys, Ledger, Moves, R
 use panzk_zkvm::solana_squared::vault::{self, VaultProof};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net, solana_key};
 use serde_json::{Value, json};
+use solana_address::Address as Pubkey;
+use solana_instruction::{AccountMeta, Instruction as L1Instruction};
+use solana_keypair::Keypair;
+use solana_signer::Signer as _;
 use solana_squared_node::book::{
-    DeskState, Env, PoolEnv, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits,
+    DeskState, Env, PoolEnv, PublicItem, PublicPart, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
 };
 use solana_squared_node::cli::{KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
-use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, RoleConfig, load_ed25519_signing_key, load_secret_32};
-use solana_squared_node::l1::{L1Action, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client};
+use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
+use solana_squared_node::l1::{L1Action, L1Adapter as _, L1Rpc as _, L1VaultSnapshot, SolanaRpcL1Client};
 use solana_squared_node::wire::{
     BinReader, BinWriter, MempoolAction, PeerId, Sequencing, WireMsg, WsEvent, decode_availability, decode_ticket_key, decode_vote, encode_availability,
     encode_blind_batch, encode_blind_cert, encode_onetime_sig, encode_settled_step_batch, read_op_cert, write_claim_proof, write_sealed_order,
@@ -189,10 +194,16 @@ impl Shown {
 }
 
 impl Net {
-    /// A network on ports that nobody has.
     fn up(execution: L1ExecutionKind) -> Net {
+        Self::with(|o| o.execution = execution)
+    }
+
+    /// A network on ports that nobody has.
+    fn with(change: impl FnOnce(&mut KeygenOptions)) -> Net {
         let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { base_port: free_ports(), execution, ..KeygenOptions::new(dir.path()) }).unwrap();
+        let mut options = KeygenOptions { base_port: free_ports(), ..KeygenOptions::new(dir.path()) };
+        change(&mut options);
+        let made = generate_cluster_configs(&options).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
             let c = RoleConfig::load(path).unwrap();
             RoleConfig { auth_token: Some(TOKEN.into()), poll_interval_ms: 50, ..c }.save(path).unwrap();
@@ -1130,6 +1141,149 @@ fn nine_processes_run_the_whole_ledger() {
     let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
     timed("an equivocation", || two_promises_cost_the_bond(&n));
     timed("a corrupt operator", || members_sign_only_what_they_locked(&n, &events, &treasury, &candidates));
+}
+
+// --- 5c. An account of a Solana program ---
+
+const COUNTERS: Pubkey = Pubkey::new_from_array([0xC0; 32]);
+const SYSTEM: [u8; 32] = [0; 32];
+
+fn writes(k: Pubkey) -> AccountMeta {
+    AccountMeta::new(k, false)
+}
+
+fn reads(k: Pubkey) -> AccountMeta {
+    AccountMeta::new_readonly(k, false)
+}
+
+impl Net {
+    /// A transaction of anybody's on L1, paid by the first of `by`: the units it took.
+    fn on_l1(&self, instructions: &[L1Instruction], by: &[&Keypair]) -> Result<u64, String> {
+        let mut all = instructions.to_vec();
+        all.push(solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(400_000));
+        let m = solana_message::Message::new_with_blockhash(&all, Some(&by[0].pubkey()), &self.l1.rpc.latest_blockhash()?);
+        let tx = solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::Legacy(m), by).map_err(|e| e.to_string())?;
+        self.l1.rpc.submit(&tx)
+    }
+
+    fn pda(&self, seeds: &[&[u8]]) -> Pubkey {
+        Pubkey::find_program_address(seeds, &Pubkey::new_from_array(self.m().program_id().unwrap())).0
+    }
+
+    /// The next entry's record in the vault's queue.
+    fn entry(&self) -> Pubkey {
+        self.pda(&[bridge::DEPOSIT_SEED, &self.vault(), &self.see().deposits_total_count.to_le_bytes()])
+    }
+
+    /// The data of the Solana account at `k`, and its number, as the gateway has them.
+    fn held(&self, k: &[u8; 32]) -> (u64, Vec<u8>, u64) {
+        let (s, v) = (self.shown(&key_of(k)), ask("GET", &format!("{}/light/account/{}", self.gateway, hex_of(&key_of(k))), None).unwrap());
+        let (data, owner, number) = (unhex(&v["data_hex"]), unhex(&v["owner_hex"]).try_into().unwrap(), num(&v["number"]));
+        let Account::Svm { data: digest, .. } = &s.account else { panic!("not a Solana account") };
+        assert_eq!(*digest, wide(&marked(number, &owner, &data)), "the bytes are the ones the light proof is of");
+        (s.lamports, data, number)
+    }
+}
+
+/// A counter lives on Solana, goes down to the network, is counted there by its own program, on messages sent to the network and through L1's
+/// queue, and comes home with the count, where the program counts on. One member of the committee at a
+/// time is away meanwhile.
+#[test]
+fn a_counter_crosses_and_comes_home() {
+    let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"));
+    let elf = elf.expect("scripts/emit-all panzk/crossing-counter-sbf");
+    let n = Net::with(|o| {
+        // The program names the bridge on Solana, so the bridge is there.
+        o.program_id = Some([97; 32]);
+        o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
+    });
+    let chain = n.m().solana_chain().unwrap().unwrap();
+    let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+    assert_eq!(text(&network["solana"]), hex::encode(chain.digest()));
+    let (alice, holder, counter) = (user(60), Keypair::new_from_array([60; 32]), Keypair::new_from_array([0xC1; 32]));
+    let (hers, k) = (addr(&alice), counter.pubkey());
+    let at = k.to_bytes();
+    let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();
+    const HAS: u64 = 5_000_000;
+
+    // On Solana: alice makes a counter and counts to 3.
+    n.l1.airdrop_rpc(&hers, 1_000_000_000).unwrap();
+    let count_there = |by: u8| n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts: vec![writes(k), AccountMeta::new_readonly(holder.pubkey(), true)], data: vec![by] }], &[&holder]);
+    let make = solana_system_interface::instruction::create_account(&holder.pubkey(), &k, HAS, 40, &COUNTERS);
+    n.on_l1(&[make], &[&holder, &counter]).unwrap();
+    count_there(0).unwrap();
+    count_there(3).unwrap();
+    // What she pays with below, which is hers there as here.
+    n.deposit(&hers, 100_000);
+
+    // It leaves by its program's own instruction.
+    let vault = Pubkey::new_from_array(n.vault());
+    let (signs, bump) = Pubkey::find_program_address(&[SIGNER_SEED], &COUNTERS);
+    let (shell, mover) = (n.pda(&[SHELL_SEED, &at]), n.pda(&[MOVER_SEED, &n.vault(), COUNTERS.as_ref()]));
+    let (none, to) = (Pubkey::new_from_array(SYSTEM), Pubkey::new_from_array(n.m().program_id().unwrap()));
+    let accounts = vec![
+        writes(k), reads(signs), AccountMeta::new(holder.pubkey(), true), writes(shell), writes(vault), reads(mover), writes(n.entry()), reads(none), reads(to),
+        AccountMeta::new_readonly(holder.pubkey(), true),
+    ];
+    let t = Instant::now();
+    let left = n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data: [&b"SSQcross"[..], &[0, bump]].concat() }], &[&holder]).unwrap();
+    assert!(count_there(1).is_err(), "it is not there");
+    n.still();
+    println!("the counter leaves L1 for {left} units, and is in a settled batch after {:.2?}", t.elapsed());
+    let (lamports, data, number) = n.held(&at);
+    assert_eq!((lamports, &data), (HAS, &counted(3)));
+
+    // Below: messages for this ledger. A member that is away when the counter changes has the change from the others.
+    let count = |by: u8| Instruction { program: COUNTERS.to_bytes(), accounts: vec![(at, false, true), (hers, true, false)], data: vec![by] };
+    let send = |m: &[u8], by: &SigningKey| MempoolAction::Message { message_hex: hex::encode(m), signatures_hex: vec![hex::encode(by.sign(m).to_bytes())] };
+    n.of.kill("committee-3").unwrap();
+    let five = message(&chain, 0, &hers, &[count(5)]);
+    let t = Instant::now();
+    n.act(|_| send(&five, &alice));
+    println!("a message: from the wallet to a settled batch in {:.2?}", t.elapsed());
+    assert_eq!(n.held(&at), (HAS, counted(8), number));
+    n.refused("the same message again", |_| send(&five, &alice));
+    let six = message(&chain, 1, &hers, &[count(6)]);
+    n.refused("a message with another's signature", |_| send(&six, &user(61)));
+    n.refused("a message the program refuses", |_| send(&message(&chain, 2, &hers, &[count(0)]), &alice));
+    n.of.start("committee-3").unwrap();
+    n.of.kill("committee-0").unwrap();
+
+    // One that alice signs on Solana, by a transaction there.
+    let two = message(&chain, 3, &hers, &[count(2)]);
+    let post = [&[bridge::POST][..], &20_000u64.to_le_bytes(), &hers, &two].concat();
+    let accounts = vec![AccountMeta::new(holder.pubkey(), true), writes(vault), writes(n.entry()), reads(none), AccountMeta::new_readonly(holder.pubkey(), true)];
+    let t = Instant::now();
+    n.on_l1(&[L1Instruction { program_id: to, accounts, data: post }], &[&holder]).unwrap();
+    n.still();
+    println!("a message through L1's queue: in a settled batch after {:.2?}", t.elapsed());
+    assert_eq!(n.held(&at), (HAS, counted(10), number));
+    n.of.start("committee-0").unwrap();
+
+    // It leaves the network the way it left Solana.
+    let (sys, below) = ((SYSTEM, false, false), (BRIDGE_PROGRAM, false, false));
+    let accounts = vec![(at, false, true), (signs.to_bytes(), false, false), (hers, true, true), sys, below, sys, sys, sys, below, (hers, true, true)];
+    let leave = Instruction { program: COUNTERS.to_bytes(), accounts, data: [&b"SSQcross"[..], &[0, bump]].concat() };
+    let release = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(at, false, true)], data: release_data(HAS, &marked(number, COUNTERS.as_array(), &counted(10))) };
+    let out = message(&chain, 4, &hers, &[leave, release]);
+    let t = Instant::now();
+    let seq = n.act(|_| send(&out, &alice));
+    println!("the counter leaves the network: settled in {:.2?}", t.elapsed());
+
+    // Whoever has the batch's published data can land it.
+    let s = n.served(1, seq);
+    let (exits, accounts) = (flows_of(&s.data).unwrap().1, accounts_of(&s.data).unwrap());
+    let [(key, is)] = &accounts[..] else { panic!("one account: {accounts:?}") };
+    assert_eq!((key, &is.data, exits.len()), (&at, &counted(10), 1));
+    let landed = n.l1.execute_action(&L1Action::LandAccount { header: s.header, exits, index: 0, data: is.data.clone() }).unwrap();
+    let payer = Pubkey::new_from_array(n.key("payer.key").verifying_key().to_bytes());
+    let accounts = vec![writes(k), reads(signs), writes(shell), writes(holder.pubkey()), writes(payer), reads(to)];
+    let fetched = n.on_l1(&[L1Instruction { program_id: COUNTERS, accounts, data: [&b"SSQcross"[..], &[1, bump]].concat() }], &[&holder]).unwrap();
+    println!("on Solana: landed for {landed} units, fetched by its program for {fetched}");
+    let home = || n.l1.rpc.accounts(&[k]).unwrap().remove(0).unwrap();
+    assert_eq!((home().owner, home().lamports, home().data), (COUNTERS.to_bytes(), HAS, counted(10)));
+    count_there(1).unwrap();
+    assert_eq!(home().data, counted(11));
 }
 
 // --- 6. The end of a vault ---

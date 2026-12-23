@@ -10,9 +10,9 @@ use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, EMPTY_DATA, carried};
 use ed25519_dalek::{Signer as _, SigningKey};
 
 use panzk_zkvm::solana_squared::evidence::{
-    Address, Aside, BRIDGE_PROGRAM, Chain, Instruction, Marks, Proof, StepChain, StepProof, VkDesc, World, deposit_data, down_data, message, message_accounts, release_data, step_account_of, up_data,
+    Address, Aside, BRIDGE_PROGRAM, Chain, Instruction, Marks, Proof, SolanaProof, StepChain, StepProof, VkDesc, World, deposit_data, down_data, message, message_accounts, release_data, step_account_of, up_data,
 };
-use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem, discharge, solana_transaction, vk_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem, discharge, solana_run, solana_transaction, vk_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Ledger, Moves, Root, StepLeg, Transaction, l1_claims, wide};
 use panzk_zkvm::solana_squared::{Account, solana_key};
 use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
@@ -87,6 +87,19 @@ fn run(by: &SigningKey, at: &AccountInfoSnapshot, instructions: &[Instruction]) 
     let claims = [Claim::Evidence { tx: transaction.digest(), slot: 4, fee: transaction.fee, items }];
     let proofs = [proof];
     discharge(&world, &of, &claims, &ClaimBundle { proofs: proofs.to_vec(), pq: None })?;
+    // Evidence without a proof, for who runs the message itself: the same transaction, and as much is refused.
+    let (again, ran, _) = solana_run(&chain, m.clone(), vec![by.sign(&m).to_bytes()], before.clone(), &marks.clone().into(), Vec::new())?;
+    assert_eq!((again.digest(), &again.writes, again.fee), (transaction.digest(), &transaction.writes, transaction.fee));
+    let shown = |p: Proof| discharge(&world, &of, &claims, &ClaimBundle { proofs: vec![p], pq: None });
+    shown(ran.clone())?;
+    let Proof::Solana(p) = ran else { panic!("a transaction's evidence") };
+    let changes: [fn(&mut SolanaProof); 4] =
+        [|p| p.signatures[0][3] ^= 1, |p| p.before[1].lamports += 1, |p| p.before[0].lamports += 1, |p| p.aside.marks.clear()];
+    for change in changes {
+        let mut other = p.clone();
+        change(&mut other);
+        assert!(shown(Proof::Solana(other)).is_err());
+    }
     let script = l1_claims::script(&world, &of, &claims, &proofs, &Default::default())?;
     assert_eq!(l1_claims::rehearse(&world, &of, &script, &Default::default()), Ok(l1_claims::digest(&of, &claims).unwrap()), "L1 finds another claim");
     let record = transaction.writes.iter().find(|w| w.0 == step::short(&solana_key(&COUNTER))).unwrap().1.clone();

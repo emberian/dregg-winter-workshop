@@ -16,6 +16,7 @@ use dsig_solana_wire::bridge_vault::{self as vault, Handoff, Header, Preconf, ce
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use dsig_solana_wire::ledger_run::{self, RUN_SEED};
 use dsig_solana_wire::semvm::{machine, settle};
+use dsig_solana_wire::crossing;
 use dsig_solana_wire::{wind_out, wire};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use panzk_zkvm::solana_squared::batch::{Place, claim_data};
@@ -35,6 +36,7 @@ use solana_signature::Signature;
 use solana_signer::Signer as _;
 use solana_transaction::versioned::VersionedTransaction;
 
+use crate::book::Entry;
 use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
 
 /// Live L1 vault state & clock observed from Solana RPC or `LiteSVM`.
@@ -95,26 +97,30 @@ pub struct L1DepositWire {
     pub amount: u64,
     pub to_hex: String,
     pub back_pubkey: [u8; 32],
-    /// What comes along (`ledger_run::Crossing`), and the message of a call.
+    /// What comes along (`ledger_run::Crossing`), and its bytes ([`Entry::brings`]): a call's message, an account's owner and data.
     pub kind: u64,
-    pub message_hex: String,
+    pub brings_hex: String,
 }
 
 impl L1DepositWire {
-    pub fn to_deposit(&self) -> Result<Deposit, String> {
-        Ok(Deposit {
+    pub fn to_entry(&self) -> Result<Entry, String> {
+        let brings = hex::decode(&self.brings_hex).map_err(|e| format!("what an entry brings: {e}"))?;
+        let of = Deposit {
             asset: self.asset,
             amount: self.amount,
             to: crate::config::decode_hex_exact::<50>("deposit.to_hex", &self.to_hex)?,
             kind: self.kind,
             back: self.back_pubkey,
             what: match self.kind {
-                ledger_run::CALL => vault::message_salt(&hex::decode(&self.message_hex).map_err(|e| format!("a message: {e}"))?),
-                // Of an account: its digest.
-                ledger_run::ACCOUNT => dsig_solana_wire::claim_run::dg(&crate::config::decode_hex_exact::<32>("an account's digest", &self.message_hex)?),
+                ledger_run::CALL => vault::message_salt(&brings),
+                ledger_run::ACCOUNT => {
+                    let (owner, data) = brings.split_first_chunk().ok_or("an account without its owner")?;
+                    crossing::marked(self.index, owner, data)
+                }
                 _ => [0; 4],
             },
-        })
+        };
+        Ok(Entry { of, brings })
     }
 }
 
@@ -171,6 +177,14 @@ pub enum L1Action {
         header: Header,
         exits: Vec<Exit>,
         index: usize,
+    },
+    /// Land exit `index` of a settled batch, an account, at its address on L1 with the bytes it went home with, which its program can then fetch
+    /// (`crossing::LAND`). One that found its place below taken is landed the same way by the exit that gives it back, and L1 has its bytes.
+    LandAccount {
+        header: Header,
+        exits: Vec<Exit>,
+        index: usize,
+        data: Vec<u8>,
     },
     /// Slash an equivocating operator on two conflicting signed `Preconf` promises (`SLASH_EQUIVOCATION`).
     SlashEquivocation {
@@ -248,6 +262,8 @@ const CRANK_UNITS: u32 = 1_350_000;
 const FLOWS: usize = 20;
 /// Calls a check may take after its proof is written. The largest rooms take some fifty.
 const MAX_CRANKS: usize = 512;
+/// Bytes of an account that a transaction has room for beside the path of its exit.
+const LANDED_INLINE: usize = 2_600;
 /// Pairs of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]).
 pub const RUN_PAIRS: usize = 27;
 /// Pairs of a consent's signature in one transaction, which is then a legacy one.
@@ -545,7 +561,8 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a.data)
     }
 
-    /// Open the manifest's vault in its genesis state and seat the operator on its least bond. The token accounts are there already.
+    /// Open the manifest's vault in its genesis state, seat the operator on its least bond, and let the accounts of the manifest's programs cross
+    /// where the committee vouches for the ledger. The token accounts and the programs are there already.
     pub fn open_and_bond(&self, manifest: &NetworkManifest, authority: &Keypair) -> Result<u64, String> {
         let namespace = manifest.namespace()?;
         if vault_address(&self.program_id, &authority.pubkey().to_bytes(), &namespace) != self.vault_address {
@@ -567,7 +584,14 @@ impl<R: L1Rpc> VaultClient<R> {
         let convicted = self.conviction(&operator.pubkey().to_bytes());
         let accounts = vec![signer(operator), rw(self.vault()), rw(self.operator_tokens), rw(self.bond_account), ro(TOKEN), ro(convicted)];
         let bonded = self.send(&[self.ix(accounts, data)], &[operator], CALL_UNITS).map_err(|e| format!("bonding the operator: {e}"))?;
-        Ok(opened + bonded)
+        let mut units = opened + bonded;
+        if execution == [0; 32] {
+            for p in &manifest.programs {
+                let address = crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?;
+                units += self.let_cross(&address, authority).map_err(|e| format!("the accounts of {}: {e}", p.address_hex))?;
+            }
+        }
+        Ok(units)
     }
 
     fn settle(&self, h: &Header, cert: &Certificate, as_operator: bool, shown: Option<Pubkey>) -> Result<u64, String> {
@@ -622,15 +646,10 @@ impl<R: L1Rpc> VaultClient<R> {
             }
             Some(h) => written = u32::from_le_bytes(bytes_at(h, wire::VK_WRITTEN)?) as usize,
             None => {
-                let data = [&[wire::OP_INIT_VK][..], &digest, &(payload.len() as u32).to_le_bytes()].concat();
-                self.send(&[self.ix(vec![signer(payer), rw(account), ro(SYSTEM)], data)], &[payer], CALL_UNITS)?;
+                self.begin_bytes(account, &digest, payload.len())?;
             }
         }
-        for chunk in payload.get(written..).ok_or("a key longer than itself")?.chunks(CHUNK) {
-            let data = [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), chunk].concat();
-            self.send(&[self.ix(vec![signer(payer), rw(account)], data)], &[payer], CALL_UNITS)?;
-            written += chunk.len();
-        }
+        self.write_bytes(account, &payload, written)?;
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
         keys.insert(digest, account);
         Ok(account)
@@ -696,6 +715,85 @@ impl<R: L1Rpc> VaultClient<R> {
     fn close(&self, op: u8, account: Pubkey) -> Result<u64, String> {
         let payer = self.payer()?;
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![op])], &[payer], CALL_UNITS)
+    }
+
+    fn land(&self, header: &Header, exits: &[Exit], index: usize, data: &[u8]) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let exit = exits.get(index).ok_or("no exit of that number")?;
+        if exits.len() > vault::MAX_EXITS {
+            return Err("more exits than a batch has".into());
+        }
+        // The exit is to the account's address, or, given back, to its shell, which has that.
+        let (key, shell) = match exit.kind {
+            ledger_run::ACCOUNT => (Pubkey::new_from_array(exit.recipient), self.pda(&[crossing::SHELL_SEED, &exit.recipient])),
+            _ => {
+                let shell = Pubkey::new_from_array(exit.recipient);
+                let held = self.rpc.data_prefix(&shell, crossing::S_OWNER)?.filter(|s| s.starts_with(crossing::SHELL_SEED)).ok_or("an exit that is no account")?;
+                (Pubkey::new_from_array(bytes_at(&held, crossing::S_KEY)?), shell)
+            }
+        };
+        let batch = self.record(vault::BATCH_SEED, header.seq);
+        let record = self.rpc.data_prefix(&batch, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
+        let paid = Pubkey::new_from_array(bytes_at(&record, vault::B_PAYER)?);
+        let send = |from: Pubkey, brings: Vec<u8>| {
+            let accounts = vec![signer(payer), rw(self.vault()), rw(batch), rw(paid), rw(key), rw(shell), ro(SYSTEM), ro(from)];
+            let data = [&[crossing::LAND][..], &claim_data(header, exits, index), &brings].concat();
+            self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
+        };
+        if exit.kind != ledger_run::ACCOUNT {
+            return send(SYSTEM, vec![]);
+        }
+        if data.len() <= LANDED_INLINE {
+            return send(SYSTEM, [&[0][..], data].concat());
+        }
+        // More than fits beside the exit's path is written into an account first, which the payer has back.
+        let digest = HostKeccak256.keccak256(data);
+        let held = self.pda(&[wire::VK_SEED, payer.pubkey().as_ref(), &digest]);
+        let mut units = 0;
+        let written = match self.rpc.data_prefix(&held, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()) {
+            Some(h) => u32::from_le_bytes(bytes_at(&h, wire::VK_WRITTEN)?) as usize,
+            None => {
+                units += self.begin_bytes(held, &digest, data.len())?;
+                0
+            }
+        };
+        units += self.write_bytes(held, data, written)?;
+        let landed = send(held, [&[1][..], &(wire::VK_HEADER_BYTES as u32).to_le_bytes(), &(data.len() as u32).to_le_bytes()].concat());
+        let closed = self.close_bytes(held).unwrap_or(0);
+        Ok(landed? + units + closed)
+    }
+
+    /// Make the payer's account for `len` bytes with this digest, at `account`.
+    fn begin_bytes(&self, account: Pubkey, digest: &[u8; 32], len: usize) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let data = [&[wire::OP_INIT_VK][..], digest, &(len as u32).to_le_bytes()].concat();
+        self.send(&[self.ix(vec![signer(payer), rw(account), ro(SYSTEM)], data)], &[payer], CALL_UNITS)
+    }
+
+    /// Write `bytes` into it from `written` on.
+    fn write_bytes(&self, account: Pubkey, bytes: &[u8], mut written: usize) -> Result<u64, String> {
+        let (payer, mut units) = (self.payer()?, 0);
+        for chunk in bytes.get(written..).ok_or("bytes that end before what is written")?.chunks(CHUNK) {
+            let data = [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), chunk].concat();
+            units += self.send(&[self.ix(vec![signer(payer), rw(account)], data)], &[payer], CALL_UNITS)?;
+            written += chunk.len();
+        }
+        Ok(units)
+    }
+
+    fn close_bytes(&self, account: Pubkey) -> Result<u64, String> {
+        let payer = self.payer()?;
+        self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_CLOSE_VK])], &[payer], CALL_UNITS)
+    }
+
+    /// Let the accounts of `program` cross to the vault (`crossing::MOVER`): that its ledger has the program is the word of whoever opened it.
+    fn let_cross(&self, program: &Address, authority: &Keypair) -> Result<u64, String> {
+        let program = Pubkey::new_from_array(*program);
+        let loader = self.account(&program)?.ok_or_else(|| format!("no program at {program} on this L1"))?.owner;
+        let code = Pubkey::find_program_address(&[program.as_ref()], &Pubkey::new_from_array(loader)).0;
+        let record = self.pda(&[crossing::MOVER_SEED, &self.vault_address, program.as_ref()]);
+        let accounts = vec![signer(authority), ro(self.vault()), ro(SYSTEM), ro(SYSTEM), ro(program), ro(code), rw(record), ro(SYSTEM)];
+        self.send(&[self.ix(accounts, vec![crossing::MOVER])], &[authority], CALL_UNITS)
     }
 
     fn run_address(&self, salt: u64) -> Result<Pubkey, String> {
@@ -768,6 +866,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             return Err(format!("the bond account holds {held} $DREGG and the vault counts {bonded} bonded and {unbonding} unbonding"));
         }
         let frozen = v[vault::V_FROZEN] == 1;
+        // The entries that are accounts, whose bytes are in their shells.
+        let mut shells: Vec<(usize, Pubkey, Vec<u8>)> = Vec::new();
         let (inbox, total) = (word(vault::V_INBOX)?, word(vault::V_DEPOSITS)?);
         let mut pending_deposits = Vec::new();
         let waiting: Vec<u64> = (inbox..total).collect();
@@ -780,15 +880,33 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                     _ if frozen => continue,
                     _ => return Err(format!("deposit {index} has no record")),
                 };
+                let (kind, back) = (u64_at(&r, vault::D_KIND)?, bytes_at(&r, vault::D_BACK)?);
+                if kind == ledger_run::ACCOUNT {
+                    shells.push((pending_deposits.len(), Pubkey::new_from_array(back), r[vault::DEPOSIT_LEN..].to_vec()));
+                }
                 pending_deposits.push(L1DepositWire {
                     index: *index,
                     asset: NATIVE,
                     amount: u64_at(&r, vault::D_AMOUNT)?,
                     to_hex: hex::encode(bytes_at::<50>(&r, vault::D_TO)?),
-                    back_pubkey: bytes_at(&r, vault::D_BACK)?,
-                    kind: u64_at(&r, vault::D_KIND)?,
-                    message_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
+                    back_pubkey: back,
+                    kind,
+                    brings_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
                 });
+            }
+        }
+        for some in shells.chunks(MOST_ACCOUNTS) {
+            let keys: Vec<Pubkey> = some.iter().map(|s| s.1).collect();
+            for ((at, key, digest), shell) in some.iter().zip(self.rpc.accounts(&keys)?) {
+                let shell = shell.filter(|s| s.owner == self.program_id && s.data.len() >= crossing::S_DATA);
+                let d = &mut pending_deposits[*at];
+                if let Some(s) = shell {
+                    d.brings_hex = hex::encode([&s.data[crossing::S_OWNER..crossing::S_PAYER], &s.data[crossing::S_DATA..]].concat());
+                }
+                // Another account than the entry's is there when the vault moved on since its records were read.
+                if d.to_entry()?.of.what != dsig_solana_wire::claim_run::dg(digest) {
+                    return Err(format!("deposit {}: its account is no longer in its shell {key}", d.index));
+                }
             }
         }
         Ok(L1VaultSnapshot {
@@ -882,6 +1000,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 let all: Vec<Instruction> = top_up.into_iter().chain([self.ix(accounts, data)]).collect();
                 self.send(&all, &[payer], CALL_UNITS)
             }
+            L1Action::LandAccount { header, exits, index, data } => self.land(header, exits, *index, data),
             L1Action::SlashEquivocation { evidence } => {
                 let payer = self.payer()?;
                 let operator: Address = bytes_at(&self.vault_data()?, vault::V_OPERATOR)?;

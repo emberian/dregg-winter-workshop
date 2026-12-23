@@ -207,6 +207,8 @@ impl Seat {
         if PublicPart::digest(&public) != batch.public {
             return Err("not the public part the committee locked".into());
         }
+        let public = PublicPart::from_bytes(&public)?;
+        self.queued(c, seq, inbox, &public)?;
         let mut keys = BTreeMap::new();
         for (t, l) in &how.ticket_keys {
             let l = l.iter().map(|k| decode_ticket_key(&unhex("a key", k)?).ok_or("not a key".to_string())).collect::<Result<Vec<_>, _>>()?;
@@ -216,7 +218,7 @@ impl Seat {
         let releases = releases.collect::<Result<Vec<_>, _>>()?;
         let opened = c.com.open(&batch, &|t| Ok(keys.get(&t).cloned().unwrap_or_default()), &releases).map_err(why)?;
         let blind: Vec<_> = batch.orders.iter().cloned().zip(opened).collect();
-        let made = assemble(&mut c.env, &pre, &PublicPart::from_bytes(&public)?, &blind, false)?;
+        let made = assemble(&mut c.env, &pre, &public, &blind, false)?;
         if made.header != settled.header {
             return Err("the header is not of the batch that was locked".into());
         }
@@ -234,6 +236,22 @@ impl Seat {
         // The state after the one header it signs at this number: no other can follow.
         self.known(wal, after)?;
         Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
+    }
+
+    /// What a batch takes from L1's queue is there, as this member sees L1 itself: a message of the queue has no signatures here. L1 settles no
+    /// batch of another queue, but whoever goes by the committee's word does not wait for L1. The sequencer asks again when this member was behind.
+    fn queued(&self, c: &Common, seq: u64, inbox: u64, public: &PublicPart) -> Result<(), String> {
+        let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
+        if l1.seq > seq {
+            return Ok(());
+        }
+        for (index, e) in (inbox..).zip(public.entries()?) {
+            let there = l1.pending_deposits.iter().find(|d| d.index == index).map(|d| d.to_entry()).transpose()?;
+            if there != Some(e) {
+                return Err(format!("entry {index} is not in L1's queue as this member sees it"));
+            }
+        }
+        Ok(())
     }
 
     /// Know the state before batch `s.seq`, now and after a restart.
@@ -332,6 +350,42 @@ impl Seat {
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
             _ => Err("not a message for a member of the committee".into()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+mod tests {
+    use super::*;
+    use crate::book::Entry;
+    use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
+    use crate::config::{NetworkManifest, RoleConfig};
+    use crate::core::{NodeCore, NodeIn, Role};
+    use crate::l1::L1Adapter as _;
+    use panzk_zkvm::solana_squared::{Deposit, solana_key};
+
+    /// A member signs for no entry that it does not see in L1's queue itself: not one made up, not one changed, and none before it has seen L1.
+    #[test]
+    fn a_member_looks_the_queue_up_on_l1() {
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = NetworkManifest { genesis_pool: None, ..made.manifest };
+        let l1 = bootstrap_l1(&m, &so, &made.keys_dir).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &m).unwrap();
+        let takes = |node: &NodeCore, seq: u64, inbox: u64, amounts: &[u64]| {
+            let Role::Committee(seat) = &node.of else { unreachable!() };
+            let entry = |n: &u64| hex::encode(Entry { of: Deposit::value(*n, solana_key(&[7; 32])), brings: vec![] }.to_bytes());
+            seat.queued(&node.common, seq, inbox, &PublicPart { deposits: amounts.iter().map(entry).collect(), ..PublicPart::default() })
+        };
+        l1.deposit(5_000_000, &solana_key(&[7; 32]), None).unwrap();
+        l1.deposit(6_000_000, &solana_key(&[7; 32]), None).unwrap();
+        assert!(takes(&node, 0, 0, &[5_000_000]).is_err(), "it has not looked");
+        node.handle(NodeIn::L1Observed(l1.observe_vault().unwrap())).unwrap();
+        for (inbox, amounts, ok) in [(0, &[5_000_000, 6_000_000][..], true), (1, &[6_000_000], true), (1, &[5_000_000], false), (0, &[5_000_001], false), (2, &[1], false)] {
+            assert_eq!(takes(&node, 0, inbox, amounts).is_ok(), ok, "{amounts:?} from {inbox} on");
         }
     }
 }

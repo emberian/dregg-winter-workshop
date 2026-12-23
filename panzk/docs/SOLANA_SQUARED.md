@@ -187,7 +187,8 @@ the batch that takes them. The bridge's instruction there takes lamports (0) or 
 
 `solana-squared-caller-sbf` is a small program that does all three, and `solana_squared_e2e` `calls::` runs it.
 
-**Not there yet.** The network of section 7 runs no Solana programs, so it gives every message back, and every account. No room of L1's proof check (section 6) has a place
+**Not there yet.** The network of section 7 runs programs for a vault of the first kind only; for one that names a step ledger it gives every message and
+account back. No room of L1's proof check (section 6) has a place
 for a call or for an entry given back. So a vault that names a step ledger settles one given back by its own run of the batch, and none that ran; a vault of the first kind settles either. An instance cannot call a program of its parent; it pays
 accounts. A program of the ledger cannot make a call above by invoking the bridge: the message names it. L1 does not check that a message given back could not run.
 
@@ -268,6 +269,18 @@ needs no address: it asks for work. `auth_token` in a node's configuration, one 
 `keygen` sets none. It is sent as it is: between machines, put the nodes on a private network or behind TLS. Votes, headers, releases and promises carry
 their own signatures and do not rest on it.
 
+**Solana programs.** A manifest names the programs that the ledger runs (`programs`; `keygen --solana-program <address>=<its .so>`, once for each). They are
+in the instance's name. `localnet up` puts them on its L1, and opening the vault lets their accounts cross. Then:
+
+* An account that its program sends away on L1 arrives in the next batch, with its bytes, which every node reads from L1 and checks against the queue's digest.
+  An account of another program goes back.
+* A `message` action is a legacy Solana message made for this ledger (`evidence::message`; what stands for the blockhash begins with the 24 bytes of `solana` in
+  `GET /network`) with its signatures. A message that comes through L1's queue runs as it is taken in, or goes back.
+* Nobody proves a run. The evidence of a message is the message with its accounts as they were, and each member of the committee runs it itself, when it makes
+  the batch again from what was locked and when it checks the batch's claims.
+* A batch's published data has, after the tape, the bytes of each account that came, changed or left in it (`book::accounts_of`). So whoever has the data can land an
+  account that left (`L1Action::LandAccount`); its program then fetches it.
+
 **For wallets.** The light client serves what the Solana² Cipherclerk and the web desk ask (`VITE_SOLANA2_LEDGER` names it to the desk).
 Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on to the sequencer.
 
@@ -277,7 +290,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
 | `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
-| `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out |
+| `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
 | `POST /light/routed-nullifier` | That a nullifier was not spent, by openings against the closed epochs' roots |
 | `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
 | `GET /ws` | Promises, locks, certificates and settlements as they happen |
@@ -291,7 +304,7 @@ host gets its own nodes' keys and no others. There is no container and no orches
 | Test | What it runs |
 |---|---|
 | `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
-| `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent |
+| `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program |
 
 **What it does not do.** One sequencer has the seat, and the network does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Rosters do not change by themselves (`HANDOFF` is an L1 action that no role sends). A vault that asks for a run

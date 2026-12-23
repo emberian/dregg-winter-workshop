@@ -118,7 +118,7 @@ impl Svm {
     }
 }
 
-/// The embedded cluster, with one program.
+/// The embedded cluster, with the vault program and those of the manifest.
 pub struct LiteSvmRpc {
     svm: Mutex<Svm>,
 }
@@ -131,6 +131,16 @@ impl LiteSvmRpc {
         svm.add_program(Pubkey::new_from_array(*program_id), so).map_err(|e| format!("the vault program: {e:?}"))?;
         add_ed25519(&mut svm);
         Ok(LiteSvmRpc { svm: Mutex::new(Svm { svm, recent: VecDeque::new(), landed: HashMap::new(), order: VecDeque::new(), last_units: 0 }) })
+    }
+
+    /// The cluster of a manifest: the vault program `so`, and each program that the ledger runs, fixed for good at its address.
+    pub fn of_manifest(m: &NetworkManifest, so: &[u8]) -> Result<Self, String> {
+        let rpc = Self::new(&m.program_id()?, so)?;
+        for p in &m.programs {
+            let address = crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?;
+            rpc.lock()?.svm.add_program(Pubkey::new_from_array(address), &p.elf()?).map_err(|e| format!("the program {}: {e:?}", p.address_hex))?;
+        }
+        Ok(rpc)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Svm>, String> {
@@ -212,7 +222,7 @@ pub type InMemoryLiteSvmL1 = VaultClient<LiteSvmRpc>;
 impl VaultClient<LiteSvmRpc> {
     /// A new L1 with the program `so_bytes`, the manifest's `$DREGG` and its vault, opened in the genesis state, the operator bonded.
     pub fn open_from_manifest(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair) -> Result<Self, String> {
-        let rpc = LiteSvmRpc::new(&manifest.program_id()?, so_bytes)?;
+        let rpc = LiteSvmRpc::of_manifest(manifest, so_bytes)?;
         for k in [&payer, &operator, &authority] {
             rpc.airdrop(&k.pubkey().to_bytes(), PURSE)?;
         }

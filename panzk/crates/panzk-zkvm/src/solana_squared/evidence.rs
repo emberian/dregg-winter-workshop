@@ -83,7 +83,7 @@ use crate::sbpf_zk_exec::cpi::{self, Instr, InstrAccount, Programs, RunProof, Tx
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::solana_slot::partial_zk::{
     Act, BatchedConservationZkProof, DecodedTokenAccount, HeldAccounts, Known, ParsedSolanaMessage, Ports, Running,
-    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, advance, instruction_act, parse_solana_message,
+    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, advance, check_conservation_steps, instruction_act, parse_solana_message,
     prove_batched_conservation_zk, step_ports, transaction_fee, verify_batched_conservation_zk,
 };
 use crate::vk_registry::AdmittedVkRegistry;
@@ -367,8 +367,9 @@ pub struct SolanaProof {
     pub aside: Aside,
     /// The runs, by the instruction each is of.
     pub runs: BTreeMap<usize, RunProof>,
-    /// All conservation steps, the fee's first.
-    pub steps: BatchedConservationZkProof,
+    /// All conservation steps, the fee's first. `None`, and then no runs either: whoever gets this runs the message again itself, for which it
+    /// has all it needs here.
+    pub steps: Option<BatchedConservationZkProof>,
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +683,8 @@ pub struct Walked {
     pub exits: Vec<Exit>,
     /// The numbers of the accounts after that came down: those before, but for what went home.
     pub marks: Marks,
+    /// What went home, as its program left it, with its number.
+    pub gone: Vec<(u64, AccountInfoSnapshot)>,
 }
 
 type RunStep<'a> = dyn FnMut(usize, &Txn, &Instr) -> Result<Txn, String> + 'a;
@@ -772,7 +775,7 @@ pub fn walk(
         return Err("the payer is read-only".into());
     }
     step(&mut images, Act::Fee { payer, amount: fee }, fee)?;
-    let mut exits = Vec::new();
+    let (mut exits, mut gone) = (Vec::new(), Vec::new());
     let (mut marks, mut brought) = (aside.marks.clone(), aside.brought.clone());
     let mut trace = 0;
     for (i, ix) in msg.instructions.iter().enumerate() {
@@ -802,13 +805,14 @@ pub fn walk(
                     let i = place(&images, &k).ok_or("an account the action does not write")?;
                     let (a, mark) = (&images[i], marks.remove(&k).ok_or("an account that did not come down")?);
                     let (head, data) = a.data.split_at_checked(SEALED).ok_or("an account its program did not give up")?;
-                    let owner = head[32..].try_into().expect("32 bytes");
-                    if a.owner != BRIDGE_PROGRAM || head[..32] != BRIDGE_PROGRAM || marked(mark, owner, data) != exit.data || a.lamports != exit.amount {
+                    let owner: Address = head[32..].try_into().expect("32 bytes");
+                    if a.owner != BRIDGE_PROGRAM || head[..32] != BRIDGE_PROGRAM || marked(mark, &owner, data) != exit.data || a.lamports != exit.amount {
                         return Err("not the account the exit is of".into());
                     }
                     if ix.accounts.len() != 1 || !writable(ix.accounts[0] as usize) {
                         return Err("an account that leaves is read-only".into());
                     }
+                    gone.push((mark, AccountInfoSnapshot { owner, data: data.to_vec(), ..a.clone() }));
                     images[i] = AccountInfoSnapshot { lamports: a.lamports, ..absent(&k) };
                     exits.push(exit);
                     step(&mut images, Act::System { src: k, dst: BRIDGE_PROGRAM, amount: exit.amount }, exit.amount)?;
@@ -935,7 +939,7 @@ pub fn walk(
     if flows != *calls {
         return Err("the legs do not move what the message does".into());
     }
-    Ok(Walked { after: images, ports, fee, exits, marks })
+    Ok(Walked { after: images, ports, fee, exits, marks, gone })
 }
 
 /// The lamports each called account's leg moves in, by its Solana address.
@@ -953,6 +957,11 @@ fn native_calls<'a>(calls: impl Iterator<Item = (&'a Key, &'a [Delta])>) -> Resu
         *m.entry(address).or_insert(0) += sum;
     }
     Ok(m)
+}
+
+/// Runs of deployed programs, without proofs.
+fn executed(chain: &Chain) -> impl FnMut(usize, &Txn, &Instr) -> Result<Txn, String> {
+    |_, txn, instr| cpi::execute(&chain.programs, txn, instr, INSTRUCTION_UNITS).map(|o| o.0).map_err(|e| format!("{e:?}"))
 }
 
 fn conservation_error(e: String) -> String {
@@ -979,11 +988,25 @@ impl SolanaProof {
         let walked = walk(chain, &message, &images, aside, &calls, &mut run)?;
         let mut rng = XofRng::bound(seed, b"solana-squared/conservation/v1", &[&message], &[]);
         let steps = prove_batched_conservation_zk(&walked.ports, &[], chain.profile, &mut rng).map_err(conservation_error)?;
-        Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs, steps }, walked))
+        Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs, steps: Some(steps) }, walked))
+    }
+
+    /// [`Self::prove`] without the proofs: the message is run, here and by whoever gets this.
+    pub fn run(
+        chain: &Chain, message: Vec<u8>, signatures: Vec<[u8; 64]>, named: &[Address], before: Vec<AccountInfoSnapshot>, aside: &Aside, calls: &[(Key, Vec<Delta>)],
+    ) -> Result<(Self, Walked), String> {
+        let calls = native_calls(calls.iter().map(|c| (&c.0, &c.1[..])))?;
+        let images = images_of(named.iter().copied(), &before)?;
+        let walked = walk(chain, &message, &images, aside, &calls, &mut executed(chain))?;
+        check_conservation_steps(&walked.ports).map_err(conservation_error)?;
+        Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs: BTreeMap::new(), steps: None }, walked))
     }
 
     /// Check the proof of `st`, and return why not.
     pub fn verify(&self, chain: &Chain, st: &SvmStatement) -> Result<(), String> {
+        if self.steps.is_none() {
+            return Err("a transaction without its proof".into());
+        }
         self.verify_as(chain, st, &|a, _| chain.account_of(a), false)
     }
 
@@ -1001,11 +1024,19 @@ impl SolanaProof {
         if ordered && !self.signatures.is_empty() {
             return Err("signatures of a message that the queue ordered".into());
         }
-        let w = rerun(chain, st, &self.message, (!ordered).then_some(&self.signatures[..]), (&self.before, &self.aside), read, &mut run)?;
+        let signatures = (!ordered).then_some(&self.signatures[..]);
+        let Some(steps) = &self.steps else {
+            if !self.runs.is_empty() {
+                return Err("proofs of runs without one of the rest".into());
+            }
+            let w = rerun(chain, st, &self.message, signatures, (&self.before, &self.aside), read, &mut executed(chain))?;
+            return check_conservation_steps(&w.ports).map_err(conservation_error);
+        };
+        let w = rerun(chain, st, &self.message, signatures, (&self.before, &self.aside), read, &mut run)?;
         if used != self.runs.len() {
             return Err("a run of no instruction".into());
         }
-        verify_batched_conservation_zk(&w.ports, &[], chain.profile, &self.steps).map_err(conservation_error)
+        verify_batched_conservation_zk(&w.ports, &[], chain.profile, steps).map_err(conservation_error)
     }
 }
 
